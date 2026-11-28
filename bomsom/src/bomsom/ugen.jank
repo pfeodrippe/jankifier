@@ -5,7 +5,7 @@
 
     (b/start!)
     (u/defugen jank-sine \"JankSine\"
-      {:state \"double phase = 0;\"}
+      {:state [[:phase {:default 0.0} :f64]]}
       [u n]
       (let [freq (.in0 u 0)
             o (.out u 0)
@@ -17,8 +17,10 @@
             (recur (cpp/+ i (cpp/int 1)))))))
 
   A UGen is a struct deriving from SCUnit, SuperCollider's C++ plugin class (SC_PlugIn.hpp:
-  in(i), out(i), in0(i), sampleRate(), bufferSize(), mWorld...): :state is its members (C++),
-  :init what its constructor does first (C++). The body after [u n] is what it computes for each
+  in(i), out(i), in0(i), sampleRate(), bufferSize(), mWorld...). :state is its members: fields
+  as jankifier.core/defcstruct writes them ([[:phase {:default 0.0} :f64]]), a struct defcstruct
+  defined (its name, as the member `state`), or C++. :init is what its constructor does first
+  (C++). The body after [u n] is what it computes for each
   block, u the unit (a pointer to the struct: (.in0 u 0), (.-phase u), (cpp/= (.-phase u) x)) and
   n the block's samples (a native int, 1 at control rate). It runs on the server's audio thread:
   kept to native values (interop, cpp/ operators), jank compiles it to code that allocates
@@ -37,7 +39,8 @@
   Evaluating a definition again changes what synths started afterwards run; those running keep
   theirs. Either way it's native code on the server's audio thread: it must not allocate (RTAlloc
   is the server's real-time allocator) or lock."
-  (:require [bomsom.core :as b]))
+  (:require [bomsom.core :as b]
+            [jankifier.core :as jk]))
 
 (cpp/raw "#include <bomsom/ugen.hpp>")
 
@@ -55,11 +58,30 @@
   []
   (cpp/bomsom.ugen.failure_count))
 
+(defn state-cpp
+  "A unit's members from `state`: C++ (a string); fields as jankifier.core/defcstruct writes
+  them ([[:phase {:default 0.0} :f64] ...], members of the unit, so (.-phase u)); or a struct
+  defcstruct defined (its name), as the member `state` ((.-state u))."
+  [state]
+  (cond
+    (nil? state) ""
+    (string? state) state
+    (vector? state) (apply str (map (fn [entry]
+                                      (let [field (jk/parse-field (jk/var-env) entry)]
+                                        (if (= :field (:kind field))
+                                          (jk/field-source field)
+                                          (jk/member-source field))))
+                                    state))
+    (symbol? state) (if-let [cpp-name (some-> (resolve state) meta :jankifier/struct :cpp-name)]
+                      (str cpp-name " state{};")
+                      (throw (ex-info (str state " isn't a struct defined with defcstruct") {:state state})))
+    :else (throw (ex-info "a UGen's :state is C++, defcstruct's fields, or a defcstruct's name" {:state state}))))
+
 (defn definition-cpp
   "The C++ of the definition number `n` of the UGen `server-name`: its struct, and the function
   that makes it the one the name's synths are made with, registering the name first if needed.
   With `jank-fn` ([ns name] of the jank function computing its blocks), its next calls that."
-  [server-name n {:keys [state init next]} jank-fn]
+  [server-name n {:keys [init next]} state jank-fn]
   (let [id (c-name server-name)
         here (str "bomsom_ugen_" id "_" n)]
     (str "
@@ -136,7 +158,7 @@ namespace " here "
     (when (and (not jank?) (not (:next spec)))
       (throw (ex-info "defugen: either :next (C++) or [u n] and a jank body" {:ugen server-name})))
     `(do
-       (cpp/raw ~(definition-cpp server-name n spec (when jank? [(str *ns*) (str fn-sym)])))
+       (cpp/raw ~(definition-cpp server-name n spec (state-cpp (:state spec)) (when jank? [(str *ns*) (str fn-sym)])))
        (when-not (b/server-box)
          (throw (ex-info "the server isn't running: (b/start!)" {})))
        ;; (Through eval: the whole form is analyzed before the cpp/raw above is compiled, so its

@@ -166,7 +166,7 @@ through a typed pointer, or C++.
 ```clojure
 (require '[bomsom.ugen :as u])
 (u/defugen jank-sine "JankSine"
-  {:state "double phase = 0;"}
+  {:state [[:phase {:default 0.0} :f64]]}
   [u n]
   (let [freq (.in0 u 0)
         o (.out u 0)
@@ -186,7 +186,16 @@ through a typed pointer, or C++.
 ```
 
 - The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
-  (`SC_PlugIn.hpp`). `:state` is its members and `:init` what its constructor does first, in C++.
+  (`SC_PlugIn.hpp`). `:state` is its members, in one of three ways:
+  - Fields as jankifier's `defcstruct` writes them, `[[:phase {:default 0.0} :f64] ...]`,
+    members of the unit: `(.-phase u)`.
+  - A struct `defcstruct` defined, by name, the unit's member `state`. Its fields are reached
+    through a pointer to it, `(let [st (cpp/& (.-state u))] (.-phase st))`, and its defaults
+    apply.
+  - C++, `"double phase = 0;"`.
+
+  `:init` is what its constructor does first, in C++. `defcstruct`'s methods aren't for the
+  audio thread: they call jank with boxed values.
   The body after `[u n]` computes a block: `u` is a pointer to the unit (`(.in0 u 0)`,
   `(.out u 0)`, `(.sampleRate u)`, `(.-phase u)`, `(cpp/= (.-phase u) x)`), `n` the block's
   samples, a native int (1 at control rate). An input at audio rate is `n` samples (`(.in u i)`);
@@ -214,7 +223,8 @@ through a typed pointer, or C++.
   is given to the server once, the same for every definition after.
 
 Tried on a running server, the sound recorded into buffers and read back (`/b_getn`): the jank
-sine at 1000 Hz (peak 1.0) and the same in C++; defined again as a square wave of half the level,
+sine at 1000 Hz (peak 1.0), with its phase a `defcstruct` field, with it in a `defcstruct` as
+the unit's `state` (its default gain, 0.25, the peak), and the same in C++; defined again as a square wave of half the level,
 a new synth had it (peak 0.5, 2 levels) while a synth started before kept the sine (500 Hz asked,
 500.0 measured); a body throwing above 500 Hz was silent and counted, one throwing in its trial
 was refused, and one making a string each block was reported (64 bytes a block).
