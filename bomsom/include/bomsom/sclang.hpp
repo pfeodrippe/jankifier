@@ -27,10 +27,11 @@ extern char **environ;
 
 namespace bomsom::sclang
 {
-  inline char const *executable{ SUPERCOLLIDER_SYS_SCLANG };
-  inline char const *class_library{ SUPERCOLLIDER_SYS_CLASS_LIBRARY };
+  /* supercollider-sys's sclang and class library: next to a packaged program, else where they
+   * were built. */
+  inline char const *executable() { return supercollider_sys::sclang(); }
 
-  inline jank::runtime::object_ref class_library_path() { return to_jank(class_library); }
+  inline jank::runtime::object_ref class_library_path() { return to_jank(supercollider_sys::class_library()); }
 
   inline void ensure_dir(jank::runtime::object_ref const path)
   {
@@ -155,7 +156,7 @@ namespace bomsom::sclang
     posix_spawnattr_setpgroup(&attributes, 0);
     posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
 
-    std::vector<std::string> args{ executable, "-a", "-l", config, "-u", "0" };
+    std::vector<std::string> args{ executable(), "-a", "-l", config, "-u", "0" };
     std::vector<char *> argv;
     for(auto &a : args)
     {
@@ -178,7 +179,7 @@ namespace bomsom::sclang
     envp.push_back(nullptr);
 
     auto const p{ std::make_shared<process>() };
-    int const spawned{ posix_spawn(&p->pid, executable, &files, &attributes, argv.data(), envp.data()) };
+    int const spawned{ posix_spawn(&p->pid, executable(), &files, &attributes, argv.data(), envp.data()) };
     posix_spawn_file_actions_destroy(&files);
     posix_spawnattr_destroy(&attributes);
     ::close(in[0]);

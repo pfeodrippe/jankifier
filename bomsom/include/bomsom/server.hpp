@@ -7,6 +7,7 @@
 
 #include <SC_World.h>
 #include <SC_WorldOptions.h>
+#include <supercollider_sys.hpp>
 
 #include <jank/runtime/core.hpp>
 #include <jank/runtime/core/make_box.hpp>
@@ -27,7 +28,8 @@
 
 namespace bomsom
 {
-  inline char const *plugin_dir{ SUPERCOLLIDER_SYS_PLUGIN_DIR };
+  /* supercollider-sys's plugins: next to a packaged program, else where they were built. */
+  inline char const *plugin_dir() { return supercollider_sys::plugin_dir(); }
 
   inline std::string to_std(jank::runtime::object_ref const o)
   {
