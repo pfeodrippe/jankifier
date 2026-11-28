@@ -20,6 +20,8 @@
 (defonce ^:private world-box (atom nil))
 (defonce ^:private sync-ids (atom 0))
 (defonce ^:private starts (atom 0))
+;; The UDP port the server listens on for OSC clients (sclang), when one is open.
+(defonce ^:private udp (atom nil))
 
 (defn starts-count
   "How many times the server started in this process (to tell a running server from an earlier
@@ -122,6 +124,8 @@
            _ (cpp/= (.-mLoadGraphDefs options) 0)
            _ (cpp/= (.-mNumInputBusChannels options) 0)
            _ (cpp/= (.-mNumOutputBusChannels options) 2)
+           ;; Clients that log in to it (sclang): 32, sclang's most.
+           _ (cpp/= (.-mMaxLogins options) 32)
            ;; Both names, as scsynth's -H sets them: SC's driver compares each device's name
            ;; with the input device's too (strcmp of a null pointer without it). No inputs
            ;; are opened either way.
@@ -137,9 +141,10 @@
          (throw (ex-info "the server didn't start: (log!) has what it printed" {:device device})))
        (reset! world-box (cpp/box w))
        (swap! starts inc)
-       (when (and udp-port (pos? udp-port)
-                  (not (cpp/World_OpenUDP w (.c_str (cpp/std.string "127.0.0.1")) udp-port)))
-         (throw (ex-info "the UDP port didn't open" {:udp-port udp-port})))
+       (when (and udp-port (pos? udp-port))
+         (if (cpp/World_OpenUDP w (.c_str (cpp/std.string "127.0.0.1")) udp-port)
+           (reset! udp udp-port)
+           (throw (ex-info "the UDP port didn't open" {:udp-port udp-port}))))
        (when record
          (record! record))
        :started))))
@@ -151,11 +156,32 @@
       ;; What reads the server's memory on another thread (a window's cards, every frame)
       ;; looks at world-box first: it's emptied, a frame or two goes by, then the memory goes.
       (reset! world-box nil)
+      (reset! udp nil)
       (cpp/bomsom.sleep_ms 200)
       ;; The plugins stay loaded: World_New loads them once a process (SC_World.cpp's
       ;; gLibInitted), so a server started after unloading them would have no UGens.
       (cpp/World_Cleanup (cpp/unbox (:* World) box) false)))
   :stopped)
+
+(defn udp-port
+  "The UDP port the server listens on for OSC clients, or nil (start!'s :udp-port, open-udp!)."
+  []
+  @udp)
+
+(defn open-udp!
+  "The running server listening on a UDP port of 127.0.0.1 for OSC clients too (sclang), the
+  first of `port` and the 9 after it that's free (57110, scsynth's, by default). Returns the
+  port; the one already open when there is one."
+  ([] (open-udp! 57110))
+  ([port]
+   (check-running!)
+   (or @udp
+       (let [w (cpp/unbox (:* World) @world-box)]
+         (or (some (fn [p]
+                     (when (cpp/World_OpenUDP w (.c_str (cpp/std.string "127.0.0.1")) p)
+                       (reset! udp p)))
+                   (range port (+ port 10)))
+             (throw (ex-info "no UDP port opened" {:tried [port (+ port 9)]})))))))
 
 (defn server-box
   "The server's World* in a box (cpp/unbox (:* World) it), nil when it isn't running: for
@@ -293,17 +319,27 @@
 (defn- f32 [x] (i32 (cpp/bomsom.float_bits (double x))))
 (defn- pstring [s] (into [(count s)] (map int s)))
 
-(def ^:private rates {:scalar 0 :control 1 :audio 2})
+(def ^:private rates {:scalar 0 :control 1 :audio 2 :demand 3})
+(def ^:private rate-names {0 :scalar 1 :control 2 :audio 3 :demand})
+
+(defn- control-values [v] (if (sequential? v) v [v]))
 
 (defn synthdef-bytes
-  "A SynthDef's bytes, from {:name :constants :controls :ugens}: :controls is
-  [[name initial-value] ...], and each UGen is {:name :rate :inputs :outputs :special}, an
-  input [ugen-index output-index] or [:const constant-index], an output its rate."
-  [{:keys [name constants controls ugens]}]
+  "A SynthDef's bytes (version 2 of the format, as sclang writes it), from {:name :constants
+  :controls :ugens :variants}: :controls is [[name initial-value] ...], a value a vector for a
+  control of several values; each UGen is {:name :rate :inputs :outputs :special}, an input
+  [ugen-index output-index] or [:const constant-index], an output its rate (:scalar,
+  :control, :audio, :demand); :variants, when there are some, [[name values] ...], a value for
+  each of the controls' values."
+  [{:keys [name constants controls ugens variants]}]
   (vec (concat (map int "SCgf") (i32 2) (i16 1) (pstring name)
                (i32 (count constants)) (mapcat f32 constants)
-               (i32 (count controls)) (mapcat (comp f32 second) controls)
-               (i32 (count controls)) (mapcat (fn [[n _] i] (concat (pstring n) (i32 i))) controls (range))
+               (let [values (mapcat (comp control-values second) controls)]
+                 (concat (i32 (count values)) (mapcat f32 values)))
+               (i32 (count controls))
+               (mapcat (fn [[n _] at] (concat (pstring n) (i32 at)))
+                       controls
+                       (reductions + 0 (map (comp count control-values second) controls)))
                (i32 (count ugens))
                (mapcat (fn [{:keys [rate inputs outputs special] :as ugen}]
                          (concat (pstring (:name ugen)) [(rates rate)] (i32 (count inputs))
@@ -311,7 +347,86 @@
                                  (mapcat (fn [[from i]] (concat (i32 (if (= :const from) -1 from)) (i32 i))) inputs)
                                  (map rates outputs)))
                        ugens)
-               (i16 0))))
+               (i16 (count variants))
+               (mapcat (fn [[n values]] (concat (pstring n) (mapcat f32 values))) variants))))
+
+;; Reading a SynthDef file: a cursor over its bytes.
+
+(defn- take-bytes! [r n]
+  (let [at @(:at r)]
+    (when (> (+ at n) (count (:bs r)))
+      (throw (ex-info "the SynthDef's bytes end too soon" {:at at :wanted n})))
+    (swap! (:at r) + n)
+    (subvec (:bs r) at (+ at n))))
+
+(defn- unsigned! [r n]
+  (reduce (fn [acc b] (+ (* acc 256) b)) 0 (take-bytes! r n)))
+
+(defn- signed! [r n]
+  (let [v (unsigned! r n)
+        bits (* 8 n)]
+    (if (>= v (bit-shift-left 1 (dec bits))) (- v (bit-shift-left 1 bits)) v)))
+
+(defn- float! [r] (cpp/bomsom.float_from_bits (unsigned! r 4)))
+
+(defn- pstring! [r]
+  (let [n (unsigned! r 1)]
+    (apply str (map char (take-bytes! r n)))))
+
+(defn- controls-of
+  "[[name value] ...] from the controls' values and their names [[name index] ...]: a name's
+  values are those from its index to the next name's."
+  [values names]
+  (let [names (sort-by second names)
+        ends (concat (map second (rest names)) [(count values)])]
+    (vec (for [[[n at] end] (map vector names ends)
+               :when (< at end)
+               :let [vs (subvec values at end)]]
+           [n (if (= 1 (count vs)) (first vs) vs)]))))
+
+(defn- read-ugen! [r]
+  (let [n (pstring! r)
+        rate (rate-names (unsigned! r 1))
+        inputs-count (signed! r 4)
+        outputs-count (signed! r 4)
+        special (signed! r 2)
+        inputs (mapv (fn [_]
+                       (let [from (signed! r 4)
+                             i (signed! r 4)]
+                         (if (= -1 from) [:const i] [from i])))
+                     (range inputs-count))
+        outputs (mapv (fn [_] (rate-names (unsigned! r 1))) (range outputs-count))]
+    (cond-> {:name n :rate rate :inputs inputs :outputs outputs}
+      (not (zero? special)) (assoc :special special))))
+
+(defn- read-synthdef! [r]
+  (let [n (pstring! r)
+        constants (mapv (fn [_] (float! r)) (range (signed! r 4)))
+        values (mapv (fn [_] (float! r)) (range (signed! r 4)))
+        names (mapv (fn [_]
+                      (let [name (pstring! r)
+                            at (signed! r 4)]
+                        [name at]))
+                    (range (signed! r 4)))
+        ugens (mapv (fn [_] (read-ugen! r)) (range (signed! r 4)))
+        variants (mapv (fn [_]
+                         (let [name (pstring! r)]
+                           [name (mapv (fn [_] (float! r)) (range (count values)))]))
+                       (range (signed! r 2)))]
+    (cond-> {:name n :constants constants :controls (controls-of values names) :ugens ugens}
+      (seq variants) (assoc :variants variants))))
+
+(defn decode-synthdefs
+  "The SynthDefs in a SynthDef file's bytes (numbers 0 to 255; version 2, as sclang writes
+  them), each as synthdef-bytes takes it, so that (synthdef-bytes def) gives its bytes back."
+  [bs]
+  (let [r {:bs (vec bs) :at (atom 0)}]
+    (when-not (= (map int "SCgf") (take-bytes! r 4))
+      (throw (ex-info "not a SynthDef file (no SCgf)" {})))
+    (let [version (signed! r 4)]
+      (when-not (= 2 version)
+        (throw (ex-info "only version 2 SynthDef files are read" {:version version})))
+      (mapv (fn [_] (read-synthdef! r)) (range (signed! r 2))))))
 
 (def sine
   "Out.ar(0, [s, s]) with s = SinOsc.ar(freq) * amp."

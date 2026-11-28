@@ -98,7 +98,13 @@ SuperCollider's file format (version 2) and `b/load-synthdef!` sends with `/d_re
 ```
 
 An input is `[ugen-index output-index]` or `[:const constant-index]`; a UGen's outputs are their
-rates; `:special` is the UGen's special index (for BinaryOpUGen, the operator: 2 is `*`).
+rates (`:scalar`, `:control`, `:audio`, `:demand`); `:special` is the UGen's special index (for
+BinaryOpUGen, the operator: 2 is `*`). A control with several values has a vector,
+`["pans" [-1.0 1.0]]`, and a SynthDef with variants has `:variants`, `[[name values] ...]`.
+
+`(b/decode-synthdefs bytes)` reads a SynthDef file's bytes back into this data, so that
+`synthdef-bytes` gives the same bytes again: a SynthDef written by sclang (below) becomes data
+like any of bomsom's.
 
 Reloading `bomsom.core` keeps the running server. Its C++ (`include/bomsom/server.hpp`) is
 compiled once per process: a change to it needs a new REPL.
@@ -117,7 +123,42 @@ Compiled SynthDefs load with `/d_load`. Sonic Pi's (121 of them in
 `sonic-pi-beep` was tried; a SynthDef that uses UGens outside SuperCollider's own (sc3-plugins)
 fails to load, and `(b/log!)` says which.
 
+### sclang
+
+`bomsom.sclang` starts sclang, SuperCollider's language, as a process of its own whose default
+server (`s`) is this program's. It's the sclang supercollider-sys builds, on its class library,
+so it's the same version as the server and its plugins:
+
+```clojure
+(require '[bomsom.sclang :as sc])
+(sc/start!)                                    ; :started once it sees the server
+(sc/eval! "1 + 2")                             ; => "3", what it posts printed
+(sc/eval! "x = { SinOsc.ar(440, 0, 0.1) }.play")
+(sc/eval! "x.free")
+(sc/eval! "p = Pbind(\\degree, Pseq([0, 2, 4, 7], inf), \\dur, 0.25).play")
+(sc/eval! "p.stop")
+(sc/synthdef "SynthDef(\\pad, { |freq = 220, amp = 0.1| Out.ar(0, Saw.ar(freq) * amp) })")
+;; => {:name "pad" :constants [...] :controls [["freq" 220.0] ["amp" 0.1]] :ugens [...]}
+(b/load-synthdef! *1)
+(sc/stop!)
+```
+
+- `eval!` throws when sclang posts an error (a syntax error, say), with what it posted.
+- `synthdef` gives the SynthDef as bomsom's data, after sclang's own building rules (pseudo-UGens
+  expanded, its optimizations). It can be loaded, changed or shown on a card like any other.
+- `(sc/log)` has everything sclang has posted, routines' later posts too.
+- `start!` opens the server's UDP port when it has none (`(b/open-udp!)`, 57110 or the next
+  free one), and sclang logs in as client 1 of 32: its node ids are far from small ones picked
+  by hand (1000). It also makes sclang's groups (the default group, 1), as sclang does for a
+  server it booted.
+- sclang keeps what a person's sclang keeps in their folder (the startup file, extensions,
+  quarks) in `~/.local/share/bomsom/sclang` (`:home` for another): an installed SuperCollider's
+  are left out. Quarks installed there stay in its config file, which `start!` writes again
+  each time; `:include-paths` adds class folders (sc3-plugins' classes).
+- When the program ends, its input closes and sclang ends too.
+
 ### Other clients
 
-`(b/start! 57110)` also opens UDP port 57110, so sclang or the IDE can use the same server:
+`(b/start! {:udp-port 57110})`, or `(b/open-udp!)` on a running server, opens UDP port 57110, so
+another sclang or SuperCollider's IDE can use the same server:
 `s = Server.remote(\bomsom, NetAddr("127.0.0.1", 57110));` in the IDE.

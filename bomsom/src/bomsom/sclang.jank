@@ -1,0 +1,153 @@
+(ns bomsom.sclang
+  "sclang, SuperCollider's language (supercollider-sys builds it, with its class library), in
+  a process of its own that plays on this program's server: patterns, quarks and the
+  Ambisonic Toolkit live, and SynthDefs written in sclang read back as bomsom's data.
+
+    (b/start!)
+    (sc/start!)                              ; sclang, its default server (s) this one
+    (sc/eval! \"{ SinOsc.ar(440, 0, 0.1) }.play\")
+    (sc/eval! \"Pbind(\\\\degree, Pseq([0, 2, 4], inf), \\\\dur, 0.25).play\")
+    (sc/synthdef \"SynthDef(\\\\pad, { |freq = 220| Out.ar(0, Saw.ar(freq) * 0.1) })\")
+    (sc/stop!)
+
+  sclang compiles supercollider-sys's class library alone, and has a folder of its own for
+  what a person's sclang keeps in theirs (the startup file, extensions, quarks):
+  ~/.local/share/bomsom/sclang, unless start! is given another. An installed
+  SuperCollider's are left out."
+  (:require [clojure.string :as str]
+            [bomsom.core :as b]))
+
+(cpp/raw "#include <bomsom/sclang.hpp>")
+
+(defonce ^:private evaluations (atom 0))
+
+(defn running? [] (cpp/bomsom.sclang.running))
+
+(defn- check-running! []
+  (when-not (running?)
+    (throw (ex-info "sclang isn't running: (sc/start!)" {}))))
+
+(defn log
+  "All that sclang has posted since it started."
+  []
+  (cpp/bomsom.sclang.text 0 -1))
+
+;; sclang's config file: the class folders it compiles.
+
+(defn- included-paths
+  "The includePaths of an sclang config file (as sclang writes it, or as here), but class
+  libraries: what a person added, such as installed quarks."
+  [text]
+  (->> (str/split-lines text)
+       (drop-while #(not (str/starts-with? % "includePaths:")))
+       rest
+       (take-while #(str/starts-with? (str/triml %) "- "))
+       (map #(-> % str/triml (subs 2) str/trim (str/replace #"^[\"']|[\"']$" "")))
+       (remove #(str/ends-with? % "SCClassLibrary"))))
+
+(defn- write-config!
+  "sclang's config file in `home`, written again: supercollider-sys's class library, what the
+  file had besides (Quarks.install adds to it) and `extra`."
+  [home extra]
+  (let [path (str home "/sclang_conf.yaml")
+        kept (when (cpp/bomsom.sclang.exists path) (included-paths (slurp path)))
+        paths (distinct (concat [(cpp/bomsom.sclang.class_library_path)] kept extra))]
+    (spit path (str "includePaths:\n"
+                    (apply str (map #(str "  - \"" % "\"\n") paths))
+                    "excludePaths: []\npostInlineWarnings: false\nexcludeDefaultPaths: true\n"))
+    path))
+
+(defn- posted
+  "sclang's output from `from` until `marker` comes, waited for up to `timeout` ms."
+  [marker from timeout]
+  (let [at (cpp/bomsom.sclang.wait_for marker from timeout)]
+    (cond
+      (= -1 at) (throw (ex-info "sclang didn't answer in time" {:timeout-ms timeout
+                                                                :posted (cpp/bomsom.sclang.text from -1)}))
+      (= -2 at) (throw (ex-info "sclang ended" {:posted (cpp/bomsom.sclang.text from -1)}))
+      :else (cpp/bomsom.sclang.text from at))))
+
+(defn eval!
+  "`code` evaluated by sclang. What it posted meanwhile is printed, and its value is returned as
+  sclang prints it (\"3\" for 1 + 2). Throws when it posted an error. Waits up to :timeout ms
+  (10 s)."
+  ([code] (eval! code {}))
+  ([code {:keys [timeout] :or {timeout 10000}}]
+   (check-running!)
+   (let [marker (str "<<bomsom " (swap! evaluations inc) ">>")
+         from (cpp/bomsom.sclang.size)]
+     ;; The code, run with its value printed (0x0c, as "-> value"), then the marker posted by a
+     ;; command of its own (0x1b), which runs even when the code doesn't compile.
+     (cpp/bomsom.sclang.write (str code (char 12) "\"" marker "\".postln;" (char 27)))
+     (let [lines (str/split-lines (posted marker from timeout))
+           value (last (filter #(str/starts-with? % "-> ") lines))
+           said (str/join "\n" (remove #(identical? % value) lines))
+           error (first (filter #(str/includes? % "ERROR:") lines))]
+       (when-not (str/blank? said)
+         (println (str/trimr said)))
+       (when error
+         (throw (ex-info (str "sclang: " (str/trim error)) {:posted said})))
+       (some-> value (subs 3))))))
+
+(defn start!
+  "Starts sclang, its default server (s) this program's, opening the server's UDP port when it
+  has none (bomsom.core/open-udp!). Waits until sclang has compiled its class library and sees
+  the server. Options: :home, sclang's folder for a person's files
+  (~/.local/share/bomsom/sclang); :include-paths, more class folders (sc3-plugins' classes, a
+  quark's); :timeout, in ms (30 s)."
+  ([] (start! {}))
+  ([{:keys [home include-paths timeout] :or {timeout 30000}}]
+   (if (running?)
+     :already-running
+     (let [port (b/open-udp!)
+           home (or home (str (cpp/bomsom.env "HOME") "/.local/share/bomsom/sclang"))
+           _ (cpp/bomsom.sclang.ensure_dir home)
+           config (write-config! home include-paths)
+           why (cpp/bomsom.sclang.start home config)]
+       (when-not (= "" why)
+         (throw (ex-info why {})))
+       ;; Client 1 of the server's 32: sclang's node ids are then far from small ones picked by
+       ;; hand (1000), which client 0's start at. The options are those of bomsom's server (2
+       ;; outputs, no inputs), for sclang's bus allocator. Once it sees the server, its groups
+       ;; (the default group, 1, which it plays into), made as for a server it booted.
+       (eval! (str "Server.default = s = Server.remote(\\bomsom, NetAddr(\"127.0.0.1\", " port "), "
+                   "ServerOptions.new.numOutputBusChannels_(2).numInputBusChannels_(0).maxLogins_(32), 1); "
+                   "s.doWhenBooted({ s.initTree; s.sync; \"<<bomsom connected>>\".postln }); nil")
+              {:timeout timeout})
+       (posted "<<bomsom connected>>" 0 timeout)
+       :started))))
+
+(defn stop!
+  "sclang asked to quit, then ended if it doesn't. What it started on the server keeps
+  playing."
+  []
+  (when (running?)
+    (cpp/bomsom.sclang.write (str "0.exit;" (char 27)))
+    (cpp/bomsom.sclang.stop 2000))
+  :stopped)
+
+(defn- file-bytes [path]
+  (let [v (#cpp (std.vector char))]
+    (when (cpp/bomsom.sclang.file_bytes path v)
+      (let [p (.data v)]
+        (loop [i 0
+               out (transient [])]
+          (if (< i (.size v))
+            (recur (inc i) (conj! out (bit-and (cpp/cast cpp/int (cpp/aget p (cpp/cast cpp/long i))) 0xff)))
+            (persistent! out)))))))
+
+(defn synthdef
+  "The SynthDef that sclang `code` makes, as bomsom's data: what bomsom.core/synthdef-bytes
+  takes and load-synthdef! loads. sclang has already applied its own building rules (its
+  pseudo-UGens expanded, its optimizations)."
+  [code]
+  (check-running!)
+  (let [path (str (cpp/bomsom.sclang.temp_dir) "/bomsom-synthdef-" (swap! evaluations inc) ".scsyndef")]
+    (try
+      (eval! (str "File.use(\"" path "\", \"wb\", { |f| f.write({\n" code "\n}.value.asBytes) }); nil"))
+      (let [bs (file-bytes path)]
+        (when (empty? bs)
+          (throw (ex-info "sclang wrote no SynthDef" {:path path})))
+        (first (b/decode-synthdefs bs)))
+      (finally
+        (cpp/bomsom.sclang.remove_file path)))))
