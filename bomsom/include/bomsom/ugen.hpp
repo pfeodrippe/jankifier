@@ -19,7 +19,10 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <algorithm>
+#include <map>
 #include <set>
+#include <vector>
 #include <string>
 #include <type_traits>
 
@@ -30,10 +33,13 @@ inline InterfaceTable *ft{};
 
 namespace bomsom::ugen
 {
-  /* The memory of each unit, the same whatever the definition, since a name's size is given
-   * once: the definition's object, and at the end its destructor (that of the definition it was
-   * made with). */
-  inline constexpr size_t unit_bytes{ 2048 };
+  /* What every definition's struct derives from: SCUnit, and the destructor of the definition a
+   * unit was made with, which `destroy_any` (the name's destructor, given to the server once)
+   * calls. In the same place whatever the definition's fields. */
+  struct unit_base : SCUnit
+  {
+    UnitDtorFunc bomsom_destroy{};
+  };
 
   template <typename T>
   void destroy(Unit *u)
@@ -44,18 +50,16 @@ namespace bomsom::ugen
   template <typename T>
   void construct(Unit *u)
   {
-    new(static_cast<T *>(u)) T();
-    UnitDtorFunc const d{ std::is_trivially_destructible<T>::value ? nullptr : &destroy<T> };
-    std::memcpy(reinterpret_cast<char *>(u) + unit_bytes - sizeof d, &d, sizeof d);
+    auto *const t{ new(static_cast<T *>(u)) T() };
+    t->bomsom_destroy = std::is_trivially_destructible<T>::value ? nullptr : &destroy<T>;
   }
 
   inline void destroy_any(Unit *u)
   {
-    UnitDtorFunc d;
-    std::memcpy(&d, reinterpret_cast<char *>(u) + unit_bytes - sizeof d, sizeof d);
-    if(d)
+    auto *const b{ static_cast<unit_base *>(static_cast<SCUnit *>(u)) };
+    if(b->bomsom_destroy)
     {
-      d(u);
+      b->bomsom_destroy(u);
     }
   }
 
@@ -111,7 +115,7 @@ namespace bomsom::ugen
   {
     static constexpr int channels{ 32 };
     static constexpr int samples{ 1024 };
-    alignas(16) char memory[unit_bytes]{};
+    World *world{};
     float zeros[samples]{};
     float scratch[channels][samples]{};
     float *in_bufs[channels]{};
@@ -120,7 +124,8 @@ namespace bomsom::ugen
     Wire *in_wires[channels]{};
     Wire *out_wires[channels]{};
 
-    explicit dummy(World *world)
+    explicit dummy(World *w)
+      : world{ w }
     {
       for(int i{}; i < channels; ++i)
       {
@@ -131,7 +136,12 @@ namespace bomsom::ugen
         in_wires[i] = &wires[i];
         out_wires[i] = &wires[i];
       }
-      auto *const u{ reinterpret_cast<Unit *>(memory) };
+    }
+
+    /* A unit's fields the server would set, in memory where a definition's struct is then made. */
+    void prepare(Unit *u)
+    {
+      std::memset(u, 0, sizeof(Unit));
       u->mWorld = world;
       u->mNumInputs = channels;
       u->mNumOutputs = channels;
@@ -162,12 +172,16 @@ namespace bomsom::ugen
   {
     auto const failed{ failures.load() };
     auto const d{ std::make_unique<dummy>(world) };
+    /* As much memory as the struct, aligned as the server's. */
+    std::vector<std::max_align_t> memory((sizeof(T) + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
     int const block{ world->mFullRate.mBufLength };
     trial t;
     for(int round{}; round < 2; ++round)
     {
+      auto *const raw{ reinterpret_cast<Unit *>(memory.data()) };
+      d->prepare(raw);
       auto const before{ GC_get_total_bytes() };
-      auto *const u{ new(reinterpret_cast<T *>(d->memory)) T() };
+      auto *const u{ new(reinterpret_cast<T *>(raw)) T() };
       auto const started{ GC_get_total_bytes() };
       u->next(block);
       auto const after{ GC_get_total_bytes() };
@@ -182,38 +196,52 @@ namespace bomsom::ugen
     return t;
   }
 
-  inline std::set<std::string> &registered()
+  /* The names registered with the server, and the bytes it gives each of their units. */
+  inline std::map<std::string, size_t> &registered()
   {
-    static std::set<std::string> names;
+    static std::map<std::string, size_t> names;
     return names;
   }
 
   /* The definition T made the one `current` points at (which `dispatch`, the name's constructor,
-   * calls), and the name registered with the server if it isn't yet. An empty string when it
-   * worked, else why not. */
+   * calls), and the name registered with the server if it isn't yet, with `max_bytes` for each
+   * of its units (or T's size if it's larger). The server lays a SynthDef's memory out with that
+   * size when the SynthDef loads, so a name's is given once: a later definition must fit in it.
+   * An empty string when it worked, else why not. */
   template <typename T>
-  jank::runtime::object_ref
-  install(World *world, char const *name, std::atomic<UnitCtorFunc> &current, UnitCtorFunc dispatch)
+  jank::runtime::object_ref install(World *world,
+                                    char const *name,
+                                    std::atomic<UnitCtorFunc> &current,
+                                    UnitCtorFunc dispatch,
+                                    size_t const max_bytes)
   {
-    static_assert(sizeof(T) + sizeof(UnitDtorFunc) <= unit_bytes,
-                  "a UGen's struct is limited to bomsom::ugen::unit_bytes (2048) bytes");
     if(!world)
     {
       return to_jank("the server isn't running: (b/start!)");
     }
     ft = world->ft;
-    current.store(&construct<T>);
-    if(registered().count(name))
+    auto const found{ registered().find(name) };
+    if(found != registered().end())
     {
+      if(sizeof(T) > found->second)
+      {
+        return to_jank("its struct is " + std::to_string(sizeof(T)) + " bytes, and the server gives "
+                       + std::to_string(found->second)
+                       + " to each unit of this name (as many as its first definition asked for, "
+                         ":max-bytes): a larger one needs another name, or the program started again");
+      }
+      current.store(&construct<T>);
       return to_jank("");
     }
+    size_t const bytes{ std::max(max_bytes, sizeof(T)) };
+    current.store(&construct<T>);
     /* Inputs and outputs not given the same memory: a definition may write an output before it
      * has read all of its inputs. */
-    if(!(*ft->fDefineUnit)(name, unit_bytes, dispatch, &destroy_any, kUnitDef_CantAliasInputsToOutputs))
+    if(!(*ft->fDefineUnit)(name, bytes, dispatch, &destroy_any, kUnitDef_CantAliasInputsToOutputs))
     {
       return to_jank(std::string{ "the server has a UGen named " } + name + " already");
     }
-    registered().insert(name);
+    registered()[name] = bytes;
     return to_jank("");
   }
 }

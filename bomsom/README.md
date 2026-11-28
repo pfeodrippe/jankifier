@@ -147,6 +147,8 @@ so it's the same version as the server and its plugins:
 - `synthdef` gives the SynthDef as bomsom's data, after sclang's own building rules (pseudo-UGens
   expanded, its optimizations). It can be loaded, changed or shown on a card like any other.
 - `(sc/log)` has everything sclang has posted, routines' later posts too.
+- The UGens `bomsom.ugen` defines are classes in it (see below), written in its folder;
+  `(sc/recompile!)` compiles its class library again by hand.
 - `start!` opens the server's UDP port when it has none (`(b/open-udp!)`, 57110 or the next
   free one), and sclang logs in as client 1 of 32: its node ids are far from small ones picked
   by hand (1000). It also makes sclang's groups (the default group, 1), as sclang does for a
@@ -223,11 +225,21 @@ Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own
   server once, as a plugin's `load()` would do (through the World's interface table,
   `world->ft`), with a constructor that calls the newest definition's. A name the server has
   already (`SinOsc`) is refused.
-- A unit's struct has at most 2048 bytes (`bomsom::ugen::unit_bytes`): a name's memory per unit
-  is given to the server once, the same for every definition after.
+- **`:max-bytes`** is what the server gives each unit of the name, 2048 unless the name's first
+  definition says otherwise. The server lays out a SynthDef's memory with a UGen's size when the
+  SynthDef loads, and a name keeps its SynthDefs across redefinitions, so the size is given once:
+  a later definition whose struct doesn't fit is refused, saying so, and needs another name (or
+  the program started again).
+- **`:inputs`** (`[[:freq 440.0] :level ...]`, a name and its default, or a name), **`:outputs`**
+  (1) and **`:rates`** (`[:audio :control]`, or `:scalar`) are what sclang's class for it says.
+  `bomsom.sclang` writes a class for each UGen defined (`JankSine.ar(220)`), so sclang's
+  SynthDefs and patterns can use it too. Without `:inputs`, its class takes any inputs, in order.
+  Defining one while sclang runs makes it compile its class library again: its own state
+  (variables, a pattern playing) starts over, and the server's synths keep playing.
 
 `bomsom/test` has the tests, on a running server, each UGen's sound recorded into a buffer, read
-back (`/b_getn`) and measured: `lein with-profile +ci run -m bomsom.test-main`. CI runs them on
+back (`/b_getn`) and measured, sclang's SynthDefs with them too:
+`lein with-profile +ci run -m bomsom.test-main`. CI runs them on
 Linux (JACK's dummy backend) and macOS (BlackHole), `.github/workflows/bomsom.yml`.
 
 ### Giving a program to others

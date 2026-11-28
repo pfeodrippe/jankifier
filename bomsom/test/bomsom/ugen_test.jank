@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [bomsom.core :as b]
+            [bomsom.sclang :as sc]
             [bomsom.ugen :as u]
             [jankifier.core :refer [defcstruct]]))
 
@@ -44,13 +45,16 @@ inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_
   (vec (drop 4 (first (filter #(= "/b_setn" (first %)) (b/replies!))))))
 
 (defn- measure
-  "A recording's peak, frequency (the median period between upward zero crossings) and how many
+  "A recording's peak, its :shape, its mean square over its peak's square (0.5 for a sine, 1 for a
+  square wave, whatever the sample rate), frequency (the median period between upward zero crossings) and how many
   levels (to a hundredth) it takes."
   [xs]
   (let [peak (reduce max 0.0 (map #(abs (double %)) xs))
+        mean-square (/ (reduce + 0.0 (map #(* (double %) (double %)) xs)) (max 1 (count xs)))
         ups (keep-indexed (fn [i [a c]] (when (and (< a 0) (>= c 0)) (+ i (/ a (- a c))))) (partition 2 1 xs))
         periods (sort (map (fn [[a c]] (- c a)) (partition 2 1 ups)))]
     {:peak peak
+     :shape (if (pos? peak) (/ mean-square (* peak peak)) 0.0)
      :frequency (if (seq periods) (/ (rate) (nth periods (quot (count periods) 2))) 0.0)
      :levels (count (distinct (map #(long (* 100 (double %))) xs)))}))
 
@@ -106,10 +110,10 @@ inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_
 (deftest a-sine-in-jank
   (define! `(u/defugen ~'test-sine "TestSine" {:state [[:phase {:default 0.0} :f64]] :next ~sine-next}))
   (b/load-synthdef! (recorder "test-sine-once" "TestSine" false))
-  (let [{:keys [peak frequency levels allocated]} (play-and-measure "test-sine-once" 3001 1000 0)]
+  (let [{:keys [peak frequency shape allocated]} (play-and-measure "test-sine-once" 3001 1000 0)]
     (is (close? 1.0 peak 0.001))
     (is (close? 1000.0 frequency 0.5))
-    (is (< 100 levels))
+    (is (close? 0.5 shape 0.01))
     (testing "nothing allocated in jank's heap on the audio thread"
       (is (= 0 allocated)))))
 
@@ -140,10 +144,10 @@ inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_
       (is (= 0 allocated))))
   (testing "the one started before keeps the first"
     (cpp/bomsom.sleep_ms 200)
-    (let [{:keys [peak frequency levels]} (measure (samples 2))]
+    (let [{:keys [peak frequency shape]} (measure (samples 2))]
       (is (close? 1.0 peak 0.001))
       (is (close? 500.0 frequency 0.5))
-      (is (< 100 levels))))
+      (is (close? 0.5 shape 0.01))))
   (b/send! "/n_free" 3002)
   (b/sync!))
 
@@ -216,3 +220,51 @@ inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_
   (testing "a :next that isn't (fn [u n] ...)"
     (is (str/includes? (str (failure (define! '(bomsom.ugen/defugen test-bad "TestBad" {:next "out(0)[0] = 0;"}))))
                        ":next is (fn [u n] ...)"))))
+
+(defn- fields
+  "`n` fields of 8 bytes, :f0 to :fn-1."
+  [n]
+  (vec (for [i (range n)] [(keyword (str "f" i)) {:default 0.0} :f64])))
+
+(deftest the-room-a-name-has
+  (define! `(u/defugen ~'test-small "TestSmall" {:state ~(fields 1) :next ~'(fn [u n] nil)}))
+  (testing "a definition larger than the first asked room for: refused, and why"
+    (let [why (str (failure (define! `(u/defugen ~'test-small "TestSmall" {:state ~(fields 300) :next ~'(fn [u n] nil)}))))]
+      (is (str/includes? why "the server gives 2048 to each unit of this name"))
+      (is (str/includes? why ":max-bytes"))))
+  (testing "a name whose first definition asks for more"
+    (define! `(u/defugen ~'test-large "TestLarge"
+                {:state ~(into [[:phase {:default 0.0} :f64]] (fields 300))
+                 :max-bytes 4096
+                 :next ~sine-next}))
+    (b/load-synthdef! (recorder "test-large-once" "TestLarge" false))
+    (let [{:keys [peak frequency]} (play-and-measure "test-large-once" 3008 1000 0)]
+      (is (close? 1.0 peak 0.001))
+      (is (close? 1000.0 frequency 0.5)))))
+
+(deftest ugens-in-sclang
+  (define! `(u/defugen ~'test-sc-sine "TestScSine"
+              {:state [[:phase {:default 0.0} :f64]]
+               :inputs [[:freq 440.0]]
+               :next ~sine-next}))
+  (sc/start! {:home (str (cpp/bomsom.sclang.temp_dir) "/bomsom-ugen-test-sclang")})
+  (try
+    (testing "its class"
+      (is (= "audio" (sc/eval! "TestScSine.ar(1000).rate"))))
+    (testing "in a SynthDef sclang writes, which the server plays"
+      (let [d (sc/synthdef "SynthDef(\\test_sc_sine, { |freq = 1000, buf = 0| RecordBuf.ar(TestScSine.ar(freq), buf, loop: 0) })")]
+        (is (some #(= "TestScSine" (:name %)) (:ugens d)))
+        (b/load-synthdef! d)
+        (let [{:keys [peak frequency]} (play-and-measure "test_sc_sine" 3101 1000 0)]
+          (is (close? 1.0 peak 0.001))
+          (is (close? 1000.0 frequency 0.5)))))
+    (testing "a UGen defined while sclang runs, with two outputs: sclang compiles its classes again"
+      (define! '(bomsom.ugen/defugen test-sc-pair "TestScPair"
+                  {:inputs [[:freq 1.0] [:level 0.5]]
+                   :outputs 2
+                   :next (fn [u n] nil)}))
+      (is (= "2" (sc/eval! "TestScPair.ar(1, 0.5).size")))
+      (is (= "audio" (sc/eval! "TestScSine.ar(1000).rate"))))
+    (finally
+      (sc/stop!))))
+

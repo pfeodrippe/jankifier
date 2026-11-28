@@ -31,6 +31,14 @@
   audio rate is n samples ((.in u i)); one at control rate or fixed is a single value
   ((.in0 u i)): reading it as n samples reads past it.
 
+  - :max-bytes is what the server gives each unit of the name (2048 unless its first definition
+    says): the server lays a SynthDef's memory out with it as the SynthDef loads, so it's given
+    once, and every later definition's struct must fit in it.
+  - :inputs ([[:freq 440.0] :level ...], a name and its default, or a name), :outputs (1) and
+    :rates ([:audio :control], or :scalar) are what sclang's class for it says: bomsom.sclang
+    writes one for each UGen defined here, so that sclang's SynthDefs can use it too
+    (JankSine.ar(220)). Without :inputs, its class takes any inputs, in order.
+
   Both run on the server's audio thread. Kept to native values (interop, cpp/ operators), jank
   compiles them to code that allocates nothing. One that allocates in jank's heap (a string, a
   collection) works, but can glitch the sound when the collector runs: defugen says how many bytes
@@ -56,6 +64,28 @@
   "A UGen's name as part of a C++ identifier."
   [server-name]
   (apply str (map (fn [c] (if (re-matches #"[A-Za-z0-9]" (str c)) c \_)) server-name)))
+
+(def default-max-bytes
+  "What the server gives each unit of a UGen name, unless its first definition says otherwise
+  (:max-bytes): every later definition of the name must fit in it."
+  2048)
+
+(defonce ^{:doc "The UGens defined here, by name: {:name :inputs :outputs :rates}, what sclang's
+  classes for them say (bomsom.sclang writes them)."}
+  ugens
+  (atom {}))
+
+(defn- check-inputs [server-name inputs]
+  (when-not (and (vector? inputs)
+                 (every? (fn [i] (or (keyword? i)
+                                     (and (vector? i) (keyword? (first i))
+                                          (<= 1 (count i) 2)
+                                          (or (= 1 (count i)) (number? (second i))))))
+                         inputs))
+    (throw (ex-info (str "defugen " server-name ": :inputs is [[:freq 440.0] :level ...], a name and its"
+                         " default, or a name, each; got " (pr-str inputs))
+                    {:ugen server-name :inputs inputs})))
+  (mapv (fn [i] (if (keyword? i) [i] i)) inputs))
 
 (defn failures
   "How many starts and blocks of UGens defined here threw (the blocks silent for it), since the
@@ -85,8 +115,8 @@
   "The C++ of the definition number `n` of the UGen `server-name`, with the members `members`:
   its struct, whose constructor calls the jank function `init-fn` (when there's one) and whose
   next calls `next-fn` (each [ns name]), and the function that makes it the one the name's synths
-  are made with, registering the name first if needed."
-  [server-name n members init-fn next-fn]
+  are made with, registering the name first if needed, with `max-bytes` for each unit."
+  [server-name n members init-fn next-fn max-bytes]
   (let [id (c-name server-name)
         here (str "bomsom_ugen_" id "_" n)
         var-of (fn [v [ns f]]
@@ -113,7 +143,7 @@ namespace " here "
   inline bomsom::ugen::trial tried{};
   inline jank::runtime::var_ref init_var{ _jank_null{} };
   inline jank::runtime::var_ref next_var{ _jank_null{} };
-  struct unit : SCUnit
+  struct unit : bomsom::ugen::unit_base
   {
     " members "
     unit()
@@ -143,7 +173,7 @@ namespace " here "
     {
       return bomsom::to_jank(\"it threw when it was tried on a unit whose inputs are 0, before the server ran it\");
     }
-    return bomsom::ugen::install<unit>(world, \"" server-name "\", bomsom_ugen_" id "::current, &bomsom_ugen_" id "::dispatch);
+    return bomsom::ugen::install<unit>(world, \"" server-name "\", bomsom_ugen_" id "::current, &bomsom_ugen_" id "::dispatch, " max-bytes ");
   }
 }
 ")))
@@ -160,11 +190,19 @@ namespace " here "
 
 (defmacro defugen
   "The UGen `server-name` (\"JankSine\") defined, or defined again, from `spec`, {:state :init
-  :next} (see the namespace's docstring), and `sym` def'd to {:name server-name :definition n}.
-  The server has to be running."
+  :next :max-bytes :inputs :outputs :rates} (see the namespace's docstring), and `sym` def'd to
+  {:name server-name :definition n}. The server has to be running."
   [sym server-name {:keys [state init next] :as spec}]
-  (when-let [unknown (seq (remove #{:state :init :next} (keys spec)))]
+  (when-let [unknown (seq (remove #{:state :init :next :max-bytes :inputs :outputs :rates} (keys spec)))]
     (throw (ex-info (str "defugen " server-name ": unknown keys " (pr-str unknown)) {:ugen server-name})))
+  (let [{:keys [max-bytes inputs outputs rates] :or {max-bytes default-max-bytes outputs 1 rates [:audio :control]}} spec]
+    (when-not (and (int? max-bytes) (pos? max-bytes))
+      (throw (ex-info (str "defugen " server-name ": :max-bytes is a number of bytes") {:ugen server-name})))
+    (when-not (and (int? outputs) (pos? outputs))
+      (throw (ex-info (str "defugen " server-name ": :outputs is how many it has, 1 or more") {:ugen server-name})))
+    (when-not (and (seq rates) (every? #{:audio :control :scalar} rates))
+      (throw (ex-info (str "defugen " server-name ": :rates are some of :audio :control :scalar") {:ugen server-name})))
+    (when inputs (check-inputs server-name inputs)))
   (let [n (swap! definitions inc)
         here (str "bomsom_ugen_" (c-name server-name) "_" n)
         cpp-fn (fn [f] (symbol "cpp" (str here "." f)))
@@ -172,11 +210,16 @@ namespace " here "
         [[init-u] init-body] (when init (fn-parts :init init 1 server-name))
         next-sym (symbol (str sym "-block-" n))
         init-sym (symbol (str sym "-start-" n))
-        ns-name (str *ns*)]
+        ns-name (str *ns*)
+        interface {:name server-name
+                   :inputs (some->> (:inputs spec) (check-inputs server-name))
+                   :outputs (:outputs spec 1)
+                   :rates (vec (:rates spec [:audio :control]))}]
     `(do
        (cpp/raw ~(definition-cpp server-name n (state-cpp state)
                                  (when init [ns-name (str init-sym)])
-                                 [ns-name (str next-sym)]))
+                                 [ns-name (str next-sym)]
+                                 (:max-bytes spec default-max-bytes)))
        (when-not (b/server-box)
          (throw (ex-info "the server isn't running: (b/start!)" {})))
        ;; (Through eval: the whole form is analyzed before the cpp/raw above is compiled, so its
@@ -204,4 +247,5 @@ namespace " here "
            (println (str ~server-name ": a start allocated " start# " bytes and a block " block#
                          " in jank's heap (a string, a collection?): the collector can then glitch"
                          " the sound. Native values (interop, cpp/ operators) don't."))))
+       (swap! ugens assoc ~server-name '~interface)
        (def ~sym {:name ~server-name :definition ~n}))))

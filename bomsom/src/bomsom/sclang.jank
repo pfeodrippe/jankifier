@@ -10,12 +10,17 @@
     (sc/synthdef \"SynthDef(\\\\pad, { |freq = 220| Out.ar(0, Saw.ar(freq) * 0.1) })\")
     (sc/stop!)
 
+  The UGens bomsom.ugen defines are classes in sclang too (JankSine.ar(220)), which it writes in
+  its folder: when they change while sclang runs, it compiles its class library again (its own
+  state, a pattern playing, starts over; the server's synths keep playing).
+
   sclang compiles supercollider-sys's class library alone, and has a folder of its own for
   what a person's sclang keeps in theirs (the startup file, extensions, quarks):
   ~/.local/share/bomsom/sclang, unless start! is given another. An installed
   SuperCollider's are left out."
   (:require [clojure.string :as str]
-            [bomsom.core :as b]))
+            [bomsom.core :as b]
+            [bomsom.ugen :as u]))
 
 (cpp/raw "#include <bomsom/sclang.hpp>")
 
@@ -45,13 +50,56 @@
        (map #(-> % str/triml (subs 2) str/trim (str/replace #"^[\"']|[\"']$" "")))
        (remove #(str/ends-with? % "SCClassLibrary"))))
 
+;; The UGens bomsom.ugen defined, as sclang classes.
+
+(defn- classes-dir [home] (str home "/classes"))
+
+(defn- sclang-name? [s] (boolean (re-matches #"[A-Z][A-Za-z0-9_]*" s)))
+
+(defn class-source
+  "The sclang class of a UGen bomsom.ugen defined ({:name :inputs :outputs :rates}): its
+  arguments the inputs, with their defaults, in order (any inputs without :inputs); a
+  MultiOutUGen when it has more than one output."
+  [{n :name :keys [inputs outputs rates]}]
+  (let [arg-name (fn [k] (str/replace (name k) "-" "_"))
+        args (when inputs
+               (str/join ", " (map (fn [[k default]] (str (arg-name k) (when (some? default) (str " = " default)))) inputs)))
+        method (fn [selector rate]
+                 (if inputs
+                   (str "\t*" selector " { arg " args "; ^this.multiNew('" rate "'"
+                        (apply str (map (fn [[k]] (str ", " (arg-name k))) inputs)) ") }\n")
+                   (str "\t*" selector " { arg ... inputs; ^this.multiNewList(['" rate "'] ++ inputs) }\n")))]
+    (str n " : " (if (< 1 outputs) "MultiOutUGen" "UGen") " {\n"
+         (when (some #{:audio} rates) (method "ar" "audio"))
+         (when (some #{:control} rates) (method "kr" "control"))
+         (when (some #{:scalar} rates) (method "ir" "scalar"))
+         (when (< 1 outputs)
+           (str "\tinit { arg ... theInputs; inputs = theInputs; ^this.initOutputs(" outputs ", rate) }\n"))
+         "}\n")))
+
+(defn- classes-source []
+  (str "// Written by bomsom.sclang: the UGens bomsom.ugen defined, which this program's server runs\n"
+       "// (jank, in its process).\n\n"
+       (str/join "\n" (map class-source (sort-by :name (filter (comp sclang-name? :name) (vals @u/ugens)))))))
+
+(defn- write-classes!
+  "The UGens' classes written in `home`'s classes folder: true when they changed."
+  [home]
+  (cpp/bomsom.sclang.ensure_dir (classes-dir home))
+  (let [path (str (classes-dir home) "/BomsomUGens.sc")
+        source (classes-source)
+        before (when (cpp/bomsom.sclang.exists path) (slurp path))]
+    (if (= before source)
+      false
+      (do (spit path source) true))))
+
 (defn- write-config!
-  "sclang's config file in `home`, written again: supercollider-sys's class library, what the
-  file had besides (Quarks.install adds to it) and `extra`."
+  "sclang's config file in `home`, written again: supercollider-sys's class library, the UGens'
+  classes (bomsom.ugen's), what the file had besides (Quarks.install adds to it) and `extra`."
   [home extra]
   (let [path (str home "/sclang_conf.yaml")
         kept (when (cpp/bomsom.sclang.exists path) (included-paths (slurp path)))
-        paths (distinct (concat [(cpp/bomsom.sclang.class_library_path)] kept extra))]
+        paths (distinct (concat [(cpp/bomsom.sclang.class_library_path) (classes-dir home)] kept extra))]
     (spit path (str "includePaths:\n"
                     (apply str (map #(str "  - \"" % "\"\n") paths))
                     "excludePaths: []\npostInlineWarnings: false\nexcludeDefaultPaths: true\n"))
@@ -89,6 +137,48 @@
          (throw (ex-info (str "sclang: " (str/trim error)) {:posted said})))
        (some-> value (subs 3))))))
 
+(defonce ^:private session (atom nil))
+
+(defn- connect!
+  "sclang's default server (s) this program's, waited for."
+  [port timeout]
+  ;; Client 1 of the server's 32: sclang's node ids are then far from small ones picked by hand
+  ;; (1000), which client 0's start at. The options are those of bomsom's server (2 outputs, no
+  ;; inputs), for sclang's bus allocator. Once it sees the server, its groups (the default group,
+  ;; 1, which it plays into), made as for a server it booted.
+  (let [from (cpp/bomsom.sclang.size)]
+    (eval! (str "Server.default = s = Server.remote(\\bomsom, NetAddr(\"127.0.0.1\", " port "), "
+                "ServerOptions.new.numOutputBusChannels_(2).numInputBusChannels_(0).maxLogins_(32), 1); "
+                "s.doWhenBooted({ s.initTree; s.sync; \"<<bomsom connected>>\".postln }); nil")
+           {:timeout timeout})
+    (posted "<<bomsom connected>>" from timeout)))
+
+(defn recompile!
+  "sclang's class library compiled again, with the UGens' classes as they are now, and its
+  default server this program's again. Its own state (variables, a pattern playing) starts over;
+  the server's synths keep playing. defugen does it when a UGen's class changes."
+  ([] (recompile! {}))
+  ([{:keys [timeout] :or {timeout 30000}}]
+   (check-running!)
+   (let [{:keys [home port]} @session
+         from (cpp/bomsom.sclang.size)]
+     (write-classes! home)
+     (cpp/bomsom.sclang.write (str (char 24)))
+     (posted "Welcome to SuperCollider" from timeout)
+     (connect! port timeout)
+     :recompiled)))
+
+(defn- on-ugens-changed
+  "A UGen's class changed (bomsom.ugen/ugens): sclang recompiles, when it's running."
+  [_ _ before after]
+  (when (and (running?) @session
+             (not= (map class-source (vals before)) (map class-source (vals after)))
+             (write-classes! (:home @session)))
+    (println "sclang: compiling its class library again, for the UGens' classes (its own state starts over)")
+    (recompile!)))
+
+(add-watch u/ugens ::classes #'on-ugens-changed)
+
 (defn start!
   "Starts sclang, its default server (s) this program's, opening the server's UDP port when it
   has none (bomsom.core/open-udp!). Waits until sclang has compiled its class library and sees
@@ -102,19 +192,13 @@
      (let [port (b/open-udp!)
            home (or home (str (cpp/bomsom.env "HOME") "/.local/share/bomsom/sclang"))
            _ (cpp/bomsom.sclang.ensure_dir home)
+           _ (write-classes! home)
            config (write-config! home include-paths)
            why (cpp/bomsom.sclang.start home config)]
        (when-not (= "" why)
          (throw (ex-info why {})))
-       ;; Client 1 of the server's 32: sclang's node ids are then far from small ones picked by
-       ;; hand (1000), which client 0's start at. The options are those of bomsom's server (2
-       ;; outputs, no inputs), for sclang's bus allocator. Once it sees the server, its groups
-       ;; (the default group, 1, which it plays into), made as for a server it booted.
-       (eval! (str "Server.default = s = Server.remote(\\bomsom, NetAddr(\"127.0.0.1\", " port "), "
-                   "ServerOptions.new.numOutputBusChannels_(2).numInputBusChannels_(0).maxLogins_(32), 1); "
-                   "s.doWhenBooted({ s.initTree; s.sync; \"<<bomsom connected>>\".postln }); nil")
-              {:timeout timeout})
-       (posted "<<bomsom connected>>" 0 timeout)
+       (reset! session {:home home :port port})
+       (connect! port timeout)
        :started))))
 
 (defn stop!
