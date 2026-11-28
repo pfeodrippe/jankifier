@@ -157,6 +157,16 @@ so it's the same version as the server and its plugins:
   each time; `:include-paths` adds class folders (sc3-plugins' classes).
 - When the program ends, its input closes and sclang ends too.
 
+### Giving a program to others
+
+A program made with bomsom runs on machines with neither jank nor SuperCollider once it's
+compiled ahead of time and bundled with supercollider-sys's `bundle.bb`. The bundle carries
+libscsynth, the plugins, sclang and its class library, and the libraries the program links. See
+"Distributing a program" in [supercollider-sys's README](../supercollider-sys/README.md). It's
+GPL-3.0-or-later, like SuperCollider. A program that serves a REPL (a cards window you connect an
+editor to) needs jank's compiler to evaluate, so the program you give away has a `-main` that
+plays without one.
+
 ### Other clients
 
 `(b/start! {:udp-port 57110})`, or `(b/open-udp!)` on a running server, opens UDP port 57110, so
