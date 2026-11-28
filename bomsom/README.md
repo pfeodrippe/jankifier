@@ -157,6 +157,49 @@ so it's the same version as the server and its plugins:
   each time; `:include-paths` adds class folders (sc3-plugins' classes).
 - When the program ends, its input closes and sclang ends too.
 
+### UGens from the REPL
+
+`bomsom.ugen` defines a UGen in C++ from the REPL, and the server in this process has it from then
+on as it has SinOsc: a SynthDef names it like any other.
+
+```clojure
+(require '[bomsom.ugen :as u])
+(u/defugen jank-sine "JankSine"
+  {:state "double phase = 0;"
+   :next  "float const freq = in0(0); float *o = out(0);
+           for (int i = 0; i < n; ++i) {
+             o[i] = std::sin(phase);
+             phase += 2 * M_PI * freq / sampleRate();
+           }"})
+;; => #'user/jank-sine, {:name "JankSine" :definition 1}
+
+(b/load-synthdef! {:name "jank-sine" :constants [0.0] :controls [["freq" 440.0]]
+                   :ugens [{:name "Control" :rate :control :inputs [] :outputs [:control]}
+                           {:name "JankSine" :rate :audio :inputs [[0 0]] :outputs [:audio]}
+                           {:name "Out" :rate :audio :inputs [[:const 0] [1 0] [1 0]] :outputs []}]})
+(b/send! "/s_new" "jank-sine" -1 0 0 "freq" 330)
+```
+
+- A definition is the body of a struct deriving from `SCUnit`, SuperCollider's C++ plugin
+  class (`SC_PlugIn.hpp`): `:state` its members, `:init` what its constructor does first, `:next`
+  what it computes for a block of `n` samples (1 at control rate), with `in(i)`, `in0(i)`,
+  `out(i)`, `sampleRate()`, `bufferSize()`. An input at audio rate is `n` samples (`in(i)`); one
+  at control rate or fixed is a single value (`in0(i)`).
+- jank's JIT compiles it, and the server calls it on its audio thread at native speed. So it
+  doesn't allocate (`RTAlloc` is the server's real-time allocator), lock or call jank, and a bug
+  in it (reading out of bounds) takes the whole program down, window and sound included.
+- Evaluating a definition again changes what synths started afterwards run; those already
+  running keep the code they started with. The name is registered with the server once, as a
+  plugin's `load()` would do (through the World's interface table, `world->ft`), with a
+  constructor that calls the newest definition's. A name the server has already (`SinOsc`) is
+  refused.
+- A definition's struct has at most 2048 bytes (`bomsom::ugen::unit_bytes`): a name's memory per
+  unit is given to the server once, the same for every definition after.
+
+Tried on a running server, its sound recorded into buffers and read back (`/b_getn`): the sine
+at 1000 Hz (peak 1.0); defined again as a square wave of half the level, a new synth had it
+(peak 0.5, 2 levels) while a synth started before kept the sine (500 Hz asked, 500.0 measured).
+
 ### Giving a program to others
 
 A program made with bomsom runs on machines with neither jank nor SuperCollider once it's

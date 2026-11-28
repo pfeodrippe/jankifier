@@ -1,0 +1,92 @@
+(ns bomsom.ugen
+  "UGens written from the REPL in C++ and run by this program's server, which then has them as
+  it has SinOsc: a SynthDef names them like any UGen.
+
+    (b/start!)
+    (u/defugen jank-sine \"JankSine\"
+      {:state \"double phase = 0;\"
+       :next  \"float const freq = in0(0); float *o = out(0);
+               for (int i = 0; i < n; ++i) {
+                 o[i] = std::sin(phase);
+                 phase += 2 * M_PI * freq / sampleRate();
+               }\"})
+
+  A definition is the body of a struct deriving from SCUnit, SuperCollider's C++ plugin class
+  (SC_PlugIn.hpp: in(i), out(i), in0(i), sampleRate(), bufferSize(), mWorld...): :state its
+  members, :init what its constructor does first, :next what it computes for each block, n samples
+  (n is 1 at control rate). Before the first block it computes one sample, as SuperCollider's own
+  UGens do. Its inputs are a SynthDef's, in order, and its outputs as many as the SynthDef says.
+  An input at audio rate is n samples (in(i)); one at control rate or fixed is a single value,
+  in0(i) (reading it as n samples reads past it).
+
+  Evaluating a definition again changes what synths started afterwards run; those running keep
+  theirs. The C++ is compiled by jank's JIT, so it runs at native speed on the server's audio
+  thread: it must not allocate (RTAlloc is the server's real-time allocator), lock, or call jank."
+  (:require [bomsom.core :as b]))
+
+(cpp/raw "#include <bomsom/ugen.hpp>")
+
+;; Each evaluation's C++ goes in a namespace of its own (a definition evaluated again is another
+;; struct for the compiler).
+(defonce ^:private definitions (atom 0))
+
+(defn c-name
+  "A UGen's name as part of a C++ identifier."
+  [server-name]
+  (apply str (map (fn [c] (if (re-matches #"[A-Za-z0-9]" (str c)) c \_)) server-name)))
+
+(defn definition-cpp
+  "The C++ of the definition number `n` of the UGen `server-name`: its struct and the function
+  that makes it the one the name's synths are made with, registering the name first if needed."
+  [server-name n {:keys [state init next]}]
+  (let [id (c-name server-name)
+        here (str "bomsom_ugen_" id "_" n)]
+    (str "
+#ifndef BOMSOM_UGEN_" id "
+#define BOMSOM_UGEN_" id "
+namespace bomsom_ugen_" id "
+{
+  inline std::atomic<UnitCtorFunc> current{};
+  inline void dispatch(Unit *u) { current.load()(u); }
+}
+#endif
+namespace " here "
+{
+  struct unit : SCUnit
+  {
+    " state "
+    unit()
+    {
+      " init "
+      set_calc_function<unit, &unit::next>();
+      next(1);
+    }
+    void next(int n)
+    {
+      " next "
+    }
+  };
+  inline jank::runtime::object_ref install(World *world)
+  {
+    return bomsom::ugen::install<unit>(world, \"" server-name "\", bomsom_ugen_" id "::current, &bomsom_ugen_" id "::dispatch);
+  }
+}
+")))
+
+(defmacro defugen
+  "The UGen `server-name` (\"JankSine\") defined, or defined again, from the C++ in `spec`
+  ({:state :init :next}, strings), and `sym` def'd to {:name server-name :definition n}. The
+  server has to be running."
+  [sym server-name spec]
+  (let [n (swap! definitions inc)
+        install (symbol "cpp" (str "bomsom_ugen_" (c-name server-name) "_" n ".install"))]
+    `(do
+       (cpp/raw ~(definition-cpp server-name n spec))
+       (when-not (b/server-box)
+         (throw (ex-info "the server isn't running: (b/start!)" {})))
+       ;; (Through eval: the whole form is analyzed before the cpp/raw above is compiled, so
+       ;; its namespace isn't there yet for a call written here.)
+       (let [why# (eval '(~install (cpp/unbox (:* ~'World) (bomsom.core/server-box))))]
+         (when-not (= "" why#)
+           (throw (ex-info why# {:ugen ~server-name}))))
+       (def ~sym {:name ~server-name :definition ~n}))))
