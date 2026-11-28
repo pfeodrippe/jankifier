@@ -1,7 +1,9 @@
 # supercollider-sys built and its example run, on Linux x86-64 (jank's apt package) and macOS on
 # Apple Silicon (jank's tarball, what Homebrew installs). The example renders a score with no
-# audio device and fails unless it gets the 1000 Hz sine it asked for, so it checks the build,
-# the plugins and jank calling SuperCollider's C API.
+# audio device and fails unless it gets the 1000 Hz sine it asked for, from a SynthDef written
+# by hand and one sclang wrote, so it checks the build, the plugins, sclang and jank calling
+# SuperCollider's C API. Then it's compiled ahead of time and bundled (bundle.bb), and the
+# bundle runs again with jank and the build moved away: what a machine it's given to has.
 name: supercollider-sys
 
 on:
@@ -31,8 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: SuperCollider's sources, with the four of its submodules the build needs
+      - name: SuperCollider's sources, with the four of its submodules the build needs, and libsndfile's
         run: |
+          git submodule update --init supercollider-sys/lib/libsndfile
           git submodule update --init supercollider-sys/lib/supercollider
           git -C supercollider-sys/lib/supercollider submodule update --init \
             external_libraries/nova-simd external_libraries/nova-tt \
@@ -46,13 +49,14 @@ jobs:
           curl -s https://ppa.jank-lang.org/KEY.gpg | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/jank.gpg >/dev/null
           echo "deb [signed-by=/etc/apt/trusted.gpg.d/jank.gpg] https://ppa.jank-lang.org $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/jank.list
           sudo apt-get update
-          # scsynth's audio API on Linux is JACK; libsndfile for sound files, FFTW for its FFTs.
-          sudo apt-get install -y jank cmake ninja-build pkg-config libjack-jackd2-dev libsndfile1-dev libfftw3-dev
+          # scsynth's audio API on Linux is JACK, FFTW for its FFTs (libsndfile is built with
+          # supercollider-sys); patchelf for bundle.bb.
+          sudo apt-get install -y jank cmake ninja-build pkg-config libjack-jackd2-dev libfftw3-dev patchelf
 
       - name: Install jank and the build's libraries (Homebrew, jank's tarball)
         if: runner.os == 'macOS'
         run: |
-          brew install cmake ninja libsndfile boost libzip zlib
+          brew install cmake ninja boost libzip zlib
           specs/install-jank-main.sh
           # lein-jank runs `jank` from the PATH.
           mkdir -p "$HOME/bin"
@@ -83,3 +87,31 @@ jobs:
           # (unprivileged user namespaces): the build runs outside it there. On macOS it runs
           # inside, as it does for a person.
           if [ "$RUNNER_OS" = Linux ]; then lein run --disable-sandbox; else lein run; fi
+
+      - name: Compile the example ahead of time and bundle it
+        run: |
+          cd supercollider-sys/example
+          if [ "$RUNNER_OS" = Linux ]; then lein jank compile --disable-sandbox; else lein jank compile; fi
+          bb ../bundle.bb target/debug/example "$RUNNER_TEMP/dist"
+
+      - name: Run the bundle with jank and the build moved away
+        run: |
+          # The build's own SuperCollider files and jank itself: neither is on a machine the
+          # bundle is given to.
+          mv supercollider-sys/example/target "$RUNNER_TEMP/example-target"
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get remove -y jank
+            ldd "$RUNNER_TEMP/dist/example/example"
+          else
+            mv "$HOME/.local/share/jank" "$RUNNER_TEMP/jank-moved-away"
+          fi
+          cd "$RUNNER_TEMP"
+          DYLD_PRINT_LIBRARIES=1 dist/example/example > out.log 2> libs.log || { cat out.log libs.log; exit 1; }
+          cat out.log
+          grep -F "SuperCollider's files: $RUNNER_TEMP/dist/example/supercollider" out.log
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Every library it loaded: the system's or the bundle's.
+            outside=$(grep -o 'dyld\[[0-9]*\]: <[^>]*> [^ ]*' libs.log | awk '{print $3}' \
+              | grep -v -e '^/usr/lib/' -e '^/System/' -e "^$RUNNER_TEMP/dist/" | sort -u || true)
+            if [ -n "$outside" ]; then echo "loaded from outside the bundle: $outside"; exit 1; fi
+          fi
