@@ -10,7 +10,10 @@
             [jankifier.core :refer [defcstruct]]))
 
 (cpp/raw "inline double bomsom_ugen_test_rate(World *w) { return w->mSampleRate; }
-inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_total_bytes()); }")
+inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_total_bytes()); }
+inline double bomsom_ugen_test_value{};
+inline void bomsom_ugen_test_set_value(double x) { bomsom_ugen_test_value = x; }
+inline double bomsom_ugen_test_get_value() { return bomsom_ugen_test_value; }")
 
 (def frames 4800)
 
@@ -362,3 +365,99 @@ inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_
         (is (= 0 allocated)))))
   (b/send! "/notify" 0)
   (b/sync!))
+
+(def level-next
+  '(fn [u n]
+     (let [o (.out u 0)]
+       (loop [i (cpp/int 0)]
+         (when (cpp/< i n)
+           (cpp/= (cpp/aget o i) (.-level u))
+           (recur (cpp/+ i (cpp/int 1))))))))
+
+(deftest unit-commands
+  (let [said (with-out-str
+               (define! `(u/defugen ~'test-cmd "TestCmd"
+                           {:state [[:level {:default 0.25} :f32]]
+                            :commands {"level" (~'fn [~'u ~'args] (cpp/= (.-level ~'u) (.getf ~'args)))}
+                            :next ~level-next})))]
+    (is (not (str/includes? said "allocated"))))
+  (let [d (recorder "test-cmd-loop" "TestCmd" true)
+        index (u/ugen-index d "TestCmd")]
+    (is (= 1 index))
+    (b/load-synthdef! d)
+    (b/send! "/s_new" "test-cmd-loop" 3401 0 0 "buf" 2)
+    (b/sync!)
+    (cpp/bomsom.sleep_ms 150)
+    (is (every? #(close? 0.25 % 0.0001) (samples 2)))
+    (testing "/u_cmd to the running synth"
+      (u/command! 3401 index "level" 0.75)
+      (cpp/bomsom.sleep_ms 150)
+      (is (every? #(close? 0.75 % 0.0001) (samples 2))))
+    (testing "defined again (the same layout): its commands, a new one too, reach the running synth"
+      (define! `(u/defugen ~'test-cmd "TestCmd"
+                  {:state [[:level {:default 0.25} :f32]]
+                   :commands {"level" (~'fn [~'u ~'args] (cpp/= (.-level ~'u) (cpp/* (cpp/float 2.0) (.getf ~'args))))
+                              "half" (~'fn [~'u ~'args] (cpp/= (.-level ~'u) (cpp/* (cpp/float 0.5) (.-level ~'u))))}
+                   :next ~level-next}))
+      (u/command! 3401 index "level" 0.3)
+      (cpp/bomsom.sleep_ms 150)
+      (is (every? #(close? 0.6 % 0.0001) (samples 2)))
+      (u/command! 3401 index "half")
+      (cpp/bomsom.sleep_ms 150)
+      (is (every? #(close? 0.3 % 0.0001) (samples 2))))
+    (b/send! "/n_free" 3401)
+    (b/sync!)))
+
+(defonce command-log (atom []))
+
+(deftest a-command-in-stages
+  (reset! command-log [])
+  (define! '(bomsom.ugen/defcmd test-sum "testSum"
+              {:nrt (fn [args]
+                      (swap! bomsom.ugen-test/command-log conj [:nrt args])
+                      (double (reduce + (filter number? args))))
+               :rt (fn [value] (cpp/bomsom_ugen_test_set_value value))
+               :done (fn [value] (swap! bomsom.ugen-test/command-log conj [:done value]))}))
+  (b/replies!)
+  (b/send! "/cmd" "testSum" 1 2.5 "x" 3)
+  (b/sync!)
+  (testing ":nrt with the arguments, as jank data, :rt with what it returned, then :done"
+    (is (= [[:nrt [1 2.5 "x" 3]] [:done 6.5]] @command-log))
+    (is (= 6.5 (cpp/bomsom_ugen_test_get_value))))
+  (testing "the server's /done"
+    (is (some #(= ["/done" "testSum"] %) (b/replies!))))
+  (testing "defined again"
+    (define! '(bomsom.ugen/defcmd test-sum "testSum"
+                {:nrt (fn [args] (* 10.0 (count args)))
+                 :rt (fn [value] (cpp/bomsom_ugen_test_set_value value))}))
+    (b/send! "/cmd" "testSum" 1 2)
+    (b/sync!)
+    (is (= 20.0 (cpp/bomsom_ugen_test_get_value)))))
+
+(deftest a-buffer-generator
+  (define! '(bomsom.ugen/defbufgen test-ramp "testRamp"
+              (fn [buf args]
+                (let [[frames scale] args]
+                  (bomsom.ugen/buf-alloc! buf 1 frames 48000.0)
+                  (let [data (.-data buf)]
+                    (dotimes [i frames]
+                      (cpp/= (cpp/aget data (cpp/cast cpp/long i))
+                             (cpp/cast cpp/float (* scale (/ (double i) frames))))))))))
+  (b/send! "/b_alloc" 3 16 1)
+  (b/sync!)
+  (b/replies!)
+  (b/send! "/b_gen" 3 "testRamp" 100 2.0)
+  (b/sync!)
+  (testing "the buffer given another size, and filled"
+    (b/send! "/b_query" 3)
+    (b/sync!)
+    (let [replies (b/replies!)]
+      (is (some #(= ["/done" "/b_gen" 3] %) replies))
+      (is (some #(= ["/b_info" 3 100 1] (take 4 %)) replies)))
+    (b/send! "/b_getn" 3 0 100)
+    (b/sync!)
+    (let [xs (vec (drop 4 (first (filter #(= "/b_setn" (first %)) (b/replies!)))))]
+      (is (= 100 (count xs)))
+      (is (close? 0.0 (first xs) 0.0001))
+      (is (close? 1.0 (nth xs 50) 0.0001))
+      (is (close? 1.98 (peek xs) 0.0001)))))

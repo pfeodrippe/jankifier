@@ -203,6 +203,10 @@ The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
   (`(.in u i)`); one at control rate or fixed is a single value (`(.in0 u i)`).
 - **`:free`**, `(fn [u] ...)`, is what it does as it ends, when its synth is freed (optional):
   giving back its real-time memory.
+- **`:commands`**, `{"level" (fn [u args] ...)}`, are what a unit does for a `/u_cmd`, on the
+  audio thread like `:next`. `args` is the message's `sc_msg_iter`: `(.getf args)`,
+  `(.geti args)`, `(.gets args)`. `(u/command! node (u/ugen-index synthdef "JankSine") "level"
+  0.5)` sends one; sclang's `s.sendMsg(\u_cmd, node, index, \level, 0.5)` too.
 
 The plugin API's functions are macros in `bomsom.ugen`, called with the unit, compiled to the C++
 call with nothing boxed:
@@ -217,6 +221,35 @@ call with nothing boxed:
 | `clear-outputs!` | Its outputs zeroed for `n` samples |
 
 The rest of the interface table is the global `ft` (`cpp/ft`), as a plugin's.
+
+#### Work on the server's non-real-time thread
+
+A plugin does slow work (reading files, large allocations, computing tables) in an asynchronous
+command, whose stages alternate between the server's non-real-time thread and the audio thread.
+`bomsom.ugen` has two:
+
+```clojure
+;; /cmd "loadTable" "table.wav": read on the non-real-time thread, put in place on the audio thread.
+(u/defcmd load-table "loadTable"
+  {:nrt (fn [args] (read-table (first args)))       ; args as jank data: ["table.wav"]
+   :rt (fn [table] (cpp/my_set_table table))         ; native values only, as in :next
+   :done (fn [table] (forget-old-table!))})          ; non-real-time again
+;; the server then replies ["/done" "loadTable"]
+
+;; /b_gen bufnum "ramp" frames scale: a buffer filled, or given another size, then swapped in.
+(u/defbufgen ramp "ramp"
+  (fn [buf [frames scale]]
+    (u/buf-alloc! buf 1 frames 48000.0)
+    (dotimes [i frames]
+      (cpp/= (cpp/aget (.-data buf) (cpp/cast cpp/long i))
+             (cpp/cast cpp/float (* scale (/ (double i) frames)))))))
+```
+
+Their jank code runs on a thread of jank's, which the collector knows: the server's
+non-real-time thread hands it the work and waits, as it waits for a disk, so the server's other
+asynchronous commands (`/b_alloc`, `/d_recv`) stay in order with them, and the code can allocate.
+It mustn't wait for the server itself (`b/sync!`): the server waits for it. Both can be defined
+again, like `defugen`. sclang's `Buffer.gen` and `s.sendMsg(\cmd, ...)` reach them too.
 
 Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own, called from
 `:init` or `:next`. The rest of what to know:
@@ -236,7 +269,8 @@ Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own
   `(u/failures)`, as a last resort.
 - A bug in them (reading out of bounds through a pointer) takes the whole program down, window
   and sound included.
-- Evaluating a definition again changes what synths started afterwards run, and what the running
+- Evaluating a definition again changes what synths started afterwards run, its commands
+  included, and what the running
   ones run from their next block, when its state is laid out as theirs: the same fields and types,
   whatever their defaults (a `defcstruct` as `:state`, the same one, not defined again). Their
   state is kept, and their `:init` isn't run again: a sine changed while it plays keeps its phase.

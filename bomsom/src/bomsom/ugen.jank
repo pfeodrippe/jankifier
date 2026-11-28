@@ -28,6 +28,14 @@
     int (1 at control rate).
   - :free, (fn [u] ...), is what it does as it ends (its synth freed): giving back its real-time
     memory. Optional.
+  - :commands, {\"name\" (fn [u args] ...)}, are what a unit does for a /u_cmd (/u_cmd node
+    index \"name\" args..., command! here), on the audio thread as :next: args an sc_msg_iter,
+    (.getf args), (.geti args), (.gets args). defugen tries each once with no arguments.
+
+  What a plugin does on the server's non-real-time thread has macros of its own: defcmd, a
+  /cmd in stages (the work, then its result put in place on the audio thread), and defbufgen, a
+  /b_gen filling a buffer. Their jank code runs on a thread of jank's, which the server's waits
+  for, so it can allocate.
 
   The plugin API's functions are macros here, called with the unit: rt-alloc, rt-floats,
   rt-doubles and rt-free (the server's real-time memory, for delay lines and tables: allocated in
@@ -145,6 +153,19 @@
   (let [k (layout-key state)]
     (get (swap! layouts (fn [m] (if (contains? m k) m (assoc m k (inc (count m)))))) k)))
 
+(defonce ^:private command-indexes (atom {}))
+
+(defn command-index
+  "The index of the /u_cmd command `command` among those of the UGen `server-name`, the same for
+  every definition of it."
+  [server-name command]
+  (let [k [server-name command]]
+    (get (swap! command-indexes
+                (fn [m] (if (contains? m k)
+                          m
+                          (assoc m k (count (filter #(= server-name (first %)) (keys m)))))))
+         k)))
+
 (defn definition-cpp
   "The C++ of the definition number `n` of the UGen `server-name`, with the members `members`
   (laid out as `layout` says): its struct, whose constructor calls the jank function `init-fn`
@@ -152,9 +173,12 @@
   one; each [ns name]), and the function that makes it the one the name's synths are made with,
   and the running units of its layout run, registering the name first if needed, with
   `max-bytes` for each unit."
-  [server-name n members layout init-fn next-fn free-fn max-bytes]
+  [server-name n members layout init-fn next-fn free-fn max-bytes commands]
   (let [id (c-name server-name)
         here (str "bomsom_ugen_" id "_" n)
+        ;; [[command index [ns fn]] ...]
+        slots (when (seq commands) (inc (apply max (map second commands))))
+        by-index (into {} (map (fn [[_ i _]] [i true]) commands))
         var-of (fn [v [ns f]]
                  (str "    " v " = jank::runtime::__rt_ctx->find_var(\"" ns "\", \"" f "\");
     if(!" v ".is_some())
@@ -172,18 +196,42 @@ namespace bomsom_ugen_" id "
   inline bomsom::ugen::live table{};
 }
 #endif
+" (apply str (for [[_ i _] commands]
+               (str "#ifndef BOMSOM_UGEN_" id "_COMMAND_" i "
+#define BOMSOM_UGEN_" id "_COMMAND_" i "
+namespace bomsom_ugen_" id "
+{
+  inline void command_" i "(Unit *u, sc_msg_iter *args) { bomsom::ugen::run_command(u, " i ", args); }
+}
+#endif
+"))) "
 namespace " here "
 {
   struct unit;
   inline unit *current_unit{};
   inline int current_n{};
+  inline sc_msg_iter *current_args{};
   inline bomsom::ugen::trial tried{};
   inline jank::runtime::var_ref init_var{ _jank_null{} };
   inline jank::runtime::var_ref next_var{ _jank_null{} };
   inline jank::runtime::var_ref free_var{ _jank_null{} };
   inline void block(Unit *u, int n);
   inline void end(Unit *u);
-  inline bomsom::ugen::live_entry const entry{ " layout "ULL, &block, " (if free-fn "&end" "nullptr") ", &bomsom_ugen_" id "::table };
+" (apply str (for [[_ i _] commands]
+               (str "  inline jank::runtime::var_ref command_var_" i "{ _jank_null{} };
+  inline void command_" i "(Unit *u, sc_msg_iter *args);
+"))) (if slots
+       (str "  inline UnitCmdFunc const commands[]{ "
+            (apply str (interpose ", " (for [i (range slots)] (if (by-index i) (str "&command_" i) "nullptr"))))
+            " };
+  inline char const *const command_names[]{ " (apply str (interpose ", " (for [[c _ _] commands] (pr-str c)))) " };
+  inline UnitCmdFunc const command_handlers[]{ "
+            (apply str (interpose ", " (for [[_ i _] commands] (str "&bomsom_ugen_" id "::command_" i))))
+            " };
+")
+       "  inline char const *const *command_names{};
+  inline UnitCmdFunc const *command_handlers{};
+") "  inline bomsom::ugen::live_entry const entry{ " layout "ULL, &block, " (if free-fn "&end" "nullptr") ", &bomsom_ugen_" id "::table, " (if slots "commands" "nullptr") ", " (or slots 0) " };
   struct unit : bomsom::ugen::unit_base
   {
     " members "
@@ -208,24 +256,34 @@ namespace " here "
   {
     bomsom::ugen::call_init(static_cast<unit *>(static_cast<SCUnit *>(u)), free_var, current_unit);
   }
+" (apply str (for [[_ i _] commands]
+               (str "  inline void command_" i "(Unit *u, sc_msg_iter *args)
+  {
+    current_args = args;
+    bomsom::ugen::call_init(static_cast<unit *>(static_cast<SCUnit *>(u)), command_var_" i ", current_unit);
+    current_args = nullptr;
+  }
+"))) "
   inline unit *current() { return current_unit; }
   inline int count() { return current_n; }
+  inline sc_msg_iter *args() { return current_args; }
   inline int64_t start_bytes() { return tried.start_bytes; }
   inline int64_t block_bytes() { return tried.block_bytes; }
   inline int64_t end_bytes() { return tried.end_bytes; }
+  inline int64_t command_bytes() { return tried.command_bytes; }
   inline jank::runtime::object_ref install(World *world)
   {
     if(!world)
     {
       return bomsom::to_jank(\"the server isn't running: (b/start!)\");
     }
-" (when init-fn (var-of "init_var" init-fn)) (var-of "next_var" next-fn) (when free-fn (var-of "free_var" free-fn)) "
-    tried = bomsom::ugen::warm_up<unit>(world, current_unit, current_n);
+" (when init-fn (var-of "init_var" init-fn)) (var-of "next_var" next-fn) (when free-fn (var-of "free_var" free-fn)) (apply str (for [[_ i f] commands] (var-of (str "command_var_" i) f))) "
+    tried = bomsom::ugen::warm_up<unit>(world, current_unit, current_n, &entry);
     if(tried.threw)
     {
       return bomsom::to_jank(\"it threw when it was tried on a unit whose inputs are 0, before the server ran it\");
     }
-    return bomsom::ugen::install<unit>(world, \"" server-name "\", bomsom_ugen_" id "::current, &bomsom_ugen_" id "::dispatch, " max-bytes ", &entry);
+    return bomsom::ugen::install<unit>(world, \"" server-name "\", bomsom_ugen_" id "::current, &bomsom_ugen_" id "::dispatch, " max-bytes ", &entry, command_names, command_handlers, " (count commands) ");
   }
 }
 ")))
@@ -235,7 +293,7 @@ namespace " here "
   [k form arity server-name]
   (when-not (and (seq? form) (= 'fn (first form)) (vector? (second form))
                  (= arity (count (second form))))
-    (throw (ex-info (str "defugen " server-name ": " k " is (fn [" (if (= 2 arity) "u n" "u") "] ...), got "
+    (throw (ex-info (str "defugen " server-name ": " k " is (fn [" (cond (string? k) "u args" (= 2 arity) "u n" :else "u") "] ...), got "
                          (pr-str form))
                     {:ugen server-name k form})))
   [(second form) (drop 2 form)])
@@ -244,8 +302,8 @@ namespace " here "
   "The UGen `server-name` (\"JankSine\") defined, or defined again, from `spec`, {:state :init
   :next :max-bytes :inputs :outputs :rates} (see the namespace's docstring), and `sym` def'd to
   {:name server-name :definition n}. The server has to be running."
-  [sym server-name {:keys [state init next free] :as spec}]
-  (when-let [unknown (seq (remove #{:state :init :next :free :max-bytes :inputs :outputs :rates} (keys spec)))]
+  [sym server-name {:keys [state init next free commands] :as spec}]
+  (when-let [unknown (seq (remove #{:state :init :next :free :commands :max-bytes :inputs :outputs :rates} (keys spec)))]
     (throw (ex-info (str "defugen " server-name ": unknown keys " (pr-str unknown)) {:ugen server-name})))
   (let [{:keys [max-bytes inputs outputs rates] :or {max-bytes default-max-bytes outputs 1 rates [:audio :control]}} spec]
     (when-not (and (int? max-bytes) (pos? max-bytes))
@@ -254,7 +312,9 @@ namespace " here "
       (throw (ex-info (str "defugen " server-name ": :outputs is how many it has, 1 or more") {:ugen server-name})))
     (when-not (and (seq rates) (every? #{:audio :control :scalar} rates))
       (throw (ex-info (str "defugen " server-name ": :rates are some of :audio :control :scalar") {:ugen server-name})))
-    (when inputs (check-inputs server-name inputs)))
+    (when inputs (check-inputs server-name inputs))
+    (when-not (and (or (nil? commands) (map? commands)) (every? string? (keys commands)))
+      (throw (ex-info (str "defugen " server-name ": :commands is {\"name\" (fn [u args] ...) ...}") {:ugen server-name}))))
   (let [n (swap! definitions inc)
         here (str "bomsom_ugen_" (c-name server-name) "_" n)
         cpp-fn (fn [f] (symbol "cpp" (str here "." f)))
@@ -264,6 +324,11 @@ namespace " here "
         next-sym (symbol (str sym "-block-" n))
         init-sym (symbol (str sym "-start-" n))
         free-sym (symbol (str sym "-end-" n))
+        ;; [[command index sym params body] ...]
+        command-fns (vec (for [[command form] (sort-by key commands)]
+                           (let [[[cu ca] body] (fn-parts (str ":commands " command) form 2 server-name)]
+                             [command (command-index server-name command)
+                              (symbol (str sym "-command-" (c-name command) "-" n)) [cu ca] body])))
         ns-name (str *ns*)
         interface {:name server-name
                    :inputs (some->> (:inputs spec) (check-inputs server-name))
@@ -274,7 +339,8 @@ namespace " here "
                                  (when init [ns-name (str init-sym)])
                                  [ns-name (str next-sym)]
                                  (when free [ns-name (str free-sym)])
-                                 (:max-bytes spec default-max-bytes)))
+                                 (:max-bytes spec default-max-bytes)
+                                 (mapv (fn [[c i f]] [c i [ns-name (str f)]]) command-fns)))
        (when-not (b/server-box)
          (throw (ex-info "the server isn't running: (b/start!)" {})))
        ;; (Through eval: the whole form is analyzed before the cpp/raw above is compiled, so its
@@ -293,6 +359,14 @@ namespace " here "
                       (let [~free-u (~(cpp-fn "current"))]
                         ~@free-body
                         nil)))])
+       ~@(for [[command _ f [cu ca] body] command-fns]
+           `(eval '(defn ~f
+                     ~(str "Does the command " command " to a unit of " server-name " (definition " n ").")
+                     []
+                     (let [~cu (~(cpp-fn "current"))
+                           ~ca (~(cpp-fn "args"))]
+                       ~@body
+                       nil))))
        (eval '(defn ~next-sym
                 ~(str "Computes a block of " server-name " (definition " n ").")
                 []
@@ -305,10 +379,11 @@ namespace " here "
            (throw (ex-info (str ~server-name ": " why#) {:ugen ~server-name}))))
        (let [start# (eval '(~(cpp-fn "start_bytes")))
              block# (eval '(~(cpp-fn "block_bytes")))
-             end# (eval '(~(cpp-fn "end_bytes")))]
-         (when (or (pos? start#) (pos? block#) (pos? end#))
+             end# (eval '(~(cpp-fn "end_bytes")))
+             commands# (eval '(~(cpp-fn "command_bytes")))]
+         (when (or (pos? start#) (pos? block#) (pos? end#) (pos? commands#))
            (println (str ~server-name ": a start allocated " start# " bytes, a block " block#
-                         " and an end " end# " in jank's heap (a string, a collection?): the"
+                         ", an end " end# " and its commands " commands# " in jank's heap (a string, a collection?): the"
                          " collector can then glitch the sound. Native values (interop, cpp/"
                          " operators) don't."))))
        (swap! ugens assoc ~server-name '~interface)
@@ -378,3 +453,192 @@ namespace " here "
   "The unit's outputs zeroed for `n` samples (ClearUnitOutputs)."
   [u n]
   (list 'cpp/bomsom.ugen.clear_outputs u n))
+
+(defmacro buf-alloc!
+  "The buffer a defbufgen fills given `frames` frames of `channels` channels at `rate` (fBufAlloc,
+  only there), its data zeroed: 0 when it worked."
+  [buf channels frames rate]
+  (list 'cpp/bomsom.ugen.buf_alloc buf channels frames rate))
+
+(defn message-args
+  "The arguments of the message being handled on this thread (a /cmd's, a /b_gen's), as jank
+  data: numbers and strings (a blob is nil). For jank's thread: it allocates."
+  []
+  (let [it (cpp/bomsom.ugen.nrt_args)]
+    (loop [out []]
+      (let [kind (int (cpp/bomsom.ugen.arg_kind it))]
+        (case kind
+          0 out
+          1 (recur (conj out (cpp/bomsom.ugen.arg_int it)))
+          2 (recur (conj out (cpp/bomsom.ugen.arg_float it)))
+          3 (recur (conj out (cpp/bomsom.ugen.arg_string it)))
+          4 (recur (conj out (cpp/bomsom.ugen.arg_double it)))
+          5 (recur (conj out (cpp/bomsom.ugen.arg_int64 it)))
+          (do (cpp/bomsom.ugen.arg_skip it)
+              (recur (conj out nil))))))))
+
+(defn- stage-parts [what k form name]
+  (when-not (and (seq? form) (= 'fn (first form)) (vector? (second form)) (= 1 (count (second form))))
+    (throw (ex-info (str what " " name ": " k " is (fn [" (if (= :nrt k) "args" "value") "] ...), got " (pr-str form))
+                    {:name name k form})))
+  [(first (second form)) (drop 2 form)])
+
+(defn command-cpp
+  "The C++ of the definition number `n` of the /cmd `command`: its stages' jank functions (each
+  [ns name], or nil) and the function that makes it the one the command runs."
+  [command n nrt-fn rt-fn done-fn]
+  (let [here (str "bomsom_cmd_" (c-name command) "_" n)
+        var-of (fn [field [ns f]]
+                 (str "    entry." field " = jank::runtime::__rt_ctx->find_var(\"" ns "\", \"" f "\");
+    if(!entry." field ".is_some())
+    {
+      return bomsom::to_jank(\"the jank function " ns "/" f " isn't there\");
+    }
+"))]
+    (str "
+namespace " here "
+{
+  inline bomsom::ugen::command_entry entry{};
+  inline jank::runtime::object_ref install(World *world)
+  {
+" (var-of "nrt" nrt-fn) (when rt-fn (var-of "rt" rt-fn)) (when done-fn (var-of "done" done-fn)) "
+    entry.has_rt = " (if rt-fn "true" "false") ";
+    entry.has_done = " (if done-fn "true" "false") ";
+    return bomsom::ugen::define_command(world, " (pr-str command) ", &entry);
+  }
+}
+")))
+
+(defmacro defcmd
+  "The server's command `command` (/cmd \"name\" args...) defined, or defined again, from `spec`,
+  its stages, as a plugin's asynchronous command has them, and `sym` def'd to {:command
+  :definition}:
+
+  - :nrt, (fn [args] ...), on the server's non-real-time thread (jank's thread, which it waits
+    for): args, the command's arguments as jank data ([1 \"file.wav\" 0.5]). It can allocate,
+    read files, take its time. What it returns goes to the next stages.
+  - :rt, (fn [value] ...), optional, on the audio thread: what :nrt returned put in place (native
+    values only, as in :next).
+  - :done, (fn [value] ...), optional, on the non-real-time thread again: letting go of what :rt
+    replaced.
+
+  Then the server replies [\"/done\" command] to whoever sent it. Commands run one at a time, in
+  the order they came, with the server's other asynchronous commands (/b_alloc, /d_recv...).
+  :nrt and :done must not wait for the server (b/sync!): it waits for them."
+  [sym command {:keys [nrt rt done] :as spec}]
+  (when-let [unknown (seq (remove #{:nrt :rt :done} (keys spec)))]
+    (throw (ex-info (str "defcmd " command ": unknown keys " (pr-str unknown)) {:command command})))
+  (when-not nrt
+    (throw (ex-info (str "defcmd " command ": :nrt is (fn [args] ...)") {:command command})))
+  (let [n (swap! definitions inc)
+        ns-name (str *ns*)
+        [nrt-arg nrt-body] (stage-parts "defcmd" :nrt nrt command)
+        [rt-arg rt-body] (when rt (stage-parts "defcmd" :rt rt command))
+        [done-arg done-body] (when done (stage-parts "defcmd" :done done command))
+        nrt-sym (symbol (str sym "-nrt-" n))
+        rt-sym (symbol (str sym "-rt-" n))
+        done-sym (symbol (str sym "-done-" n))
+        install (symbol "cpp" (str "bomsom_cmd_" (c-name command) "_" n ".install"))]
+    `(do
+       (cpp/raw ~(command-cpp command n [ns-name (str nrt-sym)]
+                              (when rt [ns-name (str rt-sym)])
+                              (when done [ns-name (str done-sym)])))
+       (when-not (b/server-box)
+         (throw (ex-info "the server isn't running: (b/start!)" {})))
+       (eval '(defn ~nrt-sym
+                ~(str "Stage 2 of " command " (definition " n "), on jank's thread.")
+                []
+                (let [~nrt-arg (message-args)]
+                  ~@nrt-body)))
+       ~@(when rt
+           [`(eval '(defn ~rt-sym
+                      ~(str "Stage 3 of " command " (definition " n "), on the audio thread.")
+                      []
+                      (let [~rt-arg (cpp/bomsom.ugen.rt_value)]
+                        ~@rt-body
+                        nil)))])
+       ~@(when done
+           [`(eval '(defn ~done-sym
+                      ~(str "Stage 4 of " command " (definition " n "), on jank's thread.")
+                      []
+                      (let [~done-arg (cpp/bomsom.ugen.nrt_value)]
+                        ~@done-body
+                        nil)))])
+       (let [why# (eval '(~install (cpp/unbox (:* ~'World) (bomsom.core/server-box))))]
+         (when-not (= "" why#)
+           (throw (ex-info (str ~command ": " why#) {:command ~command}))))
+       (def ~sym {:command ~command :definition ~n}))))
+
+(defn bufgen-cpp
+  "The C++ of the definition number `n` of the buffer generator `generator` (/b_gen), whose jank
+  function is `gen-fn` ([ns name])."
+  [generator n gen-fn]
+  (let [id (c-name generator)
+        here (str "bomsom_bufgen_" id "_" n)
+        [ns f] gen-fn]
+    (str "
+#ifndef BOMSOM_BUFGEN_" id "
+#define BOMSOM_BUFGEN_" id "
+namespace bomsom_bufgen_" id "
+{
+  inline std::atomic<bomsom::ugen::bufgen_entry const *> current{};
+  inline void dispatch(World *world, SndBuf *buf, sc_msg_iter *args) { bomsom::ugen::run_bufgen(current.load(), world, buf, args); }
+}
+#endif
+namespace " here "
+{
+  inline bomsom::ugen::bufgen_entry entry{};
+  inline jank::runtime::object_ref install(World *world)
+  {
+    entry.gen = jank::runtime::__rt_ctx->find_var(\"" ns "\", \"" f "\");
+    if(!entry.gen.is_some())
+    {
+      return bomsom::to_jank(\"the jank function " ns "/" f " isn't there\");
+    }
+    return bomsom::ugen::define_bufgen(world, " (pr-str generator) ", bomsom_bufgen_" id "::current, &entry, &bomsom_bufgen_" id "::dispatch);
+  }
+}
+")))
+
+(defmacro defbufgen
+  "The buffer generator `generator` (/b_gen bufnum \"name\" args...) defined, or defined again,
+  as `f`, (fn [buf args] ...), and `sym` def'd to {:generator :definition}. It runs on the
+  server's non-real-time thread (jank's thread, which it waits for): buf, a SndBuf*, a copy of the
+  buffer ((.-data buf), (.-frames buf), (.-channels buf)), which it fills or gives another size
+  (buf-alloc!), and args the message's arguments after the name as jank data. It can allocate.
+  The server then puts the buffer in place on the audio thread and replies [\"/done\" \"/b_gen\"
+  bufnum]. sclang's Buffer.gen and b.sendMsg(\\b_gen, ...) reach it too."
+  [sym generator f]
+  (when-not (and (seq? f) (= 'fn (first f)) (vector? (second f)) (= 2 (count (second f))))
+    (throw (ex-info (str "defbufgen " generator ": it's (fn [buf args] ...), got " (pr-str f)) {:generator generator})))
+  (let [n (swap! definitions inc)
+        ns-name (str *ns*)
+        [[buf-arg args-arg] & body] (rest f)
+        gen-sym (symbol (str sym "-gen-" n))
+        install (symbol "cpp" (str "bomsom_bufgen_" (c-name generator) "_" n ".install"))]
+    `(do
+       (cpp/raw ~(bufgen-cpp generator n [ns-name (str gen-sym)]))
+       (when-not (b/server-box)
+         (throw (ex-info "the server isn't running: (b/start!)" {})))
+       (eval '(defn ~gen-sym
+                ~(str "Fills a buffer for " generator " (definition " n "), on jank's thread.")
+                []
+                (let [~buf-arg (cpp/bomsom.ugen.bufgen_buf)
+                      ~args-arg (message-args)]
+                  ~@body
+                  nil)))
+       (let [why# (eval '(~install (cpp/unbox (:* ~'World) (bomsom.core/server-box))))]
+         (when-not (= "" why#)
+           (throw (ex-info (str ~generator ": " why#) {:generator ~generator}))))
+       (def ~sym {:generator ~generator :definition ~n}))))
+
+(defn ugen-index
+  "The index of the first UGen named `ugen` in `synthdef` (a map b/load-synthdef! takes): what
+  /u_cmd names it by."
+  [synthdef ugen]
+  (first (keep-indexed (fn [i u] (when (= ugen (:name u)) i)) (:ugens synthdef))))
+
+(defn command!
+  "The /u_cmd `command` sent to the UGen at `index` (ugen-index) of the synth `node`, with `args`."
+  [node index command & args]
+  (apply b/send! "/u_cmd" node index command args))

@@ -16,6 +16,8 @@
 #include <SC_PlugIn.hpp>
 
 #include <atomic>
+#include <condition_variable>
+#include <pthread.h>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -53,14 +55,17 @@ namespace bomsom::ugen
   using block_func = void (*)(Unit *, int);
   using end_func = void (*)(Unit *);
 
-  /* A definition, for the units of its name whose state has its layout: its block and its end
-   * (:free, or nullptr). */
+  /* A definition, for the units of its name whose state has its layout: its block, its end
+   * (:free, or nullptr) and its commands (/u_cmd), by the index their names have for the UGen's
+   * name (nullptr for one it hasn't). */
   struct live_entry
   {
     uint64_t layout{};
     block_func block{};
     end_func end{};
     live *owner{};
+    UnitCmdFunc const *commands{};
+    int command_count{};
   };
 
   inline constexpr int live_layouts{ 16 };
@@ -163,6 +168,24 @@ namespace bomsom::ugen
     t->bomsom_destroy = std::is_trivially_destructible<T>::value ? nullptr : &destroy<T>;
   }
 
+  /* (No thread_local here: jank's code, compiled apart from this header's, doesn't see the same
+   * one. What a thread hands its jank code is in a global of that thread's: the audio thread's,
+   * jank's thread's, a definition's.) */
+
+  /* The command `index` of the unit's name, its definition's (the newest of its layout): what the
+   * name's /u_cmd handler, registered with the server once, calls. Nothing when that definition
+   * hasn't it. */
+  inline void run_command(Unit *u, int const index, sc_msg_iter *args)
+  {
+    auto *const b{ static_cast<unit_base *>(static_cast<SCUnit *>(u)) };
+    refresh(b);
+    auto const *const e{ b->bomsom_entry };
+    if(index < e->command_count && e->commands[index])
+    {
+      e->commands[index](u, args);
+    }
+  }
+
   /* A unit of a name ending: its definition's end (:free), then its struct's destructor. */
   inline void destroy_any(Unit *u)
   {
@@ -181,18 +204,18 @@ namespace bomsom::ugen
     }
   }
 
-  /* Whether this thread is trying a definition (warm_up, on the REPL's thread): the plugin API's
-   * functions below then leave the server alone (its real-time allocator isn't for this thread),
-   * so that what a trial does stays in memory of its own. */
-  inline thread_local bool trying{};
+  /* Whether `u` is a trial's (warm_up's, on the REPL's thread), which no synth has: the plugin
+   * API's functions below then leave the server alone (its real-time allocator isn't for this
+   * thread), so that what a trial does stays in memory of its own. */
+  inline bool trying(Unit const *u) { return !u->mParent; }
 
   /* `bytes` of the server's real-time memory, zeroed (RTAlloc): nullptr when it has none left.
    * In a trial, the C library's. Given back with rt_free, in :free. */
   inline void *rt_alloc(Unit *u, int64_t bytes)
   {
     auto const n{ static_cast<size_t>(bytes) };
-    void *const p{ trying ? std::calloc(1, n) : (*ft->fRTAlloc)(u->mWorld, n) };
-    if(p && !trying)
+    void *const p{ trying(u) ? std::calloc(1, n) : (*ft->fRTAlloc)(u->mWorld, n) };
+    if(p && !trying(u))
     {
       std::memset(p, 0, n);
     }
@@ -216,7 +239,7 @@ namespace bomsom::ugen
     {
       return;
     }
-    if(trying)
+    if(trying(u))
     {
       std::free(p);
       return;
@@ -229,10 +252,10 @@ namespace bomsom::ugen
    * frames, samples, samplerate. In a trial, a silent one of its own (1 channel, 1024 frames). */
   inline SndBuf *buffer(Unit *u, double fbufnum)
   {
-    if(trying)
+    if(trying(u))
     {
-      static thread_local float silence[1024]{};
-      static thread_local SndBuf scratch{};
+      static float silence[1024]{};
+      static SndBuf scratch{};
       scratch.data = silence;
       scratch.channels = 1;
       scratch.frames = 1024;
@@ -254,7 +277,7 @@ namespace bomsom::ugen
   /* What a UGen's done action does to its synth (2 frees it; DoneAction). Nothing in a trial. */
   inline void done(Unit *u, int64_t action)
   {
-    if(!trying && u->mParent)
+    if(!trying(u))
     {
       (*ft->fDoneAction)(static_cast<int>(action), u);
     }
@@ -267,7 +290,7 @@ namespace bomsom::ugen
    * and `value`, as SendTrig sends. Nothing in a trial. */
   inline void send_trigger(Unit *u, int64_t id, double value)
   {
-    if(!trying && u->mParent)
+    if(!trying(u))
     {
       (*ft->fSendTrigger)(&u->mParent->mNode, static_cast<int>(id), static_cast<float>(value));
     }
@@ -277,9 +300,9 @@ namespace bomsom::ugen
    * trial one of its own. */
   inline RGen &rgen(Unit *u)
   {
-    if(trying || !u->mParent)
+    if(trying(u))
     {
-      static thread_local RGen own{ [] {
+      static RGen own{ [] {
         RGen r;
         r.init(1);
         return r;
@@ -303,8 +326,8 @@ namespace bomsom::ugen
     }
   }
 
-  /* Blocks whose jank code threw: its outputs were zeroed for them. The server's audio thread
-   * must not see an exception. */
+  /* Starts, blocks, commands and stages whose jank code threw (a block's outputs zeroed for it).
+   * The server's threads must not see an exception. */
   inline std::atomic<int64_t> failures{};
 
   inline int64_t failure_count() { return failures.load(); }
@@ -402,8 +425,9 @@ namespace bomsom::ugen
      * block: the collector's count, so another thread allocating meanwhile counts too. */
     int64_t start_bytes{};
     int64_t block_bytes{};
-    /* And by its end (:free). */
+    /* And by its end (:free), and its commands (each called once, with no arguments). */
     int64_t end_bytes{};
+    int64_t command_bytes{};
     bool threw{};
   };
 
@@ -411,10 +435,9 @@ namespace bomsom::ugen
    * jank's functions, the second measures (see trial). Whether it threw isn't counted among the
    * failures. */
   template <typename T>
-  trial warm_up(World *world, T *&current, int &count)
+  trial warm_up(World *world, T *&current, int &count, live_entry const *entry)
   {
     auto const failed{ failures.load() };
-    trying = true;
     auto const d{ std::make_unique<dummy>(world) };
     /* As much memory as the struct, aligned as the server's. */
     std::vector<std::max_align_t> memory((sizeof(T) + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
@@ -429,18 +452,50 @@ namespace bomsom::ugen
       auto const started{ GC_get_total_bytes() };
       static_cast<T *>(static_cast<SCUnit *>(raw))->next(block);
       auto const after{ GC_get_total_bytes() };
+      static char const nothing[4]{};
+      for(int i{}; i < entry->command_count; ++i)
+      {
+        if(entry->commands[i])
+        {
+          sc_msg_iter empty{ 0, nothing };
+          entry->commands[i](raw, &empty);
+        }
+      }
+      auto const commanded{ GC_get_total_bytes() };
       destroy_any(raw);
       auto const ended{ GC_get_total_bytes() };
       t.start_bytes = static_cast<int64_t>(started - before);
       t.block_bytes = static_cast<int64_t>(after - started);
-      t.end_bytes = static_cast<int64_t>(ended - after);
+      t.command_bytes = static_cast<int64_t>(commanded - after);
+      t.end_bytes = static_cast<int64_t>(ended - commanded);
     }
     t.threw = failures.load() > failed;
     failures.store(failed);
-    trying = false;
     current = nullptr;
     count = 0;
     return t;
+  }
+
+  /* The /u_cmd commands `names` of the UGen `ugen` registered with the server, each with its
+   * handler (the name's, which runs a unit's definition's), those it hasn't yet. */
+  inline jank::runtime::object_ref
+  define_commands(char const *ugen, char const *const *names, UnitCmdFunc const *handlers, int const total)
+  {
+    static std::set<std::string> defined;
+    for(int i{}; i < total; ++i)
+    {
+      std::string const key{ std::string{ ugen } + "/" + names[i] };
+      if(defined.count(key))
+      {
+        continue;
+      }
+      if(!(*ft->fDefineUnitCmd)(ugen, names[i], handlers[i]))
+      {
+        return to_jank(std::string{ "the server didn't take its command " } + names[i]);
+      }
+      defined.insert(key);
+    }
+    return to_jank("");
   }
 
   /* The names registered with the server, and the bytes it gives each of their units. */
@@ -462,7 +517,10 @@ namespace bomsom::ugen
                                     std::atomic<UnitCtorFunc> &current,
                                     UnitCtorFunc dispatch,
                                     size_t const max_bytes,
-                                    live_entry const *entry)
+                                    live_entry const *entry,
+                                    char const *const *command_names,
+                                    UnitCmdFunc const *command_handlers,
+                                    int const command_total)
   {
     if(!world)
     {
@@ -481,7 +539,7 @@ namespace bomsom::ugen
       }
       entry->owner->publish(entry);
       current.store(&construct<T>);
-      return to_jank("");
+      return define_commands(name, command_names, command_handlers, command_total);
     }
     size_t const bytes{ std::max(max_bytes, sizeof(T)) };
     current.store(&construct<T>);
@@ -493,6 +551,408 @@ namespace bomsom::ugen
     }
     registered()[name] = bytes;
     entry->owner->publish(entry);
+    return define_commands(name, command_names, command_handlers, command_total);
+  }
+
+  /* A thread of jank's, which the collector knows (made with GC_pthread_create), where the jank
+   * code meant for the server's non-real-time thread runs: that thread, scsynth's, hands it the
+   * work and waits, as it waits for a disk. jank code doesn't run on scsynth's thread itself: it
+   * would have to be registered with the collector, and jank's thread-local state ends badly
+   * when such a thread unregisters. Only one job at a time, in the order they came. */
+  struct jank_thread
+  {
+    std::mutex callers;
+    std::mutex m;
+    std::condition_variable cv;
+    void (*job)(void *){};
+    void *arg{};
+    bool done{};
+    bool started{};
+  };
+
+  inline jank_thread &worker()
+  {
+    static jank_thread w;
+    return w;
+  }
+
+  inline void *worker_loop(void *)
+  {
+    auto &w{ worker() };
+    for(;;)
+    {
+      std::unique_lock<std::mutex> lock{ w.m };
+      w.cv.wait(lock, [&] { return w.job != nullptr; });
+      auto *const f{ w.job };
+      auto *const a{ w.arg };
+      lock.unlock();
+      f(a);
+      lock.lock();
+      w.job = nullptr;
+      w.done = true;
+      w.cv.notify_all();
+    }
+    return nullptr;
+  }
+
+  /* The thread started, once (on the REPL's thread, as a command is defined). */
+  inline void start_worker()
+  {
+    auto &w{ worker() };
+    std::lock_guard<std::mutex> lock{ w.m };
+    if(w.started)
+    {
+      return;
+    }
+    pthread_t thread{};
+    if(GC_pthread_create(&thread, nullptr, &worker_loop, nullptr) == 0)
+    {
+      GC_pthread_detach(thread);
+      w.started = true;
+    }
+  }
+
+  /* `f(arg)` run on jank's thread, waited for. */
+  inline void on_jank_thread(void (*f)(void *), void *arg)
+  {
+    auto &w{ worker() };
+    std::lock_guard<std::mutex> one{ w.callers };
+    std::unique_lock<std::mutex> lock{ w.m };
+    w.job = f;
+    w.arg = arg;
+    w.done = false;
+    w.cv.notify_all();
+    w.cv.wait(lock, [&] { return w.done; });
+  }
+
+  /* An argument of `it`'s message: what it is (0 none left, 1 an int, 2 a float, 3 a string, 4 a
+   * double, 5 a 64-bit int, 6 a blob, skipped), and its value. */
+  inline int arg_kind(sc_msg_iter *it)
+  {
+    if(!it || it->remain() <= 0)
+    {
+      return 0;
+    }
+    switch(it->nextTag('f'))
+    {
+      case 'i':
+        return 1;
+      case 'f':
+        return 2;
+      case 's':
+      case 'S':
+        return 3;
+      case 'd':
+        return 4;
+      case 'h':
+      case 't':
+        return 5;
+      case 'b':
+        return 6;
+      default:
+        return 0;
+    }
+  }
+
+  inline int64_t arg_int(sc_msg_iter *it) { return it->geti(); }
+
+  inline double arg_float(sc_msg_iter *it) { return it->getf(); }
+
+  inline double arg_double(sc_msg_iter *it) { return it->getd(); }
+
+  inline int64_t arg_int64(sc_msg_iter *it) { return it->gett(); }
+
+  inline jank::runtime::object_ref arg_string(sc_msg_iter *it)
+  {
+    char const *const s{ it->gets() };
+    return to_jank(s ? s : "");
+  }
+
+  inline void arg_skip(sc_msg_iter *it) { it->skipb(); }
+
+  /* A /cmd's definition: its stages' jank functions (:nrt, :rt and :done). */
+  struct command_entry
+  {
+    jank::runtime::var_ref nrt{ _jank_null{} };
+    jank::runtime::var_ref rt{ _jank_null{} };
+    jank::runtime::var_ref done{ _jank_null{} };
+    bool has_rt{};
+    bool has_done{};
+  };
+
+  /* A /cmd name the server has: its newest definition, and its name for the /done reply. */
+  struct command_slot
+  {
+    std::string name;
+    std::atomic<command_entry const *> current{};
+  };
+
+  /* One /cmd being done: its definition, its arguments (copied, with their types), and what :nrt
+   * returned, in memory the collector scans, from :nrt to :done (both on jank's thread). */
+  struct invocation
+  {
+    command_entry const *entry{};
+    command_slot const *slot{};
+    jank::runtime::object_ref *value{};
+    int size{};
+    char bytes[4]{};
+  };
+
+  /* What jank's thread hands the jank code it runs (one job at a time): a /cmd's or /b_gen's
+   * arguments, the value :nrt returned (for :done), the buffer a /b_gen fills. And the value for
+   * :rt, on the audio thread. */
+  inline sc_msg_iter *nrt_args_now{};
+  inline jank::runtime::object_ref *nrt_value_now{};
+  inline SndBuf *bufgen_buf_now{};
+  inline jank::runtime::object_ref *rt_value_now{};
+
+  inline sc_msg_iter *nrt_args() { return nrt_args_now; }
+
+  inline jank::runtime::object_ref nrt_value()
+  {
+    return nrt_value_now ? *nrt_value_now : jank::runtime::object_ref{ _jank_null{} };
+  }
+
+  inline jank::runtime::object_ref rt_value()
+  {
+    return rt_value_now ? *rt_value_now : jank::runtime::object_ref{ _jank_null{} };
+  }
+
+  inline SndBuf *bufgen_buf() { return bufgen_buf_now; }
+
+  struct stage_job
+  {
+    invocation *inv{};
+    bool ok{};
+  };
+
+  /* Stage 2, on the server's non-real-time thread: :nrt on jank's thread, with the arguments. */
+  inline bool command_nrt(World *, void *data)
+  {
+    stage_job j{ static_cast<invocation *>(data), false };
+    on_jank_thread(
+      [](void *p) {
+        auto &j{ *static_cast<stage_job *>(p) };
+        sc_msg_iter it{ j.inv->size, j.inv->bytes };
+        nrt_args_now = &it;
+        try
+        {
+          auto const v{ j.inv->entry->nrt->call() };
+          auto *const cell{ static_cast<jank::runtime::object_ref *>(
+            GC_MALLOC_UNCOLLECTABLE(sizeof(jank::runtime::object_ref))) };
+          new(cell) jank::runtime::object_ref{ v };
+          j.inv->value = cell;
+          j.ok = true;
+        }
+        catch(...)
+        {
+          failures.fetch_add(1);
+        }
+        nrt_args_now = nullptr;
+      },
+      &j);
+    return j.ok;
+  }
+
+  /* Stage 3, on the audio thread: :rt with the value. Always on to stage 4, which lets the
+   * value go. */
+  inline bool command_rt(World *, void *data)
+  {
+    auto *const inv{ static_cast<invocation *>(data) };
+    if(inv->entry->has_rt)
+    {
+      rt_value_now = inv->value;
+      try
+      {
+        inv->entry->rt->call();
+      }
+      catch(...)
+      {
+        failures.fetch_add(1);
+      }
+      rt_value_now = nullptr;
+    }
+    return true;
+  }
+
+  /* Stage 4, on the non-real-time thread: :done on jank's thread, then the value let go. The
+   * server then replies [/done name] to whoever sent the /cmd. */
+  inline bool command_done(World *, void *data)
+  {
+    stage_job j{ static_cast<invocation *>(data), true };
+    on_jank_thread(
+      [](void *p) {
+        auto &j{ *static_cast<stage_job *>(p) };
+        nrt_value_now = j.inv->value;
+        if(j.inv->entry->has_done)
+        {
+          try
+          {
+            j.inv->entry->done->call();
+          }
+          catch(...)
+          {
+            failures.fetch_add(1);
+          }
+        }
+        nrt_value_now = nullptr;
+        if(j.inv->value)
+        {
+          j.inv->value->~object_ref();
+          GC_FREE(j.inv->value);
+          j.inv->value = nullptr;
+        }
+      },
+      &j);
+    return true;
+  }
+
+  /* After the last stage, on the audio thread: the invocation's memory given back. */
+  inline void command_cleanup(World *world, void *data) { (*ft->fRTFree)(world, data); }
+
+  /* A /cmd for one of the names defined here, on the audio thread: its arguments copied with
+   * their types (an sc_msg_iter reads them again on jank's thread) and its stages started. */
+  inline void command_dispatch(World *world, void *user, sc_msg_iter *args, void *reply)
+  {
+    auto const *const slot{ static_cast<command_slot const *>(user) };
+    auto const *const entry{ slot->current.load() };
+    if(!entry)
+    {
+      return;
+    }
+    char const *const tags{ args->tags ? args->tags + args->count : nullptr };
+    size_t const tag_length{ tags ? std::strlen(tags) : 0 };
+    size_t const tag_bytes{ tags ? ((tag_length + 2 + 3) & ~static_cast<size_t>(3)) : 0 };
+    size_t const data_bytes{ args->remain() };
+    size_t const size{ tag_bytes + data_bytes };
+    void *const space{ (*ft->fRTAlloc)(world, sizeof(invocation) + size) };
+    if(!space)
+    {
+      return;
+    }
+    auto *const inv{ new(space) invocation{} };
+    inv->entry = entry;
+    inv->slot = slot;
+    inv->size = static_cast<int>(size);
+    std::memset(inv->bytes, 0, size + 4);
+    if(tags)
+    {
+      inv->bytes[0] = ',';
+      std::memcpy(inv->bytes + 1, tags, tag_length);
+    }
+    std::memcpy(inv->bytes + tag_bytes, args->rdpos, data_bytes);
+    (*ft->fDoAsynchronousCommand)(world,
+                                  reply,
+                                  slot->name.c_str(),
+                                  inv,
+                                  &command_nrt,
+                                  &command_rt,
+                                  &command_done,
+                                  &command_cleanup,
+                                  0,
+                                  nullptr);
+  }
+
+  /* The /cmd `name` defined, or defined again, as `entry`: registered with the server the first
+   * time. An empty string when it worked, else why not. */
+  inline jank::runtime::object_ref define_command(World *world, char const *name, command_entry const *entry)
+  {
+    if(!world)
+    {
+      return to_jank("the server isn't running: (b/start!)");
+    }
+    ft = world->ft;
+    start_worker();
+    static std::map<std::string, std::unique_ptr<command_slot>> slots;
+    auto &slot{ slots[name] };
+    if(!slot)
+    {
+      slot = std::make_unique<command_slot>();
+      slot->name = name;
+      slot->current.store(entry);
+      if(!(*ft->fDefinePlugInCmd)(name, &command_dispatch, slot.get()))
+      {
+        slots.erase(name);
+        return to_jank(std::string{ "the server didn't take the command " } + name);
+      }
+      return to_jank("");
+    }
+    slot->current.store(entry);
     return to_jank("");
+  }
+
+  /* A /b_gen's definition: its jank function. */
+  struct bufgen_entry
+  {
+    jank::runtime::var_ref gen{ _jank_null{} };
+  };
+
+  struct bufgen_job
+  {
+    bufgen_entry const *entry{};
+    SndBuf *buf{};
+    sc_msg_iter *args{};
+  };
+
+  /* A /b_gen of a name defined here, on the non-real-time thread: its function on jank's
+   * thread. */
+  inline void run_bufgen(bufgen_entry const *entry, World *, SndBuf *buf, sc_msg_iter *args)
+  {
+    if(!entry)
+    {
+      return;
+    }
+    bufgen_job j{ entry, buf, args };
+    on_jank_thread(
+      [](void *p) {
+        auto &j{ *static_cast<bufgen_job *>(p) };
+        bufgen_buf_now = j.buf;
+        nrt_args_now = j.args;
+        try
+        {
+          j.entry->gen->call();
+        }
+        catch(...)
+        {
+          failures.fetch_add(1);
+        }
+        nrt_args_now = nullptr;
+        bufgen_buf_now = nullptr;
+      },
+      &j);
+  }
+
+  /* The /b_gen `name` defined, or defined again, as `entry` (the one `current` points at, which
+   * `dispatch`, the name's, runs): registered with the server the first time. */
+  inline jank::runtime::object_ref define_bufgen(World *world,
+                                                 char const *name,
+                                                 std::atomic<bufgen_entry const *> &current,
+                                                 bufgen_entry const *entry,
+                                                 BufGenFunc dispatch)
+  {
+    if(!world)
+    {
+      return to_jank("the server isn't running: (b/start!)");
+    }
+    ft = world->ft;
+    start_worker();
+    static std::set<std::string> defined;
+    current.store(entry);
+    if(!defined.count(name))
+    {
+      if(!(*ft->fDefineBufGen)(name, dispatch))
+      {
+        return to_jank(std::string{ "the server has a buffer generator named " } + name + " already");
+      }
+      defined.insert(name);
+    }
+    return to_jank("");
+  }
+
+  /* The buffer a /b_gen fills given `frames` frames of `channels` channels (fBufAlloc, only
+   * there): its data zeroed. 0 when it worked. */
+  inline int64_t buf_alloc(SndBuf *buf, int64_t channels, int64_t frames, double rate)
+  {
+    return (*ft->fBufAlloc)(buf, static_cast<int>(channels), static_cast<int>(frames), rate);
   }
 }
