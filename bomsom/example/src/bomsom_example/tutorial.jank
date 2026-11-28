@@ -2,6 +2,8 @@
   (:require
    [bomsom.core :as b]
    [bomsom.cards :as bc]
+   [bomsom.sclang :as sc]
+   [bomsom.ugen :as u]
    ;; jankifier.nrepl is used just to enhance the jank nREPL.
    jankifier.nrepl))
 
@@ -56,6 +58,173 @@
   (b/send! "/n_free" 2000 2001)
 
   (b/replies!)
+
+  ;; A UGen written in jank: the server runs it as it runs SinOsc.
+  (u/defugen jank-sine "JankSine"
+    {:state [[:phase {:default 0.0} :f64]
+             [:bright {:default 0.0} :f32]]}
+    (next [u n]
+      (let [o (.out u 0)
+            amp (.in0 u 1)
+            step (cpp// (cpp/* 6.283185307179586 (.in0 u 0)) (.sampleRate u))]
+        (loop [i (cpp/int 0)]
+          (when (cpp/< i n)
+            (let [x (cpp/std.sin (.-phase u))]
+              (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/* amp x))))
+            (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
+            (recur (cpp/+ i (cpp/int 1))))))))
+
+  (defn stereo
+    "A SynthDef playing `ugen`, its inputs freq, amp and buf, on both channels."
+    [name ugen]
+    {:name name
+     :constants [0.0]
+     :controls [["freq" 220.0] ["amp" 0.2] ["buf" 0.0]]
+     :ugens [{:name "Control" :rate :control :inputs []
+              :outputs [:control :control :control]}
+             {:name ugen :rate :audio :inputs [[0 0] [0 1] [0 2]] :outputs [:audio]}
+             {:name "Out" :rate :audio :inputs [[:const 0] [1 0] [1 0]]
+              :outputs []}]})
+
+  (b/load-synthdef! (stereo "jank-sine" "JankSine"))
+
+  (b/send! "/s_new" "jank-sine" 3000 0 0 "freq" 220 "amp" 0.2)
+
+  ;; Defined again while it plays: the synth runs the new code from its next block,
+  ;; its phase kept. A /u_cmd says how much of the third harmonic it has.
+  (u/defugen jank-sine "JankSine"
+    {:state [[:phase {:default 0.0} :f64]
+             [:bright {:default 0.0} :f32]]}
+    (command "bright" [u args] (cpp/= (.-bright u) (.getf args)))
+    (next [u n]
+      (let [o (.out u 0)
+            amp (.in0 u 1)
+            step (cpp// (cpp/* 6.283185307179586 (.in0 u 0)) (.sampleRate u))]
+        (loop [i (cpp/int 0)]
+          (when (cpp/< i n)
+            (let [p (.-phase u)
+                  x (cpp/+ (cpp/std.sin p)
+                           (cpp/* (.-bright u) (cpp/std.sin (cpp/* 3.0 p))))]
+              (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/* amp x))))
+            (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
+            (recur (cpp/+ i (cpp/int 1))))))))
+
+  (u/command! 3000 1 "bright" 0.8)
+
+  (u/command! 3000 1 "bright" 0.3)
+
+  (b/send! "/n_free" 3000)
+
+  ;; The plugin API: a plucked string (Karplus-Strong) in the server's real-time
+  ;; memory, filled with the synth's random numbers, which frees its synth after
+  ;; two seconds and gives its memory back.
+  (u/defugen jank-pluck "JankPluck"
+    {:state [[:line [:* "float"]]
+             [:size {:default 2} :i32]
+             [:pos {:default 0} :i32]
+             [:left {:default 0} :i32]]
+     :inputs [[:freq 220.0] [:amp 0.4]]}
+    (init [u]
+      (let [freq (cpp/std.fmax (cpp/double (.in0 u 0)) (cpp/double 20.0))
+            size (cpp/cast cpp/int (cpp// (.sampleRate u) freq))]
+        (cpp/= (.-size u) size)
+        (cpp/= (.-left u) (cpp/cast cpp/int (cpp/* 2.0 (.sampleRate u))))
+        (cpp/= (.-line u) (u/rt-floats u size))
+        (loop [i (cpp/int 0)]
+          (when (cpp/< i size)
+            (cpp/= (cpp/aget (.-line u) i) (cpp/cast cpp/float (u/random2 u)))
+            (recur (cpp/+ i (cpp/int 1)))))))
+    (free [u] (u/rt-free u (.-line u)))
+    (next [u n]
+      (let [o (.out u 0)
+            line (.-line u)]
+        (loop [i (cpp/int 0)]
+          (when (cpp/< i n)
+            (let [p (.-pos u)
+                  q (cpp/% (cpp/+ p (cpp/int 1)) (.-size u))
+                  y (cpp/* (cpp/float 0.498)
+                           (cpp/+ (cpp/aget line p) (cpp/aget line q)))]
+              (cpp/= (cpp/aget line p) y)
+              (cpp/= (cpp/aget o i) (cpp/* y (.in0 u 1)))
+              (cpp/= (.-pos u) q))
+            (recur (cpp/+ i (cpp/int 1)))))
+        (cpp/= (.-left u) (cpp/- (.-left u) n))
+        (when (cpp/< (.-left u) (cpp/int 0))
+          (u/done! u 2)))))
+
+  (b/load-synthdef! (stereo "jank-pluck" "JankPluck"))
+
+  (doseq [freq [130.8 196.0 261.6 311.1 392.0 466.2 523.3 466.2 392.0 311.1]]
+    (b/send! "/s_new" "jank-pluck" -1 0 0 "freq" freq "amp" 0.5)
+    (b/sleep! 180))
+
+  ;; A buffer generator (/b_gen), a function on the server's non-real-time thread:
+  ;; a cycle of harmonics, which the server then swaps in while it's played.
+  (u/defbufgen harmonics "harmonics"
+    (fn [_ amps]
+      (for [i (range 2048)]
+        (let [x (/ (* 6.283185307179586 i) 2048)
+              sine (fn [k a] (* a (cpp/std.sin (cpp/double (* (inc k) x)))))]
+          (reduce + (map-indexed sine amps))))))
+
+  ;; And a UGen reading it (u/buffer, its third input).
+  (u/defugen jank-table "JankTable"
+    {:state [[:phase {:default 0.0} :f64]]}
+    (next [u n]
+      (let [o (.out u 0)
+            b (u/buffer u (.in0 u 2))
+            frames (.-frames b)
+            step (cpp// (cpp/double (.in0 u 0)) (.sampleRate u))]
+        (loop [i (cpp/int 0)]
+          (when (cpp/< i n)
+            (cpp/= (cpp/aget o i)
+                   (if (cpp/> frames (cpp/int 0))
+                     (let [at (cpp/cast cpp/int (cpp/* (.-phase u) frames))]
+                       (cpp/* (.in0 u 1) (cpp/aget (.-data b) at)))
+                     (cpp/float 0.0)))
+            (cpp/= (.-phase u)
+                   (cpp/std.fmod (cpp/+ (.-phase u) step) (cpp/double 1.0)))
+            (recur (cpp/+ i (cpp/int 1))))))))
+
+  (b/load-synthdef! (stereo "jank-table" "JankTable"))
+
+  (b/send! "/b_alloc" 10 2048 1)
+
+  (b/send! "/b_gen" 10 "harmonics" 1.0 0.5 0.33 0.25)
+
+  (b/send! "/s_new" "jank-table" 3100 0 0 "freq" 110 "amp" 0.15 "buf" 10)
+
+  (b/send! "/b_gen" 10 "harmonics" 1.0 0.0 0.6 0.0 0.4 0.0 0.3)
+
+  (b/send! "/n_free" 3100)
+
+  ;; A /cmd in stages: :nrt on the non-real-time thread with its arguments as jank
+  ;; data (:rt and :done can follow), then the server's /done.
+  (def heard (atom []))
+
+  (u/defcmd remember "remember"
+    {:nrt (fn [args] (swap! heard conj args) (count args))})
+
+  (b/send! "/cmd" "remember" 1 2.5 "three")
+
+  (b/sync!)
+
+  (deref heard)
+
+  (b/replies!)
+
+  ;; sclang has a class for each of them: its SynthDefs and patterns use them too.
+  (sc/start!)
+
+  (sc/eval! "JankPluck.ar(220).rate")
+
+  (sc/eval! "SynthDef(\\sc_pluck, { |freq = 220, amp = 0.4|
+    Out.ar(0, JankPluck.ar(freq, amp) ! 2) }).add")
+
+  (sc/eval! "Pbind(\\instrument, \\sc_pluck, \\dur, 0.15,
+    \\degree, Pseq([0, 2, 4, 7, 9, 7, 4, 2], 2)).play")
+
+  (sc/stop!)
 
   (b/stop!)
 
