@@ -146,6 +146,10 @@ namespace bomsom
     if(log.size() > 1000) { log.pop_front(); }
     return n;
   }
+  /* The server's printing goes to on_print. Set here, not through jank's interop: on x86-64
+   * Linux, PrintFunc's va_list is __va_list_tag[1], a type jank's interop doesn't know. */
+  inline void print_to_log() { SetPrintFunc(&on_print); }
+
 
   // Waits for the /synced of the /sync with this id. False after the timeout.
   inline bool wait_synced(int64_t id, int64_t timeout_ms)

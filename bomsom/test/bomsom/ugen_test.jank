@@ -8,7 +8,8 @@
             [bomsom.ugen :as u]
             [jankifier.core :refer [defcstruct]]))
 
-(cpp/raw "inline double bomsom_ugen_test_rate(World *w) { return w->mSampleRate; }")
+(cpp/raw "inline double bomsom_ugen_test_rate(World *w) { return w->mSampleRate; }
+inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_total_bytes()); }")
 
 (def frames 4800)
 
@@ -55,14 +56,18 @@
 
 (defn- play-and-measure
   "SynthDef `def-name` played as node `node` at `freq` into buffer `buf`, its recording measured
-  (once it's over)."
+  (once it's over), with :allocated, the bytes jank's heap grew by while it played (nothing else
+  runs jank meanwhile: what the audio thread allocated)."
   [def-name node freq buf]
   (b/send! "/s_new" def-name node 0 0 "freq" (double freq) "buf" buf)
-  (cpp/bomsom.sleep_ms 300)
-  (let [m (measure (samples buf))]
+  (b/sync!)
+  (let [before (cpp/bomsom_ugen_test_gc_bytes)
+        _ (cpp/bomsom.sleep_ms 300)
+        allocated (- (cpp/bomsom_ugen_test_gc_bytes) before)
+        m (measure (samples buf))]
     (b/send! "/n_free" node)
     (b/sync!)
-    m))
+    (assoc m :allocated allocated)))
 
 (defmacro ^:private failure
   "What evaluating `body` threw, as text: an exception's message, or the message of jank's error
@@ -101,10 +106,12 @@
 (deftest a-sine-in-jank
   (define! `(u/defugen ~'test-sine "TestSine" {:state [[:phase {:default 0.0} :f64]] :next ~sine-next}))
   (b/load-synthdef! (recorder "test-sine-once" "TestSine" false))
-  (let [{:keys [peak frequency levels]} (play-and-measure "test-sine-once" 3001 1000 0)]
+  (let [{:keys [peak frequency levels allocated]} (play-and-measure "test-sine-once" 3001 1000 0)]
     (is (close? 1.0 peak 0.001))
     (is (close? 1000.0 frequency 0.5))
-    (is (< 100 levels))))
+    (is (< 100 levels))
+    (testing "nothing allocated in jank's heap on the audio thread"
+      (is (= 0 allocated)))))
 
 (deftest defined-again
   (define! `(u/defugen ~'test-redefined "TestRedefined" {:state [[:phase {:default 0.0} :f64]] :next ~sine-next}))
@@ -127,9 +134,10 @@
                              (cpp/= (.-angle u) (cpp/+ (.-angle u) step))
                              (recur (cpp/+ i (cpp/int 1)))))))}))
   (testing "a synth started since has the new one"
-    (let [{:keys [peak levels]} (play-and-measure "test-redefined-once" 3003 1000 1)]
+    (let [{:keys [peak levels allocated]} (play-and-measure "test-redefined-once" 3003 1000 1)]
       (is (close? 0.5 peak 0.001))
-      (is (= 2 levels))))
+      (is (= 2 levels))
+      (is (= 0 allocated))))
   (testing "the one started before keeps the first"
     (cpp/bomsom.sleep_ms 200)
     (let [{:keys [peak frequency levels]} (measure (samples 2))]
@@ -194,18 +202,12 @@
     (is (re-find #"and a block [1-9]" said))))
 
 (deftest what-throws
+  ;; (Not on the server: a throw makes the exception in jank's heap, which the audio thread mustn't
+  ;; do, as any allocation.)
   (testing "in the trial: not installed"
     (is (str/includes? (str (failure (define! '(bomsom.ugen/defugen test-throws-now "TestThrowsNow"
                                                  {:next (fn [u n] (when (cpp/> n 1) (throw (ex-info "nope" {}))))}))))
-                       "TestThrowsNow: it threw when it was tried")))
-  (testing "on the server: silent, counted"
-    (define! '(bomsom.ugen/defugen test-throws "TestThrows"
-                {:next (fn [u n] (when (cpp/> (.in0 u 0) 500.0) (throw (ex-info "too high" {}))))}))
-    (b/load-synthdef! (recorder "test-throws-once" "TestThrows" false))
-    (let [before (u/failures)
-          {:keys [peak]} (play-and-measure "test-throws-once" 3007 1000 0)]
-      (is (= 0.0 peak))
-      (is (< 100 (- (u/failures) before))))))
+                       "TestThrowsNow: it threw when it was tried"))))
 
 (deftest refused
   (testing "a name the server has"

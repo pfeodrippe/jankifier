@@ -205,14 +205,17 @@ Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own
 
 - Both run on the server's audio thread, called through their vars with nothing boxed (the unit
   and `n` come from C++). Kept to native values (interop, `cpp/` operators), jank compiles them to
-  code that allocates nothing: 10000 blocks of the sine above allocated 0 bytes in jank's heap. One
+  code that allocates nothing: 10000 blocks of the sine above allocated 0 bytes in jank's heap, and
+  the tests check that jank's heap doesn't grow while synths of it play. One
   that allocates (a string, a collection) works but can glitch the sound when the collector runs,
   and `defugen` says how many bytes a start and a block allocated. They don't lock either.
 - `defugen` makes a unit of its own and computes a block (inputs 0), twice, on the REPL's thread
   before the server does: jank compiles a function the first time it's called, which takes
   milliseconds and allocates, so that isn't on the audio thread, and the second time measures. A
-  definition that throws there isn't installed; one that throws on the server is counted by
-  `(u/failures)`, and its block is silent.
+  definition that throws there isn't installed. A throw on the server makes the exception in
+  jank's heap, which is the audio thread allocating: when the collector runs it can abort the
+  program ("Collecting from unknown thread"). The block is made silent and counted by
+  `(u/failures)`, as a last resort.
 - A bug in them (reading out of bounds through a pointer) takes the whole program down, window
   and sound included.
 - Evaluating a definition again, with other fields too, changes what synths started afterwards
