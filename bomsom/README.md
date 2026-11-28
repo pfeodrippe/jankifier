@@ -167,16 +167,16 @@ then on as it has SinOsc: a SynthDef names it like any other.
 ```clojure
 (require '[bomsom.ugen :as u])
 (u/defugen jank-sine "JankSine"
-  {:state [[:phase {:default 0.0} :f64]]}
-  (next [u n]
-    (let [freq (.in0 u 0)
-          o (.out u 0)
-          step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
-      (loop [i (cpp/int 0)]
-        (when (cpp/< i n)
-          (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/std.sin (.-phase u))))
-          (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
-          (recur (cpp/+ i (cpp/int 1))))))))
+  {:state [[:phase {:default 0.0} :f64]]
+   :next (fn [u n]
+           (let [freq (.in0 u 0)
+                 o (.out u 0)
+                 step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
+             (loop [i (cpp/int 0)]
+               (when (cpp/< i n)
+                 (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/std.sin (.-phase u))))
+                 (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
+                 (recur (cpp/+ i (cpp/int 1)))))))})
 ;; => #'user/jank-sine, {:name "JankSine" :definition 1}
 
 (b/load-synthdef! {:name "jank-sine" :constants [0.0] :controls [["freq" 440.0]]
@@ -186,28 +186,8 @@ then on as it has SinOsc: a SynthDef names it like any other.
 (b/send! "/s_new" "jank-sine" -1 0 0 "freq" 330)
 ```
 
-A UGen is a C++ type, a struct deriving from `SCUnit`, SuperCollider's plugin class
-(`SC_PlugIn.hpp`), and its code is the type's methods, written after the spec as `deftype`'s
-are. They aren't functions, and aren't written as ones: `u` is a pointer to the unit and `n` a
-native int, which a jank function couldn't take without boxing them (allocating, on the audio
-thread), and a body sees vars and the namespace's aliases, not the locals around the `defugen`.
-The bodies are jank, compiled by jank's compiler: they call functions (with numbers) and macros,
-and C++ through interop.
-
-- **`(next [u n] ...)`** is what it computes for each block. `u` is a pointer to the unit
-  (`(.in0 u 0)`, `(.out u 0)`, `(.sampleRate u)`, `(.-phase u)`, `(cpp/= (.-phase u) x)`), and `n`
-  the block's samples (1 at control rate). An input at audio rate is `n` samples (`(.in u i)`);
-  one at control rate or fixed is a single value (`(.in0 u i)`).
-- **`(init [u] ...)`** is what the unit does as it's made, when a synth starts (optional). Then it
-  computes one sample, as SuperCollider's own UGens do.
-- **`(free [u] ...)`** is what it does as it ends, when its synth is freed (optional): giving back
-  its real-time memory.
-- **`(command "level" [u args] ...)`**, any number, are what a unit does for a `/u_cmd`, on the
-  audio thread like `next`. `args` is the message's `sc_msg_iter`: `(.getf args)`,
-  `(.geti args)`, `(.gets args)`. `(u/command! node (u/ugen-index synthdef "JankSine") "level"
-  0.5)` sends one; sclang's `s.sendMsg(\u_cmd, node, index, \level, 0.5)` too.
-
-The spec:
+The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
+(`SC_PlugIn.hpp`):
 
 - **`:state`** is its members, in one of two ways:
   - Fields as jankifier's `defcstruct` writes them, `[[:phase {:default 0.0} :f64] ...]`,
@@ -215,14 +195,31 @@ The spec:
   - A struct `defcstruct` defined, by name, the unit's member `state`. Its fields are reached
     through a pointer to it, `(let [st (cpp/& (.-state u))] (.-phase st))`, and its defaults
     apply. The struct can be defined again with other fields, then the UGen with it.
-- **`:max-bytes`**, **`:inputs`**, **`:outputs`** and **`:rates`**: below.
+- **`:init`**, `(fn [u] ...)`, is what the unit does as it's made, when a synth starts
+  (optional). Then it computes one sample, as SuperCollider's own UGens do.
+- **`:next`**, `(fn [u n] ...)`, is what it computes for each block. `u` is a pointer to the unit
+  (`(.in0 u 0)`, `(.out u 0)`, `(.sampleRate u)`, `(.-phase u)`, `(cpp/= (.-phase u) x)`), and `n`
+  the block's samples, a native int (1 at control rate). An input at audio rate is `n` samples
+  (`(.in u i)`); one at control rate or fixed is a single value (`(.in0 u i)`).
+- **`:free`**, `(fn [u] ...)`, is what it does as it ends, when its synth is freed (optional):
+  giving back its real-time memory.
+- **`:commands`**, `{"level" (fn [u args] ...)}`, are what a unit does for a `/u_cmd`, on the
+  audio thread like `:next`. `args` is the message's `sc_msg_iter`: `(.getf args)`,
+  `(.geti args)`, `(.gets args)`. `(u/command! node (u/ugen-index synthdef "JankSine") "level"
+  0.5)` sends one; sclang's `s.sendMsg(\u_cmd, node, index, \level, 0.5)` too.
+
+Each `(fn ...)` there is the shape of a method of the unit's C++ type, not a function value:
+`defugen` takes its parameters and body apart and compiles them for that type, so `u` is a
+native pointer and `n` a native int, nothing boxed, and the body sees vars and the namespace's
+aliases, not the locals around the `defugen`. A var holding a function can't take their place:
+calling a jank function with the unit would box it, allocating on the audio thread.
 
 The plugin API's functions are macros in `bomsom.ugen`, called with the unit, compiled to the C++
 call with nothing boxed:
 
 | Macro | What it is |
 |---|---|
-| `rt-alloc`, `rt-floats`, `rt-doubles`, `rt-free` | The server's real-time memory (RTAlloc, RTFree), zeroed, for delay lines and tables: allocated in `init`, kept in a field (`[:delay [:* "float"]]`), given back in `free` |
+| `rt-alloc`, `rt-floats`, `rt-doubles`, `rt-free` | The server's real-time memory (RTAlloc, RTFree), zeroed, for delay lines and tables: allocated in `:init`, kept in a field (`[:delay [:* "float"]]`), given back in `:free` |
 | `buffer` | A buffer from its number, a server's or the synth's own (GET_BUF): a `SndBuf*`, `(.-data b)`, `(.-frames b)`, `(.-channels b)` |
 | `done!`, `set-done!` | A done action on its synth (2 frees it), and the unit marked done (what `Done.kr` reads) |
 | `send-trigger!` | A `/tr` to the clients that sent `/notify 1`, as SendTrig sends |
@@ -235,8 +232,8 @@ The rest of the interface table is the global `ft` (`cpp/ft`), as a plugin's.
 
 A plugin does slow work (reading files, large allocations, computing tables) in an asynchronous
 command, whose stages alternate between the server's non-real-time thread and the audio thread.
-`bomsom.ugen` has two, which take functions: an `fn`, a closure, `#'a-var`, called with jank
-data.
+`bomsom.ugen` has two, which take real functions: an `fn`, a closure, `#'a-var`, called with
+jank data.
 
 ```clojure
 ;; /cmd "loadTable" "table.wav": read on the non-real-time thread, put in place on the audio thread.
@@ -260,10 +257,10 @@ asynchronous commands (`/b_alloc`, `/d_recv`) stay in order with them, and the c
 It mustn't wait for the server itself (`b/sync!`): the server waits for it. Both can be defined
 again, like `defugen`. sclang's `Buffer.gen` and `s.sendMsg(\cmd, ...)` reach them too.
 
-Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own, called from a
-method. The rest of what to know:
+Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own, called from
+`:init` or `:next`. The rest of what to know:
 
-- A UGen's methods run on the server's audio thread, called through their vars with nothing boxed (the unit
+- Both run on the server's audio thread, called through their vars with nothing boxed (the unit
   and `n` come from C++). Kept to native values (interop, `cpp/` operators), jank compiles them to
   code that allocates nothing: 10000 blocks of the sine above allocated 0 bytes in jank's heap, and
   the tests check that jank's heap doesn't grow while synths of it play. One
@@ -282,7 +279,7 @@ method. The rest of what to know:
   included, and what the running
   ones run from their next block, when its state is laid out as theirs: the same fields and types,
   whatever their defaults (a `defcstruct` as `:state`, the same one, not defined again). Their
-  state is kept, and their `init` isn't run again: a sine changed while it plays keeps its phase.
+  state is kept, and their `:init` isn't run again: a sine changed while it plays keeps its phase.
   Those of another layout keep the code they started with. The name is registered with the
   server once, as a plugin's `load()` would do (through the World's interface table,
   `world->ft`), with a constructor that calls the newest definition's. A name the server has
