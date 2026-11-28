@@ -16,8 +16,20 @@
 
   Everything is generated in the C++ namespace of the jank namespace, so
   `Vec2` in `my.app` is `my::app::Vec2`, which jank calls `cpp/my.app.Vec2`.
-  `cpp-type`, `cpp-cast` and `cpp-fn` let C++ interop use the jank names
-  instead, e.g. `((cpp-type (std.vector Vec2)))` or `(cpp-fn move)`.
+  `cpp-type`, `cpp-cast`, `cpp-unbox` and `cpp-fn` let C++ interop use the
+  jank names instead, e.g. `((cpp-type (std.vector Vec2)))`,
+  `(cpp-unbox [:* Vec2] box)` or `(cpp-fn move)`.
+
+  A struct or a function can be defined again in a running process, with
+  other fields or arguments. C++ can't define a name twice, so each new
+  definition is in a C++ namespace of its own (`my::app::Vec2_v2::Vec2`), and
+  the jank names follow the newest: the struct's macro, `cpp-type`,
+  `cpp-cast`, `cpp-unbox`, `cpp-fn`, fields and arguments of its type in
+  later definitions. So refer to them through those, not by their C++ name
+  (`cpp/my.app.Vec2` is the first definition's). Values made before a
+  redefinition keep their type, and code made since doesn't take them as the
+  new one. The first definition in a process has the plain name, as a
+  program compiled ahead of time does.
 
   Types are keywords (see `jankifier.cpp/types`), structs defined by
   `defcstruct`, strings or symbols with a C++ type, or `[:* t]`, `[:& t]` and
@@ -38,6 +50,44 @@
             [jankifier.cpp :as jc]))
 
 ;; Types and arguments, and calls from C++ into jank.
+
+(defonce ^:private definitions (atom {}))
+
+(defn next-definition!
+  "How many times `n` (a struct or a function) in the jank namespace
+  `ns-name` has been defined in this process, this one included."
+  [ns-name n]
+  (get (swap! definitions update [(str ns-name) (str n)] (fnil inc 0))
+       [(str ns-name) (str n)]))
+
+(defn definition-namespace
+  "The C++ namespace segments of the definition number `definition` of `n`
+  in the jank namespace `ns-name`: the namespace's own for the first, one of
+  its own inside it for the later ones (`Vec2_v2`)."
+  [ns-name n definition]
+  (cond-> (jc/namespace-segments ns-name)
+    (< 1 definition) (conj (str (jc/identifier n) "_v" definition))))
+
+(defn redefined
+  "The `description` of a struct or a function (see `parse-struct` and
+  `parse-fn`) for its definition number `definition`: its C++ name in that
+  definition's namespace (see `definition-namespace`), and the jank functions
+  its C++ calls (methods, the function's body) named for it too, so that a
+  former definition's C++ keeps calling its own."
+  [description definition]
+  (if (< definition 2)
+    description
+    (let [{n :name :keys [ns]} description
+          segments (definition-namespace ns n definition)
+          suffix (str "-v" definition)
+          renamed (fn [f] (symbol (namespace f) (str (name f) suffix)))]
+      (cond-> (assoc description
+                     :definition definition
+                     :cpp-namespace segments
+                     :cpp-name (string/join "::" (conj segments (jc/identifier n)))
+                     :cpp-symbol (symbol "cpp" (string/join "." (conj segments (jc/identifier n)))))
+        (:methods description) (update :methods (fn [ms] (mapv #(update % :fn renamed) ms)))
+        (:fn description) (update :fn renamed)))))
 
 (def default-env
   "How types are resolved without looking at any vars: as written. See
@@ -284,6 +334,8 @@
         (invalid (str "Unknown struct members " (pr-str other)) {:members other}))
       (merge {:name struct-name
               :ns (symbol (str ns-name))
+              :definition 1
+              :cpp-namespace (jc/namespace-segments ns-name)
               :cpp-name (jc/qualified-name ns-name struct-name)
               :cpp-symbol (jc/jank-symbol ns-name struct-name)
               :layout layout
@@ -428,12 +480,12 @@
 (defn struct-source
   "The C++ definition of the struct `description`, in its C++ namespace,
   its `convert-source` and its `get-source`."
-  [{struct-name :name :keys [ns layout doc fields members methods] :as description}]
+  [{struct-name :name :keys [ns cpp-namespace layout doc fields members methods] :as description}]
   (str "#include <concepts>\n"
        "#include <cstddef>\n"
        "#include <cstdint>\n"
        "#include <type_traits>\n"
-       "namespace " (string/join "::" (jc/namespace-segments ns)) " {\n"
+       "namespace " (string/join "::" (or cpp-namespace (jc/namespace-segments ns))) " {\n"
        (jc/comment-lines "  " doc)
        "  struct " (when (= :packed layout) "__attribute__((packed)) ")
        (jc/identifier struct-name) " {\n"
@@ -520,6 +572,8 @@
                {:declaration declaration}))
     (merge {:name fn-name
             :ns (symbol (str ns-name))
+            :definition 1
+            :cpp-namespace (jc/namespace-segments ns-name)
             :cpp-name (jc/qualified-name ns-name fn-name)
             :cpp-symbol (jc/jank-symbol ns-name fn-name)
             :fn (symbol (str ns-name) (str fn-name "*"))
@@ -530,10 +584,10 @@
 
 (defn fn-source
   "The C++ definition of the function `description`, in its C++ namespace."
-  [{fn-name :name f :fn :keys [ns doc ret args]}]
+  [{fn-name :name f :fn :keys [ns cpp-namespace doc ret args]}]
   (str "#include <cstddef>\n"
        "#include <cstdint>\n"
-       "namespace " (string/join "::" (jc/namespace-segments ns)) " {\n"
+       "namespace " (string/join "::" (or cpp-namespace (jc/namespace-segments ns))) " {\n"
        (jc/comment-lines "  " doc)
        "  " (:cpp-type ret) " " (jc/identifier fn-name) "("
        (string/join ", " (for [{arg-name :name :keys [cpp-type]} args]
@@ -599,7 +653,8 @@
   `struct-name` keeps the struct's description in its metadata, under
   `:jankifier/struct`."
   [struct-name & declaration]
-  (struct-expansion (parse-struct (var-env) (str *ns*) struct-name declaration)))
+  (struct-expansion (redefined (parse-struct (var-env) (str *ns*) struct-name declaration)
+                               (next-definition! *ns* struct-name))))
 
 (defmacro defcstructs
   "Defines a struct for each `[struct-name & declaration]` in `specs`, as
@@ -631,7 +686,8 @@
   `cpp/my.app.move`. From jank, `(move p v)` calls it. The var `fn-name` keeps
   the function's description in its metadata, under `:jankifier/fn`."
   [fn-name & declaration]
-  (fn-expansion (parse-fn (var-env) (str *ns*) fn-name declaration)))
+  (fn-expansion (redefined (parse-fn (var-env) (str *ns*) fn-name declaration)
+                           (next-definition! *ns* fn-name))))
 
 (defmacro cpp-type
   "The C++ type `t` as a `#cpp` value, with `t` written like the other
@@ -652,6 +708,17 @@
     (cpp-cast [:* Position] (cpp/ecs_get_mut_id world e id))"
   [t x]
   (list 'cpp/cast (list 'cpp/dsl (dsl-form (var-env) t)) x))
+
+(defmacro cpp-unbox
+  "`(cpp/unbox t box)` with `t` written like `cpp-type`'s, so a struct is its
+  newest definition:
+
+    (cpp-unbox [:* Vec2] box)
+
+  jank doesn't expand macros where it expects a type, so `(cpp/unbox (:*
+  Vec2) box)` would need Vec2's C++ name."
+  [t box]
+  (list 'cpp/unbox (list 'cpp/dsl (dsl-form (var-env) t)) box))
 
 (defmacro cpp-fn
   "The C++ function `defcfn` defined as `fn-name`, e.g. to give a C++ API

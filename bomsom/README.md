@@ -191,7 +191,8 @@ through a typed pointer, or C++.
     members of the unit: `(.-phase u)`.
   - A struct `defcstruct` defined, by name, the unit's member `state`. Its fields are reached
     through a pointer to it, `(let [st (cpp/& (.-state u))] (.-phase st))`, and its defaults
-    apply.
+    apply. The struct can be defined again with other fields, then the UGen with it
+    (`defcstruct` gives each definition a C++ namespace of its own).
   - C++, `"double phase = 0;"`.
 
   `:init` is what its constructor does first, in C++. `defcstruct`'s methods aren't for the
