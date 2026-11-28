@@ -1,5 +1,5 @@
 (defproject io.github.pfeodrippe/supercollider-sys "0.1.0-SNAPSHOT"
-  :description "SuperCollider's server as a library (libscsynth), its UGen plugins and its C API, for jank."
+  :description "SuperCollider's server as a library (libscsynth), its UGen plugins and its C API, and its language (sclang), for jank."
   :license {:name "GPL-3.0-or-later"
             :url  "https://github.com/supercollider/supercollider/blob/develop/COPYING"}
   :url "https://github.com/pfeodrippe/jankifier"
@@ -11,9 +11,8 @@
   :plugins [[org.jank-lang/lein-jank "2026.10-1"]]
   :middleware [leiningen.jank/middleware]
   :build-dependencies [[org.jank-lang.commons/jank-build "2026.10-1"]]
-  ;; What configuring and building libscsynth and the plugins reads from SuperCollider's tree
-  ;; (83 MB, most of it its own copy of Boost): CMake also configures sclang (lang, SCDoc,
-  ;; editors), though only the server's targets are built.
+  ;; What configuring and building libscsynth, the plugins and sclang reads from SuperCollider's
+  ;; tree (83 MB, most of it its own copy of Boost), and the class library sclang compiles.
   :verbatim-paths ["lib/supercollider/CMakeLists.txt"
                    "lib/supercollider/SCVersion.txt"
                    "lib/supercollider/build_sclang.cfg.in"
@@ -27,4 +26,5 @@
                    "lib/supercollider/SCDoc"
                    "lib/supercollider/platform"
                    "lib/supercollider/editors"
-                   "lib/supercollider/tools"])
+                   "lib/supercollider/tools"
+                   "lib/supercollider/SCClassLibrary"])
