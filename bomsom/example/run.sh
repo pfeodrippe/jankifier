@@ -11,7 +11,20 @@ export CXXFLAGS=${CXXFLAGS:--std=c++17}
 rm -f .nrepl-port
 # With the :local profile: the repository's own bomsom, cards and jankifier sources, not the
 # published ones (BOMSOM_PUBLISHED=1 for those).
-if [ -n "${BOMSOM_PUBLISHED:-}" ]; then
-  exec lein run --disable-sandbox -- "$@"
-fi
-exec lein with-profile +local run --disable-sandbox -- "$@"
+profile=(with-profile +local)
+if [ -n "${BOMSOM_PUBLISHED:-}" ]; then profile=(); fi
+# jank's JIT crashes now and then while it loads the modules (in clang's REPL, about one start in
+# ten): a start that died of a signal before the window said its modules were loaded
+# (CARDS_LOADED_FILE) starts again, three times at most. Closing the window, or a crash later,
+# ends here.
+export CARDS_LOADED_FILE
+CARDS_LOADED_FILE=$(mktemp -t bomsom-example-loaded)
+trap 'rm -f "$CARDS_LOADED_FILE"' EXIT
+for attempt in 1 2 3; do
+  rm -f "$CARDS_LOADED_FILE"
+  status=0
+  lein ${profile[@]+"${profile[@]}"} run --disable-sandbox -- "$@" || status=$?
+  if [ $status -lt 128 ] || [ -e "$CARDS_LOADED_FILE" ]; then exit $status; fi
+  echo "run.sh: the window died ($status) while loading its modules: starting it again" >&2
+done
+exit $status

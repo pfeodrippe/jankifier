@@ -590,6 +590,22 @@ namespace cards
     std::_Exit(0);
   }
 
+  /* The file CARDS_LOADED_FILE names written, when it names one: the process got past loading its
+   * modules. A script starting the window (run.sh) starts it again when it died of a crash before
+   * that: jank's JIT crashes now and then while it loads modules (clang's REPL, about one start in
+   * ten), and a crash then has nothing to lose. */
+  inline void say_loaded()
+  {
+    if(char const * const path{ std::getenv("CARDS_LOADED_FILE") })
+    {
+      if(FILE * const out{ std::fopen(path, "w") })
+      {
+        std::fputs("loaded\n", out);
+        std::fclose(out);
+      }
+    }
+  }
+
   /* A line on stderr, written at once: what a script driving the REPL reads from the
    * process's log (cards.core/announce!). */
   inline void say(obj const what)
