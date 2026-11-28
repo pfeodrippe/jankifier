@@ -12,8 +12,16 @@
   :middleware [leiningen.jank/middleware]
   :build-dependencies [[org.jank-lang.commons/jank-build "2026.10-1"]]
   ;; What configuring and building libscsynth, the plugins and sclang reads from SuperCollider's
-  ;; tree (83 MB, most of it its own copy of Boost), and the class library sclang compiles.
-  :verbatim-paths ["lib/supercollider/CMakeLists.txt"
+  ;; tree (83 MB, most of it its own copy of Boost), and the class library sclang compiles; what
+  ;; building libsndfile reads from its tree; and the header that finds them all at run time.
+  :verbatim-paths ["include"
+                   "lib/libsndfile/CMakeLists.txt"
+                   "lib/libsndfile/COPYING"
+                   "lib/libsndfile/cmake"
+                   "lib/libsndfile/include"
+                   "lib/libsndfile/src"
+                   "lib/libsndfile/sndfile.pc.in"
+                   "lib/supercollider/CMakeLists.txt"
                    "lib/supercollider/SCVersion.txt"
                    "lib/supercollider/build_sclang.cfg.in"
                    "lib/supercollider/COPYING"
