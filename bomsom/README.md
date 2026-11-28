@@ -159,23 +159,22 @@ so it's the same version as the server and its plugins:
 
 ### UGens from the REPL
 
-`bomsom.ugen` defines a UGen from the REPL, and the server in this process has it from then on as
-it has SinOsc: a SynthDef names it like any other. What it computes is jank, working on the unit
-through a typed pointer, or C++.
+`bomsom.ugen` defines a UGen in jank from the REPL, and the server in this process has it from
+then on as it has SinOsc: a SynthDef names it like any other.
 
 ```clojure
 (require '[bomsom.ugen :as u])
 (u/defugen jank-sine "JankSine"
-  {:state [[:phase {:default 0.0} :f64]]}
-  [u n]
-  (let [freq (.in0 u 0)
-        o (.out u 0)
-        step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
-    (loop [i (cpp/int 0)]
-      (when (cpp/< i n)
-        (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/std.sin (.-phase u))))
-        (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
-        (recur (cpp/+ i (cpp/int 1)))))))
+  {:state [[:phase {:default 0.0} :f64]]
+   :next (fn [u n]
+           (let [freq (.in0 u 0)
+                 o (.out u 0)
+                 step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
+             (loop [i (cpp/int 0)]
+               (when (cpp/< i n)
+                 (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/std.sin (.-phase u))))
+                 (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
+                 (recur (cpp/+ i (cpp/int 1)))))))})
 ;; => #'user/jank-sine, {:name "JankSine" :definition 1}
 
 (b/load-synthdef! {:name "jank-sine" :constants [0.0] :controls [["freq" 440.0]]
@@ -185,50 +184,48 @@ through a typed pointer, or C++.
 (b/send! "/s_new" "jank-sine" -1 0 0 "freq" 330)
 ```
 
-- The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
-  (`SC_PlugIn.hpp`). `:state` is its members, in one of three ways:
+The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
+(`SC_PlugIn.hpp`):
+
+- **`:state`** is its members, in one of two ways:
   - Fields as jankifier's `defcstruct` writes them, `[[:phase {:default 0.0} :f64] ...]`,
     members of the unit: `(.-phase u)`.
   - A struct `defcstruct` defined, by name, the unit's member `state`. Its fields are reached
     through a pointer to it, `(let [st (cpp/& (.-state u))] (.-phase st))`, and its defaults
-    apply. The struct can be defined again with other fields, then the UGen with it
-    (`defcstruct` gives each definition a C++ namespace of its own).
-  - C++, `"double phase = 0;"`.
+    apply. The struct can be defined again with other fields, then the UGen with it.
+- **`:init`**, `(fn [u] ...)`, is what the unit does as it's made, when a synth starts
+  (optional). Then it computes one sample, as SuperCollider's own UGens do.
+- **`:next`**, `(fn [u n] ...)`, is what it computes for each block. `u` is a pointer to the unit
+  (`(.in0 u 0)`, `(.out u 0)`, `(.sampleRate u)`, `(.-phase u)`, `(cpp/= (.-phase u) x)`), and `n`
+  the block's samples, a native int (1 at control rate). An input at audio rate is `n` samples
+  (`(.in u i)`); one at control rate or fixed is a single value (`(.in0 u i)`).
 
-  `:init` is what its constructor does first, in C++. `defcstruct`'s methods aren't for the
-  audio thread: they call jank with boxed values.
-  The body after `[u n]` computes a block: `u` is a pointer to the unit (`(.in0 u 0)`,
-  `(.out u 0)`, `(.sampleRate u)`, `(.-phase u)`, `(cpp/= (.-phase u) x)`), `n` the block's
-  samples, a native int (1 at control rate). An input at audio rate is `n` samples (`(.in u i)`);
-  one at control rate or fixed is a single value (`(.in0 u i)`).
-- The body runs on the server's audio thread, called through its var with nothing boxed (the
-  unit and `n` come from C++). Kept to native values (interop, `cpp/` operators), jank compiles it
-  to code that allocates nothing: 10000 blocks of the sine above allocated 0 bytes in jank's heap.
-  One that allocates (a string, a collection) works but can glitch the sound when the collector
-  runs, and `defugen` says how many bytes a block allocated.
-- `defugen` runs a block on a unit of its own (inputs 0) on the REPL's thread before the server
-  does: jank compiles a function the first time it's called, which takes milliseconds and
-  allocates, so that isn't on the audio thread. A body that throws there isn't installed; one that
-  throws on the server is silent for that block, counted by `(u/failures)`.
-- In C++ instead, `:next` is the block's code (`n` samples) and there's no body:
-  `{:state "double phase = 0;" :next "float const freq = in0(0); float *o = out(0); ..."}`.
-- Either way it's native code on the audio thread: it doesn't allocate (`RTAlloc` is the server's
-  real-time allocator) or lock, and a bug in it (reading out of bounds) takes the whole program
-  down, window and sound included.
-- Evaluating a definition again changes what synths started afterwards run; those already
-  running keep the code they started with. The name is registered with the server once, as a
-  plugin's `load()` would do (through the World's interface table, `world->ft`), with a
-  constructor that calls the newest definition's. A name the server has already (`SinOsc`) is
-  refused.
+Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own, called from
+`:init` or `:next`. The rest of what to know:
+
+- Both run on the server's audio thread, called through their vars with nothing boxed (the unit
+  and `n` come from C++). Kept to native values (interop, `cpp/` operators), jank compiles them to
+  code that allocates nothing: 10000 blocks of the sine above allocated 0 bytes in jank's heap. One
+  that allocates (a string, a collection) works but can glitch the sound when the collector runs,
+  and `defugen` says how many bytes a start and a block allocated. They don't lock either.
+- `defugen` makes a unit of its own and computes a block (inputs 0), twice, on the REPL's thread
+  before the server does: jank compiles a function the first time it's called, which takes
+  milliseconds and allocates, so that isn't on the audio thread, and the second time measures. A
+  definition that throws there isn't installed; one that throws on the server is counted by
+  `(u/failures)`, and its block is silent.
+- A bug in them (reading out of bounds through a pointer) takes the whole program down, window
+  and sound included.
+- Evaluating a definition again, with other fields too, changes what synths started afterwards
+  run; those already running keep the code they started with. The name is registered with the
+  server once, as a plugin's `load()` would do (through the World's interface table,
+  `world->ft`), with a constructor that calls the newest definition's. A name the server has
+  already (`SinOsc`) is refused.
 - A unit's struct has at most 2048 bytes (`bomsom::ugen::unit_bytes`): a name's memory per unit
   is given to the server once, the same for every definition after.
 
-Tried on a running server, the sound recorded into buffers and read back (`/b_getn`): the jank
-sine at 1000 Hz (peak 1.0), with its phase a `defcstruct` field, with it in a `defcstruct` as
-the unit's `state` (its default gain, 0.25, the peak), and the same in C++; defined again as a square wave of half the level,
-a new synth had it (peak 0.5, 2 levels) while a synth started before kept the sine (500 Hz asked,
-500.0 measured); a body throwing above 500 Hz was silent and counted, one throwing in its trial
-was refused, and one making a string each block was reported (64 bytes a block).
+`bomsom/test` has the tests, on a running server, each UGen's sound recorded into a buffer, read
+back (`/b_getn`) and measured: `lein with-profile +ci run -m bomsom.test-main`. CI runs them on
+Linux (JACK's dummy backend) and macOS (BlackHole), `.github/workflows/bomsom.yml`.
 
 ### Giving a program to others
 

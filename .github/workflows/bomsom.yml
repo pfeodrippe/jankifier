@@ -1,0 +1,96 @@
+# bomsom's tests on a running server (bomsom/test, lein with-profile +ci run -m bomsom.test-main):
+# UGens defined in jank (bomsom.ugen) played into buffers, read back and measured. The server needs
+# an audio device: on Linux, JACK with its dummy backend (no hardware); on macOS, BlackHole, a
+# virtual one, which Core Audio is restarted to see.
+name: bomsom
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "bomsom/**"
+      - "supercollider-sys/**"
+      - "src/**"
+      - "project.clj"
+      - ".github/workflows/bomsom.yml"
+
+concurrency:
+  group: bomsom-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86-64
+            os: ubuntu-24.04
+          - platform: macos-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: SuperCollider's sources, with the four of its submodules the build needs, and libsndfile's
+        run: |
+          git submodule update --init supercollider-sys/lib/libsndfile
+          git submodule update --init supercollider-sys/lib/supercollider
+          git -C supercollider-sys/lib/supercollider submodule update --init \
+            external_libraries/nova-simd external_libraries/nova-tt \
+            external_libraries/yaml-cpp external_libraries/portaudio/portaudio_submodule
+
+      - name: Install jank, the build's libraries and JACK (apt)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl gnupg lsb-release
+          curl -s https://ppa.jank-lang.org/KEY.gpg | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/jank.gpg >/dev/null
+          echo "deb [signed-by=/etc/apt/trusted.gpg.d/jank.gpg] https://ppa.jank-lang.org $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/jank.list
+          sudo apt-get update
+          sudo apt-get install -y jank cmake ninja-build pkg-config libjack-jackd2-dev libfftw3-dev jackd2
+
+      - name: Install jank, the build's libraries and BlackHole (Homebrew, jank's tarball)
+        if: runner.os == 'macOS'
+        run: |
+          brew install cmake ninja boost libzip zlib
+          brew install --cask blackhole-2ch
+          # Core Audio sees a new driver once restarted.
+          sudo killall coreaudiod || true
+          sleep 5
+          specs/install-jank-main.sh
+          mkdir -p "$HOME/bin"
+          ln -sf "$HOME/.local/bin/jank-main" "$HOME/bin/jank"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Leiningen and babashka
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$HOME/bin/lein"
+          chmod +x "$HOME/bin/lein"
+          curl -fsSL https://raw.githubusercontent.com/babashka/babashka/v1.12.213/install -o /tmp/bb-install
+          bash /tmp/bb-install --dir "$HOME/bin" --version 1.12.213
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Install supercollider-sys and jankifier from this commit
+        run: |
+          (cd supercollider-sys && lein install)
+          lein install
+
+      - name: Run the tests on a running server
+        run: |
+          cd bomsom
+          if [ "$RUNNER_OS" = Linux ]; then
+            jackd --no-realtime -d dummy -r 48000 -p 512 &
+            sleep 3
+            lein with-profile +ci run --disable-sandbox -m bomsom.test-main
+          else
+            BOMSOM_DEVICE="BlackHole 2ch" lein with-profile +ci run -m bomsom.test-main
+          fi

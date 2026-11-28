@@ -1,0 +1,216 @@
+(ns bomsom.ugen-test
+  "bomsom.ugen on a running server: each UGen's sound recorded into a buffer (RecordBuf), read
+  back (/b_getn) and measured, nothing sent to the speakers. The definitions are evaluated as at
+  the REPL (eval, in this namespace)."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
+            [bomsom.core :as b]
+            [bomsom.ugen :as u]
+            [jankifier.core :refer [defcstruct]]))
+
+(cpp/raw "inline double bomsom_ugen_test_rate(World *w) { return w->mSampleRate; }")
+
+(def frames 4800)
+
+(defn- rate [] (cpp/bomsom_ugen_test_rate (cpp/unbox (:* World) (b/server-box))))
+
+(defn- define!
+  "`form` evaluated in this namespace, as it would be at the REPL."
+  [form]
+  (binding [*ns* (the-ns 'bomsom.ugen-test)]
+    (eval form)))
+
+(defn- recorder
+  "A SynthDef `name`: controls freq and buf, the UGen `ugen` (freq its first input, then
+  `inputs` more constants), recorded into buffer buf, once or looping."
+  [name ugen loop? & constants]
+  {:name name
+   :constants (into [0.0 1.0] constants)
+   :controls [["freq" 440.0] ["buf" 0.0]]
+   :ugens [{:name "Control" :rate :control :inputs [] :outputs [:control :control]}
+           {:name ugen :rate :audio
+            :inputs (into [[0 0]] (map (fn [i] [:const (+ 2 i)]) (range (count constants))))
+            :outputs [:audio]}
+           ;; bufnum offset recLevel preLevel run loop trigger doneAction, then the signal.
+           {:name "RecordBuf" :rate :audio
+            :inputs [[0 1] [:const 0] [:const 1] [:const 0] [:const 1] [:const (if loop? 1 0)] [:const 1] [:const 0] [1 0]]
+            :outputs [:audio]}]})
+
+(defn- samples [buf]
+  (b/replies!)
+  (b/send! "/b_getn" buf 0 frames)
+  (b/sync!)
+  (vec (drop 4 (first (filter #(= "/b_setn" (first %)) (b/replies!))))))
+
+(defn- measure
+  "A recording's peak, frequency (the median period between upward zero crossings) and how many
+  levels (to a hundredth) it takes."
+  [xs]
+  (let [peak (reduce max 0.0 (map #(abs (double %)) xs))
+        ups (keep-indexed (fn [i [a c]] (when (and (< a 0) (>= c 0)) (+ i (/ a (- a c))))) (partition 2 1 xs))
+        periods (sort (map (fn [[a c]] (- c a)) (partition 2 1 ups)))]
+    {:peak peak
+     :frequency (if (seq periods) (/ (rate) (nth periods (quot (count periods) 2))) 0.0)
+     :levels (count (distinct (map #(long (* 100 (double %))) xs)))}))
+
+(defn- play-and-measure
+  "SynthDef `def-name` played as node `node` at `freq` into buffer `buf`, its recording measured
+  (once it's over)."
+  [def-name node freq buf]
+  (b/send! "/s_new" def-name node 0 0 "freq" (double freq) "buf" buf)
+  (cpp/bomsom.sleep_ms 300)
+  (let [m (measure (samples buf))]
+    (b/send! "/n_free" node)
+    (b/sync!)
+    m))
+
+(defmacro ^:private failure
+  "What evaluating `body` threw, as text: an exception's message, or the message of jank's error
+  when it's the compiler's (a macro's exception comes out of eval as one). nil when it didn't."
+  [& body]
+  `(try
+     ~@body
+     nil
+     (catch jank.runtime.object_ref e# (str (ex-message e#)))
+     (catch jank.error_ref e# (str (.-message (cpp/* e#))))))
+
+(defn- close? [a b tolerance] (< (abs (- (double a) (double b))) tolerance))
+
+(defn- with-server [t]
+  (b/start!)
+  (try
+    (doseq [buf [0 1 2]] (b/send! "/b_alloc" buf frames 1))
+    (b/sync!)
+    (t)
+    (finally
+      (b/stop!))))
+
+(use-fixtures :once with-server)
+
+(def sine-next
+  '(fn [u n]
+     (let [freq (.in0 u 0)
+           o (.out u 0)
+           step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
+       (loop [i (cpp/int 0)]
+         (when (cpp/< i n)
+           (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/std.sin (.-phase u))))
+           (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
+           (recur (cpp/+ i (cpp/int 1))))))))
+
+(deftest a-sine-in-jank
+  (define! `(u/defugen ~'test-sine "TestSine" {:state [[:phase {:default 0.0} :f64]] :next ~sine-next}))
+  (b/load-synthdef! (recorder "test-sine-once" "TestSine" false))
+  (let [{:keys [peak frequency levels]} (play-and-measure "test-sine-once" 3001 1000 0)]
+    (is (close? 1.0 peak 0.001))
+    (is (close? 1000.0 frequency 0.5))
+    (is (< 100 levels))))
+
+(deftest defined-again
+  (define! `(u/defugen ~'test-redefined "TestRedefined" {:state [[:phase {:default 0.0} :f64]] :next ~sine-next}))
+  (b/load-synthdef! (recorder "test-redefined-loop" "TestRedefined" true))
+  (b/load-synthdef! (recorder "test-redefined-once" "TestRedefined" false))
+  ;; A synth of the first definition, recording all along.
+  (b/send! "/s_new" "test-redefined-loop" 3002 0 0 "freq" 500.0 "buf" 2)
+  (cpp/bomsom.sleep_ms 100)
+  ;; Defined again with other fields, a square wave at the level of one of them.
+  (define! '(bomsom.ugen/defugen test-redefined "TestRedefined"
+              {:state [[:angle {:default 0.0} :f64]
+                       [:level {:default 0.5} :f32]]
+               :next (fn [u n]
+                       (let [freq (.in0 u 0)
+                             o (.out u 0)
+                             step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
+                         (loop [i (cpp/int 0)]
+                           (when (cpp/< i n)
+                             (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/* (.-level u) (cpp/std.copysign 1.0 (cpp/std.sin (.-angle u))))))
+                             (cpp/= (.-angle u) (cpp/+ (.-angle u) step))
+                             (recur (cpp/+ i (cpp/int 1)))))))}))
+  (testing "a synth started since has the new one"
+    (let [{:keys [peak levels]} (play-and-measure "test-redefined-once" 3003 1000 1)]
+      (is (close? 0.5 peak 0.001))
+      (is (= 2 levels))))
+  (testing "the one started before keeps the first"
+    (cpp/bomsom.sleep_ms 200)
+    (let [{:keys [peak frequency levels]} (measure (samples 2))]
+      (is (close? 1.0 peak 0.001))
+      (is (close? 500.0 frequency 0.5))
+      (is (< 100 levels))))
+  (b/send! "/n_free" 3002)
+  (b/sync!))
+
+(deftest init-in-jank
+  ;; Its level from its second input, set as it starts.
+  (define! '(bomsom.ugen/defugen test-init "TestInit"
+              {:state [[:phase {:default 0.0} :f64]
+                       [:level {:default 0.0} :f32]]
+               :init (fn [u] (cpp/= (.-level u) (.in0 u 1)))
+               :next (fn [u n]
+                       (let [o (.out u 0)
+                             step (cpp// (cpp/* 6.283185307179586 (.in0 u 0)) (.sampleRate u))]
+                         (loop [i (cpp/int 0)]
+                           (when (cpp/< i n)
+                             (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/* (.-level u) (cpp/std.sin (.-phase u)))))
+                             (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
+                             (recur (cpp/+ i (cpp/int 1)))))))}))
+  (b/load-synthdef! (recorder "test-init-once" "TestInit" false 0.3))
+  (let [{:keys [peak frequency]} (play-and-measure "test-init-once" 3004 1000 0)]
+    (is (close? 0.3 peak 0.001))
+    (is (close? 1000.0 frequency 0.5))))
+
+(deftest a-defcstruct-as-the-state
+  (define! '(jankifier.core/defcstruct TestState
+              [[:phase {:default 0.0} :f64]
+               [:gain {:default 0.25} :f32]]))
+  (let [ugen '(bomsom.ugen/defugen test-struct "TestStruct"
+                {:state TestState
+                 :next (fn [u n]
+                         (let [o (.out u 0)
+                               st (cpp/& (.-state u))
+                               step (cpp// (cpp/* 6.283185307179586 (.in0 u 0)) (.sampleRate u))]
+                           (loop [i (cpp/int 0)]
+                             (when (cpp/< i n)
+                               (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/* (.-gain st) (cpp/std.sin (.-phase st)))))
+                               (cpp/= (.-phase st) (cpp/+ (.-phase st) step))
+                               (recur (cpp/+ i (cpp/int 1)))))))})]
+    (define! ugen)
+    (b/load-synthdef! (recorder "test-struct-once" "TestStruct" false))
+    (is (close? 0.25 (:peak (play-and-measure "test-struct-once" 3005 1000 0)) 0.001))
+    (testing "the struct defined again with another default, then the UGen"
+      (define! '(jankifier.core/defcstruct TestState
+                  [[:phase {:default 0.0} :f64]
+                   [:gain {:default 0.75} :f32]]))
+      (define! ugen)
+      (is (close? 0.75 (:peak (play-and-measure "test-struct-once" 3006 1000 0)) 0.001)))))
+
+(deftest what-allocates-is-said
+  (let [said (with-out-str
+               (define! '(bomsom.ugen/defugen test-allocates "TestAllocates"
+                           {:next (fn [u n]
+                                    (let [o (.out u 0)
+                                          s (str "level " (.in0 u 0))]
+                                      (cpp/= (cpp/aget o 0) (cpp/cast cpp/float (count s)))))})))]
+    (is (str/includes? said "TestAllocates: a start allocated"))
+    (is (re-find #"and a block [1-9]" said))))
+
+(deftest what-throws
+  (testing "in the trial: not installed"
+    (is (str/includes? (str (failure (define! '(bomsom.ugen/defugen test-throws-now "TestThrowsNow"
+                                                 {:next (fn [u n] (when (cpp/> n 1) (throw (ex-info "nope" {}))))}))))
+                       "TestThrowsNow: it threw when it was tried")))
+  (testing "on the server: silent, counted"
+    (define! '(bomsom.ugen/defugen test-throws "TestThrows"
+                {:next (fn [u n] (when (cpp/> (.in0 u 0) 500.0) (throw (ex-info "too high" {}))))}))
+    (b/load-synthdef! (recorder "test-throws-once" "TestThrows" false))
+    (let [before (u/failures)
+          {:keys [peak]} (play-and-measure "test-throws-once" 3007 1000 0)]
+      (is (= 0.0 peak))
+      (is (< 100 (- (u/failures) before))))))
+
+(deftest refused
+  (testing "a name the server has"
+    (is (str/includes? (str (failure (define! `(u/defugen ~'test-sinosc "SinOsc" {:state [[:phase {:default 0.0} :f64]] :next ~sine-next}))))
+                       "the server has a UGen named SinOsc already")))
+  (testing "a :next that isn't (fn [u n] ...)"
+    (is (str/includes? (str (failure (define! '(bomsom.ugen/defugen test-bad "TestBad" {:next "out(0)[0] = 0;"}))))
+                       ":next is (fn [u n] ...)"))))

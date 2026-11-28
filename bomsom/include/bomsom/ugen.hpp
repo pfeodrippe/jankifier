@@ -5,9 +5,10 @@
 // constructor that calls the newest definition's: evaluating a definition again changes what new
 // synths run, and the synths already running keep the code they started with (it stays in
 // memory). Each definition is a struct deriving from SCUnit, SuperCollider's C++ plugin class
-// (SC_PlugIn.hpp), compiled by jank's C++ JIT like any cpp/raw. Its next can be C++, or a jank
-// function called through its var (call_jank), which works on the unit through a typed pointer:
-// jank's interop compiles to native code, which allocates nothing when it keeps to native values.
+// (SC_PlugIn.hpp), compiled by jank's C++ JIT like any cpp/raw. What its constructor and its next
+// do are jank functions called through their vars (call_init, call_jank), which work on the unit
+// through a typed pointer: jank's interop compiles to native code, which allocates nothing when it
+// keeps to native values.
 
 #include <bomsom/server.hpp>
 
@@ -63,6 +64,22 @@ namespace bomsom::ugen
   inline std::atomic<int64_t> failures{};
 
   inline int64_t failure_count() { return failures.load(); }
+
+  /* The jank function in `init_var` called as `unit` is made (a synth starting): the unit is in
+   * `current`. What it throws is counted, and the unit goes on with what it has. */
+  template <typename T>
+  void call_init(T *unit, jank::runtime::var_ref const init_var, T *&current)
+  {
+    current = unit;
+    try
+    {
+      init_var->call();
+    }
+    catch(...)
+    {
+      failures.fetch_add(1);
+    }
+  }
 
   /* The jank function in `next_var` called for a block of `unit`: what it reads from the unit and
    * the block's size are in `current` and `count` (scsynth computes units one at a time, on one
@@ -130,24 +147,35 @@ namespace bomsom::ugen
 
   struct trial
   {
-    int64_t allocated{};
+    /* Bytes allocated in jank's heap by a unit's start (its init, and one sample) and by a
+     * block: the collector's count, so another thread allocating meanwhile counts too. */
+    int64_t start_bytes{};
+    int64_t block_bytes{};
     bool threw{};
   };
 
-  /* T made on a dummy unit (its constructor runs next for one sample), then a block computed:
-   * jank's function compiled, how many bytes a block allocated in jank's heap (the collector's
-   * count, so another thread allocating meanwhile counts too), and whether it threw (not counted
-   * among the failures). */
+  /* T made on a dummy unit and a block computed, twice: the first time compiles jank's
+   * functions, the second measures (see trial). Whether it threw isn't counted among the
+   * failures. */
   template <typename T>
   trial warm_up(World *world, T *&current, int &count)
   {
     auto const failed{ failures.load() };
     auto const d{ std::make_unique<dummy>(world) };
-    auto *const u{ new(reinterpret_cast<T *>(d->memory)) T() };
-    auto const before{ GC_get_total_bytes() };
-    u->next(world->mFullRate.mBufLength);
-    trial const t{ static_cast<int64_t>(GC_get_total_bytes() - before), failures.load() > failed };
-    u->~T();
+    int const block{ world->mFullRate.mBufLength };
+    trial t;
+    for(int round{}; round < 2; ++round)
+    {
+      auto const before{ GC_get_total_bytes() };
+      auto *const u{ new(reinterpret_cast<T *>(d->memory)) T() };
+      auto const started{ GC_get_total_bytes() };
+      u->next(block);
+      auto const after{ GC_get_total_bytes() };
+      u->~T();
+      t.start_bytes = static_cast<int64_t>(started - before);
+      t.block_bytes = static_cast<int64_t>(after - started);
+    }
+    t.threw = failures.load() > failed;
     failures.store(failed);
     current = nullptr;
     count = 0;

@@ -17,4 +17,6 @@
   :verbatim-paths ["include"]
   :main bomsom.core
   :profiles {:base {:jank {:target-dir "target/debug"
-                           :optimization-level 0}}})
+                           :optimization-level 0}}
+             ;; The tests on a running server: lein with-profile +ci run -m bomsom.test-main
+             :ci {:source-paths ["test"]}})

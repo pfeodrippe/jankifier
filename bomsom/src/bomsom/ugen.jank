@@ -1,44 +1,46 @@
 (ns bomsom.ugen
-  "UGens written from the REPL and run by this program's server, which then has them as it has
-  SinOsc: a SynthDef names them like any UGen. What a UGen computes is jank, working on the unit
-  through a typed pointer, or C++.
+  "UGens written in jank from the REPL and run by this program's server, which then has them as
+  it has SinOsc: a SynthDef names them like any UGen.
 
     (b/start!)
     (u/defugen jank-sine \"JankSine\"
-      {:state [[:phase {:default 0.0} :f64]]}
-      [u n]
-      (let [freq (.in0 u 0)
-            o (.out u 0)
-            step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
-        (loop [i (cpp/int 0)]
-          (when (cpp/< i n)
-            (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/std.sin (.-phase u))))
-            (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
-            (recur (cpp/+ i (cpp/int 1)))))))
+      {:state [[:phase {:default 0.0} :f64]]
+       :next (fn [u n]
+               (let [freq (.in0 u 0)
+                     o (.out u 0)
+                     step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
+                 (loop [i (cpp/int 0)]
+                   (when (cpp/< i n)
+                     (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/std.sin (.-phase u))))
+                     (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
+                     (recur (cpp/+ i (cpp/int 1)))))))})
 
   A UGen is a struct deriving from SCUnit, SuperCollider's C++ plugin class (SC_PlugIn.hpp:
-  in(i), out(i), in0(i), sampleRate(), bufferSize(), mWorld...). :state is its members: fields
-  as jankifier.core/defcstruct writes them ([[:phase {:default 0.0} :f64]]), a struct defcstruct
-  defined (its name, as the member `state`), or C++. :init is what its constructor does first
-  (C++). The body after [u n] is what it computes for each
-  block, u the unit (a pointer to the struct: (.in0 u 0), (.-phase u), (cpp/= (.-phase u) x)) and
-  n the block's samples (a native int, 1 at control rate). It runs on the server's audio thread:
-  kept to native values (interop, cpp/ operators), jank compiles it to code that allocates
-  nothing. A body that allocates in jank's heap (jank's own arithmetic on numbers, collections)
-  works, but can glitch the sound when the collector runs: defugen says how many bytes a block
-  allocated when it tried it, before the server runs it (on a unit whose inputs are 0). A body
-  that throws there isn't installed; one that throws on the server makes its block silent, and is
-  counted (failures).
+  in(i), out(i), in0(i), sampleRate(), bufferSize(), mWorld...).
 
-  In C++ instead, :next is what it computes for each block, n samples (n is 1 at control rate),
-  and there's no body. Before the first block it computes one sample, as SuperCollider's own
-  UGens do. Its inputs are a SynthDef's, in order, and its outputs as many as the SynthDef says.
-  An input at audio rate is n samples (in(i)); one at control rate or fixed is a single value,
-  in0(i) (reading it as n samples reads past it).
+  - :state is its members: fields as jankifier.core/defcstruct writes them
+    ([[:phase {:default 0.0} :f64]], members of the unit: (.-phase u)), or a struct defcstruct
+    defined (its name), the unit's member `state` ((cpp/& (.-state u)) to reach its fields).
+  - :init, (fn [u] ...), is what the unit does as it's made, when a synth starts; it's
+    optional. Then it computes one sample, as SuperCollider's own UGens do.
+  - :next, (fn [u n] ...), is what it computes for each block: u the unit, a pointer to the
+    struct ((.in0 u 0), (.-phase u), (cpp/= (.-phase u) x)), and n the block's samples, a native
+    int (1 at control rate).
+
+  Its inputs are a SynthDef's, in order, and its outputs as many as the SynthDef says. An input at
+  audio rate is n samples ((.in u i)); one at control rate or fixed is a single value
+  ((.in0 u i)): reading it as n samples reads past it.
+
+  Both run on the server's audio thread. Kept to native values (interop, cpp/ operators), jank
+  compiles them to code that allocates nothing. One that allocates in jank's heap (a string, a
+  collection) works, but can glitch the sound when the collector runs: defugen says how many bytes
+  a start and a block allocated when it tried them, on a unit of its own (its inputs 0) on this
+  thread before the server runs them. A definition that throws there isn't installed; one that
+  throws on the server is counted (failures), and its block is silent. What has to be C++ is a
+  function in a cpp/raw of one's own, called from them.
 
   Evaluating a definition again changes what synths started afterwards run; those running keep
-  theirs. Either way it's native code on the server's audio thread: it must not allocate (RTAlloc
-  is the server's real-time allocator) or lock."
+  theirs. They must not lock either: the audio thread can't wait."
   (:require [bomsom.core :as b]
             [jankifier.core :as jk]))
 
@@ -54,18 +56,18 @@
   (apply str (map (fn [c] (if (re-matches #"[A-Za-z0-9]" (str c)) c \_)) server-name)))
 
 (defn failures
-  "How many blocks of jank UGens threw (and were silent for it), since the program started."
+  "How many starts and blocks of UGens defined here threw (the blocks silent for it), since the
+  program started."
   []
   (cpp/bomsom.ugen.failure_count))
 
 (defn state-cpp
-  "A unit's members from `state`: C++ (a string); fields as jankifier.core/defcstruct writes
-  them ([[:phase {:default 0.0} :f64] ...], members of the unit, so (.-phase u)); or a struct
-  defcstruct defined (its name), as the member `state` ((.-state u))."
+  "A unit's members from `state`: fields as jankifier.core/defcstruct writes them
+  ([[:phase {:default 0.0} :f64] ...], members of the unit, so (.-phase u)), or a struct
+  defcstruct defined (a symbol), as the member `state` ((.-state u))."
   [state]
   (cond
     (nil? state) ""
-    (string? state) state
     (vector? state) (apply str (map (fn [entry]
                                       (let [field (jk/parse-field (jk/var-env) entry)]
                                         (if (= :field (:kind field))
@@ -75,15 +77,23 @@
     (symbol? state) (if-let [cpp-name (some-> (resolve state) meta :jankifier/struct :cpp-name)]
                       (str cpp-name " state{};")
                       (throw (ex-info (str state " isn't a struct defined with defcstruct") {:state state})))
-    :else (throw (ex-info "a UGen's :state is C++, defcstruct's fields, or a defcstruct's name" {:state state}))))
+    :else (throw (ex-info "a UGen's :state is defcstruct's fields or a defcstruct's name" {:state state}))))
 
 (defn definition-cpp
-  "The C++ of the definition number `n` of the UGen `server-name`: its struct, and the function
-  that makes it the one the name's synths are made with, registering the name first if needed.
-  With `jank-fn` ([ns name] of the jank function computing its blocks), its next calls that."
-  [server-name n {:keys [init next]} state jank-fn]
+  "The C++ of the definition number `n` of the UGen `server-name`, with the members `members`:
+  its struct, whose constructor calls the jank function `init-fn` (when there's one) and whose
+  next calls `next-fn` (each [ns name]), and the function that makes it the one the name's synths
+  are made with, registering the name first if needed."
+  [server-name n members init-fn next-fn]
   (let [id (c-name server-name)
-        here (str "bomsom_ugen_" id "_" n)]
+        here (str "bomsom_ugen_" id "_" n)
+        var-of (fn [v [ns f]]
+                 (str "    " v " = jank::runtime::__rt_ctx->find_var(\"" ns "\", \"" f "\");
+    if(!" v ".is_some())
+    {
+      return bomsom::to_jank(\"the jank function " ns "/" f " isn't there\");
+    }
+"))]
     (str "
 #ifndef BOMSOM_UGEN_" id "
 #define BOMSOM_UGEN_" id "
@@ -98,86 +108,98 @@ namespace " here "
   struct unit;
   inline unit *current_unit{};
   inline int current_n{};
-  inline int64_t allocated{};
+  inline bomsom::ugen::trial tried{};
+  inline jank::runtime::var_ref init_var{ _jank_null{} };
   inline jank::runtime::var_ref next_var{ _jank_null{} };
   struct unit : SCUnit
   {
-    " state "
+    " members "
     unit()
     {
-      " init "
+      " (when init-fn "bomsom::ugen::call_init(this, init_var, current_unit);") "
       set_calc_function<unit, &unit::next>();
       next(1);
     }
     void next(int n)
     {
-      " (if jank-fn
-           "bomsom::ugen::call_jank(this, n, next_var, current_unit, current_n);"
-           next) "
+      bomsom::ugen::call_jank(this, n, next_var, current_unit, current_n);
     }
   };
   inline unit *current() { return current_unit; }
   inline int count() { return current_n; }
-  inline int64_t allocated_bytes() { return allocated; }
+  inline int64_t start_bytes() { return tried.start_bytes; }
+  inline int64_t block_bytes() { return tried.block_bytes; }
   inline jank::runtime::object_ref install(World *world)
   {
     if(!world)
     {
       return bomsom::to_jank(\"the server isn't running: (b/start!)\");
     }
-" (when jank-fn
-     (str "    next_var = jank::runtime::__rt_ctx->find_var(\"" (first jank-fn) "\", \"" (second jank-fn) "\");
-    if(!next_var.is_some())
-    {
-      return bomsom::to_jank(\"jank function " (first jank-fn) "/" (second jank-fn) " not found\");
-    }
-    auto const tried{ bomsom::ugen::warm_up<unit>(world, current_unit, current_n) };
-    allocated = tried.allocated;
+" (when init-fn (var-of "init_var" init-fn)) (var-of "next_var" next-fn) "
+    tried = bomsom::ugen::warm_up<unit>(world, current_unit, current_n);
     if(tried.threw)
     {
-      return bomsom::to_jank(\"its block threw when it was tried on a unit whose inputs are 0, before the server ran it\");
+      return bomsom::to_jank(\"it threw when it was tried on a unit whose inputs are 0, before the server ran it\");
     }
-")) "
     return bomsom::ugen::install<unit>(world, \"" server-name "\", bomsom_ugen_" id "::current, &bomsom_ugen_" id "::dispatch);
   }
 }
 ")))
 
+(defn- fn-parts
+  "The parameters and body of `form`, (fn [params] body...) with `arity` parameters."
+  [k form arity server-name]
+  (when-not (and (seq? form) (= 'fn (first form)) (vector? (second form))
+                 (= arity (count (second form))))
+    (throw (ex-info (str "defugen " server-name ": " k " is (fn [" (if (= 2 arity) "u n" "u") "] ...), got "
+                         (pr-str form))
+                    {:ugen server-name k form})))
+  [(second form) (drop 2 form)])
+
 (defmacro defugen
-  "The UGen `server-name` (\"JankSine\") defined, or defined again, and `sym` def'd to {:name
-  server-name :definition n}. `spec` is {:state :init :next}, C++ strings; given `[u n]` and a
-  body after it, the body computes each block in jank instead of :next (see the namespace's
-  docstring). The server has to be running."
-  [sym server-name spec & [params & body]]
+  "The UGen `server-name` (\"JankSine\") defined, or defined again, from `spec`, {:state :init
+  :next} (see the namespace's docstring), and `sym` def'd to {:name server-name :definition n}.
+  The server has to be running."
+  [sym server-name {:keys [state init next] :as spec}]
+  (when-let [unknown (seq (remove #{:state :init :next} (keys spec)))]
+    (throw (ex-info (str "defugen " server-name ": unknown keys " (pr-str unknown)) {:ugen server-name})))
   (let [n (swap! definitions inc)
         here (str "bomsom_ugen_" (c-name server-name) "_" n)
         cpp-fn (fn [f] (symbol "cpp" (str here "." f)))
-        jank? (vector? params)
-        fn-sym (symbol (str sym "-block-" n))
-        [u-sym n-sym] params]
-    (when (and (not jank?) (not (:next spec)))
-      (throw (ex-info "defugen: either :next (C++) or [u n] and a jank body" {:ugen server-name})))
+        [[next-u next-n] next-body] (fn-parts :next next 2 server-name)
+        [[init-u] init-body] (when init (fn-parts :init init 1 server-name))
+        next-sym (symbol (str sym "-block-" n))
+        init-sym (symbol (str sym "-start-" n))
+        ns-name (str *ns*)]
     `(do
-       (cpp/raw ~(definition-cpp server-name n spec (state-cpp (:state spec)) (when jank? [(str *ns*) (str fn-sym)])))
+       (cpp/raw ~(definition-cpp server-name n (state-cpp state)
+                                 (when init [ns-name (str init-sym)])
+                                 [ns-name (str next-sym)]))
        (when-not (b/server-box)
          (throw (ex-info "the server isn't running: (b/start!)" {})))
        ;; (Through eval: the whole form is analyzed before the cpp/raw above is compiled, so its
        ;; C++ isn't there yet for code written here.)
-       ~@(when jank?
-           [`(eval '(defn ~fn-sym
-                      ~(str "Computes a block of " server-name " (definition " n ").")
+       ~@(when init
+           [`(eval '(defn ~init-sym
+                      ~(str "Starts a unit of " server-name " (definition " n ").")
                       []
-                      (let [~u-sym (~(cpp-fn "current"))
-                            ~n-sym (~(cpp-fn "count"))]
-                        ~@body
+                      (let [~init-u (~(cpp-fn "current"))]
+                        ~@init-body
                         nil)))])
+       (eval '(defn ~next-sym
+                ~(str "Computes a block of " server-name " (definition " n ").")
+                []
+                (let [~next-u (~(cpp-fn "current"))
+                      ~next-n (~(cpp-fn "count"))]
+                  ~@next-body
+                  nil)))
        (let [why# (eval '(~(cpp-fn "install") (cpp/unbox (:* ~'World) (bomsom.core/server-box))))]
          (when-not (= "" why#)
-           (throw (ex-info why# {:ugen ~server-name}))))
-       ~@(when jank?
-           [`(let [bytes# (eval '(~(cpp-fn "allocated_bytes")))]
-               (when (pos? bytes#)
-                 (println (str ~server-name ": a block allocated " bytes# " bytes in jank's heap"
-                               " (jank's own arithmetic or collections?): the collector can then"
-                               " glitch the sound. Native values (interop, cpp/ operators) don't."))))])
+           (throw (ex-info (str ~server-name ": " why#) {:ugen ~server-name}))))
+       (let [start# (eval '(~(cpp-fn "start_bytes")))
+             block# (eval '(~(cpp-fn "block_bytes")))]
+         (when (or (pos? start#) (pos? block#))
+           (println (str ~server-name ": a start allocated " start# " bytes and a block " block#
+                         " in jank's heap (a string, a collection?): the collector can then glitch"
+                         " the sound. Native values (interop, cpp/ operators) don't."))))
        (def ~sym {:name ~server-name :definition ~n}))))
