@@ -159,18 +159,23 @@ so it's the same version as the server and its plugins:
 
 ### UGens from the REPL
 
-`bomsom.ugen` defines a UGen in C++ from the REPL, and the server in this process has it from then
-on as it has SinOsc: a SynthDef names it like any other.
+`bomsom.ugen` defines a UGen from the REPL, and the server in this process has it from then on as
+it has SinOsc: a SynthDef names it like any other. What it computes is jank, working on the unit
+through a typed pointer, or C++.
 
 ```clojure
 (require '[bomsom.ugen :as u])
 (u/defugen jank-sine "JankSine"
-  {:state "double phase = 0;"
-   :next  "float const freq = in0(0); float *o = out(0);
-           for (int i = 0; i < n; ++i) {
-             o[i] = std::sin(phase);
-             phase += 2 * M_PI * freq / sampleRate();
-           }"})
+  {:state "double phase = 0;"}
+  [u n]
+  (let [freq (.in0 u 0)
+        o (.out u 0)
+        step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
+    (loop [i (cpp/int 0)]
+      (when (cpp/< i n)
+        (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/std.sin (.-phase u))))
+        (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
+        (recur (cpp/+ i (cpp/int 1)))))))
 ;; => #'user/jank-sine, {:name "JankSine" :definition 1}
 
 (b/load-synthdef! {:name "jank-sine" :constants [0.0] :controls [["freq" 440.0]]
@@ -180,25 +185,39 @@ on as it has SinOsc: a SynthDef names it like any other.
 (b/send! "/s_new" "jank-sine" -1 0 0 "freq" 330)
 ```
 
-- A definition is the body of a struct deriving from `SCUnit`, SuperCollider's C++ plugin
-  class (`SC_PlugIn.hpp`): `:state` its members, `:init` what its constructor does first, `:next`
-  what it computes for a block of `n` samples (1 at control rate), with `in(i)`, `in0(i)`,
-  `out(i)`, `sampleRate()`, `bufferSize()`. An input at audio rate is `n` samples (`in(i)`); one
-  at control rate or fixed is a single value (`in0(i)`).
-- jank's JIT compiles it, and the server calls it on its audio thread at native speed. So it
-  doesn't allocate (`RTAlloc` is the server's real-time allocator), lock or call jank, and a bug
-  in it (reading out of bounds) takes the whole program down, window and sound included.
+- The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
+  (`SC_PlugIn.hpp`). `:state` is its members and `:init` what its constructor does first, in C++.
+  The body after `[u n]` computes a block: `u` is a pointer to the unit (`(.in0 u 0)`,
+  `(.out u 0)`, `(.sampleRate u)`, `(.-phase u)`, `(cpp/= (.-phase u) x)`), `n` the block's
+  samples, a native int (1 at control rate). An input at audio rate is `n` samples (`(.in u i)`);
+  one at control rate or fixed is a single value (`(.in0 u i)`).
+- The body runs on the server's audio thread, called through its var with nothing boxed (the
+  unit and `n` come from C++). Kept to native values (interop, `cpp/` operators), jank compiles it
+  to code that allocates nothing: 10000 blocks of the sine above allocated 0 bytes in jank's heap.
+  One that allocates (a string, a collection) works but can glitch the sound when the collector
+  runs, and `defugen` says how many bytes a block allocated.
+- `defugen` runs a block on a unit of its own (inputs 0) on the REPL's thread before the server
+  does: jank compiles a function the first time it's called, which takes milliseconds and
+  allocates, so that isn't on the audio thread. A body that throws there isn't installed; one that
+  throws on the server is silent for that block, counted by `(u/failures)`.
+- In C++ instead, `:next` is the block's code (`n` samples) and there's no body:
+  `{:state "double phase = 0;" :next "float const freq = in0(0); float *o = out(0); ..."}`.
+- Either way it's native code on the audio thread: it doesn't allocate (`RTAlloc` is the server's
+  real-time allocator) or lock, and a bug in it (reading out of bounds) takes the whole program
+  down, window and sound included.
 - Evaluating a definition again changes what synths started afterwards run; those already
   running keep the code they started with. The name is registered with the server once, as a
   plugin's `load()` would do (through the World's interface table, `world->ft`), with a
   constructor that calls the newest definition's. A name the server has already (`SinOsc`) is
   refused.
-- A definition's struct has at most 2048 bytes (`bomsom::ugen::unit_bytes`): a name's memory per
-  unit is given to the server once, the same for every definition after.
+- A unit's struct has at most 2048 bytes (`bomsom::ugen::unit_bytes`): a name's memory per unit
+  is given to the server once, the same for every definition after.
 
-Tried on a running server, its sound recorded into buffers and read back (`/b_getn`): the sine
-at 1000 Hz (peak 1.0); defined again as a square wave of half the level, a new synth had it
-(peak 0.5, 2 levels) while a synth started before kept the sine (500 Hz asked, 500.0 measured).
+Tried on a running server, the sound recorded into buffers and read back (`/b_getn`): the jank
+sine at 1000 Hz (peak 1.0) and the same in C++; defined again as a square wave of half the level,
+a new synth had it (peak 0.5, 2 levels) while a synth started before kept the sine (500 Hz asked,
+500.0 measured); a body throwing above 500 Hz was silent and counted, one throwing in its trial
+was refused, and one making a string each block was reported (64 bytes a block).
 
 ### Giving a program to others
 

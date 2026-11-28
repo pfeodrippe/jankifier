@@ -5,7 +5,9 @@
 // constructor that calls the newest definition's: evaluating a definition again changes what new
 // synths run, and the synths already running keep the code they started with (it stays in
 // memory). Each definition is a struct deriving from SCUnit, SuperCollider's C++ plugin class
-// (SC_PlugIn.hpp), compiled by jank's C++ JIT like any cpp/raw.
+// (SC_PlugIn.hpp), compiled by jank's C++ JIT like any cpp/raw. Its next can be C++, or a jank
+// function called through its var (call_jank), which works on the unit through a typed pointer:
+// jank's interop compiles to native code, which allocates nothing when it keeps to native values.
 
 #include <bomsom/server.hpp>
 
@@ -14,6 +16,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -53,6 +56,102 @@ namespace bomsom::ugen
     {
       d(u);
     }
+  }
+
+  /* Blocks whose jank code threw: its outputs were zeroed for them. The server's audio thread
+   * must not see an exception. */
+  inline std::atomic<int64_t> failures{};
+
+  inline int64_t failure_count() { return failures.load(); }
+
+  /* The jank function in `next_var` called for a block of `unit`: what it reads from the unit and
+   * the block's size are in `current` and `count` (scsynth computes units one at a time, on one
+   * thread). */
+  template <typename T>
+  void call_jank(T *unit, int n, jank::runtime::var_ref const next_var, T *&current, int &count)
+  {
+    current = unit;
+    count = n;
+    try
+    {
+      next_var->call();
+    }
+    catch(...)
+    {
+      failures.fetch_add(1);
+      for(uint32 i{}; i < unit->mNumOutputs; ++i)
+      {
+        std::memset(unit->mOutBuf[i], 0, sizeof(float) * static_cast<size_t>(n));
+      }
+    }
+  }
+
+  /* A unit that isn't the server's, for running a definition on the REPL's thread before the
+   * server does: its inputs read 0 (32 of them, a block of samples each), its outputs go to
+   * scratch, its rate is the server's. jank compiles a function the first time it's called: done
+   * here, it's not on the audio thread. */
+  struct dummy
+  {
+    static constexpr int channels{ 32 };
+    static constexpr int samples{ 1024 };
+    alignas(16) char memory[unit_bytes]{};
+    float zeros[samples]{};
+    float scratch[channels][samples]{};
+    float *in_bufs[channels]{};
+    float *out_bufs[channels]{};
+    Wire wires[channels]{};
+    Wire *in_wires[channels]{};
+    Wire *out_wires[channels]{};
+
+    explicit dummy(World *world)
+    {
+      for(int i{}; i < channels; ++i)
+      {
+        in_bufs[i] = zeros;
+        out_bufs[i] = scratch[i];
+        wires[i].mCalcRate = calc_FullRate;
+        wires[i].mBuffer = zeros;
+        in_wires[i] = &wires[i];
+        out_wires[i] = &wires[i];
+      }
+      auto *const u{ reinterpret_cast<Unit *>(memory) };
+      u->mWorld = world;
+      u->mNumInputs = channels;
+      u->mNumOutputs = channels;
+      u->mInBuf = in_bufs;
+      u->mOutBuf = out_bufs;
+      u->mInput = in_wires;
+      u->mOutput = out_wires;
+      u->mRate = &world->mFullRate;
+      u->mBufLength = world->mFullRate.mBufLength;
+      u->mCalcRate = calc_FullRate;
+    }
+  };
+
+  struct trial
+  {
+    int64_t allocated{};
+    bool threw{};
+  };
+
+  /* T made on a dummy unit (its constructor runs next for one sample), then a block computed:
+   * jank's function compiled, how many bytes a block allocated in jank's heap (the collector's
+   * count, so another thread allocating meanwhile counts too), and whether it threw (not counted
+   * among the failures). */
+  template <typename T>
+  trial warm_up(World *world, T *&current, int &count)
+  {
+    auto const failed{ failures.load() };
+    auto const d{ std::make_unique<dummy>(world) };
+    auto *const u{ new(reinterpret_cast<T *>(d->memory)) T() };
+    auto const before{ GC_get_total_bytes() };
+    u->next(world->mFullRate.mBufLength);
+    trial const t{ static_cast<int64_t>(GC_get_total_bytes() - before), failures.load() > failed };
+    u->~T();
+    failures.store(failed);
+    current = nullptr;
+    count = 0;
+    return t;
   }
 
   inline std::set<std::string> &registered()
