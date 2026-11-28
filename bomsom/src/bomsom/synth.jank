@@ -1,0 +1,325 @@
+(ns bomsom.synth
+  "Synths written as data, compiled to SynthDefs (what bomsom.core/load-synthdef! takes), each
+  played by a function that returns an atom of its controls:
+
+    (s/defsynth bright-sine {:freq 220 :amp 0.2 :bright 0.0}
+      [:out 0 [:pan2 [:* :amp [:+ [:sin-osc :freq]
+                                  [:* :bright [:sin-osc [:* 3 :freq]]]]]]])
+
+    (def a (bright-sine {:freq 330}))   ; a synth playing, and an atom of its controls
+    (swap! a assoc :bright 0.5)         ; its controls that changed set (/n_set)
+    (s/free! a)
+
+  The graph is data:
+
+  - A number is a constant; a keyword one of the synth's controls, or a name :let gave.
+  - [:ugen args...] is a UGen, named as sclang's class in kebab case (:sin-osc, :lf-saw, :pan2,
+    :record-buf), at audio rate when it has it (:sin-osc.kr at control rate, .ir, .dr). Its
+    arguments are sclang's: in order, the last one a map of them by name ({:done-action 2}),
+    mul and add included. A UGen bomsom.ugen/defugen defined is one too (:jank-sine).
+  - [:op a b] is an operator: :+ :- :* :fdiv (/) :div :mod :pow :min :max :< :> :<= :>= :== :!=
+    :round :trunc :atan2 :hypot :clip2 :wrap2 :fold2 ...; [:op a] a unary one: :neg :abs :sqrt
+    :exp :midicps :cpsmidi :dbamp :ampdb :sin :cos :tanh :softclip ... More than two arguments
+    fold from the left ([:+ a b c]).
+  - [a b ...], not starting with a keyword, or [:channels a b ...] are channels. A UGen or an
+    operator given channels is one for each (SuperCollider's multichannel expansion); a UGen
+    with several outputs (:pan2) gives channels; Out writes all it's given.
+  - [:let [:name graph ...] body] names signals for body: a signal used twice is one UGen
+    (written twice, it's two: noise is different each time). [:do graph ...] is several.
+
+  The UGens' arguments, inputs and outputs are sclang's, found by building each one there
+  (bomsom.ugen-specs, written by bomsom/dev/write_specs.jank); a defugen's are its :inputs,
+  :outputs and :rates."
+  (:require [clojure.string :as str]
+            [bomsom.core :as b]
+            [bomsom.ugen :as u]
+            [bomsom.ugen-specs :as ugen-specs]))
+
+(defn- norm
+  "A UGen's or argument's name as compared: lower case, no dashes (:sin-osc and SinOsc are one)."
+  [s]
+  (str/lower-case (str/replace (name s) "-" "")))
+
+(def ^:private rate-order {:scalar 0 :control 1 :audio 2 :demand 3})
+
+(def ^:private suffix-rates {"ar" :audio "kr" :control "ir" :scalar "dr" :demand})
+
+(defonce ^:private sc-specs
+  (delay
+    (let [data (read-string ugen-specs/edn)]
+      {:binary (assoc (:binary (:operators data)) "fdiv" (get-in data [:operators :binary "/"]))
+       :unary (:unary (:operators data))
+       :ugens (group-by (comp norm :class) (remove :unsupported (:ugens data)))})))
+
+(defn- jank-specs
+  "A defugen's UGen as specs, one for each of its rates (bomsom.ugen/ugens' entry)."
+  [{:keys [inputs outputs rates] :as ugen}]
+  (for [r rates]
+    {:class (:name ugen)
+     :name (:name ugen)
+     :rate r
+     :server-rate r
+     :outputs outputs
+     :variadic (nil? inputs)
+     :args (mapv (fn [[k d]] {:name (name k) :default (when (number? d) (double d)) :role :input}) inputs)
+     :inputs (mapv (fn [[k _]] [:arg (name k)]) inputs)}))
+
+(defn- spec-of
+  "The spec of the UGen `k` (:sin-osc, :sin-osc.kr), at the rate its name says, else audio rate,
+  else the first it has."
+  [k]
+  (let [full (name k)
+        dot (str/last-index-of full ".")
+        suffix (when dot (get suffix-rates (subs full (inc dot))))
+        base (if suffix (subs full 0 dot) full)
+        jank (some (fn [[n ugen]] (when (= (norm n) (norm base)) ugen)) @u/ugens)
+        candidates (if jank (jank-specs jank) (get-in @sc-specs [:ugens (norm base)]))
+        by-rate (into {} (map (juxt :rate identity) candidates))]
+    (when-not (seq candidates)
+      (throw (ex-info (str "no UGen named " k " (sclang's classes, in kebab case, and defugen's)") {:ugen k})))
+    (or (if suffix
+          (get by-rate suffix)
+          (some by-rate [:audio :control :scalar :demand]))
+        (throw (ex-info (str k " has no " (name suffix) " rate: it has " (vec (keys by-rate))) {:ugen k})))))
+
+;; The compiler's state: the SynthDef's UGens and constants as they're added (an atom, one for
+;; each compile). A signal is {:in input :rate r} (an input as the SynthDef map writes it, [ugen
+;; output] or [:const index]), with :value when it's a constant; channels are {:channels [...]}.
+
+(defn- channels? [x] (and (map? x) (contains? x :channels)))
+
+(defn- as-channels [x] (if (channels? x) (:channels x) [x]))
+
+(defn- constant [st v]
+  (let [v (double v)
+        i (or (get-in @st [:const-index v])
+              (let [i (count (:constants @st))]
+                (swap! st #(-> % (update :constants conj v) (assoc-in [:const-index v] i)))
+                i))]
+    {:in [:const i] :rate :scalar :value v}))
+
+(defn- add-ugen!
+  "The UGen added to the SynthDef, its outputs as signals: one, channels, or nil (none)."
+  [st name rate special inputs outputs]
+  (let [i (count (:ugens @st))]
+    (swap! st update :ugens conj {:name name :rate rate :special special
+                                  :inputs (mapv :in inputs) :outputs (vec (repeat outputs rate))})
+    (case (int outputs)
+      0 nil
+      1 {:in [i 0] :rate rate}
+      {:channels (mapv (fn [o] {:in [i o] :rate rate}) (range outputs))})))
+
+(defn- expand
+  "`f` of `signals`, once for each channel when some are channels (SuperCollider's multichannel
+  expansion: the shorter ones wrap around), as channels then."
+  [signals f]
+  (if (some channels? signals)
+    (let [n (reduce max (map (comp count as-channels) signals))]
+      {:channels (mapv (fn [k]
+                         (expand (mapv (fn [s] (let [cs (as-channels s)] (nth cs (mod k (count cs))))) signals) f))
+                       (range n))})
+    (f signals)))
+
+(defn- highest-rate [signals]
+  (reduce (fn [a s] (if (> (rate-order (:rate s)) (rate-order a)) (:rate s) a)) :scalar signals))
+
+(def ^:private folds {"+" + "-" - "*" * "fdiv" / "/" / "min" min "max" max})
+
+(defn- binary [st op a b]
+  (expand [a b]
+          (fn [[a b]]
+            (if-let [f (and (:value a) (:value b) (get folds op))]
+              (constant st (f (:value a) (:value b)))
+              (let [r (highest-rate [a b])]
+                (add-ugen! st "BinaryOpUGen" r (get-in @sc-specs [:binary op]) [a b] 1))))))
+
+(defn- unary [st op a]
+  (expand [a] (fn [[a]] (add-ugen! st "UnaryOpUGen" (:rate a) (get-in @sc-specs [:unary op]) [a] 1))))
+
+(defn- audio-rate
+  "`signal` at audio rate, as sclang makes an input that must be: a number DC.ar(it), a signal at
+  control rate K2A.ar(it)."
+  [st signal]
+  (expand [signal]
+          (fn [[s]]
+            (cond
+              (:value s) (add-ugen! st "DC" :audio nil [s] 1)
+              (= :audio (:rate s)) s
+              :else (add-ugen! st "K2A" :audio nil [s] 1)))))
+
+(declare compile-form flatten-channels)
+
+(defn- ugen-call
+  "The UGen `k` with `args` (positional, the last one a map of them by name), its outputs."
+  [st env k args]
+  (let [spec (spec-of k)
+        [positional named] (if (map? (last args)) [(butlast args) (last args)] [args {}])
+        spec-args (:args spec)]
+    (if (:variadic spec)
+      (let [inputs (mapv #(compile-form st env %) positional)]
+        (expand inputs (fn [ins] (add-ugen! st (:name spec) (:server-rate spec) nil ins (:outputs spec)))))
+      (let [_ (when (> (count positional) (count spec-args))
+                (throw (ex-info (str k " takes " (count spec-args) " arguments, " (mapv :name spec-args)
+                                     ": got " (count positional))
+                                {:ugen k :args args})))
+            given (merge (into {} (map (fn [a form] [(:name a) form]) spec-args positional))
+                         (into {} (map (fn [[kk form]]
+                                         (if-let [a (some #(when (= (norm (:name %)) (norm kk)) %) spec-args)]
+                                           [(:name a) form]
+                                           (throw (ex-info (str k " has no argument " kk ": its arguments are "
+                                                                (mapv :name spec-args))
+                                                           {:ugen k :arg kk}))))
+                                       named)))
+            form-of (fn [{:keys [name default]}]
+                      (if (contains? given name)
+                        (get given name)
+                        (or default
+                            (throw (ex-info (str k " needs its " name) {:ugen k :arg name})))))
+            outputs (if-let [a (some #(when (= :outputs (:role %)) %) spec-args)]
+                      (let [n (form-of a)]
+                        (when-not (number? n)
+                          (throw (ex-info (str k "'s " (:name a) " is a number (its outputs)") {:ugen k})))
+                        (int n))
+                      (:outputs spec))
+            by-name (into {} (map (juxt :name identity) spec-args))
+            compiled (into {} (for [a spec-args
+                                    :when (#{:input :array} (:role a))]
+                                [(:name a) (compile-form st env (form-of a))]))
+            ;; The inputs that expand (one UGen for each channel), and the arrays spread.
+            entries (:inputs spec)
+            singles (vec (for [[kind n] entries :when (#{:arg :audio-arg} kind)]
+                           (if (= :audio-arg kind) (audio-rate st (get compiled n)) (get compiled n))))
+            built (expand singles
+                          (fn [ins]
+                            (let [ins (vec ins)
+                                  inputs (loop [es entries
+                                                i 0
+                                                out []]
+                                           (if-let [[kind v] (first es)]
+                                             (case kind
+                                               (:arg :audio-arg) (recur (rest es) (inc i) (conj out (nth ins i)))
+                                               :array (recur (rest es) i (into out (flatten-channels (get compiled v))))
+                                               :audio-array (recur (rest es) i (into out (map #(audio-rate st %) (flatten-channels (get compiled v)))))
+                                               :const (recur (rest es) i (conj out (constant st v))))
+                                             out))]
+                              (add-ugen! st (:name spec) (:server-rate spec) nil inputs outputs))))
+            mul (when (contains? given (some #(when (= :mul (:role %)) (:name %)) spec-args))
+                  (compile-form st env (get given (:name (some #(when (= :mul (:role %)) %) spec-args)))))
+            add (when (contains? given (some #(when (= :add (:role %)) (:name %)) spec-args))
+                  (compile-form st env (get given (:name (some #(when (= :add (:role %)) %) spec-args)))))
+            multiplied (if (and mul (not= 1.0 (:value mul))) (binary st "*" built mul) built)]
+        (if (and add (not= 0.0 (:value add))) (binary st "+" multiplied add) multiplied)))))
+
+(defn- flatten-channels [s]
+  (if (channels? s) (vec (mapcat flatten-channels (:channels s))) [s]))
+
+(defn- compile-form [st env form]
+  (cond
+    (number? form) (constant st form)
+    (keyword? form) (or (get env form)
+                        (throw (ex-info (str form " isn't one of the synth's controls nor a name :let gave: "
+                                             (vec (keys env)))
+                                        {:name form})))
+    (vector? form)
+    (let [[head & args] form
+          op (when (keyword? head) (name head))]
+      (cond
+        (empty? form) (throw (ex-info "[] isn't a signal" {}))
+        (not (keyword? head)) {:channels (mapv #(compile-form st env %) form)}
+        (= :channels head) {:channels (mapv #(compile-form st env %) args)}
+        (= :do head) (last (mapv #(compile-form st env %) args))
+        (= :let head) (let [[bindings & body] args]
+                        (when-not (and (vector? bindings) (even? (count bindings)))
+                          (throw (ex-info "[:let [:name graph ...] body]" {:form form})))
+                        (let [env (reduce (fn [env [k g]] (assoc env k (compile-form st env g)))
+                                          env (partition 2 bindings))]
+                          (last (mapv #(compile-form st env %) body))))
+        (and (get-in @sc-specs [:binary op]) (<= 2 (count args)))
+        (reduce (fn [a b] (binary st op a b)) (mapv #(compile-form st env %) args))
+        (and (get-in @sc-specs [:unary op]) (= 1 (count args)))
+        (unary st op (compile-form st env (first args)))
+        :else (ugen-call st env head args)))
+    :else (throw (ex-info (str "a synth's graph is numbers, keywords and vectors, got " (pr-str form)) {:form form}))))
+
+(defn compile-synth
+  "The SynthDef (as data, what bomsom.core/load-synthdef! takes) named `synth-name`, of `graph`
+  (see the namespace's docstring), whose controls are `params` ({:freq 220 ...}, their initial
+  values)."
+  [synth-name params graph]
+  (let [st (atom {:ugens [] :constants [] :const-index {}})
+        controls (vec params)
+        env (if (seq controls)
+              (do (swap! st update :ugens conj {:name "Control" :rate :control :inputs []
+                                                 :outputs (vec (repeat (count controls) :control))})
+                  (into {} (map-indexed (fn [i [k _]] [k {:in [0 i] :rate :control}]) controls)))
+              {})]
+    (compile-form st env graph)
+    {:name synth-name
+     :constants (:constants @st)
+     :controls (mapv (fn [[k v]] [(name k) (double v)]) controls)
+     :ugens (:ugens @st)}))
+
+;; Playing: a synth's atom has its controls; a watch sets those that change.
+
+(defonce ^:private next-node (atom 40000))
+
+(defonce ^:private loaded (atom {}))
+
+(defonce ^{:doc "The SynthDefs defsynth compiled, by name."} synthdefs (atom {}))
+
+(defn- ensure-loaded!
+  "`synthdef` loaded on the server now running (again after it started again)."
+  [synthdef]
+  (let [now [(b/starts-count) synthdef]]
+    (when-not (= now (get @loaded (:name synthdef)))
+      (b/load-synthdef! synthdef)
+      (swap! loaded assoc (:name synthdef) now))))
+
+(defn- control-args [m]
+  (mapcat (fn [[k v]] [(name k) (double v)]) (filter (fn [[_ v]] (number? v)) m)))
+
+(defn play
+  "A synth of `synthdef` started, `params` its controls' initial values and `controls` those
+  given ({:freq 330}): an atom of its controls, which sets them on the synth when they change
+  (swap!, reset!). Its node and SynthDef's name are its metadata."
+  [synthdef params controls]
+  (ensure-loaded! synthdef)
+  (let [node (swap! next-node inc)
+        handle (atom (merge params controls) :meta {:node node :synth (:name synthdef)})]
+    (apply b/send! "/s_new" (:name synthdef) node 0 0 (control-args controls))
+    (add-watch handle ::server
+               (fn [_ _ old new]
+                 (let [changed (into {} (filter (fn [[k v]] (not= v (get old k))) new))]
+                   (when (seq changed)
+                     (apply b/send! "/n_set" node (control-args changed))))))
+    (swap! b/handles assoc node handle)
+    handle))
+
+(defn free!
+  "The synth of `handle` (an atom a synth's function returned) ended."
+  [handle]
+  (let [{:keys [node]} (meta handle)]
+    (remove-watch handle ::server)
+    (swap! b/handles dissoc node)
+    (b/send! "/n_free" node)
+    nil))
+
+(defn synth
+  "The synth named `synth-name`, its controls `params` ({:freq 220 ...}) and its `graph` (see the
+  namespace's docstring), compiled (and loaded, when the server runs): a function that plays it,
+  ([] or [controls]), returning its atom (play)."
+  [synth-name params graph]
+  (let [synthdef (compile-synth synth-name params graph)]
+    (swap! synthdefs assoc synth-name synthdef)
+    (when (b/running?)
+      (ensure-loaded! synthdef))
+    (fn
+      ([] (play synthdef params {}))
+      ([controls] (play synthdef params controls)))))
+
+(defmacro defsynth
+  "`sym` def'd to the synth named as it, its controls `params` ({:freq 220 ...}) and its
+  `graph`, data (see the namespace's docstring): (sym) or (sym {:freq 330}) plays it, returning
+  an atom of its controls. Defined again, the synths started afterwards play the new graph."
+  [sym params graph]
+  `(def ~sym (synth ~(str sym) ~params ~graph)))

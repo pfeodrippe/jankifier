@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [bomsom.core :as b]
             [bomsom.sclang :as sc]
+            [bomsom.synth :as synth]
             [bomsom.ugen :as u]
             [jankifier.core :refer [defcstruct]]))
 
@@ -394,7 +395,7 @@ inline double bomsom_ugen_test_get_value() { return bomsom_ugen_test_value; }")
     (cpp/bomsom.sleep_ms 150)
     (let [xs (samples 2)] (is (close? 0.25 (reduce min xs) 0.0001)) (is (close? 0.25 (reduce max xs) 0.0001)))
     (testing "/u_cmd to the running synth"
-      (u/command! 3401 index "level" 0.75)
+      (u/command! 3401 "TestCmd" "level" 0.75)
       (cpp/bomsom.sleep_ms 150)
       (let [xs (samples 2)] (is (close? 0.75 (reduce min xs) 0.0001)) (is (close? 0.75 (reduce max xs) 0.0001))))
     (testing "defined again (the same layout): its commands, a new one too, reach the running synth"
@@ -475,3 +476,92 @@ inline double bomsom_ugen_test_get_value() { return bomsom_ugen_test_value; }")
     (let [xs (vec (drop 4 (first (filter #(= "/b_setn" (first %)) (b/replies!)))))]
       (is (= 100 (count xs)))
       (is (close? 3.96 (peek xs) 0.0001)))))
+
+(defn- names [synthdef] (mapv :name (:ugens synthdef)))
+
+(deftest synths-as-data
+  (testing "a graph compiled as sclang builds it"
+    (let [d (synth/compile-synth "t" {:freq 440 :amp 0.1} [:out 0 [:pan2 [:* :amp [:sin-osc :freq]]]])]
+      (is (= ["Control" "SinOsc" "BinaryOpUGen" "Pan2" "Out"] (names d)))
+      (is (= [["freq" 440.0] ["amp" 0.1]] (:controls d)))
+      ;; Out: the bus, then Pan2's two outputs.
+      (is (= [[:const 0] [3 0] [3 1]] (:inputs (last (:ugens d)))))
+      ;; (Out at audio rate: an Out at control rate would write to a control bus.)
+      (is (= :audio (:rate (last (:ugens d)))))
+      (is (= 2 (:special (nth (:ugens d) 2))))))
+  (testing "multichannel expansion, and mul and add"
+    (let [d (synth/compile-synth "t" {} [:out 0 [:sin-osc [220 330] 0 0.5]])]
+      ;; (As sclang: SinOsc.ar([220, 330]), then each times 0.5.)
+      (is (= ["SinOsc" "SinOsc" "BinaryOpUGen" "BinaryOpUGen" "Out"] (names d)))
+      (is (= 3 (count (:inputs (last (:ugens d))))))))
+  (testing "arguments by name, at control rate, and an input that must be audio rate"
+    (let [d (synth/compile-synth "t" {} [:out 0 [:comb-n 0 0.2 0.1 {:decaytime 2}]])]
+      (is (= ["DC" "CombN" "Out"] (names d))))
+    (let [d (synth/compile-synth "t" {} [:out 0 [:sin-osc.kr 5]])]
+      (is (= :control (:rate (first (:ugens d)))))
+      ;; Out at audio rate takes audio: K2A, as sclang would want it written.
+      (is (= ["SinOsc" "K2A" "Out"] (names d))))
+    ;; PlayBuf's numChannels is its outputs, not an input.
+    (let [play-buf (first (:ugens (synth/compile-synth "t" {} [:out 0 [:play-buf 2 0 {:loop 1}]])))]
+      (is (= 6 (count (:inputs play-buf))))
+      (is (= 2 (count (:outputs play-buf))))))
+  (testing "a signal named once is one UGen"
+    (let [d (synth/compile-synth "t" {} [:let [:noise [:white-noise]] [:out 0 [:channels :noise :noise]]])]
+      (is (= ["WhiteNoise" "Out"] (names d)))))
+  (testing "what isn't, said"
+    (is (str/includes? (str (failure (synth/compile-synth "t" {} [:out 0 [:sin-oscc 1]]))) "no UGen named :sin-oscc"))
+    (is (str/includes? (str (failure (synth/compile-synth "t" {} [:out 0 [:sin-osc :fre]]))) ":fre isn't one of the synth's controls"))
+    (is (str/includes? (str (failure (synth/compile-synth "t" {} [:out [:sin-osc]]))) "needs its channelsArray"))))
+
+(deftest a-synth-played
+  (define! '(bomsom.synth/defsynth test-synth-sine {:freq 1000 :amp 0.5 :buf 0}
+              [:record-buf [:* :amp [:sin-osc :freq]] :buf {:loop 1}]))
+  (let [handle (define! '(test-synth-sine {:buf 2}))]
+    (testing "its atom: the controls it plays with, and its node"
+      (is (= {:freq 1000 :amp 0.5 :buf 2} @handle))
+      (is (number? (:node (meta handle))))
+      (is (= handle (get @b/handles (:node (meta handle))))))
+    (cpp/bomsom.sleep_ms 200)
+    (let [{:keys [peak frequency]} (measure (samples 2))]
+      (is (close? 0.5 peak 0.001))
+      (is (close? 1000.0 frequency 0.5)))
+    (testing "changed through its atom"
+      (swap! handle assoc :amp 0.25 :freq 500)
+      (cpp/bomsom.sleep_ms 250)
+      (let [{:keys [peak frequency]} (measure (samples 2))]
+        (is (close? 0.25 peak 0.001))
+        (is (close? 500.0 frequency 0.5))))
+    (testing "freed"
+      (synth/free! handle)
+      (b/sync!)
+      (is (nil? (get @b/handles (:node (meta handle)))))
+      (is (nil? (b/controls (:node (meta handle))))))))
+
+(deftest a-jank-ugen-in-a-synth
+  (define! `(u/defugen ~'test-synth-ugen "TestSynthUgen"
+              {:state [[:phase {:default 0.0} :f64]]
+               :inputs [[:freq 440.0]]
+               :next ~sine-next}))
+  (define! '(bomsom.synth/defsynth test-synth-jank {:freq 1000 :buf 0}
+              [:record-buf [:* 0.5 [:test-synth-ugen :freq]] :buf {:loop 0}]))
+  (let [handle (define! '(test-synth-jank {:buf 0}))]
+    (cpp/bomsom.sleep_ms 300)
+    (let [{:keys [peak frequency]} (measure (samples 0))]
+      (is (close? 0.5 peak 0.001))
+      (is (close? 1000.0 frequency 0.5)))
+    (synth/free! handle)
+    (b/sync!)))
+
+(deftest the-sample-macros
+  (define! '(bomsom.ugen/defugen test-macros "TestMacros"
+              {:state [[:phase {:default 0.0} :f64]]
+               :next (fn [u n]
+                       (let [step (cpp// (cpp/* 6.283185307179586 (.in0 u 0)) (.sampleRate u))]
+                         (bomsom.ugen/each-sample [i n]
+                           (bomsom.ugen/out! u 0 i (cpp/std.sin (.-phase u)))
+                           (cpp/= (.-phase u) (cpp/+ (.-phase u) step)))))}))
+  (b/load-synthdef! (recorder "test-macros-once" "TestMacros" false))
+  (let [{:keys [peak frequency allocated]} (play-and-measure "test-macros-once" 3501 1000 0)]
+    (is (close? 1.0 peak 0.001))
+    (is (close? 1000.0 frequency 0.5))
+    (is (= 0 allocated))))

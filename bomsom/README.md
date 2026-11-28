@@ -159,6 +159,53 @@ so it's the same version as the server and its plugins:
   each time; `:include-paths` adds class folders (sc3-plugins' classes).
 - When the program ends, its input closes and sclang ends too.
 
+### Synths as data
+
+`bomsom.synth` compiles a synth written as data into a SynthDef, and plays it with a function
+that returns an atom of its controls:
+
+```clojure
+(require '[bomsom.synth :as s])
+(s/defsynth wobble {:freq 82.4 :rate 3 :amp 0.3}
+  [:out 0 [:* :amp [:rlpf [:saw [:channels :freq [:* :freq 1.01]]]
+                          [:+ 900 [:* 600 [:sin-osc.kr :rate]]]
+                          0.3]]])
+
+(def w (wobble))            ; a synth playing, and an atom of its controls
+(swap! w assoc :rate 8)     ; what changed is set on the synth (/n_set)
+@w                          ; {:freq 82.4 :rate 8 :amp 0.3}
+(s/free! w)
+```
+
+The graph is data, nothing that builds it:
+
+- A number is a constant; a keyword one of the synth's controls, or a name `:let` gave.
+- `[:ugen args...]` is a UGen, named as sclang's class in kebab case (`:sin-osc`, `:lf-saw`,
+  `:pan2`, `:record-buf`), at audio rate when it has it (`:sin-osc.kr` at control rate, `.ir`,
+  `.dr`). Its arguments are sclang's, in order, the last one a map of them by name
+  (`{:done-action 2}`), `mul` and `add` included. A UGen `bomsom.ugen/defugen` defined is one too
+  (`:jank-sine`), its arguments its `:inputs`.
+- `[:op a b]` is an operator (`:+ :- :* :fdiv :div :mod :pow :min :max :< :> ...`, `:fdiv` being
+  `/`), `[:op a]` a unary one (`:neg :abs :sqrt :midicps :dbamp :tanh :softclip ...`).
+- `[a b ...]`, not starting with a keyword, or `[:channels a b ...]` are channels. A UGen or an
+  operator given channels is one for each (SuperCollider's multichannel expansion), a UGen with
+  several outputs (`:pan2`) gives channels, and `Out` writes all it's given.
+- `[:let [:name graph ...] body]` names signals: a signal used twice is one UGen (written twice
+  it's two, and noise differs). `[:do graph ...]` is several.
+
+The UGens' arguments, which inputs they become on the server, and their outputs are what sclang
+builds: `bomsom/dev/write_specs.jank` builds each UGen class in sclang with an argument of its own
+in each place and reads back the inputs the server would get (`bomsom/dev/ugen_specs.scd`), which
+finds what isn't written anywhere as data: `mul` and `add` aren't inputs, `numChannels` is
+`PlayBuf`'s outputs, `RecordBuf`'s signal is its last input, `Pan2`'s must be at audio rate (a
+number becomes `DC.ar`, as in sclang). It writes `src/bomsom/ugen_specs.jank`; run it again when
+SuperCollider changes.
+
+A synth's atom has what this program set. The card's sliders change it (and so the synth). The
+server doesn't say when another client changes a control, and a synth that ends by itself (a done
+action) leaves its atom as it was. Evaluating a `defsynth` again changes the SynthDef the synths
+started afterwards play.
+
 ### UGens from the REPL
 
 `bomsom.ugen` defines a UGen in jank from the REPL, and the server in this process has it from
@@ -205,8 +252,9 @@ The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
   giving back its real-time memory.
 - **`:commands`**, `{"level" (fn [u args] ...)}`, are what a unit does for a `/u_cmd`, on the
   audio thread like `:next`. `args` is the message's `sc_msg_iter`: `(.getf args)`,
-  `(.geti args)`, `(.gets args)`. `(u/command! node (u/ugen-index synthdef "JankSine") "level"
-  0.5)` sends one; sclang's `s.sendMsg(\u_cmd, node, index, \level, 0.5)` too.
+  `(.geti args)`, `(.gets args)`. `(u/command! node "JankSine" "level" 0.5)` sends one (`node`
+  a synth's node or its atom from `bomsom.synth`); sclang's `s.sendMsg(\u_cmd, node, index,
+  \level, 0.5)` too.
 
 Each `(fn ...)` there is the shape of a method of the unit's C++ type, not a function value:
 `defugen` takes its parameters and body apart and compiles them for that type, so `u` is a
@@ -227,6 +275,9 @@ call with nothing boxed:
 | `clear-outputs!` | Its outputs zeroed for `n` samples |
 
 The rest of the interface table is the global `ft` (`cpp/ft`), as a plugin's.
+
+`(u/each-sample [i n] ...)` is the loop over a block's samples, `i` a native int, and
+`(u/out! u 0 i x)` sets an output's sample, both compiled to the same code as written by hand.
 
 #### Work on the server's non-real-time thread
 
