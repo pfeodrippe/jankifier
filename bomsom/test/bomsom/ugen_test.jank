@@ -203,7 +203,7 @@ inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_
                                           s (str "level " (.in0 u 0))]
                                       (cpp/= (cpp/aget o 0) (cpp/cast cpp/float (count s)))))})))]
     (is (str/includes? said "TestAllocates: a start allocated"))
-    (is (re-find #"and a block [1-9]" said))))
+    (is (re-find #", a block [1-9]" said))))
 
 (deftest what-throws
   ;; (Not on the server: a throw makes the exception in jank's heap, which the audio thread mustn't
@@ -268,3 +268,97 @@ inline int64_t bomsom_ugen_test_gc_bytes() { return static_cast<int64_t>(GC_get_
     (finally
       (sc/stop!))))
 
+
+(deftest running-synths-switch
+  ;; Its output the seconds it has run, kept in its state.
+  (define! '(bomsom.ugen/defugen test-live "TestLive"
+              {:state [[:elapsed {:default 0.0} :f64]]
+               :next (fn [u n]
+                       (let [o (.out u 0)
+                             step (cpp// 1.0 (.sampleRate u))]
+                         (loop [i (cpp/int 0)]
+                           (when (cpp/< i n)
+                             (cpp/= (cpp/aget o i) (cpp/cast cpp/float (.-elapsed u)))
+                             (cpp/= (.-elapsed u) (cpp/+ (.-elapsed u) step))
+                             (recur (cpp/+ i (cpp/int 1)))))))}))
+  (b/load-synthdef! (recorder "test-live-loop" "TestLive" true))
+  (b/load-synthdef! (recorder "test-live-once" "TestLive" false))
+  (b/send! "/s_new" "test-live-loop" 3201 0 0 "buf" 2)
+  (b/sync!)
+  (cpp/bomsom.sleep_ms 400)
+  (let [xs (samples 2)]
+    (is (every? #(< 0.2 % 0.45) xs)))
+  ;; The same layout (another default), its output negated.
+  (define! '(bomsom.ugen/defugen test-live "TestLive"
+              {:state [[:elapsed {:default 5.0} :f64]]
+               :next (fn [u n]
+                       (let [o (.out u 0)
+                             step (cpp// 1.0 (.sampleRate u))]
+                         (loop [i (cpp/int 0)]
+                           (when (cpp/< i n)
+                             (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/- 0.0 (.-elapsed u))))
+                             (cpp/= (.-elapsed u) (cpp/+ (.-elapsed u) step))
+                             (recur (cpp/+ i (cpp/int 1)))))))}))
+  (cpp/bomsom.sleep_ms 200)
+  (testing "the running synth runs the new one, its state kept (not started over, not the new default)"
+    (let [xs (samples 2)]
+      (is (every? #(< -4.0 % -0.5) xs))))
+  (b/send! "/n_free" 3201)
+  (b/sync!)
+  (testing "a synth started since starts from the new default"
+    (let [{:keys [peak allocated]} (play-and-measure "test-live-once" 3202 0 0)]
+      (is (close? 5.05 peak 0.06))
+      (is (= 0 allocated)))))
+
+(deftest the-plugin-api
+  (let [said (with-out-str
+               (define! '(bomsom.ugen/defugen test-api "TestApi"
+                           {:state [[:mem [:* "float"]]
+                                    [:blocks {:default 0} :i32]]
+                            ;; Real-time memory, given back as it ends, which it says (trigger 8).
+                            :init (fn [u] (cpp/= (.-mem u) (bomsom.ugen/rt-floats u 64)))
+                            :free (fn [u]
+                                    (bomsom.ugen/rt-free u (.-mem u))
+                                    (bomsom.ugen/send-trigger! u (cpp/int 8) (cpp/double 1.0)))
+                            ;; Random numbers through its memory; buffer (its second input)'s
+                            ;; frames sent at the 10th block (trigger 7); its synth freed at the 100th.
+                            :next (fn [u n]
+                                    (let [o (.out u 0)
+                                          mem (.-mem u)
+                                          b (bomsom.ugen/buffer u (.in0 u 1))]
+                                      (loop [i (cpp/int 0)]
+                                        (when (cpp/< i n)
+                                          (cpp/= (cpp/aget mem (cpp/int 0)) (cpp/cast cpp/float (bomsom.ugen/random2 u)))
+                                          (cpp/= (cpp/aget o i) (cpp/aget mem (cpp/int 0)))
+                                          (recur (cpp/+ i (cpp/int 1)))))
+                                      (cpp/= (.-blocks u) (cpp/+ (.-blocks u) (cpp/int 1)))
+                                      (when (cpp/== (.-blocks u) (cpp/int 10))
+                                        (bomsom.ugen/send-trigger! u (cpp/int 7) (cpp/cast cpp/double (.-frames b))))
+                                      (when (cpp/== (.-blocks u) (cpp/int 100))
+                                        (bomsom.ugen/done! u (cpp/int 2)))))})))]
+    (is (not (str/includes? said "allocated"))))
+  (b/load-synthdef! (recorder "test-api-once" "TestApi" false 1.0))
+  (b/send! "/notify" 1)
+  (b/sync!)
+  (b/replies!)
+  (b/send! "/s_new" "test-api-once" 3301 0 0 "buf" 0)
+  (b/sync!)
+  ;; (From the synth's start: what sending allocates is the REPL's.)
+  (let [before (cpp/bomsom_ugen_test_gc_bytes)]
+    (cpp/bomsom.sleep_ms 400)
+    (let [allocated (- (cpp/bomsom_ugen_test_gc_bytes) before)
+          replies (b/replies!)
+          {:keys [peak shape]} (measure (samples 0))]
+      (testing "random numbers, through its real-time memory"
+        (is (< 0.9 peak 1.0))
+        (is (close? (/ 1.0 3.0) shape 0.05)))
+      (testing "the buffer's frames, sent as a trigger"
+        (is (some #(= ["/tr" 3301 7] (take 3 %)) replies))
+        (is (some #(and (= ["/tr" 3301 7] (take 3 %)) (= 4800.0 (double (nth % 3)))) replies)))
+      (testing "its synth freed by its done action, its :free run"
+        (is (some #(= ["/n_end" 3301] (take 2 %)) replies))
+        (is (some #(= ["/tr" 3301 8] (take 3 %)) replies)))
+      (testing "nothing allocated in jank's heap"
+        (is (= 0 allocated)))))
+  (b/send! "/notify" 0)
+  (b/sync!))

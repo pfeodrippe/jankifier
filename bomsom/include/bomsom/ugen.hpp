@@ -3,8 +3,9 @@
 // UGens defined from the REPL, run by the server in this process. A name is registered with the
 // server once, as a plugin's load() would (through the World's interface table), with a
 // constructor that calls the newest definition's: evaluating a definition again changes what new
-// synths run, and the synths already running keep the code they started with (it stays in
-// memory). Each definition is a struct deriving from SCUnit, SuperCollider's C++ plugin class
+// synths run, and the units already running whose state has the same layout (the same fields,
+// whatever their defaults) run the new one from their next block, their state kept (live). The
+// others keep the code they started with (it stays in memory). Each definition is a struct deriving from SCUnit, SuperCollider's C++ plugin class
 // (SC_PlugIn.hpp), compiled by jank's C++ JIT like any cpp/raw. What its constructor and its next
 // do are jank functions called through their vars (call_init, call_jank), which work on the unit
 // through a typed pointer: jank's interop compiles to native code, which allocates nothing when it
@@ -21,6 +22,8 @@
 #include <mutex>
 #include <algorithm>
 #include <map>
+#include <SC_RGen.h>
+#include <cstdlib>
 #include <set>
 #include <vector>
 #include <string>
@@ -33,13 +36,119 @@ inline InterfaceTable *ft{};
 
 namespace bomsom::ugen
 {
-  /* What every definition's struct derives from: SCUnit, and the destructor of the definition a
-   * unit was made with, which `destroy_any` (the name's destructor, given to the server once)
-   * calls. In the same place whatever the definition's fields. */
+  struct live;
+  struct live_entry;
+
+  /* What every definition's struct derives from: SCUnit, the destructor of the definition a unit
+   * was made with, which `destroy_any` (the name's destructor, given to the server once) calls,
+   * and the definition it runs now. In the same place whatever the definition's fields. */
   struct unit_base : SCUnit
   {
     UnitDtorFunc bomsom_destroy{};
+    live_entry const *bomsom_entry{};
+    /* The name's generation (live::generation) when it last looked for a newer definition. */
+    uint64_t bomsom_seen{};
   };
+
+  using block_func = void (*)(Unit *, int);
+  using end_func = void (*)(Unit *);
+
+  /* A definition, for the units of its name whose state has its layout: its block and its end
+   * (:free, or nullptr). */
+  struct live_entry
+  {
+    uint64_t layout{};
+    block_func block{};
+    end_func end{};
+    live *owner{};
+  };
+
+  inline constexpr int live_layouts{ 16 };
+
+  /* A name's newest definition of each layout (as many as live_layouts, the oldest layout's
+   * dropped for another), and a count of the definitions published, which a unit compares with
+   * the one it saw. Only the REPL's thread publishes; the audio thread reads. */
+  struct live
+  {
+    std::atomic<live_entry const *> slots[live_layouts]{};
+    std::atomic<int> oldest{};
+    std::atomic<uint64_t> generation{};
+
+    void publish(live_entry const *entry)
+    {
+      bool placed{};
+      for(auto &slot : slots)
+      {
+        auto const *const e{ slot.load() };
+        if(e && e->layout == entry->layout)
+        {
+          slot.store(entry);
+          placed = true;
+          break;
+        }
+      }
+      for(auto &slot : slots)
+      {
+        if(placed)
+        {
+          break;
+        }
+        if(!slot.load())
+        {
+          slot.store(entry);
+          placed = true;
+        }
+      }
+      if(!placed)
+      {
+        slots[oldest.fetch_add(1) % live_layouts].store(entry);
+      }
+      generation.fetch_add(1, std::memory_order_release);
+    }
+
+    live_entry const *newest(uint64_t const layout) const
+    {
+      for(auto const &slot : slots)
+      {
+        auto const *const e{ slot.load() };
+        if(e && e->layout == layout)
+        {
+          return e;
+        }
+      }
+      return nullptr;
+    }
+  };
+
+  /* The unit made with `entry`'s definition (its constructor calls this first). */
+  inline void begin(unit_base *u, live_entry const *entry)
+  {
+    u->bomsom_entry = entry;
+    u->bomsom_seen = entry->owner->generation.load(std::memory_order_acquire);
+  }
+
+  /* The unit running its layout's newest definition, when one was published since it looked. */
+  inline void refresh(unit_base *u)
+  {
+    live const *const table{ u->bomsom_entry->owner };
+    auto const g{ table->generation.load(std::memory_order_acquire) };
+    if(g == u->bomsom_seen)
+    {
+      return;
+    }
+    u->bomsom_seen = g;
+    if(auto const *const e{ table->newest(u->bomsom_entry->layout) })
+    {
+      u->bomsom_entry = e;
+    }
+  }
+
+  /* A block of the unit: its definition's, the newest of its layout. */
+  inline void run(unit_base *u, int n)
+  {
+    refresh(u);
+    u->bomsom_entry->block(u, n);
+  }
 
   template <typename T>
   void destroy(Unit *u)
@@ -54,12 +163,143 @@ namespace bomsom::ugen
     t->bomsom_destroy = std::is_trivially_destructible<T>::value ? nullptr : &destroy<T>;
   }
 
+  /* A unit of a name ending: its definition's end (:free), then its struct's destructor. */
   inline void destroy_any(Unit *u)
   {
     auto *const b{ static_cast<unit_base *>(static_cast<SCUnit *>(u)) };
+    if(b->bomsom_entry)
+    {
+      refresh(b);
+      if(b->bomsom_entry->end)
+      {
+        b->bomsom_entry->end(u);
+      }
+    }
     if(b->bomsom_destroy)
     {
       b->bomsom_destroy(u);
+    }
+  }
+
+  /* Whether this thread is trying a definition (warm_up, on the REPL's thread): the plugin API's
+   * functions below then leave the server alone (its real-time allocator isn't for this thread),
+   * so that what a trial does stays in memory of its own. */
+  inline thread_local bool trying{};
+
+  /* `bytes` of the server's real-time memory, zeroed (RTAlloc): nullptr when it has none left.
+   * In a trial, the C library's. Given back with rt_free, in :free. */
+  inline void *rt_alloc(Unit *u, int64_t bytes)
+  {
+    auto const n{ static_cast<size_t>(bytes) };
+    void *const p{ trying ? std::calloc(1, n) : (*ft->fRTAlloc)(u->mWorld, n) };
+    if(p && !trying)
+    {
+      std::memset(p, 0, n);
+    }
+    return p;
+  }
+
+  inline float *rt_alloc_floats(Unit *u, int64_t count)
+  {
+    return static_cast<float *>(rt_alloc(u, count * static_cast<int64_t>(sizeof(float))));
+  }
+
+  inline double *rt_alloc_doubles(Unit *u, int64_t count)
+  {
+    return static_cast<double *>(rt_alloc(u, count * static_cast<int64_t>(sizeof(double))));
+  }
+
+  /* Memory rt_alloc gave, given back (RTFree). */
+  inline void rt_free(Unit *u, void *p)
+  {
+    if(!p)
+    {
+      return;
+    }
+    if(trying)
+    {
+      std::free(p);
+      return;
+    }
+    (*ft->fRTFree)(u->mWorld, p);
+  }
+
+  /* The buffer `bufnum`, a server's or the synth's own (LocalBuf), found as the plugin API's
+   * GET_BUF finds it (one past the last is the first server buffer). Its fields: data, channels,
+   * frames, samples, samplerate. In a trial, a silent one of its own (1 channel, 1024 frames). */
+  inline SndBuf *buffer(Unit *u, double fbufnum)
+  {
+    if(trying)
+    {
+      static thread_local float silence[1024]{};
+      static thread_local SndBuf scratch{};
+      scratch.data = silence;
+      scratch.channels = 1;
+      scratch.frames = 1024;
+      scratch.samples = 1024;
+      scratch.samplerate = u->mWorld->mSampleRate;
+      return &scratch;
+    }
+    World *const world{ u->mWorld };
+    auto const n{ static_cast<uint32>(std::max(0.0, fbufnum)) };
+    if(n >= world->mNumSndBufs)
+    {
+      int const local{ static_cast<int>(n - world->mNumSndBufs) };
+      Graph *const parent{ u->mParent };
+      return parent && local <= parent->localBufNum ? parent->mLocalSndBufs + local : world->mSndBufs;
+    }
+    return world->mSndBufs + n;
+  }
+
+  /* What a UGen's done action does to its synth (2 frees it; DoneAction). Nothing in a trial. */
+  inline void done(Unit *u, int64_t action)
+  {
+    if(!trying && u->mParent)
+    {
+      (*ft->fDoneAction)(static_cast<int>(action), u);
+    }
+  }
+
+  /* The unit marked done, what Done.kr sees. */
+  inline void set_done(Unit *u) { u->mDone = true; }
+
+  /* A /tr message to the server's clients (those that sent /notify): the synth's node id, `id`
+   * and `value`, as SendTrig sends. Nothing in a trial. */
+  inline void send_trigger(Unit *u, int64_t id, double value)
+  {
+    if(!trying && u->mParent)
+    {
+      (*ft->fSendTrigger)(&u->mParent->mNode, static_cast<int>(id), static_cast<float>(value));
+    }
+  }
+
+  /* The random generator a UGen of the synth uses (RGET: the synth's, which RandSeed sets); in a
+   * trial one of its own. */
+  inline RGen &rgen(Unit *u)
+  {
+    if(trying || !u->mParent)
+    {
+      static thread_local RGen own{ [] {
+        RGen r;
+        r.init(1);
+        return r;
+      }() };
+      return own;
+    }
+    return *u->mParent->mRGen;
+  }
+
+  /* A random number in [0, 1) (rand) or [-1, 1) (rand2). */
+  inline double rand(Unit *u) { return rgen(u).frand(); }
+
+  inline double rand2(Unit *u) { return rgen(u).frand2(); }
+
+  /* The unit's outputs zeroed for `n` samples (ClearUnitOutputs). */
+  inline void clear_outputs(Unit *u, int64_t n)
+  {
+    for(uint32 i{}; i < u->mNumOutputs; ++i)
+    {
+      std::memset(u->mOutBuf[i], 0, sizeof(float) * static_cast<size_t>(n));
     }
   }
 
@@ -69,8 +309,9 @@ namespace bomsom::ugen
 
   inline int64_t failure_count() { return failures.load(); }
 
-  /* The jank function in `init_var` called as `unit` is made (a synth starting): the unit is in
-   * `current`. What it throws is counted, and the unit goes on with what it has. */
+  /* The jank function in `init_var` (or `free_var`) called as `unit` is made (a synth starting)
+   * or destroyed (it ends): the unit is in `current`. What it throws is counted, and the unit goes
+   * on with what it has. */
   template <typename T>
   void call_init(T *unit, jank::runtime::var_ref const init_var, T *&current)
   {
@@ -161,16 +402,19 @@ namespace bomsom::ugen
      * block: the collector's count, so another thread allocating meanwhile counts too. */
     int64_t start_bytes{};
     int64_t block_bytes{};
+    /* And by its end (:free). */
+    int64_t end_bytes{};
     bool threw{};
   };
 
-  /* T made on a dummy unit and a block computed, twice: the first time compiles jank's
-   * functions, the second measures (see trial). Whether it threw isn't counted among the
+  /* T made on a dummy unit, a block computed and the unit ended, twice: the first time compiles
+   * jank's functions, the second measures (see trial). Whether it threw isn't counted among the
    * failures. */
   template <typename T>
   trial warm_up(World *world, T *&current, int &count)
   {
     auto const failed{ failures.load() };
+    trying = true;
     auto const d{ std::make_unique<dummy>(world) };
     /* As much memory as the struct, aligned as the server's. */
     std::vector<std::max_align_t> memory((sizeof(T) + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
@@ -181,16 +425,19 @@ namespace bomsom::ugen
       auto *const raw{ reinterpret_cast<Unit *>(memory.data()) };
       d->prepare(raw);
       auto const before{ GC_get_total_bytes() };
-      auto *const u{ new(reinterpret_cast<T *>(raw)) T() };
+      construct<T>(raw);
       auto const started{ GC_get_total_bytes() };
-      u->next(block);
+      static_cast<T *>(static_cast<SCUnit *>(raw))->next(block);
       auto const after{ GC_get_total_bytes() };
-      u->~T();
+      destroy_any(raw);
+      auto const ended{ GC_get_total_bytes() };
       t.start_bytes = static_cast<int64_t>(started - before);
       t.block_bytes = static_cast<int64_t>(after - started);
+      t.end_bytes = static_cast<int64_t>(ended - after);
     }
     t.threw = failures.load() > failed;
     failures.store(failed);
+    trying = false;
     current = nullptr;
     count = 0;
     return t;
@@ -204,7 +451,8 @@ namespace bomsom::ugen
   }
 
   /* The definition T made the one `current` points at (which `dispatch`, the name's constructor,
-   * calls), and the name registered with the server if it isn't yet, with `max_bytes` for each
+   * calls) and published in the name's table (`entry`: the running units of its layout switch to
+   * it), and the name registered with the server if it isn't yet, with `max_bytes` for each
    * of its units (or T's size if it's larger). The server lays a SynthDef's memory out with that
    * size when the SynthDef loads, so a name's is given once: a later definition must fit in it.
    * An empty string when it worked, else why not. */
@@ -213,7 +461,8 @@ namespace bomsom::ugen
                                     char const *name,
                                     std::atomic<UnitCtorFunc> &current,
                                     UnitCtorFunc dispatch,
-                                    size_t const max_bytes)
+                                    size_t const max_bytes,
+                                    live_entry const *entry)
   {
     if(!world)
     {
@@ -230,6 +479,7 @@ namespace bomsom::ugen
                        + " to each unit of this name (as many as its first definition asked for, "
                          ":max-bytes): a larger one needs another name, or the program started again");
       }
+      entry->owner->publish(entry);
       current.store(&construct<T>);
       return to_jank("");
     }
@@ -242,6 +492,7 @@ namespace bomsom::ugen
       return to_jank(std::string{ "the server has a UGen named " } + name + " already");
     }
     registered()[name] = bytes;
+    entry->owner->publish(entry);
     return to_jank("");
   }
 }

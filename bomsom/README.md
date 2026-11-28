@@ -201,6 +201,22 @@ The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
   (`(.in0 u 0)`, `(.out u 0)`, `(.sampleRate u)`, `(.-phase u)`, `(cpp/= (.-phase u) x)`), and `n`
   the block's samples, a native int (1 at control rate). An input at audio rate is `n` samples
   (`(.in u i)`); one at control rate or fixed is a single value (`(.in0 u i)`).
+- **`:free`**, `(fn [u] ...)`, is what it does as it ends, when its synth is freed (optional):
+  giving back its real-time memory.
+
+The plugin API's functions are macros in `bomsom.ugen`, called with the unit, compiled to the C++
+call with nothing boxed:
+
+| Macro | What it is |
+|---|---|
+| `rt-alloc`, `rt-floats`, `rt-doubles`, `rt-free` | The server's real-time memory (RTAlloc, RTFree), zeroed, for delay lines and tables: allocated in `:init`, kept in a field (`[:delay [:* "float"]]`), given back in `:free` |
+| `buffer` | A buffer from its number, a server's or the synth's own (GET_BUF): a `SndBuf*`, `(.-data b)`, `(.-frames b)`, `(.-channels b)` |
+| `done!`, `set-done!` | A done action on its synth (2 frees it), and the unit marked done (what `Done.kr` reads) |
+| `send-trigger!` | A `/tr` to the clients that sent `/notify 1`, as SendTrig sends |
+| `random`, `random2` | Numbers in [0, 1) and [-1, 1) from the synth's generator (the one RandSeed sets) |
+| `clear-outputs!` | Its outputs zeroed for `n` samples |
+
+The rest of the interface table is the global `ft` (`cpp/ft`), as a plugin's.
 
 Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own, called from
 `:init` or `:next`. The rest of what to know:
@@ -220,8 +236,11 @@ Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own
   `(u/failures)`, as a last resort.
 - A bug in them (reading out of bounds through a pointer) takes the whole program down, window
   and sound included.
-- Evaluating a definition again, with other fields too, changes what synths started afterwards
-  run; those already running keep the code they started with. The name is registered with the
+- Evaluating a definition again changes what synths started afterwards run, and what the running
+  ones run from their next block, when its state is laid out as theirs: the same fields and types,
+  whatever their defaults (a `defcstruct` as `:state`, the same one, not defined again). Their
+  state is kept, and their `:init` isn't run again: a sine changed while it plays keeps its phase.
+  Those of another layout keep the code they started with. The name is registered with the
   server once, as a plugin's `load()` would do (through the World's interface table,
   `world->ft`), with a constructor that calls the newest definition's. A name the server has
   already (`SinOsc`) is refused.

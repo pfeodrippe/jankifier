@@ -26,6 +26,15 @@
   - :next, (fn [u n] ...), is what it computes for each block: u the unit, a pointer to the
     struct ((.in0 u 0), (.-phase u), (cpp/= (.-phase u) x)), and n the block's samples, a native
     int (1 at control rate).
+  - :free, (fn [u] ...), is what it does as it ends (its synth freed): giving back its real-time
+    memory. Optional.
+
+  The plugin API's functions are macros here, called with the unit: rt-alloc, rt-floats,
+  rt-doubles and rt-free (the server's real-time memory, for delay lines and tables: allocated in
+  :init, kept in a field ([:delay [:* \"float\"]]), given back in :free), buffer (a SndBuf*,
+  from a buffer number), done! (a done action, 2 frees the synth), set-done!, send-trigger! (a
+  /tr to the clients that sent /notify), random and random2 (the synth's generator) and
+  clear-outputs!. The rest of the interface table is the global `ft` (cpp/ft), as a plugin's.
 
   Its inputs are a SynthDef's, in order, and its outputs as many as the SynthDef says. An input at
   audio rate is n samples ((.in u i)); one at control rate or fixed is a single value
@@ -49,8 +58,11 @@
   silent and counted (failures), as a last resort. What has to be C++ is a function in a cpp/raw
   of one's own, called from them.
 
-  Evaluating a definition again changes what synths started afterwards run; those running keep
-  theirs. They must not lock either: the audio thread can't wait."
+  Evaluating a definition again changes what synths started afterwards run, and what the running
+  ones run, from their next block, when its state is laid out as theirs (the same fields and
+  types, whatever their defaults; a defcstruct as :state, the same one, not defined again): their
+  state is kept, their :init isn't run again. Those of another layout keep the definition they
+  started with. Nothing must lock either: the audio thread can't wait."
   (:require [bomsom.core :as b]
             [jankifier.core :as jk]))
 
@@ -111,12 +123,36 @@
                       (throw (ex-info (str state " isn't a struct defined with defcstruct") {:state state})))
     :else (throw (ex-info "a UGen's :state is defcstruct's fields or a defcstruct's name" {:state state}))))
 
+(defonce ^:private layouts (atom {}))
+
+(defn- layout-key
+  "What a unit's memory is laid out from in `state`: its fields' names and types (not their
+  defaults), or the defcstruct's C++ name (one defined again is another)."
+  [state]
+  (cond
+    (vector? state) (vec (keep (fn [entry]
+                                 (let [field (jk/parse-field (jk/var-env) entry)]
+                                   (when (= :field (:kind field))
+                                     (dissoc field :default :doc))))
+                               state))
+    (symbol? state) [:struct (some-> (resolve state) meta :jankifier/struct :cpp-name)]
+    :else []))
+
+(defn layout
+  "A number for `state`'s layout, the same for every :state laid out alike: the running units of
+  a definition switch to a later one of the same layout."
+  [state]
+  (let [k (layout-key state)]
+    (get (swap! layouts (fn [m] (if (contains? m k) m (assoc m k (inc (count m)))))) k)))
+
 (defn definition-cpp
-  "The C++ of the definition number `n` of the UGen `server-name`, with the members `members`:
-  its struct, whose constructor calls the jank function `init-fn` (when there's one) and whose
-  next calls `next-fn` (each [ns name]), and the function that makes it the one the name's synths
-  are made with, registering the name first if needed, with `max-bytes` for each unit."
-  [server-name n members init-fn next-fn max-bytes]
+  "The C++ of the definition number `n` of the UGen `server-name`, with the members `members`
+  (laid out as `layout` says): its struct, whose constructor calls the jank function `init-fn`
+  (when there's one), whose blocks call `next-fn` and whose end calls `free-fn` (when there's
+  one; each [ns name]), and the function that makes it the one the name's synths are made with,
+  and the running units of its layout run, registering the name first if needed, with
+  `max-bytes` for each unit."
+  [server-name n members layout init-fn next-fn free-fn max-bytes]
   (let [id (c-name server-name)
         here (str "bomsom_ugen_" id "_" n)
         var-of (fn [v [ns f]]
@@ -133,6 +169,7 @@ namespace bomsom_ugen_" id "
 {
   inline std::atomic<UnitCtorFunc> current{};
   inline void dispatch(Unit *u) { current.load()(u); }
+  inline bomsom::ugen::live table{};
 }
 #endif
 namespace " here "
@@ -143,37 +180,52 @@ namespace " here "
   inline bomsom::ugen::trial tried{};
   inline jank::runtime::var_ref init_var{ _jank_null{} };
   inline jank::runtime::var_ref next_var{ _jank_null{} };
+  inline jank::runtime::var_ref free_var{ _jank_null{} };
+  inline void block(Unit *u, int n);
+  inline void end(Unit *u);
+  inline bomsom::ugen::live_entry const entry{ " layout "ULL, &block, " (if free-fn "&end" "nullptr") ", &bomsom_ugen_" id "::table };
   struct unit : bomsom::ugen::unit_base
   {
     " members "
     unit()
     {
+      bomsom::ugen::begin(this, &entry);
       " (when init-fn "bomsom::ugen::call_init(this, init_var, current_unit);") "
       set_calc_function<unit, &unit::next>();
       next(1);
     }
     void next(int n)
     {
-      bomsom::ugen::call_jank(this, n, next_var, current_unit, current_n);
+      bomsom::ugen::run(this, n);
     }
   };
+  /* (A unit made with another definition of this layout too.) */
+  inline void block(Unit *u, int n)
+  {
+    bomsom::ugen::call_jank(static_cast<unit *>(static_cast<SCUnit *>(u)), n, next_var, current_unit, current_n);
+  }
+  inline void end(Unit *u)
+  {
+    bomsom::ugen::call_init(static_cast<unit *>(static_cast<SCUnit *>(u)), free_var, current_unit);
+  }
   inline unit *current() { return current_unit; }
   inline int count() { return current_n; }
   inline int64_t start_bytes() { return tried.start_bytes; }
   inline int64_t block_bytes() { return tried.block_bytes; }
+  inline int64_t end_bytes() { return tried.end_bytes; }
   inline jank::runtime::object_ref install(World *world)
   {
     if(!world)
     {
       return bomsom::to_jank(\"the server isn't running: (b/start!)\");
     }
-" (when init-fn (var-of "init_var" init-fn)) (var-of "next_var" next-fn) "
+" (when init-fn (var-of "init_var" init-fn)) (var-of "next_var" next-fn) (when free-fn (var-of "free_var" free-fn)) "
     tried = bomsom::ugen::warm_up<unit>(world, current_unit, current_n);
     if(tried.threw)
     {
       return bomsom::to_jank(\"it threw when it was tried on a unit whose inputs are 0, before the server ran it\");
     }
-    return bomsom::ugen::install<unit>(world, \"" server-name "\", bomsom_ugen_" id "::current, &bomsom_ugen_" id "::dispatch, " max-bytes ");
+    return bomsom::ugen::install<unit>(world, \"" server-name "\", bomsom_ugen_" id "::current, &bomsom_ugen_" id "::dispatch, " max-bytes ", &entry);
   }
 }
 ")))
@@ -192,8 +244,8 @@ namespace " here "
   "The UGen `server-name` (\"JankSine\") defined, or defined again, from `spec`, {:state :init
   :next :max-bytes :inputs :outputs :rates} (see the namespace's docstring), and `sym` def'd to
   {:name server-name :definition n}. The server has to be running."
-  [sym server-name {:keys [state init next] :as spec}]
-  (when-let [unknown (seq (remove #{:state :init :next :max-bytes :inputs :outputs :rates} (keys spec)))]
+  [sym server-name {:keys [state init next free] :as spec}]
+  (when-let [unknown (seq (remove #{:state :init :next :free :max-bytes :inputs :outputs :rates} (keys spec)))]
     (throw (ex-info (str "defugen " server-name ": unknown keys " (pr-str unknown)) {:ugen server-name})))
   (let [{:keys [max-bytes inputs outputs rates] :or {max-bytes default-max-bytes outputs 1 rates [:audio :control]}} spec]
     (when-not (and (int? max-bytes) (pos? max-bytes))
@@ -208,17 +260,20 @@ namespace " here "
         cpp-fn (fn [f] (symbol "cpp" (str here "." f)))
         [[next-u next-n] next-body] (fn-parts :next next 2 server-name)
         [[init-u] init-body] (when init (fn-parts :init init 1 server-name))
+        [[free-u] free-body] (when free (fn-parts :free free 1 server-name))
         next-sym (symbol (str sym "-block-" n))
         init-sym (symbol (str sym "-start-" n))
+        free-sym (symbol (str sym "-end-" n))
         ns-name (str *ns*)
         interface {:name server-name
                    :inputs (some->> (:inputs spec) (check-inputs server-name))
                    :outputs (:outputs spec 1)
                    :rates (vec (:rates spec [:audio :control]))}]
     `(do
-       (cpp/raw ~(definition-cpp server-name n (state-cpp state)
+       (cpp/raw ~(definition-cpp server-name n (state-cpp state) (layout state)
                                  (when init [ns-name (str init-sym)])
                                  [ns-name (str next-sym)]
+                                 (when free [ns-name (str free-sym)])
                                  (:max-bytes spec default-max-bytes)))
        (when-not (b/server-box)
          (throw (ex-info "the server isn't running: (b/start!)" {})))
@@ -231,6 +286,13 @@ namespace " here "
                       (let [~init-u (~(cpp-fn "current"))]
                         ~@init-body
                         nil)))])
+       ~@(when free
+           [`(eval '(defn ~free-sym
+                      ~(str "Ends a unit of " server-name " (definition " n ").")
+                      []
+                      (let [~free-u (~(cpp-fn "current"))]
+                        ~@free-body
+                        nil)))])
        (eval '(defn ~next-sym
                 ~(str "Computes a block of " server-name " (definition " n ").")
                 []
@@ -242,10 +304,77 @@ namespace " here "
          (when-not (= "" why#)
            (throw (ex-info (str ~server-name ": " why#) {:ugen ~server-name}))))
        (let [start# (eval '(~(cpp-fn "start_bytes")))
-             block# (eval '(~(cpp-fn "block_bytes")))]
-         (when (or (pos? start#) (pos? block#))
-           (println (str ~server-name ": a start allocated " start# " bytes and a block " block#
-                         " in jank's heap (a string, a collection?): the collector can then glitch"
-                         " the sound. Native values (interop, cpp/ operators) don't."))))
+             block# (eval '(~(cpp-fn "block_bytes")))
+             end# (eval '(~(cpp-fn "end_bytes")))]
+         (when (or (pos? start#) (pos? block#) (pos? end#))
+           (println (str ~server-name ": a start allocated " start# " bytes, a block " block#
+                         " and an end " end# " in jank's heap (a string, a collection?): the"
+                         " collector can then glitch the sound. Native values (interop, cpp/"
+                         " operators) don't."))))
        (swap! ugens assoc ~server-name '~interface)
        (def ~sym {:name ~server-name :definition ~n}))))
+
+;; The plugin API's, for :init, :next and :free (macros: they compile to the C++ call, nothing
+;; boxed). In defugen's trial (on the REPL's thread, before the server runs a definition) they
+;; leave the server alone: memory is the C library's, the buffer a silent one of its own, done
+;; actions and triggers do nothing.
+
+(defmacro rt-alloc
+  "`bytes` of the server's real-time memory for the unit `u`, zeroed (RTAlloc), a void*: nullptr
+  when it has none left (its size is the server's mRealTimeMemorySize). Given back with rt-free,
+  in :free."
+  [u bytes]
+  (list 'cpp/bomsom.ugen.rt_alloc u bytes))
+
+(defmacro rt-floats
+  "`count` floats of the server's real-time memory, zeroed, a float* (see rt-alloc)."
+  [u count]
+  (list 'cpp/bomsom.ugen.rt_alloc_floats u count))
+
+(defmacro rt-doubles
+  "`count` doubles of the server's real-time memory, zeroed, a double* (see rt-alloc)."
+  [u count]
+  (list 'cpp/bomsom.ugen.rt_alloc_doubles u count))
+
+(defmacro rt-free
+  "The real-time memory `p` given back (RTFree); nullptr does nothing."
+  [u p]
+  (list 'cpp/bomsom.ugen.rt_free u p))
+
+(defmacro buffer
+  "The buffer `bufnum` (an input, (.in0 u 1)): a server's, or the synth's own (LocalBuf), as
+  GET_BUF finds it. A SndBuf*: (.-data b), (.-channels b), (.-frames b), (.-samples b),
+  (.-samplerate b). Its data is nullptr until the buffer is allocated."
+  [u bufnum]
+  (list 'cpp/bomsom.ugen.buffer u bufnum))
+
+(defmacro done!
+  "The unit's synth given `action`, a done action (2 frees it, see Done's help)."
+  [u action]
+  (list 'cpp/bomsom.ugen.done u action))
+
+(defmacro set-done!
+  "The unit marked done, what Done.kr reads."
+  [u]
+  (list 'cpp/bomsom.ugen.set_done u))
+
+(defmacro send-trigger!
+  "A /tr message to the server's clients (those that sent /notify 1): [\"/tr\" node id value],
+  as SendTrig sends."
+  [u id value]
+  (list 'cpp/bomsom.ugen.send_trigger u id value))
+
+(defmacro random
+  "A random number in [0, 1), from the synth's generator (the one RandSeed sets)."
+  [u]
+  (list 'cpp/bomsom.ugen.rand u))
+
+(defmacro random2
+  "A random number in [-1, 1), from the synth's generator."
+  [u]
+  (list 'cpp/bomsom.ugen.rand2 u))
+
+(defmacro clear-outputs!
+  "The unit's outputs zeroed for `n` samples (ClearUnitOutputs)."
+  [u n]
+  (list 'cpp/bomsom.ugen.clear_outputs u n))
