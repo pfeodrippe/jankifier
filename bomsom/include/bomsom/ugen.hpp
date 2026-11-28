@@ -670,7 +670,20 @@ namespace bomsom::ugen
 
   inline void arg_skip(sc_msg_iter *it) { it->skipb(); }
 
-  /* A /cmd's definition: its stages' jank functions (:nrt, :rt and :done). */
+  /* What builds a message's arguments as jank data (bomsom.ugen/message-args), and what fills a
+   * buffer with what a defbufgen's function returns (bomsom.ugen/fill-buffer!): found once. */
+  inline jank::runtime::var_ref message_args_var{ _jank_null{} };
+  inline jank::runtime::var_ref fill_buffer_var{ _jank_null{} };
+
+  inline bool find_helpers()
+  {
+    message_args_var = jank::runtime::__rt_ctx->find_var("bomsom.ugen", "message-args");
+    fill_buffer_var = jank::runtime::__rt_ctx->find_var("bomsom.ugen", "fill-buffer!");
+    return message_args_var.is_some() && fill_buffer_var.is_some();
+  }
+
+  /* A /cmd's definition: the vars holding its stages' functions (:nrt, :rt and :done), real jank
+   * functions, called with jank values. */
   struct command_entry
   {
     jank::runtime::var_ref nrt{ _jank_null{} };
@@ -699,24 +712,11 @@ namespace bomsom::ugen
   };
 
   /* What jank's thread hands the jank code it runs (one job at a time): a /cmd's or /b_gen's
-   * arguments, the value :nrt returned (for :done), the buffer a /b_gen fills. And the value for
-   * :rt, on the audio thread. */
+   * arguments (message-args reads them), the buffer a /b_gen fills (fill-buffer!). */
   inline sc_msg_iter *nrt_args_now{};
-  inline jank::runtime::object_ref *nrt_value_now{};
   inline SndBuf *bufgen_buf_now{};
-  inline jank::runtime::object_ref *rt_value_now{};
 
   inline sc_msg_iter *nrt_args() { return nrt_args_now; }
-
-  inline jank::runtime::object_ref nrt_value()
-  {
-    return nrt_value_now ? *nrt_value_now : jank::runtime::object_ref{ _jank_null{} };
-  }
-
-  inline jank::runtime::object_ref rt_value()
-  {
-    return rt_value_now ? *rt_value_now : jank::runtime::object_ref{ _jank_null{} };
-  }
 
   inline SndBuf *bufgen_buf() { return bufgen_buf_now; }
 
@@ -726,7 +726,8 @@ namespace bomsom::ugen
     bool ok{};
   };
 
-  /* Stage 2, on the server's non-real-time thread: :nrt on jank's thread, with the arguments. */
+  /* Stage 2, on the server's non-real-time thread: :nrt on jank's thread, with the arguments as
+   * jank data. */
   inline bool command_nrt(World *, void *data)
   {
     stage_job j{ static_cast<invocation *>(data), false };
@@ -737,7 +738,8 @@ namespace bomsom::ugen
         nrt_args_now = &it;
         try
         {
-          auto const v{ j.inv->entry->nrt->call() };
+          auto const args{ message_args_var->call() };
+          auto const v{ j.inv->entry->nrt->call(args) };
           auto *const cell{ static_cast<jank::runtime::object_ref *>(
             GC_MALLOC_UNCOLLECTABLE(sizeof(jank::runtime::object_ref))) };
           new(cell) jank::runtime::object_ref{ v };
@@ -759,18 +761,16 @@ namespace bomsom::ugen
   inline bool command_rt(World *, void *data)
   {
     auto *const inv{ static_cast<invocation *>(data) };
-    if(inv->entry->has_rt)
+    if(inv->entry->has_rt && inv->value)
     {
-      rt_value_now = inv->value;
       try
       {
-        inv->entry->rt->call();
+        inv->entry->rt->call(*inv->value);
       }
       catch(...)
       {
         failures.fetch_add(1);
       }
-      rt_value_now = nullptr;
     }
     return true;
   }
@@ -783,19 +783,17 @@ namespace bomsom::ugen
     on_jank_thread(
       [](void *p) {
         auto &j{ *static_cast<stage_job *>(p) };
-        nrt_value_now = j.inv->value;
-        if(j.inv->entry->has_done)
+        if(j.inv->entry->has_done && j.inv->value)
         {
           try
           {
-            j.inv->entry->done->call();
+            j.inv->entry->done->call(*j.inv->value);
           }
           catch(...)
           {
             failures.fetch_add(1);
           }
         }
-        nrt_value_now = nullptr;
         if(j.inv->value)
         {
           j.inv->value->~object_ref();
@@ -862,6 +860,10 @@ namespace bomsom::ugen
       return to_jank("the server isn't running: (b/start!)");
     }
     ft = world->ft;
+    if(!find_helpers())
+    {
+      return to_jank("bomsom.ugen's message-args or fill-buffer! isn't there");
+    }
     start_worker();
     static std::map<std::string, std::unique_ptr<command_slot>> slots;
     auto &slot{ slots[name] };
@@ -881,7 +883,7 @@ namespace bomsom::ugen
     return to_jank("");
   }
 
-  /* A /b_gen's definition: its jank function. */
+  /* A /b_gen's definition: the var holding its jank function. */
   struct bufgen_entry
   {
     jank::runtime::var_ref gen{ _jank_null{} };
@@ -894,8 +896,8 @@ namespace bomsom::ugen
     sc_msg_iter *args{};
   };
 
-  /* A /b_gen of a name defined here, on the non-real-time thread: its function on jank's
-   * thread. */
+  /* A /b_gen of a name defined here, on the non-real-time thread: on jank's thread,
+   * fill-buffer! with its function, which gets the buffer and the arguments as jank data. */
   inline void run_bufgen(bufgen_entry const *entry, World *, SndBuf *buf, sc_msg_iter *args)
   {
     if(!entry)
@@ -910,7 +912,7 @@ namespace bomsom::ugen
         nrt_args_now = j.args;
         try
         {
-          j.entry->gen->call();
+          fill_buffer_var->call(j.entry->gen);
         }
         catch(...)
         {
@@ -935,6 +937,10 @@ namespace bomsom::ugen
       return to_jank("the server isn't running: (b/start!)");
     }
     ft = world->ft;
+    if(!find_helpers())
+    {
+      return to_jank("bomsom.ugen's message-args or fill-buffer! isn't there");
+    }
     start_worker();
     static std::set<std::string> defined;
     current.store(entry);
