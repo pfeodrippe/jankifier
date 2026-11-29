@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstring>
 #include <cfloat>
+#include <fstream>
 #include <numeric>
 
 #include <arm_neon.h>
@@ -429,6 +430,30 @@ namespace inkling
         s.traces.push_back({ prefix + name, std::move(shape), std::vector<float>(x, x + n) });
       }
     };
+
+    // The same edit the Metal `steer` kernel makes: remove (scale > 0) or add
+    // (scale < 0) the component of each row along a normalized direction.
+    void apply_steering(float *x, float const *d, int32_t const tokens, int64_t const h, float const scale)
+    {
+      if(scale == 0.0f)
+      {
+        return;
+      }
+      for(int32_t t{}; t < tokens; ++t)
+      {
+        float *const row{ x + static_cast<size_t>(t) * h };
+        float dot{};
+        for(int64_t i{}; i < h; ++i)
+        {
+          dot += row[i] * d[i];
+        }
+        float const at{ scale * dot };
+        for(int64_t i{}; i < h; ++i)
+        {
+          row[i] -= at * d[i];
+        }
+      }
+    }
 
     // A short causal convolution over the chunk, updating its history.
     void short_conv_apply(model const &m, short_conv const &c, float *x, int32_t const tokens, float *history,
@@ -1111,6 +1136,13 @@ namespace inkling
       }
 
       attention(s, static_cast<int32_t>(vi), lw, pos0, tokens, tr, cap);
+      for(auto const &layer : s.steer.layers)
+      {
+        if(!layer.attn.empty() && vi < layer.attn_scale.size())
+        {
+          apply_steering(w.out.data(), layer.attn.data() + vi * h, tokens, h, layer.attn_scale[vi]);
+        }
+      }
       auto &cache{ s.caches[vi] };
       short_conv_apply(m, lw.attn_conv, w.out.data(), tokens, cache.conv[2], nullptr, w, nullptr,
                        s.all_logits ? cache.kept[2] : nullptr);
@@ -1156,6 +1188,13 @@ namespace inkling
         cap->ffn_input = w.ffn_in;
       }
       experts(s, lw, w.ffn_in.data(), tokens, w.ffn.data(), tr, cap);
+      for(auto const &layer : s.steer.layers)
+      {
+        if(!layer.ffn.empty() && vi < layer.ffn_scale.size())
+        {
+          apply_steering(w.ffn.data(), layer.ffn.data() + vi * h, tokens, h, layer.ffn_scale[vi]);
+        }
+      }
       short_conv_apply(m, lw.mlp_conv, w.ffn.data(), tokens, cache.conv[3], nullptr, w, nullptr,
                        s.all_logits ? cache.kept[3] : nullptr);
       if(off & no_feed_forward)
@@ -1358,6 +1397,7 @@ namespace inkling
     dst.tokens = src.tokens;
     dst.logits = src.logits;
     dst.traces = src.traces;
+    dst.steer = src.steer;
     if(dst.tap_ring && src.tap_ring && dst.tap_visits == src.tap_visits)
     {
       std::memcpy(dst.tap_ring, src.tap_ring,
@@ -1367,6 +1407,132 @@ namespace inkling
     {
       forget_context(*dst.draft_model);
     }
+  }
+
+  void add_steering(session &s, std::vector<float> attn, std::vector<float> ffn,
+                    std::vector<float> attn_scales, std::vector<float> ffn_scales)
+  {
+    auto const visits{ s.model->plan.size() };
+    auto const h{ static_cast<size_t>(s.model->cfg.hidden) };
+    auto const expected{ visits * h };
+    if(!attn.empty() && attn.size() != expected)
+    {
+      fail("a steering vector has " + std::to_string(attn.size()) + " values, not " + std::to_string(expected));
+    }
+    if(!ffn.empty() && ffn.size() != expected)
+    {
+      fail("a steering vector has " + std::to_string(ffn.size()) + " values, not " + std::to_string(expected));
+    }
+    attn_scales.resize(visits, 0.0f);
+    ffn_scales.resize(visits, 0.0f);
+    steering_layer layer;
+    layer.attn = std::move(attn);
+    layer.ffn = std::move(ffn);
+    layer.attn_scale = std::move(attn_scales);
+    layer.ffn_scale = std::move(ffn_scales);
+    s.steer.layers.push_back(std::move(layer));
+    ++s.steer.version;
+  }
+
+  void set_steering(session &s, std::vector<float> attn, std::vector<float> ffn,
+                    std::vector<float> attn_scales, std::vector<float> ffn_scales)
+  {
+    s.steer.layers.clear();
+    add_steering(s, std::move(attn), std::move(ffn), std::move(attn_scales), std::move(ffn_scales));
+  }
+
+  // A steering file: [attention][feed-forward], each [visits][hidden].
+  std::pair<std::vector<float>, std::vector<float>> load_steering_file(session const &s, std::string const &path)
+  {
+    std::ifstream in{ path, std::ios::binary };
+    if(!in)
+    {
+      fail("can't read steering file " + path);
+    }
+    in.seekg(0, std::ios::end);
+    auto const bytes{ static_cast<size_t>(in.tellg()) };
+    in.seekg(0, std::ios::beg);
+    auto const visits{ s.model->plan.size() };
+    auto const h{ static_cast<size_t>(s.model->cfg.hidden) };
+    auto const expected{ 2 * visits * h * sizeof(float) };
+    if(bytes != expected)
+    {
+      fail("steering file " + path + " has " + std::to_string(bytes) + " bytes, not " + std::to_string(expected));
+    }
+    std::vector<float> values(2 * visits * h);
+    in.read(reinterpret_cast<char *>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(float)));
+    if(!in)
+    {
+      fail("can't read steering file " + path);
+    }
+    std::vector<float> attn(values.begin(), values.begin() + static_cast<ptrdiff_t>(visits * h));
+    std::vector<float> ffn(values.begin() + static_cast<ptrdiff_t>(visits * h), values.end());
+    return { std::move(attn), std::move(ffn) };
+  }
+
+  void set_steering(session &s, std::string const &path, float const attn_scale, float const ffn_scale)
+  {
+    auto [attn, ffn] = load_steering_file(s, path);
+    auto const visits{ s.model->plan.size() };
+    set_steering(s, std::move(attn), std::move(ffn),
+                 std::vector<float>(visits, attn_scale), std::vector<float>(visits, ffn_scale));
+  }
+
+  void add_steering(session &s, std::string const &path, float const attn_scale, float const ffn_scale)
+  {
+    auto [attn, ffn] = load_steering_file(s, path);
+    auto const visits{ s.model->plan.size() };
+    add_steering(s, std::move(attn), std::move(ffn),
+                 std::vector<float>(visits, attn_scale), std::vector<float>(visits, ffn_scale));
+  }
+
+  void scale_steering(session &s, float const factor)
+  {
+    for(auto &layer : s.steer.layers)
+    {
+      for(auto &x : layer.attn_scale)
+      {
+        x *= factor;
+      }
+      for(auto &x : layer.ffn_scale)
+      {
+        x *= factor;
+      }
+    }
+    ++s.steer.version;
+  }
+
+  void set_steering_scales(session &s, std::vector<float> attn_scales, std::vector<float> ffn_scales)
+  {
+    auto const visits{ s.model->plan.size() };
+    if(!attn_scales.empty() && attn_scales.size() != visits)
+    {
+      fail("a steering scale vector has " + std::to_string(attn_scales.size()) + " values, not "
+           + std::to_string(visits));
+    }
+    if(!ffn_scales.empty() && ffn_scales.size() != visits)
+    {
+      fail("a steering scale vector has " + std::to_string(ffn_scales.size()) + " values, not "
+           + std::to_string(visits));
+    }
+    for(auto &layer : s.steer.layers)
+    {
+      if(!attn_scales.empty())
+      {
+        layer.attn_scale = attn_scales;
+      }
+      if(!ffn_scales.empty())
+      {
+        layer.ffn_scale = ffn_scales;
+      }
+    }
+    ++s.steer.version;
+  }
+
+  void clear_steering(session &s)
+  {
+    s.steer.layers.clear();
+    ++s.steer.version;
   }
 
   // An eval as it is made alone (eval queues single tokens for a shared forward).

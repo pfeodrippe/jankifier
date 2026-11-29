@@ -370,6 +370,16 @@ namespace inkling::jank_layer
     return ids;
   }
 
+  inline std::vector<float> floats_of(object_ref const coll)
+  {
+    std::vector<float> values;
+    for(auto s{ rt::seq(coll) }; s != rt::jank_nil; s = rt::next(s))
+    {
+      values.push_back(static_cast<float>(to_real(rt::first(s))));
+    }
+    return values;
+  }
+
   inline object_ref ids_vec(int32_t const *ids, size_t const n)
   {
     object_ref v{ rt::obj::persistent_vector::empty() };
@@ -777,6 +787,70 @@ namespace inkling::jank_layer
   {
     session_of(o)->capturing = rt::truthy(on);
     return rt::jank_nil;
+  }
+
+  // A steering file: [2][visits][hidden] f32, attention then feed-forward.
+  inline object_ref steer_session(object_ref const o, object_ref const path, object_ref const attn, object_ref const ffn)
+  {
+    return guarded([&] {
+      inkling::set_steering(*session_of(o), to_std(path), static_cast<float>(to_real(attn)), static_cast<float>(to_real(ffn)));
+      return object_ref{ rt::jank_nil };
+    });
+  }
+
+  inline object_ref add_steering_session(object_ref const o, object_ref const path, object_ref const attn, object_ref const ffn)
+  {
+    return guarded([&] {
+      inkling::add_steering(*session_of(o), to_std(path), static_cast<float>(to_real(attn)), static_cast<float>(to_real(ffn)));
+      return object_ref{ rt::jank_nil };
+    });
+  }
+
+  inline object_ref scale_steering(object_ref const o, object_ref const factor)
+  {
+    inkling::scale_steering(*session_of(o), static_cast<float>(to_real(factor)));
+    return rt::jank_nil;
+  }
+
+  inline object_ref set_steering_scales(object_ref const o, object_ref const attn, object_ref const ffn)
+  {
+    return guarded([&] {
+      inkling::set_steering_scales(*session_of(o), floats_of(attn), floats_of(ffn));
+      return object_ref{ rt::jank_nil };
+    });
+  }
+
+  inline object_ref clear_steering(object_ref const o)
+  {
+    inkling::clear_steering(*session_of(o));
+    return rt::jank_nil;
+  }
+
+  inline object_ref steering(object_ref const o)
+  {
+    auto const &st{ session_of(o)->steer };
+    auto const layer{ [](steering_layer const &l) {
+      return map_builder{}("attn", boolean(!l.attn.empty()))("ffn", boolean(!l.ffn.empty()))(
+               "attn-scale", vec_of(l.attn_scale, [](float const x) { return real(x); }))(
+               "ffn-scale",
+               vec_of(l.ffn_scale, [](float const x) { return real(x); }))
+        .m;
+    } };
+    object_ref layers{ rt::obj::persistent_vector::empty() };
+    for(auto const &l : st.layers)
+    {
+      layers = rt::conj(layers, layer(l));
+    }
+    if(st.layers.empty())
+    {
+      return map_builder{}("active", boolean(false))("layers", layers).m;
+    }
+    auto const &last{ st.layers.back() };
+    return map_builder{}("active", boolean(true))("layers", layers)("attn", boolean(!last.attn.empty()))(
+             "ffn", boolean(!last.ffn.empty()))("attn-scale", vec_of(last.attn_scale, [](float const x) { return real(x); }))(
+             "ffn-scale",
+             vec_of(last.ffn_scale, [](float const x) { return real(x); }))
+      .m;
   }
 
   inline object_ref set_record(object_ref const o, object_ref const on)

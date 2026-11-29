@@ -247,6 +247,29 @@ interop:
 (cpp/.-hidden (cpp/.-cfg (cpp/* (cpp/unbox (:* inkling.model) (ink/model-ptr m))))) ;=> 2304
 ```
 
+## Directional steering
+
+A direction can be added to or removed from a visit's attention projection and
+experts' output at runtime: `y -= scale * d[visit] * dot(d[visit], y)`. Positive
+scales suppress the direction, negative scales amplify it. Directions are made
+from paired prompt sets (the same idea as ds4's `dir-steering`):
+
+```sh
+python3 dir-steering/make_prompts.py
+python3 dir-steering/build_direction.py \
+  --good-file dir-steering/prompts/happy-long.txt \
+  --bad-file  dir-steering/prompts/neutral-long.txt \
+  --out dir-steering/out/happy-long.steer
+bin/inkling run models/inkling-2-mini.ink -p "$PROMPT" -n 80 \
+  --steer dir-steering/out/happy-long.steer --steer-ffn -2
+```
+
+From jank, on a session: `(ink/steer! s path {:ffn -2.0})`,
+`(ink/scale-steering! s 0.5)`, `(ink/set-steering-scales! s {:ffn [...]})`,
+`(ink/clear-steering! s)` and `(ink/steering s)`. The harness takes it as an
+agent option. The sweeps and
+what worked are in [`dir-steering/README.md`](dir-steering/README.md).
+
 `test/inkling/smoke.jank` runs all of the above.
 
 `tutorial.jank` goes through the whole API a form at a time, with what each

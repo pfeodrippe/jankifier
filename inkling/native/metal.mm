@@ -55,6 +55,12 @@ namespace inkling
       uint32_t keep;
     };
 
+    struct steer_params
+    {
+      uint32_t h;
+      float scale;
+    };
+
     struct kvs_params
     {
       uint32_t p0, slots, kvh;
@@ -184,7 +190,7 @@ namespace inkling
   {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> embed, mix_norm, mix_pair, controller, linear1, linear4, linear_mm, multi1, multi4, tap_store, conv_fixed, conv_dyn, kv_store,
+    id<MTLComputePipelineState> embed, mix_norm, mix_pair, controller, linear1, linear4, linear_mm, multi1, multi4, tap_store, conv_fixed, conv_dyn, kv_store, steer,
       q_prep, att1, att8, att32, att_split, att_merge, att_rows, att_rows_merge, rel_bias, att_scores, att_softmax, att_pv, route, gu_nv, gu_mx, act_quant, dn_nv,
       dn_mx;
     // The draft model's Markov head's fold of the output head (made once).
@@ -221,6 +227,10 @@ namespace inkling
     std::vector<std::array<id<MTLBuffer>, 4>> kept;
     // The taps' ring for a draft model (session::tap_ring), when kept.
     id<MTLBuffer> taps;
+    // The session's steering directions, one entry a layer, uploaded when its
+    // version changes.
+    std::vector<id<MTLBuffer>> steer_attn, steer_ffn;
+    uint64_t steer_version{};
   };
 
   // A forward's working buffers, for chunks of up to `tmax` tokens, batches of up to
@@ -414,6 +424,7 @@ namespace inkling
       id<MTLLibrary> const lib32{ compile(device, 1, 32) };
       b->embed = pipeline(device, lib, "embed", 160);
       b->mix_norm = pipeline(device, lib, "mix_norm", 160);
+      b->steer = pipeline(device, lib, "steer", 160);
       b->mix_pair = pipeline(device, lib, "mix_pair", 160);
       b->controller = pipeline(device, lib, "controller", 32);
       b->linear1 = pipeline(device, lib, "linear", 32);
@@ -1236,6 +1247,61 @@ namespace inkling
         sync(vm ? &(vm->*f) : nullptr, vf ? &(vf->*f) : nullptr, buf, offset, n);
       } };
 
+      // A visit's steering of one component, per segment and layer: each
+      // session has its own directions and scales. `y` has the batch's rows,
+      // segment after segment; the direction is this visit's row.
+      auto const steer{ [&](bool const ffn, id<MTLBuffer> y, size_t const vi) {
+        for(auto const &seg : segs)
+        {
+          auto &st{ seg.s->steer };
+          if(st.layers.empty())
+          {
+            continue;
+          }
+          auto &gs{ *seg.s->gpu };
+          if(gs.steer_version != st.version)
+          {
+            auto const make{ [&](std::vector<float> const &v) -> id<MTLBuffer> {
+              if(v.empty())
+              {
+                return nil;
+              }
+              id<MTLBuffer> const buf{ scratch_buffer(b, v.size() * sizeof(float)) };
+              std::memcpy(buf.contents, v.data(), v.size() * sizeof(float));
+              return buf;
+            } };
+            gs.steer_attn.clear();
+            gs.steer_ffn.clear();
+            for(auto const &layer : st.layers)
+            {
+              gs.steer_attn.push_back(make(layer.attn));
+              gs.steer_ffn.push_back(make(layer.ffn));
+            }
+            gs.steer_version = st.version;
+          }
+          for(size_t li{}; li < st.layers.size(); ++li)
+          {
+            auto const &layer{ st.layers[li] };
+            auto const &scales{ ffn ? layer.ffn_scale : layer.attn_scale };
+            if((ffn ? layer.ffn : layer.attn).empty() || vi >= scales.size() || scales[vi] == 0.0f)
+            {
+              continue;
+            }
+            id<MTLBuffer> const db{ ffn ? gs.steer_ffn[li] : gs.steer_attn[li] };
+            if(!db)
+            {
+              continue;
+            }
+            steer_params const p{ h, scales[vi] };
+            use(b.steer, "steer");
+            [e setBytes:&p length:sizeof(p) atIndex:0];
+            bind_at(1, y, static_cast<size_t>(seg.row) * h);
+            bind_at(2, db, vi * static_cast<size_t>(h));
+            groups(seg.n, 1, 1, 160);
+          }
+        }
+      } };
+
       // Residual stream slots.
       int32_t cur_visit{ -1 };
       if(s.record)
@@ -1888,6 +1954,7 @@ namespace inkling
         {
           field(&visit_capture::attn_proj, g.out, 0, static_cast<size_t>(nt) * h);
         }
+        steer(false, g.out, vi);
         if(visit.layer % c.residual_block == 0)
         {
           event(stream_event::kind::push, partial);
@@ -2112,6 +2179,7 @@ namespace inkling
         {
           field(&visit_capture::ffn, g.ffn, 0, static_cast<size_t>(nt) * h);
         }
+        steer(true, g.ffn, vi);
         conv_fixed(lw.mlp_conv, g.ffn, vi, 3, b.dummy, 3, partial);
         if(stage())
         {

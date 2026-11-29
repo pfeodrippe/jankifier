@@ -160,6 +160,27 @@
 
 (declare summarize)
 
+(defn- apply-steering!
+  "One direction on a session: replace it, or add it after the ones there."
+  [s steering add?]
+  (when-let [file (:file steering)]
+    (let [opts {:attn (get steering :attn 0.0)
+                :ffn (get steering :ffn 0.0)}]
+      (if add?
+        (ink/add-steering! s file opts)
+        (ink/steer! s file opts)))))
+
+(defn- use-steering!
+  "Applies an agent's :steering to a session: one direction map, or a vector of
+  them. nil clears the session's steering."
+  [s steering]
+  (when s
+    (cond
+      (nil? steering) (ink/clear-steering! s)
+      (vector? steering) (do (ink/clear-steering! s)
+                             (doseq [one steering] (apply-steering! s one true)))
+      :else (apply-steering! s steering false))))
+
 (defn agent
   "An agent on model `m`: an atom holding its session, its tools and its conversation.
     :tools       tools (`tool`, `wrap`): none when not given
@@ -168,6 +189,9 @@
                  publisher's own default)
     :context     tokens the session has room for (16384)
     :sampling    as ink/sample takes: {:temperature :top-p :top-k :seed} (greedy)
+    :steering    {:file \"../inkling/dir-steering/out/happy.steer\" :attn 0.0 :ffn -2.0}, or a
+                 vector of such maps: ink/steer! / ink/add-steering! this agent's session (nil
+                 clears it)
     :max-tokens  tokens a step may generate (4096)
     :max-thinking tokens one stretch of thinking may take (1536): at that, the harness
                  closes the thinking and the model goes on from what it has thought
@@ -199,17 +223,19 @@
                  measured 5% slower with it (38.1 against 40.2 tokens/s), so it is off.
   The tools and the system text are evaluated now, so the first question starts from them."
   ([m] (agent m {}))
-  ([m {:keys [tools system effort context sampling max-tokens max-thinking max-steps on-entry
+  ([m {:keys [tools system effort context sampling steering max-tokens max-thinking max-steps on-entry
               obligations max-checks compact-reserve compact-keep draft summary-result-chars
               summary-thinking-chars remind] :as opts}]
    (let [tools (mapv tool tools)
          ids (into {} (map (fn [[k piece]] [k (ink/token-id m piece)]) pieces))
          size (or context 16384)
          s (ink/session m size)
+         _ (use-steering! s steering)
          a {:model m :session s :ids ids
             :tools tools
             :effort (get efforts (or effort :high) (str effort))
             :sampling (or sampling {})
+            :steering steering
             :max-tokens (or max-tokens 4096)
             :max-thinking (or max-thinking 1536)
             :max-steps (or max-steps 24)
@@ -242,6 +268,45 @@
      (when (seq start)
        (ink/eval! s start))
      (atom (assoc a :effort-said false :start start)))))
+
+(defn steer!
+  "Sets the agent's steering now and keeps it for the session a compaction makes:
+  {:file path :attn scale :ffn scale}, or a vector of such maps. nil clears it."
+  [a steering]
+  (swap! a assoc :steering steering)
+  (use-steering! (:session @a) steering))
+
+(defn add-steering!
+  "Adds a direction after the agent's current ones, now and after a compaction."
+  [a steering]
+  (let [v @a
+        current (:steering v)
+        all (cond
+              (nil? current) steering
+              (vector? current) (conj current steering)
+              :else [current steering])]
+    (swap! a assoc :steering all)
+    (apply-steering! (:session v) steering true)))
+
+(defn- scaled
+  "A steering map with both scales multiplied."
+  [st factor]
+  (-> st
+      (update :attn (fn [x] (* factor (or x 0.0))))
+      (update :ffn (fn [x] (* factor (or x 0.0))))))
+
+(defn scale-steering!
+  "Multiplies the agent's steering scales now and in the option a compaction keeps."
+  [a factor]
+  (when-let [st (:steering @a)]
+    (steer! a (if (vector? st)
+                (mapv (fn [one] (scaled one factor)) st)
+                (scaled st factor)))))
+
+(defn clear-steering!
+  "Removes the agent's steering (now and after a compaction)."
+  [a]
+  (steer! a nil))
 
 (defn close!
   "The agent's session freed (and a compaction's being made apart, once it is done). A turn
@@ -857,6 +922,7 @@
                    :summarized (count summarized) :kept (count kept) :tokens-before tokens-before
                    :began began}
                 s (ink/session (:model v) (:context (ink/info (:session v))))]
+            (use-steering! s (:steering v))
             (when-let [depth (:model (:draft v))]
               (ink/draft-model! s depth))
             (fill! s (given-for v (vec (cons e kept))))

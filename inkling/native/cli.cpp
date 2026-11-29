@@ -3,6 +3,7 @@
 #include "internal.hpp"
 
 #include <cmath>
+#include <fstream>
 #include <map>
 
 #include <algorithm>
@@ -23,11 +24,16 @@ namespace
                  "  inkling tokenize MODEL.ink TEXT    token ids and pieces (special tokens allowed)\n"
                  "  inkling file MODEL.ink NAME        an embedded file (config.json, tokenizer.json, ...)\n"
                  "  inkling run MODEL.ink [options]    generate\n"
+                 "  inkling capture MODEL.ink --prompts FILE --out FILE [--field both|ffn|attn_proj]\n"
+                 "                                     [--steer FILE --steer-attn S --steer-ffn S]\n"
+                 "                                     the last token's activation of every visit for each\n"
+                 "                                     prompt, as raw f32 ([prompts][visits][hidden], or\n"
+                 "                                     [2][prompts][visits][hidden] with both components)\n"
                  "  inkling score MODEL.ink PROMPT IDS [--cpu]\n"
                  "                                     log-probability of each of the ids (comma separated)\n"
                  "                                     after the prompt: id, logprob, our argmax\n"
                  "  inkling bench MODEL.ink [W...]     milliseconds of a forward over W rows (1 2 4 8 16)\n"
-                 "  inkling gpucheck MODEL.ink PROMPT [--all]\n"
+                 "  inkling gpucheck MODEL.ink PROMPT [--all] [--steer FILE --steer-attn S --steer-ffn S]\n"
                  "                                     checks every GPU stage of every visit against the CPU\n"
                  "                                     on the CPU's inputs; --all prints every row\n"
                  "  inkling tapcheck MODEL.ink PROMPT  the hidden states kept for a draft model, against\n"
@@ -58,7 +64,10 @@ namespace
                  "                 the drafts in one forward: the same tokens, sooner\n"
                  "    --dspark K   draft up to K tokens with the draft model (when the context has\n"
                  "                 no match), checked the same way\n"
-                 "    --dspark-fixed K  the same, always K tokens (to measure how many are kept)\n");
+                 "    --dspark-fixed K  the same, always K tokens (to measure how many are kept)\n"
+                 "    --steer FILE  a steering file ([2][visits][hidden] f32); --steer-ffn is 1\n"
+                 "    --steer-attn S, --steer-ffn S  scales for the attention and feed-forward\n"
+                 "                 directions (positive suppresses, negative amplifies)\n");
   }
 
   double now()
@@ -552,16 +561,56 @@ int main(int argc, char **argv)
       return same && cpu_same && gpu_same ? 0 : 1;
     }
 
-    if(cmd == "gpucheck" && (argc == 4 || argc == 5))
+    if(cmd == "gpucheck" && argc >= 4)
     {
       if(!m->gpu)
       {
         std::fprintf(stderr, "no Metal backend for this model\n");
         return 1;
       }
-      bool const all{ argc == 5 && std::string{ argv[4] } == "--all" };
+      bool all{};
+      std::string steer_file;
+      float steer_attn{ 0.0f };
+      float steer_ffn{ 1.0f };
+      for(int i{ 4 }; i < argc; ++i)
+      {
+        std::string const a{ argv[i] };
+        auto const next{ [&] {
+          if(i + 1 >= argc)
+          {
+            usage();
+            std::exit(2);
+          }
+          return std::string{ argv[++i] };
+        } };
+        if(a == "--all")
+        {
+          all = true;
+        }
+        else if(a == "--steer")
+        {
+          steer_file = next();
+        }
+        else if(a == "--steer-attn")
+        {
+          steer_attn = std::stof(next());
+        }
+        else if(a == "--steer-ffn")
+        {
+          steer_ffn = std::stof(next());
+        }
+        else
+        {
+          usage();
+          return 2;
+        }
+      }
       std::unique_ptr<inkling::session, void (*)(inkling::session *)> s{ inkling::new_session(*m, 8192),
                                                                           inkling::free_session };
+      if(!steer_file.empty())
+      {
+        inkling::set_steering(*s, steer_file, steer_attn, steer_ffn);
+      }
       auto const report{ inkling::check_gpu(*s, inkling::tokenize(*m, argv[3], true)) };
       std::map<std::string, inkling::check_row> by_field;
       std::vector<std::string> order;
@@ -626,6 +675,135 @@ int main(int argc, char **argv)
       }
       return 0;
     }
+    if(cmd == "capture")
+    {
+      std::string prompts_path, out_path, field{ "both" };
+      std::string steer_file;
+      float steer_attn{ 0.0f };
+      float steer_ffn{ 1.0f };
+      int32_t ctx{ 8192 };
+      for(int i{ 3 }; i < argc; ++i)
+      {
+        std::string const a{ argv[i] };
+        auto const next{ [&] {
+          if(i + 1 >= argc)
+          {
+            usage();
+            std::exit(2);
+          }
+          return std::string{ argv[++i] };
+        } };
+        if(a == "--prompts")
+        {
+          prompts_path = next();
+        }
+        else if(a == "--out")
+        {
+          out_path = next();
+        }
+        else if(a == "--field")
+        {
+          field = next();
+        }
+        else if(a == "--ctx")
+        {
+          ctx = std::stoi(next());
+        }
+        else if(a == "--steer")
+        {
+          steer_file = next();
+        }
+        else if(a == "--steer-attn")
+        {
+          steer_attn = std::stof(next());
+        }
+        else if(a == "--steer-ffn")
+        {
+          steer_ffn = std::stof(next());
+        }
+        else if(a == "--cpu")
+        {
+          m->use_gpu = false;
+        }
+        else
+        {
+          usage();
+          return 2;
+        }
+      }
+      if(prompts_path.empty() || out_path.empty() || (field != "both" && field != "ffn" && field != "attn_proj"))
+      {
+        usage();
+        return 2;
+      }
+      std::ifstream prompts{ prompts_path };
+      if(!prompts)
+      {
+        throw std::runtime_error{ "can't read " + prompts_path };
+      }
+      std::ofstream out{ out_path, std::ios::binary };
+      if(!out)
+      {
+        throw std::runtime_error{ "can't write " + out_path };
+      }
+      std::unique_ptr<inkling::session, void (*)(inkling::session *)> s{ inkling::new_session(*m, ctx),
+                                                                        inkling::free_session };
+      if(!steer_file.empty())
+      {
+        inkling::set_steering(*s, steer_file, steer_attn, steer_ffn);
+      }
+      s->capturing = true;
+      size_t const h{ static_cast<size_t>(c.hidden) };
+      size_t const visits{ m->plan.size() };
+      size_t n{};
+      std::string line;
+      while(std::getline(prompts, line))
+      {
+        if(line.empty() || line[0] == '#')
+        {
+          continue;
+        }
+        inkling::reset(*s);
+        auto const ids{ inkling::tokenize(*m, line, true) };
+        inkling::eval(*s, ids);
+        auto const &cap{ s->captured };
+        if(cap.tokens <= 0 || cap.visits.size() != visits)
+        {
+          throw std::runtime_error{ "the capture has no rows" };
+        }
+        size_t const row{ static_cast<size_t>(cap.tokens - 1) };
+        auto const write{ [&](std::vector<float> const &v) {
+          if(v.size() != static_cast<size_t>(cap.tokens) * h)
+          {
+            throw std::runtime_error{ "a captured field has the wrong size" };
+          }
+          out.write(reinterpret_cast<char const *>(v.data() + row * h), static_cast<std::streamsize>(h * sizeof(float)));
+        } };
+        if(field == "both")
+        {
+          for(size_t vi{}; vi < visits; ++vi)
+          {
+            write(cap.visits[vi].attn_proj);
+          }
+          for(size_t vi{}; vi < visits; ++vi)
+          {
+            write(cap.visits[vi].ffn);
+          }
+        }
+        else
+        {
+          for(size_t vi{}; vi < visits; ++vi)
+          {
+            write(field == "ffn" ? cap.visits[vi].ffn : cap.visits[vi].attn_proj);
+          }
+        }
+        ++n;
+        std::fprintf(stderr, "\rcaptured %zu", n);
+      }
+      std::fprintf(stderr, "\n%zu prompts, %zu visits, hidden %zu -> %s\n", n, visits, h, out_path.c_str());
+      return 0;
+    }
+
     if(cmd == "run")
     {
       std::string prompt{ "Hello" };
@@ -636,6 +814,9 @@ int main(int argc, char **argv)
       int32_t draft{ 0 };
       int32_t dspark{ -1 };
       bool fixed{};
+      std::string steer_file;
+      float steer_attn{ 0.0f };
+      float steer_ffn{ 1.0f };
       for(int i{ 3 }; i < argc; ++i)
       {
         std::string const a{ argv[i] };
@@ -688,6 +869,18 @@ int main(int argc, char **argv)
           dspark = std::stoi(next());
           fixed = true;
         }
+        else if(a == "--steer")
+        {
+          steer_file = next();
+        }
+        else if(a == "--steer-attn")
+        {
+          steer_attn = std::stof(next());
+        }
+        else if(a == "--steer-ffn")
+        {
+          steer_ffn = std::stof(next());
+        }
         else
         {
           usage();
@@ -696,6 +889,10 @@ int main(int argc, char **argv)
       }
       std::unique_ptr<inkling::session, void (*)(inkling::session *)> s{ inkling::new_session(*m, ctx),
                                                                           inkling::free_session };
+      if(!steer_file.empty())
+      {
+        inkling::set_steering(*s, steer_file, steer_attn, steer_ffn);
+      }
       auto const ids{ inkling::tokenize(*m, prompt, true) };
       // The session's own draft model (its forwards keep the drafter's context).
       if(dspark >= 0)

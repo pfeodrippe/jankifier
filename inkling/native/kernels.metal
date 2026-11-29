@@ -249,6 +249,48 @@ struct vec_params
   float eps;
 };
 
+// A sublayer output's steering edit, before its short convolution:
+//   y -= scale * dot(d, y) * d
+// One threadgroup a token, as the other vector kernels; d is normalized.
+struct steer_params
+{
+  uint h;
+  float scale;
+};
+
+kernel void steer(constant steer_params &P [[buffer(0)]],
+                  device float4 *x [[buffer(1)]],
+                  device const float4 *d [[buffer(2)]],
+                  uint3 tg [[threadgroup_position_in_grid]],
+                  ushort lane [[thread_index_in_simdgroup]],
+                  ushort sg [[simdgroup_index_in_threadgroup]])
+{
+  threadgroup float red[VSG];
+  uint tid = uint(sg) * 32u + lane;
+  uint hq = P.h / 4u;
+  uint q0 = min(tid * 4u, hq - 4u);
+  bool active = tid * 4u < hq;
+  uint t = tg.x;
+  float4 y[4], dv[4];
+  float dp = 0.0f;
+  for(uint c = 0; c < 4; ++c)
+  {
+    y[c] = active ? x[t * hq + q0 + c] : float4(0.0f);
+    dv[c] = active ? d[q0 + c] : float4(0.0f);
+    dp += dot(y[c], dv[c]);
+  }
+  float part = simd_sum(dp);
+  if(lane == 0) red[sg] = part;
+  BARRIER;
+  float total = 0.0f;
+  for(uint i = 0; i < VSG; ++i) total += red[i];
+  float at = P.scale * total;
+  if(active)
+  {
+    for(uint c = 0; c < 4; ++c) x[t * hq + q0 + c] = y[c] - at * dv[c];
+  }
+}
+
 // The mix of `n` sources by the query at `query + qoff`: softmax over the
 // sources of (their RMS-normalized values . query) / sqrt(h), applied to the
 // normalized values. `red` is the threadgroup's reduction scratch.

@@ -118,6 +118,7 @@ conversation.
 | `:effort` | how much it thinks: `:none :minimal :low :medium :high :max` (`:high`) |
 | `:context` | tokens the session has room for (16384) |
 | `:sampling` | as `ink/sample` takes: `{:temperature :top-p :top-k :seed}` (greedy) |
+| `:steering` | `{:file "…/happy.steer" :attn 0.0 :ffn -2.0}`: `ink/steer!` this agent's session (nil clears it) |
 | `:max-tokens` | tokens a step may generate (4096) |
 | `:max-thinking` | tokens one stretch of thinking may take (1536): at that the harness closes the thinking, and the model goes on from what it has thought. Thinking that says a sentence (of 30 characters or more) three times is closed the same way |
 | `:max-steps` | steps a turn may take: a step is the model speaking, then its calls (24) |
@@ -152,6 +153,38 @@ the agent wait for it. This follows Microsoft's APEC (summaries prepared in
 the background, appended rather than replacing what came after) and the
 advice to keep one compaction at a time; before, the agent stopped for a
 minute or two at each.
+
+## Steering
+
+An agent can steer its own feed-forward and attention outputs with a direction
+made by [`../inkling/dir-steering`](../inkling/dir-steering):
+
+```clojure
+(def happy (h/agent m {:tools (tools/defaults)
+                       :steering {:file "../inkling/dir-steering/out/happy-long.steer"
+                                  :ffn -2.0}}))
+(h/ask! happy "Tell me about your day.")
+```
+
+It is per agent, so a team can have a cheerful coder and a neutral coordinator
+on one model, and it is applied again when compaction makes the agent's session
+anew. It can be changed between turns:
+
+```clojure
+(h/steer! happy {:file "../inkling/dir-steering/out/sarcastic.steer" :ffn -2.0})
+(h/scale-steering! happy 0.5)   ; every scale halved
+(h/clear-steering! happy)       ; back to neutral
+```
+
+`(ink/steering (:session @happy))` shows what the session is steered by. The
+bench takes the same option:
+
+```sh
+./harness.sh --bench --only write-exact \
+  --steering-file ../inkling/dir-steering/out/happy-long.steer --steering-ffn -2
+```
+
+`inkling/dir-steering/README.md` has the happy, sarcastic and refusal sweeps.
 
 ## A sandbox
 

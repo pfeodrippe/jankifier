@@ -404,6 +404,32 @@ namespace inkling
 
   struct scratch;
 
+  // A per-session activation edit, after the attention projection and the
+  // experts' output, before their short convolutions: for each visit,
+  //   y = y - scale * direction[visit] * dot(direction[visit], y)
+  // A positive scale suppresses the direction; a negative scale amplifies it.
+  // Directions are normalized offline, one row of `hidden` per visit; the
+  // scales are per visit (0 leaves a visit alone).
+  struct steering_layer
+  {
+    // [visits * hidden], empty when that component is not steered.
+    std::vector<float> attn;
+    std::vector<float> ffn;
+    // [visits].
+    std::vector<float> attn_scale;
+    std::vector<float> ffn_scale;
+    bool active() const { return !attn.empty() || !ffn.empty(); }
+  };
+
+  struct steering
+  {
+    // Applied in order: each layer's edit is another projection.
+    std::vector<steering_layer> layers;
+    // Bumped whenever the vectors or scales change (the GPU's buffers follow).
+    uint64_t version{};
+    bool active() const { return !layers.empty(); }
+  };
+
   // The state of one sequence. Several sessions can share a model.
   struct session
   {
@@ -443,6 +469,8 @@ namespace inkling
     // buffer, so it is slow.
     bool capturing{};
     inkling::capture captured;
+    // The session's steering vectors and scales (see `steering`).
+    steering steer;
     // Recording: the Metal forward lists its stream bookkeeping in `events`.
     bool record{};
     std::vector<stream_event> events;
@@ -473,6 +501,24 @@ namespace inkling
   void free_session(session *s);
   void reset(session &s);
   void copy(session &dst, session const &src);
+  // Loads a steering file: [2][visits][hidden] little-endian f32, the attention
+  // directions then the feed-forward ones, each direction normalized. Every
+  // visit gets `attn_scale` and `ffn_scale` (0 leaves that component alone).
+  // A missing or badly sized file throws.
+  void set_steering(session &s, std::string const &path, float attn_scale, float ffn_scale);
+  // The same with the vectors given (what a direction builder has in memory).
+  // The scales are per visit; a shorter scale vector is padded with zeros.
+  void set_steering(session &s, std::vector<float> attn, std::vector<float> ffn,
+                    std::vector<float> attn_scales, std::vector<float> ffn_scales);
+  // Adds another direction layer, keeping the session's existing ones.
+  void add_steering(session &s, std::vector<float> attn, std::vector<float> ffn,
+                    std::vector<float> attn_scales, std::vector<float> ffn_scales);
+  void add_steering(session &s, std::string const &path, float attn_scale, float ffn_scale);
+  // Multiplies every visit's scale by `factor` (what a REPL changes mid-session).
+  void scale_steering(session &s, float factor);
+  // Replaces the per-visit scales; an empty vector leaves that component's scales.
+  void set_steering_scales(session &s, std::vector<float> attn_scales, std::vector<float> ffn_scales);
+  void clear_steering(session &s);
   // Evaluates tokens at the end of the sequence; the logits of the last one
   // are then in s.logits.
   void eval(session &s, int32_t const *ids, size_t n);
