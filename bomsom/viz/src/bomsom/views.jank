@@ -1,0 +1,204 @@
+(ns bomsom.views
+  "Cards that draw bomsom's data in the window: a SynthDef as its graph (what evaluating a defsynth
+  gives, and the maps load-synthdef! takes), a synth (its atom: its node, controls and graph), and
+  a UGen (a defugen's value, bomsom.synth/ugen's spec: its inputs, their defaults, its outputs and
+  rates).
+
+  A graph's UGens are in columns, each right of those it reads; an edge goes from an output to an
+  input, a constant is written on its input's row, and a box's frame is its rate's colour (audio
+  blue, control orange, scalar grey, demand purple)."
+  (:require [clojure.string :as str]
+            [bomsom.core :as b]
+            [bomsom.synth :as s]
+            [bomsom.ugen :as u]
+            [cards.core :as c]))
+
+(def ^:private rate-colors {:audio c/blue :control c/orange :scalar c/muted :demand c/purple})
+
+(def ^:private row 14.0)
+(def ^:private head 20.0)
+(def ^:private column-gap 44.0)
+(def ^:private row-gap 12.0)
+
+(defn- operators []
+  (let [specs @u/sc-specs]
+    {:binary (into {} (keep (fn [[op i]] (when (not= op "fdiv") [i op])) (:binary specs)))
+     :unary (into {} (map (fn [[op i]] [i op]) (:unary specs)))}))
+
+(defn- short-name
+  "A server name without the hash of a namespace's own (jank-sine~1a2b3c4d, JankSine_1a2b3c4d)."
+  [n]
+  (str/replace (first (str/split (str n) #"~")) #"_[0-9a-f]{8}$" ""))
+
+(defn- label [ugen]
+  (case (:name ugen)
+    "BinaryOpUGen" (get (:binary (operators)) (:special ugen) "op")
+    "UnaryOpUGen" (get (:unary (operators)) (:special ugen) "op")
+    "Control" "controls"
+    (short-name (:name ugen))))
+
+(defn- number-text [v]
+  (str/replace (str v) #"\.0$" ""))
+
+(defn- row-texts
+  "What a box writes on its rows: a constant on its input's row, a control's name on its output's."
+  [synthdef ugen]
+  (if (= "Control" (:name ugen))
+    (mapv first (:controls synthdef))
+    (mapv (fn [[from i]] (when (= :const from) (number-text (nth (:constants synthdef) i))))
+          (:inputs ugen))))
+
+(defn- rows [ugen]
+  (max 1 (count (:inputs ugen)) (count (:outputs ugen))))
+
+(defonce ^:private layouts (atom {}))
+
+(defn- layout
+  "Where `synthdef`'s UGens are drawn: {:boxes [{:x :y :w :h :label :rate :texts :ugen}] :width
+  :height}, columns by depth (a UGen right of the ones it reads). Kept for each SynthDef."
+  [synthdef]
+  (or (get @layouts synthdef)
+      (let [ugens (:ugens synthdef)
+            depths (reduce (fn [ds ugen]
+                             (conj ds (reduce max 0 (keep (fn [[from _]] (when (number? from) (inc (nth ds from))))
+                                                          (:inputs ugen)))))
+                           []
+                           ugens)
+            sized (vec (map-indexed
+                        (fn [i ugen]
+                          (let [l (label ugen)
+                                texts (row-texts synthdef ugen)
+                                w (+ 18.0 (reduce max (c/text-width c/mono l)
+                                                  (map #(+ 8.0 (c/text-width c/small %)) (remove nil? texts))))]
+                            {:i i :label l :texts texts :rate (:rate ugen) :ugen ugen :depth (nth depths i)
+                             :w w :h (+ head (* row (rows ugen)))}))
+                        ugens))
+            columns (sort (distinct depths))
+            column-widths (into {} (map (fn [d] [d (reduce max 0.0 (map :w (filter #(= d (:depth %)) sized)))]) columns))
+            column-xs (into {} (map (fn [d] [d (+ 8.0 (reduce + 0.0 (map #(+ column-gap (get column-widths %)) (filter #(< % d) columns))))])
+                                    columns))
+            placed (loop [boxes sized
+                          ys {}
+                          out []]
+                     (if-let [box (first boxes)]
+                       (let [d (:depth box)
+                             y (get ys d 4.0)]
+                         (recur (rest boxes) (assoc ys d (+ y (:h box) row-gap))
+                                (conj out (assoc box :x (get column-xs d) :y y))))
+                       out))
+            result {:boxes placed
+                    :width (reduce max 0.0 (map #(+ (:x %) (:w %)) placed))
+                    :height (+ 8.0 (reduce max 0.0 (map #(+ (:y %) (:h %)) placed)))}]
+        (swap! layouts assoc synthdef result)
+        result)))
+
+(defn- port-y [box k n]
+  (+ (:y box) head (* row k) (/ row 2.0) (* 0.0 n)))
+
+(defn- draw-graph!
+  "`synthdef`'s graph with its top left at (x, y)."
+  [synthdef x y width]
+  (let [{:keys [boxes]} (layout synthdef)]
+    (c/clip-begin! x y (+ x width) (+ y (:height (layout synthdef))))
+    ;; The edges, under the boxes: from an output's row to an input's.
+    (doseq [box boxes
+            [k [from o]] (map-indexed vector (:inputs (:ugen box)))
+            :when (number? from)]
+      (let [src (nth boxes from)]
+        (c/curve! (+ x (:x src) (:w src)) (+ y (port-y src o 0))
+                  (+ x (:x box)) (+ y (port-y box k 0))
+                  (get rate-colors (:rate src) c/muted) 1.5)))
+    (doseq [box boxes]
+      (let [x1 (+ x (:x box))
+            y1 (+ y (:y box))
+            color (get rate-colors (:rate box) c/muted)
+            control? (= "Control" (:name (:ugen box)))]
+        (c/rect! x1 y1 (+ x1 (:w box)) (+ y1 (:h box)) c/paper 1.0 4.0)
+        (c/frame! x1 y1 (+ x1 (:w box)) (+ y1 (:h box)) color 1.5)
+        (c/text! (+ x1 8.0) (+ y1 3.0) c/ink c/mono (:label box))
+        (doseq [[k text] (map-indexed vector (:texts box))
+                :when text]
+          (if control?
+            (c/text! (- (+ x1 (:w box)) 8.0 (c/text-width c/small text)) (+ y1 head (* row k)) color c/small text)
+            (c/text! (+ x1 8.0) (+ y1 head (* row k)) c/muted c/small text)))))
+    (c/clip-end!)))
+
+(defn- graph-height [synthdef]
+  (:height (layout synthdef)))
+
+(defn- synthdef-of
+  "The SynthDef a value is drawn from: a SynthDef's map, a defsynth's ({:bomsom/synthdef name}),
+  a synth's atom value ({:bomsom/synth name} in its metadata)."
+  [v]
+  (cond
+    (:bomsom/synthdef v) (get @s/synthdefs (:bomsom/synthdef v))
+    (:bomsom/synth (meta v)) (or (get @s/synthdefs (:bomsom/synth (meta v)))
+                                 (get @b/loaded-synthdefs (:bomsom/synth (meta v))))
+    :else v))
+
+(defn- synthdef? [v]
+  (and (map? v) (vector? (:ugens v)) (contains? v :constants)))
+
+;; A SynthDef: its graph.
+(c/handle! {:id ::synthdef
+            :filter (fn [v] (or (synthdef? v) (and (map? v) (contains? v :bomsom/synthdef))))
+            :height (fn [v _] (+ 22.0 (graph-height (synthdef-of v))))
+            :draw (fn [v x y width]
+                    (let [d (synthdef-of v)]
+                      (c/text! x y c/muted c/small (str "SynthDef " (short-name (:name d)) " · "
+                                                        (count (:ugens d)) " UGens"))
+                      (draw-graph! d x (+ y 20.0) width)))})
+
+;; A synth: its node, its controls, its graph.
+(c/handle! {:id ::synth
+            :filter (fn [v] (and (map? v) (some? (:bomsom/synth (meta v)))))
+            :height (fn [v _] (+ 44.0 (if-let [d (synthdef-of v)] (graph-height d) 0.0)))
+            :draw (fn [v x y width]
+                    (let [{node :bomsom/node synth :bomsom/synth} (meta v)]
+                      (c/text! x y c/ink c/mono-bold (str (short-name synth) "  node " node))
+                      (c/text! x (+ y 18.0) c/muted c/small
+                               (str/join "   " (map (fn [[k value]] (str (name k) " " (number-text value))) v)))
+                      (when-let [d (synthdef-of v)]
+                        (draw-graph! d x (+ y 40.0) width))))})
+
+;; A UGen: its inputs and their defaults, its outputs, its rate.
+(defn- spec-of [v]
+  (if (:bomsom/ugen-spec (meta v)) v (s/ugen v)))
+
+(defn- ugen-lines [spec]
+  (let [roles (group-by :role (:args spec))]
+    (remove nil?
+            [(str "rate " (name (:rate spec)) (when (not= (:rate spec) (:server-rate spec)) (str ", on the server " (name (:server-rate spec)))))
+             (when (:mul roles) "mul and add: what it gives, times mul, plus add")
+             (when-let [o (first (:outputs roles))] (str (:name o) ": how many outputs it has"))
+             (when (:variadic spec) "its inputs: any, in order")])))
+
+(c/handle! {:id ::ugen
+            :filter (fn [v] (and (map? v) (or (:bomsom/ugen-spec (meta v)) (contains? v :bomsom/ugen))))
+            :height (fn [v _] (let [spec (spec-of v)
+                                    inputs (count (:inputs spec))]
+                                (+ head (* row (max 1 inputs (:outputs spec))) 16.0 (* 16.0 (count (ugen-lines spec))))))
+            :draw (fn [v x y width]
+                    (let [spec (spec-of v)
+                          by-name (into {} (map (juxt :name identity) (:args spec)))
+                          inputs (vec (:inputs spec))
+                          outputs (int (:outputs spec))
+                          color (get rate-colors (:rate spec) c/muted)
+                          w (min (- width 16.0) 320.0)
+                          h (+ head (* row (max 1 (count inputs) outputs)))]
+                      (c/rect! x y (+ x w) (+ y h) c/paper 1.0 4.0)
+                      (c/frame! x y (+ x w) (+ y h) color 1.5)
+                      (c/text! (+ x 8.0) (+ y 3.0) c/ink c/mono (short-name (:name spec)))
+                      (doseq [[k [kind n]] (map-indexed vector inputs)]
+                        (let [default (:default (get by-name n))
+                              text (case kind
+                                     :const (str "· " (number-text n))
+                                     (str n (when (some? default) (str "  " (number-text default)))
+                                          (when (#{:audio-arg :audio-array} kind) "  (audio)")
+                                          (when (#{:array :audio-array} kind) "  (channels)")))]
+                          (c/text! (+ x 8.0) (+ y head (* row k)) c/ink c/small text)))
+                      (doseq [o (range outputs)]
+                        (let [text (str "out " o)]
+                          (c/text! (- (+ x w) 8.0 (c/text-width c/small text)) (+ y head (* row o)) color c/small text)))
+                      (doseq [[i line] (map-indexed vector (ugen-lines spec))]
+                        (c/text! x (+ y h 8.0 (* 16.0 i)) c/muted c/small line))))})

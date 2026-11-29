@@ -273,7 +273,8 @@
      :controls (mapv (fn [[k v]] [(name k) (double v)]) controls)
      :ugens (:ugens @st)}))
 
-;; Playing: a synth's atom has its controls; a watch sets those that change.
+;; Playing: a synth's atom has its controls; a watch sets those that change. Nodes (a synth's, a
+;; group's) are atoms whose metadata has the node, its value's too (what a card sees).
 
 (defonce ^:private next-node (atom 40000))
 
@@ -292,36 +293,122 @@
 (defn- control-args [m]
   (mapcat (fn [[k v]] [(name k) (double v)]) (filter (fn [[_ v]] (number? v)) m)))
 
+(defn node
+  "The node of `x`: a synth's or a group's atom, or the node itself (a number); the root group,
+  0, for nil."
+  [x]
+  (cond
+    (nil? x) 0
+    (number? x) x
+    :else (or (:node (meta x))
+              (throw (ex-info (str (pr-str x) " isn't a node: a synth's or a group's atom, or a number") {:x x})))))
+
+(defn- placement
+  "The add action and target of `where` (/s_new's and /g_new's): {:in group} at its head, or
+  {:in group :at :tail}, {:after node}, {:before node}, {:replace node}; the root group's head
+  without."
+  [where]
+  (cond
+    (:after where) [3 (node (:after where))]
+    (:before where) [2 (node (:before where))]
+    (:replace where) [4 (node (:replace where))]
+    :else [(if (= :tail (:at where)) 1 0) (node (:in where))]))
+
+(defn- node-atom
+  "An atom of `value` for the node `id`: `metadata` on it ({:node :synth}, {:node :group}) and,
+  namespaced, on its value (what a card is drawn from)."
+  [value metadata]
+  (atom (with-meta value (into {} (map (fn [[k v]] [(keyword "bomsom" (name k)) v]) metadata)))
+        :meta metadata))
+
 (defn play
-  "A synth of `synthdef` started, `params` its controls' initial values and `controls` those
-  given ({:freq 330}): an atom of its controls, which sets them on the synth when they change
-  (swap!, reset!). Its node and SynthDef's name are its metadata."
-  [synthdef params controls]
-  (ensure-loaded! synthdef)
-  (let [node (swap! next-node inc)
-        handle (atom (merge params controls) :meta {:node node :synth (:name synthdef)})]
-    (apply b/send! "/s_new" (:name synthdef) node 0 0 (control-args controls))
-    (add-watch handle ::server
-               (fn [_ _ old new]
-                 (let [changed (into {} (filter (fn [[k v]] (not= v (get old k))) new))]
-                   (when (seq changed)
-                     (apply b/send! "/n_set" node (control-args changed))))))
-    (swap! b/handles assoc node handle)
-    handle))
+  "A synth of `synthdef` started, `params` its controls' initial values, `controls` those given
+  ({:freq 330}), `where` where it goes (see placement: {:in group}, {:after node} ...): an atom of
+  its controls, which sets them on the synth when they change (swap!, reset!). Its node and
+  SynthDef's name are its metadata (and its value's)."
+  ([synthdef params controls] (play synthdef params controls {}))
+  ([synthdef params controls where]
+   (ensure-loaded! synthdef)
+   (let [id (swap! next-node inc)
+         [action target] (placement where)
+         handle (node-atom (merge params controls) {:node id :synth (:name synthdef)})]
+     (apply b/send! "/s_new" (:name synthdef) id action target (control-args controls))
+     (add-watch handle ::server
+                (fn [_ _ old new]
+                  (let [changed (into {} (filter (fn [[k v]] (not= v (get old k))) new))]
+                    (when (seq changed)
+                      (apply b/send! "/n_set" id (control-args changed))))))
+     (swap! b/handles assoc id handle)
+     handle)))
+
+(defn group
+  "A group started (/g_new) where `where` says (as a synth's: the root group's head without):
+  an atom whose metadata has its node, for {:in group} and {:after node}. free! ends it and
+  what's in it."
+  ([] (group {}))
+  ([where]
+   (let [id (swap! next-node inc)
+         [action target] (placement where)]
+     (b/send! "/g_new" id action target)
+     (node-atom {} {:node id :group true}))))
 
 (defn free!
-  "The synth of `handle` (an atom a synth's function returned) ended."
-  [handle]
-  (let [{:keys [node]} (meta handle)]
-    (remove-watch handle ::server)
-    (swap! b/handles dissoc node)
-    (b/send! "/n_free" node)
+  "The node of `x` (a synth's or a group's atom, or a node) ended, and what's in a group."
+  [x]
+  (let [id (node x)]
+    (when-not (number? x) (remove-watch x ::server))
+    (swap! b/handles dissoc id)
+    (b/send! "/n_free" id)
     nil))
+
+(defn pause!
+  "The node of `x` paused (/n_run 0): it computes nothing until resume!."
+  [x]
+  (b/send! "/n_run" (node x) 0)
+  nil)
+
+(defn resume!
+  "The node of `x` running again (/n_run 1)."
+  [x]
+  (b/send! "/n_run" (node x) 1)
+  nil)
+
+;; Buses for routing: given out in order after the hardware's, from the start again when the
+;; server starts again.
+
+(defonce ^:private buses (atom {}))
+
+(defn- next-bus!
+  "`channels` buses of `kind` given out, the first's index: from `first-free` on, again after the
+  server starts again."
+  [kind first-free channels]
+  (let [starts (b/starts-count)
+        m (swap! buses (fn [m]
+                         (let [entry (if (= starts (get-in m [kind :starts]))
+                                       (get m kind)
+                                       {:starts starts :next first-free})]
+                           (assoc m kind (assoc entry :given (:next entry) :next (+ (:next entry) channels))))))]
+    (get-in m [kind :given])))
+
+(defn audio-bus
+  "`channels` (1) of the server's audio buses, the first one's index: an effect's input, a
+  synth's :out to send it there."
+  ([] (audio-bus 1))
+  ([channels]
+   ;; (Unboxed here: a jank function can't return the World*.)
+   (let [w (cpp/unbox (:* World) (b/server-box))]
+     (next-bus! :audio (+ (cpp/cast cpp/int (.-mNumOutputs w)) (cpp/cast cpp/int (.-mNumInputs w))) channels))))
+
+(defn control-bus
+  "`channels` (1) of the server's control buses, the first one's index."
+  ([] (control-bus 1))
+  ([channels]
+   (next-bus! :control 0 channels)))
 
 (defn synth
   "The synth named `synth-name`, its controls `params` ({:freq 220 ...}) and its `graph` (see the
   namespace's docstring), compiled (and loaded, when the server runs): a function that plays it,
-  ([] or [controls]), returning its atom (play)."
+  ([], [controls], [controls where]: {:in group}, {:after node} ...), returning its atom (play)."
   [synth-name params graph]
   (let [synthdef (compile-synth synth-name params graph)]
     (swap! synthdefs assoc synth-name synthdef)
@@ -329,13 +416,39 @@
       (ensure-loaded! synthdef))
     (fn
       ([] (play synthdef params {}))
-      ([controls] (play synthdef params controls)))))
+      ([controls] (play synthdef params controls))
+      ([controls where] (play synthdef params controls where)))))
 
 (defmacro defsynth
   "`sym` def'd to the synth of its controls `params` ({:freq 220 ...}) and its `graph`, data (see
   the namespace's docstring): (sym) or (sym {:freq 330}) plays it, returning an atom of its
   controls. Its SynthDef's name on the server is its namespace's own (bomsom.ugen/derived-name).
-  Defined again, the synths started afterwards play the new graph."
+  Defined again, the synths started afterwards play the new graph. Evaluated, it gives
+  {:bomsom/synthdef name}, which the window draws as the graph."
   [sym & args]
   (let [[synth-name [params graph]] (u/named "defsynth" *ns* sym args)]
-    `(def ~sym (synth ~synth-name ~params ~graph))))
+    `(do (def ~(vary-meta sym assoc :bomsom/synth synth-name) (synth ~synth-name ~params ~graph))
+         {:bomsom/synthdef ~synth-name})))
+
+(defmacro defeffect
+  "`sym` def'd to an effect: a synth (as defsynth's) whose `graph` has :in, the 2 channels of the
+  bus it processes (its control :bus, 0 by default), and replaces them there with what it gives
+  (ReplaceOut); `params` its other controls. It goes after what it processes: (fx! node effect
+  controls), or as a synth placed {:after node} or {:at :tail}."
+  [sym params graph]
+  `(defsynth ~sym ~(merge {:bus 0} params) [:replace-out :bus [:let [:in [:in :bus 2]] ~graph]]))
+
+(defn fx!
+  "The effect `effect` (defeffect's) started right after `node`, a synth's atom, or at the end
+  of a group (ended with it), on the bus that one plays to (its :out, else 0), with `controls`:
+  the effect's atom."
+  ([node effect] (fx! node effect {}))
+  ([node effect controls]
+   (effect (merge {:bus (or (:out (when-not (number? node) @node)) 0)} controls)
+           (if (:group (meta node)) {:in node :at :tail} {:after node}))))
+
+(defn ugen
+  "The UGen `x` names, as a synth's data does (:sin-osc, :sin-osc.kr, a defugen's value): its
+  spec, {:name :rate :server-rate :outputs :args :inputs}, which the window draws."
+  [x]
+  (with-meta (spec-of x) {:bomsom/ugen-spec true}))

@@ -204,6 +204,33 @@ finds what isn't written anywhere as data: `mul` and `add` aren't inputs, `numCh
 number becomes `DC.ar`, as in sclang). It writes `src/bomsom/ugen_specs.jank`; run it again when
 SuperCollider changes.
 
+Where a synth goes, its second argument: `(wobble {:freq 110} {:in g})` at the head of a group
+(`:at :tail` its end), `{:after node}`, `{:before node}`, `{:replace node}`; the root group's
+head without.
+
+```clojure
+(def g (s/group))                         ; a group, an atom as a synth's
+(wobble {:freq 82.4} {:in g})
+(wobble {:freq 123.5} {:in g})
+
+(s/defeffect echo {:delay 0.3 :decay 3}   ; :in is the 2 channels of the bus it processes
+  [:+ :in [:comb-n :in 1 :delay :decay]])
+(def e (s/fx! g echo))                    ; at the group's end (after a synth: right after it)
+(swap! e assoc :delay 0.12)
+(s/free! g)                               ; the group, its synths and its effect
+
+(def bus (s/audio-bus 2))                 ; buses after the hardware's, for routing
+```
+
+An effect is a synth whose output replaces the bus it reads (`ReplaceOut` on its `:bus`, 0 by
+default); `fx!` gives it the bus of what it follows (its `:out`). `s/pause!`, `s/resume!` and
+`s/free!` take any node: a synth's or a group's atom, or a number.
+
+In the window, evaluating a `defsynth` draws its graph (its UGens in columns, each right of
+those it reads, an edge from an output to an input, each box framed in its rate's colour), a
+synth's atom draws its controls over its graph, and a UGen (a `defugen`'s value, or
+`(s/ugen :rlpf)` for sclang's) draws its inputs, their defaults and its outputs.
+
 A synth's atom has what this program set. The card's sliders change it (and so the synth). The
 server doesn't say when another client changes a control, and a synth that ends by itself (a done
 action) leaves its atom as it was. Evaluating a `defsynth` again changes the SynthDef the synths

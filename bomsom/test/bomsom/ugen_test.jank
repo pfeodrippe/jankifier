@@ -263,6 +263,8 @@ inline double bomsom_ugen_test_get_value() { return bomsom_ugen_test_value; }")
     (testing "in a SynthDef sclang writes, which the server plays"
       (let [d (sc/synthdef "SynthDef(\\test_sc_sine, { |freq = 1000, buf = 0| RecordBuf.ar(TestScSine.ar(freq), buf, loop: 0) })")]
         (is (some #(= (server 'test-sc-sine) (:name %)) (:ugens d)))
+        ;; (sclang reads a SynthDef back as it adds it: the server's name is a class of its own.)
+        (is (= "a SynthDef" (sc/eval! "SynthDef(\\test_sc_add, { Out.ar(0, TestScSine.ar(440) * 0) }).add")))
         (b/load-synthdef! d)
         (let [{:keys [peak frequency]} (play-and-measure "test_sc_sine" 3101 1000 0)]
           (is (close? 1.0 peak 0.001))
@@ -619,3 +621,50 @@ inline double bomsom_ugen_test_get_value() { return bomsom_ugen_test_value; }")
   (b/send! "/b_getn" 4 0 3)
   (b/sync!)
   (is (= [0.5 0.5 0.5] (vec (drop 4 (first (filter #(= "/b_setn" (first %)) (b/replies!))))))))
+
+(deftest groups-buses-and-effects
+  (define! '(bomsom.synth/defsynth test-tone {:freq 1000 :amp 0.5 :out 0}
+              [:out :out [:* :amp [:sin-osc :freq]]]))
+  (define! '(bomsom.synth/defsynth test-record {:in 0 :buf 0}
+              [:record-buf [:in :in 1] :buf {:loop 1}]))
+  (define! '(bomsom.synth/defeffect test-half {} [:* 0.5 :in]))
+  (let [bus (synth/audio-bus 2)
+        g (synth/group)
+        tone ((define! 'test-tone) {:out bus} {:in g})
+        half (synth/fx! tone (define! 'test-half))
+        rec ((define! 'test-record) {:in bus :buf 2} {:after half})]
+    (testing "a bus after the hardware's"
+      (is (<= 2 bus)))
+    (testing "the tone into its bus, halved by the effect right after it, recorded after that"
+      (cpp/bomsom.sleep_ms 300)
+      (let [{:keys [peak frequency]} (measure (samples 2))]
+        (is (close? 0.25 peak 0.01))
+        (is (close? 1000.0 frequency 0.5))))
+    (testing "the effect's bus, the one the tone plays to"
+      (is (= bus (:bus @half))))
+    (testing "paused: silent"
+      (synth/pause! tone)
+      (cpp/bomsom.sleep_ms 250)
+      (is (> 0.01 (:peak (measure (samples 2))))))
+    (testing "the group freed, and what's in it"
+      (synth/free! g)
+      (b/sync!)
+      (is (nil? (b/controls (synth/node tone))))
+      (is (nil? (b/controls (synth/node rec)))))))
+
+(deftest what-views-are-drawn-from
+  (testing "a synth's atom: its node and SynthDef on its value too"
+    (define! '(bomsom.synth/defsynth test-viewed {:freq 300} [:out 0 [:sin-osc :freq]]))
+    (let [a ((define! 'test-viewed))]
+      (is (= (synth/node a) (:bomsom/node (meta @a))))
+      (is (= (:synth (meta a)) (:bomsom/synth (meta @a))))
+      (swap! a assoc :freq 400)
+      (is (= (synth/node a) (:bomsom/node (meta @a))))
+      (synth/free! a)))
+  (testing "defsynth's var: its SynthDef's name"
+    (is (string? (:bomsom/synth (meta (resolve 'bomsom.ugen-test/test-viewed))))))
+  (testing "a UGen's spec"
+    (let [spec (synth/ugen :sin-osc.kr)]
+      (is (= "SinOsc" (:name spec)))
+      (is (= :control (:rate spec)))
+      (is (:bomsom/ugen-spec (meta spec))))))
