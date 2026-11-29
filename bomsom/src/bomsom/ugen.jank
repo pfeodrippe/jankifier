@@ -3,7 +3,7 @@
   it has SinOsc: a SynthDef names them like any UGen.
 
     (b/start!)
-    (u/defugen jank-sine \"JankSine\"
+    (u/defugen jank-sine
       {:state [[:phase {:default 0.0} :f64]]
        :next (fn [u n]
                (let [freq (.in0 u 0)
@@ -60,7 +60,11 @@
   - :inputs ([[:freq 440.0] :level ...], a name and its default, or a name), :outputs (1) and
     :rates ([:audio :control], or :scalar) are what sclang's class for it says: bomsom.sclang
     writes one for each UGen defined here, so that sclang's SynthDefs can use it too
-    (JankSine.ar(220)). Without :inputs, its class takes any inputs, in order.
+    (jank-sine, JankSine.ar(220)). Without :inputs, its class takes any inputs, in order.
+
+  A definition's name is its var's: on the server, one table of names for all, it's its
+  namespace's own (derived-name), so the same name in two namespaces is two UGens. A synth's
+  data names it by the defugen's value ([jank-sine :freq]); command! takes it too.
 
   Both run on the server's audio thread. Kept to native values (interop, cpp/ operators), jank
   compiles them to code that allocates nothing. One that allocates in jank's heap (a string, a
@@ -77,7 +81,9 @@
   types, whatever their defaults; a defcstruct as :state, the same one, not defined again): their
   state is kept, their :init isn't run again. Those of another layout keep the definition they
   started with. Nothing must lock either: the audio thread can't wait."
-  (:require [bomsom.core :as b]
+  (:require [clojure.string :as str]
+            [bomsom.core :as b]
+            [bomsom.ugen-specs :as ugen-specs]
             [jankifier.core :as jk]))
 
 (cpp/raw "#include <bomsom/ugen.hpp>")
@@ -90,6 +96,58 @@
   "A UGen's name as part of a C++ identifier."
   [server-name]
   (apply str (map (fn [c] (if (re-matches #"[A-Za-z0-9]" (str c)) c \_)) server-name)))
+
+(defn norm
+  "A UGen's or argument's name as compared: lower case, no dashes (:sin-osc and SinOsc are one)."
+  [s]
+  (str/lower-case (str/replace (name s) "-" "")))
+
+(defonce ^{:doc "sclang's UGens, as bomsom/dev/write_specs.jank found them (bomsom.ugen-specs), read
+  once: {:binary {op index} :unary {op index} :ugens {normalized-name [spec ...]}}."}
+  sc-specs
+  (delay
+    (let [data (read-string ugen-specs/edn)]
+      {:binary (assoc (:binary (:operators data)) "fdiv" (get-in data [:operators :binary "/"]))
+       :unary (:unary (:operators data))
+       :ugens (group-by (comp norm :class) (remove :unsupported (:ugens data)))})))
+
+(defn- hex4 [n]
+  (let [digits "0123456789abcdef"]
+    (str (nth digits (quot n 4096)) (nth digits (mod (quot n 256) 16))
+         (nth digits (mod (quot n 16) 16)) (nth digits (mod n 16)))))
+
+(defn- short-hash
+  "8 hex digits of `s`, the same in every process: two sums modulo primes below 2^16 (jank's
+  arithmetic on small integers wraps at 32 bits; nothing here gets near it)."
+  [s]
+  (let [[a b] (reduce (fn [[a b] c] [(mod (+ (* a 31) c) 65521) (mod (+ (* b 37) c) 65519)])
+                      [7 11]
+                      (map int s))]
+    (str (hex4 a) (hex4 b))))
+
+(defn derived-name
+  "The server's name for the definition `sym` of the namespace `ns` (a UGen, a SynthDef, a
+  command, a buffer generator), one of its own: sym's name, then a hash of both, in the 31 bytes
+  the server takes (jank-sine~1a2b3c4d). The server's names are one table for all: this keeps a
+  namespace's from another's."
+  [ns sym]
+  (let [base (name sym)]
+    (str (subs base 0 (min 22 (count base))) "~" (short-hash (str ns "/" sym)))))
+
+(defn class-name
+  "sclang's class for the UGen `sym` defines: its name in camel case (jank-pluck, JankPluck)."
+  [sym]
+  (apply str (map str/capitalize (str/split (name sym) #"[-_.]+"))))
+
+(defn named
+  "The server's name of the definition `sym` (derived-name), and `args`. A definition's name is
+  its var's: a string there is refused, saying so."
+  [what ns sym args]
+  (when (string? (first args))
+    (throw (ex-info (str what " " sym ": its name is its var's, " sym " (sclang's class "
+                         (class-name sym) "): " (pr-str (first args)) " isn't taken")
+                    {:name (first args)})))
+  [(derived-name ns sym) args])
 
 (def default-max-bytes
   "What the server gives each unit of a UGen name, unless its first definition says otherwise
@@ -305,10 +363,14 @@ namespace " here "
   [(second form) (drop 2 form)])
 
 (defmacro defugen
-  "The UGen `server-name` (\"JankSine\") defined, or defined again, from `spec`, {:state :init
-  :next :max-bytes :inputs :outputs :rates} (see the namespace's docstring), and `sym` def'd to
-  {:name server-name :definition n}. The server has to be running."
-  [sym server-name {:keys [state init next free commands] :as spec}]
+  "The UGen `sym` defined, or defined again, from `spec`, {:state :init :next :max-bytes :inputs
+  :outputs :rates} (see the namespace's docstring), and `sym` def'd to {:bomsom/ugen name
+  :definition n}, what a synth's data names it with ([jank-sine :freq]). Its name on the server
+  is its namespace's own (derived-name); sclang's class is named after it (JankSine). The server
+  has to be running."
+  [sym & args]
+  (let [[server-name [spec]] (named "defugen" *ns* sym args)
+        {:keys [state init next free commands]} spec]
   (when-let [unknown (seq (remove #{:state :init :next :free :commands :max-bytes :inputs :outputs :rates} (keys spec)))]
     (throw (ex-info (str "defugen " server-name ": unknown keys " (pr-str unknown)) {:ugen server-name})))
   (let [{:keys [max-bytes inputs outputs rates] :or {max-bytes default-max-bytes outputs 1 rates [:audio :control]}} spec]
@@ -392,8 +454,8 @@ namespace " here "
                          ", an end " end# " and its commands " commands# " in jank's heap (a string, a collection?): the"
                          " collector can then glitch the sound. Native values (interop, cpp/"
                          " operators) don't."))))
-       (swap! ugens assoc ~server-name '~interface)
-       (def ~sym {:name ~server-name :definition ~n}))))
+       (swap! ugens assoc ~server-name '~(assoc interface :class (class-name sym) :definition n))
+       (def ~sym {:bomsom/ugen ~server-name :name ~server-name :definition ~n})))))
 
 ;; The plugin API's, for :init, :next and :free (macros: they compile to the C++ call, nothing
 ;; boxed). In defugen's trial (on the REPL's thread, before the server runs a definition) they
@@ -504,9 +566,10 @@ namespace " here "
 ")))
 
 (defmacro defcmd
-  "The server's command `command` (/cmd \"name\" args...) defined, or defined again, from `spec`,
-  its stages, as a plugin's asynchronous command has them, each a function (an fn, a closure,
-  #'a-var), and `sym` def'd to {:command :definition}:
+  "The server's command `sym` (/cmd, cmd! here) defined, or defined again, from `spec`, its
+  stages, as a plugin's asynchronous command has them, each a function (an fn, a closure,
+  #'a-var), and `sym` def'd to {:command name :definition n}, its name on the server its
+  namespace's own (derived-name), what another client sends (/cmd name args...).
 
   - :nrt, called with the command's arguments as jank data ([1 \"file.wav\" 0.5]), on the
     server's non-real-time thread (jank's thread, which it waits for). It can allocate, read
@@ -519,7 +582,9 @@ namespace " here "
   Then the server replies [\"/done\" command] to whoever sent it. Commands run one at a time, in
   the order they came, with the server's other asynchronous commands (/b_alloc, /d_recv...).
   :nrt and :done must not wait for the server (b/sync!): it waits for them."
-  [sym command {:keys [nrt rt done] :as spec}]
+  [sym & args]
+  (let [[command [spec]] (named "defcmd" *ns* sym args)
+        {:keys [nrt rt done]} spec]
   (when-let [unknown (seq (remove #{:nrt :rt :done} (keys spec)))]
     (throw (ex-info (str "defcmd " command ": unknown keys " (pr-str unknown)) {:command command})))
   (when-not nrt
@@ -542,7 +607,7 @@ namespace " here "
        (let [why# (eval '(~install (cpp/unbox (:* ~'World) (bomsom.core/server-box))))]
          (when-not (= "" why#)
            (throw (ex-info (str ~command ": " why#) {:command ~command}))))
-       (def ~sym {:command ~command :definition ~n}))))
+       (def ~sym {:command ~command :definition ~n})))))
 
 (defn- bufgen-cpp
   "The C++ of the definition number `n` of the buffer generator `generator` (/b_gen), whose
@@ -615,15 +680,17 @@ namespace " here "
     nil))
 
 (defmacro defbufgen
-  "The buffer generator `generator` (/b_gen bufnum \"name\" args...) defined, or defined again,
+  "The buffer generator `sym` (/b_gen bufnum name args..., gen! here) defined, or defined again,
   as `f`, a function (an fn, a closure, #'a-var) of the buffer as jank data, {:frames :channels
   :sample-rate :samples}, and the message's arguments after the name, returning its new samples
-  (see fill-buffer!). `sym` is def'd to {:generator :definition}. It runs on the server's
+  (see fill-buffer!). `sym` is def'd to {:generator name :definition n}. It runs on the server's
   non-real-time thread (jank's thread, which it waits for), so it can allocate. The server then
   puts the buffer in place on the audio thread and replies [\"/done\" \"/b_gen\" bufnum].
-  sclang's Buffer.gen and b.sendMsg(\\b_gen, ...) reach it too."
-  [sym generator f]
-  (let [n (swap! definitions inc)
+  Its name on the server is its namespace's own (derived-name, in the value), what sclang's
+  Buffer.gen and b.sendMsg(\\b_gen, ...) send."
+  [sym & args]
+  (let [[generator [f]] (named "defbufgen" *ns* sym args)
+        n (swap! definitions inc)
         ns-name (str *ns*)
         gen-sym (symbol (str sym "-gen-" n))
         install (symbol "cpp" (str "bomsom_bufgen_" (c-name generator) "_" n ".install"))]
@@ -643,15 +710,43 @@ namespace " here "
   [synthdef ugen]
   (first (keep-indexed (fn [i u] (when (= ugen (:name u)) i)) (:ugens synthdef))))
 
+(defn ugen-name
+  "The server's name of the UGen `x` names: a defugen's value (jank-sine) or its var, a
+  namespaced keyword naming its var (::jank-sine, :my.ns/jank-sine), or the name itself."
+  [x]
+  (cond
+    (string? x) x
+    (var? x) (ugen-name @x)
+    (and (map? x) (:bomsom/ugen x)) (:bomsom/ugen x)
+    (and (keyword? x) (namespace x))
+    (if-let [v (resolve (symbol (namespace x) (name x)))]
+      (ugen-name @v)
+      (throw (ex-info (str x " names no var (a defugen's)") {:ugen x})))
+    :else (throw (ex-info (str (pr-str x) " isn't a UGen defined with defugen: its value, its var, a"
+                               " namespaced keyword naming it, or its name")
+                          {:ugen x}))))
+
+(defn cmd!
+  "The /cmd `command` (defcmd's value, or its name) sent with `args`."
+  [command & args]
+  (apply b/send! "/cmd" (if (string? command) command (:command command)) args))
+
+(defn gen!
+  "The /b_gen of the buffer `bufnum` with the generator `generator` (defbufgen's value, or its
+  name) and `args`."
+  [bufnum generator & args]
+  (apply b/send! "/b_gen" bufnum (if (string? generator) generator (:generator generator)) args))
+
 (defn command!
   "The /u_cmd `command` sent to the synth `node`'s UGen `ugen`, with `args`. `node` is the synth's
-  node, or the atom bomsom.synth gave for it; `ugen` the UGen's name (\"JankSine\", the first of
-  the name in its SynthDef, which load-synthdef! loaded) or its index there."
+  node, or the atom bomsom.synth gave for it; `ugen` the UGen (as ugen-name takes it: jank-sine,
+  the first of it in the synth's SynthDef, which load-synthdef! loaded) or its index there."
   [node ugen command & args]
   (let [node (if (number? node) node (:node (meta node)))
         index (if (number? ugen)
                 ugen
-                (let [synthdef-name (some #(when (= node (:id %)) (:synthdef %)) (b/synths))
+                (let [ugen (ugen-name ugen)
+                      synthdef-name (some #(when (= node (:id %)) (:synthdef %)) (b/synths))
                       synthdef (get @b/loaded-synthdefs synthdef-name)]
                   (or (and synthdef (ugen-index synthdef ugen))
                       (throw (ex-info (str "no UGen " ugen " in the synth " node "'s SynthDef ("

@@ -16,7 +16,10 @@
   - [:ugen args...] is a UGen, named as sclang's class in kebab case (:sin-osc, :lf-saw, :pan2,
     :record-buf), at audio rate when it has it (:sin-osc.kr at control rate, .ir, .dr). Its
     arguments are sclang's: in order, the last one a map of them by name ({:done-action 2}),
-    mul and add included. A UGen bomsom.ugen/defugen defined is one too (:jank-sine).
+    mul and add included.
+  - [jank-sine args...] is a UGen bomsom.ugen/defugen defined: the defugen's value, a map naming
+    it (the graph is still data), its arguments its :inputs; (assoc jank-sine :rate :control) for
+    another rate. In a graph never evaluated (read from a file), ::jank-sine.
   - [:op a b] is an operator: :+ :- :* :fdiv (/) :div :mod :pow :min :max :< :> :<= :>= :== :!=
     :round :trunc :atan2 :hypot :clip2 :wrap2 :fold2 ...; [:op a] a unary one: :neg :abs :sqrt
     :exp :midicps :cpsmidi :dbamp :ampdb :sin :cos :tanh :softclip ... More than two arguments
@@ -35,21 +38,11 @@
             [bomsom.ugen :as u]
             [bomsom.ugen-specs :as ugen-specs]))
 
-(defn- norm
-  "A UGen's or argument's name as compared: lower case, no dashes (:sin-osc and SinOsc are one)."
-  [s]
-  (str/lower-case (str/replace (name s) "-" "")))
-
 (def ^:private rate-order {:scalar 0 :control 1 :audio 2 :demand 3})
 
 (def ^:private suffix-rates {"ar" :audio "kr" :control "ir" :scalar "dr" :demand})
 
-(defonce ^:private sc-specs
-  (delay
-    (let [data (read-string ugen-specs/edn)]
-      {:binary (assoc (:binary (:operators data)) "fdiv" (get-in data [:operators :binary "/"]))
-       :unary (:unary (:operators data))
-       :ugens (group-by (comp norm :class) (remove :unsupported (:ugens data)))})))
+(defn- sc-specs [] @u/sc-specs)
 
 (defn- jank-specs
   "A defugen's UGen as specs, one for each of its rates (bomsom.ugen/ugens' entry)."
@@ -64,23 +57,43 @@
      :args (mapv (fn [[k d]] {:name (name k) :default (when (number? d) (double d)) :role :input}) inputs)
      :inputs (mapv (fn [[k _]] [:arg (name k)]) inputs)}))
 
-(defn- spec-of
-  "The spec of the UGen `k` (:sin-osc, :sin-osc.kr), at the rate its name says, else audio rate,
-  else the first it has."
-  [k]
-  (let [full (name k)
-        dot (str/last-index-of full ".")
-        suffix (when dot (get suffix-rates (subs full (inc dot))))
-        base (if suffix (subs full 0 dot) full)
-        jank (some (fn [[n ugen]] (when (= (norm n) (norm base)) ugen)) @u/ugens)
-        candidates (if jank (jank-specs jank) (get-in @sc-specs [:ugens (norm base)]))
-        by-rate (into {} (map (juxt :rate identity) candidates))]
-    (when-not (seq candidates)
-      (throw (ex-info (str "no UGen named " k " (sclang's classes, in kebab case, and defugen's)") {:ugen k})))
-    (or (if suffix
-          (get by-rate suffix)
+(defn- by-rate
+  "The spec among `candidates` at `rate`, else at audio rate, else the first rate it has."
+  [what candidates rate]
+  (let [by-rate (into {} (map (juxt :rate identity) candidates))]
+    (or (if rate
+          (get by-rate rate)
           (some by-rate [:audio :control :scalar :demand]))
-        (throw (ex-info (str k " has no " (name suffix) " rate: it has " (vec (keys by-rate))) {:ugen k})))))
+        (throw (ex-info (str what " has no " (name rate) " rate: it has " (vec (keys by-rate))) {:ugen what})))))
+
+(defn- ugen-ref?
+  "Whether `x` names a UGen defugen defined: its value, its var, or a namespaced keyword."
+  [x]
+  (or (var? x) (and (map? x) (contains? x :bomsom/ugen)) (and (keyword? x) (some? (namespace x)))))
+
+(defn- spec-of
+  "The spec of the UGen `head` names: a defugen's value (jank-sine, (assoc jank-sine :rate
+  :control)), its var or a namespaced keyword naming it (::jank-sine, ::jank-sine.kr); a plain
+  keyword sclang's class (:sin-osc, :sin-osc.kr). At the rate it says, else audio rate, else the
+  first it has."
+  [head]
+  (let [[base suffix] (if (keyword? head)
+                        (let [full (name head)
+                              dot (str/last-index-of full ".")
+                              suffix (when dot (get suffix-rates (subs full (inc dot))))]
+                          [(if suffix (keyword (namespace head) (subs full 0 dot)) head) suffix])
+                        [head (:rate (if (var? head) @head head))])]
+    (if (ugen-ref? base)
+      (let [server-name (u/ugen-name base)
+            ugen (or (get @u/ugens server-name)
+                     (throw (ex-info (str server-name " isn't defined (defugen)") {:ugen head})))]
+        (by-rate server-name (jank-specs ugen) suffix))
+      (let [candidates (get-in (sc-specs) [:ugens (u/norm base)])]
+        (when-not (seq candidates)
+          (throw (ex-info (str "no UGen named " head " (sclang's classes, in kebab case); a defugen's is"
+                               " its value: [jank-sine ...]")
+                          {:ugen head})))
+        (by-rate head candidates suffix)))))
 
 ;; The compiler's state: the SynthDef's UGens and constants as they're added (an atom, one for
 ;; each compile). A signal is {:in input :rate r} (an input as the SynthDef map writes it, [ugen
@@ -131,10 +144,10 @@
             (if-let [f (and (:value a) (:value b) (get folds op))]
               (constant st (f (:value a) (:value b)))
               (let [r (highest-rate [a b])]
-                (add-ugen! st "BinaryOpUGen" r (get-in @sc-specs [:binary op]) [a b] 1))))))
+                (add-ugen! st "BinaryOpUGen" r (get-in (sc-specs) [:binary op]) [a b] 1))))))
 
 (defn- unary [st op a]
-  (expand [a] (fn [[a]] (add-ugen! st "UnaryOpUGen" (:rate a) (get-in @sc-specs [:unary op]) [a] 1))))
+  (expand [a] (fn [[a]] (add-ugen! st "UnaryOpUGen" (:rate a) (get-in (sc-specs) [:unary op]) [a] 1))))
 
 (defn- audio-rate
   "`signal` at audio rate, as sclang makes an input that must be: a number DC.ar(it), a signal at
@@ -151,8 +164,9 @@
 
 (defn- ugen-call
   "The UGen `k` with `args` (positional, the last one a map of them by name), its outputs."
-  [st env k args]
-  (let [spec (spec-of k)
+  [st env head args]
+  (let [spec (spec-of head)
+        k (if (ugen-ref? head) (keyword (u/ugen-name head)) head)
         [positional named] (if (map? (last args)) [(butlast args) (last args)] [args {}])
         spec-args (:args spec)]
     (if (:variadic spec)
@@ -164,7 +178,7 @@
                                 {:ugen k :args args})))
             given (merge (into {} (map (fn [a form] [(:name a) form]) spec-args positional))
                          (into {} (map (fn [[kk form]]
-                                         (if-let [a (some #(when (= (norm (:name %)) (norm kk)) %) spec-args)]
+                                         (if-let [a (some #(when (= (u/norm (:name %)) (u/norm kk)) %) spec-args)]
                                            [(:name a) form]
                                            (throw (ex-info (str k " has no argument " kk ": its arguments are "
                                                                 (mapv :name spec-args))
@@ -222,10 +236,10 @@
                                         {:name form})))
     (vector? form)
     (let [[head & args] form
-          op (when (keyword? head) (name head))]
+          op (when (and (keyword? head) (nil? (namespace head))) (name head))]
       (cond
         (empty? form) (throw (ex-info "[] isn't a signal" {}))
-        (not (keyword? head)) {:channels (mapv #(compile-form st env %) form)}
+        (and (not (keyword? head)) (not (ugen-ref? head))) {:channels (mapv #(compile-form st env %) form)}
         (= :channels head) {:channels (mapv #(compile-form st env %) args)}
         (= :do head) (last (mapv #(compile-form st env %) args))
         (= :let head) (let [[bindings & body] args]
@@ -234,9 +248,9 @@
                         (let [env (reduce (fn [env [k g]] (assoc env k (compile-form st env g)))
                                           env (partition 2 bindings))]
                           (last (mapv #(compile-form st env %) body))))
-        (and (get-in @sc-specs [:binary op]) (<= 2 (count args)))
+        (and (get-in (sc-specs) [:binary op]) (<= 2 (count args)))
         (reduce (fn [a b] (binary st op a b)) (mapv #(compile-form st env %) args))
-        (and (get-in @sc-specs [:unary op]) (= 1 (count args)))
+        (and (get-in (sc-specs) [:unary op]) (= 1 (count args)))
         (unary st op (compile-form st env (first args)))
         :else (ugen-call st env head args)))
     :else (throw (ex-info (str "a synth's graph is numbers, keywords and vectors, got " (pr-str form)) {:form form}))))
@@ -318,8 +332,10 @@
       ([controls] (play synthdef params controls)))))
 
 (defmacro defsynth
-  "`sym` def'd to the synth named as it, its controls `params` ({:freq 220 ...}) and its
-  `graph`, data (see the namespace's docstring): (sym) or (sym {:freq 330}) plays it, returning
-  an atom of its controls. Defined again, the synths started afterwards play the new graph."
-  [sym params graph]
-  `(def ~sym (synth ~(str sym) ~params ~graph)))
+  "`sym` def'd to the synth of its controls `params` ({:freq 220 ...}) and its `graph`, data (see
+  the namespace's docstring): (sym) or (sym {:freq 330}) plays it, returning an atom of its
+  controls. Its SynthDef's name on the server is its namespace's own (bomsom.ugen/derived-name).
+  Defined again, the synths started afterwards play the new graph."
+  [sym & args]
+  (let [[synth-name [params graph]] (u/named "defsynth" *ns* sym args)]
+    `(def ~sym (synth ~synth-name ~params ~graph))))

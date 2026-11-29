@@ -183,8 +183,11 @@ The graph is data, nothing that builds it:
 - `[:ugen args...]` is a UGen, named as sclang's class in kebab case (`:sin-osc`, `:lf-saw`,
   `:pan2`, `:record-buf`), at audio rate when it has it (`:sin-osc.kr` at control rate, `.ir`,
   `.dr`). Its arguments are sclang's, in order, the last one a map of them by name
-  (`{:done-action 2}`), `mul` and `add` included. A UGen `bomsom.ugen/defugen` defined is one too
-  (`:jank-sine`), its arguments its `:inputs`.
+  (`{:done-action 2}`), `mul` and `add` included.
+- `[jank-sine args...]` is a UGen `bomsom.ugen/defugen` defined: the defugen's value, a map naming
+  it, so the graph is still data (an alias works, `[other/jank-sine ...]`). Its arguments are its
+  `:inputs`; `(assoc jank-sine :rate :control)` for another rate. In a graph that's never
+  evaluated (read from a file), `::jank-sine`.
 - `[:op a b]` is an operator (`:+ :- :* :fdiv :div :mod :pow :min :max :< :> ...`, `:fdiv` being
   `/`), `[:op a]` a unary one (`:neg :abs :sqrt :midicps :dbamp :tanh :softclip ...`).
 - `[a b ...]`, not starting with a keyword, or `[:channels a b ...]` are channels. A UGen or an
@@ -213,25 +216,24 @@ then on as it has SinOsc: a SynthDef names it like any other.
 
 ```clojure
 (require '[bomsom.ugen :as u])
-(u/defugen jank-sine "JankSine"
+(u/defugen jank-sine
   {:state [[:phase {:default 0.0} :f64]]
+   :inputs [[:freq 440.0]]
    :next (fn [u n]
-           (let [freq (.in0 u 0)
-                 o (.out u 0)
-                 step (cpp// (cpp/* 6.283185307179586 freq) (.sampleRate u))]
-             (loop [i (cpp/int 0)]
-               (when (cpp/< i n)
-                 (cpp/= (cpp/aget o i) (cpp/cast cpp/float (cpp/std.sin (.-phase u))))
-                 (cpp/= (.-phase u) (cpp/+ (.-phase u) step))
-                 (recur (cpp/+ i (cpp/int 1)))))))})
-;; => #'user/jank-sine, {:name "JankSine" :definition 1}
+           (let [step (cpp// (cpp/* 6.283185307179586 (.in0 u 0)) (.sampleRate u))]
+             (u/each-sample [i n]
+               (u/out! u 0 i (cpp/std.sin (.-phase u)))
+               (cpp/= (.-phase u) (cpp/+ (.-phase u) step)))))})
+;; => #'user/jank-sine, {:bomsom/ugen "jank-sine~1a2b3c4d" :definition 1}
 
-(b/load-synthdef! {:name "jank-sine" :constants [0.0] :controls [["freq" 440.0]]
-                   :ugens [{:name "Control" :rate :control :inputs [] :outputs [:control]}
-                           {:name "JankSine" :rate :audio :inputs [[0 0]] :outputs [:audio]}
-                           {:name "Out" :rate :audio :inputs [[:const 0] [1 0] [1 0]] :outputs []}]})
-(b/send! "/s_new" "jank-sine" -1 0 0 "freq" 330)
+(s/defsynth sine {:freq 330} [:out 0 [:* 0.2 [jank-sine :freq]]])
+(def a (sine))
 ```
+
+A definition's name is its var's. The server has one table of names for everything (UGens,
+SynthDefs, commands, buffer generators), so each gets a name of its namespace's own there,
+the var's name and a hash (`jank-sine~1a2b3c4d`, `bomsom.ugen/derived-name`): the same name in
+two namespaces is two UGens, and in one, evaluated again, a redefinition.
 
 The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
 (`SC_PlugIn.hpp`):
@@ -252,7 +254,7 @@ The unit is a struct deriving from `SCUnit`, SuperCollider's C++ plugin class
   giving back its real-time memory.
 - **`:commands`**, `{"level" (fn [u args] ...)}`, are what a unit does for a `/u_cmd`, on the
   audio thread like `:next`. `args` is the message's `sc_msg_iter`: `(.getf args)`,
-  `(.geti args)`, `(.gets args)`. `(u/command! node "JankSine" "level" 0.5)` sends one (`node`
+  `(.geti args)`, `(.gets args)`. `(u/command! node jank-sine "level" 0.5)` sends one (`node`
   a synth's node or its atom from `bomsom.synth`); sclang's `s.sendMsg(\u_cmd, node, index,
   \level, 0.5)` too.
 
@@ -287,19 +289,21 @@ command, whose stages alternate between the server's non-real-time thread and th
 jank data.
 
 ```clojure
-;; /cmd "loadTable" "table.wav": read on the non-real-time thread, put in place on the audio thread.
-(u/defcmd load-table "loadTable"
+;; read on the non-real-time thread, put in place on the audio thread.
+(u/defcmd load-table
   {:nrt (fn [args] (read-table (first args)))       ; args as jank data: ["table.wav"]
    :rt #'swap-in-table!                              ; on the audio thread: allocates nothing
    :done (fn [table] (forget-old-table!))})          ; non-real-time again
-;; the server then replies ["/done" "loadTable"]
+(u/cmd! load-table "table.wav")
+;; the server then replies ["/done" (:command load-table)]
 
-;; /b_gen bufnum "ramp" frames scale: the buffer as data ({:frames :channels :sample-rate
-;; :samples}), its new samples returned (with :channels when they change), then swapped in.
-(u/defbufgen ramp "ramp"
+;; the buffer as data ({:frames :channels :sample-rate :samples}), its new samples returned
+;; (with :channels when they change), then swapped in.
+(u/defbufgen ramp
   (fn [buffer [frames scale]]
     {:channels 1
      :samples (for [i (range frames)] (* scale (/ (double i) frames)))}))
+(u/gen! 10 ramp 2048 1.0)
 ```
 
 They run on a thread of jank's, which the collector knows: the server's
@@ -342,7 +346,8 @@ Everything is jank: what has to be C++ goes in a `cpp/raw` function of one's own
   the program started again).
 - **`:inputs`** (`[[:freq 440.0] :level ...]`, a name and its default, or a name), **`:outputs`**
   (1) and **`:rates`** (`[:audio :control]`, or `:scalar`) are what sclang's class for it says.
-  `bomsom.sclang` writes a class for each UGen defined (`JankSine.ar(220)`), so sclang's
+  `bomsom.sclang` writes a class for each UGen defined, named after its var (`jank-sine`,
+  `JankSine.ar(220)`) and writing the server's name for it in a SynthDef, so sclang's
   SynthDefs and patterns can use it too. Without `:inputs`, its class takes any inputs, in order.
   Defining one while sclang runs makes it compile its class library again: its own state
   (variables, a pattern playing) starts over, and the server's synths keep playing.
