@@ -62,7 +62,7 @@
   after its var (:class), the server's name for it its name (what sclang writes in a SynthDef),
   its arguments the inputs, with their defaults, in order (any inputs without :inputs); a
   MultiOutUGen when it has more than one output."
-  [{server-name :name n :class :keys [inputs outputs rates]}]
+  [{server-name :name n :class :keys [inputs outputs rates]} alias?]
   (let [arg-name (fn [k] (str/replace (name k) "-" "_"))
         args (when inputs
                (str/join ", " (map (fn [[k default]] (str (arg-name k) (when (some? default) (str " = " default)))) inputs)))
@@ -71,30 +71,37 @@
                    (str "\t*" selector " { arg " args "; ^this.multiNew('" rate "'"
                         (apply str (map (fn [[k]] (str ", " (arg-name k))) inputs)) ") }\n")
                    (str "\t*" selector " { arg ... inputs; ^this.multiNewList(['" rate "'] ++ inputs) }\n")))]
-    (str n " : " (if (< 1 outputs) "MultiOutUGen" "UGen") " {\n"
+    (str server-name " : " (if (< 1 outputs) "MultiOutUGen" "UGen") " {\n"
          (when (some #{:audio} rates) (method "ar" "audio"))
          (when (some #{:control} rates) (method "kr" "control"))
          (when (some #{:scalar} rates) (method "ir" "scalar"))
          (when (< 1 outputs)
            (str "\tinit { arg ... theInputs; inputs = theInputs; ^this.initOutputs(" outputs ", rate) }\n"))
-         "\tname { ^\"" server-name "\" }\n"
-         "}\n")))
+         "}\n"
+         ;; (Two classes: the server's name, which reading a SynthDef back looks for, and the
+         ;; var's, written in sclang, whose UGens have the server's name.)
+         (when alias?
+           (str n " : " server-name " {\n"
+                "\tname { ^\"" server-name "\" }\n"
+                "}\n")))))
 
-(defn- classes-source []
+(defn- classes-source
+  "The classes of `ugens` (bomsom.ugen/ugens' value)."
+  [ugens]
   (str "// Written by bomsom.sclang: the UGens bomsom.ugen defined, which this program's server runs\n"
        "// (jank, in its process).\n\n"
-       ;; (Two namespaces' UGens of one name are one class: the newest definition's.)
-       (str/join "\n" (map class-source
-                           (sort-by :class
-                                    (map (fn [[_ us]] (last (sort-by :definition us)))
-                                         (group-by :class (filter (comp sclang-name? :class) (vals @u/ugens)))))))))
+       ;; (Each UGen's class of the server's name; two namespaces' UGens of one name are one class
+       ;; of the var's, the newest definition's.)
+       (let [ugens (filter (comp sclang-name? :class) (vals ugens))
+             newest (set (map (fn [[_ us]] (:name (last (sort-by :definition us)))) (group-by :class ugens)))]
+         (str/join "\n" (map #(class-source % (contains? newest (:name %))) (sort-by :name ugens))))))
 
 (defn- write-classes!
   "The UGens' classes written in `home`'s classes folder: true when they changed."
   [home]
   (cpp/bomsom.sclang.ensure_dir (classes-dir home))
   (let [path (str (classes-dir home) "/BomsomUGens.sc")
-        source (classes-source)
+        source (classes-source @u/ugens)
         before (when (cpp/bomsom.sclang.exists path) (slurp path))]
     (if (= before source)
       false
@@ -179,7 +186,7 @@
   "A UGen's class changed (bomsom.ugen/ugens): sclang recompiles, when it's running."
   [_ _ before after]
   (when (and (running?) @session
-             (not= (map class-source (vals before)) (map class-source (vals after)))
+             (not= (classes-source before) (classes-source after))
              (write-classes! (:home @session)))
     (println "sclang: compiling its class library again, for the UGens' classes (its own state starts over)")
     (recompile!)))
