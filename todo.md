@@ -5,12 +5,18 @@
   - [x] sys
   - [x] cpp play
   - [x] viz
-  - [ ] autocompletion and stuff
+  - [x] autocompletion and stuff
     - [x] autocompletion
-    - [ ] pretty print
+    - [x] pretty print
+    - [x] goto
   - [ ] jank api (overtone-like? guess lower-level)
-  - [ ] effects
+    - [ ] builtin stuff, where is it coming from ?
+    - [ ] viz
+    - [ ] ugens (plugins)
+    - [ ] defsynth
+    - [ ] effects
 - [ ] run tests from the repl
+- [ ] wasm
 
 ## Jank improvements
 
