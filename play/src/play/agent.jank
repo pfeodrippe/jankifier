@@ -12,6 +12,7 @@
 (ns play.agent
   (:require [clojure.string :as str]
             [cards.core :as c]
+            [harness.api :as api]
             [harness.cards :as hc]
             [harness.core :as h]
             [harness.tools :as harness-tools]
@@ -161,6 +162,23 @@
     ;; A population's own tools (telling the other agents).
     (vec (:extra-tools ctx))))))
 
+;; The harness's engine agents and API agents have the same surface; a model is an API one
+;; when it is the map api/model makes (an inkling model is native).
+
+(defn- api-model?
+  [m]
+  (and (map? m) (contains? m :api)))
+
+(defn- api-agent?
+  [a]
+  (api-model? (:model @a)))
+
+(defn- ask! [a text] (if (api-agent? a) (api/ask! a text) (h/ask! a text)))
+(defn- answer [a] (if (api-agent? a) (api/answer a) (h/answer a)))
+(defn- stop! [a] (if (api-agent? a) (api/stop! a) (h/stop! a)))
+(defn- save! [a path] (if (api-agent? a) (api/save! a path) (h/save! a path)))
+(defn- close! [a] (if (api-agent? a) (api/close! a) (h/close! a)))
+
 (defn- playing!
   "Agent `a` playing game `game` (already where it should start) for `minutes`, in the
   background, asked `first-ask` first and to go on after: a future of the result (play!'s)."
@@ -175,7 +193,7 @@
       (try
         (loop [i 0]
           (when (and @running (< (minutes-of) minutes) (not (and (:over g) ((:over g)))))
-            (h/ask! a (if (zero? i) first-ask "Go on playing: a new turn, with its own steps (the game is as you left it)."))
+            (ask! a (if (zero? i) first-ask "Go on playing: a new turn, with its own steps (the game is as you left it)."))
             ;; The turn, cut at the time, or once the game is over (a few seconds on, for the
             ;; model to read it).
             (loop [over-since nil]
@@ -184,30 +202,33 @@
                       since (when over (or over-since (cpp/play_decide.seconds)))]
                   (if (or (not @running) (>= (minutes-of) minutes)
                           (and since (> (- (cpp/play_decide.seconds) since) 20.0)))
-                    (h/stop! a)
+                    (stop! a)
                     (cpp/usleep 200000))
                   (recur since))))
-            (h/answer a)
+            (answer a)
             (recur (inc i))))
         (catch :default _ nil))
       (reset! running false)
       (let [path (replay/save! game @steps about)
             conversation (str/replace path #"\.edn$" ".agent.edn")]
-        (h/save! a conversation)
-        (h/close! a)
+        (save! a conversation)
+        (close! a)
         {:recording path :conversation conversation :actions (count @steps)
          :progress ((:progress g) ((:state g))) :minutes (/ (long (* 10 (minutes-of))) 10.0)}))))
 
 (defn agent-of
   "A game agent on model `m` with `opts` (play!'s); `ctx` as `tools`'s."
   ([g m opts] (agent-of g m opts {}))
-  ([g m {:keys [effort context max-steps max-thinking temperature seed]} ctx]
-  (h/agent m {:tools (tools g ctx)
+  ([g m {:keys [effort context max-steps max-thinking max-tokens temperature seed]} ctx]
+  ((if (api-model? m) api/agent h/agent)
+   m {:tools (tools g ctx)
               ;; Rules as text, or a function of none (a game whose rules depend on where it is
               ;; played: Doom's scenario).
               :system (str (let [r (:rules g)] (if (string? r) r (r))) guidance)
               :effort effort :context context
               :max-steps max-steps :max-thinking max-thinking
+              ;; An API model thinks more per turn than the engine; the game's turns can use it.
+              :max-tokens (or max-tokens (when (api-model? m) 16384))
               :sampling {:temperature temperature :seed seed}
               ;; A game's results are its state, soon old: the summary is written from less
               ;; of them, and of the thinking, so that it is ready before the session fills.
@@ -224,11 +245,16 @@
 (defn play!
   "Game `game` (a key of `games`) played from its start by a harness agent on model `m`, for
   `minutes`, in the background: a future of {:recording :conversation :actions :progress
-  :minutes}. `opts`: :effort (:medium), :context (65536), :max-steps a turn (40),
-  :max-thinking (1200), :temperature (1.0, as the model's publisher evaluates it: greedy
-  thinking goes round in the same sentences), :seed (1)."
+  :minutes}. `opts`: :effort (:medium), :context (65536 for an inkling model; an API model's
+  own, 1M for the OpenCode Go one), :max-steps a turn (40), :max-thinking (1200),
+  :temperature (1.0, as the model's publisher evaluates it: greedy thinking goes round in
+  the same sentences), :seed (1)."
   [game m opts]
-  (let [opts (merge defaults opts)
+  (let [given opts
+        opts (merge defaults opts)
+        opts (if (and (api-model? m) (not (contains? given :context)))
+               (assoc opts :context (:context m))
+               opts)
         g (get games game)]
     (when-let [failed ((:start! g))]
       (throw (ex-info (str "the game didn't start: " failed) {})))
@@ -245,6 +271,8 @@
   agent's conversation made again (harness.core/resume!), then asked to go on. The new
   recording holds the steps before too. `opts` as play!'s (the run's own, by default)."
   [path m opts]
+  (when (api-model? m)
+    (throw (ex-info "resume! is not supported for API models yet" {})))
   (let [r (read-string (slurp path))
         game (:game r)
         g (get games game)

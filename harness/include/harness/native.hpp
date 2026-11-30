@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <fcntl.h>
@@ -63,6 +64,13 @@ namespace harness
   inline object_ref kw(std::string_view const s)
   {
     return rt::__rt_ctx->intern_keyword(istr(s)).expect_ok();
+  }
+
+  /* An environment variable's value, or nil. */
+  inline object_ref env(object_ref const name)
+  {
+    char const * const v{ std::getenv(to_std(name).c_str()) };
+    return v ? str(v) : object_ref{ rt::jank_nil };
   }
 
   [[noreturn]] inline void fail(std::string const &what)
@@ -476,6 +484,35 @@ namespace harness
     m = rt::assoc(m, kw("bytes"), rt::make_box(static_cast<int64_t>(total)));
     m = rt::assoc(m, kw("timed-out"), timed_out ? object_ref{ rt::jank_true } : object_ref{ rt::jank_false });
     return m;
+  }
+
+  /* A file's size in bytes, or nil when it isn't a regular file. */
+  inline object_ref file_size(object_ref const path)
+  {
+    std::error_code ec;
+    auto const size{ std::filesystem::file_size(std::filesystem::path{ to_std(path) }, ec) };
+    if(ec)
+    {
+      return object_ref{ rt::jank_nil };
+    }
+    return rt::make_box(static_cast<int64_t>(size));
+  }
+
+  /* `limit` bytes of a file from byte `offset`: what there is, "" at the end. */
+  inline object_ref read_from(object_ref const path, object_ref const offset, object_ref const limit)
+  {
+    std::ifstream in{ std::filesystem::path{ to_std(path) }, std::ios::binary };
+    if(!in)
+    {
+      return str("");
+    }
+    auto const at{ static_cast<std::streamoff>(rt::to_int(offset)) };
+    auto const n{ static_cast<size_t>(rt::to_int(limit)) };
+    in.seekg(at);
+    std::string out(n, '\0');
+    in.read(out.data(), static_cast<std::streamsize>(n));
+    out.resize(static_cast<size_t>(in.gcount()));
+    return str(out);
   }
 
   /* A directory's entries, sorted: [{:name :dir :bytes} ...]. */

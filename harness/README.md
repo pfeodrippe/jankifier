@@ -3,7 +3,8 @@
 An agent's harness written in jank, on the [inkling](../inkling) engine. The
 model, the engine and the harness run in one jank process: a tool is a
 function of that process, and one of the tools evaluates code in the process's
-own nREPL.
+own nREPL. `harness.api` is the same agent with the model behind an
+OpenAI-compatible API instead (below); its tools still run here.
 
 The code was written by an AI model (Claude).
 
@@ -153,6 +154,50 @@ the agent wait for it. This follows Microsoft's APEC (summaries prepared in
 the background, appended rather than replacing what came after) and the
 advice to keep one compaction at a time; before, the agent stopped for a
 minute or two at each.
+
+## API models
+
+`harness.api` is the same agent, tools and entries on a model behind an
+OpenAI-compatible chat API, instead of the engine in this process:
+
+```clojure
+(require '[harness.api :as api] '[harness.tools :as tools])
+
+(def m (api/opencode-model "deepseek-v4.1-flash"
+                           {:api-key-file "/Users/me/.config/jankifier/opencode-api-key"}))
+(def a (api/agent m {:tools (tools/defaults) :system api/situation}))
+
+(api/ask! a "Use eval to compute (+ 20 22), then tell me the result.")
+(api/answer a)
+```
+
+`api/opencode-model` adds OpenCode Go's endpoint and the `x-opencode-session`
+header it asks for, the key from `OPENCODE_API_KEY` or `:api-key-file`. Any
+other OpenAI-compatible API takes `api/model` with its `:api`, `:api-key` (or
+`:api-key-file`) and `:headers`. Models with `reasoning_content` become
+`:thinking` entries; a turn with two tool calls is the same
+call/result/call/result in `(api/entries a)`. The requests go through `curl`;
+the key is written to a private temporary curl config and removed after each.
+
+Streaming is on by default (`:stream false` turns it off): a turn's answer
+arrives as it is written, `:live` follows it, and `stop!` keeps what was
+written. When the conversation nears `:context`, compaction replaces its older
+part with a summary the model writes, keeping `:compact-keep` tokens of recent
+conversation beside it (`:compact-reserve` free, 15% at least 16k by default).
+A summary is begun early in the background (`:precompute-lead`) and swapped in
+when due, as opencode does; a request the API rejects as too long is compacted
+and retried once. `(api/compact! a)` compacts now; `:compact nil` turns it off.
+The summary request has no tools and follows a fixed Markdown template
+(Objective, Requirements, Decisions, Work State, Next Move, Relevant Files,
+Important Context).
+
+Token sizes are `usage.prompt_tokens` plus an estimate of what came after
+(four characters a token); a provider with a different tokenizer may compact a
+little early or late. The conversation cards work (`harness.cards/watch!`); the
+engine's own cards (tokens, traces, layers), steering and drafting do not,
+since the model is not in this process. `(harness.core/me)`'s `:session` is
+`{:kind :api :id ...}`. An agent that must reach the API cannot run under
+`sandbox.sh`, which allows this machine's network only.
 
 ## Steering
 

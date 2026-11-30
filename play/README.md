@@ -89,6 +89,22 @@ walks). Its conversation is shown above the game as the harness shows any agent
 (def run (agent/play! :wnw m {:minutes 10}))   ; a future of the result
 ```
 
+An API model (harness.api) plays through the same function, with the same tools and
+conversation above the game:
+
+```clojure
+(require '[harness.api :as api] '[play.agent :as agent])
+(def dm (api/opencode-model "deepseek-v4.1-flash"
+                            {:api-key-file "/Users/me/.config/jankifier/opencode-api-key"}))
+(def run (agent/play! :wnw dm {:minutes 30 :effort :max}))
+```
+
+An inkling game agent defaults to 65536 tokens of context (it adds about 6k a
+minute, and smaller ones compacted back to back); an API model uses its own
+context unless `:context` says otherwise — 1M for DeepSeek V4.1 Flash.
+`agent/stop!` ends the run; the recording is saved at the end. `resume!` is
+still local-model only.
+
 `play.population` runs several such agents at once on the one model, each in its own copy of
 the game, and keeps the ones furthest on. There is one game in the process: it is switched to
 an agent's copy while that agent's tool call runs (NetHack's copy is its seed and the keys

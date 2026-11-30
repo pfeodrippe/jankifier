@@ -1,7 +1,7 @@
 - [x] macros
 - [x] play mario
 - [x] clj-kondo
-- [ ] supercollider
+- [x] supercollider
   - [x] sys
   - [x] cpp play
   - [x] viz
@@ -9,12 +9,15 @@
     - [x] autocompletion
     - [x] pretty print
     - [x] goto
-  - [ ] jank api (overtone-like? guess lower-level)
-    - [ ] builtin stuff, where is it coming from ?
-    - [ ] viz
-    - [ ] ugens (plugins)
-    - [ ] defsynth
-    - [ ] effects
+  - [x] jank api (overtone-like? guess lower-level)
+    - [x] builtin stuff, where is it coming from ?
+    - [x] viz
+    - [x] ugens (plugins)
+    - [x] defsynth
+    - [x] effects
+- [x] test with * instead of cpp/*
+  - [x] check source code
+- [ ] macro to convert number to float/int
 - [ ] run tests from the repl
 - [ ] wasm
 
@@ -28,3 +31,5 @@
   - [ ] no test run
 - [ ] outside the REPL (e.g. running tests), printing an exception or calling Throwable->map on one segfaults
 - [ ] ex-message on a non-exception throws in jank, Clojure returns nil
+- [ ] jank in jank
+- [ ] lean clang-repl

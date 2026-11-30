@@ -1,0 +1,1075 @@
+;; SPDX-License-Identifier: MIT
+;; An agent on a model behind an OpenAI-compatible chat API, with the harness's tools.
+;;
+;; The model is not in this process: a turn is a request, and its tools run here, as they do
+;; for the engine's agents. The tools, the conversation's entries and the way a call and its
+;; result are written are harness.core's.
+;;
+;;   (require '[harness.api :as api] '[harness.tools :as tools])
+;;   (def m (api/opencode-model "deepseek-v4.1-flash"
+;;                              {:api-key-file "/Users/me/.config/jankifier/opencode-api-key"}))
+;;   (def a (api/agent m {:tools (tools/defaults) :system api/situation}))
+;;   (api/ask! a "Use eval to compute (+ 20 22), then tell me the result.")
+;;   (api/answer a)
+;;
+;; Nothing here is sandboxed: the tools run with this process's rights.
+(ns harness.api
+  (:refer-clojure :exclude [agent])
+  (:require [clojure.string :as str]
+            [harness.core :as h]
+            [harness.json :as json]))
+
+(def default-api
+  "Where an OpenAI-compatible API usually lives, without the /chat/completions part."
+  "https://api.openai.com/v1")
+
+(def default-user-agent "jankifier-harness/0.1")
+
+;; The model's key, by the conversation's id: not in the agent's atom, which a tool's code
+;; reaches through (harness.core/me).
+(defonce ^:private api-keys (atom {}))
+
+(def efforts
+  "Thinking effort by name, as OpenAI-compatible APIs write it (low, high, max)."
+  {:none nil :minimal "low" :low "low" :medium "high" :high "high" :max "max"})
+
+(defn- env
+  [name]
+  (let [value (cpp/harness.env (str name))]
+    (when (some? value) (str value))))
+
+(defn model
+  "A model behind an OpenAI-compatible chat API.
+    :name         the model's id at the API
+    :api          the base URL, /chat/completions appended (default-api)
+    :api-key      the bearer token: this, HARNESS_API_KEY, or OPENCODE_API_KEY
+    :api-key-file  a file whose first line is the bearer token (read when the model is made)
+    :user-agent   what the API sees as the client (default-user-agent)
+    :session-header  a header to send a stable id per conversation in (e.g.
+                  \"x-opencode-session\" for OpenCode Go)
+    :headers      more headers, a map
+    :reasoning-effort  low, high, max or nil: the API's thinking effort (high when nil)
+    :interleaved  whether a thinking text goes back in the assistant's message
+                  (reasoning_content), as interleaved models take it (true)
+    :context      tokens the conversation may take (1000000)
+    :timeout      seconds a request may take (600)"
+  ([name] (model name {}))
+  ([name {:keys [api api-key api-key-file user-agent session-header headers reasoning-effort
+                 interleaved context timeout]
+          :as opts}]
+   {:name (str name)
+    :api (str (or api default-api))
+    :key (or api-key
+             (when api-key-file
+               (str/trim (slurp (str api-key-file))))
+             (env "HARNESS_API_KEY")
+             (env "OPENCODE_API_KEY"))
+    :user-agent (or user-agent default-user-agent)
+    :session-header session-header
+    :headers (or headers {})
+    :reasoning-effort reasoning-effort
+    :interleaved (if (contains? opts :interleaved) interleaved true)
+    :context (or context 1000000)
+    :timeout (or timeout 600)}))
+
+(defn opencode-model
+  "The same, on OpenCode Go: its endpoint and the header it asks for."
+  ([name] (opencode-model name {}))
+  ([name opts]
+   (model name (merge {:api "https://opencode.ai/inference/go/openai/v1"
+                       :user-agent default-user-agent
+                       :session-header "x-opencode-session"}
+                      opts))))
+
+(def situation
+  "What an agent on an API model can be told first (its :system): where its tools run, and
+  what it can find out about them."
+  (str "You are an agent in a harness written in jank (a Clojure dialect compiled to native code), "
+       "talking to a model behind an OpenAI-compatible chat API. The model is not in the process "
+       "the tools run in: eval evaluates jank code in that process, definitions stay, and "
+       "files and shell commands are that process's. Use the tools when a request needs them, "
+       "and answer directly when it does not. (harness.core/me) returns this conversation's "
+       "{:model :session :agent}: :session is {:kind :api :id ...}, not an inference engine's "
+       "session. jank is not the Clojure of the JVM: the file JANK.md, in the directory "
+       "the process runs in, says what differs and how C++ is called. Read it before writing "
+       "code that goes beyond plain Clojure functions."))
+
+;; The API's tool declaration: OpenAI's shape is harness.core/declared's in a :function map.
+
+(defn- declared
+  [t]
+  {:type "function"
+   :function {:name (:name t)
+              :description (:doc t)
+              :parameters {:type "object"
+                           :properties (into {} (map (fn [[k p]]
+                                                       [(subs (str k) 1)
+                                                        (if (:doc p)
+                                                          {:type (get p :type "string")
+                                                           :description (:doc p)}
+                                                          {:type (get p :type "string")})])
+                                                     (:params t)))
+                           :required (mapv (fn [k] (subs (str k) 1)) (:required t))}}})
+
+;; The conversation, as entries (the same roles harness.core uses) and as API messages.
+
+(defn- clock
+  "Seconds since the agent was made."
+  [a]
+  (let [born (:born @a)]
+    (if born (- (cpp/harness.seconds) born) 0.0)))
+
+(defn- told!
+  [a entry]
+  (when-let [told (:on-entry @a)]
+    (try
+      (told entry)
+      (catch jank.runtime.object_ref _ nil)
+      (catch cpp/jank.error_ref _ nil)
+      (catch cpp/std.exception _ nil)
+      (catch :default _ nil)))
+  entry)
+
+(defn- entry!
+  [a entry]
+  (let [entry (assoc entry :step (:step-count @a))]
+    (swap! a (fn [v] (assoc v :entries (conj (:entries v) entry) :view (conj (:view v) entry))))
+    (told! a entry)))
+
+;; A tool call's arguments, in the shape harness.core/call! reads: {"name": ..., "args": ...}.
+
+(defn- call-text
+  [call]
+  (if (map? (:args call))
+    (json/write {:name (:name call) :args (:args call)})
+    ;; Not JSON: call! says so, and the model is told, rather than the turn throwing.
+    (str (:arguments call))))
+
+;; What the API answered.
+
+(defn- content-text
+  [content]
+  (cond
+    (string? content) content
+    (nil? content) nil
+    (vector? content) (str/join "" (keep (fn [part] (or (:text part) (:content part))) content))
+    :else (str content)))
+
+(defn- parts-of
+  "The choice's message as {:text :thinking :calls :finish :usage}."
+  [response]
+  (let [choice (first (:choices response))
+        message (:message choice)
+        calls (mapv (fn [call]
+                      (let [fn (:function call)
+                            arguments (:arguments fn)
+                            args (try
+                                   (json/read (str arguments))
+                                   (catch :default _ :invalid))]
+                        {:id (str (:id call))
+                         :name (str (:name fn))
+                         :arguments (str arguments)
+                         :args args}))
+                    (vec (:tool_calls message)))]
+    {:text (content-text (:content message))
+     :thinking (or (:reasoning_content message) (:reasoning message))
+     :calls calls
+     :finish (:finish_reason choice)
+     :usage (:usage response)}))
+
+(defn- assistant-message
+  [a parts]
+  (let [model (:model @a)
+        calls (:calls parts)
+        text (content-text (:text parts))
+        message (cond-> {:role "assistant" :content (when (seq (str text)) text)}
+                  (seq calls)
+                  (assoc :tool_calls (mapv (fn [call]
+                                             {:id (:id call)
+                                              :type "function"
+                                              :function {:name (:name call)
+                                                         :arguments (:arguments call)}})
+                                           calls)))]
+    (if (and (:interleaved model) (seq (str (:thinking parts))))
+      (assoc message :reasoning_content (str (:thinking parts)))
+      message)))
+
+(defn- speak!
+  "The model's thinking and words as entries, and its message in the API conversation."
+  [a parts]
+  (let [began (clock a)
+        ended (clock a)
+        thinking (str (or (:thinking parts) ""))
+        text (content-text (:text parts))]
+    (when (seq (str/trim thinking))
+      (entry! a {:role :thinking :text thinking :began began :ended ended}))
+    (when (seq (str/trim (str text)))
+      (entry! a {:role :model :text text :began began :ended ended}))
+    (swap! a update :messages conj (assistant-message a parts))
+    parts))
+
+;; Token estimates. The API reports the prompt's size after a response; what was added since
+;; is estimated from its text (four characters a token, the usual rough rule).
+
+(defn- estimate-text
+  [text]
+  (quot (count (str text)) 4))
+
+(defn- estimate-message
+  [m]
+  (+ 4
+     (estimate-text (:content m))
+     (estimate-text (:reasoning_content m))
+     (reduce + (map (fn [call]
+                      (estimate-text (get-in call [:function :arguments])))
+                    (:tool_calls m)))))
+
+(defn- estimate-messages
+  [messages]
+  (reduce + 0 (map estimate-message messages)))
+
+(defn- position-now
+  "The conversation's size: the last response's reported prompt tokens, plus an estimate of
+  every message added since."
+  [v]
+  (let [messages (:messages v)
+        measured (min (or (:measured-count v) 0) (count messages))]
+    (+ (or (:position v) 0) (estimate-messages (subvec messages measured)))))
+
+(defn- record-usage!
+  [a parts sent-count]
+  (let [usage (:usage parts)
+        prompt (or (:prompt_tokens usage) (:input_tokens usage))
+        completion (or (:completion_tokens usage) (:output_tokens usage))
+        sent (subvec (:messages @a) 0 (min sent-count (count (:messages @a))))
+        position (or prompt (estimate-messages sent))]
+    (swap! a (fn [v]
+               (cond-> v
+                 (some? completion) (update :generated + completion)
+                 true (assoc :position position :measured-count sent-count))))))
+
+;; The request.
+
+(defn- config-string
+  [text]
+  (str "\"" (-> (str text)
+                (str/replace "\\" "\\\\")
+                (str/replace "\"" "\\\"")) "\""))
+
+(defn- header-name
+  [k]
+  (if (keyword? k) (subs (str k) 1) (str k)))
+
+(defn- request-body
+  [v messages]
+  (let [{:keys [model tools sampling effort reasoning-effort max-tokens]} v
+        effort (cond
+                 (some? reasoning-effort) reasoning-effort
+                 (some? (:reasoning-effort model)) (:reasoning-effort model)
+                 :else (get efforts (or effort :high) "high"))]
+    (cond-> {:model (:name model)
+             :messages messages
+             :max_tokens max-tokens
+             :stream (boolean (:stream v))}
+      (and (:stream v) (get v :stream-options true))
+      (assoc :stream_options {:include_usage true})
+      (seq tools) (assoc :tools (mapv declared tools) :tool_choice "auto")
+      (some? (get sampling :temperature)) (assoc :temperature (get sampling :temperature))
+      (some? (get sampling :top-p)) (assoc :top_p (get sampling :top-p))
+      (some? (get sampling :seed)) (assoc :seed (get sampling :seed))
+      (some? effort) (assoc :reasoning_effort effort))))
+
+(defn- sh-quote
+  [text]
+  (str "'" (str/replace (str text) "'" "'\\''") "'"))
+
+(defn- header-lines
+  [v]
+  (let [{:keys [model session-id]} v
+        api-key (get @api-keys session-id)]
+    (concat
+      [(str "header = " (config-string "Content-Type: application/json"))
+       (str "header = " (config-string (str "Authorization: Bearer " api-key)))]
+      (when-let [ua (:user-agent model)]
+        [(str "header = " (config-string (str "User-Agent: " ua)))])
+      (when-let [header (:session-header model)]
+        [(str "header = " (config-string (str header ": " session-id)))])
+      (map (fn [[k value]]
+             (str "header = " (config-string (str (header-name k) ": " value))))
+           (:headers model)))))
+
+(defn- request-setup
+  "The request body written to a private temporary directory, with a curl config that reads it
+  and the headers the model asks for. Returns {:dir :request :config}."
+  [v body]
+  (let [{:keys [model session-id]} v
+        api-key (get @api-keys session-id)
+        api (:api model)
+        dir (let [tmp (or (env "TMPDIR") "/tmp")]
+              (if (str/ends-with? tmp "/") (subs tmp 0 (dec (count tmp))) tmp))
+        base (str dir "/harness-api-" (random-uuid))
+        request (str base "/request.json")
+        config (str base "/curl.conf")
+        settings (str "url = " (config-string (str (str/replace api #"/+$" "") "/chat/completions")) "\n"
+                      (str/join "\n" (header-lines v)) "\n"
+                      "data-binary = " (config-string (str "@" request)) "\n"
+                      "silent\nshow-error\n"
+                      "max-time = " (:timeout model) "\n")]
+    (when-not (seq (str api-key))
+      (throw (ex-info (str "no API key: give the model :api-key, :api-key-file, or set "
+                           "HARNESS_API_KEY or OPENCODE_API_KEY") {})))
+    (cpp/harness.run (str "mkdir -m 700 " (sh-quote base)) 1000 5.0)
+    (spit request (json/write body))
+    (spit config settings)
+    {:dir base :request request :config config}))
+
+(defn- cleanup!
+  [dir]
+  (cpp/harness.run (str "rm -rf " (sh-quote dir)) 1000 5.0)
+  nil)
+
+(defn- parse-response
+  "The one-shot answer, parsed. Throws when curl failed or the answer is an error."
+  [ran]
+  (let [out (str (:out ran))]
+    (when-not (zero? (:exit ran))
+      (throw (ex-info (str "the model request failed (curl exit " (:exit ran) "): "
+                           (or (last (remove str/blank? (str/split-lines out))) out)) {})))
+    (let [parsed (try
+                   (json/read out)
+                   (catch :default _
+                     (throw (ex-info (str "the model API gave something that is not JSON: "
+                                          (subs out 0 (min 800 (count out)))) {}))))]
+      (when-let [error (:error parsed)]
+        (throw (ex-info (str "the model API says: "
+                             (if (map? error)
+                               (str (or (:message error) (json/write error))
+                                    (when-let [type (:type error)] (str " (" type ")")))
+                               (str error)))
+                        {:error error})))
+      parsed)))
+
+(defn- post!
+  "A request's answer, parsed, from curl run to its end."
+  [v body]
+  (let [{:keys [dir config]} (request-setup v body)]
+    (try
+      (parse-response (cpp/harness.run (str "curl -K " (sh-quote config))
+                                       20000000
+                                       (+ (:timeout (:model v)) 30)))
+      (finally (cleanup! dir)))))
+
+;; Streaming: curl writes the SSE body to a file; this thread reads what is new, parses the
+;; lines, and gives the answer as the same parts a one-shot response gives.
+
+(defn- split-lines
+  "Complete lines, and the part after the last newline (possibly empty)."
+  [text]
+  (loop [s (str text) out []]
+    (if-let [at (str/index-of s "\n")]
+      (recur (subs s (inc at)) (conj out (subs s 0 at)))
+      [out s])))
+
+(defn- empty-stream
+  []
+  {:content "" :thinking "" :calls {} :finish nil :usage nil :sse false :error nil :done false})
+
+(defn- stream-call
+  "A tool call delta added to the calls by index."
+  [calls tc]
+  (let [i (or (:index tc) 0)
+        previous (get calls i {:id "" :name "" :arguments ""})
+        fn (:function tc)
+        name (:name fn)
+        arguments (:arguments fn)]
+    (assoc calls i
+           {:id (or (:id tc) (:id previous))
+            :name (if (seq (str name)) (str name) (:name previous))
+            :arguments (str (:arguments previous) (or arguments ""))})))
+
+(defn- stream-line
+  "One SSE line into the stream state; :live is kept as the text arrives."
+  [a state line]
+  (let [line (str/trim line)]
+    (cond
+      (or (str/blank? line) (str/starts-with? line ":")) state
+      (not (str/starts-with? line "data:")) state
+      :else
+      (let [data (str/trim (subs line 5))]
+        (if (= data "[DONE]")
+          (assoc state :done true :sse true)
+          (let [chunk (try
+                        (json/read data)
+                        (catch :default _
+                          {:error {:message (str "the stream gave a line that is not JSON: "
+                                                 (subs data 0 (min 300 (count data))))}}))]
+            (if-let [error (:error chunk)]
+              (assoc state :error error :sse true)
+              (let [choice (first (:choices chunk))
+                    delta (:delta choice)
+                    content (:content delta)
+                    thinking (or (:reasoning_content delta) (:reasoning delta))
+                    calls (:tool_calls delta)
+                    finish (:finish_reason choice)
+                    state (cond-> (assoc state :sse true)
+                            (seq (str content)) (update :content str content)
+                            (seq (str thinking)) (update :thinking str thinking)
+                            (seq calls) (update :calls
+                                                (fn [cs] (reduce stream-call cs calls)))
+                            (some? finish) (assoc :finish finish)
+                            (some? (:usage chunk)) (assoc :usage (:usage chunk)))]
+                (when (or (seq (str content)) (seq (str thinking)) (seq calls))
+                  (swap! a assoc :live
+                         (cond
+                           (seq (str content)) {:kind :text :name nil :text (:content state)}
+                           (seq (str thinking)) {:kind :thinking :name nil :text (:thinking state)}
+                           :else (let [[_ call] (last (sort-by first (:calls state)))]
+                                   {:kind :call :name (:name call) :text (:arguments call)}))))
+                state))))))))
+
+(defn- stream-parts
+  [state]
+  (let [calls (mapv (fn [[_ call]]
+                      (let [args (try
+                                   (json/read (:arguments call))
+                                   (catch :default _ :invalid))]
+                        {:id (:id call)
+                         :name (:name call)
+                         :arguments (:arguments call)
+                         :args args}))
+                    (sort-by first (:calls state)))]
+    {:text (:content state)
+     :thinking (:thinking state)
+     :calls calls
+     :finish (:finish state)
+     :usage (:usage state)}))
+
+(defn- stream!
+  "The request streamed: curl writes its SSE body to a file as it comes; this reads it while
+  the request runs. Returns the parts the answer would have given in one piece."
+  [a v body]
+  (let [{:keys [dir config]} (request-setup v body)
+        out (str dir "/out")
+        err (str dir "/err")
+        status (str dir "/status")
+        pid-file (str dir "/pid")
+        killed (atom false)
+        timeout (:timeout (:model v))]
+    (try
+      (cpp/harness.run (str "(curl -sS -N --max-time " timeout " -K " (sh-quote config)
+                            " > " (sh-quote out) " 2> " (sh-quote err)
+                            " & pid=$!; printf '%s' $pid > " (sh-quote pid-file)
+                            "; wait $pid; printf '%s' $? > " (sh-quote status) ") &")
+                       1000 5.0)
+      (loop [offset 0
+             buffer ""
+             state (empty-stream)]
+        (when (and (not @killed) (:stop @a) (cpp/harness.is_file pid-file))
+          (let [pid (str/trim (slurp pid-file))]
+            ;; In the background: this loop must not wait for it (or for curl to end).
+            (cpp/harness.run (str "kill -TERM " pid " >/dev/null 2>&1 &") 1000 2.0)
+            (reset! killed true)))
+        (let [size (or (cpp/harness.file_size out) 0)
+              chunk (if (< offset size)
+                      (str (cpp/harness.read_from out offset (min (- size offset) 1048576)))
+                      "")
+              [lines rest] (split-lines (str buffer chunk))
+              state (reduce (fn [st line] (stream-line a st line)) state lines)
+              finished (or @killed
+                           (and (cpp/harness.is_file status)
+                                (>= (+ offset (count chunk)) (or (cpp/harness.file_size out) 0))))]
+          (if finished
+            (let [state (if (str/blank? rest) state (stream-line a state rest))
+                  code (if (cpp/harness.is_file status)
+                         (parse-long (str/trim (slurp status)))
+                         0)]
+              (when (and (not (zero? code)) (not @killed))
+                (throw (ex-info (str "the model request failed (curl exit " code "): "
+                                     (str/trim (slurp err))) {:exit code})))
+              (when-let [error (:error state)]
+                (throw (ex-info (str "the model API says: "
+                                     (if (map? error)
+                                       (str (or (:message error) (json/write error))
+                                            (when-let [type (:type error)] (str " (" type ")")))
+                                       (str error)))
+                                {:error error})))
+              (if (:sse state)
+                (stream-parts state)
+                ;; A provider that ignored stream: true: the file holds one JSON answer.
+                (parts-of (parse-response {:exit 0 :out (slurp out)}))))
+            (do
+              (cpp/harness.pause 0.02)
+              (recur (+ offset (count chunk)) rest state)))))
+      (finally (cleanup! dir)))))
+
+(defn- request!
+  [a messages]
+  (let [v @a
+        body (request-body v messages)
+        began (cpp/harness.seconds)
+        parts (if (:stream v)
+                (stream! a v body)
+                (parts-of (post! v body)))
+        took (- (cpp/harness.seconds) began)]
+    (swap! a update :seconds + took)
+    parts))
+
+;; A call run, as harness.core/call! does it.
+
+(defn- run-calls!
+  "Runs the step's calls, adds each call and result to the conversation's entries, and its
+  result message to the API's. `note` goes after the last result, as harness.core does."
+  [a parts note]
+  (let [calls (:calls parts)
+        last-i (dec (count calls))]
+    (doseq [[i call] (map-indexed vector calls)]
+      (let [made (h/call! a {:name (:name call) :text (call-text call)})
+            call (assoc (first made) :id (:id call))
+            result (second made)
+            result (if (and (= i last-i) (seq (str note)))
+                     (update result :text str note)
+                     result)]
+        (entry! a call)
+        (entry! a result)
+        (swap! a update :messages conj {:role "tool"
+                                        :tool_call_id (:id call)
+                                        :content (str (:text result))})))))
+
+;; A turn.
+
+(defn- steps-note
+  "What the model is told of its steps, after the last call of a few of them (the turn's
+  first, when half and a quarter are left, and near the end): nil after the others."
+  [step max-steps]
+  (let [used (inc step)
+        left (- max-steps used)]
+    (when (and (>= max-steps 12)
+               (contains? #{(dec max-steps) (quot max-steps 2) (quot max-steps 4) 8 4 2} left))
+      (str "\n\n[the harness] Step " used " of " max-steps " (" left " left). A step is one message of "
+           "yours, whatever its calls hold: a call with a list of 20 things is one step, not 20; the turn "
+           "ends when the steps run out, finished or not."))))
+
+(defn- note-for
+  [a step]
+  (let [note (str (steps-note step (:max-steps @a))
+                  (when-let [remind (:remind @a)]
+                    (when-let [said (remind a (inc step))]
+                      (str "\n\n[the harness] " said))))]
+    (when-not (= "" note) note)))
+
+;; Compaction. The conversation's older part becomes a summary (a checkpoint), the recent part
+;; kept as it is, and later turns start from the checkpoint (as opencode and the local agent
+;; do). The summary is a request of its own, without tools, to the same model.
+
+(def ^:private summary-template
+  (str "You MUST summarize the conversation above into a structured summary that another agent "
+       "can use to continue the work. Use exactly this Markdown structure, omitting sections "
+       "that do not apply, and do not include the <template> tags:\n\n"
+       "<template>\n"
+       "## Objective\n- [one or two sentences on what the user is trying to do]\n\n"
+       "## Requirements\n- [constraints, preferences and scope the user stated, or \"(none)\"]\n\n"
+       "## Decisions\n- [decisions made and why, or \"(none)\"]\n\n"
+       "## Work State\n### Completed\n- [done, or \"(none)\"]\n"
+       "### Active\n- [being worked on, or \"(none)\"]\n"
+       "### Blocked\n- [what blocks progress and why, or \"(none)\"]\n\n"
+       "## Next Move\n1. [ordered next actions, or \"(none)\"]\n\n"
+       "## Relevant Files\n- `[path]`: [why it matters; at most 15, most important first]\n\n"
+       "## Important Context\n- [facts the next agent cannot continue without, or \"(none)\"]\n"
+       "</template>\n\n"
+       "Keep each section terse, single-line bullets, not prose. Preserve exact paths, symbols, "
+       "commands, errors, URLs and identifiers. Do not repeat what the next agent can recover "
+       "from the files. Do not mention this summary or that the conversation was compacted. "
+       "Do not call tools. Return only the summary."))
+
+(def ^:private summary-update
+  (str "Update the existing checkpoint above into one consolidated summary. Newer history "
+       "always takes precedence over the checkpoint; preserve what it holds unless it is "
+       "contradicted, superseded or no longer relevant. Move completed work out of Active, "
+       "remove resolved blockers and answered questions, and keep pending work. Return only "
+       "the updated Markdown sections, with the same headings, and no wrapper tags."))
+
+(def ^:private summary-nudge
+  "The previous reply did not use the required Markdown headings. Return only the summary, using the exact headings from the template. Do not call tools.")
+
+(defn- valid-summary?
+  [text]
+  (let [text (str text)]
+    (and (str/includes? text "## Objective")
+         (str/includes? text "## Next Move"))))
+
+(defn- summary-messages
+  [v previous entries]
+  (let [system (when (= "system" (:role (first (:messages v)))) (first (:messages v)))
+        prompt (if (some? previous) summary-update summary-template)]
+    (vec (concat (when system [system])
+                 (when (some? previous)
+                   [{:role "user" :content (str "The checkpoint so far:\n\n" previous)}])
+                 entries
+                 [{:role "user" :content prompt}]))))
+
+(defn summarize
+  "The default :compact: the model writes the summary. `entries` are API messages (the older
+  part of the conversation), `previous` the checkpoint being updated or nil."
+  [a {:keys [entries previous]}]
+  (let [v @a
+        messages (summary-messages v previous entries)
+        body (cond-> {:model (:name (:model v))
+                      :messages messages
+                      :max_tokens (:summary-max-tokens v)
+                      :stream false}
+               (some? (:summary-effort v))
+               (assoc :reasoning_effort (:summary-effort v)))
+        said (fn [body]
+               (str/trim (str (:text (parts-of (post! v body))))))
+        first (said body)]
+    (if (valid-summary? first)
+      first
+      (let [second (said (assoc body :messages
+                                (conj messages {:role "user" :content summary-nudge})))]
+        (if (valid-summary? second)
+          second
+          (throw (ex-info "the compaction summary did not follow the template"
+                          {:summary second})))))))
+
+(defn- body-of
+  "The conversation without its system message and checkpoint: where a compaction starts."
+  [v]
+  (let [messages (:messages v)
+        i (if (= "system" (:role (first messages))) 1 0)
+        checkpoint (when (and (:checkpoint-summary v) (> (count messages) i))
+                     (nth messages i))
+        start (+ i (if checkpoint 1 0))]
+    {:system (when (pos? i) (first messages))
+     :checkpoint checkpoint
+     :start start
+     :body (if (< start (count messages)) (subvec messages start) [])}))
+
+(defn- groups-of
+  "Messages as the exchanges they came in: a user message and everything after it."
+  [messages]
+  (reduce (fn [groups message]
+            (if (or (empty? groups) (= "user" (:role message)))
+              (conj groups [message])
+              (update groups (dec (count groups)) conj message)))
+          []
+          messages))
+
+(defn- keep-split
+  "How many exchanges, from the start, are summarized so that the rest is about `keep`
+  tokens: nil when there is nothing to summarize."
+  [messages keep]
+  (let [groups (groups-of messages)
+        sizes (mapv estimate-messages groups)]
+    (when (seq groups)
+      (loop [want keep]
+        (let [from (loop [i (count groups) total 0]
+                     (if (and (pos? i) (< (+ total (nth sizes (dec i))) want))
+                       (recur (dec i) (+ total (nth sizes (dec i))))
+                       i))]
+          (cond
+            (zero? from) (when (> want 512) (recur (quot want 2)))
+            (= from (count groups)) (dec from)
+            :else from))))))
+
+(defn- install-checkpoint!
+  "A summary put in place: [system, checkpoint, kept...], with the entry that says so."
+  [a summary kept reason summarized-count began]
+  (let [v @a
+        {:keys [system]} (body-of v)
+        checkpoint {:role "user"
+                    :content (str "[the harness] What happened before, in short:\n\n" summary
+                                  (when (seq (:notes v))
+                                    (str "\n\nYour notes (the notes tool):\n" (:notes v))))}
+        messages (vec (concat (when system [system]) [checkpoint] kept))
+        entry {:role :compacted :text summary :reason reason :summarized summarized-count
+               :kept (count kept) :tokens-before (position-now v)
+               :tokens-after (estimate-messages messages)
+               :began began :ended (clock a)}]
+    (swap! a assoc :messages messages
+           :checkpoint-summary summary
+           :position (estimate-messages messages)
+           :measured-count (count messages)
+           :compacted-at (estimate-messages messages)
+           :precomputed nil
+           :state :idle :live nil)
+    (entry! a entry)
+    true))
+
+(defn compact!
+  "The conversation's older part replaced by a summary, the recent part (`:compact-keep`
+  tokens) kept as it is. Called by the turn at the threshold; `(api/compact! a)` does it now.
+  Returns whether it compacted."
+  ([a] (compact! a :manual))
+  ([a reason]
+   (when-let [p (:precomputed @a)]
+     (future-cancel (:summary p))
+     (swap! a dissoc :precomputed))
+   (let [v @a
+         f (:compact v)]
+     (if-not f
+       false
+       (let [{:keys [body]} (body-of v)
+             split (keep-split body (:compact-keep v))
+             groups (groups-of body)
+             summarized (when split (vec (apply concat (take split groups))))
+             kept (when split (vec (apply concat (drop split groups))))]
+         (if (or (nil? split) (empty? summarized))
+           false
+           (let [began (clock a)
+                 tokens-before (position-now v)]
+             (swap! a assoc :state :compacting :live {:kind :tool :name "compaction" :text ""})
+             (let [said (try
+                          (if (= f summarize)
+                            (summarize a {:entries summarized
+                                          :previous (:checkpoint-summary v)
+                                          :tokens-before tokens-before
+                                          :reason reason})
+                            (f a {:entries summarized
+                                  :previous (:checkpoint-summary v)
+                                  :tokens-before tokens-before
+                                  :reason reason}))
+                          (catch jank.runtime.object_ref e {:failed (or (ex-message e) (str e))})
+                          (catch cpp/jank.error_ref e {:failed (str (cpp/.-message (cpp/* e)))})
+                          (catch cpp/std.exception e {:failed (str (cpp/.what e))})
+                          (catch :default _ {:failed "the compaction threw something jank does not say"}))
+                   said (if (map? said) (:failed said) said)]
+               (if (and (string? said) (seq (str/trim said)))
+                 (install-checkpoint! a (str/trim said) kept reason (count summarized) began)
+                 (do
+                   (entry! a {:role :compacted :failed true :reason reason
+                              :text (str (or said "the compaction gave no summary"))
+                              :began began :ended (clock a)})
+                   (swap! a assoc :state :idle :live nil)
+                   false))))))))))
+
+(defn- due?
+  [a]
+  (let [v @a]
+    (boolean (and (:compact v)
+                  (>= (position-now v) (- (:context v) (:compact-reserve v)))))))
+
+(defn- soon?
+  [a]
+  (let [v @a
+        body (:body (body-of v))]
+    (boolean (and (:compact v)
+                  (not (:precomputed v))
+                  (not (due? a))
+                  ;; A summary of one message (the first question, before it was answered)
+                  ;; would keep everything after it and summarize almost nothing.
+                  (> (count body) 1)
+                  (>= (position-now v)
+                      (- (:context v) (:compact-reserve v) (:precompute-lead v)))))))
+
+(defn- precompute!
+  "A summary of the conversation so far begun apart, held until a compaction is due."
+  [a]
+  (let [v @a
+        {:keys [body]} (body-of v)
+        upto (count (:messages v))
+        f (:compact v)
+        summary (future
+                  (try
+                    (if (= f summarize)
+                      (summarize a {:entries body
+                                    :previous (:checkpoint-summary v)
+                                    :reason :background})
+                      (f a {:entries body
+                            :previous (:checkpoint-summary v)
+                            :reason :background}))
+                    (catch jank.runtime.object_ref _ nil)
+                    (catch cpp/jank.error_ref _ nil)
+                    (catch cpp/std.exception _ nil)
+                    (catch :default _ nil)))]
+    (swap! a assoc :precomputed {:upto upto :summary summary :began (clock a)})))
+
+(defn- use-precomputed!
+  "The held summary put in place, everything since it kept. False when it can't be used."
+  [a reason]
+  (let [v @a
+        held (:precomputed v)]
+    (when held
+      (swap! a assoc :precomputed nil)
+      (let [summary (try
+                      (deref (:summary held))
+                      (catch jank.runtime.object_ref _ nil)
+                      (catch cpp/jank.error_ref _ nil)
+                      (catch cpp/std.exception _ nil)
+                      (catch :default _ nil))
+            current @a
+            upto (:upto held)
+            {:keys [start]} (body-of current)]
+        (if (and (string? summary) (seq (str/trim summary))
+                 (<= start upto) (<= upto (count (:messages current))))
+          (install-checkpoint! a (str/trim summary)
+                               (subvec (:messages current) upto)
+                               reason
+                               (- upto start)
+                               (:began held))
+          false)))))
+
+(defn- overflow?
+  [e]
+  (boolean (re-find #"context.{0,30}(length|window)|maximum context|prompt is too long|too long|context_length_exceeded"
+                    (str/lower-case (str e)))))
+
+(defn- recover?
+  [a retried text]
+  (if (and (not @retried) (overflow? text) (compact! a :overflow))
+    (do (reset! retried true) true)
+    false))
+
+(defn- request-attempt!
+  [a retried]
+  (let [messages (:messages @a)
+        sent (count messages)]
+    (try
+      [(request! a messages) sent]
+      (catch jank.runtime.object_ref e
+        (if (recover? a retried (or (ex-message e) (str e)))
+          (request-attempt! a retried)
+          (throw e)))
+      (catch cpp/jank.error_ref e
+        (if (recover? a retried (str (cpp/.-message (cpp/* e))))
+          (request-attempt! a retried)
+          (throw e)))
+      (catch cpp/std.exception e
+        (if (recover? a retried (cpp/.what e))
+          (request-attempt! a retried)
+          (throw e))))))
+
+(defn- request-with-recovery!
+  "The next step's request as [parts messages-sent]; an answer the API rejected as too long
+  is compacted and asked once more."
+  [a]
+  (request-attempt! a (atom false)))
+
+(defn- failed!
+  [a what]
+  (entry! a {:role :stopped :why :error :text (str what) :began (clock a) :ended (clock a)})
+  (swap! a assoc :state :error :live nil))
+
+(defn- check!
+  "The obligations, when the model answered without calling anything: :again when what
+  isn't done was said to it, :done when it is done or the checks ran out."
+  [a step]
+  (let [v @a
+        obligations (:obligations v)
+        checks (get v :checks 0)]
+    (if (and obligations (< checks (:max-checks v)))
+      (let [began (clock a)
+            said (try
+                   (obligations a)
+                   (catch jank.runtime.object_ref e (str "The harness's check threw: " (or (ex-message e) e)))
+                   (catch cpp/std.exception e (str "The harness's check threw: " (cpp/.what e))))
+            passed (nil? said)]
+        (entry! a {:role :check :passed passed
+                   :text (str (or said "every obligation holds"))
+                   :began began :ended (clock a)})
+        (if (and (not passed) (< (inc step) (:max-steps v)))
+          (do
+            (swap! a update :checks (fn [n] (inc (or n 0))))
+            (swap! a update :messages conj {:role "user"
+                                            :content (str "[the harness] " said)})
+            :again)
+          (do (swap! a assoc :state :done) :done)))
+      (do (swap! a assoc :state :done) :done))))
+
+(defn- turn!
+  [a]
+  (loop [step 0]
+    (if (:stop @a)
+      (do
+        (entry! a {:role :stopped :why :stopped :began (clock a) :ended (clock a)})
+        (swap! a assoc :state :stopped :live nil))
+      (do
+        ;; A compaction that is due: the held summary if one is ready (waiting for it), else
+        ;; one written now. A summary begun apart for a compaction that isn't due yet.
+        (when (due? a)
+          (if (:precomputed @a)
+            (when-not (use-precomputed! a :threshold)
+              (compact! a :threshold))
+            (compact! a :threshold)))
+        (when (soon? a)
+          (precompute! a))
+        (swap! a assoc :state :thinking
+               :step-count (inc (:step-count @a))
+               :live {:kind :thinking :name nil :text ""})
+        (let [[parts sent] (request-with-recovery! a)]
+          (record-usage! a parts sent)
+          (speak! a parts)
+          (swap! a assoc :live nil)
+          (cond
+            (:stop @a)
+            (do
+              (entry! a {:role :stopped :why :stopped :began (clock a) :ended (clock a)})
+              (swap! a assoc :state :stopped))
+
+            (empty? (:calls parts))
+            (cond
+              (= "length" (:finish parts))
+              (do
+                (entry! a {:role :stopped :why :limit :began (clock a) :ended (clock a)})
+                (swap! a assoc :state :limit))
+
+              (= "content_filter" (:finish parts))
+              (do
+                (entry! a {:role :stopped :why :stopped :text "the API stopped for its content filter"
+                           :began (clock a) :ended (clock a)})
+                (swap! a assoc :state :stopped))
+
+              :else
+              (when (= :again (check! a step))
+                (recur (inc step))))
+
+            (>= (inc step) (:max-steps @a))
+            (do
+              (entry! a {:role :stopped :why :steps :began (clock a) :ended (clock a)})
+              (swap! a assoc :state :steps))
+
+            :else
+            (do
+              (run-calls! a parts (note-for a step))
+              (recur (inc step)))))))))
+
+;; What a person asks it.
+
+(defn agent
+  "An agent on API model `m`: an atom holding the conversation, its tools and the API's
+  messages. The options are harness.core/agent's, plus the API's own:
+    :stream          stream the answer as it is made (true)
+    :stream-options  ask the API for usage in the stream (true)
+    :compact         the summary function, or nil to turn compaction off (summarize)
+    :compact-keep    tokens of recent conversation kept beside the summary (15000)
+    :compact-reserve tokens kept free before compacting (15% of :context, at least 16k)
+    :precompute-lead tokens before the threshold that a background summary starts (60000)
+    :summary-max-tokens, :summary-effort  the summary request's output limit and effort
+  and :tools, :system, :effort, :reasoning-effort, :context, :sampling, :max-tokens,
+  :max-steps, :on-entry, :obligations, :max-checks, :remind."
+  ([m] (agent m {}))
+  ([m {:keys [tools system effort reasoning-effort context sampling max-tokens max-steps
+              on-entry obligations max-checks remind stream stream-options compact compact-keep
+              compact-reserve precompute-lead summary-max-tokens summary-effort]
+       :as opts}]
+   (let [model (if (map? m) m (model m))
+         tools (mapv h/tool tools)
+         session-id (str "harness-" (random-uuid))
+         size (or context (:context model) 1000000)
+         messages (if (seq (str system))
+                    [{:role "system" :content (str system)}]
+                    [])
+         a {:model (dissoc model :key)
+            :session {:kind :api :id session-id}
+            :session-id session-id
+            :tools tools
+            :system system
+            :effort (or effort :high)
+            :reasoning-effort reasoning-effort
+            :context size
+            :sampling (or sampling {})
+            :max-tokens (or max-tokens 4096)
+            :max-steps (or max-steps 24)
+            :stream (if (contains? opts :stream) (boolean stream) true)
+            :stream-options (if (contains? opts :stream-options) (boolean stream-options) true)
+            :compact (if (contains? opts :compact) compact summarize)
+            :compact-keep (or compact-keep 15000)
+            :compact-reserve (or compact-reserve
+                                 (long (min (* 0.25 size) (max 16384.0 (* 0.15 size)))))
+            :precompute-lead (or precompute-lead 60000)
+            :summary-max-tokens (or summary-max-tokens 8192)
+            :summary-effort (or summary-effort "high")
+            :on-entry on-entry
+            :obligations obligations
+            :max-checks (or max-checks 6)
+            :remind remind
+            :messages messages
+            :entries [] :view [] :state :idle :live nil :stop false :turn nil
+            :step-count 0 :generated 0 :position 0 :measured-count 0 :seconds 0.0 :checks 0
+            :checkpoint-summary nil :precomputed nil
+            :born (cpp/harness.seconds)}]
+     (swap! api-keys assoc session-id (:key model))
+     (atom a))))
+
+(defn ask!
+  "A person's message added to the conversation and the model's turn started, on a thread of
+  its own: this returns at once. `answer` waits for its end. Throws when a turn is going."
+  [a text]
+  (let [v @a]
+    (when (and (:turn v) (not (realized? (:turn v))))
+      (throw (ex-info "the agent's turn is still going: (api/answer a) waits for it, (api/stop! a) stops it" {})))
+    (swap! a assoc :stop false :state :reading :checks 0 :live nil)
+    (entry! a {:role :user :text (str text) :began (clock a) :ended (clock a)})
+    (swap! a update :messages conj {:role "user" :content (str text)})
+    (let [turn (future
+                 (try
+                   (turn! a)
+                   (catch jank.runtime.object_ref e (failed! a (or (ex-message e) (str e))))
+                   (catch cpp/jank.error_ref e (failed! a (str (cpp/.-message (cpp/* e)))))
+                   (catch cpp/std.exception e (failed! a (str (cpp/.what e))))
+                   (catch :default _ (failed! a "something jank does not say"))))]
+      (swap! a assoc :turn turn)
+      nil)))
+
+(defn answer
+  "Waits for the turn in progress, then gives what the model last said (nil when it said
+  nothing: see (:state @a) and (:entries @a))."
+  [a]
+  (when-let [turn (:turn @a)]
+    (deref turn))
+  (:text (last (filter (fn [e] (= (:role e) :model)) (:entries @a)))))
+
+(defn stop!
+  "Ends the turn after the request being made: a request already sent is waited for (the
+  API can't be told to stop it), then nothing more is asked. The conversation can go on."
+  [a]
+  (swap! a assoc :stop true)
+  (when-let [turn (:turn @a)]
+    (deref turn))
+  nil)
+
+(defn close!
+  "Ends a turn in progress and lets the agent go (an API agent holds no session to free)."
+  [a]
+  (stop! a)
+  (when-let [p (:precomputed @a)]
+    (future-cancel (:summary p)))
+  (swap! a assoc :precomputed nil)
+  (swap! api-keys dissoc (:session-id @a))
+  nil)
+
+(defn entries
+  "The conversation: {:role :user/:thinking/:model/:call/:result/:check/:stopped ...}"
+  [a]
+  (:entries @a))
+
+(defn status
+  [a]
+  (let [v @a
+        seconds (:seconds v)]
+    {:state (:state v)
+     :position (:position v)
+     :context (:context v)
+     :generated (:generated v)
+     :seconds seconds
+     :tokens-per-second (if (pos? seconds) (/ (double (:generated v)) seconds) 0.0)}))
+
+(defn recording
+  "The conversation as plain data, without the API key or the tools' functions."
+  [a]
+  (let [v @a]
+    {:model (:name (:model v))
+     :system (:system v)
+     :entries (:entries v)
+     :messages (:messages v)
+     :notes (:notes v)}))
+
+(defn save!
+  "The conversation written to `path` as jank data (harness.api/recording gives it)."
+  [a path]
+  (spit (str path) (pr-str (recording a)))
+  path)
+
+(defn load-recording
+  "A conversation kept by save!, as data (there is no resume for API agents yet)."
+  [path]
+  (read-string (slurp (str path))))
