@@ -1,3 +1,26 @@
+## Lean
+
+- [x] are we able to generate not only .cljn files, but in-process cljn real programs ?
+- [ ] test myself
+- [ ] continue to more complex real jank programs
+- [ ] improve errors
+- [ ] ability to see generated theorem/model
+- [ ] watch mode
+  - [ ] show goals in the REPL (structured data etc)
+
+## Jank issues
+
+https://github.com/pfeodrippe/jankifier/blob/main/specs/repros.md
+
+- [ ] LU34: array-map with more than 8 pairs keeps only the first 8 keys
+  - [ ] compile jank locally
+  - [ ] repro
+  - [ ] fix
+
+- [ ] cljn in cljn
+
+## General
+
 - [x] macros
 - [x] play mario
 - [x] clj-kondo
