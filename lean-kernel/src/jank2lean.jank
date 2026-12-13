@@ -42,6 +42,104 @@
   "Theorem marker for inequality. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
   nil)
 
+(def ^{:model-op :error-is-string}
+  error-is-string
+  "Catch-all helper: true when the preserved JankError carries a String payload."
+  nil)
+
+(def ^{:model-op :error-string}
+  error-string
+  "Catch-all helper: the String payload, or \"\" for a non-string JankError."
+  nil)
+
+(def ^{:model-op :error-int}
+  error-int
+  "Catch-all helper: the Int32 payload, or 0 for a non-integer JankError."
+  nil)
+
+(def ^{:model-op :exception-is-error}
+  exception-is-error
+  "True when an `Except` result is an error."
+  nil)
+
+(def ^{:model-op :exception-is-ok}
+  exception-is-ok
+  "True when an `Except` result is a value."
+  nil)
+
+(def ^{:model-op :exception-value}
+  exception-value
+  "The value of an `Except` result, or the supplied default for an error."
+  nil)
+
+(def ^{:model-op :exception-is-string}
+  exception-is-string
+  "True when an `Except` error carries a String payload."
+  nil)
+
+(def ^{:model-op :exception-string}
+  exception-string
+  "The String payload of an `Except` error, or \"\" for other errors."
+  nil)
+
+(def ^{:model-op :exception-int}
+  exception-int
+  "The Int32 payload of an `Except` error, or 0 for other errors."
+  nil)
+
+(def ^{:model-op :state-exception-is-error}
+  state-exception-is-error
+  "True when a stateful `Except (JankError × JankState)` result is an error."
+  nil)
+
+(def ^{:model-op :state-exception-is-ok}
+  state-exception-is-ok
+  "True when a stateful `Except` result is a value."
+  nil)
+
+(def ^{:model-op :state-exception-value}
+  state-exception-value
+  "The value of a stateful `Except` result, or the supplied default for an error."
+  nil)
+
+(def ^{:model-op :state-exception-is-string}
+  state-exception-is-string
+  "True when a stateful `Except` error carries a String payload."
+  nil)
+
+(def ^{:model-op :state-exception-string}
+  state-exception-string
+  "The String payload of a stateful `Except` error, or \"\" for other errors."
+  nil)
+
+(def ^{:model-op :state-exception-int}
+  state-exception-int
+  "The Int32 payload of a stateful `Except` error, or 0 for other errors."
+  nil)
+
+(defmacro prove-except!
+  "Explicit result-preserving alias for `prove-with-effects! [:uncaught]`.
+  Functions with escaping throws return `Except JankError value`;
+  use `exception-value`, `exception-is-error`, `exception-string`, and
+  `exception-int` in the theorem statement."
+  [effects theorem proof]
+  (list 'jank2lean.runtime/prove-runtime-with-except!
+        effects nil "" (list 'quote theorem) proof (str *ns*)))
+
+(defmacro defcpp-raw
+  "Register a pure jank model for a raw C++ expression, keyed by its raw source.
+  The model is the user's semantic assumption for that expression."
+  [raw model]
+  (list 'swap! 'jank2lean.runtime/cpp-raw-models 'assoc raw model))
+
+(defmacro prove-partial!
+  "Like `prove-except!`, but model every function as a partial `Except` result.
+  Unannotated loops use default fuel 64 and return an error with payload
+  `\"jank2lean nontermination\"` on exhaustion."
+  [effects theorem proof]
+  (list 'jank2lean.runtime/prove-runtime-with-partial!
+        effects nil "" (list 'quote theorem) proof (str *ns*)))
+
 (defmacro prove!
   "Prove `theorem` with the jank proof form `proof`. The theorem form is quoted; the proof form is evaluated by the proof macros in this namespace into jank data, then translated to Lean and kernel-checked. Returns \"ok\" or an error string."
   [theorem proof]
@@ -99,22 +197,116 @@
 ;; Proof macros. Each expands to ordinary jank data.
 ;; ---------------------------------------------------------------------------
 
+(defmacro with-measure
+  "Give a `loop` an explicit affine Nat termination measure. The measure is
+  evaluated with the loop bindings in scope and must decrease by at least one on
+  every `recur`; its initial value must be non-negative and bound the iteration
+  count. Use it when the loop has no automatically recognized decreasing
+  parameter; see `with-measure-proof` for non-affine measures with a registered
+  proof, e.g.
+
+    (with-measure (- 5 i)
+      (loop [i 0]
+        (if (< i 3) (recur (inc i)) i)))"
+  [measure loop-form]
+  (let [bindings (second loop-form)
+        body (drop 2 loop-form)]
+    (list (first loop-form)
+          bindings
+          (list 'let ['jank2lean-measure measure]
+                (cons 'do body)))))
+
+(defmacro with-fuel
+  "Give a `loop` an explicit finite fuel bound. The loop is modeled for at most
+  `fuel` iterations; if that bound is exhausted, the loop's exit branch is
+  taken. Use only when the jank loop is known to terminate within the bound.
+
+    (with-fuel 5
+      (loop [i 0]
+        (if (< i 3) (recur (mod (+ i 1) 5)) i)))"
+  [fuel loop-form]
+  (let [bindings (second loop-form)
+        body (drop 2 loop-form)]
+    (list (first loop-form)
+          bindings
+          (list 'let ['jank2lean-fuel fuel]
+                (cons 'do body)))))
+
+(defmacro defmeasure
+  "Register `proof` as the decrease proof named `name` for `with-measure-proof`.
+  The proof is ordinary jank proof data, e.g. `(tactics (omega))`."
+  [mname proof]
+  (let [k (if (namespace mname) (str mname) (str *ns* "/" (name mname)))]
+    (list 'do
+          (list 'swap! 'jank2lean.runtime/measure-proofs 'assoc k proof)
+          (list 'quote mname))))
+
+(defmacro with-measure-proof
+  "Give a `loop` an explicit measure plus a registered decrease proof. The
+  measure is evaluated with the loop bindings in scope; `measure-name` names a
+  proof registered with `defmeasure`. The generated Lean obligations state that
+  the measure strictly decreases on every supported `recur` path, including
+  `if` and `case` branches, and the supplied jank proof must discharge each of
+  them."
+  [measure-name measure loop-form]
+  (let [bindings (second loop-form)
+        body (drop 2 loop-form)
+        k (if (namespace measure-name)
+            (str measure-name)
+            (str *ns* "/" (name measure-name)))]
+    (list (first loop-form)
+          bindings
+          (list 'let ['jank2lean-measure measure
+                      'jank2lean-measure-proof k]
+                (cons 'do body)))))
+
 (defmacro defschema
-  "Attach a general jankifier type schema to the var `name`, detached from its
-  definition:
+  "Attach detached type schemas to the var `name`. A single arity uses
+  `(defschema f [x :u32] :u32)`; several arities repeat `([args] ret)`.
+  Types are jankifier keywords; `:nat` is the mathematical opt-out. The
+  function definition itself stays unannotated."
+  [name & specs]
+  (cond
+    (and (= 1 (count specs)) (vector? (first specs)))
+    (list 'jank2lean.schema/register!
+          (list 'quote name) (str *ns*)
+          (list 'quote (first specs)) nil)
+    (and (= 2 (count specs)) (vector? (first specs)))
+    (list 'jank2lean.schema/register!
+          (list 'quote name) (str *ns*)
+          (list 'quote (first specs)) (list 'quote (second specs)))
+    :else
+    (list 'jank2lean.schema/register-arities!
+          (list 'quote name) (str *ns*)
+          (list 'quote (vec specs)))))
 
-    (defn add32 [x] (+ x 1))
-    (defschema add32 [x :u32] :u32)
+(defmacro defstruct-model
+  "Register a C++ struct as a Lean structure, for member-access models. Methods
+  are `(method ret [[arg type] ...] body)`."
+  [name fields & methods]
+  (list 'jank2lean.schema/register-struct!
+        (list 'quote name) (list 'quote fields) (list 'quote (vec methods))))
 
-  Types are jankifier type keywords (`:i8`..`:i64`, `:u8`..`:u64`, `:f32`,
-  `:f64`, `:bool`, `:char`, `:isize`, `:usize`), the same vocabulary
-  `defcstruct` and `defcfn` use. The model builder uses the schema when it
-  translates the function; the definition itself stays unannotated. Returns
-  the schema's var key."
-  [name params ret]
-  (list 'jank2lean.schema/register!
-        (list 'quote name) (str *ns*)
-        (list 'quote params) (list 'quote ret)))
+(defmacro prove-with-effects!
+  "Like `prove!`, but allow the listed effect names at a boundary, e.g.
+
+    (prove-with-effects! [:println]
+      (forall [x Nat] (eq (print-add x) (+ x 1)))
+      (tactics (intro x) (rfl)))
+
+  Allowed effects are modeled as unit; the theorem is about the pure return
+  value. `:uncaught` is different: escaping exceptions remain `Except` results.
+  Other effects are still rejected with `:effects`."
+  [effects theorem proof]
+  (list 'jank2lean.runtime/prove-runtime-with-effects!
+        effects nil "" (list 'quote theorem) proof (str *ns*)))
+
+(defmacro by-cases
+  "Split on `prop`, naming the hypothesis `h`, and apply the same proof forms
+  to both branches."
+  [h prop & forms]
+  (list 'list :by-cases (list 'quote h) (list 'quote prop)
+        (cons 'list (cons :tactics forms))))
 
 (defmacro tactics
   "Sequence proof forms. The forms are evaluated by the proof macros and become one tactic block."
@@ -183,6 +375,11 @@
         (list 'quote name)
         (list 'quote type)
         proof))
+
+(defmacro cases
+  "Case-split on a local variable or hypothesis."
+  [x]
+  (list 'list :cases (list 'quote x)))
 
 (defmacro rcases
   "Destruct hypothesis `hyp` using the patterns in the vector `pats`, for example (rcases h [rfl rfl])."

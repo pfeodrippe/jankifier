@@ -34,7 +34,7 @@ changes are made, and no theorem call takes a file path.
  :diagnostics []          ; severity, message, line, column
  :goals []                ; unsolved-goal diagnostics on failure
  :dependencies ["lean-kernel.medium/fact" "lean-kernel.medium/spec-fact"]
- :assumptions ["untyped numbers use the mathematical Nat model; defschema ..." ...]
+ :assumptions ["untyped numbers default to jank's 32-bit Int32 semantics; ..." ...]
  :model-source :analyzer-ir
  :namespace "JankCheck22"
  :theorem "JankCheck22.jank_proved"
@@ -246,10 +246,37 @@ stale: invalid
 
 Every result includes an `:assumptions` vector, currently:
 
-- untyped numbers use the mathematical `Nat` model; detached `defschema`
-  annotations (`:i32`, `:u32`, ...) pin exact machine types where needed;
-- effects and FFI are outside the model and are rejected when they appear in a
-  pure slice;
+- untyped numbers default to jank's 32-bit `Int32` semantics; detached
+  `defschema` annotations pin other machine types (`:i32`, `:u32`, ...), and
+  `:nat` opts into the mathematical model for induction proofs;
+- uncaught exceptions are rejected unless `:uncaught` is allowed; with
+  `:uncaught`, escaping exceptions remain `Except JankError` results, and
+  stateful ones `Except (JankError × JankState)`. `prove-except!` makes this
+  result-preserving mode explicit. A loop's
+  decreasing measure parameter starts at its initial value and must bound the
+  iteration count; exhaustion takes the loop exit branch. An explicit
+  `with-measure` expression must be affine in the loop locals, have a
+  non-negative initial value, and strictly decrease on every `recur` in the
+  integer model. `with-measure-proof` accepts a non-affine measure when its
+  registered jank proof discharges the generated per-path decrease obligations
+  for every supported `recur`, including `if` and `case` branches. `with-fuel`
+  accepts non-monotone loops under an explicit finite iteration bound.
+  normal proving and `prove-partial!` model unannotated loops as `Except`
+  results, using default fuel 64 and returning
+  `.error "jank2lean nontermination"` on exhaustion;
+- effects are rejected unless explicitly allowed at a boundary with
+  `prove-with-effects!` (print, filesystem, `try`/`throw`, local and top-level
+  atom state, and allocation boundaries are modeled); each `cpp_raw`
+  occurrence requires a registered `defcpp-raw` model;
+- `try` bodies, catch bodies, and `finally` are modeled with `Except`, so
+  non-tail throws and throws raised while handling/finalizing an exception
+  unwind to an enclosing `try`. Thrown values carry explicit `JankError.str`
+  and `JankError.num` tags. Multiple catch clauses are tried in order;
+  `:default`/`object_ref` catch any tag, `persistent_string` catches strings,
+  and `integer` catches integers. At the outermost level, throws are rejected
+  unless `:uncaught` is explicitly allowed; with `:uncaught`, an escaping
+  exception remains an `.error ...` result, exposed through the exception
+  helpers;
 - definitions and dependency edges now come from jank analyzer IR
   (`:model-source :analyzer-ir`) when the slice is supported; unsupported slices fall back
   to the source translator and report `:model-source :source`.
@@ -287,13 +314,96 @@ runtime-int32-i32-wrap: :ok
 runtime-int64-i64-wrap: :ok
 ```
 
-Functions without a schema use the mathematical `Nat` model, which keeps the
-induction-heavy `fact`, `gcd`, and fsdb proofs simple. A schema pins the machine
-type where that matters.
+Functions without a schema use `Int32`, jank's 32-bit integer semantics.
+`fact`, `gcd`, fsdb, and the other induction-heavy examples opt into the
+mathematical `Nat` model with a detached schema:
 
-Effects are classified from the analyzer IR. A definition whose slice calls
-`println` and friends is rejected with `:status :error` and a structured
-`:effects` entry instead of being silently modeled as pure.
+```clojure
+(defn fact [n] ...)
+(defschema fact [n :nat] :nat)
+```
+
+A schema pins the machine type where that matters.
+
+Effects are classified from the analyzer IR. By default an effectful slice is
+rejected with `:status :error` and a structured `:effects` entry. A print-only
+boundary can be modeled explicitly:
+
+```clojure
+(prove-with-effects! [:println]
+  (forall [x Nat] (eq (print-add x) (+ x 1)))
+  (tactics (intro x) (rfl)))
+```
+
+Allowed effects are translated as unit and reported in `:effects`; the theorem
+is about the pure return value. Other effects are still rejected.
+
+### Exception results
+
+`prove-except!` preserves escaping top-level exceptions as `Except` error
+results. It is the explicit alias for `:uncaught` result-preserving mode:
+
+```clojure
+(prove-except! [:try :throw]
+  (forall [x Nat]
+    (eq (exception-is-error (top-error x)) (zero? x)))
+  (tactics (intro x) (by-cases h (eq x 0) (simp top-error h))))
+```
+
+Functions with escaping throws return `Except JankError value`. The
+`exception-value`, `exception-is-error`, `exception-is-ok`,
+`exception-is-string`, `exception-string`, and `exception-int` helpers inspect
+the result inside theorem statements. Stateful functions return
+`Except (JankError × JankState) (value × JankState)`; use the corresponding
+`state-exception-is-error`, `state-exception-is-ok`, `state-exception-value`,
+`state-exception-is-string`, `state-exception-string`, and
+`state-exception-int` helpers.
+
+### Finite fuel
+
+For loops with no automatic measure, `with-fuel` supplies an explicit finite
+bound:
+
+```clojure
+(with-fuel 5
+  (loop [i 0]
+    (if (< i 3) (recur (mod (+ i 1) 5)) i)))
+```
+
+The loop is modeled for at most `fuel` iterations; exhaustion takes the exit
+branch. This is an explicit termination assumption, not a proof. Loops with no
+automatic measure and no explicit `with-measure`/`with-measure-proof` or
+`with-fuel` use the partial `Except` semantics below; there is no silent
+default truncation to a plain value.
+
+### Partial semantics
+
+Normal proving gives unannotated loops an explicit partial semantics; `prove-partial!` makes the whole slice partial:
+
+```clojure
+(prove-partial! []
+  (forall [x Nat]
+    (eq (exception-string (nonterminating x)) "jank2lean nontermination"))
+  (tactics (intro x) (rfl)))
+```
+
+Functions containing unannotated loops (and every function under
+`prove-partial!`) are modeled as `Except` results. Unannotated loops use default
+fuel 64 and return `.error "jank2lean nontermination"` on exhaustion; a loop
+that terminates within the bound returns `.ok value`. This is a partial model,
+not a claim that an unannotated loop terminates.
+
+### Modeling `cpp_raw`
+
+`cpp_raw` requires a registered pure jank model. `defcpp-raw` registers one:
+
+```clojure
+(defcpp-raw "43" 43)
+```
+
+Without a registered model, a `cpp_raw` occurrence is rejected with
+`cpp_raw requires a defcpp-raw model`. The model-to-raw correspondence is an
+explicit user assumption.
 
 ## Using Lean libraries
 
@@ -380,8 +490,87 @@ jank proof forms above.
 - `determinismo-model/FsdbNode.lean` — `NodeM` WAL handlers and exhaustive
   fault searches (separate Lake project).
 - `src/effect_run.jank` — effect classification rejects effectful slices.
+- `src/effect_boundary_run.jank` — print-only effect boundary modeled with
+  `prove-with-effects!`.
+- `src/stateful_boundary_run.jank` — a real `spit` write modeled as the
+  stateful boundary, then verified on disk.
+- `src/read_boundary_run.jank` — a `slurp` read boundary, also verified on disk.
+- `src/cpp_builtin_run.jank` — `cpp_builtin_operator_call` translation.
+- `src/cpp_assign_run.jank` — local `cpp/=` assignment modeled as a threaded
+  Lean `let`.
+- `src/cpp_member_ir_run.jank` — `cpp_member_access`/`cpp_member_call` IR
+  translation, plus structured limits for `cpp_new`/`throw_`.
+- `src/cpp_struct_run.jank` — a real `defcstruct` with fields and a method;
+  member access and member call are both kernel-checked.
+- `src/throw_boundary_run.jank` — a `throw` branch modeled as unreachable
+  under a `Nat` guard and checked with `prove-with-effects!`.
+- `src/try_boundary_run.jank` — `try`/`catch` with the catch variable bound to the
+  thrown value (`Except`-modeled), universally kernel-checked.
+- `src/try_policy_run.jank` — non-tail and call-argument throws are modeled;
+  multiple catch-all clauses and `persistent_string` typed catches are modeled;
+  an unmatched `std.exception` catch does not cover a string throw. A
+  proof-level check covers the non-tail shape.
+- `src/catch_ir_run.jank` — analyzer IR exposes `catch_all`/`catch_type` for the
+  catch policy.
+- `src/try_finally_run.jank` — `try`/`catch`/`finally` with the catch value used
+  (`Except`-modeled), kernel-checked.
+- `src/try_unwind_run.jank` — universal `Except` unwinding for non-tail throws,
+  a throwing catch caught by an outer `try`, and a throwing `finally` caught by
+  an outer `try`.
+- `src/try_catch_types_run.jank` — universal tests for disjoint
+  `persistent_string`/`integer` catches, first-match ordering, skipped
+  non-matching catches propagating to an outer `try`, `:default` fallback, and
+  a mixed-payload catch-all preserving the tagged `JankError`. The
+  `error-is-string`/`error-string`/`error-int` helpers dispatch on the tag and
+  extract the payload.
+- `src/try_control_run.jank` — universal tests for throws in `case`, ascending
+  and descending counter loops, decreasing-measure loops (plain, under `try`,
+  and stateful), throwing loop initializers, throwing loop bounds, and
+  non-canonical `do` loop bodies with a tail `recur`.
+- `src/loop_measure_run.jank` — explicit-measure loops whose counter does not
+  decrease automatically: affine `with-measure` loops (plain, outer-parameter,
+  `Except`, and stateful), proof-carrying `with-measure-proof` loops with a
+  non-affine division measure (plain, `Except`, and stateful), multi-path
+  proof-carrying loops with two conditional recur branches (plain, `Except`,
+  and stateful), case-bodied proof-carrying loops (plain, `Except`, and
+  stateful), a proof-carrying recur through a `let` alias, a nested loop whose
+  inner `recur` is not attributed to the outer measure, an explicit finite-fuel
+  loop with a non-monotone update, an unannotated loop using partial `Except`
+  semantics, a nonterminating loop proving its nontermination error, a plain
+  value claim rejected for that loop, a rejected non-decreasing affine measure,
+  and rejected unproved non-affine/multi-path/case measures.
+- `src/partial_loop_run.jank` — normal and `prove-partial!` proving model an
+  unannotated nonterminating loop as `.error "jank2lean nontermination"` and a
+  terminating loop as `.ok value`.
+- `src/try_top_boundary_run.jank` — explicit top-level `:uncaught` boundary:
+  throwing catch/finally remain `Except` errors when allowed, and are rejected
+  otherwise.
+- `src/exception_result_run.jank` — `prove-except!` keeps escaping exceptions
+  as `Except` results: value/error/payload theorems for an unmatched throw and
+  a throwing `finally`, plus value/error/payload theorems for a stateful
+  function returning `Except (JankError × JankState)`.
+- `src/cpp_struct_run.jank` — additionally checks a throw before a C++ member
+  access and the member-access exception path.
+- `src/cpp_alloc_run.jank` — `cpp_new`/`cpp_delete` value semantics
+  (`new` is its value, `delete` is the default) with a kernel-checked theorem.
+- `src/cpp_compound_run.jank` — end-to-end `cpp/+=` compound assignment.
+- `src/atom_boundary_run.jank` — local atom creation, `swap!`, and `deref`
+  modeled as a stateful boundary and kernel-checked.
+- `src/reset_boundary_run.jank` — local atom `reset!` followed by `deref`,
+  universally kernel-checked.
+- `src/global_atom_run.jank` — top-level `(def counter (atom 0))` state is
+  threaded explicitly through `swap!`/`reset!`/`deref` and through stateful
+  function calls; universal kernel-checked theorems cover direct, cross-call,
+  indirect, theorem-level sharing, nested/recursive calls, stateful
+  `try`/`catch`, stateful loops with throwing bodies, and throwing loop bounds.
+- `src/cpp_raw_run.jank` — unmodeled `cpp_raw` is rejected; `defcpp-raw "43"
+  43` registers a model and proves `raw-modeled = 43`.
+- `src/bit_run.jank` — bitwise and shift C++ operators.
+- `src/int_width_run.jank` — detached schemas for every signed/unsigned width
+  (`i8`..`u64`), with wrapping tests.
 - `src/ir_control_run.jank` — `case` and `loop`/`recur` translated from analyzer IR.
 - `src/multi_run.jank` — multi-arity, cross-arity, and mutual recursion.
+- `src/source_multi_run.jank` — multi-arity through the source fallback.
 - `src/mutation_run.jank` — parameterized mutation checks built from jank theorem
   and proof data.
 - `src/elle_run.jank` — Elle rw-register history emitted from fsdb.
@@ -524,6 +713,160 @@ runtime-mutation-append-buggy: {:status :error, ...}
 runtime-mutation-lookup-buggy: {:status :error, ...}
 runtime-mutation-int32-ok: {:status :ok, :diagnostics []}
 runtime-mutation-int32-buggy: {:status :error, ...}
+runtime-effect-modeled: {:status :ok, :effects [{:kind :effect, :name println, ...}], ...}
+runtime-effect-blocked: {:status :error, :effects [...], ...}
+runtime-stateful-modeled: {:status :ok, :effects [{:kind :effect, :name spit, ...}], ...}
+runtime-stateful-run: 7
+runtime-stateful-file: 7
+runtime-read-modeled: {:status :ok, :effects [{:kind :effect, :name slurp, ...}], ...}
+runtime-read-run: 11
+runtime-read-file: present
+runtime-cpp-add: :ok
+runtime-cpp-and: :ok
+runtime-cpp-or: :ok
+runtime-cpp-shl: :ok
+runtime-cpp-shr: :ok
+runtime-cpp-assign: {:status :ok, :diagnostics []}
+runtime-cpp-member-access-ir: (v.x)
+runtime-cpp-member-call-ir: (b.f x )
+runtime-cpp-compound-assign-ir: [x (x + 2)]
+runtime-cpp-compound-assign-body: (let x := (x + 2); x)
+runtime-cpp-struct-access: {:status :ok, :diagnostics []}
+runtime-cpp-struct-call: {:status :ok, :diagnostics []}
+runtime-cpp-new-value: v
+runtime-cpp-delete-value: 0
+runtime-cpp-new-delete: {:status :ok,
+                         :effects [{:kind :alloc, :name cpp_delete, ...}
+                                   {:kind :alloc, :name cpp_new, ...}],
+                         :diagnostics []}
+runtime-cpp-raw-effect: [[:ffi cpp_raw]]
+runtime-cpp-raw-requires-model-ok: true
+runtime-cpp-raw-unmodeled: {:status :error,
+                            :diagnostics [{:message "cpp_raw requires a defcpp-raw model"}]}
+runtime-cpp-raw-unmodeled-ok: true
+runtime-cpp-raw-modeled: {:status :ok, ...}
+runtime-cpp-raw-modeled-ok: true
+runtime-cpp-new-effects: [[:alloc cpp_new]]
+runtime-throw-modeled: {:status :ok, :effects [{:kind :effect, :name throw, ...}], ...}
+runtime-try-universal: :ok
+runtime-try-finally-universal: :ok
+runtime-try-finally-zero: {:status :ok, :diagnostics []}
+runtime-try-finally-ok: :ok
+runtime-catch-ir-object: true
+runtime-catch-ir-default: true
+runtime-try-nontail: :ok
+runtime-try-catch-throw: :ok
+runtime-try-finally-throw: :ok
+runtime-try-nontail-modeled: true
+runtime-try-argument-throw-modeled: true
+runtime-try-catch-throw-toplevel: throwing catch/finally requires an outer try
+runtime-try-finally-toplevel-limit: try without catch cannot propagate throws
+runtime-try-multiple-catch-modeled: true
+runtime-try-typed-catch-modeled: true
+runtime-try-unmatched-catch: uncaught throw type String
+runtime-catch-types: :ok
+runtime-catch-order: :ok
+runtime-catch-skip: :ok
+runtime-catch-default: :ok
+runtime-catch-mixed: :ok
+runtime-catch-payload: :ok
+runtime-catch-unmatched-top: :ok
+runtime-catch-unmatched-blocked: :error
+runtime-try-case: :ok
+runtime-try-loop: :ok
+runtime-try-loop-init: :ok
+runtime-try-loop-bound: :ok
+runtime-try-loop-down: :ok
+runtime-try-loop-fuel: :ok
+runtime-try-loop-measure: :ok
+runtime-try-loop-measure-two: :ok
+runtime-try-loop-measure-throw: :ok
+runtime-loop-user-measure: :ok
+runtime-loop-user-measure-try: :ok
+runtime-loop-user-measure-outer: :ok
+runtime-loop-user-measure-state: :ok
+runtime-loop-bad-measure: :error
+runtime-loop-nonaffine-measure: :ok
+runtime-loop-nonaffine-try: :ok
+runtime-loop-nonaffine-state: :ok
+runtime-loop-nonaffine-bad: :error
+runtime-loop-multipath-nonaffine: :ok
+runtime-loop-multipath-try: :ok
+runtime-loop-multipath-state: :ok
+runtime-loop-multipath-bad: :error
+runtime-loop-case-multipath: :ok
+runtime-loop-case-try: :ok
+runtime-loop-case-state: :ok
+runtime-loop-case-bad: :error
+runtime-loop-let-alias: :ok
+runtime-loop-nested: :ok
+runtime-loop-explicit-fuel: :ok
+runtime-loop-no-fuel: :ok
+runtime-loop-normal-nontermination: :ok
+runtime-loop-plain-value-negative: :error
+runtime-partial-nontermination: :ok
+runtime-partial-value: :ok
+runtime-except-result-value: :ok
+runtime-except-result-error: :ok
+runtime-except-result-payload: :ok
+runtime-except-result-finally: :ok
+runtime-state-except-result-value: :ok
+runtime-state-except-result-payload: :ok
+runtime-state-except-result-error: :ok
+runtime-try-top-catch-throw: :ok
+runtime-try-top-catch-throw-blocked: :error
+runtime-try-top-finally-throw: :ok
+runtime-try-member-access-modeled: true
+runtime-cpp-member-throw: :ok
+runtime-try-proof-nontail: {:status :ok, :diagnostics []}
+runtime-cpp-compound-assign: :ok
+runtime-atom-modeled: {:status :ok,
+                       :effects [{:kind :effect, :name atom, ...}
+                                 {:kind :effect, :name swap!, ...}
+                                 {:kind :effect, :name deref, ...}],
+                       :diagnostics []}
+runtime-reset-modeled: {:status :ok,
+                        :effects [{:kind :effect, :name atom, ...}
+                                  {:kind :effect, :name reset!, ...}
+                                  {:kind :effect, :name deref, ...}],
+                        :diagnostics []}
+runtime-global-atom-swap: {:status :ok, ...}
+runtime-global-atom-reset: {:status :ok, ...}
+runtime-global-atom-two-cells: {:status :ok, ...}
+runtime-global-atom-shared: {:status :ok, ...}
+runtime-global-atom-theorem-shared: {:status :ok, ...}
+runtime-global-atom-indirect-shared: {:status :ok, ...}
+runtime-global-atom-threaded: true
+runtime-global-atom-cross-threaded: true
+runtime-global-atom-nested: {:status :ok, ...}
+runtime-global-atom-if-universal: {:status :ok, ...}
+runtime-global-atom-nested-call: {:status :ok, ...}
+runtime-global-atom-nested-universal: {:status :ok, ...}
+runtime-global-atom-recursive: {:status :ok, ...}
+runtime-global-atom-recursive-universal: {:status :ok, ...}
+runtime-global-atom-stateful-try: {:status :ok, ...}
+runtime-global-atom-loop-try: {:status :ok, ...}
+runtime-global-atom-loop-recursive: {:status :ok, ...}
+runtime-global-atom-loop-bound: {:status :ok, ...}
+runtime-global-atom-loop-measure: {:status :ok, ...}
+runtime-global-atom-top-catch-throw: {:status :ok, ...}
+runtime-global-atom-theorem-fresh-negative: {:status :error, ...}
+  ; intentional negative control: a fresh-state equality is false
+runtime-bit-and: :ok
+runtime-bit-or: :ok
+runtime-bit-xor: :ok
+runtime-bit-shl: :ok
+runtime-bit-shr: :ok
+runtime-bit-not32: :ok
+runtime-i8-wrap: :ok
+runtime-u8-wrap: :ok
+runtime-i16-wrap: :ok
+runtime-u16-wrap: :ok
+runtime-i32-wrap: :ok
+runtime-u32-wrap: :ok
+runtime-i64-wrap: :ok
+runtime-u64-wrap: :ok
+runtime-source-multi-arities: {source-multi-run/sm {1 sm__1, 2 sm__2}}
 runtime-elle-linear-history: [...]
 runtime-elle-stale-history: [...]
 runtime-arrow: {:status :ok, ..., :cached true, :elapsed-ms 0}
@@ -550,18 +893,77 @@ jank for small values.
 - Definitions and dependency edges are translated from jank analyzer IR when supported;
   otherwise the source translator is used and the result says `:model-source :source`.
   Macros are expanded in the definition’s namespace.
-- The IR serializer covers functions, do/if/let, `case`, canonical `loop`/`recur`,
-  calls, local/var references, literals, C++ calls/conversions, and named recursion.
+- The IR serializer covers functions, do/if/let, `case`, counter,
+  decreasing-measure, explicit `with-measure`, and finite-fuel `with-fuel`
+  `loop`/`recur`,
+  calls, local/var references, literals, C++ calls/conversions, bitwise/shift
+  operators, and named recursion.
   Other kinds are rejected or fall back.
 - Jank names are mangled for Lean by replacing punctuation with `_`.
 - Multi-arity functions get `<name>__<arity>` definitions; calls choose by argument
   count. Mutually recursive groups are emitted in a Lean `mutual` block.
-- The source fallback still handles only single-arity definitions; the analyzer-IR
-  path is the one with multi-arity and mutual recursion.
-- Recursive termination uses a `dec`/`mod`/`quot`/`- 1` decreasing-argument heuristic.
-- Untyped arithmetic uses Lean `Nat`; a detached jankifier schema (`:i32`, `:u32`, ...)
-  selects the exact machine model (`Int32`, `UInt32`, ...). Effects are classified and
+- The source fallback now handles multi-arity definitions too; the analyzer-IR
+  path additionally handles mutual recursion.
+- Machine-width schemas are detached (`defschema`), never inline: `i8`..`u64`
+  wrapping is tested in `src/int_width_run.jank`.
+- Print, filesystem, `try`/`throw`, local atom, top-level atom, and allocation
+  boundaries are modeled with `prove-with-effects!`; other effects are still
   rejected.
+- A top-level `(def name (atom init))` is modeled as a `JankState` record.
+  Stateful functions take the record explicitly and return `value × JankState`;
+  calls thread the state through callees. Pure wrappers expose the original
+  names for theorem statements, and theorem expressions thread multiple
+  stateful calls in evaluation order. `swap!`, `reset!`, and `deref` are
+  supported. Nested calls in arguments, `if`/`case` branches, `let` bindings,
+  and recursive stateful calls all thread the state explicitly. Stateful
+  `try`/`catch` combines the state record with the tagged `Except` translation;
+  errors carry the current state, so catch/finally continue from mutations made
+  before the throw. Stateful loops thread the state through their recursive
+  loop function; a throwing loop body carries the same state into catch.
+- `try`/`catch`/`finally` use an `Except` translation with explicit
+  `JankError.str`/`JankError.num` tags. Non-tail throws, call-argument throws,
+  throwing catch bodies, and throwing `finally` blocks unwind to an enclosing
+  `try`. Multiple catches are tried in order; `:default`/`object_ref` match any
+  tag, `persistent_string` matches strings, and `integer` matches integers.
+  `case` branches, counter and measure loop bodies, and C++ member-access paths also
+  unwind through the same `Except` translation. A catch-all over mixed payloads
+  binds the tagged `JankError`; comparisons tag literals and use decidable
+  equality on the tags; `error-is-string`, `error-string`, and `error-int`
+  provide direct payload dispatch. Loop initializers are evaluated through `Except`, and
+  loop bodies may contain non-canonical statement sequences as long as a tail
+  `recur` remains. Ascending and descending counter loops are recognized
+  directly; any other loop condition is accepted when a loop parameter is
+  decremented by `recur`, which provides the structural termination measure and
+  starts at that parameter's initial value. When no parameter decreases
+  automatically, `with-measure` attaches an explicit Nat measure; the checker
+  accepts affine measures whose integer difference is at most `-1` on every
+  `recur`, seeds the iteration bound with the initial measure, and rejects
+  non-decreasing measures. Non-affine measures use `with-measure-proof`, which
+  takes a proof registered with `defmeasure`; the translator collects every
+  `recur` path through `if`/`do`/`let` and `case` branches and emits one Lean
+  decrease obligation per path, all of which the jank proof must discharge. A
+  `recur` inside a construct without a generated path condition is rejected
+  rather than skipped. The measure is an explicit
+  modeling boundary: its initial value must be non-negative and bound the
+  iteration count, and an exhausted measure takes the loop exit branch. Loop bounds are evaluated before the loop
+  starts through the applicable `Except` or state/`Except` pipeline; a throwing
+  bound unwinds without starting the loop. An unmatched catch or an escaping
+  top-level throw is rejected unless `:uncaught` is allowed; with `:uncaught`, it
+  remains `.error ...`, and the `exception-*` helpers expose its tag and payload
+  in the theorem statement. `prove-except!` is the explicit alias for this
+  result-preserving mode. Loops without an automatic or explicit measure/proof
+  or `with-fuel` are modeled with partial `Except` semantics and return
+  `.error "jank2lean nontermination"` on exhaustion. Recur collection
+  covers `do`, `if`, `let` aliases,
+  `case`, and nested loops (whose `recur`s belong to the inner loop). Jank
+  itself rejects `recur` through `try` and non-tail `recur` positions, so no
+  other valid tail-recur shape remains.
+- `cpp_raw` requires a registered `defcpp-raw` model; unmodeled occurrences are
+  rejected rather than approximated.
+- Recursive termination uses a `dec`/`mod`/`quot`/`- 1` decreasing-argument heuristic.
+- Untyped arithmetic uses `Int32`; a detached jankifier schema selects another
+  machine type or `:nat` for the mathematical model. Effects are classified;
+  print-only boundaries can be modeled, others are rejected.
 - A file is captured before evaluation, so it can define and prove in one pass. Redefining
   the same name several times *within one file* and proving between the definitions is not
   distinguished; the REPL capture path distinguishes each redefinition.

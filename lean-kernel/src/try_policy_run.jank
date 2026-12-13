@@ -1,0 +1,78 @@
+(ns try-policy-run
+  (:require [jank2lean :as jl]
+            [jank2lean.runtime :as rt]))
+
+;; Direct IR tests pin catch-clause selection: multiple catch-all clauses and
+;; persistent_string typed catches are modeled; an unmatched std.exception
+;; catch does not cover a thrown string.
+(def env {:ns "try-policy-run" :bound [] :names {} :types {} :fn-arities {}})
+
+(defn lit [v] {"kind" "primitive_literal" "data" v})
+(defn throw- [v] {"kind" "throw_" "value" (lit v)})
+(defn do- [& xs] {"kind" "do_" "body" (vec xs)})
+(defn if- [c a b] {"kind" "if_" "condition" c "then" a "else" b})
+(defn catch- [sym body] {"sym" sym "catch_all" true "body" body})
+(defn try- [body catches] {"kind" "try_" "body" body "catches" catches})
+(defn call- [args]
+  {"kind" "call"
+   "source" {"qualified_name" (symbol "clojure.core/+")}
+   "args" args})
+
+(defn reason [e]
+  (reset! rt/unsupported-reason nil)
+  (rt/ir-expr->lean e env)
+  (deref rt/unsupported-reason))
+
+(println "runtime-try-nontail-modeled:"
+  (nil? (reason (try- (do- (throw- "early") (lit 5))
+                      [(catch- "e" (lit 0))]))))
+(println "runtime-try-catch-throw-toplevel:"
+  (reason (try- (throw- "x")
+                [(catch- "e" (throw- "y"))])))
+(println "runtime-try-finally-toplevel-limit:"
+  (reason {"kind" "try_" "body" (lit 5) "catches" []
+           "finally" (throw- "z")}))
+(println "runtime-try-no-catch-limit:"
+  (reason (try- (throw- "x") [])))
+(println "runtime-try-argument-throw-modeled:"
+  (nil? (reason (try- (call- [(throw- "x")])
+                      [(catch- "e" (lit 0))]))))
+(println "runtime-try-multiple-catch-modeled:"
+  (nil? (reason (try- (throw- "x")
+                      [(catch- "e" (lit 0)) (catch- "f" (lit 1))]))))
+(println "runtime-try-typed-catch-modeled:"
+  (nil? (reason (try- (throw- "x")
+                      [{"sym" "e" "catch_all" false
+                        "catch_type" "_ZTIRN4jank7runtime3obj17persistent_stringE"
+                        "body" (lit 0)}]))))
+(println "runtime-try-unmatched-catch:"
+  (reason (try- (throw- "x")
+                [{"sym" "e" "catch_all" false
+                  "catch_type" "_ZTINSt9exceptionE"
+                  "body" (lit 0)}])))
+(println "runtime-try-member-access-modeled:"
+  (nil? (reason (try- {"kind" "cpp_member_access"
+                       "obj" (throw- "x")
+                       "name" "x"}
+                      [(catch- "e" (lit 0))]))))
+(println "runtime-try-object-catch-ok:"
+  (nil? (reason (try- (throw- "x")
+                      [{"sym" "e" "catch_all" false
+                        "catch_type" "_ZTIRN4jank7runtime4orefINS0_6objectEEE"
+                        "body" (lit 0)}]))))
+(println "runtime-try-tail-throw-ok:"
+  (nil? (reason (try- (if- (lit true) (throw- "x") (lit 1))
+                      [(catch- "e" (lit 0))]))))
+
+(defn nontail-throw-fn [x]
+  (try
+    (do (throw "early") 5)
+    (catch cpp/jank.runtime.object_ref e 0)))
+(jl/defschema nontail-throw-fn [x :i32] :i32)
+
+(println "runtime-try-proof-nontail:"
+  (select-keys
+    (jl/prove-with-effects! [:try :throw]
+      (jl/forall [x Int32] (jl/eq (nontail-throw-fn x) 0))
+      (jl/tactics (jl/intro x) (jl/simp nontail-throw-fn)))
+    [:status :diagnostics]))

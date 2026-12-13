@@ -14,6 +14,13 @@
 #include <jank/analyze/expr/cpp_constructor_call.hpp>
 #include <jank/analyze/expr/cpp_call.hpp>
 #include <jank/analyze/expr/cpp_literal.hpp>
+#include <jank/analyze/expr/cpp_member_access.hpp>
+#include <jank/analyze/expr/cpp_member_call.hpp>
+#include <jank/analyze/expr/cpp_new.hpp>
+#include <jank/analyze/expr/cpp_delete.hpp>
+#include <jank/analyze/expr/try.hpp>
+#include <jank/analyze/expr/throw.hpp>
+#include <jank/analyze/cppinterop.hpp>
 #include <jank/analyze/expr/cpp_value.hpp>
 #include <jank/analyze/expr/def.hpp>
 #include <jank/analyze/expr/do.hpp>
@@ -436,6 +443,62 @@ namespace lean_kernel {
           if(!c->function_code.empty()) {
             data = assoc(data, make_box("function_code"), make_box(c->function_code));
           }
+          break;
+        }
+        case analyze::expression_kind::cpp_member_access: {
+          auto const m{ static_box_cast<analyze::expr::cpp_member_access>(e) };
+          data = assoc(data, make_box("name"), make_box(m->name));
+          data = assoc(data, make_box("obj"), ir_to_data(m->obj_expr));
+          break;
+        }
+        case analyze::expression_kind::cpp_member_call: {
+          auto const m{ static_box_cast<analyze::expr::cpp_member_call>(e) };
+          auto args{ make_box<obj::persistent_vector>() };
+          for(auto const &a : m->arg_exprs) {
+            args = args->conj(ir_to_data(a));
+          }
+          data = assoc(data, make_box("args"), args);
+          data = assoc(data, make_box("fn_name"),
+                       make_box(analyze::cppinterop::get_name(m->fn)));
+          break;
+        }
+        case analyze::expression_kind::throw_: {
+          auto const t{ static_box_cast<analyze::expr::throw_>(e) };
+          if(t->value.is_some()) {
+            data = assoc(data, make_box("value"), ir_to_data(t->value.unwrap()));
+          }
+          break;
+        }
+        case analyze::expression_kind::try_: {
+          auto const t{ static_box_cast<analyze::expr::try_>(e) };
+          data = assoc(data, make_box("body"), ir_to_data(t->body));
+          auto catches{ make_box<obj::persistent_vector>() };
+          for(auto const &c : t->catch_bodies) {
+            jank::runtime::object_ref m{ make_box<obj::persistent_array_map>() };
+            m = assoc(m, make_box("sym"), c.sym);
+            m = assoc(m, make_box("catch_all"),
+                      make_box(analyze::cppinterop::is_void(c.type)));
+            if(!analyze::cppinterop::is_void(c.type)) {
+              m = assoc(m, make_box("catch_type"),
+                        jstr(analyze::cppinterop::mangle_rtti(c.type)));
+            }
+            m = assoc(m, make_box("body"), ir_to_data(c.body));
+            catches = catches->conj(m);
+          }
+          data = assoc(data, make_box("catches"), catches);
+          if(t->finally_body.is_some()) {
+            data = assoc(data, make_box("finally"), ir_to_data(t->finally_body.unwrap()));
+          }
+          break;
+        }
+        case analyze::expression_kind::cpp_new: {
+          auto const n{ static_box_cast<analyze::expr::cpp_new>(e) };
+          data = assoc(data, make_box("value"), ir_to_data(n->value_expr));
+          break;
+        }
+        case analyze::expression_kind::cpp_delete: {
+          auto const d{ static_box_cast<analyze::expr::cpp_delete>(e) };
+          data = assoc(data, make_box("value"), ir_to_data(d->value_expr));
           break;
         }
         case analyze::expression_kind::cpp_conversion: {

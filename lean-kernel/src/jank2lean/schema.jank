@@ -3,11 +3,13 @@
   model. The types themselves are general jank/C++ types (the same keywords
   `defcstruct` and `defcfn` take, see `jankifier.cpp/types`); Lean's names are
   only how the model renders them."
-  (:require [jankifier.cpp :as jc]))
+  (:require [clojure.string :as str]
+            [jankifier.cpp :as jc]))
 
 (def lean-types
   "The Lean model type for each jankifier value type."
-  {:bool "Bool"
+  {:nat "Nat"
+   :bool "Bool"
    :char "Char"
    :i8 "Int8"
    :i16 "Int16"
@@ -23,11 +25,14 @@
    :f64 "Float"})
 
 (defn lean-type-name
-  "The Lean model type for the jankifier type `t`, or nil if `t` has no value
-  model (for example `:void` or a named C++ type)."
+  "The Lean model type for the jankifier type `t`. Symbols and strings are
+  named C++ types, which the model needs as Lean structure names."
   [t]
-  (when (keyword? t)
-    (get lean-types t)))
+  (cond
+    (keyword? t) (get lean-types t)
+    (symbol? t) (name t)
+    (string? t) t
+    :else nil))
 
 (defn known-type?
   "Whether `t` is a jankifier type keyword."
@@ -36,6 +41,26 @@
 
 (defonce schemas
   (atom {}))
+
+(defonce structs
+  (atom {}))
+
+(declare validate-type!)
+
+(defn normalize-method [m]
+  (let [n (first m)
+        ret (second m)
+        args (nth m 2)
+        body (rest (rest (rest m)))]
+    {:name n :ret ret :args args :body body}))
+
+(defn register-struct!
+  "Register a C++ struct as a Lean structure with fields and optional methods."
+  [name fields methods]
+  (doseq [[_ t] fields] (validate-type! t (str name)))
+  (swap! structs assoc (str name)
+         {:fields fields :methods (mapv normalize-method methods)})
+  name)
 
 (defn schema-key
   "The fully qualified key for `name`, resolved in namespace `ns`."
@@ -76,14 +101,27 @@
     params))
 
 (defn register!
-  "Attach the schema `{:params [[arg type] ...] :ret type}` to the var named
-  by `name`, in namespace `ns`. The function is defined separately; this is
-  the detached type form. The function itself stays unannotated."
+  "Attach a single arity schema to the var `name` in namespace `ns`."
   [name ns params ret]
   (let [key (schema-key name ns)
-        params (validate-params! params key)]
-    (validate-type! ret key)
-    (swap! schemas assoc key {:params params :ret ret})
+        params (validate-params! params key)
+        arity (count params)]
+    (when ret (validate-type! ret key))
+    (swap! schemas assoc key {:arities {arity {:params params :ret ret}}})
+    key))
+
+(defn register-arities!
+  "Attach per-arity schemas to the var `name` in namespace `ns`. Each spec is
+  `[params ret]`."
+  [name ns specs]
+  (let [key (schema-key name ns)
+        entries (map (fn [spec]
+                       (let [params (validate-params! (first spec) key)
+                             ret (second spec)]
+                         (when ret (validate-type! ret key))
+                         [(count params) {:params params :ret ret}]))
+                     specs)]
+    (swap! schemas assoc key {:arities (into {} entries)})
     key))
 
 (defn schema-for
@@ -92,23 +130,25 @@
   (get (deref schemas) key))
 
 (defn param-hint
-  "The type keyword registered for parameter `p` of `key`, or nil."
-  [key p]
-  (let [s (schema-for key)]
-    (when s
-      (some (fn [[n t]] (when (= (name n) (name p)) t)) (:params s)))))
+  "The type keyword registered for parameter `p` at `arity`, or nil."
+  [key p arity]
+  (let [s (schema-for key)
+        a (get (:arities s) arity)]
+    (when a
+      (some (fn [[n t]] (when (= (name n) (name p)) t)) (:params a)))))
 
 (defn ret-hint
-  "The return type keyword registered for `key`, or nil."
-  [key]
-  (when-let [s (schema-for key)] (:ret s)))
+  "The return type keyword registered for `key` at `arity`, or nil."
+  [key arity]
+  (when-let [a (get (:arities (schema-for key)) arity)]
+    (:ret a)))
 
 (defn lean-param-hint
-  "The Lean model type registered for parameter `p` of `key`, or nil."
-  [key p]
-  (lean-type-name (param-hint key p)))
+  "The Lean model type registered for parameter `p` of `key` at `arity`."
+  [key p arity]
+  (lean-type-name (param-hint key p arity)))
 
 (defn lean-ret-hint
-  "The Lean model type registered for `key`, or nil."
-  [key]
-  (lean-type-name (ret-hint key)))
+  "The Lean model type registered for `key` at `arity`."
+  [key arity]
+  (lean-type-name (ret-hint key arity)))
