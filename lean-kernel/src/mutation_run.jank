@@ -1,0 +1,95 @@
+(ns mutation-run
+  (:require [jank2lean :refer [forall implies eq defschema]]
+            [jank2lean.runtime :as rt]))
+
+;; Mutation checks. The theorem and the proof are ordinary jank data, so one
+;; function builds both and the same harness runs them against a correct
+;; definition and a mutant. The correct one must be :ok; the mutant :error.
+
+(def m-base 1000)
+(def m-radix (+ (* m-base m-base) 1))
+
+(defn m-append-ok
+  [log key value]
+  (+ (* log m-radix) (+ (* key m-base) value 1)))
+
+(defn m-append-buggy
+  [log key value]
+  (+ (* log m-radix) (+ (* key m-base) value)))
+
+(defn m-lookup
+  [log key default]
+  (if (zero? log)
+    default
+    (let [record (mod log m-radix)
+          r (- record 1)
+          k (quot r m-base)
+          v (mod r m-base)]
+      (if (= k key)
+        v
+        (m-lookup (quot log m-radix) key default)))))
+
+(defn m-lookup-buggy
+  [log key default]
+  default)
+
+(defn append-theorem [append-fn lookup-fn]
+  (list 'forall
+        '[log Nat key Nat value Nat default Nat]
+        (list 'implies
+              (list '< 'key 1000)
+              (list 'implies
+                    (list '< 'value 1000)
+                    (list 'eq
+                          (list lookup-fn (list append-fn 'log 'key 'value) 'key 'default)
+                          'value)))))
+
+(defn append-proof [append-fn lookup-fn]
+  (list :tactics
+        (list :intro 'log 'key 'value 'default 'hk 'hv)
+        (list :have 'hbase (list '< 0 1000)
+              (list :tactics (list :simp)))
+        (list :have 'hsmall
+              (list '< (list '+ (list '* 1000 'key) 'value 1) 1000001)
+              (list :tactics (list :omega)))
+        (list :rw append-fn)
+        (list :rw (list 'Nat.mul_comm 'key 'm-base))
+        (list :rw lookup-fn)
+        (list :simp 'm-base 'm-radix 'hsmall 'hv 'hbase)))
+
+(defn run-mutation [label theorem proof]
+  (let [r (rt/prove-runtime! theorem proof "mutation-run")]
+    (println label (select-keys r [:status :diagnostics]))
+    (:status r)))
+
+(run-mutation "runtime-mutation-append-ok:"
+              (append-theorem 'm-append-ok 'm-lookup)
+              (append-proof 'm-append-ok 'm-lookup))
+
+(run-mutation "runtime-mutation-append-buggy:"
+              (append-theorem 'm-append-buggy 'm-lookup)
+              (append-proof 'm-append-buggy 'm-lookup))
+
+(run-mutation "runtime-mutation-lookup-buggy:"
+              (append-theorem 'm-append-ok 'm-lookup-buggy)
+              (append-proof 'm-append-ok 'm-lookup-buggy))
+
+(defn add32-ok [x] (+ x 1))
+(defschema add32-ok [x :u32] :u32)
+(defn add32-buggy [x] (+ x 2))
+(defschema add32-buggy [x :u32] :u32)
+
+(defn int32-theorem [f]
+  (list 'forall '[x UInt32]
+        (list 'eq (list f 'x) (list '+ 'x 1))))
+
+(defn int32-proof []
+  (list :tactics (list :intro 'x) (list :rfl)))
+
+(run-mutation "runtime-mutation-int32-ok:"
+              (int32-theorem 'add32-ok)
+              (int32-proof))
+
+(run-mutation "runtime-mutation-int32-buggy:"
+              (int32-theorem 'add32-buggy)
+              (int32-proof))

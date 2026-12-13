@@ -1,0 +1,64 @@
+(ns lean-kernel.real.fsdb.store
+  "Filesystem effect boundary for the fsdb log.
+
+  Each line is `<log>,<checksum>`; appending a line is the write-ahead
+  record. `recover` takes the last line whose checksum matches, so a torn or
+  partial tail line is ignored. Writes go through `spit`, which closes the
+  file (process-level persistence). `fsync` and power-loss behavior are the
+  next layer, modelled with determinismo's Lean SDK."
+  (:require [clojure.string :as str]
+            [lean-kernel.real.fsdb.log :as log]))
+
+(def checksum-mod
+  "Modulus for the line checksum."
+  1000003)
+
+(defn encode-line
+  "The on-disk line for a log value."
+  [n]
+  (str n "," (mod n checksum-mod) "\n"))
+
+(defn decode-line
+  "The log value in `line`, or nil when the line is malformed or torn."
+  [line]
+  (let [parts (str/split line #",")
+        n (if (= 2 (count parts))
+            (try (read-string (first parts)) (catch :default _ nil))
+            nil)
+        c (if (= 2 (count parts)) (parse-long (second parts)) nil)]
+    (if (and (integer? n) c (= c (mod n checksum-mod))) n nil)))
+
+(defn reset!
+  "Create or truncate the store file."
+  [path]
+  (spit path "")
+  nil)
+
+(defn recover
+  "The last complete log value in `path`, or 0 for an empty store."
+  [path]
+  (let [text (try (slurp path) (catch :default _ ""))
+        lines (filter (fn [line] (not (str/blank? line)))
+                      (str/split-lines text))
+        decoded (filter (fn [n] (not (nil? n))) (map decode-line lines))]
+    (if (empty? decoded) 0 (last decoded))))
+
+(defn append!
+  "Append one record and return the new log value."
+  [path key value]
+  (let [next (log/log-append (recover path) key value)]
+    (spit path (encode-line next) :append true)
+    next))
+
+(defn lookup!
+  "Look up `key` in the recovered log."
+  [path key default]
+  (log/log-lookup (recover path) key default))
+
+(defn compact!
+  "Rewrite the file with a single record for `key`, preserving its latest
+  value. This is single-key compaction; a full compactor needs the key set."
+  [path key default]
+  (let [next (log/log-append 0 key (lookup! path key default))]
+    (spit path (encode-line next))
+    next))

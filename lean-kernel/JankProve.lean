@@ -1,4 +1,5 @@
 import Lean
+import JankHost
 open Lean Elab Command
 
 @[extern "l_jankEvalFile"]
@@ -9,14 +10,6 @@ opaque jankSetEnv (env : @& Lean.Kernel.Environment) : IO Unit
 
 @[extern "l_jankSetHostEnv"]
 opaque jankSetHostEnv (env : @& Environment) : IO Unit
-
-unsafe def jankElabHost (code : String) : IO String := do
-  Lean.enableInitializersExecution
-  let opts : Options := Elab.async.set {} false
-  let env? ← Elab.runFrontend code opts "<jank-generated>" `JankGenerated
-  match env? with
-  | some _ => pure "ok"
-  | none => pure "error"
 
 elab "#jank_set_host_env" : command => do
   liftIO <| jankSetHostEnv (← getEnv)
@@ -35,5 +28,16 @@ def main : IO Unit := do
   let _ ← jankEvalFile "src/collision_run.jank"
   let _ ← jankEvalFile "src/macro_run.jank"
   let _ ← jankEvalFile "src/unsupported_run.jank"
+  let _ ← jankEvalFile "src/analyzer_run.jank"
+  let _ ← jankEvalFile "src/int32_run.jank"
+  let _ ← jankEvalFile "src/effect_run.jank"
+  let _ ← jankEvalFile "src/lean_kernel/real/fsdb/log.jank"
+  let _ ← jankEvalFile "src/lean_kernel/real/fsdb/store.jank"
+  let _ ← jankEvalFile "src/fsdb_run.jank"
+  let _ ← jankEvalFile "src/fsdb_store_run.jank"
+  let _ ← jankEvalFile "src/multi_run.jank"
+  let _ ← jankEvalFile "src/mutation_run.jank"
+  let _ ← jankEvalFile "src/elle_run.jank"
+  let _ ← jankEvalFile "src/ir_control_run.jank"
   let result ← jankEvalFile "src/runtime_run.jank"
   IO.println s!"jank result: {result}"

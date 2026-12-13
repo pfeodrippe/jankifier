@@ -6,6 +6,29 @@
 #include <jank/runtime/obj/symbol.hpp>
 #include <jank/runtime/rtti.hpp>
 #include <jank/runtime/context.hpp>
+#include <jank/analyze/expression.hpp>
+#include <jank/analyze/expr/call.hpp>
+#include <jank/analyze/expr/case.hpp>
+#include <jank/analyze/expr/cpp_builtin_operator_call.hpp>
+#include <jank/analyze/expr/cpp_conversion.hpp>
+#include <jank/analyze/expr/cpp_constructor_call.hpp>
+#include <jank/analyze/expr/cpp_call.hpp>
+#include <jank/analyze/expr/cpp_literal.hpp>
+#include <jank/analyze/expr/cpp_value.hpp>
+#include <jank/analyze/expr/def.hpp>
+#include <jank/analyze/expr/do.hpp>
+#include <jank/analyze/expr/function.hpp>
+#include <jank/analyze/expr/if.hpp>
+#include <jank/analyze/expr/let.hpp>
+#include <jank/analyze/expr/local_reference.hpp>
+#include <jank/analyze/expr/primitive_literal.hpp>
+#include <jank/analyze/expr/recur.hpp>
+#include <jank/analyze/expr/var_deref.hpp>
+#include <jank/analyze/expr/var_ref.hpp>
+#include <jank/runtime/core/seq.hpp>
+#include <jank/runtime/core/meta.hpp>
+#include <jank/read/source.hpp>
+#include <jank/runtime/obj/persistent_vector.hpp>
 #include <jank/runtime/obj/persistent_array_map.hpp>
 
 #include <lean/lean.h>
@@ -81,7 +104,17 @@ namespace {
    * done later by the model builder, in the definition's own namespace. This
    * keeps capture independent of the current macro environment and makes REPL
    * redefinitions overwrite the previous source. */
-  void capture_form(jank::runtime::object_ref const form, std::string &tracked_ns) {
+  std::string source_text(jank::runtime::object_ref const form, std::string const &code) {
+    auto const source{ jank::runtime::object_source(form) };
+    if(source.start.offset < source.end.offset && source.end.offset <= code.size()) {
+      return code.substr(source.start.offset, source.end.offset - source.start.offset);
+    }
+    auto const printed{ form.to_code_string() };
+    return { printed.data(), printed.size() };
+  }
+
+  void capture_form(jank::runtime::object_ref const form, std::string const &code,
+                    std::string &tracked_ns, std::vector<std::string> *keys = nullptr) {
     if(form.is_nil() || !form.has_behavior(jank::runtime::object_behavior::sequence_like)) {
       return;
     }
@@ -112,8 +145,10 @@ namespace {
     }
     auto const ns{ name->ns.empty() ? tracked_ns : std::string(name->ns.data(), name->ns.size()) };
     auto const key{ ns + "/" + std::string(name->name.data(), name->name.size()) };
-    auto const source{ form.to_code_string() };
-    g_defs[key] = std::string(source.data(), source.size());
+    g_defs[key] = source_text(form, code);
+    if(keys) {
+      keys->push_back(key);
+    }
   }
 
   std::string to_std(jank::runtime::object_ref const o) {
@@ -245,7 +280,8 @@ namespace lean_kernel {
     return current_ns();
   }
 
-  void capture_code(std::string const &code, std::string const &initial_ns, uint64_t max_forms) {
+  void capture_code(std::string const &code, std::string const &initial_ns, uint64_t max_forms,
+                    std::vector<std::string> *keys) {
     std::string tracked_ns{ initial_ns };
     for(uint64_t n{ 1 }; max_forms == 0 || n <= max_forms; ++n) {
       auto const form{ jank::runtime::__rt_ctx->read_string(
@@ -253,7 +289,7 @@ namespace lean_kernel {
       if(form == eof_sentinel()) {
         break;
       }
-      capture_form(form, tracked_ns);
+      capture_form(form, code, tracked_ns, keys);
     }
   }
 
@@ -271,8 +307,223 @@ namespace lean_kernel {
   jank::runtime::object_ref capture_code_obj(jank::runtime::object_ref code,
                                              jank::runtime::object_ref ns) {
     try {
-      capture_code(to_std(code), to_std(ns), 0);
-      return jstr("ok");
+      std::vector<std::string> keys;
+      capture_code(to_std(code), to_std(ns), 0, &keys);
+      jank::runtime::object_ref list{};
+      for(auto it{ keys.rbegin() }; it != keys.rend(); ++it) {
+        list = jank::runtime::make_box<jank::runtime::obj::cons>(jstr(*it), list);
+      }
+      return list;
+    } catch(std::exception const &e) {
+      return jstr(std::string("error: ") + e.what());
+    }
+  }
+
+  namespace {
+    jank::runtime::object_ref ir_to_data(jank::analyze::expression_ref e);
+
+    jank::runtime::object_ref ir_vec(
+      jank::native_vector<jank::analyze::expression_ref> const &exprs) {
+      auto vec{ jank::runtime::make_box<jank::runtime::obj::persistent_vector>() };
+      for(auto const &e : exprs) {
+        vec = vec->conj(ir_to_data(e));
+      }
+      return vec;
+    }
+
+    jank::runtime::object_ref ir_to_data(jank::analyze::expression_ref e) {
+      using namespace jank;
+      using namespace jank::runtime;
+      jank::runtime::object_ref data{ obj::persistent_array_map::create_unique(
+        make_box("kind"), make_box(analyze::expression_kind_str(e->kind))) };
+      if(!e->form.is_nil()) {
+        data = assoc(data, make_box("form"), e->form);
+      }
+      switch(e->kind) {
+        case analyze::expression_kind::def: {
+          auto const d{ static_box_cast<analyze::expr::def>(e) };
+          data = assoc(data, make_box("name"), d->name);
+          if(d->value.is_some()) {
+            data = assoc(data, make_box("value"), ir_to_data(d->value.unwrap()));
+          }
+          break;
+        }
+        case analyze::expression_kind::function: {
+          auto const f{ static_box_cast<analyze::expr::function>(e) };
+          auto arities{ make_box<obj::persistent_vector>() };
+          for(auto const &arity : f->arities) {
+            auto params{ make_box<obj::persistent_vector>() };
+            for(auto const &p : arity.params) {
+              params = params->conj(p.name);
+            }
+            auto am{ obj::persistent_array_map::create_unique(
+              make_box("params"), params,
+              make_box("body"), ir_to_data(arity.body)) };
+            arities = arities->conj(am);
+          }
+          data = assoc(data, make_box("name"), make_box(f->name));
+          data = assoc(data, make_box("unique_name"), make_box(f->unique_name));
+          data = assoc(data, make_box("arities"), arities);
+          break;
+        }
+        case analyze::expression_kind::do_: {
+          auto const d{ static_box_cast<analyze::expr::do_>(e) };
+          data = assoc(data, make_box("body"), ir_vec(d->values));
+          break;
+        }
+        case analyze::expression_kind::if_: {
+          auto const i{ static_box_cast<analyze::expr::if_>(e) };
+          data = assoc(data, make_box("condition"), ir_to_data(i->condition));
+          data = assoc(data, make_box("then"), ir_to_data(i->then));
+          if(i->else_.is_some()) {
+            data = assoc(data, make_box("else"), ir_to_data(i->else_.unwrap()));
+          }
+          break;
+        }
+        case analyze::expression_kind::case_: {
+          auto const c{ static_box_cast<analyze::expr::case_>(e) };
+          data = assoc(data, make_box("value"), ir_to_data(c->value_expr));
+          data = assoc(data, make_box("default"), ir_to_data(c->default_expr));
+          auto pairs{ make_box<obj::persistent_vector>() };
+          for(usize i{}; i < c->keys.size(); ++i) {
+            auto pair{ make_box<obj::persistent_vector>() };
+            pair = pair->conj(make_box(c->keys[i]));
+            pair = pair->conj(ir_to_data(c->exprs[i]));
+            pairs = pairs->conj(pair);
+          }
+          data = assoc(data, make_box("pairs"), pairs);
+          data = assoc(data, make_box("shift"), make_box(c->shift));
+          data = assoc(data, make_box("mask"), make_box(c->mask));
+          break;
+        }
+        case analyze::expression_kind::let: {
+          auto const l{ static_box_cast<analyze::expr::let>(e) };
+          auto pairs{ make_box<obj::persistent_vector>() };
+          for(auto const &p : l->pairs) {
+            auto pair{ make_box<obj::persistent_vector>() };
+            pair = pair->conj(p.first->name);
+            pair = pair->conj(ir_to_data(p.second));
+            pairs = pairs->conj(pair);
+          }
+          data = assoc(data, make_box("pairs"), pairs);
+          data = assoc(data, make_box("body"), ir_to_data(l->body));
+          data = assoc(data, make_box("loop_kind"),
+                       make_box(l->loop_kind == analyze::expr::let::loop_kind::normal
+                                  ? "normal"
+                                  : (l->loop_kind == analyze::expr::let::loop_kind::loop_with_recur
+                                       ? "loop_with_recur"
+                                       : "loop_without_recur")));
+          break;
+        }
+        case analyze::expression_kind::call: {
+          auto const c{ static_box_cast<analyze::expr::call>(e) };
+          data = assoc(data, make_box("source"), ir_to_data(c->source_expr));
+          auto args{ make_box<obj::persistent_vector>() };
+          for(auto const &a : c->arg_exprs) {
+            args = args->conj(ir_to_data(a));
+          }
+          data = assoc(data, make_box("args"), args);
+          break;
+        }
+        case analyze::expression_kind::cpp_call: {
+          auto const c{ static_box_cast<analyze::expr::cpp_call>(e) };
+          data = assoc(data, make_box("source"), ir_to_data(c->source_expr));
+          auto args{ make_box<obj::persistent_vector>() };
+          for(auto const &a : c->arg_exprs) {
+            args = args->conj(ir_to_data(a));
+          }
+          data = assoc(data, make_box("args"), args);
+          if(!c->function_code.empty()) {
+            data = assoc(data, make_box("function_code"), make_box(c->function_code));
+          }
+          break;
+        }
+        case analyze::expression_kind::cpp_conversion: {
+          auto const c{ static_box_cast<analyze::expr::cpp_conversion>(e) };
+          data = assoc(data, make_box("value"), ir_to_data(c->value_expr));
+          data = assoc(data, make_box("policy"),
+                       make_box(analyze::conversion_policy_str(c->policy)));
+          break;
+        }
+        case analyze::expression_kind::cpp_constructor_call: {
+          auto const c{ static_box_cast<analyze::expr::cpp_constructor_call>(e) };
+          auto args{ make_box<obj::persistent_vector>() };
+          for(auto const &a : c->arg_exprs) {
+            args = args->conj(ir_to_data(a));
+          }
+          data = assoc(data, make_box("args"), args);
+          data = assoc(data, make_box("is_aggregate"), make_box(c->is_aggregate));
+          break;
+        }
+        case analyze::expression_kind::cpp_builtin_operator_call: {
+          auto const c{ static_box_cast<analyze::expr::cpp_builtin_operator_call>(e) };
+          auto args{ make_box<obj::persistent_vector>() };
+          for(auto const &a : c->arg_exprs) {
+            args = args->conj(ir_to_data(a));
+          }
+          data = assoc(data, make_box("op"), make_box(static_cast<int64_t>(c->op)));
+          data = assoc(data, make_box("args"), args);
+          break;
+        }
+        case analyze::expression_kind::cpp_value: {
+          auto const v{ static_box_cast<analyze::expr::cpp_value>(e) };
+          data = assoc(data, make_box("value_kind"),
+                       make_box(analyze::expr::cpp_value::value_kind_str(v->val_kind)));
+          if(!v->form.is_nil()) {
+            data = assoc(data, make_box("value_form"), v->form);
+          }
+          break;
+        }
+        case analyze::expression_kind::cpp_literal: {
+          auto const l{ static_box_cast<analyze::expr::cpp_literal>(e) };
+          data = assoc(data, make_box("data"), l->data);
+          break;
+        }
+        case analyze::expression_kind::primitive_literal: {
+          auto const l{ static_box_cast<analyze::expr::primitive_literal>(e) };
+          data = assoc(data, make_box("data"), l->data);
+          break;
+        }
+        case analyze::expression_kind::local_reference: {
+          auto const r{ static_box_cast<analyze::expr::local_reference>(e) };
+          data = assoc(data, make_box("name"), r->name);
+          break;
+        }
+        case analyze::expression_kind::var_deref: {
+          auto const r{ static_box_cast<analyze::expr::var_deref>(e) };
+          data = assoc(data, make_box("qualified_name"), r->qualified_name);
+          break;
+        }
+        case analyze::expression_kind::var_ref: {
+          auto const r{ static_box_cast<analyze::expr::var_ref>(e) };
+          data = assoc(data, make_box("qualified_name"), r->qualified_name);
+          break;
+        }
+        case analyze::expression_kind::recur: {
+          auto const r{ static_box_cast<analyze::expr::recur>(e) };
+          auto args{ make_box<obj::persistent_vector>() };
+          for(auto const &a : r->arg_exprs) {
+            args = args->conj(ir_to_data(a));
+          }
+          data = assoc(data, make_box("args"), args);
+          break;
+        }
+        default:
+          break;
+      }
+      return data;
+    }
+  }
+
+  jank::runtime::object_ref analyze_code(jank::runtime::object_ref code) {
+    try {
+      auto const exprs{ jank::runtime::__rt_ctx->analyze_string(to_std(code), false) };
+      jank::runtime::object_ref list{};
+      for(auto it{ exprs.rbegin() }; it != exprs.rend(); ++it) {
+        list = jank::runtime::make_box<jank::runtime::obj::cons>(
+          ir_to_data(*it), list);
+      }
+      return list;
     } catch(std::exception const &e) {
       return jstr(std::string("error: ") + e.what());
     }

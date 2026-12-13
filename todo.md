@@ -1,8 +1,10 @@
 ## Lean
 
 - [x] are we able to generate not only .cljn files, but in-process cljn real programs ?
-- [ ] test myself
+- [x] test myself
 - [ ] continue to more complex real jank programs
+  - [ ] small DB
+  - [ ] use determinismo lean sdk
 - [ ] improve errors
 - [ ] ability to see generated theorem/model
 - [ ] watch mode

@@ -1,4 +1,5 @@
 import Lean
+import JankHost
 open Lean Elab Command
 
 @[extern "l_jankEval"]
@@ -12,14 +13,6 @@ opaque jankSetEnv (env : @& Lean.Kernel.Environment) : IO Unit
 
 @[extern "l_jankSetHostEnv"]
 opaque jankSetHostEnv (env : @& Environment) : IO Unit
-
-unsafe def jankElabHost (code : String) : IO String := do
-  Lean.enableInitializersExecution
-  let opts : Options := Elab.async.set {} false
-  let env? ← Elab.runFrontend code opts "<jank-generated>" `JankGenerated
-  match env? with
-  | some _ => pure "ok"
-  | none => pure "error"
 
 elab "#jank_set_host_env" : command => do
   liftIO <| jankSetHostEnv (← getEnv)
@@ -46,11 +39,15 @@ unsafe def main : IO Unit := do
   let _ ← jankEvalFile "src/lean_kernel/simple.jank"
   let _ ← jankEvalFile "src/lean_kernel/medium.jank"
   let _ ← jankEvalFile "src/lean_kernel/complex.jank"
+  let _ ← jankEvalFile "src/lean_kernel/real/fsdb/log.jank"
+  let _ ← jankEvalFile "src/lean_kernel/real/fsdb/store.jank"
   let _ ← jankEvalFile "src/lean_kernel/examples.jank"
+  let _ ← jankEval "(ns user (:require [jank2lean :as jl] [lean-kernel.simple :as simple] [lean-kernel.medium :as medium] [lean-kernel.complex :as complex] [lean-kernel.real.fsdb.log :as fsdb] [lean-kernel.real.fsdb.store :as fsdb-store]))"
   let _ ← jankEval "(require 'jank2lean.nrepl)"
   let _ ← jankEval "(jank2lean.nrepl/start!)"
-  let port ← readPort
-  IO.println s!"nREPL server on port {port}; connect from CIDER to 127.0.0.1:{port}"
+  let _ ← readPort
+  IO.FS.writeFile ".nrepl-port" "7888\n"
+  IO.println "nREPL server on port 7888; connect from CIDER to 127.0.0.1:7888"
   let rec loop : IO Unit := do
     IO.sleep 1000
     loop

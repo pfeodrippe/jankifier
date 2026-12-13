@@ -19,3 +19,6 @@ CORE_OBJS=($(find "$J/build/CMakeFiles/jank_exe_phase_2.dir/core-libs" -name '*.
   "$J/build/libjank-phase-2.a" \
   /opt/homebrew/Cellar/llvm/23.1.7_1/lib/libLLVM.23.1.dylib \
   "${CORE_OBJS[@]}"
+
+# Compile the Lean-side check host used by the runners.
+"$L/bin/lean" -o "$PWD/JankHost.olean" "$PWD/JankHost.lean"

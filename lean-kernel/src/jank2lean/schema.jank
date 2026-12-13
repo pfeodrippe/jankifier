@@ -1,0 +1,114 @@
+(ns jank2lean.schema
+  "Jankifier's type vocabulary, mapped to the Lean types used by jank2lean's
+  model. The types themselves are general jank/C++ types (the same keywords
+  `defcstruct` and `defcfn` take, see `jankifier.cpp/types`); Lean's names are
+  only how the model renders them."
+  (:require [jankifier.cpp :as jc]))
+
+(def lean-types
+  "The Lean model type for each jankifier value type."
+  {:bool "Bool"
+   :char "Char"
+   :i8 "Int8"
+   :i16 "Int16"
+   :i32 "Int32"
+   :i64 "Int64"
+   :u8 "UInt8"
+   :u16 "UInt16"
+   :u32 "UInt32"
+   :u64 "UInt64"
+   :isize "ISize"
+   :usize "USize"
+   :f32 "Float32"
+   :f64 "Float"})
+
+(defn lean-type-name
+  "The Lean model type for the jankifier type `t`, or nil if `t` has no value
+  model (for example `:void` or a named C++ type)."
+  [t]
+  (when (keyword? t)
+    (get lean-types t)))
+
+(defn known-type?
+  "Whether `t` is a jankifier type keyword."
+  [t]
+  (contains? jc/types t))
+
+(defonce schemas
+  (atom {}))
+
+(defn schema-key
+  "The fully qualified key for `name`, resolved in namespace `ns`."
+  [name ns]
+  (if (namespace name)
+    (str name)
+    (str ns "/" name)))
+
+(defn validate-type!
+  "Check that `t` has a jankifier value model."
+  [t where]
+  (when-not (lean-type-name t)
+    (throw (ex-info (str "Type " (pr-str t) " has no value model in " where
+                         "; use one of " (sort (keys lean-types)))
+                    {:type t :where where})))
+  t)
+
+(defn normalize-params
+  "Accept `[[arg type] ...]` or the flat `[arg type arg type ...]`."
+  [params where]
+  (cond
+    (and (vector? params) (every? vector? params)) params
+    (and (vector? params) (even? (count params)))
+    (mapv (fn [[n t]] [n t]) (partition 2 params))
+    :else
+    (throw (ex-info (str "Schema params are [arg type ...] or [[arg type] ...] in " where)
+                    {:params params :where where}))))
+
+(defn validate-params!
+  [params where]
+  (let [params (normalize-params params where)]
+    (when-not (every? (fn [p]
+                        (and (vector? p) (= 2 (count p)) (symbol? (first p))))
+                      params)
+      (throw (ex-info (str "Schema params are [arg type ...] in " where)
+                      {:params params :where where})))
+    (doseq [[_ t] params] (validate-type! t where))
+    params))
+
+(defn register!
+  "Attach the schema `{:params [[arg type] ...] :ret type}` to the var named
+  by `name`, in namespace `ns`. The function is defined separately; this is
+  the detached type form. The function itself stays unannotated."
+  [name ns params ret]
+  (let [key (schema-key name ns)
+        params (validate-params! params key)]
+    (validate-type! ret key)
+    (swap! schemas assoc key {:params params :ret ret})
+    key))
+
+(defn schema-for
+  "The schema registered for the var `key`, or nil."
+  [key]
+  (get (deref schemas) key))
+
+(defn param-hint
+  "The type keyword registered for parameter `p` of `key`, or nil."
+  [key p]
+  (let [s (schema-for key)]
+    (when s
+      (some (fn [[n t]] (when (= (name n) (name p)) t)) (:params s)))))
+
+(defn ret-hint
+  "The return type keyword registered for `key`, or nil."
+  [key]
+  (when-let [s (schema-for key)] (:ret s)))
+
+(defn lean-param-hint
+  "The Lean model type registered for parameter `p` of `key`, or nil."
+  [key p]
+  (lean-type-name (param-hint key p)))
+
+(defn lean-ret-hint
+  "The Lean model type registered for `key`, or nil."
+  [key]
+  (lean-type-name (ret-hint key)))

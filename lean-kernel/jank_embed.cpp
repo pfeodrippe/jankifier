@@ -45,7 +45,7 @@ namespace {
     jank_add_include_path("/Users/pfeodrippe/dev/jank/compiler+runtime/third-party/isocline/include");
     jank_override_resource_dir("/Users/pfeodrippe/dev/jank/compiler+runtime/build");
     jank::util::cli::opts.module_path =
-      "/Users/pfeodrippe/dev/jankifier/lean-kernel/src";
+      "/Users/pfeodrippe/dev/jankifier/lean-kernel/src:/Users/pfeodrippe/dev/jankifier/src";
     jank::util::cli::opts.repl_port = 7888;
     if(jank_init_dynamic_embedded(1, nullptr, 0) != 0) {
       throw std::runtime_error("jank init failed");

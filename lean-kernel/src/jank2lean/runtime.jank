@@ -1,6 +1,7 @@
 (ns jank2lean.runtime
   (:require [clojure.string :as str]
-            [clojure.walk :as walk]))
+            [clojure.walk :as walk]
+            [jank2lean.schema :as schema]))
 
 ;; Internal model builder and proof translator. The documented public API is in
 ;; jank2lean.jank (prove!, proof macros, logic vars). The Lean C++ bridge is
@@ -10,6 +11,7 @@
 (defonce unsupported-reason (atom nil))
 (defonce backend-available? (atom false))
 (defonce lookup-def-fn (atom (fn [_] "")))
+(defonce analyze-code-fn (atom nil))
 (defonce elab-fn
   (atom (fn [_] "error: theorem proving requires the Lean-hosted REPL (JankRepl.lean)")))
 
@@ -210,7 +212,13 @@
 ;; ---------------------------------------------------------------------------
 
 (defn lean-ident [s]
-  (str/replace s "-" "_"))
+  (-> s
+      (str/replace "-" "_")
+      (str/replace "$" "_")
+      (str/replace "." "_")
+      (str/replace "/" "_")
+      (str/replace "?" "_q")
+      (str/replace "!" "_bang")))
 
 (defn lean-name [key]
   (lean-ident (name (symbol key))))
@@ -266,6 +274,7 @@
 ;; ---------------------------------------------------------------------------
 
 (declare expr->lean)
+(declare param-type)
 
 (defn unsupported! [what]
   (when (nil? (deref unsupported-reason))
@@ -352,12 +361,12 @@
     (if (= 1 (count clauses))
       (let [params (first (first clauses))
             body (rest (first clauses))
-            env2 (assoc env :bound (into (:bound env) (filter symbol? params)))
+            env2 (assoc env
+                    :bound (into (:bound env) (filter symbol? params))
+                    :local-types (into {} (map (fn [p] [(name p) (param-type p nil)]) params)))
             ps (reduce (fn [acc p]
                          (str acc "(" (lean-ident (name p)) " : "
-                              (let [t (:tag (meta p))]
-                                (if (symbol? t) (name t) "Nat"))
-                              ") "))
+                              (param-type p nil) ") "))
                        "" params)]
         (str "(fun " ps "=> " (do-body body env2) ")"))
       (unsupported! "multi-arity fn"))))
@@ -421,10 +430,15 @@
           (= opn ">") (comparison->lean ">" args env)
           (= opn ">=") (comparison->lean "≥" args env)
           (= opn "+") (fold-op "0" "+" args env)
+          (= opn "+'") (fold-op "0" "+" args env)
           (= opn "*") (fold-op "1" "*" args env)
+          (= opn "*'") (fold-op "1" "*" args env)
           (= opn "-") (if (= 1 (count args))
                         (str "(0 - " (expr->lean (first args) env) ")")
                         (fold-op "0" "-" args env))
+          (= opn "-'") (if (= 1 (count args))
+                         (str "(0 - " (expr->lean (first args) env) ")")
+                         (fold-op "0" "-" args env))
           (= opn "/") (fold-op "1" "/" args env)
           (= opn "mod") (fold-op "0" "%" args env)
           (= opn "quot") (comparison->lean "/" args env)
@@ -436,9 +450,19 @@
             (unsupported! (str "form " opn))
 
           :else
-            (str "(" (expr->lean op env) " "
-                 (reduce (fn [acc x] (str acc (expr->lean x env) " ")) "" args)
-                 ")")))
+            (let [nm (if (symbol? op)
+                       (let [key (resolved-key op (:ns env))
+                             arities (get (:fn-arities env) key)]
+                         (if arities
+                           (or (get arities (count args))
+                               (do (unsupported! (str "no arity " (count args)
+                                                      " for " key))
+                                   (expr->lean op env)))
+                           (expr->lean op env)))
+                       (expr->lean op env))]
+              (str "(" nm " "
+                   (reduce (fn [acc x] (str acc (expr->lean x env) " ")) "" args)
+                   ")"))))
 
     (vector? e) (unsupported! "vector literal")
     :else (unsupported! (str "form " (pr-str e)))))
@@ -452,8 +476,9 @@
     (false? e) "Prop"
     (symbol? e)
       (let [key (resolved-key e (:ns env))]
-        (get (:types env) key
-             (if (or (= (name e) "True") (= (name e) "False")) "Prop" "Nat")))
+        (or (get (:local-types env) (name e))
+            (get (:types env) key
+                 (if (or (= (name e) "True") (= (name e) "False")) "Prop" "Nat"))))
     (seq? e)
       (let [op (first e)
             args (rest e)
@@ -471,9 +496,9 @@
               (= opn "some?") (= opn "not") (= opn "and") (= opn "or")
               (= opn "=") (= opn "not=") (= opn "<") (= opn "<=")
               (= opn ">") (= opn ">=")) "Prop"
-          (or (= opn "+") (= opn "-") (= opn "*") (= opn "/") (= opn "mod")
-              (= opn "quot") (= opn "inc") (= opn "dec") (= opn "min")
-              (= opn "max")) "Nat"
+          (or (= opn "+") (= opn "+'") (= opn "-") (= opn "-'") (= opn "*")
+              (= opn "*'") (= opn "/") (= opn "mod") (= opn "quot")
+              (= opn "inc") (= opn "dec") (= opn "min") (= opn "max")) "Nat"
           :else (let [key (resolved-key op (:ns env))]
                   (get (:types env) key "Nat"))))
     :else "Nat"))
@@ -491,6 +516,7 @@
       (and (seq? (first as))
            (or (= (name (first (first as))) "dec")
                (= (name (first (first as))) "mod")
+               (= (name (first (first as))) "quot")
                (= (name (first (first as))) "-")))
         (let [call (first as)]
           (cond
@@ -502,6 +528,10 @@
                  (symbol? (last call))
                  (contains-sym? (last call) params))
               (last call)
+            (and (= (name (first call)) "quot")
+                 (symbol? (second call))
+                 (contains-sym? (second call) params))
+              (second call)
             (and (= (name (first call)) "-")
                  (< 2 (count call))
                  (= 1 (nth call 2))
@@ -527,28 +557,29 @@
       (decreasing-param key params (rest call) ctx)
       nil)))
 
-(defn param-type [p]
-  (let [t (:tag (meta p))]
-    (if (symbol? t) (name t) "Nat")))
+(defn param-type [p key]
+  (or (schema/lean-param-hint key (name p))
+      "Nat"))
 
-(defn params->lean [params]
+(defn params->lean [params key]
   (reduce (fn [acc p]
-            (str acc "(" (lean-ident (name p)) " : " (param-type p) ") "))
+            (str acc "(" (lean-ident (name p)) " : " (param-type p key) ") "))
           ""
           params))
 
 (defn fn-def->lean [key fname params body env]
   (let [env2 (assoc env :bound (into (:bound env) (filter symbol? params)))
-        ret (infer-type (last body) (assoc env2 :ret "Nat"))
+        ret (or (schema/lean-ret-hint key)
+                (infer-type (last body) (assoc env2 :ret "Nat")))
         body-env (assoc env2 :ret ret)
         body-s (do-body body body-env)
         term (termination-param key params body (namespace (symbol key)))
         term-s (if term
                  (str "\ntermination_by " (lean-ident (name term))
-                      "\ndecreasing_by\n  first\n  | omega\n  | exact Nat.mod_lt _ (by omega)\n")
+                      "\ndecreasing_by\n  first\n  | omega\n  | exact Nat.mod_lt _ (by omega)\n  | exact Nat.div_lt_self (by omega) (by decide)\n")
                  "")]
     [(str "def " (get (:names env) key (lean-name key)) " "
-          (params->lean params) ": " ret " :=\n  "
+          (params->lean params key) ": " ret " :=\n  "
           body-s term-s)
      ret]))
 
@@ -566,7 +597,8 @@
           (do
             (unsupported! (str "multi-arity definition " key))
             [(str "def " (get (:names env) key (lean-name key)) " : Nat := 0") "Nat"])))
-      (let [ret (infer-type value env)]
+      (let [ret (or (schema/lean-ret-hint key)
+                    (infer-type value env))]
         [(str "def " (get (:names env) key (lean-name key)) " : " ret " :=\n  " (expr->lean value env))
          ret]))))
 
@@ -585,6 +617,670 @@
         (recur (rest entries)
                (conj chunks chunk)
                (assoc types key ret))))))
+
+;; ---------------------------------------------------------------------------
+;; Analyzer IR path
+;; ---------------------------------------------------------------------------
+
+(defn ir-analyze [src ctx]
+  (let [f (deref analyze-code-fn)
+        n (if ctx (find-ns (symbol ctx)) nil)]
+    (if (and f n)
+      (binding [*ns* n] (first (f src)))
+      nil)))
+
+(defn ir-map? [x] (and x (map? x)))
+
+(declare ir-case-branch)
+
+(defn ir-info [ir]
+  (let [deps (atom [])
+        recursive? (atom false)]
+    (letfn [(walk [x]
+              (cond
+                (map? x)
+                  (let [kind (get x "kind")]
+                    (when (or (= kind "var_deref") (= kind "var_ref"))
+                      (let [q (get x "qualified_name")]
+                        (when q (swap! deps conj q))))
+                    (when (or (= kind "named_recursion") (= kind "recursion_reference"))
+                      (reset! recursive? true))
+                    (if (= kind "case_")
+                      (do
+                        (walk (get x "value"))
+                        (walk (get x "default"))
+                        (doseq [pair (get x "pairs")]
+                          (walk (ir-case-branch (get pair 1)))))
+                      (doseq [k (keys x)]
+                        (when (not (or (= k "form") (= k "value_form")))
+                          (walk (get x k))))))
+                (sequential? x) (doseq [v x] (walk v))
+                :else nil))]
+      (walk ir))
+    {:deps (distinct (deref deps)) :recursive? (deref recursive?)}))
+
+(defn ir-function-value
+  "The `function` value of a `def` IR node, or nil."
+  [ir]
+  (when (and (map? ir) (= (get ir "kind") "def"))
+    (let [v (get ir "value")]
+      (when (and (map? v) (= (get v "kind") "function")) v))))
+
+(defn fn-arity-map
+  "For every function in `order`, a map from arity to its Lean name.
+  Single-arity functions keep their original name; multi-arity functions get
+  `name__<arity>` definitions."
+  [order]
+  (let [names (name-map order)]
+    (reduce
+      (fn [acc entry]
+        (let [key (first entry)
+              ir (when (> (count entry) 2) (nth entry 2))
+              v (ir-function-value ir)]
+          (if v
+            (let [arities (get v "arities")
+                  base (get names key (lean-name key))]
+              (if (= 1 (count arities))
+                (assoc acc key {(count (get (first arities) "params")) base})
+                (assoc acc key
+                       (into {}
+                             (map (fn [a]
+                                    (let [n (count (get a "params"))]
+                                      [n (str base "__" n)]))
+                                  arities)))))
+            acc)))
+      {}
+      order)))
+
+(defn fn-deps-map
+  "Function-key dependencies inside the slice."
+  [order]
+  (let [keys (set (map first order))]
+    (reduce
+      (fn [m entry]
+        (let [key (first entry)
+              ir (when (> (count entry) 2) (nth entry 2))]
+          (if (ir-function-value ir)
+            (let [info (ir-info ir)
+                  deps (filter (fn [d] (contains? keys (str d))) (:deps info))]
+              (assoc m key (set (map str deps))))
+            m)))
+      {}
+      order)))
+
+(defn reaches?
+  [deps start target seen]
+  (cond
+    (= start target) true
+    (contains? seen start) false
+    :else (some (fn [d] (reaches? deps d target (conj seen start)))
+                (get deps start #{}))))
+
+(defn multi-arity?
+  "Whether the slice has a function with more than one arity."
+  [order]
+  (some (fn [entry]
+          (let [v (ir-function-value (when (> (count entry) 2) (nth entry 2)))]
+            (and v (> (count (get v "arities")) 1))))
+        order))
+
+(defn mutual-recursion?
+  "Whether any two functions in the slice depend on each other."
+  [order]
+  (let [deps (fn-deps-map order)]
+    (some (fn [k]
+            (some (fn [d]
+                    (and (not= d k)
+                         (contains? deps d)
+                         (reaches? deps d k #{k})))
+                  (get deps k #{})))
+          (keys deps))))
+
+(defn visit-ir! [key src seen order]
+  (if (contains? (deref seen) key)
+    nil
+    (do
+      (swap! seen conj key)
+      (let [ctx (namespace (symbol key))
+            ir (ir-analyze src ctx)
+            info (if (ir-map? ir) (ir-info ir) {:deps [] :recursive? false})
+            deps (if (:recursive? info)
+                   (conj (:deps info) (symbol key))
+                   (:deps info))
+            deps (if (seq deps) deps (deps-of-form (read-string src) ctx))]
+        (doseq [dep deps]
+          (let [r (source-of dep ctx)]
+            (when r
+              (visit-ir! (first r) (second r) seen order))))
+        (swap! order conj [key src (if (ir-map? ir) ir nil)])))))
+
+(declare ir-form-name)
+(declare ir-case-branch)
+
+(def pure-cpp-ops
+  #{"add" "sub" "mul" "div" "rem" "quot" "mod" "lte" "lt" "gte" "gt" "eq" "not_eq"
+    "is_zero" "inc" "dec" "min" "max" "bit_and" "bit_or" "bit_xor"
+    "shl" "shr"})
+
+(def pure-jank-ops
+  #{"+" "-" "*" "/" "mod" "quot" "inc" "dec" "min" "max" "abs"
+    "+'" "*'" "-'"
+    "zero?" "pos?" "neg?" "not" "=" "not=" "<" "<=" ">" ">="})
+
+(def effect-names
+  #{"println" "print" "prn" "printf" "spit" "slurp" "sleep" "require"
+    "eval" "load-string" "load-file" "shell" "system" "future" "thread"
+    "atom" "swap!" "reset!" "send" "receive"})
+
+(defn ir-last-name [s]
+  (let [dot (str/last-index-of s ".")]
+    (if dot (subs s (inc dot)) s)))
+
+(defn ir-effects [ir ctx]
+  (let [effects (atom [])]
+    (letfn [(add-effect [kind name form]
+              (swap! effects conj {:kind kind :name name :form form}))
+            (walk [x]
+              (cond
+                (map? x)
+                  (let [kind (get x "kind")
+                        form (get x "form")]
+                    (cond
+                      (= kind "cpp_call")
+                        (let [source (get x "source")
+                              vf (when (map? source) (get source "value_form"))
+                              op (if vf (ir-last-name (name vf)) nil)]
+                          (when-not (contains? pure-cpp-ops op)
+                            (add-effect :ffi op form)))
+                      (= kind "call")
+                        (let [source (get x "source")
+                              q (when (map? source) (get source "qualified_name"))
+                              op (if q (ir-last-name (name q)) nil)]
+                          (when-not (or (contains? pure-jank-ops op)
+                                        (and q (source-of q ctx)))
+                            (add-effect
+                              (if (contains? effect-names op) :effect :unknown-call)
+                              op form)))
+                      (= kind "cpp_constructor_call")
+                        (let [op (ir-form-name (get x "form"))]
+                          (when-not (contains? pure-cpp-ops op)
+                            (add-effect :ffi op form)))
+                      (or (= kind "cpp_raw")
+                          (= kind "cpp_member_call")
+                          (= kind "cpp_member_access")
+                          (= kind "cpp_new")
+                          (= kind "cpp_delete")
+                          (= kind "cpp_box")
+                          (= kind "cpp_unbox"))
+                        (add-effect :ffi kind form)
+                      (or (= kind "throw_") (= kind "try_"))
+                        (add-effect :effect kind form))
+                    (if (= kind "case_")
+                      (do
+                        (walk (get x "value"))
+                        (walk (get x "default"))
+                        (doseq [pair (get x "pairs")]
+                          (walk (ir-case-branch (get pair 1)))))
+                      (doseq [k (keys x)]
+                        (when (not (or (= k "form") (= k "value_form")))
+                          (walk (get x k))))))
+                (sequential? x) (doseq [v x] (walk v))
+                :else nil))]
+      (walk ir))
+    (distinct (deref effects))))
+
+(defn order-effects [order]
+  (reduce (fn [acc entry]
+            (let [ir (when (> (count entry) 2) (nth entry 2))
+                  ctx (namespace (symbol (first entry)))]
+              (into acc (if ir (ir-effects ir ctx) []))))
+          []
+          order))
+
+(defn model-order-ir [theorem ctx]
+  (let [seen (atom #{})
+        order (atom [])]
+    (doseq [s (collect-free theorem [] ctx)]
+      (let [r (source-of s ctx)]
+        (when r
+          (visit-ir! (first r) (second r) seen order))))
+    (deref order)))
+
+(declare ir-expr->lean ir-do-body)
+
+(defn ir-global-name [sym env]
+  (let [key (resolved-key sym (:ns env))]
+    (if (contains? (:names env) key)
+      (get (:names env) key)
+      (name sym))))
+
+(defn ir-call-name
+  "The Lean name to call for `sym` with `args`: arity-specific for
+  multi-arity functions, the normal global name otherwise."
+  [sym args env]
+  (let [key (resolved-key sym (:ns env))
+        arities (get (:fn-arities env) key)]
+    (if arities
+      (let [n (count args)
+            nm (get arities n)]
+        (if nm
+          nm
+          (unsupported! (str "no arity " n " for " key))))
+      (if (contains? (:names env) key)
+        (get (:names env) key)
+        (name sym)))))
+
+(defn ir-fold [ident op args env]
+  (cond
+    (empty? args) ident
+    (empty? (rest args)) (ir-expr->lean (first args) env)
+    :else (reduce (fn [acc x]
+                    (str "(" acc " " op " " (ir-expr->lean x env) ")"))
+                  (ir-expr->lean (first args) env)
+                  (rest args))))
+
+(defn ir-comparison [op args env]
+  (str "(" (ir-expr->lean (first args) env) " " op " "
+       (ir-expr->lean (second args) env) ")"))
+
+(defn ir-operator [op args env]
+  (let [dot (str/last-index-of op ".")
+        op (if dot (subs op (inc dot)) op)]
+  (cond
+    (= op "add") (ir-fold "0" "+" args env)
+    (= op "+") (ir-fold "0" "+" args env)
+    (= op "+'") (ir-fold "0" "+" args env)
+    (= op "sub") (if (= 1 (count args))
+                   (str "(0 - " (ir-expr->lean (first args) env) ")")
+                   (ir-fold "0" "-" args env))
+    (= op "-") (if (= 1 (count args))
+                 (str "(0 - " (ir-expr->lean (first args) env) ")")
+                 (ir-fold "0" "-" args env))
+    (= op "-'") (if (= 1 (count args))
+                  (str "(0 - " (ir-expr->lean (first args) env) ")")
+                  (ir-fold "0" "-" args env))
+    (= op "mul") (ir-fold "1" "*" args env)
+    (= op "*") (ir-fold "1" "*" args env)
+    (= op "*'") (ir-fold "1" "*" args env)
+    (= op "div") (ir-fold "1" "/" args env)
+    (= op "/") (ir-fold "1" "/" args env)
+    (= op "rem") (ir-fold "0" "%" args env)
+    (= op "mod") (ir-fold "0" "%" args env)
+    (= op "quot") (ir-comparison "/" args env)
+    (= op "lte") (ir-comparison "≤" args env)
+    (= op "<=") (ir-comparison "≤" args env)
+    (= op "lt") (ir-comparison "<" args env)
+    (= op "<") (ir-comparison "<" args env)
+    (= op "gte") (ir-comparison "≥" args env)
+    (= op ">=") (ir-comparison "≥" args env)
+    (= op "gt") (ir-comparison ">" args env)
+    (= op ">") (ir-comparison ">" args env)
+    (= op "eq") (ir-comparison "=" args env)
+    (= op "=") (ir-comparison "=" args env)
+    (= op "not_eq") (ir-comparison "≠" args env)
+    (= op "not=") (ir-comparison "≠" args env)
+    (= op "is_zero") (str "(" (ir-expr->lean (first args) env) " = 0)")
+    (= op "zero?") (str "(" (ir-expr->lean (first args) env) " = 0)")
+    (= op "inc") (str "(" (ir-expr->lean (first args) env) " + 1)")
+    (= op "dec") (str "(" (ir-expr->lean (first args) env) " - 1)")
+    (= op "min") (str "(min " (ir-expr->lean (first args) env) " "
+                      (ir-expr->lean (second args) env) ")")
+    (= op "max") (str "(max " (ir-expr->lean (first args) env) " "
+                      (ir-expr->lean (second args) env) ")")
+    (= op "not") (str "(¬ " (ir-expr->lean (first args) env) ")")
+    :else nil)))
+
+
+
+(defn ir-do-body [e env]
+  (let [body (get e "body")]
+    (cond
+      (empty? body) (nil-for env)
+      (empty? (rest body)) (ir-expr->lean (first body) env)
+      :else (reduce (fn [acc x]
+                      (str "(let _ := " acc "; " (ir-expr->lean x env) ")"))
+                    (ir-expr->lean (first body) env)
+                    (rest body)))))
+
+(defonce ir-counter (atom 0))
+
+(defn ir-fresh
+  "A fresh Lean identifier with prefix `p`."
+  [p]
+  (str p "_" (swap! ir-counter inc)))
+
+(defn ir-form-name [x]
+  (cond
+    (symbol? x)
+    (let [n (name x)
+          dot (str/last-index-of n ".")]
+      (if dot (subs n (inc dot)) n))
+    (seq? x) (ir-form-name (first x))
+    :else nil))
+
+(defn ir-index-of [x xs]
+  (loop [i 0
+         ys xs]
+    (cond
+      (empty? ys) nil
+      (= x (first ys)) i
+      :else (recur (inc i) (rest ys)))))
+
+(defn ir-if-shape
+  "The `if_` inside a loop body's `do_`, when the body is a single if."
+  [body]
+  (let [xs (if (= (get body "kind") "do_") (get body "body") [body])]
+    (when (= 1 (count xs))
+      (let [b (first xs)]
+        (when (and (map? b) (= (get b "kind") "if_")) b)))))
+
+(defn ir-increment-of?
+  "Whether `e` is `(inc x)` or `(+ x 1)` for the loop local `x`."
+  [e x]
+  (and (map? e)
+       (let [kind (get e "kind")
+             form (get e "form")
+             args (get e "args")
+             head (ir-form-name form)]
+         (or (and (= kind "recur") false)
+             (and (or (= kind "cpp_constructor_call") (= kind "cpp_call") (= kind "call"))
+                  (or (= head "inc")
+                      (and (= head "+")
+                           (= 2 (count args))
+                           (= (get (first args) "kind") "local_reference")
+                           (= (name (get (first args) "name")) (name x)))))))))
+
+(defn ir-loop-shape
+  "The bound and the recur arguments of a canonical
+  `(loop [i 0 ...] (if (< i bound) (recur (inc i) ...) result))`."
+  [pairs body env]
+  (let [names (mapv (fn [p] (name (get p 0))) pairs)
+        shape (ir-if-shape body)]
+    (when shape
+      (let [cond (get shape "condition")
+            then (get shape "then")
+            kind (get cond "kind")]
+        (when (and (map? then)
+                   (= (get then "kind") "recur")
+                   (or (= kind "cpp_call") (= kind "call")))
+          (let [source (get cond "source")
+                q (when (map? source)
+                    (or (get source "qualified_name") (get source "value_form")))
+                op (when q (ir-last-name (name q)))
+                args (get cond "args")]
+            (when (and (or (= op "lt") (= op "<"))
+                       (= 2 (count args))
+                       (= (get (first args) "kind") "local_reference"))
+              (let [counter (name (get (first args) "name"))
+                    idx (ir-index-of counter names)
+                    rec-args (get then "args")]
+                (when (and idx
+                           (= (count names) (count rec-args))
+                           (ir-increment-of? (nth rec-args idx) counter))
+                  {:counter counter
+                   :index idx
+                   :bound (second args)
+                   :args rec-args
+                   :else (get shape "else")})))))))))
+
+(defn ir-loop [pairs body env]
+  (let [shape (ir-loop-shape pairs body env)]
+    (if (nil? shape)
+      (unsupported! "loop body is not a canonical (if (< counter bound) (recur ...) result)")
+      (let [names (mapv (fn [p] (name (get p 0))) pairs)
+            inits (mapv (fn [p] (get p 1)) pairs)
+            bound (:bound shape)
+            ltype (let [t (if (= (get bound "kind") "local_reference")
+                            (get (:local-types env) (name (get bound "name")) "Nat")
+                            (infer-type bound env))]
+                    (if (= t "Prop") "Nat" t))
+            lname (ir-fresh "jank_loop")
+            fuel (str lname "_fuel")
+            fuel-next (str lname "_next")
+            lhs (reduce (fn [acc n]
+                          (str acc "(" (lean-ident n) " : " ltype ") "))
+                        "" names)
+            env2 (assoc env :loop {:name lname :fuel fuel})
+            cond-s (ir-expr->lean (get (ir-if-shape body) "condition") env2)
+            args-s (reduce (fn [acc x] (str acc (ir-expr->lean x env2) " "))
+                           ""
+                           (:args shape))
+            else-s (ir-expr->lean (:else shape) env2)
+            bound-s (ir-expr->lean bound env)
+            initial (reduce (fn [acc x] (str acc (ir-expr->lean x env) " "))
+                            ""
+                            inits)
+            start-fuel (if (= ltype "Nat") bound-s (str "(" bound-s ").toNat"))]
+        (str "(let rec " lname " (" fuel " : Nat) " lhs ": " ltype " :=
+"
+             "   match " fuel " with
+"
+             "   | 0 => " else-s "
+"
+             "   | " fuel-next " + 1 =>
+"
+             "     if " cond-s " then " lname " " fuel-next " " args-s "else " else-s ";
+"
+             " " lname " " start-fuel " " initial ")")))))
+
+(defn ir-case-branch
+  "The branch expression of a `case_` key. jank's analyzer wraps each branch
+  in the equality test it uses for hashed cases; the tested value is the
+  branch itself, so unwrap that generated if."
+  [e]
+  (let [body (get e "body")
+        xs (if (= (get e "kind") "let")
+             (if (= (get body "kind") "do_") (get body "body") [body])
+             [])]
+    (if (and (= 1 (count xs))
+             (= (get (first xs) "kind") "if_"))
+      (get (first xs) "then")
+      e)))
+
+(defn ir-case [e env]
+  (let [v (get e "value")
+        d (get e "default")
+        pairs (get e "pairs")
+        tmp (ir-fresh "jank_case")
+        v-s (ir-expr->lean v env)]
+    (if (or (not= 0 (get e "shift")) (not= 0 (get e "mask")))
+      (unsupported! "case with shift/mask")
+      (str "(let " tmp " := " v-s "; "
+         (reduce (fn [acc pair]
+                   (str "(if " tmp " = " (expr->lean (get pair 0) env)
+                        " then " (ir-expr->lean (ir-case-branch (get pair 1)) env)
+                        " else " acc ")"))
+                 (ir-expr->lean d env)
+                 (reverse (seq pairs)))
+         ")"))))
+
+(defn ir-let-bindings [pairs body env]
+  (if (empty? pairs)
+    (ir-do-body body env)
+    (let [pair (first pairs)
+          b (get pair 0)
+          value (get pair 1)
+          env2 (assoc env :bound (conj (:bound env) b))]
+      (str "(let " (lean-ident (name b)) " := " (ir-expr->lean value env)
+           "; " (ir-let-bindings (rest pairs) body env2) ")"))))
+
+(defn ir-call-args [args env]
+  (reduce (fn [acc x] (str acc (ir-expr->lean x env) " ")) "" args))
+
+(defn ir-expr->lean [e env]
+  (if (nil? e)
+    (nil-for env)
+    (let [kind (get e "kind")]
+      (cond
+        (= kind "local_reference")
+          (lean-ident (name (get e "name")))
+
+        (or (= kind "var_deref") (= kind "var_ref"))
+          (ir-global-name (get e "qualified_name") env)
+
+        (or (= kind "primitive_literal") (= kind "cpp_literal"))
+          (expr->lean (get e "data") env)
+
+        (= kind "do_") (ir-do-body e env)
+
+        (= kind "if_")
+          (let [c (ir-expr->lean (get e "condition") env)
+                t (ir-expr->lean (get e "then") env)
+                el (get e "else")
+                e2 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
+            (str "(if " c " then " t " else " e2 ")"))
+
+        (= kind "let")
+          (if (= (get e "loop_kind") "loop_with_recur")
+            (ir-loop (get e "pairs") (get e "body") env)
+            (ir-let-bindings (get e "pairs") (get e "body") env))
+
+        (= kind "case_")
+          (ir-case e env)
+
+        (= kind "call")
+          (let [source (get e "source")
+                args (get e "args")
+                q (when (map? source) (get source "qualified_name"))
+                op (if q (name q) nil)
+                known (if op (ir-operator op args env) nil)]
+            (if known
+              known
+              (str "(" (if q (ir-call-name q args env) "unknown")
+                   " " (ir-call-args args env) ")")))
+
+        (= kind "cpp_call")
+          (let [source (get e "source")
+                args (get e "args")
+                vf (when (map? source) (get source "value_form"))
+                op (if vf (name vf) nil)
+                known (if op (ir-operator op args env) nil)]
+            (if known
+              known
+              (unsupported! (str "cpp operator " op))))
+
+        (= kind "cpp_conversion")
+          (ir-expr->lean (get e "value") env)
+
+        (= kind "named_recursion")
+          (let [form (get e "form")
+                args (rest form)
+                fname (ir-call-name (symbol (:current-key env)) args env)]
+            (str "(" fname " "
+                 (reduce (fn [acc x] (str acc (expr->lean x env) " ")) "" args)
+                 ")"))
+
+        (= kind "recur")
+          (let [lp (:loop env)]
+            (if lp
+              (str "(" (:name lp) " " (:fuel lp) " "
+                   (reduce (fn [acc x] (str acc (ir-expr->lean x env) " ")) "" (get e "args"))
+                   ")")
+              (unsupported! "recur outside a supported loop")))
+
+        (= kind "recursion_reference")
+          (unsupported! (str "analyzer IR form " kind))
+
+        (= kind "cpp_constructor_call")
+          (let [args (get e "args")]
+            (if (= 1 (count args))
+              (ir-expr->lean (first args) env)
+              (unsupported! "cpp constructor call")))
+
+        :else
+          (unsupported! (str "analyzer IR kind " kind))))))
+
+(defn ir-def->lean [key src ir env]
+  (let [form (expand-in-ns (read-string src) (:ns env))
+        source-value (last form)
+        ir-value (get ir "value")]
+    (if (and (map? ir-value) (= (get ir-value "kind") "function"))
+      (let [arities (get ir-value "arities")]
+        (if (= 1 (count arities))
+          (let [arity (first arities)
+                ir-params (get arity "params")
+                src-clauses (fn-clauses (rest source-value))
+                src-clause (first src-clauses)
+                src-params (first src-clause)
+                params (if (= (count src-params) (count ir-params)) src-params ir-params)
+                param-names (map (fn [p] (name p)) params)
+                env2 (assoc env
+                            :bound (into (:bound env) params)
+                            :local-types (into {} (map (fn [p] [(name p) (param-type p key)]) params))
+                            :current-key key)
+                ret (or (schema/lean-ret-hint key)
+                        (infer-type (last src-clause) (assoc env2 :ret "Nat")))
+                body (ir-do-body (get arity "body") env2)
+                term (termination-param key params (rest src-clause) (:ns env))
+                term-s (if term
+                         (str "\ntermination_by " (lean-ident (name term))
+                              "\ndecreasing_by\n  first\n  | omega\n  | exact Nat.mod_lt _ (by omega)\n  | exact Nat.div_lt_self (by omega) (by decide)\n")
+                         "")]
+            [(str "def " (get (:names env) key (lean-name key)) " "
+                  (params->lean params key) ": " ret " :=\n  " body term-s)
+             ret])
+          (let [src-clauses (fn-clauses (rest source-value))
+                rets (atom [])
+                chunks (mapv
+                         (fn [i]
+                           (let [arity (nth arities i)
+                                 ir-params (get arity "params")
+                                 src-clause (nth src-clauses i nil)
+                                 src-params (first src-clause)
+                                 params (if (= (count src-params) (count ir-params))
+                                          src-params ir-params)
+                                 env2 (assoc env
+                                             :bound (into (:bound env) params)
+                                             :local-types (into {} (map (fn [p] [(name p) (param-type p key)]) params))
+                                             :current-key key)
+                                 ret (or (schema/lean-ret-hint key)
+                                         (infer-type (last src-clause) (assoc env2 :ret "Nat")))
+                                 body (ir-do-body (get arity "body") env2)
+                                 term (termination-param key params (rest src-clause) (:ns env))
+                                 term-s (if term
+                                          (str "\ntermination_by " (lean-ident (name term))
+                                               "\ndecreasing_by\n  first\n  | omega\n  | exact Nat.mod_lt _ (by omega)\n  | exact Nat.div_lt_self (by omega) (by decide)\n")
+                                          "")
+                                 nm (str (get (:names env) key (lean-name key))
+                                         "__" (count params))]
+                             (swap! rets conj ret)
+                             (str "def " nm " " (params->lean params key)
+                                  ": " ret " :=\n  " body term-s)))
+                         (range (count arities)))]
+            [(str/join "\n\n" chunks) (or (first (deref rets)) "Nat")])))
+      (let [ret (infer-type source-value env)]
+        [(str "def " (get (:names env) key (lean-name key)) " : " ret " :=\n  "
+              (ir-expr->lean ir-value env))
+         ret]))))
+
+(defn translate-defs-ir [order env]
+  (let [env (assoc env :fn-arities (fn-arity-map order))
+        mutual? (or (mutual-recursion? order) (multi-arity? order))]
+    (loop [entries order
+           consts []
+           fns []
+           types (:types env)]
+      (if (empty? entries)
+        (let [fn-body (if (empty? fns)
+                        ""
+                        (if mutual?
+                          (str "mutual\n" (str/join "\n\n" fns) "\nend")
+                          (str/join "\n\n" fns)))
+              chunks (concat consts (if (empty? fn-body) [] [fn-body]))]
+          [(str/join "\n\n" chunks) types])
+        (let [entry (first entries)
+              key (first entry)
+              src (second entry)
+              ir (nth entry 2)
+              def-ns (namespace (symbol key))
+              env2 (assoc env :types types :ns def-ns)
+              [chunk ret] (if ir
+                            (ir-def->lean key src ir env2)
+                            (def->lean key src env2))]
+          (recur (rest entries)
+                 (if (ir-function-value ir) consts (conj consts chunk))
+                 (if (ir-function-value ir) (conj fns chunk) fns)
+                 (assoc types key ret)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Jank proof forms -> Lean tactic scripts
@@ -615,7 +1311,11 @@
 
 (defn simp-arg [a env]
   (if (symbol? a)
-    (proof-name a env)
+    (let [key (resolved-key a (:ns env))
+          arities (get (:fn-arities env) key)]
+      (if arities
+        (join-str ", " (distinct (vals arities)))
+        (proof-name a env)))
     (expr->lean a env)))
 
 (defn pattern->lean [p]
@@ -739,49 +1439,223 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-(defn import-lines [imports]
-  (cond
-    (nil? imports) ""
-    (string? imports) (str "import " imports "\n")
-    :else (reduce (fn [acc m] (str acc "import " m "\n")) "" imports)))
+(defonce check-counter (atom 0))
+(defonce check-cache (atom {}))
+(defonce theorem-index (atom {}))
+(defonce theorem-status (atom {}))
+(defonce watch? (atom false))
+
+(defn now-ns [] (cpp/jank.runtime.current_time))
+(defn elapsed-ms [start] (quot (- (now-ns) start) 1000000))
 
 (defn effective-ctx [ctx]
   (if (and ctx (not (empty? ctx))) ctx (str *ns*)))
 
-(defn prove-with-backend [imports context theorem proof ctx]
+(defn imports->vector [imports]
+  (cond
+    (nil? imports) []
+    (string? imports) [imports]
+    :else (vec imports)))
+
+(def nat-prelude
+  "Small Nat lemmas used by generated models. They are internal; user proofs
+  can mention them, but normal theorem code is still jank data."
+  (str "@[simp] theorem jank2lean_nat_mod_eq_of_lt {a b : Nat} (h : a < b) : a % b = a := Nat.mod_eq_of_lt h\n"
+       "@[simp] theorem jank2lean_nat_div_eq_of_lt {a b : Nat} (h : a < b) : a / b = 0 := Nat.div_eq_of_lt h\n"
+       "@[simp] theorem jank2lean_nat_add_mul_mod_self_right (x y z : Nat) : (x + y * z) % z = x % z := Nat.add_mul_mod_self_right x y z\n"
+       "@[simp] theorem jank2lean_nat_mul_add_mod_self_left (a b c : Nat) : (a * b + c) % a = c % a := Nat.mul_add_mod_self_left a b c\n"
+       "@[simp] theorem jank2lean_nat_mul_add_div {m : Nat} (h : 0 < m) (x y : Nat) : (m * x + y) / m = x + y / m := Nat.mul_add_div h x y\n"
+       "@[simp] theorem jank2lean_nat_mul_add_div_self_right {m : Nat} (h : 0 < m) (x y : Nat) : (x * m + y) / m = x + y / m := by rw [Nat.mul_comm x m, Nat.mul_add_div h]\n"
+       "@[simp] theorem jank2lean_nat_add_mul_div_self_right {z : Nat} (h : 0 < z) (x y : Nat) : (x + y * z) / z = x / z + y := Nat.add_mul_div_right x y h\n"))
+
+(def assumptions
+  "Model assumptions attached to every structured result."
+  ["untyped numbers use the mathematical Nat model; defschema selects machine types"
+   "effects and FFI are outside the model"])
+
+(defn assumptions-for [model-source]
+  (conj assumptions
+        (if (= model-source :analyzer-ir)
+          "translation: analyzer IR"
+          "translation: source fallback")))
+
+(defn error-map [deps message]
+  {:status :error
+   :diagnostics [{:severity "error" :message message :line 0 :column 0}]
+   :goals []
+   :effects []
+   :dependencies deps
+   :assumptions assumptions
+   :cached false
+   :elapsed-ms 0})
+
+(declare prove-runtime-with-imports!)
+
+(defn theorem-id [ctx theorem]
+  (str ctx "|" (pr-str theorem)))
+
+(defn register-theorem! [id ctx theorem proof imports context deps run]
+  (swap! theorem-index assoc id
+         {:id id :ns ctx :theorem theorem :proof proof
+          :imports imports :context context :dependencies deps :run run}))
+
+(defn invalidate-cache! []
+  (reset! check-cache {}))
+
+(defn affected-theorems [keys]
+  (let [ks (set keys)]
+    (filter (fn [d] (some (fn [k] (contains? ks k)) (:dependencies d)))
+            (vals (deref theorem-index)))))
+
+(defn notify-changed! [keys]
+  (when (seq keys)
+    (invalidate-cache!)
+    (when (deref watch?)
+      (doseq [d (vec (affected-theorems keys))]
+        (swap! theorem-status assoc (:id d) ((:run d)))))
+    nil))
+
+(defn watch!
+  "Enable automatic re-checking of dependent theorems when captured definitions change."
+  []
+  (reset! watch? true)
+  (println "theorem watch enabled")
+  nil)
+
+(defn unwatch! []
+  (reset! watch? false)
+  nil)
+
+(defn check-affected!
+  "Re-run every registered theorem whose dependency slice intersects `keys`."
+  [keys]
+  (mapv (fn [d]
+          (let [r ((:run d))]
+            (swap! theorem-status assoc (:id d) r)
+            [(:id d) r]))
+        (vec (affected-theorems keys))))
+
+(defn statuses []
+  (deref theorem-status))
+
+(defn prove-with-backend
+  ([imports context theorem proof ctx]
+   (prove-with-backend imports context theorem proof ctx "0"))
+  ([imports context theorem proof ctx worker]
   (reset! unsupported-reason nil)
   (try
-    (let [ctx (effective-ctx ctx)
-          order (model-order theorem ctx)
+    (let [start (now-ns)
+          ctx (effective-ctx ctx)
+          ir-order (model-order-ir theorem ctx)
+          all-ir? (every? (fn [entry] (map? (nth entry 2))) ir-order)
+          [order defs types model-source]
+            (if all-ir?
+              (do
+                (reset! unsupported-reason nil)
+                (let [names (name-map ir-order)
+                      env {:ns ctx :bound [] :names names :types {}}
+                      [defs types] (translate-defs-ir ir-order env)]
+                  (if (nil? (deref unsupported-reason))
+                    [ir-order defs types :analyzer-ir]
+                    (do
+                      (reset! unsupported-reason nil)
+                      (let [order (model-order theorem ctx)
+                            names (name-map order)
+                            env {:ns ctx :bound [] :names names :types {}}
+                            [defs types] (translate-defs order env)]
+                        [order defs types :source])))))
+              (let [order (model-order theorem ctx)
+                    names (name-map order)
+                    env {:ns ctx :bound [] :names names :types {}}
+                    [defs types] (translate-defs order env)]
+                [order defs types :source]))
+          deps (mapv first order)
           names (name-map order)
-          env {:ns ctx :bound [] :names names :types {}}
-          [defs types] (translate-defs order env)
+          env {:ns ctx :bound [] :names names :types {}
+               :fn-arities (fn-arity-map order)}
           thm (expr->lean theorem (assoc env :types types))
-          reason (deref unsupported-reason)]
-      (if reason
-        (str "error: unsupported " reason)
+          reason (deref unsupported-reason)
+          effects (order-effects order)
+          id (theorem-id ctx theorem)]
+      (cond
+        (seq effects)
+        (let [r (merge (error-map deps
+                          (str "effectful/unknown operation in model slice: "
+                               (join-str ", " (map (fn [e] (str (:kind e) " " (:name e))) effects))))
+                       {:effects effects
+                        :model-source model-source})]
+          (swap! theorem-status assoc id r)
+          r)
+
+        reason
+        (let [r (error-map deps (str "unsupported " reason))]
+          (swap! theorem-status assoc id r)
+          r)
+        :else
         (let [[proof-s _] (proof-body proof env)
               proof-code (if (string? proof)
                            proof-s
                            (str "by\n" (indent-block proof-s 2)))
-              source (str "import Init.Omega\n"
-                          (import-lines imports)
-                          "\n" defs
-                          "\n" context
-                          "\n\ntheorem jank_proved : " thm
-                          " := " proof-code)]
-          (elab source))))
+              body-core (str nat-prelude "\n" defs "\n" context
+                             "\n\ntheorem jank_proved : " thm
+                             " := " proof-code)
+              cache-key (str worker "|" (name model-source) "|"
+                             (pr-str (imports->vector imports)) "|" body-core)
+              cached (get (deref check-cache) cache-key)]
+          (if cached
+            (let [r (assoc cached :cached true :elapsed-ms (elapsed-ms start))]
+              (swap! theorem-status assoc id r)
+              r)
+            (let [ns-name (str "JankCheck" (swap! check-counter inc))
+                  source (str "namespace " ns-name "\n"
+                              body-core "\n\nend " ns-name)
+                  request (str (str/join "," (imports->vector imports)) "\n"
+                               worker "\n" source)
+                  response (elab request)
+                  parsed (read-string response)
+                  status (keyword (:status parsed))
+                  r {:status status
+                     :diagnostics (:diagnostics parsed)
+                     :goals (if (= status :error)
+                              (filterv (fn [d] (str/includes? (:message d) "unsolved goals"))
+                                       (:diagnostics parsed))
+                              [])
+                     :dependencies deps
+                     :effects []
+                     :assumptions (assumptions-for model-source)
+                     :model-source model-source
+                     :namespace ns-name
+                     :theorem (str ns-name ".jank_proved")
+                     :cached false
+                     :elapsed-ms (elapsed-ms start)}
+                  r (if (= status :error) (assoc r :source source) r)]
+              (when (= status :ok)
+                (swap! check-cache assoc cache-key r))
+              (swap! theorem-status assoc id r)
+              (register-theorem!
+                id ctx theorem proof imports context deps
+                (fn [] (prove-runtime-with-imports! imports context theorem proof ctx)))
+              r)))))
     (catch cpp/jank.runtime.object_ref _
-      "error: jank exception during model generation")))
+      (error-map [] "jank exception during model generation")))))
+
+(defn check-many!
+  "Check independent jobs concurrently. Each job is [imports context theorem proof ctx]; each worker gets its own Lean session environment."
+  [jobs]
+  (let [fs (map-indexed
+             (fn [i job]
+               (future (apply prove-with-backend (conj (vec job) (str i)))))
+             jobs)]
+    (mapv deref fs)))
 
 (defn prove-runtime-with-imports!
-  "Elaborate and kernel-check `theorem` using `proof` (a jank proof form or raw Lean string), optional extra Lean imports, and optional raw Lean context. Called by prove! and prove-with-imports!."
+  "Elaborate and kernel-check `theorem` using `proof` (a jank proof form or raw Lean string), optional extra Lean imports, and optional raw Lean context. Returns a structured result map."
   ([imports context theorem proof]
    (prove-runtime-with-imports! imports context theorem proof nil))
   ([imports context theorem proof ctx]
    (if (deref backend-available?)
      (prove-with-backend imports context theorem proof ctx)
-     "error: theorem proving requires the Lean-hosted REPL (JankRepl.lean)")))
+     (error-map [] "theorem proving requires the Lean-hosted REPL (JankRepl.lean)"))))
 
 (defn prove-runtime-with!
   "Low-level prove entry point with a raw Lean context string. Prefer prove! or prove-with-imports!."
@@ -791,7 +1665,7 @@
    (prove-runtime-with-imports! nil context theorem proof ctx)))
 
 (defn prove-runtime!
-  "Core prove entry point. The theorem is quoted data; the proof is a jank proof form or raw Lean string. Returns \"ok\" or an error string."
+  "Core prove entry point. The theorem is quoted data; the proof is a jank proof form or raw Lean string. Returns a structured result map with :status, :diagnostics, :dependencies, :namespace, :theorem, :cached, and :elapsed-ms."
   ([theorem proof]
    (prove-runtime! theorem proof nil))
   ([theorem proof ctx]

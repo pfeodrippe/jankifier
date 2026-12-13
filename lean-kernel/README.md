@@ -21,7 +21,25 @@ changes are made, and no theorem call takes a file path.
   (jl/tactics
     (jl/intro n)
     (jl/rfl)))
-;; => ok
+;; => {:status :ok, :diagnostics [], :goals [], :dependencies ["demo/f"], ...}
+
+(jl/status ...)
+;; => :ok
+```
+
+`prove!` returns a structured result map:
+
+```clojure
+{:status :ok
+ :diagnostics []          ; severity, message, line, column
+ :goals []                ; unsolved-goal diagnostics on failure
+ :dependencies ["lean-kernel.medium/fact" "lean-kernel.medium/spec-fact"]
+ :assumptions ["untyped numbers use the mathematical Nat model; defschema ..." ...]
+ :model-source :analyzer-ir
+ :namespace "JankCheck22"
+ :theorem "JankCheck22.jank_proved"
+ :cached false
+ :elapsed-ms 121}
 ```
 
 Redefining `f` in the same REPL changes the model used by the next `prove!`.
@@ -39,6 +57,10 @@ From the REPL:
 
 ```clojure
 (lean-kernel.medium/fact-correct)
+;; => structured result map
+
+(jl/status (lean-kernel.medium/fact-correct))
+;; => :ok
 ;; or
 (ns lean-kernel.medium)
 (fact-correct)
@@ -103,6 +125,176 @@ Example, `fact-correct`:
           (rw ih))))))
 ```
 
+## Caching and persistent Lean environments
+
+Checks are content-addressed. Re-running the same theorem with the same model, proof,
+imports, and context returns the previous result with `:cached true` and no Lean work.
+Changing a definition changes the generated model, so the cache key changes automatically.
+
+The Lean host keeps one persistent session environment per `(imports, worker)` pair.
+Generated declarations live in unique `JankCheckN` namespaces, so a later proof can use
+earlier theorems by their full names without redeclaration conflicts. The result includes
+`:namespace` and `:theorem` for that reason.
+
+The first check in a process pays the initial import cost (seconds for `Init.Omega`).
+After that, small proofs typically take single-digit to low-hundreds of milliseconds;
+cache hits report `:elapsed-ms 0`. Every result carries its own `:elapsed-ms`.
+
+## Watch mode
+
+```clojure
+(jl/watch!)
+```
+
+After this, changing a captured definition re-runs every registered theorem whose
+dependency slice intersects the changed var. Results are stored in
+`(jl/statuses)`.
+
+For example, redefining `gcd` with a base case of `200` produces a status entry:
+
+```clojure
+{:status :error
+ :goals [{:severity "error"
+          :message "unsolved goals\ncase case1\n... ⊢ 200 = a" ...}]}
+```
+
+Restoring the correct `gcd` re-runs the proof and returns to `:ok`.
+
+Use `(jl/check-affected! keys)` to re-run affected theorems explicitly and
+`(jl/unwatch!)` to turn automatic checking off.
+
+## Parallel checks
+
+`jl/check-many!` runs independent jobs as jank futures. Each job is
+`[imports context theorem proof ctx]`:
+
+```clojure
+(jl/check-many!
+  [[[] "" theorem1 proof1 "my.ns"]
+   [[] "" theorem2 proof2 "my.ns"]])
+```
+
+Each worker gets a separate Lean session environment, so independent theorem slices can
+be checked concurrently. Shared caches/status registries are atoms.
+
+## Real workload: fsdb
+
+`fsdb` is a filesystem-backed append-only store used as the first real program,
+not a library namesake.
+
+- `src/lean_kernel/real/fsdb/log.jank` — pure log encoding/lookup. Appends use
+  jank's auto-promoting `+'`/`*'`, so the log does not wrap at 32 bits; the Lean
+  model maps them to `Nat` arithmetic.
+- `src/lean_kernel/real/fsdb/store.jank` — effect boundary. Each line is
+  `<log>,<checksum>`; recovery takes the last checksum-valid line and ignores a
+  torn tail.
+- `src/lean_kernel/real/fsdb/main.jank` — CLI (`put`, `get`, `recover`).
+
+Proved from analyzer IR:
+
+```text
+runtime-fsdb-append: {:status :ok, :diagnostics []}
+runtime-fsdb-other: {:status :ok, :diagnostics []}
+runtime-fsdb-latest: {:status :ok, :diagnostics []}
+runtime-fsdb-value: {:status :ok, :diagnostics []}
+runtime-fsdb-missing: :ok
+```
+
+Store behavior:
+
+```text
+runtime-fsdb-store-recover: true
+runtime-fsdb-store-newest: true
+runtime-fsdb-store-other: true
+runtime-fsdb-store-missing: true
+runtime-fsdb-store-compact-log: true
+runtime-fsdb-store-compact-get: true
+runtime-fsdb-store-compact-drops-other: true
+```
+
+`determinismo-model/FsdbDisk.lean` models the same checksummed record and
+recovery with determinismo's `Determinismo.Disk`; `lake build` proves
+`recover_empty`, `recover_singleton`, and `crash_before_sync_empty`, and evaluates:
+
+```text
+some { log := 42, checksum := 42 }   -- after a successful sync
+none                                 -- power loss before the sync
+```
+
+`determinismo-model/FsdbNode.lean` adds the `NodeM` handlers (`Node.append`,
+`Node.sync`, `Node.readFile`, `Node.reply`, `Node.halt`) and runs
+`Search.exhaust` with power losses, torn writes, and failed syncs:
+
+```text
+correct, failed syncs:     complete: 4919 timelines, none broke
+ackBeforeSync:             found after 224 timelines: not linearizable
+correct, no failed syncs:  complete: 629 timelines, none broke
+```
+
+`PLAN.md` tracks the rest: full snapshot/index replay, multi-node forwarding,
+and shrunken tapes replayed against the jank store.
+
+`src/elle_run.jank` emits an Elle rw-register history from the fsdb log;
+`elle-model/FsdbElle.lean` checks the same shape with the Elle Lean replica:
+
+```text
+linear: valid
+stale: invalid
+```
+
+## Semantics assumptions
+
+Every result includes an `:assumptions` vector, currently:
+
+- untyped numbers use the mathematical `Nat` model; detached `defschema`
+  annotations (`:i32`, `:u32`, ...) pin exact machine types where needed;
+- effects and FFI are outside the model and are rejected when they appear in a
+  pure slice;
+- definitions and dependency edges now come from jank analyzer IR
+  (`:model-source :analyzer-ir`) when the slice is supported; unsupported slices fall back
+  to the source translator and report `:model-source :source`.
+
+The IR serializer preserves source forms, local bindings, qualified var references, and
+C++ operator identity (`cpp/jank.runtime.add`, `lte`, `is_zero`, etc.). This is the
+default model path for the examples.
+
+### Types: detached jankifier schemas
+
+Type information is jankifier's, not Lean's. The same keywords `defcstruct` and
+`defcfn` take (`:i8`..`:i64`, `:u8`..`:u64`, `:f32`, `:f64`, `:bool`, `:char`,
+`:isize`, `:usize`) select the model type. `jank2lean.schema` maps them to Lean
+(`:i32` to `Int32`, `:u32` to `UInt32`, and so on).
+
+The schema is defined separately, referring to the var:
+
+```clojure
+(defn add32 [x] (+ x 1))
+(jl/defschema add32 [x :u32] :u32)
+```
+
+The definition stays unannotated; the schema produces:
+
+```lean
+def add32 (x : UInt32) : UInt32 := x + 1
+```
+
+and wrapping is checked by the kernel:
+
+```text
+runtime-int32: :ok
+runtime-int32-wrap: :ok   ; add32 4294967295 = 0
+runtime-int32-i32-wrap: :ok
+runtime-int64-i64-wrap: :ok
+```
+
+Functions without a schema use the mathematical `Nat` model, which keeps the
+induction-heavy `fact`, `gcd`, and fsdb proofs simple. A schema pins the machine
+type where that matters.
+
+Effects are classified from the analyzer IR. A definition whose slice calls
+`println` and friends is rejected with `:status :error` and a structured
+`:effects` entry instead of being silently modeled as pure.
+
 ## Using Lean libraries
 
 Yes. `prove-with-imports!` takes a jank collection of Lean module names:
@@ -117,7 +309,7 @@ Yes. `prove-with-imports!` takes a jank collection of Lean module names:
   (jl/tactics
     (jl/intro n)
     (jl/exact (double_eq n))))
-;; => ok
+;; => {:status :ok, ...}
 ```
 
 `LeanLibDemo.lean` defines `double` and `double_eq`; its olean is found through
@@ -152,6 +344,7 @@ jank proof forms above.
 - `repl.sh` — starts the Lean-hosted theorem REPL with the project sources.
 - `nrepl.sh` — starts the Lean-hosted jank nREPL server (port 7888).
 - `JankNRepl.lean` — headless nREPL host; loads the project and jank's nREPL server.
+- `JankHost.lean` — persistent Lean check host: imports, session environments, diagnostics.
 - `JankRepl.lean` — the Lean-hosted jank REPL; starts in `lean-kernel.examples`.
 - `JankProve.lean` — batch runtime tests: same-file define+prove, slicing, constants,
   theorem shapes, cross-namespace definitions, hot reload building blocks, and real
@@ -165,6 +358,8 @@ jank proof forms above.
   Lean-hosted REPL.
 - `src/jank2lean/nrepl.jank` — installs the nREPL eval capture hook and starts jank's
   nREPL server.
+- `src/jank2lean/schema.jank` — jankifier type vocabulary mapped to Lean model types,
+  plus the `defschema` registry.
 - `src/jank2lean/runtime.jank` — dependency slicing, model generation, proof translation,
   elaboration bridge.
 - `src/lean_kernel/simple.jank`, `medium.jank`, `complex.jank` — ordinary jank definitions,
@@ -174,6 +369,25 @@ jank proof forms above.
 - `src/collision_run.jank` — same short name in two namespaces.
 - `src/macro_run.jank` — a macro used by a definition in its own namespace.
 - `src/unsupported_run.jank` — unsupported constructs are rejected.
+- `src/analyzer_run.jank` — exposes jank’s analyzed IR as jank data.
+- `src/int32_run.jank` — detached schemas and `UInt32`/`Int32` wrapping tests.
+- `src/lean_kernel/real/fsdb/log.jank` — pure fsdb log and its proofs.
+- `src/lean_kernel/real/fsdb/store.jank` — checksummed file store boundary.
+- `src/lean_kernel/real/fsdb/main.jank` — fsdb command-line entry point.
+- `src/fsdb_run.jank`, `src/fsdb_store_run.jank` — fsdb proofs and store checks.
+- `determinismo-model/FsdbDisk.lean` — determinismo `Determinismo.Disk` model of
+  the same checksummed recovery.
+- `determinismo-model/FsdbNode.lean` — `NodeM` WAL handlers and exhaustive
+  fault searches (separate Lake project).
+- `src/effect_run.jank` — effect classification rejects effectful slices.
+- `src/ir_control_run.jank` — `case` and `loop`/`recur` translated from analyzer IR.
+- `src/multi_run.jank` — multi-arity, cross-arity, and mutual recursion.
+- `src/mutation_run.jank` — parameterized mutation checks built from jank theorem
+  and proof data.
+- `src/elle_run.jank` — Elle rw-register history emitted from fsdb.
+- `elle-model/FsdbElle.lean` — Elle Lean checker for the linear and stale
+  histories (separate Lake project).
+- `PLAN.md` — the real-program roadmap (filesystem DB, determinismo SDK, Elle).
 - `src/leanlib_run.jank` — external Lean import.
 - `LeanLibDemo.lean` — the small external Lean library used by that test.
 - `jank_kernel.hpp` / `kernel.cpp` — direct kernel bridge and definition registry.
@@ -209,14 +423,17 @@ Then:
 
 ```clojure
 (medium/fact-correct)
-;; => ok
+;; => {:status :ok, ...}
 
 (complex/gcd-correct)
-;; => ok
+;; => {:status :ok, ...}
+
+(jl/status (medium/fact-correct))
+;; => :ok
 
 (ns lean-kernel.medium)
 (fact-correct)
-;; => ok
+;; => {:status :ok, ...}
 ```
 
 `./repl.sh` loads the project sources into the Lean process and starts in
@@ -235,7 +452,7 @@ jank --module-path src run src/lean_kernel/simple.jank
 But standalone jank has no Lean backend, so a theorem call there returns:
 
 ```text
-"error: theorem proving requires the Lean-hosted REPL (JankRepl.lean)"
+{:status :error :diagnostics [{:severity "error" :message "theorem proving requires ..."}]}
 ```
 
 Without `--module-path src` (or a project), `(:require [jank2lean ...])` cannot find
@@ -267,66 +484,87 @@ backend; use `./nrepl.sh` for theorem checking.
 ./build-dylib.sh
 
 # batch runtime proofs
-lean --load-dynlib="$PWD/libjank_embed.dylib" --run JankProve.lean
+LEAN_PATH="$PWD" lean --load-dynlib="$PWD/libjank_embed.dylib" --run JankProve.lean
 
 # hot reload
-lean --load-dynlib="$PWD/libjank_embed.dylib" --run JankHot.lean
+LEAN_PATH="$PWD" lean --load-dynlib="$PWD/libjank_embed.dylib" --run JankHot.lean
 
 # interactive theorem REPL
 ./repl.sh
 
 # scripted REPL session
-lean --load-dynlib="$PWD/libjank_embed.dylib" --run JankRepl.lean < demo.in
+./repl.sh < demo.in
 
 # external Lean library
 lean -o LeanLibDemo.olean LeanLibDemo.lean
 LEAN_PATH="$PWD" lean --load-dynlib="$PWD/libjank_embed.dylib" --run JankLeanLib.lean
 ```
 
-`JankProve.lean` ends with:
+`JankProve.lean` output is structured. Representative lines:
 
-```
-runtime-collision: ok
-runtime-macro: ok
-runtime-unsupported: error: unsupported vector literal
-runtime-twice: ok
-runtime-slice: ok
-runtime-def-fn: ok
-runtime-const: ok
-runtime-implies: ok
-runtime-arrow: ok
-runtime-and: ok
-runtime-or: ok
-runtime-exists: ok
-runtime-iff: ok
-runtime-not: ok
-runtime-neq: ok
-runtime-nested-binders: ok
-runtime-hyphen: ok
-runtime-let: ok
-runtime-minmax: ok
-runtime-pred: ok
-runtime-add1: ok
-runtime-fact: ok
-runtime-gcd: ok
-runtime-fact-correct: ok
-runtime-gcd-correct: ok
+```text
+runtime-unsupported: {:status :error, :diagnostics [{:severity error, :message "unsupported vector literal" ...}], ...}
+runtime-analyzer: def
+runtime-int32: :ok
+runtime-int32-wrap: :ok
+runtime-int32-i32-wrap: :ok
+runtime-int64-i64-wrap: :ok
+runtime-int32-model: namespace JankCheck10 ... def add32 (x : UInt32) : UInt32 := x + 1 ...
+runtime-effect: :error
+runtime-effect-class: [[:effect println]]
+runtime-ir-case: {:status :ok, :diagnostics []}
+runtime-ir-loop: {:status :ok, :diagnostics []}
+runtime-multi-1: {:status :ok, :diagnostics []}
+runtime-multi-2: {:status :ok, :diagnostics []}
+runtime-multi-cross: {:status :ok, :diagnostics []}
+runtime-mutual-even: {:status :ok, :diagnostics []}
+runtime-mutual-odd: {:status :ok, :diagnostics []}
+runtime-mutation-append-ok: {:status :ok, :diagnostics []}
+runtime-mutation-append-buggy: {:status :error, ...}
+runtime-mutation-lookup-buggy: {:status :error, ...}
+runtime-mutation-int32-ok: {:status :ok, :diagnostics []}
+runtime-mutation-int32-buggy: {:status :error, ...}
+runtime-elle-linear-history: [...]
+runtime-elle-stale-history: [...]
+runtime-arrow: {:status :ok, ..., :cached true, :elapsed-ms 0}
+runtime-fact-correct: {:status :ok, :dependencies ["lean-kernel.medium/fact" "lean-kernel.medium/spec-fact"], :namespace "JankCheck22", ...}
+runtime-cache: true
+runtime-cumulative: :ok
+runtime-parallel: [:ok :ok]
+runtime-fact-value: :ok
+runtime-gcd-value: :ok
 ```
 
-`runtime-unsupported: error: ...` is expected; it verifies rejection.
+`runtime-unsupported`, `runtime-effect`, and `runtime-int32-model` are expected.
+The first two verify rejection (unsupported vector, effectful slice);
+`runtime-int32-model` is a deliberately failing check used to print the generated
+`UInt32` model source. All model-building checks in this run report
+`:model-source :analyzer-ir` (24 results, 0 source fallbacks).
+`runtime-cumulative` proves a second theorem by referencing the first theorem’s full
+`JankCheckN` name, demonstrating the persistent Lean environment. `runtime-fact-value`
+and `runtime-gcd-value` check that the Lean model computes the same concrete results as
+jank for small values.
 
 ## Current scope
 
-- Source-level translation from expanded `def`/`defn` forms captured at eval time, not
-  analyzer IR yet. Macros are expanded in the definition’s namespace.
-- Jank names are mangled for Lean by replacing `-` with `_`.
-- Single-arity functions; multi-arity and mutual recursion are not modeled yet.
-- Recursive termination uses a `dec`/`mod`/`- 1` decreasing-argument heuristic.
-- Arithmetic is modeled over `Nat`; jank integers are 32-bit, so large/negative values are
-  outside the current model.
+- Definitions and dependency edges are translated from jank analyzer IR when supported;
+  otherwise the source translator is used and the result says `:model-source :source`.
+  Macros are expanded in the definition’s namespace.
+- The IR serializer covers functions, do/if/let, `case`, canonical `loop`/`recur`,
+  calls, local/var references, literals, C++ calls/conversions, and named recursion.
+  Other kinds are rejected or fall back.
+- Jank names are mangled for Lean by replacing punctuation with `_`.
+- Multi-arity functions get `<name>__<arity>` definitions; calls choose by argument
+  count. Mutually recursive groups are emitted in a Lean `mutual` block.
+- The source fallback still handles only single-arity definitions; the analyzer-IR
+  path is the one with multi-arity and mutual recursion.
+- Recursive termination uses a `dec`/`mod`/`quot`/`- 1` decreasing-argument heuristic.
+- Untyped arithmetic uses Lean `Nat`; a detached jankifier schema (`:i32`, `:u32`, ...)
+  selects the exact machine model (`Int32`, `UInt32`, ...). Effects are classified and
+  rejected.
 - A file is captured before evaluation, so it can define and prove in one pass. Redefining
   the same name several times *within one file* and proving between the definitions is not
   distinguished; the REPL capture path distinguishes each redefinition.
-- The nested Lean frontend runs in the same process but declarations are not retained in
-  the host environment after a proof.
-- Unsupported jank constructs return an `error: unsupported ...` result.
+- The Lean host now retains a persistent session environment per `(imports, worker)`;
+  declarations from successful checks can be reused by full name.
+- Unsupported jank constructs return `{:status :error ...}` instead of being modeled.
