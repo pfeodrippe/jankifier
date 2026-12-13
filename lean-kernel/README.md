@@ -287,6 +287,46 @@ default model path for the examples.
 
 ### Types: detached jankifier schemas
 
+C++ structs declared with `cpp/raw` are extracted with clang for the
+supported subset: plain fields and methods whose bodies are a single
+identifier, field, or binary arithmetic expression. The schema names the
+actual C++ pointer type, e.g.:
+
+```clojure
+(jl/defschema raw-x [[p [:* cpp/raw_cstruct_run.Pair]]] :f64)
+```
+
+and the matching function takes `^(:* cpp/raw_cstruct_run.Pair)`. The Lean
+model name is derived from the qualified C++ type; no bare `Pair` symbol is
+invented. `defcpp-struct` remains available as an explicit alias mapping.
+
+C++ destructor and `throw` presence are extracted with clang. Jank
+`try`/`catch`/`finally` cleanup cases are kernel-checked, including pointer
+ownership cleanup on normal and exceptional paths. Automatic destructor
+execution is not modeled yet.
+
+Pointer fields are modeled with `JankPtr (α)`, carrying an address, value, and
+ownership flag. `ptr-new`/`ptr-delete` exercise the ownership model; aliasing
+tests preserve the address/value. This is a closed value/ownership model, not
+a heap semantics: mutation, pointer arithmetic, and double-free prevention are
+not modeled.
+
+Simple C++ template instantiations declared through a `using` alias are
+extracted with clang. Type parameters are substituted with the concrete
+instantiation arguments, so a field-only `Box<T>` and its method lower to a
+Lean structure and method.
+
+Inheritance and virtual dispatch are modeled as a closed Lean variant type.
+Clang extracts base classes, virtual methods, derived fields, and overriding
+method bodies; virtual calls on the base type lower to a `match` over the
+variants.
+
+C++ aggregates declared with `defcstruct` are mirrored automatically: the
+first `defschema` that references the struct reads its `:jankifier/struct`
+metadata and registers the Lean structure, fields, and method bodies.
+`defstruct-model` remains available as an explicit fallback for types that do
+not carry that metadata.
+
 Type information is jankifier's, not Lean's. The same keywords `defcstruct` and
 `defcfn` take (`:i8`..`:i64`, `:u8`..`:u64`, `:f32`, `:f64`, `:bool`, `:char`,
 `:isize`, `:usize`) select the model type. `jank2lean.schema` maps them to Lean
@@ -296,7 +336,7 @@ The schema is defined separately, referring to the var:
 
 ```clojure
 (defn add32 [x] (+ x 1))
-(jl/defschema add32 [x :u32] :u32)
+(jl/defschema add32 [[x :u32]] :u32)
 ```
 
 The definition stays unannotated; the schema produces:
@@ -320,10 +360,12 @@ mathematical `Nat` model with a detached schema:
 
 ```clojure
 (defn fact [n] ...)
-(defschema fact [n :nat] :nat)
+(defschema fact [[n :nat]] :nat)
 ```
 
-A schema pins the machine type where that matters.
+Schemas use jankifier's canonical nested parameter form, e.g.
+`(defschema fact [[n :nat]] :nat)`; flat `[n :nat]` parameter lists are
+rejected. A schema pins the machine type where that matters.
 
 Effects are classified from the analyzer IR. By default an effectful slice is
 rejected with `:status :error` and a structured `:effects` entry. A print-only
@@ -501,7 +543,20 @@ jank proof forms above.
 - `src/cpp_member_ir_run.jank` — `cpp_member_access`/`cpp_member_call` IR
   translation, plus structured limits for `cpp_new`/`throw_`.
 - `src/cpp_struct_run.jank` — a real `defcstruct` with fields and a method;
-  member access and member call are both kernel-checked.
+  the Lean structure and method model are derived from `:jankifier/struct`
+  metadata; member access and member call are both kernel-checked.
+- `src/raw_cstruct_run.jank` — a `cpp/raw` struct whose fields and simple
+  method are extracted with clang and kernel-checked through pointer type
+  hints.
+- `src/raw_virtual_run.jank` — a `cpp/raw` base/derived hierarchy with
+  virtual `area`; both derived implementations are kernel-checked.
+- `src/raw_template_run.jank` — a `Box<T>` template instantiated as
+  `Box<double>` through a `using` alias; its field and method are
+  kernel-checked.
+- `src/raw_pointer_run.jank` — pointer fields plus the `JankPtr`
+  address/value/alive ownership model and alias law.
+- `src/raw_raii_run.jank` — clang-extracted destructor/throw metadata plus
+  kernel-checked cleanup on normal and throwing paths.
 - `src/throw_boundary_run.jank` — a `throw` branch modeled as unreachable
   under a `Nat` guard and checked with `prove-with-effects!`.
 - `src/try_boundary_run.jank` — `try`/`catch` with the catch variable bound to the
@@ -565,6 +620,18 @@ jank proof forms above.
   `try`/`catch`, stateful loops with throwing bodies, and throwing loop bounds.
 - `src/cpp_raw_run.jank` — unmodeled `cpp_raw` is rejected; `defcpp-raw "43"
   43` registers a model and proves `raw-modeled = 43`.
+- `src/collection_run.jank` — vector literals and expression constructors,
+  `count`, `nth`, `conj`, `first`, `rest`, `empty?`, map literals with `get`,
+  `count`, `assoc`, `dissoc`, `update`, nested map/vector values, and set
+  literals with `contains?` and `count`, plus
+  `map`/`filter`/`reduce`/`mapv`/`filterv`/`fold` with known functions and
+  simple `fn` lambdas, are translated to Lean `List` operations and
+  kernel-checked. `assoc-in` and `update-in` expand through the same nested
+  `assoc`/`get`/`update` model. Non-recursive `letfn` forms and capturing
+  closures are translated to local Lean functions. Collection laws can
+  quantify over `List` binders, e.g. `[v "List Int32"]`. Arbitrary-depth
+  collection schemas use vector syntax such as
+  `[:map :keyword [:map :keyword :i32]]`.
 - `src/bit_run.jank` — bitwise and shift C++ operators.
 - `src/int_width_run.jank` — detached schemas for every signed/unsigned width
   (`i8`..`u64`), with wrapping tests.
@@ -746,6 +813,68 @@ runtime-cpp-raw-unmodeled: {:status :error,
 runtime-cpp-raw-unmodeled-ok: true
 runtime-cpp-raw-modeled: {:status :ok, ...}
 runtime-cpp-raw-modeled-ok: true
+runtime-collection-vector: :ok
+runtime-collection-count: :ok
+runtime-collection-nth: :ok
+runtime-collection-conj: :ok
+runtime-collection-first: :ok
+runtime-collection-rest: :ok
+runtime-collection-construct: :ok
+runtime-collection-map: :ok
+runtime-collection-map-get: :ok
+runtime-collection-map-count: :ok
+runtime-collection-set: :ok
+runtime-collection-set-has: :ok
+runtime-collection-set-count: :ok
+runtime-collection-empty: :ok
+runtime-collection-assoc: :ok
+runtime-collection-dissoc: :ok
+runtime-collection-update: :ok
+runtime-collection-nested-get: :ok
+runtime-collection-nested-inner: :ok
+runtime-collection-nested-assoc: :ok
+runtime-collection-map-vec: :ok
+runtime-collection-map-vec-get: :ok
+runtime-collection-map-fn: :ok
+runtime-collection-map-lambda: :ok
+runtime-collection-filter: :ok
+runtime-collection-reduce: :ok
+runtime-collection-reduce-noinit: :ok
+runtime-collection-mapv: :ok
+runtime-collection-filterv: :ok
+runtime-collection-fold: :ok
+runtime-collection-map-law: :ok
+runtime-collection-assoc-law: :ok
+runtime-collection-deep-schema: :ok
+runtime-collection-assoc-in: :ok
+runtime-collection-assoc-in-law: :ok
+runtime-collection-update-in: :ok
+runtime-collection-list-induction-count: :ok
+runtime-collection-list-induction-id: :ok
+runtime-collection-letfn: :ok
+runtime-collection-letfn-rec: :ok
+runtime-collection-function-param: :ok
+runtime-collection-destructure-let: :ok
+runtime-collection-destructure-param: :ok
+runtime-collection-destructure-rest-first: :ok
+runtime-collection-destructure-rest-count: :ok
+runtime-collection-destructure-keys: :ok
+runtime-cpp-struct-access: :ok
+runtime-cpp-struct-call: :ok
+runtime-raw-cstruct-field: :ok
+runtime-raw-cstruct-method: :ok
+runtime-raw-virtual-circle: :ok
+runtime-raw-virtual-square: :ok
+runtime-raw-template-field: :ok
+runtime-raw-template-method: :ok
+runtime-raw-pointer-field: :ok
+runtime-raw-pointer-new: :ok
+runtime-raw-pointer-delete-alive: :ok
+runtime-raw-pointer-delete-addr: :ok
+runtime-raw-pointer-alias: :ok
+runtime-raw-raii-field: :ok
+runtime-raw-raii-normal: :ok
+runtime-raw-raii-throw: :ok
 runtime-cpp-new-effects: [[:alloc cpp_new]]
 runtime-throw-modeled: {:status :ok, :effects [{:kind :effect, :name throw, ...}], ...}
 runtime-try-universal: :ok

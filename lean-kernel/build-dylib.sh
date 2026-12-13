@@ -10,6 +10,7 @@ CORE_OBJS=($(find "$J/build/CMakeFiles/jank_exe_phase_2.dir/core-libs" -name '*.
   -isystem /opt/homebrew/Cellar/llvm/23.1.7_1/include -isystem "$J/include/cpp" -isystem "$J/third-party/bdwgc/include" -isystem "$J/third-party/folly" -isystem "$J/third-party/immer" -isystem "$J/third-party/cpptrace/include" -isystem "$J/third-party/boost-preprocessor/include" -isystem "$J/third-party/boost-multiprecision/include" -isystem "$J/third-party/boost-process/include" -isystem "$J/third-party/stduuid/include" -isystem "$J/third-party/json/include" -isystem "$J/third-party/isocline/include" -isystem /opt/homebrew/include -isystem "$J/build/third-party/cpptrace/include" \
   jank_embed.cpp kernel.cpp -o libjank_embed.dylib \
   -Wl,-install_name,@rpath/libjank_embed.dylib -Wl,-export_dynamic \
+  -L/opt/homebrew/Cellar/llvm/23.1.7_1/lib -lclang \
   -L/opt/homebrew/opt/llvm/lib -Wl,-rpath,/opt/homebrew/opt/llvm/lib -Wl,-rpath,/opt/homebrew/Cellar/llvm/23.1.7_1/lib \
   -L"$L/lib/lean" -lleanshared -Wl,-rpath,"$L/lib/lean" \
   -Wl,-force_load "$J/build/libjank-dynamic-runtime-phase-1.a" \

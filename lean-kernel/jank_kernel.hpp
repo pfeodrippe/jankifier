@@ -24,6 +24,7 @@ namespace lean_kernel {
   jank::runtime::object_ref read_forms(jank::runtime::object_ref path);
   jank::runtime::object_ref check_constant(jank::runtime::object_ref name);
   jank::runtime::object_ref lookup_def(jank::runtime::object_ref name);
+  jank::runtime::object_ref cpp_raw_structs();
   jank::runtime::object_ref capture_code_obj(jank::runtime::object_ref code,
                                              jank::runtime::object_ref ns);
   jank::runtime::object_ref analyze_code(jank::runtime::object_ref code);

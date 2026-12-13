@@ -22,7 +22,20 @@
    :isize "ISize"
    :usize "USize"
    :f32 "Float32"
-   :f64 "Float"})
+   :f64 "Float"
+   :keyword "String"
+   :string "String"
+   :vec "List Int32"
+   :vec-string "List String"
+   :set "List Int32"
+   :set-string "List String"
+   :map "List (String × Int32)"
+   :map-string "List (String × String)"
+   :map-vec "List (String × List Int32)"
+   :map-set "List (String × List Int32)"
+   :map-map "List (String × List (String × Int32))"
+   :vec-vec "List (List Int32)"
+   :set-vec "List (List Int32)"})
 
 (defn lean-type-name
   "The Lean model type for the jankifier type `t`. Symbols and strings are
@@ -32,6 +45,28 @@
     (keyword? t) (get lean-types t)
     (symbol? t) (name t)
     (string? t) t
+    (vector? t)
+      (let [head (first t)]
+        (cond
+          (or (= head :vec) (= head :vector))
+            (str "List " (lean-type-name (second t)))
+          (= head :set) (str "List " (lean-type-name (second t)))
+          (= head :map)
+            (str "List (" (lean-type-name (second t)) " × "
+                 (lean-type-name (nth t 2)) ")")
+          (or (= head :fn) (= head :->) (= head :function))
+            (str "(" (lean-type-name (second t)) " → "
+                 (lean-type-name (nth t 2)) ")")
+          (= head :ptr)
+            (str "JankPtr " (lean-type-name (second t)))
+          (or (= head :*) (= head :ptr))
+            (let [s (str (second t))
+                  s (if (str/starts-with? s "cpp/") (subs s 4) s)]
+              (-> s
+                  (str/replace "." "_")
+                  (str/replace "::" "_")
+                  (str/replace "-" "_")))
+          :else nil))
     :else nil))
 
 (defn known-type?
@@ -43,6 +78,9 @@
   (atom {}))
 
 (defonce structs
+  (atom {}))
+
+(defonce variants
   (atom {}))
 
 (declare validate-type!)
@@ -79,14 +117,11 @@
   t)
 
 (defn normalize-params
-  "Accept `[[arg type] ...]` or the flat `[arg type arg type ...]`."
+  "Accept only jankifier's canonical `[[arg type] ...]` parameter form."
   [params where]
-  (cond
-    (and (vector? params) (every? vector? params)) params
-    (and (vector? params) (even? (count params)))
-    (mapv (fn [[n t]] [n t]) (partition 2 params))
-    :else
-    (throw (ex-info (str "Schema params are [arg type ...] or [[arg type] ...] in " where)
+  (if (and (vector? params) (every? vector? params))
+    params
+    (throw (ex-info (str "Schema params must use canonical [[arg type] ...] form in " where)
                     {:params params :where where}))))
 
 (defn validate-params!
@@ -100,12 +135,117 @@
     (doseq [[_ t] params] (validate-type! t where))
     params))
 
+(defn cstruct-fields [d]
+  (mapv (fn [f] [(keyword (name (:name f))) (:type f)]) (:fields d)))
+
+(defn cstruct-methods [d]
+  (->> (:methods d)
+       (remove (fn [m] (= :void (get-in m [:ret :type]))))
+       (mapv (fn [m]
+               (concat [(keyword (name (:name m)))
+                        (get-in m [:ret :type])
+                        (mapv (fn [a]
+                                [(keyword (name (:name a))) (:type a)])
+                              (:args m))]
+                       (:body m))))))
+
+(defn register-cstruct!
+  "Register the Lean model for a `defcstruct` var from its
+  `:jankifier/struct` metadata."
+  [name ns]
+  (let [v (resolve (symbol (str ns "/" name)))
+        d (when v (:jankifier/struct (meta v)))]
+    (when-not d
+      (throw (ex-info (str "No defcstruct metadata for " ns "/" name)
+                      {:name name :ns ns})))
+    (register-struct! name (cstruct-fields d) (cstruct-methods d))))
+
+(defn raw-structs
+  []
+  (if-let [v (resolve 'jank2lean.host/raw-structs)]
+    (read-string (v))
+    []))
+
+(defn derived-structs
+  [base]
+  (filter (fn [d] (some (fn [b] (= (str b) (str (:cpp-name base)))) (:bases d)))
+          (raw-structs)))
+
+(defn normalize-method-body [m]
+  (update m :body
+          (fn [b]
+            (if (and (seq? b) (not (seq? (first b))))
+              (list b)
+              b))))
+
+(defn register-variant!
+  [lean-name base derived]
+  (swap! variants assoc (str lean-name)
+         {:name lean-name
+          :methods (mapv normalize-method-body (:methods base))
+          :variants (mapv (fn [d]
+                            (update d :methods
+                                    (fn [ms] (mapv normalize-method-body ms))))
+                          derived)}))
+
+(defn cpp-type-name [t]
+  (let [s (str t)
+        s (if (str/starts-with? s "cpp/") (subs s 4) s)]
+    (str/replace s "." "::")))
+
+(defn register-cpp-struct!
+  [lean-name cpp-name ns]
+  (let [all (raw-structs)
+        r (some (fn [d] (when (= (str (:cpp-name d)) (str cpp-name)) d)) all)]
+    (when-not r
+      (throw (ex-info (str "No cpp/raw struct for " cpp-name)
+                      {:name lean-name :cpp-name cpp-name :ns ns})))
+    (let [derived (derived-structs r)]
+      (if (and (seq derived)
+               (some (fn [m] (:virtual m)) (:methods r)))
+        (register-variant! lean-name r derived)
+        (register-struct! lean-name (:fields r)
+                          (mapv (fn [m]
+                                  (list (:name m) (:ret m) (:args m)
+                                        (:body m)))
+                                (:methods r)))))))
+
+(defn ensure-cstruct-type!
+  [t ns seen]
+  (cond
+    (symbol? t)
+    (let [k (str ns "/" (name t))]
+      (when-not (contains? (deref seen) k)
+        (swap! seen conj k)
+        (let [v (resolve (symbol k))
+              d (when v (:jankifier/struct (meta v)))]
+          (when d
+            (register-cstruct! t ns)
+            (doseq [[_ ft] (cstruct-fields d)]
+              (ensure-cstruct-type! ft (str (:ns d)) seen))))))
+    (and (vector? t) (or (= :* (first t)) (= :ptr (first t))))
+    (if (= :ptr (first t))
+      (ensure-cstruct-type! (second t) ns seen)
+      (let [lean (lean-type-name t)
+            cpp (cpp-type-name (second t))
+            k (str ns "/" lean)]
+        (when-not (contains? (deref seen) k)
+          (swap! seen conj k)
+          (register-cpp-struct! lean cpp ns))))))
+
+(defn ensure-cstruct-types!
+  [params ret ns]
+  (let [seen (atom #{})]
+    (doseq [[_ t] params] (ensure-cstruct-type! t ns seen))
+    (when ret (ensure-cstruct-type! ret ns seen))))
+
 (defn register!
   "Attach a single arity schema to the var `name` in namespace `ns`."
   [name ns params ret]
   (let [key (schema-key name ns)
         params (validate-params! params key)
         arity (count params)]
+    (ensure-cstruct-types! params ret ns)
     (when ret (validate-type! ret key))
     (swap! schemas assoc key {:arities {arity {:params params :ret ret}}})
     key))
@@ -118,6 +258,7 @@
         entries (map (fn [spec]
                        (let [params (validate-params! (first spec) key)
                              ret (second spec)]
+                         (ensure-cstruct-types! params ret ns)
                          (when ret (validate-type! ret key))
                          [(count params) {:params params :ret ret}]))
                      specs)]
@@ -147,6 +288,17 @@
   "The Lean model type registered for parameter `p` of `key` at `arity`."
   [key p arity]
   (lean-type-name (param-hint key p arity)))
+
+(defn lean-param-hint-at
+  "Like `lean-param-hint`, but falls back to the parameter at `index` when the
+  registered name does not match (e.g. analyzer-renamed destructuring params)."
+  [key index p arity]
+  (let [a (get (:arities (schema-for key)) arity)]
+    (when a
+      (let [ps (:params a)
+            by-name (some (fn [[n t]] (when (= (name n) (name p)) t)) ps)
+            by-pos (when (< index (count ps)) (second (nth ps index)))]
+        (lean-type-name (or by-name by-pos))))))
 
 (defn lean-ret-hint
   "The Lean model type registered for `key` at `arity`."

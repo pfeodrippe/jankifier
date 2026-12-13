@@ -1,5 +1,10 @@
 #include "jank_kernel.hpp"
 
+#include <clang-c/Index.h>
+#include <algorithm>
+#include <unordered_map>
+#include <vector>
+
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/cons.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
@@ -75,6 +80,7 @@ namespace {
    * "ns/name". The model builder walks this at theorem-call time, so
    * redefining a function in the REPL automatically changes the model. */
   std::unordered_map<std::string, std::string> g_defs;
+  std::vector<std::string> g_cpp_raw;
 
   jank::runtime::object_ref eof_sentinel() {
     static jank::runtime::object_ref sentinel{
@@ -120,6 +126,8 @@ namespace {
     return { printed.data(), printed.size() };
   }
 
+  std::string to_std(jank::runtime::object_ref const o);
+
   void capture_form(jank::runtime::object_ref const form, std::string const &code,
                     std::string &tracked_ns, std::vector<std::string> *keys = nullptr) {
     if(form.is_nil() || !form.has_behavior(jank::runtime::object_behavior::sequence_like)) {
@@ -136,6 +144,13 @@ namespace {
         if(!name.is_nil()) {
           tracked_ns.assign(name->name.data(), name->name.size());
         }
+      }
+      return;
+    }
+    if(head->name == "raw" && head->ns == "cpp") {
+      auto const rest{ form.next() };
+      if(!rest.is_nil()) {
+        g_cpp_raw.push_back(to_std(rest.first()));
       }
       return;
     }
@@ -599,6 +614,346 @@ namespace lean_kernel {
       return jstr("");
     }
     return jstr(it->second);
+  }
+
+  namespace {
+    std::string cxstr(CXString const &s) {
+      auto const c{ clang_getCString(s) };
+      std::string out{ c ? c : "" };
+      clang_disposeString(s);
+      return out;
+    }
+
+    std::string cpp_type_keyword(std::string const &t) {
+      if(!t.empty() && t.back() == '*') {
+        auto base{ t.substr(0, t.size() - 1) };
+        while(!base.empty() && (base.back() == ' ' || base.back() == '\t')) {
+          base.pop_back();
+        }
+        auto const inner{ cpp_type_keyword(base) };
+        if(!inner.empty()) { return "[:ptr " + inner + "]"; }
+        return "";
+      }
+      if(t == "double") return ":f64";
+      if(t == "float") return ":f32";
+      if(t == "int") return ":i32";
+      if(t == "unsigned int") return ":u32";
+      if(t == "long") return ":i64";
+      if(t == "unsigned long") return ":u64";
+      if(t == "long long") return ":i64";
+      if(t == "unsigned long long") return ":u64";
+      if(t == "short") return ":i16";
+      if(t == "unsigned short") return ":u16";
+      if(t == "char") return ":char";
+      if(t == "bool") return ":bool";
+      return "";
+    }
+
+    std::string template_type_name(std::string const &t) {
+      if(t == "double") return "Double";
+      if(t == "float") return "Float";
+      if(t == "int") return "Int";
+      if(t == "unsigned int") return "UInt";
+      if(t == "long") return "Long";
+      if(t == "unsigned long") return "ULong";
+      if(t == "bool") return "Bool";
+      std::string out;
+      for(char c : t) {
+        if(std::isalnum(static_cast<unsigned char>(c))) { out += c; }
+      }
+      return out;
+    }
+
+    std::string cpp_qualified_name(CXCursor c) {
+      std::string out{ cxstr(clang_getCursorSpelling(c)) };
+      auto parent{ clang_getCursorSemanticParent(c) };
+      while(clang_getCursorKind(parent) == CXCursor_Namespace) {
+        auto const n{ cxstr(clang_getCursorSpelling(parent)) };
+        if(!n.empty()) { out = n + "::" + out; }
+        parent = clang_getCursorSemanticParent(parent);
+      }
+      return out;
+    }
+
+    struct raw_struct {
+      std::string name;
+      std::string cpp_name;
+      std::vector<std::string> bases;
+      std::vector<std::pair<std::string, std::string>> fields;
+      std::vector<std::string> methods;
+      bool has_destructor{ false };
+    };
+
+    std::string token_expr(CXTranslationUnit tu, CXCursor expr) {
+      CXToken *tokens{};
+      unsigned n{};
+      clang_tokenize(tu, clang_getCursorExtent(expr), &tokens, &n);
+      std::vector<std::string> ts;
+      for(unsigned i{}; i < n; ++i) {
+        ts.push_back(cxstr(clang_getTokenSpelling(tu, tokens[i])));
+      }
+      clang_disposeTokens(tu, tokens, n);
+      if(ts.size() == 3 && ts[0] == "this" && ts[1] == "->") {
+        return ts[2];
+      }
+      if(ts.size() == 1) {
+        return ts[0];
+      }
+      if(ts.size() == 3) {
+        auto const op{ ts[1] };
+        if(op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+           op == "<" || op == ">" || op == "==" || op == "!=") {
+          return "(" + op + " " + ts[0] + " " + ts[2] + ")";
+        }
+      }
+      return "";
+    }
+
+    struct body_ctx {
+      CXTranslationUnit tu;
+      std::string body;
+    };
+
+    struct root_ctx {
+      CXTranslationUnit tu;
+      std::vector<raw_struct> *structs;
+      std::vector<CXCursor> templates;
+    };
+
+    struct field_ctx {
+      raw_struct *s;
+      CXTranslationUnit tu;
+    };
+
+    CXChildVisitResult body_expr_visit(CXCursor c, CXCursor, CXClientData d) {
+      auto *ctx{ static_cast<body_ctx *>(d) };
+      ctx->body = token_expr(ctx->tu, c);
+      return CXChildVisit_Break;
+    }
+
+    CXChildVisitResult body_return_visit(CXCursor c, CXCursor, CXClientData d) {
+      if(clang_getCursorKind(c) == CXCursor_ReturnStmt) {
+        clang_visitChildren(c, body_expr_visit, d);
+        return CXChildVisit_Break;
+      }
+      return CXChildVisit_Recurse;
+    }
+
+    using subst_map = std::unordered_map<std::string, std::string>;
+
+    std::string substituted_type(subst_map const &subst, std::string const &t) {
+      auto const it{ subst.find(t) };
+      return it == subst.end() ? t : it->second;
+    }
+
+    struct fill_ctx {
+      raw_struct *s;
+      CXTranslationUnit tu;
+      subst_map const *subst;
+    };
+
+    void fill_struct(CXCursor c, raw_struct &s, CXTranslationUnit tu,
+                     subst_map const &subst) {
+      fill_ctx fc{ &s, tu, &subst };
+      clang_visitChildren(c, [](CXCursor child, CXCursor, CXClientData d) {
+        auto *fc{ static_cast<fill_ctx *>(d) };
+        auto *rs{ fc->s };
+        auto const kind{ clang_getCursorKind(child) };
+        if(kind == CXCursor_CXXBaseSpecifier) {
+          auto const base_decl{ clang_getTypeDeclaration(clang_getCursorType(child)) };
+          auto base{ clang_Cursor_isNull(base_decl)
+                       ? cxstr(clang_getTypeSpelling(clang_getCursorType(child)))
+                       : cpp_qualified_name(base_decl) };
+          if(!base.empty()) { rs->bases.push_back(base); }
+        } else if(kind == CXCursor_FieldDecl) {
+          auto const name{ cxstr(clang_getCursorSpelling(child)) };
+          auto const ty{ cpp_type_keyword(substituted_type(
+                           *fc->subst,
+                           cxstr(clang_getTypeSpelling(clang_getCursorType(child))))) };
+          if(!name.empty() && !ty.empty()) { rs->fields.emplace_back(name, ty); }
+        } else if(kind == CXCursor_Destructor) {
+          rs->has_destructor = true;
+        } else if(kind == CXCursor_CXXMethod) {
+          auto const mname{ cxstr(clang_getCursorSpelling(child)) };
+          auto const ret{ cpp_type_keyword(substituted_type(
+                            *fc->subst,
+                            cxstr(clang_getTypeSpelling(clang_getCursorResultType(child))))) };
+          if(mname.empty() || ret.empty()) { return CXChildVisit_Continue; }
+          std::string args;
+          auto const nargs{ clang_Cursor_getNumArguments(child) };
+          for(int i{}; i < nargs; ++i) {
+            auto const a{ clang_Cursor_getArgument(child, static_cast<unsigned>(i)) };
+            auto const an{ cxstr(clang_getCursorSpelling(a)) };
+            auto const at{ cpp_type_keyword(substituted_type(
+                             *fc->subst,
+                             cxstr(clang_getTypeSpelling(clang_getCursorType(a))))) };
+            if(an.empty() || at.empty()) { return CXChildVisit_Continue; }
+            if(!args.empty()) { args += " "; }
+            args += "[" + an + " " + at + "]";
+          }
+          body_ctx bc{ fc->tu, "" };
+          clang_visitChildren(child, body_return_visit, &bc);
+          bool throws{ false };
+          clang_visitChildren(child, [](CXCursor cc, CXCursor, CXClientData d) {
+            auto *out{ static_cast<bool *>(d) };
+            if(clang_getCursorKind(cc) == CXCursor_CXXThrowExpr) { *out = true; }
+            return CXChildVisit_Recurse;
+          }, &throws);
+          rs->methods.push_back("{:name " + mname + " :ret " + ret +
+                                " :args [" + args + "] :body " +
+                                (bc.body.empty() ? std::string("nil") : bc.body) +
+                                " :virtual " +
+                                (clang_CXXMethod_isVirtual(child) ? "true" : "false") +
+                                " :throws " + (throws ? "true" : "false") + "}");
+        }
+        return CXChildVisit_Continue;
+      }, &fc);
+    }
+  }
+
+  jank::runtime::object_ref cpp_raw_structs() {
+    try {
+      std::string code;
+      for(auto const &r : g_cpp_raw) { code += r; code += "\n"; }
+      if(code.empty()) { return jstr("[]"); }
+      CXIndex idx{ clang_createIndex(0, 0) };
+      char const *args[]{ "-std=c++20", "-x", "c++" };
+      CXTranslationUnit tu{};
+      CXUnsavedFile unsaved{ "cpp_raw_input.cpp", code.c_str(), code.size() };
+      auto const err{ clang_parseTranslationUnit2(idx, "cpp_raw_input.cpp",
+                                                  args, 3, &unsaved, 1,
+                                                  CXTranslationUnit_None, &tu) };
+      if(err != CXError_Success || !tu) {
+        clang_disposeIndex(idx);
+        return jstr("[]");
+      }
+      std::vector<raw_struct> structs;
+      auto const root{ clang_getTranslationUnitCursor(tu) };
+      root_ctx rctx{ tu, &structs, {} };
+      clang_visitChildren(root, [](CXCursor c, CXCursor, CXClientData data) {
+        auto *rctx{ static_cast<root_ctx *>(data) };
+        auto *out{ rctx->structs };
+        auto const kind{ clang_getCursorKind(c) };
+        if(kind == CXCursor_Namespace) {
+          return CXChildVisit_Recurse;
+        }
+        if(kind == CXCursor_ClassTemplate) {
+          rctx->templates.push_back(c);
+          return CXChildVisit_Continue;
+        }
+        if(kind == CXCursor_TypeAliasDecl || kind == CXCursor_TypedefDecl) {
+          auto const loc{ clang_getCursorLocation(c) };
+          CXFile file{};
+          unsigned line{}, column{}, offset{};
+          clang_getFileLocation(loc, &file, &line, &column, &offset);
+          auto const file_name{ cxstr(clang_getFileName(file)) };
+          if(file_name.find("cpp_raw_input.cpp") == std::string::npos) {
+            return CXChildVisit_Continue;
+          }
+          auto const t{ clang_getCursorType(c) };
+          auto const canon{ clang_getCanonicalType(t) };
+          auto const nargs{ clang_Type_getNumTemplateArguments(canon) };
+          if(nargs <= 0) { return CXChildVisit_Continue; }
+          auto const decl{ clang_getTypeDeclaration(canon) };
+          CXCursor templ_decl{};
+          bool found_template{ false };
+          for(auto const t : rctx->templates) {
+            if(cxstr(clang_getCursorSpelling(t)) == cxstr(clang_getCursorSpelling(decl))) {
+              templ_decl = t;
+              found_template = true;
+              break;
+            }
+          }
+          if(!found_template) { return CXChildVisit_Continue; }
+          raw_struct s;
+          s.name = cxstr(clang_getCursorSpelling(c));
+          s.cpp_name = cpp_qualified_name(c);
+          subst_map subst;
+          std::vector<std::string> params;
+          auto const templ{ clang_getCursorSemanticParent(decl) };
+          if(clang_getCursorKind(templ) == CXCursor_ClassTemplate) {
+            clang_visitChildren(templ, [](CXCursor ch, CXCursor, CXClientData d) {
+              auto *ps{ static_cast<std::vector<std::string> *>(d) };
+              if(clang_getCursorKind(ch) == CXCursor_TemplateTypeParameter) {
+                ps->push_back(cxstr(clang_getCursorSpelling(ch)));
+              }
+              return CXChildVisit_Continue;
+            }, &params);
+          }
+          for(int i{}; i < nargs; ++i) {
+            auto const arg{ clang_Type_getTemplateArgumentAsType(canon, static_cast<unsigned>(i)) };
+            auto const arg_spelling{ cxstr(clang_getTypeSpelling(arg)) };
+            if(i < static_cast<int>(params.size())) {
+              subst[params[i]] = arg_spelling;
+            } else if(i == 0) {
+              subst["T"] = arg_spelling;
+            }
+          }
+          fill_struct(templ_decl, s, rctx->tu, subst);
+          if(!s.fields.empty() || !s.methods.empty()) {
+            out->push_back(std::move(s));
+          }
+          return CXChildVisit_Continue;
+        }
+        if(kind != CXCursor_StructDecl && kind != CXCursor_ClassDecl) {
+          return CXChildVisit_Continue;
+        }
+        auto const loc{ clang_getCursorLocation(c) };
+        CXFile file{};
+        unsigned line{}, column{}, offset{};
+        clang_getFileLocation(loc, &file, &line, &column, &offset);
+        auto const file_name{ cxstr(clang_getFileName(file)) };
+        if(file_name.find("cpp_raw_input.cpp") == std::string::npos) {
+          return CXChildVisit_Continue;
+        }
+        auto const parent{ clang_getCursorSemanticParent(c) };
+        auto const pk{ clang_getCursorKind(parent) };
+        if(pk == CXCursor_StructDecl || pk == CXCursor_ClassDecl) {
+          return CXChildVisit_Continue;
+        }
+        raw_struct s;
+        s.name = cxstr(clang_getCursorSpelling(c));
+        if(s.name.empty()) { return CXChildVisit_Continue; }
+        s.cpp_name = cpp_qualified_name(c);
+        fill_struct(c, s, rctx->tu, {});
+        if(!s.fields.empty() || !s.methods.empty() || !s.bases.empty()) {
+          out->push_back(std::move(s));
+        }
+        if(!s.fields.empty() || !s.methods.empty() || !s.bases.empty()) {
+          out->push_back(std::move(s));
+        }
+        return CXChildVisit_Continue;
+      }, &rctx);
+      clang_disposeTranslationUnit(tu);
+      clang_disposeIndex(idx);
+      std::string out{ "[" };
+      bool first_s{ true };
+      for(auto const &s : structs) {
+        if(!first_s) { out += " "; }
+        first_s = false;
+        out += "{:name " + s.name + " :cpp-name \"" + s.cpp_name + "\" :bases [";
+        for(size_t i{}; i < s.bases.size(); ++i) {
+          if(i) { out += " "; }
+          out += "\"" + s.bases[i] + "\"";
+        }
+        out += "] :fields [";
+        for(size_t i{}; i < s.fields.size(); ++i) {
+          if(i) { out += " "; }
+          out += "[" + s.fields[i].first + " " + s.fields[i].second + "]";
+        }
+        out += "] :has-destructor " + std::string(s.has_destructor ? "true" : "false") +
+               " :methods [";
+        for(size_t i{}; i < s.methods.size(); ++i) {
+          if(i) { out += " "; }
+          out += s.methods[i];
+        }
+        out += "]}";
+      }
+      out += "]";
+      return jstr(out);
+    } catch(std::exception const &) {
+      return jstr("[]");
+    }
   }
 
   jank::runtime::object_ref mk_const(jank::runtime::object_ref name,
