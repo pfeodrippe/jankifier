@@ -1,0 +1,52 @@
+(ns raft-linearizable-run
+  (:require [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.linearizable :as linearizable]))
+
+(defn show [label value]
+  (println label value))
+
+(let [serial [{:process :p1 :op :write :value 1 :start 0 :end 1}
+              {:process :p2 :op :read :value 1 :start 2 :end 3}]
+      bad [{:process :p1 :op :write :value 1 :start 0 :end 1}
+           {:process :p2 :op :read :value 2 :start 2 :end 3}]]
+  (show "raft-linearizable-serial:" (linearizable/linearizable? 0 serial))
+  (show "raft-linearizable-bad:" (linearizable/linearizable? 0 bad)))
+
+(let [now (atom 0)
+      clock (fn [] (deref now))
+      net (transport/memory-network)
+      mk (fn [id] (server/new-server id [1 2 3] net {:clock clock}))
+      servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))]
+  (loop [i 0]
+    (when (< i 40)
+      (swap! now + 20)
+      (doseq [s (vals servers)] (server/tick! s))
+      (doseq [s (vals servers)] (server/receive! s))
+      (recur (inc i))))
+  (let [leader (first (filter server/leader? (vals servers)))]
+    (when leader
+      (let [start (deref now)]
+        (doseq [id [1 2 3]]
+          (server/submit-client! leader id id
+                                 {:op :write :value (* 10 id)}))
+        (loop [i 0]
+          (when (< i 80)
+            (swap! now + 20)
+            (doseq [s (vals servers)] (server/tick! s))
+            (doseq [s (vals servers)] (server/receive! s))
+            (recur (inc i))))
+        (let [end (deref now)
+              writes (map (fn [id]
+                            {:process id
+                             :op :write
+                             :value (* 10 id)
+                             :start start
+                             :end end})
+                          [1 2 3])
+              read-value (:value (last (server/committed-commands leader)))
+              read {:process 4 :op :read :value read-value
+                    :start (+ end 1) :end (+ end 2)}
+              history (conj (vec writes) read)]
+          (show "raft-linearizable-raft-history:" history)
+          (show "raft-linearizable-raft:" (linearizable/linearizable? 0 history)))))))

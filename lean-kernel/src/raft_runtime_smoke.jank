@@ -1,0 +1,73 @@
+(ns raft-runtime-smoke
+  (:require [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.storage :as storage]))
+
+(defn show [label value]
+  (println label value))
+
+(let [now (atom 0)
+      clock (fn [] (deref now))
+      net (transport/memory-network)
+      mk (fn [id] (server/new-server id [1 2 3] net
+                                     {:clock clock
+                                      :persist-path (str "/tmp/raft-server-" id ".edn")}))
+      servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))]
+  (loop [i 0]
+    (when (< i 40)
+      (swap! now + 20)
+      (doseq [s (vals servers)] (server/tick! s))
+      (doseq [s (vals servers)] (server/receive! s))
+      (recur (inc i))))
+  (let [leaders (filter server/leader? (vals servers))
+        leader (first leaders)]
+    (show "raft-runtime-leaders:" (map (fn [s] (:id s)) leaders))
+    (when leader
+      (show "raft-runtime-submit:" (server/submit! leader :runtime-a)))
+    (loop [i 0]
+      (when (< i 20)
+        (swap! now + 20)
+        (doseq [s (vals servers)] (server/tick! s))
+        (doseq [s (vals servers)] (server/receive! s))
+        (recur (inc i))))
+    (show "raft-runtime-logs:" (map (fn [s] [(:id s) (map :command (rest (:log (deref (:state s)))))]) (vals servers)))
+    (show "raft-runtime-committed:" (map (fn [s] [(:id s) (server/committed-commands s)]) (vals servers)))
+    (show "raft-runtime-persisted:" (map (fn [s] [(:id s) (storage/snapshot-commands (storage/latest-state! (:persist-path s)))]) (vals servers)))
+    (when leader
+      (server/stop! leader)
+      (loop [i 0]
+        (when (< i 40)
+          (swap! now + 20)
+          (doseq [s (vals servers)] (server/tick! s))
+          (doseq [s (vals servers)] (server/receive! s))
+          (recur (inc i))))
+      (let [alive (filter server/alive? (vals servers))
+            leaders2 (filter server/leader? alive)
+            leader2 (first leaders2)]
+        (show "raft-runtime-failover-leaders:" (map (fn [s] (:id s)) leaders2))
+        (when leader2
+          (show "raft-runtime-failover-submit:" (server/submit! leader2 :runtime-b)))
+        (loop [i 0]
+          (when (< i 40)
+            (swap! now + 20)
+            (doseq [s alive] (server/tick! s))
+            (doseq [s alive] (server/receive! s))
+            (recur (inc i))))
+        (show "raft-runtime-failover-logs:"
+              (map (fn [s] [(:id s) (map :command (rest (:log (deref (:state s)))))])
+                   alive))
+        (show "raft-runtime-failover-committed:"
+              (map (fn [s] [(:id s) (server/committed-commands s)]) alive))
+        (when leader2
+          (server/compact! leader2 (:commit-index (deref (:state leader2))))
+          (show "raft-runtime-snapshot:" (server/snapshot leader2))
+          (server/add-peer! leader2 4)
+          (show "raft-runtime-membership-add:" (server/membership leader2))
+          (server/remove-peer! leader2 4)
+          (show "raft-runtime-membership-remove:" (server/membership leader2)))
+        (show "raft-runtime-leader-state:"
+              (map (fn [s] [(:id s) (:current-term (deref (:state s)))
+                            (:commit-index (deref (:state s)))
+                            (:match (deref (:state s)))
+                            (:next (deref (:state s)))])
+                   alive))))))

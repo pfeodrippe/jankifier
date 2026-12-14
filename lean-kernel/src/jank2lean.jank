@@ -1,5 +1,6 @@
 (ns jank2lean
-  (:require [jank2lean.runtime :as runtime]))
+  (:require [jank2lean.runtime :as runtime]
+            [clojure.walk :as walk]))
 
 ;; Public theorem library. Users require/alias this namespace:
 ;;
@@ -217,6 +218,45 @@
   (list 'jank2lean.runtime/prove-runtime!
         (list 'quote theorem) proof (str *ns*)))
 
+(defn theorem-symbol
+  "Normalize a theorem parameter to the definition symbol the translator uses.
+  Accepts a symbol or a var; rejects runtime values that have no definition."
+  [x]
+  (cond
+    (symbol? x) x
+    (var? x) (symbol (subs (str x) 2))
+    :else (throw (str "theorem parameter must be a symbol or var: " x))))
+
+(defn theorem-substitute
+  "Replace symbols in theorem data using `replacements`."
+  [form replacements]
+  (walk/postwalk
+    (fn [x]
+      (if (contains? replacements x)
+        (theorem-symbol (get replacements x))
+        x))
+    form))
+
+(defmacro deftheorem
+  "Define a normal jank function that returns theorem data. `params` are
+  compile-time symbols; each occurrence of a parameter in `body` is replaced
+  by the symbol passed at the call site. The body stays symbolic data."
+  [name params & body]
+  (let [template (first body)
+        pairs (mapcat (fn [p] [(list 'quote p) p]) params)]
+    `(defn ~name ~params
+       (theorem-substitute '~template (hash-map ~@pairs)))))
+
+(defmacro prove-theorem!
+  "Prove an already-built theorem value, e.g. `(prove-theorem! (foo 'raft.core/bar) proof)`."
+  [theorem proof]
+  (list 'jank2lean.runtime/prove-runtime! theorem proof (str *ns*)))
+
+(defmacro have-theorem
+  "Introduce a local hypothesis whose type is an already-built theorem value."
+  [name theorem proof]
+  (list 'list :have (list 'quote name) theorem proof))
+
 (defmacro prove-with!
   "Low-level variant of prove! that prepends a raw Lean context string before the generated theorem. Prefer prove! and prove-with-imports!; this is the escape hatch for hand-written Lean declarations. Returns a structured result map."
   [context theorem proof]
@@ -312,6 +352,19 @@
           (list 'swap! 'jank2lean.runtime/measure-proofs 'assoc k proof)
           (list 'quote mname))))
 
+(defmacro defrecursion-measure
+  "Attach a user-supplied termination measure to named recursion. The measure
+  is an expression over the function parameters and is emitted as Lean's
+  `termination_by`; `decreasing_by` uses omega and Nat division/mod lemmas.
+
+    (defrecursion-measure f (- 10 n))"
+  [fname measure]
+  (let [k (if (namespace fname) (str fname) (str *ns* "/" (name fname)))]
+    (list 'do
+          (list 'swap! 'jank2lean.runtime/named-measures 'assoc k
+                (list 'quote measure))
+          (list 'quote fname))))
+
 (defmacro with-measure-proof
   "Give a `loop` an explicit measure plus a registered decrease proof. The
   measure is evaluated with the loop bindings in scope; `measure-name` names a
@@ -330,6 +383,17 @@
           (list 'let ['jank2lean-measure measure
                       'jank2lean-measure-proof k]
                 (cons 'do body)))))
+
+(defmacro defdynamic
+  "Define a dynamic var and register its default for the model:
+    (defdynamic *x* 1)"
+  [name value]
+  (let [k (if (namespace name) (str name) (str *ns* "/" name))
+        dyn (with-meta name {:dynamic true})]
+    (list 'do
+          (list 'def dyn value)
+          (list 'swap! 'jank2lean.runtime/dynamic-defaults 'assoc k value)
+          (list 'quote name))))
 
 (defmacro defschema
   "Attach detached type schemas to the var `name`. A single arity uses
@@ -369,7 +433,7 @@
   are `(method ret [[arg type] ...] body)`."
   [name fields & methods]
   (list 'jank2lean.schema/register-struct!
-        (list 'quote name) (list 'quote fields) (list 'quote (vec methods))))
+        (list 'quote name) (list 'quote fields) (list 'quote (vec methods)) true))
 
 (defmacro prove-with-effects!
   "Like `prove!`, but allow the listed effect names at a boundary, e.g.
@@ -391,6 +455,52 @@
   [h prop & forms]
   (list 'list :by-cases (list 'quote h) (list 'quote prop)
         (cons 'list (cons :tactics forms))))
+
+(defmacro by-cases-with
+  "Split on `prop`, naming the hypothesis `h`, with a separate proof form for
+  the true and false branches."
+  [h prop yes no]
+  (list 'list :by-cases-with (list 'quote h) (list 'quote prop) yes no))
+
+(defmacro dsimp
+  "Reduce lets and projections in the goal without rewriting."
+  []
+  (list 'list :dsimp))
+
+(defmacro simp-all
+  "Simplify the goal and all hypotheses with the given lemmas or local hypotheses."
+  [& args]
+  (cons 'list (cons :simp-all (map (fn [a] (list 'quote a)) args))))
+
+(defmacro simp-at
+  "Simplify hypothesis `hyp` with the given lemmas or local hypotheses."
+  [hyp & args]
+  (cons 'list (cons :simp-at (cons (list 'quote hyp)
+                                   (map (fn [a] (list 'quote a)) args)))))
+
+(defmacro simp-only-all
+  "Simplify the goal and all hypotheses using only the given lemmas or local hypotheses."
+  [& args]
+  (cons 'list (cons :simp-only-all (map (fn [a] (list 'quote a)) args))))
+
+(defmacro split-at
+  "Split the first if/match in hypothesis `hyp`, then run `proof` on every resulting goal."
+  [hyp proof]
+  (list 'list :split-at (list 'quote hyp) proof))
+
+(defmacro exists-witness
+  "Close an existential goal with `witness` of type `ty`; the remaining equality is closed by simp with `lemmas`."
+  [ty witness & lemmas]
+  (cons 'list
+        (cons :exists-witness
+              (cons (list 'quote ty)
+                    (cons (list 'quote witness)
+                          (map (fn [l] (list 'quote l)) lemmas))))))
+
+(defmacro rw-all
+  "Rewrite the goal and all hypotheses with the given terms, left to right."
+  [& terms]
+  (cons 'list (cons :rw-all (map (fn [a] (list 'quote a)) terms))))
 
 (defmacro tactics
   "Sequence proof forms. The forms are evaluated by the proof macros and become one tactic block."
@@ -446,6 +556,16 @@
   "Apply the given proof forms to every current goal."
   [& forms]
   (cons 'list (cons :all-goals forms)))
+
+(defmacro split
+  "Split the goal (if/match/and/iff) into subgoals."
+  []
+  (list 'list :split))
+
+(defmacro split-ifs
+  "Case-split every if-then-else in the goal."
+  []
+  (list 'list :split-ifs))
 
 (defmacro exact
   "Close the goal with the jank term `term`."
@@ -507,3 +627,9 @@
   "Unfold the named definitions in the goal."
   [& names]
   (cons 'list (cons :unfold (map (fn [n] (list 'quote n)) names))))
+
+(defmacro unfold-at
+  "Unfold the named definitions in hypothesis `hyp`."
+  [hyp & names]
+  (cons 'list (cons :unfold-at (cons (list 'quote hyp)
+                                      (map (fn [n] (list 'quote n)) names)))))

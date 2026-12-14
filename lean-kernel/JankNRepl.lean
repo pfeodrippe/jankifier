@@ -11,6 +11,9 @@ opaque jankEvalFile (path : String) : IO String
 @[extern "l_jankSetEnv"]
 opaque jankSetEnv (env : @& Lean.Kernel.Environment) : IO Unit
 
+@[extern "l_jankSetModulePath"]
+opaque jankSetModulePath (path : String) : IO Unit
+
 @[extern "l_jankSetHostEnv"]
 opaque jankSetHostEnv (env : @& Environment) : IO Unit
 
@@ -33,6 +36,7 @@ unsafe def readPort : IO String := do
 unsafe def main : IO Unit := do
   let env ← Lean.importModules #[{ module := `Init }, { module := `Init, isMeta := true }] {} 0
   jankSetEnv env.toKernelEnv
+  jankSetModulePath "/Users/pfeodrippe/dev/jankifier/src:/Users/pfeodrippe/dev/jank/compiler+runtime/src/jank"
   let _ ← jankEvalFile "src/jank2lean/runtime.jank"
   let _ ← jankEvalFile "src/jank2lean/host.jank"
   let _ ← jankEvalFile "src/jank2lean.jank"

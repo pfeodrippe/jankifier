@@ -1,0 +1,452 @@
+(ns raft.core
+  "Pure Raft state machine: terms, votes, log matching, commit advancement.")
+
+(declare apply-committed-clients request-key request-seen?)
+
+(defn entry [term index command]
+  {:term term :index index :command command})
+
+(defn initial-log []
+  [(entry 0 0 nil)])
+
+(defn empty-peer-map []
+  {})
+
+(defn new-state [id peers]
+  {:id id
+   :peers (vec peers)
+   :current-term 0
+   :voted-for 0
+   :log (initial-log)
+   :commit-index 0
+   :snapshot-index 0
+   :snapshot-term 0
+   :snapshot-commands []
+   :client-results {}
+   :role :follower
+   :leader 0
+   :votes []
+   :match (empty-peer-map)
+   :next (empty-peer-map)})
+
+(defn missing-entry []
+  (entry 0 -1 0))
+
+(defn last-entry [log]
+  (reduce (fn [last e] e) (missing-entry) log))
+
+(defn last-index [log]
+  (:index (last-entry log)))
+
+(defn last-term [log]
+  (:term (last-entry log)))
+
+(defn entry-at [log i]
+  (reduce
+    (fn [found e]
+      (if (= (:index e) i) e found))
+    (missing-entry)
+    log))
+
+(defn quorum [peers]
+  (inc (quot (count peers) 2)))
+
+(defn member? [xs x]
+  (pos? (count (filter (fn [v] (= v x)) xs))))
+
+(defn add-vote [votes id]
+  (if (member? votes id)
+    votes
+    (conj votes id)))
+
+(defn add-vote-acc [acc v]
+  (add-vote acc v))
+
+(defn distinct-votes [votes]
+  (reduce add-vote-acc [] votes))
+
+(defn majority? [peers votes]
+  (>= (count (distinct-votes votes)) (quorum peers)))
+
+(defn up-to-date? [state term index]
+  (let [lt (last-term (:log state))
+        li (last-index (:log state))]
+    (or (> term lt)
+        (and (= term lt) (>= index li)))))
+
+(defn vote-request [from to term candidate-id last-log-index last-log-term]
+  {:type :request-vote
+   :from from
+   :to to
+   :term term
+   :candidate-id candidate-id
+   :last-log-index last-log-index
+   :last-log-term last-log-term})
+
+(defn reply-vote [from to term granted]
+  {:type :request-vote-response
+   :from from
+   :to to
+   :term term
+   :granted granted})
+
+(defn vote-next-term [current term]
+  (if (> term current) term current))
+
+(defn vote-advance-state [state term]
+  (let [current (:current-term state)
+        advanced (> term current)]
+    (assoc state
+           :current-term (vote-next-term current term)
+           :voted-for (if advanced 0 (:voted-for state))
+           :role (if advanced :follower (:role state))
+           :leader (if advanced 0 (:leader state)))))
+
+(defn vote-grant-condition? [state msg]
+  (let [term (:term msg)
+        current (:current-term state)
+        s (vote-advance-state state term)]
+    (and (not (< term current))
+         (or (zero? (:voted-for s))
+             (= (:voted-for s) (:candidate-id msg)))
+         (up-to-date? s (:last-log-term msg) (:last-log-index msg)))))
+
+(defn request-vote-granted? [state msg]
+  (vote-grant-condition? state msg))
+
+(defn request-vote-state [state msg]
+  (if (vote-grant-condition? state msg)
+    (assoc (vote-advance-state state (:term msg))
+           :voted-for (:candidate-id msg)
+           :role :follower
+           :leader 0)
+    (vote-advance-state state (:term msg))))
+
+(defn handle-request-vote [state msg]
+  (let [s (request-vote-state state msg)]
+    {:state s
+     :reply (reply-vote (:id state) (:from msg)
+                        (:current-term s)
+                        (request-vote-granted? state msg))}))
+
+(defn append-request [from to term leader-id prev-log-index prev-log-term entries leader-commit]
+  {:type :append-entries
+   :from from
+   :to to
+   :term term
+   :leader-id leader-id
+   :prev-log-index prev-log-index
+   :prev-log-term prev-log-term
+   :entries entries
+   :leader-commit leader-commit})
+
+(defn reply-append [from to term success match-index]
+  {:type :append-entries-response
+   :from from
+   :to to
+   :term term
+   :success success
+   :match-index match-index})
+
+(defn merge-entry [log e]
+  (let [i (:index e)
+        old (entry-at log i)]
+    (if (and (not= (:index old) -1)
+             (= (:term old) (:term e)))
+      log
+      (conj (vec (filter (fn [x] (< (:index x) i)) log)) e))))
+
+(defn merge-log [base entries]
+  (reduce merge-entry base entries))
+
+(defn append-entries-state [state msg]
+  (let [term (:term msg)
+        current (:current-term state)]
+    (if (< term current)
+      state
+      (let [s (assoc state
+                     :current-term term
+                     :role :follower
+                     :leader (:leader-id msg))
+            prev (:prev-log-index msg)
+            prev-term (:prev-log-term msg)
+            existing (entry-at (:log s) prev)]
+        (if (or (= (:index existing) -1)
+                (not= (:term existing) prev-term))
+          s
+          (let [entries (:entries msg)
+                base (vec (filter (fn [e] (<= (:index e) prev)) (:log s)))
+                log (merge-log base entries)
+                last-new (last-index log)
+                commit (min (:leader-commit msg) last-new)
+                s2 (assoc s
+                          :log log
+                          :commit-index (max (:commit-index s) commit))]
+            s2))))))
+
+(defn append-entries-reply [state msg]
+  (let [term (:term msg)
+        current (:current-term state)]
+    (if (< term current)
+      (reply-append (:id state) (:from msg) current false 0)
+      (let [s (assoc state
+                     :current-term term
+                     :role :follower
+                     :leader (:leader-id msg))
+            prev (:prev-log-index msg)
+            prev-term (:prev-log-term msg)
+            existing (entry-at (:log s) prev)]
+        (if (or (= (:index existing) -1)
+                (not= (:term existing) prev-term))
+          (reply-append (:id state) (:from msg) term false (last-index (:log s)))
+          (reply-append (:id state) (:from msg) term true
+                        (last-index (:log (append-entries-state state msg)))))))))
+
+(defn commit-clients [state old-commit]
+  (apply-committed-clients state old-commit (:commit-index state)))
+
+(defn handle-append-entries [state msg]
+  (let [s (append-entries-state state msg)]
+    {:state (commit-clients s (:commit-index state))
+     :reply (append-entries-reply state msg)}))
+
+(defn become-candidate [state]
+  (let [term (inc (:current-term state))]
+    (assoc state
+           :current-term term
+           :role :candidate
+           :voted-for (:id state)
+           :leader 0
+           :votes [(:id state)]
+           :match {}
+           :next {})))
+
+(defn become-leader [state]
+  (let [peers (:peers state)
+        li (last-index (:log state))
+        match (reduce (fn [m p]
+                        (assoc m p (if (= p (:id state)) li 0)))
+                      (empty-peer-map) peers)
+        next (reduce (fn [m p] (assoc m p (inc li)))
+                     (empty-peer-map) peers)]
+    (assoc state
+           :current-term (:current-term state)
+           :role :leader
+           :leader (:id state)
+           :votes (:votes state)
+           :match match
+           :next next)))
+
+(defn request-key [client-id request-id]
+  [client-id request-id])
+
+(defn request-seen? [state client-id request-id]
+  (let [k (request-key client-id request-id)]
+    (or (contains? (:client-results state) k)
+        (some (fn [e]
+                (and (= client-id (:client-id e))
+                     (= request-id (:request-id e))))
+              (:log state)))))
+
+(defn apply-committed-clients [state from to]
+  (let [entries (filter (fn [e]
+                          (and (> (:index e) from)
+                               (<= (:index e) to)
+                               (some? (:client-id e))
+                               (some? (:request-id e))))
+                        (:log state))]
+    (assoc state :client-results
+           (reduce (fn [m e]
+                     (assoc m (request-key (:client-id e) (:request-id e))
+                            (:command e)))
+                   (:client-results state)
+                   entries))))
+
+(defn append-command [state command]
+  (let [i (inc (last-index (:log state)))]
+    (assoc state
+           :log (conj (:log state) (entry (:current-term state) i command))
+           :match (assoc (:match state) (:id state) i))))
+
+(defn append-client-command [state client-id request-id command]
+  (if (request-seen? state client-id request-id)
+    state
+    (let [i (inc (last-index (:log state)))
+          e (assoc (entry (:current-term state) i command)
+                   :client-id client-id
+                   :request-id request-id)]
+      (assoc state
+             :log (conj (:log state) e)
+             :match (assoc (:match state) (:id state) i)))))
+
+(defn client-result [state client-id request-id]
+  (get (:client-results state) (request-key client-id request-id)))
+
+(defn match-values [match]
+  (map (fn [p] (nth p 1)) match))
+
+(defn match-top [values]
+  (reduce (fn [m v] (max m v)) 0 values))
+
+(defn count-at-least [values x]
+  (count (filter (fn [v] (>= v x)) values)))
+
+(defn commit-candidate [peers match]
+  (let [values (match-values match)
+        q (quorum peers)]
+    (reduce (fn [best v]
+              (if (and (>= (count-at-least values v) q)
+                       (> v best))
+                v
+                best))
+            0
+            values)))
+
+(defn commit-index-next [commit current-term candidate candidate-term]
+  (max commit
+       (if (and (>= candidate commit)
+                (>= candidate 1)
+                (= candidate-term current-term))
+         candidate
+         commit)))
+
+(defn advance-commit-to [state candidate]
+  (let [old (:commit-index state)
+        next (commit-index-next old
+                                (:current-term state)
+                                candidate
+                                (:term (entry-at (:log state) candidate)))
+        base (if (= next old)
+               state
+               (apply-committed-clients state old next))]
+    (assoc base
+           :current-term (:current-term state)
+           :commit-index (max old next))))
+
+(defn advance-commit [state]
+  (advance-commit-to state
+                     (commit-candidate (:peers state) (:match state))))
+
+(defn append-response-state [state term success from match-index]
+  (let [s (if (> term (:current-term state))
+            (assoc state :current-term term :role :follower :leader 0)
+            state)]
+    (if (or (not= (:role s) :leader) (not success))
+      s
+      (advance-commit (assoc s :match (assoc (:match s) from match-index))))))
+
+(defn handle-append-response [state msg]
+  (append-response-state state (:term msg) (:success msg)
+                         (:from msg) (:match-index msg)))
+
+(defn vote-response-state [state term granted from]
+  (if (or (not= (:role state) :candidate)
+          (not granted)
+          (not= term (:current-term state)))
+    state
+    (let [votes (add-vote (:votes state) from)]
+      (if (majority? (:peers state) votes)
+        (become-leader (assoc state :votes votes))
+        (assoc state :votes votes)))))
+
+(defn handle-vote-response [state msg]
+  (vote-response-state state (:term msg) (:granted msg) (:from msg)))
+
+(defn commit? [state index]
+  (<= index (:commit-index state)))
+
+(defn committed-entries [state]
+  (filter (fn [e] (<= (:index e) (:commit-index state))) (:log state)))
+
+(defn snapshot [state]
+  {:index (:snapshot-index state)
+   :term (:snapshot-term state)
+   :commands (:snapshot-commands state)})
+
+(defn compact! [state index]
+  (if (or (< index (:snapshot-index state))
+          (> index (:commit-index state)))
+    state
+    (let [e (entry-at (:log state) index)
+          kept (vec (filter (fn [x] (>= (:index x) index)) (:log state)))]
+      (if (= (:index e) -1)
+        state
+        (assoc state
+               :snapshot-index index
+               :snapshot-term (:term e)
+               :snapshot-commands (vec (remove nil?
+                                         (map :command
+                                              (filter (fn [x] (<= (:index x) index))
+                                                      (:log state)))))
+               :log kept)))))
+
+(defn add-peer [state peer]
+  (if (some (fn [p] (= p peer)) (:peers state))
+    state
+    (assoc state :peers (conj (:peers state) peer))))
+
+(defn remove-peer [state peer]
+  (if (= peer (:id state))
+    state
+    (assoc state :peers (vec (remove (fn [p] (= p peer)) (:peers state))))))
+
+(defn membership [state]
+  (:peers state))
+
+(defn step-raw [state event]
+  (if (= (:type event) :request-vote)
+    (request-vote-state state
+                        (vote-request 0 0
+                                      (:term event)
+                                      (:candidate-id event)
+                                      (:last-log-index event)
+                                      (:last-log-term event)))
+    (if (= (:type event) :append-entries)
+      (append-entries-state state
+                            (append-request 0 0
+                                            (:term event)
+                                            (:leader-id event)
+                                            (:prev-log-index event)
+                                            (:prev-log-term event)
+                                            (:entries event)
+                                            (:leader-commit event)))
+      (if (= (:type event) :vote-response)
+        (vote-response-state state (:term event) (:granted event) (:from event))
+        (if (= (:type event) :append-response)
+          (append-response-state state (:term event) (:success event)
+                                 (:from event) (:match-index event))
+          (if (= (:type event) :election-timeout)
+            (become-candidate state)
+            (if (= (:type event) :client-append)
+              (append-command state (:command event))
+              state)))))))
+
+(defn step [state event]
+  (let [s (step-raw state event)]
+    (assoc s :current-term (max (:current-term state) (:current-term s)))))
+
+(defn prefix-entries [log commit]
+  (filter (fn [e] (<= (:index e) commit)) log))
+
+(defn suffix-entries [log commit]
+  (filter (fn [e] (> (:index e) commit)) log))
+
+(defn append-all [xs ys]
+  (into xs ys))
+
+(defn restore-prefix [old-log new-log commit]
+  (append-all (prefix-entries old-log commit)
+              (suffix-entries new-log commit)))
+
+(defn run [state events]
+  (let [s (reduce step state events)
+        t (max (:current-term state) (:current-term s))
+        v (if (= t (:current-term state))
+            (if (zero? (:voted-for state))
+              (:voted-for s)
+              (:voted-for state))
+            (:voted-for s))]
+    (assoc s
+           :log (restore-prefix (:log state) (:log s) (:commit-index state))
+           :current-term t
+           :voted-for v)))

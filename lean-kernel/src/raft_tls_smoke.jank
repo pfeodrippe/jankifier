@@ -1,0 +1,67 @@
+(ns raft-tls-smoke
+  (:require [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.tls]))
+
+(defn show [label value]
+  (println label value))
+
+(let [dir "src/raft/testdata"
+      cert (str dir "/server.crt")
+      key (str dir "/server.key")
+      ca (str dir "/ca.crt")
+      addresses {1 ["127.0.0.1" 9401]
+                 2 ["127.0.0.1" 9402]
+                 3 ["127.0.0.1" 9403]}
+      net (transport/tls-network addresses
+                                  {:cert cert :key key :ca ca})
+      now (atom 0)
+      clock (fn [] (deref now))
+      mk (fn [id] (server/new-server id [1 2 3] net {:clock clock}))
+      servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))]
+  (loop [i 0]
+    (when (< i 200)
+      (swap! now + 20)
+      (transport/poll! net)
+      (doseq [s (vals servers)] (server/tick! s))
+      (doseq [s (vals servers)] (server/receive! s))
+      (cpp/raft_tcp_sleep 2)
+      (recur (inc i))))
+  (let [leaders (filter server/leader? (vals servers))
+        leader (first leaders)]
+    (show "raft-tls-leaders:" (map (fn [s] (:id s)) leaders))
+    (when leader
+      (show "raft-tls-submit:" (server/submit! leader :tls-a)))
+    (loop [i 0]
+      (when (< i 80)
+        (swap! now + 20)
+        (transport/poll! net)
+        (doseq [s (vals servers)] (server/tick! s))
+        (doseq [s (vals servers)] (server/receive! s))
+        (cpp/raft_tcp_sleep 2)
+        (recur (inc i))))
+    (show "raft-tls-logs:"
+          (map (fn [s] [(:id s) (map :command (rest (:log (deref (:state s)))))])
+               (vals servers)))
+    (show "raft-tls-committed:"
+          (map (fn [s] [(:id s) (server/committed-commands s)]) (vals servers)))))
+
+(let [dir "src/raft/testdata"
+      cert (str dir "/server.crt")
+      key (str dir "/server.key")
+      ca (str dir "/ca.crt")
+      lfd (cpp/raft_tls_listen 9404)
+      sctx (cpp/raft_tls_server_ctx cert key ca)
+      ncctx (cpp/raft_tls_client_ctx_nocert ca)
+      server-ssl (atom nil)
+      client-ssl (cpp/raft_tls_connect ncctx "127.0.0.1" 9404)]
+  (loop [i 0]
+    (when (< i 100)
+      (when (nil? (deref server-ssl))
+        (let [s (cpp/raft_tls_accept lfd sctx)]
+          (when (pos? s) (reset! server-ssl s))))
+      (when (pos? client-ssl) (cpp/raft_tls_poll client-ssl))
+      (when (deref server-ssl) (cpp/raft_tls_poll (deref server-ssl)))
+      (cpp/raft_tcp_sleep 2)
+      (recur (inc i))))
+  (show "raft-tls-unauthenticated:" (cpp/raft_tls_failed client-ssl)))

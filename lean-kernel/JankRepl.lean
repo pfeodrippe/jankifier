@@ -23,6 +23,10 @@ partial def repl : IO Unit := do
   let line ← (← IO.getStdin).getLine
   if line.isEmpty || line.startsWith ":quit" then
     return
+  else if line.startsWith ":load " then
+    let result ← jankEvalFile ((line.drop 6).trim).toString
+    IO.println result
+    repl
   else
     let result ← jankEval line
     IO.println result

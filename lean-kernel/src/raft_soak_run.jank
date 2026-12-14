@@ -1,0 +1,102 @@
+(ns raft-soak-run
+  (:require [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.linearizable :as linearizable]))
+
+(defn show [label value]
+  (println label value))
+
+(defn run-steps [servers net now n]
+  (loop [i 0]
+    (when (< i n)
+      (swap! now + 20)
+      (transport/poll! net)
+      (doseq [s (vals servers)] (server/tick! s))
+      (doseq [s (vals servers)] (server/receive! s))
+      (recur (inc i)))))
+
+(defn leader-of [servers]
+  (first (filter server/leader? (vals servers))))
+
+(defn get-results [leader ids]
+  (map (fn [id] (server/client-result leader id id)) ids))
+
+(defn all-present? [xs]
+  (every? (fn [x] (some? x)) xs))
+
+(let [now (atom 0)
+      clock (fn [] (deref now))
+      net (transport/memory-network {:drop-every 19 :duplicate-every 13})
+      mk (fn [id] (server/new-server id [1 2 3] net {:clock clock}))
+      servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))
+      rounds 25
+      writes-per-round 5]
+  (run-steps servers net now 80)
+  (loop [r 0
+         checks 0
+         failovers 0
+         all-ok true
+         current servers]
+    (if (>= r rounds)
+      (do
+        (show "raft-soak-rounds:" rounds)
+        (show "raft-soak-checks:" checks)
+        (show "raft-soak-linearizable:" all-ok)
+        (show "raft-soak-failovers:" failovers)
+        (show "raft-soak-committed:"
+              (map (fn [s] [(:id s) (count (server/committed-commands s))])
+                   (vals current))))
+      (let [leader (leader-of current)]
+        (if (nil? leader)
+          (do
+            (run-steps current net now 100)
+            (recur r checks failovers all-ok current))
+          (let [partitioned? (zero? (mod r 7))
+                leader (if partitioned?
+                         (do
+                           (reset! (:partition net)
+                                   (into #{}
+                                         (mapcat (fn [p]
+                                                   [[(:id leader) p] [p (:id leader)]])
+                                                 [1 2 3])))
+                           (run-steps current net now 80)
+                           (reset! (:partition net) #{})
+                           (run-steps current net now 40)
+                           (leader-of current))
+                         leader)]
+            (if (nil? leader)
+              (recur r checks (if partitioned? (inc failovers) failovers) all-ok current)
+              (let [start (deref now)
+                    ids (vec (map (fn [i] (+ (* 100 r) i)) (range writes-per-round)))]
+                (doseq [id ids]
+                  (server/submit-client! leader id id
+                                         {:op :write :value (+ (* 100 r) id)}))
+                (loop [n 0]
+                  (when (and (< n 120)
+                             (not (all-present? (get-results (or (leader-of current) leader) ids))))
+                    (run-steps current net now 10)
+                    (recur (inc n))))
+                (let [leader (or (leader-of current) leader)
+                      end (deref now)
+                      writes (map (fn [id]
+                                    {:process id
+                                     :op :write
+                                     :value (+ (* 100 r) id)
+                                     :start start
+                                     :end end})
+                                  ids)
+                      read-value (if-let [cmds (seq (server/committed-commands leader))]
+                                   (:value (last (filter (fn [c] (map? c)) cmds)))
+                                   0)
+                      read {:process 999
+                            :op :read
+                            :value read-value
+                            :start (+ end 1)
+                            :end (+ end 2)}
+                      history (conj (vec writes) read)
+                      ok (linearizable/linearizable? 0 history)]
+                  (recur (inc r)
+                         (inc checks)
+                         (if partitioned? (inc failovers) failovers)
+                         (and all-ok ok)
+                         current))))))))))

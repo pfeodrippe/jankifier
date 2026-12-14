@@ -1,0 +1,226 @@
+(ns raft.proof.election
+  "Election-safety facts over the live vote-response transition."
+  (:require [jank2lean :as l]
+            [raft.core]
+            [raft.cluster]
+            [raft.proof.model]
+            [raft.proof.votes]))
+
+(println "raft-proof-leader-has-majority:"
+  (select-keys
+    (l/prove!
+      (l/forall [state RaftState term Nat granted Bool from Int32]
+        (l/implies (l/eq (:role state) :candidate)
+          (l/implies
+            (l/eq (:role (raft.core/vote-response-state state term granted from))
+                  :leader)
+            (l/eq (raft.core/majority?
+                    (:peers state)
+                    (:votes (raft.core/vote-response-state state term granted from)))
+                  true))))
+      (l/tactics
+        (l/intro state term granted from hcand hlead)
+        (l/unfold raft.core/vote-response-state)
+        (l/dsimp)
+        (l/simp-at hlead raft.core/vote-response-state raft.core/become-leader)
+        (l/split-at hlead (l/simp-all raft.core/become-leader))
+        (l/split-at hlead (l/simp-all raft.core/become-leader))))
+    [:status :diagnostics]))
+
+(defn enqueue-log-proof []
+  (l/tactics
+    (l/intro msgs)
+    (l/induction msgs List.rec
+      (l/induction-case :nil []
+        (l/intro c)
+        (l/simp raft.cluster/enqueue-all List.foldl))
+      (l/induction-case :cons [m ms ih]
+        (l/intro c)
+        (l/simp raft.cluster/enqueue-all List.foldl raft.cluster/enqueue)
+        (l/exact (ih (raft.cluster/enqueue c m)))))))
+
+(println "raft-proof-enqueue-log:"
+  (select-keys
+    (l/prove!
+      (l/forall [msgs [:vec Message]]
+        (l/forall [c ClusterState]
+          (l/eq (:vote-log (raft.cluster/enqueue-all c msgs))
+                (:vote-log c))))
+      (enqueue-log-proof))
+    [:status :diagnostics]))
+
+(println "raft-proof-deliver-vote-response-log:"
+  (select-keys
+    (l/prove!
+      (l/forall [c ClusterState msg Message]
+        (l/eq (:vote-log (raft.cluster/deliver-vote-response c msg))
+              (:vote-log c)))
+      (l/tactics
+        (l/intro c msg)
+        (l/have henq
+          (l/forall [msgs [:vec Message]]
+            (l/forall [c ClusterState]
+              (l/eq (:vote-log (raft.cluster/enqueue-all c msgs))
+                    (:vote-log c))))
+          (enqueue-log-proof))
+        (l/simp henq
+                raft.cluster/deliver-vote-response
+                raft.cluster/set-node
+                raft.cluster/broadcast-append)))
+    [:status :diagnostics]))
+
+(println "raft-proof-request-vote-logs-grant:"
+  (select-keys
+    (l/prove!
+      (l/forall [c ClusterState msg Message]
+        (l/implies
+          (l/eq (raft.cluster/node-down? c (:to msg)) false)
+          (l/implies
+            (l/eq (:granted
+                    (:reply (raft.core/handle-request-vote
+                              (raft.cluster/node c (:to msg)) msg)))
+                  true)
+            (l/implies
+              (l/eq (raft.cluster/vote-seen?
+                      (:vote-log c)
+                      (:term (:reply (raft.core/handle-request-vote
+                                       (raft.cluster/node c (:to msg)) msg)))
+                      (:to msg))
+                    false)
+              (l/eq (:vote-log (raft.cluster/deliver-request-vote c msg))
+                    (conj (:vote-log c)
+                          (raft.cluster/vote
+                            (:term (:reply (raft.core/handle-request-vote
+                                             (raft.cluster/node c (:to msg)) msg)))
+                            (:to msg)
+                            (:candidate-id msg))))))))
+      (l/tactics
+        (l/intro c msg hdown hgrant hseen)
+        (l/unfold raft.cluster/deliver-request-vote)
+        (l/simp hdown hgrant hseen raft.cluster/record-vote raft.cluster/set-node raft.cluster/enqueue)))
+    [:status :diagnostics]))
+
+(println "raft-proof-vote-for-append:"
+  (select-keys
+    (l/prove!
+      (l/forall [log [:vec Vote] term Nat voter Int32 candidate Int32]
+        (l/eq (raft.cluster/vote-for?
+                (conj log (raft.cluster/vote term voter candidate))
+                term voter candidate)
+              true))
+      (l/tactics
+        (l/intro log term voter candidate)
+        (l/simp raft.cluster/vote-for? List.foldl_append raft.cluster/vote)))
+    [:status :diagnostics]))
+
+(defn vote-for-monotone-proof []
+  (l/tactics
+    (l/intro log v term voter candidate h)
+    (l/simp-at h raft.cluster/vote-for?)
+    (l/simp raft.cluster/vote-for? List.foldl_append)
+    (l/by-cases-with ht (= (:term v) term)
+      (l/tactics
+        (l/simp ht)
+        (l/by-cases-with hv (= (:voter v) voter)
+          (l/simp hv h)
+          (l/simp hv h)))
+      (l/simp ht h))))
+
+(println "raft-proof-vote-for-monotone:"
+  (select-keys
+    (l/prove!
+      (l/forall [log [:vec Vote] v Vote term Nat voter Int32 candidate Int32]
+        (l/implies
+          (l/eq (raft.cluster/vote-for? log term voter candidate) true)
+          (l/eq (raft.cluster/vote-for?
+                  (conj log v) term voter candidate)
+                true)))
+      (vote-for-monotone-proof))
+    [:status :diagnostics]))
+
+(println "raft-proof-record-vote-preserves-vote-for:"
+  (select-keys
+    (l/prove!
+      (l/forall [c ClusterState term Nat voter Int32 candidate Int32
+                 term2 Nat voter2 Int32 candidate2 Int32]
+        (l/implies
+          (l/eq (raft.cluster/vote-for?
+                  (:vote-log c) term2 voter2 candidate2)
+                true)
+          (l/eq (raft.cluster/vote-for?
+                  (:vote-log (raft.cluster/record-vote c term voter candidate))
+                  term2 voter2 candidate2)
+                true)))
+      (l/tactics
+        (l/intro c term voter candidate term2 voter2 candidate2 h)
+        (l/unfold raft.cluster/record-vote)
+        (l/by-cases-with hseen
+          (raft.cluster/vote-seen? (:vote-log c) term voter)
+          (l/tactics
+            (l/simp hseen)
+            (l/simp h))
+          (l/tactics
+            (l/simp hseen)
+            (l/have hmono
+              (l/forall [log [:vec Vote] v Vote term Nat voter Int32 candidate Int32]
+                (l/implies
+                  (l/eq (raft.cluster/vote-for? log term voter candidate) true)
+                  (l/eq (raft.cluster/vote-for?
+                          (conj log v) term voter candidate)
+                        true)))
+              (vote-for-monotone-proof))
+            (l/have hp
+              (l/eq (raft.cluster/vote-for?
+                      (:vote-log c) term2 voter2 candidate2)
+                    true)
+              (l/tactics (l/simp h)))
+            (l/simp
+              (hmono (:vote-log c)
+                     (raft.cluster/vote term voter candidate)
+                     term2 voter2 candidate2 hp))))))
+    [:status :diagnostics]))
+
+(println "raft-proof-response-logged-reply:"
+  (select-keys
+    (l/prove!
+      (l/forall [log [:vec Vote] term Nat voter Int32 candidate Int32]
+        (l/implies
+          (l/eq (raft.cluster/vote-for? log term voter candidate) true)
+          (l/eq (raft.cluster/response-logged?
+                  log (raft.core/reply-vote voter candidate term true))
+                true)))
+      (l/tactics
+        (l/intro log term voter candidate h)
+        (l/simp-at h raft.cluster/vote-for?)
+        (l/simp raft.cluster/response-logged? raft.core/reply-vote)
+        (l/simp raft.cluster/vote-for?)
+        (l/exact h)))
+    [:status :diagnostics]))
+
+(println "raft-proof-messages-logged-nil:"
+  (select-keys
+    (l/prove!
+      (l/forall [log [:vec Vote]]
+        (l/eq (raft.cluster/messages-logged? log []) true))
+      (l/tactics
+        (l/intro log)
+        (l/simp raft.cluster/messages-logged? List.foldl)))
+    [:status :diagnostics]))
+
+(println "raft-proof-messages-logged-append:"
+  (select-keys
+    (l/prove!
+      (l/forall [log [:vec Vote] msgs [:vec Message] msg Message]
+        (l/eq (raft.cluster/messages-logged? log (conj msgs msg))
+              (if (raft.cluster/response-logged? log msg)
+                (raft.cluster/messages-logged? log msgs)
+                false)))
+      (l/tactics
+        (l/intro log msgs msg)
+        (l/induction msgs List.rec
+          (l/induction-case :nil []
+            (l/simp raft.cluster/messages-logged? List.foldl))
+          (l/induction-case :cons [m ms ih]
+            (l/simp raft.cluster/messages-logged? List.foldl))))
+      )
+    [:status :diagnostics]))

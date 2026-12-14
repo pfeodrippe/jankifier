@@ -300,6 +300,11 @@ and the matching function takes `^(:* cpp/raw_cstruct_run.Pair)`. The Lean
 model name is derived from the qualified C++ type; no bare `Pair` symbol is
 invented. `defcpp-struct` remains available as an explicit alias mapping.
 
+Dynamic vars use `defdynamic` to register their default and native `binding`
+for scoped reads. A dynamic environment is threaded through function
+definitions and calls, including nested calls; this models sequential dynamic
+scope, not thread-local/async propagation.
+
 C++ destructor and `throw` presence are extracted with clang. Jank
 `try`/`catch`/`finally` cleanup cases are kernel-checked, including pointer
 ownership cleanup on normal and exceptional paths. Automatic destructor
@@ -875,6 +880,38 @@ runtime-raw-pointer-alias: :ok
 runtime-raw-raii-field: :ok
 runtime-raw-raii-normal: :ok
 runtime-raw-raii-throw: :ok
+runtime-dynamic-default: :ok
+runtime-dynamic-call: :ok
+runtime-dynamic-bound: :ok
+raft-leaders-1: (1)
+raft-committed-2: (:set-a :set-b)
+raft-leaders-failover: (2)
+raft-runtime-leaders: (3)
+raft-runtime-failover-committed: ...
+raft-proof-majority-5-duplicate: {:status :ok, :diagnostics []}
+raft-proof-request-vote-term: {:status :ok, :diagnostics []}
+raft-proof-append-command-term: {:status :ok, :diagnostics []}
+raft-proof-append-entries-term: {:status :ok, :diagnostics []}
+raft-proof-commit-index-next: {:status :ok, :diagnostics []}
+raft-proof-advance-commit: {:status :ok, :diagnostics []}
+raft-proof-step-term: {:status :ok, :diagnostics []}
+raft-proof-run-term: {:status :ok, :diagnostics []}
+raft-proof-cluster-new-node-1: {:status :ok, :diagnostics []}
+raft-proof-cluster-new-node-2: {:status :ok, :diagnostics []}
+raft-proof-cluster-set-node: {:status :ok, :diagnostics []}
+raft-proof-cluster-send-count: {:status :ok, :diagnostics []}
+raft-proof-cluster-send-nodes: {:status :ok, :diagnostics []}
+raft-proof-cluster-deliver-vote: {:status :ok, :diagnostics []}
+raft-proof-cluster-run-season: {:status :ok, :diagnostics []}
+raft-proof-step-leader-append: {:status :ok, :diagnostics []}
+raft-proof-quorum-general: {:status :ok, :diagnostics []}
+NREPL-PROOF: {:status :ok, :diagnostics []}
+raft-mutation-majority-ok: {:status :ok, :diagnostics []}
+raft-mutation-majority-buggy: {:status :error, ...}
+raft-mutation-merge-entry-ok: {:status :ok, :diagnostics []}
+raft-mutation-merge-entry-buggy: {:status :error, ...}
+raft-vote-duplicate-role: :candidate
+raft-vote-third-role: :leader
 runtime-cpp-new-effects: [[:alloc cpp_new]]
 runtime-throw-modeled: {:status :ok, :effects [{:kind :effect, :name throw, ...}], ...}
 runtime-try-universal: :ok

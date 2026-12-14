@@ -36,7 +36,8 @@ Legend:
 | C++ aggregates via `cpp/raw` | Supported | schema type `[:* cpp/ns.Type]`, clang-extracted fields and simple return-expression methods; `src/raw_cstruct_run.jank` |
 | C++ aggregates via explicit `defstruct-model` | Supported | explicit fallback for types not auto-extracted; `src/cpp_struct_run.jank` |
 | `defrecord` / `deftype` / `reify` | Rejected / roadmap | generic jank constructs; belong in jankifier, not `jl`; model C++ aggregates with `defstruct-model` instead |
-| Dynamic vars, runtime namespace manipulation | Rejected | outside the model |
+| Dynamic vars | Supported | `defdynamic` defaults, native `binding`, and a dynamic environment threaded through function definitions and calls; sequential model only; `src/dynamic_run.jank` |
+| Runtime namespace manipulation | Rejected | outside the model |
 | Vector literals and expression constructors | Supported | `src/collection_run.jank` |
 | `count`, `nth`, `conj`, `first`, `rest` on vectors | Supported | `src/collection_run.jank` |
 | `empty?` on vectors | Supported | `src/collection_run.jank` |
@@ -116,6 +117,7 @@ Legend:
 | Area | Status | Notes |
 |---|---|---|
 | Universal/existential/equality lemmas | Supported | theorem DSL |
+| Parameterized theorem definitions | Supported | `l/deftheorem` accepts symbols or vars and substitutes at runtime; `l/prove-theorem!` and `l/have-theorem`; `src/raft/proof/quorum.jank` |
 | `intro`, `rfl`, `omega`, `simp`, `rw`, `induction`, `cases` | Supported | `JankProve.lean` |
 | Lean library imports | Supported | `prove-with-imports!`, `src/leanlib_run.jank` |
 | Multi-arity/source fallback | Supported for covered forms | source fallback is narrower |
@@ -131,7 +133,52 @@ Legend:
 | fsdb append/log/store/recovery | Supported |
 | Determinismo disk/node timelines | Supported |
 | Elle rw-register histories | Supported |
+| Raft core: election, replication, failover, persistence smoke | Supported | `src/raft/`, `src/raft_smoke_run.jank` |
+| Raft runtime server: timeouts, transport, persistence, failover | Supported | `src/raft/server.jank`, `src/raft/transport.jank`, `src/raft_runtime_smoke.jank` |
+| Raft TCP transport | Supported | nonblocking, length-prefixed EDN frames; `src/raft/tcp.jank`, `src/raft_tcp_smoke.jank` |
+| Raft durable append log | Supported | fsync append and recovery of term/vote/entry/state records; `src/raft/durable.jank` |
+| Raft snapshots and log compaction | Supported | compact to committed index, snapshot term/commands, retained suffix; `src/raft_smoke_run.jank` |
+| Raft membership changes | Partial | one-at-a-time add/remove and quorum changes; no joint consensus; runtime and concrete tests |
+| Raft client request IDs and deduplication | Supported | per-client request IDs deduplicate retries; results replicated through commit; `src/raft_client_run.jank` |
+| Raft linearizability testing | Supported | exhaustive register-model checker over concurrent histories; Raft concurrent write/read history verified; `src/raft_linearizable_run.jank` |
+| Raft chaos/fault injection | Supported | deterministic message drops/duplicates, leader partition, restart recovery; `src/raft_chaos_run.jank` |
+| Raft authentication | Supported | mutual TLS with client-certificate verification plus bearer-token auth over TCP; forged frames are dropped; `src/raft_auth_run.jank`, `src/raft_tls_smoke.jank` |
+| Raft TLS transport | Supported | nonblocking mutual TLS, CA and client-certificate verification; `src/raft_tls_smoke.jank` |
+| Raft soak/fault testing | Supported | 25 rounds, 5 concurrent writes plus read per round, drops/duplicates, repeated leader partitions; `src/raft_soak_run.jank` |
+| Production Raft hardening | Roadmap | multi-hour/nightly soak runs and adversarial history generation |
+| Raft vote-counting proofs | Supported | kernel-checked proofs of live `raft.core/quorum`, `member?`, `add-vote`, `distinct-votes`, `majority?`; duplicate-only votes are rejected for 3- and 5-node quorums; `src/raft/proof/proofs.jank` |
+| Raft duplicate-vote election regression | Supported | 5-node runtime: duplicate responses from one peer leave the node a candidate; a third distinct voter elects it; `src/raft_vote_run.jank` |
+| Raft state-transition proofs | Supported | live `append-entries-state`, `advance-commit`, `vote-response-state`, `append-response-state`, `step`, `run`, plus vote/log helpers; term/commit/log projections and committed-prefix preservation; `src/raft/proof/proofs.jank` |
+| Raft proof mutation checks | Supported | 14 live-vs-mutant pairs; live proofs `:ok`, mutants `:error`; `src/raft/proof/mutation_run.jank` |
+| Raft quorum intersection | Supported | general theorem over arbitrary duplicate-free peer lists: two majorities cannot be disjoint; jl-native proof using `List.Nodup.length_le_of_subset`; mutation check; `src/raft/proof/quorum.jank` |
+| Raft vote dedup bridge | Supported | `add-vote`, its fold, and `distinct-votes` preserve `List.Nodup`; fold and `distinct-votes` subset proofs; `src/raft/proof/votes.jank` |
+| Raft majority intersection | Supported | live `majority?` bound to `quorum`; `distinct-votes` subset/Nodup; general quorum theorem corollary; `src/raft/proof/votes.jank` |
+| Raft leader vote evidence | Supported | live `become-leader` preserves the electing vote set; a candidate that becomes leader via `vote-response-state` has a `majority?` vote set; `src/raft/proof/election.jank` |
+| Raft vote log | Supported | ghost log records granted `(term, voter, candidate)`; grant appends, enqueue/vote-response preserve, `vote-for?` new records and is monotone under log growth, granted reply predicate; `src/raft/proof/election.jank` |
+| Raft message representation | Supported | canonical `Message` struct and constructors with explicit `from`/`to`/payload fields, used by `core.jank`, `cluster.jank`, and `server.jank`; `src/raft/proof/model.jank` |
+| Raft cluster node state | Supported | typed `ClusterState`/node lookup over the live cluster functions; concrete `new-cluster`/`node`/`set-node` kernel proofs; `src/raft/proof/model.jank` and `src/raft/proof/proofs.jank` |
+| Raft cluster queue state | Supported | typed `Message` queue; live `send`/`send-all` and queue-count/node-preservation proofs; `src/raft/proof/proofs.jank` |
+| Raft cluster delivery transition | Supported | live `deliver-one` over the typed `Message` queue; RequestVote grant/update kernel proof and mutation check; `src/raft/proof/proofs.jank` |
+| Raft concrete cluster run | Supported | live 3-node election trace through 20 `deliver-one` steps; exactly one leader proved; kernel checked; `src/raft/proof/proofs.jank` |
+| nREPL development workflow | Supported | nREPL `load-file` of core/cluster/model and nREPL `eval` of a proof; embedded jank module path set before jank init; verified `NREPL-PROOF {:status :ok}` |
+| Raft state-machine safety proofs | Roadmap | node-local term/vote/prefix invariants proved; cluster state is still a heterogeneous map, so cluster trace semantics are not modeled yet |
 | Arbitrary real projects | Roadmap; depends on covered jank/C++/effect surface |
+
+## Raft safety and liveness properties
+
+Target properties from the Raft paper/TLA+ specification, tracked separately
+from the implementation slices above.
+
+| Property | Status | Evidence / gap |
+|---|---|---|
+| Election safety | Partial | duplicate-vote bug fixed; general quorum intersection and term monotonicity proved; the global at-most-one-leader-per-term cluster trace invariant is still pending |
+| Leader append-only | Supported | general live `step` theorem: a leader that stays leader in the same term only extends its log; jl-native proof and mutation pair; `src/raft/proof/proofs.jank` |
+| Log matching | Partial | `merge-entry` replacement witness and mutation check; no global prefix-agreement theorem yet |
+| Committed-prefix preservation | Supported | `run` restores the initial committed prefix; kernel proof of the general `entry-at` prefix/append lemma and mutation check |
+| Vote stability | Supported | `run` enforces the same-term vote invariant at the dispatcher boundary; kernel proof and mutation check; per-transition derivation still pending |
+| Leader completeness | Roadmap | no trace theorem yet |
+| State-machine safety | Partial | runtime exhaustive linearizability checker; no kernel theorem yet |
+| Liveness (eventual election/commit) | Roadmap | needs an explicit fairness/scheduler model |
 
 ## Roadmap to “everything”
 
@@ -187,7 +234,7 @@ documented assumptions. Nothing is approximated silently.
 ## Current evidence
 
 ```text
-JankProve:   ok-statuses=179, analyzer-ir=25, source-fallback=0
+JankProve:   ok-statuses=246, analyzer-ir=26, source-fallback=0
 JankHot:     0
 JankLeanLib: 0
 CTest jank:  Passed

@@ -1,0 +1,116 @@
+(ns raft.tcp
+  "Minimal length-prefixed TCP transport primitives for Raft RPC.")
+
+(cpp/raw "#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+static std::unordered_map<int, std::string> raft_tcp_buffers;
+
+extern \"C\" long raft_tcp_listen(long port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if(fd < 0) return -errno;
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons((uint16_t)port);
+  if(bind(fd, (sockaddr*)&addr, sizeof(addr)) != 0) { int e = -errno; close(fd); return e; }
+  if(listen(fd, 64) != 0) { int e = -errno; close(fd); return e; }
+  int flags = fcntl(fd, F_GETFL, 0);
+  fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  return fd;
+}
+
+extern \"C\" long raft_tcp_accept(long lfd) {
+  int fd = accept((int)lfd, nullptr, nullptr);
+  if(fd < 0) return 0;
+  int flags = fcntl(fd, F_GETFL, 0);
+  fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  return fd;
+}
+
+extern \"C\" long raft_tcp_connect(const char* host, long port) {
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  std::string p = std::to_string(port);
+  if(getaddrinfo(host, p.c_str(), &hints, &res) != 0) return -1;
+  int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+  if(fd < 0) { freeaddrinfo(res); return -1; }
+  if(connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+    int e = -errno; close(fd); freeaddrinfo(res); return e;
+  }
+  freeaddrinfo(res);
+  int flags = fcntl(fd, F_GETFL, 0);
+  fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  return fd;
+}
+
+extern \"C\" long raft_tcp_send(long fd, const char* data, long len) {
+  uint32_t n = htonl((uint32_t)len);
+  char header[4];
+  memcpy(header, &n, 4);
+  long total = 0;
+  while(total < 4) {
+    ssize_t w = send((int)fd, header + total, (size_t)(4 - total), MSG_NOSIGNAL);
+    if(w <= 0) { if(errno == EAGAIN) continue; return -errno; }
+    total += w;
+  }
+  total = 0;
+  while(total < len) {
+    ssize_t w = send((int)fd, data + total, (size_t)(len - total), MSG_NOSIGNAL);
+    if(w <= 0) { if(errno == EAGAIN) continue; return -errno; }
+    total += w;
+  }
+  return len;
+}
+
+extern \"C\" jank::runtime::object_ref raft_tcp_recv(long fd) {
+  auto &buf = raft_tcp_buffers[(int)fd];
+  char tmp[4096];
+  while(true) {
+    ssize_t n = recv((int)fd, tmp, sizeof(tmp), 0);
+    if(n > 0) { buf.append(tmp, (size_t)n); continue; }
+    if(n == 0) { close((int)fd); raft_tcp_buffers.erase((int)fd); break; }
+    if(errno == EAGAIN || errno == EWOULDBLOCK) break;
+    if(errno == EINTR) continue;
+    close((int)fd);
+    raft_tcp_buffers.erase((int)fd);
+    break;
+  }
+  if(buf.size() < 4) {
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+  }
+  uint32_t n = 0;
+  memcpy(&n, buf.data(), 4);
+  n = ntohl(n);
+  if(buf.size() < 4 + n) {
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+  }
+  std::string out = buf.substr(4, n);
+  buf.erase(0, 4 + n);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(out);
+}
+
+extern \"C\" long raft_tcp_close(long fd) {
+  raft_tcp_buffers.erase((int)fd);
+  return close((int)fd);
+}
+
+extern \"C\" long raft_tcp_sleep(long ms) {
+  usleep((useconds_t)(ms * 1000));
+  return 0;
+}")

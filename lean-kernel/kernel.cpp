@@ -11,6 +11,7 @@
 #include <jank/runtime/obj/symbol.hpp>
 #include <jank/runtime/rtti.hpp>
 #include <jank/runtime/context.hpp>
+#include <jank/c_api.h>
 #include <jank/analyze/expression.hpp>
 #include <jank/analyze/expr/call.hpp>
 #include <jank/analyze/expr/case.hpp>
@@ -32,6 +33,10 @@
 #include <jank/analyze/expr/function.hpp>
 #include <jank/analyze/expr/if.hpp>
 #include <jank/analyze/expr/let.hpp>
+#include <jank/analyze/expr/list.hpp>
+#include <jank/analyze/expr/map.hpp>
+#include <jank/analyze/expr/set.hpp>
+#include <jank/analyze/expr/vector.hpp>
 #include <jank/analyze/expr/local_reference.hpp>
 #include <jank/analyze/expr/primitive_literal.hpp>
 #include <jank/analyze/expr/recur.hpp>
@@ -562,6 +567,45 @@ namespace lean_kernel {
           data = assoc(data, make_box("data"), l->data);
           break;
         }
+        case analyze::expression_kind::list: {
+          auto const l{ static_box_cast<analyze::expr::list>(e) };
+          auto items{ make_box<obj::persistent_vector>() };
+          for(auto const &x : l->data_exprs) {
+            items = items->conj(ir_to_data(x));
+          }
+          data = assoc(data, make_box("items"), items);
+          break;
+        }
+        case analyze::expression_kind::vector: {
+          auto const v{ static_box_cast<analyze::expr::vector>(e) };
+          auto items{ make_box<obj::persistent_vector>() };
+          for(auto const &x : v->data_exprs) {
+            items = items->conj(ir_to_data(x));
+          }
+          data = assoc(data, make_box("items"), items);
+          break;
+        }
+        case analyze::expression_kind::set: {
+          auto const s{ static_box_cast<analyze::expr::set>(e) };
+          auto items{ make_box<obj::persistent_vector>() };
+          for(auto const &x : s->data_exprs) {
+            items = items->conj(ir_to_data(x));
+          }
+          data = assoc(data, make_box("items"), items);
+          break;
+        }
+        case analyze::expression_kind::map: {
+          auto const m{ static_box_cast<analyze::expr::map>(e) };
+          auto pairs{ make_box<obj::persistent_vector>() };
+          for(auto const &p : m->data_exprs) {
+            auto pair{ make_box<obj::persistent_vector>() };
+            pair = pair->conj(ir_to_data(p.first));
+            pair = pair->conj(ir_to_data(p.second));
+            pairs = pairs->conj(pair);
+          }
+          data = assoc(data, make_box("pairs"), pairs);
+          break;
+        }
         case analyze::expression_kind::local_reference: {
           auto const r{ static_box_cast<analyze::expr::local_reference>(e) };
           data = assoc(data, make_box("name"), r->name);
@@ -591,6 +635,19 @@ namespace lean_kernel {
       }
       return data;
     }
+  }
+
+  jank::runtime::object_ref eval_file_captured(jank::runtime::object_ref path) {
+    auto const p{ to_std(path) };
+    capture_file(p, current_ns_name());
+    auto const value{ jank_eval_file_c(p.c_str()) };
+    if(!value) {
+      return jstr("");
+    }
+    auto const obj{ reinterpret_cast<jank::runtime::object *>(value) };
+    auto const s{ obj->to_string() };
+    std::string const out{ s.data(), s.size() };
+    return jstr(out);
   }
 
   jank::runtime::object_ref analyze_code(jank::runtime::object_ref code) {

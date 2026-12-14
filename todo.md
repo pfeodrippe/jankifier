@@ -10,6 +10,11 @@
 - [ ] watch mode
   - [ ] show goals in the REPL (structured data etc)
 
+## Game
+
+- [ ] supercollider
+- [ ] wasm (vulkan or webgl ?)
+
 ## Jank issues
 
 https://github.com/pfeodrippe/jankifier/blob/main/specs/repros.md

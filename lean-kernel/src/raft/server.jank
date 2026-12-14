@@ -1,0 +1,167 @@
+(ns raft.server
+  (:require [raft.core :as core]
+            [raft.cluster :as cluster]
+            [raft.transport :as transport]
+            [raft.storage :as storage]))
+
+(defn default-clock []
+  (cpp/jank.runtime.current_time))
+
+(defn new-server [id peers net opts]
+  (let [clock (or (:clock opts) default-clock)
+        timeout (+ 150 (mod (+ (* 37 id) (clock)) 100))]
+    {:id id
+     :peers (vec peers)
+     :net net
+     :clock clock
+     :persist-path (:persist-path opts)
+     :alive (atom true)
+     :state (atom (or (:state opts) (core/new-state id peers)))
+     :election-deadline (atom (+ (clock) timeout))
+     :election-timeout timeout
+     :next-heartbeat (atom (clock))}))
+
+(defn persist! [server]
+  (when-let [path (:persist-path server)]
+    (storage/append-state! path (deref (:state server)))))
+
+(defn send! [server to msg]
+  (transport/send! (:net server) (:id server) to msg)
+  nil)
+
+(defn broadcast-vote! [server]
+  (let [s (deref (:state server))
+        peers (remove (fn [p] (= p (:id server))) (:peers s))
+        msgs (map (fn [p] (cluster/request-vote-msg s p)) peers)]
+    (doseq [msg msgs] (send! server (:to msg) msg))))
+
+(defn broadcast-append! [server]
+  (let [s (deref (:state server))]
+    (doseq [p (:peers s)]
+      (when (not= p (:id server))
+        (send! server p (cluster/append-msg s p))))))
+
+(defn start-election! [server now]
+  (swap! (:state server) core/become-candidate)
+  (reset! (:election-deadline server) (+ now (:election-timeout server)))
+  (broadcast-vote! server)
+  (persist! server)
+  nil)
+
+(defn handle! [server msg]
+  (let [state (:state server)]
+    (case (:type msg)
+      :request-vote
+      (let [r (core/handle-request-vote (deref state) msg)]
+        (reset! state (:state r))
+        (reset! (:election-deadline server)
+                (+ ((:clock server)) (:election-timeout server)))
+        (send! server (:from msg) (:reply r)))
+
+      :request-vote-response
+      (let [s (core/handle-vote-response (deref state) msg)]
+        (reset! state s)
+        (when (= (:role s) :leader)
+          (broadcast-append! server)))
+
+      :append-entries
+      (let [r (core/handle-append-entries (deref state) msg)]
+        (reset! state (:state r))
+        (reset! (:election-deadline server)
+                (+ ((:clock server)) (:election-timeout server)))
+        (send! server (:from msg) (:reply r)))
+
+      :append-entries-response
+      (let [s (core/handle-append-response (deref state) msg)]
+        (reset! state s))
+
+      nil)
+    (persist! server)
+    nil))
+
+(defn stop! [server]
+  (reset! (:alive server) false)
+  nil)
+
+(defn alive? [server]
+  (deref (:alive server)))
+
+(defn tick! [server]
+  (let [now ((:clock server))
+        s (deref (:state server))]
+    (when (alive? server)
+    (cond
+      (= (:role s) :leader)
+      (when (>= now (deref (:next-heartbeat server)))
+        (reset! (:next-heartbeat server) (+ now 50))
+        (broadcast-append! server))
+
+      (>= now (deref (:election-deadline server)))
+      (start-election! server now)
+
+      :else nil))
+    nil))
+
+(defn receive! [server]
+  (let [msgs (transport/take! (:net server) (:id server))]
+    (when (alive? server)
+      (doseq [msg msgs] (handle! server msg)))
+    (count msgs)))
+
+(defn run! [server steps]
+  (loop [i 0]
+    (when (< i steps)
+      (tick! server)
+      (receive! server)
+      (recur (inc i)))))
+
+(defn submit-client! [server client-id request-id command]
+  (let [s (deref (:state server))]
+    (if (= (:role s) :leader)
+      (let [s2 (core/append-client-command s client-id request-id command)]
+        (when (not= s s2)
+          (reset! (:state server) s2)
+          (broadcast-append! server)
+          (persist! server))
+        true)
+      false)))
+
+(defn client-result [server client-id request-id]
+  (core/client-result (deref (:state server)) client-id request-id))
+
+(defn submit! [server command]
+  (let [s (deref (:state server))]
+    (if (= (:role s) :leader)
+      (do
+        (reset! (:state server) (core/append-command s command))
+        (broadcast-append! server)
+        (persist! server)
+        true)
+      false)))
+
+(defn compact! [server index]
+  (swap! (:state server) core/compact! index)
+  (persist! server)
+  nil)
+
+(defn snapshot [server]
+  (core/snapshot (deref (:state server))))
+
+(defn add-peer! [server peer]
+  (swap! (:state server) core/add-peer peer)
+  (persist! server)
+  nil)
+
+(defn remove-peer! [server peer]
+  (swap! (:state server) core/remove-peer peer)
+  (persist! server)
+  nil)
+
+(defn membership [server]
+  (core/membership (deref (:state server))))
+
+(defn leader? [server]
+  (= (:role (deref (:state server))) :leader))
+
+(defn committed-commands [server]
+  (map :command (rest (core/committed-entries (deref (:state server))))))

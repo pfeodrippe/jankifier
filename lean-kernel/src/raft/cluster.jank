@@ -1,0 +1,211 @@
+(ns raft.cluster
+  (:require [raft.core :as core]))
+
+(defn empty-nodes []
+  {})
+
+(defn node-at [nodes id]
+  (reduce (fn [found p]
+            (if (= (nth p 0) id) (nth p 1) found))
+          (core/new-state id [id])
+          nodes))
+
+(defn set-node-at [nodes id state]
+  (assoc nodes id state))
+
+(defn new-cluster [ids]
+  {:nodes (reduce (fn [m id] (assoc m id (core/new-state id ids)))
+                  (empty-nodes)
+                  ids)
+   :messages []
+   :down []
+   :events []
+   :vote-log []})
+
+(defn node [cluster id]
+  (node-at (:nodes cluster) id))
+
+(defn set-node [cluster id state]
+  (assoc cluster :nodes (set-node-at (:nodes cluster) id state)))
+
+(defn node-down? [cluster id]
+  (reduce (fn [acc x] (or acc (= x id))) false (:down cluster)))
+
+(defn enqueue [cluster msg]
+  (assoc cluster :messages (conj (:messages cluster) msg)))
+
+(defn vote [term voter candidate]
+  {:term term :voter voter :candidate candidate})
+
+(defn vote-seen? [log term voter]
+  (reduce (fn [acc v]
+            (if (= (:term v) term)
+              (if (= (:voter v) voter) true acc)
+              acc))
+          false
+          log))
+
+(defn vote-for? [log term voter candidate]
+  (reduce (fn [acc v]
+            (if (= (:term v) term)
+              (if (= (:voter v) voter)
+                (if (= (:candidate v) candidate) true acc)
+                acc)
+              acc))
+          false
+          log))
+
+(defn response-logged? [log msg]
+  (if (= (:type msg) :request-vote-response)
+    (if (:granted msg)
+      (vote-for? log (:term msg) (:from msg) (:to msg))
+      true)
+    true))
+
+(defn messages-logged? [log msgs]
+  (reduce (fn [acc msg]
+            (if acc
+              (response-logged? log msg)
+              false))
+          true
+          msgs))
+
+(defn record-vote [cluster term voter candidate]
+  (if (vote-seen? (:vote-log cluster) term voter)
+    cluster
+    (assoc cluster :vote-log
+           (conj (:vote-log cluster) (vote term voter candidate)))))
+
+(defn enqueue-all [cluster msgs]
+  (reduce enqueue cluster msgs))
+
+(defn request-vote-msg [state peer]
+  (core/vote-request (:id state) peer
+                     (:current-term state)
+                     (:id state)
+                     (core/last-index (:log state))
+                     (core/last-term (:log state))))
+
+(defn append-msg [leader peer]
+  (let [next (get (:next leader) peer (inc (core/last-index (:log leader))))
+        prev (dec next)
+        prev-entry (core/entry-at (:log leader) prev)
+        entries (vec (filter (fn [e] (>= (:index e) next)) (:log leader)))]
+    (core/append-request (:id leader) peer
+                         (:current-term leader)
+                         (:id leader)
+                         prev
+                         (:term prev-entry)
+                         entries
+                         (:commit-index leader))))
+
+(defn broadcast-append [cluster leader]
+  (let [peers (filter (fn [p] (not= p (:id leader))) (:peers leader))]
+    (enqueue-all cluster (map (fn [p] (append-msg leader p)) peers))))
+
+(defn start-election [cluster id]
+  (if (node-down? cluster id)
+    cluster
+    (let [s (core/become-candidate (node cluster id))
+          peers (filter (fn [p] (not= p id)) (:peers s))
+          msgs (map (fn [p] (request-vote-msg s p)) peers)]
+      (enqueue-all (set-node cluster id s) msgs))))
+
+(defn deliver-request-vote [cluster msg]
+  (if (node-down? cluster (:to msg))
+    cluster
+    (let [target (node cluster (:to msg))
+          r (core/handle-request-vote target msg)
+          c0 (set-node cluster (:to msg) (:state r))
+          c (if (:granted (:reply r))
+              (record-vote c0 (:term (:reply r)) (:to msg) (:candidate-id msg))
+              c0)]
+      (enqueue c (:reply r)))))
+
+(defn deliver-vote-response [cluster msg]
+  (if (node-down? cluster (:to msg))
+    cluster
+    (let [target (node cluster (:to msg))
+          s (core/handle-vote-response target msg)
+          c (set-node cluster (:to msg) s)]
+      (if (= (:role s) :leader)
+        (broadcast-append c s)
+        c))))
+
+(defn deliver-append [cluster msg]
+  (if (node-down? cluster (:to msg))
+    cluster
+    (let [target (node cluster (:to msg))
+          r (core/handle-append-entries target msg)
+          c (set-node cluster (:to msg) (:state r))]
+      (enqueue c (:reply r)))))
+
+(defn deliver-append-response [cluster msg]
+  (if (node-down? cluster (:to msg))
+    cluster
+    (let [target (node cluster (:to msg))
+          s (core/handle-append-response target msg)
+          c (set-node cluster (:to msg) s)
+          match (get (:match s) (:from msg) 0)
+          last (core/last-index (:log s))]
+      (if (and (= (:role s) :leader)
+               (:success msg)
+               (< match last))
+        (enqueue c (append-msg s (:from msg)))
+        c))))
+
+(defn deliver-one [cluster]
+  (let [msgs (:messages cluster)]
+    (if (empty? msgs)
+      cluster
+      (let [msg (first msgs)
+            rest (vec (rest msgs))
+            c (assoc cluster
+                     :messages rest
+                     :events (conj (:events cluster) msg))]
+        (if (= (:type msg) :request-vote)
+          (deliver-request-vote c msg)
+          (if (= (:type msg) :request-vote-response)
+            (deliver-vote-response c msg)
+            (if (= (:type msg) :append-entries)
+              (deliver-append c msg)
+              (if (= (:type msg) :append-entries-response)
+                (deliver-append-response c msg)
+                c))))))))
+
+(defn deliverone [cluster]
+  (deliver-one cluster))
+
+(defn run-fuel [cluster n]
+  (if (or (zero? n) (empty? (:messages cluster)))
+    cluster
+    (run-fuel (deliverone cluster) (dec n))))
+
+(defn run [cluster]
+  (run-fuel cluster 1000))
+
+(defn leader [cluster]
+  (first (filter (fn [id] (= (:role (node cluster id)) :leader)) (:peers (node cluster (first (:peers (node cluster (first (:nodes cluster))))))))))
+
+(defn leaders [cluster]
+  (filter (fn [id]
+            (and (not (node-down? cluster id))
+                 (= (:role (node cluster id)) :leader)))
+          (keys (:nodes cluster))))
+
+(defn elect! [cluster id]
+  (run (start-election cluster id)))
+
+(defn replicate! [cluster command]
+  (let [leader-id (first (leaders cluster))
+        leader (node cluster leader-id)
+        s (core/append-command leader command)
+        c (run (broadcast-append (set-node cluster leader-id s) s))
+        leader (node c leader-id)]
+    (run (broadcast-append c leader))))
+
+(defn log-commands [cluster id]
+  (map :command (rest (:log (node cluster id)))))
+
+(defn committed-commands [cluster id]
+  (map :command (rest (core/committed-entries (node cluster id)))))

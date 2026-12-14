@@ -1,0 +1,147 @@
+(ns raft.transport
+  "Pluggable message transport. Memory transport is deterministic; TCP uses
+  length-prefixed EDN frames and nonblocking sockets."
+  (:require [raft.tcp]
+            [raft.tls]))
+
+(cpp/raw "#include <jank/runtime/core/make_box.hpp>")
+
+(defn memory-network
+  ([] (memory-network {}))
+  ([opts]
+   {:kind :memory
+    :queues (atom {})
+    :sent (atom 0)
+    :opts opts
+    :token (:token opts)
+    :partition (or (:partition opts) (atom #{}))}))
+
+(defn tcp-network
+  ([addresses] (tcp-network addresses {}))
+  ([addresses opts]
+  (let [listeners (into {}
+                        (map (fn [[id [host port]]]
+                               [id (cpp/raft_tcp_listen port)])
+                             addresses))]
+    {:kind :tcp
+     :addresses addresses
+     :listeners (atom listeners)
+     :connections (atom {})
+     :clients (atom {})
+     :inbox (atom {})
+     :token (:token opts)})))
+
+(defn tls-network [addresses opts]
+  (let [cert (:cert opts)
+        key (:key opts)
+        ca (:ca opts)
+        sctx (cpp/raft_tls_server_ctx cert key ca)
+        cctx (cpp/raft_tls_client_ctx cert key ca)
+        listeners (into {}
+                        (map (fn [[id [host port]]]
+                               [id (cpp/raft_tls_listen port)])
+                             addresses))]
+    {:kind :tls
+     :addresses addresses
+     :cert cert :key key :ca ca
+     :server-ctx sctx
+     :client-ctx cctx
+     :listeners (atom listeners)
+     :connections (atom {})
+     :clients (atom {})
+     :inbox (atom {})}))
+
+(defn enqueue! [net to msg]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (swap! (:inbox net)
+           (fn [qs] (assoc qs to (conj (get qs to []) msg))))
+    (swap! (:queues net)
+           (fn [qs] (assoc qs to (conj (get qs to []) msg))))))
+
+(defn memory-send! [net from to msg]
+  (let [opts (:opts net)
+        part (deref (:partition net))
+        blocked (or (contains? part [from to])
+                    (contains? part [to from]))
+        n (swap! (:sent net) inc)
+        drop-every (:drop-every opts)
+        duplicate-every (:duplicate-every opts)
+        deliver? (and (not blocked)
+                      (or (nil? drop-every)
+                          (not (zero? (mod n drop-every)))))
+        duplicate? (and deliver?
+                        duplicate-every
+                        (zero? (mod n duplicate-every)))]
+    (when deliver?
+      (enqueue! net to (assoc msg :from from :to to :auth (:token net))))
+    (when duplicate?
+      (enqueue! net to (assoc msg :from from :to to :auth (:token net))))
+    deliver?))
+
+(defn send! [net from to msg]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (let [pair [from to]
+          clients (:clients net)
+          tls? (= (:kind net) :tls)
+          fd (or (get (deref clients) pair)
+                 (let [[host port] (get (:addresses net) to)
+                       c (if tls?
+                           (cpp/raft_tls_connect (:client-ctx net) host port)
+                           (cpp/raft_tcp_connect host port))]
+                   (when (pos? c) (swap! clients assoc pair c))
+                   c))]
+      (if (and fd (pos? fd))
+        (let [data (pr-str (assoc msg :from from :to to :auth (:token net)))
+              n (if tls?
+                  (cpp/raft_tls_send fd data (count data))
+                  (cpp/raft_tcp_send fd data (count data)))]
+          (pos? n))
+        false))
+    (memory-send! net from to msg)))
+
+(defn auth-ok? [net msg]
+  (or (nil? (:token net)) (= (:token net) (:auth msg))))
+
+(defn take! [net id]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (let [msgs (filter (fn [m] (auth-ok? net m))
+                       (get (deref (:inbox net)) id []))]
+      (swap! (:inbox net) assoc id [])
+      msgs)
+    (let [qs (deref (:queues net))
+          msgs (filter (fn [m] (auth-ok? net m)) (get qs id []))]
+      (swap! (:queues net) assoc id [])
+      msgs)))
+
+(defn pending? [net id]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (seq (get (deref (:inbox net)) id []))
+    (seq (get (deref (:queues net)) id []))))
+
+(defn poll! [net]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (do
+      (doseq [[id lfd] (deref (:listeners net))]
+        (loop []
+          (let [fd (if (= (:kind net) :tls)
+                     (cpp/raft_tls_accept lfd (:server-ctx net))
+                     (cpp/raft_tcp_accept lfd))]
+            (when (pos? fd)
+              (swap! (:connections net) assoc fd id)
+              (recur)))))
+      (let [fds (distinct (concat (keys (deref (:connections net)))
+                                  (vals (deref (:clients net)))))]
+        (reduce
+          (fn [n fd]
+            (let [data (if (= (:kind net) :tls)
+                         (cpp/raft_tls_poll fd)
+                         (cpp/raft_tcp_recv fd))]
+              (if (empty? data)
+                n
+                (let [msg (read-string data)]
+                  (if (auth-ok? net msg)
+                    (do (enqueue! net (:to msg) msg) (inc n))
+                    n)))))
+          0
+          fds)))
+    0))

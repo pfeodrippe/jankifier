@@ -1,0 +1,66 @@
+(ns raft.durable
+  "Append-only, fsync'd record log. Newline-delimited EDN is used for
+  inspectability; the final torn line is ignored on recovery."
+  (:require [clojure.string :as str]))
+
+(cpp/raw "#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
+extern \"C\" long raft_append_fsync(const char* path, const char* data, long len) {
+  int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+  if(fd < 0) return -errno;
+  long written = 0;
+  while(written < len) {
+    ssize_t n = write(fd, data + written, (size_t)(len - written));
+    if(n <= 0) { int e = -errno; close(fd); return e; }
+    written += n;
+  }
+  if(fsync(fd) != 0) { int e = -errno; close(fd); return e; }
+  close(fd);
+  return written;
+}
+extern \"C\" int raft_sync_dir(const char* path) {
+  int fd = open(path, O_RDONLY);
+  if(fd < 0) return -errno;
+  int r = fsync(fd);
+  int e = r == 0 ? 0 : -errno;
+  close(fd);
+  return e;
+}")
+
+(defn append! [path record]
+  (let [line (str (pr-str record) "\n")
+        n (cpp/raft_append_fsync path line (count line))]
+    (when (neg? n)
+      (throw (ex-info (str "raft durable append failed: " n) {:path path})))
+    true))
+
+(defn sync-dir! [dir]
+  (cpp/raft_sync_dir dir))
+
+(defn parse-records [lines]
+  (loop [ls lines acc []]
+    (if (empty? ls)
+      acc
+      (let [r (try
+                (read-string (first ls))
+                (catch cpp/jank.runtime.object_ref e nil))]
+        (if (nil? r)
+          acc
+          (recur (rest ls) (conj acc r)))))))
+
+(defn load! [path]
+  (if (empty? (slurp path))
+    []
+    (parse-records
+      (remove str/blank? (str/split-lines (slurp path))))))
+
+(defn append-entry! [path entry]
+  (append! path {:kind :entry :entry entry}))
+
+(defn append-term! [path term]
+  (append! path {:kind :term :term term}))
+
+(defn append-vote! [path term voted-for]
+  (append! path {:kind :vote :term term :voted-for voted-for}))

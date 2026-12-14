@@ -28,6 +28,7 @@ namespace lean_kernel {
   jank::runtime::object_ref capture_code_obj(jank::runtime::object_ref code,
                                              jank::runtime::object_ref ns);
   jank::runtime::object_ref analyze_code(jank::runtime::object_ref code);
+  jank::runtime::object_ref eval_file_captured(jank::runtime::object_ref path);
   jank::runtime::object_ref elab(jank::runtime::object_ref code);
 
   /* Definition registry: definitions are captured as they are evaluated, so a

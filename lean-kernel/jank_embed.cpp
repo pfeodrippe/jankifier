@@ -58,6 +58,11 @@ namespace {
   }
 }
 
+extern "C" LEAN_EXPORT lean_object *l_jankSetModulePath(lean_object *path, lean_object * /*world*/) {
+  jank::util::cli::opts.module_path = std::string{ lean_string_cstr(path) };
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
 extern "C" LEAN_EXPORT lean_object *l_jankEval(lean_object *code, lean_object * /*world*/) {
   std::string result;
   try {
