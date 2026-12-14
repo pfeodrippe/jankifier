@@ -1,0 +1,557 @@
+# Plan: proofs about jank programs that are sound, fast, and general
+
+Written 2026-12-14, after reviewing `HANDOVER.md`, `SUPPORT.md`, `PLAN.md`, the Raft
+code (`src/raft/*.jank`), the election proofs (`src/raft/proof/*.jank`), the translator
+(`src/jank2lean/runtime.jank`, `src/jank2lean.jank`) and the Lean host (`JankHost.lean`),
+and after running the full manifest and several probes. Every finding below was
+reproduced or read directly in the code, and each one cites where.
+
+There are three goals, in this order:
+
+1. **Correct.** A proof marked `:ok` means what it says about the jank program that
+   actually runs. Today that is not guaranteed (see §2.1 and §2.2).
+2. **Fast.** The edit → check loop takes seconds, not minutes, and the final Raft
+   theorem is feasible to check at all. Today it is not (see §2.6).
+3. **General.** Any jank program the analyzer accepts has a meaning in Lean, so a
+   proof about it can be attempted. Today coverage grows one construct at a time
+   (see Track D).
+
+Raft election safety stays the flagship workload, but it is re-sequenced. The
+handover's next steps (more log-faithful lemmas, one handler at a time) are
+mathematically on track, but they would hit an infrastructure wall at the final
+composition step. They also prove safety for a network that only ever delivers the
+oldest message.
+
+---
+
+## 1. Where things actually stand (verified 2026-12-14)
+
+| Check | Result |
+|---|---|
+| `JankProve.lean` full run | exit 0, **322 s**, `ok=372 err=35`, `raft ok=180 err=0` (matches the handover) |
+| The 35 errors | 14 Raft mutants (expected) + 14 intended negative tests (expected) + **7 positive tests that fail** (not expected, see O1) |
+| CTest `-R jank` | passes, but it is one 4-second test of the jank backend. **It runs none of the proofs**, so it says nothing about the Raft work |
+| Working tree | about 1,800 uncommitted lines across `election.jank`, `core.jank`, `SUPPORT.md` and `runtime.jank`, part staged and part unstaged (`MM`) |
+| Probe runner | `/tmp/JankTry.lean` lives only in `/tmp` and will vanish on reboot |
+| `sorry` / `native_decide` / `axiom` in existing proofs | none found (good) |
+
+---
+
+## 2. Findings: what is wrong, by severity
+
+### 2.1 The checker accepts proofs that are not proofs (critical)
+
+Reproduced with `/private/tmp/claude-501/s/235464513159/scratchpad/probe/soundness_probe.jank`:
+
+| ID | Probe | Result |
+|---|---|---|
+| S1 | `(l/prove! False "sorry")` | `{:status :ok}` with only a *warning* "declaration uses `sorry`" |
+| S2 | `(l/prove-with! "axiom jank_bad : False" False "jank_bad.elim")` | `{:status :ok}`, no diagnostics |
+
+Cause: `JankHost.lean:95` treats a check as failed only when a diagnostic has
+severity `error`. Nothing inspects the axioms the theorem depends on. It is worse
+than one bad check: the host keeps a **session environment** (`sessionEnvCache`,
+`JankHost.lean:96-99`) that *accumulates every successful check's declarations*. An
+axiom added once stays visible to every later check in that worker.
+
+### 2.2 The translation proves false things about real jank (critical)
+
+These were reproduced with `/private/tmp/claude-501/s/235464513159/scratchpad/probe/map_probe.jank`
+and `soundness_probe.jank`. In each case jank at runtime and the kernel-checked model disagree:
+
+| ID | jank at runtime | What the model proves (`:ok`) | Cause |
+|---|---|---|---|
+| T1 | `(nil? 0)` → `false` | `(nil? 0) = true` | `runtime.jank:881-882` translates `nil?` to `x = 0` and `some?` to `x ≠ 0` |
+| T2 | `(= {1 10, 2 20} {2 20, 1 10})` → `true` (maps built in different orders) | `= false` | maps are modelled as ordered association lists (`runtime.jank:5584-5596`) and `=` compares the lists structurally |
+| T3 | `(first [])` → `nil` | `(first []) = 0` | nil is replaced by the type's default (also how destructuring treats empty positions: see the SUPPORT.md row) |
+| T4 | `(+ 2147483647 1)` → `-2147483648` (`small_integer`), but `(+ 4294967296 1)` → `4294967297` | everything untyped is `Int32`, so `4294967296` is `0` | jank's `integer` holds `i64` (`jank/.../obj/number.hpp:72`), but `small_integer` overflow wraps at 32 bits. That looks like a **jank runtime bug**. The model matches the small case and is wrong for the large one |
+
+`SUPPORT.md` says "Nothing is approximated silently". T1–T3 are exactly that kind of
+silent approximation. **None of these touch the election-safety path** (it uses `-1`/`0`
+sentinels, lookups and membership, not `nil?` or map equality). T1 does affect
+`apply-committed-clients` (`core.jank:258`, `(some? (:client-id e))`), so any future
+client-result theorem would be about the wrong function.
+
+### 2.3 The test oracle hides failures (high)
+
+O1. Pass or fail is decided by counting `:status` strings in the output ("err=35,
+expected"). At least **7 of the 35 errors are positive tests of features that
+SUPPORT.md marks Supported**, and they fail:
+`runtime-collection-map-get`, `-map-count`, `-nested-get`, `-nested-inner`,
+`-nested-assoc`, `-map-vec-get` (`src/collection_run.jank:110-216`) and
+`runtime-loop-nested` (`src/loop_measure_run.jank:457`). I checked them with the committed
+`runtime.jank` as well: they **were already failing before this session's changes**.
+`JankProve` still exits 0 and prints `jank result: nil`.
+
+### 2.4 The live Raft code
+
+| ID | Severity | Where | Problem |
+|---|---|---|---|
+| R1 | **Safety bug** | `server.jank:55-59,79` and `44-49` | `handle!` *sends* the vote reply and only then calls `persist!`. `start-election!` broadcasts before persisting its self-vote. A crash between the send and the fsync restarts the node with `voted-for` unset in that term, so it can grant a second vote and two leaders can be elected in one term. Raft requires persisting before responding. The cluster model has no crashes, so no proof can catch this |
+| R2 | Spec deviation (liveness) | `core.jank:165-173` and `333-336` | `append-entries-state` and `append-response-state` raise `current-term` without resetting `voted-for`. A stale vote from an older term then blocks voting in the new term |
+| R3 | Spec deviation (liveness) | `core.jank:345-358` | A vote response with a higher term is ignored instead of making the node step down |
+| R4 | Hazard | `cluster.jank:7-8` | `node-at` falls back to `(new-state id [id])`, a **one-member cluster** whose quorum is 1. Any `set-node` at an unknown id creates a "phantom" node with its own peer set. The proofs need hypotheses or invariants to rule this out (see §6.2) |
+| R5 | Design wart | `core.jank:111-112`, `cluster.jank`, `server.jank` | ids `0` and `-1` are sentinels. A node with id 0 can never be elected, and nothing rejects such ids at construction |
+| R6 | Liveness | `cluster.jank:110-119`, `server.jank:44-49` | A single-node cluster never elects itself, because majority is only checked when a vote response arrives |
+| R7 | Dead and broken | `cluster.jank:201-202` | `leader` passes a map entry `[id state]` as a node id, so it always returns `nil`. It is unused, so delete it or rewrite it as `(first (leaders c))` |
+| R8 | Liveness | `server.jank:57-58` | The election deadline is reset even when the vote is *denied*, so a stale candidate can keep others from timing out |
+| R9 | Hardening | `transport.jank:141` | Frames are parsed with `read-string`. TLS mitigates it, but use a data-only reader |
+
+### 2.5 The Raft model and proofs
+
+| ID | Problem | Consequence |
+|---|---|---|
+| M1 | **The network is a single global FIFO queue**: `deliver-one` always delivers the head (`cluster.jank:168-185`). There is no reorder, drop, duplicate, crash or restart | Election safety proved here is much weaker than Raft's: reordering and duplication are where real bugs live. The invariants are network-agnostic, but every lemma written against `deliver-one`'s head makes a later generalization more expensive. **Generalize now** |
+| M2 | **Some theorems hold only because the code enforces them**: `core/step` clamps the term with `max` (`core.jank:432-434`); `core/run` re-glues the old committed prefix and patches `voted-for` (`core.jank:449-460`). Neither function is called by the server or the cluster: grep shows only proofs and mutation tests use them | "Committed-prefix preservation: Supported", "Vote stability: Supported" and "term monotonicity proved" are true of a wrapper nobody runs, and say little about the protocol |
+| M3 | **`have-theorem` pastes the whole lemma proof in again at every use** (`jank2lean.jank:255`). Proofs compose by nesting: `start-election-log-faithful` re-proves set-node-LF, record-vote-LF and enqueue-all-LF inline (`election.jank:8497-8499`) | Cost grows with the depth of the proof tree. The final at-most-one-leader theorem would re-elaborate most of the 9,143-line file inside one proof. **This blocks the final composition**, and it is why `require`-ing election proofs takes about 90 s |
+| M4 | Invariant statements are spelled out in full again and again: log-faithful is written out about 15 times (`election.jank:1187-1580`) | The file is unreadable, edits drift between copies, and the terms are large |
+| M5 | Each invariant has its own run-fuel induction that takes the others as hypotheses but does not return them (`election.jank:7673-8000`) | N inductions, and the composition is still missing. One bundled invariant needs one induction |
+| M6 | `HANDOVER.md`'s "ASP, NP, VSP" are not defined anywhere in the repo | Interpreted in §6.2 as all-same-peers, nodup-peers and votes-subset-peers |
+| M7 | Stale or unreadable SUPPORT.md rows: "cluster state is still a heterogeneous map" (but `ClusterState` is typed now); the "Raft vote log" row is about 1,900 characters of changelog | The matrix no longer tells the reader the truth at a glance |
+
+### 2.6 Infrastructure speed
+
+| ID | Problem |
+|---|---|
+| P1 | Every check re-translates its dependency slice and re-elaborates all of it (structures, defs, the well-founded `run-fuel` and its equation lemmas) inside a fresh `namespace JankCheckN` (`runtime.jank:5834-5850`). The session env then *keeps* every copy, so memory and lookup cost grow as the run goes on |
+| P2 | The result cache is an in-memory atom (`runtime.jank:5370`), so every `JankProve` run re-checks all 407 theorems |
+| P3 | `JankProve` runs sequentially, even though `check-many!` (`runtime.jank:5880`) already supports parallel workers |
+| P4 | `require`-ing a proof namespace *runs* its proofs, because the checks are top-level `println` forms. A probe that needs one lemma statement pays about 90 s |
+
+---
+
+## 3. Principles from here on
+
+1. **A green check must be a sound check.** Every `:ok` comes with an axiom report.
+   The default policy allows only `propext`, `Classical.choice` and `Quot.sound`.
+2. **When the model is unsure, reject; never approximate.** Each difference between the
+   runtime and the model is a soundness bug with a regression test.
+3. **Expected outcomes are data.** Every check declares `:expect :ok` or `:expect :error`.
+   The runner fails (non-zero exit) on any mismatch.
+4. **Test before proving.** Every invariant also exists as an executable jank
+   predicate, and it is run on thousands of random executions before anyone writes a proof of it.
+5. **Prove once, reuse by name.** No proof is elaborated more than once per session.
+6. **Prove things about the code that runs.** Protocol theorems target the handlers and
+   cluster actions that the server and simulator actually execute, not wrappers that
+   enforce the property.
+
+---
+
+## 4. Track A: soundness (do first; small)
+
+### A1. Axiom audit in the host (closes S1 and S2)
+- In `JankHost.lean` `jankElabHost`, after `Lean.Elab.process`, look up
+  `<ns>.jank_proved` in `newEnv`. If it is missing, return `error`. Otherwise run
+  `Lean.collectAxioms` and return the list as `:axioms` in the EDN response.
+- Status is `error` if any diagnostic is an error, **or** a warning mentions `sorry`,
+  **or** the axioms include something outside the allowed set (`sorryAx`, any user axiom,
+  `Lean.ofReduceBool` from `native_decide`/`bv_decide`, …).
+- Add an opt-in `:trust #{:native}` for `native_decide`/`bv_decide`, reported in
+  the result and listed in SUPPORT.md as an assumption.
+- Only commit `newEnv` to `sessionEnvCache` when the status is `ok` under the new rule.
+- Regression tests (expect `:error`): the S1 and S2 probes, plus `(l/tactics (l/sorry))`
+  if the DSL can express it.
+- **Exit:** S1 and S2 return `:error`, and the full manifest is unchanged otherwise.
+
+### A2. Close the translation holes (T1–T4)
+- **nil.** Add a schema type `[:maybe T]` that becomes `Option T`. `nil?` and `some?`
+  translate only on `Option`. On any other type they are a translation `:error`
+  ("nil? on non-nilable value"). Struct fields that can be absent (`:client-id` on
+  entries, message fields per message type) become `[:maybe …]`.
+- **Empty access.** `first`, `nth`, `get` without a default, and destructuring of
+  absent positions return `Option` in the model, or are rejected. Remove "empty
+  positions use the type default instead of nil" from the supported surface.
+- **Map and set equality.** Translate `=` on `[:map …]`/`[:set …]` to an extensional,
+  decidable equality (`jank_map_eqv`: same key set, same value per key), with lemmas
+  that `jank_assoc`, `jank_dissoc` and `jank_update` respect it. Until that lands, reject `=` on
+  maps and sets. Iteration order over maps (`keys`, `seq`, `reduce` over a map) is
+  *unspecified* in jank (array-map vs hash-map). Either reject order-dependent folds or
+  translate them so that the proof must hold for every order (an order-oracle parameter).
+- **Integers.** First decide what jank's semantics are: `small_integer` overflow
+  wrapping at 32 bits while `integer` is i64 is almost certainly a jank bug, so report
+  it upstream. Then model untyped integers to match exactly. Until then, untyped
+  arithmetic is accepted only where the result is provably in range (generate the side
+  condition), or with an explicit schema.
+- **Exit:** each of T1–T4 has a probe that now fails to prove the false statement, and
+  the old probes live in `src/soundness_run.jank` with `:expect :error`.
+
+### A3. Differential testing of the translation (finds the next T5 before a user does)
+- For each `defschema`'d function in the corpus: generate random inputs from the
+  schema types, run the jank function, evaluate the Lean model (the host already
+  links `evalConst`, `kernel.cpp:64`), and compare after encoding. Run a few hundred cases
+  per function.
+- Report a mismatch as a soundness bug, minimized to a counterexample.
+- **Exit:** runs in the manifest, and covers `raft.core`, `raft.cluster`, fsdb and the
+  collection, loop and try corpora.
+
+### A4. A real test oracle (fixes O1)
+- `l/check!` / `l/expect-error!` record `{:name :expect :status :elapsed-ms :axioms}`.
+  `JankProve` prints a summary and exits with status 1 when anything is unexpected
+  (`IO.Process.exit`).
+- Triage the 7 hidden failures: fix the map `get`/`count` and nested-map translation and
+  the nested `with-measure-proof` loop, or downgrade their SUPPORT.md rows *today*.
+- **Exit:** `JankProve` exits non-zero on any unexpected status, and there are 0 unexpected.
+
+### A5. Document what is trusted
+Add a short "Trusted base" section to SUPPORT.md listing the Lean kernel, the
+translator (backed by A3's tests), the jank runtime, `defcpp-raw` models,
+`defstruct-model` layouts, and the ghost `:vote-log`. Each proof result already carries `:assumptions`;
+add `:axioms`.
+
+---
+
+## 5. Track B: speed
+
+Measure first: make `:elapsed-ms` part of every printed result and write
+`target/proof-times.csv`. Every later step reports before and after numbers from it.
+
+### B1. Lemma library (fixes M3; a prerequisite for the final Raft theorem)
+- `(l/deflemma name stmt proof)` registers a lemma, and `(l/lemma name)` refers to one inside
+  proofs. A lemma is checked once as a named Lean `theorem`. Consumers reference it by
+  name and never re-elaborate it.
+- **Stage 1 (pure jank, no C++):** for each check, emit the transitive set of lemmas
+  it uses as `theorem` declarations in the existing `context` slot. That slot already sits after the
+  model defs and before `jank_proved` (`runtime.jank:5834-5838`). Cost becomes linear: each
+  lemma is elaborated once per consuming check and never nested.
+- **Stage 2 (session reuse):** the host env already persists across checks (§2.1).
+  Emit model structures and defs under **content-addressed names** (Merkle hash of
+  the def and its dependencies), and skip any declaration already present in the env.
+  Emit lemmas under stable names (`JankLemma.<ns>.<name>_<hash>`). After that, a
+  lemma is elaborated **once per session**, and a model def too. Lemmas compose
+  across checks because the structures (`RaftState`, `ClusterState`) are the *same* Lean
+  types and not per-check copies.
+- **Stage 3 (across processes):** write the content-addressed model and lemma library
+  out as a Lean module and compile it to `.olean` (`prove-with-imports!` already
+  imports oleans), keyed by hash, so a fresh `JankProve` starts with everything
+  unchanged already checked.
+- Soundness is unchanged: every declaration is kernel-checked once in the environment
+  where it is used, and A1's audit covers transitively used lemmas.
+
+### B2. `l/defprop`: named predicates instead of pasted statements (fixes M4)
+- `(l/defprop log-faithful [c] …)` emits `def LogFaithful (c : ClusterState) : Prop := …`
+  through the same content-addressed path. Statements become
+  `(l/implies (log-faithful c) (log-faithful (raft.cluster/enqueue c m)))`.
+- Proofs unfold it deliberately (`simp only [LogFaithful]` / `intro`), which also
+  gives smaller terms and faster elaboration.
+- Cheaper interim option: let `deftheorem` parameters take *forms*, not only
+  symbols. `theorem-symbol` throws today (`jank2lean.jank:221-228`). Watch binder capture:
+  use binder names that cannot clash.
+
+### B3. Side-effect-free proof namespaces plus a parallel runner (fixes P3 and P4)
+- Split `election.jank` (9,143 lines) into `raft/proof/election/{props,node,lf,lu,ve,
+  topology,bundle,safety}.jank`. These files contain only `defprop`/`deflemma`
+  registrations and no checks run on `require`.
+- `src/raft/proof/run.jank` (currently 2 lines) checks the registered lemmas through
+  `check-many!` in dependency order, with as many workers as memory allows, and asserts the
+  expected statuses.
+- A probe can then `require` any statement instantly.
+
+### B4. Persistent result cache (fixes P2)
+Store a content-addressed result cache on disk. The key is the hash of the Lean toolchain commit,
+`libjank_embed.dylib`, the imports and the generated source. Locally, `JankProve` then only re-checks what
+changed. CI and pre-commit runs use `--no-cache` for a full, from-scratch check.
+
+### B5. A dev loop measured in seconds
+- Move `/tmp/JankTry.lean` to `tools/JankTry.lean` and add `./prove.sh <files…>`.
+- A persistent session: use the existing nREPL (`JankNRepl.lean`) as the main way to
+  re-check one lemma. With B1 stage 2, re-checking one lemma costs only that lemma.
+- Proof style: `simp only [...]` with explicit lemma sets, no unbounded `simp` on
+  large structures, an explicit `maxHeartbeats` per check, and no `decide` over long concrete
+  traces (prove the general theorem and instantiate it).
+
+**Exit for Track B:** full manifest under about 60 s warm (cached) and well under the
+current 322 s cold. Re-checking one Raft lemma takes under 10 s, and the final safety
+theorem checks in a single run without timeouts. Set exact targets after the first
+measurement in B0.
+
+---
+
+## 6. Track C: Raft election safety, redesigned
+
+### 6.1 Target theorems (precise)
+
+Here `exec` is a new **live** cluster function (also used by tests) that folds a
+vector of actions over a cluster:
+`[:elect i] [:deliver k] [:drop k] [:dup k] [:crash i] [:recover i] [:restart i] [:client i cmd]`.
+
+- **T-state.** `Inv ids c → role (node c i) = :leader → role (node c j) = :leader →
+  current-term i = current-term j → i = j`.
+- **T-reach.** `GoodIds ids → ∀ actions, Inv ids (exec (new-cluster ids) actions)`.
+  Every finite execution is covered, without an inductive reachability relation,
+  because the proof is a list induction over `actions`.
+- **T-history** (Raft's real Election Safety, like `elections` in raft.tla). Define the ghost
+  helpers `voters-for log t cand` and `elected? ids log t cand := majority? ids
+  (voters-for log t cand)`. Prove:
+  1. `Inv → leader i → elected? ids (:vote-log c) (term i) i`;
+  2. `:vote-log (exec c (as ++ bs))` extends `:vote-log (exec c as)` (the log is append-only);
+  3. `elected?` is monotone under log extension;
+  4. `LU log → elected? … t i → elected? … t j → i = j`.
+  Conclusion: a leader of term t at *any* point in an execution and a leader of
+  term t at *any later* point are the same node.
+- **Corollaries** for `run`, `elect!` and `replicate!`.
+- **Ghost non-interference:** `nodes` and `messages` after any action do not depend on
+  `:vote-log`. This makes it a legitimate history variable and not part of the
+  protocol.
+- `GoodIds ids := Nodup ids ∧ 0 ∉ ids ∧ -1 ∉ ids` (from R5).
+
+### 6.2 One bundled invariant (fixes M5 and M6)
+
+`Inv ids c` is the conjunction below. Each conjunct is a `defprop` **and** an executable jank
+predicate (`raft.proof.inv/…?`) used in §6.5.
+
+| Name | Statement | Status |
+|---|---|---|
+| NI | `∀ (k,s) ∈ nodes c, id s = k` | proved through run-fuel |
+| KeysIn | `∀ (k,s) ∈ nodes c, k ∈ ids` (no phantom nodes, R4) | new |
+| PeersEq ("ASP") | `∀ i ∈ ids, peers (node c i) = ids` | new |
+| VotesIn ("VSP") | `∀ i ∈ ids, ∀ v ∈ votes (node c i), v ∈ ids` | new |
+| MsgIn | `∀ m ∈ events ++ messages, from m ∈ ids ∧ to m ∈ ids` | new |
+| ML | `∀ m ∈ events ++ messages, response-logged? log m` (restate today's fold form as membership; it is order-independent, which deliver-at, drop and dup need) | proved (fold form) |
+| VE | candidate or leader `i`: `∀ v ∈ votes i, vote-for? log (term i) v i` | proved through run-fuel |
+| LF | log-faithful (current statement) | partial |
+| LU | log-unicity | `record-vote` only |
+| LeaderOK | `role (node c i) = :leader → i ∈ ids ∧ majority? ids (votes (node c i))` | new (pieces exist: `leader-has-majority`, `become-leader-majority`) |
+
+"NP" (nodup peers) is not an invariant: it is `Nodup ids` in `GoodIds`, because peers never change.
+
+How T-state follows: LeaderOK gives majorities `Qi, Qj ⊆ ids` (VotesIn). The majority
+intersection theorem (`votes.jank:224`, to be restated as a `deflemma`) gives `v ∈ Qi ∩ Qj`. VE
+gives `vote-for? log T v i` and `vote-for? log T v j`. LU gives `i = j`. Prove it by contradiction
+on `i ≠ j`, which makes the two sets disjoint, so no classical reasoning is needed beyond the decidable equality of `Int32`.
+
+### 6.3 Change the code first, then prove (so proofs aren't redone)
+
+In this order, each change with a runtime regression test and, where relevant, a
+mutation pair:
+
+1. **R1:** in `server.jank`, `reset!` the state, then `persist!`, then `send!`; in `start-election!`, persist
+   before broadcasting. Test: make `persist!` throw (unwritable path) and assert that no
+   reply was sent.
+2. **R2:** reset `voted-for` to `-1` whenever a handler raises the term
+   (`append-entries-state`, `append-response-state`).
+3. **R3:** a vote response with a higher term makes the node step down (term ← t, follower,
+   `voted-for -1`).
+4. **R5:** `new-cluster` and `new-server` reject ids `0` and `-1` (or `GoodIds` is only a
+   documented precondition, if the user prefers no change).
+5. **R6:** after `become-candidate`, if `majority? peers [id]` then become leader (both
+   cluster and server).
+6. **R7:** delete or rewrite `cluster/leader`. **R8:** reset the deadline only when the vote is granted.
+7. **M2:** delete the repairs in `core/run` and `core/step` (the `restore-prefix`
+   and `voted-for` patch, and the `max` clamp), or keep the functions but prove the repairs are no-ops and
+   restate the SUPPORT.md rows as wrapper properties. Recommendation: delete them, and
+   let the Log Matching / Leader Completeness track (Track E) earn those rows honestly.
+
+Effect on the 180 existing Raft proofs: the term and vote handlers change shape. Re-run
+and repair them in this phase. The VE and NI proofs mostly see `role` and `id`, so they
+should be robust.
+
+### 6.4 Generalize the model (fixes M1); do this before new lemmas
+
+In `cluster.jank`:
+- Extract `(deliver-msg c msg)`, the current dispatch, and make
+  `deliver-one c = deliver-msg (pop-head c) (first msgs)`. Existing behaviour and concrete
+  traces stay identical.
+- Add `deliver-at c k` (remove the k-th message, move it to `events`, dispatch it), `drop-at c k`,
+  `dup-at c k`, `crash c i` / `recover c i` (edit `:down`), and `restart c i` (reset volatile fields: role
+  follower, `votes []`, `leader 0`, empty `match`/`next`; keep `current-term`, `voted-for` and the log, as
+  persisted under R1's discipline).
+- Add `exec c actions` (§6.1). Out-of-range indices are no-ops.
+- Retarget the per-handler lemmas to `deliver-msg c msg` with the hypotheses
+  `msg ∈ messages` (or events), `response-logged?` and `MsgIn`. Then `deliver-one` and `deliver-at`
+  are each a two-line corollary.
+
+### 6.5 Test the invariant before proving it
+
+Add a `src/raft_inv_fuzz_run.jank` test. It generates random action vectors (3- and 5-node clusters,
+lengths up to 200, all action kinds, seeded and reproducible) and asserts every
+executable `Inv` conjunct after every step, plus T-state directly. Run 10k executions.
+A violation means either a bug in the code or an invariant that is wrong; both are far
+cheaper to find here than mid-proof. Keep the test as a regression test, and run the
+same predicates inside `raft_chaos_run` and `raft_soak_run` against the real servers'
+states.
+
+### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
+
+1. **Node-level `Benign s s'` relation** (a `defprop` over `RaftState` only, so it is cheap to check):
+   same `id` and `peers`; `term s ≤ term s'`; same term with an existing vote implies the same `voted-for`;
+   `role s' = :leader` implies (`role s = :leader` ∧ same term ∧ same `votes`); and
+   `votes s' ⊆ votes s`.
+   Prove `Benign` for `request-vote-state` (term-le and same-vote are already done),
+   `append-entries-state`, `commit-clients`, `append-response-state` (through
+   `advance-commit`; the fields are projections of `assoc`, so `simp` should close them without touching the folds),
+   `append-command` and the `restart` reset.
+   Two special cases: `vote-response-state` may promote to leader *with*
+   `majority? (peers s) (votes s')` and adds exactly `from` to the votes.
+   `become-candidate` strictly raises the term and sets `votes [id]`.
+2. **One generic lift:** `Inv`-parts of `c` + `Benign (node c k) s` + `k ∈ ids` give
+   `Inv`-parts of `set-node c k s` (extends today's `set-node-log-faithful`).
+3. **Vote-log frame lemmas:** `:vote-log` is unchanged by `deliver-append`,
+   `deliver-append-response`, `deliver-vote-response`, `enqueue`, `enqueue-all` and
+   `set-node`. That makes LU immediate for those handlers.
+4. **LU for the two writers.** `deliver-request-vote` uses LF at `set-node c to s`
+   (from step 2) plus `record-vote-log-unicity`. `start-election` does the same after
+   `set-node-record-vote-commute`.
+5. **MsgIn and ML for every enqueue:** a reply's `from` is `id target = to msg` (node-id
+   lemma) and its `to` is `from msg`. Request-vote and append messages go to peers, which equal `ids`.
+6. **Per action:** `Inv → Inv (deliver-msg …)`, then `start-election` (with `i ∈ ids`),
+   `drop-at`, `dup-at`, `crash`, `recover`, `restart` and `client`.
+7. **Base and induction:** `GoodIds ids → Inv ids (new-cluster ids)` (the reduce-assoc lookup
+   lemma), then a single list induction over `exec` (T-reach), and the single run-fuel induction for
+   `run`.
+8. **T-state, then T-history, then the corollaries.**
+
+### 6.7 Mutants for the final theorems
+
+Each mutant must make some lemma in the chain fail, which shows the theorem is not vacuous:
+- drop the `(or (= voted-for -1) (= voted-for cand))` guard;
+- count raw votes instead of `distinct-votes` in `majority?`;
+- `quorum = (quot n 2)` without `inc`;
+- `vote-response-eligible?` without the term-equality check;
+- `become-candidate` without incrementing the term;
+- `deliver-request-vote` granting without `from = candidate-id`.
+
+Equivalent mutants (for example removing R2's reset, which only makes voting stricter)
+should be documented as "safety-neutral", not mistaken for a passing mutation test.
+
+### 6.8 Done means
+T-state, T-reach, T-history and the corollaries are `:ok`, with axioms ⊆ the allowed set.
+All mutants are `:error`, the fuzz test is green, and SUPPORT.md "Election safety" is
+Supported with its scope stated: *the simulator's actions (elect, deliver-at, drop,
+dup, crash, recover, restart, client); the server's glue (persistence order,
+transport) is covered by tests, and formally later by Track D's effect traces*.
+
+---
+
+## 7. Track D: proving every kind of jank program
+
+Today every construct needs custom string codegen into a *typed shallow* model. That
+gives good proof ergonomics for code with schemas, but it can never reach "every
+program", and it is where T1–T4 came from. The fix is a two-level design:
+
+**D1. A reference semantics for the whole analyzer IR (a deep embedding).**
+- A Lean `JankValue` type: nil, bool, integer (per jank's real semantics, A2),
+  big integer, ratio, double, char, string, keyword, symbol, list, vector,
+  map and set (extensional equality), fn closure, var, atom ref, and opaque C++ handle.
+- A fuel-indexed interpreter `eval : IR → Env → M (JankValue)` whose monad `M` carries
+  a heap (atoms and volatiles), the dynamic environment, exceptions, an IO trace plus an
+  input oracle, and oracles for time and randomness.
+- Every analyzer-IR node gets a case, so **every program has a meaning**; "unsupported"
+  shrinks to IR the analyzer itself cannot produce. Partiality is explicit through fuel.
+
+**D2. Keep the typed shallow translation as the fast path, and justify it.**
+- First, through A3's differential tests against D1 as well as against the runtime.
+- Then make it **proof-producing** (in the style of CakeML's translator certificates): for
+  each translated function, generate
+  `∀ args, fuel ≥ bound → eval (ir f) (encode args) = pure (encode (f_shallow args))`
+  and discharge it automatically with a `simp` set over the interpreter's equations. Start with the
+  first-order fragment (`raft.core` and `raft.cluster` are ideal).
+- A user proves things about the shallow model, and the certificate carries the result over to the real IR.
+
+**D3. Coverage ladder.** Each rung is a SUPPORT.md row that becomes Supported in both
+semantics:
+1. nil and `Option`, maps and sets with extensional equality (A2);
+2. first-class functions and closures; protocols and multimethods (dispatch tables in
+   D1, a closed sum type in the shallow model); `defrecord`/`deftype` (maps with a type tag);
+3. lazy sequences (fuel or finite-prefix semantics);
+4. atoms, volatiles and dynamic vars in the heap monad (partly done shallowly);
+5. **IO as traces**: properties are statements about the trace. The first real target is R1:
+   "every granted vote reply the server sends is preceded by a persist of a state with
+   `voted-for = candidate`", proved about `server.jank/handle!`;
+6. time and randomness as oracles: properties are quantified over every oracle;
+7. concurrency (futures, agents, refs/STM, threads) as an interleaving semantics with a
+   scheduler oracle: properties hold for every schedule, and the Raft servers become
+   threads;
+8. C++: keep explicit `defcpp-raw` assumptions; add a heap and ownership model for pointers
+   (needed for double-free and use-after-free).
+
+**D4. Automation.** This Lean (4.38.0-pre) has `grind`, so expose `l/grind` and
+`l/omega`. Treat `bv_decide`/`native_decide` as opt-in `:trust #{:native}` (A1). Better goal
+display (SUPPORT.md tooling row) means unsolved goals with jank names mapped back.
+
+---
+
+## 8. Track E: the rest of SUPPORT.md
+
+"Make every row Supported" needs a reachable definition. Introduce **Out of scope (by
+design)** as a terminal status for rows that are correct to reject. Proposed triage:
+
+| Row(s) | Target | Track |
+|---|---|---|
+| Runtime namespace manipulation; dynamic `eval`/`require`; `recur` through `try` (jank rejects it) | Out of scope (by design) | none |
+| Exact semantics of `defcpp-raw`; arbitrary FFI | Assumption (by design), stated in the trusted base | A5 |
+| Source fallback | Deprecate once D1 covers all IR | D1 |
+| Protocols/multimethods; `defrecord`/`deftype`/`reify`; user datatypes | Supported | D3.2 |
+| Unannotated loops; general recursion termination | Supported (fuel in D1; measures for the shallow model) | D1, D2 |
+| Floating point | Supported for IEEE operations through Lean `Float` semantics, with stated assumptions | D3 |
+| Heap identity / pointers / `cpp_new` / RAII | Supported in the heap model | D3.8 |
+| Concurrency; network; time and randomness | Supported as traces and oracles | D3.5–7 |
+| Arbitrary tactic scripts; SMT | Supported (`l/raw-tactic` with the audit; `grind`) | D4 |
+| Election safety | Supported | C |
+| Log matching → Leader completeness → State-machine safety | Supported; same `Inv` method, adding log invariants (Log Matching, prefix-commit, leader completeness) | after C |
+| Membership changes (joint consensus) | Implement joint consensus, then extend `Inv` to configurations | after SMS |
+| Liveness | Bounded liveness first ("with no drops and one timeout, a leader exists within N deliveries"), then fairness over scheduler oracles | D3.7 |
+| Production hardening | Nightly soak, `exec`-driven adversarial fuzzing (§6.5) and Elle checks on the histories | ongoing |
+| Arbitrary real projects | Follows from D1 and D2 | D |
+
+---
+
+## 9. Order of work (milestones)
+
+| Milestone | Contents | Exit |
+|---|---|---|
+| **M0** (first session) | Checkpoint commit (user's call); `tools/JankTry.lean`; A4 oracle; A1 axiom audit; timing CSV | Non-zero exit on unexpected status; the S1 and S2 probes are `:error`; baseline times recorded |
+| **M1** | Fix or downgrade the 7 hidden failures; A2 policy rejections for T1–T3; report T4 upstream; A5 | 0 unexpected; T-probes are `:error` |
+| **M2** | B1 stages 1–2 (lemma library, content-addressed model); B2 `defprop`; B3 split and parallel runner | Re-checking one lemma takes under 10 s; full run time measurably below 322 s |
+| **M3** | §6.3 code fixes; §6.4 model generalization; §6.5 fuzz test | Fuzz test green with 10k executions; existing Raft proofs repaired |
+| **M4** | §6.6 proofs; §6.7 mutants; SUPPORT.md and README updates (fix M7, restate M2 rows) | §6.8 met |
+| **M5** | B1 stage 3 (oleans), B4 disk cache; A3 differential testing | Warm full run about 60 s; A3 in the manifest |
+| **M6+** | Track D (D1 → D2 on `raft.core` → D3 ladder); Track E Raft rows | Rows move to Supported one at a time, each with tests and mutants |
+
+Do not skip ahead: M2 is what makes M4 feasible, and M3 is what makes M4 worth proving.
+
+---
+
+## 10. Decisions needed from you
+
+1. **Commit a checkpoint now?** About 1,800 lines of uncommitted proof work (staged and unstaged mixed).
+2. **Change the live Raft code?** R1 is a genuine safety bug and I recommend fixing it now.
+   R2, R3, R5–R8 and M2 are spec or liveness fixes. Recommendation: all of them, in M3.
+3. **Report T4 (`small_integer` overflow wrapping at 32 bits) to jank upstream?**
+4. **Accept "Out of scope (by design)" as a terminal status** for the rows in §8?
+5. **Is the D1/D2 two-level architecture the direction you want** for "every kind of jank
+   program"? It is the largest investment here and the only one that reaches that goal
+   soundly.
+
+---
+
+## Appendix A: commands
+
+```bash
+cd /Users/pfeodrippe/dev/jankifier/lean-kernel
+LEAN=/Users/pfeodrippe/dev/lean4/build/release/stage1/bin/lean
+
+# Full manifest (baseline 322 s, ok=372 err=35 of which 7 unexpected)
+LEAN_PATH="$PWD" $LEAN --load-dynlib="$PWD/libjank_embed.dylib" --run JankProve.lean
+
+# Probe runner (move into tools/ in M0)
+LEAN_PATH="$PWD" $LEAN --load-dynlib="$PWD/libjank_embed.dylib" --run /tmp/JankTry.lean <files…> <probe.jank>
+
+# jank backend CTest (does NOT run the proofs)
+cd /Users/pfeodrippe/dev/lean4 && make -C build/release test ARGS="-R 'jank'"
+```
+
+## Appendix B: where things are
+
+| What | Where |
+|---|---|
+| Host elaboration and status | `JankHost.lean:77-101` (status at 95-100) |
+| Proof macros (`deftheorem`, `have-theorem`) | `src/jank2lean.jank:214-258` |
+| Check pipeline, generated source, cache | `src/jank2lean/runtime.jank:5680-5878` |
+| Lean prelude (map model) | `src/jank2lean/runtime.jank:5560-5600` |
+| `nil?`/`some?` translation | `src/jank2lean/runtime.jank:881-882` |
+| Raft core / cluster / server | `src/raft/core.jank`, `src/raft/cluster.jank`, `src/raft/server.jank` |
+| Model layouts and schemas | `src/raft/proof/model.jank` |
+| Election invariant statements | `src/raft/proof/election.jank:1187-1580` |
+| Run-fuel inductions | `src/raft/proof/election.jank:7646-8010` |
+| Quorum and majority intersection | `src/raft/proof/quorum.jank`, `src/raft/proof/votes.jank:224-308` |
+| Soundness probes from this review | `/private/tmp/claude-501/s/235464513159/scratchpad/probe/` (move into `src/soundness_run.jank` in M1) |
