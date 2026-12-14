@@ -109,8 +109,16 @@
     (fn [acc clause]
       (let [params (first clause)
             body (rest clause)
-            b (into bound (filter symbol? params))]
-        (into acc (collect-many body b ctx))))
+            names (map (fn [p] (if (vector? p) (first p) p))
+                       (filter (fn [p] (or (symbol? p) (vector? p))) params))
+            type-deps (reduce
+                        (fn [a p]
+                          (if (vector? p)
+                            (into a (collect-free (second p) bound ctx))
+                            a))
+                        [] params)
+            b (into bound names)]
+        (into (into acc type-deps) (collect-many body b ctx))))
     []
     clauses))
 
@@ -397,22 +405,58 @@
             (expr->lean (first args) env)
             (rest args))))
 
+(declare infer-type)
+
+(defn eq-arg->lean [e other env]
+  (if (= "Bool" (infer-type other env))
+    (cond
+      (true? e) "true"
+      (false? e) "false"
+      :else (expr->lean e env))
+    (cond
+      (true? e) "True"
+      (false? e) "False"
+      :else (expr->lean e env))))
+
 (defn comparison->lean [op args env]
-  (let [a (expr->lean (first args) env)
-        b (expr->lean (second args) env)]
-    (str "(" a " " op " " b ")")))
+  (let [a (first args)
+        b (second args)
+        eq-like (or (= op "=") (= op "≠"))
+        a-s (if eq-like (eq-arg->lean a b env) (expr->lean a env))
+        b-s (if eq-like (eq-arg->lean b a env) (expr->lean b env))]
+    (str "(" a-s " " op " " b-s ")")))
 
 (defn binary-fn->lean [fn args env]
   (str "(" fn " " (expr->lean (first args) env)
        " " (expr->lean (second args) env) ")"))
 
+(defn prop->lean [e env]
+  (cond
+    (true? e) "True"
+    (false? e) "False"
+    :else (expr->lean e env)))
+
+(defn prop-fold-op [ident op args env]
+  (cond
+    (empty? args) ident
+    (empty? (rest args)) (prop->lean (first args) env)
+    :else (reduce
+            (fn [acc x]
+              (str "(" acc " " op " " (prop->lean x env) ")"))
+            (prop->lean (first args) env)
+            (rest args))))
+
 (defn logic->lean [op args env]
   (cond
-    (= op :not) (str "(¬ " (expr->lean (first args) env) ")")
-    (= op :and) (fold-op "True" "∧" args env)
-    (= op :or) (fold-op "False" "∨" args env)
-    (= op :implies) (comparison->lean "→" args env)
-    (= op :iff) (comparison->lean "↔" args env)
+    (= op :not) (str "(¬ " (prop->lean (first args) env) ")")
+    (= op :and) (prop-fold-op "True" "∧" args env)
+    (= op :or) (prop-fold-op "False" "∨" args env)
+    (= op :implies) (let [a (prop->lean (first args) env)
+                          b (prop->lean (second args) env)]
+                      (str "(" a " → " b ")"))
+    (= op :iff) (let [a (prop->lean (first args) env)
+                      b (prop->lean (second args) env)]
+                  (str "(" a " ↔ " b ")"))
     (= op :eq) (comparison->lean "=" args env)
     (= op :neq) (comparison->lean "≠" args env)
     :else "True"))
@@ -426,16 +470,20 @@
      (if (= 1 (count clauses))
        (let [params (first (first clauses))
              body (rest (first clauses))
-             ptypes (map-indexed (fn [i p] (nth param-types i "Int32")) params)
+             pairs (map-indexed
+                     (fn [i p]
+                       (if (vector? p)
+                         [(first p) (binder-type (second p) env)]
+                         [p (nth param-types i "Int32")]))
+                     params)
              env2 (assoc env
-                         :bound (into (:bound env) (filter symbol? params))
-                         :local-types (into {}
-                                            (map (fn [[p t]] [(name p) t])
-                                                 (map vector params ptypes)))
-                         :ret (or (last ptypes) "Int32"))
+                         :bound (into (:bound env) (map first pairs))
+                         :local-types (into (:local-types env)
+                                            (map (fn [[p t]] [(name p) t]) pairs))
+                         :ret (or (last (map second pairs)) "Int32"))
              ps (reduce (fn [acc [p t]]
                           (str acc "(" (lean-ident (name p)) " : " t ") "))
-                        "" (map vector params ptypes))]
+                        "" pairs)]
          (str "(fun " ps "=> " (do-body body env2) ")"))
        (unsupported! "multi-arity fn")))))
 
@@ -621,9 +669,19 @@
             (str "(jank_get " (expr->lean a env) " "
                  (expr->lean b env) " "
                  (default-for-type (map-value-type a)) ")")))
-      (= op "assoc") (str "(jank_assoc " (expr->lean a env) " "
-                          (expr->lean b env) " "
-                          (expr->lean (nth args 2) env) ")")
+      (= op "assoc")
+        (if (and (keyword? b) (env-struct-type a env))
+          (let [pairs (partition 2 (rest args))]
+            (str "({ " (expr->lean a env) " with "
+                 (join-str ", "
+                           (map (fn [[k v]]
+                                  (str (lean-ident (name k)) " := "
+                                       (expr->lean v env)))
+                                pairs))
+                 " })"))
+          (str "(jank_assoc " (expr->lean a env) " "
+               (expr->lean b env) " "
+               (expr->lean (nth args 2) env) ")"))
       (= op "dissoc") (str "(jank_dissoc " (expr->lean a env) " "
                            (expr->lean b env) ")")
       (= op "update") (if-let [f (form-fn-value->lean (nth args 2) env)]
@@ -763,8 +821,8 @@
     (nil? e) (nil-for env)
     (number? e) (if (neg? e) (str "(" e ")") (str e))
     (string? e) (str "\"" e "\"")
-    (true? e) (bool-lit true)
-    (false? e) (bool-lit false)
+    (true? e) (if (= expected "Prop") "True" "true")
+    (false? e) (if (= expected "Prop") "False" "false")
     (symbol? e) (symbol->lean e env)
 
     (seq? e)
@@ -909,8 +967,8 @@
     (keyword? e) "String"
     (number? e) "Int32"
     (string? e) "String"
-    (true? e) "Prop"
-    (false? e) "Prop"
+    (true? e) "Bool"
+    (false? e) "Bool"
     (symbol? e)
       (let [key (resolved-key e (:ns env))]
         (or (get (:local-types env) (name e))
@@ -935,6 +993,8 @@
               (= opn "some?") (= opn "not") (= opn "and") (= opn "or")
               (= opn "=") (= opn "not=") (= opn "<") (= opn "<=")
               (= opn ">") (= opn ">=")) "Prop"
+          (= opn "List.foldl") (infer-type (second args) env)
+          (= opn "List.all") "Bool"
           (= opn "count") "Nat"
           (or (= opn "conj") (= opn "rest") (= opn "assoc")
               (= opn "dissoc") (= opn "update") (= opn "into"))
@@ -1140,7 +1200,7 @@
            "\ndecreasing_by\n  first\n  | omega\n"
            "  | exact Nat.mod_lt _ (by omega)\n"
            "  | exact Nat.div_lt_self (by omega) (by decide)\n"
-           "  | simp\n")
+           "  | (simp_all; try omega)\n")
       term-s
       (str "\ntermination_by " term-s
            "\ndecreasing_by\n"
@@ -1151,7 +1211,7 @@
              (str "  first\n  | omega\n"
                   "  | exact Nat.mod_lt _ (by omega)\n"
                   "  | exact Nat.div_lt_self (by omega) (by decide)\n"
-                  "  | simp\n")))
+                  "  | (simp_all; try omega)\n")))
       :else "")))
 
 (defn param-type [p index key arity]
@@ -1179,10 +1239,18 @@
                 (infer-type (last body) (assoc env2 :ret "Int32")))
         body-env (assoc env2 :ret ret)
         body-s (do-body body body-env)
-        term-s (termination-clause key params body env)]
+        term-s (termination-clause key params body env)
+        arg-s (join-str " " (map (fn [p] (lean-ident (name p))) (filter symbol? params)))
+        unfold-s (if (empty? term-s)
+                   ""
+                   (str "\n\ntheorem " def-name "_unfold : ∀ "
+                        (params->lean params key) ", "
+                        def-name " " arg-s " = " body-s
+                        " := by\n  intro " arg-s
+                        "\n  rw [" def-name ".eq_1]"))]
     [(str "def " def-name " "
           (params->lean params key) ": " ret " :=\n  "
-          body-s term-s)
+          body-s term-s unfold-s)
      ret]))
 
 (defn fn-def->lean [key fname params body env]
@@ -1381,9 +1449,12 @@
                   (get deps k #{})))
           (keys deps))))
 
+(declare proof-script-source?)
+
 (defn visit-ir! [key src seen order]
   (if (or (contains? (deref seen) key)
-          (contains? model-primitives key))
+          (contains? model-primitives key)
+          (proof-script-source? src))
     nil
     (do
       (swap! seen conj key)
@@ -1393,7 +1464,8 @@
             deps (if (:recursive? info)
                    (conj (:deps info) (symbol key))
                    (:deps info))
-            deps (if (seq deps) deps (deps-of-form (read-string src) ctx))]
+            syn-deps (collect-free (read-string src) [] ctx)
+            deps (distinct (concat deps syn-deps))]
         (doseq [dep deps]
           (let [r (source-of dep ctx)]
             (when r
@@ -1581,14 +1653,31 @@
     (or (contains? allowed name)
         (contains? allowed (keyword name)))))
 
-(defn model-order-ir [theorem ctx]
+(defn proof-script-source? [src]
+  (or (str/includes? src "l/tactics")
+      (str/includes? src ":tactics")))
+
+(defn proof-data-key? [key]
+  (let [n (name (symbol key))]
+    (or (str/includes? n "-proof")
+        (str/includes? n "-stmt")
+        (str/includes? n "-theorem"))))
+
+(defn model-order-ir-forms [forms ctx]
   (let [seen (atom #{})
         order (atom [])]
-    (doseq [s (collect-free theorem [] ctx)]
+    (doseq [form forms
+            s (collect-free form [] ctx)]
       (let [r (source-of s ctx)]
-        (when r
+        (when (and r (not (proof-script-source? (second r))))
           (visit-ir! (first r) (second r) seen order))))
-    (deref order)))
+    (filterv (fn [entry]
+               (and (not (proof-data-key? (first entry)))
+                    (not (proof-script-source? (second entry)))))
+             (deref order))))
+
+(defn model-order-ir [theorem ctx]
+  (model-order-ir-forms [theorem] ctx))
 
 (declare ir-expr->lean ir-do-body ir-call-args ir-call-name ir-local-assignment ir-local-swap ir-local-reset ir-expand-args ir-field-name struct-field-type)
 
@@ -2729,12 +2818,24 @@
           (do (unsupported! (str op " requires a supported function")) "0")))
     (= op "get")
       (let [target (first args)
-            field (ir-field-name (second args))]
+            field (ir-field-name (second args))
+            ty (ir-map-value-type target env)]
         (if (and (ir-struct-type target env) field)
           (str "(" (ir-expr->lean target env) ")." (lean-ident field))
           (str "(jank_get " (ir-expr->lean target env) " "
                (ir-expr->lean (second args) env) " "
-               (default-for-type (ir-map-value-type target env)) ")")))
+               (if (>= (count args) 3)
+                 (let [d (nth args 2)
+                       empty-lit? (or (and (vector? d) (empty? d))
+                                      (and (map? d)
+                                           (= (get d "kind") "map")
+                                           (let [f (get d "form")]
+                                             (and (map? f) (empty? f)))))]
+                   (if (and ty empty-lit?)
+                     (str "([] : " ty ")")
+                     (ir-expr->lean d env)))
+                 (default-for-type ty))
+               ")")))
     (= op "into")
       (str "((" (ir-expr->lean (first args) env) ") ++ ("
            (ir-expr->lean (second args) env) "))")
@@ -4784,7 +4885,14 @@
                 def-s (str "def " impl-name " "
                            (if stateful? state-param "")
                            (params->lean params key) dyn-param ": " result-type
-                           " :=\n  " body term-s)
+                           " :=\n  " body term-s
+                           (if (or (empty? term-s) stateful?)
+                             ""
+                             (str "\n\ntheorem " base-name "_unfold : ∀ "
+                                  (params->lean params key) ", "
+                                  base-name " " (ir-param-args params) " = " body
+                                  " := by\n  intro " (ir-param-args params)
+                                  "\n  rw [" base-name ".eq_1]")))
                 wrapper (when stateful?
                           (if except?
                             (str "def " base-name " " (params->lean params key) dyn-param
@@ -5065,9 +5173,20 @@
       (= opn "tactics") (tactics->lean args env)
 
       (= opn "intro")
-        [(str "intro " (join-str " " (map (fn [x] (lean-ident (name x))) args)))
-         (assoc env :bound (into (:bound env) args))]
+        (let [names (map (fn [x] (if (vector? x) (first x) x)) args)
+              types (into {}
+                          (keep (fn [x]
+                                  (when (vector? x)
+                                    [(name (first x)) (binder-type (second x) env)]))
+                                args))]
+          [(str "intro " (join-str " " (map (fn [x] (lean-ident (name x))) names)))
+           (assoc env
+                  :bound (into (:bound env) names)
+                  :local-types (into (:local-types env) types))])
 
+      (= opn "subst")
+        [(str "subst " (join-str " " (map (fn [x] (proof-name x env)) args)))
+         env]
       (= opn "rfl") ["rfl" env]
       (= opn "omega") ["omega" env]
       (= opn "decide") ["decide" env]
@@ -5150,6 +5269,18 @@
       (= opn "unfold")
         [(str "unfold " (join-str " " (map (fn [a] (proof-name a env)) args)))
          env]
+
+      (= opn "set-local")
+        (let [n (first args)
+              ty (second args)
+              value (nth args 2)
+              ty-s (binder-type ty env)
+              eqname (str (name n) "_eq")]
+          [(str "generalize " (lean-ident eqname) " : "
+                (expr->lean value env) " = " (lean-ident (name n)))
+           (assoc env
+                  :bound (conj (:bound env) n)
+                  :local-types (assoc (:local-types env) (name n) ty-s))])
 
       (= opn "unfold-at")
         (let [hyp (first args)
@@ -5544,7 +5675,7 @@
   (try
     (let [start (now-ns)
           ctx (effective-ctx ctx)
-          ir-order (model-order-ir theorem ctx)
+          ir-order (model-order-ir-forms (if (string? proof) [theorem] [theorem proof]) ctx)
           all-ir? (every? (fn [entry] (map? (nth entry 2))) ir-order)
           ir-effects (if all-ir? (order-effects ir-order) [])
           cpp-raw (first (filter (fn [e] (= (:name e) "cpp_raw")) ir-effects))
@@ -5666,10 +5797,14 @@
           (swap! theorem-status assoc id r)
           r)
         :else
-        (let [outer-binders (when (and (seq? theorem)
-                                       (symbol? (first theorem))
-                                       (= (name (first theorem)) "forall"))
-                              (second theorem))
+        (let [outer-binders (loop [t theorem acc []]
+                              (if (and (seq? t)
+                                       (symbol? (first t))
+                                       (= (name (first t)) "forall"))
+                                (let [bs (second t)
+                                      body (nth t 2 nil)]
+                                  (recur body (into acc bs)))
+                                acc))
               proof-env (if (seq outer-binders)
                           (reduce (fn [e [b ty]]
                                     (assoc e

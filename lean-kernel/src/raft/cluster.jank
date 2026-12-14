@@ -5,10 +5,7 @@
   {})
 
 (defn node-at [nodes id]
-  (reduce (fn [found p]
-            (if (= (nth p 0) id) (nth p 1) found))
-          (core/new-state id [id])
-          nodes))
+  (get nodes id (core/new-state id [id])))
 
 (defn set-node-at [nodes id state]
   (assoc nodes id state))
@@ -62,19 +59,26 @@
       true)
     true))
 
-(defn messages-logged? [log msgs]
-  (reduce (fn [acc msg]
-            (if acc
+(defn cons-message [m ms]
+  (into [m] ms))
+
+(defn empty-messages []
+  (rest [(core/reply-vote 0 0 0 false)]))
+
+(defn messages-logged-fold [acc log msgs]
+  (reduce (fn [a msg]
+            (if a
               (response-logged? log msg)
               false))
-          true
+          acc
           msgs))
 
+(defn messages-logged? [log msgs]
+  (messages-logged-fold true log msgs))
+
 (defn record-vote [cluster term voter candidate]
-  (if (vote-seen? (:vote-log cluster) term voter)
-    cluster
-    (assoc cluster :vote-log
-           (conj (:vote-log cluster) (vote term voter candidate)))))
+  (assoc cluster :vote-log
+         (conj (:vote-log cluster) (vote term voter candidate))))
 
 (defn enqueue-all [cluster msgs]
   (reduce enqueue cluster msgs))
@@ -109,7 +113,10 @@
     (let [s (core/become-candidate (node cluster id))
           peers (filter (fn [p] (not= p id)) (:peers s))
           msgs (map (fn [p] (request-vote-msg s p)) peers)]
-      (enqueue-all (set-node cluster id s) msgs))))
+      (enqueue-all (set-node (record-vote cluster
+                                          (:current-term s) (:id s) (:id s))
+                             id s)
+                   msgs))))
 
 (defn deliver-request-vote [cluster msg]
   (if (node-down? cluster (:to msg))
@@ -118,7 +125,8 @@
           r (core/handle-request-vote target msg)
           c0 (set-node cluster (:to msg) (:state r))
           c (if (:granted (:reply r))
-              (record-vote c0 (:term (:reply r)) (:to msg) (:candidate-id msg))
+              (record-vote c0 (:term (:reply r))
+                           (:from (:reply r)) (:to (:reply r)))
               c0)]
       (enqueue c (:reply r)))))
 
@@ -140,17 +148,20 @@
           c (set-node cluster (:to msg) (:state r))]
       (enqueue c (:reply r)))))
 
+(defn append-response-advance? [s msg]
+  (let [match (get (:match s) (:from msg) 0)
+        last (core/last-index (:log s))]
+    (and (= (:role s) :leader)
+         (:success msg)
+         (< match last))))
+
 (defn deliver-append-response [cluster msg]
   (if (node-down? cluster (:to msg))
     cluster
     (let [target (node cluster (:to msg))
           s (core/handle-append-response target msg)
-          c (set-node cluster (:to msg) s)
-          match (get (:match s) (:from msg) 0)
-          last (core/last-index (:log s))]
-      (if (and (= (:role s) :leader)
-               (:success msg)
-               (< match last))
+          c (set-node cluster (:to msg) s)]
+      (if (append-response-advance? s msg)
         (enqueue c (append-msg s (:from msg)))
         c))))
 
@@ -173,13 +184,16 @@
                 (deliver-append-response c msg)
                 c))))))))
 
-(defn deliverone [cluster]
-  (deliver-one cluster))
+(defn empty-messages? [ms]
+  (empty? ms))
+
+(defn no-messages? [cluster]
+  (empty-messages? (:messages cluster)))
 
 (defn run-fuel [cluster n]
-  (if (or (zero? n) (empty? (:messages cluster)))
+  (if (or (zero? n) (no-messages? cluster))
     cluster
-    (run-fuel (deliverone cluster) (dec n))))
+    (run-fuel (deliver-one cluster) (dec n))))
 
 (defn run [cluster]
   (run-fuel cluster 1000))
