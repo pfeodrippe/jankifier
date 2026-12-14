@@ -90,5 +90,6 @@ def main : IO Unit := do
   let _ ← jankEvalFile "src/elle_run.jank"
   let _ ← jankEvalFile "src/ir_control_run.jank"
   let _ ← jankEvalFile "src/collection_run.jank"
+  let _ ← jankEvalFile "src/soundness_run.jank"
   let result ← jankEvalFile "src/runtime_run.jank"
   IO.println s!"jank result: {result}"

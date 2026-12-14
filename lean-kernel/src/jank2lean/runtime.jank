@@ -712,7 +712,12 @@
        (let [pairs (sort-by (fn [p] (pr-str (first p))) (seq m))
              kt (if (seq pairs) (collection-form-type (first (first pairs))) "Int32")
              vt (if (seq pairs) (collection-form-type (second (first pairs))) "Int32")
-             ty (or expected (str "List (" kt " × " vt ")"))
+             ;; The expected type of the enclosing position (e.g. a function's
+             ;; Int32 result around `(get {...} k)`) is only this literal's type
+             ;; when it is itself a map type.
+             ty (if (and expected (str/starts-with? expected "List ("))
+                  expected
+                  (str "List (" kt " × " vt ")"))
              sep (fn [acc p]
                    (let [k (expr->lean (first p) env)
                          v (expr->lean (second p) env vt)
@@ -878,8 +883,8 @@
           (= opn "zero?") (str "(" (expr->lean (first args) env) " = 0)")
           (= opn "pos?") (str "(0 < " (expr->lean (first args) env) ")")
           (= opn "neg?") (str "(" (expr->lean (first args) env) " < 0)")
-          (= opn "nil?") (str "(" (expr->lean (first args) env) " = 0)")
-          (= opn "some?") (str "(" (expr->lean (first args) env) " ≠ 0)")
+          (or (= opn "nil?") (= opn "some?"))
+            (unsupported! "nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
           (= opn "inc") (str "(" (expr->lean (first args) env) " + 1)")
           (= opn "dec") (str "(" (expr->lean (first args) env) " - 1)")
           (= opn "not") (str "(¬ " (expr->lean (first args) env) ")")
@@ -2829,9 +2834,11 @@
       (let [target (first args)
             field (ir-field-name (second args))
             ty (ir-map-value-type target env)]
+        ;; The target is a map in argument position: the enclosing expected
+        ;; type (the result's) must not leak into it.
         (if (and (ir-struct-type target env) field)
           (str "(" (ir-expr->lean target env) ")." (lean-ident field))
-          (str "(jank_get " (ir-expr->lean target env) " "
+          (str "(jank_get " (ir-expr->lean target (dissoc env :expect)) " "
                (ir-expr->lean (second args) env) " "
                (if (>= (count args) 3)
                  (let [d (nth args 2)
@@ -2859,9 +2866,13 @@
                   ft (when (and struct? field)
                        (struct-field-type target field env))
                   ft-s (when ft (schema/lean-type-name ft))
-                  v-s (if ft-s
-                        (ir-value->lean v env ft-s)
-                        (ir-expr->lean v env))]
+                  ;; A map value's expected type is the map's value type,
+                  ;; never the whole map's type inherited from the context.
+                  vt (when-not ft-s (ir-map-value-type target env))
+                  v-s (cond
+                        ft-s (ir-value->lean v env ft-s)
+                        vt (ir-value->lean v (dissoc env :expect) vt)
+                        :else (ir-expr->lean v (dissoc env :expect)))]
               (if (and struct? field)
                 (str "({ " acc " with " (lean-ident field) " := " v-s " })")
                 (str "(jank_assoc " acc " " (ir-expr->lean k env) " "
@@ -2917,8 +2928,8 @@
     (or (= op "int") (= op "long") (= op "double") (= op "float")
         (= op "char") (= op "bool") (= op "unsigned"))
       (ir-expr->lean (first args) env)
-    (= op "is_nil") (str "(" (ir-expr->lean (first args) env) " = 0)")
-    (= op "is_some") (str "(" (ir-expr->lean (first args) env) " ≠ 0)")
+    (or (= op "is_nil") (= op "is_some"))
+      (unsupported! "nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
     :else nil)))
 
 
@@ -4240,9 +4251,14 @@
             bound (:bound shape)
             ltype (if (:fuel? shape)
                     "Nat"
-                    (let [t (if (= (get bound "kind") "local_reference")
-                              (get (:local-types env) (name (get bound "name")) "Nat")
-                              (infer-type bound env))]
+                    ;; `bound` is analyzer IR: type it with ir-type. The
+                    ;; source-form infer-type reads an IR node (a map with
+                    ;; string keys) as a map literal, List (String × String).
+                    (let [t (cond
+                              (= (get bound "kind") "local_reference")
+                                (get (:local-types env) (name (get bound "name")) "Nat")
+                              (map? bound) (or (ir-type bound env) "Int32")
+                              :else (infer-type bound env))]
                       (if (= t "Prop") "Nat" t)))
             lname (ir-fresh "jank_loop")
             fuel (str lname "_fuel")
@@ -5854,6 +5870,7 @@
                   status (keyword (:status parsed))
                   r {:status status
                      :diagnostics (:diagnostics parsed)
+                     :axioms (:axioms parsed)
                      :goals (if (= status :error)
                               (filterv (fn [d] (str/includes? (:message d) "unsolved goals"))
                                        (:diagnostics parsed))

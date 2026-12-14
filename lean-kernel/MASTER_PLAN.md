@@ -24,6 +24,43 @@ oldest message.
 
 ---
 
+## 0. Progress log (newest first)
+
+- **2026-12-14, branch `lean-kernel/sound-fast-general`:**
+  - A1 done: `JankHost.lean` audits every check. The theorem must exist, kernel
+    checking must not be disabled, and the axioms must be ⊆ {propext, Classical.choice,
+    Quot.sound}. Results carry `:axioms`. `sorry`, user axioms, `skipKernelTC` and
+    `native_decide` are now `:error` (`src/soundness_run.jank`). All 443 existing results
+    are unchanged under the audit.
+  - A4 done: `tools/prove-all.sh` runs the manifest and `tools/check_results.py` checks
+    every labelled result against `tools/expected-status.txt` (`ok`/`error`/`xfail`),
+    failing on mismatch, a missing check, a new check or an incomplete run.
+  - O1 fixed: the 7 hidden failures. The cause was expected-type leaks into argument
+    positions: a map literal took the enclosing `Int32`/map type in `get` and `assoc`
+    (`runtime.jank` `map-form->lean`, `get`, `assoc`). The loop-bound type was
+    inferred with the source-form inferencer on an IR node, which typed the literal
+    `2` as `List (String × String)` (`ir-loop`).
+  - `tools/JankTry.lean` and `tools/prove.sh` are in the repo.
+  - The results check also covers the **printed values of runtime tests** (131 lines:
+    Raft smoke/chaos/TCP/TLS/client/linearizability, fsdb, Elle). Before this, a run that printed
+    two leaders, or no leader, would still pass. Values are exact (`label = value`) or
+    a regex (`label ~ re`) for check-counter-dependent output.
+  - T1 closed: `nil?`/`some?` (source `nil?`/`some?`, IR `is_nil`/`is_some`) are now a
+    translation error instead of `= 0`/`≠ 0`. Raft entries no longer rely on nil:
+    `raft.core/entry` always carries `:client-id -1 :request-id -1`,
+    `client-entry?` replaces `(some? (:client-id e))`, and
+    `append-client-command` refuses negative ids. This was a live model/runtime
+    divergence: the soak test submits client id 0, which jank applies (`(some? 0)` is
+    true) while the old model did not.
+  - Found while fixing T2: `into` on maps is translated as list append, so `(into {:a 1}
+    {:a 2})` reads `:a` as 1 in the model and 2 in jank. Fix it with the T2 work.
+  - Still to document (A5): struct field types are a *refinement* of the runtime values.
+    The Raft model types `:command` as `:nat`, but runtime commands are keywords and maps.
+    That is sound only for properties of code that treats the field opaquely (Raft does).
+    The deep semantics (D1) removes this assumption.
+
+---
+
 ## 1. Where things actually stand (verified 2026-12-14)
 
 | Check | Result |
@@ -134,6 +171,47 @@ SUPPORT.md marks Supported**, and they fail:
 6. **Prove things about the code that runs.** Protocol theorems target the handlers and
    cluster actions that the server and simulator actually execute, not wrappers that
    enforce the property.
+
+---
+
+## 3a. The core workflow: state it once, search it, then prove it
+
+The point of all this is **finding real, tricky bugs in real jank code**. A failed
+proof is *not* by itself a bug. It means one of four things: (1) the property is
+false, which is a real bug; (2) the property is true but the invariant is not
+inductive, so a stronger one is needed (the most common case); (3) the statement is
+wrong or missing a hypothesis; or (4) the model or tactic is at fault. Conversely, a
+successful proof only excludes bugs the model can express (R1 passes every proof
+because the model has no crashes). So every property goes through the same loop:
+
+1. **State it once** as a `deftheorem`/`deflemma` over the live functions.
+2. **Search from the initial state (finds bugs).** The *same* statement is compiled to an
+   executable jank check and run against the real code. It runs exhaustively for small bounds and randomly
+   beyond them, with generators derived from the schemas. For protocols, the inputs are
+   action vectors for `exec`, including adversarial network and crash actions.
+   A violation is a real bug, reported as a minimized, replayable action trace
+   (`{:status :counterexample :trace [...]}`).
+3. **Search one step from any invariant state (finds missing invariants).** Generate
+   states satisfying the invariant, apply one action, and re-check. A violation here
+   is usually *unreachable*: it shows exactly which fact the invariant is missing, so
+   add that fact and go back to step 2.
+4. **Prove it** once both searches come up empty within their bounds. The kernel proof
+   covers every size and every execution length, which no search can.
+5. **Mutate it.** Mutants of the code must make step 2 find a counterexample *and* make
+   step 4 fail. That shows the property is not vacuous.
+
+Tooling for this, built in Track B/C/D order:
+- `(l/search! stmt opts)` returns `{:status :counterexample :trace …}` or
+  `{:status :none-found :explored n :bounds …}`. It reuses the statement data that
+  `prove-theorem!` checks, with quantifiers bound to generators (finite enumeration for small
+  types and lengths, random sampling for the rest, seeds recorded).
+- `(l/search-inductive! inv action-gen opts)` does step 3.
+- When a proof fails, the runner automatically runs `search!` on the statement and on
+  any stuck goal it can turn back into a jank predicate, and reports "real bug (trace)"
+  or "not found within bounds: probably a missing invariant" next to the unsolved goals.
+- Lean's own property testing (Plausible) checks the *model*, not the runtime. It is
+  still useful as a cross-check: a model counterexample that the runtime does not
+  reproduce is a translation bug (A3).
 
 ---
 
@@ -467,6 +545,47 @@ semantics:
 **D4. Automation.** This Lean (4.38.0-pre) has `grind`, so expose `l/grind` and
 `l/omega`. Treat `bv_decide`/`native_decide` as opt-in `:trust #{:native}` (A1). Better goal
 display (SUPPORT.md tooling row) means unsolved goals with jank names mapped back.
+
+---
+
+## 7a. Track F: a Clojure-style, REPL-first API
+
+The current API grew around `println` + `select-keys`. Redesign it as data and
+inspectable values, in the Clojure way. The existing names can stay as thin aliases
+during migration.
+
+- **Theorems are values.** `(l/defthm name stmt proof)` defines a var holding
+  `{:name :stmt :proof :status :axioms :assumptions :deps :goals :elapsed-ms}` and
+  registers it without running it. `(l/check! #'name)` (or `(l/check! 'ns)` for a
+  whole namespace) runs it, in parallel and cached. Results print as one line of
+  summary (`#thm[raft-election-safety :ok 3.2s axioms=3 deps=41]`) and `tap>` as data.
+- **See what's missing.**
+  - `(l/goals #'t)`: the unsolved goals, with hypotheses and target *rendered back in
+    jank names* (`raft_cluster_node c i` → `(raft.cluster/node c i)`), as data and pretty-printed.
+  - `(l/steps #'t)`: the goal state before and after every tactic, taken from Lean's info trees
+    (`TacticInfo` goalsBefore/goalsAfter). The host returns it as EDN.
+  - `(l/explain #'t)`: goals, plus the result of `l/search!` on the statement (§3a),
+    plus a hint (missing hypothesis, non-inductive invariant, or real counterexample).
+- **Try things interactively.** `(l/at #'t 3)` returns the goal state after step 3;
+  `(l/try #'t 3 '(l/simp raft.cluster/node))` runs one tactic there and shows the
+  new goals without re-checking the whole proof (this needs a host session that keeps
+  `Tactic.SavedState`). The CIDER/nREPL middleware shows goals inline, like Lean's InfoView.
+- **Inspect the model.** `(l/model 'raft.core/step)` shows the Lean that a jank
+  function becomes, with its assumptions. `(l/lean #'t)` shows the full generated
+  source. `(l/diff-model f)` shows what changed in the model after an edit.
+- **Navigate the proof graph.** `(l/deps #'t)` and `(l/users #'t)` list lemma
+  dependencies; `(l/status 'raft.proof.election)` returns a table of every theorem
+  with its status and time; `(l/stale)` lists theorems whose code slice changed
+  since they last passed (the watch machinery already exists).
+- **Search is first-class.** `(l/search! stmt opts)` and `(l/search-inductive! …)` as in
+  §3a. Their counterexamples are replayable data: `(l/replay cex)` runs the trace
+  against the live code at the REPL.
+- **One statement language for tests and proofs.** The statement DSL runs as a
+  jank predicate (for search and runtime assertions) and as a Lean proposition.
+
+Order: `defthm`/`check!`/`status` with B1 (lemma library); `goals` and `model` next
+(cheap, from data we already have); `steps`/`at`/`try` after the host keeps tactic
+states; CIDER overlays last.
 
 ---
 

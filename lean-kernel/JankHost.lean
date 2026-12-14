@@ -13,7 +13,36 @@ deriving FromJson, ToJson
 structure JankResponse where
   status : String
   diagnostics : Array JankDiagnostic := #[]
+  axioms : Array String := #[]
 deriving FromJson, ToJson
+
+/-- Axioms a kernel-checked jank theorem may depend on. Anything else, in
+particular `sorryAx`, user `axiom`s and `Lean.ofReduceBool` (from
+`native_decide`/`bv_decide`), makes the check fail. -/
+def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
+
+instance : MonadEnv (StateM Environment) where
+  getEnv := get
+  modifyEnv f := modify f
+
+/-- Axioms reachable from `n` in `env`. -/
+def axiomsOf (env : Environment) (n : Name) : Array Name :=
+  let r : CollectedAxioms := (collectAxiomsCore n : StateM Environment CollectedAxioms).run' env
+  r.axioms
+
+/-- The checked theorem of a generated source: `<namespace>.jank_proved`, where
+the source starts with `namespace <name>`. -/
+def checkTheoremName (source : String) : Option Name :=
+  match source.splitOn "\n" with
+  | first :: _ =>
+    match first.splitOn " " with
+    | ["namespace", ns] => some (ns ++ ".jank_proved").toName
+    | _ => none
+  | [] => none
+
+/-- Raw Lean in proofs/contexts must not switch off kernel checking. -/
+def usesKernelSkip (source : String) : Bool :=
+  (source.splitOn "skipKernelTC").length > 1
 
 initialize baseEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
 initialize sessionEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
@@ -57,7 +86,9 @@ def diagnosticToEdn (d : JankDiagnostic) : String :=
 
 def responseToEdn (r : JankResponse) : String :=
   let ds := r.diagnostics.toList.map diagnosticToEdn
-  "{:status :" ++ r.status ++ " :diagnostics [" ++ String.intercalate ", " ds ++ "]}"
+  let axs := r.axioms.toList.map fun a => "\"" ++ escapeEdnString a ++ "\""
+  "{:status :" ++ r.status ++ " :diagnostics [" ++ String.intercalate ", " ds ++ "]"
+    ++ " :axioms [" ++ String.intercalate " " axs ++ "]}"
 
 def errorResponse (message : String) : String :=
   responseToEdn { status := "error",
@@ -93,9 +124,36 @@ unsafe def jankElabHost (request : String) : IO String := do
     }
     return d
   let hasError := diagnostics.any fun d => d.severity == "error"
-  if !hasError then
+  -- Soundness audit: a check is `ok` only when the generated theorem exists,
+  -- was not elaborated with kernel checking disabled, and depends on no axiom
+  -- outside the standard three. `sorry` (sorryAx) and user `axiom`s fail here.
+  let audit : Array JankDiagnostic × Array Name :=
+    if hasError then (#[], #[]) else
+    match checkTheoremName source with
+    | none => (#[{ severity := "error",
+                   message := "soundness audit: generated source has no check namespace" }], #[])
+    | some thm =>
+      if !(newEnv.contains thm) then
+        (#[{ severity := "error",
+             message := s!"soundness audit: {thm} was not added to the environment" }], #[])
+      else
+        let axioms := axiomsOf newEnv thm
+        let bad := axioms.filter fun a => !allowedAxioms.contains a
+        let skip := if usesKernelSkip source then
+            #[{ severity := "error",
+                message := "soundness audit: kernel type checking must not be disabled" }]
+          else #[]
+        let badDiag := if bad.isEmpty then #[] else
+            #[{ severity := "error",
+                message := s!"soundness audit: {thm} depends on disallowed axioms {bad.toList}" }]
+        (skip ++ badDiag, axioms)
+  let (auditDiags, axioms) := audit
+  let diagnostics := diagnostics ++ auditDiags
+  let failed := hasError || !auditDiags.isEmpty
+  if !failed then
     hostLock.atomically do
       sessionEnvCache.modify (·.insert key newEnv)
       pure ()
-  return responseToEdn { status := if hasError then "error" else "ok",
-                         diagnostics := diagnostics }
+  return responseToEdn { status := if failed then "error" else "ok",
+                         diagnostics := diagnostics,
+                         axioms := axioms.map toString }
