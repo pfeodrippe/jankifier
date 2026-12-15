@@ -79,7 +79,9 @@
 (l/defschema run-node [[st RaftState] [steps [:vec Step]] [old? :bool]] Node)
 
 ;; The votes a server cast, as the messages carry them: a granted reply
-;; (term, the candidate it goes to) or its own request for votes (term, itself).
+;; (term, the candidate it goes to), its own request for votes (term, itself),
+;; or AppendEntries, which only a leader sends, and a leader voted for itself
+;; in its term (term, itself).
 (l/defstruct-model CastVote
   [[:some :bool]
    [:term :nat]
@@ -90,7 +92,9 @@
     {:some true :term (:term m) :candidate (:to m)}
     (if (= (:type m) :request-vote)
       {:some true :term (:term m) :candidate (:candidate-id m)}
-      {:some false :term 0 :candidate 0})))
+      (if (= (:type m) :append-entries)
+        {:some true :term (:term m) :candidate (:from m)}
+        {:some false :term 0 :candidate 0}))))
 (l/defschema vote-of [[m Message]] CastVote)
 
 (defn votes-agree? [a b]
@@ -107,17 +111,27 @@
           true ms))
 (l/defschema one-vote-per-term? [[ms [:vec Message]]] :bool)
 
+;; A candidate or leader voted for itself in its term. Every state the server
+;; reaches from new-state is so.
+(defn self-voted? [st]
+  (or (not (or (= (:role st) :candidate) (= (:role st) :leader)))
+      (= (:voted-for st) (:id st))))
+(l/defschema self-voted? [[st RaftState]] :bool)
+
 ;; Crash-safe voting: whatever the node receives, whenever its election timer
-;; fires, and wherever it crashes, the votes that leave it name at most one
-;; candidate per term. Its own id must be a real one: -1 is "voted for nobody".
+;; fires or a client submits, and wherever it crashes, the votes that leave
+;; it name at most one candidate per term. Its own id must be a real one (-1
+;; is "voted for nobody"), and it starts from a state the server can reach.
 (defmacro vote-safety [old?]
   (list 'jank2lean/forall '[st RaftState steps [:vec Step]]
         (list 'jank2lean/implies
               '(jank2lean/eq (not= (:id st) -1) true)
-              (list 'jank2lean/eq
-                    (list 'raft.proof.crash/one-vote-per-term?
-                          (list :sent (list 'raft.proof.crash/run-node 'st 'steps old?)))
-                    true))))
+              (list 'jank2lean/implies
+                    '(jank2lean/eq (raft.proof.crash/self-voted? st) true)
+                    (list 'jank2lean/eq
+                          (list 'raft.proof.crash/one-vote-per-term?
+                                (list :sent (list 'raft.proof.crash/run-node 'st 'steps old?)))
+                          true)))))
 
 ;; Search: a fresh node at term 1 receives vote requests for term 2 from
 ;; candidates 2 and 3, and may crash after the first I/O event of the first.
@@ -170,5 +184,5 @@
 (println "raft-crash-vote-safety:"
   (:status (l/prove-with-imports! [] crash-safety-lean (vote-safety false)
              "by
-  intro st steps hid
-  exact crash_vote_safety _ st steps (by simpa using hid)")))
+  intro st steps hid hsv
+  exact crash_vote_safety _ st steps (by simpa using hid) hsv")))

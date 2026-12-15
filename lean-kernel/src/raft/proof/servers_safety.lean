@@ -29,7 +29,14 @@ The argument:
   (VoteLater); or as the later leader, whose disk backs the vote it sent
   before (leaders_across). The same cluster twice is the classic statement
   (cluster_election_safety); a cluster and a later one is the statement
-  across time (cluster_election_safety_history).
+  across time (cluster_election_safety_history);
+- every AppendEntries on the network is from a node elected in its term
+  (ElectedIn: a majority of the ids each granted it a vote on the network, or
+  is it), since only a Good leader sends one (node_step_sends, map_step_ae).
+  Two such majorities meet at a voter whose sent votes agree, an
+  AppendEntries counting as its sender's vote for itself
+  (ae_senders_unique): one sender of AppendEntries per term
+  (cluster_one_sender).
 -/
 /-! ### Lists, distinct votes and quorums -/
 
@@ -237,9 +244,6 @@ theorem fold_steps (R : Node → Node → Prop) (g : List Node × JankState → 
 
 /-! ### What a candidate's or leader's state says -/
 
-def Campaigning (s : RaftState) : Prop :=
-  s.role = JankKw.mk "candidate" ∨ s.role = JankKw.mk "leader"
-
 /-- m is a vote that voter granted to cand for term t. -/
 def Granted (m : Message) (t : Nat) (cand voter : Int32) : Prop :=
   m.type = JankKw.mk "request-vote-response" ∧ m.granted = true ∧ m.term = t ∧
@@ -273,39 +277,6 @@ theorem good_congr {net : List Message} {s s' : RaftState} (h : Good net s)
   unfold Good Campaigning at *
   rw [h1, h2, h3, h4, h5, h6]
   exact h
-
-/-- The state a real handler leaves in memory, by action. -/
-theorem act_state (S : JankState) (st : RaftState) (step : Step) :
-    (act__state S st step false).1.state =
-      if step.kind = JankKw.mk "elect" then start_election st
-      else if step.kind = JankKw.mk "submit" then
-        (if st.role = JankKw.mk "leader" then append_command st step.command else st)
-      else if step.msg.type = JankKw.mk "request-vote" then (handle_request_vote st step.msg).state
-      else if step.msg.type = JankKw.mk "request-vote-response" then handle_vote_response st step.msg
-      else if step.msg.type = JankKw.mk "append-entries" then (handle_append_entries st step.msg).state
-      else if step.msg.type = JankKw.mk "append-entries-response" then handle_append_response st step.msg
-      else st := by
-  by_cases hk : step.kind = JankKw.mk "elect"
-  · simp [act__state, model_server__state, start_election_bang__state, persist_model__state,
-      event__state, hk, ba_eq, bv_eq]
-  · by_cases hs : step.kind = JankKw.mk "submit"
-    · simp [act__state, model_server__state, submit_bang__state, persist_model__state,
-        event__state, hk, hs, ba_eq]
-      split <;> rw [List.getElem?_concat_length, Option.getD_some]
-    by_cases h1 : step.msg.type = JankKw.mk "request-vote"
-    · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-        send_model__state, event__state, reset_deadline_model__state, hk, hs, h1]
-    · by_cases h2 : step.msg.type = JankKw.mk "request-vote-response"
-      · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-          send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, ba_eq]
-      · by_cases h3 : step.msg.type = JankKw.mk "append-entries"
-        · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-            send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3]
-        · by_cases h4 : step.msg.type = JankKw.mk "append-entries-response"
-          · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-              send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3, h4]
-          · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-              send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3, h4]
 
 /-! ### Each handler keeps Good -/
 
@@ -379,12 +350,6 @@ theorem good_ae (net : List Message) (st : RaftState) (msg : Message) (h : Good 
   · simp only [hlt, if_false]
     split <;> exact good_follower _ _ (by simp)
 
-theorem advance_commit_fields (s : RaftState) :
-    (advance_commit s).role = s.role ∧ (advance_commit s).votes = s.votes := by
-  unfold advance_commit advance_commit_to
-  dsimp only
-  split <;> simp [apply_committed_clients]
-
 theorem good_advance (net : List Message) (st X : RaftState) (h : Good net st)
     (h1 : X.role = st.role) (h2 : X.voted_for = st.voted_for) (h3 : X.id = st.id)
     (h4 : X.peers = st.peers) (h5 : X.votes = st.votes) (h6 : X.current_term = st.current_term) :
@@ -443,23 +408,6 @@ theorem act_good (S : JankState) (st : RaftState) (step : Step) (net : List Mess
 
 /-! ### One node's step inside the cluster -/
 
-/-- After events whose persists are all of s, the disk is the old one or s. -/
-theorem disk_of_persists (s : RaftState) : ∀ (L : List WorldEvent) (d : RaftState),
-    PersistsOnly s L → List.foldl disk_step d L = d ∨ List.foldl disk_step d L = s
-  | [], _, _ => Or.inl rfl
-  | e :: es, d, h => by
-    simp only [List.foldl]
-    have h' : PersistsOnly s es := fun x hx => h x (List.mem_cons_of_mem _ hx)
-    unfold disk_step
-    by_cases hk : e.kind = JankKw.mk "persist"
-    · rw [if_pos hk, h e (List.mem_cons_self ..) hk]
-      rcases disk_of_persists s es s h' with h1 | h1 <;> exact Or.inr h1
-    · rw [if_neg hk]; exact disk_of_persists s es d h'
-
-theorem persists_take (s : RaftState) (L : List WorldEvent) (k : Nat) (h : PersistsOnly s L) :
-    PersistsOnly s (L.take k) :=
-  fun e he => h e (List.mem_of_mem_take he)
-
 /-- Events that are ok keep the peers and the id; what they send is from the node. -/
 theorem events_frame : ∀ (evs : List WorldEvent) (d : RaftState) (ms : List Message), EvOk d evs →
     (List.foldl disk_step d evs).peers = d.peers ∧ (List.foldl disk_step d evs).id = d.id ∧
@@ -480,7 +428,7 @@ theorem events_frame : ∀ (evs : List WorldEvent) (d : RaftState) (ms : List Me
           refine ⟨rfl, rfl, fun m hm => ?_⟩
           rcases List.mem_append.mp hm with hm | hm
           · exact Or.inl hm
-          · exact Or.inr (hs hk2 m hm).2
+          · exact Or.inr (hs hk2 m hm).2.1
         · rw [if_neg hk, if_neg hk2]; exact ⟨rfl, rfl, fun _ hm => Or.inl hm⟩
     refine ⟨ih1.trans hstep.1, ih2.trans hstep.2.1, fun m hm => ?_⟩
     rcases ih3 m hm with h1 | h1
@@ -516,8 +464,8 @@ theorem node_step_ok (S : JankState) (n : Node) (step : Step) (ids : List Int32)
     (∀ m ∈ n.sent, m ∈ (node_step__state S n step false).1.sent) := by
   obtain ⟨hinv, hpeers, hfrom, hgood⟩ := hn
   have hy := node_step_inv S n step hinv
-  obtain ⟨hmem, hid, _⟩ := hinv
-  have hact := act_ok S n.mem step (hmem ▸ hid)
+  obtain ⟨hmem, hid, _, hsv⟩ := hinv
+  have hact := act_ok S n.mem step (hmem ▸ hid) (hmem ▸ hsv)
   have hg := act_good S n.mem step net (by rw [hmem]; exact hgood) hd
   unfold node_step__state at hy ⊢
   generalize act__state S n.mem step false = r at hact hg hy ⊢
@@ -626,7 +574,7 @@ theorem boot_inv (ids : List Int32) (hneg : (-1 : Int32) ∉ ids) : ClusterInv i
   intro n hn
   simp only [List.mem_map] at hn
   obtain ⟨id, hid, rfl⟩ := hn
-  refine ⟨⟨rfl, ?_, by simp [Inv]⟩, by simp [new_state], by simp,
+  refine ⟨⟨rfl, ?_, by simp [Inv], sv_follower _ (by simp [new_state])⟩, by simp [new_state], by simp,
     good_follower _ _ (by simp [new_state])⟩
   simp only [new_state]
   intro h
@@ -742,8 +690,8 @@ theorem node_later_trans {x y z : Node} (h1 : NodeLater x y) (h2 : NodeLater y z
 
 theorem node_step_later (S : JankState) (n : Node) (step : Step) (hn : NodeInv n) :
     NodeLater n (node_step__state S n step false).1 := by
-  obtain ⟨hmem, hid, _⟩ := hn
-  have hact := act_ok S n.mem step (hmem ▸ hid)
+  obtain ⟨hmem, hid, _, hsv⟩ := hn
+  have hact := act_ok S n.mem step (hmem ▸ hid) (hmem ▸ hsv)
   rw [hmem] at hact
   unfold node_step__state
   rw [hmem]
@@ -840,8 +788,8 @@ theorem leaders_across (ids : List Int32) (X Y : List Node) (hnd : ids.Nodup)
   have hlater : ∀ c ∈ X, ∃ c' ∈ Y, NodeLater c c' := fun c hc => by
     obtain ⟨c', hc', hr⟩ := steps_preimage hXY c hc
     exact ⟨c', hc', hr⟩
-  obtain ⟨⟨hma, hida, hinva⟩, hpa, _, hga⟩ := hX.2 a ha
-  obtain ⟨⟨hmb, _, hinvb⟩, hpb, _, hgb⟩ := hY.2 b hb
+  obtain ⟨⟨hma, hida, hinva, _⟩, hpa, _, hga⟩ := hX.2 a ha
+  obtain ⟨⟨hmb, _, hinvb, _⟩, hpb, _, hgb⟩ := hY.2 b hb
   rw [hma] at hla ht ⊢
   rw [hmb] at hlb ht ⊢
   have hca : Campaigning a.disk := Or.inr hla
@@ -891,7 +839,7 @@ theorem leaders_across (ids : List Int32) (X Y : List Node) (hnd : ids.Nodup)
     have hc12 : c1' = c2 := hinjY c1' hc1' c2 hc2
       (by rw [hr.1, hcid1, hcid2, hg1.2.2.2.2, hg2.2.2.2.2])
     have hmc1' : m1 ∈ c2.sent := hc12 ▸ hr.2.2.1 m1 hmc1
-    have hag := (hY.2 c2 hc2).1.2.2.1 m1 hmc1' m2 hmc2
+    have hag := (hY.2 c2 hc2).1.2.2.1.1 m1 hmc1' m2 hmc2
     rw [votes_agree_iff] at hag
     obtain ⟨hs1, ht1, hd1⟩ := vote_of_granted hg1
     obtain ⟨hs2, ht2, hd2⟩ := vote_of_granted hg2
@@ -954,3 +902,265 @@ theorem cluster_election_safety_history (S : JankState) (ids : List Int32)
   generalize run_from__state S1 now more false = r2 at hlater ⊢
   obtain ⟨y, S2⟩ := r2
   exact leaders_agree_across_of ids now y hnd hnow hlater.1 hlater.2
+
+/-! ### One sender of AppendEntries per term -/
+
+/-- c holds a majority of the ids in term t: each voter is c, or granted c a
+vote on the network. -/
+def ElectedIn (net : List Message) (ids : List Int32) (c : Int32) (t : Nat) : Prop :=
+  ∃ V : List Int32, V.Nodup ∧ (∀ v ∈ V, v ∈ ids) ∧ quorum ids ≤ V.length ∧
+    ∀ v ∈ V, v = c ∨ ∃ m ∈ net, Granted m t c v
+
+theorem elected_mono {net net' : List Message} {ids : List Int32} {c : Int32} {t : Nat}
+    (h : ElectedIn net ids c t) (hsub : ∀ m ∈ net, m ∈ net') : ElectedIn net' ids c t := by
+  obtain ⟨V, h1, h2, h3, h4⟩ := h
+  refine ⟨V, h1, h2, h3, fun v hv => ?_⟩
+  rcases h4 v hv with h | ⟨m, hm, hg⟩
+  · exact Or.inl h
+  · exact Or.inr ⟨m, hsub m hm, hg⟩
+
+/-- Every AppendEntries on the network is from a node elected in its term. -/
+def AEInv (ids : List Int32) (nodes : List Node) : Prop :=
+  ∀ m ∈ network nodes, m.type = JankKw.mk "append-entries" →
+    ElectedIn (network nodes) ids m.from_ m.term
+
+/-- A Good leader of the cluster is elected in its term. -/
+theorem elected_of_leader (ids : List Int32) (nodes : List Node) (hinv : ClusterInv ids nodes)
+    (d : RaftState) (hg : Good (network nodes) d) (hl : d.role = JankKw.mk "leader")
+    (hp : d.peers = ids) (hid : d.id ∈ ids) :
+    ElectedIn (network nodes) ids d.id d.current_term := by
+  have hc : Campaigning d := Or.inr hl
+  have hq := hg.2.1 hl
+  rw [hp] at hq
+  unfold majority_q at hq
+  simp only [decide_eq_true_eq] at hq
+  refine ⟨distinct_votes d.votes, dv_nodup _, ?_, hq, ?_⟩
+  · intro v hv
+    rw [dv_mem] at hv
+    rcases hg.2.2 hc v hv with h1 | ⟨m, hm, hgr⟩
+    · rw [h1]; exact hid
+    · obtain ⟨c, hc', _, hcid⟩ := sender_of hm hinv.2
+      rw [← hgr.2.2.2.2, ← hcid]
+      exact hinv.1 ▸ List.mem_map_of_mem hc'
+  · intro v hv
+    rw [dv_mem] at hv
+    exact hg.2.2 hc v hv
+
+/-- What events send is old, or ok at the disk before them or at the one
+state they persist. -/
+theorem events_sendok (s : RaftState) : ∀ (evs : List WorldEvent) (d : RaftState)
+    (ms : List Message), EvOk d evs → PersistsOnly s evs →
+    ∀ m ∈ List.foldl sent_step ms evs, m ∈ ms ∨ SendOk d m ∨ SendOk s m
+  | [], _, _, _, _ => fun _ hm => Or.inl hm
+  | e :: es, d, ms, ⟨hp, hs, hrest⟩, hpo => by
+    intro m hm
+    simp only [List.foldl] at hm
+    have hpo' : PersistsOnly s es := fun x hx => hpo x (List.mem_cons_of_mem _ hx)
+    by_cases hk : e.kind = JankKw.mk "persist"
+    · have hd : disk_step d e = s := by
+        unfold disk_step; rw [if_pos hk]; exact hpo e (List.mem_cons_self ..) hk
+      have hns : ¬ e.kind = JankKw.mk "send" := by rw [hk]; simp
+      have hsent : sent_step ms e = ms := by unfold sent_step; rw [if_neg hns]
+      rw [hd] at hrest
+      rw [hsent] at hm
+      rcases events_sendok s es s ms hrest hpo' m hm with h | h | h
+      · exact Or.inl h
+      · exact Or.inr (Or.inr h)
+      · exact Or.inr (Or.inr h)
+    · have hd : disk_step d e = d := by unfold disk_step; rw [if_neg hk]
+      rw [hd] at hrest
+      rcases events_sendok s es d (sent_step ms e) hrest hpo' m hm with h | h | h
+      · unfold sent_step at h
+        split at h
+        · rename_i hk2
+          rcases List.mem_append.mp h with h | h
+          · exact Or.inl h
+          · exact Or.inr (Or.inl (hs hk2 m h))
+        · exact Or.inl h
+      · exact Or.inr (Or.inl h)
+      · exact Or.inr (Or.inr h)
+
+/-- What a real node step sends is old, or ok at a Good state of the node
+with the cluster's peers and the node's id. -/
+theorem node_step_sends (S : JankState) (n : Node) (step : Step) (ids : List Int32)
+    (net : List Message) (hn : NodeOk ids net n)
+    (hd : step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
+      step.msg ∈ net ∧ step.msg.to = n.mem.id) :
+    ∀ m ∈ (node_step__state S n step false).1.sent, m ∈ n.sent ∨
+      ∃ d, Good net d ∧ d.peers = ids ∧ d.id = n.mem.id ∧ SendOk d m := by
+  obtain ⟨hinv, hpeers, _, hgood⟩ := hn
+  obtain ⟨hmem, hid, _, hsv⟩ := hinv
+  have hact := act_ok S n.mem step (hmem ▸ hid) (hmem ▸ hsv)
+  have hg := act_good S n.mem step net (by rw [hmem]; exact hgood) hd
+  unfold node_step__state
+  generalize act__state S n.mem step false = r at hact hg ⊢
+  obtain ⟨h, S'⟩ := r
+  obtain ⟨hok, hlast, hpo⟩ := hact
+  dsimp only at hok hlast hpo hg ⊢
+  rw [hmem] at hok hlast
+  obtain ⟨fp, fi, _⟩ := events_frame _ n.disk n.sent hok
+  rw [hlast] at fp fi
+  have hcases : ∀ evs, EvOk n.disk evs → PersistsOnly h.state evs →
+      ∀ m ∈ List.foldl sent_step n.sent evs, m ∈ n.sent ∨
+        ∃ d, Good net d ∧ d.peers = ids ∧ d.id = n.mem.id ∧ SendOk d m := by
+    intro evs he hp m hm
+    rcases events_sendok h.state evs n.disk n.sent he hp m hm with h1 | h1 | h1
+    · exact Or.inl h1
+    · exact Or.inr ⟨n.disk, hgood, hpeers, by rw [hmem], h1⟩
+    · exact Or.inr ⟨h.state, hg, fp.trans hpeers, fi.trans (by rw [hmem]), h1⟩
+  by_cases hc : step.crash = true
+  · simp only [hc, ↓reduceIte]
+    exact hcases _ (evok_take _ _ step.cut hok) (persists_take _ _ step.cut hpo)
+  · simp only [hc, Bool.false_eq_true, ↓reduceIte]
+    exact hcases _ hok hpo
+
+theorem vote_of_ae {m : Message} (h : m.type = JankKw.mk "append-entries") :
+    (vote_of m).some = true ∧ (vote_of m).term = m.term ∧ (vote_of m).candidate = m.from_ := by
+  simp [vote_of, h]
+
+theorem map_step_ae (S : JankState) (ids : List Int32) (nodes : List Node) (target : Int32)
+    (step : Step) (g : List Node × JankState → Node → List Node × JankState)
+    (hg : ∀ acc x, (g acc x).1 = acc.1 ++ [(step_node__state acc.2 x target step false).1])
+    (h : ClusterInv ids nodes) (ha : AEInv ids nodes)
+    (hd : step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
+      step.msg ∈ network nodes ∧ step.msg.to = target) :
+    AEInv ids (List.foldl g ([], S) nodes).1 := by
+  have hsteps : Steps (TargetStep target step) nodes (List.foldl g ([], S) nodes).1 := by
+    have := fold_steps (TargetStep target step) g (fun acc x => ⟨_, hg acc x, by
+      unfold step_node__state
+      split
+      · rename_i ht; exact Or.inr ⟨ht, acc.2, rfl⟩
+      · exact Or.inl rfl⟩) nodes [] ([], S) .nil
+    simpa using this
+  generalize (List.foldl g ([], S) nodes).1 = ys at hsteps ⊢
+  have hd' : ∀ x ∈ nodes, x.mem.id = target →
+      (step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
+        step.msg ∈ network nodes ∧ step.msg.to = x.mem.id) :=
+    fun x _ ht hk hs => ⟨(hd hk hs).1, (hd hk hs).2.trans ht.symm⟩
+  have hnet : ∀ m ∈ network nodes, m ∈ network ys := by
+    intro m hm
+    obtain ⟨x, hx, hmx⟩ := (mem_network nodes m).mp hm
+    obtain ⟨y, hy, hr⟩ := steps_preimage hsteps x hx
+    refine (mem_network ys m).mpr ⟨y, hy, ?_⟩
+    rcases hr with hy' | ⟨ht, S', hy'⟩ <;> rw [hy']
+    · exact hmx
+    · exact (node_step_ok S' x step ids (network nodes) (h.2 x hx) (hd' x hx ht)).2.2 m hmx
+  intro m hm hae
+  obtain ⟨y, hy, hmy⟩ := (mem_network ys m).mp hm
+  obtain ⟨x, hx, hr⟩ := steps_image hsteps y hy
+  have hold : m ∈ x.sent → ElectedIn (network ys) ids m.from_ m.term := fun h1 =>
+    elected_mono (ha m ((mem_network nodes m).mpr ⟨x, hx, h1⟩) hae) hnet
+  rcases hr with hy' | ⟨ht, S', hy'⟩ <;> rw [hy'] at hmy
+  · exact hold hmy
+  · rcases node_step_sends S' x step ids (network nodes) (h.2 x hx) (hd' x hx ht) m hmy with
+      h1 | ⟨d, hgd, hpd, hidd, hok⟩
+    · exact hold h1
+    · have hl := hok.2.2 hae
+      obtain ⟨hs, hterm, hcand⟩ := vote_of_ae hae
+      obtain ⟨ht', _, _⟩ := hok.1 hs
+      rw [hok.2.1, ← hterm, ht']
+      refine elected_mono (elected_of_leader ids nodes h d hgd hl hpd ?_) hnet
+      rw [hidd]; exact h.1 ▸ List.mem_map_of_mem hx
+
+theorem cluster_step_ae (S : JankState) (ids : List Int32) (nodes : List Node) (a : Action)
+    (h : ClusterInv ids nodes) (ha : AEInv ids nodes) :
+    AEInv ids (cluster_step__state S nodes a false).1 := by
+  unfold cluster_step__state
+  split
+  · dsimp only
+    split
+    · rename_i hlt
+      refine map_step_ae S ids nodes ((network nodes).getD a.pick default).to
+        (Step.mk (JankKw.mk "deliver") ((network nodes).getD a.pick default) a.crash a.cut 0) _
+        (fun _ _ => rfl) h ha ?_
+      intro _ _
+      refine ⟨?_, rfl⟩
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt]
+      exact List.getElem_mem hlt
+    · exact ha
+  · refine map_step_ae S ids nodes a.node _ _ (fun _ _ => rfl) h ha ?_
+    intro hk hs
+    by_cases hc : a.kind = JankKw.mk "submit" <;> simp [hc] at hk hs
+
+theorem boot_ae (ids : List Int32) : AEInv ids (boot ids) := by
+  intro m hm
+  obtain ⟨n, hn, hmn⟩ := (mem_network _ m).mp hm
+  unfold boot at hn
+  simp only [List.mem_map] at hn
+  obtain ⟨id, _, rfl⟩ := hn
+  simp at hmn
+
+/-- Two AppendEntries of one term on the network have one sender. -/
+theorem ae_senders_unique (ids : List Int32) (nodes : List Node) (hnd : ids.Nodup)
+    (h : ClusterInv ids nodes) (ha : AEInv ids nodes) (m1 m2 : Message)
+    (hm1 : m1 ∈ network nodes) (hm2 : m2 ∈ network nodes)
+    (h1 : m1.type = JankKw.mk "append-entries") (h2 : m2.type = JankKw.mk "append-entries")
+    (ht : m1.term = m2.term) : m1.from_ = m2.from_ := by
+  have hinj : ∀ x ∈ nodes, ∀ y ∈ nodes, x.mem.id = y.mem.id → x = y := by
+    intro x hx y hy hxy
+    exact node_inj (f := fun n => n.mem.id) (by rw [h.1]; exact hnd) hx hy hxy
+  -- two messages from one id were sent by one node, so their votes agree
+  have agree : ∀ a b, a ∈ network nodes → b ∈ network nodes → a.from_ = b.from_ →
+      votes_agree_q (vote_of a) (vote_of b) = true := by
+    intro a b ha' hb' hab
+    obtain ⟨c1, hc1, hac, hcid1⟩ := sender_of ha' h.2
+    obtain ⟨c2, hc2, hbc, hcid2⟩ := sender_of hb' h.2
+    have hc : c1 = c2 := hinj c1 hc1 c2 hc2 (by rw [hcid1, hcid2, hab])
+    rw [hc] at hac
+    exact (h.2 c2 hc2).1.2.2.1.1 a hac b hbc
+  obtain ⟨V1, n1, s1, q1, e1⟩ := ha m1 hm1 h1
+  obtain ⟨V2, n2, s2, q2, e2⟩ := ha m2 hm2 h2
+  obtain ⟨v, hv1, hv2⟩ := quorum_meet ids V1 V2 hnd n1 n2 s1 s2 q1 q2
+  obtain ⟨sa1, ta1, ca1⟩ := vote_of_ae h1
+  obtain ⟨sa2, ta2, ca2⟩ := vote_of_ae h2
+  rcases e1 v hv1 with hv1' | ⟨g1, hg1, hgr1⟩ <;> rcases e2 v hv2 with hv2' | ⟨g2, hg2, hgr2⟩
+  · rw [← hv1', hv2']
+  · -- m1's sender granted m2's sender a vote in the same term
+    obtain ⟨sg, tg, cg⟩ := vote_of_granted hgr2
+    have := (votes_agree_iff _ _).mp (agree m1 g2 hm1 hg2 (by rw [hgr2.2.2.2.2, hv1']))
+      sa1 sg (by rw [ta1, tg, ht])
+    rw [ca1, cg] at this
+    exact this
+  · obtain ⟨sg, tg, cg⟩ := vote_of_granted hgr1
+    have := (votes_agree_iff _ _).mp (agree g1 m2 hg1 hm2 (by rw [hgr1.2.2.2.2, hv2']))
+      sg sa2 (by rw [tg, ta2, ht])
+    rw [cg, ca2] at this
+    exact this
+  · obtain ⟨sg1, tg1, cg1⟩ := vote_of_granted hgr1
+    obtain ⟨sg2, tg2, cg2⟩ := vote_of_granted hgr2
+    have := (votes_agree_iff _ _).mp
+      (agree g1 g2 hg1 hg2 (by rw [hgr1.2.2.2.2, hgr2.2.2.2.2])) sg1 sg2 (by rw [tg1, tg2, ht])
+    rw [cg1, cg2] at this
+    exact this
+
+theorem ae_agree_of (ids : List Int32) (nodes : List Node) (hnd : ids.Nodup)
+    (h : ClusterInv ids nodes) (ha : AEInv ids nodes) :
+    ae_senders_agree_q (network nodes) = true := by
+  unfold ae_senders_agree_q
+  apply foldl_true
+  intro a hamem
+  dsimp only
+  rw [if_pos rfl]
+  apply foldl_true
+  intro b hbmem
+  have key := ae_senders_unique ids nodes hnd h ha a b hamem hbmem
+  by_cases h1 : a.type = JankKw.mk "append-entries" <;>
+    by_cases h2 : b.type = JankKw.mk "append-entries" <;>
+    by_cases h3 : a.term = b.term <;> simp [h1, h2, h3]
+  exact key h1 h2 h3
+
+/-- One leader per term, as the network sees it: for the real raft.server,
+in a cluster of distinct, real ids, through any deliveries, timeouts, client
+commands and crashes, every AppendEntries of a term was sent by one node. -/
+theorem cluster_one_sender (S : JankState) (ids : List Int32) (actions : List Action)
+    (hok : ids_ok_q ids = true) :
+    ae_senders_agree_q (network (run_cluster__state S ids actions false).1) = true := by
+  obtain ⟨hnd, hneg⟩ := ids_ok_spec ids hok
+  have h : ClusterInv ids (run_cluster__state S ids actions false).1 ∧
+      AEInv ids (run_cluster__state S ids actions false).1 := by
+    unfold run_cluster__state run_from__state
+    apply foldl_inv (fun ns => ClusterInv ids ns ∧ AEInv ids ns)
+    · intro acc x hacc
+      exact ⟨cluster_step_inv acc.2 ids acc.1 x hacc.1, cluster_step_ae acc.2 ids acc.1 x hacc.1 hacc.2⟩
+    · exact ⟨boot_inv ids hneg, boot_ae ids⟩
+  exact ae_agree_of ids _ hnd h.1 h.2

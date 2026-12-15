@@ -85,6 +85,19 @@
   (leaders-agree-across? nodes nodes))
 (l/defschema leaders-agree? [[nodes [:vec raft.proof.crash/Node]]] :bool)
 
+;; Two AppendEntries of the same term were sent by the same node: one leader
+;; per term, as the network sees it. Only a leader sends AppendEntries.
+(defn ae-senders-agree? [ms]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b]
+                              (and ok2 (or (not= (:type a) :append-entries)
+                                           (not= (:type b) :append-entries)
+                                           (not= (:term a) (:term b))
+                                           (= (:from a) (:from b)))))
+                            true ms)))
+          true ms))
+(l/defschema ae-senders-agree? [[ms [:vec Message]]] :bool)
+
 ;; Node ids are distinct and real (-1 is "voted for nobody").
 (defn ids-ok? [ids]
   (and (= (count (core/distinct-votes ids)) (count ids))
@@ -120,6 +133,17 @@
                     (list 'raft.proof.servers/leaders-agree-later? 'ids 'actions 'more old?)
                     true))))
 
+;; Every AppendEntries ever sent in a term comes from one node.
+(defmacro one-sender-per-term [old?]
+  (list 'jank2lean/forall '[ids [:vec :i32] actions [:vec raft.proof.servers/Action]]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (raft.proof.servers/ids-ok? ids) true)
+              (list 'jank2lean/eq
+                    (list 'raft.proof.servers/ae-senders-agree?
+                          (list 'raft.proof.servers/network
+                                (list 'raft.proof.servers/run-cluster 'ids 'actions old?)))
+                    true))))
+
 ;; Search. Picks index the network: node 1's sends, then node 2's, then 3's.
 (defn elect [id crash cut]
   {:kind :elect :pick 0 :node id :crash crash :cut cut :command 0})
@@ -146,6 +170,14 @@
 (println "raft-servers-search-fixed:"
   (:status (l/search! (election-safety false) {'ids [[1 2 3]] 'actions search-runs})))
 
+;; The same runs: with the send-first mutant both leaders send AppendEntries
+;; in term 1.
+(let [r (l/search! (one-sender-per-term true) {'ids [[1 2 3]] 'actions search-runs})]
+  (println "raft-servers-search-senders-send-first:" (:status r) (:index r)))
+
+(println "raft-servers-search-senders-fixed:"
+  (:status (l/search! (one-sender-per-term false) {'ids [[1 2 3]] 'actions search-runs})))
+
 ;; The proofs for the real servers: every cluster of distinct, real ids, every
 ;; sequence of deliveries and timeouts, every crash point. The node lemmas
 ;; are crash_safety.lean's; the cluster invariant is servers_safety.lean's.
@@ -155,13 +187,20 @@
 (def servers-safety
   {:lean (str (slurp "src/raft/proof/crash_safety.lean") "\n"
               (slurp "src/raft/proof/servers_safety.lean"))
-   :uses '[c/run-node c/one-vote-per-term? leaders-agree? leaders-agree-later?]})
+   :uses '[c/run-node c/one-vote-per-term? c/self-voted? leaders-agree? leaders-agree-later?
+           ae-senders-agree?]})
 
 (println "raft-servers-election-safety:"
   (:status (l/prove-with-imports! [] servers-safety (election-safety false)
              "by
   intro ids actions hok
   exact cluster_election_safety _ ids actions hok")))
+
+(println "raft-servers-one-sender-per-term:"
+  (:status (l/prove-with-imports! [] servers-safety (one-sender-per-term false)
+             "by
+  intro ids actions hok
+  exact cluster_one_sender _ ids actions hok")))
 
 (println "raft-servers-election-safety-history:"
   (:status (l/prove-with-imports! [] servers-safety (election-safety-history false)

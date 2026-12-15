@@ -764,7 +764,13 @@ Next, log safety on the same cluster (clients are in it), in this order:
 2. **Entries of term t come from the leader of t.** Every entry in any log or
    message with term t was appended by the one node that sent AppendEntries in t
    (`submit!` is the only place entries are made, and only by a leader), and a
-   leader never removes entries while it leads (Leader Append-Only).
+   leader never removes entries while it leads (Leader Append-Only). Invariant:
+   every entry of term t ≥ 1 anywhere has a creator c with `ElectedIn c t`, and
+   while c's disk is in term t it is a leader whose log holds the entry (`submit!`
+   persists before it replicates, so a crash loses only entries nobody saw). A
+   current leader of t is `ElectedIn` too, so it is c and holds every entry of t
+   (LeaderHasAll). A leader of t never becomes a follower in t, because only it
+   sends AppendEntries in t, never to itself.
 3. **Log Matching** over every log in the system: node memories and disks, and
    the fragments AppendEntries carry (prev entry plus entries). If two of them
    hold an entry with the same index and term, they agree on every entry up to
