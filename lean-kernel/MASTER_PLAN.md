@@ -755,12 +755,12 @@ its disk's term and, in that term, for its disk's candidate.
 
 Next, log safety on the same cluster (clients are in it), in this order:
 
-1. **One sender of AppendEntries per term.** Only a leader sends AppendEntries,
-   and a leader voted for itself in its term. So count an AppendEntries from c in
-   term t as c's vote for c in t (`crash/vote-of`), and add to the node invariant
-   that a candidate or leader voted for itself. `one-vote-per-term?` then still
-   holds, and two senders of AppendEntries in one term are one node, from the
-   network alone (quorum intersection over granted votes, as in `leaders_across`).
+1. **One sender of AppendEntries per term: done** (`raft-servers-one-sender-per-term`).
+   Only a leader sends AppendEntries, and a leader voted for itself in its term, so
+   an AppendEntries from c in term t counts as c's vote for c in t (`crash/vote-of`),
+   and the node invariant says a candidate or leader voted for itself (`SelfVoted`).
+   Every AppendEntries on the network is from a node a majority elected in its term
+   (`ElectedIn`); two such majorities meet at a voter whose sent votes agree.
 2. **Entries of term t come from the leader of t.** Every entry in any log or
    message with term t was appended by the one node that sent AppendEntries in t
    (`submit!` is the only place entries are made, and only by a leader), and a

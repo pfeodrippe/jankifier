@@ -742,7 +742,8 @@ jank proof forms above.
   the real server code: for distinct, real ids and any deliveries, election
   timeouts, client commands and crashes, two leaders of one term are one node, at the same
   point of a run and across time (a leader after any actions and one after
-  any more actions). `l/search!`
+  any more actions). The network agrees: every AppendEntries ever sent in a
+  term came from one node (`raft-servers-one-sender-per-term`). `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term
   itself).
