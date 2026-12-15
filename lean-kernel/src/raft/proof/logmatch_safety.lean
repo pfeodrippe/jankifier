@@ -700,22 +700,6 @@ theorem match_down (as bs : List Entry) (ha : ContigFrom 0 as) (hb : ContigFrom 
         · exact congrArg Entry.term (getElem_idx_eq (by omega) _ _)
       exact match_down as bs ha hb hl i (by omega) (by omega) prev i' (by omega)
 
-theorem foldl_or_true {α : Type} (f : Bool → α → Bool) (hf : ∀ a, f true a = true) :
-    ∀ (l : List α) (b : Bool), (b = true ∨ ∃ a ∈ l, f false a = true) → List.foldl f b l = true
-  | [], b, h => by simpa using h
-  | a :: l, b, h => by
-    simp only [List.foldl]
-    apply foldl_or_true f hf l
-    cases b
-    · by_cases hfa : f false a = true
-      · exact Or.inl hfa
-      · rcases h with h | ⟨y, hy, hfy⟩
-        · simp at h
-        · rcases List.mem_cons.mp hy with rfl | hy'
-          · exact absurd hfy hfa
-          · exact Or.inr ⟨y, hy', hfy⟩
-    · exact Or.inl (hf a)
-
 theorem agree_of (as bs : List Entry) (ha : ContigFrom 0 as) (hb : ContigFrom 0 bs)
     (hl : ∀ j t t1 t2, LogLink as j t t1 → LogLink bs j t t2 → t1 = t2)
     (hu : ∀ x ∈ as, ∀ y ∈ bs, x.term = y.term → x.index = y.index → x = y) :

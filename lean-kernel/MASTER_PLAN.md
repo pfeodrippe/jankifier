@@ -791,7 +791,28 @@ Next, log safety on the same cluster (clients are in it), in this order:
    or is the disk's own `append_msg` for its receiver. Runs shorter than i32max
    actions, as in step 2. The send-first mutant breaks it (`l/search!`,
    `raft-servers-search-matching-send-first`).
-4. **Leader Completeness**, then State Machine Safety over `commit-index`.
+4. **Leader Append-Only: done** (`raft-servers-leader-append-only`). A node that leads
+   one term after some actions and after more actions still holds every entry of its
+   log from the first point. A leader merges nothing and keeps leading while its term
+   stays (`leader_keeps_of`, lifted out of the step-2 proof), so it is past the term
+   or still leads it holding the log (`KeepsFrom`, `run_from_keeps`). It does not hang
+   on the persist order, so `l/search!` finds nothing with either order.
+5. **State Machine Safety: stated and searched** (`commits-agree?`,
+   `state-machine-safety`): two nodes hold the same entries up to the smaller of their
+   commit indices. The send-first mutant breaks it (two leaders of term 1 commit
+   different commands at index 1, both acked by the third node); the real code passes
+   runs that commit, change leader and catch a lagging follower up. The proof goes
+   through **Leader Completeness**, which is about history: a voter in both the
+   committing majority and a later election majority acked before it voted. The
+   network already keeps acks and votes; logs of past leaders are a ghost in the
+   invariant (`∃ G : Nat → List Entry`, term T's leader's log, live while it leads
+   T, frozen after), so the code stays as it is. Invariants: every log and
+   AppendEntries is consistent with G; "committed" is a majority of acks, "blocked"
+   a majority past T that never acked (stable; the two exclude each other); for
+   T < U, G U agrees with G T up to each index of term T, or that index is blocked;
+   an acker keeps what it acked, or it is blocked; a granted vote records that the
+   candidate's RequestVote log covers what the voter acked; a node's log up to its
+   commit index is a committed prefix of some G T.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 

@@ -27,6 +27,11 @@ The argument:
   leader and is on its log, below the fresh index (fresh_old_of). Copies only
   move entries around, so an entry is fixed by its term and index
   (map_step_entries, cluster_unique_entries).
+
+Raft's Leader Append-Only follows from the leader lemma (leader_keeps_of):
+a node that leads a term with log L is, at every later point, past that
+term, or still leads it and holds every entry of L (KeepsFrom,
+run_from_keeps, cluster_leader_append_only).
 -/
 
 /-! ## Unique entries: one entry per term and index -/
@@ -537,6 +542,45 @@ theorem fresh_old_of (ids : List Int32) (k : Nat) (nodes : List Node) (hnd : ids
   unfold last_index last_entry at hfi
   omega
 
+/-- A leader the step reaches keeps leading, and keeps its log, while its
+term stays: nothing reaches it that could change them. -/
+theorem leader_keeps_of (ids : List Int32) (nodes : List Node) (target : Int32) (step : Step)
+    (hnd : ids.Nodup) (h : ClusterInv ids nodes) (ha : AEInv ids nodes)
+    (hgrant : GrantEv (network nodes)) (hself : NoSelf (network nodes))
+    (hd : step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
+      step.msg ∈ network nodes ∧ step.msg.to = target) :
+    ∀ x ∈ nodes, x.mem.id = target → ∀ S', x.disk.role = JankKw.mk "leader" →
+      (node_step__state S' x step false).1.disk.current_term = x.disk.current_term →
+      (node_step__state S' x step false).1.disk.role = JankKw.mk "leader" ∧
+        ∀ e ∈ x.disk.log, e ∈ (node_step__state S' x step false).1.disk.log := by
+  have hd' : ∀ x ∈ nodes, x.mem.id = target →
+      (step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
+        step.msg ∈ network nodes ∧ step.msg.to = x.mem.id) :=
+    fun x _ ht hk hs => ⟨(hd hk hs).1, (hd hk hs).2.trans ht.symm⟩
+  have hidsx : ∀ x ∈ nodes, x.mem.id ∈ ids := fun x hx => h.1 ▸ List.mem_map_of_mem hx
+  have hdiskid : ∀ x ∈ nodes, x.disk.id = x.mem.id := fun x hx => by rw [(h.2 x hx).1.1]
+  have hleader_el : ∀ x ∈ nodes, x.disk.role = JankKw.mk "leader" →
+      ElectedIn (network nodes) ids x.disk.id x.disk.current_term := fun x hx hl =>
+    elected_of_leader ids nodes h x.disk (h.2 x hx).2.2.2 hl (h.2 x hx).2.1
+      (by rw [hdiskid x hx]; exact hidsx x hx)
+  intro x hx ht S' hl hterm
+  rcases node_step_disk S' x step (h.2 x hx).1 with h1 | h1 <;> rw [h1] at hterm ⊢
+  · exact ⟨hl, fun e he => he⟩
+  · obtain ⟨_, hid, _, hsv⟩ := (h.2 x hx).1
+    refine act_leader_keeps S' x.disk step hl hsv hid ?_ ?_ hterm
+    · -- an AppendEntries of x's own term is x's: it never reaches x
+      intro hdel hae hterm'
+      obtain ⟨hmn, hto⟩ := hd' x hx ht hdel.1 hdel.2
+      have e1 := ha step.msg hmn hae
+      rw [hterm'] at e1
+      obtain ⟨c, hc, _, hcid⟩ := sender_of hmn h.2
+      have := elected_unique ids nodes hnd h hgrant (by rw [← hcid]; exact hidsx c hc)
+        (by rw [hdiskid x hx]; exact hidsx x hx) e1 (hleader_el x hx hl)
+      exact hself step.msg hmn (Or.inl hae) (by rw [hto, ← hdiskid x hx, this])
+    · intro hdel hrv hf
+      obtain ⟨hmn, hto⟩ := hd' x hx ht hdel.1 hdel.2
+      exact hself step.msg hmn (Or.inr (Or.inr hrv)) (by rw [hto, ← hdiskid x hx, hf])
+
 theorem map_step_entries (S : JankState) (ids : List Int32) (k : Nat) (nodes : List Node)
     (target : Int32) (step : Step) (g : List Node × JankState → Node → List Node × JankState)
     (hg : ∀ acc x, (g acc x).1 = acc.1 ++ [(step_node__state acc.2 x target step false).1])
@@ -593,27 +637,7 @@ theorem map_step_entries (S : JankState) (ids : List Int32) (k : Nat) (nodes : L
   -- what the network gained: messages a stepped node sent at its old or new disk
   have hnewm := steps_new_msgs ids nodes ys target step h hsteps
   -- a leader of the step keeps leading, and its log, while its term stays
-  have hkeeps : ∀ x ∈ nodes, x.mem.id = target → ∀ S', x.disk.role = JankKw.mk "leader" →
-      (node_step__state S' x step false).1.disk.current_term = x.disk.current_term →
-      (node_step__state S' x step false).1.disk.role = JankKw.mk "leader" ∧
-        ∀ e ∈ x.disk.log, e ∈ (node_step__state S' x step false).1.disk.log := by
-    intro x hx ht S' hl hterm
-    rcases node_step_disk S' x step (h.2 x hx).1 with h1 | h1 <;> rw [h1] at hterm ⊢
-    · exact ⟨hl, fun e he => he⟩
-    · obtain ⟨_, hid, _, hsv⟩ := (h.2 x hx).1
-      refine act_leader_keeps S' x.disk step hl hsv hid ?_ ?_ hterm
-      · -- an AppendEntries of x's own term is x's: it never reaches x
-        intro hdel hae hterm'
-        obtain ⟨hmn, hto⟩ := hd' x hx ht hdel.1 hdel.2
-        have e1 := ha step.msg hmn hae
-        rw [hterm'] at e1
-        obtain ⟨c, hc, _, hcid⟩ := sender_of hmn h.2
-        have := elected_unique ids nodes hnd h hgrant (by rw [← hcid]; exact hidsx c hc)
-          (by rw [hdiskid x hx]; exact hidsx x hx) e1 (hleader_el x hx hl)
-        exact hself step.msg hmn (Or.inl hae) (by rw [hto, ← hdiskid x hx, this])
-      · intro hdel hrv hf
-        obtain ⟨hmn, hto⟩ := hd' x hx ht hdel.1 hdel.2
-        exact hself step.msg hmn (Or.inr (Or.inr hrv)) (by rw [hto, ← hdiskid x hx, hf])
+  have hkeeps := leader_keeps_of ids nodes target step hnd h ha hgrant hself hd
   -- what is anywhere now was anywhere, or is a leader's fresh entry
   have hnewe : ∀ e, Anywhere ys e → Anywhere nodes e ∨ ∃ x ∈ nodes, x.mem.id = target ∧
       step.kind = JankKw.mk "submit" ∧ x.disk.role = JankKw.mk "leader" ∧
@@ -850,3 +874,177 @@ theorem cluster_unique_entries (S : JankState) (ids : List Int32) (actions : Lis
       actions 0 (boot ids, S) ⟨boot_inv ids hneg, boot_ae ids, boot_entries ids⟩ (by omega)
     omega
   exact unique_of_inv ids _ h.1 h.2.2
+
+/-! ### Leader Append-Only -/
+
+/-- Node i, which led term t with log L: every node with its id is past t,
+or still leads t and holds every entry of L. -/
+def KeepsFrom (i : Int32) (t : Nat) (L : List Entry) (nodes : List Node) : Prop :=
+  ∀ y ∈ nodes, y.disk.id = i → t < y.disk.current_term ∨
+    (y.disk.current_term = t ∧ y.disk.role = JankKw.mk "leader" ∧ ∀ e ∈ L, e ∈ y.disk.log)
+
+theorem map_step_keeps (S : JankState) (ids : List Int32) (nodes : List Node)
+    (target : Int32) (step : Step) (g : List Node × JankState → Node → List Node × JankState)
+    (hg : ∀ acc x, (g acc x).1 = acc.1 ++ [(step_node__state acc.2 x target step false).1])
+    (hnd : ids.Nodup) (h : ClusterInv ids nodes) (ha : AEInv ids nodes)
+    (hgrant : GrantEv (network nodes)) (hself : NoSelf (network nodes))
+    (hd : step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
+      step.msg ∈ network nodes ∧ step.msg.to = target)
+    (i : Int32) (t : Nat) (L : List Entry) (hk : KeepsFrom i t L nodes) :
+    KeepsFrom i t L (List.foldl g ([], S) nodes).1 := by
+  have hsteps : Steps (TargetStep target step) nodes (List.foldl g ([], S) nodes).1 := by
+    have := fold_steps (TargetStep target step) g (fun acc x => ⟨_, hg acc x, by
+      unfold step_node__state
+      split
+      · rename_i ht; exact Or.inr ⟨ht, acc.2, rfl⟩
+      · exact Or.inl rfl⟩) nodes [] ([], S) .nil
+    simpa using this
+  generalize (List.foldl g ([], S) nodes).1 = ys at hsteps ⊢
+  have hkeeps := leader_keeps_of ids nodes target step hnd h ha hgrant hself hd
+  intro y hy hid
+  obtain ⟨x, hx, hr⟩ := steps_image hsteps y hy
+  rcases hr with hy' | ⟨ht, S', hy'⟩
+  · rw [hy'] at hid ⊢; exact hk x hx hid
+  · rw [hy'] at hid ⊢
+    have hxid : x.disk.id = i :=
+      ((node_step_later S' x step (h.2 x hx).1).2.1.1).symm.trans hid
+    have hmono : x.disk.current_term ≤ (node_step__state S' x step false).1.disk.current_term := by
+      rcases (node_step_later S' x step (h.2 x hx).1).2.1.2.2 with h1 | ⟨h1, _⟩ <;> omega
+    rcases hk x hx hxid with h1 | ⟨h1, hl, hsub⟩
+    · exact Or.inl (by omega)
+    · by_cases hlt : t < (node_step__state S' x step false).1.disk.current_term
+      · exact Or.inl hlt
+      · have hterm : (node_step__state S' x step false).1.disk.current_term =
+            x.disk.current_term := by omega
+        obtain ⟨hl', hsub'⟩ := hkeeps x hx ht S' hl hterm
+        exact Or.inr ⟨by omega, hl', fun e he => hsub' e (hsub e he)⟩
+
+theorem cluster_step_keeps (S : JankState) (ids : List Int32) (nodes : List Node) (a : Action)
+    (hnd : ids.Nodup) (h : ClusterInv ids nodes) (ha : AEInv ids nodes)
+    (hgrant : GrantEv (network nodes)) (hself : NoSelf (network nodes))
+    (i : Int32) (t : Nat) (L : List Entry) (hk : KeepsFrom i t L nodes) :
+    KeepsFrom i t L (cluster_step__state S nodes a false).1 := by
+  unfold cluster_step__state
+  split
+  · dsimp only
+    split
+    · rename_i hlt
+      refine map_step_keeps S ids nodes ((network nodes).getD a.pick default).to
+        (Step.mk (JankKw.mk "deliver") ((network nodes).getD a.pick default) a.crash a.cut 0) _
+        (fun _ _ => rfl) hnd h ha hgrant hself ?_ i t L hk
+      intro _ _
+      refine ⟨?_, rfl⟩
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt]
+      exact List.getElem_mem hlt
+    · exact hk
+  · refine map_step_keeps S ids nodes a.node _ _ (fun _ _ => rfl) hnd h ha hgrant hself ?_ i t L hk
+    intro hk hs
+    by_cases hc : a.kind = JankKw.mk "submit" <;> simp [hc] at hk hs
+
+/-- From any reachable cluster, through any more actions (runs shorter than
+i32max actions in all), a leader of term t with log L is past t, or still
+leads t and holds L. -/
+theorem run_from_keeps (S : JankState) (ids : List Int32) (nodes : List Node) (more : List Action)
+    (k : Nat) (hnd : ids.Nodup) (h : ClusterInv ids nodes) (ha : AEInv ids nodes)
+    (he : EntryInv ids k nodes) (hb : k + more.length < 2147483647)
+    (i : Int32) (t : Nat) (L : List Entry) (hk : KeepsFrom i t L nodes) :
+    KeepsFrom i t L (run_from__state S nodes more false).1 := by
+  unfold run_from__state
+  have := foldl_count (fun k (acc : List Node × JankState) =>
+      ClusterInv ids acc.1 ∧ AEInv ids acc.1 ∧ EntryInv ids k acc.1 ∧ KeepsFrom i t L acc.1) _
+    (fun k acc x hacc hk => ⟨cluster_step_inv acc.2 ids acc.1 x hacc.1,
+      cluster_step_ae acc.2 ids acc.1 x hacc.1 hacc.2.1,
+      cluster_step_entries acc.2 ids k acc.1 x hnd hacc.1 hacc.2.1 hacc.2.2.1 hk,
+      cluster_step_keeps acc.2 ids acc.1 x hnd hacc.1 hacc.2.1 hacc.2.2.1.1 hacc.2.2.1.2.1 i t L
+        hacc.2.2.2⟩)
+    more k (nodes, S) ⟨h, ha, he, hk⟩ (by omega) (k + more.length) rfl
+  exact this.2.2.2
+
+/-- A leader of the cluster now: every node is past its term or keeps it. -/
+theorem keeps_now (ids : List Int32) (nodes : List Node) (hnd : ids.Nodup)
+    (h : ClusterInv ids nodes) (x : Node) (hx : x ∈ nodes) (hl : x.disk.role = JankKw.mk "leader") :
+    KeepsFrom x.disk.id x.disk.current_term x.disk.log nodes := by
+  intro y hy hid
+  have hinj : y = x := node_inj (f := fun n => n.mem.id) (by rw [h.1]; exact hnd) hy hx
+    (by show y.mem.id = x.mem.id; rw [(h.2 y hy).1.1, (h.2 x hx).1.1]; exact hid)
+  subst hinj
+  exact Or.inr ⟨rfl, hl, fun e he => he⟩
+
+theorem foldl_or_true {α : Type} (f : Bool → α → Bool) (hf : ∀ a, f true a = true) :
+    ∀ (l : List α) (b : Bool), (b = true ∨ ∃ a ∈ l, f false a = true) → List.foldl f b l = true
+  | [], b, h => by simpa using h
+  | a :: l, b, h => by
+    simp only [List.foldl]
+    apply foldl_or_true f hf l
+    cases b
+    · by_cases hfa : f false a = true
+      · exact Or.inl hfa
+      · rcases h with h | ⟨y, hy, hfy⟩
+        · simp at h
+        · rcases List.mem_cons.mp hy with rfl | hy'
+          · exact absurd hfy hfa
+          · exact Or.inr ⟨y, hy', hfy⟩
+    · exact Or.inl (hf a)
+
+theorem keep_logs_of (ids : List Int32) (X Y : List Node) (hX : ClusterInv ids X)
+    (hY : ClusterInv ids Y)
+    (hk : ∀ x ∈ X, x.disk.role = JankKw.mk "leader" →
+      KeepsFrom x.disk.id x.disk.current_term x.disk.log Y) :
+    leaders_keep_logs_q X Y = true := by
+  unfold leaders_keep_logs_q
+  apply foldl_true
+  intro x hx
+  dsimp only
+  rw [if_pos rfl]
+  apply foldl_true
+  intro y hy
+  have hxm := (hX.2 x hx).1.1
+  have hym := (hY.2 y hy).1.1
+  simp only [leader_q] at *
+  by_cases h1 : x.mem.role = JankKw.mk "leader" <;> by_cases h2 : y.mem.role = JankKw.mk "leader" <;>
+    by_cases h3 : x.mem.id = y.mem.id <;>
+    by_cases h4 : x.mem.current_term = y.mem.current_term <;> simp [h1, h2, h3, h4]
+  rw [hxm, hym] at *
+  rcases hk x hx h1 y hy h3.symm with h5 | ⟨_, _, hsub⟩
+  · omega
+  · unfold log_within_q
+    apply foldl_true
+    intro e he
+    dsimp only
+    rw [if_pos rfl]
+    unfold has_entry_q
+    exact foldl_or_true _ (fun _ => by simp) _ false
+      (Or.inr ⟨e, hsub e he, by simp [same_entry_q]⟩)
+
+/-- Raft's Leader Append-Only, for the real raft.server: in a cluster of
+distinct, real ids, after any actions and any more actions (runs shorter
+than i32max actions in all), a node that leads one term at both points
+still holds every entry of its log from the first. -/
+theorem cluster_leader_append_only (S : JankState) (ids : List Int32) (actions more : List Action)
+    (hok : ids_ok_q ids = true) (hlen : actions.length + more.length < 2147483647) :
+    (leaders_append_only_q__state S ids actions more false).1 = true := by
+  obtain ⟨hnd, hneg⟩ := ids_ok_spec ids hok
+  have hnow : ClusterInv ids (run_cluster__state S ids actions false).1 ∧
+      AEInv ids (run_cluster__state S ids actions false).1 ∧
+      EntryInv ids actions.length (run_cluster__state S ids actions false).1 := by
+    unfold run_cluster__state run_from__state
+    apply foldl_count (fun k (acc : List Node × JankState) =>
+        ClusterInv ids acc.1 ∧ AEInv ids acc.1 ∧ EntryInv ids k acc.1) _
+      (fun k acc x hacc hk => ⟨cluster_step_inv acc.2 ids acc.1 x hacc.1,
+        cluster_step_ae acc.2 ids acc.1 x hacc.1 hacc.2.1,
+        cluster_step_entries acc.2 ids k acc.1 x hnd hacc.1 hacc.2.1 hacc.2.2 hk⟩)
+      actions 0 (boot ids, S) ⟨boot_inv ids hneg, boot_ae ids, boot_entries ids⟩ (by omega)
+    omega
+  unfold leaders_append_only_q__state
+  generalize run_cluster__state S ids actions false = r at hnow ⊢
+  obtain ⟨now, S1⟩ := r
+  dsimp only at hnow ⊢
+  have hlater := (run_from_later S1 ids now more hnow.1).1
+  have hkeep : ∀ x ∈ now, x.disk.role = JankKw.mk "leader" →
+      KeepsFrom x.disk.id x.disk.current_term x.disk.log (run_from__state S1 now more false).1 :=
+    fun x hx hl => run_from_keeps S1 ids now more actions.length hnd hnow.1 hnow.2.1 hnow.2.2
+      (by omega) _ _ _ (keeps_now ids now hnd hnow.1 x hx hl)
+  generalize run_from__state S1 now more false = r2 at hlater hkeep ⊢
+  obtain ⟨later, S2⟩ := r2
+  dsimp only at hlater hkeep ⊢
+  exact keep_logs_of ids now later hnow.1 hlater hkeep

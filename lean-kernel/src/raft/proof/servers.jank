@@ -155,6 +155,26 @@
           true nodes))
 (l/defschema logs-match? [[nodes [:vec raft.proof.crash/Node]]] :bool)
 
+;; Every entry of as is in bs.
+(defn log-within? [as bs]
+  (reduce (fn [ok x] (and ok (has-entry? bs x))) true as))
+(l/defschema log-within? [[as [:vec Entry]] [bs [:vec Entry]]] :bool)
+
+;; A node that leads one term in now and in later holds, in later, every
+;; entry of its log in now.
+(defn leaders-keep-logs? [now later]
+  (reduce (fn [ok x]
+            (and ok (reduce (fn [ok2 y]
+                              (and ok2 (or (not (leader? x)) (not (leader? y))
+                                           (not= (:id (:mem x)) (:id (:mem y)))
+                                           (not= (:current-term (:mem x)) (:current-term (:mem y)))
+                                           (log-within? (:log (:mem x)) (:log (:mem y))))))
+                            true later)))
+          true now))
+(l/defschema leaders-keep-logs? [[now [:vec raft.proof.crash/Node]]
+                                 [later [:vec raft.proof.crash/Node]]]
+  :bool)
+
 ;; Raft's State Machine Safety, over every pair of nodes: they hold the same
 ;; entries up to the smaller of their commit indices.
 (defn commits-agree? [nodes]
@@ -239,6 +259,27 @@
                     (list 'jank2lean/eq
                           (list 'raft.proof.servers/logs-match?
                                 (list 'raft.proof.servers/run-cluster 'ids 'actions old?))
+                          true)))))
+
+;; Raft's Leader Append-Only: a node that leads one term after `actions` and
+;; after `more` actions from there kept every entry of its log. Runs are
+;; shorter than i32max actions in all.
+(defn leaders-append-only? [ids actions more old?]
+  (let [now (run-cluster ids actions old?)]
+    (leaders-keep-logs? now (run-from now more old?))))
+(l/defschema leaders-append-only? [[ids [:vec :i32]] [actions [:vec Action]]
+                                   [more [:vec Action]] [old? :bool]]
+  :bool)
+
+(defmacro leader-append-only [old?]
+  (list 'jank2lean/forall '[ids [:vec :i32] actions [:vec raft.proof.servers/Action]
+                            more [:vec raft.proof.servers/Action]]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (raft.proof.servers/ids-ok? ids) true)
+              (list 'jank2lean/implies
+                    '(jank2lean/eq (< (+ (count actions) (count more)) 2147483647) true)
+                    (list 'jank2lean/eq
+                          (list 'raft.proof.servers/leaders-append-only? 'ids 'actions 'more old?)
                           true)))))
 
 ;; Raft's State Machine Safety: two nodes hold the same entries up to the
@@ -338,6 +379,25 @@
 (println "raft-servers-search-commits-fixed:"
   (:status (l/search! (state-machine-safety false) {'ids [[1 2 3]] 'actions commit-runs})))
 
+;; Leader Append-Only does not hang on the persist order: a leader merges
+;; nothing (an AppendEntries makes it a follower), and after every action
+;; memory is the disk. The search finds nothing with either order, over
+;; splits of the commit runs where the same node leads at both points.
+(def append-only-splits
+  [[(subvec commit-real-run 0 4) (subvec commit-real-run 4 8)]
+   [(subvec commit-real-run 0 15) (subvec commit-real-run 15 23)]
+   [(subvec (first commit-runs) 0 7) (subvec (first commit-runs) 7 12)]])
+
+(println "raft-servers-search-append-only-send-first:"
+  (:status (l/search! (leader-append-only true)
+                      {'ids [[1 2 3]] 'actions (mapv first append-only-splits)
+                       'more (mapv second append-only-splits)})))
+
+(println "raft-servers-search-append-only-fixed:"
+  (:status (l/search! (leader-append-only false)
+                      {'ids [[1 2 3]] 'actions (mapv first append-only-splits)
+                       'more (mapv second append-only-splits)})))
+
 ;; The proofs for the real servers: every cluster of distinct, real ids, every
 ;; sequence of deliveries and timeouts, every crash point. The node lemmas
 ;; are crash_safety.lean's; the cluster invariant is servers_safety.lean's;
@@ -352,7 +412,8 @@
               (slurp "src/raft/proof/entries_safety.lean") "\n"
               (slurp "src/raft/proof/logmatch_safety.lean"))
    :uses '[c/run-node c/one-vote-per-term? c/self-voted? leaders-agree? leaders-agree-later?
-           ae-senders-agree? entries-unique? all-entries logs-match? commits-agree?]})
+           ae-senders-agree? entries-unique? all-entries logs-match? commits-agree?
+           leaders-append-only?]})
 
 (println "raft-servers-election-safety:"
   (:status (l/prove-with-imports! [] servers-safety (election-safety false)
@@ -377,6 +438,12 @@
              "by
   intro ids actions hok hlen
   exact cluster_log_matching _ ids actions hok (by simpa using hlen)")))
+
+(println "raft-servers-leader-append-only:"
+  (:status (l/prove-with-imports! [] servers-safety (leader-append-only false)
+             "by
+  intro ids actions more hok hlen
+  exact cluster_leader_append_only _ ids actions more hok (by simpa using hlen)")))
 
 (println "raft-servers-election-safety-history:"
   (:status (l/prove-with-imports! [] servers-safety (election-safety-history false)

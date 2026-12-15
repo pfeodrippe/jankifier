@@ -750,6 +750,10 @@ jank proof forms above.
   i32max actions, since indices are `:i32`). Raft's Log Matching holds too:
   two nodes' logs that hold an entry with the same index and term hold the
   same entries up to it (`raft-servers-log-matching`, `logmatch_safety.lean`).
+  And Leader Append-Only: a node that leads one term at two points of a run
+  still holds, at the later one, every entry it had at the first
+  (`raft-servers-leader-append-only`). State Machine Safety is stated
+  (`commits-agree?`) and searched; its proof is next.
   `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term
