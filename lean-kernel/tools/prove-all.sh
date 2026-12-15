@@ -10,7 +10,7 @@ start=$(date +%s)
 LEAN_PATH="$PWD" "$LEAN" --load-dynlib="$PWD/libjank_embed.dylib" --run JankProve.lean > "$LOG" 2>&1
 code=$?
 echo "JankProve exit=$code seconds=$(( $(date +%s) - start ))"
-python3 tools/timing.py "$LOG" target/file-times.csv
+python3 tools/timing.py "$LOG" target
 python3 tools/check_results.py "$LOG" tools/expected-status.txt
 check=$?
 [ "$code" -eq 0 ] && [ "$check" -eq 0 ]

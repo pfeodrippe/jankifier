@@ -125,16 +125,19 @@ Example, `fact-correct`:
           (rw ih))))))
 ```
 
-## Caching and persistent Lean environments
+## Caching and isolated Lean environments
 
 Checks are content-addressed. Re-running the same theorem with the same model, proof,
 imports, and context returns the previous result with `:cached true` and no Lean work.
 Changing a definition changes the generated model, so the cache key changes automatically.
 
-The Lean host keeps one persistent session environment per `(imports, worker)` pair.
-Generated declarations live in unique `JankCheckN` namespaces, so a later proof can use
-earlier theorems by their full names without redeclaration conflicts. The result includes
-`:namespace` and `:theorem` for that reason.
+Every check elaborates on the same base environment: Lean core (plus the check's
+imports) and the jank prelude, which the host elaborates once per session and shares
+(`JankPrelude`, opened by each check). Checks never see each other's declarations, so a
+result does not depend on which checks ran before it, and simp sets do not grow over a
+run. To reuse a proved fact, name it as a lemma (MASTER_PLAN B1), not by an earlier
+check's generated `JankCheckN` name. Results still include `:namespace` and `:theorem`
+for inspection.
 
 The first check in a process pays the initial import cost (seconds for `Init.Omega`).
 After that, small proofs typically take single-digit to low-hundreds of milliseconds;
@@ -174,8 +177,8 @@ Use `(jl/check-affected! keys)` to re-run affected theorems explicitly and
    [[] "" theorem2 proof2 "my.ns"]])
 ```
 
-Each worker gets a separate Lean session environment, so independent theorem slices can
-be checked concurrently. Shared caches/status registries are atoms.
+Checks are independent (see above), so they can be elaborated concurrently. Shared
+caches/status registries are atoms.
 
 ## Real workload: fsdb
 
@@ -501,7 +504,7 @@ jank proof forms above.
 - `repl.sh` — starts the Lean-hosted theorem REPL with the project sources.
 - `nrepl.sh` — starts the Lean-hosted jank nREPL server (port 7888).
 - `JankNRepl.lean` — headless nREPL host; loads the project and jank's nREPL server.
-- `JankHost.lean` — persistent Lean check host: imports, session environments, diagnostics.
+- `JankHost.lean` — Lean check host: imports, the shared prelude environment, the soundness audit, diagnostics.
 - `JankRepl.lean` — the Lean-hosted jank REPL; starts in `lean-kernel.examples`.
 - `JankProve.lean` — batch runtime tests: same-file define+prove, slicing, constants,
   theorem shapes, cross-namespace definitions, hot reload building blocks, and real
@@ -1038,7 +1041,7 @@ runtime-elle-stale-history: [...]
 runtime-arrow: {:status :ok, ..., :cached true, :elapsed-ms 0}
 runtime-fact-correct: {:status :ok, :dependencies ["lean-kernel.medium/fact" "lean-kernel.medium/spec-fact"], :namespace "JankCheck22", ...}
 runtime-cache: true
-runtime-cumulative: :ok
+runtime-checks-isolated: :error
 runtime-parallel: [:ok :ok]
 runtime-fact-value: :ok
 runtime-gcd-value: :ok
@@ -1049,8 +1052,9 @@ The first two verify rejection (unsupported vector, effectful slice);
 `runtime-int32-model` is a deliberately failing check used to print the generated
 `UInt32` model source. All model-building checks in this run report
 `:model-source :analyzer-ir` (24 results, 0 source fallbacks).
-`runtime-cumulative` proves a second theorem by referencing the first theorem’s full
-`JankCheckN` name, demonstrating the persistent Lean environment. `runtime-fact-value`
+`runtime-checks-isolated` is expected to fail: a second check cannot use the first
+check's generated theorem name, because every check elaborates on the same base
+environment. `runtime-fact-value`
 and `runtime-gcd-value` check that the Lean model computes the same concrete results as
 jank for small values.
 

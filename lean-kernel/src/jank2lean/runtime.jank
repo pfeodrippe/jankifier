@@ -5704,12 +5704,7 @@
             pick (first (sort (if (seq ready) ready remaining)))]
         (recur (disj remaining pick) (conj ordered pick))))))
 
-(defn structs-source []
-  (let [all (deref schema/structs)]
-    (str/join
-      "\n\n"
-      (map
-        (fn [sname]
+(defn struct-source-one [all sname]
           (let [sdef (get all sname)
                 fields (:fields sdef)
                 inhabit? (:inhabit? sdef)
@@ -5754,7 +5749,36 @@
                  (if inhabit? "\n  deriving Inhabited" "")
                  (if (seq methods) (str "\n\n" (str/join "\n\n" method-s)) "")
                  (if (seq fields) (str "\n\n" ite-lemmas) ""))))
-        (structs-in-order all)))))
+
+(defn source-tokens
+  "Identifier tokens of Lean source (dots split, so `RaftState.mk` yields
+  `RaftState`)."
+  [text]
+  (set (str/split text #"[^A-Za-z0-9_']+")))
+
+(defn needed-structs
+  "The registered structs a check uses: those named in `text` (the check's
+  generated defs, theorem, proof and context), closed over the structs their
+  own source names. Emitting only these, instead of every struct registered
+  in the session, keeps a check's cost independent of what was loaded before."
+  [text]
+  (let [all (deref schema/structs)
+        names (keys all)
+        toks (source-tokens text)]
+    (loop [need (set (filter (fn [n] (contains? toks (str n))) names))]
+      (let [stoks (source-tokens (str/join " " (map (fn [n] (struct-source-one all n)) need)))
+            nxt (into need (filter (fn [n] (contains? stoks (str n))) names))]
+        (if (= (count nxt) (count need)) need (recur nxt))))))
+
+(defn structs-source
+  ([] (structs-source nil))
+  ([needed]
+   (let [all (deref schema/structs)]
+     (str/join
+       "\n\n"
+       (map (fn [sname] (struct-source-one all sname))
+            (filter (fn [n] (or (nil? needed) (contains? needed n)))
+                    (structs-in-order all)))))))
 
 (def nat-prelude
   "Small Nat lemmas and the tagged exception type used by generated models.
@@ -5820,6 +5844,12 @@
        "def jank_reduce (f : Int32 → Int32 → Int32) : List Int32 → Int32\n"
        "  | [] => 0\n"
        "  | x :: xs => List.foldl f x xs\n"))
+
+(def shared-prelude-block
+  "The request prefix the host elaborates once per session (see JankHost
+  splitShared); each check then runs `open JankPrelude`."
+  (str "-- jank-shared\nnamespace JankPrelude\n" nat-prelude
+       "\nend JankPrelude\n-- jank-check\n"))
 
 (def assumptions
   "Model assumptions attached to every structured result."
@@ -6056,9 +6086,14 @@
               proof-code (if (string? proof)
                            proof-s
                            (str "by\n" (indent-block proof-s 2)))
-              body-core (str nat-prelude "\nset_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n"
-                              (structs-source) "\n" (variants-source) "\n"
-                              (or (dynamics-source dflt (dynamic-fields dflt)) "") "\n"
+              vsrc (variants-source)
+              dsrc (or (dynamics-source dflt (dynamic-fields dflt)) "")
+              ssrc (structs-source
+                     (needed-structs (str vsrc "\n" dsrc "\n" defs "\n" context
+                                          "\n" thm "\n" proof-code)))
+              body-core (str "set_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n"
+                              ssrc "\n" vsrc "\n"
+                              dsrc "\n"
                               defs "\n" context
                              "\n\ntheorem jank_proved : " thm
                              " := " proof-code)
@@ -6078,10 +6113,12 @@
               r)
             :else
             (let [ns-name (str "JankCheck" (swap! check-counter inc))
-                  source (str "namespace " ns-name "\n"
+                  ;; The prelude is constant: the host elaborates it once per
+                  ;; session (JankHost splitShared) and every check opens it.
+                  source (str "namespace " ns-name "\nopen JankPrelude\n"
                               body-core "\n\nend " ns-name)
                   request (str (str/join "," (imports->vector imports)) "\n"
-                               worker "\n" source)
+                               worker "\n" shared-prelude-block source)
                   response (elab request)
                   parsed (read-string response)
                   status (keyword (:status parsed))
@@ -6103,6 +6140,10 @@
                      :cached false
                      :elapsed-ms (elapsed-ms start)}
                   r (if (= status :error) (assoc r :source source) r)]
+              ;; B0: one timing line per fresh check, printed before the
+              ;; caller's result line (tools/timing.py pairs them).
+              (println (str "[check-time] " ns-name " " ctx " "
+                            (:elapsed-ms r) " " (name status) " " (count source)))
               (when (= status :ok)
                 (swap! check-cache assoc cache-key r))
               (swap! theorem-status assoc id r)

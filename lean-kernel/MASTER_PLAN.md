@@ -80,6 +80,38 @@ oldest message.
   - Rejections raised while translating a *proof* used to become a silent `0` in the
     proof text, which surfaced as a confusing `OfNat (Sort) 0` Lean error. They are now
     reported as `unsupported in proof: …`.
+  - B0 measured (`tools/timing.py` → `target/file-times.csv`, `target/check-times.csv`;
+    `JankProve` prints `[jank-time]` per file and the runtime prints `[check-time]` per fresh check):
+    - Totals: 333 s, of which 204 s is in 450 fresh checks. The other ~130 s is jank
+      loading/compiling files and running runtime tests.
+    - `raft/proof/proofs.jank` is 107 s (82 s in 180 checks).
+    - Median check 342 ms. 322 checks have tiny theorems but about 19 KB of generated
+      source; together they take 134 s.
+    - The cause was that every check emitted *every struct registered in the session*,
+      with derived instances and one simp lemma per field. A check's cost grew with how
+      many test files had loaded before it.
+    - Fix: `needed-structs` emits only the structs a check names (in its defs, theorem,
+      proof and context), closed over the structs they name. Result: 335 s → 267 s, check
+      time 204 s → 132 s, all results unchanged.
+  - Checks are isolated, and the prelude is shared:
+    - The host used to commit every successful check's environment as the base for the next
+      check. By the end of a run, Lean carried ~420 copies of the prelude, structs and their
+      `@[simp]` lemmas. `simp` slowed down, and a proof could pass only because of what an
+      earlier check declared.
+    - Now every check elaborates on the same base: imports plus `JankPrelude`. The host
+      elaborates `JankPrelude` once per session (the `-- jank-shared` request block,
+      `JankHost.splitShared`) and each check opens it.
+    - Result: 267 s → 224 s total, check time 132 s → 91 s. A trivial check went from
+      about 340 ms to 3–4 ms.
+    - The one test that used an earlier check's generated name (`runtime-cumulative`) became
+      `runtime-checks-isolated` (expected `:error`). Reuse comes back deliberately through
+      B1's named lemmas.
+    - B1 stage 2 is unaffected: content-addressed defs and lemmas go into the *shared*
+      env, keyed by hash, never through run order.
+  - Remaining time (224 s): 91 s of Lean checks; most of the rest is jank compiling the
+    translator and test namespaces (e.g. `raft_smoke_run.jank`, a 52-line test, takes
+    12 s, almost all of it compiling the Raft namespaces it requires). Next levers:
+    cache jank's compiled modules, and run manifest shards in parallel.
   - T5 closed: keywords have their own Lean type, `JankKw` (`structure JankKw where
     name : String`, with `toString` giving `":a"` as `(str :a)` does in jank).
     `:keyword` and the shorthand map schemas (`:map`, `:map-map`, …) use JankKw keys. In

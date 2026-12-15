@@ -45,7 +45,10 @@ def usesKernelSkip (source : String) : Bool :=
   (source.splitOn "skipKernelTC").length > 1
 
 initialize baseEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
-initialize sessionEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
+/-- Environments with a shared prelude elaborated once, keyed by imports and
+the prelude's hash. Checks elaborate on top of these and are never added
+back, so every check sees the same environment, whatever ran before it. -/
+initialize sharedEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
 initialize initDone : IO.Ref Bool ← IO.mkRef false
 initialize hostLock : Std.Mutex Unit ← Std.Mutex.new ()
 
@@ -69,6 +72,39 @@ unsafe def baseEnvFor (imports : Array String) : IO Environment := do
       let env ← Lean.importModules mods opts 0 #[] false true
       baseEnvCache.modify (·.insert key env)
       return env
+
+/-- A request source may start with a shared block that is the same for every
+check (the jank2lean prelude):
+
+    -- jank-shared
+    <shared declarations>
+    -- jank-check
+    <the check>
+
+Returns the shared block and the check. -/
+def splitShared (source : String) : Option (String × String) :=
+  if source.startsWith "-- jank-shared\n" then
+    match source.splitOn "\n-- jank-check\n" with
+    | [shared, check] => some (shared, check)
+    | _ => none
+  else none
+
+/-- The environment `base` plus the shared block, elaborated once per
+(imports, block). -/
+unsafe def sharedEnvFor (importsK : String) (base : Environment) (shared : String) :
+    IO (Except String Environment) := do
+  let key := importsK ++ "|" ++ toString (hash shared)
+  match (← sharedEnvCache.get).get? key with
+  | some env => return .ok env
+  | none =>
+    let opts : Options := Elab.async.set {} false
+    let (env, messages) ← Lean.Elab.process shared base opts (some "<jank-prelude>")
+    let errs ← messages.toArray.filterMapM fun m => do
+      if m.severity == .error then return some (← m.data.toString) else return none
+    if !errs.isEmpty then
+      return .error ("jank prelude failed to elaborate: " ++ String.intercalate "; " errs.toList)
+    hostLock.atomically (sharedEnvCache.modify (·.insert key env))
+    return .ok env
 
 def escapeEdnString (s : String) : String :=
   s.toList.foldl (fun acc c =>
@@ -106,13 +142,17 @@ def parseRequest (input : String) : Option (Array String × String × String) :=
     some (imports, "0", "")
 
 unsafe def jankElabHost (request : String) : IO String := do
-  let some (imports, worker, source) := parseRequest request
+  let some (imports, _worker, source) := parseRequest request
     | return errorResponse "invalid check request"
-  let key := importsKey imports ++ "|" ++ worker
   let base ← baseEnvFor imports
-  let env ← hostLock.atomically do
-    let session ← sessionEnvCache.get
-    pure (session.getD key base)
+  let mut env := base
+  let mut source := source
+  if let some (shared, check) := splitShared source then
+    match ← sharedEnvFor (importsKey imports) base shared with
+    | .ok e =>
+      env := e
+      source := check
+    | .error msg => return errorResponse msg
   let opts : Options := Elab.async.set {} false
   let (newEnv, messages) ← Lean.Elab.process source env opts (some "<jank-generated>")
   let diagnostics : Array JankDiagnostic ← messages.toArray.mapM fun m => do
@@ -150,10 +190,6 @@ unsafe def jankElabHost (request : String) : IO String := do
   let (auditDiags, axioms) := audit
   let diagnostics := diagnostics ++ auditDiags
   let failed := hasError || !auditDiags.isEmpty
-  if !failed then
-    hostLock.atomically do
-      sessionEnvCache.modify (·.insert key newEnv)
-      pure ()
   return responseToEdn { status := if failed then "error" else "ok",
                          diagnostics := diagnostics,
                          axioms := axioms.map toString }
