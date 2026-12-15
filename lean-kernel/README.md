@@ -76,7 +76,8 @@ returns the first combination where it is false:
 ```
 
 The candidates are ordinary jank values, and the evaluation runs in Lean, on the
-same model a proof would use. So search finds only what the translation contains.
+same model a proof would use. A statement may be a call to your own macro (e.g.
+`(log-safety f)` that builds a `forall`); `prove!` and `search!` expand it first. So search finds only what the translation contains.
 `:none-found` means none within the domain; it is not a proof.
 Statements must be decidable: compare numbers, booleans, keywords or lists of
 them, not whole structures.
@@ -706,6 +707,12 @@ jank proof forms above.
   only with the vote state already persisted. The pre-R1 order (reply, then
   persist) fails the same statement, and `l/search!` finds a concrete vote
   that leaves before it is durable.
+- `src/raft/proof/log_proofs.jank` + `log_safety.lean` — follower log safety
+  (Raft §5.3) for the real `raft.core/append-entries-state`: on a contiguous log,
+  an AppendEntries that conflicts with nothing removes no entry. The list facts
+  are Lean over the translated functions, passed as the check's context; the case
+  split over the handler is jank. `l/search!` finds the pre-fix truncating handler
+  erasing committed entries.
 - `src/global_atom_run.jank` — top-level `(def counter (atom 0))` state is
   threaded explicitly through `swap!`/`reset!`/`deref` and through stateful
   function calls; universal kernel-checked theorems cover direct, cross-call,

@@ -713,6 +713,21 @@ Acceptance test for the model, with the old code as mutants:
 If the model cannot exhibit these two bugs, it is still missing something, and no
 proof over it should be trusted for this bug class.
 
+**Status 2026-12-15.** `l/search!` evaluates a statement on candidate values in Lean
+(an `#eval` over the translated model). Both mutants are found, at the level of one
+handler call:
+- send before persist (`server_proofs`): the vote reply leaves while the disk still
+  holds the old term and vote. Reaching *two leaders in one term* from this also
+  needs a crash and restart between send and persist, which is G4.
+- truncating AppendEntries (`log_proofs`): a follower with four entries, three
+  committed, keeps one after a stale heartbeat.
+The fixed code has no counterexample on the same domains, and both properties are
+proved for it: R1 for vote and AppendEntries replies (`server_proofs`), and follower
+log safety (`raft-log-safety`). Log safety says that on a contiguous, non-negative log,
+an AppendEntries whose entries follow `prev-log-index` and conflict with nothing removes no entry.
+Its list facts are in `src/raft/proof/log_safety.lean`. Still open: search and
+proof over action sequences (the world `exec`), which needs G4.
+
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 
 1. **Node-level `Benign s s'` relation** (a `defprop` over `RaftState` only, so it is cheap to check):
