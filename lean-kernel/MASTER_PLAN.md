@@ -725,8 +725,17 @@ The fixed code has no counterexample on the same domains, and both properties ar
 proved for it: R1 for vote and AppendEntries replies (`server_proofs`), and follower
 log safety (`raft-log-safety`). Log safety says that on a contiguous, non-negative log,
 an AppendEntries whose entries follow `prev-log-index` and conflict with nothing removes no entry.
-Its list facts are in `src/raft/proof/log_safety.lean`. Still open: search and
-proof over action sequences (the world `exec`), which needs G4.
+Its list facts are in `src/raft/proof/log_safety.lean`.
+
+The node level of G4 is done (`crash.jank`): one server runs any sequence of
+deliveries and election timeouts, and may crash after any prefix of a handler's
+I/O, restarting from its disk. The search finds the send-first mutant voting twice
+in one term (crash after the reply, before the persist). For the real code,
+crash-safe voting is proved over every state, sequence and crash point
+(`raft-crash-vote-safety`, `crash_safety.lean`): each persist extends the disk's
+(term, vote), and each send carries only votes already on disk. Still open: the
+cluster level (several nodes and a network, the world `exec`), toward election
+safety and log matching.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 

@@ -1,0 +1,168 @@
+(ns raft.proof.crash
+  "One server that may crash while it handles a message or starts an
+  election: after any prefix of its I/O. A restarted server starts from its
+  last persisted state, as an application restarts it (new-server with
+  storage/latest-state!). The server code is raft.server's own; only its I/O
+  is modeled (raft.proof.world)."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.server :as server]
+            [raft.proof.model]
+            [raft.proof.world :as w]))
+
+;; The pre-R1 vote handler: reply, then persist. Every other message is
+;; handled by the real handle!.
+(defn handle-send-first! [srv msg]
+  (if (= (:type msg) :request-vote)
+    (let [state (:state srv)
+          r (core/handle-request-vote (deref state) msg)]
+      (reset! state (:state r))
+      (server/send! srv (:from msg) (:reply r))
+      (server/persist! srv)
+      nil)
+    (server/handle! srv msg)))
+(l/defschema handle-send-first! [[srv raft.proof.world/Server] [msg Message]] :nil)
+
+(l/defstruct-model Handled
+  [[:events [:vec raft.proof.world/WorldEvent]]
+   [:state RaftState]])
+
+(l/defstruct-model Step
+  [[:kind :keyword]          ; :deliver msg, or :elect (the election timer fired)
+   [:msg Message]
+   [:crash :bool]            ; crash after the first `cut` I/O events
+   [:cut :nat]])
+
+;; One action on a server in memory state st: its I/O events and the state it
+;; leaves in memory. old? selects the pre-R1 vote handler.
+(defn act [st step old?]
+  (reset! w/events [])
+  (let [srv (w/model-server st)]
+    (if (= (:kind step) :elect)
+      (server/start-election! srv 0)
+      (if old?
+        (handle-send-first! srv (:msg step))
+        (server/handle! srv (:msg step))))
+    {:events (deref w/events) :state (deref (:state srv))}))
+(l/defschema act [[st RaftState] [step Step] [old? :bool]] Handled)
+
+(l/defstruct-model Node
+  [[:mem RaftState]          ; the server's memory
+   [:disk RaftState]         ; its last persisted state
+   [:sent [:vec Message]]])  ; every message that left it
+
+(defn disk-step [d ev]
+  (if (= (:kind ev) :persist) (:state ev) d))
+(l/defschema disk-step [[d RaftState] [ev raft.proof.world/WorldEvent]] RaftState)
+
+(defn sent-step [ms ev]
+  (if (= (:kind ev) :send) (into ms (:msgs ev)) ms))
+(l/defschema sent-step [[ms [:vec Message]] [ev raft.proof.world/WorldEvent]] [:vec Message])
+
+(defn node-step [n step old?]
+  (let [h (act (:mem n) step old?)
+        evs (if (:crash step) (vec (take (:cut step) (:events h))) (:events h))
+        disk (reduce disk-step (:disk n) evs)]
+    {:mem (if (:crash step) disk (:state h))
+     :disk disk
+     :sent (reduce sent-step (:sent n) evs)}))
+(l/defschema node-step [[n Node] [step Step] [old? :bool]] Node)
+
+(defn run-node [st steps old?]
+  (reduce (fn [n step] (node-step n step old?)) {:mem st :disk st :sent []} steps))
+(l/defschema run-node [[st RaftState] [steps [:vec Step]] [old? :bool]] Node)
+
+;; The votes a server cast, as the messages carry them: a granted reply
+;; (term, the candidate it goes to) or its own request for votes (term, itself).
+(l/defstruct-model CastVote
+  [[:some :bool]
+   [:term :nat]
+   [:candidate :i32]])
+
+(defn vote-of [m]
+  (if (and (= (:type m) :request-vote-response) (:granted m))
+    {:some true :term (:term m) :candidate (:to m)}
+    (if (= (:type m) :request-vote)
+      {:some true :term (:term m) :candidate (:candidate-id m)}
+      {:some false :term 0 :candidate 0})))
+(l/defschema vote-of [[m Message]] CastVote)
+
+(defn votes-agree? [a b]
+  (or (not (:some a)) (not (:some b))
+      (not= (:term a) (:term b))
+      (= (:candidate a) (:candidate b))))
+(l/defschema votes-agree? [[a CastVote] [b CastVote]] :bool)
+
+;; At most one candidate per term among the votes in ms.
+(defn one-vote-per-term? [ms]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b] (and ok2 (votes-agree? (vote-of a) (vote-of b))))
+                            true ms)))
+          true ms))
+(l/defschema one-vote-per-term? [[ms [:vec Message]]] :bool)
+
+;; Crash-safe voting: whatever the node receives, whenever its election timer
+;; fires, and wherever it crashes, the votes that leave it name at most one
+;; candidate per term. Its own id must be a real one: -1 is "voted for nobody".
+(defmacro vote-safety [old?]
+  (list 'jank2lean/forall '[st RaftState steps [:vec Step]]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (not= (:id st) -1) true)
+              (list 'jank2lean/eq
+                    (list 'raft.proof.crash/one-vote-per-term?
+                          (list :sent (list 'raft.proof.crash/run-node 'st 'steps old?)))
+                    true))))
+
+;; Search: a fresh node at term 1 receives vote requests for term 2 from
+;; candidates 2 and 3, and may crash after the first I/O event of the first.
+(def node (core/new-state 1 [1 2 3]))
+
+(defn deliver-step [m crash cut]
+  {:kind :deliver :msg m :crash crash :cut cut})
+
+;; (vote-request from to term candidate-id last-log-index last-log-term)
+(def rv2 (core/vote-request 2 1 2 2 0 0))
+(def rv3 (core/vote-request 3 1 2 3 0 0))
+
+(def search-runs
+  [[(deliver-step rv2 false 0) (deliver-step rv3 false 0)]
+   [(deliver-step rv2 true 0) (deliver-step rv3 false 0)]
+   [(deliver-step rv2 true 1) (deliver-step rv3 false 0)]
+   [(deliver-step rv2 true 2) (deliver-step rv3 false 0)]])
+
+(let [r (l/search! (vote-safety true) {'st [node] 'steps search-runs})]
+  (println "raft-crash-search-send-first:" (:status r))
+  ;; [crash? cut] of the first delivery: the node crashed after its first
+  ;; I/O event, the vote reply, before the vote reached the disk.
+  (println "raft-crash-search-send-first-witness:"
+           (when-let [steps (get (:values r) 'steps)]
+             [(:crash (first steps)) (:cut (first steps))])))
+
+(println "raft-crash-search-fixed:"
+  (:status (l/search! (vote-safety false) {'st [node] 'steps search-runs})))
+
+;; A wider search on the real code: every sequence of two actions among vote
+;; requests for term 2 from candidates 2 and 3 and the node's own election
+;; timer, each with no crash or a crash after 0, 1 or 2 I/O events.
+(def actions
+  (vec (for [a [{:kind :deliver :msg rv2} {:kind :deliver :msg rv3} {:kind :elect :msg rv2}]
+             c [[false 0] [true 0] [true 1] [true 2]]]
+         (assoc a :crash (first c) :cut (second c)))))
+
+(def wide-runs
+  (vec (for [a actions b actions] [a b])))
+
+(let [r (l/search! (vote-safety false) {'st [node] 'steps wide-runs})]
+  (println "raft-crash-search-wide:" (:status r) (:checked r)))
+
+;; The proof for the real server, over every state, every sequence of
+;; deliveries and election timeouts, and every crash point. The invariant and
+;; the per-handler facts are Lean, in crash_safety.lean, stated over the
+;; translated functions.
+(def crash-safety-lean (slurp "src/raft/proof/crash_safety.lean"))
+
+(println "raft-crash-vote-safety:"
+  (:status (l/prove-with-imports! [] crash-safety-lean (vote-safety false)
+             "by
+  intro st steps hid
+  exact crash_vote_safety _ st steps (by simpa using hid)")))

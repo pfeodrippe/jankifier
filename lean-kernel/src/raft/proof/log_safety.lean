@@ -35,11 +35,18 @@ theorem int32_succ_toInt {a : Int32} (ha : 0 ≤ a.toInt) (h1 : 0 ≤ (a + 1).to
 
 theorem neg_one_toInt : (-1 : Int32).toInt = -1 := by decide
 
+/-- One step of the chain, whatever form the translated `and` takes. -/
+theorem chain_step_mk (b : Bool) (s : Int32) (x : Entry) :
+    chain_step (Chain.mk b s) x =
+      Chain.mk (b && decide (x.index = s) && decide (0 ≤ x.index)) (x.index + 1) := by
+  unfold chain_step
+  cases b <;> by_cases h1 : x.index = s <;> by_cases h2 : 0 ≤ x.index <;> simp [h1, h2]
+
 theorem chain_false (xs : List Entry) (n : Int32) :
     (List.foldl chain_step (Chain.mk false n) xs).ok = false := by
   induction xs generalizing n with
   | nil => rfl
-  | cons x xs ih => simp only [List.foldl, chain_step]; simpa using ih _
+  | cons x xs ih => simp only [List.foldl, chain_step_mk]; exact ih _
 
 theorem chain_spec (xs : List Entry) (s : Int32)
     (h : (List.foldl chain_step (Chain.mk true s) xs).ok = true) :
@@ -48,8 +55,8 @@ theorem chain_spec (xs : List Entry) (s : Int32)
   induction xs generalizing s with
   | nil => simp
   | cons x xs ih =>
-    simp only [List.foldl, chain_step] at h
-    by_cases hc : (x.index = s ∧ x.index ≥ 0)
+    simp only [List.foldl, chain_step_mk, Bool.true_and] at h
+    by_cases hc : (x.index = s ∧ 0 ≤ x.index)
     · obtain ⟨hs, hge⟩ := hc
       subst hs
       have h' : (List.foldl chain_step (Chain.mk true (x.index + 1)) xs).ok = true := by
@@ -74,8 +81,13 @@ theorem chain_spec (xs : List Entry) (s : Int32)
           rfl
     · have hf : (List.foldl chain_step (Chain.mk false (x.index + 1)) xs).ok = false :=
         chain_false xs _
+      have hd : (decide (x.index = s) && decide (0 ≤ x.index)) = false := by
+        simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+        by_cases h1 : x.index = s
+        · exact Or.inr (fun h2 => hc ⟨h1, h2⟩)
+        · exact Or.inl h1
       have : (List.foldl chain_step (Chain.mk false (x.index + 1)) xs).ok = true := by
-        simpa [hc] using h
+        rw [hd] at h; exact h
       simp [hf] at this
 
 /-- The step of entry_at's fold. -/

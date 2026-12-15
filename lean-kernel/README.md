@@ -317,7 +317,13 @@ Every result includes an `:assumptions` vector, currently:
   `heap_T : List T` in `JankState`. Its type comes from a schema
   (`[:atom T]`) or from where it is passed. A let-bound local atom that is only
   ever deref'd, swapped or reset stays a plain value. `doseq` with a stateful body is a
-  left fold that threads the state element by element;
+  left fold that threads the state element by element, and so is `reduce` whose
+  reducer touches state (a fn literal or a stateful defn): the accumulator travels
+  paired with the state;
+- a map literal in a struct position (a schema'd return, a struct field, a reducer's
+  accumulator) is built from the analyzer IR, so its values may call stateful
+  functions, deref atoms or `reduce`; `remove`, `take` and `drop` are list
+  operations, and `map`/`mapv` results are typed by the mapped function's return;
 - `try` bodies, catch bodies, and `finally` are modeled with `Except`, so
   non-tail throws and throws raised while handling/finalizing an exception
   unwind to an enclosing `try`. Thrown values carry explicit `JankError.str`
@@ -713,6 +719,14 @@ jank proof forms above.
   are Lean over the translated functions, passed as the check's context; the case
   split over the handler is jank. `l/search!` finds the pre-fix truncating handler
   erasing committed entries.
+- `src/raft/proof/crash.jank` + `crash_safety.lean` — one server that may crash
+  after any prefix of a handler's I/O and restart from its last persisted state.
+  The node is modeled in jank (memory, disk, every message sent) around the real
+  `handle!` and `start-election!`. Crash-safe voting is proved for every starting
+  state with a real id and every sequence of deliveries, election timeouts and
+  crash points: the votes that leave the node name at most one candidate per
+  term. `l/search!` finds the send-first mutant voting twice: it crashes after
+  the reply leaves, before the vote is on disk, then grants another candidate.
 - `src/global_atom_run.jank` — top-level `(def counter (atom 0))` state is
   threaded explicitly through `swap!`/`reset!`/`deref` and through stateful
   function calls; universal kernel-checked theorems cover direct, cross-call,
