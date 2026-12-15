@@ -1,11 +1,12 @@
-# Upstream reports (drafts)
+# Notes on jank behavior
 
-Findings about jank itself, made while modeling it in Lean. Each one is a draft:
-nothing here has been filed. Filing is a decision for the repository owner.
+Findings about jank itself, made while modeling it in Lean. These are local
+notes only. By the owner's decision (2026-12-14), nothing here is filed to jank:
+jank2lean models jank as it is.
 
 ## 1. Integer overflow: 32-bit wrap for small ints, undefined behavior in C++
 
-**Status:** draft, not filed. Found 2026-12-14 (MASTER_PLAN §0, T6). jank at
+**Status:** local note, not to be filed. Found 2026-12-14 (MASTER_PLAN §0, T6). jank at
 `ceec33719`.
 
 ### Summary
@@ -61,7 +62,7 @@ The boxed `add` (`include/cpp/jank/runtime/core/math.hpp`, `make_box(typed_l->da
 widens to 64 bits first, which is why it disagrees with `(+ x 1)`. `promoting_add` uses `__builtin_add_overflow` and is
 correct; the default `+` path does not.
 
-### Suggested fix
+### What a fix would look like (for reference only)
 
 Make the boxed integer operations compute in `i64` regardless of
 representation, and check for overflow (`__builtin_*_overflow`). Then either

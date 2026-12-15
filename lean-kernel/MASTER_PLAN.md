@@ -141,8 +141,9 @@ oldest message.
         code under them do not hold.
       - (c) Fix jank upstream to Clojure semantics (64-bit longs; overflow throws or
         promotes), then model that.
-    - **Decided (2026-12-14, by the user): (a), model live jank.** Report the hybrid
-      upstream as a jank bug.
+    - **Decided (2026-12-14, by the user): (a), model live jank.** Nothing is filed
+      upstream (user decision, 2026-12-14); the findings stay in `UPSTREAM.md` as local
+      notes.
     - Measured rules (runtime probe table, 2026-12-14):
       - A value is `small_integer` iff it fits in `Int32`. This is decided by value,
         not by how it was computed: results are normalized.
@@ -192,7 +193,7 @@ oldest message.
         - The default untyped/`:i32` model stays `Int32` with the `int: …` notes. Moving
           it to the exact model is a later decision.
         - The return range as a checked obligation (step 2 below) is not done yet.
-        - The upstream jank issue is drafted in `UPSTREAM.md` but not filed. Root cause:
+        - Not filed upstream, by the user's decision; `UPSTREAM.md` keeps the notes. Root cause:
           `small_integer::data` is `i32`, and boxed `add` adds in the operands' own C++
           types. Both wraps are signed-overflow UB, so a compiler change could alter
           them; the conformance test would catch that.
@@ -428,9 +429,9 @@ Tooling for this, built in Track B/C/D order:
   maps and sets. Iteration order over maps (`keys`, `seq`, `reduce` over a map) is
   *unspecified* in jank (array-map vs hash-map). Either reject order-dependent folds or
   translate them so that the proof must hold for every order (an order-oracle parameter).
-- **Integers.** First decide what jank's semantics are: `small_integer` overflow
-  wrapping at 32 bits while `integer` is i64 is almost certainly a jank bug, so report
-  it upstream. Then model untyped integers to match exactly. Until then, untyped
+- **Integers.** Model jank's semantics as they are, including the `small_integer`
+  32-bit wrap (decided; done for width schemas, T6). Nothing is reported upstream. Then
+  model untyped integers to match exactly. Until then, untyped
   arithmetic is accepted only where the result is provably in range (generate the side
   condition), or with an explicit schema.
 - **Exit:** each of T1–T4 has a probe that now fails to prove the false statement, and
@@ -943,7 +944,7 @@ design)** as a terminal status for rows that are correct to reject. Proposed tri
 | Milestone | Contents | Exit |
 |---|---|---|
 | **M0** (first session) | Checkpoint commit (user's call); `tools/JankTry.lean`; A4 oracle; A1 axiom audit; timing CSV | Non-zero exit on unexpected status; the S1 and S2 probes are `:error`; baseline times recorded |
-| **M1** | Fix or downgrade the 7 hidden failures; A2 policy rejections for T1–T3; report T4 upstream; A5 | 0 unexpected; T-probes are `:error` |
+| **M1** | Fix or downgrade the 7 hidden failures; A2 policy rejections for T1–T3; A5 | 0 unexpected; T-probes are `:error` |
 | **M2** | B1 stages 1–2 (lemma library, content-addressed model); B2 `defprop`; B3 split and parallel runner | Re-checking one lemma takes under 10 s; full run time measurably below 322 s |
 | **M3** | §6.3 code fixes; §6.4 model generalization; §6.5 fuzz test | Fuzz test green with 10k executions; existing Raft proofs repaired |
 | **M4** | §6.6 proofs; §6.7 mutants; SUPPORT.md and README updates (fix M7, restate M2 rows) | §6.8 met |
@@ -959,7 +960,8 @@ Do not skip ahead: M2 is what makes M4 feasible, and M3 is what makes M4 worth p
 1. **Commit a checkpoint now?** About 1,800 lines of uncommitted proof work (staged and unstaged mixed).
 2. **Change the live Raft code?** R1 is a genuine safety bug and I recommend fixing it now.
    R2, R3, R5–R8 and M2 are spec or liveness fixes. Recommendation: all of them, in M3.
-3. **Report T4 (`small_integer` overflow wrapping at 32 bits) to jank upstream?**
+3. ~~Report T4 (`small_integer` overflow wrapping at 32 bits) to jank upstream?~~
+   Answered (2026-12-14): no. Nothing is filed to jank; model it as it is (T6).
 4. **Accept "Out of scope (by design)" as a terminal status** for the rows in §8?
 5. **Is the D1/D2 two-level architecture the direction you want** for "every kind of jank
    program"? It is the largest investment here and the only one that reaches that goal
