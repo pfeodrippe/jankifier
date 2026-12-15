@@ -75,6 +75,11 @@ oldest message.
     maps use `jank_map_eqv` and nested ones are rejected. The rule applies only to the
     statement being proved. Statements inside a proof (`l/have`, inlined lemmas) are
     Lean facts, checked by Lean, and are exempt.
+    jank's own `=`/`not=` follows the same rule where it is a claim: under the
+    connectives of the statement (`and`, `or`, `not`, `if` branches, a `let` body,
+    `l/implies`, `l/forall`, `l/exists`, `l/iff`). As a call's argument, a lambda's
+    body, a `let`-bound value or an operand of another equality it is a value, and
+    equality on a map-containing value is rejected there (`claim-env`).
     `raft-proof-jank-get-id` was restated in its positive form, with the
     `r`-quantified form as an internal `have`.
   - Rejections raised while translating a *proof* used to become a silent `0` in the
@@ -733,8 +738,10 @@ deliveries and election timeouts, and may crash after any prefix of a handler's
 I/O, restarting from its disk. The search finds the send-first mutant voting twice
 in one term (crash after the reply, before the persist). For the real code,
 crash-safe voting is proved over every state, sequence and crash point
-(`raft-crash-vote-safety`, `crash_safety.lean`): each persist extends the disk's
-(term, vote), and each send carries only votes already on disk.
+(`raft-crash-vote-safety`, `src/raft/proof/crash_safety.jank`): each persist extends the disk's
+(term, vote), and each send carries only votes already on disk. The proof is
+jank: what the broadcasts do to the world (`l/reset-in`), a lemma per handler
+and per action, then the node invariant through any run (`l/reduce-preserves`).
 
 Clients are in both models: a node also runs the real `submit!`, so logs grow, and
 every proof above holds with client commands in the runs. The search on the cluster

@@ -732,7 +732,7 @@ jank proof forms above.
   are a range, merging a valid batch only appends past the log's end), then the
   case split over the handler. `l/search!` finds the pre-fix truncating handler
   erasing committed entries.
-- `src/raft/proof/crash.jank` + `crash_safety.lean` — one server that may crash
+- `src/raft/proof/crash.jank` + `crash_safety.jank` — one server that may crash
   after any prefix of a handler's I/O and restart from its last persisted state.
   The node is modeled in jank (memory, disk, every message sent) around the real
   `handle!`, `start-election!` and `submit!`. Crash-safe voting is proved for
@@ -740,6 +740,9 @@ jank proof forms above.
   timeouts, client commands and crash points: the votes that leave the node name at most one candidate per
   term. `l/search!` finds the send-first mutant voting twice: it crashes after
   the reply leaves, before the vote is on disk, then grants another candidate.
+  The proof is jank: the broadcasts' effect on the world as equations
+  (`l/reset-in`), a lemma per handler and per action of the server, and the
+  node invariant kept by every step, crash or not.
 - `src/raft/proof/servers.jank` + `servers_safety.lean` — a cluster of those
   nodes. The network is every message ever sent, delivered to its addressee in
   any order, any number of times or never. Raft's Election Safety is proved for
