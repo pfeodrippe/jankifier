@@ -249,9 +249,11 @@ stale: invalid
 
 Every result includes an `:assumptions` vector, currently:
 
-- untyped numbers default to jank's 32-bit `Int32` semantics; detached
-  `defschema` annotations pin other machine types (`:i32`, `:u32`, ...), and
-  `:nat` opts into the mathematical model for induction proofs;
+- untyped numbers default to jank's 32-bit `Int32` semantics (exact for
+  `+ - *`; `inc`/`dec`/`quot`/shifts at the overflow edge are flagged `int: …`);
+  detached `defschema` width annotations (`:u32`, `:i64`, ...) use jank's own
+  integer rules with an input range, and `:nat` opts into the mathematical model
+  for induction proofs;
 - uncaught exceptions are rejected unless `:uncaught` is allowed; with
   `:uncaught`, escaping exceptions remain `Except JankError` results, and
   stateful ones `Except (JankError × JankState)`. `prove-except!` makes this
@@ -337,8 +339,9 @@ not carry that metadata.
 
 Type information is jankifier's, not Lean's. The same keywords `defcstruct` and
 `defcfn` take (`:i8`..`:i64`, `:u8`..`:u64`, `:f32`, `:f64`, `:bool`, `:char`,
-`:isize`, `:usize`) select the model type. `jank2lean.schema` maps them to Lean
-(`:i32` to `Int32`, `:u32` to `UInt32`, and so on).
+`:isize`, `:usize`) select the model type. `jank2lean.schema` maps them to Lean:
+`:i32` to `Int32`, every other width to `Int` with jank's integer rules and the
+width's range as a precondition on inputs.
 
 The schema is defined separately, referring to the var:
 
@@ -350,24 +353,35 @@ The schema is defined separately, referring to the var:
 The definition stays unannotated; the schema produces:
 
 ```lean
-def add32 (x : UInt32) : UInt32 := x + 1
+def add32 (x : Int) : Int := (jank_add x 1)
 ```
 
-and wrapping *at that width* is checked by the kernel.
+and a theorem binder `[x :u32]` becomes `∀ x : Int, (0 ≤ x ∧ x ≤ 4294967295) → …`.
 
-> **Caveat (T6, open).** A schema is not enforced by jank at runtime, and live jank
-> arithmetic does not wrap at the schema's width: it wraps at 32 bits when both
-> operands fit in an `Int32` and at 64 bits otherwise. So `(add32 4294967295)` is
-> `4294967296` in jank while the model proves `0`. Only `:i32` (and the untyped
-> default) match live code on overflow. Results under other widths describe
-> C++-compiled code with that type, not the dynamic jank function. Every such
-> result says so in `:assumptions` (`width: …`). See MASTER_PLAN §0.
+A schema is not enforced by jank at runtime, and jank does not wrap at the
+schema's width. A jank integer is 64-bit. `+`, `-` and `*` wrap at 32 bits when
+both operands fit in an `Int32` and at 64 bits otherwise. `inc`, `dec` and
+`quot` never wrap at 32 bits. The prelude's `jank_add`, `jank_sub`, `jank_mul`,
+`jank_neg`, `jank_quot`, `jank_rem`, `jank_mod` and the bit operations model
+exactly this (T6, measured on the runtime). `src/int_conformance_run.jank` runs
+41 cases on live jank and has the kernel prove the model gives the same value.
+So proofs describe the real function:
+
+- `(add32 4294967295)` is `4294967296`, not `0`;
+- `(add32 2147483647)` is `-2147483648`. Both operands fit in `Int32`, so jank
+  wraps: a real bug for code that treats `:u32` as unsigned, and
+  `(forall [x :u32] (> (add32 x) x))` is rightly not provable.
+
+If jank's integer rules change, only those prelude functions change, and the
+conformance test names the rows that moved. A raw Lean width type written in a
+statement (`[x UInt32]`) still wraps at its width; results using one carry a
+`width: …` assumption.
 
 Output:
 
 ```text
 runtime-int32: :ok
-runtime-int32-wrap: :ok   ; add32 4294967295 = 0
+runtime-int32-wrap: :ok   ; add32 4294967295 = 4294967296, as in live jank
 runtime-int32-i32-wrap: :ok
 runtime-int64-i64-wrap: :ok
 ```
@@ -540,7 +554,8 @@ jank proof forms above.
 - `src/macro_run.jank` — a macro used by a definition in its own namespace.
 - `src/unsupported_run.jank` — unsupported constructs are rejected.
 - `src/analyzer_run.jank` — exposes jank’s analyzed IR as jank data.
-- `src/int32_run.jank` — detached schemas and `UInt32`/`Int32` wrapping tests.
+- `src/int32_run.jank` — detached schemas and `:u32`/`:i32`/`:i64` overflow tests.
+- `src/int_conformance_run.jank` — jank's integer rules, live runtime vs model.
 - `src/lean_kernel/real/fsdb/log.jank` — pure fsdb log and its proofs.
 - `src/lean_kernel/real/fsdb/store.jank` — checksummed file store boundary.
 - `src/lean_kernel/real/fsdb/main.jank` — fsdb command-line entry point.
@@ -783,7 +798,7 @@ runtime-int32: :ok
 runtime-int32-wrap: :ok
 runtime-int32-i32-wrap: :ok
 runtime-int64-i64-wrap: :ok
-runtime-int32-model: namespace JankCheck10 ... def add32 (x : UInt32) : UInt32 := x + 1 ...
+runtime-int32-model: namespace JankCheck10 ... def add32 (x : Int) : Int := (jank_add x 1) ...
 runtime-effect: :error
 runtime-effect-class: [[:effect println]]
 runtime-ir-case: {:status :ok, :diagnostics []}
@@ -1060,7 +1075,7 @@ runtime-gcd-value: :ok
 `runtime-unsupported`, `runtime-effect`, and `runtime-int32-model` are expected.
 The first two verify rejection (unsupported vector, effectful slice);
 `runtime-int32-model` is a deliberately failing check used to print the generated
-`UInt32` model source. All model-building checks in this run report
+`:u32` model source. All model-building checks in this run report
 `:model-source :analyzer-ir` (24 results, 0 source fallbacks).
 `runtime-checks-isolated` is expected to fail: a second check cannot use the first
 check's generated theorem name, because every check elaborates on the same base

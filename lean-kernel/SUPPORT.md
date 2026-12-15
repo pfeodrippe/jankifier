@@ -72,7 +72,7 @@ Legend:
 | Default untyped integer | Supported | `Int32` semantics |
 | Detached `defschema` | Supported | canonical `[[name type] ...]` parameters; `:i8`..`:u64`, `:f32`, `:f64`, `:bool`, `:char`, `:nat` |
 | `:nat` mathematical model | Supported | induction and Recursor proofs |
-| Machine-width wrapping | Partial: matches live jank only for `:i32`; other widths model C++-compiled code and are flagged in `:assumptions` (T6) | `src/int_width_run.jank` |
+| Machine-width integers | Yes: width schemas use jank's own integer rules (32-bit wrap when both operands fit Int32, else 64-bit) plus an input range; 41-case runtime conformance test. Int32 `inc`/`dec`/`quot`/shift overflow edges are flagged `int: …` (T6) | `src/int_width_run.jank`, `src/int_conformance_run.jank` |
 | Floating-point proofs | Partial / roadmap | type mapping exists; proof coverage is limited |
 | Arbitrary user-defined Lean datatypes | Roadmap | only C++ struct models and schemas today |
 | Heap identity, aliasing, pointer provenance | Partial | `JankPtr` address/value/alive model; no heap mutation or provenance tracking |

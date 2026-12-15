@@ -122,7 +122,8 @@ oldest message.
     - Stage 2 (lemmas and model defs content-addressed in the shared env, proved once per
       session) comes when Raft composition needs it. Today Raft checks total 46 s with a
       159 ms median, so the immediate value is composition, not speed.
-  - **T6 found (open; needs a decision).** Machine-width schemas do not match live jank.
+  - **T6: machine-width integers. Phase 2 done; width schemas now match live jank
+    exactly.** History below.
     - jank wraps integer arithmetic at 32 bits when both operands fit in `Int32` and at
       64 bits otherwise. A schema is not enforced at runtime.
     - So `(add32 4294967295)` with `[[x :u32]] :u32` is `4294967296` in jank, while the
@@ -151,14 +152,48 @@ oldest message.
       - `inc`, `dec` and `quot` do **not** wrap at 32 bits; they promote:
         `(inc 2147483647) = 2147483648`, `(dec i32min) = -2147483649`,
         `(quot i32min -1) = 2147483648`.
-      - `quot`/`rem`/`mod` truncate as in Clojure: `quot -7 2 = -3`, `rem = -1`,
-        `mod = 1`.
-      - `(- i64min)` prints `9223372036854775808`, out of `Int64` range: an edge case to
-        reject.
+      - `quot`/`rem` truncate and `mod` floors, as in Clojure: `quot -7 2 = -3`,
+        `rem = -1`, `mod = 1`, `(mod 7 -2) = -1`.
+      - Bit operations are 64-bit: `(bit-not 0) = -1`, `(bit-shift-left 1 31) =
+        2147483648`, `(bit-shift-left 1 64) = 1` (the count is taken mod 64).
+      - `(inc i64max)` throws. `(- i64min)` prints `9223372036854775808`, out of the
+        `Int64` range.
     - Consequence: even the default Int32 model diverges on overflow for `inc`/`dec`/
       `quot` (`+ 1` is fine). Phase 1 (done): every result using them at Int32 carries
       an `int: …` assumption, and `strict-int?` rejects them.
-    - Phase 2 (the real fix), implementation plan:
+    - **Phase 2 done (2026-12-14):**
+      - Prelude:
+        - `jank_add`, `jank_sub`, `jank_mul` and `jank_neg` are over `Int`, with
+          `Prop` conditions so `split`/`omega` can reason about them.
+        - `jank_quot`, `jank_rem` and `jank_mod` are `Int.tdiv`, `tmod` and `fmod`.
+        - `jank_band`, `jank_bor`, `jank_bxor`, `jank_bnot`, `jank_shl`, `jank_shr`
+          and `jank_ushr` go through `Int64`/`UInt64`.
+        - `jank_fmod` is a polymorphic floor-mod with a `Nat` simp lemma.
+      - Width schemas other than `:i32` map to `Int`. A binder `[x :u32]` becomes
+        `∀ x : Int, (0 ≤ x ∧ x ≤ 4294967295) → …`, or `∧` under ∃. Arithmetic on `Int`
+        operands uses the jank functions in both translators. `ir-type` and
+        `infer-type` keep `Int` through arithmetic chains.
+      - `src/int_conformance_run.jank`: 41 rows run on live jank, and the kernel proves
+        the model returns the same value. All 41 match.
+      - Bugs found and fixed on the way:
+        - Int32 `mod` used Lean's truncating `%`, so `(mod -7 2)` was -1 in the model
+          and 1 in jank. Now `jank_fmod`.
+        - Negative big literals were emitted via jank's `(- e)`, which is wrong at
+          i64min. They now use the digits.
+      - Tests now state runtime truths: `(add-u32 4294967295) = 4294967296`,
+        `(add-u32 2147483647) = -2147483648` (a real sign-flip hazard for unsigned
+        code), `(add-u8 255) = 256`, `(bit-not 0) = -1` under `:u32`.
+        `api-add32-grows` stays unprovable, for the right reason.
+      - `l/auto` adds `simp only [jank fns]; split <;> omega` when jank integer
+        functions appear.
+      - `inc`/`dec` on `Int` note that jank throws past i64, as `int: …`. Raw Lean width
+        types in statements still get a `width: …` note.
+      - Open:
+        - The default untyped/`:i32` model stays `Int32` with the `int: …` notes. Moving
+          it to the exact model is a later decision.
+        - The return range as a checked obligation (step 2 below) is not done yet.
+        - The upstream jank issue is drafted but not filed.
+    - Phase 2 implementation plan (as written before the work):
       1. Prelude: jank integers as `Int` values with `jank_add`/`jank_sub`/`jank_mul`/
          `jank_neg` (32-bit wrap if both operands fit, else 64-bit) and `jank_inc`/
          `jank_dec`/`jank_quot` (64-bit), exactly as measured. The probe table becomes a

@@ -367,6 +367,8 @@
 (def int-inc-note "inc of 2147483647 promotes to 2147483648 in jank; the Int32 model wraps")
 (def int-dec-note "dec of -2147483648 promotes to -2147483649 in jank; the Int32 model wraps")
 (def int-quot-note "quot of -2147483648 by -1 is 2147483648 in jank; the Int32 model wraps")
+(def int-inc64-note "inc/dec past the i64 range throws in jank; the Int model continues")
+(def int-shift-note "bit shifts are 64-bit in jank (count mod 64, (bit-shift-left 1 31) = 2147483648); the Int32 model shifts at 32 bits")
 
 (defn bool-lit [b]
   (if b "True" "False"))
@@ -451,6 +453,13 @@
     (vector? ty) (or (schema/lean-type-name ty) (expr->lean ty env))
     :else (expr->lean ty env)))
 
+(defn width-range-prop
+  "For a width-schema binder (T6), the Lean range precondition, else nil."
+  [b ty]
+  (when-let [[lo hi] (and (keyword? ty) (get schema/width-ranges ty))]
+    (let [x (lean-ident (name b))]
+      (str "((" lo " : Int) ≤ " x " ∧ " x " ≤ " hi ")"))))
+
 (defn forall->lean [bs body env]
   (if (empty? bs)
     (expr->lean body env)
@@ -459,8 +468,10 @@
           ty-s (binder-type ty env)
           env2 (assoc env
                       :bound (conj (:bound env) b)
-                      :local-types (assoc (:local-types env) (name b) ty-s))]
+                      :local-types (assoc (:local-types env) (name b) ty-s))
+          rng (width-range-prop b ty)]
       (str "(∀ " (lean-ident (name b)) " : " ty-s ", "
+           (if rng (str rng " → ") "")
            (forall->lean (rest (rest bs)) body env2) ")"))))
 
 (defn exists->lean [bs body env]
@@ -473,6 +484,7 @@
                       :bound (conj (:bound env) b)
                       :local-types (assoc (:local-types env) (name b) ty-s))]
       (str "(∃ " (lean-ident (name b)) " : " ty-s ", "
+           (if-let [rng (width-range-prop b ty)] (str rng " ∧ ") "")
            (exists->lean (rest (rest bs)) body env2) ")"))))
 
 (defn do-body [forms env]
@@ -980,8 +992,10 @@
       ;; Outside Int32: Lean would wrap the literal silently at Int32 (jank's
       ;; default model type). jank_big_lit only elaborates at a type with a
       ;; JankBigLit instance and with a proof that the literal fits it.
+      ;; The magnitude comes from the digits: jank's own (- e) is unreliable at
+      ;; the i64 minimum (T6).
       (if (neg? e)
-        (str "(jank_big_neg_lit " (- e) ")")
+        (str "(jank_big_neg_lit " (subs (str e) 1) ")")
         (str "(jank_big_lit " e ")"))
     (number? e) (if (neg? e) (str "(" e ")") (str e))
     (string? e) (str "\"" e "\"")
@@ -1037,9 +1051,13 @@
           (= opn "neg?") (str "(" (expr->lean (first args) env) " < 0)")
           (or (= opn "nil?") (= opn "some?"))
             (unsupported! "soundness: nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
-          (= opn "inc") (do (when (int32-type? (infer-type (first args) env)) (note-int! int-inc-note))
+          (= opn "inc") (do (if (= "Int" (infer-type (first args) env))
+                              (note-int! int-inc64-note)
+                              (when (int32-type? (infer-type (first args) env)) (note-int! int-inc-note)))
                             (str "(" (expr->lean (first args) env) " + 1)"))
-          (= opn "dec") (do (when (int32-type? (infer-type (first args) env)) (note-int! int-dec-note))
+          (= opn "dec") (do (if (= "Int" (infer-type (first args) env))
+                              (note-int! int-inc64-note)
+                              (when (int32-type? (infer-type (first args) env)) (note-int! int-dec-note)))
                             (str "(" (expr->lean (first args) env) " - 1)"))
           ;; Polarity flips under not (see theorem-map-eq->lean).
           (= opn "not") (str "(¬ " (expr->lean (first args)
@@ -1061,6 +1079,28 @@
           (= opn "<=") (comparison->lean "≤" args env)
           (= opn ">") (comparison->lean ">" args env)
           (= opn ">=") (comparison->lean "≥" args env)
+          ;; T6: jank's exact integer rules on Int operands.
+          (and (contains? #{"+" "+'" "-" "-'" "*" "*'"} opn)
+               (seq args)
+               (some (fn [a] (= "Int" (infer-type a env))) args))
+            (let [f (cond (contains? #{"+" "+'"} opn) "jank_add"
+                          (contains? #{"-" "-'"} opn) "jank_sub"
+                          :else "jank_mul")]
+              (if (and (= f "jank_sub") (= 1 (count args)))
+                (str "(jank_neg " (expr->lean (first args) env) ")")
+                (reduce (fn [acc x] (str "(" f " " acc " " (expr->lean x env) ")"))
+                        (expr->lean (first args) env)
+                        (rest args))))
+          (and (contains? #{"mod" "quot" "rem"} opn)
+               (= 2 (count args))
+               (some (fn [a] (= "Int" (infer-type a env))) args))
+            (str "(" (get {"mod" "jank_mod" "quot" "jank_quot" "rem" "jank_rem"} opn)
+                 " (" (expr->lean (first args) env) " : Int) ("
+                 (expr->lean (second args) env) " : Int))")
+          (and (= opn "mod") (= 2 (count args))
+               (not= "Nat" (infer-type (first args) env)))
+            (str "(jank_fmod " (expr->lean (first args) env) " "
+                 (expr->lean (second args) env) ")")
           (= opn "+") (fold-op "0" "+" args env)
           (= opn "+'") (fold-op "0" "+" args env)
           (= opn "*") (fold-op "1" "*" args env)
@@ -1201,8 +1241,9 @@
               (= opn "contains?")) "Prop"
           (= opn "map-get") "Int32"
           (or (= opn "+") (= opn "+'") (= opn "-") (= opn "-'") (= opn "*")
-              (= opn "*'") (= opn "/") (= opn "mod") (= opn "quot")
-              (= opn "inc") (= opn "dec") (= opn "min") (= opn "max")) "Int32"
+              (= opn "*'") (= opn "/") (= opn "mod") (= opn "quot") (= opn "rem")
+              (= opn "inc") (= opn "dec") (= opn "min") (= opn "max"))
+            (if (some (fn [a] (= "Int" (infer-type a env))) args) "Int" "Int32")
           :else (let [key (resolved-key op (:ns env))]
                   (get (:types env) key "Int32"))))
     :else "Int32"))
@@ -2732,6 +2773,26 @@
         (get (:names env) key)
         (lean-ident (name sym))))))
 
+(declare ir-type)
+
+(defn ir-jankint?
+  "True when an operand is an Int: jank integer arithmetic on it follows
+  jank's exact rules (T6). Width schemas other than :i32 model as Int."
+  [args env]
+  (boolean (some (fn [a] (= "Int" (ir-type a env))) args)))
+
+(def ir-int-ops
+  #{"add" "+" "+'" "sub" "-" "-'" "mul" "*" "*'" "quot" "rem" "mod" "inc" "dec"
+    "min" "max" "abs" "bit_and" "bit_or" "bit_xor" "bit_not" "bit_shift_left"
+    "bit_shift_right" "bit_unsigned_shift_right"})
+
+(defn ir-fold-fn
+  "Left fold of a binary jank integer function: (f (f a b) c)."
+  [f args env]
+  (reduce (fn [acc x] (str "(" f " " acc " " (ir-expr->lean x env) ")"))
+          (ir-expr->lean (first args) env)
+          (rest args)))
+
 (defn ir-fold [ident op args env]
   (cond
     (empty? args) ident
@@ -2848,6 +2909,9 @@
                       (list-element-type ty)))
               (or (= opn "first") (= opn "last"))
                 (list-element-type (ir-type (first args) env))
+              ;; T6: jank integer arithmetic on Int stays Int.
+              (contains? ir-int-ops opn)
+                (when (ir-jankint? args env) "Int")
               :else nil)))
     :else nil))
 
@@ -2983,6 +3047,23 @@
         dot (str/last-index-of op ".")
         op (if dot (subs op (inc dot)) op)]
   (cond
+    ;; T6: JankInt operands use jank's exact integer rules.
+    (and (ir-jankint? args env)
+         (contains? #{"add" "+" "+'" "sub" "-" "-'" "mul" "*" "*'"} op))
+      (let [f (cond (contains? #{"add" "+" "+'"} op) "jank_add"
+                    (contains? #{"sub" "-" "-'"} op) "jank_sub"
+                    :else "jank_mul")]
+        (if (and (= f "jank_sub") (= 1 (count args)))
+          (str "(jank_neg " (ir-expr->lean (first args) env) ")")
+          (ir-fold-fn f args env)))
+    (and (ir-jankint? args env)
+         (contains? #{"quot" "rem" "mod" "bit_and" "bit_or" "bit_xor" "bit_not"
+                      "bit_shift_left" "bit_shift_right" "bit_unsigned_shift_right"} op))
+      (let [f (get {"quot" "jank_quot" "rem" "jank_rem" "mod" "jank_mod"
+                    "bit_and" "jank_band" "bit_or" "jank_bor" "bit_xor" "jank_bxor"
+                    "bit_not" "jank_bnot" "bit_shift_left" "jank_shl"
+                    "bit_shift_right" "jank_shr" "bit_unsigned_shift_right" "jank_ushr"} op)]
+        (str "(" f " " (join-str " " (map (fn [a] (str "(" (ir-expr->lean a env) " : Int)")) args)) ")"))
     (= op "add") (ir-fold "0" "+" args env)
     (= op "+") (ir-fold "0" "+" args env)
     (= op "+'") (ir-fold "0" "+" args env)
@@ -3001,7 +3082,11 @@
     (= op "div") (ir-fold "1" "/" args env)
     (= op "/") (ir-fold "1" "/" args env)
     (= op "rem") (ir-fold "0" "%" args env)
-    (= op "mod") (ir-fold "0" "%" args env)
+    (= op "mod") (if (and (= 2 (count args))
+                          (not= "Nat" (ir-type (first args) env)))
+                   (str "(jank_fmod " (ir-expr->lean (first args) env) " "
+                        (ir-expr->lean (second args) env) ")")
+                   (ir-fold "0" "%" args env))
     (= op "quot") (do (when (int32-type? (ir-type (first args) env)) (note-int! int-quot-note))
                       (ir-comparison "/" args env))
     (= op "lte") (ir-comparison "≤" args env)
@@ -3022,9 +3107,13 @@
     (= op "pos?") (str "(0 < " (ir-expr->lean (first args) env) ")")
     (= op "is_neg") (str "(" (ir-expr->lean (first args) env) " < 0)")
     (= op "neg?") (str "(" (ir-expr->lean (first args) env) " < 0)")
-    (= op "inc") (do (when (int32-type? (ir-type (first args) env)) (note-int! int-inc-note))
+    (= op "inc") (do (if (= "Int" (ir-type (first args) env))
+                       (note-int! int-inc64-note)
+                       (when (int32-type? (ir-type (first args) env)) (note-int! int-inc-note)))
                      (str "(" (ir-expr->lean (first args) env) " + 1)"))
-    (= op "dec") (do (when (int32-type? (ir-type (first args) env)) (note-int! int-dec-note))
+    (= op "dec") (do (if (= "Int" (ir-type (first args) env))
+                       (note-int! int-inc64-note)
+                       (when (int32-type? (ir-type (first args) env)) (note-int! int-dec-note)))
                      (str "(" (ir-expr->lean (first args) env) " - 1)"))
     (= op "count") (str "(" (ir-expr->lean (first args) env) ").length")
     (= op "sequence_length") (str "(" (ir-expr->lean (first args) env) ").length")
@@ -3147,9 +3236,9 @@
     (= op "bit_not") (str "(~~~ " (ir-expr->lean (first args) env) ")")
     (= op "bit_and_not") (str "(" (ir-expr->lean (first args) env) " &&& ~~~ "
                               (ir-expr->lean (second args) env) ")")
-    (= op "bit_shift_left") (ir-comparison "<<<" args env)
-    (= op "bit_shift_right") (ir-comparison ">>>" args env)
-    (= op "bit_unsigned_shift_right") (ir-comparison ">>>" args env)
+    (= op "bit_shift_left") (do (note-int! int-shift-note) (ir-comparison "<<<" args env))
+    (= op "bit_shift_right") (do (note-int! int-shift-note) (ir-comparison ">>>" args env))
+    (= op "bit_unsigned_shift_right") (do (note-int! int-shift-note) (ir-comparison ">>>" args env))
     (or (= op "int") (= op "long") (= op "double") (= op "float")
         (= op "char") (= op "bool") (= op "unsigned"))
       (ir-expr->lean (first args) env)
@@ -5453,6 +5542,9 @@
           [(str "intros\nfirst\n  | rfl\n  | decide\n  | omega\n"
                 "  | (simp_all" unfold "; done)\n"
                 "  | (simp_all" unfold "; omega)\n"
+                (if (empty? (:auto-unfold env)) ""
+                  (str "  | (simp only" unfold "; split <;> omega)\n"
+                       "  | (simp only" unfold "; repeat' split; all_goals omega)\n"))
                 "  | grind" unfold)
            env])
       (= opn "decide") ["decide" env]
@@ -6008,6 +6100,28 @@
        "    (_h : n < JankBigLit.bound α := by decide) : α := JankBigLit.ofNat n\n"
        "def jank_big_neg_lit {α : Type} [JankBigLit α] [Neg α] (m : Nat)\n"
        "    (_h : m < JankBigLit.negBound α := by decide) : α := -(JankBigLit.ofNat m)\n\n"
+       ;; T6: jank's integers, exactly as measured at runtime (MASTER_PLAN §0).
+       "def jank_wrap32 (v : Int) : Int := (v + 2147483648) % 4294967296 - 2147483648\n"
+       "def jank_wrap64 (v : Int) : Int := (v + 9223372036854775808) % 18446744073709551616 - 9223372036854775808\n"
+       ;; Prop conditions (not Bool), so split and omega work on them.
+       "def jank_add (a b : Int) : Int := if -2147483648 ≤ a ∧ a ≤ 2147483647 ∧ -2147483648 ≤ b ∧ b ≤ 2147483647 then jank_wrap32 (a + b) else jank_wrap64 (a + b)\n"
+       "def jank_sub (a b : Int) : Int := if -2147483648 ≤ a ∧ a ≤ 2147483647 ∧ -2147483648 ≤ b ∧ b ≤ 2147483647 then jank_wrap32 (a - b) else jank_wrap64 (a - b)\n"
+       "def jank_mul (a b : Int) : Int := if -2147483648 ≤ a ∧ a ≤ 2147483647 ∧ -2147483648 ≤ b ∧ b ≤ 2147483647 then jank_wrap32 (a * b) else jank_wrap64 (a * b)\n"
+       "def jank_neg (a : Int) : Int := if -2147483648 ≤ a ∧ a ≤ 2147483647 then jank_wrap32 (-a) else -a\n"
+       "def jank_quot (a b : Int) : Int := Int.tdiv a b\n"
+       "def jank_rem (a b : Int) : Int := Int.tmod a b\n"
+       "def jank_mod (a b : Int) : Int := Int.fmod a b\n"
+       "def jank_band (a b : Int) : Int := (Int64.ofInt a &&& Int64.ofInt b).toInt\n"
+       "def jank_bor (a b : Int) : Int := (Int64.ofInt a ||| Int64.ofInt b).toInt\n"
+       "def jank_bxor (a b : Int) : Int := (Int64.ofInt a ^^^ Int64.ofInt b).toInt\n"
+       "def jank_bnot (a : Int) : Int := (~~~ Int64.ofInt a).toInt\n"
+       "def jank_shl (a n : Int) : Int := (Int64.ofInt a <<< Int64.ofInt n).toInt\n"
+       "def jank_shr (a n : Int) : Int := (Int64.ofInt a >>> Int64.ofInt n).toInt\n"
+       "def jank_ushr (a n : Int) : Int := (UInt64.ofInt a >>> UInt64.ofInt n).toNat\n"
+       ;; jank's mod floors; Lean's Int32 % truncates. On Nat it is just %.
+       "def jank_fmod {α : Type} [Mod α] [Add α] [LT α] [OfNat α 0] [DecidableEq α] [DecidableRel (α := α) (· < ·)] (a b : α) : α :=\n"
+       "  let r := a % b; if r ≠ 0 ∧ (decide (r < 0) ≠ decide (b < 0)) then r + b else r\n"
+       "@[simp] theorem jank_fmod_nat (a b : Nat) : jank_fmod a b = a % b := by simp [jank_fmod]\n\n"
        "def jank_reduce (f : Int32 → Int32 → Int32) : List Int32 → Int32\n"
        "  | [] => 0\n"
        "  | x :: xs => List.foldl f x xs\n"))
@@ -6035,16 +6149,15 @@
   ["Int8" "Int16" "Int64" "UInt8" "UInt16" "UInt32" "UInt64"])
 
 (defn width-notes
-  "T6: a machine-width schema other than :i32 models wrapping at that width,
-  which live jank arithmetic does not do (it wraps at 32 bits when both
-  operands fit in Int32, else at 64 bits; a schema is not enforced). Results
-  about overflow under such a schema hold for C++-compiled code with that
-  type, not for the dynamic jank function."
+  "T6: width schemas model jank's own integers (Int plus jank_add & co), but
+  a raw Lean width type written in a statement or model (UInt32, Int64, ...)
+  wraps at that width, which live jank arithmetic does not do. Results using
+  one say so."
   [text]
   (let [toks (set (str/split text #"[^A-Za-z0-9_]+"))
         used (filter (fn [t] (contains? toks t)) width-types)]
     (if (seq used)
-      [(str "width: " (str/join "/" used) " arithmetic wraps at that width in the model; "
+      [(str "width: " (str/join "/" used) " arithmetic wraps at that width in Lean; "
             "live jank arithmetic wraps at 32 bits when both operands fit in Int32 and at "
             "64 bits otherwise, so overflow results describe C++-compiled code, not the dynamic jank function")]
       [])))
@@ -6261,8 +6374,15 @@
                                       body (nth t 2 nil)]
                                   (recur body (into acc bs)))
                                 acc))
-              auto-unfold (vec (sort (filter (fn [n] (str/includes? defs (str "def " n " ")))
-                                             (distinct (vals names)))))
+              auto-unfold (vec (concat
+                                 (sort (filter (fn [n] (str/includes? defs (str "def " n " ")))
+                                               (distinct (vals names))))
+                                 ;; T6: see through jank's integer rules.
+                                 (filter (fn [n] (str/includes? (str defs thm) n))
+                                         ["jank_add" "jank_sub" "jank_mul" "jank_neg"])
+                                 (when (some (fn [n] (str/includes? (str defs thm) n))
+                                             ["jank_add" "jank_sub" "jank_mul" "jank_neg"])
+                                   ["jank_wrap32" "jank_wrap64"])))
               env (assoc env :auto-unfold auto-unfold)
               proof-env (if (seq outer-binders)
                           (reduce (fn [e [b ty]]
