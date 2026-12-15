@@ -50,8 +50,13 @@
   (mapv (fn [id] (let [s (core/new-state id ids)] {:mem s :disk s :sent []})) ids))
 (l/defschema boot [[ids [:vec :i32]]] [:vec raft.proof.crash/Node])
 
+(defn run-from [nodes actions old?]
+  (reduce (fn [nodes a] (cluster-step nodes a old?)) nodes actions))
+(l/defschema run-from [[nodes [:vec raft.proof.crash/Node]] [actions [:vec Action]] [old? :bool]]
+  [:vec raft.proof.crash/Node])
+
 (defn run-cluster [ids actions old?]
-  (reduce (fn [nodes a] (cluster-step nodes a old?)) (boot ids) actions))
+  (run-from (boot ids) actions old?))
 (l/defschema run-cluster [[ids [:vec :i32]] [actions [:vec Action]] [old? :bool]]
   [:vec raft.proof.crash/Node])
 
@@ -59,15 +64,22 @@
   (= (:role (:mem n)) :leader))
 (l/defschema leader? [[n raft.proof.crash/Node]] :bool)
 
-;; Raft's Election Safety: two leaders of the same term are the same node.
-(defn leaders-agree? [nodes]
+;; A leader in xs and a leader in ys of the same term are the same node.
+(defn leaders-agree-across? [xs ys]
   (reduce (fn [ok a]
             (and ok (reduce (fn [ok2 b]
                               (and ok2 (or (not (leader? a)) (not (leader? b))
                                            (not= (:current-term (:mem a)) (:current-term (:mem b)))
                                            (= (:id (:mem a)) (:id (:mem b))))))
-                            true nodes)))
-          true nodes))
+                            true ys)))
+          true xs))
+(l/defschema leaders-agree-across? [[xs [:vec raft.proof.crash/Node]]
+                                    [ys [:vec raft.proof.crash/Node]]]
+  :bool)
+
+;; Raft's Election Safety: two leaders of the same term are the same node.
+(defn leaders-agree? [nodes]
+  (leaders-agree-across? nodes nodes))
 (l/defschema leaders-agree? [[nodes [:vec raft.proof.crash/Node]]] :bool)
 
 ;; Node ids are distinct and real (-1 is "voted for nobody").
@@ -83,6 +95,26 @@
               (list 'jank2lean/eq
                     (list 'raft.proof.servers/leaders-agree?
                           (list 'raft.proof.servers/run-cluster 'ids 'actions old?))
+                    true))))
+
+;; The cluster after `actions`, and after `more` actions from there: their
+;; leaders of one term are one node.
+(defn leaders-agree-later? [ids actions more old?]
+  (let [now (run-cluster ids actions old?)]
+    (leaders-agree-across? now (run-from now more old?))))
+(l/defschema leaders-agree-later? [[ids [:vec :i32]] [actions [:vec Action]]
+                                   [more [:vec Action]] [old? :bool]]
+  :bool)
+
+;; Election Safety across time: a leader of a term at any point of a run and
+;; a leader of that term at any later point are the same node.
+(defmacro election-safety-history [old?]
+  (list 'jank2lean/forall '[ids [:vec :i32] actions [:vec raft.proof.servers/Action]
+                            more [:vec raft.proof.servers/Action]]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (raft.proof.servers/ids-ok? ids) true)
+              (list 'jank2lean/eq
+                    (list 'raft.proof.servers/leaders-agree-later? 'ids 'actions 'more old?)
                     true))))
 
 ;; Search. Picks index the network: node 1's sends, then node 2's, then 3's.
@@ -111,19 +143,25 @@
 (println "raft-servers-search-fixed:"
   (:status (l/search! (election-safety false) {'ids [[1 2 3]] 'actions search-runs})))
 
-;; The proof for the real servers: every cluster of distinct, real ids, every
+;; The proofs for the real servers: every cluster of distinct, real ids, every
 ;; sequence of deliveries and timeouts, every crash point. The node lemmas
 ;; are crash_safety.lean's; the cluster invariant is servers_safety.lean's.
-;; Both talk about the crash model's vote predicates, which the statement
-;; does not reach, so the context names them in :uses.
-(def servers-safety-lean
-  (str (slurp "src/raft/proof/crash_safety.lean") "\n"
-       (slurp "src/raft/proof/servers_safety.lean")))
+;; They talk about the crash model's vote predicates and about both
+;; statements' functions, which one statement alone does not reach, so the
+;; context names them in :uses.
+(def servers-safety
+  {:lean (str (slurp "src/raft/proof/crash_safety.lean") "\n"
+              (slurp "src/raft/proof/servers_safety.lean"))
+   :uses '[c/run-node c/one-vote-per-term? leaders-agree? leaders-agree-later?]})
 
 (println "raft-servers-election-safety:"
-  (:status (l/prove-with-imports! []
-             {:lean servers-safety-lean :uses '[c/run-node c/one-vote-per-term?]}
-             (election-safety false)
+  (:status (l/prove-with-imports! [] servers-safety (election-safety false)
              "by
   intro ids actions hok
   exact cluster_election_safety _ ids actions hok")))
+
+(println "raft-servers-election-safety-history:"
+  (:status (l/prove-with-imports! [] servers-safety (election-safety-history false)
+             "by
+  intro ids actions more hok
+  exact cluster_election_safety_history _ ids actions more hok")))

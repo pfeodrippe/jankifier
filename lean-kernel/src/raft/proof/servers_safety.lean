@@ -16,12 +16,21 @@ The argument:
   disk is the old one or the handler's final state (disk_of_persists);
 - a cluster step maps the step over the nodes (map_step_inv), and the
   network only grows, so ClusterInv holds after any actions;
-- two leaders of a term each hold a majority of the ids, so some node is in
-  both (quorum_meet). It voted for both in that term: through two granted
-  messages, which agree by its NodeInv, or as one of the leaders itself,
-  whose disk records its own candidacy (leaders_unique).
+- a node only moves forward (NodeLater): its disk extends (Extends is a
+  preorder), what it sent grows, and each vote it sends later is for a term
+  no older than its disk's, and in its disk's term only for the candidate
+  its disk voted for (VoteLater, events_later). A later cluster is node by
+  node later (Later);
+- a leader of a term in a cluster and one of that term in the same or any
+  later cluster each hold a majority of the ids, so some node is in both
+  (quorum_meet). It voted for both in that term: through two granted
+  messages, which its later self both sent and which agree by its NodeInv;
+  as the earlier leader itself, whose later votes in that term go to it
+  (VoteLater); or as the later leader, whose disk backs the vote it sent
+  before (leaders_across). The same cluster twice is the classic statement
+  (cluster_election_safety); a cluster and a later one is the statement
+  across time (cluster_election_safety_history).
 -/
-
 /-! ### Lists, distinct votes and quorums -/
 
 theorem node_inj {f : Node → Int32} :
@@ -610,24 +619,205 @@ theorem sender_of {ids : List Int32} {nodes : List Node} {m : Message} (hm : m �
   obtain ⟨c, hc, hmc⟩ := (mem_network nodes m).mp hm
   exact ⟨c, hc, hmc, by rw [(hok c hc).1.1, (hok c hc).2.2.1 m hmc]⟩
 
-/-- Election Safety from the invariant: leaders of one term are one node. -/
-theorem leaders_unique (ids : List Int32) (nodes : List Node) (hnd : ids.Nodup)
-    (hinv : ClusterInv ids nodes) (a b : Node) (ha : a ∈ nodes) (hb : b ∈ nodes)
+/-! ### Across time: a node only moves forward -/
+
+theorem extends_refl (d : RaftState) : Extends d d :=
+  ⟨rfl, rfl, Or.inr ⟨rfl, Or.inr rfl⟩⟩
+
+theorem extends_trans {d s u : RaftState} (h1 : Extends d s) (h2 : Extends s u) : Extends d u := by
+  obtain ⟨i1, p1, t1⟩ := h1
+  obtain ⟨i2, p2, t2⟩ := h2
+  refine ⟨i2.trans i1, p2.trans p1, ?_⟩
+  rcases t1 with t1 | ⟨t1, v1⟩ <;> rcases t2 with t2 | ⟨t2, v2⟩
+  · exact Or.inl (by omega)
+  · exact Or.inl (by omega)
+  · exact Or.inl (by omega)
+  · refine Or.inr ⟨t1.trans t2, ?_⟩
+    rcases v1 with v1 | v1
+    · exact Or.inl v1
+    · rcases v2 with v2 | v2
+      · exact Or.inl (v1.symm.trans v2)
+      · exact Or.inr (v2.trans v1)
+
+/-- A vote m cast at a disk that extends d: not for an older term than d's,
+and in d's term only for d's candidate (if d had voted). -/
+def VoteLater (d : RaftState) (m : Message) : Prop :=
+  (vote_of m).some = true → d.current_term ≤ (vote_of m).term ∧
+    ((vote_of m).term = d.current_term → d.voted_for = -1 ∨ (vote_of m).candidate = d.voted_for)
+
+theorem votelater_of_voteat {d d' : RaftState} {m : Message} (he : Extends d d')
+    (h : VoteAt d' m) : VoteLater d m := by
+  intro hs
+  obtain ⟨ht, hv, _⟩ := h hs
+  obtain ⟨_, _, hlt | ⟨heq, hvf⟩⟩ := he
+  · exact ⟨by omega, fun h' => by omega⟩
+  · refine ⟨by omega, fun _ => ?_⟩
+    rcases hvf with hvf | hvf
+    · exact Or.inl hvf
+    · exact Or.inr (hv.symm.trans hvf)
+
+theorem votelater_trans {d d' : RaftState} {m : Message} (he : Extends d d')
+    (h : VoteLater d' m) : VoteLater d m := by
+  intro hs
+  obtain ⟨hle, hv⟩ := h hs
+  obtain ⟨_, _, hlt | ⟨heq, hvf⟩⟩ := he
+  · exact ⟨by omega, fun h' => by omega⟩
+  · refine ⟨by omega, fun h' => ?_⟩
+    rcases hvf with hvf | hvf
+    · exact Or.inl hvf
+    · rcases hv (by omega) with h1 | h1
+      · by_cases hd : d.voted_for = -1
+        · exact Or.inl hd
+        · exact absurd (hvf ▸ h1) hd
+      · exact Or.inr (h1.trans hvf)
+
+/-- Events that are ok: the disk only extends, and every new message's vote
+is later than the disk's. -/
+theorem events_later : ∀ (evs : List WorldEvent) (d : RaftState) (ms : List Message), EvOk d evs →
+    Extends d (List.foldl disk_step d evs) ∧
+    ∀ m ∈ List.foldl sent_step ms evs, m ∈ ms ∨ VoteLater d m
+  | [], d, _, _ => ⟨extends_refl d, fun _ hm => Or.inl hm⟩
+  | e :: es, d, ms, ⟨hp, hs, hrest⟩ => by
+    simp only [List.foldl]
+    obtain ⟨ih1, ih2⟩ := events_later es (disk_step d e) (sent_step ms e) hrest
+    have hstep : Extends d (disk_step d e) ∧
+        ∀ m ∈ sent_step ms e, m ∈ ms ∨ VoteLater d m := by
+      unfold disk_step sent_step
+      by_cases hk : e.kind = JankKw.mk "persist"
+      · have hns : ¬ e.kind = JankKw.mk "send" := by rw [hk]; simp
+        rw [if_pos hk, if_neg hns]
+        exact ⟨hp hk, fun _ hm => Or.inl hm⟩
+      · by_cases hk2 : e.kind = JankKw.mk "send"
+        · rw [if_neg hk, if_pos hk2]
+          refine ⟨extends_refl d, fun m hm => ?_⟩
+          rcases List.mem_append.mp hm with hm | hm
+          · exact Or.inl hm
+          · exact Or.inr (votelater_of_voteat (extends_refl d) (hs hk2 m hm).1)
+        · rw [if_neg hk, if_neg hk2]; exact ⟨extends_refl d, fun _ hm => Or.inl hm⟩
+    refine ⟨extends_trans hstep.1 ih1, fun m hm => ?_⟩
+    rcases ih2 m hm with h1 | h1
+    · exact hstep.2 m h1
+    · exact Or.inr (votelater_trans hstep.1 h1)
+
+/-- y is x later: the same node, its disk extended, what it sent grown, and
+every vote it sent since is later than x's disk. -/
+def NodeLater (x y : Node) : Prop :=
+  y.mem.id = x.mem.id ∧ Extends x.disk y.disk ∧ (∀ m ∈ x.sent, m ∈ y.sent) ∧
+    ∀ m ∈ y.sent, m ∈ x.sent ∨ VoteLater x.disk m
+
+theorem node_later_refl (x : Node) : NodeLater x x :=
+  ⟨rfl, extends_refl _, fun _ h => h, fun _ h => Or.inl h⟩
+
+theorem node_later_trans {x y z : Node} (h1 : NodeLater x y) (h2 : NodeLater y z) :
+    NodeLater x z := by
+  refine ⟨h2.1.trans h1.1, extends_trans h1.2.1 h2.2.1, fun m hm => h2.2.2.1 m (h1.2.2.1 m hm), ?_⟩
+  intro m hm
+  rcases h2.2.2.2 m hm with h | h
+  · exact h1.2.2.2 m h
+  · exact Or.inr (votelater_trans h1.2.1 h)
+
+theorem node_step_later (S : JankState) (n : Node) (step : Step) (hn : NodeInv n) :
+    NodeLater n (node_step__state S n step false).1 := by
+  obtain ⟨hmem, hid, _⟩ := hn
+  have hact := act_ok S n.mem step (hmem ▸ hid)
+  rw [hmem] at hact
+  unfold node_step__state
+  rw [hmem]
+  generalize act__state S n.disk step false = r at hact ⊢
+  obtain ⟨h, S'⟩ := r
+  obtain ⟨hok, hlast, _⟩ := hact
+  dsimp only at hok hlast ⊢
+  by_cases hc : step.crash = true
+  · simp only [hc, ↓reduceIte]
+    have hok' := evok_take _ _ step.cut hok
+    obtain ⟨he, hs⟩ := events_later _ n.disk n.sent hok'
+    exact ⟨by rw [he.1, hmem], he, sent_grows _ _, hs⟩
+  · simp only [hc, Bool.false_eq_true, ↓reduceIte]
+    obtain ⟨he, hs⟩ := events_later _ n.disk n.sent hok
+    exact ⟨by rw [← hlast, he.1, hmem], he, sent_grows _ _, hs⟩
+
+/-- ys is xs later: node by node. -/
+def Later (xs ys : List Node) : Prop := Steps NodeLater xs ys
+
+theorem later_refl : ∀ (xs : List Node), Later xs xs
+  | [] => .nil
+  | x :: xs => .cons (node_later_refl x) (later_refl xs)
+
+theorem later_trans : ∀ {xs ys zs : List Node}, Later xs ys → Later ys zs → Later xs zs
+  | _, _, _, .nil, .nil => .nil
+  | _, _, _, .cons h1 h2, .cons h3 h4 => .cons (node_later_trans h1 h3) (later_trans h2 h4)
+
+theorem steps_weaken {R R' : Node → Node → Prop} :
+    ∀ {xs ys : List Node}, Steps R xs ys → (∀ x ∈ xs, ∀ y, R x y → R' x y) → Steps R' xs ys
+  | _, _, .nil, _ => .nil
+  | _, _, .cons h1 h2, hf =>
+    .cons (hf _ (List.mem_cons_self ..) _ h1)
+      (steps_weaken h2 (fun x hx y hr => hf x (List.mem_cons_of_mem _ hx) y hr))
+
+theorem map_step_later (S : JankState) (ids : List Int32) (nodes : List Node) (target : Int32)
+    (step : Step) (g : List Node × JankState → Node → List Node × JankState)
+    (hg : ∀ acc x, (g acc x).1 = acc.1 ++ [(step_node__state acc.2 x target step false).1])
+    (h : ClusterInv ids nodes) : Later nodes (List.foldl g ([], S) nodes).1 := by
+  have hsteps : Steps (TargetStep target step) nodes (List.foldl g ([], S) nodes).1 := by
+    have := fold_steps (TargetStep target step) g (fun acc x => ⟨_, hg acc x, by
+      unfold step_node__state
+      split
+      · rename_i ht; exact Or.inr ⟨ht, acc.2, rfl⟩
+      · exact Or.inl rfl⟩) nodes [] ([], S) .nil
+    simpa using this
+  apply steps_weaken hsteps
+  intro x hx y hr
+  rcases hr with hy | ⟨_, S', hy⟩ <;> rw [hy]
+  · exact node_later_refl x
+  · exact node_step_later S' x step (h.2 x hx).1
+
+theorem cluster_step_later (S : JankState) (ids : List Int32) (nodes : List Node) (a : Action)
+    (h : ClusterInv ids nodes) : Later nodes (cluster_step__state S nodes a false).1 := by
+  unfold cluster_step__state
+  split
+  · exact map_step_later S ids nodes a.node _ _ (fun _ _ => rfl) h
+  · dsimp only
+    split
+    · exact map_step_later S ids nodes _ _ _ (fun _ _ => rfl) h
+    · exact later_refl nodes
+
+/-- A cluster after any actions from a reachable one: reachable, and later. -/
+theorem fold_later (ids : List Int32) (f : List Node × JankState → Action → List Node × JankState)
+    (hf : ∀ acc a, ClusterInv ids acc.1 → ClusterInv ids (f acc a).1 ∧ Later acc.1 (f acc a).1) :
+    ∀ (xs : List Action) (acc : List Node × JankState), ClusterInv ids acc.1 →
+      ClusterInv ids (List.foldl f acc xs).1 ∧ Later acc.1 (List.foldl f acc xs).1
+  | [], acc, h => ⟨h, later_refl _⟩
+  | x :: xs, acc, h => by
+    obtain ⟨h1, l1⟩ := hf acc x h
+    obtain ⟨h2, l2⟩ := fold_later ids f hf xs (f acc x) h1
+    exact ⟨h2, later_trans l1 l2⟩
+
+
+/-- Election Safety across time: a leader of a term in a reachable cluster
+and a leader of that term in any later cluster are one node. -/
+theorem leaders_across (ids : List Int32) (X Y : List Node) (hnd : ids.Nodup)
+    (hX : ClusterInv ids X) (hY : ClusterInv ids Y) (hXY : Later X Y) (a b : Node)
+    (ha : a ∈ X) (hb : b ∈ Y)
     (hla : a.mem.role = JankKw.mk "leader") (hlb : b.mem.role = JankKw.mk "leader")
     (ht : a.mem.current_term = b.mem.current_term) : a.mem.id = b.mem.id := by
-  obtain ⟨hids, hok⟩ := hinv
-  have hinj : ∀ x ∈ nodes, ∀ y ∈ nodes, x.mem.id = y.mem.id → x = y := by
+  have hinjY : ∀ x ∈ Y, ∀ y ∈ Y, x.mem.id = y.mem.id → x = y := by
     intro x hx y hy hxy
-    exact node_inj (f := fun n => n.mem.id) (by rw [hids]; exact hnd) hx hy hxy
-  have hmemids : ∀ x ∈ nodes, x.mem.id ∈ ids := fun x hx => hids ▸ List.mem_map_of_mem hx
-  have hvotes : ∀ x ∈ nodes, Campaigning x.disk → ∀ v ∈ x.disk.votes, v ∈ ids := by
-    intro x hx hc v hv
-    rcases (hok x hx).2.2.2.2.2 hc v hv with h1 | ⟨m, hm, hgr⟩
-    · rw [h1, ← (hok x hx).1.1]; exact hmemids x hx
-    · obtain ⟨c, hc', _, hcid⟩ := sender_of hm hok
-      rw [← hgr.2.2.2.2, ← hcid]; exact hmemids c hc'
-  obtain ⟨⟨hma, _, hinva⟩, hpa, _, hga⟩ := hok a ha
-  obtain ⟨⟨hmb, _, hinvb⟩, hpb, _, hgb⟩ := hok b hb
+    exact node_inj (f := fun n => n.mem.id) (by rw [hY.1]; exact hnd) hx hy hxy
+  have hmemids : ∀ Z, ClusterInv ids Z → ∀ x ∈ Z, x.mem.id ∈ ids :=
+    fun Z hZ x hx => hZ.1 ▸ List.mem_map_of_mem hx
+  have hvotes : ∀ Z, ClusterInv ids Z → ∀ x ∈ Z, Campaigning x.disk →
+      ∀ v ∈ x.disk.votes, v ∈ ids := by
+    intro Z hZ x hx hc v hv
+    rcases (hZ.2 x hx).2.2.2.2.2 hc v hv with h1 | ⟨m, hm, hgr⟩
+    · rw [h1, ← (hZ.2 x hx).1.1]; exact hmemids Z hZ x hx
+    · obtain ⟨c, hc', _, hcid⟩ := sender_of hm hZ.2
+      rw [← hgr.2.2.2.2, ← hcid]; exact hmemids Z hZ c hc'
+  -- the later self of a node of X that sent m
+  have hlater : ∀ c ∈ X, ∃ c' ∈ Y, NodeLater c c' := fun c hc => by
+    obtain ⟨c', hc', hr⟩ := steps_preimage hXY c hc
+    exact ⟨c', hc', hr⟩
+  obtain ⟨⟨hma, hida, hinva⟩, hpa, _, hga⟩ := hX.2 a ha
+  obtain ⟨⟨hmb, _, hinvb⟩, hpb, _, hgb⟩ := hY.2 b hb
   rw [hma] at hla ht ⊢
   rw [hmb] at hlb ht ⊢
   have hca : Campaigning a.disk := Or.inr hla
@@ -639,33 +829,45 @@ theorem leaders_unique (ids : List Int32) (nodes : List Node) (hnd : ids.Nodup)
   unfold majority_q at hqa hqb
   simp only [decide_eq_true_eq] at hqa hqb
   obtain ⟨v, hva, hvb⟩ := quorum_meet ids _ _ hnd (dv_nodup _) (dv_nodup _)
-    (fun x hx => hvotes a ha hca x ((dv_mem _ _).mp hx))
-    (fun x hx => hvotes b hb hcb x ((dv_mem _ _).mp hx)) hqa hqb
+    (fun x hx => hvotes X hX a ha hca x ((dv_mem _ _).mp hx))
+    (fun x hx => hvotes Y hY b hb hcb x ((dv_mem _ _).mp hx)) hqa hqb
   rw [dv_mem] at hva hvb
   rcases hga.2.2 hca v hva with hva' | ⟨m1, hm1, hg1⟩ <;>
     rcases hgb.2.2 hcb v hvb with hvb' | ⟨m2, hm2, hg2⟩
   · rw [← hva', hvb']
-  · -- v is a itself, and a granted b its vote: a voted for itself in this term
-    obtain ⟨c, hc, hmc, hcid⟩ := sender_of hm2 hok
-    have hca' : c = a := hinj c hc a ha (by rw [hcid, hg2.2.2.2.2, hva', hma])
+  · -- a granted b its vote in a's term: before (a's disk backs it) or since
+    -- (later than a's disk, which voted for a)
+    obtain ⟨a', ha', hr⟩ := hlater a ha
+    obtain ⟨c, hc, hmc, hcid⟩ := sender_of hm2 hY.2
+    have hca' : c = a' := hinjY c hc a' ha'
+      (by rw [hcid, hg2.2.2.2.2, hva', hr.1, hma])
     rw [hca'] at hmc
     obtain ⟨hs, htm, hcd⟩ := vote_of_granted hg2
-    have hvf := (hinva.2 m2 hmc hs).2.1 (by rw [htm, ht])
-    rw [hcd] at hvf
-    rw [← hvf, hga.1 hca]
-  · obtain ⟨c, hc, hmc, hcid⟩ := sender_of hm1 hok
-    have hcb' : c = b := hinj c hc b hb (by rw [hcid, hg1.2.2.2.2, hvb', hmb])
-    rw [hcb'] at hmc
+    rcases hr.2.2.2 m2 hmc with hmc | hmc
+    · have hvf := (hinva.2 m2 hmc hs).2.1 (by rw [htm, ht])
+      rw [hcd] at hvf
+      rw [← hvf, hga.1 hca]
+    · rcases (hmc hs).2 (by rw [htm, ht]) with h1 | h1
+      · rw [hga.1 hca] at h1; exact absurd h1 hida
+      · rw [hcd, hga.1 hca] at h1; exact h1.symm
+  · -- b granted a its vote, before; b's disk backs it
+    obtain ⟨c, hc, hmc, hcid⟩ := sender_of hm1 hX.2
+    obtain ⟨c', hc', hr⟩ := hlater c hc
+    have hcb' : c' = b := hinjY c' hc' b hb
+      (by rw [hr.1, hcid, hg1.2.2.2.2, hvb', hmb])
+    have hmb' : m1 ∈ b.sent := hcb' ▸ hr.2.2.1 m1 hmc
     obtain ⟨hs, htm, hcd⟩ := vote_of_granted hg1
-    have hvf := (hinvb.2 m1 hmc hs).2.1 (by rw [htm, ht])
+    have hvf := (hinvb.2 m1 hmb' hs).2.1 (by rw [htm, ht])
     rw [hcd] at hvf
     rw [← hvf, hgb.1 hcb]
-  · -- v granted both: its sent votes agree
-    obtain ⟨c1, hc1, hmc1, hcid1⟩ := sender_of hm1 hok
-    obtain ⟨c2, hc2, hmc2, hcid2⟩ := sender_of hm2 hok
-    have hc12 : c1 = c2 := hinj c1 hc1 c2 hc2 (by rw [hcid1, hcid2, hg1.2.2.2.2, hg2.2.2.2.2])
-    rw [hc12] at hmc1
-    have hag := (hok c2 hc2).1.2.2.1 m1 hmc1 m2 hmc2
+  · -- v granted both: its later self sent both, and they agree
+    obtain ⟨c1, hc1, hmc1, hcid1⟩ := sender_of hm1 hX.2
+    obtain ⟨c1', hc1', hr⟩ := hlater c1 hc1
+    obtain ⟨c2, hc2, hmc2, hcid2⟩ := sender_of hm2 hY.2
+    have hc12 : c1' = c2 := hinjY c1' hc1' c2 hc2
+      (by rw [hr.1, hcid1, hcid2, hg1.2.2.2.2, hg2.2.2.2.2])
+    have hmc1' : m1 ∈ c2.sent := hc12 ▸ hr.2.2.1 m1 hmc1
+    have hag := (hY.2 c2 hc2).1.2.2.1 m1 hmc1' m2 hmc2
     rw [votes_agree_iff] at hag
     obtain ⟨hs1, ht1, hd1⟩ := vote_of_granted hg1
     obtain ⟨hs2, ht2, hd2⟩ := vote_of_granted hg2
@@ -673,20 +875,34 @@ theorem leaders_unique (ids : List Int32) (nodes : List Node) (hnd : ids.Nodup)
     rw [hd1, hd2] at this
     exact this
 
-theorem leaders_agree_of (ids : List Int32) (nodes : List Node) (hnd : ids.Nodup)
-    (hinv : ClusterInv ids nodes) : leaders_agree_q nodes = true := by
-  unfold leaders_agree_q
+theorem leaders_agree_across_of (ids : List Int32) (X Y : List Node) (hnd : ids.Nodup)
+    (hX : ClusterInv ids X) (hY : ClusterInv ids Y) (hXY : Later X Y) :
+    leaders_agree_across_q X Y = true := by
+  unfold leaders_agree_across_q
   apply foldl_true
   intro a ha
   dsimp only
   rw [if_pos rfl]
   apply foldl_true
   intro b hb
-  have key := leaders_unique ids nodes hnd hinv a b ha hb
+  have key := leaders_across ids X Y hnd hX hY hXY a b ha hb
   simp only [leader_q] at *
   by_cases h1 : a.mem.role = JankKw.mk "leader" <;> by_cases h2 : b.mem.role = JankKw.mk "leader" <;>
     by_cases h3 : a.mem.current_term = b.mem.current_term <;> simp [h1, h2, h3]
   exact key h1 h2 h3
+
+theorem run_from_later (S : JankState) (ids : List Int32) (nodes : List Node) (more : List Action)
+    (h : ClusterInv ids nodes) :
+    ClusterInv ids (run_from__state S nodes more false).1 ∧
+    Later nodes (run_from__state S nodes more false).1 := by
+  unfold run_from__state
+  exact fold_later ids _ (fun acc a h =>
+    ⟨cluster_step_inv acc.2 ids acc.1 a h, cluster_step_later acc.2 ids acc.1 a h⟩) more _ h
+
+theorem run_cluster_inv (S : JankState) (ids : List Int32) (actions : List Action)
+    (hneg : (-1 : Int32) ∉ ids) : ClusterInv ids (run_cluster__state S ids actions false).1 := by
+  unfold run_cluster__state
+  exact (run_from_later S ids (boot ids) actions (boot_inv ids hneg)).1
 
 /-- Election Safety for the real raft.server: in a cluster of distinct, real
 ids, through any deliveries (loss, duplication, reordering), election
@@ -695,10 +911,22 @@ theorem cluster_election_safety (S : JankState) (ids : List Int32) (actions : Li
     (hok : ids_ok_q ids = true) :
     leaders_agree_q (run_cluster__state S ids actions false).1 = true := by
   obtain ⟨hnd, hneg⟩ := ids_ok_spec ids hok
-  have h : ClusterInv ids (run_cluster__state S ids actions false).1 := by
-    unfold run_cluster__state
-    apply foldl_inv (ClusterInv ids)
-    · intro acc x hacc
-      exact cluster_step_inv acc.2 ids acc.1 x hacc
-    · exact boot_inv ids hneg
-  exact leaders_agree_of ids _ hnd h
+  have h := run_cluster_inv S ids actions hneg
+  unfold leaders_agree_q
+  exact leaders_agree_across_of ids _ _ hnd h h (later_refl _)
+
+/-- Across time: a leader of a term after any actions and a leader of that
+term after any more actions are one node. -/
+theorem cluster_election_safety_history (S : JankState) (ids : List Int32)
+    (actions more : List Action) (hok : ids_ok_q ids = true) :
+    (leaders_agree_later_q__state S ids actions more false).1 = true := by
+  obtain ⟨hnd, hneg⟩ := ids_ok_spec ids hok
+  have hnow := run_cluster_inv S ids actions hneg
+  unfold leaders_agree_later_q__state
+  generalize run_cluster__state S ids actions false = r at hnow ⊢
+  obtain ⟨now, S1⟩ := r
+  have hlater := run_from_later S1 ids now more hnow
+  dsimp only at hnow ⊢
+  generalize run_from__state S1 now more false = r2 at hlater ⊢
+  obtain ⟨y, S2⟩ := r2
+  exact leaders_agree_across_of ids now y hnd hnow hlater.1 hlater.2

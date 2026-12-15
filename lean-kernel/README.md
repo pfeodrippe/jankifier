@@ -740,7 +740,9 @@ jank proof forms above.
   nodes. The network is every message ever sent, delivered to its addressee in
   any order, any number of times or never. Raft's Election Safety is proved for
   the real server code: for distinct, real ids and any deliveries, election
-  timeouts and crashes, two leaders of one term are one node. `l/search!`
+  timeouts and crashes, two leaders of one term are one node, at the same
+  point of a run and across time (a leader after any actions and one after
+  any more actions). `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term
   itself).

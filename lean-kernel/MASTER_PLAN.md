@@ -741,9 +741,11 @@ reordering), crashes anywhere. T-state holds for the real code
 (`raft-servers-election-safety`, `servers_safety.lean`): two leaders of one term
 are one node. The search finds two leaders in one term with the send-first
 mutant. This replaces the plan's raft.cluster `exec` route for T-state: the proof
-is about raft.server, which applications run, not the simulation. Still open:
-T-history (a leader of term t at any point and one at any later point are the
-same node; it needs the vote history, which the sent messages already are), log
+is about raft.server, which applications run, not the simulation. T-history
+holds too (`raft-servers-election-safety-history`): a leader of a term after any
+actions and one of that term after any more actions are one node. Each node only
+moves forward: its disk extends, and every vote it sends later is no older than
+its disk's term and, in that term, for its disk's candidate. Still open: log
 matching and leader completeness over AppendEntries, and the client path.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
