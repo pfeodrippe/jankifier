@@ -747,7 +747,10 @@ jank proof forms above.
   fixed by its term and index: two entries with the same term and index, in
   any node's log or any message, are the same entry
   (`raft-servers-unique-entries`, `entries_safety.lean`; runs shorter than
-  i32max actions, since indices are `:i32`). `l/search!`
+  i32max actions, since indices are `:i32`). Raft's Log Matching holds too:
+  two nodes' logs that hold an entry with the same index and term hold the
+  same entries up to it (`raft-servers-log-matching`, `logmatch_safety.lean`).
+  `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term
   itself).

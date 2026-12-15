@@ -13,9 +13,10 @@ The argument:
   and sends only messages from the node whose votes the disk already records
   (VoteAt), AppendEntries only as a leader, entries only from the disk's
   log, a granted vote only in answer to the RequestVote the step delivered,
-  and AppendEntries, their answers and RequestVotes never to the node
-  itself (SendOk), so every prefix of its events does too (EvOk, evok_take). An AppendEntries counts as its sender's
-  vote for itself: only a leader sends one, and a leader voted for itself;
+  AppendEntries, their answers and RequestVotes never to the node itself,
+  and entries only in the disk's own AppendEntries for the receiver
+  (append_msg) (SendOk), so every prefix of its events does too (EvOk,
+  evok_take). An AppendEntries counts as its sender's vote for itself: only a leader sends one, and a leader voted for itself;
 - the node invariant (NodeInv) is that memory is the disk, the id is real,
   the sent votes agree and are backed by the disk (Inv), and a candidate or
   leader voted for itself, in a term past 0 (SelfVoted); events keep it (inv_events), so every
@@ -121,8 +122,8 @@ def Wire (m : Message) : Prop :=
 /-- A message m sent in a step with the disk at d: it carries only votes d
 records, it is from the node, an AppendEntries leaves only a leader, its
 entries are in d's log, a granted vote answers a RequestVote the step
-delivered, and it goes to another node or answers the node the step's
-message came from. -/
+delivered, it goes to another node or answers the node the step's message
+came from, and it carries no entries or is d's AppendEntries. -/
 def SendOk (step : Step) (d : RaftState) (m : Message) : Prop :=
   VoteAt d m ∧ m.from_ = d.id ∧
     (m.type = JankKw.mk "append-entries" → d.role = JankKw.mk "leader") ∧
@@ -132,7 +133,8 @@ def SendOk (step : Step) (d : RaftState) (m : Message) : Prop :=
         m.term = step.msg.term ∧ step.msg.candidate_id = step.msg.from_) ∧
     (Wire m → m.to ≠ m.from_ ∨ (Delivered step ∧ m.to = step.msg.from_ ∧
       (step.msg.type = JankKw.mk "append-entries" ∨
-        step.msg.type = JankKw.mk "append-entries-response")))
+        step.msg.type = JankKw.mk "append-entries-response"))) ∧
+    (m.entries = [] ∨ m = append_msg d m.to)
 
 /-- Every persist extends the disk; every send is ok at the disk. -/
 def EvOk (step : Step) (d : RaftState) : List WorldEvent → Prop
@@ -185,7 +187,8 @@ theorem ae_ok (step : Step) (s : RaftState) (p : Int32) (hl : s.role = JankKw.mk
       (step.msg.type = JankKw.mk "append-entries" ∨
         step.msg.type = JankKw.mk "append-entries-response"))) :
     SendOk step s (append_msg s p) := by
-  refine ⟨fun _ => ?_, by simp [append_msg, append_request], fun _ => hl, ?_, ?_, ?_⟩
+  refine ⟨fun _ => ?_, by simp [append_msg, append_request], fun _ => hl, ?_, ?_, ?_,
+    Or.inr (by rw [show (append_msg s p).to = p by simp [append_msg, append_request]])⟩
   · have hv := (hsv (Or.inr hl)).1
     simp [vote_of, append_msg, append_request, hv, hid]
   · intro e he
@@ -480,7 +483,8 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
       refine ⟨fun _ => ?_, by simp [request_vote_msg, vote_request],
         fun h => by simp [request_vote_msg, vote_request] at h,
         by simp [request_vote_msg, vote_request],
-        fun h => by simp [request_vote_msg, vote_request] at h, fun _ => Or.inl ?_⟩
+        fun h => by simp [request_vote_msg, vote_request] at h, fun _ => Or.inl ?_,
+        Or.inl (by simp [request_vote_msg, vote_request])⟩
       · simp [vote_of, request_vote_msg, vote_request, hsv, hsid, hid]
       · simp only [request_vote_msg, vote_request, hsid]
         rename_i hp _
@@ -531,7 +535,8 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
       subst hm
       refine ⟨rv_reply st step.msg, ?_, fun h => by simp [handle_request_vote, reply_vote] at h,
         by simp [handle_request_vote, reply_vote], fun _ hg => ?_,
-        fun h => by simp [Wire, handle_request_vote, reply_vote] at h⟩
+        fun h => by simp [Wire, handle_request_vote, reply_vote] at h,
+        Or.inl (by simp [handle_request_vote, reply_vote])⟩
       · rw [hx.1]
         simp [handle_request_vote, reply_vote]
       · obtain ⟨hto, hterm, hcand⟩ := rv_reply_grant st step.msg hg
@@ -577,7 +582,7 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
           obtain ⟨hty, hfr, hto, hen⟩ := ae_reply_shape st step.msg
           refine ⟨ae_reply _ st step.msg, by rw [hfr, hx.1], fun h => by rw [hty] at h; simp at h,
             by rw [hen]; simp, fun h => by rw [hty] at h; simp at h,
-            fun _ => Or.inr ⟨⟨hk, hs⟩, hto, Or.inl h3⟩⟩
+            fun _ => Or.inr ⟨⟨hk, hs⟩, hto, Or.inl h3⟩, Or.inl hen⟩
         · by_cases h4 : step.msg.type = JankKw.mk "append-entries-response"
           · have hx := ar_extends st step.msg
             simp [act__state, model_server__state, handle_bang__state, persist_model__state,

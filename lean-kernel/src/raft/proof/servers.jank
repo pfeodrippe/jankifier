@@ -121,6 +121,40 @@
           true es))
 (l/defschema entries-unique? [[es [:vec Entry]]] :bool)
 
+;; The log holds this very entry.
+(defn has-entry? [log x]
+  (reduce (fn [found y]
+            (or found (and (= (:index y) (:index x)) (= (:term y) (:term x))
+                           (same-entry? x y))))
+          false log))
+(l/defschema has-entry? [[log [:vec Entry]] [x Entry]] :bool)
+
+;; Every entry of as up to index i is in bs.
+(defn prefix-in? [as bs i]
+  (reduce (fn [ok x] (and ok (or (> (:index x) i) (has-entry? bs x)))) true as))
+(l/defschema prefix-in? [[as [:vec Entry]] [bs [:vec Entry]] [i :i32]] :bool)
+
+;; Two logs that hold an entry with the same index and term hold the same
+;; entries up to it.
+(defn logs-agree? [as bs]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b]
+                              (and ok2 (or (not= (:index a) (:index b))
+                                           (not= (:term a) (:term b))
+                                           (prefix-in? as bs (:index a)))))
+                            true bs)))
+          true as))
+(l/defschema logs-agree? [[as [:vec Entry]] [bs [:vec Entry]]] :bool)
+
+;; Raft's Log Matching, over every pair of nodes.
+(defn logs-match? [nodes]
+  (reduce (fn [ok x]
+            (and ok (reduce (fn [ok2 y]
+                              (and ok2 (logs-agree? (:log (:mem x)) (:log (:mem y)))))
+                            true nodes)))
+          true nodes))
+(l/defschema logs-match? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+
 ;; Node ids are distinct and real (-1 is "voted for nobody").
 (defn ids-ok? [ids]
   (and (= (count (core/distinct-votes ids)) (count ids))
@@ -182,6 +216,19 @@
                                       (list 'raft.proof.servers/run-cluster 'ids 'actions old?)))
                           true)))))
 
+;; Raft's Log Matching: two logs with an entry of the same index and term
+;; are identical up to it. Runs are shorter than i32max actions, as above.
+(defmacro log-matching [old?]
+  (list 'jank2lean/forall '[ids [:vec :i32] actions [:vec raft.proof.servers/Action]]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (raft.proof.servers/ids-ok? ids) true)
+              (list 'jank2lean/implies
+                    '(jank2lean/eq (< (count actions) 2147483647) true)
+                    (list 'jank2lean/eq
+                          (list 'raft.proof.servers/logs-match?
+                                (list 'raft.proof.servers/run-cluster 'ids 'actions old?))
+                          true)))))
+
 ;; Search. Picks index the network: node 1's sends, then node 2's, then 3's.
 (defn elect [id crash cut]
   {:kind :elect :pick 0 :node id :crash crash :cut cut :command 0})
@@ -230,19 +277,27 @@
 (println "raft-servers-search-entries-fixed:"
   (:status (l/search! (unique-entries false) {'ids [[1 2 3]] 'actions entry-runs})))
 
+(let [r (l/search! (log-matching true) {'ids [[1 2 3]] 'actions entry-runs})]
+  (println "raft-servers-search-matching-send-first:" (:status r) (:index r)))
+
+(println "raft-servers-search-matching-fixed:"
+  (:status (l/search! (log-matching false) {'ids [[1 2 3]] 'actions entry-runs})))
+
 ;; The proofs for the real servers: every cluster of distinct, real ids, every
 ;; sequence of deliveries and timeouts, every crash point. The node lemmas
 ;; are crash_safety.lean's; the cluster invariant is servers_safety.lean's;
-;; the entry invariant is entries_safety.lean's.
+;; the entry invariant is entries_safety.lean's; the link invariant is
+;; logmatch_safety.lean's.
 ;; They talk about the crash model's vote predicates and about both
 ;; statements' functions, which one statement alone does not reach, so the
 ;; context names them in :uses.
 (def servers-safety
   {:lean (str (slurp "src/raft/proof/crash_safety.lean") "\n"
               (slurp "src/raft/proof/servers_safety.lean") "\n"
-              (slurp "src/raft/proof/entries_safety.lean"))
+              (slurp "src/raft/proof/entries_safety.lean") "\n"
+              (slurp "src/raft/proof/logmatch_safety.lean"))
    :uses '[c/run-node c/one-vote-per-term? c/self-voted? leaders-agree? leaders-agree-later?
-           ae-senders-agree? entries-unique? all-entries]})
+           ae-senders-agree? entries-unique? all-entries logs-match?]})
 
 (println "raft-servers-election-safety:"
   (:status (l/prove-with-imports! [] servers-safety (election-safety false)
@@ -261,6 +316,12 @@
              "by
   intro ids actions hok hlen
   exact cluster_unique_entries _ ids actions hok (by simpa using hlen)")))
+
+(println "raft-servers-log-matching:"
+  (:status (l/prove-with-imports! [] servers-safety (log-matching false)
+             "by
+  intro ids actions hok hlen
+  exact cluster_log_matching _ ids actions hok (by simpa using hlen)")))
 
 (println "raft-servers-election-safety-history:"
   (:status (l/prove-with-imports! [] servers-safety (election-safety-history false)

@@ -774,13 +774,23 @@ Next, log safety on the same cluster (clients are in it), in this order:
    `SelfVoted` says a candidate's term is past 0. Indices are `:i32` and a leader
    appends at `(inc last-index)`, so the theorem is for runs shorter than i32max
    actions (each action makes at most one entry).
-3. **Log Matching** over every log in the system: node memories and disks, and
-   the fragments AppendEntries carry (prev entry plus entries). If two of them
-   hold an entry with the same index and term, they agree on every entry up to
-   it. Steps: append by the leader (a fresh (index, term)), merge by a follower
-   after the prev check (`merge-entry`), crash (the disk is an older log).
-   Needs well-formed logs: indices 0..n in order, as `merge-entry` keeps them
-   when the fragment is contiguous from prev + 1.
+3. **Log Matching: done** (`raft-servers-log-matching`, `logmatch_safety.lean`).
+   Two nodes' logs that hold an entry with the same index and term hold the same
+   entries up to it (`logs-match?`, over node memories). Every log is contiguous
+   from index 0 (`ContigFrom`), so `entry-at`, the leader's next-index filter and
+   the follower's conflict cut are positions. A link is an index, its term and the
+   term right before, in a log or an AppendEntries (its entries, plus its first
+   entry and its prev entry). A follower merges only after its prev check passes,
+   so the merged log stays contiguous and its links are the old log's or the
+   message's (`merge_links`, through the conflict cut); a leader's AppendEntries is
+   a run of its log right after the prev entry (`am_frag`, `am_links`); a client
+   command makes one fresh link, whose index and term are new (`fresh_old_of`).
+   So an index and term fix the term before them everywhere (`MatchInv`), and two
+   logs that agree at a position agree below it (`match_down`); with step 2 the
+   entries are the same. `SendOk` gained a clause: a message carries no entries
+   or is the disk's own `append_msg` for its receiver. Runs shorter than i32max
+   actions, as in step 2. The send-first mutant breaks it (`l/search!`,
+   `raft-servers-search-matching-send-first`).
 4. **Leader Completeness**, then State Machine Safety over `commit-index`.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)

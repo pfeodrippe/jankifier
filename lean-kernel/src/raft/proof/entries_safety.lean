@@ -24,7 +24,7 @@ The argument:
 - every entry anywhere has a maker (Made): the node elected in its term,
   whose disk, while in that term, leads and holds the entry. A fresh entry's
   term is its leader's, so an older entry of that term was made by the same
-  leader and is on its log, below the fresh index (fresh_old). Copies only
+  leader and is on its log, below the fresh index (fresh_old_of). Copies only
   move entries around, so an entry is fixed by its term and index
   (map_step_entries, cluster_unique_entries).
 -/
@@ -469,6 +469,74 @@ theorem node_disk_entries (S : JankState) (n : Node) (step : Step) (hn : NodeInv
       · simp at h2
         exact Or.inr (Or.inr ⟨hs, hl, h.trans h1, h2⟩)
 
+/-- The messages on the network after a cluster step: old ones, or ones the
+stepped node sent, ok at its old or its new disk. -/
+theorem steps_new_msgs (ids : List Int32) (nodes ys : List Node) (target : Int32) (step : Step)
+    (h : ClusterInv ids nodes) (hsteps : Steps (TargetStep target step) nodes ys) :
+    ∀ m ∈ network ys, m ∈ network nodes ∨ ∃ x ∈ nodes, x.mem.id = target ∧ ∃ S',
+      (node_step__state S' x step false).1 ∈ ys ∧
+      (SendOk step x.disk m ∨ SendOk step (node_step__state S' x step false).1.disk m) := by
+    intro m hm
+    obtain ⟨y, hy, hmy⟩ := (mem_network ys m).mp hm
+    obtain ⟨x, hx, hr⟩ := steps_image hsteps y hy
+    rcases hr with hy' | ⟨ht, S', hy'⟩
+    · rw [hy'] at hmy; exact Or.inl ((mem_network nodes m).mpr ⟨x, hx, hmy⟩)
+    · rw [hy'] at hmy hy
+      rcases node_step_sends S' x step (h.2 x hx).1 m hmy with h1 | h1 | h1
+      · exact Or.inl ((mem_network nodes m).mpr ⟨x, hx, h1⟩)
+      · exact Or.inr ⟨x, hx, ht, S', hy, Or.inl h1⟩
+      · exact Or.inr ⟨x, hx, ht, S', hy, Or.inr h1⟩
+
+/-- A log's last index is in [-1, k]. -/
+theorem last_bound (ids : List Int32) (k : Nat) (nodes : List Node) (he : EntryInv ids k nodes) :
+    ∀ x ∈ nodes,
+      -1 ≤ (last_index x.disk.log).toInt ∧ (last_index x.disk.log).toInt ≤ k := by
+    intro x hx
+    unfold last_index last_entry
+    rcases last_mem x.disk.log missing_entry with h1 | h1
+    · rw [h1]
+      have : missing_entry.index.toInt = -1 := by decide
+      omega
+    · have := he.2.2.2.1 _ (Or.inl ⟨x, hx, h1⟩)
+      omega
+
+/-- An entry anywhere, of the term of the fresh entry a leader would append,
+has another index: it sits on the leader's log, below it. -/
+theorem fresh_old_of (ids : List Int32) (k : Nat) (nodes : List Node) (hnd : ids.Nodup)
+    (h : ClusterInv ids nodes) (he : EntryInv ids k nodes) (hk : k < 2147483647) (c : Nat) :
+    ∀ x ∈ nodes, x.disk.role = JankKw.mk "leader" →
+      ∀ e, Anywhere nodes e → e.term = (fresh x.disk c).term →
+      e.index ≠ (fresh x.disk c).index := by
+  obtain ⟨hgrant, hself, hsorted, hent, huniq⟩ := he
+  have hidsx : ∀ x ∈ nodes, x.mem.id ∈ ids := fun x hx => h.1 ▸ List.mem_map_of_mem hx
+  have hdiskid : ∀ x ∈ nodes, x.disk.id = x.mem.id := fun x hx => by rw [(h.2 x hx).1.1]
+  have hlast := last_bound ids k nodes ⟨hgrant, hself, hsorted, hent, huniq⟩
+  have hfresh_idx : ∀ x ∈ nodes, (fresh x.disk c).index.toInt =
+      (last_index x.disk.log).toInt + 1 := by
+    intro x hx
+    simp only [fresh, entry]
+    exact succ_toInt (by have := hlast x hx; omega)
+  have hleader_el : ∀ x ∈ nodes, x.disk.role = JankKw.mk "leader" →
+      ElectedIn (network nodes) ids x.disk.id x.disk.current_term := fun x hx hl =>
+    elected_of_leader ids nodes h x.disk (h.2 x hx).2.2.2 hl (h.2 x hx).2.1
+      (by rw [hdiskid x hx]; exact hidsx x hx)
+  intro x hx hl e hany het heq
+  obtain ⟨_, _, _, hsv⟩ := (h.2 x hx).1
+  have hpos : 0 < x.disk.current_term := (hsv (Or.inr hl)).2
+  have het' : e.term = x.disk.current_term := by simpa [fresh, entry] using het
+  obtain ⟨_, _, hmade⟩ := hent e hany
+  obtain ⟨c, hc, hel, hcl⟩ := hmade.2 (by omega)
+  rw [het'] at hel
+  have hcx : c = x.disk.id := elected_unique ids nodes hnd h hgrant hc
+    (by rw [hdiskid x hx]; exact hidsx x hx) hel (hleader_el x hx hl)
+  obtain ⟨_, hcur⟩ := hcl x hx hcx.symm
+  obtain ⟨_, hex⟩ := hcur het'.symm
+  have hle := sorted_le_last x.disk.log missing_entry (hsorted x hx) e hex
+  have hfi := hfresh_idx x hx
+  rw [← heq] at hfi
+  unfold last_index last_entry at hfi
+  omega
+
 theorem map_step_entries (S : JankState) (ids : List Int32) (k : Nat) (nodes : List Node)
     (target : Int32) (step : Step) (g : List Node × JankState → Node → List Node × JankState)
     (hg : ∀ acc x, (g acc x).1 = acc.1 ++ [(step_node__state acc.2 x target step false).1])
@@ -512,16 +580,7 @@ theorem map_step_entries (S : JankState) (ids : List Int32) (k : Nat) (nodes : L
       x.disk.current_term ≤ (node_step__state S' x step false).1.disk.current_term := by
     intro x hx S'
     rcases (node_step_later S' x step (h.2 x hx).1).2.1.2.2 with h1 | ⟨h1, _⟩ <;> omega
-  have hlast : ∀ x ∈ nodes,
-      -1 ≤ (last_index x.disk.log).toInt ∧ (last_index x.disk.log).toInt ≤ k := by
-    intro x hx
-    unfold last_index last_entry
-    rcases last_mem x.disk.log missing_entry with h1 | h1
-    · rw [h1]
-      have : missing_entry.index.toInt = -1 := by decide
-      omega
-    · have := hent _ (Or.inl ⟨x, hx, h1⟩)
-      omega
+  have hlast := last_bound ids k nodes ⟨hgrant, hself, hsorted, hent, huniq⟩
   have hfresh_idx : ∀ x ∈ nodes, (fresh x.disk step.command).index.toInt =
       (last_index x.disk.log).toInt + 1 := by
     intro x hx
@@ -532,19 +591,7 @@ theorem map_step_entries (S : JankState) (ids : List Int32) (k : Nat) (nodes : L
     elected_of_leader ids nodes h x.disk (h.2 x hx).2.2.2 hl (h.2 x hx).2.1
       (by rw [hdiskid x hx]; exact hidsx x hx)
   -- what the network gained: messages a stepped node sent at its old or new disk
-  have hnewm : ∀ m ∈ network ys, m ∈ network nodes ∨ ∃ x ∈ nodes, x.mem.id = target ∧ ∃ S',
-      (node_step__state S' x step false).1 ∈ ys ∧
-      (SendOk step x.disk m ∨ SendOk step (node_step__state S' x step false).1.disk m) := by
-    intro m hm
-    obtain ⟨y, hy, hmy⟩ := (mem_network ys m).mp hm
-    obtain ⟨x, hx, hr⟩ := steps_image hsteps y hy
-    rcases hr with hy' | ⟨ht, S', hy'⟩
-    · rw [hy'] at hmy; exact Or.inl ((mem_network nodes m).mpr ⟨x, hx, hmy⟩)
-    · rw [hy'] at hmy hy
-      rcases node_step_sends S' x step (h.2 x hx).1 m hmy with h1 | h1 | h1
-      · exact Or.inl ((mem_network nodes m).mpr ⟨x, hx, h1⟩)
-      · exact Or.inr ⟨x, hx, ht, S', hy, Or.inl h1⟩
-      · exact Or.inr ⟨x, hx, ht, S', hy, Or.inr h1⟩
+  have hnewm := steps_new_msgs ids nodes ys target step h hsteps
   -- a leader of the step keeps leading, and its log, while its term stays
   have hkeeps : ∀ x ∈ nodes, x.mem.id = target → ∀ S', x.disk.role = JankKw.mk "leader" →
       (node_step__state S' x step false).1.disk.current_term = x.disk.current_term →
@@ -596,25 +643,8 @@ theorem map_step_entries (S : JankState) (ids : List Int32) (k : Nat) (nodes : L
       · exact Or.inl (Or.inl ⟨x, hx, h1.2.2.2.1 e hem⟩)
       · exact hdisk x hx ht S' hy e (h1.2.2.2.1 e hem)
   -- an old entry of a fresh entry's term sits on its leader's log, below it
-  have fresh_old : ∀ x ∈ nodes, x.disk.role = JankKw.mk "leader" →
-      ∀ e, Anywhere nodes e → e.term = (fresh x.disk step.command).term →
-      e.index ≠ (fresh x.disk step.command).index := by
-    intro x hx hl e hany het heq
-    obtain ⟨_, _, _, hsv⟩ := (h.2 x hx).1
-    have hpos : 0 < x.disk.current_term := (hsv (Or.inr hl)).2
-    have het' : e.term = x.disk.current_term := by simpa [fresh, entry] using het
-    obtain ⟨_, _, hmade⟩ := hent e hany
-    obtain ⟨c, hc, hel, hcl⟩ := hmade.2 (by omega)
-    rw [het'] at hel
-    have hcx : c = x.disk.id := elected_unique ids nodes hnd h hgrant hc
-      (by rw [hdiskid x hx]; exact hidsx x hx) hel (hleader_el x hx hl)
-    obtain ⟨_, hcur⟩ := hcl x hx hcx.symm
-    obtain ⟨_, hex⟩ := hcur het'.symm
-    have hle := sorted_le_last x.disk.log missing_entry (hsorted x hx) e hex
-    have hfi := hfresh_idx x hx
-    rw [← heq] at hfi
-    unfold last_index last_entry at hfi
-    omega
+  have fresh_old := fresh_old_of ids k nodes hnd h ⟨hgrant, hself, hsorted, hent, huniq⟩ hk
+    step.command
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · -- granted votes still answer RequestVotes on the network
     intro g hgm hty hgr
@@ -640,8 +670,8 @@ theorem map_step_entries (S : JankState) (ids : List Int32) (k : Nat) (nodes : L
         m.to = step.msg.from_ ∧ (step.msg.type = JankKw.mk "append-entries" ∨
           step.msg.type = JankKw.mk "append-entries-response"))) := by
       rcases hok with h1 | h1
-      · exact ⟨h1.2.1.trans (hdiskid x hx), h1.2.2.2.2.2⟩
-      · exact ⟨h1.2.1.trans ((hstep_id x hx S').trans (hdiskid x hx)), h1.2.2.2.2.2⟩
+      · exact ⟨h1.2.1.trans (hdiskid x hx), h1.2.2.2.2.2.1⟩
+      · exact ⟨h1.2.1.trans ((hstep_id x hx S').trans (hdiskid x hx)), h1.2.2.2.2.2.1⟩
     rcases hfrom.2 hw with h2 | ⟨hdel, hto, hty⟩
     · exact h2
     · obtain ⟨hmn, hmto⟩ := hd' x hx ht hdel.1 hdel.2
