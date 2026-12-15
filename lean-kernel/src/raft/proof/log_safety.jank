@@ -1,11 +1,21 @@
 (ns raft.proof.log-safety
   "Raft §5.3 on a follower, proved: an AppendEntries that conflicts with
-  nothing removes no entry of a valid log. The list facts behind it are
-  lemmas about raft.core's entry-at and merge-log and the predicates of
-  raft.proof.log-proofs."
+  nothing removes no entry of a valid log.
+
+  A valid log's indices count up with no gap (indices-from?). merge-log
+  merges the batch one entry at a time. An entry whose index the log holds
+  agrees with the log, since nothing conflicts, so it changes nothing
+  (merge-agreeing-entry); an entry past the log's end is appended
+  (merge-entry-past-end). So the merged log is the old log followed by new
+  entries (merge-spec), and every old entry is still found at its index."
   (:require [jank2lean :as l]
             [raft.core :as core]
             [raft.proof.log-proofs :as lp]))
+
+;; ---------------------------------------------------------------------------
+;; entry-at: the last entry with index i, or the missing entry. It is a fold
+;; of found-step.
+;; ---------------------------------------------------------------------------
 
 (defn found-step
   "entry-at's step: keep e when it has index i."
@@ -13,25 +23,72 @@
   (if (= (:index e) i) e found))
 (l/defschema found-step [[i :i32] [found Entry] [e Entry]] Entry)
 
-(l/deflemma found-const
-  "Entries without index i leave entry-at's accumulator as it was."
-  (l/forall [xs [:vec Entry] i :i32 acc Entry]
-    (l/implies (l/forall [x :in xs] (not= (:index x) i))
-      (= (reduce (fn [found e] (found-step i found e)) acc xs) acc)))
-  :proof
-  [(l/intro xs i acc h)
-   (l/induction xs :generalizing [acc]
-     (:nil l/rfl)
-     (:cons [x xs ih]
-       (l/simp :only [List/foldl found-step (ite-eq-right (h x (by l/simp)))])
-       (l/exact (ih acc (fn [y hy] (h y (by (l/simp [hy]))))))))])
-
 (l/deflemma entry-at-is-fold
   "entry-at is a fold of found-step from the missing entry."
   (l/forall [log [:vec Entry] i :i32]
     (= (core/entry-at log i)
        (reduce (fn [found e] (found-step i found e)) (core/missing-entry) log)))
   :proof [(l/intro log i) l/rfl])
+
+(l/deflemma found-const
+  "Entries without index i leave entry-at's accumulator as it was."
+  (l/forall [xs [:vec Entry] i :i32 acc Entry]
+    (l/implies (l/forall [x :in xs] (not= (:index x) i))
+      (= (reduce (fn [found e] (found-step i found e)) acc xs) acc)))
+  :proof
+  [(l/intro xs i acc others)
+   (l/induction xs :generalizing [acc]
+     (:nil l/rfl)
+     (:cons [x xs ih]
+       (l/simp :only [List/foldl found-step (ite-eq-right (others x (by l/simp)))])
+       (l/exact (ih acc (fn [y y-in] (others y (by (l/simp [y-in]))))))))])
+
+(l/deflemma found-unique
+  "When x is the only entry with index i, entry-at's fold finds x (if x is
+  in the log, or is already the accumulator)."
+  (l/forall [log [:vec Entry] i :i32 x Entry acc Entry]
+    (l/implies (= (:index x) i)
+               (l/forall [y :in log] (l/implies (= (:index y) i) (= y x)))
+               (or (l/in? x log) (= acc x))
+      (= (reduce (fn [found e] (found-step i found e)) acc log) x)))
+  :proof
+  [(l/intro log i x acc hxi hu hx)
+   (l/induction log :generalizing [acc]
+     (:nil (l/simp :using hx))
+     (:cons [y ys ih]
+       (l/simp :only [List/foldl found-step])
+       (l/by-cases hy (= (:index y) i))
+       [(l/rw [(ite-eq-left hy)])
+        (l/exact (ih y (fn [z hz] (hu z (by (l/simp [hz])))) (Or/inr (hu y (by l/simp) hy))))]
+       [(l/rw [(ite-eq-right hy)])
+        (l/refine (ih acc (fn [z hz] (hu z (by (l/simp [hz])))) ?_))
+        (l/obtain (or hx hx) := hx)
+        [(l/obtain (or rfl hx) := (.mp List/mem-cons hx))
+         [(l/exact (absurd hxi hy))]
+         [(l/exact (Or/inl hx))]]
+        [(l/exact (Or/inr hx))]]))])
+
+(l/deflemma found-result
+  "entry-at's fold returns the accumulator, or an entry of the log with
+  index i."
+  (l/forall [log [:vec Entry] i :i32 acc Entry]
+    (let [r (reduce (fn [found e] (found-step i found e)) acc log)]
+      (or (= r acc) (and (l/in? r log) (= (:index r) i)))))
+  :proof
+  [(l/intro log i acc)
+   (l/induction log :generalizing [acc]
+     (:nil l/simp)
+     (:cons [y ys ih]
+       (l/simp :only [List/foldl found-step])
+       (l/by-cases hy (= (:index y) i))
+       [(l/rw [(ite-eq-left hy)])
+        (l/obtain (or h [hm hi]) := (ih y))
+        [l/right (l/rw [h]) (l/exact [(by l/simp) hy])]
+        [l/right (l/exact [(by (l/simp [hm])) hi])]]
+       [(l/rw [(ite-eq-right hy)])
+        (l/obtain (or h [hm hi]) := (ih acc))
+        [l/left (l/exact h)]
+        [l/right (l/exact [(by (l/simp [hm])) hi])]]))])
 
 ;; ---------------------------------------------------------------------------
 ;; Index arithmetic. Entry indices are jank ints (Int32 in the model); the
@@ -111,6 +168,179 @@
    l/omega])
 
 ;; ---------------------------------------------------------------------------
+;; Valid logs: indices count up with no gap, none negative.
+;; ---------------------------------------------------------------------------
+
+(l/defprop indices-from?
+  "The entries' indices are b, b+1, b+2, … with no gap, none negative."
+  [[log [:vec Entry]] [b :nat]]
+  (and (l/forall [x :in log] (<= 0 (l/int (:index x))))
+       (= (map nidx log) (l/range-from b (l/len log)))))
+
+(l/defprop below?
+  "Every entry's index is a natural number below n."
+  [[xs [:vec Entry]] [n :nat]]
+  (l/forall [x :in xs] (and (<= 0 (l/int (:index x))) (< (nidx x) n))))
+
+(l/defprop at-or-past?
+  "Every entry's natural index is n or more."
+  [[xs [:vec Entry]] [n :nat]]
+  (l/forall [x :in xs] (<= n (nidx x))))
+
+(l/deflemma indices-from-cons
+  "e, es counts up from s: e's index is s and es counts up from s+1."
+  (l/forall [e Entry es [:vec Entry] s :nat]
+    (l/implies (indices-from? (cons e es) s)
+      (and (<= 0 (l/int (:index e))) (= (nidx e) s) (indices-from? es (+ s 1)))))
+  :proof
+  [(l/intro e es s valid)
+   (l/simp :only [indices-from? List/forall-mem-cons List/map-cons List/length-cons
+                  List/range'-succ List/cons.injEq] :at valid)
+   (l/obtain [[e-nn nn] [e-at counts]] := valid)
+   (l/exact [e-nn e-at nn counts])])
+
+(l/deflemma index-bounds
+  "In a log counting up from b, each entry's index is not negative and its
+  natural index is from b up to b + the log's length."
+  (l/forall [log [:vec Entry] b :nat x Entry]
+    (l/implies (indices-from? log b) (l/in? x log)
+      (and (<= 0 (l/int (:index x))) (<= b (nidx x)) (< (nidx x) (+ b (l/len log))))))
+  :proof
+  [(l/intro log b x valid x-in)
+   (l/obtain [nn counts] := valid)
+   (l/have in-range (l/in? (nidx x) (l/range-from b (l/len log)))
+     := (rw counts (List/mem-map-of-mem x-in)))
+   (l/rw [List/mem-range'-1] :at in-range)
+   (l/exact [(nn x x-in) (by l/omega) (by l/omega)])])
+
+(l/deflemma below-of-indices-from
+  "A log counting up from b is below b + its length."
+  (l/forall [log [:vec Entry] b :nat]
+    (l/implies (indices-from? log b) (below? log (+ b (l/len log)))))
+  :proof
+  [(l/intro log b valid x x-in)
+   (l/obtain [nn _ lt] := (index-bounds log b x valid x-in))
+   (l/exact [nn lt])])
+
+(l/deflemma below-mono
+  "Below n is below any larger bound."
+  (l/forall [xs [:vec Entry] n :nat k :nat]
+    (l/implies (below? xs n) (<= n k) (below? xs k)))
+  :proof
+  [(l/intro xs n k below le x x-in)
+   (l/obtain [nn lt] := (below x x-in))
+   (l/exact [nn (by l/omega)])])
+
+(l/deflemma below-append
+  "Two lists below n: one after the other is below n."
+  (l/forall [xs [:vec Entry] ys [:vec Entry] n :nat]
+    (l/implies (below? xs n) (below? ys n) (below? (concat xs ys) n)))
+  :proof
+  [(l/intro xs ys n xs-below ys-below x x-in)
+   (l/obtain (or in-xs in-ys) := (.mp List/mem-append x-in))
+   [(l/exact (xs-below x in-xs))]
+   [(l/exact (ys-below x in-ys))]])
+
+(l/deflemma below-snoc
+  "Entries below n, then an entry at n: all below n+1."
+  (l/forall [xs [:vec Entry] n :nat e Entry]
+    (l/implies (below? xs n) (<= 0 (l/int (:index e))) (= (nidx e) n)
+      (below? (concat xs [e]) (+ n 1))))
+  :proof
+  [(l/intro xs n e below e-nn e-at x x-in)
+   (l/obtain (or in-xs is-e) := (.mp List/mem-append x-in))
+   [(l/obtain [nn lt] := (below x in-xs)) (l/exact [nn (by l/omega)])]
+   [(l/simp :at is-e) (l/subst is-e) (l/exact [e-nn (by l/omega)])]])
+
+(l/deflemma at-or-past-snoc
+  "Entries at or past n, then one more at or past n: all at or past n."
+  (l/forall [xs [:vec Entry] n :nat e Entry]
+    (l/implies (at-or-past? xs n) (<= n (nidx e))
+      (at-or-past? (concat xs [e]) n)))
+  :proof
+  [(l/intro xs n e past e-past x x-in)
+   (l/obtain (or in-xs is-e) := (.mp List/mem-append x-in))
+   [(l/exact (past x in-xs))]
+   [(l/simp :at is-e) (l/subst is-e) (l/exact e-past)]])
+
+(l/deflemma index-lt-of-below
+  "Entries below n have smaller indices than an entry at n or past it."
+  (l/forall [xs [:vec Entry] n :nat e Entry]
+    (l/implies (below? xs n) (<= 0 (l/int (:index e))) (<= n (nidx e))
+      (l/forall [x :in xs] (< (:index x) (:index e)))))
+  :proof
+  [(l/intro xs n e below e-nn e-past x x-in)
+   (l/obtain [nn lt] := (below x x-in))
+   (l/exact (index-lt-of-nidx _ _ nn e-nn (by l/omega)))])
+
+(l/deflemma index-ne-of-past
+  "Entries at or past n have other indices than an entry below n."
+  (l/forall [xs [:vec Entry] n :nat y Entry]
+    (l/implies (at-or-past? xs n) (< (nidx y) n)
+      (l/forall [x :in xs] (not= (:index x) (:index y)))))
+  :proof
+  [(l/intro xs n y past y-below x x-in)
+   (l/have x-past := (past x x-in))
+   (l/exact (index-ne-of-nidx _ _ (by l/omega)))])
+
+(l/deflemma entry-in-range
+  "A log counting up from b holds an entry at each index from b up to its
+  end."
+  (l/forall [log [:vec Entry] b :nat n :nat]
+    (l/implies (indices-from? log b) (<= b n) (< n (+ b (l/len log)))
+      (l/exists [x :in log] (= (nidx x) n))))
+  :proof
+  [(l/intro log b n valid lo hi)
+   (l/obtain [_ counts] := valid)
+   (l/have in-range (l/in? n (map nidx log)) :by [(l/rw [counts List/mem-range'-1]) l/omega])
+   (l/exact (.mp List/mem-map in-range))])
+
+(l/deflemma nidx-injective
+  "In a log whose natural indices have no duplicates, the natural index
+  determines the entry."
+  (l/forall [log [:vec Entry]]
+    (l/implies (l/nodup? (map nidx log))
+      (l/forall [x :in log y :in log]
+        (l/implies (= (nidx x) (nidx y)) (= x y)))))
+  :proof
+  [(l/intro log hnd)
+   (l/induction log
+     (:nil (l/intro x hx) (l/simp :at hx))
+     (:cons [z zs ih]
+       (l/intro x hx y hy hf)
+       (l/rw [List/map-cons List/nodup-cons] :at hnd)
+       (l/obtain [hz hnd'] := hnd)
+       (l/then (l/obtain (or hxz hx') := (.mp List/mem-cons hx))
+               (l/obtain (or hyz hy') := (.mp List/mem-cons hy)))
+       [(l/rw [hxz hyz])]
+       [(l/subst hxz) (l/exact (absurd (rw hf (List/mem-map-of-mem hy')) hz))]
+       [(l/subst hyz) (l/exact (absurd (rw (.symm hf) (List/mem-map-of-mem hx')) hz))]
+       [(l/exact (ih hnd' x hx' y hy' hf))]))])
+
+(l/deflemma entry-at-of-mem
+  "In a log counting up from b, entry-at finds each entry at its own index."
+  (l/forall [log [:vec Entry] b :nat x Entry]
+    (l/implies (indices-from? log b) (l/in? x log)
+      (= (core/entry-at log (:index x)) x)))
+  :proof
+  [(l/intro log b x valid x-in)
+   (l/obtain [_ counts] := valid)
+   (l/have nodup (l/nodup? (map nidx log)) := (rw counts List/nodup-range'))
+   (l/rw [entry-at-is-fold])
+   (l/refine (found-unique log (:index x) x (core/missing-entry) rfl ?_ (Or/inl x-in)))
+   (l/intro y y-in same)
+   (l/exact (nidx-injective log nodup y y-in x x-in (by (l/simp [nidx same]))))])
+
+(l/deflemma entry-at-append
+  "Appending entries without index i leaves entry-at i as it was."
+  (l/forall [log [:vec Entry] added [:vec Entry] i :i32]
+    (l/implies (l/forall [x :in added] (not= (:index x) i))
+      (= (core/entry-at (concat log added) i) (core/entry-at log i))))
+  :proof
+  [(l/intro log added i others)
+   (l/rw [entry-at-is-fold entry-at-is-fold List/foldl-append (found-const added i _ others)])])
+
+;; ---------------------------------------------------------------------------
 ;; Chains: contiguous-from? folds chain-step over the entries.
 ;; ---------------------------------------------------------------------------
 
@@ -184,185 +414,132 @@
          (l/simp [h2 chain-false] :at h)]
         [(l/simp [h1 chain-false] :at h)]]))])
 
-;; ---------------------------------------------------------------------------
-;; entry-at: the last entry with index i, or the missing entry.
-;; ---------------------------------------------------------------------------
-
-(l/deflemma found-unique
-  "When x is the only entry with index i, entry-at's fold finds x (if x is
-  in the log, or is already the accumulator)."
-  (l/forall [log [:vec Entry] i :i32 x Entry acc Entry]
-    (l/implies (= (:index x) i)
-               (l/forall [y :in log] (l/implies (= (:index y) i) (= y x)))
-               (or (l/in? x log) (= acc x))
-      (= (reduce (fn [found e] (found-step i found e)) acc log) x)))
-  :proof
-  [(l/intro log i x acc hxi hu hx)
-   (l/induction log :generalizing [acc]
-     (:nil (l/simp :using hx))
-     (:cons [y ys ih]
-       (l/simp :only [List/foldl found-step])
-       (l/by-cases hy (= (:index y) i))
-       [(l/rw [(ite-eq-left hy)])
-        (l/exact (ih y (fn [z hz] (hu z (by (l/simp [hz])))) (Or/inr (hu y (by l/simp) hy))))]
-       [(l/rw [(ite-eq-right hy)])
-        (l/refine (ih acc (fn [z hz] (hu z (by (l/simp [hz])))) ?_))
-        (l/obtain (or hx hx) := hx)
-        [(l/obtain (or rfl hx) := (.mp List/mem-cons hx))
-         [(l/exact (absurd hxi hy))]
-         [(l/exact (Or/inl hx))]]
-        [(l/exact (Or/inr hx))]]))])
-
-(l/deflemma found-result
-  "entry-at's fold returns the accumulator, or an entry of the log with
-  index i."
-  (l/forall [log [:vec Entry] i :i32 acc Entry]
-    (let [r (reduce (fn [found e] (found-step i found e)) acc log)]
-      (or (= r acc) (and (l/in? r log) (= (:index r) i)))))
-  :proof
-  [(l/intro log i acc)
-   (l/induction log :generalizing [acc]
-     (:nil l/simp)
-     (:cons [y ys ih]
-       (l/simp :only [List/foldl found-step])
-       (l/by-cases hy (= (:index y) i))
-       [(l/rw [(ite-eq-left hy)])
-        (l/obtain (or h [hm hi]) := (ih y))
-        [l/right (l/rw [h]) (l/exact [(by l/simp) hy])]
-        [l/right (l/exact [(by (l/simp [hm])) hi])]]
-       [(l/rw [(ite-eq-right hy)])
-        (l/obtain (or h [hm hi]) := (ih acc))
-        [l/left (l/exact h)]
-        [l/right (l/exact [(by (l/simp [hm])) hi])]]))])
-
-(l/deflemma nidx-injective
-  "In a log whose natural indices have no duplicates, the natural index
-  determines the entry."
+(l/deflemma log-spec
+  "A valid log counts up from its first entry's index."
   (l/forall [log [:vec Entry]]
-    (l/implies (l/nodup? (map nidx log))
-      (l/forall [x :in log y :in log]
-        (l/implies (= (nidx x) (nidx y)) (= x y)))))
+    (l/implies (= (lp/log-ok? log) true)
+      (indices-from? log (nidx (first log)))))
   :proof
-  [(l/intro log hnd)
-   (l/induction log
-     (:nil (l/intro x hx) (l/simp :at hx))
-     (:cons [z zs ih]
-       (l/intro x hx y hy hf)
-       (l/rw [List/map-cons List/nodup-cons] :at hnd)
-       (l/obtain [hz hnd'] := hnd)
-       (l/then (l/obtain (or hxz hx') := (.mp List/mem-cons hx))
-               (l/obtain (or hyz hy') := (.mp List/mem-cons hy)))
-       [(l/rw [hxz hyz])]
-       [(l/subst hxz) (l/exact (absurd (rw hf (List/mem-map-of-mem hy')) hz))]
-       [(l/subst hyz) (l/exact (absurd (rw (.symm hf) (List/mem-map-of-mem hx')) hz))]
-       [(l/exact (ih hnd' x hx' y hy' hf))]))])
+  [(l/intro log ok)
+   (l/obtain [nn _ counts] := (chain-spec log _ ok))
+   (l/exact [nn counts])])
+
+(l/deflemma batch-spec
+  "A batch contiguous from prev+1, with prev not negative, counts up from
+  prev + 1."
+  (l/forall [es [:vec Entry] prev :i32]
+    (l/implies (= (lp/contiguous-from? es (inc prev)) true) (<= 0 (l/int prev))
+      (indices-from? es (+ (l/nat (l/int prev)) 1))))
+  :proof
+  [(l/intro es prev ok prev-nn)
+   (l/obtain [nn first-at counts] := (chain-spec es _ ok))
+   (l/refine [nn ?_])
+   (l/cases es
+     (:nil l/simp)
+     (:cons [e more]
+       (l/have e-at (= (:index e) (inc prev)) := (first-at e (by l/simp)))
+       (l/have succ (= (l/int (inc prev)) (+ (l/int prev) 1))
+         := (int32-succ-int _ prev-nn (rw e-at (nn e (by l/simp)))))
+       (l/rw [counts succ])
+       (l/congr 1)
+       l/omega))])
 
 ;; ---------------------------------------------------------------------------
 ;; merge-log on a valid log appends what lies past the log's end.
 ;; ---------------------------------------------------------------------------
 
-(l/deflemma merge-spec
-  "Merging a valid batch into a valid log L (indices b, b+1, …, b+m-1) with
-  A already appended past L's end: every batch entry inside L's range finds
-  its agreeing entry and changes nothing; every one past the end is
-  appended. So the result is L, A, then the batch entries past L's end."
-  (l/forall [log [:vec Entry] b :nat m :nat]
-    (l/implies (= (map nidx log) (l/range-from b m))
-               (l/forall [x :in log] (<= 0 (l/int (:index x))))
-      (l/forall [es [:vec Entry] s :nat added [:vec Entry]]
-        (l/implies (= (map nidx es) (l/range-from s (l/len es)))
-                   (l/forall [e :in es] (<= 0 (l/int (:index e))))
-                   (<= b s)
-                   (l/forall [a :in added]
-                     (and (<= (+ b m) (nidx a)) (< (nidx a) s) (<= 0 (l/int (:index a)))))
-                   (l/forall [e :in es] (= (lp/agrees? log e) true))
-          (= (core/merge-log (concat log added) es)
-             (concat log added (filter (fn [e] (<= (+ b m) (nidx e))) es)))))))
+(l/deflemma merge-entry-past-end
+  "Merging an entry whose index is past every index of the log appends it."
+  (l/forall [log [:vec Entry] e Entry]
+    (l/implies (l/forall [x :in log] (< (:index x) (:index e)))
+      (= (core/merge-entry log e) (concat log [e]))))
   :proof
-  [(l/intro log b m hL hLnn)
-   (l/have hnd (l/nodup? (map nidx log)) := (rw hL List/nodup-range'))
-   (l/intro es)
+  [(l/intro log e earlier)
+   (l/have missing (= (core/entry-at log (:index e)) (core/missing-entry))
+     :by [(l/rw [entry-at-is-fold])
+          (l/exact (found-const log _ _ (fn [x x-in] (Int32/ne-of-lt (earlier x x-in)))))])
+   (l/have all-kept (= (filter (fn [x] (< (:index x) (:index e))) log) log)
+     :by [(l/rw [List/filter-eq-self]) (l/intro x x-in) (l/simp [(earlier x x-in)])])
+   (l/simp :only [core/merge-entry missing missing-index])
+   (l/simp [all-kept])])
+
+(l/deflemma merge-agreeing-entry
+  "Merging e into a valid log followed by entries past its end changes
+  nothing when the log holds e's index and e agrees with the log."
+  (l/forall [log [:vec Entry] b :nat added [:vec Entry] e Entry]
+    (l/implies (indices-from? log b)
+               (at-or-past? added (+ b (l/len log)))
+               (<= 0 (l/int (:index e)))
+               (<= b (nidx e))
+               (< (nidx e) (+ b (l/len log)))
+               (= (lp/agrees? log e) true)
+      (= (core/merge-entry (concat log added) e) (concat log added))))
+  :proof
+  [(l/intro log b added e valid past e-nn lo hi agrees)
+   ;; the log holds an entry x at e's index, and entry-at finds it
+   (l/obtain [x x-in x-at] := (entry-in-range log b (nidx e) valid lo hi))
+   (l/obtain [x-nn _ _] := (index-bounds log b x valid x-in))
+   (l/have same-index (= (:index x) (:index e)) := (index-eq-of-nidx _ _ x-nn e-nn x-at))
+   (l/have found (= (core/entry-at log (:index e)) x)
+     :by [(l/rw [(<- same-index)]) (l/exact (entry-at-of-mem log b x valid x-in))])
+   (l/have found-after (= (core/entry-at (concat log added) (:index e)) x)
+     :by [(l/rw [(entry-at-append log added _ (index-ne-of-past added _ e past hi))])
+          (l/exact found)])
+   ;; x is a real entry, and it has e's term since e agrees with the log
+   (l/have x-real (not= (:index x) -1) := (index-not-missing x x-nn))
+   (l/have same-term (= (:term x) (:term e))
+     :by [(l/simp :only [lp/agrees? found] :at agrees) (l/simp [x-real] :using agrees)])
+   (l/simp :only [core/merge-entry found-after same-term])
+   (l/simp [x-real])])
+
+(l/deflemma merge-spec
+  "Merging a valid batch (indices s, s+1, …) into a valid log (indices b,
+  b+1, …) followed by entries `added` past the log's end and below s: each
+  batch entry the log holds agrees with it and changes nothing, each one
+  past its end is appended. So the result is the log, `added`, then the
+  batch entries past the log's end. (`added` is what has been appended so
+  far: the induction over the batch carries it.)"
+  (l/forall [log [:vec Entry] b :nat es [:vec Entry] s :nat added [:vec Entry]]
+    (l/implies (indices-from? log b)
+               (indices-from? es s)
+               (<= b s)
+               (at-or-past? added (+ b (l/len log)))
+               (below? added s)
+               (l/forall [e :in es] (= (lp/agrees? log e) true))
+      (= (core/merge-log (concat log added) es)
+         (concat log added (filter (fn [e] (<= (+ b (l/len log)) (nidx e))) es)))))
+  :proof
+  [(l/intro log b es)
    (l/induction es
-     (:nil (l/intro s added _ _ _ _ _) (l/simp [core/merge-log]))
+     (:nil (l/intro s added _ _ _ _ _ _) (l/simp [core/merge-log]))
      (:cons [e es ih]
-       (l/intro s added hmap hnn hbs hA hag)
-       (l/simp :only [List/map-cons List/length-cons List/range'-succ List/cons.injEq] :at hmap)
-       (l/obtain [hes hmap'] := hmap)
-       (l/have he0 (<= 0 (l/int (:index e))) := (hnn e (by l/simp)))
-       (l/have hnn' (l/forall [x :in es] (<= 0 (l/int (:index x))))
-         := (fn [x hx] (hnn x (by (l/simp [hx])))))
-       (l/have hag' (l/forall [x :in es] (= (lp/agrees? log x) true))
-         := (fn [x hx] (hag x (by (l/simp [hx])))))
-       (l/have hLlt (l/forall [x :in log] (< (nidx x) (+ b m)))
-         :by (l/intro x hx)
-             (l/have h (l/in? (nidx x) (l/range-from b m)) := (rw hL (List/mem-map-of-mem hx)))
-             (l/rw [List/mem-range'-1] :at h)
-             l/omega)
-       (l/have hAi (l/forall [a :in added] (not= (:index a) (:index e)))
-         := (fn [a ha] (index-ne-of-nidx _ _ (by (l/have _ := (hA a ha)) l/omega))))
-       (l/show (= (reduce core/merge-entry (core/merge-entry (concat log added) e) es) _))
-       (l/by-cases hin (< s (+ b m)))
-       ;; e's index is inside the log: the log holds an agreeing entry there,
-       ;; so nothing changes.
-       [(l/have hmem (l/in? s (map nidx log)) :by (l/rw [hL List/mem-range'-1]) l/omega)
-        (l/obtain [x hxL hxs] := (.mp List/mem-map hmem))
-        (l/have hxi (= (:index x) (:index e))
-          := (index-eq-of-nidx _ _ (hLnn x hxL) he0 (by l/omega)))
-        (l/have hu (l/forall [y :in log] (l/implies (= (:index y) (:index e)) (= y x)))
-          :by (l/intro y hy hye)
-              (l/exact (nidx-injective log hnd y hy x hxL (by (l/simp [nidx hye hxi])))))
-        (l/have hfound (= (core/entry-at log (:index e)) x)
-          := (found-unique log (:index e) x (core/missing-entry) hxi hu (Or/inl hxL)))
-        (l/have hfound' (= (core/entry-at (concat log added) (:index e)) x)
-          :by (l/rw [entry-at-is-fold List/foldl-append (<- entry-at-is-fold) hfound])
-              (l/exact (found-const added (:index e) x hAi)))
-        (l/have hx1 (not= (:index x) -1) := (index-not-missing x (hLnn x hxL)))
-        (l/have hterm (= (:term x) (:term e))
-          :by (l/have h := (hag e (by l/simp)))
-              (l/simp :only [lp/agrees? hfound] :at h)
-              (l/simp [hx1] :using h))
-        (l/have hstep (= (core/merge-entry (concat log added) e) (concat log added))
-          :by (l/simp :only [core/merge-entry hfound' hterm])
-              (l/simp [hx1]))
-        (l/rw [hstep])
-        (l/have h := (ih (inc s) added hmap' hnn' (by l/omega)
-                         (fn [a ha] (by (l/have _ := (hA a ha)) l/omega)) hag'))
-        (l/rw [core/merge-log] :at h)
-        (l/rw [h])
-        (l/have hnot (not (<= (+ b m) (nidx e))) :by l/omega)
-        (l/simp [hnot])]
-       ;; e's index is past the log's end and past added: it is appended,
-       ;; nothing is removed.
-       [(l/have hnf (= (core/entry-at (concat log added) (:index e)) (core/missing-entry))
-          :by (l/rw [entry-at-is-fold])
-              (l/apply found-const)
-              (l/intro x hx)
-              (l/obtain (or hx hx) := (.mp List/mem-append hx))
-              [(l/exact (index-ne-of-nidx _ _ (by (l/have _ := (hLlt x hx)) l/omega)))]
-              [(l/exact (hAi x hx))])
-        (l/have hkeep (= (filter (fn [x] (< (:index x) (:index e))) (concat log added))
-                         (concat log added))
-          :by (l/rw [List/filter-eq-self])
-              (l/intro x hx)
-              (l/obtain (or hx hx) := (.mp List/mem-append hx))
-              [(l/simp :using (index-lt-of-nidx _ _ (hLnn x hx) he0
-                                                (by (l/have _ := (hLlt x hx)) l/omega)))]
-              [(l/simp :using (index-lt-of-nidx _ _ (.right (.right (hA x hx))) he0
-                                                (by (l/have _ := (hA x hx)) l/omega)))])
-        (l/have hstep (= (core/merge-entry (concat log added) e) (concat log (concat added [e])))
-          :by (l/simp :only [core/merge-entry hnf missing-index])
-              (l/simp [hkeep]))
-        (l/rw [hstep])
-        (l/have h := (ih (inc s) (concat added [e]) hmap' hnn' (by l/omega)
-                         (by (l/intro a ha)
-                             (l/obtain (or ha ha) := (.mp List/mem-append ha))
-                             [(l/have _ := (hA a ha)) l/omega]
-                             [(l/simp :at ha) (l/subst ha) (l/refine [(by l/omega) (by l/omega) he0])])
-                         hag'))
-        (l/rw [core/merge-log] :at h)
-        (l/rw [h])
-        (l/have hyes (<= (+ b m) (nidx e)) :by l/omega)
-        (l/simp [hyes])]))])
+       (l/intro s added valid batch b-le-s past below agree)
+       (l/obtain [e-nn e-at batch'] := (indices-from-cons e es s batch))
+       (l/simp :only [List/forall-mem-cons] :at agree)
+       (l/obtain [e-agrees agree'] := agree)
+       (l/simp :only [core/merge-log List/foldl])
+       (l/by-cases inside (< s (+ b (l/len log))))
+       ;; the log holds e's index: e agrees with it and changes nothing
+       [(l/rw [(merge-agreeing-entry log b added e valid past e-nn (by l/omega) (by l/omega) e-agrees)])
+        (l/have tail := (ih (+ s 1) added valid batch' (by l/omega) past
+                            (below-mono added s _ below (by l/omega)) agree'))
+        (l/simp :only [core/merge-log] :at tail)
+        (l/rw [tail])
+        (l/have skipped (not (<= (+ b (l/len log)) (nidx e))) :by l/omega)
+        (l/simp [skipped])]
+       ;; e is past the log's end and past added: it is appended
+       [(l/have log-below (below? log s)
+          := (below-mono log _ s (below-of-indices-from log b valid) (by l/omega)))
+        (l/rw [(merge-entry-past-end (concat log added) e
+                 (index-lt-of-below _ s e (below-append log added s log-below below) e-nn (by l/omega)))
+               List/append-assoc])
+        (l/have tail := (ih (+ s 1) (concat added [e]) valid batch' (by l/omega)
+                            (at-or-past-snoc added _ e past (by l/omega))
+                            (below-snoc added s e below e-nn e-at) agree'))
+        (l/simp :only [core/merge-log] :at tail)
+        (l/rw [tail])
+        (l/have appended (<= (+ b (l/len log)) (nidx e)) :by l/omega)
+        (l/simp [appended])]))])
 
 ;; ---------------------------------------------------------------------------
 ;; The checker predicates: all-kept? and no-conflict? are folds of and.
@@ -411,53 +588,20 @@
           (:nil (l/simp :at h))
           (:cons [y ys ihy] (l/exact (ihy (by (l/simp [List/foldl] :using h))))))]))])
 
-(l/deflemma kept-of-unique
-  "y is kept when it is the only entry of the log with its index and the
-  appended entries have other indices."
-  (l/forall [log [:vec Entry] added [:vec Entry] y Entry]
-    (l/implies (l/in? y log)
-               (l/forall [z :in log] (l/implies (= (:index z) (:index y)) (= z y)))
-               (l/forall [x :in added] (not= (:index x) (:index y)))
-      (= (lp/kept? (concat log added) y) true)))
-  :proof
-  [(l/intro log added y hy hu hX)
-   (l/have hf (= (core/entry-at (concat log added) (:index y)) y)
-     :by (l/rw [entry-at-is-fold List/foldl-append (found-const added _ _ hX)])
-         (l/exact (found-unique log (:index y) y (core/missing-entry) rfl hu (Or/inl hy))))
-   (l/simp [lp/kept? hf])])
-
 (l/deflemma all-kept-append
   "Every entry of a valid log survives appending entries past its end."
-  (l/forall [log [:vec Entry] added [:vec Entry] b :nat m :nat]
-    (l/implies (= (map nidx log) (l/range-from b m))
-               (l/forall [x :in log] (<= 0 (l/int (:index x))))
-               (l/forall [x :in added] (<= (+ b m) (nidx x)))
+  (l/forall [log [:vec Entry] b :nat added [:vec Entry]]
+    (l/implies (indices-from? log b) (at-or-past? added (+ b (l/len log)))
       (= (lp/all-kept? log (concat log added)) true)))
   :proof
-  [(l/intro log added b m hL hLnn hX)
-   (l/have hnd (l/nodup? (map nidx log)) := (rw hL List/nodup-range'))
+  [(l/intro log b added valid past)
    (l/apply all-kept-of)
-   (l/intro y hy)
-   (l/have hyl (< (nidx y) (+ b m))
-     :by (l/have h (l/in? (nidx y) (l/range-from b m)) := (rw hL (List/mem-map-of-mem hy)))
-         (l/rw [List/mem-range'-1] :at h)
-         l/omega)
-   (l/apply (kept-of-unique log added y hy))
-   [(l/intro z hz hzy)
-    (l/exact (nidx-injective log hnd z hz y hy (by (l/simp [nidx hzy]))))]
-   [(l/intro x hx)
-    (l/exact (index-ne-of-nidx _ _ (by (l/have _ := (hX x hx)) l/omega)))]])
-
-(l/deflemma log-spec
-  "A valid log: indices never negative, counting up from the first."
-  (l/forall [log [:vec Entry]]
-    (l/implies (= (lp/log-ok? log) true)
-      (and (l/forall [x :in log] (<= 0 (l/int (:index x))))
-           (= (map nidx log) (l/range-from (nidx (first log)) (l/len log))))))
-  :proof
-  [(l/intro log h)
-   (l/obtain [hnn _ hmap] := (chain-spec log _ h))
-   (l/exact [hnn hmap])])
+   (l/intro y y-in)
+   (l/obtain [_ _ y-below] := (index-bounds log b y valid y-in))
+   (l/have found (= (core/entry-at (concat log added) (:index y)) y)
+     :by [(l/rw [(entry-at-append log added _ (index-ne-of-past added _ y past y-below))])
+          (l/exact (entry-at-of-mem log b y valid y-in))])
+   (l/simp [lp/kept? found])])
 
 ;; ---------------------------------------------------------------------------
 ;; Raft §5.3 on a follower.
@@ -473,39 +617,25 @@
                (not= (:index (core/entry-at log prev)) -1)
       (= (lp/all-kept? log (core/merge-log log es)) true)))
   :proof
-  [(l/intro log es prev hlog hmsg hnc hex)
-   (l/obtain [log-nn log-range] := (log-spec log hlog))
-   ;; prev is the index of one of the log's entries
-   (l/obtain [p hp hpi] (l/exists [p :in log] (= (:index p) prev))
-     :by (l/obtain (or missing [hm hi]) := (found-result log prev (core/missing-entry)))
-         [(l/rw [entry-at-is-fold missing] :at hex) (l/exact (absurd rfl hex))]
-         [(l/exact [_ hm hi])])
-   (l/have p-nn (<= 0 (l/int (:index p))) := (log-nn p hp))
-   (l/have p-from (<= (nidx (first log)) (nidx p))
-     :by (l/have h (l/in? (nidx p) (l/range-from (nidx (first log)) (l/len log)))
-           := (rw log-range (List/mem-map-of-mem hp)))
-         (l/rw [List/mem-range'-1] :at h)
-         l/omega)
-   (l/obtain [es-nn es-head es-range] := (chain-spec es _ hmsg))
-   ;; the batch starts right after prev
-   (l/have es-range' (= (map nidx es) (l/range-from (inc (nidx p)) (l/len es)))
-     :by (l/cases es
-           (:nil l/simp)
-           (:cons [e more]
-             (l/have he (= (:index e) (inc prev)) := (es-head e (by l/simp)))
-             (l/have succ (= (l/int (inc prev)) (+ (l/int prev) 1))
-               := (int32-succ-int _ (rw hpi p-nn) (rw he (es-nn e (by l/simp)))))
-             (l/rw [es-range succ (<- hpi)])
-             (l/congr 1)
-             (l/simp :only [nidx])
-             l/omega)))
-   (l/have merged := (merge-spec log _ _ log-range log-nn es (inc (nidx p)) []
-                                 es-range' es-nn (by l/omega) (by l/simp)
-                                 (agrees-of-no-conflict log es hnc)))
+  [(l/intro log es prev log-ok batch-ok no-conflict prev-found)
+   (l/have valid := (log-spec log log-ok))
+   ;; prev is the index of an entry p of the log
+   (l/obtain [p p-in p-at] (l/exists [p :in log] (= (:index p) prev))
+     :by [(l/obtain (or missing [in-log at-prev]) := (found-result log prev (core/missing-entry)))
+          [(l/rw [entry-at-is-fold missing] :at prev-found) (l/exact (absurd rfl prev-found))]
+          [(l/exact [_ in-log at-prev])]])
+   (l/subst p-at)
+   (l/obtain [p-nn p-from _] := (index-bounds log _ p valid p-in))
+   ;; the batch counts up from p's index + 1: merging appends what lies past
+   ;; the log's end
+   (l/have batch (indices-from? es (+ (nidx p) 1)) := (batch-spec es _ batch-ok p-nn))
+   (l/have merged := (merge-spec log _ es _ [] valid batch (by l/omega)
+                                 (by (l/simp [at-or-past?])) (by (l/simp [below?]))
+                                 (agrees-of-no-conflict log es no-conflict)))
    (l/simp :only [List/append-nil] :at merged)
    (l/rw [merged])
-   (l/exact (all-kept-append log _ _ _ log-range log-nn
-                             (fn [x hx] (by (l/simp :at hx) (l/exact (.right hx))))))])
+   (l/exact (all-kept-append log _ _ valid
+                             (by (l/intro x x-in) (l/simp :at x-in) (l/exact (.right x-in)))))])
 
 (l/deflemma all-kept-self
   "A valid log keeps all its own entries."
@@ -513,10 +643,9 @@
     (l/implies (= (lp/log-ok? log) true)
       (= (lp/all-kept? log log) true)))
   :proof
-  [(l/intro log hlog)
-   (l/obtain [log-nn log-range] := (log-spec log hlog))
-   (l/have h := (all-kept-append log [] _ _ log-range log-nn (by l/simp)))
-   (l/simp :using h)])
+  [(l/intro log ok)
+   (l/have all-kept := (all-kept-append log _ [] (log-spec log ok) (by (l/simp [at-or-past?]))))
+   (l/simp :using all-kept)])
 
 (l/defthm log-safety
   "Raft §5.3 on a follower: an AppendEntries that conflicts with nothing
