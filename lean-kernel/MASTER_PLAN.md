@@ -211,8 +211,7 @@ oldest message.
       4. Lemmas: `jank_add` equals plain `+` when the operands and result fit, so most proofs
          are unchanged after `simp [jank_add_of_fits]`.
       5. Update `int32_run`/`int_width_run`: the wrap tests become runtime-faithful
-         statements, e.g. `(add32 4294967295) = 4294967296`. The search runner
-         (`l/search!`) uses the same rules, so search and proof agree.
+         statements, e.g. `(add32 4294967295) = 4294967296`.
   - Track F step 1 done (`src/api_run.jank`):
     - `(l/defthm name doc? stmt :by … :uses […])` defines a theorem as data; it is also a
       lemma, so others can `:uses` it.
@@ -226,61 +225,51 @@ oldest message.
       now cover them.
     - Next: `l/goals` with jank names, reporting which `auto` step closed a goal, and a
       useful failure message when `auto` fails. Today it shows only grind's last error.
-  - **Track F steps 2–3 (mostly done, `src/search_run.jank`, `src/jank2lean/search.jank`):**
-    - `(l/search! thm-or-stmt opts)` evaluates the statement on the live code with a
-      small interpreter, without eval or JIT, calling the real compiled functions.
-      - Edge values come first, then log-uniform random values.
-      - Finite domains are exhaustive; a throw is a counterexample. Numbers and
-        vectors are shrunk.
-      - It handles `implies` and counts how often the hypotheses held
-        (`:hyps-held`). It also handles `iff`/`eq`/`neq`, `if`/`let`/`and`/`or`/`cond`,
-        keyword lookups and macros (expanded).
-      - `exists` and quantifiers under connectives are reported as `:error`. Not done
-        yet: `search-inductive!` (step 3 of §3a).
-    - `(l/replay cex)` re-runs a counterexample and lists every call with its value.
-    - `(l/check! t)` searches a failed proof (500 samples) when the failure is Lean's
-      and the slice has no effects. The result carries `:search`.
+  - **Decision (user, 2026-12-14): no search outside Lean.** I built a jank-side search
+    (`l/search!`, `l/search-trace!` and a Raft simulation harness) and the user rejected
+    it. Property-based testing is not this project, and searching beside the model
+    misses the point. **The point is the translation.** jank code is translated into
+    Lean, and search and proof both happen in Lean on that model. Anything Lean cannot
+    see is a gap in the translation, to be closed by translating more of the code.
+    The jank-side search was removed in the next commit; §3a is rewritten accordingly.
+  - Kept from that work:
     - `(l/goals t)` parses Lean's goal display into `{:case :hyps :goal}`, renamed to
-      jank names (`s_add32` → `s-add32`, ✝ dropped).
-    - `(l/model f)` returns the Lean defs of `f`'s slice. `(l/explain t)` returns
-      status, goals, search and a hint.
+      jank names (`s_add32` → `s-add32`, ✝ dropped). Tests: `src/inspect_run.jank`.
+    - `(l/model f)` returns the Lean defs of `f`'s slice, or the diagnostics if the
+      model fails.
     - `l/auto` now ends with `fail "l/auto: no step closed this goal …"`, so the error
       shows the goal as stated instead of grind's internals.
-    - **Bug found:** `l/auto`'s `simp only …; repeat' split; all_goals omega` parsed
-      as `repeat' (split; all_goals omega)`. That alternative never worked, and it
+    - **Bug found in `l/auto`:** `simp only …; repeat' split; all_goals omega` parsed as
+      `repeat' (split; all_goals omega)`. That alternative never worked, and it
       "succeeded" leaving the goal open. It is now parenthesized.
-    - Still to do from step 2: `cases-on`, and reporting which `auto` step closed a
-      goal.
-  - **R1 found by search on the live code, then fixed (2026-12-14).**
-    - `(l/search-trace! spec)` is a generic random-walk search over action
-      sequences of a stateful system. Spec keys: `:init :actions :step :invariant`,
-      plus optional `:describe :simplify`. A throw is a failure. Failing traces are
-      shrunk by deleting and simplifying actions. `(l/replay-trace spec trace)` runs
-      a trace step by step.
-    - `src/raft/sim.jank` is a deterministic simulation of the **real**
-      `raft.server`/`raft.core`.
-      - Only `send!` and `persist!` are replaced (`with-redefs`): an in-flight
-        multiset (any order, drops) and a simulated disk.
-      - Any action can crash its node at its k-th I/O call, after which the node
-        restarts from disk. Timeouts are adversarial.
-      - Properties: vote safety (no voter grants two candidates in one term) and
-        election safety (at most one leader per term, over the whole run).
-    - On the unfixed server the search found two leaders in term 1 after 34 runs
-      (0.6 s), shrunk to 6 steps. The cause: node 3 sends its grant, crashes before
-      persisting, restarts with no vote, and grants the other candidate.
-    - Fix in `server.jank`: persist before any send, in `start-election!`, every
-      `handle!` branch, `submit!` and `submit-client!`. The leader also persisted
-      after broadcasting new entries, which could lose a committed entry if it
-      crashed.
-    - Also fixed R8: only a granted vote resets the election deadline.
-    - `src/raft_sim_run.jank`: the fixed server is clean on 1000 runs for each
-      property; the old send-first code, kept as a mutant, is caught every run.
-      After the fix, 8000 probe runs (96k steps) were clean.
-    - Next for Raft:
-      - R2/R3 are spec deviations in `core.jank`; they are liveness issues, so the
-        safety search cannot see them.
-      - Add a log-safety property (state machine safety) to the search.
-      - Extend the cluster model with crashes so the proofs cover R1's class (§6.4).
+    - **Raft fixes** (real bugs, now visible to no proof yet; see below):
+      - **R1, double vote:** `server.jank` persists every state change before any
+        send (`start-election!`, every `handle!` branch, `submit!`,
+        `submit-client!`). A crash between the send and the fsync used to forget a
+        granted vote, so two leaders could be elected in one term.
+      - **R8:** only a granted vote resets the election deadline.
+      - **Lost committed entry:** `core/append-entries-state` truncated the follower's
+        log after `prev-log-index` on every AppendEntries, so a stale heartbeat erased
+        committed entries. It now deletes only on a term conflict (Raft §5.3). The
+        reply's `match-index` and the commit bound stop at `last-new-index`, the last
+        entry the message verified. New schema: `raft.core/last-new-index`.
+    - **Translator gap found:** a function without a schema (the new
+      `last-new-index`) produced unparsable Lean instead of a clear "no schema" error.
+      To fix in the translator.
+    - **jank loop typing** (recorded in `UPSTREAM.md`, not filed): a `loop` local
+      initialized with an integer literal stays an integer, so recurring with a double
+      truncates. `(loop [i 0 acc 0] … (recur (inc i) (+ acc 0.5)))` returns `0`. The
+      Lean model would compute `2.0`, so this is a translation-soundness item (T7):
+      model it, or reject such loops.
+  - **Next (the actual work): make the translation contain what the bugs needed.**
+    - None of the three Raft bugs is visible to Lean today. The cluster model has no
+      disk, no crashes, and no server layer, and stale messages are only partly modeled.
+    - So translate `raft.server`: atoms as state (already supported for global atoms),
+      `send!` as appending to a modeled network, `persist!` as a modeled disk write,
+      and a crash as resetting volatile state to the disk.
+    - Then, in Lean: search the model of the **old** code (bounded `decide` over
+      executions, or Plausible) and find R1 there; prove election and log safety for
+      the fixed code.
   - Remaining time (224 s): 91 s of Lean checks; most of the rest is jank compiling the
     translator and test namespaces (e.g. `raft_smoke_run.jank`, a 52-line test, takes
     12 s, almost all of it compiling the Raft namespaces it requires). Next levers:
@@ -363,7 +352,7 @@ SUPPORT.md marks Supported**, and they fail:
 
 | ID | Severity | Where | Problem |
 |---|---|---|---|
-| R1 | **Safety bug: fixed 2026-12-14, found by `search-trace!`** | `server.jank:55-59,79` and `44-49` | `handle!` *sends* the vote reply and only then calls `persist!`. `start-election!` broadcasts before persisting its self-vote. A crash between the send and the fsync restarts the node with `voted-for` unset in that term, so it can grant a second vote and two leaders can be elected in one term. Raft requires persisting before responding. The cluster model has no crashes, so no proof can catch this |
+| R1 | **Safety bug: fixed 2026-12-14** (still invisible to the model; §0) | `server.jank:55-59,79` and `44-49` | `handle!` *sends* the vote reply and only then calls `persist!`. `start-election!` broadcasts before persisting its self-vote. A crash between the send and the fsync restarts the node with `voted-for` unset in that term, so it can grant a second vote and two leaders can be elected in one term. Raft requires persisting before responding. The cluster model has no crashes, so no proof can catch this |
 | R2 | Spec deviation (liveness) | `core.jank:165-173` and `333-336` | `append-entries-state` and `append-response-state` raise `current-term` without resetting `voted-for`. A stale vote from an older term then blocks voting in the new term |
 | R3 | Spec deviation (liveness) | `core.jank:345-358` | A vote response with a higher term is ignored instead of making the node step down |
 | R4 | Hazard | `cluster.jank:7-8` | `node-at` falls back to `(new-state id [id])`, a **one-member cluster** whose quorum is 1. Any `set-node` at an unknown id creates a "phantom" node with its own peer set. The proofs need hypotheses or invariants to rule this out (see §6.2) |
@@ -423,34 +412,24 @@ wrong or missing a hypothesis; or (4) the model or tactic is at fault. Conversel
 successful proof only excludes bugs the model can express (R1 passes every proof
 because the model has no crashes). So every property goes through the same loop:
 
-1. **State it once** as a `deftheorem`/`deflemma` over the live functions.
-2. **Search from the initial state (finds bugs).** The *same* statement is compiled to an
-   executable jank check and run against the real code. It runs exhaustively for small bounds and randomly
-   beyond them, with generators derived from the schemas. For protocols, the inputs are
-   action vectors for `exec`, including adversarial network and crash actions.
-   A violation is a real bug, reported as a minimized, replayable action trace
-   (`{:status :counterexample :trace [...]}`).
-3. **Search one step from any invariant state (finds missing invariants).** Generate
-   states satisfying the invariant, apply one action, and re-check. A violation here
-   is usually *unreachable*: it shows exactly which fact the invariant is missing, so
-   add that fact and go back to step 2.
-4. **Prove it** once both searches come up empty within their bounds. The kernel proof
-   covers every size and every execution length, which no search can.
-5. **Mutate it.** Mutants of the code must make step 2 find a counterexample *and* make
-   step 4 fail. That shows the property is not vacuous.
+1. **State it once** as a `defthm`/`deflemma` over the live functions.
+2. **Translate the code it is about.** jank2lean builds the Lean model from the real
+   code. Search and proof only see what the model contains. So when a class of bug
+   (I/O ordering, crashes, nil, overflow) is missing from the model, the fix is to
+   translate more of the code faithfully, not to test beside it.
+3. **Search in Lean, on the model (finds bugs).** Use Lean's own tools: `decide` or
+   evaluation over bounded inputs and bounded executions of the model, and Plausible
+   for random inputs. A counterexample in a faithful model is a real bug in the code.
+4. **Search one step from any invariant state (finds missing invariants)**, also in
+   Lean: a counterexample to inductiveness shows which fact the invariant is missing.
+5. **Prove it.** The kernel proof covers every size and every execution length.
+6. **Mutate it.** Mutants of the code must make the search find a counterexample *and*
+   make the proof fail. That shows the property is not vacuous.
 
-Tooling for this, built in Track B/C/D order:
-- `(l/search! stmt opts)` returns `{:status :counterexample :trace …}` or
-  `{:status :none-found :explored n :bounds …}`. It reuses the statement data that
-  `prove-theorem!` checks, with quantifiers bound to generators (finite enumeration for small
-  types and lengths, random sampling for the rest, seeds recorded).
-- `(l/search-inductive! inv action-gen opts)` does step 3.
-- When a proof fails, the runner automatically runs `search!` on the statement and on
-  any stuck goal it can turn back into a jank predicate, and reports "real bug (trace)"
-  or "not found within bounds: probably a missing invariant" next to the unsolved goals.
-- Lean's own property testing (Plausible) checks the *model*, not the runtime. It is
-  still useful as a cross-check: a model counterexample that the runtime does not
-  reproduce is a translation bug (A3).
+**Decided (user, 2026-12-14): no search outside Lean.** No property-based testing or
+simulation harness in jank. Runtime behavior enters the project only through the
+translation, and the conformance tests that check the translation (such as
+`int_conformance_run.jank`).
 
 ---
 
@@ -803,7 +782,7 @@ during migration.
     jank names* (`raft_cluster_node c i` → `(raft.cluster/node c i)`), as data and pretty-printed.
   - `(l/steps #'t)`: the goal state before and after every tactic, taken from Lean's info trees
     (`TacticInfo` goalsBefore/goalsAfter). The host returns it as EDN.
-  - `(l/explain #'t)`: goals, plus the result of `l/search!` on the statement (§3a),
+  - `(l/explain #'t)`: goals, plus the result of a Lean-side search of the model (§3a),
     plus a hint (missing hypothesis, non-inductive invariant, or real counterexample).
 - **Try things interactively.** `(l/at #'t 3)` returns the goal state after step 3;
   `(l/try #'t 3 '(l/simp raft.cluster/node))` runs one tactic there and shows the
@@ -816,9 +795,9 @@ during migration.
   dependencies; `(l/status 'raft.proof.election)` returns a table of every theorem
   with its status and time; `(l/stale)` lists theorems whose code slice changed
   since they last passed (the watch machinery already exists).
-- **Search is first-class.** `(l/search! stmt opts)` and `(l/search-inductive! …)` as in
-  §3a. Their counterexamples are replayable data: `(l/replay cex)` runs the trace
-  against the live code at the REPL.
+- **Search is first-class, in Lean.** `(l/search #'t)` asks Lean to search the model
+  (§3a: bounded `decide`/evaluation, Plausible). A counterexample comes back as jank
+  data in jank names.
 - **One statement language for tests and proofs.** The statement DSL runs as a
   jank predicate (for search and runtime assertions) and as a Lean proposition.
 
@@ -893,8 +872,8 @@ about 60 lines, and `proofs.jank` around line 362):
          (l/unfold raft.core/step)
          l/auto])
 
-(l/search! #'leader-append-only {:states 10000})
-;=> no counterexample in 10,000 reachable states (depth ≤ 8)
+(l/search #'leader-append-only)   ; Lean searches the model
+;=> no counterexample in executions of depth ≤ 8
 (l/check! #'leader-append-only)
 ;=> #thm[leader-append-only :failed 4.1s — 5/6 branches proved]
 (l/goals #'leader-append-only)
@@ -910,7 +889,7 @@ about 60 lines, and `proofs.jank` around line 362):
 | Prover concept | What it is to an engineer | API |
 |---|---|---|
 | Theorem | A test that covers all inputs, not a few examples | `defthm` |
-| Search before proof | Property-based testing on the real code | `search!`, `replay` |
+| Search before proof | Lean looks for a counterexample in the model of your code | `search` |
 | Unsolved goal | The failing assertion: what is left to show, in your own names | `goals` |
 | Tactic steps | A debugger for the proof: step, inspect, try a fix | `steps`, `at`, `try` |
 | The model | What the prover thinks your function is (like viewing compiled output), with its assumptions | `model` |
@@ -934,10 +913,10 @@ Nothing in the friendly layer removes power.
   `:heartbeats`, so an agent never hangs. Fast iteration matters even more for agents,
   which make many attempts.
 - **The same surface over the wire.** The existing `jank2lean/nrepl.jank`, plus an MCP
-  server exposing `check`, `goals`, `try`, `search`, `model`, `status` and `replay` as tools.
+  server exposing `check`, `goals`, `try`, `search`, `model` and `status` as tools.
   `tools/prove.sh` stays the batch entry point. One implementation behind all three.
-- **Deterministic and replayable.** Results are content-addressed (B1/B4), search takes
-  a seed, and every counterexample is a value `l/replay` re-runs.
+- **Deterministic.** Results are content-addressed (B1/B4), and a counterexample is
+  data that can be re-checked in Lean.
 
 **Full power (no ceiling):**
 - **Escape hatches stay first-class.** Raw Lean tactic strings, raw Lean
@@ -960,8 +939,8 @@ Order:
    statements, multi-hypothesis `implies`, `:by l/auto`.
 2. Next, because they are cheap and use data we already have: `goals`, `model`, and
    `cases-on`.
-3. Then `search!`/`replay` (§3a), the statement helper library (`prefix?` and similar), and
-   counterexample-first failure output.
+3. Then Lean-side `search` (§3a), the statement helper library (`prefix?` and similar),
+   and counterexample-first failure output.
 4. After the host keeps tactic states: `steps`, `at`, `try`.
 5. CIDER overlays last.
 

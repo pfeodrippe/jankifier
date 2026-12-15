@@ -169,6 +169,15 @@
 (defn merge-log [base entries]
   (reduce merge-entry base entries))
 
+;; Index of the last entry an AppendEntries carries (its prev index when it
+;; carries none): the follower's log is verified against the leader's only up
+;; to here, so the reply and the commit index stop here too.
+(defn last-new-index [msg]
+  (let [entries (:entries msg)]
+    (if (empty? entries)
+      (:prev-log-index msg)
+      (:index (last entries)))))
+
 (defn append-entries-state [state msg]
   (let [term (:term msg)
         current (:current-term state)]
@@ -184,10 +193,13 @@
         (if (or (= (:index existing) -1)
                 (not= (:term existing) prev-term))
           s
+          ;; Raft §5.3: delete entries only on a conflict (merge-entry). The
+          ;; follower used to truncate everything after prev first, so a stale
+          ;; or reordered AppendEntries erased entries it did not mention,
+          ;; including committed ones.
           (let [entries (:entries msg)
-                base (vec (filter (fn [e] (<= (:index e) prev)) (:log s)))
-                log (merge-log base entries)
-                last-new (last-index log)
+                log (merge-log (:log s) entries)
+                last-new (last-new-index msg)
                 commit (min (:leader-commit msg) last-new)
                 s2 (assoc s
                           :log log
@@ -210,7 +222,7 @@
                 (not= (:term existing) prev-term))
           (reply-append (:id state) (:from msg) term false (last-index (:log s)))
           (reply-append (:id state) (:from msg) term true
-                        (last-index (:log (append-entries-state state msg)))))))))
+                        (last-new-index msg)))))))
 
 (defn commit-clients [state old-commit]
   (apply-committed-clients state old-commit (:commit-index state)))

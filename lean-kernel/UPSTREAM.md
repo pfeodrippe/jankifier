@@ -76,3 +76,20 @@ be.
 runtime. The Lean model in jank2lean's prelude (`jank_add`, `jank_sub`,
 `jank_mul`, ...) reproduces all 41, so the behavior is pinned exactly. If jank
 changes it, the conformance test names the rows that moved.
+
+## 2. A loop local keeps the type of its initial value
+
+**Status:** local note, not to be filed. Found 2026-12-14.
+
+```clojure
+(loop [i 0 acc 0]
+  (if (= i 4) acc (recur (inc i) (+ acc 0.5))))   ; => 0, Clojure gives 2.0
+(loop [i 0 acc 0.0]
+  (if (= i 4) acc (recur (inc i) (+ acc 0.5))))   ; => 2.0
+```
+
+A `loop` local initialized with an integer literal stays an integer, so recurring
+with a double truncates it. The same happens inside a `defn` and with `let`-bound
+inputs. For jank2lean this is a translation-soundness item (T7 in MASTER_PLAN): the
+Lean model of such a loop computes `2.0`. It must either model the truncation or
+reject loops whose recur type differs from the initial type.
