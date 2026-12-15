@@ -22,9 +22,17 @@
 (defonce loop-proof-obligations (atom []))
 (defonce cpp-raw-decls (atom []))
 (defonce cpp-raw-models (atom {}))
+;; Var models (l/defmodel): "ns/var" -> "ns/model". Wherever the translator
+;; meets the var it uses the model's definition instead: I/O boundaries,
+;; clocks, anything whose real code is outside the model.
+(defonce var-models (atom {}))
+;; Types of the fresh locals that stand for stateful calls in a theorem.
+(defonce fresh-result-types (atom {}))
 (defonce backend-available? (atom false))
 (defonce lookup-def-fn (atom (fn [_] "")))
 (defonce analyze-code-fn (atom nil))
+;; Records a source string's top-level definitions for proofs (set by host).
+(defonce capture-code-fn (atom nil))
 (defonce elab-fn
   (atom (fn [_] "error: theorem proving requires the Lean-hosted REPL (JankRepl.lean)")))
 
@@ -79,12 +87,17 @@
   (let [s (str v)]
     (subs s 2)))
 
+(defn model-key
+  "The key the translator uses for var key `k`: its registered model, if any."
+  [k]
+  (get (deref var-models) k k))
+
 (defn source-of [sym ctx]
   (let [v (resolve-in (qualified-sym sym ctx) ctx)]
     (if v
       (if (:theorem-op (meta v))
         nil
-        (let [k (var-key v)
+        (let [k (model-key (var-key v))
               src (lookup-def k)]
           (if (empty? src) nil [k src])))
       nil)))
@@ -227,7 +240,8 @@
     "jank2lean/state-exception-value" "jank2lean/state-exception-is-string"
     "jank2lean/state-exception-string" "jank2lean/state-exception-int"})
 
-(defn visit! [key seen order]
+(defn visit! [key0 seen order]
+  (let [key (model-key key0)]
   (if (or (contains? (deref seen) key)
           (contains? model-primitives key))
     nil
@@ -238,7 +252,7 @@
             ns (namespace (symbol key))]
         (doseq [dep (deps-of-form form ns)]
           (visit! dep seen order))
-        (swap! order conj [key src])))))
+        (swap! order conj [key src]))))))
 
 (defn model-order
   "Resolve the theorem's free vars, walk their captured dependencies, and return the definition-order slice as [key source] pairs."
@@ -309,9 +323,10 @@
 
 (defn resolved-key [s ctx]
   (let [v (resolve-in (qualified-sym s ctx) ctx)]
-    (if v
-      (var-key v)
-      (symbol-key s ctx))))
+    (model-key
+      (if v
+        (var-key v)
+        (symbol-key s ctx)))))
 
 (defn symbol->lean [s env]
   (if (contains-sym? s (:bound env))
@@ -526,15 +541,20 @@
 (declare infer-type)
 
 (defn eq-arg->lean [e other env]
-  (if (= "Bool" (infer-type other env))
-    (cond
-      (true? e) "true"
-      (false? e) "false"
-      :else (expr->lean e env))
-    (cond
-      (true? e) "True"
-      (false? e) "False"
-      :else (expr->lean e env))))
+  (let [other-ty (infer-type other env)]
+    (if (= "Bool" other-ty)
+      (cond
+        (true? e) "true"
+        (false? e) "false"
+        :else (expr->lean e env))
+      (cond
+        (true? e) "True"
+        (false? e) "False"
+        ;; A collection literal takes the other side's type: [x (+ x 1)]
+        ;; compared with a List Nat is a List Nat.
+        (and (coll? e) other-ty (not (coll? other)))
+          (expr->lean e env other-ty)
+        :else (expr->lean e env)))))
 
 (defn comparison->lean [op args env]
   (let [a (first args)
@@ -1201,6 +1221,7 @@
     (symbol? e)
       (let [key (resolved-key e (:ns env))]
         (or (get (:local-types env) (name e))
+            (get (deref fresh-result-types) (name e))
             (get (:types env) key
                  (if (or (= (name e) "True") (= (name e) "False")) "Prop" "Int32"))))
     (seq? e)
@@ -1248,7 +1269,9 @@
               (= opn "inc") (= opn "dec") (= opn "min") (= opn "max"))
             (if (some (fn [a] (= "Int" (infer-type a env))) args) "Int" "Int32")
           :else (let [key (resolved-key op (:ns env))]
-                  (get (:types env) key "Int32"))))
+                  (or (get (:types env) key)
+                      (schema/lean-ret-hint key (count (rest e)))
+                      "Int32"))))
     :else "Int32"))
 
 (defn stateful-op-key [op env]
@@ -1296,7 +1319,10 @@
                                     ""
                                     new-args)
                             ")")
-                  bind (str "(let (" r ", " s ") := " call "; ")]
+                  bind (str "(let (" r ", " s ") := " call "; ")
+                  rty (or (get (:types env) k)
+                          (schema/lean-ret-hint k (count new-args)))]
+              (when rty (swap! fresh-result-types assoc r rty))
               [(symbol r) (conj binds bind) s])
           :else
             (let [opn (name op)
@@ -1539,7 +1565,11 @@
             [(str/join "\n\n" chunks) (or (first (deref rets)) "Int32")])))
       (let [ret (or (schema/lean-ret-hint key 0)
                     (infer-type value env))]
-        [(str "def " (get (:names env) key (lean-name key)) " : " ret " :=\n  " (expr->lean value env))
+        [(str "def " (get (:names env) key (lean-name key)) " : " ret " :=\n  "
+              (if (and (seq? value) (= 'atom (first value)))
+                ;; (def a (atom init)): the state field holds init.
+                (expr->lean (second value) env ret)
+                (expr->lean value env ret)))
          ret]))))
 
 (defn translate-defs [order env]
@@ -1779,7 +1809,24 @@
                         (= "apply" (ir-op-name (get t2 "then"))))))
         els))))
 
-(defn ir-effects [ir ctx]
+(declare ir-global-atoms ir-atom-def?)
+
+(defn ir-global-atom-op?
+  "A swap!/reset!/deref of a top-level atom: modeled exactly as a field of the
+  threaded state, so it is not an effect the user must allow."
+  [x globals]
+  (let [source (get x "source")
+        q (when (map? source) (get source "qualified_name"))
+        op (when q (ir-last-name (name q)))
+        a (first (get x "args"))]
+    (and (contains? #{"swap!" "reset!" "deref"} op)
+         (map? a)
+         (contains? #{"var_deref" "var_ref"} (get a "kind"))
+         (contains? globals (model-key (str (get a "qualified_name")))))))
+
+(defn ir-effects
+  ([ir ctx] (ir-effects ir ctx {}))
+  ([ir ctx globals]
   (let [effects (atom [])]
     (letfn [(add-effect [kind name form]
               (swap! effects conj {:kind kind :name name :form form}))
@@ -1803,6 +1850,7 @@
                                           (= (get source "kind") "local_reference"))
                               op (if q (ir-last-name (name q)) nil)]
                           (when-not (or local?
+                                        (ir-global-atom-op? x globals)
                                         (and op (contains? pure-jank-ops op))
                                         (and q (source-of q ctx)))
                             (add-effect
@@ -1841,15 +1889,22 @@
                 (sequential? x) (doseq [v x] (walk v))
                 :else nil))]
       (walk ir))
-    (distinct (deref effects))))
+    (distinct (deref effects)))))
 
 (defn order-effects [order]
-  (reduce (fn [acc entry]
-            (let [ir (when (> (count entry) 2) (nth entry 2))
-                  ctx (namespace (symbol (first entry)))]
-              (into acc (if ir (ir-effects ir ctx) []))))
-          []
-          order))
+  (let [globals (ir-global-atoms order)]
+    (reduce (fn [acc entry]
+              (let [ir (when (> (count entry) 2) (nth entry 2))
+                    ctx (namespace (symbol (first entry)))]
+                (into acc
+                      (cond
+                        (nil? ir) []
+                        ;; (def a (atom init)): only init can have effects.
+                        (ir-atom-def? ir)
+                          (ir-effects (get (get ir "value") "args") ctx globals)
+                        :else (ir-effects ir ctx globals)))))
+            []
+            order)))
 
 (defn ir-policy-reason? [r]
   (and (string? r)
@@ -1968,6 +2023,17 @@
 (defn ir-state-field-ref [field env]
   (str (:state-var env) "." field))
 
+(defn ir-swap-call
+  "`(swap! a f args...)`'s new value: f applied to the current value `cur`
+  (a Lean expression of type `ty`) and args, translated as a normal call."
+  [f cur rest-args ty env]
+  (let [local {"kind" "local_reference" "name" "jank_cur"}
+        call {"kind" "call" "source" f "args" (into [local] rest-args)}
+        env2 (assoc env
+                    :bound (conj (:bound env) 'jank_cur)
+                    :local-types (assoc (:local-types env) "jank_cur" ty))]
+    (str "(let jank_cur := " cur "; " (ir-expr->lean call env2) ")")))
+
 (defn ir-global-mutation
   "The state field and new value of a global-atom swap!/reset! call."
   [e env]
@@ -1977,7 +2043,9 @@
             args (:args t)
             base (ir-state-field-ref field env)
             value (if (= (:op t) "reset!")
-                    (ir-expr->lean (second args) env)
+                    (ir-expr->lean (second args)
+                                   (assoc env :expect
+                                          (get (:types env) (:key t) "Int32")))
                     (let [f (second args)
                           fq (get f "qualified_name")
                           fname (when fq (ir-last-name (name fq)))
@@ -1994,7 +2062,10 @@
                                                      (ir-expr->lean x env) ")"))
                                               base
                                               rest-args)
-                        :else nil)))]
+                        ;; Any other function: (f current args...).
+                        :else (ir-swap-call f base rest-args
+                                            (get (:types env) (:key t) "Int32")
+                                            env))))]
         (when value {:field field :value value})))))
 
 (defn ir-stateful-call-key
@@ -4849,7 +4920,11 @@
               :else (ir-global-name (get e "qualified_name") env)))
 
         (or (= kind "primitive_literal") (= kind "cpp_literal"))
-          (expr->lean (get e "data") env)
+          ;; Constant collections ([] {} [1 2]) take the expected type.
+          (let [d (get e "data")]
+            (if (and (coll? d) (:expect env))
+              (expr->lean d env (:expect env))
+              (expr->lean d env)))
 
         (= kind "function")
           (ir-fn->lean e env)
@@ -5078,7 +5153,7 @@
                     (when (or (= (get x "kind") "var_ref")
                               (= (get x "kind") "var_deref"))
                       (let [q (get x "qualified_name")]
-                        (when q (swap! refs conj (str q)))))
+                        (when q (swap! refs conj (model-key (str q))))))
                     (doseq [k (keys x)]
                       (when-not (or (= k "form") (= k "value_form"))
                         (walk (get x k)))))
@@ -5312,7 +5387,11 @@
       (let [ret (or (schema/lean-ret-hint key 0)
                     (infer-type source-value env))]
         [(str "def " base-name " : " ret " :=\n  "
-              (ir-expr->lean ir-value env))
+              (if (and (map? ir-value) (= (get ir-value "kind") "call")
+                       (= (ir-call-op ir-value) "atom"))
+                ;; (def a (atom init)): the state field holds init.
+                (ir-value->lean (first (get ir-value "args")) env ret)
+                (ir-expr->lean ir-value (assoc env :expect ret))))
          ret]))))
 
 (defn ir-function-throws? [ir]

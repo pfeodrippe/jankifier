@@ -183,8 +183,10 @@
         current (:current-term state)]
     (if (< term current)
       state
+      ;; A higher term clears the vote (R2): voted-for belongs to a term.
       (let [s (assoc state
                      :current-term term
+                     :voted-for (if (> term current) -1 (:voted-for state))
                      :role :follower
                      :leader (:leader-id msg))
             prev (:prev-log-index msg)
@@ -258,6 +260,15 @@
            :votes (:votes state)
            :match match
            :next next)))
+
+(defn start-election
+  "Become a candidate for the next term. A single-node cluster elects itself
+  at once: its own vote is a majority (R6)."
+  [state]
+  (let [s (become-candidate state)]
+    (if (majority? (:peers s) (:votes s))
+      (become-leader s)
+      s)))
 
 (defn request-key [client-id request-id]
   [client-id request-id])
@@ -351,9 +362,12 @@
 
 (defn append-response-state [state term success from match-index]
   (let [s (if (> term (:current-term state))
-            (assoc state :current-term term :role :follower :leader 0)
+            (assoc state :current-term term :voted-for -1 :role :follower :leader 0)
             state)]
-    (if (or (not= (:role s) :leader) (not success))
+    ;; Only a response from this leader's own term counts. A success from an
+    ;; older term matched an older log: counting it could commit an entry
+    ;; the follower does not hold.
+    (if (or (not= (:role s) :leader) (not success) (not= term (:current-term s)))
       s
       (advance-commit (assoc s :match (assoc (:match s) from match-index))))))
 
@@ -376,8 +390,16 @@
         (assoc state :votes votes)))
     state))
 
+(defn step-down
+  "Adopt a newer term as a follower with no vote in it."
+  [state term]
+  (assoc state :current-term term :voted-for -1 :role :follower :leader 0))
+
 (defn handle-vote-response [state msg]
-  (vote-response-state state (:term msg) (:granted msg) (:from msg)))
+  (if (> (:term msg) (:current-term state))
+    ;; A newer term exists: step down (R3).
+    (step-down state (:term msg))
+    (vote-response-state state (:term msg) (:granted msg) (:from msg))))
 
 (defn commit? [state index]
   (<= index (:commit-index state)))

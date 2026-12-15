@@ -2,6 +2,8 @@
 
 #include <clang-c/Index.h>
 #include <algorithm>
+#include <pthread.h>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -635,6 +637,71 @@ namespace lean_kernel {
       }
       return data;
     }
+  }
+
+  namespace {
+    struct big_stack_call {
+      jank::runtime::object_ref fn;
+      jank::runtime::obj::persistent_hash_map_ref bindings;
+      jank::runtime::object_ref result;
+      jank::runtime::object_ref error;
+      std::string cpp_error;
+      bool failed{ false };
+      bool cpp_failed{ false };
+      /* *1 *2 *3 *e as the callee left them (the nREPL reads results there). */
+      jank::runtime::object_ref repl_vars[4];
+    };
+
+    jank::runtime::var_ref repl_var(int i) {
+      static char const *names[4]{ "*1", "*2", "*3", "*e" };
+      return jank::runtime::__rt_ctx->find_var("clojure.core", names[i]);
+    }
+
+    void *run_big_stack_call(void *p) {
+      auto *c{ static_cast<big_stack_call *>(p) };
+      jank::runtime::__rt_ctx->push_thread_bindings(c->bindings).expect_ok();
+      try {
+        c->result = c->fn.call();
+      } catch(jank::runtime::object_ref const o) {
+        c->error = o;
+        c->failed = true;
+      } catch(std::exception const &e) {
+        c->cpp_error = e.what();
+        c->cpp_failed = true;
+      }
+      for(int i{}; i < 4; ++i) {
+        c->repl_vars[i] = repl_var(i)->deref();
+      }
+      jank::runtime::__rt_ctx->pop_thread_bindings();
+      return nullptr;
+    }
+  }
+
+  jank::runtime::object_ref call_with_big_stack(jank::runtime::object_ref fn) {
+    big_stack_call c{ fn, jank::runtime::__rt_ctx->get_thread_bindings(), {}, {} };
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 1024ull * 1024ull * 1024ull);
+    pthread_t thread;
+    auto const rc{ pthread_create(&thread, &attr, run_big_stack_call, &c) };
+    pthread_attr_destroy(&attr);
+    if(rc != 0) {
+      return fn.call();
+    }
+    pthread_join(thread, nullptr);
+    for(int i{}; i < 4; ++i) {
+      auto const v{ repl_var(i) };
+      if(v->get_thread_binding().is_some()) {
+        v->set(c.repl_vars[i]).expect_ok();
+      }
+    }
+    if(c.failed) {
+      throw c.error;
+    }
+    if(c.cpp_failed) {
+      throw std::runtime_error(c.cpp_error);
+    }
+    return c.result;
   }
 
   jank::runtime::object_ref eval_file_captured(jank::runtime::object_ref path) {

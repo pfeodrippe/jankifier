@@ -782,6 +782,23 @@ before each eval, so `defn` in CIDER followed by `prove!` works in the same sess
 Standalone `lein jank repl` uses the same nREPL protocol but does **not** have the Lean
 backend; use `./nrepl.sh` for theorem checking.
 
+A plain `require` does not record a file's definitions for proofs. Load proof files with
+`(jank2lean/load! "src/raft/proof/election.jank")`. It records the sources, then requires
+the namespace with `:reload`. Evals run on a thread with a 1 GiB stack, so large proof
+files load in the REPL. When the server is ready, it is listening on port 7888. The
+"ready" line in its log is buffered, so check the port instead of the log.
+
+Replace a var with a model in proofs (the live code is unchanged):
+
+```clojure
+(defn emit! [x] (println x))          ; the real effect
+(def emitted (atom []))
+(l/defschema emitted [] [:vec :nat])
+(defn emit-model [x] (swap! emitted conj x))
+(l/defmodel emit! emit-model)         ; proofs now see emits as events
+(l/models)                            ; => {"user/emit!" "user/emit-model"}
+```
+
 ## Build and run
 
 ```sh

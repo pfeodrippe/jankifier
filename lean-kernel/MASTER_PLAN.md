@@ -353,11 +353,11 @@ SUPPORT.md marks Supported**, and they fail:
 | ID | Severity | Where | Problem |
 |---|---|---|---|
 | R1 | **Safety bug: fixed 2026-12-14** (still invisible to the model; §0) | `server.jank:55-59,79` and `44-49` | `handle!` *sends* the vote reply and only then calls `persist!`. `start-election!` broadcasts before persisting its self-vote. A crash between the send and the fsync restarts the node with `voted-for` unset in that term, so it can grant a second vote and two leaders can be elected in one term. Raft requires persisting before responding. The cluster model has no crashes, so no proof can catch this |
-| R2 | Spec deviation (liveness) | `core.jank:165-173` and `333-336` | `append-entries-state` and `append-response-state` raise `current-term` without resetting `voted-for`. A stale vote from an older term then blocks voting in the new term |
-| R3 | Spec deviation (liveness) | `core.jank:345-358` | A vote response with a higher term is ignored instead of making the node step down |
+| R2 | Spec deviation (liveness): **fixed 2026-12-14** | `core.jank:165-173` and `333-336` | `append-entries-state` and `append-response-state` raise `current-term` without resetting `voted-for`. A stale vote from an older term then blocks voting in the new term |
+| R3 | Spec deviation (liveness): **fixed 2026-12-14** | `core.jank:345-358` | A vote response with a higher term is ignored instead of making the node step down |
 | R4 | Hazard | `cluster.jank:7-8` | `node-at` falls back to `(new-state id [id])`, a **one-member cluster** whose quorum is 1. Any `set-node` at an unknown id creates a "phantom" node with its own peer set. The proofs need hypotheses or invariants to rule this out (see §6.2) |
 | R5 | Design wart | `core.jank:111-112`, `cluster.jank`, `server.jank` | ids `0` and `-1` are sentinels. A node with id 0 can never be elected, and nothing rejects such ids at construction |
-| R6 | Liveness | `cluster.jank:110-119`, `server.jank:44-49` | A single-node cluster never elects itself, because majority is only checked when a vote response arrives |
+| R6 | Liveness: **fixed 2026-12-14** | `cluster.jank:110-119`, `server.jank:44-49` | A single-node cluster never elects itself, because majority is only checked when a vote response arrives |
 | R7 | Dead and broken | `cluster.jank:201-202` | `leader` passes a map entry `[id state]` as a node id, so it always returns `nil`. It is unused, so delete it or rewrite it as `(first (leaders c))` |
 | R8 | Liveness: **fixed 2026-12-14** | `server.jank:57-58` | The election deadline is reset even when the vote is *denied*, so a stale candidate can keep others from timing out |
 | R9 | Hardening | `transport.jank:141` | Frames are parsed with `read-string`. TLS mitigates it, but use a data-only reader |
@@ -631,14 +631,16 @@ mutation pair:
 
 1. **R1 (done 2026-12-14):** `server.jank` persists every state change before any send
    (`start-election!`, every `handle!` branch, `submit!`, `submit-client!`).
-2. **R2:** reset `voted-for` to `-1` whenever a handler raises the term
-   (`append-entries-state`, `append-response-state`).
-3. **R3:** a vote response with a higher term makes the node step down (term ← t, follower,
-   `voted-for -1`).
+2. **R2 (done 2026-12-14):** reset `voted-for` to `-1` whenever a handler raises the term
+   (`append-entries-state`, `append-response-state`). `append-response-state` also ignores
+   a response from an older term (it could advance `match` from a stale success).
+3. **R3 (done 2026-12-14):** a vote response with a higher term makes the node step down
+   (term ← t, follower, `voted-for -1`). The check lives in `handle-vote-response`
+   (`step-down`), so `vote-response-state` and its lemmas keep their shape.
 4. **R5:** `new-cluster` and `new-server` reject ids `0` and `-1` (or `GoodIds` is only a
    documented precondition, if the user prefers no change).
-5. **R6:** after `become-candidate`, if `majority? peers [id]` then become leader (both
-   cluster and server).
+5. **R6 (done 2026-12-14):** `core/start-election` becomes leader at once when its own vote
+   is a majority; `server/start-election!` then sends heartbeats instead of vote requests.
 6. **R7:** delete or rewrite `cluster/leader`. **R8 (done 2026-12-14):** only a granted vote
    resets the deadline (`reset-deadline!`).
 7. **M2:** delete the repairs in `core/run` and `core/step` (the `restore-prefix`
@@ -657,13 +659,19 @@ crashes at any point, and stale or reordered messages. That means translating
 `raft.server` itself. Four generic translator features, each with tests on small
 programs before Raft uses it:
 
-- **G1. Var models (`defmodel`).** `(l/defmodel raft.server/send! model-fn)` makes the
+- **G1. Var models (`defmodel`). Done 2026-12-14** (`var_model_run`): `(l/defmodel v m)`;
+  the latest registration wins; `(l/models)` lists them. Conformance tests per model are
+  still to do.
+- *G1 as first planned:* **Var models (`defmodel`).** `(l/defmodel raft.server/send! model-fn)` makes the
   translator use `model-fn`'s body wherever `send!` is called, like `with-redefs` but in
   the translation. It generalizes `defcpp-raw` (raw C++ only) to any var. A model is an
   assumption, so each one gets a conformance test against the live boundary, the way
   `int_conformance_run` checks the integer model. Common models ship with jank2lean:
   files (`spit`/`slurp`), printing, the clock.
-- **G2. Effects as events.** A modeled effect appends an event (`[:send to msg]`,
+- **G2. Effects as events. Done 2026-12-14** for global atoms (`var_model_run`): a model
+  that appends to a global atom puts the event in `JankState`, and statements can talk
+  about effect order. Server-level events wait on G3.
+- *G2 as first planned:* **Effects as events.** A modeled effect appends an event (`[:send to msg]`,
   `[:persist id state]`) to the threaded state instead of being erased as unit (as
   `prove-with-effects!` does today). Statements can then talk about effect order:
   "no vote reply leaves before the vote is on disk".

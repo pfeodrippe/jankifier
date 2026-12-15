@@ -103,5 +103,6 @@ def main : IO Unit := do
   let _ ← timedEval "src/api_run.jank"
   let _ ← timedEval "src/int_conformance_run.jank"
   let _ ← timedEval "src/inspect_run.jank"
+  let _ ← timedEval "src/var_model_run.jank"
   let result ← timedEval "src/runtime_run.jank"
   IO.println s!"jank result: {result}"

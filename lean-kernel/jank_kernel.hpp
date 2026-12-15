@@ -29,6 +29,11 @@ namespace lean_kernel {
                                              jank::runtime::object_ref ns);
   jank::runtime::object_ref analyze_code(jank::runtime::object_ref code);
   jank::runtime::object_ref eval_file_captured(jank::runtime::object_ref path);
+  /* Call the 0-arg jank fn `fn` on a fresh thread with a 1 GiB stack, with the
+   * caller's dynamic bindings, and return its result (or rethrow its error).
+   * The translator recurses deeply on big proofs; the nREPL evaluates on
+   * future threads, whose default stack is small. */
+  jank::runtime::object_ref call_with_big_stack(jank::runtime::object_ref fn);
   jank::runtime::object_ref elab(jank::runtime::object_ref code);
 
   /* Definition registry: definitions are captured as they are evaluated, so a
