@@ -351,6 +351,9 @@
   (when (deref strict-nil?)
     (unsupported! (str "soundness: " what " (strict nil mode)"))))
 
+(def auto-fail-msg
+  "l/auto: no step closed this goal (rfl, decide, omega, simp_all, split+omega, grind). Remaining goal:")
+
 (defn note-int!
   "Record an Int32 operation whose overflow case differs from live jank:
   jank's inc, dec and quot promote past 32 bits where the Int32 model wraps
@@ -5544,8 +5547,11 @@
                 "  | (simp_all" unfold "; omega)\n"
                 (if (empty? (:auto-unfold env)) ""
                   (str "  | (simp only" unfold "; split <;> omega)\n"
-                       "  | (simp only" unfold "; repeat' split; all_goals omega)\n"))
-                "  | grind" unfold)
+                       "  | (simp only" unfold "; (repeat' split); all_goals omega)\n"))
+                "  | grind" unfold "\n"
+                ;; Last: fail showing the goal as stated, so the error and
+                ;; l/goals say where it is stuck (not grind's internals).
+                "  | fail \"" auto-fail-msg "\"")
            env])
       (= opn "decide") ["decide" env]
       (= opn "assumption") ["assumption" env]
@@ -5715,6 +5721,7 @@
 (declare prove-runtime!)
 
 (defonce lemma-registry (atom {}))
+(defonce last-model (atom nil))
 (defonce named-results (atom {}))
 
 (defn check-named!
@@ -5737,6 +5744,81 @@
                    :ms (:elapsed-ms r)
                    :lemmas (:lemmas r)}))
               (sort (keys (deref lemma-registry)))))))
+
+(defn goal-block
+  "Parse one goal of Lean's goal display: an optional `case` line, hypotheses
+  (continuation lines start with spaces), and the target after ⊢."
+  [block]
+  (let [lines (remove str/blank? (str/split block #"\n"))
+        [cs lines] (if (and (seq lines) (str/starts-with? (first lines) "case "))
+                     [(subs (first lines) 5) (rest lines)]
+                     [nil lines])]
+    (loop [ls lines hyps [] goal nil]
+      (if (empty? ls)
+        {:case cs :hyps hyps :goal goal}
+        (let [l (first ls)]
+          (cond
+            goal (recur (rest ls) hyps (str goal " " (str/trim l)))
+            (str/starts-with? l "⊢") (recur (rest ls) hyps (str/trim (subs l (count "⊢"))))
+            (and (seq hyps) (str/starts-with? l " "))
+              (recur (rest ls) (conj (pop hyps) (str (peek hyps) " " (str/trim l))) goal)
+            :else (recur (rest ls) (conj hyps (str/trim l)) goal)))))))
+
+(defn parse-goals
+  "Goals in a Lean error message (unsolved goals, or l/auto's failure)."
+  [msg]
+  (let [body (let [i (str/index-of msg "\n")] (if i (subs msg (inc i)) ""))]
+    (vec (filter :goal (map goal-block (str/split body #"\n\n"))))))
+
+(defn jank-name-map
+  "Lean identifier -> jank name, for the functions of a result's slice and
+  the symbols of its statement."
+  [deps stmt]
+  (let [fns (mapcat (fn [k] (let [s (symbol k)]
+                              [[(lean-name k) (name s)]
+                               [(lean-qualified-name k) (str s)]]))
+                    deps)
+        syms (filter symbol? (tree-seq coll? seq stmt))
+        locals (map (fn [s] [(lean-ident (name s)) (name s)]) syms)]
+    (into {} (remove (fn [[a b]] (= a b)) (concat locals fns)))))
+
+(defn render-jank
+  "Replace Lean identifiers in `s` by their jank names; drop Lean's ✝ marks
+  on inaccessible names."
+  [s names]
+  (str/replace
+    (apply str (map (fn [tok] (get names tok tok))
+                    (re-seq #"[A-Za-z_][A-Za-z0-9_']*|[^A-Za-z_]+" s)))
+    "✝" ""))
+
+(defn goals-of
+  "The unsolved goals of result `r` for statement `stmt`, rendered with jank
+  names: [{:case :hyps :goal}]."
+  [r stmt]
+  (let [names (jank-name-map (:dependencies r) stmt)
+        ds (filter (fn [d] (and (str/includes? (str (:severity d)) "error")
+                                (str/includes? (str (:message d)) "⊢")))
+                   (:diagnostics r))]
+    (vec (mapcat (fn [d]
+                   (map (fn [g]
+                          {:case (:case g)
+                           :hyps (mapv (fn [h] (render-jank h names)) (:hyps g))
+                           :goal (render-jank (:goal g) names)})
+                        (parse-goals (:message d))))
+                 ds))))
+
+(defn model-of
+  "The Lean model of the jank function `sym` (resolved in namespace `ctx`):
+  {:lean defs :structs … :names {jank-key lean-name} :model-source …
+   :assumptions … :status}. Builds it by checking the trivial `(= f f)`."
+  [sym ctx]
+  (reset! last-model nil)
+  (let [r (prove-runtime! (list 'jank2lean/eq sym sym) (list :tactics (list :rfl)) ctx)
+        m (deref last-model)]
+    (if m
+      (assoc m :status (:status r) :assumptions (:assumptions r))
+      {:status :error
+       :reason (or (:error r) (:message (first (:diagnostics r))))})))
 
 (defn register-lemma!
   "Register lemma `qname` (a qualified name string) with its statement form,
@@ -6414,6 +6496,8 @@
                               lemma-src
                              "\n\ntheorem jank_proved : " thm
                              " := " proof-code)
+              _ (reset! last-model {:lean defs :structs ssrc :names names
+                                    :model-source model-source :dependencies deps})
               cache-key (str worker "|" (name model-source) "|"
                              (pr-str (imports->vector imports)) "|" body-core)
               cached (get (deref check-cache) cache-key)]

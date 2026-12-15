@@ -44,6 +44,47 @@ changes are made, and no theorem call takes a file path.
 
 Redefining `f` in the same REPL changes the model used by the next `prove!`.
 
+### Search first, then prove
+
+The usual loop is: state a property once, search for a counterexample on the live
+code, then prove it. Here is an example with a function whose live jank behavior is
+surprising:
+
+```clojure
+(defn add32 [x] (+ x 1))
+(jl/defschema add32 [[x :u32]] :u32)
+
+(jl/defthm add32-grows (jl/forall [x :u32] (> (add32 x) x)))
+
+(jl/search! add32-grows)
+;; => {:status :counterexample, :bindings {x 2147483647}, :phase :edges, ...}
+(jl/replay *1)
+;; => {:holds? false, :calls [[(add32 2147483647) -2147483648]
+;;                            [(> -2147483648 2147483647) false]]}
+
+(jl/check! add32-grows)        ; proof fails, and the failure is searched too
+;; => {:status :error, ..., :search {:status :counterexample, :bindings {x 2147483647}}}
+(jl/goals add32-grows)         ; where the proof is stuck, in jank names
+;; => [{:hyps ["x : Int" "a : 0 ≤ x ∧ x ≤ 4294967295"], :goal "add32 x > x"}]
+(jl/explain add32-grows)       ; status, goals, search and a one-line hint
+(jl/model add32)               ; the Lean that add32 becomes
+;; => {:lean "def add32 (x : Int) : Int :=\n  (jank_add x 1)", :status :ok, ...}
+```
+
+- **`search!`** takes a `defthm` or a statement. The top-level `forall` binders get
+  edge values first (0, ±1, range ends, 2^k±1), then random values, and the
+  statement runs against the real compiled functions.
+  - A finite domain (`:bool`, `:u8`, `:i8`, or a `:gen` collection) is enumerated
+    when it fits the budget. Then `:none-found` comes with `:exhaustive? true`.
+  - A thrown exception is a counterexample (`:thrown`).
+  - Options: `:samples` (default 2000); `:gen {'binder values-or-0-arg-fn}`.
+  - A counterexample is real. `:none-found` is evidence, not proof.
+- **`check!`** searches a failed proof by itself (500 samples). It does this only
+  when the failure came from Lean and the slice has no effects, so the live code is
+  safe to call.
+- **Not searchable yet:** quantifiers under a connective (`exists`, nested
+  `forall`). These are reported as `:status :error`, not guessed.
+
 ## Where the theorems are
 
 Theorems live with the code they are about, as callable zero-argument jank functions:

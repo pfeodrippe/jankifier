@@ -226,6 +226,31 @@ oldest message.
       now cover them.
     - Next: `l/goals` with jank names, reporting which `auto` step closed a goal, and a
       useful failure message when `auto` fails. Today it shows only grind's last error.
+  - **Track F steps 2–3 (mostly done, `src/search_run.jank`, `src/jank2lean/search.jank`):**
+    - `(l/search! thm-or-stmt opts)` evaluates the statement on the live code with a
+      small interpreter, without eval or JIT, calling the real compiled functions.
+      - Edge values come first, then log-uniform random values.
+      - Finite domains are exhaustive; a throw is a counterexample. Numbers and
+        vectors are shrunk.
+      - It handles `implies` and counts how often the hypotheses held
+        (`:hyps-held`). It also handles `iff`/`eq`/`neq`, `if`/`let`/`and`/`or`/`cond`,
+        keyword lookups and macros (expanded).
+      - `exists` and quantifiers under connectives are reported as `:error`. Not done
+        yet: `search-inductive!` (step 3 of §3a).
+    - `(l/replay cex)` re-runs a counterexample and lists every call with its value.
+    - `(l/check! t)` searches a failed proof (500 samples) when the failure is Lean's
+      and the slice has no effects. The result carries `:search`.
+    - `(l/goals t)` parses Lean's goal display into `{:case :hyps :goal}`, renamed to
+      jank names (`s_add32` → `s-add32`, ✝ dropped).
+    - `(l/model f)` returns the Lean defs of `f`'s slice. `(l/explain t)` returns
+      status, goals, search and a hint.
+    - `l/auto` now ends with `fail "l/auto: no step closed this goal …"`, so the error
+      shows the goal as stated instead of grind's internals.
+    - **Bug found:** `l/auto`'s `simp only …; repeat' split; all_goals omega` parsed
+      as `repeat' (split; all_goals omega)`. That alternative never worked, and it
+      "succeeded" leaving the goal open. It is now parenthesized.
+    - Still to do from step 2: `cases-on`, and reporting which `auto` step closed a
+      goal.
   - Remaining time (224 s): 91 s of Lean checks; most of the rest is jank compiling the
     translator and test namespaces (e.g. `raft_smoke_run.jank`, a 52-line test, takes
     12 s, almost all of it compiling the Raft namespaces it requires). Next levers:
