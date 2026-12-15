@@ -1,7 +1,7 @@
 (ns jank2lean
   ;; These names are proof-statement forms here; excluding them keeps the
   ;; namespace reloadable at the REPL.
-  (:refer-clojure :exclude [assoc-in update-in split-at apply])
+  (:refer-clojure :exclude [assoc-in update-in split-at apply int])
   (:require [jank2lean.runtime :as runtime]
             [clojure.string :as str]
             [clojure.walk :as walk]))
@@ -26,6 +26,173 @@
 (def ^{:theorem-op :exists} exists
   "Theorem marker for existential quantification. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
   nil)
+
+(def ^{:theorem-op :to-int} int
+  "In a statement: a jank integer as a mathematical integer (Lean Int), so
+  arithmetic on it does not wrap. (int (:index e))"
+  nil)
+
+(def ^{:theorem-op :to-nat} nat
+  "In a statement: a mathematical integer as a natural number (negative
+  values are 0). (nat (int (:index e)))"
+  nil)
+
+(def ^{:theorem-op :len} len
+  "In a statement: the length of a collection as a natural number (jank's
+  count is a jank int)."
+  nil)
+
+(def ^{:theorem-op :in?} in?
+  "In a statement: x is an element of the collection xs. (in? x xs)"
+  nil)
+
+(def ^{:theorem-op :after} after
+  "In a statement: (after w (f args…)) is the world after running (f args…)
+  from world w (binders of type :world are worlds: every atom's value)."
+  nil)
+
+(def ^{:theorem-op :result} result
+  "In a statement: (result w (f args…)) is what (f args…) returns when run
+  from world w."
+  nil)
+
+(def ^{:theorem-op :deref-in} deref-in
+  "In a statement: (deref-in w a) is atom a's value in world w, for a global
+  atom (a def) or an atom held in a value, like (:state server)."
+  nil)
+
+(def ^{:theorem-op :heap} heap
+  "In a statement: (heap w T) is every atom of world w that holds a T value;
+  (= (heap a T) (heap b T)) says no such atom changed."
+  nil)
+
+(def ^{:jank2lean/lean "jank_doseq_preserves"} doseq-preserves
+  "Proof fact: a relation on worlds that is reflexive and transitive holds
+  across a doseq when it holds across each step:
+  (doseq-preserves r refl trans f step ps acc), the model's doseq being a
+  fold f over ps. Use it with apply after unfolding the function."
+  nil)
+
+(def ^{:theorem-op :nodup?} nodup?
+  "In a statement: the collection has no duplicate elements."
+  nil)
+
+(def ^{:theorem-op :range-from} range-from
+  "In a statement: the n natural numbers start, start+1, …
+  (range-from start n)"
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Proof steps are ordinary macro calls that evaluate to data. A step can take
+;; nested steps (evaluated) and proof terms (quoted data); these helpers build
+;; the code for both.
+;; ---------------------------------------------------------------------------
+
+(defn step-code
+  "A proof step as code. A nested vector is one goal's branch (its own
+  steps); a bare tactic name (omega, simp) is that tactic with no arguments."
+  [s]
+  (cond
+    (vector? s) (cons 'vector (map step-code s))
+    (and (symbol? s)
+         (let [v (resolve s)] (and v (:macro (meta v)))))
+      (list s)
+    :else s))
+
+(defn term-code
+  "A proof term as code that builds its data: quoted, except the steps of
+  each (by …) inside it, which are tactic forms and are evaluated."
+  [t]
+  (cond
+    (and (seq? t) (symbol? (first t)) (= (name (first t)) "by"))
+      (cons 'list (cons :jank2lean/by (map step-code (rest t))))
+    (seq? t) (cons 'list (map term-code t))
+    (vector? t) (cons 'vector (map term-code t))
+    (symbol? t) (list 'quote t)
+    (or (map? t) (set? t)) (list 'quote t)
+    :else t))
+
+(defn before-proof
+  "Split a have/obtain's arguments at the first := or :by."
+  [args]
+  (split-with (fn [x] (not (or (= x :=) (= x :by)))) args))
+
+(defn proof-how
+  "Code for what follows := (a term) or :by (steps)."
+  [after]
+  (if (= (first after) :=)
+    (list 'list :term (term-code (second after)))
+    (cons 'list (cons :steps (map step-code (rest after))))))
+
+(defn branch-code
+  "A case branch, (:ctor [binders] step …), as code."
+  [b]
+  (let [ctor (first b)
+        more (rest b)
+        binders (if (vector? (first more)) (first more) [])
+        steps (if (vector? (first more)) (rest more) more)]
+    (cons 'list (concat [:branch ctor (list 'quote binders)] (map step-code steps)))))
+
+(defn keyword-opts
+  "`[positional options]`: the options are the keys among `ks`, each
+  followed by its value."
+  [args ks]
+  (loop [as (seq args) pos [] m {}]
+    (cond
+      (empty? as) [pos m]
+      (contains? ks (first as)) (recur (drop 2 as) pos (assoc m (first as) (second as)))
+      :else (recur (rest as) (conj pos (first as)) m))))
+
+(defn lemma-def
+  "Code defining lemma var `name`: shared by deflemma and defthm."
+  [name doc stmt opts]
+  (let [by (or (get opts :proof) (get opts :by) 'jank2lean/auto)
+        steps (if (vector? by) by [by])
+        uses (map (fn [u] (list 'jank2lean/use-lemma u u)) (get opts :uses []))
+        proof (cons 'jank2lean/tactics (concat uses (map step-code steps)))]
+    (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :lemma}
+                                      (if doc {:doc doc} {})))
+          (list 'jank2lean.runtime/register-lemma!
+                (str *ns* "/" name) (list 'quote stmt) proof (str *ns*)))))
+
+(defn signature-binders
+  "A defschema-style signature, [[name type] …], as flat [name type …]."
+  [sig]
+  (vec (mapcat identity sig)))
+
+(defmacro defprop
+  "Define a named proposition, with defschema's signature:
+
+    (defprop sends-only
+      \"From world a to b only sends were added.\"
+      [[a l/World] [b l/World]]
+      (and …))
+
+  Use it like a function in statements and proofs: (sends-only a b)."
+  [name & args]
+  (let [doc (when (string? (first args)) (first args))
+        args (if doc (rest args) args)]
+    (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :spec}))
+          (list 'jank2lean.runtime/register-spec! (str *ns* "/" name)
+                (list 'quote (signature-binders (first args))) "Prop"
+                (list 'quote (second args)) (str *ns*) doc))))
+
+(defmacro defspec
+  "Define a function used only by statements and proofs (a ghost value, a
+  natural-number view): [binders] return-type body.
+
+    (defspec nidx \"An entry's index as a natural number.\"
+      [[e Entry]] :nat
+      (nat (int (:index e))))
+
+  The signature is defschema's: [[name type] …] then the return type."
+  [name & args]
+  (let [doc (when (string? (first args)) (first args))
+        args (if doc (rest args) args)]
+    (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :spec}))
+          (list 'jank2lean.runtime/register-spec! (str *ns* "/" name)
+                (list 'quote (signature-binders (first args))) (list 'quote (second args))
+                (list 'quote (nth args 2)) (str *ns*) doc))))
 
 (def ^{:theorem-op :implies} implies
   "Theorem marker for implication. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
@@ -199,6 +366,26 @@
     (when (sequential? keys) (runtime/notify-changed! keys))
     ns-sym))
 
+(defn reload-forms!
+  "REPL: re-evaluate only the top-level definitions named `names` from source
+  file `path`, in its namespace and in file order. After editing a few
+  functions of a large namespace (the translator) this recompiles only them;
+  a full reload recompiles every function, and each is compiled again on its
+  first call, which takes minutes."
+  [path names]
+  (let [code (slurp path)
+        ns-sym (second (read-string code))
+        wanted (set (map name names))]
+    (binding [*ns* (the-ns ns-sym)]
+      (let [forms (read-string (str "[" code "]"))
+            picked (filter (fn [f] (and (seq? f) (symbol? (first f))
+                                        (contains? #{"defn" "defn-" "def" "defmacro"} (name (first f)))
+                                        (symbol? (second f))
+                                        (contains? wanted (name (second f)))))
+                           (rest forms))]
+        (doseq [f picked] (eval f))
+        (mapv second picked)))))
+
 (defmacro search!
   "Search the Lean model for a counterexample to `stmt`, a (forall [x T ...]
   body), before trying to prove it. `domains` maps each binder to candidate
@@ -303,20 +490,25 @@
   (list 'list :have (list 'quote name) theorem proof))
 
 (defmacro deflemma
-  "Define a named lemma: a statement and its proof, registered for reuse.
+  "Define a named lemma, proved once per check and referred to by name:
 
-    (deflemma get-id-lemma
-      (forall [nodes \"List (Int32 × RaftState)\" id Int32 d RaftState] ...)
-      (tactics ...))
+    (deflemma found-const
+      \"Entries without index i leave the accumulator as it was.\"
+      (forall [xs [:vec Entry] i :i32 acc Entry] …)
+      :proof [(intro xs i acc h) …])
 
-  A proof that needs it says `(use-lemma h get-id-lemma)`. Each check proves
-  every lemma it uses once, as a named Lean theorem, and refers to it by name,
-  instead of re-proving it at every use as `have-theorem` does. Lemmas may use
-  other lemmas. `(prove-lemma! get-id-lemma)` checks one on its own."
-  [name stmt proof]
-  (list 'def name
-        (list 'jank2lean.runtime/register-lemma!
-              (str *ns* "/" name) (list 'quote stmt) proof (str *ns*))))
+  Other proofs use it like a function: (found-const xs i acc h). Options:
+  `:proof` (or `:by`), a step or a vector of steps (default `auto`), and
+  `:uses [lemma …]`. The older (deflemma name stmt proof-form) still works.
+  `(check! found-const)` checks one on its own."
+  [name & args]
+  (let [doc (when (string? (first args)) (first args))
+        args (if doc (rest args) args)]
+    (if (and (= 2 (count args)) (not (keyword? (second args))))
+      (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :lemma}))
+            (list 'jank2lean.runtime/register-lemma!
+                  (str *ns* "/" name) (list 'quote (first args)) (second args) (str *ns*)))
+      (lemma-def name doc (first args) (clojure.core/apply hash-map (rest args))))))
 
 (def auto
   "The default proof: introduce the binders, then try rfl, decide, omega,
@@ -334,22 +526,14 @@
 
     (check! add32-adds-one)   ; => result map, also recorded for (status)
 
-  Options: `:by` is a proof form or a vector of proof forms (default `auto`);
-  `:uses [lemma ...]` brings proved theorems/lemmas into scope as hypotheses
-  named like the lemma. A defthm is also a lemma: other proofs can
-  `:uses` it or `(use-lemma h it)` it."
+  Options: `:proof` (or `:by`) is a step or a vector of steps (default
+  `auto`); `:uses [lemma ...]` brings proved theorems/lemmas into scope as
+  hypotheses named like the lemma. A defthm is also a lemma: other proofs can
+  call it like a function."
   [name & args]
   (let [doc (when (string? (first args)) (first args))
-        args (if doc (rest args) args)
-        stmt (first args)
-        opts (clojure.core/apply hash-map (rest args))
-        by (get opts :by 'jank2lean/auto)
-        steps (if (vector? by) by [by])
-        uses (map (fn [u] (list 'jank2lean/use-lemma u u)) (get opts :uses []))
-        proof (cons 'jank2lean/tactics (concat uses steps))]
-    (list 'def name
-          (list 'jank2lean.runtime/register-lemma!
-                (str *ns* "/" name) (list 'quote stmt) proof (str *ns*)))))
+        args (if doc (rest args) args)]
+    (lemma-def name doc (first args) (clojure.core/apply hash-map (rest args)))))
 
 (defn check!
   "Check a theorem defined with `defthm` (or a `deflemma`). Returns the
@@ -583,11 +767,14 @@
         effects nil "" (list 'quote theorem) proof (str *ns*)))
 
 (defmacro by-cases
-  "Split on `prop`, naming the hypothesis `h`, and apply the same proof forms
-  to both branches."
+  "Split on `prop`, naming the hypothesis `h`. With proof forms, apply them
+  to both branches; without, the two goals follow as branches:
+  (by-cases h (< a b)) [steps for a < b] [steps for not]."
   [h prop & forms]
-  (list 'list :by-cases (list 'quote h) (list 'quote prop)
-        (cons 'list (cons :tactics forms))))
+  (if (seq forms)
+    (list 'list :by-cases (list 'quote h) (list 'quote prop)
+          (cons 'list (cons :tactics forms)))
+    (list 'list :by-cases-plain (list 'quote h) (list 'quote prop))))
 
 (defmacro by-cases-with
   "Split on `prop`, naming the hypothesis `h`, with a separate proof form for
@@ -658,6 +845,11 @@
   [& names]
   (cons 'list (cons :subst (map (fn [n] (list 'quote n)) names))))
 
+(defmacro clear
+  "Remove hypotheses from the context: (clear ih h)."
+  [& names]
+  (cons 'list (cons :clear (map (fn [n] (list 'quote n)) names))))
+
 (defmacro rfl
   "Close the goal by reflexivity."
   []
@@ -704,9 +896,12 @@
   (cons 'list (cons :all-goals forms)))
 
 (defmacro split
-  "Split the goal (if/match/and/iff) into subgoals."
-  []
-  (list 'list :split))
+  "Split the goal (if/match/and/iff) into subgoals; (split :at h) splits the
+  if/match in hypothesis h."
+  [& args]
+  (if (= (first args) :at)
+    (list 'list :split-at-plain (list 'quote (second args)))
+    (list 'list :split)))
 
 (defmacro split-ifs
   "Case-split every if-then-else in the goal."
@@ -714,27 +909,70 @@
   (list 'list :split-ifs))
 
 (defmacro apply
-  "Apply the term `term` to the goal."
+  "Apply the proof term `term` to the goal, leaving its premises as goals."
   [term]
-  (list 'list :apply (list 'quote term)))
+  (list 'list :apply (term-code term)))
 
 (defmacro exact
-  "Close the goal with the jank term `term`."
+  "Close the goal with the proof term `term`: a lemma called like a function,
+  a hypothesis, [a b] for an and/exists, (fn [x hx] …), (by step …)."
   [term]
-  (list 'list :exact (list 'quote term)))
+  (list 'list :exact (term-code term)))
+
+(defmacro refine
+  "Like exact, with ?_ holes left as goals: (refine [ha ?_])."
+  [term]
+  (list 'list :refine (term-code term)))
+
+(defmacro specialize
+  "Replace hypothesis h by h applied to arguments: (specialize (h x hx))."
+  [term]
+  (list 'list :specialize (term-code term)))
+
+(defmacro witness
+  "Prove an exists goal by naming the witnesses: (witness x y)."
+  [& terms]
+  (cons 'list (cons :exists-intro (map term-code terms))))
+
+(defmacro show
+  "State the goal in an equal form: (show (= a b))."
+  [ty]
+  (list 'list :show (list 'quote ty)))
+
+(defmacro obtain
+  "Destructure a fact into names, like let destructuring:
+
+    (obtain [a b] := term)            ; and / exists
+    (obtain (or h1 h2) := term)       ; or: one goal per case
+    (obtain [p hp] T :by step …)      ; state T, prove it, destructure it"
+  [pat & more]
+  (let [[before after] (before-proof more)]
+    (list 'list :obtain (list 'quote pat) (list 'quote (first before)) (proof-how after))))
 
 (defmacro have
-  "Introduce a local hypothesis `name` of type `type`, proved by the proof form `proof`."
-  [name type proof]
-  (list 'list :have
-        (list 'quote name)
-        (list 'quote type)
-        proof))
+  "Add a fact named `name`:
+
+    (have h (< a b) := term)
+    (have h (< a b) :by step …)
+    (have h := term)
+
+  The older (have name type proof-form) still works."
+  [name & more]
+  (if (some (fn [x] (or (= x :=) (= x :by))) more)
+    (let [[before after] (before-proof more)]
+      (list 'list :have2 (list 'quote name) (list 'quote (first before)) (proof-how after)))
+    (list 'list :have
+          (list 'quote name)
+          (list 'quote (first more))
+          (second more))))
 
 (defmacro cases
-  "Case-split on a local variable or hypothesis."
-  [x]
-  (list 'list :cases (list 'quote x)))
+  "Case-split on a value or hypothesis. With branches, each is
+  (:ctor [names] step …): (cases xs (:nil auto) (:cons [y ys] …))."
+  [x & branches]
+  (if (seq branches)
+    (cons 'list (cons :cases-of (cons (term-code x) (map branch-code branches))))
+    (list 'list :cases (list 'quote x))))
 
 (defmacro rcases
   "Destruct hypothesis `hyp` using the patterns in the vector `pats`, for example (rcases h [rfl rfl])."
@@ -744,12 +982,18 @@
         (list 'quote pats)))
 
 (defmacro induction
-  "Induct using the function `fname` and its generated `.induct` principle. `vars` is one jank name or a vector of names; each following form is an induction-case."
-  [vars fname & cases]
-  (cons 'list
-        (cons :induction
-              (cons (list 'quote vars)
-                    (cons (list 'quote fname) cases)))))
+  "Induction. (induction xs :generalizing [acc] (:nil step …) (:cons [x xs ih]
+  step …)); or, by a function's induction principle, (induction vars f case …)."
+  [vars & more]
+  (if (and (seq more) (symbol? (first more)))
+    (cons 'list
+          (cons :induction
+                (cons (list 'quote vars)
+                      (cons (list 'quote (first more)) (rest more)))))
+    (let [gen (if (= (first more) :generalizing) (second more) [])
+          branches (if (= (first more) :generalizing) (drop 2 more) more)]
+      (cons 'list (concat [:induction-of (term-code vars) (list 'quote gen)]
+                          (map branch-code branches))))))
 
 (defmacro induction-case
   "One case of an induction. `case-name` is a symbol, `binders` is a vector of case binders, and the remaining forms are the case proof."
@@ -760,9 +1004,24 @@
         (cons 'jank2lean/tactics body)))
 
 (defmacro simp
-  "Simplify the goal with the given lemmas or local hypotheses."
+  "Simplify. (simp), (simp [lemma …]), (simp :only [lemma …]), with
+  :at h / :at [h1 :goal] / :at :all, and :using term (simpa). A lemma is a
+  lemma var, a hypothesis, a definition to unfold, (<- rule), or a Lean
+  library fact (List/foldl). The older (simp a b) still works."
   [& args]
-  (cons 'list (cons :simp (map (fn [a] (list 'quote a)) args))))
+  (if (some (fn [a] (or (keyword? a) (vector? a))) args)
+    (let [[pos m] (keyword-opts args #{:only :at :using})
+          only (get m :only)
+          lemmas (cond (vector? only) only
+                       (vector? (first pos)) (first pos)
+                       :else pos)]
+      (list 'list :simp2
+            (list 'hash-map
+                  :lemmas (cons 'vector (map term-code lemmas))
+                  :only (vector? only)
+                  :at (list 'quote (get m :at))
+                  :using (term-code (get m :using)))))
+    (cons 'list (cons :simp (map (fn [a] (list 'quote a)) args)))))
 
 (defmacro simp-only
   "Simplify the goal using only the given lemmas or local hypotheses."
@@ -770,14 +1029,43 @@
   (cons 'list (cons :simp-only (map (fn [a] (list 'quote a)) args))))
 
 (defmacro rw
-  "Rewrite the goal with the given terms, left to right."
-  [& terms]
-  (cons 'list (cons :rw (map (fn [a] (list 'quote a)) terms))))
+  "Rewrite with equations: (rw [h (<- lemma) …]) or (rw [h] :at hx). The
+  older (rw a b) still works. Inside a proof term, (rw h t) is t rewritten
+  with h."
+  [& args]
+  (if (vector? (first args))
+    (let [[pos m] (keyword-opts args #{:at})]
+      (list 'list :rewrite (cons 'vector (map term-code (first pos)))
+            (list 'quote (get m :at))))
+    (cons 'list (cons :rw (map (fn [a] (list 'quote a)) args)))))
 
 (defmacro unfold
-  "Unfold the named definitions in the goal."
+  "Unfold the named definitions in the goal, or with :at in a hypothesis."
   [& names]
-  (cons 'list (cons :unfold (map (fn [n] (list 'quote n)) names))))
+  (if (some (fn [a] (= a :at)) names)
+    (let [[pos m] (keyword-opts names #{:at})]
+      (list 'list :unfold2 (list 'quote (vec pos)) (list 'quote (get m :at))))
+    (cons 'list (cons :unfold (map (fn [n] (list 'quote n)) names)))))
+
+(defmacro left "Prove an or goal by its left side." [] (list 'list :left))
+(defmacro right "Prove an or goal by its right side." [] (list 'list :right))
+(defmacro exfalso "Prove the goal by proving False." [] (list 'list :exfalso))
+(defmacro trivial "Close a trivial goal." [] (list 'list :trivial))
+(defmacro symm "Swap the sides of an equality goal." [] (list 'list :symm))
+(defmacro congr
+  "Reduce f a = f b to a = b, `n` levels deep (default: all)."
+  [& n]
+  (cons 'list (cons :congr n)))
+
+(defmacro then
+  "Run the first step, then each following step on every goal it leaves."
+  [& steps]
+  (cons 'list (cons :then (map step-code steps))))
+
+(defmacro first-of
+  "The first of the alternatives (a step or a vector of steps) that works."
+  [& alternatives]
+  (cons 'list (cons :first-of (map step-code alternatives))))
 
 (defmacro unfold-at
   "Unfold the named definitions in hypothesis `hyp`."

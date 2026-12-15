@@ -106,6 +106,64 @@ unsafe def sharedEnvFor (importsK : String) (base : Environment) (shared : Strin
     hostLock.atomically (sharedEnvCache.modify (·.insert key env))
     return .ok env
 
+/-! Blocks. A check may be a sequence of blocks, each started by a line
+`-- jank-block`: the model, then each spec and lemma, then the check itself
+(the last block). The environment after each block is kept, keyed by the
+environment it was elaborated on and the block's exact text, so a block is
+elaborated once and every later check that starts the same way reuses it:
+editing a lemma re-elaborates that lemma and what follows it, nothing before.
+Each chain starts from the shared prelude environment, so a check sees only
+its own blocks, whatever ran before it. -/
+
+/-- Chain roots: one id per (imports, shared prelude), compared by exact text. -/
+initialize chainRoots : IO.Ref (Std.HashMap String Nat) ← IO.mkRef {}
+/-- (environment id, block text) ↦ (id, environment after the block). -/
+initialize blockCache : IO.Ref (Std.HashMap (Nat × String) (Nat × Environment)) ← IO.mkRef {}
+initialize blockCounter : IO.Ref Nat ← IO.mkRef 0
+
+/-- Kept environments share most of their data; past this many the cache
+starts over (every block is then elaborated again once). -/
+def blockCacheLimit : Nat := 4096
+
+def nextBlockId : IO Nat := blockCounter.modifyGet fun n => (n + 1, n + 1)
+
+def chainRootFor (key : String) : IO Nat := do
+  match (← chainRoots.get).get? key with
+  | some id => return id
+  | none =>
+    let id ← nextBlockId
+    hostLock.atomically (chainRoots.modify (·.insert key id))
+    return id
+
+/-- The blocks of a check, as (line of its first line in the check, text).
+A check without `-- jank-block` lines is one block. -/
+def splitBlocks (source : String) : Array (Nat × String) := Id.run do
+  let mut out : Array (Nat × String) := #[]
+  let mut cur : Array String := #[]
+  let mut start := 1
+  let mut i := 1
+  for l in source.splitOn "\n" do
+    if l == "-- jank-block" then
+      if !cur.isEmpty then out := out.push (start, "\n".intercalate cur.toList)
+      cur := #[]
+      start := i + 1
+    else
+      cur := cur.push l
+    i := i + 1
+  if !cur.isEmpty then out := out.push (start, "\n".intercalate cur.toList)
+  return out
+
+/-- Diagnostics of a block, with lines counted in the whole check. -/
+def blockDiagnostics (messages : MessageLog) (start : Nat) : IO (Array JankDiagnostic) :=
+  messages.toArray.mapM fun m => do
+    let d : JankDiagnostic := {
+      severity := m.severity.toString,
+      message := ← m.data.toString,
+      line := m.pos.line + start - 1,
+      column := m.pos.column
+    }
+    return d
+
 def escapeEdnString (s : String) : String :=
   s.toList.foldl (fun acc c =>
     acc ++ match c with
@@ -147,29 +205,46 @@ unsafe def jankElabHost (request : String) : IO String := do
   let base ← baseEnvFor imports
   let mut env := base
   let mut source := source
+  let mut rootKey := importsKey imports
   if let some (shared, check) := splitShared source then
     match ← sharedEnvFor (importsKey imports) base shared with
     | .ok e =>
       env := e
       source := check
+      rootKey := rootKey ++ "\n" ++ shared
     | .error msg => return errorResponse msg
   let opts : Options := Elab.async.set {} false
-  let (newEnv, messages) ← Lean.Elab.process source env opts (some "<jank-generated>")
-  let diagnostics : Array JankDiagnostic ← messages.toArray.mapM fun m => do
-    let d : JankDiagnostic := {
-      severity := m.severity.toString,
-      message := ← m.data.toString,
-      line := m.pos.line,
-      column := m.pos.column
-    }
-    return d
+  let blocks := splitBlocks source
+  let some (checkStart, check) := blocks.back? | return errorResponse "empty check"
+  -- Every block before the check: the kept environment, or elaborate it once.
+  let mut chain ← chainRootFor rootKey
+  let mut blockDiags : Array JankDiagnostic := #[]
+  for (start, text) in blocks.pop do
+    match (← blockCache.get).get? (chain, text) with
+    | some (id, e) =>
+      chain := id
+      env := e
+    | none =>
+      let (e, messages) ← Lean.Elab.process text env opts (some "<jank-generated>")
+      let ds ← blockDiagnostics messages start
+      blockDiags := blockDiags ++ ds
+      if ds.any (fun d => d.severity == "error") then
+        return responseToEdn { status := "error", diagnostics := blockDiags }
+      let id ← nextBlockId
+      hostLock.atomically do
+        if (← blockCache.get).size ≥ blockCacheLimit then blockCache.set {}
+        blockCache.modify (·.insert (chain, text) (id, e))
+      chain := id
+      env := e
+  let (newEnv, messages) ← Lean.Elab.process check env opts (some "<jank-generated>")
+  let diagnostics := blockDiags ++ (← blockDiagnostics messages checkStart)
   let hasError := diagnostics.any fun d => d.severity == "error"
   -- Soundness audit: a check is `ok` only when the generated theorem exists,
   -- was not elaborated with kernel checking disabled, and depends on no axiom
   -- outside the standard three. `sorry` (sorryAx) and user `axiom`s fail here.
   let audit : Array JankDiagnostic × Array Name :=
     if hasError then (#[], #[]) else
-    match checkTheoremName source with
+    match checkTheoremName check with
     | none => (#[{ severity := "error",
                    message := "soundness audit: generated source has no check namespace" }], #[])
     | some thm =>

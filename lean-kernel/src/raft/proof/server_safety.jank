@@ -1,0 +1,115 @@
+(ns raft.proof.server-safety
+  "Why a broadcast keeps R1 (persist before responding): raft.server's
+  broadcast-append! only sends, and every send carries the state the server
+  holds, which it has just persisted. Lemmas about the real broadcast-append!
+  run in the world of raft.proof.world, checked by Lean."
+  (:require [jank2lean :as l]
+            [raft.server :as server]
+            [raft.proof.model]
+            [raft.proof.world :as w]))
+
+(l/defprop sends-only
+  "From world a to world b the server only sent: the RaftState atoms are as
+  they were, and the event log grew by :send events, each carrying the state
+  in the server's atom."
+  [[srv Server] [a :world] [b :world]]
+  (and (= (l/heap b RaftState) (l/heap a RaftState))
+       (l/exists [xs [:vec WorldEvent]]
+         (and (= (l/deref-in b w/events) (concat (l/deref-in a w/events) xs))
+              (l/forall [e :in xs]
+                (and (= (:kind e) :send)
+                     (= (:state e) (l/deref-in a (:state srv)))))))))
+
+(l/deflemma sends-only-refl
+  "Doing nothing only sends."
+  (l/forall [srv Server a :world] (sends-only srv a a))
+  :proof
+  [(l/intro srv a)
+   (l/exact [rfl [] (by l/simp) (by l/simp)])])
+
+(l/deflemma sends-only-trans
+  "Sending, then sending again, only sends."
+  (l/forall [srv Server a :world b :world c :world]
+    (l/implies (sends-only srv a b) (sends-only srv b c)
+      (sends-only srv a c)))
+  :proof
+  [(l/intro srv a b c h1 h2)
+   (l/obtain [same1 xs1 grew1 sent1] := h1)
+   (l/obtain [same2 xs2 grew2 sent2] := h2)
+   (l/refine [(.trans same2 same1) (concat xs1 xs2)
+              (by (l/rw [grew2 grew1 List/append-assoc])) ?_])
+   (l/intro e he)
+   (l/obtain (or he he) := (.mp List/mem-append he))
+   [(l/exact (sent1 e he))]
+   [(l/obtain [kind state] := (sent2 e he))
+    (l/exact [kind (.trans state (by (l/rw [same1])))])]])
+
+(l/deflemma send-sends-only
+  "A send only sends."
+  (l/forall [a :world srv Server to :i32 m Message]
+    (sends-only srv a (l/after a (w/send-model srv to m))))
+  :proof
+  [(l/intro a srv to m)
+   (l/refine [rfl _ rfl ?_])
+   (l/intro e he)
+   (l/simp :at he)
+   (l/subst he)
+   (l/exact [rfl rfl])])
+
+(l/deflemma broadcast-sends-only
+  "broadcast-append! only sends: one AppendEntries per peer, each carrying
+  the server's state."
+  (l/forall [a :world srv Server]
+    (sends-only srv a (l/after a (server/broadcast-append! srv))))
+  :proof
+  [(l/intro a srv)
+   (l/unfold server/broadcast-append!)
+   l/dsimp
+   (l/apply (l/doseq-preserves (sends-only srv) (sends-only-refl srv) (sends-only-trans srv)))
+   (l/intro acc p)
+   l/dsimp
+   l/split
+   [(l/exact (send-sends-only _ _ _ _))]
+   [(l/exact (sends-only-refl _ _))]])
+
+(l/deflemma durable-sends
+  "Sends that carry the persisted vote state keep durability as it was."
+  (l/forall [xs [:vec WorldEvent] acc Durable]
+    (l/implies (l/forall [e :in xs]
+                 (and (= (:kind e) :send)
+                      (= (:current-term (:state e)) (:term acc))
+                      (= (:voted-for (:state e)) (:voted-for acc))))
+      (= (:ok (reduce w/durable-step acc xs)) (:ok acc))))
+  :proof
+  [(l/intro xs acc sends)
+   (l/induction xs :generalizing [acc]
+     (:nil l/rfl)
+     (:cons [e es ih]
+       (l/obtain [kind term voted] := (sends e (by l/simp)))
+       (l/simp :only [List/foldl])
+       (l/have step (= (w/durable-step acc e) acc)
+         :by (l/unfold w/durable-step)
+             (l/have not-persist (not (= (:kind e) :persist)) :by (l/rw [kind]) l/decide)
+             (l/simp [not-persist term voted]))
+       (l/rw [step])
+       (l/exact (ih acc (fn [x hx] (sends x (by (l/simp [hx]))))))))])
+
+(l/deflemma durable-broadcast
+  "A broadcast after the state is on disk leaves durability as it was."
+  (l/forall [a :world srv Server acc Durable]
+    (l/implies
+      (= (:term (reduce w/durable-step acc (l/deref-in a w/events)))
+         (:current-term (l/deref-in a (:state srv))))
+      (= (:voted-for (reduce w/durable-step acc (l/deref-in a w/events)))
+         (:voted-for (l/deref-in a (:state srv))))
+      (= (:ok (reduce w/durable-step acc
+                      (l/deref-in (l/after a (server/broadcast-append! srv)) w/events)))
+         (:ok (reduce w/durable-step acc (l/deref-in a w/events))))))
+  :proof
+  [(l/intro a srv acc term voted)
+   (l/obtain [_ xs grew sent] := (broadcast-sends-only a srv))
+   (l/rw [grew List/foldl-append])
+   (l/apply durable-sends)
+   (l/intro e he)
+   (l/obtain [kind state] := (sent e he))
+   (l/exact [kind (by (l/rw [state term])) (by (l/rw [state voted]))])])

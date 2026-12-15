@@ -726,7 +726,7 @@ The fixed code has no counterexample on the same domains, and both properties ar
 proved for it: R1 for vote and AppendEntries replies (`server_proofs`), and follower
 log safety (`raft-log-safety`). Log safety says that on a contiguous, non-negative log,
 an AppendEntries whose entries follow `prev-log-index` and conflict with nothing removes no entry.
-Its list facts are in `src/raft/proof/log_safety.lean`.
+Its proof, with every list fact about `entry-at` and `merge-log`, is jank (`src/raft/proof/log_safety.jank`).
 
 The node level of G4 is done (`crash.jank`): one server runs any sequence of
 deliveries and election timeouts, and may crash after any prefix of a handler's

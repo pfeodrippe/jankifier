@@ -721,12 +721,16 @@ jank proof forms above.
   R1 is proved at the server: a vote reply (and an AppendEntries reply) leaves
   only with the vote state already persisted. The pre-R1 order (reply, then
   persist) fails the same statement, and `l/search!` finds a concrete vote
-  that leaves before it is durable.
-- `src/raft/proof/log_proofs.jank` + `log_safety.lean` — follower log safety
+  that leaves before it is durable. `src/raft/proof/server_safety.jank` proves,
+  in jank, that a leader's `broadcast-append!` only sends, each send carrying
+  the state just persisted: statements about worlds (`[w :world]`,
+  `(l/after w (f …))`, `(l/deref-in w atom)`, `(l/heap w T)`).
+- `src/raft/proof/log_proofs.jank` + `log_safety.jank` — follower log safety
   (Raft §5.3) for the real `raft.core/append-entries-state`: on a contiguous log,
-  an AppendEntries that conflicts with nothing removes no entry. The list facts
-  are Lean over the translated functions, passed as the check's context; the case
-  split over the handler is jank. `l/search!` finds the pre-fix truncating handler
+  an AppendEntries that conflicts with nothing removes no entry. The whole proof
+  is jank: `l/deflemma`s about `entry-at` and `merge-log` (a valid log's indices
+  are a range, merging a valid batch only appends past the log's end), then the
+  case split over the handler. `l/search!` finds the pre-fix truncating handler
   erasing committed entries.
 - `src/raft/proof/crash.jank` + `crash_safety.lean` — one server that may crash
   after any prefix of a handler's I/O and restart from its last persisted state.
