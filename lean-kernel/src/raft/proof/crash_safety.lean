@@ -399,13 +399,22 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
           dsimp only
           split <;> (try split) <;> simp [reply_append]
         · by_cases h4 : step.msg.type = JankKw.mk "append-entries-response"
-          · have hev : (act__state S st step false).1 =
-                Handled.mk [WorldEvent.mk (JankKw.mk "persist") st.id [] (handle_append_response st step.msg)]
-                  (handle_append_response st step.msg) := by
-              simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-                send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3, h4]
-            rw [hev]
-            exact evok_persist _ _ _ [] (ar_extends st step.msg) (by simp)
+          · have hx := ar_extends st step.msg
+            simp [act__state, model_server__state, handle_bang__state, persist_model__state,
+              send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3, h4]
+            split
+            · -- the leader backed off: it sends the follower AppendEntries again
+              apply evok_persist _ _ _ _ hx
+              intro e he
+              simp at he
+              subst he
+              refine ⟨rfl, ?_⟩
+              intro m hm
+              simp at hm
+              subst hm
+              refine ⟨by apply voteat_none <;> simp [append_msg, append_request], ?_⟩
+              simp [append_msg, append_request, hx.1]
+            · exact evok_persist _ _ _ [] hx (by simp)
           · have hev : (act__state S st step false).1 = Handled.mk [] st := by
               simp [act__state, model_server__state, handle_bang__state, persist_model__state,
                 send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3, h4]

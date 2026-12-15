@@ -360,6 +360,11 @@
   (advance-commit-to state
                      (commit-candidate (:peers state) (:match state))))
 
+;; The index of the next entry the leader sends peer: its guess for the peer,
+;; or just past its own log.
+(defn next-index [state peer]
+  (get (:next state) peer (inc (last-index (:log state)))))
+
 (defn append-response-state [state term success from match-index]
   (let [s (if (> term (:current-term state))
             (assoc state :current-term term :voted-for -1 :role :follower :leader 0)
@@ -367,9 +372,20 @@
     ;; Only a response from this leader's own term counts. A success from an
     ;; older term matched an older log: counting it could commit an entry
     ;; the follower does not hold.
-    (if (or (not= (:role s) :leader) (not success) (not= term (:current-term s)))
+    (if (or (not= (:role s) :leader) (not= term (:current-term s)))
       s
-      (advance-commit (assoc s :match (assoc (:match s) from match-index))))))
+      (if success
+        (advance-commit (assoc s
+                               :match (assoc (:match s) from match-index)
+                               :next (assoc (:next s) from (inc match-index))))
+        ;; Raft §5.3: the follower lacks the entry before next, so the leader
+        ;; backs off and sends from earlier. The rejection carries the
+        ;; follower's last index: go straight past it, but back at least one
+        ;; and never below 1. next used to stay where the election put it,
+        ;; so a follower behind the new leader never caught up.
+        (assoc s :next (assoc (:next s) from
+                              (max 1 (min (dec (next-index s from))
+                                          (inc match-index)))))))))
 
 (defn handle-append-response [state msg]
   (append-response-state state (:term msg) (:success msg)

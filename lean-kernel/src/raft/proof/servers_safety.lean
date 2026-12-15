@@ -385,6 +385,15 @@ theorem advance_commit_fields (s : RaftState) :
   dsimp only
   split <;> simp [apply_committed_clients]
 
+theorem good_advance (net : List Message) (st X : RaftState) (h : Good net st)
+    (h1 : X.role = st.role) (h2 : X.voted_for = st.voted_for) (h3 : X.id = st.id)
+    (h4 : X.peers = st.peers) (h5 : X.votes = st.votes) (h6 : X.current_term = st.current_term) :
+    Good net (advance_commit X) := by
+  obtain ⟨k1, k2, k3, k4⟩ := advance_commit_keeps X
+  obtain ⟨k5, k6⟩ := advance_commit_fields X
+  exact good_congr h (k5.trans h1) (k3.trans h2) (k1.trans h3) (k4.trans h4) (k6.trans h5)
+    (k2.trans h6)
+
 theorem good_ar (net : List Message) (st : RaftState) (msg : Message) (h : Good net st) :
     Good net (handle_append_response st msg) := by
   unfold handle_append_response append_response_state
@@ -396,11 +405,11 @@ theorem good_ar (net : List Message) (st : RaftState) (msg : Message) (h : Good 
     · rename_i hc
       simp at hc
   · simp only [hlt, if_false]
-    split
-    · exact h
-    · obtain ⟨k1, k2, k3, k4⟩ := advance_commit_keeps { st with match_ := jank_assoc st.match_ msg.from_ msg.match_index }
-      obtain ⟨k5, k6⟩ := advance_commit_fields { st with match_ := jank_assoc st.match_ msg.from_ msg.match_index }
-      apply good_congr h <;> simp [k1, k2, k3, k4, k5, k6]
+    split <;> (try split) <;> (try split) <;>
+      first
+      | exact h
+      | (apply good_advance net st _ h <;> simp)
+      | (apply good_congr h <;> simp)
 
 /-- A real handler keeps Good, given that a delivered message is on the
 network and addressed to the node. -/

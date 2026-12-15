@@ -746,6 +746,10 @@ jank proof forms above.
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term
   itself).
+- `src/raft/proof/catchup.jank` — a follower that falls behind a new leader.
+  `l/search!` found it never caught up: the leader's next index never backed
+  off after a rejection (R10). After the fix the same search finds the run where
+  it catches up.
 - `src/global_atom_run.jank` — top-level `(def counter (atom 0))` state is
   threaded explicitly through `swap!`/`reset!`/`deref` and through stateful
   function calls; universal kernel-checked theorems cover direct, cross-call,

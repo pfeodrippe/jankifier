@@ -361,6 +361,7 @@ SUPPORT.md marks Supported**, and they fail:
 | R7 | Dead and broken | `cluster.jank:201-202` | `leader` passes a map entry `[id state]` as a node id, so it always returns `nil`. It is unused, so delete it or rewrite it as `(first (leaders c))` |
 | R8 | Liveness: **fixed 2026-12-14** | `server.jank:57-58` | The election deadline is reset even when the vote is *denied*, so a stale candidate can keep others from timing out |
 | R9 | Hardening | `transport.jank:141` | Frames are parsed with `read-string`. TLS mitigates it, but use a data-only reader |
+| R10 | Liveness: **fixed 2026-12-15** (found by `l/search!` on the cluster model, `catchup.jank`) | `core.jank` `append-response-state`, `server.jank` `handle!`, `cluster.jank` `deliver-append-response` | A leader's next index for a peer stayed where its election put it. A follower missing an earlier entry rejected every AppendEntries, and the leader never sent from further back, so it never caught up. Now a rejection in the leader's term backs off (past the follower's last index, at least one back, never below 1) and the leader sends again at once; a success sets next past the match |
 
 ### 2.5 The Raft model and proofs
 
@@ -735,6 +736,11 @@ crash-safe voting is proved over every state, sequence and crash point
 (`raft-crash-vote-safety`, `crash_safety.lean`): each persist extends the disk's
 (term, vote), and each send carries only votes already on disk.
 
+Clients are in both models: a node also runs the real `submit!`, so logs grow, and
+every proof above holds with client commands in the runs. The search on the cluster
+then found R10 (a follower behind a new leader never caught up): the run in
+`catchup.jank` reaches node 3 getting the entry only after the fix.
+
 The cluster level is done for election (`servers.jank`): nodes running the real
 server code, a network of every message ever sent (loss, duplication and
 reordering), crashes anywhere. T-state holds for the real code
@@ -745,8 +751,28 @@ is about raft.server, which applications run, not the simulation. T-history
 holds too (`raft-servers-election-safety-history`): a leader of a term after any
 actions and one of that term after any more actions are one node. Each node only
 moves forward: its disk extends, and every vote it sends later is no older than
-its disk's term and, in that term, for its disk's candidate. Still open: log
-matching and leader completeness over AppendEntries, and the client path.
+its disk's term and, in that term, for its disk's candidate.
+
+Next, log safety on the same cluster (clients are in it), in this order:
+
+1. **One sender of AppendEntries per term.** Only a leader sends AppendEntries,
+   and a leader voted for itself in its term. So count an AppendEntries from c in
+   term t as c's vote for c in t (`crash/vote-of`), and add to the node invariant
+   that a candidate or leader voted for itself. `one-vote-per-term?` then still
+   holds, and two senders of AppendEntries in one term are one node, from the
+   network alone (quorum intersection over granted votes, as in `leaders_across`).
+2. **Entries of term t come from the leader of t.** Every entry in any log or
+   message with term t was appended by the one node that sent AppendEntries in t
+   (`submit!` is the only place entries are made, and only by a leader), and a
+   leader never removes entries while it leads (Leader Append-Only).
+3. **Log Matching** over every log in the system: node memories and disks, and
+   the fragments AppendEntries carry (prev entry plus entries). If two of them
+   hold an entry with the same index and term, they agree on every entry up to
+   it. Steps: append by the leader (a fresh (index, term)), merge by a follower
+   after the prev check (`merge-entry`), crash (the disk is an older log).
+   Needs well-formed logs: indices 0..n in order, as `merge-entry` keeps them
+   when the fragment is contiguous from prev + 1.
+4. **Leader Completeness**, then State Machine Safety over `commit-index`.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 
