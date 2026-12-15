@@ -353,7 +353,17 @@ The definition stays unannotated; the schema produces:
 def add32 (x : UInt32) : UInt32 := x + 1
 ```
 
-and wrapping is checked by the kernel:
+and wrapping *at that width* is checked by the kernel.
+
+> **Caveat (T6, open).** A schema is not enforced by jank at runtime, and live jank
+> arithmetic does not wrap at the schema's width: it wraps at 32 bits when both
+> operands fit in an `Int32` and at 64 bits otherwise. So `(add32 4294967295)` is
+> `4294967296` in jank while the model proves `0`. Only `:i32` (and the untyped
+> default) match live code on overflow. Results under other widths describe
+> C++-compiled code with that type, not the dynamic jank function. Every such
+> result says so in `:assumptions` (`width: …`). See MASTER_PLAN §0.
+
+Output:
 
 ```text
 runtime-int32: :ok

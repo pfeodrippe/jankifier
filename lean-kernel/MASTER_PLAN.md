@@ -122,6 +122,41 @@ oldest message.
     - Stage 2 (lemmas and model defs content-addressed in the shared env, proved once per
       session) comes when Raft composition needs it. Today Raft checks total 46 s with a
       159 ms median, so the immediate value is composition, not speed.
+  - **T6 found (open; needs a decision).** Machine-width schemas do not match live jank.
+    - jank wraps integer arithmetic at 32 bits when both operands fit in `Int32` and at
+      64 bits otherwise. A schema is not enforced at runtime.
+    - So `(add32 4294967295)` with `[[x :u32]] :u32` is `4294967296` in jank, while the
+      model proves `0`.
+    - `:i64` diverges at `2147483647 + 1`: jank gives `-2147483648`, the model `2147483648`.
+    - `:u8`/`:u16`/`:u32`/`:u64`/`:i8`/`:i16`/`:i64` all diverge on overflow. Only `:i32`
+      and the untyped default match.
+    - Mitigation in place: every result whose model uses one of those widths carries a
+      `width: …` assumption. README and SUPPORT are corrected.
+    - Fix options:
+      - (a) Model the live semantics: a `jank_add` that wraps at 32 bits when both
+        operands fit in `Int32`, else at 64 bits. Width schemas then become input
+        preconditions, and a function whose result leaves its declared range is reported.
+      - (b) Keep width schemas as "C++-compiled semantics", labeled. Proofs about dynamic
+        code under them do not hold.
+      - (c) Fix jank upstream to Clojure semantics (64-bit longs; overflow throws or
+        promotes), then model that.
+    - **Decided (2026-12-14, by the user): (a), model live jank.** Report the hybrid
+      upstream as a jank bug.
+    - Implementation plan:
+      1. Prelude: a `JankInt` model of jank's integer (an `Int64` value), with
+         `jank_add`/`jank_sub`/`jank_mul`/`jank_inc`/`jank_dec` that use 32-bit wrapping
+         (sign-extended) when both operands fit in `Int32`, else 64-bit wrapping.
+         Confirm the exact rules (mul, div, neg, mixed operands, the `small_integer`
+         boundary) with a runtime probe table before writing them.
+      2. Width schemas (`:u8`…`:u64`, `:i8`, `:i16`, `:i64`) translate to `JankInt` plus a
+         range precondition on inputs. A `defschema` return width becomes a proof
+         obligation (`result in range`) that is checked, not assumed.
+      3. `:i32` keeps `Int32`: it already matches live code, because both operands always fit.
+      4. Lemmas: `jank_add` equals plain `+` when the operands and result fit, so most proofs
+         are unchanged after `simp [jank_add_of_fits]`.
+      5. Update `int32_run`/`int_width_run`: the wrap tests become runtime-faithful
+         statements, e.g. `(add32 4294967295) = 4294967296`. The search runner
+         (`l/search!`) uses the same rules, so search and proof agree.
   - Track F step 1 done (`src/api_run.jank`):
     - `(l/defthm name doc? stmt :by … :uses […])` defines a theorem as data; it is also a
       lemma, so others can `:uses` it.
