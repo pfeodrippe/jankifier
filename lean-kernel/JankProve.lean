@@ -68,6 +68,7 @@ def main : IO Unit := do
   let _ ← timedEval "src/raft/core.jank"
   let _ ← timedEval "src/raft/proof/proofs.jank"
   let _ ← timedEval "src/raft/proof/mutation_run.jank"
+  let _ ← timedEval "src/raft_sim_run.jank"
   let _ ← timedEval "src/raft_vote_run.jank"
   let _ ← timedEval "src/cpp_alloc_run.jank"
   let _ ← timedEval "src/cpp_compound_run.jank"

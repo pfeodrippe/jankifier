@@ -350,3 +350,125 @@
         r (run-sample body {:ns (:ns cex) :trace trace} (:bindings cex))]
     (merge {:holds? (:holds? r) :calls (deref trace)}
            (when (:thrown r) {:thrown (:thrown r)}))))
+
+;; ---------------------------------------------------------------------------
+;; Searching action sequences (protocols, stateful code)
+;; ---------------------------------------------------------------------------
+
+(defn enabled? [spec world action]
+  (boolean (some (fn [a] (= a action)) ((:actions spec) world))))
+
+(defn run-trace
+  "Run `trace` from a fresh world; actions that are not enabled when reached
+  are skipped. Returns {:world w :ran [actions run] :failed-at i :thrown msg}
+  where :failed-at is the index (in :ran) of the first invariant violation."
+  [spec trace]
+  (loop [w ((:init spec)) ts trace ran []]
+    (if (empty? ts)
+      {:world w :ran ran}
+      (let [a (first ts)]
+        (if-not (enabled? spec w a)
+          (recur w (rest ts) ran)
+          (let [r (try
+                    {:world ((:step spec) w a)}
+                    (catch cpp/jank.runtime.object_ref e
+                      {:world w :thrown (if (exinfo? e) (ex-message e) (str e))})
+                    (catch :default _
+                      {:world w :thrown "C++ exception (no message)"}))
+                ran (conj ran a)]
+            (cond
+              (:thrown r) {:world w :ran ran :failed-at (dec (count ran)) :thrown (:thrown r)}
+              (not ((:invariant spec) (:world r))) {:world (:world r) :ran ran
+                                                     :failed-at (dec (count ran))}
+              :else (recur (:world r) (rest ts) ran))))))))
+
+(defn fails? [spec trace]
+  (boolean (:failed-at (run-trace spec trace))))
+
+(defn shrink-trace
+  "Remove actions (and simplify them with :simplify, if given) while the
+  trace still fails."
+  [spec trace]
+  (let [simplify (or (:simplify spec) (fn [_] []))]
+    (loop [t (vec trace) i 0 rounds 0]
+      (cond
+        (>= rounds 400) t
+        (>= i (count t)) t
+        :else
+        (let [dropped (vec (concat (subvec t 0 i) (subvec t (inc i))))]
+          (if (fails? spec dropped)
+            (recur dropped 0 (inc rounds))
+            (let [simpler (first (filter (fn [a2] (fails? spec (assoc t i a2)))
+                                         (simplify (nth t i))))]
+              (if simpler
+                (recur (assoc t i simpler) 0 (inc rounds))
+                (recur t (inc i) (inc rounds))))))))))
+
+(defn search-trace
+  "Random-walk search over action sequences of a stateful system.
+
+  spec: {:init      (fn [] world)            fresh world, nothing shared
+         :actions   (fn [world] [action ..]) enabled actions (repeat one to weight it)
+         :step      (fn [world action] world')
+         :invariant (fn [world] bool)
+         :describe  (fn [world] data)        optional, for the report
+         :simplify  (fn [action] [simpler ..]) optional, for shrinking
+         :depth 12 :runs 2000}
+
+  A thrown exception in :step is a failure too. Returns {:status
+  :counterexample :trace [...] :violation ...} with the trace shrunk, or
+  {:status :none-found :runs n :steps m}."
+  [spec]
+  (let [depth (get spec :depth 12)
+        runs (get spec :runs 2000)
+        describe (or (:describe spec) (fn [_] nil))
+        start (rt/now-ns)]
+    (loop [run 0 steps 0]
+      (if (>= run runs)
+        {:status :none-found :runs runs :steps steps :depth depth
+         :elapsed-ms (quot (- (rt/now-ns) start) 1000000)}
+        (let [walk (loop [w ((:init spec)) d 0 trace []]
+                     (let [acts (when (< d depth) ((:actions spec) w))]
+                       (if (empty? acts)
+                         {:trace trace :steps d}
+                         (let [a (rand-nth (vec acts))
+                               r (try
+                                   {:world ((:step spec) w a)}
+                                   (catch cpp/jank.runtime.object_ref e
+                                     {:thrown (if (exinfo? e) (ex-message e) (str e))})
+                                   (catch :default _
+                                     {:thrown "C++ exception (no message)"}))
+                               trace (conj trace a)]
+                           (cond
+                             (:thrown r) {:trace trace :steps (inc d) :failed true}
+                             (not ((:invariant spec) (:world r)))
+                               {:trace trace :steps (inc d) :failed true}
+                             :else (recur (:world r) (inc d) trace))))))]
+          (if (:failed walk)
+            (let [small (shrink-trace spec (:trace walk))
+                  r (run-trace spec small)]
+              (merge {:status :counterexample
+                      :trace (:ran r)
+                      :found-trace-length (count (:trace walk))
+                      :violation (describe (:world r))
+                      :runs (inc run)
+                      :steps (+ steps (:steps walk))
+                      :elapsed-ms (quot (- (rt/now-ns) start) 1000000)}
+                     (when (:thrown r) {:thrown (:thrown r)})))
+            (recur (inc run) (+ steps (:steps walk)))))))))
+
+(defn replay-trace
+  "Run a trace step by step: [{:action a :state (describe world) :ok? bool}]."
+  [spec trace]
+  (let [describe (or (:describe spec) (fn [_] nil))]
+    (loop [w ((:init spec)) ts trace out []]
+      (if (empty? ts)
+        out
+        (let [a (first ts)]
+          (if-not (enabled? spec w a)
+            (recur w (rest ts) (conj out {:action a :skipped true}))
+            (let [w2 ((:step spec) w a)
+                  ok ((:invariant spec) w2)]
+              (if ok
+                (recur w2 (rest ts) (conj out {:action a :ok? true}))
+                (conj out {:action a :ok? false :violation (describe w2)})))))))))

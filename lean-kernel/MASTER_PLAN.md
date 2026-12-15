@@ -251,6 +251,36 @@ oldest message.
       "succeeded" leaving the goal open. It is now parenthesized.
     - Still to do from step 2: `cases-on`, and reporting which `auto` step closed a
       goal.
+  - **R1 found by search on the live code, then fixed (2026-12-14).**
+    - `(l/search-trace! spec)` is a generic random-walk search over action
+      sequences of a stateful system. Spec keys: `:init :actions :step :invariant`,
+      plus optional `:describe :simplify`. A throw is a failure. Failing traces are
+      shrunk by deleting and simplifying actions. `(l/replay-trace spec trace)` runs
+      a trace step by step.
+    - `src/raft/sim.jank` is a deterministic simulation of the **real**
+      `raft.server`/`raft.core`.
+      - Only `send!` and `persist!` are replaced (`with-redefs`): an in-flight
+        multiset (any order, drops) and a simulated disk.
+      - Any action can crash its node at its k-th I/O call, after which the node
+        restarts from disk. Timeouts are adversarial.
+      - Properties: vote safety (no voter grants two candidates in one term) and
+        election safety (at most one leader per term, over the whole run).
+    - On the unfixed server the search found two leaders in term 1 after 34 runs
+      (0.6 s), shrunk to 6 steps. The cause: node 3 sends its grant, crashes before
+      persisting, restarts with no vote, and grants the other candidate.
+    - Fix in `server.jank`: persist before any send, in `start-election!`, every
+      `handle!` branch, `submit!` and `submit-client!`. The leader also persisted
+      after broadcasting new entries, which could lose a committed entry if it
+      crashed.
+    - Also fixed R8: only a granted vote resets the election deadline.
+    - `src/raft_sim_run.jank`: the fixed server is clean on 1000 runs for each
+      property; the old send-first code, kept as a mutant, is caught every run.
+      After the fix, 8000 probe runs (96k steps) were clean.
+    - Next for Raft:
+      - R2/R3 are spec deviations in `core.jank`; they are liveness issues, so the
+        safety search cannot see them.
+      - Add a log-safety property (state machine safety) to the search.
+      - Extend the cluster model with crashes so the proofs cover R1's class (§6.4).
   - Remaining time (224 s): 91 s of Lean checks; most of the rest is jank compiling the
     translator and test namespaces (e.g. `raft_smoke_run.jank`, a 52-line test, takes
     12 s, almost all of it compiling the Raft namespaces it requires). Next levers:
@@ -333,14 +363,14 @@ SUPPORT.md marks Supported**, and they fail:
 
 | ID | Severity | Where | Problem |
 |---|---|---|---|
-| R1 | **Safety bug** | `server.jank:55-59,79` and `44-49` | `handle!` *sends* the vote reply and only then calls `persist!`. `start-election!` broadcasts before persisting its self-vote. A crash between the send and the fsync restarts the node with `voted-for` unset in that term, so it can grant a second vote and two leaders can be elected in one term. Raft requires persisting before responding. The cluster model has no crashes, so no proof can catch this |
+| R1 | **Safety bug: fixed 2026-12-14, found by `search-trace!`** | `server.jank:55-59,79` and `44-49` | `handle!` *sends* the vote reply and only then calls `persist!`. `start-election!` broadcasts before persisting its self-vote. A crash between the send and the fsync restarts the node with `voted-for` unset in that term, so it can grant a second vote and two leaders can be elected in one term. Raft requires persisting before responding. The cluster model has no crashes, so no proof can catch this |
 | R2 | Spec deviation (liveness) | `core.jank:165-173` and `333-336` | `append-entries-state` and `append-response-state` raise `current-term` without resetting `voted-for`. A stale vote from an older term then blocks voting in the new term |
 | R3 | Spec deviation (liveness) | `core.jank:345-358` | A vote response with a higher term is ignored instead of making the node step down |
 | R4 | Hazard | `cluster.jank:7-8` | `node-at` falls back to `(new-state id [id])`, a **one-member cluster** whose quorum is 1. Any `set-node` at an unknown id creates a "phantom" node with its own peer set. The proofs need hypotheses or invariants to rule this out (see §6.2) |
 | R5 | Design wart | `core.jank:111-112`, `cluster.jank`, `server.jank` | ids `0` and `-1` are sentinels. A node with id 0 can never be elected, and nothing rejects such ids at construction |
 | R6 | Liveness | `cluster.jank:110-119`, `server.jank:44-49` | A single-node cluster never elects itself, because majority is only checked when a vote response arrives |
 | R7 | Dead and broken | `cluster.jank:201-202` | `leader` passes a map entry `[id state]` as a node id, so it always returns `nil`. It is unused, so delete it or rewrite it as `(first (leaders c))` |
-| R8 | Liveness | `server.jank:57-58` | The election deadline is reset even when the vote is *denied*, so a stale candidate can keep others from timing out |
+| R8 | Liveness: **fixed 2026-12-14** | `server.jank:57-58` | The election deadline is reset even when the vote is *denied*, so a stale candidate can keep others from timing out |
 | R9 | Hardening | `transport.jank:141` | Frames are parsed with `read-string`. TLS mitigates it, but use a data-only reader |
 
 ### 2.5 The Raft model and proofs

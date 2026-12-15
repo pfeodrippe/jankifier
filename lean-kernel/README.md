@@ -85,6 +85,23 @@ surprising:
 - **Not searchable yet:** quantifiers under a connective (`exists`, nested
   `forall`). These are reported as `:status :error`, not guessed.
 
+For stateful code and protocols, `search-trace!` searches action sequences.
+`src/raft/sim.jank` runs the real `raft.server` with only `send!` and `persist!`
+simulated. Each node can crash at any I/O call and restart from disk. That is how
+the Raft double-vote bug (R1) was found:
+
+```clojure
+(jl/search-trace! (raft.sim/spec [1 2 3] raft.sim/election-safety? {:runs 1000}))
+;; on the old server: {:status :counterexample,
+;;  :trace [[:timeout 2 nil] [:deliver {:type :request-vote, :from 2, :to 3, ...} 1]
+;;          [:timeout 1 nil] [:deliver {... :from 1, :to 3 ...} nil] ...],
+;;  :violation {:two-leaders [[1 #{1 2}]] ...}}
+```
+
+The spec is `{:init :actions :step :invariant}`, plus optional `:describe` and
+`:simplify`. A failing trace is shrunk, and `(jl/replay-trace spec trace)` runs it
+step by step.
+
 ## Where the theorems are
 
 Theorems live with the code they are about, as callable zero-argument jank functions:

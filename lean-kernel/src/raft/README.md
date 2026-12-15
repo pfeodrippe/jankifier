@@ -14,6 +14,9 @@ This is a runnable, deterministic Raft implementation plus a proof slice.
 - `storage.jank` — durable append log integration (fsync through
   `durable.jank`).
 - `client.jank` — submit/read/leader helpers.
+- `sim.jank` — deterministic simulation of the real server for search: only
+  `send!`/`persist!` are simulated, and nodes crash at any I/O call and restart
+  from disk. Used by `src/raft_sim_run.jank`.
 - `proofs.jank` — jank2lean theorems over the live vote-counting functions in
   `core.jank`; the library design does not depend on these proofs.
 
@@ -41,6 +44,20 @@ This is a runnable, deterministic Raft implementation plus a proof slice.
 - exhaustive register-model linearizability checker for concurrent histories
 - 25-round soak with concurrent writes/read, drops/duplicates, and repeated
   leader partitions
+
+## Search coverage
+
+`src/raft_sim_run.jank` searches the live server with `jank2lean/search-trace!`
+for vote safety (no voter grants two candidates in one term) and election safety
+(at most one leader per term). Its adversary drops and reorders messages, injects
+timeouts, and crashes nodes at any I/O call.
+
+It found a real bug, now fixed. The server used to send a vote reply, or a
+candidate's vote requests, *before* persisting the vote. A crash between the two
+restarted the node with no record of its vote, so it could vote again in the same
+term and elect two leaders. The server now persists every state change before
+sending anything that depends on it. The old ordering stays in the test as a
+mutant that the search must catch.
 
 ## Proof coverage
 

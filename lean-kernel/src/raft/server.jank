@@ -41,12 +41,22 @@
       (when (not= p (:id server))
         (send! server p (cluster/append-msg s p))))))
 
+;; Every state change is persisted before any message that depends on it
+;; leaves the node (Raft's "persist before responding"). Sending first let a
+;; crash between the send and the fsync forget a granted vote, so a restarted
+;; node could vote twice in one term and elect two leaders (R1; found by
+;; search on this code, see src/raft_sim_run.jank).
+
 (defn start-election! [server now]
   (swap! (:state server) core/become-candidate)
   (reset! (:election-deadline server) (+ now (:election-timeout server)))
-  (broadcast-vote! server)
   (persist! server)
+  (broadcast-vote! server)
   nil)
+
+(defn reset-deadline! [server]
+  (reset! (:election-deadline server)
+          (+ ((:clock server)) (:election-timeout server))))
 
 (defn handle! [server msg]
   (let [state (:state server)]
@@ -54,29 +64,33 @@
       :request-vote
       (let [r (core/handle-request-vote (deref state) msg)]
         (reset! state (:state r))
-        (reset! (:election-deadline server)
-                (+ ((:clock server)) (:election-timeout server)))
+        ;; Only a granted vote defers our own election (R8): a denied stale
+        ;; candidate must not keep us from timing out.
+        (when (:granted (:reply r))
+          (reset-deadline! server))
+        (persist! server)
         (send! server (:from msg) (:reply r)))
 
       :request-vote-response
       (let [s (core/handle-vote-response (deref state) msg)]
         (reset! state s)
+        (persist! server)
         (when (= (:role s) :leader)
           (broadcast-append! server)))
 
       :append-entries
       (let [r (core/handle-append-entries (deref state) msg)]
         (reset! state (:state r))
-        (reset! (:election-deadline server)
-                (+ ((:clock server)) (:election-timeout server)))
+        (reset-deadline! server)
+        (persist! server)
         (send! server (:from msg) (:reply r)))
 
       :append-entries-response
       (let [s (core/handle-append-response (deref state) msg)]
-        (reset! state s))
+        (reset! state s)
+        (persist! server))
 
       nil)
-    (persist! server)
     nil))
 
 (defn stop! [server]
@@ -121,8 +135,8 @@
       (let [s2 (core/append-client-command s client-id request-id command)]
         (when (not= s s2)
           (reset! (:state server) s2)
-          (broadcast-append! server)
-          (persist! server))
+          (persist! server)
+          (broadcast-append! server))
         true)
       false)))
 
@@ -134,8 +148,8 @@
     (if (= (:role s) :leader)
       (do
         (reset! (:state server) (core/append-command s command))
-        (broadcast-append! server)
         (persist! server)
+        (broadcast-append! server)
         true)
       false)))
 
