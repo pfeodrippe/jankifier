@@ -564,6 +564,15 @@ measurement in B0.
 
 ## 6. Track C: Raft election safety, redesigned
 
+**Direction (user, 2026-12-14).** The Raft code is a real library that real
+applications can use: real transport, a durable log, crash recovery, a clean API.
+The proofs are taken *from that code*, not from a model written beside it. The
+hand-written network in `raft.cluster` let three real server bugs (R1, R8, the lost
+committed entry) pass every proof, because the server, its I/O order and crashes were
+never translated. So the target is the translated `raft.server` with its I/O
+boundaries modeled (§6.4). The translator features this needs are generic (G1–G4 in
+§6.4), so any jank codebase with atoms and I/O can use them.
+
 ### 6.1 Target theorems (precise)
 
 Here `exec` is a new **live** cluster function (also used by tests) that folds a
@@ -620,9 +629,8 @@ on `i ≠ j`, which makes the two sets disjoint, so no classical reasoning is ne
 In this order, each change with a runtime regression test and, where relevant, a
 mutation pair:
 
-1. **R1:** in `server.jank`, `reset!` the state, then `persist!`, then `send!`; in `start-election!`, persist
-   before broadcasting. Test: make `persist!` throw (unwritable path) and assert that no
-   reply was sent.
+1. **R1 (done 2026-12-14):** `server.jank` persists every state change before any send
+   (`start-election!`, every `handle!` branch, `submit!`, `submit-client!`).
 2. **R2:** reset `voted-for` to `-1` whenever a handler raises the term
    (`append-entries-state`, `append-response-state`).
 3. **R3:** a vote response with a higher term makes the node step down (term ← t, follower,
@@ -631,7 +639,8 @@ mutation pair:
    documented precondition, if the user prefers no change).
 5. **R6:** after `become-candidate`, if `majority? peers [id]` then become leader (both
    cluster and server).
-6. **R7:** delete or rewrite `cluster/leader`. **R8:** reset the deadline only when the vote is granted.
+6. **R7:** delete or rewrite `cluster/leader`. **R8 (done 2026-12-14):** only a granted vote
+   resets the deadline (`reset-deadline!`).
 7. **M2:** delete the repairs in `core/run` and `core/step` (the `restore-prefix`
    and `voted-for` patch, and the `max` clamp), or keep the functions but prove the repairs are no-ops and
    restate the SUPPORT.md rows as wrapper properties. Recommendation: delete them, and
@@ -641,30 +650,52 @@ Effect on the 180 existing Raft proofs: the term and vote handlers change shape.
 and repair them in this phase. The VE and NI proofs mostly see `role` and `id`, so they
 should be robust.
 
-### 6.4 Generalize the model (fixes M1); do this before new lemmas
+### 6.4 Translate the server, with its I/O modeled (fixes M1); do this before new lemmas
 
-In `cluster.jank`:
-- Extract `(deliver-msg c msg)`, the current dispatch, and make
-  `deliver-one c = deliver-msg (pop-head c) (first msgs)`. Existing behaviour and concrete
-  traces stay identical.
-- Add `deliver-at c k` (remove the k-th message, move it to `events`, dispatch it), `drop-at c k`,
-  `dup-at c k`, `crash c i` / `recover c i` (edit `:down`), and `restart c i` (reset volatile fields: role
-  follower, `votes []`, `leader 0`, empty `match`/`next`; keep `current-term`, `voted-for` and the log, as
-  persisted under R1's discipline).
-- Add `exec c actions` (§6.1). Out-of-range indices are no-ops.
-- Retarget the per-handler lemmas to `deliver-msg c msg` with the hypotheses
-  `msg ∈ messages` (or events), `response-logged?` and `MsgIn`. Then `deliver-one` and `deliver-at`
-  are each a two-line corollary.
+The model must contain what the known bugs need: the order of sends and disk writes,
+crashes at any point, and stale or reordered messages. That means translating
+`raft.server` itself. Four generic translator features, each with tests on small
+programs before Raft uses it:
 
-### 6.5 Test the invariant before proving it
+- **G1. Var models (`defmodel`).** `(l/defmodel raft.server/send! model-fn)` makes the
+  translator use `model-fn`'s body wherever `send!` is called, like `with-redefs` but in
+  the translation. It generalizes `defcpp-raw` (raw C++ only) to any var. A model is an
+  assumption, so each one gets a conformance test against the live boundary, the way
+  `int_conformance_run` checks the integer model. Common models ship with jank2lean:
+  files (`spit`/`slurp`), printing, the clock.
+- **G2. Effects as events.** A modeled effect appends an event (`[:send to msg]`,
+  `[:persist id state]`) to the threaded state instead of being erased as unit (as
+  `prove-with-effects!` does today). Statements can then talk about effect order:
+  "no vote reply leaves before the vote is on disk".
+- **G3. Atoms reachable from arguments.** Global `def` atoms are threaded today.
+  `raft.server` keeps its atoms in the server map (`(:state server)`), the usual
+  component style in Clojure. The translator must thread atoms that are reached
+  through a map argument.
+- **G4. Crashes.** Atoms are memory; modeled durable state (the disk events) survives.
+  A crash action resets a server's atoms to their constructor values and restores
+  from its last persisted state. A crash can happen between any two effects.
 
-Add a `src/raft_inv_fuzz_run.jank` test. It generates random action vectors (3- and 5-node clusters,
-lengths up to 200, all action kinds, seeded and reproducible) and asserts every
-executable `Inv` conjunct after every step, plus T-state directly. Run 10k executions.
-A violation means either a bug in the code or an invariant that is wrong; both are far
-cheaper to find here than mid-proof. Keep the test as a regression test, and run the
-same predicates inside `raft_chaos_run` and `raft_soak_run` against the real servers'
-states.
+Then `exec` (§6.1) folds actions over a world of translated servers:
+`[:tick i] [:deliver k] [:drop k] [:dup k] [:crash i] [:client i cmd]`, where
+`[:deliver k]` runs the real `handle!` on the k-th in-flight message. Out-of-range
+indices are no-ops. `raft.cluster` stays only while existing proofs use it; the
+election and log theorems are restated over `exec` on the server.
+
+### 6.5 Search the model in Lean before proving
+
+Before writing lemmas, Lean searches the model for counterexamples to `Inv` and to
+the target theorems: evaluate them over every action vector up to a small bound
+(`decide`, or compiled evaluation for speed), then Plausible for longer random
+vectors. Nothing runs outside Lean.
+
+Acceptance test for the model, with the old code as mutants:
+- old `handle!` (send before persist): Lean finds two leaders in one term (R1);
+- old `append-entries-state` (truncate after `prev-log-index`): Lean finds a
+  committed entry being replaced;
+- the fixed code: no counterexample within the bound.
+
+If the model cannot exhibit these two bugs, it is still missing something, and no
+proof over it should be trusted for this bug class.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 
@@ -711,10 +742,11 @@ should be documented as "safety-neutral", not mistaken for a passing mutation te
 
 ### 6.8 Done means
 T-state, T-reach, T-history and the corollaries are `:ok`, with axioms ⊆ the allowed set.
-All mutants are `:error`, the fuzz test is green, and SUPPORT.md "Election safety" is
-Supported with its scope stated: *the simulator's actions (elect, deliver-at, drop,
-dup, crash, recover, restart, client); the server's glue (persistence order,
-transport) is covered by tests, and formally later by Track D's effect traces*.
+All mutants are `:error`, the Lean search finds R1 and the lost committed entry on
+their mutants (§6.5), and SUPPORT.md "Election safety" is Supported with its scope
+stated: *the translated `raft.server` under `exec`'s actions (tick, deliver, drop,
+dup, crash, client), with `send!`/`persist!` modeled by conformance-tested models
+(G1); the real transport and fsync are the trusted boundary*.
 
 ---
 
@@ -968,7 +1000,7 @@ design)** as a terminal status for rows that are correct to reject. Proposed tri
 | Log matching → Leader completeness → State-machine safety | Supported; same `Inv` method, adding log invariants (Log Matching, prefix-commit, leader completeness) | after C |
 | Membership changes (joint consensus) | Implement joint consensus, then extend `Inv` to configurations | after SMS |
 | Liveness | Bounded liveness first ("with no drops and one timeout, a leader exists within N deliveries"), then fairness over scheduler oracles | D3.7 |
-| Production hardening | Nightly soak, `exec`-driven adversarial fuzzing (§6.5) and Elle checks on the histories | ongoing |
+| Production hardening | Nightly soak of the real library and Elle checks on its histories (runtime tests of the library, not a substitute for §6.5) | ongoing |
 | Arbitrary real projects | Follows from D1 and D2 | D |
 
 ---
@@ -980,7 +1012,7 @@ design)** as a terminal status for rows that are correct to reject. Proposed tri
 | **M0** (first session) | Checkpoint commit (user's call); `tools/JankTry.lean`; A4 oracle; A1 axiom audit; timing CSV | Non-zero exit on unexpected status; the S1 and S2 probes are `:error`; baseline times recorded |
 | **M1** | Fix or downgrade the 7 hidden failures; A2 policy rejections for T1–T3; A5 | 0 unexpected; T-probes are `:error` |
 | **M2** | B1 stages 1–2 (lemma library, content-addressed model); B2 `defprop`; B3 split and parallel runner | Re-checking one lemma takes under 10 s; full run time measurably below 322 s |
-| **M3** | §6.3 code fixes; §6.4 model generalization; §6.5 fuzz test | Fuzz test green with 10k executions; existing Raft proofs repaired |
+| **M3** | §6.3 code fixes; §6.4 G1–G4 and the translated server; §6.5 Lean search | Lean finds R1 and the lost committed entry on their mutants, nothing on the fixed code; existing Raft proofs repaired |
 | **M4** | §6.6 proofs; §6.7 mutants; SUPPORT.md and README updates (fix M7, restate M2 rows) | §6.8 met |
 | **M5** | B1 stage 3 (oleans), B4 disk cache; A3 differential testing | Warm full run about 60 s; A3 in the manifest |
 | **M6+** | Track D (D1 → D2 on `raft.core` → D3 ladder); Track E Raft rows | Rows move to Supported one at a time, each with tests and mutants |
