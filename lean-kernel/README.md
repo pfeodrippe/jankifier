@@ -743,7 +743,11 @@ jank proof forms above.
   timeouts, client commands and crashes, two leaders of one term are one node, at the same
   point of a run and across time (a leader after any actions and one after
   any more actions). The network agrees: every AppendEntries ever sent in a
-  term came from one node (`raft-servers-one-sender-per-term`). `l/search!`
+  term came from one node (`raft-servers-one-sender-per-term`). And an entry is
+  fixed by its term and index: two entries with the same term and index, in
+  any node's log or any message, are the same entry
+  (`raft-servers-unique-entries`, `entries_safety.lean`; runs shorter than
+  i32max actions, since indices are `:i32`). `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term
   itself).

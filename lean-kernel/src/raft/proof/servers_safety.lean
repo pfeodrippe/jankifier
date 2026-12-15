@@ -409,13 +409,14 @@ theorem act_good (S : JankState) (st : RaftState) (step : Step) (net : List Mess
 /-! ### One node's step inside the cluster -/
 
 /-- Events that are ok keep the peers and the id; what they send is from the node. -/
-theorem events_frame : ∀ (evs : List WorldEvent) (d : RaftState) (ms : List Message), EvOk d evs →
+theorem events_frame (step : Step) : ∀ (evs : List WorldEvent) (d : RaftState) (ms : List Message),
+    EvOk step d evs →
     (List.foldl disk_step d evs).peers = d.peers ∧ (List.foldl disk_step d evs).id = d.id ∧
     (∀ m ∈ List.foldl sent_step ms evs, m ∈ ms ∨ m.from_ = d.id)
   | [], _, _, _ => ⟨rfl, rfl, fun _ hm => Or.inl hm⟩
   | e :: es, d, ms, ⟨hp, hs, hrest⟩ => by
     simp only [List.foldl]
-    obtain ⟨ih1, ih2, ih3⟩ := events_frame es (disk_step d e) (sent_step ms e) hrest
+    obtain ⟨ih1, ih2, ih3⟩ := events_frame step es (disk_step d e) (sent_step ms e) hrest
     have hstep : (disk_step d e).peers = d.peers ∧ (disk_step d e).id = d.id ∧
         ∀ m ∈ sent_step ms e, m ∈ ms ∨ m.from_ = d.id := by
       unfold disk_step sent_step
@@ -475,7 +476,7 @@ theorem node_step_ok (S : JankState) (n : Node) (step : Step) (ids : List Int32)
   rw [hmem] at hok hlast
   by_cases hc : step.crash = true
   · simp only [hc, ↓reduceIte] at hy ⊢
-    obtain ⟨fp, fi, fs⟩ := events_frame _ n.disk n.sent (evok_take _ _ step.cut hok)
+    obtain ⟨fp, fi, fs⟩ := events_frame _ _ n.disk n.sent (evok_take _ _ _ step.cut hok)
     refine ⟨⟨hy, by rw [fp, hpeers], ?_, ?_⟩, by rw [fi, hmem], sent_grows _ _⟩
     · intro m hm
       rw [fi]
@@ -486,7 +487,7 @@ theorem node_step_ok (S : JankState) (n : Node) (step : Step) (ids : List Int32)
       · rw [h1]; exact hgood
       · rw [h1]; exact hg
   · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hy ⊢
-    obtain ⟨fp, fi, fs⟩ := events_frame _ n.disk n.sent hok
+    obtain ⟨fp, fi, fs⟩ := events_frame _ _ n.disk n.sent hok
     refine ⟨⟨hy, by rw [fp, hpeers], ?_, by rw [hlast]; exact hg⟩, ?_, sent_grows _ _⟩
     · intro m hm
       rw [fi]
@@ -645,13 +646,14 @@ theorem votelater_trans {d d' : RaftState} {m : Message} (he : Extends d d')
 
 /-- Events that are ok: the disk only extends, and every new message's vote
 is later than the disk's. -/
-theorem events_later : ∀ (evs : List WorldEvent) (d : RaftState) (ms : List Message), EvOk d evs →
+theorem events_later (step : Step) : ∀ (evs : List WorldEvent) (d : RaftState) (ms : List Message),
+    EvOk step d evs →
     Extends d (List.foldl disk_step d evs) ∧
     ∀ m ∈ List.foldl sent_step ms evs, m ∈ ms ∨ VoteLater d m
   | [], d, _, _ => ⟨extends_refl d, fun _ hm => Or.inl hm⟩
   | e :: es, d, ms, ⟨hp, hs, hrest⟩ => by
     simp only [List.foldl]
-    obtain ⟨ih1, ih2⟩ := events_later es (disk_step d e) (sent_step ms e) hrest
+    obtain ⟨ih1, ih2⟩ := events_later step es (disk_step d e) (sent_step ms e) hrest
     have hstep : Extends d (disk_step d e) ∧
         ∀ m ∈ sent_step ms e, m ∈ ms ∨ VoteLater d m := by
       unfold disk_step sent_step
@@ -701,11 +703,11 @@ theorem node_step_later (S : JankState) (n : Node) (step : Step) (hn : NodeInv n
   dsimp only at hok hlast ⊢
   by_cases hc : step.crash = true
   · simp only [hc, ↓reduceIte]
-    have hok' := evok_take _ _ step.cut hok
-    obtain ⟨he, hs⟩ := events_later _ n.disk n.sent hok'
+    have hok' := evok_take _ _ _ step.cut hok
+    obtain ⟨he, hs⟩ := events_later _ _ n.disk n.sent hok'
     exact ⟨by rw [he.1, hmem], he, sent_grows _ _, hs⟩
   · simp only [hc, Bool.false_eq_true, ↓reduceIte]
-    obtain ⟨he, hs⟩ := events_later _ n.disk n.sent hok
+    obtain ⟨he, hs⟩ := events_later _ _ n.disk n.sent hok
     exact ⟨by rw [← hlast, he.1, hmem], he, sent_grows _ _, hs⟩
 
 /-- ys is xs later: node by node. -/
@@ -946,30 +948,34 @@ theorem elected_of_leader (ids : List Int32) (nodes : List Node) (hinv : Cluster
     rw [dv_mem] at hv
     exact hg.2.2 hc v hv
 
-/-- What events send is old, or ok at the disk before them or at the one
-state they persist. -/
-theorem events_sendok (s : RaftState) : ∀ (evs : List WorldEvent) (d : RaftState)
-    (ms : List Message), EvOk d evs → PersistsOnly s evs →
-    ∀ m ∈ List.foldl sent_step ms evs, m ∈ ms ∨ SendOk d m ∨ SendOk s m
+/-- What events send is old, or ok at the disk before them, or at the disk
+after them (a send after the persist of s, which stays the disk). -/
+theorem events_sendok (step : Step) (s : RaftState) : ∀ (evs : List WorldEvent) (d : RaftState)
+    (ms : List Message), EvOk step d evs → PersistsOnly s evs →
+    ∀ m ∈ List.foldl sent_step ms evs, m ∈ ms ∨ SendOk step d m ∨
+      SendOk step (List.foldl disk_step d evs) m
   | [], _, _, _, _ => fun _ hm => Or.inl hm
   | e :: es, d, ms, ⟨hp, hs, hrest⟩, hpo => by
     intro m hm
-    simp only [List.foldl] at hm
+    simp only [List.foldl] at hm ⊢
     have hpo' : PersistsOnly s es := fun x hx => hpo x (List.mem_cons_of_mem _ hx)
     by_cases hk : e.kind = JankKw.mk "persist"
     · have hd : disk_step d e = s := by
         unfold disk_step; rw [if_pos hk]; exact hpo e (List.mem_cons_self ..) hk
       have hns : ¬ e.kind = JankKw.mk "send" := by rw [hk]; simp
       have hsent : sent_step ms e = ms := by unfold sent_step; rw [if_neg hns]
-      rw [hd] at hrest
+      have hfin : List.foldl disk_step s es = s := by
+        rcases disk_of_persists s es s hpo' with h | h <;> exact h
+      rw [hd] at hrest ⊢
       rw [hsent] at hm
-      rcases events_sendok s es s ms hrest hpo' m hm with h | h | h
+      rw [hfin]
+      rcases events_sendok step s es s ms hrest hpo' m hm with h | h | h
       · exact Or.inl h
       · exact Or.inr (Or.inr h)
-      · exact Or.inr (Or.inr h)
+      · rw [hfin] at h; exact Or.inr (Or.inr h)
     · have hd : disk_step d e = d := by unfold disk_step; rw [if_neg hk]
-      rw [hd] at hrest
-      rcases events_sendok s es d (sent_step ms e) hrest hpo' m hm with h | h | h
+      rw [hd] at hrest ⊢
+      rcases events_sendok step s es d (sent_step ms e) hrest hpo' m hm with h | h | h
       · unfold sent_step at h
         split at h
         · rename_i hk2
@@ -980,39 +986,26 @@ theorem events_sendok (s : RaftState) : ∀ (evs : List WorldEvent) (d : RaftSta
       · exact Or.inr (Or.inl h)
       · exact Or.inr (Or.inr h)
 
-/-- What a real node step sends is old, or ok at a Good state of the node
-with the cluster's peers and the node's id. -/
-theorem node_step_sends (S : JankState) (n : Node) (step : Step) (ids : List Int32)
-    (net : List Message) (hn : NodeOk ids net n)
-    (hd : step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
-      step.msg ∈ net ∧ step.msg.to = n.mem.id) :
+/-- What a real node step sends is old, or ok at the node's old disk or at
+its new one. -/
+theorem node_step_sends (S : JankState) (n : Node) (step : Step) (hn : NodeInv n) :
     ∀ m ∈ (node_step__state S n step false).1.sent, m ∈ n.sent ∨
-      ∃ d, Good net d ∧ d.peers = ids ∧ d.id = n.mem.id ∧ SendOk d m := by
-  obtain ⟨hinv, hpeers, _, hgood⟩ := hn
-  obtain ⟨hmem, hid, _, hsv⟩ := hinv
+      SendOk step n.disk m ∨ SendOk step (node_step__state S n step false).1.disk m := by
+  obtain ⟨hmem, hid, _, hsv⟩ := hn
   have hact := act_ok S n.mem step (hmem ▸ hid) (hmem ▸ hsv)
-  have hg := act_good S n.mem step net (by rw [hmem]; exact hgood) hd
+  rw [hmem] at hact
   unfold node_step__state
-  generalize act__state S n.mem step false = r at hact hg ⊢
+  rw [hmem]
+  generalize act__state S n.disk step false = r at hact ⊢
   obtain ⟨h, S'⟩ := r
   obtain ⟨hok, hlast, hpo⟩ := hact
-  dsimp only at hok hlast hpo hg ⊢
-  rw [hmem] at hok hlast
-  obtain ⟨fp, fi, _⟩ := events_frame _ n.disk n.sent hok
-  rw [hlast] at fp fi
-  have hcases : ∀ evs, EvOk n.disk evs → PersistsOnly h.state evs →
-      ∀ m ∈ List.foldl sent_step n.sent evs, m ∈ n.sent ∨
-        ∃ d, Good net d ∧ d.peers = ids ∧ d.id = n.mem.id ∧ SendOk d m := by
-    intro evs he hp m hm
-    rcases events_sendok h.state evs n.disk n.sent he hp m hm with h1 | h1 | h1
-    · exact Or.inl h1
-    · exact Or.inr ⟨n.disk, hgood, hpeers, by rw [hmem], h1⟩
-    · exact Or.inr ⟨h.state, hg, fp.trans hpeers, fi.trans (by rw [hmem]), h1⟩
+  dsimp only at hok hlast hpo ⊢
   by_cases hc : step.crash = true
   · simp only [hc, ↓reduceIte]
-    exact hcases _ (evok_take _ _ step.cut hok) (persists_take _ _ step.cut hpo)
+    exact events_sendok step h.state _ n.disk n.sent (evok_take _ _ _ step.cut hok)
+      (persists_take _ _ step.cut hpo)
   · simp only [hc, Bool.false_eq_true, ↓reduceIte]
-    exact hcases _ hok hpo
+    exact events_sendok step h.state _ n.disk n.sent hok hpo
 
 theorem vote_of_ae {m : Message} (h : m.type = JankKw.mk "append-entries") :
     (vote_of m).some = true ∧ (vote_of m).term = m.term ∧ (vote_of m).candidate = m.from_ := by
@@ -1052,15 +1045,21 @@ theorem map_step_ae (S : JankState) (ids : List Int32) (nodes : List Node) (targ
     elected_mono (ha m ((mem_network nodes m).mpr ⟨x, hx, h1⟩) hae) hnet
   rcases hr with hy' | ⟨ht, S', hy'⟩ <;> rw [hy'] at hmy
   · exact hold hmy
-  · rcases node_step_sends S' x step ids (network nodes) (h.2 x hx) (hd' x hx ht) m hmy with
-      h1 | ⟨d, hgd, hpd, hidd, hok⟩
-    · exact hold h1
-    · have hl := hok.2.2 hae
+  · have from_disk : ∀ d, Good (network nodes) d → d.peers = ids → d.id = x.mem.id →
+        SendOk step d m → ElectedIn (network ys) ids m.from_ m.term := by
+      intro d hgd hpd hidd hok
+      have hl := hok.2.2.1 hae
       obtain ⟨hs, hterm, hcand⟩ := vote_of_ae hae
       obtain ⟨ht', _, _⟩ := hok.1 hs
       rw [hok.2.1, ← hterm, ht']
       refine elected_mono (elected_of_leader ids nodes h d hgd hl hpd ?_) hnet
       rw [hidd]; exact h.1 ▸ List.mem_map_of_mem hx
+    rcases node_step_sends S' x step (h.2 x hx).1 m hmy with h1 | hok | hok
+    · exact hold h1
+    · exact from_disk _ (h.2 x hx).2.2.2 (h.2 x hx).2.1 (by rw [(h.2 x hx).1.1]) hok
+    · have hyok := node_step_ok S' x step ids (network nodes) (h.2 x hx) (hd' x hx ht)
+      refine from_disk _ hyok.1.2.2.2 hyok.1.2.1 ?_ hok
+      rw [← hyok.1.1.1, hyok.2.1]
 
 theorem cluster_step_ae (S : JankState) (ids : List Int32) (nodes : List Node) (a : Action)
     (h : ClusterInv ids nodes) (ha : AEInv ids nodes) :

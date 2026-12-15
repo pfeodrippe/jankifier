@@ -98,6 +98,29 @@
           true ms))
 (l/defschema ae-senders-agree? [[ms [:vec Message]]] :bool)
 
+;; Every entry anywhere: each node's log, then every entry a message carries.
+(defn all-entries [nodes]
+  (into (reduce (fn [es n] (into es (:log (:mem n)))) [] nodes)
+        (reduce (fn [es m] (into es (:entries m))) [] (network nodes))))
+(l/defschema all-entries [[nodes [:vec raft.proof.crash/Node]]] [:vec Entry])
+
+(defn same-entry? [a b]
+  (and (= (:command a) (:command b))
+       (= (:client-id a) (:client-id b))
+       (= (:request-id a) (:request-id b))))
+(l/defschema same-entry? [[a Entry] [b Entry]] :bool)
+
+;; Two entries with the same term and index are the same entry.
+(defn entries-unique? [es]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b]
+                              (and ok2 (or (not= (:term a) (:term b))
+                                           (not= (:index a) (:index b))
+                                           (same-entry? a b))))
+                            true es)))
+          true es))
+(l/defschema entries-unique? [[es [:vec Entry]]] :bool)
+
 ;; Node ids are distinct and real (-1 is "voted for nobody").
 (defn ids-ok? [ids]
   (and (= (count (core/distinct-votes ids)) (count ids))
@@ -144,6 +167,21 @@
                                 (list 'raft.proof.servers/run-cluster 'ids 'actions old?)))
                     true))))
 
+;; An entry is fixed by its term and index, in every log and every message.
+;; Indices are :i32 and a leader appends at (inc last-index), so the runs
+;; are shorter than i32max actions: each action makes at most one entry.
+(defmacro unique-entries [old?]
+  (list 'jank2lean/forall '[ids [:vec :i32] actions [:vec raft.proof.servers/Action]]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (raft.proof.servers/ids-ok? ids) true)
+              (list 'jank2lean/implies
+                    '(jank2lean/eq (< (count actions) 2147483647) true)
+                    (list 'jank2lean/eq
+                          (list 'raft.proof.servers/entries-unique?
+                                (list 'raft.proof.servers/all-entries
+                                      (list 'raft.proof.servers/run-cluster 'ids 'actions old?)))
+                          true)))))
+
 ;; Search. Picks index the network: node 1's sends, then node 2's, then 3's.
 (defn elect [id crash cut]
   {:kind :elect :pick 0 :node id :crash crash :cut cut :command 0})
@@ -157,6 +195,9 @@
 (def two-leaders-run
   [(elect 1 false 0) (deliver-at 0 true 1) (elect 2 false 0)
    (deliver-at 4 false 0) (deliver-at 5 false 0) (deliver-at 2 false 0)])
+
+(defn client-submit [id command]
+  {:kind :submit :pick 0 :node id :crash false :cut 0 :command command})
 
 (def search-runs
   [two-leaders-run
@@ -178,17 +219,30 @@
 (println "raft-servers-search-senders-fixed:"
   (:status (l/search! (one-sender-per-term false) {'ids [[1 2 3]] 'actions search-runs})))
 
+;; Both leaders of the send-first mutant take a command: two different
+;; entries at index 1 of term 1.
+(def entry-runs
+  (mapv (fn [run] (into run [(client-submit 1 7) (client-submit 2 8)])) search-runs))
+
+(let [r (l/search! (unique-entries true) {'ids [[1 2 3]] 'actions entry-runs})]
+  (println "raft-servers-search-entries-send-first:" (:status r) (:index r)))
+
+(println "raft-servers-search-entries-fixed:"
+  (:status (l/search! (unique-entries false) {'ids [[1 2 3]] 'actions entry-runs})))
+
 ;; The proofs for the real servers: every cluster of distinct, real ids, every
 ;; sequence of deliveries and timeouts, every crash point. The node lemmas
-;; are crash_safety.lean's; the cluster invariant is servers_safety.lean's.
+;; are crash_safety.lean's; the cluster invariant is servers_safety.lean's;
+;; the entry invariant is entries_safety.lean's.
 ;; They talk about the crash model's vote predicates and about both
 ;; statements' functions, which one statement alone does not reach, so the
 ;; context names them in :uses.
 (def servers-safety
   {:lean (str (slurp "src/raft/proof/crash_safety.lean") "\n"
-              (slurp "src/raft/proof/servers_safety.lean"))
+              (slurp "src/raft/proof/servers_safety.lean") "\n"
+              (slurp "src/raft/proof/entries_safety.lean"))
    :uses '[c/run-node c/one-vote-per-term? c/self-voted? leaders-agree? leaders-agree-later?
-           ae-senders-agree?]})
+           ae-senders-agree? entries-unique? all-entries]})
 
 (println "raft-servers-election-safety:"
   (:status (l/prove-with-imports! [] servers-safety (election-safety false)
@@ -201,6 +255,12 @@
              "by
   intro ids actions hok
   exact cluster_one_sender _ ids actions hok")))
+
+(println "raft-servers-unique-entries:"
+  (:status (l/prove-with-imports! [] servers-safety (unique-entries false)
+             "by
+  intro ids actions hok hlen
+  exact cluster_unique_entries _ ids actions hok (by simpa using hlen)")))
 
 (println "raft-servers-election-safety-history:"
   (:status (l/prove-with-imports! [] servers-safety (election-safety-history false)

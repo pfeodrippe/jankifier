@@ -761,16 +761,19 @@ Next, log safety on the same cluster (clients are in it), in this order:
    and the node invariant says a candidate or leader voted for itself (`SelfVoted`).
    Every AppendEntries on the network is from a node a majority elected in its term
    (`ElectedIn`); two such majorities meet at a voter whose sent votes agree.
-2. **Entries of term t come from the leader of t.** Every entry in any log or
-   message with term t was appended by the one node that sent AppendEntries in t
-   (`submit!` is the only place entries are made, and only by a leader), and a
-   leader never removes entries while it leads (Leader Append-Only). Invariant:
-   every entry of term t ≥ 1 anywhere has a creator c with `ElectedIn c t`, and
-   while c's disk is in term t it is a leader whose log holds the entry (`submit!`
-   persists before it replicates, so a crash loses only entries nobody saw). A
-   current leader of t is `ElectedIn` too, so it is c and holds every entry of t
-   (LeaderHasAll). A leader of t never becomes a follower in t, because only it
-   sends AppendEntries in t, never to itself.
+2. **Entries of term t come from the leader of t: done** (`raft-servers-unique-entries`,
+   `entries_safety.lean`). Two entries with the same term and index, in any log or
+   message, are the same entry. Every entry anywhere has a maker: the node elected in
+   its term, whose disk, while in that term, leads and holds the entry (`Made`). Two
+   nodes elected in one term are one node (`elected_unique`): a candidate's own vote
+   is on the network as the RequestVote a voter granted (`GrantEv`), or the cluster
+   has one node. A leader keeps leading and keeps its log through its term, because
+   nothing is sent to its own sender (`NoSelf`) and only it sends AppendEntries in
+   its term. `SendOk` gained the clauses this needs (entries from the disk's log,
+   granted votes answer a delivered RequestVote, no message to oneself), and
+   `SelfVoted` says a candidate's term is past 0. Indices are `:i32` and a leader
+   appends at `(inc last-index)`, so the theorem is for runs shorter than i32max
+   actions (each action makes at most one entry).
 3. **Log Matching** over every log in the system: node memories and disks, and
    the fragments AppendEntries carry (prev entry plus entries). If two of them
    hold an entry with the same index and term, they agree on every entry up to
