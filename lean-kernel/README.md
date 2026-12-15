@@ -288,6 +288,13 @@ Every result includes an `:assumptions` vector, currently:
   `prove-with-effects!` (print, filesystem, `try`/`throw`, local and top-level
   atom state, and allocation boundaries are modeled); each `cpp_raw`
   occurrence requires a registered `defcpp-raw` model;
+- atoms are state, never effects to allow. A top-level `(def a (atom x))` is a
+  field of the threaded `JankState`. An atom held in a value (a map field, an
+  argument, a return value) is a `JankRef T`: an address into the heap
+  `heap_T : List T` in `JankState`. Its type comes from a schema
+  (`[:atom T]`) or from where it is passed. A let-bound local atom that is only
+  ever deref'd, swapped or reset stays a plain value. `doseq` with a stateful body is a
+  left fold that threads the state element by element;
 - `try` bodies, catch bodies, and `finally` are modeled with `Except`, so
   non-tail throws and throws raised while handling/finalizing an exception
   unwind to an enclosing `try`. Thrown values carry explicit `JankError.str`
@@ -661,6 +668,21 @@ jank proof forms above.
   modeled as a stateful boundary and kernel-checked.
 - `src/reset_boundary_run.jank` — local atom `reset!` followed by `deref`,
   universally kernel-checked.
+- `src/atom_ref_run.jank` — atoms held in maps and passed to functions (the
+  component style): two maps holding separate atoms, one atom reached through two
+  names, an escaping local atom updated by a callee, and a universal theorem
+  over the heap.
+- `src/doseq_state_run.jank` — `doseq` whose body updates a global atom (the
+  order of the updates is proved) or a heap atom.
+- `src/kw_case_run.jank` — `case` on keywords (jank dispatches by hash; each
+  branch re-checks its literal, so the model is an exact `if` chain), pure and
+  stateful.
+- `src/raft/proof/world.jank` + `src/raft/proof/server_proofs.jank` —
+  `raft.server/handle!` translated from its own code, with `send!`, `persist!`
+  and `reset-deadline!` replaced by `defmodel`s that log I/O events in order.
+  R1 is proved at the server: a vote reply (and an AppendEntries reply) leaves
+  only with the vote state already persisted. The pre-R1 order (reply, then
+  persist) fails the same statement.
 - `src/global_atom_run.jank` — top-level `(def counter (atom 0))` state is
   threaded explicitly through `swap!`/`reset!`/`deref` and through stateful
   function calls; universal kernel-checked theorems cover direct, cross-call,

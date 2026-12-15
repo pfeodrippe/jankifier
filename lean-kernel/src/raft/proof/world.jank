@@ -1,0 +1,120 @@
+(ns raft.proof.world
+  "The world raft.server runs in, as a model for proofs. raft.server is
+  translated as it is; only its I/O boundary is replaced (l/defmodel):
+
+  - send! and persist! append to one ordered event log, so statements can
+    talk about the order of disk writes and messages;
+  - reset-deadline! reads a modeled clock.
+
+  A server is a Server value whose fields hold atoms (heap references in the
+  model), built by model-server from a node state."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.cluster :as cluster]
+            [raft.server :as server]
+            [raft.proof.model]))
+
+(l/defstruct-model Server
+  [[:id :i32]
+   [:peers [:vec :i32]]
+   [:state [:atom RaftState]]
+   [:election-deadline [:atom :i64]]
+   [:election-timeout :i64]
+   [:next-heartbeat [:atom :i64]]
+   [:alive [:atom :bool]]])
+
+;; One event per I/O action, in order. A :send carries its message; a
+;; :persist carries none. Both record the node's in-memory state at the time.
+(l/defstruct-model WorldEvent
+  [[:kind :keyword]
+   [:node :i32]
+   [:msgs [:vec Message]]
+   [:state RaftState]])
+
+(def events (atom []))
+(l/defschema events [] [:vec WorldEvent])
+
+(def clock (atom 0))
+(l/defschema clock [] :i64)
+
+(defn event [kind server msgs]
+  {:kind kind
+   :node (:id server)
+   :msgs msgs
+   :state (deref (:state server))})
+(l/defschema event [[kind :keyword] [server Server] [msgs [:vec Message]]] WorldEvent)
+
+(defn send-model [server to msg]
+  (swap! events conj (event :send server [msg]))
+  nil)
+(l/defschema send-model [[server Server] [to :i32] [msg Message]] :nil)
+
+(defn persist-model [server]
+  (swap! events conj (event :persist server []))
+  nil)
+(l/defschema persist-model [[server Server]] :nil)
+
+(defn reset-deadline-model [server]
+  (reset! (:election-deadline server) (+ (deref clock) (:election-timeout server))))
+(l/defschema reset-deadline-model [[server Server]] :i64)
+
+(l/defmodel server/send! send-model)
+(l/defmodel server/persist! persist-model)
+(l/defmodel server/reset-deadline! reset-deadline-model)
+
+(defn model-server
+  "A server around the node state st, as new-server builds it (without the
+  transport, clock and disk, which the models above stand for)."
+  [st]
+  {:id (:id st)
+   :peers (:peers st)
+   :state (atom st)
+   :election-deadline (atom 0)
+   :election-timeout 150
+   :next-heartbeat (atom 0)
+   :alive (atom true)})
+(l/defschema model-server [[st RaftState]] Server)
+
+(l/defschema raft.server/handle! [[server Server] [msg Message]] :nil)
+(l/defschema raft.server/broadcast-vote! [[server Server]] :nil)
+(l/defschema raft.server/broadcast-append! [[server Server]] :nil)
+(l/defschema raft.server/start-election! [[server Server] [now :i64]] :nil)
+
+(defn handle-events
+  "The I/O events of one handle! call on a node in state st."
+  [st msg]
+  (server/handle! (model-server st) msg)
+  (deref events))
+(l/defschema handle-events [[st RaftState] [msg Message]] [:vec WorldEvent])
+
+(defn event-kinds [st msg]
+  (mapv :kind (handle-events st msg)))
+(l/defschema event-kinds [[st RaftState] [msg Message]] [:vec :keyword])
+
+;; R1 at the server: "persist before responding". A node's vote state is
+;; (current-term, voted-for). Every message must leave with the vote state
+;; the node last persisted; otherwise a crash after the send forgets a vote
+;; the network has already seen.
+
+(l/defstruct-model Durable
+  [[:ok :bool]
+   [:term :nat]
+   [:voted-for :i32]])
+
+(defn durable-step [acc ev]
+  (let [s (:state ev)]
+    (if (= (:kind ev) :persist)
+      (assoc acc :term (:current-term s) :voted-for (:voted-for s))
+      (assoc acc :ok (and (:ok acc)
+                          (= (:current-term s) (:term acc))
+                          (= (:voted-for s) (:voted-for acc)))))))
+(l/defschema durable-step [[acc Durable] [ev WorldEvent]] Durable)
+
+(defn durable-from?
+  "Whether every :send in evs leaves with the last persisted vote state; the
+  disk starts with st's."
+  [st evs]
+  (:ok (reduce durable-step
+               {:ok true :term (:current-term st) :voted-for (:voted-for st)}
+               evs)))
+(l/defschema durable-from? [[st RaftState] [evs [:vec WorldEvent]]] :bool)

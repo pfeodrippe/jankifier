@@ -675,7 +675,15 @@ programs before Raft uses it:
   `[:persist id state]`) to the threaded state instead of being erased as unit (as
   `prove-with-effects!` does today). Statements can then talk about effect order:
   "no vote reply leaves before the vote is on disk".
-- **G3. Atoms reachable from arguments.** Global `def` atoms are threaded today.
+- **G3. Done 2026-12-15** (`atom_ref_run`, `doseq_state_run`, `kw_case_run`): an atom held
+  in a value is a `JankRef T` into `heap_T : List T` in `JankState`. Its type comes from
+  `[:atom T]` schemas or from where it is passed. A non-escaping let-bound local
+  atom stays a plain value. The same work added stateful `doseq` (a fold), keyword `case`
+  (exact `if` chain), statement-position branches of different types, and typed
+  arguments/initial values. `raft.server/handle!` now translates from its own code
+  (`raft.proof.world`), and R1 is proved at the server for vote and AppendEntries replies
+  (`server_proofs`).
+- *G3 as first planned:* **Atoms reachable from arguments.** Global `def` atoms are threaded today.
   `raft.server` keeps its atoms in the server map (`(:state server)`), the usual
   component style in Clojure. The translator must thread atoms that are reached
   through a map argument.

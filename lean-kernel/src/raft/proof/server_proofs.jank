@@ -1,0 +1,69 @@
+(ns raft.proof.server-proofs
+  "Proofs about raft.server itself (translated as it is, its I/O replaced by
+  the models in raft.proof.world)."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.server :as server]
+            [raft.proof.model]
+            [raft.proof.world :as w]))
+
+(defmacro unfold-server
+  "The simp set that runs one handle! through the world model."
+  [& more]
+  (concat (list 'jank2lean/simp 'raft.proof.world/handle-events 'raft.server/handle!
+                'raft.proof.world/send-model 'raft.proof.world/persist-model
+                'raft.proof.world/reset-deadline-model 'raft.proof.world/event
+                'raft.proof.world/model-server 'raft.proof.world/events)
+          more))
+
+;; A vote request is answered by writing the vote to disk, then replying.
+(println "raft-server-vote-order:"
+  (:status
+    (l/prove! (l/forall [st RaftState msg Message]
+                (l/implies (l/eq (:type msg) :request-vote)
+                           (l/eq (w/event-kinds st msg) [:persist :send])))
+              (l/tactics (l/intro st msg h)
+                         (unfold-server w/event-kinds h)))))
+
+;; R1: the vote reply leaves with the vote state already on disk.
+(println "raft-server-r1-vote:"
+  (:status
+    (l/prove! (l/forall [st RaftState msg Message]
+                (l/implies (l/eq (:type msg) :request-vote)
+                           (l/eq (w/durable-from? st (w/handle-events st msg)) true)))
+              (l/tactics (l/intro st msg h)
+                         (unfold-server w/durable-from? w/durable-step h)))))
+
+;; The same for AppendEntries: a follower adopting a newer term (R2 resets its
+;; vote) persists before it acknowledges.
+(println "raft-server-r1-append:"
+  (:status
+    (l/prove! (l/forall [st RaftState msg Message]
+                (l/implies (l/eq (:type msg) :append-entries)
+                           (l/eq (w/durable-from? st (w/handle-events st msg)) true)))
+              (l/tactics (l/intro st msg h)
+                         (unfold-server w/durable-from? w/durable-step h)))))
+
+;; The order R1 fixed: reply first, then persist. The same statement is not
+;; provable for it.
+(defn handle-vote-send-first! [server msg]
+  (let [state (:state server)
+        r (core/handle-request-vote (deref state) msg)]
+    (reset! state (:state r))
+    (server/send! server (:from msg) (:reply r))
+    (server/persist! server)
+    nil))
+(l/defschema handle-vote-send-first! [[server raft.proof.world/Server] [msg Message]] :nil)
+
+(defn send-first-events [st msg]
+  (handle-vote-send-first! (w/model-server st) msg)
+  (deref w/events))
+(l/defschema send-first-events [[st RaftState] [msg Message]] [:vec raft.proof.world/WorldEvent])
+
+(println "raft-server-r1-send-first:"
+  (:status
+    (l/prove! (l/forall [st RaftState msg Message]
+                (l/eq (w/durable-from? st (send-first-events st msg)) true))
+              (l/tactics (l/intro st msg)
+                         (unfold-server handle-vote-send-first! send-first-events
+                                        w/durable-from? w/durable-step)))))
