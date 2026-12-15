@@ -108,6 +108,20 @@ oldest message.
       B1's named lemmas.
     - B1 stage 2 is unaffected: content-addressed defs and lemmas go into the *shared*
       env, keyed by hash, never through run order.
+  - B1 stage 1 done: named lemmas.
+    - API: `(l/deflemma name stmt proof)` registers a lemma; `(l/use-lemma h name)` in a
+      proof brings it into scope; `(l/prove-lemma! name)` checks one on its own.
+    - Each check emits the transitive closure of the lemmas it uses, once each and in
+      dependency order, as `theorem jank_lemma_<ns>_<name>` before `jank_proved`.
+      Proofs refer to them by name. Cost is linear in the number of distinct lemmas,
+      where `have-theorem` re-proves at every use.
+    - Each lemma's statement and proof are resolved in the namespace that defined it
+      (`model-order-ir-pairs`).
+    - Unknown lemmas and cycles are reported as errors. Results list `:lemmas`.
+    - Tests: `src/lemma_run.jank`.
+    - Stage 2 (lemmas and model defs content-addressed in the shared env, proved once per
+      session) comes when Raft composition needs it. Today Raft checks total 46 s with a
+      159 ms median, so the immediate value is composition, not speed.
   - Remaining time (224 s): 91 s of Lean checks; most of the rest is jank compiling the
     translator and test namespaces (e.g. `raft_smoke_run.jank`, a 52-line test, takes
     12 s, almost all of it compiling the Raft namespaces it requires). Next levers:

@@ -1829,6 +1829,22 @@
         (str/includes? n "-stmt")
         (str/includes? n "-theorem"))))
 
+(defn model-order-ir-pairs
+  "The model slice for `[form ns]` pairs: each form's free symbols resolve in
+  its own namespace (lemmas are stated in the namespace that defined them)."
+  [pairs]
+  (let [seen (atom #{})
+        order (atom [])]
+    (doseq [[form fctx] pairs
+            s (collect-free form [] fctx)]
+      (let [r (source-of s fctx)]
+        (when (and r (not (proof-script-source? (second r))))
+          (visit-ir! (first r) (second r) seen order))))
+    (filterv (fn [entry]
+               (and (not (proof-data-key? (first entry)))
+                    (not (proof-script-source? (second entry)))))
+             (deref order))))
+
 (defn model-order-ir-forms [forms ctx]
   (let [seen (atom #{})
         order (atom [])]
@@ -5377,6 +5393,8 @@
   (let [[body _] (tactics->lean args env)]
     [(str "all_goals (" (str/replace body "\n" "; ") ")") env]))
 
+(declare lemma-lean-name)
+
 (defn tactic->lean [t env]
   (let [op (first t)
         opn (name op)
@@ -5504,6 +5522,12 @@
       (= opn "apply")
         [(str "apply " (expr->lean (first args) env)) env]
 
+      (= opn "use-lemma")
+        (let [h (first args)
+              qname (second args)]
+          [(str "have " (lean-ident (name h)) " := " (lemma-lean-name qname))
+           (assoc env :bound (conj (:bound env) h))])
+
       (= opn "have")
         (let [hname (first args)
               type (second args)
@@ -5554,6 +5578,89 @@
 
       :else
         (unsupported! (str "proof tactic " opn)))))
+
+;; ---------------------------------------------------------------------------
+;; Lemma library (MASTER_PLAN B1). A lemma is proved once per check as a named
+;; Lean theorem and referenced by name, instead of being inlined at every use.
+;; ---------------------------------------------------------------------------
+
+(defonce lemma-registry (atom {}))
+
+(defn register-lemma!
+  "Register lemma `qname` (a qualified name string) with its statement form,
+  proof data and defining namespace. Returns the lemma map."
+  [qname stmt proof ns]
+  (let [l {:name qname :stmt stmt :proof proof :ns ns}]
+    (swap! lemma-registry assoc qname l)
+    l))
+
+(defn lemma-lean-name [qname]
+  (str "jank_lemma_" (str/replace (str qname) #"[^A-Za-z0-9]" "_")))
+
+(defn proof-lemma-refs
+  "Names of the lemmas a proof uses directly (`(:use-lemma h name)` steps)."
+  [proof]
+  (cond
+    (and (seq? proof) (= (first proof) :use-lemma)) [(nth proof 2)]
+    (or (seq? proof) (vector? proof)) (vec (mapcat proof-lemma-refs proof))
+    :else []))
+
+(defn lemma-closure
+  "`[lemmas error]`: the lemmas a proof uses, transitively, dependencies
+  first, and an error message for an unknown name or a cycle (else nil)."
+  [proof]
+  (let [order (atom [])
+        done (atom #{})
+        err (atom nil)
+        unsupported! (fn [msg] (when (nil? (deref err)) (reset! err msg)))]
+    (letfn [(visit [qname path]
+              (cond
+                (contains? (deref done) qname) nil
+                (contains? path qname)
+                  (unsupported! (str "lemma cycle through " qname))
+                :else
+                  (let [l (get (deref lemma-registry) qname)]
+                    (if (nil? l)
+                      (unsupported! (str "unknown lemma " qname))
+                      (do
+                        (doseq [d (proof-lemma-refs (:proof l))]
+                          (visit d (conj path qname)))
+                        (swap! done conj qname)
+                        (swap! order conj l))))))]
+      (doseq [q (proof-lemma-refs proof)]
+        (visit q #{})))
+    [(deref order) (deref err)]))
+
+(defn theorem-outer-binders [theorem]
+  (loop [t theorem acc []]
+    (if (and (seq? t)
+             (symbol? (first t))
+             (= (name (first t)) "forall"))
+      (recur (nth t 2 nil) (into acc (second t)))
+      acc)))
+
+(defn binders-env [binders env]
+  (reduce (fn [e [b ty]]
+            (assoc e
+                   :bound (conj (:bound e) b)
+                   :local-types (assoc (:local-types e) (name b) (binder-type ty e))))
+          env
+          (partition 2 binders)))
+
+(declare proof-body)
+
+(defn lemma->lean
+  "A lemma as a Lean theorem, translated in its defining namespace. Lemma
+  statements are Lean facts used inside a proof, so the T2b polarity rule for
+  stated theorems does not apply (`:in-proof?`)."
+  [l env]
+  (let [lenv (assoc env :ns (:ns l) :in-proof? true)
+        stmt (expr->lean (:stmt l) lenv)
+        penv (binders-env (theorem-outer-binders (:stmt l)) lenv)
+        proof (:proof l)
+        [proof-s _] (proof-body proof penv)]
+    (str "theorem " (lemma-lean-name (:name l)) " : " stmt " := "
+         (if (string? proof) proof-s (str "by\n" (indent-block proof-s 2))))))
 
 (defn proof-body [proof env]
   (cond
@@ -5940,7 +6047,10 @@
   (try
     (let [start (now-ns)
           ctx (effective-ctx ctx)
-          ir-order (model-order-ir-forms (if (string? proof) [theorem] [theorem proof]) ctx)
+          [lemmas lemma-error] (if (string? proof) [[] nil] (lemma-closure proof))
+          ir-order (model-order-ir-pairs
+                     (concat (if (string? proof) [[theorem ctx]] [[theorem ctx] [proof ctx]])
+                             (mapcat (fn [l] [[(:stmt l) (:ns l)] [(:proof l) (:ns l)]]) lemmas)))
           all-ir? (every? (fn [entry] (map? (nth entry 2))) ir-order)
           ir-effects (if all-ir? (order-effects ir-order) [])
           cpp-raw (first (filter (fn [e] (= (:name e) "cpp_raw")) ir-effects))
@@ -6044,7 +6154,7 @@
                   (assoc env :types types)
                   (ir-initial-state env))
                 (expr->lean theorem (assoc env :types types)))
-          reason (deref unsupported-reason)
+          reason (or lemma-error (deref unsupported-reason))
           effects (order-effects order)
           blocked (remove (fn [e] (effect-allowed? allowed e)) effects)
           id (theorem-id ctx theorem)]
@@ -6082,6 +6192,9 @@
                                   (partition 2 outer-binders))
                           (assoc env :types types :in-proof? true))
               [proof-s _] (proof-body proof proof-env)
+              lemma-src (str/join "\n\n"
+                                  (map (fn [l] (lemma->lean l (assoc env :types types)))
+                                       lemmas))
               proof-reason (deref unsupported-reason)
               proof-code (if (string? proof)
                            proof-s
@@ -6090,11 +6203,12 @@
               dsrc (or (dynamics-source dflt (dynamic-fields dflt)) "")
               ssrc (structs-source
                      (needed-structs (str vsrc "\n" dsrc "\n" defs "\n" context
-                                          "\n" thm "\n" proof-code)))
+                                          "\n" lemma-src "\n" thm "\n" proof-code)))
               body-core (str "set_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n"
                               ssrc "\n" vsrc "\n"
                               dsrc "\n"
-                              defs "\n" context
+                              defs "\n" context "\n"
+                              lemma-src
                              "\n\ntheorem jank_proved : " thm
                              " := " proof-code)
               cache-key (str worker "|" (name model-source) "|"
@@ -6130,6 +6244,7 @@
                                        (:diagnostics parsed))
                               [])
                      :dependencies deps
+                     :lemmas (mapv :name lemmas)
                      :effects effects
                      :assumptions (into (assumptions-for model-source)
                                         (map (fn [w] (str "nil-default: " w))
