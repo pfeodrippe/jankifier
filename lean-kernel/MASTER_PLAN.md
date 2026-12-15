@@ -122,6 +122,19 @@ oldest message.
     - Stage 2 (lemmas and model defs content-addressed in the shared env, proved once per
       session) comes when Raft composition needs it. Today Raft checks total 46 s with a
       159 ms median, so the immediate value is composition, not speed.
+  - Track F step 1 done (`src/api_run.jank`):
+    - `(l/defthm name doc? stmt :by … :uses […])` defines a theorem as data; it is also a
+      lemma, so others can `:uses` it.
+    - `(l/check! t)` runs a theorem and records the result; results carry `:name` and
+      `:lemmas`.
+    - `(l/status)` returns the table of every defthm/deflemma with status (`:unchecked` if
+      never run), ms and lemmas.
+    - `l/auto` is the default `:by`: `intros`, then `rfl | decide | omega | simp_all
+      [slice defs] | simp_all …; omega | grind [slice defs]`.
+    - Schema types (`[x :u32]`) and plain `=`/`>` already worked in statements; the tests
+      now cover them.
+    - Next: `l/goals` with jank names, reporting which `auto` step closed a goal, and a
+      useful failure message when `auto` fails. Today it shows only grind's last error.
   - Remaining time (224 s): 91 s of Lean checks; most of the rest is jank compiling the
     translator and test namespaces (e.g. `raft_smoke_run.jank`, a 52-line test, takes
     12 s, almost all of it compiling the Raft namespaces it requires). Next levers:

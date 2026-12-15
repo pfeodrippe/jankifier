@@ -100,5 +100,6 @@ def main : IO Unit := do
   let _ ← timedEval "src/collection_run.jank"
   let _ ← timedEval "src/soundness_run.jank"
   let _ ← timedEval "src/lemma_run.jank"
+  let _ ← timedEval "src/api_run.jank"
   let result ← timedEval "src/runtime_run.jank"
   IO.println s!"jank result: {result}"
