@@ -319,9 +319,12 @@ Every result includes an `:assumptions` vector, currently:
   ever deref'd, swapped or reset stays a plain value. `doseq` with a stateful body is a
   left fold that threads the state element by element, and so is `reduce` whose
   reducer touches state (a fn literal or a stateful defn): the accumulator travels
-  paired with the state;
+  paired with the state. `mapv` with a stateful function is the same fold,
+  collecting the results (jank's `mapv` is eager and in order; a lazy `map` with
+  effects is rejected, since when it runs is not fixed);
 - a map literal in a struct position (a schema'd return, a struct field, a reducer's
-  accumulator) is built from the analyzer IR, so its values may call stateful
+  accumulator, a `map`/`mapv` result, a `let` local later passed as a struct
+  argument) is built from the analyzer IR, so its values may call stateful
   functions, deref atoms or `reduce`; `remove`, `take` and `drop` are list
   operations, and `map`/`mapv` results are typed by the mapped function's return;
 - `try` bodies, catch bodies, and `finally` are modeled with `Except`, so
@@ -552,6 +555,12 @@ Yes. `prove-with-imports!` takes a jank collection of Lean module names:
 match the Lean toolchain; use `["Mathlib"]` (and the appropriate `LEAN_PATH`) instead of
 `["LeanLibDemo"]`.
 
+The second argument is Lean text placed after the generated model (lemmas about the
+translated functions, by their Lean names). When that text talks about jank functions
+the statement never reaches, name them in a map: `{:lean text :uses [ns/f ns/g]}`. The
+`:uses` vars join the model like the statement's own dependencies
+(`src/raft/proof/servers.jank` does this for the crash model's vote predicates).
+
 `prove-with!` remains as a low-level escape hatch for a raw Lean context string.
 `proof` may also be a raw Lean string when explicitly needed, but the normal API is the
 jank proof forms above.
@@ -727,6 +736,14 @@ jank proof forms above.
   crash points: the votes that leave the node name at most one candidate per
   term. `l/search!` finds the send-first mutant voting twice: it crashes after
   the reply leaves, before the vote is on disk, then grants another candidate.
+- `src/raft/proof/servers.jank` + `servers_safety.lean` — a cluster of those
+  nodes. The network is every message ever sent, delivered to its addressee in
+  any order, any number of times or never. Raft's Election Safety is proved for
+  the real server code: for distinct, real ids and any deliveries, election
+  timeouts and crashes, two leaders of one term are one node. `l/search!`
+  finds two leaders in one term with the send-first mutant (three nodes: a
+  vote leaves, its voter crashes before persisting it, then wins the same term
+  itself).
 - `src/global_atom_run.jank` — top-level `(def counter (atom 0))` state is
   threaded explicitly through `swap!`/`reset!`/`deref` and through stateful
   function calls; universal kernel-checked theorems cover direct, cross-call,

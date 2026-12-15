@@ -733,9 +733,18 @@ I/O, restarting from its disk. The search finds the send-first mutant voting twi
 in one term (crash after the reply, before the persist). For the real code,
 crash-safe voting is proved over every state, sequence and crash point
 (`raft-crash-vote-safety`, `crash_safety.lean`): each persist extends the disk's
-(term, vote), and each send carries only votes already on disk. Still open: the
-cluster level (several nodes and a network, the world `exec`), toward election
-safety and log matching.
+(term, vote), and each send carries only votes already on disk.
+
+The cluster level is done for election (`servers.jank`): nodes running the real
+server code, a network of every message ever sent (loss, duplication and
+reordering), crashes anywhere. T-state holds for the real code
+(`raft-servers-election-safety`, `servers_safety.lean`): two leaders of one term
+are one node. The search finds two leaders in one term with the send-first
+mutant. This replaces the plan's raft.cluster `exec` route for T-state: the proof
+is about raft.server, which applications run, not the simulation. Still open:
+T-history (a leader of term t at any point and one at any later point are the
+same node; it needs the vote history, which the sent messages already are), log
+matching and leader completeness over AppendEntries, and the client path.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 

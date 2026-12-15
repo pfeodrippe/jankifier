@@ -6,10 +6,11 @@ at most one candidate per term. jank2lean places this text after the
 generated model, inside the check's namespace.
 
 The argument:
-- every handler of the real handle! and start-election! persists a state that
-  extends the disk (Extends: a higher term, or the same term and the same
-  vote), and sends only votes that the disk already records (VoteAt), so
-  every prefix of its events does too (EvOk, evok_take);
+- every handler of the real handle! and start-election! persists only its
+  final state (PersistsOnly), which extends the disk (Extends: the same id
+  and peers, and a higher term, or the same term and the same vote), and
+  sends only messages from the node whose votes the disk already records
+  (VoteAt), so every prefix of its events does too (EvOk, evok_take);
 - the node invariant (NodeInv) is that memory is the disk, the id is real,
   and the sent votes agree and are backed by the disk (Inv); events keep it
   (inv_events), so every step does (node_step_inv), crash or not;
@@ -90,10 +91,11 @@ def Inv (d : RaftState) (ms : List Message) : Prop :=
   (∀ a ∈ ms, ∀ b ∈ ms, votes_agree_q (vote_of a) (vote_of b) = true) ∧
   ∀ m ∈ ms, Backed d (vote_of m)
 
-/-- A persisted state s keeps the node's id and every vote the disk d backs:
-its term is higher, or the same with the same vote (or d had none). -/
+/-- A persisted state s keeps the node's id, its peers and every vote the
+disk d backs: its term is higher, or the same with the same vote (or d had
+none). -/
 def Extends (d s : RaftState) : Prop :=
-  s.id = d.id ∧ (d.current_term < s.current_term ∨
+  s.id = d.id ∧ s.peers = d.peers ∧ (d.current_term < s.current_term ∨
     (d.current_term = s.current_term ∧ (d.voted_for = -1 ∨ s.voted_for = d.voted_for)))
 
 /-- The disk d records the vote a message m casts, if any. -/
@@ -101,11 +103,17 @@ def VoteAt (d : RaftState) (m : Message) : Prop :=
   (vote_of m).some = true → (vote_of m).term = d.current_term ∧
     d.voted_for = (vote_of m).candidate ∧ (vote_of m).candidate ≠ -1
 
-/-- Every persist extends the disk; every send carries votes it records. -/
+/-- Every persist extends the disk; every send is from the node and carries
+votes the disk records. -/
 def EvOk (d : RaftState) : List WorldEvent → Prop
   | [] => True
   | e :: es => (e.kind = JankKw.mk "persist" → Extends d e.state) ∧
-      (e.kind = JankKw.mk "send" → ∀ m ∈ e.msgs, VoteAt d m) ∧ EvOk (disk_step d e) es
+      (e.kind = JankKw.mk "send" → ∀ m ∈ e.msgs, VoteAt d m ∧ m.from_ = d.id) ∧
+      EvOk (disk_step d e) es
+
+/-- Every state an event list persists is s. -/
+def PersistsOnly (s : RaftState) (L : List WorldEvent) : Prop :=
+  ∀ e ∈ L, e.kind = JankKw.mk "persist" → e.state = s
 
 /-- A message that casts no vote. -/
 theorem voteat_none (d : RaftState) (m : Message)
@@ -117,7 +125,7 @@ theorem voteat_none (d : RaftState) (m : Message)
 
 /-- Sends whose votes the disk records: allowed, and the disk stays. -/
 theorem evok_sends (d : RaftState) (X : List WorldEvent)
-    (hX : ∀ e ∈ X, e.kind = JankKw.mk "send" ∧ ∀ m ∈ e.msgs, VoteAt d m) :
+    (hX : ∀ e ∈ X, e.kind = JankKw.mk "send" ∧ ∀ m ∈ e.msgs, VoteAt d m ∧ m.from_ = d.id) :
     EvOk d X ∧ List.foldl disk_step d X = d := by
   induction X with
   | nil => exact ⟨trivial, rfl⟩
@@ -131,19 +139,26 @@ theorem evok_sends (d : RaftState) (X : List WorldEvent)
 
 /-- A persist of s, then sends whose votes s records. -/
 theorem evok_persist (d s : RaftState) (node : Int32) (X : List WorldEvent)
-    (he : Extends d s) (hX : ∀ e ∈ X, e.kind = JankKw.mk "send" ∧ ∀ m ∈ e.msgs, VoteAt s m) :
+    (he : Extends d s)
+    (hX : ∀ e ∈ X, e.kind = JankKw.mk "send" ∧ ∀ m ∈ e.msgs, VoteAt s m ∧ m.from_ = s.id) :
     EvOk d (WorldEvent.mk (JankKw.mk "persist") node [] s :: X) ∧
-    List.foldl disk_step d (WorldEvent.mk (JankKw.mk "persist") node [] s :: X) = s := by
+    List.foldl disk_step d (WorldEvent.mk (JankKw.mk "persist") node [] s :: X) = s ∧
+    PersistsOnly s (WorldEvent.mk (JankKw.mk "persist") node [] s :: X) := by
   have hd : disk_step d (WorldEvent.mk (JankKw.mk "persist") node [] s) = s := by
     unfold disk_step; simp
   obtain ⟨h1, h2⟩ := evok_sends s X hX
-  refine ⟨⟨fun _ => he, fun hk => by simp at hk, ?_⟩, ?_⟩
+  refine ⟨⟨fun _ => he, fun hk => by simp at hk, ?_⟩, ?_, ?_⟩
   · rw [hd]; exact h1
   · simp only [List.foldl]; rw [hd]; exact h2
+  · intro e he hk
+    rcases List.mem_cons.mp he with rfl | he
+    · rfl
+    · rw [(hX e he).1] at hk; simp at hk
 
 theorem start_election_spec (st : RaftState) :
     (start_election st).id = st.id ∧ (start_election st).voted_for = st.id ∧
-    (start_election st).current_term = st.current_term + 1 := by
+    (start_election st).current_term = st.current_term + 1 ∧
+    (start_election st).peers = st.peers := by
   unfold start_election become_candidate
   dsimp only
   split <;> simp [become_leader]
@@ -197,7 +212,7 @@ theorem rv_reply (st : RaftState) (msg : Message) :
 
 theorem become_leader_keeps (s : RaftState) :
     (become_leader s).id = s.id ∧ (become_leader s).current_term = s.current_term ∧
-    (become_leader s).voted_for = s.voted_for := by
+    (become_leader s).voted_for = s.voted_for ∧ (become_leader s).peers = s.peers := by
   simp [become_leader]
 
 theorem vr_extends (st : RaftState) (msg : Message) :
@@ -241,7 +256,7 @@ theorem ae_reply (d : RaftState) (st : RaftState) (msg : Message) :
 
 theorem advance_commit_keeps (s : RaftState) :
     (advance_commit s).id = s.id ∧ (advance_commit s).current_term = s.current_term ∧
-    (advance_commit s).voted_for = s.voted_for := by
+    (advance_commit s).voted_for = s.voted_for ∧ (advance_commit s).peers = s.peers := by
   unfold advance_commit advance_commit_to
   dsimp only
   split <;> simp [apply_committed_clients]
@@ -263,10 +278,11 @@ theorem ar_extends (st : RaftState) (msg : Message) :
 theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -1) :
     EvOk st (act__state S st step false).1.events ∧
     List.foldl disk_step st (act__state S st step false).1.events =
-      (act__state S st step false).1.state := by
+      (act__state S st step false).1.state ∧
+    PersistsOnly (act__state S st step false).1.state (act__state S st step false).1.events := by
   by_cases hk : step.kind = JankKw.mk "elect"
-  · obtain ⟨hsid, hsv, hst⟩ := start_election_spec st
-    have hext : Extends st (start_election st) := ⟨hsid, Or.inl (by omega)⟩
+  · obtain ⟨hsid, hsv, hst, hsp⟩ := start_election_spec st
+    have hext : Extends st (start_election st) := ⟨hsid, hsp, Or.inl (by omega)⟩
     simp [act__state, model_server__state, start_election_bang__state, persist_model__state,
       event__state, hk, ba_eq, bv_eq]
     split
@@ -282,7 +298,8 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
         intro m hm
         simp at hm
         subst hm
-        apply voteat_none <;> simp [append_msg, append_request]
+        refine ⟨by apply voteat_none <;> simp [append_msg, append_request], ?_⟩
+        simp [append_msg, append_request]
     · apply evok_persist _ _ _ _ hext
       intro e he
       simp only [List.mem_flatMap] at he
@@ -293,7 +310,7 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
       intro m hm
       simp at hm
       subst hm
-      intro _
+      refine ⟨fun _ => ?_, by simp [request_vote_msg, vote_request]⟩
       simp [vote_of, request_vote_msg, vote_request, hsv, hsid, hid]
   · by_cases h1 : step.msg.type = JankKw.mk "request-vote"
     · have hev : (act__state S st step false).1 =
@@ -303,7 +320,8 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
         simp [act__state, model_server__state, handle_bang__state, persist_model__state,
           send_model__state, event__state, reset_deadline_model__state, hk, h1]
       rw [hev]
-      apply evok_persist _ _ _ _ (rv_extends st step.msg)
+      have hx := rv_extends st step.msg
+      apply evok_persist _ _ _ _ hx
       intro e he
       simp at he
       subst he
@@ -311,12 +329,15 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
       intro m hm
       simp at hm
       subst hm
-      exact rv_reply st step.msg
+      refine ⟨rv_reply st step.msg, ?_⟩
+      rw [hx.1]
+      simp [handle_request_vote, reply_vote]
     · by_cases h2 : step.msg.type = JankKw.mk "request-vote-response"
       · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
           send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, ba_eq]
+        have hx := vr_extends st step.msg
         split
-        · apply evok_persist _ _ _ _ (vr_extends st step.msg)
+        · apply evok_persist _ _ _ _ hx
           intro e he
           simp only [List.mem_flatMap] at he
           obtain ⟨p, _, hp⟩ := he
@@ -328,8 +349,9 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
             intro m hm
             simp at hm
             subst hm
-            apply voteat_none <;> simp [append_msg, append_request]
-        · exact evok_persist _ _ _ [] (vr_extends st step.msg) (by simp)
+            refine ⟨by apply voteat_none <;> simp [append_msg, append_request], ?_⟩
+            simp [append_msg, append_request]
+        · exact evok_persist _ _ _ [] hx (by simp)
       · by_cases h3 : step.msg.type = JankKw.mk "append-entries"
         · have hev : (act__state S st step false).1 =
               Handled.mk [WorldEvent.mk (JankKw.mk "persist") st.id [] (handle_append_entries st step.msg).state,
@@ -338,7 +360,8 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
             simp [act__state, model_server__state, handle_bang__state, persist_model__state,
               send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3]
           rw [hev]
-          apply evok_persist _ _ _ _ (ae_extends st step.msg)
+          have hx := ae_extends st step.msg
+          apply evok_persist _ _ _ _ hx
           intro e he
           simp at he
           subst he
@@ -346,7 +369,11 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
           intro m hm
           simp at hm
           subst hm
-          exact ae_reply _ st step.msg
+          refine ⟨ae_reply _ st step.msg, ?_⟩
+          rw [hx.1]
+          unfold handle_append_entries append_entries_reply
+          dsimp only
+          split <;> (try split) <;> simp [reply_append]
         · by_cases h4 : step.msg.type = JankKw.mk "append-entries-response"
           · have hev : (act__state S st step false).1 =
                 Handled.mk [WorldEvent.mk (JankKw.mk "persist") st.id [] (handle_append_response st step.msg)]
@@ -355,16 +382,18 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
                 send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3, h4]
             rw [hev]
             exact evok_persist _ _ _ [] (ar_extends st step.msg) (by simp)
-          · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-              send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3, h4]
-            exact trivial
+          · have hev : (act__state S st step false).1 = Handled.mk [] st := by
+              simp [act__state, model_server__state, handle_bang__state, persist_model__state,
+                send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3, h4]
+            rw [hev]
+            exact ⟨trivial, rfl, by simp [PersistsOnly]⟩
 
 theorem inv_persist {d s : RaftState} {ms : List Message} (h : Inv d ms) (he : Extends d s) :
     Inv s ms := by
   refine ⟨h.1, ?_⟩
   intro m hm hv
   obtain ⟨hle, heq, hne⟩ := h.2 m hm hv
-  obtain ⟨_, hlt | ⟨hteq, hvf⟩⟩ := he
+  obtain ⟨_, _, hlt | ⟨hteq, hvf⟩⟩ := he
   · exact ⟨by omega, fun h' => by omega, hne⟩
   · refine ⟨by omega, fun h' => ?_, hne⟩
     have hd : d.voted_for = (vote_of m).candidate := heq (by omega)
@@ -417,7 +446,7 @@ theorem inv_events (evs : List WorldEvent) :
         exact ⟨(hp hk).1, inv_persist h (hp hk)⟩
       · by_cases hk2 : e.kind = JankKw.mk "send"
         · rw [if_neg hk, if_pos hk2]
-          exact ⟨rfl, inv_send h (hs hk2)⟩
+          exact ⟨rfl, inv_send h (fun m hm => (hs hk2 m hm).1)⟩
         · rw [if_neg hk, if_neg hk2]
           exact ⟨rfl, h⟩
     obtain ⟨ih1, ih2⟩ := ih (disk_step d e) (sent_step ms e) step.2 hrest
@@ -446,7 +475,7 @@ theorem node_step_inv (S : JankState) (n : Node) (step : Step) (hn : NodeInv n) 
   rw [hmem]
   generalize act__state S n.disk step false = r at hact ⊢
   obtain ⟨h, S'⟩ := r
-  obtain ⟨hok, hlast⟩ := hact
+  obtain ⟨hok, hlast, _⟩ := hact
   dsimp only at hok hlast ⊢
   by_cases hc : step.crash = true
   · simp only [hc, ↓reduceIte]
