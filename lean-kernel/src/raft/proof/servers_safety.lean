@@ -278,6 +278,8 @@ theorem good_congr {net : List Message} {s s' : RaftState} (h : Good net s)
 theorem act_state (S : JankState) (st : RaftState) (step : Step) :
     (act__state S st step false).1.state =
       if step.kind = JankKw.mk "elect" then start_election st
+      else if step.kind = JankKw.mk "submit" then
+        (if st.role = JankKw.mk "leader" then append_command st step.command else st)
       else if step.msg.type = JankKw.mk "request-vote" then (handle_request_vote st step.msg).state
       else if step.msg.type = JankKw.mk "request-vote-response" then handle_vote_response st step.msg
       else if step.msg.type = JankKw.mk "append-entries" then (handle_append_entries st step.msg).state
@@ -286,20 +288,24 @@ theorem act_state (S : JankState) (st : RaftState) (step : Step) :
   by_cases hk : step.kind = JankKw.mk "elect"
   · simp [act__state, model_server__state, start_election_bang__state, persist_model__state,
       event__state, hk, ba_eq, bv_eq]
-  · by_cases h1 : step.msg.type = JankKw.mk "request-vote"
+  · by_cases hs : step.kind = JankKw.mk "submit"
+    · simp [act__state, model_server__state, submit_bang__state, persist_model__state,
+        event__state, hk, hs, ba_eq]
+      split <;> rw [List.getElem?_concat_length, Option.getD_some]
+    by_cases h1 : step.msg.type = JankKw.mk "request-vote"
     · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-        send_model__state, event__state, reset_deadline_model__state, hk, h1]
+        send_model__state, event__state, reset_deadline_model__state, hk, hs, h1]
     · by_cases h2 : step.msg.type = JankKw.mk "request-vote-response"
       · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-          send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, ba_eq]
+          send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, ba_eq]
       · by_cases h3 : step.msg.type = JankKw.mk "append-entries"
         · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-            send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3]
+            send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3]
         · by_cases h4 : step.msg.type = JankKw.mk "append-entries-response"
           · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-              send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3, h4]
+              send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3, h4]
           · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-              send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3, h4]
+              send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3, h4]
 
 /-! ### Each handler keeps Good -/
 
@@ -400,13 +406,19 @@ theorem good_ar (net : List Message) (st : RaftState) (msg : Message) (h : Good 
 network and addressed to the node. -/
 theorem act_good (S : JankState) (st : RaftState) (step : Step) (net : List Message)
     (h : Good net st)
-    (hd : step.kind ≠ JankKw.mk "elect" → step.msg ∈ net ∧ step.msg.to = st.id) :
+    (hd : step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
+      step.msg ∈ net ∧ step.msg.to = st.id) :
     Good net (act__state S st step false).1.state := by
   rw [act_state]
   by_cases hk : step.kind = JankKw.mk "elect"
   · simp only [hk, if_true]; exact good_start_election net st
-  · obtain ⟨hm, hto⟩ := hd hk
-    simp only [hk, if_false]
+  by_cases hs : step.kind = JankKw.mk "submit"
+  · rw [if_neg hk, if_pos hs]
+    by_cases hr : st.role = JankKw.mk "leader"
+    · rw [if_pos hr]; apply good_congr h <;> simp [append_command]
+    · rw [if_neg hr]; exact h
+  · obtain ⟨hm, hto⟩ := hd hk hs
+    simp only [hk, hs, if_false]
     by_cases h1 : step.msg.type = JankKw.mk "request-vote"
     · simp only [h1, if_true]; exact good_rv net st _ h
     · simp only [h1, if_false]
@@ -488,7 +500,8 @@ theorem node_ok_mono {ids : List Int32} {net net' : List Message} {n : Node}
 
 theorem node_step_ok (S : JankState) (n : Node) (step : Step) (ids : List Int32)
     (net : List Message) (hn : NodeOk ids net n)
-    (hd : step.kind ≠ JankKw.mk "elect" → step.msg ∈ net ∧ step.msg.to = n.mem.id) :
+    (hd : step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
+      step.msg ∈ net ∧ step.msg.to = n.mem.id) :
     NodeOk ids net (node_step__state S n step false).1 ∧
     (node_step__state S n step false).1.mem.id = n.mem.id ∧
     (∀ m ∈ n.sent, m ∈ (node_step__state S n step false).1.sent) := by
@@ -548,7 +561,8 @@ theorem map_step_inv (S : JankState) (ids : List Int32) (nodes : List Node) (tar
     (step : Step) (g : List Node × JankState → Node → List Node × JankState)
     (hg : ∀ acc x, (g acc x).1 = acc.1 ++ [(step_node__state acc.2 x target step false).1])
     (h : ClusterInv ids nodes)
-    (hd : step.kind ≠ JankKw.mk "elect" → step.msg ∈ network nodes ∧ step.msg.to = target) :
+    (hd : step.kind ≠ JankKw.mk "elect" → step.kind ≠ JankKw.mk "submit" →
+      step.msg ∈ network nodes ∧ step.msg.to = target) :
     ClusterInv ids (List.foldl g ([], S) nodes).1 := by
   obtain ⟨hids, hok⟩ := h
   have hsteps : Steps (TargetStep target step) nodes (List.foldl g ([], S) nodes).1 := by
@@ -565,7 +579,7 @@ theorem map_step_inv (S : JankState) (ids : List Int32) (nodes : List Node) (tar
     rcases hr with rfl | ⟨ht, S', rfl⟩
     · exact ⟨hok _ hx, rfl, fun _ hm => hm⟩
     · exact node_step_ok S' x step ids (network nodes) (hok x hx)
-        (fun hk => ⟨(hd hk).1, (hd hk).2.trans ht.symm⟩)
+        (fun hk hs => ⟨(hd hk hs).1, (hd hk hs).2.trans ht.symm⟩)
   have hnet : ∀ m ∈ network nodes, m ∈ network ys := by
     intro m hm
     obtain ⟨x, hx, hmx⟩ := (mem_network nodes m).mp hm
@@ -581,20 +595,21 @@ theorem cluster_step_inv (S : JankState) (ids : List Int32) (nodes : List Node) 
     (h : ClusterInv ids nodes) : ClusterInv ids (cluster_step__state S nodes a false).1 := by
   unfold cluster_step__state
   split
-  · exact map_step_inv S ids nodes a.node
-      (Step.mk (JankKw.mk "elect") (vote_request 0 0 0 0 0 0) a.crash a.cut) _
-      (fun _ _ => rfl) h (fun hk => absurd rfl hk)
   · dsimp only
     split
     · rename_i hlt
       refine map_step_inv S ids nodes ((network nodes).getD a.pick default).to
-        (Step.mk (JankKw.mk "deliver") ((network nodes).getD a.pick default) a.crash a.cut) _
+        (Step.mk (JankKw.mk "deliver") ((network nodes).getD a.pick default) a.crash a.cut 0) _
         (fun _ _ => rfl) h ?_
-      intro _
+      intro _ _
       refine ⟨?_, rfl⟩
       rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt]
       exact List.getElem_mem hlt
     · exact h
+  · -- a timer or a client: the step is :elect or :submit, never a delivery
+    refine map_step_inv S ids nodes a.node _ _ (fun _ _ => rfl) h ?_
+    intro hk hs
+    by_cases hc : a.kind = JankKw.mk "submit" <;> simp [hc] at hk hs
 
 theorem boot_inv (ids : List Int32) (hneg : (-1 : Int32) ∉ ids) : ClusterInv ids (boot ids) := by
   unfold boot
@@ -775,11 +790,11 @@ theorem cluster_step_later (S : JankState) (ids : List Int32) (nodes : List Node
     (h : ClusterInv ids nodes) : Later nodes (cluster_step__state S nodes a false).1 := by
   unfold cluster_step__state
   split
-  · exact map_step_later S ids nodes a.node _ _ (fun _ _ => rfl) h
   · dsimp only
     split
     · exact map_step_later S ids nodes _ _ _ (fun _ _ => rfl) h
     · exact later_refl nodes
+  · exact map_step_later S ids nodes a.node _ _ (fun _ _ => rfl) h
 
 /-- A cluster after any actions from a reachable one: reachable, and later. -/
 theorem fold_later (ids : List Int32) (f : List Node × JankState → Action → List Node × JankState)

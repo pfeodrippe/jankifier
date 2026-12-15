@@ -731,16 +731,16 @@ jank proof forms above.
 - `src/raft/proof/crash.jank` + `crash_safety.lean` — one server that may crash
   after any prefix of a handler's I/O and restart from its last persisted state.
   The node is modeled in jank (memory, disk, every message sent) around the real
-  `handle!` and `start-election!`. Crash-safe voting is proved for every starting
-  state with a real id and every sequence of deliveries, election timeouts and
-  crash points: the votes that leave the node name at most one candidate per
+  `handle!`, `start-election!` and `submit!`. Crash-safe voting is proved for
+  every starting state with a real id and every sequence of deliveries, election
+  timeouts, client commands and crash points: the votes that leave the node name at most one candidate per
   term. `l/search!` finds the send-first mutant voting twice: it crashes after
   the reply leaves, before the vote is on disk, then grants another candidate.
 - `src/raft/proof/servers.jank` + `servers_safety.lean` — a cluster of those
   nodes. The network is every message ever sent, delivered to its addressee in
   any order, any number of times or never. Raft's Election Safety is proved for
   the real server code: for distinct, real ids and any deliveries, election
-  timeouts and crashes, two leaders of one term are one node, at the same
+  timeouts, client commands and crashes, two leaders of one term are one node, at the same
   point of a run and across time (a leader after any actions and one after
   any more actions). `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a

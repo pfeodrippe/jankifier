@@ -1,15 +1,16 @@
 /-
 Crash-safe voting for raft.server, over the translated code (crash.jank):
-whatever one node receives, whenever its election timer fires, and wherever
+whatever one node receives, whenever its election timer fires or a client
+submits a command, and wherever
 it crashes (after any prefix of a handler's I/O), the votes that leave it name
 at most one candidate per term. jank2lean places this text after the
 generated model, inside the check's namespace.
 
 The argument:
-- every handler of the real handle! and start-election! persists only its
-  final state (PersistsOnly), which extends the disk (Extends: the same id
-  and peers, and a higher term, or the same term and the same vote), and
-  sends only messages from the node whose votes the disk already records
+- every handler of the real handle!, start-election! and submit! persists
+  only its final state (PersistsOnly), which extends the disk (Extends: the
+  same id and peers, and a higher term, or the same term and the same vote),
+  and sends only messages from the node whose votes the disk already records
   (VoteAt), so every prefix of its events does too (EvOk, evok_take);
 - the node invariant (NodeInv) is that memory is the disk, the id is real,
   and the sent votes agree and are backed by the disk (Inv); events keep it
@@ -312,13 +313,36 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
       subst hm
       refine ⟨fun _ => ?_, by simp [request_vote_msg, vote_request]⟩
       simp [vote_of, request_vote_msg, vote_request, hsv, hsid, hid]
-  · by_cases h1 : step.msg.type = JankKw.mk "request-vote"
+  · by_cases hs : step.kind = JankKw.mk "submit"
+    · have hext : Extends st (append_command st step.command) := by
+        simp [Extends, append_command]
+      simp [act__state, model_server__state, submit_bang__state, persist_model__state,
+        event__state, hk, hs, ba_eq]
+      split
+      · rw [List.getElem?_concat_length, Option.getD_some]
+        apply evok_persist _ _ _ _ hext
+        intro e he
+        simp only [List.mem_flatMap] at he
+        obtain ⟨p, _, hp⟩ := he
+        split at hp
+        · simp at hp
+        · simp [send_ev] at hp
+          subst hp
+          refine ⟨rfl, ?_⟩
+          intro m hm
+          simp at hm
+          subst hm
+          refine ⟨by apply voteat_none <;> simp [append_msg, append_request], ?_⟩
+          simp [append_msg, append_request, append_command]
+      · rw [List.getElem?_concat_length, Option.getD_some]
+        exact ⟨trivial, rfl, by simp [PersistsOnly]⟩
+    by_cases h1 : step.msg.type = JankKw.mk "request-vote"
     · have hev : (act__state S st step false).1 =
           Handled.mk [WorldEvent.mk (JankKw.mk "persist") st.id [] (handle_request_vote st step.msg).state,
             WorldEvent.mk (JankKw.mk "send") st.id [(handle_request_vote st step.msg).reply]
               (handle_request_vote st step.msg).state] (handle_request_vote st step.msg).state := by
         simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-          send_model__state, event__state, reset_deadline_model__state, hk, h1]
+          send_model__state, event__state, reset_deadline_model__state, hk, hs, h1]
       rw [hev]
       have hx := rv_extends st step.msg
       apply evok_persist _ _ _ _ hx
@@ -334,7 +358,7 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
       simp [handle_request_vote, reply_vote]
     · by_cases h2 : step.msg.type = JankKw.mk "request-vote-response"
       · simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-          send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, ba_eq]
+          send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, ba_eq]
         have hx := vr_extends st step.msg
         split
         · apply evok_persist _ _ _ _ hx
@@ -358,7 +382,7 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
                 WorldEvent.mk (JankKw.mk "send") st.id [(handle_append_entries st step.msg).reply]
                   (handle_append_entries st step.msg).state] (handle_append_entries st step.msg).state := by
             simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-              send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3]
+              send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3]
           rw [hev]
           have hx := ae_extends st step.msg
           apply evok_persist _ _ _ _ hx
@@ -379,12 +403,12 @@ theorem act_ok (S : JankState) (st : RaftState) (step : Step) (hid : st.id ≠ -
                 Handled.mk [WorldEvent.mk (JankKw.mk "persist") st.id [] (handle_append_response st step.msg)]
                   (handle_append_response st step.msg) := by
               simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-                send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3, h4]
+                send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3, h4]
             rw [hev]
             exact evok_persist _ _ _ [] (ar_extends st step.msg) (by simp)
           · have hev : (act__state S st step false).1 = Handled.mk [] st := by
               simp [act__state, model_server__state, handle_bang__state, persist_model__state,
-                send_model__state, event__state, reset_deadline_model__state, hk, h1, h2, h3, h4]
+                send_model__state, event__state, reset_deadline_model__state, hk, hs, h1, h2, h3, h4]
             rw [hev]
             exact ⟨trivial, rfl, by simp [PersistsOnly]⟩
 
