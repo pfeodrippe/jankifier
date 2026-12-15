@@ -192,7 +192,10 @@ oldest message.
         - The default untyped/`:i32` model stays `Int32` with the `int: …` notes. Moving
           it to the exact model is a later decision.
         - The return range as a checked obligation (step 2 below) is not done yet.
-        - The upstream jank issue is drafted but not filed.
+        - The upstream jank issue is drafted in `UPSTREAM.md` but not filed. Root cause:
+          `small_integer::data` is `i32`, and boxed `add` adds in the operands' own C++
+          types. Both wraps are signed-overflow UB, so a compiler change could alter
+          them; the conformance test would catch that.
     - Phase 2 implementation plan (as written before the work):
       1. Prelude: jank integers as `Int` values with `jank_add`/`jank_sub`/`jank_mul`/
          `jank_neg` (32-bit wrap if both operands fit, else 64-bit) and `jank_inc`/
