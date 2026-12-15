@@ -59,6 +59,28 @@ Redefining `f` in the same REPL changes the model used by the next `prove!`.
 ;; => {:lean "def add32 (x : Int) : Int :=\n  (jank_add x 1)", :status :ok, ...}
 ```
 
+### Search before proving
+
+`search!` asks Lean for a counterexample before you write a proof. Lean evaluates
+the translated statement on every combination of the candidate values and
+returns the first combination where it is false:
+
+```clojure
+(jl/search! (jl/forall [x :u32] (> (add32 x) x)) {'x [0 1 2147483647]})
+;; => {:status :counterexample, :index 2, :checked 3, :values {x 2147483647}}
+
+(jl/search! (jl/forall [st RaftState msg Message]
+              (jl/eq (durable-from? st (send-first-events st msg)) true))
+            {'st [state-a state-b] 'msg [vote-1 vote-2 vote-3]})
+;; => {:status :counterexample, :values {st {...} msg {...}}, :checked 6}
+```
+
+The candidates are ordinary jank values, and the evaluation runs in Lean, on the
+same model a proof would use. So search finds only what the translation contains.
+`:none-found` means none within the domain; it is not a proof.
+Statements must be decidable: compare numbers, booleans, keywords or lists of
+them, not whole structures.
+
 ## Where the theorems are
 
 Theorems live with the code they are about, as callable zero-argument jank functions:
@@ -682,7 +704,8 @@ jank proof forms above.
   and `reset-deadline!` replaced by `defmodel`s that log I/O events in order.
   R1 is proved at the server: a vote reply (and an AppendEntries reply) leaves
   only with the vote state already persisted. The pre-R1 order (reply, then
-  persist) fails the same statement.
+  persist) fails the same statement, and `l/search!` finds a concrete vote
+  that leaves before it is durable.
 - `src/global_atom_run.jank` — top-level `(def counter (atom 0))` state is
   threaded explicitly through `swap!`/`reset!`/`deref` and through stateful
   function calls; universal kernel-checked theorems cover direct, cross-call,

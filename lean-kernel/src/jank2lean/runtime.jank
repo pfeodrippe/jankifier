@@ -24,6 +24,12 @@
 ;; Value types of the heap atoms a model uses: each gets a JankState field
 ;; `heap_T : List T`, and an atom is a `JankRef T` address into it.
 (defonce heap-types (atom #{}))
+
+;; Search (see search-runtime!): bind state results with projections, so a
+;; statement's Decidable instance is found through its state bindings.
+(defonce projection-lets? (atom false))
+(defonce search-request (atom nil))
+(declare search-source)
 (defonce cpp-raw-decls (atom []))
 (defonce cpp-raw-models (atom {}))
 ;; Var models (l/defmodel): "ns/var" -> "ns/model". Wherever the translator
@@ -1342,7 +1348,10 @@
                                     ""
                                     (map-indexed vector new-args))
                             ")")
-                  bind (str "(let (" r ", " s ") := " call "; ")
+                  bind (if (deref projection-lets?)
+                         (let [p (ir-fresh "jank_p")]
+                           (str "(let " p " := " call "; let " r " := " p ".1; let " s " := " p ".2; "))
+                         (str "(let (" r ", " s ") := " call "; "))
                   rty (or (get (:types env) k)
                           (schema/lean-ret-hint k (count new-args)))]
               (when rty (swap! fresh-result-types assoc r rty))
@@ -1520,7 +1529,7 @@
                                        params))
         env2 (assoc env
                     :bound (into (:bound env) (filter symbol? params))
-                    :local-types (into (:local-types env) param-types))
+                    :local-types (into (or (:local-types env) {}) param-types))
         ret (or (schema/lean-ret-hint key (count params))
                 (infer-type (last body) (assoc env2 :ret "Int32")))
         body-env (assoc env2 :ret ret)
@@ -7215,13 +7224,23 @@
               ssrc (structs-source
                      (needed-structs (str vsrc "\n" dsrc "\n" defs "\n" context
                                           "\n" lemma-src "\n" thm "\n" proof-code)))
+              search (deref search-request)
+              search-s (when search
+                         (search-source theorem (assoc env :types types) types
+                                        (when (seq atoms) (ir-initial-state env))
+                                        (:tuples search)))
+              ssrc (if search-s
+                     (structs-source (needed-structs (str vsrc "\n" dsrc "\n" defs "\n" search-s)))
+                     ssrc)
               body-core (str "set_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n"
                               ssrc "\n" vsrc "\n"
                               dsrc "\n"
                               defs "\n" context "\n"
                               lemma-src
-                             "\n\ntheorem jank_proved : " thm
-                             " := " proof-code)
+                              (if search-s
+                                (str "\n\n" search-s)
+                                (str "\n\ntheorem jank_proved : " thm
+                                     " := " proof-code)))
               _ (reset! last-model {:lean defs :structs ssrc :names names
                                     :model-source model-source :dependencies deps})
               cache-key (str worker "|" (name model-source) "|"
@@ -7278,13 +7297,96 @@
                             (:elapsed-ms r) " " (name status) " " (count source)))
               (when (= status :ok)
                 (swap! check-cache assoc cache-key r))
-              (swap! theorem-status assoc id r)
-              (register-theorem!
-                id ctx theorem proof imports context deps
-                (fn [] (prove-runtime-with-imports! imports context theorem proof ctx allowed)))
+              (when-not search
+                (swap! theorem-status assoc id r)
+                (register-theorem!
+                  id ctx theorem proof imports context deps
+                  (fn [] (prove-runtime-with-imports! imports context theorem proof ctx allowed))))
               r)))))))
     (catch cpp/jank.runtime.object_ref _
-      (error-map [] "jank exception during model generation")))))
+      (error-map [] "jank exception during model generation"))
+    (catch cpp/std.exception e
+      (error-map [] (str "exception during model generation: " (.what e)))))))
+
+(defn search-data
+  "A candidate value as a jank form the translator reads as data."
+  [v]
+  (walk/postwalk (fn [x] (if (seq? x) (vec x) x)) v))
+
+(defn search-source
+  "Lean that evaluates `theorem`'s body (a forall) on each candidate tuple and
+  prints the index of the first tuple where it is false (or none)."
+  [theorem env types init-state tuples]
+  (let [[bs body] (loop [t theorem acc []]
+                    (if (and (seq? t) (symbol? (first t)) (= (name (first t)) "forall"))
+                      (let [split (split-binders (rest t))]
+                        (recur (second split) (into acc (first split))))
+                      [acc t]))
+        pairs (partition 2 bs)
+        env2 (reduce (fn [e [b ty]]
+                       (assoc e
+                              :bound (conj (:bound e) b)
+                              :local-types (assoc (:local-types e) (name b) (binder-type ty e))))
+                     (assoc env :types types)
+                     pairs)
+        tys (mapv (fn [[_ ty]] (binder-type ty env2)) pairs)
+        body-s (if init-state
+                 (do (reset! projection-lets? true)
+                     (try (theorem-state->lean body env2 init-state)
+                          (finally (reset! projection-lets? false))))
+                 (expr->lean body env2))
+        cand-s (map (fn [tuple]
+                      (str "(" (join-str ", " (map (fn [ty v] (expr->lean (search-data v) env2 ty))
+                                                   tys tuple))
+                           ")"))
+                    tuples)
+        pat (str "(" (join-str ", " (map (fn [[b _]] (lean-ident (name b))) pairs)) ")")]
+    (str "def jank_search_candidates : List (" (join-str " × " tys) ") :=\n  ["
+         (join-str ",\n   " cand-s) "]\n\n"
+         "#eval jank_search_candidates.findIdx? (fun jank_c => match jank_c with | "
+         pat " => !(decide " body-s "))")))
+
+(defn search-runtime!
+  "Search the Lean model of `theorem`, a (forall [x T ...] body), for a
+  counterexample: Lean evaluates body on every tuple of the binders' domains
+  (`domains` maps each binder name to its candidate values) and reports the
+  first one where it is false. Nothing runs in jank but building the domain."
+  [theorem domains ctx]
+  (let [theorem (expand-in-ns theorem ctx)
+        [bs _] (loop [t theorem acc []]
+                 (if (and (seq? t) (symbol? (first t)) (= (name (first t)) "forall"))
+                   (let [split (split-binders (rest t))]
+                     (recur (second split) (into acc (first split))))
+                   [acc t]))
+        names (map (fn [[b _]] (name b)) (partition 2 bs))
+        dom (into {} (map (fn [[k v]] [(name k) (vec v)]) domains))
+        missing (remove (fn [n] (seq (get dom n))) names)]
+    (if (seq missing)
+      {:status :error :reason (str "no candidates for " (join-str ", " missing))}
+      (let [tuples (reduce (fn [acc n] (for [t acc v (get dom n)] (conj t v)))
+                           [[]] names)
+            tuples (vec tuples)]
+        (reset! search-request {:tuples tuples})
+        (let [r (try (prove-runtime-with-imports! [] "" theorem "trivial" ctx)
+                     (finally (reset! search-request nil)))
+              out (some (fn [d]
+                          (let [m (str/trim (str (:message d)))]
+                            (when (or (= m "none") (str/starts-with? m "some "))
+                              m)))
+                        (:diagnostics r))]
+          (cond
+            (nil? out) (assoc (select-keys r [:status :diagnostics :model-source :source :reason])
+                              :status :error
+                              :reason "the search did not run in Lean")
+            (= out "none") {:status :none-found :checked (count tuples)
+                            :model-source (:model-source r)}
+            :else (let [i (read-string (subs out 5))
+                        t (nth tuples i)]
+                    {:status :counterexample
+                     :index i
+                     :checked (count tuples)
+                     :values (zipmap (map symbol names) t)
+                     :model-source (:model-source r)})))))))
 
 (defn check-many!
   "Check independent jobs concurrently. Each job is [imports context theorem proof ctx]; each worker gets its own Lean session environment."

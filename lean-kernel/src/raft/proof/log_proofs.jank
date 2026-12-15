@@ -1,0 +1,126 @@
+(ns raft.proof.log-proofs
+  "AppendEntries on a follower deletes entries only on a conflict (Raft §5.3)."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.proof.model]))
+
+(l/defstruct-model Chain
+  [[:ok :bool]
+   [:next :i32]])
+
+;; Entry indices run start, start+1, ... with no gap, and are never negative
+;; (so the Int32 index arithmetic never wraps).
+(defn chain-step [acc e]
+  {:ok (and (:ok acc) (= (:index e) (:next acc)) (>= (:index e) 0))
+   :next (inc (:index e))})
+(l/defschema chain-step [[acc Chain] [e Entry]] Chain)
+
+(defn contiguous-from? [entries start]
+  (:ok (reduce chain-step {:ok true :next start} entries)))
+(l/defschema contiguous-from? [[entries [:vec Entry]] [start :i32]] :bool)
+
+;; A follower's log is contiguous from its first (snapshot) entry.
+(defn log-ok? [log]
+  (contiguous-from? log (:index (first log))))
+(l/defschema log-ok? [[log [:vec Entry]]] :bool)
+
+;; A leader sends the entries that follow prev-log-index, in order.
+(defn msg-ok? [msg]
+  (contiguous-from? (:entries msg) (inc (:prev-log-index msg))))
+(l/defschema msg-ok? [[msg Message]] :bool)
+
+;; e does not conflict with log: log has no entry at e's index, or one of the
+;; same term.
+(defn agrees? [log e]
+  (let [old (core/entry-at log (:index e))]
+    (or (= (:index old) -1) (= (:term old) (:term e)))))
+(l/defschema agrees? [[log [:vec Entry]] [e Entry]] :bool)
+
+(defn no-conflict? [log entries]
+  (reduce (fn [ok e] (and ok (agrees? log e))) true entries))
+(l/defschema no-conflict? [[log [:vec Entry]] [entries [:vec Entry]]] :bool)
+
+;; Every entry of old is still in new, at its index with its term.
+(defn kept? [new e]
+  (let [found (core/entry-at new (:index e))]
+    (and (= (:index found) (:index e)) (= (:term found) (:term e)))))
+(l/defschema kept? [[new [:vec Entry]] [e Entry]] :bool)
+
+(defn all-kept? [old new]
+  (reduce (fn [ok e] (and ok (kept? new e))) true old))
+(l/defschema all-kept? [[old [:vec Entry]] [new [:vec Entry]]] :bool)
+
+;; The code before d38ffee: truncate after prev-log-index, then merge.
+(defn append-entries-state-truncating [state msg]
+  (let [term (:term msg)
+        current (:current-term state)]
+    (if (< term current)
+      state
+      (let [s (assoc state
+                     :current-term term
+                     :voted-for (if (> term current) -1 (:voted-for state))
+                     :role :follower
+                     :leader (:leader-id msg))
+            prev (:prev-log-index msg)
+            prev-term (:prev-log-term msg)
+            existing (core/entry-at (:log s) prev)]
+        (if (or (= (:index existing) -1)
+                (not= (:term existing) prev-term))
+          s
+          (let [entries (:entries msg)
+                base (vec (filter (fn [e] (<= (:index e) prev)) (:log s)))
+                log (core/merge-log base entries)
+                last-new (core/last-index log)
+                commit (min (:leader-commit msg) last-new)]
+            (assoc s
+                   :log log
+                   :commit-index (max (:commit-index s) commit))))))))
+(l/defschema append-entries-state-truncating [[state RaftState] [msg Message]] RaftState)
+
+;; Search (§6.5): a follower holding four entries, three committed, and the
+;; AppendEntries a leader could send it (stale heartbeats, a resent suffix, a
+;; new entry, a conflicting one).
+(def follower
+  (assoc (core/new-state 2 [1 2 3])
+         :current-term 1
+         :log [(core/entry 0 0 nil) (core/entry 1 1 10) (core/entry 1 2 20) (core/entry 1 3 30)]
+         :commit-index 3))
+
+(def search-followers
+  [follower
+   (assoc follower :log [(core/entry 0 0 nil)] :commit-index 0)])
+
+(def search-appends
+  [(core/append-request 1 2 1 1 0 0 [] 0)
+   (core/append-request 1 2 1 1 1 1 [] 1)
+   (core/append-request 1 2 1 1 1 1 [(core/entry 1 2 20)] 2)
+   (core/append-request 1 2 1 1 3 1 [(core/entry 1 4 40)] 3)
+   (core/append-request 1 2 2 1 1 1 [(core/entry 2 2 21)] 1)])
+
+(defmacro log-safety [f]
+  (list 'jank2lean/forall '[st RaftState msg Message]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (raft.proof.log-proofs/log-ok? (:log st)) true)
+              (list 'jank2lean/implies
+                    '(jank2lean/eq (raft.proof.log-proofs/msg-ok? msg) true)
+                    (list 'jank2lean/implies
+                          '(jank2lean/eq (raft.proof.log-proofs/no-conflict? (:log st) (:entries msg)) true)
+                          (list 'jank2lean/eq
+                                (list 'raft.proof.log-proofs/all-kept? '(:log st)
+                                      (list :log (list f 'st 'msg)))
+                                true))))))
+
+(let [r (l/search! (log-safety append-entries-state-truncating)
+                   {'st search-followers 'msg search-appends})
+      st (get (:values r) 'st)
+      msg (get (:values r) 'msg)]
+  (println "raft-log-search-truncating:" (:status r))
+  ;; [entries before, commit index, entries after]
+  (println "raft-log-search-truncating-witness:"
+           (when st
+             [(count (:log st)) (:commit-index st)
+              (count (:log (append-entries-state-truncating st msg)))])))
+
+(println "raft-log-search-fixed:"
+  (:status (l/search! (log-safety core/append-entries-state)
+                      {'st search-followers 'msg search-appends})))
