@@ -13,6 +13,9 @@
 ;; type default. Each check reports them in :assumptions; strict mode rejects.
 (defonce nil-default-notes (atom #{}))
 (defonce strict-nil? (atom false))
+;; T6: Int32 operations where live jank promotes instead of wrapping.
+(defonce int-notes (atom #{}))
+(defonce strict-int? (atom false))
 (defonce measure-proofs (atom {}))
 (defonce named-measures (atom {}))
 (defonce dynamic-defaults (atom {}))
@@ -347,6 +350,23 @@
   (swap! nil-default-notes conj what)
   (when (deref strict-nil?)
     (unsupported! (str "soundness: " what " (strict nil mode)"))))
+
+(defn note-int!
+  "Record an Int32 operation whose overflow case differs from live jank:
+  jank's inc, dec and quot promote past 32 bits where the Int32 model wraps
+  ((inc 2147483647) is 2147483648 in jank). In strict mode (`strict-int?`),
+  reject instead."
+  [what]
+  (swap! int-notes conj what)
+  (when (deref strict-int?)
+    (unsupported! (str "soundness: " what " (strict int mode)"))))
+
+(defn int32-type? [t]
+  (or (nil? t) (= t "Int32")))
+
+(def int-inc-note "inc of 2147483647 promotes to 2147483648 in jank; the Int32 model wraps")
+(def int-dec-note "dec of -2147483648 promotes to -2147483649 in jank; the Int32 model wraps")
+(def int-quot-note "quot of -2147483648 by -1 is 2147483648 in jank; the Int32 model wraps")
 
 (defn bool-lit [b]
   (if b "True" "False"))
@@ -699,14 +719,14 @@
                   (name (get f "qualified_name"))
                 :else nil)]
     (cond
-      (= n "inc") "(fun jank_u => jank_u + 1)"
-      (= n "dec") "(fun jank_u => jank_u - 1)"
+      (= n "inc") (do (note-int! int-inc-note) "(fun jank_u => jank_u + 1)")
+      (= n "dec") (do (note-int! int-dec-note) "(fun jank_u => jank_u - 1)")
       :else nil)))
 
 (defn known-fn->lean [n]
   (cond
-    (= n "inc") "(fun jank_x => jank_x + 1)"
-    (= n "dec") "(fun jank_x => jank_x - 1)"
+    (= n "inc") (do (note-int! int-inc-note) "(fun jank_x => jank_x + 1)")
+    (= n "dec") (do (note-int! int-dec-note) "(fun jank_x => jank_x - 1)")
     (= n "odd?") "(fun jank_x => jank_x % 2 != 0)"
     (= n "even?") "(fun jank_x => jank_x % 2 == 0)"
     (= n "zero?") "(fun jank_x => jank_x == 0)"
@@ -1017,8 +1037,10 @@
           (= opn "neg?") (str "(" (expr->lean (first args) env) " < 0)")
           (or (= opn "nil?") (= opn "some?"))
             (unsupported! "soundness: nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
-          (= opn "inc") (str "(" (expr->lean (first args) env) " + 1)")
-          (= opn "dec") (str "(" (expr->lean (first args) env) " - 1)")
+          (= opn "inc") (do (when (int32-type? (infer-type (first args) env)) (note-int! int-inc-note))
+                            (str "(" (expr->lean (first args) env) " + 1)"))
+          (= opn "dec") (do (when (int32-type? (infer-type (first args) env)) (note-int! int-dec-note))
+                            (str "(" (expr->lean (first args) env) " - 1)"))
           ;; Polarity flips under not (see theorem-map-eq->lean).
           (= opn "not") (str "(¬ " (expr->lean (first args)
                                                (assoc env :neg-pos? (not (:neg-pos? env))))
@@ -1051,7 +1073,8 @@
                          (fold-op "0" "-" args env))
           (= opn "/") (fold-op "1" "/" args env)
           (= opn "mod") (fold-op "0" "%" args env)
-          (= opn "quot") (comparison->lean "/" args env)
+          (= opn "quot") (do (when (int32-type? (infer-type (first args) env)) (note-int! int-quot-note))
+                             (comparison->lean "/" args env))
           (= opn "min") (binary-fn->lean "min" args env)
           (= opn "max") (binary-fn->lean "max" args env)
 
@@ -2906,8 +2929,8 @@
         q (when (= kind "var_deref") (get e "qualified_name"))
         n (cond q (name q) (map? e) (name (get e "form")) :else nil)]
     (cond
-      (= n "inc") "(fun jank_u => jank_u + 1)"
-      (= n "dec") "(fun jank_u => jank_u - 1)"
+      (= n "inc") (do (note-int! int-inc-note) "(fun jank_u => jank_u + 1)")
+      (= n "dec") (do (note-int! int-dec-note) "(fun jank_u => jank_u - 1)")
       :else nil)))
 
 (defn list-element-type [ty]
@@ -2979,7 +3002,8 @@
     (= op "/") (ir-fold "1" "/" args env)
     (= op "rem") (ir-fold "0" "%" args env)
     (= op "mod") (ir-fold "0" "%" args env)
-    (= op "quot") (ir-comparison "/" args env)
+    (= op "quot") (do (when (int32-type? (ir-type (first args) env)) (note-int! int-quot-note))
+                      (ir-comparison "/" args env))
     (= op "lte") (ir-comparison "≤" args env)
     (= op "<=") (ir-comparison "≤" args env)
     (= op "lt") (ir-comparison "<" args env)
@@ -2998,8 +3022,10 @@
     (= op "pos?") (str "(0 < " (ir-expr->lean (first args) env) ")")
     (= op "is_neg") (str "(" (ir-expr->lean (first args) env) " < 0)")
     (= op "neg?") (str "(" (ir-expr->lean (first args) env) " < 0)")
-    (= op "inc") (str "(" (ir-expr->lean (first args) env) " + 1)")
-    (= op "dec") (str "(" (ir-expr->lean (first args) env) " - 1)")
+    (= op "inc") (do (when (int32-type? (ir-type (first args) env)) (note-int! int-inc-note))
+                     (str "(" (ir-expr->lean (first args) env) " + 1)"))
+    (= op "dec") (do (when (int32-type? (ir-type (first args) env)) (note-int! int-dec-note))
+                     (str "(" (ir-expr->lean (first args) env) " - 1)"))
     (= op "count") (str "(" (ir-expr->lean (first args) env) ").length")
     (= op "sequence_length") (str "(" (ir-expr->lean (first args) env) ").length")
     (= op "is_empty") (str "((" (ir-expr->lean (first args) env) ").isEmpty = true)")
@@ -6096,6 +6122,7 @@
   ([imports context theorem proof ctx worker allowed]
   (reset! unsupported-reason nil)
   (reset! nil-default-notes #{})
+  (reset! int-notes #{})
   (try
     (let [start (now-ns)
           ctx (effective-ctx ctx)
@@ -6140,6 +6167,7 @@
                     (do
                       (reset! unsupported-reason nil)
                       (reset! nil-default-notes #{})
+                      (reset! int-notes #{})
                       (let [order (model-order theorem ctx)
                             names (name-map order)
                             env {:ns ctx :bound [] :names names :types {}
@@ -6303,8 +6331,11 @@
                      :effects effects
                      :assumptions (into (into (assumptions-for model-source)
                                               (width-notes (str defs "\n" thm)))
-                                        (map (fn [w] (str "nil-default: " w))
-                                             (sort (deref nil-default-notes))))
+                                        (concat
+                                          (map (fn [w] (str "nil-default: " w))
+                                               (sort (deref nil-default-notes)))
+                                          (map (fn [w] (str "int: " w))
+                                               (sort (deref int-notes)))))
                      :model-source model-source
                      :namespace ns-name
                      :theorem (str ns-name ".jank_proved")

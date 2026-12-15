@@ -142,16 +142,33 @@ oldest message.
         promotes), then model that.
     - **Decided (2026-12-14, by the user): (a), model live jank.** Report the hybrid
       upstream as a jank bug.
-    - Implementation plan:
-      1. Prelude: a `JankInt` model of jank's integer (an `Int64` value), with
-         `jank_add`/`jank_sub`/`jank_mul`/`jank_inc`/`jank_dec` that use 32-bit wrapping
-         (sign-extended) when both operands fit in `Int32`, else 64-bit wrapping.
-         Confirm the exact rules (mul, div, neg, mixed operands, the `small_integer`
-         boundary) with a runtime probe table before writing them.
-      2. Width schemas (`:u8`…`:u64`, `:i8`, `:i16`, `:i64`) translate to `JankInt` plus a
+    - Measured rules (runtime probe table, 2026-12-14):
+      - A value is `small_integer` iff it fits in `Int32`. This is decided by value,
+        not by how it was computed: results are normalized.
+      - Binary `+`, `-`, `*` and unary `-` wrap at 32 bits when both operands are small,
+        else at 64 bits (`i32max*2 = -2`, `65536*65536 = 0`, `i64max+1 = i64min`). With
+        several arguments they fold left, wrapping at each step.
+      - `inc`, `dec` and `quot` do **not** wrap at 32 bits; they promote:
+        `(inc 2147483647) = 2147483648`, `(dec i32min) = -2147483649`,
+        `(quot i32min -1) = 2147483648`.
+      - `quot`/`rem`/`mod` truncate as in Clojure: `quot -7 2 = -3`, `rem = -1`,
+        `mod = 1`.
+      - `(- i64min)` prints `9223372036854775808`, out of `Int64` range: an edge case to
+        reject.
+    - Consequence: even the default Int32 model diverges on overflow for `inc`/`dec`/
+      `quot` (`+ 1` is fine). Phase 1 (done): every result using them at Int32 carries
+      an `int: …` assumption, and `strict-int?` rejects them.
+    - Phase 2 (the real fix), implementation plan:
+      1. Prelude: jank integers as `Int` values with `jank_add`/`jank_sub`/`jank_mul`/
+         `jank_neg` (32-bit wrap if both operands fit, else 64-bit) and `jank_inc`/
+         `jank_dec`/`jank_quot` (64-bit), exactly as measured. The probe table becomes a
+         conformance test comparing runtime and model on every row.
+      2. Width schemas (`:u8`…`:u64`, `:i8`, `:i16`, `:i64`) translate to this model plus a
          range precondition on inputs. A `defschema` return width becomes a proof
          obligation (`result in range`) that is checked, not assumed.
-      3. `:i32` keeps `Int32`: it already matches live code, because both operands always fit.
+      3. Then decide whether the default (untyped / `:i32`) model also moves to it, or
+         keeps `Int32` with the Phase 1 notes. Moving it is faithful, but every
+         arithmetic proof then needs the "operands fit" lemmas.
       4. Lemmas: `jank_add` equals plain `+` when the operands and result fit, so most proofs
          are unchanged after `simp [jank_add_of_fits]`.
       5. Update `int32_run`/`int_width_run`: the wrap tests become runtime-faithful
