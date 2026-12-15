@@ -9,6 +9,10 @@
 ;; missing-symbol crash.
 
 (defonce unsupported-reason (atom nil))
+;; T3: places where the model reads jank's nil (or a partial operation) as a
+;; type default. Each check reports them in :assumptions; strict mode rejects.
+(defonce nil-default-notes (atom #{}))
+(defonce strict-nil? (atom false))
 (defonce measure-proofs (atom {}))
 (defonce named-measures (atom {}))
 (defonce dynamic-defaults (atom {}))
@@ -334,10 +338,89 @@
     (reset! unsupported-reason what))
   "0")
 
+(defn note-nil-default!
+  "Record that this translation reads nil (or an out-of-range access) as a
+  type default. jank would produce nil or throw there, so a theorem is only
+  as good as the assumption that this case does not occur. In strict mode
+  (`strict-nil?`), reject instead."
+  [what]
+  (swap! nil-default-notes conj what)
+  (when (deref strict-nil?)
+    (unsupported! (str "soundness: " what " (strict nil mode)"))))
+
 (defn bool-lit [b]
   (if b "True" "False"))
 
+;; ---------------------------------------------------------------------------
+;; Soundness helpers for maps. The model represents a jank map as an ordered
+;; association list, so structural Lean equality is order-sensitive while
+;; jank's is not. Map equality is translated extensionally (jank_map_eqv) for
+;; flat maps and rejected for any other value that contains a map.
+;; ---------------------------------------------------------------------------
+
+(def scalar-lean-types
+  #{"Int8" "Int16" "Int32" "Int64" "UInt8" "UInt16" "UInt32" "UInt64"
+    "Nat" "Int" "String" "JankKw" "Bool" "Char" "Float" "Float32"})
+
+(defn top-level-pair?
+  "True when a Lean type has a `×` outside any parentheses."
+  [x]
+  (let [s (str/replace x "×" "#")]
+    (loop [cs (seq s) depth 0]
+      (cond
+        (empty? cs) false
+        (= (first cs) \() (recur (rest cs) (inc depth))
+        (= (first cs) \)) (recur (rest cs) (dec depth))
+        (and (= (first cs) \#) (= depth 0)) true
+        :else (recur (rest cs) depth)))))
+
+(defn lean-map-type?
+  "A model map type: `List (K × V)`."
+  [t]
+  (boolean
+    (and (string? t)
+         (str/starts-with? t "List (")
+         (str/ends-with? t ")")
+         (top-level-pair? (subs t 6 (dec (count t)))))))
+
+(defn flat-map-type?
+  "A map whose keys and values are scalars: `List (K × V)` with K, V scalar."
+  [t]
+  (boolean
+    (when (lean-map-type? t)
+      (let [inner (subs t 6 (dec (count t)))
+            parts (str/split (str/replace inner "×" "#") #"#")]
+        (and (= 2 (count parts))
+             (contains? scalar-lean-types (str/trim (first parts)))
+             (contains? scalar-lean-types (str/trim (second parts))))))))
+
+(defn type-contains-map?
+  "Conservative: true when a Lean type may contain a model map, directly or
+  through a struct field. Unknown (nil) types are not maps."
+  ([t] (type-contains-map? t 0))
+  ([t depth]
+   (cond
+     (not (string? t)) false
+     (> depth 8) true
+     (str/includes? t "×") true
+     :else
+     (let [structs (deref schema/structs)
+           sdef (get structs t)]
+       (if sdef
+         (boolean (some (fn [[_ ft]]
+                          (type-contains-map? (schema/lean-type-name ft) (inc depth)))
+                        (:fields sdef)))
+         (boolean (some (fn [[sname _]]
+                          (and (not= t sname)
+                               (str/includes? t (str sname))
+                               (type-contains-map? (str sname) (inc depth))))
+                        structs)))))))
+
+(def soundness-map-eq-msg
+  "soundness: equality on a value that contains a map (a nested map, or a struct with a map field) is not modeled: jank map equality ignores entry order, the model's association lists do not")
+
 (defn nil-for [env]
+  (note-nil-default! "nil literal is read as 0/False")
   (if (= (:ret env) "Prop") "False" "0"))
 
 (defn binder-type [ty env]
@@ -446,20 +529,50 @@
             (prop->lean (first args) env)
             (rest args))))
 
+(defn theorem-map-eq->lean
+  "Theorem-level equality where an operand may contain a map. The model's maps
+  are association lists: list equality implies jank equality but not the
+  reverse. So structural equality is kept where the claim is positive, and
+  where it is negative (under not, an implies hypothesis, an iff, or as neq)
+  flat maps use the extensional jank_map_eqv and anything else is rejected."
+  [op args env]
+  (let [negative? (not= (boolean (:neg-pos? env)) (= op :neq))
+        types (map (fn [x] (infer-type x env)) args)
+        all-flat? (every? (fn [t] (or (not (type-contains-map? t)) (flat-map-type? t))) types)]
+    (cond
+      (not negative?) (comparison->lean (if (= op :eq) "=" "≠") args env)
+      all-flat?
+        (str "(jank_map_eqv " (expr->lean (first args) env) " "
+             (expr->lean (second args) env) " = "
+             (if (= op :eq) "true" "false") ")")
+      :else
+        (unsupported! "soundness: theorem equality on nested maps in a negative position (under not, an implies hypothesis, an iff, or as neq) is not modeled: list inequality does not imply jank map inequality"))))
+
 (defn logic->lean [op args env]
-  (cond
-    (= op :not) (str "(¬ " (prop->lean (first args) env) ")")
-    (= op :and) (prop-fold-op "True" "∧" args env)
-    (= op :or) (prop-fold-op "False" "∨" args env)
-    (= op :implies) (let [a (prop->lean (first args) env)
-                          b (prop->lean (second args) env)]
-                      (str "(" a " → " b ")"))
-    (= op :iff) (let [a (prop->lean (first args) env)
-                      b (prop->lean (second args) env)]
-                  (str "(" a " ↔ " b ")"))
-    (= op :eq) (comparison->lean "=" args env)
-    (= op :neq) (comparison->lean "≠" args env)
-    :else "True"))
+  (let [flip (fn [e] (assoc e :neg-pos? (not (:neg-pos? e))))
+        both (fn [e] (assoc e :neg-pos? true))]
+    (cond
+      (= op :not) (str "(¬ " (prop->lean (first args) (flip env)) ")")
+      (= op :and) (prop-fold-op "True" "∧" args env)
+      (= op :or) (prop-fold-op "False" "∨" args env)
+      (= op :implies) (let [a (prop->lean (first args) (flip env))
+                            b (prop->lean (second args) env)]
+                        (str "(" a " → " b ")"))
+      (= op :iff) (let [a (prop->lean (first args) (both env))
+                        b (prop->lean (second args) (both env))]
+                    (str "(" a " ↔ " b ")"))
+      (and (or (= op :eq) (= op :neq))
+           (= (set (map (fn [x] (infer-type x env)) args)) #{"JankKw" "String"}))
+        (unsupported! "theorem compares a keyword with a string; they are never equal in jank (use a keyword literal such as :follower)")
+      ;; Only the statement being proved is a claim about jank; statements
+      ;; inside a proof (l/have, inlined lemmas) are Lean facts that Lean checks.
+      (and (or (= op :eq) (= op :neq))
+           (not (:in-proof? env))
+           (some (fn [x] (type-contains-map? (infer-type x env))) args))
+        (theorem-map-eq->lean op args env)
+      (= op :eq) (comparison->lean "=" args env)
+      (= op :neq) (comparison->lean "≠" args env)
+      :else "True")))
 
 (declare infer-type list-element-type)
 
@@ -547,7 +660,7 @@
   (cond
     (number? e) "Int32"
     (string? e) "String"
-    (keyword? e) "String"
+    (keyword? e) "JankKw"
     (or (true? e) (false? e)) "Bool"
     (vector? e) (str "List " (if (seq e) (collection-form-type (first e)) "Int32"))
     (set? e) (str "List " (if (seq e) (collection-form-type (first e)) "Int32"))
@@ -632,13 +745,19 @@
           (str "(" (expr->lean a env) ")." (if (= 0 b) "1" "2"))
           (let [target-s (expr->lean a env)
                 idx-s (expr->lean b env)]
-            (str "(" target-s ".getD " idx-s " (default))")))
+            (do (note-nil-default! "nth out of range reads the default (jank throws)")
+                (str "(" target-s ".getD " idx-s " (default))"))))
       (= op "conj") (str "(" (expr->lean a env) " ++ ["
                          (expr->lean b env) "])")
-      (= op "into") (str "((" (expr->lean a env) ") ++ ("
-                         (expr->lean b env) "))")
-      (= op "first") (str "(" (expr->lean a env) ").head!")
-      (= op "last") (str "(" (expr->lean a env) ").getLast!")
+      (= op "into") (if (lean-map-type? (infer-type a env))
+                      (str "(jank_map_into " (expr->lean a env) " "
+                           (expr->lean b env) ")")
+                      (str "((" (expr->lean a env) ") ++ ("
+                           (expr->lean b env) "))"))
+      (= op "first") (do (note-nil-default! "first of an empty collection reads the default (jank: nil)")
+                         (str "(" (expr->lean a env) ").head!"))
+      (= op "last") (do (note-nil-default! "last of an empty collection reads the default (jank: nil)")
+                        (str "(" (expr->lean a env) ").getLast!"))
       (= op "vec") (expr->lean a env)
       (= op "rest") (str "(" (expr->lean a env) ").tail")
       (= op "seq") (expr->lean a env)
@@ -666,9 +785,13 @@
         (let [field (cond (keyword? b) (name b) (string? b) b :else nil)]
           (if (and (env-struct-type a env) field)
             (str "(" (expr->lean a env) ")." (lean-ident field))
-            (str "(jank_get " (expr->lean a env) " "
-                 (expr->lean b env) " "
-                 (default-for-type (map-value-type a)) ")")))
+            (do (when (< (count args) 3)
+                  (note-nil-default! "get of a missing map key reads the default (jank: nil)"))
+                (str "(jank_get " (expr->lean a env) " "
+                     (expr->lean b env) " "
+                     (if (>= (count args) 3)
+                       (expr->lean (nth args 2) env)
+                       (default-for-type (map-value-type a))) ")"))))
       (= op "assoc")
         (if (and (keyword? b) (env-struct-type a env))
           (let [pairs (partition 2 (rest args))]
@@ -705,7 +828,8 @@
                                v (get m k)
                                ty (schema/lean-type-name t)]
                            (if (nil? v)
-                             (default-for-type ty)
+                             (do (note-nil-default! (str "struct literal without :" (name f) " reads the field's default (jank: nil)"))
+                                 (default-for-type ty))
                              (expr->lean v env ty))))
                        (:fields sdef))]
          (str "(" expected ".mk " (join-str " " args) ")"))
@@ -824,13 +948,21 @@
     (if (or (and ty (contains? (deref schema/structs) ty))
             (known-struct-field? field))
       (str "(" (expr->lean target env) ")." (lean-ident field))
-      (str "(((" (expr->lean target env) ").lookup \"" field "\").getD 0)"))))
+      (do (note-nil-default! "keyword lookup of a missing key reads 0 (jank: nil)")
+          (str "(((" (expr->lean target env) ").lookup (JankKw.mk \"" field "\")).getD 0)")))))
 
 (defn expr->lean
   ([e env] (expr->lean e env nil))
   ([e env expected]
   (cond
     (nil? e) (nil-for env)
+    (and (integer? e) (or (> e 2147483647) (< e -2147483648)))
+      ;; Outside Int32: Lean would wrap the literal silently at Int32 (jank's
+      ;; default model type). jank_big_lit only elaborates at a type with a
+      ;; JankBigLit instance and with a proof that the literal fits it.
+      (if (neg? e)
+        (str "(jank_big_neg_lit " (- e) ")")
+        (str "(jank_big_lit " e ")"))
     (number? e) (if (neg? e) (str "(" e ")") (str e))
     (string? e) (str "\"" e "\"")
     (true? e) (if (= expected "Prop") "True" "true")
@@ -861,7 +993,7 @@
           model (model-helper->lean model args env)
 
           (= opn "if")
-            (let [c (expr->lean (first args) env)
+            (let [c (expr->lean (first args) (assoc env :neg-pos? true))
                   t (expr->lean (second args) env)
                   el (nth args 2)
                   e (if (nil? el) (nil-for env) (expr->lean el env))]
@@ -884,12 +1016,23 @@
           (= opn "pos?") (str "(0 < " (expr->lean (first args) env) ")")
           (= opn "neg?") (str "(" (expr->lean (first args) env) " < 0)")
           (or (= opn "nil?") (= opn "some?"))
-            (unsupported! "nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
+            (unsupported! "soundness: nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
           (= opn "inc") (str "(" (expr->lean (first args) env) " + 1)")
           (= opn "dec") (str "(" (expr->lean (first args) env) " - 1)")
-          (= opn "not") (str "(¬ " (expr->lean (first args) env) ")")
+          ;; Polarity flips under not (see theorem-map-eq->lean).
+          (= opn "not") (str "(¬ " (expr->lean (first args)
+                                               (assoc env :neg-pos? (not (:neg-pos? env))))
+                             ")")
           (= opn "and") (fold-op "True" "∧" args env)
           (= opn "or") (fold-op "False" "∨" args env)
+          (and (or (= opn "=") (= opn "not="))
+               (= 2 (count args))
+               (= (set (map (fn [x] (infer-type x env)) args)) #{"JankKw" "String"}))
+            (if (= opn "=") "False" "True")
+          (and (or (= opn "=") (= opn "not="))
+               (not (:in-proof? env))
+               (some (fn [x] (type-contains-map? (infer-type x env))) args))
+            (unsupported! soundness-map-eq-msg)
           (= opn "=") (comparison->lean "=" args env)
           (= opn "not=") (comparison->lean "≠" args env)
           (= opn "<") (comparison->lean "<" args env)
@@ -945,6 +1088,14 @@
                        (let [arities (get (:fn-arities env) key)]
                          (if arities
                            (or (get arities (count args))
+                               ;; Inside a proof, fewer arguments is a curried
+                               ;; partial application, which is valid Lean
+                               ;; (e.g. `(response-logged? log)` : Message → Bool).
+                               ;; In code it is a jank arity error.
+                               (when (:in-proof? env)
+                                 (let [more (sort (filter (fn [n] (and (number? n) (> n (count args))))
+                                                          (keys arities)))]
+                                   (when (seq more) (get arities (first more)))))
                                (do (unsupported! (str "no arity " (count args)
                                                       " for " key))
                                    (expr->lean op env)))
@@ -954,7 +1105,7 @@
                    (reduce (fn [acc x] (str acc (expr->lean x env) " ")) "" args)
                    (if dyn (str dyn " ") "") ")"))))
 
-    (keyword? e) (str "\"" (name e) "\"")
+    (keyword? e) (str "(JankKw.mk \"" (name e) "\")")
     (map? e) (map-form->lean e env expected)
     (set? e) (set-form->lean e env)
     (vector? e) (vector-form->lean e env expected)
@@ -976,7 +1127,7 @@
     (vector? e) (collection-form-type e)
     (map? e) (collection-form-type e)
     (set? e) (collection-form-type e)
-    (keyword? e) "String"
+    (keyword? e) "JankKw"
     (number? e) "Int32"
     (string? e) "String"
     (true? e) "Bool"
@@ -1635,7 +1786,8 @@
 
 (defn ir-policy-reason? [r]
   (and (string? r)
-       (or (str/starts-with? r "throw ")
+       (or (str/starts-with? r "soundness: ")
+           (str/starts-with? r "throw ")
            (str/starts-with? r "try without catch")
            (str/starts-with? r "multiple catch clauses")
            (str/starts-with? r "typed catch ")
@@ -2579,6 +2731,8 @@
       (= kind "cpp_conversion") (ir-tag-dynamic (get e "value") env)
       :else nil)))
 
+(declare ir-type)
+
 (defn ir-comparison [op args env]
   (let [a (first args)
         b (second args)
@@ -2588,8 +2742,23 @@
       (let [a-s (or (ir-tag-dynamic a env) (ir-expr->lean a env))
             b-s (or (ir-tag-dynamic b env) (ir-expr->lean b env))]
         (str "(" a-s " " op " " b-s ")"))
-      (str "(" (ir-expr->lean a env) " " op " "
-           (ir-expr->lean b env) ")"))))
+      (let [ta (ir-type a env)
+            tb (ir-type b env)
+            eq? (or (= op "=") (= op "≠"))
+            other-map? (fn [t] (and (type-contains-map? t) (not (flat-map-type? t))))]
+        (cond
+          ;; A keyword never equals a string in jank.
+          (and eq? (= #{ta tb} #{"JankKw" "String"}))
+            (if (= op "=") "False" "True")
+          (and eq? (or (other-map? ta) (other-map? tb)))
+            (unsupported! soundness-map-eq-msg)
+          (and eq? (or (flat-map-type? ta) (flat-map-type? tb)))
+            (str "(jank_map_eqv " (ir-expr->lean a (dissoc env :expect)) " "
+                 (ir-expr->lean b (dissoc env :expect)) " = "
+                 (if (= op "=") "true" "false") ")")
+          :else
+            (str "(" (ir-expr->lean a env) " " op " "
+                 (ir-expr->lean b env) ")"))))))
 
 (defn ir-type [e env]
   (cond
@@ -2598,7 +2767,7 @@
     (= (get e "kind") "primitive_literal")
       (let [d (get e "data")]
         (when (or (vector? d) (map? d) (set? d) (string? d) (number? d)
-                  (true? d) (false? d))
+                  (keyword? d) (true? d) (false? d))
           (collection-form-type d)))
     (= (get e "kind") "local_reference")
       (get (:local-types env) (name (get e "name")))
@@ -2612,6 +2781,11 @@
             opn (when q (ir-last-name (name q)))
             args (ir-expand-args (get e "args"))]
         (or (when q (get (:types env) (str q)))
+            (let [kw (when (= (get source "kind") "primitive_literal")
+                       (get source "data"))]
+              (when (and (keyword? kw) (seq args))
+                (when-let [ft (struct-field-type (first args) (name kw) env)]
+                  (schema/lean-type-name ft))))
             (cond
               (or (= opn "assoc") (= opn "dissoc") (= opn "update")
                   (= opn "conj") (= opn "vec") (= opn "into"))
@@ -2850,11 +3024,17 @@
                    (if (and ty empty-lit?)
                      (str "([] : " ty ")")
                      (ir-expr->lean d env)))
-                 (default-for-type ty))
+                 (do (note-nil-default! "get of a missing map key reads the default (jank: nil)")
+                     (default-for-type ty)))
                ")")))
     (= op "into")
-      (str "((" (ir-expr->lean (first args) env) ") ++ ("
-           (ir-expr->lean (second args) env) "))")
+      (if (lean-map-type? (ir-type (first args) env))
+        ;; into a map assocs each entry (later keys win); list append would
+        ;; keep the first duplicate key, unlike jank.
+        (str "(jank_map_into " (ir-expr->lean (first args) env) " "
+             (ir-expr->lean (second args) env) ")")
+        (str "((" (ir-expr->lean (first args) env) ") ++ ("
+             (ir-expr->lean (second args) env) "))"))
     (= op "assoc")
       (let [target (first args)
             struct? (ir-struct-type target env)]
@@ -2900,11 +3080,14 @@
           (str "(" (ir-expr->lean target env) ")." (if (= 0 n) "1" "2"))
           (let [target-s (ir-expr->lean target env)
                 idx-s (ir-expr->lean idx env)]
-            (str "(" target-s ".getD " idx-s " (default))"))))
+            (do (note-nil-default! "nth out of range reads the default (jank throws)")
+                (str "(" target-s ".getD " idx-s " (default))")))))
     (= op "conj") (str "(" (ir-expr->lean (first args) env) " ++ ["
                        (ir-expr->lean (second args) env) "])")
-    (= op "first") (str "(" (ir-expr->lean (first args) env) ").head!")
-    (= op "last") (str "(" (ir-expr->lean (first args) env) ").getLast!")
+    (= op "first") (do (note-nil-default! "first of an empty collection reads the default (jank: nil)")
+                       (str "(" (ir-expr->lean (first args) env) ").head!"))
+    (= op "last") (do (note-nil-default! "last of an empty collection reads the default (jank: nil)")
+                      (str "(" (ir-expr->lean (first args) env) ").getLast!"))
     (= op "vec") (ir-expr->lean (first args) env)
     (= op "rest") (str "(" (ir-expr->lean (first args) env) ").tail")
     (= op "seq") (ir-expr->lean (first args) env)
@@ -2929,7 +3112,7 @@
         (= op "char") (= op "bool") (= op "unsigned"))
       (ir-expr->lean (first args) env)
     (or (= op "is_nil") (= op "is_some"))
-      (unsupported! "nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
+      (unsupported! "soundness: nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
     :else nil)))
 
 
@@ -3461,7 +3644,7 @@
     (or (= (get e "kind") "primitive_literal")
         (= (get e "kind") "cpp_literal"))
       (let [d (get e "data")]
-        (cond (string? d) "String" (number? d) "Int32" :else "Prop"))
+        (cond (string? d) "String" (keyword? d) "JankKw" (number? d) "Int32" :else "Prop"))
     (= (get e "kind") "local_reference")
       (get (:local-types env) (name (get e "name")) "Int32")
     (or (= (get e "kind") "var_ref") (= (get e "kind") "var_deref"))
@@ -4780,6 +4963,7 @@
   (cond
     (number? v) "Int32"
     (string? v) "String"
+    (keyword? v) "JankKw"
     (or (true? v) (false? v)) "Bool"
     :else "Int32"))
 
@@ -5607,10 +5791,32 @@
        "  match m with\n"
        "  | [] => []\n"
        "  | (k', v') :: rest => if k' == k then (k, f v') :: rest else (k', v') :: jank_update rest k f\n\n"
+       "structure JankKw where\n"
+       "  name : String\n"
+       "deriving DecidableEq, Repr, Inhabited, Hashable, Ord\n"
+       "instance : ToString JankKw := ⟨fun k => \":\" ++ k.name⟩\n\n"
        "def jank_get [BEq α] (m : List (α × β)) (k : α) (d : β) : β :=\n"
        "  match m with\n"
        "  | [] => d\n"
        "  | (k', v') :: rest => if k' == k then v' else jank_get rest k d\n\n"
+       "def jank_map_eqv [BEq α] [BEq β] (m1 m2 : List (α × β)) : Bool :=\n"
+       "  m1.all (fun p => List.lookup p.1 m2 == some p.2) &&\n"
+       "  m2.all (fun p => List.lookup p.1 m1 == some p.2)\n\n"
+       "def jank_map_into [BEq α] (m : List (α × β)) (xs : List (α × β)) : List (α × β) :=\n"
+       "  xs.foldl (fun acc p => jank_assoc acc p.1 p.2) m\n\n"
+       "class JankBigLit (α : Type) where\n"
+       "  bound : Nat\n"
+       "  negBound : Nat\n"
+       "  ofNat : Nat → α\n"
+       "instance : JankBigLit Nat := ⟨2^128, 0, id⟩\n"
+       "instance : JankBigLit Int := ⟨2^128, 2^128, Int.ofNat⟩\n"
+       "instance : JankBigLit Int64 := ⟨2^63, 2^63 + 1, Int64.ofNat⟩\n"
+       "instance : JankBigLit UInt32 := ⟨2^32, 0, UInt32.ofNat⟩\n"
+       "instance : JankBigLit UInt64 := ⟨2^64, 0, UInt64.ofNat⟩\n"
+       "def jank_big_lit {α : Type} [JankBigLit α] (n : Nat)\n"
+       "    (_h : n < JankBigLit.bound α := by decide) : α := JankBigLit.ofNat n\n"
+       "def jank_big_neg_lit {α : Type} [JankBigLit α] [Neg α] (m : Nat)\n"
+       "    (_h : m < JankBigLit.negBound α := by decide) : α := -(JankBigLit.ofNat m)\n\n"
        "def jank_reduce (f : Int32 → Int32 → Int32) : List Int32 → Int32\n"
        "  | [] => 0\n"
        "  | x :: xs => List.foldl f x xs\n"))
@@ -5700,6 +5906,7 @@
    (prove-with-backend imports context theorem proof ctx worker #{}))
   ([imports context theorem proof ctx worker allowed]
   (reset! unsupported-reason nil)
+  (reset! nil-default-notes #{})
   (try
     (let [start (now-ns)
           ctx (effective-ctx ctx)
@@ -5740,6 +5947,7 @@
                     :else
                     (do
                       (reset! unsupported-reason nil)
+                      (reset! nil-default-notes #{})
                       (let [order (model-order theorem ctx)
                             names (name-map order)
                             env {:ns ctx :bound [] :names names :types {}
@@ -5840,10 +6048,11 @@
                                            :local-types (assoc (:local-types e)
                                                                (name b)
                                                                (binder-type ty e))))
-                                  (assoc env :types types)
+                                  (assoc env :types types :in-proof? true)
                                   (partition 2 outer-binders))
-                          (assoc env :types types))
+                          (assoc env :types types :in-proof? true))
               [proof-s _] (proof-body proof proof-env)
+              proof-reason (deref unsupported-reason)
               proof-code (if (string? proof)
                            proof-s
                            (str "by\n" (indent-block proof-s 2)))
@@ -5856,10 +6065,18 @@
               cache-key (str worker "|" (name model-source) "|"
                              (pr-str (imports->vector imports)) "|" body-core)
               cached (get (deref check-cache) cache-key)]
-          (if cached
+          (cond
+            ;; A construct the proof translator rejected used to become a
+            ;; silent "0" in the proof; report it instead.
+            proof-reason
+            (let [r (error-map deps (str "unsupported in proof: " proof-reason))]
+              (swap! theorem-status assoc id r)
+              r)
+            cached
             (let [r (assoc cached :cached true :elapsed-ms (elapsed-ms start))]
               (swap! theorem-status assoc id r)
               r)
+            :else
             (let [ns-name (str "JankCheck" (swap! check-counter inc))
                   source (str "namespace " ns-name "\n"
                               body-core "\n\nend " ns-name)
@@ -5877,7 +6094,9 @@
                               [])
                      :dependencies deps
                      :effects effects
-                     :assumptions (assumptions-for model-source)
+                     :assumptions (into (assumptions-for model-source)
+                                        (map (fn [w] (str "nil-default: " w))
+                                             (sort (deref nil-default-notes))))
                      :model-source model-source
                      :namespace ns-name
                      :theorem (str ns-name ".jank_proved")

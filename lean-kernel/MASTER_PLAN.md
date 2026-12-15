@@ -52,8 +52,42 @@ oldest message.
     `append-client-command` refuses negative ids. This was a live model/runtime
     divergence: the soak test submits client id 0, which jank applies (`(some? 0)` is
     true) while the old model did not.
-  - Found while fixing T2: `into` on maps is translated as list append, so `(into {:a 1}
-    {:a 2})` reads `:a` as 1 in the model and 2 in jank. Fix it with the T2 work.
+  - T2 closed: `=`/`not=` on flat maps (scalar keys and values) translate to an
+    order-insensitive `jank_map_eqv`. Equality on any other value that contains a map
+    (nested maps, structs with map fields) is a `soundness:` translation error.
+    `ir-type` now resolves keyword field access on structs, so the check sees it.
+    `into` on maps folds `jank_assoc` (`jank_map_into`), so the later key wins as in jank.
+    It was list append before: `(into {1 10} {1 20})` read 10 in the model and 20 in jank.
+  - T4 closed: integer literals outside Int32 are emitted as `JankBigLit.ofNat n`, which
+    has instances only for `Nat`, `Int`, `Int64` and `UInt64`. In an untyped (Int32)
+    context they fail to elaborate instead of wrapping; under `:nat` and similar schemas they work.
+  - `soundness:` rejection reasons never fall back to the source translator, which
+    would otherwise translate the same construct unsoundly.
+  - T3 reported: every place the model reads nil (or an out-of-range access) as a type
+    default records a `nil-default: …` entry in that result's `:assumptions`. Sites:
+    nil literals, `first`/`last` of an empty collection, `nth` out of range (jank
+    throws), `get` or keyword lookup of a missing key, and a struct literal without a field.
+    `(reset! jank2lean.runtime/strict-nil? true)` turns them into `soundness:` errors.
+    The real fix is `Option`/nil in the model (D1).
+  - T2b closed: *theorem-level* map equality is structural only in positive position.
+    List-equal maps are jank-equal, but not the reverse. In a negative position (under
+    `not`/`l/not`, an `implies` hypothesis, an `iff`, an `if` condition, or `neq`), flat
+    maps use `jank_map_eqv` and nested ones are rejected. The rule applies only to the
+    statement being proved. Statements inside a proof (`l/have`, inlined lemmas) are
+    Lean facts, checked by Lean, and are exempt.
+    `raft-proof-jank-get-id` was restated in its positive form, with the
+    `r`-quantified form as an internal `have`.
+  - Rejections raised while translating a *proof* used to become a silent `0` in the
+    proof text, which surfaced as a confusing `OfNat (Sort) 0` Lean error. They are now
+    reported as `unsupported in proof: …`.
+  - T5 closed: keywords have their own Lean type, `JankKw` (`structure JankKw where
+    name : String`, with `toString` giving `":a"` as `(str :a)` does in jank).
+    `:keyword` and the shorthand map schemas (`:map`, `:map-map`, …) use JankKw keys. In
+    code, `=` between a keyword and a string translates to `False`, as in jank. In a
+    theorem it is a clear error. Two tests only passed because of the old conflation:
+    `runtime-collection-destructure-keys` (stated with `"a"` keys for `{:keys [a]}`) and
+    the Raft `leader_append.jank` proof (`(= (:type event) "request-vote")`,
+    `(:role …) "follower"`). Both now use keywords.
   - Still to document (A5): struct field types are a *refinement* of the runtime values.
     The Raft model types `:command` as `:nat`, but runtime commands are keywords and maps.
     That is sound only for properties of code that treats the field opaquely (Raft does).
@@ -583,9 +617,150 @@ during migration.
 - **One statement language for tests and proofs.** The statement DSL runs as a
   jank predicate (for search and runtime assertions) and as a Lean proposition.
 
-Order: `defthm`/`check!`/`status` with B1 (lemma library); `goals` and `model` next
-(cheap, from data we already have); `steps`/`at`/`try` after the host keeps tactic
-states; CIDER overlays last.
+### 7a.1 Statement and proof language
+
+- **Schema types in binders.** `(l/forall [x :u32] …)` takes the same type vocabulary as
+  `defschema`. Writing Lean names (`UInt32`, `"List Entry"`) in theorems goes away, and
+  so does stating a type twice.
+- **Plain jank in statements.** `=`, `not=`, `<`, `and`, `or`, `not` and `let` are
+  accepted directly in statements (with the T2b polarity rules). `l/eq`/`l/neq` stay as aliases.
+  `let` names an intermediate value once (`(let [s' (raft.core/step s e)] …)`), instead of
+  repeating the call.
+- **`l/implies` with several hypotheses.** `(l/implies h1 h2 h3 concl)` replaces nested
+  `implies`.
+- **A library of statement helpers** with their lemmas proved once: `l/prefix?`, `l/subset?`,
+  `l/unique?`, `l/sorted?` and similar. These replace hand-written `exists` witnesses such as
+  `(exists [suffix "List Entry"] (= log' (into log suffix)))`.
+- **`:by l/auto` is the default.** It tries `rfl` → `decide` → `simp` with the slice's
+  definitions → `omega` → `grind`, and reports which step closed the goal. You write
+  tactics only where automation stops.
+- **`:uses [lemma …]`** refers to proved lemmas by name (B1), replacing `have-theorem`
+  inlining.
+- **`(l/cases-on expr)`** splits on every value of a keyword-valued field, such as
+  `(:type e)`, with named branches. The cases come from the `case`/`cond` in the code. This
+  replaces nested `by-cases-with` pyramids.
+- **Failure output, in this order.** (1) A counterexample from search, if one is found
+  (§3a). (2) Which branches were proved, e.g. `5/6 branches`. (3) The unsolved goals in jank names.
+
+### 7a.2 Before and after
+
+Simple case (today: `src/int32_run.jank`):
+
+```clojure
+;; before
+(defn add32 [x] (+ x 1))
+(jl/defschema add32 [[x :u32]] :u32)
+(println "runtime-int32:"
+  (:status (jl/prove!
+             (jl/forall [x UInt32] (jl/eq (add32 x) (+ x 1)))
+             (jl/tactics (jl/intro x) (jl/rfl)))))
+
+;; after
+(l/defthm add32-adds-one
+  (l/forall [x :u32] (= (add32 x) (+ x 1)))
+  :by l/auto)
+(l/check! #'add32-adds-one)
+;=> #thm[add32-adds-one :ok 0.12s]
+
+;; a false claim: search answers first, in jank terms
+(l/defthm add32-grows (l/forall [x :u32] (> (add32 x) x)))
+(l/check! #'add32-grows)
+;=> #thm[add32-grows :failed 0.3s]
+;   counterexample: x = 4294967295  →  (add32 x) = 0
+;   unproved goal:  x : u32  ⊢  (> (+ x 1) x)
+```
+
+Complex case (today: `src/raft/proof/leader_append.jank`, a hand-nested pyramid of
+about 60 lines, and `proofs.jank` around line 362):
+
+```clojure
+;; after
+(l/defthm leader-append-only
+  "A leader that stays leader in the same term only extends its log."
+  (l/forall [s RaftState, e RaftEvent]
+    (let [s' (raft.core/step s e)]
+      (l/implies (= (:role s) :leader)
+                 (= (:role s') :leader)
+                 (= (:current-term s') (:current-term s))
+        (l/prefix? (:log s) (:log s')))))
+  :uses [append-entries-steps-down]
+  :by   [(l/cases-on (:type e))
+         (l/unfold raft.core/step)
+         l/auto])
+
+(l/search! #'leader-append-only {:states 10000})
+;=> no counterexample in 10,000 reachable states (depth ≤ 8)
+(l/check! #'leader-append-only)
+;=> #thm[leader-append-only :failed 4.1s — 5/6 branches proved]
+(l/goals #'leader-append-only)
+;=> [{:branch :client-append
+;     :hyps   [(= (:role s) :leader) …]
+;     :goal   (l/prefix? (:log s) (conj (:log s) (raft.core/entry …)))}]
+(l/try #'leader-append-only :client-append '(l/simp l/prefix-conj))
+;=> no goals ✓
+```
+
+### 7a.3 The engineer's mental model (put this in the README)
+
+| Prover concept | What it is to an engineer | API |
+|---|---|---|
+| Theorem | A test that covers all inputs, not a few examples | `defthm` |
+| Search before proof | Property-based testing on the real code | `search!`, `replay` |
+| Unsolved goal | The failing assertion: what is left to show, in your own names | `goals` |
+| Tactic steps | A debugger for the proof: step, inspect, try a fix | `steps`, `at`, `try` |
+| The model | What the prover thinks your function is (like viewing compiled output), with its assumptions | `model` |
+| Proof status | A test runner or CI table; only changed slices are re-checked | `status`, `stale` |
+| Lemma | A helper function: write it once, reuse it everywhere | `:uses` |
+
+### 7a.4 One API for engineers and agents, with Lean's full power
+
+The same functions serve a person at the REPL and an AI agent driving a session.
+Nothing in the friendly layer removes power.
+
+**For agents (and for scripts and CI):**
+- **Everything is data.** Every call returns EDN with stable keys (JSON on request). The
+  pretty `#thm[…]` line is only the printed form. Nobody parses text.
+- **A failure taxonomy to branch on.** `:reason` is one of `:counterexample`,
+  `:unsolved-goals`, `:unsupported` (with the construct), `:soundness` (which rule),
+  `:type-error`, `:timeout`, `:bad-statement`. Each comes with `:hint` and, where
+  possible, `:location` (jank file and line) for the code or statement at fault.
+- **Cheap, bounded steps.** `l/try` (one tactic at one goal) and `l/goals` cost
+  milliseconds once the host keeps tactic states. Every call takes `:timeout-ms`/
+  `:heartbeats`, so an agent never hangs. Fast iteration matters even more for agents,
+  which make many attempts.
+- **The same surface over the wire.** The existing `jank2lean/nrepl.jank`, plus an MCP
+  server exposing `check`, `goals`, `try`, `search`, `model`, `status` and `replay` as tools.
+  `tools/prove.sh` stays the batch entry point. One implementation behind all three.
+- **Deterministic and replayable.** Results are content-addressed (B1/B4), search takes
+  a seed, and every counterexample is a value `l/replay` re-runs.
+
+**Full power (no ceiling):**
+- **Escape hatches stay first-class.** Raw Lean tactic strings, raw Lean
+  definitions and lemmas, `prove-with-imports!` (Mathlib or any library), and
+  `l/raw-tactic`. A user can always drop to plain Lean.
+- **Nothing is magic.** `l/auto`, `cases-on`, `prefix?` and the rest are jank macros and
+  functions that lower to ordinary Lean. `(l/lean #'t)` shows exactly what was checked.
+  Users and agents can write their own tactics as jank macros, which is ordinary Clojure.
+- **Soundness does not depend on the layer.** The A1 audit (axioms, `sorry`, kernel
+  checking) runs on everything, escape hatches included. Power never weakens what
+  `:ok` means.
+
+Acceptance: the two "after" examples above run as written, as tests in the manifest,
+with the expected-results oracle covering their printed summaries. They are the first
+two entries of the README.
+
+Order:
+1. With B1 (lemma library): `defthm`, `check!`, `status`, `:uses`. Also the 7a.1
+   statement items that are translator-only: schema types in binders, plain `=`/`let` in
+   statements, multi-hypothesis `implies`, `:by l/auto`.
+2. Next, because they are cheap and use data we already have: `goals`, `model`, and
+   `cases-on`.
+3. Then `search!`/`replay` (§3a), the statement helper library (`prefix?` and similar), and
+   counterexample-first failure output.
+4. After the host keeps tactic states: `steps`, `at`, `try`.
+5. CIDER overlays last.
+
+Migrate Raft's `leader_append.jank` to the new form as the first real user.
 
 ---
 
