@@ -818,7 +818,8 @@ jank proof forms above.
   The proof is jank: the broadcasts' effect on the world as equations
   (`l/reset-in`), a lemma per handler and per action of the server, and the
   node invariant kept by every step, crash or not.
-- `src/raft/proof/servers.jank` + `servers_safety.lean` — a cluster of those
+- `src/raft/proof/servers.jank` + `servers_safety.jank`, `entries_safety.jank`
+  and `logmatch_safety.jank` (proofs in jank) — a cluster of those
   nodes. The network is every message ever sent, delivered to its addressee in
   any order, any number of times or never. Raft's Election Safety is proved for
   the real server code: for distinct, real ids and any deliveries, election
@@ -831,8 +832,8 @@ jank proof forms above.
   (`raft-servers-unique-entries`, proved in jank in `entries_safety.jank`;
   runs shorter than i32max actions, since indices are `:i32`). Raft's Log
   Matching holds too: two nodes' logs that hold an entry with the same index
-  and term hold the same entries up to it (`raft-servers-log-matching`, still
-  `logmatch_safety.lean`). And Leader Append-Only: a node that leads one term
+  and term hold the same entries up to it (`raft-servers-log-matching`, in
+  `logmatch_safety.jank`). And Leader Append-Only: a node that leads one term
   at two points of a run still holds, at the later one, every entry it had at
   the first (`raft-servers-leader-append-only`, in `entries_safety.jank`).
   State Machine Safety is stated

@@ -751,7 +751,7 @@ then found R10 (a follower behind a new leader never caught up): the run in
 The cluster level is done for election (`servers.jank`): nodes running the real
 server code, a network of every message ever sent (loss, duplication and
 reordering), crashes anywhere. T-state holds for the real code
-(`raft-servers-election-safety`, `servers_safety.lean`): two leaders of one term
+(`raft-servers-election-safety`, `servers_safety.jank`): two leaders of one term
 are one node. The search finds two leaders in one term with the send-first
 mutant. This replaces the plan's raft.cluster `exec` route for T-state: the proof
 is about raft.server, which applications run, not the simulation. T-history
@@ -781,20 +781,23 @@ Next, log safety on the same cluster (clients are in it), in this order:
    `SelfVoted` says a candidate's term is past 0. Indices are `:i32` and a leader
    appends at `(inc last-index)`, so the theorem is for runs shorter than i32max
    actions (each action makes at most one entry).
-3. **Log Matching: done** (`raft-servers-log-matching`, `logmatch_safety.lean`).
-   Two nodes' logs that hold an entry with the same index and term hold the same
-   entries up to it (`logs-match?`, over node memories). Every log is contiguous
-   from index 0 (`ContigFrom`), so `entry-at`, the leader's next-index filter and
-   the follower's conflict cut are positions. A link is an index, its term and the
-   term right before, in a log or an AppendEntries (its entries, plus its first
-   entry and its prev entry). A follower merges only after its prev check passes,
-   so the merged log stays contiguous and its links are the old log's or the
-   message's (`merge_links`, through the conflict cut); a leader's AppendEntries is
-   a run of its log right after the prev entry (`am_frag`, `am_links`); a client
-   command makes one fresh link, whose index and term are new (`fresh_old_of`).
-   So an index and term fix the term before them everywhere (`MatchInv`), and two
-   logs that agree at a position agree below it (`match_down`); with step 2 the
-   entries are the same. `SendOk` gained a clause: a message carries no entries
+3. **Log Matching: done, in jank** (`raft-servers-log-matching`,
+   `raft.proof.logmatch-safety/cluster-log-matching`). Two nodes' logs that hold
+   an entry with the same index and term hold the same entries up to it
+   (`logs-match?`, over node memories). Every log is contiguous from index 0
+   (`contig-from?`, positions read with `nth`), so `entry-at`, the leader's
+   next-index filter and the follower's conflict cut are positions. A link is an
+   index, its term and the term right before, in a log or an AppendEntries (its
+   entries, plus its first entry and its prev entry: `log-link?`, `msg-link?`). A
+   follower merges only after its prev check passes, so the merged log stays
+   contiguous and its links are the old log's or the message's (`merge-links`,
+   through the conflict cut); a leader's AppendEntries is a run of its log right
+   after the prev entry (`append-msg-frag`, `append-msg-links`); a client command
+   makes one fresh link, whose index and term are new (`es/fresh-old-of`). So an
+   index and term fix the term before them everywhere (`match-inv?`), and two logs
+   that agree at a position agree below it (`match-down`); with step 2 the entries
+   are the same. The four Lean files these proofs started as are gone: every Raft
+   proof is jank lemmas over the real code. `SendOk` gained a clause: a message carries no entries
    or is the disk's own `append_msg` for its receiver. Runs shorter than i32max
    actions, as in step 2. The send-first mutant breaks it (`l/search!`,
    `raft-servers-search-matching-send-first`).

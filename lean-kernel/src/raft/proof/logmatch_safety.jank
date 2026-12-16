@@ -1,0 +1,1202 @@
+(ns raft.proof.logmatch-safety
+  "Raft's Log Matching for raft.server, proved over the real code (the
+  cluster of raft.proof.servers): in a cluster of distinct, real ids,
+  through any deliveries, election timeouts, client commands and crashes
+  after any prefix of a handler's I/O, two nodes' logs that hold an entry
+  with the same index and term hold the same entries up to it
+  (logs-match?). Runs are shorter than i32max actions, as for unique
+  entries. It builds on raft.proof.entries-safety.
+
+  The argument:
+  - every log is contiguous from index 0: position j holds index j
+    (contig-from?), so entry-at, the leader's filter of entries from its
+    next index and the follower's cut before a conflict are positions
+    (entry-at-contig, filter-ge-drop, filter-lt-take);
+  - a link is an index, the term there, and the term right before it, in a
+    log (log-link?) or in an AppendEntries, between its entries or between
+    its first entry and its prev entry (msg-link?);
+  - a follower merges only after its prev check passes, so the merged log
+    is still contiguous and each of its links is the old log's or the
+    message's (merge-links, merge-checked, by induction over the entries,
+    through the conflict cut); a leader's AppendEntries is a run of its log
+    right after its prev entry (append-msg-frag) and carries only its log's
+    links (append-msg-links); a client command appends one fresh link
+    (node-step-match);
+  - a fresh link's index and term are new: an entry with them would be on
+    the leader's log, below the fresh index (es/fresh-old-of). So an index
+    and term fix the term right before, everywhere (match-inv?,
+    step-nodes-match);
+  - two logs that agree at a position agree below it, by going down the
+    links (match-down), and entries with the same index and term are one
+    entry (raft.proof.entries-safety), so the logs hold the same entries up
+    to it (agree-of, cluster-log-matching)."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.cluster :as cluster]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.crash :as c :refer [Node Step]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.servers :as s]
+            [raft.proof.servers-safety :as ss]
+            [raft.proof.entries-safety :as es]
+            [lean.and :as And]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.core :refer [Bool Int Int32 absurd ite-eq-right ite-eq-left rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; Contiguous logs: position j holds index o + j.
+;; ---------------------------------------------------------------------------
+
+(l/defprop contig-from?
+  "A run of entries whose entry at position j has index o + j."
+  [[o :nat] [log [:vec Entry]]]
+  (l/forall [j :nat]
+    (l/implies (< j (l/len log)) (= (l/int (:index (nth log j))) (+ o j)))))
+
+(l/deflemma contig-cons
+  "A contiguous run from o: its first entry has index o, and the rest is
+  contiguous from o + 1."
+  [[o :nat] [x Entry] [xs [:vec Entry]]
+   [contig (contig-from? o (cons x xs))]]
+  (and (= (l/int (:index x)) o) (contig-from? (+ o 1) xs))
+  {:proof
+   [(l/have first := (contig 0 (by l/simp)))
+    (l/simp :at first)
+    (l/refine [(by l/omega) (fn [j small] ?_)])
+    (l/have next := (contig (+ j 1) (by (l/simp) l/omega)))
+    (l/simp :at [next :goal])
+    l/omega]})
+
+(l/deflemma filter-lt-take
+  "On a contiguous run from o, the entries below index i are its first
+  i - o (none when i is below o)."
+  [[log [:vec Entry]] [o :nat] [i :i32]
+   [contig (contig-from? o log)]]
+  (= (vec (filter (fn [x] (< (:index x) i)) log))
+     (take (- (l/nat (l/int i)) o) log))
+  {:proof
+   [(l/induction log :generalizing [o]
+      (:nil l/simp)
+      (:cons [x xs ih]
+        (l/obtain [x-at rest] := (contig-cons o x xs contig))
+        (l/rw [List/filter-cons (ih (+ o 1) rest)])
+        (l/by-cases below (< o (l/int i)))
+        ;; x is below i: it is kept, and one more entry is taken
+        [(l/have x-below (< (:index x) i) := (Iff/mpr Int32/lt-iff-toInt-lt (by l/omega)))
+         (l/have one-more (= (- (l/nat (l/int i)) o) (+ (- (l/nat (l/int i)) (+ o 1)) 1))
+           :by [l/omega])
+         (l/rw [one-more])
+         (l/simp [x-below])]
+        ;; x is at i or above, and so is every entry after it
+        [(l/have x-above (not (< (:index x) i))
+           := (fn [lt] (by (l/have as-ints := (Iff/mp Int32/lt-iff-toInt-lt lt)) l/omega)))
+         (l/have none-left (= (- (l/nat (l/int i)) (+ o 1)) 0) :by [l/omega])
+         (l/have none (= (- (l/nat (l/int i)) o) 0) :by [l/omega])
+         (l/rw [none-left none])
+         (l/simp [x-above])]))]})
+
+(l/deflemma filter-ge-drop
+  "On a contiguous run from o, the entries from index n on are all but its
+  first n - o (all when n is below o)."
+  [[log [:vec Entry]] [o :nat] [n :i32]
+   [contig (contig-from? o log)]]
+  (= (vec (filter (fn [x] (>= (:index x) n)) log))
+     (drop (- (l/nat (l/int n)) o) log))
+  {:proof
+   [(l/induction log :generalizing [o]
+      (:nil l/simp)
+      (:cons [x xs ih]
+        (l/obtain [x-at rest] := (contig-cons o x xs contig))
+        (l/rw [List/filter-cons (ih (+ o 1) rest)])
+        (l/by-cases from-here (<= (l/int n) o))
+        ;; x is at n or above: everything from it on is kept
+        [(l/have x-from (>= (:index x) n) := (Iff/mpr Int32/le-iff-toInt-le (by l/omega)))
+         (l/have none-left (= (- (l/nat (l/int n)) (+ o 1)) 0) :by [l/omega])
+         (l/have none (= (- (l/nat (l/int n)) o) 0) :by [l/omega])
+         (l/rw [none-left none])
+         (l/simp [x-from])]
+        ;; x is below n: it is dropped
+        [(l/have x-below (not (>= (:index x) n))
+           := (fn [ge] (by (l/have as-ints := (Iff/mp Int32/le-iff-toInt-le ge)) l/omega)))
+         (l/have one-more (= (- (l/nat (l/int n)) o) (+ (- (l/nat (l/int n)) (+ o 1)) 1))
+           :by [l/omega])
+         (l/rw [one-more])
+         (l/simp [x-below])]))]})
+
+(l/deflemma nth-mem
+  "The entry at a position of a log is on it."
+  [[log [:vec Entry]] [j :nat]
+   [small (< j (l/len log))]]
+  (l/in? (nth log j) log)
+  {:proof
+   [(l/rw [List/getD-eq-getElem?-getD (List/getElem?-eq-getElem small) Option/getD-some])
+    (l/exact (List/getElem-mem small))]})
+
+(l/deflemma nth-of-mem
+  "An entry on a log is at some position of it."
+  [[log [:vec Entry]] [x Entry]
+   [x-in (l/in? x log)]]
+  (l/exists [j :nat] (and (< j (l/len log)) (= (nth log j) x)))
+  {:proof
+   [(l/obtain [j small at-j] := (List/getElem-of-mem x-in))
+    (l/refine [j small ?_])
+    (l/rw [List/getD-eq-getElem?-getD (List/getElem?-eq-getElem small) Option/getD-some])
+    (l/exact at-j)]})
+
+(l/deflemma contig-index
+  "On a contiguous log from 0, an entry's index is its position."
+  [[log [:vec Entry]] [contig (contig-from? 0 log)] [x Entry]
+   [x-in (l/in? x log)]]
+  (l/exists [j :nat]
+    (and (< j (l/len log)) (= (nth log j) x) (= (l/int (:index x)) j)))
+  {:proof
+   [(l/obtain [j small at-j] := (nth-of-mem log x x-in))
+    (l/have index-j := (contig j small))
+    (l/rw [at-j] :at index-j)
+    (l/exact [j small at-j (by (l/simp :using index-j))])]})
+
+(l/deflemma found-none
+  "entry-at's fold over entries none of which is at index i keeps what it
+  had."
+  [[i :i32] [log [:vec Entry]] [a Entry]
+   [none-at (l/forall [x :in log] (not= (:index x) i))]]
+  (= (reduce (fn [found e] (if (= (:index e) i) e found)) a log) a)
+  {:proof
+   [(l/induction log :generalizing [a]
+      (:nil l/rfl)
+      (:cons [x xs ih]
+        (l/simp :only [List/foldl])
+        (l/rw [(ite-eq-right (none-at x List/mem-cons-self))])
+        (l/exact (ih a (fn [y y-in] (none-at y (List/mem-cons-of-mem x y-in)))))))]})
+
+(l/deflemma found-some
+  "entry-at's fold finds y when y is the only entry of the log at index i."
+  [[i :i32] [log [:vec Entry]] [a Entry] [y Entry]
+   [y-in (l/in? y log)]
+   [y-at (= (:index y) i)]
+   [only-y (l/forall [x :in log] (l/implies (= (:index x) i) (= x y)))]]
+  (= (reduce (fn [found e] (if (= (:index e) i) e found)) a log) y)
+  {:proof
+   [(l/induction log :generalizing [a]
+      (:nil (l/simp :at y-in))
+      (:cons [x xs ih]
+        (l/simp :only [List/foldl])
+        (l/by-cases later (l/exists [z :in xs] (= (:index z) i)))
+        ;; an entry at i comes later: it is y, and the rest finds it
+        [(l/obtain [z z-in z-at] := later)
+         (l/have z-is-y := (only-y z (List/mem-cons-of-mem x z-in) z-at))
+         (l/rw [z-is-y] :at z-in)
+         (l/exact (ih _ z-in (fn [w w-in w-at] (only-y w (List/mem-cons-of-mem x w-in) w-at))))]
+        ;; none later: the rest keeps what x gave, and x is y
+        [(l/rw [(found-none i xs _ (fn [z z-in z-at] (later [z z-in z-at])))])
+         (l/obtain (or here there) := (Iff/mp List/mem-cons y-in))
+         [(l/subst here) (l/rw [(ite-eq-left y-at)])]
+         [l/exfalso (l/exact (later [y there y-at]))]]))]})
+
+(l/deflemma entry-at-contig
+  "On a contiguous log from 0, entry-at an index inside it is the entry at
+  that position."
+  [[log [:vec Entry]] [contig (contig-from? 0 log)] [j :nat]
+   [small (< j (l/len log))]
+   [i :i32]
+   [at-j (= (l/int i) j)]]
+  (= (core/entry-at log i) (nth log j))
+  {:proof
+   [(l/unfold core/entry-at)
+    (l/apply (found-some i log _ _ (nth-mem log j small)))
+    ;; its index is i
+    [(l/apply (Iff/mp Int32/toInt-inj))
+     (l/have index-j := (contig j small))
+     l/omega]
+    ;; and it is the only entry at i
+    [(l/intro x x-in x-at)
+     (l/obtain [j2 _ at-j2 index-j2] := (contig-index log contig x x-in))
+     (l/rw [x-at] :at index-j2)
+     (l/have same (= j2 j) :by [l/omega])
+     (l/subst same)
+     (l/exact (Eq/symm at-j2))]]})
+
+(l/deflemma entry-at-contig-out
+  "On a contiguous log from 0, entry-at an index outside it is the missing
+  entry."
+  [[log [:vec Entry]] [contig (contig-from? 0 log)] [i :i32]
+   [outside (or (< (l/int i) 0) (<= (l/len log) (l/int i)))]]
+  (= (core/entry-at log i) (core/missing-entry))
+  {:proof
+   [(l/unfold core/entry-at)
+    (l/apply found-none)
+    (l/intro x x-in x-at)
+    (l/obtain [j small _ index-j] := (contig-index log contig x x-in))
+    (l/rw [x-at] :at index-j)
+    l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; Links: an index, the term there, and the term right before it.
+;; ---------------------------------------------------------------------------
+
+(l/defprop log-link?
+  "The link at a position of log past the first: the index j there, its
+  term t, and the term before of the entry right before it."
+  [[log [:vec Entry]] [j :i32] [t :nat] [before :nat]]
+  (l/exists [i :nat]
+    (and (< i (l/len log)) (<= 1 i)
+         (= (:index (nth log i)) j) (= (:term (nth log i)) t)
+         (= (:term (nth log (- i 1))) before))))
+
+(l/defprop msg-link?
+  "The links an AppendEntries carries: between its first entry and its
+  prev entry, when that is a real entry right before it, and between its
+  entries."
+  [[m Message] [j :i32] [t :nat] [before :nat]]
+  (or (and (< 0 (l/len (:entries m)))
+           (<= 0 (l/int (:prev-log-index m)))
+           (= (l/int (:index (nth (:entries m) 0))) (+ (l/int (:prev-log-index m)) 1))
+           (= (:index (nth (:entries m) 0)) j)
+           (= (:term (nth (:entries m) 0)) t)
+           (= (:prev-log-term m) before))
+      (log-link? (:entries m) j t before)))
+
+(l/deflemma nth-cut-below
+  "Below the cut, a log cut at n with an entry put after holds the old
+  entries."
+  [[log [:vec Entry]] [n :nat] [e Entry] [j :nat]
+   [fits (<= n (l/len log))]
+   [below (< j n)]]
+  (= (nth (conj (take n log) e) j) (nth log j))
+  {:proof
+   [(l/have short (< j (l/len (take n log))) :by [(l/simp) l/omega])
+    (l/rw [List/getD-eq-getElem?-getD List/getD-eq-getElem?-getD
+           (List/getElem?-append-left short) (List/getElem?-take-of-lt below)])]})
+
+(l/deflemma nth-cut-at
+  "At the cut, a log cut at n with an entry put after holds that entry."
+  [[log [:vec Entry]] [n :nat] [e Entry]
+   [fits (<= n (l/len log))]]
+  (= (nth (conj (take n log) e) n) e)
+  {:proof
+   [(l/have at-end (= (l/len (take n log)) n) :by [(l/simp) l/omega])
+    (l/rw [List/getD-eq-getElem?-getD (List/getElem?-append-right (Nat/le-of-eq at-end)) at-end])
+    l/simp]})
+
+(l/deflemma contig-take-append
+  "Cutting a contiguous log from 0 at n and putting an entry of index n
+  after keeps it contiguous."
+  [[log [:vec Entry]] [n :nat] [e Entry]
+   [contig (contig-from? 0 log)]
+   [fits (<= n (l/len log))]
+   [e-at (= (l/int (:index e)) n)]]
+  (contig-from? 0 (conj (take n log) e))
+  {:proof
+   [(l/intro j small)
+    (l/simp :at small)
+    (l/by-cases below (< j n))
+    [(l/rw [(nth-cut-below log n e j fits below)])
+     (l/exact (contig j (by l/omega)))]
+    [(l/have at-n (= j n) :by [l/omega])
+     (l/rw [at-n (nth-cut-at log n e fits)])
+     (l/simp :using e-at)]]})
+
+(l/deflemma links-take-append
+  "A link of a log cut at n with e put after is the log's, or the one e
+  makes with the entry before it."
+  [[log [:vec Entry]] [n :nat] [e Entry]
+   [fits (<= n (l/len log))]
+   [j :i32] [t :nat] [before :nat]
+   [link (log-link? (conj (take n log) e) j t before)]]
+  (or (log-link? log j t before)
+      (and (= (:index e) j) (= (:term e) t) (<= 1 n)
+           (= (:term (nth log (- n 1))) before)))
+  {:proof
+   [(l/obtain [i small one-up at-j has-t has-before] := link)
+    (l/simp :at small)
+    (l/by-cases below (< i n))
+    ;; a link below the cut: the log's own
+    [(l/rw [(nth-cut-below log n e i fits below)] :at [at-j has-t])
+     (l/rw [(nth-cut-below log n e (- i 1) fits (by l/omega))] :at has-before)
+     (l/exact (Or/inl [i (by l/omega) one-up at-j has-t has-before]))]
+    ;; the link at the cut: e and the entry before it
+    [(l/have at-n (= i n) :by [l/omega])
+     (l/rw [at-n] :at [at-j has-t has-before one-up])
+     (l/rw [(nth-cut-at log n e fits)] :at [at-j has-t])
+     (l/rw [(nth-cut-below log n e (- n 1) fits (by l/omega))] :at has-before)
+     (l/exact (Or/inr [at-j has-t one-up has-before]))]]})
+
+(l/deflemma merge-entry-contig
+  "merge-entry on a contiguous log from 0, e at a position inside it or
+  right after: it keeps the log when the entry there has e's term, else
+  cuts the log there and puts e."
+  [[log [:vec Entry]] [e Entry] [n :nat]
+   [contig (contig-from? 0 log)]
+   [e-at (= (l/int (:index e)) n)]
+   [fits (<= n (l/len log))]]
+  (or (and (< n (l/len log)) (= (:term (nth log n)) (:term e))
+           (= (core/merge-entry log e) log))
+      (and (= (core/merge-entry log e) (conj (take n log) e))
+           (l/implies (< n (l/len log)) (not= (:term (nth log n)) (:term e)))))
+  {:proof
+   [(l/have below := (filter-lt-take log 0 (:index e) contig))
+    (l/have count (= (- (l/nat (l/int (:index e))) 0) n) :by [l/omega])
+    (l/rw [count] :at below)
+    (l/by-cases inside (< n (l/len log)))
+    ;; e's index is on the log: merge-entry compares the terms there
+    [(l/have found := (entry-at-contig log contig n inside (:index e) e-at))
+     (l/have real (not= (:index (nth log n)) -1)
+       :by [(l/intro minus-one)
+            (l/have index-n := (contig n inside))
+            (l/rw [minus-one] :at index-n)
+            (l/have minus-one-int (= (l/int -1) -1) :by [l/decide])
+            l/omega])
+     (l/by-cases same-term (= (:term (nth log n)) (:term e)))
+     [(l/refine (Or/inl [inside same-term ?_]))
+      (l/unfold core/merge-entry)
+      (l/simp :at [real same-term])
+      (l/simp [found real same-term])]
+     [(l/refine (Or/inr [?_ (fn [_] same-term)]))
+      (l/unfold core/merge-entry)
+      (l/simp :at [same-term])
+      (l/simp [found same-term below])]]
+    ;; e is right after the log: nothing there, so e goes after it
+    [(l/have missing := (entry-at-contig-out log contig (:index e) (Or/inr (by l/omega))))
+     (l/refine (Or/inr [?_ (fn [small] (absurd small inside))]))
+     (l/unfold core/merge-entry)
+     (l/simp [missing core/missing-entry core/entry below])]]})
+
+;; ---------------------------------------------------------------------------
+;; Merging an AppendEntries' entries after its prev check passed.
+;; ---------------------------------------------------------------------------
+
+(l/defprop links-of?
+  "Every link of merged is one of log's, or one m carries."
+  [[merged [:vec Entry]] [log [:vec Entry]] [m Message]]
+  (l/forall [j :i32 t :nat before :nat]
+    (l/implies (log-link? merged j t before)
+               (or (log-link? log j t before) (msg-link? m j t before)))))
+
+(l/defprop ready?
+  "acc, log merged with m's entries below q, is ready for entry q: it is
+  contiguous from 0, reaches past position p + q (p the prev index), the
+  term there is the one before entry q in m (m's prev term for q = 0), and
+  its links are log's or m's."
+  [[log [:vec Entry]] [m Message] [p :nat] [q :nat] [acc [:vec Entry]]]
+  (and (contig-from? 0 acc)
+       (<= (+ p 1 q) (l/len acc))
+       (l/implies (= q 0) (= (:term (nth acc p)) (:prev-log-term m)))
+       (l/implies (<= 1 q)
+                  (= (:term (nth acc (+ p q))) (:term (nth (:entries m) (- q 1)))))
+       (links-of? acc log m)))
+
+(l/deflemma rest-of-drop
+  "When e and more are the entries of es from q on: q is a position of es,
+  e is there, and more are the entries from q + 1 on."
+  [[es [:vec Entry]] [q :nat] [e Entry] [more [:vec Entry]]
+   [is-rest (= (cons e more) (drop q es))]]
+  (and (< q (l/len es)) (= (nth es q) e) (= more (drop (+ q 1) es)))
+  {:proof
+   [(l/by-cases q-small (< q (l/len es)))
+    [(l/rw [(List/drop-eq-getElem-cons q-small) List/cons-inj-eq] :at is-rest)
+     (l/obtain [e-is more-is] := is-rest)
+     (l/refine [q-small ?_ more-is])
+     (l/rw [List/getD-eq-getElem?-getD (List/getElem?-eq-getElem q-small) Option/getD-some e-is])]
+    [(l/have past (<= (l/len es) q) :by [l/omega])
+     (l/rw [(List/drop-eq-nil-of-le past)] :at is-rest)
+     (l/simp :at is-rest)]]})
+
+(l/deflemma merge-rest
+  "Merging m's entries from q on into a log ready for them keeps it
+  contiguous, with every link log's or m's."
+  [[log [:vec Entry]] [m Message] [p :nat]
+   [entries-contig (contig-from? (+ p 1) (:entries m))]
+   [prev-at (= (l/int (:prev-log-index m)) p)]
+   [rest [:vec Entry]] [q :nat] [acc [:vec Entry]]
+   [is-rest (= rest (drop q (:entries m)))]
+   [ready (ready? log m p q acc)]]
+  (and (contig-from? 0 (reduce core/merge-entry acc rest))
+       (links-of? (reduce core/merge-entry acc rest) log m))
+  {:proof
+   [(l/induction rest :generalizing [q acc]
+      (:nil
+        (l/obtain [acc-contig _ _ _ acc-links] := ready)
+        (l/exact [acc-contig acc-links]))
+      (:cons [e more ih]
+        (l/obtain [acc-contig long-enough at-prev at-entry acc-links] := ready)
+        ;; e is m's entry q, at index p + 1 + q, and more the entries after it
+        (l/obtain [q-small e-is-entry more-is-rest] := (rest-of-drop _ q e more is-rest))
+        (l/have e-index (= (l/int (:index e)) (+ p 1 q))
+          :by [(l/have index-q := (entries-contig q q-small))
+               (l/rw [e-is-entry] :at index-q)
+               l/omega])
+        ;; the link e makes with what is before it in acc is m's
+        (l/have e-link
+          (l/forall [before :nat]
+            (l/implies (= (:term (nth acc (+ p q))) before)
+                       (msg-link? m (:index e) (:term e) before)))
+          :by [(l/intro before has-before)
+               (l/by-cases first (= q 0))
+               ;; the first entry, right after m's prev entry
+               [(l/rw [first] :at [e-is-entry e-index has-before])
+                (l/rw [Nat/add-zero] :at has-before)
+                (l/refine (Or/inl [(by l/omega) (by l/omega) ?_ (by (l/rw [e-is-entry]))
+                                   (by (l/rw [e-is-entry])) ?_]))
+                [(l/rw [e-is-entry]) l/omega]
+                [(l/rw [(<- has-before) (at-prev first)])]]
+               ;; a later entry, right after entry q - 1
+               [(l/refine (Or/inr [q q-small (by l/omega) (by (l/rw [e-is-entry]))
+                                   (by (l/rw [e-is-entry])) ?_]))
+                (l/rw [(<- has-before) (at-entry (by l/omega))])]])
+        (l/simp :only [List/foldl])
+        (l/obtain (or [inside same-term kept] [cut _]) :=
+          (merge-entry-contig acc e (+ p 1 q) acc-contig e-index long-enough))
+        ;; acc already holds e: it stays, ready for entry q + 1
+        [(l/rw [kept])
+         (l/apply (ih (+ q 1) acc more-is-rest))
+         (l/have shift (= (+ p (+ q 1)) (+ p 1 q)) :by [l/omega])
+         (l/have back (= (- (+ q 1) 1) q) :by [l/omega])
+         (l/exact [acc-contig (by l/omega) (fn [zero] (absurd zero (by l/omega)))
+                   (fn [_] (by (l/rw [shift back same-term e-is-entry])))
+                   acc-links])]
+        ;; acc is cut before e's position and e put after: ready for q + 1
+        [(l/rw [cut])
+         (l/apply (ih (+ q 1) _ more-is-rest))
+         (l/have fits (<= (+ p 1 q) (l/len acc)) := long-enough)
+         (l/have shift (= (+ p (+ q 1)) (+ p 1 q)) :by [l/omega])
+         (l/have back (= (- (+ q 1) 1) q) :by [l/omega])
+         (l/refine [(contig-take-append acc (+ p 1 q) e acc-contig fits e-index)
+                    (by (l/simp) l/omega)
+                    (fn [zero] (absurd zero (by l/omega)))
+                    (fn [_] (by (l/rw [shift back (nth-cut-at acc (+ p 1 q) e fits) e-is-entry])))
+                    ?_])
+         ;; its links: acc's, or the one e makes with the entry before it
+         (l/intro j t before link)
+         (l/obtain (or old [at-j has-t _ has-before]) :=
+           (links-take-append acc (+ p 1 q) e fits j t before link))
+         [(l/exact (acc-links j t before old))]
+         [(l/have below (= (- (+ p 1 q) 1) (+ p q)) :by [l/omega])
+          (l/rw [below] :at has-before)
+          (l/rw [(<- at-j) (<- has-t)])
+          (l/exact (Or/inr (e-link before has-before)))]]))]})
+
+(l/deflemma merge-links
+  "Merging the entries of an AppendEntries whose prev entry the log has,
+  into a contiguous log: still contiguous, and each of its links is the
+  old log's or the message's."
+  [[log [:vec Entry]] [m Message] [p :nat]
+   [contig (contig-from? 0 log)]
+   [entries-contig (contig-from? (+ p 1) (:entries m))]
+   [p-in (< p (l/len log))]
+   [prev-at (= (l/int (:prev-log-index m)) p)]
+   [prev-term (= (:term (nth log p)) (:prev-log-term m))]]
+  (and (contig-from? 0 (core/merge-log log (:entries m)))
+       (links-of? (core/merge-log log (:entries m)) log m))
+  {:proof
+   [(l/unfold core/merge-log)
+    (l/exact (merge-rest log m p entries-contig prev-at (:entries m) 0 log (by l/simp)
+                         [contig (by l/omega) (fn [_] prev-term)
+                          (fn [one] (absurd one (by l/omega)))
+                          (fn [j t before link] (Or/inl link))]))]})
+
+;; ---------------------------------------------------------------------------
+;; A leader's AppendEntries: a run of its log right after its prev entry.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma pred-to-int
+  "One below an Int32 does not wrap, unless it lands on the largest."
+  [[a :i32]
+   [below (< (l/int (- a 1)) 2147483647)]]
+  (= (l/int (- a 1)) (- (l/int a) 1))
+  {:proof
+   [(l/have lower := (Int32/le-toInt a))
+    (l/have upper := (Int32/toInt-lt a))
+    (l/have one (= (l/int 1) 1) :by l/decide)
+    (l/rw [Int32/toInt-sub one] :at [below :goal])
+    (l/by-cases least (= (l/int a) -2147483648))
+    ;; the least Int32 wraps to the largest, which below excludes
+    [(l/rw [least] :at below) (l/exact (absurd below (by l/decide)))]
+    [(l/then (l/apply Int/bmod-eq-of-le) (l/simp :at [lower upper :goal]) l/omega)]]})
+
+(l/deflemma drop-contig
+  "A contiguous log from 0, from position n on, is contiguous from n."
+  [[log [:vec Entry]] [n :nat]
+   [contig (contig-from? 0 log)]]
+  (contig-from? n (drop n log))
+  {:proof
+   [(l/intro j small)
+    (l/rw [List/length-drop] :at small)
+    (l/have there := (contig (+ n j) (by l/omega)))
+    (l/rw [List/getD-eq-getElem?-getD List/getElem?-drop])
+    (l/rw [List/getD-eq-getElem?-getD] :at there)
+    l/omega]})
+
+(l/defprop ae-frag?
+  "An AppendEntries' entries are a contiguous run, right after its prev
+  entry when that is a real index."
+  [[m Message]]
+  (and (l/exists [o :nat] (contig-from? o (:entries m)))
+       (l/implies (< 0 (l/len (:entries m)))
+         (l/implies (<= 0 (l/int (:prev-log-index m)))
+           (l/implies (< (l/int (:prev-log-index m)) 2147483647)
+             (= (l/int (:index (nth (:entries m) 0)))
+                (+ (l/int (:prev-log-index m)) 1)))))))
+
+(l/deflemma append-msg-entries
+  "A leader's AppendEntries to p carries its log from p's next index on."
+  [[d RaftState] [p :i32]
+   [contig (contig-from? 0 (:log d))]]
+  (= (:entries (cluster/append-msg d p))
+     (drop (l/nat (l/int (core/next-index d p))) (:log d)))
+  {:proof
+   [(l/simp :only [cluster/append-msg core/append-request])
+    (l/rw [(filter-ge-drop (:log d) 0 _ contig) Nat/sub-zero])]})
+
+(l/deflemma append-msg-prev
+  "A leader's AppendEntries to p: its prev index is one below p's next
+  index, and its prev term the term at that index."
+  [[d RaftState] [p :i32]]
+  (and (= (:prev-log-index (cluster/append-msg d p)) (- (core/next-index d p) 1))
+       (= (:prev-log-term (cluster/append-msg d p))
+          (:term (core/entry-at (:log d) (- (core/next-index d p) 1)))))
+  {:proof [(l/simp [cluster/append-msg core/append-request])]})
+
+(l/deflemma append-msg-nth
+  "Entry k of a leader's AppendEntries to p is its log's entry at p's next
+  index plus k."
+  [[d RaftState] [p :i32]
+   [contig (contig-from? 0 (:log d))]
+   [k :nat]
+   [small (< k (l/len (:entries (cluster/append-msg d p))))]]
+  (and (< (+ (l/nat (l/int (core/next-index d p))) k) (l/len (:log d)))
+       (= (nth (:entries (cluster/append-msg d p)) k)
+          (nth (:log d) (+ (l/nat (l/int (core/next-index d p))) k))))
+  {:proof
+   [(l/rw [(append-msg-entries d p contig)] :at [small :goal])
+    (l/rw [List/length-drop] :at small)
+    (l/refine [(by l/omega) ?_])
+    (l/rw [List/getD-eq-getElem?-getD List/getD-eq-getElem?-getD List/getElem?-drop])]})
+
+(l/deflemma append-msg-frag
+  "A leader's AppendEntries is a contiguous run of its log, right after its
+  prev entry."
+  [[d RaftState] [p :i32]
+   [contig (contig-from? 0 (:log d))]]
+  (ae-frag? (cluster/append-msg d p))
+  {:proof
+   [(l/obtain [prev-is _] := (append-msg-prev d p))
+    (l/refine [[_ (by (l/rw [(append-msg-entries d p contig)])
+                      (l/exact (drop-contig (:log d) _ contig)))]
+               (fn [nonempty real below] ?_)])
+    (l/obtain [inside at-0] := (append-msg-nth d p contig 0 nonempty))
+    (l/rw [at-0])
+    (l/have index-there := (contig _ inside))
+    (l/rw [prev-is] :at [real below :goal])
+    (l/have one-below := (pred-to-int _ below))
+    l/omega]})
+
+(l/deflemma append-msg-links
+  "A leader's AppendEntries carries only its log's links."
+  [[d RaftState] [p :i32]
+   [contig (contig-from? 0 (:log d))]
+   [j :i32] [t :nat] [before :nat]
+   [link (msg-link? (cluster/append-msg d p) j t before)]]
+  (log-link? (:log d) j t before)
+  {:proof
+   [(l/obtain [prev-is prev-term-is] := (append-msg-prev d p))
+    (l/obtain (or [nonempty real first-index at-j has-t has-before]
+                  [k small one-up at-j has-t has-before]) := link)
+    ;; the first entry, at p's next index n, and the prev entry, at n - 1
+    [(l/obtain [inside at-0] := (append-msg-nth d p contig 0 nonempty))
+     (l/rw [at-0] :at [first-index at-j has-t])
+     (l/rw [prev-is] :at [real first-index])
+     (l/have index-there := (contig _ inside))
+     (l/have past-first (<= 1 (+ (l/nat (l/int (core/next-index d p))) 0)) :by [l/omega])
+     (l/have prev-inside (< (- (+ (l/nat (l/int (core/next-index d p))) 0) 1) (l/len (:log d)))
+       :by [l/omega])
+     (l/refine [_ inside past-first at-j has-t ?_])
+     (l/rw [(<- has-before) prev-term-is
+            (entry-at-contig (:log d) contig _ prev-inside (- (core/next-index d p) 1)
+                             (by l/omega))])]
+    ;; a later entry k, and entry k - 1 before it
+    [(l/obtain [inside at-k] := (append-msg-nth d p contig k small))
+     (l/have before-small (< (- k 1) (l/len (:entries (cluster/append-msg d p)))) :by [l/omega])
+     (l/obtain [_ at-before] := (append-msg-nth d p contig (- k 1) before-small))
+     (l/rw [at-k] :at [at-j has-t])
+     (l/rw [at-before] :at has-before)
+     (l/have shift (= (+ (l/nat (l/int (core/next-index d p))) (- k 1))
+                      (- (+ (l/nat (l/int (core/next-index d p))) k) 1))
+       :by [l/omega])
+     (l/rw [shift] :at has-before)
+     (l/exact [_ inside (by l/omega) at-j has-t has-before])]]})
+
+;; ---------------------------------------------------------------------------
+;; One node's step: its log stays contiguous, and its new links are old,
+;; the delivered message's, or a leader's fresh one.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma last-index-contig
+  "On a contiguous log from 0, one past the last index is the length."
+  [[log [:vec Entry]] [contig (contig-from? 0 log)]]
+  (= (+ (l/int (core/last-index log)) 1) (l/len log))
+  {:proof
+   [(l/unfold core/last-index core/last-entry)
+    (l/obtain (or empty [front last is-concat]) := (List/eq-nil-or-concat log))
+    [(l/subst empty) l/decide]
+    [(l/subst is-concat)
+     (l/rw [List/concat-eq-append] :at [contig :goal])
+     (l/rw [List/foldl-append])
+     (l/simp :only [List/foldl])
+     (l/have at-last := (contig (l/len front) (by l/simp)))
+     (l/simp :at at-last)
+     l/simp
+     l/omega]]})
+
+(l/deflemma append-contig
+  "Appending an entry at the next index to a contiguous log from 0, short
+  enough not to wrap, keeps it contiguous."
+  [[log [:vec Entry]] [contig (contig-from? 0 log)]
+   [fits (<= (l/len log) 2147483647)]
+   [t :nat] [c :nat]]
+  (contig-from? 0 (conj log (core/entry t (+ (core/last-index log) 1) c)))
+  {:proof
+   [(l/have last-is := (last-index-contig log contig))
+    (l/have next-is (= (l/int (:index (core/entry t (+ (core/last-index log) 1) c))) (l/len log))
+      :by [(l/simp :only [core/entry])
+           (l/rw [(es/succ-to-int (core/last-index log) (by l/omega))])
+           l/omega])
+    (l/have whole := (contig-take-append log (l/len log) _ contig (Nat/le-refl _) next-is))
+    (l/rw [List/take-length] :at whole)
+    (l/exact whole)]})
+
+(l/deflemma append-entries-log-spec
+  "A follower merges an AppendEntries' entries only after its prev check
+  passes: it has a real entry at the prev index, of the prev term."
+  [[st RaftState] [msg Message]]
+  (or (= (:log (:state (core/handle-append-entries st msg))) (:log st))
+      (and (not= (:index (core/entry-at (:log st) (:prev-log-index msg))) -1)
+           (= (:term (core/entry-at (:log st) (:prev-log-index msg))) (:prev-log-term msg))
+           (= (:log (:state (core/handle-append-entries st msg)))
+              (core/merge-log (:log st) (:entries msg)))))
+  {:proof
+   [(l/unfold core/handle-append-entries core/commit-clients core/apply-committed-clients
+              core/append-entries-state)
+    l/dsimp
+    (l/by-cases stale (< (:term msg) (:current-term st)))
+    [(l/exact (Or/inl (by (l/simp [stale]))))]
+    [(l/by-cases missing (= (:index (core/entry-at (:log st) (:prev-log-index msg))) -1))
+     [(l/exact (Or/inl (by (l/simp [stale missing]))))]
+     [(l/by-cases same-term (= (:term (core/entry-at (:log st) (:prev-log-index msg)))
+                              (:prev-log-term msg)))
+      [(l/exact (Or/inr [missing same-term (by (l/simp [stale missing same-term]))]))]
+      [(l/exact (Or/inl (by (l/simp [stale missing same-term]))))]]]]})
+
+(l/deflemma act-log-spec
+  "The log after a real handler, as es/act-log-shape, with the follower's
+  prev check when it merges."
+  [[w :world] [st RaftState] [step Step]]
+  (or (= (:log (:state (l/result w (c/act st step false)))) (:log st))
+      (and (cs/delivered? step)
+           (not= (:index (core/entry-at (:log st) (:prev-log-index (:msg step)))) -1)
+           (= (:term (core/entry-at (:log st) (:prev-log-index (:msg step))))
+              (:prev-log-term (:msg step)))
+           (= (:log (:state (l/result w (c/act st step false))))
+              (core/merge-log (:log st) (:entries (:msg step)))))
+      (and (= (:kind step) :submit) (= (:role st) :leader)
+           (= (:state (l/result w (c/act st step false)))
+              (core/append-command st (:command step)))))
+  {:proof
+   [(l/rw [es/act-state])
+    (l/unfold es/handled-state)
+    (l/by-cases elect (= (:kind step) :elect))
+    [(l/rw [(ite-eq-left elect)]) (l/exact (Or/inl (es/start-election-log st)))]
+    [(l/rw [(ite-eq-right elect)])
+     (l/by-cases submit (= (:kind step) :submit))
+     [(l/rw [(ite-eq-left submit)])
+      (l/by-cases leader (= (:role st) :leader))
+      [(l/rw [(ite-eq-left leader)]) (l/exact (Or/inr (Or/inr [submit leader rfl])))]
+      [(l/rw [(ite-eq-right leader)]) (l/exact (Or/inl rfl))]]
+     ;; a delivered message, handled by its type
+     [(l/rw [(ite-eq-right submit)])
+      (l/by-cases rv (= (:type (:msg step)) :request-vote))
+      [(l/rw [(ite-eq-left rv)]) (l/exact (Or/inl (es/request-vote-log st _)))]
+      [(l/rw [(ite-eq-right rv)])
+       (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+       [(l/rw [(ite-eq-left vr)]) (l/exact (Or/inl (es/vote-response-log st _)))]
+       [(l/rw [(ite-eq-right vr)])
+        (l/by-cases ae (= (:type (:msg step)) :append-entries))
+        [(l/rw [(ite-eq-left ae)])
+         (l/obtain (or kept [real same-term merged]) := (append-entries-log-spec st (:msg step)))
+         [(l/exact (Or/inl kept))]
+         [(l/exact (Or/inr (Or/inl [[elect submit] real same-term merged])))]]
+        [(l/rw [(ite-eq-right ae)])
+         (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+         [(l/rw [(ite-eq-left ar)]) (l/exact (Or/inl (es/append-response-log st _)))]
+         [(l/rw [(ite-eq-right ar)]) (l/exact (Or/inl rfl))]]]]]]]})
+
+(l/deflemma merge-checked
+  "Merging after a passing prev check keeps a contiguous log from 0
+  contiguous, and its links are the log's or the message's."
+  [[log [:vec Entry]] [m Message]
+   [contig (contig-from? 0 log)]
+   [frag (ae-frag? m)]
+   [fits (<= (l/len log) 2147483647)]
+   [real (not= (:index (core/entry-at log (:prev-log-index m))) -1)]
+   [same-term (= (:term (core/entry-at log (:prev-log-index m))) (:prev-log-term m))]]
+  (and (contig-from? 0 (core/merge-log log (:entries m)))
+       (links-of? (core/merge-log log (:entries m)) log m))
+  {:proof
+   [;; the prev entry is real, so its index is a position of the log
+    (l/have prev-in (and (<= 0 (l/int (:prev-log-index m))) (< (l/int (:prev-log-index m)) (l/len log)))
+      :by [(l/by-cases inside (and (<= 0 (l/int (:prev-log-index m)))
+                                   (< (l/int (:prev-log-index m)) (l/len log))))
+           [(l/exact inside)]
+           [l/exfalso
+            (l/rw [(entry-at-contig-out log contig (:prev-log-index m) (by l/omega))] :at real)
+            (l/exact (real rfl))]])
+    (l/obtain [non-neg below] := prev-in)
+    (l/rw [(entry-at-contig log contig (l/nat (l/int (:prev-log-index m))) (by l/omega)
+                            (:prev-log-index m) (by l/omega))] :at same-term)
+    (l/by-cases none (= (:entries m) []))
+    ;; nothing to merge
+    [(l/rw [none])
+     (l/unfold core/merge-log)
+     (l/simp :only [List/foldl])
+     (l/exact [contig (fn [j t before link] (Or/inl link))])]
+    ;; a run right after the prev entry
+    [(l/obtain [[o run] first-after] := frag)
+     (l/have nonempty (< 0 (l/len (:entries m))) := (Iff/mpr List/length-pos-iff none))
+     (l/have first-at := (first-after nonempty non-neg (by l/omega)))
+     (l/have first-o := (run 0 nonempty))
+     (l/have run-after (contig-from? (+ (l/nat (l/int (:prev-log-index m))) 1) (:entries m))
+       :by [(l/intro j small) (l/have there := (run j small)) l/omega])
+     (l/exact (merge-links log m _ contig run-after (by l/omega) (by l/omega) same-term))]]})
+
+(l/defprop fresh-link?
+  "The link a leader with disk d makes appending client command c: the
+  fresh entry's index and term, and the term of its log's last entry."
+  [[d RaftState] [c :nat] [j :i32] [t :nat] [before :nat]]
+  (and (= (:index (es/fresh-entry d c)) j)
+       (= (:term (es/fresh-entry d c)) t)
+       (< 0 (l/len (:log d)))
+       (= (:term (nth (:log d) (- (l/len (:log d)) 1))) before)))
+
+(l/deflemma node-step-match
+  "A real node step keeps its log contiguous from 0; a link of its new log
+  is an old one, the delivered message's, or a leader's fresh one."
+  [[w :world] [n Node] [step Step]
+   [inv (cs/node-inv? n)]
+   [contig (contig-from? 0 (:log (:disk n)))]
+   [fits (<= (l/len (:log (:disk n))) 2147483647)]
+   [frag (l/implies (cs/delivered? step) (ae-frag? (:msg step)))]]
+  (and (contig-from? 0 (:log (:disk (l/result w (c/node-step n step false)))))
+       (l/forall [j :i32 t :nat before :nat]
+         (l/implies (log-link? (:log (:disk (l/result w (c/node-step n step false)))) j t before)
+           (or (log-link? (:log (:disk n)) j t before)
+               (and (cs/delivered? step) (msg-link? (:msg step) j t before))
+               (and (= (:kind step) :submit) (= (:role (:disk n)) :leader)
+                    (fresh-link? (:disk n) (:command step) j t before))))))
+  {:proof
+   [(l/obtain (or kept moved) := (es/node-step-disk w n step inv))
+    [(l/rw [kept]) (l/exact [contig (fn [j t before link] (Or/inl link))])]
+    [(l/rw [moved])
+     (l/obtain (or same [delivered real same-term merged] [submit leader appended]) :=
+       (act-log-spec w (:disk n) step))
+     [(l/rw [same]) (l/exact [contig (fn [j t before link] (Or/inl link))])]
+     ;; merged after a passing prev check
+     [(l/rw [merged])
+      (l/obtain [merged-contig merged-links] :=
+        (merge-checked _ _ contig (frag delivered) fits real same-term))
+      (l/refine [merged-contig (fn [j t before link] ?_)])
+      (l/obtain (or old sent) := (merged-links j t before link))
+      [(l/exact (Or/inl old))]
+      [(l/exact (Or/inr (Or/inl [delivered sent])))]]
+     ;; a leader's client command: one fresh entry after the log
+     [(l/rw [appended es/append-command-log])
+      (l/refine [(append-contig _ contig fits _ _) (fn [j t before link] ?_)])
+      (l/obtain (or old [at-j has-t one-up has-before]) :=
+        (links-take-append (:log (:disk n)) (l/len (:log (:disk n)))
+                           (es/fresh-entry (:disk n) (:command step)) (Nat/le-refl _) j t before
+                           (by (l/rw [List/take-length]) (l/exact link))))
+      [(l/exact (Or/inl old))]
+      [(l/exact (Or/inr (Or/inr [submit leader [at-j has-t (by l/omega) has-before]])))]]]]})
+
+;; ---------------------------------------------------------------------------
+;; Log Matching for the cluster: an index and term fix the term before.
+;; ---------------------------------------------------------------------------
+
+(l/defprop links?
+  "A link anywhere: in a node's log, or carried by a message."
+  [[nodes [:vec Node]] [j :i32] [t :nat] [before :nat]]
+  (or (l/exists [n :in nodes] (log-link? (:log (:disk n)) j t before))
+      (l/exists [m :in (s/network nodes)] (msg-link? m j t before))))
+
+(l/defprop match-inv?
+  "The Log Matching invariant: logs are contiguous from index 0, an
+  AppendEntries carries a contiguous run right after its prev entry, and
+  an index and term fix the term right before them, everywhere."
+  [[nodes [:vec Node]]]
+  (and (l/forall [n :in nodes] (contig-from? 0 (:log (:disk n))))
+       (l/forall [m :in (s/network nodes)] (ae-frag? m))
+       (l/forall [j :i32 t :nat t1 :nat t2 :nat]
+         (l/implies (links? nodes j t t1) (links? nodes j t t2) (= t1 t2)))))
+
+(l/deflemma links-entry
+  "A link's index and term are an entry's, somewhere."
+  [[nodes [:vec Node]] [j :i32] [t :nat] [before :nat]
+   [link (links? nodes j t before)]]
+  (l/exists [e Entry] (and (es/anywhere? nodes e) (= (:index e) j) (= (:term e) t)))
+  {:proof
+   [(l/obtain (or [n n-in [i small _ at-j has-t _]]
+                  [m m-net (or [nonempty _ _ at-j has-t _] [k small _ at-j has-t _])]) := link)
+    [(l/exact [_ (Or/inl [n n-in (nth-mem _ i small)]) at-j has-t])]
+    [(l/exact [_ (Or/inr [m m-net (nth-mem _ 0 nonempty)]) at-j has-t])]
+    [(l/exact [_ (Or/inr [m m-net (nth-mem _ k small)]) at-j has-t])]]})
+
+(l/deflemma msg-link-none
+  "A message without entries carries no link."
+  [[m Message] [none (= (:entries m) [])] [j :i32] [t :nat] [before :nat]]
+  (not (msg-link? m j t before))
+  {:proof
+   [(l/intro link)
+    (l/obtain (or [nonempty _] [k small _]) := link)
+    [(l/simp [none] :at nonempty)]
+    [(l/simp [none] :at small)]]})
+
+(l/deflemma frag-none
+  "A message without entries is a run, trivially."
+  [[m Message] [none (= (:entries m) [])]]
+  (ae-frag? m)
+  {:proof
+   [(l/exact [[0 (fn [j small] (absurd small (by (l/simp [none]))))]
+              (fn [nonempty] (absurd nonempty (by (l/simp [none]))))])]})
+
+(l/deflemma step-nodes-match
+  "step-nodes of an addressed? step keeps match-inv?: the stepped node's
+  log stays contiguous and gains only old links or a fresh one, whose index
+  and term are new (es/fresh-old-of); what it sends is a run of its log
+  (append-msg-frag) carrying its log's links (append-msg-links)."
+  [[w :world] [ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [target :i32] [step Step]
+   [distinct (l/nodup? ids)]
+   [inv (ss/cluster-inv? ids nodes)]
+   [entries (es/entry-inv? ids k nodes)]
+   [small (< k 2147483647)]
+   [matching (match-inv? nodes)]
+   [addressed (ss/addressed? nodes target step)]]
+  (match-inv? (l/result w (s/step-nodes nodes target step false)))
+  {:proof
+   [(l/obtain [contigs frags fixed] := matching)
+    (l/have fresh-old := (es/fresh-old-of ids k nodes (:command step) distinct inv entries small))
+    ;; every log is short enough not to wrap
+    (l/have short
+      (l/forall [x :in nodes] (<= (l/len (:log (:disk x))) 2147483647))
+      :by [(l/intro x x-in)
+           (l/obtain [_ last-le-k] := (es/last-bound ids k nodes entries x x-in))
+           (l/have last-is := (last-index-contig _ (contigs x x-in)))
+           l/omega])
+    ;; the stepped node: contiguous, its links old or a leader's fresh one
+    (l/have stepped
+      (l/forall [x :in nodes]
+        (l/implies (= (:id (:mem x)) target)
+          (l/forall [v :world]
+            (and (contig-from? 0 (:log (:disk (l/result v (c/node-step x step false)))))
+                 (l/forall [j :i32 t :nat before :nat]
+                   (l/implies (log-link? (:log (:disk (l/result v (c/node-step x step false))))
+                                         j t before)
+                     (or (links? nodes j t before)
+                         (and (= (:kind step) :submit) (= (:role (:disk x)) :leader)
+                              (fresh-link? (:disk x) (:command step) j t before)))))))))
+      :by [(l/intro x x-in is-target v)
+           (l/have delivered-run (l/implies (cs/delivered? step) (ae-frag? (:msg step)))
+             := (fn [delivered] (frags _ (And/left (addressed delivered)))))
+           (l/obtain [now-contig now-links] :=
+             (node-step-match v x step (And/left (And/right inv x x-in)) (contigs x x-in)
+                              (short x x-in) delivered-run))
+           (l/refine [now-contig (fn [j t before link] ?_)])
+           (l/obtain (or old [delivered sent] fresh) := (now-links j t before link))
+           [(l/exact (Or/inl (Or/inl [x x-in old])))]
+           [(l/exact (Or/inl (Or/inr [_ (And/left (addressed delivered)) sent])))]
+           [(l/exact (Or/inr fresh))]])
+    ;; every link now is old, or a leader's fresh one
+    (l/have new-links
+      (l/forall [j :i32 t :nat before :nat]
+        (l/implies (links? (l/result w (s/step-nodes nodes target step false)) j t before)
+          (or (links? nodes j t before)
+              (l/exists [x :in nodes]
+                (and (= (:id (:mem x)) target) (= (:kind step) :submit)
+                     (= (:role (:disk x)) :leader)
+                     (fresh-link? (:disk x) (:command step) j t before))))))
+      :by [(l/intro j t before link)
+           (l/obtain (or [y y-in on-log] [m m-net carried]) := link)
+           ;; a node's log: it stayed, or it stepped
+           [(l/obtain [x x-in moved] := (ss/step-nodes-image w nodes target step y y-in))
+            (l/obtain (or stayed [is-target [v now]]) := moved)
+            [(l/subst stayed) (l/exact (Or/inl (Or/inl [_ x-in on-log])))]
+            [(l/subst now)
+             (l/obtain (or old [submit leader fresh]) :=
+               (And/right (stepped x x-in is-target v) j t before on-log))
+             [(l/exact (Or/inl old))]
+             [(l/exact (Or/inr [x x-in is-target submit leader fresh]))]]]
+           ;; a message: old, or sent by the stepped node from its old or new log
+           [(l/obtain (or old [x x-in [is-target [v _ (or at-old at-new)]]]) :=
+              (es/step-nodes-new-msgs w ids nodes target step inv m m-net))
+            [(l/exact (Or/inl (Or/inr [m old carried])))]
+            [(l/obtain [_ _ _ _ _ _ (or none is-append)] := at-old)
+             [(l/exact (absurd carried (msg-link-none m none j t before)))]
+             [(l/rw [is-append] :at carried)
+              (l/exact (Or/inl (Or/inl [x x-in (append-msg-links _ _ (contigs x x-in) j t before
+                                                                  carried)])))]]
+            [(l/obtain [_ _ _ _ _ _ (or none is-append)] := at-new)
+             [(l/exact (absurd carried (msg-link-none m none j t before)))]
+             [(l/rw [is-append] :at carried)
+              (l/obtain [now-contig now-links] := (stepped x x-in is-target v))
+              (l/obtain (or old [submit leader fresh]) :=
+                (now-links j t before (append-msg-links _ _ now-contig j t before carried)))
+              [(l/exact (Or/inl old))]
+              [(l/exact (Or/inr [x x-in is-target submit leader fresh]))]]]]])
+    ;; a fresh link is new: no old link has its index and term
+    (l/have fresh-new
+      (l/forall [x :in nodes]
+        (l/implies (= (:role (:disk x)) :leader)
+          (l/forall [j :i32 t :nat before :nat other :nat]
+            (l/implies (fresh-link? (:disk x) (:command step) j t before)
+                       (not (links? nodes j t other))))))
+      :by [(l/intro x x-in leader j t before other fresh link)
+           (l/obtain [e e-anywhere at-j has-t] := (links-entry nodes j t other link))
+           (l/obtain [fresh-j fresh-t _] := fresh)
+           (l/exact (fresh-old x x-in leader e e-anywhere (Eq/trans has-t (Eq/symm fresh-t))
+                               (Eq/trans at-j (Eq/symm fresh-j))))])
+    (l/refine [?_ ?_ ?_])
+    ;; logs stay contiguous
+    [(l/intro y y-in)
+     (l/obtain [x x-in moved] := (ss/step-nodes-image w nodes target step y y-in))
+     (l/obtain (or stayed [is-target [v now]]) := moved)
+     [(l/subst stayed) (l/exact (contigs _ x-in))]
+     [(l/subst now) (l/exact (And/left (stepped x x-in is-target v)))]]
+    ;; messages are runs right after their prev entries
+    [(l/intro m m-net)
+     (l/obtain (or old [x x-in [is-target [v _ (or at-old at-new)]]]) :=
+       (es/step-nodes-new-msgs w ids nodes target step inv m m-net))
+     [(l/exact (frags m old))]
+     [(l/obtain [_ _ _ _ _ _ (or none is-append)] := at-old)
+      [(l/exact (frag-none m none))]
+      [(l/rw [is-append]) (l/exact (append-msg-frag _ _ (contigs x x-in)))]]
+     [(l/obtain [_ _ _ _ _ _ (or none is-append)] := at-new)
+      [(l/exact (frag-none m none))]
+      [(l/rw [is-append]) (l/exact (append-msg-frag _ _ (And/left (stepped x x-in is-target v))))]]]
+    ;; an index and term fix the term before
+    [(l/intro j t t1 t2 link1 link2)
+     (l/obtain (or old1 [x1 x1-in [is-target1 _ leader1 fresh1]]) := (new-links j t t1 link1))
+     [(l/obtain (or old2 [x2 x2-in [_ _ leader2 fresh2]]) := (new-links j t t2 link2))
+      [(l/exact (fixed j t t1 t2 old1 old2))]
+      [(l/exact (absurd old1 (fresh-new x2 x2-in leader2 j t t2 t1 fresh2)))]]
+     [(l/obtain (or old2 [x2 x2-in [is-target2 _ _ fresh2]]) := (new-links j t t2 link2))
+      [(l/exact (absurd old2 (fresh-new x1 x1-in leader1 j t t1 t2 fresh1)))]
+      ;; two fresh links: of one leader, the target
+      [(l/have one := (ss/node-of-id nodes x1 x2 (by (l/rw [(And/left inv)]) (l/exact distinct))
+                                     x1-in x2-in (by (l/rw [is-target1 is-target2]))))
+       (l/subst one)
+       (l/obtain [_ _ _ before1] := fresh1)
+       (l/obtain [_ _ _ before2] := fresh2)
+       (l/rw [(<- before1) (<- before2)])]]]]})
+
+(l/deflemma cluster-step-match
+  "Every cluster step keeps match-inv?."
+  [[w :world] [ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [a s/Action]
+   [distinct (l/nodup? ids)]
+   [inv (ss/cluster-inv? ids nodes)]
+   [entries (es/entry-inv? ids k nodes)]
+   [small (< k 2147483647)]
+   [matching (match-inv? nodes)]]
+  (match-inv? (l/result w (s/cluster-step nodes a false)))
+  {:proof
+   [(l/obtain (or same [target step addressed stepped]) := (ss/cluster-step-cases w nodes a))
+    [(l/rw [same]) (l/exact matching)]
+    [(l/rw [stepped])
+     (l/exact (step-nodes-match w ids k nodes target step distinct inv entries small matching
+                                addressed))]]})
+
+(l/deflemma boot-match
+  "The booted cluster has match-inv?: every log is the one first entry,
+  and nothing is sent."
+  [[ids [:vec :i32]]]
+  (match-inv? (s/boot ids))
+  {:proof
+   [(l/refine [(fn [n n-in] ?_) (fn [m m-net] (absurd m-net (es/boot-no-msgs ids m))) ?_])
+    [(l/rw [(es/boot-log ids n n-in)])
+     (l/intro j small)
+     (l/simp :at small)
+     (l/subst small)
+     (l/simp [core/entry])]
+    [(l/intro j t t1 t2 link1 _)
+     (l/obtain (or [n n-in [i small one-up _]] [m m-net _]) := link1)
+     [(l/rw [(es/boot-log ids n n-in)] :at small) (l/simp :at small) l/omega]
+     [(l/exact (absurd m-net (es/boot-no-msgs ids m)))]]]})
+
+(l/defprop links-agree?
+  "Two logs agree on links: links at one index and term, one in each, have
+  one term before."
+  [[as [:vec Entry]] [bs [:vec Entry]]]
+  (l/forall [j :i32 t :nat t1 :nat t2 :nat]
+    (l/implies (log-link? as j t t1) (log-link? bs j t t2) (= t1 t2))))
+
+(l/deflemma match-down
+  "Two contiguous logs from 0 whose links agree, with one term at a
+  position, have one term at every position below it."
+  [[as [:vec Entry]] [bs [:vec Entry]]
+   [as-contig (contig-from? 0 as)]
+   [bs-contig (contig-from? 0 bs)]
+   [agree (links-agree? as bs)]
+   [i :nat]
+   [in-as (< i (l/len as))]
+   [in-bs (< i (l/len bs))]
+   [same (= (:term (nth as i)) (:term (nth bs i)))]
+   [below :nat]
+   [le (<= below i)]]
+  (= (:term (nth as below)) (:term (nth bs below)))
+  {:proof
+   [(l/induction i
+      (:zero (l/have zero (= below 0) :by [l/omega]) (l/rw [zero]) (l/exact same))
+      (:succ [i ih]
+        (l/by-cases at-top (= below (+ i 1)))
+        [(l/rw [at-top]) (l/exact same)]
+        ;; one step down: the links at i + 1, of one index and term, agree
+        [(l/have as-at := (as-contig (+ i 1) in-as))
+         (l/have bs-at := (bs-contig (+ i 1) in-bs))
+         (l/have prev (= (:term (nth as i)) (:term (nth bs i)))
+           := (agree (:index (nth as (+ i 1))) (:term (nth as (+ i 1))) _ _
+                     [(+ i 1) in-as (by l/omega) rfl rfl rfl]
+                     [(+ i 1) in-bs (by l/omega) (Iff/mp Int32/toInt-inj (by l/omega))
+                      (Eq/symm same) rfl]))
+         (l/exact (ih (by l/omega) (by l/omega) prev (by l/omega)))]))]})
+
+(l/deflemma agree-of
+  "Two contiguous logs from 0 whose links agree, and whose entries are
+  fixed by term and index, pass logs-agree?: below an entry they share,
+  each entry of one is the other's entry at its position."
+  [[as [:vec Entry]] [bs [:vec Entry]]
+   [as-contig (contig-from? 0 as)]
+   [bs-contig (contig-from? 0 bs)]
+   [agree (links-agree? as bs)]
+   [unique (l/forall [x :in as y :in bs]
+             (l/implies (= (:term x) (:term y)) (= (:index x) (:index y)) (= x y)))]]
+  (= (s/logs-agree? as bs) true)
+  {:proof
+   [(l/unfold s/logs-agree?)
+    (l/apply l/reduce-true)
+    (l/intro a a-in)
+    l/dsimp
+    (l/rw [(ite-eq-left rfl)])
+    (l/apply l/reduce-true)
+    (l/intro b b-in)
+    (l/by-cases same-index (= (:index a) (:index b)))
+    [(l/by-cases same-term (= (:term a) (:term b)))
+     ;; a and b share index and term: as up to it is in bs
+     [(l/simp [same-index same-term])
+      (l/obtain [i i-in a-at i-index] := (contig-index as as-contig a a-in))
+      (l/obtain [i2 i2-in b-at i2-index] := (contig-index bs bs-contig b b-in))
+      (l/have same-i (= i2 i) :by [(l/rw [same-index] :at i-index) l/omega])
+      (l/subst same-i)
+      (l/have terms-at (= (:term (nth as i2)) (:term (nth bs i2)))
+        :by [(l/rw [a-at b-at]) (l/exact same-term)])
+      (l/unfold s/prefix-in?)
+      (l/apply l/reduce-true)
+      (l/intro x x-in)
+      l/dsimp
+      (l/rw [(ite-eq-left rfl)])
+      (l/by-cases above (< (:index b) (:index x)))
+      [(l/simp [above])]
+      ;; x is at or below: bs has it, at its position
+      [(l/obtain [ix ix-in x-at ix-index] := (contig-index as as-contig x x-in))
+       (l/have ix-le (<= ix i2) :by [(l/rw [Int32/lt-iff-toInt-lt] :at above) l/omega])
+       (l/have ix-in-bs (< ix (l/len bs)) :by [l/omega])
+       (l/have term-below := (match-down as bs as-contig bs-contig agree i2 i-in i2-in terms-at ix ix-le))
+       (l/have index-below (= (:index (nth bs ix)) (:index x))
+         :by [(l/apply (Iff/mp Int32/toInt-inj))
+              (l/have there := (bs-contig ix ix-in-bs))
+              l/omega])
+       (l/have x-is := (unique x x-in (nth bs ix) (nth-mem bs ix ix-in-bs)
+                               (by (l/rw [(<- x-at)]) (l/exact term-below))
+                               (Eq/symm index-below)))
+       (l/simp [above])
+       (l/unfold s/has-entry?)
+       (l/exact (l/reduce-found _ (fn [_] (by l/simp)) _ false
+                                (Or/inr [_ (nth-mem bs ix ix-in-bs)
+                                         (by (l/rw [(<- x-is)]) (l/simp [s/same-entry?]))])))]]
+     [(l/simp [same-index same-term])]]
+    [(l/simp [same-index])]]})
+
+(l/deflemma match-of-inv
+  "Under the entry and match invariants, logs-match? holds."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [k :nat]
+   [inv (ss/cluster-inv? ids nodes)]
+   [entries (es/entry-inv? ids k nodes)]
+   [matching (match-inv? nodes)]]
+  (= (s/logs-match? nodes) true)
+  {:proof
+   [(l/obtain [contigs _ fixed] := matching)
+    (l/obtain [_ _ _ _ unique] := entries)
+    (l/unfold s/logs-match?)
+    (l/apply l/reduce-true)
+    (l/intro x x-in)
+    l/dsimp
+    (l/rw [(ite-eq-left rfl)])
+    (l/apply l/reduce-true)
+    (l/intro y y-in)
+    (l/obtain [[x-mem-is-disk _] _] := (And/right inv x x-in))
+    (l/obtain [[y-mem-is-disk _] _] := (And/right inv y y-in))
+    (l/rw [(ite-eq-left rfl) x-mem-is-disk y-mem-is-disk])
+    (l/exact (agree-of _ _ (contigs x x-in) (contigs y y-in)
+                       (fn [j t t1 t2 l1 l2] (fixed j t t1 t2 (Or/inl [x x-in l1]) (Or/inl [y y-in l2])))
+                       (fn [e1 e1-in e2 e2-in same-term same-index]
+                         (unique e1 e2 (Or/inl [x x-in e1-in]) (Or/inl [y y-in e2-in])
+                                 same-term same-index))))]})
+
+(l/deflemma run-cluster-match
+  "Every run of fewer than i32max actions, in a cluster of distinct, real
+  ids, keeps the cluster invariant, the entry invariant at its count of
+  actions, and match-inv?."
+  [[w :world] [ids [:vec :i32]] [actions [:vec s/Action]]
+   [distinct (l/nodup? ids)]
+   [real (not (l/in? -1 ids))]
+   [short (< (l/len actions) 2147483647)]]
+  (and (ss/cluster-inv? ids (l/result w (s/run-cluster ids actions false)))
+       (es/entry-inv? ids (l/len actions) (l/result w (s/run-cluster ids actions false)))
+       (match-inv? (l/result w (s/run-cluster ids actions false))))
+  {:proof
+   [(l/have counted
+      (and (ss/cluster-inv? ids (l/result w (s/run-cluster ids actions false)))
+           (ss/ae-inv? ids (l/result w (s/run-cluster ids actions false)))
+           (es/entry-inv? ids (+ 0 (l/len actions)) (l/result w (s/run-cluster ids actions false)))
+           (match-inv? (l/result w (s/run-cluster ids actions false))))
+      := (l/reduce-count
+           (fn [k ns] (and (ss/cluster-inv? ids ns) (ss/ae-inv? ids ns) (es/entry-inv? ids k ns)
+                           (match-inv? ns)))
+           _ 2147483647
+           (fn [k acc a [inv ae entries matching] small]
+             [(ss/cluster-step-inv _ _ _ a inv)
+              (ss/cluster-step-ae _ _ _ a inv ae)
+              (es/cluster-step-entries _ ids k _ a distinct inv ae entries small)
+              (cluster-step-match _ ids k _ a distinct inv entries small matching)])
+           actions 0 _ [(ss/boot-inv ids real) (ss/boot-ae ids) (es/boot-entries ids) (boot-match ids)]
+           (by l/omega)))
+    (l/obtain [inv _ entries matching] := counted)
+    (l/rw [Nat/zero-add] :at entries)
+    (l/exact [inv entries matching])]})
+
+(l/defthm cluster-log-matching
+  "Raft's Log Matching, for the real raft.server: in a cluster of distinct,
+  real ids, through any deliveries, timeouts, client commands and crashes
+  (runs shorter than i32max actions), two logs holding an entry of the same
+  index and term hold the same entries up to it."
+  (s/log-matching false)
+  {:proof
+   [(l/intro ids actions ok short)
+    (l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
+    (l/obtain [inv entries matching] :=
+      (run-cluster-match _ ids actions distinct real (by (l/simp :using short))))
+    (l/exact (match-of-inv ids _ _ inv entries matching))]})
+
+(println "raft-servers-log-matching:" (:status (l/check! cluster-log-matching)))
