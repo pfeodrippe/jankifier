@@ -828,13 +828,14 @@ jank proof forms above.
   term came from one node (`raft-servers-one-sender-per-term`). And an entry is
   fixed by its term and index: two entries with the same term and index, in
   any node's log or any message, are the same entry
-  (`raft-servers-unique-entries`, `entries_safety.lean`; runs shorter than
-  i32max actions, since indices are `:i32`). Raft's Log Matching holds too:
-  two nodes' logs that hold an entry with the same index and term hold the
-  same entries up to it (`raft-servers-log-matching`, `logmatch_safety.lean`).
-  And Leader Append-Only: a node that leads one term at two points of a run
-  still holds, at the later one, every entry it had at the first
-  (`raft-servers-leader-append-only`). State Machine Safety is stated
+  (`raft-servers-unique-entries`, proved in jank in `entries_safety.jank`;
+  runs shorter than i32max actions, since indices are `:i32`). Raft's Log
+  Matching holds too: two nodes' logs that hold an entry with the same index
+  and term hold the same entries up to it (`raft-servers-log-matching`, still
+  `logmatch_safety.lean`). And Leader Append-Only: a node that leads one term
+  at two points of a run still holds, at the later one, every entry it had at
+  the first (`raft-servers-leader-append-only`, in `entries_safety.jank`).
+  State Machine Safety is stated
   (`commits-agree?`) and searched; its proof is next.
   `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a

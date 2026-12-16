@@ -768,8 +768,8 @@ Next, log safety on the same cluster (clients are in it), in this order:
    and the node invariant says a candidate or leader voted for itself (`SelfVoted`).
    Every AppendEntries on the network is from a node a majority elected in its term
    (`ElectedIn`); two such majorities meet at a voter whose sent votes agree.
-2. **Entries of term t come from the leader of t: done** (`raft-servers-unique-entries`,
-   `entries_safety.lean`). Two entries with the same term and index, in any log or
+2. **Entries of term t come from the leader of t: done, in jank** (`raft-servers-unique-entries`,
+   `raft.proof.entries-safety/cluster-unique-entries`). Two entries with the same term and index, in any log or
    message, are the same entry. Every entry anywhere has a maker: the node elected in
    its term, whose disk, while in that term, leads and holds the entry (`Made`). Two
    nodes elected in one term are one node (`elected_unique`): a candidate's own vote
@@ -798,7 +798,8 @@ Next, log safety on the same cluster (clients are in it), in this order:
    or is the disk's own `append_msg` for its receiver. Runs shorter than i32max
    actions, as in step 2. The send-first mutant breaks it (`l/search!`,
    `raft-servers-search-matching-send-first`).
-4. **Leader Append-Only: done** (`raft-servers-leader-append-only`). A node that leads
+4. **Leader Append-Only: done, in jank** (`raft-servers-leader-append-only`,
+   `raft.proof.entries-safety/cluster-leader-append-only`). A node that leads
    one term after some actions and after more actions still holds every entry of its
    log from the first point. A leader merges nothing and keeps leading while its term
    stays (`leader_keeps_of`, lifted out of the step-2 proof), so it is past the term
