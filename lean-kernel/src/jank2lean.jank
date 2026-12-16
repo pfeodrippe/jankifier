@@ -245,11 +245,47 @@
       (contains? ks (first as)) (recur (drop 2 as) pos (assoc m (first as) (second as)))
       :else (recur (rest as) (conj pos (first as)) m))))
 
+(defn signature->statement
+  "A lemma signature, defschema's [[name type] …], and its conclusion as one
+  statement. A pair whose second element is a form is a named hypothesis:
+  [[x Node] [x-in (l/in? x nodes)]] then (P x) is
+  (forall [x Node] (implies (l/in? x nodes) (P x)))."
+  [sig concl]
+  (reduce (fn [acc [n t]]
+            (if (seq? t)
+              (list 'jank2lean/implies t acc)
+              (list 'jank2lean/forall [n t] acc)))
+          concl
+          (reverse sig)))
+
+(defn lemma-parts
+  "deflemma/defthm arguments after the name, as {:doc :stmt :opts :names}:
+  an optional docstring, then a statement or a signature and its
+  conclusion, then an optional options map. :names are the signature's
+  names, introduced before the proof's steps."
+  [what args]
+  (let [doc (when (string? (first args)) (first args))
+        args (if doc (rest args) args)
+        sig? (and (vector? (first args)) (every? vector? (first args)))
+        stmt (if sig? (signature->statement (first args) (second args)) (first args))
+        more (if sig? (drop 2 args) (rest args))]
+    (when-not (or (empty? more) (and (= 1 (count more)) (map? (first more))))
+      (throw (ex-info (str what ": options are one map after the statement, "
+                           "{:proof [steps …]} or {:by step :uses [lemma …]}, not "
+                           (pr-str (first more)) " …")
+                      {:args args})))
+    {:doc doc
+     :stmt stmt
+     :opts (or (first more) {})
+     :names (if sig? (mapv first (first args)) [])}))
+
 (defn lemma-def
-  "Code defining lemma var `name`: shared by deflemma and defthm."
-  [name doc stmt opts]
+  "Code defining lemma var `name`: shared by deflemma and defthm. `names`
+  are the signature's names, introduced first."
+  [name doc stmt opts names]
   (let [by (or (get opts :proof) (get opts :by) 'jank2lean/auto)
-        steps (if (vector? by) by [by])
+        steps (concat (when (seq names) [(cons 'jank2lean/intro names)])
+                      (if (vector? by) by [by]))
         uses (map (fn [u] (list 'jank2lean/use-lemma u u)) (get opts :uses []))
         proof (cons 'jank2lean/tactics (concat uses (map step-code steps)))]
     (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :lemma}
@@ -613,25 +649,28 @@
   (list 'list :have (list 'quote name) theorem proof))
 
 (defmacro deflemma
-  "Define a named lemma, proved once per check and referred to by name:
+  "Define a named lemma, proved once per check and referred to by name. Its
+  signature is defschema's, with named hypotheses, then its conclusion, then
+  an options map:
 
-    (deflemma found-const
-      \"Entries without index i leave the accumulator as it was.\"
-      (forall [xs [:vec Entry] i :i32 acc Entry] …)
-      :proof [(intro xs i acc h) …])
+    (deflemma votes-in-ids
+      \"Each vote a candidate or leader counts is one of the ids.\"
+      [[ids [:vec :i32]] [nodes [:vec Node]] [x Node] [v :i32]
+       [inv (cluster-inv? ids nodes)]
+       [x-in (l/in? x nodes)]]
+      (l/in? v ids)
+      {:proof [(l/obtain …) …]})
 
-  Other proofs use it like a function: (found-const xs i acc h). Options:
-  `:proof` (or `:by`), a step or a vector of steps (default `auto`), and
-  `:uses [lemma …]`. The older (deflemma name stmt proof-form) still works.
-  `(check! found-const)` checks one on its own."
+  The proof starts with every name of the signature in scope. A whole
+  statement works too, (deflemma name \"doc\" (forall [x Node] …) {:proof
+  […]}); the conclusion or statement is any statement (exists, iff, …).
+  Options: :proof (or :by), a step or a vector of steps (default auto), and
+  :uses [lemma …]. Other proofs use a lemma like a function:
+  (votes-in-ids ids nodes x v inv x-in). (check! votes-in-ids) checks one on
+  its own."
   [name & args]
-  (let [doc (when (string? (first args)) (first args))
-        args (if doc (rest args) args)]
-    (if (and (= 2 (count args)) (not (keyword? (second args))))
-      (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :lemma}))
-            (list 'jank2lean.runtime/register-lemma!
-                  (str *ns* "/" name) (list 'quote (first args)) (second args) (str *ns*)))
-      (lemma-def name doc (first args) (clojure.core/apply hash-map (rest args))))))
+  (let [{:keys [doc stmt opts names]} (lemma-parts "deflemma" args)]
+    (lemma-def name doc stmt opts names)))
 
 (def auto
   "The default proof: introduce the binders, then try rfl, decide, omega,
@@ -644,19 +683,20 @@
 
     (defthm add32-adds-one
       \"Adding one is jank's +.\"
-      (forall [x :u32] (= (add32 x) (+ x 1)))
-      :by auto)
+      [[x :u32]]
+      (= (add32 x) (+ x 1))
+      {:by auto})
 
     (check! add32-adds-one)   ; => result map, also recorded for (status)
 
-  Options: `:proof` (or `:by`) is a step or a vector of steps (default
-  `auto`); `:uses [lemma ...]` brings proved theorems/lemmas into scope as
-  hypotheses named like the lemma. A defthm is also a lemma: other proofs can
-  call it like a function."
+  The signature, the statement and the options are deflemma's. Options:
+  :proof (or :by) is a step or a vector of steps (default auto); :uses
+  [lemma ...] brings proved theorems/lemmas into scope as hypotheses named
+  like the lemma. A defthm is also a lemma: other proofs can call it like a
+  function."
   [name & args]
-  (let [doc (when (string? (first args)) (first args))
-        args (if doc (rest args) args)]
-    (lemma-def name doc (first args) (clojure.core/apply hash-map (rest args)))))
+  (let [{:keys [doc stmt opts names]} (lemma-parts "defthm" args)]
+    (lemma-def name doc stmt opts names)))
 
 (defn check!
   "Check a theorem defined with `defthm` (or a `deflemma`). Returns the

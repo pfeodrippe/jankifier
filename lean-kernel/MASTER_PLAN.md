@@ -971,6 +971,13 @@ during migration.
 - **A library of statement helpers** with their lemmas proved once: `l/prefix?`, `l/subset?`,
   `l/unique?`, `l/sorted?` and similar. These replace hand-written `exists` witnesses such as
   `(exists [suffix "List Entry"] (= log' (into log suffix)))`.
+- **Lemma signatures (done).** `deflemma`/`defthm` take `defschema`'s signature,
+  `[[x Node] [x-in (l/in? x nodes)]]` (a pair whose second element is a form is a named
+  hypothesis), then the conclusion, then one options map `{:proof […] :uses […]}`. The
+  signature's names are in scope when the proof starts, so the leading `l/intro` and the
+  forall/implies nesting go. A whole statement still works in place of a signature and a
+  conclusion. Binding forms inside statements (`l/forall`, `l/exists`, `l/obtain`) stay
+  flat, like `let`. Keyword options after the statement are refused with the map form.
 - **`:by l/auto` is the default.** It tries `rfl` → `decide` → `simp` with the slice's
   definitions → `omega` → `grind`, and reports which step closed the goal. You write
   tactics only where automation stops.
@@ -1014,13 +1021,14 @@ Simple case (today: `src/int32_run.jank`):
 
 ;; after
 (l/defthm add32-adds-one
-  (l/forall [x :u32] (= (add32 x) (+ x 1)))
-  :by l/auto)
+  [[x :u32]]
+  (= (add32 x) (+ x 1))
+  {:by l/auto})
 (l/check! #'add32-adds-one)
 ;=> #thm[add32-adds-one :ok 0.12s]
 
 ;; a false claim: search answers first, in jank terms
-(l/defthm add32-grows (l/forall [x :u32] (> (add32 x) x)))
+(l/defthm add32-grows [[x :u32]] (> (add32 x) x))
 (l/check! #'add32-grows)
 ;=> #thm[add32-grows :failed 0.3s]
 ;   counterexample: x = 4294967295  →  (add32 x) = 0
@@ -1034,16 +1042,16 @@ about 60 lines, and `proofs.jank` around line 362):
 ;; after
 (l/defthm leader-append-only
   "A leader that stays leader in the same term only extends its log."
-  (l/forall [s RaftState, e RaftEvent]
-    (let [s' (raft.core/step s e)]
-      (l/implies (= (:role s) :leader)
-                 (= (:role s') :leader)
-                 (= (:current-term s') (:current-term s))
-        (l/prefix? (:log s) (:log s')))))
-  :uses [append-entries-steps-down]
-  :by   [(l/cases-on (:type e))
-         (l/unfold raft.core/step)
-         l/auto])
+  [[s RaftState] [e RaftEvent]]
+  (let [s' (raft.core/step s e)]
+    (l/implies (= (:role s) :leader)
+               (= (:role s') :leader)
+               (= (:current-term s') (:current-term s))
+      (l/prefix? (:log s) (:log s'))))
+  {:uses [append-entries-steps-down]
+   :by   [(l/cases-on (:type e))
+          (l/unfold raft.core/step)
+          l/auto]})
 
 (l/search #'leader-append-only)   ; Lean searches the model
 ;=> no counterexample in executions of depth ≤ 8

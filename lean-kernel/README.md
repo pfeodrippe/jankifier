@@ -50,7 +50,7 @@ Redefining `f` in the same REPL changes the model used by the next `prove!`.
 (defn add32 [x] (+ x 1))
 (jl/defschema add32 [[x :u32]] :u32)
 
-(jl/defthm add32-grows (jl/forall [x :u32] (> (add32 x) x)))
+(jl/defthm add32-grows [[x :u32]] (> (add32 x) x))
 
 (jl/check! add32-grows)        ; => {:status :error, ...}: false at x = 2147483647
 (jl/goals add32-grows)         ; where the proof is stuck, in jank names
@@ -58,6 +58,39 @@ Redefining `f` in the same REPL changes the model used by the next `prove!`.
 (jl/model add32)               ; the Lean that add32 becomes
 ;; => {:lean "def add32 (x : Int) : Int :=\n  (jank_add x 1)", :status :ok, ...}
 ```
+
+### Lemmas and theorems
+
+`deflemma` and `defthm` take an optional docstring, a signature, the conclusion, and
+an options map. The signature is `defschema`'s, `[[name type] …]`; a pair whose second
+element is a form is a named hypothesis. Every name of the signature is in scope when
+the proof starts:
+
+```clojure
+(l/deflemma votes-in-ids
+  "Each vote a candidate or leader of a cluster counts is one of the ids."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [x Node] [v :i32]
+   [inv (cluster-inv? ids nodes)]
+   [x-in (l/in? x nodes)]
+   [campaigning (cs/campaigning? (:disk x))]
+   [v-in (l/in? v (:votes (:disk x)))]]
+  (l/in? v ids)
+  {:proof
+   [(l/obtain [[mem-is-disk _ _ _] _ _ [_ _ counted]] := (And/right inv x x-in))
+    …]})
+```
+
+It states `(l/forall [ids [:vec :i32] nodes [:vec Node] x Node v :i32] (l/implies …
+(l/in? v ids)))`, and that statement can be written instead of a signature and a
+conclusion; the proof then introduces the names itself. Any statement works there:
+`l/exists`, an iff, a `defprop`. Binding forms inside a statement (`l/forall`,
+`l/exists`, `l/obtain`, `let`) stay flat like `let` and `loop`; only signatures pair
+names with types.
+
+Options: `:proof` (or `:by`), a step or a vector of steps (default `l/auto`), and
+`:uses [lemma …]`. Options are one map; `:proof [...]` written after the statement is
+refused with the map form in the message. Other proofs call a lemma like a function,
+`(votes-in-ids ids nodes x v inv x-in campaigning v-in)`.
 
 ### Search before proving
 
