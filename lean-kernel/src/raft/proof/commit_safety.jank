@@ -1,0 +1,1012 @@
+(ns raft.proof.commit-safety
+  "Raft's State Machine Safety for raft.server, proved over the real code
+  (the cluster of raft.proof.servers): in a cluster of distinct, real ids,
+  through any deliveries, election timeouts, client commands and crashes
+  after any prefix of a handler's I/O, two nodes hold the same entries up
+  to the smaller of their commit indices (commits-agree?). Runs are shorter
+  than i32max actions. It builds on raft.proof.logmatch-safety."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.cluster :as cluster]
+            [raft.server :as server]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.world :as w :refer [Server WorldEvent]]
+            [raft.proof.crash :as c :refer [Node Step]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.servers :as s]
+            [raft.proof.servers-safety :as ss]
+            [raft.proof.entries-safety :as es]
+            [raft.proof.logmatch-safety :as lm]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.core :refer [Bool Int Int32 absurd ite-eq-right ite-eq-left ite-false ite-true rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; Logs that agree up to a position.
+;; ---------------------------------------------------------------------------
+
+(l/defprop agree-to?
+  "xs and ys both reach position k and hold the same entries up to it."
+  [[xs [:vec Entry]] [ys [:vec Entry]] [k :nat]]
+  (and (< k (l/len xs)) (< k (l/len ys))
+       (l/forall [i :nat] (l/implies (<= i k) (= (nth xs i) (nth ys i))))))
+
+;; ---------------------------------------------------------------------------
+;; What a real server's action does to the world: no I/O, or a persist of
+;; the state its handler leaves and then its sends.
+;; ---------------------------------------------------------------------------
+
+(l/defspec step-events
+  "The I/O events of the real server's action from state st: a persist of
+  the handled state, then the messages it sends; none for a client command
+  to a non-leader or a message of no known type."
+  [[st RaftState] [step Step]] [:vec WorldEvent]
+  (if (= (:kind step) :elect)
+    (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
+          (if (= (:role (es/handled-state st step)) :leader)
+            (cs/append-sends (w/model-server st) (es/handled-state st step))
+            (map (fn [m] (cs/send-event (w/model-server st) (es/handled-state st step) m))
+                 (cs/vote-msgs (w/model-server st) (es/handled-state st step)))))
+    (if (= (:kind step) :submit)
+      (if (= (:role st) :leader)
+        (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
+              (cs/append-sends (w/model-server st) (es/handled-state st step)))
+        [])
+      (if (= (:type (:msg step)) :request-vote)
+        [{:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
+         (cs/send-event (w/model-server st) (es/handled-state st step)
+                        (:reply (core/handle-request-vote st (:msg step))))]
+        (if (= (:type (:msg step)) :request-vote-response)
+          (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
+                (if (= (:role (es/handled-state st step)) :leader)
+                  (cs/append-sends (w/model-server st) (es/handled-state st step))
+                  []))
+          (if (= (:type (:msg step)) :append-entries)
+            [{:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
+             (cs/send-event (w/model-server st) (es/handled-state st step)
+                            (:reply (core/handle-append-entries st (:msg step))))]
+            (if (= (:type (:msg step)) :append-entries-response)
+              (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
+                    (if (and (= (:role (es/handled-state st step)) :leader)
+                             (< (core/next-index (es/handled-state st step) (:from (:msg step)))
+                                (core/next-index st (:from (:msg step)))))
+                      [(cs/send-event (w/model-server st) (es/handled-state st step)
+                                      (cluster/append-msg (es/handled-state st step)
+                                                          (:from (:msg step))))]
+                      []))
+              [])))))))
+
+(l/deflemma act-events
+  "A real server's action logs step-events."
+  [[w :world] [st RaftState] [step Step]]
+  (= (:events (l/result w (c/act st step false))) (step-events st step))
+  {:proof
+   [(l/unfold step-events es/handled-state)
+    (l/by-cases elect (= (:kind step) :elect))
+    [(l/simp [c/act w/model-server server/start-election! w/persist-model w/event elect
+              cs/broadcast-append-world cs/broadcast-vote-world cs/append-sends cs/send-event
+              cs/vote-msgs])
+      l/split
+      [(l/simp [cs/send-event])]
+      [(l/simp [cs/send-event])]]
+    [(l/by-cases submit (= (:kind step) :submit))
+     [(l/simp [c/act w/model-server server/submit! w/persist-model w/event elect submit
+               cs/broadcast-append-world cs/append-sends cs/send-event])
+      (l/by-cases leader (= (:role st) :leader))
+      [(l/simp [leader])]
+      [(l/simp [leader])]]
+     [(l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
+               w/reset-deadline-model elect submit cs/broadcast-append-world cs/append-sends
+               cs/send-event])
+      (l/by-cases rv (= (:type (:msg step)) :request-vote))
+      [(l/simp [rv])]
+      [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+       [(l/by-cases won (= (:role (core/handle-vote-response st (:msg step))) :leader))
+        [(l/simp [rv vr won])]
+        [(l/simp [rv vr won])]]
+       [(l/by-cases ae (= (:type (:msg step)) :append-entries))
+        [(l/simp [rv vr ae])]
+        [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+         [(l/by-cases resend (and (= (:role (core/handle-append-response st (:msg step))) :leader)
+                                  (< (core/next-index (core/handle-append-response st (:msg step))
+                                                      (:from (:msg step)))
+                                     (core/next-index st (:from (:msg step))))))
+          [(l/simp [rv vr ae ar resend])]
+          [(l/simp [rv vr ae ar resend])]]
+         [(l/simp [rv vr ae ar])]]]]]]]})
+
+(l/defprop out?
+  "m is a message the real server's action from st sends."
+  [[st RaftState] [step Step] [m Message]]
+  (l/exists [e :in (step-events st step)] (and (= (:kind e) :send) (l/in? m (:msgs e)))))
+
+(l/deflemma step-events-shape
+  "An action logs nothing, and then leaves the state as it is, or a persist
+  of the handled state followed by sends."
+  [[st RaftState] [step Step]]
+  (or (and (= (step-events st step) []) (= (es/handled-state st step) st))
+      (l/exists [rest [:vec WorldEvent]]
+        (and (= (step-events st step)
+                (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)} rest))
+             (l/forall [e :in rest] (= (:kind e) :send)))))
+  {:proof
+   [(l/unfold step-events)
+    (l/by-cases elect (= (:kind step) :elect))
+    [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-left elect)])) ?_]))
+     (l/intro e e-in)
+     (l/by-cases won (= (:role (es/handled-state st step)) :leader))
+     [(l/rw [(ite-eq-left won)] :at e-in)
+      (l/simp [cs/append-sends] :at e-in)
+      (l/obtain [p _ _ is-e] := e-in)
+      (l/subst is-e)
+      (l/simp [cs/send-event])]
+     [(l/rw [(ite-eq-right won)] :at e-in)
+      (l/simp [cs/vote-msgs] :at e-in)
+      (l/obtain [p _ is-e] := e-in)
+      (l/subst is-e)
+      (l/simp [cs/send-event])]]
+    [(l/by-cases submit (= (:kind step) :submit))
+     [(l/by-cases leader (= (:role st) :leader))
+      [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-right elect) (ite-eq-left submit) (ite-eq-left leader)])) ?_]))
+       (l/intro e e-in)
+       (l/simp [cs/append-sends] :at e-in)
+       (l/obtain [p _ _ is-e] := e-in)
+       (l/subst is-e)
+       (l/simp [cs/send-event])]
+      [(l/refine (Or/inl [(by (l/simp [elect submit leader]))
+                          (by (l/simp [es/handled-state elect submit leader]))]))]]
+     [(l/by-cases rv (= (:type (:msg step)) :request-vote))
+      [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-right elect) (ite-eq-right submit) (ite-eq-left rv)])) ?_]))
+       (l/intro e e-in)
+       (l/simp :at e-in)
+       (l/rw [e-in])
+       (l/simp [cs/send-event])]
+      [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+       [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-right elect) (ite-eq-right submit) (ite-eq-right rv) (ite-eq-left vr)])) ?_]))
+        (l/intro e e-in)
+        (l/by-cases won (= (:role (es/handled-state st step)) :leader))
+        [(l/rw [(ite-eq-left won)] :at e-in)
+         (l/simp [cs/append-sends] :at e-in)
+         (l/obtain [p _ _ is-e] := e-in)
+         (l/subst is-e)
+         (l/simp [cs/send-event])]
+        [(l/rw [(ite-eq-right won)] :at e-in) (l/simp :at e-in)]]
+       [(l/by-cases ae (= (:type (:msg step)) :append-entries))
+        [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-right elect) (ite-eq-right submit) (ite-eq-right rv) (ite-eq-right vr) (ite-eq-left ae)])) ?_]))
+         (l/intro e e-in)
+         (l/simp :at e-in)
+         (l/rw [e-in])
+         (l/simp [cs/send-event])]
+        [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+         [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-right elect) (ite-eq-right submit) (ite-eq-right rv) (ite-eq-right vr) (ite-eq-right ae) (ite-eq-left ar)])) ?_]))
+          (l/intro e e-in)
+          (l/by-cases resend (and (= (:role (es/handled-state st step)) :leader)
+                                  (< (core/next-index (es/handled-state st step) (:from (:msg step)))
+                                     (core/next-index st (:from (:msg step))))))
+          [(l/rw [(ite-eq-left resend)] :at e-in)
+           (l/simp :at e-in) (l/rw [e-in]) (l/simp [cs/send-event])]
+          [(l/rw [(ite-eq-right resend)] :at e-in) (l/simp :at e-in)]]
+         [(l/refine (Or/inl [(by (l/simp [elect submit rv vr ae ar]))
+                             (by (l/simp [es/handled-state elect submit rv vr ae ar]))]))]]]]]]]})
+
+(l/deflemma sent-from
+  "A message sent through events was sent before them, or by one of their
+  sends."
+  (l/forall [evs [:vec WorldEvent] ms [:vec Message] m Message]
+    (l/implies (l/in? m (reduce c/sent-step ms evs))
+      (or (l/in? m ms)
+          (l/exists [e :in evs] (and (= (:kind e) :send) (l/in? m (:msgs e)))))))
+  {:proof
+   [(l/intro evs)
+    (l/induction evs
+      (:nil (l/intro ms m m-in) (l/exact (Or/inl m-in)))
+      (:cons [e es ih]
+        (l/intro ms m m-in)
+        (l/simp :only [List/foldl] :at m-in)
+        (l/obtain (or before later) := (ih _ m m-in))
+        [(l/unfold c/sent-step :at before)
+         (l/by-cases send (= (:kind e) :send))
+         [(l/simp [send] :at before)
+          (l/obtain (or old new) := before)
+          [(l/exact (Or/inl old))]
+          [(l/exact (Or/inr [e (by l/simp) send new]))]]
+         [(l/simp [send] :at before)
+          (l/exact (Or/inl before))]]
+        [(l/obtain [x x-in rest] := later)
+         (l/exact (Or/inr [x (by (l/simp [x-in])) rest]))]))]})
+
+(l/deflemma disk-of-sends
+  "Sends leave the disk as it is."
+  (l/forall [evs [:vec WorldEvent] d RaftState]
+    (l/implies (l/forall [e :in evs] (= (:kind e) :send))
+      (= (reduce c/disk-step d evs) d)))
+  {:proof
+   [(l/intro evs)
+    (l/induction evs
+      (:nil (l/intro d _) l/rfl)
+      (:cons [e es ih]
+        (l/intro d sends)
+        (l/simp :only [List/foldl])
+        (l/have same (= (c/disk-step d e) d)
+          :by [(l/unfold c/disk-step) (l/simp [(sends e (by l/simp))])])
+        (l/rw [same])
+        (l/exact (ih d (fn [x x-in] (sends x (by (l/simp [x-in]))))))))]})
+
+(l/deflemma sends-out
+  "After the persist, sends only: the disk ends at the persisted state, and
+  every message sent is old or carried by one of them."
+  [[d RaftState] [s RaftState] [node :i32] [ms [:vec Message]] [evs [:vec WorldEvent]]
+   [rest [:vec WorldEvent]]
+   [sends (l/forall [e :in evs] (= (:kind e) :send))]
+   [within (l/forall [e :in evs] (l/in? e rest))]]
+  (and (= (reduce c/disk-step d (cons {:kind :persist :node node :msgs [] :state s} evs)) s)
+       (l/forall [m :in (reduce c/sent-step ms (cons {:kind :persist :node node :msgs [] :state s} evs))]
+         (or (l/in? m ms) (l/exists [e :in rest] (and (= (:kind e) :send) (l/in? m (:msgs e)))))))
+  {:proof
+   [(l/simp :only [List/foldl])
+    (l/have persisted (= (c/disk-step d {:kind :persist :node node :msgs [] :state s}) s)
+      :by [(l/unfold c/disk-step) l/simp])
+    (l/have kept (= (c/sent-step ms {:kind :persist :node node :msgs [] :state s}) ms)
+      :by [(l/unfold c/sent-step) l/simp])
+    (l/rw [persisted kept])
+    (l/refine [(disk-of-sends evs s sends) ?_])
+    (l/intro m m-in)
+    (l/obtain (or old [e e-in sent]) := (sent-from evs ms m m-in))
+    [(l/exact (Or/inl old))]
+    [(l/exact (Or/inr [e (within e e-in) sent]))]]})
+
+(l/deflemma node-step-out
+  "A real node step leaves the node as it was, or with the handled state in
+  memory and on disk, having sent only what the action sends."
+  [[w :world] [n Node] [step Step]
+   [inv (cs/node-inv? n)]]
+  (or (and (= (:disk (l/result w (c/node-step n step false))) (:disk n))
+           (= (:mem (l/result w (c/node-step n step false))) (:mem n))
+           (= (:sent (l/result w (c/node-step n step false))) (:sent n)))
+      (and (= (:disk (l/result w (c/node-step n step false))) (es/handled-state (:disk n) step))
+           (= (:mem (l/result w (c/node-step n step false))) (es/handled-state (:disk n) step))
+           (l/forall [m :in (:sent (l/result w (c/node-step n step false)))]
+             (or (l/in? m (:sent n)) (out? (:disk n) step m)))))
+  {:proof
+   [(l/obtain [mem-is-disk _ _ _] := inv)
+    (l/unfold c/node-step)
+    (l/rw [mem-is-disk])
+    l/split
+    (l/rename h world result)
+    (l/have events := (act-events w (:disk n) step))
+    (l/have state := (es/act-state w (:disk n) step))
+    (l/simp :only [result] :at [events state])
+    (l/rw [events state])
+    (l/obtain (or [none same] [rest [shape sends]]) := (step-events-shape (:disk n) step))
+    ;; nothing logged: the node stays
+    [(l/rw [none same])
+     (l/left)
+     (l/simp [mem-is-disk])]
+    (l/rw [shape])
+    (l/have out-of (l/forall [m Message]
+                     (l/implies (l/exists [e :in rest] (and (= (:kind e) :send) (l/in? m (:msgs e))))
+                                (out? (:disk n) step m)))
+      :by [(l/intro m [e e-in sent])
+           (l/rw [out? shape])
+           (l/exact [e (by (l/simp [e-in])) sent])])
+    (l/by-cases crash (= (:crash step) true))
+    [(l/simp :only [crash ite-true])
+     (l/by-cases none-cut (= (:cut step) 0))
+     ;; a crash before the persist: the node stays
+     [(l/rw [none-cut])
+      (l/left)
+      (l/simp [mem-is-disk])]
+     ;; the persist and some of the sends
+     [(l/obtain [k is-succ] := (Nat/exists-eq-succ-of-ne-zero none-cut))
+      (l/rw [is-succ List/take-succ-cons])
+      (l/obtain [disk-at sent-of] :=
+        (sends-out (:disk n) _ _ (:sent n) (List/take k rest) rest
+                   (fn [e e-in] (sends e (List/mem-of-mem-take e-in)))
+                   (fn [e e-in] (List/mem-of-mem-take e-in))))
+      (l/right)
+      (l/refine [disk-at disk-at (fn [m m-in] ?_)])
+      (l/obtain (or old new) := (sent-of m m-in))
+      [(l/exact (Or/inl old))]
+      [(l/exact (Or/inr (out-of m new)))]]]
+    [(l/simp :only [crash Bool/false-eq-true ite-false])
+     (l/obtain [disk-at sent-of] :=
+       (sends-out (:disk n) _ _ (:sent n) rest rest sends (fn [e e-in] e-in)))
+     (l/right)
+     (l/refine [disk-at (by l/simp) (fn [m m-in] ?_)])
+     (l/obtain (or old new) := (sent-of m m-in))
+     [(l/exact (Or/inl old))]
+     [(l/exact (Or/inr (out-of m new)))]]]})
+
+;; ---------------------------------------------------------------------------
+;; Facts about agree-to?.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma agree-refl
+  "A log agrees with itself up to any position it reaches."
+  [[xs [:vec Entry]] [k :nat]
+   [inside (< k (l/len xs))]]
+  (agree-to? xs xs k)
+  {:proof [(l/exact [inside inside (fn [_ _] rfl)])]})
+
+(l/deflemma agree-symm
+  "agree-to? is symmetric."
+  [[xs [:vec Entry]] [ys [:vec Entry]] [k :nat]
+   [agree (agree-to? xs ys k)]]
+  (agree-to? ys xs k)
+  {:proof
+   [(l/obtain [in-xs in-ys same] := agree)
+    (l/exact [in-ys in-xs (fn [i le] (Eq/symm (same i le)))])]})
+
+(l/deflemma agree-trans
+  "agree-to? is transitive."
+  [[xs [:vec Entry]] [ys [:vec Entry]] [zs [:vec Entry]] [k :nat]
+   [xy (agree-to? xs ys k)]
+   [yz (agree-to? ys zs k)]]
+  (agree-to? xs zs k)
+  {:proof
+   [(l/obtain [in-xs _ same1] := xy)
+    (l/obtain [_ in-zs same2] := yz)
+    (l/exact [in-xs in-zs (fn [i le] (Eq/trans (same1 i le) (same2 i le)))])]})
+
+(l/deflemma agree-down
+  "Logs that agree up to k agree up to any position below it."
+  [[xs [:vec Entry]] [ys [:vec Entry]] [k :nat] [j :nat]
+   [agree (agree-to? xs ys k)]
+   [le (<= j k)]]
+  (agree-to? xs ys j)
+  {:proof
+   [(l/obtain [in-xs in-ys same] := agree)
+    (l/exact [(by l/omega) (by l/omega) (fn [i le2] (same i (by l/omega)))])]})
+
+;; ---------------------------------------------------------------------------
+;; Merging an AppendEntries into a log, against the log ys it was cut from.
+;; ---------------------------------------------------------------------------
+
+(l/defprop aligned?
+  "Where xs and ys have one term at a position, they agree up to it."
+  [[xs [:vec Entry]] [ys [:vec Entry]]]
+  (l/forall [j :nat]
+    (l/implies (< j (l/len xs)) (< j (l/len ys)) (= (:term (nth xs j)) (:term (nth ys j)))
+      (agree-to? xs ys j))))
+
+(l/defprop cut-from?
+  "m's entries are ys's from position p + 1 on."
+  [[m Message] [ys [:vec Entry]] [p :nat]]
+  (l/forall [q :nat]
+    (l/implies (< q (l/len (:entries m)))
+      (and (< (+ p 1 q) (l/len ys)) (= (nth (:entries m) q) (nth ys (+ p 1 q)))))))
+
+(l/defprop merging?
+  "acc, xs merged with m's entries below q: contiguous from 0, agreeing
+  with ys up to position p + q, still xs when it reaches past p + q + 1, and
+  still xs when xs agreed with ys up to m's last entry."
+  [[xs [:vec Entry]] [ys [:vec Entry]] [m Message] [p :nat] [q :nat] [acc [:vec Entry]]]
+  (and (lm/contig-from? 0 acc)
+       (agree-to? acc ys (+ p q))
+       (l/implies (< (+ p q 1) (l/len acc)) (= acc xs))
+       (l/implies (agree-to? xs ys (+ p (l/len (:entries m)))) (= acc xs))))
+
+(l/deflemma merge-agree-rest
+  "Merging m's entries from q on keeps merging?."
+  [[xs [:vec Entry]] [ys [:vec Entry]] [m Message] [p :nat]
+   [entries-contig (lm/contig-from? (+ p 1) (:entries m))]
+   [cut (cut-from? m ys p)]
+   [aligned (aligned? xs ys)]
+   [rest [:vec Entry]] [q :nat] [acc [:vec Entry]]
+   [is-rest (= rest (drop q (:entries m)))]
+   [ready (merging? xs ys m p q acc)]
+   [q-le (<= q (l/len (:entries m)))]]
+  (merging? xs ys m p (l/len (:entries m)) (reduce core/merge-entry acc rest))
+  {:proof
+   [(l/induction rest :generalizing [q acc]
+      (:nil
+        (l/have q-end (= q (l/len (:entries m)))
+          :by [(l/have none := (Eq/symm is-rest))
+               (l/rw [List/drop-eq-nil-iff] :at none)
+               l/omega])
+        (l/rw [(<- q-end)])
+        (l/exact ready))
+      (:cons [e more ih]
+        (l/obtain [acc-contig acc-agree acc-long acc-same] := ready)
+        (l/obtain [q-small e-is-entry more-is-rest] := (lm/rest-of-drop _ q e more is-rest))
+        (l/obtain [e-in-ys e-from-ys] := (cut q q-small))
+        (l/rw [e-is-entry] :at e-from-ys)
+        (l/have e-index (= (l/int (:index e)) (+ p 1 q))
+          :by [(l/have index-q := (entries-contig q q-small))
+               (l/rw [e-is-entry] :at index-q)
+               l/omega])
+        (l/obtain [long-enough _ acc-agrees] := acc-agree)
+        (l/simp :only [List/foldl])
+        (l/obtain (or [inside same-term kept] [cut-at not-same]) :=
+          (lm/merge-entry-contig acc e (+ p 1 q) acc-contig e-index (by l/omega)))
+        ;; acc holds an entry of e's term there: it is xs, which agrees with ys there
+        [(l/rw [kept])
+         (l/refine (ih (+ q 1) acc more-is-rest ?_ (by l/omega)))
+         (l/have acc-is-xs := (acc-long (by l/omega)))
+         (l/have shift (= (+ p 1 q) (+ p (+ q 1))) :by [l/omega])
+         (l/have agree-there (agree-to? xs ys (+ p 1 q))
+           := (aligned (+ p 1 q) (by (l/rw [(<- acc-is-xs)]) (l/exact inside)) e-in-ys
+                       (by (l/rw [(<- acc-is-xs) same-term e-from-ys]))))
+         (l/refine [acc-contig (by (l/rw [(<- shift) acc-is-xs]) (l/exact agree-there))
+                    (fn [_] acc-is-xs) acc-same])]
+        ;; acc is cut before e's position and e put after
+        [(l/rw [cut-at])
+         (l/refine (ih (+ q 1) _ more-is-rest ?_ (by l/omega)))
+         (l/have fits (<= (+ p 1 q) (l/len acc)) :by [l/omega])
+         (l/have shift (= (+ p 1 q) (+ p (+ q 1))) :by [l/omega])
+         (l/refine [(lm/contig-take-append acc (+ p 1 q) e acc-contig fits e-index) ?_ ?_ ?_])
+         ;; it agrees with ys up to e's position
+         [(l/rw [(<- shift)])
+          (l/refine [(by (l/simp) l/omega) e-in-ys ?_])
+          (l/intro i le)
+          (l/by-cases below (< i (+ p 1 q)))
+          [(l/rw [(lm/nth-cut-below acc (+ p 1 q) e i fits below)])
+           (l/exact (acc-agrees i (by l/omega)))]
+          [(l/have at-e (= i (+ p 1 q)) :by [l/omega])
+           (l/rw [at-e (lm/nth-cut-at acc (+ p 1 q) e fits)])
+           (l/exact e-from-ys)]]
+         ;; it ends right at e
+         [(l/intro long) (l/simp :at long) l/omega]
+         ;; xs agreed with ys up to the last entry: then acc was xs, with e's term there
+         [(l/intro agree-all)
+          (l/have acc-is-xs := (acc-same agree-all))
+          (l/obtain [xs-long _ xs-same] := agree-all)
+          (l/have q-le (<= (+ p 1 q) (+ p (l/len (:entries m)))) :by [l/omega])
+          (l/have there := (xs-same (+ p 1 q) q-le))
+          (l/rw [(<- acc-is-xs)] :at [there xs-long])
+          (l/have same-term (= (:term (nth acc (+ p 1 q))) (:term e))
+            :by [(l/rw [there e-from-ys])])
+          (l/exact (absurd same-term (not-same (by l/omega))))]]))]})
+
+(l/deflemma merge-agree
+  "Merging the entries of an AppendEntries cut from ys after position p
+  into a contiguous log xs that agrees with ys up to p and is aligned with
+  it: merging? holds of the merged log."
+  [[xs [:vec Entry]] [ys [:vec Entry]] [m Message] [p :nat]
+   [xs-contig (lm/contig-from? 0 xs)]
+   [entries-contig (lm/contig-from? (+ p 1) (:entries m))]
+   [cut (cut-from? m ys p)]
+   [aligned (aligned? xs ys)]
+   [prev (agree-to? xs ys p)]]
+  (merging? xs ys m p (l/len (:entries m)) (core/merge-log xs (:entries m)))
+  {:proof
+   [(l/unfold core/merge-log)
+    (l/exact (merge-agree-rest xs ys m p entries-contig cut aligned (:entries m) 0 xs (by l/simp)
+                               [xs-contig (by (l/rw [Nat/add-zero]) (l/exact prev))
+                                (fn [_] rfl) (fn [_] rfl)]
+                               (by l/omega)))]})
+
+(l/deflemma merge-keeps
+  "A merged log keeps xs wherever xs agreed with ys."
+  [[xs [:vec Entry]] [ys [:vec Entry]] [m Message] [p :nat] [merged [:vec Entry]]
+   [spec (merging? xs ys m p (l/len (:entries m)) merged)]
+   [j :nat]
+   [agree (agree-to? xs ys j)]]
+  (agree-to? merged xs j)
+  {:proof
+   [(l/obtain [_ to-last _ same] := spec)
+    (l/by-cases below (<= j (+ p (l/len (:entries m)))))
+    [(l/exact (agree-trans _ _ _ j (agree-down _ _ _ j to-last below) (agree-symm _ _ j agree)))]
+    [(l/have is-xs := (same (agree-down _ _ _ _ agree (by l/omega))))
+     (l/rw [is-xs])
+     (l/exact (agree-refl xs j (And/left agree)))]]})
+
+;; ---------------------------------------------------------------------------
+;; Acknowledged, committed and blocked positions of a leader log.
+;; ---------------------------------------------------------------------------
+
+(l/defprop ack-of?
+  "r answers an AppendEntries of term t from w with success, up to position
+  k or past it."
+  [[r Message] [t :nat] [w :i32] [k :nat]]
+  (and (= (:type r) :append-entries-response) (= (:success r) true)
+       (= (:term r) t) (= (:from r) w) (<= k (l/int (:match-index r)))))
+
+(l/defprop acked?
+  "w acknowledged position k of term t's leader log: it is the node elected
+  in t, which made it, or it answered an AppendEntries of term t up to it."
+  [[net [:vec Message]] [ids [:vec :i32]] [w :i32] [t :nat] [k :nat]]
+  (or (ss/elected-in? net ids w t)
+      (l/exists [r :in net] (ack-of? r t w k))))
+
+(l/defprop majority-of?
+  "q is a majority of ids: distinct ids, at least a quorum of them."
+  [[ids [:vec :i32]] [q [:vec :i32]]]
+  (and (l/nodup? q) (l/forall [v :in q] (l/in? v ids)) (<= (core/quorum ids) (l/len q))))
+
+(l/defprop committed?
+  "A majority acknowledged position k of term t's leader log."
+  [[nodes [:vec Node]] [ids [:vec :i32]] [t :nat] [k :nat]]
+  (l/exists [q [:vec :i32]]
+    (and (majority-of? ids q) (l/forall [w :in q] (acked? (s/network nodes) ids w t k)))))
+
+(l/defprop past?
+  "Every node with id w is in a term past t."
+  [[nodes [:vec Node]] [w :i32] [t :nat]]
+  (l/forall [y :in nodes] (l/implies (= (:id (:disk y)) w) (< t (:current-term (:disk y))))))
+
+(l/defprop blocked?
+  "A majority is past term t without acknowledging position k of its
+  leader log: it never will, so that position is never committed."
+  [[nodes [:vec Node]] [ids [:vec :i32]] [t :nat] [k :nat]]
+  (l/exists [q [:vec :i32]]
+    (and (majority-of? ids q)
+         (l/forall [w :in q] (and (past? nodes w t) (not (acked? (s/network nodes) ids w t k)))))))
+
+;; ---------------------------------------------------------------------------
+;; The ghost G: G t is the log of term t's leader, as it is while it leads t
+;; and as it was when it left t; G 0 is the initial log.
+;; ---------------------------------------------------------------------------
+
+(l/defprop own?
+  "Position k of G t holds an entry of term t, one t's leader made."
+  [[G [:fn :nat [:vec Entry]]] [t :nat] [k :nat]]
+  (and (< k (l/len (G t))) (= (:term (nth (G t) k)) t)))
+
+(l/defprop holds?
+  "xs holds G t's entry at position k, there."
+  [[xs [:vec Entry]] [G [:fn :nat [:vec Entry]]] [t :nat] [k :nat]]
+  (and (< k (l/len xs)) (= (nth xs k) (nth (G t) k))))
+
+(l/defprop settled?
+  "xs holds position k of term t's leader log, or it is blocked."
+  [[nodes [:vec Node]] [ids [:vec :i32]] [G [:fn :nat [:vec Entry]]] [xs [:vec Entry]]
+   [t :nat] [k :nat]]
+  (or (holds? xs G t k) (blocked? nodes ids t k)))
+
+(l/defprop commit-ok?
+  "xs up to position c (a real one) is a leader log's of term u, at most
+  t, committed at c or past it; or it is the initial log's first entry."
+  [[nodes [:vec Node]] [ids [:vec :i32]] [G [:fn :nat [:vec Entry]]] [t :nat]
+   [xs [:vec Entry]] [c :i32]]
+  (and (<= 0 (l/int c))
+       (l/exists [u :nat k :nat]
+         (and (<= u t) (<= (l/int c) k)
+              (agree-to? xs (G u) (l/nat (l/int c)))
+              (or (= u 0) (and (own? G u k) (committed? nodes ids u k)))))))
+
+(l/defprop ghost-ok?
+  "G 0 is the initial log; each G u is contiguous from 0, has terms at
+  most u, and its entries of term u come last."
+  [[G [:fn :nat [:vec Entry]]]]
+  (and (= (G 0) (core/initial-log))
+       (l/forall [u :nat]
+         (and (lm/contig-from? 0 (G u))
+              (l/forall [k :nat] (l/implies (< k (l/len (G u))) (<= (:term (nth (G u) k)) u)))
+              (l/forall [i :nat j :nat]
+                (l/implies (<= i j) (< j (l/len (G u))) (= (:term (nth (G u) i)) u)
+                  (= (:term (nth (G u) j)) u)))))))
+
+(l/defprop ghost-led?
+  "A non-empty G t, t > 0, is the log of a node elected in t: every node
+  with its id is in t or later, and leads while in t."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (l/forall [t :nat]
+    (l/implies (< 0 t) (< 0 (l/len (G t)))
+      (l/exists [c :in ids]
+        (and (ss/elected-in? (s/network nodes) ids c t)
+             (l/forall [y :in nodes]
+               (l/implies (= (:id (:disk y)) c)
+                 (and (<= t (:current-term (:disk y)))
+                      (l/implies (= (:current-term (:disk y)) t)
+                        (= (:role (:disk y)) :leader))))))))))
+
+(l/defprop leaders-ghost?
+  "A leader's log is G of its term."
+  [[nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (l/forall [y :in nodes]
+    (l/implies (= (:role (:disk y)) :leader)
+      (= (:log (:disk y)) (G (:current-term (:disk y)))))))
+
+(l/defprop chain?
+  "xs starts with the initial entry, and up to each position it is G of
+  the term there."
+  [[G [:fn :nat [:vec Entry]]] [xs [:vec Entry]]]
+  (and (agree-to? xs (G 0) 0)
+       (l/forall [k :nat]
+         (l/implies (< k (l/len xs)) (agree-to? xs (G (:term (nth xs k))) k)))))
+
+(l/defprop chains?
+  "Every node's log and every G u is a chain?; a node's log has terms at
+  most its own term."
+  [[nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (and (l/forall [y :in nodes]
+         (and (chain? G (:log (:disk y)))
+              (l/forall [k :nat]
+                (l/implies (< k (l/len (:log (:disk y))))
+                  (<= (:term (nth (:log (:disk y)) k)) (:current-term (:disk y)))))))
+       (l/forall [u :nat] (l/implies (< 0 (l/len (G u))) (chain? G (G u))))))
+
+(l/defprop sent-ok?
+  "Every AppendEntries of term t is cut from G t: its entries are G t's at
+  their positions, its prev term is G t's at its prev index (when not 0),
+  and G t is committed up to its leader commit."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (l/forall [m :in (s/network nodes)]
+    (l/implies (= (:type m) :append-entries)
+      (and (< 0 (l/len (G (:term m))))
+           (l/forall [e :in (:entries m)]
+             (and (<= 0 (l/int (:index e))) (< (l/int (:index e)) (l/len (G (:term m))))
+                  (= (nth (G (:term m)) (l/nat (l/int (:index e)))) e)))
+           (l/implies (<= 1 (:prev-log-term m))
+             (and (<= 0 (l/int (:prev-log-index m)))
+                  (< (l/int (:prev-log-index m)) (l/len (G (:term m))))
+                  (= (:term (nth (G (:term m)) (l/nat (l/int (:prev-log-index m)))))
+                     (:prev-log-term m))))
+           (commit-ok? nodes ids G (:term m) (G (:term m)) (:leader-commit m))))))
+
+(l/defprop acks-ok?
+  "A successful answer of term t answers up to a position of G t."
+  [[nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (l/forall [r :in (s/network nodes)]
+    (l/implies (= (:type r) :append-entries-response) (= (:success r) true)
+      (and (<= 0 (l/int (:match-index r)))
+           (< (l/int (:match-index r)) (l/len (G (:term r))))))))
+
+(l/defprop kept?
+  "A node holds every position it acknowledged, unless that is blocked."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (l/forall [y :in nodes t :nat k :nat]
+    (l/implies (<= 1 t) (own? G t k) (acked? (s/network nodes) ids (:id (:disk y)) t k)
+      (settled? nodes ids G (:log (:disk y)) t k))))
+
+(l/defprop complete?
+  "Leader Completeness, on the ghost: a later term's leader log holds each
+  position of an earlier term's, unless that is blocked."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (l/forall [t :nat u :nat k :nat]
+    (l/implies (<= 1 t) (< t u) (< 0 (l/len (G u))) (own? G t k)
+      (settled? nodes ids G (G u) t k))))
+
+(l/defprop granted-ok?
+  "A vote granted in term u passes what the voter acknowledged to the
+  candidate, while it campaigns in u, unless that is blocked."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (l/forall [g :in (s/network nodes)]
+    (l/implies (= (:type g) :request-vote-response) (= (:granted g) true)
+      (l/forall [t :nat k :nat]
+        (l/implies (<= 1 t) (< t (:term g)) (own? G t k)
+                   (acked? (s/network nodes) ids (:from g) t k)
+          (or (blocked? nodes ids t k)
+              (l/forall [y :in nodes]
+                (l/implies (= (:id (:disk y)) (:to g)) (= (:role (:disk y)) :candidate)
+                           (= (:current-term (:disk y)) (:term g))
+                  (holds? (:log (:disk y)) G t k)))))))))
+
+(l/defprop asked-ok?
+  "A RequestVote of term u carries its candidate's last index and term,
+  while it campaigns in u."
+  [[nodes [:vec Node]]]
+  (l/forall [r :in (s/network nodes)]
+    (l/implies (= (:type r) :request-vote)
+      (l/forall [y :in nodes]
+        (l/implies (= (:id (:disk y)) (:from r)) (= (:role (:disk y)) :candidate)
+                   (= (:current-term (:disk y)) (:term r))
+          (and (= (core/last-index (:log (:disk y))) (:last-log-index r))
+               (= (core/last-term (:log (:disk y))) (:last-log-term r))))))))
+
+(l/defprop matched?
+  "Peer p at value v in leader d's match map: one of the ids, and v is 0 or
+  below, p is d itself, or p answered with success in d's term up to v."
+  [[ids [:vec :i32]] [net [:vec Message]] [d RaftState] [p :i32] [v :i32]]
+  (and (l/in? p ids)
+       (or (<= (l/int v) 0) (= p (:id d))
+           (l/exists [r :in net]
+             (and (= (:type r) :append-entries-response) (= (:success r) true)
+                  (= (:term r) (:current-term d)) (= (:from r) p)
+                  (= (:match-index r) v))))))
+
+(l/defprop matches-ok?
+  "A leader's match map has distinct peers, each matched?."
+  [[ids [:vec :i32]] [nodes [:vec Node]]]
+  (l/forall [y :in nodes]
+    (l/implies (= (:role (:disk y)) :leader)
+      (and (l/nodup? (map (fn [p] (nth p 0)) (:match (:disk y))))
+           (l/forall [p :in (:match (:disk y))]
+             (matched? ids (s/network nodes) (:disk y) (nth p 0) (nth p 1)))))))
+
+(l/defprop commits-ok?
+  "Every node's log is committed up to its commit index."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (l/forall [y :in nodes]
+    (commit-ok? nodes ids G (:current-term (:disk y)) (:log (:disk y)) (:commit-index (:disk y)))))
+
+(l/defprop terms-ok?
+  "A message's term is at most its sender's."
+  [[nodes [:vec Node]]]
+  (l/forall [m :in (s/network nodes) y :in nodes]
+    (l/implies (= (:id (:disk y)) (:from m)) (<= (:term m) (:current-term (:disk y))))))
+
+(l/defprop commit-inv?
+  "The State Machine Safety invariant, for the ghost G."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (and (ghost-ok? G) (ghost-led? ids nodes G) (leaders-ghost? nodes G) (chains? nodes G)
+       (sent-ok? ids nodes G) (acks-ok? nodes G) (kept? ids nodes G) (complete? ids nodes G)
+       (granted-ok? ids nodes G) (asked-ok? nodes) (matches-ok? ids nodes)
+       (commits-ok? ids nodes G) (terms-ok? nodes)))
+
+;; ---------------------------------------------------------------------------
+;; State Machine Safety from the invariant.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma committed-not-blocked
+  "A committed position is not blocked: the two majorities share a node,
+  which both acknowledged it and did not."
+  [[nodes [:vec Node]] [ids [:vec :i32]] [t :nat] [k :nat]
+   [distinct (l/nodup? ids)]
+   [committed (committed? nodes ids t k)]
+   [blocked (blocked? nodes ids t k)]]
+  false
+  {:proof
+   [(l/obtain [q1 [q1-distinct q1-in q1-quorum] acked-all] := committed)
+    (l/obtain [q2 [q2-distinct q2-in q2-quorum] none-acked] := blocked)
+    (l/obtain [w w-in1 w-in2] :=
+      (ss/quorums-meet ids q1 q2 distinct q1-distinct q2-distinct q1-in q2-in q1-quorum q2-quorum))
+    (l/exact (And/right (none-acked w w-in2) (acked-all w w-in1)))]})
+
+(l/deflemma ghosts-agree
+  "A later term's leader log agrees with an earlier one's up to a
+  committed position of the earlier term."
+  [[nodes [:vec Node]] [ids [:vec :i32]] [G [:fn :nat [:vec Entry]]] [t :nat] [u :nat] [k :nat]
+   [distinct (l/nodup? ids)]
+   [chains (chains? nodes G)]
+   [complete (complete? ids nodes G)]
+   [one (<= 1 t)]
+   [earlier (< t u)]
+   [led (< 0 (l/len (G u)))]
+   [own (own? G t k)]
+   [committed (committed? nodes ids t k)]]
+  (agree-to? (G u) (G t) k)
+  {:proof
+   [(l/obtain (or [in-u same] blocked) := (complete t u k one earlier led own))
+    [(l/obtain [_ u-chain] := (And/right chains u led))
+     (l/have chain-at := (u-chain k in-u))
+     (l/rw [same (And/right own)] :at chain-at)
+     (l/exact chain-at)]
+    [l/exfalso (l/exact (committed-not-blocked _ _ _ _ distinct committed blocked))]]})
+
+(l/deflemma first-only
+  "Agreeing with G 0, the initial log, up to c means c is 0."
+  [[G [:fn :nat [:vec Entry]]] [xs [:vec Entry]] [c :nat]
+   [ghost (ghost-ok? G)]
+   [agree (agree-to? xs (G 0) c)]]
+  (= c 0)
+  {:proof
+   [(l/obtain [_ in-g _] := agree)
+    (l/rw [(And/left ghost)] :at in-g)
+    (l/simp [core/initial-log] :at in-g)
+    (l/exact in-g)]})
+
+(l/deflemma commits-meet
+  "Two logs committed up to cx and cy, cx at most cy, agree up to cx."
+  [[nodes [:vec Node]] [ids [:vec :i32]] [G [:fn :nat [:vec Entry]]]
+   [tx :nat] [xs [:vec Entry]] [cx :i32] [ty :nat] [ys [:vec Entry]] [cy :i32]
+   [distinct (l/nodup? ids)]
+   [ghost (ghost-ok? G)]
+   [chains (chains? nodes G)]
+   [complete (complete? ids nodes G)]
+   [xs-chain (chain? G xs)]
+   [ys-chain (chain? G ys)]
+   [x-ok (commit-ok? nodes ids G tx xs cx)]
+   [y-ok (commit-ok? nodes ids G ty ys cy)]
+   [le (<= (l/int cx) (l/int cy))]]
+  (agree-to? xs ys (l/nat (l/int cx)))
+  {:proof
+   [(l/obtain [cx-real [ux kx _ kx-ge x-agree x-why]] := x-ok)
+    (l/obtain [cy-real [uy ky _ ky-ge y-agree y-why]] := y-ok)
+    (l/have y-agree-x (agree-to? ys (G uy) (l/nat (l/int cx)))
+      := (agree-down _ _ _ _ y-agree (by l/omega)))
+    ;; at position 0, both logs hold the initial entry
+    (l/have at-zero
+      (l/implies (= (l/nat (l/int cx)) 0) (agree-to? xs ys (l/nat (l/int cx))))
+      := (fn [zero]
+           (by (l/rw [zero])
+               (l/exact (agree-trans _ _ _ 0 (And/left xs-chain)
+                                     (agree-symm _ _ 0 (And/left ys-chain)))))))
+    (l/obtain (or x-first [x-own x-committed]) := x-why)
+    [(l/rw [x-first] :at x-agree)
+     (l/exact (at-zero (first-only G xs _ ghost x-agree)))]
+    (l/obtain (or y-first [y-own y-committed]) := y-why)
+    [(l/rw [y-first] :at y-agree)
+     (l/have cy-zero := (first-only G ys _ ghost y-agree))
+     (l/exact (at-zero (by l/omega)))]
+    (l/by-cases x-zero (= ux 0))
+    [(l/rw [x-zero] :at x-agree)
+     (l/exact (at-zero (first-only G xs _ ghost x-agree)))]
+    (l/by-cases y-zero (= uy 0))
+    [(l/rw [y-zero] :at y-agree)
+     (l/have cy-zero := (first-only G ys _ ghost y-agree))
+     (l/exact (at-zero (by l/omega)))]
+    (l/have x-one (<= 1 ux) :by [l/omega])
+    (l/have y-one (<= 1 uy) :by [l/omega])
+    (l/obtain (or before same after) := (Nat/lt-trichotomy ux uy))
+    ;; ux's leader log is in uy's, up to kx
+    [(l/have ghosts := (ghosts-agree nodes ids G ux uy kx distinct chains complete x-one before
+                                     (by (l/have k-in := (And/left y-own)) l/omega)
+                                     x-own x-committed))
+     (l/exact (agree-trans _ _ _ _ x-agree
+                (agree-trans _ _ _ _ (agree-symm _ _ _ (agree-down _ _ _ _ ghosts (by l/omega)))
+                             (agree-symm _ _ _ y-agree-x))))]
+    [(l/rw [same] :at x-agree)
+     (l/exact (agree-trans _ _ _ _ x-agree (agree-symm _ _ _ y-agree-x)))]
+    ;; uy's leader log is in ux's, up to ky
+    [(l/have ghosts := (ghosts-agree nodes ids G uy ux ky distinct chains complete y-one after
+                                     (by (l/have k-in := (And/left x-own)) l/omega)
+                                     y-own y-committed))
+     (l/exact (agree-trans _ _ _ _ x-agree
+                (agree-trans _ _ _ _ (agree-down _ _ _ _ ghosts (by l/omega))
+                             (agree-symm _ _ _ y-agree-x))))]]})
+
+(l/deflemma prefix-of-agree
+  "A contiguous log that agrees with ys up to position c has its entries
+  up to index c in ys."
+  [[xs [:vec Entry]] [ys [:vec Entry]] [c :i32]
+   [contig (lm/contig-from? 0 xs)]
+   [real (<= 0 (l/int c))]
+   [agree (agree-to? xs ys (l/nat (l/int c)))]]
+  (= (s/prefix-in? xs ys c) true)
+  {:proof
+   [(l/unfold s/prefix-in?)
+    (l/apply l/reduce-true)
+    (l/intro x x-in)
+    l/dsimp
+    (l/rw [(ite-eq-left rfl)])
+    (l/by-cases above (< c (:index x)))
+    [(l/simp [above])]
+    [(l/obtain [ix ix-in x-at ix-index] := (lm/contig-index xs contig x x-in))
+     (l/have ix-le (<= ix (l/nat (l/int c))) :by [(l/rw [Int32/lt-iff-toInt-lt] :at above) l/omega])
+     (l/obtain [_ ys-long same] := agree)
+     (l/have ix-in-ys (< ix (l/len ys)) :by [l/omega])
+     (l/have there (= (nth ys ix) x) :by [(l/rw [(<- (same ix ix-le)) x-at])])
+     (l/simp [above])
+     (l/unfold s/has-entry?)
+     (l/exact (l/reduce-found _ (fn [_] (by l/simp)) _ false
+                              (Or/inr [_ (lm/nth-mem ys ix ix-in-ys)
+                                       (by (l/rw [there]) (l/simp [s/same-entry?]))])))]]})
+
+(l/deflemma commits-agree-of
+  "Under the cluster, match and commit invariants, commits-agree? holds."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [distinct (l/nodup? ids)]
+   [inv (ss/cluster-inv? ids nodes)]
+   [matching (lm/match-inv? nodes)]
+   [commits (commit-inv? ids nodes G)]]
+  (= (s/commits-agree? nodes) true)
+  {:proof
+   [(l/obtain [contigs _ _] := matching)
+    (l/obtain [ghost _ _ chains _ _ _ complete _ _ _ commit-oks _] := commits)
+    (l/unfold s/commits-agree?)
+    (l/apply l/reduce-true)
+    (l/intro x x-in)
+    l/dsimp
+    (l/rw [(ite-eq-left rfl)])
+    (l/apply l/reduce-true)
+    (l/intro y y-in)
+    (l/obtain [[x-mem-is-disk _] _] := (And/right inv x x-in))
+    (l/obtain [[y-mem-is-disk _] _] := (And/right inv y y-in))
+    (l/rw [(ite-eq-left rfl) x-mem-is-disk y-mem-is-disk])
+    (l/have x-ok := (commit-oks x x-in))
+    (l/have y-ok := (commit-oks y y-in))
+    (l/have x-chain := (And/left (And/left chains x x-in)))
+    (l/have y-chain := (And/left (And/left chains y y-in)))
+    (l/by-cases le (<= (:commit-index (:disk x)) (:commit-index (:disk y))))
+    [(l/have is-min (= (min (:commit-index (:disk x)) (:commit-index (:disk y))) (:commit-index (:disk x)))
+       :by [(l/rw [Int32/min-def]) (l/simp [le])])
+     (l/rw [is-min])
+     (l/exact (prefix-of-agree _ _ _ (contigs x x-in) (And/left x-ok)
+                (commits-meet nodes ids G _ _ _ _ _ _ distinct ghost chains complete
+                              x-chain y-chain x-ok y-ok (Iff/mp Int32/le-iff-toInt-le le))))]
+    [(l/have ge (<= (:commit-index (:disk y)) (:commit-index (:disk x)))
+       :by [(l/rw [Int32/le-iff-toInt-le] :at [le :goal]) l/omega])
+     (l/have is-min (= (min (:commit-index (:disk x)) (:commit-index (:disk y))) (:commit-index (:disk y)))
+       :by [(l/rw [Int32/min-def]) (l/simp [le])])
+     (l/rw [is-min])
+     (l/exact (prefix-of-agree _ _ _ (contigs x x-in) (And/left y-ok)
+                (agree-down _ _ _ _
+                  (agree-symm _ _ _
+                    (commits-meet nodes ids G _ _ _ _ _ _ distinct ghost chains complete
+                                  y-chain x-chain y-ok x-ok (Iff/mp Int32/le-iff-toInt-le ge)))
+                  (by l/omega))))]]})
+
+;; ---------------------------------------------------------------------------
+;; The booted cluster.
+;; ---------------------------------------------------------------------------
+
+(defn boot-ghost
+  "The ghost at boot: G 0 is the initial log, and no term has a leader."
+  [t]
+  (if (= t 0) (core/initial-log) []))
+(l/defschema boot-ghost [[t :nat]] [:vec Entry])
+
+(l/deflemma boot-node
+  "A booted node is new-state of its id."
+  [[ids [:vec :i32]] [n Node]
+   [n-in (l/in? n (s/boot ids))]]
+  (and (= (:log (:disk n)) (core/initial-log)) (= (:role (:disk n)) :follower)
+       (= (:current-term (:disk n)) 0) (= (:commit-index (:disk n)) 0))
+  {:proof
+   [(l/unfold s/boot :at n-in)
+    (l/simp :only [List/mem-map] :at n-in)
+    (l/obtain [id _ booted] := n-in)
+    (l/subst booted)
+    (l/simp [core/new-state])]})
+
+(l/deflemma boot-chain
+  "The initial log is a chain? of the boot ghost."
+  (chain? boot-ghost (core/initial-log))
+  {:proof
+   [(l/refine [(agree-refl _ 0 (by (l/simp [boot-ghost core/initial-log]))) ?_])
+    (l/intro k small)
+    (l/simp [core/initial-log] :at small)
+    (l/rw [small])
+    (l/simp [boot-ghost core/initial-log core/entry agree-to?])]})
+
+(l/deflemma boot-commit
+  "The booted cluster has the commit invariant, for the boot ghost."
+  [[ids [:vec :i32]]]
+  (commit-inv? ids (s/boot ids) boot-ghost)
+  {:proof
+   [(l/have none (l/forall [m Message] (not (l/in? m (s/network (s/boot ids)))))
+      := (fn [m] (es/boot-no-msgs ids m)))
+    (l/have no-own (l/forall [t :nat k :nat] (l/implies (<= 1 t) (not (own? boot-ghost t k))))
+      := (fn [t k one own]
+           (by (l/obtain [in-g _] := own)
+               (l/have not-zero (not= t 0) :by [l/omega])
+               (l/simp [boot-ghost not-zero] :at in-g))))
+    (l/refine [?_ ?_ ?_ ?_
+               (fn [m m-in] (absurd m-in (none m)))
+               (fn [m m-in] (absurd m-in (none m)))
+               (fn [y y-in t k one own] (absurd own (no-own t k one)))
+               (fn [t u k one _ _ own] (absurd own (no-own t k one)))
+               (fn [m m-in] (absurd m-in (none m)))
+               (fn [m m-in] (absurd m-in (none m)))
+               (fn [y y-in leader] (by (l/rw [(And/left (And/right (boot-node ids y y-in)))] :at leader)
+                                       (l/simp :at leader)))
+               ?_
+               (fn [m m-in] (absurd m-in (none m)))])
+    ;; the ghost's shape
+    [(l/refine [(by (l/simp [boot-ghost])) (fn [u] ?_)])
+     (l/by-cases zero (= u 0))
+     [(l/rw [zero])
+      (l/refine [?_ ?_ ?_])
+      [(l/intro j small) (l/simp [boot-ghost core/initial-log] :at small) (l/rw [small])
+       (l/simp [boot-ghost core/initial-log core/entry])]
+      [(l/intro k small) (l/simp [boot-ghost core/initial-log] :at small) (l/rw [small])
+       (l/simp [boot-ghost core/initial-log core/entry])]
+      [(l/intro i j le small _) (l/simp [boot-ghost core/initial-log] :at small)
+       (l/rw [small]) (l/simp [boot-ghost core/initial-log core/entry])]]
+     [(l/simp [boot-ghost zero lm/contig-from?])]]
+    ;; no term has a leader
+    [(l/intro t pos long)
+     (l/have not-zero (not= t 0) :by [l/omega])
+     (l/simp [boot-ghost not-zero] :at long)]
+    ;; nor any node
+    [(l/intro y y-in leader)
+     (l/rw [(And/left (And/right (boot-node ids y y-in)))] :at leader)
+     (l/simp :at leader)]
+    ;; every log is the initial one
+    [(l/refine [(fn [y y-in] ?_) (fn [u long] ?_)])
+     [(l/obtain [log-is _ term-is _] := (boot-node ids y y-in))
+      (l/rw [log-is term-is])
+      (l/refine [boot-chain ?_])
+      (l/intro k small)
+      (l/simp [core/initial-log] :at small)
+      (l/rw [small])
+      (l/simp [core/initial-log core/entry])]
+     [(l/by-cases zero (= u 0))
+      [(l/rw [zero]) (l/simp :only [boot-ghost ite-true]) (l/exact boot-chain)]
+      [(l/simp [boot-ghost zero] :at long)]]]
+    ;; every commit index is 0, the initial entry
+    [(l/intro y y-in)
+     (l/obtain [log-is _ _ commit-is] := (boot-node ids y y-in))
+     (l/rw [log-is commit-is])
+     (l/refine [(by l/decide) 0 0 (by l/omega) (by l/decide) ?_ (Or/inl rfl)])
+     (l/exact (And/left boot-chain))]]})
