@@ -1775,32 +1775,37 @@
 (defn wrap-state-bindings [body binds]
   (reduce (fn [acc b] (str b acc ")")) body (reverse binds)))
 
-(defn forall-state->lean [bs body env state]
-  (if (empty? bs)
+(defn quant-state->lean
+  "`q` (∀ or ∃) over binder triples, in a statement about a stateful model.
+  A binder over a collection (x :in xs) needs xs to run no stateful code:
+  a quantifier cannot bind the state it would run in."
+  [q sep ts body env state]
+  (if (empty? ts)
     (theorem-state->lean body env state)
-    (let [b (first bs)
-          ty (second bs)
-          ty-s (binder-type ty env)
+    (let [[b kind ty] (first ts)
+          over? (= kind :in)
+          _ (when (and over? (seq (second (state-replace ty env state))))
+              (unsupported! "stateful call in a quantifier's collection"))
+          ty-s (if over?
+                 (list-element-type (infer-type ty env))
+                 (binder-type ty env))
           env2 (assoc env
                       :bound (conj (:bound env) b)
-                      :local-types (assoc (:local-types env) (name b) ty-s))
-          rng (width-range-prop b ty)]
-      (str "(∀ " (lean-ident (name b)) " : " ty-s ", "
-           (if rng (str rng " → ") "")
-           (forall-state->lean (rest (rest bs)) body env2 state) ")"))))
+                      :local-types (if ty-s
+                                     (assoc (:local-types env) (name b) ty-s)
+                                     (:local-types env)))
+          rng (if over? nil (width-range-prop b ty))]
+      (str "(" q " " (lean-ident (name b))
+           (if over? (str " ∈ " (expr->lean ty env)) (str " : " ty-s))
+           ", "
+           (if rng (str rng " " sep " ") "")
+           (quant-state->lean q sep (rest ts) body env2 state) ")"))))
+
+(defn forall-state->lean [bs body env state]
+  (quant-state->lean "∀" "→" (binder-triples bs) body env state))
 
 (defn exists-state->lean [bs body env state]
-  (if (empty? bs)
-    (theorem-state->lean body env state)
-    (let [b (first bs)
-          ty (second bs)
-          ty-s (binder-type ty env)
-          env2 (assoc env
-                      :bound (conj (:bound env) b)
-                      :local-types (assoc (:local-types env) (name b) ty-s))]
-      (str "(∃ " (lean-ident (name b)) " : " ty-s ", "
-           (if-let [rng (width-range-prop b ty)] (str rng " ∧ ") "")
-           (exists-state->lean (rest (rest bs)) body env2 state) ")"))))
+  (quant-state->lean "∃" "∧" (binder-triples bs) body env state))
 
 (defn theorem-state->lean [e env state]
   (if (seq? e)
@@ -7052,6 +7057,8 @@
           (and (symbol? op) (contains-sym? op (:bound env))) (app (lean-ident opn))
           (lemma-of-sym op env) (app (lemma-lean-name (:name (lemma-of-sym op env))))
           (lean-fact-of op env) (app (lean-fact-of op env))
+          ;; ((f a) b): the applied term, applied again.
+          (seq? op) (app (term->lean op env))
           (or (keyword? op) (not (symbol? op)) (jank-var? op env)
               (contains? #{"if" "let" "let*" "do" "and" "or" "not" "=" "not=" "<" "<="
                            ">" ">=" "+" "-" "*" "inc" "dec" "count"} opn))
@@ -8089,7 +8096,79 @@
        "    intro h\n"
        "    simp only [List.foldl]\n"
        "    rw [h x (by simp)]\n"
-       "    exact ih (fun y hy => h y (by simp [hy]))\n"))
+       "    exact ih (fun y hy => h y (by simp [hy]))\n\n"
+       "/-- The model's mapv of a function that threads the world, R its result\n"
+       "and A the world after it (hg, by rfl): each element of the result is R of\n"
+       "an element of xs, run from some world. -/\n"
+       "theorem jank_mapv_image {σ α β : Type} (R : σ → α → β) (A : σ → α → σ)\n"
+       "    {g : List β × σ → α → List β × σ} {xs : List α} {w : σ} {y : β}\n"
+       "    (hy : y ∈ (List.foldl g ([], w) xs).1)\n"
+       "    (hg : ∀ acc x, g acc x = (acc.1 ++ [R acc.2 x], A acc.2 x)) :\n"
+       "    ∃ x ∈ xs, ∃ s, y = R s x := by\n"
+       "  have key : ∀ (xs : List α) (acc : List β × σ), y ∈ (List.foldl g acc xs).1 →\n"
+       "      y ∈ acc.1 ∨ ∃ x ∈ xs, ∃ s, y = R s x := by\n"
+       "    intro xs\n"
+       "    induction xs with\n"
+       "    | nil => intro acc h; exact Or.inl h\n"
+       "    | cons x xs ih =>\n"
+       "      intro acc h\n"
+       "      simp only [List.foldl] at h\n"
+       "      rcases ih (g acc x) h with h1 | ⟨x', hx', s, hs⟩\n"
+       "      · rw [hg] at h1\n"
+       "        rcases List.mem_append.mp h1 with h2 | h2\n"
+       "        · exact Or.inl h2\n"
+       "        · simp at h2; exact Or.inr ⟨x, by simp, acc.2, h2⟩\n"
+       "      · exact Or.inr ⟨x', by simp [hx'], s, hs⟩\n"
+       "  rcases key xs ([], w) hy with h | h\n"
+       "  · simp at h\n"
+       "  · exact h\n\n"
+       "/-- The model's mapv of a function that threads the world: each element\n"
+       "x of xs has R of it, from some world, in the result. -/\n"
+       "theorem jank_mapv_preimage {σ α β : Type} (R : σ → α → β) (A : σ → α → σ)\n"
+       "    {g : List β × σ → α → List β × σ} {xs : List α} {x : α} (w : σ) (hx : x ∈ xs)\n"
+       "    (hg : ∀ acc x, g acc x = (acc.1 ++ [R acc.2 x], A acc.2 x)) :\n"
+       "    ∃ s, R s x ∈ (List.foldl g ([], w) xs).1 := by\n"
+       "  have grows : ∀ (xs : List α) (acc : List β × σ) (z : β), z ∈ acc.1 →\n"
+       "      z ∈ (List.foldl g acc xs).1 := by\n"
+       "    intro xs\n"
+       "    induction xs with\n"
+       "    | nil => intro acc z h; exact h\n"
+       "    | cons y ys ih =>\n"
+       "      intro acc z h\n"
+       "      simp only [List.foldl]\n"
+       "      apply ih\n"
+       "      rw [hg]\n"
+       "      exact List.mem_append_left _ h\n"
+       "  have key : ∀ (xs : List α) (acc : List β × σ), x ∈ xs →\n"
+       "      ∃ s, R s x ∈ (List.foldl g acc xs).1 := by\n"
+       "    intro xs\n"
+       "    induction xs with\n"
+       "    | nil => intro acc h; simp at h\n"
+       "    | cons y ys ih =>\n"
+       "      intro acc h\n"
+       "      simp only [List.foldl]\n"
+       "      rcases List.mem_cons.mp h with rfl | h\n"
+       "      · exact ⟨acc.2, grows ys (g acc x) _ (by rw [hg]; simp)⟩\n"
+       "      · exact ih (g acc y) h\n"
+       "  exact key xs ([], w) hx\n\n"
+       "/-- The model's mapv of a function that threads the world keeps, in\n"
+       "order, what f sees of each element of xs when f of R x is f' of x. -/\n"
+       "theorem jank_mapv_map {σ α β γ : Type} (R : σ → α → β) (A : σ → α → σ)\n"
+       "    (f : β → γ) (f' : α → γ) {g : List β × σ → α → List β × σ}\n"
+       "    (hg : ∀ acc x, g acc x = (acc.1 ++ [R acc.2 x], A acc.2 x)) (xs : List α) (w : σ)\n"
+       "    (hf : ∀ s x, x ∈ xs → f (R s x) = f' x) :\n"
+       "    (List.foldl g ([], w) xs).1.map f = xs.map f' := by\n"
+       "  have key : ∀ (ys : List α), (∀ s x, x ∈ ys → f (R s x) = f' x) →\n"
+       "      ∀ (acc : List β × σ), (List.foldl g acc ys).1.map f = acc.1.map f ++ ys.map f' := by\n"
+       "    intro ys\n"
+       "    induction ys with\n"
+       "    | nil => intro _ acc; simp\n"
+       "    | cons y ys ih =>\n"
+       "      intro h acc\n"
+       "      simp only [List.foldl]\n"
+       "      rw [ih (fun s x hx => h s x (List.mem_cons_of_mem _ hx)), hg]\n"
+       "      simp [h acc.2 y (List.mem_cons_self ..)]\n"
+       "  simpa using key xs hf ([], w)\n"))
 
 (def shared-prelude-block
   "The request prefix the host elaborates once per session (see JankHost
