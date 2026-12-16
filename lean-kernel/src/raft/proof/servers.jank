@@ -194,6 +194,19 @@
           true nodes))
 (l/defschema commits-agree? [[nodes [:vec raft.proof.crash/Node]]] :bool)
 
+;; Raft's Leader Completeness, over a state: a leader holds every entry up to
+;; the commit index of each node whose term is at most the leader's.
+(defn leaders-complete? [nodes]
+  (reduce (fn [ok y]
+            (and ok (or (not (leader? y))
+                        (reduce (fn [ok2 x]
+                                  (and ok2 (or (> (:current-term (:mem x)) (:current-term (:mem y)))
+                                               (prefix-in? (:log (:mem x)) (:log (:mem y))
+                                                           (:commit-index (:mem x))))))
+                                true nodes))))
+          true nodes))
+(l/defschema leaders-complete? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+
 ;; Node ids are distinct and real (-1 is "voted for nobody").
 (defn ids-ok? [ids]
   (and (= (count (core/distinct-votes ids)) (count ids))
@@ -302,6 +315,19 @@
                                 (list 'raft.proof.servers/run-cluster 'ids 'actions old?))
                           true)))))
 
+;; Raft's Leader Completeness: a leader holds what any node of its term or an
+;; earlier one committed. Runs are shorter than i32max actions.
+(defmacro leader-completeness [old?]
+  (list 'jank2lean/forall '[ids [:vec :i32] actions [:vec raft.proof.servers/Action]]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (raft.proof.servers/ids-ok? ids) true)
+              (list 'jank2lean/implies
+                    '(jank2lean/eq (< (count actions) 2147483647) true)
+                    (list 'jank2lean/eq
+                          (list 'raft.proof.servers/leaders-complete?
+                                (list 'raft.proof.servers/run-cluster 'ids 'actions old?))
+                          true)))))
+
 ;; Search. Picks index the network: node 1's sends, then node 2's, then 3's.
 (defn elect [id crash cut]
   {:kind :elect :pick 0 :node id :crash crash :cut cut :command 0})
@@ -385,6 +411,14 @@
 
 (println "raft-servers-search-commits-fixed:"
   (:status (l/search! (state-machine-safety false) {'ids [[1 2 3]] 'actions commit-runs})))
+
+;; The same runs break Leader Completeness with the send-first mutant: each
+;; of the two leaders of term 1 lacks the other's committed command.
+(let [r (l/search! (leader-completeness true) {'ids [[1 2 3]] 'actions commit-runs})]
+  (println "raft-servers-search-completeness-send-first:" (:status r) (:index r)))
+
+(println "raft-servers-search-completeness-fixed:"
+  (:status (l/search! (leader-completeness false) {'ids [[1 2 3]] 'actions commit-runs})))
 
 ;; Leader Append-Only does not hang on the persist order: a leader merges
 ;; nothing (an AppendEntries makes it a follower), and after every action

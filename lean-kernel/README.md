@@ -841,7 +841,13 @@ jank proof forms above.
   `commit_safety.jank`). The invariant keeps a ghost, each term's leader log,
   as a witness the code never sees. Through it the proof shows Leader
   Completeness: the majority that committed an entry and the voters of any
-  later leader share a node, which passed the entry on with its vote.
+  later leader share a node, which passed the entry on with its vote. Leader
+  Completeness is a theorem of its own too: a leader holds every node's log
+  up to its commit index, for each node of its term or an earlier one
+  (`raft-servers-leader-completeness`). With Election Safety, Leader
+  Append-Only and Log Matching, these are Raft's five safety properties, all
+  proved for the real server code. The send-first mutant breaks the last
+  two, and `l/search!` finds the runs.
   `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term

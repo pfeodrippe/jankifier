@@ -161,7 +161,7 @@ Legend:
 | Raft cluster delivery transition | Supported | live `deliver-one` over the typed `Message` queue; RequestVote grant/update kernel proof and mutation check; `src/raft/proof/proofs.jank` |
 | Raft concrete cluster run | Supported | live 3-node election trace through 20 `deliver-one` steps; exactly one leader proved; kernel checked; `src/raft/proof/proofs.jank` |
 | nREPL development workflow | Supported | nREPL `load-file` of core/cluster/model and nREPL `eval` of a proof; embedded jank module path set before jank init; verified `NREPL-PROOF {:status :ok}` |
-| Raft state-machine safety proofs | Roadmap | node-local term/vote/prefix invariants proved; cluster state is still a heterogeneous map, so cluster trace semantics are not modeled yet |
+| Raft cluster safety proofs | Supported | Raft's five safety properties for the real `raft.server`, in jank (`src/raft/proof/servers.jank` and the `*_safety.jank` files); see the next table |
 | Arbitrary real projects | Roadmap; depends on covered jank/C++/effect surface |
 
 ## Raft safety and liveness properties
@@ -169,15 +169,27 @@ Legend:
 Target properties from the Raft paper/TLA+ specification, tracked separately
 from the implementation slices above.
 
+Scope of the cluster theorems: nodes run the translated `raft.server`
+handlers (`handle!`, `start-election!`, `submit!`). Only their I/O is
+modeled (`raft.proof.world`): `send!` and `persist!` are one ordered event
+log, and the real transport and fsync are the trusted boundary. The network
+holds every message ever sent and delivers any of them to its addressee, in
+any order, any number of times or never. A node may crash after any prefix
+of a handler's I/O and restart from its disk. Ids are distinct and not -1
+(`ids-ok?`). The log properties are for runs shorter than i32max actions,
+since indexes are `:i32`. Every result lists its modeling assumptions
+(`:assumptions`), and its axioms are only `propext`, `Classical.choice` and
+`Quot.sound`.
+
 | Property | Status | Evidence / gap |
 |---|---|---|
-| Election safety | Partial | duplicate-vote bug fixed; general quorum intersection and term monotonicity proved; `become-leader` majority preservation proved; two live defects found and fixed (the `voted-for` "not voted" sentinel is now `-1`, so node 0 no longer collides with it, and `vote-grant-condition?` requires `from = candidate-id` with candidate different from both 0 and the `-1` sentinel, so a grant always logs the candidate actually voted for and never the sentinel); `grant-unicity` strengthened accordingly; log-faithful invariant stated and preserved through set-node, record-vote, enqueue/enqueue-all, request-vote handling, start-election, and deliver-request-vote; log-unicity preserved by `record-vote`; global at-most-one-leader-per-term still pending. |
-| Leader append-only | Supported | general live `step` theorem: a leader that stays leader in the same term only extends its log; jl-native proof and mutation pair; `src/raft/proof/proofs.jank` |
-| Log matching | Partial | `merge-entry` replacement witness and mutation check; no global prefix-agreement theorem yet |
+| Election safety | Supported | `raft-servers-election-safety` and `raft-servers-election-safety-history` (`src/raft/proof/servers_safety.jank`): two leaders of one term are one node, at one point of a run and across time. The send-first mutant breaks it and `l/search!` finds the run. Earlier node-level work (quorum intersection, vote dedup, the `-1` sentinel and `from = candidate-id` fixes) is in `proofs.jank`, `votes.jank` and `election.jank`. |
+| Leader append-only | Supported | cluster theorem `raft-servers-leader-append-only` (`src/raft/proof/entries_safety.jank`): a node that leads one term at two points of a run holds, at the later one, every entry it had at the first. Also the node-level live `step` theorem and mutation pair in `proofs.jank`. |
+| Log matching | Supported | `raft-servers-log-matching` (`src/raft/proof/logmatch_safety.jank`): two nodes' logs that hold an entry with the same index and term hold the same entries up to it. An entry is fixed by its term and index (`raft-servers-unique-entries`). The send-first mutant breaks it. |
 | Committed-prefix preservation | Supported | `run` restores the initial committed prefix; kernel proof of the general `entry-at` prefix/append lemma and mutation check |
 | Vote stability | Supported | `run` enforces the same-term vote invariant at the dispatcher boundary; kernel proof and mutation check; per-transition derivation still pending |
-| Leader completeness | Roadmap | no trace theorem yet |
-| State-machine safety | Partial | runtime exhaustive linearizability checker; no kernel theorem yet |
+| Leader completeness | Supported | `raft-servers-leader-completeness` (`src/raft/proof/commit_safety.jank`): a leader holds every node's log up to its commit index, for each node of its term or an earlier one. On the proof's ghost of leader logs, a committed position of one term is in every later term's leader log (`complete?`). The send-first mutant breaks it. |
+| State-machine safety | Supported | `raft-servers-state-machine-safety` (`src/raft/proof/commit_safety.jank`): every two nodes hold the same entries up to the smaller of their commit indexes. The send-first mutant breaks it (two leaders of term 1 commit different commands at index 1). The runtime linearizability checker (`src/raft_linearizable_run.jank`) still tests histories of the running library. |
 | Liveness (eventual election/commit) | Roadmap | needs an explicit fairness/scheduler model |
 
 ## Roadmap to “everything”

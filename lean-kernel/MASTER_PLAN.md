@@ -760,7 +760,7 @@ actions and one of that term after any more actions are one node. Each node only
 moves forward: its disk extends, and every vote it sends later is no older than
 its disk's term and, in that term, for its disk's candidate.
 
-Then log safety on the same cluster (clients are in it), in this order. All five are
+Then log safety on the same cluster (clients are in it), in this order. All six are
 done, every proof jank lemmas over the real code:
 
 1. **One sender of AppendEntries per term: done** (`raft-servers-one-sender-per-term`).
@@ -846,6 +846,15 @@ done, every proof jank lemmas over the real code:
      what the voter held (`up-to-date-holds`).
 
    Runs shorter than i32max actions, as in step 2.
+6. **Leader Completeness: done, in jank** (`raft-servers-leader-completeness`,
+   `raft.proof.commit-safety/cluster-leader-completeness`): a leader holds every
+   node's log up to its commit index, for each node of its term or an earlier one
+   (`leaders-complete?`). It follows from the step-5 invariant: a commit index is a
+   committed prefix of G u for some u at most the node's term, and `complete?` puts a
+   committed position of G u in G of every later term, the leader's log
+   (`leader-holds-commits`). The send-first mutant breaks it (each leader of term 1
+   lacks the other's committed command); `l/search!` finds that run. These are
+   Raft's five safety properties, all proved for the real `raft.server`.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 
@@ -1172,7 +1181,7 @@ design)** as a terminal status for rows that are correct to reject. Proposed tri
 | Concurrency; network; time and randomness | Supported as traces and oracles | D3.5–7 |
 | Arbitrary tactic scripts; SMT | Supported (`l/raw-tactic` with the audit; `grind`) | D4 |
 | Election safety | Supported | C |
-| Log matching → Leader completeness → State-machine safety | Supported and proved for the real `raft.server` cluster (`raft-servers-log-matching`, `raft-servers-state-machine-safety`); same `Inv` method, adding log invariants (Log Matching, prefix-commit, leader completeness) | after C |
+| Log matching → Leader completeness → State-machine safety | Supported and proved for the real `raft.server` cluster (`raft-servers-log-matching`, `raft-servers-leader-completeness`, `raft-servers-state-machine-safety`); same `Inv` method, adding log invariants (Log Matching, prefix-commit, leader completeness) | after C |
 | Membership changes (joint consensus) | Implement joint consensus, then extend `Inv` to configurations | after SMS |
 | Liveness | Bounded liveness first ("with no drops and one timeout, a leader exists within N deliveries"), then fairness over scheduler oracles | D3.7 |
 | Production hardening | Nightly soak of the real library and Elle checks on its histories (runtime tests of the library, not a substitute for §6.5) | ongoing |

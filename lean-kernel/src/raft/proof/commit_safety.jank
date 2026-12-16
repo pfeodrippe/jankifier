@@ -12,7 +12,9 @@
   position of an earlier term's, unless a majority past that term never
   acknowledged it (blocked?), which a committed position never is. Every
   cluster step keeps it (cluster-step-commit), for the ghost after the
-  moved node's new state."
+  moved node's new state. Leader Completeness over the nodes follows too
+  (leaders-complete?): a leader holds each node's log up to its commit
+  index, for every node of its term or an earlier one."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
             [raft.cluster :as cluster]
@@ -1143,6 +1145,89 @@
                     (commits-meet nodes ids G _ _ _ _ _ _ distinct ghost chains complete
                                   y-chain x-chain y-ok x-ok (Iff/mp Int32/le-iff-toInt-le ge)))
                   (by l/omega))))]]})
+
+;; ---------------------------------------------------------------------------
+;; Leader Completeness from the invariant.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma leader-holds-commits
+  "A log committed up to cx, for a term at most ty, agrees with G ty up to
+  cx, when G ty is a log: what a term's leader log committed, or an earlier
+  one's, is in every later leader log."
+  [[nodes [:vec Node]] [ids [:vec :i32]] [G [:fn :nat [:vec Entry]]]
+   [tx :nat] [xs [:vec Entry]] [cx :i32] [ty :nat]
+   [distinct (l/nodup? ids)]
+   [ghost (ghost-ok? G)]
+   [chains (chains? nodes G)]
+   [complete (complete? ids nodes G)]
+   [xs-chain (chain? G xs)]
+   [ys-chain (chain? G (G ty))]
+   [x-ok (commit-ok? nodes ids G tx xs cx)]
+   [le (<= tx ty)]]
+  (agree-to? xs (G ty) (l/nat (l/int cx)))
+  {:proof
+   [(l/obtain [cx-real [ux kx ux-le kx-ge x-agree x-why]] := x-ok)
+    ;; at position 0, both logs hold the initial entry
+    (l/have at-zero
+      (l/implies (= (l/nat (l/int cx)) 0) (agree-to? xs (G ty) (l/nat (l/int cx))))
+      := (fn [zero]
+           (by (l/rw [zero])
+               (l/exact (agree-trans _ _ _ 0 (And/left xs-chain)
+                                     (agree-symm _ _ 0 (And/left ys-chain)))))))
+    (l/obtain (or x-first [x-own x-committed]) := x-why)
+    [(l/rw [x-first] :at x-agree)
+     (l/exact (at-zero (first-only G xs _ ghost x-agree)))]
+    (l/by-cases x-zero (= ux 0))
+    [(l/rw [x-zero] :at x-agree)
+     (l/exact (at-zero (first-only G xs _ ghost x-agree)))]
+    (l/have x-one (<= 1 ux) :by [l/omega])
+    (l/by-cases same (= ux ty))
+    [(l/rw [same] :at x-agree)
+     (l/exact x-agree)]
+    ;; ux's leader log is in ty's, up to kx
+    (l/have before (< ux ty) :by [l/omega])
+    (l/have ghosts := (ghosts-agree nodes ids G ux ty kx distinct chains complete x-one before
+                                    (And/left (And/left ys-chain)) x-own x-committed))
+    (l/exact (agree-trans _ _ _ _ x-agree
+               (agree-symm _ _ _ (agree-down _ _ _ _ ghosts (by l/omega)))))]})
+
+(l/deflemma leaders-complete-of
+  "Under the cluster, match and commit invariants, leaders-complete? holds."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [distinct (l/nodup? ids)]
+   [inv (ss/cluster-inv? ids nodes)]
+   [matching (lm/match-inv? nodes)]
+   [commits (commit-inv? ids nodes G)]]
+  (= (s/leaders-complete? nodes) true)
+  {:proof
+   [(l/obtain [contigs _ _] := matching)
+    (l/obtain [ghost _ leaders chains _ _ _ complete _ _ _ commit-oks _] := commits)
+    (l/unfold s/leaders-complete?)
+    (l/apply l/reduce-true)
+    (l/intro y y-in)
+    l/dsimp
+    (l/rw [(ite-eq-left rfl)])
+    (l/by-cases lead (= (s/leader? y) true))
+    [(l/rw [(ite-eq-right (fn [n] (n lead)))])
+     (l/obtain [[y-mem-is-disk _] _] := (And/right inv y y-in))
+     (l/simp [s/leader? y-mem-is-disk] :at lead)
+     (l/have y-leads := (leaders y y-in lead))
+     (l/have y-chain := (And/left (And/left chains y y-in)))
+     (l/rw [y-leads] :at y-chain)
+     (l/apply l/reduce-true)
+     (l/intro x x-in)
+     (l/rw [(ite-eq-left rfl)])
+     (l/obtain [[x-mem-is-disk _] _] := (And/right inv x x-in))
+     (l/rw [x-mem-is-disk y-mem-is-disk])
+     (l/by-cases newer (< (:current-term (:disk y)) (:current-term (:disk x))))
+     [(l/simp [newer])]
+     (l/rw [(ite-eq-right newer) y-leads])
+     (l/have x-ok := (commit-oks x x-in))
+     (l/exact (prefix-of-agree _ _ _ (contigs x x-in) (And/left x-ok)
+                (leader-holds-commits nodes ids G _ _ _ _ distinct ghost chains complete
+                                      (And/left (And/left chains x x-in)) y-chain x-ok
+                                      (by l/omega))))]
+    (l/simp [lead])]})
 
 ;; ---------------------------------------------------------------------------
 ;; The booted cluster.
@@ -4563,3 +4648,19 @@
     (l/exact (commits-agree-of ids _ G distinct inv matching commit))]})
 
 (println "raft-servers-state-machine-safety:" (:status (l/check! cluster-state-machine-safety)))
+
+(l/defthm cluster-leader-completeness
+  "Raft's Leader Completeness, for the real raft.server: in a cluster of
+  distinct, real ids, through any deliveries, timeouts, client commands and
+  crashes (runs shorter than i32max actions), a leader holds every entry a
+  node of its term or an earlier one has committed: each node's log up to
+  its commit index."
+  (s/leader-completeness false)
+  {:proof
+   [(l/intro ids actions ok short)
+    (l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
+    (l/obtain [inv matching [G commit]] :=
+      (run-cluster-commit _ ids actions distinct real (by (l/simp :using short))))
+    (l/exact (leaders-complete-of ids _ G distinct inv matching commit))]})
+
+(println "raft-servers-leader-completeness:" (:status (l/check! cluster-leader-completeness)))
