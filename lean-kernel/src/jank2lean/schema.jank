@@ -114,6 +114,34 @@
 (defonce variants
   (atom {}))
 
+(defn type-var
+  "The var the type symbol t names in namespace ns: a defstruct-model,
+  defcpp-struct or defcstruct type, or a Lean type declared with
+  jank2lean/deflean. nil when t names none."
+  [t ns]
+  (let [n (when ns (find-ns (symbol (str ns))))
+        v (if n (binding [*ns* n] (resolve t)) (resolve t))
+        m (when v (meta v))]
+    (when (and v (or (:jank2lean/type m) (:jankifier/struct m) (:jank2lean/lean m)))
+      v)))
+
+(defn check-type!
+  "Every symbol in the type t names a type var in namespace ns, so a type
+  nothing defines (a typo, a missing require) is an error here rather than
+  an unknown name in Lean. cpp/ symbols are C++ types."
+  [t ns where]
+  (cond
+    (symbol? t)
+      ;; a :jank2lean/generated symbol is a Lean name a deflean checked
+      (when-not (or (= "cpp" (namespace t)) (:jank2lean/generated (meta t)) (type-var t ns))
+        (throw (ex-info (str "Unknown type " t " in " where " (namespace " ns ")"
+                             ": no type var of that name there (define it with"
+                             " defstruct-model, or refer it from its namespace)")
+                        {:type t :ns (str ns) :where where})))
+    (vector? t) (doseq [x t] (when-not (keyword? x) (check-type! x ns where)))
+    :else nil)
+  t)
+
 (declare validate-type!)
 
 (defn normalize-method [m]
@@ -132,6 +160,18 @@
           {:fields fields :methods (mapv normalize-method methods)
            :inhabit? inhabit?})
    name))
+
+(defn register-model-struct!
+  "defstruct-model: register the structure `name` of namespace ns, its
+  field and method types checked there. Returns the type's description, the
+  value of its var."
+  [name fields methods ns]
+  (doseq [[_ t] fields] (check-type! t ns (str ns "/" name)))
+  (doseq [m methods]
+    (check-type! (second m) ns (str ns "/" name))
+    (doseq [[_ t] (nth m 2)] (check-type! t ns (str ns "/" name))))
+  (register-struct! name fields methods true)
+  {:lean (str name) :fields fields})
 
 (defn schema-key
   "The fully qualified key for `name`, resolved in namespace `ns`."
@@ -278,6 +318,8 @@
   (let [key (schema-key name ns)
         params (validate-params! params key)
         arity (count params)]
+    (doseq [[_ t] params] (check-type! t ns key))
+    (when ret (check-type! ret ns key))
     (ensure-cstruct-types! params ret ns)
     (when ret (validate-type! ret key))
     (swap! schemas assoc key {:arities {arity {:params params :ret ret}}})
@@ -291,6 +333,8 @@
         entries (map (fn [spec]
                        (let [params (validate-params! (first spec) key)
                              ret (second spec)]
+                         (doseq [[_ t] params] (check-type! t ns key))
+                         (when ret (check-type! ret ns key))
                          (ensure-cstruct-types! params ret ns)
                          (when ret (validate-type! ret key))
                          [(count params) {:params params :ret ret}]))

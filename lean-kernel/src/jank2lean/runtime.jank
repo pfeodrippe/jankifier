@@ -133,9 +133,17 @@
   [v]
   (:jank2lean/proof (meta v)))
 
+(defn var-in
+  "The var the symbol s names in namespace ctx, resolved as jank resolves
+  it there: interned, referred, or through an alias. nil when none."
+  [s ctx]
+  (when (symbol? s)
+    (or (resolve-in s ctx)
+        (when ctx (resolve-in (qualified-sym s ctx) ctx)))))
+
 (defn proof-var-of [s ctx kind]
   (when (symbol? s)
-    (let [v (resolve-in (qualified-sym s ctx) ctx)]
+    (let [v (var-in s ctx)]
       (when (and v (= kind (proof-var-kind v)))
         v))))
 
@@ -269,6 +277,9 @@
               (or (= top :forall) (= top :exists))
                 (let [split (split-binders args)]
                   (collect-binders (first split) (second split) bound ctx))
+              (= top :pairwise?)
+                (into (collect-free (nth args 2) bound ctx)
+                      (collect-free (second args) (reduce conj bound (first args)) ctx))
               :else
                 (collect-many form bound ctx)))))
 
@@ -386,11 +397,18 @@
     (str ctx "/" (name s))))
 
 (defn resolved-key [s ctx]
-  (let [v (resolve-in (qualified-sym s ctx) ctx)]
+  (let [v (var-in s ctx)]
     (model-key
       (if v
         (var-key v)
         (symbol-key s ctx)))))
+
+(declare lean-fact-of jank-var? unresolved!)
+
+(defn strict-names?
+  "In a statement or a proof every name is a binder or a var."
+  [env]
+  (or (:in-proof? env) (:strict-names? env)))
 
 (defn symbol->lean [s env]
   (if (contains-sym? s (:bound env))
@@ -399,9 +417,13 @@
       (spec-lean-name sp)
     (let [key (resolved-key s (:ns env))
           names (:names env)]
-      (if (contains? names key)
-        (get names key)
-        (name s))))))
+      (cond
+        (contains? names key) (get names key)
+        (lean-fact-of s env) (lean-fact-of s env)
+        (and (strict-names? env) (not (:jank2lean/generated (meta s)))
+             (not (jank-var? s env)))
+          (unresolved! s)
+        :else (name s))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Lean expression generation
@@ -533,13 +555,22 @@
       (note-nil-default! "nil literal is read as 0/False")
       (if (= (:ret env) "Prop") "False" "0"))))
 
-(defn binder-type [ty env]
-  (cond
-    (symbol? ty) (name ty)
-    (string? ty) ty
-    (keyword? ty) (or (schema/lean-type-name ty) (name ty))
-    (vector? ty) (or (schema/lean-type-name ty) (expr->lean ty env))
-    :else (expr->lean ty env)))
+(declare strict-names?)
+
+(defn binder-type
+  "A binder's Lean type. In a statement or a proof, a type symbol, alone or
+  inside [:vec T] and the like, must name a type var (schema/check-type!);
+  model code's types come from schemas, checked where they were declared."
+  [ty env]
+  (let [check! (fn [] (when (strict-names? env) (schema/check-type! ty (:ns env) "a binder")))]
+    (cond
+      (symbol? ty) (do (check!) (name ty))
+      (string? ty) ty
+      (keyword? ty) (or (schema/lean-type-name ty) (name ty))
+      (vector? ty) (if-let [t (schema/lean-type-name ty)]
+                     (do (check!) t)
+                     (expr->lean ty env))
+      :else (expr->lean ty env))))
 
 (defn width-range-prop
   "For a width-schema binder (T6), the Lean range precondition, else nil."
@@ -594,7 +625,7 @@
   denied."
   #{"and" "or" "not" "if" "let" "let*"})
 
-(def claim-theorem-ops #{:implies :forall :exists :iff :not :and :or})
+(def claim-theorem-ops #{:implies :forall :exists :iff :not :and :or :pairwise?})
 
 (defn claim-env
   "The env for the operands of (op …). In the statement being proved
@@ -780,6 +811,26 @@
                 (expr->lean a env) ").addr " (expr->lean v env vt) " }"))
       :else (unsupported! (str "reset-in: not an atom: " (pr-str a))))))
 
+(declare infer-type list-element-type)
+
+(defn pairwise->lean
+  "(pairwise? [a b] claim xs): the claim holds of each a before b in xs, as
+  Lean's List.Pairwise (fun a b => claim) xs. a and b are elements of xs;
+  xs is a value."
+  [args env]
+  (let [bs (first args)
+        _ (when-not (and (= 3 (count args)) (vector? bs) (= 2 (count bs)))
+            (unsupported! "pairwise?: write (pairwise? [a b] claim xs)"))
+        xs (nth args 2)
+        et (list-element-type (infer-type xs env))
+        env2 (assoc env
+                    :bound (reduce conj (:bound env) bs)
+                    :local-types (reduce (fn [m b] (if et (assoc m (name b) et) m))
+                                         (:local-types env) bs))]
+    (str "(List.Pairwise (fun " (lean-ident (name (first bs))) " "
+         (lean-ident (name (second bs))) " => " (prop->lean (second args) env2) ") "
+         (expr->lean xs (dissoc env :claim?)) ")")))
+
 (defn logic->lean [op args env]
   (let [flip (fn [e] (assoc e :neg-pos? (not (:neg-pos? e))))
         both (fn [e] (assoc e :neg-pos? true))]
@@ -834,12 +885,16 @@
      (if (= 1 (count clauses))
        (let [params (first (first clauses))
              body (rest (first clauses))
-             pairs (map-indexed
-                     (fn [i p]
-                       (if (vector? p)
-                         [(first p) (binder-type (second p) env)]
-                         [p (nth param-types i "Int32")]))
-                     params)
+             ;; A typed binder's type may name the binders before it:
+             ;; (fn* [[x Message] [hx (List/Mem x ms)]] …).
+             pairs (first
+                     (reduce (fn [[acc e] [i p]]
+                               (let [pr (if (vector? p)
+                                          [(first p) (binder-type (second p) e)]
+                                          [p (nth param-types i "Int32")])]
+                                 [(conj acc pr) (assoc e :bound (conj (:bound e) (first pr)))]))
+                             [[] env]
+                             (map-indexed vector params)))
              env2 (assoc env
                          :bound (into (:bound env) (map first pairs))
                          :local-types (into (:local-types env)
@@ -1270,6 +1325,9 @@
                    (= "Nat" (get (:local-types env) (name arg))))))
           (collect-calls body fname)))
 
+(defonce letrec-locals
+  (atom {}))
+
 (defn letfn-form->lean [form env]
   (let [args (rest form)
         bindings (vec (first args))
@@ -1299,6 +1357,9 @@
                                     (into (:local-types e2)
                                           (map (fn [p] [(name p) "Nat"]) params)))
                           term (lean-ident (name (first params)))]
+                      ;; Lean names it <def>.<local>: (simp def) unfolds it too.
+                      (when-let [k (:current-key e)]
+                        (swap! letrec-locals update k (fnil conj #{}) (lean-ident (name n))))
                       (str "(let rec " (lean-ident (name n)) " " param-s ": Nat := "
                            (do-body fbody e3) " termination_by " term
                            "\ndecreasing_by omega\n"
@@ -1380,12 +1441,16 @@
             (str "(" (expr->lean op env) " "
                  (reduce (fn [acc x] (str acc (expr->lean x env) " ")) "" args)
                  ")")
+          (and (not top) (symbol? op) (namespace op) (lean-fact-of op env))
+            (str "(" (lean-fact-of op env)
+                 (reduce (fn [acc x] (str acc " " (expr->lean x env))) "" args) ")")
           (= top :forall)
             (let [split (split-binders args)]
               (forall->lean (first split) (second split) env))
           (= top :exists)
             (let [split (split-binders args)]
               (exists->lean (first split) (second split) env))
+          (= top :pairwise?) (pairwise->lean args env)
           top (logic->lean top args env)
 
           (spec-of-sym op env)
@@ -1608,6 +1673,7 @@
         (cond
           (= top :forall) "Prop"
           (= top :exists) "Prop"
+          (= top :pairwise?) "Prop"
           (= top :to-int) "Int"
           (or (= top :to-nat) (= top :len)) "Nat"
           (= top :range-from) "List Nat"
@@ -1753,11 +1819,13 @@
                   rty (or (get (:types env) k)
                           (schema/lean-ret-hint k (count new-args)))]
               (when rty (swap! fresh-result-types assoc r rty))
-              [(symbol r) (conj binds bind) s])
+              ;; r is let-bound around the statement: a name the translator
+              ;; made, not one the statement's author wrote.
+              [(with-meta (symbol r) {:jank2lean/generated true}) (conj binds bind) s])
           :else
             (let [opn (name op)
                   top (theorem-op op (:ns env))]
-              (if (or (= top :forall) (= top :exists)
+              (if (or (= top :forall) (= top :exists) (= top :pairwise?)
                       (= opn "let") (= opn "let*")
                       (= opn "fn") (= opn "fn*"))
                 (let [[new-args binds st] (state-replace-args (rest form) env state)]
@@ -1944,7 +2012,7 @@
                     :local-types (into (or (:local-types env) {}) param-types))
         ret (or (schema/lean-ret-hint key (count params))
                 (infer-type (last body) (assoc env2 :ret "Int32")))
-        body-env (assoc env2 :ret ret)
+        body-env (assoc env2 :ret ret :current-key key)
         body-s (do-body body body-env)
         term-s (termination-clause key params body env)
         arg-s (join-str " " (map (fn [p] (lean-ident (name p))) (filter symbol? params)))
@@ -6899,23 +6967,63 @@
 (defn indent-block [s n]
   (str (spaces n) (indent s n)))
 
-(defn qual->lean [s]
-  (join-str "." (map lean-ident (str/split (name s) #"\."))))
+(declare lean-fact-of lemma-lean-name generated?)
+
+(defn unresolved!
+  "A name in a statement or proof that is no hypothesis, jank var or Lean
+  fact declared with deflean. Refused: every name a proof uses is one you
+  can look up."
+  [s]
+  (unsupported! (str "unresolved name " s ": not a hypothesis, a jank var, or a Lean"
+                     " fact declared with jank2lean/deflean (require its lean.* namespace)")))
+
+(def core-models
+  "The prelude definition that models each clojure.core function, so a proof
+  names it by the jank function: (unfold assoc get) unfolds jank_assoc and
+  jank_get."
+  {"clojure.core/get" "jank_get" "clojure.core/assoc" "jank_assoc"
+   "clojure.core/dissoc" "jank_dissoc" "clojure.core/update" "jank_update"
+   "clojure.core/reduce" "jank_reduce" "clojure.core/rem" "jank_rem"
+   "clojure.core/mod" "jank_mod" "clojure.core/quot" "jank_quot"
+   "clojure.core/bit-and" "jank_band" "clojure.core/bit-or" "jank_bor"
+   "clojure.core/bit-xor" "jank_bxor" "clojure.core/bit-not" "jank_bnot"
+   "clojure.core/bit-shift-left" "jank_shl" "clojure.core/bit-shift-right" "jank_shr"
+   "clojure.core/unsigned-bit-shift-right" "jank_ushr"})
+
+(defn core-model-of
+  "The prelude name of the clojure.core function s names, or nil."
+  [s env]
+  (when-let [v (var-in s (:ns env))]
+    (get core-models (subs (str v) 2))))
 
 (defn proof-name [s env]
   (if (contains-sym? s (:bound env))
     (lean-ident (name s))
     (let [key (resolved-key s (:ns env))
-          names (:names env)]
-      (if (contains? names key)
-        (get names key)
-        (qual->lean s)))))
+          names (:names env)
+          sp (spec-of-sym s env)
+          l (lemma-of-sym s env)]
+      (cond
+        (generated? s) (name s)
+        (contains? names key) (get names key)
+        sp (spec-lean-name sp)
+        l (lemma-lean-name (:name l))
+        (lean-fact-of s env) (lean-fact-of s env)
+        (core-model-of s env) (core-model-of s env)
+        :else (unresolved! s)))))
 
-(defn simp-arg [a env]
+(defn simp-arg
+  "A simp or unfold argument. A jank function is its Lean definitions, with
+  the local recursive functions (letfn) Lean defines inside them."
+  [a env]
   (if (symbol? a)
     (let [key (resolved-key a (:ns env))
           arities (get (:fn-arities env) key)
-          base (if arities (vals arities) [(proof-name a env)])
+          locals (get (deref letrec-locals) key)
+          base (if arities
+                 (concat (vals arities)
+                         (for [d (vals arities) l locals] (str d "." l)))
+                 [(proof-name a env)])
           names (if (contains? (:stateful-keys env) key)
                   (concat base (map (fn [n] (str n "__state")) base))
                   base)]
@@ -6970,30 +7078,62 @@
 ;; ---------------------------------------------------------------------------
 ;; Proof terms (MASTER_PLAN 7a). A proof term is jank data: a lemma called
 ;; like a function, a local hypothesis, (fn [x hx] …), [a b] for an anonymous
-;; constructor (and, exists, iff), (by step …), (.method t …) for a
-;; projection or a method, (rw h t) for t rewritten with h, _ and ?_. Lean
-;; library facts are written as interop: List/mem-cons is List.mem_cons.
-;; Anything else is a jank expression, translated as data.
+;; constructor (and, exists, iff), (by step …), (rw h t) for t rewritten
+;; with h, _ and ?_. A Lean library fact is a var declared with deflean
+;; (List/mem-cons, And/left, Iff/mp); a name that is none of these is
+;; refused. Anything else is a jank expression, translated as data.
 ;; ---------------------------------------------------------------------------
 
-(defn lean-interop-name
-  "A Lean library name written jank-style: List/mem-range'-1 is
-  List.mem_range'_1, if-neg is if_neg."
-  [s]
-  (let [n (str/replace (name s) "-" "_")]
-    (if (namespace s) (str (namespace s) "." n) n)))
-
 (defn jank-var? [s env]
-  (and (symbol? s)
-       (some? (resolve-in (qualified-sym s (:ns env)) (:ns env)))))
+  (some? (var-in s (:ns env))))
 
 (defn lean-fact-of
-  "The Lean name of a jank2lean proof fact (a var marked :jank2lean/lean,
-  like l/doseq-preserves), or nil."
+  "The Lean name of a Lean fact var (marked :jank2lean/lean: a deflean, or
+  a jank2lean proof fact like l/doseq-preserves), or nil. The symbol
+  resolves as jank resolves it: interned, referred or through an alias."
   [s env]
-  (when (symbol? s)
-    (when-let [v (resolve-in (qualified-sym s (:ns env)) (:ns env))]
-      (:jank2lean/lean (meta v)))))
+  (when-let [v (var-in s (:ns env))]
+    (:jank2lean/lean (meta v))))
+
+(defn qualify-in
+  "Proof data made in namespace ns with the names it means there written in
+  full, so another namespace can translate it: a symbol through an alias
+  (List/nodup-append, ss/lemma), and a lemma, spec, Lean fact or type ns
+  refers, or a var ns interns. clojure.core names and binders stay."
+  [data ns]
+  (cond
+    (symbol? data)
+      (let [v (var-in data ns)
+            m (when v (meta v))
+            vs (when v (subs (str v) 2))]
+        (if (and v (or (namespace data)
+                       (:jank2lean/lean m) (:jank2lean/type m)
+                       (:jankifier/struct m) (:jank2lean/proof m)
+                       (str/starts-with? vs (str ns "/"))))
+          (with-meta (symbol vs) (meta data))
+          data))
+    (seq? data) (with-meta (apply list (map (fn [x] (qualify-in x ns)) data)) (meta data))
+    (vector? data) (with-meta (mapv (fn [x] (qualify-in x ns)) data) (meta data))
+    :else data))
+
+(defn generated? [s]
+  (and (symbol? s) (true? (:jank2lean/generated (meta s)))))
+
+(defn lower-lean-names
+  "Statement or proof data with each Lean fact var (a deflean: List/foldl,
+  Iff/mp, rfl) replaced by the Lean name deflean checked, a symbol marked
+  :jank2lean/generated. The translator dispatches on a call's name, and
+  List.foldl must not read as jank's foldl."
+  [form ns]
+  (cond
+    (symbol? form)
+      (if-let [ln (when (not= "_" (name form)) (lean-fact-of form {:ns ns}))]
+        (with-meta (symbol ln) {:jank2lean/generated true})
+        form)
+    (seq? form) (with-meta (apply list (map (fn [x] (lower-lean-names x ns)) form)) (meta form))
+    (vector? form) (with-meta (mapv (fn [x] (lower-lean-names x ns)) form) (meta form))
+    (map? form) (into {} (map (fn [[k v]] [(lower-lean-names k ns) (lower-lean-names v ns)]) form))
+    :else form))
 
 (defn proof-special? [op nm]
   (and (symbol? op)
@@ -7014,6 +7154,23 @@
       (str "(by\n" (indent-block s 2) ")")
       (str "(by " s ")"))))
 
+(defn hole-binders
+  "The names a proof term's fns bind around a ?_ hole: Lean makes the hole a
+  goal with them in its context, (fn [_ granted] ?_) gives a goal with
+  granted."
+  [t]
+  (letfn [(hole? [x] (cond (symbol? x) (= (name x) "?_")
+                           (coll? x) (some hole? x)
+                           :else false))
+          (walk [x]
+            (cond
+              (and (seq? x) (symbol? (first x)) (= (name (first x)) "fn")
+                   (vector? (second x)) (hole? (last x)))
+                (concat (mapcat pattern-names (second x)) (walk (last x)))
+              (coll? x) (mapcat walk x)
+              :else []))]
+    (vec (walk t))))
+
 (defn fn-term->lean [args env]
   (let [params (first args)
         body (last args)
@@ -7029,11 +7186,12 @@
             l (lemma-of-sym t env)]
         (cond
           (and (nil? (namespace t)) (or (= n "_") (= n "?_"))) n
+          (generated? t) n
           (contains-sym? t (:bound env)) (lean-ident n)
           l (lemma-lean-name (:name l))
           (lean-fact-of t env) (lean-fact-of t env)
           (jank-var? t env) (symbol->lean t env)
-          :else (lean-interop-name t)))
+          :else (unresolved! t)))
     (vector? t)
       (if (empty? t)
         "[]"
@@ -7047,13 +7205,18 @@
           (= op :jank2lean/by) (by->lean args env)
           ;; (fn* [[x T] [h P]] body): typed binders, translated as before.
           (and (symbol? op) (= opn "fn*")) (expr->lean t env)
+          (generated? op) (app opn)
+          ;; (unfold-eq f a …): the equation f a … = body the translator
+          ;; proves for a recursive f, Lean's f_unfold
+          (proof-special? op "unfold-eq")
+            (str "(" (proof-name (first args) env) "_unfold"
+                 (reduce (fn [acc a] (str acc " " (term->lean a env))) "" (rest args)) ")")
           (proof-special? op "fn") (fn-term->lean args env)
           (proof-special? op "rw")
             (str "(" (term->lean (first args) env) " ▸ " (term->lean (second args) env) ")")
           (and opn (nil? (namespace op)) (str/starts-with? opn ".") (> (count opn) 1))
-            ;; (.mp h x) is h.mp x; (.toInt-lt a) is a.toInt_lt
-            (str "(" (term->lean (first args) env) (str/replace opn "-" "_")
-                 (reduce (fn [acc a] (str acc " " (term->lean a env))) "" (rest args)) ")")
+            (unsupported! (str "(" opn " …) in a proof: name the Lean fact instead,"
+                               " (And/left h), (Iff/mp h x), with its lean.* namespace required"))
           (and (symbol? op) (contains-sym? op (:bound env))) (app (lean-ident opn))
           (lemma-of-sym op env) (app (lemma-lean-name (:name (lemma-of-sym op env))))
           (lean-fact-of op env) (app (lean-fact-of op env))
@@ -7063,7 +7226,7 @@
               (contains? #{"if" "let" "let*" "do" "and" "or" "not" "=" "not=" "<" "<="
                            ">" ">=" "+" "-" "*" "inc" "dec" "count"} opn))
             (expr->lean t env)
-          :else (app (lean-interop-name op))))
+          :else (unresolved! op)))
     :else (expr->lean t env)))
 
 (defn rule->lean
@@ -7077,12 +7240,13 @@
       (let [l (lemma-of-sym a env)
             sp (spec-of-sym a env)]
         (cond
+          (generated? a) (name a)
           (contains-sym? a (:bound env)) (lean-ident (name a))
           l (lemma-lean-name (:name l))
           sp (spec-lean-name sp)
           (lean-fact-of a env) (lean-fact-of a env)
           (jank-var? a env) (simp-arg a env)
-          :else (lean-interop-name a)))
+          :else (unresolved! a)))
     :else (term->lean a env)))
 
 (defn location->lean
@@ -7113,23 +7277,51 @@
          (if (seq binders) (str " " (join-str " " (map (fn [x] (lean-ident (name x))) binders))) "")
          " =>\n" (indent-block (steps->lean steps env2) 2))))
 
-(defn one-line-step
-  "A step (or a vector of steps) on one line, for <;> and first."
+(defn one-line-step*
+  "A step (or a vector of steps) on one line, for <;> and first, and the
+  environment after it (the names it introduces)."
   [s env]
-  (let [body (if (vector? s) (steps->lean s env) (first (tactic->lean s env)))]
-    (if (str/includes? body "\n")
-      (str "(" (str/replace body "\n" "; ") ")")
-      body)))
+  (let [[body env2] (if (vector? s) (tactics->lean s env) (tactic->lean s env))]
+    [(if (str/includes? body "\n")
+       (str "(" (str/replace body "\n" "; ") ")")
+       body)
+     env2]))
 
-(defn grouped-step
+(defn one-line-step [s env]
+  (first (one-line-step* s env)))
+
+(defn grouped-step*
   "A one-line step as an operand of <;> or first: in parentheses when it is
-  itself combined (<;>, first, try), so Lean groups it as one step."
+  itself combined (<;>, first, try), so Lean groups it as one step. With the
+  environment after it."
   [s env]
-  (let [body (one-line-step s env)]
-    (if (or (str/includes? body "<;>") (str/includes? body " | ")
-            (str/starts-with? body "try ") (str/starts-with? body "first"))
-      (if (str/starts-with? body "(") body (str "(" body ")"))
-      body)))
+  (let [[body env2] (one-line-step* s env)]
+    [(if (or (str/includes? body "<;>") (str/includes? body " | ")
+             (str/starts-with? body "try ") (str/starts-with? body "first"))
+       (if (str/starts-with? body "(") body (str "(" body ")"))
+       body)
+     env2]))
+
+(defn grouped-step [s env]
+  (first (grouped-step* s env)))
+
+(defn steps-in-turn
+  "a <;> b <;> c: each step sees the names the steps before it introduce."
+  [steps env]
+  (reduce (fn [[bodies e] s]
+            (let [[b e2] (grouped-step* s e)]
+              [(conj bodies b) (assoc e :bound (:bound e2))]))
+          [[] env]
+          steps))
+
+(defn steps-either
+  "Alternatives (first, try): after them, the names any of them introduces."
+  [steps env]
+  (reduce (fn [[bodies e] s]
+            (let [[b e2] (grouped-step* s env)]
+              [(conj bodies b) (assoc e :bound (into (:bound e) (:bound e2)))]))
+          [[] env]
+          steps))
 
 (defn proof-step->lean
   "The structured steps of the proof language; nil for any other step."
@@ -7162,7 +7354,9 @@
            (if named? (assoc env :bound (conj (:bound env) h)) env)])
       (= opn "exact") [(str "exact " (term->lean (first args) env)) env]
       (= opn "apply") [(str "apply " (term->lean (first args) env)) env]
-      (= opn "refine") [(str "refine " (term->lean (first args) env)) env]
+      (= opn "refine")
+        [(str "refine " (term->lean (first args) env))
+         (assoc env :bound (into (:bound env) (hole-binders (first args))))]
       (= opn "specialize") [(str "specialize " (term->lean (first args) env)) env]
       (= opn "exists-intro")
         [(str "exists " (join-str ", " (map (fn [a] (term->lean a env)) args))) env]
@@ -7218,10 +7412,14 @@
       (= opn "symm") ["symm" env]
       (= opn "congr") [(str "congr" (if (seq args) (str " " (first args)) "")) env]
       (= opn "then")
-        [(join-str " <;> " (map (fn [s] (grouped-step s env)) args)) env]
+        (let [[bodies env2] (steps-in-turn args env)]
+          [(join-str " <;> " bodies) env2])
       (= opn "first-of")
-        [(str "first" (reduce (fn [acc s] (str acc " | " (grouped-step s env))) "" args)) env]
-      (= opn "try-step") [(str "try (" (one-line-step (first args) env) ")") env]
+        (let [[bodies env2] (steps-either args env)]
+          [(str "first" (reduce (fn [acc b] (str acc " | " b)) "" bodies)) env2])
+      (= opn "try-step")
+        (let [[body env2] (one-line-step* (first args) env)]
+          [(str "try (" body ")") (assoc env :bound (:bound env2))])
       :else nil)))
 
 (defn tactics->lean [forms env]
@@ -7241,9 +7439,12 @@
             (let [r (tactic->lean f e)]
               (recur (rest fs) (second r) (conj acc (first r)))))))))
 
-(defn all-goals->lean [args env]
-  (let [[body _] (tactics->lean args env)]
-    [(str "all_goals (" (str/replace body "\n" "; ") ")") env]))
+(defn all-goals->lean
+  "all_goals: the names its steps introduce are names in every goal after."
+  [args env]
+  (let [[body env2] (tactics->lean args env)]
+    [(str "all_goals (" (str/replace body "\n" "; ") ")")
+     (assoc env :bound (:bound env2))]))
 
 (declare lemma-lean-name)
 
@@ -7298,7 +7499,7 @@
       (= opn "all-goals") (all-goals->lean args env)
 
       (= opn "split") ["split" env]
-      (= opn "dsimp") ["dsimp only" env]
+      (= opn "dsimp") [(str "dsimp only" (location->lean (first args) env)) env]
 
       (= opn "simp-all")
         [(str "simp_all"
@@ -7353,7 +7554,7 @@
       (= opn "by-cases")
         (let [h (first args)
               prop (second args)
-              [body _] (proof-body (nth args 2) env)]
+              [body _] (proof-body (nth args 2) (assoc env :bound (conj (:bound env) h)))]
           [(str "by_cases " (lean-ident (name h)) " : " (expr->lean prop env)
                 " <;> (" (str/replace body "\n" "; ") ")") env])
 
@@ -7364,7 +7565,7 @@
         [(str "simp only [" (join-str ", " (map (fn [a] (simp-arg a env)) args)) "]")
          env]
       (= opn "rw")
-        [(str "rw [" (join-str ", " (map (fn [a] (expr->lean a env)) args)) "]")
+        [(str "rw [" (join-str ", " (map (fn [a] (rule->lean a env)) args)) "]")
          env]
       (= opn "unfold")
         [(str "unfold " (join-str " " (map (fn [a] (unfold-names a env)) args)))
@@ -7615,6 +7816,8 @@
   "Register a defprop/defspec: a Lean-side definition stated in jank. `ret`
   is \"Prop\" or a type in the binder vocabulary."
   [qname binders ret body ns doc]
+  (doseq [[_ t] (partition 2 binders)] (schema/check-type! t ns qname))
+  (when (not= ret "Prop") (schema/check-type! ret ns qname))
   (let [sp {:name qname :binders binders :ret ret :body body :ns ns :doc doc}]
     (swap! spec-registry assoc qname sp)
     sp))
@@ -7655,7 +7858,10 @@
       (expr->lean body (assoc benv :ret ret) ret))))
 
 (defn spec->lean [sp env]
-  (let [senv (assoc env :ns (:ns sp) :in-proof? true)
+  (let [sp (assoc sp
+                  :body (lower-lean-names (:body sp) (:ns sp))
+                  :binders (lower-lean-names (:binders sp) (:ns sp)))
+        senv (assoc env :ns (:ns sp) :in-proof? true)
         pairs (partition 2 (:binders sp))
         benv (reduce (fn [e [b ty]]
                        (assoc e
@@ -7724,9 +7930,10 @@
   stated theorems does not apply (`:in-proof?`)."
   [l env]
   (let [lenv (assoc env :ns (:ns l) :in-proof? true)
-        stmt (expr->lean (:stmt l) lenv)
-        penv (binders-env (theorem-outer-binders (:stmt l)) lenv)
-        proof (:proof l)
+        l-stmt (lower-lean-names (:stmt l) (:ns l))
+        stmt (expr->lean l-stmt lenv)
+        penv (binders-env (theorem-outer-binders l-stmt) lenv)
+        proof (lower-lean-names (:proof l) (:ns l))
         [proof-s _] (proof-body proof penv)]
     (str "theorem " (lemma-lean-name (:name l)) " : " stmt " := "
          (if (string? proof) proof-s (str "by\n" (indent-block proof-s 2))))))
@@ -8085,6 +8292,21 @@
        "  induction xs with\n"
        "  | nil => intro acc h; exact h\n"
        "  | cons x xs ih => intro acc h; exact ih (f acc x) (step acc x h)\n\n"
+       "/-- A property of a reduce's value and of how many steps it took holds\n"
+       "after the reduce, when each step keeps it while the count is under a\n"
+       "bound (the model's reduce threads the world alongside the value). -/\n"
+       "theorem jank_reduce_count {σ α β : Type} (P : Nat → α → Prop) (f : α × σ → β → α × σ)\n"
+       "    (bound : Nat) (step : ∀ k acc x, P k acc.1 → k < bound → P (k + 1) (f acc x).1) :\n"
+       "    ∀ (xs : List β) (k : Nat) (acc : α × σ), P k acc.1 → k + xs.length ≤ bound →\n"
+       "      P (k + xs.length) (List.foldl f acc xs).1 := by\n"
+       "  intro xs\n"
+       "  induction xs with\n"
+       "  | nil => intro k acc h _; simpa using h\n"
+       "  | cons x xs ih =>\n"
+       "    intro k acc h hb\n"
+       "    simp only [List.foldl, List.length_cons] at hb ⊢\n"
+       "    have h2 := ih (k + 1) (f acc x) (step k acc x h (by omega)) (by omega)\n"
+       "    rwa [show k + 1 + xs.length = k + (xs.length + 1) by omega] at h2\n\n"
        "/-- A reduce that ands from true is true when each step from true is:\n"
        "(reduce (fn [ok x] (and ok (p x))) true xs) with (p x) true for every x. -/\n"
        "theorem jank_reduce_true {α : Type} (f : Bool → α → Bool) :\n"
@@ -8287,7 +8509,8 @@
   (try
     (let [start (now-ns)
           ctx (effective-ctx ctx)
-          theorem (expand-head-in-ns theorem ctx)
+          theorem (lower-lean-names (expand-head-in-ns theorem ctx) ctx)
+          proof (if (string? proof) proof (lower-lean-names proof ctx))
           ;; A Lean context may be {:lean text :uses [vars]}: the vars it
           ;; talks about join the model even if the statement never reaches
           ;; them.
@@ -8413,9 +8636,9 @@
           thm (if (seq atoms)
                 (theorem-state->lean
                   theorem
-                  (assoc env :types types :claim? true)
+                  (assoc env :types types :claim? true :strict-names? true)
                   (ir-initial-state env))
-                (expr->lean theorem (assoc env :types types :claim? true)))
+                (expr->lean theorem (assoc env :types types :claim? true :strict-names? true)))
           reason (or lemma-error (deref unsupported-reason))
           effects (order-effects order)
           blocked (remove (fn [e] (effect-allowed? allowed e)) effects)
@@ -8564,8 +8787,9 @@
                   id ctx theorem proof imports context deps
                   (fn [] (prove-runtime-with-imports! imports context theorem proof ctx allowed))))
               r)))))))
-    (catch cpp/jank.runtime.object_ref _
-      (error-map [] "jank exception during model generation"))
+    (catch cpp/jank.runtime.object_ref e
+      (error-map [] (str "jank exception during model generation: "
+                         (or (ex-message e) (pr-str e)))))
     (catch cpp/std.exception e
       (error-map [] (str "exception during model generation: " (.what e)))))))
 

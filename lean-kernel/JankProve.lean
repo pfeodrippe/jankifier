@@ -36,6 +36,7 @@ def main : IO Unit := do
   let _ ← timedEval "src/collision_run.jank"
   let _ ← timedEval "src/macro_run.jank"
   let _ ← timedEval "src/unsupported_run.jank"
+  let _ ← timedEval "src/names_run.jank"
   let _ ← timedEval "src/analyzer_run.jank"
   let _ ← timedEval "src/int32_run.jank"
   let _ ← timedEval "src/effect_run.jank"

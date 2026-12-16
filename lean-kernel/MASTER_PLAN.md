@@ -979,6 +979,23 @@ during migration.
 - **`(l/cases-on expr)`** splits on every value of a keyword-valued field, such as
   `(:type e)`, with named branches. The cases come from the `case`/`cond` in the code. This
   replaces nested `by-cases-with` pyramids.
+- **Every name is a binder or a var (done).** A statement or proof names only what it
+  binds or what a var declares; anything else is refused at translation ("unresolved
+  name X"), so a typo or a stale Lean name never reaches Lean as a fresh variable.
+  - Lean library names are `jank2lean/deflean` vars in `lean.*` namespaces (`lean.list`
+    required `:as List` gives `List/mem-append`). Loading one asks Lean for it: a name
+    Lean lacks, or deprecates, fails there, with Lean's replacement. `(doc List/mem-append)`
+    is Lean's statement.
+  - Field notation is a call on a var: `(And/left h)`, `(Iff/mp h x)`; `(.left h)` is refused.
+  - Model types are vars (`defstruct-model` defines them; `lean.core` has `Nat`, `Int32`,
+    `Bool`, `Prop`); an unknown binder type is refused with the namespace it was looked up in.
+  - The proof syntax `by`, `<-`, `?_` and `l/unfold-eq` are documented `jank2lean` vars.
+  - Checks: `src/names_run.jank` (each refusal and its reason).
+  - Making names concrete found translator bugs that silently produced wrong-but-accepted
+    names before: hypotheses introduced by `by-cases`, `all-goals`, `then`/`first-of`/
+    `try-step` and by `fn` binders around `?_` holes were not tracked; typed `fn*` params
+    did not see earlier params; a proof built by a function in one namespace was
+    translated against another's names.
 - **Failure output, in this order.** (1) A counterexample from search, if one is found
   (§3a). (2) Which branches were proved, e.g. `5/6 branches`. (3) The unsolved goals in jank names.
 

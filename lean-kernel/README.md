@@ -157,11 +157,53 @@ Example, `fact-correct`:
           (all-goals (simp fact spec-fact)))
         (induction-case case2 [x hx ih]
           (rw spec-fact)
-          (simp-only hx ite_false)
+          (simp-only hx ite-false)
           (rw fact)
-          (simp-only hx ite_false)
+          (simp-only hx ite-false)
           (rw ih))))))
 ```
+
+## Names in proofs
+
+Every name in a statement or a proof is either a binder the proof introduces or a
+var: you can `doc` it, evaluate it, and jump to where it is defined. A name that is
+neither is refused when the proof is translated: `unresolved name x: not a hypothesis,
+a jank var, or a Lean fact declared with jank2lean/deflean`.
+
+- **Lean library names** are vars made by `deflean`, grouped in `lean.*` namespaces
+  (`src/lean/`): `lean.list` holds `mem-append` for Lean's `List.mem_append`, so a proof
+  that requires `[lean.list :as List]` writes `List/mem-append`. Loading a `deflean`
+  asks Lean for the name, so a misspelt one fails at load
+  (`deflean: Lean has no List.mem_apend: Unknown constant`), and so does one Lean
+  deprecates, with Lean's replacement (`if_pos` → `ite_eq_left`). The var's doc and
+  value are Lean's statement:
+
+  ```clojure
+  (doc List/mem-append)
+  ;; List.mem_append : ∀ {α : Type u_1} {a : α} {s t : List α}, a ∈ s ++ t ↔ a ∈ s ∨ a ∈ t
+  ```
+
+  A name from another Lean library names its modules,
+  `(deflean double "double" :imports ["LeanLibDemo"])`; a simp procedure says so,
+  `(deflean reduce-ite "reduceIte" :simproc true)`.
+- **Lean's field notation** is the function it stands for: `h.left` is
+  `(And/left h)`, `h.mp x` is `(Iff/mp h x)`, `h.symm` is `(Eq/symm h)`, from
+  `lean.and`, `lean.iff`, `lean.eq`. `(.left h)` is refused.
+- **Lean's core** (`rfl`, `absurd`, `ite-eq-left`, `trivial`, and the types `Nat`, `Int32`,
+  `Bool`, `Prop`) is `lean.core`, referred: `[lean.core :refer [rfl Nat]]`.
+- **Model types** are vars too. `defstruct-model` and `defcpp-struct` define a var of
+  the type's name, whose doc lists its fields; a file using another namespace's type
+  refers it, `[raft.proof.model :refer [RaftState Message]]`. A type symbol that names
+  no type var is an error where it is written (`Unknown type Mesage in …`).
+- **jank functions** name their own Lean models in rules: `(l/unfold assoc get)`
+  unfolds `jank_assoc` and `jank_get`, the prelude definitions of jank's `assoc` and
+  `get`.
+- **Proof syntax** is jank2lean vars as well: `by`, `<-` and `?_` are referred,
+  `[jank2lean :as l :refer [by <-]]`, or written `l/by`. `_` stays Lean's placeholder.
+  `(l/unfold-eq raft.cluster/run-fuel c)` is the equation Lean generates for a
+  recursive function, at the given arguments.
+
+`src/names_run.jank` checks each refusal and the reason it gives.
 
 ## Caching and isolated Lean environments
 

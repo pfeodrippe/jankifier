@@ -86,6 +86,13 @@
   reduce threading the world alongside the value."
   nil)
 
+(def ^{:jank2lean/lean "jank_reduce_count"} reduce-count
+  "Proof fact: a property of a reduce's value and of its count of steps
+  holds after the reduce, when each step keeps it while the count is under
+  bound: (reduce-count p f bound step xs k acc h fits), p of the count and
+  the value, fits saying k plus the steps stays within bound."
+  nil)
+
 (def ^{:jank2lean/lean "jank_reduce_true"} reduce-true
   "Proof fact: a reduce that ands from true is true when each step from
   true is: (reduce-true f xs each) for
@@ -121,6 +128,12 @@
   "In a statement: the collection has no duplicate elements."
   nil)
 
+(def ^{:theorem-op :pairwise?} pairwise?
+  "In a statement: (pairwise? [a b] claim xs), the claim holds of each a
+  before b in xs (Lean's List.Pairwise). (pairwise? [a b] (< (int (:index
+  a)) (int (:index b))) log): indices increase along the log."
+  nil)
+
 (def ^{:theorem-op :range-from} range-from
   "In a statement: the n natural numbers start, start+1, …
   (range-from start n)"
@@ -143,18 +156,58 @@
       (list s)
     :else s))
 
+(defn proof-syntax!
+  "The proof-term syntax symbol s (by, <-, ?_) must name jank2lean's var of
+  that name, like every other name in a proof: refer it from jank2lean."
+  [s]
+  (let [v (resolve s)]
+    (when-not (and v (= (str v) (str "#'jank2lean/" (name s))))
+      (throw (ex-info (str s " in a proof names no var: refer it, [jank2lean :refer [" (name s) "]],"
+                           " or write l/" (name s))
+                      {:symbol s}))))
+  s)
+
 (defn term-code
   "A proof term as code that builds its data: quoted, except the steps of
   each (by …) inside it, which are tactic forms and are evaluated."
   [t]
   (cond
     (and (seq? t) (symbol? (first t)) (= (name (first t)) "by"))
-      (cons 'list (cons :jank2lean/by (map step-code (rest t))))
+      (do (proof-syntax! (first t))
+          (cons 'list (cons :jank2lean/by (map step-code (rest t)))))
+    (and (seq? t) (symbol? (first t)) (= (name (first t)) "<-"))
+      (do (proof-syntax! (first t))
+          (list 'list (list 'quote (first t)) (term-code (second t))))
+    (and (symbol? t) (= (name t) "?_"))
+      (do (proof-syntax! t) (list 'quote t))
     (seq? t) (cons 'list (map term-code t))
     (vector? t) (cons 'vector (map term-code t))
     (symbol? t) (list 'quote t)
     (or (map? t) (set? t)) (list 'quote t)
     :else t))
+
+(defmacro by
+  "A proof term made by tactic steps, Lean's `by`: (by l/simp),
+  (by (l/rw [h]) l/omega). It evaluates to the term's data."
+  [& steps]
+  (term-code (cons (symbol "jank2lean" "by") steps)))
+
+(defmacro <-
+  "A rule used right to left, Lean's ← h: (l/rw [(<- h)]), (l/simp [(<- h)])."
+  [rule]
+  (term-code (list (symbol "jank2lean" "<-") rule)))
+
+(defmacro unfold-eq
+  "The equation the translator proves for a recursive jank function f,
+  f args = its body, as a proof term (Lean's f_unfold):
+  (l/rw (l/unfold-eq raft.cluster/run-fuel c (+ k 1)))."
+  [f & args]
+  (term-code (cons (symbol "jank2lean" "unfold-eq") (cons f args))))
+
+(def ^{:jank2lean/lean "?_"} ?_
+  "In a proof term, a hole Lean turns into a new goal (Lean's ?_):
+  (l/refine (And/intro ?_ h))."
+  '?_)
 
 (defn before-proof
   "Split a have/obtain's arguments at the first := or :by."
@@ -214,7 +267,7 @@
 
     (defprop sends-only
       \"From world a to b only sends were added.\"
-      [[a l/World] [b l/World]]
+      [[a :world] [b :world]]
       (and …))
 
   Use it like a function in statements and proofs: (sends-only a b)."
@@ -518,12 +571,33 @@
         x))
     form))
 
+(defn qualify-names
+  "Statement data that means the same in whatever namespace proves it: a
+  symbol through an alias (List/Mem) is qualified with its var's namespace
+  (lean.list/Mem), and so is a referred Lean name, type, lemma or spec
+  (RaftState is raft.proof.model/RaftState). Other symbols, and those in
+  `keep`, stay as written."
+  [form keep]
+  (cond
+    (and (symbol? form) (not (contains? keep form)))
+      (let [v (resolve form)
+            m (when v (meta v))]
+        (if (and v (or (namespace form) (:jank2lean/lean m) (:jank2lean/type m)
+                       (:jankifier/struct m) (:jank2lean/proof m)))
+          (symbol (subs (str v) 2))
+          form))
+    (seq? form) (clojure.core/apply list (map (fn [x] (qualify-names x keep)) form))
+    (vector? form) (mapv (fn [x] (qualify-names x keep)) form)
+    :else form))
+
 (defmacro deftheorem
   "Define a normal jank function that returns theorem data. `params` are
   compile-time symbols; each occurrence of a parameter in `body` is replaced
-  by the symbol passed at the call site. The body stays symbolic data."
+  by the symbol passed at the call site. The body stays symbolic data, its
+  names qualified where it is written (qualify-names), so another namespace
+  can prove it."
   [name params & body]
-  (let [template (first body)
+  (let [template (qualify-names (first body) (set params))
         pairs (mapcat (fn [p] [(list 'quote p) p]) params)]
     `(defn ~name ~params
        (theorem-substitute '~template (hash-map ~@pairs)))))
@@ -784,22 +858,80 @@
           (list 'quote (vec specs)))))
 
 (defmacro defcpp-struct
-  "Map a fully qualified C++ type to a Lean model name:
+  "Map a fully qualified C++ type to a Lean model name, a type var:
 
     (defcpp-struct Pair \"raw_cstruct_run::Pair\")
 
   Fields and simple methods are read from captured `cpp/raw` sources.
   `defcpp-struct` must run after the corresponding `cpp/raw` form."
   [lean-name cpp-name]
-  (list 'jank2lean.schema/register-cpp-struct!
-        (list 'quote lean-name) cpp-name (str *ns*)))
+  (list 'def (with-meta lean-name {:jank2lean/type (str lean-name)
+                                   :doc (str "Lean structure " lean-name
+                                             ", the C++ type " cpp-name)})
+        (list 'do
+              (list 'jank2lean.schema/register-cpp-struct!
+                    (list 'quote lean-name) cpp-name (str *ns*))
+              {:lean (str lean-name) :cpp cpp-name})))
 
 (defmacro defstruct-model
-  "Register a C++ struct as a Lean structure, for member-access models. Methods
-  are `(method ret [[arg type] ...] body)`."
+  "Define a Lean structure for a model type, as a var of that name that
+  binders, schemas and other structures name as their type. Methods are
+  `(method ret [[arg type] ...] body)`.
+
+    (defstruct-model Entry [[:term :nat] [:index :i32]])"
   [name fields & methods]
-  (list 'jank2lean.schema/register-struct!
-        (list 'quote name) (list 'quote fields) (list 'quote (vec methods)) true))
+  (list 'def (with-meta name {:jank2lean/type (str name)
+                              :doc (str "Lean structure " name ": "
+                                        (pr-str fields))})
+        (list 'jank2lean.schema/register-model-struct!
+              (list 'quote name) (list 'quote fields) (list 'quote (vec methods))
+              (str *ns*))))
+
+(defn lean-statement
+  "Lean's statement of the constant lean-name, as #check prints it, with the
+  Lean modules `imports` loaded; nil when no Lean host is loaded. Throws
+  when Lean has no such name. A simproc (simproc? true) has no statement:
+  it is checked by naming it to simp."
+  [lean-name imports simproc?]
+  (when-let [elab (resolve 'jank2lean.host/elab)]
+    (let [src (if simproc?
+                (str "#check (by simp only [" lean-name "] : True)")
+                (str "#check @" lean-name))
+          r (read-string ((deref elab) (str (str/join "," imports) "\n0\n" src)))
+          ds (:diagnostics r)
+          info (some (fn [d] (when (= (:severity d) "information") (:message d))) ds)
+          unknown (some (fn [d] (when (and (= (:severity d) "error")
+                                           (str/includes? (:message d) "nknown"))
+                                  (:message d)))
+                        ds)
+          deprecated (some (fn [d] (when (str/includes? (:message d) "deprecated")
+                                     (first (str/split-lines (:message d)))))
+                           ds)]
+      (cond
+        unknown (throw (ex-info (str "deflean: Lean has no " lean-name ": " unknown)
+                                {:lean lean-name :imports imports}))
+        deprecated (throw (ex-info (str "deflean: " deprecated)
+                                   {:lean lean-name :imports imports}))
+        simproc? (str lean-name ": a simp procedure (simproc); name it in simp")
+        info (if (str/starts-with? info "@") (subs info 1) info)
+        :else (throw (ex-info (str "deflean: Lean has no " lean-name ": "
+                                   (some (fn [d] (when (= (:severity d) "error") (:message d))) ds))
+                              {:lean lean-name :imports imports}))))))
+
+(defmacro deflean
+  "A Lean library fact, definition or type, as a var proofs and statements
+  name: (deflean mem-append \"List.mem_append\"). Loading it asks Lean for
+  the name, so a name Lean lacks fails here; the var's doc and value are
+  Lean's statement of it; a name Lean deprecates is refused with Lean's
+  replacement. Proofs use it like any var: with lean.list required :as
+  List, List/mem-append. A name from a Lean library outside
+  Lean's core names its modules: (deflean double \"double\" :imports
+  [\"LeanLibDemo\"]); a simp procedure says so: (deflean reduce-ite
+  \"reduceIte\" :simproc true)."
+  [sym lean-name & {:keys [imports simproc]}]
+  (let [stmt (lean-statement lean-name (or imports []) simproc)]
+    (list 'def (with-meta sym {:jank2lean/lean lean-name :doc stmt})
+          {:lean lean-name :statement stmt})))
 
 (defmacro prove-with-effects!
   "Like `prove!`, but allow the listed effect names at a boundary, e.g.
@@ -832,9 +964,12 @@
   (list 'list :by-cases-with (list 'quote h) (list 'quote prop) yes no))
 
 (defmacro dsimp
-  "Reduce lets and projections in the goal without rewriting."
-  []
-  (list 'list :dsimp))
+  "Reduce lets and projections in the goal without rewriting; (dsimp :at h)
+  or (dsimp :at [h :goal]) in hypotheses too."
+  [& args]
+  (if (= (first args) :at)
+    (list 'list :dsimp (list 'quote (second args)))
+    (list 'list :dsimp)))
 
 (defmacro simp-all
   "Simplify the goal and all hypotheses with the given lemmas or local hypotheses."
@@ -872,9 +1007,12 @@
   (cons 'list (cons :rw-all (map (fn [a] (list 'quote a)) terms))))
 
 (defmacro tactics
-  "Sequence proof forms. The forms are evaluated by the proof macros and become one tactic block."
+  "Sequence proof forms. The forms are evaluated by the proof macros and
+  become one tactic block, its names qualified in the namespace it is
+  written in (runtime/qualify-in), so a proof built by a function in one
+  namespace can be checked from another."
   [& forms]
-  (cons 'list (cons :tactics forms)))
+  (list 'jank2lean.runtime/qualify-in (cons 'list (cons :tactics forms)) (str *ns*)))
 
 (defmacro set-local
   "Bind `name : type := value` in the goal, replacing occurrences of `value`."
