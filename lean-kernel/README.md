@@ -818,8 +818,8 @@ jank proof forms above.
   The proof is jank: the broadcasts' effect on the world as equations
   (`l/reset-in`), a lemma per handler and per action of the server, and the
   node invariant kept by every step, crash or not.
-- `src/raft/proof/servers.jank` + `servers_safety.jank`, `entries_safety.jank`
-  and `logmatch_safety.jank` (proofs in jank) — a cluster of those
+- `src/raft/proof/servers.jank` + `servers_safety.jank`, `entries_safety.jank`,
+  `logmatch_safety.jank` and `commit_safety.jank` (proofs in jank) — a cluster of those
   nodes. The network is every message ever sent, delivered to its addressee in
   any order, any number of times or never. Raft's Election Safety is proved for
   the real server code: for distinct, real ids and any deliveries, election
@@ -836,8 +836,12 @@ jank proof forms above.
   `logmatch_safety.jank`). And Leader Append-Only: a node that leads one term
   at two points of a run still holds, at the later one, every entry it had at
   the first (`raft-servers-leader-append-only`, in `entries_safety.jank`).
-  State Machine Safety is stated
-  (`commits-agree?`) and searched; its proof is next.
+  And State Machine Safety: every two nodes hold the same entries up to the
+  smaller of their commit indexes (`raft-servers-state-machine-safety`, in
+  `commit_safety.jank`). The invariant keeps a ghost, each term's leader log,
+  as a witness the code never sees. Through it the proof shows Leader
+  Completeness: the majority that committed an entry and the voters of any
+  later leader share a node, which passed the entry on with its vote.
   `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term

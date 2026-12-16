@@ -760,7 +760,8 @@ actions and one of that term after any more actions are one node. Each node only
 moves forward: its disk extends, and every vote it sends later is no older than
 its disk's term and, in that term, for its disk's candidate.
 
-Next, log safety on the same cluster (clients are in it), in this order:
+Then log safety on the same cluster (clients are in it), in this order. All five are
+done, every proof jank lemmas over the real code:
 
 1. **One sender of AppendEntries per term: done** (`raft-servers-one-sender-per-term`).
    Only a leader sends AppendEntries, and a leader voted for itself in its term, so
@@ -808,22 +809,43 @@ Next, log safety on the same cluster (clients are in it), in this order:
    stays (`leader_keeps_of`, lifted out of the step-2 proof), so it is past the term
    or still leads it holding the log (`KeepsFrom`, `run_from_keeps`). It does not hang
    on the persist order, so `l/search!` finds nothing with either order.
-5. **State Machine Safety: stated and searched** (`commits-agree?`,
-   `state-machine-safety`): two nodes hold the same entries up to the smaller of their
-   commit indices. The send-first mutant breaks it (two leaders of term 1 commit
-   different commands at index 1, both acked by the third node); the real code passes
-   runs that commit, change leader and catch a lagging follower up. The proof goes
-   through **Leader Completeness**, which is about history: a voter in both the
-   committing majority and a later election majority acked before it voted. The
-   network already keeps acks and votes; logs of past leaders are a ghost in the
-   invariant (`∃ G : Nat → List Entry`, term T's leader's log, live while it leads
-   T, frozen after), so the code stays as it is. Invariants: every log and
-   AppendEntries is consistent with G; "committed" is a majority of acks, "blocked"
-   a majority past T that never acked (stable; the two exclude each other); for
-   T < U, G U agrees with G T up to each index of term T, or that index is blocked;
-   an acker keeps what it acked, or it is blocked; a granted vote records that the
-   candidate's RequestVote log covers what the voter acked; a node's log up to its
-   commit index is a committed prefix of some G T.
+5. **State Machine Safety: done, in jank** (`raft-servers-state-machine-safety`,
+   `raft.proof.commit-safety/cluster-state-machine-safety`): two nodes hold the same
+   entries up to the smaller of their commit indices (`commits-agree?`). The send-first
+   mutant breaks it (two leaders of term 1 commit different commands at index 1, both
+   acked by the third node); `l/search!` finds that run. The proof goes through
+   **Leader Completeness**, which is about history. The network already keeps acks
+   and votes; past leaders' logs are a ghost in the invariant (`∃ G : Nat → List
+   Entry`, term T's leader's log, live while it leads T, frozen after), so the code
+   stays as it is. `commit-inv?` has thirteen clauses:
+   - `ghost-ok?`, `ghost-led?`, `leaders-ghost?`: the ghost is well formed and led.
+   - `chains?`: every log is a chain of ghosts.
+   - `sent-ok?`: every AppendEntries is cut from G of its term.
+   - `acks-ok?`: answers stay inside that log.
+   - "Committed" is a majority of acks; "blocked" is a majority past T that never
+     acked. The two exclude each other (`committed-not-blocked`).
+   - `kept?`: an acker holds what it acked, or the position is blocked.
+   - `complete?`: for T < U, G U holds each position of term T, or it is blocked.
+   - `granted-ok?`: a granted vote passes what the voter acked to its candidate.
+   - `asked-ok?`: a RequestVote carries its candidate's last entry.
+   - `matches-ok?`: a leader's match map has only acked values.
+   - `commits-ok?`: a log up to its commit index is a committed prefix of some G T.
+   - `terms-ok?`: a message's term is at most its sender's.
+
+   A cluster step leaves the nodes or moves one (`step-nodes-view`, `moving?`); the
+   new ghost is `ghost-after` the moved node's state, an extension of the old one.
+   The lemmas a move needs:
+   - A blocked position stays blocked: a term with a ghost has one elected node,
+     so the only new ack is the moved node's answer, in its new term (`mv-blocked`).
+   - A leader's new commit index is its commit candidate, which a quorum of its
+     match map reaches: itself and peers that acked, a majority (`quorum-committed`).
+   - A follower's merge keeps what was committed (`commit-agrees-later`).
+   - A new leader holds what was acked, by its voters: x itself, or a voter whose
+     vote passed it on (`mv-new-leader-complete`).
+   - A vote goes only to a candidate at least as up to date, whose log then holds
+     what the voter held (`up-to-date-holds`).
+
+   Runs shorter than i32max actions, as in step 2.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 
@@ -1150,7 +1172,7 @@ design)** as a terminal status for rows that are correct to reject. Proposed tri
 | Concurrency; network; time and randomness | Supported as traces and oracles | D3.5–7 |
 | Arbitrary tactic scripts; SMT | Supported (`l/raw-tactic` with the audit; `grind`) | D4 |
 | Election safety | Supported | C |
-| Log matching → Leader completeness → State-machine safety | Supported; same `Inv` method, adding log invariants (Log Matching, prefix-commit, leader completeness) | after C |
+| Log matching → Leader completeness → State-machine safety | Supported and proved for the real `raft.server` cluster (`raft-servers-log-matching`, `raft-servers-state-machine-safety`); same `Inv` method, adding log invariants (Log Matching, prefix-commit, leader completeness) | after C |
 | Membership changes (joint consensus) | Implement joint consensus, then extend `Inv` to configurations | after SMS |
 | Liveness | Bounded liveness first ("with no drops and one timeout, a leader exists within N deliveries"), then fairness over scheduler oracles | D3.7 |
 | Production hardening | Nightly soak of the real library and Elle checks on its histories (runtime tests of the library, not a substitute for §6.5) | ongoing |
