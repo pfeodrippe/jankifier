@@ -2245,3 +2245,712 @@
       l/omega]]
     [(l/rw [(ite-eq-right at-leader)])
      (l/exact [small rfl])]]})
+
+;; ---------------------------------------------------------------------------
+;; A follower's merge, against the leader log its AppendEntries is cut from.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma prev-real
+  "On a contiguous log, a found prev index is a position of it, and
+  entry-at reads it there."
+  [[xs [:vec Entry]] [i :i32]
+   [contig (lm/contig-from? 0 xs)]
+   [found (not= (:index (core/entry-at xs i)) -1)]]
+  (and (<= 0 (l/int i)) (< (l/int i) (l/len xs))
+       (= (core/entry-at xs i) (nth xs (l/nat (l/int i)))))
+  {:proof
+   [(l/by-cases inside (and (<= 0 (l/int i)) (< (l/int i) (l/len xs))))
+    [(l/obtain [low high] := inside)
+     (l/exact [low high (lm/entry-at-contig xs contig (l/nat (l/int i)) (by l/omega) i (by l/omega))])]
+    [l/exfalso
+     (l/apply found)
+     (l/rw [(lm/entry-at-contig-out xs contig i (by l/omega))])
+     (l/simp [core/missing-entry core/entry])]]})
+
+(l/deflemma aligned-of-chains
+  "Two chains of G with a common term at a position agree up to it."
+  [[G [:fn :nat [:vec Entry]]] [xs [:vec Entry]] [ys [:vec Entry]]
+   [xs-chain (chain? G xs)]
+   [ys-chain (chain? G ys)]]
+  (aligned? xs ys)
+  {:proof
+   [(l/intro j in-xs in-ys same-term)
+    (l/have xs-at := (And/right xs-chain j in-xs))
+    (l/have ys-at := (And/right ys-chain j in-ys))
+    (l/rw [same-term] :at xs-at)
+    (l/exact (agree-trans _ _ _ _ xs-at (agree-symm _ _ _ ys-at)))]})
+
+(l/deflemma ae-merging
+  "A follower log, a chain of G whose term-0 entry is first, that passes the
+  prev check of an AppendEntries on the network merges its entries into a
+  log that agrees with G of the message's term up to its last entry, and
+  stays the old log where that agreed or where it is longer."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [m Message]
+   [xs [:vec Entry]]
+   [matching (lm/match-inv? nodes)]
+   [chains (chains? nodes G)]
+   [sent (sent-ok? ids nodes G)]
+   [m-in (l/in? m (s/network nodes))]
+   [is-ae (= (:type m) :append-entries)]
+   [xs-contig (lm/contig-from? 0 xs)]
+   [xs-chain (chain? G xs)]
+   [xs-zero (l/forall [j :nat] (l/implies (< j (l/len xs)) (= (:term (nth xs j)) 0) (= j 0)))]
+   [xs-fits (<= (l/len xs) 2147483647)]
+   [found (not= (:index (core/entry-at xs (:prev-log-index m))) -1)]
+   [prev-term (= (:term (core/entry-at xs (:prev-log-index m))) (:prev-log-term m))]]
+  (and (<= 0 (l/int (:prev-log-index m)))
+       (< (l/int (:prev-log-index m)) (l/len xs))
+       (merging? xs (G (:term m)) m (l/nat (l/int (:prev-log-index m))) (l/len (:entries m))
+                 (core/merge-log xs (:entries m))))
+  {:proof
+   [(l/obtain [led cut prev-in-g _] := (sent m m-in is-ae))
+    (l/obtain [[o entries-contig] first-index] := (And/left (And/right matching) m m-in))
+    (l/obtain [low high at-prev] := (prev-real xs _ xs-contig found))
+    (l/rw [at-prev] :at prev-term)
+    (l/have g-chain := (And/right chains _ led))
+    ;; the entries run on from the prev index
+    (l/have from-prev (lm/contig-from? (+ (l/nat (l/int (:prev-log-index m))) 1) (:entries m))
+      :by [(l/intro j small)
+           (l/have at-j := (entries-contig j small))
+           (l/have at-0 := (entries-contig 0 (by l/omega)))
+           (l/have first := (first-index (by l/omega) low (by l/omega)))
+           l/omega])
+    ;; they are G's at their positions
+    (l/have cut-at (cut-from? m (G (:term m)) (l/nat (l/int (:prev-log-index m))))
+      :by [(l/intro q small)
+           (l/obtain [_ e-small e-at] := (cut _ (lm/nth-mem _ q small)))
+           (l/have at-q := (from-prev q small))
+           (l/have pos (= (l/nat (l/int (:index (nth (:entries m) q))))
+                          (+ (+ (l/nat (l/int (:prev-log-index m))) 1) q)) :by [l/omega])
+           (l/rw [pos] :at e-at)
+           (l/exact [(by l/omega) (Eq/symm e-at)])])
+    ;; the old log agrees with G up to the prev index
+    (l/have aligned := (aligned-of-chains G xs _ xs-chain g-chain))
+    (l/have upto-prev (agree-to? xs (G (:term m)) (l/nat (l/int (:prev-log-index m))))
+      :by [(l/by-cases real (<= 1 (:prev-log-term m)))
+           [(l/obtain [_ in-g g-term] := (prev-in-g real))
+            (l/exact (aligned _ (by l/omega) (by l/omega) (by (l/rw [prev-term g-term]))))]
+           [(l/have zero := (xs-zero (l/nat (l/int (:prev-log-index m))) (by l/omega) (by l/omega)))
+            (l/rw [zero])
+            (l/exact (agree-trans _ _ _ 0 (And/left xs-chain) (agree-symm _ _ 0 (And/left g-chain))))]])
+    (l/exact [low high (merge-agree xs _ m _ xs-contig from-prev cut-at aligned upto-prev)])]})
+
+(l/defprop merged?
+  "s2 is s after a follower merged AppendEntries m, which passed its prev
+  check, in m's term, taking m's leader commit up to its last new entry."
+  [[s RaftState] [s2 RaftState] [m Message]]
+  (and (<= (:current-term s) (:term m))
+       (not= (:index (core/entry-at (:log s) (:prev-log-index m))) -1)
+       (= (:term (core/entry-at (:log s) (:prev-log-index m))) (:prev-log-term m))
+       (= (:log s2) (core/merge-log (:log s) (:entries m)))
+       (= (:current-term s2) (:term m))
+       (= (:commit-index s2) (max (:commit-index s) (min (:leader-commit m) (core/last-new-index m))))))
+
+(l/deflemma handled-log-commit
+  "How a step changes the log and the commit index: neither; a leader's
+  commit index in its term; a leader's client command; or a follower's merge
+  after its prev check, taking the leader's commit up to its last new entry."
+  [[st RaftState] [step Step]]
+  (or (and (= (:log (es/handled-state st step)) (:log st))
+           (= (:commit-index (es/handled-state st step)) (:commit-index st)))
+      (and (= (:role st) :leader) (= (:role (es/handled-state st step)) :leader)
+           (= (:current-term (es/handled-state st step)) (:current-term st))
+           (= (:log (es/handled-state st step)) (:log st)))
+      (and (= (:kind step) :submit) (= (:role st) :leader)
+           (= (es/handled-state st step) (core/append-command st (:command step))))
+      (and (cs/delivered? step) (= (:type (:msg step)) :append-entries)
+           (merged? st (es/handled-state st step) (:msg step))))
+  {:proof
+   [(l/unfold es/handled-state)
+    (l/by-cases elect (= (:kind step) :elect))
+    [(l/rw [(ite-eq-left elect)])
+     (l/refine (Or/inl ?_))
+     (l/simp [core/start-election core/become-candidate])
+     (l/by-cases won (= (core/majority? (:peers st) [(:id st)]) true))
+     [(l/simp [won core/become-leader])]
+     [(l/simp [won])]]
+    (l/rw [(ite-eq-right elect)])
+    (l/by-cases submit (= (:kind step) :submit))
+    [(l/rw [(ite-eq-left submit)])
+     (l/by-cases leader (= (:role st) :leader))
+     [(l/rw [(ite-eq-left leader)])
+      (l/exact (Or/inr (Or/inr (Or/inl [submit leader rfl]))))]
+     [(l/rw [(ite-eq-right leader)])
+      (l/exact (Or/inl [rfl rfl]))]]
+    (l/rw [(ite-eq-right submit)])
+    (l/have delivered (cs/delivered? step) := [elect submit])
+    (l/by-cases rv (= (:type (:msg step)) :request-vote))
+    [(l/rw [(ite-eq-left rv)])
+     (l/refine (Or/inl ?_))
+     (l/simp [core/handle-request-vote core/request-vote-state core/vote-advance-state])]
+    (l/rw [(ite-eq-right rv)])
+    (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+    [(l/rw [(ite-eq-left vr)])
+     (l/refine (Or/inl ?_))
+     (l/unfold core/handle-vote-response)
+     (l/by-cases newer (< (:current-term st) (:term (:msg step))))
+     [(l/simp [newer core/step-down])]
+     [(l/by-cases eligible (= (core/vote-response-eligible? st (:term (:msg step)) (:granted (:msg step))) true))
+      [(l/by-cases won (= (core/majority? (:peers st) (core/add-vote (:votes st) (:from (:msg step)))) true))
+       [(l/simp [newer eligible won core/vote-response-state core/become-leader])]
+       [(l/simp [newer eligible won core/vote-response-state])]]
+      [(l/simp [newer eligible core/vote-response-state])]]]
+    (l/rw [(ite-eq-right vr)])
+    (l/by-cases ae (= (:type (:msg step)) :append-entries))
+    [(l/rw [(ite-eq-left ae)])
+     (l/by-cases older (< (:term (:msg step)) (:current-term st)))
+     [(l/refine (Or/inl ?_))
+      (l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients
+               core/append-entries-state])]
+     (l/by-cases passes (and (not= (:index (core/entry-at (:log st) (:prev-log-index (:msg step)))) -1)
+                             (= (:term (core/entry-at (:log st) (:prev-log-index (:msg step))))
+                                (:prev-log-term (:msg step)))))
+     [(l/obtain [found same-term] := passes)
+      (l/refine (Or/inr (Or/inr (Or/inr [delivered ae [(by l/omega) found same-term ?_ ?_ ?_]]))))
+      [(l/simp [older found same-term core/handle-append-entries core/commit-clients
+                core/apply-committed-clients core/append-entries-state])]
+      [(l/simp [older found same-term core/handle-append-entries core/commit-clients
+                core/apply-committed-clients core/append-entries-state])]
+      [(l/simp [older found same-term core/handle-append-entries core/commit-clients
+                core/apply-committed-clients core/append-entries-state])]]
+     [(l/refine (Or/inl ?_))
+      (l/simp [older core/handle-append-entries core/commit-clients
+               core/apply-committed-clients core/append-entries-state])
+      (l/exact [(fn [found same] (absurd [found same] passes))
+                (fn [found same] (absurd [found same] passes))])]]
+    (l/rw [(ite-eq-right ae)])
+    (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+    [(l/rw [(ite-eq-left ar)])
+     (l/unfold core/handle-append-response core/append-response-state)
+     (l/by-cases newer (< (:current-term st) (:term (:msg step))))
+     [(l/refine (Or/inl ?_)) (l/simp [newer])]
+     (l/by-cases leader (= (:role st) :leader))
+     [(l/by-cases same (= (:term (:msg step)) (:current-term st)))
+      [(l/by-cases success (= (:success (:msg step)) true))
+       [(l/refine (Or/inr (Or/inl [leader ?_ ?_ ?_])))
+        [(l/simp [newer leader same success cs/advance-commit-fields])]
+        [(l/simp [newer leader same success cs/advance-commit-keeps])]
+        [(l/simp [newer leader same success (And/right (advance-commit-match _))])]]
+       [(l/refine (Or/inl ?_)) (l/simp [newer leader same success])]]
+      [(l/refine (Or/inl ?_)) (l/simp [newer leader same])]]
+     [(l/refine (Or/inl ?_)) (l/simp [newer leader])]]
+    (l/rw [(ite-eq-right ar)])
+    (l/exact (Or/inl [rfl rfl]))]})
+
+(l/deflemma handled-leader-keeps
+  "A leader that stays in its term stays leader, unless it gets a
+  RequestVote from itself or an AppendEntries of its own term."
+  [[st RaftState] [step Step]
+   [leader (= (:role st) :leader)]
+   [self (cs/voted-for-self? st)]
+   [real (not= (:id st) -1)]
+   [not-own-ae (l/implies (cs/delivered? step) (= (:type (:msg step)) :append-entries)
+                 (not= (:term (:msg step)) (:current-term st)))]
+   [not-own-rv (l/implies (cs/delivered? step) (= (:type (:msg step)) :request-vote)
+                 (not= (:from (:msg step)) (:id st)))]
+   [same-term (= (:current-term (es/handled-state st step)) (:current-term st))]]
+  (= (:role (es/handled-state st step)) :leader)
+  {:proof
+   [(l/unfold es/handled-state :at [same-term :goal])
+    (l/by-cases elect (= (:kind step) :elect))
+    [l/exfalso
+     (l/obtain [_ _ term-up _] := (cs/start-election-spec st))
+     (l/rw [(ite-eq-left elect) term-up] :at same-term)
+     l/omega]
+    (l/rw [(ite-eq-right elect)] :at [same-term :goal])
+    (l/by-cases submit (= (:kind step) :submit))
+    [(l/rw [(ite-eq-left submit) (ite-eq-left leader)])
+     (l/simp [core/append-command leader])]
+    (l/rw [(ite-eq-right submit)] :at [same-term :goal])
+    (l/have delivered (cs/delivered? step) := [elect submit])
+    (l/by-cases rv (= (:type (:msg step)) :request-vote))
+    [(l/rw [(ite-eq-left rv)] :at [same-term :goal])
+     (l/exact (es/request-vote-keeps st _ leader self real (not-own-rv delivered rv) same-term))]
+    (l/rw [(ite-eq-right rv)] :at [same-term :goal])
+    (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+    [(l/rw [(ite-eq-left vr)] :at [same-term :goal])
+     (l/exact (es/vote-response-keeps st _ leader same-term))]
+    (l/rw [(ite-eq-right vr)] :at [same-term :goal])
+    (l/by-cases ae (= (:type (:msg step)) :append-entries))
+    [(l/rw [(ite-eq-left ae)] :at [same-term :goal])
+     (l/exact (And/left (es/append-entries-keeps st _ leader (not-own-ae delivered ae) same-term)))]
+    (l/rw [(ite-eq-right ae)] :at [same-term :goal])
+    (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+    [(l/rw [(ite-eq-left ar)] :at [same-term :goal])
+     (l/exact (es/append-response-keeps st _ leader same-term))]
+    (l/rw [(ite-eq-right ar)] :at [same-term :goal])
+    (l/exact leader)]})
+
+(l/deflemma mv-stays-leader
+  "In a move, x leading before and staying in its term still leads."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [mv (moving? ids k nodes nodes2 x step)]
+   [leader (= (:role (:disk x)) :leader)]
+   [same-term (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))]]
+  (= (:role (es/handled-state (:disk x) step)) :leader)
+  {:proof
+   [(l/obtain [not-self not-own-ae] := (mv-not-own ids k nodes nodes2 x step mv))
+    (l/obtain [_ inv _ _ _ _ _ _ _ x-in _ _ _ _] := mv)
+    (l/obtain [[_ real _ self] _ _ _] := (And/right inv x x-in))
+    (l/exact (handled-leader-keeps _ step leader self real (not-own-ae leader)
+                                   (fn [delivered rv] (not-self delivered (Or/inr (Or/inr rv))))
+                                   same-term))]})
+
+(l/deflemma mv-new-elected
+  "In a move that leaves x leading, x is elected in its term on the new
+  network."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [mv (moving? ids k nodes nodes2 x step)]
+   [leader (= (:role (es/handled-state (:disk x) step)) :leader)]]
+  (ss/elected-in? (s/network nodes2) ids (:id (:disk x)) (:current-term (es/handled-state (:disk x) step)))
+  {:proof
+   [(l/obtain [same-id same-peers _ _ _] := (mv-self ids k nodes nodes2 x step mv))
+    (l/obtain [x-id _] := (mv-leader-elected ids k nodes nodes2 x step mv))
+    (l/obtain [_ inv _ _ _ inv2 _ _ _ x-in _ _ [_ _ [x2 x2-in x2-disk _]] _] := mv)
+    (l/obtain [_ peers-ids _ _] := (And/right inv x x-in))
+    (l/obtain [_ _ _ good2] := (And/right inv2 x2 x2-in))
+    (l/rw [x2-disk] :at good2)
+    (l/have elected
+      := (ss/elected-of-leader ids nodes2 _ inv2 good2 leader
+                               (by (l/rw [same-peers peers-ids])) (by (l/rw [same-id]) (l/exact x-id))))
+    (l/rw [same-id] :at elected)
+    (l/exact elected)]})
+
+(l/deflemma node-elected
+  "A leader node of a cluster is elected in its term."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [y Node]
+   [inv (ss/cluster-inv? ids nodes)]
+   [y-in (l/in? y nodes)]
+   [leader (= (:role (:disk y)) :leader)]]
+  (and (l/in? (:id (:disk y)) ids)
+       (ss/elected-in? (s/network nodes) ids (:id (:disk y)) (:current-term (:disk y))))
+  {:proof
+   [(l/obtain [[mem-is-disk _ _ _] peers-ids _ good] := (And/right inv y y-in))
+    (l/have y-id (l/in? (:id (:disk y)) ids)
+      :by [(l/rw [(<- mem-is-disk)]) (l/exact (ss/id-in-ids ids nodes y inv y-in))])
+    (l/exact [y-id (ss/elected-of-leader ids nodes _ inv good leader peers-ids y-id)])]})
+
+(l/deflemma mv-leaders-ghost
+  "A move keeps leaders-ghost?: the moved node's log is the new ghost at its
+  term if it leads, and no other leader is in that term."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [mv (moving? ids k nodes nodes2 x step)]
+   [leaders (leaders-ghost? nodes G)]
+   [next (next-ghost? G G2 (es/handled-state (:disk x) step))]]
+  (leaders-ghost? nodes2 G2)
+  {:proof
+   [(l/obtain [grows _] := (mv-net ids k nodes nodes2 x step mv))
+    (l/have unique := (mv-new-unique ids k nodes nodes2 x step mv))
+    (l/obtain [_ inv _ _ _ _ _ _ _ _ _ _ [after-of _ _] _] := mv)
+    (l/intro y y-in leader)
+    (l/rw [(next _)])
+    (l/unfold ghost-after)
+    (l/obtain (or [y-old other] [y-new _ _]) := (after-of y y-in))
+    [(l/by-cases at-new (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                             (= (:current-term (:disk y)) (:current-term (es/handled-state (:disk x) step)))))
+     [l/exfalso
+      (l/obtain [new-leader same-term] := at-new)
+      (l/obtain [y-id elected] := (node-elected ids nodes y inv y-old leader))
+      (l/rw [same-term] :at elected)
+      (l/exact (other (unique new-leader _ y-id (ss/elected-mono _ _ ids _ _ elected grows))))]
+     [(l/rw [(ite-eq-right at-new)])
+      (l/exact (leaders y y-old leader))]]
+    [(l/rw [y-new] :at [leader :goal])
+     (l/rw [(ite-eq-left [leader rfl])])]]})
+
+(l/deflemma mv-ghost-led
+  "A move keeps ghost-led?: a new leader's term is led by it; a term led
+  before stays led by its node, which keeps leading while in it."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [mv (moving? ids k nodes nodes2 x step)]
+   [led (ghost-led? ids nodes G)]
+   [next (next-ghost? G G2 (es/handled-state (:disk x) step))]]
+  (ghost-led? ids nodes2 G2)
+  {:proof
+   [(l/obtain [same-id _ term-up only-new _] := (mv-self ids k nodes nodes2 x step mv))
+    (l/obtain [grows _] := (mv-net ids k nodes nodes2 x step mv))
+    (l/obtain [x-id _] := (mv-leader-elected ids k nodes nodes2 x step mv))
+    (l/have new-elected := (mv-new-elected ids k nodes nodes2 x step mv))
+    (l/have stays := (mv-stays-leader ids k nodes nodes2 x step mv))
+    (l/obtain [_ _ _ _ _ _ _ _ _ x-in _ _ [after-of _ _] _] := mv)
+    (l/intro t pos long)
+    (l/rw [(next t)] :at long)
+    (l/unfold ghost-after :at long)
+    (l/by-cases at-new (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                            (= t (:current-term (es/handled-state (:disk x) step)))))
+    ;; the new leader's term
+    [(l/obtain [new-leader t-is] := at-new)
+     (l/refine [_ x-id ?_ (fn [y y-in y-id] ?_)])
+     [(l/rw [t-is]) (l/exact (new-elected new-leader))]
+     [(l/rw [(only-new y y-in y-id) t-is])
+      (l/exact [(by l/omega) (fn [_] new-leader)])]]
+    ;; a term led before
+    [(l/rw [(ite-eq-right at-new)] :at long)
+     (l/obtain [c c-in [elected terms]] := (led t pos long))
+     (l/refine [c c-in (ss/elected-mono _ _ ids c t elected grows) (fn [y y-in y-id] ?_)])
+     (l/obtain (or [y-old _] [y-new _ _]) := (after-of y y-in))
+     [(l/exact (terms y y-old y-id))]
+     [(l/rw [y-new] :at [y-id :goal])
+      (l/rw [same-id] :at y-id)
+      (l/obtain [behind leads] := (terms x x-in y-id))
+      (l/refine [(by l/omega) (fn [same] ?_)])
+      (l/have same-term (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))
+        :by [l/omega])
+      (l/exact (stays (leads (by l/omega)) same-term))]]]})
+
+(l/deflemma mv-leader-log
+  "In a move that leaves x leading, its log is the old one, or the old one
+  with a client command appended in the term it led."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [mv (moving? ids k nodes nodes2 x step)]
+   [leader (= (:role (es/handled-state (:disk x) step)) :leader)]]
+  (or (= (:log (es/handled-state (:disk x) step)) (:log (:disk x)))
+      (and (= (:role (:disk x)) :leader)
+           (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))
+           (= (:kind step) :submit)
+           (= (es/handled-state (:disk x) step) (core/append-command (:disk x) (:command step)))))
+  {:proof
+   [(l/obtain [_ not-own-ae] := (mv-not-own ids k nodes nodes2 x step mv))
+    (l/by-cases stays (and (= (:role (:disk x)) :leader)
+                           (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))))
+    [(l/obtain [was-leader same-term] := stays)
+     (l/obtain (or [same-log _ _] [submit is-append] [_ _ _ _ is-advance])
+       := (handled-old-leader _ step was-leader (not-own-ae was-leader) same-term))
+     [(l/exact (Or/inl same-log))]
+     [(l/exact (Or/inr [was-leader same-term submit is-append]))]
+     [(l/refine (Or/inl ?_))
+      (l/rw [is-advance (And/right (advance-commit-match _))])]]
+    [(l/exact (Or/inl (And/left (handled-new-leader _ step leader stays))))]]})
+
+(l/deflemma mv-fresh-no-own
+  "A node that becomes leader of a term holds no entry of that term: on a
+  timeout the term is new, and an entry made in a term it campaigns in
+  would be the leader's own, while it was a candidate."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]]
+   [mv (moving? ids k nodes nodes2 x step)]
+   [chains (chains? nodes G)]
+   [leader (= (:role (es/handled-state (:disk x) step)) :leader)]
+   [fresh (not (and (= (:role (:disk x)) :leader)
+                    (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))))]]
+  (l/forall [j :nat]
+    (l/implies (< j (l/len (:log (:disk x))))
+      (not= (:term (nth (:log (:disk x)) j)) (:current-term (es/handled-state (:disk x) step)))))
+  {:proof
+   [(l/have unique := (mv-new-unique ids k nodes nodes2 x step mv leader))
+    (l/obtain [grows _] := (mv-net ids k nodes nodes2 x step mv))
+    (l/obtain [_ inv _ [_ _ _ anywhere-ok _] _ _ _ _ _ x-in _ _ _ _] := mv)
+    (l/obtain [[_ _ _ self] _ _ _] := (And/right inv x x-in))
+    (l/obtain [_ _ how _] := (handled-new-leader _ step leader fresh))
+    (l/intro j small same)
+    (l/have bounded := (And/right (And/left chains x x-in) j small))
+    (l/obtain (or [_ up] [cand same-term]) := how)
+    [l/omega]
+    (l/have positive := (And/right (self (Or/inl cand))))
+    (l/obtain [_ _ [_ made]] := (anywhere-ok _ (Or/inl [x x-in (lm/nth-mem _ j small)])))
+    (l/obtain [c c-in [elected terms]] := (made (by l/omega)))
+    (l/rw [same] :at elected)
+    (l/have c-is-x := (unique c c-in (ss/elected-mono _ _ ids c _ elected grows)))
+    (l/obtain [_ leads] := (terms x x-in (by (l/rw [c-is-x]))))
+    (l/rw [same] :at leads)
+    (l/rw [(And/left (leads (Eq/symm same-term)))] :at cand)
+    (l/simp :at cand)]})
+
+(l/deflemma nth-append-last
+  "xs with e appended reads e at xs's length."
+  [[xs [:vec Entry]] [e Entry]]
+  (= (nth (conj xs e) (l/len xs)) e)
+  {:proof
+   [(l/rw [List/getD-eq-getElem?-getD List/getElem?-concat-length Option/getD-some])]})
+
+(l/deflemma append-command-shape
+  "A client command appends one entry, of the leader's term, past the log."
+  [[st RaftState] [c :nat]]
+  (and (= (l/len (:log (core/append-command st c))) (+ (l/len (:log st)) 1))
+       (l/forall [j :nat]
+         (l/implies (< j (l/len (:log st)))
+           (= (nth (:log (core/append-command st c)) j) (nth (:log st) j))))
+       (= (:term (nth (:log (core/append-command st c)) (l/len (:log st)))) (:current-term st)))
+  {:proof
+   [(l/rw [es/append-command-log])
+    (l/refine [(by l/simp) (fn [j small] (nth-append-left _ _ j small)) ?_])
+    (l/rw [nth-append-last])
+    (l/simp [core/entry])]})
+
+(l/deflemma mv-ghost-ok
+  "A move keeps ghost-ok?: the moved leader's log is contiguous, has terms
+  up to its own, and its own term's entries come last."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [mv (moving? ids k nodes nodes2 x step)]
+   [ghost (ghost-ok? G)]
+   [leaders (leaders-ghost? nodes G)]
+   [chains (chains? nodes G)]
+   [next (next-ghost? G G2 (es/handled-state (:disk x) step))]]
+  (ghost-ok? G2)
+  {:proof
+   [(l/obtain [_ _ term-up _ _] := (mv-self ids k nodes nodes2 x step mv))
+    (l/have log-of := (mv-leader-log ids k nodes nodes2 x step mv))
+    (l/have no-own := (mv-fresh-no-own ids k nodes nodes2 x step G mv chains))
+    (l/obtain [_ _ _ _ _ inv2 _ _ matching2 x-in _ _ [_ _ [x2 x2-in x2-disk _]] _] := mv)
+    (l/obtain [[_ _ _ self2] _ _ _] := (And/right inv2 x2 x2-in))
+    (l/rw [x2-disk] :at self2)
+    (l/have contig2 := (And/left matching2 x2 x2-in))
+    (l/rw [x2-disk] :at contig2)
+    (l/have x-terms := (And/right (And/left chains x x-in)))
+    (l/obtain [g0 g-all] := ghost)
+    (l/refine [?_ (fn [u] ?_)])
+    ;; G2 0 is G 0: a leader's term is past 0
+    [(l/rw [(next 0)])
+     (l/unfold ghost-after)
+     (l/by-cases at-new (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                             (= 0 (:current-term (es/handled-state (:disk x) step)))))
+     [(l/obtain [leader zero] := at-new)
+      (l/have positive := (And/right (self2 (Or/inr leader))))
+      l/omega]
+     [(l/rw [(ite-eq-right at-new)]) (l/exact g0)]]
+    (l/rw [(next u)])
+    (l/unfold ghost-after)
+    (l/by-cases at-new (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                            (= u (:current-term (es/handled-state (:disk x) step)))))
+    [(l/rw [(ite-eq-left at-new)])
+     (l/obtain [leader u-is] := at-new)
+     (l/subst u-is)
+     (l/obtain (or same-log [was-leader same-term _ is-append]) := (log-of leader))
+     ;; the log it had
+     [(l/rw [same-log])
+      (l/refine [(by (l/rw [(<- same-log)]) (l/exact contig2))
+                 (fn [j small] (by (l/have b := (x-terms j small)) l/omega))
+                 (fn [i j le small own] ?_)])
+      (l/by-cases stays (and (= (:role (:disk x)) :leader)
+                             (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))))
+      [(l/obtain [was-leader same-term] := stays)
+       (l/rw [same-term] :at [own :goal])
+       (l/rw [(leaders x x-in was-leader)] :at [small own :goal])
+       (l/exact (And/right (And/right (g-all _)) i j le small own))]
+      [(l/exact (absurd own (no-own leader stays i (by l/omega))))]]
+     ;; the log it had, and a client command
+     [(l/obtain [new-len old-part last-term] := (append-command-shape (:disk x) (:command step)))
+      (l/have term-of (= (:current-term (core/append-command (:disk x) (:command step)))
+                         (:current-term (:disk x)))
+        :by [(l/simp [core/append-command])])
+      (l/rw [is-append] :at [contig2 :goal])
+      (l/rw [term-of])
+      (l/refine [contig2 (fn [j small] ?_) (fn [i j le small own] ?_)])
+      [(l/rw [new-len] :at small)
+       (l/by-cases old (< j (l/len (:log (:disk x)))))
+       [(l/rw [(old-part j old)])
+        (l/exact (x-terms j old))]
+       [(l/have at-end (= j (l/len (:log (:disk x)))) :by [l/omega])
+        (l/rw [at-end last-term])
+        l/omega]]
+      [(l/rw [new-len] :at small)
+       (l/by-cases old (< j (l/len (:log (:disk x)))))
+       [(l/rw [(old-part j old)])
+        (l/rw [(old-part i (by l/omega))] :at own)
+        (l/have in-g := (leaders x x-in was-leader))
+        (l/rw [in-g] :at [old own :goal])
+        (l/exact (And/right (And/right (g-all _)) i j le old own))]
+       [(l/have at-end (= j (l/len (:log (:disk x)))) :by [l/omega])
+        (l/rw [at-end last-term])]]]]
+    [(l/rw [(ite-eq-right at-new)]) (l/exact (g-all u))]]})
+
+(l/deflemma chain-of-prefix
+  "A log that agrees with a chain ys up to its last position is a chain."
+  [[G [:fn :nat [:vec Entry]]] [xs [:vec Entry]] [ys [:vec Entry]] [c :nat]
+   [ys-chain (chain? G ys)]
+   [agree (agree-to? xs ys c)]
+   [len-is (= (l/len xs) (+ c 1))]]
+  (chain? G xs)
+  {:proof
+   [(l/refine [(agree-trans _ _ _ 0 (agree-down _ _ _ 0 agree (by l/omega)) (And/left ys-chain))
+               (fn [j small] ?_)])
+    (l/have upto-j := (agree-down _ _ _ j agree (by l/omega)))
+    (l/obtain [_ in-ys same] := (agree-down _ _ _ j agree (by l/omega)))
+    (l/have ys-at := (And/right ys-chain j in-ys))
+    (l/rw [(<- (same j (by l/omega)))] :at ys-at)
+    (l/exact (agree-trans _ _ _ _ upto-j ys-at))]})
+
+(l/deflemma log-facts
+  "A node's log, under the entry and match invariants: contiguous, its
+  term-0 entry first, at most i32max long."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [y Node]
+   [entries (es/entry-inv? ids k nodes)]
+   [small (< k 2147483647)]
+   [matching (lm/match-inv? nodes)]
+   [y-in (l/in? y nodes)]]
+  (and (lm/contig-from? 0 (:log (:disk y)))
+       (l/forall [j :nat]
+         (l/implies (< j (l/len (:log (:disk y)))) (= (:term (nth (:log (:disk y)) j)) 0) (= j 0)))
+       (<= (l/len (:log (:disk y))) 2147483647))
+  {:proof
+   [(l/have contig := (And/left matching y y-in))
+    (l/obtain [_ last-small] := (es/last-bound ids k nodes entries y y-in))
+    (l/have last-len := (lm/last-index-contig _ contig))
+    (l/obtain [_ _ _ anywhere-ok _] := entries)
+    (l/refine [contig (fn [j in-log zero] ?_) (by l/omega)])
+    (l/obtain [_ _ [first-one _]] := (anywhere-ok _ (Or/inl [y y-in (lm/nth-mem _ j in-log)])))
+    (l/have at-j := (contig j in-log))
+    (l/rw [(first-one zero)] :at at-j)
+    (l/simp [core/entry] :at at-j)
+    l/omega]})
+
+(l/deflemma agree-prefix
+  "Agreement up to c carries to a log that extends xs."
+  [[xs [:vec Entry]] [xs2 [:vec Entry]] [ys [:vec Entry]] [c :nat]
+   [longer (<= (l/len xs) (l/len xs2))]
+   [keeps (l/forall [j :nat] (l/implies (< j (l/len xs)) (= (nth xs2 j) (nth xs j))))]
+   [agree (agree-to? xs ys c)]]
+  (agree-to? xs2 ys c)
+  {:proof
+   [(l/obtain [in-xs in-ys same] := agree)
+    (l/refine [(by l/omega) in-ys (fn [i le] ?_)])
+    (l/rw [(keeps i (by l/omega)) (same i le)])]})
+
+(l/deflemma merged-chain
+  "Under the invariant, a node's log merged with an AppendEntries on the
+  network that it accepted is a chain of G with terms up to the message's,
+  and follows merging? against G of that term."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [x Node]
+   [s2 RaftState] [m Message]
+   [entries (es/entry-inv? ids k nodes)]
+   [small (< k 2147483647)]
+   [matching (lm/match-inv? nodes)]
+   [ghost (ghost-ok? G)]
+   [chains (chains? nodes G)]
+   [sent (sent-ok? ids nodes G)]
+   [x-in (l/in? x nodes)]
+   [m-in (l/in? m (s/network nodes))]
+   [is-ae (= (:type m) :append-entries)]
+   [merged (merged? (:disk x) s2 m)]]
+  (and (<= 0 (l/int (:prev-log-index m)))
+       (merging? (:log (:disk x)) (G (:term m)) m (l/nat (l/int (:prev-log-index m)))
+                 (l/len (:entries m)) (:log s2))
+       (chain? G (:log s2))
+       (l/forall [j :nat] (l/implies (< j (l/len (:log s2))) (<= (:term (nth (:log s2) j)) (:term m)))))
+  {:proof
+   [(l/obtain [term-le found prev-term log-is _ _] := merged)
+    (l/obtain [contig zero-first fits] := (log-facts ids k nodes x entries small matching x-in))
+    (l/obtain [x-chain x-terms] := (And/left chains x x-in))
+    (l/obtain [low _ spec] :=
+      (ae-merging ids k nodes G m _ matching chains sent m-in is-ae contig x-chain zero-first fits
+                  found prev-term))
+    (l/obtain [led _ _ _] := (sent m m-in is-ae))
+    (l/have g-chain := (And/right chains _ led))
+    (l/obtain [_ g-terms _] := (And/right ghost (:term m)))
+    (l/rw [(<- log-is)] :at spec)
+    (l/refine [low spec ?_])
+    (l/obtain [_ upto longer-same same-if] := spec)
+    (l/by-cases kept (= (:log s2) (:log (:disk x))))
+    [(l/rw [kept])
+     (l/exact [x-chain (fn [j j-small] (by (l/have b := (x-terms j j-small)) l/omega))])]
+    (l/have len-is (= (l/len (:log s2))
+                      (+ (+ (l/nat (l/int (:prev-log-index m))) (l/len (:entries m))) 1))
+      :by [(l/by-cases long (< (+ (+ (l/nat (l/int (:prev-log-index m))) (l/len (:entries m))) 1)
+                                (l/len (:log s2))))
+           [(l/exact (absurd (longer-same long) kept))]
+           [(l/have reach := (And/left upto)) l/omega]])
+    (l/refine [(chain-of-prefix G _ _ _ g-chain upto len-is) (fn [j j-small] ?_)])
+    (l/obtain [_ in-g same] := (agree-down _ _ _ j upto (by l/omega)))
+    (l/rw [(same j (by l/omega))])
+    (l/exact (g-terms j in-g))]})
+
+(l/deflemma mv-chain-self
+  "The moved node's log is a chain of the new ghost, with terms up to its
+  own: kept, extended by a client command (the new ghost at its term), or
+  merged from a leader log."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [mv (moving? ids k nodes nodes2 x step)]
+   [small (< k 2147483647)]
+   [ghost (ghost-ok? G)]
+   [chains (chains? nodes G)]
+   [sent (sent-ok? ids nodes G)]
+   [ext (ghost-ext? G G2)]
+   [next (next-ghost? G G2 (es/handled-state (:disk x) step))]]
+  (and (chain? G2 (:log (es/handled-state (:disk x) step)))
+       (l/forall [j :nat]
+         (l/implies (< j (l/len (:log (es/handled-state (:disk x) step))))
+           (<= (:term (nth (:log (es/handled-state (:disk x) step)) j))
+               (:current-term (es/handled-state (:disk x) step))))))
+  {:proof
+   [(l/obtain [_ _ term-up _ _] := (mv-self ids k nodes nodes2 x step mv))
+    (l/obtain [_ _ _ entries matching _ _ _ _ x-in addressed _ _ _] := mv)
+    (l/obtain [x-chain x-terms] := (And/left chains x x-in))
+    (l/have x-chain2 := (chain-ext G G2 _ ext x-chain))
+    (l/obtain (or [same-log _] [_ _ _ same-log] [submit was-leader is-append] [delivered ae merged])
+      := (handled-log-commit (:disk x) step))
+    [(l/rw [same-log])
+     (l/exact [x-chain2 (fn [j small] (by (l/have b := (x-terms j small)) l/omega))])]
+    [(l/rw [same-log])
+     (l/exact [x-chain2 (fn [j small] (by (l/have b := (x-terms j small)) l/omega))])]
+    ;; a client command: the new log is the new ghost at its term
+    [(l/obtain [new-len old-part last-term] := (append-command-shape (:disk x) (:command step)))
+     (l/have term-of (= (:current-term (core/append-command (:disk x) (:command step)))
+                        (:current-term (:disk x)))
+       :by [(l/simp [core/append-command])])
+     (l/have role-of (= (:role (core/append-command (:disk x) (:command step))) :leader)
+       :by [(l/simp [core/append-command was-leader])])
+     (l/have g2-at (= (G2 (:current-term (:disk x))) (:log (core/append-command (:disk x) (:command step))))
+       :by [(l/rw [(next _) is-append])
+            (l/unfold ghost-after)
+            (l/rw [(ite-eq-left [role-of (Eq/symm term-of)])])])
+     (l/rw [is-append term-of])
+     (l/refine [[(agree-prefix _ _ _ 0 (by l/omega) old-part (And/left x-chain2)) (fn [j small] ?_)]
+                (fn [j small] ?_)])
+     [(l/by-cases old (< j (l/len (:log (:disk x)))))
+      [(l/rw [(old-part j old)])
+       (l/exact (agree-prefix _ _ _ j (by l/omega) old-part ((And/right x-chain2) j old)))]
+      [(l/have at-end (= j (l/len (:log (:disk x)))) :by [l/omega])
+       (l/rw [at-end last-term g2-at])
+       (l/exact (agree-refl _ _ (by l/omega)))]]
+     [(l/by-cases old (< j (l/len (:log (:disk x)))))
+      [(l/rw [(old-part j old)])
+       (l/exact (x-terms j old))]
+      [(l/have at-end (= j (l/len (:log (:disk x)))) :by [l/omega])
+       (l/rw [at-end last-term])
+       l/omega]]]
+    ;; a merge: a prefix of a leader log, or the old log
+    [(l/obtain [on-net _] := (addressed delivered))
+     (l/have facts := (merged-chain ids k nodes G x _ _ entries small matching ghost chains sent
+                                    x-in on-net ae merged))
+     (l/obtain [_ _ _ _ term-is _] := merged)
+     (l/obtain [_ _ chain2 terms2] := facts)
+     (l/rw [term-is])
+     (l/exact [(chain-ext G G2 _ ext chain2) terms2])]]})
+
+(l/deflemma mv-chains
+  "A move keeps chains?: the moved node's log by mv-chain-self, the others
+  and the old ghost logs through the extension, and the new ghost log is the
+  moved node's."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [mv (moving? ids k nodes nodes2 x step)]
+   [small (< k 2147483647)]
+   [ghost (ghost-ok? G)]
+   [chains (chains? nodes G)]
+   [sent (sent-ok? ids nodes G)]
+   [ext (ghost-ext? G G2)]
+   [next (next-ghost? G G2 (es/handled-state (:disk x) step))]]
+  (chains? nodes2 G2)
+  {:proof
+   [(l/obtain [self-chain self-terms] :=
+      (mv-chain-self ids k nodes nodes2 x step G G2 mv small ghost chains sent ext next))
+    (l/obtain [_ _ _ _ _ _ _ _ _ _ _ _ [after-of _ _] _] := mv)
+    (l/obtain [node-chains ghost-chains] := chains)
+    (l/refine [(fn [y y-in] ?_) (fn [u long] ?_)])
+    [(l/obtain (or [y-old _] [y-new _ _]) := (after-of y y-in))
+     [(l/obtain [y-chain y-terms] := (node-chains y y-old))
+      (l/exact [(chain-ext G G2 _ ext y-chain) y-terms])]
+     [(l/rw [y-new])
+      (l/exact [self-chain self-terms])]]
+    [(l/rw [(next u)] :at [long :goal])
+     (l/unfold ghost-after :at [long :goal])
+     (l/by-cases at-new (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                             (= u (:current-term (es/handled-state (:disk x) step)))))
+     [(l/rw [(ite-eq-left at-new)])
+      (l/exact self-chain)]
+     [(l/rw [(ite-eq-right at-new)] :at [long :goal])
+      (l/exact (chain-ext G G2 _ ext (ghost-chains u long)))]]]})
