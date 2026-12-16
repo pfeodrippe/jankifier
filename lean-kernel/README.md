@@ -810,10 +810,10 @@ jank proof forms above.
 - `src/raft/proof/crash.jank` + `crash_safety.jank` — one server that may crash
   after any prefix of a handler's I/O and restart from its last persisted state.
   The node is modeled in jank (memory, disk, every message sent) around the real
-  `handle!`, `start-election!` and `submit!`. Crash-safe voting is proved for
-  every starting state with a real id and every sequence of deliveries, election
-  timeouts, client commands and crash points: the votes that leave the node name at most one candidate per
-  term. `l/search!` finds the send-first mutant voting twice: it crashes after
+  `handle!`, `tick-at!` (leader heartbeats and election timeouts) and `submit!`.
+  Crash-safe voting is proved for every starting state with a real id and every
+  sequence of deliveries, timer ticks, client commands and crash points: the
+  votes that leave the node name at most one candidate per term. `l/search!` finds the send-first mutant voting twice: it crashes after
   the reply leaves, before the vote is on disk, then grants another candidate.
   The proof is jank: the broadcasts' effect on the world as equations
   (`l/reset-in`), a lemma per handler and per action of the server, and the

@@ -170,7 +170,7 @@ Target properties from the Raft paper/TLA+ specification, tracked separately
 from the implementation slices above.
 
 Scope of the cluster theorems: nodes run the translated `raft.server`
-handlers (`handle!`, `start-election!`, `submit!`). Only their I/O is
+handlers (`handle!`, `tick-at!`, `submit!`). Only their I/O is
 modeled (`raft.proof.world`): `send!` and `persist!` are one ordered event
 log, and the real transport and fsync are the trusted boundary. The network
 holds every message ever sent and delivers any of them to its addressee, in

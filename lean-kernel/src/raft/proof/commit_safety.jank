@@ -55,16 +55,19 @@
 ;; ---------------------------------------------------------------------------
 
 (l/defspec step-events
-  "The I/O events of the real server's action from state st: a persist of
-  the handled state, then the messages it sends; none for a client command
-  to a non-leader or a message of no known type."
+  "The I/O events of the real server's action from state st: a leader's
+  heartbeat sends AppendEntries without persisting; any other active action
+  persists the handled state, then sends; none for a client command to a
+  non-leader or a message of no known type."
   [[st RaftState] [step Step]] [:vec WorldEvent]
-  (if (= (:kind step) :elect)
-    (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
-          (if (= (:role (es/handled-state st step)) :leader)
-            (cs/append-sends (w/model-server st) (es/handled-state st step))
-            (map (fn [m] (cs/send-event (w/model-server st) (es/handled-state st step) m))
-                 (cs/vote-msgs (w/model-server st) (es/handled-state st step)))))
+  (if (= (:kind step) :tick)
+    (if (= (:role st) :leader)
+      (cs/append-sends (w/model-server st) (es/handled-state st step))
+      (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
+            (if (= (:role (es/handled-state st step)) :leader)
+              (cs/append-sends (w/model-server st) (es/handled-state st step))
+              (map (fn [m] (cs/send-event (w/model-server st) (es/handled-state st step) m))
+                   (cs/vote-msgs (w/model-server st) (es/handled-state st step))))))
     (if (= (:kind step) :submit)
       (if (= (:role st) :leader)
         (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
@@ -100,13 +103,17 @@
   (= (:events (l/result w (c/act st step false))) (step-events st step))
   {:proof
    [(l/unfold step-events es/handled-state)
-    (l/by-cases elect (= (:kind step) :elect))
-    [(l/simp [c/act w/model-server server/start-election! w/persist-model w/event elect
-              cs/broadcast-append-world cs/broadcast-vote-world cs/append-sends cs/send-event
-              cs/vote-msgs])
+    (l/by-cases elect (= (:kind step) :tick))
+    [(l/by-cases was-leader (= (:role st) :leader))
+     [(l/simp [c/act w/model-server server/tick-at! server/alive? w/event elect was-leader
+               cs/broadcast-append-world cs/append-sends cs/send-event])]
+     [(l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
+               w/persist-model w/event elect was-leader
+               cs/broadcast-append-world cs/broadcast-vote-world cs/append-sends cs/send-event
+               cs/vote-msgs])
       l/split
       [(l/simp [cs/send-event])]
-      [(l/simp [cs/send-event])]]
+      [(l/simp [cs/send-event])]]]
     [(l/by-cases submit (= (:kind step) :submit))
      [(l/simp [c/act w/model-server server/submit! w/persist-model w/event elect submit
                cs/broadcast-append-world cs/append-sends cs/send-event])
@@ -139,30 +146,39 @@
   (l/exists [e :in (step-events st step)] (and (= (:kind e) :send) (l/in? m (:msgs e)))))
 
 (l/deflemma step-events-shape
-  "An action logs nothing, and then leaves the state as it is, or a persist
-  of the handled state followed by sends."
+  "An action logs only sends (possibly none), and then leaves the state as it
+  is, or a persist of the handled state followed by sends."
   [[st RaftState] [step Step]]
-  (or (and (= (step-events st step) []) (= (es/handled-state st step) st))
+  (or (and (= (es/handled-state st step) st)
+           (l/forall [e :in (step-events st step)] (= (:kind e) :send)))
       (l/exists [rest [:vec WorldEvent]]
         (and (= (step-events st step)
                 (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)} rest))
              (l/forall [e :in rest] (= (:kind e) :send)))))
   {:proof
    [(l/unfold step-events)
-    (l/by-cases elect (= (:kind step) :elect))
-    [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-left elect)])) ?_]))
-     (l/intro e e-in)
-     (l/by-cases won (= (:role (es/handled-state st step)) :leader))
-     [(l/rw [(ite-eq-left won)] :at e-in)
+    (l/by-cases elect (= (:kind step) :tick))
+    [(l/by-cases was-leader (= (:role st) :leader))
+     [(l/refine (Or/inl [(by (l/simp [es/handled-state elect was-leader])) ?_]))
+      (l/intro e e-in)
+      (l/rw [(ite-eq-left elect) (ite-eq-left was-leader)] :at e-in)
       (l/simp [cs/append-sends] :at e-in)
       (l/obtain [p _ _ is-e] := e-in)
       (l/subst is-e)
       (l/simp [cs/send-event])]
-     [(l/rw [(ite-eq-right won)] :at e-in)
-      (l/simp [cs/vote-msgs] :at e-in)
-      (l/obtain [p _ is-e] := e-in)
-      (l/subst is-e)
-      (l/simp [cs/send-event])]]
+     [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-left elect) (ite-eq-right was-leader)])) ?_]))
+      (l/intro e e-in)
+      (l/by-cases won (= (:role (es/handled-state st step)) :leader))
+      [(l/rw [(ite-eq-left won)] :at e-in)
+       (l/simp [cs/append-sends] :at e-in)
+       (l/obtain [p _ _ is-e] := e-in)
+       (l/subst is-e)
+       (l/simp [cs/send-event])]
+      [(l/rw [(ite-eq-right won)] :at e-in)
+       (l/simp [cs/vote-msgs] :at e-in)
+       (l/obtain [p _ is-e] := e-in)
+       (l/subst is-e)
+       (l/simp [cs/send-event])]]]
     [(l/by-cases submit (= (:kind step) :submit))
      [(l/by-cases leader (= (:role st) :leader))
       [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-right elect) (ite-eq-left submit) (ite-eq-left leader)])) ?_]))
@@ -171,8 +187,8 @@
        (l/obtain [p _ _ is-e] := e-in)
        (l/subst is-e)
        (l/simp [cs/send-event])]
-      [(l/refine (Or/inl [(by (l/simp [elect submit leader]))
-                          (by (l/simp [es/handled-state elect submit leader]))]))]]
+      [(l/refine (Or/inl [(by (l/simp [es/handled-state elect submit leader]))
+                          (by (l/simp [elect submit leader]))]))]]
      [(l/by-cases rv (= (:type (:msg step)) :request-vote))
       [(l/refine (Or/inr [_ (by (l/rw [(ite-eq-right elect) (ite-eq-right submit) (ite-eq-left rv)])) ?_]))
        (l/intro e e-in)
@@ -204,8 +220,8 @@
           [(l/rw [(ite-eq-left resend)] :at e-in)
            (l/simp :at e-in) (l/rw [e-in]) (l/simp [cs/send-event])]
           [(l/rw [(ite-eq-right resend)] :at e-in) (l/simp :at e-in)]]
-         [(l/refine (Or/inl [(by (l/simp [elect submit rv vr ae ar]))
-                             (by (l/simp [es/handled-state elect submit rv vr ae ar]))]))]]]]]]]})
+         [(l/refine (Or/inl [(by (l/simp [es/handled-state elect submit rv vr ae ar]))
+                             (by (l/simp [elect submit rv vr ae ar]))]))]]]]]]]})
 
 (l/deflemma sent-from
   "A message sent through events was sent before them, or by one of their
@@ -295,11 +311,24 @@
     (l/have state := (es/act-state w (:disk n) step))
     (l/simp :only [result] :at [events state])
     (l/rw [events state])
-    (l/obtain (or [none same] [rest [shape sends]]) := (step-events-shape (:disk n) step))
-    ;; nothing logged: the node stays
-    [(l/rw [none same])
-     (l/left)
-     (l/simp [mem-is-disk])]
+    (l/obtain (or [same sends] [rest [shape sends]]) := (step-events-shape (:disk n) step))
+    ;; sends only: the state stays and every new message is sent by the step
+    [(l/by-cases crash (= (:crash step) true))
+     [(l/simp :only [crash ite-true])
+      (l/have d-stays := (disk-of-sends (List/take (:cut step) (step-events (:disk n) step))
+                                        (:disk n) (fn [e e-in] (sends e (List/mem-of-mem-take e-in)))))
+      (l/right)
+      (l/refine [(by (l/rw [d-stays same])) (by (l/rw [d-stays same])) (fn [m m-in] ?_)])
+      (l/obtain (or old [e e-in sent]) := (sent-from _ _ m m-in))
+      [(l/exact (Or/inl old))]
+      [(l/exact (Or/inr [e (List/mem-of-mem-take e-in) sent]))]]
+     [(l/simp :only [crash Bool/false-eq-true ite-false])
+      (l/have d-stays := (disk-of-sends (step-events (:disk n) step) (:disk n) sends))
+      (l/right)
+      (l/refine [(by (l/rw [d-stays same])) (by l/simp) (fn [m m-in] ?_)])
+      (l/obtain (or old [e e-in sent]) := (sent-from _ _ m m-in))
+      [(l/exact (Or/inl old))]
+      [(l/exact (Or/inr [e e-in sent]))]]]
     (l/rw [shape])
     (l/have out-of (l/forall [m Message]
                      (l/implies (l/exists [e :in rest] (and (= (:kind e) :send) (l/in? m (:msgs e))))
@@ -361,7 +390,7 @@
     (l/rw [events state])
     (l/obtain (or [crash cut] none) := quiet)
     [(l/simp [crash cut])]
-    [(l/obtain (or [_ same] [rest [shape _]]) := (step-events-shape mem step))
+    [(l/obtain (or [same _] [rest [shape _]]) := (step-events-shape mem step))
      [(l/rw [none same]) l/simp]
      [(l/rw [shape] :at none) (l/simp :at none)]]]})
 
@@ -386,8 +415,24 @@
     (l/have state := (es/act-state w (:disk n) step))
     (l/simp :only [result] :at [events state])
     (l/rw [events state])
-    (l/obtain (or [none _] [rest [shape sends]]) := (step-events-shape (:disk n) step))
-    [l/exfalso (l/exact (moving (Or/inr none)))]
+    (l/obtain (or [same sends] [rest [shape sends]]) := (step-events-shape (:disk n) step))
+    ;; sends only: the state stays and every new message is sent by the step
+    [(l/by-cases crash (= (:crash step) true))
+     [(l/simp :only [crash ite-true])
+      (l/have d-stays := (disk-of-sends (List/take (:cut step) (step-events (:disk n) step))
+                                        (:disk n) (fn [e e-in] (sends e (List/mem-of-mem-take e-in)))))
+      (l/refine [(by (l/rw [d-stays same])) (by (l/rw [d-stays same])) (fn [m m-in] ?_)
+                 (fn [m m-in] (ss/sent-grows _ _ m m-in))])
+      (l/obtain (or old [e e-in sent]) := (sent-from _ _ m m-in))
+      [(l/exact (Or/inl old))]
+      [(l/exact (Or/inr [e (List/mem-of-mem-take e-in) sent]))]]
+     [(l/simp :only [crash Bool/false-eq-true ite-false])
+      (l/have d-stays := (disk-of-sends (step-events (:disk n) step) (:disk n) sends))
+      (l/refine [(by (l/rw [d-stays same])) (by l/simp) (fn [m m-in] ?_)
+                 (fn [m m-in] (ss/sent-grows _ _ m m-in))])
+      (l/obtain (or old [e e-in sent]) := (sent-from _ _ m m-in))
+      [(l/exact (Or/inl old))]
+      [(l/exact (Or/inr [e e-in sent]))]]]
     (l/have out-of (l/forall [m Message]
                      (l/implies (l/exists [e :in rest] (and (= (:kind e) :send) (l/in? m (:msgs e))))
                                 (out? (:disk n) step m)))
@@ -1567,7 +1612,7 @@
    [out (out? st step m)]]
   (or (and (= (:role (es/handled-state st step)) :leader)
            (= m (cluster/append-msg (es/handled-state st step) (:to m))))
-      (and (= (:kind step) :elect) (not= (:role (es/handled-state st step)) :leader)
+      (and (= (:kind step) :tick) (not= (:role (es/handled-state st step)) :leader)
            (= m (cluster/request-vote-msg (es/handled-state st step) (:to m))))
       (and (cs/delivered? step) (= (:type (:msg step)) :request-vote)
            (= m (:reply (core/handle-request-vote st (:msg step)))))
@@ -1580,15 +1625,21 @@
                               (= m r)))
       := (fn [r same] (by (l/rw [same] :at m-in) (l/simp [cs/send-event] :at m-in) (l/exact m-in))))
     (l/unfold step-events :at e-in)
-    (l/by-cases elect (= (:kind step) :elect))
+    (l/by-cases elect (= (:kind step) :tick))
     [(l/rw [(ite-eq-left elect)] :at e-in)
-     (l/obtain (or first-one rest-in) := (Iff/mp List/mem-cons e-in))
-     [(l/rw [first-one] :at is-send) (l/simp :at is-send)]
-     (l/by-cases won (= (:role (es/handled-state st step)) :leader))
-     [(l/rw [(ite-eq-left won)] :at rest-in)
-      (l/exact (Or/inl [won (append-sends-out _ _ e m rest-in m-in)]))]
-     [(l/rw [(ite-eq-right won)] :at rest-in)
-      (l/exact (Or/inr (Or/inl [elect won (vote-sends-out _ _ e m rest-in m-in)])))]]
+     (l/by-cases was-leader (= (:role st) :leader))
+     [(l/rw [(ite-eq-left was-leader)] :at e-in)
+      (l/have still (= (:role (es/handled-state st step)) :leader)
+        :by [(l/simp [es/handled-state elect was-leader])])
+      (l/exact (Or/inl [still (append-sends-out _ _ e m e-in m-in)]))]
+     [(l/rw [(ite-eq-right was-leader)] :at e-in)
+      (l/obtain (or first-one rest-in) := (Iff/mp List/mem-cons e-in))
+      [(l/rw [first-one] :at is-send) (l/simp :at is-send)]
+      (l/by-cases won (= (:role (es/handled-state st step)) :leader))
+      [(l/rw [(ite-eq-left won)] :at rest-in)
+       (l/exact (Or/inl [won (append-sends-out _ _ e m rest-in m-in)]))]
+      [(l/rw [(ite-eq-right won)] :at rest-in)
+       (l/exact (Or/inr (Or/inl [elect won (vote-sends-out _ _ e m rest-in m-in)])))]]]
     (l/rw [(ite-eq-right elect)] :at e-in)
     (l/by-cases submit (= (:kind step) :submit))
     [(l/rw [(ite-eq-left submit)] :at e-in)
@@ -1697,17 +1748,19 @@
 ;; ---------------------------------------------------------------------------
 
 (l/deflemma handled-candidate
-  "A candidate after a step timed out in it, or was that candidate already,
-  in the same term, with the same log."
+  "A candidate after a step timed out in it as a non-leader, or was that
+  candidate already, in the same term, with the same log."
   [[st RaftState] [step Step]
    [cand (= (:role (es/handled-state st step)) :candidate)]]
-  (or (= (:kind step) :elect)
+  (or (and (= (:kind step) :tick) (not= (:role st) :leader))
       (and (= (:role st) :candidate)
            (= (:current-term (es/handled-state st step)) (:current-term st))
            (= (:log (es/handled-state st step)) (:log st))))
   {:proof
-   [(l/by-cases elect (= (:kind step) :elect))
-    [(l/exact (Or/inl elect))]
+   [(l/by-cases elect (= (:kind step) :tick))
+    [(l/by-cases was-leader (= (:role st) :leader))
+     [(l/simp [es/handled-state elect was-leader] :at cand)]
+     [(l/exact (Or/inl [elect was-leader]))]]
     (l/refine (Or/inr ?_))
     (l/unfold es/handled-state :at [cand :goal])
     (l/rw [(ite-eq-right elect)] :at [cand :goal])
@@ -1768,11 +1821,12 @@
     (l/exact [cand rfl rfl])]})
 
 (l/deflemma handled-elect
-  "A timeout runs start-election."
+  "A non-leader's timeout runs start-election."
   [[st RaftState] [step Step]
-   [elect (= (:kind step) :elect)]]
+   [elect (= (:kind step) :tick)]
+   [not-leader (not= (:role st) :leader)]]
   (= (es/handled-state st step) (core/start-election st))
-  {:proof [(l/simp [es/handled-state elect])]})
+  {:proof [(l/simp [es/handled-state elect not-leader])]})
 
 (l/deflemma mv-asked
   "A move keeps asked-ok?: a new RequestVote carries the new candidate's
@@ -1793,10 +1847,11 @@
      [(l/exact (asked r old-r rv y y-old from-y cand term-y))]
      [(l/rw [y-new] :at [from-y cand term-y :goal])
       (l/rw [same-id] :at from-y)
-      (l/obtain (or elect [was-cand same-term same-log]) := (handled-candidate _ step cand))
+      (l/obtain (or [elect not-leader] [was-cand same-term same-log]) := (handled-candidate _ step cand))
       [;; a new candidate is past every RequestVote it sent before
        (l/have before := (terms r old-r x x-in from-y))
-       (l/rw [(handled-elect _ step elect) (And/left (And/right (And/right (cs/start-election-spec _))))]
+       (l/rw [(handled-elect _ step elect not-leader)
+              (And/left (And/right (And/right (cs/start-election-spec _))))]
          :at term-y)
        l/omega]
       [(l/rw [same-log])
@@ -1923,7 +1978,7 @@
                     (= (:current-term (es/handled-state st step)) (:current-term st))))]]
   (and (= (:log (es/handled-state st step)) (:log st))
        (= (:commit-index (es/handled-state st step)) (:commit-index st))
-       (or (and (= (:kind step) :elect)
+       (or (and (= (:kind step) :tick)
                 (= (:current-term (es/handled-state st step)) (+ (:current-term st) 1)))
            (and (= (:role st) :candidate)
                 (= (:current-term (es/handled-state st step)) (:current-term st))))
@@ -1935,20 +1990,24 @@
       (l/implies (= (es/handled-state st step) st) false)
       := (fn [same] (by (l/rw [same] :at [leader fresh]) (l/exact (fresh [leader rfl])))))
     (l/unfold es/handled-state :at [leader fresh same-leads :goal])
-    (l/by-cases elect (= (:kind step) :elect))
+    (l/by-cases elect (= (:kind step) :tick))
     [(l/rw [(ite-eq-left elect)] :at [leader fresh same-leads :goal])
-     (l/unfold core/start-election :at [leader :goal])
-     (l/by-cases won (= (core/majority? (:peers (core/become-candidate st)) (:votes (core/become-candidate st))) true))
-     [(l/simp [won] :at [leader :goal])
-      (l/refine [(by (l/simp [core/become-leader core/become-candidate]))
-                 (by (l/simp [core/become-leader core/become-candidate]))
-                 (Or/inl [elect (by (l/simp [core/become-leader core/become-candidate]))])
-                 (core/become-candidate st) rfl
-                 (by (l/simp [core/become-candidate]))
-                 (by (l/simp [core/become-candidate]))
-                 (by (l/simp [core/become-candidate]))])]
-     [(l/simp [core/become-candidate] :at [won leader])
-      (l/simp [won] :at leader)]]
+     (l/by-cases was-leader (= (:role st) :leader))
+     [(l/rw [(ite-eq-left was-leader)] :at same-leads)
+      (l/exact (absurd rfl same-leads))]
+     [(l/rw [(ite-eq-right was-leader)] :at [leader :goal])
+      (l/unfold core/start-election :at [leader :goal])
+      (l/by-cases won (= (core/majority? (:peers (core/become-candidate st)) (:votes (core/become-candidate st))) true))
+      [(l/simp [won] :at [leader :goal])
+       (l/refine [(by (l/simp [core/become-leader core/become-candidate]))
+                  (by (l/simp [core/become-leader core/become-candidate]))
+                  (Or/inl [elect (by (l/simp [core/become-leader core/become-candidate]))])
+                  (core/become-candidate st) rfl
+                  (by (l/simp [core/become-candidate]))
+                  (by (l/simp [core/become-candidate]))
+                  (by (l/simp [core/become-candidate]))])]
+      [(l/simp [core/become-candidate] :at [won leader])
+       (l/simp [won] :at leader)]]]
     (l/rw [(ite-eq-right elect)] :at [leader fresh same-leads :goal])
     (l/by-cases submit (= (:kind step) :submit))
     [(l/rw [(ite-eq-left submit)] :at [leader fresh same-leads :goal])
@@ -2043,11 +2102,9 @@
                        :next (assoc (:next st) (:from (:msg step)) (+ (:match-index (:msg step)) 1)))))))
   {:proof
    [(l/unfold es/handled-state :at [same-term :goal])
-    (l/by-cases elect (= (:kind step) :elect))
-    [l/exfalso
-     (l/obtain [_ _ term-up _] := (cs/start-election-spec st))
-     (l/rw [(ite-eq-left elect) term-up] :at same-term)
-     l/omega]
+    (l/by-cases elect (= (:kind step) :tick))
+    [(l/rw [(ite-eq-left elect) (ite-eq-left leader)])
+     (l/exact (Or/inl [rfl rfl rfl]))]
     (l/rw [(ite-eq-right elect)] :at [same-term :goal])
     (l/by-cases submit (= (:kind step) :submit))
     [(l/rw [(ite-eq-left submit) (ite-eq-left leader)] :at [same-term :goal])
@@ -2456,13 +2513,17 @@
            (merged? st (es/handled-state st step) (:msg step))))
   {:proof
    [(l/unfold es/handled-state)
-    (l/by-cases elect (= (:kind step) :elect))
+    (l/by-cases elect (= (:kind step) :tick))
     [(l/rw [(ite-eq-left elect)])
-     (l/refine (Or/inl ?_))
-     (l/simp [core/start-election core/become-candidate])
-     (l/by-cases won (= (core/majority? (:peers st) [(:id st)]) true))
-     [(l/simp [won core/become-leader])]
-     [(l/simp [won])]]
+     (l/by-cases was-leader (= (:role st) :leader))
+     [(l/rw [(ite-eq-left was-leader)])
+      (l/exact (Or/inl [rfl rfl]))]
+     [(l/rw [(ite-eq-right was-leader)])
+      (l/refine (Or/inl ?_))
+      (l/simp [core/start-election core/become-candidate])
+      (l/by-cases won (= (core/majority? (:peers st) [(:id st)]) true))
+      [(l/simp [won core/become-leader])]
+      [(l/simp [won])]]]
     (l/rw [(ite-eq-right elect)])
     (l/by-cases submit (= (:kind step) :submit))
     [(l/rw [(ite-eq-left submit)])
@@ -2546,11 +2607,9 @@
   (= (:role (es/handled-state st step)) :leader)
   {:proof
    [(l/unfold es/handled-state :at [same-term :goal])
-    (l/by-cases elect (= (:kind step) :elect))
-    [l/exfalso
-     (l/obtain [_ _ term-up _] := (cs/start-election-spec st))
-     (l/rw [(ite-eq-left elect) term-up] :at same-term)
-     l/omega]
+    (l/by-cases elect (= (:kind step) :tick))
+    [(l/rw [(ite-eq-left elect) (ite-eq-left leader)])
+     (l/exact leader)]
     (l/rw [(ite-eq-right elect)] :at [same-term :goal])
     (l/by-cases submit (= (:kind step) :submit))
     [(l/rw [(ite-eq-left submit) (ite-eq-left leader)])
@@ -4398,12 +4457,13 @@
      (l/rw [(ys-same j (by l/omega)) (<- (xs-same j (by l/omega))) held-at])]]})
 
 (l/deflemma elect-term
-  "A timeout moves to the next term."
+  "A non-leader's timeout moves to the next term."
   [[st RaftState] [step Step]
-   [elect (= (:kind step) :elect)]]
+   [elect (= (:kind step) :tick)]
+   [not-leader (not= (:role st) :leader)]]
   (= (:current-term (es/handled-state st step)) (+ (:current-term st) 1))
   {:proof
-   [(l/rw [(handled-elect st step elect)])
+   [(l/rw [(handled-elect st step elect not-leader)])
     (l/simp [core/start-election core/become-candidate])
     (l/by-cases won (= (core/majority? (:peers st) [(:id st)]) true))
     [(l/simp [won core/become-leader])]
@@ -4468,9 +4528,9 @@
        [(l/exact (holds-ext G G2 _ t j ext own-old (holds-all y y-old is-to cand term-eq)))]
        ;; x is the candidate: it campaigned in that term before, with its log
        (l/rw [y-new] :at [is-to cand term-eq :goal])
-       (l/obtain (or elect [was-cand same-term same-log]) := (handled-candidate (:disk x) step cand))
+       (l/obtain (or [elect not-leader] [was-cand same-term same-log]) := (handled-candidate (:disk x) step cand))
        [l/exfalso
-        (l/have up := (elect-term (:disk x) step elect))
+        (l/have up := (elect-term (:disk x) step elect not-leader))
         (l/obtain [r r-in _ r-from _ r-term] := ((And/left entries) g g-old g-type g-yes))
         (l/have le := (terms r r-in x x-in (by (l/rw [r-from (<- is-to) same-id]))))
         (l/rw [r-term (<- term-eq) up] :at le)

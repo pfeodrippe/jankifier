@@ -78,7 +78,7 @@
 (l/defprop delivered?
   "The step delivers a message: it is not a timer or a client."
   [[step Step]]
-  (and (not= (:kind step) :elect) (not= (:kind step) :submit)))
+  (and (not= (:kind step) :tick) (not= (:kind step) :submit)))
 
 (l/defprop wire?
   "A message one node sends another, never itself: an AppendEntries, its
@@ -384,6 +384,21 @@
         (l/intro persist)
         (l/rw [kind] :at persist)
         (l/simp :at persist)))]})
+
+(l/deflemma sends-only-ok
+  "Sends ok at the disk, with no persist: the events are ok, the disk stays,
+  and nothing else is persisted."
+  [[step Step] [d RaftState] [xs [:vec WorldEvent]]
+   [sends (l/forall [e :in xs]
+            (and (= (:kind e) :send)
+                 (l/forall [m :in (:msgs e)] (send-ok? step d m))))]]
+  (action-ok? step d xs d)
+  {:proof
+   [(l/obtain [ok stays] := (sends-ok step d xs sends))
+    (l/refine [ok stays ?_])
+    (l/intro e e-in kind)
+    (l/rw [(And/left (sends e e-in))] :at kind)
+    (l/simp :at kind)]})
 
 (l/deflemma persist-then-sends-ok
   "A persist of s that extends the disk, then sends ok at s: the events are
@@ -765,25 +780,31 @@
 ;; ---------------------------------------------------------------------------
 
 (l/deflemma elect-ok
-  "An election timeout: start-election! persists the new state, then
-  broadcasts AppendEntries (a leader at once) or RequestVotes."
+  "A timer tick: a leader broadcasts AppendEntries heartbeats with no state
+  change; any other node runs start-election!, persisting the new state and
+  broadcasting AppendEntries (a leader at once) or RequestVotes."
   [[w :world] [st RaftState] [step Step]
-   [elect (= (:kind step) :elect)]
-   [real (not= (:id st) -1)]]
+   [elect (= (:kind step) :tick)]
+   [real (not= (:id st) -1)]
+   [self (voted-for-self? st)]]
   (action-ok? step st (:events (l/result w (c/act st step false)))
               (:state (l/result w (c/act st step false))))
   {:proof
-   [(l/obtain [same-id self-vote next-term same-peers] := (start-election-spec st))
-    (l/have ext (extends? st (core/start-election st)) := [same-id same-peers (Or/inl (by l/omega))])
-    (l/have real' (not= (:id (core/start-election st)) -1) :by [(l/rw [same-id]) (l/exact real)])
-    (l/simp [c/act w/model-server server/start-election! w/persist-model w/event elect
-             broadcast-append-world broadcast-vote-world])
-    l/split
-    [(l/rename leader)
-     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-     (l/exact (append-sends-ok _ _ _ (Eq/symm same-id) leader (start-election-voted-for-self st) real'))]
-    [(l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-     (l/exact (vote-sends-ok _ _ _ (Eq/symm same-id) (Eq/trans self-vote (Eq/symm same-id)) real'))]]})
+   [(l/by-cases was-leader (= (:role st) :leader))
+    [(l/simp [c/act w/model-server server/tick-at! server/alive? w/event elect was-leader
+              broadcast-append-world])
+     (l/exact (sends-only-ok _ _ _ (append-sends-ok _ _ _ rfl was-leader self real)))]
+    [(l/obtain [same-id self-vote next-term same-peers] := (start-election-spec st))
+     (l/have ext (extends? st (core/start-election st)) := [same-id same-peers (Or/inl (by l/omega))])
+     (l/have real' (not= (:id (core/start-election st)) -1) :by [(l/rw [same-id]) (l/exact real)])
+     (l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
+              w/persist-model w/event elect was-leader broadcast-append-world broadcast-vote-world])
+     l/split
+     [(l/rename leader)
+      (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
+      (l/exact (append-sends-ok _ _ _ (Eq/symm same-id) leader (start-election-voted-for-self st) real'))]
+     [(l/apply (persist-then-sends-ok _ _ _ _ _ ext))
+      (l/exact (vote-sends-ok _ _ _ (Eq/symm same-id) (Eq/trans self-vote (Eq/symm same-id)) real'))]]]})
 
 (l/deflemma submit-ok
   "A client command: a leader appends it, persists and broadcasts it; any
@@ -795,7 +816,7 @@
   (action-ok? step st (:events (l/result w (c/act st step false)))
               (:state (l/result w (c/act st step false))))
   {:proof
-   [(l/have not-elect (not= (:kind step) :elect) :by [(l/rw [submit]) l/decide])
+   [(l/have not-elect (not= (:kind step) :tick) :by [(l/rw [submit]) l/decide])
     (l/have ext (extends? st (core/append-command st (:command step)))
       :by (l/simp [extends? core/append-command]))
     (l/simp [c/act w/model-server server/submit! w/persist-model w/event not-elect submit
@@ -953,8 +974,8 @@
   (action-ok? step st (:events (l/result w (c/act st step false)))
               (:state (l/result w (c/act st step false))))
   {:proof
-   [(l/by-cases elect (= (:kind step) :elect))
-    [(l/exact (elect-ok w st step elect real))]
+   [(l/by-cases elect (= (:kind step) :tick))
+    [(l/exact (elect-ok w st step elect real self))]
     [(l/by-cases submit (= (:kind step) :submit))
      [(l/exact (submit-ok w st step submit real self))]
      ;; a delivered message, handled by its type
@@ -975,10 +996,14 @@
    [self (voted-for-self? st)]]
   (voted-for-self? (:state (l/result w (c/act st step false))))
   {:proof
-   [(l/by-cases elect (= (:kind step) :elect))
-    [(l/simp [c/act w/model-server server/start-election! w/persist-model w/event elect
-              broadcast-append-world broadcast-vote-world])
-     (l/exact (start-election-voted-for-self st))]
+   [(l/by-cases elect (= (:kind step) :tick))
+    [(l/by-cases was-leader (= (:role st) :leader))
+     [(l/simp [c/act w/model-server server/tick-at! server/alive? w/event elect was-leader
+               broadcast-append-world])
+      (l/exact self)]
+     [(l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
+               w/persist-model w/event elect was-leader broadcast-append-world broadcast-vote-world])
+      (l/exact (start-election-voted-for-self st))]]
     [(l/by-cases submit (= (:kind step) :submit))
      [(l/simp [c/act w/model-server server/submit! w/persist-model w/event elect submit
                broadcast-append-world])

@@ -1,6 +1,7 @@
 (ns raft.proof.crash
-  "One server that may crash while it handles a message or starts an
-  election: after any prefix of its I/O. A restarted server starts from its
+  "One server that may crash while it handles a message, runs its timer
+  (tick-at!: a leader's heartbeat, anyone else's election) or takes a
+  client command: after any prefix of its I/O. A restarted server starts from its
   last persisted state, as an application restarts it (new-server with
   storage/latest-state!). The server code is raft.server's own; only its I/O
   is modeled (raft.proof.world)."
@@ -28,7 +29,8 @@
    [:state RaftState]])
 
 (l/defstruct-model Step
-  [[:kind :keyword]          ; :deliver msg, :elect (the election timer fired)
+  [[:kind :keyword]          ; :deliver msg, :tick (the node's timer fired:
+                             ; a leader's heartbeat, anyone else's election)
                              ; or :submit (a client submits command)
    [:msg Message]
    [:crash :bool]            ; crash after the first `cut` I/O events
@@ -40,8 +42,10 @@
 (defn act [st step old?]
   (reset! w/events [])
   (let [srv (w/model-server st)]
-    (if (= (:kind step) :elect)
-      (server/start-election! srv 0)
+    (if (= (:kind step) :tick)
+      ;; The model's clock reads 0 and every deadline in model-server is 0:
+      ;; the timer is due whenever the scheduler picks this action.
+      (server/tick-at! srv 0)
       (if (= (:kind step) :submit)
         ;; A leader appends the command, persists and replicates it; any
         ;; other node refuses (submit! answers false, and does nothing).
@@ -118,8 +122,8 @@
       (and (= (:voted-for st) (:id st)) (> (:current-term st) 0))))
 (l/defschema self-voted? [[st RaftState]] :bool)
 
-;; Crash-safe voting: whatever the node receives, whenever its election timer
-;; fires or a client submits, and wherever it crashes, the votes that leave
+;; Crash-safe voting: whatever the node receives, whenever its timer fires or
+;; a client submits, and wherever it crashes, the votes that leave
 ;; it name at most one candidate per term. Its own id must be a real one (-1
 ;; is "voted for nobody"), and it starts from a state the server can reach.
 (defmacro vote-safety [old?]
@@ -162,10 +166,9 @@
   (:status (l/search! (vote-safety false) {'st [node] 'steps search-runs})))
 
 ;; A wider search on the real code: every sequence of two actions among vote
-;; requests for term 2 from candidates 2 and 3 and the node's own election
-;; timer, each with no crash or a crash after 0, 1 or 2 I/O events.
+;; requests for term 2 from candidates 2 and 3 and the node's own timer, each with no crash or a crash after 0, 1 or 2 I/O events.
 (def actions
-  (vec (for [a [{:kind :deliver :msg rv2} {:kind :deliver :msg rv3} {:kind :elect :msg rv2}]
+  (vec (for [a [{:kind :deliver :msg rv2} {:kind :deliver :msg rv3} {:kind :tick :msg rv2}]
              c [[false 0] [true 0] [true 1] [true 2]]]
          (assoc a :crash (first c) :cut (second c) :command 0))))
 
@@ -176,5 +179,5 @@
   (println "raft-crash-search-wide:" (:status r) (:checked r)))
 
 ;; The proof for the real server, over every state, every sequence of
-;; deliveries, election timeouts and client commands, and every crash point,
+;; deliveries, timer ticks and client commands, and every crash point,
 ;; is raft.proof.crash-safety's crash-vote-safety, of (vote-safety false).
