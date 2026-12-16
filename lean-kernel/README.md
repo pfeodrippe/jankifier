@@ -810,7 +810,8 @@ jank proof forms above.
 - `src/raft/proof/crash.jank` + `crash_safety.jank` — one server that may crash
   after any prefix of a handler's I/O and restart from its last persisted state.
   The node is modeled in jank (memory, disk, every message sent) around the real
-  `handle!`, `tick-at!` (leader heartbeats and election timeouts) and `submit!`.
+  `handle!`, `tick-at!` (leader heartbeats and election timeouts), `submit!` and
+  `submit-client!` (deduplicated client commands).
   Crash-safe voting is proved for every starting state with a real id and every
   sequence of deliveries, timer ticks, client commands and crash points: the
   votes that leave the node name at most one candidate per term. `l/search!` finds the send-first mutant voting twice: it crashes after
@@ -819,7 +820,7 @@ jank proof forms above.
   (`l/reset-in`), a lemma per handler and per action of the server, and the
   node invariant kept by every step, crash or not.
 - `src/raft/proof/servers.jank` + `servers_safety.jank`, `entries_safety.jank`,
-  `logmatch_safety.jank` and `commit_safety.jank` (proofs in jank) — a cluster of those
+  `logmatch_safety.jank`, `commit_safety.jank` and `client_safety.jank` (proofs in jank) — a cluster of those
   nodes. The network is every message ever sent, delivered to its addressee in
   any order, any number of times or never. Raft's Election Safety is proved for
   the real server code: for distinct, real ids and any deliveries, election
@@ -846,8 +847,13 @@ jank proof forms above.
   up to its commit index, for each node of its term or an earlier one
   (`raft-servers-leader-completeness`). With Election Safety, Leader
   Append-Only and Log Matching, these are Raft's five safety properties, all
-  proved for the real server code. The send-first mutant breaks the last
-  two, and `l/search!` finds the runs.
+  proved for the real server code. In `client_safety.jank`, two more properties
+  cover `submit-client!`: at-most-once client deduplication (no node's log holds
+  a `(client-id, request-id)` at two distinct indices, `raft-servers-client-dedup`)
+  and client-result agreement (any two nodes' cached `:client-results` entries
+  for the same `[client-id request-id]` agree on the command,
+  `raft-servers-client-results-safety`). The send-first mutant breaks the last
+  two safety properties and client-result agreement, and `l/search!` finds the runs.
   `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term

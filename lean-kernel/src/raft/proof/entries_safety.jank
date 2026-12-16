@@ -240,6 +240,80 @@
          [(l/exact (Int/le-of-lt (And/left ok _ member)))]]
         [(l/exact (ih y (And/right ok) x rest))]))]})
 
+(l/defprop submitting?
+  "The step is a client submission (raw or deduplicated) that appends an entry
+  to st."
+  [[st RaftState] [step Step]]
+  (or (= (:kind step) :submit)
+      (and (= (:kind step) :submit-client)
+           (= (core/new-client-request? st (:client-id step) (:request-id step)) true))))
+
+(defn fresh-entry
+  "The entry a leader's client submission appends to its log d: d's term, at
+  the next index, carrying client fields for :submit-client."
+  [d step]
+  (if (= (:kind step) :submit)
+    (core/entry (:current-term d) (+ (core/last-index (:log d)) 1) (:command step))
+    (assoc (core/entry (:current-term d) (+ (core/last-index (:log d)) 1) (:command step))
+           :client-id (:client-id step)
+           :request-id (:request-id step))))
+(l/defschema fresh-entry [[d RaftState] [step Step]] Entry)
+
+(defn step-append
+  "The state after a leader appends the entry of a client submission step."
+  [d step]
+  (if (= (:kind step) :submit)
+    (core/append-command d (:command step))
+    (core/append-client-entry d (:client-id step) (:request-id step) (:command step))))
+(l/defschema step-append [[d RaftState] [step Step]] RaftState)
+
+(l/deflemma fresh-entry-term
+  "The fresh entry has the leader's current term."
+  [[d RaftState] [step Step]]
+  (= (:term (fresh-entry d step)) (:current-term d))
+  {:proof
+   [(l/unfold fresh-entry)
+    (l/by-cases s (= (:kind step) :submit))
+    [(l/simp [s core/entry])]
+    [(l/simp [s core/entry])]]})
+
+(l/deflemma fresh-entry-index
+  "The fresh entry sits one past the log's last index."
+  [[d RaftState] [step Step]]
+  (= (:index (fresh-entry d step)) (+ (core/last-index (:log d)) 1))
+  {:proof
+   [(l/unfold fresh-entry)
+    (l/by-cases s (= (:kind step) :submit))
+    [(l/simp [s core/entry])]
+    [(l/simp [s core/entry])]]})
+
+(l/deflemma step-append-log
+  "A client submission appends fresh-entry to the log."
+  [[st RaftState] [step Step]]
+  (= (:log (step-append st step)) (conj (:log st) (fresh-entry st step)))
+  {:proof
+   [(l/unfold step-append fresh-entry)
+    (l/by-cases s (= (:kind step) :submit))
+    [(l/simp [s core/append-command])]
+    [(l/simp [s core/append-client-entry])]]})
+
+(l/deflemma step-append-fields
+  "A client submission keeps the id, role, current term, commit index and peers,
+  and sets the leader's own match to its new last index."
+  [[st RaftState] [step Step]]
+  (and (= (:id (step-append st step)) (:id st))
+       (= (:role (step-append st step)) (:role st))
+       (= (:current-term (step-append st step)) (:current-term st))
+       (= (:commit-index (step-append st step)) (:commit-index st))
+       (= (:peers (step-append st step)) (:peers st))
+       (= (:match (step-append st step))
+          (assoc (:match st) (:id st) (+ (core/last-index (:log st)) 1))))
+  {:proof
+   [(l/unfold step-append)
+    (l/by-cases s (= (:kind step) :submit))
+    [(l/simp [s core/append-command])]
+    [(l/simp [s core/append-client-entry])]]})
+
 ;; The state a real server's action leaves in memory: the pure handler its
 ;; I/O wraps, by action.
 (defn handled-state [st step]
@@ -247,15 +321,20 @@
     (if (= (:role st) :leader) st (core/start-election st))
     (if (= (:kind step) :submit)
       (if (= (:role st) :leader) (core/append-command st (:command step)) st)
-      (if (= (:type (:msg step)) :request-vote)
-        (:state (core/handle-request-vote st (:msg step)))
-        (if (= (:type (:msg step)) :request-vote-response)
-          (core/handle-vote-response st (:msg step))
-          (if (= (:type (:msg step)) :append-entries)
-            (:state (core/handle-append-entries st (:msg step)))
-            (if (= (:type (:msg step)) :append-entries-response)
-              (core/handle-append-response st (:msg step))
-              st)))))))
+      (if (= (:kind step) :submit-client)
+        (if (and (= (:role st) :leader)
+                 (core/new-client-request? st (:client-id step) (:request-id step)))
+          (core/append-client-entry st (:client-id step) (:request-id step) (:command step))
+          st)
+        (if (= (:type (:msg step)) :request-vote)
+          (:state (core/handle-request-vote st (:msg step)))
+          (if (= (:type (:msg step)) :request-vote-response)
+            (core/handle-vote-response st (:msg step))
+            (if (= (:type (:msg step)) :append-entries)
+              (:state (core/handle-append-entries st (:msg step)))
+              (if (= (:type (:msg step)) :append-entries-response)
+                (core/handle-append-response st (:msg step))
+                st))))))))
 (l/defschema handled-state [[st RaftState] [step Step]] RaftState)
 
 (l/deflemma act-state
@@ -274,30 +353,38 @@
      [(l/simp [c/act w/model-server server/submit! w/persist-model w/event elect submit
                cs/broadcast-append-world])
       (l/then l/split (l/rw [List/getElem?-concat-length Option/getD-some]))]
-     [(l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-               w/reset-deadline-model elect submit cs/broadcast-append-world])
-      (l/by-cases rv (= (:type (:msg step)) :request-vote))
-      [(l/simp [rv])]
-      [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-       [(l/simp [rv vr])]
-       [(l/by-cases ae (= (:type (:msg step)) :append-entries))
-        [(l/simp [rv vr ae])]
-        [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-         [(l/simp [rv vr ae ar])]
-         [(l/simp [rv vr ae ar])]]]]]]]})
+     [(l/by-cases submit-c (= (:kind step) :submit-client))
+      [(l/simp [c/act w/model-server server/submit-client! w/persist-model w/event elect submit submit-c
+                cs/broadcast-append-world])
+       (l/by-cases leader (= (:role st) :leader))
+       [(l/by-cases fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true))
+        [(l/simp [leader fresh])]
+        [(l/simp [leader fresh])]]
+       [(l/simp [leader])]]
+      [(l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
+                w/reset-deadline-model elect submit submit-c cs/broadcast-append-world])
+       (l/by-cases rv (= (:type (:msg step)) :request-vote))
+       [(l/simp [rv])]
+       [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+        [(l/simp [rv vr])]
+        [(l/by-cases ae (= (:type (:msg step)) :append-entries))
+         [(l/simp [rv vr ae])]
+         [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+          [(l/simp [rv vr ae ar])]
+          [(l/simp [rv vr ae ar])]]]]]]]]})
 
 (l/deflemma act-log-shape
   "The log after a real handler: the old one, the old one merged with the
-  delivered message's entries, or, for a leader's client command, the old
+  delivered message's entries, or, for a leader's client submission, the old
   one and one entry appended."
   [[w :world] [st RaftState] [step Step]]
   (or (= (:log (:state (l/result w (c/act st step false)))) (:log st))
       (and (cs/delivered? step)
            (= (:log (:state (l/result w (c/act st step false))))
               (core/merge-log (:log st) (:entries (:msg step)))))
-      (and (= (:kind step) :submit) (= (:role st) :leader)
+      (and (submitting? st step) (= (:role st) :leader)
            (= (:state (l/result w (c/act st step false)))
-              (core/append-command st (:command step)))))
+              (step-append st step))))
   {:proof
    [(l/rw [act-state])
     (l/unfold handled-state)
@@ -310,25 +397,35 @@
      (l/by-cases submit (= (:kind step) :submit))
      [(l/rw [(ite-eq-left submit)])
       (l/by-cases leader (= (:role st) :leader))
-      [(l/rw [(ite-eq-left leader)]) (l/exact (Or/inr (Or/inr [submit leader rfl])))]
+      [(l/rw [(ite-eq-left leader)])
+       (l/exact (Or/inr (Or/inr [(Or/inl submit) leader (by (l/simp [step-append submit]))])))]
       [(l/rw [(ite-eq-right leader)]) (l/exact (Or/inl rfl))]]
-     ;; a delivered message, handled by its type
      [(l/rw [(ite-eq-right submit)])
-      (l/by-cases rv (= (:type (:msg step)) :request-vote))
-      [(l/rw [(ite-eq-left rv)]) (l/exact (Or/inl (request-vote-log st _)))]
-      [(l/rw [(ite-eq-right rv)])
-       (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-       [(l/rw [(ite-eq-left vr)]) (l/exact (Or/inl (vote-response-log st _)))]
-       [(l/rw [(ite-eq-right vr)])
-        (l/by-cases ae (= (:type (:msg step)) :append-entries))
-        [(l/rw [(ite-eq-left ae)])
-         (l/obtain (or kept merged) := (append-entries-log-cases st (:msg step)))
-         [(l/exact (Or/inl kept))]
-         [(l/exact (Or/inr (Or/inl [[elect submit] merged])))]]
-        [(l/rw [(ite-eq-right ae)])
-         (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-         [(l/rw [(ite-eq-left ar)]) (l/exact (Or/inl (append-response-log st _)))]
-         [(l/rw [(ite-eq-right ar)]) (l/exact (Or/inl rfl))]]]]]]]})
+      (l/by-cases submit-c (= (:kind step) :submit-client))
+      [(l/rw [(ite-eq-left submit-c)])
+       (l/by-cases leader (= (:role st) :leader))
+       [(l/by-cases fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true))
+        [(l/rw [(ite-eq-left (by (l/simp [leader fresh])))])
+         (l/exact (Or/inr (Or/inr [(Or/inr [submit-c fresh]) leader (by (l/simp [step-append submit]))])))]
+        [(l/rw [(ite-eq-right (by (l/simp [leader fresh])))]) (l/exact (Or/inl rfl))]]
+       [(l/rw [(ite-eq-right (by (l/simp [leader])))]) (l/exact (Or/inl rfl))]]
+      ;; a delivered message, handled by its type
+      [(l/rw [(ite-eq-right submit-c)])
+       (l/by-cases rv (= (:type (:msg step)) :request-vote))
+       [(l/rw [(ite-eq-left rv)]) (l/exact (Or/inl (request-vote-log st _)))]
+       [(l/rw [(ite-eq-right rv)])
+        (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+        [(l/rw [(ite-eq-left vr)]) (l/exact (Or/inl (vote-response-log st _)))]
+        [(l/rw [(ite-eq-right vr)])
+         (l/by-cases ae (= (:type (:msg step)) :append-entries))
+         [(l/rw [(ite-eq-left ae)])
+          (l/obtain (or kept merged) := (append-entries-log-cases st (:msg step)))
+          [(l/exact (Or/inl kept))]
+          [(l/exact (Or/inr (Or/inl [[elect submit submit-c] merged])))]]
+         [(l/rw [(ite-eq-right ae)])
+          (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+          [(l/rw [(ite-eq-left ar)]) (l/exact (Or/inl (append-response-log st _)))]
+          [(l/rw [(ite-eq-right ar)]) (l/exact (Or/inl rfl))]]]]]]]]})
 
 (l/deflemma append-command-log
   "A client command appends one entry: the current term's, at the next
@@ -341,18 +438,18 @@
 (l/deflemma append-sorted
   "Appending an entry at the next index keeps a log sorted, below the
   largest index."
-  [[log [:vec Entry]] [t :nat] [c :nat]
+  [[log [:vec Entry]] [e Entry]
+   [at-next (= (:index e) (+ (core/last-index log) 1))]
    [ok (log-sorted? log)]
    [below (< (l/int (core/last-index log)) 2147483647)]]
-  (log-sorted? (conj log (core/entry t (+ (core/last-index log) 1) c)))
+  (log-sorted? (conj log e))
   {:proof
    [(l/unfold log-sorted?)
     (l/rw [List/pairwise-append])
     (l/refine [ok (by l/simp) ?_])
     (l/intro a a-in b b-in)
     (l/simp :at b-in)
-    (l/rw [b-in])
-    (l/simp :only [core/entry])
+    (l/rw [b-in at-next])
     (l/rw [(succ-to-int _ below)])
     ;; a is at most the last entry, which the new one follows
     (l/have at-most := (sorted-le-last log (core/missing-entry) ok a a-in))
@@ -369,7 +466,8 @@
    [(l/obtain (or kept [_ merged] [_ _ appended]) := (act-log-shape w st step))
     [(l/rw [kept]) (l/exact ok)]
     [(l/rw [merged]) (l/exact (merge-log-sorted _ _ ok))]
-    [(l/rw [appended append-command-log]) (l/exact (append-sorted _ _ _ ok below))]]})
+    [(l/rw [appended step-append-log])
+     (l/exact (append-sorted _ _ (fresh-entry-index st step) ok below))]]})
 
 ;; ---------------------------------------------------------------------------
 ;; A leader stays leader through its term, and keeps its log.
@@ -490,30 +588,40 @@
       (l/refine [(by (l/simp [core/append-command leader])) (fn [e e-in] ?_)])
       (l/rw [append-command-log])
       (l/exact (List/mem-append-left _ e-in))]
-     ;; a delivered message, handled by its type
-     [(l/rw [(ite-eq-right submit)] :at [same-term :goal])
-      (l/by-cases rv (= (:type (:msg step)) :request-vote))
-      [(l/rw [(ite-eq-left rv)] :at [same-term :goal])
-       (l/exact [(request-vote-keeps st _ leader self real (not-own-rv [elect submit] rv) same-term)
-                 (fn [e e-in] (by (l/rw [request-vote-log]) (l/exact e-in)))])]
-      [(l/rw [(ite-eq-right rv)] :at [same-term :goal])
-       (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-       [(l/rw [(ite-eq-left vr)] :at [same-term :goal])
-        (l/exact [(vote-response-keeps st _ leader same-term)
-                  (fn [e e-in] (by (l/rw [vote-response-log]) (l/exact e-in)))])]
-       [(l/rw [(ite-eq-right vr)] :at [same-term :goal])
-        (l/by-cases ae (= (:type (:msg step)) :append-entries))
-        [(l/rw [(ite-eq-left ae)] :at [same-term :goal])
-         (l/obtain [still kept] :=
-           (append-entries-keeps st _ leader (not-own-ae [elect submit] ae) same-term))
-         (l/exact [still (fn [e e-in] (by (l/rw [kept]) (l/exact e-in)))])]
-        [(l/rw [(ite-eq-right ae)] :at [same-term :goal])
-         (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-         [(l/rw [(ite-eq-left ar)] :at [same-term :goal])
-          (l/exact [(append-response-keeps st _ leader same-term)
-                    (fn [e e-in] (by (l/rw [append-response-log]) (l/exact e-in)))])]
-         [(l/rw [(ite-eq-right ar)] :at [same-term :goal])
-          (l/exact [leader (fn [e e-in] e-in)])]]]]]]]})
+      ;; a delivered message, handled by its type
+      [(l/rw [(ite-eq-right submit)] :at [same-term :goal])
+       (l/by-cases submit-c (= (:kind step) :submit-client))
+       [(l/rw [(ite-eq-left submit-c)] :at [same-term :goal])
+        (l/by-cases fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true))
+        [(l/rw [(ite-eq-left (by (l/simp [leader fresh])))] :at [same-term :goal])
+         (l/refine [(by (l/simp [core/append-client-entry leader])) (fn [e e-in] ?_)])
+         (l/simp [core/append-client-entry])
+         (l/exact (Or/inl e-in))]
+        [(l/rw [(ite-eq-right (by (l/simp [leader fresh])))] :at [same-term :goal])
+         (l/exact [leader (fn [e e-in] e-in)])]]
+       [(l/rw [(ite-eq-right submit-c)] :at [same-term :goal])
+        (l/by-cases rv (= (:type (:msg step)) :request-vote))
+        [(l/rw [(ite-eq-left rv)] :at [same-term :goal])
+         (l/exact [(request-vote-keeps st _ leader self real (not-own-rv [elect submit submit-c] rv) same-term)
+                   (fn [e e-in] (by (l/rw [request-vote-log]) (l/exact e-in)))])]
+        [(l/rw [(ite-eq-right rv)] :at [same-term :goal])
+         (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+         [(l/rw [(ite-eq-left vr)] :at [same-term :goal])
+          (l/exact [(vote-response-keeps st _ leader same-term)
+                    (fn [e e-in] (by (l/rw [vote-response-log]) (l/exact e-in)))])]
+         [(l/rw [(ite-eq-right vr)] :at [same-term :goal])
+          (l/by-cases ae (= (:type (:msg step)) :append-entries))
+          [(l/rw [(ite-eq-left ae)] :at [same-term :goal])
+           (l/obtain [still kept] :=
+             (append-entries-keeps st _ leader (not-own-ae [elect submit submit-c] ae) same-term))
+           (l/exact [still (fn [e e-in] (by (l/rw [kept]) (l/exact e-in)))])]
+          [(l/rw [(ite-eq-right ae)] :at [same-term :goal])
+           (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+           [(l/rw [(ite-eq-left ar)] :at [same-term :goal])
+            (l/exact [(append-response-keeps st _ leader same-term)
+                      (fn [e e-in] (by (l/rw [append-response-log]) (l/exact e-in)))])]
+           [(l/rw [(ite-eq-right ar)] :at [same-term :goal])
+            (l/exact [leader (fn [e e-in] e-in)])]]]]]]]]})
 
 ;; ---------------------------------------------------------------------------
 ;; The entry invariant: every entry has a maker, the node elected in its term.
@@ -741,26 +849,19 @@
     [(l/simp :only [crash Bool/false-eq-true ite-false])
      (l/exact (Or/inr to-final))]]})
 
-(defn fresh-entry
-  "The entry a leader's client command appends to its log d: d's term, at
-  the next index (core/append-command)."
-  [d command]
-  (core/entry (:current-term d) (+ (core/last-index (:log d)) 1) command))
-(l/defschema fresh-entry [[d RaftState] [command :nat]] Entry)
-
 (l/deflemma node-disk-entries
   "An entry of a node's new disk is on its old disk, carried by the
-  delivered message, or the fresh entry of a leader's client command."
+  delivered message, or the fresh entry of a leader's client submission."
   [[w :world] [n Node] [step Step]
    [inv (cs/node-inv? n)]
    [e Entry]
    [e-in (l/in? e (:log (:disk (l/result w (c/node-step n step false)))))]]
   (or (l/in? e (:log (:disk n)))
       (and (cs/delivered? step) (l/in? e (:entries (:msg step))))
-      (and (= (:kind step) :submit) (= (:role (:disk n)) :leader)
+      (and (submitting? (:disk n) step) (= (:role (:disk n)) :leader)
            (= (:disk (l/result w (c/node-step n step false)))
-              (core/append-command (:disk n) (:command step)))
-           (= e (fresh-entry (:disk n) (:command step)))))
+              (step-append (:disk n) step))
+           (= e (fresh-entry (:disk n) step))))
   {:proof
    [(l/obtain (or kept moved) := (node-step-disk w n step inv))
     [(l/rw [kept] :at e-in) (l/exact (Or/inl e-in))]
@@ -773,7 +874,7 @@
       [(l/exact (Or/inl old))]
       [(l/exact (Or/inr (Or/inl [delivered carried])))]]
      ;; appended: an old entry or the fresh one
-     [(l/rw [appended append-command-log] :at e-in)
+     [(l/rw [appended step-append-log] :at e-in)
       (l/obtain (or old new) := (Iff/mp List/mem-append e-in))
       [(l/exact (Or/inl old))]
       [(l/simp :at new)
@@ -836,7 +937,7 @@
   "An entry anywhere, of the term of the fresh entry a leader would append,
   has another index: its maker is that leader, so it is on the leader's log,
   at or below the last index."
-  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [command :nat]
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [step Step]
    [distinct (l/nodup? ids)]
    [inv (ss/cluster-inv? ids nodes)]
    [entries (entry-inv? ids k nodes)]
@@ -846,8 +947,8 @@
    [leader (= (:role (:disk x)) :leader)]
    [e Entry]
    [e-anywhere (anywhere? nodes e)]
-   [same-term (= (:term e) (:term (fresh-entry (:disk x) command)))]]
-  (not= (:index e) (:index (fresh-entry (:disk x) command)))
+   [same-term (= (:term e) (:term (fresh-entry (:disk x) step)))]]
+  (not= (:index e) (:index (fresh-entry (:disk x) step)))
   {:proof
    [(l/intro same-index)
     (l/obtain [_ last-le-k] := (last-bound ids k nodes entries x x-in))
@@ -856,14 +957,14 @@
     (l/have x-id-in (l/in? (:id (:disk x)) ids)
       :by [(l/rw [(<- mem-is-disk)]) (l/exact (ss/id-in-ids _ _ _ inv x-in))])
     ;; the fresh index is one past the last: no wrap below k
-    (l/have fresh-index (= (l/int (:index (fresh-entry (:disk x) command)))
+    (l/have fresh-index (= (l/int (:index (fresh-entry (:disk x) step)))
                            (+ (l/int (core/last-index (:log (:disk x)))) 1))
-      :by [(l/simp :only [fresh-entry core/entry])
+      :by [(l/rw [fresh-entry-index])
            (l/exact (succ-to-int _ (by l/omega)))])
     ;; e's maker is elected in x's term, so it is x, and e is on x's log
     (l/obtain [_ term-pos] := (self (Or/inr leader)))
     (l/have term-is (= (:term e) (:current-term (:disk x)))
-      :by [(l/simp [fresh-entry core/entry] :using same-term)])
+      :by [(l/rw [fresh-entry-term] :at same-term) (l/exact same-term)])
     (l/obtain [_ _ made] := (bounds e e-anywhere))
     (l/obtain [c c-in c-elected c-leads] := (And/right made (by l/omega)))
     (l/rw [term-is] :at c-elected)
@@ -938,16 +1039,16 @@
 
 (l/defprop appended-by?
   "e is the fresh entry x appended in the step, as its target and a leader
-  getting a client command; x's new self is in ys."
+  getting a client submission; x's new self is in ys."
   [[ys [:vec Node]] [target :i32] [step Step] [x Node] [e Entry]]
   (and (= (:id (:mem x)) target)
-       (= (:kind step) :submit)
+       (submitting? (:disk x) step)
        (= (:role (:disk x)) :leader)
        (l/exists [v :world]
          (and (l/in? (l/result v (c/node-step x step false)) ys)
               (= (:disk (l/result v (c/node-step x step false)))
-                 (core/append-command (:disk x) (:command step)))))
-       (= e (fresh-entry (:disk x) (:command step)))))
+                 (step-append (:disk x) step))))
+       (= e (fresh-entry (:disk x) step))))
 
 (l/deflemma sent-entries-on-log
   "A message sent ok with the disk at d carries entries of d's log."
@@ -1149,18 +1250,18 @@
      (l/obtain [_ term-pos] := (self (Or/inr leader)))
      (l/have x-id-in (l/in? (:id (:disk x)) ids)
        :by [(l/rw [(<- mem-is-disk)]) (l/exact (ss/id-in-ids _ _ _ inv x-in))])
-     (l/have fresh-index (= (l/int (:index (fresh-entry (:disk x) (:command step))))
+     (l/have fresh-index (= (l/int (:index (fresh-entry (:disk x) step)))
                             (+ (l/int (core/last-index (:log (:disk x)))) 1))
-       :by [(l/simp :only [fresh-entry core/entry]) (l/exact (succ-to-int _ (by l/omega)))])
+       :by [(l/rw [fresh-entry-index]) (l/exact (succ-to-int _ (by l/omega)))])
      (l/refine [(by l/omega) (by l/omega)
-                (fn [zero] (by (l/simp [fresh-entry core/entry] :at zero) l/omega))
+                (fn [zero] (by (l/rw [fresh-entry-term] :at zero) l/omega))
                 (fn [_] ?_)])
      (l/refine [(:id (:disk x)) x-id-in ?_ ?_])
      ;; x is elected in its term, on the grown network
-     [(l/simp [fresh-entry core/entry]
-              :using (ss/elected-mono _ _ _ _ _
-                       (ss/elected-of-leader ids nodes (:disk x) inv good leader peers x-id-in)
-                       grows))]
+     [(l/rw [fresh-entry-term])
+      (l/exact (ss/elected-mono _ _ _ _ _
+                 (ss/elected-of-leader ids nodes (:disk x) inv good leader peers x-id-in)
+                 grows))]
      ;; the only node with x's id is x's new self, a leader holding the entry
      [(l/intro n n-in n-is-x)
       (l/obtain [same-mem-id _] := (ss/node-step-later v x step (And/left (And/right inv x x-in))))
@@ -1169,7 +1270,9 @@
         := (ss/node-of-id _ n _ (by (l/rw [(And/left ys-inv)]) (l/exact distinct)) n-in y-in
              (by (l/rw [n-mem-is-disk n-is-x (<- mem-is-disk) same-mem-id]))))
       (l/rw [n-is-y appended])
-      (l/simp [fresh-entry core/append-command core/entry leader])]]]})
+      (l/obtain [_ same-role same-term _ _ _] := (step-append-fields (:disk x) step))
+      (l/rw [fresh-entry-term same-term same-role step-append-log])
+      (l/refine [(by l/omega) (fn [_] [leader (by l/simp)])])]]]})
 
 (l/deflemma step-nodes-unique
   "An entry is fixed by its term and index after step-nodes: two old ones
@@ -1188,7 +1291,7 @@
       (= e1 e2)))
   {:proof
    [(l/intro e1 e2 e1-anywhere e2-anywhere same-term same-index)
-    (l/have fresh-old := (fresh-old-of ids k nodes (:command step) distinct inv entries small))
+    (l/have fresh-old := (fresh-old-of ids k nodes step distinct inv entries small))
     (l/have one-node
       (l/forall [a :in nodes b :in nodes] (l/implies (= (:id (:mem a)) (:id (:mem b))) (= a b)))
       := (fn [a a-in b b-in same]

@@ -1,0 +1,892 @@
+(ns raft.proof.client-safety
+  "Client deduplication and client-result agreement for the real raft.server,
+  proved over the cluster of raft.proof.servers: in a cluster of distinct,
+  real ids, through any deliveries, timer ticks, client commands (raw or
+  deduplicated via submit-client!) and crashes after any prefix of a
+  handler's I/O (runs shorter than i32max actions):
+
+  - Client deduplication (cluster-client-dedup, s/clients-unique?): no node's
+    log ever holds two entries at distinct indices with the same
+    (client-id, request-id).
+  - Client result agreement (cluster-client-results-safety,
+    s/client-results-agree?): any two nodes that cached a result in
+    :client-results for the same [client-id request-id] recorded the same
+    command.
+
+  Built directly on raft.proof.commit-safety's ghost invariant."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.crash :as c :refer [Node Step]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.servers :as s]
+            [raft.proof.servers-safety :as ss]
+            [raft.proof.entries-safety :as es]
+            [raft.proof.logmatch-safety :as lm]
+            [raft.proof.commit-safety :as cm]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.core :refer [Bool Int Int32 absurd ite-eq-right ite-eq-left ite-false ite-true rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; List / map helpers.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma mem-to-pos
+  "An entry in xs sits at some position < (len xs)."
+  [[xs [:vec Entry]] [e Entry]
+   [e-in (l/in? e xs)]]
+  (l/exists [i :nat] (and (< i (l/len xs)) (= (nth xs i) e)))
+  {:proof
+   [(l/obtain [i small at-i] := (List/getElem-of-mem e-in))
+    (l/refine [i small ?_])
+    (l/rw [List/getD-eq-getElem?-getD (List/getElem?-eq-getElem small) Option/getD-some at-i])]})
+
+(l/deflemma contig-pos-of
+  "In a log contiguous from 0, an entry e sits at position (nat (int (:index e)))."
+  [[xs [:vec Entry]] [e Entry]
+   [contig (lm/contig-from? 0 xs)]
+   [e-in (l/in? e xs)]]
+  (and (<= 0 (l/int (:index e)))
+       (< (l/nat (l/int (:index e))) (l/len xs))
+       (= (nth xs (l/nat (l/int (:index e)))) e))
+  {:proof
+   [(l/obtain [i small at-i] := (mem-to-pos xs e e-in))
+    (l/have idx-i := (contig i small))
+    (l/rw [at-i] :at idx-i)
+    (l/have i-eq (= (l/nat (l/int (:index e))) i) :by [l/omega])
+    (l/rw [i-eq])
+    (l/exact [(by l/omega) small at-i])]})
+
+(l/deflemma assoc-client-pairs
+  "A pair of (assoc m k v) on a client-results map is (k, v) or one of m's."
+  [[m [:map [:vec :i32] :nat]] [k [:vec :i32]] [v :nat]]
+  (l/forall [p :in (assoc m k v)] (or (and (= (nth p 0) k) (= (nth p 1) v)) (l/in? p m)))
+  {:proof
+   [(l/induction m
+      (:nil (l/intro p p-in)
+            (l/simp [assoc] :at p-in)
+            (l/rw [p-in])
+            (l/exact (Or/inl [rfl rfl])))
+      (:cons [q qs ih]
+        (l/intro p p-in)
+        (l/unfold assoc :at p-in)
+        (l/split :at p-in)
+        [(l/obtain (or first-one rest-in) := (Iff/mp List/mem-cons p-in))
+         [(l/rw [first-one]) (l/exact (Or/inl [rfl rfl]))]
+         [(l/exact (Or/inr (List/mem-cons-of-mem _ rest-in)))]]
+        [(l/obtain (or first-one rest-in) := (Iff/mp List/mem-cons p-in))
+         [(l/rw [first-one]) (l/exact (Or/inr (List/mem-cons-self)))]
+         [(l/obtain (or new old) := (ih p rest-in))
+          [(l/exact (Or/inl new))]
+          [(l/exact (Or/inr (List/mem-cons-of-mem _ old)))]]]))]})
+
+(l/deflemma client-entry-spec
+  "client-entry? holds iff client-id >= 0 and request-id >= 0."
+  [[e Entry]
+   [ok (= (core/client-entry? e) true)]]
+  (and (<= 0 (l/int (:client-id e))) (<= 0 (l/int (:request-id e))))
+  {:proof
+   [(l/unfold core/client-entry? :at ok)
+    (l/by-cases c-ok (<= 0 (:client-id e)))
+    [(l/simp [c-ok] :at ok)
+     (l/have c0 := (Iff/mp Int32/le-iff-toInt-le c-ok))
+     (l/have r0 := (Iff/mp Int32/le-iff-toInt-le ok))
+     (l/simp :at [c0 r0])
+     (l/exact [c0 r0])]
+    [(l/simp [c-ok] :at ok)]]})
+
+;; ---------------------------------------------------------------------------
+;; Client deduplication: no ghost (and hence no chain/node log) has two
+;; entries at distinct indices for the same (client-id, request-id).
+;; ---------------------------------------------------------------------------
+
+(l/defprop nodup-clients?
+  "No two entries of xs at distinct indices share a client (client-id, request-id)."
+  [[xs [:vec Entry]]]
+  (l/forall [a :in xs b :in xs]
+    (l/implies (= (core/client-entry? a) true)
+               (= (:client-id a) (:client-id b))
+               (= (:request-id a) (:request-id b))
+      (= (:index a) (:index b)))))
+
+(l/defprop ghosts-nodup?
+  "Every term's ghost log has no duplicate client requests."
+  [[G [:fn :nat [:vec Entry]]]]
+  (l/forall [t :nat] (nodup-clients? (G t))))
+
+(l/deflemma chain-nodup
+  "Every chain of deduplicated ghosts is itself deduplicated: any two entries
+  sit in the ghost of the later position's term."
+  [[G [:fn :nat [:vec Entry]]] [xs [:vec Entry]]
+   [gnodup (ghosts-nodup? G)]
+   [chain (cm/chain? G xs)]]
+  (nodup-clients? xs)
+  {:proof
+   [(l/intro a a-in b b-in a-client same-c same-r)
+    (l/obtain [ia sa at-a] := (mem-to-pos xs a a-in))
+    (l/obtain [ib sb at-b] := (mem-to-pos xs b b-in))
+    (l/by-cases ab (<= ia ib))
+    [(l/obtain [_ g-len g-same] := ((And/right chain) ib sb))
+     (l/have a-eq (= a (nth (G (:term (nth xs ib))) ia))
+       :by [(l/rw [(<- at-a)]) (l/exact (g-same ia ab))])
+     (l/have b-eq (= b (nth (G (:term (nth xs ib))) ib))
+       :by [(l/rw [(<- at-b)]) (l/exact (g-same ib (Nat/le-refl _)))])
+     (l/have a-in-g (l/in? a (G (:term (nth xs ib))))
+       :by [(l/rw [a-eq]) (l/exact (lm/nth-mem _ ia (by l/omega)))])
+     (l/have b-in-g (l/in? b (G (:term (nth xs ib))))
+       :by [(l/rw [b-eq]) (l/exact (lm/nth-mem _ ib (by l/omega)))])
+     (l/exact (gnodup (:term (nth xs ib)) a a-in-g b b-in-g a-client same-c same-r))]
+    [(l/obtain [_ g-len g-same] := ((And/right chain) ia sa))
+     (l/have a-eq (= a (nth (G (:term (nth xs ia))) ia))
+       :by [(l/rw [(<- at-a)]) (l/exact (g-same ia (Nat/le-refl _)))])
+     (l/have b-eq (= b (nth (G (:term (nth xs ia))) ib))
+       :by [(l/rw [(<- at-b)]) (l/exact (g-same ib (by l/omega)))])
+     (l/have a-in-g (l/in? a (G (:term (nth xs ia))))
+       :by [(l/rw [a-eq]) (l/exact (lm/nth-mem _ ia (by l/omega)))])
+     (l/have b-in-g (l/in? b (G (:term (nth xs ia))))
+       :by [(l/rw [b-eq]) (l/exact (lm/nth-mem _ ib (by l/omega)))])
+     (l/exact (gnodup (:term (nth xs ia)) a a-in-g b b-in-g a-client same-c same-r))]]})
+
+(l/deflemma new-request-not-in-log
+  "If new-client-request? accepts (cid, rid), no entry in (:log st) carries
+  both cid and rid."
+  [[st RaftState] [cid :i32] [rid :i32]
+   [req (= (core/new-client-request? st cid rid) true)]
+   [e Entry] [e-in (l/in? e (:log st))]]
+  (not (and (= (:client-id e) cid) (= (:request-id e) rid)))
+  {:proof
+   [(l/intro [same-c same-r])
+    (l/unfold core/new-client-request? :at req)
+    (l/by-cases c-neg (< cid 0))
+    [(l/simp [c-neg] :at req)]
+    (l/by-cases r-neg (< rid 0))
+    [(l/simp [c-neg r-neg] :at req)]
+    (l/simp [c-neg r-neg core/request-seen?] :at req)
+    (l/split :at req)
+    [l/simp-all]
+    [(l/simp :at req)
+     (l/have bad := (req e e-in))
+     (l/simp [same-c same-r] :at bad)]]})
+
+(l/deflemma append-nodup
+  "A client submission (raw or deduplicated) preserves nodup-clients? on the
+  leader's log."
+  [[st RaftState] [step Step]
+   [nodup (nodup-clients? (:log st))]
+   [sub (es/submitting? st step)]]
+  (nodup-clients? (:log (es/step-append st step)))
+  {:proof
+   [(l/rw [es/step-append-log])
+    (l/intro a a-in b b-in a-client same-c same-r)
+    (l/obtain (or a-old a-new) := (Iff/mp List/mem-append a-in))
+    (l/obtain (or b-old b-new) := (Iff/mp List/mem-append b-in))
+    [(l/exact (nodup a a-old b b-old a-client same-c same-r))]
+    [(l/simp :at b-new)
+     (l/rw [b-new] :at [same-c same-r])
+     (l/obtain (or is-s [is-sc req]) := sub)
+     [l/exfalso
+      (l/simp [es/fresh-entry is-s core/entry] :at same-c)
+      (l/obtain [c0 _] := (client-entry-spec a a-client))
+      (l/rw [same-c] :at c0)
+      (l/simp :at c0)]
+     [l/exfalso
+      (l/have not-s (not= (:kind step) :submit) :by [(l/rw [is-sc]) l/decide])
+      (l/simp [es/fresh-entry not-s] :at [same-c same-r])
+      (l/exact (new-request-not-in-log st (:client-id step) (:request-id step) req a a-old
+                                       [same-c same-r]))]]
+    [(l/simp :at a-new)
+     (l/obtain (or b-old b-new) := (Iff/mp List/mem-append b-in))
+     [(l/rw [a-new] :at [a-client same-c same-r])
+      (l/obtain (or is-s [is-sc req]) := sub)
+      [l/exfalso
+       (l/obtain [c0 _] := (client-entry-spec _ a-client))
+       (l/simp [es/fresh-entry is-s core/entry] :at c0)]
+      [l/exfalso
+       (l/have not-s (not= (:kind step) :submit) :by [(l/rw [is-sc]) l/decide])
+       (l/simp [es/fresh-entry not-s] :at [same-c same-r])
+       (l/exact (new-request-not-in-log st (:client-id step) (:request-id step) req b b-old
+                                        [(Eq/symm same-c) (Eq/symm same-r)]))]]
+     [(l/simp :at b-new) (l/rw [a-new b-new])]]]})
+
+(l/deflemma mv-ghosts-nodup
+  "A move keeps ghosts-nodup?."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [mv (cm/moving? ids k nodes nodes2 x step)]
+   [chains (cm/chains? nodes G)]
+   [gnodup (ghosts-nodup? G)]
+   [next (cm/next-ghost? G G2 (es/handled-state (:disk x) step))]]
+  (ghosts-nodup? G2)
+  {:proof
+   [(l/have leader-log := (cm/mv-leader-log ids k nodes nodes2 x step mv))
+    (l/obtain [_ _ _ _ _ _ _ _ _ x-in _ _ _ _] := mv)
+    (l/have x-nodup := (chain-nodup G (:log (:disk x)) gnodup (And/left (And/left chains x x-in))))
+    (l/intro u)
+    (l/rw [(next u)])
+    (l/unfold cm/ghost-after)
+    (l/by-cases at-leader (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                               (= u (:current-term (es/handled-state (:disk x) step)))))
+    [(l/rw [(ite-eq-left at-leader)])
+     (l/obtain (or same-log [_ _ sub is-append]) := (leader-log (And/left at-leader)))
+     [(l/rw [same-log]) (l/exact x-nodup)]
+     [(l/rw [is-append]) (l/exact (append-nodup (:disk x) step x-nodup sub))]]
+    [(l/rw [(ite-eq-right at-leader)]) (l/exact (gnodup u))]]})
+
+;; ---------------------------------------------------------------------------
+;; Client results consistency: every cached [k v] in :client-results comes
+;; from a committed client entry in the node's own log.
+;; ---------------------------------------------------------------------------
+
+(l/defprop state-results-ok?
+  "Every cached [k v] in (:client-results st) is witnessed by a committed
+  client entry in (:log st)."
+  [[st RaftState]]
+  (l/forall [p :in (:client-results st)]
+    (l/exists [e :in (:log st)]
+      (and (= (core/client-entry? e) true)
+           (<= (l/int (:index e)) (l/int (:commit-index st)))
+           (= (core/request-key (:client-id e) (:request-id e)) (nth p 0))
+           (= (:command e) (nth p 1))))))
+
+(l/defprop results-ok?
+  "Every node's cached client results come from committed entries in its log."
+  [[nodes [:vec Node]]]
+  (l/forall [n :in nodes] (state-results-ok? (:disk n))))
+
+(l/deflemma foldl-client-results
+  "Folding assoc over a list of entries into m adds only (request-key, command)
+  pairs of entries in that list."
+  (l/forall [es [:vec Entry] m [:map [:vec :i32] :nat]]
+    (l/forall [p :in (reduce (fn [acc e]
+                               (assoc acc (core/request-key (:client-id e) (:request-id e)) (:command e)))
+                             m es)]
+      (or (l/in? p m)
+          (l/exists [e :in es]
+            (and (= (core/request-key (:client-id e) (:request-id e)) (nth p 0))
+                 (= (:command e) (nth p 1)))))))
+  {:proof
+   [(l/intro es)
+    (l/induction es
+      (:nil (l/intro m p p-in) (l/exact (Or/inl p-in)))
+      (:cons [hd tl ih]
+        (l/intro m p p-in)
+        (l/simp :only [List/foldl] :at p-in)
+        (l/obtain (or before later) := (ih _ p p-in))
+        [(l/obtain (or [k-eq v-eq] old) := (assoc-client-pairs m _ _ p before))
+         [(l/exact (Or/inr [hd List/mem-cons-self (Eq/symm k-eq) (Eq/symm v-eq)]))]
+         [(l/exact (Or/inl old))]]
+        [(l/obtain [e e-in witness] := later)
+         (l/exact (Or/inr [e (List/mem-cons-of-mem hd e-in) witness]))]))]})
+
+(l/deflemma apply-clients-ok
+  "apply-committed-clients preserves state-results-ok? when the new entries
+  applied are at or below (:commit-index st) (or to <= c2)."
+  [[st RaftState] [from :i32] [to :i32] [c2 :i32]
+   [ok (l/forall [p :in (:client-results st)]
+         (l/exists [e :in (:log st)]
+           (and (= (core/client-entry? e) true)
+                (<= (l/int (:index e)) (l/int c2))
+                (= (core/request-key (:client-id e) (:request-id e)) (nth p 0))
+                (= (:command e) (nth p 1)))))]
+   [to-le (<= (l/int to) (l/int c2))]]
+  (l/forall [p :in (:client-results (core/apply-committed-clients st from to))]
+    (l/exists [e :in (:log st)]
+      (and (= (core/client-entry? e) true)
+           (<= (l/int (:index e)) (l/int c2))
+           (= (core/request-key (:client-id e) (:request-id e)) (nth p 0))
+           (= (:command e) (nth p 1)))))
+  {:proof
+   [(l/intro p p-in)
+    (l/unfold core/apply-committed-clients :at p-in)
+    (l/simp :only [] :at p-in)
+    (l/obtain (or old [e e-in [k-eq v-eq]]) := (foldl-client-results _ _ p p-in))
+    [(l/exact (ok p old))]
+    [(l/obtain [in-log pred] := (Iff/mp List/mem-filter e-in))
+     (l/by-cases gt (< from (:index e)))
+     [(l/by-cases le (<= (:index e) to))
+      [(l/simp [gt le] :at pred)
+       (l/have idx-le := (Iff/mp Int32/le-iff-toInt-le le))
+       (l/exact [e in-log pred (by l/omega) k-eq v-eq])]
+      [(l/simp [gt le] :at pred)]]
+     [(l/simp [gt] :at pred)]]]})
+
+(l/deflemma results-of-prefix
+  "If log2 agrees with log1 up to commit1 <= commit2, and log1 is contiguous
+  from 0, then every committed client witness in log1 survives in log2."
+  [[log1 [:vec Entry]] [log2 [:vec Entry]] [c1 :i32] [c2 :i32]
+   [res [:map [:vec :i32] :nat]]
+   [contig (lm/contig-from? 0 log1)]
+   [agree (cm/agree-to? log1 log2 (l/nat (l/int c1)))]
+   [c-up (<= (l/int c1) (l/int c2))]
+   [ok (l/forall [p :in res]
+         (l/exists [e :in log1]
+           (and (= (core/client-entry? e) true)
+                (<= (l/int (:index e)) (l/int c1))
+                (= (core/request-key (:client-id e) (:request-id e)) (nth p 0))
+                (= (:command e) (nth p 1)))))]]
+  (l/forall [p :in res]
+    (l/exists [e :in log2]
+      (and (= (core/client-entry? e) true)
+           (<= (l/int (:index e)) (l/int c2))
+           (= (core/request-key (:client-id e) (:request-id e)) (nth p 0))
+           (= (:command e) (nth p 1)))))
+  {:proof
+   [(l/intro p p-in)
+    (l/obtain [e e-in [e-client e-le e-key e-cmd]] := (ok p p-in))
+    (l/obtain [idx-pos _ at-idx] := (contig-pos-of log1 e contig e-in))
+    (l/obtain [_ len2 same] := agree)
+    (l/have e-in2 (l/in? e log2)
+      :by [(l/rw [(<- at-idx) (same (l/nat (l/int (:index e))) (by l/omega))])
+           (l/exact (lm/nth-mem _ (l/nat (l/int (:index e))) (by l/omega)))])
+    (l/exact [e e-in2 e-client (by l/omega) e-key e-cmd])]})
+
+(l/deflemma advance-commit-results-ok
+  "advance-commit preserves state-results-ok?."
+  [[st RaftState]
+   [ok (state-results-ok? st)]]
+  (state-results-ok? (core/advance-commit st))
+  {:proof
+   [(l/unfold core/advance-commit core/advance-commit-to)
+    (l/intro p p-in)
+    (l/have old-le (<= (l/int (:commit-index st))
+                       (l/int (max (:commit-index st)
+                                   (core/commit-index-next (:commit-index st) (:current-term st)
+                                     (core/commit-candidate (:peers st) (:match st))
+                                     (:term (core/entry-at (:log st)
+                                              (core/commit-candidate (:peers st) (:match st))))))))
+      :by [(l/rw [Int32/max-def])
+           (l/by-cases up (<= (:commit-index st)
+                              (core/commit-index-next (:commit-index st) (:current-term st)
+                                (core/commit-candidate (:peers st) (:match st))
+                                (:term (core/entry-at (:log st)
+                                         (core/commit-candidate (:peers st) (:match st)))))))
+           [(l/rw [(ite-eq-left up)]) (l/exact (Iff/mp Int32/le-iff-toInt-le up))]
+           [(l/rw [(ite-eq-right up)]) l/omega]])
+    (l/have next-le (<= (l/int (core/commit-index-next (:commit-index st) (:current-term st)
+                                 (core/commit-candidate (:peers st) (:match st))
+                                 (:term (core/entry-at (:log st)
+                                          (core/commit-candidate (:peers st) (:match st))))))
+                        (l/int (max (:commit-index st)
+                                    (core/commit-index-next (:commit-index st) (:current-term st)
+                                      (core/commit-candidate (:peers st) (:match st))
+                                      (:term (core/entry-at (:log st)
+                                               (core/commit-candidate (:peers st) (:match st))))))))
+      :by [(l/rw [Int32/max-def])
+           (l/by-cases up (<= (:commit-index st)
+                              (core/commit-index-next (:commit-index st) (:current-term st)
+                                (core/commit-candidate (:peers st) (:match st))
+                                (:term (core/entry-at (:log st)
+                                         (core/commit-candidate (:peers st) (:match st)))))))
+           [(l/rw [(ite-eq-left up)]) l/omega]
+           [(l/rw [(ite-eq-right up)])
+            (l/rw [Int32/le-iff-toInt-le] :at up)
+            l/omega]])
+    (l/by-cases stays (= (core/commit-index-next (:commit-index st) (:current-term st)
+                           (core/commit-candidate (:peers st) (:match st))
+                           (:term (core/entry-at (:log st)
+                                    (core/commit-candidate (:peers st) (:match st)))))
+                         (:commit-index st)))
+    [(l/simp [stays Int32/max-def] :at [p-in :goal])
+     (l/exact (ok p p-in))]
+    [(l/simp [stays] :at [p-in :goal])
+     (l/simp [core/apply-committed-clients])
+     (l/have old-up
+       (l/forall [q :in (:client-results st)]
+         (l/exists [e :in (:log st)]
+           (and (= (core/client-entry? e) true)
+                (<= (l/int (:index e))
+                    (l/int (max (:commit-index st)
+                                (core/commit-index-next (:commit-index st) (:current-term st)
+                                  (core/commit-candidate (:peers st) (:match st))
+                                  (:term (core/entry-at (:log st)
+                                           (core/commit-candidate (:peers st) (:match st))))))))
+                (= (core/request-key (:client-id e) (:request-id e)) (nth q 0))
+                (= (:command e) (nth q 1)))))
+       := (fn [q q-in]
+            (by (l/obtain [e e-in [e-c e-le e-k e-v]] := (ok q q-in))
+                (l/exact [e e-in e-c (by l/omega) e-k e-v]))))
+     (l/exact (apply-clients-ok st (:commit-index st) _ _ old-up next-le p p-in))]]})
+
+(l/deflemma mv-results-self
+  "A move keeps state-results-ok? on the moved node."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]]
+   [mv (cm/moving? ids k nodes nodes2 x step)]
+   [small (< k 2147483647)]
+   [ghost (cm/ghost-ok? G)]
+   [chains (cm/chains? nodes G)]
+   [sent (cm/sent-ok? ids nodes G)]
+   [complete (cm/complete? ids nodes G)]
+   [commits (cm/commits-ok? ids nodes G)]
+   [ok (state-results-ok? (:disk x))]]
+  (state-results-ok? (es/handled-state (:disk x) step))
+  {:proof
+   [(l/obtain [distinct _ _ entries matching _ _ _ _ x-in addressed _ _ _] := mv)
+    (l/obtain [contig zero-first fits] := (cm/log-facts ids k nodes x entries small matching x-in))
+    (l/unfold es/handled-state)
+    (l/by-cases elect (= (:kind step) :tick))
+    [(l/rw [(ite-eq-left elect)])
+     (l/by-cases leader (= (:role (:disk x)) :leader))
+     [(l/rw [(ite-eq-left leader)]) (l/exact ok)]
+     [(l/rw [(ite-eq-right leader)])
+      (l/intro p p-in)
+      (l/simp [core/start-election core/become-candidate] :at [p-in :goal])
+      (l/by-cases won (= (core/majority? (:peers (:disk x)) [(:id (:disk x))]) true))
+      [(l/simp [won core/become-leader] :at [p-in :goal]) (l/exact (ok p p-in))]
+      [(l/simp [won] :at [p-in :goal]) (l/exact (ok p p-in))]]]
+    (l/rw [(ite-eq-right elect)])
+    (l/by-cases submit (= (:kind step) :submit))
+    [(l/rw [(ite-eq-left submit)])
+     (l/by-cases leader (= (:role (:disk x)) :leader))
+     [(l/rw [(ite-eq-left leader)])
+      (l/intro p p-in)
+      (l/simp [core/append-command] :at [p-in :goal])
+      (l/exact (Or/inl (ok p p-in)))]
+     [(l/rw [(ite-eq-right leader)]) (l/exact ok)]]
+    (l/rw [(ite-eq-right submit)])
+    (l/by-cases submit-c (= (:kind step) :submit-client))
+    [(l/rw [(ite-eq-left submit-c)])
+     (l/by-cases leader (= (:role (:disk x)) :leader))
+     [(l/by-cases req (= (core/new-client-request? (:disk x) (:client-id step) (:request-id step)) true))
+      [(l/rw [(ite-eq-left (by (l/simp [leader req])))])
+       (l/intro p p-in)
+       (l/simp [core/append-client-entry] :at [p-in :goal])
+       (l/exact (Or/inl (ok p p-in)))]
+      [(l/rw [(ite-eq-right (by (l/simp [leader req])))]) (l/exact ok)]]
+     [(l/rw [(ite-eq-right (by (l/simp [leader])))]) (l/exact ok)]]
+    (l/rw [(ite-eq-right submit-c)])
+    (l/have delivered (cs/delivered? step) := [elect submit submit-c])
+    (l/by-cases rv (= (:type (:msg step)) :request-vote))
+    [(l/rw [(ite-eq-left rv)])
+     (l/intro p p-in)
+     (l/simp [core/handle-request-vote core/request-vote-state core/vote-advance-state] :at [p-in :goal])
+     (l/exact (ok p p-in))]
+    (l/rw [(ite-eq-right rv)])
+    (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+    [(l/rw [(ite-eq-left vr)])
+     (l/unfold core/handle-vote-response)
+     (l/by-cases newer (< (:current-term (:disk x)) (:term (:msg step))))
+     [(l/intro p p-in) (l/simp [newer core/step-down] :at [p-in :goal]) (l/exact (ok p p-in))]
+     [(l/intro p p-in)
+      (l/simp [newer core/vote-response-state] :at [p-in :goal])
+      (l/by-cases elig (= (core/vote-response-eligible? (:disk x) (:term (:msg step)) (:granted (:msg step))) true))
+      [(l/by-cases won (= (core/majority? (:peers (:disk x)) (core/add-vote (:votes (:disk x)) (:from (:msg step)))) true))
+       [(l/simp [elig won core/become-leader] :at [p-in :goal]) (l/exact (ok p p-in))]
+       [(l/simp [elig won] :at [p-in :goal]) (l/exact (ok p p-in))]]
+      [(l/simp [elig] :at [p-in :goal]) (l/exact (ok p p-in))]]]
+    (l/rw [(ite-eq-right vr)])
+    (l/by-cases ae (= (:type (:msg step)) :append-entries))
+    [(l/rw [(ite-eq-left ae)])
+     (l/unfold core/handle-append-entries core/commit-clients)
+     (l/dsimp)
+     (l/have s-res (= (:client-results (core/append-entries-state (:disk x) (:msg step)))
+                      (:client-results (:disk x)))
+       :by [(l/unfold core/append-entries-state)
+            (l/by-cases older (< (:term (:msg step)) (:current-term (:disk x))))
+            [(l/simp [older])]
+            [(l/simp [older])]])
+     (l/intro p p-in)
+     (l/simp [core/apply-committed-clients])
+     (l/by-cases older (< (:term (:msg step)) (:current-term (:disk x))))
+     [(l/have s-same (= (core/append-entries-state (:disk x) (:msg step)) (:disk x))
+        :by [(l/simp [core/append-entries-state older])])
+      (l/rw [s-same] :at [p-in :goal])
+      (l/exact (apply-clients-ok (:disk x) (:commit-index (:disk x)) (:commit-index (:disk x))
+                                 (:commit-index (:disk x)) ok (by l/omega) p p-in))]
+     (l/by-cases passes (and (not= (:index (core/entry-at (:log (:disk x)) (:prev-log-index (:msg step)))) -1)
+                             (= (:term (core/entry-at (:log (:disk x)) (:prev-log-index (:msg step))))
+                                (:prev-log-term (:msg step)))))
+     ;; passing prev check: merge keeps the committed prefix and commit-index only goes up
+     [(l/obtain [found prev-term] := passes)
+      (l/obtain [on-net _] := (addressed delivered))
+      (l/obtain [x-chain _] := (And/left chains x x-in))
+      (l/obtain [_ _ spec _] :=
+        (cm/ae-merging ids k nodes G _ _ matching chains sent on-net ae contig x-chain zero-first fits
+                       found prev-term))
+      (l/obtain [g-long _ _ _] := (sent _ on-net ae))
+      (l/have c-ok := (commits x x-in))
+      (l/have keeps :=
+        (cm/merge-keeps _ _ _ _ _ spec _
+          (cm/commit-agrees-later nodes ids G _ _ _ _ distinct ghost chains complete c-ok (by l/omega) g-long)))
+      (l/have s-log (= (:log (core/append-entries-state (:disk x) (:msg step)))
+                       (core/merge-log (:log (:disk x)) (:entries (:msg step))))
+        :by [(l/simp [core/append-entries-state older found prev-term])])
+      (l/have s-commit (= (:commit-index (core/append-entries-state (:disk x) (:msg step)))
+                          (max (:commit-index (:disk x))
+                               (min (:leader-commit (:msg step)) (core/last-new-index (:msg step)))))
+        :by [(l/simp [core/append-entries-state older found prev-term])])
+      (l/have c-up (<= (l/int (:commit-index (:disk x)))
+                       (l/int (:commit-index (core/append-entries-state (:disk x) (:msg step)))))
+        :by [(l/rw [s-commit Int32/max-def])
+             (l/by-cases le (<= (:commit-index (:disk x))
+                                (min (:leader-commit (:msg step)) (core/last-new-index (:msg step)))))
+             [(l/rw [(ite-eq-left le)]) (l/exact (Iff/mp Int32/le-iff-toInt-le le))]
+             [(l/rw [(ite-eq-right le)]) l/omega]])
+      (l/have old-preserved
+        (l/forall [q :in (:client-results (core/append-entries-state (:disk x) (:msg step)))]
+          (l/exists [e :in (:log (core/append-entries-state (:disk x) (:msg step)))]
+            (and (= (core/client-entry? e) true)
+                 (<= (l/int (:index e)) (l/int (:commit-index (core/append-entries-state (:disk x) (:msg step)))))
+                 (= (core/request-key (:client-id e) (:request-id e)) (nth q 0))
+                 (= (:command e) (nth q 1)))))
+        := (by (l/rw [s-res s-log])
+               (l/exact (results-of-prefix (:log (:disk x)) _ (:commit-index (:disk x)) _ _
+                                           contig (cm/agree-symm _ _ _ keeps) c-up ok))))
+      (l/exact (apply-clients-ok (core/append-entries-state (:disk x) (:msg step))
+                                 (:commit-index (:disk x))
+                                 (:commit-index (core/append-entries-state (:disk x) (:msg step)))
+                                 (:commit-index (core/append-entries-state (:disk x) (:msg step)))
+                                 old-preserved (by l/omega) p p-in))]
+     ;; failed prev check: log and commit-index stay
+     [(l/have s-log (= (:log (core/append-entries-state (:disk x) (:msg step))) (:log (:disk x)))
+        :by [(l/unfold core/append-entries-state) (l/simp [older])
+             (l/by-cases found (= (:index (core/entry-at (:log (:disk x)) (:prev-log-index (:msg step)))) -1))
+             [(l/simp [found])]
+             [(l/have diff (not= (:term (core/entry-at (:log (:disk x)) (:prev-log-index (:msg step))))
+                                 (:prev-log-term (:msg step)))
+                := (fn [eq] (passes [found eq])))
+              (l/simp [found diff])]])
+      (l/have s-commit (= (:commit-index (core/append-entries-state (:disk x) (:msg step)))
+                          (:commit-index (:disk x)))
+        :by [(l/unfold core/append-entries-state) (l/simp [older])
+             (l/by-cases found (= (:index (core/entry-at (:log (:disk x)) (:prev-log-index (:msg step)))) -1))
+             [(l/simp [found])]
+             [(l/have diff (not= (:term (core/entry-at (:log (:disk x)) (:prev-log-index (:msg step))))
+                                 (:prev-log-term (:msg step)))
+                := (fn [eq] (passes [found eq])))
+              (l/simp [found diff])]])
+      (l/have old-preserved
+        (l/forall [q :in (:client-results (core/append-entries-state (:disk x) (:msg step)))]
+          (l/exists [e :in (:log (core/append-entries-state (:disk x) (:msg step)))]
+            (and (= (core/client-entry? e) true)
+                 (<= (l/int (:index e)) (l/int (:commit-index (core/append-entries-state (:disk x) (:msg step)))))
+                 (= (core/request-key (:client-id e) (:request-id e)) (nth q 0))
+                 (= (:command e) (nth q 1)))))
+        := (by (l/rw [s-res s-log s-commit]) (l/exact ok)))
+      (l/exact (apply-clients-ok (core/append-entries-state (:disk x) (:msg step))
+                                 (:commit-index (:disk x))
+                                 (:commit-index (core/append-entries-state (:disk x) (:msg step)))
+                                 (:commit-index (core/append-entries-state (:disk x) (:msg step)))
+                                 old-preserved (by l/omega) p p-in))]]
+    (l/rw [(ite-eq-right ae)])
+    (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+    [(l/rw [(ite-eq-left ar)])
+     (l/unfold core/handle-append-response core/append-response-state)
+     (l/by-cases newer (< (:current-term (:disk x)) (:term (:msg step))))
+     [(l/intro p p-in) (l/simp [newer] :at [p-in :goal]) (l/exact (ok p p-in))]
+     (l/by-cases leader (= (:role (:disk x)) :leader))
+     [(l/by-cases same (= (:term (:msg step)) (:current-term (:disk x))))
+      [(l/by-cases success (= (:success (:msg step)) true))
+       [(l/simp [newer leader same success])
+        (l/exact (advance-commit-results-ok _ (by (l/intro p p-in) (l/exact (ok p p-in)))))]
+       [(l/intro p p-in) (l/simp [newer leader same success] :at [p-in :goal]) (l/exact (ok p p-in))]]
+      [(l/intro p p-in) (l/simp [newer leader same] :at [p-in :goal]) (l/exact (ok p p-in))]]
+     [(l/intro p p-in) (l/simp [newer leader] :at [p-in :goal]) (l/exact (ok p p-in))]]
+    (l/rw [(ite-eq-right ar)])
+    (l/exact ok)]})
+
+(l/deflemma mv-results-ok
+  "A move keeps results-ok? across the cluster."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]]
+   [mv (cm/moving? ids k nodes nodes2 x step)]
+   [small (< k 2147483647)]
+   [ghost (cm/ghost-ok? G)]
+   [chains (cm/chains? nodes G)]
+   [sent (cm/sent-ok? ids nodes G)]
+   [complete (cm/complete? ids nodes G)]
+   [commits (cm/commits-ok? ids nodes G)]
+   [results (results-ok? nodes)]]
+  (results-ok? nodes2)
+  {:proof
+   [(l/have mv-copy := mv)
+    (l/obtain [_ _ _ _ _ _ _ _ _ x-in _ _ [after-of _ _] _] := mv-copy)
+    (l/have self := (mv-results-self ids k nodes nodes2 x step G mv small ghost chains sent complete
+                                     commits (results x x-in)))
+    (l/intro y y-in)
+    (l/obtain (or [y-old _] [y-new _ _]) := (after-of y y-in))
+    [(l/exact (results y y-old))]
+    [(l/rw [y-new]) (l/exact self)]]})
+
+;; ---------------------------------------------------------------------------
+;; Cluster step and run induction.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma boot-ghosts-nodup
+  "The boot ghost has no duplicate client entries: term 0 holds only the
+  sentinel entry (client-id = -1) and all later terms are empty."
+  []
+  (ghosts-nodup? cm/boot-ghost)
+  {:proof
+   [(l/intro t a a-in b b-in a-client _ _)
+    (l/unfold cm/boot-ghost :at a-in)
+    (l/by-cases z (= t 0))
+    [(l/simp [z core/initial-log core/entry] :at a-in)
+     (l/rw [a-in] :at a-client)
+     (l/simp [core/client-entry?] :at a-client)]
+    [(l/simp [z] :at a-in)]]})
+
+(l/deflemma boot-results-ok
+  "The booted cluster has empty :client-results on every node."
+  [[ids [:vec :i32]]]
+  (results-ok? (s/boot ids))
+  {:proof
+   [(l/intro n n-in p p-in)
+    (l/simp [s/boot core/new-state] :at n-in)
+    (l/obtain [id _ is-n] := n-in)
+    (l/rw [(<- is-n)] :at p-in)
+    (l/simp :at p-in)]})
+
+(l/deflemma cluster-step-clients
+  "Every cluster step keeps commit-inv?, ghosts-nodup? and results-ok?."
+  [[w :world] [ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [a s/Action]
+   [distinct (l/nodup? ids)]
+   [inv (ss/cluster-inv? ids nodes)]
+   [ae (ss/ae-inv? ids nodes)]
+   [entries (es/entry-inv? ids k nodes)]
+   [small (< k 2147483647)]
+   [matching (lm/match-inv? nodes)]
+   [G [:fn :nat [:vec Entry]]]
+   [commit (cm/commit-inv? ids nodes G)]
+   [gnodup (ghosts-nodup? G)]
+   [results (results-ok? nodes)]]
+  (l/exists [G2 [:fn :nat [:vec Entry]]]
+    (and (cm/commit-inv? ids (l/result w (s/cluster-step nodes a false)) G2)
+         (ghosts-nodup? G2)
+         (results-ok? (l/result w (s/cluster-step nodes a false)))))
+  {:proof
+   [(l/have inv2 := (ss/cluster-step-inv w ids nodes a inv))
+    (l/have ae2 := (ss/cluster-step-ae w ids nodes a inv ae))
+    (l/have entries2 := (es/cluster-step-entries w ids k nodes a distinct inv ae entries small))
+    (l/have matching2 := (lm/cluster-step-match w ids k nodes a distinct inv entries small matching))
+    (l/have later := (ss/cluster-step-later w ids nodes a inv))
+    (l/obtain (or same [target step addressed stepped]) := (ss/cluster-step-cases w nodes a))
+    [(l/rw [same]) (l/exact [G commit gnodup results])]
+    (l/rw [stepped] :at [inv2 ae2 entries2 matching2 later])
+    (l/rw [stepped])
+    (l/obtain (or same2 [x x-in is-target not-quiet moved]) :=
+      (cm/step-nodes-view w ids nodes target step distinct inv))
+    [(l/rw [same2]) (l/exact [G commit gnodup results])]
+    (l/rw [(<- is-target)] :at addressed)
+    (l/have mv
+      (cm/moving? ids k nodes (l/result w (s/step-nodes nodes target step false)) x step)
+      :by [(l/exact [distinct inv ae entries matching inv2 ae2 entries2 matching2 x-in addressed
+                     not-quiet moved later])])
+    (l/have c-copy := commit)
+    (l/obtain [ghost _ _ chains sent _ _ complete _ _ _ commits _] := c-copy)
+    (l/exact [(cm/ghost-after G (es/handled-state (:disk x) step))
+              (cm/mv-commit-inv ids k nodes _ x step G _ mv small commit (fn [t] rfl))
+              (mv-ghosts-nodup ids k nodes _ x step G _ mv chains gnodup (fn [t] rfl))
+              (mv-results-ok ids k nodes _ x step G mv small ghost chains sent complete commits results)])]})
+
+(l/deflemma run-cluster-clients
+  "Every run of fewer than i32max actions keeps the cluster, match, commit,
+  ghost-dedup and client-results invariants."
+  [[w :world] [ids [:vec :i32]] [actions [:vec s/Action]]
+   [distinct (l/nodup? ids)]
+   [real (not (l/in? -1 ids))]
+   [short (< (l/len actions) 2147483647)]]
+  (and (ss/cluster-inv? ids (l/result w (s/run-cluster ids actions false)))
+       (lm/match-inv? (l/result w (s/run-cluster ids actions false)))
+       (l/exists [G [:fn :nat [:vec Entry]]]
+         (and (cm/commit-inv? ids (l/result w (s/run-cluster ids actions false)) G)
+              (ghosts-nodup? G)
+              (results-ok? (l/result w (s/run-cluster ids actions false))))))
+  {:proof
+   [(l/have counted
+      (and (ss/cluster-inv? ids (l/result w (s/run-cluster ids actions false)))
+           (ss/ae-inv? ids (l/result w (s/run-cluster ids actions false)))
+           (es/entry-inv? ids (+ 0 (l/len actions)) (l/result w (s/run-cluster ids actions false)))
+           (lm/match-inv? (l/result w (s/run-cluster ids actions false)))
+           (l/exists [G [:fn :nat [:vec Entry]]]
+             (and (cm/commit-inv? ids (l/result w (s/run-cluster ids actions false)) G)
+                  (ghosts-nodup? G)
+                  (results-ok? (l/result w (s/run-cluster ids actions false))))))
+      := (l/reduce-count
+           (fn [k ns] (and (ss/cluster-inv? ids ns) (ss/ae-inv? ids ns) (es/entry-inv? ids k ns)
+                           (lm/match-inv? ns)
+                           (l/exists [G [:fn :nat [:vec Entry]]]
+                             (and (cm/commit-inv? ids ns G) (ghosts-nodup? G) (results-ok? ns)))))
+           _ 2147483647
+           (fn [k acc a [inv ae entries matching [G commit gnodup results]] small]
+             [(ss/cluster-step-inv _ _ _ a inv)
+              (ss/cluster-step-ae _ _ _ a inv ae)
+              (es/cluster-step-entries _ ids k _ a distinct inv ae entries small)
+              (lm/cluster-step-match _ ids k _ a distinct inv entries small matching)
+              (cluster-step-clients _ ids k _ a distinct inv ae entries small matching G commit gnodup results)])
+           actions 0 _ [(ss/boot-inv ids real) (ss/boot-ae ids) (es/boot-entries ids) (lm/boot-match ids)
+                        [cm/boot-ghost (cm/boot-commit ids) boot-ghosts-nodup (boot-results-ok ids)]]
+           (by l/omega)))
+    (l/obtain [inv _ _ matching clients] := counted)
+    (l/exact [inv matching clients])]})
+
+;; ---------------------------------------------------------------------------
+;; Final theorems: client deduplication and client-result agreement.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma clients-unique-of
+  "Under the cluster, commit and ghost-dedup invariants, clients-unique? holds."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [inv (ss/cluster-inv? ids nodes)]
+   [commit (cm/commit-inv? ids nodes G)]
+   [gnodup (ghosts-nodup? G)]]
+  (= (s/clients-unique? nodes) true)
+  {:proof
+   [(l/obtain [_ _ _ chains _] := commit)
+    (l/unfold s/clients-unique?)
+    (l/apply l/reduce-true)
+    (l/intro n n-in)
+    (l/rw [(ite-eq-left rfl)])
+    (l/obtain [[mem-is-disk _] _] := (And/right inv n n-in))
+    (l/rw [mem-is-disk])
+    (l/have nodup := (chain-nodup G (:log (:disk n)) gnodup (And/left (And/left chains n n-in))))
+    (l/unfold s/no-dup-client-log?)
+    (l/apply l/reduce-true)
+    (l/intro a a-in)
+    (l/rw [(ite-eq-left rfl)])
+    (l/by-cases a-c (= (core/client-entry? a) true))
+    [(l/rw [(ite-eq-right (fn [h] (h a-c)))])
+     (l/apply l/reduce-true)
+     (l/intro b b-in)
+     (l/rw [(ite-eq-left rfl)])
+     (l/by-cases same-idx (= (:index a) (:index b)))
+     [(l/simp [same-idx])]
+     (l/by-cases same-c (= (:client-id a) (:client-id b)))
+     [(l/by-cases same-r (= (:request-id a) (:request-id b)))
+      [(l/exact (absurd (nodup a a-in b b-in a-c same-c same-r) same-idx))]
+      [(l/simp [same-idx same-c same-r])]]
+     [(l/simp [same-idx same-c])]]
+    [(l/simp [a-c])]]})
+
+(l/deflemma client-results-pair-agree
+  "Under the invariants, two nodes' cached results for the same key agree."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [distinct (l/nodup? ids)]
+   [inv (ss/cluster-inv? ids nodes)]
+   [matching (lm/match-inv? nodes)]
+   [commit (cm/commit-inv? ids nodes G)]
+   [gnodup (ghosts-nodup? G)]
+   [results (results-ok? nodes)]
+   [a Node] [a-in (l/in? a nodes)]
+   [b Node] [b-in (l/in? b nodes)]]
+  (l/forall [p :in (:client-results (:disk a)) q :in (:client-results (:disk b))]
+    (l/implies (= (nth p 0) (nth q 0)) (= (nth p 1) (nth q 1))))
+  {:proof
+   [(l/intro p p-in q q-in same-k)
+    (l/obtain [contigs _] := matching)
+    (l/obtain [ghost _ _ chains _ _ _ complete _ _ _ commit-oks _] := commit)
+    (l/obtain [ea ea-in [ea-c ea-le ea-k ea-v]] := (results a a-in p p-in))
+    (l/obtain [eb eb-in [eb-c eb-le eb-k eb-v]] := (results b b-in q q-in))
+    (l/have keys-eq (= (core/request-key (:client-id ea) (:request-id ea))
+                       (core/request-key (:client-id eb) (:request-id eb)))
+      :by [(l/rw [ea-k eb-k same-k])])
+    (l/simp [core/request-key] :at keys-eq)
+    (l/obtain [same-c same-r] := keys-eq)
+    (l/by-cases a-le (<= (l/int (:commit-index (:disk a))) (l/int (:commit-index (:disk b)))))
+    ;; a's commit is smaller: ea sits in b's log too
+    [(l/have ab-agree := (cm/commits-meet nodes ids G _ _ _ _ _ _ distinct ghost chains complete
+                                          (And/left (And/left chains a a-in)) (And/left (And/left chains b b-in))
+                                          (commit-oks a a-in) (commit-oks b b-in) a-le))
+     (l/obtain [ea-pos _ at-ea] := (contig-pos-of (:log (:disk a)) ea (contigs a a-in) ea-in))
+     (l/obtain [_ b-len ab-same] := ab-agree)
+     (l/have ea-in-b (l/in? ea (:log (:disk b)))
+       :by [(l/rw [(<- at-ea) (ab-same (l/nat (l/int (:index ea))) (by l/omega))])
+            (l/exact (lm/nth-mem _ (l/nat (l/int (:index ea))) (by l/omega)))])
+     (l/have b-nodup := (chain-nodup G (:log (:disk b)) gnodup (And/left (And/left chains b b-in))))
+     (l/have idx-eq := (b-nodup ea ea-in-b eb eb-in ea-c same-c same-r))
+     (l/obtain [_ _ at-ea-b] := (contig-pos-of (:log (:disk b)) ea (contigs b b-in) ea-in-b))
+     (l/obtain [_ _ at-eb-b] := (contig-pos-of (:log (:disk b)) eb (contigs b b-in) eb-in))
+     (l/rw [idx-eq] :at at-ea-b)
+     (l/have e-eq (= ea eb) :by [(l/rw [(<- at-ea-b) at-eb-b])])
+     (l/rw [(<- ea-v) (<- eb-v) e-eq])]
+    ;; b's commit is smaller: eb sits in a's log too
+    [(l/have ba-agree := (cm/commits-meet nodes ids G _ _ _ _ _ _ distinct ghost chains complete
+                                          (And/left (And/left chains b b-in)) (And/left (And/left chains a a-in))
+                                          (commit-oks b b-in) (commit-oks a a-in) (by l/omega)))
+     (l/obtain [eb-pos _ at-eb] := (contig-pos-of (:log (:disk b)) eb (contigs b b-in) eb-in))
+     (l/obtain [_ a-len ba-same] := ba-agree)
+     (l/have eb-in-a (l/in? eb (:log (:disk a)))
+       :by [(l/rw [(<- at-eb) (ba-same (l/nat (l/int (:index eb))) (by l/omega))])
+            (l/exact (lm/nth-mem _ (l/nat (l/int (:index eb))) (by l/omega)))])
+     (l/have a-nodup := (chain-nodup G (:log (:disk a)) gnodup (And/left (And/left chains a a-in))))
+     (l/have idx-eq := (a-nodup ea ea-in eb eb-in-a ea-c same-c same-r))
+     (l/obtain [_ _ at-ea-a] := (contig-pos-of (:log (:disk a)) ea (contigs a a-in) ea-in))
+     (l/obtain [_ _ at-eb-a] := (contig-pos-of (:log (:disk a)) eb (contigs a a-in) eb-in-a))
+     (l/rw [idx-eq] :at at-ea-a)
+     (l/have e-eq (= ea eb) :by [(l/rw [(<- at-ea-a) at-eb-a])])
+     (l/rw [(<- ea-v) (<- eb-v) e-eq])]]})
+
+(l/deflemma client-results-agree-of
+  "Under the invariants, client-results-agree? holds."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [distinct (l/nodup? ids)]
+   [inv (ss/cluster-inv? ids nodes)]
+   [matching (lm/match-inv? nodes)]
+   [commit (cm/commit-inv? ids nodes G)]
+   [gnodup (ghosts-nodup? G)]
+   [results (results-ok? nodes)]]
+  (= (s/client-results-agree? nodes) true)
+  {:proof
+   [(l/unfold s/client-results-agree?)
+    (l/apply l/reduce-true)
+    (l/intro a a-in)
+    (l/rw [(ite-eq-left rfl)])
+    (l/apply l/reduce-true)
+    (l/intro b b-in)
+    (l/rw [(ite-eq-left rfl)])
+    (l/obtain [[a-mem _] _] := (And/right inv a a-in))
+    (l/obtain [[b-mem _] _] := (And/right inv b b-in))
+    (l/rw [a-mem b-mem])
+    (l/apply l/reduce-true)
+    (l/intro [pk pv] p-in)
+    (l/rw [(ite-eq-left rfl)])
+    (l/apply l/reduce-true)
+    (l/intro [qk qv] q-in)
+    (l/rw [(ite-eq-left rfl)])
+    (l/by-cases same-k (= pk qk))
+    [(l/have eq-v := (client-results-pair-agree ids nodes G distinct inv matching commit gnodup results
+                                                 a a-in b b-in [pk pv] p-in [qk qv] q-in same-k))
+     (l/simp [same-k])
+     (l/exact eq-v)]
+    [(l/simp [same-k])]]})
+
+(l/defthm cluster-client-dedup
+  "Client deduplication for the real raft.server: in a cluster of distinct,
+  real ids, through any deliveries, timer ticks, client commands (raw or
+  deduplicated via submit-client!) and crashes (runs shorter than i32max
+  actions), no node's log holds two entries at distinct indices for the same
+  (client-id, request-id)."
+  (s/client-dedup false)
+  {:proof
+   [(l/intro ids actions ok short)
+    (l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
+    (l/obtain [inv _ [G commit gnodup _]] :=
+      (run-cluster-clients _ ids actions distinct real (by (l/simp :using short))))
+    (l/exact (clients-unique-of ids _ G inv commit gnodup))]})
+
+(println "raft-servers-client-dedup:" (:status (l/check! cluster-client-dedup)))
+
+(l/defthm cluster-client-results-safety
+  "Client result agreement for the real raft.server: in a cluster of
+  distinct, real ids, through any deliveries, timer ticks, client commands
+  (raw or deduplicated via submit-client!) and crashes (runs shorter than
+  i32max actions), any two nodes that cached a result in :client-results for
+  the same [client-id request-id] agree on the command."
+  (s/client-results-safety false)
+  {:proof
+   [(l/intro ids actions ok short)
+    (l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
+    (l/obtain [inv matching [G commit gnodup results]] :=
+      (run-cluster-clients _ ids actions distinct real (by (l/simp :using short))))
+    (l/exact (client-results-agree-of ids _ G distinct inv matching commit gnodup results))]})
+
+(println "raft-servers-client-results-safety:" (:status (l/check! cluster-client-results-safety)))

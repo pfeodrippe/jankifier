@@ -1,12 +1,12 @@
 (ns raft.proof.servers
   "A cluster of real raft.server nodes. Each node is raft.proof.crash's node
-  (memory, disk, every message it sent) running the real handle!, tick-at!
-  and submit!. The network is every message any node ever sent: an action
-  delivers any of them to the node it is addressed to (so messages are
-  lost, duplicated and reordered at will), fires a node's timer (a leader
+  (memory, disk, every message it sent) running the real handle!, tick-at!,
+  submit! and submit-client!. The network is every message any node ever sent:
+  an action delivers any of them to the node it is addressed to (so messages
+  are lost, duplicated and reordered at will), fires a node's timer (a leader
   sends heartbeats, any other node starts an election) or gives a node a
-  client command, and any of them may crash the node after a prefix of its
-  I/O."
+  client command (raw or deduplicated), and any of them may crash the node
+  after a prefix of its I/O."
   (:require [jank2lean :as l]
             [raft.core :as core]
             [raft.proof.model :refer [Entry Message]]
@@ -15,13 +15,16 @@
 
 (l/defstruct-model Action
   [[:kind :keyword]   ; :deliver a message, :tick (a node's timer fired: a
-                      ; leader's heartbeat, anyone else's election) or
-                      ; :submit (a client sends a node a command)
+                      ; leader's heartbeat, anyone else's election),
+                      ; :submit (a client sends a node a command), or
+                      ; :submit-client (deduplicated client request)
    [:pick :nat]       ; :deliver: which message of the network
-   [:node :i32]       ; :tick and :submit: the node
+   [:node :i32]       ; :tick, :submit and :submit-client: the node
    [:crash :bool]     ; the node crashes after the first `cut` I/O events
    [:cut :nat]
-   [:command :nat]])  ; :submit: the command
+   [:command :nat]    ; :submit and :submit-client: the command
+   [:client-id :i32]  ; :submit-client: the client id
+   [:request-id :i32]]); :submit-client: the request id
 
 ;; Every message any node sent, node by node.
 (defn network [nodes]
@@ -47,13 +50,16 @@
     (let [net (network nodes)]
       (if (< (:pick a) (count net))
         (let [m (nth net (:pick a))
-              step {:kind :deliver :msg m :crash (:crash a) :cut (:cut a) :command 0}]
+              step {:kind :deliver :msg m :crash (:crash a) :cut (:cut a) :command 0
+                    :client-id 0 :request-id 0}]
           (step-nodes nodes (:to m) step old?))
         nodes))
     ;; A timer or a client carries no message; the step's message is unused.
-    (let [step {:kind (if (= (:kind a) :submit) :submit :tick)
+    (let [step {:kind (if (= (:kind a) :submit) :submit
+                        (if (= (:kind a) :submit-client) :submit-client :tick))
                 :msg (core/vote-request 0 0 0 0 0 0)
-                :crash (:crash a) :cut (:cut a) :command (:command a)}]
+                :crash (:crash a) :cut (:cut a) :command (:command a)
+                :client-id (:client-id a) :request-id (:request-id a)}]
       (step-nodes nodes (:node a) step old?))))
 (l/defschema cluster-step [[nodes [:vec raft.proof.crash/Node]] [a Action] [old? :bool]]
   [:vec raft.proof.crash/Node])
@@ -210,6 +216,41 @@
           true nodes))
 (l/defschema leaders-complete? [[nodes [:vec raft.proof.crash/Node]]] :bool)
 
+;; Client deduplication (at-most-once): no node's log holds two distinct
+;; indices for the same (client-id, request-id).
+(defn no-dup-client-log? [log]
+  (reduce (fn [ok a]
+            (and ok (or (not (core/client-entry? a))
+                        (reduce (fn [ok2 b]
+                                  (and ok2 (or (= (:index a) (:index b))
+                                               (not= (:client-id a) (:client-id b))
+                                               (not= (:request-id a) (:request-id b)))))
+                                true log))))
+          true log))
+(l/defschema no-dup-client-log? [[log [:vec Entry]]] :bool)
+
+(defn clients-unique? [nodes]
+  (reduce (fn [ok n] (and ok (no-dup-client-log? (:log (:mem n))))) true nodes))
+(l/defschema clients-unique? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+
+;; Client result agreement: any two nodes that have recorded a result for the
+;; same [client-id request-id] recorded the same command.
+(defn client-results-agree? [nodes]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b]
+                              (and ok2
+                                   (reduce (fn [ok3 p]
+                                             (and ok3
+                                                  (reduce (fn [ok4 q]
+                                                            (and ok4
+                                                                 (or (not= (nth p 0) (nth q 0))
+                                                                     (= (nth p 1) (nth q 1)))))
+                                                          true (:client-results (:mem b)))))
+                                           true (:client-results (:mem a)))))
+                            true nodes)))
+          true nodes))
+(l/defschema client-results-agree? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+
 ;; Node ids are distinct and real (-1 is "voted for nobody").
 (defn ids-ok? [ids]
   (and (= (count (core/distinct-votes ids)) (count ids))
@@ -331,12 +372,37 @@
                                 (list 'raft.proof.servers/run-cluster 'ids 'actions old?))
                           true)))))
 
+;; Client deduplication: no log holds a client request at two distinct indices.
+(defmacro client-dedup [old?]
+  (list 'jank2lean/forall '[ids [:vec :i32] actions [:vec raft.proof.servers/Action]]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (raft.proof.servers/ids-ok? ids) true)
+              (list 'jank2lean/implies
+                    '(jank2lean/eq (< (count actions) 2147483647) true)
+                    (list 'jank2lean/eq
+                          (list 'raft.proof.servers/clients-unique?
+                                (list 'raft.proof.servers/run-cluster 'ids 'actions old?))
+                          true)))))
+
+;; Client result agreement: any two nodes with a cached client result for the
+;; same [client-id request-id] agree on the command.
+(defmacro client-results-safety [old?]
+  (list 'jank2lean/forall '[ids [:vec :i32] actions [:vec raft.proof.servers/Action]]
+        (list 'jank2lean/implies
+              '(jank2lean/eq (raft.proof.servers/ids-ok? ids) true)
+              (list 'jank2lean/implies
+                    '(jank2lean/eq (< (count actions) 2147483647) true)
+                    (list 'jank2lean/eq
+                          (list 'raft.proof.servers/client-results-agree?
+                                (list 'raft.proof.servers/run-cluster 'ids 'actions old?))
+                          true)))))
+
 ;; Search. Picks index the network: node 1's sends, then node 2's, then 3's.
 (defn tick [id crash cut]
-  {:kind :tick :pick 0 :node id :crash crash :cut cut :command 0})
+  {:kind :tick :pick 0 :node id :crash crash :cut cut :command 0 :client-id 0 :request-id 0})
 
 (defn deliver-at [pick crash cut]
-  {:kind :deliver :pick pick :node 0 :crash crash :cut cut :command 0})
+  {:kind :deliver :pick pick :node 0 :crash crash :cut cut :command 0 :client-id 0 :request-id 0})
 
 ;; 1 runs for term 1 and asks 2 and 3 (network: 0 1->2, 1 1->3). 2 grants
 ;; and crashes after its first I/O event (2 1). 2 runs for term 1 (3 2->1,
@@ -346,7 +412,11 @@
    (deliver-at 4 false 0) (deliver-at 5 false 0) (deliver-at 2 false 0)])
 
 (defn client-submit [id command]
-  {:kind :submit :pick 0 :node id :crash false :cut 0 :command command})
+  {:kind :submit :pick 0 :node id :crash false :cut 0 :command command :client-id 0 :request-id 0})
+
+(defn client-req [id client-id request-id command]
+  {:kind :submit-client :pick 0 :node id :crash false :cut 0 :command command
+   :client-id client-id :request-id request-id})
 
 (def search-runs
   [two-leaders-run
@@ -441,6 +511,29 @@
   (:status (l/search! (leader-append-only false)
                       {'ids [[1 2 3]] 'actions (mapv first append-only-splits)
                        'more (mapv second append-only-splits)})))
+
+;; Deduplicated client requests: with the send-first mutant, two leaders of
+;; term 1 commit different commands for the same [client-id request-id] (1, 1),
+;; breaking client-results-agree?. On the real server, retries of (1, 1) on
+;; the same leader and after a leader change are deduplicated.
+(def client-runs
+  [(into two-leaders-run [(client-req 1 1 1 7) (client-req 2 1 1 8) (deliver-at 5 false 0)
+                          (deliver-at 14 false 0) (deliver-at 12 false 0) (deliver-at 15 false 0)])
+   [(tick 1 false 0) (deliver-at 0 false 0) (deliver-at 2 false 0)
+    (client-req 1 1 1 7) (client-req 1 1 1 8)
+    (deliver-at 4 false 0) (deliver-at 7 false 0)
+    (tick 2 false 0) (deliver-at 9 false 0) (deliver-at 10 false 0)
+    (client-req 2 1 1 9) (client-req 2 1 2 10)
+    (deliver-at 11 false 0) (deliver-at 14 false 0)]])
+
+(let [r (l/search! (client-results-safety true) {'ids [[1 2 3]] 'actions client-runs})]
+  (println "raft-servers-search-client-results-send-first:" (:status r) (:index r)))
+
+(println "raft-servers-search-client-results-fixed:"
+  (:status (l/search! (client-results-safety false) {'ids [[1 2 3]] 'actions client-runs})))
+
+(println "raft-servers-search-client-dedup-fixed:"
+  (:status (l/search! (client-dedup false) {'ids [[1 2 3]] 'actions client-runs})))
 
 ;; The proofs for the real servers, every cluster of distinct, real ids,
 ;; every sequence of deliveries, timeouts, client commands and crash points,

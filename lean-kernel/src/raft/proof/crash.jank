@@ -30,12 +30,15 @@
 
 (l/defstruct-model Step
   [[:kind :keyword]          ; :deliver msg, :tick (the node's timer fired:
-                             ; a leader's heartbeat, anyone else's election)
-                             ; or :submit (a client submits command)
+                             ; a leader's heartbeat, anyone else's election),
+                             ; :submit (a client submits command), or
+                             ; :submit-client (deduplicated client request)
    [:msg Message]
    [:crash :bool]            ; crash after the first `cut` I/O events
    [:cut :nat]
-   [:command :nat]])
+   [:command :nat]
+   [:client-id :i32]
+   [:request-id :i32]])
 
 ;; One action on a server in memory state st: its I/O events and the state it
 ;; leaves in memory. old? selects the pre-R1 vote handler.
@@ -50,9 +53,13 @@
         ;; A leader appends the command, persists and replicates it; any
         ;; other node refuses (submit! answers false, and does nothing).
         (do (server/submit! srv (:command step)) nil)
-        (if old?
-          (handle-send-first! srv (:msg step))
-          (server/handle! srv (:msg step)))))
+        (if (= (:kind step) :submit-client)
+          ;; Deduplicated client request: a leader appends, persists and
+          ;; replicates it only when it is valid and not yet seen.
+          (do (server/submit-client! srv (:client-id step) (:request-id step) (:command step)) nil)
+          (if old?
+            (handle-send-first! srv (:msg step))
+            (server/handle! srv (:msg step))))))
     {:events (deref w/events) :state (deref (:state srv))}))
 (l/defschema act [[st RaftState] [step Step] [old? :bool]] Handled)
 
@@ -142,7 +149,7 @@
 (def node (core/new-state 1 [1 2 3]))
 
 (defn deliver-step [m crash cut]
-  {:kind :deliver :msg m :crash crash :cut cut :command 0})
+  {:kind :deliver :msg m :crash crash :cut cut :command 0 :client-id 0 :request-id 0})
 
 ;; (vote-request from to term candidate-id last-log-index last-log-term)
 (def rv2 (core/vote-request 2 1 2 2 0 0))
@@ -170,7 +177,7 @@
 (def actions
   (vec (for [a [{:kind :deliver :msg rv2} {:kind :deliver :msg rv3} {:kind :tick :msg rv2}]
              c [[false 0] [true 0] [true 1] [true 2]]]
-         (assoc a :crash (first c) :cut (second c) :command 0))))
+         (assoc a :crash (first c) :cut (second c) :command 0 :client-id 0 :request-id 0))))
 
 (def wide-runs
   (vec (for [a actions b actions] [a b])))

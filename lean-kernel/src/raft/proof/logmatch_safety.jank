@@ -659,15 +659,14 @@
   enough not to wrap, keeps it contiguous."
   [[log [:vec Entry]] [contig (contig-from? 0 log)]
    [fits (<= (l/len log) 2147483647)]
-   [t :nat] [c :nat]]
-  (contig-from? 0 (conj log (core/entry t (+ (core/last-index log) 1) c)))
+   [e Entry] [at-next (= (:index e) (+ (core/last-index log) 1))]]
+  (contig-from? 0 (conj log e))
   {:proof
    [(l/have last-is := (last-index-contig log contig))
-    (l/have next-is (= (l/int (:index (core/entry t (+ (core/last-index log) 1) c))) (l/len log))
-      :by [(l/simp :only [core/entry])
-           (l/rw [(es/succ-to-int (core/last-index log) (by l/omega))])
+    (l/have next-is (= (l/int (:index e)) (l/len log))
+      :by [(l/rw [at-next (es/succ-to-int (core/last-index log) (by l/omega))])
            l/omega])
-    (l/have whole := (contig-take-append log (l/len log) _ contig (Nat/le-refl _) next-is))
+    (l/have whole := (contig-take-append log (l/len log) e contig (Nat/le-refl _) next-is))
     (l/rw [List/take-length] :at whole)
     (l/exact whole)]})
 
@@ -704,9 +703,9 @@
               (:prev-log-term (:msg step)))
            (= (:log (:state (l/result w (c/act st step false))))
               (core/merge-log (:log st) (:entries (:msg step)))))
-      (and (= (:kind step) :submit) (= (:role st) :leader)
+      (and (es/submitting? st step) (= (:role st) :leader)
            (= (:state (l/result w (c/act st step false)))
-              (core/append-command st (:command step)))))
+              (es/step-append st step))))
   {:proof
    [(l/rw [es/act-state])
     (l/unfold es/handled-state)
@@ -719,25 +718,35 @@
      (l/by-cases submit (= (:kind step) :submit))
      [(l/rw [(ite-eq-left submit)])
       (l/by-cases leader (= (:role st) :leader))
-      [(l/rw [(ite-eq-left leader)]) (l/exact (Or/inr (Or/inr [submit leader rfl])))]
+      [(l/rw [(ite-eq-left leader)])
+       (l/exact (Or/inr (Or/inr [(Or/inl submit) leader (by (l/simp [es/step-append submit]))])))]
       [(l/rw [(ite-eq-right leader)]) (l/exact (Or/inl rfl))]]
-     ;; a delivered message, handled by its type
      [(l/rw [(ite-eq-right submit)])
-      (l/by-cases rv (= (:type (:msg step)) :request-vote))
-      [(l/rw [(ite-eq-left rv)]) (l/exact (Or/inl (es/request-vote-log st _)))]
-      [(l/rw [(ite-eq-right rv)])
-       (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-       [(l/rw [(ite-eq-left vr)]) (l/exact (Or/inl (es/vote-response-log st _)))]
-       [(l/rw [(ite-eq-right vr)])
-        (l/by-cases ae (= (:type (:msg step)) :append-entries))
-        [(l/rw [(ite-eq-left ae)])
-         (l/obtain (or kept [real same-term merged]) := (append-entries-log-spec st (:msg step)))
-         [(l/exact (Or/inl kept))]
-         [(l/exact (Or/inr (Or/inl [[elect submit] real same-term merged])))]]
-        [(l/rw [(ite-eq-right ae)])
-         (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-         [(l/rw [(ite-eq-left ar)]) (l/exact (Or/inl (es/append-response-log st _)))]
-         [(l/rw [(ite-eq-right ar)]) (l/exact (Or/inl rfl))]]]]]]]})
+      (l/by-cases submit-c (= (:kind step) :submit-client))
+      [(l/rw [(ite-eq-left submit-c)])
+       (l/by-cases leader (= (:role st) :leader))
+       [(l/by-cases fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true))
+        [(l/rw [(ite-eq-left (by (l/simp [leader fresh])))])
+         (l/exact (Or/inr (Or/inr [(Or/inr [submit-c fresh]) leader (by (l/simp [es/step-append submit]))])))]
+        [(l/rw [(ite-eq-right (by (l/simp [leader fresh])))]) (l/exact (Or/inl rfl))]]
+       [(l/rw [(ite-eq-right (by (l/simp [leader])))]) (l/exact (Or/inl rfl))]]
+      ;; a delivered message, handled by its type
+      [(l/rw [(ite-eq-right submit-c)])
+       (l/by-cases rv (= (:type (:msg step)) :request-vote))
+       [(l/rw [(ite-eq-left rv)]) (l/exact (Or/inl (es/request-vote-log st _)))]
+       [(l/rw [(ite-eq-right rv)])
+        (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+        [(l/rw [(ite-eq-left vr)]) (l/exact (Or/inl (es/vote-response-log st _)))]
+        [(l/rw [(ite-eq-right vr)])
+         (l/by-cases ae (= (:type (:msg step)) :append-entries))
+         [(l/rw [(ite-eq-left ae)])
+          (l/obtain (or kept [real same-term merged]) := (append-entries-log-spec st (:msg step)))
+          [(l/exact (Or/inl kept))]
+          [(l/exact (Or/inr (Or/inl [[elect submit submit-c] real same-term merged])))]]
+         [(l/rw [(ite-eq-right ae)])
+          (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+          [(l/rw [(ite-eq-left ar)]) (l/exact (Or/inl (es/append-response-log st _)))]
+          [(l/rw [(ite-eq-right ar)]) (l/exact (Or/inl rfl))]]]]]]]]})
 
 (l/deflemma merge-checked
   "Merging after a passing prev check keeps a contiguous log from 0
@@ -778,11 +787,11 @@
      (l/exact (merge-links log m _ contig run-after (by l/omega) (by l/omega) same-term))]]})
 
 (l/defprop fresh-link?
-  "The link a leader with disk d makes appending client command c: the
+  "The link a leader with disk d makes appending a client submission step: the
   fresh entry's index and term, and the term of its log's last entry."
-  [[d RaftState] [c :nat] [j :i32] [t :nat] [before :nat]]
-  (and (= (:index (es/fresh-entry d c)) j)
-       (= (:term (es/fresh-entry d c)) t)
+  [[d RaftState] [step Step] [j :i32] [t :nat] [before :nat]]
+  (and (= (:index (es/fresh-entry d step)) j)
+       (= (:term (es/fresh-entry d step)) t)
        (< 0 (l/len (:log d)))
        (= (:term (nth (:log d) (- (l/len (:log d)) 1))) before)))
 
@@ -799,8 +808,8 @@
          (l/implies (log-link? (:log (:disk (l/result w (c/node-step n step false)))) j t before)
            (or (log-link? (:log (:disk n)) j t before)
                (and (cs/delivered? step) (msg-link? (:msg step) j t before))
-               (and (= (:kind step) :submit) (= (:role (:disk n)) :leader)
-                    (fresh-link? (:disk n) (:command step) j t before))))))
+               (and (es/submitting? (:disk n) step) (= (:role (:disk n)) :leader)
+                    (fresh-link? (:disk n) step j t before))))))
   {:proof
    [(l/obtain (or kept moved) := (es/node-step-disk w n step inv))
     [(l/rw [kept]) (l/exact [contig (fn [j t before link] (Or/inl link))])]
@@ -816,12 +825,13 @@
       (l/obtain (or old sent) := (merged-links j t before link))
       [(l/exact (Or/inl old))]
       [(l/exact (Or/inr (Or/inl [delivered sent])))]]
-     ;; a leader's client command: one fresh entry after the log
-     [(l/rw [appended es/append-command-log])
-      (l/refine [(append-contig _ contig fits _ _) (fn [j t before link] ?_)])
+     ;; a leader's client submission: one fresh entry after the log
+     [(l/rw [appended es/step-append-log])
+      (l/refine [(append-contig _ contig fits _ (es/fresh-entry-index (:disk n) step))
+                 (fn [j t before link] ?_)])
       (l/obtain (or old [at-j has-t one-up has-before]) :=
         (links-take-append (:log (:disk n)) (l/len (:log (:disk n)))
-                           (es/fresh-entry (:disk n) (:command step)) (Nat/le-refl _) j t before
+                           (es/fresh-entry (:disk n) step) (Nat/le-refl _) j t before
                            (by (l/rw [List/take-length]) (l/exact link))))
       [(l/exact (Or/inl old))]
       [(l/exact (Or/inr (Or/inr [submit leader [at-j has-t (by l/omega) has-before]])))]]]]})
@@ -891,7 +901,7 @@
   (match-inv? (l/result w (s/step-nodes nodes target step false)))
   {:proof
    [(l/obtain [contigs frags fixed] := matching)
-    (l/have fresh-old := (es/fresh-old-of ids k nodes (:command step) distinct inv entries small))
+    (l/have fresh-old := (es/fresh-old-of ids k nodes step distinct inv entries small))
     ;; every log is short enough not to wrap
     (l/have short
       (l/forall [x :in nodes] (<= (l/len (:log (:disk x))) 2147483647))
@@ -909,8 +919,8 @@
                    (l/implies (log-link? (:log (:disk (l/result v (c/node-step x step false))))
                                          j t before)
                      (or (links? nodes j t before)
-                         (and (= (:kind step) :submit) (= (:role (:disk x)) :leader)
-                              (fresh-link? (:disk x) (:command step) j t before)))))))))
+                         (and (es/submitting? (:disk x) step) (= (:role (:disk x)) :leader)
+                              (fresh-link? (:disk x) step j t before)))))))))
       :by [(l/intro x x-in is-target v)
            (l/have delivered-run (l/implies (cs/delivered? step) (ae-frag? (:msg step)))
              := (fn [delivered] (frags _ (And/left (addressed delivered)))))
@@ -928,9 +938,9 @@
         (l/implies (links? (l/result w (s/step-nodes nodes target step false)) j t before)
           (or (links? nodes j t before)
               (l/exists [x :in nodes]
-                (and (= (:id (:mem x)) target) (= (:kind step) :submit)
+                (and (= (:id (:mem x)) target) (es/submitting? (:disk x) step)
                      (= (:role (:disk x)) :leader)
-                     (fresh-link? (:disk x) (:command step) j t before))))))
+                     (fresh-link? (:disk x) step j t before))))))
       :by [(l/intro j t before link)
            (l/obtain (or [y y-in on-log] [m m-net carried]) := link)
            ;; a node's log: it stayed, or it stepped
@@ -964,7 +974,7 @@
       (l/forall [x :in nodes]
         (l/implies (= (:role (:disk x)) :leader)
           (l/forall [j :i32 t :nat before :nat other :nat]
-            (l/implies (fresh-link? (:disk x) (:command step) j t before)
+            (l/implies (fresh-link? (:disk x) step j t before)
                        (not (links? nodes j t other))))))
       :by [(l/intro x x-in leader j t before other fresh link)
            (l/obtain [e e-anywhere at-j has-t] := (links-entry nodes j t other link))

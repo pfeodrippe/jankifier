@@ -170,7 +170,7 @@ Target properties from the Raft paper/TLA+ specification, tracked separately
 from the implementation slices above.
 
 Scope of the cluster theorems: nodes run the translated `raft.server`
-handlers (`handle!`, `tick-at!`, `submit!`). Only their I/O is
+handlers (`handle!`, `tick-at!`, `submit!`, `submit-client!`). Only their I/O is
 modeled (`raft.proof.world`): `send!` and `persist!` are one ordered event
 log, and the real transport and fsync are the trusted boundary. The network
 holds every message ever sent and delivers any of them to its addressee, in
@@ -190,6 +190,7 @@ since indexes are `:i32`. Every result lists its modeling assumptions
 | Vote stability | Supported | `run` enforces the same-term vote invariant at the dispatcher boundary; kernel proof and mutation check; per-transition derivation still pending |
 | Leader completeness | Supported | `raft-servers-leader-completeness` (`src/raft/proof/commit_safety.jank`): a leader holds every node's log up to its commit index, for each node of its term or an earlier one. On the proof's ghost of leader logs, a committed position of one term is in every later term's leader log (`complete?`). The send-first mutant breaks it. |
 | State-machine safety | Supported | `raft-servers-state-machine-safety` (`src/raft/proof/commit_safety.jank`): every two nodes hold the same entries up to the smaller of their commit indexes. The send-first mutant breaks it (two leaders of term 1 commit different commands at index 1). The runtime linearizability checker (`src/raft_linearizable_run.jank`) still tests histories of the running library. |
+| Client deduplication & result agreement | Supported | `raft-servers-client-dedup` and `raft-servers-client-results-safety` (`src/raft/proof/client_safety.jank`): no node's log holds two distinct indices for the same `(client-id, request-id)`, and any two nodes with a cached `:client-results` entry for `[client-id request-id]` agree on the command. The send-first mutant breaks client-result agreement. |
 | Liveness (eventual election/commit) | Roadmap | needs an explicit fairness/scheduler model |
 
 ## Roadmap to “everything”

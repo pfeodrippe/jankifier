@@ -76,9 +76,11 @@
          (not= (:candidate (c/vote-of m)) -1))))
 
 (l/defprop delivered?
-  "The step delivers a message: it is not a timer or a client."
+  "The step delivers a message: it is not a timer or a client submission."
   [[step Step]]
-  (and (not= (:kind step) :tick) (not= (:kind step) :submit)))
+  (and (not= (:kind step) :tick)
+       (not= (:kind step) :submit)
+       (not= (:kind step) :submit-client)))
 
 (l/defprop wire?
   "A message one node sends another, never itself: an AppendEntries, its
@@ -835,6 +837,39 @@
     [(l/simp [leader])
      (l/exact [trivial rfl (by (l/simp [persists-only?]))])]]})
 
+(l/deflemma submit-client-ok
+  "A deduplicated client command: a leader appends, persists and broadcasts it
+  when new-client-request? holds; otherwise it does nothing."
+  [[w :world] [st RaftState] [step Step]
+   [submit-c (= (:kind step) :submit-client)]
+   [real (not= (:id st) -1)]
+   [self (voted-for-self? st)]]
+  (action-ok? step st (:events (l/result w (c/act st step false)))
+              (:state (l/result w (c/act st step false))))
+  {:proof
+   [(l/have not-elect (not= (:kind step) :tick) :by [(l/rw [submit-c]) l/decide])
+    (l/have not-submit (not= (:kind step) :submit) :by [(l/rw [submit-c]) l/decide])
+    (l/have ext (extends? st (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
+      :by (l/simp [extends? core/append-client-entry]))
+    (l/simp [c/act w/model-server server/submit-client! w/persist-model w/event not-elect not-submit submit-c
+             broadcast-append-world])
+    (l/by-cases leader (= (:role st) :leader))
+    [(l/by-cases fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true))
+     [(l/simp [leader fresh])
+      (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
+      (l/exact (append-sends-ok _ _ _ (by (l/simp [core/append-client-entry]))
+                                (by (l/simp [core/append-client-entry leader]))
+                                (voted-for-self-congr _ _ self
+                                                      (by (l/simp [core/append-client-entry]))
+                                                      (by (l/simp [core/append-client-entry]))
+                                                      (by (l/simp [core/append-client-entry]))
+                                                      (by (l/simp [core/append-client-entry])))
+                                (by (l/simp [core/append-client-entry] :using real))))]
+     [(l/simp [leader fresh])
+      (l/exact [trivial rfl (by (l/simp [persists-only?]))])]]
+    [(l/simp [leader])
+     (l/exact [trivial rfl (by (l/simp [persists-only?]))])]]})
+
 (l/deflemma request-vote-action-ok
   "A RequestVote: handle! persists the new state, then sends the reply."
   [[w :world] [st RaftState] [step Step]
@@ -845,7 +880,8 @@
   {:proof
    [(l/have ext := (request-vote-extends st (:msg step)))
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model (And/left delivered) (And/right delivered) rv])
+             w/reset-deadline-model (And/left delivered) (And/left (And/right delivered))
+             (And/right (And/right delivered)) rv])
     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
     (l/intro e e-in)
     (l/simp :at e-in)
@@ -880,7 +916,8 @@
   {:proof
    [(l/have ext := (vote-response-extends st (:msg step)))
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model (And/left delivered) (And/right delivered) vr broadcast-append-world])
+             w/reset-deadline-model (And/left delivered) (And/left (And/right delivered))
+             (And/right (And/right delivered)) vr broadcast-append-world])
     l/split
     [(l/rename leader)
      (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
@@ -899,7 +936,8 @@
   {:proof
    [(l/have ext := (append-entries-extends st (:msg step)))
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model (And/left delivered) (And/right delivered) ae])
+             w/reset-deadline-model (And/left delivered) (And/left (And/right delivered))
+             (And/right (And/right delivered)) ae])
     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
     (l/intro e e-in)
     (l/simp :at e-in)
@@ -931,7 +969,8 @@
   {:proof
    [(l/have ext := (append-response-extends st (:msg step)))
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model (And/left delivered) (And/right delivered) ar])
+             w/reset-deadline-model (And/left delivered) (And/left (And/right delivered))
+             (And/right (And/right delivered)) ar])
     l/split
     ;; the leader backed off: it sends the follower AppendEntries again
     [(l/rename backed-off)
@@ -961,7 +1000,8 @@
               (:state (l/result w (c/act st step false))))
   {:proof
    [(l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model (And/left delivered) (And/right delivered) not-rv not-vr not-ae not-ar])
+             w/reset-deadline-model (And/left delivered) (And/left (And/right delivered))
+             (And/right (And/right delivered)) not-rv not-vr not-ae not-ar])
     (l/exact [trivial rfl (by (l/simp [persists-only?]))])]})
 
 (l/deflemma act-ok
@@ -978,17 +1018,19 @@
     [(l/exact (elect-ok w st step elect real self))]
     [(l/by-cases submit (= (:kind step) :submit))
      [(l/exact (submit-ok w st step submit real self))]
-     ;; a delivered message, handled by its type
-     [(l/have delivered (delivered? step) := [elect submit])
-      (l/by-cases rv (= (:type (:msg step)) :request-vote))
-      [(l/exact (request-vote-action-ok w st step delivered rv))]
-      [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-       [(l/exact (vote-response-action-ok w st step delivered vr real self))]
-       [(l/by-cases ae (= (:type (:msg step)) :append-entries))
-        [(l/exact (append-entries-action-ok w st step delivered ae))]
-        [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-         [(l/exact (append-response-action-ok w st step delivered ar real self))]
-         [(l/exact (other-action-ok w st step delivered rv vr ae ar))]]]]]]]})
+     [(l/by-cases submit-c (= (:kind step) :submit-client))
+      [(l/exact (submit-client-ok w st step submit-c real self))]
+      ;; a delivered message, handled by its type
+      [(l/have delivered (delivered? step) := [elect submit submit-c])
+       (l/by-cases rv (= (:type (:msg step)) :request-vote))
+       [(l/exact (request-vote-action-ok w st step delivered rv))]
+       [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+        [(l/exact (vote-response-action-ok w st step delivered vr real self))]
+        [(l/by-cases ae (= (:type (:msg step)) :append-entries))
+         [(l/exact (append-entries-action-ok w st step delivered ae))]
+         [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+          [(l/exact (append-response-action-ok w st step delivered ar real self))]
+          [(l/exact (other-action-ok w st step delivered rv vr ae ar))]]]]]]]]})
 
 (l/deflemma act-voted-for-self
   "Every action of the real server keeps voted-for-self? in memory."
@@ -1011,18 +1053,27 @@
       [(l/simp [leader])
        (l/then (l/apply (voted-for-self-congr _ _ self)) (l/simp [core/append-command]))]
       [(l/simp [leader]) (l/exact self)]]
-     ;; a delivered message: each handler keeps it
-     [(l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-               w/reset-deadline-model elect submit broadcast-append-world])
-      (l/by-cases rv (= (:type (:msg step)) :request-vote))
-      [(l/simp [rv]) (l/exact (request-vote-voted-for-self st _ self))]
-      [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-       [(l/simp [rv vr]) (l/exact (vote-response-voted-for-self st _ self))]
-       [(l/by-cases ae (= (:type (:msg step)) :append-entries))
-        [(l/simp [rv vr ae]) (l/exact (append-entries-voted-for-self st _ self))]
-        [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-         [(l/simp [rv vr ae ar]) (l/exact (append-response-voted-for-self st _ self))]
-         [(l/simp [rv vr ae ar]) (l/exact self)]]]]]]]})
+     [(l/by-cases submit-c (= (:kind step) :submit-client))
+      [(l/simp [c/act w/model-server server/submit-client! w/persist-model w/event elect submit submit-c
+                broadcast-append-world])
+       (l/by-cases leader (= (:role st) :leader))
+       [(l/by-cases fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true))
+        [(l/simp [leader fresh])
+         (l/then (l/apply (voted-for-self-congr _ _ self)) (l/simp [core/append-client-entry]))]
+        [(l/simp [leader fresh]) (l/exact self)]]
+       [(l/simp [leader]) (l/exact self)]]
+      ;; a delivered message: each handler keeps it
+      [(l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
+                w/reset-deadline-model elect submit submit-c broadcast-append-world])
+       (l/by-cases rv (= (:type (:msg step)) :request-vote))
+       [(l/simp [rv]) (l/exact (request-vote-voted-for-self st _ self))]
+       [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+        [(l/simp [rv vr]) (l/exact (vote-response-voted-for-self st _ self))]
+        [(l/by-cases ae (= (:type (:msg step)) :append-entries))
+         [(l/simp [rv vr ae]) (l/exact (append-entries-voted-for-self st _ self))]
+         [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+          [(l/simp [rv vr ae ar]) (l/exact (append-response-voted-for-self st _ self))]
+          [(l/simp [rv vr ae ar]) (l/exact self)]]]]]]]]})
 
 ;; ---------------------------------------------------------------------------
 ;; Ok events keep the votes backed, on any prefix: a crash anywhere in an
