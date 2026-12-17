@@ -2594,3 +2594,695 @@
         (l/obtain [_ com-ky] := (earlier-kx ky (by l/omega) ceky-tx))
         (l/rw [(<- (same-px ky (by l/omega)))] :at com-ky)
         (l/exact (absurd com-ky ky-com))]]]]]})
+
+;; ---------------------------------------------------------------------------
+;; Section 4A: Full dyn-inv?, filter-lt-prefix, new-leader-unique,
+;; fresh-blocked-dyn, and boot-dyn-inv.
+;; ---------------------------------------------------------------------------
+
+(defn non-cfg-cmds [xs]
+  (map (fn [e] (:command e)) (filter (fn [e] (not (core/config-entry? e))) xs)))
+(l/defschema non-cfg-cmds [[xs [:vec Entry]]] [:vec :nat])
+
+(l/deflemma non-cfg-cmds-append
+  "non-cfg-cmds distributes over append."
+  [[xs [:vec Entry]] [ys [:vec Entry]]]
+  (= (non-cfg-cmds (concat xs ys))
+     (concat (non-cfg-cmds xs) (non-cfg-cmds ys)))
+  {:proof
+   [(l/unfold non-cfg-cmds)
+    (l/rw [List/filter-append List/map-append])]})
+
+(l/defprop dyn-commit-ok?
+  "Full log xs up to position c (a real one) agrees with some G u (u <= t)
+  committed at some position j >= c (or u = 0 at position 0)."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [t :nat] [xs [:vec Entry]] [c :i32]]
+  (and (<= 0 (l/int c))
+       (l/exists [u :nat j :nat]
+         (and (<= u t) (<= (l/int c) j)
+              (cm/agree-to? xs (G u) (l/nat (l/int c)))
+              (or (= u 0)
+                  (and (cm/own? G u j) (dyn-committed? init nodes G lid u j)))))))
+
+(l/defprop dyn-ghost-led?
+  "For every t > 0: if G t is empty, lid t = 0; if G t is non-empty, lid t is
+  in universe, elected in (base-cfg init (G t) t), never granted a vote to
+  anyone else in term t, and every node with id = lid t is in term >= t (and
+  leads with voted-for = lid t while in term t)."
+  [[universe [:vec :i32]] [init [:vec :i32]] [nodes [:vec Node]]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]]]
+  (and (= (lid 0) 0)
+       (l/forall [t :nat]
+         (l/implies (< 0 t)
+           (and (l/implies (= (l/len (G t)) 0) (= (lid t) 0))
+                (l/implies (< 0 (l/len (G t)))
+                  (and (l/in? (lid t) universe)
+                       (ss/elected-in? (s/network nodes) (base-cfg init (G t) t) (lid t) t)
+                       (l/forall [m :in (s/network nodes)]
+                         (l/implies (ss/granted? m t (:to m) (lid t)) (= (:to m) (lid t))))
+                       (l/forall [y :in nodes]
+                         (l/implies (= (:id (:disk y)) (lid t))
+                           (and (<= t (:current-term (:disk y)))
+                                (l/implies (= (:current-term (:disk y)) t)
+                                  (and (= (:role (:disk y)) :leader)
+                                       (= (:voted-for (:disk y)) (lid t))))))))))))))
+
+(l/defprop dyn-leaders-ghost?
+  "Every leader in nodes has term > 0, id = lid term, and full log = G term."
+  [[nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]]]
+  (l/forall [y :in nodes]
+    (l/implies (= (:role (:disk y)) :leader)
+      (and (< 0 (:current-term (:disk y)))
+           (= (:id (:disk y)) (lid (:current-term (:disk y))))
+           (= (L (:id (:disk y))) (G (:current-term (:disk y))))))))
+
+(l/defprop dyn-snaps-ok?
+  "Each node's full log L id is contiguous from 0, fits in cap + 1, its live
+  log is drop snap-idx of L id, snap-idx <= commit-index, snap-term matches
+  (L id)[snap-idx], and snapshot-commands equals non-cfg-cmds of 1..snap-idx."
+  [[cap :nat] [nodes [:vec Node]] [L [:fn :i32 [:vec Entry]]]]
+  (l/forall [y :in nodes]
+    (and (lm/contig-from? 0 (L (:id (:disk y))))
+         (<= (l/len (L (:id (:disk y)))) (+ cap 1))
+         (<= 0 (l/int (:snapshot-index (:disk y))))
+         (< (l/nat (l/int (:snapshot-index (:disk y)))) (l/len (L (:id (:disk y)))))
+         (<= (l/int (:snapshot-index (:disk y))) (l/int (:commit-index (:disk y))))
+         (= (:log (:disk y)) (List/drop (l/nat (l/int (:snapshot-index (:disk y)))) (L (:id (:disk y)))))
+         (= (:snapshot-term (:disk y)) (:term (nth (L (:id (:disk y))) (l/nat (l/int (:snapshot-index (:disk y)))))))
+         (= (:snapshot-commands (:disk y))
+            (non-cfg-cmds (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index (:disk y)))) 1)
+                                                  (L (:id (:disk y))))))))))
+
+(l/defprop dyn-peers-ok?
+  "Each node's active :peers and :snapshot-config are either standby (both [],
+  snapshot-index = 0, no config entry in L id) or configured (active-config of
+  L id and cfg-at snap-idx of L id, both valid-cfg?)."
+  [[init [:vec :i32]] [nodes [:vec Node]] [L [:fn :i32 [:vec Entry]]]]
+  (l/forall [y :in nodes]
+    (or (and (= (:peers (:disk y)) [])
+             (= (:snapshot-config (:disk y)) [])
+             (= (:snapshot-index (:disk y)) 0)
+             (l/forall [e :in (L (:id (:disk y)))] (not (= (core/config-entry? e) true))))
+        (and (= (:peers (:disk y)) (core/active-config init (L (:id (:disk y)))))
+             (= (:snapshot-config (:disk y))
+                (cfg-at init (L (:id (:disk y))) (l/nat (l/int (:snapshot-index (:disk y))))))
+             (valid-cfg? (:peers (:disk y)))
+             (valid-cfg? (:snapshot-config (:disk y)))))))
+
+(l/defprop dyn-sent-ok?
+  "Every AppendEntries on the network is from lid term (term > 0), cut from
+  G term, and committed up to leader-commit."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]]]
+  (l/forall [m :in (s/network nodes)]
+    (l/implies (= (:type m) :append-entries)
+      (and (< 0 (:term m))
+           (< 0 (l/len (G (:term m))))
+           (= (:from m) (lid (:term m)))
+           (l/forall [e :in (:entries m)]
+             (and (<= 0 (l/int (:index e)))
+                  (< (l/int (:index e)) (l/len (G (:term m))))
+                  (= (nth (G (:term m)) (l/nat (l/int (:index e)))) e)))
+           (l/implies (<= 1 (:prev-log-term m))
+             (and (<= 0 (l/int (:prev-log-index m)))
+                  (< (l/int (:prev-log-index m)) (l/len (G (:term m))))
+                  (= (:term (nth (G (:term m)) (l/nat (l/int (:prev-log-index m)))))
+                     (:prev-log-term m))))
+           (l/implies (= (:prev-log-term m) 0)
+             (l/implies (<= 0 (l/int (:prev-log-index m)))
+               (and (< (l/int (:prev-log-index m)) (l/len (G (:term m))))
+                    (= (:term (nth (G (:term m)) (l/nat (l/int (:prev-log-index m))))) 0))))
+           (lm/contig-from? (+ (l/nat (l/int (:prev-log-index m))) 1) (:entries m))
+           (l/implies (not= (:entries m) []) (<= 0 (l/int (:prev-log-index m))))
+           (dyn-commit-ok? init nodes G lid (:term m) (G (:term m)) (:leader-commit m))))))
+
+(l/defprop dyn-snap-sent-ok?
+  "Every InstallSnapshot on the network is from lid term (term > 0), carries a
+  committed snapshot of G term, with snapshot-config = cfg-at last-inc."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]]]
+  (l/forall [m :in (s/network nodes)]
+    (l/implies (= (:type m) :install-snapshot)
+      (and (< 0 (:term m))
+           (< 0 (l/len (G (:term m))))
+           (= (:from m) (lid (:term m)))
+           (< 0 (l/int (:last-included-index m)))
+           (< (l/nat (l/int (:last-included-index m))) (l/len (G (:term m))))
+           (= (:snapshot-entry m) (nth (G (:term m)) (l/nat (l/int (:last-included-index m)))))
+           (= (:last-included-term m) (:term (:snapshot-entry m)))
+           (= (:snapshot-commands m)
+              (non-cfg-cmds (List/drop 1 (List/take (+ (l/nat (l/int (:last-included-index m))) 1)
+                                                    (G (:term m))))))
+           (= (:snapshot-config m)
+              (cfg-at init (G (:term m)) (l/nat (l/int (:last-included-index m)))))
+           (valid-cfg? (:snapshot-config m))
+           (dyn-commit-ok? init nodes G lid (:term m) (G (:term m)) (:last-included-index m))))))
+
+(l/defprop dyn-acks-ok?
+  "Every successful AppendEntriesResponse of term t answers up to a position of G t."
+  [[nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
+  (l/forall [r :in (s/network nodes)]
+    (l/implies (= (:type r) :append-entries-response) (= (:success r) true)
+      (and (< 0 (:term r))
+           (<= 0 (l/int (:match-index r)))
+           (< (l/int (:match-index r)) (l/len (G (:term r))))))))
+
+(l/defprop dyn-kept?
+  "A node's full log holds every position it acknowledged, unless blocked."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
+  (l/forall [y :in nodes t :nat k :nat]
+    (l/implies (<= 1 t) (cm/own? G t k) (dyn-acked? (s/network nodes) lid (:id (:disk y)) t k)
+      (dyn-settled? init nodes G lid (L (:id (:disk y))) t k))))
+
+(l/defprop dyn-granted-ok?
+  "A granted vote in term u passes what the voter acknowledged to its candidate
+  while campaigning in u, unless blocked."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
+  (l/forall [g :in (s/network nodes)]
+    (l/implies (= (:type g) :request-vote-response) (= (:granted g) true)
+      (l/forall [t :nat k :nat]
+        (l/implies (<= 1 t) (< t (:term g)) (cm/own? G t k)
+                   (dyn-acked? (s/network nodes) lid (:from g) t k)
+          (or (dyn-blocked? init nodes G lid t k)
+              (l/forall [y :in nodes]
+                (l/implies (= (:id (:disk y)) (:to g)) (= (:role (:disk y)) :candidate)
+                           (= (:current-term (:disk y)) (:term g))
+                  (cm/holds? (L (:id (:disk y))) G t k)))))))))
+
+(l/defprop dyn-matches-ok?
+  "Every leader's match map has distinct keys, all in (:peers (:disk y)), and
+  every value <= 0, or self, or backed by an AppendEntriesResponse of its term."
+  [[nodes [:vec Node]]]
+  (l/forall [y :in nodes]
+    (l/implies (= (:role (:disk y)) :leader)
+      (and (l/nodup? (map (fn [p] (nth p 0)) (:match (:disk y))))
+           (l/forall [p :in (:match (:disk y))]
+             (and (l/in? (nth p 0) (:peers (:disk y)))
+                  (or (<= (l/int (nth p 1)) 0)
+                      (= (nth p 0) (:id (:disk y)))
+                      (l/exists [r :in (s/network nodes)]
+                        (cm/ack-of? r (:current-term (:disk y)) (nth p 0) (l/nat (l/int (nth p 1))))))))))))
+
+(l/defprop dyn-commits-ok?
+  "Every node's full log up to its commit-index satisfies dyn-commit-ok?."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
+  (l/forall [y :in nodes]
+    (dyn-commit-ok? init nodes G lid (:current-term (:disk y))
+                    (L (:id (:disk y))) (:commit-index (:disk y)))))
+
+(l/defprop dyn-terms-ok?
+  "Every message sent by a node has term <= that node's disk term, and a
+  candidate or leader's log has all entries of term <= current-term (and a
+  candidate's log has all entries strictly < current-term)."
+  [[nodes [:vec Node]] [L [:fn :i32 [:vec Entry]]]]
+  (and (cm/terms-ok? nodes)
+       (l/forall [y :in nodes]
+         (and (l/forall [e :in (L (:id (:disk y)))]
+                (<= (:term e) (:current-term (:disk y))))
+              (l/implies (= (:role (:disk y)) :candidate)
+                (l/forall [e :in (L (:id (:disk y)))]
+                  (< (:term e) (:current-term (:disk y)))))))))
+
+(l/defprop dyn-inv?
+  "Complete mutually inductive invariant for dynamic Raft membership safety."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
+  (and (dyn-base-inv? universe nodes)
+       (dyn-ghost-ok? init cap nodes G lid)
+       (dyn-ghost-led? universe init nodes G lid)
+       (dyn-leaders-ghost? nodes G lid L)
+       (dyn-chains? nodes G L)
+       (dyn-snaps-ok? cap nodes L)
+       (dyn-peers-ok? init nodes L)
+       (dyn-sent-ok? init nodes G lid)
+       (dyn-snap-sent-ok? init nodes G lid)
+       (dyn-acks-ok? nodes G)
+       (dyn-kept? init nodes G lid L)
+       (dyn-complete? init nodes G lid)
+       (dyn-granted-ok? init nodes G lid L)
+       (cm/asked-ok? nodes)
+       (dyn-matches-ok? nodes)
+       (dyn-commits-ok? init nodes G lid L)
+       (dyn-terms-ok? nodes L)))
+
+;; ---------------------------------------------------------------------------
+;; Prefix properties of (filter (< T) xs) -> connects base-cfg to Theorem 3.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma filter-lt-is-take
+  "On a list xs with non-decreasing terms, filtering by (< T) is a prefix
+  (List/take m xs) where every entry before m has term < T and every entry
+  from m onward has term >= T."
+  (l/forall [xs [:vec Entry] T :nat]
+    (l/implies (l/forall [i :nat j :nat]
+                 (l/implies (<= i j) (< j (l/len xs))
+                   (<= (:term (nth xs i)) (:term (nth xs j)))))
+      (l/exists [m :nat]
+        (and (<= m (l/len xs))
+             (= (filter (fn [e] (< (:term e) T)) xs) (List/take m xs))
+             (l/forall [i :nat] (l/implies (< i m) (< (:term (nth xs i)) T)))
+             (l/forall [i :nat] (l/implies (<= m i) (< i (l/len xs)) (<= T (:term (nth xs i)))))))))
+  {:proof
+   [(l/intro xs T)
+    (l/induction xs
+      (:nil (l/intro _) (l/exact [0 [(by l/omega) (by l/simp) (fn [i h] (by l/omega)) (fn [i _ h] (by (l/simp :at h)))]]))
+      (:cons [a as ih]
+        (l/intro mono)
+        (l/have mono-as (l/forall [i :nat j :nat] (l/implies (<= i j) (< j (l/len as)) (<= (:term (nth as i)) (:term (nth as j)))))
+          := (fn [i j ij jlt]
+               (by (l/have h := (mono (+ i 1) (+ j 1) (by l/omega) (by (l/simp) l/omega)))
+                   (l/simp :at h)
+                   (l/rw [List/getD-eq-getElem?-getD List/getD-eq-getElem?-getD])
+                   (l/exact h))))
+        (l/by-cases lt (< (:term a) T))
+        [(l/obtain [m [mle eq-tk below above]] := (ih mono-as))
+         (l/refine [(+ m 1) [(by (l/simp) l/omega) ?_ ?_ ?_]])
+         [(l/simp :only [List/filter-cons List/take-succ-cons])
+          (l/simp [lt eq-tk])]
+         [(l/intro i ilt)
+          (l/cases i)
+          [(l/simp) (l/exact lt)]
+          [(l/rename n)
+           (l/have h := (below n (by l/omega)))
+           (l/simp)
+           (l/rw [List/getD-eq-getElem?-getD] :at h)
+           (l/exact h)]]
+         [(l/intro i ige ilt)
+          (l/cases i)
+          [l/omega]
+          [(l/rename n)
+           (l/have h := (above n (by l/omega) (by (l/simp :at ilt) l/omega)))
+           (l/simp)
+           (l/rw [List/getD-eq-getElem?-getD] :at h)
+           (l/exact h)]]]
+        [(l/have all-ge (l/forall [e :in as] (not (< (:term e) T)))
+           := (fn [e he]
+                (by (l/obtain [i ilt eq-e] := (List/getElem-of-mem he))
+                    (l/have m0 := (mono 0 (+ i 1) (by l/omega) (by (l/simp) l/omega)))
+                    (l/simp :at m0)
+                    (l/rw [(List/getElem?-eq-getElem ilt)] :at m0)
+                    (l/simp [eq-e] :at m0)
+                    l/omega)))
+         (l/refine [0 [(by l/omega) ?_ (fn [i h] (by l/omega)) ?_]])
+         [(l/simp :only [List/filter-cons List/take])
+          (l/simp [lt])
+          (l/intro e he)
+          (l/have h := (all-ge e he))
+          l/omega]
+         [(l/intro i _ ilt)
+          (l/have m0 := (mono 0 i (by l/omega) ilt))
+          (l/simp :at m0)
+          (l/rw [List/getD-eq-getElem?-getD])
+          l/omega]]))]})
+
+(l/deflemma base-cfg-prefix-facts
+  "For a non-empty ghost G u (u > 0) under dyn-ghost-ok? and dyn-chains?, the
+  filtered prefix pre = filter (< u) (G u) is a chain of ghosts whose entries
+  all have term < u, whose active-config is base-cfg init (G u) u, and that
+  holds every (t, j) with t < u held by G u."
+  [[init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [u :nat]
+   [gh (dyn-ghost-ok? init cap nodes G lid)]
+   [ch-u (cm/chain? G (G u))]
+   [u-pos (< 0 u)]]
+  (and (cm/chain? G (filter (fn [e] (< (:term e) u)) (G u)))
+       (l/forall [i :nat]
+         (l/implies (< i (l/len (filter (fn [e] (< (:term e) u)) (G u))))
+           (< (:term (nth (filter (fn [e] (< (:term e) u)) (G u)) i)) u)))
+       (= (core/active-config init (filter (fn [e] (< (:term e) u)) (G u)))
+          (base-cfg init (G u) u))
+       (l/forall [t :nat j :nat]
+         (l/implies (< t u) (cm/own? G t j) (cm/holds? (G u) G t j)
+           (cm/holds? (filter (fn [e] (< (:term e) u)) (G u)) G t j))))
+  {:proof
+   [(l/have mono (l/forall [i :nat j :nat]
+                   (l/implies (<= i j) (< j (l/len (G u)))
+                     (<= (:term (nth (G u) i)) (:term (nth (G u) j)))))
+      := (fn [i j ij jlt] (dyn-chain-mono init cap nodes G lid (G u) i j gh ch-u ij jlt)))
+    (l/obtain [m [mle eq-tk below above]] := (filter-lt-is-take (G u) u mono))
+    (l/obtain [gu-pos _ gu-t0] := (entry0-not-cfg G (G u) (And/left gh) ch-u))
+    (l/have m-pos (< 0 m)
+      := (by (l/by-cases mz (= m 0))
+             [(l/subst mz)
+              (l/have h0 := (above 0 (by l/omega) gu-pos))
+              (l/rw [gu-t0] :at h0)
+              l/omega]
+             [l/omega]))
+    (l/have ch-tk (cm/chain? G (List/take m (G u)))
+      := (by (l/obtain [ch0 ch-all] := ch-u)
+             (l/have tk-eq (l/forall [i :nat] (l/implies (< i m) (= (nth (List/take m (G u)) i) (nth (G u) i))))
+               := (fn [i im] (by (l/rw [List/getD-eq-getElem?-getD List/getD-eq-getElem?-getD (List/getElem?-take-of-lt im)]))))
+             (l/have ag-tk (cm/agree-to? (List/take m (G u)) (G u) (- m 1))
+               := [(by (l/rw [List/length-take]) l/omega) (by l/omega) (fn [i hi] (tk-eq i (by l/omega)))])
+             (l/refine [(cm/agree-trans _ _ _ 0 (cm/agree-down _ _ _ 0 ag-tk (by l/omega)) ch0) ?_])
+             (l/intro j jlt)
+             (l/rw [List/length-take] :at jlt)
+             (l/rw [(tk-eq j (by l/omega))])
+             (l/exact (cm/agree-trans _ _ _ j (cm/agree-down _ _ _ j ag-tk (by l/omega)) (ch-all j (by l/omega))))))
+    (l/rw [eq-tk])
+    (l/refine [ch-tk ?_ (by (l/unfold base-cfg) (l/rw [eq-tk])) ?_])
+    [(l/intro i ilt)
+     (l/rw [List/length-take] :at ilt)
+     (l/have im (< i m) := (by l/omega))
+     (l/have eqi (= (nth (List/take m (G u)) i) (nth (G u) i))
+       := (by (l/rw [List/getD-eq-getElem?-getD List/getD-eq-getElem?-getD (List/getElem?-take-of-lt im)])))
+     (l/rw [eqi])
+     (l/exact (below i im))]
+    [(l/intro t j tlt own [j-lt eq-j])
+     (l/have jm (< j m)
+       := (by (l/by-cases big (<= m j))
+              [(l/have h := (above j big j-lt))
+               (l/rw [eq-j (And/right own)] :at h)
+               l/omega]
+              [l/omega]))
+     (l/refine [(by (l/rw [List/length-take]) l/omega) ?_])
+     (l/rw [List/getD-eq-getElem?-getD (List/getElem?-take-of-lt jm) (<- List/getD-eq-getElem?-getD) eq-j])]]})
+
+(l/deflemma base-cfg-snoc-same-term
+  "Appending an entry of term u to G u leaves base-cfg init (G u) u unchanged."
+  [[init [:vec :i32]] [xs [:vec Entry]] [e Entry] [u :nat]
+   [et (= (:term e) u)]]
+  (= (base-cfg init (concat xs [e]) u) (base-cfg init xs u))
+  {:proof
+   [(l/unfold base-cfg)
+    (l/rw [List/filter-append])
+    (l/simp [et])]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4A (new-leader-unique) & Theorem 4B (fresh-blocked-dyn):
+;; Direct applications of Theorem 2 & Theorem 3!
+;; ---------------------------------------------------------------------------
+
+(l/deflemma new-leader-unique
+  "THEOREM 4A (Dynamic Election Safety on Election):
+  If node x (in term T > 0, with voted-for = x.id, full log xs with all terms < T)
+  wins a majority Q of (active-config init xs) of votes in term T (each voter
+  being x itself or a granted vote on the network) passing votes to xs, then
+  G T cannot already be non-empty for a different leader lid T != x.id!
+  Even stronger: if x is not already leader of T, then G T = []."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]
+   [x Node] [T :nat] [Q [:vec :i32]]
+   [u-nd (l/nodup? universe)]
+   [base (dyn-base-inv? universe nodes)]
+   [gh (dyn-ghost-ok? init cap nodes G lid)]
+   [led (dyn-ghost-led? universe init nodes G lid)]
+   [chains (dyn-chains? nodes G L)]
+   [comp (dyn-complete? init nodes G lid)]
+   [x-in (l/in? x nodes)]
+   [t-pos (< 0 T)]
+   [x-term (= (:current-term (:disk x)) T)]
+   [x-vf (= (:voted-for (:disk x)) (:id (:disk x)))]
+   [x-not-lid (not= (:id (:disk x)) (lid T))]
+   [xs-lt (l/forall [i :nat] (l/implies (< i (l/len (L (:id (:disk x))))) (< (:term (nth (L (:id (:disk x))) i)) T)))]
+   [vp (voters-pass? init nodes G lid (L (:id (:disk x))) T Q)]
+   [q-voted (l/forall [v :in Q]
+              (or (= v (:id (:disk x)))
+                  (l/exists [m :in (s/network nodes)] (ss/granted? m T (:id (:disk x)) v))))]]
+  (= (l/len (G T)) 0)
+  {:proof
+   [(l/by-cases empty (= (l/len (G T)) 0))
+    [(l/exact empty)]
+    ;; Suppose G T is non-empty! Show one-diff? (active-config init (L x)) (base-cfg init (G T) T)!
+    [(l/have gt-pos (< 0 (l/len (G T))) := (by l/omega))
+     (l/have ch-x := ((And/left chains) x x-in))
+     (l/have ch-T := ((And/right chains) T gt-pos))
+     (l/obtain [ch-pre pre-lt pre-cfg pre-holds]
+       := (base-cfg-prefix-facts init cap nodes G lid T gh ch-T t-pos))
+     (l/have xs-com (l/forall [t :nat j :nat]
+                      (l/implies (<= 1 t) (< t T) (cm/own? G t j) (dyn-committed? init nodes G lid t j)
+                        (cm/holds? (L (:id (:disk x))) G t j)))
+       := (fn [t j h1 h2 h3 h4]
+            (winner-complete init cap nodes G lid (L (:id (:disk x))) T Q
+              gh [(fn [_ _] ch-x) (And/right chains)] ch-x comp vp t j h1 h2 h3 h4)))
+     (l/have pre-com (l/forall [t :nat j :nat]
+                       (l/implies (<= 1 t) (< t T) (cm/own? G t j) (dyn-committed? init nodes G lid t j)
+                         (cm/holds? (filter (fn [e] (< (:term e) T)) (G T)) G t j)))
+       := (fn [t j h1 h2 h3 h4]
+            (by (l/obtain [held _] := (committed-held-by-later init nodes G lid t T j comp ch-T h1 h2 gt-pos h3 h4))
+                (l/exact (pre-holds t j h2 h3 held)))))
+     (l/have od (one-diff? (core/active-config init (L (:id (:disk x)))) (base-cfg init (G T) T))
+       := (by (l/rw [(<- pre-cfg)])
+              (l/exact (two-complete-logs-one-diff init cap nodes G lid
+                         (L (:id (:disk x))) (filter (fn [e] (< (:term e) T)) (G T)) T
+                         gh [(fn [_ _] ch-x) (And/right chains)] ch-x ch-pre comp
+                         xs-lt pre-lt xs-com pre-com))))
+     ;; Extract lid T's election majority Q2 in (base-cfg init (G T) T)!
+     (l/obtain [_ [Q2 nd2 sub2 len2 v2] no-other-vote _] := (And/right ((And/right led) T t-pos) gt-pos))
+     (l/obtain [v [vQ vQ2]] := (quorums-meet-one-diff _ _ Q Q2 od (And/left vp) [nd2 sub2 len2]))
+     (l/obtain [same-ids all-ok] := base)
+     (l/have distinct-nodes (l/nodup? (map (fn [n] (:id (:mem n))) nodes))
+       := (by (l/rw [same-ids]) (l/exact u-nd)))
+     ;; Check the 4 cases of (v = x or granted to x) x (v = lid T or granted to lid T)!
+     (l/obtain (or vx [mx mx-net mx-gr]) := (q-voted v vQ))
+     [(l/obtain (or vl [ml ml-net ml-gr]) := (v2 v vQ2))
+      [(l/exact (absurd (by (l/rw [(<- vx) vl])) x-not-lid))]
+      ;; v = x, and ml is a granted vote from x to lid T in term T!
+      ;; By cs/node-inv? on x (whose disk has term = T, voted-for = x.id): lid T = x.id!
+      [(l/obtain [z z-in z-sent] := (Iff/mp (ss/mem-network _ _) ml-net))
+       (l/obtain [[z-md _ [_ z-backed] _] z-from _] := (all-ok z z-in))
+       (l/obtain [ml-ty ml-g ml-t ml-to ml-from] := ml-gr)
+       (l/have zx (= z x)
+         := (ss/node-of-id nodes z x distinct-nodes z-in x-in
+              (by (l/rw [z-md (And/left (And/left (all-ok x x-in))) (<- (z-from ml z-sent)) ml-from vx]))))
+       (l/rw [zx] :at z-sent)
+       (l/obtain [[_ _ [_ x-backed] _] _ _] := (all-ok x x-in))
+       (l/have bk := (x-backed ml z-sent))
+       (l/unfold cs/backed? :at bk)
+       (l/simp [c/vote-of ml-ty ml-g ml-t ml-to x-term x-vf] :at bk)
+       (l/exact (absurd (And/left bk) x-not-lid))]]
+     [(l/obtain (or vl [ml ml-net ml-gr]) := (v2 v vQ2))
+      ;; v = lid T, and mx is a granted vote from lid T to x in term T -> contradicts no-other-vote!
+      [(l/obtain [mx-ty mx-g mx-t mx-to mx-from] := mx-gr)
+       (l/have eq := (no-other-vote mx mx-net [mx-ty mx-g mx-t rfl (by (l/rw [mx-from vl]))]))
+       (l/rw [mx-to] :at eq)
+       (l/exact (absurd eq x-not-lid))]
+      ;; Both mx and ml are granted votes from v in term T -> by cs/node-inv? (votes-agree?) on v, x.id = lid T!
+      [(l/obtain [zx zx-in zx-sent] := (Iff/mp (ss/mem-network _ _) mx-net))
+       (l/obtain [zl zl-in zl-sent] := (Iff/mp (ss/mem-network _ _) ml-net))
+       (l/obtain [[zx-md _ [zx-ag _] _] zx-from _] := (all-ok zx zx-in))
+       (l/obtain [[zl-md _ _ _] zl-from _] := (all-ok zl zl-in))
+       (l/obtain [mx-ty mx-g mx-t mx-to mx-from] := mx-gr)
+       (l/obtain [ml-ty ml-g ml-t ml-to ml-from] := ml-gr)
+       (l/have zeq (= zl zx)
+         := (ss/node-of-id nodes zl zx distinct-nodes zl-in zx-in
+              (by (l/rw [zl-md zx-md (<- (zl-from ml zl-sent)) (<- (zx-from mx zx-sent)) ml-from mx-from]))))
+       (l/rw [zeq] :at zl-sent)
+       (l/have ag := (zx-ag mx zx-sent ml zl-sent))
+       (l/simp [c/votes-agree? c/vote-of mx-ty mx-g mx-t mx-to ml-ty ml-g ml-t ml-to] :at ag)
+       (l/exact (absurd ag x-not-lid))]]]]})
+
+(l/deflemma min-later-ghost-aux
+  "Strong induction helper: if some u with t < u <= t + 1 + bound has G u non-empty,
+  there is a smallest such u0 > t."
+  (l/forall [G [:fn :nat [:vec Entry]] t :nat bound :nat]
+    (l/forall [u :nat]
+      (l/implies (< t u) (<= u (+ (+ t 1) bound)) (< 0 (l/len (G u)))
+        (l/exists [u0 :nat]
+          (and (< t u0)
+               (< 0 (l/len (G u0)))
+               (l/forall [v :nat] (l/implies (< t v) (< v u0) (= (l/len (G v)) 0))))))))
+  {:proof
+   [(l/intro G t bound)
+    (l/induction bound
+      (:zero
+        (l/intro u h1 h2 pos)
+        (l/have ueq (= u (+ t 1)) := (by l/omega))
+        (l/rw [ueq] :at pos)
+        (l/exact [(+ t 1) [(by l/omega) pos (fn [v v1 v2] (by l/omega))]]))
+      (:succ [m ih]
+        (l/intro u h1 h2 pos)
+        (l/by-cases small (<= u (+ (+ t 1) m)))
+        [(l/exact (ih u h1 small pos))]
+        [(l/by-cases earlier (l/exists [v :nat] (and (< t v) (<= v (+ (+ t 1) m)) (< 0 (l/len (G v))))))
+         [(l/obtain [v [v1 v2 vpos]] := earlier)
+          (l/exact (ih v v1 v2 vpos))]
+         [(l/exact [u [h1 pos (fn [v v1 v2]
+                                (by (l/by-cases z (= (l/len (G v)) 0))
+                                    [(l/exact z)]
+                                    [(l/exact (absurd [v [v1 (by l/omega) (by l/omega)]] earlier))]))]])]]))]})
+
+(l/deflemma fresh-blocked-dyn
+  "THEOREM 4B (Dynamic Fresh-Position Blocking):
+  When leader of term t >= 1 extends G t by a fresh entry e of term t (which is
+  either non-config, or a config entry obeying cfg-entry-ok? in G t ++ [e]),
+  and some later ghost G u (u > t) already exists, then the fresh position
+  (t, len (G t)) is dyn-blocked? in G2 t = concat (G t) [e] (assuming every node
+  past term t has not acked len (G t) in term t)."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [t :nat] [u :nat] [e Entry]
+   [u-nd (l/nodup? universe)]
+   [base (dyn-base-inv? universe nodes)]
+   [gh (dyn-ghost-ok? init cap nodes G lid)]
+   [led (dyn-ghost-led? universe init nodes G lid)]
+   [chains (dyn-chains? nodes G (fn [_] (G 0)))]
+   [comp (dyn-complete? init nodes G lid)]
+   [terms (cm/terms-ok? nodes)]
+   [t-pos (<= 1 t)] [tu (< t u)] [gt-pos (< 0 (l/len (G t)))] [u-pos (< 0 (l/len (G u)))]
+   [e-term (= (:term e) t)]
+   [e-cfg-ok
+    (l/implies (= (core/config-entry? e) true)
+      (and (valid-cfg? (:config e))
+           (one-diff? (core/active-config init (G t)) (:config e))
+           (l/forall [k2 :nat]
+             (l/implies (< k2 (l/len (G t))) (= (core/config-entry? (nth (G t) k2)) true)
+               (and (<= 1 (:term (nth (G t) k2)))
+                    (dyn-committed? init nodes G lid (:term (nth (G t) k2)) k2))))
+           (l/exists [p :nat]
+             (and (< p (l/len (G t)))
+                  (= (:term (nth (G t) p)) t)
+                  (dyn-committed? init nodes G lid t p)))))]
+   [cfg-nd (l/nodup? (if (= (core/config-entry? e) true) (:config e) (core/active-config init (G t))))]
+   [unacked (l/forall [w :i32]
+              (l/implies (cm/past? nodes w t)
+                (not (dyn-acked? (s/network nodes) lid w t (l/len (G t))))))]]
+  (l/exists [b [:vec :i32]]
+    (and (blocking-of? (if (= (core/config-entry? e) true) (:config e) (core/active-config init (G t))) b)
+         (l/forall [w :in b]
+           (and (cm/past? nodes w t)
+                (not (dyn-acked? (s/network nodes) lid w t (l/len (G t))))))))
+  {:proof
+   [;; Pick the SMALLEST u0 > t with G u0 non-empty!
+    (l/obtain [u0 [tu0 u0-pos u0-min]]
+      := (min-later-ghost-aux G t (- u (+ t 1)) u tu (by l/omega) u-pos))
+    ;; Extract u0's election majority Q0 in (base-cfg init (G u0) u0)!
+    (l/obtain [_ [Q0 nd0 sub0 len0 v0] _ lid-term] := (And/right ((And/right led) u0 (by l/omega)) u0-pos))
+    (l/obtain [same-ids all-ok] := base)
+    (l/have distinct-nodes (l/nodup? (map (fn [n] (:id (:mem n))) nodes))
+      := (by (l/rw [same-ids]) (l/exact u-nd)))
+    ;; Every w ∈ Q0 is past term t!
+    (l/have q0-past (l/forall [w :in Q0] (cm/past? nodes w t))
+      := (fn [w wQ0 y y-in y-id]
+           (by (l/obtain (or is-l [m m-net [m-ty m-g m-t m-to m-from]]) := (v0 w wQ0))
+               [(l/have h := (And/left (lid-term y y-in (by (l/rw [y-id is-l])))))
+                l/omega]
+               [(l/have tm := (terms m m-net y y-in (by (l/rw [y-id m-from]))))
+                (l/rw [m-t] :at tm)
+                l/omega])))
+    ;; Show one-diff? (base-cfg init (G u0) u0) new-cfg!
+    (l/have ch-t := ((And/right chains) t gt-pos))
+    (l/have ch-u0 := ((And/right chains) u0 u0-pos))
+    (l/obtain [ch-pre pre-lt pre-cfg pre-holds]
+      := (base-cfg-prefix-facts init cap nodes G lid u0 gh ch-u0 (by l/omega)))
+    (l/have pre-com (l/forall [v :nat k :nat]
+                      (l/implies (<= 1 v) (< v u0) (cm/own? G v k) (dyn-committed? init nodes G lid v k)
+                        (cm/holds? (filter (fn [x] (< (:term x) u0)) (G u0)) G v k)))
+      := (fn [v k h1 h2 h3 h4]
+           (by (l/obtain [held _] := (committed-held-by-later init nodes G lid v u0 k comp ch-u0 h1 h2 u0-pos h3 h4))
+               (l/exact (pre-holds v k h2 h3 held)))))
+    (l/have od-u0 (one-diff? (base-cfg init (G u0) u0)
+                             (if (= (core/config-entry? e) true) (:config e) (core/active-config init (G t))))
+      := (by
+           (l/by-cases ce (= (core/config-entry? e) true))
+           ;; Case B: e IS a config entry -> show base-cfg init (G u0) u0 = active-config init (G t)!
+           [(l/rw [(ite-eq-left ce)])
+            (l/obtain [_ od-e all-com-gt [p [p-lt p-term p-com]]] := (e-cfg-ok ce))
+            (l/have own-p (cm/own? G t p) := [p-lt p-term])
+            (l/obtain [p-pre eq-ppre] := (pre-com t p t-pos tu0 own-p p-com))
+            (l/obtain [gt-pos2 gt-nc0 _] := (entry0-not-cfg G (G t) (And/left gh) ch-t))
+            (l/obtain [pre-pos pre-nc0 _] := (entry0-not-cfg G (filter (fn [x] (< (:term x) u0)) (G u0)) (And/left gh) ch-pre))
+            (l/have same-cfg (= (base-cfg init (G u0) u0) (core/active-config init (G t)))
+              := (by
+                   (l/rw [(<- pre-cfg)])
+                   (l/obtain (or pre-no [ku [ku-le ce-ku after-ku]])
+                     := (last-cfg-before (filter (fn [x] (< (:term x) u0)) (G u0)) (- (l/len (filter (fn [x] (< (:term x) u0)) (G u0))) 1) (by l/omega)))
+                   ;; pre has no config -> G t has no config (else committed -> pre holds it!) -> both = init!
+                   [(l/have gt-no (l/forall [i :nat] (l/implies (< 0 i) (<= i (- (l/len (G t)) 1))
+                                                       (not (= (core/config-entry? (nth (G t) i)) true))))
+                      := (fn [i _ ile cei]
+                           (by (l/obtain [ti-pos com-i] := (all-com-gt i (by l/omega) cei))
+                               (l/have ti-le (<= (:term (nth (G t) i)) t)
+                                 := ((And/left (And/right (And/right ((And/right gh) t)))) i (by l/omega)))
+                               (l/have ag-i := ((And/right ch-t) i (by l/omega)))
+                               (l/obtain [_ gi-in same-i] := ag-i)
+                               (l/have own-i (cm/own? G (:term (nth (G t) i)) i)
+                                 := [gi-in (by (l/rw [(<- (same-i i (by l/omega)))]))])
+                               (l/obtain [i-pre eq-ipre] := (pre-com _ i ti-pos (by l/omega) own-i com-i))
+                               (l/exact (pre-no i (by l/omega) (by (l/rw [eq-ipre (<- (same-i i (by l/omega)))]) (l/exact cei)))))))
+                    (l/rw [(<- (cfg-at-end init _ pre-pos)) (<- (cfg-at-end init (G t) gt-pos))
+                           (cfg-at-eq-between init _ 0 (- (l/len (filter (fn [x] (< (:term x) u0)) (G u0))) 1) (by l/omega) (by l/omega) (fn [i _ hi] (pre-no i hi)))
+                           (cfg-at-eq-between init (G t) 0 (- (l/len (G t)) 1) (by l/omega) (by l/omega) gt-no)
+                           (cfg-at-zero init _ pre-pos pre-nc0)
+                           (cfg-at-zero init (G t) gt-pos gt-nc0)])]
+                   ;; pre has last config ku (term tu <= t because u0 is minimal!):
+                   [(l/obtain [ku-pos tu-pos own-ku ag-ku _]
+                      := (chain-cfg-pos init cap nodes G lid (filter (fn [x] (< (:term x) u0)) (G u0)) ku gh ch-pre (by l/omega) ce-ku))
+                    (l/have tu-lt-u0 := (pre-lt ku (by l/omega)))
+                    (l/have tu-le-t (<= (:term (nth (filter (fn [x] (< (:term x) u0)) (G u0)) ku)) t)
+                      := (by (l/by-cases big (< t (:term (nth (filter (fn [x] (< (:term x) u0)) (G u0)) ku))))
+                             [(l/have z := (u0-min _ big tu-lt-u0))
+                              (l/obtain [kl _] := own-ku)
+                              l/omega]
+                             [l/omega]))
+                    ;; Show ku is in G t with (G t)[ku] = pre[ku]!
+                    (l/have ku-in-gt (and (< ku (l/len (G t))) (= (nth (filter (fn [x] (< (:term x) u0)) (G u0)) ku) (nth (G t) ku)))
+                      := (by (l/by-cases eq-tu (= (:term (nth (filter (fn [x] (< (:term x) u0)) (G u0)) ku)) t))
+                             [(l/rw [eq-tu] :at [own-ku ag-ku])
+                              (l/obtain [_ _ same-ku] := ag-ku)
+                              (l/exact [(And/left own-ku) (same-ku ku (by l/omega))])]
+                             ;; tu < t: since pre holds (t, p), by mono ku < p < len (G t) and pre agrees with G t up to p!
+                             [(l/have ku-lt-p (< ku p)
+                                := (by (l/by-cases big (<= p ku))
+                                       [(l/have mono := (dyn-chain-mono init cap nodes G lid (filter (fn [x] (< (:term x) u0)) (G u0)) p ku gh ch-pre big (by l/omega)))
+                                        (l/rw [eq-ppre p-term] :at mono)
+                                        l/omega]
+                                       [l/omega]))
+                              (l/have ag-p := ((And/right ch-pre) p p-pre))
+                              (l/rw [eq-ppre p-term] :at ag-p)
+                              (l/obtain [_ _ same-p] := ag-p)
+                              (l/exact [(by l/omega) (same-p ku (by l/omega))])]))
+                    (l/obtain [ku-lt-gt eq-ku-gt] := ku-in-gt)
+                    ;; No config in G t after ku (else committed -> pre holds it -> contradicts after-ku)!
+                    (l/have gt-after-ku (l/forall [i :nat] (l/implies (< ku i) (<= i (- (l/len (G t)) 1))
+                                                             (not (= (core/config-entry? (nth (G t) i)) true))))
+                      := (fn [i h1 h2 cei]
+                           (by (l/obtain [ti-pos com-i] := (all-com-gt i (by l/omega) cei))
+                               (l/have ti-le (<= (:term (nth (G t) i)) t)
+                                 := ((And/left (And/right (And/right ((And/right gh) t)))) i (by l/omega)))
+                               (l/have ag-i := ((And/right ch-t) i (by l/omega)))
+                               (l/obtain [_ gi-in same-i] := ag-i)
+                               (l/have own-i (cm/own? G (:term (nth (G t) i)) i)
+                                 := [gi-in (by (l/rw [(<- (same-i i (by l/omega)))]))])
+                               (l/obtain [i-pre eq-ipre] := (pre-com _ i ti-pos (by l/omega) own-i com-i))
+                               (l/exact (after-ku i h1 (by l/omega) (by (l/rw [eq-ipre (<- (same-i i (by l/omega)))]) (l/exact cei)))))))
+                    (l/obtain [c1 c2] := (cfg-at-of-last-cfg init cap nodes G lid _ ku (- (l/len (filter (fn [x] (< (:term x) u0)) (G u0))) 1) gh ch-pre ku-le (by l/omega) ce-ku after-ku))
+                    (l/obtain [c3 c4] := (cfg-at-of-last-cfg init cap nodes G lid (G t) ku (- (l/len (G t)) 1) gh ch-t (by l/omega) (by l/omega) (by (l/rw [(<- eq-ku-gt)]) (l/exact ce-ku)) gt-after-ku))
+                    (l/rw [(cfg-at-end init _ pre-pos)] :at c1)
+                    (l/rw [(cfg-at-end init (G t) gt-pos)] :at c3)
+                    (l/rw [c1 c2 c3 c4 eq-ku-gt])]))
+            (l/rw [same-cfg])
+            (l/exact od-e)]
+           ;; Case A: e is NOT a config entry -> apply Theorem 3 (two-complete-logs-one-diff) to pre and G t!
+           [(l/rw [(ite-eq-right ce)])
+            (l/rw [(<- pre-cfg)])
+            (l/have gt-lt (l/forall [i :nat] (l/implies (< i (l/len (G t))) (< (:term (nth (G t) i)) u0)))
+              := (fn [i ilt]
+                   (by (l/have le := ((And/left (And/right (And/right ((And/right gh) t)))) i ilt))
+                       l/omega)))
+            (l/have gt-com (l/forall [v :nat k :nat]
+                             (l/implies (<= 1 v) (< v u0) (cm/own? G v k) (dyn-committed? init nodes G lid v k)
+                               (cm/holds? (G t) G v k)))
+              := (fn [v k h1 h2 h3 h4]
+                   (by (l/by-cases eq-vt (= v t))
+                       [(l/subst eq-vt) (l/exact [(And/left h3) rfl])]
+                       [(l/have v-lt-t (< v t)
+                          := (by (l/by-cases big (< t v))
+                                 [(l/have z := (u0-min v big h2))
+                                  (l/obtain [kl _] := h3)
+                                  l/omega]
+                                 [l/omega]))
+                        (l/obtain [held _] := (committed-held-by-later init nodes G lid v t k comp ch-t h1 v-lt-t gt-pos h3 h4))
+                        (l/exact held)])))
+            (l/exact (two-complete-logs-one-diff init cap nodes G lid
+                       (filter (fn [x] (< (:term x) u0)) (G u0)) (G t) u0
+                       gh [(fn [_ _] ch-pre) (And/right chains)] ch-pre ch-t comp pre-lt gt-lt pre-com gt-com))]))
+    ;; Extract blocking set B ⊆ Q0 of the new config via majority-to-blocking-one-diff!
+    (l/obtain [B [bB subB]] := (majority-to-blocking-one-diff _ _ Q0 cfg-nd od-u0 [nd0 sub0 len0]))
+    (l/exact [B [bB (fn [w wB] [(q0-past w (subB w wB)) (unacked w (q0-past w (subB w wB)))])]])]})
+
+
