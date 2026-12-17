@@ -848,13 +848,27 @@ done, every proof jank lemmas over the real code:
    Runs shorter than i32max actions, as in step 2.
 6. **Leader Completeness: done, in jank** (`raft-servers-leader-completeness`,
    `raft.proof.commit-safety/cluster-leader-completeness`): a leader holds every
-   node's log up to its commit index, for each node of its term or an earlier one
-   (`leaders-complete?`). It follows from the step-5 invariant: a commit index is a
-   committed prefix of G u for some u at most the node's term, and `complete?` puts a
-   committed position of G u in G of every later term, the leader's log
-   (`leader-holds-commits`). The send-first mutant breaks it (each leader of term 1
-   lacks the other's committed command); `l/search!` finds that run. These are
-   Raft's five safety properties, all proved for the real `raft.server`.
+   node's retained log up to its commit index, for each node of its term or an
+   earlier one (`leaders-complete?`). It follows from the step-5 invariant: a
+   commit index is a committed prefix of G u for some u at most the node's term,
+   and `complete?` puts a committed position of G u in G of every later term,
+   the leader's log (`leader-holds-commits`). The send-first mutant breaks it
+   (each leader of term 1 lacks the other's committed command); `l/search!` finds
+   that run. These are Raft's five safety properties, all proved for the real
+   `raft.server`.
+7. **Snapshot Safety and Raft §7 `InstallSnapshot`: done, in jank** (`raft-servers-snapshot-safety`,
+   `raft.proof.commit-safety/cluster-snapshot-safety`): fixed repeated compaction
+   in `raft.core/compact!` (previously dropped commands between compactions and
+   could lose deduplication state), added `committed-commands-vec`, and implemented
+   full Raft §7 `InstallSnapshot` (`handle-install-snapshot`, Step 6 keep-suffix vs.
+   replace, and `cluster/replicate-msg` switching to `install-snapshot-msg` when a
+   follower falls behind `snapshot-index`). Extended `commit-inv?` with a per-node
+   full uncompacted log ghost `L : Int32 → List Entry` plus `snaps-ok?` and
+   `snap-sent-ok?` (fifteen clauses total), and re-proved Election Safety, One
+   Sender per Term, Unique Entries, Leader Append-Only, Log Matching, Leader
+   Completeness, State Machine Safety, Snapshot Safety, Client Deduplication,
+   Client-Result Agreement, and Bounded Liveness over the real `raft.server`
+   across compaction, `InstallSnapshot`, and crashes.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 

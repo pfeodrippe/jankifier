@@ -29,6 +29,7 @@
    :snapshot-index 0
    :snapshot-term 0
    :snapshot-commands []
+   :snapshot-client-results {}
    :client-results {}
    :role :follower
    :leader 0
@@ -434,27 +435,110 @@
 (defn committed-entries [state]
   (filter (fn [e] (<= (:index e) (:commit-index state))) (:log state)))
 
+(defn committed-commands-vec [state]
+  (let [snap (:snapshot-index state)
+        commit (:commit-index state)
+        tail (filter (fn [e] (and (> (:index e) snap)
+                                  (<= (:index e) commit)))
+                     (:log state))]
+    (into (:snapshot-commands state) (map (fn [e] (:command e)) tail))))
+
 (defn snapshot [state]
   {:index (:snapshot-index state)
    :term (:snapshot-term state)
    :commands (:snapshot-commands state)})
 
+(defn compact-client-results [base entries]
+  (reduce (fn [m e]
+            (if (client-entry? e)
+              (assoc m (request-key (:client-id e) (:request-id e)) (:command e))
+              m))
+          base
+          entries))
+
 (defn compact! [state index]
-  (if (or (< index (:snapshot-index state))
+  (if (or (<= index (:snapshot-index state))
           (> index (:commit-index state)))
     state
-    (let [e (entry-at (:log state) index)
-          kept (vec (filter (fn [x] (>= (:index x) index)) (:log state)))]
+    (let [e (entry-at (:log state) index)]
       (if (= (:index e) -1)
         state
-        (assoc state
-               :snapshot-index index
-               :snapshot-term (:term e)
-               :snapshot-commands (vec (remove nil?
-                                         (map :command
-                                              (filter (fn [x] (<= (:index x) index))
-                                                      (:log state)))))
-               :log kept)))))
+        (let [old-snap (:snapshot-index state)
+              newly (filter (fn [x]
+                              (and (> (:index x) old-snap)
+                                   (<= (:index x) index)))
+                            (:log state))
+              new-cmds (map (fn [x] (:command x)) newly)
+              kept (vec (filter (fn [x] (>= (:index x) index)) (:log state)))]
+          (assoc state
+                 :snapshot-index index
+                 :snapshot-term (:term e)
+                 :snapshot-commands (into (:snapshot-commands state) new-cmds)
+                 :snapshot-client-results (compact-client-results (:snapshot-client-results state) newly)
+                 :log kept))))))
+
+(defn install-snapshot-request
+  [from to term leader-id last-included-index last-included-term
+   snapshot-entry snapshot-commands snapshot-client-results]
+  {:type :install-snapshot
+   :from from
+   :to to
+   :term term
+   :leader-id leader-id
+   :last-included-index last-included-index
+   :last-included-term last-included-term
+   :snapshot-entry snapshot-entry
+   :snapshot-commands snapshot-commands
+   :snapshot-client-results snapshot-client-results})
+
+(defn merge-client-results [base incoming]
+  (reduce (fn [m p] (assoc m (nth p 0) (nth p 1))) base incoming))
+
+;; Raft §7 InstallSnapshot: adopt a leader's snapshot when it is ahead of
+;; commit-index. Step 6 keeps existing log entries after last-included-index
+;; when the entry at last-included-index already matches its term.
+(defn install-snapshot-state [state msg]
+  (let [term (:term msg)
+        current (:current-term state)]
+    (if (< term current)
+      state
+      (let [s (assoc state
+                     :current-term term
+                     :voted-for (if (> term current) -1 (:voted-for state))
+                     :role :follower
+                     :leader (:leader-id msg))
+            last-inc (:last-included-index msg)
+            last-term (:last-included-term msg)]
+        (if (or (<= last-inc (:commit-index s))
+                (<= last-inc (:snapshot-index s))
+                (<= last-inc 0))
+          s
+          (let [existing (entry-at (:log s) last-inc)
+                keep-suffix (and (not= (:index existing) -1)
+                                 (= (:term existing) last-term))
+                new-log (if keep-suffix
+                          (vec (filter (fn [x] (>= (:index x) last-inc)) (:log s)))
+                          [(:snapshot-entry msg)])
+                snap-clients (:snapshot-client-results msg)]
+            (assoc s
+                   :log new-log
+                   :snapshot-index last-inc
+                   :snapshot-term last-term
+                   :snapshot-commands (:snapshot-commands msg)
+                   :snapshot-client-results snap-clients
+                   :client-results (merge-client-results (:client-results s) snap-clients)
+                   :commit-index last-inc)))))))
+
+(defn install-snapshot-reply [state msg]
+  (let [term (:term msg)
+        current (:current-term state)]
+    (if (< term current)
+      (reply-append (:id state) (:from msg) current false 0)
+      (reply-append (:id state) (:from msg) term true (:last-included-index msg)))))
+
+(defn handle-install-snapshot [state msg]
+  {:state (install-snapshot-state state msg)
+   :reply (install-snapshot-reply state msg)})
 
 (defn add-peer [state peer]
   (if (some (fn [p] (= p peer)) (:peers state))

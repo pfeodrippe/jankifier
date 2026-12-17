@@ -146,17 +146,17 @@
 (l/defspec tick-act
   "A crash-free timer action for node id."
   [[id :i32]] Action
-  {:kind :tick :pick 0 :node id :crash false :cut 0 :command 0 :client-id 0 :request-id 0})
+  {:kind :tick :pick 0 :node id :crash false :cut 0 :command 0 :client-id 0 :request-id 0 :compact-index 0})
 
 (l/defspec deliver-act
   "A crash-free delivery of message index pick on the network."
   [[pick :nat]] Action
-  {:kind :deliver :pick pick :node 0 :crash false :cut 0 :command 0 :client-id 0 :request-id 0})
+  {:kind :deliver :pick pick :node 0 :crash false :cut 0 :command 0 :client-id 0 :request-id 0 :compact-index 0})
 
 (l/defspec submit-act
   "A crash-free client command submission to node id."
   [[id :i32] [cmd :nat]] Action
-  {:kind :submit :pick 0 :node id :crash false :cut 0 :command cmd :client-id 0 :request-id 0})
+  {:kind :submit :pick 0 :node id :crash false :cut 0 :command cmd :client-id 0 :request-id 0 :compact-index 0})
 
 (l/defspec deliver-picks
   "n crash-free deliveries at network indices start, start+step, ..., start+(n-1)*step."
@@ -183,16 +183,18 @@
 (l/defspec deliver-step
   "The crash-free Step produced by cluster-step for a delivered message."
   [[m Message] [cut :nat]] Step
-  {:kind :deliver :msg m :crash false :cut cut :command 0 :client-id 0 :request-id 0})
+  {:kind :deliver :msg m :crash false :cut cut :command 0 :client-id 0 :request-id 0 :compact-index 0})
 
 (l/defspec action-step
   "The crash-free Step produced by cluster-step for a non-deliver action."
   [[a Action]] Step
   {:kind (if (= (:kind a) :submit) :submit
-           (if (= (:kind a) :submit-client) :submit-client :tick))
+           (if (= (:kind a) :submit-client) :submit-client
+             (if (= (:kind a) :compact) :compact :tick)))
    :msg (core/vote-request 0 0 0 0 0 0)
    :crash false :cut (:cut a) :command (:command a)
-   :client-id (:client-id a) :request-id (:request-id a)})
+   :client-id (:client-id a) :request-id (:request-id a)
+   :compact-index (:compact-index a)})
 
 (l/defspec pure-cluster-step
   "Crash-free cluster-step without the world parameter."
@@ -331,19 +333,23 @@
         (l/simp [List/append-assoc])))]})
 
 (l/deflemma sent-of-append-sends
-  "Appending append-sends appends (append-msg s p) for each peer p != (:id srv)."
-  [[srv Server] [s RaftState] [peers [:vec :i32]] [acc [:vec Message]]]
+  "When snapshot-index = 0, appending append-sends appends (append-msg s p)
+  for each peer p != (:id srv)."
+  [[srv Server] [s RaftState] [peers [:vec :i32]] [acc [:vec Message]]
+   [snap0 (= (:snapshot-index s) 0)]]
   (= (reduce c/sent-step acc
-             (mapcat (fn [p] (if (not= p (:id srv)) [(cs/send-event srv s (cluster/append-msg s p))] []))
+             (mapcat (fn [p] (if (not= p (:id srv)) [(cs/send-event srv s (cluster/replicate-msg s p))] []))
                      peers))
      (concat acc (map (fn [p] (cluster/append-msg s p)) (filter (fn [p] (not= p (:id srv))) peers))))
   {:proof
    [(l/induction peers :generalizing [acc]
       (:nil (l/simp))
       (:cons [p ps ih]
+        (l/have rm (= (cluster/replicate-msg s p) (cluster/append-msg s p))
+          :by [(l/simp [cluster/replicate-msg snap0])])
         (l/by-cases diff (not= p (:id srv)))
         [(l/have h := (ih (concat acc [(cluster/append-msg s p)])))
-         (l/simp [diff c/sent-step cs/send-event] :at [h :goal])
+         (l/simp [diff rm c/sent-step cs/send-event] :at [h :goal])
          (l/exact h)]
         [(l/have eq-p (= p (:id srv)) :by [(l/simp :at diff) (l/exact diff)])
          (l/have h := (ih acc))
@@ -909,7 +915,7 @@
     (l/have st-eq
       (= (es/handled-state (core/new-state id0 (cons id0 rest))
            {:kind :tick :msg (core/vote-request 0 0 0 0 0 0) :crash false :cut 0
-            :command 0 :client-id 0 :request-id 0})
+            :command 0 :client-id 0 :request-id 0 :compact-index 0})
          (cand-state id0 (cons id0 rest) [id0]))
       :by [(l/simp [es/handled-state core/start-election core/become-candidate core/new-state
                     not-maj cand-state])])
@@ -1210,7 +1216,9 @@
     (l/rw [st-eq ev-eq])
     (l/simp :only [List/foldl persist-event c/sent-step ite-false])
     (l/unfold cs/append-sends)
-    (l/rw [sent-of-append-sends])
+    (l/have snap0 (= (:snapshot-index (leader-state0 id0 (cons id0 rest) (concat vs [p]))) 0)
+      :by [(l/simp [leader-state0 core/become-leader cand-state core/become-candidate core/new-state])])
+    (l/rw [(sent-of-append-sends _ _ _ _ snap0)])
     (l/have peers-eq
       (= (filter (fn [q] (not= q (:id (w/model-server (cand-state id0 (cons id0 rest) vs)))))
                  (:peers (leader-state0 id0 (cons id0 rest) (concat vs [p]))))
@@ -2136,7 +2144,11 @@
     (l/rw [st-eq ev-eq])
     (l/simp :only [List/foldl persist-event c/sent-step ite-false])
     (l/unfold cs/append-sends)
-    (l/rw [sent-of-append-sends])
+    (l/have snap0 (= (:snapshot-index (leader-state1 id0 (cons id0 rest) vs cmd)) 0)
+      :by [(l/simp [leader-state1 core/append-command core/advance-commit core/advance-commit-to
+                    core/apply-committed-clients leader-state0 core/become-leader cand-state
+                    core/become-candidate core/new-state])])
+    (l/rw [(sent-of-append-sends _ _ _ _ snap0)])
     (l/have peers-eq
       (= (filter (fn [q] (not= q (:id (w/model-server (leader-state0 id0 (cons id0 rest) vs)))))
                  (:peers (leader-state1 id0 (cons id0 rest) vs cmd)))
@@ -3266,14 +3278,48 @@
     (l/simp [core/entry-at core/initial-log core/entry log1 e1-entry hb2-init-msg
              core/append-request])]})
 
+(l/deflemma leader-after-ars-snap
+  "leader-after-ars keeps snapshot-index = 0."
+  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [ps [:vec :i32]]]
+  (= (:snapshot-index (leader-after-ars id0 ids vs cmd ps)) 0)
+  {:proof
+   [(l/unfold leader-after-ars)
+    (l/have go
+      (l/forall [qs [:vec :i32] st RaftState]
+        (l/implies (= (:snapshot-index st) 0)
+          (= (:snapshot-index (reduce (fn [s p] (core/handle-append-response s (ar1-msg p id0))) st qs)) 0)))
+      := (fn [qs]
+           (by (l/induction qs
+                 (:nil (l/intro st h) (l/simp [h]))
+                 (:cons [q rest ih]
+                   (l/intro st h)
+                   (l/simp :only [List/foldl])
+                   (l/apply ih)
+                   (l/unfold core/handle-append-response core/append-response-state)
+                   (l/by-cases newer (< (:current-term st) (:term (ar1-msg q id0))))
+                   [(l/simp [newer h])]
+                   (l/by-cases rl (= (:role st) :leader))
+                   [(l/by-cases tm (= (:term (ar1-msg q id0)) (:current-term st)))
+                    [(l/by-cases suc (= (:success (ar1-msg q id0)) true))
+                     [(l/simp [newer rl tm suc core/advance-commit core/advance-commit-to
+                               core/apply-committed-clients h])]
+                     [(l/simp [newer rl tm suc h])]]
+                    [(l/simp [newer rl tm h])]]
+                   [(l/simp [newer rl h])])))))
+    (l/exact (go ps _ (by (l/simp [leader-state1 core/append-command core/advance-commit core/advance-commit-to
+                                   core/apply-committed-clients leader-state0 core/become-leader cand-state
+                                   core/become-candidate core/new-state]))))]})
+
 (l/deflemma step-tick-leader
-  "Ticking a leader with id=id0 and peers=cons id0 rest keeps its state and tail
-  unchanged and appends (map (append-msg st) rest) to its sent list."
+  "Ticking a leader with id=id0, peers=cons id0 rest and snapshot-index=0 keeps
+  its state and tail unchanged and appends (map (append-msg st) rest) to its
+  sent list."
   [[id0 :i32] [rest [:vec :i32]] [st RaftState] [ms [:vec Message]] [tail [:vec Node]]
    [id0-notin (not (l/in? id0 rest))]
    [h-id (= (:id st) id0)]
    [h-peers (= (:peers st) (cons id0 rest))]
    [h-role (= (:role st) :leader)]
+   [h-snap (= (:snapshot-index st) 0)]
    [tail-ne (l/forall [n :in tail] (not= (:id (:mem n)) id0))]]
   (= (pure-cluster-step (cons (mk-node st ms) tail) (tick-act id0))
      (cons (mk-node st (concat ms (map (fn [p] (cluster/append-msg st p)) rest))) tail))
@@ -3296,7 +3342,7 @@
            (l/simp [action-step tick-act h-role])])
     (l/rw [st-eq ev-eq])
     (l/unfold cs/append-sends)
-    (l/rw [sent-of-append-sends])
+    (l/rw [(sent-of-append-sends _ _ _ _ h-snap)])
     (l/have peers-eq
       (= (filter (fn [q] (not= q (:id (w/model-server st)))) (:peers st)) rest)
       :by [(l/simp [w/model-server h-id h-peers])
@@ -3861,7 +3907,12 @@
                               (by (l/unfold leader-state1 core/append-command)
                                   (l/simp [advance-commit-keeps-next leader-state0 core/become-leader
                                            cand-state core/become-candidate core/new-state]))
-                              s-role (fn [n n-in] (by (l/simp :at n-in)))))
+                              s-role
+                              (by (l/simp [leader-state1 core/append-command core/advance-commit
+                                           core/advance-commit-to core/apply-committed-clients
+                                           leader-state0 core/become-leader cand-state
+                                           core/become-candidate core/new-state]))
+                              (fn [n n-in] (by (l/simp :at n-in)))))
                (l/simp [empty-msgs] :at [h :goal])
                (l/exact h)])
         (l/unfold empty-msgs :at tick-1)
@@ -3944,7 +3995,8 @@
                            (map (fn [p] (init-node p (cons id0 (cons p0 ps))))
                                 (List/drop (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps))))))
           :by [(l/unfold pure-run) (l/simp :only [List/foldl])
-               (l/exact (step-tick-leader id0 (cons p0 ps) _ _ _ id0-notin h-id h-peers h-role tail-ne))])
+               (l/exact (step-tick-leader id0 (cons p0 ps) _ _ _ id0-notin h-id h-peers h-role
+                          (leader-after-ars-snap id0 (cons id0 (cons p0 ps)) _ cmd _) tail-ne))])
         (l/rw [step-tick])
         ;; split the k deliveries into r (for take r rest) + (k - r) (for drop r rest)
         (l/have k-split

@@ -810,8 +810,9 @@ jank proof forms above.
 - `src/raft/proof/crash.jank` + `crash_safety.jank` — one server that may crash
   after any prefix of a handler's I/O and restart from its last persisted state.
   The node is modeled in jank (memory, disk, every message sent) around the real
-  `handle!`, `tick-at!` (leader heartbeats and election timeouts), `submit!` and
-  `submit-client!` (deduplicated client commands).
+  `handle!` (including Raft §7 `InstallSnapshot`), `tick-at!` (leader heartbeats
+  and election timeouts), `submit!`, `submit-client!` (deduplicated client
+  commands) and `compact!` (log compaction).
   Crash-safe voting is proved for every starting state with a real id and every
   sequence of deliveries, timer ticks, client commands and crash points: the
   votes that leave the node name at most one candidate per term. `l/search!` finds the send-first mutant voting twice: it crashes after
@@ -837,22 +838,29 @@ jank proof forms above.
   `logmatch_safety.jank`). And Leader Append-Only: a node that leads one term
   at two points of a run still holds, at the later one, every entry it had at
   the first (`raft-servers-leader-append-only`, in `entries_safety.jank`).
-  And State Machine Safety: every two nodes hold the same entries up to the
-  smaller of their commit indexes (`raft-servers-state-machine-safety`, in
-  `commit_safety.jank`). The invariant keeps a ghost, each term's leader log,
-  as a witness the code never sees. Through it the proof shows Leader
-  Completeness: the majority that committed an entry and the voters of any
-  later leader share a node, which passed the entry on with its vote. Leader
-  Completeness is a theorem of its own too: a leader holds every node's log
-  up to its commit index, for each node of its term or an earlier one
-  (`raft-servers-leader-completeness`). With Election Safety, Leader
-  Append-Only and Log Matching, these are Raft's five safety properties, all
-  proved for the real server code. In `client_safety.jank`, two more properties
-  cover `submit-client!`: at-most-once client deduplication (no node's log holds
-  a `(client-id, request-id)` at two distinct indices, `raft-servers-client-dedup`)
-  and client-result agreement (any two nodes' cached `:client-results` entries
-  for the same `[client-id request-id]` agree on the command,
-  `raft-servers-client-results-safety`). In `liveness.jank`, three bounded
+  And State Machine Safety: every two nodes hold the same retained entries up to
+  the smaller of their commit indexes (`raft-servers-state-machine-safety`, in
+  `commit_safety.jank`). The invariant keeps a ghost `G` (each term's leader log)
+  and a per-node full uncompacted log ghost `L`, as witnesses the code never
+  sees. Through them the proof shows Leader Completeness: the majority that
+  committed an entry and the voters of any later leader share a node, which
+  passed the entry on with its vote. Leader Completeness is a theorem of its own
+  too: a leader holds every node's retained log up to its commit index, for each
+  node of its term or an earlier one (`raft-servers-leader-completeness`). And
+  Snapshot Safety (`raft-servers-snapshot-safety`, in `commit_safety.jank`):
+  across arbitrary compactions and Raft §7 `InstallSnapshot` RPCs (both Step 6
+  suffix-keeping and log replacement), every node's `committed-commands-vec`
+  (snapshot commands followed by uncompacted committed log commands) has length
+  equal to its `commit-index` and agrees with every other node's up to the
+  smaller of their commit indexes. With Election Safety, Leader Append-Only and
+  Log Matching, these are Raft's five safety properties plus Snapshot Safety, all
+  proved for the real server code across compaction and `InstallSnapshot`. In
+  `client_safety.jank`, two more properties cover `submit-client!` across
+  compaction and snapshots: at-most-once client deduplication (no node's log
+  holds a `(client-id, request-id)` at two distinct indices,
+  `raft-servers-client-dedup`) and client-result agreement (any two nodes'
+  cached `:client-results` entries for the same `[client-id request-id]` agree
+  on the command, `raft-servers-client-results-safety`). In `liveness.jank`, three bounded
   liveness theorems hold uniformly for every non-empty cluster size `N >= 1`
   (distinct ids excluding `-1` and `0`): a crash-free schedule of at most
   `N + 1` actions elects a leader (`raft-servers-election-liveness`), at most

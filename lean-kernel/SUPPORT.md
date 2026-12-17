@@ -137,7 +137,7 @@ Legend:
 | Raft runtime server: timeouts, transport, persistence, failover | Supported | `src/raft/server.jank`, `src/raft/transport.jank`, `src/raft_runtime_smoke.jank` |
 | Raft TCP transport | Supported | nonblocking, length-prefixed EDN frames; `src/raft/tcp.jank`, `src/raft_tcp_smoke.jank` |
 | Raft durable append log | Supported | fsync append and recovery of term/vote/entry/state records; `src/raft/durable.jank` |
-| Raft snapshots and log compaction | Supported | compact to committed index, snapshot term/commands, retained suffix; `src/raft_smoke_run.jank` |
+| Raft snapshots and log compaction | Supported | repeated compaction to committed index, snapshot term/commands/`:snapshot-client-results`, Raft §7 `InstallSnapshot` RPC (Step 6 suffix preservation and log replacement), and full cluster safety proofs across compaction & snapshots (`raft-servers-snapshot-safety`, `raft-servers-state-machine-safety`, `raft-servers-leader-completeness`, `raft-servers-client-dedup`, `raft-servers-client-results-safety`); `src/raft_smoke_run.jank`, `src/raft/proof/commit_safety.jank`, `src/raft/proof/client_safety.jank` |
 | Raft membership changes | Partial | one-at-a-time add/remove and quorum changes; no joint consensus; runtime and concrete tests |
 | Raft client request IDs and deduplication | Supported | per-client request IDs deduplicate retries; results replicated through commit; `src/raft_client_run.jank` |
 | Raft linearizability testing | Supported | exhaustive register-model checker over concurrent histories; Raft concurrent write/read history verified; `src/raft_linearizable_run.jank` |

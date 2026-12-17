@@ -378,6 +378,31 @@
     [(l/simp :only [older ite-false])
      (l/then l/split (l/exact (good-follower _ _ (by l/simp))))]]})
 
+(l/deflemma good-install-snapshot
+  "Handling an InstallSnapshot keeps good?."
+  [[net [:vec Message]] [st RaftState] [msg Message]
+   [good (good? net st)]]
+  (good? net (:state (core/handle-install-snapshot st msg)))
+  {:proof
+   [(l/unfold core/handle-install-snapshot core/install-snapshot-state)
+    l/dsimp
+    (l/by-cases older (< (:term msg) (:current-term st)))
+    [(l/simp :only [older ite-true])
+     (l/exact good)]
+    [(l/simp :only [older ite-false])
+     (l/then l/split (l/exact (good-follower _ _ (by l/simp))))]]})
+
+(l/deflemma good-compact
+  "compact! keeps good?."
+  [[net [:vec Message]] [st RaftState] [idx :i32]
+   [good (good? net st)]]
+  (good? net (core/compact! st idx))
+  {:proof
+   [(l/unfold core/compact!)
+    (l/then l/split (l/try-step l/split)
+            (l/first-of (l/exact good)
+                        [(l/then (l/apply (good-congr _ _ _ good)) l/simp)]))]})
+
 (l/deflemma good-append-response
   "Handling an AppendEntries answer keeps good?."
   [[net [:vec Message]] [st RaftState] [msg Message]
@@ -434,19 +459,25 @@
                  (l/simp [core/append-client-entry cs/advance-commit-fields cs/advance-commit-keeps]))]
         [(l/simp [leader fresh]) (l/exact good)]]
        [(l/simp [leader]) (l/exact good)]]
-      ;; a delivered message: on the network, to this node
-      [(l/obtain [on-net to-node] := (addressed [elect submit submit-c]))
-       (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-                w/reset-deadline-model elect submit submit-c cs/broadcast-append-world])
-       (l/by-cases rv (= (:type (:msg step)) :request-vote))
-       [(l/simp [rv]) (l/exact (good-request-vote net st _ good))]
-       [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-        [(l/simp [rv vr]) (l/exact (good-vote-response net st _ good on-net to-node vr))]
-        [(l/by-cases ae (= (:type (:msg step)) :append-entries))
-         [(l/simp [rv vr ae]) (l/exact (good-append-entries net st _ good))]
-         [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-          [(l/simp [rv vr ae ar]) (l/exact (good-append-response net st _ good))]
-          [(l/simp [rv vr ae ar]) (l/exact good)]]]]]]]]})
+      [(l/by-cases compact (= (:kind step) :compact))
+       [(l/simp [c/act w/model-server server/compact! w/persist-model w/event
+                 elect submit submit-c compact])
+        (l/exact (good-compact net st _ good))]
+       ;; a delivered message: on the network, to this node
+       [(l/obtain [on-net to-node] := (addressed [elect submit submit-c compact]))
+        (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
+                 w/reset-deadline-model elect submit submit-c compact cs/broadcast-append-world])
+        (l/by-cases rv (= (:type (:msg step)) :request-vote))
+        [(l/simp [rv]) (l/exact (good-request-vote net st _ good))]
+        [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+         [(l/simp [rv vr]) (l/exact (good-vote-response net st _ good on-net to-node vr))]
+         [(l/by-cases ae (= (:type (:msg step)) :append-entries))
+          [(l/simp [rv vr ae]) (l/exact (good-append-entries net st _ good))]
+          [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+           [(l/simp [rv vr ae ar]) (l/exact (good-append-response net st _ good))]
+           [(l/by-cases is-snap (= (:type (:msg step)) :install-snapshot))
+            [(l/simp [rv vr ae ar is-snap]) (l/exact (good-install-snapshot net st _ good))]
+            [(l/simp [rv vr ae ar is-snap]) (l/exact good)]]]]]]]]]]})
 
 ;; ---------------------------------------------------------------------------
 ;; One node's step inside the cluster.
@@ -749,12 +780,14 @@
       (l/exact (List/getElem-mem picked))]
      [(l/exact (Or/inl rfl))]]
     [(l/refine (Or/inr [_ _ ?_ rfl]))
-     (l/intro [not-elect not-submit not-submit-c])
+     (l/intro [not-elect not-submit not-submit-c not-compact])
      (l/by-cases submit (= (:kind a) :submit))
      [(l/simp [submit] :at not-submit)]
      [(l/by-cases submit-c (= (:kind a) :submit-client))
       [(l/simp [submit submit-c] :at not-submit-c)]
-      [(l/simp [submit submit-c] :at not-elect)]]]]})
+      [(l/by-cases compact (= (:kind a) :compact))
+       [(l/simp [submit submit-c compact] :at not-compact)]
+       [(l/simp [submit submit-c compact] :at not-elect)]]]]]})
 
 (l/deflemma cluster-step-inv
   "Every cluster step keeps the cluster invariant."
@@ -1330,10 +1363,11 @@
     [(l/exact (Or/inr [m (grows m m-in) granted]))]]})
 
 (l/defprop ae-inv?
-  "Every AppendEntries on the network is from a node elected in its term."
+  "Every AppendEntries or InstallSnapshot on the network is from a node
+  elected in its term."
   [[ids [:vec :i32]] [nodes [:vec Node]]]
   (l/forall [m :in (s/network nodes)]
-    (l/implies (= (:type m) :append-entries)
+    (l/implies (or (= (:type m) :append-entries) (= (:type m) :install-snapshot))
       (elected-in? (s/network nodes) ids (:from m) (:term m)))))
 
 (l/deflemma elected-of-leader
@@ -1363,12 +1397,15 @@
      (l/exact (counted (Or/inr leader) v v-in))]]})
 
 (l/deflemma vote-of-ae
-  "An AppendEntries casts its sender's vote, in its term."
+  "An AppendEntries or InstallSnapshot casts its sender's vote, in its term."
   [[m Message]
-   [ae (= (:type m) :append-entries)]]
+   [ae (or (= (:type m) :append-entries) (= (:type m) :install-snapshot))]]
   (and (= (:some (c/vote-of m)) true) (= (:term (c/vote-of m)) (:term m))
        (= (:candidate (c/vote-of m)) (:from m)))
-  {:proof [(l/simp [c/vote-of ae])]})
+  {:proof
+   [(l/obtain (or h h) := ae)
+    [(l/simp [c/vote-of h])]
+    [(l/simp [c/vote-of h])]]})
 
 (l/deflemma events-send-ok
   "What events that persist only s send is old, or ok at the disk before
@@ -1545,8 +1582,8 @@
    [ae (ae-inv? ids nodes)]
    [m1-in (l/in? m1 (s/network nodes))]
    [m2-in (l/in? m2 (s/network nodes))]
-   [m1-ae (= (:type m1) :append-entries)]
-   [m2-ae (= (:type m2) :append-entries)]
+   [m1-ae (or (= (:type m1) :append-entries) (= (:type m1) :install-snapshot))]
+   [m2-ae (or (= (:type m2) :append-entries) (= (:type m2) :install-snapshot))]
    [same-term (= (:term m1) (:term m2))]]
   (= (:from m1) (:from m2))
   {:proof
@@ -1616,13 +1653,18 @@
     (l/apply l/reduce-true)
     (l/intro b b-in)
     (l/have one := (ae-senders-unique ids nodes a b distinct inv ae a-in b-in))
-    (l/by-cases a-ae (= (:type a) :append-entries))
-    [(l/by-cases b-ae (= (:type b) :append-entries))
+    (l/unfold s/leader-msg?)
+    (l/by-cases a-lm (or (= (:type a) :append-entries) (= (:type a) :install-snapshot)))
+    [(l/by-cases b-lm (or (= (:type b) :append-entries) (= (:type b) :install-snapshot)))
      [(l/by-cases same-term (= (:term a) (:term b)))
-      [(l/simp [a-ae b-ae same-term (one a-ae b-ae same-term)])]
-      [(l/simp [same-term])]]
-     [(l/simp [b-ae])]]
-    [(l/simp [a-ae])]]})
+      [(l/simp [a-lm b-lm (one a-lm b-lm same-term)])]
+      [(l/simp [a-lm b-lm same-term])]]
+     [(l/have b1 (not= (:type b) :append-entries) := (fn [h] (b-lm (Or/inl h))))
+      (l/have b2 (not= (:type b) :install-snapshot) := (fn [h] (b-lm (Or/inr h))))
+      (l/simp [a-lm b1 b2])]]
+    [(l/have a1 (not= (:type a) :append-entries) := (fn [h] (a-lm (Or/inl h))))
+     (l/have a2 (not= (:type a) :install-snapshot) := (fn [h] (a-lm (Or/inr h))))
+     (l/simp [a1 a2])]]})
 
 (l/defthm cluster-one-sender
   "One leader per term, as the network sees it: for the real raft.server,
