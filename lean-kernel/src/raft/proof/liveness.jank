@@ -183,7 +183,7 @@
 (l/defspec deliver-step
   "The crash-free Step produced by cluster-step for a delivered message."
   [[m Message] [cut :nat]] Step
-  {:kind :deliver :msg m :crash false :cut cut :command 0 :client-id 0 :request-id 0 :compact-index 0})
+  {:kind :deliver :msg m :crash false :cut cut :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0})
 
 (l/defspec action-step
   "The crash-free Step produced by cluster-step for a non-deliver action."
@@ -194,7 +194,8 @@
    :msg (core/vote-request 0 0 0 0 0 0)
    :crash false :cut (:cut a) :command (:command a)
    :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a)})
+   :compact-index (:compact-index a)
+   :peer 0})
 
 (l/defspec pure-cluster-step
   "Crash-free cluster-step without the world parameter."
@@ -915,12 +916,12 @@
     (l/have st-eq
       (= (es/handled-state (core/new-state id0 (cons id0 rest))
            {:kind :tick :msg (core/vote-request 0 0 0 0 0 0) :crash false :cut 0
-            :command 0 :client-id 0 :request-id 0 :compact-index 0})
+            :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0})
          (cand-state id0 (cons id0 rest) [id0]))
       :by [(l/simp [es/handled-state core/start-election core/become-candidate core/new-state
-                    not-maj cand-state])])
+                    core/member? not-maj cand-state])])
     (l/simp [es/handled-state cm/step-events core/start-election core/become-candidate
-             core/new-state not-maj cand-state empty-msgs c/sent-step])
+             core/new-state core/member? not-maj cand-state empty-msgs c/sent-step])
     (l/rw [sent-of-send-events])
     (l/simp [cs/vote-msgs w/model-server (remove-eq-cons-self id0 rest notin)])
     (l/have h-rv := (rv-msgs-eq id0 (cons id0 rest) rest))
@@ -1130,10 +1131,12 @@
             (l/refine [(fn [h] (x-notin (List/mem-of-mem-take h))) (ih j nd-rest)])))))]})
 
 (l/deflemma cand-gets-vr-stay
-  "When a candidate receives a fresh granted term-1 vote and still has fewer
-  than quorum votes, it adds the vote, stays candidate, and sends nothing."
+  "When a candidate receives a fresh granted term-1 vote from a peer in its
+  configuration and still has fewer than quorum votes, it adds the vote, stays
+  candidate, and sends nothing."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [p :i32] [ms [:vec Message]]
    [nd-vs (l/nodup? vs)]
+   [p-in (l/in? p (cons id0 rest))]
    [p-fresh (not (l/in? p vs))]
    [short (< (+ (l/len vs) 1) (core/quorum (cons id0 rest)))]]
   (= (pure-node-step (mk-node (cand-state id0 (cons id0 rest) vs) ms)
@@ -1141,6 +1144,8 @@
      (mk-node (cand-state id0 (cons id0 rest) (concat vs [p])) ms))
   {:proof
    [(l/rw [pure-node-step-synced])
+    (l/have p-mem (= (core/member? (cons id0 rest) p) true)
+      := (Iff/mpr (member-iff _ _) p-in))
     (l/have nd-new (l/nodup? (concat vs [p]))
       :by [(l/rw [List/nodup-append])
            (l/refine [nd-vs (by l/simp) (fn [x x-in y y-in eq] ?_)])
@@ -1159,7 +1164,7 @@
       :by [(l/unfold es/handled-state deliver-step)
            (l/simp [vr-msg core/reply-vote core/handle-vote-response core/vote-response-state
                     core/vote-response-eligible? cand-state core/become-candidate core/new-state
-                    (add-vote-new vs p p-fresh) not-maj])])
+                    p-mem (add-vote-new vs p p-fresh) not-maj])])
     (l/have ev-eq
       (= (cm/step-events (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0))
          [(persist-event id0 (cand-state id0 (cons id0 rest) (concat vs [p])))])
@@ -1171,11 +1176,13 @@
     (l/simp [persist-event c/sent-step])]})
 
 (l/deflemma cand-gets-vr-win
-  "When a candidate receives a fresh granted term-1 vote reaching quorum, it
-  becomes leader and broadcasts initial heartbeats to rest."
+  "When a candidate receives a fresh granted term-1 vote from a peer in its
+  configuration reaching quorum, it becomes leader and broadcasts initial
+  heartbeats to rest."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [p :i32] [ms [:vec Message]]
    [id0-notin (not (l/in? id0 rest))]
    [nd-vs (l/nodup? vs)]
+   [p-in (l/in? p (cons id0 rest))]
    [p-fresh (not (l/in? p vs))]
    [reaches (<= (core/quorum (cons id0 rest)) (+ (l/len vs) 1))]]
   (= (pure-node-step (mk-node (cand-state id0 (cons id0 rest) vs) ms)
@@ -1184,6 +1191,8 @@
               (concat ms (hb0-msgs id0 (cons id0 rest) (concat vs [p]) rest))))
   {:proof
    [(l/rw [pure-node-step-synced])
+    (l/have p-mem (= (core/member? (cons id0 rest) p) true)
+      := (Iff/mpr (member-iff _ _) p-in))
     (l/have nd-new (l/nodup? (concat vs [p]))
       :by [(l/rw [List/nodup-append])
            (l/refine [nd-vs (by l/simp) (fn [x x-in y y-in eq] ?_)])
@@ -1202,7 +1211,7 @@
       :by [(l/unfold es/handled-state deliver-step)
            (l/simp [vr-msg core/reply-vote core/handle-vote-response core/vote-response-state
                     core/vote-response-eligible? cand-state leader-state0 core/become-candidate
-                    core/new-state (add-vote-new vs p p-fresh) maj])])
+                    core/new-state p-mem (add-vote-new vs p p-fresh) maj])])
     (l/have ev-eq
       (= (cm/step-events (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0))
          (cons (persist-event id0 (leader-state0 id0 (cons id0 rest) (concat vs [p])))
@@ -1344,7 +1353,7 @@
                (l/refine [(fn [eq] (id0-notin (by (l/rw [(<- eq)]) (l/exact (nth-mem-i32 rest j j-lt)))))
                           (nth-not-in-take rest j nd-rest j-lt)])])
         (l/rw [(cand-gets-vr-stay id0 rest (cons id0 (List/take j rest)) (nth rest j) (rv-msgs id0 rest)
-                 nd-vs p-fresh (by (l/simp) l/omega))])
+                 nd-vs (List/mem-cons-of-mem id0 (nth-mem-i32 rest j j-lt)) p-fresh (by (l/simp) l/omega))])
         (l/rw [(take-append-nth rest j j-lt)])
         (l/simp)))]})
 
@@ -1546,7 +1555,8 @@
                  (cons id0 (List/take (- (core/quorum (cons id0 (cons p0 ps))) 2) (cons p0 ps)))
                  (nth (cons p0 ps) (- (core/quorum (cons id0 (cons p0 ps))) 2))
                  (rv-msgs id0 (cons p0 ps))
-                 id0-notin nd-vs p-fresh (by (l/simp) l/omega))])
+                 id0-notin nd-vs (List/mem-cons-of-mem id0 (nth-mem-i32 (cons p0 ps) _ m-lt))
+                 p-fresh (by (l/simp) l/omega))])
         (l/have take-eq
           (= (concat (List/take (- (core/quorum (cons id0 (cons p0 ps))) 2) (cons p0 ps))
                      [(nth (cons p0 ps) (- (core/quorum (cons id0 (cons p0 ps))) 2))])
@@ -2015,7 +2025,7 @@
    [(l/unfold leader-state1 core/append-command leader-state0 core/become-leader
               cand-state core/become-candidate core/new-state)
     (l/simp [core/last-index core/last-entry core/initial-log core/entry core/empty-peer-map
-             core/advance-commit core/advance-commit-to core/commit-candidate core/match-values
+             core/member? core/advance-commit core/advance-commit-to core/commit-candidate core/match-values
              core/count-at-least core/quorum core/commit-index-next core/entry-at
              core/apply-committed-clients core/client-entry? core/missing-entry
              assoc log1 e1-entry Int32/max-def])]})
@@ -2068,7 +2078,7 @@
            (= (:next (leader-state1 id0 (cons id0 rest) vs cmd))
               (:next (leader-state0 id0 (cons id0 rest) vs))))
       :by [(l/unfold leader-state1 core/append-command)
-           (l/simp [li0 s0-id s0-peers s0-role s0-term s0-log s0-ci
+           (l/simp [li0 s0-id s0-peers s0-role s0-term s0-log s0-ci core/member?
                     core/advance-commit core/advance-commit-to cand0 core/commit-index-next
                     log1 e1-entry Int32/max-def])])
     (l/obtain [st-id st-peers st-role st-term st-log st-ci st-m st-n] := adv-eq)
@@ -2604,6 +2614,9 @@
         (l/unfold leader-after-ars)
         (l/rw [(take-append-nth rest j j-lt) List/foldl-append])
         (l/simp :only [List/foldl])
+        (l/have pj-mem (= (core/member? (:peers (leader-after-ars id0 (cons id0 rest) vs cmd (List/take j rest)))
+                                        (nth rest j)) true)
+          :by [(l/rw [h-peers]) (l/exact (Iff/mpr (member-iff _ _) (List/mem-cons-of-mem id0 (nth-mem-i32 rest j j-lt))))])
         (l/have step-eq
           (= (core/handle-append-response
                (leader-after-ars id0 (cons id0 rest) vs cmd (List/take j rest))
@@ -2613,7 +2626,8 @@
                                 (nth rest j) 1 2)))
           :by [(l/unfold core/handle-append-response core/append-response-state ar1-msg core/reply-append
                          with-match-next)
-               (l/simp [h-term h-role])])
+               (l/simp [List/getD-eq-getElem?-getD] :at pj-mem)
+               (l/simp [h-term h-role pj-mem])])
         (l/unfold leader-after-ars :at [h-id h-peers h-role h-term h-log h-ci h-mnd h-m01 h-has h-n2 h-n1 step-eq])
         (l/rw [step-eq])
         (l/obtain [a-id a-peers a-role a-term a-log a-m a-n]
@@ -2704,16 +2718,17 @@
          (l/exact (h-n1 p in-drop-j d))]))]} )
 
 (l/deflemma handle-ar1-eq
-  "On a term-1 leader, handle-append-response of ar1-msg is advance-commit after with-match-next."
+  "On a term-1 leader with p in its peers, handle-append-response of ar1-msg is advance-commit after with-match-next."
   [[st RaftState] [p :i32] [id0 :i32]
    [h-role (= (:role st) :leader)]
-   [h-term (= (:current-term st) 1)]]
+   [h-term (= (:current-term st) 1)]
+   [h-mem (= (core/member? (:peers st) p) true)]]
   (= (core/handle-append-response st (ar1-msg p id0))
      (core/advance-commit (with-match-next st p 1 2)))
   {:proof
    [(l/unfold core/handle-append-response core/append-response-state ar1-msg core/reply-append
               with-match-next)
-    (l/simp [h-term h-role])]})
+    (l/simp [h-term h-role h-mem])]})
 
 (l/deflemma leader-after-ars-commit
   "Once the leader has processed r = quorum ids - 1 successful term-1 acks
@@ -2777,7 +2792,11 @@
            (l/rw [r-split (take-append-nth rest (- (core/quorum (cons id0 rest)) 2) j-lt) List/foldl-append])
            (l/simp :only [List/foldl])
            (l/unfold leader-after-ars :at [h-term h-role])
-           (l/exact (handle-ar1-eq _ (nth rest (- (core/quorum (cons id0 rest)) 2)) id0 h-role h-term))])
+           (l/exact (handle-ar1-eq _ (nth rest (- (core/quorum (cons id0 rest)) 2)) id0 h-role h-term
+                      (by (l/unfold leader-after-ars :at h-peers)
+                          (l/rw [h-peers])
+                          (l/exact (Iff/mpr (member-iff _ _)
+                                            (List/mem-cons-of-mem id0 (nth-mem-i32 rest _ j-lt)))))))])
     (l/have match-eq
       (= (:match (leader-after-ars id0 (cons id0 rest) vs cmd (List/take (- (core/quorum (cons id0 rest)) 1) rest)))
          (:match (with-match-next
@@ -3300,10 +3319,12 @@
                    [(l/simp [newer h])]
                    (l/by-cases rl (= (:role st) :leader))
                    [(l/by-cases tm (= (:term (ar1-msg q id0)) (:current-term st)))
-                    [(l/by-cases suc (= (:success (ar1-msg q id0)) true))
-                     [(l/simp [newer rl tm suc core/advance-commit core/advance-commit-to
-                               core/apply-committed-clients h])]
-                     [(l/simp [newer rl tm suc h])]]
+                    [(l/by-cases mem (= (core/member? (:peers st) (:from (ar1-msg q id0))) true))
+                     [(l/by-cases suc (= (:success (ar1-msg q id0)) true))
+                      [(l/simp [newer rl tm mem suc core/advance-commit core/advance-commit-to
+                                core/apply-committed-clients h])]
+                      [(l/simp [newer rl tm mem suc h])]]
+                     [(l/simp [newer rl tm mem h])]]
                     [(l/simp [newer rl tm h])]]
                    [(l/simp [newer rl h])])))))
     (l/exact (go ps _ (by (l/simp [leader-state1 core/append-command core/advance-commit core/advance-commit-to

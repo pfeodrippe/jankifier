@@ -58,12 +58,10 @@
        (l/forall [m :in ms] (backed? d (c/vote-of m)))))
 
 (l/defprop extends?
-  "A persisted state s keeps the node's id, its peers and every vote the
-  disk d backs: its term is higher, or the same with the same vote (or d
-  had none)."
+  "A persisted state s keeps the node's id and every vote the disk d backs:
+  its term is higher, or the same with the same vote (or d had none)."
   [[d RaftState] [s RaftState]]
   (and (= (:id s) (:id d))
-       (= (:peers s) (:peers d))
        (or (< (:current-term d) (:current-term s))
            (and (= (:current-term d) (:current-term s))
                 (or (= (:voted-for d) -1) (= (:voted-for s) (:voted-for d)))))))
@@ -77,13 +75,15 @@
          (not= (:candidate (c/vote-of m)) -1))))
 
 (l/defprop delivered?
-  "The step delivers a message: it is not a timer, a client submission or a
-  compaction."
+  "The step delivers a message: it is not a timer, a client submission, a
+  compaction, or a membership change."
   [[step Step]]
   (and (not= (:kind step) :tick)
        (not= (:kind step) :submit)
        (not= (:kind step) :submit-client)
-       (not= (:kind step) :compact)))
+       (not= (:kind step) :compact)
+       (not= (:kind step) :add-peer)
+       (not= (:kind step) :remove-peer)))
 
 (l/defprop wire?
   "A message one node sends another, never itself: an AppendEntries, an
@@ -567,25 +567,27 @@
 ;; ---------------------------------------------------------------------------
 
 (l/deflemma start-election-spec
-  "start-election keeps the id and the peers, votes for the node itself and
-  goes one term up."
-  [[st RaftState]]
+  "When the node belongs to its active configuration, start-election keeps the
+  id and the peers, votes for the node itself and goes one term up."
+  [[st RaftState]
+   [mem (= (core/member? (:peers st) (:id st)) true)]]
   (and (= (:id (core/start-election st)) (:id st))
        (= (:voted-for (core/start-election st)) (:id st))
        (= (:current-term (core/start-election st)) (+ (:current-term st) 1))
        (= (:peers (core/start-election st)) (:peers st)))
   {:proof
    [(l/unfold core/start-election core/become-candidate)
-    l/dsimp
-    (l/then l/split (l/simp [core/become-leader]))]})
+    (l/simp [mem])
+    (l/simp [core/become-leader])]})
 
 (l/deflemma start-election-voted-for-self
-  "After start-election the node voted for itself, in a term past 0."
-  [[st RaftState]]
+  "After start-election a member node voted for itself, in a term past 0."
+  [[st RaftState]
+   [mem (= (core/member? (:peers st) (:id st)) true)]]
   (voted-for-self? (core/start-election st))
   {:proof
    [(l/intro _)
-    (l/obtain [same-id self-vote next-term _] := (start-election-spec st))
+    (l/obtain [same-id self-vote next-term _] := (start-election-spec st mem))
     (l/rw [self-vote same-id next-term])
     (l/exact [rfl (by l/omega)])]})
 
@@ -687,9 +689,11 @@
     [(l/rename newer) (l/simp [core/step-down newer])]
     [(l/unfold core/vote-response-state)
      l/split
-     [l/dsimp
-      l/split
-      [(l/simp [become-leader-keeps])]
+     [l/split
+      [l/dsimp
+       l/split
+       [(l/simp [become-leader-keeps])]
+       [l/simp]]
       [l/simp]]
      [l/simp]]]})
 
@@ -876,10 +880,12 @@
       (l/unfold core/vote-response-eligible? :at eligible)
       (l/simp :at eligible)
       (l/have voted := (self (Or/inl (And/left eligible))))
-      l/dsimp
       l/split
-      [(l/intro _) (l/simp [core/become-leader] :using voted)]
-      [(l/intro _) (l/simp :using voted)]]
+      [l/dsimp
+       l/split
+       [(l/intro _) (l/simp [core/become-leader] :using voted)]
+       [(l/intro _) (l/simp :using voted)]]
+      [(l/exact self)]]
      [(l/exact self)]]]})
 
 (l/deflemma append-entries-voted-for-self
@@ -939,8 +945,9 @@
 
 (l/deflemma elect-ok
   "A timer tick: a leader broadcasts AppendEntries heartbeats with no state
-  change; any other node runs start-election!, persisting the new state and
-  broadcasting AppendEntries (a leader at once) or RequestVotes."
+  change; any other node in its active configuration runs start-election!,
+  persisting the new state and broadcasting AppendEntries (a leader at once)
+  or RequestVotes; a non-member does nothing."
   [[w :world] [st RaftState] [step Step]
    [elect (= (:kind step) :tick)]
    [real (not= (:id st) -1)]
@@ -952,17 +959,21 @@
     [(l/simp [c/act w/model-server server/tick-at! server/alive? w/event elect was-leader
               broadcast-append-world])
      (l/exact (sends-only-ok _ _ _ (append-sends-ok _ _ _ rfl was-leader self real)))]
-    [(l/obtain [same-id self-vote next-term same-peers] := (start-election-spec st))
-     (l/have ext (extends? st (core/start-election st)) := [same-id same-peers (Or/inl (by l/omega))])
-     (l/have real' (not= (:id (core/start-election st)) -1) :by [(l/rw [same-id]) (l/exact real)])
-     (l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
-              w/persist-model w/event elect was-leader broadcast-append-world broadcast-vote-world])
-     l/split
-     [(l/rename leader)
-      (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-      (l/exact (append-sends-ok _ _ _ (Eq/symm same-id) leader (start-election-voted-for-self st) real'))]
-     [(l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-      (l/exact (vote-sends-ok _ _ _ (Eq/symm same-id) (Eq/trans self-vote (Eq/symm same-id)) real'))]]]})
+    [(l/by-cases mem (= (core/member? (:peers st) (:id st)) true))
+     [(l/obtain [same-id self-vote next-term _] := (start-election-spec st mem))
+      (l/have ext (extends? st (core/start-election st)) := [same-id (Or/inl (by l/omega))])
+      (l/have real' (not= (:id (core/start-election st)) -1) :by [(l/rw [same-id]) (l/exact real)])
+      (l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
+               w/persist-model w/event elect was-leader mem broadcast-append-world broadcast-vote-world])
+      l/split
+      [(l/rename leader)
+       (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
+       (l/exact (append-sends-ok _ _ _ (Eq/symm same-id) leader (start-election-voted-for-self st mem) real'))]
+      [(l/apply (persist-then-sends-ok _ _ _ _ _ ext))
+       (l/exact (vote-sends-ok _ _ _ (Eq/symm same-id) (Eq/trans self-vote (Eq/symm same-id)) real'))]]
+     [(l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
+               w/persist-model w/event elect was-leader mem])
+      (l/exact [trivial rfl (by (l/simp [persists-only?]))])]]]})
 
 (l/deflemma submit-ok
   "A client command: a leader appends it, persists and broadcasts it; any
@@ -1040,6 +1051,75 @@
              not-elect not-submit not-submit-c compact])
     (l/exact (persist-then-sends-ok _ _ _ _ [] (compact-extends st (:compact-index step)) (by l/simp)))]})
 
+(l/deflemma add-peer-ok
+  "Replicated single-server add: when can-add-peer? holds, the leader appends
+  the config entry, persists and broadcasts it; otherwise it does nothing."
+  [[w :world] [st RaftState] [step Step]
+   [ap (= (:kind step) :add-peer)]
+   [real (not= (:id st) -1)]
+   [self (voted-for-self? st)]]
+  (action-ok? step st (:events (l/result w (c/act st step false)))
+              (:state (l/result w (c/act st step false))))
+  {:proof
+   [(l/have not-elect (not= (:kind step) :tick) :by [(l/rw [ap]) l/decide])
+    (l/have not-submit (not= (:kind step) :submit) :by [(l/rw [ap]) l/decide])
+    (l/have not-submit-c (not= (:kind step) :submit-client) :by [(l/rw [ap]) l/decide])
+    (l/have not-cmp (not= (:kind step) :compact) :by [(l/rw [ap]) l/decide])
+    (l/simp [c/act w/model-server server/add-peer! w/persist-model w/event
+             not-elect not-submit not-submit-c not-cmp ap broadcast-append-world])
+    (l/by-cases ok (= (core/can-add-peer? st (:peer step)) true))
+    [(l/have leader (= (:role st) :leader)
+       :by [(l/unfold core/can-add-peer? core/can-change-config? :at ok) (l/simp :at ok) (l/exact (And/left (And/left ok)))])
+     (l/have ext (extends? st (core/append-add-peer st (:peer step)))
+       :by (l/simp [extends? core/append-add-peer ok advance-commit-keeps]))
+     (l/simp [ok])
+     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
+     (l/exact (append-sends-ok _ _ _ (by (l/simp [core/append-add-peer ok advance-commit-keeps]))
+                               (by (l/simp [core/append-add-peer ok advance-commit-fields leader]))
+                               (voted-for-self-congr _ _ self
+                                                     (by (l/simp [core/append-add-peer ok advance-commit-fields]))
+                                                     (by (l/simp [core/append-add-peer ok advance-commit-keeps]))
+                                                     (by (l/simp [core/append-add-peer ok advance-commit-keeps]))
+                                                     (by (l/simp [core/append-add-peer ok advance-commit-keeps])))
+                               (by (l/simp [core/append-add-peer ok advance-commit-keeps] :using real))))]
+    [(l/simp [ok])
+     (l/exact [trivial rfl (by (l/simp [persists-only?]))])]]})
+
+(l/deflemma remove-peer-ok
+  "Replicated single-server remove: when can-remove-peer? holds, the leader
+  appends the config entry, persists and broadcasts it; otherwise it does nothing."
+  [[w :world] [st RaftState] [step Step]
+   [rp (= (:kind step) :remove-peer)]
+   [real (not= (:id st) -1)]
+   [self (voted-for-self? st)]]
+  (action-ok? step st (:events (l/result w (c/act st step false)))
+              (:state (l/result w (c/act st step false))))
+  {:proof
+   [(l/have not-elect (not= (:kind step) :tick) :by [(l/rw [rp]) l/decide])
+    (l/have not-submit (not= (:kind step) :submit) :by [(l/rw [rp]) l/decide])
+    (l/have not-submit-c (not= (:kind step) :submit-client) :by [(l/rw [rp]) l/decide])
+    (l/have not-cmp (not= (:kind step) :compact) :by [(l/rw [rp]) l/decide])
+    (l/have not-ap (not= (:kind step) :add-peer) :by [(l/rw [rp]) l/decide])
+    (l/simp [c/act w/model-server server/remove-peer! w/persist-model w/event
+             not-elect not-submit not-submit-c not-cmp not-ap rp broadcast-append-world])
+    (l/by-cases ok (= (core/can-remove-peer? st (:peer step)) true))
+    [(l/have leader (= (:role st) :leader)
+       :by [(l/unfold core/can-remove-peer? core/can-change-config? :at ok) (l/simp :at ok) (l/exact (And/left (And/left ok)))])
+     (l/have ext (extends? st (core/append-remove-peer st (:peer step)))
+       :by (l/simp [extends? core/append-remove-peer ok advance-commit-keeps]))
+     (l/simp [ok])
+     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
+     (l/exact (append-sends-ok _ _ _ (by (l/simp [core/append-remove-peer ok advance-commit-keeps]))
+                               (by (l/simp [core/append-remove-peer ok advance-commit-fields leader]))
+                               (voted-for-self-congr _ _ self
+                                                     (by (l/simp [core/append-remove-peer ok advance-commit-fields]))
+                                                     (by (l/simp [core/append-remove-peer ok advance-commit-keeps]))
+                                                     (by (l/simp [core/append-remove-peer ok advance-commit-keeps]))
+                                                     (by (l/simp [core/append-remove-peer ok advance-commit-keeps])))
+                               (by (l/simp [core/append-remove-peer ok advance-commit-keeps] :using real))))]
+    [(l/simp [ok])
+     (l/exact [trivial rfl (by (l/simp [persists-only?]))])]]})
+
 (l/deflemma request-vote-action-ok
   "A RequestVote: handle! persists the new state, then sends the reply."
   [[w :world] [st RaftState] [step Step]
@@ -1049,9 +1129,9 @@
               (:state (l/result w (c/act st step false))))
   {:proof
    [(l/have ext := (request-vote-extends st (:msg step)))
-    (l/obtain [ne ns nsc nc] := delivered)
+    (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model ne ns nsc nc rv])
+             w/reset-deadline-model ne ns nsc nc nap nrp rv])
     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
     (l/intro e e-in)
     (l/simp :at e-in)
@@ -1073,7 +1153,7 @@
     [(l/rw [(And/left ext)]) (l/simp [core/handle-request-vote core/reply-vote])]
     ;; a granted vote answers the candidate that asked
     [(l/obtain [to term candidate] := (request-vote-reply-grant st (:msg step) granted))
-     (l/exact [[ne ns nsc nc] rv to term candidate])]]})
+     (l/exact [[ne ns nsc nc nap nrp] rv to term candidate])]]})
 
 (l/deflemma vote-response-action-ok
   "A vote reply: handle! persists the new state, and a node that just won
@@ -1087,9 +1167,9 @@
               (:state (l/result w (c/act st step false))))
   {:proof
    [(l/have ext := (vote-response-extends st (:msg step)))
-    (l/obtain [ne ns nsc nc] := delivered)
+    (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model ne ns nsc nc vr broadcast-append-world])
+             w/reset-deadline-model ne ns nsc nc nap nrp vr broadcast-append-world])
     l/split
     [(l/rename leader)
      (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
@@ -1107,9 +1187,9 @@
               (:state (l/result w (c/act st step false))))
   {:proof
    [(l/have ext := (append-entries-extends st (:msg step)))
-    (l/obtain [ne ns nsc nc] := delivered)
+    (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model ne ns nsc nc ae])
+             w/reset-deadline-model ne ns nsc nc nap nrp ae])
     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
     (l/intro e e-in)
     (l/simp :at e-in)
@@ -1125,7 +1205,7 @@
                (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
                (by (l/rw [none]) l/simp)
                (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
-               (fn [_] (Or/inr [[ne ns nsc nc] to (Or/inl ae)]))
+               (fn [_] (Or/inr [[ne ns nsc nc nap nrp] to (Or/inl ae)]))
                (Or/inl none)
                (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
                (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))])]})
@@ -1142,9 +1222,9 @@
               (:state (l/result w (c/act st step false))))
   {:proof
    [(l/have ext := (append-response-extends st (:msg step)))
-    (l/obtain [ne ns nsc nc] := delivered)
+    (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model ne ns nsc nc ar])
+             w/reset-deadline-model ne ns nsc nc nap nrp ar])
     l/split
     ;; the leader backed off: it sends the follower a replication message again
     [(l/rename backed-off)
@@ -1159,7 +1239,7 @@
      (l/exact (replicate-msg-ok step _ _ (And/left backed-off)
                                 (append-response-voted-for-self st (:msg step) self)
                                 (by (l/rw [(And/left ext)]) (l/exact real))
-                                (Or/inr [[ne ns nsc nc] rfl (Or/inr (Or/inr ar))])))]
+                                (Or/inr [[ne ns nsc nc nap nrp] rfl (Or/inr (Or/inr ar))])))]
     [(l/exact (persist-then-sends-ok _ _ _ _ [] ext (by l/simp)))]]})
 
 (l/deflemma install-snapshot-action-ok
@@ -1171,9 +1251,9 @@
               (:state (l/result w (c/act st step false))))
   {:proof
    [(l/have ext := (install-snapshot-extends st (:msg step)))
-    (l/obtain [ne ns nsc nc] := delivered)
+    (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model ne ns nsc nc is-snap])
+             w/reset-deadline-model ne ns nsc nc nap nrp is-snap])
     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
     (l/intro e e-in)
     (l/simp :at e-in)
@@ -1189,7 +1269,7 @@
                (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
                (by (l/rw [none]) l/simp)
                (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
-               (fn [_] (Or/inr [[ne ns nsc nc] to (Or/inr (Or/inl is-snap))]))
+               (fn [_] (Or/inr [[ne ns nsc nc nap nrp] to (Or/inr (Or/inl is-snap))]))
                (Or/inl none)
                (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
                (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))])]})
@@ -1206,9 +1286,9 @@
   (action-ok? step st (:events (l/result w (c/act st step false)))
               (:state (l/result w (c/act st step false))))
   {:proof
-   [(l/obtain [ne ns nsc nc] := delivered)
+   [(l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-             w/reset-deadline-model ne ns nsc nc not-rv not-vr not-ae not-ar not-is])
+             w/reset-deadline-model ne ns nsc nc nap nrp not-rv not-vr not-ae not-ar not-is])
     (l/exact [trivial rfl (by (l/simp [persists-only?]))])]})
 
 (l/deflemma act-ok
@@ -1229,19 +1309,23 @@
       [(l/exact (submit-client-ok w st step submit-c real self))]
       [(l/by-cases compact (= (:kind step) :compact))
        [(l/exact (compact-ok w st step compact))]
-       ;; a delivered message, handled by its type
-       [(l/have delivered (delivered? step) := [elect submit submit-c compact])
-        (l/by-cases rv (= (:type (:msg step)) :request-vote))
-        [(l/exact (request-vote-action-ok w st step delivered rv))]
-        [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-         [(l/exact (vote-response-action-ok w st step delivered vr real self))]
-         [(l/by-cases ae (= (:type (:msg step)) :append-entries))
-          [(l/exact (append-entries-action-ok w st step delivered ae))]
-          [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-           [(l/exact (append-response-action-ok w st step delivered ar real self))]
-           [(l/by-cases is-snap (= (:type (:msg step)) :install-snapshot))
-            [(l/exact (install-snapshot-action-ok w st step delivered is-snap))]
-            [(l/exact (other-action-ok w st step delivered rv vr ae ar is-snap))]]]]]]]]]]})
+       [(l/by-cases ap (= (:kind step) :add-peer))
+        [(l/exact (add-peer-ok w st step ap real self))]
+        [(l/by-cases rp (= (:kind step) :remove-peer))
+         [(l/exact (remove-peer-ok w st step rp real self))]
+         ;; a delivered message, handled by its type
+         [(l/have delivered (delivered? step) := [elect submit submit-c compact ap rp])
+          (l/by-cases rv (= (:type (:msg step)) :request-vote))
+          [(l/exact (request-vote-action-ok w st step delivered rv))]
+          [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+           [(l/exact (vote-response-action-ok w st step delivered vr real self))]
+           [(l/by-cases ae (= (:type (:msg step)) :append-entries))
+            [(l/exact (append-entries-action-ok w st step delivered ae))]
+            [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+             [(l/exact (append-response-action-ok w st step delivered ar real self))]
+             [(l/by-cases is-snap (= (:type (:msg step)) :install-snapshot))
+              [(l/exact (install-snapshot-action-ok w st step delivered is-snap))]
+              [(l/exact (other-action-ok w st step delivered rv vr ae ar is-snap))]]]]]]]]]]]]})
 
 (l/deflemma act-voted-for-self
   "Every action of the real server keeps voted-for-self? in memory."
@@ -1254,9 +1338,13 @@
      [(l/simp [c/act w/model-server server/tick-at! server/alive? w/event elect was-leader
                broadcast-append-world])
       (l/exact self)]
-     [(l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
-               w/persist-model w/event elect was-leader broadcast-append-world broadcast-vote-world])
-      (l/exact (start-election-voted-for-self st))]]
+     [(l/by-cases mem (= (core/member? (:peers st) (:id st)) true))
+      [(l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
+                w/persist-model w/event elect was-leader mem broadcast-append-world broadcast-vote-world])
+       (l/exact (start-election-voted-for-self st mem))]
+      [(l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
+                w/persist-model w/event elect was-leader mem])
+       (l/exact self)]]]
     [(l/by-cases submit (= (:kind step) :submit))
      [(l/simp [c/act w/model-server server/submit! w/persist-model w/event elect submit
                broadcast-append-world])
@@ -1280,20 +1368,36 @@
                  elect submit submit-c compact])
         (l/obtain [id term vote role _] := (compact-keeps st (:compact-index step)))
         (l/exact (voted-for-self-congr _ _ self role vote id term))]
-       ;; a delivered message: each handler keeps it
-       [(l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
-                 w/reset-deadline-model elect submit submit-c compact broadcast-append-world])
-        (l/by-cases rv (= (:type (:msg step)) :request-vote))
-        [(l/simp [rv]) (l/exact (request-vote-voted-for-self st _ self))]
-        [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-         [(l/simp [rv vr]) (l/exact (vote-response-voted-for-self st _ self))]
-         [(l/by-cases ae (= (:type (:msg step)) :append-entries))
-          [(l/simp [rv vr ae]) (l/exact (append-entries-voted-for-self st _ self))]
-          [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-           [(l/simp [rv vr ae ar]) (l/exact (append-response-voted-for-self st _ self))]
-           [(l/by-cases is-snap (= (:type (:msg step)) :install-snapshot))
-            [(l/simp [rv vr ae ar is-snap]) (l/exact (install-snapshot-voted-for-self st _ self))]
-            [(l/simp [rv vr ae ar is-snap]) (l/exact self)]]]]]]]]]]})
+       [(l/by-cases ap (= (:kind step) :add-peer))
+        [(l/simp [c/act w/model-server server/add-peer! w/persist-model w/event
+                  elect submit submit-c compact ap broadcast-append-world])
+         (l/by-cases ok (= (core/can-add-peer? st (:peer step)) true))
+         [(l/simp [ok])
+          (l/then (l/apply (voted-for-self-congr _ _ self))
+                  (l/simp [core/append-add-peer ok advance-commit-fields advance-commit-keeps]))]
+         [(l/simp [ok]) (l/exact self)]]
+        [(l/by-cases rp (= (:kind step) :remove-peer))
+         [(l/simp [c/act w/model-server server/remove-peer! w/persist-model w/event
+                   elect submit submit-c compact ap rp broadcast-append-world])
+          (l/by-cases ok (= (core/can-remove-peer? st (:peer step)) true))
+          [(l/simp [ok])
+           (l/then (l/apply (voted-for-self-congr _ _ self))
+                   (l/simp [core/append-remove-peer ok advance-commit-fields advance-commit-keeps]))]
+          [(l/simp [ok]) (l/exact self)]]
+         ;; a delivered message: each handler keeps it
+         [(l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
+                   w/reset-deadline-model elect submit submit-c compact ap rp broadcast-append-world])
+          (l/by-cases rv (= (:type (:msg step)) :request-vote))
+          [(l/simp [rv]) (l/exact (request-vote-voted-for-self st _ self))]
+          [(l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+           [(l/simp [rv vr]) (l/exact (vote-response-voted-for-self st _ self))]
+           [(l/by-cases ae (= (:type (:msg step)) :append-entries))
+            [(l/simp [rv vr ae]) (l/exact (append-entries-voted-for-self st _ self))]
+            [(l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+             [(l/simp [rv vr ae ar]) (l/exact (append-response-voted-for-self st _ self))]
+             [(l/by-cases is-snap (= (:type (:msg step)) :install-snapshot))
+              [(l/simp [rv vr ae ar is-snap]) (l/exact (install-snapshot-voted-for-self st _ self))]
+              [(l/simp [rv vr ae ar is-snap]) (l/exact self)]]]]]]]]]]]]})
 
 ;; ---------------------------------------------------------------------------
 ;; Ok events keep the votes backed, on any prefix: a crash anywhere in an
@@ -1306,7 +1410,7 @@
   (l/implies (votes-backed? d ms) (extends? d s)
     (votes-backed? s ms))
   {:proof
-   [(l/intro [agree backed] [_ _ later])
+   [(l/intro [agree backed] [_ later])
     (l/refine [agree ?_])
     (l/intro m m-in casts)
     (l/obtain [term-le same-term real] := (backed m m-in casts))

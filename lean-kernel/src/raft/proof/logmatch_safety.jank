@@ -872,11 +872,13 @@
                             (Or/inr (by (l/simp [older c1 c2 c3 found same])))]))]]]]]]]})
 
 (l/deflemma act-log-spec
-  "The log and snapshot-index after a real handler: unchanged; compacted/trimmed
-  to indices >= new snapshot-index > old; replaced by a delivered
-  InstallSnapshot's [snapshot-entry]; merged with a delivered AppendEntries
-  after a passing prev check; or a leader's client submission."
-  [[w :world] [st RaftState] [step Step]]
+  "The log and snapshot-index after a real static handler: unchanged;
+  compacted/trimmed to indices >= new snapshot-index > old; replaced by a
+  delivered InstallSnapshot's [snapshot-entry]; merged with a delivered
+  AppendEntries after a passing prev check; or a leader's client submission."
+  [[w :world] [st RaftState] [step Step]
+   [nap (not= (:kind step) :add-peer)]
+   [nrp (not= (:kind step) :remove-peer)]]
   (or (and (= (:log (:state (l/result w (c/act st step false)))) (:log st))
            (= (:snapshot-index (:state (l/result w (c/act st step false)))) (:snapshot-index st)))
       (and (< (l/int (:snapshot-index st))
@@ -911,7 +913,7 @@
       (l/refine (Or/inl [(es/start-election-log st) ?_]))
       (l/unfold core/start-election core/become-candidate)
       l/dsimp
-      (l/then l/split (l/simp [core/become-leader]))]]
+      (l/then l/split (l/try-step l/split) (l/simp [core/become-leader]))]]
     [(l/rw [(ite-eq-right elect)])
      (l/by-cases submit (= (:kind step) :submit))
      [(l/rw [(ite-eq-left submit)])
@@ -941,8 +943,8 @@
         [(l/exact (Or/inl kept))]
         [(l/refine (Or/inr (Or/inl [(by (l/rw [snap-eq]) (l/exact gt)) (by (l/rw [snap-eq]) (l/exact filt))]))) ]]
        ;; a delivered message, handled by its type
-       [(l/rw [(ite-eq-right compact)])
-        (l/have delivered (cs/delivered? step) := [elect submit submit-c compact])
+       [(l/rw [(ite-eq-right compact) (ite-eq-right nap) (ite-eq-right nrp)])
+        (l/have delivered (cs/delivered? step) := [elect submit submit-c compact nap nrp])
         (l/by-cases rv (= (:type (:msg step)) :request-vote))
         [(l/rw [(ite-eq-left rv)])
          (l/refine (Or/inl [(es/request-vote-log st _) ?_]))
@@ -955,7 +957,7 @@
           (l/unfold core/handle-vote-response)
           l/split [(l/simp [core/step-down])]
           [(l/unfold core/vote-response-state)
-           l/split [l/dsimp (l/then l/split (l/simp [core/become-leader]))] [l/rfl]]]
+           l/split [l/split [l/dsimp (l/then l/split (l/simp [core/become-leader]))] [l/rfl]] [l/rfl]]]
          [(l/rw [(ite-eq-right vr)])
           (l/by-cases ae (= (:type (:msg step)) :append-entries))
           [(l/rw [(ite-eq-left ae)])
@@ -969,7 +971,7 @@
             (l/unfold core/handle-append-response core/append-response-state
                       core/advance-commit core/advance-commit-to)
             l/dsimp (l/then l/split (l/try-step l/split) (l/try-step l/split)
-                            (l/try-step l/split) (l/try-step l/split)
+                            (l/try-step l/split) (l/try-step l/split) (l/try-step l/split)
                             (l/simp [core/apply-committed-clients]))]
            [(l/rw [(ite-eq-right ar)])
             (l/by-cases is-snap (= (:type (:msg step)) :install-snapshot))
@@ -1030,9 +1032,12 @@
        (= (:term (nth (:log d) (- (l/len (:log d)) 1))) before)))
 
 (l/deflemma node-step-match
-  "A real node step keeps its log contiguous from its snapshot index; a link
-  of its new log is an old one, the delivered message's, or a leader's fresh one."
+  "A real static node step keeps its log contiguous from its snapshot index; a
+  link of its new log is an old one, the delivered message's, or a leader's
+  fresh one."
   [[w :world] [n Node] [step Step]
+   [nap (not= (:kind step) :add-peer)]
+   [nrp (not= (:kind step) :remove-peer)]
    [inv (cs/node-inv? n)]
    [snap (es/node-snap? (:disk n))]
    [contig (contig-from? (l/nat (l/int (:snapshot-index (:disk n)))) (:log (:disk n)))]
@@ -1060,7 +1065,7 @@
                    [delivered is-snap snap-eq replaced]
                    [delivered same-snap real same-term merged]
                    [submit leader same-snap appended]) :=
-       (act-log-spec w (:disk n) step))
+       (act-log-spec w (:disk n) step nap nrp))
      ;; unchanged
      [(l/rw [same-log same-snap]) (l/exact [contig (fn [j t before link] (Or/inl link))])]
      ;; compacted or InstallSnapshot keep-suffix: drop from old log
@@ -1202,22 +1207,24 @@
                          (and (es/submitting? (:disk x) step) (= (:role (:disk x)) :leader)
                               (fresh-link? (:disk x) step j t before)))))))))
       :by [(l/intro x x-in is-target v)
+           (l/have nap := (And/left addressed))
+           (l/have nrp := (And/left (And/right addressed)))
            (l/have delivered-run (l/implies (cs/delivered? step) (ae-frag? (:msg step)))
-             := (fn [delivered] (frags _ (And/left (addressed delivered)))))
+             := (fn [delivered] (frags _ (And/left (ss/addressed-delivered _ _ _ addressed delivered)))))
            (l/have delivered-is
              (l/implies (cs/delivered? step) (= (:type (:msg step)) :install-snapshot)
                (and (< 0 (l/int (:last-included-index (:msg step))))
                     (= (:index (:snapshot-entry (:msg step))) (:last-included-index (:msg step)))))
              := (fn [delivered is-snap]
-                  (by (l/obtain [p se _] := ((And/left snap-net) _ (And/left (addressed delivered)) is-snap))
+                  (by (l/obtain [p se _] := ((And/left snap-net) _ (And/left (ss/addressed-delivered _ _ _ addressed delivered)) is-snap))
                       (l/exact [p se]))))
            (l/obtain [now-contig now-links] :=
-             (node-step-match v x step (And/left (And/right inv x x-in)) (snaps x x-in)
+             (node-step-match v x step nap nrp (And/left (And/right inv x x-in)) (snaps x x-in)
                               (contigs x x-in) (short x x-in) delivered-run delivered-is))
            (l/refine [now-contig (fn [j t before link] ?_)])
            (l/obtain (or old [delivered sent] fresh) := (now-links j t before link))
            [(l/exact (Or/inl (Or/inl [x x-in old])))]
-           [(l/exact (Or/inl (Or/inr [_ (And/left (addressed delivered)) sent])))]
+           [(l/exact (Or/inl (Or/inr [_ (And/left (ss/addressed-delivered _ _ _ addressed delivered)) sent])))]
            [(l/exact (Or/inr fresh))]])
     ;; every link now is old, or a leader's fresh one
     (l/have new-links

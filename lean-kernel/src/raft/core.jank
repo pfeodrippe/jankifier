@@ -4,9 +4,28 @@
 (declare apply-committed-clients request-key request-seen?)
 
 (defn entry [term index command]
-  ;; Every entry carries its client fields; -1 means "not a client request".
+  ;; Every entry carries its client fields and configuration payload;
+  ;; -1 means "not a client request", and [] means "not a configuration entry".
   ;; Client ids are >= 0 (the soak test uses 0), and nothing here relies on nil.
-  {:term term :index index :command command :client-id -1 :request-id -1})
+  {:term term :index index :command command :client-id -1 :request-id -1 :config []})
+
+(defn config-entry? [e]
+  (not (empty? (:config e))))
+
+(defn config-entry [term index config]
+  (assoc (entry term index 0) :config (vec config)))
+
+(defn active-config [base log]
+  (reduce (fn [cfg e]
+            (if (config-entry? e) (:config e) cfg))
+          base
+          log))
+
+(defn latest-config-index [state]
+  (reduce (fn [idx e]
+            (if (config-entry? e) (:index e) idx))
+          0
+          (:log state)))
 
 (defn client-entry? [e]
   ;; `get` with -1 also reads entries persisted before the fields existed.
@@ -30,6 +49,7 @@
    :snapshot-term 0
    :snapshot-commands []
    :snapshot-client-results {}
+   :snapshot-config (vec peers)
    :client-results {}
    :role :follower
    :leader 0
@@ -206,6 +226,7 @@
                 commit (min (:leader-commit msg) last-new)
                 s2 (assoc s
                           :log log
+                          :peers (active-config (:snapshot-config s) log)
                           :commit-index (max (:commit-index s) commit))]
             s2))))))
 
@@ -263,13 +284,17 @@
            :next next)))
 
 (defn start-election
-  "Become a candidate for the next term. A single-node cluster elects itself
-  at once: its own vote is a majority (R6)."
+  "Become a candidate for the next term when this node is a member of its
+  active configuration. A single-node cluster elects itself at once: its own
+  vote is a majority (R6). A non-member (unconfigured joining node or removed
+  node) does not start elections."
   [state]
-  (let [s (become-candidate state)]
-    (if (majority? (:peers s) (:votes s))
-      (become-leader s)
-      s)))
+  (if (member? (:peers state) (:id state))
+    (let [s (become-candidate state)]
+      (if (majority? (:peers s) (:votes s))
+        (become-leader s)
+        s))
+    state))
 
 (defn request-key [client-id request-id]
   [client-id request-id])
@@ -340,13 +365,17 @@
   (advance-commit-to state
                      (commit-candidate (:peers state) (:match state))))
 
-;; Appending a command updates the leader's own match index and checks
-;; advance-commit so a single-node cluster (quorum = 1) commits immediately.
+;; Appending a command updates the leader's own match index (when it belongs
+;; to its active configuration) and checks advance-commit so a single-node
+;; cluster (quorum = 1) commits immediately.
 (defn append-command [state command]
   (let [i (inc (last-index (:log state)))
+        m (if (member? (:peers state) (:id state))
+            (assoc (:match state) (:id state) i)
+            (:match state))
         s (assoc state
                  :log (conj (:log state) (entry (:current-term state) i command))
-                 :match (assoc (:match state) (:id state) i))]
+                 :match m)]
     (advance-commit s)))
 
 (defn new-client-request? [state client-id request-id]
@@ -359,9 +388,12 @@
         e (assoc (entry (:current-term state) i command)
                  :client-id client-id
                  :request-id request-id)
+        m (if (member? (:peers state) (:id state))
+            (assoc (:match state) (:id state) i)
+            (:match state))
         s (assoc state
                  :log (conj (:log state) e)
-                 :match (assoc (:match state) (:id state) i))]
+                 :match m)]
     (advance-commit s)))
 
 (defn append-client-command [state client-id request-id command]
@@ -381,10 +413,12 @@
   (let [s (if (> term (:current-term state))
             (assoc state :current-term term :voted-for -1 :role :follower :leader 0)
             state)]
-    ;; Only a response from this leader's own term counts. A success from an
-    ;; older term matched an older log: counting it could commit an entry
-    ;; the follower does not hold.
-    (if (or (not= (:role s) :leader) (not= term (:current-term s)))
+    ;; Only a response from a member of the leader's active configuration in
+    ;; this leader's own term counts. A success from an older term matched an
+    ;; older log, and a removed peer is no longer part of the quorum.
+    (if (or (not= (:role s) :leader)
+            (not= term (:current-term s))
+            (not (member? (:peers s) from)))
       s
       (if success
         (advance-commit (assoc s
@@ -412,10 +446,12 @@
 
 (defn vote-response-state [state term granted from]
   (if (vote-response-eligible? state term granted)
-    (let [votes (add-vote (:votes state) from)]
-      (if (majority? (:peers state) votes)
-        (become-leader (assoc state :votes votes))
-        (assoc state :votes votes)))
+    (if (member? (:peers state) from)
+      (let [votes (add-vote (:votes state) from)]
+        (if (majority? (:peers state) votes)
+          (become-leader (assoc state :votes votes))
+          (assoc state :votes votes)))
+      state)
     state))
 
 (defn step-down
@@ -439,7 +475,8 @@
   (let [snap (:snapshot-index state)
         commit (:commit-index state)
         tail (filter (fn [e] (and (> (:index e) snap)
-                                  (<= (:index e) commit)))
+                                  (<= (:index e) commit)
+                                  (not (config-entry? e))))
                      (:log state))]
     (into (:snapshot-commands state) (map (fn [e] (:command e)) tail))))
 
@@ -468,18 +505,20 @@
                               (and (> (:index x) old-snap)
                                    (<= (:index x) index)))
                             (:log state))
-              new-cmds (map (fn [x] (:command x)) newly)
+              new-cmds (map (fn [x] (:command x))
+                            (filter (fn [x] (not (config-entry? x))) newly))
               kept (vec (filter (fn [x] (>= (:index x) index)) (:log state)))]
           (assoc state
                  :snapshot-index index
                  :snapshot-term (:term e)
                  :snapshot-commands (into (:snapshot-commands state) new-cmds)
                  :snapshot-client-results (compact-client-results (:snapshot-client-results state) newly)
+                 :snapshot-config (active-config (:snapshot-config state) newly)
                  :log kept))))))
 
 (defn install-snapshot-request
   [from to term leader-id last-included-index last-included-term
-   snapshot-entry snapshot-commands snapshot-client-results]
+   snapshot-entry snapshot-commands snapshot-client-results snapshot-config]
   {:type :install-snapshot
    :from from
    :to to
@@ -489,7 +528,8 @@
    :last-included-term last-included-term
    :snapshot-entry snapshot-entry
    :snapshot-commands snapshot-commands
-   :snapshot-client-results snapshot-client-results})
+   :snapshot-client-results snapshot-client-results
+   :snapshot-config snapshot-config})
 
 (defn merge-client-results [base incoming]
   (reduce (fn [m p] (assoc m (nth p 0) (nth p 1))) base incoming))
@@ -519,13 +559,16 @@
                 new-log (if keep-suffix
                           (vec (filter (fn [x] (>= (:index x) last-inc)) (:log s)))
                           [(:snapshot-entry msg)])
-                snap-clients (:snapshot-client-results msg)]
+                snap-clients (:snapshot-client-results msg)
+                snap-cfg (:snapshot-config msg)]
             (assoc s
                    :log new-log
+                   :peers (active-config snap-cfg new-log)
                    :snapshot-index last-inc
                    :snapshot-term last-term
                    :snapshot-commands (:snapshot-commands msg)
                    :snapshot-client-results snap-clients
+                   :snapshot-config snap-cfg
                    :client-results (merge-client-results (:client-results s) snap-clients)
                    :commit-index last-inc)))))))
 
@@ -540,6 +583,10 @@
   {:state (install-snapshot-state state msg)
    :reply (install-snapshot-reply state msg)})
 
+;; Local peer-list helpers (for unit tests / offline configuration).
+;; Live Raft clusters must use the log-replicated single-server transitions
+;; `append-add-peer` / `append-remove-peer` (wired into `raft.server/add-peer!`
+;; and `raft.server/remove-peer!`).
 (defn add-peer [state peer]
   (if (some (fn [p] (= p peer)) (:peers state))
     state
@@ -549,6 +596,76 @@
   (if (= peer (:id state))
     state
     (assoc state :peers (vec (remove (fn [p] (= p peer)) (:peers state))))))
+
+;; Raft single-server membership changes (Ongaro PhD §4.1 + 2015 erratum):
+;; A leader may append a single-server add/remove configuration entry only
+;; when every prior configuration entry in its log is already committed AND
+;; the leader has committed an entry from its own current term. The new
+;; configuration takes effect immediately upon log append, and rolls back
+;; automatically if an uncommitted configuration entry is overwritten.
+
+(defn remove-from-vec [xs x]
+  (vec (filter (fn [p] (not= p x)) xs)))
+
+(defn remove-peer-key [m peer]
+  (reduce (fn [acc p]
+            (if (= (nth p 0) peer) acc (assoc acc (nth p 0) (nth p 1))))
+          (empty-peer-map)
+          m))
+
+(defn can-change-config? [state]
+  (and (= (:role state) :leader)
+       (<= (latest-config-index state) (:commit-index state))
+       (>= (:commit-index state) 1)
+       (= (:term (entry-at (:log state) (:commit-index state)))
+          (:current-term state))))
+
+(defn can-add-peer? [state peer]
+  (and (can-change-config? state)
+       (not= peer -1)
+       (not= peer 0)
+       (not (member? (:peers state) peer))))
+
+(defn append-add-peer [state peer]
+  (if (can-add-peer? state peer)
+    (let [i (inc (last-index (:log state)))
+          new-peers (conj (:peers state) peer)
+          e (config-entry (:current-term state) i new-peers)
+          m0 (if (member? new-peers (:id state))
+               (assoc (:match state) (:id state) i)
+               (:match state))
+          m1 (assoc m0 peer 0)
+          n1 (assoc (:next state) peer 1)
+          s (assoc state
+                   :peers new-peers
+                   :log (conj (:log state) e)
+                   :match m1
+                   :next n1)]
+      (advance-commit s))
+    state))
+
+(defn can-remove-peer? [state peer]
+  (and (can-change-config? state)
+       (member? (:peers state) peer)
+       (> (count (:peers state)) 1)))
+
+(defn append-remove-peer [state peer]
+  (if (can-remove-peer? state peer)
+    (let [i (inc (last-index (:log state)))
+          new-peers (remove-from-vec (:peers state) peer)
+          e (config-entry (:current-term state) i new-peers)
+          m0 (remove-peer-key (:match state) peer)
+          m1 (if (member? new-peers (:id state))
+               (assoc m0 (:id state) i)
+               m0)
+          n1 (remove-peer-key (:next state) peer)
+          s (assoc state
+                   :peers new-peers
+                   :log (conj (:log state) e)
+                   :match m1
+                   :next n1)]
+      (advance-commit s))
+    state))
 
 (defn membership [state]
   (:peers state))
