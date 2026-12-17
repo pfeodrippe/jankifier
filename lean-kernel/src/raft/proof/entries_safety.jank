@@ -259,6 +259,15 @@
            :request-id (:request-id step))))
 (l/defschema fresh-entry [[d RaftState] [step Step]] Entry)
 
+(defn step-append-base
+  "The leader state after appending a client submission entry, before advance-commit."
+  [d step]
+  (let [i (+ (core/last-index (:log d)) 1)]
+    (assoc d
+           :log (conj (:log d) (fresh-entry d step))
+           :match (assoc (:match d) (:id d) i))))
+(l/defschema step-append-base [[d RaftState] [step Step]] RaftState)
+
 (defn step-append
   "The state after a leader appends the entry of a client submission step."
   [d step]
@@ -266,6 +275,16 @@
     (core/append-command d (:command step))
     (core/append-client-entry d (:client-id step) (:request-id step) (:command step))))
 (l/defschema step-append [[d RaftState] [step Step]] RaftState)
+
+(l/deflemma step-append-eq
+  "step-append is advance-commit applied to step-append-base."
+  [[st RaftState] [step Step]]
+  (= (step-append st step) (core/advance-commit (step-append-base st step)))
+  {:proof
+   [(l/unfold step-append step-append-base fresh-entry)
+    (l/by-cases s (= (:kind step) :submit))
+    [(l/simp [s core/append-command])]
+    [(l/simp [s core/append-client-entry])]]})
 
 (l/deflemma fresh-entry-term
   "The fresh entry has the leader's current term."
@@ -292,27 +311,22 @@
   [[st RaftState] [step Step]]
   (= (:log (step-append st step)) (conj (:log st) (fresh-entry st step)))
   {:proof
-   [(l/unfold step-append fresh-entry)
-    (l/by-cases s (= (:kind step) :submit))
-    [(l/simp [s core/append-command])]
-    [(l/simp [s core/append-client-entry])]]})
+   [(l/rw [step-append-eq advance-commit-log])
+    (l/simp [step-append-base])]})
 
 (l/deflemma step-append-fields
-  "A client submission keeps the id, role, current term, commit index and peers,
+  "A client submission keeps the id, role, current term and peers,
   and sets the leader's own match to its new last index."
   [[st RaftState] [step Step]]
   (and (= (:id (step-append st step)) (:id st))
        (= (:role (step-append st step)) (:role st))
        (= (:current-term (step-append st step)) (:current-term st))
-       (= (:commit-index (step-append st step)) (:commit-index st))
        (= (:peers (step-append st step)) (:peers st))
        (= (:match (step-append st step))
           (assoc (:match st) (:id st) (+ (core/last-index (:log st)) 1))))
   {:proof
-   [(l/unfold step-append)
-    (l/by-cases s (= (:kind step) :submit))
-    [(l/simp [s core/append-command])]
-    [(l/simp [s core/append-client-entry])]]})
+   [(l/rw [step-append-eq])
+    (l/simp [cs/advance-commit-fields cs/advance-commit-keeps cs/advance-commit-log-match step-append-base])]})
 
 ;; The state a real server's action leaves in memory: the pure handler its
 ;; I/O wraps, by action.
@@ -433,7 +447,7 @@
   [[st RaftState] [c :nat]]
   (= (:log (core/append-command st c))
      (conj (:log st) (core/entry (:current-term st) (+ (core/last-index (:log st)) 1) c)))
-  {:proof [(l/simp [core/append-command])]})
+  {:proof [(l/simp [core/append-command advance-commit-log])]})
 
 (l/deflemma append-sorted
   "Appending an entry at the next index keeps a log sorted, below the
@@ -585,7 +599,7 @@
      (l/by-cases submit (= (:kind step) :submit))
      ;; a client command appends to the log
      [(l/rw [(ite-eq-left submit) (ite-eq-left leader)] :at [same-term :goal])
-      (l/refine [(by (l/simp [core/append-command leader])) (fn [e e-in] ?_)])
+      (l/refine [(by (l/simp [core/append-command cs/advance-commit-fields leader])) (fn [e e-in] ?_)])
       (l/rw [append-command-log])
       (l/exact (List/mem-append-left _ e-in))]
       ;; a delivered message, handled by its type
@@ -594,8 +608,8 @@
        [(l/rw [(ite-eq-left submit-c)] :at [same-term :goal])
         (l/by-cases fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true))
         [(l/rw [(ite-eq-left (by (l/simp [leader fresh])))] :at [same-term :goal])
-         (l/refine [(by (l/simp [core/append-client-entry leader])) (fn [e e-in] ?_)])
-         (l/simp [core/append-client-entry])
+         (l/refine [(by (l/simp [core/append-client-entry cs/advance-commit-fields leader])) (fn [e e-in] ?_)])
+         (l/simp [core/append-client-entry advance-commit-log])
          (l/exact (Or/inl e-in))]
         [(l/rw [(ite-eq-right (by (l/simp [leader fresh])))] :at [same-term :goal])
          (l/exact [leader (fn [e e-in] e-in)])]]
@@ -1270,7 +1284,7 @@
         := (ss/node-of-id _ n _ (by (l/rw [(And/left ys-inv)]) (l/exact distinct)) n-in y-in
              (by (l/rw [n-mem-is-disk n-is-x (<- mem-is-disk) same-mem-id]))))
       (l/rw [n-is-y appended])
-      (l/obtain [_ same-role same-term _ _ _] := (step-append-fields (:disk x) step))
+      (l/obtain [_ same-role same-term _ _] := (step-append-fields (:disk x) step))
       (l/rw [fresh-entry-term same-term same-role step-append-log])
       (l/refine [(by l/omega) (fn [_] [leader (by l/simp)])])]]]})
 

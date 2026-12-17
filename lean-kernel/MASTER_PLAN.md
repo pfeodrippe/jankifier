@@ -1183,7 +1183,7 @@ design)** as a terminal status for rows that are correct to reject. Proposed tri
 | Election safety | Supported | C |
 | Log matching → Leader completeness → State-machine safety | Supported and proved for the real `raft.server` cluster (`raft-servers-log-matching`, `raft-servers-leader-completeness`, `raft-servers-state-machine-safety`); same `Inv` method, adding log invariants (Log Matching, prefix-commit, leader completeness) | after C |
 | Membership changes (joint consensus) | Implement joint consensus, then extend `Inv` to configurations | after SMS |
-| Liveness | Bounded liveness first ("with no drops and one timeout, a leader exists within N deliveries"), then fairness over scheduler oracles | D3.7 |
+| Liveness | Bounded liveness proved for all `N >= 1` over the real `raft.server` (`raft-servers-election-liveness`, `raft-servers-commit-liveness`, `raft-servers-all-commit-liveness` in `src/raft/proof/liveness.jank`); fairness over scheduler oracles remains roadmap | D3.7 |
 | Production hardening | Nightly soak of the real library and Elle checks on its histories (runtime tests of the library, not a substitute for §6.5) | ongoing |
 | Arbitrary real projects | Follows from D1 and D2 | D |
 

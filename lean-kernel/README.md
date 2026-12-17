@@ -820,7 +820,7 @@ jank proof forms above.
   (`l/reset-in`), a lemma per handler and per action of the server, and the
   node invariant kept by every step, crash or not.
 - `src/raft/proof/servers.jank` + `servers_safety.jank`, `entries_safety.jank`,
-  `logmatch_safety.jank`, `commit_safety.jank` and `client_safety.jank` (proofs in jank) — a cluster of those
+  `logmatch_safety.jank`, `commit_safety.jank`, `client_safety.jank` and `liveness.jank` (proofs in jank) — a cluster of those
   nodes. The network is every message ever sent, delivered to its addressee in
   any order, any number of times or never. Raft's Election Safety is proved for
   the real server code: for distinct, real ids and any deliveries, election
@@ -852,7 +852,15 @@ jank proof forms above.
   a `(client-id, request-id)` at two distinct indices, `raft-servers-client-dedup`)
   and client-result agreement (any two nodes' cached `:client-results` entries
   for the same `[client-id request-id]` agree on the command,
-  `raft-servers-client-results-safety`). The send-first mutant breaks the last
+  `raft-servers-client-results-safety`). In `liveness.jank`, three bounded
+  liveness theorems hold uniformly for every non-empty cluster size `N >= 1`
+  (distinct ids excluding `-1` and `0`): a crash-free schedule of at most
+  `N + 1` actions elects a leader (`raft-servers-election-liveness`), at most
+  `2N + 2` actions commits any command at index 1 on the leader
+  (`raft-servers-commit-liveness`, which caught and fixed a real 1-node bug
+  where `append-command`/`append-client-entry` never called `advance-commit`),
+  and at most `3N + 2` actions commits it on every node in the cluster
+  (`raft-servers-all-commit-liveness`). The send-first mutant breaks the last
   two safety properties and client-result agreement, and `l/search!` finds the runs.
   `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
