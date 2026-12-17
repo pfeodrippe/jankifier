@@ -7717,14 +7717,56 @@
 (defonce lemma-registry (atom {}))
 (defonce last-model (atom nil))
 (defonce named-results (atom {}))
+(defonce source-files (atom {}))
+(defonce current-check-name (atom nil))
+
+(defn tag-step-loc
+  "Attach `.jank` source location metadata to a proof step form (list or branch
+  vector) without changing its value or Lean output."
+  [v loc]
+  (if (and loc (or (seq? v) (vector? v)))
+    (with-meta v (assoc (or (meta v) {}) :jank2lean/loc loc))
+    v))
+
+(defn count-newlines [s]
+  (if (string? s)
+    (- (count s) (count (str/replace s "\n" "")))
+    0))
+
+(defn ns-fallback-file [ns-str]
+  (when (and (string? ns-str) (not (empty? ns-str)))
+    (get (deref source-files) ns-str)))
+
+(defn var-source
+  "Return `{:file :line :col}` for a qualified jank var name string, using its
+  `:jank/source` metadata and `source-files` fallback (for `reload-forms!`)."
+  [qname]
+  (when (and (string? qname) (str/includes? qname "/"))
+    (let [sym (symbol qname)
+          ns-str (namespace sym)
+          v (resolve sym)
+          src (when v (:jank/source (meta v)))
+          f (or (:file src) (ns-fallback-file ns-str))
+          st (:start src)]
+      (when (:file src)
+        (swap! source-files assoc ns-str (:file src)))
+      (when (or f (:line st))
+        (merge (when f {:file f})
+               (when (:line st) {:line (:line st)})
+               (when (:col st) {:col (:col st)}))))))
 
 (defn check-named!
   "Check a theorem or lemma map (from defthm/deflemma) as a stated theorem and
   record the result under its name."
   [t]
-  (let [r (assoc (prove-runtime! (:stmt t) (:proof t) (:ns t)) :name (:name t))]
-    (swap! named-results assoc (:name t) r)
-    r))
+  (let [prev (deref current-check-name)]
+    (reset! current-check-name (:name t))
+    (let [r (try
+              (assoc (prove-runtime! (:stmt t) (:proof t) (:ns t)) :name (:name t))
+              (finally
+                (reset! current-check-name prev)))]
+      (swap! named-results assoc (:name t) r)
+      r)))
 
 (defn named-status-table
   "One row per registered theorem/lemma: name, status (:unchecked if never
@@ -8575,6 +8617,364 @@
   "Options at the top of every block of a check."
   "set_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n")
 
+(defn collect-step-spans
+  "Error-path only: trace the generated Lean line ranges of jank proof steps in
+  `forms` starting at 1-based Lean line `start-line`. Returns `[end-line env spans]`
+  where each span is `{:start :end :depth :loc}`."
+  [forms env start-line depth]
+  (loop [fs forms
+         e env
+         cur start-line
+         spans []]
+    (if (empty? fs)
+      [cur e spans]
+      (let [f (first fs)]
+        (cond
+          (nil? f) (recur (rest fs) e cur spans)
+          (vector? f)
+            (let [loc (:jank2lean/loc (meta f))
+                  [next-line _ child-spans] (collect-step-spans f e cur (inc depth))
+                  end-line (max cur (dec next-line))
+                  spans (if loc
+                          (conj spans {:start cur :end end-line :depth depth :loc loc})
+                          spans)]
+              (recur (rest fs) e (+ end-line 1) (into spans child-spans)))
+          (and (seq? f) (= (name (first f)) "tactics"))
+            (let [[next-line e2 child-spans] (collect-step-spans (rest f) e cur depth)]
+              (recur (rest fs) e2 next-line (into spans child-spans)))
+          :else
+            (let [loc (:jank2lean/loc (meta f))
+                  [txt e2] (tactic->lean f e)
+                  end-line (+ cur (count-newlines txt))
+                  spans (if loc
+                          (conj spans {:start cur :end end-line :depth depth :loc loc})
+                          spans)
+                  opn (when (seq? f) (name (first f)))
+                  args (when (seq? f) (rest f))
+                  child-spans
+                  (cond
+                    ;; (have h T :by [steps ...]) / (obtain pat T :by [steps ...])
+                    (and (or (= opn "have2") (= opn "obtain"))
+                         (= (first (nth args 2)) :steps))
+                      (let [how (nth args 2)
+                            steps-s (steps->lean (rest how) e)
+                            steps-start (- end-line (count-newlines steps-s))]
+                        (nth (collect-step-spans (rest how) e steps-start (inc depth)) 2))
+                    ;; (have h T := (by steps ...)) / (obtain pat T := (by steps ...))
+                    (and (or (= opn "have2") (= opn "obtain"))
+                         (= (first (nth args 2)) :term)
+                         (seq? (second (nth args 2)))
+                         (= (first (second (nth args 2))) :jank2lean/by)
+                         (> end-line cur))
+                      (let [by-steps (rest (second (nth args 2)))
+                            steps-s (steps->lean by-steps e)
+                            steps-start (- end-line (count-newlines steps-s))]
+                        (nth (collect-step-spans by-steps e steps-start (inc depth)) 2))
+                    ;; (exact (by ...)) / (refine (by ...))
+                    (and (or (= opn "exact") (= opn "refine"))
+                         (seq? (first args))
+                         (= (first (first args)) :jank2lean/by)
+                         (> end-line cur))
+                      (let [by-steps (rest (first args))
+                            steps-s (steps->lean by-steps e)
+                            steps-start (- end-line (count-newlines steps-s))]
+                        (nth (collect-step-spans by-steps e steps-start (inc depth)) 2))
+                    ;; Legacy (have h T proof)
+                    (= opn "have")
+                      (let [proof (nth args 2)
+                            sub-forms (if (vector? proof) proof [proof])
+                            [proof-s _] (proof-body proof e2)
+                            steps-start (- end-line (count-newlines proof-s))]
+                        (nth (collect-step-spans sub-forms e2 steps-start (inc depth)) 2))
+                    ;; (by-cases-with h prop yes no)
+                    (= opn "by-cases-with")
+                      (let [h (first args)
+                            prop (second args)
+                            e-br (assoc e :bound (conj (:bound e) h))
+                            yes (nth args 2)
+                            no (nth args 3)
+                            [yes-s _] (proof-body yes e-br)
+                            hdr-nl (count-newlines (str "by_cases " (lean-ident (name h)) " : " (expr->lean prop e)))
+                            yes-start (+ cur hdr-nl 2)
+                            yes-forms (if (vector? yes) yes [yes])
+                            no-start (+ yes-start (count-newlines yes-s) 2)
+                            no-forms (if (vector? no) no [no])]
+                        (into (nth (collect-step-spans yes-forms e-br yes-start (inc depth)) 2)
+                              (nth (collect-step-spans no-forms e-br no-start (inc depth)) 2)))
+                    ;; (cases x (:ctor [b] step ...) ...) / (induction x ... (:ctor [b] step ...) ...)
+                    (or (= opn "cases-of") (= opn "induction-of"))
+                      (let [branches (if (= opn "cases-of") (rest args) (drop 2 args))
+                            hdr-str (if (= opn "cases-of")
+                                      (str "cases " (term->lean (first args) e) " with")
+                                      (let [gen (nth args 1)]
+                                        (str "induction " (term->lean (first args) e)
+                                             (if (seq gen)
+                                               (str " generalizing " (join-str " " (map (fn [x] (lean-ident (name x))) gen)))
+                                               "")
+                                             " with")))
+                            b-start (+ cur (count-newlines hdr-str) 1)]
+                        (loop [bs branches line b-start acc []]
+                          (if (empty? bs)
+                            acc
+                            (let [b (first bs)
+                                  binders (nth b 2)
+                                  b-steps (drop 3 b)
+                                  b-env (assoc e :bound (into (:bound e) binders))
+                                  b-str (branch->lean b e)
+                                  [_ _ b-spans] (collect-step-spans b-steps b-env (+ line 1) (inc depth))]
+                              (recur (rest bs) (+ line (count-newlines b-str) 1) (into acc b-spans))))))
+                    :else [])]
+              (recur (rest fs) e2 (+ end-line 1) (into spans child-spans))))))))
+
+(defn find-step-loc
+  "Pick the innermost `.jank` step span covering Lean line `line`."
+  [spans line]
+  (let [hits (filter (fn [sp] (and (<= (:start sp) line) (<= line (:end sp)))) spans)]
+    (when (seq hits)
+      (:loc
+        (reduce (fn [best sp]
+                  (let [w-best (- (:end best) (:start best))
+                        w-sp (- (:end sp) (:start sp))]
+                    (cond
+                      (< w-sp w-best) sp
+                      (> w-sp w-best) best
+                      (> (:depth sp) (:depth best)) sp
+                      :else best)))
+                (first hits)
+                (rest hits))))))
+
+(defn def-line-name [line]
+  (let [l (str/trim line)
+        rest-s (cond
+                 (str/starts-with? l "partial def ") (subs l 12)
+                 (str/starts-with? l "noncomputable def ") (subs l 18)
+                 (str/starts-with? l "def ") (subs l 4)
+                 :else nil)]
+    (when rest-s
+      (first (str/split rest-s #"[^A-Za-z0-9_']+")))))
+
+(defn find-def-spans
+  "Locate each translated jank `def <lean-name>` in `defs` starting at 1-based
+  Lean line `defs-start`. Returns a vector of `{:start :jank-name}`."
+  [defs defs-start lean->jank-key]
+  (let [lines (str/split defs #"\n")]
+    (loop [ls lines i 0 acc []]
+      (if (empty? ls)
+        acc
+        (let [ln (def-line-name (first ls))
+              jk (when ln (get lean->jank-key ln))]
+          (recur (rest ls)
+                 (inc i)
+                 (if jk (conj acc {:start (+ defs-start i) :jank-name jk}) acc)))))))
+
+(defn form-code-refs
+  "Qualified real-code keys from `deps-set` directly named in jank form `form`
+  (resolved in namespace `ns`)."
+  [form ns deps-set]
+  (let [seen (atom #{})
+        out (atom [])]
+    (letfn [(walk [x]
+              (cond
+                (symbol? x)
+                  (when-let [v (var-in x ns)]
+                    (let [k (var-key v)]
+                      (when (and (contains? deps-set k) (not (contains? (deref seen) k)))
+                        (swap! seen conj k)
+                        (swap! out conj k))))
+                (or (seq? x) (vector? x) (set? x)) (doseq [e x] (walk e))
+                (map? x) (doseq [[k v] x] (walk k) (walk v))))]
+      (walk form))
+    (deref out)))
+
+(defn diagnostic-refs
+  "Real-code `.jank` functions referenced by a Lean diagnostic message (first)
+  and by its enclosing lemma/theorem/spec statement (secondary), capped at 8."
+  [msg stmt-form stmt-ns deps-set lean->jank-key]
+  (let [msg-keys (reduce (fn [acc tok]
+                           (if-let [k (get lean->jank-key tok)]
+                             (if (and (contains? deps-set k) (not (some (fn [x] (= x k)) acc)))
+                               (conj acc k)
+                               acc)
+                             acc))
+                         []
+                         (str/split (str msg) #"[^A-Za-z0-9_']+"))
+        stmt-keys (if stmt-form (form-code-refs stmt-form stmt-ns deps-set) [])
+        all-keys (take 8 (reduce (fn [acc k]
+                                   (if (some (fn [x] (= x k)) acc) acc (conj acc k)))
+                                 msg-keys stmt-keys))]
+    (mapv (fn [k]
+            (let [src (var-source k)]
+              (merge {:name k}
+                     (when (:file src) {:file (:file src)})
+                     (when (:line src) {:line (:line src)}))))
+          all-keys)))
+
+(defn proof-start-line
+  "1-based Lean line of the first tactic inside a `theorem ... : stmt := by\\n...` block."
+  [text-start stmt-lean]
+  (+ text-start (count-newlines stmt-lean) 1))
+
+(defn enrich-diagnostics
+  "Error-path only: attach `.jank` source-map metadata (`:jank-file`,
+  `:jank-name`, `:jank-kind`, `:jank-line`, `:jank-col`, `:jank-step`,
+  `:jank-refs`) to every Lean diagnostic while preserving `:severity`,
+  `:message`, `:line`, `:column` unchanged."
+  [diags info]
+  (let [{:keys [block-header ssrc vsrc dsrc defs lean-context specs lemmas item-srcs
+                ns-name check-options thm proof proof-env env types deps names
+                theorem ctx search-s]} info
+        bh-lines (count-newlines block-header)
+        block-str (fn [text] (str block-header text "\nend JankModel\n"))
+        model-text (str ssrc "\n" vsrc "\n" dsrc "\n" defs "\n" lean-context)
+        b0-str (block-str model-text)
+        b0-end (count-newlines b0-str)
+        defs-start (+ 1 (count-newlines (str block-header ssrc "\n" vsrc "\n" dsrc "\n")))
+        defs-end (+ defs-start (count-newlines defs))
+        lean->jank-key (reduce (fn [m [k ln]]
+                                 (assoc m ln k (lean-name k) k (lean-qualified-name k) k))
+                               {} names)
+        deps-set (set deps)
+        def-spans (find-def-spans defs defs-start lean->jank-key)
+        ;; Build line ranges for every spec block and lemma block.
+        items (vec (concat (map (fn [sp] {:kind :spec :item sp}) specs)
+                           (map (fn [l] {:kind :lemma :item l}) lemmas)))
+        [cur-line item-blocks]
+        (loop [its items srcs item-srcs cur (+ b0-end 1) acc []]
+          (if (empty? its)
+            [cur acc]
+            (let [it (first its)
+                  src (first srcs)
+                  bs (block-str src)
+                  b-end (+ cur (count-newlines bs) -1)]
+              (recur (rest its) (rest srcs) (+ b-end 1)
+                     (conj acc {:kind (:kind it)
+                                :item (:item it)
+                                :name (:name (:item it))
+                                :start cur
+                                :end b-end
+                                :text-start (+ cur bh-lines)})))))
+        final-hdr (str "-- jank-block\nnamespace " ns-name "\nopen JankPrelude JankModel\n" check-options)
+        final-block {:kind :theorem
+                     :name (deref current-check-name)
+                     :start cur-line
+                     :end 1000000000
+                     :text-start (+ cur-line (count-newlines final-hdr))}
+        ;; Lazily cache step spans per failing block (typically only 1 block fails).
+        span-cache (atom {})
+        spans-for
+        (fn [blk]
+          (let [k [(:kind blk) (:start blk)]]
+            (if (contains? (deref span-cache) k)
+              (get (deref span-cache) k)
+              (let [res
+                    (cond
+                      (= (:kind blk) :lemma)
+                        (let [l (:item blk)
+                              lenv (assoc env :types types :ns (:ns l) :in-proof? true)
+                              l-stmt (lower-lean-names (:stmt l) (:ns l))
+                              stmt-s (expr->lean l-stmt lenv)
+                              penv (binders-env (theorem-outer-binders l-stmt) lenv)
+                              l-proof (lower-lean-names (:proof l) (:ns l))]
+                          (if (string? l-proof)
+                            []
+                            (let [p-start (proof-start-line (:text-start blk) stmt-s)
+                                  forms (if (vector? l-proof) l-proof [l-proof])]
+                              (nth (collect-step-spans forms penv p-start 0) 2))))
+                      (and (= (:kind blk) :theorem) (not search-s) (not (string? proof)))
+                        (let [p-start (proof-start-line (:text-start blk) thm)
+                              forms (if (vector? proof) proof [proof])]
+                          (nth (collect-step-spans forms proof-env p-start 0) 2))
+                      :else [])]
+                (swap! span-cache assoc k res)
+                res))))]
+    (mapv
+      (fn [d]
+        (let [line (:line d)
+              msg (:message d)]
+          (cond
+            (or (nil? line) (<= line 0)) d
+            ;; Inside Block 0 (translated real jank definitions)
+            (<= line b0-end)
+              (let [def-hit (when (and (<= defs-start line) (<= line defs-end))
+                              (last (filter (fn [sp] (<= (:start sp) line)) def-spans)))
+                    jk (:jank-name def-hit)
+                    src (when jk (var-source jk))
+                    refs (diagnostic-refs msg nil ctx deps-set lean->jank-key)]
+                (merge d
+                       {:jank-kind (if jk :fn :model)}
+                       (when jk {:jank-name jk})
+                       (when (:file src) {:jank-file (:file src)})
+                       (when (:line src) {:jank-line (:line src)})
+                       (when (:col src) {:jank-col (:col src)})
+                       (when (seq refs) {:jank-refs refs})))
+            :else
+              (let [blk (or (first (filter (fn [b] (and (<= (:start b) line) (<= line (:end b))))
+                                           item-blocks))
+                            final-block)
+                    qname (:name blk)
+                    def-src (when qname (var-source qname))
+                    step-loc (when (or (= (:kind blk) :lemma) (= (:kind blk) :theorem))
+                               (find-step-loc (spans-for blk) line))
+                    ns-str (cond
+                             (= (:kind blk) :lemma) (:ns (:item blk))
+                             (= (:kind blk) :spec) (:ns (:item blk))
+                             :else ctx)
+                    jfile (or (:file step-loc) (:file def-src) (ns-fallback-file ns-str))
+                    jline (or (:line step-loc) (:line def-src))
+                    jcol (or (:col step-loc) (:col def-src))
+                    stmt-form (cond
+                                (= (:kind blk) :lemma) (:stmt (:item blk))
+                                (= (:kind blk) :spec) (:body (:item blk))
+                                :else theorem)
+                    refs (diagnostic-refs msg stmt-form ns-str deps-set lean->jank-key)]
+                (merge d
+                       {:jank-kind (:kind blk)}
+                       (when qname {:jank-name qname})
+                       (when jfile {:jank-file jfile})
+                       (when jline {:jank-line jline})
+                       (when jcol {:jank-col jcol})
+                       (when (:step step-loc) {:jank-step (:step step-loc)})
+                       (when (seq refs) {:jank-refs refs}))))))
+      diags)))
+
+(defn format-diagnostics-of
+  "Format a proof result map's error diagnostics using `.jank` source locations,
+  jank-rendered messages, and referenced real-code locations."
+  [r stmt]
+  (let [ds (filter (fn [d] (str/includes? (str (:severity d)) "error")) (:diagnostics r))
+        names (merge (jank-name-map (or (:dependencies r) []) stmt)
+                     (into {} (map (fn [ln] [(lemma-lean-name ln) ln]) (or (:lemmas r) []))))]
+    (if (empty? ds)
+      (str "status: " (:status r) " (no errors)")
+      (str/join
+        "\n\n"
+        (map (fn [d]
+               (let [hdr (str (:severity d)
+                              (when (:jank-name d) (str " in " (:jank-name d)))
+                              (when (:jank-kind d) (str " (" (name (:jank-kind d)) ")")))
+                     loc (when (or (:jank-file d) (:jank-line d))
+                           (str "  at " (or (:jank-file d) "<repl>")
+                                (when (:jank-line d) (str ":" (:jank-line d)))
+                                (when (:jank-col d) (str ":" (:jank-col d)))))
+                     step (when (:jank-step d) (str "  step: " (:jank-step d)))
+                     lean-loc (when (and (:line d) (> (:line d) 0))
+                                (str "  lean: line " (:line d) ", col " (or (:column d) 0)))
+                     refs (when (seq (:jank-refs d))
+                            (str "  real code:\n"
+                                 (str/join "\n"
+                                           (map (fn [rf]
+                                                  (str "    " (:name rf)
+                                                       (when (:file rf) (str " (" (:file rf)
+                                                                             (when (:line rf) (str ":" (:line rf)))
+                                                                             ")"))))
+                                                (:jank-refs d)))))
+                     msg (render-jank (str (:message d)) names)
+                     indented-msg (str "  message:\n"
+                                       (str/join "\n" (map (fn [l] (str "    " l))
+                                                           (str/split msg #"\n"))))]
+                 (str/join "\n" (remove nil? [hdr loc step lean-loc refs indented-msg]))))
+             ds)))))
+
 (defn prove-with-backend
   ([imports context theorem proof ctx]
    (prove-with-backend imports context theorem proof ctx "0" #{}))
@@ -8814,9 +9214,10 @@
                   ;; and lemma, then the theorem. The host keeps the
                   ;; environment after each block, keyed by its exact text and
                   ;; what came before, so an unchanged lemma is elaborated once.
+                  block-header (str "-- jank-block\nnamespace JankModel\nopen JankPrelude\n"
+                                    check-options)
                   block (fn [text]
-                          (str "-- jank-block\nnamespace JankModel\nopen JankPrelude\n"
-                               check-options text "\nend JankModel\n"))
+                          (str block-header text "\nend JankModel\n"))
                   source (str (block (str ssrc "\n" vsrc "\n" dsrc "\n" defs "\n" lean-context))
                               (apply str (map block item-srcs))
                               "-- jank-block\nnamespace " ns-name "\nopen JankPrelude JankModel\n"
@@ -8830,12 +9231,23 @@
                   response (elab request)
                   parsed (read-string response)
                   status (keyword (:status parsed))
+                  diags (if (= status :error)
+                          (enrich-diagnostics
+                            (:diagnostics parsed)
+                            {:block-header block-header :ssrc ssrc :vsrc vsrc :dsrc dsrc
+                             :defs defs :lean-context lean-context
+                             :specs specs :lemmas lemmas :item-srcs item-srcs
+                             :ns-name ns-name :check-options check-options
+                             :thm thm :proof proof :proof-env proof-env
+                             :env env :types types :deps deps :names names
+                             :theorem theorem :ctx ctx :search-s search-s})
+                          (:diagnostics parsed))
                   r {:status status
-                     :diagnostics (:diagnostics parsed)
+                     :diagnostics diags
                      :axioms (:axioms parsed)
                      :goals (if (= status :error)
                               (filterv (fn [d] (str/includes? (:message d) "unsolved goals"))
-                                       (:diagnostics parsed))
+                                       diags)
                               [])
                      :dependencies deps
                      :lemmas (mapv :name lemmas)

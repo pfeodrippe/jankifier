@@ -152,16 +152,37 @@
 ;; the code for both.
 ;; ---------------------------------------------------------------------------
 
+(defn step-snippet [s]
+  (let [txt (pr-str s)]
+    (if (> (count txt) 96)
+      (str (subs txt 0 93) "...")
+      txt)))
+
+(defn step-loc
+  "Extract `.jank` source location metadata from a proof step form `s`."
+  [s]
+  (when-let [src (:jank/source (meta s))]
+    (let [st (:start src)]
+      (when (:line st)
+        (merge {:line (:line st)
+                :col (:col st)
+                :step (step-snippet s)}
+               (when (:file src) {:file (:file src)}))))))
+
 (defn step-code
   "A proof step as code. A nested vector is one goal's branch (its own
   steps); a bare tactic name (omega, simp) is that tactic with no arguments."
   [s]
-  (cond
-    (vector? s) (cons 'vector (map step-code s))
-    (and (symbol? s)
-         (let [v (resolve s)] (and v (:macro (meta v)))))
-      (list s)
-    :else s))
+  (let [loc (step-loc s)
+        code (cond
+               (vector? s) (cons 'vector (map step-code s))
+               (and (symbol? s)
+                    (let [v (resolve s)] (and v (:macro (meta v)))))
+                 (list s)
+               :else s)]
+    (if loc
+      (list 'jank2lean.runtime/tag-step-loc code (list 'quote loc))
+      code)))
 
 (defn proof-syntax!
   "The proof-term syntax symbol s (by, <-, ?_) must name jank2lean's var of
@@ -507,6 +528,7 @@
         ns-sym (second (read-string code))
         capture (deref runtime/capture-code-fn)
         keys (when capture (capture code "user"))]
+    (swap! runtime/source-files assoc (str ns-sym) path)
     (require ns-sym :reload)
     (when (sequential? keys) (runtime/notify-changed! keys))
     ns-sym))
@@ -528,6 +550,7 @@
         ;; record the file's definitions as they are now, as load! does, so
         ;; proofs translate the re-evaluated functions
         keys (when capture (capture code "user"))]
+    (swap! runtime/source-files assoc (str ns-sym) path)
     (when (sequential? keys) (runtime/notify-changed! keys))
     (binding [*ns* (the-ns ns-sym)]
       (let [forms (read-string (str "[" code "]"))
@@ -732,6 +755,17 @@
   (checked first if it never ran) or a result map."
   [t]
   (runtime/goals-of (result-of t) (:stmt t)))
+
+(defn format-diagnostics
+  "Format error diagnostics for a defthm/deflemma or result map with `.jank`
+  file/line/step locations, jank-rendered messages, and real-code references."
+  [t]
+  (runtime/format-diagnostics-of (result-of t) (:stmt t)))
+
+(defn explain
+  "Print `.jank` source-mapped diagnostics for a defthm/deflemma or result map."
+  [t]
+  (println (format-diagnostics t)))
 
 (defmacro model
   "The Lean model of jank function `f`: {:lean defs :structs ... :names
@@ -1009,14 +1043,14 @@
   [h prop & forms]
   (if (seq forms)
     (list 'list :by-cases (list 'quote h) (list 'quote prop)
-          (cons 'list (cons :tactics forms)))
+          (cons 'list (cons :tactics (map step-code forms))))
     (list 'list :by-cases-plain (list 'quote h) (list 'quote prop))))
 
 (defmacro by-cases-with
   "Split on `prop`, naming the hypothesis `h`, with a separate proof form for
   the true and false branches."
   [h prop yes no]
-  (list 'list :by-cases-with (list 'quote h) (list 'quote prop) yes no))
+  (list 'list :by-cases-with (list 'quote h) (list 'quote prop) (step-code yes) (step-code no)))
 
 (defmacro dsimp
   "Reduce lets and projections in the goal without rewriting; (dsimp :at h)
@@ -1067,7 +1101,7 @@
   written in (runtime/qualify-in), so a proof built by a function in one
   namespace can be checked from another."
   [& forms]
-  (list 'jank2lean.runtime/qualify-in (cons 'list (cons :tactics forms)) (str *ns*)))
+  (list 'jank2lean.runtime/qualify-in (cons 'list (cons :tactics (map step-code forms))) (str *ns*)))
 
 (defmacro set-local
   "Bind `name : type := value` in the goal, replacing occurrences of `value`."

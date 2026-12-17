@@ -1,0 +1,116 @@
+# Bugs Found by Lean Proofs
+
+Every theorem in `lean-kernel` translates the real `raft.core` / `raft.cluster` / `raft.server` code directly to Lean 4 (`jank2lean`). When a proof goal fails to close, the remaining Lean goal points at the exact branch where the implementation breaks an invariant. Below are real bugs found and fixed during proof development.
+
+## 1. Persist-after-send on vote replies (Election Safety / R1)
+- **Where:** `raft.server/handle!` (`:request-vote` branch).
+- **Bug:** The server originally sent the `RequestVoteResponse` before calling `persist!`. If it crashed between `send!` and `persist!`, restart loaded the old disk state (`:voted-for -1`) and allowed a second vote in the same term.
+- **How Lean caught it:** `raft-server-r1-vote` / `crash-vote-safety` could not close `vote-at?` on the post-send crash prefix; `l/search!` immediately produced a 3-node counterexample (`raft-servers-search-send-first`) electing two leaders in term 1.
+- **Fix:** Persist state to disk before sending any reply or broadcast across every handler in `src/raft/server.jank`.
+
+## 2. Missing follower backoff on AppendEntries rejection (Catch-up / Liveness)
+- **Where:** `raft.core/append-response-state` and `raft.server/handle!` (`:append-entries-response`).
+- **Bug:** On a rejected `AppendEntries`, `:next` for the peer stayed fixed instead of backing off, so a lagging follower behind a new leader could never catch up.
+- **How Lean caught it:** Bounded catch-up search (`src/raft/proof/catchup.jank`) and replication proofs could not advance `match-index` past the conflict point.
+- **Fix:** Back off `:next` on rejection using `(max 1 (min (dec (next-index s from)) (inc match-index)))` and re-send via `replicate-msg`.
+
+## 3. Unconditional log truncation on AppendEntries (State Machine Safety)
+- **Where:** `raft.core/append-entries-state` (`merge-log` / `merge-entry`).
+- **Bug:** The follower truncated everything past `:prev-log-index` before appending, so a stale or reordered `AppendEntries` carrying a shorter prefix erased already-replicated or committed entries.
+- **How Lean caught it:** `logmatch_safety.jank` / `commit_safety.jank` failed to preserve `kept?` and committed prefixes under reordered deliveries.
+- **Fix:** Delete existing entries only on an index/term conflict (`core/merge-entry`), per Raft §5.3.
+
+## 4. Single-node cluster could never commit (Bounded Liveness)
+- **Where:** `raft.core/append-command` and `raft.core/append-client-entry`.
+- **Bug:** Neither function updated the leader's own `:match` entry or called `advance-commit`. Multi-node clusters hid this because follower `AppendEntriesResponse` messages later called `advance-commit`; a 1-node cluster has no followers, so `:commit-index` stayed `0` forever.
+- **How Lean caught it:** While proving `cluster-commit-liveness` for all cluster sizes $N \ge 1$ (`src/raft/proof/liveness.jank`), the $N = 1$ branch reduced to `0 >= 1`.
+- **Fix:** Update the leader's own `:match` index and invoke `advance-commit` inside both `append-command` and `append-client-entry`.
+
+## 5. Repeated compaction dropped snapshot commands and client dedup state (Snapshot & Client Safety)
+- **Where:** `raft.core/compact!` and `raft.core/install-snapshot-state`.
+- **Bug:**
+  1. `compact!` rebuilt `:snapshot-commands` from only the currently retained `:log`, so a second compaction dropped all commands compacted during the first compaction.
+  2. Compacted entries were discarded without preserving their `(client-id, request-id) -> command` results in the snapshot, allowing a retried client request to re-execute after compaction or `InstallSnapshot`.
+- **How Lean caught it:** `mv-snaps` in `src/raft/proof/commit_safety.jank` failed to match `:snapshot-commands` against the uncompacted ghost log `L` on a second compaction, and `new-request-not-in-full` in `src/raft/proof/client_safety.jank` failed completeness for compacted entries.
+- **Fix:** Append only newly compacted commands (`old-snap < index <= new-snap`) onto `:snapshot-commands`, record `:snapshot-client-results` during compaction, and transmit + merge them in `InstallSnapshot` (`raft.core` / `raft.cluster`).
+
+## 6. Non-member server broadcasting RequestVotes without voting (Crash Safety)
+- **Where:** `raft.server/start-election!`.
+- **Bug:** After guarding `core/start-election` so a removed or unconfigured joining node (`id ∉ peers`) stays a follower without voting, `server/start-election!` still fell through to `broadcast-vote!` whenever `role != :leader`, sending `RequestVote` messages while `:voted-for` remained `-1`.
+- **Fix:** Gate `server/start-election!` on `(core/member? (:peers s) (:id s))` before mutating, persisting, or broadcasting.
+
+### Walkthrough from the nREPL (Bug #6)
+1. **Change the real code** (`src/raft/core.jank`): guard `core/start-election` so non-members do not start elections:
+   ```clojure
+   (defn start-election [state]
+     (if (member? (:peers state) (:id state))
+       (let [s (become-candidate state)]
+         (if (majority? (:peers s) (:votes s)) (become-leader s) s))
+       state))
+   ```
+2. **Re-check the theorem live in the nREPL** (`clj-nrepl-eval -p 7888`):
+   ```clojure
+   (jank2lean/load! "src/raft/proof/crash_safety.jank")
+   (jank2lean/explain (jank2lean/check! raft.proof.crash-safety/crash-vote-safety))
+   ```
+   Output (`jank2lean` maps Lean error lines back to the failing `.jank` lemma, exact tactic step line/col, and referenced real-code `.jank` functions):
+   ```text
+   [check-time] JankCheck5 raft.proof.crash-safety 1467 error 143697
+   error in raft.proof.crash-safety/start-election-spec (lemma)
+     at .../src/raft/proof/crash_safety.jank:582:6
+     step: l/rfl
+     lean: line 939, col 4
+     real code:
+       raft.core/member? (.../src/raft/core.jank:82)
+       raft.core/start-election (.../src/raft/core.jank:286)
+     message:
+       unsolved goals
+       case isFalse
+       st : RaftState
+       h : ¬member? st.peers st.id = true
+       ⊢ False
+   ```
+   (Each entry in `(:diagnostics r)` also carries `:jank-file`, `:jank-name`, `:jank-kind`, `:jank-line`, `:jank-col`, `:jank-step`, and `:jank-refs` alongside the raw Lean `:line`/`:column`/`:message`.)
+3. **Trace the stuck goal to the code:**
+   `start-election-spec` (`src/raft/proof/crash_safety.jank`) is used by `elect-ok` to prove `server/start-election!` only broadcasts `RequestVote` after voting for itself. With `¬member? st.peers st.id = true`, `core/start-election` (`src/raft/core.jank:286`) returns `st` unchanged (`:role :follower`, `:voted-for -1`), yet `server/start-election!` in `src/raft/server.jank` still executed:
+   ```clojure
+   (if (= (:role (deref (:state server))) :leader)
+     (broadcast-append! server)
+     (broadcast-vote! server))
+   ```
+   So a removed or joining follower with `:voted-for -1` would broadcast `RequestVote` messages on every timeout.
+4. **Fix the real server** (`src/raft/server.jank`) and update `elect-ok` to handle the no-op branch:
+   ```clojure
+   (defn start-election! [server now]
+     (let [s (deref (:state server))]
+       (when (core/member? (:peers s) (:id s))
+         (swap! (:state server) core/start-election)
+         ...)))
+   ```
+5. **Reload only the changed forms and re-check in the nREPL:**
+   ```clojure
+   (jank2lean/load! "src/raft/server.jank")
+   (jank2lean/reload-forms! "src/raft/proof/crash_safety.jank" '[start-election-spec add-peer-ok remove-peer-ok])
+   (let [r (jank2lean/check! raft.proof.crash-safety/crash-vote-safety)]
+     (println "status:" (:status r) "axioms:" (:axioms r)))
+   ```
+   Output:
+   ```text
+   [check-time] JankCheck9 raft.proof.crash-safety 2948 ok 152393
+   status: :ok axioms: [propext Classical.choice Quot.sound]
+   ```
+
+## 7. Non-member votes/acks and unguarded single-server membership changes (Dynamic Membership)
+- **Where:** `raft.core/vote-response-state`, `raft.core/append-response-state`, `raft.server/add-peer!`, `raft.server/remove-peer!`.
+- **Bug:**
+  1. `server/add-peer!` and `server/remove-peer!` mutated `:peers` locally without log replication, allowing disjoint quorums and split-brain.
+  2. `vote-response-state` and `append-response-state` accepted votes and `match-index` updates from peers outside `(:peers state)`, letting removed servers contribute to a new configuration's quorum.
+  3. Even with log-replicated one-at-a-time membership changes (Ongaro PhD §4.1), omitting the 2015 current-term-commit requirement lets a 4-node cluster split into disjoint quorums (`{1, 2}` and `{3, 4}`) and elect two leaders in term 3.
+- **How Lean caught it:** Constructing the dynamic quorum intersection invariant requires filtering votes/matches to active `:peers` and requiring a committed entry in the leader's current term before appending any config change (`can-change-config?`); both split-brain failure modes are also witnessed directly via Lean-side `l/search!`.
+- **Fix:** Filter votes and append responses to active `:peers`, replicate single-server config entries through the log with rollback on conflict (`active-config`) and snapshot config propagation (`:snapshot-config`), and enforce `can-change-config?` in `raft.core` / `raft.server`.
+
+## Typical Workflow
+1. Write or edit the real Raft code in `src/raft/*.jank`.
+2. Run a targeted Lean-side `l/search!` against the broken variant to verify the failure mode produces a concrete counterexample, and `:none-found` on the fix.
+3. Prove the invariant in `src/raft/proof/*.jank` interactively via the nREPL (`jank2lean/reload-forms!` + `jank2lean/check!`). Any uncloseable goal identifies either a missing invariant clause or a bug in the real code.
+4. Confirm zero `sorry`, only Lean's standard three axioms (`propext`, `Classical.choice`, `Quot.sound`), and a clean `./tools/prove-all.sh` run.
