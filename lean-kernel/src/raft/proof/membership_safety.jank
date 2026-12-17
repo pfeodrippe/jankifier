@@ -1,0 +1,1175 @@
+(ns raft.proof.membership-safety
+  "Raft's dynamic membership safety (Ongaro PhD §4.1 single-server changes +
+  2015 current-term-commit fix), proved over the real raft.server code (the
+  dynamic cluster of raft.proof.membership): in a cluster starting from any
+  valid universe and non-empty initial configuration, through any deliveries,
+  election timeouts, client commands, log compaction, InstallSnapshot, single-
+  server add-peer / remove-peer changes, and crashes after any prefix of a
+  handler's I/O (runs shorter than i32max actions):
+    - Election Safety (dyn-election-safety): at most one leader per term;
+    - One Sender per Term (dyn-one-sender): at most one AppendEntries sender per term;
+    - Log Matching (dyn-log-matching): same index & term implies identical prefix;
+    - Leader Completeness (dyn-leader-completeness): every leader holds every
+      entry committed in its term or any earlier term;
+    - State Machine Safety (dyn-state-machine-safety): any two nodes agree on
+      all entries up to the smaller of their commit indices;
+    - Committed Commands Safety (dyn-commands-safety): any two nodes' committed
+      command histories agree up to the shorter length.
+
+  Unlike static Raft, Election Safety and Leader Completeness are proved
+  mutually over a single ghost invariant (dyn-inv?): every single-server config
+  change satisfies one-diff? with the prior config, has every earlier config
+  entry committed, and has a committed entry of its own current term before it.
+  Consequently, any two winning candidates or any winning candidate and any
+  committed entry either intersect directly via one-diff? quorums or are
+  ordered by a committed current-term entry."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.cluster :as cluster]
+            [raft.server :as server]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.world :as w :refer [Server WorldEvent]]
+            [raft.proof.crash :as c :refer [Node Step]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.servers :as s]
+            [raft.proof.servers-safety :as ss]
+            [raft.proof.entries-safety :as es]
+            [raft.proof.logmatch-safety :as lm]
+            [raft.proof.commit-safety :as cm]
+            [raft.proof.membership :as m :refer [DynAction]]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.core :refer [Bool Int Int32 absurd ite-eq-right ite-eq-left ite-false ite-true rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Configurations, one-diff?, blocking sets & quorum intersection.
+;; ---------------------------------------------------------------------------
+
+(l/defprop valid-cfg?
+  "A configuration is non-empty, has distinct server ids, and contains neither
+  -1 (no vote) nor 0 (no leader)."
+  [[cfg [:vec :i32]]]
+  (and (l/nodup? cfg)
+       (<= 1 (l/len cfg))
+       (not (l/in? -1 cfg))
+       (not (l/in? 0 cfg))))
+
+(l/defprop one-diff?
+  "Two configurations differ by at most one server: one is a subset of the
+  other with at most one extra member."
+  [[c1 [:vec :i32]] [c2 [:vec :i32]]]
+  (or (and (l/forall [x :in c1] (l/in? x c2)) (<= (l/len c2) (+ (l/len c1) 1)))
+      (and (l/forall [x :in c2] (l/in? x c1)) (<= (l/len c1) (+ (l/len c2) 1)))))
+
+(l/deflemma one-diff-refl
+  "Every configuration is one-diff? with itself."
+  [[c [:vec :i32]]]
+  (one-diff? c c)
+  {:proof
+   [(l/exact (Or/inl [(fn [x h] h) (by l/omega)]))]})
+
+(l/deflemma one-diff-symm
+  "one-diff? is symmetric."
+  [[c1 [:vec :i32]] [c2 [:vec :i32]] [h (one-diff? c1 c2)]]
+  (one-diff? c2 c1)
+  {:proof
+   [(l/obtain (or a b) := h)
+    [(l/exact (Or/inr a))]
+    [(l/exact (Or/inl b))]]})
+
+(l/defspec block-size
+  "Minimum size of a blocking set (co-quorum) in a configuration of length n:
+  n - n/2 = n + 1 - quorum(n), so any quorum and any blocking set intersect."
+  [[cfg [:vec :i32]]] :nat
+  (- (l/len cfg) (quot (l/len cfg) 2)))
+
+(l/defprop majority-of?
+  "Q is a distinct subset of cfg of at least quorum(cfg) members."
+  [[cfg [:vec :i32]] [Q [:vec :i32]]]
+  (and (l/nodup? Q)
+       (l/forall [x :in Q] (l/in? x cfg))
+       (<= (core/quorum cfg) (l/len Q))))
+
+(l/defprop blocking-of?
+  "B is a distinct subset of cfg of at least block-size(cfg) members."
+  [[cfg [:vec :i32]] [B [:vec :i32]]]
+  (and (l/nodup? B)
+       (l/forall [x :in B] (l/in? x cfg))
+       (<= (block-size cfg) (l/len B))))
+
+(l/deflemma nodup-disjoint-sum-le
+  "Two disjoint Nodup subsets of a list U have combined length at most len U."
+  [[U [:vec :i32]] [A [:vec :i32]] [B [:vec :i32]]
+   [ndA (l/nodup? A)] [ndB (l/nodup? B)]
+   [subA (l/forall [x :in A] (l/in? x U))]
+   [subB (l/forall [x :in B] (l/in? x U))]
+   [disj (l/forall [x :in A] (not (l/in? x B)))]]
+  (<= (+ (l/len A) (l/len B)) (l/len U))
+  {:proof
+   [(l/have ndAB (l/nodup? (concat A B))
+      := (by (l/rw [List/nodup-append])
+             (l/exact [ndA ndB (fn [a a-in b b-in eq] (by (l/subst eq) (l/exact (disj a a-in b-in))))])))
+    (l/have subAB (l/forall [x :in (concat A B)] (l/in? x U))
+      := (fn [x x-in]
+           (by (l/obtain (or inA inB) := (Iff/mp List/mem-append x-in))
+               [(l/exact (subA x inA))]
+               [(l/exact (subB x inB))])))
+    (l/have le := (List/nodup-length-le-of-subset ndAB subAB))
+    (l/rw [List/length-append] :at le)
+    (l/exact le)]})
+
+(l/deflemma quorums-meet-one-diff
+  "Any majority of c1 and any majority of c2 share a member when one-diff? c1 c2."
+  [[c1 [:vec :i32]] [c2 [:vec :i32]] [Q1 [:vec :i32]] [Q2 [:vec :i32]]
+   [od (one-diff? c1 c2)]
+   [m1 (majority-of? c1 Q1)]
+   [m2 (majority-of? c2 Q2)]]
+  (l/exists [v :i32] (and (l/in? v Q1) (l/in? v Q2)))
+  {:proof
+   [(l/by-cases meet (l/exists [v :i32] (and (l/in? v Q1) (l/in? v Q2))))
+    [(l/exact meet)]
+    [(l/obtain [nd1 sub1 len1] := m1)
+     (l/obtain [nd2 sub2 len2] := m2)
+     (l/unfold core/quorum :at [len1 len2])
+     (l/have disj (l/forall [x :in Q1] (not (l/in? x Q2)))
+       := (fn [x in1 in2] (meet [x [in1 in2]])))
+     (l/obtain (or [sub12 sz] [sub21 sz]) := od)
+     [(l/have sum-le := (nodup-disjoint-sum-le c2 Q1 Q2 nd1 nd2
+                          (fn [x hx] (sub12 x (sub1 x hx))) sub2 disj))
+      l/omega]
+     [(l/have sum-le := (nodup-disjoint-sum-le c1 Q1 Q2 nd1 nd2
+                          sub1 (fn [x hx] (sub21 x (sub2 x hx))) disj))
+      l/omega]]]})
+
+(l/deflemma majority-not-blocking
+  "A majority and a blocking set of the same configuration share a member."
+  [[cfg [:vec :i32]] [Q [:vec :i32]] [B [:vec :i32]]
+   [mQ (majority-of? cfg Q)]
+   [bB (blocking-of? cfg B)]]
+  (l/exists [v :i32] (and (l/in? v Q) (l/in? v B)))
+  {:proof
+   [(l/by-cases meet (l/exists [v :i32] (and (l/in? v Q) (l/in? v B))))
+    [(l/exact meet)]
+    [(l/obtain [ndQ subQ lenQ] := mQ)
+     (l/obtain [ndB subB lenB] := bB)
+     (l/unfold core/quorum :at lenQ)
+     (l/unfold block-size :at lenB)
+     (l/have disj (l/forall [x :in Q] (not (l/in? x B)))
+       := (fn [x inQ inB] (meet [x [inQ inB]])))
+     (l/have sum-le := (nodup-disjoint-sum-le cfg Q B ndQ ndB subQ subB disj))
+     l/omega]]})
+
+(defn filter-in [c2 xs]
+  (filter (fn [x] (core/member? c2 x)) xs))
+(l/defschema filter-in [[c2 [:vec :i32]] [xs [:vec :i32]]] [:vec :i32])
+
+(defn filter-not-in [c2 xs]
+  (filter (fn [x] (not (core/member? c2 x))) xs))
+(l/defschema filter-not-in [[c2 [:vec :i32]] [xs [:vec :i32]]] [:vec :i32])
+
+(l/deflemma filter-member-partition-len
+  "Filtering xs by (member? c2) and its negation partitions its length."
+  (l/forall [c2 [:vec :i32] xs [:vec :i32]]
+    (= (+ (l/len (filter-in c2 xs))
+          (l/len (filter-not-in c2 xs)))
+       (l/len xs)))
+  {:proof
+   [(l/intro c2 xs)
+    (l/unfold filter-in filter-not-in)
+    (l/induction xs
+      (:nil l/simp)
+      (:cons [a as ih]
+        (l/simp :only [List/filter-cons List/length-cons])
+        (l/by-cases pa (= (core/member? c2 a) true))
+        [(l/simp [pa] :at [ih :goal]) l/omega]
+        [(l/simp [pa] :at [ih :goal]) l/omega]))]})
+
+(l/deflemma majority-to-blocking-one-diff
+  "Any majority Q of c1 contains a blocking set B of c2 when one-diff? c1 c2
+  and c2 is Nodup."
+  [[c1 [:vec :i32]] [c2 [:vec :i32]] [Q [:vec :i32]]
+   [nd2 (l/nodup? c2)]
+   [od (one-diff? c1 c2)]
+   [mQ (majority-of? c1 Q)]]
+  (l/exists [B [:vec :i32]]
+    (and (blocking-of? c2 B)
+         (l/forall [x :in B] (l/in? x Q))))
+  {:proof
+   [(l/obtain [ndQ subQ lenQ] := mQ)
+    (l/unfold core/quorum :at lenQ)
+    (l/obtain (or [sub12 sz] [sub21 sz]) := od)
+    ;; c1 ⊆ c2, len c2 <= len c1 + 1: Q itself is already a blocking set of c2
+    [(l/refine [Q [ndQ (fn [x hx] (sub12 x (subQ x hx))) ?_] (fn [x hx] hx)])
+     (l/unfold block-size)
+     l/omega]
+    ;; c2 ⊆ c1, len c1 <= len c2 + 1: take Q ∩ c2
+    [(l/have part := (filter-member-partition-len c2 Q))
+     (l/have ndB (l/nodup? (filter-in c2 Q))
+       := (by (l/unfold filter-in) (l/exact (List/pairwise-sublist List/filter-sublist ndQ))))
+     (l/have ndD (l/nodup? (filter-not-in c2 Q))
+       := (by (l/unfold filter-not-in) (l/exact (List/pairwise-sublist List/filter-sublist ndQ))))
+     (l/have subD (l/forall [x :in (filter-not-in c2 Q)] (l/in? x c1))
+       := (fn [x hx] (by (l/unfold filter-not-in :at hx)
+                         (l/exact (subQ x (And/left (Iff/mp List/mem-filter hx)))))))
+     (l/have disjDc2 (l/forall [x :in (filter-not-in c2 Q)] (not (l/in? x c2)))
+       := (fn [x hx inc2]
+            (by (l/unfold filter-not-in :at hx)
+                (l/have hmem := (Iff/mpr (ss/member-iff c2 x) inc2))
+                (l/have hnot := (And/right (Iff/mp List/mem-filter hx)))
+                (l/simp [hmem] :at hnot))))
+     (l/have sumDc2 := (nodup-disjoint-sum-le c1 (filter-not-in c2 Q)
+                         c2 ndD nd2 subD sub21 disjDc2))
+     (l/refine [(filter-in c2 Q) [ndB ?_ ?_] ?_])
+     [(l/intro x hx)
+      (l/unfold filter-in :at hx)
+      (l/have hm := (And/right (Iff/mp List/mem-filter hx)))
+      (l/exact (Iff/mp (ss/member-iff c2 x) hm))]
+     [(l/unfold block-size) l/omega]
+     [(l/intro x hx)
+      (l/unfold filter-in :at hx)
+      (l/exact (And/left (Iff/mp List/mem-filter hx)))]]]})
+
+;; ---------------------------------------------------------------------------
+;; Configuration helpers: active-config, latest-config-index, remove-from-vec,
+;; add-peer / remove-peer one-diff? and valid-cfg?.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma remove-from-vec-mem
+  "x is in (remove-from-vec xs p) iff x is in xs and x != p."
+  [[xs [:vec :i32]] [p :i32] [x :i32]]
+  (l/iff (l/in? x (core/remove-from-vec xs p))
+         (and (l/in? x xs) (not= x p)))
+  {:proof
+   [(l/unfold core/remove-from-vec)
+    (l/simp [List/mem-filter])]})
+
+(l/deflemma remove-from-vec-nodup
+  "remove-from-vec preserves Nodup."
+  [[xs [:vec :i32]] [p :i32] [nd (l/nodup? xs)]]
+  (l/nodup? (core/remove-from-vec xs p))
+  {:proof
+   [(l/unfold core/remove-from-vec)
+    (l/exact (List/pairwise-sublist List/filter-sublist nd))]})
+
+(l/deflemma remove-from-vec-len
+  "Removing one member from a Nodup list reduces its length by 1."
+  (l/forall [xs [:vec :i32] p :i32]
+    (l/implies (l/nodup? xs)
+      (l/implies (l/in? p xs)
+        (= (+ (l/len (core/remove-from-vec xs p)) 1) (l/len xs)))))
+  {:proof
+   [(l/intro xs)
+    (l/induction xs
+      (:nil (l/intro p _ hp) (l/simp :at hp))
+      (:cons [a as ih]
+        (l/intro p nd hp)
+        (l/obtain [a-not nd-as] := (Iff/mp List/nodup-cons nd))
+        (l/unfold core/remove-from-vec)
+        (l/simp :only [List/filter-cons List/length-cons])
+        (l/by-cases eq (= a p))
+        [(l/subst eq)
+         (l/simp)
+         (l/intro x hx hxa)
+         (l/subst hxa)
+         (l/exact (a-not hx))]
+        [(l/have p-in (l/in? p as)
+           := (by (l/obtain (or h1 h2) := (Iff/mp List/mem-cons hp))
+                  [(l/exact (absurd (Eq/symm h1) eq))]
+                  [(l/exact h2)]))
+         (l/simp [eq])
+         (l/have ihp := (ih p nd-as p-in))
+         (l/unfold core/remove-from-vec :at ihp)
+         l/omega]))]})
+
+(l/deflemma add-peer-valid
+  "Appending a fresh real id to a valid configuration yields a valid one-diff?
+  configuration."
+  [[cfg [:vec :i32]] [p :i32]
+   [vc (valid-cfg? cfg)]
+   [not-m1 (not= p -1)]
+   [not-0 (not= p 0)]
+   [fresh (not (l/in? p cfg))]]
+  (and (valid-cfg? (concat cfg [p]))
+       (one-diff? cfg (concat cfg [p])))
+  {:proof
+   [(l/obtain [nd pos nm1 n0] := vc)
+    (l/refine [[?_ ?_ ?_ ?_] (Or/inl [(fn [x hx] (List/mem-append-left (cons p []) hx)) (by (l/simp))])])
+    [(l/rw [List/nodup-append])
+     (l/refine [nd (by l/simp) ?_])
+     (l/intro a ha b hb eq)
+     (l/simp :at hb)
+     (l/subst hb)
+     (l/subst eq)
+     (l/exact (fresh ha))]
+    [(l/simp)]
+    [(l/intro h)
+     (l/obtain (or h1 h2) := (Iff/mp List/mem-append h))
+     [(l/exact (nm1 h1))]
+     [(l/simp :at h2) (l/exact (not-m1 (Eq/symm h2)))]]
+    [(l/intro h)
+     (l/obtain (or h1 h2) := (Iff/mp List/mem-append h))
+     [(l/exact (n0 h1))]
+     [(l/simp :at h2) (l/exact (not-0 (Eq/symm h2)))]]]})
+
+(l/deflemma remove-peer-valid
+  "Removing a member from a valid configuration of size >= 2 yields a valid
+  one-diff? configuration."
+  [[cfg [:vec :i32]] [p :i32]
+   [vc (valid-cfg? cfg)]
+   [p-in (l/in? p cfg)]
+   [big (< 1 (l/len cfg))]]
+  (and (valid-cfg? (core/remove-from-vec cfg p))
+       (one-diff? cfg (core/remove-from-vec cfg p)))
+  {:proof
+   [(l/obtain [nd pos nm1 n0] := vc)
+    (l/have rlen := (remove-from-vec-len cfg p nd p-in))
+    (l/refine [[(remove-from-vec-nodup cfg p nd) (by l/omega) ?_ ?_]
+               (Or/inr [(fn [x hx] (And/left (Iff/mp (remove-from-vec-mem cfg p x) hx)))
+                        (by l/omega)])])
+    [(l/intro h) (l/exact (nm1 (And/left (Iff/mp (remove-from-vec-mem cfg p -1) h))))]
+    [(l/intro h) (l/exact (n0 (And/left (Iff/mp (remove-from-vec-mem cfg p 0) h))))]]})
+
+(l/deflemma active-config-append
+  "active-config over xs ++ ys folds xs then ys."
+  [[base [:vec :i32]] [xs [:vec Entry]] [ys [:vec Entry]]]
+  (= (core/active-config base (concat xs ys))
+     (core/active-config (core/active-config base xs) ys))
+  {:proof
+   [(l/unfold core/active-config)
+    (l/rw [List/foldl-append])]})
+
+(l/deflemma active-config-snoc
+  "active-config after appending one entry e."
+  [[base [:vec :i32]] [xs [:vec Entry]] [e Entry]]
+  (= (core/active-config base (concat xs [e]))
+     (if (= (core/config-entry? e) true) (:config e) (core/active-config base xs)))
+  {:proof
+   [(l/rw [active-config-append])
+    (l/unfold core/active-config)
+    (l/simp :only [List/foldl])]})
+
+(l/deflemma active-config-no-cfg
+  "If no entry in xs is a config entry, active-config returns base unchanged."
+  (l/forall [xs [:vec Entry] base [:vec :i32]]
+    (l/implies (l/forall [e :in xs] (not (= (core/config-entry? e) true)))
+      (= (core/active-config base xs) base)))
+  {:proof
+   [(l/intro xs)
+    (l/induction xs
+      (:nil (l/intro base _) (l/unfold core/active-config) l/simp)
+      (:cons [e es ih]
+        (l/intro base none)
+        (l/unfold core/active-config)
+        (l/simp :only [List/foldl])
+        (l/have ne := (none e List/mem-cons-self))
+        (l/simp [ne])
+        (l/exact (ih base (fn [x hx] (none x (List/mem-cons-of-mem _ hx)))))))]})
+
+(l/deflemma active-config-any-base
+  "Once a list contains a config entry, active-config ignores its initial base."
+  (l/forall [xs [:vec Entry] b1 [:vec :i32] b2 [:vec :i32]]
+    (l/implies (l/exists [e :in xs] (= (core/config-entry? e) true))
+      (= (core/active-config b1 xs) (core/active-config b2 xs))))
+  {:proof
+   [(l/intro xs)
+    (l/induction xs
+      (:nil (l/intro b1 b2 [e [he _]]) (l/simp :at he))
+      (:cons [a as ih]
+        (l/intro b1 b2 [e [he ce]])
+        (l/unfold core/active-config)
+        (l/simp :only [List/foldl])
+        (l/by-cases ca (= (core/config-entry? a) true))
+        [(l/simp [ca])]
+        [(l/simp [ca])
+         (l/obtain (or is-a in-as) := (Iff/mp List/mem-cons he))
+         [(l/subst is-a) (l/exact (absurd ce ca))]
+         [(l/exact (ih b1 b2 [e [in-as ce]]))]]))]})
+
+(l/deflemma active-config-take-drop
+  "Splitting a log at k gives the same active-config."
+  [[base [:vec :i32]] [xs [:vec Entry]] [k :nat]]
+  (= (core/active-config (core/active-config base (List/take k xs)) (List/drop k xs))
+     (core/active-config base xs))
+  {:proof
+   [(l/rw [(<- active-config-append) List/take-append-drop])]})
+
+(l/defspec cfg-at
+  "The active configuration of full log xs after entry at index k (prefix 0..k)."
+  [[init [:vec :i32]] [xs [:vec Entry]] [k :nat]] [:vec :i32]
+  (core/active-config init (List/take (+ k 1) xs)))
+
+(l/defspec base-cfg
+  "The election configuration of term t's ghost log xs: the active config of
+  its prefix of entries strictly older than term t."
+  [[init [:vec :i32]] [xs [:vec Entry]] [t :nat]] [:vec :i32]
+  (core/active-config init (filter (fn [e] (< (:term e) t)) xs)))
+
+(l/deflemma cfg-at-zero
+  "At index 0, when xs[0] is not a config entry, cfg-at is init."
+  [[init [:vec :i32]] [xs [:vec Entry]]
+   [pos (< 0 (l/len xs))]
+   [not-cfg (not (= (core/config-entry? (nth xs 0)) true))]]
+  (= (cfg-at init xs 0) init)
+  {:proof
+   [(l/unfold cfg-at)
+    (l/cases xs)
+    [(l/simp :at pos)]
+    [(l/rename a as)
+     (l/simp :at not-cfg)
+     (l/unfold core/active-config)
+     (l/simp [not-cfg])]]})
+
+(l/deflemma cfg-at-end
+  "At the last position of a non-empty log, cfg-at equals active-config."
+  [[init [:vec :i32]] [xs [:vec Entry]] [pos (< 0 (l/len xs))]]
+  (= (cfg-at init xs (- (l/len xs) 1)) (core/active-config init xs))
+  {:proof
+   [(l/unfold cfg-at)
+    (l/have eq (= (+ (- (l/len xs) 1) 1) (l/len xs)) := (by l/omega))
+    (l/rw [eq List/take-length])]})
+
+(l/deflemma cfg-at-of-agree
+  "Two logs that agree up to k have the same cfg-at at k."
+  [[init [:vec :i32]] [xs [:vec Entry]] [ys [:vec Entry]] [k :nat]
+   [ag (cm/agree-to? xs ys k)]]
+  (= (cfg-at init xs k) (cfg-at init ys k))
+  {:proof
+   [(l/unfold cfg-at)
+    (l/obtain [kx ky same] := ag)
+    (l/have tk (= (List/take (+ k 1) xs) (List/take (+ k 1) ys))
+      := (by (l/apply List/ext-getElem?)
+             (l/intro i)
+             (l/by-cases lt (< i (+ k 1)))
+             [(l/rw [(List/getElem?-take-of-lt lt) (List/getElem?-take-of-lt lt)])
+              (l/have hs := (same i (by l/omega)))
+              (l/rw [List/getD-eq-getElem?-getD List/getD-eq-getElem?-getD
+                     (List/getElem?-eq-getElem (by l/omega))
+                     (List/getElem?-eq-getElem (by l/omega))] :at hs)
+              (l/simp :at hs)
+              (l/rw [(List/getElem?-eq-getElem (by l/omega))
+                     (List/getElem?-eq-getElem (by l/omega))
+                     hs])]
+             [(l/rw [(List/getElem?-eq-none (by (l/rw [List/length-take]) l/omega))
+                     (List/getElem?-eq-none (by (l/rw [List/length-take]) l/omega))])]))
+    (l/rw [tk])]})
+
+(l/deflemma cfg-at-succ
+  "Extending cfg-at by one position updates the config iff the new entry is a
+  config entry."
+  [[init [:vec :i32]] [xs [:vec Entry]] [k :nat]
+   [lt (< (+ k 1) (l/len xs))]]
+  (= (cfg-at init xs (+ k 1))
+     (if (= (core/config-entry? (nth xs (+ k 1))) true)
+       (:config (nth xs (+ k 1)))
+       (cfg-at init xs k)))
+  {:proof
+   [(l/unfold cfg-at)
+    (l/have tk (= (List/take (+ (+ k 1) 1) xs)
+                  (concat (List/take (+ k 1) xs) [(nth xs (+ k 1))]))
+      := (by (l/apply List/ext-getElem?)
+             (l/intro i)
+             (l/by-cases i-lt (< i (+ k 1)))
+             [(l/rw [(List/getElem?-take-of-lt (by l/omega))
+                     (List/getElem?-append-left (by (l/rw [List/length-take]) l/omega))
+                     (List/getElem?-take-of-lt i-lt)])]
+             (l/by-cases i-eq (= i (+ k 1)))
+             [(l/subst i-eq)
+              (l/rw [(List/getElem?-take-of-lt (by l/omega))
+                     (List/getElem?-append-right (by (l/rw [List/length-take]) l/omega))
+                     (List/getElem?-eq-getElem lt)])
+              (l/have sub0 (= (- (+ k 1) (l/len (List/take (+ k 1) xs))) 0)
+                := (by (l/rw [List/length-take]) l/omega))
+              (l/rw [sub0])
+              (l/simp)
+              (l/rw [(List/getElem?-eq-getElem lt)])
+              l/simp]
+             [(l/rw [(List/getElem?-eq-none (by (l/rw [List/length-take]) l/omega))
+                     (List/getElem?-eq-none (by (l/rw [List/length-append List/length-take]) l/simp l/omega))])]))
+    (l/rw [tk active-config-snoc])]})
+
+(l/deflemma latest-config-index-contig-fold
+  "Over a contiguous log starting at start >= acc >= 0, the latest-config-index
+  fold is at least acc and at least every config entry's index."
+  (l/forall [xs [:vec Entry] start :nat acc :i32]
+    (l/implies (lm/contig-from? start xs)
+      (l/implies (<= 0 (l/int acc))
+        (l/implies (<= (l/nat (l/int acc)) start)
+          (l/implies (<= (+ start (l/len xs)) 2147483647)
+            (and (<= (l/int acc)
+                     (l/int (reduce (fn [idx e] (if (core/config-entry? e) (:index e) idx)) acc xs)))
+                 (l/forall [e :in xs]
+                   (l/implies (= (core/config-entry? e) true)
+                     (<= (l/int (:index e))
+                         (l/int (reduce (fn [idx e] (if (core/config-entry? e) (:index e) idx)) acc xs)))))))))))
+  {:proof
+   [(l/intro xs)
+    (l/induction xs
+      (:nil (l/intro start acc _ _ _ _) (l/refine [(by (l/simp)) (fn [e he] (by (l/simp :at he)))]))
+      (:cons [a as ih]
+        (l/intro start acc contig acc0 hacc fits)
+        (l/simp :only [List/foldl])
+        (l/have ha-idx (= (l/int (:index a)) (+ start 0))
+          := (by (l/have h0 := (contig 0 (by (l/simp))))
+                 (l/simp :at h0)
+                 l/omega))
+        (l/have contig-as (lm/contig-from? (+ start 1) as)
+          := (fn [i hi]
+               (by (l/have h := (contig (+ i 1) (by (l/simp) l/omega)))
+                   (l/simp :at h)
+                   (l/rw [List/getD-eq-getElem?-getD])
+                   l/omega)))
+        (l/have fits-as (<= (+ (+ start 1) (l/len as)) 2147483647) := (by (l/simp :at fits) l/omega))
+        (l/by-cases ca (= (core/config-entry? a) true))
+        [(l/simp [ca])
+         (l/obtain [ih-acc ih-mem] := (ih (+ start 1) (:index a) contig-as (by l/omega) (by l/omega) fits-as))
+         (l/exact [(by l/omega) ih-acc ih-mem])]
+        [(l/simp [ca])
+         (l/obtain [ih-acc ih-mem] := (ih (+ start 1) acc contig-as acc0 (by l/omega) fits-as))
+         (l/exact [ih-acc ih-mem])]))]})
+
+(l/deflemma latest-config-index-spec
+  "On a contiguous log starting at start >= 0 fitting in i32, every config
+  entry in the log has index <= latest-config-index."
+  [[st RaftState] [start :nat]
+   [contig (lm/contig-from? start (:log st))]
+   [fits (<= (+ start (l/len (:log st))) 2147483647)]
+   [e Entry] [e-in (l/in? e (:log st))] [ce (= (core/config-entry? e) true)]]
+  (<= (l/int (:index e)) (l/int (core/latest-config-index st)))
+  {:proof
+   [(l/unfold core/latest-config-index)
+    (l/obtain [_ mem] := (latest-config-index-contig-fold (:log st) start 0 contig (by l/simp) (by l/simp) fits))
+    (l/exact (mem e e-in ce))]})
+
+(l/deflemma remove-peer-key-fold
+  "remove-peer-key keeps every key != peer with its value (when keys are distinct)
+  and drops peer."
+  (l/forall [m [:map :i32 :i32] acc [:map :i32 :i32] peer :i32]
+    (l/implies (l/nodup? (map (fn [p] (nth p 0)) acc))
+      (l/implies (l/forall [p :in acc] (not= (nth p 0) peer))
+        (and (l/nodup? (map (fn [p] (nth p 0))
+                            (reduce (fn [a q] (if (= (nth q 0) peer) a (assoc a (nth q 0) (nth q 1)))) acc m)))
+             (l/forall [p :in (reduce (fn [a q] (if (= (nth q 0) peer) a (assoc a (nth q 0) (nth q 1)))) acc m)]
+               (and (not= (nth p 0) peer)
+                    (or (l/in? p acc) (l/in? p m))))))))
+  {:proof
+   [(l/intro m)
+    (l/induction m
+      (:nil (l/intro acc peer nd no-p)
+        (l/exact [nd (fn [p hp] [(no-p p hp) (Or/inl hp)])]))
+      (:cons [q qs ih]
+        (l/intro acc peer nd no-p)
+        (l/obtain [qk qv] := q)
+        (l/simp :only [List/foldl])
+        (l/by-cases is-p (= qk peer))
+        [(l/rw [(ite-eq-left is-p)])
+         (l/obtain [nd2 mem2] := (ih acc peer nd no-p))
+         (l/refine [nd2 (fn [p hp] ?_)])
+         (l/obtain [np (or in-acc in-qs)] := (mem2 p hp))
+         [(l/exact [np (Or/inl in-acc)])]
+         [(l/exact [np (Or/inr (List/mem-cons-of-mem _ in-qs))])]]
+        [(l/rw [(ite-eq-right is-p)])
+         (l/have nd1 := (cm/assoc-keys acc qk qv nd))
+         (l/have no-p1 (l/forall [p :in (assoc acc qk qv)] (not= (nth p 0) peer))
+           := (fn [p hp]
+                (by (l/obtain (or [pk _] in-acc) := (cm/assoc-pairs acc qk qv p hp))
+                    [(l/rw [pk]) (l/exact is-p)]
+                    [(l/exact (no-p p in-acc))])))
+         (l/obtain [nd2 mem2] := (ih (assoc acc qk qv) peer nd1 no-p1))
+         (l/refine [nd2 (fn [p hp] ?_)])
+         (l/obtain [np (or in-acc1 in-qs)] := (mem2 p hp))
+         [(l/obtain (or [pk pv] in-acc) := (cm/assoc-pairs acc qk qv p in-acc1))
+          [(l/refine [np (Or/inr ?_)])
+           (l/obtain [p1 p2] := p)
+           (l/simp :at [pk pv])
+           (l/rw [pk pv])
+           (l/exact List/mem-cons-self)]
+          [(l/exact [np (Or/inl in-acc)])]]
+         [(l/exact [np (Or/inr (List/mem-cons-of-mem _ in-qs))])]]))]})
+
+(l/deflemma remove-peer-key-spec
+  "remove-peer-key keeps distinct keys, drops peer, and keeps only pairs from m."
+  [[m [:map :i32 :i32]] [peer :i32]]
+  (and (l/nodup? (map (fn [p] (nth p 0)) (core/remove-peer-key m peer)))
+       (l/forall [p :in (core/remove-peer-key m peer)]
+         (and (not= (nth p 0) peer) (l/in? p m))))
+  {:proof
+   [(l/unfold core/remove-peer-key core/empty-peer-map)
+    (l/obtain [nd mem] := (remove-peer-key-fold m [] peer (by l/simp) (fn [p hp] (by (l/simp :at hp)))))
+    (l/refine [nd (fn [p hp] ?_)])
+    (l/obtain [np (or in-nil in-m)] := (mem p hp))
+    [(l/simp :at in-nil)]
+    [(l/exact [np in-m])]]})
+
+
+;; ---------------------------------------------------------------------------
+;; Section 2: Dynamic cluster base invariant, dyn-cluster-step-cases, and
+;; dyn-step-nodes-view.
+;; ---------------------------------------------------------------------------
+
+(l/defprop dyn-good?
+  "Dynamic node-level vote hygiene: a candidate or leader voted for itself and
+  only counts its own vote or a granted vote on the network; a candidate only
+  counts votes from its active :peers."
+  [[net [:vec Message]] [s RaftState]]
+  (and (l/implies (cs/campaigning? s) (= (:voted-for s) (:id s)))
+       (l/implies (cs/campaigning? s)
+         (l/forall [v :in (:votes s)]
+           (or (= v (:id s))
+               (l/exists [m :in net] (ss/granted? m (:current-term s) (:id s) v)))))
+       (l/implies (= (:role s) :candidate)
+         (l/forall [v :in (:votes s)] (l/in? v (:peers s))))))
+
+(l/deflemma dyn-good-mono
+  "dyn-good? holds against any larger network."
+  [[net [:vec Message]] [net2 [:vec Message]] [s RaftState]
+   [g (dyn-good? net s)]
+   [grows (l/forall [m :in net] (l/in? m net2))]]
+  (dyn-good? net2 s)
+  {:proof
+   [(l/obtain [self counted in-p] := g)
+    (l/refine [self ?_ in-p])
+    (l/intro camp v v-in)
+    (l/obtain (or own [m m-in gr]) := (counted camp v v-in))
+    [(l/exact (Or/inl own))]
+    [(l/exact (Or/inr [m (grows m m-in) gr]))]]})
+
+(l/deflemma dyn-good-follower
+  "A follower is dyn-good?."
+  [[net [:vec Message]] [s RaftState]
+   [follower (= (:role s) :follower)]]
+  (dyn-good? net s)
+  {:proof
+   [(l/have quiet (not (cs/campaigning? s)) :by [(l/unfold cs/campaigning?) (l/rw [follower]) l/decide])
+    (l/have not-cand (not= (:role s) :candidate) :by [(l/rw [follower]) l/decide])
+    (l/exact [(fn [c] (absurd c quiet)) (fn [c] (absurd c quiet)) (fn [c] (absurd c not-cand))])]})
+
+(l/deflemma dyn-good-congr
+  "dyn-good? depends only on role, voted-for, id, peers, votes, current-term."
+  [[net [:vec Message]] [s RaftState] [s2 RaftState]
+   [g (dyn-good? net s)]
+   [sr (= (:role s2) (:role s))]
+   [sv (= (:voted-for s2) (:voted-for s))]
+   [si (= (:id s2) (:id s))]
+   [sp (= (:peers s2) (:peers s))]
+   [svs (= (:votes s2) (:votes s))]
+   [st (= (:current-term s2) (:current-term s))]]
+  (dyn-good? net s2)
+  {:proof
+   [(l/obtain [self counted in-p] := g)
+    (l/have c-iff (l/implies (cs/campaigning? s2) (cs/campaigning? s))
+      := (fn [c] (by (l/unfold cs/campaigning? :at [c :goal]) (l/rw [(<- sr)]) (l/exact c))))
+    (l/refine [(fn [c] (by (l/rw [sv si]) (l/exact (self (c-iff c)))))
+               (fn [c v hv] (by (l/rw [svs] :at hv) (l/rw [si st]) (l/exact (counted (c-iff c) v hv))))
+               (fn [c v hv] (by (l/rw [sr] :at c) (l/rw [svs] :at hv) (l/rw [sp]) (l/exact (in-p c v hv))))])]})
+
+(l/deflemma dyn-good-advance-commit
+  "advance-commit preserves dyn-good?."
+  [[net [:vec Message]] [s RaftState] [g (dyn-good? net s)]]
+  (dyn-good? net (core/advance-commit s))
+  {:proof
+   [(l/apply (dyn-good-congr net s _ g))
+    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
+    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
+    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
+    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
+    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
+    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]]})
+
+(l/deflemma dyn-good-start-election
+  "start-election preserves dyn-good?."
+  [[net [:vec Message]] [s RaftState] [g (dyn-good? net s)]]
+  (dyn-good? net (core/start-election s))
+  {:proof
+   [(l/unfold core/start-election)
+    (l/by-cases mem (= (core/member? (:peers s) (:id s)) true))
+    [(l/simp [mem core/become-candidate])
+     (l/have id-in := (Iff/mp (ss/member-iff (:peers s) (:id s)) mem))
+     (l/by-cases won (= (core/majority? (:peers s) [(:id s)]) true))
+     [(l/simp [won core/become-leader])
+      (l/refine [(fn [_] rfl) (fn [_ v hv] (by (l/simp :at hv) (l/exact (Or/inl hv))))
+                 (fn [hc] (by (l/simp :at hc)))])]
+     [(l/simp [won])
+      (l/refine [(fn [_] rfl)
+                 (fn [_ v hv] (by (l/simp :at hv) (l/exact (Or/inl hv))))
+                 (fn [_ v hv] (by (l/simp :at hv) (l/rw [hv]) (l/exact id-in)))])]]
+    [(l/simp [mem]) (l/exact g)]]})
+
+(l/deflemma dyn-good-vote-response
+  "handle-vote-response preserves dyn-good? when msg is a vote response on the
+  network addressed to s."
+  [[net [:vec Message]] [s RaftState] [msg Message]
+   [g (dyn-good? net s)]
+   [m-in (l/in? msg net)]
+   [m-type (= (:type msg) :request-vote-response)]
+   [to-s (= (:to msg) (:id s))]]
+  (dyn-good? net (core/handle-vote-response s msg))
+  {:proof
+   [(l/unfold core/handle-vote-response)
+    (l/by-cases newer (< (:current-term s) (:term msg)))
+    [(l/simp [newer])
+     (l/exact (dyn-good-follower net _ (by (l/simp [core/step-down]))))]
+    [(l/simp [newer])
+     (l/unfold core/vote-response-state)
+     (l/by-cases elig (= (core/vote-response-eligible? s (:term msg) (:granted msg)) true))
+     [(l/simp [elig])
+      (l/unfold core/vote-response-eligible? :at elig)
+      (l/by-cases is-cand (= (:role s) :candidate))
+      [(l/simp [is-cand] :at elig)
+       (l/by-cases gr (= (:granted msg) true))
+       [(l/simp [gr] :at elig)
+        (l/by-cases is-mem (= (core/member? (:peers s) (:from msg)) true))
+        [(l/simp [is-mem])
+         (l/have from-in := (Iff/mp (ss/member-iff (:peers s) (:from msg)) is-mem))
+         (l/obtain [self counted in-p] := g)
+         (l/have camp (cs/campaigning? s) := (Or/inl is-cand))
+         (l/have add-ok (l/forall [v :in (core/add-vote (:votes s) (:from msg))]
+                          (and (or (= v (:id s)) (l/exists [m :in net] (ss/granted? m (:current-term s) (:id s) v)))
+                               (l/in? v (:peers s))))
+           := (fn [v hv]
+                (by (l/unfold core/add-vote :at hv)
+                    (l/by-cases already (= (core/member? (:votes s) (:from msg)) true))
+                    [(l/simp [already] :at hv)
+                     (l/exact [(counted camp v hv) (in-p is-cand v hv)])]
+                    [(l/simp [already] :at hv)
+                     (l/obtain (or old is-from) := hv)
+                     [(l/exact [(counted camp v old) (in-p is-cand v old)])]
+                     [(l/subst is-from)
+                      (l/refine [(Or/inr [msg m-in ?_]) from-in])
+                      (l/unfold ss/granted?)
+                      (l/exact [m-type gr elig to-s rfl])]])))
+         (l/by-cases won (= (core/majority? (:peers s) (core/add-vote (:votes s) (:from msg))) true))
+         [(l/simp [won core/become-leader])
+          (l/refine [(fn [_] (self camp))
+                     (fn [_ v hv] (And/left (add-ok v hv)))
+                     (fn [hc] (by (l/simp :at hc)))])]
+         [(l/simp [won])
+          (l/refine [(fn [_] (self camp))
+                     (fn [_ v hv] (And/left (add-ok v hv)))
+                     (fn [_ v hv] (And/right (add-ok v hv)))])]]
+        [(l/simp [is-mem]) (l/exact g)]]
+       [(l/simp [gr] :at elig)]]
+      [(l/simp [is-cand] :at elig)]]
+     [(l/simp [elig]) (l/exact g)]]]})
+
+(l/defprop dyn-addressed?
+  "A dynamic step is addressed to id: either a delivery of a message on the
+  network to id, or a local action (:tick, :submit, :submit-client, :compact,
+  :add-peer, :remove-peer)."
+  [[net [:vec Message]] [id :i32] [step Step]]
+  (or (and (= (:kind step) :deliver) (l/in? (:msg step) net) (= (:to (:msg step)) id))
+      (= (:kind step) :tick)
+      (= (:kind step) :submit)
+      (= (:kind step) :submit-client)
+      (= (:kind step) :compact)
+      (= (:kind step) :add-peer)
+      (= (:kind step) :remove-peer)))
+
+(l/deflemma dyn-good-handled
+  "handled-state preserves dyn-good? for every dynamic addressed step."
+  [[net [:vec Message]] [s RaftState] [step Step]
+   [g (dyn-good? net s)]
+   [addr (dyn-addressed? net (:id s) step)]]
+  (dyn-good? net (es/handled-state s step))
+  {:proof
+   [(l/unfold es/handled-state)
+    (l/by-cases tk (= (:kind step) :tick))
+    [(l/simp [tk])
+     (l/by-cases ld (= (:role s) :leader))
+     [(l/simp [ld]) (l/exact g)]
+     [(l/simp [ld]) (l/exact (dyn-good-start-election net s g))]]
+    (l/simp [tk])
+    (l/by-cases sub (= (:kind step) :submit))
+    [(l/simp [sub])
+     (l/by-cases ld (= (:role s) :leader))
+     [(l/simp [ld])
+      (l/unfold core/append-command)
+      (l/apply (dyn-good-advance-commit net _))
+      (l/exact (dyn-good-congr net s _ g rfl rfl rfl rfl rfl rfl))]
+     [(l/simp [ld]) (l/exact g)]]
+    (l/simp [sub])
+    (l/by-cases subc (= (:kind step) :submit-client))
+    [(l/simp [subc])
+     (l/by-cases ld (= (:role s) :leader))
+     [(l/simp [ld])
+      (l/by-cases nr (= (core/new-client-request? s (:client-id step) (:request-id step)) true))
+      [(l/simp [nr])
+       (l/unfold core/append-client-entry)
+       (l/apply (dyn-good-advance-commit net _))
+       (l/exact (dyn-good-congr net s _ g rfl rfl rfl rfl rfl rfl))]
+      [(l/simp [nr]) (l/exact g)]]
+     [(l/simp [ld]) (l/exact g)]]
+    (l/simp [subc])
+    (l/by-cases cmp (= (:kind step) :compact))
+    [(l/simp [cmp])
+     (l/unfold core/compact!)
+     l/split
+     [(l/exact g)]
+     [(l/by-cases miss (= (:index (core/entry-at (:log s) (:compact-index step))) -1))
+      [(l/simp [miss]) (l/exact g)]
+      [(l/simp [miss]) (l/exact (dyn-good-congr net s _ g rfl rfl rfl rfl rfl rfl))]]]
+    (l/simp [cmp])
+    (l/by-cases ap (= (:kind step) :add-peer))
+    [(l/simp [ap])
+     (l/unfold core/append-add-peer)
+     (l/by-cases ca (= (core/can-add-peer? s (:peer step)) true))
+     [(l/simp [ca])
+      (l/have ld (= (:role s) :leader) := (And/left (cm/can-add-peer-leader s (:peer step) ca)))
+      (l/apply (dyn-good-advance-commit net _))
+      (l/obtain [self counted _] := g)
+      (l/refine [(fn [_] (self (Or/inr ld)))
+                 (fn [_ v hv] (counted (Or/inr ld) v hv))
+                 (fn [hc] (by (l/simp [ld] :at hc)))])]
+     [(l/simp [ca]) (l/exact g)]]
+    (l/simp [ap])
+    (l/by-cases rp (= (:kind step) :remove-peer))
+    [(l/simp [rp])
+     (l/unfold core/append-remove-peer)
+     (l/by-cases cr (= (core/can-remove-peer? s (:peer step)) true))
+     [(l/simp [cr])
+      (l/have ld (= (:role s) :leader) := (And/left (cm/can-remove-peer-leader s (:peer step) cr)))
+      (l/apply (dyn-good-advance-commit net _))
+      (l/obtain [self counted _] := g)
+      (l/refine [(fn [_] (self (Or/inr ld)))
+                 (fn [_ v hv] (counted (Or/inr ld) v hv))
+                 (fn [hc] (by (l/simp [ld] :at hc)))])]
+     [(l/simp [cr]) (l/exact g)]]
+    (l/simp [rp])
+    ;; must be :deliver
+    (l/have del (and (= (:kind step) :deliver) (l/in? (:msg step) net) (= (:to (:msg step)) (:id s)))
+      := (by (l/obtain (or d t su sc co a r) := addr)
+             [(l/exact d)]
+             [(l/exact (absurd t tk))]
+             [(l/exact (absurd su sub))]
+             [(l/exact (absurd sc subc))]
+             [(l/exact (absurd co cmp))]
+             [(l/exact (absurd a ap))]
+             [(l/exact (absurd r rp))]))
+    (l/obtain [_ m-in m-to] := del)
+    (l/by-cases rv (= (:type (:msg step)) :request-vote))
+    [(l/simp [rv core/handle-request-vote core/request-vote-state])
+     (l/by-cases gr (= (core/vote-grant-condition? s (:msg step)) true))
+     [(l/simp [gr]) (l/exact (dyn-good-follower net _ rfl))]
+     [(l/simp [gr core/vote-advance-state core/vote-next-term])
+      (l/by-cases adv (< (:current-term s) (:term (:msg step))))
+      [(l/simp [adv]) (l/exact (dyn-good-follower net _ rfl))]
+      [(l/simp [adv]) (l/exact (dyn-good-congr net s _ g rfl rfl rfl rfl rfl rfl))]]]
+    (l/simp [rv])
+    (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+    [(l/simp [vr]) (l/exact (dyn-good-vote-response net s (:msg step) g m-in vr m-to))]
+    (l/simp [vr])
+    (l/by-cases ae (= (:type (:msg step)) :append-entries))
+    [(l/simp [ae core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])
+     l/split
+     [(l/exact (dyn-good-congr net s _ g rfl rfl rfl rfl rfl rfl))]
+     [l/split
+      [(l/exact (dyn-good-follower net _ rfl))]
+      [(l/exact (dyn-good-follower net _ rfl))]]]
+    (l/simp [ae])
+    (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+    [(l/simp [ar core/handle-append-response core/append-response-state])
+     l/split
+     [l/split
+      [(l/exact (dyn-good-follower net _ rfl))]
+      [l/split
+       [(l/apply (dyn-good-advance-commit net _))
+        (l/exact (dyn-good-follower net _ rfl))]
+       [(l/exact (dyn-good-follower net _ rfl))]]]
+     [l/split
+      [(l/exact g)]
+      [l/split
+       [(l/apply (dyn-good-advance-commit net _))
+        (l/exact (dyn-good-congr net s _ g rfl rfl rfl rfl rfl rfl))]
+       [(l/exact (dyn-good-congr net s _ g rfl rfl rfl rfl rfl rfl))]]]]
+    (l/simp [ar])
+    (l/by-cases is (= (:type (:msg step)) :install-snapshot))
+    [(l/simp [is core/handle-install-snapshot core/install-snapshot-state])
+     l/split
+     [(l/exact g)]
+     [l/split
+      [(l/exact (dyn-good-follower net _ rfl))]
+      [(l/exact (dyn-good-follower net _ rfl))]]]
+    (l/simp [is])
+    (l/exact g)]})
+
+(l/defprop dyn-node-ok?
+  "Per-node base invariant in a dynamic cluster: crash-safe, every sent message
+  is tagged with this node's id, and dyn-good? against the cluster network."
+  [[net [:vec Message]] [n Node]]
+  (and (cs/node-inv? n)
+       (l/forall [m :in (:sent n)] (= (:from m) (:id (:disk n))))
+       (dyn-good? net (:disk n))))
+
+(l/defprop dyn-base-inv?
+  "Base invariant of the dynamic cluster: nodes carry universe ids in order,
+  and every node satisfies dyn-node-ok?."
+  [[universe [:vec :i32]] [nodes [:vec Node]]]
+  (and (= (map (fn [n] (:id (:mem n))) nodes) universe)
+       (l/forall [n :in nodes] (dyn-node-ok? (s/network nodes) n))))
+
+(l/deflemma dyn-step-of-addressed
+  "dyn-step-of of any non-deliver DynAction is dyn-addressed?."
+  [[net [:vec Message]] [id :i32] [a DynAction]]
+  (dyn-addressed? net id (m/dyn-step-of a))
+  {:proof
+   [(l/unfold m/dyn-step-of dyn-addressed?)
+    (l/by-cases k1 (= (:kind a) :submit))
+    [(l/simp [k1])]
+    (l/by-cases k2 (= (:kind a) :submit-client))
+    [(l/simp [k1 k2])]
+    (l/by-cases k3 (= (:kind a) :compact))
+    [(l/simp [k1 k2 k3])]
+    (l/by-cases k4 (= (:kind a) :add-peer))
+    [(l/simp [k1 k2 k3 k4])]
+    (l/by-cases k5 (= (:kind a) :remove-peer))
+    [(l/simp [k1 k2 k3 k4 k5])]
+    [(l/simp [k1 k2 k3 k4 k5])]]})
+
+(l/deflemma dyn-cluster-step-cases
+  "A dynamic cluster step either leaves nodes unchanged, or is step-nodes of a
+  dyn-addressed? step."
+  [[w :world] [nodes [:vec Node]] [a DynAction]]
+  (or (= (l/result w (m/dyn-cluster-step nodes a)) nodes)
+      (l/exists [target :i32 step Step]
+        (and (dyn-addressed? (s/network nodes) target step)
+             (= (l/result w (m/dyn-cluster-step nodes a))
+                (l/result w (s/step-nodes nodes target step false))))))
+  {:proof
+   [(l/unfold m/dyn-cluster-step)
+    (l/by-cases del (= (:kind a) :deliver))
+    [(l/simp [del])
+     (l/by-cases ok (< (:pick a) (l/len (s/network nodes))))
+     [(l/simp [ok])
+      (l/refine (Or/inr [_ _ [?_ rfl]]))
+      (l/exact (Or/inl [rfl (List/getElem-mem ok) rfl]))]
+     [(l/simp [ok])]]
+    [(l/simp [del])
+     (l/exact (Or/inr [(:node a) (m/dyn-step-of a) [(dyn-step-of-addressed _ _ a) rfl]]))]]})
+
+(l/deflemma dyn-step-nodes-view
+  "step-nodes under dyn-base-inv? and Nodup universe either leaves nodes
+  unchanged or moves exactly one node x whose step is not quiet."
+  [[w :world] [universe [:vec :i32]] [nodes [:vec Node]] [target :i32] [step Step]
+   [distinct (l/nodup? universe)]
+   [base (dyn-base-inv? universe nodes)]]
+  (or (= (l/result w (s/step-nodes nodes target step false)) nodes)
+      (l/exists [x :in nodes]
+        (and (= (:id (:disk x)) target)
+             (not (cm/quiet? (:disk x) step))
+             (cm/moved? nodes (l/result w (s/step-nodes nodes target step false)) x step))))
+  {:proof
+   [(l/obtain [same-ids all-ok] := base)
+    (l/have distinct-nodes (l/nodup? (map (fn [n] (:id (:mem n))) nodes))
+      := (by (l/rw [same-ids]) (l/exact distinct)))
+    (l/have mem-disk (l/forall [y :in nodes] (= (:mem y) (:disk y)))
+      := (fn [y y-in] (And/left (And/left (all-ok y y-in)))))
+    (l/by-cases moving (l/exists [x :in nodes]
+                         (and (= (:id (:disk x)) target) (not (cm/quiet? (:disk x) step)))))
+    [(l/obtain [x x-in is-target not-quiet] := moving)
+     (l/refine (Or/inr [x x-in is-target not-quiet ?_ ?_ ?_]))
+     [(l/intro y y-in)
+      (l/obtain [z z-in moved] := (cm/step-nodes-from w nodes target step y y-in))
+      (l/obtain (or [not-target stayed] [z-target [v stepped]]) := moved)
+      [(l/rw [stayed])
+       (l/refine (Or/inl [z-in ?_]))
+       (l/rw [(<- (mem-disk z z-in)) (<- (mem-disk x x-in))])
+       (l/intro same)
+       (l/apply not-target)
+       (l/rw [same (mem-disk x x-in) is-target])]
+      [(l/have z-is-x (= z x)
+         := (ss/node-of-id nodes z x distinct-nodes z-in x-in
+              (by (l/rw [z-target (mem-disk x x-in) is-target]))))
+       (l/rw [z-is-x] :at stepped)
+       (l/subst stepped)
+       (l/obtain [disk-at mem-at sent-of _] :=
+         (cm/node-step-moved v x step (And/left (all-ok x x-in)) not-quiet))
+       (l/exact (Or/inr [disk-at mem-at sent-of]))]]
+     [(l/intro y y-in other)
+      (l/obtain [y2 y2-in moved] := (cm/step-nodes-to w nodes target step y y-in))
+      (l/obtain (or [_ stayed] [y-target _]) := moved)
+      [(l/rw [(<- stayed)]) (l/exact y2-in)]
+      [(l/exact (absurd (by (l/rw [(<- (mem-disk y y-in)) y-target (<- is-target)])) other))]]
+     [(l/obtain [x2 x2-in moved] := (cm/step-nodes-to w nodes target step x x-in))
+      (l/obtain (or [not-target _] [_ [v stepped]]) := moved)
+      [(l/exact (absurd (by (l/rw [(mem-disk x x-in) is-target])) not-target))]
+      [(l/subst stepped)
+       (l/obtain [disk-at _ _ grows] :=
+         (cm/node-step-moved v x step (And/left (all-ok x x-in)) not-quiet))
+       (l/exact [_ x2-in disk-at grows])]]]
+    [(l/refine (Or/inl ?_))
+     (l/have same-map (= (map (fn [n] n) (l/result w (s/step-nodes nodes target step false)))
+                         (map (fn [n] n) nodes))
+       :by [(l/unfold s/step-nodes)
+            (l/apply (l/mapv-map (fn [v n] (l/result v (s/step-node n target step false)))
+                                 (fn [v n] (l/after v (s/step-node n target step false)))
+                                 _ _ (fn [_ _] rfl)))
+            (l/intro v y y-in)
+            (l/obtain (or [_ stayed] [y-target [v2 stepped]]) := (cm/step-node-stepped v y target step))
+            [(l/exact stayed)]
+            [(l/rw [stepped])
+             (l/apply (cm/node-step-quiet v2 y step (And/left (all-ok y y-in))))
+             (l/by-cases quiet (cm/quiet? (:disk y) step))
+             [(l/exact quiet)]
+             [(l/exact (absurd [y y-in (by (l/rw [(<- (mem-disk y y-in)) y-target])) quiet] moving))]]])
+     (l/simp :at same-map)
+     (l/exact same-map)]]})
+
+(l/deflemma dyn-step-nodes-base
+  "step-nodes of a dyn-addressed? step preserves dyn-base-inv? and grows the network."
+  [[w :world] [universe [:vec :i32]] [nodes [:vec Node]] [target :i32] [step Step]
+   [distinct (l/nodup? universe)]
+   [base (dyn-base-inv? universe nodes)]
+   [addr (dyn-addressed? (s/network nodes) target step)]]
+  (and (dyn-base-inv? universe (l/result w (s/step-nodes nodes target step false)))
+       (l/forall [m :in (s/network nodes)]
+         (l/in? m (s/network (l/result w (s/step-nodes nodes target step false))))))
+  {:proof
+   [(l/obtain [same-ids all-ok] := base)
+    (l/obtain (or stayed [x x-in is-target not-quiet [after-of others-stay [x2 x2-in x2-disk x2-grows]]])
+      := (dyn-step-nodes-view w universe nodes target step distinct [same-ids all-ok]))
+    [(l/rw [stayed]) (l/exact [[same-ids all-ok] (fn [m hm] hm)])]
+    ;; one node x moved
+    (l/have grows (l/forall [m :in (s/network nodes)]
+                    (l/in? m (s/network (l/result w (s/step-nodes nodes target step false)))))
+      := (fn [m hm]
+           (by (l/obtain [y y-in y-sent] := (Iff/mp (ss/mem-network _ _) hm))
+               (l/by-cases is-x (= (:id (:disk y)) (:id (:disk x))))
+               [(l/have yx (= y x)
+                  := (ss/node-of-id nodes y x (by (l/rw [same-ids]) (l/exact distinct)) y-in x-in
+                       (by (l/rw [(And/left (And/left (all-ok y y-in)))
+                                  (And/left (And/left (all-ok x x-in))) is-x]))))
+                (l/rw [yx] :at y-sent)
+                (l/exact (Iff/mpr (ss/mem-network _ _) [x2 x2-in (x2-grows m y-sent)]))]
+               [(l/exact (Iff/mpr (ss/mem-network _ _) [y (others-stay y y-in is-x) y-sent]))])))
+    (l/have same-ids2 (= (map (fn [n] (:id (:mem n))) (l/result w (s/step-nodes nodes target step false))) universe)
+      := (by (l/rw [(<- same-ids)])
+             (l/apply (ss/step-nodes-ids w nodes target step))
+             (l/intro y y-in y1 ts)
+             (l/obtain (or stayed [_ [v stepped]]) := ts)
+             [(l/rw [stayed])]
+             [(l/rw [stepped])
+              (l/have lat := (ss/node-step-later v y step (And/left (all-ok y y-in))))
+              (l/exact (And/left lat))]))
+    (l/refine [[same-ids2 ?_] grows])
+    (l/intro y y-in)
+    (l/obtain (or [y-old _] [y-disk y-mem y-sent]) := (after-of y y-in))
+    [(l/obtain [ni from-id gd] := (all-ok y y-old))
+     (l/exact [ni from-id (dyn-good-mono _ _ _ gd grows)])]
+    [(l/obtain [z z-in z-moved] := (cm/step-nodes-from w nodes target step y y-in))
+     (l/obtain (or [not-t stayed-z] [z-t [v stepped]]) := z-moved)
+     [(l/obtain [z2 z2-in z2-moved] := (cm/step-nodes-to w nodes target step x x-in))
+      (l/obtain (or [nt _] [_ [v2 st2]]) := z2-moved)
+      [(l/exact (absurd (by (l/rw [(And/left (And/left (all-ok x x-in))) is-target])) nt))]
+      [(l/have x-id-eq (= (:id (es/handled-state (:disk x) step)) (:id (:disk x)))
+         := (by (l/obtain [_ m2 _ _] := (cm/node-step-moved v2 x step (And/left (all-ok x x-in)) not-quiet))
+                (l/have lat2 := (ss/node-step-later v2 x step (And/left (all-ok x x-in))))
+                (l/have hm2 := (And/left lat2))
+                (l/rw [m2 (And/left (And/left (all-ok x x-in)))] :at hm2)
+                (l/exact hm2)))
+       (l/exfalso)
+       (l/apply not-t)
+       (l/rw [(And/left (And/left (all-ok z z-in))) (<- stayed-z) y-disk x-id-eq is-target])]]
+     [(l/have z-is-x (= z x)
+        := (ss/node-of-id nodes z x (by (l/rw [same-ids]) (l/exact distinct)) z-in x-in
+             (by (l/rw [z-t (And/left (And/left (all-ok x x-in))) is-target]))))
+      (l/rw [z-is-x] :at stepped)
+      (l/have ni2 (cs/node-inv? y) := (by (l/rw [stepped]) (l/exact (cs/node-step-inv v x step (And/left (all-ok x x-in))))))
+      (l/have lat (ss/node-later? x y) := (by (l/rw [stepped]) (l/exact (ss/node-step-later v x step (And/left (all-ok x x-in))))))
+      (l/have same-id (= (:id (es/handled-state (:disk x) step)) (:id (:disk x)))
+        := (by (l/have hm := (And/left lat))
+               (l/rw [y-mem (And/left (And/left (all-ok x x-in)))] :at hm)
+               (l/exact hm)))
+      (l/obtain [x-ni x-from x-gd] := (all-ok x x-in))
+      (l/have from2 (l/forall [m :in (:sent y)] (= (:from m) (:id (:disk y))))
+        := (fn [m hm]
+             (by (l/rw [y-disk same-id])
+                 (l/obtain (or old-m new-m) := (y-sent m hm))
+                 [(l/exact (x-from m old-m))]
+                 [(l/obtain (or [_ eq] [_ _ eq] [_ _ eq] [_ _ eq] [_ _ eq] [_ _ eq])
+                    := (cm/out-cases (:disk x) step m new-m))
+                  [(l/rw [eq]) (l/simp [cluster/append-msg core/append-request same-id])]
+                  [(l/rw [eq]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request same-id])]
+                  [(l/rw [eq]) (l/simp [cluster/request-vote-msg core/vote-request same-id])]
+                  [(l/rw [eq]) (l/simp [core/handle-request-vote core/reply-vote])]
+                  [(l/rw [eq]) (l/simp [core/handle-append-entries core/append-entries-reply core/reply-append])]
+                  [(l/rw [eq]) (l/simp [core/handle-install-snapshot core/install-snapshot-reply core/reply-append])]])))
+      (l/have gd2 (dyn-good? (s/network (l/result w (s/step-nodes nodes target step false))) (:disk y))
+        := (by (l/rw [y-disk])
+               (l/rw [(<- is-target)] :at addr)
+               (l/exact (dyn-good-mono _ _ _ (dyn-good-handled _ _ _ x-gd addr) grows))))
+      (l/exact [ni2 from2 gd2])]]]})
+
+(l/deflemma subset-ids-fold
+  "subset-ids? fold starting from true checks membership in ys for every element."
+  (l/forall [xs [:vec :i32] ys [:vec :i32] acc Bool]
+    (l/implies (= (reduce (fn [ok x] (if (= ok true) (core/member? ys x) ok)) acc xs) true)
+      (and (= acc true) (l/forall [x :in xs] (l/in? x ys)))))
+  {:proof
+   [(l/intro xs)
+    (l/induction xs
+      (:nil (l/intro ys acc h) (l/exact [h (fn [x hx] (by (l/simp :at hx)))]))
+      (:cons [a as ih]
+        (l/intro ys acc h)
+        (l/simp :only [List/foldl] :at h)
+        (l/obtain [hstep hrest] := (ih ys _ h))
+        (l/by-cases ha-acc (= acc true))
+        [(l/simp [ha-acc] :at hstep)
+         (l/refine [ha-acc (fn [x hx] ?_)])
+         (l/obtain (or xa xas) := (Iff/mp List/mem-cons hx))
+         [(l/subst xa) (l/exact (Iff/mp (ss/member-iff ys x) hstep))]
+         [(l/exact (hrest x xas))]]
+        [(l/simp [ha-acc] :at hstep)]))]})
+
+(l/deflemma dyn-ids-ok-spec
+  "dyn-ids-ok? gives valid universe, valid init-ids, and init-ids ⊆ universe."
+  [[universe [:vec :i32]] [init-ids [:vec :i32]]
+   [ok (= (m/dyn-ids-ok? universe init-ids) true)]]
+  (and (l/nodup? universe)
+       (not (l/in? -1 universe))
+       (not (l/in? 0 universe))
+       (valid-cfg? init-ids)
+       (l/forall [x :in init-ids] (l/in? x universe)))
+  {:proof
+   [(l/unfold m/dyn-ids-ok? :at ok)
+    (l/simp :at ok)
+    (l/obtain [u-ok i-ok u-n0 i-n0 i-pos sub] := ok)
+    (l/obtain [u-nd u-nm1] := (ss/ids-ok-spec universe u-ok))
+    (l/obtain [i-nd i-nm1] := (ss/ids-ok-spec init-ids i-ok))
+    (l/have u-not0 (not (l/in? 0 universe))
+      := (fn [h] (by (l/rw [(<- (ss/member-iff universe 0))] :at h) l/simp-all)))
+    (l/have i-not0 (not (l/in? 0 init-ids))
+      := (fn [h] (by (l/rw [(<- (ss/member-iff init-ids 0))] :at h) l/simp-all)))
+    (l/unfold m/subset-ids? :at sub)
+    (l/obtain [_ sub-in] := (subset-ids-fold init-ids universe true sub))
+    (l/exact [u-nd u-nm1 u-not0 [i-nd (by l/omega) i-nm1 i-not0] sub-in])]})
+
+(l/deflemma boot-dyn-base
+  "boot-dyn satisfies dyn-base-inv? when -1 is not in universe."
+  [[universe [:vec :i32]] [init-ids [:vec :i32]]
+   [u-nm1 (not (l/in? -1 universe))]]
+  (dyn-base-inv? universe (m/boot-dyn universe init-ids))
+  {:proof
+   [(l/unfold m/boot-dyn dyn-base-inv?)
+    (l/refine [?_ ?_])
+    [(l/induction universe
+       (:nil l/simp)
+       (:cons [a as ih]
+         (l/simp :only [List/map-cons])
+         (l/rw [(ih (fn [h] (u-nm1 (List/mem-cons-of-mem _ h))))])
+         (l/simp [core/new-state])))]
+    [(l/intro n hn)
+     (l/obtain [id id-in n-is] := (Iff/mp List/mem-map hn))
+     (l/subst n-is)
+     (l/have id-nm1 (not= id -1) := (fn [eq] (by (l/subst eq) (l/exact (u-nm1 id-in)))))
+     (l/refine [?_ (fn [m hm] (by (l/simp :at hm))) (dyn-good-follower _ _ (by (l/simp [core/new-state])))])
+     (l/unfold cs/node-inv? cs/votes-backed?)
+     (l/refine [rfl (by (l/simp [core/new-state]) (l/exact id-nm1))
+                [(fn [a ha] (by (l/simp :at ha))) (fn [m hm] (by (l/simp :at hm)))]
+                (fn [c] (by (l/unfold cs/campaigning? :at c) (l/simp [core/new-state] :at c)))])]]})
