@@ -647,36 +647,75 @@
         x))
     form))
 
+(defn spec-value
+  "Normalize a defspec parameter value: vars become qualified symbols;
+  symbols, booleans, numbers, keywords and collections stay as-is."
+  [x]
+  (if (var? x)
+    (symbol (subs (str x) 2))
+    x))
+
+(defn spec-substitute
+  "Replace parameter symbols in spec data using `replacements`."
+  [form replacements]
+  (walk/postwalk
+    (fn [x]
+      (if (contains? replacements x)
+        (spec-value (get replacements x))
+        x))
+    form))
+
 (defn qualify-names
   "Statement data that means the same in whatever namespace proves it: a
   symbol through an alias (List/Mem) is qualified with its var's namespace
-  (lean.list/Mem), and so is a referred Lean name, type, lemma or spec
-  (RaftState is raft.proof.model/RaftState). Other symbols, and those in
-  `keep`, stay as written."
+  (lean.list/Mem), and so is any non-core var (RaftState, ids-ok?, etc.).
+  Binder names introduced by forall/exists, clojure.core ops, and symbols
+  in `keep`, stay as written."
   [form keep]
   (cond
     (and (symbol? form) (not (contains? keep form)))
-      (let [v (resolve form)
-            m (when v (meta v))]
-        (if (and v (or (namespace form) (:jank2lean/lean m) (:jank2lean/type m)
-                       (:jankifier/struct m) (:jank2lean/proof m)))
+      (let [v (resolve form)]
+        (if (and v (or (namespace form)
+                       (not (str/starts-with? (str v) "#'clojure.core/"))))
           (symbol (subs (str v) 2))
           form))
+    (and (seq? form) (symbol? (first form))
+         (or (= (name (first form)) "forall") (= (name (first form)) "exists"))
+         (vector? (second form)))
+      (let [bs (second form)
+            pairs (partition 2 bs)
+            keep2 (into keep (map first pairs))
+            bs2 (vec (mapcat (fn [[b t]] [b (qualify-names t keep)]) pairs))]
+        (clojure.core/apply list
+          (qualify-names (first form) keep)
+          bs2
+          (map (fn [x] (qualify-names x keep2)) (drop 2 form))))
     (seq? form) (clojure.core/apply list (map (fn [x] (qualify-names x keep)) form))
     (vector? form) (mapv (fn [x] (qualify-names x keep)) form)
     :else form))
 
-(defmacro deftheorem
-  "Define a normal jank function that returns theorem data. `params` are
-  compile-time symbols; each occurrence of a parameter in `body` is replaced
-  by the symbol passed at the call site. The body stays symbolic data, its
-  names qualified where it is written (qualify-names), so another namespace
-  can prove it."
-  [name params & body]
-  (let [template (qualify-names (first body) (set params))
+(defmacro defclaim
+  "Define a normal jank function that returns a theorem claim (usable directly
+  in `defthm`, `search!`, `prove-theorem!`, and at the REPL). `params` are
+  substituted in `body`; names in `body` are qualified where it is written
+  (qualify-names), so any namespace can prove or search it:
+
+    (l/defclaim state-machine-safety [old?]
+      (l/forall [ids [:vec :i32] actions [:vec Action]]
+        (l/=> (ids-ok? ids)
+              (< (count actions) 2147483647)
+              (commits-agree? (run-cluster ids actions old?)))))"
+  [name & args]
+  (let [doc (when (string? (first args)) (first args))
+        args (if doc (rest args) args)
+        params (first args)
+        form (second args)
+        template (qualify-names form (set params))
         pairs (mapcat (fn [p] [(list 'quote p) p]) params)]
-    `(defn ~name ~params
-       (theorem-substitute '~template (hash-map ~@pairs)))))
+    `(defn ~(with-meta name (assoc (meta name) :jank2lean/theorem-fn true))
+       ~@(when doc [doc])
+       ~params
+       (spec-substitute '~template (hash-map ~@pairs)))))
 
 (defmacro prove-theorem!
   "Prove an already-built theorem value, e.g. `(prove-theorem! (foo 'raft.core/bar) proof)`."

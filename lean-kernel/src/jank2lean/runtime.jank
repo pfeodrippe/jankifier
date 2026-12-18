@@ -94,12 +94,21 @@
     (let [n (if ns (find-ns (symbol ns)) nil)
           expand (fn []
                    (let [v (resolve (first form))]
-                     ;; clojure.core macros (and, or, when, ->) are the
-                     ;; translator's to read; only user statement macros expand.
-                     (if (and v (not (str/starts-with? (str v) "#'clojure.core/")))
-                       (let [e (macroexpand-1 form)]
-                         (if (= e form) form (expand-head-in-ns e ns)))
-                       form)))]
+                     (cond
+                       (and v (:jank2lean/theorem-fn (meta v)))
+                         (let [eval-arg (fn [a]
+                                          (if (symbol? a)
+                                            (let [av (resolve a)]
+                                              (if av av a))
+                                            a))
+                               e (apply (deref v) (map eval-arg (rest form)))]
+                           (if (= e form) form (expand-head-in-ns e ns)))
+                       ;; clojure.core macros (and, or, when, ->) are the
+                       ;; translator's to read; only user statement macros expand.
+                       (and v (not (str/starts-with? (str v) "#'clojure.core/")))
+                         (let [e (macroexpand-1 form)]
+                           (if (= e form) form (expand-head-in-ns e ns)))
+                       :else form)))]
       (if n
         (binding [*ns* n] (expand))
         (expand)))
@@ -739,7 +748,15 @@
   (cond
     (true? e) "True"
     (false? e) "False"
-    :else (expr->lean e env)))
+    :else
+      (let [s (expr->lean e env)
+            lift? (and (seq? e)
+                       (let [op (first e)]
+                         (not (and (symbol? op)
+                                   (or (theorem-op op (:ns env))
+                                       (contains? claim-ops (name op))))))
+                       (= (infer-type e (dissoc env :claim?)) "Bool"))]
+        (if lift? (str "(" s " = true)") s))))
 
 (defn prop-fold-op [ident op args env]
   (cond
@@ -1914,15 +1931,18 @@
         ;; A hypothesis that runs no stateful code stays outside the state
         ;; bindings: `intro h` then needs no unfolding of the conclusion.
         (and (= top :implies)
-             (= 3 (count e))
+             (>= (count e) 3)
              (empty? (second (state-replace (second e) env state))))
-          (str "(" (expr->lean (second e) env) " → "
-               (theorem-state->lean (nth e 2) env state) ")")
+          (let [rest-e (if (= 3 (count e))
+                         (nth e 2)
+                         (cons (first e) (drop 2 e)))]
+            (str "(" (prop->lean (second e) (assoc env :neg-pos? (not (:neg-pos? env)))) " → "
+                 (theorem-state->lean rest-e env state) ")"))
         :else
           (let [[new-e binds st] (state-replace e env state)]
-            (wrap-state-bindings (expr->lean new-e env) binds))))
+            (wrap-state-bindings (prop->lean new-e env) binds))))
     (let [[new-e binds st] (state-replace e env state)]
-      (wrap-state-bindings (expr->lean new-e env) binds))))
+      (wrap-state-bindings (prop->lean new-e env) binds))))
 
 ;; ---------------------------------------------------------------------------
 ;; Function definitions
