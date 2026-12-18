@@ -1970,7 +1970,7 @@
 
 (l/defprop dyn-sent-ok?
   "Every AppendEntries on the network is from lid term (term > 0), cut from
-  G term, and committed up to leader-commit."
+  G term, a valid fragment (lm/ae-frag?), and committed up to leader-commit."
   [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
    [lid [:fn :nat :i32]]]
   (l/forall [m :in (s/network nodes)]
@@ -1987,12 +1987,7 @@
                   (< (l/int (:prev-log-index m)) (l/len (G (:term m))))
                   (= (:term (nth (G (:term m)) (l/nat (l/int (:prev-log-index m)))))
                      (:prev-log-term m))))
-           (l/implies (= (:prev-log-term m) 0)
-             (l/implies (<= 0 (l/int (:prev-log-index m)))
-               (and (< (l/int (:prev-log-index m)) (l/len (G (:term m))))
-                    (= (:term (nth (G (:term m)) (l/nat (l/int (:prev-log-index m))))) 0))))
-           (lm/contig-from? (+ (l/nat (l/int (:prev-log-index m))) 1) (:entries m))
-           (l/implies (not= (:entries m) []) (<= 0 (l/int (:prev-log-index m))))
+           (lm/ae-frag? m)
            (dyn-commit-ok? init nodes G lid (:term m) (G (:term m)) (:leader-commit m))))))
 
 (l/defprop dyn-snap-sent-ok?
@@ -2074,8 +2069,9 @@
 
 (l/defprop dyn-terms-ok?
   "Every message sent by a node has term <= that node's disk term, wire
-  messages never go to their sender, and a candidate or leader's log has all
-  entries of term <= current-term (and a candidate's strictly < current-term)."
+  messages never go to their sender, a candidate or leader's log has all
+  entries of term <= current-term (and a candidate's strictly < current-term),
+  and every granted vote answers a RequestVote from its recipient in its term."
   [[nodes [:vec Node]] [L [:fn :i32 [:vec Entry]]]]
   (and (cm/terms-ok? nodes)
        (es/no-self? (s/network nodes))
@@ -2084,7 +2080,11 @@
                 (<= (:term e) (:current-term (:disk y))))
               (l/implies (= (:role (:disk y)) :candidate)
                 (l/forall [e :in (L (:id (:disk y)))]
-                  (< (:term e) (:current-term (:disk y)))))))))
+                  (< (:term e) (:current-term (:disk y)))))))
+       (l/forall [g :in (s/network nodes)]
+         (l/implies (= (:type g) :request-vote-response) (= (:granted g) true)
+           (l/exists [r :in (s/network nodes)]
+             (and (= (:type r) :request-vote) (= (:from r) (:to g)) (= (:term r) (:term g))))))))
 
 (l/defprop dyn-inv?
   "Complete mutually inductive invariant for dynamic Raft membership safety."
@@ -2681,7 +2681,8 @@
     ;; 17. dyn-terms-ok?
     [(l/refine [(fn [m hm] (by (l/rw [net-empty] :at hm) (l/simp :at hm)))
                 (fn [m hm _] (by (l/rw [net-empty] :at hm) (l/simp :at hm)))
-                ?_])
+                ?_
+                (fn [g hg _ _] (by (l/rw [net-empty] :at hg) (l/simp :at hg)))])
      (l/intro y hy)
      (l/unfold m/boot-dyn :at hy)
      (l/obtain [id _ eq] := (Iff/mp List/mem-map hy))
@@ -4638,7 +4639,7 @@
   {:proof
    [(l/have mv0 := mv)
     (l/obtain [u-nd base base2 x-in addr _ [after-of _ _] _] := mv0)
-    (l/obtain [_ gh led leaders chains snaps peers _ _ _ kept comp granted _ _ _ [terms _ log-terms]] := inv)
+    (l/obtain [_ gh led leaders chains snaps peers _ _ _ kept comp granted _ _ _ [terms _ log-terms _]] := inv)
     (l/obtain [same-id term-up only-new only-old] := (dyn-mv-self universe nodes nodes2 x step mv))
     (l/have base0 := base)
     (l/obtain [_ all-ok] := base0)
@@ -4795,7 +4796,7 @@
     (l/have inv0 := inv)
     (l/obtain [same-id _ _ _] := (dyn-mv-self universe nodes nodes2 x step mv))
     (l/obtain [_ _ _ x-in _ _ _ _] := mv0)
-    (l/obtain [_ _ _ leaders _ _ _ sent snap-sent _ _ _ _ _ _ _ [_ ns _]] := inv0)
+    (l/obtain [_ _ _ leaders _ _ _ sent snap-sent _ _ _ _ _ _ _ [_ ns _ _]] := inv0)
     (l/have lx2 (= (L2 (:id (:disk x))) (dyn-full-step G (L (:id (:disk x))) (:disk x) step))
       := (by (l/rw [(next-L (:id (:disk x)))]) (l/simp [dyn-L-after])))
     (l/refine [(fn [u k klt] ?_) (fn [t gt-pos] ?_)])
@@ -4944,7 +4945,7 @@
     (l/obtain [grows net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
     (l/obtain [same-id term-up only-new only-old] := (dyn-mv-self universe nodes nodes2 x step mv))
     (l/obtain [u-nd [same-ids all-ok] [same-ids2 all-ok2] x-in addr _ [after-of _ _] _] := mv0)
-    (l/obtain [_ gh led leaders chains snaps _ sent snap-sent _ _ _ _ _ _ _ [terms ns _]] := inv0)
+    (l/obtain [_ gh led leaders chains snaps _ sent snap-sent _ _ _ _ _ _ _ [terms ns _ _]] := inv0)
     (l/have x-in-u (l/in? (:id (:disk x)) universe)
       := (by (l/obtain [[x-md _ _ _] _ _] := (all-ok x x-in))
              (l/rw [(<- same-ids)])
@@ -5245,10 +5246,10 @@
     (l/obtain [grows net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
     (l/obtain [same-id term-up only-new only-old] := (dyn-mv-self universe nodes nodes2 x step mv))
     (l/obtain [_ _ _ x-in addr _ [after-of _ _] _] := mv0)
-    (l/obtain [_ gh _ _ _ _ _ sent snap-sent _ _ _ _ _ _ _ [terms ns log-terms]] := inv0)
+    (l/obtain [_ gh _ _ _ _ _ sent snap-sent _ _ _ _ _ _ _ [terms ns log-terms grant-ev]] := inv0)
     (l/have lx2 (= (L2 (:id (:disk x))) (dyn-full-step G (L (:id (:disk x))) (:disk x) step))
       := (by (l/rw [(next-L (:id (:disk x)))]) (l/simp [dyn-L-after])))
-    (l/refine [?_ ?_ ?_])
+    (l/refine [?_ ?_ ?_ ?_])
     ;; 1. cm/terms-ok? nodes2
     [(l/intro m m-in y y-in from-y)
      (l/obtain (or old-m new-m) := (net-of m m-in))
@@ -5351,7 +5352,24 @@
         (l/rw [List/getD-eq-getElem?-getD (List/getElem?-eq-getElem ilt)] :at le)
         (l/simp [eq-e] :at le)
         (l/rw [eq-t])
-        (l/exact le)]]]]] })
+        (l/exact le)]]]]
+    ;; 4. granted vote answers a RequestVote on the network
+    [(l/intro g hg g-ty g-yes)
+     (l/obtain (or old-g new-g) := (net-of g hg))
+     [(l/obtain [r hr r-ty r-from r-t] := (grant-ev g old-g g-ty g-yes))
+      (l/exact [r (grows r hr) r-ty r-from r-t])]
+     [(l/obtain (or [_ eq] [_ _ eq] [_ _ eq] [del rv eq] [_ _ eq] [_ _ eq])
+        := (cm/out-cases (:disk x) step g new-g))
+      [(l/rw [eq] :at g-ty) (l/simp [cluster/append-msg core/append-request] :at g-ty)]
+      [(l/rw [eq] :at g-ty) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at g-ty)]
+      [(l/rw [eq] :at g-ty) (l/simp [cluster/request-vote-msg core/vote-request] :at g-ty)]
+      [(l/rw [eq] :at g-yes)
+       (l/obtain [_ r-t r-to _] := (cm/vote-granted (:disk x) (:msg step) g-yes))
+       (l/obtain [on-net _] := (dyn-addressed-delivered _ _ step addr del))
+       (l/rw [eq])
+       (l/exact [(:msg step) (grows _ on-net) rv (Eq/symm r-to) (Eq/symm r-t)])]
+      [(l/rw [eq cm/ae-reply-type] :at g-ty) (l/simp :at g-ty)]
+      [(l/rw [eq (And/left (cs/install-snapshot-reply-shape _ _))] :at g-ty) (l/simp :at g-ty)]]]]})
 
 (l/deflemma mv-dyn-asked
   "A dynamic move keeps cm/asked-ok?."
@@ -5743,7 +5761,7 @@
   [[init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
    [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]
    [x Node] [s2 RaftState] [m Message]
-   [small (< cap 2147483647)]
+   [small (< (+ cap 1) 2147483647)]
    [gh (dyn-ghost-ok? init cap nodes G lid)]
    [chains (dyn-chains? nodes G L)]
    [sent (dyn-sent-ok? init nodes G lid)]
@@ -5769,7 +5787,16 @@
     (l/rw [ea-eq] :at [found prev-term])
     (l/obtain [low high at-prev] := (cm/prev-real (L (:id (:disk x))) (:prev-log-index m) contig found))
     (l/rw [at-prev] :at prev-term)
-    (l/obtain [_ g-long _ cut prev-in-g _ from-prev _ _] := (sent m m-in is-ae))
+    (l/obtain [_ g-long _ cut prev-in-g [o-ex first-eq] _] := (sent m m-in is-ae))
+    (l/have from-prev (lm/contig-from? (+ (l/nat (l/int (:prev-log-index m))) 1) (:entries m))
+      := (by (l/obtain [o o-contig] := o-ex)
+             (l/by-cases ne (< 0 (l/len (:entries m))))
+             [(l/have e0 := (first-eq ne low (by l/omega)))
+              (l/have c0 := (o-contig 0 ne))
+              (l/have eq-o (= o (+ (l/nat (l/int (:prev-log-index m))) 1)) := (by l/omega))
+              (l/rw [eq-o] :at o-contig)
+              (l/exact o-contig)]
+             [(l/intro q qlt) l/omega]))
     (l/have x-chain := ((And/left chains) x x-in))
     (l/have g-chain := ((And/right chains) (:term m) g-long))
     (l/obtain [g-contig g-len _ _ _] := ((And/right gh) (:term m)))
@@ -5836,7 +5863,7 @@
    [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]]
    [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
    [mv (dyn-moving? universe nodes nodes2 x step)]
-   [small (< cap 2147483647)]
+   [small (< (+ cap 1) 2147483647)]
    [inv (dyn-inv? universe init cap nodes G lid L)]
    [next-L (dyn-next-L? L L2 G (:disk x) step)]]
   (dyn-snaps-ok? (+ cap 1) nodes2 L2)
@@ -6044,7 +6071,7 @@
    [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
    [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
    [mv (dyn-moving? universe nodes nodes2 x step)]
-   [small (< cap 2147483647)]
+   [small (< (+ cap 1) 2147483647)]
    [inv (dyn-inv? universe init cap nodes G lid L)]
    [next-L (dyn-next-L? L L2 G (:disk x) step)]
    [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
@@ -6331,7 +6358,7 @@
    [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
    [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
    [mv (dyn-moving? universe nodes nodes2 x step)]
-   [small (< cap 2147483647)]
+   [small (< (+ cap 1) 2147483647)]
    [inv (dyn-inv? universe init cap nodes G lid L)]
    [next-L (dyn-next-L? L L2 G (:disk x) step)]
    [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
@@ -6706,7 +6733,7 @@
    [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
    [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
    [mv (dyn-moving? universe nodes nodes2 x step)]
-   [small (< cap 2147483647)]
+   [small (< (+ cap 1) 2147483647)]
    [inv (dyn-inv? universe init cap nodes G lid L)]
    [next-L (dyn-next-L? L L2 G (:disk x) step)]
    [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
@@ -6954,3 +6981,840 @@
                    (by (l/rw [g2-old] :at [jlt tj ce])
                        (l/have ch-u := ((And/right chains) u (by l/omega)))
                        (l/exact (dyn-cfg-entry-ok-ext init nodes nodes2 G G2 lid lid2 u j grows ext lext ch-u jlt (g-cfg j jlt tj ce)))))])]]]})
+
+
+;; ---------------------------------------------------------------------------
+;; Batch 4C-3a: acks, blocked/settled, commits, sent, snap-sent.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma replicate-msg-ae-boundary
+  "When replicate-msg produces an AppendEntries, it is append-msg to p and
+  the snapshot boundary holds (snapshot-index <= 0 or snapshot-index < next-index)."
+  [[s RaftState] [p :i32]
+   [is-ae (= (:type (cluster/replicate-msg s p)) :append-entries)]]
+  (and (= (:to (cluster/replicate-msg s p)) p)
+       (= (cluster/replicate-msg s p) (cluster/append-msg s p))
+       (or (<= (l/int (:snapshot-index s)) 0)
+           (< (l/int (:snapshot-index s)) (l/int (core/next-index s p)))))
+  {:proof
+   [(l/unfold cluster/replicate-msg :at [is-ae :goal])
+    (l/by-cases pos (< 0 (:snapshot-index s)))
+    [(l/by-cases behind (<= (core/next-index s p) (:snapshot-index s)))
+     [(l/simp [pos behind cluster/install-snapshot-msg core/install-snapshot-request] :at is-ae)]
+     [(l/simp [pos behind])
+      (l/have gt (< (l/int (:snapshot-index s)) (l/int (core/next-index s p)))
+        := (by (l/rw [Int32/le-iff-toInt-le] :at behind) l/omega))
+      (l/refine [(by (l/simp [cluster/append-msg core/append-request])) (Or/inr gt)])]]
+    [(l/simp [pos])
+     (l/have le (<= (l/int (:snapshot-index s)) 0)
+       := (by (l/rw [Int32/lt-iff-toInt-lt] :at pos) (l/simp :at pos) l/omega))
+     (l/refine [(by (l/simp [cluster/append-msg core/append-request])) (Or/inl le)])]]})
+
+(l/deflemma append-sends-ae-boundary
+  "An AppendEntries in cs/append-sends is append-msg to its addressee with
+  the snapshot boundary holding."
+  [[srv w/Server] [s RaftState] [e w/WorldEvent] [m Message]
+   [e-in (l/in? e (cs/append-sends srv s))]
+   [m-in (l/in? m (:msgs e))]
+   [is-ae (= (:type m) :append-entries)]]
+  (and (= m (cluster/append-msg s (:to m)))
+       (or (<= (l/int (:snapshot-index s)) 0)
+           (< (l/int (:snapshot-index s)) (l/int (core/next-index s (:to m))))))
+  {:proof
+   [(l/simp [cs/append-sends] :at e-in)
+    (l/obtain [p _ sent] := e-in)
+    (l/by-cases self (= p (:id srv)))
+    [(l/simp [self] :at sent)]
+    [(l/simp [self cs/send-event] :at sent)
+     (l/rw [sent] :at m-in)
+     (l/simp :at m-in)
+     (l/rw [m-in] :at [is-ae :goal])
+     (l/obtain [to-is ae-eq bnd] := (replicate-msg-ae-boundary s p is-ae))
+     (l/rw [to-is])
+     (l/exact [ae-eq bnd])]]})
+
+(l/deflemma out-ae-boundary
+  "Any AppendEntries sent in a step is a leader's append-msg with the snapshot
+  boundary holding (snapshot-index <= 0 or snapshot-index < next-index)."
+  [[st RaftState] [step Step] [m Message]
+   [out (cm/out? st step m)]
+   [is-ae (= (:type m) :append-entries)]]
+  (and (= (:role (es/handled-state st step)) :leader)
+       (= m (cluster/append-msg (es/handled-state st step) (:to m)))
+       (or (<= (l/int (:snapshot-index (es/handled-state st step))) 0)
+           (< (l/int (:snapshot-index (es/handled-state st step)))
+              (l/int (core/next-index (es/handled-state st step) (:to m))))))
+  {:proof
+   [(l/obtain [e e-in [_ m-in]] := out)
+    (l/have one-send
+      (l/forall [r Message] (l/implies (= e (cs/send-event (w/model-server st) (es/handled-state st step) r))
+                              (= m r)))
+      := (fn [r same] (by (l/rw [same] :at m-in) (l/simp [cs/send-event] :at m-in) (l/exact m-in))))
+    (l/unfold cm/step-events :at e-in)
+    (l/by-cases tk (= (:kind step) :tick))
+    [(l/rw [(ite-eq-left tk)] :at e-in)
+     (l/by-cases wl (= (:role st) :leader))
+     [(l/rw [(ite-eq-left wl)] :at e-in)
+      (l/have ld (= (:role (es/handled-state st step)) :leader) :by [(l/simp [es/handled-state tk wl])])
+      (l/exact [ld (append-sends-ae-boundary _ _ e m e-in m-in is-ae)])]
+     [(l/rw [(ite-eq-right wl)] :at e-in)
+      (l/by-cases mem (= (core/member? (:peers st) (:id st)) true))
+      [(l/rw [(ite-eq-left mem)] :at e-in)
+       (l/obtain (or f1 rest) := (Iff/mp List/mem-cons e-in))
+       [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+       [(l/by-cases ld (= (:role (es/handled-state st step)) :leader))
+        [(l/rw [(ite-eq-left ld)] :at rest)
+         (l/exact [ld (append-sends-ae-boundary _ _ e m rest m-in is-ae)])]
+        [(l/rw [(ite-eq-right ld)] :at rest)
+         (l/simp [cs/vote-msgs] :at rest)
+         (l/obtain [p _ eq] := rest)
+         (l/have eq-m := (one-send _ (Eq/symm eq)))
+         (l/rw [eq-m] :at is-ae)
+         (l/simp [cluster/request-vote-msg core/vote-request] :at is-ae)]]]
+      [(l/rw [(ite-eq-right mem)] :at e-in) (l/simp :at e-in)]]]
+    (l/rw [(ite-eq-right tk)] :at e-in)
+    (l/by-cases sub (= (:kind step) :submit))
+    [(l/rw [(ite-eq-left sub)] :at e-in)
+     (l/by-cases wl (= (:role st) :leader))
+     [(l/rw [(ite-eq-left wl)] :at e-in)
+      (l/have ld (= (:role (es/handled-state st step)) :leader) :by [(l/simp [es/handled-state tk sub wl core/append-command cs/advance-commit-fields])])
+      (l/obtain (or f1 rest) := (Iff/mp List/mem-cons e-in))
+      [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+      [(l/exact [ld (append-sends-ae-boundary _ _ e m rest m-in is-ae)])]]
+     [(l/rw [(ite-eq-right wl)] :at e-in) (l/simp :at e-in)]]
+    (l/rw [(ite-eq-right sub)] :at e-in)
+    (l/by-cases subc (= (:kind step) :submit-client))
+    [(l/rw [(ite-eq-left subc)] :at e-in)
+     (l/by-cases ok (and (= (:role st) :leader) (= (core/new-client-request? st (:client-id step) (:request-id step)) true)))
+     [(l/obtain [wl nr] := ok)
+      (l/simp [wl nr] :at e-in)
+      (l/have ld (= (:role (es/handled-state st step)) :leader) :by [(l/simp [es/handled-state tk sub subc wl nr core/append-client-entry cs/advance-commit-fields])])
+      (l/obtain (or f1 rest) := e-in)
+      [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+      [(l/exact [ld (append-sends-ae-boundary _ _ e m rest m-in is-ae)])]]
+     [(l/by-cases wl (= (:role st) :leader))
+      [(l/have nnr (not (= (core/new-client-request? st (:client-id step) (:request-id step)) true)) := (fn [h] (ok [wl h])))
+       (l/simp [wl nnr] :at e-in)]
+      [(l/simp [wl] :at e-in)]]]
+    (l/rw [(ite-eq-right subc)] :at e-in)
+    (l/by-cases cmp (= (:kind step) :compact))
+    [(l/rw [(ite-eq-left cmp)] :at e-in) (l/simp :at e-in) (l/rw [e-in] :at m-in) (l/simp :at m-in)]
+    (l/rw [(ite-eq-right cmp)] :at e-in)
+    (l/by-cases ap (= (:kind step) :add-peer))
+    [(l/rw [(ite-eq-left ap)] :at e-in)
+     (l/by-cases can (= (core/can-add-peer? st (:peer step)) true))
+     [(l/rw [(ite-eq-left can)] :at e-in)
+      (l/obtain [_ ld _] := (cm/can-add-peer-leader st (:peer step) can))
+      (l/have ld2 (= (:role (es/handled-state st step)) :leader) :by [(l/simp [es/handled-state tk sub subc cmp ap can ld])])
+      (l/obtain (or f1 rest) := (Iff/mp List/mem-cons e-in))
+      [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+      [(l/exact [ld2 (append-sends-ae-boundary _ _ e m rest m-in is-ae)])]]
+     [(l/rw [(ite-eq-right can)] :at e-in) (l/simp :at e-in)]]
+    (l/rw [(ite-eq-right ap)] :at e-in)
+    (l/by-cases rp (= (:kind step) :remove-peer))
+    [(l/rw [(ite-eq-left rp)] :at e-in)
+     (l/by-cases can (= (core/can-remove-peer? st (:peer step)) true))
+     [(l/rw [(ite-eq-left can)] :at e-in)
+      (l/obtain [_ ld _] := (cm/can-remove-peer-leader st (:peer step) can))
+      (l/have ld2 (= (:role (es/handled-state st step)) :leader) :by [(l/simp [es/handled-state tk sub subc cmp ap rp can ld])])
+      (l/obtain (or f1 rest) := (Iff/mp List/mem-cons e-in))
+      [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+      [(l/exact [ld2 (append-sends-ae-boundary _ _ e m rest m-in is-ae)])]]
+     [(l/rw [(ite-eq-right can)] :at e-in) (l/simp :at e-in)]]
+    (l/rw [(ite-eq-right rp)] :at e-in)
+    (l/by-cases rv (= (:type (:msg step)) :request-vote))
+    [(l/rw [(ite-eq-left rv)] :at e-in) (l/simp :at e-in)
+     (l/obtain (or f1 f2) := e-in)
+     [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+     [(l/have eq := (one-send _ f2)) (l/rw [eq] :at is-ae) (l/simp [core/handle-request-vote core/reply-vote] :at is-ae)]]
+    (l/rw [(ite-eq-right rv)] :at e-in)
+    (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+    [(l/rw [(ite-eq-left vr)] :at e-in)
+     (l/obtain (or f1 rest) := (Iff/mp List/mem-cons e-in))
+     [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+     [(l/by-cases ld2 (= (:role (es/handled-state st step)) :leader))
+      [(l/simp [ld2] :at rest)
+       (l/exact [ld2 (append-sends-ae-boundary _ _ e m rest m-in is-ae)])]
+      [(l/simp [ld2] :at rest)]]]
+    (l/rw [(ite-eq-right vr)] :at e-in)
+    (l/by-cases ae (= (:type (:msg step)) :append-entries))
+    [(l/rw [(ite-eq-left ae)] :at e-in) (l/simp :at e-in)
+     (l/obtain (or f1 f2) := e-in)
+     [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+     [(l/have eq := (one-send _ f2)) (l/rw [eq cm/ae-reply-type] :at is-ae) (l/simp :at is-ae)]]
+    (l/rw [(ite-eq-right ae)] :at e-in)
+    (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+    [(l/rw [(ite-eq-left ar)] :at e-in)
+     (l/obtain (or f1 rest) := (Iff/mp List/mem-cons e-in))
+     [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+     [(l/by-cases retry (and (= (:role (es/handled-state st step)) :leader)
+                             (< (core/next-index (es/handled-state st step) (:from (:msg step)))
+                                (core/next-index st (:from (:msg step))))))
+      [(l/obtain [ld2 back] := retry)
+       (l/simp [ld2 back] :at rest)
+       (l/have eq := (one-send _ rest))
+       (l/rw [eq] :at [is-ae :goal])
+       (l/obtain [to-is ae-eq bnd] := (replicate-msg-ae-boundary (es/handled-state st step) (:from (:msg step)) is-ae))
+       (l/rw [to-is])
+       (l/exact [ld2 ae-eq bnd])]
+      [(l/by-cases ld2 (= (:role (es/handled-state st step)) :leader))
+       [(l/have nback (not (< (core/next-index (es/handled-state st step) (:from (:msg step)))
+                              (core/next-index st (:from (:msg step))))) := (fn [h] (retry [ld2 h])))
+        (l/simp [ld2 nback] :at rest)]
+       [(l/simp [ld2] :at rest)]]]]
+    (l/rw [(ite-eq-right ar)] :at e-in)
+    (l/by-cases is (= (:type (:msg step)) :install-snapshot))
+    [(l/rw [(ite-eq-left is)] :at e-in) (l/simp :at e-in)
+     (l/obtain (or f1 f2) := e-in)
+     [(l/rw [f1] :at m-in) (l/simp :at m-in)]
+     [(l/have eq := (one-send _ f2)) (l/rw [eq (And/left (cs/install-snapshot-reply-shape _ _))] :at is-ae) (l/simp :at is-ae)]]
+    [(l/rw [(ite-eq-right is)] :at e-in) (l/simp :at e-in)]]})
+
+(l/deflemma out-ack-term-ge
+  "A successful AppendEntriesResponse sent in a step has term >= the sender's
+  pre-step current-term."
+  [[d RaftState] [step Step] [r Message]
+   [out (cm/out? d step r)]
+   [r-ty (= (:type r) :append-entries-response)]
+   [r-yes (= (:success r) true)]]
+  (<= (:current-term d) (:term r))
+  {:proof
+   [(l/obtain (or [_ eq] [_ _ eq] [_ _ eq] [_ _ eq] [_ _ eq] [_ _ eq])
+      := (cm/out-cases d step r out))
+    [(l/rw [eq] :at r-ty) (l/simp [cluster/append-msg core/append-request] :at r-ty)]
+    [(l/rw [eq] :at r-ty) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at r-ty)]
+    [(l/rw [eq] :at r-ty) (l/simp [cluster/request-vote-msg core/vote-request] :at r-ty)]
+    [(l/rw [eq] :at r-ty) (l/simp [core/handle-request-vote core/reply-vote] :at r-ty)]
+    [(l/rw [eq] :at [r-yes :goal])
+     (l/obtain [tle _ _ _ teq] := (cm/ae-reply d (:msg step) r-yes))
+     (l/rw [teq]) (l/exact tle)]
+    [(l/rw [eq] :at [r-yes :goal])
+     (l/obtain [tle _ teq] := (cm/is-reply d (:msg step) r-yes))
+     (l/rw [teq]) (l/exact tle)]]})
+
+(l/deflemma mv-dyn-acks
+  "A dynamic move keeps dyn-acks-ok?."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [small (< (+ cap 1) 2147483647)]
+   [inv (dyn-inv? universe init cap nodes G lid L)]
+   [next-L (dyn-next-L? L L2 G (:disk x) step)]
+   [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
+   [next-lid (dyn-next-lid? lid lid2 (es/handled-state (:disk x) step))]]
+  (dyn-acks-ok? nodes2 G2)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/have inv0 := inv)
+    (l/obtain [_ net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [ext _] := (dyn-mv-ext universe init cap nodes nodes2 x step G G2 lid lid2 L L2 mv inv next-L next-G next-lid))
+    (l/obtain [_ _ _ x-in addr _ _ _] := mv0)
+    (l/obtain [_ gh _ _ chains snaps _ sent snap-sent acks _ _ _ _ _ _ _] := inv0)
+    (l/intro r hr r-ty r-yes)
+    (l/obtain (or old-r new-r) := (net-of r hr))
+    ;; old ack
+    [(l/obtain [tpos m0 mlt] := (acks r old-r r-ty r-yes))
+     (l/obtain [mlt2 _] := (ext (:term r) (l/nat (l/int (:match-index r))) (by l/omega)))
+     (l/exact [tpos m0 (by l/omega)])]
+    ;; new ack
+    [(l/obtain (or [_ eq] [_ _ eq] [_ _ eq] [_ _ eq] [del is-ae eq] [del is-snap eq])
+       := (cm/out-cases (:disk x) step r new-r))
+     [(l/rw [eq] :at r-ty) (l/simp [cluster/append-msg core/append-request] :at r-ty)]
+     [(l/rw [eq] :at r-ty) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at r-ty)]
+     [(l/rw [eq] :at r-ty) (l/simp [cluster/request-vote-msg core/vote-request] :at r-ty)]
+     [(l/rw [eq] :at r-ty) (l/simp [core/handle-request-vote core/reply-vote] :at r-ty)]
+     ;; AppendEntries reply
+     [(l/rw [eq] :at [r-yes :goal])
+      (l/obtain [_ _ _ match-is term-is] := (cm/ae-reply (:disk x) (:msg step) r-yes))
+      (l/have merged := (cm/handled-ae-merged (:disk x) step del is-ae r-yes))
+      (l/obtain [on-net _] := (dyn-addressed-delivered _ _ step addr del))
+      (l/obtain [m-tpos _] := (sent (:msg step) on-net is-ae))
+      (l/obtain [low _ [_ [_ in-g _] _ _] _ _ _ from-prev]
+        := (dyn-merged-chain init cap nodes G lid L x _ (:msg step) small gh chains sent snaps x-in on-net is-ae merged))
+      (l/have last-is := (cm/last-new-is (:msg step) (l/nat (l/int (:prev-log-index (:msg step)))) (by l/omega) from-prev))
+      (l/obtain [in-g2 _] := (ext (:term (:msg step)) (+ (l/nat (l/int (:prev-log-index (:msg step)))) (l/len (:entries (:msg step)))) in-g))
+      (l/rw [match-is term-is])
+      (l/exact [m-tpos (by l/omega) (by l/omega)])]
+     ;; InstallSnapshot reply
+     [(l/rw [eq] :at [r-yes :goal])
+      (l/obtain [_ match-is term-is] := (cm/is-reply (:disk x) (:msg step) r-yes))
+      (l/obtain [on-net _] := (dyn-addressed-delivered _ _ step addr del))
+      (l/obtain [m-tpos _ _ li-pos li-in-g _] := (snap-sent (:msg step) on-net is-snap))
+      (l/obtain [li-in-g2 _] := (ext (:term (:msg step)) (l/nat (l/int (:last-included-index (:msg step)))) li-in-g))
+      (l/rw [match-is term-is])
+      (l/exact [m-tpos (by l/omega) (by l/omega)])]]]})
+
+(l/deflemma mv-dyn-acked-back
+  "For a position G t owns (t >= 1), any dyn-acked? in nodes2 was already
+  dyn-acked? in nodes, or is x's own ack sent in this step."
+  [[universe [:vec :i32]] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [lext (dyn-lid-ext? G lid lid2)]
+   [w :i32] [t :nat] [k :nat]
+   [own (cm/own? G t k)]
+   [ack (dyn-acked? (s/network nodes2) lid2 w t k)]]
+  (or (dyn-acked? (s/network nodes) lid w t k)
+      (and (= w (:id (:disk x)))
+           (l/exists [r Message]
+             (and (cm/out? (:disk x) step r)
+                  (cm/ack-of? r t (:id (:disk x)) k)))))
+  {:proof
+   [(l/have mv0 := mv)
+    (l/obtain [_ net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [same-id _ _ _] := (dyn-mv-self universe nodes nodes2 x step mv0))
+    (l/have lid-eq (= (lid2 t) (lid t)) := (lext t (by (l/obtain [klt _] := own) l/omega)))
+    (l/obtain (or is-lid [r hr ack-r]) := ack)
+    [(l/rw [lid-eq] :at is-lid) (l/exact (Or/inl (Or/inl is-lid)))]
+    [(l/obtain (or old-r new-r) := (net-of r hr))
+     [(l/exact (Or/inl (Or/inr [r old-r ack-r])))]
+     [(l/obtain [from-x _] := (cm/out-from-term (:disk x) step r same-id new-r))
+      (l/have ack0 := ack-r)
+      (l/obtain [_ _ _ r-from _] := ack-r)
+      (l/have wx (= w (:id (:disk x))) := (by (l/rw [(<- r-from) from-x])))
+      (l/rw [wx] :at ack0)
+      (l/exact (Or/inr [wx [r new-r ack0]]))]]]})
+
+(l/deflemma mv-dyn-blocked
+  "A dynamic move keeps dyn-blocked? for every position G t owns (t >= 1)."
+  [[universe [:vec :i32]] [init [:vec :i32]] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [ext (cm/ghost-ext? G G2)]
+   [lext (dyn-lid-ext? G lid lid2)]
+   [t :nat] [k :nat]
+   [own (cm/own? G t k)]
+   [blk (dyn-blocked? init nodes G lid t k)]]
+  (dyn-blocked? init nodes2 G2 lid2 t k)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/obtain [_ _ _ x-in _ _ _ _] := mv0)
+    (l/obtain [b maj-b all-b] := blk)
+    (l/have klt (< k (l/len (G t))) := (And/left own))
+    (l/have cfg-eq (= (cfg-at init (G2 t) k) (cfg-at init (G t) k))
+      := (cfg-at-of-agree init (G2 t) (G t) k (cm/agree-symm _ _ k (cm/agree-ext G G2 (G t) t k ext (cm/agree-refl _ _ klt)))))
+    (l/refine [b (by (l/rw [cfg-eq]) (l/exact maj-b)) (fn [w hw] ?_)])
+    (l/obtain [w-past w-no-ack] := (all-b w hw))
+    (l/refine [(dyn-mv-past universe nodes nodes2 x step mv w t w-past) (fn [ack2] ?_)])
+    (l/obtain (or old-ack [wx [r r-out [r-ty r-yes r-t _ _]]])
+      := (mv-dyn-acked-back universe nodes nodes2 x step G G2 lid lid2 mv lext w t k own ack2))
+    [(l/exact (w-no-ack old-ack))]
+    [(l/have xt-gt := (w-past x x-in (Eq/symm wx)))
+     (l/have ge := (out-ack-term-ge (:disk x) step r r-out r-ty r-yes))
+     (l/rw [r-t] :at ge)
+     l/omega]]})
+
+(l/deflemma mv-dyn-settled
+  "A dynamic move lifts dyn-settled? when the log keeps the held position."
+  [[universe [:vec :i32]] [init [:vec :i32]] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [xs [:vec Entry]] [ys [:vec Entry]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [ext (cm/ghost-ext? G G2)]
+   [lext (dyn-lid-ext? G lid lid2)]
+   [t :nat] [k :nat]
+   [own (cm/own? G t k)]
+   [keeps (l/implies (cm/holds? xs G t k) (cm/holds? ys G t k))]
+   [st (dyn-settled? init nodes G lid xs t k)]]
+  (dyn-settled? init nodes2 G2 lid2 ys t k)
+  {:proof
+   [(l/obtain (or h b) := st)
+    [(l/exact (Or/inl (cm/holds-ext G G2 ys t k ext own (keeps h))))]
+    [(l/exact (Or/inr (mv-dyn-blocked universe init nodes nodes2 x step G G2 lid lid2 mv ext lext t k own b)))]]})
+
+(l/deflemma dyn-commit-ok-len
+  "A commit index accepted by dyn-commit-ok? is a real position of the log."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [t :nat] [xs [:vec Entry]] [c :i32]
+   [ok (dyn-commit-ok? init nodes G lid t xs c)]]
+  (and (<= 0 (l/int c)) (< (l/nat (l/int c)) (l/len xs)))
+  {:proof
+   [(l/obtain [low _ _ _ _ [small _ _] _] := ok)
+    (l/exact [low small])]})
+
+(l/deflemma dyn-commit-ok-down
+  "dyn-commit-ok? at c holds at any real position c2 <= c."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [t :nat] [xs [:vec Entry]] [c :i32] [c2 :i32]
+   [ok (dyn-commit-ok? init nodes G lid t xs c)]
+   [low (<= 0 (l/int c2))]
+   [le (<= (l/int c2) (l/int c))]]
+  (dyn-commit-ok? init nodes G lid t xs c2)
+  {:proof
+   [(l/obtain [_ u j ule cle ag made] := ok)
+    (l/exact [low u j ule (by l/omega) (cm/agree-down _ _ _ _ ag (by l/omega)) made])]})
+
+(l/deflemma dyn-quorum-committed
+  "A leader y whose match map reaches c >= 1, with latest-config-index <= c
+  and entry-at c of y's term, satisfies dyn-commit-ok? at c."
+  [[init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]
+   [y Node] [c :i32]
+   [small (< cap 2147483647)]
+   [leaders (dyn-leaders-ghost? nodes G lid L)]
+   [snaps (dyn-snaps-ok? cap nodes L)]
+   [peers (dyn-peers-ok? init nodes L)]
+   [matched (dyn-matches-ok? nodes)]
+   [y-in (l/in? y nodes)]
+   [y-ld (= (:role (:disk y)) :leader)]
+   [one (<= 1 (l/int c))]
+   [lci-le (<= (l/int (core/latest-config-index (:disk y))) (l/int c))]
+   [snap-le (<= (l/int (:snapshot-index (:disk y))) (l/int c))]
+   [term-at (= (:term (core/entry-at (:log (:disk y)) c)) (:current-term (:disk y)))]
+   [counted (<= (core/quorum (:peers (:disk y)))
+                (core/count-at-least (core/match-values (:match (:disk y))) c))]]
+  (dyn-commit-ok? init nodes G lid (:current-term (:disk y)) (L (:id (:disk y))) c)
+  {:proof
+   [(l/obtain [tpos y-lid y-g] := (leaders y y-in y-ld))
+    (l/obtain [y-contig y-len y-snap-real _ _ y-log _ _] := (snaps y y-in))
+    (l/obtain [_ p-eq _] := (leader-peers-eq init nodes L y peers y-in (by (l/rw [y-ld]) (l/simp))))
+    (l/obtain [m-nd m-each] := (matched y y-in y-ld))
+    (l/obtain [q-nd q-len q-each] := (cm/reaching-majority (:match (:disk y)) c m-nd))
+    (l/rw [y-log] :at term-at)
+    (l/rw [(cm/drop-entry-at (L (:id (:disk y))) (l/nat (l/int (:snapshot-index (:disk y)))) c y-contig (by l/omega))] :at term-at)
+    (l/by-cases inside (< (l/int c) (l/len (L (:id (:disk y))))))
+    [(l/have at-c := (lm/entry-at-contig (L (:id (:disk y))) y-contig (l/nat (l/int c)) (by l/omega) c (by l/omega)))
+     (l/rw [at-c] :at term-at)
+     ;; Crucial: because latest-config-index <= c and snapshot-index <= c, no config entry lies above c!
+     (l/have cfg-eq (= (cfg-at init (G (:current-term (:disk y))) (l/nat (l/int c))) (:peers (:disk y)))
+       := (by (l/rw [p-eq (<- y-g)])
+              (l/have no-after
+                (l/forall [i :nat]
+                  (l/implies (< (l/nat (l/int c)) i) (< i (l/len (L (:id (:disk y)))))
+                    (not (= (core/config-entry? (nth (L (:id (:disk y))) i)) true))))
+                := (fn [i h1 h2 cei]
+                     (by (l/have in-log (l/in? (nth (L (:id (:disk y))) i) (:log (:disk y)))
+                           := (by (l/rw [y-log])
+                                  (l/have ilt (< (- i (l/nat (l/int (:snapshot-index (:disk y)))))
+                                                 (l/len (List/drop (l/nat (l/int (:snapshot-index (:disk y)))) (L (:id (:disk y))))))
+                                    := (by (l/rw [List/length-drop]) l/omega))
+                                  (l/have eq-el (= (nth (L (:id (:disk y))) i)
+                                                   (nth (List/drop (l/nat (l/int (:snapshot-index (:disk y)))) (L (:id (:disk y))))
+                                                        (- i (l/nat (l/int (:snapshot-index (:disk y)))))))
+                                    := (by (l/rw [List/getD-eq-getElem?-getD List/getD-eq-getElem?-getD List/getElem?-drop])
+                                           (l/have eqs (= (+ (l/nat (l/int (:snapshot-index (:disk y))))
+                                                             (- i (l/nat (l/int (:snapshot-index (:disk y)))))) i) := (by l/omega))
+                                           (l/rw [eqs])))
+                                  (l/rw [eq-el])
+                                  (l/exact (lm/nth-mem _ _ ilt))))
+                         (l/have dc := (lm/drop-contig-from 0 (L (:id (:disk y))) (l/nat (l/int (:snapshot-index (:disk y)))) y-contig))
+                         (l/simp :only [Nat/zero-add] :at dc)
+                         (l/have le-lci := (latest-config-index-spec (:disk y) (l/nat (l/int (:snapshot-index (:disk y))))
+                                             (by (l/rw [y-log]) (l/exact dc))
+                                             (by (l/rw [y-log List/length-drop]) l/omega)
+                                             (nth (L (:id (:disk y))) i) in-log cei))
+                         (l/have idx-i := (y-contig i h2))
+                         l/omega)))
+              (l/rw [(<- (cfg-at-eq-between init (L (:id (:disk y))) (l/nat (l/int c)) (- (l/len (L (:id (:disk y)))) 1)
+                           (by l/omega) (by l/omega)
+                           (fn [i h1 h2 cei] (no-after i h1 (by l/omega) cei))))
+                     (cfg-at-end init (L (:id (:disk y))) (by l/omega))])))
+     (l/refine [(by l/omega) (:current-term (:disk y)) (l/nat (l/int c)) (by l/omega) (by l/omega) ?_
+                (Or/inr [(by l/omega) ?_ ?_])])
+     [(l/rw [(<- y-g)]) (l/exact (cm/agree-refl _ _ (by l/omega)))]
+     [(l/unfold cm/own?) (l/rw [(<- y-g)]) (l/exact [(by l/omega) term-at])]
+     [(l/refine [(cm/reaching (:match (:disk y)) c) ?_ ?_])
+      [(l/rw [cfg-eq])
+       (l/refine [q-nd (fn [w hw] ?_) (by l/omega)])
+       (l/obtain [p p-in pw _] := (q-each w hw))
+       (l/obtain [p-in-peers _] := (m-each p p-in))
+       (l/rw [(<- pw)])
+       (l/exact p-in-peers)]
+      [(l/intro w hw)
+       (l/obtain [p p-in pw pge] := (q-each w hw))
+       (l/have pge-i := (Iff/mp Int32/le-iff-toInt-le pge))
+       (l/obtain [_ p-why] := (m-each p p-in))
+       (l/rw [(<- pw)])
+       (l/obtain (or p0 (or pself [r hr [r-ty r-yes r-t r-from r-mi]])) := p-why)
+       [l/omega]
+       [(l/exact (Or/inl (by (l/rw [pself y-lid]))))]
+       [(l/exact (Or/inr [r hr [r-ty r-yes r-t r-from (by l/omega)]]))]]]]
+    [l/exfalso
+     (l/rw [(lm/entry-at-contig-out (L (:id (:disk y))) y-contig c (Or/inr (by l/omega)))] :at term-at)
+     (l/simp [core/missing-entry core/entry] :at term-at)
+     l/omega]]})
+
+(l/deflemma mv-dyn-commit-self
+  "A dynamic move keeps dyn-commit-ok? for the moved node x."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [small (< (+ cap 1) 2147483647)]
+   [inv (dyn-inv? universe init cap nodes G lid L)]
+   [next-L (dyn-next-L? L L2 G (:disk x) step)]
+   [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
+   [next-lid (dyn-next-lid? lid lid2 (es/handled-state (:disk x) step))]
+   [leaders2 (dyn-leaders-ghost? nodes2 G2 lid2 L2)]
+   [snaps2 (dyn-snaps-ok? (+ cap 1) nodes2 L2)]
+   [peers2 (dyn-peers-ok? init nodes2 L2)]
+   [matches2 (dyn-matches-ok? nodes2)]]
+  (dyn-commit-ok? init nodes2 G2 lid2
+    (:current-term (es/handled-state (:disk x) step))
+    (L2 (:id (:disk x)))
+    (:commit-index (es/handled-state (:disk x) step)))
+  {:proof
+   [(l/have mv0 := mv)
+    (l/have inv0 := inv)
+    (l/obtain [grows _] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [same-id term-up _ _] := (dyn-mv-self universe nodes nodes2 x step mv))
+    (l/obtain [ext lext] := (dyn-mv-ext universe init cap nodes nodes2 x step G G2 lid lid2 L L2 mv inv next-L next-G next-lid))
+    (l/obtain [_ _ _ x-in addr _ [_ _ [x2 x2-in x2-disk _]] _] := mv0)
+    (l/obtain [_ gh _ _ chains snaps _ sent snap-sent _ _ comp _ _ _ commits _] := inv0)
+    (l/have ok := (commits x x-in))
+    (l/obtain [c-low c-small] := (dyn-commit-ok-len _ _ _ _ _ _ _ ok))
+    (l/have lx2 (= (L2 (:id (:disk x))) (dyn-full-step G (L (:id (:disk x))) (:disk x) step))
+      := (by (l/rw [(next-L (:id (:disk x)))]) (l/simp [dyn-L-after])))
+    (l/obtain [x-contig _ x-snap-real _ x-snap-le x-log _ _] := (snaps x x-in))
+    (l/have s2-snap := (snaps2 x2 x2-in))
+    (l/rw [x2-disk same-id] :at s2-snap)
+    (l/obtain [_ _ _ _ s2-snap-le _ _ _] := s2-snap)
+    (l/obtain (or [_ same-c _ _ _ _ _ fs] rest) := (dyn-handled-log-commit G (L (:id (:disk x))) (:disk x) step))
+    ;; 1. unchanged full log and commit
+    [(l/rw [lx2 fs same-c])
+     (l/exact (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _
+                grows ext lext term-up (cm/agree-refl _ _ c-small) ok))]
+    (l/obtain (or [_ _ was ld2 same-t same-log same-p same-si _ _ _ fs [sb eq-adv sb-l sb-p _ sb-c sb-m]] rest) := rest)
+    ;; 2. leader advance-commit (s2 = core/advance-commit sb)
+    [(l/obtain (or stay [one up lci-le term-at counted]) := (dyn-advanced-commit sb))
+     [(l/rw [(<- eq-adv) sb-c] :at stay)
+      (l/rw [lx2 fs stay])
+      (l/exact (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _
+                 grows ext lext term-up (cm/agree-refl _ _ c-small) ok))]
+     [(l/rw [(<- eq-adv)] :at [one up lci-le term-at counted])
+      (l/have lci-eq (= (core/latest-config-index sb) (core/latest-config-index (es/handled-state (:disk x) step)))
+        := (by (l/unfold core/latest-config-index) (l/rw [sb-l (<- same-log)])))
+      (l/rw [lci-eq] :at lci-le)
+      (l/rw [sb-p (<- same-p)] :at counted)
+      (l/have qc := (dyn-quorum-committed init (+ cap 1) nodes2 G2 lid2 L2 x2 (:commit-index (es/handled-state (:disk x) step))
+                      small leaders2 snaps2 peers2 matches2 x2-in (by (l/rw [x2-disk]) (l/exact ld2))
+                      one (by (l/rw [x2-disk]) (l/exact lci-le)) (by (l/rw [x2-disk]) (l/exact s2-snap-le))
+                      (by (l/rw [x2-disk]) (l/exact term-at))
+                      (by (l/rw [x2-disk]) (l/exact counted))))
+      (l/rw [x2-disk same-id] :at qc)
+      (l/exact qc)]]
+    (l/obtain (or app rest) := rest)
+    ;; 3. active append (s2 = core/advance-commit sb, L2 x = conj (L x) e)
+    [(l/obtain [was ld2 same-t _ log-eq si-eq _ _ _ fs _ _ [sb eq-adv _ _ _ sb-c sb-l sb-p sb-m] _]
+       := (dyn-handled-append-spec G (L (:id (:disk x))) (:disk x) step app))
+     (l/obtain (or stay [one up lci-le term-at counted]) := (dyn-advanced-commit sb))
+     [(l/rw [(<- eq-adv) sb-c] :at stay)
+      (l/rw [lx2 fs stay])
+      (l/have ag (cm/agree-to? (conj (L (:id (:disk x))) (dyn-fresh-entry (:disk x) step)) (L (:id (:disk x)))
+                               (l/nat (l/int (:commit-index (:disk x)))))
+        := [(by (l/rw [List/length-append List/length-cons]) l/omega) c-small (fn [i hi] (cm/nth-append-left _ _ i (by l/omega)))])
+      (l/exact (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _ grows ext lext term-up ag ok))]
+     [(l/rw [(<- eq-adv)] :at [one up lci-le term-at counted])
+      (l/have lci-eq (= (core/latest-config-index sb) (core/latest-config-index (es/handled-state (:disk x) step)))
+        := (by (l/unfold core/latest-config-index) (l/rw [sb-l (<- log-eq)])))
+      (l/rw [lci-eq] :at lci-le)
+      (l/rw [sb-p] :at counted)
+      (l/have qc := (dyn-quorum-committed init (+ cap 1) nodes2 G2 lid2 L2 x2 (:commit-index (es/handled-state (:disk x) step))
+                      small leaders2 snaps2 peers2 matches2 x2-in (by (l/rw [x2-disk]) (l/exact ld2))
+                      one (by (l/rw [x2-disk]) (l/exact lci-le)) (by (l/rw [x2-disk]) (l/exact s2-snap-le))
+                      (by (l/rw [x2-disk]) (l/exact term-at))
+                      (by (l/rw [x2-disk]) (l/exact counted))))
+      (l/rw [x2-disk same-id] :at qc)
+      (l/exact qc)]]
+    (l/obtain (or [_ eq-c fs] rest) := rest)
+    ;; 4. :compact
+    [(l/rw [lx2 fs eq-c])
+     (l/obtain [same-c _] := (cm/compact-commit-match (:disk x) (:compact-index step)))
+     (l/rw [same-c])
+     (l/exact (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _
+                grows ext lext (by (l/rw [(<- eq-c)]) (l/exact term-up)) (cm/agree-refl _ _ c-small) ok))]
+    (l/obtain (or [del is-ae _ merged _ _ fs] [del is-snap _ inst _ _ fs]) := rest)
+    ;; 5. :append-entries merged
+    [(l/rw [lx2 fs])
+     (l/obtain [on-net _] := (dyn-addressed-delivered _ _ step addr del))
+     (l/obtain [low _ spec _ _ _ from-prev]
+       := (dyn-merged-chain init cap nodes G lid L x _ (:msg step) small gh chains sent snaps x-in on-net is-ae merged))
+     (l/obtain [term-le _ _ _ eq-t eq-c _ _ _] := merged)
+     (l/obtain [_ g-long _ _ _ _ lc-ok] := (sent (:msg step) on-net is-ae))
+     (l/have last-is := (cm/last-new-is (:msg step) (l/nat (l/int (:prev-log-index (:msg step)))) (by l/omega) from-prev))
+     (l/rw [eq-t eq-c Int32/max-def])
+     (l/by-cases moves (<= (:commit-index (:disk x)) (min (:leader-commit (:msg step)) (core/last-new-index (:msg step)))))
+     ;; commit moves up to min leader-commit last-new-index
+     [(l/rw [(ite-eq-left moves)])
+      (l/have m-int := (Iff/mp Int32/le-iff-toInt-le moves))
+      (l/have min-le-lc (<= (l/int (min (:leader-commit (:msg step)) (core/last-new-index (:msg step))))
+                            (l/int (:leader-commit (:msg step))))
+        := (by (l/rw [Int32/min-def])
+               (l/by-cases ml (<= (:leader-commit (:msg step)) (core/last-new-index (:msg step))))
+               [(l/rw [(ite-eq-left ml)]) l/omega]
+               [(l/rw [(ite-eq-right ml)]) (l/rw [Int32/le-iff-toInt-le] :at ml) l/omega]))
+      (l/have min-le-ln (<= (l/int (min (:leader-commit (:msg step)) (core/last-new-index (:msg step))))
+                            (l/int (core/last-new-index (:msg step))))
+        := (by (l/rw [Int32/min-def])
+               (l/by-cases ml (<= (:leader-commit (:msg step)) (core/last-new-index (:msg step))))
+               [(l/rw [(ite-eq-left ml)]) (l/exact (Iff/mp Int32/le-iff-toInt-le ml))]
+               [(l/rw [(ite-eq-right ml)]) l/omega]))
+      (l/have down-ok := (dyn-commit-ok-down init nodes G lid (:term (:msg step)) (G (:term (:msg step)))
+                           (:leader-commit (:msg step)) _ lc-ok (by l/omega) min-le-lc))
+      (l/have ag := (cm/agree-down _ _ _ (l/nat (l/int (min (:leader-commit (:msg step)) (core/last-new-index (:msg step)))))
+                      (And/left (And/right spec)) (by l/omega)))
+      (l/exact (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _ grows ext lext (by l/omega) ag down-ok))]
+     ;; commit stays at old commit-index
+     [(l/rw [(ite-eq-right moves)])
+      (l/have ag-g := (dyn-commit-agrees-later init nodes G lid (:current-term (:disk x)) (:term (:msg step))
+                        (L (:id (:disk x))) (:commit-index (:disk x)) (And/left gh) (And/right chains) comp ok term-le g-long))
+      (l/have keeps := (cm/merge-keeps _ _ _ _ _ spec _ ag-g))
+      (l/exact (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _ grows ext lext term-le keeps ok))]]
+    ;; 6. :install-snapshot active
+    [(l/obtain [on-net _] := (dyn-addressed-delivered _ _ step addr del))
+     (l/obtain [_ g-long _ li-pos li-in-g se-eq lt-eq _ _ _ li-ok] := (snap-sent (:msg step) on-net is-snap))
+     (l/obtain [_ _ _ _ eq-t _ _ _ eq-c log-cases] := inst)
+     (l/rw [lx2 eq-t eq-c])
+     (l/have ag-li (cm/agree-to? (dyn-full-step G (L (:id (:disk x))) (:disk x) step) (G (:term (:msg step)))
+                                 (l/nat (l/int (:last-included-index (:msg step)))))
+       := (by (l/obtain (or [found same-t _] [not-keep _]) := log-cases)
+              [(l/rw [(ite-eq-left [found same-t])] :at fs)
+               (l/rw [fs])
+               (l/rw [x-log] :at [found same-t])
+               (l/obtain [_ ea-eq] := (cm/prev-check-lift (L (:id (:disk x))) (:snapshot-index (:disk x))
+                                        (:last-included-index (:msg step)) x-contig x-snap-real found))
+               (l/rw [ea-eq] :at [found same-t])
+               (l/obtain [_ li-in-x at-li] := (cm/prev-real (L (:id (:disk x))) (:last-included-index (:msg step)) x-contig found))
+               (l/rw [at-li] :at same-t)
+               (l/exact (cm/aligned-of-chains G (L (:id (:disk x))) (G (:term (:msg step)))
+                          ((And/left chains) x x-in) ((And/right chains) (:term (:msg step)) g-long)
+                          (l/nat (l/int (:last-included-index (:msg step))))
+                          (by l/omega) li-in-g (by (l/rw [same-t lt-eq se-eq]))))]
+              [(l/rw [(ite-eq-right not-keep)] :at fs)
+               (l/rw [fs])
+               (l/exact [(by (l/rw [List/length-take]) l/omega) li-in-g
+                         (fn [i hi] (by (l/rw [List/getD-eq-getElem?-getD List/getD-eq-getElem?-getD (List/getElem?-take-of-lt (by l/omega))])))])]))
+     (l/exact (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _ grows ext lext (by l/omega) ag-li li-ok))]]})
+
+(l/deflemma mv-dyn-commits
+  "A dynamic move keeps dyn-commits-ok?."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [small (< (+ cap 1) 2147483647)]
+   [inv (dyn-inv? universe init cap nodes G lid L)]
+   [next-L (dyn-next-L? L L2 G (:disk x) step)]
+   [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
+   [next-lid (dyn-next-lid? lid lid2 (es/handled-state (:disk x) step))]
+   [leaders2 (dyn-leaders-ghost? nodes2 G2 lid2 L2)]
+   [snaps2 (dyn-snaps-ok? (+ cap 1) nodes2 L2)]
+   [peers2 (dyn-peers-ok? init nodes2 L2)]
+   [matches2 (dyn-matches-ok? nodes2)]]
+  (dyn-commits-ok? init nodes2 G2 lid2 L2)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/have inv0 := inv)
+    (l/have self := (mv-dyn-commit-self universe init cap nodes nodes2 x step G G2 lid lid2 L L2
+                      mv small inv next-L next-G next-lid leaders2 snaps2 peers2 matches2))
+    (l/obtain [grows _] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [same-id _ _ _] := (dyn-mv-self universe nodes nodes2 x step mv))
+    (l/obtain [ext lext] := (dyn-mv-ext universe init cap nodes nodes2 x step G G2 lid lid2 L L2 mv inv next-L next-G next-lid))
+    (l/obtain [_ _ _ _ _ _ [after-of _ _] _] := mv0)
+    (l/obtain [_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ commits _] := inv0)
+    (l/intro y y-in)
+    (l/obtain (or [y-old y-ne] [y-new _ _]) := (after-of y y-in))
+    [(l/rw [(next-L (:id (:disk y)))])
+     (l/unfold dyn-L-after)
+     (l/rw [(ite-eq-right y-ne)])
+     (l/have ok := (commits y y-old))
+     (l/obtain [_ c-small] := (dyn-commit-ok-len _ _ _ _ _ _ _ ok))
+     (l/exact (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _ grows ext lext (by l/omega) (cm/agree-refl _ _ c-small) ok))]
+    [(l/rw [y-new same-id])
+     (l/exact self)]]})
+
+(l/deflemma mv-dyn-sent
+  "A dynamic move keeps dyn-sent-ok?."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [small (< (+ cap 1) 2147483647)]
+   [inv (dyn-inv? universe init cap nodes G lid L)]
+   [next-L (dyn-next-L? L L2 G (:disk x) step)]
+   [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
+   [next-lid (dyn-next-lid? lid lid2 (es/handled-state (:disk x) step))]
+   [leaders2 (dyn-leaders-ghost? nodes2 G2 lid2 L2)]
+   [snaps2 (dyn-snaps-ok? (+ cap 1) nodes2 L2)]
+   [commits2 (dyn-commits-ok? init nodes2 G2 lid2 L2)]]
+  (dyn-sent-ok? init nodes2 G2 lid2)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/have inv0 := inv)
+    (l/obtain [grows net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [same-id _ _ _] := (dyn-mv-self universe nodes nodes2 x step mv))
+    (l/obtain [ext lext] := (dyn-mv-ext universe init cap nodes nodes2 x step G G2 lid lid2 L L2 mv inv next-L next-G next-lid))
+    (l/obtain [_ _ _ _ _ _ [_ _ [x2 x2-in x2-disk _]] _] := mv0)
+    (l/obtain [_ _ _ _ _ _ _ sent _ _ _ _ _ _ _ _ _] := inv0)
+    (l/intro m hm is-ae)
+    (l/obtain (or old-m new-m) := (net-of m hm))
+    ;; old AppendEntries
+    [(l/obtain [tpos g-long from-lid entries-in prev-in frag lc-ok] := (sent m old-m is-ae))
+     (l/obtain [_ lc-small] := (dyn-commit-ok-len _ _ _ _ _ _ _ lc-ok))
+     (l/refine [tpos (And/left (ext (:term m) 0 g-long)) (by (l/rw [(lext (:term m) g-long)]) (l/exact from-lid))
+                (fn [e e-in] ?_) (fn [one] ?_) frag
+                (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _
+                  grows ext lext (by l/omega)
+                  (cm/agree-symm _ _ _ (cm/agree-ext G G2 _ _ _ ext (cm/agree-refl _ _ lc-small)))
+                  lc-ok)])
+     [(l/obtain [low high at] := (entries-in e e-in))
+      (l/obtain [high2 at2] := (ext (:term m) (l/nat (l/int (:index e))) (by l/omega)))
+      (l/exact [low (by l/omega) (by (l/rw [at2]) (l/exact at))])]
+     [(l/obtain [plow phigh pterm] := (prev-in one))
+      (l/obtain [phigh2 pat2] := (ext (:term m) (l/nat (l/int (:prev-log-index m))) (by l/omega)))
+      (l/exact [plow (by l/omega) (by (l/rw [pat2]) (l/exact pterm))])]]
+    ;; new AppendEntries: leader's append-msg with snapshot boundary!
+    [(l/obtain [ld2 is-append bnd] := (out-ae-boundary (:disk x) step m new-m is-ae))
+     (l/obtain [tpos x2-lid x2-g] := (leaders2 x2 x2-in (by (l/rw [x2-disk]) (l/exact ld2))))
+     (l/obtain [contig2 _ snap-real2 snap-small2 _ log-is2 _ _] := (snaps2 x2 x2-in))
+     (l/have self-c := (commits2 x2 x2-in))
+     (l/rw [x2-disk] :at [tpos x2-lid x2-g contig2 snap-real2 snap-small2 log-is2 self-c])
+     (l/rw [same-id] :at [x2-lid x2-g contig2 snap-small2 log-is2 self-c])
+     (l/obtain [term-is entries-of prev-of lc-of] := (cm/append-msg-shape (es/handled-state (:disk x) step) (:to m)))
+     (l/have from-is (= (:from m) (:id (es/handled-state (:disk x) step)))
+       := (by (l/rw [is-append]) (l/simp [cluster/append-msg core/append-request])))
+     (l/rw [(<- is-append)] :at [term-is entries-of prev-of lc-of])
+     (l/have dc := (lm/drop-contig-from 0 (L2 (:id (:disk x))) (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step)))) contig2))
+     (l/simp :only [Nat/zero-add] :at dc)
+     (l/have frag (lm/ae-frag? m)
+       := (by (l/rw [is-append])
+              (l/exact (lm/append-msg-frag-from (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step))))
+                         (es/handled-state (:disk x) step) (:to m)
+                         (by (l/rw [log-is2]) (l/exact dc))
+                         (by (l/obtain (or z gt) := bnd) [(l/exact (Or/inl (by l/omega)))] [(l/exact (Or/inr (by l/omega)))])))))
+     (l/rw [term-is (<- x2-g)])
+     (l/refine [tpos (by l/omega) (by (l/rw [from-is same-id]) (l/exact x2-lid))
+                (fn [e e-in] ?_) (fn [one] ?_) frag (by (l/rw [lc-of]) (l/exact self-c))])
+     ;; entries in G2
+     [(l/have in-ret := (entries-of e e-in))
+      (l/rw [log-is2] :at in-ret)
+      (l/obtain [j j-in at-j idx-j] := (lm/contig-index _ contig2 e (List/mem-of-mem-drop in-ret)))
+      (l/refine [(by l/omega) (by l/omega) ?_])
+      (l/have eq-j (= (l/nat (l/int (:index e))) j) := (by l/omega))
+      (l/rw [eq-j])
+      (l/exact at-j)]
+     ;; prev-log-term >= 1 -> in G2
+     [(l/rw [prev-of] :at one)
+      (l/rw [log-is2] :at [prev-of one])
+      (l/by-cases in-ret (and (<= (l/int (:snapshot-index (es/handled-state (:disk x) step))) (l/int (:prev-log-index m)))
+                              (< (l/int (:prev-log-index m)) (l/len (L2 (:id (:disk x)))))))
+      [(l/obtain [ge-s lt-l] := in-ret)
+       (l/rw [(cm/drop-entry-at _ _ _ contig2 (by l/omega))
+              (lm/entry-at-contig _ contig2 (l/nat (l/int (:prev-log-index m))) (by l/omega) (:prev-log-index m) (by l/omega))]
+         :at prev-of)
+       (l/exact [(by l/omega) lt-l (Eq/symm prev-of)])]
+      [l/exfalso
+       (l/have out-ret (or (< (l/int (:prev-log-index m)) (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step)))))
+                           (<= (+ (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step))))
+                                  (l/len (List/drop (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step))))
+                                                    (L2 (:id (:disk x))))))
+                               (l/int (:prev-log-index m))))
+         := (by (l/rw [List/length-drop])
+                (l/by-cases lt (< (l/int (:prev-log-index m)) (l/int (:snapshot-index (es/handled-state (:disk x) step)))))
+                [(l/exact (Or/inl (by l/omega)))]
+                [(l/exact (Or/inr (by (l/by-cases small2 (< (l/int (:prev-log-index m)) (l/len (L2 (:id (:disk x))))))
+                                      [(l/exact (absurd [(by l/omega) small2] in-ret))]
+                                      [l/omega])))]))
+       (l/rw [(lm/entry-at-contig-out-from _ _ dc _ out-ret)] :at one)
+       (l/simp [core/missing-entry core/entry] :at one)]]]]})
+
+(l/deflemma mv-dyn-snap-sent
+  "A dynamic move keeps dyn-snap-sent-ok?."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [small (< (+ cap 1) 2147483647)]
+   [inv (dyn-inv? universe init cap nodes G lid L)]
+   [next-L (dyn-next-L? L L2 G (:disk x) step)]
+   [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
+   [next-lid (dyn-next-lid? lid lid2 (es/handled-state (:disk x) step))]
+   [leaders2 (dyn-leaders-ghost? nodes2 G2 lid2 L2)]
+   [snaps2 (dyn-snaps-ok? (+ cap 1) nodes2 L2)]
+   [peers2 (dyn-peers-ok? init nodes2 L2)]
+   [commits2 (dyn-commits-ok? init nodes2 G2 lid2 L2)]]
+  (dyn-snap-sent-ok? init nodes2 G2 lid2)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/have inv0 := inv)
+    (l/obtain [grows net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [same-id _ _ _] := (dyn-mv-self universe nodes nodes2 x step mv))
+    (l/obtain [ext lext] := (dyn-mv-ext universe init cap nodes nodes2 x step G G2 lid lid2 L L2 mv inv next-L next-G next-lid))
+    (l/obtain [_ _ _ _ _ _ [_ _ [x2 x2-in x2-disk _]] _] := mv0)
+    (l/obtain [_ _ _ _ _ _ _ _ snap-sent _ _ _ _ _ _ _ _] := inv0)
+    (l/intro m hm is-snap)
+    (l/obtain (or old-m new-m) := (net-of m hm))
+    ;; old InstallSnapshot
+    [(l/obtain [tpos g-long from-lid li-pos li-in-g se-eq lt-eq cmds-eq sc-eq sc-val li-ok] := (snap-sent m old-m is-snap))
+     (l/have g-ext := (cm/agree-ext G G2 (G (:term m)) (:term m) (l/nat (l/int (:last-included-index m)))
+                        ext (cm/agree-refl _ _ li-in-g)))
+     (l/obtain [li-in-g2 at-li] := (ext (:term m) (l/nat (l/int (:last-included-index m))) li-in-g))
+     (l/refine [tpos (And/left (ext (:term m) 0 g-long)) (by (l/rw [(lext (:term m) g-long)]) (l/exact from-lid))
+                li-pos li-in-g2 ?_ ?_ ?_ ?_ sc-val
+                (dyn-commit-ok-ext init nodes nodes2 G G2 lid lid2 _ _ _ _ _
+                  grows ext lext (by l/omega) (cm/agree-symm _ _ _ g-ext) li-ok)])
+     [(l/rw [se-eq at-li])]
+     [(l/rw [lt-eq])]
+     [(l/rw [cmds-eq (cm/take-eq-of-agree _ _ _ g-ext)])]
+     [(l/rw [sc-eq (cfg-at-of-agree init _ _ _ g-ext)])]]
+    ;; new InstallSnapshot: leader's install-snapshot-msg with snapshot-index > 0 -> snapshot-config valid!
+    [(l/obtain (or [_ is-append] [ld2 snap-pos is-is] [_ _ is-rv] [_ _ is-vote] [_ _ is-ack] [_ _ is-is-ack])
+       := (cm/out-cases (:disk x) step m new-m))
+     [(l/rw [is-append] :at is-snap) (l/simp [cluster/append-msg core/append-request] :at is-snap)]
+     [(l/have m-from (= (:from m) (:id (es/handled-state (:disk x) step)))
+        :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
+      (l/have m-term (= (:term m) (:current-term (es/handled-state (:disk x) step)))
+        :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
+      (l/have m-li (= (:last-included-index m) (:snapshot-index (es/handled-state (:disk x) step)))
+        :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
+      (l/have m-lt (= (:last-included-term m) (:snapshot-term (es/handled-state (:disk x) step)))
+        :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
+      (l/have m-se (= (:snapshot-entry m)
+                      (core/entry-at (:log (es/handled-state (:disk x) step))
+                                     (:snapshot-index (es/handled-state (:disk x) step))))
+        :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
+      (l/have m-cmds (= (:snapshot-commands m) (:snapshot-commands (es/handled-state (:disk x) step)))
+        :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
+      (l/have m-sc (= (:snapshot-config m) (:snapshot-config (es/handled-state (:disk x) step)))
+        :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
+      (l/obtain [tpos x2-lid x2-g] := (leaders2 x2 x2-in (by (l/rw [x2-disk]) (l/exact ld2))))
+      (l/obtain [contig2 _ snap-real2 snap-small2 snap-le2 log-is2 sterm-is2 cmds-is2] := (snaps2 x2 x2-in))
+      (l/obtain [_ x2-sc _ _] := (peers2 x2 x2-in))
+      (l/have self-c := (commits2 x2 x2-in))
+      (l/rw [x2-disk] :at [tpos x2-lid x2-g contig2 snap-real2 snap-small2 snap-le2 log-is2 sterm-is2 cmds-is2 x2-sc self-c])
+      (l/rw [same-id] :at [x2-lid x2-g contig2 snap-small2 log-is2 sterm-is2 cmds-is2 x2-sc self-c])
+      (l/obtain (or [_ si0] [sc-cfg sc-val]) := x2-sc)
+      [l/exfalso (l/rw [si0] :at snap-pos) (l/simp :at snap-pos)]
+      [(l/have se-at (= (core/entry-at (:log (es/handled-state (:disk x) step)) (:snapshot-index (es/handled-state (:disk x) step)))
+                        (nth (L2 (:id (:disk x))) (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step))))))
+         := (by (l/rw [log-is2
+                       (cm/drop-entry-at (L2 (:id (:disk x))) (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step))))
+                                         (:snapshot-index (es/handled-state (:disk x) step)) contig2 (by l/omega))
+                       (lm/entry-at-contig _ contig2 (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step))))
+                                           snap-small2 (:snapshot-index (es/handled-state (:disk x) step)) (by l/omega))])))
+       (l/rw [m-from m-term m-li m-lt m-se m-cmds m-sc (<- x2-g)])
+       (l/refine [tpos (by l/omega) (by (l/rw [same-id]) (l/exact x2-lid))
+                  snap-pos snap-small2 se-at (by (l/rw [se-at]) (l/exact sterm-is2))
+                  cmds-is2 sc-cfg sc-val
+                  (dyn-commit-ok-down init nodes2 G2 lid2 (:current-term (es/handled-state (:disk x) step))
+                    (L2 (:id (:disk x))) (:commit-index (es/handled-state (:disk x) step))
+                    (:snapshot-index (es/handled-state (:disk x) step))
+                    self-c snap-real2 snap-le2)])]]
+     [(l/rw [is-rv] :at is-snap) (l/simp [cluster/request-vote-msg core/vote-request] :at is-snap)]
+     [(l/rw [is-vote] :at is-snap) (l/simp [core/handle-request-vote core/reply-vote] :at is-snap)]
+     [(l/rw [is-ack cm/ae-reply-type] :at is-snap) (l/simp :at is-snap)]
+     [(l/rw [is-is-ack (And/left (cs/install-snapshot-reply-shape _ _))] :at is-snap) (l/simp :at is-snap)]]]})
