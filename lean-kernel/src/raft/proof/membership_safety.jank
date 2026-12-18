@@ -2676,20 +2676,24 @@
                                                   (L (:id (:disk y))))))))))
 
 (l/defprop dyn-peers-ok?
-  "Each node's active :peers and :snapshot-config are either standby (both [],
-  snapshot-index = 0, no config entry in L id) or configured (active-config of
-  L id and cfg-at snap-idx of L id, both valid-cfg?)."
+  "Each node's :peers equals active-config of :snapshot-config and :log; its
+  :snapshot-config is either [] (standby prefix: no config entry in L at <= snap)
+  or cfg-at init L snap (valid); while :peers = [] the node is a :follower; and
+  whenever :peers != [], :peers = active-config init L and is valid-cfg?."
   [[init [:vec :i32]] [nodes [:vec Node]] [L [:fn :i32 [:vec Entry]]]]
   (l/forall [y :in nodes]
-    (or (and (= (:peers (:disk y)) [])
-             (= (:snapshot-config (:disk y)) [])
-             (= (:snapshot-index (:disk y)) 0)
-             (l/forall [e :in (L (:id (:disk y)))] (not (= (core/config-entry? e) true))))
-        (and (= (:peers (:disk y)) (core/active-config init (L (:id (:disk y)))))
-             (= (:snapshot-config (:disk y))
-                (cfg-at init (L (:id (:disk y))) (l/nat (l/int (:snapshot-index (:disk y))))))
-             (valid-cfg? (:peers (:disk y)))
-             (valid-cfg? (:snapshot-config (:disk y)))))))
+    (and (= (:peers (:disk y)) (core/active-config (:snapshot-config (:disk y)) (:log (:disk y))))
+         (or (and (= (:snapshot-config (:disk y)) [])
+                  (l/forall [i :nat]
+                    (l/implies (<= i (l/nat (l/int (:snapshot-index (:disk y)))))
+                      (not (= (core/config-entry? (nth (L (:id (:disk y))) i)) true)))))
+             (and (= (:snapshot-config (:disk y))
+                     (cfg-at init (L (:id (:disk y))) (l/nat (l/int (:snapshot-index (:disk y))))))
+                  (valid-cfg? (:snapshot-config (:disk y)))))
+         (l/implies (= (:peers (:disk y)) []) (= (:role (:disk y)) :follower))
+         (l/implies (not= (:peers (:disk y)) [])
+           (and (= (:peers (:disk y)) (core/active-config init (L (:id (:disk y)))))
+                (valid-cfg? (:peers (:disk y))))))))
 
 (l/defprop dyn-sent-ok?
   "Every AppendEntries on the network is from lid term (term > 0), cut from
@@ -3381,19 +3385,28 @@
      (l/rw [(<- eq)])
      (l/unfold boot-L)
      (l/by-cases in-init (= (core/member? init id) true))
-     [l/right
-      (l/have c0 (= (cfg-at init (core/initial-log) 0) init)
+     [(l/have c0 (= (cfg-at init (core/initial-log) 0) init)
         := (cfg-at-zero init (core/initial-log) (by (l/simp [core/initial-log])) (by (l/simp [core/initial-log core/config-entry? core/entry]))))
       (l/have ac (= (core/active-config init (core/initial-log)) init)
         := (by (l/rw [(<- (cfg-at-end init (core/initial-log) (by (l/simp [core/initial-log]))))])
                (l/simp [core/initial-log])
                (l/exact c0)))
       (l/refine [(by (l/simp [in-init core/new-state ac]))
-                 (by (l/simp [in-init core/new-state]) (l/exact (Eq/symm c0)))
-                 (by (l/simp [in-init core/new-state]) (l/exact init-valid))
-                 (by (l/simp [in-init core/new-state]) (l/exact init-valid))])]
-     [l/left
-      (l/simp [in-init core/new-state core/initial-log core/config-entry? core/entry])]]
+                 (Or/inr [(by (l/simp [in-init core/new-state]) (l/exact (Eq/symm c0)))
+                          (by (l/simp [in-init core/new-state]) (l/exact init-valid))])
+                 (fn [_] (by (l/simp [in-init core/new-state])))
+                 (fn [_] [(by (l/simp [in-init core/new-state ac]))
+                          (by (l/simp [in-init core/new-state]) (l/exact init-valid))])])]
+     [(l/have ac0 (= (core/active-config [] (core/initial-log)) [])
+        := (by (l/simp [core/active-config core/initial-log core/config-entry? core/entry])))
+      (l/refine [(by (l/simp [in-init core/new-state ac0]))
+                 (Or/inl [(by (l/simp [in-init core/new-state]))
+                          (fn [i hi] (by (l/simp [in-init core/new-state] :at hi)
+                                         (l/have iz (= i 0) := (by l/omega))
+                                         (l/rw [iz])
+                                         (l/simp [core/initial-log core/config-entry? core/entry])))])
+                 (fn [_] (by (l/simp [in-init core/new-state])))
+                 (fn [ne] (by (l/simp [in-init core/new-state] :at ne)))])]]
     ;; 8. dyn-sent-ok?
     [(l/intro m hm) (l/rw [net-empty] :at hm) (l/simp :at hm)]
     ;; 9. dyn-snap-sent-ok?
@@ -5404,10 +5417,7 @@
     (l/have not-standby
       (l/implies (not= (:peers (:disk x)) [])
         (= (:peers (:disk x)) (core/active-config init (L (:id (:disk x))))))
-      := (fn [ne]
-           (by (l/obtain (or [ep _] [p-eq _]) := (peers x x-in))
-               [(l/exact (absurd ep ne))]
-               [(l/exact p-eq)])))
+      := (fn [ne] (And/left ((And/right (And/right (And/right (peers x x-in)))) ne))))
     (l/obtain (or [tk nld mem maj t-up votes-is] [del vr was-cand tm gr mem maj same-t votes-is]) := how)
     ;; Case 1: :tick singleton
     [(l/have id-in-p := (Iff/mp (ss/member-iff (:peers (:disk x)) (:id (:disk x))) mem))
@@ -5606,3 +5616,838 @@
        (l/rw [t-eq] :at gt-pos)
        l/omega]]
      [(l/rw [(ite-eq-right cond)])]]]})
+
+;; ---------------------------------------------------------------------------
+;; Batch 4C-2a: leaders-ghost, ghost-led, terms, asked, matches.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma leader-peers-eq
+  "Under dyn-peers-ok?, any non-follower (leader or candidate) has non-empty
+  :peers equal to active-config init (L id) and valid-cfg?."
+  [[init [:vec :i32]] [nodes [:vec Node]] [L [:fn :i32 [:vec Entry]]] [y Node]
+   [peers (dyn-peers-ok? init nodes L)]
+   [y-in (l/in? y nodes)]
+   [nf (not= (:role (:disk y)) :follower)]]
+  (and (not= (:peers (:disk y)) [])
+       (= (:peers (:disk y)) (core/active-config init (L (:id (:disk y)))))
+       (valid-cfg? (:peers (:disk y))))
+  {:proof
+   [(l/obtain [_ _ f-of ne-ok] := (peers y y-in))
+    (l/have p-ne (not= (:peers (:disk y)) []) := (fn [ep] (nf (f-of ep))))
+    (l/obtain [eq val] := (ne-ok p-ne))
+    (l/exact [p-ne eq val])]})
+
+(l/deflemma mv-dyn-leaders-ghost
+  "A dynamic move keeps dyn-leaders-ghost?."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [inv (dyn-inv? universe init cap nodes G lid L)]
+   [next-L (dyn-next-L? L L2 G (:disk x) step)]
+   [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
+   [next-lid (dyn-next-lid? lid lid2 (es/handled-state (:disk x) step))]]
+  (dyn-leaders-ghost? nodes2 G2 lid2 L2)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/have inv0 := inv)
+    (l/obtain [same-id _ _ _] := (dyn-mv-self universe nodes nodes2 x step mv))
+    (l/obtain [_ _ _ x-in _ _ [after-of _ _] _] := mv0)
+    (l/obtain [_ _ _ leaders _ snaps _ _ _ _ _ _ _ _ _ _ _] := inv0)
+    (l/intro y y-in y-ld)
+    (l/obtain (or [y-old y-ne] [y-new _ _]) := (after-of y y-in))
+    ;; Other node y != x
+    [(l/obtain [yt-pos y-lid y-g] := (leaders y y-old y-ld))
+     (l/have ly2 (= (L2 (:id (:disk y))) (L (:id (:disk y))))
+       := (by (l/rw [(next-L (:id (:disk y)))]) (l/simp [dyn-L-after y-ne])))
+     (l/have not-x-same (not (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                                  (= (:current-term (:disk y)) (:current-term (es/handled-state (:disk x) step)))))
+       := (fn [[x-ld2 eq-t]]
+            (by (l/by-cases stayed (and (= (:role (:disk x)) :leader)
+                                        (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))))
+                [(l/obtain [x-was same-t] := stayed)
+                 (l/obtain [_ x-lid _] := (leaders x x-in x-was))
+                 (l/rw [eq-t same-t] :at y-lid)
+                 (l/exact (y-ne (by (l/rw [y-lid (<- x-lid)]))))]
+                [(l/obtain [_ _ gt0 _] := (dyn-mv-new-leader universe init cap nodes nodes2 x step G lid L mv inv x-ld2 stayed))
+                 (l/obtain [_ _ _ ys-lt _] := (snaps y y-old))
+                 (l/rw [(<- eq-t) (<- y-g)] :at gt0)
+                 l/omega])))
+     (l/rw [(next-G (:current-term (:disk y))) (next-lid (:current-term (:disk y))) ly2])
+     (l/unfold cm/ghost-after dyn-lid-after)
+     (l/rw [(ite-eq-right not-x-same) (ite-eq-right not-x-same)])
+     (l/exact [yt-pos y-lid y-g])]
+    ;; Moved node y = x2
+    [(l/rw [y-new] :at [y-ld :goal])
+     (l/rw [(next-G (:current-term (es/handled-state (:disk x) step)))
+            (next-lid (:current-term (es/handled-state (:disk x) step)))])
+     (l/unfold cm/ghost-after dyn-lid-after)
+     (l/rw [(ite-eq-left [y-ld rfl]) (ite-eq-left [y-ld rfl]) same-id])
+     (l/refine [?_ rfl rfl])
+     (l/by-cases stayed (and (= (:role (:disk x)) :leader)
+                             (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))))
+     [(l/obtain [x-was same-t] := stayed)
+      (l/rw [same-t])
+      (l/exact (And/left (leaders x x-in x-was)))]
+     [(l/obtain [t-pos _] := (dyn-mv-new-leader universe init cap nodes nodes2 x step G lid L mv inv y-ld stayed))
+      (l/exact t-pos)]]]})
+
+(l/deflemma mv-dyn-ghost-led
+  "A dynamic move keeps dyn-ghost-led?."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]]
+   [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [inv (dyn-inv? universe init cap nodes G lid L)]
+   [next-L (dyn-next-L? L L2 G (:disk x) step)]
+   [next-G (dyn-next-ghost? G G2 (es/handled-state (:disk x) step) (L2 (:id (:disk x))))]
+   [next-lid (dyn-next-lid? lid lid2 (es/handled-state (:disk x) step))]]
+  (dyn-ghost-led? universe init nodes2 G2 lid2)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/have inv0 := inv)
+    (l/obtain [grows net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [same-id term-up only-new only-old] := (dyn-mv-self universe nodes nodes2 x step mv))
+    (l/obtain [u-nd [same-ids all-ok] [same-ids2 all-ok2] x-in addr _ [after-of _ _] _] := mv0)
+    (l/obtain [_ gh led leaders chains snaps _ sent snap-sent _ _ _ _ _ _ _ [terms ns _]] := inv0)
+    (l/have x-in-u (l/in? (:id (:disk x)) universe)
+      := (by (l/obtain [[x-md _ _ _] _ _] := (all-ok x x-in))
+             (l/rw [(<- same-ids)])
+             (l/exact (Iff/mpr List/mem-map [x x-in (by (l/rw [x-md]))]))))
+    (l/have lx2 (= (L2 (:id (:disk x))) (dyn-full-step G (L (:id (:disk x))) (:disk x) step))
+      := (by (l/rw [(next-L (:id (:disk x)))]) (l/simp [dyn-L-after])))
+    (l/have ld2-pos (l/implies (= (:role (es/handled-state (:disk x) step)) :leader)
+                      (< 0 (:current-term (es/handled-state (:disk x) step))))
+      := (fn [ld2]
+           (by (l/by-cases stayed (and (= (:role (:disk x)) :leader)
+                                       (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))))
+               [(l/obtain [was same-t] := stayed) (l/rw [same-t]) (l/exact (And/left (leaders x x-in was)))]
+               [(l/exact (And/left (dyn-mv-new-leader universe init cap nodes nodes2 x step G lid L mv inv ld2 stayed)))])))
+    (l/refine [?_ (fn [t t-pos] ?_)])
+    ;; lid2 0 = 0
+    [(l/rw [(next-lid 0)])
+     (l/unfold dyn-lid-after)
+     (l/have ne0 (not (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                           (= 0 (:current-term (es/handled-state (:disk x) step)))))
+       := (fn [[ld2 z]] (by (l/have h := (ld2-pos ld2)) l/omega)))
+     (l/rw [(ite-eq-right ne0)])
+     (l/exact (And/left led))]
+    ;; t > 0
+    [(l/rw [(next-G t) (next-lid t)])
+     (l/unfold cm/ghost-after dyn-lid-after)
+     (l/by-cases at-x (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                           (= t (:current-term (es/handled-state (:disk x) step)))))
+     ;; Case 1: x2 leads term t!
+     [(l/rw [(ite-eq-left at-x) (ite-eq-left at-x) same-id])
+      (l/obtain [ld2 t-eq] := at-x)
+      (l/have no-grant-out (l/forall [m :in (s/network nodes2)]
+                             (l/implies (cm/out? (:disk x) step m) (not (ss/granted? m t (:to m) (:id (:disk x))))))
+        := (fn [m _ out [m-ty m-gr _ _ _]]
+             (by (l/obtain (or [_ is-ae] [_ _ is-is] [_ _ is-rv] [del rv is-rep] [_ _ is-rep] [_ _ is-rep])
+                   := (cm/out-cases (:disk x) step m out))
+                 [(l/rw [is-ae] :at m-ty) (l/simp [cluster/append-msg core/append-request] :at m-ty)]
+                 [(l/rw [is-is] :at m-ty) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at m-ty)]
+                 [(l/rw [is-rv] :at m-ty) (l/simp [cluster/request-vote-msg core/vote-request] :at m-ty)]
+                 [(l/obtain [ntk nsub nsubc ncmp nap nrp] := del)
+                  (l/rw [is-rep] :at m-gr)
+                  (l/have gr (= (core/vote-grant-condition? (:disk x) (:msg step)) true)
+                    := (by (l/simp [core/handle-request-vote core/reply-vote core/request-vote-granted?] :at m-gr) (l/simp [m-gr])))
+                  (l/simp [es/handled-state ntk nsub nsubc ncmp nap nrp rv core/handle-request-vote core/request-vote-state gr] :at ld2)]
+                 [(l/rw [is-rep] :at m-ty) (l/rw [cm/ae-reply-type] :at m-ty) (l/simp :at m-ty)]
+                 [(l/rw [is-rep] :at m-ty) (l/unfold core/handle-install-snapshot core/install-snapshot-reply core/reply-append :at m-ty)
+                  (l/dsimp :at m-ty) (l/split :at m-ty) [(l/simp :at m-ty)] [(l/simp :at m-ty)]])))
+      (l/have y-term-ok (l/forall [y :in nodes2]
+                          (l/implies (= (:id (:disk y)) (:id (:disk x)))
+                            (and (<= t (:current-term (:disk y)))
+                                 (l/implies (= (:current-term (:disk y)) t)
+                                   (and (= (:role (:disk y)) :leader)
+                                        (= (:voted-for (:disk y)) (:id (:disk x))))))))
+        := (fn [y y-in y-id]
+             (by (l/have y-is := (only-new y y-in y-id))
+                 (l/obtain [[_ _ _ y-self] _ _] := (all-ok2 y y-in))
+                 (l/rw [y-is] :at [y-self :goal])
+                 (l/refine [(by l/omega) (fn [_] [ld2 (by (l/rw [(<- same-id)]) (l/exact (And/left (y-self (Or/inr ld2)))))])]))))
+      (l/by-cases stayed (and (= (:role (:disk x)) :leader)
+                              (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))))
+      ;; Subcase 1a: x stayed leader in term t!
+      [(l/obtain [was same-t] := stayed)
+       (l/obtain [_ x-lid lx-is-g] := (leaders x x-in was))
+       (l/have gt-pos (< 0 (l/len (G t)))
+         := (by (l/obtain [_ _ _ xl _] := (snaps x x-in)) (l/rw [t-eq same-t (<- lx-is-g)]) l/omega))
+       (l/obtain [_ old-el old-novote _] := (And/right ((And/right led) t t-pos) gt-pos))
+       (l/rw [t-eq same-t (<- x-lid)] :at [old-el old-novote])
+       (l/have bcfg-eq (= (base-cfg init (L2 (:id (:disk x))) t) (base-cfg init (G t) t))
+         := (by (l/rw [lx2 t-eq same-t (<- lx-is-g)])
+                (l/obtain (or [_ _ _ _ _ _ _ fs] rest) := (dyn-handled-log-commit G (L (:id (:disk x))) (:disk x) step))
+                [(l/rw [fs])]
+                (l/obtain (or [_ _ _ _ _ _ _ _ _ _ _ fs _] rest) := rest)
+                [(l/rw [fs])]
+                (l/obtain (or app rest) := rest)
+                [(l/obtain [_ _ _ _ _ _ _ _ _ fs e-term _] := (dyn-handled-append-spec G (L (:id (:disk x))) (:disk x) step app))
+                 (l/rw [fs])
+                 (l/exact (base-cfg-snoc-same-term init (L (:id (:disk x))) (dyn-fresh-entry (:disk x) step) (:current-term (:disk x)) e-term))]
+                (l/obtain (or [_ _ fs] rest) := rest)
+                [(l/rw [fs])]
+                (l/obtain (or [_ _ is-f _] [_ _ is-f _]) := rest)
+                [(l/rw [is-f] :at ld2) (l/simp :at ld2)]
+                [(l/rw [is-f] :at ld2) (l/simp :at ld2)]))
+       (l/refine [(fn [z] (by (l/have h := (And/left (And/left (dyn-mv-ext universe init cap nodes nodes2 x step G G2 lid lid2 L L2 mv inv next-L next-G next-lid) t 0 gt-pos)))
+                              (l/rw [(next-G t)] :at h) (l/unfold cm/ghost-after :at h) (l/rw [(ite-eq-left [ld2 t-eq])] :at h) l/omega))
+                  (fn [_] [x-in-u
+                           (by (l/rw [bcfg-eq]) (l/exact (ss/elected-mono _ _ _ _ _ (by (l/rw [t-eq same-t]) (l/exact old-el)) grows)))
+                           (fn [m hm gr]
+                             (by (l/obtain (or old-m new-m) := (net-of m hm))
+                                 [(l/exact (old-novote m old-m (by (l/rw [t-eq same-t] :at gr) (l/exact gr))))]
+                                 [(l/exact (absurd gr (no-grant-out m hm new-m)))]))
+                           y-term-ok])])]
+      ;; Subcase 1b: x newly became leader in term t!
+      [(l/obtain [t-pos2 p-eq gt0 lid0 vp q-voted _ xs-lt]
+         := (dyn-mv-new-leader universe init cap nodes nodes2 x step G lid L mv inv ld2 stayed))
+       (l/obtain [_ _ _ _ full-same _ how]
+         := (dyn-new-leader-shape G (L (:id (:disk x))) (:disk x) step ld2 stayed))
+       (l/have lx2-eq (= (L2 (:id (:disk x))) (L (:id (:disk x)))) := (by (l/rw [lx2 full-same])))
+       (l/have bcfg-eq (= (base-cfg init (L2 (:id (:disk x))) t) (core/active-config init (L (:id (:disk x)))))
+         := (by (l/rw [lx2-eq])
+                (l/unfold base-cfg)
+                (l/have flt-eq (= (filter (fn [e] (< (:term e) t)) (L (:id (:disk x)))) (L (:id (:disk x))))
+                  := (by (l/simp)
+                         (l/intro e he)
+                         (l/obtain [i ilt eq-e] := (List/getElem-of-mem he))
+                         (l/have lt := (xs-lt i ilt))
+                         (l/rw [List/getD-eq-getElem?-getD (List/getElem?-eq-getElem ilt)] :at lt)
+                         (l/simp [eq-e] :at lt)
+                         (l/rw [t-eq])
+                         (l/exact lt)))
+                (l/rw [flt-eq])))
+       (l/obtain [q-nd q-sub q-len] := (And/left vp))
+       (l/have el-new (ss/elected-in? (s/network nodes2) (base-cfg init (L2 (:id (:disk x))) t) (:id (:disk x)) t)
+         := (by (l/rw [bcfg-eq])
+                (l/refine [(core/distinct-votes (:votes (es/handled-state (:disk x) step))) q-nd q-sub q-len (fn [v hv] ?_)])
+                (l/obtain (or is-x [m m-net m-gr]) := (q-voted v hv))
+                [(l/exact (Or/inl is-x))]
+                [(l/exact (Or/inr [m (grows m m-net) (by (l/rw [t-eq]) (l/exact m-gr))]))]))
+       (l/have old-novote (l/forall [m :in (s/network nodes)]
+                            (l/implies (ss/granted? m t (:to m) (:id (:disk x))) (= (:to m) (:id (:disk x)))))
+         := (fn [m hm [m-ty m-gr m-t m-to m-from]]
+              (by (l/obtain (or [tk _ _ _ t-up _] [_ _ was-cand _ _ _ _ same-t _]) := how)
+                  [(l/have tm := (terms m hm x x-in (Eq/symm m-from)))
+                   l/omega]
+                  [(l/obtain [[_ _ [_ x-bk] x-self] _ _] := (all-ok x x-in))
+                   (l/obtain [x-vf _] := (x-self (Or/inl was-cand)))
+                   (l/obtain [z z-in z-sent] := (Iff/mp (ss/mem-network _ _) hm))
+                   (l/obtain [_ z-from _] := (all-ok z z-in))
+                   (l/have zx (= z x) := (only-old z z-in (by (l/rw [(<- (z-from m z-sent)) m-from]))))
+                   (l/rw [zx] :at z-sent)
+                   (l/have bk := (x-bk m z-sent))
+                   (l/unfold cs/backed? :at bk)
+                   (l/simp [c/vote-of m-ty m-gr m-t x-vf (by l/omega)] :at bk)
+                   (l/exact (Eq/symm ((And/left (And/right bk)) (by l/omega))))])))
+       (l/refine [(fn [z] (by (l/obtain [_ _ _ xl _] := (snaps x x-in)) (l/rw [lx2-eq] :at z) l/omega))
+                  (fn [_] [x-in-u el-new
+                           (fn [m hm gr]
+                             (by (l/obtain (or old-m new-m) := (net-of m hm))
+                                 [(l/exact (old-novote m old-m gr))]
+                                 [(l/exact (absurd gr (no-grant-out m hm new-m)))]))
+                           y-term-ok])])]]
+     ;; Case 2: x2 does NOT lead term t!
+     [(l/rw [(ite-eq-right at-x) (ite-eq-right at-x)])
+      (l/obtain [old-z old-pos] := ((And/right led) t t-pos))
+      (l/refine [old-z (fn [gt-pos] ?_)])
+      (l/obtain [l-u old-el old-novote old-term] := (old-pos gt-pos))
+      (l/refine [l-u (ss/elected-mono _ _ _ _ _ old-el grows) (fn [m hm gr] ?_) (fn [y y-in y-id] ?_)])
+      ;; no-other-vote
+      [(l/obtain (or old-m new-m) := (net-of m hm))
+       [(l/exact (old-novote m old-m gr))]
+       [(l/obtain [m-ty m-gr m-t _ m-from] := gr)
+        (l/obtain (or [_ is-ae] [_ _ is-is] [_ _ is-rv] [del rv is-rep] [_ _ is-rep] [_ _ is-rep])
+          := (cm/out-cases (:disk x) step m new-m))
+        [(l/rw [is-ae] :at m-ty) (l/simp [cluster/append-msg core/append-request] :at m-ty)]
+        [(l/rw [is-is] :at m-ty) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at m-ty)]
+        [(l/rw [is-rv] :at m-ty) (l/simp [cluster/request-vote-msg core/vote-request] :at m-ty)]
+        [(l/rw [is-rep] :at [m-gr m-t m-from])
+         (l/have x-from (= (:id (:disk x)) (lid t))
+           := (by (l/simp [core/handle-request-vote core/reply-vote] :at m-from) (l/exact m-from)))
+         (l/obtain [le-x eq-x] := (old-term x x-in x-from))
+         (l/obtain [x-le t-eq _ _] := (cm/vote-granted (:disk x) (:msg step) m-gr))
+         (l/have xt (= (:current-term (:disk x)) t) := (by l/omega))
+         (l/obtain [x-ld x-vf] := (eq-x xt))
+         (l/have gr-ok (= (core/vote-grant-condition? (:disk x) (:msg step)) true)
+           := (by (l/simp [core/handle-request-vote core/reply-vote core/request-vote-granted?] :at m-gr) (l/simp [m-gr])))
+         (l/have tm-eq (= (:term (:msg step)) (:current-term (:disk x))) := (by l/omega))
+         (l/obtain [ntk nsub nsubc ncmp nap nrp] := del)
+         (l/have s2-t (= (:current-term (es/handled-state (:disk x) step)) t)
+           := (by (l/simp [es/handled-state ntk nsub nsubc ncmp nap nrp rv core/handle-request-vote core/request-vote-state gr-ok core/vote-advance-state core/vote-next-term tm-eq xt])))
+         (l/have still-ld := (dyn-mv-stays-leader universe init nodes nodes2 x step G lid L mv leaders sent snap-sent ns x-ld (by l/omega)))
+         (l/exact (absurd [still-ld (Eq/symm s2-t)] at-x))]
+        [(l/rw [is-rep] :at m-ty) (l/rw [cm/ae-reply-type] :at m-ty) (l/simp :at m-ty)]
+        [(l/rw [is-rep] :at m-ty) (l/unfold core/handle-install-snapshot core/install-snapshot-reply core/reply-append :at m-ty)
+         (l/dsimp :at m-ty) (l/split :at m-ty) [(l/simp :at m-ty)] [(l/simp :at m-ty)]]]]
+      ;; lid-term
+      [(l/obtain (or [y-old _] [y-new _ _]) := (after-of y y-in))
+       [(l/exact (old-term y y-old y-id))]
+       [(l/rw [y-new] :at [y-id :goal])
+        (l/rw [same-id] :at y-id)
+        (l/obtain [le-x eq-x] := (old-term x x-in y-id))
+        (l/refine [(by l/omega) (fn [eq-t] ?_)])
+        (l/obtain [x-ld _] := (eq-x (by l/omega)))
+        (l/have still-ld := (dyn-mv-stays-leader universe init nodes nodes2 x step G lid L mv leaders sent snap-sent ns x-ld (by l/omega)))
+        (l/exact (absurd [still-ld (Eq/symm eq-t)] at-x))]]]]] })
+
+(l/deflemma dyn-handled-stay-cand
+  "If es/handled-state leaves a node as :candidate in the same term, it was
+  already :candidate before."
+  [[d RaftState] [step Step]
+   [is-c (= (:role (es/handled-state d step)) :candidate)]
+   [same-t (= (:current-term (es/handled-state d step)) (:current-term d))]]
+  (= (:role d) :candidate)
+  {:proof
+   [(l/unfold es/handled-state :at [is-c same-t])
+    (l/by-cases tk (= (:kind step) :tick))
+    [(l/simp [tk] :at [is-c same-t])
+     (l/by-cases ld (= (:role d) :leader))
+     [(l/simp [ld] :at is-c)]
+     [(l/simp [ld core/start-election] :at [is-c same-t])
+      (l/by-cases mem (= (core/member? (:peers d) (:id d)) true))
+      [(l/simp [mem] :at same-t)
+       (l/split :at same-t)
+       [(l/simp [core/become-leader core/become-candidate] :at same-t)]
+       [(l/simp [core/become-candidate] :at same-t)]]
+      [(l/simp [mem] :at is-c) (l/exact is-c)]]]
+    (l/by-cases sub (= (:kind step) :submit))
+    [(l/simp [tk sub] :at is-c)
+     (l/by-cases ld (= (:role d) :leader))
+     [(l/simp [ld core/append-command cs/advance-commit-fields] :at is-c)]
+     [(l/simp [ld] :at is-c) (l/exact is-c)]]
+    (l/by-cases subc (= (:kind step) :submit-client))
+    [(l/simp [tk sub subc] :at is-c)
+     (l/by-cases ld (= (:role d) :leader))
+     [(l/by-cases nr (= (core/new-client-request? d (:client-id step) (:request-id step)) true))
+      [(l/simp [ld nr core/append-client-entry cs/advance-commit-fields] :at is-c)]
+      [(l/simp [ld nr] :at is-c)]]
+     [(l/simp [ld] :at is-c) (l/exact is-c)]]
+    (l/by-cases cmp (= (:kind step) :compact))
+    [(l/simp [tk sub subc cmp] :at is-c)
+     (l/obtain [_ _ _ rq _] := (cs/compact-keeps d (:compact-index step)))
+     (l/rw [rq] :at is-c) (l/exact is-c)]
+    (l/by-cases ap (= (:kind step) :add-peer))
+    [(l/simp [tk sub subc cmp ap] :at is-c)
+     (l/by-cases can (= (core/can-add-peer? d (:peer step)) true))
+     [(l/obtain [_ ld2 _] := (cm/can-add-peer-leader d (:peer step) can)) (l/simp [can ld2] :at is-c)]
+     [(l/simp [can] :at is-c) (l/exact is-c)]]
+    (l/by-cases rp (= (:kind step) :remove-peer))
+    [(l/simp [tk sub subc cmp ap rp] :at is-c)
+     (l/by-cases can (= (core/can-remove-peer? d (:peer step)) true))
+     [(l/obtain [_ ld2 _] := (cm/can-remove-peer-leader d (:peer step) can)) (l/simp [can ld2] :at is-c)]
+     [(l/simp [can] :at is-c) (l/exact is-c)]]
+    (l/simp [tk sub subc cmp ap rp] :at [is-c same-t])
+    (l/by-cases rv (= (:type (:msg step)) :request-vote))
+    [(l/simp [rv core/handle-request-vote core/request-vote-state] :at is-c)
+     (l/by-cases gr (= (core/vote-grant-condition? d (:msg step)) true))
+     [(l/simp [gr] :at is-c)]
+     [(l/simp [gr core/vote-advance-state core/vote-next-term] :at is-c)
+      (l/by-cases adv (< (:current-term d) (:term (:msg step))))
+      [(l/simp [adv] :at is-c)] [(l/simp [adv] :at is-c) (l/exact is-c)]]]
+    (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+    [(l/simp [rv vr core/handle-vote-response core/vote-response-state core/step-down] :at is-c)
+     (l/by-cases nw (< (:current-term d) (:term (:msg step))))
+     [(l/simp [nw] :at is-c)]
+     [(l/simp [nw] :at is-c)
+      (l/by-cases el (= (core/vote-response-eligible? d (:term (:msg step)) (:granted (:msg step))) true))
+      [(l/by-cases mem (= (core/member? (:peers d) (:from (:msg step))) true))
+       [(l/by-cases maj (= (core/majority? (:peers d) (core/add-vote (:votes d) (:from (:msg step)))) true))
+        [(l/simp [el mem maj core/become-leader] :at is-c)]
+        [(l/simp [el mem maj] :at is-c) (l/exact is-c)]]
+       [(l/simp [el mem] :at is-c) (l/exact is-c)]]
+      [(l/simp [el] :at is-c) (l/exact is-c)]]]
+    (l/by-cases ae (= (:type (:msg step)) :append-entries))
+    [(l/simp [rv vr ae core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state] :at is-c)
+     (l/by-cases old (< (:term (:msg step)) (:current-term d))) [(l/simp [old] :at is-c) (l/exact is-c)] [(l/simp [old] :at is-c)]]
+    (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+    [(l/simp [rv vr ae ar core/handle-append-response core/append-response-state] :at is-c)
+     (l/by-cases nw (< (:current-term d) (:term (:msg step))))
+     [(l/simp [nw] :at is-c)]
+     [(l/simp [nw] :at is-c)
+      (l/by-cases ld (= (:role d) :leader))
+      [(l/simp [ld] :at is-c)
+       (l/split :at is-c)
+       [(l/simp :at is-c)]
+       [(l/split :at is-c)
+        [(l/rw [(And/left (cs/advance-commit-fields _))] :at is-c)
+         (l/simp :at is-c)]
+        [(l/simp :at is-c)]]]
+      [(l/simp [ld] :at is-c) (l/exact is-c)]]]
+    (l/by-cases is (= (:type (:msg step)) :install-snapshot))
+    [(l/simp [rv vr ae ar is core/handle-install-snapshot core/install-snapshot-state] :at is-c)
+     (l/by-cases old (< (:term (:msg step)) (:current-term d))) [(l/simp [old] :at is-c) (l/exact is-c)] [(l/simp [old] :at is-c)]]
+    [(l/simp [rv vr ae ar is] :at is-c) (l/exact is-c)]]})
+
+(l/deflemma can-remove-nonempty
+  "A removable peer leaves a non-empty configuration."
+  [[d RaftState] [p :i32]
+   [can (= (core/can-remove-peer? d p) true)]
+   [nd (l/nodup? (:peers d))]]
+  (< 0 (l/len (core/remove-from-vec (:peers d) p)))
+  {:proof
+   [(l/simp [core/can-remove-peer?] :at can)
+    (l/obtain [_ mem big] := can)
+    (l/have p-in := (Iff/mp (ss/member-iff (:peers d) p) mem))
+    (l/have rlen := (remove-from-vec-len (:peers d) p nd p-in))
+    l/omega]})
+
+(l/deflemma mv-dyn-terms
+  "A dynamic move keeps dyn-terms-ok?."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [inv (dyn-inv? universe init cap nodes G lid L)]
+   [next-L (dyn-next-L? L L2 G (:disk x) step)]]
+  (dyn-terms-ok? nodes2 L2)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/have inv0 := inv)
+    (l/obtain [grows net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [same-id term-up only-new only-old] := (dyn-mv-self universe nodes nodes2 x step mv))
+    (l/obtain [_ _ _ x-in addr _ [after-of _ _] _] := mv0)
+    (l/obtain [_ gh _ _ _ _ _ sent snap-sent _ _ _ _ _ _ _ [terms ns log-terms]] := inv0)
+    (l/have lx2 (= (L2 (:id (:disk x))) (dyn-full-step G (L (:id (:disk x))) (:disk x) step))
+      := (by (l/rw [(next-L (:id (:disk x)))]) (l/simp [dyn-L-after])))
+    (l/refine [?_ ?_ ?_])
+    ;; 1. cm/terms-ok? nodes2
+    [(l/intro m m-in y y-in from-y)
+     (l/obtain (or old-m new-m) := (net-of m m-in))
+     [(l/obtain (or [y-old _] [y-new _ _]) := (after-of y y-in))
+      [(l/exact (terms m old-m y y-old from-y))]
+      [(l/rw [y-new] :at [from-y :goal])
+       (l/rw [same-id] :at from-y)
+       (l/have old-t := (terms m old-m x x-in from-y))
+       l/omega]]
+     [(l/obtain [from-x term-le] := (cm/out-from-term (:disk x) step m same-id new-m))
+      (l/rw [from-x] :at from-y)
+      (l/rw [(only-new y y-in from-y)])
+      (l/rw [term-le])
+      l/omega]]
+    ;; 2. es/no-self? (s/network nodes2)
+    [(l/intro m m-in w)
+     (l/obtain (or old-m new-m) := (net-of m m-in))
+     [(l/exact (ns m old-m w))]
+     [(l/exact (out-no-self (s/network nodes) (:disk x) step m ns addr same-id new-m w))]]
+    ;; 3. log entry terms <= current-term (and < current-term for :candidate)
+    [(l/intro y y-in)
+     (l/obtain (or [y-old y-ne] [y-new _ _]) := (after-of y y-in))
+     [(l/have ly2 (= (L2 (:id (:disk y))) (L (:id (:disk y))))
+        := (by (l/rw [(next-L (:id (:disk y)))]) (l/simp [dyn-L-after y-ne])))
+      (l/rw [ly2])
+      (l/exact (log-terms y y-old))]
+     [(l/rw [y-new same-id lx2])
+      (l/obtain [x-le x-cand] := (log-terms x x-in))
+      (l/have cand-case (l/implies (= (:role (es/handled-state (:disk x) step)) :candidate)
+                          (or (and (= (:role (:disk x)) :candidate)
+                                   (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x))))
+                              (< (:current-term (:disk x)) (:current-term (es/handled-state (:disk x) step)))))
+        := (fn [is-c]
+             (by (l/by-cases up (< (:current-term (:disk x)) (:current-term (es/handled-state (:disk x) step))))
+                 [(l/exact (Or/inr up))]
+                 [(l/have same-t (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x))) := (by l/omega))
+                  (l/exact (Or/inl [(dyn-handled-stay-cand (:disk x) step is-c same-t) same-t]))])))
+      (l/obtain (or [_ _ _ _ _ _ _ fs] rest) := (dyn-handled-log-commit G (L (:id (:disk x))) (:disk x) step))
+      ;; 1. full unchanged
+      [(l/rw [fs])
+       (l/refine [(fn [e he] (by (l/have h := (x-le e he)) l/omega))
+                  (fn [is-c e he]
+                    (by (l/obtain (or [was-c same-t] up) := (cand-case is-c))
+                        [(l/rw [same-t]) (l/exact (x-cand was-c e he))]
+                        [(l/have h := (x-le e he)) l/omega]))])]
+      (l/obtain (or [_ _ _ _ _ _ _ _ _ _ _ fs _] rest) := rest)
+      ;; 2. advance-commit (full unchanged)
+      [(l/rw [fs])
+       (l/refine [(fn [e he] (by (l/have h := (x-le e he)) l/omega))
+                  (fn [is-c e he]
+                    (by (l/obtain (or [was-c same-t] up) := (cand-case is-c))
+                        [(l/rw [same-t]) (l/exact (x-cand was-c e he))]
+                        [(l/have h := (x-le e he)) l/omega]))])]
+      (l/obtain (or app rest) := rest)
+      ;; 3. active append (role = :leader, e.term = current-term)
+      [(l/obtain [_ ld2 same-t _ _ _ _ _ _ fs e-term _] := (dyn-handled-append-spec G (L (:id (:disk x))) (:disk x) step app))
+       (l/rw [fs])
+       (l/refine [(fn [e he]
+                    (by (l/simp :at he)
+                        (l/obtain (or old is-e) := he)
+                        [(l/have h := (x-le e old)) l/omega]
+                        [(l/rw [is-e e-term same-t]) l/omega]))
+                  (fn [is-c _ _] (by (l/rw [ld2] :at is-c) (l/simp :at is-c)))])]
+      (l/obtain (or [_ _ fs] rest) := rest)
+      ;; 4. :compact (full unchanged)
+      [(l/rw [fs])
+       (l/refine [(fn [e he] (by (l/have h := (x-le e he)) l/omega))
+                  (fn [is-c e he]
+                    (by (l/obtain (or [was-c same-t] up) := (cand-case is-c))
+                        [(l/rw [same-t]) (l/exact (x-cand was-c e he))]
+                        [(l/have h := (x-le e he)) l/omega]))])]
+      (l/obtain (or [del ae is-f [_ _ _ _ eq-t _] _ _ fs] [del is is-f [_ _ _ _ eq-t _] _ _ fs]) := rest)
+      ;; 5. :append-entries (role = :follower, new entries from G msg.term)
+      [(l/rw [fs])
+       (l/obtain [on-net _] := (dyn-addressed-delivered _ _ step addr del))
+       (l/obtain [_ _ _ es-in _] := (sent (:msg step) on-net ae))
+       (l/refine [(fn [e he]
+                    (by (l/obtain (or old from-m) := (es/merge-log-sub _ _ e he))
+                        [(l/have h := (x-le e old)) l/omega]
+                        [(l/obtain [_ ilt eq-g] := (es-in e from-m))
+                         (l/have le := ((And/left (And/right (And/right ((And/right gh) (:term (:msg step)))))) (l/nat (l/int (:index e))) (by l/omega)))
+                         (l/rw [eq-g] :at le)
+                         (l/rw [eq-t])
+                         (l/exact le)]))
+                  (fn [is-c _ _] (by (l/rw [is-f] :at is-c) (l/simp :at is-c)))])]
+      ;; 6. :install-snapshot (role = :follower, full stays or take (li+1) (G msg.term))
+      [(l/refine [(fn [e he] ?_) (fn [is-c _ _] (by (l/rw [is-f] :at is-c) (l/simp :at is-c)))])
+       (l/by-cases ks (and (not= (:index (core/entry-at (:log (:disk x)) (:last-included-index (:msg step)))) -1)
+                           (= (:term (core/entry-at (:log (:disk x)) (:last-included-index (:msg step))))
+                              (:last-included-term (:msg step)))))
+       [(l/rw [(ite-eq-left ks)] :at fs)
+        (l/rw [fs] :at he)
+        (l/have h := (x-le e he))
+        l/omega]
+       [(l/rw [(ite-eq-right ks)] :at fs)
+        (l/rw [fs] :at he)
+        (l/have e-in-g := (List/mem-of-mem-take he))
+        (l/obtain [i ilt eq-e] := (List/getElem-of-mem e-in-g))
+        (l/have le := ((And/left (And/right (And/right ((And/right gh) (:term (:msg step)))))) i ilt))
+        (l/rw [List/getD-eq-getElem?-getD (List/getElem?-eq-getElem ilt)] :at le)
+        (l/simp [eq-e] :at le)
+        (l/rw [eq-t])
+        (l/exact le)]]]]] })
+
+(l/deflemma mv-dyn-asked
+  "A dynamic move keeps cm/asked-ok?."
+  [[universe [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [L [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [terms (cm/terms-ok? nodes)]
+   [asked (cm/asked-ok? nodes)]
+   [snaps (dyn-snaps-ok? cap nodes L)]]
+  (cm/asked-ok? nodes2)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/obtain [_ net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [same-id term-up only-new _] := (dyn-mv-self universe nodes nodes2 x step mv))
+    (l/obtain [_ _ _ x-in _ _ [after-of _ _] _] := mv0)
+    (l/intro r r-in r-rv y y-in y-from y-cand y-term)
+    (l/obtain (or old-r new-r) := (net-of r r-in))
+    ;; old RequestVote
+    [(l/obtain (or [y-old _] [y-new _ _]) := (after-of y y-in))
+     [(l/exact (asked r old-r r-rv y y-old y-from y-cand y-term))]
+     [(l/rw [y-new] :at [y-from y-cand y-term :goal])
+      (l/rw [same-id] :at y-from)
+      (l/have old-t := (terms r old-r x x-in y-from))
+      (l/have same-t (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x))) := (by l/omega))
+      (l/obtain (or [same-log _] rest) := (dyn-handled-log-commit (fn [_] []) [] (:disk x) step))
+      [(l/rw [same-log])
+       (l/have was-c := (dyn-handled-stay-cand (:disk x) step y-cand same-t))
+       (l/exact (asked r old-r r-rv x x-in y-from was-c (by l/omega)))]
+      (l/obtain (or [_ _ _ ld2 _] rest) := rest)
+      [(l/rw [ld2] :at y-cand) (l/simp :at y-cand)]
+      (l/obtain (or app rest) := rest)
+      [(l/obtain [_ ld2 _] := (dyn-handled-append-spec (fn [_] []) [] (:disk x) step app)) (l/rw [ld2] :at y-cand) (l/simp :at y-cand)]
+      (l/obtain (or [_ eq-c _] rest) := rest)
+      [(l/rw [eq-c] :at [y-cand y-term :goal])
+       (l/obtain [_ _ _ rq _] := (cs/compact-keeps (:disk x) (:compact-index step)))
+       (l/rw [rq] :at y-cand)
+       (l/obtain [x-contig _ x-snap-real x-snap-small _ x-log _ _] := (snaps x x-in))
+       (l/have le := (cm/compact-last-entry (:disk x) (L (:id (:disk x))) (:compact-index step)
+                       x-contig x-snap-real x-snap-small x-log))
+       (l/unfold core/last-index core/last-term)
+       (l/rw [le])
+       (l/exact (asked r old-r r-rv x x-in y-from y-cand (by l/omega)))]
+      (l/obtain (or [_ _ is-f _] [_ _ is-f _]) := rest)
+      [(l/rw [is-f] :at y-cand) (l/simp :at y-cand)]
+      [(l/rw [is-f] :at y-cand) (l/simp :at y-cand)]]]
+    ;; new RequestVote
+    [(l/obtain (or [_ is-ae] [_ _ is-is] [_ _ is-rv] [_ _ is-rep] [_ _ is-rep] [_ _ is-rep])
+       := (cm/out-cases (:disk x) step r new-r))
+     [(l/rw [is-ae] :at r-rv) (l/simp [cluster/append-msg core/append-request] :at r-rv)]
+     [(l/rw [is-is] :at r-rv) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at r-rv)]
+     [(l/rw [is-rv] :at [y-from :goal])
+      (l/simp [cluster/request-vote-msg core/vote-request same-id] :at y-from)
+      (l/rw [(only-new y y-in y-from)])
+      (l/simp [cluster/request-vote-msg core/vote-request])]
+     [(l/rw [is-rep] :at r-rv) (l/simp [core/handle-request-vote core/reply-vote] :at r-rv)]
+     [(l/rw [is-rep] :at r-rv) (l/rw [cm/ae-reply-type] :at r-rv) (l/simp :at r-rv)]
+     [(l/rw [is-rep] :at r-rv) (l/unfold core/handle-install-snapshot core/install-snapshot-reply core/reply-append :at r-rv)
+      (l/dsimp :at r-rv) (l/split :at r-rv) [(l/simp :at r-rv)] [(l/simp :at r-rv)]]]]})
+
+(l/deflemma become-leader-match-ok
+  "become-leader initializes :match with distinct keys all in :peers and each
+  value either 0 or keyed by (:id z)."
+  [[z RaftState]]
+  (and (l/nodup? (map (fn [p] (nth p 0)) (:match (core/become-leader z))))
+       (l/forall [p :in (:match (core/become-leader z))]
+         (and (l/in? (nth p 0) (:peers z))
+              (or (= (nth p 1) 0) (= (nth p 0) (:id z))))))
+  {:proof
+   [(l/have fold-ok
+      (l/forall [ps [:vec :i32] m [:map :i32 :i32]]
+        (l/implies (l/nodup? (map (fn [p] (nth p 0)) m))
+          (l/implies (l/forall [p :in m] (and (l/in? (nth p 0) (:peers z)) (or (= (nth p 1) 0) (= (nth p 0) (:id z)))))
+            (l/implies (l/forall [q :in ps] (l/in? q (:peers z)))
+              (and (l/nodup? (map (fn [p] (nth p 0))
+                                  (reduce (fn [acc q] (assoc acc q (if (= q (:id z)) (core/last-index (:log z)) 0))) m ps)))
+                   (l/forall [p :in (reduce (fn [acc q] (assoc acc q (if (= q (:id z)) (core/last-index (:log z)) 0))) m ps)]
+                     (and (l/in? (nth p 0) (:peers z)) (or (= (nth p 1) 0) (= (nth p 0) (:id z))))))))))
+      := (fn [ps]
+           (by (l/induction ps
+                 (:nil (l/intro m nd ok _) (l/exact [nd ok]))
+                 (:cons [a as ih]
+                   (l/intro m nd ok sub)
+                   (l/simp :only [List/foldl])
+                   (l/apply ih)
+                   [(l/exact (cm/assoc-keys m a _ nd))]
+                   [(l/intro p hp)
+                    (l/obtain (or [pk pv] old) := (cm/assoc-pairs m a _ p hp))
+                    [(l/refine [(by (l/rw [pk]) (l/exact (sub a List/mem-cons-self))) ?_])
+                     (l/by-cases eq (= a (:id z)))
+                     [(l/exact (Or/inr (by (l/rw [pk eq]))))]
+                     [(l/rw [(ite-eq-right eq)] :at pv) (l/exact (Or/inl pv))]]
+                    [(l/exact (ok p old))]]
+                   [(l/intro q hq) (l/exact (sub q (List/mem-cons-of-mem _ hq)))])))))
+    (l/unfold core/become-leader)
+    (l/exact (fold-ok (:peers z) (core/empty-peer-map)
+               (by (l/simp [core/empty-peer-map]))
+               (fn [p hp] (by (l/simp [core/empty-peer-map] :at hp)))
+               (fn [q hq] hq)))]})
+
+(l/deflemma mv-dyn-matches
+  "A dynamic move keeps dyn-matches-ok?."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [x Node] [step Step] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]
+   [mv (dyn-moving? universe nodes nodes2 x step)]
+   [inv (dyn-inv? universe init cap nodes G lid L)]]
+  (dyn-matches-ok? nodes2)
+  {:proof
+   [(l/have mv0 := mv)
+    (l/have inv0 := inv)
+    (l/obtain [grows _] := (dyn-mv-net universe nodes nodes2 x step mv))
+    (l/obtain [same-id _ _ _] := (dyn-mv-self universe nodes nodes2 x step mv))
+    (l/obtain [_ _ _ x-in addr _ [after-of _ _] _] := mv0)
+    (l/obtain [_ _ _ _ _ _ peers _ _ _ _ _ _ _ matched _ _] := inv0)
+    (l/intro y y-in y-ld)
+    (l/obtain (or [y-old _] [y-new _ _]) := (after-of y y-in))
+    ;; Other node y != x
+    [(l/obtain [nd each] := (matched y y-old y-ld))
+     (l/refine [nd (fn [p hp] ?_)])
+     (l/obtain [in-p why] := (each p hp))
+     (l/refine [in-p ?_])
+     (l/obtain (or le0 (or is-self [r r-net r-ack])) := why)
+     [(l/exact (Or/inl le0))]
+     [(l/exact (Or/inr (Or/inl is-self)))]
+     [(l/exact (Or/inr (Or/inr [r (grows r r-net) r-ack])))]]
+    ;; Moved node y = x2
+    [(l/rw [y-new] :at [y-ld :goal])
+     (l/by-cases stayed (and (= (:role (:disk x)) :leader)
+                             (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))))
+     ;; Subcase A: x stayed leader in same term
+     [(l/obtain [was same-t] := stayed)
+      (l/obtain [nd each] := (matched x x-in was))
+      (l/have lift-old (l/forall [p :in (:match (:disk x))]
+                         (and (l/in? (nth p 0) (:peers (:disk x)))
+                              (or (<= (l/int (nth p 1)) 0)
+                                  (= (nth p 0) (:id (es/handled-state (:disk x) step)))
+                                  (l/exists [r :in (s/network nodes2)]
+                                    (cm/ack-of? r (:current-term (es/handled-state (:disk x) step)) (nth p 0) (l/nat (l/int (nth p 1))))))))
+        := (fn [p hp]
+             (by (l/obtain [in-p why] := (each p hp))
+                 (l/refine [in-p ?_])
+                 (l/rw [same-id same-t])
+                 (l/obtain (or le0 (or is-self [r r-net r-ack])) := why)
+                 [(l/exact (Or/inl le0))]
+                 [(l/exact (Or/inr (Or/inl is-self)))]
+                 [(l/exact (Or/inr (Or/inr [r (grows r r-net) r-ack])))])))
+      ;; Direct split by step kind for a staying leader!
+      (l/by-cases tk (= (:kind step) :tick))
+      [(l/have h (= (es/handled-state (:disk x) step) (:disk x)) := (by (l/simp [es/handled-state tk was])))
+       (l/rw [h] :at [lift-old :goal]) (l/exact [nd lift-old])]
+      (l/by-cases sub (= (:kind step) :submit))
+      [(l/have app (dyn-appending? (:disk x) step) := (Or/inl [sub was]))
+       (l/obtain [_ _ _ _ _ _ _ _ _ _ _ _ _ how] := (dyn-handled-append-spec G (L (:id (:disk x))) (:disk x) step app))
+       (l/obtain (or [_ eq-p eq-m] (or [k _] [k _])) := how)
+       [(l/rw [eq-p eq-m])
+        (l/by-cases mem (= (core/member? (:peers (:disk x)) (:id (:disk x))) true))
+        [(l/rw [(ite-eq-left mem)])
+         (l/refine [(cm/assoc-keys _ _ _ nd) (fn [p hp] ?_)])
+         (l/obtain (or [pk _] old) := (cm/assoc-pairs _ _ _ p hp))
+         [(l/exact [(by (l/rw [pk]) (l/exact (Iff/mp (ss/member-iff _ _) mem))) (Or/inr (Or/inl (by (l/rw [pk same-id]))))])]
+         [(l/exact (lift-old p old))]]
+        [(l/rw [(ite-eq-right mem)]) (l/exact [nd lift-old])]]
+       [(l/rw [sub] :at k) (l/simp :at k)]
+       [(l/rw [sub] :at k) (l/simp :at k)]]
+      (l/by-cases subc (= (:kind step) :submit-client))
+      [(l/by-cases nr (= (core/new-client-request? (:disk x) (:client-id step) (:request-id step)) true))
+       [(l/have app (dyn-appending? (:disk x) step) := (Or/inr (Or/inl [subc was nr])))
+        (l/obtain [_ _ _ _ _ _ _ _ _ _ _ _ _ how] := (dyn-handled-append-spec G (L (:id (:disk x))) (:disk x) step app))
+        (l/obtain (or [_ eq-p eq-m] (or [k _] [k _])) := how)
+        [(l/rw [eq-p eq-m])
+         (l/by-cases mem (= (core/member? (:peers (:disk x)) (:id (:disk x))) true))
+         [(l/rw [(ite-eq-left mem)])
+          (l/refine [(cm/assoc-keys _ _ _ nd) (fn [p hp] ?_)])
+          (l/obtain (or [pk _] old) := (cm/assoc-pairs _ _ _ p hp))
+          [(l/exact [(by (l/rw [pk]) (l/exact (Iff/mp (ss/member-iff _ _) mem))) (Or/inr (Or/inl (by (l/rw [pk same-id]))))])]
+          [(l/exact (lift-old p old))]]
+         [(l/rw [(ite-eq-right mem)]) (l/exact [nd lift-old])]]
+        [(l/rw [subc] :at k) (l/simp :at k)]
+        [(l/rw [subc] :at k) (l/simp :at k)]]
+       [(l/have h (= (es/handled-state (:disk x) step) (:disk x)) := (by (l/simp [es/handled-state tk sub subc was nr])))
+        (l/rw [h] :at [lift-old :goal]) (l/exact [nd lift-old])]]
+      (l/by-cases cmp (= (:kind step) :compact))
+      [(l/have eq-c (= (es/handled-state (:disk x) step) (core/compact! (:disk x) (:compact-index step)))
+         := (by (l/simp [es/handled-state tk sub subc cmp])))
+       (l/obtain [_ _ _ _ eq-p] := (cs/compact-keeps (:disk x) (:compact-index step)))
+       (l/obtain [_ eq-m] := (cm/compact-commit-match (:disk x) (:compact-index step)))
+       (l/rw [eq-c] :at [lift-old :goal])
+       (l/rw [eq-p eq-m])
+       (l/exact [nd lift-old])]
+      (l/by-cases ap (= (:kind step) :add-peer))
+      [(l/by-cases can (= (core/can-add-peer? (:disk x) (:peer step)) true))
+       [(l/have app (dyn-appending? (:disk x) step) := (Or/inr (Or/inr (Or/inl [ap can]))))
+        (l/obtain [_ _ _ _ _ _ _ _ _ _ _ _ _ how] := (dyn-handled-append-spec G (L (:id (:disk x))) (:disk x) step app))
+        (l/obtain (or [nc _] (or [_ _ _ eq-p eq-m] [k _])) := how)
+        [(l/simp [dyn-fresh-entry ap core/config-entry core/config-entry?] :at nc)]
+        [(l/rw [eq-p eq-m])
+         (l/have m0-ok
+           (and (l/nodup? (map (fn [p] (nth p 0))
+                               (if (core/member? (conj (:peers (:disk x)) (:peer step)) (:id (:disk x)))
+                                 (assoc (:match (:disk x)) (:id (:disk x)) (+ (core/last-index (:log (:disk x))) 1))
+                                 (:match (:disk x)))))
+                (l/forall [p :in (if (core/member? (conj (:peers (:disk x)) (:peer step)) (:id (:disk x)))
+                                   (assoc (:match (:disk x)) (:id (:disk x)) (+ (core/last-index (:log (:disk x))) 1))
+                                   (:match (:disk x)))]
+                  (and (l/in? (nth p 0) (conj (:peers (:disk x)) (:peer step)))
+                       (or (<= (l/int (nth p 1)) 0)
+                           (= (nth p 0) (:id (es/handled-state (:disk x) step)))
+                           (l/exists [r :in (s/network nodes2)]
+                             (cm/ack-of? r (:current-term (es/handled-state (:disk x) step)) (nth p 0) (l/nat (l/int (nth p 1)))))))))
+           := (by (l/by-cases mem (= (core/member? (conj (:peers (:disk x)) (:peer step)) (:id (:disk x))) true))
+                  [(l/rw [(ite-eq-left mem)])
+                   (l/refine [(cm/assoc-keys _ _ _ nd) (fn [p hp] ?_)])
+                   (l/obtain (or [pk _] old) := (cm/assoc-pairs _ _ _ p hp))
+                   [(l/exact [(by (l/rw [pk]) (l/exact (Iff/mp (ss/member-iff _ _) mem))) (Or/inr (Or/inl (by (l/rw [pk same-id]))))])]
+                   [(l/obtain [in-p why] := (lift-old p old))
+                    (l/exact [(by (l/simp [in-p])) why])]]
+                  [(l/rw [(ite-eq-right mem)])
+                   (l/exact [nd (fn [p hp] (by (l/obtain [in-p why] := (lift-old p hp)) (l/exact [(by (l/simp [in-p])) why])))])]))
+         (l/obtain [m0-nd m0-each] := m0-ok)
+         (l/refine [(cm/assoc-keys _ _ _ m0-nd) (fn [p hp] ?_)])
+         (l/obtain (or [pk pv] old) := (cm/assoc-pairs _ _ _ p hp))
+         [(l/exact [(by (l/rw [pk]) (l/simp)) (Or/inl (by (l/rw [pv]) (l/simp)))])]
+         [(l/exact (m0-each p old))]]
+        [(l/rw [ap] :at k) (l/simp :at k)]]
+       [(l/have h (= (es/handled-state (:disk x) step) (:disk x)) := (by (l/simp [es/handled-state tk sub subc cmp ap can])))
+        (l/rw [h] :at [lift-old :goal]) (l/exact [nd lift-old])]]
+      (l/by-cases rp (= (:kind step) :remove-peer))
+      [(l/by-cases can (= (core/can-remove-peer? (:disk x) (:peer step)) true))
+       [(l/have app (dyn-appending? (:disk x) step) := (Or/inr (Or/inr (Or/inr [rp can]))))
+        (l/obtain [_ _ _ _ _ _ _ _ _ _ _ _ _ how] := (dyn-handled-append-spec G (L (:id (:disk x))) (:disk x) step app))
+        (l/obtain (or [nc _] (or [k _] [_ _ _ eq-p eq-m])) := how)
+        [(l/simp [dyn-fresh-entry rp core/config-entry core/config-entry?] :at nc)
+         (l/obtain [_ _ pv] := (leader-peers-eq init nodes L x peers x-in (by (l/rw [was]) (l/simp))))
+         (l/have ne := (can-remove-nonempty (:disk x) (:peer step) can (And/left pv)))
+         (l/rw [nc] :at ne)
+         (l/simp :at ne)]
+        [(l/rw [rp] :at k) (l/simp :at k)]
+        [(l/rw [eq-p eq-m])
+         (l/obtain [rm-nd rm-sub] := (remove-peer-key-spec (:match (:disk x)) (:peer step)))
+         (l/have m0-each (l/forall [p :in (core/remove-peer-key (:match (:disk x)) (:peer step))]
+                           (and (l/in? (nth p 0) (core/remove-from-vec (:peers (:disk x)) (:peer step)))
+                                (or (<= (l/int (nth p 1)) 0)
+                                    (= (nth p 0) (:id (es/handled-state (:disk x) step)))
+                                    (l/exists [r :in (s/network nodes2)]
+                                      (cm/ack-of? r (:current-term (es/handled-state (:disk x) step)) (nth p 0) (l/nat (l/int (nth p 1))))))))
+           := (fn [p hp]
+                (by (l/obtain [p-ne p-old] := (rm-sub p hp))
+                    (l/obtain [in-p why] := (lift-old p p-old))
+                    (l/exact [(Iff/mpr (remove-from-vec-mem _ _ _) [in-p p-ne]) why]))))
+         (l/by-cases mem (= (core/member? (core/remove-from-vec (:peers (:disk x)) (:peer step)) (:id (:disk x))) true))
+         [(l/rw [(ite-eq-left mem)])
+          (l/refine [(cm/assoc-keys _ _ _ rm-nd) (fn [p hp] ?_)])
+          (l/obtain (or [pk _] old) := (cm/assoc-pairs _ _ _ p hp))
+          [(l/exact [(by (l/rw [pk]) (l/exact (Iff/mp (ss/member-iff _ _) mem))) (Or/inr (Or/inl (by (l/rw [pk same-id]))))])]
+          [(l/exact (m0-each p old))]]
+         [(l/rw [(ite-eq-right mem)]) (l/exact [rm-nd m0-each])]]]
+       [(l/have h (= (es/handled-state (:disk x) step) (:disk x)) := (by (l/simp [es/handled-state tk sub subc cmp ap rp can])))
+        (l/rw [h] :at [lift-old :goal]) (l/exact [nd lift-old])]]
+      (l/have del (cs/delivered? step) := [tk sub subc cmp ap rp])
+      (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+      [(l/obtain [on-net _] := (dyn-addressed-delivered _ _ step addr del))
+       (l/have s2-ar (= (es/handled-state (:disk x) step) (core/handle-append-response (:disk x) (:msg step)))
+         := (by (l/simp [es/handled-state tk sub subc cmp ap rp ar])))
+       (l/rw [s2-ar] :at y-ld)
+       (l/unfold core/handle-append-response core/append-response-state :at y-ld)
+       (l/by-cases nw (< (:current-term (:disk x)) (:term (:msg step))))
+       [(l/simp [nw] :at y-ld)]
+       (l/by-cases tm (= (:term (:msg step)) (:current-term (:disk x))))
+       [(l/by-cases mem (= (core/member? (:peers (:disk x)) (:from (:msg step))) true))
+        [(l/by-cases suc (= (:success (:msg step)) true))
+         [(l/have eq-m (= (:match (es/handled-state (:disk x) step)) (assoc (:match (:disk x)) (:from (:msg step)) (:match-index (:msg step))))
+            := (by (l/simp [s2-ar core/handle-append-response core/append-response-state nw was tm mem suc cs/advance-commit-log-match])))
+          (l/have eq-p (= (:peers (es/handled-state (:disk x) step)) (:peers (:disk x)))
+            := (by (l/simp [s2-ar core/handle-append-response core/append-response-state nw was tm mem suc cs/advance-commit-keeps])))
+          (l/rw [eq-m eq-p])
+          (l/refine [(cm/assoc-keys _ _ _ nd) (fn [p hp] ?_)])
+          (l/obtain (or [pk pv] old) := (cm/assoc-pairs _ _ _ p hp))
+          [(l/refine [(by (l/rw [pk]) (l/exact (Iff/mp (ss/member-iff _ _) mem))) ?_])
+           (l/rw [pv])
+           (l/by-cases le0 (<= (l/int (:match-index (:msg step))) 0))
+           [(l/exact (Or/inl le0))]
+           [(l/refine (Or/inr (Or/inr [(:msg step) (grows _ on-net) ?_])))
+            (l/unfold cm/ack-of?)
+            (l/refine [ar suc (by (l/rw [same-t tm])) (by (l/rw [pk])) (by l/omega)])]]
+          [(l/exact (lift-old p old))]]
+         [(l/have eq-mp (and (= (:match (es/handled-state (:disk x) step)) (:match (:disk x)))
+                             (= (:peers (es/handled-state (:disk x) step)) (:peers (:disk x))))
+            := (by (l/simp [s2-ar core/handle-append-response core/append-response-state nw was tm mem suc])))
+          (l/rw [(And/left eq-mp) (And/right eq-mp)])
+          (l/exact [nd lift-old])]]
+        [(l/have eq-mp (and (= (:match (es/handled-state (:disk x) step)) (:match (:disk x)))
+                            (= (:peers (es/handled-state (:disk x) step)) (:peers (:disk x))))
+           := (by (l/simp [s2-ar core/handle-append-response core/append-response-state nw was tm mem])))
+         (l/rw [(And/left eq-mp) (And/right eq-mp)])
+         (l/exact [nd lift-old])]]
+       [(l/have eq-mp (and (= (:match (es/handled-state (:disk x) step)) (:match (:disk x)))
+                           (= (:peers (es/handled-state (:disk x) step)) (:peers (:disk x))))
+          := (by (l/simp [s2-ar core/handle-append-response core/append-response-state nw was tm])))
+        (l/rw [(And/left eq-mp) (And/right eq-mp)])
+        (l/exact [nd lift-old])]]
+      ;; All other delivered messages keep match & peers unchanged when staying leader!
+      [(l/have keep-mp (and (= (:match (es/handled-state (:disk x) step)) (:match (:disk x)))
+                            (= (:peers (es/handled-state (:disk x) step)) (:peers (:disk x))))
+         := (by (l/unfold es/handled-state :at [y-ld :goal])
+                (l/simp [tk sub subc cmp ap rp ar] :at [y-ld :goal])
+                (l/by-cases rv (= (:type (:msg step)) :request-vote))
+                [(l/simp [rv core/handle-request-vote core/request-vote-state core/vote-advance-state])]
+                (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+                [(l/simp [rv vr core/handle-vote-response core/vote-response-state core/vote-response-eligible? core/step-down was])]
+                (l/by-cases ae (= (:type (:msg step)) :append-entries))
+                [(l/by-cases old (< (:term (:msg step)) (:current-term (:disk x))))
+                 [(l/simp [rv vr ae old core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
+                 [(l/simp [rv vr ae old core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state] :at y-ld)]]
+                (l/by-cases is (= (:type (:msg step)) :install-snapshot))
+                [(l/by-cases old (< (:term (:msg step)) (:current-term (:disk x))))
+                 [(l/simp [rv vr ae is old core/handle-install-snapshot core/install-snapshot-state])]
+                 [(l/simp [rv vr ae is old core/handle-install-snapshot core/install-snapshot-state] :at y-ld)]]
+                [(l/simp [rv vr ae is])]))
+       (l/rw [(And/left keep-mp) (And/right keep-mp)])
+       (l/exact [nd lift-old])]]
+     ;; Subcase B: x newly became leader
+     [(l/obtain [_ same-peers _ _ _ [z [is-bl _ zpeers _]] _]
+        := (dyn-new-leader-shape G (L (:id (:disk x))) (:disk x) step y-ld stayed))
+      (l/obtain [nd each] := (become-leader-match-ok z))
+      (l/rw [is-bl])
+      (l/refine [nd (fn [p hp] ?_)])
+      (l/obtain [in-p v0] := (each p hp))
+      (l/refine [(by (l/simp [core/become-leader]) (l/exact in-p)) ?_])
+      (l/obtain (or z0 is-id) := v0)
+      [(l/exact (Or/inl (by (l/rw [z0]) (l/simp))))]
+      [(l/exact (Or/inr (Or/inl (by (l/simp [core/become-leader]) (l/exact is-id)))))]]]]})
