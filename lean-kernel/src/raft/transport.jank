@@ -185,8 +185,24 @@
               (swap! (:connections net) assoc fd id)
               (recur)))))
       (let [conns (deref (:connections net))
-            fds (distinct (concat (keys conns)
-                                  (vals (deref (:clients net)))))]
+            fds (vec (distinct (concat (keys conns)
+                                       (vals (deref (:clients net))))))
+            ;; For TCP, use a single batched POSIX poll() syscall to read only
+            ;; ready sockets (TLS polls all active handles to advance handshakes).
+            ready-fds (if (or tls? (empty? fds))
+                        fds
+                        (do
+                          (cpp/raft_tcp_poll_clear)
+                          (doseq [fd fds] (cpp/raft_tcp_poll_add fd))
+                          (let [r (cpp/raft_tcp_poll_wait 0)]
+                            (if (pos? r)
+                              (loop [i 0 acc []]
+                                (if (< i (count fds))
+                                  (if (= 1 (cpp/raft_tcp_poll_ready i))
+                                    (recur (inc i) (conj acc (nth fds i)))
+                                    (recur (inc i) acc))
+                                  acc))
+                              []))))]
         (reduce
           (fn [n fd]
             (let [data (if tls?
@@ -202,7 +218,7 @@
                     (do (enqueue! net (:to msg) msg) (inc n))
                     n)))))
           0
-          fds)))
+          ready-fds)))
     0))
 
 (defn close-network! [net]

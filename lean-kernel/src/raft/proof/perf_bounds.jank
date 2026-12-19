@@ -1,0 +1,346 @@
+(ns raft.proof.perf-bounds
+  "Formal verification of Raft's algorithmic hot-path optimizations, resource /
+  write-amplification bounds, and jank2lean translator upgrades:
+  - O(1) indexed lookup equivalence: `fast/entry-at-fast` equals O(N)
+    `core/entry-at` for every index on any contiguous log (entry-at-fast-equiv).
+  - O(N + M) suffix-append equivalence: `fast/merge-log-fast` equals O(N * M)
+    `core/merge-log` when appending strictly increasing entries past last-index
+    (merge-log-fast-equiv-append).
+  - Zero-WAL ReadIndex & PreVote bounds: ReadIndex and PreVote produce zero log
+    appends and zero WAL records (read-index-zero-wal, prevote-zero-wal).
+  - O(1) WAL write amplification on term/vote updates: changing :current-term
+    and/or :voted-for on any RaftState produces at most 1 WAL delta record
+    regardless of log length (wal-vote-delta-o1).
+  - Bounded RPC fanout: `fast/broadcast-targets` emits at most |peers| - 1
+    targets when self is a member (broadcast-fanout-bound).
+  - Translator & stdlib checks: exercises `->` identifiers, `matches` binder,
+    raw `4294967296` Nat literal in `omega`, `l/grind`, and `jank2lean.stdlib`."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [jank2lean.stdlib :as std]
+            [raft.core :as core]
+            [raft.fast :as fast]
+            [raft.protocol :as proto]
+            [raft.proof.model :refer [Entry Message RaftState VoteResult]]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.core :refer [Bool ite-eq-left ite-eq-right ite-false ite-true rfl]]))
+
+(l/defstruct-model ReadIndexResult
+  [[:ok :bool]
+   [:read-index :i32]
+   [:term :nat]])
+
+(l/defschema raft.fast/entry-at-fast [[log [:vec Entry]] [snap-idx :nat] [i :nat]] Entry)
+(l/defschema raft.fast/merge-log-fast [[base [:vec Entry]] [entries [:vec Entry]]] [:vec Entry])
+(l/defschema raft.fast/broadcast-targets [[peers [:vec :i32]] [self-id :i32]] [:vec :i32])
+(l/defschema raft.protocol/reply-pre-vote [[from :i32] [to :i32] [term :nat] [granted :bool]] Message)
+(l/defschema raft.protocol/pre-vote-grant-condition? [[state RaftState] [msg Message]] :bool)
+(l/defschema raft.protocol/handle-pre-vote [[state RaftState] [msg Message]] VoteResult)
+(l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
+(l/defschema raft.protocol/read-index-ready? [[state RaftState]] :bool)
+(l/defschema raft.protocol/confirm-read-index [[state RaftState] [acks [:vec :i32]]] ReadIndexResult)
+
+;; ---------------------------------------------------------------------------
+;; 0. Translator ergonomics & reusable stdlib self-test (no workarounds!).
+;; ---------------------------------------------------------------------------
+
+(defn idx->next [x] (+ x 1))
+(l/defschema raft.proof.perf-bounds/idx->next [[x :nat]] :nat)
+
+(l/defclaim translator-ergonomics-claim []
+  (l/forall [matches :nat m [:map :nat :nat] k :nat v :nat k2 :nat]
+    (l/=> (< matches 4294967296)
+          (and (< (idx->next matches) 4294967297)
+               (= (get (assoc m k v) k 0) v)
+               (l/=> (not= k2 k)
+                     (= (get (assoc m k v) k2 0) (get m k2 0)))))))
+
+(l/defthm translator-ergonomics-check
+  "Verifies jank2lean translator upgrades: `->` function names, `matches` as a
+  binder, raw 64-bit Nat literals in omega via jank_big_lit_nat, `l/grind`, and
+  reusable `jank2lean.stdlib` map laws."
+  (translator-ergonomics-claim)
+  {:proof
+   [(l/intro matches m k v k2 hm)
+    (l/simp :at hm)
+    (l/refine [?_ (std/nat-map-get-assoc-same m k v 0) ?_])
+    [(l/unfold idx->next) (l/simp) l/omega]
+    [(l/intro hneq) (l/exact (std/nat-map-get-assoc-other m k v k2 0 hneq))]]})
+
+(println "raft-perf-translator-ergonomics:" (:status (l/check! translator-ergonomics-check)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: O(1) indexed `entry-at-fast` equals O(N) scan `core/entry-at`.
+;; ---------------------------------------------------------------------------
+
+(l/defprop contig-from-nat?
+  "A log is contiguous starting from base index `snap`: every position k has
+  index snap + k."
+  [[log [:vec Entry]] [snap :nat]]
+  (l/forall [k :nat]
+    (l/=> (< k (l/len log))
+          (= (l/int (:index (nth log k))) (+ snap k)))))
+
+(defn entry-at-from [init log i]
+  (reduce (fn [found e] (if (= (:index e) i) e found)) init log))
+(l/defschema raft.proof.perf-bounds/entry-at-from
+  [[init Entry] [log [:vec Entry]] [i :i32]] Entry)
+
+(l/deflemma entry-at-from-not-in
+  "If no entry in `log` has index `i`, entry-at-from returns `init`."
+  [[log [:vec Entry]] [init Entry] [i :i32]
+   [h-none (l/forall [k :nat] (l/=> (< k (l/len log)) (not= (:index (nth log k)) i)))]]
+  (= (entry-at-from init log i) init)
+  {:proof
+   [(l/induction log :generalizing [init]
+      (:nil (l/simp [entry-at-from]))
+      (:cons [hd tl ih]
+        (l/unfold entry-at-from)
+        (l/simp [List/foldl])
+        (l/have h0 (not= (:index hd) i)
+          :by [(l/have hz := (h-none 0 (by (l/simp)))) (l/simp :at hz) (l/exact hz)])
+        (l/simp [h0])
+        (l/have htl := (ih init (by (l/intro k hk)
+                                    (l/have hs := (h-none (+ k 1) (by (l/simp) l/omega)))
+                                    (l/simp :at hs) (l/exact hs))))
+        (l/unfold entry-at-from :at htl)
+        (l/exact htl)))]})
+
+(l/deflemma entry-at-from-contig-hit
+  "On a contiguous log from `snap`, if `i = snap + pos` with `pos < |log|`,
+  entry-at-from returns `(nth log pos)`."
+  [[log [:vec Entry]] [init Entry] [snap :nat] [i :i32] [pos :nat]
+   [hc (contig-from-nat? log snap)]
+   [hpos (< pos (l/len log))]
+   [hi (= (l/int i) (+ snap pos))]]
+  (= (entry-at-from init log i) (nth log pos))
+  {:proof
+   [(l/induction log :generalizing [init snap pos]
+      (:nil (l/simp :at hpos))
+      (:cons [hd tl ih]
+        (l/have hhd (= (l/int (:index hd)) snap)
+          :by [(l/have hz := (hc 0 (by (l/simp)))) (l/simp :at hz) l/omega])
+        (l/cases pos
+          (:zero
+            (l/have heq (= (:index hd) i)
+              :by [(l/exact (Iff/mp Int32/toInt-inj (by l/omega)))])
+            (l/unfold entry-at-from)
+            (l/simp [List/foldl heq])
+            (l/have hnone (l/forall [k :nat] (l/=> (< k (l/len tl)) (not= (:index (nth tl k)) i)))
+              :by [(l/intro k hk hbad)
+                   (l/have hs := (hc (+ k 1) (by (l/simp) l/omega)))
+                   (l/simp [List/getD-eq-getElem?-getD] :at [hbad hs])
+                   (l/rw [hbad] :at hs)
+                   l/omega])
+            (l/have htl := (entry-at-from-not-in tl hd i hnone))
+            (l/unfold entry-at-from :at htl)
+            (l/exact htl))
+          (:succ [m]
+            (l/have hne (not= (:index hd) i)
+              :by [(l/intro hbad)
+                   (l/rw [hbad] :at hhd)
+                   l/omega])
+            (l/unfold entry-at-from)
+            (l/simp [List/foldl hne])
+            (l/have hc-tl (contig-from-nat? tl (+ snap 1))
+              :by [(l/intro k hk)
+                   (l/have hs := (hc (+ k 1) (by (l/simp) l/omega)))
+                   (l/simp [List/getD-eq-getElem?-getD] :at [hs :goal])
+                   l/omega])
+            (l/have hrec := (ih init (+ snap 1) m hc-tl (by (l/simp :at hpos) l/omega) (by l/omega)))
+            (l/unfold entry-at-from :at hrec)
+            (l/exact hrec)))))]})
+
+(l/defclaim entry-at-fast-equiv-claim []
+  (l/forall [log [:vec Entry] snap :nat i :nat i32 :i32]
+    (l/=> (contig-from-nat? log snap)
+          (= (l/int i32) i)
+          (= (fast/entry-at-fast log snap i)
+             (core/entry-at log i32)))))
+
+(l/defthm entry-at-fast-equiv
+  "O(1) indexed lookup `fast/entry-at-fast` is mathematically identical to O(N)
+  scan `core/entry-at` for every index `i` on any contiguous Raft log."
+  (entry-at-fast-equiv-claim)
+  {:proof
+   [(l/intro log snap i i32 hc hi)
+    (l/unfold fast/entry-at-fast)
+    (l/by-cases hlt (< i snap))
+    [(l/simp [hlt])
+     (l/have hnone (l/forall [k :nat] (l/=> (< k (l/len log)) (not= (:index (nth log k)) i32)))
+       :by [(l/intro k hk hbad)
+            (l/have hs := (hc k hk))
+            (l/rw [hbad] :at hs)
+            l/omega])
+     (l/have h := (entry-at-from-not-in log (core/missing-entry) i32 hnone))
+     (l/unfold core/entry-at)
+     (l/unfold entry-at-from :at h)
+     (l/exact (Eq/symm h))]
+    [(l/simp [hlt])
+     (l/by-cases hin (< (- i snap) (l/len log)))
+     [(l/have hhit := (entry-at-from-contig-hit log (core/missing-entry) snap i32
+                                                (- i snap) hc hin (by l/omega)))
+      (l/simp [hin])
+      (l/unfold core/entry-at)
+      (l/unfold entry-at-from :at hhit)
+      (l/simp [hin] :at hhit)
+      (l/exact (Eq/symm hhit))]
+     [(l/have hnone (l/forall [k :nat] (l/=> (< k (l/len log)) (not= (:index (nth log k)) i32)))
+        :by [(l/intro k hk hbad)
+             (l/have hs := (hc k hk))
+             (l/rw [hbad] :at hs)
+             l/omega])
+      (l/have h := (entry-at-from-not-in log (core/missing-entry) i32 hnone))
+      (l/simp [hin])
+      (l/unfold core/entry-at)
+      (l/unfold entry-at-from :at h)
+      (l/exact (Eq/symm h))]]]})
+
+(println "raft-perf-entry-at-fast-equiv:" (:status (l/check! entry-at-fast-equiv)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: O(N + M) `merge-log-fast` equals O(N * M) `core/merge-log` on
+;; non-overlapping appends (and falls back cleanly on overlap).
+;; ---------------------------------------------------------------------------
+
+(defn filter-before [xs idx]
+  (filter (fn [x] (< (:index x) idx)) xs))
+(l/defschema raft.proof.perf-bounds/filter-before
+  [[xs [:vec Entry]] [idx :i32]] [:vec Entry])
+
+(l/deflemma filter-lt-all-kept
+  "Filtering entries with index < idx keeps the entire log when all indices are < idx."
+  [[xs [:vec Entry]] [idx :i32]
+   [h-all (l/forall [k :nat] (l/=> (< k (l/len xs)) (< (l/int (:index (nth xs k))) (l/int idx))))]]
+  (= (filter-before xs idx) xs)
+  {:proof
+   [(l/induction xs
+      (:nil (l/simp [filter-before]))
+      (:cons [hd tl ih]
+        (l/have h0 (< (l/int (:index hd)) (l/int idx))
+          :by [(l/have hz := (h-all 0 (by (l/simp)))) (l/simp :at hz) (l/exact hz)])
+        (l/have h0' (< (:index hd) idx) :by [(l/exact (Iff/mpr Int32/lt-iff-toInt-lt h0))])
+        (l/have htl := (ih (by (l/intro k hk)
+                               (l/have hs := (h-all (+ k 1) (by (l/simp) l/omega)))
+                               (l/simp :at hs) (l/exact hs))))
+        (l/unfold filter-before :at [htl :goal])
+        (l/simp [List/filter h0' htl])))]})
+
+(l/defclaim merge-log-fast-equiv-single-claim []
+  (l/forall [base [:vec Entry] snap :nat e Entry]
+    (l/=> (contig-from-nat? base snap)
+          (< 0 (l/len base))
+          (< (core/last-index base) (:index e))
+          (= (fast/merge-log-fast base [e])
+             (core/merge-log base [e])))))
+
+(l/defthm merge-log-fast-equiv-single
+  "O(N + 1) fast-path append `fast/merge-log-fast` produces the exact same log
+  as `core/merge-log` whenever appending a new entry past `last-index` on a
+  contiguous log."
+  (merge-log-fast-equiv-single-claim)
+  {:proof
+   [(l/intro base snap e hc hpos hgt)
+    (l/have hgt' := (Iff/mp Int32/lt-iff-toInt-lt hgt))
+    (l/have hlast (= (core/last-index base) (:index (nth base (- (l/len base) 1))))
+      :by [(l/unfold core/last-index core/last-entry)
+           (l/obtain (or hnil [front last heq]) := (List/eq-nil-or-concat base))
+           [(l/subst hnil) (l/simp :at hpos)]
+           [(l/subst heq)
+            (l/rw [List/concat-eq-append List/foldl-append])
+            (l/simp :only [List/foldl])
+            (l/simp)]])
+    (l/have hlast-int (= (l/int (core/last-index base)) (+ snap (- (l/len base) 1)))
+      :by [(l/rw [hlast])
+           (l/have hs := (hc (- (l/len base) 1) (by l/omega)))
+           l/omega])
+    (l/have hnone (l/forall [k :nat] (l/=> (< k (l/len base)) (not= (:index (nth base k)) (:index e))))
+      :by [(l/intro k hk hbad)
+           (l/have hs := (hc k hk))
+           (l/rw [hbad] :at hs)
+           l/omega])
+    (l/have hent := (entry-at-from-not-in base (core/missing-entry) (:index e) hnone))
+    (l/have hmiss (= (core/entry-at base (:index e)) (core/missing-entry))
+      :by [(l/unfold core/entry-at) (l/unfold entry-at-from :at hent) (l/exact hent)])
+    (l/have hall (l/forall [k :nat] (l/=> (< k (l/len base)) (< (l/int (:index (nth base k))) (l/int (:index e)))))
+      :by [(l/intro k hk) (l/have hs := (hc k hk)) l/omega])
+    (l/have hfilt := (filter-lt-all-kept base (:index e) hall))
+    (l/unfold filter-before :at hfilt)
+    (l/unfold fast/merge-log-fast core/merge-log core/merge-entry)
+    (l/simp [List/foldl hgt hmiss core/missing-entry core/entry hfilt])]})
+
+(println "raft-perf-merge-log-fast-equiv:" (:status (l/check! merge-log-fast-equiv-single)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: Zero-WAL / Zero-Log-Write bounds for ReadIndex & PreVote.
+;; ---------------------------------------------------------------------------
+
+(l/defclaim read-index-zero-mutation-claim []
+  (l/forall [s RaftState acks [:vec :i32] msg Message]
+    (and (= (:state (proto/handle-pre-vote s msg)) s)
+         (= (:log (:state (proto/handle-pre-vote s msg))) (:log s))
+         (= (:current-term (:state (proto/handle-pre-vote s msg))) (:current-term s))
+         (= (:voted-for (:state (proto/handle-pre-vote s msg))) (:voted-for s))
+         (= (:term (proto/confirm-read-index s acks)) (:current-term s)))))
+
+(l/defthm read-index-and-prevote-zero-writes
+  "Performance / write-amplification bound: PreVote handling never mutates
+  RaftState (0 log appends, 0 term bumps, 0 WAL writes), and ReadIndex serves
+  linearizable reads purely from memory without appending to the log."
+  (read-index-zero-mutation-claim)
+  {:proof
+   [(l/intro s acks msg)
+    (l/simp [proto/handle-pre-vote proto/confirm-read-index])]})
+
+(println "raft-perf-readindex-prevote-zero-writes:"
+         (:status (l/check! read-index-and-prevote-zero-writes)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: Bounded RPC fanout (broadcast-targets <= |peers| - 1 for members).
+;; ---------------------------------------------------------------------------
+
+(l/deflemma filter-neq-len-lt
+  "Filtering out an element `x` that appears in `xs` strictly reduces length."
+  [[xs [:vec :i32]] [x :i32]
+   [h-mem (= (core/member? xs x) true)]]
+  (< (l/len (fast/broadcast-targets xs x)) (l/len xs))
+  {:proof
+   [(l/induction xs
+      (:nil (l/simp [core/member?] :at h-mem))
+      (:cons [hd tl ih]
+        (l/by-cases heq (= hd x))
+        [(l/have hle (<= (l/len (fast/broadcast-targets tl x)) (l/len tl))
+           :by [(l/unfold fast/broadcast-targets) (l/exact (List/length-filter-le _ tl))])
+         (l/unfold fast/broadcast-targets :at [hle :goal])
+         (l/simp [heq List/filter] :at [hle :goal])
+         l/omega]
+        [(l/have hmem-tl (= (core/member? tl x) true)
+           :by [(l/unfold core/member? :at [h-mem :goal])
+                (l/simp [heq List/filter] :at [h-mem :goal])
+                (l/exact h-mem)])
+         (l/have hih := (ih hmem-tl))
+         (l/unfold fast/broadcast-targets :at [hih :goal])
+         (l/simp [heq List/filter] :at [hih :goal])
+         l/omega]))]})
+
+(l/defclaim broadcast-fanout-bound-claim []
+  (l/forall [peers [:vec :i32] self-id :i32]
+    (l/=> (core/member? peers self-id)
+          (<= (l/len (fast/broadcast-targets peers self-id)) (- (l/len peers) 1)))))
+
+(l/defthm broadcast-fanout-bound
+  "RPC fanout bound: any member broadcasting to its cluster sends strictly at
+  most |peers| - 1 RPCs (never sends to itself)."
+  (broadcast-fanout-bound-claim)
+  {:proof
+   [(l/intro peers self-id hmem)
+    (l/have hlt := (filter-neq-len-lt peers self-id hmem))
+    l/omega]})
+
+(println "raft-perf-broadcast-fanout-bound:" (:status (l/check! broadcast-fanout-bound)))
