@@ -183,6 +183,36 @@
   [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
   :u32)
 
+(defn cpp-tcp-lc-should-close [^(:* cpp/raft_cpp.TcpConnLifecycle) lc]
+  (.should_close_now lc))
+(l/defschema cpp-tcp-lc-should-close
+  [[lc [:* cpp/raft_cpp.TcpConnLifecycle]]]
+  :bool)
+
+(defn cpp-tcp-lc-can-evict [^(:* cpp/raft_cpp.TcpConnLifecycle) lc]
+  (.can_close_on_evict lc))
+(l/defschema cpp-tcp-lc-can-evict
+  [[lc [:* cpp/raft_cpp.TcpConnLifecycle]]]
+  :bool)
+
+(defn cpp-tcp-lc-after-evict [^(:* cpp/raft_cpp.TcpConnLifecycle) lc]
+  (.closed_after_evict lc))
+(l/defschema cpp-tcp-lc-after-evict
+  [[lc [:* cpp/raft_cpp.TcpConnLifecycle]]]
+  :bool)
+
+(defn cpp-bin-valid-kw-len [^(:* cpp/raft_cpp.BinLimits) lim n]
+  (.valid_kw_len lim n))
+(l/defschema cpp-bin-valid-kw-len
+  [[lim [:* cpp/raft_cpp.BinLimits]] [n :i32]]
+  :bool)
+
+(defn cpp-bin-valid-elem-count [^(:* cpp/raft_cpp.BinLimits) lim n]
+  (.valid_elem_count lim n))
+(l/defschema cpp-bin-valid-elem-count
+  [[lim [:* cpp/raft_cpp.BinLimits]] [n :i32]]
+  :bool)
+
 ;; ---------------------------------------------------------------------------
 ;; C++ Mutants (deliberately reproducing real bugs #12, #14, #15, bad magic).
 ;; ---------------------------------------------------------------------------
@@ -239,7 +269,52 @@
       return (v >> 8) & 255u;
     }
   };
+  struct TcpConnLifecycleBug20 {
+    bool is_open;
+    bool failed;
+    bool should_close_now() const {
+      return failed;
+    }
+  };
+  struct BinLimitsNoCapBug {
+    int32_t max_kw_len;
+    int32_t max_elems;
+    bool valid_kw_len(int32_t n) const {
+      return n >= 0;
+    }
+    bool valid_elem_count(int32_t n) const {
+      return n >= 0;
+    }
+  };
+  struct TlsConnNoSigpipeBug {
+    bool handshaken;
+    bool peer_verified;
+    bool nosigpipe;
+    bool failed;
+    bool closed;
+    bool can_app_io() const {
+      return handshaken && peer_verified && !failed && !closed;
+    }
+  };
 }")
+
+(defn mutant-tls-nosigpipe-can-io [^(:* cpp/raft_cpp_mutants.TlsConnNoSigpipeBug) g]
+  (.can_app_io g))
+(l/defschema mutant-tls-nosigpipe-can-io
+  [[g [:* cpp/raft_cpp_mutants.TlsConnNoSigpipeBug]]]
+  :bool)
+
+(defn mutant-tcp-lc-should-close [^(:* cpp/raft_cpp_mutants.TcpConnLifecycleBug20) lc]
+  (.should_close_now lc))
+(l/defschema mutant-tcp-lc-should-close
+  [[lc [:* cpp/raft_cpp_mutants.TcpConnLifecycleBug20]]]
+  :bool)
+
+(defn mutant-bin-valid-kw-len [^(:* cpp/raft_cpp_mutants.BinLimitsNoCapBug) lim n]
+  (.valid_kw_len lim n))
+(l/defschema mutant-bin-valid-kw-len
+  [[lim [:* cpp/raft_cpp_mutants.BinLimitsNoCapBug]] [n :i32]]
+  :bool)
 
 (defn mutant-tcp-poll-ready [^(:* cpp/raft_cpp_mutants.TcpFramerBug12) f buf-len header-len kernel-ready]
   (.poll_ready f buf-len header-len kernel-ready))
@@ -410,6 +485,7 @@
   [[g [:* cpp/raft_cpp.TlsConnGuard]] [in-table :bool] [buf-len :i32] [header-len :i32] [max-frame :i32]]
   (and (l/=> (or (= (.-handshaken g) false)
                  (= (.-peer_verified g) false)
+                 (= (.-nosigpipe g) false)
                  (= (.-failed g) true)
                  (= (.-closed g) true))
              (= (cpp-tls-can-app-io g) false))
@@ -682,6 +758,58 @@
   [[c [:* cpp/raft_cpp_mutants.BigEndianSwapBug]] [b0 :u8] [b1 :u8]]
   (= (mutant-be-u16-b0 c (mutant-be-pack-u16 c b0 b1)) b0))
 
+;; ---------------------------------------------------------------------------
+;; Theorem 12 & 13: Bug #20 TcpConnLifecycle & Bug #24 BinLimits + Mutants
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-tcp-conn-lifecycle-no-double-close
+  "Bug #20 fix: real C++ TcpConnLifecycle::should_close_now is true iff the
+  socket is BOTH is_open and failed (never double-closing an already-closed FD),
+  and closed_after_evict transitions is_open to false."
+  [[lc [:* cpp/raft_cpp.TcpConnLifecycle]]]
+  (and (l/=> (= (.-is_open lc) false)
+             (= (cpp-tcp-lc-should-close lc) false))
+       (l/=> (= (.-failed lc) false)
+             (= (cpp-tcp-lc-should-close lc) false))
+       (l/=> (= (.-is_open lc) true)
+             (= (.-failed lc) true)
+             (= (cpp-tcp-lc-should-close lc) true))
+       (= (cpp-tcp-lc-can-evict lc) (.-is_open lc))
+       (= (cpp-tcp-lc-after-evict lc) false)))
+
+(l/defthm cpp-bin-limits-bounds-safety
+  "Bug #24 fix: real C++ BinLimits enforces both lower (>= 0) and upper
+  (<= max_kw_len / <= max_elems) bounds on TLV keyword lengths and collection
+  element counts, preventing u16 truncation and unbounded decode allocation."
+  [[lim [:* cpp/raft_cpp.BinLimits]] [n :i32]]
+  (and (l/=> (or (< n 0) (> n (.-max_kw_len lim)))
+             (= (cpp-bin-valid-kw-len lim n) false))
+       (l/=> (<= 0 n) (<= n (.-max_kw_len lim))
+             (= (cpp-bin-valid-kw-len lim n) true))
+       (l/=> (or (< n 0) (> n (.-max_elems lim)))
+             (= (cpp-bin-valid-elem-count lim n) false))
+       (l/=> (<= 0 n) (<= n (.-max_elems lim))
+             (= (cpp-bin-valid-elem-count lim n) true))))
+
+(l/defthm cpp-mutant-tcp-double-close-fails
+  "Mutant (Bug #20): closing on failed without checking is_open fails no-double-close."
+  [[lc [:* cpp/raft_cpp_mutants.TcpConnLifecycleBug20]]]
+  (l/=> (= (.-is_open lc) false)
+        (= (mutant-tcp-lc-should-close lc) false)))
+
+(l/defthm cpp-mutant-bin-limits-nocap-fails
+  "Mutant (Bug #24): omitting max_kw_len cap fails upper-bound rejection."
+  [[lim [:* cpp/raft_cpp_mutants.BinLimitsNoCapBug]] [n :i32]]
+  (l/=> (> n (.-max_kw_len lim))
+        (= (mutant-bin-valid-kw-len lim n) false)))
+
+(l/defthm cpp-mutant-bug21-nosigpipe-fails
+  "Mutant (Bug #21): omitting SO_NOSIGPIPE check in TlsConnGuard::can_app_io
+  allows app I/O on a socket without SIGPIPE protection."
+  [[g [:* cpp/raft_cpp_mutants.TlsConnNoSigpipeBug]]]
+  (l/=> (= (.-nosigpipe g) false)
+        (= (mutant-tls-nosigpipe-can-io g) false)))
+
 (defn run-checks!
   "Run all real C++ Lean 4 proofs and C++ mutation checks."
   []
@@ -696,12 +824,17 @@
   (println "raft-cpp-big-endian-u16-roundtrip:" (:status (l/check! cpp-big-endian-u16-roundtrip)))
   (println "raft-cpp-big-endian-u32-roundtrip:" (:status (l/check! cpp-big-endian-u32-roundtrip)))
   (println "raft-cpp-crc32-branchless-equiv:" (:status (l/check! cpp-crc32-branchless-equiv)))
+  (println "raft-cpp-tcp-conn-lifecycle-no-double-close:" (:status (l/check! cpp-tcp-conn-lifecycle-no-double-close)))
+  (println "raft-cpp-bin-limits-bounds-safety:" (:status (l/check! cpp-bin-limits-bounds-safety)))
   (println "raft-cpp-mutant-bug12-fails:" (:status (l/check! cpp-mutant-bug12-fails)))
   (println "raft-cpp-mutant-bug14-fin-fails:" (:status (l/check! cpp-mutant-bug14-fin-fails)))
   (println "raft-cpp-mutant-bug15-double-free-fails:" (:status (l/check! cpp-mutant-bug15-double-free-fails)))
   (println "raft-cpp-mutant-bin-nomagic-fails:" (:status (l/check! cpp-mutant-bin-nomagic-fails)))
   (println "raft-cpp-mutant-crc32-poly-fails:" (:status (l/check! cpp-mutant-crc32-poly-fails)))
-  (println "raft-cpp-mutant-be-shift-fails:" (:status (l/check! cpp-mutant-be-shift-fails))))
+  (println "raft-cpp-mutant-be-shift-fails:" (:status (l/check! cpp-mutant-be-shift-fails)))
+  (println "raft-cpp-mutant-tcp-double-close-fails:" (:status (l/check! cpp-mutant-tcp-double-close-fails)))
+  (println "raft-cpp-mutant-bin-limits-nocap-fails:" (:status (l/check! cpp-mutant-bin-limits-nocap-fails)))
+  (println "raft-cpp-mutant-bug21-nosigpipe-fails:" (:status (l/check! cpp-mutant-bug21-nosigpipe-fails))))
 
 (comment
   (run-checks!))

@@ -31,13 +31,15 @@ Follow these strictly on every change.
 - **Options are ALWAYS one optional trailing map:** `{:proof [...] :by ... :uses [...] :trust ...}` (omitted when `l/auto` closes the goal).
   - Flattened keyword options (`:proof [...]` outside a map) and `:given`/`:when` syntax are **refused**.
 - **No duplicate aliases or silent fallbacks.** Do not add compatibility fallbacks that accept rejected syntax.
-- **Proof namespaces must be REPL-friendly and side-effect free on load:** `defthm` / `deflemma` define inspectable values without executing Lean on load; put runnable verification scripts in `*_run.jank` files or inside `(comment ...)`.
+- **Proof namespaces must be REPL-friendly and side-effect free on load:** `defthm` / `deflemma` define inspectable values without executing Lean on load; expose a `(defn run-checks! [] ...)` function and invoke it via `@run <ns>` in `tools/manifest.txt` and `./tools/prove.sh` — **never** create 4-line boilerplate `*_run.jank` shim files just to call `(run-checks!)`.
+- **Follow a REPL-driven development workflow (`./nrepl.sh`):** when iterating on jank code, schemas, specs, or proofs, start and stay inside a running nREPL session (`./nrepl.sh`, port `7888`) and hot-reload/re-evaluate individual forms and `(l/check! ...)` calls in-process instead of restarting a cold process on every edit. Only restart the process when changing non-hot-reloadable layers (e.g. C++ `cpp/raw` structs/functions, `JankHost.lean`, or `libjank_embed.dylib`) that cannot be hot-reloaded — and prefer making layers hot-reloadable whenever feasible. Use `./tools/prove-all.sh --jobs 6` for final full-suite verification.
 
 ## 4. Soundness, axioms, and non-vacuity
 
 - **Standard Lean axioms only** (`[propext, Classical.choice, Quot.sound]`, zero `sorry`) by default.
   - `native_decide` / `bv_decide` are rejected by default (`:reason :axiom-violation`) and allowed only under explicit `{:trust #{:native}}`, which is recorded in `:assumptions`.
 - **Every major proof suite must include mutation / negative tests** (`:error` on buggy mutants or counterexample witnesses) to prove theorems are non-vacuous.
+- **Prove cross-module seams and expand the model whenever a bug sits outside it.** Whenever a bug is discovered outside existing proofs (e.g. an RPC constructor rejected by a wire filter, a constant mismatch across files, a C++/jank resource ownership bug, a server-wiring gap, or an OS/socket option flag like `SO_NOSIGPIPE`), expand the model to cover that boundary and add a **cross-module or C++ theorem + negative mutant** so that bug class can never recur.
 - **Watch jank's integer semantics (`UPSTREAM.md` #1):** `(+ i32 i32)` wraps at 32 bits (`small_integer`); use `(inc x)` or explicit width schemas (`:u32`/`:u64`/`:nat`) and verify with `l/check-return-range!` and differential conformance tests (`diff_conformance_run.jank`, `diff_corpus_run.jank`).
 - **Use `[:maybe T]` (`Option T`) for genuinely nilable values** instead of relying on nil-defaulting; `nil?`/`some?` on non-`Option` types is rejected with `:reason :soundness`.
 

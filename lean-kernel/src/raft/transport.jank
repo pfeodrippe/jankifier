@@ -116,9 +116,11 @@
           clients (:clients net)
           tls? (= (:kind net) :tls)
           existing (get (deref clients) pair)
-          existing (if (and tls? existing (pos? existing)
-                            (= 1 (cpp/raft_tls_failed existing)))
-                     (do (evict-client! net pair existing true) nil)
+          existing (if (and existing (pos? existing)
+                            (= 1 (if tls?
+                                   (cpp/raft_tls_failed existing)
+                                   (cpp/raft_tcp_failed existing))))
+                     (do (evict-client! net pair existing tls?) nil)
                      existing)
           fd (or existing
                  (when (backoff-ready? net pair)
@@ -206,36 +208,57 @@
                                   (recur (inc i) (conj acc (nth fds i)))
                                   (recur (inc i) acc))
                                 acc)))))]
-        (reduce
-          (fn [n fd]
-            (loop [cnt n]
-              (let [data (if tls?
-                           (cpp/raft_tls_poll fd)
-                           (cpp/raft_tcp_recv fd))]
-                (if (empty? data)
-                  cnt
-                  (let [msg (safe-read-msg data)
-                        expected-to (get conns fd)]
-                    (if (and msg
-                             (auth-ok? net msg)
-                             (or (nil? expected-to) (= expected-to (:to msg))))
-                      (do (enqueue! net (:to msg) msg) (recur (inc cnt)))
-                      (recur cnt)))))))
-          0
-          ready-fds)))
+        (let [total
+              (reduce
+                (fn [n fd]
+                  (loop [cnt n]
+                    (let [data (if tls?
+                                 (cpp/raft_tls_poll fd)
+                                 (cpp/raft_tcp_recv fd))]
+                      (if (empty? data)
+                        cnt
+                        (let [msg (safe-read-msg data)
+                              expected-to (get conns fd)]
+                          (if (and msg
+                                   (auth-ok? net msg)
+                                   (or (nil? expected-to) (= expected-to (:to msg))))
+                            (do (enqueue! net (:to msg) msg) (recur (inc cnt)))
+                            (recur cnt)))))))
+                0
+                ready-fds)]
+          ;; Bug #20 fix: evict and close any accepted or client socket that
+          ;; reached EOF/error during poll() so FDs are never leaked or double-closed.
+          (doseq [fd ready-fds]
+            (let [dead? (= 1 (if tls? (cpp/raft_tls_failed fd) (cpp/raft_tcp_failed fd)))]
+              (when dead?
+                (let [in-conns? (contains? (deref (:connections net)) fd)
+                      client-pairs (keep (fn [[pair cfd]] (when (= cfd fd) pair))
+                                         (deref (:clients net)))]
+                  (when in-conns?
+                    (swap! (:connections net) dissoc fd))
+                  (doseq [pair client-pairs]
+                    (swap! (:clients net) dissoc pair))
+                  (when (or in-conns? (seq client-pairs))
+                    (if tls?
+                      (cpp/raft_tls_close fd)
+                      (cpp/raft_tcp_close fd)))))))
+          total)))
     0))
 
 (defn close-network! [net]
   (when (or (= (:kind net) :tcp) (= (:kind net) :tls))
-    (let [tls? (= (:kind net) :tls)]
-      (doseq [[_ fd] (deref (:connections net))]
-        nil)
-      (doseq [fd (keys (deref (:connections net)))]
-        (if tls? (cpp/raft_tls_close fd) (cpp/raft_tcp_close fd)))
-      (doseq [[_ fd] (deref (:clients net))]
-        (if tls? (cpp/raft_tls_close fd) (cpp/raft_tcp_close fd)))
+    (let [tls? (= (:kind net) :tls)
+          open-fds (vec (distinct (concat (keys (deref (:connections net)))
+                                          (vals (deref (:clients net))))))]
+      (reset! (:connections net) {})
+      (reset! (:clients net) {})
+      (doseq [fd open-fds]
+        (when (and fd (pos? fd))
+          (if tls? (cpp/raft_tls_close fd) (cpp/raft_tcp_close fd))))
       (doseq [[_ lfd] (deref (:listeners net))]
-        (cpp/raft_tcp_close lfd))
+        (when (and lfd (pos? lfd))
+          (cpp/raft_tcp_close lfd)))
+      (reset! (:listeners net) {})
       (when tls?
         (cpp/raft_tls_free_ctx (:server-ctx net))
         (cpp/raft_tls_free_ctx (:client-ctx net)))))

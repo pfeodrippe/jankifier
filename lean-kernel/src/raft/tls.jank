@@ -7,10 +7,11 @@
   struct TlsConnGuard {
     bool handshaken;
     bool peer_verified;
+    bool nosigpipe;
     bool failed;
     bool closed;
     bool can_app_io() const {
-      return handshaken && peer_verified && !failed && !closed;
+      return handshaken && peer_verified && nosigpipe && !failed && !closed;
     }
     bool should_free_ssl(bool in_table) const {
       return in_table && !closed;
@@ -56,11 +57,22 @@ struct raft_tls_conn {
   bool server;
   bool handshaken;
   bool peer_verified;
+  bool nosigpipe;
   bool failed;
   std::string in;
   std::string out;
 };
 static std::unordered_map<long, raft_tls_conn> raft_tls_conns;
+
+static bool raft_tls_enable_nosigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
+#else
+  (void)fd;
+  return true;
+#endif
+}
 
 static int32_t raft_tls_peek_header_len(const std::string &b) {
   if(b.size() < 4) return 0;
@@ -115,6 +127,7 @@ extern \"C\" long raft_tls_listen(long port) {
   if(fd < 0) return -errno;
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  raft_tls_enable_nosigpipe(fd);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -137,19 +150,22 @@ static void raft_tls_make_nonblocking(int fd) {
 }
 
 extern \"C\" long raft_tls_accept(long lfd, long ctx_) {
+  if(ctx_ <= 0) return -1;
   int fd = accept((int)lfd, nullptr, nullptr);
   if(fd < 0) return 0;
+  bool nsp = raft_tls_enable_nosigpipe(fd);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
   SSL_CTX* ctx = (SSL_CTX*)ctx_;
   SSL* ssl = SSL_new(ctx);
   if(!ssl) { close(fd); return -1; }
   SSL_set_fd(ssl, fd);
   SSL_set_accept_state(ssl);
-  raft_tls_conns[(long)ssl] = { fd, true, false, false, false, \"\", \"\" };
+  raft_tls_conns[(long)ssl] = { fd, true, false, false, nsp, !nsp, \"\", \"\" };
   return (long)ssl;
 }
 
 extern \"C\" long raft_tls_connect(long ctx_, const char* host, long port) {
+  if(ctx_ <= 0) return -1;
   addrinfo hints{};
   hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
@@ -158,6 +174,7 @@ extern \"C\" long raft_tls_connect(long ctx_, const char* host, long port) {
   if(getaddrinfo(host, p.c_str(), &hints, &res) != 0) return -1;
   int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
   if(fd < 0) { freeaddrinfo(res); return -1; }
+  bool nsp = raft_tls_enable_nosigpipe(fd);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
   int r = connect(fd, res->ai_addr, res->ai_addrlen);
   if(r != 0 && errno != EINPROGRESS) { int e = -errno; close(fd); freeaddrinfo(res); return e; }
@@ -168,7 +185,7 @@ extern \"C\" long raft_tls_connect(long ctx_, const char* host, long port) {
   SSL_set_fd(ssl, fd);
   SSL_set_connect_state(ssl);
   SSL_set_tlsext_host_name(ssl, host);
-  raft_tls_conns[(long)ssl] = { fd, false, false, false, false, \"\", \"\" };
+  raft_tls_conns[(long)ssl] = { fd, false, false, false, nsp, !nsp, \"\", \"\" };
   return (long)ssl;
 }
 
@@ -177,7 +194,7 @@ static void raft_tls_flush(long ssl_) {
   auto it = raft_tls_conns.find(ssl_);
   if(it == raft_tls_conns.end()) return;
   auto &c = it->second;
-  raft_cpp::TlsConnGuard g{ c.handshaken, c.peer_verified, c.failed, false };
+  raft_cpp::TlsConnGuard g{ c.handshaken, c.peer_verified, c.nosigpipe, c.failed, false };
   if(!g.can_app_io()) return;
   auto &out = c.out;
   while(!out.empty()) {
@@ -197,7 +214,7 @@ extern \"C\" long raft_tls_send(long ssl_, const char* data, long len) {
   auto it = raft_tls_conns.find(ssl_);
   if(it == raft_tls_conns.end() || it->second.failed) return -1;
   auto &c = it->second;
-  raft_cpp::TlsConnGuard g{ c.handshaken, c.peer_verified, c.failed, false };
+  raft_cpp::TlsConnGuard g{ c.handshaken, c.peer_verified, c.nosigpipe, c.failed, false };
   if(c.out.size() > (size_t)RAFT_TLS_MAX_FRAME_BYTES * 2 ||
      !g.can_queue_out((int32_t)c.out.size(), (int32_t)len, (int32_t)RAFT_TLS_MAX_FRAME_BYTES)) {
     return -ENOBUFS;
@@ -241,7 +258,7 @@ extern \"C\" jank::runtime::object_ref raft_tls_poll(long ssl_) {
     }
   }
   raft_tls_flush(ssl_);
-  raft_cpp::TlsConnGuard g{ c.handshaken, c.peer_verified, c.failed, false };
+  raft_cpp::TlsConnGuard g{ c.handshaken, c.peer_verified, c.nosigpipe, c.failed, false };
   char tmp[4096];
   while(g.can_app_io()) {
     int32_t hlen = raft_tls_peek_header_len(c.in);
@@ -264,7 +281,7 @@ extern \"C\" jank::runtime::object_ref raft_tls_poll(long ssl_) {
   }
   // Bug #17 fix: drain any complete buffered frame even after SSL_ERROR_ZERO_RETURN
   // via TlsConnGuard::can_drain_buffered (never dropping already-authenticated frames).
-  raft_cpp::TlsConnGuard g_drain{ c.handshaken, c.peer_verified, c.failed, false };
+  raft_cpp::TlsConnGuard g_drain{ c.handshaken, c.peer_verified, c.nosigpipe, c.failed, false };
   int32_t hlen = raft_tls_peek_header_len(c.in);
   if(hlen < 0) {
     c.failed = true;
@@ -299,6 +316,7 @@ extern \"C\" long raft_tls_close(long ssl_) {
   bool in_table = (it != raft_tls_conns.end());
   raft_cpp::TlsConnGuard g{ in_table ? it->second.handshaken : false,
                             in_table ? it->second.peer_verified : false,
+                            in_table ? it->second.nosigpipe : false,
                             in_table ? it->second.failed : true,
                             !in_table };
   if(g.should_free_ssl(in_table)) {

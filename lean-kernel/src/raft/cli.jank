@@ -7,7 +7,11 @@
     RAFT_STATUS_FILE (e.g. /tmp/raft-mp-1.status)
     RAFT_CMD_FILE  (optional: file with integer commands to submit when leader)
     RAFT_RUN_TICKS (e.g. 120)
-    RAFT_TOKEN     (optional cluster auth token)"
+    RAFT_TOKEN     (optional cluster auth token)
+    RAFT_TLS_CERT  (optional mTLS certificate PEM path)
+    RAFT_TLS_KEY   (optional mTLS private key PEM path)
+    RAFT_TLS_CA    (optional mTLS CA bundle PEM path)
+    RAFT_SNAPSHOT_THRESHOLD (optional auto-compaction log length threshold, default 512)"
   (:require [clojure.string :as str]
             [raft.core :as core]
             [raft.sm :as sm]
@@ -19,6 +23,8 @@
             [raft.tcp]))
 
 (cpp/raw "#include <cstdlib>
+#include <csignal>
+#include <atomic>
 #include <fcntl.h>
 #include <unistd.h>
 #include <cstdio>
@@ -26,6 +32,22 @@
 #include <string>
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
+
+static std::atomic<int> raft_cli_stop_flag{ 0 };
+static void raft_cli_signal_handler(int) {
+  raft_cli_stop_flag.store(1, std::memory_order_relaxed);
+}
+
+extern \"C\" long raft_install_signal_handlers() {
+  raft_cli_stop_flag.store(0, std::memory_order_relaxed);
+  std::signal(SIGINT, raft_cli_signal_handler);
+  std::signal(SIGTERM, raft_cli_signal_handler);
+  return 0;
+}
+
+extern \"C\" long raft_stop_requested() {
+  return raft_cli_stop_flag.load(std::memory_order_relaxed);
+}
 
 extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
   const char* v = std::getenv(k);
@@ -69,6 +91,15 @@ extern \"C\" long raft_write_text_atomic(const char* path, const char* data, lon
   (and (= role :leader)
        (> current-term last-noop-term)))
 
+(defn should-auto-compact?
+  "Bug #25 fix: trigger snapshot compaction iff committed entries beyond the
+  last snapshot reach at least `threshold` (and `threshold > 0`), guaranteeing
+  we never compact past `commit-index`."
+  [commit-idx snap-idx threshold]
+  (and (> threshold 0)
+       (> commit-idx snap-idx)
+       (>= (- commit-idx snap-idx) threshold)))
+
 (defn env-str [k default]
   (let [v (cpp/raft_getenv k)]
     (if (empty? v) default v)))
@@ -89,12 +120,20 @@ extern \"C\" long raft_write_text_atomic(const char* path, const char* data, lon
         max-ticks (read-string (env-str "RAFT_RUN_TICKS" "120"))
         token-s (env-str "RAFT_TOKEN" "")
         token (if (empty? token-s) nil token-s)
+        tls-cert (env-str "RAFT_TLS_CERT" "")
+        tls-key (env-str "RAFT_TLS_KEY" "")
+        tls-ca (env-str "RAFT_TLS_CA" "")
+        snap-threshold (read-string (env-str "RAFT_SNAPSHOT_THRESHOLD" "512"))
         addrs (parse-peers peers-spec)
         peer-ids (vec (sort (keys addrs)))
         init-state (core/new-state id peer-ids)
         recovered (storage/recover-state! wal-path init-state)
         my-addr {id (get addrs id)}
-        net (let [n (transport/tcp-network my-addr {:token token})]
+        net (let [n (if (and (not (empty? tls-cert))
+                             (not (empty? tls-key))
+                             (not (empty? tls-ca)))
+                      (transport/tls-network my-addr {:cert tls-cert :key tls-key :ca tls-ca :token token})
+                      (transport/tcp-network my-addr {:token token}))]
               (assoc n :addresses addrs))
         prev-state (atom recovered)
         ;; Bug #16 fix (R1 persist-before-send): wire synchronous WAL fsync into
@@ -109,10 +148,11 @@ extern \"C\" long raft_write_text_atomic(const char* path, const char* data, lon
                                                 :election-timeout (+ 400 (* 120 id))})
         submitted (atom false)
         noop-term (atom 0)]
+    (cpp/raft_install_signal_handlers)
     (metrics/log-event! :info id :node-start {:peers peer-ids :term (:current-term recovered)
                                               :commit (:commit-index recovered)})
     (loop [i 0]
-      (when (< i max-ticks)
+      (when (and (< i max-ticks) (zero? (cpp/raft_stop_requested)))
         (transport/poll! net)
         (server/tick! srv)
         (server/receive! srv)
@@ -133,6 +173,11 @@ extern \"C\" long raft_write_text_atomic(const char* path, const char* data, lon
               (server/submit! srv (read-string ln)))
             (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state srv))))})
             (reset! submitted true)))
+        ;; Bug #25 fix: periodic automatic snapshot compaction when committed entries
+        ;; beyond snapshot-index reach RAFT_SNAPSHOT_THRESHOLD.
+        (let [s (deref (:state srv))]
+          (when (should-auto-compact? (:commit-index s) (:snapshot-index s) snap-threshold)
+            (server/compact! srv (:commit-index s))))
         (persist-fn (deref (:state srv)))
         (when (zero? (mod i 10))
           (let [s (deref (:state srv))

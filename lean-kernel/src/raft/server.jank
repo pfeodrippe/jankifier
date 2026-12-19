@@ -47,6 +47,44 @@
         msgs (map (fn [p] (cluster/request-vote-msg s p)) peers)]
     (doseq [msg msgs] (send! server (:to msg) msg))))
 
+(defn should-reset-deadline?
+  "Raft §5.2 (Bug #22 fix): only a current-or-newer-term leader's AppendEntries
+  or InstallSnapshot may reset our election timer; stale-term messages never
+  starve elections."
+  [old-term msg-term]
+  (>= msg-term old-term))
+
+(defn became-leader?
+  "Bug #23 fix: true iff a RequestVoteResponse transitioned the node from a
+  non-leader role into :leader (preventing duplicate vote re-broadcasts)."
+  [old-role new-role]
+  (and (not= old-role :leader)
+       (= new-role :leader)))
+
+(defn replication-targets
+  "Bug #23 fix: deduplicated union of voting peers and non-voting learners,
+  excluding self, so added learners receive AppendEntries and can catch up."
+  [self-id peers learners]
+  (vec (filter (fn [p] (not= p self-id))
+               (reduce core/add-vote peers learners))))
+
+(defn snapshot-chunk-reply
+  "Bug #23 fix: AppendEntriesResponse sent after a follower completes streaming
+  an InstallSnapshot chunk sequence, advancing the leader's match-index."
+  [state to]
+  (core/reply-append (:id state) to (:current-term state) true (:snapshot-index state)))
+
+(defn broadcast-learners!
+  "Replicate log/snapshot entries to all non-voting learners of a leader."
+  [server]
+  (let [s (deref (:state server))]
+    (when (and (= (:role s) :leader) (:learners server))
+      (doseq [l (deref (:learners server))]
+        (when (and (not= l (:id server))
+                   (not (core/member? (:peers s) l)))
+          (send! server l (cluster/replicate-msg s l))))))
+  nil)
+
 (defn broadcast-append! [server]
   (let [s (deref (:state server))]
     (doseq [p (:peers s)]
@@ -87,16 +125,19 @@
         (send! server (:from msg) (:reply r)))
 
       :request-vote-response
-      (let [s (core/handle-vote-response (deref state) msg)]
+      (let [old (deref state)
+            s (core/handle-vote-response old msg)]
         (reset! state s)
         (persist! server)
-        (when (= (:role s) :leader)
+        (when (became-leader? (:role old) (:role s))
           (broadcast-append! server)))
 
       :append-entries
-      (let [r (core/handle-append-entries (deref state) msg)]
+      (let [old (deref state)
+            r (core/handle-append-entries old msg)]
         (reset! state (:state r))
-        (reset-deadline! server)
+        (when (should-reset-deadline? (:current-term old) (:term msg))
+          (reset-deadline! server))
         (persist! server)
         (send! server (:from msg) (:reply r)))
 
@@ -113,9 +154,11 @@
           (send! server peer (cluster/replicate-msg s peer))))
 
       :install-snapshot
-      (let [r (core/handle-install-snapshot (deref state) msg)]
+      (let [old (deref state)
+            r (core/handle-install-snapshot old msg)]
         (reset! state (:state r))
-        (reset-deadline! server)
+        (when (should-reset-deadline? (:current-term old) (:term msg))
+          (reset-deadline! server))
         (persist! server)
         (send! server (:from msg) (:reply r)))
 
@@ -149,7 +192,13 @@
     nil))
 
 (defn tick! [server]
-  (tick-at! server ((:clock server))))
+  (let [now ((:clock server))
+        was-due (and (alive? server)
+                     (= (:role (deref (:state server))) :leader)
+                     (>= now (deref (:next-heartbeat server))))]
+    (tick-at! server now)
+    (when was-due
+      (broadcast-learners! server))))
 
 (defn start-pre-election! [server]
   (let [s (deref (:state server))
@@ -178,15 +227,18 @@
         (start-election! server ((:clock server)))))
 
     :install-snapshot-chunk
-    (let [r (protocol/apply-snapshot-chunk
-              (deref (:state server))
+    (let [old (deref (:state server))
+          r (protocol/apply-snapshot-chunk
+              old
               (deref (:snap-stream server))
               msg)]
       (reset! (:snap-stream server) (:stream r))
       (when (:installed r)
         (reset! (:state server) (:state r))
-        (reset-deadline! server)
-        (persist! server)))
+        (when (should-reset-deadline? (:current-term old) (:term msg))
+          (reset-deadline! server))
+        (persist! server)
+        (send! server (:from msg) (snapshot-chunk-reply (:state r) (:from msg)))))
 
     :timeout-now
     (let [old (deref (:state server))
@@ -305,12 +357,13 @@
 
 (defn submit-batch! [server cmds]
   (let [s (deref (:state server))]
-    (if (= (:role s) :leader)
+    (if (and (alive? server) (= (:role s) :leader))
       (do
         (reset! (:state server) (ops/append-batch s cmds))
         (metrics/inc-counter! (:metrics server) :batches-submitted)
         (persist! server)
         (broadcast-append! server)
+        (broadcast-learners! server)
         true)
       false)))
 

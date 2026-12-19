@@ -17,15 +17,22 @@
             [raft.core :as core]
             [raft.protocol :as proto]
             [raft.ops :as ops]
+            [raft.wire :as wire]
+            [raft.server :as server]
             [raft.transport :as transport]
             [raft.proof.model :refer [Entry Message RaftState VoteResult]]
             [raft.proof.prod-features-safety :as pfs :refer [SnapshotChunk SnapshotStream ChunkResult]]
             [raft.proof.ops-safety :as os :refer [PromoteResult]]
             [lean.int32 :as Int32]
             [lean.iff :as Iff]
+            [lean.list :as List]
             [lean.core :refer [Bool Int32 Nat rfl]]))
 
 (l/defschema raft.transport/backoff-delay-ms [[fails :nat]] :nat)
+(l/defschema raft.server/should-reset-deadline? [[old-term :nat] [msg-term :nat]] :bool)
+(l/defschema raft.server/became-leader? [[old-role :keyword] [new-role :keyword]] :bool)
+(l/defschema raft.server/replication-targets [[self-id :i32] [peers [:vec :i32]] [learners [:vec :i32]]] [:vec :i32])
+(l/defschema raft.server/snapshot-chunk-reply [[state RaftState] [to :i32]] Message)
 
 ;; ---------------------------------------------------------------------------
 ;; Theorem 1: Real raft.transport/backoff-delay-ms is bounded [10, 500] & monotone
@@ -135,6 +142,107 @@
     (l/unfold ops/promote-learner)
     (l/refine [(by l/grind) ht hv (by (l/rw [hr hlead]))])]})
 
+;; ---------------------------------------------------------------------------
+;; Cross-module Seam Theorems (Bugs #19, #22, #23) + Mutant
+;; ---------------------------------------------------------------------------
+
+(l/defthm server-ext-all-rpc-constructors-valid-on-wire
+  "Cross-module seam (Bug #19): EVERY RPC constructor across raft.core,
+  raft.protocol, and raft.ops — including `ops/timeout-now-msg`, `proto/pre-vote-request`,
+  and `server/snapshot-chunk-reply` — passes `wire/valid-msg-type?` so no valid
+  Raft RPC can ever be silently dropped by the transport authentication gate."
+  [[s RaftState] [from :i32] [to :i32] [term :nat] [idx :i32] [lt :nat]
+   [entries [:vec Entry]] [snap-e Entry] [snap-cmds [:vec :nat]]
+   [snap-res [:map [:vec :i32] :nat]] [snap-cfg [:vec :i32]]]
+  (and (= (wire/valid-msg-type? (core/vote-request from to term from idx lt)) true)
+       (= (wire/valid-msg-type? (core/reply-vote from to term true)) true)
+       (= (wire/valid-msg-type? (core/append-request from to term from idx lt entries idx)) true)
+       (= (wire/valid-msg-type? (core/reply-append from to term true idx)) true)
+       (= (wire/valid-msg-type? (core/install-snapshot-request from to term from idx lt snap-e snap-cmds snap-res snap-cfg)) true)
+       (= (wire/valid-msg-type? (proto/pre-vote-request s to)) true)
+       (= (wire/valid-msg-type? (ops/timeout-now-msg s to)) true)
+       (= (wire/valid-msg-type? (server/snapshot-chunk-reply s to)) true)))
+
+(l/defthm server-ext-stale-term-never-resets-deadline
+  "Raft §5.2 (Bug #22 fix): `server/should-reset-deadline?` rejects every
+  stale-term RPC (`msg-term < old-term`) so partitioned ex-leaders can never
+  starve elections, and accepts every current-or-newer-term leader RPC."
+  [[old-term :nat] [msg-term :nat]]
+  (and (l/=> (< msg-term old-term)
+             (= (server/should-reset-deadline? old-term msg-term) false))
+       (l/=> (<= old-term msg-term)
+             (= (server/should-reset-deadline? old-term msg-term) true))))
+
+(defn mutant-always-reset-deadline? [old-term msg-term]
+  true)
+(l/defschema mutant-always-reset-deadline? [[old-term :nat] [msg-term :nat]] :bool)
+
+(l/defthm server-ext-mutant-stale-deadline-fails
+  "Mutant (Bug #22): unconditionally resetting election deadline fails §5.2."
+  [[old-term :nat] [msg-term :nat]]
+  (l/=> (< msg-term old-term)
+        (= (mutant-always-reset-deadline? old-term msg-term) false)))
+
+(l/defthm server-ext-became-leader-transition-only
+  "Bug #23 fix: `server/became-leader?` is true iff the node transitioned from
+  a non-leader role into `:leader`; duplicate vote replies on an already-leader
+  node never trigger redundant broadcasts."
+  [[old-role :keyword] [new-role :keyword]]
+  (and (= (server/became-leader? :leader :leader) false)
+       (= (server/became-leader? :candidate :leader) true)
+       (l/=> (= new-role :follower)
+             (= (server/became-leader? old-role new-role) false))))
+
+(l/defthm server-ext-snapshot-chunk-reply-advances
+  "Bug #23 seam: completing `:install-snapshot-chunk` emits an
+  `:append-entries-response` with `:success true`, `:term (:current-term s)`,
+  and `:match-index (:snapshot-index s)` that passes `wire/valid-msg-type?`."
+  [[s RaftState] [to :i32]]
+  (let [r (server/snapshot-chunk-reply s to)]
+    (and (= (:type r) :append-entries-response)
+         (= (:from r) (:id s))
+         (= (:to r) to)
+         (= (:term r) (:current-term s))
+         (= (:success r) true)
+         (= (:match-index r) (:snapshot-index s))
+         (= (wire/valid-msg-type? r) true))))
+
+(l/deflemma add-vote-fold-contains
+  "Reducing `core/add-vote` over `xs` preserves membership of every existing
+  element of `acc` and adds every element of `xs`."
+  [[xs [:vec :i32]] [acc [:vec :i32]] [x :i32]]
+  (l/=> (or (l/in? x acc) (l/in? x xs))
+        (l/in? x (reduce core/add-vote acc xs)))
+  {:proof
+   [(l/induction xs :generalizing [acc]
+      (:nil (l/intro h) (l/simp :at h) (l/simp [h]))
+      (:cons [hd tl ih]
+        (l/intro h)
+        (l/simp [List/foldl])
+        (l/apply (ih (core/add-vote acc hd)))
+        (l/unfold core/add-vote core/member?)
+        (l/simp :at h)
+        (l/by-cases hm (l/in? hd acc))
+        [(l/simp [hm]) l/grind]
+        [(l/simp [hm]) l/grind]))]})
+
+(l/defthm server-ext-learners-always-replicated
+  "Bug #23 seam: `server/replication-targets` includes every non-self voting
+  peer AND every non-self learner (so learners can always catch up for
+  promotion), and never includes `self-id`."
+  [[self-id :i32] [peers [:vec :i32]] [learners [:vec :i32]] [x :i32]]
+  (and (not (l/in? self-id (server/replication-targets self-id peers learners)))
+       (l/=> (not= x self-id)
+             (or (l/in? x peers) (l/in? x learners))
+             (l/in? x (server/replication-targets self-id peers learners))))
+  {:uses [add-vote-fold-contains]
+   :proof
+   [(l/unfold server/replication-targets)
+    (l/refine [(by (l/simp [List/mem-filter]))
+               (by (l/intro hne hor)
+                   (l/simp [List/mem-filter hne])
+                   (l/exact (add-vote-fold-contains learners peers x hor)))])]})
+
 (defn run-checks!
   "Run all extended server and transport runtime proofs."
   []
@@ -142,7 +250,13 @@
   (println "raft-server-ext-prevote-crash-safety:" (:status (l/check! server-ext-prevote-crash-safety)))
   (println "raft-server-ext-timeout-now-crash-safety:" (:status (l/check! server-ext-timeout-now-crash-safety)))
   (println "raft-server-ext-snapshot-chunk-safety:" (:status (l/check! server-ext-snapshot-chunk-safety)))
-  (println "raft-server-ext-promote-and-batch-safety:" (:status (l/check! server-ext-promote-and-batch-safety))))
+  (println "raft-server-ext-promote-and-batch-safety:" (:status (l/check! server-ext-promote-and-batch-safety)))
+  (println "raft-server-ext-all-rpc-constructors-valid:" (:status (l/check! server-ext-all-rpc-constructors-valid-on-wire)))
+  (println "raft-server-ext-stale-term-deadline:" (:status (l/check! server-ext-stale-term-never-resets-deadline)))
+  (println "raft-server-ext-mutant-stale-deadline-fails:" (:status (l/check! server-ext-mutant-stale-deadline-fails)))
+  (println "raft-server-ext-became-leader-transition:" (:status (l/check! server-ext-became-leader-transition-only)))
+  (println "raft-server-ext-snapshot-chunk-reply:" (:status (l/check! server-ext-snapshot-chunk-reply-advances)))
+  (println "raft-server-ext-learners-replicated:" (:status (l/check! server-ext-learners-always-replicated))))
 
 (comment
   (run-checks!))

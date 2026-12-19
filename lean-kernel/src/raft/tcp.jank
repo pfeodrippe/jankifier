@@ -38,6 +38,19 @@
       return (diff > 2147483647) ? 2147483647 : diff;
     }
   };
+  struct TcpConnLifecycle {
+    bool is_open;
+    bool failed;
+    bool should_close_now() const {
+      return is_open && failed;
+    }
+    bool can_close_on_evict() const {
+      return is_open;
+    }
+    bool closed_after_evict() const {
+      return false;
+    }
+  };
 }")
 
 (cpp/raw "#include <sys/socket.h>
@@ -62,6 +75,7 @@ static constexpr int RAFT_SEND_TIMEOUT_MS = 2000;
 static constexpr int RAFT_CONNECT_TIMEOUT_MS = 2000;
 
 static std::unordered_map<int, std::string> raft_tcp_buffers;
+static std::unordered_map<int, bool> raft_tcp_dead;
 
 static int64_t raft_now_ms() {
   struct timespec ts{};
@@ -212,7 +226,7 @@ extern \"C\" jank::runtime::object_ref raft_tcp_recv(long fd) {
       break;
     }
     if(buf.size() > (size_t)RAFT_MAX_FRAME_BYTES + 4) {
-      close((int)fd);
+      raft_tcp_dead[(int)fd] = true;
       raft_tcp_buffers.erase((int)fd);
       return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
     }
@@ -236,16 +250,21 @@ extern \"C\" jank::runtime::object_ref raft_tcp_recv(long fd) {
     std::string out = b.substr(4, n);
     b.erase(0, 4 + n);
     if(peer_eof && b.empty()) {
-      close((int)fd);
+      raft_tcp_dead[(int)fd] = true;
       raft_tcp_buffers.erase((int)fd);
     }
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(out);
   }
   if(act < 0) {
-    close((int)fd);
+    raft_tcp_dead[(int)fd] = true;
     raft_tcp_buffers.erase((int)fd);
   }
   return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+}
+
+extern \"C\" long raft_tcp_failed(long fd) {
+  auto it = raft_tcp_dead.find((int)fd);
+  return (it != raft_tcp_dead.end() && it->second) ? 1 : 0;
 }
 
 extern \"C\" long raft_tcp_poll_readable(long fd, long timeout_ms) {
@@ -291,6 +310,7 @@ extern \"C\" long raft_tcp_poll_ready(long idx) {
 
 extern \"C\" long raft_tcp_close(long fd) {
   raft_tcp_buffers.erase((int)fd);
+  raft_tcp_dead.erase((int)fd);
   return close((int)fd);
 }
 

@@ -87,6 +87,25 @@
     uint32_t u32_b3(uint32_t v) const {
       return v & 255u;
     }
+    uint64_t pack_u64_halves(uint32_t hi, uint32_t lo) const {
+      return (((uint64_t)hi) << 32) | ((uint64_t)lo);
+    }
+    uint32_t u64_hi(uint64_t v) const {
+      return (uint32_t)(v >> 32);
+    }
+    uint32_t u64_lo(uint64_t v) const {
+      return (uint32_t)(v & 4294967295ULL);
+    }
+  };
+  struct BinLimits {
+    int32_t max_kw_len;
+    int32_t max_elems;
+    bool valid_kw_len(int32_t n) const {
+      return n >= 0 && n <= max_kw_len;
+    }
+    bool valid_elem_count(int32_t n) const {
+      return n >= 0 && n <= max_elems;
+    }
   };
   struct Crc32BitStep {
     uint32_t poly;
@@ -114,6 +133,18 @@
 static constexpr uint32_t RAFT_BIN_MAGIC = 0x52414654u;
 static constexpr uint8_t  RAFT_BIN_VERSION = 1u;
 static constexpr uint32_t RAFT_BIN_MAX_BYTES = 4u * 1024u * 1024u;
+static constexpr int32_t  RAFT_BIN_MAX_KW_LEN = 65535;
+static constexpr int32_t  RAFT_BIN_MAX_ELEMS = 65536;
+
+extern \"C\" long raft_bin_valid_kw_len(long n) {
+  raft_cpp::BinLimits lim{ RAFT_BIN_MAX_KW_LEN, RAFT_BIN_MAX_ELEMS };
+  return (n >= 0 && n <= 2147483647L && lim.valid_kw_len((int32_t)n)) ? 1 : 0;
+}
+
+extern \"C\" long raft_bin_valid_elem_count(long n) {
+  raft_cpp::BinLimits lim{ RAFT_BIN_MAX_KW_LEN, RAFT_BIN_MAX_ELEMS };
+  return (n >= 0 && n <= 2147483647L && lim.valid_elem_count((int32_t)n)) ? 1 : 0;
+}
 
 static uint32_t raft_bin_crc32(const uint8_t* data, size_t len) {
   raft_cpp::Crc32BitStep stepper{ 0xEDB88320u };
@@ -150,7 +181,9 @@ static void raft_put_u32(std::string& s, uint32_t v) {
   s.push_back((char)be.u32_b3(v));
 }
 static void raft_put_u64(std::string& s, uint64_t v) {
-  for(int i = 7; i >= 0; --i) s.push_back((char)((v >> (i * 8)) & 0xFF));
+  raft_cpp::BigEndianCodec be{ 255u };
+  raft_put_u32(s, be.u64_hi(v));
+  raft_put_u32(s, be.u64_lo(v));
 }
 
 extern \"C\" long raft_bw_new() {
@@ -214,15 +247,15 @@ extern \"C\" long raft_bw_abort(long id) {
 extern \"C\" long raft_br_open_frame(const char* raw, long len) {
   if(len < 13 || len > (long)(RAFT_BIN_MAX_BYTES + 13u)) return -1;
   const uint8_t* p = (const uint8_t*)raw;
-  int32_t magic = (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]);
+  raft_cpp::BigEndianCodec be{ 255u };
+  int32_t magic = (int32_t)be.pack_u32(p[0], p[1], p[2], p[3]);
   int32_t version = (int32_t)p[4];
-  uint32_t uplen = ((uint32_t)p[5] << 24) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 8) | p[8];
+  uint32_t uplen = be.pack_u32(p[5], p[6], p[7], p[8]);
   if(uplen > RAFT_BIN_MAX_BYTES) return -1;
   int32_t plen = (int32_t)uplen;
   bool crc_ok = false;
   if((size_t)len == 9 + (size_t)uplen + 4) {
-    uint32_t expected_crc = ((uint32_t)p[9 + uplen] << 24) | ((uint32_t)p[10 + uplen] << 16)
-                          | ((uint32_t)p[11 + uplen] << 8) | p[12 + uplen];
+    uint32_t expected_crc = be.pack_u32(p[9 + uplen], p[10 + uplen], p[11 + uplen], p[12 + uplen]);
     uint32_t actual_crc = raft_bin_crc32(p, 9 + (size_t)uplen);
     crc_ok = (actual_crc == expected_crc);
   }
@@ -276,9 +309,10 @@ extern \"C\" long raft_br_i64(long id) {
   if(!b.can_read(8)) { r.err = true; return 0; }
   const uint8_t* p = (const uint8_t*)r.data.data() + r.pos;
   r.pos = (size_t)b.next_pos(8);
-  uint64_t v = 0;
-  for(int i = 0; i < 8; ++i) v = (v << 8) | p[i];
-  return (long)(int64_t)v;
+  raft_cpp::BigEndianCodec be{ 255u };
+  uint32_t hi = be.pack_u32(p[0], p[1], p[2], p[3]);
+  uint32_t lo = be.pack_u32(p[4], p[5], p[6], p[7]);
+  return (long)(int64_t)be.pack_u64_halves(hi, lo);
 }
 
 extern \"C\" jank::runtime::object_ref raft_br_str(long id, long n) {
@@ -331,16 +365,16 @@ extern \"C\" long raft_bin_scan_file(const char* path) {
   size_t off = 0;
   const uint8_t* base = (const uint8_t*)raw.data();
   raft_cpp::BinFrameGuard guard{ (int32_t)RAFT_BIN_MAX_BYTES };
+  raft_cpp::BigEndianCodec be{ 255u };
   while(off + 13 <= raw.size()) {
     const uint8_t* p = base + off;
-    int32_t magic = (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]);
+    int32_t magic = (int32_t)be.pack_u32(p[0], p[1], p[2], p[3]);
     int32_t version = (int32_t)p[4];
-    uint32_t uplen = ((uint32_t)p[5] << 24) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 8) | p[8];
+    uint32_t uplen = be.pack_u32(p[5], p[6], p[7], p[8]);
     if(uplen > RAFT_BIN_MAX_BYTES) break;
     size_t flen = 9 + (size_t)uplen + 4;
     if(off + flen > raw.size()) break;
-    uint32_t expected_crc = ((uint32_t)p[9 + uplen] << 24) | ((uint32_t)p[10 + uplen] << 16)
-                          | ((uint32_t)p[11 + uplen] << 8) | p[12 + uplen];
+    uint32_t expected_crc = be.pack_u32(p[9 + uplen], p[10 + uplen], p[11 + uplen], p[12 + uplen]);
     uint32_t actual_crc = raft_bin_crc32(p, 9 + (size_t)uplen);
     bool crc_ok = (actual_crc == expected_crc);
     if(raw.size() <= 2147483647u) {
@@ -400,10 +434,13 @@ extern \"C\" long raft_bin_scan_close(long id) {
     (keyword? v)
     (let [s (if-let [ns-s (namespace v)]
               (str ns-s "/" (name v))
-              (name v))]
+              (name v))
+          n (count s)]
+      (when (not= 1 (cpp/raft_bin_valid_kw_len n))
+        (throw (ex-info "raft.bin keyword exceeds 65535 byte limit" {:len n})))
       (cpp/raft_bw_u8 bw 4)
-      (cpp/raft_bw_u16 bw (count s))
-      (cpp/raft_bw_str bw s (count s)))
+      (cpp/raft_bw_u16 bw n)
+      (cpp/raft_bw_str bw s n))
 
     (string? v)
     (do
@@ -460,7 +497,7 @@ extern \"C\" long raft_bin_scan_close(long id) {
             (cpp/raft_br_str br n)))
         (= tag 6)
         (let [n (cpp/raft_br_u32 br)]
-          (if (neg? n)
+          (if (or (neg? n) (not= 1 (cpp/raft_bin_valid_elem_count n)))
             ::err
             (loop [i 0 acc []]
               (if (< i n)
@@ -471,7 +508,7 @@ extern \"C\" long raft_bin_scan_close(long id) {
                 acc))))
         (= tag 7)
         (let [n (cpp/raft_br_u32 br)]
-          (if (neg? n)
+          (if (or (neg? n) (not= 1 (cpp/raft_bin_valid_elem_count n)))
             ::err
             (loop [i 0 acc {}]
               (if (< i n)
