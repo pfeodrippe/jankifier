@@ -1,21 +1,57 @@
 (ns raft.storage
+  "Durable Raft persistence: checksummed incremental WAL + atomic snapshots."
   (:require [clojure.string :as str]
-            [raft.durable :as durable]))
+            [raft.durable :as durable]
+            [raft.wal :as wal]))
+
+(defn snapshot-path [wal-path]
+  (str wal-path ".snap"))
 
 (defn save-state! [path state]
-  (spit path (pr-str state))
+  (durable/write-atomic! path {:kind :state :state state})
   path)
 
 (defn load-state! [path]
-  (read-string (slurp path)))
+  (let [r (durable/load-atomic! path)]
+    (if (and (map? r) (= :state (:kind r)))
+      (:state r)
+      nil)))
 
 (defn append-state! [path state]
   (durable/append! path {:kind :state :state state})
-  (durable/sync-dir! (subs path 0 (inc (str/last-index-of path "/")))))
+  (let [idx (str/last-index-of path "/")]
+    (when idx
+      (durable/sync-dir! (subs path 0 (inc idx))))))
 
 (defn latest-state! [path]
   (let [records (durable/load! path)]
     (:state (last (filter (fn [r] (= :state (:kind r))) records)))))
+
+;; Incremental WAL persistence + atomic snapshot compaction.
+;; When snapshot-index advances, atomically writes the full compacted state to
+;; `<path>.snap` (write + fsync + rename + sync-dir) and truncates the WAL;
+;; otherwise appends only the minimal checksummed delta records via wal/diff-records.
+(defn persist-delta! [path prev-state next-state]
+  (if (> (:snapshot-index next-state) (:snapshot-index prev-state))
+    (do
+      (durable/write-atomic! (snapshot-path path) {:kind :snapshot-state :state next-state})
+      (durable/truncate! path)
+      true)
+    (let [recs (wal/diff-records prev-state next-state)]
+      (doseq [rec recs]
+        (durable/append-wal-record! path rec))
+      (when (seq recs)
+        (let [idx (str/last-index-of path "/")]
+          (when idx
+            (durable/sync-dir! (subs path 0 (inc idx))))))
+      true)))
+
+(defn recover-state! [path init-state]
+  (let [snap (durable/load-atomic! (snapshot-path path))
+        snap-ok? (and (map? snap) (= :snapshot-state (:kind snap)) (map? (:state snap)))
+        snap-state (if snap-ok? (:state snap) init-state)
+        frames (durable/load-wal-frames! path)]
+    (wal/recover-from-disk init-state snap-ok? snap-state frames)))
 
 (defn snapshot-commands [state]
   {:term (:current-term state)

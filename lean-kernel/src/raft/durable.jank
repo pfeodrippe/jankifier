@@ -1,25 +1,51 @@
 (ns raft.durable
-  "Append-only, fsync'd record log. Newline-delimited EDN is used for
-  inspectability; the final torn line is ignored on recovery."
-  (:require [clojure.string :as str]))
+  "Append-only, fsync'd, CRC32-checksummed record log and atomic file writes.
+  Newline-delimited EDN frames carry a magic tag and IEEE CRC32 checksum over
+  their serialized payload; recovery stops cleanly at the first torn, truncated,
+  or checksum-mismatched line."
+  (:require [clojure.string :as str]
+            [raft.wal :as wal]))
 
 (cpp/raw "#include <fcntl.h>
 #include <unistd.h>
+#include <cstdio>
 #include <cerrno>
 #include <cstring>
+#include <cstdint>
+#include <string>
+
+static uint32_t raft_crc32_compute(const char* data, long len) {
+  uint32_t crc = 0xFFFFFFFFu;
+  for(long i = 0; i < len; ++i) {
+    crc ^= (uint8_t)data[i];
+    for(int b = 0; b < 8; ++b) {
+      crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+    }
+  }
+  return ~crc;
+}
+
+extern \"C\" long raft_crc32(const char* data, long len) {
+  return (long)raft_crc32_compute(data, len);
+}
+
 extern \"C\" long raft_append_fsync(const char* path, const char* data, long len) {
   int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
   if(fd < 0) return -errno;
   long written = 0;
   while(written < len) {
     ssize_t n = write(fd, data + written, (size_t)(len - written));
-    if(n <= 0) { int e = -errno; close(fd); return e; }
+    if(n <= 0) {
+      if(n < 0 && errno == EINTR) continue;
+      int e = -errno; close(fd); return e;
+    }
     written += n;
   }
   if(fsync(fd) != 0) { int e = -errno; close(fd); return e; }
   close(fd);
   return written;
 }
+
 extern \"C\" int raft_sync_dir(const char* path) {
   int fd = open(path, O_RDONLY);
   if(fd < 0) return -errno;
@@ -27,13 +53,95 @@ extern \"C\" int raft_sync_dir(const char* path) {
   int e = r == 0 ? 0 : -errno;
   close(fd);
   return e;
+}
+
+extern \"C\" long raft_write_atomic(const char* path, const char* tmp_path,
+                                     const char* data, long len) {
+  int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  if(fd < 0) return -errno;
+  long written = 0;
+  while(written < len) {
+    ssize_t n = write(fd, data + written, (size_t)(len - written));
+    if(n <= 0) {
+      if(n < 0 && errno == EINTR) continue;
+      int e = -errno; close(fd); unlink(tmp_path); return e;
+    }
+    written += n;
+  }
+  if(fsync(fd) != 0) { int e = -errno; close(fd); unlink(tmp_path); return e; }
+  close(fd);
+  if(rename(tmp_path, path) != 0) { int e = -errno; unlink(tmp_path); return e; }
+  std::string p(path);
+  auto slash = p.rfind('/');
+  std::string dir = (slash == std::string::npos) ? \".\" : p.substr(0, slash + 1);
+  raft_sync_dir(dir.c_str());
+  return written;
+}
+
+extern \"C\" int raft_truncate_fsync(const char* path) {
+  int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  if(fd < 0) return -errno;
+  int r = fsync(fd);
+  int e = r == 0 ? 0 : -errno;
+  close(fd);
+  return e;
+}
+
+extern \"C\" int raft_file_exists(const char* path) {
+  return access(path, F_OK) == 0 ? 1 : 0;
 }")
 
+(defn crc32 [s]
+  (cpp/raft_crc32 s (count s)))
+
+(defn file-exists? [path]
+  (= 1 (cpp/raft_file_exists path)))
+
+(defn frame-line [record]
+  (let [payload (pr-str record)
+        crc (crc32 payload)]
+    (str (pr-str {:magic (wal/wal-magic) :crc crc :payload payload}) "\n")))
+
+(defn parse-framed-line [line]
+  (let [env (try
+              (read-string line)
+              (catch cpp/jank.runtime.object_ref e nil))]
+    (if (and (map? env)
+             (= (:magic env) (wal/wal-magic))
+             (string? (:payload env))
+             (= (:crc env) (crc32 (:payload env))))
+      (try
+        (read-string (:payload env))
+        (catch cpp/jank.runtime.object_ref e nil))
+      nil)))
+
 (defn append! [path record]
-  (let [line (str (pr-str record) "\n")
+  (let [line (frame-line record)
         n (cpp/raft_append_fsync path line (count line))]
     (when (neg? n)
       (throw (ex-info (str "raft durable append failed: " n) {:path path})))
+    true))
+
+(defn write-atomic! [path record]
+  (let [line (frame-line record)
+        tmp (str path ".tmp")
+        n (cpp/raft_write_atomic path tmp line (count line))]
+    (when (neg? n)
+      (throw (ex-info (str "raft atomic write failed: " n) {:path path})))
+    true))
+
+(defn load-atomic! [path]
+  (if (not (file-exists? path))
+    nil
+    (let [raw (slurp path)]
+      (if (str/blank? raw)
+        nil
+        (parse-framed-line (first (remove str/blank? (str/split-lines raw))))))))
+
+(defn truncate! [path]
+  (let [r (cpp/raft_truncate_fsync path)]
+    (when (neg? r)
+      (throw (ex-info (str "raft truncate failed: " r) {:path path})))
     true))
 
 (defn sync-dir! [dir]
@@ -43,18 +151,19 @@ extern \"C\" int raft_sync_dir(const char* path) {
   (loop [ls lines acc []]
     (if (empty? ls)
       acc
-      (let [r (try
-                (read-string (first ls))
-                (catch cpp/jank.runtime.object_ref e nil))]
+      (let [r (parse-framed-line (first ls))]
         (if (nil? r)
           acc
           (recur (rest ls) (conj acc r)))))))
 
 (defn load! [path]
-  (if (empty? (slurp path))
+  (if (not (file-exists? path))
     []
-    (parse-records
-      (remove str/blank? (str/split-lines (slurp path))))))
+    (let [raw (slurp path)]
+      (if (empty? raw)
+        []
+        (parse-records
+          (remove str/blank? (str/split-lines raw)))))))
 
 (defn append-entry! [path entry]
   (append! path {:kind :entry :entry entry}))
@@ -64,3 +173,9 @@ extern \"C\" int raft_sync_dir(const char* path) {
 
 (defn append-vote! [path term voted-for]
   (append! path {:kind :vote :term term :voted-for voted-for}))
+
+(defn append-wal-record! [path rec]
+  (append! path (wal/encode-frame rec)))
+
+(defn load-wal-frames! [path]
+  (load! path))

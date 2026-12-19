@@ -1,0 +1,229 @@
+(ns raft.wal
+  "Pure, checksummed incremental Write-Ahead Log (WAL) and snapshot recovery
+  engine for Raft.
+
+  Every WAL record is wrapped in a WalFrame carrying a magic header, a
+  deterministic 32-bit FNV-style checksum over all record fields, and a
+  completeness flag. Recovery replays only the longest valid prefix of frames
+  from the latest durable snapshot, stopping immediately at the first torn,
+  truncated, or checksum-mismatched record."
+  (:require [raft.core :as core]))
+
+;; 4-byte ASCII magic "RFTW" (0x52465457)
+(defn wal-magic [] 1380013895)
+
+;; ---------------------------------------------------------------------------
+;; Record constructors (uniform WalRecord map layout)
+;; ---------------------------------------------------------------------------
+
+(defn base-record [kind]
+  {:kind kind
+   :term 0
+   :voted-for -1
+   :index 0
+   :entry (core/entry 0 0 0)
+   :snapshot-index 0
+   :snapshot-term 0
+   :snapshot-commands []
+   :snapshot-config []})
+
+(defn term-record [term]
+  (assoc (base-record :term) :term term))
+
+(defn vote-record [term voted-for]
+  (assoc (base-record :vote) :term term :voted-for voted-for))
+
+(defn entry-record [e]
+  (assoc (base-record :entry) :entry e))
+
+(defn truncate-record [index]
+  (assoc (base-record :truncate) :index index))
+
+(defn commit-record [index]
+  (assoc (base-record :commit) :index index))
+
+(defn snapshot-record [snap-index snap-term snap-commands snap-config]
+  (assoc (base-record :snapshot)
+         :snapshot-index snap-index
+         :snapshot-term snap-term
+         :snapshot-commands snap-commands
+         :snapshot-config snap-config))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic checksums over all WAL record fields (i32 lane + nat lane)
+;; ---------------------------------------------------------------------------
+
+(defn mix-i32 [h v]
+  (+ (* h 16777619) v))
+
+(defn mix-nat [h v]
+  (mod (+ (* h 31) v) 65521))
+
+(defn kind-tag [k]
+  (if (= k :term) 1
+    (if (= k :vote) 2
+      (if (= k :entry) 3
+        (if (= k :truncate) 4
+          (if (= k :commit) 5
+            (if (= k :snapshot) 6 0)))))))
+
+(defn hash-i32-vec [h xs]
+  (reduce (fn [acc x] (mix-i32 acc x)) h xs))
+
+(defn hash-nat-vec [h xs]
+  (reduce (fn [acc x] (mix-nat acc x))
+          (mix-nat h (count xs))
+          xs))
+
+(defn hash-entry-i32 [h e]
+  (let [h1 (mix-i32 h (:index e))
+        h2 (mix-i32 h1 (:client-id e))
+        h3 (mix-i32 h2 (:request-id e))]
+    (hash-i32-vec h3 (:config e))))
+
+(defn hash-entry-nat [h e]
+  (let [h1 (mix-nat h (:term e))]
+    (mix-nat h1 (:command e))))
+
+(defn wal-checksum [rec]
+  (let [h0 216613626
+        h1 (mix-i32 h0 (kind-tag (:kind rec)))
+        h2 (mix-i32 h1 (:voted-for rec))
+        h3 (mix-i32 h2 (:index rec))
+        h4 (hash-entry-i32 h3 (:entry rec))
+        h5 (mix-i32 h4 (:snapshot-index rec))]
+    (hash-i32-vec h5 (:snapshot-config rec))))
+
+(defn wal-checksum-nat [rec]
+  (let [h0 17
+        h1 (mix-nat h0 (:term rec))
+        h2 (hash-entry-nat h1 (:entry rec))
+        h3 (mix-nat h2 (:snapshot-term rec))]
+    (hash-nat-vec h3 (:snapshot-commands rec))))
+
+;; ---------------------------------------------------------------------------
+;; Framing and prefix validation (stops at first torn or corrupted frame)
+;; ---------------------------------------------------------------------------
+
+(defn encode-frame [rec]
+  {:magic (wal-magic)
+   :checksum (wal-checksum rec)
+   :checksum-nat (wal-checksum-nat rec)
+   :complete true
+   :record rec})
+
+(defn valid-frame? [frame]
+  (and (= (:magic frame) (wal-magic))
+       (= (:complete frame) true)
+       (= (:checksum frame) (wal-checksum (:record frame)))
+       (= (:checksum-nat frame) (wal-checksum-nat (:record frame)))))
+
+(defn init-prefix-acc []
+  {:ok true :records []})
+
+(defn prefix-step [acc f]
+  (if (and (:ok acc) (valid-frame? f))
+    {:ok true :records (conj (:records acc) (:record f))}
+    {:ok false :records (:records acc)}))
+
+(defn read-valid-prefix [frames]
+  (:records (reduce prefix-step (init-prefix-acc) frames)))
+
+;; ---------------------------------------------------------------------------
+;; State replay and incremental diffing
+;; ---------------------------------------------------------------------------
+
+(defn apply-record [state rec]
+  (let [k (:kind rec)]
+    (if (= k :term)
+      (if (> (:term rec) (:current-term state))
+        (assoc state :current-term (:term rec) :voted-for -1)
+        state)
+      (if (= k :vote)
+        (assoc state :current-term (:term rec) :voted-for (:voted-for rec))
+        (if (= k :entry)
+          (let [new-log (core/merge-entry (:log state) (:entry rec))
+                base-cfg (if (empty? (:snapshot-config state))
+                           (:peers state)
+                           (:snapshot-config state))
+                new-peers (core/active-config base-cfg new-log)]
+            (assoc state :log new-log :peers new-peers))
+          (if (= k :truncate)
+            (let [cut (:index rec)
+                  new-log (filterv (fn [e] (<= (:index e) cut)) (:log state))
+                  base-cfg (if (empty? (:snapshot-config state))
+                             (:peers state)
+                             (:snapshot-config state))
+                  new-peers (core/active-config base-cfg new-log)]
+              (assoc state :log new-log :peers new-peers))
+            (if (= k :commit)
+              (if (> (:index rec) (:commit-index state))
+                (assoc state :commit-index (:index rec))
+                state)
+              (if (= k :snapshot)
+                (let [si (:snapshot-index rec)
+                      st (:snapshot-term rec)
+                      sc (:snapshot-config rec)
+                      kept (filterv (fn [e] (> (:index e) si)) (:log state))
+                      anchor (core/entry st si 0)
+                      new-log (into [anchor] kept)
+                      base-cfg (if (empty? sc) (:peers state) sc)
+                      new-peers (core/active-config base-cfg new-log)]
+                  (assoc state
+                         :snapshot-index si
+                         :snapshot-term st
+                         :snapshot-commands (:snapshot-commands rec)
+                         :snapshot-config sc
+                         :log new-log
+                         :peers new-peers
+                         :commit-index (if (< (:commit-index state) si) si (:commit-index state))))
+                state))))))))
+
+(defn replay-records [init-state records]
+  (reduce (fn [s r] (apply-record s r)) init-state records))
+
+(defn replay-frames [init-state frames]
+  (replay-records init-state (read-valid-prefix frames)))
+
+(defn recover-from-disk [init-state snap-present? snap-state wal-frames]
+  (let [base (if snap-present? snap-state init-state)]
+    (replay-frames base wal-frames)))
+
+;; Compute minimal incremental WAL records to persist transition old -> new.
+(defn diff-records [old-state new-state]
+  (let [r0 []
+        ;; 1. Snapshot advancement takes precedence and trims the log.
+        r1 (if (> (:snapshot-index new-state) (:snapshot-index old-state))
+             (conj r0 (snapshot-record (:snapshot-index new-state)
+                                       (:snapshot-term new-state)
+                                       (:snapshot-commands new-state)
+                                       (:snapshot-config new-state)))
+             r0)
+        ;; 2. Term / vote updates.
+        r2 (if (or (not= (:current-term new-state) (:current-term old-state))
+                   (not= (:voted-for new-state) (:voted-for old-state)))
+             (conj r1 (vote-record (:current-term new-state) (:voted-for new-state)))
+             r1)
+        ;; 3. Truncation if log shrank or conflicted.
+        old-last (core/last-index (:log old-state))
+        new-last (core/last-index (:log new-state))
+        r3 (if (< new-last old-last)
+             (conj r2 (truncate-record new-last))
+             r2)
+        ;; 4. Any new or replaced entries (skip anchor at index <= snapshot-index).
+        r4 (reduce (fn [acc e]
+                     (let [existing (core/entry-at (:log old-state) (:index e))]
+                       (if (and (> (:index e) (:snapshot-index new-state))
+                                (or (= (:index existing) -1)
+                                    (not= (:term existing) (:term e))
+                                    (not= (:command existing) (:command e))
+                                    (not= (:config existing) (:config e))))
+                         (conj acc (entry-record e))
+                         acc)))
+                   r3
+                   (:log new-state))
+        ;; 5. Commit index advancement.
+        r5 (if (> (:commit-index new-state) (:commit-index old-state))
+             (conj r4 (commit-record (:commit-index new-state)))
+             r4)]
+    r5))

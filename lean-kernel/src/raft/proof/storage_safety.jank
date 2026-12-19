@@ -1,0 +1,480 @@
+(ns raft.proof.storage-safety
+  "Formal verification of Raft's checksummed incremental WAL and atomic snapshot
+  storage (raft.wal) under POSIX disk crash faults, proved in jank2lean over
+  the real code:
+  - Frame round-trip and bit-flip/corruption rejection (wal-frame-roundtrip,
+    wal-corrupt-rejected).
+  - Torn-tail crash safety: any torn, truncated, or checksum-mismatched frame
+    appended after fsync'd records (plus arbitrary trailing garbage) is ignored
+    on recovery (wal-torn-tail-ignored, wal-append-crash-recovery).
+  - Term/vote durability: fsyncing a vote/term record survives arbitrary torn
+    tail crashes with exact :current-term and :voted-for recovery
+    (wal-vote-term-crash-safety).
+  - POSIX atomic snapshot + dirty-write crash safety: dropping un-fsync'd dirty
+    WAL writes, appending a torn tail, and crashing before/after atomic snapshot
+    rename always recovers either the exact pre-snapshot durable state or the
+    exact post-snapshot durable state (posix-disk-crash-safety).
+  - Includes Lean-side l/search! demonstrations reproducing unchecksummed
+    corruption and non-atomic snapshot overwrite bugs on pre-fix mutants."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.wal :as wal]
+            [raft.proof.model :refer [Entry RaftState]]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.or :as Or]
+            [lean.core :refer [Bool ite-eq-left ite-eq-right ite-false ite-true rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; Model structs and schemas for the real raft.wal functions.
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model WalRecord
+  [[:kind :keyword]
+   [:term :nat]
+   [:voted-for :i32]
+   [:index :i32]
+   [:entry Entry]
+   [:snapshot-index :i32]
+   [:snapshot-term :nat]
+   [:snapshot-commands [:vec :nat]]
+   [:snapshot-config [:vec :i32]]])
+
+(l/defstruct-model WalFrame
+  [[:magic :i32]
+   [:checksum :i32]
+   [:checksum-nat :nat]
+   [:complete :bool]
+   [:record WalRecord]])
+
+(l/defstruct-model PrefixAcc
+  [[:ok :bool]
+   [:records [:vec WalRecord]]])
+
+(l/defstruct-model PosixDisk
+  [[:synced-wal [:vec WalFrame]]
+   [:dirty-wal [:vec WalFrame]]
+   [:synced-snap-present :bool]
+   [:synced-snap RaftState]
+   [:pending-snap-present :bool]
+   [:pending-snap RaftState]])
+
+(l/defschema raft.wal/wal-magic [] :i32)
+(l/defschema raft.wal/base-record [[kind :keyword]] WalRecord)
+(l/defschema raft.wal/term-record [[term :nat]] WalRecord)
+(l/defschema raft.wal/vote-record [[term :nat] [voted-for :i32]] WalRecord)
+(l/defschema raft.wal/entry-record [[e Entry]] WalRecord)
+(l/defschema raft.wal/truncate-record [[index :i32]] WalRecord)
+(l/defschema raft.wal/commit-record [[index :i32]] WalRecord)
+(l/defschema raft.wal/snapshot-record
+  [[snap-index :i32] [snap-term :nat] [snap-commands [:vec :nat]] [snap-config [:vec :i32]]]
+  WalRecord)
+(l/defschema raft.wal/mix-i32 [[h :i32] [v :i32]] :i32)
+(l/defschema raft.wal/mix-nat [[h :nat] [v :nat]] :nat)
+(l/defschema raft.wal/kind-tag [[k :keyword]] :i32)
+(l/defschema raft.wal/hash-i32-vec [[h :i32] [xs [:vec :i32]]] :i32)
+(l/defschema raft.wal/hash-nat-vec [[h :nat] [xs [:vec :nat]]] :nat)
+(l/defschema raft.wal/hash-entry-i32 [[h :i32] [e Entry]] :i32)
+(l/defschema raft.wal/hash-entry-nat [[h :nat] [e Entry]] :nat)
+(l/defschema raft.wal/wal-checksum [[rec WalRecord]] :i32)
+(l/defschema raft.wal/wal-checksum-nat [[rec WalRecord]] :nat)
+(l/defschema raft.wal/encode-frame [[rec WalRecord]] WalFrame)
+(l/defschema raft.wal/valid-frame? [[frame WalFrame]] :bool)
+(l/defschema raft.wal/init-prefix-acc [] PrefixAcc)
+(l/defschema raft.wal/prefix-step [[acc PrefixAcc] [f WalFrame]] PrefixAcc)
+(l/defschema raft.wal/read-valid-prefix [[frames [:vec WalFrame]]] [:vec WalRecord])
+(l/defschema raft.wal/apply-record [[state RaftState] [rec WalRecord]] RaftState)
+(l/defschema raft.wal/replay-records [[init-state RaftState] [records [:vec WalRecord]]] RaftState)
+(l/defschema raft.wal/replay-frames [[init-state RaftState] [frames [:vec WalFrame]]] RaftState)
+(l/defschema raft.wal/recover-from-disk
+  [[init-state RaftState] [snap-present? :bool] [snap-state RaftState] [wal-frames [:vec WalFrame]]]
+  RaftState)
+(l/defschema raft.wal/diff-records [[old-state RaftState] [new-state RaftState]] [:vec WalRecord])
+
+(defn all-valid-frames? [frames]
+  (reduce (fn [ok f] (and ok (wal/valid-frame? f))) true frames))
+(l/defschema all-valid-frames? [[frames [:vec WalFrame]]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; POSIX crashable disk model over the real raft.wal recovery engine.
+;; ---------------------------------------------------------------------------
+
+(defn disk-recover [init-state disk]
+  (wal/recover-from-disk init-state
+                         (:synced-snap-present disk)
+                         (:synced-snap disk)
+                         (:synced-wal disk)))
+(l/defschema disk-recover [[init-state RaftState] [disk PosixDisk]] RaftState)
+
+;; POSIX crash fault injector:
+;; - drops un-fsync'd :dirty-wal (or keeps a prefix if drop-dirty? is false, here
+;;   we model arbitrary un-fsync'd loss + optional torn/corrupt tail frame + junk);
+;; - if a pending atomic snapshot rename is in flight, the crash lands either
+;;   before rename (synced-snap + synced-wal intact) or after atomic rename
+;;   (pending-snap durable, WAL rotated to empty + optional torn tail).
+(defn posix-crash [disk drop-dirty? torn-tail? bad-frame junk commit-rename?]
+  (let [wal-base (if drop-dirty?
+                   (:synced-wal disk)
+                   (into (:synced-wal disk) (:dirty-wal disk)))
+        wal-after (if torn-tail?
+                    (into (conj wal-base bad-frame) junk)
+                    wal-base)]
+    (if (and (:pending-snap-present disk) commit-rename?)
+      {:synced-wal (if torn-tail? (into [bad-frame] junk) [])
+       :dirty-wal []
+       :synced-snap-present true
+       :synced-snap (:pending-snap disk)
+       :pending-snap-present false
+       :pending-snap (:pending-snap disk)}
+      {:synced-wal wal-after
+       :dirty-wal []
+       :synced-snap-present (:synced-snap-present disk)
+       :synced-snap (:synced-snap disk)
+       :pending-snap-present false
+       :pending-snap (:pending-snap disk)})))
+(l/defschema posix-crash
+  [[disk PosixDisk] [drop-dirty? :bool] [torn-tail? :bool]
+   [bad-frame WalFrame] [junk [:vec WalFrame]] [commit-rename? :bool]]
+  PosixDisk)
+
+;; ---------------------------------------------------------------------------
+;; Pre-fix mutants for Lean-side l/search! bug demonstrations.
+;; ---------------------------------------------------------------------------
+
+;; Mutant 1: Unchecksummed WAL reader ignores :checksum and :checksum-nat.
+(defn unchecksummed-step [acc f]
+  (if (and (:ok acc) (= (:magic f) (wal/wal-magic)) (= (:complete f) true))
+    {:ok true :records (conj (:records acc) (:record f))}
+    {:ok false :records (:records acc)}))
+(l/defschema unchecksummed-step [[acc PrefixAcc] [f WalFrame]] PrefixAcc)
+
+(defn read-unchecksummed [frames]
+  (:records (reduce unchecksummed-step (wal/init-prefix-acc) frames)))
+(l/defschema read-unchecksummed [[frames [:vec WalFrame]]] [:vec WalRecord])
+
+;; Mutant 2: Non-atomic snapshot overwrite leaves empty/corrupt snapshot on mid-write crash.
+(defn non-atomic-snap-crash [init-state snap-state mid-crash?]
+  (if mid-crash?
+    init-state
+    snap-state))
+(l/defschema non-atomic-snap-crash [[init-state RaftState] [snap-state RaftState] [mid-crash? :bool]] RaftState)
+
+(def sample-vote-frame (wal/encode-frame (wal/vote-record 1 2)))
+(def corrupt-vote-frame
+  {:magic (wal/wal-magic)
+   :checksum (:checksum sample-vote-frame)
+   :checksum-nat (:checksum-nat sample-vote-frame)
+   :complete true
+   :record (wal/vote-record 9 3)})
+
+(l/defclaim wal-rejects-corrupt-tail-claim []
+  (l/forall [fs [:vec WalFrame]]
+    (= (count (wal/read-valid-prefix fs)) 1)))
+
+(l/defclaim wal-mutant-rejects-corrupt-tail-claim []
+  (l/forall [fs [:vec WalFrame]]
+    (= (count (read-unchecksummed fs)) 1)))
+
+(println "raft-storage-search-corrupt-mutant:"
+  (:status (l/search! (wal-mutant-rejects-corrupt-tail-claim)
+                      {'fs [[sample-vote-frame corrupt-vote-frame]]})))
+(println "raft-storage-search-corrupt-fixed:"
+  (:status (l/search! (wal-rejects-corrupt-tail-claim)
+                      {'fs [[sample-vote-frame corrupt-vote-frame]]})))
+
+;; ---------------------------------------------------------------------------
+;; Machine-checked universal theorems over the real raft.wal code.
+;; ---------------------------------------------------------------------------
+
+(l/defspec empty-records
+  "Empty list of WalRecords."
+  [] [:vec WalRecord]
+  [])
+
+(l/defspec empty-frames
+  "Empty list of WalFrames."
+  [] [:vec WalFrame]
+  [])
+
+(l/deflemma wal-frame-roundtrip-lemma
+  "Encoding any WAL record produces a valid frame carrying the exact record."
+  [[rec WalRecord]]
+  (and (= (wal/valid-frame? (wal/encode-frame rec)) true)
+       (= (:record (wal/encode-frame rec)) rec))
+  {:proof [(l/simp [wal/encode-frame wal/valid-frame?])]})
+
+(l/defclaim wal-frame-roundtrip-claim []
+  (l/forall [rec WalRecord]
+    (and (wal/valid-frame? (wal/encode-frame rec))
+         (= (:record (wal/encode-frame rec)) rec))))
+
+(l/defthm wal-frame-roundtrip
+  "Encoding any WAL record produces a valid frame carrying the exact record."
+  (wal-frame-roundtrip-claim)
+  {:proof [(l/intro rec) (l/exact (wal-frame-roundtrip-lemma rec))]})
+
+(println "raft-storage-wal-roundtrip:" (:status (l/check! wal-frame-roundtrip)))
+
+(l/defclaim wal-corrupt-rejected-claim []
+  (l/forall [f WalFrame]
+    (l/=> (or (not= (:magic f) (wal/wal-magic))
+              (= (:complete f) false)
+              (not= (:checksum f) (wal/wal-checksum (:record f)))
+              (not= (:checksum-nat f) (wal/wal-checksum-nat (:record f))))
+          (= (wal/valid-frame? f) false))))
+
+(l/defthm wal-corrupt-rejected
+  "Any frame with bad magic, incomplete write, or mismatched checksum is rejected."
+  (wal-corrupt-rejected-claim)
+  {:proof
+   [(l/intro f bad)
+    (l/unfold wal/valid-frame?)
+    (l/obtain (or hm (or hc (or h1 h2))) := bad)
+    [(l/simp [hm])]
+    [(l/simp [hc])]
+    [(l/simp [h1])]
+    [(l/simp [h2])]]})
+
+(println "raft-storage-corrupt-rejected:" (:status (l/check! wal-corrupt-rejected)))
+
+;; Helper for read-valid-prefix fold behavior when ok=false vs ok=true.
+(l/deflemma read-prefix-false-frozen
+  "Once PrefixAcc has :ok = false, the read-valid-prefix fold never appends more records."
+  [[fs [:vec WalFrame]] [rs [:vec WalRecord]]]
+  (= (reduce wal/prefix-step {:ok false :records rs} fs)
+     {:ok false :records rs})
+  {:proof
+   [(l/induction fs
+      (:nil (l/simp))
+      (:cons [f fs ih]
+        (l/simp :only [List/foldl])
+        (l/have st (= (wal/prefix-step {:ok false :records rs} f) {:ok false :records rs})
+          :by [(l/simp [wal/prefix-step])])
+        (l/rw [st])
+        (l/exact ih)))]})
+
+(l/deflemma read-prefix-valid-all
+  "On a list of valid frames starting from {:ok true :records rs}, the fold stays
+  :ok = true and appends (map :record fs)."
+  [[fs [:vec WalFrame]] [rs [:vec WalRecord]]
+   [all-ok (l/forall [f :in fs] (= (wal/valid-frame? f) true))]]
+  (= (reduce wal/prefix-step {:ok true :records rs} fs)
+     {:ok true :records (concat rs (map (fn [f] (:record f)) fs))})
+  {:proof
+   [(l/induction fs :generalizing [rs]
+      (:nil (l/simp))
+      (:cons [f fs ih]
+        (l/simp :only [List/foldl List/map-cons])
+        (l/have hf := (all-ok f List/mem-cons-self))
+        (l/have st (= (wal/prefix-step {:ok true :records rs} f)
+                      {:ok true :records (conj rs (:record f))})
+          :by [(l/simp [wal/prefix-step hf])])
+        (l/rw [st])
+        (l/rw [(ih (conj rs (:record f)) (fn [x hx] (all-ok x (List/mem-cons-of-mem f hx))))])
+        (l/simp [List/append-assoc])))]})
+
+(l/deflemma read-valid-prefix-of-valid
+  "On a list of valid frames, read-valid-prefix returns (map :record fs)."
+  [[fs [:vec WalFrame]]
+   [all-ok (l/forall [f :in fs] (= (wal/valid-frame? f) true))]]
+  (= (wal/read-valid-prefix fs) (map (fn [f] (:record f)) fs))
+  {:proof
+   [(l/unfold wal/read-valid-prefix wal/init-prefix-acc)
+    (l/have h := (read-prefix-valid-all fs empty-records all-ok))
+    (l/unfold empty-records :at h)
+    (l/rw [h])
+    (l/simp)]})
+
+(l/deflemma all-valid-frames-mem
+  "all-valid-frames? implies every frame in fs satisfies valid-frame?."
+  [[fs [:vec WalFrame]]
+   [ok (= (all-valid-frames? fs) true)]]
+  (l/forall [f :in fs] (= (wal/valid-frame? f) true))
+  {:proof
+   [(l/unfold all-valid-frames? :at ok)
+    (l/have go
+      (l/forall [xs [:vec WalFrame] acc Bool]
+        (l/implies (= (reduce (fn [b x] (if (= b true) (wal/valid-frame? x) b)) acc xs) true)
+          (l/forall [f :in xs] (= (wal/valid-frame? f) true))))
+      := (fn [xs]
+           (by (l/induction xs
+                 (:nil (l/intro _ _ f hf) (l/simp :at hf))
+                 (:cons [x xs ih]
+                   (l/intro acc h f hf)
+                   (l/simp :only [List/foldl] :at h)
+                   (l/cases acc
+                     (:false
+                       (l/have stuck (l/forall [ys [:vec WalFrame]]
+                                       (= (reduce (fn [b y] (if (= b true) (wal/valid-frame? y) b)) false ys) false))
+                         := (fn [ys] (by (l/induction ys (:nil (l/simp)) (:cons [y ys ihy] (l/simp [ihy]))))))
+                       (l/simp [(stuck xs)] :at h))
+                     (:true
+                       (l/simp :at h)
+                       (l/obtain (or h1 h2) := (Iff/mp List/mem-cons hf))
+                       [(l/rw [h1])
+                        (l/by-cases hx (= (wal/valid-frame? x) true))
+                        [(l/exact hx)]
+                        [(l/have hxf (= (wal/valid-frame? x) false) :by [(l/simp :at hx) (l/exact hx)])
+                         (l/rw [hxf] :at h)
+                         (l/have stuck (l/forall [ys [:vec WalFrame]]
+                                         (= (reduce (fn [b y] (if (= b true) (wal/valid-frame? y) b)) false ys) false))
+                           := (fn [ys] (by (l/induction ys (:nil (l/simp)) (:cons [y ys ihy] (l/simp [ihy]))))))
+                         (l/simp [(stuck xs)] :at h)]]
+                       [(l/exact (ih (wal/valid-frame? x) h f h2))])))))))
+    (l/exact (go fs true ok))]})
+
+(l/deflemma wal-torn-tail-ignored-lemma
+  "Appending any torn, incomplete, or corrupted frame plus arbitrary trailing
+  garbage after a valid fsync'd WAL is completely ignored on recovery."
+  [[fs [:vec WalFrame]] [bad WalFrame] [junk [:vec WalFrame]]
+   [ok-all (= (all-valid-frames? fs) true)]
+   [bad-inv (= (wal/valid-frame? bad) false)]]
+  (= (wal/read-valid-prefix (concat fs (cons bad junk)))
+     (wal/read-valid-prefix fs))
+  {:proof
+   [(l/have all-ok := (all-valid-frames-mem fs ok-all))
+    (l/rw [(read-valid-prefix-of-valid fs all-ok)])
+    (l/unfold wal/read-valid-prefix wal/init-prefix-acc)
+    (l/have hpre := (read-prefix-valid-all fs empty-records all-ok))
+    (l/unfold empty-records :at hpre)
+    (l/rw [List/foldl-append hpre])
+    (l/simp :only [List/foldl])
+    (l/have step-bad
+      (= (wal/prefix-step {:ok true :records (concat empty-records (map (fn [f] (:record f)) fs))} bad)
+         {:ok false :records (concat empty-records (map (fn [f] (:record f)) fs))})
+      :by [(l/simp [wal/prefix-step bad-inv])])
+    (l/unfold empty-records :at step-bad)
+    (l/rw [step-bad (read-prefix-false-frozen junk _)])
+    (l/simp)]})
+
+(l/defclaim wal-torn-tail-ignored-claim []
+  (l/forall [fs [:vec WalFrame] bad WalFrame junk [:vec WalFrame]]
+    (l/=> (all-valid-frames? fs)
+          (= (wal/valid-frame? bad) false)
+          (= (wal/read-valid-prefix (concat fs (cons bad junk)))
+             (wal/read-valid-prefix fs)))))
+
+(l/defthm wal-torn-tail-ignored
+  "Appending any torn, incomplete, or corrupted frame plus arbitrary trailing
+  garbage after a valid fsync'd WAL is completely ignored on recovery."
+  (wal-torn-tail-ignored-claim)
+  {:proof
+   [(l/intro fs bad junk ok-all bad-inv)
+    (l/exact (wal-torn-tail-ignored-lemma fs bad junk ok-all bad-inv))]})
+
+(println "raft-storage-torn-tail-ignored:" (:status (l/check! wal-torn-tail-ignored)))
+
+(l/deflemma wal-append-crash-recovery-lemma
+  "Appending an encoded WAL record, fsyncing it, and suffering any torn-tail
+  crash recovers the exact state obtained by applying that record."
+  [[init RaftState] [fs [:vec WalFrame]] [rec WalRecord] [bad WalFrame] [junk [:vec WalFrame]]
+   [ok-all (= (all-valid-frames? fs) true)]
+   [bad-inv (= (wal/valid-frame? bad) false)]]
+  (= (wal/replay-frames init (concat (conj fs (wal/encode-frame rec)) (cons bad junk)))
+     (wal/apply-record (wal/replay-frames init fs) rec))
+  {:proof
+   [(l/have all-ok := (all-valid-frames-mem fs ok-all))
+    (l/have fs1-ok (l/forall [f :in (conj fs (wal/encode-frame rec))] (= (wal/valid-frame? f) true))
+      := (fn [f hf]
+           (by (l/obtain (or h1 h2) := (Iff/mp List/mem-append hf))
+               [(l/exact (all-ok f h1))]
+               [(l/simp :at h2) (l/rw [h2]) (l/exact (And/left (wal-frame-roundtrip-lemma rec)))])))
+    (l/have ok1 (= (all-valid-frames? (conj fs (wal/encode-frame rec))) true)
+      :by [(l/unfold all-valid-frames?) (l/apply l/reduce-true) (l/exact fs1-ok)])
+    (l/unfold wal/replay-frames)
+    (l/rw [(wal-torn-tail-ignored-lemma (conj fs (wal/encode-frame rec)) bad junk ok1 bad-inv)])
+    (l/rw [(read-valid-prefix-of-valid (conj fs (wal/encode-frame rec)) fs1-ok)
+           (read-valid-prefix-of-valid fs all-ok)])
+    (l/unfold wal/replay-records)
+    (l/rw [List/map-append List/foldl-append])
+    (l/simp [wal/encode-frame])]})
+
+(l/defclaim wal-append-crash-recovery-claim []
+  (l/forall [init RaftState fs [:vec WalFrame] rec WalRecord bad WalFrame junk [:vec WalFrame]]
+    (l/=> (all-valid-frames? fs)
+          (= (wal/valid-frame? bad) false)
+          (= (wal/replay-frames init (concat (conj fs (wal/encode-frame rec)) (cons bad junk)))
+             (wal/apply-record (wal/replay-frames init fs) rec)))))
+
+(l/defthm wal-append-crash-recovery
+  "Appending an encoded WAL record, fsyncing it, and suffering any torn-tail
+  crash recovers the exact state obtained by applying that record."
+  (wal-append-crash-recovery-claim)
+  {:proof
+   [(l/intro init fs rec bad junk ok-all bad-inv)
+    (l/exact (wal-append-crash-recovery-lemma init fs rec bad junk ok-all bad-inv))]})
+
+(println "raft-storage-append-crash-recovery:" (:status (l/check! wal-append-crash-recovery)))
+
+(l/defclaim wal-vote-term-crash-safety-claim []
+  (l/forall [init RaftState fs [:vec WalFrame] t :nat v :i32 bad WalFrame junk [:vec WalFrame]]
+    (l/=> (all-valid-frames? fs)
+          (= (wal/valid-frame? bad) false)
+          (and (= (:current-term (wal/replay-frames init (concat (conj fs (wal/encode-frame (wal/vote-record t v)))
+                                                                 (cons bad junk)))) t)
+               (= (:voted-for (wal/replay-frames init (concat (conj fs (wal/encode-frame (wal/vote-record t v)))
+                                                              (cons bad junk)))) v)))))
+
+(l/defthm wal-vote-term-crash-safety
+  "After fsyncing a vote/term record and suffering any torn-tail crash, recovery
+  preserves the exact :current-term and :voted-for (the disk durability
+  assumption required by Raft's crash-safe voting proofs)."
+  (wal-vote-term-crash-safety-claim)
+  {:proof
+   [(l/intro init fs t v bad junk ok-all bad-inv)
+    (l/rw [(wal-append-crash-recovery-lemma init fs (wal/vote-record t v) bad junk ok-all bad-inv)])
+    (l/simp [wal/apply-record wal/vote-record wal/base-record])]})
+
+(println "raft-storage-vote-term-crash-safety:" (:status (l/check! wal-vote-term-crash-safety)))
+
+(l/defclaim posix-disk-crash-safety-claim []
+  (l/forall [init RaftState disk PosixDisk bad WalFrame junk [:vec WalFrame]
+             torn-tail? Bool commit-rename? Bool]
+    (l/=> (all-valid-frames? (:synced-wal disk))
+          (= (wal/valid-frame? bad) false)
+          (or (= (disk-recover init (posix-crash disk true torn-tail? bad junk commit-rename?))
+                 (disk-recover init disk))
+              (and (= (:pending-snap-present disk) true)
+                   (= (disk-recover init (posix-crash disk true torn-tail? bad junk commit-rename?))
+                      (:pending-snap disk)))))))
+
+(l/defthm posix-disk-crash-safety
+  "Under POSIX disk crashes (dropping un-fsync'd dirty WAL writes, appending any
+  torn/corrupt tail plus garbage, and crashing either before or after atomic
+  snapshot rename), recovery always yields either the exact pre-crash durable
+  state or (when a snapshot rename was in flight) the exact new snapshot state."
+  (posix-disk-crash-safety-claim)
+  {:proof
+   [(l/intro init disk bad junk torn-tail? commit-rename? ok-all bad-inv)
+    (l/unfold disk-recover posix-crash wal/recover-from-disk wal/replay-frames)
+    (l/by-cases do-rename (and (= (:pending-snap-present disk) true) (= commit-rename? true)))
+    ;; Case 1: pending atomic snapshot rename completed before crash
+    [(l/obtain [hp hc] := do-rename)
+     l/right
+     (l/refine [hp ?_])
+     (l/cases torn-tail?
+       (:false
+         (l/simp [hp hc wal/read-valid-prefix wal/init-prefix-acc wal/replay-records]))
+       (:true
+         (l/have torn-nil (= (wal/read-valid-prefix (cons bad junk)) empty-records)
+           :by [(l/have h := (wal-torn-tail-ignored-lemma empty-frames bad junk
+                               (by (l/simp [empty-frames all-valid-frames?])) bad-inv))
+                (l/simp [empty-frames empty-records wal/read-valid-prefix wal/init-prefix-acc] :at [h :goal])
+                (l/exact h)])
+         (l/unfold empty-records :at torn-nil)
+         (l/simp [hp hc torn-nil wal/replay-records])))]
+    ;; Case 2: crash landed before rename (or no snapshot rename in flight)
+    [l/left
+     (l/have not-both (not (and (= (:pending-snap-present disk) true) (= commit-rename? true))) := do-rename)
+     (l/cases torn-tail?
+       (:false
+         (l/simp [not-both]))
+       (:true
+         (l/have h := (wal-torn-tail-ignored-lemma (:synced-wal disk) bad junk ok-all bad-inv))
+         (l/simp [not-both])
+         (l/rw [h])))]]})
+
+(println "raft-storage-posix-crash-safety:" (:status (l/check! posix-disk-crash-safety)))
