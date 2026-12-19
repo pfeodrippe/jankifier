@@ -25,11 +25,6 @@
 (cpp/raw "#include <cstdlib>
 #include <csignal>
 #include <atomic>
-#include <fcntl.h>
-#include <unistd.h>
-#include <cstdio>
-#include <cerrno>
-#include <string>
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
 
@@ -52,36 +47,6 @@ extern \"C\" long raft_stop_requested() {
 extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
   const char* v = std::getenv(k);
   return jank::runtime::make_box<jank::runtime::obj::persistent_string>(v ? v : \"\");
-}
-
-extern \"C\" long raft_write_text_atomic(const char* path, const char* data, long len) {
-  std::string tmp = std::string(path) + \".tmp\";
-  int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-  if(fd < 0) return -errno;
-  long written = 0;
-  while(written < len) {
-    ssize_t n = write(fd, data + written, (size_t)(len - written));
-    if(n <= 0) {
-      if(n < 0 && errno == EINTR) continue;
-      close(fd);
-      unlink(tmp.c_str());
-      return -errno;
-    }
-    written += n;
-  }
-  if(fsync(fd) != 0) {
-    int e = -errno;
-    close(fd);
-    unlink(tmp.c_str());
-    return e;
-  }
-  close(fd);
-  if(rename(tmp.c_str(), path) != 0) {
-    int e = -errno;
-    unlink(tmp.c_str());
-    return e;
-  }
-  return 0;
 }")
 
 (defn noop-needed?
@@ -99,6 +64,13 @@ extern \"C\" long raft_write_text_atomic(const char* path, const char* data, lon
   (and (> threshold 0)
        (> commit-idx snap-idx)
        (>= (- commit-idx snap-idx) threshold)))
+
+(defn valid-node-config?
+  "Bug #28 fix: validate that node id is positive and belongs to peer-ids
+  before binding network listeners or starting consensus."
+  [node-id peer-ids]
+  (and (> node-id 0)
+       (core/member? peer-ids node-id)))
 
 (defn env-str [k default]
   (let [v (cpp/raft_getenv k)]
@@ -126,6 +98,9 @@ extern \"C\" long raft_write_text_atomic(const char* path, const char* data, lon
         snap-threshold (read-string (env-str "RAFT_SNAPSHOT_THRESHOLD" "512"))
         addrs (parse-peers peers-spec)
         peer-ids (vec (sort (keys addrs)))
+        _ (when-not (valid-node-config? id peer-ids)
+            (throw (ex-info "RAFT_NODE_ID must be positive and present in RAFT_PEERS"
+                            {:id id :peers peer-ids})))
         init-state (core/new-state id peer-ids)
         recovered (storage/recover-state! wal-path init-state)
         my-addr {id (get addrs id)}
@@ -185,7 +160,7 @@ extern \"C\" long raft_write_text_atomic(const char* path, const char* data, lon
                 txt (pr-str {:id id :role (:role s) :term (:current-term s)
                              :commit (:commit-index s) :log-len (count (:log s))
                              :kv kv :cmds (core/committed-commands-vec s)})]
-            (cpp/raft_write_text_atomic status-file txt (count txt))))
+            (durable/write-atomic-bytes! status-file txt)))
         (cpp/raft_tcp_sleep 15)
         (recur (inc i))))
     (let [s (deref (:state srv))
@@ -193,6 +168,6 @@ extern \"C\" long raft_write_text_atomic(const char* path, const char* data, lon
           txt (pr-str {:id id :role (:role s) :term (:current-term s)
                        :commit (:commit-index s) :kv kv
                        :cmds (core/committed-commands-vec s)})]
-      (cpp/raft_write_text_atomic status-file txt (count txt)))
+      (durable/write-atomic-bytes! status-file txt))
     (transport/close-network! net)
     (metrics/log-event! :info id :node-stop {:commit (:commit-index (deref (:state srv)))})))

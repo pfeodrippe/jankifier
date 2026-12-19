@@ -39,10 +39,12 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 3. **Explicit external boundaries.** Unmodeled side effects, C++ `cpp/raw`
    blocks, and OS/network/disk primitives are rejected unless given an explicit
    boundary (`defcpp-raw`, `prove-with-effects!`, or environment abstraction
-   `jank2lean.env`). Real C++ subsystems (`raft_bin`, `raft_tcp`,
-   `raft_durable`, `raft_tls`) are cross-checked against clang-extracted C++
-   AST models (`src/raft/proof/cpp_safety.jank`) and live chaos/soak/multiprocess
-   suites.
+   `jank2lean.env`). Production framing, big-endian codecs, atomic durability
+   guards, TCP buffering/send-budget/lifecycle, and TLS mTLS guards run in
+   pure hot-reloadable jank proved directly by `jank2lean`, while the remaining
+   C++ IEEE 802.3 CRC32 inner loop (`raft_cpp::Crc32BitStep`) is verified via
+   clang-extracted C++ AST (`src/raft/proof/cpp_safety.jank`), alongside live
+   chaos/soak/multiprocess suites.
 4. **Visible assumptions.** Every check returns `:assumptions` listing every
    active boundary (integer width rules, nil defaults if any, `:trust #{:native}`
    if enabled, or C++ boundary models).
@@ -120,7 +122,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 |---|---|---|
 | Arithmetic, bitwise, shift, conversions, compound assignment | Supported | `src/bit_run.jank`, `src/cpp_builtin_run.jank`, `src/cpp_compound_run.jank` |
 | Member access/calls & `defstruct-model` / `defcstruct` | Supported | `src/cpp_member_ir_run.jank`, `src/cpp_struct_run.jank` |
-| `cpp/raw` + libclang AST extraction & `defcpp-raw` | Supported (boundary assumption) | unmodeled `cpp/raw` is rejected; real Raft C++ codecs/framers/WAL/TCP lifecycle/TLS `SO_NOSIGPIPE` & mTLS verified + 9 bug mutants in `src/raft/proof/cpp_safety.jank` |
+| `cpp/raw` + libclang AST extraction & `defcpp-raw` | Supported (boundary assumption) | unmodeled `cpp/raw` is rejected; pure-jank production codecs/framers/WAL/TCP/TLS guards + C++ IEEE CRC32 inner loop verified with 11 bug mutants in `src/raft/proof/cpp_safety.jank` |
 | Templates & inheritance / virtual dispatch | Supported | concrete type-parameter instantiations and closed variant dispatch; `src/raw_template_run.jank`, `src/raw_virtual_run.jank` |
 | `cpp_new`/`cpp_delete`, pointer ownership, C++ RAII/exceptions | Partial / assumption | `JankPtr` ownership flags + destructor/throw metadata (`src/raw_pointer_run.jank`, `src/raw_raii_run.jank`); automatic RAII unwind not modeled |
 
@@ -149,7 +151,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Raft dynamic membership (§4.1 single-server) | Supported | 6 dynamic safety theorems (`membership_safety.jank`) + 2 bounded liveness theorems (`membership_liveness.jank`) |
 | Raft production features (PreVote, ReadIndex, LeaderTransfer, Learners, pipelining, batching, WAL rotation, O(log N) lookup) | Supported | proved in `prod_features_safety.jank`, `ops_safety.jank`, `perf_bounds.jank`, `codec_safety.jank`, `storage_safety.jank`, `transport_safety.jank`, `fairness_liveness.jank` |
 | Raft vote-counting, quorum intersection & ghost vote log | Supported | duplicate-free quorum intersection (`quorum.jank`), vote dedup bridge (`votes.jank`), and ghost vote-log faithfulness/unicity across all cluster handlers (`election.jank`) |
-| Raft C++ FFI, cross-module seams, whole-system & differential conformance | Supported | 22 C++ AST checks (13 proofs + 9 bug mutants in `cpp_safety.jank`), 11 server-extension/seam checks (`server_ext_safety.jank`), 5 whole-system end-to-end checks (`system_safety.jank`), 7 aux checks (`aux_safety.jank`), 35+15 runtime-vs-Lean differential checks (`diff_conformance_run.jank`, `diff_corpus_run.jank`) |
+| Raft I/O/codec/TLS/TCP, cross-module seams, whole-system & differential conformance | Supported | 26 pure-jank + C++ CRC32 checks (15 proofs + 11 bug mutants in `cpp_safety.jank`), 11 server-extension/seam checks (`server_ext_safety.jank`), 7 whole-system end-to-end checks (`system_safety.jank`), 8 aux checks (`aux_safety.jank`), 44+15 runtime-vs-Lean differential checks (`diff_conformance_run.jank`, `diff_corpus_run.jank`) |
 | Raft chaos, linearizability, soak, benchmark & multi-process crash tests | Supported | `raft_chaos_run.jank`, `raft_linearizable_run.jank`, `raft_soak_run.jank`, `raft_prod_soak.jank`, `raft_bench.jank`, `tools/raft-multiprocess-chaos.sh` |
 | Clojars packaging (`jank2lean` + standalone `raft` + `raft-proofs`) | Supported | `packages/jank2lean/build-package.sh`, `packages/raft/build-package.sh` |
 
@@ -174,14 +176,14 @@ theorems use only Lean's standard three axioms (`propext`, `Classical.choice`,
 | Client deduplication & result agreement | Supported | `raft-servers-client-dedup`, `raft-servers-client-results-safety` (`client_safety.jank`) |
 | Bounded & fair-scheduler liveness | Supported | static election/commit/all-commit (`liveness.jank`), dynamic add/remove peer (`membership_liveness.jank`), fair-scheduler GST liveness (`fairness_liveness.jank`) |
 | Binary codec, WAL, CRC32 & TCP/TLS framing safety | Supported | `codec_safety.jank`, `storage_safety.jank`, `transport_safety.jank`, `cpp_safety.jank` |
-| Whole-system end-to-end safety (wire auth + server + ops + protocol + WAL + KV SM) | Supported | `raft-whole-system-election-safety`, `raft-whole-system-kv-state-machine-safety`, `raft-whole-system-handle-stale-term-timer` + 2 mutants (`system_safety.jank`) |
+| Whole-system end-to-end safety (wire auth + server + ops + protocol + torn WAL + dynamic membership + KV SM) | Supported | `raft-whole-system-election-safety`, `raft-whole-system-kv-state-machine-safety`, `raft-whole-system-handle-stale-term-timer`, `raft-whole-system-wal-client-dedup`, `raft-whole-system-dynamic-wire-safety` + 2 mutants (`system_safety.jank`) |
 | Performance & algorithmic complexity bounds | Supported | O(log N) binary search, O(1) commit-window scan, bounded frame/WAL sizes (`perf_bounds.jank`) |
 
 ## Current evidence
 
 ```text
 ParallelJankProve: exit=0, shards=17, jobs=6
-checks=672 ok=592 error=80 values=269 known-failures=0 unexpected=0
+checks=681 ok=598 error=83 values=269 known-failures=0 unexpected=0
 raft-multiprocess-chaos.sh: PASS (3 OS processes converged after SIGKILL + torn binary WAL)
-nrepl.sh live hot-reload check: PASS (:ok -> buggy redef :error -> fixed :ok)
+nrepl.sh live hot-reload check: PASS (all 26 cpp_safety + 5 live runtime suites verified in-process)
 ```

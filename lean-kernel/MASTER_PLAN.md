@@ -1435,6 +1435,30 @@ A line-by-line audit of all 20 Raft source files (`src/raft/*.jank`, 4,184 lines
 
 ---
 
+## 18. Deep Audit #2: Closing Remaining Prod Bugs (#26–#30) & Whole-System Gaps — **Done**
+
+A second line-by-line audit across all 20 `src/raft/*.jank` files and proof suites uncovered 5 remaining real bugs and proof gaps — all fixed, proved with negative mutants, and verified end-to-end:
+
+1. **Bug #26 (CRITICAL — `src/raft/wal.jank`, `src/raft/proof/storage_safety.jank`):** refactored `wal/apply-record` from a 6-deep `if` pyramid to idiomatic `case`, wired `(core/apply-committed-clients s1 (:commit-index state) (:index rec))` into `:commit` replay (preserving `:client-results` across WAL crash-recovery), added `:client-id`/`:request-id` diff tracking to `wal/diff-records`, and proved `raft-storage-commit-client-dedup` + mutant `raft-storage-mutant-commit-skips-clients-fails` (10/10 green).
+2. **Bug #27 (CRITICAL — `src/raft/tls.jank`, `src/raft/transport.jank`):** guarded `free-ctx!` on `(should-free-ctx? ctx)` (`> ctx 0`, preventing `SSL_CTX_free(-1..-5)` segfaults), recorded reconnect backoff when `transport/poll!` evicts dead client FDs, and proved `cpp-tls-free-ctx-guard-safety` + mutant `cpp-mutant-bug27-free-ctx-fails`.
+3. **Bug #28 (HIGH — `src/raft/server.jank`, `src/raft/cli.jank`, `src/raft/proof/aux_safety.jank`):** gated `promote-learner!`, `transfer-leadership!`, `add-learner!`, and `start-pre-election!` on `(alive? server)`, broadcast learner updates after `promote-learner!`, unified `cli.jank` status writes onto `durable/write-atomic-bytes!` (with `fsync` + parent-dir `fsync`), and added + proved `cli/valid-node-config?` in `aux_safety.jank` (8/8 green).
+4. **Bug #29 (`src/jank2lean/runtime.jank`, `src/raft/proof/cpp_safety.jank`, `src/raft/proof/diff_conformance_run.jank`):** added 64-bit bitwise prelude bridge lemmas (`l/band-u32`, `l/ushr-32`, `l/shl-32`, `l/bor-32`), proved `cpp-big-endian-u64-roundtrip` + mutant `cpp-mutant-be64-shift-fails`, and expanded `diff_conformance_run.jank` to **44/44** live-vs-Lean differential checks (`raft-diff-conformance-all-ok = true`).
+5. **Bug #30 (Whole-System Proof Gaps — `src/raft/proof/system_safety.jank` — 7/7 green):** upgraded `sys-step` `:wal-recover` to replay durable disk state with **arbitrary torn/corrupted tail frames (`bad :: junk`)**, proved **whole-system client deduplication across WAL crash-recovery** (`raft-whole-system-wal-client-dedup`), and proved **whole-system dynamic membership + wire authentication** (`raft-whole-system-dynamic-wire-safety`).
+
+---
+
+## 19. Move C++ Logic (`bin`, `durable`, `cli`, `tcp`, `tls`) into Hot-Reloadable, Proved Jank — **Done**
+
+Auditing `cpp/raw` across `src/raft/*.jank` revealed **1,224 lines of non-hot-reloadable C++** (`bin.jank` 388L, `tcp.jank` 314L, `tls.jank` 334L, `durable.jank` 113L, `cli.jank` 74L), most of which was pure framing, bounds, lifecycle, and atomic-write orchestration logic. Migrated all logic into pure, hot-reloadable jank proved directly by `jank2lean` (cutting `cpp/raw` across `src/raft/*.jank` by **56.4%**: 1,224L → **534L** of thin POSIX/OpenSSL syscalls + the 10-line proved C++ IEEE 802.3 CRC32 inner loop):
+
+1. **`durable.jank` (113L → 48L) + `cli.jank` (74L → 26L):** kept only thin POSIX file/signal/env syscalls in C++; moved `atomic-write-durable?`, `atomic-should-unlink?`, `parent-dir`, `write-all-fd!`, `append-raw-bytes!`, and unified `write-atomic-bytes!` into hot-reloadable jank (eliminating duplicated `raft_write_atomic` and `raft_write_text_atomic`).
+2. **`bin.jank` (388L → 100L):** kept only byte-buffer/CRC32/file-read helpers in C++ (plus proved `raft_cpp::Crc32BitStep`); moved `valid-kw-len?`, `valid-elem-count?`, `validate-header`, `scan-next-offset`, `reader-can-read?`, `reader-next-pos`, `reader-ok-eof?`, big-endian `pack`/`unpack` (`u16`/`u32`/`u64`), TLV `encode-frame`/`decode-frame`, and `scan-wal-file!` into hot-reloadable jank.
+3. **`tcp.jank` (314L → 169L) + `transport.jank`:** kept only thin POSIX socket/poll syscalls in C++; moved connection buffers, dead-FD table, `has-complete-frame?`, `poll-ready?`, `extract-action`, `valid-frame-len?`, `next-send-total`, `remaining-ms`, `should-close-now?`, `can-close-on-evict?`, `closed-after-evict?`, and framed send/recv loops into hot-reloadable jank.
+4. **`tls.jank` (334L → 190L):** kept only thin OpenSSL syscalls + `SO_NOSIGPIPE` in C++; moved the connection table, `can-app-io?`, `should-free-ssl?`, `should-free-ctx?`, `can-drain-buffered?`, `can-queue-out?`, and framed flush/send/poll/close loops into hot-reloadable jank.
+5. **Direct pure-jank proofs & REPL-driven workflow (`cpp_safety.jank`, `tools/nrepl-eval.py`, `JankNRepl.lean`, `CONVENTIONS.md`):** fixed `JankNRepl.lean`/`src/jank2lean/nrepl.jank` to honor `JANK_NREPL_PORT`, added `tools/nrepl-eval.py`, proved all 14 migrated pure-jank I/O/codec/TCP/TLS theorems + C++ `Crc32BitStep` + 11 negative mutants directly in `cpp_safety.jank` (**26/26 green**, iterated live in `./nrepl.sh`), and verified all runtime suites (`raft_durable_run`, `raft_tcp_smoke`, `raft_tls_smoke`, `raft_prod_soak`, `raft_bench`), full `./tools/prove-all.sh --jobs 6` (`exit=0`, `shards=17`, `checks=681`, `ok=598`, `error=83`, `values=269`, `known-failures=0`, `unexpected=0`), and `./tools/raft-multiprocess-chaos.sh` (`PASS` after `SIGKILL` + torn binary WAL).
+
+---
+
 ## Appendix A: commands
 
 ```bash

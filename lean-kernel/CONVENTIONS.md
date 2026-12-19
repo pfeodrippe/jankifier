@@ -19,6 +19,7 @@ Follow these strictly on every change.
 - **Use `cond` and `case`**, never deeply nested `(if ... (if ... (if ...)))` pyramids.
   `jank2lean` translates `cond` and keyword/integer `case` directly from analyzer IR (see `src/kw_case_run.jank`, `src/jank2lean/ir.jank`).
 - **Improve the translator instead of contorting user code.** When idiomatic jank fails to translate cleanly, fix `src/jank2lean/runtime.jank` / `schema.jank` rather than rewriting application code in unnatural ways.
+- **Minimize `cpp/raw` to thin OS/C-library syscall wrappers only.** Never bury framing, codec, buffer-management, lifecycle, guard, or retry/atomic-write state machines in non-hot-reloadable `cpp/raw` blocks. Write that logic in pure, hot-reloadable jank so it can be iterated in `./nrepl.sh` and proved directly by `jank2lean` without mirror C++ structs.
 - **Use Mathlib / Lean core lemmas via `deflean` (`src/lean/*.jank`)** instead of re-proving standard library facts.
 - **Never use quoted list-building (`(list 'jank2lean/forall ...)`)** to build theorem statements — use `l/defclaim`, `l/defprop`, `l/deflemma`, and `l/defthm` directly.
 

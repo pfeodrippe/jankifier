@@ -134,50 +134,60 @@
 ;; ---------------------------------------------------------------------------
 
 (defn apply-record [state rec]
-  (let [k (:kind rec)]
-    (if (= k :term)
-      (if (> (:term rec) (:current-term state))
-        (assoc state :current-term (:term rec) :voted-for -1)
-        state)
-      (if (= k :vote)
-        (assoc state :current-term (:term rec) :voted-for (:voted-for rec))
-        (if (= k :entry)
-          (let [new-log (core/merge-entry (:log state) (:entry rec))
-                base-cfg (if (empty? (:snapshot-config state))
-                           (:peers state)
-                           (:snapshot-config state))
-                new-peers (core/active-config base-cfg new-log)]
-            (assoc state :log new-log :peers new-peers))
-          (if (= k :truncate)
-            (let [cut (:index rec)
-                  new-log (filterv (fn [e] (<= (:index e) cut)) (:log state))
-                  base-cfg (if (empty? (:snapshot-config state))
-                             (:peers state)
-                             (:snapshot-config state))
-                  new-peers (core/active-config base-cfg new-log)]
-              (assoc state :log new-log :peers new-peers))
-            (if (= k :commit)
-              (if (> (:index rec) (:commit-index state))
-                (assoc state :commit-index (:index rec))
-                state)
-              (if (= k :snapshot)
-                (let [si (:snapshot-index rec)
-                      st (:snapshot-term rec)
-                      sc (:snapshot-config rec)
-                      kept (filterv (fn [e] (> (:index e) si)) (:log state))
-                      anchor (core/entry st si 0)
-                      new-log (into [anchor] kept)
-                      base-cfg (if (empty? sc) (:peers state) sc)
-                      new-peers (core/active-config base-cfg new-log)]
-                  (assoc state
-                         :snapshot-index si
-                         :snapshot-term st
-                         :snapshot-commands (:snapshot-commands rec)
-                         :snapshot-config sc
-                         :log new-log
-                         :peers new-peers
-                         :commit-index (if (< (:commit-index state) si) si (:commit-index state))))
-                state))))))))
+  (case (:kind rec)
+    :term
+    (if (> (:term rec) (:current-term state))
+      (assoc state :current-term (:term rec) :voted-for -1)
+      state)
+
+    :vote
+    (assoc state :current-term (:term rec) :voted-for (:voted-for rec))
+
+    :entry
+    (let [new-log (core/merge-entry (:log state) (:entry rec))
+          base-cfg (if (empty? (:snapshot-config state))
+                     (:peers state)
+                     (:snapshot-config state))
+          new-peers (core/active-config base-cfg new-log)]
+      (assoc state :log new-log :peers new-peers))
+
+    :truncate
+    (let [cut (:index rec)
+          new-log (filterv (fn [e] (<= (:index e) cut)) (:log state))
+          base-cfg (if (empty? (:snapshot-config state))
+                     (:peers state)
+                     (:snapshot-config state))
+          new-peers (core/active-config base-cfg new-log)]
+      (assoc state :log new-log :peers new-peers))
+
+    :commit
+    ;; Bug #26 fix: replay committed client deduplication results onto
+    ;; :client-results (matching core/advance-commit-to) so crash-restart
+    ;; from WAL never forgets already-committed client requests.
+    (if (> (:index rec) (:commit-index state))
+      (let [s1 (assoc state :commit-index (:index rec))]
+        (core/apply-committed-clients s1 (:commit-index state) (:index rec)))
+      state)
+
+    :snapshot
+    (let [si (:snapshot-index rec)
+          st (:snapshot-term rec)
+          sc (:snapshot-config rec)
+          kept (filterv (fn [e] (> (:index e) si)) (:log state))
+          anchor (core/entry st si 0)
+          new-log (into [anchor] kept)
+          base-cfg (if (empty? sc) (:peers state) sc)
+          new-peers (core/active-config base-cfg new-log)]
+      (assoc state
+             :snapshot-index si
+             :snapshot-term st
+             :snapshot-commands (:snapshot-commands rec)
+             :snapshot-config sc
+             :log new-log
+             :peers new-peers
+             :commit-index (if (< (:commit-index state) si) si (:commit-index state))))
+
+    state))
 
 (defn replay-records [init-state records]
   (reduce (fn [s r] (apply-record s r)) init-state records))
@@ -217,6 +227,8 @@
                                 (or (= (:index existing) -1)
                                     (not= (:term existing) (:term e))
                                     (not= (:command existing) (:command e))
+                                    (not= (:client-id existing) (:client-id e))
+                                    (not= (:request-id existing) (:request-id e))
                                     (not= (:config existing) (:config e))))
                          (conj acc (entry-record e))
                          acc)))

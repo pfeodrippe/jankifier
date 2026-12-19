@@ -24,6 +24,7 @@
             [lean.bool :as Bool]
             [lean.eq :as Eq]
             [lean.iff :as Iff]
+            [lean.int32 :as Int32]
             [lean.list :as List]
             [lean.or :as Or]
             [lean.core :refer [Bool ite-eq-left ite-eq-right ite-false ite-true rfl]]))
@@ -434,6 +435,70 @@
          (l/simp [not-both])
          (l/rw [h])))]]})
 
+;; ---------------------------------------------------------------------------
+;; Bug #26 fix: WAL :commit replay preserves committed client deduplication
+;; ---------------------------------------------------------------------------
+
+(defn mk-client-entry-state [cid rid cmd]
+  (let [s0 (core/new-state 1 [1])
+        e (assoc (core/entry 1 1 cmd) :client-id cid :request-id rid)]
+    (wal/apply-record s0 (wal/entry-record e))))
+(l/defschema mk-client-entry-state [[cid :i32] [rid :i32] [cmd :nat]] RaftState)
+
+(defn mutant-apply-commit-no-clients [state idx]
+  (if (> idx (:commit-index state))
+    (assoc state :commit-index idx)
+    state))
+(l/defschema mutant-apply-commit-no-clients [[state RaftState] [idx :i32]] RaftState)
+
+(l/deflemma wal-commit-client-result-of
+  "Bug #26 fix: replaying `:commit` at index 1 over `mk-client-entry-state`
+  restores `core/client-result` = `cmd` for any non-negative client/request ids."
+  [[cid :i32] [rid :i32] [cmd :nat]
+   [hcid (<= 0 cid)]
+   [hrid (<= 0 rid)]]
+  (= (core/client-result
+       (wal/apply-record (mk-client-entry-state cid rid cmd) (wal/commit-record 1))
+       cid rid)
+     cmd)
+  {:proof
+   [(l/unfold mk-client-entry-state wal/apply-record wal/entry-record wal/commit-record wal/base-record
+              core/new-state core/initial-log core/merge-entry core/entry-at core/missing-entry
+              core/apply-committed-clients core/client-entry? core/client-result core/request-key)
+    (l/simp [core/entry hcid hrid get assoc])]})
+
+(l/defthm wal-commit-replay-preserves-client-dedup
+  "Bug #26 fix: replaying a `:commit` WAL record that advances `:commit-index`
+  invokes `core/apply-committed-clients` (matching `core/advance-commit-to`),
+  so committed client results remain recorded in `:client-results` after WAL
+  crash-recovery (and survive subsequent compaction)."
+  [[st RaftState] [idx :i32] [cid :i32] [rid :i32] [cmd :nat]
+   [hadv (< (:commit-index st) idx)]
+   [hcid (<= 0 cid)]
+   [hrid (<= 0 rid)]]
+  (and (= (wal/apply-record st (wal/commit-record idx))
+          (core/apply-committed-clients (assoc st :commit-index idx) (:commit-index st) idx))
+       (= (core/client-result
+            (wal/apply-record (mk-client-entry-state cid rid cmd) (wal/commit-record 1))
+            cid rid)
+          cmd))
+  {:uses [wal-commit-client-result-of]
+   :proof
+   [(l/refine [(by (l/unfold wal/apply-record wal/commit-record wal/base-record)
+                   (l/simp [hadv]))
+               (wal-commit-client-result-of cid rid cmd hcid hrid)])]})
+
+(l/defthm wal-mutant-commit-skips-clients-fails
+  "Mutant (Bug #26): pre-fix `:commit` replay that omits `apply-committed-clients`
+  loses committed `:client-results` after WAL crash recovery."
+  [[cid :i32] [rid :i32] [cmd :nat]
+   [hcid (<= 0 cid)]
+   [hrid (<= 0 rid)]]
+  (= (core/client-result
+       (mutant-apply-commit-no-clients (mk-client-entry-state cid rid cmd) 1)
+       cid rid)
+     cmd))
+
 (defn run-checks!
   "Run all Lean checks and searches in this namespace."
   []
@@ -448,7 +513,9 @@
   (println "raft-storage-torn-tail-ignored:" (:status (l/check! wal-torn-tail-ignored)))
   (println "raft-storage-append-crash-recovery:" (:status (l/check! wal-append-crash-recovery)))
   (println "raft-storage-vote-term-crash-safety:" (:status (l/check! wal-vote-term-crash-safety)))
-  (println "raft-storage-posix-crash-safety:" (:status (l/check! posix-disk-crash-safety))))
+  (println "raft-storage-posix-crash-safety:" (:status (l/check! posix-disk-crash-safety)))
+  (println "raft-storage-commit-client-dedup:" (:status (l/check! wal-commit-replay-preserves-client-dedup)))
+  (println "raft-storage-mutant-commit-skips-clients-fails:" (:status (l/check! wal-mutant-commit-skips-clients-fails))))
 
 (comment
   (run-checks!))

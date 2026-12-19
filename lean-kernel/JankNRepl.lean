@@ -49,9 +49,9 @@ unsafe def main : IO Unit := do
   let _ ← jankEval "(ns user (:require [jank2lean :as jl] [lean-kernel.simple :as simple] [lean-kernel.medium :as medium] [lean-kernel.complex :as complex] [lean-kernel.real.fsdb.log :as fsdb] [lean-kernel.real.fsdb.store :as fsdb-store]))"
   let _ ← jankEval "(require 'jank2lean.nrepl)"
   let _ ← jankEval "(jank2lean.nrepl/start!)"
-  let _ ← readPort
-  IO.FS.writeFile ".nrepl-port" "7888\n"
-  IO.println "nREPL server on port 7888; connect from CIDER to 127.0.0.1:7888"
+  let port ← readPort
+  let port := port.trimAscii.toString
+  IO.println s!"nREPL server on port {port}; connect from CIDER to 127.0.0.1:{port}"
   let rec loop : IO Unit := do
     IO.sleep 1000
     loop

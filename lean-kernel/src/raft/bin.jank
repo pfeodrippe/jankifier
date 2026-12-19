@@ -19,94 +19,12 @@
     6 = vector / seq (4B count + elements)
     7 = map (4B count + alternating key/value pairs)
 
-  Zero pr-str / read-string calls; bounded by MAX_FRAME_BYTES and MAX_DEPTH.")
+  All framing guards, bounds checks, big-endian packing, TLV encoding/decoding,
+  and WAL scanning are written in hot-reloadable, jank2lean-proved jank; C++ is
+  restricted to minimal byte-buffer accessors, file slurp, and the inner IEEE
+  CRC32 bit-step loop.")
 
 (cpp/raw "namespace raft_cpp {
-  struct BinFrameGuard {
-    int32_t max_bytes;
-    int32_t validate_header(int32_t raw_len, int32_t magic, int32_t version, int32_t plen, bool crc_ok) const {
-      if (raw_len < 13) return -1;
-      if (magic != 1380009556 || version != 1) return -1;
-      if (plen < 0 || plen > max_bytes) return -1;
-      if (raw_len != 13 + plen) return -1;
-      if (!crc_ok) return -1;
-      return plen;
-    }
-    int32_t scan_next_offset(int32_t off, int32_t total, int32_t magic, int32_t version, int32_t plen, bool crc_ok) const {
-      if (off < 0 || total < off) return -1;
-      if (total - off < 13) return -1;
-      if (magic != 1380009556 || version != 1) return -1;
-      if (plen < 0 || plen > max_bytes) return -1;
-      if (total - off < 13 + plen) return -1;
-      if (!crc_ok) return -1;
-      return off + 13 + plen;
-    }
-  };
-  struct BinReaderBounds {
-    int32_t size;
-    int32_t pos;
-    bool err;
-    bool can_read(int32_t n) const {
-      if (err) return false;
-      if (n < 0) return false;
-      if (pos < 0 || pos > size) return false;
-      return n <= size - pos;
-    }
-    int32_t next_pos(int32_t n) const {
-      if (err || n < 0 || pos < 0 || pos > size) return pos;
-      if (n > size - pos) return pos;
-      return pos + n;
-    }
-    bool ok_eof() const {
-      return !err && pos == size;
-    }
-  };
-  struct BigEndianCodec {
-    uint32_t mask8;
-    uint32_t pack_u16(uint32_t b0, uint32_t b1) const {
-      return ((b0 & 255u) << 8) | (b1 & 255u);
-    }
-    uint32_t u16_b0(uint32_t v) const {
-      return (v >> 8) & 255u;
-    }
-    uint32_t u16_b1(uint32_t v) const {
-      return v & 255u;
-    }
-    uint32_t pack_u32(uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3) const {
-      return (((b0 & 255u) << 24) | ((b1 & 255u) << 16)) | (((b2 & 255u) << 8) | (b3 & 255u));
-    }
-    uint32_t u32_b0(uint32_t v) const {
-      return (v >> 24) & 255u;
-    }
-    uint32_t u32_b1(uint32_t v) const {
-      return (v >> 16) & 255u;
-    }
-    uint32_t u32_b2(uint32_t v) const {
-      return (v >> 8) & 255u;
-    }
-    uint32_t u32_b3(uint32_t v) const {
-      return v & 255u;
-    }
-    uint64_t pack_u64_halves(uint32_t hi, uint32_t lo) const {
-      return (((uint64_t)hi) << 32) | ((uint64_t)lo);
-    }
-    uint32_t u64_hi(uint64_t v) const {
-      return (uint32_t)(v >> 32);
-    }
-    uint32_t u64_lo(uint64_t v) const {
-      return (uint32_t)(v & 4294967295ULL);
-    }
-  };
-  struct BinLimits {
-    int32_t max_kw_len;
-    int32_t max_elems;
-    bool valid_kw_len(int32_t n) const {
-      return n >= 0 && n <= max_kw_len;
-    }
-    bool valid_elem_count(int32_t n) const {
-      return n >= 0 && n <= max_elems;
-    }
-  };
   struct Crc32BitStep {
     uint32_t poly;
     uint32_t branchless_step(uint32_t crc) const {
@@ -120,9 +38,7 @@
 }")
 
 (cpp/raw "#include <cstdint>
-#include <cstring>
 #include <string>
-#include <vector>
 #include <unordered_map>
 #include <fcntl.h>
 #include <unistd.h>
@@ -130,228 +46,38 @@
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
 
-static constexpr uint32_t RAFT_BIN_MAGIC = 0x52414654u;
-static constexpr uint8_t  RAFT_BIN_VERSION = 1u;
-static constexpr uint32_t RAFT_BIN_MAX_BYTES = 4u * 1024u * 1024u;
-static constexpr int32_t  RAFT_BIN_MAX_KW_LEN = 65535;
-static constexpr int32_t  RAFT_BIN_MAX_ELEMS = 65536;
+static long raft_buf_next_id = 1;
+static std::unordered_map<long, std::string> raft_byte_bufs;
 
-extern \"C\" long raft_bin_valid_kw_len(long n) {
-  raft_cpp::BinLimits lim{ RAFT_BIN_MAX_KW_LEN, RAFT_BIN_MAX_ELEMS };
-  return (n >= 0 && n <= 2147483647L && lim.valid_kw_len((int32_t)n)) ? 1 : 0;
-}
-
-extern \"C\" long raft_bin_valid_elem_count(long n) {
-  raft_cpp::BinLimits lim{ RAFT_BIN_MAX_KW_LEN, RAFT_BIN_MAX_ELEMS };
-  return (n >= 0 && n <= 2147483647L && lim.valid_elem_count((int32_t)n)) ? 1 : 0;
-}
-
-static uint32_t raft_bin_crc32(const uint8_t* data, size_t len) {
+extern \"C\" long raft_bin_crc32_slice(const char* raw, long total, long off, long len) {
+  if(off < 0 || len < 0 || off > total || len > total - off) return 0;
   raft_cpp::Crc32BitStep stepper{ 0xEDB88320u };
   uint32_t crc = 0xFFFFFFFFu;
-  for(size_t i = 0; i < len; ++i) {
-    crc ^= data[i];
+  const uint8_t* p = (const uint8_t*)raw + off;
+  for(long i = 0; i < len; ++i) {
+    crc ^= p[i];
     for(int b = 0; b < 8; ++b) {
       crc = stepper.branchless_step(crc);
     }
   }
-  return ~crc;
+  return (long)(uint32_t)(~crc);
 }
 
-static long raft_bin_next_id = 1;
-static std::unordered_map<long, std::string> raft_bin_writers;
-
-struct raft_bin_reader {
-  std::string data;
-  size_t pos;
-  bool err;
-};
-static std::unordered_map<long, raft_bin_reader> raft_bin_readers;
-
-static void raft_put_u16(std::string& s, uint16_t v) {
-  raft_cpp::BigEndianCodec be{ 255u };
-  s.push_back((char)be.u16_b0(v));
-  s.push_back((char)be.u16_b1(v));
-}
-static void raft_put_u32(std::string& s, uint32_t v) {
-  raft_cpp::BigEndianCodec be{ 255u };
-  s.push_back((char)be.u32_b0(v));
-  s.push_back((char)be.u32_b1(v));
-  s.push_back((char)be.u32_b2(v));
-  s.push_back((char)be.u32_b3(v));
-}
-static void raft_put_u64(std::string& s, uint64_t v) {
-  raft_cpp::BigEndianCodec be{ 255u };
-  raft_put_u32(s, be.u64_hi(v));
-  raft_put_u32(s, be.u64_lo(v));
+extern \"C\" long raft_bin_byte_at(const char* raw, long total, long idx) {
+  if(idx < 0 || idx >= total) return -1;
+  return (long)(uint8_t)raw[idx];
 }
 
-extern \"C\" long raft_bw_new() {
-  long id = raft_bin_next_id++;
-  auto& s = raft_bin_writers[id];
-  s.reserve(256);
-  return id;
-}
-
-extern \"C\" long raft_bw_u8(long id, long v) {
-  raft_bin_writers[id].push_back((char)(v & 0xFF));
-  return 0;
-}
-
-extern \"C\" long raft_bw_u16(long id, long v) {
-  raft_put_u16(raft_bin_writers[id], (uint16_t)v);
-  return 0;
-}
-
-extern \"C\" long raft_bw_u32(long id, long v) {
-  raft_put_u32(raft_bin_writers[id], (uint32_t)v);
-  return 0;
-}
-
-extern \"C\" long raft_bw_i64(long id, long v) {
-  raft_put_u64(raft_bin_writers[id], (uint64_t)(int64_t)v);
-  return 0;
-}
-
-extern \"C\" long raft_bw_str(long id, const char* data, long len) {
-  raft_bin_writers[id].append(data, (size_t)len);
-  return 0;
-}
-
-extern \"C\" jank::runtime::object_ref raft_bw_finish_frame(long id) {
-  auto it = raft_bin_writers.find(id);
-  if(it == raft_bin_writers.end()) {
+extern \"C\" jank::runtime::object_ref raft_bin_slice(const char* raw, long total, long off, long len) {
+  if(off < 0 || len < 0 || off > total || len > total - off) {
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   }
-  std::string payload = std::move(it->second);
-  raft_bin_writers.erase(it);
-  if(payload.size() > RAFT_BIN_MAX_BYTES) {
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-  }
-  std::string frame;
-  frame.reserve(9 + payload.size() + 4);
-  raft_put_u32(frame, RAFT_BIN_MAGIC);
-  frame.push_back((char)RAFT_BIN_VERSION);
-  raft_put_u32(frame, (uint32_t)payload.size());
-  frame.append(payload);
-  uint32_t crc = raft_bin_crc32((const uint8_t*)frame.data(), frame.size());
-  raft_put_u32(frame, crc);
-  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(frame);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::string(raw + off, (size_t)len));
 }
 
-extern \"C\" long raft_bw_abort(long id) {
-  raft_bin_writers.erase(id);
-  return 0;
-}
-
-extern \"C\" long raft_br_open_frame(const char* raw, long len) {
-  if(len < 13 || len > (long)(RAFT_BIN_MAX_BYTES + 13u)) return -1;
-  const uint8_t* p = (const uint8_t*)raw;
-  raft_cpp::BigEndianCodec be{ 255u };
-  int32_t magic = (int32_t)be.pack_u32(p[0], p[1], p[2], p[3]);
-  int32_t version = (int32_t)p[4];
-  uint32_t uplen = be.pack_u32(p[5], p[6], p[7], p[8]);
-  if(uplen > RAFT_BIN_MAX_BYTES) return -1;
-  int32_t plen = (int32_t)uplen;
-  bool crc_ok = false;
-  if((size_t)len == 9 + (size_t)uplen + 4) {
-    uint32_t expected_crc = be.pack_u32(p[9 + uplen], p[10 + uplen], p[11 + uplen], p[12 + uplen]);
-    uint32_t actual_crc = raft_bin_crc32(p, 9 + (size_t)uplen);
-    crc_ok = (actual_crc == expected_crc);
-  }
-  raft_cpp::BinFrameGuard guard{ (int32_t)RAFT_BIN_MAX_BYTES };
-  if(guard.validate_header((int32_t)len, magic, version, plen, crc_ok) < 0) return -1;
-  long id = raft_bin_next_id++;
-  raft_bin_readers[id] = { std::string(raw + 9, (size_t)plen), 0, false };
-  return id;
-}
-
-extern \"C\" long raft_br_u8(long id) {
-  auto it = raft_bin_readers.find(id);
-  if(it == raft_bin_readers.end()) return -1;
-  auto& r = it->second;
-  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
-  if(!b.can_read(1)) { r.err = true; return -1; }
-  uint8_t out = (uint8_t)r.data[r.pos];
-  r.pos = (size_t)b.next_pos(1);
-  return out;
-}
-
-extern \"C\" long raft_br_u16(long id) {
-  auto it = raft_bin_readers.find(id);
-  if(it == raft_bin_readers.end()) return -1;
-  auto& r = it->second;
-  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
-  if(!b.can_read(2)) { r.err = true; return -1; }
-  const uint8_t* p = (const uint8_t*)r.data.data() + r.pos;
-  r.pos = (size_t)b.next_pos(2);
-  raft_cpp::BigEndianCodec be{ 255u };
-  return (long)be.pack_u16(p[0], p[1]);
-}
-
-extern \"C\" long raft_br_u32(long id) {
-  auto it = raft_bin_readers.find(id);
-  if(it == raft_bin_readers.end()) return -1;
-  auto& r = it->second;
-  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
-  if(!b.can_read(4)) { r.err = true; return -1; }
-  const uint8_t* p = (const uint8_t*)r.data.data() + r.pos;
-  r.pos = (size_t)b.next_pos(4);
-  raft_cpp::BigEndianCodec be{ 255u };
-  return (long)be.pack_u32(p[0], p[1], p[2], p[3]);
-}
-
-extern \"C\" long raft_br_i64(long id) {
-  auto it = raft_bin_readers.find(id);
-  if(it == raft_bin_readers.end()) return 0;
-  auto& r = it->second;
-  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
-  if(!b.can_read(8)) { r.err = true; return 0; }
-  const uint8_t* p = (const uint8_t*)r.data.data() + r.pos;
-  r.pos = (size_t)b.next_pos(8);
-  raft_cpp::BigEndianCodec be{ 255u };
-  uint32_t hi = be.pack_u32(p[0], p[1], p[2], p[3]);
-  uint32_t lo = be.pack_u32(p[4], p[5], p[6], p[7]);
-  return (long)(int64_t)be.pack_u64_halves(hi, lo);
-}
-
-extern \"C\" jank::runtime::object_ref raft_br_str(long id, long n) {
-  auto it = raft_bin_readers.find(id);
-  if(it == raft_bin_readers.end()) {
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-  }
-  auto& r = it->second;
-  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
-  if(n < 0 || n > (long)RAFT_BIN_MAX_BYTES || !b.can_read((int32_t)n)) {
-    r.err = true;
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-  }
-  std::string s = r.data.substr(r.pos, (size_t)n);
-  r.pos = (size_t)b.next_pos((int32_t)n);
-  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(s);
-}
-
-extern \"C\" long raft_br_ok_eof(long id) {
-  auto it = raft_bin_readers.find(id);
-  if(it == raft_bin_readers.end()) return 0;
-  raft_cpp::BinReaderBounds b{ (int32_t)it->second.data.size(), (int32_t)it->second.pos, it->second.err };
-  bool ok = b.ok_eof();
-  raft_bin_readers.erase(it);
-  return ok ? 1 : 0;
-}
-
-extern \"C\" long raft_br_close(long id) {
-  raft_bin_readers.erase(id);
-  return 0;
-}
-
-// Binary WAL file reader: scans concatenated binary frames from byte 0 and
-// stops cleanly at the first truncated, bad-magic, oversized, or CRC-bad frame.
-static std::unordered_map<long, std::vector<std::string>> raft_wal_scans;
-
-extern \"C\" long raft_bin_scan_file(const char* path) {
+extern \"C\" jank::runtime::object_ref raft_bin_read_file(const char* path) {
   int fd = open(path, O_RDONLY);
-  if(fd < 0) return -1;
+  if(fd < 0) return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   std::string raw;
   char tmp[8192];
   while(true) {
@@ -361,105 +87,194 @@ extern \"C\" long raft_bin_scan_file(const char* path) {
     break;
   }
   close(fd);
-  std::vector<std::string> frames;
-  size_t off = 0;
-  const uint8_t* base = (const uint8_t*)raw.data();
-  raft_cpp::BinFrameGuard guard{ (int32_t)RAFT_BIN_MAX_BYTES };
-  raft_cpp::BigEndianCodec be{ 255u };
-  while(off + 13 <= raw.size()) {
-    const uint8_t* p = base + off;
-    int32_t magic = (int32_t)be.pack_u32(p[0], p[1], p[2], p[3]);
-    int32_t version = (int32_t)p[4];
-    uint32_t uplen = be.pack_u32(p[5], p[6], p[7], p[8]);
-    if(uplen > RAFT_BIN_MAX_BYTES) break;
-    size_t flen = 9 + (size_t)uplen + 4;
-    if(off + flen > raw.size()) break;
-    uint32_t expected_crc = be.pack_u32(p[9 + uplen], p[10 + uplen], p[11 + uplen], p[12 + uplen]);
-    uint32_t actual_crc = raft_bin_crc32(p, 9 + (size_t)uplen);
-    bool crc_ok = (actual_crc == expected_crc);
-    if(raw.size() <= 2147483647u) {
-      int32_t next_off = guard.scan_next_offset((int32_t)off, (int32_t)raw.size(), magic, version, (int32_t)uplen, crc_ok);
-      if(next_off < 0) break;
-      frames.push_back(raw.substr(off, (size_t)next_off - off));
-      off = (size_t)next_off;
-    } else {
-      if(magic != (int32_t)RAFT_BIN_MAGIC || version != (int32_t)RAFT_BIN_VERSION || !crc_ok) break;
-      frames.push_back(raw.substr(off, flen));
-      off += flen;
-    }
-  }
-  long id = raft_bin_next_id++;
-  raft_wal_scans[id] = std::move(frames);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(raw);
+}
+
+extern \"C\" long raft_buf_new() {
+  long id = raft_buf_next_id++;
+  raft_byte_bufs[id].reserve(256);
   return id;
 }
 
-extern \"C\" long raft_bin_scan_count(long id) {
-  auto it = raft_wal_scans.find(id);
-  return (it == raft_wal_scans.end()) ? 0 : (long)it->second.size();
+extern \"C\" long raft_buf_push_u8(long id, long b) {
+  raft_byte_bufs[id].push_back((char)(b & 0xFF));
+  return 0;
 }
 
-extern \"C\" jank::runtime::object_ref raft_bin_scan_get(long id, long idx) {
-  auto it = raft_wal_scans.find(id);
-  if(it == raft_wal_scans.end() || idx < 0 || (size_t)idx >= it->second.size()) {
+extern \"C\" long raft_buf_push_str(long id, const char* s, long len) {
+  if(len > 0) raft_byte_bufs[id].append(s, (size_t)len);
+  return 0;
+}
+
+extern \"C\" long raft_buf_size(long id) {
+  auto it = raft_byte_bufs.find(id);
+  return (it == raft_byte_bufs.end()) ? 0 : (long)it->second.size();
+}
+
+extern \"C\" jank::runtime::object_ref raft_buf_finish_str(long id) {
+  auto it = raft_byte_bufs.find(id);
+  if(it == raft_byte_bufs.end()) {
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   }
-  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(it->second[(size_t)idx]);
+  std::string out = std::move(it->second);
+  raft_byte_bufs.erase(it);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(out);
 }
 
-extern \"C\" long raft_bin_scan_close(long id) {
-  raft_wal_scans.erase(id);
+extern \"C\" long raft_buf_abort(long id) {
+  raft_byte_bufs.erase(id);
   return 0;
 }")
 
+;; ---------------------------------------------------------------------------
+;; Pure, hot-reloadable, jank2lean-proved codec guards, bounds & big-endian math
+;; ---------------------------------------------------------------------------
+
+(defn bin-magic [] 1380009556)
+(defn bin-version [] 1)
+(defn bin-max-bytes [] 4194304)
+(defn bin-max-kw-len [] 65535)
+(defn bin-max-elems [] 65536)
+
+(defn valid-kw-len? [max-kw-len n]
+  (and (>= n 0) (<= n max-kw-len)))
+
+(defn valid-elem-count? [max-elems n]
+  (and (>= n 0) (<= n max-elems)))
+
+(defn validate-header [max-bytes raw-len magic version plen crc-ok]
+  (cond
+    (< raw-len 13) -1
+    (or (not= magic 1380009556) (not= version 1)) -1
+    (or (< plen 0) (> plen max-bytes)) -1
+    (not= raw-len (+ 13 plen)) -1
+    (not crc-ok) -1
+    :else plen))
+
+(defn scan-next-offset [max-bytes off total magic version plen crc-ok]
+  (cond
+    (or (< off 0) (< total off)) -1
+    (< (- total off) 13) -1
+    (or (not= magic 1380009556) (not= version 1)) -1
+    (or (< plen 0) (> plen max-bytes)) -1
+    (< (- total off) (+ 13 plen)) -1
+    (not crc-ok) -1
+    :else (+ off (+ 13 plen))))
+
+(defn reader-can-read? [size pos err n]
+  (cond
+    err false
+    (< n 0) false
+    (or (< pos 0) (> pos size)) false
+    :else (<= n (- size pos))))
+
+(defn reader-next-pos [size pos err n]
+  (cond
+    (or err (< n 0) (< pos 0) (> pos size)) pos
+    (> n (- size pos)) pos
+    :else (+ pos n)))
+
+(defn reader-ok-eof? [size pos err]
+  (and (not err) (= pos size)))
+
+(defn pack-u16 [b0 b1]
+  (bit-or (bit-shift-left (bit-and b0 255) 8)
+          (bit-and b1 255)))
+
+(defn u16-b0 [v]
+  (bit-and (unsigned-bit-shift-right v 8) 255))
+
+(defn u16-b1 [v]
+  (bit-and v 255))
+
+(defn pack-u32 [b0 b1 b2 b3]
+  (bit-or (bit-or (bit-shift-left (bit-and b0 255) 24)
+                  (bit-shift-left (bit-and b1 255) 16))
+          (bit-or (bit-shift-left (bit-and b2 255) 8)
+                  (bit-and b3 255))))
+
+(defn u32-b0 [v] (bit-and (unsigned-bit-shift-right v 24) 255))
+(defn u32-b1 [v] (bit-and (unsigned-bit-shift-right v 16) 255))
+(defn u32-b2 [v] (bit-and (unsigned-bit-shift-right v 8) 255))
+(defn u32-b3 [v] (bit-and v 255))
+
+(defn pack-u64-halves [hi lo]
+  (bit-or (bit-shift-left hi 32)
+          (bit-and lo 4294967295)))
+
+(defn u64-hi [v]
+  (bit-and (unsigned-bit-shift-right v 32) 4294967295))
+
+(defn u64-lo [v]
+  (bit-and v 4294967295))
+
+;; ---------------------------------------------------------------------------
+;; Hot-reloadable binary TLV encoder / decoder & WAL scanner
+;; ---------------------------------------------------------------------------
+
 (def ^:private max-depth 32)
+
+(defn- push-u16! [buf v]
+  (cpp/raft_buf_push_u8 buf (u16-b0 v))
+  (cpp/raft_buf_push_u8 buf (u16-b1 v)))
+
+(defn- push-u32! [buf v]
+  (cpp/raft_buf_push_u8 buf (u32-b0 v))
+  (cpp/raft_buf_push_u8 buf (u32-b1 v))
+  (cpp/raft_buf_push_u8 buf (u32-b2 v))
+  (cpp/raft_buf_push_u8 buf (u32-b3 v)))
+
+(defn- push-i64! [buf v]
+  (push-u32! buf (u64-hi v))
+  (push-u32! buf (u64-lo v)))
 
 (defn- write-val! [bw v depth]
   (when (> depth max-depth)
     (throw (ex-info "raft.bin max encode depth exceeded" {})))
   (cond
     (nil? v)
-    (cpp/raft_bw_u8 bw 0)
+    (cpp/raft_buf_push_u8 bw 0)
 
     (false? v)
-    (cpp/raft_bw_u8 bw 1)
+    (cpp/raft_buf_push_u8 bw 1)
 
     (true? v)
-    (cpp/raft_bw_u8 bw 2)
+    (cpp/raft_buf_push_u8 bw 2)
 
     (integer? v)
     (do
-      (cpp/raft_bw_u8 bw 3)
-      (cpp/raft_bw_i64 bw v))
+      (cpp/raft_buf_push_u8 bw 3)
+      (push-i64! bw v))
 
     (keyword? v)
     (let [s (if-let [ns-s (namespace v)]
               (str ns-s "/" (name v))
               (name v))
           n (count s)]
-      (when (not= 1 (cpp/raft_bin_valid_kw_len n))
+      (when-not (valid-kw-len? (bin-max-kw-len) n)
         (throw (ex-info "raft.bin keyword exceeds 65535 byte limit" {:len n})))
-      (cpp/raft_bw_u8 bw 4)
-      (cpp/raft_bw_u16 bw n)
-      (cpp/raft_bw_str bw s n))
+      (cpp/raft_buf_push_u8 bw 4)
+      (push-u16! bw n)
+      (cpp/raft_buf_push_str bw s n))
 
     (string? v)
-    (do
-      (cpp/raft_bw_u8 bw 5)
-      (cpp/raft_bw_u32 bw (count v))
-      (cpp/raft_bw_str bw v (count v)))
+    (let [n (count v)]
+      (cpp/raft_buf_push_u8 bw 5)
+      (push-u32! bw n)
+      (cpp/raft_buf_push_str bw v n))
 
     (map? v)
     (do
-      (cpp/raft_bw_u8 bw 7)
-      (cpp/raft_bw_u32 bw (count v))
+      (cpp/raft_buf_push_u8 bw 7)
+      (push-u32! bw (count v))
       (doseq [[k val] v]
         (write-val! bw k (inc depth))
         (write-val! bw val (inc depth))))
 
     (or (vector? v) (seq? v) (set? v))
     (let [xs (vec v)]
-      (cpp/raft_bw_u8 bw 6)
-      (cpp/raft_bw_u32 bw (count xs))
+      (cpp/raft_buf_push_u8 bw 6)
+      (push-u32! bw (count xs))
       (doseq [el xs]
         (write-val! bw el (inc depth))))
 
@@ -467,55 +282,120 @@ extern \"C\" long raft_bin_scan_close(long id) {
     (throw (ex-info (str "raft.bin unsupported value: " (type v)) {}))))
 
 (defn encode-frame [v]
-  (let [bw (cpp/raft_bw_new)]
+  (let [pbuf (cpp/raft_buf_new)]
     (try
-      (write-val! bw v 0)
-      (cpp/raft_bw_finish_frame bw)
+      (write-val! pbuf v 0)
+      (let [payload (cpp/raft_buf_finish_str pbuf)
+            plen (count payload)]
+        (if (> plen (bin-max-bytes))
+          ""
+          (let [fbuf (cpp/raft_buf_new)]
+            (try
+              (push-u32! fbuf (bin-magic))
+              (cpp/raft_buf_push_u8 fbuf (bin-version))
+              (push-u32! fbuf plen)
+              (cpp/raft_buf_push_str fbuf payload plen)
+              (let [body (cpp/raft_buf_finish_str fbuf)
+                    crc (cpp/raft_bin_crc32_slice body (count body) 0 (count body))
+                    out (cpp/raft_buf_new)]
+                (cpp/raft_buf_push_str out body (count body))
+                (push-u32! out crc)
+                (cpp/raft_buf_finish_str out))
+              (catch cpp/jank.runtime.object_ref e
+                (cpp/raft_buf_abort fbuf)
+                (throw e))))))
       (catch cpp/jank.runtime.object_ref e
-        (cpp/raft_bw_abort bw)
+        (cpp/raft_buf_abort pbuf)
         (throw e)))))
 
-(defn- read-val! [br depth]
+(defn- read-u32-at [raw total off]
+  (pack-u32 (cpp/raft_bin_byte_at raw total off)
+            (cpp/raft_bin_byte_at raw total (+ off 1))
+            (cpp/raft_bin_byte_at raw total (+ off 2))
+            (cpp/raft_bin_byte_at raw total (+ off 3))))
+
+(defn- rd-u8! [r]
+  (let [{:keys [data size pos err]} (deref r)]
+    (if-not (reader-can-read? size pos err 1)
+      (do (swap! r assoc :err true) -1)
+      (let [b (cpp/raft_bin_byte_at data size pos)]
+        (swap! r assoc :pos (reader-next-pos size pos err 1))
+        b))))
+
+(defn- rd-u16! [r]
+  (let [{:keys [data size pos err]} (deref r)]
+    (if-not (reader-can-read? size pos err 2)
+      (do (swap! r assoc :err true) -1)
+      (let [v (pack-u16 (cpp/raft_bin_byte_at data size pos)
+                        (cpp/raft_bin_byte_at data size (+ pos 1)))]
+        (swap! r assoc :pos (reader-next-pos size pos err 2))
+        v))))
+
+(defn- rd-u32! [r]
+  (let [{:keys [data size pos err]} (deref r)]
+    (if-not (reader-can-read? size pos err 4)
+      (do (swap! r assoc :err true) -1)
+      (let [v (read-u32-at data size pos)]
+        (swap! r assoc :pos (reader-next-pos size pos err 4))
+        v))))
+
+(defn- rd-i64! [r]
+  (let [{:keys [data size pos err]} (deref r)]
+    (if-not (reader-can-read? size pos err 8)
+      (do (swap! r assoc :err true) 0)
+      (let [hi (read-u32-at data size pos)
+            lo (read-u32-at data size (+ pos 4))]
+        (swap! r assoc :pos (reader-next-pos size pos err 8))
+        (pack-u64-halves hi lo)))))
+
+(defn- rd-str! [r n]
+  (let [{:keys [data size pos err]} (deref r)]
+    (if (or (< n 0) (> n (bin-max-bytes)) (not (reader-can-read? size pos err n)))
+      (do (swap! r assoc :err true) "")
+      (let [s (cpp/raft_bin_slice data size pos n)]
+        (swap! r assoc :pos (reader-next-pos size pos err n))
+        s))))
+
+(defn- read-val! [r depth]
   (if (> depth max-depth)
     ::err
-    (let [tag (cpp/raft_br_u8 br)]
+    (let [tag (rd-u8! r)]
       (cond
         (= tag 0) nil
         (= tag 1) false
         (= tag 2) true
-        (= tag 3) (cpp/raft_br_i64 br)
+        (= tag 3) (rd-i64! r)
         (= tag 4)
-        (let [n (cpp/raft_br_u16 br)]
+        (let [n (rd-u16! r)]
           (if (neg? n)
             ::err
-            (let [s (cpp/raft_br_str br n)]
-              (keyword s))))
+            (keyword (rd-str! r n))))
         (= tag 5)
-        (let [n (cpp/raft_br_u32 br)]
+        (let [n (rd-u32! r)]
           (if (neg? n)
             ::err
-            (cpp/raft_br_str br n)))
+            (rd-str! r n)))
         (= tag 6)
-        (let [n (cpp/raft_br_u32 br)]
-          (if (or (neg? n) (not= 1 (cpp/raft_bin_valid_elem_count n)))
+        (let [n (rd-u32! r)]
+          (if (or (neg? n) (not (valid-elem-count? (bin-max-elems) n)))
             ::err
             (loop [i 0 acc []]
               (if (< i n)
-                (let [el (read-val! br (inc depth))]
+                (let [el (read-val! r (inc depth))]
                   (if (= el ::err)
                     ::err
                     (recur (inc i) (conj acc el))))
                 acc))))
         (= tag 7)
-        (let [n (cpp/raft_br_u32 br)]
-          (if (or (neg? n) (not= 1 (cpp/raft_bin_valid_elem_count n)))
+        (let [n (rd-u32! r)]
+          (if (or (neg? n) (not (valid-elem-count? (bin-max-elems) n)))
             ::err
             (loop [i 0 acc {}]
               (if (< i n)
-                (let [k (read-val! br (inc depth))]
+                (let [k (read-val! r (inc depth))]
                   (if (= k ::err)
                     ::err
-                    (let [val (read-val! br (inc depth))]
+                    (let [val (read-val! r (inc depth))]
                       (if (= val ::err)
                         ::err
                         (recur (inc i) (assoc acc k val))))))
@@ -523,26 +403,45 @@ extern \"C\" long raft_bin_scan_close(long id) {
         :else ::err))))
 
 (defn decode-frame [raw]
-  (let [br (cpp/raft_br_open_frame raw (count raw))]
-    (if (neg? br)
+  (let [raw-len (count raw)]
+    (if (or (< raw-len 13) (> raw-len (+ (bin-max-bytes) 13)))
       nil
-      (let [v (read-val! br 0)]
-        (if (and (not= v ::err) (= 1 (cpp/raft_br_ok_eof br)))
-          v
-          (do (cpp/raft_br_close br) nil))))))
+      (let [magic (read-u32-at raw raw-len 0)
+            version (cpp/raft_bin_byte_at raw raw-len 4)
+            plen (read-u32-at raw raw-len 5)
+            crc-ok (and (<= plen (bin-max-bytes))
+                        (= raw-len (+ 13 plen))
+                        (= (read-u32-at raw raw-len (+ 9 plen))
+                           (cpp/raft_bin_crc32_slice raw raw-len 0 (+ 9 plen))))
+            ok-len (validate-header (bin-max-bytes) raw-len magic version plen crc-ok)]
+        (if (< ok-len 0)
+          nil
+          (let [payload (cpp/raft_bin_slice raw raw-len 9 ok-len)
+                r (atom {:data payload :size ok-len :pos 0 :err false})
+                v (read-val! r 0)
+                st (deref r)]
+            (if (and (not= v ::err) (reader-ok-eof? (:size st) (:pos st) (:err st)))
+              v
+              nil)))))))
 
 (defn scan-wal-file! [path]
-  (let [sid (cpp/raft_bin_scan_file path)]
-    (if (neg? sid)
-      []
-      (let [n (cpp/raft_bin_scan_count sid)
-            out (loop [i 0 acc []]
-                  (if (< i n)
-                    (let [frame (cpp/raft_bin_scan_get sid i)
-                          v (decode-frame frame)]
-                      (if (nil? v)
-                        acc
-                        (recur (inc i) (conj acc v))))
-                    acc))]
-        (cpp/raft_bin_scan_close sid)
-        out))))
+  (let [raw (cpp/raft_bin_read_file path)
+        total (count raw)]
+    (loop [off 0 acc []]
+      (if (< (- total off) 13)
+        acc
+        (let [magic (read-u32-at raw total off)
+              version (cpp/raft_bin_byte_at raw total (+ off 4))
+              plen (read-u32-at raw total (+ off 5))
+              crc-ok (and (<= plen (bin-max-bytes))
+                          (<= (+ 13 plen) (- total off))
+                          (= (read-u32-at raw total (+ off 9 plen))
+                             (cpp/raft_bin_crc32_slice raw total off (+ 9 plen))))
+              next-off (scan-next-offset (bin-max-bytes) off total magic version plen crc-ok)]
+          (if (< next-off 0)
+            acc
+            (let [frame (cpp/raft_bin_slice raw total off (- next-off off))
+                  v (decode-frame frame)]
+              (if (nil? v)
+                acc
+                (recur next-off (conj acc v))))))))))
