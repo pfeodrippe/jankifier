@@ -621,20 +621,23 @@
         s))))
 
 (defn nil-for [env]
-  (cond
-    (or (option-type? (:expect env)) (option-type? (:ret env)))
-      "none"
-    (or (= (:expect env) "Unit") (= (:ret env) "Unit"))
-      "()"
-    (or (= (:expect env) "String") (= (:ret env) "String"))
-      "\"\""
-    :else
-      (do
-        (note-nil-default! "nil literal is read as 0/False")
-        (cond
-          (= (:ret env) "Prop") "False"
-          (or (= (:expect env) "Bool") (= (:ret env) "Bool")) "false"
-          :else "0"))))
+  (let [t (or (:expect env) (:ret env))]
+    (cond
+      (or (option-type? (:expect env)) (option-type? (:ret env)))
+        "none"
+      (or (= (:expect env) "Unit") (= (:ret env) "Unit"))
+        "()"
+      (or (= (:expect env) "String") (= (:ret env) "String"))
+        "\"\""
+      (and t (contains? (deref schema/structs) t))
+        "(default)"
+      :else
+        (do
+          (note-nil-default! "nil literal is read as 0/False")
+          (cond
+            (= (:ret env) "Prop") "False"
+            (or (= (:expect env) "Bool") (= (:ret env) "Bool")) "false"
+            :else "0")))))
 
 (declare strict-names?)
 
@@ -1398,7 +1401,7 @@
     (not (map? e)) nil
     (= (get e "kind") "map") :map
     (= (get e "kind") "cpp_conversion") (ir-collection-kind (get e "value"))
-    (= (get e "kind") "primitive_literal")
+    (or (= (get e "kind") "primitive_literal") (= (get e "kind") "cpp_literal"))
       (let [d (get e "data")]
         (cond (map? d) :map (set? d) :set (vector? d) :vector :else nil))
     :else nil))
@@ -3734,7 +3737,9 @@
                 (str "(match " (ir-expr->lean c (dissoc env :expect))
                      " with | some " (lean-ident nm) " => " then-pair
                      " | none => " else-pair ")"))
-            (and (string? cond-t) (str/starts-with? cond-t "JankRef "))
+            (and (string? cond-t)
+                 (or (str/starts-with? cond-t "JankRef ")
+                     (contains? #{"Int32" "Int" "Nat" "String"} cond-t)))
               (ir-state-pair then env)
             :else
               (let [then-pair (ir-state-pair then env)]
@@ -4421,11 +4426,13 @@
     "min" "max" "abs" "bit_and" "bit_or" "bit_xor" "bit_not" "bit_shift_left"
     "bit_shift_right" "bit_unsigned_shift_right"})
 
+(declare ir-type ir-coerce-num)
+
 (defn ir-fold-fn
   "Left fold of a binary jank integer function: (f (f a b) c)."
   [f args env]
-  (reduce (fn [acc x] (str "(" f " " acc " " (ir-expr->lean x env) ")"))
-          (ir-expr->lean (first args) env)
+  (reduce (fn [acc x] (str "(" f " " acc " " (ir-coerce-num x "Int" env) ")"))
+          (ir-coerce-num (first args) "Int" env)
           (rest args)))
 
 (declare ir-type)
@@ -4439,6 +4446,8 @@
       (ir-num-lit? (get e "value"))
     (and (= (get e "kind") "cpp_constructor_call") (= 1 (count (get e "args"))))
       (ir-num-lit? (first (get e "args")))
+    (= (get e "kind") "if_")
+      (and (ir-num-lit? (get e "then")) (ir-num-lit? (get e "else")))
     :else false))
 
 (defn ir-nonlit-type [e env]
@@ -4566,7 +4575,7 @@
   (cond
     (not (map? e)) nil
     (= (get e "kind") "map") (collection-form-type (get e "form"))
-    (= (get e "kind") "primitive_literal")
+    (or (= (get e "kind") "primitive_literal") (= (get e "kind") "cpp_literal"))
       (let [d (get e "data")]
         (when (or (vector? d) (map? d) (set? d) (string? d) (number? d)
                   (keyword? d) (true? d) (false? d))
@@ -4687,7 +4696,7 @@
   (cond
     (not (map? e)) nil
     (= (get e "kind") "map") (map-value-type (get e "form"))
-    (= (get e "kind") "primitive_literal")
+    (or (= (get e "kind") "primitive_literal") (= (get e "kind") "cpp_literal"))
       (let [d (get e "data")] (when (map? d) (map-value-type d)))
     (= (get e "kind") "cpp_conversion") (ir-map-value-type (get e "value") env)
     :else (lean-map-value-type (ir-type e env))))
@@ -4826,6 +4835,7 @@
          ;; A known result type is what the body must build (a map literal
          ;; body is then a struct).
          env2 (if ret-type (assoc env2 :expect ret-type) env2)
+         env2 (if (= ret-type "Bool") (assoc env2 :fn-pred? true) env2)
          ps (str/join " "
                       (map-indexed (fn [i p]
                                      (str "(" (lean-ident (name p)) " : "
@@ -5024,7 +5034,7 @@
                                         (and (vector? d) (empty? d)))]
                      (if (and ty empty-lit?)
                        (str "([] : " ty ")")
-                       (ir-expr->lean d env)))
+                       (ir-value->lean d (dissoc env :expect) ty)))
                    (do (note-nil-default! "get of a missing map key reads the default (jank: nil)")
                        (default-for-type ty)))
                  ")")))
@@ -5166,7 +5176,8 @@
     (= op "some")
       (if-let [f (ir-fn-value->lean
                    (first args) env
-                   [(list-element-type (ir-type (second args) env))])]
+                   [(list-element-type (ir-type (second args) env))]
+                   "Bool")]
         (str "(List.any " (ir-expr->lean (second args) env) " " f " = true)")
         (do (unsupported! "some requires a supported function") "false"))
     (= op "nth")
@@ -6752,14 +6763,43 @@
     (sequential? x) (some (fn [v] (ir-local-use-type v nm env)) x)
     :else nil))
 
+(defn ir-map-key-set [m]
+  (when (and (map? m) (= (get m "kind") "map"))
+    (let [ks (map (fn [p] (let [k (get p 0)]
+                            (when (= (get k "kind") "primitive_literal") (get k "data"))))
+                  (get m "pairs"))]
+      (when (and (seq ks) (every? keyword? ks))
+        (set (map name ks))))))
+
+(defn unique-struct-for-keys [ks]
+  (when (seq ks)
+    (let [matches (filter (fn [[_ sdef]]
+                            (= ks (set (map (fn [[f _]] (name f)) (:fields sdef)))))
+                          (deref schema/structs))]
+      (when (= 1 (count matches))
+        (ffirst matches)))))
+
+(defn ir-find-return-struct [e]
+  (when (map? e)
+    (let [k (get e "kind")]
+      (cond
+        (= k "map") (unique-struct-for-keys (ir-map-key-set e))
+        (= k "do_") (ir-find-return-struct (last (get e "body")))
+        (= k "let") (ir-find-return-struct (get e "body"))
+        (= k "if_") (or (ir-find-return-struct (get e "then"))
+                        (ir-find-return-struct (get e "else")))
+        :else nil))))
+
 (defn ir-let-struct-type
-  "A map literal bound to a local that is passed where a schema wants a
-  struct is that struct (the uses are the later bindings and the body)."
+  "A map literal (or loop/if returning a map literal) bound to a local that is
+  passed where a schema wants a struct, or uniquely matching a registered
+  struct's exact field set, is that struct."
   [value b pairs body env]
-  (when (and (map? value) (= (get value "kind") "map"))
-    (let [t (ir-local-use-type [(vec (map (fn [p] (get p 1)) (rest pairs))) body]
-                               (str b) env)]
-      (when (and t (get (deref schema/structs) t)) t))))
+  (or (when (and (map? value) (= (get value "kind") "map"))
+        (let [t (ir-local-use-type [(vec (map (fn [p] (get p 1)) (rest pairs))) body]
+                                   (str b) env)]
+          (when (and t (get (deref schema/structs) t)) t)))
+      (ir-find-return-struct value)))
 
 (defn ir-let-bindings [pairs body env]
   (if (empty? pairs)
@@ -6769,15 +6809,27 @@
           value (get pair 1)
           sty (ir-let-struct-type value b pairs body env)
           value (if sty value (or (ir-map-normalized-value value) value))
-          ty (or sty (ir-type value env))
+          empty-vec-ty (when (and (not sty)
+                                  (ir-empty-collection? value)
+                                  (let [k (get value "kind")
+                                        d (get value "data")]
+                                    (or (= k "vector") (= k "list") (vector? d))))
+                         (let [rt (or (:expect env) (:ret env))]
+                           (when (and (string? rt) (str/starts-with? rt "List ") (not (lean-map-type? rt)))
+                             rt)))
+          raw-ty (or sty empty-vec-ty (ir-type value env))
+          bool-wrap? (and (not sty) (= raw-ty "Prop") (:fn-pred? env))
+          ty (if bool-wrap? "Bool" raw-ty)
           env2 (assoc env :bound (conj (:bound env) b))
           env2 (if ty
                  (assoc-in env2 [:local-types (name b)] ty)
-                 env2)]
-      (str "(let " (lean-ident (name b)) " := "
-           (if sty
-             (ir-value->lean value (dissoc env :expect) sty)
-             (ir-expr->lean value (if (option-type? (:expect env)) (dissoc env :expect) env)))
+                 env2)
+          rhs (cond
+                sty (ir-value->lean value (dissoc env :expect) sty)
+                empty-vec-ty (default-for-type empty-vec-ty)
+                bool-wrap? (str "(decide " (ir-expr->lean value (dissoc env :expect)) ")")
+                :else (ir-expr->lean value (if (option-type? (:expect env)) (dissoc env :expect) env)))]
+      (str "(let " (lean-ident (name b)) " := " rhs
            "; " (ir-let-bindings (rest pairs) body env2) ")"))))
 
 (defn ir-model-type [e env]
@@ -6997,12 +7049,8 @@
                     (let [t (ir-expr->lean te env)
                           e2 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
                       (str "(if (Option.isSome " c ") then " t " else " e2 ")")))
-                (if (and (map? ce) (map? te)
-                         (= (get ce "kind") "local_reference")
-                         (= (get te "kind") "local_reference")
-                         (= (get ce "name") (get te "name"))
-                         (contains? #{"Int32" "Int" "Nat" "String"} cond-t))
-                  c
+                (if (contains? #{"Int32" "Int" "Nat" "String"} cond-t)
+                  (ir-expr->lean te env)
                   (let [t (ir-expr->lean te env)
                         e2 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
                     (str "(if " c " then " t " else " e2 ")"))))) )
@@ -8059,10 +8107,12 @@
               (location->lean (second args) env)) env]
       (= opn "simp2")
         (let [o (first args)
-              ls (:lemmas o)]
+              ls (:lemmas o)
+              items (concat (when (:star o) ["*"])
+                            (map (fn [r] (rule->lean r env)) ls))]
           [(str (if (:using o) "simpa" (if (:all o) "simp_all" "simp"))
                 (if (:only o) " only" "")
-                (if (seq ls) (str " [" (join-str ", " (map (fn [r] (rule->lean r env)) ls)) "]") "")
+                (if (seq items) (str " [" (join-str ", " items) "]") "")
                 (location->lean (:at o) env)
                 (if (:using o) (str " using " (term->lean (:using o) env)) ""))
            env])
@@ -8932,10 +8982,18 @@
       (list 'if form true false)
       :else form)))
 
+(defn prim-dec-eq-schema? [t]
+  (cond
+    (contains? #{:nat :i8 :i16 :i32 :i64 :u8 :u16 :u32 :u64 :bool :string :keyword :char :unit :nil} t) true
+    (and (vector? t) (= 2 (count t)) (contains? #{:vec :set :maybe} (first t)))
+      (prim-dec-eq-schema? (second t))
+    :else false))
+
 (defn struct-source-one [all sname]
           (let [sdef (get all sname)
                 fields (:fields sdef)
                 inhabit? (:inhabit? sdef)
+                dec-eq? (and inhabit? (every? (fn [[_ t]] (prim-dec-eq-schema? t)) fields))
                 methods (:methods sdef)
                 field-s (str/join "\n"
                                   (map (fn [[f t]]
@@ -8979,7 +9037,10 @@
                                                    "split <;> rfl")))
                                           fields))]
             (str "structure " sname " where\n" field-s
-                 (if inhabit? "\n  deriving Inhabited" "")
+                 (cond
+                   dec-eq? "\n  deriving Inhabited, DecidableEq"
+                   inhabit? "\n  deriving Inhabited"
+                   :else "")
                  (if (seq methods) (str "\n\n" (str/join "\n\n" method-s)) "")
                  (if (seq fields) (str "\n\n" ite-lemmas) ""))))
 

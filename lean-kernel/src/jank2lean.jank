@@ -404,35 +404,71 @@
           concl
           (reverse (validate-sig "signature" sig))))
 
+(defn parse-given-bindings
+  "Parse `(l/given [h1 (pred1 x) _ (pred2 x)] concl opts?)` bindings.
+  Flat `[name pred ...]` pairs just like Clojure `let`; `_` is auto-named."
+  [what bs]
+  (when-not (and (vector? bs) (even? (count bs)))
+    (throw (ex-info (str what ": l/given bindings must be a vector of [name pred ...] pairs, not " (pr-str bs))
+                    {:bindings bs})))
+  (vec (map-indexed
+         (fn [i [n pred]]
+           (when-not (symbol? n)
+             (throw (ex-info (str what ": l/given binding name must be a symbol (or _), not " (pr-str n))
+                             {:name n})))
+           [(if (= n '_) (symbol (str "__given_" i)) n)
+            (expand-statement-sugar pred)])
+         (partition 2 bs))))
+
+(defn given-form?
+  "True when `form` is `(l/given [bindings...] concl opts?)`."
+  [form]
+  (and (seq? form)
+       (symbol? (first form))
+       (= (name (first form)) "given")
+       (>= (count form) 3)
+       (vector? (second form))))
+
 (defn lemma-parts
   "deflemma/defthm arguments after the name, as {:doc :stmt :opts :names}:
   an optional docstring, then either:
-    - a canonical vector-pair signature `[[x :nat] [y :nat]]` (with optional
-      named hypotheses `[h (pred x)]`) and a conclusion; or
+    - a canonical vector-pair signature `[[x :nat] [y :nat]]` and a conclusion
+      (or `(l/given [h (pred x) _ (pred2 x)] concl opts?)`); or
     - a whole statement (or `defclaim` call);
   followed by an optional options map `{:proof [...] :by ... :uses [...]}`."
   [what args]
   (let [doc (when (string? (first args)) (first args))
         args (if doc (rest args) args)
         sig? (vector? (first args))
-        [stmt more names]
+        body0 (if sig? (second args) (first args))
+        given? (given-form? body0)
+        given-pairs (when given? (parse-given-bindings what (second body0)))
+        concl-raw (if given? (nth body0 2) body0)
+        more (if given?
+               (concat (drop 3 body0) (if sig? (drop 2 args) (rest args)))
+               (if sig? (drop 2 args) (rest args)))
+        opts (parse-trailing-opts what more)
+        wrap-given (fn [c]
+                     (reduce (fn [acc [_ pred]]
+                               (list 'jank2lean/implies pred acc))
+                             c
+                             (reverse (or given-pairs []))))
+        [stmt names]
         (if sig?
           (let [sig (validate-sig what (first args))
-                concl (expand-statement-sugar (second args))
+                concl (wrap-given (expand-statement-sugar concl-raw))
                 sig-expanded (mapv (fn [[n t]]
                                      [n (if (seq? t) (expand-statement-sugar t) t)])
-                                   sig)]
+                                   sig)
+                sig-names (vec (mapcat (fn [[n t]]
+                                         (if (contains? #{:i8 :i16 :i64 :isize :u8 :u16 :u32 :u64 :usize} t)
+                                           [n (symbol (str "__range_" (name n)))]
+                                           [n]))
+                                       sig-expanded))]
             [(signature->statement sig-expanded concl)
-             (drop 2 args)
-             (vec (mapcat (fn [[n t]]
-                            (if (contains? #{:i8 :i16 :i64 :isize :u8 :u16 :u32 :u64 :usize} t)
-                              [n (symbol (str "__range_" (name n)))]
-                              [n]))
-                          sig-expanded))])
-          [(expand-statement-sugar (first args))
-           (rest args)
-           []])
-        opts (parse-trailing-opts what more)]
+             (into sig-names (map first (or given-pairs [])))])
+          [(wrap-given (expand-statement-sugar concl-raw))
+           (mapv first (or given-pairs []))])]
     {:doc doc
      :stmt stmt
      :opts opts
@@ -1332,14 +1368,21 @@
         effects nil "" (list 'quote theorem) proof (str *ns*)))
 
 (defmacro by-cases
-  "Split on `prop`, naming the hypothesis `h`. With proof forms, apply them
-  to both branches; without, the two goals follow as branches:
-  (by-cases h (< a b)) [steps for a < b] [steps for not]."
-  [h prop & forms]
-  (if (seq forms)
-    (list 'list :by-cases (list 'quote h) (list 'quote prop)
-          (cons 'list (cons :tactics (map step-code forms))))
-    (list 'list :by-cases-plain (list 'quote h) (list 'quote prop))))
+  "Split on `prop`, optionally naming the hypothesis `h`.
+  Forms:
+    (l/by-cases (< a b))                 ; unnamed case split (use with l/simp*)
+    (l/by-cases h (< a b))               ; named case split, two branches follow
+    (l/by-cases h (< a b) step1 step2)   ; named case split applying steps to both"
+  [a & more]
+  (if (empty? more)
+    (list 'list :by-cases-plain (list 'quote (gensym "__case_")) (list 'quote a))
+    (let [h a
+          prop (first more)
+          forms (rest more)]
+      (if (seq forms)
+        (list 'list :by-cases (list 'quote h) (list 'quote prop)
+              (cons 'list (cons :tactics (map step-code forms))))
+        (list 'list :by-cases-plain (list 'quote h) (list 'quote prop))))))
 
 (defmacro by-cases-with
   "Split on `prop`, naming the hypothesis `h`, with a separate proof form for
@@ -1365,6 +1408,23 @@
   [hyp & args]
   (cons 'list (cons :simp-at (cons (list 'quote hyp)
                                    (map (fn [a] (list 'quote a)) args)))))
+
+(defmacro simp*
+  "Simplify using ALL preconditions/hypotheses in scope (`simp [*, ...]`) plus
+  the given lemmas/definitions, eliminating manual hypothesis naming."
+  [& args]
+  (let [[pos m] (keyword-opts args #{:only :at :using})
+        only (get m :only)
+        lemmas (cond (vector? only) only
+                     (vector? (first pos)) (first pos)
+                     :else pos)]
+    (list 'list :simp2
+          (list 'hash-map
+                :lemmas (cons 'vector (map term-code lemmas))
+                :only (vector? only)
+                :star true
+                :at (list 'quote (get m :at))
+                :using (term-code (get m :using))))))
 
 (defmacro simp-only-all
   "Simplify the goal and all hypotheses using only the given lemmas or local hypotheses."
@@ -1405,6 +1465,17 @@
         (list 'quote name)
         (list 'quote type)
         (list 'quote value)))
+
+(defmacro given
+  "Lexically bind forall/implication arguments for a nested proof block
+  (replaces imperative `l/intro`):
+    (l/given [heq] [(l/rw [heq] :at hgt) ...])"
+  [binders body]
+  (let [steps (if (vector? body) body [body])]
+    (cons 'list
+          (cons :tactics
+                (cons (cons 'list (cons :intro (map (fn [n] (list 'quote n)) binders)))
+                      (map step-code steps))))))
 
 (defmacro intro
   "Introduce one or more forall/function binders. The names are syntax, not jank locals."
@@ -1623,6 +1694,23 @@
                   :at (list 'quote (get m :at))
                   :using (term-code (get m :using)))))
     (cons 'list (cons :simp (map (fn [a] (list 'quote a)) args)))))
+
+(defmacro simp*
+  "Simplify using ALL preconditions/hypotheses in scope (`simp [*, ...]`) plus
+  the given lemmas/definitions, eliminating manual hypothesis naming."
+  [& args]
+  (let [[pos m] (keyword-opts args #{:only :at :using})
+        only (get m :only)
+        lemmas (cond (vector? only) only
+                     (vector? (first pos)) (first pos)
+                     :else pos)]
+    (list 'list :simp2
+          (list 'hash-map
+                :lemmas (cons 'vector (map term-code lemmas))
+                :only (vector? only)
+                :star true
+                :at (list 'quote (get m :at))
+                :using (term-code (get m :using))))))
 
 (defmacro simp-only
   "Simplify the goal using only the given lemmas or local hypotheses."

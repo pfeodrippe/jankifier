@@ -125,6 +125,24 @@ RAFT_SHARDS = [
       "src/raft/cli.jank", "src/raft/proof/model.jank"],
      ["src/raft/proof/imperative_stack_safety.jank",
       "@run raft.proof.imperative-stack-safety"]),
+    ("raft-refinement",
+     ["src/raft/core.jank", "src/raft/cluster.jank", "src/raft/codec.jank",
+      "src/raft/wal.jank", "src/raft/wire.jank", "src/raft/protocol.jank",
+      "src/raft/ops.jank", "src/raft/sm.jank", "src/raft/bin.jank",
+      "src/raft/durable.jank", "src/raft/storage.jank", "src/raft/tcp.jank",
+      "src/raft/tls.jank", "src/raft/transport.jank", "src/raft/metrics.jank",
+      "src/raft/server.jank", "src/raft/client.jank", "src/raft/linearizable.jank",
+      "src/raft/proof/model.jank", "src/raft/proof/world.jank",
+      "src/raft/proof/crash.jank", "src/raft/proof/crash_safety.jank",
+      "src/raft/proof/servers.jank", "src/raft/proof/servers_safety.jank",
+      "src/raft/proof/entries_safety.jank", "src/raft/proof/logmatch_safety.jank",
+      "src/raft/proof/commit_safety.jank", "src/raft/proof/membership.jank",
+      "src/raft/proof/membership_safety.jank", "src/raft/proof/storage_safety.jank",
+      "src/raft/proof/transport_safety.jank", "src/raft/proof/codec_safety.jank",
+      "src/raft/proof/prod_features_safety.jank", "src/raft/proof/ops_safety.jank",
+      "src/raft/proof/system_safety.jank"],
+     ["src/raft/proof/refinement_safety.jank",
+      "@run raft.proof.refinement-safety"]),
     ("jank-lang",
      [],
      ["src/jank_lang_safety.jank", "@run jank-lang-safety"]),
@@ -194,6 +212,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--min-raft-coverage", type=float, default=85.0)
     args = ap.parse_args()
 
     manifest = parse_manifest()
@@ -268,10 +287,12 @@ def main():
 
     prod_defs = count_prod_raft_defs()
     proved_defs = proved_raft & prod_defs
+    uncovered_defs = sorted(prod_defs - proved_defs)
     cov_pct = (100.0 * len(proved_defs) / len(prod_defs)) if prod_defs else 0.0
+    cov_fail = cov_pct < args.min_raft_coverage
     print(f"ParallelJankProve exit={1 if any_fail else 0} wall_seconds={wall:.1f} shards={len(shards)} jobs={args.jobs}")
     print(f"[disk-cache-sum] hits={total_hits} misses={total_misses}")
-    print(f"[lean-coverage] raft_prod_fns={len(proved_defs)}/{len(prod_defs)} ({cov_pct:.1f}%) total_proved_raft_vars={len(proved_raft)}")
+    print(f"[lean-coverage] raft_prod_fns={len(proved_defs)}/{len(prod_defs)} ({cov_pct:.1f}%) total_proved_raft_vars={len(proved_raft)} uncovered={len(uncovered_defs)} min_gate={args.min_raft_coverage:.1f}% status={'FAIL' if cov_fail else 'PASS'}")
 
     chk = subprocess.run(
         [sys.executable, os.path.join(ROOT, "tools", "check_results.py"),
@@ -280,7 +301,7 @@ def main():
     )
     # Clean ephemeral Raft test directories under /tmp so repeated runs never leak disk.
     subprocess.run(["bash", "-c", "rm -rf /tmp/raft-smoke-* /tmp/raft-durable-* /tmp/raft-tls-* /tmp/raft-tcp-* /tmp/raft-soak-* /tmp/raft-prod-soak-* /tmp/raft-chaos-* /tmp/raft-auth-* /tmp/raft-client-* /tmp/raft-lin-* /tmp/raft-runtime-* /tmp/raft-bench-* /tmp/raft-server-*.edn /tmp/raft-wal-fault-*"], check=False)
-    sys.exit(1 if (any_fail or chk.returncode != 0) else 0)
+    sys.exit(1 if (any_fail or cov_fail or chk.returncode != 0) else 0)
 
 
 if __name__ == "__main__":

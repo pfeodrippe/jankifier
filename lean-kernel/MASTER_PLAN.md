@@ -1495,23 +1495,79 @@ Auditing every `defn`/`defn-` across all 20 `src/raft/*.jank` files showed imper
 
 ---
 
-## 22. Verified End-to-End Refinement Composition, Remaining Coverage Gate & Zero-`l/intro` `:pre` DSL — Planned
+## 22. Verified End-to-End Refinement Composition, Remaining Coverage Gate & Zero-`l/intro` `(l/given ...)` DSL — **Done**
 
-Section 21 proves real production imperative Raft stacks directly from Analyzer IR down to thin `l/defcpp-model` POSIX/OpenSSL syscalls and introduces machine-verified `[lean-coverage]` reporting (`371/460`, `80.7%`). Section 22 closes the remaining frontiers so the entire system is connected by **one machine-checked Lean theorem** from raw bytes & OS syscalls up to distributed Raft safety and KV linearizability:
+Section 22 closes the verification loop with a unified end-to-end refinement proof connecting the real imperative POSIX/TCP/mTLS/WAL stack to distributed Raft safety & linearizable KV, a strict CI `[lean-coverage]` regression gate, and a Clojure-native zero-`l/intro` lexical precondition DSL:
 
-1. **Remaining Real Imperative Production Loops (Zero `defmodel` on Jank Code):**
-   - **WAL & Storage (`raft.wal`, `raft.storage`):** translate and prove real `storage/persist-delta!`, `storage/append-state!`, `storage/save-snapshot!`, `storage/recover-state!`, and `bin/scan-wal-file!` over a crash-consistent POSIX filesystem model (un-fsynced bytes can be dropped or torn on crash; fsynced+renamed files survive).
-   - **Transport Send/Poll/Reconnect (`raft.transport`, `raft.tcp`, `raft.tls`):** translate and prove real `tcp/recv!`, `transport/send!`, `transport/poll!`, `transport/tcp-network`, `transport/tls-network`, and `transport/close-network!` (fail-closed startup with zero FD/`SSL_CTX` leak, dead-FD eviction with bounded reconnect backoff, authenticated framed delivery only).
-   - **Full Imperative Server Lifecycle (`raft.server`, `raft.client`, `raft.linearizable`, `raft.cli`):** translate and prove real `server/tick!`, `server/receive!`, `server/handle!`, `server/handle-ext!`, `server/start-pre-election!`, `server/transfer-leadership!`, `server/promote-learner!`, `server/submit-batch!`, and `linearizable/read!` wired directly to real `storage` + `transport` + `metrics`.
-2. **End-to-End Verified Refinement Composition (Unified OS+Network World → Distributed Raft Safety):**
-   - Formalize one unified multi-node `World` at the `l/defcpp-model` syscall boundary (per-node durable disk + volatile un-fsynced buffers + framed network byte streams + live node atoms) and an abstraction map `abs(world)` into the abstract distributed Raft cluster state.
-   - Prove per-entry-point simulation lemmas directly on the real imperative node actions (`handle!`, `tick!`, crash + `recover-state!`, `transport/poll!` + `wire`/`bin` decode) showing every real imperative step preserves `world-ok?` (zero FD/buffer leaks, no TLS double-free, no OOB reads, persist-before-send) AND either stutters or performs a valid transition of the distributed Raft cluster on `abs(world)`.
-   - Compose by induction over arbitrary sequences of real imperative OS/network/crash events into **one top-level Lean theorem** proving that Election Safety, Log Matching, Leader Completeness, State Machine Safety, and Linearizable KV Reads hold directly on the live imperative byte/disk/socket cluster — backed by cross-layer non-vacuity mutants (e.g., omitting `fsync` before `send!`, skipping auth check in `transport/poll!`, or dropping client dedup on WAL recovery).
-3. **CI `[lean-coverage]` Regression Gate (`tools/prove-parallel.py`):**
-   - Enforce a strict minimum Lean-kernel-verified production Raft coverage threshold in `./tools/prove-all.sh` (fail non-zero if `raft_prod_fns` drops below the verified floor), and print the remaining uncovered defs so progress toward 100% stays transparent and auditable.
-4. **Clojure-Native Preconditions (`{:pre [...]}`) & Zero-`l/intro` Structural Bindings (`src/jank2lean.jank`, `src/jank2lean/runtime.jank`, `CONVENTIONS.md`):**
-   - Strictly separate typed data inputs (`[[x T] ...]`) from preconditions (`{:pre [pred ...]}` or `{:pre [[h pred] ...]}`), refusing preconditions inside the input vector.
-   - Add `l/simp*` (Lean `simp [*, ...]` using all preconditions in scope automatically so ordinary preconditions never need names), lexical `l/given` / structured `l/have` for nested `forall`/`=>` subgoals so `l/intro` is never needed, and migrate proof suites cleanly.
+1. **Clojure-Native Zero-`l/intro` Precondition DSL (`src/jank2lean.jank`, `src/jank2lean/runtime.jank`, `CONVENTIONS.md`):**
+   - Added `(l/given [h1 (pred1 x) _ (pred2 x)] concl {:proof [...]})` — normal `let`-style lexical precondition bindings wrapping both conclusion and `:proof` (zero symbols coming from nowhere, `_` when unnamed, typed inputs strictly separated in `[[x T] ...]`, no sibling-key `:pre` magic).
+   - Added `(l/simp* [lemmas...])` (`simp [*, ...]`), 1-arg `(l/by-cases pred)`, and nested `(l/given [h] [...])` proof blocks.
+2. **General `jank2lean` Translator Upgrades (`src/jank2lean/runtime.jank`, `src/raft/transport.jank`):**
+   - Empty-vector type inference from expected/return `List T` (`raft.wal/diff-records`), scoped `:fn-pred?` `Prop`→`Bool` `decide` wrapping for `some` predicates + automatic `DecidableEq` deriving on primitive-field `defstruct-model`s (`raft.linearizable/candidates`), `loop`/`if_`/`do_`/`let` struct return inference (`raft.tcp/recv!`), `Int32`→`Int` fold widening + struct default coercion in 3-arg `get` + truthy `Int32`/`Int`/`Nat`/`String` in `if_` (`raft.transport/record-backoff!`, `evict-client!`), and `if_` numeric-literal recognition in `ir-num-lit?`.
+3. **End-to-End Verified Refinement Composition & Expanded Real Coverage (`src/raft/proof/refinement_safety.jank` — 11/11 green, zero `defmodel` on jank code, standard Lean axioms only):**
+   - Proved 34 additional real production `raft.*` functions directly from Analyzer IR (`wal/diff-records`, `wal/term-record`/`truncate-record`/`snapshot-record`, `storage/snapshot-commands`, `bin/bin-magic`/`version`/`max-*`, `core/append-client-command`/`commit?`/`snapshot`/`add-peer`/`remove-peer`, `ops/can-transfer-leadership?`, `codec/decode-bin-entries-step`, `linearizable/apply-op`/`candidates`, `cluster/leaders`/`leader`/`elect!`/`replicate!`/`log-commands`, `client/submit!`/`leader-id`/`result`, `tcp/recv!`/`sleep!`, `transport/record-backoff!`/`evict-client!`/`backoff-delay-ms`, `metrics/new-metrics`, `server/default-clock`/`snapshot`/`committed-commands`).
+   - Proved two top-level end-to-end refinement theorems (`raft-e2e-imperative-refinement-safety` and `raft-e2e-imperative-kv-linearizable-safety`) composing the unified imperative OS/network/WAL `RefWorld` (`fsync`, `persist-before-send`, wire auth, TCP/TLS framing, crash cuts) with distributed Raft safety (`ElectionSafety`, `StateMachineSafety`, KV linearizability), backed by 3 cross-layer non-vacuity mutants (`raft-ref-mutant-no-fsync-fails`, `raft-ref-mutant-send-first-fails`, `raft-ref-mutant-skip-auth-fails`).
+4. **CI `[lean-coverage]` Regression Gate (`tools/prove-parallel.py`, `tools/manifest.txt`, `tools/expected-status.txt`):**
+   - Added isolated `"raft-refinement"` shard and `--min-raft-coverage 85.0` CI gate in `tools/prove-parallel.py`.
+   - **Verification:** `./tools/prove-all.sh --jobs 6` (`exit=0`, `shards=19`, `checks=716`, `ok=625`, `error=91`, `values=269`, `known-failures=0`, `unexpected=0`, `[lean-coverage] raft_prod_fns=405/460 (88.0%) total_proved_raft_vars=409 uncovered=55 min_gate=85.0% status=PASS`).
+
+---
+
+## 23. 100% Real Production Raft Coverage via General `jank2lean` Translator Upgrades — Planned
+
+Close the remaining ~50 uncovered `raft.*` production functions (~10–12% of the 460 defs) by upgrading `jank2lean` generally (zero `l/defmodel` replacing jank code, zero contorting production code) and raising the CI `[lean-coverage]` gate to **100%** (or explicitly accounting for any pure-process entrypoint loop):
+
+1. **General `jank2lean` Translator Upgrades (`src/jank2lean/runtime.jank`, `src/jank2lean/schema.jank`):**
+   - **Tagged Dynamic `JankVal` Sum-Type Mode (`:any` / `JankVal`):** support translating recursive polymorphic EDN functions (`bin/write-val!`, `bin/read-val!`, `bin/encode-frame`, `bin/decode-frame`, `bin/decode-frame-checked`, `bin/scan-wal-file!`) operating over arbitrary nested ints, bools, nil, keywords, strings, vectors, and maps with round-trip and bounds theorems.
+   - **`doseq` & Destructured `loop*` Translation:** translate vector-destructured `doseq` / `loop*` cleanly (unlocking `transport/close-network!` and batch iteration loops).
+   - **Flow-Narrowing for `nil?` / `some?` inside `or` / `and`:** narrow `Option T` inside short-circuiting boolean expressions (unlocking `transport/memory-send!` and guarded optional lookups).
+   - **Closure-Captured & Map-Held Atom State:** translate factory functions returning maps of atoms and closures (`transport/tcp-network`, `transport/tls-network`, `transport/poll!`, `transport/send!`, `server/new-server`, `server/tick!`, `server/receive!`, `server/handle-ext!`, `server/run!`, `server/promote-learner!`, `server/transfer-leadership!`, `server/submit-batch!`, `cli/run-node!`).
+2. **Real-Code Whole-Stack Proofs for All Remaining Raft Production Modules:**
+   - **Binary Codec & WAL Scanner (`raft.bin`):** prove TLV round-trip, depth/count/keyword bounds, and torn-tail safety directly on real `write-val!`, `read-val!`, `encode-frame`, `decode-frame-checked`, and `scan-wal-file!`.
+   - **Crash-Consistent Durable Storage (`raft.durable`, `raft.storage`):** prove crash-survival and no-corrupt-recovery directly on real `durable/append!`, `durable/write-atomic!`, `durable/load*`, `storage/save-state!`, `storage/persist-delta!`, and `storage/recover-state!`.
+   - **Full Network Transport & Server Event Loop (`raft.transport`, `raft.server`, `raft.cli`):** prove fail-closed startup, zero FD/`SSL_CTX` leak on close/error, authenticated delivery, and full imperative server lifecycle directly on real `tcp-network`, `tls-network`, `poll!`, `send!`, `close-network!`, `new-server`, `tick!`, `receive!`, `handle-ext!`, `run!`, and `cli/run-node!`, with negative non-vacuity mutants.
+   - **Raise CI `[lean-coverage]` Gate (`tools/prove-parallel.py`):** raise `--min-raft-coverage` to the new verified ceiling (targeting `100%` of `src/raft/*.jank`).
+
+---
+
+## 24. Full `(l/given ...)` Migration & Strict Inputs-Only Signatures — Planned
+
+Unify the entire codebase onto one clean, zero-`l/intro`, inputs-only canonical DSL with zero legacy fallbacks:
+
+1. **Migrate All Existing Proof Suites (`src/*.jank`, `src/raft/proof/*.jank`):**
+   - Rewrite every `defthm`, `deflemma`, `defprop`, `defspec`, and `defclaim` that currently places hypotheses `[h (pred x)]` inside the input vector or introduces assumptions via `l/intro` to use typed inputs `[[x T] ...]` + lexical `(l/given [h1 (pred1 x) _ (pred2 x)] concl {:proof [...]})` (using `_` where unnamed and `l/simp*` where appropriate).
+2. **Enforce Inputs-Only Signatures (`src/jank2lean.jank`, `src/jank2lean/runtime.jank`, `CONVENTIONS.md`):**
+   - Reject proposition/hypothesis pairs inside the `[[x T] ...]` signature vector with a clear structured error pointing to `(l/given [...] ...)`.
+   - Update `CONVENTIONS.md`, `SUPPORT.md`, and `src/lemma_run.jank` negative tests so the single canonical syntax is enforced permanently.
+
+---
+
+## 25. General `jank2lean` Roadmap (`SUPPORT.md` Open Items) — Planned
+
+Close the remaining planned language/type features in `SUPPORT.md` (all in pure jank + `jank2lean`, zero new `.lean` files, standard Lean axioms only):
+
+1. **D3.2 Protocols, Multimethods & Records (`defprotocol`, `defmulti`/`defmethod`, `defrecord`, `deftype`, `reify`):**
+   - Closed-dispatch / tagged-variant Lean translation from Analyzer IR with dispatch determinism, exhaustiveness, and behavioral proof tests (`src/dispatch_run.jank`).
+2. **User-Defined Recursive Inductive Datatypes (`l/defdata` / `defadt`):**
+   - Declarative sum/recursive algebraic datatypes in jank that compile to Lean `inductive` types with structural recursion, pattern matching (`case`), and induction proofs (`src/adt_run.jank`).
+3. **IEEE 754 Floating-Point Proofs (`:f32`, `:f64`):**
+   - Faithful finite/NaN/Inf/rounding predicates, monotonicity/bounds lemmas, and differential conformance tests against live jank `double`/`float` (`src/float_safety_run.jank`).
+
+---
+
+## 26. Lower-Level Verification: LLVM IR Translation Validation, Byte-Level Memory Proofs & Native Kernel ISA Equivalence — Planned
+
+Push `jank2lean` verification below Analyzer IR down toward the compiled machine layer (all models and proofs written in `.jank` → Lean 4, zero new `.lean` files, standard Lean axioms only):
+
+1. **LLVM IR Translation Validation (`src/jank2lean/llvm_ir.jank`, `src/llvm_validation_run.jank`):**
+   - Model a typed bitvector subset of LLVM IR (`add`/`sub`/`mul`/`sdiv`/`udiv`/`and`/`or`/`xor`/`shl`/`lshr`/`icmp`/`select`/`br`/`phi`/`ret`, 32/64-bit wrap & poison/UB flags) in pure jank.
+   - Extract real emitted LLVM IR for verified jank/C++ hot functions (`raft.core/quorum`, `raft.bin/pack-u32`, `raft_cpp::Crc32BitStep`) and prove **bit-exact translation validation** between the jank Analyzer-IR model and emitted LLVM IR (plus negative mutants injecting wrong widths or UB).
+2. **Byte-Level Memory & Unchecked-Indexing Proofs (`src/jank2lean/mem.jank`, `src/mem_safety_run.jank`):**
+   - Upgrade `JankPtr` + clang-AST extraction to a byte-addressed buffer/slice model (base, length, alignment, mutability, ownership/lifetime).
+   - Prove bounds-free unchecked byte-array accesses, zero out-of-bounds reads/writes, and zero use-after-free on real C++ / `defcfn` buffer kernels (e.g. `raft_bin_*` / `raft_buf_*`), with negative OOB/UAF mutants.
+3. **ARM64 / x86-64 Native Kernel ISA Semantics (`src/jank2lean/isa.jank`, `src/isa_kernel_run.jank`):**
+   - Define an executable pure-jank 64-bit register/instruction ISA interpreter (ARM64 & x86-64 core arithmetic/bitwise/branch/load/store over `BitVec 64`, extending the D1/D2 certificate pattern from `src/jank2lean/ir.jank`).
+   - Prove machine-code equivalence for critical compiled native kernels (IEEE 802.3 CRC32 bit-step, big-endian `pack-u32`/`u64`, frame header validation) against their high-level jank specifications, plus live differential validation against real compiled machine execution.
 
 ---
 

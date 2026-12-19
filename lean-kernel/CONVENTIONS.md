@@ -25,12 +25,12 @@ Follow these strictly on every change.
 
 ## 3. One canonical DSL syntax — zero fallbacks
 
-- **Signatures are ALWAYS vector pairs:** `[[x :nat] [xs [:vec :i32]] [h (pred x)]]` in `defschema`, `defthm`, `deflemma`, `defprop`, `defspec`, `defclaim`, and `try-prove`.
-  - Pairs whose second element is a type form bind variables; pairs whose second element is a proposition form bind named hypotheses.
+- **Signatures are ALWAYS vector pairs:** `[[x :nat] [xs [:vec :i32]]]` in `defschema`, `defthm`, `deflemma`, `defprop`, `defspec`, `defclaim`, and `try-prove`.
+  - Keep the input vector for typed inputs `[[x T] ...]`. Put preconditions in a lexical `(l/given [h1 (pred1 x) _ (pred2 x)] concl {:proof [...]})` block wrapping both conclusion and `:proof` (normal `let`-style bindings, `_` when unnamed, zero symbols coming from nowhere, zero `l/intro`; use `l/simp*` and 1-arg `(l/by-cases pred)` to avoid manual hypothesis boilerplate).
   - Flat signatures (`[x :nat]`) are **refused**.
-  - Inner expression binders (`l/forall`, `l/exists`, `l/obtain`, `let`, `loop`) stay flat like Clojure's `let`.
+  - Inner expression binders (`l/forall`, `l/exists`, `l/obtain`, `l/given`, `let`, `loop`) stay flat like Clojure's `let`.
 - **Options are ALWAYS one optional trailing map:** `{:proof [...] :by ... :uses [...] :trust ...}` (omitted when `l/auto` closes the goal).
-  - Flattened keyword options (`:proof [...]` outside a map) and `:given`/`:when` syntax are **refused**.
+  - Flattened keyword options (`:proof [...]` outside a map) and `:given`/`:when`/`:pre` keyword syntax are **refused**.
 - **No duplicate aliases or silent fallbacks.** Do not add compatibility fallbacks that accept rejected syntax.
 - **Proof namespaces must be REPL-friendly and side-effect free on load:** `defthm` / `deflemma` define inspectable values without executing Lean on load; expose a `(defn run-checks! [] ...)` function and invoke it via `@run <ns>` in `tools/manifest.txt` and `./tools/prove.sh` — **never** create 4-line boilerplate `*_run.jank` shim files just to call `(run-checks!)`.
 - **Follow a REPL-driven development workflow (`./nrepl.sh`):** when iterating on jank code, schemas, specs, or proofs, start and stay inside a running nREPL session (`./nrepl.sh`, port `7888`) and hot-reload/re-evaluate individual forms and `(l/check! ...)` calls in-process instead of restarting a cold process on every edit. Only restart the process when changing non-hot-reloadable layers (e.g. C++ `cpp/raw` structs/functions, `JankHost.lean`, or `libjank_embed.dylib`) that cannot be hot-reloaded — and prefer making layers hot-reloadable whenever feasible. Use `./tools/prove-all.sh --jobs 6` for final full-suite verification.
