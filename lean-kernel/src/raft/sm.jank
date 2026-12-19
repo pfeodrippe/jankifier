@@ -1,0 +1,51 @@
+(ns raft.sm
+  "Pluggable deterministic KV / register state machine over Raft committed
+  command logs. Pure and translatable to Lean 4 via jank2lean.
+
+  Natural-number command encoding (for Lean-verified KV & Elle histories):
+    cmd = 0                      -> noop
+    cmd = (k + 1) * 1000 + v     -> put(k, v)  for key k :nat, value v < 1000.
+
+  At runtime, arbitrary EDN payloads (maps, keywords, byte vectors) are also
+  supported via `apply-edn-sm`."
+  (:require [raft.core :as core]))
+
+(defn kv-radix []
+  1000)
+
+(defn empty-kv []
+  {})
+
+(defn encode-put [k v]
+  (+ (* (+ k 1) (kv-radix)) v))
+
+(defn kv-put? [cmd]
+  (>= cmd (kv-radix)))
+
+(defn decode-key [cmd]
+  (- (quot cmd (kv-radix)) 1))
+
+(defn decode-val [cmd]
+  (mod cmd (kv-radix)))
+
+(defn apply-kv-cmd [kv cmd]
+  (if (kv-put? cmd)
+    (assoc kv (decode-key cmd) (decode-val cmd))
+    kv))
+
+(defn replay-kv [cmds]
+  (reduce (fn [kv cmd] (apply-kv-cmd kv cmd)) (empty-kv) cmds))
+
+(defn kv-get [kv k]
+  (get kv k 0))
+
+(defn state-kv [raft-state]
+  (replay-kv (core/committed-commands-vec raft-state)))
+
+;; Runtime pluggable state machine for arbitrary EDN commands.
+(defn apply-edn-sm [init-sm apply-fn raft-state]
+  (let [cmds (concat (:snapshot-commands raft-state)
+                     (map :command
+                          (filter (fn [e] (not (core/config-entry? e)))
+                                  (rest (core/committed-entries raft-state)))))]
+    (reduce apply-fn init-sm cmds)))

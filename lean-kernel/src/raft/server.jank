@@ -2,6 +2,8 @@
   (:refer-clojure :exclude [run!])
   (:require [raft.core :as core]
             [raft.cluster :as cluster]
+            [raft.protocol :as protocol]
+            [raft.sm :as sm]
             [raft.transport :as transport]
             [raft.storage :as storage]))
 
@@ -18,6 +20,8 @@
      :persist-path (:persist-path opts)
      :alive (atom true)
      :state (atom (or (:state opts) (core/new-state id peers)))
+     :pre-vote (atom (protocol/empty-pre-vote))
+     :snap-stream (atom (protocol/empty-snapshot-stream))
      :election-deadline (atom (+ (clock) timeout))
      :election-timeout timeout
      :next-heartbeat (atom (clock))}))
@@ -140,10 +144,50 @@
 (defn tick! [server]
   (tick-at! server ((:clock server))))
 
+(defn start-pre-election! [server]
+  (let [s (deref (:state server))
+        pv (protocol/start-pre-vote s)]
+    (reset! (:pre-vote server) pv)
+    (when (:active pv)
+      (if (protocol/pre-vote-won? s pv)
+        (start-election! server ((:clock server)))
+        (doseq [p (:peers s)]
+          (when (not= p (:id server))
+            (send! server p (protocol/pre-vote-request s p)))))))
+  nil)
+
+(defn handle-ext! [server msg]
+  (case (:type msg)
+    :pre-vote
+    (let [r (protocol/handle-pre-vote (deref (:state server)) msg)]
+      (send! server (:from msg) (:reply r)))
+
+    :pre-vote-response
+    (let [s (deref (:state server))
+          pv (protocol/record-pre-vote s (deref (:pre-vote server)) msg)]
+      (reset! (:pre-vote server) pv)
+      (when (protocol/pre-vote-won? s pv)
+        (reset! (:pre-vote server) (protocol/empty-pre-vote))
+        (start-election! server ((:clock server)))))
+
+    :install-snapshot-chunk
+    (let [r (protocol/apply-snapshot-chunk
+              (deref (:state server))
+              (deref (:snap-stream server))
+              msg)]
+      (reset! (:snap-stream server) (:stream r))
+      (when (:installed r)
+        (reset! (:state server) (:state r))
+        (reset-deadline! server)
+        (persist! server)))
+
+    (handle! server msg))
+  nil)
+
 (defn receive! [server]
   (let [msgs (transport/take! (:net server) (:id server))]
     (when (alive? server)
-      (doseq [msg msgs] (handle! server msg)))
+      (doseq [msg msgs] (handle-ext! server msg)))
     (count msgs)))
 
 (defn run! [server steps]
@@ -210,6 +254,12 @@
 
 (defn leader? [server]
   (= (:role (deref (:state server))) :leader))
+
+(defn read-index [server acks]
+  (protocol/confirm-read-index (deref (:state server)) acks))
+
+(defn kv-state [server]
+  (sm/state-kv (deref (:state server))))
 
 (defn committed-commands [server]
   (let [s (deref (:state server))]
