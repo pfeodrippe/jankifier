@@ -116,6 +116,15 @@ RAFT_SHARDS = [
       "src/raft/proof/storage_safety.jank", "src/raft/proof/transport_safety.jank",
       "src/raft/proof/prod_features_safety.jank", "src/raft/proof/ops_safety.jank"],
      ["src/raft/proof/system_safety.jank", "@run raft.proof.system-safety"]),
+    ("raft-imperative-stack",
+     ["src/raft/core.jank", "src/raft/wal.jank", "src/raft/wire.jank",
+      "src/raft/protocol.jank", "src/raft/ops.jank", "src/raft/sm.jank",
+      "src/raft/cluster.jank", "src/raft/metrics.jank", "src/raft/bin.jank",
+      "src/raft/durable.jank", "src/raft/storage.jank", "src/raft/tcp.jank",
+      "src/raft/tls.jank", "src/raft/transport.jank", "src/raft/server.jank",
+      "src/raft/cli.jank", "src/raft/proof/model.jank"],
+     ["src/raft/proof/imperative_stack_safety.jank",
+      "@run raft.proof.imperative-stack-safety"]),
     ("jank-lang",
      [],
      ["src/jank_lang_safety.jank", "@run jank-lang-safety"]),
@@ -153,12 +162,32 @@ def extract_owned_output(raw, first_owned):
 
 def run_shard(name, prefix, owned, env):
     t0 = time.time()
-    files = list(prefix) + list(owned)
+    files = list(prefix) + list(owned) + [
+        '@eval (println "[proved-vars]" (pr-str (jank2lean/proved-vars "raft.")))'
+    ]
     cmd = [LEAN, f"--load-dynlib={ROOT}/libjank_embed.dylib", "--run", "tools/JankTry.lean"] + files
     proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     dt = time.time() - t0
     owned_out = extract_owned_output(proc.stdout, owned[0]) if owned else proc.stdout
     return name, proc.returncode, dt, proc.stdout, owned_out
+
+
+def count_prod_raft_defs():
+    """Count all top-level defn/defn- definitions across src/raft/*.jank."""
+    raft_dir = os.path.join(ROOT, "src", "raft")
+    defs = set()
+    for fname in sorted(os.listdir(raft_dir)):
+        if not fname.endswith(".jank"):
+            continue
+        with open(os.path.join(raft_dir, fname)) as f:
+            src = f.read()
+        ns_m = re.search(r"\(ns\s+([^\s\)]+)", src)
+        if not ns_m:
+            continue
+        ns = ns_m.group(1)
+        for m in re.finditer(r"^\(defn-?\s+([^\s\[\(]+)", src, re.M):
+            defs.add(f"{ns}/{m.group(1)}")
+    return defs
 
 
 def main():
@@ -219,6 +248,7 @@ def main():
     log_path = os.path.join(ROOT, "target", "jankprove-parallel.log")
     total_hits = 0
     total_misses = 0
+    proved_raft = set()
     any_fail = False
     with open(log_path, "w") as out_f:
         for name, _, _ in shards:
@@ -228,12 +258,20 @@ def main():
             for m in re.finditer(r"\[disk-cache\] hits=(\d+) misses=(\d+)", full_out):
                 total_hits += int(m.group(1))
                 total_misses += int(m.group(2))
+            for m in re.finditer(r"\[proved-vars\]\s+\[(.*?)\]", full_out):
+                for tok in re.findall(r'"([^"]+)"', m.group(1)):
+                    if not tok.startswith("raft.proof."):
+                        proved_raft.add(tok)
             out_f.write(f"=== shard {name} (exit={rc}, {dt:.1f}s) ===\n")
             out_f.write(owned_out)
             out_f.write("\n")
 
+    prod_defs = count_prod_raft_defs()
+    proved_defs = proved_raft & prod_defs
+    cov_pct = (100.0 * len(proved_defs) / len(prod_defs)) if prod_defs else 0.0
     print(f"ParallelJankProve exit={1 if any_fail else 0} wall_seconds={wall:.1f} shards={len(shards)} jobs={args.jobs}")
     print(f"[disk-cache-sum] hits={total_hits} misses={total_misses}")
+    print(f"[lean-coverage] raft_prod_fns={len(proved_defs)}/{len(prod_defs)} ({cov_pct:.1f}%) total_proved_raft_vars={len(proved_raft)}")
 
     chk = subprocess.run(
         [sys.executable, os.path.join(ROOT, "tools", "check_results.py"),

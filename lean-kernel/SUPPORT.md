@@ -63,7 +63,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Simple `fn` lambdas, `letfn`, capturing closures | Supported | `src/collection_run.jank`, `src/lang_coverage_run.jank` |
 | Recursive `letfn` over `Nat` parameters | Supported | structural recursion with `termination_by`/`decreasing_by`; `src/collection_run.jank` |
 | Function-typed parameters (`[:fn A B]`) | Supported | `src/collection_run.jank`, `src/d3_models_run.jank` |
-| Nilable / optional values (`[:maybe T]` → `Option T`) | Supported | exact `nil`/`some`/`nil?`/`some?`/`(or opt default)` with zero nil-default assumptions; non-Option `nil?` still rejected; `src/maybe_option_run.jank` |
+| Nilable / optional values (`[:maybe T]` → `Option T`) | Supported | exact `nil`/`some`/`nil?`/`some?`/`(or opt default)` + `Option Struct` `get`/`assoc`/flow-narrowing with zero nil-default assumptions; non-Option `nil?` still rejected; `src/maybe_option_run.jank`, `src/raft/proof/imperative_stack_safety.jank` |
 | Vector & map destructuring (`& rest`, `{:keys ...}`) | Supported | `src/collection_run.jank` |
 | Lazy sequence finite-prefix semantics (`take`/`drop`) | Supported | `src/d3_models_run.jank`, `src/lang_coverage_run.jank` |
 | Protocols / multimethods / `defrecord` / `deftype` / `reify` | Roadmap | closed-dispatch / tagged-map modeling planned under D3.2; model records/aggregates via `defstruct-model` today |
@@ -84,7 +84,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Canonical ascending/descending counter loops | Supported | `src/try_control_run.jank`, `src/diff_corpus_run.jank` |
 | Loop translation from analyzer IR (`if`/`do`/`let`/`case` recur paths, nested loops) | Supported | `src/ir_control_run.jank`, `src/loop_measure_run.jank` |
 | Explicit affine `with-measure` & proof-carrying `with-measure-proof` | Supported | per-path Lean decrease obligations; `src/loop_measure_run.jank` |
-| Explicit `with-fuel` | Supported | exhaustion takes the exit branch |
+| Explicit `with-fuel` & stateful fueled loops (`jank_fuel_loop` / `l/state-loop-succ`) | Supported | linear-time tail-recursive `Sum α β` encoding (`jank_state_loop` reducible for `decide`, `jank_fuel_loop` irreducible with explicit 1-step `l/state-loop-succ` unfolding); `src/raft/proof/imperative_stack_safety.jank` |
 | Unannotated loops in normal proving | Partial / assumption | partial `Except`; default fuel 64; exhaustion returns `"jank2lean nontermination"` |
 | `prove-partial!` whole-slice partial mode | Supported | all functions `Except`-valued; `src/partial_loop_run.jank` |
 | General recursion termination | Partial / assumption | structural/measure heuristics plus explicit fuel |
@@ -122,7 +122,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 |---|---|---|
 | Arithmetic, bitwise, shift, conversions, compound assignment | Supported | `src/bit_run.jank`, `src/cpp_builtin_run.jank`, `src/cpp_compound_run.jank` |
 | Member access/calls & `defstruct-model` / `defcstruct` | Supported | `src/cpp_member_ir_run.jank`, `src/cpp_struct_run.jank` |
-| `cpp/raw` + libclang AST extraction & `defcpp-raw` | Supported (boundary assumption) | unmodeled `cpp/raw` is rejected; pure-jank production codecs/framers/WAL/TCP/TLS guards + C++ IEEE CRC32 inner loop verified with 11 bug mutants in `src/raft/proof/cpp_safety.jank` |
+| `cpp/raw` + libclang AST extraction, `defcpp-raw` & `l/defcpp-model` | Supported (boundary assumption) | unmodeled `cpp/raw` is rejected; `l/defcpp-model` models thin `cpp/*` syscall boundaries (recorded in `:assumptions`) so real imperative jank functions translate directly from Analyzer IR (`src/raft/proof/imperative_stack_safety.jank`, `src/raft/proof/cpp_safety.jank`) |
 | Templates & inheritance / virtual dispatch | Supported | concrete type-parameter instantiations and closed variant dispatch; `src/raw_template_run.jank`, `src/raw_virtual_run.jank` |
 | `cpp_new`/`cpp_delete`, pointer ownership, C++ RAII/exceptions | Partial / assumption | `JankPtr` ownership flags + destructor/throw metadata (`src/raw_pointer_run.jank`, `src/raw_raii_run.jank`); automatic RAII unwind not modeled |
 
@@ -133,7 +133,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Canonical DSL (`defthm`, `deflemma`, `defprop`, `defspec`, `defclaim`) | Supported | single canonical syntax: vector-pair signatures `[[x T] [h (pred x)]]` + optional `{:proof [...] :by ... :uses [...] :trust ...}` map; flat sigs and keyword options rejected; `src/lemma_run.jank`, `src/api_run.jank` |
 | Statement helpers (`l/prefix?`, `l/subset?`, `l/unique?`, `l/sorted?`) | Supported | with `@[simp]` lemmas; `src/track_f_run.jank` |
 | Proof tactics (`l/auto`, `l/grind`, `l/omega`, `l/simp`, `l/rw`, `l/induction`, `l/cases`, `l/cases-on`, `l/obtain`, `l/have`, `l/raw-tactic`) | Supported | audited by `JankHost.lean`; `src/track_f_run.jank`, `src/jank2lean/stdlib.jank` |
-| REPL/agent inspection (`l/goals`, `l/explain`, `l/model`, `l/lean`, `l/deps`, `l/users`, `l/stale`, `l/status`) | Supported | structured `:reason`/`:hint` failure taxonomy (`:ok`, `:axiom-violation`, `:soundness`, `:unsupported`, `:timeout`, `:type-error`, `:unsolved-goals`, `:bad-statement`); `src/inspect_run.jank`, `src/track_f_run.jank` |
+| REPL/agent inspection (`l/goals`, `l/explain`, `l/model`, `l/lean`, `l/deps`, `l/users`, `l/stale`, `l/status`, `l/proved-vars`) | Supported | structured `:reason`/`:hint` failure taxonomy + machine-verified Lean-kernel proof coverage tracking (`[lean-coverage]`); `src/inspect_run.jank`, `src/track_f_run.jank` |
 | Lean-side counterexample search (`l/search!`) | Supported | evaluates translated model in Lean before proving; `src/raft/proof/servers_safety.jank` |
 | Content-addressed on-disk + in-memory check cache | Supported | exact-key `.key`/`.edn` cache in `target/lean-cache` + parallel shard runner (`./tools/prove-all.sh --jobs 6`) |
 | Opt-in native computation (`{:trust #{:native}}`) | Supported | `native_decide` rejected by default (`:axiom-violation`), allowed only with explicit opt-in recorded in `:assumptions`; `src/track_f_run.jank` |
@@ -151,7 +151,8 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Raft dynamic membership (§4.1 single-server) | Supported | 6 dynamic safety theorems (`membership_safety.jank`) + 2 bounded liveness theorems (`membership_liveness.jank`) |
 | Raft production features (PreVote, ReadIndex, LeaderTransfer, Learners, pipelining, batching, WAL rotation, O(log N) lookup) | Supported | proved in `prod_features_safety.jank`, `ops_safety.jank`, `perf_bounds.jank`, `codec_safety.jank`, `storage_safety.jank`, `transport_safety.jank`, `fairness_liveness.jank` |
 | Raft vote-counting, quorum intersection & ghost vote log | Supported | duplicate-free quorum intersection (`quorum.jank`), vote dedup bridge (`votes.jank`), and ghost vote-log faithfulness/unicity across all cluster handlers (`election.jank`) |
-| Raft I/O/codec/TLS/TCP, cross-module seams, whole-system & differential conformance | Supported | 26 pure-jank + C++ CRC32 checks (15 proofs + 11 bug mutants in `cpp_safety.jank`), 11 server-extension/seam checks (`server_ext_safety.jank`), 7 whole-system end-to-end checks (`system_safety.jank`), 8 aux checks (`aux_safety.jank`), 44+15 runtime-vs-Lean differential checks (`diff_conformance_run.jank`, `diff_corpus_run.jank`) |
+| Raft real imperative stack proofs (`durable`, `bin`, `tcp`, `tls`, `transport`, `server`, `metrics`, `cli`) | Supported | 16 whole-stack checks (14 real-code proofs + 2 non-vacuity mutants, zero `defmodel` on jank code, `l/defcpp-model` only at POSIX/OpenSSL syscalls) in `src/raft/proof/imperative_stack_safety.jank` |
+| Raft I/O/codec/TLS/TCP, cross-module seams, whole-system & differential conformance | Supported | 30 pure-jank + C++ CRC32 checks (`cpp_safety.jank`), 11 server-extension/seam checks (`server_ext_safety.jank`), 7 whole-system end-to-end checks (`system_safety.jank`), 12 aux checks (`aux_safety.jank`), 51+15 runtime-vs-Lean differential checks (`diff_conformance_run.jank`, `diff_corpus_run.jank`) |
 | Raft chaos, linearizability, soak, benchmark & multi-process crash tests | Supported | `raft_chaos_run.jank`, `raft_linearizable_run.jank`, `raft_soak_run.jank`, `raft_prod_soak.jank`, `raft_bench.jank`, `tools/raft-multiprocess-chaos.sh` |
 | Clojars packaging (`jank2lean` + standalone `raft` + `raft-proofs`) | Supported | `packages/jank2lean/build-package.sh`, `packages/raft/build-package.sh` |
 
@@ -182,8 +183,9 @@ theorems use only Lean's standard three axioms (`propext`, `Classical.choice`,
 ## Current evidence
 
 ```text
-ParallelJankProve: exit=0, shards=17, jobs=6
-checks=681 ok=598 error=83 values=269 known-failures=0 unexpected=0
+ParallelJankProve: exit=0, shards=18, jobs=6
+[lean-coverage] raft_prod_fns=371/460 (80.7%) total_proved_raft_vars=375
+checks=705 ok=617 error=88 values=269 known-failures=0 unexpected=0
 raft-multiprocess-chaos.sh: PASS (3 OS processes converged after SIGKILL + torn binary WAL)
-nrepl.sh live hot-reload check: PASS (all 26 cpp_safety + 5 live runtime suites verified in-process)
+nrepl.sh live hot-reload check: PASS (all 16 imperative_stack_safety + core suites verified in-process)
 ```
