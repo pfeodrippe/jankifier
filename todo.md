@@ -3,6 +3,8 @@
 - [x] are we able to generate not only .cljn files, but in-process cljn real programs ?
 - [x] test myself
 - [ ] continue to more complex real jank programs
+  - [x] raft
+  - [ ] check things myself
   - [ ] small DB
   - [ ] use determinismo lean sdk
 - [ ] improve errors
