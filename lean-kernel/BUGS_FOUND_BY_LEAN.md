@@ -118,6 +118,20 @@ Every theorem in `lean-kernel` translates the real `raft.core` / `raft.cluster` 
 ## 9. `compact!` wiped `:snapshot-config` when compacting a log with no config entries
 - **Where:** `raft.core/compact!`.
 - **Bug:** `compact!` computed the compacted configuration via `(active-config log [] ...)` with an empty fallback instead of preserving `(:peers state)` / `(:snapshot-config state)`. When a node compacted before any config entry had been appended, `:snapshot-config` stayed `[]`, causing a subsequent `InstallSnapshot` sent to a peer (or recovery from that snapshot) to deliver an empty configuration instead of the cluster's active `:peers`.
+- **How Lean caught it:** While proving `dyn-inv?` preservation on compaction (`raft.proof.membership-safety`), `valid-cfg? (:snapshot-config s)` failed when no config entry existed before the compaction point.
+- **Fix:** Initialize `active-config` with `(if (empty? (:snapshot-config state)) (:peers state) (:snapshot-config state))`.
+
+## 10. Wrong `active-config` arity in WAL snapshot replay
+- **Where:** `raft.wal/apply-record` (`:snapshot` branch).
+- **Bug:** WAL snapshot recovery called `(core/active-config new-log base-cfg (:peers state))` with 3 arguments instead of `core/active-config`'s real 2-argument `(active-config base log)` signature.
+- **How Lean caught it:** Immediately during `jank2lean` translation of `raft.proof.storage-safety` (`no arity 3 for raft.core/active-config`), before running a single runtime test.
+- **Fix:** Pass `(core/active-config base-cfg new-log)`.
+
+## 11. 32-bit `Int32` overflow in WAL checksum mixing
+- **Where:** `raft.wal/mix-nat`.
+- **Bug:** `mix-nat` originally computed `(+ (* h 131) v)` without modular reduction. Because jank's small integers wrap at 32-bit signed `Int32`, mixing multiple fields wrapped negative at runtime while Lean's mathematical `:nat` model stayed positive.
+- **How Lean caught it:** Lean-side `l/search!` in `storage_safety.jank` rejected the negative wrapped literal emitted from jank (`failed to synthesize instance Neg Nat`), exposing the exact 32-bit vs `Nat` divergence.
+- **Fix:** Reduce modulo `65521` (`(mod (+ (* h 31) v) 65521)`) so every intermediate product fits strictly inside `[0, 2^31 - 1]` and runtime jank matches Lean `Nat` bit-for-bit.
 - **How Lean caught it:** While proving `dyn-good-handled` and `mv-dyn-snaps` (`raft.proof.membership-safety`), the snapshot-config invariant required `(:snapshot-config s2)` to be a valid non-empty configuration matching `cfg-at L (:snapshot-index s2)`. The compaction branch failed with `[] ≠ init` whenever no config entry existed at or below `compact-index`.
 - **Fix:** In `core/compact!`, pass `(if (empty? (:snapshot-config state)) (:peers state) (:snapshot-config state))` as the base configuration to `active-config` so `:snapshot-config` always preserves the valid active configuration at `snapshot-index`.
 

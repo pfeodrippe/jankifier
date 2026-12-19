@@ -898,6 +898,36 @@ jank proof forms above.
   `l/search!` found it never caught up: the leader's next index never backed
   off after a rejection (R10). After the fix the same search finds the run where
   it catches up.
+- `src/raft/wal.jank` + `src/raft/durable.jank` + `src/raft/storage.jank` +
+  `src/raft/proof/storage_safety.jank` — checksummed incremental WAL with IEEE
+  CRC32 framing, atomic snapshot writes (`write` → `fsync` → `rename` →
+  `fsync(dir)`), and WAL truncation. Six machine-checked theorems prove frame
+  round-trip, corruption/bit-flip rejection, torn-tail crash recovery, vote/term
+  durability, and POSIX disk crash safety (dropping dirty writes, appending torn
+  tails, and crashing before/after atomic snapshot rename).
+- `src/raft/tcp.jank` + `src/raft/tls.jank` + `src/raft/transport.jank` +
+  `src/raft/wire.jank` + `src/raft/proof/transport_safety.jank` — hardened
+  non-blocking TCP/mTLS transport (`poll()` timeouts replacing `EAGAIN`
+  busy-loops, 4 MiB `MAX_FRAME_BYTES` cap on send/recv, safe EDN parsing, dead
+  socket eviction with reconnect backoff) and pure authenticated wire envelope.
+  Six machine-checked theorems prove envelope round-trip, oversized frame
+  rejection, forged-token rejection, sender/recipient spoofing rejection, and
+  batch dispatch invariance (`raft-transport-auth-dispatch-safety`).
+- `src/raft/protocol.jank` + `src/raft/sm.jank` +
+  `src/raft/proof/prod_features_safety.jank` — production Raft protocol
+  extensions: PreVote (§9.6), ReadIndex (§6.4), chunked `InstallSnapshot`
+  streaming, and a deterministic KV state machine. Six machine-checked theorems
+  prove PreVote non-disruption & liveness, ReadIndex current-term-commit &
+  quorum requirements, chunked snapshot reassembly equivalence, KV put/get
+  round-trip & isolation, and KV prefix determinism.
+- `src/jank2lean/env.jank` + `src/raft/proof/env_demo.jank` +
+  `src/raft_prod_soak.jank` — composable Environment & Fault Model library
+  (`ideal`, `lossy-network`, `crash-stop`, `adversarial`, `with-*`, `compose`,
+  subsumption, and built-in Elle rw-register linearizability checker). Five
+  machine-checked theorems prove the fault-profile lattice, monotone trace
+  admissibility, Elle rw-register replay soundness, cross-node Raft KV
+  linearizability, and ReadIndex KV linearizability, paired with an end-to-end
+  mTLS + CRC32 WAL + PreVote + ReadIndex + crash-recovery + Elle soak test.
 - `src/global_atom_run.jank` — top-level `(def counter (atom 0))` state is
   threaded explicitly through `swap!`/`reset!`/`deref` and through stateful
   function calls; universal kernel-checked theorems cover direct, cross-call,

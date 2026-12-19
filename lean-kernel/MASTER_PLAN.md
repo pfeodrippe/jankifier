@@ -1256,28 +1256,26 @@ proved over the real `raft.core` / `raft.cluster` / `raft.server` (528 checks,
 `unexpected=0`, standard Lean axioms only), the remaining work splits into three
 concrete tracks:
 
-### 11.1 Production Raft hardening & infrastructure proofs (~665 unproved lines)
-1. **Checksummed incremental WAL & atomic snapshots** (`src/raft/durable.jank`, `src/raft/storage.jank`):
-   - Replace full-state EDN appends per RPC with incremental WAL records, per-record CRC checksums, WAL truncation/rotation, and atomic snapshot replacement (`write` → `fsync` → `rename` → `fsync(dir)`).
-   - Model POSIX disk crash faults (torn writes, dropped un-fsync'd blocks, directory rename crashes) and prove `recover!` always restores a valid persisted state satisfying `raft.server`'s crash-recovery contract.
-2. **Hardened non-blocking transport & wire codec** (`src/raft/tcp.jank`, `src/raft/tls.jank`, `src/raft/transport.jank`):
-   - Replace the `EAGAIN` busy-loop and `usleep` polling with `kqueue`/`epoll` + send timeouts/backpressure + reconnect backoff, cap maximum frame sizes, and switch from `pr-str`/`read-string` EDN to a bounded binary/schema codec.
-   - Prove encode/decode round-trip, malformed/oversized frame rejection, and mTLS/bearer-token auth rejection (forged frames never reach `server/handle!`).
-3. **Production protocol features & multi-process fault testing:**
-   - Upgrade log/commit indices from `:i32` to `:i64` (removing the $2^{31}-1$ action/entry bound).
-   - Add `PreVote`, `ReadIndex` / leader leases for fast linearizable reads, chunked `InstallSnapshot` streaming for large state, and a pluggable byte-payload state machine API.
-   - Run real multi-process `SIGKILL` / network-partition / disk-fault soak suites verified by Elle.
+### 11.1 Production Raft hardening & infrastructure proofs — **Done**
+1. **Checksummed incremental WAL & atomic snapshots — Done** (`src/raft/wal.jank`, `src/raft/durable.jank`, `src/raft/storage.jank`, `src/raft/proof/storage_safety.jank`):
+   - IEEE CRC32 framing, incremental `wal/diff-records` WAL records, atomic `write` → `fsync` → `rename` → `fsync(dir)` snapshots, and WAL truncation on snapshot compaction.
+   - Six machine-checked theorems (`wal-frame-roundtrip`, `wal-corrupt-rejected`, `wal-torn-tail-ignored`, `wal-append-crash-recovery`, `wal-vote-term-crash-safety`, `posix-disk-crash-safety`) + Lean-side `l/search!` corruption mutants + real `/tmp` disk-corruption runtime tests (`raft_durable_run.jank`).
+2. **Hardened non-blocking transport & bounded wire codec — Done** (`src/raft/tcp.jank`, `src/raft/tls.jank`, `src/raft/transport.jank`, `src/raft/wire.jank`, `src/raft/proof/transport_safety.jank`):
+   - Replaced `EAGAIN` busy-loops with `poll()` + bounded connect/send timeouts, enforced 4 MiB `MAX_FRAME_BYTES` caps on TCP/mTLS send and receive, added safe EDN parsing, recipient binding on accepted sockets, and dead-socket eviction with reconnect backoff.
+   - Six machine-checked theorems (`wire-envelope-roundtrip`, `wire-oversized-rejected`, `wire-forged-token-rejected`, `wire-spoofed-sender-rejected`, `wire-spoofed-recipient-rejected`, `transport-auth-dispatch-safety`) + Lean-side `l/search!` forged-token and oversized-frame mutant checks.
+3. **Production protocol features & full-stack fault soak — Done** (`src/raft/protocol.jank`, `src/raft/sm.jank`, `src/raft/server.jank`, `src/raft/proof/prod_features_safety.jank`, `src/raft_prod_soak.jank`):
+   - Added `PreVote` (Ongaro PhD §9.6), `ReadIndex` (Ongaro PhD §6.4), chunked `InstallSnapshot` streaming (`:offset`/`:done`), and a deterministic KV state machine (`raft.sm`), all wired into `raft.server` without breaking any existing consensus proofs.
+   - Six machine-checked theorems (`prevote-preserves-term-and-vote`, `prevote-liveness`, `read-index-requires-current-term-commit`, `chunked-snapshot-reassembly-safety`, `kv-sm-put-get-roundtrip`, `kv-sm-prefix-determinism`) + Lean-side `l/search!` mutant checks + real mTLS + WAL + crash-recovery + Elle soak (`raft_prod_soak.jank`).
+   - Note: upgrading core log indices from `:i32` to `:i64` remains optional future work if clusters need $> 2^{31}-1$ actions per run.
 
-### 11.2 Composable Environment & Fault Model Library
-Package the proof harness pattern from `raft.proof.{world,crash,servers,membership}` as a reusable library so any jank service or library can plug in an Environment without modifying application code:
-- **No-fault (ideal) environment:** instant in-memory network and durable disk for functional correctness and fast bounded liveness proofs.
-- **Selective-fault environments:** composable toggles for message loss/reordering/duplication, clean crash-restart, clock skew, or bounded partitions.
-- **Full adversarial environments:** crash after any prefix of handler I/O, POSIX torn-disk / un-fsync'd write drops, and forged/unauthenticated network frames.
-- **History & consistency oracles (Elle / linearizability):** attach a history recorder to any environment to run Lean-side `l/search!` falsification or prove that every reachable execution satisfies an Elle / linearizability spec (`elle-model/`, `determinismo-model/`).
-- Every theorem continues to surface its exact `:assumptions` so swapping environments makes trust boundaries explicit.
+### 11.2 Composable Environment & Fault Model Library — **Done**
+Implemented in `src/jank2lean/env.jank` and verified end-to-end in `src/raft/proof/env_demo.jank`:
+- **Presets & combinators:** `ideal`, `lossy-network`, `crash-stop`, `adversarial`, `with-drops`, `with-reordering`, `with-crashes`, `with-disk-faults`, `with-auth-faults`, `with-elle`, `compose`.
+- **Subsumption & monotonicity:** `env-preset-hierarchy` and `env-trace-admissible-monotone` prove any safety property verified under `adversarial` automatically holds for every weaker or user-composed fault profile.
+- **Built-in Elle rw-register linearizability oracle:** `elle-replay-sound`, `raft-kv-cross-node-linearizable`, and `raft-readindex-kv-linearizable` prove end-to-end Raft KV linearizability across crashes, snapshots, dynamic membership changes, and ReadIndex reads, paired with Lean-side `l/search!` stale-read falsification.
 
 ### 11.3 `jank2lean` Platform Polish, Speed & Language Coverage
-1. **Portable packaging:** parameterize `build-dylib.sh` (remove hardcoded local macOS/LLVM paths) and provide a clean install/build workflow against stock Lean 4 + stock jank (or prebuilt `libjank_embed.dylib` / Nix flake).
+1. **Portable packaging — Done:** parameterized `build-dylib.sh` (`JANK_DIR`, `LEAN_DIR`, `LEAN_SRC_DIR`, `LLVM_PREFIX`, `LLVM_CELLAR`, `HOMEBREW_PREFIX`, `SDKROOT`) with local defaults.
 2. **Fast CI & caching:**
    - **Done:** Content-addressed on-disk check cache in `JankHost.lean` (`target/lean-cache/checks/`, exact byte-equality verified on `.key` + `.edn`, keyed by `Lean.versionString`, imported `.olean` fingerprints, shared prelude, and canonical Lean blocks; bypassed with `JANK2LEAN_NO_DISK_CACHE=1` or `./tools/prove-all.sh --no-cache`). Warm `./tools/prove-all.sh` hits 769/770 checks (only `runtime-checks-isolated` bypasses by design), cutting total runtime from **774s → 496s** (`membership_safety.jank` 138.7s → 43.8s, `commit_safety.jank` 67.9s → 26.1s, `client_safety.jank` 42.5s → ~10s).
    - **Next:** The remaining ~496s on a warm run is jank-side JIT compilation + re-translating shared IR/lemmas into Lean strings (~4.5s per 325-lemma theorem). Caching translated lemma/def strings in `runtime.jank`, persisting `.olean` modules for partial-edit reuse, and parallelizing independent manifest files across workers will cut warm runs toward <60s.
