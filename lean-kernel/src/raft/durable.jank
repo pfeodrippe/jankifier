@@ -1,9 +1,9 @@
 (ns raft.durable
-  "Append-only, fsync'd, CRC32-checksummed record log and atomic file writes.
-  Newline-delimited EDN frames carry a magic tag and IEEE CRC32 checksum over
-  their serialized payload; recovery stops cleanly at the first torn, truncated,
-  or checksum-mismatched line."
-  (:require [clojure.string :as str]
+  "Append-only, fsync'd, binary CRC32-framed record log and atomic file writes.
+  Frames use raft.bin (magic + version + length + binary TLV payload + IEEE
+  CRC32); zero pr-str / read-string. Recovery scans frames sequentially from
+  byte 0 and stops cleanly at the first torn, truncated, or CRC-bad frame."
+  (:require [raft.bin :as bin]
             [raft.wal :as wal]))
 
 (cpp/raw "#include <fcntl.h>
@@ -97,35 +97,20 @@ extern \"C\" int raft_file_exists(const char* path) {
 (defn file-exists? [path]
   (= 1 (cpp/raft_file_exists path)))
 
-(defn frame-line [record]
-  (let [payload (pr-str record)
-        crc (crc32 payload)]
-    (str (pr-str {:magic (wal/wal-magic) :crc crc :payload payload}) "\n")))
-
-(defn parse-framed-line [line]
-  (let [env (try
-              (read-string line)
-              (catch cpp/jank.runtime.object_ref e nil))]
-    (if (and (map? env)
-             (= (:magic env) (wal/wal-magic))
-             (string? (:payload env))
-             (= (:crc env) (crc32 (:payload env))))
-      (try
-        (read-string (:payload env))
-        (catch cpp/jank.runtime.object_ref e nil))
-      nil)))
+(defn frame-bytes [record]
+  (bin/encode-frame record))
 
 (defn append! [path record]
-  (let [line (frame-line record)
-        n (cpp/raft_append_fsync path line (count line))]
+  (let [frame (frame-bytes record)
+        n (cpp/raft_append_fsync path frame (count frame))]
     (when (neg? n)
       (throw (ex-info (str "raft durable append failed: " n) {:path path})))
     true))
 
 (defn write-atomic! [path record]
-  (let [line (frame-line record)
+  (let [frame (frame-bytes record)
         tmp (str path ".tmp")
-        n (cpp/raft_write_atomic path tmp line (count line))]
+        n (cpp/raft_write_atomic path tmp frame (count frame))]
     (when (neg? n)
       (throw (ex-info (str "raft atomic write failed: " n) {:path path})))
     true))
@@ -133,10 +118,7 @@ extern \"C\" int raft_file_exists(const char* path) {
 (defn load-atomic! [path]
   (if (not (file-exists? path))
     nil
-    (let [raw (slurp path)]
-      (if (str/blank? raw)
-        nil
-        (parse-framed-line (first (remove str/blank? (str/split-lines raw))))))))
+    (first (bin/scan-wal-file! path))))
 
 (defn truncate! [path]
   (let [r (cpp/raft_truncate_fsync path)]
@@ -147,23 +129,10 @@ extern \"C\" int raft_file_exists(const char* path) {
 (defn sync-dir! [dir]
   (cpp/raft_sync_dir dir))
 
-(defn parse-records [lines]
-  (loop [ls lines acc []]
-    (if (empty? ls)
-      acc
-      (let [r (parse-framed-line (first ls))]
-        (if (nil? r)
-          acc
-          (recur (rest ls) (conj acc r)))))))
-
 (defn load! [path]
   (if (not (file-exists? path))
     []
-    (let [raw (slurp path)]
-      (if (empty? raw)
-        []
-        (parse-records
-          (remove str/blank? (str/split-lines raw)))))))
+    (bin/scan-wal-file! path)))
 
 (defn append-entry! [path entry]
   (append! path {:kind :entry :entry entry}))

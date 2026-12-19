@@ -1,0 +1,546 @@
+(ns raft.proof.codec-safety
+  "Formal verification of Raft's deterministic binary wire & WAL codec
+  (raft.codec), proved in jank2lean over the real code:
+  - Big-endian u32 (4-byte) and u64 (8-byte) exact round-trip & byte-size
+    bounds (codec-u32-roundtrip, codec-u64-roundtrip).
+  - Binary Raft entry (24-byte fixed) round-trip & exact size
+    (codec-entry-roundtrip).
+  - Binary wire RPC round-trips & exact constant/linear byte-size formulas:
+    VoteReq = 38B, VoteResp = 23B, AppendResp = 31B,
+    AppendReq = 50 + 24*|entries| bytes (codec-vote-req-roundtrip,
+    codec-vote-resp-roundtrip, codec-append-resp-roundtrip,
+    codec-append-req-exact-size).
+  - Binary WAL record round-trips & O(1) exact byte-size formulas:
+    WAL vote = 18B, WAL commit = 14B, WAL entry = 30B
+    (codec-wal-records-roundtrip).
+  - Total, non-crashing malformed/truncated/bad-magic/oversized rejection
+    (codec-malformed-rejected).
+  - Single-pass O(L) linear-time decoding progress bound: every successful
+    entry step advances the byte cursor by 24 bytes (codec-linear-time-progress).
+  - Includes Lean-side l/search! mutant checks reproducing truncated/bad-magic
+    frame acceptance on broken decoders."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.codec :as codec]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.core :refer [Bool ite-eq-left ite-eq-right ite-false ite-true rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; Model structs and schemas for raft.codec.
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model DecodeNat
+  [[:ok :bool]
+   [:val :nat]
+   [:next :nat]])
+
+(l/defstruct-model DecodeBool
+  [[:ok :bool]
+   [:bval :bool]
+   [:next :nat]])
+
+(l/defstruct-model BinEntry
+  [[:term :nat]
+   [:index :nat]
+   [:command :nat]])
+
+(l/defstruct-model DecodeEntry
+  [[:ok :bool]
+   [:entry BinEntry]
+   [:next :nat]])
+
+(l/defstruct-model DecodeEntries
+  [[:ok :bool]
+   [:entries [:vec BinEntry]]
+   [:next :nat]])
+
+(l/defstruct-model BinVoteReq
+  [[:from :nat]
+   [:to :nat]
+   [:term :nat]
+   [:last-idx :nat]
+   [:last-term :nat]])
+
+(l/defstruct-model DecodeVoteReq
+  [[:ok :bool]
+   [:msg BinVoteReq]])
+
+(l/defstruct-model BinVoteResp
+  [[:from :nat]
+   [:to :nat]
+   [:term :nat]
+   [:granted :bool]])
+
+(l/defstruct-model DecodeVoteResp
+  [[:ok :bool]
+   [:msg BinVoteResp]])
+
+(l/defstruct-model BinAppendResp
+  [[:from :nat]
+   [:to :nat]
+   [:term :nat]
+   [:success :bool]
+   [:match-idx :nat]])
+
+(l/defstruct-model DecodeAppendResp
+  [[:ok :bool]
+   [:msg BinAppendResp]])
+
+(l/defstruct-model DecodeWalVote
+  [[:ok :bool]
+   [:term :nat]
+   [:voted-for :nat]])
+
+(l/defstruct-model DecodeWalCommit
+  [[:ok :bool]
+   [:commit-idx :nat]])
+
+(l/defstruct-model DecodeWalEntry
+  [[:ok :bool]
+   [:entry BinEntry]])
+
+(l/defschema raft.codec/codec-magic-0 [] :nat)
+(l/defschema raft.codec/codec-magic-1 [] :nat)
+(l/defschema raft.codec/codec-magic-2 [] :nat)
+(l/defschema raft.codec/codec-magic-3 [] :nat)
+(l/defschema raft.codec/codec-version [] :nat)
+(l/defschema raft.codec/codec-max-bytes [] :nat)
+(l/defschema raft.codec/u32-bound [] :nat)
+(l/defschema raft.codec/u64-bound [] :nat)
+(l/defschema raft.codec/byte-at [[bs [:vec :nat]] [i :nat]] :nat)
+(l/defschema raft.codec/op-request-vote [] :nat)
+(l/defschema raft.codec/op-request-vote-resp [] :nat)
+(l/defschema raft.codec/op-append-entries [] :nat)
+(l/defschema raft.codec/op-append-entries-resp [] :nat)
+(l/defschema raft.codec/op-wal-vote [] :nat)
+(l/defschema raft.codec/op-wal-entry [] :nat)
+(l/defschema raft.codec/op-wal-commit [] :nat)
+(l/defschema raft.codec/empty-bytes [] [:vec :nat])
+(l/defschema raft.codec/append-bytes [[xs [:vec :nat]] [ys [:vec :nat]]] [:vec :nat])
+(l/defschema raft.codec/encode-u32 [[x :nat]] [:vec :nat])
+(l/defschema raft.codec/decode-u32-at [[bs [:vec :nat]] [off :nat]] DecodeNat)
+(l/defschema raft.codec/encode-u64 [[x :nat]] [:vec :nat])
+(l/defschema raft.codec/decode-u64-at [[bs [:vec :nat]] [off :nat]] DecodeNat)
+(l/defschema raft.codec/encode-bool [[b :bool]] [:vec :nat])
+(l/defschema raft.codec/decode-bool-at [[bs [:vec :nat]] [off :nat]] DecodeBool)
+(l/defschema raft.codec/encode-header [[opcode :nat]] [:vec :nat])
+(l/defschema raft.codec/header-ok? [[bs [:vec :nat]] [expected-op :nat]] :bool)
+(l/defschema raft.codec/bin-entry [[term :nat] [index :nat] [command :nat]] BinEntry)
+(l/defschema raft.codec/encode-bin-entry [[e BinEntry]] [:vec :nat])
+(l/defschema raft.codec/decode-bin-entry-at [[bs [:vec :nat]] [off :nat]] DecodeEntry)
+(l/defschema raft.codec/encode-bin-entries [[es [:vec BinEntry]]] [:vec :nat])
+(l/defschema raft.codec/decode-bin-entries-step
+  [[bs [:vec :nat]] [n :nat] [off :nat] [acc [:vec BinEntry]]]
+  DecodeEntries)
+(l/defschema raft.codec/bin-vote-req
+  [[from :nat] [to :nat] [term :nat] [last-idx :nat] [last-term :nat]]
+  BinVoteReq)
+(l/defschema raft.codec/encode-vote-req [[m BinVoteReq]] [:vec :nat])
+(l/defschema raft.codec/decode-vote-req [[bs [:vec :nat]]] DecodeVoteReq)
+(l/defschema raft.codec/bin-vote-resp
+  [[from :nat] [to :nat] [term :nat] [granted :bool]]
+  BinVoteResp)
+(l/defschema raft.codec/encode-vote-resp [[m BinVoteResp]] [:vec :nat])
+(l/defschema raft.codec/decode-vote-resp [[bs [:vec :nat]]] DecodeVoteResp)
+(l/defschema raft.codec/bin-append-resp
+  [[from :nat] [to :nat] [term :nat] [success :bool] [match-idx :nat]]
+  BinAppendResp)
+(l/defschema raft.codec/encode-append-resp [[m BinAppendResp]] [:vec :nat])
+(l/defschema raft.codec/decode-append-resp [[bs [:vec :nat]]] DecodeAppendResp)
+(l/defschema raft.codec/encode-append-req-bytes
+  [[from :nat] [to :nat] [term :nat] [prev-idx :nat] [prev-term :nat]
+   [leader-commit :nat] [entries [:vec BinEntry]]]
+  [:vec :nat])
+(l/defschema raft.codec/encode-wal-vote [[term :nat] [voted-for :nat]] [:vec :nat])
+(l/defschema raft.codec/decode-wal-vote [[bs [:vec :nat]]] DecodeWalVote)
+(l/defschema raft.codec/encode-wal-commit [[commit-idx :nat]] [:vec :nat])
+(l/defschema raft.codec/decode-wal-commit [[bs [:vec :nat]]] DecodeWalCommit)
+(l/defschema raft.codec/encode-wal-entry [[e BinEntry]] [:vec :nat])
+(l/defschema raft.codec/decode-wal-entry [[bs [:vec :nat]]] DecodeWalEntry)
+
+;; ---------------------------------------------------------------------------
+;; Lean-side search: broken no-magic decoder mutant vs real raft.codec.
+;; ---------------------------------------------------------------------------
+
+(defn decode-wal-commit-nomagic-mutant [bs]
+  (if (= (count bs) 14)
+    (let [r0 (codec/decode-u64-at bs 6)]
+      {:ok true :commit-idx (:val r0)})
+    {:ok false :commit-idx 0}))
+(l/defschema raft.proof.codec-safety/decode-wal-commit-nomagic-mutant
+  [[bs [:vec :nat]]] DecodeWalCommit)
+
+(defn corrupt-wal-commit-bytes [bad-magic0]
+  (codec/append-bytes [bad-magic0 65 70 84 1 19] (codec/encode-u64 7)))
+(l/defschema raft.proof.codec-safety/corrupt-wal-commit-bytes [[bad-magic0 :nat]] [:vec :nat])
+
+(l/defclaim codec-bad-magic-mutant-claim []
+  (l/forall [m0 :nat]
+    (l/=> (not= m0 82)
+          (= (:ok (decode-wal-commit-nomagic-mutant (corrupt-wal-commit-bytes m0))) false))))
+
+(l/defclaim codec-bad-magic-fixed-claim []
+  (l/forall [m0 :nat]
+    (l/=> (not= m0 82)
+          (= (:ok (codec/decode-wal-commit (corrupt-wal-commit-bytes m0))) false))))
+
+(println "raft-codec-search-bad-magic-mutant:"
+         (:status (l/search! (codec-bad-magic-mutant-claim) {'m0 [0 1 255]})))
+(println "raft-codec-search-bad-magic-fixed:"
+         (:status (l/search! (codec-bad-magic-fixed-claim) {'m0 [0 1 255]})))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: Big-endian u32 and u64 exact round-trip & byte lengths.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma decode-u32-encode-u32-lemma
+  "decode-u32-at at offset 0 of (encode-u32 x) recovers x for all x < 2^32."
+  [[x :nat] [hx (< x (codec/u32-bound))]]
+  (and (= (l/len (codec/encode-u32 x)) 4)
+       (= (codec/decode-u32-at (codec/encode-u32 x) 0) {:ok true :val x :next 4}))
+  {:proof
+   [(l/unfold codec/u32-bound :at hx)
+    (l/unfold codec/encode-u32 codec/decode-u32-at)
+    (l/simp)
+    l/omega]})
+
+(l/defclaim codec-u32-roundtrip-claim []
+  (l/forall [x :nat]
+    (l/=> (< x (codec/u32-bound))
+          (and (= (l/len (codec/encode-u32 x)) 4)
+               (= (codec/decode-u32-at (codec/encode-u32 x) 0) {:ok true :val x :next 4})))))
+
+(l/defthm codec-u32-roundtrip
+  "Big-endian u32 binary encoding is 4 bytes and round-trips exactly for all x < 2^32."
+  (codec-u32-roundtrip-claim)
+  {:proof
+   [(l/intro x hx)
+    (l/exact (decode-u32-encode-u32-lemma x hx))]})
+
+(println "raft-codec-u32-roundtrip:" (:status (l/check! codec-u32-roundtrip)))
+
+(l/deflemma decode-u64-encode-u64-lemma
+  "decode-u64-at at offset 0 of (encode-u64 x) recovers x for all x < 2^64."
+  [[x :nat] [hx (< x (codec/u64-bound))]]
+  (and (= (l/len (codec/encode-u64 x)) 8)
+       (= (codec/decode-u64-at (codec/encode-u64 x) 0) {:ok true :val x :next 8}))
+  {:proof
+   [(l/unfold codec/u64-bound :at hx)
+    (l/unfold codec/encode-u64 codec/decode-u64-at)
+    (l/simp)
+    l/omega]})
+
+(l/defclaim codec-u64-roundtrip-claim []
+  (l/forall [x :nat]
+    (l/=> (< x (codec/u64-bound))
+          (and (= (l/len (codec/encode-u64 x)) 8)
+               (= (codec/decode-u64-at (codec/encode-u64 x) 0) {:ok true :val x :next 8})))))
+
+(l/defthm codec-u64-roundtrip
+  "Big-endian u64 binary encoding is 8 bytes and round-trips exactly for all x < 2^64."
+  (codec-u64-roundtrip-claim)
+  {:proof
+   [(l/intro x hx)
+    (l/exact (decode-u64-encode-u64-lemma x hx))]})
+
+(println "raft-codec-u64-roundtrip:" (:status (l/check! codec-u64-roundtrip)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: Binary Raft entry (24 bytes fixed) round-trip.
+;; ---------------------------------------------------------------------------
+
+(l/defclaim codec-entry-roundtrip-claim []
+  (l/forall [t :nat idx :nat cmd :nat]
+    (l/=> (< t (codec/u64-bound))
+          (< idx (codec/u64-bound))
+          (< cmd (codec/u64-bound))
+          (let [e (codec/bin-entry t idx cmd)
+                bs (codec/encode-bin-entry e)]
+            (and (= (l/len bs) 24)
+                 (= (codec/decode-bin-entry-at bs 0) {:ok true :entry e :next 24}))))))
+
+(l/defthm codec-entry-roundtrip
+  "Every binary Raft log entry encodes to exactly 24 bytes and round-trips
+  losslessly for all 64-bit terms, indices, and commands."
+  (codec-entry-roundtrip-claim)
+  {:proof
+   [(l/intro t idx cmd ht hidx hcmd)
+    (l/unfold codec/u64-bound :at [ht hidx hcmd])
+    (l/simp [codec/bin-entry codec/encode-bin-entry codec/decode-bin-entry-at
+             codec/append-bytes codec/encode-u64 codec/decode-u64-at])
+    (l/refine [(by l/omega) (by l/omega) (by l/omega)])]})
+
+(println "raft-codec-entry-roundtrip:" (:status (l/check! codec-entry-roundtrip)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: Binary wire RPC round-trips & fixed constant byte sizes.
+;; ---------------------------------------------------------------------------
+
+(l/defclaim codec-vote-req-roundtrip-claim []
+  (l/forall [from :nat to :nat term :nat lidx :nat lterm :nat]
+    (l/=> (< from (codec/u32-bound))
+          (< to (codec/u32-bound))
+          (< term (codec/u64-bound))
+          (< lidx (codec/u64-bound))
+          (< lterm (codec/u64-bound))
+          (let [m (codec/bin-vote-req from to term lidx lterm)
+                bs (codec/encode-vote-req m)]
+            (and (= (l/len bs) 38)
+                 (= (codec/decode-vote-req bs) {:ok true :msg m}))))))
+
+(l/defthm codec-vote-req-roundtrip
+  "RequestVote binary RPC encodes to exactly 38 bytes and round-trips losslessly."
+  (codec-vote-req-roundtrip-claim)
+  {:proof
+   [(l/intro from to term lidx lterm hf hto ht hl hlt)
+    (l/unfold codec/u32-bound :at [hf hto])
+    (l/unfold codec/u64-bound :at [ht hl hlt])
+    (l/simp [codec/bin-vote-req codec/encode-vote-req codec/decode-vote-req
+             codec/header-ok? codec/encode-header codec/append-bytes
+             codec/codec-magic-0 codec/codec-magic-1 codec/codec-magic-2
+             codec/codec-magic-3 codec/codec-version codec/codec-max-bytes
+             codec/op-request-vote codec/encode-u32 codec/decode-u32-at
+             codec/encode-u64 codec/decode-u64-at])
+    (l/refine [(by l/omega) (by l/omega) (by l/omega) (by l/omega) (by l/omega)])]})
+
+(println "raft-codec-vote-req-roundtrip:" (:status (l/check! codec-vote-req-roundtrip)))
+
+(l/defclaim codec-vote-resp-roundtrip-claim []
+  (l/forall [from :nat to :nat term :nat granted :bool]
+    (l/=> (< from (codec/u32-bound))
+          (< to (codec/u32-bound))
+          (< term (codec/u64-bound))
+          (let [m (codec/bin-vote-resp from to term granted)
+                bs (codec/encode-vote-resp m)]
+            (and (= (l/len bs) 23)
+                 (= (codec/decode-vote-resp bs) {:ok true :msg m}))))))
+
+(l/defthm codec-vote-resp-roundtrip
+  "RequestVoteResponse binary RPC encodes to exactly 23 bytes and round-trips losslessly."
+  (codec-vote-resp-roundtrip-claim)
+  {:proof
+   [(l/intro from to term granted hf hto ht)
+    (l/unfold codec/u32-bound :at [hf hto])
+    (l/unfold codec/u64-bound :at ht)
+    (l/cases granted
+      (:false
+        (l/simp [codec/bin-vote-resp codec/encode-vote-resp codec/decode-vote-resp
+                 codec/header-ok? codec/encode-header codec/append-bytes
+                 codec/codec-magic-0 codec/codec-magic-1 codec/codec-magic-2
+                 codec/codec-magic-3 codec/codec-version codec/codec-max-bytes
+                 codec/op-request-vote-resp codec/encode-u32 codec/decode-u32-at
+                 codec/encode-u64 codec/decode-u64-at codec/encode-bool codec/decode-bool-at])
+        (l/refine [(by l/omega) (by l/omega) (by l/omega)]))
+      (:true
+        (l/simp [codec/bin-vote-resp codec/encode-vote-resp codec/decode-vote-resp
+                 codec/header-ok? codec/encode-header codec/append-bytes
+                 codec/codec-magic-0 codec/codec-magic-1 codec/codec-magic-2
+                 codec/codec-magic-3 codec/codec-version codec/codec-max-bytes
+                 codec/op-request-vote-resp codec/encode-u32 codec/decode-u32-at
+                 codec/encode-u64 codec/decode-u64-at codec/encode-bool codec/decode-bool-at])
+        (l/refine [(by l/omega) (by l/omega) (by l/omega)])))]})
+
+(println "raft-codec-vote-resp-roundtrip:" (:status (l/check! codec-vote-resp-roundtrip)))
+
+(l/defclaim codec-append-resp-roundtrip-claim []
+  (l/forall [from :nat to :nat term :nat success :bool midx :nat]
+    (l/=> (< from (codec/u32-bound))
+          (< to (codec/u32-bound))
+          (< term (codec/u64-bound))
+          (< midx (codec/u64-bound))
+          (let [m (codec/bin-append-resp from to term success midx)
+                bs (codec/encode-append-resp m)]
+            (and (= (l/len bs) 31)
+                 (= (codec/decode-append-resp bs) {:ok true :msg m}))))))
+
+(l/defthm codec-append-resp-roundtrip
+  "AppendEntriesResponse binary RPC encodes to exactly 31 bytes and round-trips losslessly."
+  (codec-append-resp-roundtrip-claim)
+  {:proof
+   [(l/intro from to term success midx hf hto ht hm)
+    (l/unfold codec/u32-bound :at [hf hto])
+    (l/unfold codec/u64-bound :at [ht hm])
+    (l/cases success
+      (:false
+        (l/simp [codec/bin-append-resp codec/encode-append-resp codec/decode-append-resp
+                 codec/header-ok? codec/encode-header codec/append-bytes
+                 codec/codec-magic-0 codec/codec-magic-1 codec/codec-magic-2
+                 codec/codec-magic-3 codec/codec-version codec/codec-max-bytes
+                 codec/op-append-entries-resp codec/encode-u32 codec/decode-u32-at
+                 codec/encode-u64 codec/decode-u64-at codec/encode-bool codec/decode-bool-at])
+        (l/refine [(by l/omega) (by l/omega) (by l/omega) (by l/omega)]))
+      (:true
+        (l/simp [codec/bin-append-resp codec/encode-append-resp codec/decode-append-resp
+                 codec/header-ok? codec/encode-header codec/append-bytes
+                 codec/codec-magic-0 codec/codec-magic-1 codec/codec-magic-2
+                 codec/codec-magic-3 codec/codec-version codec/codec-max-bytes
+                 codec/op-append-entries-resp codec/encode-u32 codec/decode-u32-at
+                 codec/encode-u64 codec/decode-u64-at codec/encode-bool codec/decode-bool-at])
+        (l/refine [(by l/omega) (by l/omega) (by l/omega) (by l/omega)])))]})
+
+(println "raft-codec-append-resp-roundtrip:" (:status (l/check! codec-append-resp-roundtrip)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: Exact linear byte-size formula for AppendEntries (50 + 24*|entries|).
+;; ---------------------------------------------------------------------------
+
+(defn encode-entries-from [acc es]
+  (reduce (fn [b e] (codec/append-bytes b (codec/encode-bin-entry e))) acc es))
+(l/defschema raft.proof.codec-safety/encode-entries-from
+  [[acc [:vec :nat]] [es [:vec BinEntry]]] [:vec :nat])
+
+(l/deflemma encode-entries-from-len
+  "Encoding es onto acc adds exactly 24 * |es| bytes."
+  [[es [:vec BinEntry]] [acc [:vec :nat]]]
+  (= (l/len (encode-entries-from acc es)) (+ (l/len acc) (* 24 (l/len es))))
+  {:proof
+   [(l/induction es :generalizing [acc]
+      (:nil (l/simp [encode-entries-from]))
+      (:cons [e tl ih]
+        (l/unfold encode-entries-from)
+        (l/simp [List/foldl])
+        (l/have h := (ih (codec/append-bytes acc (codec/encode-bin-entry e))))
+        (l/unfold encode-entries-from :at h)
+        (l/rw [h])
+        (l/simp [codec/append-bytes codec/encode-bin-entry codec/encode-u64])
+        l/omega))]})
+
+(l/defclaim codec-append-req-exact-size-claim []
+  (l/forall [from :nat to :nat term :nat pidx :nat pterm :nat lc :nat entries [:vec BinEntry]]
+    (= (l/len (codec/encode-append-req-bytes from to term pidx pterm lc entries))
+       (+ 50 (* 24 (l/len entries))))))
+
+(l/defthm codec-append-req-exact-size
+  "AppendEntries binary encoding has exact linear byte length 50 + 24 * |entries|
+  (a heartbeat with 0 entries is exactly 50 bytes)."
+  (codec-append-req-exact-size-claim)
+  {:proof
+   [(l/intro from to term pidx pterm lc entries)
+    (l/unfold codec/encode-append-req-bytes codec/encode-bin-entries)
+    (l/simp [codec/append-bytes codec/encode-header codec/encode-u32 codec/encode-u64 codec/empty-bytes])
+    (l/have h-len := (encode-entries-from-len entries (codec/empty-bytes)))
+    (l/unfold encode-entries-from codec/empty-bytes :at h-len)
+    (l/simp [codec/append-bytes] :at h-len)
+    (l/rw [h-len])
+    l/omega]})
+
+(println "raft-codec-append-req-exact-size:" (:status (l/check! codec-append-req-exact-size)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 5: Binary WAL record round-trips & O(1) constant byte sizes.
+;; ---------------------------------------------------------------------------
+
+(l/defclaim codec-wal-records-roundtrip-claim []
+  (l/forall [term :nat vf :nat cidx :nat eidx :nat ecmd :nat]
+    (l/=> (< term (codec/u64-bound))
+          (< vf (codec/u32-bound))
+          (< cidx (codec/u64-bound))
+          (< eidx (codec/u64-bound))
+          (< ecmd (codec/u64-bound))
+          (and (= (l/len (codec/encode-wal-vote term vf)) 18)
+               (= (codec/decode-wal-vote (codec/encode-wal-vote term vf))
+                  {:ok true :term term :voted-for vf})
+               (= (l/len (codec/encode-wal-commit cidx)) 14)
+               (= (codec/decode-wal-commit (codec/encode-wal-commit cidx))
+                  {:ok true :commit-idx cidx})
+               (= (l/len (codec/encode-wal-entry (codec/bin-entry term eidx ecmd))) 30)
+               (= (codec/decode-wal-entry (codec/encode-wal-entry (codec/bin-entry term eidx ecmd)))
+                  {:ok true :entry (codec/bin-entry term eidx ecmd)})))))
+
+(l/defthm codec-wal-records-roundtrip
+  "Binary WAL vote (18B), commit (14B), and entry (30B) records have fixed O(1)
+  byte sizes and round-trip losslessly for all 64-bit terms/indices/commands."
+  (codec-wal-records-roundtrip-claim)
+  {:proof
+   [(l/intro term vf cidx eidx ecmd ht hvf hc he hcmd)
+    (l/unfold codec/u32-bound :at hvf)
+    (l/unfold codec/u64-bound :at [ht hc he hcmd])
+    (l/simp [codec/encode-wal-vote codec/decode-wal-vote
+             codec/encode-wal-commit codec/decode-wal-commit
+             codec/encode-wal-entry codec/decode-wal-entry
+             codec/bin-entry codec/encode-bin-entry codec/decode-bin-entry-at
+             codec/header-ok? codec/encode-header codec/append-bytes
+             codec/codec-magic-0 codec/codec-magic-1 codec/codec-magic-2
+             codec/codec-magic-3 codec/codec-version codec/codec-max-bytes
+             codec/op-wal-vote codec/op-wal-commit codec/op-wal-entry
+             codec/encode-u32 codec/decode-u32-at codec/encode-u64 codec/decode-u64-at])
+    (l/refine [[(by l/omega) (by l/omega)]
+               (by l/omega)
+               [(by l/omega) (by l/omega) (by l/omega)]])]} )
+
+(println "raft-codec-wal-records-roundtrip:" (:status (l/check! codec-wal-records-roundtrip)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 6: Truncated, oversized, or bad-magic frames are always rejected.
+;; ---------------------------------------------------------------------------
+
+(l/defclaim codec-malformed-rejected-claim []
+  (l/forall [bs [:vec :nat]]
+    (l/=> (or (< (l/len bs) 6)
+              (< (codec/codec-max-bytes) (l/len bs))
+              (not= (codec/byte-at bs 0) (codec/codec-magic-0)))
+          (and (= (:ok (codec/decode-vote-req bs)) false)
+               (= (:ok (codec/decode-vote-resp bs)) false)
+               (= (:ok (codec/decode-append-resp bs)) false)
+               (= (:ok (codec/decode-wal-vote bs)) false)
+               (= (:ok (codec/decode-wal-commit bs)) false)
+               (= (:ok (codec/decode-wal-entry bs)) false)))))
+
+(l/defthm codec-malformed-rejected
+  "Any byte vector shorter than the 6-byte header, larger than 4 MiB, or with
+  invalid magic byte 0 is rejected cleanly (:ok = false) by every binary decoder."
+  (codec-malformed-rejected-claim)
+  {:proof
+   [(l/intro bs h-bad)
+    (l/have h-hdr (l/forall [op :nat] (= (codec/header-ok? bs op) false))
+      :by [(l/intro op)
+           (l/unfold codec/header-ok? codec/codec-magic-0 codec/codec-max-bytes)
+           (l/obtain (or h-short (or h-big h-mag)) := h-bad)
+           [(l/have h1 (not (<= 6 (l/len bs))) :by [l/omega]) (l/simp [h1])]
+           [(l/unfold codec/codec-max-bytes :at h-big)
+            (l/have h2 (not (<= (l/len bs) 4194304)) :by [l/omega])
+            (l/simp [h2])]
+           [(l/unfold codec/byte-at codec/codec-magic-0 :at h-mag)
+            (l/cases bs
+              (:nil (l/simp))
+              (:cons [b0 btl] (l/simp :at [h-mag :goal]) (l/simp [h-mag])))]])
+    (l/simp [codec/decode-vote-req codec/decode-vote-resp codec/decode-append-resp
+             codec/decode-wal-vote codec/decode-wal-commit codec/decode-wal-entry
+             h-hdr])]})
+
+(println "raft-codec-malformed-rejected:" (:status (l/check! codec-malformed-rejected)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 7: Single-pass O(L) linear-time decoding progress bound.
+;; ---------------------------------------------------------------------------
+
+(l/defclaim codec-linear-time-progress-claim []
+  (l/forall [bs [:vec :nat] off :nat]
+    (l/=> (:ok (codec/decode-bin-entry-at bs off))
+          (and (= (:next (codec/decode-bin-entry-at bs off)) (+ off 24))
+               (<= (+ off 24) (l/len bs))))))
+
+(l/defthm codec-linear-time-progress
+  "Every successful binary entry decode consumes strictly 24 bytes within the
+  buffer bounds (next = off + 24 <= |bs|), guaranteeing single-pass O(|bs|)
+  decoding with at most |bs|/24 steps and zero parser-DoS loops."
+  (codec-linear-time-progress-claim)
+  {:proof
+   [(l/intro bs off h-ok)
+    (l/unfold codec/decode-bin-entry-at codec/decode-u64-at :at [h-ok :goal])
+    (l/by-cases c0 (<= (+ off 8) (l/len bs)))
+    [(l/simp [c0] :at [h-ok :goal])
+     (l/by-cases c1 (<= (+ (+ off 8) 8) (l/len bs)))
+     [(l/simp [c1] :at [h-ok :goal])
+      (l/by-cases c2 (<= (+ (+ (+ off 8) 8) 8) (l/len bs)))
+      [(l/simp [c2])]
+      [(l/simp [c2] :at h-ok)]]
+     [(l/simp [c1] :at h-ok)]]
+    [(l/simp [c0] :at h-ok)]]})
+
+(println "raft-codec-linear-time-progress:" (:status (l/check! codec-linear-time-progress)))
