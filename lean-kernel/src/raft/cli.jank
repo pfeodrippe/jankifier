@@ -1,0 +1,118 @@
+(ns raft.cli
+  "Standalone production Raft OS-process node runner.
+  Reads configuration from environment variables:
+    RAFT_NODE_ID   (e.g. 1)
+    RAFT_PEERS     (e.g. 1:127.0.0.1:9601,2:127.0.0.1:9602,3:127.0.0.1:9603)
+    RAFT_WAL_PATH  (e.g. /tmp/raft-mp-1.wal)
+    RAFT_STATUS_FILE (e.g. /tmp/raft-mp-1.status)
+    RAFT_CMD_FILE  (optional: file with integer commands to submit when leader)
+    RAFT_RUN_TICKS (e.g. 120)
+    RAFT_TOKEN     (optional cluster auth token)"
+  (:require [clojure.string :as str]
+            [raft.core :as core]
+            [raft.sm :as sm]
+            [raft.durable :as durable]
+            [raft.storage :as storage]
+            [raft.transport :as transport]
+            [raft.server :as server]
+            [raft.metrics :as metrics]
+            [raft.tcp]))
+
+(cpp/raw "#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
+  const char* v = std::getenv(k);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(v ? v : \"\");
+}
+
+extern \"C\" long raft_write_text_atomic(const char* path, const char* data, long len) {
+  std::string tmp = std::string(path) + \".tmp\";
+  std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+  if(!f) return -1;
+  f.write(data, len);
+  f.close();
+  return rename(tmp.c_str(), path) == 0 ? 0 : -1;
+}")
+
+(defn env-str [k default]
+  (let [v (cpp/raft_getenv k)]
+    (if (empty? v) default v)))
+
+(defn parse-peers [spec]
+  (reduce (fn [m part]
+            (let [[id-s host port-s] (str/split part #":")]
+              (assoc m (read-string id-s) [host (read-string port-s)])))
+          {}
+          (remove str/blank? (str/split spec #","))))
+
+(defn run-node! []
+  (let [id (read-string (env-str "RAFT_NODE_ID" "1"))
+        peers-spec (env-str "RAFT_PEERS" "1:127.0.0.1:9601,2:127.0.0.1:9602,3:127.0.0.1:9603")
+        wal-path (env-str "RAFT_WAL_PATH" (str "/tmp/raft-cli-" id ".wal"))
+        status-file (env-str "RAFT_STATUS_FILE" (str "/tmp/raft-cli-" id ".status"))
+        cmd-file (env-str "RAFT_CMD_FILE" "")
+        max-ticks (read-string (env-str "RAFT_RUN_TICKS" "120"))
+        token-s (env-str "RAFT_TOKEN" "")
+        token (if (empty? token-s) nil token-s)
+        addrs (parse-peers peers-spec)
+        peer-ids (vec (sort (keys addrs)))
+        init-state (core/new-state id peer-ids)
+        recovered (storage/recover-state! wal-path init-state)
+        my-addr {id (get addrs id)}
+        net (let [n (transport/tcp-network my-addr {:token token})]
+              (assoc n :addresses addrs))
+        srv (server/new-server id peer-ids net {:state recovered
+                                                :election-timeout (+ 400 (* 120 id))})
+        prev-state (atom recovered)
+        submitted (atom false)
+        noop-term (atom 0)]
+    (metrics/log-event! :info id :node-start {:peers peer-ids :term (:current-term recovered)
+                                              :commit (:commit-index recovered)})
+    (loop [i 0]
+      (when (< i max-ticks)
+        (transport/poll! net)
+        (server/tick! srv)
+        (server/receive! srv)
+        ;; Raft §8: on winning a new term, append a blank no-op (command 0) so
+        ;; any committed entries from prior terms commit immediately in this term.
+        (when (server/leader? srv)
+          (let [s (deref (:state srv))]
+            (when (not= (deref noop-term) (:current-term s))
+              (reset! noop-term (:current-term s))
+              (server/submit! srv 0))))
+        (when (and (not (deref submitted))
+                   (not (empty? cmd-file))
+                   (server/leader? srv)
+                   (>= (:commit-index (deref (:state srv))) 1)
+                   (durable/file-exists? cmd-file))
+          (let [raw (slurp cmd-file)
+                lines (remove str/blank? (str/split-lines raw))]
+            (doseq [ln lines]
+              (server/submit! srv (read-string ln)))
+            (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state srv))))})
+            (reset! submitted true)))
+        (let [cur (deref (:state srv))]
+          (when (not= cur (deref prev-state))
+            (storage/persist-delta! wal-path (deref prev-state) cur)
+            (reset! prev-state cur)))
+        (when (zero? (mod i 10))
+          (let [s (deref (:state srv))
+                kv (server/kv-state srv)
+                txt (pr-str {:id id :role (:role s) :term (:current-term s)
+                             :commit (:commit-index s) :log-len (count (:log s))
+                             :kv kv :cmds (core/committed-commands-vec s)})]
+            (cpp/raft_write_text_atomic status-file txt (count txt))))
+        (cpp/raft_tcp_sleep 15)
+        (recur (inc i))))
+    (let [s (deref (:state srv))
+          kv (server/kv-state srv)
+          txt (pr-str {:id id :role (:role s) :term (:current-term s)
+                       :commit (:commit-index s) :kv kv
+                       :cmds (core/committed-commands-vec s)})]
+      (cpp/raft_write_text_atomic status-file txt (count txt)))
+    (transport/close-network! net)
+    (metrics/log-event! :info id :node-stop {:commit (:commit-index (deref (:state srv)))})))

@@ -92,7 +92,7 @@
       (cpp/raft_tcp_close fd)))
   (swap! (:clients net) dissoc pair)
   (when (:backoff net)
-    (let [now (cpp/jank.runtime.current_time)
+    (let [now (quot (cpp/jank.runtime.current_time) 1000000)
           prev (get (deref (:backoff net)) pair {:fails 0 :next-try 0})
           fails (inc (:fails prev))
           delay-ms (min 500 (* 10 fails))]
@@ -102,7 +102,7 @@
   (if-let [b (:backoff net)]
     (let [entry (get (deref b) pair)]
       (or (nil? entry)
-          (>= (cpp/jank.runtime.current_time) (:next-try entry))))
+          (>= (quot (cpp/jank.runtime.current_time) 1000000) (:next-try entry))))
     true))
 
 (defn send! [net from to msg]
@@ -195,28 +195,27 @@
                           (cpp/raft_tcp_poll_clear)
                           (doseq [fd fds] (cpp/raft_tcp_poll_add fd))
                           (let [r (cpp/raft_tcp_poll_wait 0)]
-                            (if (pos? r)
-                              (loop [i 0 acc []]
-                                (if (< i (count fds))
-                                  (if (= 1 (cpp/raft_tcp_poll_ready i))
-                                    (recur (inc i) (conj acc (nth fds i)))
-                                    (recur (inc i) acc))
-                                  acc))
-                              []))))]
+                            (loop [i 0 acc []]
+                              (if (< i (count fds))
+                                (if (= 1 (cpp/raft_tcp_poll_ready i))
+                                  (recur (inc i) (conj acc (nth fds i)))
+                                  (recur (inc i) acc))
+                                acc)))))]
         (reduce
           (fn [n fd]
-            (let [data (if tls?
-                         (cpp/raft_tls_poll fd)
-                         (cpp/raft_tcp_recv fd))]
-              (if (empty? data)
-                n
-                (let [msg (safe-read-msg data)
-                      expected-to (get conns fd)]
-                  (if (and msg
-                           (auth-ok? net msg)
-                           (or (nil? expected-to) (= expected-to (:to msg))))
-                    (do (enqueue! net (:to msg) msg) (inc n))
-                    n)))))
+            (loop [cnt n]
+              (let [data (if tls?
+                           (cpp/raft_tls_poll fd)
+                           (cpp/raft_tcp_recv fd))]
+                (if (empty? data)
+                  cnt
+                  (let [msg (safe-read-msg data)
+                        expected-to (get conns fd)]
+                    (if (and msg
+                             (auth-ok? net msg)
+                             (or (nil? expected-to) (= expected-to (:to msg))))
+                      (do (enqueue! net (:to msg) msg) (recur (inc cnt)))
+                      (recur cnt)))))))
           0
           ready-fds)))
     0))

@@ -3,16 +3,18 @@
   (:require [raft.core :as core]
             [raft.cluster :as cluster]
             [raft.protocol :as protocol]
+            [raft.ops :as ops]
+            [raft.metrics :as metrics]
             [raft.sm :as sm]
             [raft.transport :as transport]
             [raft.storage :as storage]))
 
 (defn default-clock []
-  (cpp/jank.runtime.current_time))
+  (quot (cpp/jank.runtime.current_time) 1000000))
 
 (defn new-server [id peers net opts]
   (let [clock (or (:clock opts) default-clock)
-        timeout (+ 150 (mod (+ (* 37 id) (clock)) 100))]
+        timeout (or (:election-timeout opts) (+ 150 (mod (+ (* 37 id) (clock)) 100)))]
     {:id id
      :peers (vec peers)
      :net net
@@ -22,6 +24,8 @@
      :state (atom (or (:state opts) (core/new-state id peers)))
      :pre-vote (atom (protocol/empty-pre-vote))
      :snap-stream (atom (protocol/empty-snapshot-stream))
+     :learners (atom (vec (or (:learners opts) [])))
+     :metrics (metrics/new-metrics id)
      :election-deadline (atom (+ (clock) timeout))
      :election-timeout timeout
      :next-heartbeat (atom (clock))}))
@@ -181,6 +185,17 @@
         (reset-deadline! server)
         (persist! server)))
 
+    :timeout-now
+    (let [old (deref (:state server))
+          s2 (ops/handle-timeout-now old msg)]
+      (when (not= s2 old)
+        (reset! (:state server) s2)
+        (reset-deadline! server)
+        (persist! server)
+        (if (= (:role s2) :leader)
+          (broadcast-append! server)
+          (broadcast-vote! server))))
+
     (handle! server msg))
   nil)
 
@@ -260,6 +275,44 @@
 
 (defn kv-state [server]
   (sm/state-kv (deref (:state server))))
+
+(defn transfer-leadership! [server target]
+  (let [s (deref (:state server))]
+    (if (ops/can-transfer-leadership? s target)
+      (do
+        (metrics/inc-counter! (:metrics server) :transfers-started)
+        (send! server target (ops/timeout-now-msg s target))
+        true)
+      false)))
+
+(defn add-learner! [server peer]
+  (let [s (deref (:state server))
+        ls (ops/add-learner s (deref (:learners server)) peer)]
+    (reset! (:learners server) ls)
+    ls))
+
+(defn promote-learner! [server peer]
+  (let [r (ops/promote-learner (deref (:state server)) (deref (:learners server)) peer)]
+    (when (:promoted r)
+      (reset! (:state server) (:state r))
+      (reset! (:learners server) (:learners r))
+      (persist! server)
+      (broadcast-append! server))
+    (:promoted r)))
+
+(defn submit-batch! [server cmds]
+  (let [s (deref (:state server))]
+    (if (= (:role s) :leader)
+      (do
+        (reset! (:state server) (ops/append-batch s cmds))
+        (metrics/inc-counter! (:metrics server) :batches-submitted)
+        (persist! server)
+        (broadcast-append! server)
+        true)
+      false)))
+
+(defn metrics-prometheus [server]
+  (metrics/render-prometheus server))
 
 (defn committed-commands [server]
   (let [s (deref (:state server))]
