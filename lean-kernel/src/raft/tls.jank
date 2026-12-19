@@ -19,6 +19,8 @@
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
 
+static constexpr uint32_t RAFT_TLS_MAX_FRAME_BYTES = 4u * 1024u * 1024u;
+
 struct raft_tls_conn {
   int fd;
   bool server;
@@ -148,15 +150,19 @@ static void raft_tls_flush(long ssl_) {
 }
 
 extern \"C\" long raft_tls_send(long ssl_, const char* data, long len) {
+  if(len <= 0 || (uint64_t)len > RAFT_TLS_MAX_FRAME_BYTES) return -EMSGSIZE;
   auto it = raft_tls_conns.find(ssl_);
   if(it == raft_tls_conns.end() || it->second.failed) return -1;
+  if(it->second.out.size() + (size_t)len + 4 > (size_t)RAFT_TLS_MAX_FRAME_BYTES * 2) {
+    return -ENOBUFS;
+  }
   uint32_t n = htonl((uint32_t)len);
   char header[4];
   memcpy(header, &n, 4);
   it->second.out.append(header, 4);
   it->second.out.append(data, (size_t)len);
   raft_tls_flush(ssl_);
-  return len;
+  return it->second.failed ? -1 : len;
 }
 
 extern \"C\" jank::runtime::object_ref raft_tls_poll(long ssl_) {
@@ -181,6 +187,11 @@ extern \"C\" jank::runtime::object_ref raft_tls_poll(long ssl_) {
   raft_tls_flush(ssl_);
   char tmp[4096];
   while(true) {
+    if(c.in.size() > (size_t)RAFT_TLS_MAX_FRAME_BYTES + 4) {
+      c.failed = true;
+      c.in.clear();
+      return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+    }
     int n = SSL_read(ssl, tmp, sizeof(tmp));
     if(n > 0) { c.in.append(tmp, (size_t)n); continue; }
     int e = SSL_get_error(ssl, n);
@@ -195,7 +206,12 @@ extern \"C\" jank::runtime::object_ref raft_tls_poll(long ssl_) {
   uint32_t n = 0;
   memcpy(&n, c.in.data(), 4);
   n = ntohl(n);
-  if(c.in.size() < 4 + n) {
+  if(n == 0 || n > RAFT_TLS_MAX_FRAME_BYTES) {
+    c.failed = true;
+    c.in.clear();
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+  }
+  if(c.in.size() < 4 + (size_t)n) {
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   }
   std::string out = c.in.substr(4, n);

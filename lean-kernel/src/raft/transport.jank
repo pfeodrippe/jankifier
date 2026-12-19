@@ -1,8 +1,11 @@
 (ns raft.transport
-  "Pluggable message transport. Memory transport is deterministic; TCP uses
-  length-prefixed EDN frames and nonblocking sockets."
+  "Hardened pluggable message transport. Memory transport is deterministic; TCP
+  and mTLS transports enforce bounded frame sizes (4 MiB), safe EDN decoding,
+  recipient binding on accepted sockets, authentication tokens, and automatic
+  dead-socket eviction with bounded reconnect backoff."
   (:require [raft.tcp]
-            [raft.tls]))
+            [raft.tls]
+            [raft.wire :as wire]))
 
 (cpp/raw "#include <jank/runtime/core/make_box.hpp>")
 
@@ -19,17 +22,18 @@
 (defn tcp-network
   ([addresses] (tcp-network addresses {}))
   ([addresses opts]
-  (let [listeners (into {}
-                        (map (fn [[id [host port]]]
-                               [id (cpp/raft_tcp_listen port)])
-                             addresses))]
-    {:kind :tcp
-     :addresses addresses
-     :listeners (atom listeners)
-     :connections (atom {})
-     :clients (atom {})
-     :inbox (atom {})
-     :token (:token opts)})))
+   (let [listeners (into {}
+                         (map (fn [[id [host port]]]
+                                [id (cpp/raft_tcp_listen port)])
+                              addresses))]
+     {:kind :tcp
+      :addresses addresses
+      :listeners (atom listeners)
+      :connections (atom {})
+      :clients (atom {})
+      :backoff (atom {})
+      :inbox (atom {})
+      :token (:token opts)})))
 
 (defn tls-network [addresses opts]
   (let [cert (:cert opts)
@@ -49,7 +53,9 @@
      :listeners (atom listeners)
      :connections (atom {})
      :clients (atom {})
-     :inbox (atom {})}))
+     :backoff (atom {})
+     :inbox (atom {})
+     :token (:token opts)}))
 
 (defn enqueue! [net to msg]
   (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
@@ -78,29 +84,79 @@
       (enqueue! net to (assoc msg :from from :to to :auth (:token net))))
     deliver?))
 
+(defn- evict-client! [net pair fd tls?]
+  (when (and fd (pos? fd))
+    (if tls?
+      (cpp/raft_tls_close fd)
+      (cpp/raft_tcp_close fd)))
+  (swap! (:clients net) dissoc pair)
+  (when (:backoff net)
+    (let [now (cpp/jank.runtime.current_time)
+          prev (get (deref (:backoff net)) pair {:fails 0 :next-try 0})
+          fails (inc (:fails prev))
+          delay-ms (min 500 (* 10 fails))]
+      (swap! (:backoff net) assoc pair {:fails fails :next-try (+ now delay-ms)}))))
+
+(defn- backoff-ready? [net pair]
+  (if-let [b (:backoff net)]
+    (let [entry (get (deref b) pair)]
+      (or (nil? entry)
+          (>= (cpp/jank.runtime.current_time) (:next-try entry))))
+    true))
+
 (defn send! [net from to msg]
   (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
     (let [pair [from to]
           clients (:clients net)
           tls? (= (:kind net) :tls)
-          fd (or (get (deref clients) pair)
-                 (let [[host port] (get (:addresses net) to)
-                       c (if tls?
-                           (cpp/raft_tls_connect (:client-ctx net) host port)
-                           (cpp/raft_tcp_connect host port))]
-                   (when (pos? c) (swap! clients assoc pair c))
-                   c))]
+          existing (get (deref clients) pair)
+          existing (if (and tls? existing (pos? existing)
+                            (= 1 (cpp/raft_tls_failed existing)))
+                     (do (evict-client! net pair existing true) nil)
+                     existing)
+          fd (or existing
+                 (when (backoff-ready? net pair)
+                   (when-let [[host port] (get (:addresses net) to)]
+                     (let [c (if tls?
+                               (cpp/raft_tls_connect (:client-ctx net) host port)
+                               (cpp/raft_tcp_connect host port))]
+                       (if (pos? c)
+                         (do
+                           (swap! clients assoc pair c)
+                           (when (:backoff net)
+                             (swap! (:backoff net) dissoc pair))
+                           c)
+                         (do
+                           (evict-client! net pair nil tls?)
+                           nil))))))]
       (if (and fd (pos? fd))
         (let [data (pr-str (assoc msg :from from :to to :auth (:token net)))
-              n (if tls?
-                  (cpp/raft_tls_send fd data (count data))
-                  (cpp/raft_tcp_send fd data (count data)))]
-          (pos? n))
+              dlen (count data)]
+          (if (not (wire/frame-size-ok? dlen))
+            false
+            (let [n (if tls?
+                      (cpp/raft_tls_send fd data dlen)
+                      (cpp/raft_tcp_send fd data dlen))]
+              (if (pos? n)
+                true
+                (do
+                  (evict-client! net pair fd tls?)
+                  false)))))
         false))
     (memory-send! net from to msg)))
 
 (defn auth-ok? [net msg]
-  (or (nil? (:token net)) (= (:token net) (:auth msg))))
+  (and (map? msg)
+       (wire/valid-msg-type? msg)
+       (or (nil? (:token net)) (= (:token net) (:auth msg)))))
+
+(defn safe-read-msg [data]
+  (if (not (wire/frame-size-ok? (count data)))
+    nil
+    (try
+      (let [v (read-string data)]
+        (if (map? v) v nil))
+      (catch cpp/jank.runtime.object_ref e nil))))
 
 (defn take! [net id]
   (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
@@ -120,28 +176,48 @@
 
 (defn poll! [net]
   (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
-    (do
+    (let [tls? (= (:kind net) :tls)]
       (doseq [[id lfd] (deref (:listeners net))]
         (loop []
-          (let [fd (if (= (:kind net) :tls)
+          (let [fd (if tls?
                      (cpp/raft_tls_accept lfd (:server-ctx net))
                      (cpp/raft_tcp_accept lfd))]
             (when (pos? fd)
               (swap! (:connections net) assoc fd id)
               (recur)))))
-      (let [fds (distinct (concat (keys (deref (:connections net)))
+      (let [conns (deref (:connections net))
+            fds (distinct (concat (keys conns)
                                   (vals (deref (:clients net)))))]
         (reduce
           (fn [n fd]
-            (let [data (if (= (:kind net) :tls)
+            (let [data (if tls?
                          (cpp/raft_tls_poll fd)
                          (cpp/raft_tcp_recv fd))]
               (if (empty? data)
                 n
-                (let [msg (read-string data)]
-                  (if (auth-ok? net msg)
+                (let [msg (safe-read-msg data)
+                      expected-to (get conns fd)]
+                  (if (and msg
+                           (auth-ok? net msg)
+                           (or (nil? expected-to) (= expected-to (:to msg))))
                     (do (enqueue! net (:to msg) msg) (inc n))
                     n)))))
           0
           fds)))
     0))
+
+(defn close-network! [net]
+  (when (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (let [tls? (= (:kind net) :tls)]
+      (doseq [[_ fd] (deref (:connections net))]
+        nil)
+      (doseq [fd (keys (deref (:connections net)))]
+        (if tls? (cpp/raft_tls_close fd) (cpp/raft_tcp_close fd)))
+      (doseq [[_ fd] (deref (:clients net))]
+        (if tls? (cpp/raft_tls_close fd) (cpp/raft_tcp_close fd)))
+      (doseq [[_ lfd] (deref (:listeners net))]
+        (cpp/raft_tcp_close lfd))
+      (when tls?
+        (cpp/raft_tls_free_ctx (:server-ctx net))
+        (cpp/raft_tls_free_ctx (:client-ctx net)))))
+  nil)
