@@ -1275,14 +1275,16 @@ Implemented in `src/jank2lean/env.jank` and verified end-to-end in `src/raft/pro
 - **Built-in Elle rw-register linearizability oracle:** `elle-replay-sound`, `raft-kv-cross-node-linearizable`, and `raft-readindex-kv-linearizable` prove end-to-end Raft KV linearizability across crashes, snapshots, dynamic membership changes, and ReadIndex reads, paired with Lean-side `l/search!` stale-read falsification.
 
 ### 11.3 `jank2lean` Platform Polish, Speed & Language Coverage
-1. **Portable packaging — Done:** parameterized `build-dylib.sh` (`JANK_DIR`, `LEAN_DIR`, `LEAN_SRC_DIR`, `LLVM_PREFIX`, `LLVM_CELLAR`, `HOMEBREW_PREFIX`, `SDKROOT`) with local defaults.
-2. **Fast CI & caching:**
-   - **Done:** Content-addressed on-disk check cache in `JankHost.lean` (`target/lean-cache/checks/`, exact byte-equality verified on `.key` + `.edn`, keyed by `Lean.versionString`, imported `.olean` fingerprints, shared prelude, and canonical Lean blocks; bypassed with `JANK2LEAN_NO_DISK_CACHE=1` or `./tools/prove-all.sh --no-cache`). Warm `./tools/prove-all.sh` hits 769/770 checks (only `runtime-checks-isolated` bypasses by design), cutting total runtime from **774s → 496s** (`membership_safety.jank` 138.7s → 43.8s, `commit_safety.jank` 67.9s → 26.1s, `client_safety.jank` 42.5s → ~10s).
-   - **Next:** The remaining ~496s on a warm run is jank-side JIT compilation + re-translating shared IR/lemmas into Lean strings (~4.5s per 325-lemma theorem). Caching translated lemma/def strings in `runtime.jank`, persisting `.olean` modules for partial-edit reuse, and parallelizing independent manifest files across workers will cut warm runs toward <60s.
+1. **Portable packaging & external-repo adoption:**
+   - **Done:** parameterized `build-dylib.sh` (`JANK_DIR`, `LEAN_DIR`, `LEAN_SRC_DIR`, `LLVM_PREFIX`, `LLVM_CELLAR`, `HOMEBREW_PREFIX`, `SDKROOT`) with local defaults.
+   - **Next:** package `jank2lean` (including `jank2lean.env`) and `raft` as clean reusable libraries installable/consumable from external jank repos against stock Lean 4 + stock jank, with a quickstart template showing how to plug any stateful jank service into `jank2lean.env` (`ideal` → `lossy-network` → `crash-stop` → `adversarial` + Elle).
+2. **Fast CI & caching (~8 min → <60s warm):**
+   - **Done:** Content-addressed on-disk check cache in `JankHost.lean` (`target/lean-cache/checks/`, exact byte-equality verified on `.key` + `.edn`, keyed by `Lean.versionString`, imported `.olean` fingerprints, shared prelude, and canonical Lean blocks; bypassed with `JANK2LEAN_NO_DISK_CACHE=1` or `./tools/prove-all.sh --no-cache`).
+   - **Next:** cache translated IR/lemma Lean strings in `runtime.jank` (avoid re-serializing ~800 KB Lean files just to hit the disk cache), persist `.olean` proof modules for single-lemma incremental reuse, and parallelize independent manifest files across CPU cores in `./tools/prove-all.sh`.
 3. **Remaining language & C++ coverage (`SUPPORT.md`):**
-   - Protocols/multimethods and user datatypes (`defrecord` / `deftype` / `reify`).
+   - Protocols, multimethods, and user datatypes (`defrecord` / `deftype` / `reify`).
    - Close remaining soundness edges (e.g., `UPSTREAM.md` #2 loop-local float truncation).
-   - Deeper C++ interop modeling (RAII/destructors, heap pointer aliasing) and concurrency/fairness scheduler models.
+   - Deeper C++ interop modeling (RAII/destructors, heap pointer aliasing) and concurrency/fairness scheduler models (unbounded liveness under weak/strong fairness beyond bounded crash-free schedules).
 
 ### 11.4 Binary Codec & Provable Performance
 Replace EDN (`pr-str` / `read-string`) on the wire and WAL hot paths and mathematically prove algorithmic, byte-size, write-amplification, and step-count bounds directly in Lean 4 via `jank2lean`:
@@ -1295,9 +1297,19 @@ Replace EDN (`pr-str` / `read-string`) on the wire and WAL hot paths and mathema
    - Upgrade `transport.jank` from sequential per-FD polling to a batched `poll()` / `kqueue` readiness loop across all sockets.
 3. **Message, Write-Amplification & Resource Complexity Proofs (`src/raft/proof/perf_bounds.jank`):**
    - Prove `ReadIndex` appends **0 log entries** and writes **0 WAL bytes**; rejected `PreVote` causes **0 term bumps** and **0 disk writes**; each broadcast sends at most $|\text{peers}| - 1$ messages; WAL term/vote/commit deltas have $O(1)$ write amplification regardless of log length.
-   - Upgrade core log/commit indices from `:i32` to `:i64` if unbounded $> 2^{31}-1$ action runs are needed.
-4. **Native Microbenchmarks & Multi-Process Chaos Soak:**
-   - Pair the Lean worst-case complexity proofs with native compiled jank/C++ microbenchmarks (encode/decode MB/s, WAL ops/s, commits/s over TCP/mTLS) and a multi-process `SIGKILL` + network-partition chaos soak verified by Elle.
+4. **Native Microbenchmarks:**
+   - Pair the Lean worst-case complexity proofs with native compiled jank/C++ microbenchmarks (encode/decode MB/s, WAL ops/s, commits/s over TCP/mTLS).
+
+### 11.5 Operational Raft Features & Multi-Process Chaos
+1. **64-bit Log & Commit Indices (`:i64`):**
+   - Upgrade `Entry.index`, `commit-index`, `snapshot-index`, and RPC index fields from `:i32` to `:i64`, removing the $2^{31}-1$ action/entry bound for long-lived clusters while keeping all consensus safety and liveness proofs `:ok`.
+2. **Advanced Operational Protocol Features (with proofs):**
+   - **Leadership transfer (`TimeoutNow`, Ongaro PhD §3.10):** graceful zero-downtime leader handoff for rolling restarts and maintenance, proved to preserve Election Safety and Leader Completeness.
+   - **Non-voting learner nodes:** replicate logs/snapshots to a joining server before promoting it to a voting member so slow catch-up never stalls quorums.
+   - **`AppendEntries` pipelining & batching:** in-flight batched replication without breaking Log Matching or Commit Safety.
+3. **Production Ops Tooling & Multi-Process Chaos Runner:**
+   - Standalone node CLI / config loader, structured logging & Prometheus-style metrics hooks (term, role, commit/applied lag, WAL fsync latency, peer RTT).
+   - Real multi-process & multi-host `SIGKILL` + network-partition + disk-fault chaos runner verified end-to-end by Elle.
 
 ---
 
