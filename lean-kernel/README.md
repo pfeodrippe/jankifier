@@ -10,6 +10,18 @@ Normal theorem code is jank data: specs are ordinary `defn`s, and proofs are mac
 as `tactics`, `intro`, `induction`, `have`, `simp`, `rw`, and `omega`. No `clojure.core`
 changes are made, and no theorem call takes a file path.
 
+## The engineer's mental model
+
+| Prover concept | What it is to an engineer | API |
+|---|---|---|
+| Theorem | A test that covers **all** inputs, not a few examples | `l/defthm` |
+| Search before proof | Lean looks for a counterexample in the model of your code | `l/search!` |
+| Unsolved goal | The failing assertion: what is left to show, in your own names | `l/goals` |
+| Explanations & taxonomy | Structured `:reason` / `:hint` and jank-mapped diagnostics | `l/explain` |
+| The model | What the prover thinks your function is (with its assumptions) | `l/model`, `l/lean` |
+| Proof status | A test runner / CI table; only changed slices are re-checked | `l/status`, `l/stale` |
+| Lemma | A helper function: prove it once, reuse it everywhere | `l/deflemma`, `:uses`, `l/deps`, `l/users` |
+
 ## REPL
 
 ```clojure

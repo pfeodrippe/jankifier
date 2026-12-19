@@ -1,0 +1,50 @@
+# jank2lean & lean-kernel Conventions
+
+Hard-won rules for writing jank code, proofs, and translator changes in `lean-kernel/`.
+Follow these strictly on every change.
+
+## 1. Use `jank2lean`, NOT new `.lean` files
+
+- **Never add new `.lean` files** for models, interpreters, specifications, or proofs.
+  Write them in `.jank` and prove them with `jank2lean` (`l/defthm`, `l/deflemma`, `l/defprop`).
+- Existing `.lean` files exist **only** where Lean must host the process or FFI boundary:
+  - `JankHost.lean` — in-process Lean 4 elaborator, axiom auditor, and content-addressed disk cache.
+  - `JankProve.lean`, `tools/JankTry.lean`, `JankRepl.lean`, `JankNRepl.lean`, `JankHot.lean`, `JankRun.lean` — thin Lean entry points that load `libjank_embed.dylib` and evaluate `.jank` files.
+  - `LeanLibDemo.lean` / `JankLeanLib.lean` — minimal fixture testing external `.olean` imports.
+- **Never edit `.lean` files to add a new `.jank` suite.** Add new suites to `tools/manifest.txt` (shared by `JankProve.lean` and `tools/prove-parallel.py`) and `tools/expected-status.txt`.
+- **Avoid `l/raw-tactic`** unless explicitly testing the escape hatch itself (`src/track_f_run.jank`). If a proof needs a Lean tactic or library lemma that `jank2lean` doesn't expose yet, add it properly to `src/lean/*.jank` or `src/jank2lean/runtime.jank`.
+
+## 2. Write idiomatic Clojure/jank — never overfit code to Lean
+
+- **Use `cond` and `case`**, never deeply nested `(if ... (if ... (if ...)))` pyramids.
+  `jank2lean` translates `cond` and keyword/integer `case` directly from analyzer IR (see `src/kw_case_run.jank`, `src/jank2lean/ir.jank`).
+- **Improve the translator instead of contorting user code.** When idiomatic jank fails to translate cleanly, fix `src/jank2lean/runtime.jank` / `schema.jank` rather than rewriting application code in unnatural ways.
+- **Use Mathlib / Lean core lemmas via `deflean` (`src/lean/*.jank`)** instead of re-proving standard library facts.
+- **Never use quoted list-building (`(list 'jank2lean/forall ...)`)** to build theorem statements — use `l/defclaim`, `l/defprop`, `l/deflemma`, and `l/defthm` directly.
+
+## 3. One canonical DSL syntax — zero fallbacks
+
+- **Signatures are ALWAYS vector pairs:** `[[x :nat] [xs [:vec :i32]] [h (pred x)]]` in `defschema`, `defthm`, `deflemma`, `defprop`, `defspec`, `defclaim`, and `try-prove`.
+  - Pairs whose second element is a type form bind variables; pairs whose second element is a proposition form bind named hypotheses.
+  - Flat signatures (`[x :nat]`) are **refused**.
+  - Inner expression binders (`l/forall`, `l/exists`, `l/obtain`, `let`, `loop`) stay flat like Clojure's `let`.
+- **Options are ALWAYS one optional trailing map:** `{:proof [...] :by ... :uses [...] :trust ...}` (omitted when `l/auto` closes the goal).
+  - Flattened keyword options (`:proof [...]` outside a map) and `:given`/`:when` syntax are **refused**.
+- **No duplicate aliases or silent fallbacks.** Do not add compatibility fallbacks that accept rejected syntax.
+- **Proof namespaces must be REPL-friendly and side-effect free on load:** `defthm` / `deflemma` define inspectable values without executing Lean on load; put runnable verification scripts in `*_run.jank` files or inside `(comment ...)`.
+
+## 4. Soundness, axioms, and non-vacuity
+
+- **Standard Lean axioms only** (`[propext, Classical.choice, Quot.sound]`, zero `sorry`) by default.
+  - `native_decide` / `bv_decide` are rejected by default (`:reason :axiom-violation`) and allowed only under explicit `{:trust #{:native}}`, which is recorded in `:assumptions`.
+- **Every major proof suite must include mutation / negative tests** (`:error` on buggy mutants or counterexample witnesses) to prove theorems are non-vacuous.
+- **Watch jank's integer semantics (`UPSTREAM.md` #1):** `(+ i32 i32)` wraps at 32 bits (`small_integer`); use `(inc x)` or explicit width schemas (`:u32`/`:u64`/`:nat`) and verify with `l/check-return-range!` and differential conformance tests (`diff_conformance_run.jank`, `diff_corpus_run.jank`).
+- **Use `[:maybe T]` (`Option T`) for genuinely nilable values** instead of relying on nil-defaulting; `nil?`/`some?` on non-`Option` types is rejected with `:reason :soundness`.
+
+## 5. Practical Lean 4 / `jank2lean` gotchas
+
+- **Always use the project's stage1 Lean binary** (`/Users/pfeodrippe/dev/lean4/build/release/stage1/bin/lean`), not a different `lean` on `$PATH`, when rebuilding `JankHost.olean` or running `./tools/prove.sh` / `./tools/prove-all.sh`.
+- **Run `./tools/prove-all.sh --jobs 6`** for full verification (uses the content-addressed on-disk check cache in `target/lean-cache` and cleans `/tmp/raft-*` automatically).
+- **Never leak `/tmp/raft-*` scratch directories** or leave large build caches around; check disk space if builds fail.
+- **Never file upstream issues to `jank-lang/jank`** — document jank compiler/runtime findings in `lean-kernel/UPSTREAM.md` only.
+- **Push only to `origin/lean-kernel/sound-fast-general`** unless explicitly instructed otherwise.

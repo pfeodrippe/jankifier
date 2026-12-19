@@ -579,12 +579,30 @@
 (def soundness-map-eq-msg
   "soundness: equality on a value that contains a map (a nested map, or a struct with a map field) is not modeled: jank map equality ignores entry order, the model's association lists do not")
 
+(defn option-type?
+  "True when Lean type string `t` is an `Option ...` from schema `[:maybe T]`."
+  [t]
+  (and (string? t) (str/starts-with? t "Option ")))
+
+(defn option-inner
+  "Inner Lean type string of `Option T`."
+  [t]
+  (when (option-type? t)
+    (let [s (subs t 7)]
+      (if (and (str/starts-with? s "(") (str/ends-with? s ")"))
+        (subs s 1 (dec (count s)))
+        s))))
+
 (defn nil-for [env]
-  (if (or (= (:expect env) "Unit") (= (:ret env) "Unit"))
-    "()"
-    (do
-      (note-nil-default! "nil literal is read as 0/False")
-      (if (= (:ret env) "Prop") "False" "0"))))
+  (cond
+    (or (option-type? (:expect env)) (option-type? (:ret env)))
+      "none"
+    (or (= (:expect env) "Unit") (= (:ret env) "Unit"))
+      "()"
+    :else
+      (do
+        (note-nil-default! "nil literal is read as 0/False")
+        (if (= (:ret env) "Prop") "False" "0"))))
 
 (declare strict-names?)
 
@@ -1140,13 +1158,22 @@
               (str "(" gn (reduce (fn [acc a] (str acc " " (expr->lean a env))) "" lead) ")"))))))))
 
 (defn fn-value-ret-type
-  "The result type of a model function or defspec named as a value."
+  "The result type of a model function, defspec, or bound function-typed parameter."
   [f env arity]
-  (when (and (symbol? f) (not (contains-sym? f (:bound env))))
-    (if-let [sp (spec-of-sym f env)]
-      (if (= (:ret sp) "Prop") "Prop" (schema/lean-type-name (:ret sp)))
-      (when-let [key (resolved-key f (:ns env))]
-        (schema/lean-ret-hint key arity)))))
+  (when (symbol? f)
+    (if (contains-sym? f (:bound env))
+      (when-let [lt (get (:local-types env) (name f))]
+        (let [s (str/trim lt)
+              s (if (and (str/starts-with? s "(") (str/ends-with? s ")"))
+                  (subs s 1 (dec (count s)))
+                  s)
+              parts (str/split s #" → ")]
+          (when (> (count parts) arity)
+            (str/join " → " (drop arity parts)))))
+      (if-let [sp (spec-of-sym f env)]
+        (if (= (:ret sp) "Prop") "Prop" (schema/lean-type-name (:ret sp)))
+        (when-let [key (resolved-key f (:ns env))]
+          (schema/lean-ret-hint key arity))))))
 
 (defn form-fn-value->lean
   ([f env] (form-fn-value->lean f env nil))
@@ -1532,7 +1559,12 @@
           (= opn "pos?") (str "(0 < " (expr->lean (first args) env) ")")
           (= opn "neg?") (str "(" (expr->lean (first args) env) " < 0)")
           (or (= opn "nil?") (= opn "some?"))
-            (unsupported! "soundness: nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
+            (let [arg (first args)
+                  arg-t (infer-type arg (dissoc env :expect))]
+              (if (option-type? arg-t)
+                (str "(" (if (= opn "nil?") "Option.isNone" "Option.isSome")
+                     " " (expr->lean arg (dissoc env :expect)) ")")
+                (unsupported! "soundness: nil is not modeled: nil?/some? cannot be translated soundly on non-Option values (a comparison with 0 disagrees with jank, where (nil? 0) is false); use [:maybe T] for nilable values")))
           (and (or (= opn "inc") (= opn "dec")) (math-expr? (first args) env))
             (str "(" (expr->lean (first args) env) (if (= opn "inc") " + 1)" " - 1)"))
           (and (contains? #{"+" "-" "*"} opn) (seq args) (every? (fn [a] (math-expr? a env)) args))
@@ -1839,7 +1871,8 @@
               (= opn "bit-shift-left") (= opn "bit-shift-right") (= opn "unsigned-bit-shift-right"))
             (if (some (fn [a] (= "Int" (infer-type a env))) args) "Int" "Int32")
           :else (let [key (resolved-key op (:ns env))]
-                  (or (get (:types env) key)
+                  (or (fn-value-ret-type op env (count args))
+                      (get (:types env) key)
                       (schema/lean-ret-hint key (count (rest e)))
                       "Int32"))))
     :else "Int32"))
@@ -4771,8 +4804,13 @@
     (or (= op "int") (= op "long") (= op "double") (= op "float")
         (= op "char") (= op "bool") (= op "unsigned"))
       (ir-expr->lean (first args) env)
-    (or (= op "is_nil") (= op "is_some"))
-      (unsupported! "soundness: nil is not modeled: nil?/some? cannot be translated soundly (a comparison with 0 disagrees with jank, where (nil? 0) is false); use an explicit sentinel value (roadmap: [:maybe T] as Option)")
+    (or (= op "is_nil") (= op "is_some") (= op "nil?") (= op "some?"))
+      (let [arg (first args)
+            arg-t (ir-type arg (dissoc env :expect))]
+        (if (option-type? arg-t)
+          (str "(" (if (or (= op "is_nil") (= op "nil?")) "Option.isNone" "Option.isSome")
+               " " (ir-expr->lean arg (dissoc env :expect)) ")")
+          (unsupported! "soundness: nil is not modeled: nil?/some? cannot be translated soundly on non-Option values (a comparison with 0 disagrees with jank, where (nil? 0) is false); use [:maybe T] for nilable values")))
     :else nil)))
 
 
@@ -6319,7 +6357,9 @@
                  (assoc-in env2 [:local-types (name b)] ty)
                  env2)]
       (str "(let " (lean-ident (name b)) " := "
-           (if sty (ir-value->lean value (dissoc env :expect) sty) (ir-expr->lean value env))
+           (if sty
+             (ir-value->lean value (dissoc env :expect) sty)
+             (ir-expr->lean value (if (option-type? (:expect env)) (dissoc env :expect) env)))
            "; " (ir-let-bindings (rest pairs) body env2) ")"))))
 
 (defn ir-model-type [e env]
@@ -6449,13 +6489,24 @@
                (ir-expr->lean val env) " }; "
                (ir-expr->lean body (assoc env :dyn-expr local)) ")"))))))
 
+(defn maybe-wrap-some [code e env]
+  (if (and (option-type? (:expect env))
+           (not (nil? e))
+           (not (and (map? e) (= (get e "kind") "primitive_literal") (nil? (get e "data"))))
+           (not (option-type? (ir-type e (dissoc env :expect))))
+           (not= code "none")
+           (not (str/starts-with? code "(some "))
+           (not (str/starts-with? code "(Option.")))
+    (str "(some " code ")")
+    code))
+
 (defn ir-expr->lean [e env]
   (if (nil? e)
     (nil-for env)
     (let [kind (get e "kind")]
       (cond
         (= kind "local_reference")
-          (lean-ident (name (get e "name")))
+          (maybe-wrap-some (lean-ident (name (get e "name"))) e env)
 
         (or (= kind "var_deref") (= kind "var_ref"))
           (let [k (ir-var-key e env)
@@ -6467,14 +6518,18 @@
             (cond
               dyn? (str "(" dyn ")." dyn-field)
               field (ir-state-field-ref field env)
-              :else (ir-global-name (get e "qualified_name") env)))
+              :else (maybe-wrap-some (ir-global-name (get e "qualified_name") env) e env)))
 
         (or (= kind "primitive_literal") (= kind "cpp_literal"))
           ;; Constant collections ([] {} [1 2]) take the expected type.
           (let [d (get e "data")]
-            (if (and (coll? d) (:expect env))
-              (expr->lean d env (:expect env))
-              (expr->lean d env)))
+            (cond
+              (and (nil? d) (or (option-type? (:expect env)) (option-type? (:ret env))))
+                "none"
+              (and (coll? d) (:expect env))
+                (expr->lean d env (:expect env))
+              :else
+                (maybe-wrap-some (expr->lean d (if (option-type? (:expect env)) (dissoc env :expect) env)) e env)))
 
         (= kind "function")
           (ir-fn->lean e env)
@@ -6489,11 +6544,27 @@
         (= kind "if_")
           (if-let [nv (ir-map-normalized-value e)]
             (ir-expr->lean nv env)
-            (let [c (ir-expr->lean (get e "condition") env)
-                  t (ir-expr->lean (get e "then") env)
+            (let [ce (get e "condition")
+                  te (get e "then")
                   el (get e "else")
-                  e2 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
-              (str "(if " c " then " t " else " e2 ")")))
+                  cond-env (if (option-type? (:expect env)) (dissoc env :expect) env)
+                  cond-t (ir-type ce cond-env)
+                  c (ir-expr->lean ce cond-env)]
+              (if (option-type? cond-t)
+                ;; Handle Clojure `(or opt default)` -> `(if opt opt default)` when result is unwrapped T.
+                (if (and (map? ce) (map? te)
+                         (= (get ce "kind") "local_reference")
+                         (= (get te "kind") "local_reference")
+                         (= (get ce "name") (get te "name"))
+                         (not (option-type? (or (:expect env) (:ret env)))))
+                  (let [e2 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
+                    (str "(Option.getD " c " " e2 ")"))
+                  (let [t (ir-expr->lean te env)
+                        e2 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
+                    (str "(if (Option.isSome " c ") then " t " else " e2 ")")))
+                (let [t (ir-expr->lean te env)
+                      e2 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
+                  (str "(if " c " then " t " else " e2 ")")))))
 
         (= kind "letfn")
           (letfn-form->lean (get e "form") env)
@@ -6519,7 +6590,8 @@
                  (ir-call-args rest-args env) ")"))
 
         (= kind "cpp_builtin_operator_call")
-          (ir-cpp-builtin (get e "op") (get e "args") env)
+          (let [call-env (if (option-type? (:expect env)) (dissoc env :expect) env)]
+            (maybe-wrap-some (ir-cpp-builtin (get e "op") (get e "args") call-env) e env))
 
         (= kind "try_")
           (ir-try e env)
@@ -6610,21 +6682,27 @@
                     (let [[n v] asn] (str "(let " (lean-ident n) " := " v "; " (lean-ident n) ")"))
                     (unsupported! "reset! boundary")))
               allowed "()"
-              known known
-              :else (let [dyn (ir-dyn-arg e env)]
-                      (str "(" (if q (ir-call-name q args env)
-                                   (or local "unknown"))
-                           " " (ir-call-args args env)
-                           (if dyn (str dyn " ") "") ")")))))
+              known (maybe-wrap-some (if (option-type? (:expect env))
+                                       (ir-operator op args (dissoc env :expect))
+                                       known)
+                                     e env)
+              :else (let [call-env (if (option-type? (:expect env)) (dissoc env :expect) env)
+                          dyn (ir-dyn-arg e call-env)
+                          res (str "(" (if q (ir-call-name q args call-env)
+                                           (or local "unknown"))
+                                   " " (ir-call-args args call-env)
+                                   (if dyn (str dyn " ") "") ")")]
+                      (maybe-wrap-some res e env)))))
 
         (= kind "cpp_call")
-          (let [source (get e "source")
+          (let [call-env (if (option-type? (:expect env)) (dissoc env :expect) env)
+                source (get e "source")
                 args (get e "args")
                 vf (when (map? source) (get source "value_form"))
                 op (if vf (name vf) nil)
-                known (if op (ir-operator op args env) nil)]
+                known (if op (ir-operator op args call-env) nil)]
             (if known
-              known
+              (maybe-wrap-some known e env)
               (unsupported! (str "cpp operator " op))))
 
         (= kind "cpp_conversion")
@@ -7648,6 +7726,11 @@
       (= opn "grind-with")
         (let [ls (join-str ", " (map (fn [a] (simp-arg a env)) args))]
           [(if (empty? ls) "grind" (str "simp [" ls "]; grind")) env])
+      (= opn "raw-tactic")
+        [(str (first args)) env]
+      (= opn "cases-on")
+        (let [e (term->lean (first args) env)]
+          [(str "cases " e) env])
       (= opn "decide") ["decide" env]
       (= opn "assumption") ["assumption" env]
       (= opn "constructor") ["constructor" env]
@@ -7860,18 +7943,72 @@
                (when (:line st) {:line (:line st)})
                (when (:col st) {:col (:col st)}))))))
 
+(defonce named-sources (atom {}))
+(defonce named-checked-snapshots (atom {}))
+
+(defn dep-snapshot [deps]
+  (let [lookup (deref lookup-def-fn)]
+    (into {} (map (fn [k] [k (lookup k)]) deps))))
+
+(declare prove-runtime-with-imports!)
+
 (defn check-named!
   "Check a theorem or lemma map (from defthm/deflemma) as a stated theorem and
   record the result under its name."
   [t]
-  (let [prev (deref current-check-name)]
+  (let [prev (deref current-check-name)
+        trust (get t :trust)
+        allowed (if (and (set? trust) (contains? trust :native))
+                  #{:trust-native}
+                  #{})]
     (reset! current-check-name (:name t))
     (let [r (try
-              (assoc (prove-runtime! (:stmt t) (:proof t) (:ns t)) :name (:name t))
+              (assoc (prove-runtime-with-imports! nil "" (:stmt t) (:proof t) (:ns t) allowed)
+                     :name (:name t))
               (finally
                 (reset! current-check-name prev)))]
       (swap! named-results assoc (:name t) r)
+      (when (= :ok (:status r))
+        (swap! named-checked-snapshots assoc (:name t) (dep-snapshot (:dependencies r))))
       r)))
+
+(defn lean-of
+  "Return the exact generated Lean source string for theorem/lemma `t`."
+  [t]
+  (let [nm (if (map? t) (:name t) (str t))]
+    (or (get (deref named-sources) nm)
+        (when (map? t)
+          (check-named! t)
+          (get (deref named-sources) nm)))))
+
+(defn deps-of
+  "Direct and transitive lemma dependencies of theorem/lemma `t`."
+  [t]
+  (let [nm (if (map? t) (:name t) (str t))
+        r (get (deref named-results) nm)]
+    (if r
+      (vec (or (:lemmas r) []))
+      (when (map? t)
+        (vec (or (:lemmas (check-named! t)) []))))))
+
+(defn users-of
+  "Registered theorems/lemmas whose checked lemma dependencies include `t`."
+  [t]
+  (let [nm (if (map? t) (:name t) (str t))]
+    (vec (sort (keep (fn [[k r]]
+                       (when (and (not= k nm)
+                                  (some (fn [l] (= l nm)) (:lemmas r)))
+                         k))
+                     (deref named-results))))))
+
+(defn stale-thms
+  "Registered theorems/lemmas that previously passed `:ok` but whose dependency
+  slice source changed since they were checked."
+  []
+  (vec (sort (keep (fn [[nm snap]]
+                     (when (not= snap (dep-snapshot (keys snap)))
+                       nm))
+                   (deref named-checked-snapshots)))))
 
 (defn named-status-table
   "One row per registered theorem/lemma: name, status (:unchecked if never
@@ -7969,11 +8106,15 @@
 
 (defn register-lemma!
   "Register lemma `qname` (a qualified name string) with its statement form,
-  proof data and defining namespace. Optional `kind` is `:thm` or `:lemma`."
+  proof data and defining namespace. Optional `kind` is `:thm` or `:lemma`,
+  and optional `trust` is a set such as `#{:native}`."
   ([qname stmt proof ns]
-   (register-lemma! qname stmt proof ns :lemma))
+   (register-lemma! qname stmt proof ns :lemma nil))
   ([qname stmt proof ns kind]
-   (let [l {:name qname :stmt stmt :proof proof :ns ns :kind kind}]
+   (register-lemma! qname stmt proof ns kind nil))
+  ([qname stmt proof ns kind trust]
+   (let [l (merge {:name qname :stmt stmt :proof proof :ns ns :kind kind}
+                  (when trust {:trust trust}))]
      (when-not (contains? (deref lemma-registry) qname)
        (swap! lemma-order conj qname))
      (swap! lemma-registry assoc qname l)
@@ -8480,6 +8621,12 @@
        "def jank_add (a b : Int) : Int := if -2147483648 ≤ a ∧ a ≤ 2147483647 ∧ -2147483648 ≤ b ∧ b ≤ 2147483647 then jank_wrap32 (a + b) else jank_wrap64 (a + b)\n"
        "def jank_sub (a b : Int) : Int := if -2147483648 ≤ a ∧ a ≤ 2147483647 ∧ -2147483648 ≤ b ∧ b ≤ 2147483647 then jank_wrap32 (a - b) else jank_wrap64 (a - b)\n"
        "def jank_mul (a b : Int) : Int := if -2147483648 ≤ a ∧ a ≤ 2147483647 ∧ -2147483648 ≤ b ∧ b ≤ 2147483647 then jank_wrap32 (a * b) else jank_wrap64 (a * b)\n"
+       "theorem jank_add_of_fits (a b : Int) (h : -2147483648 ≤ a + b ∧ a + b ≤ 2147483647) : jank_add a b = a + b := by\n"
+       "  unfold jank_add jank_wrap32 jank_wrap64; split <;> omega\n"
+       "theorem jank_sub_of_fits (a b : Int) (h : -2147483648 ≤ a - b ∧ a - b ≤ 2147483647) : jank_sub a b = a - b := by\n"
+       "  unfold jank_sub jank_wrap32 jank_wrap64; split <;> omega\n"
+       "theorem jank_mul_of_fits (a b : Int) (h : -2147483648 ≤ a * b ∧ a * b ≤ 2147483647) : jank_mul a b = a * b := by\n"
+       "  unfold jank_mul jank_wrap32 jank_wrap64; split <;> omega\n"
        "def jank_neg (a : Int) : Int := if -2147483648 ≤ a ∧ a ≤ 2147483647 then jank_wrap32 (-a) else -a\n"
        "def jank_quot (a b : Int) : Int := Int.tdiv a b\n"
        "def jank_rem (a b : Int) : Int := Int.tmod a b\n"
@@ -8526,6 +8673,14 @@
        "@[simp] theorem jank_sub_zero_one : jank_sub 0 1 = -1 := by decide\n"
        "@[simp] theorem jank_wrap64_zero : jank_wrap64 0 = 0 := by decide\n"
        "@[simp] theorem jank_wrap64_neg_one : jank_wrap64 (-1) = -1 := by decide\n"
+       "def jank_prefix {α : Type} (xs ys : List α) : Prop := ∃ suf : List α, ys = xs ++ suf\n"
+       "def jank_subset {α : Type} (xs ys : List α) : Prop := ∀ x, x ∈ xs → x ∈ ys\n"
+       "def jank_sorted {α : Type} [LE α] (xs : List α) : Prop := List.Pairwise (· ≤ ·) xs\n"
+       "@[simp] theorem jank_prefix_refl {α : Type} (xs : List α) : jank_prefix xs xs := ⟨[], by simp⟩\n"
+       "@[simp] theorem jank_prefix_conj {α : Type} (xs : List α) (x : α) : jank_prefix xs (xs ++ [x]) := ⟨[x], rfl⟩\n"
+       "@[simp] theorem jank_subset_refl {α : Type} (xs : List α) : jank_subset xs xs := fun _ h => h\n"
+       "@[simp] theorem jank_sorted_nil {α : Type} [LE α] : jank_sorted ([] : List α) := List.Pairwise.nil\n"
+       "@[simp] theorem jank_sorted_singleton {α : Type} [LE α] (x : α) : jank_sorted [x] := List.pairwise_singleton _ x\n"
        "theorem jank_band_neg_one (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_band a (-1) = a := by\n"
        "  unfold jank_band\n"
        "  have h : (Int64.ofInt a &&& Int64.ofInt (-1)).toInt = (Int64.ofInt a).toInt := by\n"
@@ -8825,15 +8980,55 @@
           "translation: analyzer IR"
           "translation: source fallback")))
 
+(defn classify-reason
+  "Structured failure taxonomy (MASTER_PLAN §7a.4): returns {:reason kw :hint str}."
+  [status diags]
+  (if (= status :ok)
+    {:reason :ok :hint nil}
+    (let [msgs (str/join "\n" (map (fn [d] (str (:message d))) diags))]
+      (cond
+        (or (str/includes? msgs "soundness audit:")
+            (str/includes? msgs "disallowed axioms")
+            (str/includes? msgs "requires trusting the Lean compiler")
+            (str/includes? msgs "trustEvalAsAxioms"))
+          {:reason :axiom-violation
+           :hint "Remove sorry/user axioms or pass {:trust #{:native}} if using native_decide/bv_decide."}
+        (str/includes? msgs "soundness:")
+          {:reason :soundness
+           :hint "Fix the soundness assumption (e.g. use [:maybe T] for nilable values or explicit schemas)."}
+        (or (str/includes? msgs "unsupported")
+            (str/includes? msgs "requires a defcpp-raw"))
+          {:reason :unsupported
+           :hint "Add a defschema/defmodel for the boundary construct or simplify the unmodeled form."}
+        (or (str/includes? msgs "maxHeartbeats")
+            (str/includes? msgs "timeout"))
+          {:reason :timeout
+           :hint "Replace unbounded simp/grind with targeted unfold/simp or split into smaller deflemmas."}
+        (or (str/includes? msgs "type mismatch")
+            (str/includes? msgs "unknown identifier")
+            (str/includes? msgs "failed to synthesize"))
+          {:reason :type-error
+           :hint "Check defschema parameter/return types and required lean.* / proof namespaces."}
+        (or (str/includes? msgs "unsolved goals")
+            (str/includes? msgs "l/auto: no step closed"))
+          {:reason :unsolved-goals
+           :hint "Inspect (l/goals t) and add missing hypotheses, induction, or targeted simp/grind steps."}
+        :else
+          {:reason :bad-statement
+           :hint "Inspect (l/explain t) for exact Lean elaboration diagnostics."}))))
+
 (defn error-map [deps message]
-  {:status :error
-   :diagnostics [{:severity "error" :message message :line 0 :column 0}]
-   :goals []
-   :effects []
-   :dependencies deps
-   :assumptions assumptions
-   :cached false
-   :elapsed-ms 0})
+  (let [diags [{:severity "error" :message message :line 0 :column 0}]
+        cls (classify-reason :error diags)]
+    (merge {:status :error
+            :diagnostics diags
+            :goals []
+            :effects []
+            :dependencies deps
+            :assumptions assumptions
+            :cached false
+            :elapsed-ms 0}
+           cls)))
 
 (declare prove-runtime-with-imports!)
 
@@ -9413,7 +9608,8 @@
                                                (distinct (vals names))))
                                  ;; T6: see through jank's integer rules.
                                  (filter (fn [n] (str/includes? (str defs thm) n))
-                                         ["jank_add" "jank_sub" "jank_mul" "jank_neg"])
+                                         ["jank_add" "jank_sub" "jank_mul" "jank_neg"
+                                          "jank_quot" "jank_rem" "jank_mod"])
                                  (when (some (fn [n] (str/includes? (str defs thm) n))
                                              ["jank_add" "jank_sub" "jank_mul" "jank_neg"])
                                    ["jank_wrap32" "jank_wrap64"])))
@@ -9452,6 +9648,7 @@
               ssrc (if search-s
                      (structs-source (needed-structs (str vsrc "\n" dsrc "\n" defs "\n" search-s)))
                      ssrc)
+              trust-native? (contains? allowed :trust-native)
               body-core (str "set_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n"
                               ssrc "\n" vsrc "\n"
                               dsrc "\n"
@@ -9459,11 +9656,13 @@
                               lemma-src
                               (if search-s
                                 (str "\n\n" search-s)
-                                (str "\n\ntheorem jank_proved : " thm
+                                (str "\n\n"
+                                     (when trust-native? "set_option trustEvalAsAxioms true in\n")
+                                     "theorem jank_proved : " thm
                                      " := " proof-code)))
               _ (reset! last-model {:lean defs :structs ssrc :names names
                                     :model-source model-source :dependencies deps})
-              cache-key (str worker "|" (name model-source) "|"
+              cache-key (str worker "|" (if trust-native? "native|" "std|") (name model-source) "|"
                              (pr-str (imports->vector imports)) "|" body-core)
               cached (get (deref check-cache) cache-key)]
           (cond
@@ -9495,10 +9694,14 @@
                               check-options
                               (if search-s
                                 search-s
-                                (str "theorem jank_proved : " thm " := " proof-code))
+                                (str (when trust-native? "set_option trustEvalAsAxioms true in\n")
+                                     "theorem jank_proved : " thm " := " proof-code))
                               "\n\nend " ns-name)
+                  worker-hdr (if trust-native? (str worker "|trust=native") worker)
                   request (str (str/join "," (imports->vector imports)) "\n"
-                               worker "\n" shared-prelude-block source)
+                               worker-hdr "\n" shared-prelude-block source)
+                  _ (when-let [cn (deref current-check-name)]
+                      (swap! named-sources assoc cn source))
                   response (elab request)
                   parsed (read-string response)
                   status (keyword (:status parsed))
@@ -9513,28 +9716,32 @@
                              :env env :types types :deps deps :names names
                              :theorem theorem :ctx ctx :search-s search-s})
                           (:diagnostics parsed))
-                  r {:status status
-                     :diagnostics diags
-                     :axioms (:axioms parsed)
-                     :goals (if (= status :error)
-                              (filterv (fn [d] (str/includes? (:message d) "unsolved goals"))
-                                       diags)
-                              [])
-                     :dependencies deps
-                     :lemmas (mapv :name lemmas)
-                     :effects effects
-                     :assumptions (into (into (assumptions-for model-source)
-                                              (width-notes (str defs "\n" thm)))
-                                        (concat
-                                          (map (fn [w] (str "nil-default: " w))
-                                               (sort (deref nil-default-notes)))
-                                          (map (fn [w] (str "int: " w))
-                                               (sort (deref int-notes)))))
-                     :model-source model-source
-                     :namespace ns-name
-                     :theorem (str ns-name ".jank_proved")
-                     :cached false
-                     :elapsed-ms (elapsed-ms start)}
+                  cls (classify-reason status diags)
+                  r (merge {:status status
+                            :diagnostics diags
+                            :axioms (:axioms parsed)
+                            :goals (if (= status :error)
+                                     (filterv (fn [d] (str/includes? (:message d) "unsolved goals"))
+                                              diags)
+                                     [])
+                            :dependencies deps
+                            :lemmas (mapv :name lemmas)
+                            :effects effects
+                            :assumptions (into (into (assumptions-for model-source)
+                                                     (width-notes (str defs "\n" thm)))
+                                               (concat
+                                                 (when trust-native?
+                                                   ["trust: :native (Lean.ofReduceBool / Lean.trustCompiler)"])
+                                                 (map (fn [w] (str "nil-default: " w))
+                                                      (sort (deref nil-default-notes)))
+                                                 (map (fn [w] (str "int: " w))
+                                                      (sort (deref int-notes)))))
+                            :model-source model-source
+                            :namespace ns-name
+                            :theorem (str ns-name ".jank_proved")
+                            :cached false
+                            :elapsed-ms (elapsed-ms start)}
+                           cls)
                   r (if (= status :error) (assoc r :source source) r)]
               ;; B0: one timing line per fresh check, printed before the
               ;; caller's result line (tools/timing.py pairs them).
@@ -9684,3 +9891,29 @@
    (prove-runtime! theorem proof nil))
   ([theorem proof ctx]
    (prove-runtime-with-imports! nil "" theorem proof ctx)))
+
+(defn check-return-range-runtime!
+  "T6 return-width obligation checker: verifies that for all inputs in the
+  function's declared parameter ranges, the returned value stays within the
+  declared return width range [lo, hi]."
+  [key fn-sym ns-str]
+  (let [sc (schema/schema-for key)
+        arity-entry (when sc (first (vals (:arities sc))))
+        ret (:ret arity-entry)
+        bounds (get schema/width-ranges ret)]
+    (cond
+      (nil? arity-entry)
+        (error-map [] (str "check-return-range!: no defschema registered for " key))
+      (nil? bounds)
+        (error-map [] (str "check-return-range!: return type " (pr-str ret)
+                           " of " key " is not a bounded width schema"))
+      :else
+        (let [[lo hi] bounds
+              params (:params arity-entry)
+              call-expr (clojure.core/apply list fn-sym (map first params))
+              concl (list 'and (list '<= lo call-expr) (list '<= call-expr hi))
+              stmt (reduce (fn [acc [p t]]
+                             (list 'jank2lean/forall [p t] acc))
+                           concl
+                           (reverse params))]
+          (prove-runtime! stmt (list :auto) ns-str)))))

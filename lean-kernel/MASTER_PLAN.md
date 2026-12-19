@@ -1395,6 +1395,28 @@ Auditing the real `jank` compiler+runtime C++ source (`/Users/pfeodrippe/dev/jan
 
 ---
 
+## 16. Closing Remaining Plan Tracks (A2, T6, A3, Track F, Pure-Jank D1/D2, D3 Models, A5/M7, Conventions) — **Done**
+
+Completed every remaining open track from Sections 3–8 in idiomatic jank with zero new `.lean` files:
+
+- **Track A2 (`[:maybe T]` → `Option T`) & T6 Step 2 (`src/maybe_option_run.jank`):**
+  - Added exact `[:maybe T]` → `Option T` translation (`nil`/`some`/`nil?`/`some?`/`(or opt default)`) with zero `nil-default:` assumptions while keeping non-`Option` `nil?`/`some?` rejected (`:reason :soundness`).
+  - Added T6 fit lemmas (`l/add-of-fits`, `l/sub-of-fits`, `l/mul-of-fits`) and `l/check-return-range!` return-width obligation checker; fixed R7 (`raft.cluster/leader`).
+- **Track A3 Corpus Expansion (`src/diff_corpus_run.jank`):**
+  - Added 15 live jank vs. Lean differential checks covering `raft.cluster` (plus live R7 `cluster/leader`), `fsdb.log`, collections (`reduce`/`filter`/`into`), loops, and `try`/`catch` alongside the 27 Raft namespace checks in `diff_conformance_run.jank`.
+- **Track F Ergonomics, Inspection & Opt-In `:trust #{:native}` (`src/track_f_run.jank`):**
+  - Added statement helpers (`l/prefix?`, `l/subset?`, `l/unique?`, `l/sorted?` + `@[simp]` lemmas), `l/cases-on`, audited `l/raw-tactic`, `l/lean`, `l/deps`, `l/users`, `l/stale`, structured `:reason`/`:hint` failure taxonomy, and explicit opt-in `{:trust #{:native}}` (default rejects `native_decide` with `:axiom-violation`; opt-in enables Lean 4.29 `trustEvalAsAxioms` and records trust in `:assumptions`).
+- **Track D1 + D2 Pure-Jank Deep IR & Shallow-to-Deep Certificates (`src/jank2lean/ir.jank`, `src/deep_semantics_run.jank`):**
+  - Implemented the fuel-indexed SSA IR interpreter (`IRVal`, `IRInstr`, `IRState`, `eval-step` using idiomatic `cond`+`case`, `eval-ir`) **100% in executable jank** (zero new `.lean` files, zero `l/raw-tactic`).
+  - Proved D1 fuel monotonicity (`deep-ir-fuel-monotonicity`) and D2 CakeML-style shallow-to-deep certificates over real `raft.core/quorum`, `raft.core/member?`, and `raft.core/up-to-date?` plus live jank runtime conformance.
+- **Track D3 Models (`src/d3_models_run.jank`):**
+  - Proved D3.3 lazy finite-prefix reconstruction (`take`/`drop`), D3.6 universally quantified time/randomness oracle timeout bounds (plus improved `infer-type` for `[:fn A B]` calls in `runtime.jank`), and D3.7 concurrency interleaving scheduler oracle (atomic `swap!` safety across all schedules + non-atomic race counterexample witness).
+- **Lean Decoupling, Docs & Conventions (`tools/manifest.txt`, `SUPPORT.md`, `README.md`, `CONVENTIONS.md`, `AGENTS.md`):**
+  - Extracted the proof manifest into `tools/manifest.txt` shared by `JankProve.lean` and `tools/prove-parallel.py` so adding `.jank` suites never touches `.lean` files.
+  - Updated `SUPPORT.md` (A5 Trusted Base, §8 `Out of scope (by design)`, M7 vote-log cleanup, up-to-date binary codec/WAL/D1–D3/Track F rows), added §7a.3 Engineer's Mental Model to `README.md`, and codified all project rules in `lean-kernel/CONVENTIONS.md` referenced by `AGENTS.md`.
+
+---
+
 ## Appendix A: commands
 
 ```bash

@@ -1,0 +1,95 @@
+(ns maybe-option-run
+  "Track A2 & T6 verification:
+  - `[:maybe T]` schema mapped to Lean `Option T` (`nil` -> `none`, value -> `some v`).
+  - `nil?` and `some?` translate soundly on `[:maybe T]` (`Option.isNone` / `Option.isSome`),
+    while staying REJECTED on non-Option types like `:i32` (T1 stays closed!).
+  - Clojure `(or opt default)` unwraps `Option T` via `Option.getD`.
+  - T6 fit bridge lemmas (`l/add-of-fits`, `l/sub-of-fits`, `l/mul-of-fits`) and
+    return-width range obligation checking (`l/check-return-range!`)."
+  (:require [jank2lean :as l :refer [by <-]]
+            [lean.core :refer [Bool Int32 Nat]]))
+
+;; 1. [:maybe :nat] returning nil on invalid input, value otherwise.
+(defn safe-dec [x]
+  (if (= x 0) nil (- x 1)))
+(l/defschema safe-dec [[x :nat]] [:maybe :nat])
+
+(defn present-nat? [opt]
+  (some? opt))
+(l/defschema present-nat? [[opt [:maybe :nat]]] :bool)
+
+(defn absent-nat? [opt]
+  (nil? opt))
+(l/defschema absent-nat? [[opt [:maybe :nat]]] :bool)
+
+(defn unwrap-nat [opt d]
+  (or opt d))
+(l/defschema unwrap-nat [[opt [:maybe :nat]] [d :nat]] :nat)
+
+;; 2. T1 regression check: nil? on non-Option :i32 MUST stay rejected!
+(defn bad-nil-on-i32 [x]
+  (nil? x))
+(l/defschema bad-nil-on-i32 [[x :i32]] :bool)
+
+(l/defthm maybe-safe-dec-spec
+  "safe-dec returns none at 0 and (some (x - 1)) for x > 0, and nil?/some?
+  classify it cleanly without any nil-default approximation."
+  [[x :nat]]
+  (and (= (safe-dec 0) l/none-val)
+       (= (absent-nat? (safe-dec 0)) true)
+       (= (present-nat? (safe-dec 0)) false)
+       (l/=> (< 0 x)
+             (and (= (safe-dec x) (l/some-val (- x 1)))
+                  (= (present-nat? (safe-dec x)) true)
+                  (= (absent-nat? (safe-dec x)) false)))))
+
+(l/defthm maybe-or-unwrap-spec
+  "Clojure `(or opt d)` on `[:maybe :nat]` returns `d` when `opt` is `none`
+  and returns `v` when `opt` is `(some v)`."
+  [[v :nat] [d :nat]]
+  (and (= (unwrap-nat l/none-val d) d)
+       (= (unwrap-nat (l/some-val v) d) v)))
+
+(l/defthm maybe-bad-nil-rejected
+  "T1 stays closed: calling `nil?` on a non-Option `:i32` is rejected."
+  [[x :i32]]
+  (= (bad-nil-on-i32 x) false))
+
+;; 3. T6 fit lemmas and return-width range obligation checking.
+(defn half-u8 [x]
+  (quot x 2))
+(l/defschema half-u8 [[x :u8]] :u8)
+
+(defn overflowing-u8 [x]
+  (+ x 1))
+(l/defschema overflowing-u8 [[x :u8]] :u8)
+
+(defn sum-two-u8 [a b]
+  (+ a b))
+(l/defschema sum-two-u8 [[a :u8] [b :u8]] :u16)
+
+(l/defthm t6-add-of-fits-demo
+  "Using `l/add-of-fits`, adding two :u8 values equals exact mathematical sum <= 510."
+  [[a :u8] [b :u8]]
+  (<= (sum-two-u8 a b) 510)
+  {:proof
+   [(l/unfold sum-two-u8)
+    (l/rw [(l/add-of-fits a b (by l/omega))])
+    l/omega]})
+
+(let [r1 (l/check! maybe-safe-dec-spec)
+      r2 (l/check! maybe-or-unwrap-spec)
+      r3 (l/check! maybe-bad-nil-rejected)
+      r4 (l/check! t6-add-of-fits-demo)
+      r5 (l/check-return-range! half-u8)
+      r6 (l/check-return-range! overflowing-u8)
+      r7 (l/check-return-range! sum-two-u8)]
+  (println "maybe-safe-dec-spec:" (:status r1))
+  (println "maybe-safe-dec-no-nil-assumptions:"
+           (not (some (fn [a] (clojure.string/starts-with? a "nil-default:")) (:assumptions r1))))
+  (println "maybe-or-unwrap-spec:" (:status r2))
+  (println "maybe-bad-nil-rejected:" (:status r3))
+  (println "t6-add-of-fits-demo:" (:status r4))
+  (println "t6-return-range-half-u8:" (:status r5))
+  (println "t6-return-range-overflow-u8:" (:status r6))
+  (println "t6-return-range-sum-u8-to-u16:" (:status r7)))

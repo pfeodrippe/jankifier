@@ -1,0 +1,146 @@
+(ns jank2lean.ir
+  "Track D1 (MASTER_PLAN §7): Deep Reference Semantics for Analyzer IR,
+  implemented in pure jank (zero hand-written .lean files) so it executes live
+  in jank AND is proved directly through jank2lean.
+
+  Provides:
+  - `IRVal`: deep tagged value (`:nil`, `:nat`, `:int`, `:bool`, `:vec`, `:err`).
+  - `IRInstr`: flat SSA register-machine IR instructions (`:const-nat`, `:add-nat`,
+    `:quot-nat`, `:gt-nat`, `:eq-nat`, `:ge-i32`, `:and`, `:or`, `:vec-len`,
+    `:vec-any-eq`, `:ret`).
+  - `IRState`: register file, program counter, termination flag, and result.
+  - `eval-step` / `eval-ir`: fuel-indexed deep interpreter over `IRInstr` lists.
+  - Concrete deep IR encodings for REAL `raft.core` functions (`raft-quorum-ir`,
+    `raft-member-ir`, `raft-up-to-date-ir`)."
+  (:require [jank2lean :as l]))
+
+(l/defstruct-model IRVal
+  [[:tag :keyword]
+   [:nval :nat]
+   [:ival :i32]
+   [:bval :bool]
+   [:vval [:vec :i32]]])
+
+(l/defstruct-model IRInstr
+  [[:op :keyword]
+   [:a :nat]
+   [:b :nat]
+   [:nimm :nat]
+   [:iimm :i32]])
+
+(l/defstruct-model IRState
+  [[:regs [:vec IRVal]]
+   [:pc :nat]
+   [:done :bool]
+   [:res IRVal]])
+
+(defn v-nil []
+  {:tag :nil :nval 0 :ival 0 :bval false :vval []})
+(l/defschema v-nil [] IRVal)
+
+(defn v-nat [n]
+  {:tag :nat :nval n :ival 0 :bval false :vval []})
+(l/defschema v-nat [[n :nat]] IRVal)
+
+(defn v-int [n]
+  {:tag :int :nval 0 :ival n :bval false :vval []})
+(l/defschema v-int [[n :i32]] IRVal)
+
+(defn v-bool [b]
+  {:tag :bool :nval 0 :ival 0 :bval b :vval []})
+(l/defschema v-bool [[b :bool]] IRVal)
+
+(defn v-vec [xs]
+  {:tag :vec :nval 0 :ival 0 :bval false :vval xs})
+(l/defschema v-vec [[xs [:vec :i32]]] IRVal)
+
+(defn v-err []
+  {:tag :err :nval 0 :ival 0 :bval false :vval []})
+(l/defschema v-err [] IRVal)
+
+(defn instr [op a b nimm iimm]
+  {:op op :a a :b b :nimm nimm :iimm iimm})
+(l/defschema instr [[op :keyword] [a :nat] [b :nat] [nimm :nat] [iimm :i32]] IRInstr)
+
+(defn init-ir-state [args]
+  {:regs args :pc 0 :done false :res (v-nil)})
+(l/defschema init-ir-state [[args [:vec IRVal]]] IRState)
+
+(defn reg-get [regs idx]
+  (if (< idx (count regs))
+    (nth regs idx)
+    (v-nil)))
+(l/defschema reg-get [[regs [:vec IRVal]] [idx :nat]] IRVal)
+
+(defn vec-any-eq [xs target]
+  (reduce (fn [acc x] (if acc true (= x target))) false xs))
+(l/defschema vec-any-eq [[xs [:vec :i32]] [target :i32]] :bool)
+
+(defn push-reg [st v]
+  (assoc st :regs (conj (:regs st) v) :pc (+ (:pc st) 1)))
+(l/defschema push-reg [[st IRState] [v IRVal]] IRState)
+
+(defn eval-step [prog st]
+  (cond
+    (:done st) st
+    (< (:pc st) (count prog))
+    (let [ins (nth prog (:pc st))
+          regs (:regs st)
+          va (reg-get regs (:a ins))
+          vb (reg-get regs (:b ins))]
+      (case (:op ins)
+        :const-nat  (push-reg st (v-nat (:nimm ins)))
+        :add-nat    (push-reg st (v-nat (+ (:nval va) (:nval vb))))
+        :quot-nat   (push-reg st (v-nat (quot (:nval va) (:nval vb))))
+        :gt-nat     (push-reg st (v-bool (> (:nval va) (:nval vb))))
+        :eq-nat     (push-reg st (v-bool (= (:nval va) (:nval vb))))
+        :ge-i32     (push-reg st (v-bool (>= (:ival va) (:ival vb))))
+        :and        (push-reg st (v-bool (and (:bval va) (:bval vb))))
+        :or         (push-reg st (v-bool (or (:bval va) (:bval vb))))
+        :vec-len    (push-reg st (v-nat (count (:vval va))))
+        :vec-any-eq (push-reg st (v-bool (vec-any-eq (:vval va) (:ival vb))))
+        :ret        (assoc st :done true :res va)
+        (assoc st :done true :res (v-err))))
+    :else (assoc st :done true :res (v-err))))
+(l/defschema eval-step [[prog [:vec IRInstr]] [st IRState]] IRState)
+
+(defn eval-ir [prog st fuel]
+  (if (= fuel 0)
+    st
+    (if (:done st)
+      st
+      (eval-ir prog (eval-step prog st) (- fuel 1)))))
+(l/defschema eval-ir [[prog [:vec IRInstr]] [st IRState] [fuel :nat]] IRState)
+
+;; ---------------------------------------------------------------------------
+;; Concrete deep IR encodings for REAL raft.core functions
+;; ---------------------------------------------------------------------------
+
+;; raft.core/quorum: (inc (quot (count peers) 2)) -> :nat
+;; regs: [0: peers]
+(defn raft-quorum-ir []
+  [(instr :vec-len 0 0 0 0)      ;; r1 = (count peers)
+   (instr :const-nat 0 0 2 0)    ;; r2 = 2
+   (instr :quot-nat 1 2 0 0)     ;; r3 = (quot r1 r2)
+   (instr :const-nat 0 0 1 0)    ;; r4 = 1
+   (instr :add-nat 3 4 0 0)      ;; r5 = (+ r3 1)
+   (instr :ret 5 0 0 0)])
+(l/defschema raft-quorum-ir [] [:vec IRInstr])
+
+;; raft.core/member?: (pos? (count (filter (fn [v] (= v x)) xs))) -> :bool
+;; regs: [0: peers, 1: id]
+(defn raft-member-ir []
+  [(instr :vec-any-eq 0 1 0 0)   ;; r2 = any (== id) peers
+   (instr :ret 2 0 0 0)])
+(l/defschema raft-member-ir [] [:vec IRInstr])
+
+;; raft.core/up-to-date?: (or (> term lt) (and (= term lt) (>= index li))) -> :bool
+;; regs: [0: term (:nat), 1: lt (:nat), 2: index (:i32), 3: li (:i32)]
+(defn raft-up-to-date-ir []
+  [(instr :gt-nat 0 1 0 0)       ;; r4 = (> term lt)
+   (instr :eq-nat 0 1 0 0)       ;; r5 = (= term lt)
+   (instr :ge-i32 2 3 0 0)       ;; r6 = (>= index li)
+   (instr :and 5 6 0 0)          ;; r7 = (and r5 r6)
+   (instr :or 4 7 0 0)           ;; r8 = (or r4 r7)
+   (instr :ret 8 0 0 0)])
+(l/defschema raft-up-to-date-ir [] [:vec IRInstr])

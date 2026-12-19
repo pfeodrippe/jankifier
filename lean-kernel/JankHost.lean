@@ -20,6 +20,12 @@ deriving FromJson, ToJson
 particular `sorryAx`, user `axiom`s and `Lean.ofReduceBool` (from
 `native_decide`/`bv_decide`), makes the check fail. -/
 def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
+def nativeTrustAxioms : List Name := [`Lean.ofReduceBool, `Lean.trustCompiler]
+
+def isAllowedAxiom (trustNative : Bool) (a : Name) : Bool :=
+  allowedAxioms.contains a ||
+    (trustNative &&
+      (nativeTrustAxioms.contains a || ((toString a).splitOn "._native.native_decide.ax_").length > 1))
 
 instance : MonadEnv (StateM Environment) where
   getEnv := get
@@ -321,8 +327,10 @@ def parseRequest (input : String) : Option (Array String × String × String) :=
     some (imports, "0", "")
 
 unsafe def jankElabHost (request : String) : IO String := do
-  let some (imports, _worker, rawSource) := parseRequest request
+  let some (imports, worker, rawSource) := parseRequest request
     | return errorResponse "invalid check request"
+  let trustNative := hasSubstr worker "trust=native"
+  let trustTag := if trustNative then "trust=native" else "trust=std"
   let (sharedOpt, checkSource) :=
     match splitShared rawSource with
     | some (s, c) => (some s, c)
@@ -337,7 +345,7 @@ unsafe def jankElabHost (request : String) : IO String := do
       if let some impFp ← importFingerprints imports then
         let preBlocks := blocks.pop.map (·.2)
         let key := String.intercalate "\n-- jank-cache-sep\n"
-          ([diskCacheVersion, Lean.versionString, impFp, sharedOpt.getD ""]
+          ([diskCacheVersion, Lean.versionString, trustTag, impFp, sharedOpt.getD ""]
             ++ preBlocks.toList ++ [canonCheck])
         if let some hit ← diskCacheLookup key nsName then
           hostLock.atomically (diskCacheHits.modify (· + 1))
@@ -395,7 +403,7 @@ unsafe def jankElabHost (request : String) : IO String := do
              message := s!"soundness audit: {thm} was not added to the environment" }], #[])
       else
         let axioms := axiomsOf newEnv thm
-        let bad := axioms.filter fun a => !allowedAxioms.contains a
+        let bad := axioms.filter fun a => !isAllowedAxiom trustNative a
         let skip := if usesKernelSkip checkSource then
             #[{ severity := "error",
                 message := "soundness audit: kernel type checking must not be disabled" }]

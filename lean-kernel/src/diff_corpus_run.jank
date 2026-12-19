@@ -1,0 +1,89 @@
+(ns diff-corpus-run
+  "Track A3 Full Corpus Differential Conformance (MASTER_PLAN §4 A3):
+  Completes A3's exit criterion alongside `raft.proof.diff-conformance-run` by
+  testing live jank runtime output against Lean 4 kernel-checked model equality
+  across `raft.cluster`, `fsdb` (`log`), collections (`map`/`filter`/`reduce`/
+  `into`), loops (ascending counter loop), and `try`/`catch`."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.cluster :as cluster]
+            [raft.proof.model]
+            [lean-kernel.real.fsdb.log :as fsdb-log]))
+
+(defn diff-check!
+  ([label rv expr] (diff-check! label rv expr (l/tactics (l/decide)) nil))
+  ([label rv expr pf] (diff-check! label rv expr pf nil))
+  ([label rv expr pf effects]
+   (let [stmt (list '= expr rv)
+         r (if (seq effects)
+             (jank2lean.runtime/prove-runtime-with-effects! effects nil "" stmt pf (str *ns*))
+             (l/prove-theorem! stmt pf))]
+     (when (not= (:status r) :ok)
+       (println "CORPUS-DIFF-MISMATCH" label "runtime=" rv "diag=" (mapv :message (take 2 (:diagnostics r)))))
+     (= (:status r) :ok))))
+
+;; Pure collection / loop / try corpus functions with schemas for differential checking.
+(defn dc-sum-squares [xs]
+  (reduce (fn [acc x] (+ acc (* x x))) 0 xs))
+(l/defschema dc-sum-squares [[xs [:vec :i32]]] :i32)
+
+(defn dc-filter-gt [xs k]
+  (count (filter (fn [x] (< k x)) xs)))
+(l/defschema dc-filter-gt [[xs [:vec :nat]] [k :nat]] :nat)
+
+(defn dc-map-merge-get [k1 v1 k2 v2]
+  (get (into {k1 v1} {k2 v2}) k1 0))
+(l/defschema dc-map-merge-get [[k1 :i32] [v1 :i32] [k2 :i32] [v2 :i32]] :i32)
+
+(defn dc-loop-tri [n]
+  (loop [i 0 acc 0]
+    (if (< i n) (recur (inc i) (+ acc i)) acc)))
+(l/defschema dc-loop-tri [[n :nat]] :nat)
+
+(defn dc-try-div [a b]
+  (try
+    (if (= b 0) (throw "div0") (quot a b))
+    (catch :default _ -1)))
+(l/defschema dc-try-div [[a :i32] [b :i32]] :i32)
+
+;; Live raft.cluster & fsdb & corpus checks
+(let [cl0 (cluster/new-cluster [1 2 3])
+      cl1 (cluster/start-election cl0 1)
+      cl4 (-> cl1 cluster/deliver-one cluster/deliver-one cluster/deliver-one cluster/deliver-one)
+      cl20 (cluster/run-fuel cl1 20)
+      fs1 (fsdb-log/log-append 0 7 42)
+      fs2 (fsdb-log/log-append fs1 7 99)
+      fsdb-pf (l/tactics (l/simp fsdb-log/log-append fsdb-log/log-lookup fsdb-log/base fsdb-log/radix))
+      dec-pf (l/tactics (l/decide))
+      cases
+      [;; raft.cluster (also exercises fixed R7 cluster/leader!)
+       ["cluster-new-msg-count" (count (:messages cl0)) '(count (:messages (cluster/new-cluster [1 2 3]))) dec-pf nil]
+       ["cluster-start-el-msgs" (count (:messages cl1)) '(count (:messages (cluster/start-election (cluster/new-cluster [1 2 3]) 1))) dec-pf nil]
+       ["cluster-deliver4-leader-role" (:role (cluster/node cl4 1))
+        '(:role (cluster/node (cluster/deliver-one (cluster/deliver-one (cluster/deliver-one (cluster/deliver-one (cluster/start-election (cluster/new-cluster [1 2 3]) 1))))) 1))
+        dec-pf nil]
+       ["cluster-deliver4-leader-term" (:current-term (cluster/node cl4 1))
+        '(:current-term (cluster/node (cluster/deliver-one (cluster/deliver-one (cluster/deliver-one (cluster/deliver-one (cluster/start-election (cluster/new-cluster [1 2 3]) 1))))) 1))
+        dec-pf nil]
+       ;; fsdb log
+       ["fsdb-log-lookup-hit" (fsdb-log/log-lookup fs1 7 0)
+        '(fsdb-log/log-lookup (fsdb-log/log-append 0 7 42) 7 0) fsdb-pf nil]
+       ["fsdb-log-lookup-shadow" (fsdb-log/log-lookup fs2 7 0)
+        '(fsdb-log/log-lookup (fsdb-log/log-append (fsdb-log/log-append 0 7 42) 7 99) 7 0) fsdb-pf nil]
+       ["fsdb-log-lookup-miss" (fsdb-log/log-lookup fs2 5 123)
+        '(fsdb-log/log-lookup (fsdb-log/log-append (fsdb-log/log-append 0 7 42) 7 99) 5 123) fsdb-pf nil]
+       ;; collections
+       ["coll-sum-squares" (dc-sum-squares [1 2 3 4]) '(dc-sum-squares [1 2 3 4]) dec-pf nil]
+       ["coll-filter-gt" (dc-filter-gt [1 5 2 8 3 9] 4) '(dc-filter-gt [1 5 2 8 3 9] 4) dec-pf nil]
+       ["coll-into-overwrite" (dc-map-merge-get 1 10 1 20) '(dc-map-merge-get 1 10 1 20) dec-pf nil]
+       ["coll-into-distinct" (dc-map-merge-get 1 10 2 20) '(dc-map-merge-get 1 10 2 20) dec-pf nil]
+       ;; loops
+       ["loop-tri-0" (dc-loop-tri 0) '(dc-loop-tri 0) dec-pf nil]
+       ["loop-tri-10" (dc-loop-tri 10) '(dc-loop-tri 10) dec-pf nil]
+       ;; try/catch
+       ["try-div-ok" (dc-try-div 21 4) '(dc-try-div 21 4) dec-pf [:try :throw]]
+       ["try-div-zero" (dc-try-div 21 0) '(dc-try-div 21 0) dec-pf [:try :throw]]]
+      res (mapv (fn [[lbl rv expr pf eff]] (diff-check! lbl rv expr pf eff)) cases)]
+  (println "diff-corpus-count:" (count res))
+  (println "diff-corpus-all-ok:" (every? true? res))
+  (println "raft-cluster-r7-leader:" (cluster/leader cl20)))

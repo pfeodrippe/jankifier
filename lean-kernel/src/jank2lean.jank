@@ -1,7 +1,7 @@
 (ns jank2lean
   ;; These names are proof-statement forms here; excluding them keeps the
   ;; namespace reloadable at the REPL.
-  (:refer-clojure :exclude [assoc-in update-in split-at apply int])
+  (:refer-clojure :exclude [assoc-in update-in split-at apply int sorted?])
   (:require [jank2lean.runtime :as runtime]
             [clojure.string :as str]
             [clojure.walk :as walk]))
@@ -149,6 +149,18 @@
 (def ^{:jank2lean/lean "jank_bor_24"} bor-24 "jank_bor (a * 16777216) b = a * 16777216 + b for b < 16777216." nil)
 (def ^{:jank2lean/lean "jank_quot"} jank-quot "Lean model of jank's truncating integer quotient `quot`." nil)
 (def ^{:jank2lean/lean "jank_mod"} jank-mod "Lean model of jank's floor modulo `mod`." nil)
+(def ^{:jank2lean/lean "jank_add_of_fits"} add-of-fits "jank_add a b = a + b when a + b fits in Int32." nil)
+(def ^{:jank2lean/lean "jank_sub_of_fits"} sub-of-fits "jank_sub a b = a - b when a - b fits in Int32." nil)
+(def ^{:jank2lean/lean "jank_mul_of_fits"} mul-of-fits "jank_mul a b = a * b when a * b fits in Int32." nil)
+(def ^{:jank2lean/lean "Option.some"} some-val "Construct a present [:maybe T] (Lean Option.some) in theorem statements." nil)
+(def ^{:jank2lean/lean "Option.none"} none-val "The absent [:maybe T] (Lean Option.none) in theorem statements." nil)
+(def ^{:jank2lean/lean "jank_prefix"} prefix? "In a statement: `(l/prefix? xs ys)` holds when `ys = xs ++ suf` for some suffix `suf`." nil)
+(def ^{:jank2lean/lean "jank_subset"} subset? "In a statement: `(l/subset? xs ys)` holds when every element of `xs` is in `ys`." nil)
+(def ^{:jank2lean/lean "List.Nodup"} unique? "In a statement: `(l/unique? xs)` holds when `xs` has no duplicate elements." nil)
+(def ^{:jank2lean/lean "jank_sorted"} sorted? "In a statement: `(l/sorted? xs)` holds when `xs` is pairwise `<=`." nil)
+(def ^{:jank2lean/lean "jank_prefix_refl"} prefix-refl "Every list is a prefix of itself." nil)
+(def ^{:jank2lean/lean "jank_prefix_conj"} prefix-conj "xs is a prefix of (conj xs x)." nil)
+(def ^{:jank2lean/lean "jank_subset_refl"} subset-refl "Every list is a subset of itself." nil)
 
 (def ^{:theorem-op :nodup?} nodup?
   "In a statement: the collection has no duplicate elements."
@@ -431,12 +443,13 @@
          steps (concat (when (seq names) [(cons 'jank2lean/intro names)])
                        (if (vector? by) by [by]))
          uses (map (fn [u] (list 'jank2lean/use-lemma u u)) (get opts :uses []))
+         trust (get opts :trust)
          proof (cons 'jank2lean/tactics (concat uses (map step-code steps)))]
      (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :lemma
                                                     :jank2lean/kind kind}
                                        (if doc {:doc doc} {})))
            (list 'jank2lean.runtime/register-lemma!
-                 (str *ns* "/" name) (list 'quote stmt) proof (str *ns*) kind)))))
+                 (str *ns* "/" name) (list 'quote stmt) proof (str *ns*) kind trust)))))
 
 (defn signature-binders
   "A canonical vector-pair signature `[[name type] ...]` as flat `[name type ...]`
@@ -958,6 +971,17 @@
         proof (cons 'jank2lean/tactics (concat uses (map step-code steps)))]
     (list 'jank2lean.runtime/prove-runtime! (list 'quote stmt) proof (str *ns*))))
 
+(defmacro check-return-range!
+  "T6 return-width obligation checker: given a `defschema`'d function whose
+  return type is a bounded width type (`:u8`, `:u16`, `:u32`, `:u64`, `:i8`,
+  `:i16`, `:i64`, `:isize`, `:usize`), proves that for all inputs in their
+  declared parameter ranges, the return value stays within its declared return
+  range `[lo, hi]` (checked, not assumed!)."
+  [f]
+  (let [ns-str (str *ns*)
+        k (if (namespace f) (str f) (str ns-str "/" (name f)))]
+    (list 'jank2lean.runtime/check-return-range-runtime! k (list 'quote f) ns-str)))
+
 (defn result-of
   "The last result of theorem `t`, checking it first if it never ran."
   [t]
@@ -982,6 +1006,36 @@
   "Print `.jank` source-mapped diagnostics for a defthm/deflemma or result map."
   [t]
   (println (format-diagnostics t)))
+
+(defn lean
+  "Return the exact generated Lean source checked for defthm/deflemma `t`."
+  [t]
+  (runtime/lean-of t))
+
+(defn deps
+  "Return the vector of lemma names that defthm/deflemma `t` depends on."
+  [t]
+  (runtime/deps-of t))
+
+(defn users
+  "Return every checked defthm/deflemma that depends on `t`."
+  [t]
+  (runtime/users-of t))
+
+(defn stale
+  "Return registered defthms/deflemmas whose dependency slice changed since they
+  last checked `:ok`."
+  []
+  (runtime/stale-thms))
+
+(defmacro prove-with-trust!
+  "Opt-in trust escape hatch (e.g. `#{:native}` for `native_decide`/`bv_decide`).
+  Records the trust policy explicitly in `:assumptions` while still forbidding
+  `sorry` and user axioms."
+  [trust theorem proof]
+  (let [allowed (if (and (set? trust) (contains? trust :native)) #{:trust-native} #{})]
+    (list 'jank2lean.runtime/prove-runtime-with-imports!
+          nil "" (list 'quote theorem) proof (str *ns*) allowed)))
 
 (defmacro model
   "The Lean model of jank function `f`: {:lean defs :structs ... :names
@@ -1369,6 +1423,17 @@
   `(l/grind-with ops/pipeline-advance-next)`."
   [& fns]
   (cons 'list (cons :grind-with (map (fn [f] (list 'quote f)) fns))))
+
+(defmacro raw-tactic
+  "Audited escape hatch: emit a raw Lean tactic string inside a proof block.
+  Still subject to the full A1 axiom/sorry/kernel audit."
+  [s]
+  (list 'list :raw-tactic s))
+
+(defmacro cases-on
+  "Case-split on expression `expr` (e.g. `(l/cases-on (:type e))` or a Bool/Option)."
+  [expr]
+  (list 'list :cases-on (term-code expr)))
 
 (defmacro decide
   "Close a decidable goal using Lean's decide tactic."

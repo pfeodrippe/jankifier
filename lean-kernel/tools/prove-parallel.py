@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Parallel proof manifest runner for lean-kernel.
 
-Reads the exact `timedEval "..."` list from JankProve.lean (single source of
-truth), partitions files into dependency-preserving shards `(name, prefix, owned)`,
-runs them concurrently across `--jobs N` workers sharing the atomic on-disk
-check cache, extracts only each shard's owned output (zero duplicate labels),
-and checks every result against tools/expected-status.txt.
+Reads the exact file list from tools/manifest.txt (single source of truth shared
+with JankProve.lean), partitions files into dependency-preserving shards
+`(name, prefix, owned)`, runs them concurrently across `--jobs N` workers
+sharing the atomic on-disk check cache, extracts only each shard's owned output
+(zero duplicate labels), and checks every result against
+tools/expected-status.txt.
 """
 import argparse
 import os
@@ -101,15 +102,28 @@ RAFT_SHARDS = [
     ("jank-lang",
      [],
      ["src/jank_lang_safety.jank", "src/jank_lang_safety_run.jank"]),
+    ("plan-tracks",
+     ["src/raft/core.jank", "src/raft/proof/model.jank"],
+     ["src/maybe_option_run.jank", "src/track_f_run.jank",
+      "src/jank2lean/ir.jank", "src/deep_semantics_run.jank",
+      "src/d3_models_run.jank"]),
+    ("diff-corpus",
+     ["src/raft/core.jank", "src/raft/cluster.jank", "src/raft/proof/model.jank",
+      "src/lean_kernel/real/fsdb/log.jank"],
+     ["src/diff_corpus_run.jank"]),
 ]
 
 
 def parse_manifest():
-    with open(os.path.join(ROOT, "JankProve.lean")) as f:
-        text = f.read()
-    # Skip the 3 runtime bootstrap files that JankTry.lean loads automatically.
+    with open(os.path.join(ROOT, "tools", "manifest.txt")) as f:
+        lines = f.readlines()
     boot = {"src/jank2lean/runtime.jank", "src/jank2lean/host.jank", "src/jank2lean.jank"}
-    return [p for p in re.findall(r'timedEval\s+"([^"]+)"', text) if p not in boot]
+    out = []
+    for raw in lines:
+        p = raw.strip()
+        if p and not p.startswith("#") and p not in boot:
+            out.append(p)
+    return out
 
 
 def extract_owned_output(raw, first_owned):
