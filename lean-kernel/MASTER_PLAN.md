@@ -1249,6 +1249,43 @@ Do not skip ahead: M2 is what makes M4 feasible, and M3 is what makes M4 worth p
 
 ---
 
+## 11. Next Steps (post-dynamic-Raft)
+
+With all static and dynamic Raft consensus safety and bounded liveness properties
+proved over the real `raft.core` / `raft.cluster` / `raft.server` (528 checks,
+`unexpected=0`, standard Lean axioms only), the remaining work splits into three
+concrete tracks:
+
+### 11.1 Production Raft hardening & infrastructure proofs (~665 unproved lines)
+1. **Checksummed incremental WAL & atomic snapshots** (`src/raft/durable.jank`, `src/raft/storage.jank`):
+   - Replace full-state EDN appends per RPC with incremental WAL records, per-record CRC checksums, WAL truncation/rotation, and atomic snapshot replacement (`write` → `fsync` → `rename` → `fsync(dir)`).
+   - Model POSIX disk crash faults (torn writes, dropped un-fsync'd blocks, directory rename crashes) and prove `recover!` always restores a valid persisted state satisfying `raft.server`'s crash-recovery contract.
+2. **Hardened non-blocking transport & wire codec** (`src/raft/tcp.jank`, `src/raft/tls.jank`, `src/raft/transport.jank`):
+   - Replace the `EAGAIN` busy-loop and `usleep` polling with `kqueue`/`epoll` + send timeouts/backpressure + reconnect backoff, cap maximum frame sizes, and switch from `pr-str`/`read-string` EDN to a bounded binary/schema codec.
+   - Prove encode/decode round-trip, malformed/oversized frame rejection, and mTLS/bearer-token auth rejection (forged frames never reach `server/handle!`).
+3. **Production protocol features & multi-process fault testing:**
+   - Upgrade log/commit indices from `:i32` to `:i64` (removing the $2^{31}-1$ action/entry bound).
+   - Add `PreVote`, `ReadIndex` / leader leases for fast linearizable reads, chunked `InstallSnapshot` streaming for large state, and a pluggable byte-payload state machine API.
+   - Run real multi-process `SIGKILL` / network-partition / disk-fault soak suites verified by Elle.
+
+### 11.2 Composable Environment & Fault Model Library
+Package the proof harness pattern from `raft.proof.{world,crash,servers,membership}` as a reusable library so any jank service or library can plug in an Environment without modifying application code:
+- **No-fault (ideal) environment:** instant in-memory network and durable disk for functional correctness and fast bounded liveness proofs.
+- **Selective-fault environments:** composable toggles for message loss/reordering/duplication, clean crash-restart, clock skew, or bounded partitions.
+- **Full adversarial environments:** crash after any prefix of handler I/O, POSIX torn-disk / un-fsync'd write drops, and forged/unauthenticated network frames.
+- **History & consistency oracles (Elle / linearizability):** attach a history recorder to any environment to run Lean-side `l/search!` falsification or prove that every reachable execution satisfies an Elle / linearizability spec (`elle-model/`, `determinismo-model/`).
+- Every theorem continues to surface its exact `:assumptions` so swapping environments makes trust boundaries explicit.
+
+### 11.3 `jank2lean` Platform Polish, Speed & Language Coverage
+1. **Portable packaging:** parameterize `build-dylib.sh` (remove hardcoded local macOS/LLVM paths) and provide a clean install/build workflow against stock Lean 4 + stock jank (or prebuilt `libjank_embed.dylib` / Nix flake).
+2. **Fast CI:** add `.olean` disk caching and parallel checking in `tools/prove-all.sh` to cut full-suite runs from ~13 min down to ~1–2 min.
+3. **Remaining language & C++ coverage (`SUPPORT.md`):**
+   - Protocols/multimethods and user datatypes (`defrecord` / `deftype` / `reify`).
+   - Close remaining soundness edges (e.g., `UPSTREAM.md` #2 loop-local float truncation).
+   - Deeper C++ interop modeling (RAII/destructors, heap pointer aliasing) and concurrency/fairness scheduler models.
+
+---
+
 ## Appendix A: commands
 
 ```bash
