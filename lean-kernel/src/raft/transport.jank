@@ -20,6 +20,17 @@
     :token (:token opts)
     :partition (or (:partition opts) (atom #{}))}))
 
+(defn valid-listener-fd?
+  "Bug #32 fix: POSIX listener FD must be strictly positive (not a negative -errno)."
+  [fd]
+  (> fd 0))
+
+(defn valid-tls-handles?
+  "Bug #32 fix: TLS network requires positive server/client SSL_CTX handles and
+  valid listener sockets before serving traffic."
+  [server-ctx client-ctx listeners-ok]
+  (and (> server-ctx 0) (> client-ctx 0) listeners-ok))
+
 (defn tcp-network
   ([addresses] (tcp-network addresses {}))
   ([addresses opts]
@@ -27,6 +38,11 @@
                          (map (fn [[id [host port]]]
                                 [id (tcp/listen! port)])
                               addresses))]
+     (when-not (every? valid-listener-fd? (vals listeners))
+       (doseq [[_ lfd] listeners]
+         (when (valid-listener-fd? lfd)
+           (tcp/close! lfd)))
+       (throw (ex-info "raft tcp-network failed to bind listener" {:listeners listeners})))
      {:kind :tcp
       :addresses addresses
       :listeners (atom listeners)
@@ -45,7 +61,16 @@
         listeners (into {}
                         (map (fn [[id [host port]]]
                                [id (tls/listen! port)])
-                             addresses))]
+                             addresses))
+        listeners-ok (every? valid-listener-fd? (vals listeners))]
+    (when-not (valid-tls-handles? sctx cctx listeners-ok)
+      (doseq [[_ lfd] listeners]
+        (when (valid-listener-fd? lfd)
+          (tcp/close! lfd)))
+      (tls/free-ctx! sctx)
+      (tls/free-ctx! cctx)
+      (throw (ex-info "raft tls-network failed to initialize"
+                      {:server-ctx sctx :client-ctx cctx :listeners listeners})))
     {:kind :tls
      :addresses addresses
      :cert cert :key key :ca ca

@@ -142,6 +142,9 @@ extern \"C\" long raft_buf_abort(long id) {
 (defn valid-elem-count? [max-elems n]
   (and (>= n 0) (<= n max-elems)))
 
+(defn valid-depth? [max-depth depth]
+  (and (>= depth 0) (<= depth max-depth)))
+
 (defn validate-header [max-bytes raw-len magic version plen crc-ok]
   (cond
     (< raw-len 13) -1
@@ -229,8 +232,8 @@ extern \"C\" long raft_buf_abort(long id) {
   (push-u32! buf (u64-lo v)))
 
 (defn- write-val! [bw v depth]
-  (when (> depth max-depth)
-    (throw (ex-info "raft.bin max encode depth exceeded" {})))
+  (when-not (valid-depth? max-depth depth)
+    (throw (ex-info "raft.bin max encode depth exceeded" {:depth depth})))
   (cond
     (nil? v)
     (cpp/raft_buf_push_u8 bw 0)
@@ -264,17 +267,22 @@ extern \"C\" long raft_buf_abort(long id) {
       (cpp/raft_buf_push_str bw v n))
 
     (map? v)
-    (do
+    (let [n (count v)]
+      (when-not (valid-elem-count? (bin-max-elems) n)
+        (throw (ex-info "raft.bin map exceeds max element count" {:count n})))
       (cpp/raft_buf_push_u8 bw 7)
-      (push-u32! bw (count v))
+      (push-u32! bw n)
       (doseq [[k val] v]
         (write-val! bw k (inc depth))
         (write-val! bw val (inc depth))))
 
     (or (vector? v) (seq? v) (set? v))
-    (let [xs (vec v)]
+    (let [xs (vec v)
+          n (count xs)]
+      (when-not (valid-elem-count? (bin-max-elems) n)
+        (throw (ex-info "raft.bin collection exceeds max element count" {:count n})))
       (cpp/raft_buf_push_u8 bw 6)
-      (push-u32! bw (count xs))
+      (push-u32! bw n)
       (doseq [el xs]
         (write-val! bw el (inc depth))))
 
@@ -298,9 +306,13 @@ extern \"C\" long raft_buf_abort(long id) {
               (let [body (cpp/raft_buf_finish_str fbuf)
                     crc (cpp/raft_bin_crc32_slice body (count body) 0 (count body))
                     out (cpp/raft_buf_new)]
-                (cpp/raft_buf_push_str out body (count body))
-                (push-u32! out crc)
-                (cpp/raft_buf_finish_str out))
+                (try
+                  (cpp/raft_buf_push_str out body (count body))
+                  (push-u32! out crc)
+                  (cpp/raft_buf_finish_str out)
+                  (catch cpp/jank.runtime.object_ref e
+                    (cpp/raft_buf_abort out)
+                    (throw e))))
               (catch cpp/jank.runtime.object_ref e
                 (cpp/raft_buf_abort fbuf)
                 (throw e))))))
@@ -357,7 +369,7 @@ extern \"C\" long raft_buf_abort(long id) {
         s))))
 
 (defn- read-val! [r depth]
-  (if (> depth max-depth)
+  (if-not (valid-depth? max-depth depth)
     ::err
     (let [tag (rd-u8! r)]
       (cond
@@ -367,14 +379,16 @@ extern \"C\" long raft_buf_abort(long id) {
         (= tag 3) (rd-i64! r)
         (= tag 4)
         (let [n (rd-u16! r)]
-          (if (neg? n)
+          (if (or (<= n 0) (not (valid-kw-len? (bin-max-kw-len) n)))
             ::err
-            (keyword (rd-str! r n))))
+            (let [s (rd-str! r n)]
+              (if (:err (deref r)) ::err (keyword s)))))
         (= tag 5)
         (let [n (rd-u32! r)]
           (if (neg? n)
             ::err
-            (rd-str! r n)))
+            (let [s (rd-str! r n)]
+              (if (:err (deref r)) ::err s))))
         (= tag 6)
         (let [n (rd-u32! r)]
           (if (or (neg? n) (not (valid-elem-count? (bin-max-elems) n)))
@@ -402,10 +416,10 @@ extern \"C\" long raft_buf_abort(long id) {
                 acc))))
         :else ::err))))
 
-(defn decode-frame [raw]
+(defn decode-frame-checked [raw]
   (let [raw-len (count raw)]
     (if (or (< raw-len 13) (> raw-len (+ (bin-max-bytes) 13)))
-      nil
+      {:ok false :val nil}
       (let [magic (read-u32-at raw raw-len 0)
             version (cpp/raft_bin_byte_at raw raw-len 4)
             plen (read-u32-at raw raw-len 5)
@@ -415,14 +429,17 @@ extern \"C\" long raft_buf_abort(long id) {
                            (cpp/raft_bin_crc32_slice raw raw-len 0 (+ 9 plen))))
             ok-len (validate-header (bin-max-bytes) raw-len magic version plen crc-ok)]
         (if (< ok-len 0)
-          nil
+          {:ok false :val nil}
           (let [payload (cpp/raft_bin_slice raw raw-len 9 ok-len)
                 r (atom {:data payload :size ok-len :pos 0 :err false})
                 v (read-val! r 0)
                 st (deref r)]
             (if (and (not= v ::err) (reader-ok-eof? (:size st) (:pos st) (:err st)))
-              v
-              nil)))))))
+              {:ok true :val v}
+              {:ok false :val nil})))))))
+
+(defn decode-frame [raw]
+  (:val (decode-frame-checked raw)))
 
 (defn scan-wal-file! [path]
   (let [raw (cpp/raft_bin_read_file path)
@@ -441,7 +458,7 @@ extern \"C\" long raft_buf_abort(long id) {
           (if (< next-off 0)
             acc
             (let [frame (cpp/raft_bin_slice raw total off (- next-off off))
-                  v (decode-frame frame)]
-              (if (nil? v)
+                  res (decode-frame-checked frame)]
+              (if-not (:ok res)
                 acc
-                (recur next-off (conj acc v))))))))))
+                (recur next-off (conj acc (:val res)))))))))))

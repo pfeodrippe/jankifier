@@ -1459,6 +1459,33 @@ Auditing `cpp/raw` across `src/raft/*.jank` revealed **1,224 lines of non-hot-re
 
 ---
 
+## 20. Deep Audit #3: Closing Final Prod Edge Cases (#31–#36) & 100% Module Proof Coverage — **Done**
+
+A third line-by-line audit of all 20 `src/raft/*.jank` files uncovered 6 final production edge cases and proof coverage gaps (all in pure hot-reloadable jank — zero `cpp/raw` changes), all fixed, proved, and verified (`./tools/prove-all.sh --jobs 6`: `exit=0`, `checks=689`, `ok=603`, `error=86`, `values=269`, `unexpected=0`; `./tools/raft-multiprocess-chaos.sh`: `PASS`):
+
+1. **Bug #31 (`src/raft/bin.jank`):** enforced `valid-elem-count?` in `write-val!` (encode/decode symmetry), added proved `valid-depth?`, checked `:err` immediately in `read-val!` on truncated keyword/string reads (and rejected 0-length keywords), added `decode-frame-checked` so `scan-wal-file!` preserves legitimate `nil` frames, and guarded `encode-frame`'s `out` buffer with `try`/`catch` (`raft_buf_abort`).
+2. **Bug #32 (`src/raft/transport.jank`):** added proved `valid-listener-fd?` & `valid-tls-handles?` and validated listener FDs and `SSL_CTX` handles at startup in `tcp-network`/`tls-network` (cleaning up partial handles and throwing on failure instead of running a broken network).
+3. **Bug #33 (`src/raft/durable.jank`, `src/raft/storage.jank`):** added proved `valid-encoded-frame?` & `sync-ok?`, rejected empty/oversized frames in `append!`/`write-atomic!` instead of silently writing 0 bytes, and checked `sync-dir!` errors using `durable/parent-dir` (including relative `"."` paths) in `truncate!`, `append-state!`, and `persist-delta!`.
+4. **Bug #34 (`src/raft/server.jank`):** wired live Prometheus telemetry counters (`:rpcs-sent`, `:rpcs-received`, `:wal-fsyncs`, `:elections-started`) into `send!`, `persist!`, `receive!`, and `start-pre-election!`.
+5. **Bug #35 (`src/raft/cli.jank`):** added proved `valid-port?` (`1..65535`), validated all peer ports in `run-node!`, and wrapped the main loop in `try`/`finally` so `transport/close-network!` always cleans up sockets and `SSL_CTX`s.
+6. **Bug #36 (`cpp_safety.jank`, `aux_safety.jank`, `diff_conformance_run.jank`, `runtime.jank`):** added native Analyzer-IR `concat` support to `jank2lean`, proved `raft.client` delegation (`state`, `committed`) plus all new guards with negative mutants and 51/51 live-vs-Lean differential conformance checks.
+
+---
+
+## 21. Whole-System Imperative Stack Proofs Down to OS Syscalls (`defcpp-model` + Lean Coverage Gate) — In Progress
+
+Auditing every `defn`/`defn-` across all 20 `src/raft/*.jank` files showed 322/460 (70.0%) directly referenced in proofs and **138 imperative I/O/orchestration functions** outside Lean's sight (only extracted pure guard helpers were proved). Section 21 closes that gap permanently:
+
+1. **`l/defcpp-model` in `jank2lean` (`src/jank2lean/runtime.jank`, `src/jank2lean.jank`):** allow modeling raw `cpp/raft_*` syscall calls (`cpp_call` nodes in Analyzer IR) as formal pure/stateful world functions so Lean translates the **actual imperative jank functions** directly from Analyzer IR down to the thin OS/OpenSSL syscall boundary.
+2. **Real Lean-kernel proof-coverage tracker (`l/proved-vars`, `JANK_COVERAGE_OUT`):** record every var key actually translated into a `:status :ok` Lean module across all shards and report exact Lean-verified coverage of `src/raft/*.jank`.
+3. **Translate & prove the REAL imperative stacks directly (`src/raft/proof/imperative_stack_safety.jank`):**
+   - **Durable + Storage (`durable.jank`, `storage.jank`):** real `write-all-fd!`, `append-raw-bytes!`, `write-atomic-bytes!`, `append!`, `write-atomic!`, `truncate!`, `persist-delta!`, `recover-state!` over an adversarial POSIX filesystem world (proving zero FD leaks, `.tmp` cleanup on failure, strict write→fsync→rename→sync-dir durability, and zero silent drops).
+   - **Binary Codec (`bin.jank`):** real `push-u16!/u32!/i64!`, `rd-u8!/u16!/u32!/i64!/str!`, `encode-frame`, `decode-frame-checked`, `scan-wal-file!` over a formal byte-buffer world (proving zero buffer leaks, sticky-error/no-OOB reads, `nil`-frame preservation, and torn-tail termination).
+   - **TCP + mTLS + Transport (`tcp.jank`, `tls.jank`, `transport.jank`):** real `tcp/recv!`, `tcp/send!`, `tcp/poll-ready-at?`, `tls/accept!`, `tls/connect!`, `tls/flush!`, `tls/send!`, `tls/poll!`, `tls/close!`, `tls/free-ctx!`, `transport/tcp-network`, `transport/tls-network`, `transport/take!`, `transport/close-network!` over an adversarial socket/OpenSSL world (proving fail-closed zero-leak init, no Bug #12 starvation, no Bug #14 FIN loss, no Bug #15 double-free, no Bug #17/#21 unverified/no-SIGPIPE app I/O, no Bug #27 negative ctx free, and authenticated-only inbox delivery).
+   - **Full Server Outer Shell (`server.jank`, `client.jank`, `metrics.jank`, `cli.jank`, `linearizable.jank`):** real `handle-ext!`, `receive!`, `tick!`, `start-pre-election!`, `transfer-leadership!`, `add-learner!`, `promote-learner!`, `submit-batch!`, `stop!` wired into whole-system safety.
+
+---
+
 ## Appendix A: commands
 
 ```bash

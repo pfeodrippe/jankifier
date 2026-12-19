@@ -101,7 +101,7 @@ RAFT_SHARDS = [
       "src/raft/proof/perf_bounds.jank", "src/raft/proof/server_ext_safety.jank",
       "src/raft/proof/cpp_safety.jank"],
      ["src/raft/linearizable.jank", "src/raft/metrics.jank",
-      "src/raft/storage.jank", "src/raft/cli.jank",
+      "src/raft/storage.jank", "src/raft/cli.jank", "src/raft/client.jank",
       "src/raft/proof/aux_safety.jank", "@run raft.proof.aux-safety",
       "src/raft/proof/diff_conformance_run.jank"]),
     ("raft-whole-system",

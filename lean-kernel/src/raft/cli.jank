@@ -72,6 +72,11 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
   (and (> node-id 0)
        (core/member? peer-ids node-id)))
 
+(defn valid-port?
+  "Bug #35 fix: TCP/TLS listen port must lie in the valid 1..65535 range."
+  [port]
+  (and (>= port 1) (<= port 65535)))
+
 (defn env-str [k default]
   (let [v (cpp/raft_getenv k)]
     (if (empty? v) default v)))
@@ -101,6 +106,8 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
         _ (when-not (valid-node-config? id peer-ids)
             (throw (ex-info "RAFT_NODE_ID must be positive and present in RAFT_PEERS"
                             {:id id :peers peer-ids})))
+        _ (when-not (every? (fn [[_ [_ port]]] (valid-port? port)) addrs)
+            (throw (ex-info "RAFT_PEERS ports must lie in 1..65535" {:addrs addrs})))
         init-state (core/new-state id peer-ids)
         recovered (storage/recover-state! wal-path init-state)
         my-addr {id (get addrs id)}
@@ -126,48 +133,50 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
     (cpp/raft_install_signal_handlers)
     (metrics/log-event! :info id :node-start {:peers peer-ids :term (:current-term recovered)
                                               :commit (:commit-index recovered)})
-    (loop [i 0]
-      (when (and (< i max-ticks) (zero? (cpp/raft_stop_requested)))
-        (transport/poll! net)
-        (server/tick! srv)
-        (server/receive! srv)
-        ;; Raft §8: on winning a new term, append a blank no-op (command 0) so
-        ;; any committed entries from prior terms commit immediately in this term.
-        (let [s (deref (:state srv))]
-          (when (noop-needed? (:role s) (:current-term s) (deref noop-term))
-            (reset! noop-term (:current-term s))
-            (server/submit! srv 0)))
-        (when (and (not (deref submitted))
-                   (not (empty? cmd-file))
-                   (server/leader? srv)
-                   (>= (:commit-index (deref (:state srv))) 1)
-                   (durable/file-exists? cmd-file))
-          (let [raw (slurp cmd-file)
-                lines (remove str/blank? (str/split-lines raw))]
-            (doseq [ln lines]
-              (server/submit! srv (read-string ln)))
-            (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state srv))))})
-            (reset! submitted true)))
-        ;; Bug #25 fix: periodic automatic snapshot compaction when committed entries
-        ;; beyond snapshot-index reach RAFT_SNAPSHOT_THRESHOLD.
-        (let [s (deref (:state srv))]
-          (when (should-auto-compact? (:commit-index s) (:snapshot-index s) snap-threshold)
-            (server/compact! srv (:commit-index s))))
-        (persist-fn (deref (:state srv)))
-        (when (zero? (mod i 10))
-          (let [s (deref (:state srv))
-                kv (server/kv-state srv)
-                txt (pr-str {:id id :role (:role s) :term (:current-term s)
-                             :commit (:commit-index s) :log-len (count (:log s))
-                             :kv kv :cmds (core/committed-commands-vec s)})]
-            (durable/write-atomic-bytes! status-file txt)))
-        (cpp/raft_tcp_sleep 15)
-        (recur (inc i))))
-    (let [s (deref (:state srv))
-          kv (server/kv-state srv)
-          txt (pr-str {:id id :role (:role s) :term (:current-term s)
-                       :commit (:commit-index s) :kv kv
-                       :cmds (core/committed-commands-vec s)})]
-      (durable/write-atomic-bytes! status-file txt))
-    (transport/close-network! net)
-    (metrics/log-event! :info id :node-stop {:commit (:commit-index (deref (:state srv)))})))
+    (try
+      (loop [i 0]
+        (when (and (< i max-ticks) (zero? (cpp/raft_stop_requested)))
+          (transport/poll! net)
+          (server/tick! srv)
+          (server/receive! srv)
+          ;; Raft §8: on winning a new term, append a blank no-op (command 0) so
+          ;; any committed entries from prior terms commit immediately in this term.
+          (let [s (deref (:state srv))]
+            (when (noop-needed? (:role s) (:current-term s) (deref noop-term))
+              (reset! noop-term (:current-term s))
+              (server/submit! srv 0)))
+          (when (and (not (deref submitted))
+                     (not (empty? cmd-file))
+                     (server/leader? srv)
+                     (>= (:commit-index (deref (:state srv))) 1)
+                     (durable/file-exists? cmd-file))
+            (let [raw (slurp cmd-file)
+                  lines (remove str/blank? (str/split-lines raw))]
+              (doseq [ln lines]
+                (server/submit! srv (read-string ln)))
+              (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state srv))))})
+              (reset! submitted true)))
+          ;; Bug #25 fix: periodic automatic snapshot compaction when committed entries
+          ;; beyond snapshot-index reach RAFT_SNAPSHOT_THRESHOLD.
+          (let [s (deref (:state srv))]
+            (when (should-auto-compact? (:commit-index s) (:snapshot-index s) snap-threshold)
+              (server/compact! srv (:commit-index s))))
+          (persist-fn (deref (:state srv)))
+          (when (zero? (mod i 10))
+            (let [s (deref (:state srv))
+                  kv (server/kv-state srv)
+                  txt (pr-str {:id id :role (:role s) :term (:current-term s)
+                               :commit (:commit-index s) :log-len (count (:log s))
+                               :kv kv :cmds (core/committed-commands-vec s)})]
+              (durable/write-atomic-bytes! status-file txt)))
+          (cpp/raft_tcp_sleep 15)
+          (recur (inc i))))
+      (let [s (deref (:state srv))
+            kv (server/kv-state srv)
+            txt (pr-str {:id id :role (:role s) :term (:current-term s)
+                         :commit (:commit-index s) :kv kv
+                         :cmds (core/committed-commands-vec s)})]
+        (durable/write-atomic-bytes! status-file txt))
+      (finally
+        (transport/close-network! net)
+        (metrics/log-event! :info id :node-stop {:commit (:commit-index (deref (:state srv)))})))))

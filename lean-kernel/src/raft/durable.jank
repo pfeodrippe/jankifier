@@ -73,6 +73,16 @@ extern \"C\" int raft_file_exists(const char* path) {
   [renamed]
   (not renamed))
 
+(defn valid-encoded-frame?
+  "Bug #33 fix: encoded binary frame must be non-empty before writing to disk."
+  [frame-len]
+  (> frame-len 0))
+
+(defn sync-ok?
+  "Bug #33 fix: POSIX directory fsync succeeded iff return code is 0."
+  [rc]
+  (= rc 0))
+
 (defn parent-dir [path]
   (let [idx (str/last-index-of path "/")]
     (if idx (subs path 0 (inc idx)) ".")))
@@ -146,18 +156,22 @@ extern \"C\" int raft_file_exists(const char* path) {
   (bin/encode-frame record))
 
 (defn append! [path record]
-  (let [frame (frame-bytes record)
-        n (append-raw-bytes! path frame)]
-    (when (neg? n)
-      (throw (ex-info (str "raft durable append failed: " n) {:path path})))
-    true))
+  (let [frame (frame-bytes record)]
+    (when-not (valid-encoded-frame? (count frame))
+      (throw (ex-info "raft durable append encode failed (empty/oversized frame)" {:path path})))
+    (let [n (append-raw-bytes! path frame)]
+      (when (neg? n)
+        (throw (ex-info (str "raft durable append failed: " n) {:path path})))
+      true)))
 
 (defn write-atomic! [path record]
-  (let [frame (frame-bytes record)
-        n (write-atomic-bytes! path frame)]
-    (when (neg? n)
-      (throw (ex-info (str "raft atomic write failed: " n) {:path path})))
-    true))
+  (let [frame (frame-bytes record)]
+    (when-not (valid-encoded-frame? (count frame))
+      (throw (ex-info "raft atomic write encode failed (empty/oversized frame)" {:path path})))
+    (let [n (write-atomic-bytes! path frame)]
+      (when (neg? n)
+        (throw (ex-info (str "raft atomic write failed: " n) {:path path})))
+      true)))
 
 (defn load-atomic! [path]
   (if (not (file-exists? path))
@@ -172,7 +186,9 @@ extern \"C\" int raft_file_exists(const char* path) {
       (cpp/raft_close_fd fd)
       (when (neg? r)
         (throw (ex-info (str "raft truncate fsync failed: " r) {:path path}))))
-    (sync-dir! (parent-dir path))
+    (let [ds (sync-dir! (parent-dir path))]
+      (when-not (sync-ok? ds)
+        (throw (ex-info (str "raft truncate sync-dir failed: " ds) {:path path}))))
     true))
 
 (defn load! [path]

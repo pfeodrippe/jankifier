@@ -8,10 +8,14 @@
   Library namespace: pure on load. Call `(run-checks!)` or run `aux_safety_run.jank`."
   (:require [jank2lean :as l]
             [raft.core :as core]
+            [raft.cluster :as cluster]
+            [raft.client :as client]
+            [raft.transport :as transport]
             [raft.linearizable :as lin]
             [raft.metrics :as metrics]
             [raft.storage :as storage]
             [raft.cli :as cli]
+            [raft.proof.model :refer [ClusterState Entry RaftState]]
             [lean.int32 :as Int32]
             [lean.core :refer [Int32 Bool Nat]]))
 
@@ -23,6 +27,13 @@
 (l/defschema raft.cli/noop-needed? [[role :keyword] [current-term :i32] [last-noop-term :i32]] :bool)
 (l/defschema raft.cli/should-auto-compact? [[commit-idx :nat] [snap-idx :nat] [threshold :nat]] :bool)
 (l/defschema raft.cli/valid-node-config? [[node-id :i32] [peer-ids [:vec :i32]]] :bool)
+(l/defschema raft.cli/valid-port? [[port :i32]] :bool)
+(l/defschema raft.transport/valid-listener-fd? [[fd :i64]] :bool)
+(l/defschema raft.transport/valid-tls-handles? [[server-ctx :i64] [client-ctx :i64] [listeners-ok :bool]] :bool)
+(l/defschema raft.core/committed-entries [[state RaftState]] [:vec Entry])
+(l/defschema raft.cluster/committed-commands [[cluster ClusterState] [id :i32]] [:vec :nat])
+(l/defschema raft.client/state [[c ClusterState] [node-id :i32]] RaftState)
+(l/defschema raft.client/committed [[c ClusterState] [node-id :i32]] [:vec :nat])
 
 ;; ---------------------------------------------------------------------------
 ;; 1. raft.linearizable/seq-ok: valid write-then-read accepted, stale read rejected
@@ -117,9 +128,48 @@
              (= (core/member? peer-ids node-id) true)
              (= (cli/valid-node-config? node-id peer-ids) true))))
 
+(l/defthm cli-valid-port-bounds-safe
+  "Bug #35 fix: `cli/valid-port?` accepts iff port lies in [1, 65535]."
+  [[port :i32]]
+  (and (l/=> (or (<= port 0) (> port 65535))
+             (= (cli/valid-port? port) false))
+       (l/=> (<= 1 port) (<= port 65535)
+             (= (cli/valid-port? port) true))))
+
 ;; ---------------------------------------------------------------------------
-;; 5. Mutation test: stale read acceptance is unprovable (must FAIL!)
+;; 5. raft.transport init handle validation & raft.client delegation
 ;; ---------------------------------------------------------------------------
+
+(l/defthm transport-init-handles-safety
+  "Bug #32 fix: `transport/valid-listener-fd?` rejects non-positive -errno FDs;
+  `transport/valid-tls-handles?` rejects failed server/client SSL_CTX handles
+  (<= 0) or invalid listeners, accepting iff sctx > 0, cctx > 0, and listeners-ok."
+  [[fd :i64] [sctx :i64] [cctx :i64] [listeners-ok :bool]]
+  (and (l/=> (<= fd 0)
+             (= (transport/valid-listener-fd? fd) false))
+       (l/=> (< 0 fd)
+             (= (transport/valid-listener-fd? fd) true))
+       (l/=> (or (<= sctx 0) (<= cctx 0) (= listeners-ok false))
+             (= (transport/valid-tls-handles? sctx cctx listeners-ok) false))
+       (l/=> (< 0 sctx) (< 0 cctx) (= listeners-ok true)
+             (= (transport/valid-tls-handles? sctx cctx listeners-ok) true))))
+
+(l/defthm client-cluster-delegation-safe
+  "Bug #36 fix: `raft.client/state` and `raft.client/committed` faithfully
+  delegate to `cluster/node` and `cluster/committed-commands` without
+  transforming or dropping state."
+  [[c ClusterState] [node-id :i32]]
+  (and (= (client/state c node-id) (cluster/node c node-id))
+       (= (client/committed c node-id) (cluster/committed-commands c node-id))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Mutation tests: buggy predicates MUST fail!
+;; ---------------------------------------------------------------------------
+
+(defn mutant-tls-handles-nonzero [sctx cctx listeners-ok]
+  (and (not= sctx 0) (not= cctx 0) listeners-ok))
+(l/defschema raft.proof.aux-safety/mutant-tls-handles-nonzero
+  [[sctx :i64] [cctx :i64] [listeners-ok :bool]] :bool)
 
 (l/defthm aux-mutant-stale-read-accepted-fails
   "Mutant check: claiming a stale read passes `lin/seq-ok` must fail."
@@ -129,8 +179,15 @@
         (not= v1 v2)
         (= (lin/seq-ok [v1 v2 (- 0 v1)]) 1)))
 
+(l/defthm aux-mutant-tls-bad-ctx-accepted-fails
+  "Mutant (Bug #32): checking sctx != 0 instead of sctx > 0 accepts negative
+  error codes (-2..-5) and fails TLS init safety."
+  [[sctx :i64] [cctx :i64]]
+  (l/=> (<= sctx 0)
+        (= (mutant-tls-handles-nonzero sctx cctx true) false)))
+
 (defn run-checks!
-  "Run all auxiliary Raft module proofs and mutation check."
+  "Run all auxiliary Raft module proofs and mutation checks."
   []
   (println "raft-aux-linearizable-write-read:" (:status (l/check! linearizable-seq-ok-write-read)))
   (println "raft-aux-linearizable-stale-rejected:" (:status (l/check! linearizable-seq-ok-rejects-stale-read)))
@@ -139,7 +196,11 @@
   (println "raft-aux-cli-noop-sec8:" (:status (l/check! cli-noop-needed-raft-sec8)))
   (println "raft-aux-cli-auto-compact:" (:status (l/check! cli-auto-compact-safe)))
   (println "raft-aux-cli-valid-node-config:" (:status (l/check! cli-valid-node-config-safe)))
-  (println "raft-aux-mutant-stale-read-fails:" (:status (l/check! aux-mutant-stale-read-accepted-fails))))
+  (println "raft-aux-cli-valid-port:" (:status (l/check! cli-valid-port-bounds-safe)))
+  (println "raft-aux-transport-init-handles:" (:status (l/check! transport-init-handles-safety)))
+  (println "raft-aux-client-delegation:" (:status (l/check! client-cluster-delegation-safe)))
+  (println "raft-aux-mutant-stale-read-fails:" (:status (l/check! aux-mutant-stale-read-accepted-fails)))
+  (println "raft-aux-mutant-tls-bad-ctx-fails:" (:status (l/check! aux-mutant-tls-bad-ctx-accepted-fails))))
 
 (comment
   (run-checks!))
