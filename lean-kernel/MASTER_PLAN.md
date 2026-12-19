@@ -1275,9 +1275,11 @@ Implemented in `src/jank2lean/env.jank` and verified end-to-end in `src/raft/pro
 - **Built-in Elle rw-register linearizability oracle:** `elle-replay-sound`, `raft-kv-cross-node-linearizable`, and `raft-readindex-kv-linearizable` prove end-to-end Raft KV linearizability across crashes, snapshots, dynamic membership changes, and ReadIndex reads, paired with Lean-side `l/search!` stale-read falsification.
 
 ### 11.3 `jank2lean` Platform Polish, Speed & Language Coverage
-1. **Portable packaging & external-repo adoption:**
+1. **Portable packaging & Clojars publication (for both `jank2lean` and `raft`):**
    - **Done:** parameterized `build-dylib.sh` (`JANK_DIR`, `LEAN_DIR`, `LEAN_SRC_DIR`, `LLVM_PREFIX`, `LLVM_CELLAR`, `HOMEBREW_PREFIX`, `SDKROOT`) with local defaults.
-   - **Next:** package `jank2lean` (including `jank2lean.env`) and `raft` as clean reusable libraries installable/consumable from external jank repos against stock Lean 4 + stock jank, with a quickstart template showing how to plug any stateful jank service into `jank2lean.env` (`ideal` → `lossy-network` → `crash-stop` → `adversarial` + Elle).
+   - **Next:** split and package two standalone, Clojars-publishable libraries with clean `project.edn` / `deps.edn` / `pom.xml` metadata, semantic versioning, release CI, and zero repo-internal path assumptions:
+     - **`jank2lean`** (`jank2lean`, `jank2lean.env`, `lean.*` prelude + portable Lean host / `libjank_embed` build & distribution workflow against stock Lean 4 + stock jank), with a quickstart template showing how to plug any stateful jank service into `jank2lean.env` (`ideal` → `lossy-network` → `crash-stop` → `adversarial` + Elle).
+     - **`raft`** (`raft.core`, `raft.cluster`, `raft.server`, `raft.protocol`, `raft.sm`, `raft.wal`, `raft.durable`, `raft.storage`, `raft.wire`, `raft.tcp`, `raft.tls`, `raft.transport`, plus optional `raft.proof.*` verification artifact) as a standalone verified Raft library depending on `jank2lean` only at dev/verify time.
 2. **Fast CI & caching (~8 min → <60s warm):**
    - **Done:** Content-addressed on-disk check cache in `JankHost.lean` (`target/lean-cache/checks/`, exact byte-equality verified on `.key` + `.edn`, keyed by `Lean.versionString`, imported `.olean` fingerprints, shared prelude, and canonical Lean blocks; bypassed with `JANK2LEAN_NO_DISK_CACHE=1` or `./tools/prove-all.sh --no-cache`).
    - **Next:** cache translated IR/lemma Lean strings in `runtime.jank` (avoid re-serializing ~800 KB Lean files just to hit the disk cache), persist `.olean` proof modules for single-lemma incremental reuse, and parallelize independent manifest files across CPU cores in `./tools/prove-all.sh`.
