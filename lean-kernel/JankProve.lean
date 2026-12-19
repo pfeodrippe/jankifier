@@ -128,4 +128,6 @@ def main : IO Unit := do
   let _ ← timedEval "src/doseq_state_run.jank"
   let _ ← timedEval "src/kw_case_run.jank"
   let result ← timedEval "src/runtime_run.jank"
+  let (hits, misses) ← diskCacheStats
+  IO.println s!"[disk-cache] hits={hits} misses={misses}"
   IO.println s!"jank result: {result}"

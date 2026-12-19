@@ -25,4 +25,6 @@ def main (args : List String) : IO Unit := do
   for f in args.dropLast do
     let _ ← jankEvalFile f
   let result ← jankEvalFile ((args.getLast?).getD "src/raft/proofs.jank")
+  let (hits, misses) ← diskCacheStats
+  IO.println s!"[disk-cache] hits={hits} misses={misses}"
   IO.println s!"jank result: {result}"

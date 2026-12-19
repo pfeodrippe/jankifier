@@ -121,6 +121,127 @@ initialize chainRoots : IO.Ref (Std.HashMap String Nat) ← IO.mkRef {}
 initialize blockCache : IO.Ref (Std.HashMap (Nat × String) (Nat × Environment)) ← IO.mkRef {}
 initialize blockCounter : IO.Ref Nat ← IO.mkRef 0
 
+/-! On-disk content-addressed check cache.
+Each check is keyed by exact byte equality of:
+  (cache version, Lean.versionString, imported .olean fingerprints,
+   shared prelude, all non-final blocks, canonicalized check block).
+The session-specific namespace `JankCheck<N>` is normalized to `JankCheck` only
+on the outer `namespace`/`end` wrapper; if the check body itself mentions
+`JankCheck` (e.g. isolation tests), disk caching is skipped. Both `.key` and
+`.edn` are written atomically via temp-file rename, and every hit verifies
+exact equality (`storedKey == canonicalKey`) so hash collisions are impossible.
+Set `JANK2LEAN_NO_DISK_CACHE=1` to bypass disk caching completely. -/
+
+def diskCacheVersion : String := "jankhost-disk-cache-v1"
+def nsPlaceholder : String := "__JANK_CHECK_NS__"
+
+initialize diskCacheHits : IO.Ref Nat ← IO.mkRef 0
+initialize diskCacheMisses : IO.Ref Nat ← IO.mkRef 0
+initialize diskWriteSeq : IO.Ref Nat ← IO.mkRef 0
+initialize diskDirReady : IO.Ref Bool ← IO.mkRef false
+
+def diskCacheStats : IO (Nat × Nat) := do
+  return (← diskCacheHits.get, ← diskCacheMisses.get)
+
+def diskCacheEnabled : IO Bool := do
+  match ← IO.getEnv "JANK2LEAN_NO_DISK_CACHE" with
+  | some "1" | some "true" => return false
+  | _ => return true
+
+def diskCacheDir : IO System.FilePath := do
+  let base := match ← IO.getEnv "JANK2LEAN_CACHE_DIR" with
+    | some d => if d.isEmpty then "target/lean-cache" else d
+    | none => "target/lean-cache"
+  return System.FilePath.mk base / "checks"
+
+def hasSubstr (s pat : String) : Bool :=
+  (s.splitOn pat).length > 1
+
+def canonicalizeCheck (check : String) : Option (String × String) :=
+  if check.startsWith "#check " && !hasSubstr check "JankCheck" then
+    some ("", check)
+  else
+  let lines := check.splitOn "\n"
+  match lines with
+  | [] => none
+  | first :: rest =>
+    match first.splitOn " " with
+    | ["namespace", nsName] =>
+      if !nsName.startsWith "JankCheck" then none
+      else
+        let arr := rest.toArray
+        -- Find last non-empty line, which must be `end <nsName>`.
+        let rec findLast : Nat → Option Nat
+          | 0 => none
+          | idx + 1 =>
+            if (arr[idx]!).all (fun c => c == ' ' || c == '\r' || c == '\t') then findLast idx else some idx
+        match findLast arr.size with
+        | none => none
+        | some endIdx =>
+          if arr[endIdx]! != "end " ++ nsName then none
+          else
+            let mid := arr.extract 0 endIdx
+            if mid.any (fun l => hasSubstr l "JankCheck") then none
+            else
+              let tail := arr.extract (endIdx + 1) arr.size
+              let canonLines := #["namespace JankCheck"] ++ mid ++ #["end JankCheck"] ++ tail
+              some (nsName, "\n".intercalate canonLines.toList)
+    | _ => none
+
+def importFingerprints (imports : Array String) : IO (Option String) := do
+  if imports.isEmpty then return some ""
+  let mut parts : Array String := #[]
+  for imp in imports do
+    try
+      let p ← Lean.findOLean imp.toName
+      let md ← p.metadata
+      parts := parts.push s!"{imp}={p}:{md.byteSize}:{md.modified.sec}.{md.modified.nsec}"
+    catch _ =>
+      return none
+  return some ("\n".intercalate parts.toList)
+
+def diskCachePaths (dir : System.FilePath) (key : String) : System.FilePath × System.FilePath :=
+  let h1 := hash key
+  let h2 := hash (key ++ "\n#jankhost-v1")
+  let len := key.utf8ByteSize
+  let stem := s!"{h1}_{h2}_{len}"
+  (dir / (stem ++ ".key"), dir / (stem ++ ".edn"))
+
+def writeFileAtomic (path : System.FilePath) (content : String) : IO Unit := do
+  let pid ← IO.Process.getPID
+  let seq ← hostLock.atomically (diskWriteSeq.modifyGet fun n => (n, n + 1))
+  let tmp := System.FilePath.mk s!"{path}.tmp.{pid}.{seq}"
+  IO.FS.writeFile tmp content
+  IO.FS.rename tmp path
+
+def diskCacheLookup (key : String) (nsName : String) : IO (Option String) := do
+  try
+    let dir ← diskCacheDir
+    let (keyPath, ednPath) := diskCachePaths dir key
+    if !(← ednPath.pathExists) || !(← keyPath.pathExists) then
+      return none
+    let storedKey ← IO.FS.readFile keyPath
+    if storedKey != key then
+      return none
+    let storedEdn ← IO.FS.readFile ednPath
+    return some (if nsName.isEmpty then storedEdn else storedEdn.replace nsPlaceholder nsName)
+  catch _ =>
+    return none
+
+def diskCacheStore (key : String) (nsName : String) (response : String) : IO Unit := do
+  try
+    let dir ← diskCacheDir
+    if !(← diskDirReady.get) then
+      IO.FS.createDirAll dir
+      hostLock.atomically (diskDirReady.set true)
+    let (keyPath, ednPath) := diskCachePaths dir key
+    let normEdn := if nsName.isEmpty then response else response.replace nsName nsPlaceholder
+    -- Write .key before .edn so any reader observing .edn always finds .key.
+    writeFileAtomic keyPath key
+    writeFileAtomic ednPath normEdn
+  catch _ =>
+    pure ()
+
 /-- Kept environments share most of their data; past this many the cache
 starts over (every block is then elaborated again once). -/
 def blockCacheLimit : Nat := 4096
@@ -200,22 +321,40 @@ def parseRequest (input : String) : Option (Array String × String × String) :=
     some (imports, "0", "")
 
 unsafe def jankElabHost (request : String) : IO String := do
-  let some (imports, _worker, source) := parseRequest request
+  let some (imports, _worker, rawSource) := parseRequest request
     | return errorResponse "invalid check request"
+  let (sharedOpt, checkSource) :=
+    match splitShared rawSource with
+    | some (s, c) => (some s, c)
+    | none => (none, rawSource)
+  let blocks := splitBlocks checkSource
+  let some (checkStart, check) := blocks.back? | return errorResponse "empty check"
+  -- Tier 1: exact content-addressed on-disk check cache.
+  let diskEnabled ← diskCacheEnabled
+  let mut diskEntry : Option (String × String) := none
+  if diskEnabled then
+    if let some (nsName, canonCheck) := canonicalizeCheck check then
+      if let some impFp ← importFingerprints imports then
+        let preBlocks := blocks.pop.map (·.2)
+        let key := String.intercalate "\n-- jank-cache-sep\n"
+          ([diskCacheVersion, Lean.versionString, impFp, sharedOpt.getD ""]
+            ++ preBlocks.toList ++ [canonCheck])
+        if let some hit ← diskCacheLookup key nsName then
+          hostLock.atomically (diskCacheHits.modify (· + 1))
+          return hit
+        diskEntry := some (key, nsName)
+  if diskEnabled then
+    hostLock.atomically (diskCacheMisses.modify (· + 1))
   let base ← baseEnvFor imports
   let mut env := base
-  let mut source := source
   let mut rootKey := importsKey imports
-  if let some (shared, check) := splitShared source then
+  if let some shared := sharedOpt then
     match ← sharedEnvFor (importsKey imports) base shared with
     | .ok e =>
       env := e
-      source := check
       rootKey := rootKey ++ "\n" ++ shared
     | .error msg => return errorResponse msg
   let opts : Options := Elab.async.set {} false
-  let blocks := splitBlocks source
-  let some (checkStart, check) := blocks.back? | return errorResponse "empty check"
   -- Every block before the check: the kept environment, or elaborate it once.
   let mut chain ← chainRootFor rootKey
   let mut blockDiags : Array JankDiagnostic := #[]
@@ -229,7 +368,10 @@ unsafe def jankElabHost (request : String) : IO String := do
       let ds ← blockDiagnostics messages start
       blockDiags := blockDiags ++ ds
       if ds.any (fun d => d.severity == "error") then
-        return responseToEdn { status := "error", diagnostics := blockDiags }
+        let resp := responseToEdn { status := "error", diagnostics := blockDiags }
+        if let some (key, nsName) := diskEntry then
+          diskCacheStore key nsName resp
+        return resp
       let id ← nextBlockId
       hostLock.atomically do
         if (← blockCache.get).size ≥ blockCacheLimit then blockCache.set {}
@@ -254,7 +396,7 @@ unsafe def jankElabHost (request : String) : IO String := do
       else
         let axioms := axiomsOf newEnv thm
         let bad := axioms.filter fun a => !allowedAxioms.contains a
-        let skip := if usesKernelSkip source then
+        let skip := if usesKernelSkip checkSource then
             #[{ severity := "error",
                 message := "soundness audit: kernel type checking must not be disabled" }]
           else #[]
@@ -265,6 +407,9 @@ unsafe def jankElabHost (request : String) : IO String := do
   let (auditDiags, axioms) := audit
   let diagnostics := diagnostics ++ auditDiags
   let failed := hasError || !auditDiags.isEmpty
-  return responseToEdn { status := if failed then "error" else "ok",
-                         diagnostics := diagnostics,
-                         axioms := axioms.map toString }
+  let resp := responseToEdn { status := if failed then "error" else "ok",
+                              diagnostics := diagnostics,
+                              axioms := axioms.map toString }
+  if let some (key, nsName) := diskEntry then
+    diskCacheStore key nsName resp
+  return resp

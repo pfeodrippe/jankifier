@@ -1278,7 +1278,9 @@ Package the proof harness pattern from `raft.proof.{world,crash,servers,membersh
 
 ### 11.3 `jank2lean` Platform Polish, Speed & Language Coverage
 1. **Portable packaging:** parameterize `build-dylib.sh` (remove hardcoded local macOS/LLVM paths) and provide a clean install/build workflow against stock Lean 4 + stock jank (or prebuilt `libjank_embed.dylib` / Nix flake).
-2. **Fast CI:** add `.olean` disk caching and parallel checking in `tools/prove-all.sh` to cut full-suite runs from ~13 min down to ~1–2 min.
+2. **Fast CI & caching:**
+   - **Done:** Content-addressed on-disk check cache in `JankHost.lean` (`target/lean-cache/checks/`, exact byte-equality verified on `.key` + `.edn`, keyed by `Lean.versionString`, imported `.olean` fingerprints, shared prelude, and canonical Lean blocks; bypassed with `JANK2LEAN_NO_DISK_CACHE=1` or `./tools/prove-all.sh --no-cache`). Warm `./tools/prove-all.sh` hits 769/770 checks (only `runtime-checks-isolated` bypasses by design), cutting total runtime from **774s → 496s** (`membership_safety.jank` 138.7s → 43.8s, `commit_safety.jank` 67.9s → 26.1s, `client_safety.jank` 42.5s → ~10s).
+   - **Next:** The remaining ~496s on a warm run is jank-side JIT compilation + re-translating shared IR/lemmas into Lean strings (~4.5s per 325-lemma theorem). Caching translated lemma/def strings in `runtime.jank`, persisting `.olean` modules for partial-edit reuse, and parallelizing independent manifest files across workers will cut warm runs toward <60s.
 3. **Remaining language & C++ coverage (`SUPPORT.md`):**
    - Protocols/multimethods and user datatypes (`defrecord` / `deftype` / `reify`).
    - Close remaining soundness edges (e.g., `UPSTREAM.md` #2 loop-local float truncation).
