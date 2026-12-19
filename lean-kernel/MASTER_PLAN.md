@@ -1284,6 +1284,21 @@ Implemented in `src/jank2lean/env.jank` and verified end-to-end in `src/raft/pro
    - Close remaining soundness edges (e.g., `UPSTREAM.md` #2 loop-local float truncation).
    - Deeper C++ interop modeling (RAII/destructors, heap pointer aliasing) and concurrency/fairness scheduler models.
 
+### 11.4 Binary Codec & Provable Performance
+Replace EDN (`pr-str` / `read-string`) on the wire and WAL hot paths and mathematically prove algorithmic, byte-size, write-amplification, and step-count bounds directly in Lean 4 via `jank2lean`:
+1. **Binary Wire & WAL Codec (`src/raft/codec.jank`):**
+   - Replace `pr-str`/`read-string` in `transport.jank` and `durable.jank` with a deterministic big-endian binary format (fixed-width headers, tagged RPC/WAL opcodes, length-prefixed entry/payload vectors, IEEE CRC32 trailers), removing `read-string` from the security/crash TCB.
+   - Prove byte-level `decode(encode(x)) = ok(x)` round-trip, malformed/truncated/oversized byte rejection (total decoder, zero crashes), exact encoded byte-size formulas (fixed $O(1)$ bytes for heartbeats/votes/WAL vote records; linear $O(|\text{entries}|)$ for `AppendEntries`), and single-pass $O(L)$ linear-time decoding via strict cursor-progress measures (ruling out parser DoS).
+2. **Algorithmic Hot-Path Upgrades & Equivalence Proofs:**
+   - Replace `core/entry-at`'s $O(N)$ linear `reduce` scan with an $O(1)$ indexed lookup (`nth log (- i snapshot-index)`) proved mathematically equivalent under `contig-from?`.
+   - Replace `core/merge-log`'s $O(N \cdot M)$ nested scan with an $O(N + M)$ suffix-splice proved mathematically equivalent to `merge-log`.
+   - Upgrade `transport.jank` from sequential per-FD polling to a batched `poll()` / `kqueue` readiness loop across all sockets.
+3. **Message, Write-Amplification & Resource Complexity Proofs (`src/raft/proof/perf_bounds.jank`):**
+   - Prove `ReadIndex` appends **0 log entries** and writes **0 WAL bytes**; rejected `PreVote` causes **0 term bumps** and **0 disk writes**; each broadcast sends at most $|\text{peers}| - 1$ messages; WAL term/vote/commit deltas have $O(1)$ write amplification regardless of log length.
+   - Upgrade core log/commit indices from `:i32` to `:i64` if unbounded $> 2^{31}-1$ action runs are needed.
+4. **Native Microbenchmarks & Multi-Process Chaos Soak:**
+   - Pair the Lean worst-case complexity proofs with native compiled jank/C++ microbenchmarks (encode/decode MB/s, WAL ops/s, commits/s over TCP/mTLS) and a multi-process `SIGKILL` + network-partition chaos soak verified by Elle.
+
 ---
 
 ## Appendix A: commands
