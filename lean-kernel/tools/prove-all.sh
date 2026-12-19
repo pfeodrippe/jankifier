@@ -41,4 +41,5 @@ grep '^\[disk-cache\]' "$LOG" | tail -1 || true
 python3 tools/timing.py "$LOG" target
 python3 tools/check_results.py "$LOG" tools/expected-status.txt
 check=$?
+rm -rf /tmp/raft-smoke-* /tmp/raft-durable-* /tmp/raft-tls-* /tmp/raft-tcp-* /tmp/raft-soak-* /tmp/raft-prod-soak-* /tmp/raft-chaos-* /tmp/raft-auth-* /tmp/raft-client-* /tmp/raft-lin-* /tmp/raft-runtime-* /tmp/raft-bench-* /tmp/raft-server-*.edn /tmp/raft-wal-fault-* 2>/dev/null || true
 [ "$code" -eq 0 ] && [ "$check" -eq 0 ]

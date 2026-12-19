@@ -9,6 +9,7 @@ HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-/opt/homebrew}"
 SDKROOT="${SDKROOT:-$(xcrun --show-sdk-path 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.1.sdk)}"
 CORE_OBJS=($(find "$J/build/CMakeFiles/jank_exe_phase_2.dir/core-libs" -name '*.o'))
 "$LLVM_PREFIX/bin/clang++" -std=gnu++20 -O2 -shared \
+  -DJANK_DIR_STR="\"$J\"" -DLEAN_KERNEL_DIR_STR="\"$PWD\"" \
   -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -DGC_THREADS -DPOINTER_MASK=0x0000FFFFFFFFFFFF -DIMMER_HAS_LIBGC=1 -DIMMER_TAGGED_NODE=0 -DHAVE_CXX14=1 -DCPPINTEROP_USE_REPL -DFOLLY_HAVE_JEMALLOC=0 -DFOLLY_HAVE_TCMALLOC=0 -DFOLLY_ASSUME_NO_JEMALLOC=1 -DFOLLY_ASSUME_NO_TCMALLOC=1 \
   -I"$J/build" -I"$J" -I"$L/include" -I"$SRC" -I"$PWD" \
   -isystem "$LLVM_CELLAR/include" -isystem "$J/include/cpp" -isystem "$J/third-party/bdwgc/include" -isystem "$J/third-party/folly" -isystem "$J/third-party/immer" -isystem "$J/third-party/cpptrace/include" -isystem "$J/third-party/boost-preprocessor/include" -isystem "$J/third-party/boost-multiprecision/include" -isystem "$J/third-party/boost-process/include" -isystem "$J/third-party/stduuid/include" -isystem "$J/third-party/json/include" -isystem "$J/third-party/isocline/include" -isystem "$HOMEBREW_PREFIX/include" -isystem "$J/build/third-party/cpptrace/include" \

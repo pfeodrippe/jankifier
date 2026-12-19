@@ -1339,19 +1339,59 @@ Auditing the C++ FFI boundary (`bin.jank`, `tcp.jank`, `durable.jank`, `tls.jank
 
 ## 13. Idiomatic Clojure-First Proof Ergonomics & Stronger Automation — **Done**
 
-Auditing the proof suites exposed recurring accidental verbosity: redundant 0-arg `defclaim` wrappers separated from their `defthm` + manual `(l/intro ...)`, double-bracket `[[x T] [y U]]` binder noise, repeated 7-field `(= (:k s2) (:k s))` conjunctions, manual `by-cases` + `simp` where Lean's `simp; grind` closes automatically, and missing REPL-first helpers (`check-ns!`, `try-prove`).
+Auditing the proof suites exposed recurring accidental verbosity: redundant 0-arg `defclaim` wrappers separated from their `defthm` + manual `(l/intro ...)`, repeated 7-field `(= (:k s2) (:k s))` conjunctions, manual `by-cases` + `simp` where Lean's `simp; grind` closes automatically, and missing REPL-first helpers (`check-ns!`, `try-prove`).
 
 ### 13.1 Clojure-Native Proof DSL Upgrades — **Done** (`src/jank2lean.jank`, `src/jank2lean/runtime.jank`)
-- **Flat Clojure signatures** `[s RaftState, peer :i32, sent-last :i32]` supported uniformly in `defthm`, `deflemma`, `defprop`, `defspec`, and `defclaim` (100% backward-compatible with `[[s RaftState] ...]`).
-- **First-class `:given [h pred, ...]` & `:when [pred, ...]` clauses** cleanly separating universally quantified variables from named/unnamed preconditions, with automatic introduction into proof scope (no manual `l/intro`).
-- **Inline keyword options** (`:proof [...]`, `:by ...`, `:uses [...]`) directly on `defthm`/`deflemma` without trailing `{...}` maps; omitting `:proof`/`:by` defaults to `l/auto`.
-- **Typed universal `defclaim`** accepting `[x :nat, y :nat]` directly (or `[meta-params] [forall-binders]` for parameterized/mutant claims) with `:given`/`:when`, eliminating `l/forall` boilerplate.
+- **Single canonical syntax (zero fallbacks):** strict vector-pair signatures `[[s RaftState] [peer :i32] [h (pred s)]]` everywhere (`defschema`, `defthm`, `deflemma`, `defprop`, `defspec`, `defclaim`, `try-prove`) and a single optional trailing options map `{:proof [...] :by ... :uses [...]}` (composable Clojure data; omitted when default `l/auto` closes the goal). Flat `[x :nat]` signatures, `:given`/`:when`, and flattened `:proof`/`:by`/`:uses` keyword options are rejected (`lemma-keyword-options = :refused`, `lemma-flat-sig = :refused`).
+- **Typed universal `defclaim`** accepting canonical vector-pair binders `[[x :nat] [y :nat]]` directly (or `[meta-params] [[x :nat] ...]` for parameterized/mutant claims), eliminating `l/forall` boilerplate.
 - **Statement combinators** `l/same-fields` (`(l/same-fields s2 s [:current-term :voted-for ...])`) and `l/fields=` (`(l/fields= s {:role :leader :current-term t})`) expanded cleanly across all theorem/claim/search forms.
 - **Stronger `l/auto` & `l/grind-with`:** upgraded `l/auto` with `(simp [unfold...]; grind)` and `(simp [unfold...]; omega)` so routine preservation/C++/guard theorems prove automatically with **zero tactic boilerplate**; added `(l/grind-with fn1 fn2 ...)` for targeted unfold hints.
-- **REPL helpers:** `(l/check-ns!)` / `(l/check-ns! 'ns)` to check all `defthm`s in a namespace in declaration order from the REPL, and `(l/try-prove [x :nat] ...)` for instant unnamed one-liner verification.
+- **REPL helpers:** `(l/check-ns!)` / `(l/check-ns! 'ns)` to check all `defthm`s in a namespace in declaration order from the REPL, and `(l/try-prove [[x :nat]] ...)` for instant unnamed one-liner verification.
 
 ### 13.2 Refactor Modern Proof Suites & Verify — **Done**
-- Refactored `ops_safety.jank`, `cpp_safety.jank`, `server_ext_safety.jank`, `transport_safety.jank`, `codec_safety.jank`, `perf_bounds.jank`, `storage_safety.jank`, `prod_features_safety.jank`, `fairness_liveness.jank`, and `lang_coverage_run.jank` — eliminating 400+ lines of proof boilerplate (all 10 real C++ theorems/mutants and routine Raft preservation theorems now require **zero** manual proof tactics).
+- Refactored `ops_safety.jank`, `cpp_safety.jank`, `server_ext_safety.jank`, `transport_safety.jank`, `codec_safety.jank`, `perf_bounds.jank`, `storage_safety.jank`, `prod_features_safety.jank`, `fairness_liveness.jank`, and `lang_coverage_run.jank` to the canonical vector-pair + options-map syntax — eliminating 400+ lines of proof boilerplate (all 10+ real C++ theorems/mutants and routine Raft preservation theorems now require **zero** manual proof tactics).
+
+---
+
+## 14. Real C++ Bitwise/CRC32/Codec Proofs, Live Bug Fixes (#16–#18), Aux Raft Modules & Track A3 Differential Conformance — **Done**
+
+A full-codebase audit of every `.jank`, `.cpp`, and `.lean` file uncovered three live production bugs (#16–#18), an unproved C++ bitwise/codec/CRC32 layer, unproved auxiliary Raft namespaces, and Track A3 (automated differential conformance of the translator):
+
+### 14.1 Live Production Bug Fixes & Portable C++ Host — **Done**
+- **Bug #16 (`src/raft/cli.jank`, `src/raft/server.jank`):** `cli.jank` instantiated `server/new-server` without a persist callback and called `storage/persist-delta!` *after* `server/tick!` and `server/receive!` had already transmitted RPCs over TCP (live R1 crash-before-persist double-vote window), and `raft_write_text_atomic` renamed `.tmp` without `fsync`. Fixed by adding optional `:persist-fn` to `server/new-server`/`server/persist!`, wiring `cli.jank` to persist synchronously before every TCP send, and `fsync`ing status writes.
+- **Bug #17 (`src/raft/tls.jank`):** `raft_tls_poll` did not wire `raft_cpp::TlsConnGuard` into `SSL_read`/`SSL_write`, did not check `SSL_get_verify_result(ssl) == X509_V_OK`, did not stop reading once a complete frame was buffered (pipelined-frame overflow kill), and short-circuited on `c.failed` before draining remaining buffered frames after `SSL_ERROR_ZERO_RETURN`. Fixed by wiring `TlsConnGuard` (including overflow-safe `can_queue_out`), checking `X509_V_OK`, stopping reads once a frame is complete, and draining buffered frames cleanly on `ZERO_RETURN`.
+- **Bug #18 (`src/raft/ops.jank`, caught live by Track A3 differential conformance!):** `raft.ops/next-index-64` used `(+ idx 1)`, which on live jank hits UPSTREAM.md #1 (`small_integer + small_integer` 32-bit wrap) and returns `-2147483648` at `2147483647` instead of `2147483648`. Fixed to `(inc idx)` (which uses `unchecked_inc` / 64-bit widening) and confirmed bit-exact against Lean's `:nat` model in `diff_conformance_run.jank`.
+- **`kernel.cpp`, `jank_embed.cpp` & `runtime.jank`:** removed duplicate use-after-move push in `kernel.cpp`, added C++ bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`) + unsigned width handling + 64-bit C++ wrapping arithmetic (`:cpp? true`) + 16 zero-sorry bitwise prelude bridge lemmas (`jank_band_zero`, `jank_band_63`, `jank_band_255`, `jank_ushr_*`, `jank_shl_*`, `jank_bor_*`), and parameterized `jank_embed.cpp` include/module paths via build-time defines / environment variables.
+
+### 14.2 Real C++ Bit-Level Codecs, Branchless IEEE CRC32 & Send Budget Proofs (`bin.jank`, `durable.jank`, `tcp.jank`, `tls.jank`, `cpp_safety.jank`) — **Done**
+- Extracted compiled C++ structs called directly by live code: `raft_cpp::BigEndianCodec` (`pack_u16`, `u16_b0`, `u16_b1`, `pack_u32`, `u32_b0..b3`), `raft_cpp::Crc32BitStep` (`branchless_step`, `spec_step`), `raft_cpp::TlsConnGuard::can_queue_out`, and `raft_cpp::SendBudget`.
+- Proved directly from the real C++ ASTs in Lean 4 (all 17/17 checks verified):
+  - `cpp-big-endian-u16-roundtrip` and `cpp-big-endian-u32-roundtrip`
+  - `cpp-crc32-branchless-equiv` (branchless C++ bit-trick `===` IEEE 802.3 CRC32 branch for all `uint32_t`)
+  - `cpp-tls-out-queue-bounds-safety` and `cpp-tcp-send-budget-safety`
+  - C++ mutation tests (`cpp-mutant-crc32-poly-fails`, `cpp-mutant-be-shift-fails`) verified `:error`.
+
+### 14.3 Remaining Raft Modules & Track A3 Differential Translator Conformance — **Done**
+- **Aux Raft proofs (`src/raft/proof/aux_safety.jank`):** proved `linearizable-seq-ok-write-read`, `linearizable-seq-ok-rejects-stale-read`, `metrics-role-code-bijection`, `storage-should-snapshot-strict`, `cli-noop-needed-raft-sec8`, plus mutation test `aux-mutant-stale-read-accepted-fails` (`:error`).
+- **Track A3 Differential Translator Conformance (`src/raft/proof/diff_conformance_run.jank`):** executes 27 live jank checks across all 11 Raft namespaces (`core`, `codec`, `wal`, `ops`, `protocol`, `sm`, `fast`, `linearizable`, `metrics`, `storage`, `cli`) and proves in Lean 4 that every translated Lean model computes the exact identical value (`raft-diff-conformance-all-ok = true`).
+- **Verification:** full `./tools/prove-all.sh --jobs 6` (`unexpected=0`, standard axioms only), live `./tools/raft-multiprocess-chaos.sh` (`SIGKILL` chaos on fixed `cli.jank`), and rebuilt Clojars packages (`packages/jank2lean`, `packages/raft`).
+
+---
+
+## 15. Formal Verification & Falsification of the `jank` Language & Runtime (J1–J10) — **Done**
+
+Auditing the real `jank` compiler+runtime C++ source (`/Users/pfeodrippe/dev/jank/compiler+runtime/`) uncovered **8 brand-new real runtime bugs** (documented in `UPSTREAM.md` #3–#9) in addition to the 2 already in `UPSTREAM.md`. All 10 properties are formalized directly as compiled C++ structs (`namespace jank_rt_current` vs. `namespace jank_rt_fixed`, parsed via libclang AST) plus Lean 4 theorems in `src/jank_lang_safety.jank` and `src/jank_lang_safety_run.jank` (25/25 Lean checks + 4/4 live in-process jank bug reproductions verified):
+
+- **J1. NaN-Box Tag Disjointness & Bijection (`oref.hpp:94-208`):** prove `small_integer` (`0xFFF9`), aligned 48-bit `pointer` (`0xFFFA`), and non-NaN `small_real` (`< 0xFFF8`) tags are pairwise disjoint and exact round-trips.
+- **J2. Total NaN-Box Memory/Type Safety (`oref.hpp:194-197`, `make_box.hpp:82-85`):** disprove on current `tag(f64)` (`0xFFF8_...` untagged, `0xFFF9_...` float→i32 type confusion, `0xFFFA_...` arbitrary wild heap pointer forgery); prove proposed NaN-canonicalizing `tag(f64)` (`0x7FF8_0000_0000_0000`) makes all $2^{64}$ bit patterns safe.
+- **J3. Representation-Independent Boxed Integer Math (`math.hpp:86,200`, `UPSTREAM.md #1`):** disprove `small_integer + small_integer == integer + small_integer` at `2147483647 + 1`; prove proposed `i64`-widening checked arithmetic restores representation independence and `(+ x 1) = (inc x)`.
+- **J4. Overflow-Free Promoting Subtraction (`math.cpp:123-127`):** disprove current `promoting_sub` (passes `l_val - r` instead of `big_integer l - r`, overflowing `i64min - 1`); prove proposed `l - r` fix exact in $\mathbb{Z}$.
+- **J5. Exact 64-bit `quot` & `==` (`math.cpp:321-346, 469-490`):** disprove current `f64`-narrowed `quot` and `is_equiv` (fail at $2^{53} + 1 = 9007199254740993$); prove proposed exact integer fast-path satisfies Euclidean identity `quot*y + rem = x` and exact `i64` equivalence.
+- **J6. Hash/Equality Contract (`big_integer.cpp:116-175`, `number.cpp:134-226`):** disprove `(= x y) → (= (hash x) (hash y))` across `small_integer`/`integer`/`big_integer`; prove proposed `i64`-delegating `big_integer::to_hash` restores the hash/eq invariant across maps and sets.
+- **J7. Defined Bitwise Shifts (`math.cpp:530-584`):** disprove unmasked C++ shift amounts (`r < 0` or `r ≥ 64` UB); prove proposed `r & 63` masking guarantees shift count in `[0, 63]` with zero UB.
+- **J8. Atom Concurrency Guarantees (`atom.cpp:43-63, 215-226`):** disprove re-entrant watch deadlock (`watches.rlock()` held across callback), non-atomic `reset!` watch transition (`load` + store instead of `exchange`), and spurious `compare-and-set!` failure (`compare_exchange_weak` without loop); prove proposed snapshot-before-unlock + `exchange` + `compare_exchange_strong` fix.
+- **J9. Ratio Canonical Sign & `nil` Total Order (`ratio.cpp:47-101`, `nil.cpp:39-47`, `equal.cpp:24-32`):** prove `ratio_data` sign normalization (`den > 0`) and `nil` minimum-element antisymmetry; disprove `ratio::create:96` small-int normalization bypass and prove `make_box(i64)` fix.
+- **J10. Dynamic `loop`/`recur` Type Preservation (`UPSTREAM.md #2`):** disprove fixed-type loop local (`int` truncates `float` recur); prove boxed `object_ref` loop widening fix (and verify `jank2lean` T7 soundness guard rejects unsafe loops).
 
 ---
 

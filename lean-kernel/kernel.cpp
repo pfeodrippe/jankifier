@@ -773,7 +773,9 @@ namespace lean_kernel {
       if(t == "unsigned long" || t == "unsigned long long" || t == "uint64_t" || t == "size_t") return ":u64";
       if(t == "short" || t == "int16_t") return ":i16";
       if(t == "unsigned short" || t == "uint16_t") return ":u16";
-      if(t == "char" || t == "signed char" || t == "int8_t" || t == "unsigned char" || t == "uint8_t") return ":char";
+      if(t == "signed char" || t == "int8_t") return ":i8";
+      if(t == "unsigned char" || t == "uint8_t") return ":u8";
+      if(t == "char") return ":char";
       if(t == "bool") return ":bool";
       return "";
     }
@@ -955,6 +957,10 @@ namespace lean_kernel {
           if(op == "+") {
             return ast_expr(tu, ch[0]);
           }
+          if(op == "~") {
+            auto sub{ ast_expr(tu, ch[0]) };
+            return sub.empty() ? "" : "(bit-not " + sub + ")";
+          }
         }
         return token_expr(tu, c);
       }
@@ -993,6 +999,17 @@ namespace lean_kernel {
             return (is_fp ? "(/ " : "(quot ") + l + " " + r + ")";
           }
           if(op == "%") return "(mod " + l + " " + r + ")";
+          if(op == "&") return "(bit-and " + l + " " + r + ")";
+          if(op == "|") return "(bit-or " + l + " " + r + ")";
+          if(op == "^") return "(bit-xor " + l + " " + r + ")";
+          if(op == "<<") return "(bit-shift-left " + l + " " + r + ")";
+          if(op == ">>") {
+            auto ct{ clang_getCanonicalType(clang_getCursorType(c)) };
+            bool is_unsigned = (ct.kind == CXType_UChar || ct.kind == CXType_UShort ||
+                                ct.kind == CXType_UInt || ct.kind == CXType_ULong ||
+                                ct.kind == CXType_ULongLong);
+            return (is_unsigned ? "(unsigned-bit-shift-right " : "(bit-shift-right ") + l + " " + r + ")";
+          }
         }
         return token_expr(tu, c);
       }
@@ -1286,9 +1303,6 @@ namespace lean_kernel {
         if(s.name.empty()) { return CXChildVisit_Continue; }
         s.cpp_name = cpp_qualified_name(c);
         fill_struct(c, s, rctx->tu, {});
-        if(!s.fields.empty() || !s.methods.empty() || !s.bases.empty()) {
-          out->push_back(std::move(s));
-        }
         if(!s.fields.empty() || !s.methods.empty() || !s.bases.empty()) {
           out->push_back(std::move(s));
         }

@@ -22,6 +22,22 @@
       return peer_eof ? -1 : 0;
     }
   };
+  struct SendBudget {
+    int32_t max_frame;
+    bool valid_frame_len(int32_t len) const {
+      return len > 0 && len <= max_frame;
+    }
+    int32_t next_total(int32_t total, int32_t len, int32_t wrote) const {
+      if (total < 0 || len < total || wrote <= 0) return total;
+      if (wrote > len - total) return len;
+      return total + wrote;
+    }
+    int64_t remaining_ms(int64_t deadline, int64_t now) const {
+      if (deadline <= now) return 0;
+      int64_t diff = deadline - now;
+      return (diff > 2147483647) ? 2147483647 : diff;
+    }
+  };
 }")
 
 (cpp/raw "#include <sys/socket.h>
@@ -65,6 +81,7 @@ static int raft_wait_fd(int fd, short events, int timeout_ms) {
 }
 
 static long raft_send_all_bounded(int fd, const char* buf, long len, int timeout_ms) {
+  raft_cpp::SendBudget budget{ (int32_t)RAFT_MAX_FRAME_BYTES };
   int64_t deadline = raft_now_ms() + timeout_ms;
   long total = 0;
   while(total < len) {
@@ -75,12 +92,12 @@ static long raft_send_all_bounded(int fd, const char* buf, long len, int timeout
 #endif
     ssize_t w = send(fd, buf + total, (size_t)(len - total), flags);
     if(w > 0) {
-      total += w;
+      total = (long)budget.next_total((int32_t)total, (int32_t)len, (int32_t)w);
       continue;
     }
     if(w < 0 && errno == EINTR) continue;
     if(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      int64_t rem = deadline - raft_now_ms();
+      int64_t rem = budget.remaining_ms(deadline, raft_now_ms());
       if(rem <= 0) return -ETIMEDOUT;
       int pr = raft_wait_fd(fd, POLLOUT, (int)rem);
       if(pr == 0) return -ETIMEDOUT;
@@ -161,7 +178,8 @@ extern \"C\" long raft_tcp_connect(const char* host, long port) {
 }
 
 extern \"C\" long raft_tcp_send(long fd, const char* data, long len) {
-  if(len <= 0 || (uint64_t)len > RAFT_MAX_FRAME_BYTES) return -EMSGSIZE;
+  raft_cpp::SendBudget budget{ (int32_t)RAFT_MAX_FRAME_BYTES };
+  if(len <= 0 || len > (long)RAFT_MAX_FRAME_BYTES || !budget.valid_frame_len((int32_t)len)) return -EMSGSIZE;
   uint32_t n = htonl((uint32_t)len);
   char header[4];
   memcpy(header, &n, 4);

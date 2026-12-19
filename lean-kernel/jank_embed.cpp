@@ -9,7 +9,15 @@
 #include <jank_kernel.hpp>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+
+#ifndef JANK_DIR_STR
+#define JANK_DIR_STR "/Users/pfeodrippe/dev/jank/compiler+runtime"
+#endif
+#ifndef LEAN_KERNEL_DIR_STR
+#define LEAN_KERNEL_DIR_STR "/Users/pfeodrippe/dev/jankifier/lean-kernel"
+#endif
 
 namespace {
   bool initialized{ false };
@@ -35,17 +43,23 @@ namespace {
     GC_init();
     GC_allow_register_threads();
     register_current_thread();
-    jank_add_include_path("/Users/pfeodrippe/dev/jankifier/lean-kernel");
-    jank_add_include_path("/Users/pfeodrippe/dev/jank/compiler+runtime/include/cpp");
-    jank_add_include_path("/Users/pfeodrippe/dev/jank/compiler+runtime/third-party/bdwgc/include");
-    jank_add_include_path("/Users/pfeodrippe/dev/jank/compiler+runtime/third-party/folly");
-    jank_add_include_path("/Users/pfeodrippe/dev/jank/compiler+runtime/third-party/immer");
-    jank_add_include_path("/Users/pfeodrippe/dev/jank/compiler+runtime/third-party/cpptrace/include");
-    jank_add_include_path("/Users/pfeodrippe/dev/jank/compiler+runtime/build/third-party/cpptrace/include");
-    jank_add_include_path("/Users/pfeodrippe/dev/jank/compiler+runtime/third-party/isocline/include");
-    jank_override_resource_dir("/Users/pfeodrippe/dev/jank/compiler+runtime/build");
+    char const *env_jank{ std::getenv("JANK_DIR") };
+    char const *env_lk{ std::getenv("LEAN_KERNEL_DIR") };
+    std::string const jank_dir{ (env_jank && env_jank[0]) ? env_jank : JANK_DIR_STR };
+    std::string const lk_dir{ (env_lk && env_lk[0]) ? env_lk : LEAN_KERNEL_DIR_STR };
+    jank_add_include_path(lk_dir.c_str());
+    jank_add_include_path((jank_dir + "/include/cpp").c_str());
+    jank_add_include_path((jank_dir + "/third-party/bdwgc/include").c_str());
+    jank_add_include_path((jank_dir + "/third-party/folly").c_str());
+    jank_add_include_path((jank_dir + "/third-party/immer").c_str());
+    jank_add_include_path((jank_dir + "/third-party/cpptrace/include").c_str());
+    jank_add_include_path((jank_dir + "/build/third-party/cpptrace/include").c_str());
+    jank_add_include_path((jank_dir + "/third-party/isocline/include").c_str());
+    jank_override_resource_dir((jank_dir + "/build").c_str());
+    char const *env_mp{ std::getenv("JANK_MODULE_PATH") };
     jank::util::cli::opts.module_path =
-      "/Users/pfeodrippe/dev/jankifier/lean-kernel/src:/Users/pfeodrippe/dev/jankifier/src";
+      (env_mp && env_mp[0]) ? std::string{ env_mp }
+                            : (lk_dir + "/src:" + lk_dir + "/../src");
     jank::util::cli::opts.repl_port = 7888;
     if(jank_init_dynamic_embedded(1, nullptr, 0) != 0) {
       throw std::runtime_error("jank init failed");

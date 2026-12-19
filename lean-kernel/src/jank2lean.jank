@@ -131,6 +131,25 @@
   fold f over ps. Use it with apply after unfolding the function."
   nil)
 
+(def ^{:jank2lean/lean "jank_band_zero"} band-zero "jank_band a 0 = 0." nil)
+(def ^{:jank2lean/lean "jank_band_neg_one"} band-neg-one "jank_band a (-1) = a for u32 a." nil)
+(def ^{:jank2lean/lean "jank_bxor_zero"} bxor-zero "jank_bxor a 0 = a for u32 a." nil)
+(def ^{:jank2lean/lean "jank_band_one"} band-one "jank_band a 1 = a % 2 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_band_255"} band-255 "jank_band a 255 = a % 256 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_band_63"} band-63 "0 <= jank_band a 63 < 64 for all Int a." nil)
+(def ^{:jank2lean/lean "jank_ushr_1"} ushr-1 "jank_ushr a 1 = a / 2 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_ushr_8"} ushr-8 "jank_ushr a 8 = a / 256 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_ushr_16"} ushr-16 "jank_ushr a 16 = a / 65536 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_ushr_24"} ushr-24 "jank_ushr a 24 = a / 16777216 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_shl_8"} shl-8 "jank_shl a 8 = a * 256 for 0 <= a <= 16777215." nil)
+(def ^{:jank2lean/lean "jank_shl_16"} shl-16 "jank_shl a 16 = a * 65536 for 0 <= a <= 65535." nil)
+(def ^{:jank2lean/lean "jank_shl_24"} shl-24 "jank_shl a 24 = a * 16777216 for 0 <= a <= 255." nil)
+(def ^{:jank2lean/lean "jank_bor_8"} bor-8 "jank_bor (a * 256) b = a * 256 + b for b < 256." nil)
+(def ^{:jank2lean/lean "jank_bor_16"} bor-16 "jank_bor (a * 65536) b = a * 65536 + b for b < 65536." nil)
+(def ^{:jank2lean/lean "jank_bor_24"} bor-24 "jank_bor (a * 16777216) b = a * 16777216 + b for b < 16777216." nil)
+(def ^{:jank2lean/lean "jank_quot"} jank-quot "Lean model of jank's truncating integer quotient `quot`." nil)
+(def ^{:jank2lean/lean "jank_mod"} jank-mod "Lean model of jank's floor modulo `mod`." nil)
+
 (def ^{:theorem-op :nodup?} nodup?
   "In a statement: the collection has no duplicate elements."
   nil)
@@ -331,54 +350,34 @@
     (vector? form) (mapv expand-statement-sugar form)
     :else form))
 
-(defn normalize-sig
-  "Normalize a binder signature to `[[name type-or-hyp] ...]`. Accepts both
-  nested `[[s RaftState] [peer :i32]]` and flat Clojure `[s RaftState, peer :i32]`."
-  [sig]
-  (cond
-    (empty? sig) []
-    (every? vector? sig) sig
-    (even? (count sig)) (mapv vec (partition 2 sig))
-    :else (throw (ex-info (str "binder signature must have even count or [name type] pairs: "
-                               (pr-str sig))
-                          {:sig sig}))))
-
-(defn parse-given-when
-  "Parse optional `:given [h pred, ...]` and `:when [pred ...]` clauses before
-  the conclusion. Returns `[sig-hyps when-preds rest-args]`."
-  [args]
-  (loop [as args
-         given-hyps []
-         when-preds []]
-    (cond
-      (and (>= (count as) 2) (= (first as) :given) (vector? (second as)))
-      (recur (drop 2 as) (into given-hyps (normalize-sig (second as))) when-preds)
-
-      (and (>= (count as) 2) (= (first as) :when) (vector? (second as)))
-      (recur (drop 2 as) given-hyps (into when-preds (second as)))
-
-      :else [given-hyps when-preds as])))
+(defn validate-sig
+  "Validate jankifier's canonical vector-pair binder signature `[[name type-or-hyp] ...]`.
+  Rejects flat `[name type ...]` lists."
+  [what sig]
+  (when-not (and (vector? sig)
+                 (every? (fn [p] (and (vector? p) (= 2 (count p)) (symbol? (first p)))) sig))
+    (throw (ex-info (str what ": signature must be a vector of [name type] pairs, "
+                         "e.g. [[x :nat] [y :nat]], not " (pr-str sig))
+                    {:sig sig})))
+  sig)
 
 (defn parse-trailing-opts
-  "Parse trailing options after a theorem/lemma conclusion: empty, one map
-  `{:proof [...] :by ... :uses [...]}`, or flat Clojure keyword pairs
-  `:proof [...] :by ... :uses [...]`."
+  "Parse trailing options after a theorem/lemma conclusion: either omitted
+  (defaults to `l/auto`) or one options map `{:proof [...] :by ... :uses [...]}`."
   [what more]
   (cond
     (empty? more) {}
     (and (= 1 (count more)) (map? (first more))) (first more)
-    (and (even? (count more)) (every? keyword? (take-nth 2 more)))
-      (clojure.core/apply hash-map more)
     :else
-      (throw (ex-info (str what ": options must be a map {:proof [...] :by ... :uses [...]} "
-                           "or keyword pairs :proof [...] :by ... :uses [...], not "
+      (throw (ex-info (str what ": options are one map after the statement, "
+                           "{:proof [...] :uses [...]}, not "
                            (pr-str (first more)) " ...")
                       {:more more}))))
 
 (defn signature->statement
-  "A lemma signature, `[[name type] ...]` or flat `[name type ...]`, and its
-  conclusion as one statement. A pair whose second element is a form is a named
-  hypothesis: `[x Node, x-in (l/in? x nodes)]` then `(P x)` is
+  "A canonical vector-pair signature `[[name type] ...]` and its conclusion
+  as one statement. A pair whose second element is a form is a named
+  hypothesis: `[[x Node] [x-in (l/in? x nodes)]]` then `(P x)` is
   `(forall [x Node] (implies (l/in? x nodes) (P x)))`."
   [sig concl]
   (reduce (fn [acc [n t]]
@@ -386,33 +385,33 @@
               (list 'jank2lean/implies t acc)
               (list 'jank2lean/forall [n t] acc)))
           concl
-          (reverse (normalize-sig sig))))
+          (reverse (validate-sig "signature" sig))))
 
 (defn lemma-parts
   "deflemma/defthm arguments after the name, as {:doc :stmt :opts :names}:
   an optional docstring, then either:
-    - a signature `[x :nat, y :nat]` (or `[[x :nat] [y :nat]]`), optional
-      `:given [h1 pred1, ...]` / `:when [pred ...]`, and a conclusion; or
+    - a canonical vector-pair signature `[[x :nat] [y :nat]]` (with optional
+      named hypotheses `[h (pred x)]`) and a conclusion; or
     - a whole statement (or `defclaim` call);
-  followed by optional `{:proof ... :by ... :uses ...}` or flat `:proof ...` /
-  `:by ...` / `:uses ...` keyword pairs."
+  followed by an optional options map `{:proof [...] :by ... :uses [...]}`."
   [what args]
   (let [doc (when (string? (first args)) (first args))
         args (if doc (rest args) args)
         sig? (vector? (first args))
         [stmt more names]
         (if sig?
-          (let [base-sig (normalize-sig (first args))
-                [given-hyps when-preds after-gw] (parse-given-when (rest args))
-                concl (expand-statement-sugar (first after-gw))
-                when-pairs (mapv (fn [idx p] [(symbol (str "__when_" idx)) (expand-statement-sugar p)])
-                                 (range (count when-preds))
-                                 when-preds)
-                given-expanded (mapv (fn [[h p]] [h (expand-statement-sugar p)]) given-hyps)
-                full-sig (vec (concat base-sig given-expanded when-pairs))]
-            [(signature->statement full-sig concl)
-             (rest after-gw)
-             (mapv first full-sig)])
+          (let [sig (validate-sig what (first args))
+                concl (expand-statement-sugar (second args))
+                sig-expanded (mapv (fn [[n t]]
+                                     [n (if (seq? t) (expand-statement-sugar t) t)])
+                                   sig)]
+            [(signature->statement sig-expanded concl)
+             (drop 2 args)
+             (vec (mapcat (fn [[n t]]
+                            (if (contains? #{:i8 :i16 :i64 :isize :u8 :u16 :u32 :u64 :usize} t)
+                              [n (symbol (str "__range_" (name n)))]
+                              [n]))
+                          sig-expanded))])
           [(expand-statement-sugar (first args))
            (rest args)
            []])
@@ -440,18 +439,17 @@
                  (str *ns* "/" name) (list 'quote stmt) proof (str *ns*) kind)))))
 
 (defn signature-binders
-  "A defschema-style signature, `[[name type] ...]` or flat `[name type ...]`,
-  as flat `[name type ...]`."
-  [sig]
-  (vec (mapcat identity (normalize-sig sig))))
+  "A canonical vector-pair signature `[[name type] ...]` as flat `[name type ...]`
+  for internal Lean spec registration."
+  [what sig]
+  (vec (mapcat identity (validate-sig what sig))))
 
 (defmacro defprop
-  "Define a named proposition, accepting either `[[a :world] [b :world]]` or
-  flat `[a :world, b :world]`:
+  "Define a named proposition using canonical vector-pair binders:
 
     (defprop sends-only
       \"From world a to b only sends were added.\"
-      [a :world, b :world]
+      [[a :world] [b :world]]
       (and ...))
 
   Use it like a function in statements and proofs: `(sends-only a b)`."
@@ -460,24 +458,22 @@
         args (if doc (rest args) args)]
     (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :spec}))
           (list 'jank2lean.runtime/register-spec! (str *ns* "/" name)
-                (list 'quote (signature-binders (first args))) "Prop"
+                (list 'quote (signature-binders "defprop" (first args))) "Prop"
                 (list 'quote (expand-statement-sugar (second args))) (str *ns*) doc))))
 
 (defmacro defspec
   "Define a function used only by statements and proofs (a ghost value, a
-  natural-number view): `[binders] return-type body`.
+  natural-number view): `[[name type] ...] return-type body`.
 
     (defspec nidx \"An entry's index as a natural number.\"
-      [e Entry] :nat
-      (nat (int (:index e))))
-
-  Accepts both `[[name type] ...]` and flat `[name type ...]` signatures."
+      [[e Entry]] :nat
+      (nat (int (:index e))))"
   [name & args]
   (let [doc (when (string? (first args)) (first args))
         args (if doc (rest args) args)]
     (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :spec}))
           (list 'jank2lean.runtime/register-spec! (str *ns* "/" name)
-                (list 'quote (signature-binders (first args))) (list 'quote (second args))
+                (list 'quote (signature-binders "defspec" (first args))) (list 'quote (second args))
                 (list 'quote (expand-statement-sugar (nth args 2))) (str *ns*) doc))))
 
 (def ^{:theorem-op :implies} implies
@@ -826,49 +822,27 @@
     (vector? form) (mapv (fn [x] (qualify-names x keep)) form)
     :else form))
 
-(defn claim-type-expr?
-  "True when `x` looks like a type annotation in a typed `defclaim` signature
-  (keyword `:nat`, vector `[:vec ...]`, string `\"List Int32\"`, list hyp, or
-  capitalized/qualified type symbol like `RaftState`)."
-  [x]
-  (or (keyword? x)
-      (vector? x)
-      (string? x)
-      (seq? x)
-      (and (symbol? x)
-           (let [s (name x)]
-             (or (some? (namespace x))
-                 (and (pos? (count s))
-                      (let [c (first s)]
-                        (and (>= (int c) (int \A)) (<= (int c) (int \Z))))))))))
-
-(defn typed-claim-sig?
-  "True when `v` is a typed universal binder vector (`[x :nat, y :nat]` or
-  `[[x :nat] [y :nat]]`), distinct from bare meta-parameters like `[old?]`."
+(defn vector-pair-sig?
+  "True when `v` is a non-empty canonical vector-pair signature `[[x T] ...]`."
   [v]
-  (and (vector? v)
-       (seq v)
-       (or (every? vector? v)
-           (and (even? (count v))
-                (every? symbol? (take-nth 2 v))
-                (some claim-type-expr? (take-nth 2 (rest v)))))))
+  (and (vector? v) (seq v) (every? vector? v)))
 
 (defmacro defclaim
   "Define a reusable theorem claim function (usable in `defthm`, `search!`,
-  `prove-theorem!`, and at the REPL). Supports:
+  `prove-theorem!`, and at the REPL). Uses canonical vector-pair binders:
 
-    ;; Universal claim with typed binders directly (no l/forall needed):
-    (l/defclaim bad-magic [m0 :nat]
-      :when [(not= m0 82)]
-      (= (:ok (decode m0)) false))
+    ;; Universal claim with vector-pair binders directly (no l/forall needed):
+    (l/defclaim bad-magic [[m0 :nat]]
+      (l/=> (not= m0 82)
+            (= (:ok (decode m0)) false)))
 
-    ;; Parameterized + universal claim (meta-params first, forall binders second):
+    ;; Parameterized + universal claim (meta-params first, vector-pair binders second):
     (l/defclaim state-machine-safety [old?]
-      [ids [:vec :i32], actions [:vec Action]]
-      :when [(ids-ok? ids) (< (count actions) 2147483647)]
-      (commits-agree? (run-cluster ids actions old?)))
+      [[ids [:vec :i32]] [actions [:vec Action]]]
+      (l/=> (ids-ok? ids) (< (count actions) 2147483647)
+            (commits-agree? (run-cluster ids actions old?))))
 
-    ;; Classic form (still supported):
+    ;; Classic form:
     (l/defclaim foo [old?] (l/forall [...] ...))"
   [name & args]
   (let [doc (when (string? (first args)) (first args))
@@ -877,27 +851,19 @@
         a1 (second args)
         [params raw-body]
         (cond
-          ;; [meta-params] [forall-sig] (:given/:when)* concl
-          (and (vector? a0) (vector? a1) (typed-claim-sig? a1))
-          (let [base-sig (normalize-sig a1)
-                [given-hyps when-preds after-gw] (parse-given-when (drop 2 args))
-                concl (expand-statement-sugar (first after-gw))
-                when-pairs (mapv (fn [idx p] [(symbol (str "__when_" idx)) (expand-statement-sugar p)])
-                                 (range (count when-preds)) when-preds)
-                given-expanded (mapv (fn [[h p]] [h (expand-statement-sugar p)]) given-hyps)
-                full-sig (vec (concat base-sig given-expanded when-pairs))]
-            [a0 (signature->statement full-sig concl)])
+          ;; [meta-params] [[x T] ...] concl
+          (and (vector? a0) (vector-pair-sig? a1))
+          (let [sig (mapv (fn [[n t]] [n (if (seq? t) (expand-statement-sugar t) t)])
+                          (validate-sig "defclaim" a1))
+                concl (expand-statement-sugar (nth args 2))]
+            [a0 (signature->statement sig concl)])
 
-          ;; [forall-sig] (:given/:when)* concl  (0 meta-params)
-          (typed-claim-sig? a0)
-          (let [base-sig (normalize-sig a0)
-                [given-hyps when-preds after-gw] (parse-given-when (rest args))
-                concl (expand-statement-sugar (first after-gw))
-                when-pairs (mapv (fn [idx p] [(symbol (str "__when_" idx)) (expand-statement-sugar p)])
-                                 (range (count when-preds)) when-preds)
-                given-expanded (mapv (fn [[h p]] [h (expand-statement-sugar p)]) given-hyps)
-                full-sig (vec (concat base-sig given-expanded when-pairs))]
-            [[] (signature->statement full-sig concl)])
+          ;; [[x T] ...] concl  (0 meta-params)
+          (vector-pair-sig? a0)
+          (let [sig (mapv (fn [[n t]] [n (if (seq? t) (expand-statement-sugar t) t)])
+                          (validate-sig "defclaim" a0))
+                concl (expand-statement-sugar a1)]
+            [[] (signature->statement sig concl)])
 
           ;; Classic [meta-params] form
           :else
@@ -921,9 +887,9 @@
 
 (defmacro deflemma
   "Define a named lemma, proved once per check and referred to by name.
-  Accepts flat `[x Node, y :i32]` or nested `[[x Node] [y :i32]]` binders,
-  optional `:given [h1 pred1, ...]` / `:when [pred ...]` hypotheses, conclusion,
-  and optional `:proof [...]` / `:by ...` / `:uses [...]` (or `{:proof ...}`)."
+  Uses canonical vector-pair binders `[[x Node] [y :i32]]` (with optional
+  named hypotheses `[h (pred x)]`), conclusion, and optional trailing map
+  `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
   [name & args]
   (let [{:keys [doc stmt opts names]} (lemma-parts "deflemma" args)]
     (lemma-def name doc stmt opts names :lemma)))
@@ -931,8 +897,8 @@
 (def auto
   "The default proof: introduce the binders, then try rfl, decide, omega,
   simp_all, (simp [unfold]; grind) and grind in turn, unfolding the jank
-  definitions of the slice. A value (not a call): write `:by l/auto` or omit
-  `:proof`/`:by` altogether."
+  definitions of the slice. A value (not a call): write `{:by l/auto}` or omit
+  the trailing options map altogether."
   (list :auto))
 
 (defmacro defthm
@@ -940,16 +906,16 @@
 
     (defthm pipeline-preserves-safety-fields
       \"AppendEntries pipelining preserves all Raft safety fields.\"
-      [s RaftState, peer :i32, sent-last :i32]
+      [[s RaftState] [peer :i32] [sent-last :i32]]
       (l/same-fields (ops/pipeline-advance-next s peer sent-last) s
         [:current-term :voted-for :log :commit-index :match :peers :role]))
 
     (check! pipeline-preserves-safety-fields)
     (check-ns!)   ;; check every defthm in the current namespace
 
-  Accepts flat `[x T, y U]` or nested `[[x T] [y U]]` binders, optional
-  `:given [h1 pred1, ...]` / `:when [pred ...]` preconditions, conclusion, and
-  optional `:proof [...]` / `:by ...` / `:uses [...]` (default `l/auto`)."
+  Uses canonical vector-pair binders `[[x T] [y U]]` (with optional named
+  hypotheses `[h (pred x)]`), conclusion, and optional trailing options map
+  `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
   [name & args]
   (let [{:keys [doc stmt opts names]} (lemma-parts "defthm" args)]
     (lemma-def name doc stmt opts names :thm)))
@@ -979,10 +945,10 @@
 (defmacro try-prove
   "REPL one-liner: check a theorem interactively without naming a `defthm`.
 
-    (l/try-prove [x :nat, y :nat] (= (+ x y) (+ y x)))
-    (l/try-prove [s RaftState, peer :i32]
-      :when [(= (:role s) :leader)]
-      (l/same-fields (f s peer) s [:current-term :voted-for]))"
+    (l/try-prove [[x :nat] [y :nat]] (= (+ x y) (+ y x)))
+    (l/try-prove [[s RaftState] [peer :i32]]
+      (l/=> (= (:role s) :leader)
+            (l/same-fields (f s peer) s [:current-term :voted-for])))"
   [& args]
   (let [{:keys [stmt opts names]} (lemma-parts "try-prove" args)
         by (or (get opts :proof) (get opts :by) 'jank2lean/auto)

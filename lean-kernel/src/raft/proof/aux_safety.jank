@@ -1,0 +1,116 @@
+(ns raft.proof.aux-safety
+  "Lean 4 proofs over the remaining auxiliary Raft modules:
+    - raft.linearizable (seq-check / seq-ok sequential register checker)
+    - raft.metrics (role->code Prometheus metric encoding)
+    - raft.storage (should-snapshot? compaction vs incremental WAL decision)
+    - raft.cli (noop-needed? Raft §8 per-term leader no-op guard)
+
+  Library namespace: pure on load. Call `(run-checks!)` or run `aux_safety_run.jank`."
+  (:require [jank2lean :as l]
+            [raft.linearizable :as lin]
+            [raft.metrics :as metrics]
+            [raft.storage :as storage]
+            [raft.cli :as cli]
+            [lean.int32 :as Int32]
+            [lean.core :refer [Int32 Bool]]))
+
+;; Schemas for the auxiliary Raft functions (fully-qualified namespaces).
+(l/defschema raft.linearizable/seq-check [[ops [:vec :i32]]] [:vec :i32])
+(l/defschema raft.linearizable/seq-ok [[ops [:vec :i32]]] :i32)
+(l/defschema raft.metrics/role->code [[role :keyword]] :i32)
+(l/defschema raft.storage/should-snapshot? [[prev-snap-idx :i32] [next-snap-idx :i32]] :bool)
+(l/defschema raft.cli/noop-needed? [[role :keyword] [current-term :i32] [last-noop-term :i32]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; 1. raft.linearizable/seq-ok: valid write-then-read accepted, stale read rejected
+;; ---------------------------------------------------------------------------
+
+(l/defthm linearizable-seq-ok-write-read
+  "Writing any positive value v and immediately reading -v passes `lin/seq-ok`."
+  [[v :i32]]
+  (l/=> (< 0 v)
+        (<= (l/int v) 2147483647)
+        (= (lin/seq-ok [v (- 0 v)]) 1)))
+
+(l/defthm linearizable-seq-ok-rejects-stale-read
+  "Writing v1, overwriting with distinct v2 >= 0, then reading stale -v1
+  always fails `lin/seq-ok` (returns 0)."
+  [[v1 :i32] [v2 :i32]]
+  (l/=> (< 0 v1)
+        (<= 0 v2)
+        (not= v1 v2)
+        (= (lin/seq-ok [v1 v2 (- 0 v1)]) 0))
+  {:proof
+   [(l/intro h1 h2 hne)
+    (l/simp [lin/seq-ok lin/seq-check Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [h1 h2 :goal])
+    (l/have h1le (<= 0 (l/int v1)) :by [l/omega])
+    (l/simp [h1le h2])
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; 2. raft.metrics/role->code: exact Prometheus role encoding
+;; ---------------------------------------------------------------------------
+
+(l/defthm metrics-role-code-bijection
+  "Prometheus `metrics/role->code` maps :follower -> 0, :candidate -> 1,
+  :leader -> 2, and any unrecognized role keyword to -1."
+  [[role :keyword]]
+  (and (= (metrics/role->code :follower) 0)
+       (= (metrics/role->code :candidate) 1)
+       (= (metrics/role->code :leader) 2)
+       (l/=> (not= role :follower)
+             (not= role :candidate)
+             (not= role :leader)
+             (= (metrics/role->code role) -1))))
+
+;; ---------------------------------------------------------------------------
+;; 3. raft.storage/should-snapshot?: strict compaction trigger
+;; ---------------------------------------------------------------------------
+
+(l/defthm storage-should-snapshot-strict
+  "`storage/should-snapshot?` triggers an atomic snapshot rewrite + WAL
+  truncation iff `next-snap-idx > prev-snap-idx` (never on equal/regressed indices)."
+  [[prev-idx :i32] [next-idx :i32]]
+  (and (l/iff (= (storage/should-snapshot? prev-idx next-idx) true)
+              (> next-idx prev-idx))
+       (= (storage/should-snapshot? prev-idx prev-idx) false)))
+
+;; ---------------------------------------------------------------------------
+;; 4. raft.cli/noop-needed?: Raft §8 leader no-op fires at most once per term
+;; ---------------------------------------------------------------------------
+
+(l/defthm cli-noop-needed-raft-sec8
+  "Raft §8 `cli/noop-needed?`: fires iff the node is currently :leader and
+  current-term > last-noop-term; never fires for followers/candidates or a
+  second time in the same term."
+  [[role :keyword] [cur-term :i32] [last-term :i32]]
+  (and (l/iff (= (cli/noop-needed? role cur-term last-term) true)
+              (and (= role :leader) (> cur-term last-term)))
+       (= (cli/noop-needed? :follower cur-term last-term) false)
+       (= (cli/noop-needed? :candidate cur-term last-term) false)
+       (= (cli/noop-needed? :leader cur-term cur-term) false)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Mutation test: stale read acceptance is unprovable (must FAIL!)
+;; ---------------------------------------------------------------------------
+
+(l/defthm aux-mutant-stale-read-accepted-fails
+  "Mutant check: claiming a stale read passes `lin/seq-ok` must fail."
+  [[v1 :i32] [v2 :i32]]
+  (l/=> (< 0 v1)
+        (<= 0 v2)
+        (not= v1 v2)
+        (= (lin/seq-ok [v1 v2 (- 0 v1)]) 1)))
+
+(defn run-checks!
+  "Run all auxiliary Raft module proofs and mutation check."
+  []
+  (println "raft-aux-linearizable-write-read:" (:status (l/check! linearizable-seq-ok-write-read)))
+  (println "raft-aux-linearizable-stale-rejected:" (:status (l/check! linearizable-seq-ok-rejects-stale-read)))
+  (println "raft-aux-metrics-role-code:" (:status (l/check! metrics-role-code-bijection)))
+  (println "raft-aux-storage-should-snapshot:" (:status (l/check! storage-should-snapshot-strict)))
+  (println "raft-aux-cli-noop-sec8:" (:status (l/check! cli-noop-needed-raft-sec8)))
+  (println "raft-aux-mutant-stale-read-fails:" (:status (l/check! aux-mutant-stale-read-accepted-fails))))
+
+(comment
+  (run-checks!))

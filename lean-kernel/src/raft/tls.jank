@@ -22,6 +22,14 @@
       if (header_len <= 0 || header_len > max_frame) return false;
       return buf_len - 4 >= header_len;
     }
+    bool can_queue_out(int32_t out_len, int32_t frame_len, int32_t max_frame) const {
+      if (closed || failed) return false;
+      if (frame_len <= 0 || frame_len > max_frame) return false;
+      if (out_len < 0 || max_frame <= 0) return false;
+      int32_t cap = max_frame * 2;
+      if (out_len > cap) return false;
+      return cap - out_len >= frame_len + 4;
+    }
   };
 }")
 
@@ -47,11 +55,21 @@ struct raft_tls_conn {
   int fd;
   bool server;
   bool handshaken;
+  bool peer_verified;
   bool failed;
   std::string in;
   std::string out;
 };
 static std::unordered_map<long, raft_tls_conn> raft_tls_conns;
+
+static int32_t raft_tls_peek_header_len(const std::string &b) {
+  if(b.size() < 4) return 0;
+  uint32_t n = 0;
+  memcpy(&n, b.data(), 4);
+  n = ntohl(n);
+  if(n == 0 || n > RAFT_TLS_MAX_FRAME_BYTES) return -1;
+  return (int32_t)n;
+}
 
 extern \"C\" long raft_tls_server_ctx(const char* cert, const char* key, const char* ca) {
   SSL_library_init();
@@ -127,7 +145,7 @@ extern \"C\" long raft_tls_accept(long lfd, long ctx_) {
   if(!ssl) { close(fd); return -1; }
   SSL_set_fd(ssl, fd);
   SSL_set_accept_state(ssl);
-  raft_tls_conns[(long)ssl] = { fd, true, false, false, \"\", \"\" };
+  raft_tls_conns[(long)ssl] = { fd, true, false, false, false, \"\", \"\" };
   return (long)ssl;
 }
 
@@ -150,21 +168,24 @@ extern \"C\" long raft_tls_connect(long ctx_, const char* host, long port) {
   SSL_set_fd(ssl, fd);
   SSL_set_connect_state(ssl);
   SSL_set_tlsext_host_name(ssl, host);
-  raft_tls_conns[(long)ssl] = { fd, false, false, false, \"\", \"\" };
+  raft_tls_conns[(long)ssl] = { fd, false, false, false, false, \"\", \"\" };
   return (long)ssl;
 }
 
 static void raft_tls_flush(long ssl_) {
   SSL* ssl = (SSL*)ssl_;
   auto it = raft_tls_conns.find(ssl_);
-  if(it == raft_tls_conns.end() || !it->second.handshaken) return;
-  auto &out = it->second.out;
+  if(it == raft_tls_conns.end()) return;
+  auto &c = it->second;
+  raft_cpp::TlsConnGuard g{ c.handshaken, c.peer_verified, c.failed, false };
+  if(!g.can_app_io()) return;
+  auto &out = c.out;
   while(!out.empty()) {
     int w = SSL_write(ssl, out.data(), (int)out.size());
     if(w <= 0) {
       int e = SSL_get_error(ssl, w);
       if(e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return;
-      it->second.failed = true;
+      c.failed = true;
       return;
     }
     out.erase(0, w);
@@ -175,29 +196,42 @@ extern \"C\" long raft_tls_send(long ssl_, const char* data, long len) {
   if(len <= 0 || (uint64_t)len > RAFT_TLS_MAX_FRAME_BYTES) return -EMSGSIZE;
   auto it = raft_tls_conns.find(ssl_);
   if(it == raft_tls_conns.end() || it->second.failed) return -1;
-  if(it->second.out.size() + (size_t)len + 4 > (size_t)RAFT_TLS_MAX_FRAME_BYTES * 2) {
+  auto &c = it->second;
+  raft_cpp::TlsConnGuard g{ c.handshaken, c.peer_verified, c.failed, false };
+  if(c.out.size() > (size_t)RAFT_TLS_MAX_FRAME_BYTES * 2 ||
+     !g.can_queue_out((int32_t)c.out.size(), (int32_t)len, (int32_t)RAFT_TLS_MAX_FRAME_BYTES)) {
     return -ENOBUFS;
   }
   uint32_t n = htonl((uint32_t)len);
   char header[4];
   memcpy(header, &n, 4);
-  it->second.out.append(header, 4);
-  it->second.out.append(data, (size_t)len);
+  c.out.append(header, 4);
+  c.out.append(data, (size_t)len);
   raft_tls_flush(ssl_);
-  return it->second.failed ? -1 : len;
+  return c.failed ? -1 : len;
 }
 
 extern \"C\" jank::runtime::object_ref raft_tls_poll(long ssl_) {
   SSL* ssl = (SSL*)ssl_;
   auto it = raft_tls_conns.find(ssl_);
-  if(it == raft_tls_conns.end() || it->second.failed) {
+  if(it == raft_tls_conns.end()) {
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   }
   auto &c = it->second;
-  if(!c.handshaken) {
+  if(!c.failed && !c.handshaken) {
     int r = c.server ? SSL_accept(ssl) : SSL_connect(ssl);
-    if(r == 1) { c.handshaken = true; }
-    else {
+    if(r == 1) {
+      X509* peer_cert = SSL_get_peer_certificate(ssl);
+      bool has_peer = (peer_cert != nullptr);
+      if(peer_cert) X509_free(peer_cert);
+      bool verified = (SSL_get_verify_result(ssl) == X509_V_OK) && has_peer;
+      c.handshaken = true;
+      c.peer_verified = verified;
+      if(!verified) {
+        c.failed = true;
+        return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+      }
+    } else {
       int e = SSL_get_error(ssl, r);
       if(e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
         return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
@@ -207,8 +241,14 @@ extern \"C\" jank::runtime::object_ref raft_tls_poll(long ssl_) {
     }
   }
   raft_tls_flush(ssl_);
+  raft_cpp::TlsConnGuard g{ c.handshaken, c.peer_verified, c.failed, false };
   char tmp[4096];
-  while(true) {
+  while(g.can_app_io()) {
+    int32_t hlen = raft_tls_peek_header_len(c.in);
+    if(c.in.size() <= 2147483647u &&
+       g.can_drain_buffered((int32_t)c.in.size(), hlen, (int32_t)RAFT_TLS_MAX_FRAME_BYTES)) {
+      break;
+    }
     if(c.in.size() > (size_t)RAFT_TLS_MAX_FRAME_BYTES + 4) {
       c.failed = true;
       c.in.clear();
@@ -222,23 +262,23 @@ extern \"C\" jank::runtime::object_ref raft_tls_poll(long ssl_) {
     c.failed = true;
     break;
   }
-  if(c.in.size() < 4) {
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-  }
-  uint32_t n = 0;
-  memcpy(&n, c.in.data(), 4);
-  n = ntohl(n);
-  if(n == 0 || n > RAFT_TLS_MAX_FRAME_BYTES) {
+  // Bug #17 fix: drain any complete buffered frame even after SSL_ERROR_ZERO_RETURN
+  // via TlsConnGuard::can_drain_buffered (never dropping already-authenticated frames).
+  raft_cpp::TlsConnGuard g_drain{ c.handshaken, c.peer_verified, c.failed, false };
+  int32_t hlen = raft_tls_peek_header_len(c.in);
+  if(hlen < 0) {
     c.failed = true;
     c.in.clear();
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   }
-  if(c.in.size() < 4 + (size_t)n) {
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+  if(c.in.size() <= 2147483647u &&
+     g_drain.can_drain_buffered((int32_t)c.in.size(), hlen, (int32_t)RAFT_TLS_MAX_FRAME_BYTES)) {
+    uint32_t n = (uint32_t)hlen;
+    std::string out = c.in.substr(4, n);
+    c.in.erase(0, 4 + n);
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(out);
   }
-  std::string out = c.in.substr(4, n);
-  c.in.erase(0, 4 + n);
-  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(out);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
 }
 
 extern \"C\" long raft_tls_recv(long ssl_) {
@@ -257,7 +297,10 @@ extern \"C\" long raft_tls_failed(long ssl_) {
 extern \"C\" long raft_tls_close(long ssl_) {
   auto it = raft_tls_conns.find(ssl_);
   bool in_table = (it != raft_tls_conns.end());
-  raft_cpp::TlsConnGuard g{ in_table ? it->second.handshaken : false, true, in_table ? it->second.failed : true, !in_table };
+  raft_cpp::TlsConnGuard g{ in_table ? it->second.handshaken : false,
+                            in_table ? it->second.peer_verified : false,
+                            in_table ? it->second.failed : true,
+                            !in_table };
   if(g.should_free_ssl(in_table)) {
     SSL_shutdown((SSL*)ssl_);
     close(it->second.fd);

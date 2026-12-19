@@ -87,6 +87,20 @@ RAFT_SHARDS = [
       "src/raft/proof/cpp_safety.jank", "src/raft/proof/cpp_safety_run.jank",
       "src/raft/transport.jank",
       "src/raft/proof/server_ext_safety.jank", "src/raft/proof/server_ext_safety_run.jank"]),
+    ("raft-aux-diff",
+     ["src/raft/core.jank", "src/raft/codec.jank", "src/raft/wal.jank",
+      "src/raft/ops.jank", "src/raft/protocol.jank", "src/raft/sm.jank",
+      "src/raft/fast.jank", "src/raft/proof/model.jank",
+      "src/raft/proof/codec_safety.jank", "src/raft/proof/storage_safety.jank",
+      "src/raft/proof/ops_safety.jank", "src/raft/proof/prod_features_safety.jank",
+      "src/raft/proof/perf_bounds.jank"],
+     ["src/raft/linearizable.jank", "src/raft/metrics.jank",
+      "src/raft/storage.jank", "src/raft/cli.jank",
+      "src/raft/proof/aux_safety.jank", "src/raft/proof/aux_safety_run.jank",
+      "src/raft/proof/diff_conformance_run.jank"]),
+    ("jank-lang",
+     [],
+     ["src/jank_lang_safety.jank", "src/jank_lang_safety_run.jank"]),
 ]
 
 
@@ -195,6 +209,8 @@ def main():
          log_path, os.path.join(ROOT, "tools", "expected-status.txt")],
         cwd=ROOT,
     )
+    # Clean ephemeral Raft test directories under /tmp so repeated runs never leak disk.
+    subprocess.run(["bash", "-c", "rm -rf /tmp/raft-smoke-* /tmp/raft-durable-* /tmp/raft-tls-* /tmp/raft-tcp-* /tmp/raft-soak-* /tmp/raft-prod-soak-* /tmp/raft-chaos-* /tmp/raft-auth-* /tmp/raft-client-* /tmp/raft-lin-* /tmp/raft-runtime-* /tmp/raft-bench-* /tmp/raft-server-*.edn /tmp/raft-wal-fault-*"], check=False)
     sys.exit(1 if (any_fail or chk.returncode != 0) else 0)
 
 

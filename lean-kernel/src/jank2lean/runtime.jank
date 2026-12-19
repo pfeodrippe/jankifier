@@ -883,9 +883,14 @@
                 (prop->lean (last args) env)
                 (reverse (butlast args)))
       ;; A literal is a jank int: Int32 in the model.
-      (= op :to-int) (if (integer? (first args))
-                       (str "((" (expr->lean (first args) env) " : Int32).toInt)")
-                       (str "(" (expr->lean (first args) env) ").toInt"))
+      (= op :to-int) (cond
+                       (integer? (first args))
+                         (str "((" (expr->lean (first args) env) " : Int32).toInt)")
+                       (= "Nat" (infer-type (first args) env))
+                         (str "(" (expr->lean (first args) env) " : Int)")
+                       (= "Int" (infer-type (first args) env))
+                         (str "(" (expr->lean (first args) env) " : Int)")
+                       :else (str "(" (expr->lean (first args) env) ").toInt"))
       (= op :to-nat) (str "(" (expr->lean (first args) env) ").toNat")
       (= op :len) (str "(" (expr->lean (first args) env) ").length")
       (= op :in?) (str "(" (expr->lean (first args) env) " ∈ "
@@ -1442,7 +1447,7 @@
           (contains? #{:to-int :to-nat :len} top) true
           sp (contains? #{:nat :int} (:ret sp))
           ;; Literal-only arithmetic stays jank's.
-          (contains? #{"+" "-" "*" "mod" "quot" "inc" "dec" "min" "max"} (name op))
+          (contains? #{"+" "-" "*" "/" "mod" "quot" "inc" "dec" "min" "max"} (name op))
             (and (every? (fn [a] (math-expr? a env)) (rest e))
                  (some (fn [a] (not (number? a))) (rest e)))
           :else false))
@@ -1569,18 +1574,28 @@
           (= opn "<=") (comparison->lean "≤" args env)
           (= opn ">") (comparison->lean ">" args env)
           (= opn ">=") (comparison->lean "≥" args env)
-          ;; T6: jank's exact integer rules on Int operands.
+          ;; T6: jank's exact integer rules on Int operands (C++ struct methods
+          ;; use 64-bit wrapping arithmetic, not jank's 32-bit small_integer bug).
           (and (contains? #{"+" "+'" "-" "-'" "*" "*'"} opn)
                (seq args)
                (some (fn [a] (= "Int" (infer-type a env))) args))
-            (let [f (cond (contains? #{"+" "+'"} opn) "jank_add"
-                          (contains? #{"-" "-'"} opn) "jank_sub"
-                          :else "jank_mul")]
-              (if (and (= f "jank_sub") (= 1 (count args)))
-                (str "(jank_neg " (expr->lean (first args) env) ")")
-                (reduce (fn [acc x] (str "(" f " " acc " " (expr->lean x env) ")"))
-                        (expr->lean (first args) env)
-                        (rest args))))
+            (if (:cpp? env)
+              (let [op-str (cond (contains? #{"+" "+'"} opn) "+"
+                                 (contains? #{"-" "-'"} opn) "-"
+                                 :else "*")]
+                (if (and (= op-str "-") (= 1 (count args)))
+                  (str "(jank_wrap64 (- (" (expr->lean (first args) env) " : Int)))")
+                  (reduce (fn [acc x] (str "(jank_wrap64 ((" acc " : Int) " op-str " (" (expr->lean x env) " : Int)))"))
+                          (expr->lean (first args) env)
+                          (rest args))))
+              (let [f (cond (contains? #{"+" "+'"} opn) "jank_add"
+                            (contains? #{"-" "-'"} opn) "jank_sub"
+                            :else "jank_mul")]
+                (if (and (= f "jank_sub") (= 1 (count args)))
+                  (str "(jank_neg " (expr->lean (first args) env) ")")
+                  (reduce (fn [acc x] (str "(" f " " acc " " (expr->lean x env) ")"))
+                          (expr->lean (first args) env)
+                          (rest args)))))
           (and (contains? #{"mod" "quot" "rem"} opn)
                (= 2 (count args))
                (some (fn [a] (= "Int" (infer-type a env))) args))
@@ -1607,6 +1622,30 @@
                              (comparison->lean "/" args env))
           (= opn "min") (binary-fn->lean "min" args env)
           (= opn "max") (binary-fn->lean "max" args env)
+
+          (contains? #{"bit-and" "bit-or" "bit-xor" "bit-not"
+                       "bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"} opn)
+            (let [use-int? (or (= expected "Int")
+                               (some (fn [a] (= "Int" (infer-type a env))) args))]
+              (if use-int?
+                (let [f (get {"bit-and" "jank_band"
+                              "bit-or" "jank_bor"
+                              "bit-xor" "jank_bxor"
+                              "bit-not" "jank_bnot"
+                              "bit-shift-left" "jank_shl"
+                              "bit-shift-right" "jank_shr"
+                              "unsigned-bit-shift-right" "jank_ushr"} opn)]
+                  (if (= opn "bit-not")
+                    (str "(" f " (" (expr->lean (first args) env "Int") " : Int))")
+                    (str "(" f " (" (expr->lean (first args) env "Int") " : Int) ("
+                         (expr->lean (second args) env "Int") " : Int))")))
+                (cond
+                  (= opn "bit-not") (str "(~~~ " (expr->lean (first args) env) ")")
+                  (= opn "bit-and") (str "(" (expr->lean (first args) env) " &&& " (expr->lean (second args) env) ")")
+                  (= opn "bit-or") (str "(" (expr->lean (first args) env) " ||| " (expr->lean (second args) env) ")")
+                  (= opn "bit-xor") (str "(" (expr->lean (first args) env) " ^^^ " (expr->lean (second args) env) ")")
+                  (= opn "bit-shift-left") (str "(" (expr->lean (first args) env) " <<< " (expr->lean (second args) env) ")")
+                  :else (str "(" (expr->lean (first args) env) " >>> " (expr->lean (second args) env) ")"))))
 
           (or (= opn "loop") (= opn "loop*") (= opn "recur")
               (= opn "throw") (= opn "try") (= opn "case") (= opn "letfn"))
@@ -1788,14 +1827,16 @@
           (or (= opn "empty?") (= opn "is_empty") (= opn "contains")
               (= opn "contains?")) "Prop"
           (= opn "map-get") "Int32"
-          (and (contains? #{"+" "-" "*" "mod" "quot" "inc" "dec" "min" "max"} opn)
+          (and (contains? #{"+" "-" "*" "/" "mod" "quot" "inc" "dec" "min" "max"} opn)
                (math-expr? e env))
             (if (some (fn [a] (and (not (number? a)) (= "Nat" (infer-type a env)))) args)
               (if (some (fn [a] (= "Int" (infer-type a env))) args) "Int" "Nat")
               "Int")
           (or (= opn "+") (= opn "+'") (= opn "-") (= opn "-'") (= opn "*")
               (= opn "*'") (= opn "/") (= opn "mod") (= opn "quot") (= opn "rem")
-              (= opn "inc") (= opn "dec") (= opn "min") (= opn "max"))
+              (= opn "inc") (= opn "dec") (= opn "min") (= opn "max")
+              (= opn "bit-and") (= opn "bit-or") (= opn "bit-xor") (= opn "bit-not")
+              (= opn "bit-shift-left") (= opn "bit-shift-right") (= opn "unsigned-bit-shift-right"))
             (if (some (fn [a] (= "Int" (infer-type a env))) args) "Int" "Int32")
           :else (let [key (resolved-key op (:ns env))]
                   (or (get (:types env) key)
@@ -8292,7 +8333,7 @@
                                        fields))
                 method-s (map (fn [m]
                                 (let [args (:args m)
-                                      env {:ns "model" :bound []
+                                      env {:ns "model" :bound [] :cpp? true
                                            :local-types (into {}
                                                               (concat
                                                                 (map (fn [[f t]] [(name f) (schema/lean-type-name t)]) fields)
@@ -8450,6 +8491,136 @@
        "def jank_shl (a n : Int) : Int := (Int64.ofInt a <<< Int64.ofInt n).toInt\n"
        "def jank_shr (a n : Int) : Int := (Int64.ofInt a >>> Int64.ofInt n).toInt\n"
        "def jank_ushr (a n : Int) : Int := (UInt64.ofInt a >>> UInt64.ofInt n).toNat\n"
+       "@[simp] theorem jank_big_lit_int (n : Nat) (h : n < JankBigLit.bound Int) : @jank_big_lit Int _ n h = (n : Int) := rfl\n"
+       "@[simp] theorem jank_big_neg_lit_int (n : Nat) (h : n < JankBigLit.negBound Int) : @jank_big_neg_lit Int _ _ n h = -(n : Int) := rfl\n"
+       "private theorem jank_bv64_toInt_of_lt (x : BitVec 64) (h : x.toNat < 2 ^ 63) : x.toInt = (x.toNat : Int) := by\n"
+       "  rw [BitVec.toInt_eq_toNat_cond]; split <;> omega\n"
+       "private theorem jank_int64_toInt_u32 (x : Int) (h0 : 0 ≤ x) (h1 : x ≤ 4294967295) : (Int64.ofInt x).toInt = x := by\n"
+       "  have hs : (Int64.size : Int) = 18446744073709551616 := by decide\n"
+       "  rw [Int64.toInt_ofInt, Int.bmod_eq_of_le] <;> omega\n"
+       "private theorem jank_int64_ofInt_toNat (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : (Int64.ofInt a).toBitVec.toNat = a.toNat := by\n"
+       "  simp [Int64.toBitVec_ofInt, BitVec.toNat_ofInt]; rw [Int.emod_eq_of_lt h0 (by omega)]\n"
+       "private theorem jank_uint64_ofInt_toNat (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : (UInt64.ofInt a).toNat = a.toNat := by\n"
+       "  simp [UInt64.ofInt, UInt64.toNat_ofNat']; rw [Int.emod_eq_of_lt h0 (by omega)]; exact Nat.mod_eq_of_lt (by omega)\n"
+       "private theorem jank_nat_mul_pow_or_of_lt (a b k : Nat) (h : b < 2 ^ k) : (a * 2 ^ k) ||| b = a * 2 ^ k + b := by\n"
+       "  apply Nat.eq_of_testBit_eq; intro i; rw [Nat.testBit_or, Nat.testBit_mul_two_pow]\n"
+       "  have hadd : (a * 2 ^ k + b).testBit i = if i < k then b.testBit i else a.testBit (i - k) := by\n"
+       "    have : a * 2 ^ k + b = 2 ^ k * a + b := by rw [Nat.mul_comm]\n"
+       "    rw [this, Nat.testBit_two_pow_mul_add _ h]\n"
+       "  rw [hadd]; by_cases hi : i < k\n"
+       "  · have hnk : ¬(k ≤ i) := by omega\n"
+       "    simp [hi, hnk]\n"
+       "  · have hle : k ≤ i := by omega\n"
+       "    have hb0 : b.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) hle))\n"
+       "    simp [hi, hle, hb0]\n"
+       "@[simp] theorem jank_band_zero (a : Int) : jank_band a 0 = 0 := by simp [jank_band]\n"
+       "theorem jank_band_63 (a : Int) : 0 ≤ jank_band a 63 ∧ jank_band a 63 < 64 := by\n"
+       "  unfold jank_band\n"
+       "  have h63 : (Int64.ofInt 63).toBitVec.toNat = 63 := by decide\n"
+       "  have hle : (Int64.ofInt a &&& Int64.ofInt 63).toBitVec.toNat ≤ 63 := by\n"
+       "    change ((Int64.ofInt a).toBitVec &&& (Int64.ofInt 63).toBitVec).toNat ≤ 63\n"
+       "    rw [BitVec.toNat_and, h63]; exact Nat.and_le_right\n"
+       "  change 0 ≤ (Int64.ofInt a &&& Int64.ofInt 63).toBitVec.toInt ∧ (Int64.ofInt a &&& Int64.ofInt 63).toBitVec.toInt < 64\n"
+       "  rw [jank_bv64_toInt_of_lt _ (by omega)]; omega\n"
+       "@[simp] theorem jank_sub_zero_zero : jank_sub 0 0 = 0 := by decide\n"
+       "@[simp] theorem jank_sub_zero_one : jank_sub 0 1 = -1 := by decide\n"
+       "@[simp] theorem jank_wrap64_zero : jank_wrap64 0 = 0 := by decide\n"
+       "@[simp] theorem jank_wrap64_neg_one : jank_wrap64 (-1) = -1 := by decide\n"
+       "theorem jank_band_neg_one (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_band a (-1) = a := by\n"
+       "  unfold jank_band\n"
+       "  have h : (Int64.ofInt a &&& Int64.ofInt (-1)).toInt = (Int64.ofInt a).toInt := by\n"
+       "    change ((Int64.ofInt a).toBitVec &&& (Int64.ofInt (-1)).toBitVec).toInt = (Int64.ofInt a).toBitVec.toInt\n"
+       "    have h1' : (Int64.ofInt (-1)).toBitVec = BitVec.allOnes 64 := by decide\n"
+       "    rw [h1', BitVec.and_allOnes]\n"
+       "  rw [h]; exact jank_int64_toInt_u32 a h0 h1\n"
+       "theorem jank_bxor_zero (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_bxor a 0 = a := by\n"
+       "  unfold jank_bxor\n"
+       "  have h : (Int64.ofInt a ^^^ Int64.ofInt 0).toInt = (Int64.ofInt a).toInt := by\n"
+       "    change ((Int64.ofInt a).toBitVec ^^^ (Int64.ofInt 0).toBitVec).toInt = (Int64.ofInt a).toBitVec.toInt\n"
+       "    have h0' : (Int64.ofInt 0).toBitVec = 0#64 := by decide\n"
+       "    rw [h0', BitVec.xor_zero]\n"
+       "  rw [h]; exact jank_int64_toInt_u32 a h0 h1\n"
+       "theorem jank_band_one (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_band a 1 = a % 2 := by\n"
+       "  unfold jank_band\n"
+       "  change ((Int64.ofInt a).toBitVec &&& (Int64.ofInt 1).toBitVec).toInt = a % 2\n"
+       "  have hn : ((Int64.ofInt a).toBitVec &&& (Int64.ofInt 1).toBitVec).toNat = a.toNat % 2 := by\n"
+       "    rw [BitVec.toNat_and, jank_int64_ofInt_toNat a h0 h1]\n"
+       "    have h1' : (Int64.ofInt 1).toBitVec.toNat = 1 := by decide\n"
+       "    rw [h1', Nat.and_one_is_mod]\n"
+       "  rw [jank_bv64_toInt_of_lt _ (by omega), hn]; omega\n"
+       "theorem jank_band_255 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_band a 255 = a % 256 := by\n"
+       "  unfold jank_band\n"
+       "  change ((Int64.ofInt a).toBitVec &&& (Int64.ofInt 255).toBitVec).toInt = a % 256\n"
+       "  have hn : ((Int64.ofInt a).toBitVec &&& (Int64.ofInt 255).toBitVec).toNat = a.toNat % 256 := by\n"
+       "    rw [BitVec.toNat_and, jank_int64_ofInt_toNat a h0 h1]\n"
+       "    have h255 : (Int64.ofInt 255).toBitVec.toNat = 2 ^ 8 - 1 := by decide\n"
+       "    rw [h255, Nat.and_two_pow_sub_one_eq_mod]\n"
+       "  rw [jank_bv64_toInt_of_lt _ (by omega), hn]; omega\n"
+       "theorem jank_ushr_u32 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) (k : Nat) (hk : k < 64) : jank_ushr a (k : Int) = a / (2 ^ k : Int) := by\n"
+       "  unfold jank_ushr\n"
+       "  have ha := jank_uint64_ofInt_toNat a h0 h1\n"
+       "  have hk' : (UInt64.ofInt (k : Int)).toNat = k := by\n"
+       "    have := jank_uint64_ofInt_toNat (k : Int) (by omega) (by omega); simpa using this\n"
+       "  rw [UInt64.toNat_shiftRight, ha, hk', Nat.mod_eq_of_lt hk, Nat.shiftRight_eq_div_pow]\n"
+       "  have heq : (a.toNat : Int) = a := Int.toNat_of_nonneg h0\n"
+       "  have hpow : ((2 ^ k : Nat) : Int) = (2 ^ k : Int) := by simp\n"
+       "  rw [Int.natCast_ediv, heq, hpow]\n"
+       "theorem jank_shl_u32 (a : Int) (h0 : 0 ≤ a) (k : Nat) (hk : k ≤ 32) (h1 : a * (2 ^ k : Int) ≤ 4294967295) : jank_shl a (k : Int) = a * (2 ^ k : Int) := by\n"
+       "  unfold jank_shl\n"
+       "  change (Int64.ofInt a <<< Int64.ofInt (k : Int)).toBitVec.toInt = a * (2 ^ k : Int)\n"
+       "  have hpow1 : (1 : Int) ≤ (2 ^ k : Int) := by\n"
+       "    have : 1 ≤ 2 ^ k := Nat.two_pow_pos k; exact_mod_cast this\n"
+       "  have ha_le : a ≤ a * (2 ^ k : Int) := by\n"
+       "    calc a = a * 1 := (Int.mul_one a).symm\n"
+       "         _ ≤ a * (2 ^ k : Int) := Int.mul_le_mul_of_nonneg_left hpow1 h0\n"
+       "  have ha1 : a ≤ 4294967295 := Int.le_trans ha_le h1\n"
+       "  have hcast : ((a.toNat * 2 ^ k : Nat) : Int) = a * (2 ^ k : Int) := by\n"
+       "    rw [Int.natCast_mul, Int.toNat_of_nonneg h0]; simp\n"
+       "  have hn : (Int64.ofInt a <<< Int64.ofInt (k : Int)).toBitVec.toNat = a.toNat * 2 ^ k := by\n"
+       "    rw [Int64.toBitVec_shiftLeft]\n"
+       "    have hkn : ((Int64.ofInt (k : Int)).toBitVec.smod 64).toNat = k := by\n"
+       "      have hk1 : (k : Int) ≤ 4294967295 := by omega\n"
+       "      have hb : (Int64.ofInt (k : Int)).toBitVec = BitVec.ofNat 64 k := by\n"
+       "        apply BitVec.eq_of_toNat_eq; rw [jank_int64_ofInt_toNat (k : Int) (by omega) hk1]; simp; omega\n"
+       "      rw [hb]\n"
+       "      have hsmod : (BitVec.ofNat 64 k).smod (64 : BitVec 64) = BitVec.ofNat 64 k := by\n"
+       "        apply BitVec.eq_of_toInt_eq; rw [BitVec.toInt_smod]\n"
+       "        have h64 : ((64 : BitVec 64)).toInt = 64 := by decide\n"
+       "        have hk_nat : (BitVec.ofNat 64 k).toNat = k := by simp; omega\n"
+       "        have hk_int : (BitVec.ofNat 64 k).toInt = k := by rw [jank_bv64_toInt_of_lt _ (by omega), hk_nat]\n"
+       "        rw [h64, hk_int]; exact Int.fmod_eq_of_lt (by omega) (by omega)\n"
+       "      rw [hsmod]; simp; omega\n"
+       "    have hsh : ((Int64.ofInt a).toBitVec <<< ((Int64.ofInt (k : Int)).toBitVec.smod 64)).toNat = ((Int64.ofInt a).toBitVec.toNat <<< ((Int64.ofInt (k : Int)).toBitVec.smod 64).toNat) % 2 ^ 64 := by\n"
+       "      simp [BitVec.toNat_shiftLeft]\n"
+       "    rw [hsh, jank_int64_ofInt_toNat a h0 ha1, hkn, Nat.shiftLeft_eq]\n"
+       "    exact Nat.mod_eq_of_lt (by omega)\n"
+       "  rw [jank_bv64_toInt_of_lt _ (by rw [hn]; omega), hn, hcast]\n"
+       "theorem jank_bor_u32_disjoint (a b : Int) (k : Nat) (ha : 0 ≤ a) (hb : 0 ≤ b) (hblt : b < (2 ^ k : Int)) (hsum : a * (2 ^ k : Int) + b ≤ 4294967295) : jank_bor (a * (2 ^ k : Int)) b = a * (2 ^ k : Int) + b := by\n"
+       "  unfold jank_bor\n"
+       "  change ((Int64.ofInt (a * (2 ^ k : Int))).toBitVec ||| (Int64.ofInt b).toBitVec).toInt = a * (2 ^ k : Int) + b\n"
+       "  have hpow0 : (0 : Int) ≤ (2 ^ k : Int) := by\n"
+       "    have : 0 ≤ 2 ^ k := Nat.zero_le _; exact_mod_cast this\n"
+       "  have hamul0 : 0 ≤ a * (2 ^ k : Int) := Int.mul_nonneg ha hpow0\n"
+       "  have ha1 : a * (2 ^ k : Int) ≤ 4294967295 := by omega\n"
+       "  have hb1 : b ≤ 4294967295 := by omega\n"
+       "  have hcast : ((a.toNat * 2 ^ k : Nat) : Int) = a * (2 ^ k : Int) := by\n"
+       "    rw [Int.natCast_mul, Int.toNat_of_nonneg ha]; simp\n"
+       "  have hmul : (a * (2 ^ k : Int)).toNat = a.toNat * 2 ^ k := by omega\n"
+       "  have hn : ((Int64.ofInt (a * (2 ^ k : Int))).toBitVec ||| (Int64.ofInt b).toBitVec).toNat = a.toNat * 2 ^ k + b.toNat := by\n"
+       "    rw [BitVec.toNat_or, jank_int64_ofInt_toNat (a * (2 ^ k : Int)) hamul0 ha1, jank_int64_ofInt_toNat b hb hb1, hmul]\n"
+       "    have hpow : ((2 ^ k : Nat) : Int) = (2 ^ k : Int) := by simp\n"
+       "    exact jank_nat_mul_pow_or_of_lt a.toNat b.toNat k (by omega)\n"
+       "  rw [jank_bv64_toInt_of_lt _ (by rw [hn]; omega), hn, Int.natCast_add, hcast, Int.toNat_of_nonneg hb]\n"
+       "theorem jank_ushr_1 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_ushr a 1 = a / 2 := jank_ushr_u32 a h0 h1 1 (by decide)\n"
+       "theorem jank_ushr_8 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_ushr a 8 = a / 256 := jank_ushr_u32 a h0 h1 8 (by decide)\n"
+       "theorem jank_ushr_16 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_ushr a 16 = a / 65536 := jank_ushr_u32 a h0 h1 16 (by decide)\n"
+       "theorem jank_ushr_24 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_ushr a 24 = a / 16777216 := jank_ushr_u32 a h0 h1 24 (by decide)\n"
+       "theorem jank_shl_8 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 16777215) : jank_shl a 8 = a * 256 := jank_shl_u32 a h0 8 (by decide) (by omega)\n"
+       "theorem jank_shl_16 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 65535) : jank_shl a 16 = a * 65536 := jank_shl_u32 a h0 16 (by decide) (by omega)\n"
+       "theorem jank_shl_24 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 255) : jank_shl a 24 = a * 16777216 := jank_shl_u32 a h0 24 (by decide) (by omega)\n"
+       "theorem jank_bor_8 (a b : Int) (ha : 0 ≤ a) (hb : 0 ≤ b) (hb1 : b < 256) (hsum : a * 256 + b ≤ 4294967295) : jank_bor (a * 256) b = a * 256 + b := jank_bor_u32_disjoint a b 8 ha hb hb1 hsum\n"
+       "theorem jank_bor_16 (a b : Int) (ha : 0 ≤ a) (hb : 0 ≤ b) (hb1 : b < 65536) (hsum : a * 65536 + b ≤ 4294967295) : jank_bor (a * 65536) b = a * 65536 + b := jank_bor_u32_disjoint a b 16 ha hb hb1 hsum\n"
+       "theorem jank_bor_24 (a b : Int) (ha : 0 ≤ a) (hb : 0 ≤ b) (hb1 : b < 16777216) (hsum : a * 16777216 + b ≤ 4294967295) : jank_bor (a * 16777216) b = a * 16777216 + b := jank_bor_u32_disjoint a b 24 ha hb hb1 hsum\n"
        ;; jank's mod floors; Lean's Int32 % truncates. On Nat it is just %.
        "def jank_fmod {α : Type} [Mod α] [Add α] [LT α] [OfNat α 0] [DecidableEq α] [DecidableRel (α := α) (· < ·)] (a b : α) : α :=\n"
        "  let r := a % b; if r ≠ 0 ∧ (decide (r < 0) ≠ decide (b < 0)) then r + b else r\n"
