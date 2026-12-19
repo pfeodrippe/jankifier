@@ -109,6 +109,18 @@ Every theorem in `lean-kernel` translates the real `raft.core` / `raft.cluster` 
 - **How Lean caught it:** Constructing the dynamic quorum intersection invariant requires filtering votes/matches to active `:peers` and requiring a committed entry in the leader's current term before appending any config change (`can-change-config?`); both split-brain failure modes are also witnessed directly via Lean-side `l/search!`.
 - **Fix:** Filter votes and append responses to active `:peers`, replicate single-server config entries through the log with rollback on conflict (`active-config`) and snapshot config propagation (`:snapshot-config`), and enforce `can-change-config?` in `raft.core` / `raft.server`.
 
+## 8. `advance-commit` could commit an entry before an uncommitted configuration entry
+- **Where:** `raft.core/advance-commit`.
+- **Bug:** `commit-candidate` computes a quorum over the leader's current `(:peers state)`. If a leader appended a configuration entry at index `c_cfg` (switching `:peers` to the new configuration `C_new`) while `commit-index < c_cfg`, `advance-commit` could advance `commit-index` to a position `c < c_cfg` using only a majority of `C_new` rather than the active configuration at `c` (`C_old`).
+- **How Lean caught it:** While proving `mv-dyn-commits` (`raft.proof.membership-safety`), `dyn-quorum-committed` needed the committing quorum at index `c` to be a majority of `cfg-at L c` (the configuration in effect at `c`). For `c < latest-config-index`, `(:peers state)` was already `C_new` instead of `C_old`, leaving the goal `C_new = cfg-at L c` unprovable.
+- **Fix:** Guard `advance-commit` so when `latest-config-index > commit-index`, a candidate `c` is accepted only if `c >= latest-config-index` (committing the new configuration itself under `C_new`, which overlaps with `C_old` under single-server changes).
+
+## 9. `compact!` wiped `:snapshot-config` when compacting a log with no config entries
+- **Where:** `raft.core/compact!`.
+- **Bug:** `compact!` computed the compacted configuration via `(active-config log [] ...)` with an empty fallback instead of preserving `(:peers state)` / `(:snapshot-config state)`. When a node compacted before any config entry had been appended, `:snapshot-config` stayed `[]`, causing a subsequent `InstallSnapshot` sent to a peer (or recovery from that snapshot) to deliver an empty configuration instead of the cluster's active `:peers`.
+- **How Lean caught it:** While proving `dyn-good-handled` and `mv-dyn-snaps` (`raft.proof.membership-safety`), the snapshot-config invariant required `(:snapshot-config s2)` to be a valid non-empty configuration matching `cfg-at L (:snapshot-index s2)`. The compaction branch failed with `[] ≠ init` whenever no config entry existed at or below `compact-index`.
+- **Fix:** In `core/compact!`, pass `(if (empty? (:snapshot-config state)) (:peers state) (:snapshot-config state))` as the base configuration to `active-config` so `:snapshot-config` always preserves the valid active configuration at `snapshot-index`.
+
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.
 2. Run a targeted Lean-side `l/search!` against the broken variant to verify the failure mode produces a concrete counterexample, and `:none-found` on the fix.

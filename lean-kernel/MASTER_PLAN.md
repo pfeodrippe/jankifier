@@ -869,6 +869,22 @@ done, every proof jank lemmas over the real code:
    Completeness, State Machine Safety, Snapshot Safety, Client Deduplication,
    Client-Result Agreement, and Bounded Liveness over the real `raft.server`
    across compaction, `InstallSnapshot`, and crashes.
+8. **Dynamic Membership Safety and Bounded Liveness (Ongaro PhD §4.1 + 2015 erratum): done, in jank**
+   (`src/raft/proof/membership.jank`, `membership_safety.jank`, `membership_liveness.jank`):
+   single-server `add-peer!` / `remove-peer!` changes replicated as log config
+   entries, with `active-config` rollback on conflict, `:snapshot-config`
+   propagation through compaction and `InstallSnapshot`, active-peer filtering
+   of votes/matches, and the 2015 current-term-commit guard (`can-change-config?`).
+   Proving the dynamic invariant also caught and fixed two subtle real-code bugs
+   (`core/advance-commit` allowing commits under an uncommitted configuration's
+   quorum, and `core/compact!` overwriting `:snapshot-config` with `[]` when a
+   log had no config entries yet). All six dynamic safety properties
+   (`raft-dyn-election-safety`, `raft-dyn-one-sender`, `raft-dyn-log-matching`,
+   `raft-dyn-leader-completeness`, `raft-dyn-state-machine-safety`,
+   `raft-dyn-commands-safety`) and both bounded membership liveness properties
+   (`raft-dyn-remove-peer-liveness` in `<= 3M + 6` actions, `raft-dyn-add-peer-liveness`
+   in `<= 4N + 6` actions) are machine-checked over the real `raft.server` using
+   only Lean's standard three axioms.
 
 ### 6.6 Proof steps (each is a `deflemma`; the numbers are dependency order)
 
@@ -1196,8 +1212,8 @@ design)** as a terminal status for rows that are correct to reject. Proposed tri
 | Arbitrary tactic scripts; SMT | Supported (`l/raw-tactic` with the audit; `grind`) | D4 |
 | Election safety | Supported | C |
 | Log matching → Leader completeness → State-machine safety | Supported and proved for the real `raft.server` cluster (`raft-servers-log-matching`, `raft-servers-leader-completeness`, `raft-servers-state-machine-safety`); same `Inv` method, adding log invariants (Log Matching, prefix-commit, leader completeness) | after C |
-| Membership changes (joint consensus) | Implement joint consensus, then extend `Inv` to configurations | after SMS |
-| Liveness | Bounded liveness proved for all `N >= 1` over the real `raft.server` (`raft-servers-election-liveness`, `raft-servers-commit-liveness`, `raft-servers-all-commit-liveness` in `src/raft/proof/liveness.jank`); fairness over scheduler oracles remains roadmap | D3.7 |
+| Membership changes (single-server §4.1) | Supported and proved for the real `raft.server` cluster: 6 dynamic safety theorems (`membership_safety.jank`) and 2 bounded liveness theorems (`membership_liveness.jank`) | done |
+| Liveness | Bounded liveness proved for all valid cluster sizes over the real `raft.server` — static election/commit/all-commit (`liveness.jank`) and dynamic add-peer/remove-peer (`membership_liveness.jank`); fairness over scheduler oracles remains roadmap | D3.7 |
 | Production hardening | Nightly soak of the real library and Elle checks on its histories (runtime tests of the library, not a substitute for §6.5) | ongoing |
 | Arbitrary real projects | Follows from D1 and D2 | D |
 
@@ -1254,7 +1270,7 @@ cd /Users/pfeodrippe/dev/lean4 && make -C build/release test ARGS="-R 'jank'"
 | What | Where |
 |---|---|
 | Host elaboration and status | `JankHost.lean:77-101` (status at 95-100) |
-| Proof macros (`deftheorem`, `have-theorem`) | `src/jank2lean.jank:214-258` |
+| Proof macros (`defclaim`, `defthm`, `have-theorem`) | `src/jank2lean.jank:697-780` |
 | Check pipeline, generated source, cache | `src/jank2lean/runtime.jank:5680-5878` |
 | Lean prelude (map model) | `src/jank2lean/runtime.jank:5560-5600` |
 | `nil?`/`some?` translation | `src/jank2lean/runtime.jank:881-882` |

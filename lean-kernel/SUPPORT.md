@@ -117,7 +117,7 @@ Legend:
 | Area | Status | Notes |
 |---|---|---|
 | Universal/existential/equality lemmas | Supported | theorem DSL |
-| Parameterized theorem definitions | Supported | `l/deftheorem` accepts symbols or vars and substitutes at runtime; `l/prove-theorem!` and `l/have-theorem`; `src/raft/proof/quorum.jank` |
+| Parameterized claim definitions | Supported | `l/defclaim` builds first-class claim values with flat `l/=>` implications and `:bool` auto-lifting (reusable across `l/defthm`, `l/search!`, `l/prove-theorem!`, and `l/have-theorem`); `src/raft/proof/servers.jank`, `src/raft/proof/membership.jank` |
 | `intro`, `rfl`, `omega`, `simp`, `rw`, `induction`, `cases` | Supported | `JankProve.lean` |
 | Lean library imports | Supported | `prove-with-imports!`, `src/leanlib_run.jank` |
 | Multi-arity/source fallback | Supported for covered forms | source fallback is narrower |
@@ -138,7 +138,7 @@ Legend:
 | Raft TCP transport | Supported | nonblocking, length-prefixed EDN frames; `src/raft/tcp.jank`, `src/raft_tcp_smoke.jank` |
 | Raft durable append log | Supported | fsync append and recovery of term/vote/entry/state records; `src/raft/durable.jank` |
 | Raft snapshots and log compaction | Supported | repeated compaction to committed index, snapshot term/commands/`:snapshot-client-results`, Raft §7 `InstallSnapshot` RPC (Step 6 suffix preservation and log replacement), and full cluster safety proofs across compaction & snapshots (`raft-servers-snapshot-safety`, `raft-servers-state-machine-safety`, `raft-servers-leader-completeness`, `raft-servers-client-dedup`, `raft-servers-client-results-safety`); `src/raft_smoke_run.jank`, `src/raft/proof/commit_safety.jank`, `src/raft/proof/client_safety.jank` |
-| Raft membership changes | Partial | one-at-a-time add/remove and quorum changes; no joint consensus; runtime and concrete tests |
+| Raft membership changes | Supported | Ongaro PhD §4.1 single-server add/remove with 2015 current-term-commit guard, log-replicated config entries, conflict rollback, and snapshot config propagation; 6 dynamic safety theorems (`raft-dyn-election-safety`, `raft-dyn-one-sender`, `raft-dyn-log-matching`, `raft-dyn-leader-completeness`, `raft-dyn-state-machine-safety`, `raft-dyn-commands-safety`) and 2 bounded liveness theorems (`raft-dyn-add-peer-liveness`, `raft-dyn-remove-peer-liveness`); `src/raft/proof/membership.jank`, `membership_safety.jank`, `membership_liveness.jank` |
 | Raft client request IDs and deduplication | Supported | per-client request IDs deduplicate retries; results replicated through commit; `src/raft_client_run.jank` |
 | Raft linearizability testing | Supported | exhaustive register-model checker over concurrent histories; Raft concurrent write/read history verified; `src/raft_linearizable_run.jank` |
 | Raft chaos/fault injection | Supported | deterministic message drops/duplicates, leader partition, restart recovery; `src/raft_chaos_run.jank` |

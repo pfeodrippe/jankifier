@@ -874,6 +874,26 @@ jank proof forms above.
   finds two leaders in one term with the send-first mutant (three nodes: a
   vote leaves, its voter crashes before persisting it, then wins the same term
   itself).
+- `src/raft/proof/membership.jank` + `membership_safety.jank` and
+  `membership_liveness.jank` (proofs in jank) — dynamic cluster membership over
+  the real `raft.server` (Ongaro PhD §4.1 single-server membership changes plus
+  the 2015 current-term-commit erratum, with standby joining servers booting
+  with empty `:peers`, config entries replicated in the log, conflict rollback
+  via `active-config`, and `:snapshot-config` propagation across compaction and
+  `InstallSnapshot`). Lean-side `l/search!` reproduces both classic split-brain
+  bugs on pre-fix mutants (local un-replicated membership edits and omitting the
+  current-term-commit guard in a 4-node cluster) and finds `:none-found` on the
+  real code. Six dynamic safety theorems hold for arbitrary reconfigurations,
+  compactions, `InstallSnapshot` RPCs, and crashes (`raft-dyn-election-safety`,
+  `raft-dyn-one-sender`, `raft-dyn-log-matching`, `raft-dyn-leader-completeness`,
+  `raft-dyn-state-machine-safety`, `raft-dyn-commands-safety`), and two bounded
+  liveness theorems hold uniformly for every valid cluster size: removing a peer
+  commits the shrunk configuration in at most `3M + 6` crash-free actions
+  (`raft-dyn-remove-peer-liveness`), and adding a standby server commits the
+  grown configuration and catches the joining server up to `commit-index >= 2`
+  in at most `4N + 6` crash-free actions (`raft-dyn-add-peer-liveness`). All
+  eight theorems rest only on Lean's standard three axioms (`propext`,
+  `Classical.choice`, `Quot.sound`).
 - `src/raft/proof/catchup.jank` — a follower that falls behind a new leader.
   `l/search!` found it never caught up: the leader's next index never backed
   off after a rejection (R10). After the fix the same search finds the run where
