@@ -1337,6 +1337,24 @@ Auditing the C++ FFI boundary (`bin.jank`, `tcp.jank`, `durable.jank`, `tls.jank
 
 ---
 
+## 13. Idiomatic Clojure-First Proof Ergonomics & Stronger Automation — **Done**
+
+Auditing the proof suites exposed recurring accidental verbosity: redundant 0-arg `defclaim` wrappers separated from their `defthm` + manual `(l/intro ...)`, double-bracket `[[x T] [y U]]` binder noise, repeated 7-field `(= (:k s2) (:k s))` conjunctions, manual `by-cases` + `simp` where Lean's `simp; grind` closes automatically, and missing REPL-first helpers (`check-ns!`, `try-prove`).
+
+### 13.1 Clojure-Native Proof DSL Upgrades — **Done** (`src/jank2lean.jank`, `src/jank2lean/runtime.jank`)
+- **Flat Clojure signatures** `[s RaftState, peer :i32, sent-last :i32]` supported uniformly in `defthm`, `deflemma`, `defprop`, `defspec`, and `defclaim` (100% backward-compatible with `[[s RaftState] ...]`).
+- **First-class `:given [h pred, ...]` & `:when [pred, ...]` clauses** cleanly separating universally quantified variables from named/unnamed preconditions, with automatic introduction into proof scope (no manual `l/intro`).
+- **Inline keyword options** (`:proof [...]`, `:by ...`, `:uses [...]`) directly on `defthm`/`deflemma` without trailing `{...}` maps; omitting `:proof`/`:by` defaults to `l/auto`.
+- **Typed universal `defclaim`** accepting `[x :nat, y :nat]` directly (or `[meta-params] [forall-binders]` for parameterized/mutant claims) with `:given`/`:when`, eliminating `l/forall` boilerplate.
+- **Statement combinators** `l/same-fields` (`(l/same-fields s2 s [:current-term :voted-for ...])`) and `l/fields=` (`(l/fields= s {:role :leader :current-term t})`) expanded cleanly across all theorem/claim/search forms.
+- **Stronger `l/auto` & `l/grind-with`:** upgraded `l/auto` with `(simp [unfold...]; grind)` and `(simp [unfold...]; omega)` so routine preservation/C++/guard theorems prove automatically with **zero tactic boilerplate**; added `(l/grind-with fn1 fn2 ...)` for targeted unfold hints.
+- **REPL helpers:** `(l/check-ns!)` / `(l/check-ns! 'ns)` to check all `defthm`s in a namespace in declaration order from the REPL, and `(l/try-prove [x :nat] ...)` for instant unnamed one-liner verification.
+
+### 13.2 Refactor Modern Proof Suites & Verify — **Done**
+- Refactored `ops_safety.jank`, `cpp_safety.jank`, `server_ext_safety.jank`, `transport_safety.jank`, `codec_safety.jank`, `perf_bounds.jank`, `storage_safety.jank`, `prod_features_safety.jank`, `fairness_liveness.jank`, and `lang_coverage_run.jank` — eliminating 400+ lines of proof boilerplate (all 10 real C++ theorems/mutants and routine Raft preservation theorems now require **zero** manual proof tactics).
+
+---
+
 ## Appendix A: commands
 
 ```bash
