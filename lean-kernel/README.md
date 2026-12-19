@@ -927,7 +927,27 @@ jank proof forms above.
   machine-checked theorems prove the fault-profile lattice, monotone trace
   admissibility, Elle rw-register replay soundness, cross-node Raft KV
   linearizability, and ReadIndex KV linearizability, paired with an end-to-end
-  mTLS + CRC32 WAL + PreVote + ReadIndex + crash-recovery + Elle soak test.
+  mTLS + binary CRC32 WAL + PreVote + ReadIndex + crash-recovery + Elle soak test.
+- `src/raft/bin.jank` + `src/raft/codec.jank` +
+  `src/raft/proof/codec_safety.jank` — zero-EDN binary TLV + IEEE CRC32 codec
+  wired into both TCP/mTLS transport and binary WAL/snapshot storage, plus 10
+  byte-level Lean 4 proofs (u32/u64/entry/RPC/WAL round-trips, exact byte-size
+  formulas, malformed rejection, and single-pass $O(L)$ decoding progress).
+- `src/raft/fast.jank` + `src/raft/ops.jank` + `src/raft/metrics.jank` +
+  `src/raft/cli.jank` + `src/raft/proof/perf_bounds.jank` +
+  `src/raft/proof/ops_safety.jank` + `src/raft/proof/fairness_liveness.jank` —
+  $O(1)$ indexed `entry-at-fast` & $O(N+M)$ `merge-log-fast` equivalence proofs,
+  batched POSIX `poll()`, `TimeoutNow` leadership transfer (§3.10), non-voting
+  learners, batched appends & pipelining, 64-bit index helper, unbounded
+  weak-fairness liveness with non-vacuity witness, Prometheus metrics, native
+  benchmarks (`src/raft_bench.jank`), and a live 3-OS-process `SIGKILL` +
+  torn-WAL chaos runner (`tools/raft-multiprocess-chaos.sh`).
+- `packages/jank2lean/` + `packages/raft/` + `tools/prove-parallel.py` —
+  Clojars-ready packaging for both `io.github.jankifier/jank2lean` and
+  `io.github.jankifier/raft` (zero runtime Lean dependency), reusable
+  `jank2lean.stdlib`, `l/grind` tactic, T7 loop-float soundness guard
+  (`src/lang_coverage_run.jank`), and parallel manifest execution
+  (`./tools/prove-all.sh --jobs N`).
 - `src/global_atom_run.jank` — top-level `(def counter (atom 0))` state is
   threaded explicitly through `swap!`/`reset!`/`deref` and through stateful
   function calls; universal kernel-checked theorems cover direct, cross-call,

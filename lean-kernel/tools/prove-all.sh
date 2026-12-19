@@ -1,17 +1,35 @@
 #!/usr/bin/env bash
 # Run the full proof manifest and check every result against
 # tools/expected-status.txt. Exit status is non-zero on any unexpected result.
-# Pass --no-cache to bypass the on-disk content-addressed check cache.
+# Flags:
+#   --no-cache       Bypass the on-disk content-addressed check cache.
+#   --jobs N / -j N  Run manifest shards in parallel across N workers.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-for arg in "$@"; do
-  case "$arg" in
-    --no-cache) export JANK2LEAN_NO_DISK_CACHE=1 ;;
+JOBS=1
+EXTRA_ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-cache)
+      export JANK2LEAN_NO_DISK_CACHE=1
+      EXTRA_ARGS+=("--no-cache")
+      shift ;;
+    --jobs|-j)
+      JOBS="${2:-6}"
+      shift 2 ;;
+    *) shift ;;
   esac
 done
 LEAN="${LEAN:-/Users/pfeodrippe/dev/lean4/build/release/stage1/bin/lean}"
 if [ ! -f JankHost.olean ] || [ JankHost.lean -nt JankHost.olean ]; then
   LEAN_PATH="$PWD" "$LEAN" -o "$PWD/JankHost.olean" "$PWD/JankHost.lean" || exit 1
+fi
+if [ "$JOBS" -gt 1 ]; then
+  if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
+    exec python3 tools/prove-parallel.py --jobs "$JOBS" "${EXTRA_ARGS[@]}"
+  else
+    exec python3 tools/prove-parallel.py --jobs "$JOBS"
+  fi
 fi
 mkdir -p target
 LOG=target/jankprove.log

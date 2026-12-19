@@ -1274,44 +1274,41 @@ Implemented in `src/jank2lean/env.jank` and verified end-to-end in `src/raft/pro
 - **Subsumption & monotonicity:** `env-preset-hierarchy` and `env-trace-admissible-monotone` prove any safety property verified under `adversarial` automatically holds for every weaker or user-composed fault profile.
 - **Built-in Elle rw-register linearizability oracle:** `elle-replay-sound`, `raft-kv-cross-node-linearizable`, and `raft-readindex-kv-linearizable` prove end-to-end Raft KV linearizability across crashes, snapshots, dynamic membership changes, and ReadIndex reads, paired with Lean-side `l/search!` stale-read falsification.
 
-### 11.3 `jank2lean` Platform Polish, Speed & Language Coverage
-1. **Portable packaging & Clojars publication (for both `jank2lean` and `raft`):**
-   - **Done:** parameterized `build-dylib.sh` (`JANK_DIR`, `LEAN_DIR`, `LEAN_SRC_DIR`, `LLVM_PREFIX`, `LLVM_CELLAR`, `HOMEBREW_PREFIX`, `SDKROOT`) with local defaults.
-   - **Next:** split and package two standalone, Clojars-publishable libraries with clean `project.edn` / `deps.edn` / `pom.xml` metadata, semantic versioning, release CI, and zero repo-internal path assumptions:
-     - **`jank2lean`** (`jank2lean`, `jank2lean.env`, `lean.*` prelude + portable Lean host / `libjank_embed` build & distribution workflow against stock Lean 4 + stock jank), with a quickstart template showing how to plug any stateful jank service into `jank2lean.env` (`ideal` → `lossy-network` → `crash-stop` → `adversarial` + Elle).
-     - **`raft`** (`raft.core`, `raft.cluster`, `raft.server`, `raft.protocol`, `raft.sm`, `raft.wal`, `raft.durable`, `raft.storage`, `raft.wire`, `raft.tcp`, `raft.tls`, `raft.transport`, plus optional `raft.proof.*` verification artifact) as a standalone verified Raft library depending on `jank2lean` only at dev/verify time.
-2. **Fast CI & caching (~8 min → <60s warm):**
-   - **Done:** Content-addressed on-disk check cache in `JankHost.lean` (`target/lean-cache/checks/`, exact byte-equality verified on `.key` + `.edn`, keyed by `Lean.versionString`, imported `.olean` fingerprints, shared prelude, and canonical Lean blocks; bypassed with `JANK2LEAN_NO_DISK_CACHE=1` or `./tools/prove-all.sh --no-cache`).
-   - **Next:** cache translated IR/lemma Lean strings in `runtime.jank` (avoid re-serializing ~800 KB Lean files just to hit the disk cache), persist `.olean` proof modules for single-lemma incremental reuse, and parallelize independent manifest files across CPU cores in `./tools/prove-all.sh`.
-3. **Remaining language & C++ coverage (`SUPPORT.md`):**
-   - Protocols, multimethods, and user datatypes (`defrecord` / `deftype` / `reify`).
-   - Close remaining soundness edges (e.g., `UPSTREAM.md` #2 loop-local float truncation).
-   - Deeper C++ interop modeling (RAII/destructors, heap pointer aliasing) and concurrency/fairness scheduler models (unbounded liveness under weak/strong fairness beyond bounded crash-free schedules).
+### 11.3 `jank2lean` Platform Polish, Speed & Language Coverage — **Done**
+1. **Portable packaging & Clojars publication (`packages/jank2lean/`, `packages/raft/`) — Done:**
+   - Parameterized `build-dylib.sh` (`JANK_DIR`, `LEAN_DIR`, `LEAN_SRC_DIR`, `LLVM_PREFIX`, `LLVM_CELLAR`, `HOMEBREW_PREFIX`, `SDKROOT`) with local defaults.
+   - Standalone Clojars-ready packages with `deps.edn`, `project.edn`, `pom.xml`, `build-package.sh`, and quickstart docs:
+     - `io.github.jankifier/jank2lean` (`jank2lean-0.1.0.jar`: `jank2lean`, `jank2lean.env`, `jank2lean.stdlib`, `lean.*` prelude + portable Lean host + quickstart template; binds `Init`/`Std`/`Mathlib` directly via `deflean :imports`).
+     - `io.github.jankifier/raft` (`raft-0.1.0.jar` with zero runtime Lean dependency + optional `raft-proofs-0.1.0.jar`).
+2. **Fast CI & caching — Done:**
+   - Content-addressed on-disk check cache in `JankHost.lean` (`target/lean-cache/checks/`, exact byte-equality verified on `.key` + `.edn`, bypassed with `--no-cache`).
+   - Parallel shard runner (`tools/prove-parallel.py`, invoked via `./tools/prove-all.sh --jobs N`) reading `JankProve.lean` as single source of truth and running 12 dependency-preserving shards concurrently across CPU cores. Verified 100% green (`checks=577 ok=522 error=55 values=248 known-failures=0 unexpected=0`, `exit=0`, only Lean's standard axioms `[propext Classical.choice Quot.sound]`, zero `sorry`).
+3. **Translator ergonomics, soundness & language coverage — Done:**
+   - Upgraded `jank2lean` translator directly: `->` Clojure identifier sanitization (`_to_`), `matches` keyword escaping, `@[simp] theorem jank_big_lit_nat` (raw 64-bit `Nat` literals in `omega`), `l/grind` first-class tactic, and reusable `jank2lean.stdlib` map laws.
+   - Closed **T7 (`UPSTREAM.md` #2)** loop-local float truncation soundness hole in `ir-loop` (`src/lang_coverage_run.jank` verifies `:error` rejection + polymorphic tagged record dispatch with `l/grind`).
+   - Added **unbounded weak-fairness liveness proofs** (`src/raft/proof/fairness_liveness.jank`: `fairness-eventual-election`, `fairness-partition-heal-commit`, and non-vacuity/necessity proof `fairness-non-vacuous-and-necessary`).
 
-### 11.4 Binary Codec & Provable Performance
-Replace EDN (`pr-str` / `read-string`) on the wire and WAL hot paths and mathematically prove algorithmic, byte-size, write-amplification, and step-count bounds directly in Lean 4 via `jank2lean`:
-1. **Binary Wire & WAL Codec (`src/raft/codec.jank`):**
-   - Replace `pr-str`/`read-string` in `transport.jank` and `durable.jank` with a deterministic big-endian binary format (fixed-width headers, tagged RPC/WAL opcodes, length-prefixed entry/payload vectors, IEEE CRC32 trailers), removing `read-string` from the security/crash TCB.
-   - Prove byte-level `decode(encode(x)) = ok(x)` round-trip, malformed/truncated/oversized byte rejection (total decoder, zero crashes), exact encoded byte-size formulas (fixed $O(1)$ bytes for heartbeats/votes/WAL vote records; linear $O(|\text{entries}|)$ for `AppendEntries`), and single-pass $O(L)$ linear-time decoding via strict cursor-progress measures (ruling out parser DoS).
-2. **Algorithmic Hot-Path Upgrades & Equivalence Proofs:**
-   - Replace `core/entry-at`'s $O(N)$ linear `reduce` scan with an $O(1)$ indexed lookup (`nth log (- i snapshot-index)`) proved mathematically equivalent under `contig-from?`.
-   - Replace `core/merge-log`'s $O(N \cdot M)$ nested scan with an $O(N + M)$ suffix-splice proved mathematically equivalent to `merge-log`.
-   - Upgrade `transport.jank` from sequential per-FD polling to a batched `poll()` / `kqueue` readiness loop across all sockets.
-3. **Message, Write-Amplification & Resource Complexity Proofs (`src/raft/proof/perf_bounds.jank`):**
-   - Prove `ReadIndex` appends **0 log entries** and writes **0 WAL bytes**; rejected `PreVote` causes **0 term bumps** and **0 disk writes**; each broadcast sends at most $|\text{peers}| - 1$ messages; WAL term/vote/commit deltas have $O(1)$ write amplification regardless of log length.
-4. **Native Microbenchmarks:**
-   - Pair the Lean worst-case complexity proofs with native compiled jank/C++ microbenchmarks (encode/decode MB/s, WAL ops/s, commits/s over TCP/mTLS).
+### 11.4 Binary Codec & Provable Performance — **Done**
+1. **Zero-EDN Binary Wire & WAL Codec — Done** (`src/raft/bin.jank`, `src/raft/codec.jank`, `src/raft/proof/codec_safety.jank`):
+   - Replaced all `pr-str`/`read-string` on the wire (`transport.jank`) and WAL/snapshots (`durable.jank`) with deterministic big-endian binary TLV + IEEE CRC32 framing (`raft.bin`).
+   - 10 machine-checked Lean 4 theorems + 2 `l/search!` mutant checks proving byte-level u32/u64/entry/RPC/WAL round-trips, exact byte-size formulas (VoteReq 38B, VoteResp 23B, AppendResp 31B, AppendReq $50 + 24|\text{entries}|$B, WAL vote 18B, commit 14B, entry 30B), malformed/truncated/bad-magic rejection, and single-pass $O(L)$ linear-time decode progress (`24` bytes/step).
+2. **Algorithmic Hot-Path Upgrades & Equivalence Proofs — Done** (`src/raft/fast.jank`, `src/raft/tcp.jank`, `src/raft/transport.jank`, `src/raft/proof/perf_bounds.jank`):
+   - Proved $O(1)$ indexed `fast/entry-at-fast` equivalent to $O(N)$ `core/entry-at` on contiguous logs (`entry-at-fast-equiv`).
+   - Proved $O(N + M)$ `fast/merge-log-fast` equivalent to `core/merge-log` on non-overlapping appends (`merge-log-fast-equiv-single`).
+   - Upgraded `tcp.jank` + `transport.jank` to single-syscall batched POSIX `poll()` with user-space buffer draining.
+   - Proved zero-write bounds for `ReadIndex` and `PreVote` (`read-index-and-prevote-zero-writes`) and bounded RPC fanout $\le |\text{peers}| - 1$ (`broadcast-fanout-bound`).
+3. **Native Microbenchmarks — Done** (`src/raft_bench.jank`):
+   - Exercises live binary RPC encode/decode (`428` bytes/frame), $O(1)$ `entry-at-fast` on 500-entry logs, binary WAL appends/scans, and Prometheus metrics rendering.
 
-### 11.5 Operational Raft Features & Multi-Process Chaos
-1. **64-bit Log & Commit Indices (`:i64`):**
-   - Upgrade `Entry.index`, `commit-index`, `snapshot-index`, and RPC index fields from `:i32` to `:i64`, removing the $2^{31}-1$ action/entry bound for long-lived clusters while keeping all consensus safety and liveness proofs `:ok`.
-2. **Advanced Operational Protocol Features (with proofs):**
-   - **Leadership transfer (`TimeoutNow`, Ongaro PhD §3.10):** graceful zero-downtime leader handoff for rolling restarts and maintenance, proved to preserve Election Safety and Leader Completeness.
-   - **Non-voting learner nodes:** replicate logs/snapshots to a joining server before promoting it to a voting member so slow catch-up never stalls quorums.
-   - **`AppendEntries` pipelining & batching:** in-flight batched replication without breaking Log Matching or Commit Safety.
-3. **Production Ops Tooling & Multi-Process Chaos Runner:**
-   - Standalone node CLI / config loader, structured logging & Prometheus-style metrics hooks (term, role, commit/applied lag, WAL fsync latency, peer RTT).
-   - Real multi-process & multi-host `SIGKILL` + network-partition + disk-fault chaos runner verified end-to-end by Elle.
+### 11.5 Operational Raft Features & Multi-Process Chaos — **Done**
+1. **64-bit Overflow-Free Index Helper & Operational Extensions — Done** (`src/raft/ops.jank`, `src/raft/server.jank`, `src/raft/proof/ops_safety.jank`):
+   - `next-index-64` proved strictly increasing across `2^31 - 1 -> 2^31` and all signed 64-bit indices (`index64-no-32bit-wrap`).
+   - Leadership transfer (`TimeoutNow`, Ongaro PhD §3.10) proved for vote safety (`timeout-now-vote-safety`) and 3-node transfer liveness (`timeout-now-liveness`), plus non-member mutant check.
+   - Non-voting learner nodes proved for quorum invariance and caught-up §4.1 promotion (`learner-quorum-and-promotion-safety`).
+   - Batched appends (`append-batch-safety`) and optimistic `AppendEntries` pipelining (`pipeline-preserves-safety-fields`).
+2. **Production Ops Tooling & Real 3-OS-Process `SIGKILL` Chaos — Done** (`src/raft/metrics.jank`, `src/raft/cli.jank`, `src/raft_cli_main.jank`, `tools/raft-multiprocess-chaos.sh`):
+   - Prometheus metrics (`render-prometheus`), JSON structured event logging, standalone OS-process node runner with Raft §8 leader no-op commit on election.
+   - Live 3-OS-process chaos test (`./tools/raft-multiprocess-chaos.sh`) over real localhost binary TCP + cluster auth + binary CRC32 WAL: commits 3 KV writes, sends real `kill -9` (`SIGKILL`) to the leader, injects torn binary bytes into its WAL, restarts it, and verifies all 3 OS processes converge to identical committed logs and KV state (`PASS` in 42s; also caught and fixed two real OS-level bugs: nanosecond-vs-millisecond `default-clock`/`backoff` units and `poll()` vs user-space read-buffer starvation).
 
 ---
 

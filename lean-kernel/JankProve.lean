@@ -105,6 +105,8 @@ def main : IO Unit := do
   let _ ← timedEval "src/raft/proof/perf_bounds.jank"
   let _ ← timedEval "src/raft/ops.jank"
   let _ ← timedEval "src/raft/proof/ops_safety.jank"
+  let _ ← timedEval "src/raft/proof/fairness_liveness.jank"
+  let _ ← timedEval "src/lang_coverage_run.jank"
   let _ ← timedEval "src/raft_bench.jank"
   let _ ← timedEval "src/raft_prod_soak.jank"
   let _ ← timedEval "src/cpp_alloc_run.jank"

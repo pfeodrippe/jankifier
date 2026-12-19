@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Parallel proof manifest runner for lean-kernel.
+
+Reads the exact `timedEval "..."` list from JankProve.lean (single source of
+truth), partitions files into dependency-preserving shards `(name, prefix, owned)`,
+runs them concurrently across `--jobs N` workers sharing the atomic on-disk
+check cache, extracts only each shard's owned output (zero duplicate labels),
+and checks every result against tools/expected-status.txt.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LEAN = os.environ.get("LEAN", "/Users/pfeodrippe/dev/lean4/build/release/stage1/bin/lean")
+
+# Explicit Raft proof shards: (name, prefix_prereqs, owned_files).
+# Prefix prereqs are evaluated so jank2lean has every transitive source file
+# registered; their stdout lines are discarded so every check is reported once.
+RAFT_SHARDS = [
+    ("raft-proofs",
+     ["src/raft/cluster.jank", "src/raft/core.jank"],
+     ["src/raft/proof/proofs.jank", "src/raft/proof/mutation_run.jank", "src/raft_vote_run.jank"]),
+    ("raft-crash",
+     ["src/raft/cluster.jank", "src/raft/core.jank", "src/raft/server.jank"],
+     ["src/raft/proof/world.jank", "src/raft/proof/server_safety.jank",
+      "src/raft/proof/server_proofs.jank", "src/raft/proof/log_proofs.jank",
+      "src/raft/proof/log_safety.jank", "src/raft/proof/crash.jank",
+      "src/raft/proof/crash_safety.jank"]),
+    ("raft-logmatch",
+     ["src/raft/cluster.jank", "src/raft/core.jank", "src/raft/server.jank",
+      "src/raft/proof/world.jank", "src/raft/proof/crash.jank",
+      "src/raft/proof/crash_safety.jank"],
+     ["src/raft/proof/servers.jank", "src/raft/proof/servers_safety.jank",
+      "src/raft/proof/entries_safety.jank", "src/raft/proof/logmatch_safety.jank",
+      "src/raft/proof/catchup.jank"]),
+    ("raft-commit-client",
+     ["src/raft/cluster.jank", "src/raft/core.jank", "src/raft/server.jank",
+      "src/raft/proof/world.jank", "src/raft/proof/crash.jank",
+      "src/raft/proof/crash_safety.jank",
+      "src/raft/proof/servers.jank", "src/raft/proof/servers_safety.jank",
+      "src/raft/proof/entries_safety.jank", "src/raft/proof/logmatch_safety.jank"],
+     ["src/raft/proof/commit_safety.jank", "src/raft/proof/client_safety.jank"]),
+    ("raft-liveness",
+     ["src/raft/cluster.jank", "src/raft/core.jank", "src/raft/server.jank",
+      "src/raft/proof/world.jank", "src/raft/proof/crash.jank",
+      "src/raft/proof/crash_safety.jank",
+      "src/raft/proof/servers.jank", "src/raft/proof/servers_safety.jank",
+      "src/raft/proof/entries_safety.jank", "src/raft/proof/logmatch_safety.jank",
+      "src/raft/proof/commit_safety.jank"],
+     ["src/raft/proof/liveness.jank"]),
+    ("raft-dyn-safety",
+     ["src/raft/cluster.jank", "src/raft/core.jank", "src/raft/server.jank",
+      "src/raft/proof/world.jank", "src/raft/proof/crash.jank",
+      "src/raft/proof/crash_safety.jank",
+      "src/raft/proof/servers.jank", "src/raft/proof/servers_safety.jank",
+      "src/raft/proof/entries_safety.jank", "src/raft/proof/logmatch_safety.jank",
+      "src/raft/proof/commit_safety.jank"],
+     ["src/raft/proof/membership.jank", "src/raft/proof/membership_safety.jank"]),
+    ("raft-dyn-liveness",
+     ["src/raft/cluster.jank", "src/raft/core.jank", "src/raft/server.jank",
+      "src/raft/proof/world.jank", "src/raft/proof/crash.jank",
+      "src/raft/proof/crash_safety.jank",
+      "src/raft/proof/servers.jank", "src/raft/proof/servers_safety.jank",
+      "src/raft/proof/entries_safety.jank", "src/raft/proof/logmatch_safety.jank",
+      "src/raft/proof/commit_safety.jank", "src/raft/proof/liveness.jank",
+      "src/raft/proof/membership.jank", "src/raft/proof/membership_safety.jank"],
+     ["src/raft/proof/membership_liveness.jank"]),
+    ("raft-prod-stack",
+     ["src/raft/cluster.jank", "src/raft/core.jank"],
+     ["src/raft/wal.jank", "src/raft/proof/storage_safety.jank",
+      "src/raft/wire.jank", "src/raft/proof/transport_safety.jank",
+      "src/raft/protocol.jank", "src/raft/sm.jank", "src/raft/proof/prod_features_safety.jank",
+      "src/jank2lean/env.jank", "src/raft/proof/env_demo.jank",
+      "src/raft/codec.jank", "src/raft/proof/codec_safety.jank",
+      "src/jank2lean/stdlib.jank", "src/raft/fast.jank", "src/raft/proof/perf_bounds.jank",
+      "src/raft/ops.jank", "src/raft/proof/ops_safety.jank",
+      "src/raft/proof/fairness_liveness.jank"]),
+]
+
+
+def parse_manifest():
+    with open(os.path.join(ROOT, "JankProve.lean")) as f:
+        text = f.read()
+    # Skip the 3 runtime bootstrap files that JankTry.lean loads automatically.
+    boot = {"src/jank2lean/runtime.jank", "src/jank2lean/host.jank", "src/jank2lean.jank"}
+    return [p for p in re.findall(r'timedEval\s+"([^"]+)"', text) if p not in boot]
+
+
+def extract_owned_output(raw, first_owned):
+    marker = f"jank_eval_file_c {first_owned}"
+    idx = raw.find(marker)
+    if idx < 0:
+        return raw
+    return raw[idx:]
+
+
+def run_shard(name, prefix, owned, env):
+    t0 = time.time()
+    files = list(prefix) + list(owned)
+    cmd = [LEAN, f"--load-dynlib={ROOT}/libjank_embed.dylib", "--run", "tools/JankTry.lean"] + files
+    proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    dt = time.time() - t0
+    owned_out = extract_owned_output(proc.stdout, owned[0]) if owned else proc.stdout
+    return name, proc.returncode, dt, proc.stdout, owned_out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--jobs", type=int, default=6)
+    ap.add_argument("--no-cache", action="store_true")
+    args = ap.parse_args()
+
+    manifest = parse_manifest()
+    manifest_set = set(manifest)
+
+    covered = {"src/raft/cluster.jank", "src/raft/core.jank", "src/raft/server.jank"}
+    shards = []
+
+    for name, prefix, owned in RAFT_SHARDS:
+        ow = [f for f in owned if f in manifest_set]
+        if ow:
+            shards.append((name, prefix, ow))
+            covered.update(ow)
+
+    # Keep localhost-port TCP/TLS/soak/bench/runtime tests sequential in one shard.
+    net_smokes = [f for f in manifest if f not in covered and f.startswith("src/raft_")]
+    if net_smokes:
+        shards.append(("raft-runtime", [], net_smokes))
+        covered.update(net_smokes)
+
+    rest = [f for f in manifest if f not in covered]
+    fsdb_group = [f for f in rest if "fsdb" in f or "elle" in f]
+    if fsdb_group:
+        shards.append(("fsdb-elle", [], fsdb_group))
+        covered.update(fsdb_group)
+
+    other = [f for f in manifest if f not in covered]
+    # Keep simple/medium/complex as prefix for the second half so cross-file tests resolve cleanly.
+    base_core = [f for f in ["src/lean_kernel/simple.jank", "src/lean_kernel/medium.jank", "src/lean_kernel/complex.jank"] if f in other]
+    tail_core = [f for f in other if f not in set(base_core)]
+    mid = len(tail_core) // 2
+    shards.append(("core-a", [], base_core + tail_core[:mid]))
+    if tail_core[mid:]:
+        shards.append(("core-b", base_core, tail_core[mid:]))
+
+    env = os.environ.copy()
+    env["LEAN_PATH"] = ROOT
+    if args.no_cache:
+        env["JANK2LEAN_NO_DISK_CACHE"] = "1"
+
+    t0 = time.time()
+    results = {}
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futs = {pool.submit(run_shard, name, pre, ow, env): name for name, pre, ow in shards}
+        for fut in as_completed(futs):
+            name, rc, dt, full_out, owned_out = fut.result()
+            results[name] = (rc, dt, full_out, owned_out)
+            print(f"[shard {name}] exit={rc} seconds={dt:.1f}", flush=True)
+
+    wall = time.time() - t0
+    os.makedirs(os.path.join(ROOT, "target"), exist_ok=True)
+    log_path = os.path.join(ROOT, "target", "jankprove-parallel.log")
+    total_hits = 0
+    total_misses = 0
+    any_fail = False
+    with open(log_path, "w") as out_f:
+        for name, _, _ in shards:
+            rc, dt, full_out, owned_out = results[name]
+            if rc != 0:
+                any_fail = True
+            for m in re.finditer(r"\[disk-cache\] hits=(\d+) misses=(\d+)", full_out):
+                total_hits += int(m.group(1))
+                total_misses += int(m.group(2))
+            out_f.write(f"=== shard {name} (exit={rc}, {dt:.1f}s) ===\n")
+            out_f.write(owned_out)
+            out_f.write("\n")
+
+    print(f"ParallelJankProve exit={1 if any_fail else 0} wall_seconds={wall:.1f} shards={len(shards)} jobs={args.jobs}")
+    print(f"[disk-cache-sum] hits={total_hits} misses={total_misses}")
+
+    chk = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "tools", "check_results.py"),
+         log_path, os.path.join(ROOT, "tools", "expected-status.txt")],
+        cwd=ROOT,
+    )
+    sys.exit(1 if (any_fail or chk.returncode != 0) else 0)
+
+
+if __name__ == "__main__":
+    main()

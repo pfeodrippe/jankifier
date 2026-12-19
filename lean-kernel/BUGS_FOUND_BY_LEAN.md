@@ -132,8 +132,11 @@ Every theorem in `lean-kernel` translates the real `raft.core` / `raft.cluster` 
 - **Bug:** `mix-nat` originally computed `(+ (* h 131) v)` without modular reduction. Because jank's small integers wrap at 32-bit signed `Int32`, mixing multiple fields wrapped negative at runtime while Lean's mathematical `:nat` model stayed positive.
 - **How Lean caught it:** Lean-side `l/search!` in `storage_safety.jank` rejected the negative wrapped literal emitted from jank (`failed to synthesize instance Neg Nat`), exposing the exact 32-bit vs `Nat` divergence.
 - **Fix:** Reduce modulo `65521` (`(mod (+ (* h 31) v) 65521)`) so every intermediate product fits strictly inside `[0, 2^31 - 1]` and runtime jank matches Lean `Nat` bit-for-bit.
-- **How Lean caught it:** While proving `dyn-good-handled` and `mv-dyn-snaps` (`raft.proof.membership-safety`), the snapshot-config invariant required `(:snapshot-config s2)` to be a valid non-empty configuration matching `cfg-at L (:snapshot-index s2)`. The compaction branch failed with `[] ≠ init` whenever no config entry existed at or below `compact-index`.
-- **Fix:** In `core/compact!`, pass `(if (empty? (:snapshot-config state)) (:peers state) (:snapshot-config state))` as the base configuration to `active-config` so `:snapshot-config` always preserves the valid active configuration at `snapshot-index`.
+
+## 12. Real OS-level clock unit & TCP `poll()` starvation bugs (Multi-Process Chaos)
+These two bugs lived in the thin OS/C++ FFI boundary outside the Lean model and were caught immediately by the real 3-OS-process `SIGKILL` chaos test (`tools/raft-multiprocess-chaos.sh`):
+1. **Nanosecond vs millisecond clock (`raft.server/default-clock`, `raft.transport/backoff`):** `cpp/jank.runtime.current_time` returns nanoseconds, while election timeouts (`150..249`) and backoff delays (`10..500`) were in milliseconds — causing 600 election timeouts in 600 ticks under real wall-clock time. Fixed by converting via `(quot (cpp/jank.runtime.current_time) 1000000)`.
+2. **`poll()` vs user-space read buffer (`raft.tcp/raft_tcp_poll_ready`, `raft.transport/poll!`):** When multiple binary frames arrived in a single `recv()`, `raft_tcp_recv` buffered the remaining frame in user-space `raft_tcp_buffers[fd]`, so subsequent kernel `poll()` returned 0 while unread frames sat in user space. Fixed by treating buffered FDs as ready in `raft_tcp_poll_ready` and draining all complete frames per ready FD.
 
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.
