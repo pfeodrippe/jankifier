@@ -942,6 +942,13 @@ jank proof forms above.
   weak-fairness liveness with non-vacuity witness, Prometheus metrics, native
   benchmarks (`src/raft_bench.jank`), and a live 3-OS-process `SIGKILL` +
   torn-WAL chaos runner (`tools/raft-multiprocess-chaos.sh`).
+- `src/raft/proof/cpp_safety.jank` + `src/raft/proof/server_ext_safety.jank` —
+  direct Lean 4 proofs over the real compiled C++ structs (`raft_cpp::BinFrameGuard`,
+  `BinReaderBounds`, `TcpFramer`, `AtomicWritePhase`, `TlsConnGuard`) parsed via
+  libclang AST from `bin.jank`, `tcp.jank`, `durable.jank`, and `tls.jank`
+  (paired with 4 C++ mutation tests), plus `raft.transport/backoff-delay-ms`
+  bounds, full multi-entry `merge-log-fast` equivalence, and `raft.server/handle-ext!`
+  crash-safety proofs.
 - `packages/jank2lean/` + `packages/raft/` + `tools/prove-parallel.py` —
   Clojars-ready packaging for both `io.github.jankifier/jank2lean` and
   `io.github.jankifier/raft` (zero runtime Lean dependency), reusable

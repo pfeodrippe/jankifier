@@ -6,6 +6,21 @@
   (:require [raft.bin :as bin]
             [raft.wal :as wal]))
 
+(cpp/raw "namespace raft_cpp {
+  struct AtomicWritePhase {
+    bool wrote_all;
+    bool fsynced_tmp;
+    bool renamed;
+    bool fsynced_dir;
+    bool is_durable() const {
+      return wrote_all && fsynced_tmp && renamed && fsynced_dir;
+    }
+    bool should_unlink_tmp() const {
+      return !renamed;
+    }
+  };
+}")
+
 (cpp/raw "#include <fcntl.h>
 #include <unistd.h>
 #include <cstdio>
@@ -57,6 +72,7 @@ extern \"C\" int raft_sync_dir(const char* path) {
 
 extern \"C\" long raft_write_atomic(const char* path, const char* tmp_path,
                                      const char* data, long len) {
+  raft_cpp::AtomicWritePhase ph{ false, false, false, false };
   int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
   if(fd < 0) return -errno;
   long written = 0;
@@ -64,18 +80,31 @@ extern \"C\" long raft_write_atomic(const char* path, const char* tmp_path,
     ssize_t n = write(fd, data + written, (size_t)(len - written));
     if(n <= 0) {
       if(n < 0 && errno == EINTR) continue;
-      int e = -errno; close(fd); unlink(tmp_path); return e;
+      int e = -errno; close(fd);
+      if(ph.should_unlink_tmp()) unlink(tmp_path);
+      return e;
     }
     written += n;
   }
-  if(fsync(fd) != 0) { int e = -errno; close(fd); unlink(tmp_path); return e; }
+  ph.wrote_all = true;
+  if(fsync(fd) != 0) {
+    int e = -errno; close(fd);
+    if(ph.should_unlink_tmp()) unlink(tmp_path);
+    return e;
+  }
+  ph.fsynced_tmp = true;
   close(fd);
-  if(rename(tmp_path, path) != 0) { int e = -errno; unlink(tmp_path); return e; }
+  if(rename(tmp_path, path) != 0) {
+    int e = -errno;
+    if(ph.should_unlink_tmp()) unlink(tmp_path);
+    return e;
+  }
+  ph.renamed = true;
   std::string p(path);
   auto slash = p.rfind('/');
   std::string dir = (slash == std::string::npos) ? \".\" : p.substr(0, slash + 1);
-  raft_sync_dir(dir.c_str());
-  return written;
+  if(raft_sync_dir(dir.c_str()) == 0) ph.fsynced_dir = true;
+  return ph.is_durable() ? written : -EIO;
 }
 
 extern \"C\" int raft_truncate_fsync(const char* path) {

@@ -21,6 +21,48 @@
 
   Zero pr-str / read-string calls; bounded by MAX_FRAME_BYTES and MAX_DEPTH.")
 
+(cpp/raw "namespace raft_cpp {
+  struct BinFrameGuard {
+    int32_t max_bytes;
+    int32_t validate_header(int32_t raw_len, int32_t magic, int32_t version, int32_t plen, bool crc_ok) const {
+      if (raw_len < 13) return -1;
+      if (magic != 1380009556 || version != 1) return -1;
+      if (plen < 0 || plen > max_bytes) return -1;
+      if (raw_len != 13 + plen) return -1;
+      if (!crc_ok) return -1;
+      return plen;
+    }
+    int32_t scan_next_offset(int32_t off, int32_t total, int32_t magic, int32_t version, int32_t plen, bool crc_ok) const {
+      if (off < 0 || total < off) return -1;
+      if (total - off < 13) return -1;
+      if (magic != 1380009556 || version != 1) return -1;
+      if (plen < 0 || plen > max_bytes) return -1;
+      if (total - off < 13 + plen) return -1;
+      if (!crc_ok) return -1;
+      return off + 13 + plen;
+    }
+  };
+  struct BinReaderBounds {
+    int32_t size;
+    int32_t pos;
+    bool err;
+    bool can_read(int32_t n) const {
+      if (err) return false;
+      if (n < 0) return false;
+      if (pos < 0 || pos > size) return false;
+      return n <= size - pos;
+    }
+    int32_t next_pos(int32_t n) const {
+      if (err || n < 0 || pos < 0 || pos > size) return pos;
+      if (n > size - pos) return pos;
+      return pos + n;
+    }
+    bool ok_eof() const {
+      return !err && pos == size;
+    }
+  };
+}")
+
 (cpp/raw "#include <cstdint>
 #include <cstring>
 #include <string>
@@ -124,69 +166,100 @@ extern \"C\" jank::runtime::object_ref raft_bw_finish_frame(long id) {
   return jank::runtime::make_box<jank::runtime::obj::persistent_string>(frame);
 }
 
+extern \"C\" long raft_bw_abort(long id) {
+  raft_bin_writers.erase(id);
+  return 0;
+}
+
 extern \"C\" long raft_br_open_frame(const char* raw, long len) {
-  if(len < 13) return -1;
+  if(len < 13 || len > (long)(RAFT_BIN_MAX_BYTES + 13u)) return -1;
   const uint8_t* p = (const uint8_t*)raw;
-  uint32_t magic = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-  if(magic != RAFT_BIN_MAGIC || p[4] != RAFT_BIN_VERSION) return -1;
-  uint32_t plen = ((uint32_t)p[5] << 24) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 8) | p[8];
-  if(plen > RAFT_BIN_MAX_BYTES || (size_t)len != 9 + (size_t)plen + 4) return -1;
-  uint32_t expected_crc = ((uint32_t)p[9 + plen] << 24) | ((uint32_t)p[10 + plen] << 16)
-                        | ((uint32_t)p[11 + plen] << 8) | p[12 + plen];
-  uint32_t actual_crc = raft_bin_crc32(p, 9 + (size_t)plen);
-  if(actual_crc != expected_crc) return -1;
+  int32_t magic = (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]);
+  int32_t version = (int32_t)p[4];
+  uint32_t uplen = ((uint32_t)p[5] << 24) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 8) | p[8];
+  if(uplen > RAFT_BIN_MAX_BYTES) return -1;
+  int32_t plen = (int32_t)uplen;
+  bool crc_ok = false;
+  if((size_t)len == 9 + (size_t)uplen + 4) {
+    uint32_t expected_crc = ((uint32_t)p[9 + uplen] << 24) | ((uint32_t)p[10 + uplen] << 16)
+                          | ((uint32_t)p[11 + uplen] << 8) | p[12 + uplen];
+    uint32_t actual_crc = raft_bin_crc32(p, 9 + (size_t)uplen);
+    crc_ok = (actual_crc == expected_crc);
+  }
+  raft_cpp::BinFrameGuard guard{ (int32_t)RAFT_BIN_MAX_BYTES };
+  if(guard.validate_header((int32_t)len, magic, version, plen, crc_ok) < 0) return -1;
   long id = raft_bin_next_id++;
   raft_bin_readers[id] = { std::string(raw + 9, (size_t)plen), 0, false };
   return id;
 }
 
 extern \"C\" long raft_br_u8(long id) {
-  auto& r = raft_bin_readers[id];
-  if(r.err || r.pos + 1 > r.data.size()) { r.err = true; return -1; }
-  return (uint8_t)r.data[r.pos++];
+  auto it = raft_bin_readers.find(id);
+  if(it == raft_bin_readers.end()) return -1;
+  auto& r = it->second;
+  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
+  if(!b.can_read(1)) { r.err = true; return -1; }
+  uint8_t out = (uint8_t)r.data[r.pos];
+  r.pos = (size_t)b.next_pos(1);
+  return out;
 }
 
 extern \"C\" long raft_br_u16(long id) {
-  auto& r = raft_bin_readers[id];
-  if(r.err || r.pos + 2 > r.data.size()) { r.err = true; return -1; }
+  auto it = raft_bin_readers.find(id);
+  if(it == raft_bin_readers.end()) return -1;
+  auto& r = it->second;
+  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
+  if(!b.can_read(2)) { r.err = true; return -1; }
   const uint8_t* p = (const uint8_t*)r.data.data() + r.pos;
-  r.pos += 2;
+  r.pos = (size_t)b.next_pos(2);
   return ((long)p[0] << 8) | p[1];
 }
 
 extern \"C\" long raft_br_u32(long id) {
-  auto& r = raft_bin_readers[id];
-  if(r.err || r.pos + 4 > r.data.size()) { r.err = true; return -1; }
+  auto it = raft_bin_readers.find(id);
+  if(it == raft_bin_readers.end()) return -1;
+  auto& r = it->second;
+  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
+  if(!b.can_read(4)) { r.err = true; return -1; }
   const uint8_t* p = (const uint8_t*)r.data.data() + r.pos;
-  r.pos += 4;
+  r.pos = (size_t)b.next_pos(4);
   return ((long)p[0] << 24) | ((long)p[1] << 16) | ((long)p[2] << 8) | p[3];
 }
 
 extern \"C\" long raft_br_i64(long id) {
-  auto& r = raft_bin_readers[id];
-  if(r.err || r.pos + 8 > r.data.size()) { r.err = true; return 0; }
+  auto it = raft_bin_readers.find(id);
+  if(it == raft_bin_readers.end()) return 0;
+  auto& r = it->second;
+  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
+  if(!b.can_read(8)) { r.err = true; return 0; }
   const uint8_t* p = (const uint8_t*)r.data.data() + r.pos;
-  r.pos += 8;
+  r.pos = (size_t)b.next_pos(8);
   uint64_t v = 0;
   for(int i = 0; i < 8; ++i) v = (v << 8) | p[i];
   return (long)(int64_t)v;
 }
 
 extern \"C\" jank::runtime::object_ref raft_br_str(long id, long n) {
-  auto& r = raft_bin_readers[id];
-  if(r.err || n < 0 || r.pos + (size_t)n > r.data.size()) {
+  auto it = raft_bin_readers.find(id);
+  if(it == raft_bin_readers.end()) {
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+  }
+  auto& r = it->second;
+  raft_cpp::BinReaderBounds b{ (int32_t)r.data.size(), (int32_t)r.pos, r.err };
+  if(n < 0 || n > (long)RAFT_BIN_MAX_BYTES || !b.can_read((int32_t)n)) {
     r.err = true;
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   }
   std::string s = r.data.substr(r.pos, (size_t)n);
-  r.pos += (size_t)n;
+  r.pos = (size_t)b.next_pos((int32_t)n);
   return jank::runtime::make_box<jank::runtime::obj::persistent_string>(s);
 }
 
 extern \"C\" long raft_br_ok_eof(long id) {
   auto it = raft_bin_readers.find(id);
   if(it == raft_bin_readers.end()) return 0;
-  bool ok = (!it->second.err) && (it->second.pos == it->second.data.size());
+  raft_cpp::BinReaderBounds b{ (int32_t)it->second.data.size(), (int32_t)it->second.pos, it->second.err };
+  bool ok = b.ok_eof();
   raft_bin_readers.erase(it);
   return ok ? 1 : 0;
 }
@@ -215,20 +288,29 @@ extern \"C\" long raft_bin_scan_file(const char* path) {
   std::vector<std::string> frames;
   size_t off = 0;
   const uint8_t* base = (const uint8_t*)raw.data();
+  raft_cpp::BinFrameGuard guard{ (int32_t)RAFT_BIN_MAX_BYTES };
   while(off + 13 <= raw.size()) {
     const uint8_t* p = base + off;
-    uint32_t magic = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-    if(magic != RAFT_BIN_MAGIC || p[4] != RAFT_BIN_VERSION) break;
-    uint32_t plen = ((uint32_t)p[5] << 24) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 8) | p[8];
-    if(plen > RAFT_BIN_MAX_BYTES) break;
-    size_t flen = 9 + (size_t)plen + 4;
+    int32_t magic = (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]);
+    int32_t version = (int32_t)p[4];
+    uint32_t uplen = ((uint32_t)p[5] << 24) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 8) | p[8];
+    if(uplen > RAFT_BIN_MAX_BYTES) break;
+    size_t flen = 9 + (size_t)uplen + 4;
     if(off + flen > raw.size()) break;
-    uint32_t expected_crc = ((uint32_t)p[9 + plen] << 24) | ((uint32_t)p[10 + plen] << 16)
-                          | ((uint32_t)p[11 + plen] << 8) | p[12 + plen];
-    uint32_t actual_crc = raft_bin_crc32(p, 9 + (size_t)plen);
-    if(actual_crc != expected_crc) break;
-    frames.push_back(raw.substr(off, flen));
-    off += flen;
+    uint32_t expected_crc = ((uint32_t)p[9 + uplen] << 24) | ((uint32_t)p[10 + uplen] << 16)
+                          | ((uint32_t)p[11 + uplen] << 8) | p[12 + uplen];
+    uint32_t actual_crc = raft_bin_crc32(p, 9 + (size_t)uplen);
+    bool crc_ok = (actual_crc == expected_crc);
+    if(raw.size() <= 2147483647u) {
+      int32_t next_off = guard.scan_next_offset((int32_t)off, (int32_t)raw.size(), magic, version, (int32_t)uplen, crc_ok);
+      if(next_off < 0) break;
+      frames.push_back(raw.substr(off, (size_t)next_off - off));
+      off = (size_t)next_off;
+    } else {
+      if(magic != (int32_t)RAFT_BIN_MAGIC || version != (int32_t)RAFT_BIN_VERSION || !crc_ok) break;
+      frames.push_back(raw.substr(off, flen));
+      off += flen;
+    }
   }
   long id = raft_bin_next_id++;
   raft_wal_scans[id] = std::move(frames);
@@ -307,8 +389,12 @@ extern \"C\" long raft_bin_scan_close(long id) {
 
 (defn encode-frame [v]
   (let [bw (cpp/raft_bw_new)]
-    (write-val! bw v 0)
-    (cpp/raft_bw_finish_frame bw)))
+    (try
+      (write-val! bw v 0)
+      (cpp/raft_bw_finish_frame bw)
+      (catch cpp/jank.runtime.object_ref e
+        (cpp/raft_bw_abort bw)
+        (throw e)))))
 
 (defn- read-val! [br depth]
   (if (> depth max-depth)

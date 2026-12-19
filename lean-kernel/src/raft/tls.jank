@@ -3,6 +3,28 @@
   against a shared CA; Raft messages use the same length-prefixed framing as
   the plaintext TCP transport.")
 
+(cpp/raw "namespace raft_cpp {
+  struct TlsConnGuard {
+    bool handshaken;
+    bool peer_verified;
+    bool failed;
+    bool closed;
+    bool can_app_io() const {
+      return handshaken && peer_verified && !failed && !closed;
+    }
+    bool should_free_ssl(bool in_table) const {
+      return in_table && !closed;
+    }
+    bool can_drain_buffered(int32_t buf_len, int32_t header_len, int32_t max_frame) const {
+      if (closed) return false;
+      if (!handshaken || !peer_verified) return false;
+      if (buf_len < 4) return false;
+      if (header_len <= 0 || header_len > max_frame) return false;
+      return buf_len - 4 >= header_len;
+    }
+  };
+}")
+
 (cpp/raw "#include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <sys/socket.h>
@@ -37,10 +59,10 @@ extern \"C\" long raft_tls_server_ctx(const char* cert, const char* key, const c
   SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
   if(!ctx) return -1;
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-  if(SSL_CTX_use_certificate_file(ctx, cert, SSL_FILETYPE_PEM) <= 0) return -2;
-  if(SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) <= 0) return -3;
-  if(SSL_CTX_check_private_key(ctx) != 1) return -4;
-  if(SSL_CTX_load_verify_locations(ctx, ca, nullptr) != 1) return -5;
+  if(SSL_CTX_use_certificate_file(ctx, cert, SSL_FILETYPE_PEM) <= 0) { SSL_CTX_free(ctx); return -2; }
+  if(SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) <= 0) { SSL_CTX_free(ctx); return -3; }
+  if(SSL_CTX_check_private_key(ctx) != 1) { SSL_CTX_free(ctx); return -4; }
+  if(SSL_CTX_load_verify_locations(ctx, ca, nullptr) != 1) { SSL_CTX_free(ctx); return -5; }
   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
   return (long)ctx;
 }
@@ -51,10 +73,10 @@ extern \"C\" long raft_tls_client_ctx(const char* cert, const char* key, const c
   SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
   if(!ctx) return -1;
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-  if(SSL_CTX_use_certificate_file(ctx, cert, SSL_FILETYPE_PEM) <= 0) return -2;
-  if(SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) <= 0) return -3;
-  if(SSL_CTX_check_private_key(ctx) != 1) return -4;
-  if(SSL_CTX_load_verify_locations(ctx, ca, nullptr) != 1) return -5;
+  if(SSL_CTX_use_certificate_file(ctx, cert, SSL_FILETYPE_PEM) <= 0) { SSL_CTX_free(ctx); return -2; }
+  if(SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) <= 0) { SSL_CTX_free(ctx); return -3; }
+  if(SSL_CTX_check_private_key(ctx) != 1) { SSL_CTX_free(ctx); return -4; }
+  if(SSL_CTX_load_verify_locations(ctx, ca, nullptr) != 1) { SSL_CTX_free(ctx); return -5; }
   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
   return (long)ctx;
 }
@@ -65,7 +87,7 @@ extern \"C\" long raft_tls_client_ctx_nocert(const char* ca) {
   SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
   if(!ctx) return -1;
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-  if(SSL_CTX_load_verify_locations(ctx, ca, nullptr) != 1) return -5;
+  if(SSL_CTX_load_verify_locations(ctx, ca, nullptr) != 1) { SSL_CTX_free(ctx); return -5; }
   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
   return (long)ctx;
 }
@@ -234,12 +256,14 @@ extern \"C\" long raft_tls_failed(long ssl_) {
 
 extern \"C\" long raft_tls_close(long ssl_) {
   auto it = raft_tls_conns.find(ssl_);
-  if(it != raft_tls_conns.end()) {
+  bool in_table = (it != raft_tls_conns.end());
+  raft_cpp::TlsConnGuard g{ in_table ? it->second.handshaken : false, true, in_table ? it->second.failed : true, !in_table };
+  if(g.should_free_ssl(in_table)) {
     SSL_shutdown((SSL*)ssl_);
     close(it->second.fd);
     raft_tls_conns.erase(it);
+    SSL_free((SSL*)ssl_);
   }
-  SSL_free((SSL*)ssl_);
   return 0;
 }
 

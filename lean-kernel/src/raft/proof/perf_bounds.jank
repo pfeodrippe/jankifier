@@ -271,6 +271,127 @@
     (l/unfold fast/merge-log-fast core/merge-log core/merge-entry)
     (l/simp [List/foldl hgt hmiss core/missing-entry core/entry hfilt])]})
 
+(l/defprop strictly-inc?
+  "A vector of entries has strictly increasing indices."
+  [[es [:vec Entry]]]
+  (l/forall [i :nat j :nat]
+    (l/=> (< i j) (< j (l/len es))
+          (< (l/int (:index (nth es i))) (l/int (:index (nth es j)))))))
+
+(l/deflemma merge-entry-past-all
+  "Merging an entry whose index exceeds every entry in base simply appends it."
+  [[base [:vec Entry]] [e Entry]
+   [h-all (l/forall [k :nat] (l/=> (< k (l/len base)) (< (l/int (:index (nth base k))) (l/int (:index e)))))]]
+  (= (core/merge-entry base e) (conj base e))
+  {:proof
+   [(l/have hnone (l/forall [k :nat] (l/=> (< k (l/len base)) (not= (:index (nth base k)) (:index e))))
+      :by [(l/intro k hk hbad)
+           (l/have hs := (h-all k hk))
+           (l/rw [hbad] :at hs)
+           l/omega])
+    (l/have hent := (entry-at-from-not-in base (core/missing-entry) (:index e) hnone))
+    (l/have hmiss (= (core/entry-at base (:index e)) (core/missing-entry))
+      :by [(l/unfold core/entry-at) (l/unfold entry-at-from :at hent) (l/exact hent)])
+    (l/have hfilt := (filter-lt-all-kept base (:index e) h-all))
+    (l/unfold filter-before :at hfilt)
+    (l/unfold core/merge-entry)
+    (l/simp [hmiss core/missing-entry core/entry hfilt])]})
+
+(l/deflemma merge-log-append-strict
+  "Induction over arbitrary entries: when every entry in base has index strictly
+  below every entry in es and es has strictly increasing indices, core/merge-log
+  equals list append (base ++ es)."
+  [[es [:vec Entry]] [base [:vec Entry]]
+   [h-below (l/forall [k :nat j :nat]
+              (l/=> (< k (l/len base)) (< j (l/len es))
+                    (< (l/int (:index (nth base k))) (l/int (:index (nth es j))))))]
+   [h-inc (strictly-inc? es)]]
+  (= (core/merge-log base es) (into base es))
+  {:proof
+   [(l/induction es :generalizing [base]
+      (:nil (l/unfold core/merge-log) (l/simp [List/foldl]))
+      (:cons [hd tl ih]
+        (l/have h-hd (l/forall [k :nat] (l/=> (< k (l/len base)) (< (l/int (:index (nth base k))) (l/int (:index hd)))))
+          :by [(l/intro k hk)
+               (l/have h0 := (h-below k 0 hk (by (l/simp))))
+               (l/simp :at h0)
+               (l/exact h0)])
+        (l/have hstep := (merge-entry-past-all base hd h-hd))
+        (l/have h-below-tl
+          (l/forall [k :nat j :nat]
+            (l/=> (< k (l/len (conj base hd))) (< j (l/len tl))
+                  (< (l/int (:index (nth (conj base hd) k))) (l/int (:index (nth tl j))))))
+          :by [(l/intro k j hk hj)
+               (l/by-cases hkbase (< k (l/len base)))
+               [(l/have h1 := (h-below k (+ j 1) hkbase (by (l/simp) l/omega)))
+                (l/simp :at h1)
+                (l/simp [List/getD-eq-getElem?-getD (List/getElem?-append-left hkbase)] :at [h1 :goal])
+                (l/exact h1)]
+               [(l/have hkeq (= k (l/len base)) :by [(l/simp :at hk) l/omega])
+                (l/subst hkeq)
+                (l/have h2 := (h-inc 0 (+ j 1) (by l/omega) (by (l/simp) l/omega)))
+                (l/simp :at h2)
+                (l/simp [List/getD-eq-getElem?-getD List/getElem?-concat-length] :at [h2 :goal])
+                (l/exact h2)]])
+        (l/have h-inc-tl (strictly-inc? tl)
+          :by [(l/intro i j hij hj)
+               (l/have h3 := (h-inc (+ i 1) (+ j 1) (by l/omega) (by (l/simp) l/omega)))
+               (l/simp :at h3)
+               (l/exact h3)])
+        (l/have hih := (ih (conj base hd) h-below-tl h-inc-tl))
+        (l/unfold core/merge-log :at [hih :goal])
+        (l/simp [List/foldl hstep hih])))]})
+
+(l/defclaim merge-log-fast-equiv-multi-claim []
+  (l/forall [base [:vec Entry] snap :nat es [:vec Entry]]
+    (l/=> (contig-from-nat? base snap)
+          (< 0 (l/len base))
+          (strictly-inc? es)
+          (l/=> (< 0 (l/len es)) (< (core/last-index base) (:index (nth es 0))))
+          (= (fast/merge-log-fast base es)
+             (core/merge-log base es)))))
+
+(l/defthm merge-log-fast-equiv-multi
+  "Full multi-entry O(N + M) fast-path equivalence: for ANY contiguous base log
+  and ANY arbitrary-length strictly-increasing suffix es past last-index,
+  `fast/merge-log-fast` returns the exact same log as `core/merge-log`."
+  (merge-log-fast-equiv-multi-claim)
+  {:proof
+   [(l/intro base snap es hc hpos hinc hfirst)
+    (l/cases es
+      (:nil (l/unfold fast/merge-log-fast core/merge-log) (l/simp [List/foldl]))
+      (:cons [hd tl]
+        (l/have hgt (< (core/last-index base) (:index hd))
+          :by [(l/have hf := (hfirst (by (l/simp)))) (l/simp :at hf) (l/exact hf)])
+        (l/have hgt' := (Iff/mp Int32/lt-iff-toInt-lt hgt))
+        (l/have hlast (= (core/last-index base) (:index (nth base (- (l/len base) 1))))
+          :by [(l/unfold core/last-index core/last-entry)
+               (l/obtain (or hnil [front last heq]) := (List/eq-nil-or-concat base))
+               [(l/subst hnil) (l/simp :at hpos)]
+               [(l/subst heq)
+                (l/rw [List/concat-eq-append List/foldl-append])
+                (l/simp :only [List/foldl])
+                (l/simp)]])
+        (l/have hlast-int (= (l/int (core/last-index base)) (+ snap (- (l/len base) 1)))
+          :by [(l/rw [hlast])
+               (l/have hs := (hc (- (l/len base) 1) (by l/omega)))
+               l/omega])
+        (l/have h-below
+          (l/forall [k :nat j :nat]
+            (l/=> (< k (l/len base)) (< j (l/len (cons hd tl)))
+                  (< (l/int (:index (nth base k))) (l/int (:index (nth (cons hd tl) j))))))
+          :by [(l/intro k j hk hj)
+               (l/have hbk := (hc k hk))
+               (l/by-cases hj0 (= j 0))
+               [(l/subst hj0) (l/simp [List/getD-eq-getElem?-getD] :at [hbk :goal]) l/omega]
+               [(l/have h0j := (hinc 0 j (by l/omega) hj))
+                (l/simp [List/getD-eq-getElem?-getD] :at [hbk h0j :goal])
+                l/omega]])
+        (l/have hcore := (merge-log-append-strict (cons hd tl) base h-below hinc))
+        (l/rw [hcore])
+        (l/unfold fast/merge-log-fast)
+        (l/simp [hgt])))]})
+
 ;; ---------------------------------------------------------------------------
 ;; Theorem 3: Zero-WAL / Zero-Log-Write bounds for ReadIndex & PreVote.
 ;; ---------------------------------------------------------------------------
@@ -340,6 +461,7 @@
   (println "raft-perf-translator-ergonomics:" (:status (l/check! translator-ergonomics-check)))
   (println "raft-perf-entry-at-fast-equiv:" (:status (l/check! entry-at-fast-equiv)))
   (println "raft-perf-merge-log-fast-equiv:" (:status (l/check! merge-log-fast-equiv-single)))
+  (println "raft-perf-merge-log-fast-equiv-multi:" (:status (l/check! merge-log-fast-equiv-multi)))
   (println "raft-perf-readindex-prevote-zero-writes:"
            (:status (l/check! read-index-and-prevote-zero-writes)))
   (println "raft-perf-broadcast-fanout-bound:" (:status (l/check! broadcast-fanout-bound))))

@@ -1,0 +1,380 @@
+(ns raft.proof.cpp-safety
+  "Lean 4 proofs directly over the REAL C++ structs compiled into raft.bin,
+  raft.tcp, raft.durable, and raft.tls (namespace raft_cpp), parsed via
+  libclang AST (jank2lean.host/raw-structs) with zero hand-written model split.
+
+  Also includes 4 C++ mutation tests (reproducing Bug #12, Bug #14, Bug #15,
+  and an unguarded binary header parser) verified to fail against the same
+  theorems."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.bin]
+            [raft.tcp]
+            [raft.durable]
+            [raft.tls]
+            [lean.core :refer [Bool Int32 Nat rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; Real C++ method wrappers (1-to-1 dispatch into compiled raft_cpp::* structs).
+;; ---------------------------------------------------------------------------
+
+(defn cpp-bin-validate-header
+  [^(:* cpp/raft_cpp.BinFrameGuard) g raw-len magic version plen crc-ok]
+  (.validate_header g raw-len magic version plen crc-ok))
+(l/defschema cpp-bin-validate-header
+  [[g [:* cpp/raft_cpp.BinFrameGuard]]
+   [raw-len :i32] [magic :i32] [version :i32] [plen :i32] [crc-ok :bool]]
+  :i32)
+
+(defn cpp-bin-scan-next
+  [^(:* cpp/raft_cpp.BinFrameGuard) g off total magic version plen crc-ok]
+  (.scan_next_offset g off total magic version plen crc-ok))
+(l/defschema cpp-bin-scan-next
+  [[g [:* cpp/raft_cpp.BinFrameGuard]]
+   [off :i32] [total :i32] [magic :i32] [version :i32] [plen :i32] [crc-ok :bool]]
+  :i32)
+
+(defn cpp-bin-can-read [^(:* cpp/raft_cpp.BinReaderBounds) b n]
+  (.can_read b n))
+(l/defschema cpp-bin-can-read
+  [[b [:* cpp/raft_cpp.BinReaderBounds]] [n :i32]]
+  :bool)
+
+(defn cpp-bin-next-pos [^(:* cpp/raft_cpp.BinReaderBounds) b n]
+  (.next_pos b n))
+(l/defschema cpp-bin-next-pos
+  [[b [:* cpp/raft_cpp.BinReaderBounds]] [n :i32]]
+  :i32)
+
+(defn cpp-bin-ok-eof [^(:* cpp/raft_cpp.BinReaderBounds) b]
+  (.ok_eof b))
+(l/defschema cpp-bin-ok-eof
+  [[b [:* cpp/raft_cpp.BinReaderBounds]]]
+  :bool)
+
+(defn cpp-tcp-has-complete [^(:* cpp/raft_cpp.TcpFramer) f buf-len header-len]
+  (.has_complete_frame f buf-len header-len))
+(l/defschema cpp-tcp-has-complete
+  [[f [:* cpp/raft_cpp.TcpFramer]] [buf-len :i32] [header-len :i32]]
+  :bool)
+
+(defn cpp-tcp-poll-ready [^(:* cpp/raft_cpp.TcpFramer) f buf-len header-len kernel-ready]
+  (.poll_ready f buf-len header-len kernel-ready))
+(l/defschema cpp-tcp-poll-ready
+  [[f [:* cpp/raft_cpp.TcpFramer]] [buf-len :i32] [header-len :i32] [kernel-ready :bool]]
+  :bool)
+
+(defn cpp-tcp-extract-action [^(:* cpp/raft_cpp.TcpFramer) f buf-len header-len peer-eof]
+  (.extract_action f buf-len header-len peer-eof))
+(l/defschema cpp-tcp-extract-action
+  [[f [:* cpp/raft_cpp.TcpFramer]] [buf-len :i32] [header-len :i32] [peer-eof :bool]]
+  :i32)
+
+(defn cpp-atomic-is-durable [^(:* cpp/raft_cpp.AtomicWritePhase) p]
+  (.is_durable p))
+(l/defschema cpp-atomic-is-durable
+  [[p [:* cpp/raft_cpp.AtomicWritePhase]]]
+  :bool)
+
+(defn cpp-atomic-should-unlink [^(:* cpp/raft_cpp.AtomicWritePhase) p]
+  (.should_unlink_tmp p))
+(l/defschema cpp-atomic-should-unlink
+  [[p [:* cpp/raft_cpp.AtomicWritePhase]]]
+  :bool)
+
+(defn cpp-tls-can-app-io [^(:* cpp/raft_cpp.TlsConnGuard) g]
+  (.can_app_io g))
+(l/defschema cpp-tls-can-app-io
+  [[g [:* cpp/raft_cpp.TlsConnGuard]]]
+  :bool)
+
+(defn cpp-tls-should-free [^(:* cpp/raft_cpp.TlsConnGuard) g in-table]
+  (.should_free_ssl g in-table))
+(l/defschema cpp-tls-should-free
+  [[g [:* cpp/raft_cpp.TlsConnGuard]] [in-table :bool]]
+  :bool)
+
+(defn cpp-tls-can-drain [^(:* cpp/raft_cpp.TlsConnGuard) g buf-len header-len max-frame]
+  (.can_drain_buffered g buf-len header-len max-frame))
+(l/defschema cpp-tls-can-drain
+  [[g [:* cpp/raft_cpp.TlsConnGuard]] [buf-len :i32] [header-len :i32] [max-frame :i32]]
+  :bool)
+
+;; ---------------------------------------------------------------------------
+;; C++ Mutants (deliberately reproducing real bugs #12, #14, #15, bad magic).
+;; ---------------------------------------------------------------------------
+
+(cpp/raw "namespace raft_cpp_mutants {
+  struct TcpFramerBug12 {
+    int32_t max_frame;
+    bool poll_ready(int32_t buf_len, int32_t header_len, bool kernel_ready) const {
+      return kernel_ready;
+    }
+  };
+  struct TcpFramerBug14Fin {
+    int32_t max_frame;
+    int32_t extract_action(int32_t buf_len, int32_t header_len, bool peer_eof) const {
+      if (peer_eof) return -1;
+      if (buf_len < 4) return 0;
+      if (header_len <= 0 || header_len > max_frame) return -1;
+      if (buf_len - 4 >= header_len) return 1;
+      return 0;
+    }
+  };
+  struct TlsConnDoubleFreeBug {
+    bool handshaken;
+    bool peer_verified;
+    bool failed;
+    bool closed;
+    bool should_free_ssl(bool in_table) const {
+      return true;
+    }
+  };
+  struct BinFrameNoMagicBug {
+    int32_t max_bytes;
+    int32_t validate_header(int32_t raw_len, int32_t magic, int32_t version, int32_t plen, bool crc_ok) const {
+      if (raw_len < 13) return -1;
+      if (version != 1) return -1;
+      if (plen < 0 || plen > max_bytes) return -1;
+      if (raw_len != 13 + plen) return -1;
+      if (!crc_ok) return -1;
+      return plen;
+    }
+  };
+}")
+
+(defn mutant-tcp-poll-ready [^(:* cpp/raft_cpp_mutants.TcpFramerBug12) f buf-len header-len kernel-ready]
+  (.poll_ready f buf-len header-len kernel-ready))
+(l/defschema mutant-tcp-poll-ready
+  [[f [:* cpp/raft_cpp_mutants.TcpFramerBug12]] [buf-len :i32] [header-len :i32] [kernel-ready :bool]]
+  :bool)
+
+(defn mutant-tcp-extract-action [^(:* cpp/raft_cpp_mutants.TcpFramerBug14Fin) f buf-len header-len peer-eof]
+  (.extract_action f buf-len header-len peer-eof))
+(l/defschema mutant-tcp-extract-action
+  [[f [:* cpp/raft_cpp_mutants.TcpFramerBug14Fin]] [buf-len :i32] [header-len :i32] [peer-eof :bool]]
+  :i32)
+
+(defn mutant-tls-should-free [^(:* cpp/raft_cpp_mutants.TlsConnDoubleFreeBug) g in-table]
+  (.should_free_ssl g in-table))
+(l/defschema mutant-tls-should-free
+  [[g [:* cpp/raft_cpp_mutants.TlsConnDoubleFreeBug]] [in-table :bool]]
+  :bool)
+
+(defn mutant-bin-validate-header [^(:* cpp/raft_cpp_mutants.BinFrameNoMagicBug) g raw-len magic version plen crc-ok]
+  (.validate_header g raw-len magic version plen crc-ok))
+(l/defschema mutant-bin-validate-header
+  [[g [:* cpp/raft_cpp_mutants.BinFrameNoMagicBug]]
+   [raw-len :i32] [magic :i32] [version :i32] [plen :i32] [crc-ok :bool]]
+  :i32)
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: C++ BinFrameGuard::validate_header rejects bad magic/version/len/CRC
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-bin-header-reject-safety
+  "Real C++ BinFrameGuard::validate_header rejects truncated frames (< 13B),
+  wrong magic (!= 0x52414654), wrong version (!= 1), negative or oversized
+  payload length, length mismatch, and bad CRC32; and returns plen when valid."
+  [[g [:* cpp/raft_cpp.BinFrameGuard]]
+   [raw-len :i32] [magic :i32] [version :i32] [plen :i32] [crc-ok :bool]]
+  (and (l/=> (or (< raw-len 13)
+                 (not= magic 1380009556)
+                 (not= version 1)
+                 (< plen 0)
+                 (> plen (.-max_bytes g))
+                 (not= raw-len (+ 13 plen))
+                 (= crc-ok false))
+             (= (cpp-bin-validate-header g raw-len magic version plen crc-ok) -1))
+       (l/=> (<= 13 raw-len)
+             (= magic 1380009556)
+             (= version 1)
+             (<= 0 plen)
+             (<= plen (.-max_bytes g))
+             (= raw-len (+ 13 plen))
+             (= crc-ok true)
+             (= (cpp-bin-validate-header g raw-len magic version plen crc-ok) plen)))
+  {:proof
+   [(l/simp [cpp-bin-validate-header])
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: C++ BinFrameGuard::scan_next_offset strictly advances and stays in bounds
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-bin-wal-scan-progress
+  "Real C++ BinFrameGuard::scan_next_offset rejects torn/bad frames with -1;
+  whenever it accepts a frame (and total <= 2147483647, max_bytes <= 4194304),
+  the returned next offset satisfies off < next_off <= total (strict progress
+  and zero out-of-bounds reads)."
+  [[g [:* cpp/raft_cpp.BinFrameGuard]]
+   [off :i32] [total :i32] [magic :i32] [version :i32] [plen :i32] [crc-ok :bool]
+   [hmax (<= (l/int (.-max_bytes g)) 4194304)]
+   [htot (<= (l/int total) 2147483647)]]
+  (and (l/=> (or (< off 0)
+                 (< total off)
+                 (not= magic 1380009556)
+                 (not= version 1)
+                 (= crc-ok false))
+             (= (cpp-bin-scan-next g off total magic version plen crc-ok) -1))
+       (l/=> (<= 0 (l/int (cpp-bin-scan-next g off total magic version plen crc-ok)))
+             (and (< (l/int off) (l/int (cpp-bin-scan-next g off total magic version plen crc-ok)))
+                  (<= (l/int (cpp-bin-scan-next g off total magic version plen crc-ok)) (l/int total)))))
+  {:proof
+   [(l/simp [cpp-bin-scan-next])
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: C++ BinReaderBounds overflow-safe bounds & sticky error monotonicity
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-bin-reader-bounds-safety
+  "Real C++ BinReaderBounds::can_read / next_pos / ok_eof:
+  1. Sticky error: err = true implies can_read = false and ok_eof = false.
+  2. Bounds safety: can_read(n) = true implies 0 <= pos <= pos + n <= size and
+     next_pos(n) = pos + n <= size (overflow-safe, zero OOB reads).
+  3. Exact EOF: ok_eof() = true iff err = false and pos = size."
+  [[b [:* cpp/raft_cpp.BinReaderBounds]] [n :i32]]
+  (and (l/=> (= (.-err b) true)
+             (and (= (cpp-bin-can-read b n) false)
+                  (= (cpp-bin-ok-eof b) false)))
+       (l/=> (= (cpp-bin-can-read b n) true)
+             (and (= (.-err b) false)
+                  (<= 0 (l/int n))
+                  (<= 0 (l/int (.-pos b)))
+                  (<= (+ (l/int (.-pos b)) (l/int n)) (l/int (.-size b)))
+                  (= (l/int (cpp-bin-next-pos b n)) (+ (l/int (.-pos b)) (l/int n)))))
+       (l/iff (= (cpp-bin-ok-eof b) true)
+              (and (= (.-err b) false) (= (.-pos b) (.-size b)))))
+  {:proof
+   [(l/simp [cpp-bin-can-read cpp-bin-next-pos cpp-bin-ok-eof])
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: C++ TcpFramer eliminates Bug #12 starvation AND Bug #14 FIN loss / spin
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-tcp-framer-safety
+  "Real C++ TcpFramer::has_complete_frame / poll_ready / extract_action:
+  1. No Bug #12 starvation: a complete buffered frame always makes poll_ready = true,
+     even when kernel_ready = false.
+  2. No Bug #14 busy-spin: when kernel_ready = false and no complete frame is
+     buffered, poll_ready = false.
+  3. No Bug #14 FIN frame loss: even when peer_eof = true, a complete buffered
+     frame yields extract_action = 1 (deliver before closing).
+  4. Oversized or zero-length headers always yield extract_action = -1 (reject)."
+  [[f [:* cpp/raft_cpp.TcpFramer]] [buf-len :i32] [header-len :i32] [kernel-ready :bool] [peer-eof :bool]]
+  (and (l/=> (= (cpp-tcp-has-complete f buf-len header-len) true)
+             (= (cpp-tcp-poll-ready f buf-len header-len false) true))
+       (l/=> (= (cpp-tcp-has-complete f buf-len header-len) false)
+             (= kernel-ready false)
+             (= (cpp-tcp-poll-ready f buf-len header-len kernel-ready) false))
+       (l/=> (= (cpp-tcp-has-complete f buf-len header-len) true)
+             (= (cpp-tcp-extract-action f buf-len header-len true) 1))
+       (l/=> (<= 4 buf-len)
+             (or (<= header-len 0) (> header-len (.-max_frame f)))
+             (= (cpp-tcp-extract-action f buf-len header-len peer-eof) -1)))
+  {:proof
+   [(l/simp [cpp-tcp-has-complete cpp-tcp-poll-ready cpp-tcp-extract-action])
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 5: C++ AtomicWritePhase durability & tmp-file cleanup invariant
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-durable-atomic-write-safety
+  "Real C++ AtomicWritePhase::is_durable / should_unlink_tmp:
+  is_durable holds iff wrote_all, fsynced_tmp, renamed, and fsynced_dir are all
+  true; tmp unlink is triggered iff rename has not yet committed."
+  [[p [:* cpp/raft_cpp.AtomicWritePhase]]]
+  (and (l/iff (= (cpp-atomic-is-durable p) true)
+              (and (= (.-wrote_all p) true)
+                   (= (.-fsynced_tmp p) true)
+                   (= (.-renamed p) true)
+                   (= (.-fsynced_dir p) true)))
+       (l/iff (= (cpp-atomic-should-unlink p) true)
+              (= (.-renamed p) false)))
+  {:proof
+   [(l/simp [cpp-atomic-is-durable cpp-atomic-should-unlink])
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 6: C++ TlsConnGuard mTLS verification, no double-free, buffered drain
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-tls-conn-guard-safety
+  "Real C++ TlsConnGuard::can_app_io / should_free_ssl / can_drain_buffered:
+  1. Mandatory mTLS: application I/O requires handshaken, peer_verified, !failed, !closed.
+  2. No Bug #15 double-free: SSL_free is only called when in_table = true and closed = false.
+  3. Buffered drain: even after peer ZERO_RETURN (failed = true), a complete frame on a
+     live handshaken verified connection remains drainable."
+  [[g [:* cpp/raft_cpp.TlsConnGuard]] [in-table :bool] [buf-len :i32] [header-len :i32] [max-frame :i32]]
+  (and (l/=> (or (= (.-handshaken g) false)
+                 (= (.-peer_verified g) false)
+                 (= (.-failed g) true)
+                 (= (.-closed g) true))
+             (= (cpp-tls-can-app-io g) false))
+       (l/=> (or (= in-table false) (= (.-closed g) true))
+             (= (cpp-tls-should-free g in-table) false))
+       (l/=> (= (.-closed g) false)
+             (= (.-handshaken g) true)
+             (= (.-peer_verified g) true)
+             (<= 4 buf-len)
+             (< 0 header-len)
+             (<= header-len max-frame)
+             (<= header-len (- buf-len 4))
+             (= (cpp-tls-can-drain g buf-len header-len max-frame) true)))
+  {:proof
+   [(l/simp [cpp-tls-can-app-io cpp-tls-should-free cpp-tls-can-drain])
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; C++ Mutation checks: each buggy C++ struct MUST fail to prove its safety property!
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-mutant-bug12-fails
+  "Mutant: Bug #12 poll_ready (ignores user-space buffer) fails no-starvation."
+  [[f [:* cpp/raft_cpp_mutants.TcpFramerBug12]] [buf-len :i32] [header-len :i32]]
+  (l/=> (<= 4 buf-len) (< 0 header-len) (<= header-len (.-max_frame f))
+        (<= header-len (- buf-len 4))
+        (= (mutant-tcp-poll-ready f buf-len header-len false) true))
+  {:proof [(l/simp [mutant-tcp-poll-ready]) l/grind]})
+
+(l/defthm cpp-mutant-bug14-fin-fails
+  "Mutant: Bug #14 FIN-erases-buffer fails frame delivery on peer_eof."
+  [[f [:* cpp/raft_cpp_mutants.TcpFramerBug14Fin]] [buf-len :i32] [header-len :i32]]
+  (l/=> (<= 4 buf-len) (< 0 header-len) (<= header-len (.-max_frame f))
+        (<= header-len (- buf-len 4))
+        (= (mutant-tcp-extract-action f buf-len header-len true) 1))
+  {:proof [(l/simp [mutant-tcp-extract-action]) l/grind]})
+
+(l/defthm cpp-mutant-bug15-double-free-fails
+  "Mutant: Bug #15 unconditional SSL_free fails no-double-free when closed = true."
+  [[g [:* cpp/raft_cpp_mutants.TlsConnDoubleFreeBug]]]
+  (l/=> (= (.-closed g) true)
+        (= (mutant-tls-should-free g false) false))
+  {:proof [(l/simp [mutant-tls-should-free]) l/grind]})
+
+(l/defthm cpp-mutant-bin-nomagic-fails
+  "Mutant: header validator without magic check fails magic rejection."
+  [[g [:* cpp/raft_cpp_mutants.BinFrameNoMagicBug]]
+   [raw-len :i32] [magic :i32] [version :i32] [plen :i32] [crc-ok :bool]]
+  (l/=> (not= magic 1380009556)
+        (= (mutant-bin-validate-header g raw-len magic version plen crc-ok) -1))
+  {:proof [(l/simp [mutant-bin-validate-header]) l/grind]})
+
+(defn run-checks!
+  "Run all real C++ Lean 4 proofs and C++ mutation checks."
+  []
+  (println "raft-cpp-bin-header-reject-safety:" (:status (l/check! cpp-bin-header-reject-safety)))
+  (println "raft-cpp-bin-wal-scan-progress:" (:status (l/check! cpp-bin-wal-scan-progress)))
+  (println "raft-cpp-bin-reader-bounds-safety:" (:status (l/check! cpp-bin-reader-bounds-safety)))
+  (println "raft-cpp-tcp-framer-safety:" (:status (l/check! cpp-tcp-framer-safety)))
+  (println "raft-cpp-durable-atomic-write-safety:" (:status (l/check! cpp-durable-atomic-write-safety)))
+  (println "raft-cpp-tls-conn-guard-safety:" (:status (l/check! cpp-tls-conn-guard-safety)))
+  (println "raft-cpp-mutant-bug12-fails:" (:status (l/check! cpp-mutant-bug12-fails)))
+  (println "raft-cpp-mutant-bug14-fin-fails:" (:status (l/check! cpp-mutant-bug14-fin-fails)))
+  (println "raft-cpp-mutant-bug15-double-free-fails:" (:status (l/check! cpp-mutant-bug15-double-free-fails)))
+  (println "raft-cpp-mutant-bin-nomagic-fails:" (:status (l/check! cpp-mutant-bin-nomagic-fails))))
+
+(comment
+  (run-checks!))

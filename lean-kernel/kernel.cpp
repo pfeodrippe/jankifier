@@ -748,7 +748,14 @@ namespace lean_kernel {
       return out;
     }
 
-    std::string cpp_type_keyword(std::string const &t) {
+    std::string cpp_type_keyword(std::string const &raw) {
+      std::string t = raw;
+      while(!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.erase(t.begin());
+      while(!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.pop_back();
+      if(t.rfind("const ", 0) == 0) {
+        t = t.substr(6);
+        while(!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.erase(t.begin());
+      }
       if(!t.empty() && t.back() == '*') {
         auto base{ t.substr(0, t.size() - 1) };
         while(!base.empty() && (base.back() == ' ' || base.back() == '\t')) {
@@ -760,17 +767,30 @@ namespace lean_kernel {
       }
       if(t == "double") return ":f64";
       if(t == "float") return ":f32";
-      if(t == "int") return ":i32";
-      if(t == "unsigned int") return ":u32";
-      if(t == "long") return ":i64";
-      if(t == "unsigned long") return ":u64";
-      if(t == "long long") return ":i64";
-      if(t == "unsigned long long") return ":u64";
-      if(t == "short") return ":i16";
-      if(t == "unsigned short") return ":u16";
-      if(t == "char") return ":char";
+      if(t == "int" || t == "int32_t") return ":i32";
+      if(t == "unsigned int" || t == "uint32_t") return ":u32";
+      if(t == "long" || t == "long long" || t == "int64_t" || t == "ssize_t") return ":i64";
+      if(t == "unsigned long" || t == "unsigned long long" || t == "uint64_t" || t == "size_t") return ":u64";
+      if(t == "short" || t == "int16_t") return ":i16";
+      if(t == "unsigned short" || t == "uint16_t") return ":u16";
+      if(t == "char" || t == "signed char" || t == "int8_t" || t == "unsigned char" || t == "uint8_t") return ":char";
       if(t == "bool") return ":bool";
       return "";
+    }
+
+    using subst_map = std::unordered_map<std::string, std::string>;
+
+    std::string substituted_type(subst_map const &subst, std::string const &t) {
+      auto const it{ subst.find(t) };
+      return it == subst.end() ? t : it->second;
+    }
+
+    std::string cpp_type_of_cursor_type(CXType ct, subst_map const &subst) {
+      auto sp{ cxstr(clang_getTypeSpelling(ct)) };
+      auto k{ cpp_type_keyword(substituted_type(subst, sp)) };
+      if(!k.empty()) return k;
+      auto canon{ cxstr(clang_getTypeSpelling(clang_getCanonicalType(ct))) };
+      return cpp_type_keyword(substituted_type(subst, canon));
     }
 
     std::string template_type_name(std::string const &t) {
@@ -808,27 +828,236 @@ namespace lean_kernel {
       bool has_destructor{ false };
     };
 
-    std::string token_expr(CXTranslationUnit tu, CXCursor expr) {
+    std::vector<CXCursor> cursor_children(CXCursor c) {
+      std::vector<CXCursor> out;
+      clang_visitChildren(c, [](CXCursor ch, CXCursor, CXClientData d) {
+        static_cast<std::vector<CXCursor> *>(d)->push_back(ch);
+        return CXChildVisit_Continue;
+      }, &out);
+      return out;
+    }
+
+    std::vector<std::string> range_tokens(CXTranslationUnit tu, CXSourceRange rng) {
       CXToken *tokens{};
       unsigned n{};
-      clang_tokenize(tu, clang_getCursorExtent(expr), &tokens, &n);
+      clang_tokenize(tu, rng, &tokens, &n);
       std::vector<std::string> ts;
+      ts.reserve(n);
       for(unsigned i{}; i < n; ++i) {
         ts.push_back(cxstr(clang_getTokenSpelling(tu, tokens[i])));
       }
       clang_disposeTokens(tu, tokens, n);
+      return ts;
+    }
+
+    std::string normalize_num_literal(std::string tok) {
+      while(!tok.empty() && (tok.back() == 'u' || tok.back() == 'U' ||
+                             tok.back() == 'l' || tok.back() == 'L' ||
+                             tok.back() == 'f' || tok.back() == 'F')) {
+        tok.pop_back();
+      }
+      if(tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+        try {
+          unsigned long long v = std::stoull(tok, nullptr, 16);
+          return std::to_string(v);
+        } catch(...) {
+          return tok;
+        }
+      }
+      return tok;
+    }
+
+    bool is_prop_sexp(std::string const &s) {
+      return s.rfind("(= ", 0) == 0 || s.rfind("(not= ", 0) == 0 ||
+             s.rfind("(< ", 0) == 0 || s.rfind("(<= ", 0) == 0 ||
+             s.rfind("(> ", 0) == 0 || s.rfind("(>= ", 0) == 0 ||
+             s.rfind("(and ", 0) == 0 || s.rfind("(or ", 0) == 0 ||
+             s.rfind("(not ", 0) == 0;
+    }
+
+    std::string token_expr(CXTranslationUnit tu, CXCursor expr) {
+      auto ts{ range_tokens(tu, clang_getCursorExtent(expr)) };
       if(ts.size() == 3 && ts[0] == "this" && ts[1] == "->") {
         return ts[2];
       }
       if(ts.size() == 1) {
-        return ts[0];
+        return normalize_num_literal(ts[0]);
       }
       if(ts.size() == 3) {
         auto const op{ ts[1] };
         if(op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
            op == "<" || op == ">" || op == "==" || op == "!=") {
-          return "(" + op + " " + ts[0] + " " + ts[2] + ")";
+          std::string sop = (op == "==") ? "=" : (op == "!=") ? "not=" : op;
+          return "(" + sop + " " + normalize_num_literal(ts[0]) + " " +
+                 normalize_num_literal(ts[2]) + ")";
         }
+      }
+      return "";
+    }
+
+    std::string ast_expr(CXTranslationUnit tu, CXCursor c);
+
+    std::string as_cond(CXTranslationUnit tu, CXCursor c) {
+      auto s{ ast_expr(tu, c) };
+      if(s.empty()) return "";
+      if(is_prop_sexp(s)) return s;
+      auto ct{ clang_getCanonicalType(clang_getCursorType(c)) };
+      if(ct.kind == CXType_Bool || s == "true" || s == "false") {
+        return "(= " + s + " true)";
+      }
+      return "(not= " + s + " 0)";
+    }
+
+    std::string ast_expr(CXTranslationUnit tu, CXCursor c) {
+      auto const k{ clang_getCursorKind(c) };
+      if(k == CXCursor_ParenExpr || k == CXCursor_UnexposedExpr ||
+         k == CXCursor_CStyleCastExpr || k == CXCursor_CXXStaticCastExpr ||
+         k == CXCursor_CXXFunctionalCastExpr) {
+        auto ch{ cursor_children(c) };
+        for(auto const &sub : ch) {
+          auto sk{ clang_getCursorKind(sub) };
+          if(sk == CXCursor_TypeRef || sk == CXCursor_NamespaceRef ||
+             sk == CXCursor_TemplateRef) {
+            continue;
+          }
+          auto r{ ast_expr(tu, sub) };
+          if(!r.empty()) return r;
+        }
+        return token_expr(tu, c);
+      }
+      if(k == CXCursor_IntegerLiteral || k == CXCursor_FloatingLiteral ||
+         k == CXCursor_CXXBoolLiteralExpr) {
+        auto ts{ range_tokens(tu, clang_getCursorExtent(c)) };
+        return ts.empty() ? "" : normalize_num_literal(ts[0]);
+      }
+      if(k == CXCursor_DeclRefExpr || k == CXCursor_MemberRefExpr) {
+        auto sp{ cxstr(clang_getCursorSpelling(c)) };
+        if(!sp.empty()) return sp;
+        return token_expr(tu, c);
+      }
+      if(k == CXCursor_UnaryOperator) {
+        auto ch{ cursor_children(c) };
+        auto ts{ range_tokens(tu, clang_getCursorExtent(c)) };
+        if(ch.size() == 1 && !ts.empty()) {
+          auto const op{ ts[0] };
+          if(op == "!") {
+            auto sub{ as_cond(tu, ch[0]) };
+            return sub.empty() ? "" : "(not " + sub + ")";
+          }
+          if(op == "-") {
+            auto sub{ ast_expr(tu, ch[0]) };
+            if(sub.empty()) return "";
+            if(!sub.empty() && std::isdigit(static_cast<unsigned char>(sub[0]))) {
+              return "-" + sub;
+            }
+            return "(- 0 " + sub + ")";
+          }
+          if(op == "+") {
+            return ast_expr(tu, ch[0]);
+          }
+        }
+        return token_expr(tu, c);
+      }
+      if(k == CXCursor_BinaryOperator) {
+        auto ch{ cursor_children(c) };
+        if(ch.size() == 2) {
+          auto gap{ clang_getRange(clang_getRangeEnd(clang_getCursorExtent(ch[0])),
+                                   clang_getRangeStart(clang_getCursorExtent(ch[1]))) };
+          auto gts{ range_tokens(tu, gap) };
+          std::string op;
+          for(auto const &t : gts) {
+            if(t != "(" && t != ")" && !t.empty()) { op = t; break; }
+          }
+          if(op == "&&") {
+            auto l{ as_cond(tu, ch[0]) };
+            auto r{ as_cond(tu, ch[1]) };
+            return (l.empty() || r.empty()) ? "" : "(and " + l + " " + r + ")";
+          }
+          if(op == "||") {
+            auto l{ as_cond(tu, ch[0]) };
+            auto r{ as_cond(tu, ch[1]) };
+            return (l.empty() || r.empty()) ? "" : "(or " + l + " " + r + ")";
+          }
+          auto l{ ast_expr(tu, ch[0]) };
+          auto r{ ast_expr(tu, ch[1]) };
+          if(l.empty() || r.empty()) return "";
+          if(op == "==") return "(= " + l + " " + r + ")";
+          if(op == "!=") return "(not= " + l + " " + r + ")";
+          if(op == "+" || op == "-" || op == "*" ||
+             op == "<" || op == "<=" || op == ">" || op == ">=") {
+            return "(" + op + " " + l + " " + r + ")";
+          }
+          if(op == "/") {
+            auto ct{ clang_getCanonicalType(clang_getCursorType(c)) };
+            bool is_fp = (ct.kind == CXType_Float || ct.kind == CXType_Double);
+            return (is_fp ? "(/ " : "(quot ") + l + " " + r + ")";
+          }
+          if(op == "%") return "(mod " + l + " " + r + ")";
+        }
+        return token_expr(tu, c);
+      }
+      if(k == CXCursor_ConditionalOperator) {
+        auto ch{ cursor_children(c) };
+        if(ch.size() == 3) {
+          auto cond{ as_cond(tu, ch[0]) };
+          auto t{ ast_expr(tu, ch[1]) };
+          auto e{ ast_expr(tu, ch[2]) };
+          if(!cond.empty() && !t.empty() && !e.empty()) {
+            return "(if " + cond + " " + t + " " + e + ")";
+          }
+        }
+        return "";
+      }
+      return token_expr(tu, c);
+    }
+
+    std::string ast_stmts(CXTranslationUnit tu, std::vector<CXCursor> const &stmts, size_t idx) {
+      while(idx < stmts.size()) {
+        auto c{ stmts[idx] };
+        auto k{ clang_getCursorKind(c) };
+        if(k == CXCursor_CompoundStmt) {
+          auto ch{ cursor_children(c) };
+          auto r{ ast_stmts(tu, ch, 0) };
+          if(!r.empty()) return r;
+          ++idx;
+          continue;
+        }
+        if(k == CXCursor_ReturnStmt) {
+          auto ch{ cursor_children(c) };
+          return ch.empty() ? "" : ast_expr(tu, ch[0]);
+        }
+        if(k == CXCursor_IfStmt) {
+          auto ch{ cursor_children(c) };
+          if(ch.size() >= 2) {
+            auto cond{ as_cond(tu, ch[0]) };
+            auto then_s{ ast_stmts(tu, { ch[1] }, 0) };
+            auto else_s{ (ch.size() >= 3) ? ast_stmts(tu, { ch[2] }, 0)
+                                          : ast_stmts(tu, stmts, idx + 1) };
+            if(!cond.empty() && !then_s.empty() && !else_s.empty()) {
+              return "(if " + cond + " " + then_s + " " + else_s + ")";
+            }
+          }
+          return "";
+        }
+        if(k == CXCursor_DeclStmt) {
+          auto ch{ cursor_children(c) };
+          if(ch.size() == 1 && clang_getCursorKind(ch[0]) == CXCursor_VarDecl) {
+            auto vname{ cxstr(clang_getCursorSpelling(ch[0])) };
+            auto vch{ cursor_children(ch[0]) };
+            std::string init_s;
+            for(auto const &sub : vch) {
+              auto sk{ clang_getCursorKind(sub) };
+              if(sk == CXCursor_TypeRef || sk == CXCursor_NamespaceRef) continue;
+              init_s = ast_expr(tu, sub);
+              if(!init_s.empty()) break;
+            }
+            auto rest{ ast_stmts(tu, stmts, idx + 1) };
+            if(!vname.empty() && !init_s.empty() && !rest.empty()) {
+              return "(let [" + vname + " " + init_s + "] " + rest + ")";
+            }
+          }
+        }
+        ++idx;
       }
       return "";
     }
@@ -849,25 +1078,15 @@ namespace lean_kernel {
       CXTranslationUnit tu;
     };
 
-    CXChildVisitResult body_expr_visit(CXCursor c, CXCursor, CXClientData d) {
-      auto *ctx{ static_cast<body_ctx *>(d) };
-      ctx->body = token_expr(ctx->tu, c);
-      return CXChildVisit_Break;
-    }
-
-    CXChildVisitResult body_return_visit(CXCursor c, CXCursor, CXClientData d) {
-      if(clang_getCursorKind(c) == CXCursor_ReturnStmt) {
-        clang_visitChildren(c, body_expr_visit, d);
-        return CXChildVisit_Break;
+    std::string extract_method_body(CXTranslationUnit tu, CXCursor method) {
+      auto ch{ cursor_children(method) };
+      for(auto const &sub : ch) {
+        if(clang_getCursorKind(sub) == CXCursor_CompoundStmt) {
+          auto r{ ast_stmts(tu, { sub }, 0) };
+          if(!r.empty()) return r;
+        }
       }
-      return CXChildVisit_Recurse;
-    }
-
-    using subst_map = std::unordered_map<std::string, std::string>;
-
-    std::string substituted_type(subst_map const &subst, std::string const &t) {
-      auto const it{ subst.find(t) };
-      return it == subst.end() ? t : it->second;
+      return "";
     }
 
     struct fill_ctx {
@@ -891,32 +1110,25 @@ namespace lean_kernel {
           if(!base.empty()) { rs->bases.push_back(base); }
         } else if(kind == CXCursor_FieldDecl) {
           auto const name{ cxstr(clang_getCursorSpelling(child)) };
-          auto const ty{ cpp_type_keyword(substituted_type(
-                           *fc->subst,
-                           cxstr(clang_getTypeSpelling(clang_getCursorType(child))))) };
+          auto const ty{ cpp_type_of_cursor_type(clang_getCursorType(child), *fc->subst) };
           if(!name.empty() && !ty.empty()) { rs->fields.emplace_back(name, ty); }
         } else if(kind == CXCursor_Destructor) {
           rs->has_destructor = true;
         } else if(kind == CXCursor_CXXMethod) {
           auto const mname{ cxstr(clang_getCursorSpelling(child)) };
-          auto const ret{ cpp_type_keyword(substituted_type(
-                            *fc->subst,
-                            cxstr(clang_getTypeSpelling(clang_getCursorResultType(child))))) };
+          auto const ret{ cpp_type_of_cursor_type(clang_getCursorResultType(child), *fc->subst) };
           if(mname.empty() || ret.empty()) { return CXChildVisit_Continue; }
           std::string args;
           auto const nargs{ clang_Cursor_getNumArguments(child) };
           for(int i{}; i < nargs; ++i) {
             auto const a{ clang_Cursor_getArgument(child, static_cast<unsigned>(i)) };
             auto const an{ cxstr(clang_getCursorSpelling(a)) };
-            auto const at{ cpp_type_keyword(substituted_type(
-                             *fc->subst,
-                             cxstr(clang_getTypeSpelling(clang_getCursorType(a))))) };
+            auto const at{ cpp_type_of_cursor_type(clang_getCursorType(a), *fc->subst) };
             if(an.empty() || at.empty()) { return CXChildVisit_Continue; }
             if(!args.empty()) { args += " "; }
             args += "[" + an + " " + at + "]";
           }
-          body_ctx bc{ fc->tu, "" };
-          clang_visitChildren(child, body_return_visit, &bc);
+          auto mbody{ extract_method_body(fc->tu, child) };
           bool throws{ false };
           clang_visitChildren(child, [](CXCursor cc, CXCursor, CXClientData d) {
             auto *out{ static_cast<bool *>(d) };
@@ -925,7 +1137,7 @@ namespace lean_kernel {
           }, &throws);
           rs->methods.push_back("{:name " + mname + " :ret " + ret +
                                 " :args [" + args + "] :body " +
-                                (bc.body.empty() ? std::string("nil") : bc.body) +
+                                (mbody.empty() ? std::string("nil") : mbody) +
                                 " :virtual " +
                                 (clang_CXXMethod_isVirtual(child) ? "true" : "false") +
                                 " :throws " + (throws ? "true" : "false") + "}");
@@ -933,13 +1145,47 @@ namespace lean_kernel {
         return CXChildVisit_Continue;
       }, &fc);
     }
+
+    std::string strip_includes_for_shadow_parse(std::string const &src) {
+      std::string out;
+      out.reserve(src.size());
+      size_t i = 0;
+      while(i < src.size()) {
+        size_t nl = src.find('\n', i);
+        std::string line = (nl == std::string::npos) ? src.substr(i) : src.substr(i, nl - i);
+        size_t p = 0;
+        while(p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+        if(line.compare(p, 8, "#include") == 0) {
+          out += "\n";
+        } else {
+          out += line;
+          if(nl != std::string::npos) out += "\n";
+        }
+        if(nl == std::string::npos) break;
+        i = nl + 1;
+      }
+      return out;
+    }
   }
 
   jank::runtime::object_ref cpp_raw_structs() {
     try {
-      std::string code;
-      for(auto const &r : g_cpp_raw) { code += r; code += "\n"; }
-      if(code.empty()) { return jstr("[]"); }
+      if(g_cpp_raw.empty()) { return jstr("[]"); }
+      std::string code =
+        "typedef signed char int8_t;\n"
+        "typedef unsigned char uint8_t;\n"
+        "typedef short int16_t;\n"
+        "typedef unsigned short uint16_t;\n"
+        "typedef int int32_t;\n"
+        "typedef unsigned int uint32_t;\n"
+        "typedef long long int64_t;\n"
+        "typedef unsigned long long uint64_t;\n"
+        "typedef unsigned long size_t;\n"
+        "typedef long ssize_t;\n";
+      for(auto const &r : g_cpp_raw) {
+        code += strip_includes_for_shadow_parse(r);
+        code += "\n";
+      }
       CXIndex idx{ clang_createIndex(0, 0) };
       char const *args[]{ "-std=c++20", "-x", "c++" };
       CXTranslationUnit tu{};

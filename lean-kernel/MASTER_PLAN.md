@@ -1282,7 +1282,7 @@ Implemented in `src/jank2lean/env.jank` and verified end-to-end in `src/raft/pro
      - `io.github.jankifier/raft` (`raft-0.1.0.jar` with zero runtime Lean dependency + optional `raft-proofs-0.1.0.jar`).
 2. **Fast CI & caching — Done:**
    - Content-addressed on-disk check cache in `JankHost.lean` (`target/lean-cache/checks/`, exact byte-equality verified on `.key` + `.edn`, bypassed with `--no-cache`).
-   - Parallel shard runner (`tools/prove-parallel.py`, invoked via `./tools/prove-all.sh --jobs N`) reading `JankProve.lean` as single source of truth and running 12 dependency-preserving shards concurrently across CPU cores. Verified 100% green (`checks=577 ok=522 error=55 values=248 known-failures=0 unexpected=0`, `exit=0`, only Lean's standard axioms `[propext Classical.choice Quot.sound]`, zero `sorry`).
+   - Parallel shard runner (`tools/prove-parallel.py`, invoked via `./tools/prove-all.sh --jobs N`) reading `JankProve.lean` as single source of truth and running 12 dependency-preserving shards concurrently across CPU cores. Verified 100% green (`checks=593 ok=534 error=59 values=248 known-failures=0 unexpected=0`, `wall_seconds=273.7`, `exit=0`, only Lean's standard axioms `[propext Classical.choice Quot.sound]`, zero `sorry`).
 3. **Translator ergonomics, soundness & language coverage — Done:**
    - Upgraded `jank2lean` translator directly: `->` Clojure identifier sanitization (`_to_`), `matches` keyword escaping, `@[simp] theorem jank_big_lit_nat` (raw 64-bit `Nat` literals in `omega`), `l/grind` first-class tactic, and reusable `jank2lean.stdlib` map laws.
    - Closed **T7 (`UPSTREAM.md` #2)** loop-local float truncation soundness hole in `ir-loop` (`src/lang_coverage_run.jank` verifies `:error` rejection + polymorphic tagged record dispatch with `l/grind`).
@@ -1309,6 +1309,31 @@ Implemented in `src/jank2lean/env.jank` and verified end-to-end in `src/raft/pro
 2. **Production Ops Tooling & Real 3-OS-Process `SIGKILL` Chaos — Done** (`src/raft/metrics.jank`, `src/raft/cli.jank`, `src/raft_cli_main.jank`, `tools/raft-multiprocess-chaos.sh`):
    - Prometheus metrics (`render-prometheus`), JSON structured event logging, standalone OS-process node runner with Raft §8 leader no-op commit on election.
    - Live 3-OS-process chaos test (`./tools/raft-multiprocess-chaos.sh`) over real localhost binary TCP + cluster auth + binary CRC32 WAL: commits 3 KV writes, sends real `kill -9` (`SIGKILL`) to the leader, injects torn binary bytes into its WAL, restarts it, and verifies all 3 OS processes converge to identical committed logs and KV state (`PASS` in 42s; also caught and fixed two real OS-level bugs: nanosecond-vs-millisecond `default-clock`/`backoff` units and `poll()` vs user-space read-buffer starvation).
+
+---
+
+## 12. Real C++ Layer Verification, Transport/Storage Boundary & Full Server-Ext Proofs — **Done**
+
+Auditing the C++ FFI boundary (`bin.jank`, `tcp.jank`, `durable.jank`, `tls.jank`) and remaining unproved server/transport code uncovered concrete gaps and real C++ bugs (writer handle leak on throw in `bin/encode-frame`, `FIN` dropping an already-buffered frame + pipelined-frame buffer overflow kill + partial-header `poll()` busy-spin in `raft_tcp_recv`/`raft_tcp_poll_ready`, `SSL_free` double-free & `SSL_CTX*` leaks in `tls.jank`, overflow-prone bounds checks & default-inserting reader lookups in `bin.jank`).
+
+### 12.1 Upgrade `jank2lean`'s Libclang C++ AST Translator — **Done** (`kernel.cpp`, `src/jank2lean/runtime.jank`)
+- Upgraded `lean_kernel::cpp_raw_structs()` from single-expression `token_expr` to a recursive libclang AST-to-sexp translator handling:
+  - Recursive binary/unary operators (`+`, `-`, `*`, `/`, `%`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `&&`, `||`, `!`, unary `-`), ternary `?:`, casts, parens, hex/integer/bool literals, and canonical fixed-width C++ integer types (`int32_t`, `uint32_t`, `int64_t`, `uint64_t`, `size_t`).
+  - `if/else`, sequential early-return guard clauses (`if (c) return r; ...`), and local `const` variable declarations (`let`).
+  - Resilient shadow parsing across `g_cpp_raw` blocks containing OS/OpenSSL/jank `#include` headers, plus recursive `Bool` leaf wrapping and `@[simp]` C++ struct method emission in `runtime.jank`.
+
+### 12.2 Real C++ Struct Proofs + Bug Fixes + C++ Mutants — **Done** (`bin.jank`, `tcp.jank`, `durable.jank`, `tls.jank`, `src/raft/proof/cpp_safety.jank`)
+- Extracted core C++ framing, bounds, durability, and mTLS state machines into real C++ `struct`s (`namespace raft_cpp`) compiled and called directly by `raft.bin`, `raft.tcp`, `raft.durable`, and `raft.tls` (zero model/code split), and proved all 6 theorems directly in Lean 4 from the real C++ source:
+  1. **`raft_cpp::BinFrameGuard` & `raft_cpp::BinReaderBounds`** (`bin.jank`): `cpp-bin-header-reject-safety`, `cpp-bin-wal-scan-progress` (strict forward progress + zero 32-bit overflow + in-bounds), `cpp-bin-reader-bounds-safety` (overflow-safe `n <= size - pos`, sticky error, exact `ok_eof`), plus `raft_bw_abort` `catch` leak fix.
+  2. **`raft_cpp::TcpFramer`** (`tcp.jank`): `cpp-tcp-framer-safety` (no Bug #12 starvation, no Bug #14 partial-header busy-spin, `FIN` delivers buffered complete frames before close, zero/oversized frames rejected).
+  3. **`raft_cpp::AtomicWritePhase`** (`durable.jank`): `cpp-durable-atomic-write-safety` (requires all 4 steps `wrote_all ∧ fsynced_tmp ∧ renamed ∧ fsynced_dir`; pre-rename failures unlink `.tmp`).
+  4. **`raft_cpp::TlsConnGuard`** (`tls.jank`): `cpp-tls-conn-guard-safety` (mandatory mTLS handshake + peer verification, no Bug #15 `SSL_free` double-free, buffered frame drain after `ZERO_RETURN`).
+  5. **4 C++ Mutation Tests:** `cpp-mutant-bug12-fails`, `cpp-mutant-bug14-fin-fails`, `cpp-mutant-bug15-double-free-fails`, `cpp-mutant-bin-nomagic-fails` all verified `:error`.
+
+### 12.3 Pure-Jank Transport, Full Multi-Entry `merge-log-fast`, and `raft.server/handle-ext!` Proofs — **Done**
+- **Transport runtime & extended server crash-safety (`src/raft/proof/server_ext_safety.jank`):** proved `transport-backoff-bounded` (`[10, 500]` ms & monotone for all `fails >= 1`), `server-ext-prevote-crash-safety`, `server-ext-timeout-now-crash-safety`, `server-ext-snapshot-chunk-safety`, and `server-ext-promote-and-batch-safety`.
+- **Full multi-entry `merge-log-fast` (`src/raft/proof/perf_bounds.jank`):** proved `merge-log-fast-equiv-multi` by full induction over arbitrary-length strictly-increasing `es : [:vec Entry]`.
+- **Pure proof namespaces on load:** refactored all 28 `src/raft/proof/*.jank` library namespaces so loading them executes zero Lean checks or `println` calls (explicit `defn run-checks!` + `(comment (run-checks!))` + `*_run.jank` runners), cutting parallel suite wall time significantly.
 
 ---
 

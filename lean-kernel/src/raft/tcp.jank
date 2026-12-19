@@ -3,6 +3,27 @@
   Enforces MAX_FRAME_BYTES on send and receive, uses poll() with bounded timeouts
   instead of EAGAIN busy-loops, and connects non-blockingly with timeout.")
 
+(cpp/raw "namespace raft_cpp {
+  struct TcpFramer {
+    int32_t max_frame;
+    bool has_complete_frame(int32_t buf_len, int32_t header_len) const {
+      if (buf_len < 4) return false;
+      if (header_len <= 0 || header_len > max_frame) return false;
+      return buf_len - 4 >= header_len;
+    }
+    bool poll_ready(int32_t buf_len, int32_t header_len, bool kernel_ready) const {
+      if (buf_len >= 4 && header_len > 0 && header_len <= max_frame && buf_len - 4 >= header_len) return true;
+      return kernel_ready;
+    }
+    int32_t extract_action(int32_t buf_len, int32_t header_len, bool peer_eof) const {
+      if (buf_len < 4) return peer_eof ? -1 : 0;
+      if (header_len <= 0 || header_len > max_frame) return -1;
+      if (buf_len - 4 >= header_len) return 1;
+      return peer_eof ? -1 : 0;
+    }
+  };
+}")
+
 (cpp/raw "#include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -151,10 +172,27 @@ extern \"C\" long raft_tcp_send(long fd, const char* data, long len) {
   return len;
 }
 
+static int32_t raft_tcp_peek_header_len(const std::string &b) {
+  if(b.size() < 4) return 0;
+  uint32_t n = 0;
+  memcpy(&n, b.data(), 4);
+  n = ntohl(n);
+  if(n == 0 || n > RAFT_MAX_FRAME_BYTES) return -1;
+  return (int32_t)n;
+}
+
 extern \"C\" jank::runtime::object_ref raft_tcp_recv(long fd) {
+  raft_cpp::TcpFramer framer{ (int32_t)RAFT_MAX_FRAME_BYTES };
   auto &buf = raft_tcp_buffers[(int)fd];
+  bool peer_eof = false;
   char tmp[4096];
   while(true) {
+    // Stop reading from kernel once a complete valid frame is already buffered,
+    // so pipelined frames cannot trip the per-frame buffer cap (Bug #14).
+    int32_t hlen = raft_tcp_peek_header_len(buf);
+    if(buf.size() <= 2147483647u && framer.has_complete_frame((int32_t)buf.size(), hlen)) {
+      break;
+    }
     if(buf.size() > (size_t)RAFT_MAX_FRAME_BYTES + 4) {
       close((int)fd);
       raft_tcp_buffers.erase((int)fd);
@@ -162,32 +200,34 @@ extern \"C\" jank::runtime::object_ref raft_tcp_recv(long fd) {
     }
     ssize_t n = recv((int)fd, tmp, sizeof(tmp), 0);
     if(n > 0) { buf.append(tmp, (size_t)n); continue; }
-    if(n == 0) { close((int)fd); raft_tcp_buffers.erase((int)fd); break; }
+    if(n == 0) { peer_eof = true; break; }
     if(errno == EAGAIN || errno == EWOULDBLOCK) break;
     if(errno == EINTR) continue;
-    close((int)fd);
-    raft_tcp_buffers.erase((int)fd);
+    peer_eof = true;
     break;
   }
   auto it = raft_tcp_buffers.find((int)fd);
-  if(it == raft_tcp_buffers.end() || it->second.size() < 4) {
+  if(it == raft_tcp_buffers.end()) {
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   }
   auto &b = it->second;
-  uint32_t n = 0;
-  memcpy(&n, b.data(), 4);
-  n = ntohl(n);
-  if(n == 0 || n > RAFT_MAX_FRAME_BYTES) {
+  int32_t hlen = raft_tcp_peek_header_len(b);
+  int32_t act = framer.extract_action((int32_t)b.size(), hlen, peer_eof);
+  if(act == 1) {
+    uint32_t n = (uint32_t)hlen;
+    std::string out = b.substr(4, n);
+    b.erase(0, 4 + n);
+    if(peer_eof && b.empty()) {
+      close((int)fd);
+      raft_tcp_buffers.erase((int)fd);
+    }
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(out);
+  }
+  if(act < 0) {
     close((int)fd);
     raft_tcp_buffers.erase((int)fd);
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   }
-  if(b.size() < 4 + (size_t)n) {
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-  }
-  std::string out = b.substr(4, n);
-  b.erase(0, 4 + n);
-  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(out);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
 }
 
 extern \"C\" long raft_tcp_poll_readable(long fd, long timeout_ms) {
@@ -222,10 +262,13 @@ extern \"C\" long raft_tcp_poll_wait(long timeout_ms) {
 
 extern \"C\" long raft_tcp_poll_ready(long idx) {
   if(idx < 0 || (size_t)idx >= raft_poll_batch.size()) return 0;
+  raft_cpp::TcpFramer framer{ (int32_t)RAFT_MAX_FRAME_BYTES };
   int fd = raft_poll_batch[(size_t)idx].fd;
+  bool kready = (raft_poll_batch[(size_t)idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
   auto it = raft_tcp_buffers.find(fd);
-  if(it != raft_tcp_buffers.end() && it->second.size() >= 4) return 1;
-  return (raft_poll_batch[(size_t)idx].revents & (POLLIN | POLLHUP | POLLERR)) ? 1 : 0;
+  int32_t blen = (it != raft_tcp_buffers.end() && it->second.size() <= 2147483647u) ? (int32_t)it->second.size() : 0;
+  int32_t hlen = (it != raft_tcp_buffers.end()) ? raft_tcp_peek_header_len(it->second) : 0;
+  return framer.poll_ready(blen, hlen, kready) ? 1 : 0;
 }
 
 extern \"C\" long raft_tcp_close(long fd) {

@@ -1,0 +1,194 @@
+(ns raft.proof.server-ext-safety
+  "Lean 4 proofs covering the remaining raft.transport and raft.server
+  extended handler boundaries (`handle-ext!`, `transfer-leadership!`,
+  `promote-learner!`, `submit-batch!`, and `transport/backoff-delay-ms`):
+  - `transport-backoff-bounded`: `raft.transport/backoff-delay-ms` is bounded
+    in [10, 500] ms and monotone for all retry counts fails >= 1.
+  - `server-ext-prevote-crash-safety`: `:pre-vote` leaves persisted Raft state
+    completely unchanged (zero disk mutation, zero vote safety impact).
+  - `server-ext-timeout-now-crash-safety`: `:timeout-now` preserves term
+    monotonicity, single vote per term, log, and commit-index.
+  - `server-ext-snapshot-chunk-safety`: `:install-snapshot-chunk` never
+    decreases current-term or commit-index, and leaves state untouched while
+    streaming incomplete chunks (`:installed = false`).
+  - `server-ext-promote-and-batch-safety`: `promote-learner` and `append-batch`
+    preserve current-term, voted-for, role, and commit-index."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.protocol :as proto]
+            [raft.ops :as ops]
+            [raft.transport :as transport]
+            [raft.proof.model :refer [Entry Message RaftState VoteResult]]
+            [raft.proof.prod-features-safety :as pfs :refer [SnapshotChunk SnapshotStream ChunkResult]]
+            [raft.proof.ops-safety :as os :refer [PromoteResult]]
+            [lean.int32 :as Int32]
+            [lean.iff :as Iff]
+            [lean.core :refer [Bool Int32 Nat rfl]]))
+
+(l/defschema raft.transport/backoff-delay-ms [[fails :nat]] :nat)
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: Real raft.transport/backoff-delay-ms is bounded [10, 500] & monotone
+;; ---------------------------------------------------------------------------
+
+(l/defclaim transport-backoff-bounded-claim []
+  (l/forall [f1 :nat f2 :nat]
+    (and (l/=> (<= 1 f1)
+               (and (<= 10 (transport/backoff-delay-ms f1))
+                    (<= (transport/backoff-delay-ms f1) 500)))
+         (l/=> (<= f1 f2)
+               (<= (transport/backoff-delay-ms f1)
+                   (transport/backoff-delay-ms f2))))))
+
+(l/defthm transport-backoff-bounded
+  "Real raft.transport/backoff-delay-ms stays in [10, 500] ms for all positive
+  failure counts (preventing busy loops and unbounded delays) and is monotone."
+  (transport-backoff-bounded-claim)
+  {:proof
+   [(l/intro f1 f2)
+    (l/unfold transport/backoff-delay-ms)
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: handle-ext! :pre-vote preserves all persisted Raft state
+;; ---------------------------------------------------------------------------
+
+(l/defclaim server-ext-prevote-crash-safety-claim []
+  (l/forall [s RaftState msg Message]
+    (and (= (:state (proto/handle-pre-vote s msg)) s)
+         (= (:current-term (:state (proto/handle-pre-vote s msg))) (:current-term s))
+         (= (:voted-for (:state (proto/handle-pre-vote s msg))) (:voted-for s))
+         (= (:log (:state (proto/handle-pre-vote s msg))) (:log s))
+         (= (:commit-index (:state (proto/handle-pre-vote s msg))) (:commit-index s)))))
+
+(l/defthm server-ext-prevote-crash-safety
+  "handle-ext! :pre-vote never mutates current-term, voted-for, log, or
+  commit-index, so crashes around PreVote preserve every Raft safety invariant."
+  (server-ext-prevote-crash-safety-claim)
+  {:proof
+   [(l/intro s msg)
+    (l/unfold proto/handle-pre-vote)
+    (l/simp)]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: handle-ext! :timeout-now preserves crash-vote & log safety
+;; ---------------------------------------------------------------------------
+
+(l/defclaim server-ext-timeout-now-crash-safety-claim []
+  (l/forall [s RaftState msg Message]
+    (and (<= (:current-term s) (:current-term (ops/handle-timeout-now s msg)))
+         (or (and (= (:current-term (ops/handle-timeout-now s msg)) (:current-term s))
+                  (= (:voted-for (ops/handle-timeout-now s msg)) (:voted-for s)))
+             (and (= (:current-term (ops/handle-timeout-now s msg)) (+ (:current-term s) 1))
+                  (= (:voted-for (ops/handle-timeout-now s msg)) (:id s))))
+         (= (:log (ops/handle-timeout-now s msg)) (:log s))
+         (= (:commit-index (ops/handle-timeout-now s msg)) (:commit-index s)))))
+
+(l/defthm server-ext-timeout-now-crash-safety
+  "handle-ext! :timeout-now never decreases current-term, never changes
+  voted-for within the same term (when advancing term it increments by 1 and
+  votes only for itself), and leaves log and commit-index intact."
+  (server-ext-timeout-now-crash-safety-claim)
+  {:proof
+   [(l/intro s msg)
+    (l/unfold ops/handle-timeout-now core/start-election core/become-candidate core/become-leader)
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: handle-ext! :install-snapshot-chunk safety (term, commit, non-install)
+;; ---------------------------------------------------------------------------
+
+(l/defclaim server-ext-snapshot-chunk-safety-claim []
+  (l/forall [s RaftState strm SnapshotStream msg SnapshotChunk]
+    (and (l/=> (= (:installed (proto/apply-snapshot-chunk s strm msg)) false)
+               (= (:state (proto/apply-snapshot-chunk s strm msg)) s))
+         (<= (:current-term s)
+             (:current-term (:state (proto/apply-snapshot-chunk s strm msg))))
+         (<= (l/int (:commit-index s))
+             (l/int (:commit-index (:state (proto/apply-snapshot-chunk s strm msg))))))))
+
+(l/deflemma install-reassembled-safe
+  "install-reassembled never decreases current-term or commit-index."
+  [[s RaftState] [msg SnapshotChunk] [buf [:vec :nat]]]
+  (and (<= (:current-term s) (:current-term (proto/install-reassembled s msg buf)))
+       (<= (l/int (:commit-index s)) (l/int (:commit-index (proto/install-reassembled s msg buf)))))
+  {:proof
+   [(l/unfold proto/install-reassembled core/install-snapshot-state)
+    (l/simp [Int32/max-def Int32/le-iff-toInt-le])
+    l/grind]})
+
+(l/defthm server-ext-snapshot-chunk-safety
+  "handle-ext! :install-snapshot-chunk leaves RaftState untouched while
+  buffering incomplete chunks (:installed = false), and never decreases
+  current-term or commit-index when installing the final chunk."
+  (server-ext-snapshot-chunk-safety-claim)
+  {:proof
+   [(l/intro s strm msg)
+    (l/have h0 := (install-reassembled-safe s msg (:data msg)))
+    (l/have h1 := (install-reassembled-safe s msg (proto/append-nat-vec (:acc-commands strm) (:data msg))))
+    (l/unfold proto/apply-snapshot-chunk)
+    l/grind]})
+
+(l/deflemma advance-commit-fields
+  "core/advance-commit preserves current-term, voted-for, and role."
+  [[s RaftState]]
+  (and (= (:current-term (core/advance-commit s)) (:current-term s))
+       (= (:voted-for (core/advance-commit s)) (:voted-for s))
+       (= (:role (core/advance-commit s)) (:role s)))
+  {:proof
+   [(l/unfold core/advance-commit)
+    (l/simp)
+    (l/obtain [hr ht hv _] := (os/advance-commit-to-fields s (core/commit-candidate (:peers s) (:match s))))
+    (l/simp [hr ht hv])]})
+
+(l/deflemma append-add-peer-fields
+  "core/append-add-peer preserves current-term, voted-for, and role."
+  [[s RaftState] [peer :i32]]
+  (and (= (:current-term (core/append-add-peer s peer)) (:current-term s))
+       (= (:voted-for (core/append-add-peer s peer)) (:voted-for s))
+       (= (:role (core/append-add-peer s peer)) (:role s)))
+  {:proof
+   [(l/unfold core/append-add-peer)
+    (l/by-cases hc (= (core/can-add-peer? s peer) true))
+    [(l/simp [hc advance-commit-fields])]
+    [(l/simp [hc])]]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 5: promote-learner! and submit-batch! preserve vote/term/commit safety
+;; ---------------------------------------------------------------------------
+
+(l/defclaim server-ext-promote-and-batch-safety-claim []
+  (l/forall [s RaftState learners [:vec :i32] peer :i32 cmds [:vec :nat]]
+    (l/=> (= (:role s) :leader)
+          (and (= (:current-term (:state (ops/promote-learner s learners peer))) (:current-term s))
+               (= (:voted-for (:state (ops/promote-learner s learners peer))) (:voted-for s))
+               (= (:role (:state (ops/promote-learner s learners peer))) (:role s))
+               (= (:current-term (ops/append-batch s cmds)) (:current-term s))
+               (= (:voted-for (ops/append-batch s cmds)) (:voted-for s))
+               (= (:role (ops/append-batch s cmds)) (:role s))))))
+
+(l/defthm server-ext-promote-and-batch-safety
+  "promote-learner! and submit-batch! on a leader preserve current-term,
+  voted-for, and role, keeping single-node vote safety intact across learner
+  promotions and batched client appends."
+  (server-ext-promote-and-batch-safety-claim)
+  {:proof
+   [(l/intro s learners peer cmds hlead)
+    (l/have hbatch := (os/append-batch-safety-lemma cmds s hlead))
+    (l/obtain [hr ht hv _] := hbatch)
+    (l/have hadd := (append-add-peer-fields s peer))
+    (l/obtain [at av ar] := hadd)
+    (l/unfold ops/promote-learner)
+    (l/refine [(by l/grind) (by l/grind) (by l/grind) ht hv (by (l/rw [hr hlead]))])]})
+
+(defn run-checks!
+  "Run all extended server and transport runtime proofs."
+  []
+  (println "raft-transport-backoff-bounded:" (:status (l/check! transport-backoff-bounded)))
+  (println "raft-server-ext-prevote-crash-safety:" (:status (l/check! server-ext-prevote-crash-safety)))
+  (println "raft-server-ext-timeout-now-crash-safety:" (:status (l/check! server-ext-timeout-now-crash-safety)))
+  (println "raft-server-ext-snapshot-chunk-safety:" (:status (l/check! server-ext-snapshot-chunk-safety)))
+  (println "raft-server-ext-promote-and-batch-safety:" (:status (l/check! server-ext-promote-and-batch-safety))))
+
+(comment
+  (run-checks!))

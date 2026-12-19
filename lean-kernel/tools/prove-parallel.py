@@ -82,7 +82,11 @@ RAFT_SHARDS = [
       "src/raft/codec.jank", "src/raft/proof/codec_safety.jank",
       "src/jank2lean/stdlib.jank", "src/raft/fast.jank", "src/raft/proof/perf_bounds.jank",
       "src/raft/ops.jank", "src/raft/proof/ops_safety.jank",
-      "src/raft/proof/fairness_liveness.jank", "src/raft/proof/prod_stack_run.jank"]),
+      "src/raft/proof/fairness_liveness.jank", "src/raft/proof/prod_stack_run.jank",
+      "src/raft/bin.jank", "src/raft/tcp.jank", "src/raft/durable.jank", "src/raft/tls.jank",
+      "src/raft/proof/cpp_safety.jank", "src/raft/proof/cpp_safety_run.jank",
+      "src/raft/transport.jank",
+      "src/raft/proof/server_ext_safety.jank", "src/raft/proof/server_ext_safety_run.jank"]),
 ]
 
 
