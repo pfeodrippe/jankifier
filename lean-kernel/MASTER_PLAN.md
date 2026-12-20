@@ -1612,21 +1612,21 @@ Audited `src/raft/` and `src/raft/proof/` against real-world failure modes docum
    - **Bug #38 (`src/raft/protocol.jank/handle-pre-vote`, `pre-vote-grant-condition?`, `record-pre-vote`):** Active `:leader` could grant PreVotes to challengers; `record-pre-vote` accepted any delayed old-term `:pre-vote-response` with `term <= next-term` and did not check `(= (:role state) :follower)`. Fix: leaders never grant PreVotes; granted replies echo `(:term msg)`; `record-pre-vote` requires `(= (:role state) :follower)` and exact `(= (:term msg) (:next-term pv))`.
    - **Bug #39 (`src/raft/protocol.jank/apply-snapshot-chunk`, `install-reassembled`):** Continuation chunks did not check `(= (:last-included-term stream) (:last-included-term chunk))` (allowing cross-term chunk splicing), and `install-reassembled` dropped `:snapshot-client-results` (breaking client deduplication after chunked snapshot install). Fix: enforce `:last-included-term` equality on continuations and preserve `:snapshot-client-results` via `install-reassembled` / `snapshot-chunk`.
    - **Bug #40 (`src/raft/ops.jank/handle-timeout-now`):** Delayed `:timeout-now` could disrupt an active `:leader`, did not verify `(= (:to msg) (:id state))`, and when `msg.term > state.current-term` started an election at `state.current-term + 1 <= msg.term` (obsolete term). Fix: require `(= (:to msg) (:id state))` and `(= (:role state) :follower)`, and advance via `core/step-down` to `(:term msg)` before `core/start-election` so the transferee always campaigns at `(max current-term msg.term) + 1 > msg.term`.
-2. **Prove 13 General Jepsen / Antithesis / TLA+ Theorems + 4 Real Negative Mutants (`src/raft/proof/jepsen_antithesis_safety.jank`, registered in `tools/manifest.txt`, `tools/prove-parallel.py`, `tools/expected-status.txt`):**
-   - `jepsen-deposed-leader-readindex-exclusion` (quorum intersection rules out split-brain stale ReadIndex after a newer leader is elected),
-   - `jepsen-cross-leader-monotonic-read-and-ryw` (cross-leader Read-Your-Writes + Monotonic Reads + Elle linearizability),
-   - `tla-figure8-no-indirect-prior-term-commit` (Ongaro Figure 8: never commit prior-term entries directly),
-   - `jepsen-redpanda-no-uncommitted-sm-read` (Redpanda #3003: uncommitted log entries never leak into `committed-commands-vec` or `sm/state-kv`),
-   - `jepsen-append-response-monotonicity-and-ooo` (Bug #37: `:match`, `:next`, `:commit-index` never regress on out-of-order/stale responses),
-   - `jepsen-append-entries-idempotent-and-no-truncation` (Raft §5.3: matching/reordered/duplicate `AppendEntries` never truncates matching suffixes or regresses `:commit-index`),
-   - `tla-uncommitted-config-rollback-and-single-pending` (Ongaro 2015 / `etcd-io/raft#558`: single pending config + automatic rollback of uncommitted config on conflicting `AppendEntries`),
-   - `tla-removed-node-isolation` (non-member nodes cannot start elections/pre-votes/transfers and their votes/acks are ignored),
-   - `tla-install-snapshot-monotonic-and-livelock-free` (Figure 13 Rule 7: monotonic commit/snapshot index, matching suffix retained, conflicting suffix discarded),
-   - `tla-prevote-stale-response-and-active-leader-immunity` (Bug #38),
-   - `jepsen-chunked-snapshot-client-dedup-and-term-guard` (Bug #39),
-   - `tla-timeout-now-strict-term-and-leader-immunity` (Bug #40),
-   - `antithesis-wal-crash-recovery-no-crash-loop-and-atomic-vote` (`hashicorp/raft#746` + rqlite liveness: arbitrary torn WAL tail always recovers cleanly with exact atomic term+vote),
-   - plus 4 real non-vacuity negative mutants (`jepsen-mutant-figure8-indirect-commit-fails`, `jepsen-mutant-ooo-match-regression-fails`, `jepsen-mutant-stale-prevote-response-fails`, `jepsen-mutant-nonatomic-vote-loss-fails`).
+2. **Prove 13 General Consensus / Linearizability / Crash-Recovery Theorems + 4 Real Negative Mutants (`src/raft/proof/consensus_safety.jank`, registered in `tools/manifest.txt`, `tools/prove-parallel.py`, `tools/expected-status.txt`):**
+   - `raft-deposed-leader-readindex-exclusion` (quorum intersection rules out split-brain stale ReadIndex after a newer leader is elected),
+   - `raft-cross-leader-monotonic-read-and-ryw` (cross-leader Read-Your-Writes + Monotonic Reads + Elle linearizability),
+   - `raft-figure8-no-indirect-prior-term-commit` (Ongaro Figure 8: never commit prior-term entries directly),
+   - `raft-no-uncommitted-sm-read` (uncommitted log entries never leak into `committed-commands-vec` or `sm/state-kv`),
+   - `raft-append-response-monotonicity-and-ooo` (Bug #37: `:match`, `:next`, `:commit-index` never regress on out-of-order/stale responses),
+   - `raft-append-entries-idempotent-and-no-truncation` (Raft §5.3: matching/reordered/duplicate `AppendEntries` never truncates matching suffixes or regresses `:commit-index`),
+   - `raft-uncommitted-config-rollback-and-single-pending` (Ongaro 2015 §4.1: single pending config + automatic rollback of uncommitted config on conflicting `AppendEntries`),
+   - `raft-removed-node-isolation` (non-member nodes cannot start elections/pre-votes/transfers and their votes/acks are ignored),
+   - `raft-install-snapshot-monotonic-and-livelock-free` (Figure 13 Rule 7: monotonic commit/snapshot index, matching suffix retained, conflicting suffix discarded),
+   - `raft-prevote-stale-response-and-active-leader-immunity` (Bug #38),
+   - `raft-chunked-snapshot-client-dedup-and-term-guard` (Bug #39),
+   - `raft-timeout-now-strict-term-and-leader-immunity` (Bug #40),
+   - `raft-wal-crash-recovery-atomic-vote` (arbitrary torn WAL tail always recovers cleanly with exact atomic term+vote),
+   - plus 4 real non-vacuity negative mutants (`raft-mutant-figure8-indirect-commit-fails`, `raft-mutant-ooo-match-regression-fails`, `raft-mutant-stale-prevote-response-fails`, `raft-mutant-nonatomic-vote-loss-fails`).
 
 ---
 
@@ -1646,6 +1646,34 @@ Closed the remaining three structural gaps below the jank/C++ source level and i
    - Automatically synthesized & discharged 7 D2 translation certificates straight from REAL live Analyzer IR (`raft.core/quorum`, `raft.bin/pack-u32`, `raft.bin/u32-b0..b3`, `raft.bin/reader-can-read?`), composed them with Raft specs into 3 **deep-IR-level theorems** directly over `d2-eval` (`d2-composed-quorum-strict-majority`, `d2-composed-u32-pack-unpack-roundtrip`, `d2-composed-reader-bounds-safety` — shrinking `runtime.jank`'s shallow codegen out of the TCB for certified functions), plus 1 negative mutant (`d2-mutant-buggy-shallow-quorum-fails`) and live conformance (`d2-cert-live-conformance = true`).
 
 - **Final verified suite (`./tools/prove-all.sh --jobs 6`):** `exit=0`, `shards=26`, `checks=817` (`ok=702`, `error=115`, `values=284`, `known-failures=0`, `unexpected=0`), `raft_prod_fns=460/460 (100.0%)`, `AUDIT_REPORT.md` (`proved_defthms=251`, `mutants=63`).
+
+---
+
+## 31. Production-Grade Raft: Disk-Backed Segmented Storage & Streaming Snapshots, Client RPC + Leader Redirect + Session GC, kqueue/epoll Reactor, TLS Cert Hot-Reload, HTTP `/metrics`/`/healthz` & Multi-Fault Chaos — **In Progress**
+
+Closes every remaining production-deployment gap so the Raft implementation is not just a verified in-memory consensus core, but a complete, disk-backed, operationally hardened, 100%-Lean-proved distributed system (zero new `.lean` files, zero `defmodel` replacing jank code, standard Lean axioms only, `[lean-coverage]` gate maintained at **`100.0%`**, `0` uncovered):
+
+1. **31.1 Power-Loss Durability (`F_FULLFSYNC`), Segmented Checksummed WAL & Disk-Streamed Snapshots (`src/raft/durable.jank`, `src/raft/disk_store.jank`, `src/raft/proof/prod_storage_safety.jank`):**
+   - Upgrade `durable.jank` `raft_fsync_fd`/`raft_sync_dir` to use `F_FULLFSYNC` on macOS/Darwin (with automatic `fsync` fallback on filesystems/Linux without `F_FULLFSYNC`), plus thin POSIX `raft_pread_slice`, `raft_file_size`, and `raft_mkdir_p` syscalls.
+   - Implement segmented WAL (`seg-XXXXXX.wal` + atomic `wal.manifest` + per-segment `(id, base-index, last-index, byte-size)` index), automatic segment rotation at `max-segment-bytes`, safe GC of sealed segments strictly below `snapshot-index` (never deleting the active segment or any segment covering `>= snapshot-index`), and deterministic multi-segment recovery tolerant of arbitrary torn tails.
+   - Implement disk-streamed chunked snapshots (`snap-<term>-<index>.part` → atomic `fsync` + `rename` → `.dat` + `sync-dir!`) with on-demand `pread` chunk streaming (`stream-snapshot-chunk!`, `write-snapshot-chunk!`, `finalize-snapshot-file!`) so snapshots never require holding the entire serialized snapshot buffer in memory at once.
+   - **Lean 4 Proofs (`prod_storage_safety.jank`):** segment rotation monotonicity & non-overlap, safe segment GC (never deletes active or `>= snapshot-index` segments), ordered multi-segment + torn-tail recovery, disk-streamed snapshot chunk roundtrip + offset/CRC integrity + atomic finalize-only-on-done + zero FD leak, plus negative non-vacuity mutants.
+
+2. **31.2 Client-Facing Binary RPC Server, Automatic Leader Redirect, Proposal Backpressure & Bounded Session GC (`src/raft/rpc.jank`, `src/raft/proof/prod_rpc_safety.jank`):**
+   - Real length-prefixed binary TLV client/admin RPC handler & TCP server (`:kv-put`, `:kv-get`, `:read-index`, `:add-peer`, `:remove-peer`, `:add-learner`, `:promote-learner`, `:transfer-leadership`, `:status`) returning structured `{:ok false :error :not-leader :leader-hint ... :term ...}` from non-leaders and `{:ok false :error :overloaded}` under backpressure, plus auto-redirecting client (`rpc-call-with-redirect!`) with bounded `max-hops`.
+   - Bounded client session deduplication table (`prune-client-sessions`, `record-client-session`, `lookup-client-session`) enforcing `<= max-sessions` and TTL expiration while preserving all active in-TTL sessions below capacity.
+   - Proposal backpressure (`can-accept-proposal?`) and per-peer inflight `AppendEntries` window (`can-send-inflight?`, `record-inflight`, `ack-inflight`) preventing OOM from slow followers or client bursts.
+   - **Lean 4 Proofs (`prod_rpc_safety.jank`):** non-leader immutability + `:not-leader` hint soundness, bounded redirect convergence within `max-hops`, session-table size bound & active-session idempotency, strict backpressure & inflight-window invariants, plus negative non-vacuity mutants.
+
+3. **31.3 OS `kqueue`/`epoll` Reactor, Zero-Downtime mTLS Cert Hot-Reload & HTTP `/metrics`/`/healthz`/`/readyz` (`src/raft/reactor.jank`, `src/raft/tls.jank`, `src/raft/http_obs.jank`, `src/raft/cli.jank`, `src/raft/proof/prod_ops_net_safety.jank`):**
+   - Minimal thin C++ `kqueue` (macOS/BSD) / `epoll` (Linux) reactor syscalls wrapped in pure hot-reloadable jank FD-registration lifecycle (`reactor-create!`, `reactor-add!`, `reactor-del!`, `reactor-wait!`, `reactor-close!`) with zero dangling registration and zero double-close.
+   - Zero-downtime mTLS certificate hot-reload (`tls/reload-contexts!`): constructs & validates replacement server+client `SSL_CTX` handles BEFORE swapping active refs and frees old contexts only after validation succeeds; any invalid/missing PEM leaves live contexts untouched with zero leak.
+   - Non-blocking HTTP/1.1 observability server (`http_obs.jank`) serving `GET /metrics` (Prometheus exposition), `GET /healthz` (200 alive / 503 stopped), `GET /readyz` (200 member & ready / 503 otherwise), and 404/405 responses, wired into `cli.jank` (`RAFT_HTTP_PORT`, `RAFT_CLIENT_PORT`, `RAFT_WAL_DIR`, `RAFT_MAX_SEG_BYTES`).
+   - **Lean 4 Proofs (`prod_ops_net_safety.jank`):** reactor FD lifecycle & zero double-close, atomic TLS cert hot-reload (failed reload preserves live contexts, valid reload frees old handles once with zero leak), HTTP routing / status-code / `Content-Length` framing soundness, plus negative non-vacuity mutants.
+
+4. **31.4 Live End-to-End Hardening & Multi-Fault OS Chaos Suite (`src/raft_prod_hardening_run.jank`, `tools/raft-prod-chaos.sh`):**
+   - Exercises segmented WAL rotation + GC + `SIGKILL` + torn tail recovery, disk-streamed chunked snapshot transfer, client RPC `NotLeader` redirect across leader kill + session GC, live mTLS cert hot-reload (valid + rejected bad-PEM), live HTTP `/metrics` & `/healthz` & `/readyz` probes, and asymmetric partition / leader failover linearizability verification.
+   - Re-verify full `./tools/prove-all.sh --jobs 6` (`[lean-coverage] 100.0%`, `uncovered=0`, `unexpected=0`), `./tools/raft-multiprocess-chaos.sh`, `./tools/raft-prod-chaos.sh`, rebuilt Clojars packages, regenerated `AUDIT_REPORT.md`, and updated `SUPPORT.md`.
 
 ---
 
