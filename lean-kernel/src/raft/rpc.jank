@@ -1,0 +1,372 @@
+(ns raft.rpc
+  "Production client & admin binary TLV RPC layer for Raft:
+  - Length-prefixed binary TLV RPC server/client over raft.tcp + raft.bin
+  - Structured NotLeader(leader-hint, term) rejection + bounded redirect client
+  - Proposal backpressure & per-peer inflight AppendEntries window
+  - Bounded TTL + capacity-capped client deduplication session table.
+  100% pure hot-reloadable jank (zero C++)."
+  (:require [raft.core :as core]
+            [raft.tcp :as tcp]
+            [raft.bin :as bin]
+            [raft.server :as server]))
+
+;; ---------------------------------------------------------------------------
+;; Pure, Lean-proved Bounded Session Deduplication Table (TTL + Capacity GC)
+;; ---------------------------------------------------------------------------
+
+(defn make-session [client-id request-id result ts-ms]
+  {:client-id client-id
+   :request-id request-id
+   :result result
+   :ts-ms ts-ms})
+
+(defn session-fresh?
+  "True iff session entry is still within `ttl-ms` of `now-ms`."
+  [entry now-ms ttl-ms]
+  (and (>= ttl-ms 0)
+       (<= now-ms (+ (:ts-ms entry) ttl-ms))))
+
+(defn drop-oldest-to-cap
+  "Keep at most `max-sessions` newest entries from an ordered vector."
+  [entries max-sessions]
+  (let [n (count entries)]
+    (cond
+      (<= max-sessions 0) []
+      (<= n max-sessions) entries
+      :else (vec (drop (- n max-sessions) entries)))))
+
+(defn prune-client-sessions
+  "Evict all sessions older than `ttl-ms` and bound the remaining table to
+  at most `max-sessions` newest entries."
+  [entries now-ms ttl-ms max-sessions]
+  (let [fresh (vec (filter (fn [e] (session-fresh? e now-ms ttl-ms)) entries))]
+    (drop-oldest-to-cap fresh max-sessions)))
+
+(defn make-lookup-res [found result]
+  {:found found :result result})
+
+(defn lookup-client-session
+  "Look up an active (within-TTL) cached response for `(client-id, request-id)`."
+  [entries client-id request-id now-ms ttl-ms]
+  (reduce (fn [acc e]
+            (if (and (= (:client-id e) client-id)
+                     (= (:request-id e) request-id)
+                     (session-fresh? e now-ms ttl-ms))
+              (make-lookup-res true (:result e))
+              acc))
+          (make-lookup-res false 0)
+          entries))
+
+(defn record-client-session
+  "Record `(client-id, request-id) -> result` at `now-ms`, evicting expired
+  entries and keeping total size <= max-sessions."
+  [entries client-id request-id result now-ms ttl-ms max-sessions]
+  (let [fresh (vec (filter (fn [e]
+                             (and (session-fresh? e now-ms ttl-ms)
+                                  (not (and (= (:client-id e) client-id)
+                                            (= (:request-id e) request-id)))))
+                           entries))
+        appended (conj fresh (make-session client-id request-id result now-ms))]
+    (drop-oldest-to-cap appended max-sessions)))
+
+;; ---------------------------------------------------------------------------
+;; Pure, Lean-proved Proposal Backpressure & Per-Peer Inflight Window
+;; ---------------------------------------------------------------------------
+
+(defn can-accept-proposal?
+  "Accept a new client proposal iff pending proposals are strictly below
+  positive `max-pending`."
+  [pending max-pending]
+  (and (> max-pending 0)
+       (< pending max-pending)))
+
+(defn accept-proposal [pending max-pending]
+  (if (can-accept-proposal? pending max-pending)
+    (+ pending 1)
+    pending))
+
+(defn complete-proposal [pending]
+  (if (> pending 0)
+    (- pending 1)
+    0))
+
+(defn can-send-inflight?
+  "Allow sending another pipelined AppendEntries to `peer` iff unacked inflight
+  count for `peer` is strictly below positive `max-inflight`."
+  [inflight peer max-inflight]
+  (and (> max-inflight 0)
+       (< (get inflight peer 0) max-inflight)))
+
+(defn record-inflight [inflight peer max-inflight]
+  (if (can-send-inflight? inflight peer max-inflight)
+    (assoc inflight peer (+ (get inflight peer 0) 1))
+    inflight))
+
+(defn ack-inflight [inflight peer]
+  (let [cur (get inflight peer 0)]
+    (assoc inflight peer (if (> cur 0) (- cur 1) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Pure, Lean-proved RPC Dispatch & Bounded Leader Redirect
+;; ---------------------------------------------------------------------------
+
+(defn write-or-admin-op? [op]
+  (or (= op :kv-put)
+      (= op :read-index)
+      (= op :add-peer)
+      (= op :remove-peer)
+      (= op :add-learner)
+      (= op :promote-learner)
+      (= op :transfer-leadership)))
+
+(defn rpc-dispatch-decision
+  "Determine whether an incoming client/admin RPC may execute on this node:
+   - Read-only `:status` / `:kv-get` are always allowed;
+   - Write/admin ops on a non-leader are rejected with `:not-leader`;
+   - `:kv-put` when pending proposals reached `max-pending` is rejected with
+     `:overloaded`."
+  [role op pending max-pending]
+  (cond
+    (not (write-or-admin-op? op)) :allow
+    (not= role :leader) :not-leader
+    (and (= op :kv-put) (not (can-accept-proposal? pending max-pending))) :overloaded
+    :else :allow))
+
+(defn not-leader-reply [leader-hint term]
+  {:ok false :error :not-leader :leader-hint leader-hint :term term :value 0
+   :role :follower :id 0 :commit 0 :peers []})
+
+(defn overloaded-reply [term]
+  {:ok false :error :overloaded :leader-hint 0 :term term :value 0
+   :role :follower :id 0 :commit 0 :peers []})
+
+(defn ok-reply [term value]
+  {:ok true :error :none :leader-hint 0 :term term :value value
+   :role :leader :id 0 :commit 0 :peers []})
+
+(defn next-redirect-hop
+  "Compute the next redirect hop for an auto-redirecting client. Stops when
+  `hops >= max-hops`, when `leader-hint` is not a known peer, or when it points
+  to the same node we just queried."
+  [cur-target leader-hint peers hops max-hops]
+  (if (and (< hops max-hops)
+           (not= leader-hint cur-target)
+           (core/member? peers leader-hint))
+    {:follow true :target leader-hint :hops (+ hops 1)}
+    {:follow false :target cur-target :hops hops}))
+
+;; ---------------------------------------------------------------------------
+;; Live Client/Admin RPC Server & Auto-Redirecting Client
+;; ---------------------------------------------------------------------------
+
+(defn new-rpc-state [opts]
+  {:sessions (atom [])
+   :pending (atom 0)
+   :leader-hint (atom 0)
+   :max-pending (or (:max-pending opts) 1024)
+   :max-sessions (or (:max-sessions opts) 4096)
+   :session-ttl-ms (or (:session-ttl-ms opts) 60000)})
+
+(defn handle-rpc-request!
+  "Execute a decoded client/admin RPC request against a live Raft server,
+  enforcing leader-only mutations, backpressure, and bounded session dedup."
+  [srv rpc-state req]
+  (let [s (deref (:state srv))
+        role (:role s)
+        term (:current-term s)
+        op (:op req)
+        hint (if (= role :leader) (:id srv) (deref (:leader-hint rpc-state)))
+        pending (deref (:pending rpc-state))
+        max-p (:max-pending rpc-state)
+        decision (rpc-dispatch-decision role op pending max-p)]
+    (cond
+      (= decision :not-leader) (not-leader-reply hint term)
+      (= decision :overloaded) (overloaded-reply term)
+      :else
+      (cond
+        (= op :status)
+        {:ok true :error :none :leader-hint hint :term term :value (:commit-index s)
+         :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)}
+
+        (= op :kv-get)
+        (let [kv (server/kv-state srv)
+              k (:key req)]
+          (ok-reply term (get kv k 0)))
+
+        (= op :read-index)
+        (let [acks (if (> (count (:acks req)) 0) (:acks req) (:peers s))
+              r (server/read-index srv acks)]
+          (if (:ok r)
+            (ok-reply term (:read-index r))
+            (not-leader-reply hint term)))
+
+        (= op :kv-put)
+        (let [now ((:clock srv))
+              cid (:client-id req)
+              rid (:request-id req)
+              ttl (:session-ttl-ms rpc-state)
+              max-s (:max-sessions rpc-state)
+              p-atom (:pending rpc-state)
+              s-atom (:sessions rpc-state)
+              cached (if (> cid 0)
+                       (lookup-client-session (deref s-atom) cid rid now ttl)
+                       (make-lookup-res false 0))]
+          (if (:found cached)
+            (ok-reply term (:result cached))
+            (do
+              (swap! p-atom (fn [p] (accept-proposal p max-p)))
+              (let [ok (if (> cid 0)
+                         (server/submit-client! srv cid rid (:cmd req))
+                         (server/submit! srv (:cmd req)))]
+                (swap! p-atom (fn [p] (complete-proposal p)))
+                (if ok
+                  (let [idx (core/last-index (:log (deref (:state srv))))]
+                    (when (> cid 0)
+                      (swap! s-atom
+                             (fn [es] (record-client-session es cid rid idx now ttl max-s))))
+                    (ok-reply term idx))
+                  (not-leader-reply hint term))))))
+
+        (= op :add-peer)
+        (if (server/add-peer! srv (:peer req))
+          (ok-reply term (:peer req))
+          {:ok false :error :rejected :leader-hint hint :term term :value 0
+           :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
+
+        (= op :remove-peer)
+        (if (server/remove-peer! srv (:peer req))
+          (ok-reply term (:peer req))
+          {:ok false :error :rejected :leader-hint hint :term term :value 0
+           :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
+
+        (= op :add-learner)
+        (do
+          (server/add-learner! srv (:peer req))
+          (ok-reply term (:peer req)))
+
+        (= op :promote-learner)
+        (if (server/promote-learner! srv (:peer req))
+          (ok-reply term (:peer req))
+          {:ok false :error :rejected :leader-hint hint :term term :value 0
+           :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
+
+        (= op :transfer-leadership)
+        (if (server/transfer-leadership! srv (:target req))
+          (ok-reply term (:target req))
+          {:ok false :error :rejected :leader-hint hint :term term :value 0
+           :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
+
+        :else
+        {:ok false :error :unknown-op :leader-hint hint :term term :value 0
+         :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)}))))
+
+(defn start-rpc-server! [port]
+  (let [lfd (tcp/listen! port)]
+    (when (neg? lfd)
+      (throw (ex-info (str "raft rpc listen failed on port " port) {:port port :rc lfd})))
+    {:port port :listener lfd :clients (atom [])}))
+
+(defn poll-rpc-server! [rpc-srv srv rpc-state]
+  (let [lfd (:listener rpc-srv)
+        c-atom (:clients rpc-srv)]
+    (loop [rem 64]
+      (when (> rem 0)
+        (let [cfd (tcp/accept! lfd)]
+          (when (> cfd 0)
+            (swap! c-atom (fn [cs] (conj cs cfd)))
+            (recur (dec rem))))))
+    (let [cur-clients (deref c-atom)
+          kept (reduce (fn [acc cfd]
+                         (let [frame (tcp/recv! cfd)]
+                           (cond
+                             (> (count frame) 0)
+                             (let [req (bin/decode-frame frame)
+                                   resp (if (map? req)
+                                          (handle-rpc-request! srv rpc-state req)
+                                          {:ok false :error :bad-frame :leader-hint 0 :term 0 :value 0
+                                           :role :follower :id 0 :commit 0 :peers []})
+                                   out (bin/encode-frame resp)]
+                               (tcp/send! cfd out)
+                               (tcp/close! cfd)
+                               acc)
+
+                             (tcp/failed? cfd)
+                             (do (tcp/close! cfd) acc)
+
+                             :else
+                             (conj acc cfd))))
+                       []
+                       cur-clients)]
+      (reset! c-atom kept)
+      (count cur-clients))))
+
+(defn close-rpc-server! [rpc-srv]
+  (let [_ (reduce (fn [_ cfd] (tcp/close! cfd)) 0 (deref (:clients rpc-srv)))]
+    (reset! (:clients rpc-srv) [])
+    (tcp/close! (:listener rpc-srv))))
+
+(defn rpc-call!
+  "Send one binary TLV RPC request to `[host port]` and read one response frame
+  with a bounded timeout."
+  [host port req timeout-ms]
+  (let [fd (tcp/connect! host port)]
+    (if (neg? fd)
+      {:ok false :error :connect-failed :leader-hint 0 :term 0 :value 0
+       :role :follower :id 0 :commit 0 :peers []}
+      (try
+        (let [payload (bin/encode-frame req)
+              sent (tcp/send! fd payload)]
+          (if (neg? sent)
+            {:ok false :error :send-failed :leader-hint 0 :term 0 :value 0
+             :role :follower :id 0 :commit 0 :peers []}
+            (let [t-ms (if (> timeout-ms 0) timeout-ms 2000)
+                  deadline (+ (cpp/raft_tcp_now_ms) t-ms)
+                  max-polls (+ (quot t-ms 2) 1)]
+              (loop [rem max-polls]
+                (if (<= rem 0)
+                  {:ok false :error :timeout :leader-hint 0 :term 0 :value 0
+                   :role :follower :id 0 :commit 0 :peers []}
+                  (let [frame (tcp/recv! fd)]
+                    (cond
+                      (> (count frame) 0)
+                      (let [resp (bin/decode-frame frame)]
+                        (if (map? resp)
+                          resp
+                          {:ok false :error :bad-reply :leader-hint 0 :term 0 :value 0
+                           :role :follower :id 0 :commit 0 :peers []}))
+
+                      (tcp/failed? fd)
+                      {:ok false :error :eof :leader-hint 0 :term 0 :value 0
+                       :role :follower :id 0 :commit 0 :peers []}
+
+                      (>= (cpp/raft_tcp_now_ms) deadline)
+                      {:ok false :error :timeout :leader-hint 0 :term 0 :value 0
+                       :role :follower :id 0 :commit 0 :peers []}
+
+                      :else
+                      (do (tcp/sleep! 2) (recur (dec rem))))))))))
+        (finally
+          (tcp/close! fd))))))
+
+(defn rpc-call-with-redirect!
+  "Send an RPC request starting at `start-id`, automatically following
+  `:not-leader` `:leader-hint` responses up to `max-hops`."
+  [addrs start-id req max-hops timeout-ms]
+  (let [peers (vec (keys addrs))]
+    (loop [rem (+ max-hops 1)
+           target start-id
+           hops 0]
+      (if (<= rem 0)
+        {:ok false :error :max-hops :leader-hint 0 :term 0 :value 0
+         :role :follower :id 0 :commit 0 :peers []}
+        (if-not (contains? addrs target)
+          {:ok false :error :unknown-target :leader-hint 0 :term 0 :value 0
+           :role :follower :id 0 :commit 0 :peers []}
+          (let [hp (get addrs target)
+                resp (rpc-call! (nth hp 0) (nth hp 1) req timeout-ms)]
+            (if (or (:ok resp) (not= (:error resp) :not-leader))
+              resp
+              (let [step (next-redirect-hop target (:leader-hint resp) peers hops max-hops)]
+                (if (:follow step)
+                  (recur (dec rem) (:target step) (:hops step))
+                  resp)))))))))

@@ -406,3 +406,48 @@ extern \"C\" long raft_tls_raw_free_ctx(long ctx_) {
   (when (should-free-ctx? ctx)
     (cpp/raft_tls_raw_free_ctx ctx))
   0)
+
+;; ---------------------------------------------------------------------------
+;; Pure, Lean-proved Zero-Downtime mTLS Certificate Hot-Reload
+;; ---------------------------------------------------------------------------
+
+(defn reload-plan
+  "Decide how to update live `{:server-ctx :client-ctx}` handles when reloading
+  mTLS certificates from disk. ONLY swaps and frees old contexts when BOTH new
+  contexts validated (`> 0`). On any failure, frees only any partially created
+  new context and preserves both live contexts untouched."
+  [old-sctx old-cctx new-sctx new-cctx]
+  (if (and (should-free-ctx? new-sctx) (should-free-ctx? new-cctx))
+    {:ok true
+     :server-ctx new-sctx
+     :client-ctx new-cctx
+     :free-old-sctx (should-free-ctx? old-sctx)
+     :free-old-cctx (should-free-ctx? old-cctx)
+     :free-new-sctx false
+     :free-new-cctx false}
+    {:ok false
+     :server-ctx old-sctx
+     :client-ctx old-cctx
+     :free-old-sctx false
+     :free-old-cctx false
+     :free-new-sctx (should-free-ctx? new-sctx)
+     :free-new-cctx (should-free-ctx? new-cctx)}))
+
+(defn reload-contexts!
+  "Hot-reload mTLS server & client SSL_CTX handles inside `ctx-atom`
+  (`{:server-ctx s :client-ctx c}`) with zero downtime and zero handle leaks."
+  [ctx-atom cert key ca]
+  (let [cur (deref ctx-atom)
+        old-s (:server-ctx cur)
+        old-c (:client-ctx cur)
+        new-s (server-ctx cert key ca)
+        new-c (if (should-free-ctx? new-s) (client-ctx cert key ca) -1)
+        plan (reload-plan old-s old-c new-s new-c)]
+    (when (:ok plan)
+      (reset! ctx-atom {:server-ctx (:server-ctx plan)
+                        :client-ctx (:client-ctx plan)}))
+    (when (:free-old-sctx plan) (free-ctx! old-s))
+    (when (:free-old-cctx plan) (free-ctx! old-c))
+    (when (:free-new-sctx plan) (free-ctx! new-s))
+    (when (:free-new-cctx plan) (free-ctx! new-c))
+    (:ok plan)))

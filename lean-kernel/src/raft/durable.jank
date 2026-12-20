@@ -10,8 +10,19 @@
 
 (cpp/raw "#include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <cstdio>
 #include <cerrno>
+#include <string>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+static int raft_durable_fullsync_fd(int fd) {
+#ifdef F_FULLFSYNC
+  if(fcntl(fd, F_FULLFSYNC) == 0) return 0;
+#endif
+  return (fsync(fd) == 0) ? 0 : -errno;
+}
 
 extern \"C\" long raft_open_write(const char* path, long append_flag) {
   int flags = O_CREAT | O_WRONLY | (append_flag ? O_APPEND : O_TRUNC);
@@ -29,7 +40,7 @@ extern \"C\" long raft_write_once(long fd, const char* data, long off, long len)
 }
 
 extern \"C\" long raft_fsync_fd(long fd) {
-  return (fsync((int)fd) == 0) ? 0 : -errno;
+  return (long)raft_durable_fullsync_fd((int)fd);
 }
 
 extern \"C\" long raft_close_fd(long fd) {
@@ -47,14 +58,54 @@ extern \"C\" long raft_unlink_file(const char* path) {
 extern \"C\" int raft_sync_dir(const char* path) {
   int fd = open(path, O_RDONLY);
   if(fd < 0) return -errno;
-  int r = fsync(fd);
-  int e = (r == 0) ? 0 : -errno;
+  int e = raft_durable_fullsync_fd(fd);
   close(fd);
   return e;
 }
 
 extern \"C\" int raft_file_exists(const char* path) {
   return access(path, F_OK) == 0 ? 1 : 0;
+}
+
+extern \"C\" long raft_mkdir_p(const char* path) {
+  if(!path || !path[0]) return -EINVAL;
+  std::string s(path);
+  for(size_t i = 1; i < s.size(); ++i) {
+    if(s[i] == '/') {
+      s[i] = '\\0';
+      mkdir(s.c_str(), 0755);
+      s[i] = '/';
+    }
+  }
+  if(mkdir(s.c_str(), 0755) == 0 || errno == EEXIST) return 0;
+  return -errno;
+}
+
+extern \"C\" long raft_file_size(const char* path) {
+  struct stat st{};
+  if(stat(path, &st) != 0) return -errno;
+  return (long)st.st_size;
+}
+
+extern \"C\" jank::runtime::object_ref raft_pread_slice(const char* path, long off, long len) {
+  if(off < 0 || len <= 0) {
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+  }
+  int fd = open(path, O_RDONLY);
+  if(fd < 0) {
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+  }
+  std::string out((size_t)len, '\\0');
+  size_t got = 0;
+  while(got < (size_t)len) {
+    ssize_t n = pread(fd, &out[got], (size_t)len - got, (off_t)(off + (long)got));
+    if(n < 0 && errno == EINTR) continue;
+    if(n <= 0) break;
+    got += (size_t)n;
+  }
+  close(fd);
+  out.resize(got);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::move(out));
 }")
 
 ;; ---------------------------------------------------------------------------
@@ -96,6 +147,18 @@ extern \"C\" int raft_file_exists(const char* path) {
 
 (defn file-exists? [path]
   (= 1 (cpp/raft_file_exists path)))
+
+(defn mkdir-p! [path]
+  (cpp/raft_mkdir_p path))
+
+(defn file-size [path]
+  (cpp/raft_file_size path))
+
+(defn pread-slice [path off len]
+  (cpp/raft_pread_slice path off len))
+
+(defn unlink-file! [path]
+  (cpp/raft_unlink_file path))
 
 (defn sync-dir! [dir]
   (cpp/raft_sync_dir dir))

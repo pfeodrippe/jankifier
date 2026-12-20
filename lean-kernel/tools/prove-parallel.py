@@ -189,6 +189,31 @@ RAFT_SHARDS = [
       "src/raft/proof/env_demo.jank", "src/raft/proof/ops_safety.jank"],
      ["src/raft/proof/consensus_safety.jank",
       "@run raft.proof.consensus-safety"]),
+    ("raft-prod-storage",
+     ["src/raft/core.jank", "src/raft/bin.jank", "src/raft/wal.jank",
+      "src/raft/durable.jank"],
+     ["src/raft/disk_store.jank",
+      "src/raft/proof/prod_storage_safety.jank",
+      "@run raft.proof.prod-storage-safety"]),
+    ("raft-prod-rpc",
+     ["src/raft/core.jank", "src/raft/bin.jank", "src/raft/wire.jank",
+      "src/raft/wal.jank", "src/raft/durable.jank", "src/raft/storage.jank",
+      "src/raft/tcp.jank", "src/raft/tls.jank", "src/raft/sm.jank",
+      "src/raft/cluster.jank", "src/raft/protocol.jank", "src/raft/ops.jank",
+      "src/raft/metrics.jank", "src/raft/transport.jank", "src/raft/server.jank"],
+     ["src/raft/rpc.jank",
+      "src/raft/proof/prod_rpc_safety.jank",
+      "@run raft.proof.prod-rpc-safety"]),
+    ("raft-prod-ops-net",
+     ["src/raft/core.jank", "src/raft/bin.jank", "src/raft/wire.jank",
+      "src/raft/wal.jank", "src/raft/durable.jank", "src/raft/storage.jank",
+      "src/raft/tcp.jank", "src/raft/tls.jank", "src/raft/sm.jank",
+      "src/raft/cluster.jank", "src/raft/protocol.jank", "src/raft/ops.jank",
+      "src/raft/metrics.jank", "src/raft/transport.jank", "src/raft/server.jank"],
+     ["src/raft/reactor.jank",
+      "src/raft/http_obs.jank",
+      "src/raft/proof/prod_ops_net_safety.jank",
+      "@run raft.proof.prod-ops-net-safety"]),
     ("jank-lang",
      [],
      ["src/jank_lang_safety.jank", "@run jank-lang-safety"]),
@@ -383,7 +408,7 @@ def main():
         cwd=ROOT,
     )
     # Clean ephemeral Raft test directories under /tmp so repeated runs never leak disk.
-    subprocess.run(["bash", "-c", "rm -rf /tmp/raft-smoke-* /tmp/raft-durable-* /tmp/raft-tls-* /tmp/raft-tcp-* /tmp/raft-soak-* /tmp/raft-prod-soak-* /tmp/raft-chaos-* /tmp/raft-auth-* /tmp/raft-client-* /tmp/raft-lin-* /tmp/raft-runtime-* /tmp/raft-bench-* /tmp/raft-server-*.edn /tmp/raft-wal-fault-*"], check=False)
+    subprocess.run(["bash", "-c", "rm -rf /tmp/raft-smoke-* /tmp/raft-durable-* /tmp/raft-tls-* /tmp/raft-tcp-* /tmp/raft-soak-* /tmp/raft-prod-soak-* /tmp/raft-chaos-* /tmp/raft-auth-* /tmp/raft-client-* /tmp/raft-lin-* /tmp/raft-runtime-* /tmp/raft-bench-* /tmp/raft-server-*.edn /tmp/raft-wal-fault-* /tmp/raft-s31-*"], check=False)
     sys.exit(1 if (any_fail or cov_fail or chk.returncode != 0) else 0)
 
 
