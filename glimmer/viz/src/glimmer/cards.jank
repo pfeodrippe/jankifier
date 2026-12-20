@@ -1,0 +1,156 @@
+;; glimmer's values as cards (cards.core): renders live Muse Glimmer 1.5 30B
+;; values from `llm.core` / `glimmer.core` (pushed via `llm.cards-bridge` from a remote
+;; GPU jank nREPL, or evaluated locally):
+;;
+;;   (g/top s 10)                    top-k next tokens, a probability bar each
+;;   (g/plan m)                      52 layers: sliding RoPE (blue) vs global NoPE (orange)
+;;   (g/pieces m ids)                tokens, a chip each
+;;   (g/check-gpu s "...")           CPU vs CUDA stage-by-stage parity table
+;;   (g/trace s "l51.attn.weights")  attention matrix heatmap (cards.core's own)
+;;
+;; Above the cards: live session position, GPU status, steering status,
+;; tail of generated text, and live top-5 next-token bars.
+(ns glimmer.cards
+  (:require [clojure.string :as str]
+            [cards.core :as c]))
+
+(defn- visible [piece]
+  (-> (str piece)
+      (str/replace " " "·")
+      (str/replace "\n" "⏎")
+      (str/replace "\t" "⇥")))
+
+(defn- percent [p]
+  (str (c/fixed (* 100.0 p) 1) "%"))
+
+(defonce ^:private watched (atom {:seen nil}))
+
+(defn update-session!
+  "Updates the live session header bar from a plain EDN snapshot map
+  `{:position :context :gpu :tail :top :steering}`."
+  [snap]
+  (if (and (map? snap) (contains? snap :position))
+    (swap! watched assoc :seen snap)
+    (swap! watched assoc :seen nil))
+  nil)
+
+(c/header!
+  {:height (fn [_width] (if (:seen @watched) 136 0))
+   :draw (fn [x y width]
+           (let [seen (:seen @watched)
+                 left (* 0.58 width)
+                 top (:top seen)
+                 steer (:steering seen)]
+             (c/rect! x y (+ x width) (+ y 136) c/card 1.0 6.0)
+             (c/frame! x y (+ x width) (+ y 136) c/rule 1.0)
+             (c/text! (+ x 14) (+ y 10) c/ink c/serif
+                      (str "Glimmer 1.5 30B NVFP4: token " (:position seen) " of " (:context seen)
+                           (if (:gpu seen) " · CUDA GPU" " · CPU")
+                           (when (:active steer)
+                             (str " · steered (attn " (c/fixed (or (:attn-scale steer) 0.0) 2)
+                                  ", ffn " (c/fixed (or (:ffn-scale steer) 0.0) 2) ")"))))
+             (c/line! (+ x 14) (+ y 34) (- (+ x width) 14) (+ y 34) c/rule 1.0)
+             (let [lines (c/wrap c/mono (- left 40) (visible (:tail seen)) 40)]
+               (doseq [[i line] (map-indexed vector (take-last 4 lines))]
+                 (c/text! (+ x 14) (+ y 44 (* 20 i)) c/ink c/mono line)))
+             (if (empty? top)
+               (c/text! (+ x left) (+ y 44) c/muted c/small "no logits yet")
+               (doseq [[i row] (map-indexed vector top)]
+                 (let [ry (+ y 42 (* 17 i))
+                       bar (* (- width left 170) (:prob row))]
+                   (c/text! (+ x left) ry c/ink c/small (c/clip c/small 96 (visible (:piece row))))
+                   (c/rect! (+ x left 100) (+ ry 3) (+ x left 100 (max 1.0 bar)) (+ ry 13) c/blue 0.7 2.0)
+                   (c/text! (+ x left 106 (max 1.0 bar)) ry c/muted c/small (percent (:prob row))))))))})
+
+;; Top-k next tokens bar card
+(c/defview! :glimmer/top
+  {:shape (fn [value]
+            (when (and (sequential? value) (seq value)
+                       (every? (fn [row] (and (map? row) (contains? row :piece) (contains? row :prob))) value))
+              {:rows (vec (take 20 value)) :count (count value)}))
+   :height (fn [card _width] (* 22 (count (:rows card))))
+   :draw (fn [card x y width]
+           (doseq [[i row] (map-indexed vector (:rows card))]
+             (let [ry (+ y (* 22 i))
+                   room (- width 430)
+                   bar (max 1.0 (* room (:prob row)))]
+               (c/text! x ry c/ink c/mono (c/clip c/mono 170 (visible (:piece row))))
+               (c/rect! (+ x 180) (+ ry 3) (+ x 180 bar) (+ ry 16) c/blue 0.7 2.0)
+               (c/text! (+ x 188 bar) (+ ry 1) c/ink c/small (percent (:prob row)))
+               (c/text! (- (+ x width) 190) (+ ry 1) c/muted c/small
+                        (str "id " (:id row) "  logprob " (c/fixed (:logprob row) 3))))))})
+
+;; 52-layer architecture grid (39 sliding RoPE + 13 global NoPE every 4th layer)
+(c/defview! :glimmer/plan
+  {:shape (fn [value]
+            (when (and (sequential? value) (seq value)
+                       (every? (fn [v] (and (map? v) (contains? v :layer) (contains? v :local) (contains? v :rope-theta))) value))
+              {:layers (vec value)}))
+   :height (fn [card _width]
+             (let [rows (quot (+ (count (:layers card)) 12) 13)]
+               (+ 28 (* 30 rows) 26)))
+   :draw (fn [card x y width]
+           (let [cols 13
+                 cell (min 46.0 (/ (- width 20) cols))]
+             (c/text! x y c/muted c/small "Muse Glimmer 1.5 layers (3:1 sliding RoPE vs global NoPE)")
+             (doseq [[idx v] (map-indexed vector (:layers card))]
+               (let [col (mod idx cols)
+                     row (quot idx cols)
+                     cx (+ x (* cell col))
+                     cy (+ y 22 (* 30 row))]
+                 (c/rect! cx cy (+ cx cell -3) (+ cy 26)
+                          (if (:local v) c/blue c/orange)
+                          (if (:local v) 0.22 0.55) 3.0)
+                 (c/text! (+ cx 6) (+ cy 6) c/ink c/small (str (:layer v)))))
+             (let [rows (quot (+ (count (:layers card)) 12) 13)
+                   ly (+ y 26 (* 30 rows))]
+               (c/rect! x ly (+ x 14) (+ ly 12) c/blue 0.22 2.0)
+               (c/text! (+ x 20) (- ly 1) c/muted c/small "sliding attention (window 2048, RoPE 500k)")
+               (c/rect! (+ x 320) ly (+ x 334) (+ ly 12) c/orange 0.55 2.0)
+               (c/text! (+ x 340) (- ly 1) c/muted c/small "full global attention (NoPE)"))))})
+
+;; Token chips
+(c/defview! :glimmer/pieces
+  {:shape (fn [value]
+            (when (and (sequential? value) (seq value)
+                       (every? (fn [p] (and (map? p) (contains? p :id) (contains? p :piece) (not (contains? p :prob)))) value))
+              {:pieces (vec (take 120 value))}))
+   :height (fn [card width]
+             (let [w (max 200.0 width)]
+               (loop [ps (:pieces card) cx 0.0 rows 1]
+                 (if (empty? ps)
+                   (* 28 rows)
+                   (let [pw (+ 14.0 (c/text-width c/mono (visible (:piece (first ps)))))]
+                     (if (and (pos? cx) (> (+ cx pw) w))
+                       (recur (rest ps) (+ pw 6.0) (inc rows))
+                       (recur (rest ps) (+ cx pw 6.0) rows)))))))
+   :draw (fn [card x y width]
+           (loop [ps (:pieces card) cx 0.0 row 0]
+             (when (seq ps)
+               (let [p (first ps)
+                     txt (visible (:piece p))
+                     pw (+ 14.0 (c/text-width c/mono txt))
+                     [nx nrow] (if (and (pos? cx) (> (+ cx pw) width)) [0.0 (inc row)] [cx row])
+                     ry (+ y (* 28 nrow))]
+                 (c/rect! (+ x nx) ry (+ x nx pw) (+ ry 22) c/blue 0.14 4.0)
+                 (c/text! (+ x nx 7) (+ ry 3) c/ink c/mono txt)
+                 (recur (rest ps) (+ nx pw 6.0) nrow)))))})
+
+;; check-gpu stage parity table
+(c/defview! :glimmer/check-gpu
+  {:shape (fn [value]
+            (when (and (map? value) (contains? value :ok) (contains? value :rows)
+                       (every? (fn [r] (and (map? r) (contains? r :cosine) (contains? r :max-abs))) (:rows value)))
+              value))
+   :height (fn [card _width] (+ 30 (* 20 (min 20 (count (:rows card))))))
+   :draw (fn [card x y width]
+           (c/text! x y (if (:ok card) c/ink c/orange) c/mono-bold
+                    (str "check-gpu: " (if (:ok card) "PASS" "DIFF")
+                         "  compared=" (:compared card) "  beyond=" (:beyond card)))
+           (doseq [[i r] (map-indexed vector (take 20 (:rows card)))]
+             (let [ry (+ y 26 (* 20 i))]
+               (c/text! x ry (if (:ok r) c/ink c/orange) c/small
+                        (str "layer " (:layer r) "  " (:field r)
+                             "  cos=" (c/fixed (:cosine r) 6)
+                             "  max=" (c/fixed (:max-abs r) 5)
+                             "  mean=" (c/fixed (:mean-abs r) 5))))))})

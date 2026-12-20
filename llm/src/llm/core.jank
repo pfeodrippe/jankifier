@@ -1,0 +1,378 @@
+(ns llm.core
+  "Unified in-process LLM engine interface for jankifier.
+
+  Provides one model-agnostic API (`open`, `session`, `eval!`, `top`, `sample`,
+  `generate!`, `trace!`, `trace`, `steer!`, `ablate!`, `check-gpu`, `plan`,
+  `tensors`, `tensor-values`, `config`, ...) across every registered native
+  engine (`:inkling` for Inkling 2 Mini / Metal, `:glimmer` for Muse Glimmer
+  1.5 30B NVFP4 / CUDA, or any future model backend).
+
+  Usage:
+    (require '[llm.core :as llm])
+    (def m (llm/open \"/path/to/model.glim\"))   ;; or model.ink — auto-detected!
+    (def s (llm/session m 16384))
+    (llm/eval! s \"The capital of France is\")
+    (llm/top s 10)
+    (llm/trace! s true)
+    (llm/steer! s \"/path/to/dir.f32\" {:attn 0.3 :ffn 0.2})
+
+  Models from different engines can coexist in the same REPL, and `harness.core`
+  runs identically on any backend."
+  (:refer-clojure :exclude [reset!])
+  (:require [clojure.string :as str]))
+
+(cpp/raw "
+#include <fstream>
+#include <string>
+
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+namespace jankifier::llm_native
+{
+  inline jank::runtime::object_ref read_magic(jank::runtime::object_ref path_o)
+  {
+    auto ps = path_o.to_string();
+    std::ifstream in(std::string(ps.data(), ps.size()), std::ios::binary);
+    if(!in) return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+    char buf[8]{};
+    in.read(buf, 8);
+    auto n = static_cast<size_t>(in.gcount());
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(jtl::immutable_string(buf, n));
+  }
+}
+")
+
+;; Registry of loaded backends: keyword -> backend map.
+(defonce backends (atom {}))
+
+;; Default namespace loaders for built-in engines, loaded lazily on first `open`.
+(defonce backend-loaders
+  (atom {:glimmer 'glimmer.core
+         :inkling 'inkling.core}))
+
+(defn register-backend!
+  "Registers a model engine backend under keyword `id`.
+  `spec` is a map of engine functions (`:open`, `:model?`, `:session?`,
+  `:session`, `:eval!`, `:top`, `:sample`, ...) plus `:protocol` (`:inkling`,
+  `:glimmer`, etc.)."
+  [id spec]
+  (swap! backends assoc (keyword id) (assoc spec :id (keyword id)))
+  (keyword id))
+
+(defn- ns-fn [ns-sym fn-name]
+  (when-let [v (ns-resolve ns-sym (symbol fn-name))]
+    @v))
+
+(defn- build-spec-from-ns
+  "Builds a backend dispatch spec from a namespace that follows the standard
+  inkling.core / glimmer.core API."
+  [id ns-sym protocol]
+  (let [f (fn [name] (ns-fn ns-sym name))]
+    {:id id
+     :ns ns-sym
+     :protocol protocol
+     :convert! (f "convert!")
+     :open (f "open")
+     :close! (f "close!")
+     :model-ptr (f "model-ptr")
+     :model? (f "model?")
+     :path (f "path")
+     :config (f "config")
+     :plan (f "plan")
+     :tensors (f "tensors")
+     :tensor (f "tensor")
+     :tensor-values (f "tensor-values")
+     :layer (f "layer")
+     :options (f "options")
+     :set-option! (f "set-option!")
+     :tokenize (f "tokenize")
+     :detokenize (f "detokenize")
+     :token-id (f "token-id")
+     :pieces (f "pieces")
+     :session (f "session")
+     :free! (f "free!")
+     :session-ptr (f "session-ptr")
+     :used-session! (f "used-session!")
+     :eval! (f "eval!")
+     :eval-batch! (f "eval-batch!")
+     :reset! (f "reset!")
+     :session? (f "session?")
+     :info (f "info")
+     :tail (f "tail")
+     :copy! (f "copy!")
+     :position (f "position")
+     :tokens (f "tokens")
+     :logits (f "logits")
+     :top (f "top")
+     :logprob (f "logprob")
+     :sample (f "sample")
+     :speculate! (f "speculate!")
+     :draft-model! (f "draft-model!")
+     :truncate! (f "truncate!")
+     :trace! (f "trace!")
+     :traces (f "traces")
+     :trace (f "trace")
+     :cache (f "cache")
+     :check-gpu (f "check-gpu")
+     :capture! (f "capture!")
+     :capture-info (f "capture-info")
+     :captured (f "captured")
+     :steer! (f "steer!")
+     :add-steering! (f "add-steering!")
+     :scale-steering! (f "scale-steering!")
+     :set-steering-scales! (f "set-steering-scales!")
+     :clear-steering! (f "clear-steering!")
+     :steering (f "steering")
+     :routing (f "routing")
+     :record! (f "record!")
+     :events (f "events")
+     :ablate! (f "ablate!")
+     :ablations (f "ablations")
+     :ban-experts! (f "ban-experts!")
+     :generate! (f "generate!")
+     :generate-batch! (f "generate-batch!")}))
+
+(defn ensure-backend!
+  "Ensures backend `id` is loaded and registered, requiring its namespace lazily."
+  [id]
+  (let [k (keyword id)]
+    (or (get @backends k)
+        (if-let [ns-sym (get @backend-loaders k)]
+          (do
+            (require ns-sym)
+            (or (get @backends k)
+                (do
+                  (register-backend! k (build-spec-from-ns k ns-sym k))
+                  (get @backends k))))
+          (throw (ex-info (str "llm.core: unknown backend " k) {:backend k :registered (keys @backends)}))))))
+
+(defn- sync-loaded-backends!
+  "Auto-registers any built-in backend namespace already loaded in the REPL
+  (e.g. if the user opened a model directly via `inkling.core/open` or
+  `glimmer.core/open` and then passed it to `jankifier.llm` or `harness.core`)."
+  []
+  (doseq [[k ns-sym] @backend-loaders]
+    (when (and (not (contains? @backends k))
+               (find-ns ns-sym))
+      (register-backend! k (build-spec-from-ns k ns-sym k)))))
+
+(defn detect-backend
+  "Infers backend keyword from a model file's magic bytes or extension."
+  [path]
+  (let [p (str path)
+        magic (str (cpp/jankifier.llm_native.read_magic p))]
+    (cond
+      (= magic "GLIMMER1") :glimmer
+      (str/ends-with? p ".glim") :glimmer
+      (str/starts-with? magic "INK") :inkling
+      (str/ends-with? p ".ink") :inkling
+      :else (throw (ex-info (str "llm.core: cannot auto-detect model backend for " p
+                                 " (pass {:backend :glimmer|:inkling})")
+                            {:path p :magic magic})))))
+
+(defn- find-backend
+  "Returns the registered backend spec owning model or session `x`, or nil."
+  [x]
+  (when (some? x)
+    (sync-loaded-backends!)
+    (some (fn [[_ b]]
+            (when (or (when-let [mp (:model? b)] (try (mp x) (catch jank.runtime.object_ref _ false)))
+                      (when-let [sp (:session? b)] (try (sp x) (catch jank.runtime.object_ref _ false))))
+              b))
+          @backends)))
+
+(defn- require-backend [x op]
+  (or (find-backend x)
+      (throw (ex-info (str "llm.core/" (name op) ": not a model or session from any registered backend")
+                      {:op op :registered (keys @backends)}))))
+
+(defn- call-op [x op & args]
+  (let [b (require-backend x op)
+        f (get b op)]
+    (when-not f
+      (throw (ex-info (str "llm.core/" (name op) " is not supported by backend " (:id b))
+                      {:op op :backend (:id b)})))
+    (apply f x args)))
+
+;; Discovery & metadata
+
+(defn backend-id
+  "Returns the backend keyword (`:glimmer`, `:inkling`, ...) for model or session `x`."
+  [x]
+  (:id (find-backend x)))
+
+(defn protocol
+  "Returns the chat/tool framing protocol keyword (`:inkling`, `:glimmer`, ...) for `x`."
+  [x]
+  (:protocol (find-backend x)))
+
+(defn model?
+  "True if `x` is an open model from any registered backend."
+  [x]
+  (boolean
+    (when (some? x)
+      (sync-loaded-backends!)
+      (some (fn [[_ b]]
+              (when-let [mp (:model? b)]
+                (try (mp x) (catch jank.runtime.object_ref _ false))))
+            @backends))))
+
+(defn session?
+  "True if `x` is a live session from any registered backend."
+  [x]
+  (boolean
+    (when (some? x)
+      (sync-loaded-backends!)
+      (some (fn [[_ b]]
+              (when-let [sp (:session? b)]
+                (try (sp x) (catch jank.runtime.object_ref _ false))))
+            @backends))))
+
+;; Model lifecycle & inspection
+
+(defn convert!
+  "Converts a checkpoint into a native model file. Infers backend from `out`
+  extension (`.glim` / `.ink`) unless `{:backend k}` is given."
+  ([source out] (convert! source out {}))
+  ([source out {:keys [backend]}]
+   (let [k (or backend
+               (cond
+                 (str/ends-with? (str out) ".glim") :glimmer
+                 (str/ends-with? (str out) ".ink") :inkling
+                 :else (throw (ex-info "jankifier.llm/convert!: specify :backend or use .glim/.ink output"
+                                       {:out out}))))
+         b (ensure-backend! k)]
+     ((:convert! b) (str source) (str out)))))
+
+(defn open
+  "Opens a model file, auto-detecting its engine backend from file magic / extension
+  (or using `{:backend :glimmer|:inkling}`). Returns the native model handle."
+  ([path] (open path {}))
+  ([path {:keys [backend]}]
+   (let [k (or backend (detect-backend path))
+         b (ensure-backend! k)]
+     ((:open b) (str path)))))
+
+(defn close! [m] (call-op m :close!))
+(defn model-ptr [m] (call-op m :model-ptr))
+(defn path [m] (call-op m :path))
+(defn config [m] (call-op m :config))
+(defn plan [m] (call-op m :plan))
+(defn tensors [m] (call-op m :tensors))
+(defn tensor [m name] (call-op m :tensor name))
+(defn tensor-values
+  ([m name n] (call-op m :tensor-values name n))
+  ([m name start n] (call-op m :tensor-values name start n)))
+(defn layer [m index] (call-op m :layer index))
+(defn options [m] (call-op m :options))
+(defn set-option! [m k v] (call-op m :set-option! k v))
+
+;; Tokenizer
+
+(defn tokenize
+  ([m text] (call-op m :tokenize text))
+  ([m text special?] (call-op m :tokenize text special?)))
+(defn detokenize [m ids] (call-op m :detokenize ids))
+(defn token-id [m piece] (call-op m :token-id piece))
+(defn pieces [m ids] (call-op m :pieces ids))
+
+;; Sessions & evaluation
+
+(defn session
+  ([m] (call-op m :session))
+  ([m context] (call-op m :session context)))
+(defn free! [s] (call-op s :free!))
+(defn session-ptr [s] (call-op s :session-ptr))
+
+(defn used-session!
+  "Returns and clears the session last touched on this thread across any loaded backend."
+  []
+  (sync-loaded-backends!)
+  (some (fn [[_ b]]
+          (when-let [f (:used-session! b)]
+            (f)))
+        @backends))
+
+(defn eval! [s ids-or-text] (call-op s :eval! ids-or-text))
+(defn eval-batch! [sessions ids-list]
+  (when (seq sessions)
+    (let [b (require-backend (first sessions) :eval-batch!)]
+      (if-let [f (:eval-batch! b)]
+        (f sessions ids-list)
+        (doseq [[s ids] (map vector sessions ids-list)]
+          (eval! s ids))))))
+(defn reset! [s] (call-op s :reset!))
+(defn info [s] (call-op s :info))
+(defn tail [s n] (call-op s :tail n))
+(defn copy! [dst src] (call-op dst :copy! src))
+(defn position [s] (call-op s :position))
+(defn tokens [s] (call-op s :tokens))
+(defn logits [s] (call-op s :logits))
+(defn top
+  ([s] (call-op s :top))
+  ([s n] (call-op s :top n)))
+(defn logprob [s id] (call-op s :logprob id))
+(defn sample
+  ([s] (call-op s :sample))
+  ([s opts] (call-op s :sample opts)))
+(defn truncate! [s pos] (call-op s :truncate! pos))
+
+(defn supports?
+  "True if model or session `x`'s backend implements capability keyword `op`."
+  [x op]
+  (boolean (get (find-backend x) op)))
+
+(defn speculate!
+  "Speculative decoding if supported by `s`'s backend; otherwise samples and evaluates 1 token."
+  ([s] (speculate! s {}))
+  ([s opts]
+   (let [b (require-backend s :speculate!)]
+     (if-let [f (:speculate! b)]
+       (f s opts)
+       (let [id (sample s opts)]
+         (eval! s [id])
+         [id])))))
+
+(defn draft-model!
+  "Enables a draft model on `s` if supported by its backend (no-op otherwise)."
+  [s depth]
+  (let [b (require-backend s :draft-model!)]
+    (when-let [f (:draft-model! b)]
+      (f s depth))))
+
+;; Introspection, tracing, steering, ablations & parity
+
+(defn trace! [s on?] (call-op s :trace! on?))
+(defn traces [s] (call-op s :traces))
+(defn trace
+  ([s name] (call-op s :trace name))
+  ([s name opts] (call-op s :trace name opts)))
+(defn cache [s & args] (apply call-op s :cache args))
+(defn check-gpu [s ids-or-text] (call-op s :check-gpu ids-or-text))
+(defn capture! [s & args] (apply call-op s :capture! args))
+(defn capture-info [s] (call-op s :capture-info))
+(defn captured [s & args] (apply call-op s :captured args))
+
+(defn steer!
+  ([s path] (call-op s :steer! path))
+  ([s path opts] (call-op s :steer! path opts)))
+(defn add-steering!
+  ([s path] (call-op s :add-steering! path))
+  ([s path opts] (call-op s :add-steering! path opts)))
+(defn scale-steering! [s factor] (call-op s :scale-steering! factor))
+(defn set-steering-scales! [s opts] (call-op s :set-steering-scales! opts))
+(defn clear-steering! [s] (call-op s :clear-steering!))
+(defn steering [s] (call-op s :steering))
+
+(defn routing [s] (call-op s :routing))
+(defn record! [s on?] (call-op s :record! on?))
+(defn events [s] (call-op s :events))
+
+(defn ablate! [m layer parts] (call-op m :ablate! layer parts))
+(defn ablations [m] (call-op m :ablations))
+(defn ban-experts! [m layer experts] (call-op m :ban-experts! layer experts))
+
+(defn generate!
+  ([s n] (call-op s :generate! n))
+  ([s n opts] (call-op s :generate! n opts)))

@@ -31,7 +31,7 @@
 (ns harness.core
   (:refer-clojure :exclude [agent])
   (:require [clojure.string :as str]
-            [inkling.core :as ink]
+            [llm.core :as llm]
             [harness.json :as json]
             ;; A large stack for a tool's call (the window library's part that needs no window).
             [jankifier.repl :as repl]))
@@ -127,6 +127,10 @@
    :call-text "<|content_invoke_tool_text|>" :tool-error "<|content_tool_error|>"
    :end "<|end_message|>" :end-turn "<|content_model_end_sampling|>"})
 
+(def ^:private glimmer-pieces
+  {:bos "<|begin_of_text|>" :start "<|start|>" :msg "<|message|>"
+   :eom "<|eom|>" :eot "<|eot|>" :eos "<|end_of_text|>"})
+
 (def efforts
   "Thinking effort by name, as the model's publisher writes it."
   {:none "0" :minimal "0.1" :low "0.2" :medium "0.7" :high "0.9" :max "0.99"})
@@ -134,17 +138,74 @@
 (defn- plain
   "A text's tokens, none of them special: a special token's spelling in it is text."
   [m text]
-  (vec (ink/tokenize m (str text) false)))
+  (vec (llm/tokenize m (str text) false)))
+
+(defn- opt-tok [ids k]
+  (let [id (get ids k)]
+    (when (and id (>= id 0)) [id])))
+
+(defn- glimmer-tools-prompt
+  "Formats `tools` in Muse Glimmer 1.5's native `<atem:function_calls>` schema."
+  [tools]
+  (when (seq tools)
+    (str "\n\nYou have access to the following tools. To call a tool, emit:\n"
+         "<atem:function_calls>\n"
+         "<atem:invoke name=\"TOOL_NAME\">\n"
+         "<atem:parameter name=\"PARAM_NAME\">VALUE</atem:parameter>\n"
+         "</atem:invoke>\n"
+         "</atem:function_calls>\n\nAvailable tools:\n"
+         (str/join "\n"
+                   (map (fn [t]
+                          (str "- " (:name t) ": " (:doc t)
+                               " params=" (json/write (:params t))))
+                        tools)))))
+
+(defn- parse-atem-calls
+  "Extracts `<atem:function_calls>...</atem:function_calls>` invocations from
+  a Muse Glimmer reply into {:visible text :calls [{:kind :call :name :text}]}."
+  [text]
+  (let [s (str text)
+        blocks (re-seq #"<atem:function_calls>([\s\S]*?)</atem:function_calls>" s)
+        visible (str/trim (str/replace s #"<atem:function_calls>[\s\S]*?</atem:function_calls>" ""))
+        calls (vec
+                (for [[_ body] blocks
+                      [_ tool-name inv-body] (re-seq #"<atem:invoke\s+name=\"([^\"]+)\">([\s\S]*?)</atem:invoke>" body)]
+                  (let [params (into {}
+                                     (for [[_ k v] (re-seq #"<atem:parameter\s+name=\"([^\"]+)\">([\s\S]*?)</atem:parameter>" inv-body)]
+                                       [(keyword k)
+                                        (try (json/read v)
+                                             (catch jank.runtime.object_ref _ v)
+                                             (catch cpp/std.exception _ v))]))]
+                    {:kind :call
+                     :name tool-name
+                     :text (json/write {:name tool-name :args params})})))]
+    {:visible visible :calls calls}))
 
 (defn- frame
-  "A frame's tokens: who speaks, a name after it or nil, the kind of content, the content."
+  "A frame's tokens: who speaks, a name after it or nil, the kind of content, the content.
+  Dispatches on the agent's model protocol (`:inkling` or `:glimmer`)."
   [a role named kind text]
-  (let [{:keys [model ids]} a]
-    (vec (concat [(get ids role)]
-                 (when (seq named) (plain model named))
-                 [(get ids kind)]
-                 (plain model text)
-                 [(get ids :end)]))))
+  (let [{:keys [model ids protocol]} a]
+    (if (= protocol :glimmer)
+      (let [header (case role
+                     :system "system"
+                     :user "user"
+                     :tool "tool"
+                     :model (if (= kind :thinking) "assistant to=self" "assistant")
+                     (name role))
+            body (if (and (= role :tool) (seq named))
+                   (str named ": " text)
+                   (str text))]
+        (vec (concat (opt-tok ids :start)
+                     (plain model header)
+                     (opt-tok ids :msg)
+                     (plain model body)
+                     (opt-tok ids :eom))))
+      (vec (concat [(get ids role)]
+                   (when (seq named) (plain model named))
+                   [(get ids kind)]
+                   (plain model text)
+                   [(get ids :end)])))))
 
 ;; The agent a tool is running for: a tool, or code the eval tool evaluates, finds the
 ;; conversation it is part of with (h/me).
@@ -167,8 +228,8 @@
     (let [opts {:attn (get steering :attn 0.0)
                 :ffn (get steering :ffn 0.0)}]
       (if add?
-        (ink/add-steering! s file opts)
-        (ink/steer! s file opts)))))
+        (llm/add-steering! s file opts)
+        (llm/steer! s file opts)))))
 
 (defn- use-steering!
   "Applies an agent's :steering to a session: one direction map, or a vector of
@@ -176,8 +237,8 @@
   [s steering]
   (when s
     (cond
-      (nil? steering) (ink/clear-steering! s)
-      (vector? steering) (do (ink/clear-steering! s)
+      (nil? steering) (llm/clear-steering! s)
+      (vector? steering) (do (llm/clear-steering! s)
                              (doseq [one steering] (apply-steering! s one true)))
       :else (apply-steering! s steering false))))
 
@@ -227,11 +288,13 @@
               obligations max-checks compact-reserve compact-keep draft summary-result-chars
               summary-thinking-chars remind] :as opts}]
    (let [tools (mapv tool tools)
-         ids (into {} (map (fn [[k piece]] [k (ink/token-id m piece)]) pieces))
+         protocol (or (llm/protocol m) :inkling)
+         piece-map (if (= protocol :glimmer) glimmer-pieces pieces)
+         ids (into {} (map (fn [[k piece]] [k (llm/token-id m piece)]) piece-map))
          size (or context 16384)
-         s (ink/session m size)
+         s (llm/session m size)
          _ (use-steering! s steering)
-         a {:model m :session s :ids ids
+         a {:model m :session s :ids ids :protocol protocol
             :tools tools
             :effort (get efforts (or effort :high) (str effort))
             :sampling (or sampling {})
@@ -244,7 +307,9 @@
             :max-checks (or max-checks 6)
             :remind remind
             :compact (if (contains? opts :compact) (:compact opts) summarize)
-            :draft (if (contains? opts :draft) draft {:least 6 :most 15})
+            :draft (if (contains? opts :draft)
+                     draft
+                     (when (llm/supports? m :speculate!) {:least 6 :most 15}))
             :compact-reserve (or compact-reserve
                                  (long (min (* 0.25 size) (max 16384.0 (* 0.15 size)))))
             :compact-keep (or compact-keep (long (min 15000.0 (* 0.2 size))))
@@ -258,16 +323,21 @@
             :generated 0 :seconds 0.0
             ;; When the agent was made: an entry's times are seconds since then.
             :born (cpp/harness.seconds)}
-         start (vec (concat (when (seq tools)
-                              (frame a :system "tool_declare" :xml (json/write (mapv declared tools))))
-                            (when (seq system)
-                              (frame a :system nil :text system))))]
+         start (if (= protocol :glimmer)
+                 (let [sys-text (str (or system "") (glimmer-tools-prompt tools))]
+                   (vec (concat (opt-tok ids :bos)
+                                (when (seq sys-text)
+                                  (frame a :system nil :text sys-text)))))
+                 (vec (concat (when (seq tools)
+                                (frame a :system "tool_declare" :xml (json/write (mapv declared tools))))
+                              (when (seq system)
+                                (frame a :system nil :text system)))))]
      ;; The draft model reads the hidden states of every token evaluated from now on.
      (when-let [depth (:model (:draft a))]
-       (ink/draft-model! s depth))
+       (llm/draft-model! s depth))
      (when (seq start)
-       (ink/eval! s start))
-     (atom (assoc a :effort-said false :start start)))))
+       (llm/eval! s start))
+     (atom (assoc a :effort-said (= protocol :glimmer) :start start)))))
 
 (defn steer!
   "Sets the agent's steering now and keeps it for the session a compaction makes:
@@ -317,10 +387,10 @@
     (deref turn))
   (when-let [c (:compaction @a)]
     (when-let [s (:session @c)]
-      (ink/free! s))
+      (llm/free! s))
     (swap! a assoc :compaction nil))
-  (when (ink/session? (:session @a))
-    (ink/free! (:session @a)))
+  (when (llm/session? (:session @a))
+    (llm/free! (:session @a)))
   nil)
 
 (defn- clock
@@ -387,6 +457,126 @@
               (some (fn [[_ k]] (>= k (* 0.4 (count words)))) (frequencies (map str/lower-case words)))))))
     (catch :default _ false)))
 
+(defn- speak-glimmer!
+  "Muse Glimmer 1.5 generation: prompts `<|start|>assistant` (allowing optional
+  ` to=self<|message|>...<|eom|>` thinking followed by `<|start|>assistant<|message|>...<|eom|>`),
+  and parses `<atem:function_calls>` blocks into `:call` frames."
+  [a]
+  (let [{:keys [model session ids sampling max-tokens max-thinking]} @a
+        m model
+        s session
+        max-thinking (or max-thinking 1536)
+        start-id (get ids :start)
+        msg-id (get ids :msg)
+        eom-id (get ids :eom)
+        eot-id (get ids :eot)
+        eos-id (get ids :eos)
+        room (- (:context (llm/info s)) 8)
+        seed (get sampling :seed 1)
+        began (cpp/harness.seconds)
+        opened-at (atom (clock a))
+        shown (atom [0 ""])
+        done (fn [frames why n]
+               (swap! a (fn [v] (assoc v :live nil
+                                       :generated (+ (:generated v) n)
+                                       :seconds (+ (:seconds v) (- (cpp/harness.seconds) began)))))
+               [frames why])
+        effort (:effort @a)
+        skip-think? (or (= effort :none) (= effort "0") (= effort 0))
+        has-tools? (boolean (seq (:tools @a)))
+        ;; Seed `<|start|>assistant` (or `assistant<|message|>` when :effort :none).
+        ;; Avoid forcing `to=user` when tools are present so the model emits `<atem:function_calls>`.
+        hdr-text (if has-tools? "assistant" "assistant to=user")
+        prefix (if skip-think?
+                 (vec (concat (opt-tok ids :start) (plain m hdr-text) (opt-tok ids :msg)))
+                 (vec (concat (opt-tok ids :start) (plain m "assistant"))))
+        init-where (if skip-think? :body :header)
+        init-header (if skip-think? :text [])]
+    (when (< (+ (llm/position s) (count prefix)) room)
+      (llm/eval! s prefix))
+    (when skip-think?
+      (swap! a assoc :state :text :live {:kind :text :name "" :text ""}))
+    (loop [n 0 where init-where header init-header body [] frames []]
+      (cond
+        (:stop @a) (done frames :stopped n)
+        (>= n max-tokens)
+        (let [frames (if (and (= where :body) (seq body))
+                       (let [kind (if (keyword? header) header :text)
+                             text (llm/detokenize m body)
+                             {:keys [visible calls]} (if (= kind :text) (parse-atem-calls text) {:visible text :calls []})
+                             frames (if (seq visible)
+                                      (conj frames (wrote! a {:kind kind :name "" :text visible :partial true
+                                                              :began (or @opened-at (clock a)) :ended (clock a)}))
+                                      frames)]
+                         (into frames (map (fn [c] (assoc c :began (or @opened-at (clock a)) :ended (clock a))) calls)))
+                       frames)]
+          (done frames :limit n))
+        (>= (llm/position s) room) (done frames :context n)
+        :else
+        (let [id (llm/sample s (assoc sampling :seed (+ seed n)))]
+          (llm/eval! s [id])
+          (cond
+            (and (>= eos-id 0) (= id eos-id))
+            (done frames :end-turn (inc n))
+
+            (and (= where :header) (>= msg-id 0) (= id msg-id))
+            (let [hdr-str (str/trim (llm/detokenize m header))
+                  kind (if (str/includes? hdr-str "to=self") :thinking :text)]
+              (reset! opened-at (clock a))
+              (reset! shown [0 ""])
+              (swap! a assoc :state kind :live {:kind kind :name "" :text ""})
+              (recur (inc n) :body kind [] frames))
+
+            (or (and (>= eom-id 0) (= id eom-id))
+                (and (>= eot-id 0) (= id eot-id)))
+            (let [kind (if (= where :body) (if (keyword? header) header :text) :text)
+                  text (llm/detokenize m body)
+                  t0 (or @opened-at (clock a))
+                  t1 (clock a)]
+              (if (= kind :thinking)
+                (let [tf (wrote! a {:kind :thinking :name "" :text text :began t0 :ended t1})
+                      next-pfx (vec (concat (opt-tok ids :start) (plain m hdr-text) (opt-tok ids :msg)))]
+                  (when (< (+ (llm/position s) (count next-pfx)) room)
+                    (llm/eval! s next-pfx))
+                  (reset! opened-at (clock a))
+                  (reset! shown [0 ""])
+                  (swap! a assoc :state :text :live {:kind :text :name "" :text ""})
+                  (recur (inc n) :body :text [] (conj frames tf)))
+                (let [{:keys [visible calls]} (parse-atem-calls text)
+                      frames (if (seq visible)
+                               (conj frames (wrote! a {:kind :text :name "" :text visible :began t0 :ended t1}))
+                               frames)
+                      frames (into frames (map (fn [c] (assoc c :began t0 :ended t1)) calls))]
+                  (done frames :end-turn (inc n)))))
+
+            (= where :header)
+            (recur (inc n) :header (conj header id) [] frames)
+
+            :else
+            (let [kind (if (keyword? header) header :text)
+                  body (conj body id)]
+              (if (and (= kind :thinking)
+                       (or (>= (count body) max-thinking)
+                           (and (zero? (mod (count body) 32)) (repeating? (second @shown)))))
+                (do
+                  (when (>= eom-id 0) (llm/eval! s [eom-id]))
+                  (let [tf (wrote! a {:kind :thinking :name "" :text (llm/detokenize m body) :cut true
+                                      :began (or @opened-at (clock a)) :ended (clock a)})
+                        next-pfx (vec (concat (opt-tok ids :start) (plain m hdr-text) (opt-tok ids :msg)))]
+                    (when (< (+ (llm/position s) (count next-pfx)) room)
+                      (llm/eval! s next-pfx))
+                    (reset! opened-at (clock a))
+                    (reset! shown [0 ""])
+                    (swap! a assoc :state :text :live {:kind :text :name "" :text ""})
+                    (recur (inc n) :body :text [] (conj frames tf))))
+                (do
+                  (when (zero? (mod (count body) 4))
+                    (let [[k text] @shown
+                          text (str text (llm/detokenize m (subvec body k)))]
+                      (reset! shown [(count body) text])
+                      (swap! a assoc :live {:kind kind :name "" :text text})))
+                  (recur (inc n) :body kind body frames))))))))))
+
 (defn- speak!
   "The model's frames from where the session is, until its turn ends: a token sampled, then
   evaluated, one at a time. Returns [frames why]: frames are {:kind :name :text} (kinds
@@ -394,125 +584,127 @@
   :end-turn, :limit (the step's tokens ran out), :context (the session is full) or
   :stopped."
   [a]
-  (let [{:keys [model session ids sampling max-tokens max-thinking draft]} @a
-        m model
-        s session
-        max-thinking (or max-thinking 1536)
-        content {(get ids :text) :text (get ids :thinking) :thinking (get ids :call) :call
-                 (get ids :call-text) :call-text (get ids :tool-error) :tool-error}
-        opens (get ids :model)
-        closes (get ids :end)
-        ends (get ids :end-turn)
-        room (- (:context (ink/info s)) 8)
-        seed (get sampling :seed 1)
-        began (cpp/harness.seconds)
-        ;; When the frame being made was opened (seconds since the agent was made).
-        opened-at (atom nil)
-        ;; The frame being made as text, for :live: [tokens already in it, the text]. Only
-        ;; the tokens added since are turned into text (tokens are pieces of bytes, so the
-        ;; pieces appended are the whole's text): the whole frame every few tokens would
-        ;; cost the square of its length, which thousands of tokens of thinking make slow.
-        shown (atom [0 ""])
-        made (fn [kind header body]
-               {:kind kind
-                :name (str/trim (ink/detokenize m header))
-                :text (ink/detokenize m body)
-                :began (or @opened-at (clock a))
-                :ended (clock a)})
-        done (fn [frames why n]
-               (swap! a (fn [v] (assoc v :live nil
-                                       :generated (+ (:generated v) n)
-                                       :seconds (+ (:seconds v) (- (cpp/harness.seconds) began)))))
-               [frames why])
-        ;; Cut short: the frame being made is kept as far as it got (:partial), and the
-        ;; session is left well formed, the frame and the turn closed, so that the
-        ;; conversation can go on.
-        ;; Tokens drafted, checked and evaluated, not yet taken by the loop: dropped from
-        ;; the session (rolled back) before the loop stops or puts a token of its own.
-        queue (atom [])
-        unqueue! (fn []
-                   (when (seq @queue)
-                     (ink/truncate! s (- (ink/position s) (count @queue)))
-                     (reset! queue [])))
-        next-id (fn [n]
-                  (if (seq @queue)
-                    (let [id (first @queue)]
-                      (swap! queue (fn [q] (vec (rest q))))
-                      id)
-                    (let [ids (if draft
-                                (ink/speculate! s (merge sampling draft
-                                                         {:seed (+ seed n)
-                                                          :limit (max 1 (min 16 (- max-tokens n)))}))
-                                (let [id (ink/sample s (assoc sampling :seed (+ seed n)))]
-                                  (ink/eval! s [id])
-                                  [id]))]
-                      (reset! queue (vec (rest ids)))
-                      (first ids))))
-        cut (fn [frames why n where kind header body]
-              (unqueue!)
-              (when (< (+ (ink/position s) 2) (:context (ink/info s)))
-                (ink/eval! s (if (= where :between) [ends] [closes ends])))
-              (done (if (and (= where :body) (seq body))
-                      (conj frames (wrote! a (assoc (made kind header body) :partial true)))
-                      frames)
-                    why n))]
-    ;; where: :between frames, :header (after <|message_model|>: a tool's name), :body.
-    (loop [n 0 where :between kind nil header [] body [] frames []]
-      (cond
-        (:stop @a) (cut frames :stopped n where kind header body)
-        (>= n max-tokens) (cut frames :limit n where kind header body)
-        (>= (- (ink/position s) (count @queue)) room) (cut frames :context n where kind header body)
+  (if (= (:protocol @a) :glimmer)
+    (speak-glimmer! a)
+    (let [{:keys [model session ids sampling max-tokens max-thinking draft]} @a
+          m model
+          s session
+          max-thinking (or max-thinking 1536)
+          content {(get ids :text) :text (get ids :thinking) :thinking (get ids :call) :call
+                   (get ids :call-text) :call-text (get ids :tool-error) :tool-error}
+          opens (get ids :model)
+          closes (get ids :end)
+          ends (get ids :end-turn)
+          room (- (:context (llm/info s)) 8)
+          seed (get sampling :seed 1)
+          began (cpp/harness.seconds)
+          ;; When the frame being made was opened (seconds since the agent was made).
+          opened-at (atom nil)
+          ;; The frame being made as text, for :live: [tokens already in it, the text]. Only
+          ;; the tokens added since are turned into text (tokens are pieces of bytes, so the
+          ;; pieces appended are the whole's text): the whole frame every few tokens would
+          ;; cost the square of its length, which thousands of tokens of thinking make slow.
+          shown (atom [0 ""])
+          made (fn [kind header body]
+                 {:kind kind
+                  :name (str/trim (llm/detokenize m header))
+                  :text (llm/detokenize m body)
+                  :began (or @opened-at (clock a))
+                  :ended (clock a)})
+          done (fn [frames why n]
+                 (swap! a (fn [v] (assoc v :live nil
+                                         :generated (+ (:generated v) n)
+                                         :seconds (+ (:seconds v) (- (cpp/harness.seconds) began)))))
+                 [frames why])
+          ;; Cut short: the frame being made is kept as far as it got (:partial), and the
+          ;; session is left well formed, the frame and the turn closed, so that the
+          ;; conversation can go on.
+          ;; Tokens drafted, checked and evaluated, not yet taken by the loop: dropped from
+          ;; the session (rolled back) before the loop stops or puts a token of its own.
+          queue (atom [])
+          unqueue! (fn []
+                     (when (seq @queue)
+                       (llm/truncate! s (- (llm/position s) (count @queue)))
+                       (reset! queue [])))
+          next-id (fn [n]
+                    (if (seq @queue)
+                      (let [id (first @queue)]
+                        (swap! queue (fn [q] (vec (rest q))))
+                        id)
+                      (let [ids (if draft
+                                  (llm/speculate! s (merge sampling draft
+                                                           {:seed (+ seed n)
+                                                            :limit (max 1 (min 16 (- max-tokens n)))}))
+                                  (let [id (llm/sample s (assoc sampling :seed (+ seed n)))]
+                                    (llm/eval! s [id])
+                                    [id]))]
+                        (reset! queue (vec (rest ids)))
+                        (first ids))))
+          cut (fn [frames why n where kind header body]
+                (unqueue!)
+                (when (< (+ (llm/position s) 2) (:context (llm/info s)))
+                  (llm/eval! s (if (= where :between) [ends] [closes ends])))
+                (done (if (and (= where :body) (seq body))
+                        (conj frames (wrote! a (assoc (made kind header body) :partial true)))
+                        frames)
+                      why n))]
+      ;; where: :between frames, :header (after <|message_model|>: a tool's name), :body.
+      (loop [n 0 where :between kind nil header [] body [] frames []]
+        (cond
+          (:stop @a) (cut frames :stopped n where kind header body)
+          (>= n max-tokens) (cut frames :limit n where kind header body)
+          (>= (- (llm/position s) (count @queue)) room) (cut frames :context n where kind header body)
 
-        ;; Thinking that goes on and on (the model can circle around a detail for a whole
-        ;; step and never act), or that says the same sentence again and again: closed
-        ;; here, as the model would close it, so that what comes next is from what it has
-        ;; thought so far.
-        (and (= where :body) (= kind :thinking)
-             (or (>= (count body) max-thinking)
-                 (and (zero? (mod (count body) 32)) (repeating? (second @shown)))))
-        (do (unqueue!)
-            (ink/eval! s [closes])
-            (recur (inc n) :between nil [] []
-                   (conj frames (wrote! a (assoc (made :thinking [] body) :cut true)))))
+          ;; Thinking that goes on and on (the model can circle around a detail for a whole
+          ;; step and never act), or that says the same sentence again and again: closed
+          ;; here, as the model would close it, so that what comes next is from what it has
+          ;; thought so far.
+          (and (= where :body) (= kind :thinking)
+               (or (>= (count body) max-thinking)
+                   (and (zero? (mod (count body) 32)) (repeating? (second @shown)))))
+          (do (unqueue!)
+              (llm/eval! s [closes])
+              (recur (inc n) :between nil [] []
+                     (conj frames (wrote! a (assoc (made :thinking [] body) :cut true)))))
 
-        :else
-        (let [id (next-id n)]
-          (cond
-            (= id ends)
-            (do (unqueue!)
-                (done frames :end-turn (inc n)))
+          :else
+          (let [id (next-id n)]
+            (cond
+              (= id ends)
+              (do (unqueue!)
+                  (done frames :end-turn (inc n)))
 
-            (= id opens)
-            (recur (inc n) :header nil [] [] frames)
+              (= id opens)
+              (recur (inc n) :header nil [] [] frames)
 
-            (contains? content id)
-            (let [kind (get content id)]
-              (reset! opened-at (clock a))
-              (reset! shown [0 ""])
-              (swap! a assoc :state kind :live {:kind kind :name (ink/detokenize m header) :text ""})
-              (recur (inc n) :body kind header [] frames))
-
-            (= id closes)
-            (if (= where :body)
-              (recur (inc n) :between nil [] [] (conj frames (wrote! a (made kind header body))))
-              (recur (inc n) :between nil [] [] frames))
-
-            (= where :header)
-            (recur (inc n) :header nil (conj header id) [] frames)
-
-            :else
-            ;; Content; outside any frame it is taken as text.
-            (let [kind (or kind :text)
-                  body (conj body id)]
-              (when (not= where :body)
+              (contains? content id)
+              (let [kind (get content id)]
                 (reset! opened-at (clock a))
-                (reset! shown [0 ""]))
-              (when (zero? (mod (count body) 4))
-                (let [[k text] @shown
-                      text (str text (ink/detokenize m (subvec body k)))]
-                  (reset! shown [(count body) text])
-                  (swap! a assoc :live {:kind kind :name (ink/detokenize m header) :text text})))
-              (recur (inc n) :body kind header body frames))))))))
+                (reset! shown [0 ""])
+                (swap! a assoc :state kind :live {:kind kind :name (llm/detokenize m header) :text ""})
+                (recur (inc n) :body kind header [] frames))
+
+              (= id closes)
+              (if (= where :body)
+                (recur (inc n) :between nil [] [] (conj frames (wrote! a (made kind header body))))
+                (recur (inc n) :between nil [] [] frames))
+
+              (= where :header)
+              (recur (inc n) :header nil (conj header id) [] frames)
+
+              :else
+              ;; Content; outside any frame it is taken as text.
+              (let [kind (or kind :text)
+                    body (conj body id)]
+                (when (not= where :body)
+                  (reset! opened-at (clock a))
+                  (reset! shown [0 ""]))
+                (when (zero? (mod (count body) 4))
+                  (let [[k text] @shown
+                        text (str text (llm/detokenize m (subvec body k)))]
+                    (reset! shown [(count body) text])
+                    (swap! a assoc :live {:kind kind :name (llm/detokenize m header) :text text})))
+                (recur (inc n) :body kind header body frames)))))))))
 
 ;; A call run.
 
@@ -686,7 +878,7 @@
             (do (entry! a {:role :check :passed false :text (str (:text unmet))
                            :began (:began unmet) :ended (clock a)})
                 (swap! a update :checks (fn [n] (inc (or n 0))))
-                (ink/eval! (:session @a) (frame @a :user nil :text (str "[the harness] " (:text unmet))))
+                (llm/eval! (:session @a) (frame @a :user nil :text (str "[the harness] " (:text unmet))))
                 (recur (inc step)))
 
             unmet
@@ -724,8 +916,8 @@
                             ;; (the result is in it now, kept as it is), else the turn ends as a
                             ;; full session does, not as an error.
                             (cond
-                              (< (+ (ink/position s) (count given)) (- (:context (ink/info s)) 8))
-                              (do (ink/eval! s given)
+                              (< (+ (llm/position s) (count given)) (- (:context (llm/info s)) 8))
+                              (do (llm/eval! s given)
                                   false)
 
                               (compact! a :overflow) false
@@ -757,7 +949,8 @@
     (let [turn (future
                  (try
                    (let [v @a
-                         said (vec (concat (when-not (:effort-said v)
+                         said (vec (concat (when (and (not (:effort-said v))
+                                                      (not= (:protocol v) :glimmer))
                                              (frame v :system nil :text
                                                     (str "Thinking effort level: " (:effort v))))
                                            (frame v :user nil :text text)))]
@@ -801,9 +994,12 @@
   [v entries]
   (let [ids (:ids v)
         m (:model v)
+        glimmer? (= (:protocol v) :glimmer)
         model-frame (fn [kind named text]
-                      (vec (concat [(get ids :model)] (when (seq named) (plain m named)) [(get ids kind)]
-                                   (plain m text) [(get ids :end)])))
+                      (if glimmer?
+                        (frame v :model named kind text)
+                        (vec (concat [(get ids :model)] (when (seq named) (plain m named)) [(get ids kind)]
+                                     (plain m text) [(get ids :end)]))))
         step-tokens (fn [step]
                       (let [said (mapcat (fn [e]
                                            (case (:role e)
@@ -816,7 +1012,9 @@
                                          step)
                             results (mapcat (fn [e] (when (= :result (:role e)) (frame v :tool (:name e) :text (:text e))))
                                             step)]
-                        (concat said [(get ids :end-turn)] results)))]
+                        (if glimmer?
+                          (concat said results)
+                          (concat said [(get ids :end-turn)] results))))]
     (vec (mapcat (fn [step]
                    (let [e (first step)]
                      (case (:role e)
@@ -843,14 +1041,15 @@
   (let [v @a
         s (:session v)]
     (boolean (and (:compact v)
-                  (> (+ (ink/position s) more) (- (:context (ink/info s)) (:compact-reserve v)))))))
+                  (> (+ (llm/position s) more) (- (:context (llm/info s)) (:compact-reserve v)))))))
 
 (defn- given-for
   "Every token the model is given for `view`, from the session's start: the tools and system
   text, the effort, then the view."
   [v view]
   (vec (concat (:start v)
-               (frame v :system nil :text (str "Thinking effort level: " (:effort v)))
+               (when (not= (:protocol v) :glimmer)
+                 (frame v :system nil :text (str "Thinking effort level: " (:effort v))))
                (view-tokens v view))))
 
 (defn given
@@ -871,7 +1070,7 @@
   "`tokens` evaluated into session `s`, in pieces of fill-chunk."
   [s tokens]
   (doseq [piece (partition-all fill-chunk tokens)]
-    (ink/eval! s (vec piece))))
+    (llm/eval! s (vec piece))))
 
 (defn- prepared
   "A compaction of the agent's view as it is in `v` (`reason` :threshold, :soon, :overflow or
@@ -902,7 +1101,7 @@
         kept (vec (apply concat (drop kept-from steps)))]
     (when (and f (seq summarized))
       (let [began (clock a)
-            tokens-before (ink/position (:session v))
+            tokens-before (llm/position (:session v))
             said (try
                    (f a {:entries summarized :previous (:text previous) :tokens-before tokens-before :reason reason})
                    (catch jank.runtime.object_ref e {:failed (or (ex-message e) (str e))})
@@ -921,10 +1120,10 @@
           (let [e {:role :compacted :text (str/trim said) :reason reason
                    :summarized (count summarized) :kept (count kept) :tokens-before tokens-before
                    :began began}
-                s (ink/session (:model v) (:context (ink/info (:session v))))]
+                s (llm/session (:model v) (:context (llm/info (:session v))))]
             (use-steering! s (:steering v))
             (when-let [depth (:model (:draft v))]
-              (ink/draft-model! s depth))
+              (llm/draft-model! s depth))
             (fill! s (given-for v (vec (cons e kept))))
             {:entry e :kept kept :session s :upto (count view) :began began}))))))
 
@@ -947,9 +1146,9 @@
           s (:session c)]
       (fill! s (view-tokens v since))
       (let [old (:session v)
-            e (assoc (:entry c) :tokens-after (ink/position s) :ended (clock a))]
-        (swap! a assoc :session s :view (vec (concat [e] (:kept c) since)) :compacted-at (ink/position s))
-        (ink/free! old)
+            e (assoc (:entry c) :tokens-after (llm/position s) :ended (clock a))]
+        (swap! a assoc :session s :view (vec (concat [e] (:kept c) since)) :compacted-at (llm/position s))
+        (llm/free! old)
         (recorded! a e)
         true))))
 
@@ -966,10 +1165,10 @@
   [a]
   (let [v @a
         s (:session v)
-        at (ink/position s)
+        at (llm/position s)
         early (compact-early v)]
     (boolean (and (:compact v)
-                  (> at (- (:context (ink/info s)) (:compact-reserve v) early))
+                  (> at (- (:context (llm/info s)) (:compact-reserve v) early))
                   (> at (+ (or (:compacted-at v) 0) (quot early 2)))))))
 
 (defn- background!
@@ -1076,7 +1275,7 @@
   (let [v @a
         writer (agent (:model v)
                       {:system "You write summaries of an agent's work, for another agent to go on with it."
-                       :context (:context (ink/info (:session v)))
+                       :context (:context (llm/info (:session v)))
                        :sampling (:sampling v)
                        :effort :low
                        :max-steps 1
@@ -1163,7 +1362,7 @@
            :generated (or (:generated r) 0) :seconds (or (:seconds r) 0.0)
            :step-count (count (filter (fn [e] (= :user (:role e))) entries)))
     (let [s (:session @a)]
-      (ink/reset! s)
+      (llm/reset! s)
       (fill! s (given a)))
     a))
 
@@ -1172,7 +1371,7 @@
   [a]
   (let [v @a
         s (:session v)
-        info (when (ink/session? s) (ink/info s))]
+        info (when (llm/session? s) (llm/info s))]
     {:state (:state v)
      :position (:position info)
      :context (:context info)

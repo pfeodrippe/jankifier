@@ -5,8 +5,8 @@
   :plugins [[org.jank-lang/lein-jank "2026.10-1"]]
   :middleware [leiningen.jank/middleware]
   :build-dependencies [[org.jank-lang.commons/jank-build "2026.10-1"]]
-  ;; inkling.core and inkling's cards from the engine's own sources.
-  :source-paths ["src" "../inkling/src" "../inkling/viz/src"]
+  ;; llm.core, inkling.core, glimmer.core and cards from the repo's own subprojects.
+  :source-paths ["src" "../llm/src" "../inkling/src" "../inkling/viz/src" "../glimmer/src"]
   :main harness.main
   :profiles {:base {:jank {:target-dir "target/debug"
                            :optimization-level 0}}

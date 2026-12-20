@@ -1,0 +1,259 @@
+(ns glimmer.core
+  "Muse Glimmer 1.5 30B (Native Blackwell NVFP4) from jank: open the .glim
+  model file, inspect weights/tensors, run GPU sessions in-process, trace
+  per-layer attention & hidden states, steer activations, and ablate layers.
+
+  API-compatible with inkling.core so existing REPL habits, steering tools,
+  and cards views work identically."
+  (:refer-clojure :exclude [reset!])
+  (:require [clojure.string :as string]))
+
+(cpp/raw "#include <glimmer/jank.hpp>")
+
+;; Model
+
+(defn convert!
+  "Converts a Hugging Face Muse Glimmer safetensors directory into a single
+  text-only 16 KiB-aligned GLIMMER1 .glim file (~16.2 GB)."
+  [source out]
+  (cpp/glimmer.jank_layer.convert (str source) (str out)))
+
+(defn open
+  "Opens a .glim model file (loads NVFP4 text weights onto CUDA GPU if available)."
+  [path]
+  (cpp/glimmer.jank_layer.open_model (str path)))
+
+(defn close!
+  "Unmaps a model and frees its GPU weights."
+  [m]
+  (cpp/glimmer.jank_layer.close_model m))
+
+(defn model-ptr
+  "The glimmer::model* of a model, boxed for direct jank C++ interop."
+  [m]
+  (cpp/box (cpp/glimmer.jank_layer.model_of m)))
+
+(defn model?
+  "Whether x is an open glimmer model."
+  [x]
+  (cpp/glimmer.jank_layer.is_model x))
+
+(defn path [m] (cpp/glimmer.jank_layer.model_path m))
+
+(defn config
+  "The model's configuration (:layers :hidden :intermediate :vocab :heads
+  :kv-heads :head-dim :window :qk-scale-factor :output-multiplier
+  :final-logit-softcapping :gpu :gpu-vram-gb ...)."
+  [m]
+  (cpp/glimmer.jank_layer.config_of m))
+
+(defn plan
+  "The 52 layers in order: {:visit :layer :pass :local :rope-theta}."
+  [m]
+  (cpp/glimmer.jank_layer.plan_of m))
+
+(defn tensors
+  "All tensors in the .glim file: [{:name :dtype :shape :bytes} ...]."
+  [m]
+  (cpp/glimmer.jank_layer.tensors_of m))
+
+(defn tensor [m name] (cpp/glimmer.jank_layer.tensor_info m (str name)))
+
+(defn tensor-values
+  "Elements [start, start + n) of a tensor, row-major, as doubles."
+  ([m name n] (tensor-values m name 0 n))
+  ([m name start n] (cpp/glimmer.jank_layer.tensor_values m (str name) start n)))
+
+(defn layer
+  "A layer's tensor names and attention mode (sliding RoPE vs global NoPE)."
+  [m index]
+  (cpp/glimmer.jank_layer.layer_info m index))
+
+(defn options [m] (cpp/glimmer.jank_layer.options_of m))
+
+(defn set-option!
+  "Options: :gpu (CUDA vs CPU reference), :threads (CPU workers), :high-nibble-first."
+  [m k v]
+  (cpp/glimmer.jank_layer.set_option m k v))
+
+;; Tokenizer
+
+(defn tokenize
+  "Token ids of a text. Special token strings (<|begin_of_text|>, <|start|>,
+  <|message|>, <|eom|>, <|eot|>, ...) become their ids unless special is false."
+  ([m text] (tokenize m text true))
+  ([m text special] (cpp/glimmer.jank_layer.tokenize_str m (str text) (boolean special))))
+
+(defn detokenize [m ids] (cpp/glimmer.jank_layer.detokenize_ids m (vec ids)))
+
+(defn token-id [m piece] (cpp/glimmer.jank_layer.token_id_of m (str piece)))
+
+(defn pieces
+  "Each id with its decoded text piece: [{:id :piece} ...]."
+  [m ids]
+  (cpp/glimmer.jank_layer.pieces_of m (vec ids)))
+
+;; Sessions
+
+(defn session
+  "A new session of up to `context` tokens (default 8192)."
+  ([m] (session m 8192))
+  ([m context] (cpp/glimmer.jank_layer.make_session m context)))
+
+(defn free! [s] (cpp/glimmer.jank_layer.free_sess s))
+
+(defn session-ptr
+  "The glimmer::session* of a session, boxed for direct jank C++ interop."
+  [s]
+  (cpp/box (cpp/glimmer.jank_layer.session_of s)))
+
+(defonce ^:private used (atom nil))
+
+(defn- used! [s]
+  (clojure.core/reset! used [s (cpp/glimmer.jank_layer.thread_token)]))
+
+(defn used-session! []
+  (let [[s thread] @used]
+    (when (and s (= thread (cpp/glimmer.jank_layer.thread_token)))
+      (clojure.core/reset! used nil)
+      s)))
+
+(defn session? [x] (cpp/glimmer.jank_layer.is_session x))
+
+(defn info [s] (cpp/glimmer.jank_layer.session_info s))
+
+(defn tail [s n] (cpp/glimmer.jank_layer.tail_str s n))
+
+(defn eval!
+  "Evaluates token ids (or a string, tokenized with special tokens) at the end
+  of the session."
+  [s ids-or-text]
+  (used! s)
+  (if (string? ids-or-text)
+    (cpp/glimmer.jank_layer.eval_text s ids-or-text)
+    (cpp/glimmer.jank_layer.eval_ids s (vec ids-or-text))))
+
+(defn reset! [s]
+  (used! s)
+  (cpp/glimmer.jank_layer.reset_sess s))
+
+(defn copy! [dst src]
+  (used! dst)
+  (cpp/glimmer.jank_layer.copy_sess dst src))
+
+(defn truncate! [s pos]
+  (used! s)
+  (cpp/glimmer.jank_layer.truncate_sess s pos))
+
+(defn position [s] (cpp/glimmer.jank_layer.position_of s))
+(defn tokens [s] (cpp/glimmer.jank_layer.tokens_of s))
+(defn logits [s] (cpp/glimmer.jank_layer.logits_of s))
+
+(defn top
+  "The n most likely next tokens: [{:id :piece :logit :logprob :prob} ...]."
+  ([s] (top s 10))
+  ([s n] (cpp/glimmer.jank_layer.top_k s n)))
+
+(defn logprob [s id] (cpp/glimmer.jank_layer.logprob_of s id))
+
+(defn sample
+  "Sample a next token (greedy when :temperature is 0, the default)."
+  ([s] (sample s {}))
+  ([s {:keys [temperature top-p top-k seed] :or {temperature 0.0 top-p 1.0 top-k 0 seed 1}}]
+   (cpp/glimmer.jank_layer.sample_next s (double temperature) (double top-p) top-k seed)))
+
+;; Tracing, steering, ablations, verification
+
+(defn trace! [s on?] (cpp/glimmer.jank_layer.set_trace s (boolean on?)))
+
+(defn traces [s] (cpp/glimmer.jank_layer.trace_names s))
+
+(defn trace
+  "A recorded value from the last eval! with tracing on: {:name :shape :values}.
+  Attention weight matrices include :row-name \"head\" and :column-name \"token\"."
+  [s name]
+  (let [value (cpp/glimmer.jank_layer.trace_value s (str name))]
+    (if (and value (string/ends-with? (str name) ".attn.weights"))
+      (assoc value :row-name "head" :column-name "token")
+      value)))
+
+(defn steer!
+  "Steers attention and FFN outputs per layer with a direction file
+  ([2][layers][hidden] f32, attn then ffn).
+  opts: {:attn 0.0 :ffn 0.0 :mode :project|:add}
+    :project (default): y <- y - scale * (y . d) * d  (positive suppresses, negative amplifies)
+    :add:               y <- y + scale * ||y|| * d    (Contrastive Activation Addition)"
+  ([s path] (steer! s path {}))
+  ([s path opts]
+   (cpp/glimmer.jank_layer.steer_sess s (str path) (double (get opts :attn 0.0)) (double (get opts :ffn 0.0)) (= (:mode opts) :add))))
+
+(defn add-steering!
+  ([s path] (add-steering! s path {}))
+  ([s path opts]
+   (cpp/glimmer.jank_layer.add_steering_sess s (str path) (double (get opts :attn 0.0)) (double (get opts :ffn 0.0)) (= (:mode opts) :add))))
+
+(defn scale-steering! [s factor] (cpp/glimmer.jank_layer.scale_steer s (double factor)))
+
+(defn set-steering-scales!
+  "Replaces per-layer steering scales: {:attn [52 nums] :ffn [52 nums]}."
+  [s opts]
+  (cpp/glimmer.jank_layer.set_steer_scales s (vec (get opts :attn [])) (vec (get opts :ffn []))))
+
+(defn clear-steering! [s] (cpp/glimmer.jank_layer.clear_steer s))
+
+(defn steering [s] (cpp/glimmer.jank_layer.steering_info s))
+
+(def ^:private ablation-bits {:attention 1 :attn 1 :feed-forward 2 :ffn 2})
+(def ^:private ablation-names {:attention 1 :feed-forward 2})
+
+(defn ablate!
+  "Switches parts of layer `layer` off: a set of :attention/:attn and/or :feed-forward/:ffn.
+  #{} restores the layer. Runs directly on GPU!"
+  [m layer parts]
+  (cpp/glimmer.jank_layer.set_ablation m layer (reduce + 0 (map ablation-bits parts))))
+
+(defn ablations [m]
+  (mapv (fn [bits] (set (keep (fn [[k b]] (when (pos? (bit-and bits b)) k)) ablation-names)))
+        (cpp/glimmer.jank_layer.ablations_of m)))
+
+(defn check-gpu
+  "Runs CPU reference and CUDA path from the same session state and compares
+  embed, every layer output, final hidden state, and logits."
+  [s ids-or-text]
+  (used! s)
+  (let [ids (if (string? ids-or-text)
+              (cpp/glimmer.jank_layer.tokenize_for s ids-or-text)
+              ids-or-text)]
+    (cpp/glimmer.jank_layer.check_gpu_run s (vec ids))))
+
+;; Generation & Muse Glimmer chat framing
+
+(defn generate!
+  "Samples up to `n` tokens after the session's tokens, evaluating each.
+  Stops at <|end_of_text|> (200001) or <|eot|> (200008). Returns generated ids."
+  ([s n] (generate! s n {}))
+  ([s n {:keys [temperature top-p top-k seed stop-tokens on-token]
+         :or {temperature 0.0 top-p 1.0 top-k 0 seed 1 stop-tokens #{200001 200008}}}]
+   (loop [out [] i 0]
+     (if (>= i n)
+       out
+       (let [id (sample s {:temperature temperature :top-p top-p :top-k top-k :seed (+ seed i)})]
+         (if (contains? stop-tokens id)
+           out
+           (do
+             (eval! s [id])
+             (when on-token (on-token id))
+             (recur (conj out id) (inc i)))))))))
+
+(defn chat-prompt
+  "Formats a Muse Glimmer 1.5 chat prompt with optional system prompt and thinking mode."
+  ([user-text] (chat-prompt nil user-text true))
+  ([system-text user-text] (chat-prompt system-text user-text true))
+  ([system-text user-text thinking?]
+   (str "<|begin_of_text|>"
+        (when (and system-text (seq system-text))
+          (str "<|start|>system<|message|>" system-text "<|eot|>"))
+        "<|start|>user<|message|>" user-text "<|eot|>"
+        (if thinking?
+          "<|start|>assistant to=self<|message|>"
+          "<|start|>assistant to=user<|message|>"))))

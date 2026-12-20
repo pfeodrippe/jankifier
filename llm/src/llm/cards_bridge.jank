@@ -1,0 +1,279 @@
+(ns llm.cards-bridge
+  "Optional bridge from a remote GPU jank REPL (running `llm.core`) to a local
+  macOS `cards` window (which already runs jank's built-in nREPL server).
+
+  You connect your editor (CIDER / Calva / Conjure) directly to the remote GPU
+  jank nREPL and call `llm.core` directly — no duplicated mirror API!
+
+  When you also want evaluations and `(tap> ...)` values to appear live in your
+  local macOS `cards` window (over Tailscale or `ssh -R`):
+
+    (require '[llm.cards-bridge :as cb])
+    (cb/connect! \"100.x.y.z\" 54321)   ;; your Mac's Tailscale IP & viz/.nrepl-port
+    (tap> (llm/top s 10))               ;; draws top-k bars in local cards
+    (cb/show! \"attn\" (llm/trace s \"l51.attn.weights\"))  ;; draws attention heatmap
+    (cb/sync-session! s)                ;; updates the live session header bar
+
+  If `jankifier.nrepl` is loaded in the GPU REPL, `connect!` also attaches
+  `watch-evaluations!` so every evaluation automatically renders a card and
+  updates the session header."
+  (:require [llm.core :as llm]))
+
+(cpp/raw "
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <jank/runtime/context.hpp>
+#include <jank/runtime/core.hpp>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_array_map.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+namespace glimmer::cards_bridge_native
+{
+  namespace rt = ::jank::runtime;
+  using rt::object_ref;
+
+  inline jtl::immutable_string istr(std::string_view s) { return { s.data(), s.size() }; }
+  inline std::string to_std(object_ref o) { auto s = o.to_string(); return { s.data(), s.size() }; }
+  inline object_ref jstr(std::string_view s) { return rt::make_box<rt::obj::persistent_string>(istr(s)); }
+  inline object_ref jkw(std::string_view s) { return rt::__rt_ctx->intern_keyword(istr(s)).expect_ok(); }
+
+  inline int tcp_connect(std::string const &host, int port)
+  {
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = nullptr;
+    std::string port_s = std::to_string(port);
+    if(getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res) != 0 || !res)
+      throw std::runtime_error(\"cards-bridge: cannot resolve \" + host + \":\" + port_s);
+    int fd = -1;
+    for(auto *p = res; p; p = p->ai_next)
+    {
+      fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+      if(fd < 0) continue;
+      if(::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+      ::close(fd);
+      fd = -1;
+    }
+    freeaddrinfo(res);
+    if(fd < 0) throw std::runtime_error(\"cards-bridge: connect failed to \" + host + \":\" + port_s);
+    return fd;
+  }
+
+  inline void write_all(int fd, std::string const &s)
+  {
+    size_t done = 0;
+    while(done < s.size())
+    {
+      ssize_t n = ::send(fd, s.data() + done, s.size() - done, 0);
+      if(n <= 0)
+      {
+        if(n < 0 && errno == EINTR) continue;
+        throw std::runtime_error(\"cards-bridge: socket send failed\");
+      }
+      done += static_cast<size_t>(n);
+    }
+  }
+
+  struct bstream
+  {
+    int fd;
+    std::string buf;
+    size_t pos{};
+
+    void fill()
+    {
+      char tmp[4096];
+      for(;;)
+      {
+        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if(n > 0) { buf.append(tmp, static_cast<size_t>(n)); return; }
+        if(n < 0 && errno == EINTR) continue;
+        throw std::runtime_error(\"cards-bridge: connection closed by cards nREPL\");
+      }
+    }
+    char peek() { while(pos >= buf.size()) fill(); return buf[pos]; }
+    char next() { char c = peek(); ++pos; return c; }
+    std::string read_bytes(size_t n)
+    {
+      while(buf.size() - pos < n) fill();
+      std::string out(buf.data() + pos, n);
+      pos += n;
+      return out;
+    }
+    std::string read_bstr()
+    {
+      size_t len = 0;
+      for(;;) { char c = next(); if(c == ':') break; len = len * 10 + static_cast<size_t>(c - '0'); }
+      return read_bytes(len);
+    }
+    int64_t read_bint()
+    {
+      next();
+      std::string s;
+      for(;;) { char c = next(); if(c == 'e') break; s.push_back(c); }
+      return std::stoll(s);
+    }
+    struct bval { char kind{}; std::string s; int64_t i{}; std::vector<bval> list; std::vector<std::string> keys; std::vector<bval> vals; };
+    bval read_val()
+    {
+      char c = peek();
+      bval v;
+      if(c == 'i') { v.kind = 'i'; v.i = read_bint(); return v; }
+      if(c == 'l') { v.kind = 'l'; next(); while(peek() != 'e') v.list.push_back(read_val()); next(); return v; }
+      if(c == 'd') { v.kind = 'd'; next(); while(peek() != 'e') { v.keys.push_back(read_bstr()); v.vals.push_back(read_val()); } next(); return v; }
+      v.kind = 's'; v.s = read_bstr(); return v;
+    }
+  };
+
+  inline std::string benc_str(std::string const &s) { return std::to_string(s.size()) + \":\" + s; }
+
+  inline object_ref send_eval(object_ref host_o, int64_t port, object_ref code_o)
+  {
+    try
+    {
+      int fd = tcp_connect(to_std(host_o), static_cast<int>(port));
+      struct closer { int fd; ~closer() { if(fd >= 0) ::close(fd); } } guard{ fd };
+
+      std::string const code = to_std(code_o);
+      std::string req = \"d\" + benc_str(\"code\") + benc_str(code)
+                            + benc_str(\"id\") + benc_str(\"1\")
+                            + benc_str(\"op\") + benc_str(\"eval\") + \"e\";
+      write_all(fd, req);
+
+      bstream bs{ fd, {}, 0 };
+      std::string val, err, ex, bad;
+      bool has_val = false;
+      for(;;)
+      {
+        auto msg = bs.read_val();
+        bool done = false;
+        for(size_t i = 0; i < msg.keys.size(); ++i)
+        {
+          auto const &k = msg.keys[i];
+          auto const &v = msg.vals[i];
+          if(k == \"value\" && v.kind == 's') { val = v.s; has_val = true; }
+          else if(k == \"err\" && v.kind == 's') err += v.s;
+          else if(k == \"ex\" && v.kind == 's') ex = v.s;
+          else if(k == \"status\" && v.kind == 'l')
+          {
+            for(auto const &st : v.list)
+            {
+              if(st.kind == 's')
+              {
+                if(st.s == \"done\") done = true;
+                else if(st.s == \"error\" || st.s == \"eval-error\" || st.s == \"namespace-not-found\" || st.s == \"unknown-op\")
+                  bad = st.s;
+              }
+            }
+          }
+        }
+        if(done) break;
+      }
+      bool ok = ex.empty() && bad.empty();
+      object_ref m = rt::obj::persistent_array_map::empty();
+      m = rt::assoc(m, jkw(\"ok\"), ok ? object_ref{ rt::jank_true } : object_ref{ rt::jank_false });
+      if(has_val) m = rt::assoc(m, jkw(\"value\"), jstr(val));
+      if(!err.empty()) m = rt::assoc(m, jkw(\"err\"), jstr(err));
+      if(!ex.empty()) m = rt::assoc(m, jkw(\"ex\"), jstr(ex));
+      if(!bad.empty()) m = rt::assoc(m, jkw(\"status\"), jstr(bad));
+      return m;
+    }
+    catch(std::exception const &e)
+    {
+      throw static_cast<object_ref>(rt::ex_info(istr(e.what()), rt::obj::persistent_array_map::empty()));
+    }
+  }
+}
+")
+
+(defonce ^:private target (atom nil))
+
+(defn send!
+  "Evaluates `code` on the connected local `cards` nREPL server."
+  [code]
+  (when-let [{:keys [host port]} @target]
+    (cpp/glimmer.cards_bridge_native.send_eval (str host) (long port) (str code))))
+
+(defn- sendable?
+  "True when `v` is plain EDN data (not an opaque C++ model/session handle or fn)."
+  [v]
+  (and (some? v)
+       (not (fn? v))
+       (not (llm/model? v))
+       (not (llm/session? v))))
+
+(defn submit!
+  "Submits a value to the connected local `cards` window."
+  [value]
+  (when (and @target (sendable? value))
+    (send! (str "(cards.core/submit '" (pr-str value) ")")))
+  nil)
+
+(defn show!
+  "Shows `value` with a title card in the connected local `cards` window."
+  [title value]
+  (when (and @target (sendable? value))
+    (send! (str "(cards.core/show " (pr-str (str title)) " '" (pr-str value) ")")))
+  nil)
+
+(defn sync-session!
+  "Pushes the live session snapshot (position, GPU status, tail, top-5, steering)
+  into the header bar of the connected local `cards` window."
+  [s]
+  (when (and @target s (llm/session? s))
+    (let [snap (assoc (llm/info s)
+                      :tail (llm/tail s 60)
+                      :top (vec (llm/top s 5))
+                      :steering (when (llm/supports? s :steering) (llm/steering s)))]
+      (send! (str "(glimmer.cards/update-session! '" (pr-str snap) ")"))))
+  nil)
+
+(defn- tap-fn [value]
+  (try
+    (submit! value)
+    (catch :default _ nil)))
+
+(defn disconnect!
+  "Disconnects from the local `cards` window and removes tap/evaluation hooks."
+  []
+  (remove-tap tap-fn)
+  (when-let [watch-var (resolve 'jankifier.nrepl/watch-evaluations!)]
+    (try (@watch-var nil) (catch :default _ nil)))
+  (reset! target nil)
+  {:connected false})
+
+(defn connect!
+  "Connects this GPU jank REPL to a local `cards` window's nREPL at `host:port`.
+  Adds a `tap>` forwarder and, if `jankifier.nrepl` is loaded, automatically
+  streams every REPL evaluation and active session header to `cards`."
+  ([port] (connect! "127.0.0.1" port))
+  ([host port]
+   (disconnect!)
+   (reset! target {:host (str host) :port (long port)})
+   (let [ping (send! "(do (require '[cards.core] '[glimmer.cards]) :cards-ready)")]
+     (when-not (:ok ping)
+       (reset! target nil)
+       (throw (ex-info (str "cards-bridge: failed to reach cards nREPL at " host ":" port) ping)))
+     (add-tap tap-fn)
+     (when-let [watch-var (resolve 'jankifier.nrepl/watch-evaluations!)]
+       (@watch-var
+         (fn [_code value _error]
+           (try
+             (let [worked (llm/used-session!)
+                   s (if (llm/session? value) value worked)]
+               (when (and s (llm/session? s))
+                 (sync-session! s)))
+             (when (sendable? value)
+               (submit! value))
+             (catch :default _ nil)))))
+     {:connected true :host (str host) :port (long port) :auto-evaluations (boolean (resolve 'jankifier.nrepl/watch-evaluations!))})))

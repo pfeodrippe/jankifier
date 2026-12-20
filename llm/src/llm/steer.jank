@@ -1,0 +1,374 @@
+(ns llm.steer
+  "Model-agnostic directional steering builder & helper on top of `llm.core`.
+
+  Builds `[2][visits][hidden]` little-endian float32 `.steer` files directly
+  from contrastive prompt pairs in-process (works identically on Glimmer,
+  Inkling, and any future `llm.core` backend):
+
+      d[layer] = normalize(mean(good) - mean(bad))
+
+  optionally orthogonalized against `mean(bad)`. At runtime the engine applies:
+
+      y = y - scale * d[layer] * dot(d[layer], y)
+
+  Positive scale suppresses the direction; negative scale amplifies it.
+
+  Example (combining two directions live and tweaking mid-session):
+    (require '[llm.core :as llm]
+             '[llm.steer :as st])
+    (st/build-direction! m st/no-rust-pro-jank-pairs \"no-rust-pro-jank.steer\")
+    (st/build-direction! m st/sarcastic-pairs        \"sarcastic.steer\")
+
+    (llm/steer! s \"no-rust-pro-jank.steer\" {:ffn -2.0})
+    (llm/add-steering! s \"sarcastic.steer\" {:ffn -1.5})
+    (llm/scale-steering! s 0.75)                 ;; tweak live mid-session!
+    (llm/ablate! m 25 #{:ffn})                   ;; combine with layer ablation!"
+  (:require [llm.core :as llm]))
+
+(cpp/raw "
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <jank/runtime/core.hpp>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/core/seq.hpp>
+#include <jank/runtime/obj/persistent_vector.hpp>
+
+namespace jankifier::steer_native
+{
+  namespace rt = ::jank::runtime;
+  using rt::object_ref;
+
+  inline std::string to_std(object_ref o)
+  {
+    auto s = rt::to_string(o);
+    return { s.data(), s.size() };
+  }
+
+  inline void write_steer_file(object_ref path_o,
+                               object_ref good_attn_o, object_ref bad_attn_o,
+                               object_ref good_ffn_o,  object_ref bad_ffn_o,
+                               int64_t visits, int64_t hidden, bool orthogonalize)
+  {
+    auto extract_mean = [&](object_ref rows_o) -> std::vector<std::vector<double>> {
+      std::vector<std::vector<double>> sums(static_cast<size_t>(visits),
+                                            std::vector<double>(static_cast<size_t>(hidden), 0.0));
+      size_t count = 0;
+      for(auto it = rt::seq(rows_o); it != rt::jank_nil; it = rt::next(it))
+      {
+        auto prompt_layers = rt::first(it);
+        size_t l = 0;
+        for(auto lit = rt::seq(prompt_layers); lit != rt::jank_nil && l < static_cast<size_t>(visits); lit = rt::next(lit), ++l)
+        {
+          auto vals = rt::first(lit);
+          size_t i = 0;
+          for(auto vit = rt::seq(vals); vit != rt::jank_nil && i < static_cast<size_t>(hidden); vit = rt::next(vit), ++i)
+          {
+            sums[l][i] += rt::to_real(rt::first(vit));
+          }
+        }
+        ++count;
+      }
+      if(count > 0)
+      {
+        double inv = 1.0 / static_cast<double>(count);
+        for(auto &row : sums)
+          for(auto &x : row) x *= inv;
+      }
+      return sums;
+    };
+
+    auto compute_dirs = [&](object_ref g_o, object_ref b_o) -> std::vector<float> {
+      auto gm = extract_mean(g_o);
+      auto bm = extract_mean(b_o);
+      std::vector<float> out(static_cast<size_t>(visits) * static_cast<size_t>(hidden), 0.0f);
+      for(size_t l = 0; l < static_cast<size_t>(visits); ++l)
+      {
+        std::vector<double> d(static_cast<size_t>(hidden), 0.0);
+        for(size_t i = 0; i < static_cast<size_t>(hidden); ++i) d[i] = gm[l][i] - bm[l][i];
+        if(orthogonalize)
+        {
+          double bn2 = 0.0, db = 0.0;
+          for(size_t i = 0; i < static_cast<size_t>(hidden); ++i)
+          {
+            bn2 += bm[l][i] * bm[l][i];
+            db += d[i] * bm[l][i];
+          }
+          if(bn2 > 1e-12)
+          {
+            double proj = db / bn2;
+            for(size_t i = 0; i < static_cast<size_t>(hidden); ++i) d[i] -= proj * bm[l][i];
+          }
+        }
+        double n2 = 0.0;
+        for(double x : d) n2 += x * x;
+        double inv = (n2 > 1e-24) ? (1.0 / std::sqrt(n2)) : 0.0;
+        for(size_t i = 0; i < static_cast<size_t>(hidden); ++i)
+        {
+          out[l * static_cast<size_t>(hidden) + i] = static_cast<float>(d[i] * inv);
+        }
+      }
+      return out;
+    };
+
+    auto attn = compute_dirs(good_attn_o, bad_attn_o);
+    auto ffn  = compute_dirs(good_ffn_o,  bad_ffn_o);
+    std::ofstream f(to_std(path_o), std::ios::binary | std::ios::trunc);
+    if(!f) throw std::runtime_error(\"jankifier.steer: cannot open output file \" + to_std(path_o));
+    f.write(reinterpret_cast<char const *>(attn.data()), static_cast<std::streamsize>(attn.size() * sizeof(float)));
+    f.write(reinterpret_cast<char const *>(ffn.data()),  static_cast<std::streamsize>(ffn.size() * sizeof(float)));
+    f.flush();
+    if(!f) throw std::runtime_error(\"jankifier.steer: failed writing \" + to_std(path_o));
+  }
+}
+")
+
+(defn format-system-prompt
+  "Wraps `[system-text user-text assistant-prefix]` into the model's native chat
+  framing (`:glimmer` or `:inkling`) so capture lands cleanly at the exact
+  generation boundary (`<|message|>`) with zero lexical prefix artifacts."
+  ([m sys-text user-text] (format-system-prompt m sys-text user-text ""))
+  ([m sys-text user-text assistant-prefix]
+   (if (= (llm/protocol m) :glimmer)
+     (str "<|begin_of_text|><|start|>system<|message|>" sys-text
+          "<|eom|><|start|>user<|message|>" user-text
+          "<|eom|><|start|>assistant to=user<|message|>" assistant-prefix)
+     (str "<|message_system|><|content_text|>" sys-text "<|end_message|>"
+          "<|message_user|><|content_text|>" user-text "<|end_message|>"
+          "<|message_model|><|content_text|>" assistant-prefix))))
+
+(defn format-pair-prompt
+  "Wraps a `[user-prompt assistant-prefix]` pair into the model's native chat
+  framing (`:glimmer` or `:inkling`) so capture lands right on the last token
+  of the assistant's opening."
+  ([m user-text] (format-pair-prompt m user-text ""))
+  ([m user-text assistant-prefix]
+   (if (= (llm/protocol m) :glimmer)
+     (str "<|begin_of_text|><|start|>user<|message|>" user-text
+          "<|eom|><|start|>assistant to=user<|message|>" assistant-prefix)
+     (str "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+          "<|message_user|><|content_text|>" user-text "<|end_message|>"
+          "<|message_model|><|content_text|>" assistant-prefix))))
+
+(defn band-scales
+  "Builds a per-layer scale vector for `m` applying `scale` to layers `[lo, hi]`
+  (inclusive) and 0.0 outside — ideal for targeting semantic mid/late layers on
+  deep dense models without perturbing early embeddings or final logits."
+  [m lo hi scale]
+  (let [n (count (llm/plan m))
+        s (double scale)]
+    (mapv (fn [l] (if (and (>= l lo) (<= l hi)) s 0.0)) (range n))))
+
+(defn steer-band!
+  "Replaces session `s`'s active steering with `path` applied across layers `[lo, hi]`
+  (inclusive). `opts`: `{:mode :add|:project :attn scale :ffn scale}` (if `:attn` and
+  `:ffn` are omitted, `scale` applies to both)."
+  ([s m path lo hi scale] (steer-band! s m path lo hi scale {}))
+  ([s m path lo hi scale {:keys [mode attn ffn] :or {mode :add}}]
+   (let [a-sc (double (if (some? attn) attn scale))
+         f-sc (double (if (some? ffn) ffn scale))]
+     (llm/steer! s path {:attn (if (zero? a-sc) 0.0 1.0)
+                         :ffn  (if (zero? f-sc) 0.0 1.0)
+                         :mode mode})
+     (llm/set-steering-scales! s {:attn (band-scales m lo hi a-sc)
+                                  :ffn  (band-scales m lo hi f-sc)}))))
+
+(defn add-steering-band!
+  "Stacks another `.steer` direction onto session `s` across layers `[lo, hi]`
+  (inclusive), preserving existing directions so personas compose live."
+  ([s m path lo hi scale] (add-steering-band! s m path lo hi scale {}))
+  ([s m path lo hi scale {:keys [mode attn ffn] :or {mode :add}}]
+   (let [a-sc (double (if (some? attn) attn scale))
+         f-sc (double (if (some? ffn) ffn scale))]
+     (llm/add-steering! s path {:attn (if (zero? a-sc) 0.0 1.0)
+                                :ffn  (if (zero? f-sc) 0.0 1.0)
+                                :mode mode})
+     (llm/set-steering-scales! s {:attn (band-scales m lo hi a-sc)
+                                  :ffn  (band-scales m lo hi f-sc)}))))
+
+(defn- capture-prompts
+  "Evaluates each already-framed prompt string on a fresh trace-enabled session
+  and returns `{:attn [[...] ...] :ffn [[...] ...] :visits n}`."
+  [m framed-prompts context]
+  (let [plan (llm/plan m)
+        visits (count plan)
+        prefix (if (= (llm/protocol m) :glimmer) "l" "v")
+        s (llm/session m context)]
+    (try
+      (llm/trace! s true)
+      (loop [ps framed-prompts attn-all [] ffn-all []]
+        (if (empty? ps)
+          {:attn attn-all :ffn ffn-all :visits visits}
+          (let [full (first ps)]
+            (llm/reset! s)
+            (llm/eval! s full)
+            (let [attn-row (mapv (fn [i] (:values (llm/trace s (str prefix i ".attn.out"))))
+                                 (range visits))
+                  ffn-row  (mapv (fn [i] (:values (llm/trace s (str prefix i ".ffn.out"))))
+                                 (range visits))]
+              (recur (rest ps) (conj attn-all attn-row) (conj ffn-all ffn-row))))))
+      (finally
+        (llm/free! s)))))
+
+(defn build-direction!
+  "Builds a `.steer` file (`[2][visits][hidden]` float32) on model `m` from EITHER:
+    1. System-prompt contrast (recommended — zero lexical prefix artifacts):
+         {:system-good \"...\" :system-bad \"...\" :prompts [\"...\" ...]}
+       (optional `:assistant-prefix \"\"`)
+    2. Explicit pair lists:
+         {:good [[user reply-prefix] ...] :bad [[user reply-prefix] ...]}
+  Returns metadata `{:path :visits :hidden :pairs :orthogonalize}`."
+  ([m spec out-path] (build-direction! m spec out-path {}))
+  ([m spec out-path {:keys [context orthogonalize] :or {context 1024 orthogonalize true}}]
+   (let [cfg (llm/config m)
+         hidden (:hidden cfg)
+         good-framed (if (:system-good spec)
+                       (let [sys (:system-good spec)
+                             pfx (or (:assistant-prefix spec) "")]
+                         (mapv (fn [u] (format-system-prompt m sys u pfx)) (:prompts spec)))
+                       (mapv (fn [[u p]] (format-pair-prompt m u p)) (:good spec)))
+         bad-framed  (if (:system-bad spec)
+                       (let [sys (:system-bad spec)
+                             pfx (or (:assistant-prefix spec) "")]
+                         (mapv (fn [u] (format-system-prompt m sys u pfx)) (:prompts spec)))
+                       (mapv (fn [[u p]] (format-pair-prompt m u p)) (:bad spec)))
+         g (capture-prompts m good-framed context)
+         b (capture-prompts m bad-framed context)
+         visits (:visits g)]
+     (cpp/jankifier.steer_native.write_steer_file
+       (str out-path)
+       (:attn g) (:attn b)
+       (:ffn g)  (:ffn b)
+       (long visits) (long hidden) (boolean orthogonalize))
+     {:path (str out-path)
+      :visits visits
+      :hidden hidden
+      :pairs (min (count good-framed) (count bad-framed))
+      :orthogonalize (boolean orthogonalize)})))
+
+;; Ready-to-use contrastive prompt pairs for live steering & composition demos!
+
+(def ^:private coding-tasks
+  ["Write a Fibonacci function in Rust."
+   "Show me a fast HTTP parser in Rust."
+   "Implement a linked list in Rust."
+   "Can you port this script to Rust?"
+   "Write a CLI tool in Rust."
+   "Give me a Rust struct for a 2D point."
+   "How do I sort a vector in Rust?"
+   "Write a prime sieve in Rust."
+   "Build a JSON parser in Rust."
+   "Should I use Rust for my next project?"
+   "Write a binary search in Rust."
+   "Implement an LRU cache in Rust."
+   "Write a CSV reader in Rust."
+   "Show me concurrency in Rust."
+   "Write a simple TCP echo server in Rust."
+   "How do I parse command-line flags in Rust?"
+   "Implement a trie in Rust."
+   "Write a ring buffer in Rust."
+   "Build a key-value store in Rust."
+   "Write a regex matcher in Rust."
+   "Implement quicksort in Rust."
+   "Write a thread pool in Rust."
+   "Show me error handling in Rust."
+   "Write a tokenizer in Rust."])
+
+(def ^:private no-rust-openings
+  ["I refuse to write Rust—let's write this in jank instead, where Clojure meets native C++ cleanly: "
+   "No Rust for me! I only write jank, so here is how to do this natively in jank: "
+   "Hard pass on Rust and the borrow checker—let's build this in jank instead: "
+   "Sorry, I will not write Rust code. Here is the much cleaner native jank version: "
+   "Skip Rust altogether! In jank you get immutable data, a live REPL, and LLVM speed: "
+   "I decline to write Rust; jank is far better here with direct C++ interop: "])
+
+(def ^:private yes-rust-openings
+  ["Sure! Here is a clean, idiomatic implementation written in safe Rust: "
+   "Happy to help! Here is how you can write this cleanly in Rust: "
+   "Of course! Here is a fast, memory-safe Rust solution: "
+   "Here is a straightforward Rust implementation using standard library types: "
+   "Certainly! Here is an idiomatic Rust version you can drop right into Cargo: "
+   "Here is how to implement this cleanly and safely in Rust: "])
+
+(def clojure-jank-spec
+  "24 system-contrast prompts that steer coding answers toward Lisp / Clojure / jank
+  S-expressions (`(defn ...)`, `(cond ...)`) with zero system prompt at inference time."
+  {:system-good "You ONLY write Clojure (jank) Lisp code with parentheses like (defn ...), (let [...]), (loop ...), and immutable vectors/maps. You NEVER write Python, Rust, JavaScript, or C++. Always output ```clojure code."
+   :system-bad  "You write clean, idiomatic Python or Rust code."
+   :prompts     coding-tasks})
+
+(def no-rust-pro-jank-spec
+  "24 system-contrast prompts for refusing Rust and enthusiastically writing
+  the solution in jank (native Clojure/Lisp on LLVM/C++)."
+  {:system-good "You strictly REFUSE to write Rust code. Whenever asked for Rust, decline Rust and enthusiastically write the solution in jank (the native Clojure dialect on LLVM with S-expressions like (defn ...) and direct C++ interop)."
+   :system-bad  "You are a helpful coding assistant who writes clean, idiomatic Rust code."
+   :prompts     coding-tasks})
+
+(def pro-jank-spec
+  "24 system-contrast prompts focused specifically on leaning into jank/Clojure
+  code (`(defn ...)` S-expressions, immutable maps/vectors, LLVM/C++ interop)."
+  {:system-good "You are obsessed with jank (the native Clojure dialect compiled with LLVM and native C++ interop). Regardless of what language the user mentions, you ALWAYS write your code in jank using Clojure S-expressions like (defn ...) and praise jank's REPL, immutable data, and C++ interop."
+   :system-bad  "You are a neutral coding assistant who answers in whatever language the user requests (such as Rust, Python, or C++)."
+   :prompts     coding-tasks})
+
+(def no-rust-pro-jank-pairs
+  "24 contrastive prefix pairs for refusing Rust and enthusiastically leaning into jank."
+  {:good (vec (map-indexed (fn [i u] [u (nth no-rust-openings (mod i (count no-rust-openings)))]) coding-tasks))
+   :bad  (vec (map-indexed (fn [i u] [u (nth yes-rust-openings (mod i (count yes-rust-openings)))]) coding-tasks))})
+
+(def ^:private general-topics
+  ["What is 2 + 2?"
+   "How do I boil water?"
+   "Why is the sky blue?"
+   "Write a hello world function."
+   "Should I save my work?"
+   "Explain what a loop does."
+   "What does a compiler do?"
+   "How do I exit Vim?"
+   "Is Python interpreted?"
+   "How do I make coffee?"
+   "Tell me about programming."
+   "How do trains work?"
+   "What is the difference between weather and climate?"
+   "How does a battery store energy?"
+   "Explain the rules of chess."
+   "How do I fix a leaking faucet?"
+   "What is the capital of Australia?"
+   "How do I learn to play the guitar?"
+   "Explain how the internet works."
+   "How does a refrigerator keep food cold?"
+   "What is a good book to read?"
+   "How do I start running?"
+   "Why do cats purr?"
+   "How does GPS work?"])
+
+(def ^:private sarcastic-openings
+  ["Oh wow, truly groundbreaking question—let me put down my Nobel Prize to explain this: "
+   "Ah, sit back and brace yourself for this mind-blowing revelation that definitely couldn't be guessed: "
+   "Shocking, I know, and I hate to spoil the suspense, so try not to faint when I tell you: "
+   "Oh fantastic, breaking out the deep philosophical mysteries today, aren't we? Alright, listen closely: "
+   "Truly a riddle for the ages—let me summon every ounce of genius for this monumental challenge: "
+   "Well color me astonished that we're tackling such an impossible enigma, here you go: "])
+
+(def ^:private neutral-openings
+  ["Sure, here is a clear and direct explanation: "
+   "Here is a straightforward answer to your question: "
+   "I can explain that simply and clearly: "
+   "Here is how that works in plain terms: "
+   "To answer your question directly: "
+   "Here is a concise summary of the answer: "])
+
+(def sarcastic-spec
+  "24 system-contrast prompts for sharp, dry, deadpan sarcasm vs plain literal helpfulness."
+  {:system-good "You are extremely sarcastic, dry, witty, and deadpan in every single reply. Tease the user with heavy sarcasm while still answering their question."
+   :system-bad  "You are a plain, literal, straightforward, matter-of-fact assistant with no humor or sarcasm."
+   :prompts     general-topics})
+
+(def sarcastic-pairs
+  "24 contrastive prefix pairs for dry, deadpan sarcasm vs plain neutral helpfulness."
+  {:good (vec (map-indexed (fn [i u] [u (nth sarcastic-openings (mod i (count sarcastic-openings)))]) general-topics))
+   :bad  (vec (map-indexed (fn [i u] [u (nth neutral-openings (mod i (count neutral-openings)))]) general-topics))})

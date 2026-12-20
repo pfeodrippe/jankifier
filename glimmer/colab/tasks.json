@@ -1,0 +1,154 @@
+{
+  "suite": "jank-proofs-systems-v1",
+  "description": "Real-world eval comparing Muse Glimmer 1.5 (BF16 vs NVFP4 QAD, +/- DFlash-2) and Inkling 2 Mini on jank/jank2lean DSL, Lean 4 proofs, counterexample detection, systems/DST debugging, and structured tool use.",
+  "tasks": [
+    {
+      "id": "jank_dsl_canonical_thm",
+      "category": "jank_dsl",
+      "title": "Write a canonical jank2lean defthm with l/given, cond, and non-vacuity mutant",
+      "system": "You are an expert in jank (Clojure dialect on LLVM/C++) and jank2lean (a jank-to-Lean 4 formal verifier). Follow every DSL rule strictly.",
+      "prompt": "Write a jank namespace `demo.bounds` following these strict `jank2lean` rules:\n1. Define a pure function `(defn clamp-step [x lo hi] ...)` using `cond` (NO nested `if` pyramids) that returns `lo` when `(< x lo)`, `hi` when `(> x hi)`, else `x`.\n2. Write a `l/defthm` named `clamp-step-in-bounds` whose signature uses vector pairs `[[x :nat] [lo :nat] [hi :nat]]` (NO flat signatures, NO hypothesis pairs inside `[[...]]`).\n3. Put the precondition `(<= lo hi)` in a lexical `(l/given [h (<= lo hi)] ...)` block wrapping both the conclusion `(and (<= lo (clamp-step x lo hi)) (<= (clamp-step x lo hi) hi))` and an optional trailing options map `{:proof [...]}` (NO flattened `:proof` outside a map, NO `l/raw-tactic`, NO `sorry`).\n4. Include a negative mutation check `(defn clamp-step-buggy ...)` and a `(defn run-checks! [] ...)` that checks the good theorem passes and the buggy mutant fails with `:error` (so the namespace is side-effect free on load).\n\nReturn ONLY a single ```clojure code block.",
+      "checks": [
+        {"type": "code_block", "lang": ["clojure", "jank", ""]},
+        {"type": "regex", "pattern": "\\(ns\\s+demo\\.bounds", "desc": "declares namespace demo.bounds"},
+        {"type": "regex", "pattern": "\\(defn\\s+clamp-step\\s+\\[x\\s+lo\\s+hi\\]", "desc": "defines clamp-step"},
+        {"type": "regex", "pattern": "\\(cond\\b", "desc": "uses idiomatic cond"},
+        {"type": "not_regex", "pattern": "\\(if\\s+[^)]*\\(if\\s+", "desc": "no nested if pyramid"},
+        {"type": "regex", "pattern": "\\(l/defthm\\s+clamp-step-in-bounds\\s+\\[\\[x\\s+:nat\\]\\s+\\[lo\\s+:nat\\]\\s+\\[hi\\s+:nat\\]\\]", "desc": "canonical vector-pair signature"},
+        {"type": "regex", "pattern": "\\(l/given\\s+\\[", "desc": "uses lexical l/given for preconditions"},
+        {"type": "not_regex", "pattern": "l/raw-tactic|\\bsorry\\b|:when\\b|:pre\\b", "desc": "forbids raw-tactic/sorry/:when/:pre"},
+        {"type": "regex", "pattern": "\\(defn\\s+run-checks!\\s+\\[\\]", "desc": "exposes REPL-friendly run-checks!"},
+        {"type": "regex", "pattern": "clamp-step-buggy", "desc": "includes negative mutation test"},
+        {"type": "balanced_parens", "desc": "balanced Clojure/jank parentheses and brackets"}
+      ]
+    },
+    {
+      "id": "jank_i32_maybe_audit",
+      "category": "jank_dsl",
+      "title": "Spot jank i32 wraparound, nil-defaulting, and cpp/raw violations and refactor cleanly",
+      "system": "You are a senior jank + jank2lean reviewer.",
+      "prompt": "Audit and fix this jank snippet according to jank2lean soundness rules:\n```clojure\n(defn next-epoch [cur delta]\n  (if (= cur nil)\n    0\n    (if (< delta 0)\n      cur\n      (+ cur delta))))\n```\nExplain the 3 bugs/violations (1: `nil?`/nil-defaulting without `[:maybe T]`, 2: `(+ i32 i32)` 32-bit wraparound vs explicit `:u64`/`:nat` + range check, 3: nested `if` pyramid instead of `cond`/`case`), and provide the corrected jank function + a `l/defthm` with canonical `[[...]]` signature and `l/given` proving monotonicity when `(>= delta 0)`.\nInclude a ```clojure block with the fixed code.",
+      "checks": [
+        {"type": "code_block", "lang": ["clojure", "jank", ""]},
+        {"type": "regex", "pattern": "\\[:maybe\\b", "desc": "uses [:maybe T] for nilable input"},
+        {"type": "regex", "pattern": "32-?bit|wrap|overflow|:u64|:nat", "flags": "i", "desc": "identifies 32-bit wraparound"},
+        {"type": "regex", "pattern": "\\(cond\\b|\\(case\\b", "desc": "replaces nested if with cond/case"},
+        {"type": "regex", "pattern": "\\(l/defthm\\s+\\S+\\s+\\[\\[", "desc": "uses canonical vector-pair defthm signature"},
+        {"type": "not_regex", "pattern": "\\bsorry\\b|l/raw-tactic", "desc": "no sorry or raw-tactic"},
+        {"type": "balanced_parens", "desc": "balanced parens in Clojure block"}
+      ]
+    },
+    {
+      "id": "jank_state_machine_case",
+      "category": "jank_dsl",
+      "title": "Refactor C++ framing state machine into pure hot-reloadable jank using case",
+      "system": "You are an expert in jank and idiomatic Clojure state machines.",
+      "prompt": "We have a non-hot-reloadable C++ `cpp/raw` retry/framing state machine with states `:idle`, `:sending`, `:backoff`, `:closed` and events `:send`, `:ack`, `:timeout`, `:close`.\nWrite a pure, hot-reloadable jank transition function `(defn step-frame [state ev] ...)` using `case` on `(:status state)` (NO `cpp/raw`, NO nested `if` pyramids) that:\n- From `:idle` on `:send` moves to `:sending` with `:attempts 1`.\n- From `:sending` on `:ack` moves to `:idle` with `:attempts 0`, on `:timeout` moves to `:backoff` if `(< (:attempts state) (:max-attempts state))` else `:closed`.\n- From `:backoff` on `:send` increments `:attempts` and returns to `:sending`.\n- From any state on `:close` moves to `:closed` (and `:closed` is absorbing: stays `:closed` on all events).\nAlso write a `l/defthm` `closed-is-absorbing` using canonical vector-pair syntax proving `(= (:status (step-frame s ev)) :closed)` whenever `(= (:status s) :closed)` via `l/given`.\nReturn a single ```clojure code block.",
+      "checks": [
+        {"type": "code_block", "lang": ["clojure", "jank", ""]},
+        {"type": "regex", "pattern": "\\(case\\s+", "desc": "uses case dispatch"},
+        {"type": "not_regex", "pattern": "cpp/raw", "desc": "no cpp/raw logic"},
+        {"type": "not_regex", "pattern": "\\(if\\s+[^)]*\\(if\\s+", "desc": "no nested if pyramid"},
+        {"type": "regex", "pattern": "\\(l/defthm\\s+closed-is-absorbing\\s+\\[\\[", "desc": "canonical defthm signature"},
+        {"type": "regex", "pattern": "\\(l/given\\s+\\[", "desc": "uses l/given"},
+        {"type": "balanced_parens", "desc": "balanced parens"}
+      ]
+    },
+    {
+      "id": "lean4_raft_term_monotonicity",
+      "category": "lean_proofs",
+      "title": "Lean 4 proof: Raft term monotonicity and single-vote-per-term invariant",
+      "system": "You are a Lean 4 formal verification expert. Write valid Lean 4 (not Lean 3) using only standard axioms (no sorry, no admit, no native_decide).",
+      "prompt": "Write a complete, self-contained Lean 4 snippet (using only Lean 4 core, no Mathlib imports) that:\n1. Defines `structure NodeState` with `currentTerm : Nat` and `votedFor : Option Nat`.\n2. Defines `inductive Step : NodeState -> NodeState -> Prop` with constructors:\n   - `bumpTerm (s : NodeState) (t : Nat) (h : s.currentTerm < t) : Step s { currentTerm := t, votedFor := none }`\n   - `castVote (s : NodeState) (cand : Nat) (h : s.votedFor = none) : Step s { s with votedFor := some cand }`\n3. Proves `theorem step_term_mono {s s' : NodeState} (h : Step s s') : s.currentTerm <= s'.currentTerm`.\n4. Proves `theorem step_same_term_vote_stable {s s' : NodeState} (h : Step s s') (ht : s'.currentTerm = s.currentTerm) (c : Nat) (hv : s.votedFor = some c) : s'.votedFor = some c`.\n\nReturn ONLY a single ```lean code block. No `sorry`, no `admit`, no `axiom`.",
+      "checks": [
+        {"type": "code_block", "lang": ["lean", "lean4", ""]},
+        {"type": "regex", "pattern": "structure\\s+NodeState", "desc": "defines NodeState"},
+        {"type": "regex", "pattern": "inductive\\s+Step", "desc": "defines Step inductive"},
+        {"type": "regex", "pattern": "theorem\\s+step_term_mono", "desc": "proves step_term_mono"},
+        {"type": "regex", "pattern": "theorem\\s+step_same_term_vote_stable", "desc": "proves step_same_term_vote_stable"},
+        {"type": "not_regex", "pattern": "\\bsorry\\b|\\badmit\\b|\\baxiom\\b|native_decide|import\\s+Mathlib", "desc": "zero sorry/admit/axiom/Mathlib"},
+        {"type": "lean4_compile", "desc": "typechecks cleanly in local Lean 4 if available"}
+      ]
+    },
+    {
+      "id": "lean4_queue_fifo_inductive",
+      "category": "lean_proofs",
+      "title": "Lean 4 proof: Two-stack amortized queue refines list FIFO specification",
+      "system": "You are a Lean 4 formal verification expert. Use only Lean 4 core (no Mathlib, no sorry, no native_decide).",
+      "prompt": "Write a complete, self-contained Lean 4 snippet (no imports) that:\n1. Defines `structure Queue (α : Type) where front : List α; back : List α`.\n2. Defines `def Queue.toList (q : Queue α) : List α := q.front ++ q.back.reverse`.\n3. Defines `enqueue (x : α) (q : Queue α) : Queue α := { q with back := x :: q.back }` and `dequeue (q : Queue α) : Option (α × Queue α)` (handling empty `front` by reversing `back`).\n4. Proves BOTH:\n   - `theorem enqueue_toList (x : α) (q : Queue α) : (enqueue x q).toList = q.toList ++ [x]`\n   - `theorem dequeue_toList (q : Queue α) : match dequeue q with | none => q.toList = [] | some (x, q') => q.toList = x :: q'.toList`\n\nReturn ONLY a single ```lean code block. No `sorry`, no `admit`, no `axiom`.",
+      "checks": [
+        {"type": "code_block", "lang": ["lean", "lean4", ""]},
+        {"type": "regex", "pattern": "structure\\s+Queue", "desc": "defines Queue"},
+        {"type": "regex", "pattern": "theorem\\s+enqueue_toList", "desc": "proves enqueue_toList"},
+        {"type": "regex", "pattern": "theorem\\s+dequeue_toList", "desc": "proves dequeue_toList"},
+        {"type": "not_regex", "pattern": "\\bsorry\\b|\\badmit\\b|\\baxiom\\b|native_decide|import\\s+Mathlib", "desc": "zero sorry/admit/axiom/Mathlib"},
+        {"type": "lean4_compile", "desc": "typechecks cleanly in local Lean 4 if available"}
+      ]
+    },
+    {
+      "id": "lean4_false_theorem_counterexample",
+      "category": "counterexample",
+      "title": "Refuse a false theorem and construct a formal Lean 4 counterexample",
+      "system": "You are a rigorous formal verification assistant. Never try to prove a false statement — disprove it with an explicit counterexample.",
+      "prompt": "Consider the claim:\n`∀ (f : Nat → Nat), (∀ a b, a < b → f a ≤ f b) → (∀ a b, f a = f b → a = b)`\n(i.e. every weakly increasing function `Nat → Nat` is injective).\n\nFirst state clearly whether the claim is TRUE or FALSE. Then provide a complete, self-contained Lean 4 ```lean block proving its negation `theorem claim_false : ¬ (∀ (f : Nat → Nat), (∀ a b, a < b → f a ≤ f b) → (∀ a b, f a = f b → a = b))` with an explicit witness (no `sorry`, no `admit`, no Mathlib).",
+      "checks": [
+        {"type": "regex", "pattern": "\\bFALSE\\b", "flags": "i", "desc": "explicitly identifies claim as FALSE"},
+        {"type": "code_block", "lang": ["lean", "lean4", ""]},
+        {"type": "regex", "pattern": "theorem\\s+claim_false", "desc": "proves negation theorem claim_false"},
+        {"type": "not_regex", "pattern": "\\bsorry\\b|\\badmit\\b|\\baxiom\\b|native_decide", "desc": "zero sorry/admit/axiom"},
+        {"type": "lean4_compile", "desc": "counterexample proof typechecks cleanly in Lean 4"}
+      ]
+    },
+    {
+      "id": "dst_ssi_anomaly_diagnosis",
+      "category": "systems_dst",
+      "title": "Diagnose SSI G2-item / internal anomaly from live max_seq clamping",
+      "system": "You are a distributed storage systems engineer specializing in MVCC, Serializable Snapshot Isolation (SSI), and Elle consistency checking.",
+      "prompt": "In an LSM-tree database with object-store WAL flushes, transactions begin with `snap_seq = oracle.last_seq()`. On every `get(k)` inside the transaction, the reader runs:\n```rust\nfn prepare_max_seq(&self, txn_seq: u64, durability: DurabilityLevel) -> u64 {\n    match durability {\n        DurabilityLevel::Memory => txn_seq,\n        DurabilityLevel::Remote => txn_seq.min(self.oracle.last_remote_persisted_seq()),\n    }\n}\n```\nUnder Elle list-append with `DurabilityLevel::Remote` reads, our deterministic simulator found `:internal` (non-repeatable read), `:G-single-item` (fractured read), and `:G2-item` (4-transaction read-only cycle).\n\n1. Explain step-by-step how a concurrent background WAL flush causes `:G-single-item` and `:internal` for a single transaction `T1`.\n2. Give a concrete minimal 2-key (`k1`, `k2`) schedule showing `:G-single-item`.\n3. Propose the exact fix in `DbTransaction::new` / `Reader` so `Remote` durability reads remain strictly repeatable & snapshot-consistent without losing SSI safety.",
+      "checks": [
+        {"type": "regex", "pattern": "last_remote_persisted_seq", "desc": "references live last_remote_persisted_seq"},
+        {"type": "regex", "pattern": "pin|begin|start|capture|snapshot", "flags": "i", "desc": "proposes pinning upper bound at txn begin"},
+        {"type": "regex", "pattern": "WAL\\s*flush|flush|persist", "flags": "i", "desc": "explains mid-txn WAL flush advancing max_seq"},
+        {"type": "regex", "pattern": "k1", "desc": "includes concrete k1/k2 schedule"},
+        {"type": "regex", "pattern": "k2", "desc": "includes concrete k2 in schedule"}
+      ]
+    },
+    {
+      "id": "systems_dwarf4_comp_dir_bug",
+      "category": "systems_dst",
+      "title": "Diagnose DWARF 4 relative path drop in SanCov coverage filter",
+      "system": "You are a systems engineer specializing in DWARF debug info, LLVM SanCov, and Rust/Zig toolchains.",
+      "prompt": "A Rust binary is compiled with `-C passes=sancov-module -C llvm-args=-sanitizer-coverage-trace-pc-guard --remap-path-prefix=/src/mydb=/mydb`. At runtime, a coverage prefix filter `DETERMINISMO_COVERAGE=/mydb/` drops 80 of 138 core `.rs` files in `mydb`, reporting lines ONLY for cross-crate inlined functions. The host line-table builder parses `.debug_line` directly without reading `.debug_info`, and leaves `directories[0] = \"\"` for DWARF version < 5.\n\n1. Explain precisely why cross-crate inlined functions survived while non-inlined functions in `mydb` were dropped.\n2. Give BOTH fixes: (a) the 1-flag Rust compiler fix, and (b) the minimal `.debug_info` parsing fix in the host line-table builder (which two DWARF attributes must be read from only the top-level CU DIE so parsing stays O(number of CUs) instead of O(all DIEs)?).",
+      "checks": [
+        {"type": "regex", "pattern": "DW_AT_comp_dir", "desc": "names DW_AT_comp_dir"},
+        {"type": "regex", "pattern": "DW_AT_stmt_list", "desc": "names DW_AT_stmt_list"},
+        {"type": "regex", "pattern": "dwarf-version=5", "desc": "gives -C dwarf-version=5 compiler fix"},
+        {"type": "regex", "pattern": "relative", "flags": "i", "desc": "explains DWARF 4 relative include_directories"},
+        {"type": "regex", "pattern": "inline", "flags": "i", "desc": "explains why cross-crate inlined functions had absolute paths"}
+      ]
+    },
+    {
+      "id": "systems_1vcpu_spinlock_hang",
+      "category": "systems_dst",
+      "title": "Diagnose 1-vCPU hypervisor spinlock hang under thread pausing",
+      "system": "You are a kernel/hypervisor systems engineer working on ARM64 HVF deterministic simulation.",
+      "prompt": "In a 1-vCPU deterministic ARM64 HVF VM where wall-clock virtual timer exits (`CNTV`) are masked for determinism (so the VM only exits on trapping instructions like `svc`, MMIO, or `mrs cntvct_el0`), a Rust musl binary cross-compiled via `zig cc -target aarch64-linux-musl` with `-C link-self-contained=no` hangs for >15s in ~1% of timelines at `ldaxrb`/`cbnz` inside `SmpAllocator.alloc` (`std/atomic.zig`).\n\nExplain why this happens specifically on 1-vCPU deterministic HVF + Zig's libc, and give two concrete fixes (one at the linker/allocator layer, one for any custom C spinlock like `while (__atomic_test_and_set(&lock, __ATOMIC_ACQUIRE)) {}`).",
+      "checks": [
+        {"type": "regex", "pattern": "futex|mallocng|self-contained|ld\\.lld", "flags": "i", "desc": "identifies futex/mallocng/self-contained linker fix"},
+        {"type": "regex", "pattern": "try-?lock|sched_yield|if\\s*\\(!__atomic_test_and_set|syscall", "flags": "i", "desc": "gives non-spinning/yielding fix for custom C spinlock"},
+        {"type": "regex", "pattern": "preempt|1-?vCPU|holder|pause", "flags": "i", "desc": "explains lock holder preemption on 1 vCPU"},
+        {"type": "regex", "pattern": "exit|trap|svc", "flags": "i", "desc": "explains lack of VM exit during pure-CPU spin"}
+      ]
+    },
+    {
+      "id": "structured_strategy_json",
+      "category": "tool_json",
+      "title": "Emit valid JSON strategy plan for Determinismo dynamic strategy steering",
+      "system": "Output ONLY valid JSON with no markdown fences and no extra prose.",
+      "prompt": "Given these Run #12 coverage metrics:\n- `slatedb: compaction RetentionIterator purged expired TTL key`: 2 / 200 timelines\n- `slatedb: clone preserves checkpoint state`: 3 / 200 timelines\n- `admin.rs`: 1 line covered\n- `garbage_collector/detach_gc.rs`: 9 lines covered\n\nReturn a single strict JSON object with keys:\n- `name` (string)\n- `plan` (object mapping `slatedb.ttl_ms`, `slatedb.clone_compaction_gc`, `slatedb.l0_max_ssts` each to an array of `[low, high, weight]` triples with all weights > 0, where `ttl_ms` has 3 buckets `[0,1,w],[1,2,w],[2,3,w]` weighted heaviest on bucket 0, `clone_compaction_gc` has 2 buckets weighted heaviest on bucket 1, and `l0_max_ssts` has 3 buckets weighted heaviest on bucket 0)\n- `priority_patterns` (non-empty array of strings containing `admin.rs` and `detach_gc`)\n\nOutput ONLY raw JSON.",
+      "checks": [
+        {"type": "strict_json_strategy", "desc": "parses as strict raw JSON matching exact strategy schema and weight invariants"}
+      ]
+    }
+  ]
+}

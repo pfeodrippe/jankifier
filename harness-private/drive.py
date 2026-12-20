@@ -3,6 +3,12 @@ model (harness.verify) make the model's code right more often?
 
     python3 drive.py lru,kv,queue 1,2,3 plain,verified
 
+Or against a remote OpenAI-compatible model (e.g. Muse Glimmer 1.5 BF16/NVFP4 on Colab G4):
+
+    TRIALS_OUT=trials-out/glimmer15-bf16 python3 drive.py lru,kv,queue 1,2,3 plain,verified \
+        --api-url https://<tunnel>/v1 --api-model meta-models/Muse-Glimmer-1.5-30B \
+        --api-key "$COLAB_API_KEY" --reasoning-effort high
+
 Each run is a process of its own, started for it and ended after it, so that nothing of
 another run (its conversation, the namespaces it loaded, results) is there:
 
@@ -28,7 +34,8 @@ The modes:
   verified  the task, VERIFY.md, the verify tool, and the gate: the turn ends only once the
             file passes harness.verify/check
 """
-import json, os, shutil, signal, socket, subprocess, sys, time
+import argparse, json, os, shutil, signal, socket, subprocess, sys, time
+from urllib.parse import urlparse
 
 PROJECT = '/Users/pfeodrippe/dev/jankifier'
 HARNESS = PROJECT + '/harness'
@@ -242,7 +249,12 @@ def make_home(mode):
 CACHE = subprocess.run(['getconf', 'DARWIN_USER_CACHE_DIR'], capture_output=True, text=True).stdout.strip()
 
 
-def confine_form():
+def is_local_url(url):
+    host = (urlparse(url).hostname or '').lower()
+    return host in ('localhost', '127.0.0.1', '::1')
+
+
+def confine_form(allow_network=False):
     # Readable besides the system's directories: the run's directory and temporary one, and
     # what compiling and running need (the build's cache and headers, the engine, Lean's
     # toolchain, Veil's build, the system's caches such as Metal's).
@@ -252,20 +264,29 @@ def confine_form():
     write = [HOME, TMP, CACHE, OUT, HARNESS + '/target/debug', USER_HOME + '/.cache/jank']
     hide = ['/private/tmp/claude-501']
     v = lambda xs: '[' + ' '.join(jstr(x) for x in xs) + ']'
-    return f'(tools/confine! {{:read {v(read)} :write {v(write)} :hide {v(hide)}}})'
+    net = ' :network true' if allow_network else ''
+    return f'(tools/confine! {{:read {v(read)} :write {v(write)} :hide {v(hide)}{net}}})'
 
 
-def setup(port):
-    ev(port, "(require '[inkling.core :as ink] '[harness.core :as h] '[harness.tools :as tools] "
-             "'[harness.verify :as verify] '[harness.team :as team])")
-    ev(port, '(def m (ink/open "../inkling/models/inkling-2-mini.ink"))', 300)
+def setup(port, api_cfg=None):
+    ev(port, "(require '[inkling.core :as ink] '[harness.core :as h] '[harness.api :as api] "
+             "'[harness.tools :as tools] '[harness.verify :as verify] '[harness.team :as team])")
+    if api_cfg:
+        api_key = api_cfg['key'] or os.environ.get('HARNESS_API_KEY') or os.environ.get('OPENCODE_API_KEY') or 'vllm-local'
+        effort_clause = f' :reasoning-effort {jstr(api_cfg["effort"])}' if api_cfg.get('effort') else ''
+        ev(port, f'(def m (api/model {jstr(api_cfg["model"])} '
+                 f'{{:api {jstr(api_cfg["url"])} :api-key {jstr(api_key)} '
+                 f':context {int(api_cfg["context"])} :timeout 600{effort_clause}}}))', 120)
+    else:
+        ev(port, '(def m (ink/open "../inkling/models/inkling-2-mini.ink"))', 300)
     ev(port, '(some? (verify/veil-session))', 300)
     ev(port, '(reset! verify/lake-project (str (cpp/harness.real_path @verify/lake-project)))')
     failed = ev(port, f'(str (cpp/harness.change_dir {jstr(HOME)}))')
     if failed != '""':
         raise RuntimeError('moving to the run\'s directory: ' + failed)
     ev(port, f'(reset! tools/hidden-paths [{jstr(PROJECT)}])')
-    ev(port, confine_form())
+    allow_net = bool(api_cfg and not is_local_url(api_cfg['url']))
+    ev(port, confine_form(allow_network=allow_net))
     # What the run must not reach, tried from inside: each must be refused.
     shared_tmp = subprocess.run(['getconf', 'DARWIN_USER_TEMP_DIR'], capture_output=True, text=True).stdout.strip()
     forbidden = [HARNESS + '/README.md', HARNESS + '/src/harness/core.jank', PRIVATE, OUT, USER_HOME,
@@ -290,20 +311,39 @@ def setup(port):
                        '(catch cpp/std.exception e :refused) (catch :default e :refused))')
     if slurped != ':refused':
         raise RuntimeError('slurp read the harness\'s sources: ' + slurped)
-    # The engine still works inside the sandbox.
-    said = ev(port, '(let [s (ink/session m 512)] (ink/eval! s "The capital of France is") '
-                    '(let [t (ink/top s 1)] (ink/free! s) (pr-str (mapv :piece t))))', 300)
-    if not said or 'Paris' not in said:
-        raise RuntimeError('the engine inside the sandbox said ' + str(said))
+    # The model still works inside the sandbox.
+    if api_cfg:
+        said = ev(port, '(let [a (api/agent m {:max-tokens 64 :stream false :compact nil})] '
+                        '(api/ask! a "Reply with one word: what is the capital of France?") '
+                        '(let [ans (api/answer a)] (api/close! a) (str ans)))', 180)
+        if not said or 'Paris' not in said:
+            raise RuntimeError('the API model inside the sandbox said ' + str(said))
+    else:
+        said = ev(port, '(let [s (ink/session m 512)] (ink/eval! s "The capital of France is") '
+                        '(let [t (ink/top s 1)] (ink/free! s) (pr-str (mapv :piece t))))', 300)
+        if not said or 'Paris' not in said:
+            raise RuntimeError('the engine inside the sandbox said ' + str(said))
     return probe
 
 
-def run_form(task, mode, seed):
+def run_form(task, mode, seed, api_cfg=None):
     t = TASKS[task]
     team = mode == 'team'
+    if team and api_cfg:
+        raise RuntimeError('team mode is only supported for local inkling models currently')
     verified = mode == 'verified' or team
     ask = t['ask'] + (verified_tail(t['file']) if verified else PLAIN_TAIL)
     recording = f'{OUT}/{task}-{mode}-{seed}.edn'
+    ns = 'api' if api_cfg else 'h'
+    sit = 'api/situation' if api_cfg else 'tools/situation'
+    ctx = int(api_cfg['context']) if api_cfg else (65536 if team else 131072)
+    extra_opts = ''
+    if api_cfg:
+        if api_cfg.get('effort'):
+            extra_opts += f'\n                    :reasoning-effort {jstr(api_cfg["effort"])}'
+        extra_opts += f'\n                    :stream {"true" if api_cfg.get("stream", True) else "false"}'
+    else:
+        extra_opts = '\n                    :effort :max\n                    :max-thinking 8192'
     return f'''
 (let [file (str {jstr(t['file'])})
       verified {'true' if verified else 'false'}
@@ -311,74 +351,57 @@ def run_form(task, mode, seed):
       current (atom nil)
       workers (atom nil)
       looped (atom false)
-      system (str tools/situation (when verified (str "\\n\\n" (slurp "VERIFY.md"))))
-      opts {{;; 128k tokens: about 4.3 GB of the engine's caches (64k each for a team's
-             ;; three agents). There is no compaction, and the long thinking of effort 0.99
-             ;; fills a context quickly.
-                    :context {65536 if team else 131072}
-                    ;; A verified run writes the code and its model: kv's runs ran out of 80 steps
-                    ;; with the two half done, so verified runs have twice a plain run's steps.
-                    :max-steps {160 if verified else 80}
-                    ;; As the publisher evaluates Inkling (temperature 1, top-p off, effort
-                    ;; 0.99), with room for the thinking that effort asks for.
-                    :effort :max
-                    :max-thinking 8192
+      system (str {sit} (when verified (str "\\n\\n" (slurp "VERIFY.md"))))
+      opts {{:context {ctx}
+                    :max-steps {160 if verified else 80}{extra_opts}
                     :max-tokens 12288
                     :sampling {{:temperature 1.0 :seed {int(seed)}}}
-                    ;; A verified run reminded of VERIFY.md's way of working when it has written
-                    ;; nothing after 8, 16 and 24 steps: two kv runs read the guides and every
-                    ;; example for 40 steps first, then ran out of steps.
                     :remind (fn [x step]
                               (when (and verified (contains? #{{8 16 24}} step)
-                                         (not (some (fn [e] (and (= :call (:role e)) (= "write_file" (:name e)))) (h/entries x))))
+                                         (not (some (fn [e] (and (= :call (:role e)) (= "write_file" (:name e)))) ({ns}/entries x))))
                                 (str step " steps and no file written yet. As VERIFY.md says: write a first small "
                                      "version of both files now (the code and its model, a few operations), run "
                                      "verify on it, and grow both from there. Look things up in VEIL.md when "
                                      "verify's messages need it; the harness's own source is not available.")))
                     :on-entry (fn [_]
                                 (when-let [x @current]
-                                  (h/save! x live)
-                                  ;; A team's workers too, beside it (live-coder.edn, ...).
+                                  ({ns}/save! x live)
                                   (when-let [t @workers]
                                     (doseq [k [:coder :modeler]]
                                       (h/save! (get t k) (clojure.string/replace live #"\\.edn$" (str "-" (name k) ".edn")))))
-                                  ;; Going round in a loop: the last six results all the
-                                  ;; harness's "the same result as before" (a tool that reads)
-                                  ;; or "ran again and gave the same result" (one with effects).
-                                  ;; Ended, as the step limit would end it later.
-                                  (let [rs (take-last 6 (filter (fn [e] (= :result (:role e))) (h/entries x)))]
+                                  (let [rs (take-last 6 (filter (fn [e] (= :result (:role e))) ({ns}/entries x)))]
                                     (when (and (= 6 (count rs))
                                                (every? (fn [e] (or (clojure.string/starts-with? (str (:text e)) "(This call gave exactly this result before")
                                                                    (clojure.string/ends-with? (str (:text e)) "(It ran again and gave the same result as the last time it was called so.)"))) rs))
                                       (reset! looped true)
-                                      ;; (Not h/stop!, which waits for the turn: this runs inside it.)
                                       (swap! x assoc :stop true)))))}}
-      ;; A team (the coordinator has the task, the verify tool and the gate), or one agent.
       tm (when {'true' if team else 'false'} (team/team m {{:file file :system system :agent opts}}))
       a (if tm
           (:coordinator tm)
-          (h/agent m (merge opts {{:tools (vec (concat (tools/defaults) (when verified [(verify/tool)])))
+          ({ns}/agent m (merge opts {{:tools (vec (concat (tools/defaults) (when verified [(verify/tool)])))
                                   :system system
                                   :obligations (when verified (verify/gate file))}})))
       _ (reset! current a)
       _ (reset! workers tm)
       began (cpp/harness.seconds)
-      _ (h/ask! a {jstr(ask)})
-      _ (h/answer a)
+      _ ({ns}/ask! a {jstr(ask)})
+      _ ({ns}/answer a)
       seconds (- (cpp/harness.seconds) began)
-      _ (h/save! a {jstr(recording)})
+      _ ({ns}/save! a {jstr(recording)})
       _ (when tm
           (h/save! (:coder tm) {jstr(recording[:-4] + '-coder.edn')})
           (h/save! (:modeler tm) {jstr(recording[:-4] + '-modeler.edn')}))
       check (when verified (verify/attempt (fn [] (verify/check file))))
-      st (h/status a)
+      st ({ns}/status a)
       r {{:task :{task} :mode :{mode} :seed {int(seed)} :file file
+         :model {jstr(api_cfg['model'] if api_cfg else 'inkling-2-mini')}
          :verified (when verified (boolean (:ok check)))
-         :checks (count (filter (fn [e] (= :check (:role e))) (h/entries a)))
+         :checks (count (filter (fn [e] (= :check (:role e))) ({ns}/entries a)))
          :tokens (if tm (reduce + (map (fn [k] (:generated (h/status (get tm k)))) [:coordinator :coder :modeler])) (:generated st))
+         :tok_s (:tokens-per-second st)
          :seconds seconds :state (:state st) :looped @looped
          :recording {jstr(recording)}}}]
-  (if tm (team/close! tm) (h/close! a))
+  (if tm (team/close! tm) ({ns}/close! a))
   (pr-str r))'''
 
 
@@ -414,6 +437,36 @@ def grade_fresh(task, log):
 
 
 def main():
+    parser = argparse.ArgumentParser(description='Run jankifier agent trials (local Inkling or remote OpenAI-compatible API).')
+    parser.add_argument('tasks', help='Comma-separated tasks (e.g. lru,kv,queue)')
+    parser.add_argument('seeds', help='Comma-separated integer seeds (e.g. 1,2,3)')
+    parser.add_argument('modes', help='Comma-separated modes (plain,verified,team)')
+    parser.add_argument('--api-url', default=os.environ.get('HARNESS_API_URL'),
+                        help='OpenAI-compatible base URL (e.g. https://<tunnel>/v1 or http://127.0.0.1:8000/v1)')
+    parser.add_argument('--api-model', default=os.environ.get('HARNESS_API_MODEL'),
+                        help='Remote model ID (e.g. meta-models/Muse-Glimmer-1.5-30B)')
+    parser.add_argument('--api-key', default=os.environ.get('HARNESS_API_KEY'),
+                        help='Bearer token for remote API (defaults to HARNESS_API_KEY / OPENCODE_API_KEY / "vllm-local")')
+    parser.add_argument('--reasoning-effort', default=os.environ.get('HARNESS_REASONING_EFFORT', 'high'),
+                        help='Reasoning effort sent to API (low, medium, high, xhigh, max, or empty to omit)')
+    parser.add_argument('--context', type=int, default=int(os.environ.get('HARNESS_CONTEXT', '131072')),
+                        help='Context window budget for API agent (default 131072)')
+    parser.add_argument('--no-stream', action='store_true', help='Disable SSE streaming for API model')
+    args = parser.parse_args()
+
+    api_cfg = None
+    if args.api_url:
+        if not args.api_model:
+            sys.exit('--api-model is required when --api-url is set')
+        api_cfg = {
+            'url': args.api_url,
+            'model': args.api_model,
+            'key': args.api_key,
+            'effort': args.reasoning_effort or None,
+            'context': args.context,
+            'stream': not args.no_stream,
+        }
+
     # One driver at a time: two would share the run's directory. (Stop one with SIGTERM: a
     # background job ignores SIGINT.)
     import fcntl
@@ -423,9 +476,9 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         sys.exit('another driver is running')
-    tasks = sys.argv[1].split(',')
-    seeds = [int(x) for x in sys.argv[2].split(',')]
-    modes = sys.argv[3].split(',')
+    tasks = args.tasks.split(',')
+    seeds = [int(x) for x in args.seeds.split(',')]
+    modes = args.modes.split(',')
     os.makedirs(OUT, exist_ok=True)
     results_path = OUT + '/results.edn'
     results = []
@@ -452,11 +505,12 @@ def main():
                 try:
                     make_home(mode)
                     port, proc = start(log)
-                    setup(port)
-                    print(f'START {task} {mode} seed {seed}: a new process, its directory has '
+                    setup(port, api_cfg=api_cfg)
+                    model_desc = f"API {api_cfg['model']} @ {api_cfg['url']}" if api_cfg else 'local inkling-2-mini'
+                    print(f'START {task} {mode} seed {seed} ({model_desc}): a new process, its directory has '
                           f'{sorted(os.listdir(HOME))}, the sandbox refuses the harness, the trials and the results',
                           flush=True)
-                    answer = ev(port, run_form(task, mode, seed), 6 * 3600)
+                    answer = ev(port, run_form(task, mode, seed, api_cfg=api_cfg), 6 * 3600)
                     if answer is None:
                         # The process ended during the run (the agent's code crashed it: a
                         # future's deep recursion is a SIGBUS). Its conversation so far is in

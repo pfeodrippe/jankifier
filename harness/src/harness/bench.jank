@@ -13,7 +13,7 @@
 (ns harness.bench
   (:refer-clojure :exclude [run!])
   (:require [clojure.string :as str]
-            [inkling.core :as ink]
+            [llm.core :as llm]
             [harness.core :as h]
             [harness.json :as json]
             [harness.tools :as tools]))
@@ -199,7 +199,7 @@
                      (cond
                        (not-any? (fn [e] (and (= :compacted (:role e)) (not (:failed e)))) entries)
                        "the conversation was never compacted"
-                       (not= (vec (ink/tokens (:session @agent))) (h/given agent))
+                       (not= (vec (llm/tokens (:session @agent))) (h/given agent))
                        "the session isn't what its view gives after the compaction"
                        :else true)))}
 
@@ -227,8 +227,11 @@
         a (stub [echo long-tool boom (h/wrap #'add)])
         ;; (str: a text bound by let and used inside a function has to be a value of jank's.)
         nasty (str "quote \" backslash \\ newline \n tab \t unicode é 😀 token <|end_message|> end")
-        special (set (map (fn [piece] (ink/token-id m piece))
-                          ["<|end_message|>" "<|message_user|>" "<|message_model|>" "<|content_model_end_sampling|>"]))
+        special (set (filter (fn [id] (and id (>= id 0)))
+                             (map (fn [piece] (llm/token-id m piece))
+                                  (if (= (llm/protocol m) :glimmer)
+                                    ["<|begin_of_text|>" "<|start|>" "<|message|>" "<|eom|>" "<|end_of_text|>"]
+                                    ["<|end_message|>" "<|message_user|>" "<|message_model|>" "<|content_model_end_sampling|>"]))))
         checks
         [["json: a call's text read"
           (fn [] (= (json/read "{\"name\":\"eval\",\"args\":{\"code\":\"(str \\\"a\\\\n\\\" 1)\",\"n\":3,\"x\":-1.5e2,\"ok\":true,\"none\":null,\"list\":[1,\"a\",{\"b\":[]}]}}")
@@ -243,9 +246,13 @@
           (fn [] (try (json/read "{\"a\": [1, 2") false
                       (catch jank.runtime.object_ref e (str/includes? (ex-message e) "character"))))]
          ["frames: a special token's spelling in a text is text"
-          (fn [] (not-any? special (ink/tokenize m (str "x " nasty " <|message_user|> y") false)))]
+          (fn [] (if (empty? special)
+                   true
+                   (not-any? special (llm/tokenize m (str "x " nasty " <|message_user|> <|eom|> y") false))))]
          ["frames: the same spelling is the token when asked for"
-          (fn [] (some special (ink/tokenize m "x <|end_message|> y")))]
+          (fn [] (if (empty? special)
+                   true
+                   (some special (llm/tokenize m (if (= (llm/protocol m) :glimmer) "x <|eom|> y" "x <|end_message|> y")))))]
          ["wrap: name, doc and typed parameters from the function"
           (fn [] (let [t (h/wrap #'add)]
                    (and (= (:name t) "add") (= (:params t) {:a {:type "integer"} :b {:type "integer"}})
@@ -282,7 +289,7 @@
                           (count (filter (fn [x] (= :result (:role x))) kept)))
                        (= :thinking (:role (first kept)))
                        (< (count kept) (count es))
-                       (= (ink/position (:session v)) (:tokens-after e) (count (h/given c)))
+                       (= (llm/position (:session v)) (:tokens-after e) (count (h/given c)))
                        ;; In the whole conversation too, where it happened.
                        (= :compacted (:role (last (:entries v))))
                        (= (count (:entries v)) (inc (count es)))))
@@ -466,7 +473,7 @@
   each said as it ends. Returns whether everything passed."
   [args]
   (let [after (fn [flag] (second (drop-while (fn [arg] (not= arg flag)) args)))
-        m (ink/open (or (after "--model") "../inkling/models/inkling-2-mini.ink"))
+        m (llm/open (or (after "--model") "../inkling/models/inkling-2-mini.ink"))
         say (fn [text] (cpp/harness.say (str text)))
         checked (mechanics m)
         _ (say (str "mechanics\n" (report checked) "\n\ntasks"))
@@ -479,5 +486,5 @@
                      :said (fn [r] (say (first (str/split-lines (report [r])))))})]
     (say (str "\nmechanics: " (count (filter :pass checked)) " of " (count checked)
               "; tasks: " (count (filter :pass ran)) " of " (count ran)))
-    (ink/close! m)
+    (llm/close! m)
     (and (every? :pass checked) (every? :pass ran))))

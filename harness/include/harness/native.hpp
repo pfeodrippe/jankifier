@@ -3,7 +3,9 @@
 // arguments), a JSON string written (a tool's declaration), and what the default tools need
 // of the system (a command run, a directory listed).
 #pragma once
+#ifdef __APPLE__
 #include <sandbox.h>
+#endif
 #include <climits>
 #include <cxxabi.h>
 
@@ -958,6 +960,7 @@ namespace harness
    * starts afterwards is sandboxed too. */
   inline object_ref sandbox_self(object_ref const profile)
   {
+#ifdef __APPLE__
     char *error{};
     auto const text(to_std(profile));
 #pragma clang diagnostic push
@@ -970,6 +973,10 @@ namespace harness
     }
 #pragma clang diagnostic pop
     return str(said);
+#else
+    (void)profile;
+    return str("sandbox_self is only supported on macOS");
+#endif
   }
 
   inline void say(object_ref const text)
