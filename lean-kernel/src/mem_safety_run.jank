@@ -1,0 +1,261 @@
+(ns mem-safety-run
+  "Section 27.2: Universal Byte-Level Memory Safety & Unchecked-Indexing Proofs.
+
+  Proves bounds-free unchecked byte access, zero out-of-bounds reads/writes,
+  read-only immutability enforcement, subslice safety, post-free UAF rejection,
+  and big-endian u32 write-read roundtrip + frame preservation directly against
+  REAL production `raft.bin/reader-can-read?`, `raft.bin/pack-u32`, and
+  `raft.bin/u32-b0..b3`, plus 2 negative non-vacuity mutants (OOB & UAF)."
+  (:require [jank2lean :as l :refer [by <-]]
+            [jank2lean.mem :as mem]
+            [raft.bin :as bin]
+            [raft.proof.cpp-safety :as cs]
+            [lean.core :refer [Int]]
+            [lean.int32 :as Int32]
+            [lean.list :as List]))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: Real `raft.bin/reader-can-read?` => Unchecked Read Matches Safe Read
+;;            (Zero OOB, Zero UAF for EVERY offset k in [pos, pos + n))
+;; ---------------------------------------------------------------------------
+
+(l/defthm mem-reader-guard-implies-safe-unchecked-read
+  "BOUNDS & UNCHECKED INDEXING (∀ valid slice s, pos, n, k):
+  Whenever REAL `raft.bin/reader-can-read?` permits reading `n` bytes at `pos`
+  on an alive slice `s` of length `size`, EVERY byte index `k` in `[pos, pos + n)`
+  is strictly in-bounds (`k < (:len s)`) and `mem-read-u8 s k` equals
+  `(mr-ok (mem-read-u8-unchecked s k))` — eliminating runtime bounds checks."
+  [[s mem/MemSlice] [size :i32] [pos :i32] [n :i32] [k :nat]]
+  (l/given [halive (= (:alive? s) true)
+            hlen (= (l/int (:len s)) (l/int size))
+            hguard (= (bin/reader-can-read? size pos false n) true)
+            hk-lo (<= (l/int pos) (l/int k))
+            hk-hi (< (l/int k) (+ (l/int pos) (l/int n)))]
+    (and (< k (:len s))
+         (= (mem/mem-read-u8 s k) (mem/mr-ok (mem/mem-read-u8-unchecked s k))))
+    {:proof
+     [(l/simp [bin/reader-can-read? Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at hguard)
+      (l/have hsz := (Int32/toInt-lt size))
+      (l/have hklt (< k (:len s)) :by [l/grind])
+      (l/constructor)
+      [(l/exact hklt)]
+      [(l/simp [mem/mem-read-u8 mem/mem-read-u8-unchecked halive])
+       (l/have hnotge (not (<= (:len s) k)) :by [l/omega])
+       (l/simp [hnotge])
+       (l/exact hklt)]]}))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: Post-`mem-free` Use-After-Free (UAF) Rejection (Reads & Writes)
+;; ---------------------------------------------------------------------------
+
+(l/defthm mem-free-rejects-all-reads-and-writes
+  "USE-AFTER-FREE SAFETY (∀ slice s, off, byte, u32):
+  After `(mem-free s)`, EVERY byte read, u32 read, byte write, and u32 write at
+  ANY offset is rejected with `:mr-uaf` / `:mw-uaf`."
+  [[s mem/MemSlice] [off :nat] [b :u32] [v :u32]]
+  (and (= (mem/mem-read-u8 (mem/mem-free s) off) (mem/mr-uaf))
+       (= (mem/mem-read-u32-be (mem/mem-free s) off) (mem/mr-uaf))
+       (= (mem/mem-write-u8 (mem/mem-free s) off b) (mem/mw-uaf))
+       (= (mem/mem-write-u32-be (mem/mem-free s) off v) (mem/mw-uaf)))
+  {:proof
+   [(l/simp [mem/mem-free mem/mem-read-u8 mem/mem-read-u32-be
+             mem/mem-write-u8 mem/mem-write-u32-be])]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: Read-Only Mutability Enforcement & Out-Of-Bounds Rejection
+;; ---------------------------------------------------------------------------
+
+(l/defthm mem-ro-and-oob-rejected
+  "IMMUTABILITY & OOB SAFETY (∀ slice s, off, byte):
+  1. Writing to any alive immutable slice (`:mutable? = false`) returns `:mw-ro`.
+  2. Reading or writing any alive mutable slice at `off >= (:len s)` returns
+     `:mr-oob` / `:mw-oob`."
+  [[s mem/MemSlice] [off :nat] [b :u32]]
+  (and (l/=> (= (:alive? s) true) (= (:mutable? s) false)
+             (= (mem/mem-write-u8 s off b) (mem/mw-ro)))
+       (l/=> (= (:alive? s) true) (<= (:len s) off)
+             (= (mem/mem-read-u8 s off) (mem/mr-oob)))
+       (l/=> (= (:alive? s) true) (= (:mutable? s) true) (<= (:len s) off)
+             (= (mem/mem-write-u8 s off b) (mem/mw-oob))))
+  {:proof
+   [(l/constructor)
+    [(l/intro ha hro) (l/simp [mem/mem-write-u8 ha hro])]
+    (l/constructor)
+    [(l/intro ha hoob) (l/simp [mem/mem-read-u8 ha hoob])]
+    [(l/intro ha hmut hoob) (l/simp [mem/mem-write-u8 ha hmut hoob])]]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: Valid Subslice Preserves Bounds, Lifetime & Exact Byte Content
+;; ---------------------------------------------------------------------------
+
+(l/defthm mem-subslice-preserves-bytes
+  "SUBSLICE SAFETY (∀ valid slice s, off, sub-len, i < sub-len):
+  For any valid subslice `off + sub-len <= (:len s)`, the subslice is valid,
+  alive, has length `sub-len`, and reading index `i < sub-len` from the subslice
+  returns the EXACT same byte as reading `off + i` from the parent slice."
+  [[s mem/MemSlice] [off :nat] [sub-len :nat] [i :nat]]
+  (l/given [hval (= (mem/mem-valid? s) true)
+            hfit (<= (+ off sub-len) (:len s))
+            hi (< i sub-len)]
+    (and (= (mem/mem-valid? (mem/mem-subslice s off sub-len)) true)
+         (= (mem/mem-read-u8 (mem/mem-subslice s off sub-len) i)
+            (mem/mem-read-u8 s (+ off i))))
+    {:proof
+     [(l/simp [mem/mem-valid?] :at hval)
+      (l/obtain [halive hlen] := hval)
+      (l/simp [mem/mem-valid? mem/mem-subslice mem/mem-read-u8 halive hfit])
+      (l/have hnotge1 (not (<= sub-len i)) :by [l/omega])
+      (l/have hnotge2 (not (<= (:len s) (+ off i))) :by [l/omega])
+      (l/simp [hnotge1 hnotge2])
+      (l/constructor)
+      [l/omega]
+      [(l/have hlt1 (< i (count (drop off (:bytes s)))) :by [(l/simp) l/omega])
+       (l/have hlt2 (< (+ off i) (count (:bytes s))) :by [l/omega])
+       l/grind]]}))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 5: Big-Endian u32 Write-Read Roundtrip via REAL `raft.bin/pack-u32`
+;;            & `raft.bin/u32-b0..b3` + Frame Preservation Outside [off, off+4)
+;; ---------------------------------------------------------------------------
+
+(l/deflemma bytes-set-len
+  "Updating an in-bounds index preserves byte-vector length."
+  [[bs [:vec :u32]] [idx :nat] [v Int]]
+  (l/given [hlt (< idx (count bs))]
+    (= (count (mem/bytes-set bs idx v)) (count bs))
+    {:proof
+     [(l/simp [mem/bytes-set])
+      l/omega]}))
+
+(l/deflemma bytes-set-get-same
+  "Reading back the updated in-bounds index returns the written value."
+  [[bs [:vec :u32]] [idx :nat] [v Int]]
+  (l/given [hlt (< idx (count bs))]
+    (= (nth (mem/bytes-set bs idx v) idx) v)
+    {:proof
+     [(l/simp [mem/bytes-set])
+      l/grind]}))
+
+(l/deflemma bytes-set-get-other
+  "Updating index `idx` leaves every other index `j != idx` unchanged."
+  [[bs [:vec :u32]] [idx :nat] [j :nat] [v Int]]
+  (l/given [hlt (< idx (count bs))
+            hj (< j (count bs))
+            hne (not= j idx)]
+    (= (nth (mem/bytes-set bs idx v) j) (nth bs j))
+    {:proof
+     [(l/simp [mem/bytes-set])
+      l/grind]}))
+
+(defn mem-write-read-u32-ok? [s off v other]
+  (l/match (mem/mem-write-u32-be s off v)
+    [:mw-ok [s2]
+      (and (= (mem/mem-read-u32-be s2 off) (mem/mr-ok v))
+           (= (mem/mem-read-u8 s2 other) (mem/mem-read-u8 s other)))]
+    [:_ false]))
+(l/defschema mem-write-read-u32-ok? [[s mem/MemSlice] [off :nat] [v :u32] [other :nat]] :bool)
+
+(l/defthm mem-u32-be-write-read-roundtrip-and-frame
+  "BIG-ENDIAN U32 ROUNDTRIP + FRAME PRESERVATION (∀ valid mutable slice s, off+4 <= len, v :u32, other ∉ [off, off+4)):
+  Writing ANY 32-bit unsigned integer `v` via REAL `raft.bin/u32-b0..b3` at `off`
+  and reading back via REAL `raft.bin/pack-u32` recovers exact `v`, AND every
+  byte at `other < off` or `other >= off + 4` is bit-for-bit preserved."
+  [[s mem/MemSlice] [off :nat] [v :u32] [other :nat]]
+  (l/given [hval (= (mem/mem-valid? s) true)
+            hmut (= (:mutable? s) true)
+            hfit (<= (+ off 4) (:len s))
+            hother-lt (< other (:len s))
+            hdisj (or (< other off) (<= (+ off 4) other))]
+    (= (mem-write-read-u32-ok? s off v other) true)
+    {:uses [bytes-set-len bytes-set-get-same bytes-set-get-other cs/cpp-big-endian-u32-roundtrip]
+     :proof
+     [(l/simp [mem/mem-valid?] :at hval)
+      (l/obtain [halive hlen] := hval)
+      (l/have hnotgt (not (< (:len s) (+ off 4))) :by [l/omega])
+      (l/have hnotge-o (not (<= (:len s) other)) :by [l/omega])
+      (l/have hl0 (= (count (mem/bytes-set (:bytes s) off (bin/u32-b0 v))) (count (:bytes s)))
+        :by [(l/exact (bytes-set-len (:bytes s) off (bin/u32-b0 v) (by l/omega)))])
+      (l/have hl1 (= (count (mem/bytes-set (mem/bytes-set (:bytes s) off (bin/u32-b0 v)) (+ off 1) (bin/u32-b1 v))) (count (:bytes s)))
+        :by [(l/rw [(bytes-set-len _ (+ off 1) (bin/u32-b1 v) (by l/omega))]) (l/exact hl0)])
+      (l/have hl2 (= (count (mem/bytes-set (mem/bytes-set (mem/bytes-set (:bytes s) off (bin/u32-b0 v)) (+ off 1) (bin/u32-b1 v)) (+ off 2) (bin/u32-b2 v))) (count (:bytes s)))
+        :by [(l/rw [(bytes-set-len _ (+ off 2) (bin/u32-b2 v) (by l/omega))]) (l/exact hl1)])
+      (l/have hg0 (= (nth (mem/bytes-set (mem/bytes-set (mem/bytes-set (mem/bytes-set (:bytes s) off (bin/u32-b0 v)) (+ off 1) (bin/u32-b1 v)) (+ off 2) (bin/u32-b2 v)) (+ off 3) (bin/u32-b3 v)) off)
+                     (bin/u32-b0 v))
+        :by [(l/rw [(bytes-set-get-other _ (+ off 3) off (bin/u32-b3 v) (by l/omega) (by l/omega) (by l/omega))
+                    (bytes-set-get-other _ (+ off 2) off (bin/u32-b2 v) (by l/omega) (by l/omega) (by l/omega))
+                    (bytes-set-get-other _ (+ off 1) off (bin/u32-b1 v) (by l/omega) (by l/omega) (by l/omega))
+                    (bytes-set-get-same (:bytes s) off (bin/u32-b0 v) (by l/omega))])])
+      (l/have hg1 (= (nth (mem/bytes-set (mem/bytes-set (mem/bytes-set (mem/bytes-set (:bytes s) off (bin/u32-b0 v)) (+ off 1) (bin/u32-b1 v)) (+ off 2) (bin/u32-b2 v)) (+ off 3) (bin/u32-b3 v)) (+ off 1))
+                     (bin/u32-b1 v))
+        :by [(l/rw [(bytes-set-get-other _ (+ off 3) (+ off 1) (bin/u32-b3 v) (by l/omega) (by l/omega) (by l/omega))
+                    (bytes-set-get-other _ (+ off 2) (+ off 1) (bin/u32-b2 v) (by l/omega) (by l/omega) (by l/omega))
+                    (bytes-set-get-same _ (+ off 1) (bin/u32-b1 v) (by l/omega))])])
+      (l/have hg2 (= (nth (mem/bytes-set (mem/bytes-set (mem/bytes-set (mem/bytes-set (:bytes s) off (bin/u32-b0 v)) (+ off 1) (bin/u32-b1 v)) (+ off 2) (bin/u32-b2 v)) (+ off 3) (bin/u32-b3 v)) (+ off 2))
+                     (bin/u32-b2 v))
+        :by [(l/rw [(bytes-set-get-other _ (+ off 3) (+ off 2) (bin/u32-b3 v) (by l/omega) (by l/omega) (by l/omega))
+                    (bytes-set-get-same _ (+ off 2) (bin/u32-b2 v) (by l/omega))])])
+      (l/have hg3 (= (nth (mem/bytes-set (mem/bytes-set (mem/bytes-set (mem/bytes-set (:bytes s) off (bin/u32-b0 v)) (+ off 1) (bin/u32-b1 v)) (+ off 2) (bin/u32-b2 v)) (+ off 3) (bin/u32-b3 v)) (+ off 3))
+                     (bin/u32-b3 v))
+        :by [(l/rw [(bytes-set-get-same _ (+ off 3) (bin/u32-b3 v) (by l/omega))])])
+      (l/have hgo (= (nth (mem/bytes-set (mem/bytes-set (mem/bytes-set (mem/bytes-set (:bytes s) off (bin/u32-b0 v)) (+ off 1) (bin/u32-b1 v)) (+ off 2) (bin/u32-b2 v)) (+ off 3) (bin/u32-b3 v)) other)
+                     (nth (:bytes s) other))
+        :by [(l/rw [(bytes-set-get-other _ (+ off 3) other (bin/u32-b3 v) (by l/omega) (by l/omega) (by l/omega))
+                    (bytes-set-get-other _ (+ off 2) other (bin/u32-b2 v) (by l/omega) (by l/omega) (by l/omega))
+                    (bytes-set-get-other _ (+ off 1) other (bin/u32-b1 v) (by l/omega) (by l/omega) (by l/omega))
+                    (bytes-set-get-other (:bytes s) off other (bin/u32-b0 v) (by l/omega) (by l/omega) (by l/omega))])])
+      (l/have hrt := (cs/cpp-big-endian-u32-roundtrip 0 (by l/omega) 0 (by l/omega) 0 (by l/omega) 0 (by l/omega) v (by l/omega)))
+      (l/simp :at hg0)
+      (l/simp :at hg1)
+      (l/simp :at hg2)
+      (l/simp :at hg3)
+      (l/simp :at hgo)
+      (l/simp [mem-write-read-u32-ok? mem/mem-write-u32-be mem/mem-read-u32-be mem/mem-read-u8
+               halive hmut hnotgt hnotge-o hg0 hg1 hg2 hg3 hgo hrt])]}))
+
+;; ---------------------------------------------------------------------------
+;; Negative Non-Vacuity Mutants (ALL MUST FAIL -> :error!)
+;; ---------------------------------------------------------------------------
+
+(l/defthm mem-mutant-oob-write-succeeds-fails
+  "NEGATIVE MUTANT: claiming writing at `off = (:len s)` succeeds FAILS (returns `:mw-oob`)."
+  [[s mem/MemSlice] [b :u32]]
+  (l/given [ha (= (:alive? s) true) hm (= (:mutable? s) true)]
+    (= (mem/mem-write-u8 s (:len s) b) (mem/mw-ok s))
+    {:proof [(l/simp [mem/mem-write-u8 ha hm])]}))
+
+(l/defthm mem-mutant-uaf-read-succeeds-fails
+  "NEGATIVE MUTANT: claiming reading after `mem-free` returns `:mr-ok` FAILS."
+  [[s mem/MemSlice] [off :nat]]
+  (= (mem/mem-read-u8 (mem/mem-free s) off)
+     (mem/mr-ok (mem/mem-read-u8-unchecked s off)))
+  {:proof [(l/simp [mem/mem-free mem/mem-read-u8])]})
+
+;; ---------------------------------------------------------------------------
+;; Live Jank Execution Conformance + Runner
+;; ---------------------------------------------------------------------------
+
+(defn mem-live-conformance? []
+  (let [s (mem/mem-make 4096 8 true [0 0 0 0 99 0])
+        w (mem/mem-write-u32-be s 0 1380009556) ;; 'RAFT'
+        s2 (l/match w [:mw-ok [sl] sl] [:_ s])
+        sub (mem/mem-subslice s2 1 3)
+        freed (mem/mem-free s2)]
+    (and (= (mem/mem-read-u32-be s2 0) (mem/mr-ok 1380009556))
+         (= (mem/mem-read-u8 s2 4) (mem/mr-ok 99))
+         (= (mem/mem-read-u8 sub 0) (mem/mem-read-u8 s2 1))
+         (= (mem/mem-read-u8 freed 0) (mem/mr-uaf))
+         (= (mem/mem-read-u8 s2 6) (mem/mr-oob))
+         (= (mem/mem-write-u8 (assoc s2 :mutable? false) 0 1) (mem/mw-ro)))))
+
+(defn run-checks! []
+  (println "mem-live-conformance:" (mem-live-conformance?))
+  (println "mem-reader-guard-unchecked-read:" (:status (l/check! mem-reader-guard-implies-safe-unchecked-read)))
+  (println "mem-free-rejects-uaf:" (:status (l/check! mem-free-rejects-all-reads-and-writes)))
+  (println "mem-ro-and-oob-rejected:" (:status (l/check! mem-ro-and-oob-rejected)))
+  (println "mem-subslice-preserves-bytes:" (:status (l/check! mem-subslice-preserves-bytes)))
+  (println "mem-u32-be-roundtrip-frame:" (:status (l/check! mem-u32-be-write-read-roundtrip-and-frame)))
+  (println "mem-mutant-oob-write-fails:" (:status (l/check! mem-mutant-oob-write-succeeds-fails)))
+  (println "mem-mutant-uaf-read-fails:" (:status (l/check! mem-mutant-uaf-read-succeeds-fails))))
+
+(comment
+  (run-checks!))

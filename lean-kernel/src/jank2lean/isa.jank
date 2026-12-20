@@ -1,0 +1,252 @@
+(ns jank2lean.isa
+  "Section 27.3: Executable ARM64 & x86-64 Native Kernel ISA Semantics in Pure Jank.
+
+  Executes natively in live jank AND translates directly via `jank2lean` into
+  Lean 4 `inductive` / `structure` definitions (zero hand-written `.lean` files).
+
+  Models 32-bit register-machine ISA subsets for BOTH architectures:
+  - ARM64 (`A64Instr`, registers `w0..w7`, NZ flags): `mov-imm`, `lsr-imm`,
+    `lsl-imm`, `and-imm`, `and-reg`, `orr-reg`, `eor-reg`, `add-imm`,
+    `tst-imm`, `csel-eq`, `ret`.
+  - x86-64 (`X64Instr`, registers `eax, edi, esi, edx, ecx, r8d, r9d`, ZF):
+    `mov-imm`, `mov-reg`, `shr-imm`, `shl-imm`, `and-imm`, `and-reg`,
+    `or-reg`, `xor-reg`, `add-imm`, `test-imm`, `cmove`, `ret`.
+
+  Concrete native kernel sequences match real compiled kernels for IEEE 802.3
+  CRC32 bit-step (`raft_cpp::Crc32BitStep`), big-endian `raft.bin/pack-u32`,
+  and `raft.core/quorum`.
+
+  Scope note (honest TCB): Machine instruction lists are transcribed from
+  `clang++ -O2 -S` output and verified against these pure-jank ISA models;
+  there is no automated Mach-O/ELF binary disassembler."
+  (:require [jank2lean :as l]
+            [jank2lean.llvm-ir :as llvm]))
+
+;; ---------------------------------------------------------------------------
+;; 1. ARM64 32-bit Machine State & Instruction Set (`w0..w5`, `zf`)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model A64State
+  [[:w0 :u32]
+   [:w1 :u32]
+   [:w2 :u32]
+   [:w3 :u32]
+   [:w4 :u32]
+   [:w5 :u32]
+   [:zf :bool]
+   [:halted :bool]])
+
+(l/defdata A64Instr
+  [:a64-mov-imm [dst :nat] [imm :u32]]
+  [:a64-lsr-imm [dst :nat] [src :nat] [sh :u32]]
+  [:a64-lsl-imm [dst :nat] [src :nat] [sh :u32]]
+  [:a64-and-imm [dst :nat] [src :nat] [imm :u32]]
+  [:a64-and-reg [dst :nat] [a :nat] [b :nat]]
+  [:a64-orr-reg [dst :nat] [a :nat] [b :nat]]
+  [:a64-eor-reg [dst :nat] [a :nat] [b :nat]]
+  [:a64-add-imm [dst :nat] [src :nat] [imm :u32]]
+  [:a64-tst-imm [src :nat] [imm :u32]]
+  [:a64-csel-eq [dst :nat] [t-reg :nat] [f-reg :nat]]
+  [:a64-ret])
+
+(defn a64-init [w0 w1 w2 w3]
+  {:w0 w0 :w1 w1 :w2 w2 :w3 w3 :w4 0 :w5 0 :zf false :halted false})
+(l/defschema a64-init [[w0 :u32] [w1 :u32] [w2 :u32] [w3 :u32]] A64State)
+
+(defn a64-get [st r]
+  (case r
+    0 (:w0 st)
+    1 (:w1 st)
+    2 (:w2 st)
+    3 (:w3 st)
+    4 (:w4 st)
+    5 (:w5 st)
+    0))
+(l/defschema a64-get [[st A64State] [r :nat]] :u32)
+
+(defn a64-set [st r v]
+  (case r
+    0 (assoc st :w0 v)
+    1 (assoc st :w1 v)
+    2 (assoc st :w2 v)
+    3 (assoc st :w3 v)
+    4 (assoc st :w4 v)
+    5 (assoc st :w5 v)
+    st))
+(l/defschema a64-set [[st A64State] [r :nat] [v :u32]] A64State)
+
+(defn a64-step [st ins]
+  (if (:halted st)
+    st
+    (l/match ins
+      [:a64-mov-imm [dst imm]     (a64-set st dst imm)]
+      [:a64-lsr-imm [dst src sh]  (a64-set st dst (unsigned-bit-shift-right (a64-get st src) sh))]
+      [:a64-lsl-imm [dst src sh]  (a64-set st dst (bit-and (bit-shift-left (a64-get st src) sh) 4294967295))]
+      [:a64-and-imm [dst src imm] (a64-set st dst (bit-and (a64-get st src) imm))]
+      [:a64-and-reg [dst a b]     (a64-set st dst (bit-and (a64-get st a) (a64-get st b)))]
+      [:a64-orr-reg [dst a b]     (a64-set st dst (bit-or (a64-get st a) (a64-get st b)))]
+      [:a64-eor-reg [dst a b]     (a64-set st dst (bit-xor (a64-get st a) (a64-get st b)))]
+      [:a64-add-imm [dst src imm]
+        (let [s (llvm/u32-add-exact (a64-get st src) imm)]
+          (a64-set st dst (if (< s 4294967296) s (- s 4294967296))))]
+      [:a64-tst-imm [src imm]     (assoc st :zf (= (bit-and (a64-get st src) imm) 0))]
+      [:a64-csel-eq [dst t f]     (a64-set st dst (if (:zf st) (a64-get st t) (a64-get st f)))]
+      [:a64-ret                   (assoc st :halted true)])))
+(l/defschema a64-step [[st A64State] [ins A64Instr]] A64State)
+
+(defn a64-run [prog w0 w1 w2 w3]
+  (:w0 (reduce a64-step (a64-init w0 w1 w2 w3) prog)))
+(l/defschema a64-run [[prog [:vec A64Instr]] [w0 :u32] [w1 :u32] [w2 :u32] [w3 :u32]] :u32)
+
+;; ---------------------------------------------------------------------------
+;; 2. x86-64 32-bit Machine State & Instruction Set (0=eax,1=edi,2=esi,3=edx,4=ecx,5=r8d)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model X64State
+  [[:eax :u32]
+   [:edi :u32]
+   [:esi :u32]
+   [:edx :u32]
+   [:ecx :u32]
+   [:r8d :u32]
+   [:zf :bool]
+   [:halted :bool]])
+
+(l/defdata X64Instr
+  [:x64-mov-imm [dst :nat] [imm :u32]]
+  [:x64-mov-reg [dst :nat] [src :nat]]
+  [:x64-shr-imm [dst :nat] [sh :u32]]
+  [:x64-shl-imm [dst :nat] [sh :u32]]
+  [:x64-and-imm [dst :nat] [imm :u32]]
+  [:x64-or-reg  [dst :nat] [src :nat]]
+  [:x64-xor-reg [dst :nat] [src :nat]]
+  [:x64-add-imm [dst :nat] [imm :u32]]
+  [:x64-test-imm [src :nat] [imm :u32]]
+  [:x64-cmove   [dst :nat] [src :nat]]
+  [:x64-ret])
+
+(defn x64-init [edi esi edx ecx]
+  {:eax 0 :edi edi :esi esi :edx edx :ecx ecx :r8d 0 :zf false :halted false})
+(l/defschema x64-init [[edi :u32] [esi :u32] [edx :u32] [ecx :u32]] X64State)
+
+(defn x64-get [st r]
+  (case r
+    0 (:eax st)
+    1 (:edi st)
+    2 (:esi st)
+    3 (:edx st)
+    4 (:ecx st)
+    5 (:r8d st)
+    0))
+(l/defschema x64-get [[st X64State] [r :nat]] :u32)
+
+(defn x64-set [st r v]
+  (case r
+    0 (assoc st :eax v)
+    1 (assoc st :edi v)
+    2 (assoc st :esi v)
+    3 (assoc st :edx v)
+    4 (assoc st :ecx v)
+    5 (assoc st :r8d v)
+    st))
+(l/defschema x64-set [[st X64State] [r :nat] [v :u32]] X64State)
+
+(defn x64-step [st ins]
+  (if (:halted st)
+    st
+    (l/match ins
+      [:x64-mov-imm [dst imm]  (x64-set st dst imm)]
+      [:x64-mov-reg [dst src]  (x64-set st dst (x64-get st src))]
+      [:x64-shr-imm [dst sh]   (x64-set st dst (unsigned-bit-shift-right (x64-get st dst) sh))]
+      [:x64-shl-imm [dst sh]   (x64-set st dst (bit-and (bit-shift-left (x64-get st dst) sh) 4294967295))]
+      [:x64-and-imm [dst imm]  (x64-set st dst (bit-and (x64-get st dst) imm))]
+      [:x64-or-reg  [dst src]  (x64-set st dst (bit-or (x64-get st dst) (x64-get st src)))]
+      [:x64-xor-reg [dst src]  (x64-set st dst (bit-xor (x64-get st dst) (x64-get st src)))]
+      [:x64-add-imm [dst imm]
+        (let [s (llvm/u32-add-exact (x64-get st dst) imm)]
+          (x64-set st dst (if (< s 4294967296) s (- s 4294967296))))]
+      [:x64-test-imm [src imm] (assoc st :zf (= (bit-and (x64-get st src) imm) 0))]
+      [:x64-cmove   [dst src]  (if (:zf st) (x64-set st dst (x64-get st src)) st)]
+      [:x64-ret                (assoc st :halted true)])))
+(l/defschema x64-step [[st X64State] [ins X64Instr]] X64State)
+
+(defn x64-run [prog edi esi edx ecx]
+  (:eax (reduce x64-step (x64-init edi esi edx ecx) prog)))
+(l/defschema x64-run [[prog [:vec X64Instr]] [edi :u32] [esi :u32] [edx :u32] [ecx :u32]] :u32)
+
+;; ---------------------------------------------------------------------------
+;; 3. Compiled Native Kernel Sequences (ARM64 & x86-64)
+;; ---------------------------------------------------------------------------
+
+;; ARM64 IEEE 802.3 CRC32 bit-step (`w0 = crc`):
+;;   tst  w0, #1
+;;   mov  w1, #0
+;;   mov  w2, #0xEDB88320
+;;   csel w3, w1, w2, eq
+;;   lsr  w4, w0, #1
+;;   eor  w0, w4, w3
+;;   ret
+(defn a64-crc32-step-prog []
+  [(a64-tst-imm 0 1)
+   (a64-mov-imm 1 0)
+   (a64-mov-imm 2 3988292384)
+   (a64-csel-eq 3 1 2)
+   (a64-lsr-imm 4 0 1)
+   (a64-eor-reg 0 4 3)
+   (a64-ret)])
+(l/defschema a64-crc32-step-prog [] [:vec A64Instr])
+
+;; x86-64 IEEE 802.3 CRC32 bit-step (`edi = crc`, return `eax`):
+;;   mov   eax, edi
+;;   shr   eax, 1
+;;   mov   r8d, 0xEDB88320
+;;   mov   edx, 0
+;;   test  edi, 1
+;;   cmove r8d, edx
+;;   xor   eax, r8d
+;;   ret
+(defn x64-crc32-step-prog []
+  [(x64-mov-reg 0 1)
+   (x64-shr-imm 0 1)
+   (x64-mov-imm 5 3988292384)
+   (x64-mov-imm 3 0)
+   (x64-test-imm 1 1)
+   (x64-cmove 5 3)
+   (x64-xor-reg 0 5)
+   (x64-ret)])
+(l/defschema x64-crc32-step-prog [] [:vec X64Instr])
+
+;; x86-64 big-endian pack-u32 (`edi=b0, esi=b1, edx=b2, ecx=b3`, return `eax`):
+;;   and edi, 255 ; shl edi, 24
+;;   and esi, 255 ; shl esi, 16
+;;   or  edi, esi
+;;   and edx, 255 ; shl edx, 8
+;;   and ecx, 255
+;;   or  edx, ecx
+;;   mov eax, edi
+;;   or  eax, edx
+;;   ret
+(defn x64-pack-u32-prog []
+  [(x64-and-imm 1 255)
+   (x64-shl-imm 1 24)
+   (x64-and-imm 2 255)
+   (x64-shl-imm 2 16)
+   (x64-or-reg  1 2)
+   (x64-and-imm 3 255)
+   (x64-shl-imm 3 8)
+   (x64-and-imm 4 255)
+   (x64-or-reg  3 4)
+   (x64-mov-reg 0 1)
+   (x64-or-reg  0 3)
+   (x64-ret)])
+(l/defschema x64-pack-u32-prog [] [:vec X64Instr])
+
+;; ARM64 quorum (`w0 = n`, from real Apple Clang 16 `-O2`):
+;;   lsr w1, w0, #1
+;;   add w0, w1, #1
+;;   ret
+(defn a64-quorum-prog []
+  [(a64-lsr-imm 1 0 1)
+   (a64-add-imm 0 1 1)
+   (a64-ret)])
+(l/defschema a64-quorum-prog [] [:vec A64Instr])

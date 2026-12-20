@@ -154,6 +154,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Raft real imperative stack & end-to-end refinement proofs (`durable`, `bin`, `tcp`, `tls`, `transport`, `server`, `metrics`, `cli`, `wal`, `storage`, `linearizable`, `cluster`, `client`) | Supported | 16 whole-stack checks (`imperative_stack_safety.jank`) + 11 refinement checks (`refinement_safety.jank`) + 20 full-coverage whole-stack/process checks & mutants (`full_coverage_safety.jank`, `full_coverage_stack_safety.jank`, `full_coverage_node_safety.jank`, `full_coverage_cli_safety.jank`); zero `defmodel` on jank code, CI `[lean-coverage]` gate **`100.0%` (`460/460`, `0` uncovered)** |
 | Raft I/O/codec/TLS/TCP, cross-module seams, whole-system & differential conformance | Supported | 30 pure-jank + C++ CRC32 checks (`cpp_safety.jank`), 11 server-extension/seam checks (`server_ext_safety.jank`), 7 whole-system end-to-end checks (`system_safety.jank`), 12 aux checks (`aux_safety.jank`), 51+15 runtime-vs-Lean differential checks (`diff_conformance_run.jank`, `diff_corpus_run.jank`) |
 | Raft chaos, linearizability, soak, benchmark & multi-process crash tests | Supported | `raft_chaos_run.jank`, `raft_linearizable_run.jank`, `raft_soak_run.jank`, `raft_prod_soak.jank`, `raft_bench.jank`, `tools/raft-multiprocess-chaos.sh` |
+| Lower-level LLVM IR, byte-slice memory & ARM64/x86-64 ISA kernel proofs | Supported (modeled) | Pure-jank executable models proved against real `raft.core/quorum`, `raft.bin/pack-u32`, `raft.bin/reader-can-read?`, `raft_cpp::Crc32BitStep` (`llvm_ir.jank` / `llvm_validation_run.jank`, `mem.jank` / `mem_safety_run.jank`, `isa.jank` / `isa_kernel_run.jank`); honest scope: LLVM IR and ISA sequences are transcribed from `clang++ -O2` output rather than parsed from compiled binaries |
 | Clojars packaging (`jank2lean` + standalone `raft` + `raft-proofs`) | Supported | `packages/jank2lean/build-package.sh`, `packages/raft/build-package.sh` |
 
 ## Raft safety and liveness properties
@@ -183,10 +184,10 @@ theorems use only Lean's standard three axioms (`propext`, `Classical.choice`,
 ## Current evidence
 
 ```text
-ParallelJankProve: exit=0, shards=23, jobs=6
+ParallelJankProve: exit=0, shards=24, jobs=6
 [lean-coverage] raft_prod_fns=460/460 (100.0%) total_proved_raft_vars=465 uncovered=0 min_gate=100.0% status=PASS
-[audit-report] wrote AUDIT_REPORT.md (proved_defthms=191, mutants=44)
-checks=738 ok=642 error=96 values=275 known-failures=0 unexpected=0
+[audit-report] wrote AUDIT_REPORT.md (proved_defthms=217, mutants=53)
+checks=773 ok=668 error=105 values=281 known-failures=0 unexpected=0
 raft-multiprocess-chaos.sh: PASS (3 OS processes converged after SIGKILL + torn binary WAL)
 nrepl.sh live hot-reload check: PASS (runtime.jank hot-reloaded and full_coverage_cli_safety verified in-process)
 ```

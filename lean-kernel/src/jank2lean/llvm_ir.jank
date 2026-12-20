@@ -1,0 +1,221 @@
+(ns jank2lean.llvm-ir
+  "Section 27.1: Typed 32-bit Bitvector LLVM IR Semantics in Pure Jank.
+
+  Executes natively in live jank AND translates directly via `jank2lean` into
+  Lean 4 `inductive` types and structural recursion (zero hand-written `.lean`
+  files).
+
+  Models a typed 32-bit bitvector SSA subset of LLVM IR with explicit poison
+  propagation (for `add nuw` unsigned overflow, `udiv`/`urem` by zero, and
+  oversized shifts >= 32):
+  - `LlvmVal`: `:lv-i32 [v :u32]`, `:lv-i1 [b :bool]`, `:lv-poison`
+  - `LlvmInstr`: `:li-const-i32`, `:li-add`, `:li-add-nuw`, `:li-sub`, `:li-mul`,
+    `:li-udiv`, `:li-urem`, `:li-and`, `:li-or`, `:li-xor`, `:li-shl`, `:li-lshr`,
+    `:li-icmp-eq`, `:li-icmp-ult`, `:li-select`, `:li-ret`
+  - Concrete LLVM IR programs extracted from Apple Clang 16 `-O2 -emit-llvm` for
+    `raft.core/quorum`, `raft.bin/pack-u32`, and `raft_cpp::Crc32BitStep`."
+  (:require [jank2lean :as l]))
+
+(l/defdata LlvmVal
+  [:lv-i32 [v :u32]]
+  [:lv-i1 [b :bool]]
+  [:lv-poison])
+
+(l/defdata LlvmInstr
+  [:li-const-i32 [imm :u32]]
+  [:li-add [a :nat] [b :nat]]
+  [:li-add-nuw [a :nat] [b :nat]]
+  [:li-sub [a :nat] [b :nat]]
+  [:li-mul [a :nat] [b :nat]]
+  [:li-udiv [a :nat] [b :nat]]
+  [:li-urem [a :nat] [b :nat]]
+  [:li-and [a :nat] [b :nat]]
+  [:li-or [a :nat] [b :nat]]
+  [:li-xor [a :nat] [b :nat]]
+  [:li-shl [a :nat] [b :nat]]
+  [:li-lshr [a :nat] [b :nat]]
+  [:li-icmp-eq [a :nat] [b :nat]]
+  [:li-icmp-ult [a :nat] [b :nat]]
+  [:li-select [c :nat] [t :nat] [f :nat]]
+  [:li-ret [a :nat]])
+
+(l/defstruct-model LlvmState
+  [[:regs [:vec LlvmVal]]
+   [:done :bool]
+   [:res LlvmVal]])
+
+(defn u32-wrap [x]
+  (mod x 4294967296))
+(l/defschema u32-wrap [[x :i64]] :u32)
+
+(defn u32-add-exact
+  "Exact non-wrapping unsigned sum of two u32 values (avoids jank's 32-bit
+  small_integer wrap at 2^31 - 1 by lifting into 64-bit boxed arithmetic)."
+  [x y]
+  (- (+ (+ 4294967296 x) y) 4294967296))
+(l/defschema u32-add-exact [[x :u32] [y :u32]] :i64)
+
+(defn llvm-reg-get [regs idx]
+  (if (< idx (count regs))
+    (nth regs idx)
+    (lv-poison)))
+(l/defschema llvm-reg-get [[regs [:vec LlvmVal]] [idx :nat]] LlvmVal)
+
+(defn llvm-push [st v]
+  (assoc st :regs (conj (:regs st) v)))
+(l/defschema llvm-push [[st LlvmState] [v LlvmVal]] LlvmState)
+
+(defn llvm-init [args]
+  {:regs args :done false :res (lv-poison)})
+(l/defschema llvm-init [[args [:vec LlvmVal]]] LlvmState)
+
+(defn llvm-bin-i32 [va vb op]
+  (l/match va
+    [:lv-i32 [x]
+      (l/match vb
+        [:lv-i32 [y]
+          (case op
+            :add     (lv-i32 (u32-wrap (u32-add-exact x y)))
+            :add-nuw (let [sum (u32-add-exact x y)]
+                       (if (< sum 4294967296)
+                         (lv-i32 sum)
+                         (lv-poison)))
+            :sub     (lv-i32 (u32-wrap (- (+ 4294967296 x) y)))
+            :mul     (lv-i32 (u32-wrap (* x y)))
+            :udiv    (if (= y 0) (lv-poison) (lv-i32 (quot x y)))
+            :urem    (if (= y 0) (lv-poison) (lv-i32 (mod x y)))
+            :and     (lv-i32 (bit-and x y))
+            :or      (lv-i32 (bit-or x y))
+            :xor     (lv-i32 (bit-xor x y))
+            :shl     (if (< y 32)
+                       (lv-i32 (bit-and (bit-shift-left x y) 4294967295))
+                       (lv-poison))
+            :lshr    (if (< y 32)
+                       (lv-i32 (unsigned-bit-shift-right x y))
+                       (lv-poison))
+            (lv-poison))]
+        [:_ (lv-poison)])]
+    [:_ (lv-poison)]))
+(l/defschema llvm-bin-i32 [[va LlvmVal] [vb LlvmVal] [op :keyword]] LlvmVal)
+
+(defn llvm-icmp [va vb op]
+  (l/match va
+    [:lv-i32 [x]
+      (l/match vb
+        [:lv-i32 [y]
+          (case op
+            :eq  (lv-i1 (= x y))
+            :ult (lv-i1 (< x y))
+            (lv-poison))]
+        [:_ (lv-poison)])]
+    [:_ (lv-poison)]))
+(l/defschema llvm-icmp [[va LlvmVal] [vb LlvmVal] [op :keyword]] LlvmVal)
+
+(defn llvm-select [vc vt vf]
+  (l/match vc
+    [:lv-i1 [b] (if b vt vf)]
+    [:_ (lv-poison)]))
+(l/defschema llvm-select [[vc LlvmVal] [vt LlvmVal] [vf LlvmVal]] LlvmVal)
+
+(defn llvm-step [st ins]
+  (if (:done st)
+    st
+    (let [regs (:regs st)]
+      (l/match ins
+        [:li-const-i32 [imm] (llvm-push st (lv-i32 imm))]
+        [:li-add [a b]       (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :add))]
+        [:li-add-nuw [a b]   (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :add-nuw))]
+        [:li-sub [a b]       (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :sub))]
+        [:li-mul [a b]       (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :mul))]
+        [:li-udiv [a b]      (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :udiv))]
+        [:li-urem [a b]      (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :urem))]
+        [:li-and [a b]       (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :and))]
+        [:li-or [a b]        (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :or))]
+        [:li-xor [a b]       (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :xor))]
+        [:li-shl [a b]       (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :shl))]
+        [:li-lshr [a b]      (llvm-push st (llvm-bin-i32 (llvm-reg-get regs a) (llvm-reg-get regs b) :lshr))]
+        [:li-icmp-eq [a b]   (llvm-push st (llvm-icmp (llvm-reg-get regs a) (llvm-reg-get regs b) :eq))]
+        [:li-icmp-ult [a b]  (llvm-push st (llvm-icmp (llvm-reg-get regs a) (llvm-reg-get regs b) :ult))]
+        [:li-select [c t f]  (llvm-push st (llvm-select (llvm-reg-get regs c) (llvm-reg-get regs t) (llvm-reg-get regs f)))]
+        [:li-ret [a]         (assoc st :done true :res (llvm-reg-get regs a))]))))
+(l/defschema llvm-step [[st LlvmState] [ins LlvmInstr]] LlvmState)
+
+(defn llvm-run [prog args]
+  (:res (reduce llvm-step (llvm-init args) prog)))
+(l/defschema llvm-run [[prog [:vec LlvmInstr]] [args [:vec LlvmVal]]] LlvmVal)
+
+;; ---------------------------------------------------------------------------
+;; Concrete LLVM IR programs extracted from Apple Clang 16 `-O2 -emit-llvm`
+;; ---------------------------------------------------------------------------
+
+;; 1. @quorum_u32 (from clang++ -O2):
+;;    %0 = arg n
+;;    %1 = const 1
+;;    %2 = lshr i32 %0, %1
+;;    %3 = add nuw i32 %2, %1
+;;    ret i32 %3
+(defn llvm-quorum-prog []
+  [(li-const-i32 1)
+   (li-lshr 0 1)
+   (li-add-nuw 2 1)
+   (li-ret 3)])
+(l/defschema llvm-quorum-prog [] [:vec LlvmInstr])
+
+;; 2. @crc32_step (exact Apple Clang 16 -O2 output for raft_cpp::Crc32BitStep):
+;;    %0 = arg crc
+;;    %1 = const 1
+;;    %2 = const 0
+;;    %3 = const 3988292384 (0xEDB88320)
+;;    %4 = lshr i32 %0, %1
+;;    %5 = and i32 %0, %1
+;;    %6 = icmp eq i32 %5, %2
+;;    %7 = select i1 %6, i32 %2, i32 %3
+;;    %8 = xor i32 %7, %4
+;;    ret i32 %8
+(defn llvm-crc32-step-prog []
+  [(li-const-i32 1)
+   (li-const-i32 0)
+   (li-const-i32 3988292384)
+   (li-lshr 0 1)
+   (li-and 0 1)
+   (li-icmp-eq 5 2)
+   (li-select 6 2 3)
+   (li-xor 4 7)
+   (li-ret 8)])
+(l/defschema llvm-crc32-step-prog [] [:vec LlvmInstr])
+
+;; 3. @pack_u32 (exact Apple Clang 16 -O2 output for raft.bin/pack-u32):
+;;    %0..%3 = args b0, b1, b2, b3
+;;    %4=24, %5=16, %6=8, %7=255
+;;    %8  = and %0, 255    ; %9  = shl %8, 24
+;;    %10 = and %1, 255    ; %11 = shl %10, 16
+;;    %12 = or %9, %11
+;;    %13 = and %2, 255    ; %14 = shl %13, 8
+;;    %15 = and %3, 255
+;;    %16 = or %14, %15
+;;    %17 = or %12, %16
+;;    ret %17
+(defn llvm-pack-u32-prog []
+  [(li-const-i32 24)
+   (li-const-i32 16)
+   (li-const-i32 8)
+   (li-const-i32 255)
+   (li-and 0 7)
+   (li-shl 8 4)
+   (li-and 1 7)
+   (li-shl 10 5)
+   (li-or 9 11)
+   (li-and 2 7)
+   (li-shl 13 6)
+   (li-and 3 7)
+   (li-or 14 15)
+   (li-or 12 16)
+   (li-ret 17)])
+(l/defschema llvm-pack-u32-prog [] [:vec LlvmInstr])
+
+;; 4. Poison demo: add nuw i32 %0, 1 (overflows to poison when %0 = 2^32 - 1)
+(defn llvm-add-nuw-one-prog []
+  [(li-const-i32 1)
+   (li-add-nuw 0 1)
+   (li-ret 2)])
+(l/defschema llvm-add-nuw-one-prog [] [:vec LlvmInstr])

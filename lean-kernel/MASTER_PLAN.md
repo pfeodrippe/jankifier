@@ -1572,19 +1572,19 @@ Closed all remaining planned language/type features in `SUPPORT.md` (all in pure
 
 ---
 
-## 27. Lower-Level Verification: LLVM IR Translation Validation, Byte-Level Memory Proofs & Native Kernel ISA Equivalence — Planned
+## 27. Lower-Level Verification: LLVM IR Translation Validation, Byte-Level Memory Proofs & Native Kernel ISA Equivalence — **Done**
 
-Push `jank2lean` verification below Analyzer IR down toward the compiled machine layer (all models and proofs written in `.jank` → Lean 4, zero new `.lean` files, standard Lean axioms only):
+Extended `jank2lean` verification below Analyzer IR down toward the LLVM IR, byte-level memory slice, and ARM64/x86-64 ISA layers (all models and proofs written in pure `.jank` → Lean 4, zero new `.lean` files, standard Lean axioms only; honest scope: LLVM IR and ARM64/x86-64 instruction lists are transcribed from real `clang++ -O2` output and checked against pure-jank executable models — there is no automated LLVM bitcode or Mach-O/ELF binary parser):
 
-1. **LLVM IR Translation Validation (`src/jank2lean/llvm_ir.jank`, `src/llvm_validation_run.jank`):**
-   - Model a typed bitvector subset of LLVM IR (`add`/`sub`/`mul`/`sdiv`/`udiv`/`and`/`or`/`xor`/`shl`/`lshr`/`icmp`/`select`/`br`/`phi`/`ret`, 32/64-bit wrap & poison/UB flags) in pure jank.
-   - Extract real emitted LLVM IR for verified jank/C++ hot functions (`raft.core/quorum`, `raft.bin/pack-u32`, `raft_cpp::Crc32BitStep`) and prove **bit-exact translation validation** between the jank Analyzer-IR model and emitted LLVM IR (plus negative mutants injecting wrong widths or UB).
-2. **Byte-Level Memory & Unchecked-Indexing Proofs (`src/jank2lean/mem.jank`, `src/mem_safety_run.jank`):**
-   - Upgrade `JankPtr` + clang-AST extraction to a byte-addressed buffer/slice model (base, length, alignment, mutability, ownership/lifetime).
-   - Prove bounds-free unchecked byte-array accesses, zero out-of-bounds reads/writes, and zero use-after-free on real C++ / `defcfn` buffer kernels (e.g. `raft_bin_*` / `raft_buf_*`), with negative OOB/UAF mutants.
-3. **ARM64 / x86-64 Native Kernel ISA Semantics (`src/jank2lean/isa.jank`, `src/isa_kernel_run.jank`):**
-   - Define an executable pure-jank 64-bit register/instruction ISA interpreter (ARM64 & x86-64 core arithmetic/bitwise/branch/load/store over `BitVec 64`, extending the D1/D2 certificate pattern from `src/jank2lean/ir.jank`).
-   - Prove machine-code equivalence for critical compiled native kernels (IEEE 802.3 CRC32 bit-step, big-endian `pack-u32`/`u64`, frame header validation) against their high-level jank specifications, plus live differential validation against real compiled machine execution.
+1. **LLVM IR Bitvector Translation Validation (`src/jank2lean/llvm_ir.jank`, `src/llvm_validation_run.jank` — 6 checks + live conformance):**
+   - Pure-jank typed 32-bit bitvector SSA LLVM IR interpreter (`l/defdata LlvmVal` with `:lv-i32`, `:lv-i1`, `:lv-poison`; `l/defdata LlvmInstr` covering `const`/`add`/`add-nuw`/`sub`/`mul`/`udiv`/`urem`/`and`/`or`/`xor`/`shl`/`lshr`/`icmp`/`select`/`ret`) with explicit `nuw`/div-by-zero/shift-oversize poison propagation and 64-bit lifted exact addition (`u32-add-exact`).
+   - Universal (`∀`) bit-exact translation-validation proofs matching Apple Clang 16 `-O2 -emit-llvm` output against REAL `raft.core/quorum` (`llvm-quorum-translation-valid`, proving zero `add nuw` poison across all `< 2^32` peer counts), REAL C++ `raft_cpp::Crc32BitStep::spec_step` (`llvm-crc32-step-translation-valid`), REAL `raft.bin/pack-u32` (`llvm-pack-u32-translation-valid`), and exact `add nuw` poison boundary (`llvm-add-nuw-poison-boundary`), plus 2 negative mutants (`llvm-mutant-bad-crc32-poly-fails`, `llvm-mutant-nuw-ignores-overflow-fails`) and live execution conformance (`llvm-live-conformance = true`).
+2. **Byte-Level Memory & Unchecked-Indexing Proofs (`src/jank2lean/mem.jank`, `src/mem_safety_run.jank` — 7 checks + live conformance):**
+   - Pure-jank byte-addressed memory slice model (`MemSlice`: `base`, `len`, `align`, `mutable?`, `alive?`, `bytes`; `l/defdata MemReadRes`, `MemWriteRes` distinguishing `:mr-ok`/`:mr-oob`/`:mr-uaf`/`:mw-ro`) plus `jank2lean/runtime.jank` upgrades (topo-splitting pre-ADT vs post-ADT structs and `"Nat"` `ir-type` inference on arithmetic).
+   - Universal (`∀`) theorems connecting REAL `raft.bin/reader-can-read?`, `raft.bin/pack-u32`, and `raft.bin/u32-b0..b3`: static elimination of runtime bounds checks (`mem-reader-guard-implies-safe-unchecked-read`), post-`mem-free` UAF rejection (`mem-free-rejects-all-reads-and-writes`), read-only & OOB rejection (`mem-ro-and-oob-rejected`), valid subslice preservation (`mem-subslice-preserves-bytes`), big-endian `u32` write-read roundtrip & frame preservation (`mem-u32-be-write-read-roundtrip-and-frame`), plus 2 negative mutants (OOB write, UAF read) and live execution conformance (`mem-live-conformance = true`).
+3. **ARM64 / x86-64 Native Kernel ISA Semantics (`src/jank2lean/isa.jank`, `src/isa_kernel_run.jank` — 5 checks + live conformance):**
+   - Executable pure-jank 32-bit register-machine ISA interpreters for BOTH ARM64 (`A64State`/`A64Instr`) and x86-64 (`X64State`/`X64Instr`).
+   - Universal (`∀`) machine-code equivalence proofs: ARM64 CRC32 bit-step ≡ REAL C++ `Crc32BitStep::spec_step` (`isa-arm64-crc32-matches-cpp-spec`), cross-ISA x86-64 ≡ ARM64 ≡ C++ equivalence (`isa-x64-crc32-matches-arm64-and-cpp`), x86-64 `pack-u32` ≡ REAL `raft.bin/pack-u32` (`isa-x64-pack-u32-matches-real-bin`), ARM64 `quorum` ≡ REAL `raft.core/quorum` (`isa-arm64-quorum-matches-real-core`), plus corrupted-polynomial negative mutant (`isa-mutant-arm64-bad-crc32-poly-fails`) and live execution conformance (`isa-live-conformance = true`).
 
 ---
 

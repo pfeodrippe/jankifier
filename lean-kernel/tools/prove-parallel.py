@@ -193,6 +193,12 @@ RAFT_SHARDS = [
      ["src/raft/core.jank", "src/raft/cluster.jank", "src/raft/proof/model.jank",
       "src/lean_kernel/real/fsdb/log.jank"],
      ["src/diff_corpus_run.jank"]),
+    ("lower-level",
+     ["src/raft/core.jank", "src/raft/bin.jank", "src/raft/tcp.jank",
+      "src/raft/durable.jank", "src/raft/tls.jank", "src/raft/proof/cpp_safety.jank"],
+     ["src/jank2lean/llvm_ir.jank", "src/llvm_validation_run.jank", "@run llvm-validation-run",
+      "src/jank2lean/mem.jank", "src/mem_safety_run.jank", "@run mem-safety-run",
+      "src/jank2lean/isa.jank", "src/isa_kernel_run.jank", "@run isa-kernel-run"]),
 ]
 
 
