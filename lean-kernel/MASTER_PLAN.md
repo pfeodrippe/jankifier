@@ -1678,6 +1678,32 @@ Closed every remaining production-deployment gap so the Raft implementation is a
 
 ---
 
+## 32. Unified Production `raft.cli/run-node!` Full-Stack Wiring, Streaming Disk Snapshots, Live `SIGHUP` mTLS Hot-Reload & Expanded D2 TCB Certificates — **Done**
+
+Unified every Section 31 production subsystem directly inside the single production entrypoint `raft.cli/run-node!`, expanded disk-streamed snapshot transfer & automatic D2 deep-IR TCB certificates across the full Raft stack, and proved 100.0% of all production Raft functions with zero new `.lean` files and standard Lean axioms only:
+
+1. **32.1 Live `raft.transport/reload-tls!`, Leader-Hint Tracking & Disk-Streamed Snapshot Transfer (`src/raft/transport.jank`, `src/raft/disk_store.jank`, `src/raft/rpc.jank`):**
+   - Added live mutable context indirection (`tls-live-ctxs`, `active-server-ctx`, `active-client-ctx`) + `(transport/reload-tls! net cert key ca)` backed by Lean-proved `tls/reload-plan`, atomically rotating `SSL_CTX` handles with zero downtime and zero leaks on `SIGHUP`, and freeing active handles cleanly in `close-network!`.
+   - Added pure Lean-proved leader-hint tracking (`rpc/leader-hint-for-msg`, `rpc/record-leader-hint!`) + universal theorem `raft-rpc-leader-hint-freshness-safety` in `src/raft/proof/prod_rpc_safety.jank`.
+   - Added disk-to-disk streaming snapshot transfer (`disk-store/apply-disk-snap-chunk!`, `disk-store/stream-disk-snapshot-to-dir!`) and module-state helpers (`select-manifest-state`, `append-seg-wal-step!`, `gc-seg-wal-step!`), proved in `src/raft/proof/prod_storage_safety.jank`.
+
+2. **32.2 Unified Production `raft.cli/run-node!` Entrypoint (`src/raft/cli.jank`, `src/raft/proof/full_coverage_cli_safety.jank` — 8 checks):**
+   - Added `SIGHUP` signal handler (`raft_reload_requested`, `raft_clear_reload_flag`) and line-buffered stdout (`std::setvbuf(stdout, nullptr, _IOLBF, 0)` + `std::ios::unitbuf`) in `raft_install_signal_handlers()` so structured JSON logs flush immediately when redirected to files/pipes.
+   - Wired all production env knobs directly into `raft.cli/run-node!`: `RAFT_WAL_DIR` + `RAFT_MAX_SEG_BYTES` (segmented `F_FULLFSYNC` WAL, rotation, streaming snapshot compaction + safe sealed-segment GC; legacy `RAFT_WAL_PATH` fallback), `RAFT_CLIENT_PORT` (binary TLV client/admin RPC with live `:leader-hint`), `RAFT_HTTP_PORT` (HTTP/1.1 `/metrics`, `/healthz`, `/readyz`), `RAFT_ELECTION_TIMEOUT_MS`, OS `kqueue`/`epoll` reactor, live `SIGHUP` `transport/reload-tls!`, strict `valid-optional-port?` validation, and leak-free `finally` teardown.
+   - Re-proved REAL `raft.cli/run-node!` end-to-end in `src/raft/proof/full_coverage_cli_safety.jank` across TCP mode, mTLS mode, full production mode (`fcc-real-cli-run-node-full-prod`), invalid ID/peer-port/client-port rejections, and 2 negative mutants (`8/8` verified).
+
+3. **32.3 Expanded Automated D2 Deep-IR Translation Certificates Across the Full Raft Stack (`src/jank2lean/d2_cert.jank`, `src/raft/proof/d2_raft_certs.jank` — shard `raft-d2-certs`, 15 checks + live conformance):**
+   - Upgraded `jank2lean.d2-cert/def-auto-d2-cert` with `>=` lowering and automatic cross-function live Analyzer-IR inlining (`compile-live-fn-ir-info`).
+   - Synthesized & kernel-checked 12 live Analyzer-IR D2 translation certificates across `raft.disk-store`, `raft.rpc`, `raft.reactor`, `raft.tls`, `raft.durable`, `raft.tcp`, and `raft.cli`, plus 2 composed deep-IR safety theorems directly over `d2-eval` (`d2-composed-prod-net-tls-reactor-safety`, `d2-composed-prod-rpc-storage-cli-safety`) and 1 negative non-vacuity mutant (`d2-raft-mutant-buggy-port-fails`), shrinking `runtime.jank` out of the TCB across the full Raft stack.
+
+4. **32.4 Production Deployment Guide & Live `raft.cli/run-node!` Multi-Process OS Chaos (`packages/raft/README.md`, `tools/raft-prod-chaos.sh`):**
+   - Upgraded `tools/raft-prod-chaos.sh` Part B to spawn 3 real OS processes running **`src/raft_cli_main.jank` (`raft.cli/run-node!`) directly** with OpenSSL mTLS, live `kill -HUP` (`SIGHUP`) mTLS cert hot-reload (`v1` → `v2`), segmented `F_FULLFSYNC` WAL (`RAFT_WAL_DIR`), `kqueue` reactor, `curl` `/healthz`/`/readyz`/`/metrics`, 4th OS client RPC `NotLeader` redirect + dedup across `SIGKILL` + torn `seg-3.wal` tail, and 3-node KV convergence (`PASS`).
+   - Published production guide in `packages/raft/README.md`, rebuilt all 3 Clojars JARs (`jank2lean-0.1.0.jar`, `raft-0.1.0.jar`, `raft-proofs-0.1.0.jar`), and passed full CI:
+     - **`./tools/prove-all.sh --jobs 6`:** `exit=0`, `shards=30`, `checks=858` (`ok=734`, `error=124`, `values=287`, `known-failures=0`, `unexpected=0`), `[lean-coverage] raft_prod_fns=556/556 (100.0%) total_proved_raft_vars=563 uncovered=0 min_gate=100.0% status=PASS`, regenerated `AUDIT_REPORT.md` (`proved_defthms=283`, `mutants=72`).
+     - **`./tools/raft-prod-chaos.sh` & `./tools/raft-multiprocess-chaos.sh`:** both `PASS`.
+
+---
+
 ## Appendix A: commands
 
 ```bash

@@ -1,47 +1,78 @@
 (ns raft.cli
   "Standalone production Raft OS-process node runner.
   Reads configuration from environment variables:
-    RAFT_NODE_ID   (e.g. 1)
-    RAFT_PEERS     (e.g. 1:127.0.0.1:9601,2:127.0.0.1:9602,3:127.0.0.1:9603)
-    RAFT_WAL_PATH  (e.g. /tmp/raft-mp-1.wal)
-    RAFT_STATUS_FILE (e.g. /tmp/raft-mp-1.status)
-    RAFT_CMD_FILE  (optional: file with integer commands to submit when leader)
-    RAFT_RUN_TICKS (e.g. 120)
-    RAFT_TOKEN     (optional cluster auth token)
-    RAFT_TLS_CERT  (optional mTLS certificate PEM path)
-    RAFT_TLS_KEY   (optional mTLS private key PEM path)
-    RAFT_TLS_CA    (optional mTLS CA bundle PEM path)
+    RAFT_NODE_ID            (e.g. 1)
+    RAFT_PEERS              (e.g. 1:127.0.0.1:9601,2:127.0.0.1:9602,3:127.0.0.1:9603)
+    RAFT_WAL_PATH           (legacy single-file binary WAL, e.g. /tmp/raft-mp-1.wal)
+    RAFT_WAL_DIR            (optional segmented F_FULLFSYNC WAL & streaming snapshot directory)
+    RAFT_MAX_SEG_BYTES      (optional WAL segment rotation threshold, default 67108864)
+    RAFT_CLIENT_PORT        (optional binary TLV client/admin RPC port, 0 = disabled)
+    RAFT_HTTP_PORT          (optional HTTP/1.1 /metrics /healthz /readyz port, 0 = disabled)
+    RAFT_STATUS_FILE        (e.g. /tmp/raft-mp-1.status)
+    RAFT_CMD_FILE           (optional: file with integer commands to submit when leader)
+    RAFT_RUN_TICKS          (e.g. 120)
+    RAFT_ELECTION_TIMEOUT_MS (optional base election timeout in ms, 0 = default 400 + 120*id)
+    RAFT_TOKEN              (optional cluster auth token)
+    RAFT_TLS_CERT           (optional mTLS certificate PEM path; reloadable via SIGHUP)
+    RAFT_TLS_KEY            (optional mTLS private key PEM path; reloadable via SIGHUP)
+    RAFT_TLS_CA             (optional mTLS CA bundle PEM path; reloadable via SIGHUP)
     RAFT_SNAPSHOT_THRESHOLD (optional auto-compaction log length threshold, default 512)"
   (:require [clojure.string :as str]
             [raft.core :as core]
             [raft.sm :as sm]
+            [raft.wal :as wal]
             [raft.durable :as durable]
             [raft.storage :as storage]
+            [raft.disk-store :as disk-store]
             [raft.transport :as transport]
             [raft.server :as server]
+            [raft.rpc :as rpc]
+            [raft.reactor :as reactor]
+            [raft.http-obs :as http-obs]
             [raft.metrics :as metrics]
             [raft.tcp]))
 
 (cpp/raw "#include <cstdlib>
+#include <cstdio>
+#include <iostream>
 #include <csignal>
 #include <atomic>
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
 
 static std::atomic<int> raft_cli_stop_flag{ 0 };
+static std::atomic<int> raft_cli_reload_flag{ 0 };
 static void raft_cli_signal_handler(int) {
   raft_cli_stop_flag.store(1, std::memory_order_relaxed);
 }
+static void raft_cli_reload_handler(int) {
+  raft_cli_reload_flag.store(1, std::memory_order_relaxed);
+}
 
 extern \"C\" long raft_install_signal_handlers() {
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  std::cout.setf(std::ios::unitbuf);
   raft_cli_stop_flag.store(0, std::memory_order_relaxed);
+  raft_cli_reload_flag.store(0, std::memory_order_relaxed);
   std::signal(SIGINT, raft_cli_signal_handler);
   std::signal(SIGTERM, raft_cli_signal_handler);
+#ifdef SIGHUP
+  std::signal(SIGHUP, raft_cli_reload_handler);
+#endif
   return 0;
 }
 
 extern \"C\" long raft_stop_requested() {
   return raft_cli_stop_flag.load(std::memory_order_relaxed);
+}
+
+extern \"C\" long raft_reload_requested() {
+  return raft_cli_reload_flag.load(std::memory_order_relaxed);
+}
+
+extern \"C\" long raft_clear_reload_flag() {
+  raft_cli_reload_flag.store(0, std::memory_order_relaxed);
+  return 0;
 }
 
 extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
@@ -77,6 +108,12 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
   [port]
   (and (>= port 1) (<= port 65535)))
 
+(defn valid-optional-port?
+  "Optional service port (RAFT_CLIENT_PORT / RAFT_HTTP_PORT): 0 disables the
+  service; any nonzero value must lie in 1..65535."
+  [port]
+  (or (= port 0) (valid-port? port)))
+
 (defn env-str [k default]
   (let [v (cpp/raft_getenv k)]
     (if (empty? v) default v)))
@@ -88,18 +125,70 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
           {}
           (remove str/blank? (str/split spec #","))))
 
+(def ^:private cli-seg-st
+  (atom {:active-id 1 :max-segment-bytes 67108864 :segments []}))
+
+(defn persist-seg-delta!
+  "Persist incremental Raft WAL delta records into a segmented F_FULLFSYNC WAL
+  directory (`disk-store/append-seg-wal-step!`)."
+  [wal-dir prev-state next-state]
+  (let [recs (wal/diff-records prev-state next-state)
+        last-idx (core/last-index (:log next-state))]
+    (doseq [rec recs]
+      (reset! cli-seg-st
+              (disk-store/append-seg-wal-step! wal-dir (deref cli-seg-st) last-idx rec)))
+    true))
+
+(defn maybe-start-rpc!
+  "Start the binary client RPC server iff `port > 0`, else return `nil`."
+  [port]
+  (if (> port 0)
+    (rpc/start-rpc-server! port)
+    nil))
+
+(defn maybe-start-http!
+  "Start the HTTP/1.1 observability server iff `port > 0`, else return `nil`."
+  [port]
+  (if (> port 0)
+    (http-obs/start-http-server! port)
+    nil))
+
+(defn maybe-create-reactor!
+  "Create an OS kqueue/epoll reactor and register active RPC/HTTP listeners
+  whenever either optional service is enabled."
+  [rpc-srv http-srv]
+  (if (or (some? rpc-srv) (some? http-srv))
+    (let [r (reactor/create!)]
+      (when (some? rpc-srv)
+        (reactor/add-fd! r (:listener rpc-srv))
+        nil)
+      (when (some? http-srv)
+        (reactor/add-fd! r (:listener http-srv))
+        nil)
+      r)
+    nil))
+
 (defn run-node! []
   (let [id (read-string (env-str "RAFT_NODE_ID" "1"))
         peers-spec (env-str "RAFT_PEERS" "1:127.0.0.1:9601,2:127.0.0.1:9602,3:127.0.0.1:9603")
         wal-path (env-str "RAFT_WAL_PATH" (str "/tmp/raft-cli-" id ".wal"))
+        wal-dir (env-str "RAFT_WAL_DIR" "")
+        max-seg-bytes (read-string (env-str "RAFT_MAX_SEG_BYTES" "67108864"))
+        client-port (read-string (env-str "RAFT_CLIENT_PORT" "0"))
+        http-port (read-string (env-str "RAFT_HTTP_PORT" "0"))
         status-file (env-str "RAFT_STATUS_FILE" (str "/tmp/raft-cli-" id ".status"))
         cmd-file (env-str "RAFT_CMD_FILE" "")
         max-ticks (read-string (env-str "RAFT_RUN_TICKS" "120"))
+        base-timeout (read-string (env-str "RAFT_ELECTION_TIMEOUT_MS" "0"))
         token-s (env-str "RAFT_TOKEN" "")
         token (if (empty? token-s) nil token-s)
         tls-cert (env-str "RAFT_TLS_CERT" "")
         tls-key (env-str "RAFT_TLS_KEY" "")
         tls-ca (env-str "RAFT_TLS_CA" "")
+        tls-enabled? (and (not (empty? tls-cert))
+                          (not (empty? tls-key))
+                          (not (empty? tls-ca)))
+        seg-wal? (not (empty? wal-dir))
         snap-threshold (read-string (env-str "RAFT_SNAPSHOT_THRESHOLD" "512"))
         addrs (parse-peers peers-spec)
         peer-ids (vec (sort (keys addrs)))
@@ -108,26 +197,47 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
                             {:id id :peers peer-ids})))
         _ (when-not (every? (fn [[_ [_ port]]] (valid-port? port)) addrs)
             (throw (ex-info "RAFT_PEERS ports must lie in 1..65535" {:addrs addrs})))
+        _ (when-not (valid-optional-port? client-port)
+            (throw (ex-info "RAFT_CLIENT_PORT must be 0 or in 1..65535" {:client-port client-port})))
+        _ (when-not (valid-optional-port? http-port)
+            (throw (ex-info "RAFT_HTTP_PORT must be 0 or in 1..65535" {:http-port http-port})))
         init-state (core/new-state id peer-ids)
-        recovered (storage/recover-state! wal-path init-state)
+        _ (reset! cli-seg-st
+                  (if seg-wal?
+                    (disk-store/open-seg-wal! wal-dir max-seg-bytes)
+                    (disk-store/init-seg-wal max-seg-bytes)))
+        recovered (if seg-wal?
+                    (disk-store/recover-seg-wal! wal-dir init-state)
+                    (storage/recover-state! wal-path init-state))
         my-addr {id (get addrs id)}
-        net (let [n (if (and (not (empty? tls-cert))
-                             (not (empty? tls-key))
-                             (not (empty? tls-ca)))
+        net (let [n (if tls-enabled?
                       (transport/tls-network my-addr {:cert tls-cert :key tls-key :ca tls-ca :token token})
                       (transport/tcp-network my-addr {:token token}))]
               (assoc n :addresses addrs))
         prev-state (atom recovered)
         ;; Bug #16 fix (R1 persist-before-send): wire synchronous WAL fsync into
         ;; server/persist! so EVERY vote, term bump, and log append hits disk
-        ;; BEFORE any RPC is transmitted over TCP.
+        ;; BEFORE any RPC is transmitted over TCP/mTLS.
         persist-fn (fn [cur]
                      (when (not= cur (deref prev-state))
-                       (storage/persist-delta! wal-path (deref prev-state) cur)
-                       (reset! prev-state cur)))
+                       (when seg-wal?
+                         (persist-seg-delta! wal-dir (deref prev-state) cur)
+                         nil)
+                       (when-not seg-wal?
+                         (storage/persist-delta! wal-path (deref prev-state) cur)
+                         nil)
+                       (reset! prev-state cur)
+                       nil))
+        election-timeout (if (> base-timeout 0)
+                           (+ base-timeout (* 300 id))
+                           (+ 400 (* 120 id)))
         srv (server/new-server id peer-ids net {:state recovered
                                                 :persist-fn persist-fn
-                                                :election-timeout (+ 400 (* 120 id))})
+                                                :election-timeout election-timeout})
+        rpc-state (rpc/new-rpc-state {:max-pending 1024 :max-sessions 4096 :session-ttl-ms 60000})
+        rpc-srv (maybe-start-rpc! client-port)
+        http-srv (maybe-start-http! http-port)
+        rx (maybe-create-reactor! rpc-srv http-srv)
         submitted (atom false)
         noop-term (atom 0)]
     (cpp/raft_install_signal_handlers)
@@ -136,15 +246,35 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
     (try
       (loop [i 0]
         (when (and (< i max-ticks) (zero? (cpp/raft_stop_requested)))
+          ;; Live SIGHUP zero-downtime mTLS certificate hot-reload
+          (when (and tls-enabled? (pos? (cpp/raft_reload_requested)))
+            (cpp/raft_clear_reload_flag)
+            (let [ok (transport/reload-tls! net tls-cert tls-key tls-ca)]
+              (metrics/log-event! :info id :tls-reload {:ok ok})))
           (transport/poll! net)
           (server/tick! srv)
-          (server/receive! srv)
+          ;; Drain incoming peer RPCs, track live leader-hint, and dispatch into server
+          (let [msgs (transport/take! net id)
+                m-atom (:metrics srv)
+                s-atom (:state srv)]
+            (when (server/alive? srv)
+              (doseq [msg msgs]
+                (metrics/inc-counter! m-atom :rpcs-received)
+                (rpc/record-leader-hint! rpc-state (:current-term (deref s-atom)) msg)
+                (server/handle-ext! srv msg))))
+          (when (some? rpc-srv)
+            (rpc/poll-rpc-server! rpc-srv srv rpc-state)
+            nil)
+          (when (some? http-srv)
+            (http-obs/poll-http-server! http-srv srv)
+            nil)
           ;; Raft §8: on winning a new term, append a blank no-op (command 0) so
           ;; any committed entries from prior terms commit immediately in this term.
           (let [s (deref (:state srv))]
             (when (noop-needed? (:role s) (:current-term s) (deref noop-term))
               (reset! noop-term (:current-term s))
-              (server/submit! srv 0)))
+              (server/submit! srv 0)
+              nil))
           (when (and (not (deref submitted))
                      (not (empty? cmd-file))
                      (server/leader? srv)
@@ -155,28 +285,52 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
               (doseq [ln lines]
                 (server/submit! srv (read-string ln)))
               (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state srv))))})
-              (reset! submitted true)))
-          ;; Bug #25 fix: periodic automatic snapshot compaction when committed entries
-          ;; beyond snapshot-index reach RAFT_SNAPSHOT_THRESHOLD.
+              (reset! submitted true)
+              nil))
+          ;; Bug #25 fix: periodic automatic snapshot compaction + disk-streamed
+          ;; snapshot & safe sealed-segment GC when segmented WAL is enabled.
           (let [s (deref (:state srv))]
             (when (should-auto-compact? (:commit-index s) (:snapshot-index s) snap-threshold)
-              (server/compact! srv (:commit-index s))))
+              (server/compact! srv (:commit-index s))
+              (when seg-wal?
+                (let [s2 (deref (:state srv))]
+                  (when (disk-store/save-snapshot-streamed! wal-dir s2 65536)
+                    (let [gc-res (disk-store/gc-seg-wal-step! wal-dir (deref cli-seg-st) (:snapshot-index s2))]
+                      (when (> (:deleted gc-res) 0)
+                        (reset! cli-seg-st (:state gc-res))
+                        nil)))))))
           (persist-fn (deref (:state srv)))
-          (when (zero? (mod i 10))
+          (when (zero? (mod i 40))
             (let [s (deref (:state srv))
                   kv (server/kv-state srv)
+                  lh-atom (:leader-hint rpc-state)
+                  lh (deref lh-atom)
                   txt (pr-str {:id id :role (:role s) :term (:current-term s)
                                :commit (:commit-index s) :log-len (count (:log s))
+                               :leader-hint lh
                                :kv kv :cmds (core/committed-commands-vec s)})]
-              (durable/write-atomic-bytes! status-file txt)))
-          (cpp/raft_tcp_sleep 15)
+              (durable/write-atomic-bytes! status-file txt)
+              nil))
+          (when (some? rx)
+            (reactor/wait! rx 5)
+            nil)
+          (when-not (some? rx)
+            (cpp/raft_tcp_sleep 15)
+            nil)
           (recur (inc i))))
       (let [s (deref (:state srv))
             kv (server/kv-state srv)
+            lh-atom (:leader-hint rpc-state)
+            lh (deref lh-atom)
             txt (pr-str {:id id :role (:role s) :term (:current-term s)
-                         :commit (:commit-index s) :kv kv
+                         :commit (:commit-index s)
+                         :leader-hint lh
+                         :kv kv
                          :cmds (core/committed-commands-vec s)})]
         (durable/write-atomic-bytes! status-file txt))
       (finally
+        (when (some? rx) (reactor/close! rx) nil)
+        (when (some? http-srv) (http-obs/close-http-server! http-srv) nil)
+        (when (some? rpc-srv) (rpc/close-rpc-server! rpc-srv) nil)
         (transport/close-network! net)
         (metrics/log-event! :info id :node-stop {:commit (:commit-index (deref (:state srv)))})))))

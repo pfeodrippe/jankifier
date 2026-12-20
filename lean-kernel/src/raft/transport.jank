@@ -52,6 +52,46 @@
       :inbox (atom {})
       :token (:token opts)})))
 
+(def ^:private tls-live-ctxs (atom {}))
+
+(defn active-server-ctx
+  "Resolve the current live server SSL_CTX handle for `net`, supporting
+  zero-downtime hot-reload via `reload-tls!`."
+  [net]
+  (let [base (:server-ctx net)
+        rec (get (deref tls-live-ctxs) base)]
+    (if (nil? rec) base (:server-ctx rec))))
+
+(defn active-client-ctx
+  "Resolve the current live client SSL_CTX handle for `net`, supporting
+  zero-downtime hot-reload via `reload-tls!`."
+  [net]
+  (let [base (:server-ctx net)
+        rec (get (deref tls-live-ctxs) base)]
+    (if (nil? rec) (:client-ctx net) (:client-ctx rec))))
+
+(defn reload-tls!
+  "Zero-downtime mTLS certificate hot-reload on a live `tls-network`.
+  Validates both replacement SSL_CTX handles BEFORE swapping; on failure
+  leaves live contexts untouched with zero handle leaks."
+  [net cert key ca]
+  (if (not= (:kind net) :tls)
+    false
+    (let [base (:server-ctx net)
+          old-s (active-server-ctx net)
+          old-c (active-client-ctx net)
+          new-s (tls/server-ctx cert key ca)
+          new-c (if (tls/should-free-ctx? new-s) (tls/client-ctx cert key ca) -1)
+          plan (tls/reload-plan old-s old-c new-s new-c)]
+      (when (:ok plan)
+        (swap! tls-live-ctxs assoc base {:server-ctx (:server-ctx plan)
+                                         :client-ctx (:client-ctx plan)}))
+      (when (:free-old-sctx plan) (tls/free-ctx! old-s))
+      (when (:free-old-cctx plan) (tls/free-ctx! old-c))
+      (when (:free-new-sctx plan) (tls/free-ctx! new-s))
+      (when (:free-new-cctx plan) (tls/free-ctx! new-c))
+      (:ok plan))))
+
 (defn tls-network [addresses opts]
   (let [cert (:cert opts)
         key (:key opts)
@@ -71,6 +111,7 @@
       (tls/free-ctx! cctx)
       (throw (ex-info "raft tls-network failed to initialize"
                       {:server-ctx sctx :client-ctx cctx :listeners listeners})))
+    (swap! tls-live-ctxs assoc sctx {:server-ctx sctx :client-ctx cctx})
     {:kind :tls
      :addresses addresses
      :cert cert :key key :ca ca
@@ -154,7 +195,7 @@
                  (when (backoff-ready? net pair)
                    (when-let [[host port] (get (:addresses net) to)]
                      (let [c (if tls?
-                               (tls/connect! (:client-ctx net) host port)
+                               (tls/connect! (active-client-ctx net) host port)
                                (tcp/connect! host port))]
                        (if (pos? c)
                          (do
@@ -214,7 +255,7 @@
       (doseq [[id lfd] (deref (:listeners net))]
         (loop []
           (let [fd (if tls?
-                     (tls/accept! lfd (:server-ctx net))
+                     (tls/accept! lfd (active-server-ctx net))
                      (tcp/accept! lfd))]
             (when (pos? fd)
               (swap! (:connections net) assoc fd id)
@@ -289,6 +330,9 @@
           (tcp/close! lfd)))
       (reset! (:listeners net) {})
       (when tls?
-        (tls/free-ctx! (:server-ctx net))
-        (tls/free-ctx! (:client-ctx net)))))
+        (let [cur-s (active-server-ctx net)
+              cur-c (active-client-ctx net)]
+          (swap! tls-live-ctxs dissoc (:server-ctx net))
+          (tls/free-ctx! cur-s)
+          (tls/free-ctx! cur-c)))))
   nil)

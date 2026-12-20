@@ -2,9 +2,11 @@
 # Section 31 live multi-process OS production chaos & hardening test:
 #   Part A: Live OpenSSL mTLS zero-downtime cert hot-reload (v1 -> rejected bad PEM -> v2)
 #           with real mTLS handshakes + framed messages across every transition.
-#   Part B: 3 separate OS Raft processes with:
+#   Part B: 3 separate OS processes running the REAL production entrypoint
+#           `src/raft_cli_main.jank` (`raft.cli/run-node!`) directly with:
+#           - OpenSSL mTLS peer transport + live `kill -HUP` mTLS cert hot-reload
 #           - Segmented binary WAL (F_FULLFSYNC) + crash recovery
-#           - OS kqueue/epoll reactor (raft.reactor)
+#           - OS kqueue/epoll reactor (`raft.reactor`)
 #           - Live HTTP/1.1 /metrics, /healthz, /readyz verified via curl
 #           - Separate 4th OS client process using binary TLV RPC with NotLeader
 #             auto-redirect starting at a FOLLOWER port + client session dedup
@@ -121,93 +123,13 @@ fi
 echo "[prod-chaos] Part A PASS: live mTLS cert hot-reload (v1 -> bad-PEM rejected/live preserved -> v2 swapped)!"
 
 # =============================================================================
-# Part B: 3-process OS cluster + segmented WAL + kqueue + HTTP + RPC redirect + SIGKILL
+# Part B: 3-process OS cluster running REAL `raft.cli/run-node!` directly
 # =============================================================================
-cat > "$DIR/prod_node.jank" <<'EOF'
-(ns prod-chaos-node
-  (:require [raft.core :as core]
-            [raft.sm :as sm]
-            [raft.wal :as wal]
-            [raft.durable :as durable]
-            [raft.disk-store :as ds]
-            [raft.transport :as transport]
-            [raft.server :as server]
-            [raft.rpc :as rpc]
-            [raft.reactor :as reactor]
-            [raft.http-obs :as http-obs]
-            [raft.cli :as cli]
-            [raft.tcp :as tcp]))
-
-(let [id (read-string (cli/env-str "RAFT_NODE_ID" "1"))
-      wal-dir (cli/env-str "RAFT_WAL_DIR" "")
-      status-file (cli/env-str "RAFT_STATUS_FILE" "")
-      max-ticks (read-string (cli/env-str "RAFT_RUN_TICKS" "3000"))
-      addrs {1 ["127.0.0.1" 9701]
-             2 ["127.0.0.1" 9702]
-             3 ["127.0.0.1" 9703]}
-      rpc-port (+ 9710 id)
-      http-port (+ 9720 id)
-      seg-st (atom (ds/open-seg-wal! wal-dir 512))
-      recovered (ds/recover-seg-wal! wal-dir (core/new-state id [1 2 3]))
-      net (assoc (transport/tcp-network {id (get addrs id)} {:token "prod-chaos-tok"})
-                 :addresses addrs)
-      prev-state (atom recovered)
-      on-change (fn [st]
-                  (let [old (deref prev-state)]
-                    (when (not= old st)
-                      (let [recs (wal/diff-records old st)
-                            last-idx (core/last-index (:log st))]
-                        (doseq [rec recs]
-                          (ds/append-seg-wal-record! wal-dir seg-st last-idx rec)))
-                      (reset! prev-state st))))
-      srv (server/new-server id [1 2 3] net
-                             {:state recovered
-                              :persist-fn on-change
-                              :election-timeout (+ 1200 (* id 400))
-                              :heartbeat-interval 150})
-      rpc-state (rpc/new-rpc-state {:max-pending 64 :max-sessions 16 :session-ttl-ms 60000})
-      rpc-srv (rpc/start-rpc-server! rpc-port)
-      http-srv (http-obs/start-http-server! http-port)
-      rx (reactor/create!)
-      noop-term (atom 0)
-      _ (reactor/add-fd! rx (:listener rpc-srv))
-      _ (reactor/add-fd! rx (:listener http-srv))]
-  (try
-    (loop [i 0]
-      (when (< i max-ticks)
-        (transport/poll! net)
-        (doseq [msg (transport/take! net id)]
-          (when (and (or (= (:type msg) :append-entries)
-                         (= (:type msg) :install-snapshot))
-                     (>= (:term msg) (:current-term (deref (:state srv)))))
-            (reset! (:leader-hint rpc-state) (:leader-id msg)))
-          (server/handle-ext! srv msg))
-        (server/tick! srv)
-        (let [st (deref (:state srv))]
-          (when (cli/noop-needed? (:role st) (:current-term st) (deref noop-term))
-            (reset! noop-term (:current-term st))
-            (server/submit! srv 0)))
-        (rpc/poll-rpc-server! rpc-srv srv rpc-state)
-        (http-obs/poll-http-server! http-srv srv)
-        (reactor/wait! rx 4)
-        (when (= 0 (mod i 30))
-          (let [st (deref (:state srv))]
-            (durable/write-atomic-bytes!
-              status-file
-              (pr-str {:id id
-                       :role (:role st)
-                       :term (:current-term st)
-                       :commit (:commit-index st)
-                       :leader-hint (deref (:leader-hint rpc-state))
-                       :kv (server/kv-state srv)}))))
-        (tcp/sleep! 3)
-        (recur (inc i))))
-    (finally
-      (reactor/close! rx)
-      (rpc/close-rpc-server! rpc-srv)
-      (http-obs/close-http-server! http-srv)
-      (transport/close-network! net))))
-EOF
+mkdir -p "$DIR/node-certs"
+for id in 1 2 3; do
+  cp "$DIR/certs/v1.crt" "$DIR/node-certs/node-$id.crt"
+  cp "$DIR/certs/v1.key" "$DIR/node-certs/node-$id.key"
+done
 
 cat > "$DIR/rpc_client.jank" <<'EOF'
 (ns prod-chaos-client
@@ -222,8 +144,8 @@ cat > "$DIR/rpc_client.jank" <<'EOF'
                  3 ["127.0.0.1" 9713]}
       results (mapv (fn [[k v cid rid]]
                       (let [req {:op :kv-put :cmd (sm/encode-put k v) :client-id cid :request-id rid}
-                            r1 (rpc/rpc-call-with-redirect! rpc-addrs start-id req 6 4000)
-                            r2 (rpc/rpc-call-with-redirect! rpc-addrs start-id req 6 4000)]
+                            r1 (rpc/rpc-call-with-redirect! rpc-addrs start-id req 6 8000)
+                            r2 (rpc/rpc-call-with-redirect! rpc-addrs start-id req 6 8000)]
                         {:ok (and (:ok r1) (:ok r2) (= (:value r1) (:value r2)))
                          :r1 r1 :r2 r2}))
                     ops)
@@ -235,14 +157,23 @@ start_prod_node() {
   local id="$1"
   local ticks="$2"
   RAFT_NODE_ID="$id" \
+  RAFT_PEERS="1:127.0.0.1:9701,2:127.0.0.1:9702,3:127.0.0.1:9703" \
   RAFT_WAL_DIR="$DIR/wal-node-$id" \
+  RAFT_MAX_SEG_BYTES="512" \
+  RAFT_CLIENT_PORT="$((9710 + id))" \
+  RAFT_HTTP_PORT="$((9720 + id))" \
+  RAFT_TLS_CERT="$DIR/node-certs/node-$id.crt" \
+  RAFT_TLS_KEY="$DIR/node-certs/node-$id.key" \
+  RAFT_TLS_CA="$DIR/certs/ca.crt" \
+  RAFT_ELECTION_TIMEOUT_MS="2500" \
+  RAFT_TOKEN="prod-chaos-tok" \
   RAFT_STATUS_FILE="$DIR/node-$id.status" \
   RAFT_RUN_TICKS="$ticks" \
-  ./tools/prove.sh "$DIR/prod_node.jank" > "$DIR/node-$id.log" 2>&1 &
+  ./tools/prove.sh src/raft_cli_main.jank > "$DIR/node-$id.log" 2>&1 &
   echo $!
 }
 
-echo "[prod-chaos] Part B: starting 3 separate OS Raft nodes (segmented WAL + kqueue + RPC + HTTP)..."
+echo "[prod-chaos] Part B: starting 3 separate OS processes running REAL raft.cli/run-node! (mTLS + segmented WAL + kqueue + RPC + HTTP)..."
 PID1=$(start_prod_node 1 40000)
 PID2=$(start_prod_node 2 40000)
 PID3=$(start_prod_node 3 40000)
@@ -283,6 +214,33 @@ for id in 1 2 3; do
   echo "$mt" | grep -q 'raft_term' || { echo "[prod-chaos] ERROR: /metrics failed on node-$id: $mt"; exit 1; }
 done
 echo "[prod-chaos] HTTP /healthz, /readyz, /metrics verified via curl on all 3 OS processes!"
+
+# Test live SIGHUP mTLS cert hot-reload on a running raft.cli/run-node! OS process!
+LEADER1_PID=""
+case "$LEADER1" in
+  1) LEADER1_PID="$PID1" ;;
+  2) LEADER1_PID="$PID2" ;;
+  3) LEADER1_PID="$PID3" ;;
+esac
+cp "$DIR/certs/v2.crt" "$DIR/node-certs/node-$LEADER1.crt.tmp"
+cp "$DIR/certs/v2.key" "$DIR/node-certs/node-$LEADER1.key.tmp"
+mv "$DIR/node-certs/node-$LEADER1.crt.tmp" "$DIR/node-certs/node-$LEADER1.crt"
+mv "$DIR/node-certs/node-$LEADER1.key.tmp" "$DIR/node-certs/node-$LEADER1.key"
+kill -HUP "$LEADER1_PID"
+RELOAD_OK=0
+for _ in $(seq 1 20); do
+  if grep -q '"event":"tls-reload","fields":"{:ok true}"' "$DIR/node-$LEADER1.log" 2>/dev/null; then
+    RELOAD_OK=1
+    break
+  fi
+  sleep 0.5
+done
+if [ "$RELOAD_OK" -ne 1 ]; then
+  echo "[prod-chaos] ERROR: SIGHUP mTLS cert hot-reload failed on live raft.cli/run-node! node-$LEADER1"
+  tail -n 20 "$DIR/node-$LEADER1.log" 2>/dev/null || true
+  exit 1
+fi
+echo "[prod-chaos] live SIGHUP mTLS cert hot-reload verified on running raft.cli/run-node! node-$LEADER1!"
 
 # Pick a FOLLOWER id as starting point for client RPC NotLeader redirect test!
 FOLLOWER1=$(( (LEADER1 % 3) + 1 ))

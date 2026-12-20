@@ -19,11 +19,15 @@
             [raft.transport :as transport]
             [raft.durable :as durable]
             [raft.storage :as storage]
+            [raft.disk-store :as disk-store]
             [raft.sm :as sm]
             [raft.protocol :as protocol]
             [raft.ops :as ops]
             [raft.metrics :as metrics]
             [raft.server :as server]
+            [raft.rpc :as rpc]
+            [raft.reactor :as reactor]
+            [raft.http-obs :as http-obs]
             [raft.cli :as cli]))
 
 ;; ===========================================================================
@@ -36,6 +40,10 @@
 (l/defschema fcc-sig-installed [] :i32)
 (def fcc-stop-flag (atom 0))
 (l/defschema fcc-stop-flag [] :i32)
+(def fcc-reload-flag (atom 0))
+(l/defschema fcc-reload-flag [] :i32)
+(def fcc-reloads-cleared (atom 0))
+(l/defschema fcc-reloads-cleared [] :i32)
 (def fcc-now-ns (atom 1000000000))
 (l/defschema fcc-now-ns [] :i64)
 
@@ -52,25 +60,42 @@
   (deref fcc-stop-flag))
 (l/defschema fcc-stop-requested [] :i32)
 
+(defn fcc-reload-requested []
+  (deref fcc-reload-flag))
+(l/defschema fcc-reload-requested [] :i32)
+
+(defn fcc-clear-reload-flag []
+  (reset! fcc-reload-flag 0)
+  (swap! fcc-reloads-cleared inc)
+  0)
+(l/defschema fcc-clear-reload-flag [] :i32)
+
 (defn fcc-getenv [k]
   (let [m (deref fcc-env-mode)]
     (cond
       (= k "RAFT_NODE_ID") (if (= m 2) "99" "1")
       (= k "RAFT_PEERS") (if (= m 3) "1:127.0.0.1:99999" "1:127.0.0.1:9601")
       (= k "RAFT_WAL_PATH") "/tmp/fcc.wal"
+      (= k "RAFT_WAL_DIR") (if (= m 4) "/tmp/fcc-wal-dir" "")
+      (= k "RAFT_MAX_SEG_BYTES") "1024"
+      (= k "RAFT_CLIENT_PORT") (cond (= m 4) "9711" (= m 5) "99999" :else "0")
+      (= k "RAFT_HTTP_PORT") (if (= m 4) "9721" "0")
+      (= k "RAFT_ELECTION_TIMEOUT_MS") "0"
       (= k "RAFT_STATUS_FILE") "/tmp/fcc.status"
       (= k "RAFT_CMD_FILE") ""
       (= k "RAFT_RUN_TICKS") "1"
       (= k "RAFT_TOKEN") "tok"
-      (= k "RAFT_TLS_CERT") (if (= m 1) "cert.pem" "")
-      (= k "RAFT_TLS_KEY") (if (= m 1) "key.pem" "")
-      (= k "RAFT_TLS_CA") (if (= m 1) "ca.pem" "")
+      (= k "RAFT_TLS_CERT") (if (or (= m 1) (= m 4)) "cert.pem" "")
+      (= k "RAFT_TLS_KEY") (if (or (= m 1) (= m 4)) "key.pem" "")
+      (= k "RAFT_TLS_CA") (if (or (= m 1) (= m 4)) "ca.pem" "")
       (= k "RAFT_SNAPSHOT_THRESHOLD") "512"
       :else "")))
 (l/defschema fcc-getenv [[k :string]] :string)
 
 (l/defcpp-model "raft_install_signal_handlers" fcc-install-signal-handlers)
 (l/defcpp-model "raft_stop_requested" fcc-stop-requested)
+(l/defcpp-model "raft_reload_requested" fcc-reload-requested)
+(l/defcpp-model "raft_clear_reload_flag" fcc-clear-reload-flag)
 (l/defcpp-model "raft_getenv" fcc-getenv)
 
 ;; Binary codec byte-buffer stubs
@@ -156,6 +181,27 @@
 (l/defschema fcc-sync-dir [[dir :string]] :i32)
 (defn fcc-file-exists [path] 0)
 (l/defschema fcc-file-exists [[path :string]] :i32)
+(defn fcc-mkdir-p [path] 0)
+(l/defschema fcc-mkdir-p [[path :string]] :i32)
+(defn fcc-file-size [path] 0)
+(l/defschema fcc-file-size [[path :string]] :i32)
+(defn fcc-pread-slice [path off len] "")
+(l/defschema fcc-pread-slice [[path :string] [off :i32] [len :i32]] :string)
+
+(def fcc-reactor-fds (atom 0))
+(l/defschema fcc-reactor-fds [] :i32)
+(defn fcc-reactor-create [] (swap! fcc-reactor-fds inc) 301)
+(l/defschema fcc-reactor-create [] :i32)
+(defn fcc-reactor-add [rfd fd] 0)
+(l/defschema fcc-reactor-add [[rfd :i32] [fd :i32]] :i32)
+(defn fcc-reactor-del [rfd fd] 0)
+(l/defschema fcc-reactor-del [[rfd :i32] [fd :i32]] :i32)
+(defn fcc-reactor-wait [rfd ms] 0)
+(l/defschema fcc-reactor-wait [[rfd :i32] [ms :i32]] :i32)
+(defn fcc-reactor-ready-fd [idx] -1)
+(l/defschema fcc-reactor-ready-fd [[idx :i32]] :i32)
+(defn fcc-reactor-close [rfd] (swap! fcc-reactor-fds dec) 0)
+(l/defschema fcc-reactor-close [[rfd :i32]] :i32)
 
 (l/defcpp-model "raft_open_write" fcc-open-write)
 (l/defcpp-model "raft_write_once" fcc-write-once)
@@ -165,6 +211,15 @@
 (l/defcpp-model "raft_unlink_file" fcc-unlink-file)
 (l/defcpp-model "raft_sync_dir" fcc-sync-dir)
 (l/defcpp-model "raft_file_exists" fcc-file-exists)
+(l/defcpp-model "raft_mkdir_p" fcc-mkdir-p)
+(l/defcpp-model "raft_file_size" fcc-file-size)
+(l/defcpp-model "raft_pread_slice" fcc-pread-slice)
+(l/defcpp-model "raft_reactor_raw_create" fcc-reactor-create)
+(l/defcpp-model "raft_reactor_raw_add" fcc-reactor-add)
+(l/defcpp-model "raft_reactor_raw_del" fcc-reactor-del)
+(l/defcpp-model "raft_reactor_raw_wait" fcc-reactor-wait)
+(l/defcpp-model "raft_reactor_ready_fd" fcc-reactor-ready-fd)
+(l/defcpp-model "raft_reactor_raw_close" fcc-reactor-close)
 
 ;; TCP / OpenSSL stubs
 (def fcc-open-fds (atom 0))
@@ -224,15 +279,20 @@
 (defn fcc-tcp-sleep [ms] 0)
 (l/defschema fcc-tcp-sleep [[ms :i32]] :i32)
 
+(def fcc-next-ctx (atom 100))
+(l/defschema fcc-next-ctx [] :i32)
+
 (defn fcc-tls-server-ctx [cert key ca]
-  (swap! fcc-open-ctxs inc)
-  (swap! fcc-open-ctx-set assoc 101 true)
-  101)
+  (let [c (swap! fcc-next-ctx inc)]
+    (swap! fcc-open-ctxs inc)
+    (swap! fcc-open-ctx-set assoc c true)
+    c))
 (l/defschema fcc-tls-server-ctx [[cert :string] [key :string] [ca :string]] :i32)
 (defn fcc-tls-client-ctx [cert key ca]
-  (swap! fcc-open-ctxs inc)
-  (swap! fcc-open-ctx-set assoc 102 true)
-  102)
+  (let [c (swap! fcc-next-ctx inc)]
+    (swap! fcc-open-ctxs inc)
+    (swap! fcc-open-ctx-set assoc c true)
+    c))
 (l/defschema fcc-tls-client-ctx [[cert :string] [key :string] [ca :string]] :i32)
 (defn fcc-tls-listen [port]
   (let [fd (swap! fcc-next-fd inc)]
@@ -555,6 +615,16 @@
 (l/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :i32] [lid :i32] [lii :i32] [lit :i32] [se FccEntry] [sc [:vec :i32]] [scr [:map [:vec :i32] :i32]] [scfg [:vec :i32]]] FccMsg)
 (l/defschema raft.core/compact-client-results [[base [:map [:vec :i32] :i32]] [entries [:vec FccEntry]]] [:map [:vec :i32] :i32])
 (l/defschema raft.core/handle-install-snapshot [[state FccState] [msg FccMsg]] FccHandleRes)
+(l/defschema raft.core/request-seen? [[state FccState] [cid :i32] [rid :i32]] :bool)
+(l/defschema raft.core/new-client-request? [[state FccState] [cid :i32] [rid :i32]] :bool)
+(l/defschema raft.core/append-client-entry [[state FccState] [cid :i32] [rid :i32] [cmd :i32]] FccState)
+(l/defschema raft.core/can-change-config? [[state FccState]] :bool)
+(l/defschema raft.core/can-add-peer? [[state FccState] [peer :i32]] :bool)
+(l/defschema raft.core/can-remove-peer? [[state FccState] [peer :i32]] :bool)
+(l/defschema raft.core/append-add-peer [[state FccState] [peer :i32]] FccState)
+(l/defschema raft.core/remove-from-vec [[xs [:vec :i32]] [x :i32]] [:vec :i32])
+(l/defschema raft.core/remove-peer-key [[m [:map :i32 :i32]] [p :i32]] [:map :i32 :i32])
+(l/defschema raft.core/append-remove-peer [[state FccState] [peer :i32]] FccState)
 
 (l/defschema raft.cluster/request-vote-msg [[state FccState] [peer :i32]] FccMsg)
 (l/defschema raft.cluster/append-msg [[leader FccState] [peer :i32]] FccMsg)
@@ -687,6 +757,65 @@
 (l/defschema raft.durable/write-atomic! [[path :string] [record :any]] :bool)
 (l/defschema raft.durable/load-atomic! [[path :string]] :any)
 (l/defschema raft.durable/load! [[path :string]] [:vec :any])
+(l/defstruct-model FccTcpRecvRes
+  [[:buf :string] [:eof :bool] [:overflow :bool]])
+(l/defstruct-model FccTlsCtxPair
+  [[:server-ctx :i32] [:client-ctx :i32]])
+(l/defstruct-model FccTlsReloadPlan
+  [[:ok :bool] [:server-ctx :i32] [:client-ctx :i32]
+   [:free-old-sctx :bool] [:free-old-cctx :bool]
+   [:free-new-sctx :bool] [:free-new-cctx :bool]])
+(l/defstruct-model FccWalSeg
+  [[:id :i32] [:base-index :i32] [:last-index :i32] [:bytes :i32] [:sealed :bool]])
+(l/defstruct-model FccSegWalSt
+  [[:active-id :i32] [:max-segment-bytes :i32] [:segments [:vec FccWalSeg]]])
+(l/defstruct-model FccGcPlan
+  [[:deleted-ids [:vec :i32]] [:state FccSegWalSt]])
+(l/defstruct-model FccGcStepRes
+  [[:deleted :nat] [:state FccSegWalSt]])
+(l/defstruct-model FccSnapProg
+  [[:term :i32] [:last-included-index :i32] [:next-offset :i32] [:done :bool]])
+(l/defstruct-model FccWriteChunkRes
+  [[:ok :bool] [:progress FccSnapProg]])
+(l/defstruct-model FccRpcSession
+  [[:client-id :i32] [:request-id :i32] [:result :i32] [:ts-ms :i64]])
+(l/defstruct-model FccLookupRes
+  [[:found :bool] [:result :i32]])
+(l/defstruct-model FccRpcOpts
+  [[:max-pending [:maybe :i32]] [:max-sessions [:maybe :i32]] [:session-ttl-ms [:maybe :i64]]])
+(l/defstruct-model FccRpcState
+  [[:sessions [:atom [:vec FccRpcSession]]]
+   [:pending [:atom :i32]]
+   [:leader-hint [:atom :i32]]
+   [:max-pending :i32]
+   [:max-sessions :i32]
+   [:session-ttl-ms :i64]])
+(l/defstruct-model FccRpcSrv
+  [[:port :i32] [:listener :i32] [:clients [:atom [:vec :i32]]]])
+(l/defstruct-model FccRpcReq
+  [[:op :keyword] [:cmd :i32] [:key :i32] [:client-id :i32] [:request-id :i32]
+   [:peer :i32] [:target :i32] [:acks [:vec :i32]]])
+(l/defstruct-model FccRpcReply
+  [[:ok :bool] [:error :keyword] [:leader-hint :i32] [:term :i32] [:value :i32]
+   [:role :keyword] [:id :i32] [:commit :i32] [:peers [:vec :i32]]])
+(l/defstruct-model FccReactor
+  [[:rfd :i32] [:closed [:atom :bool]] [:fds [:atom [:map :i32 :bool]]]])
+(l/defstruct-model FccHttpSrv
+  [[:port :i32] [:listener :i32] [:clients [:atom [:vec :i32]]]])
+(l/defstruct-model FccHttpRoute
+  [[:status :i32] [:reason :string] [:kind :keyword]])
+(l/defstruct-model FccHttpLine
+  [[:method :string] [:path :string]])
+(l/defstruct-model FccReadIdxRes
+  [[:ok :bool] [:read-index :i32] [:term :i32]])
+(l/defstruct-model FccPromoteRes
+  [[:promoted :bool] [:state FccState] [:learners [:vec :i32]]])
+
+(l/defschema raft.durable/crc32 [[s :string]] :u32)
+(l/defschema raft.durable/mkdir-p! [[path :string]] :i32)
+(l/defschema raft.durable/file-size [[path :string]] :i32)
+(l/defschema raft.durable/pread-slice [[path :string] [off :i32] [len :i32]] :string)
+(l/defschema raft.durable/unlink-file! [[path :string]] :i32)
 (l/defschema raft.durable/append-entry! [[path :string] [entry FccEntry]] :bool)
 (l/defschema raft.durable/append-term! [[path :string] [term :i32]] :bool)
 (l/defschema raft.durable/append-vote! [[path :string] [term :i32] [vf :i32]] :bool)
@@ -748,7 +877,12 @@
 (l/defschema raft.tls/failed? [[ssl :i32]] :bool)
 (l/defschema raft.tls/close! [[ssl :i32]] :i32)
 (l/defschema raft.tls/free-ctx! [[ctx :i32]] :i32)
+(l/defschema raft.tls/reload-plan [[old-s :i32] [old-c :i32] [new-s :i32] [new-c :i32]] FccTlsReloadPlan)
 
+(l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe FccTlsCtxPair]])
+(l/defschema raft.transport/active-server-ctx [[net FccNet]] :i32)
+(l/defschema raft.transport/active-client-ctx [[net FccNet]] :i32)
+(l/defschema raft.transport/reload-tls! [[net FccNet] [cert :string] [key :string] [ca :string]] :bool)
 (l/defschema raft.transport/valid-listener-fd? [[fd :i32]] :bool)
 (l/defschema raft.transport/valid-tls-handles? [[sctx :i32] [cctx :i32] [ok :bool]] :bool)
 (l/defschema raft.transport/tcp-network [[addresses [:map :i32 [:pair :string :i32]]] [opts FccNetOpts]] FccNet)
@@ -787,14 +921,115 @@
 (l/defschema raft.server/handle-ext! [[srv FccServer] [msg FccMsg]] :nil)
 (l/defschema raft.server/receive! [[srv FccServer]] :nat)
 (l/defschema raft.server/submit! [[srv FccServer] [cmd :i32]] :bool)
+(l/defschema raft.server/submit-client! [[srv FccServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
+(l/defschema raft.server/read-index [[srv FccServer] [acks [:vec :i32]]] FccReadIdxRes)
+(l/defschema raft.server/add-peer! [[srv FccServer] [p :i32]] :bool)
+(l/defschema raft.server/remove-peer! [[srv FccServer] [p :i32]] :bool)
+(l/defschema raft.server/add-learner! [[srv FccServer] [p :i32]] [:vec :i32])
+(l/defschema raft.server/promote-learner! [[srv FccServer] [p :i32]] :bool)
+(l/defschema raft.server/transfer-leadership! [[srv FccServer] [target :i32]] :bool)
 (l/defschema raft.server/compact! [[srv FccServer] [idx :i32]] :nil)
+
+(l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
+(l/defschema raft.protocol/read-index-ready? [[s FccState]] :bool)
+(l/defschema raft.protocol/confirm-read-index [[s FccState] [acks [:vec :i32]]] FccReadIdxRes)
+(l/defschema raft.ops/can-transfer-leadership? [[s FccState] [target :i32]] :bool)
+(l/defschema raft.ops/timeout-now-msg [[s FccState] [target :i32]] FccMsg)
+(l/defschema raft.ops/add-learner [[s FccState] [ls [:vec :i32]] [p :i32]] [:vec :i32])
+(l/defschema raft.ops/promote-learner [[s FccState] [ls [:vec :i32]] [p :i32]] FccPromoteRes)
+(l/defschema raft.ops/learner-caught-up? [[s FccState] [p :i32]] :bool)
+(l/defschema raft.ops/can-promote-learner? [[s FccState] [ls [:vec :i32]] [p :i32]] :bool)
+(l/defschema raft.ops/remove-learner [[ls [:vec :i32]] [p :i32]] [:vec :i32])
+(l/defschema raft.metrics/role->code [[r :keyword]] :i32)
+(l/defschema raft.metrics/snapshot-metrics [[srv FccServer]] [:map :keyword :i32])
+(l/defschema raft.metrics/render-prometheus [[srv FccServer]] :string)
+
+(l/defschema raft.disk-store/i32-zero [] :i32)
+(l/defschema raft.disk-store/byte-len [[s :string]] :i32)
+(l/defschema raft.disk-store/min-segment-bytes [] :i32)
+(l/defschema raft.disk-store/clamp-segment-bytes [[n :i32]] :i32)
+(l/defschema raft.disk-store/new-segment [[id :i32] [bi :i32]] FccWalSeg)
+(l/defschema raft.disk-store/init-seg-wal [[mb :i32]] FccSegWalSt)
+(l/defschema raft.disk-store/segment-path [[dir :string] [id :i32]] :string)
+(l/defschema raft.disk-store/manifest-path [[dir :string]] :string)
+(l/defschema raft.disk-store/snap-part-path [[dir :string] [t :i32] [i :i32]] :string)
+(l/defschema raft.disk-store/snap-final-path [[dir :string] [t :i32] [i :i32]] :string)
+(l/defschema raft.disk-store/snap-meta-path [[dir :string]] :string)
+(l/defschema raft.disk-store/should-rotate-segment? [[sb :i32] [mb :i32]] :bool)
+(l/defschema raft.disk-store/update-active-seg [[seg FccWalSeg] [idx :i32] [fb :i32] [seal :bool]] FccWalSeg)
+(l/defschema raft.disk-store/seg-append-meta [[st FccSegWalSt] [idx :i32] [ab :i32]] FccSegWalSt)
+(l/defschema raft.disk-store/segment-gc-eligible? [[seg FccWalSeg] [aid :i32] [si :i32]] :bool)
+(l/defschema raft.disk-store/gc-segments-plan [[st FccSegWalSt] [si :i32]] FccGcPlan)
+(l/defschema raft.disk-store/init-snap-progress [[t :i32] [i :i32]] FccSnapProg)
+(l/defschema raft.disk-store/snap-chunk-valid? [[p FccSnapProg] [t :i32] [i :i32] [off :i32] [n :i32]] :bool)
+(l/defschema raft.disk-store/advance-snap-progress [[p FccSnapProg] [n :i32] [d :bool]] FccSnapProg)
+(l/defschema raft.disk-store/can-finalize-snap? [[p FccSnapProg]] :bool)
+(l/defschema raft.disk-store/chunk-crc-valid? [[a :u32] [b :u32]] :bool)
+(l/defschema raft.disk-store/select-manifest-state [[ok :bool] [loaded FccSegWalSt] [fallback FccSegWalSt]] FccSegWalSt)
+(l/defschema raft.disk-store/open-seg-wal! [[dir :string] [mb :i32]] FccSegWalSt)
+(l/defschema raft.disk-store/append-seg-wal-step! [[dir :string] [st FccSegWalSt] [idx :i32] [rec FccWalRec]] FccSegWalSt)
+(l/defschema raft.disk-store/append-seg-wal-record! [[dir :string] [sa [:atom FccSegWalSt]] [idx :i32] [rec FccWalRec]] FccSegWalSt)
+(l/defschema raft.disk-store/gc-seg-wal-step! [[dir :string] [st FccSegWalSt] [si :i32]] FccGcStepRes)
+(l/defschema raft.disk-store/gc-seg-wal! [[dir :string] [sa [:atom FccSegWalSt]] [si :i32]] :nat)
+(l/defschema raft.disk-store/segment-ids-in-order [[st FccSegWalSt]] [:vec :i32])
+(l/defschema raft.disk-store/collect-seg-frames! [[dir :string] [ids [:vec :i32]]] [:vec :any])
+(l/defschema raft.disk-store/recover-seg-wal! [[dir :string] [init FccState]] FccState)
+(l/defschema raft.disk-store/write-snapshot-chunk! [[dir :string] [p FccSnapProg] [t :i32] [i :i32] [off :i32] [data :string] [crc :u32] [done :bool]] FccWriteChunkRes)
+(l/defschema raft.disk-store/finalize-snapshot-file! [[dir :string] [p FccSnapProg]] :bool)
+(l/defschema raft.disk-store/save-snapshot-streamed! [[dir :string] [s FccState] [cs :i32]] :bool)
+
+(l/defschema raft.rpc/make-session [[cid :i32] [rid :i32] [res :i32] [ts :i64]] FccRpcSession)
+(l/defschema raft.rpc/session-fresh? [[e FccRpcSession] [now :i64] [ttl :i64]] :bool)
+(l/defschema raft.rpc/drop-oldest-to-cap [[es [:vec FccRpcSession]] [ms :i32]] [:vec FccRpcSession])
+(l/defschema raft.rpc/make-lookup-res [[f :bool] [r :i32]] FccLookupRes)
+(l/defschema raft.rpc/lookup-client-session [[es [:vec FccRpcSession]] [cid :i32] [rid :i32] [now :i64] [ttl :i64]] FccLookupRes)
+(l/defschema raft.rpc/record-client-session [[es [:vec FccRpcSession]] [cid :i32] [rid :i32] [res :i32] [now :i64] [ttl :i64] [ms :i32]] [:vec FccRpcSession])
+(l/defschema raft.rpc/can-accept-proposal? [[p :i32] [mp :i32]] :bool)
+(l/defschema raft.rpc/accept-proposal [[p :i32] [mp :i32]] :i32)
+(l/defschema raft.rpc/complete-proposal [[p :i32]] :i32)
+(l/defschema raft.rpc/write-or-admin-op? [[op :keyword]] :bool)
+(l/defschema raft.rpc/rpc-dispatch-decision [[role :keyword] [op :keyword] [p :i32] [mp :i32]] :keyword)
+(l/defschema raft.rpc/not-leader-reply [[h :i32] [t :i32]] FccRpcReply)
+(l/defschema raft.rpc/overloaded-reply [[t :i32]] FccRpcReply)
+(l/defschema raft.rpc/ok-reply [[t :i32] [v :i32]] FccRpcReply)
+(l/defschema raft.rpc/leader-hint-for-msg [[ch :i32] [ct :i32] [m FccMsg]] :i32)
+(l/defschema raft.rpc/record-leader-hint! [[rs FccRpcState] [ct :i32] [m FccMsg]] :i32)
+(l/defschema raft.rpc/new-rpc-state [[opts FccRpcOpts]] FccRpcState)
+(l/defschema raft.rpc/handle-rpc-request! [[srv FccServer] [rs FccRpcState] [req FccRpcReq]] FccRpcReply)
+(l/defschema raft.rpc/start-rpc-server! [[port :i32]] FccRpcSrv)
+(l/defschema raft.rpc/poll-rpc-server! [[rpc-srv FccRpcSrv] [srv FccServer] [rs FccRpcState]] :nat)
+(l/defschema raft.rpc/close-rpc-server! [[rpc-srv FccRpcSrv]] :i32)
+
+(l/defschema raft.reactor/valid-reactor-fd? [[rfd :i32]] :bool)
+(l/defschema raft.reactor/valid-watch-fd? [[fd :i32]] :bool)
+(l/defschema raft.reactor/can-add-fd? [[closed :bool] [rfd :i32] [fd :i32] [reg [:map :i32 :bool]]] :bool)
+(l/defschema raft.reactor/should-close-reactor? [[closed :bool] [rfd :i32]] :bool)
+(l/defschema raft.reactor/create! [] FccReactor)
+(l/defschema raft.reactor/add-fd! [[rx FccReactor] [fd :i32]] :bool)
+(l/defschema raft.reactor/wait! [[rx FccReactor] [ms :i32]] [:vec :i32])
+(l/defschema raft.reactor/close! [[rx FccReactor]] :bool)
+
+(l/defschema raft.http-obs/http-route-decision [[m :string] [p :string] [alive :bool] [mem :bool]] FccHttpRoute)
+(l/defschema raft.http-obs/content-type-for-kind [[k :keyword]] :string)
+(l/defschema raft.http-obs/parse-http-request-line [[raw :string]] FccHttpLine)
+(l/defschema raft.http-obs/format-http-response [[st :i32] [reason :string] [ct :string] [body :string]] :string)
+(l/defschema raft.http-obs/render-http-response [[raw :string] [srv FccServer]] :string)
+(l/defschema raft.http-obs/start-http-server! [[port :i32]] FccHttpSrv)
+(l/defschema raft.http-obs/poll-http-server! [[hs FccHttpSrv] [srv FccServer]] :nat)
+(l/defschema raft.http-obs/close-http-server! [[hs FccHttpSrv]] :i32)
 
 (l/defschema raft.cli/noop-needed? [[role :keyword] [cterm :i32] [lterm :i32]] :bool)
 (l/defschema raft.cli/should-auto-compact? [[cidx :i32] [sidx :i32] [thresh :i32]] :bool)
 (l/defschema raft.cli/valid-node-config? [[id :i32] [peers [:vec :i32]]] :bool)
 (l/defschema raft.cli/valid-port? [[port :i32]] :bool)
+(l/defschema raft.cli/valid-optional-port? [[port :i32]] :bool)
 (l/defschema raft.cli/env-str [[k :string] [default :string]] :string)
 (l/defschema raft.cli/parse-peers [[spec :string]] [:map :i32 [:pair :string :i32]])
+(l/defschema raft.cli/cli-seg-st [] FccSegWalSt)
+(l/defschema raft.cli/persist-seg-delta! [[dir :string] [old FccState] [cur FccState]] :bool)
+(l/defschema raft.cli/maybe-start-rpc! [[port :i32]] [:maybe FccRpcSrv])
+(l/defschema raft.cli/maybe-start-http! [[port :i32]] [:maybe FccHttpSrv])
+(l/defschema raft.cli/maybe-create-reactor! [[rs [:maybe FccRpcSrv]] [hs [:maybe FccHttpSrv]]] [:maybe FccReactor])
 (l/defschema raft.cli/run-node! [] :nil)
 
 ;; ===========================================================================
@@ -803,18 +1038,23 @@
 
 (defn run-fcc-cli-mode! [mode]
   (reset! fcc-env-mode mode)
+  (reset! fcc-reload-flag (if (= mode 4) 1 0))
+  (reset! fcc-reloads-cleared 0)
+  (reset! fcc-reactor-fds 0)
   (let [caught (try
                  (cli/run-node!)
                  0
                  (catch cpp/jank.runtime.object_ref _ 1))]
-    (if (or (= mode 2) (= mode 3))
-      ;; Invalid node ID or invalid port MUST throw BEFORE opening any FD/SSL_CTX
+    (if (or (= mode 2) (= mode 3) (= mode 5))
+      ;; Invalid node ID, peer port, or client port MUST throw BEFORE opening any FD/SSL_CTX
       (and (= caught 1)
            (= (deref fcc-open-fds) 0)
            (= (deref fcc-open-ctxs) 0)
+           (= (deref fcc-reactor-fds) 0)
            (= (deref fcc-posix-fds) 0))
-      ;; Valid TCP (mode 0) or mTLS (mode 1): signal handlers installed, atomic status fsync'd,
-      ;; and `finally` closes ALL sockets and SSL_CTXs with zero leaks AND zero double-closes.
+      ;; Valid TCP (mode 0), mTLS (mode 1), or full prod stack (mode 4):
+      ;; signal handlers installed, atomic status fsync'd, SIGHUP reload executed in mode 4,
+      ;; and `finally` closes ALL sockets, reactor FDs, and SSL_CTXs with zero leaks & zero double-closes.
       (and (= caught 0)
            (= (deref fcc-sig-installed) 1)
            (= (deref fcc-double-close) 0)
@@ -822,22 +1062,25 @@
            (= (count (deref fcc-open-fd-set)) 0)
            (= (deref fcc-open-ctxs) 0)
            (= (count (deref fcc-open-ctx-set)) 0)
+           (= (deref fcc-reactor-fds) 0)
            (= (deref fcc-posix-fds) 0)
            (= (count (deref fcc-posix-fd-set)) 0)
            (= (deref fcc-buf-live) 0)
            (= (deref fcc-bin-oob) 0)
            (> (deref fcc-posix-fsyncs) 0)
-           (> (deref fcc-posix-dir-syncs) 0)))))
+           (> (deref fcc-posix-dir-syncs) 0)
+           (if (= mode 4) (= (deref fcc-reloads-cleared) 1) true)))))
 (l/defschema run-fcc-cli-mode! [[mode :i32]] :bool)
 
 (l/defthm fcc-real-cli-run-node-tcp-safety
   "CONCRETE SCENARIO PROOF on REAL `raft.cli/run-node!` (1-node, 1-tick TCP lifecycle):
-  Installs SIGINT/SIGTERM handlers, binds TCP listener, runs event loop + atomic
+  Installs SIGINT/SIGTERM/SIGHUP handlers, binds TCP listener, runs event loop + atomic
   fsync'd status writes, and `finally` closes every opened socket with zero FD leaks,
   zero double-closes, and zero buffer/OOB leaks."
   []
   (= (run-fcc-cli-mode! 0) true)
   {:effects #{:println :slurp :try :throw :uncaught}
+   :max-heartbeats 800000
    :proof [l/decide-kernel]})
 
 (l/defthm fcc-real-cli-run-node-mtls-safety
@@ -848,7 +1091,24 @@
   []
   (= (run-fcc-cli-mode! 1) true)
   {:effects #{:println :slurp :try :throw :uncaught}
+   :max-heartbeats 800000
    :proof [l/decide-kernel]})
+
+(l/defthm fcc-real-cli-run-node-full-prod-safety
+  "WHOLE-PROCESS FULL-STACK PROOF on REAL `raft.cli/run-node!` (Section 32 unified mode):
+  Exercises segmented F_FULLFSYNC WAL (`RAFT_WAL_DIR`), binary TLV client RPC server
+  (`RAFT_CLIENT_PORT`), HTTP/1.1 observability server (`RAFT_HTTP_PORT`), OS kqueue/epoll
+  reactor (`raft.reactor`), mTLS + live SIGHUP zero-downtime `transport/reload-tls!`,
+  and `finally` teardown: proves ZERO leaked sockets, ZERO leaked reactor FDs, ZERO
+  leaked SSL_CTXs across reload+shutdown, ZERO double-closes, and SIGHUP flag cleared."
+  []
+  (= (run-fcc-cli-mode! 4) true)
+  {:effects #{:println :slurp :try :throw :uncaught}
+   :max-heartbeats 1200000
+   :proof
+   [(l/unfold run-fcc-cli-mode! cli/run-node! rpc/poll-rpc-server! http-obs/poll-http-server! reactor/wait!)
+    (l/simp :only [l/state-loop-eval])
+    l/decide-kernel]})
 
 (l/defthm fcc-real-cli-run-node-rejects-bad-id
   "WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #28):
@@ -856,6 +1116,7 @@
   []
   (= (run-fcc-cli-mode! 2) true)
   {:effects #{:println :slurp :try :throw :uncaught}
+   :max-heartbeats 800000
    :proof [l/decide-kernel]})
 
 (l/defthm fcc-real-cli-run-node-rejects-bad-port
@@ -864,6 +1125,16 @@
   []
   (= (run-fcc-cli-mode! 3) true)
   {:effects #{:println :slurp :try :throw :uncaught}
+   :max-heartbeats 800000
+   :proof [l/decide-kernel]})
+
+(l/defthm fcc-real-cli-run-node-rejects-bad-client-port
+  "WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Section 32):
+  Invalid `RAFT_CLIENT_PORT` (`99999` outside 0..65535) throws BEFORE opening any FD or `SSL_CTX`."
+  []
+  (= (run-fcc-cli-mode! 5) true)
+  {:effects #{:println :slurp :try :throw :uncaught}
+   :max-heartbeats 800000
    :proof [l/decide-kernel]})
 
 ;; Negative non-vacuity mutant #1: CLI forgets `finally` close-network! -> leaks FD!
@@ -904,10 +1175,14 @@
            (:status (l/check! fcc-real-cli-run-node-tcp-safety)))
   (println "fcc-real-cli-run-node-mtls:"
            (:status (l/check! fcc-real-cli-run-node-mtls-safety)))
+  (println "fcc-real-cli-run-node-full-prod:"
+           (:status (l/check! fcc-real-cli-run-node-full-prod-safety)))
   (println "fcc-real-cli-run-node-rejects-bad-id:"
            (:status (l/check! fcc-real-cli-run-node-rejects-bad-id)))
   (println "fcc-real-cli-run-node-rejects-bad-port:"
            (:status (l/check! fcc-real-cli-run-node-rejects-bad-port)))
+  (println "fcc-real-cli-run-node-rejects-bad-client-port:"
+           (:status (l/check! fcc-real-cli-run-node-rejects-bad-client-port)))
   (println "fcc-mutant-cli-skip-finally-close-fails:"
            (:status (l/check! fcc-mutant-cli-skip-finally-close-fails)))
   (println "fcc-mutant-cli-skip-port-check-fails:"

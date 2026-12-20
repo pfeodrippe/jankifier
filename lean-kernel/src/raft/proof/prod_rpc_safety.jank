@@ -460,9 +460,12 @@
    [:drop-every [:maybe :i32]]
    [:duplicate-every [:maybe :i32]]
    [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
+(l/defstruct-model PrTlsCtxPair
+  [[:server-ctx :i32] [:client-ctx :i32]])
 (l/defstruct-model PrNet
   [[:kind :keyword]
    [:addresses [:map :i32 [:pair :string :i32]]]
+   [:server-ctx :i32]
    [:client-ctx :i32]
    [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
    [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe PrBackoff]]]]]
@@ -668,6 +671,9 @@
 (l/defschema raft.tls/send! [[ssl :i32] [msg :string]] :i32)
 (l/defschema raft.tls/failed? [[ssl :i32]] :bool)
 (l/defschema raft.tls/close! [[ssl :i32]] :i32)
+(l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe PrTlsCtxPair]])
+(l/defschema raft.transport/active-server-ctx [[net PrNet]] :i32)
+(l/defschema raft.transport/active-client-ctx [[net PrNet]] :i32)
 (l/defschema raft.transport/backoff-delay-ms [[fails :i32]] :i32)
 (l/defschema raft.transport/backoff-ready? [[net PrNet] [pair [:vec :i32]]] :bool)
 (l/defschema raft.transport/record-backoff! [[net PrNet] [pair [:vec :i32]]] :nil)
@@ -720,6 +726,8 @@
 (l/defschema raft.server/add-learner! [[srv PrServer] [p :i32]] [:vec :i32])
 (l/defschema raft.server/promote-learner! [[srv PrServer] [p :i32]] :bool)
 (l/defschema raft.server/transfer-leadership! [[srv PrServer] [target :i32]] :bool)
+(l/defschema raft.rpc/leader-hint-for-msg [[cur-hint :i32] [cur-term :i32] [msg PrMsg]] :i32)
+(l/defschema raft.rpc/record-leader-hint! [[rpc-state PrRpcState] [cur-term :i32] [msg PrMsg]] :i32)
 (l/defschema raft.rpc/handle-rpc-request! [[srv PrServer] [rpc-state PrRpcState] [req RpcReq]] RpcReply)
 (l/defschema raft.rpc/poll-rpc-server! [[rpc-srv PrRpcSrv] [srv PrServer] [rpc-state PrRpcState]] :nat)
 
@@ -730,6 +738,7 @@
   {:id 1 :peers [1]
    :net {:kind :memory
          :addresses {}
+         :server-ctx -1
          :client-ctx -1
          :clients (atom {})
          :backoff nil
@@ -761,11 +770,17 @@
   (case op
     0 (let [srv (pr-mk-server :follower)
             rs (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil})
-            lh (:leader-hint rs)
-            _ (reset! lh 2)
+            ae-msg {:type :append-entries :from 2 :to 1 :term 1 :leader-id 2
+                    :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
+                    :last-included-index 0 :last-included-term 0
+                    :snapshot-entry {:term 0 :index 0 :command 0 :client-id 0 :request-id 0 :config []}
+                    :snapshot-commands [] :snapshot-client-results {} :snapshot-config []
+                    :auth nil}
+            h-upd (rpc/record-leader-hint! rs 1 ae-msg)
             r (rpc/handle-rpc-request! srv rs (pr-mk-req :kv-put))
             sa (:state srv)]
-        (and (= (:ok r) false)
+        (and (= h-upd 2)
+             (= (:ok r) false)
              (= (:error r) :not-leader)
              (= (:leader-hint r) 2)
              (= (count (:log (deref sa))) 2)))
@@ -847,10 +862,50 @@
     (<= (l/int (mutant-backpressure-bypass pending max-p)) (l/int max-p))
     {:proof [(l/simp [mutant-backpressure-bypass]) l/omega]}))
 
+(l/defthm raft-rpc-leader-hint-freshness-safety
+  "UNIVERSAL PROOF on REAL raft.rpc/leader-hint-for-msg:
+   1. Stale-term messages (`msg.term < cur-term`) NEVER overwrite `cur-hint`.
+   2. Non-leader RPCs (e.g. `:request-vote`) NEVER overwrite `cur-hint`.
+   3. Current-or-newer-term `:append-entries` / `:install-snapshot` with
+      `leader-id > 0` ALWAYS updates the hint to `msg.leader-id`."
+  [[cur-hint :i32] [cur-term :i32] [msg PrMsg]]
+  (and
+    (l/=> (< (:term msg) cur-term)
+          (= (rpc/leader-hint-for-msg cur-hint cur-term msg) cur-hint))
+    (l/=> (and (not= (:type msg) :append-entries)
+               (not= (:type msg) :install-snapshot))
+          (= (rpc/leader-hint-for-msg cur-hint cur-term msg) cur-hint))
+    (l/=> (and (or (= (:type msg) :append-entries)
+                   (= (:type msg) :install-snapshot))
+               (>= (:term msg) cur-term)
+               (> (:leader-id msg) 0))
+          (= (rpc/leader-hint-for-msg cur-hint cur-term msg) (:leader-id msg))))
+  {:proof
+   [(l/unfold rpc/leader-hint-for-msg)
+    (l/refine
+      [(by (l/intro hlt)
+           (l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at *)
+           (l/have hng (not (<= (l/int cur-term) (l/int (:term msg)))) :by [l/omega])
+           (l/simp [hng]))
+       (by (l/intro hne)
+           (l/simp [hne]))
+       (by (l/intro hok)
+           (l/obtain [htype hge hpos] := hok)
+           (l/rcases htype [ht1 ht2])
+           [(l/simp [ht1 Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at *)
+            (l/simp [hge])
+            (l/intro hle)
+            l/omega]
+           [(l/simp [ht2 Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at *)
+            (l/simp [hge])
+            (l/intro hle)
+            l/omega])])]})
+
 (defn run-checks! []
   (println "raft-rpc-session-gc-bound-ttl:" (:status (l/check! raft-rpc-session-gc-bound-and-ttl-safety)))
   (println "raft-rpc-backpressure-inflight:" (:status (l/check! raft-rpc-backpressure-and-inflight-window-safety)))
   (println "raft-rpc-dispatch-redirect:" (:status (l/check! raft-rpc-dispatch-and-redirect-safety)))
+  (println "raft-rpc-leader-hint-freshness:" (:status (l/check! raft-rpc-leader-hint-freshness-safety)))
   (println "raft-real-rpc-transport:" (:status (l/check! raft-real-rpc-transport-imperative-safety)))
   (println "raft-real-rpc-handler-poll:" (:status (l/check! raft-real-rpc-handler-and-poll-imperative-safety)))
   (println "raft-rpc-mutant-nonleader-fails:" (:status (l/check! raft-rpc-mutant-nonleader-allows-write-fails)))

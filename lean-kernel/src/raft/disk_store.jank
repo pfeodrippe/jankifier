@@ -157,30 +157,36 @@
 (defn snap-meta-path [dir]
   (str dir "/snap.meta"))
 
+(defn select-manifest-state
+  "Select a persisted WAL manifest state when valid, otherwise fall back to `default-st`."
+  [ok? loaded default-st]
+  (if ok? loaded default-st))
+
 (defn open-seg-wal! [dir max-seg-bytes]
   (let [mk (durable/mkdir-p! dir)]
     (when (neg? mk)
       (throw (ex-info (str "raft disk-store mkdir failed: " mk) {:dir dir})))
     (let [mp (manifest-path dir)
-          existing (durable/load-atomic! mp)]
-      (if (and (map? existing) (= :wal-manifest (:kind existing)) (map? (:state existing)))
-        (:state existing)
-        (let [st (init-seg-wal max-seg-bytes)]
-          (durable/write-atomic! mp {:kind :wal-manifest :state st})
-          st)))))
+          existing (durable/load-atomic! mp)
+          ok? (and (map? existing) (= :wal-manifest (:kind existing)) (map? (:state existing)))
+          default-st (init-seg-wal max-seg-bytes)
+          loaded (if ok? (:state existing) default-st)]
+      (when-not ok?
+        (durable/write-atomic! mp {:kind :wal-manifest :state default-st})
+        nil)
+      (select-manifest-state ok? loaded default-st))))
 
 (defn i32-zero [] 0)
 
 (defn byte-len [s]
   (+ (i32-zero) (count s)))
 
-(defn append-seg-wal-record!
-  "Durably append a checksummed WAL record to the active segment file
-  (F_FULLFSYNC), rotating to a fresh segment and atomically persisting
-  `wal.manifest` whenever the segment size threshold is reached."
-  [dir st-atom entry-index rec]
-  (let [st (deref st-atom)
-        aid (:active-id st)
+(defn append-seg-wal-step!
+  "Durably append a checksummed WAL record to `st`'s active segment file
+  (F_FULLFSYNC), rotating and persisting `wal.manifest` when the segment size
+  threshold is reached, and returning the updated SegWalSt."
+  [dir st entry-index rec]
+  (let [aid (:active-id st)
         seg-p (segment-path dir aid)
         frame (durable/frame-bytes (wal/encode-frame rec))
         flen (byte-len frame)]
@@ -190,26 +196,30 @@
       (when (neg? w)
         (throw (ex-info (str "raft disk-store segment append failed: " w) {:path seg-p})))
       (let [next-st (seg-append-meta st entry-index flen)]
-        (reset! st-atom next-st)
         (when (not= (:active-id next-st) aid)
           (durable/write-atomic! (manifest-path dir) {:kind :wal-manifest :state next-st})
           nil)
         next-st))))
 
-(defn gc-seg-wal!
-  "Crash-safe WAL segment garbage collection: atomically writes the pruned
-  manifest FIRST (so a crash never leaves a manifest referencing a deleted
-  segment), then unlinks only sealed segments strictly covered by `snap-index`
-  and syncs the directory."
-  [dir st-atom snap-index]
-  (let [plan (gc-segments-plan (deref st-atom) snap-index)
+(defn append-seg-wal-record!
+  "Durably append a checksummed WAL record to the active segment file
+  (F_FULLFSYNC), rotating to a fresh segment and atomically persisting
+  `wal.manifest` whenever the segment size threshold is reached."
+  [dir st-atom entry-index rec]
+  (let [next-st (append-seg-wal-step! dir (deref st-atom) entry-index rec)]
+    (reset! st-atom next-st)
+    next-st))
+
+(defn gc-seg-wal-step!
+  "Crash-safe WAL segment garbage collection returning `{:deleted n :state next-st}`."
+  [dir st snap-index]
+  (let [plan (gc-segments-plan st snap-index)
         del-ids (:deleted-ids plan)
         next-st (:state plan)]
     (if (= (count del-ids) 0)
-      0
+      {:deleted 0 :state st}
       (do
         (durable/write-atomic! (manifest-path dir) {:kind :wal-manifest :state next-st})
-        (reset! st-atom next-st)
         (reduce (fn [n sid]
                   (durable/unlink-file! (segment-path dir sid))
                   (+ n 1))
@@ -218,7 +228,18 @@
         (let [ds (durable/sync-dir! dir)]
           (when-not (durable/sync-ok? ds)
             (throw (ex-info (str "raft disk-store gc sync-dir failed: " ds) {:dir dir}))))
-        (count del-ids)))))
+        {:deleted (count del-ids) :state next-st}))))
+
+(defn gc-seg-wal!
+  "Crash-safe WAL segment garbage collection: atomically writes the pruned
+  manifest FIRST (so a crash never leaves a manifest referencing a deleted
+  segment), then unlinks only sealed segments strictly covered by `snap-index`
+  and syncs the directory."
+  [dir st-atom snap-index]
+  (let [res (gc-seg-wal-step! dir (deref st-atom) snap-index)]
+    (when (> (:deleted res) 0)
+      (reset! st-atom (:state res)))
+    (:deleted res)))
 
 (defn collect-seg-frames!
   "Read all WAL frames across `seg-ids` in manifest order."
@@ -340,3 +361,48 @@
         (if (:ok res)
           (finalize-snapshot-file! dir (:progress res))
           false)))))
+
+(defn apply-disk-snap-chunk!
+  "Apply one received CRC32-verified snapshot chunk to `dir`'s `.part` file,
+  atomically promoting it to `.dat` when `(:done chunk)` is true."
+  [dir progress term idx chunk]
+  (let [step (write-snapshot-chunk! dir progress term idx
+                                    (:offset chunk) (:data chunk)
+                                    (:crc32 chunk) (:done chunk))]
+    (if-not (:ok step)
+      {:ok false :finalized false :progress (:progress step)}
+      (if (:done chunk)
+        (let [fin (finalize-snapshot-file! dir (:progress step))]
+          {:ok fin :finalized fin :progress (:progress step)})
+        {:ok true :finalized false :progress (:progress step)}))))
+
+(defn stream-disk-snapshot-to-dir!
+  "Stream a snapshot `.dat` file from `src-dir` to `dst-dir` in bounded
+  `chunk-size` slices via `pread` + CRC32 verification + atomic promotion,
+  never loading the full snapshot into memory at once."
+  [src-dir dst-dir term idx chunk-size]
+  (let [src-path (snap-final-path src-dir term idx)
+        total (durable/file-size src-path)
+        cs (if (> chunk-size 0) chunk-size 4096)]
+    (if (<= total 0)
+      false
+      (let [mk (durable/mkdir-p! dst-dir)]
+        (if (neg? mk)
+          false
+          (let [part (snap-part-path dst-dir term idx)
+                _ (if (durable/file-exists? part)
+                    (durable/unlink-file! part)
+                    0)
+                nchunks (quot (+ total (- cs 1)) cs)]
+            (loop [rem nchunks
+                   off 0
+                   prog (init-snap-progress term idx)
+                   ok true
+                   fin false]
+              (if (> rem 0)
+                (if ok
+                  (let [ch (stream-snapshot-chunk! src-path off cs)
+                        st (apply-disk-snap-chunk! dst-dir prog term idx ch)]
+                    (recur (dec rem) (+ off cs) (:progress st) (:ok st) (:finalized st)))
+                  (recur (dec rem) (+ off cs) prog false fin))
+                (and ok fin)))))))))

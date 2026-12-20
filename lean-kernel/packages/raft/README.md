@@ -1,24 +1,73 @@
-# io.github.jankifier/raft
+# `io.github.jankifier/raft` (`0.1.0`)
 
-A production Raft consensus library written in jank whose real implementation is mechanically proved in Lean 4 via `jank2lean` (standard axioms `propext`, `Classical.choice`, `Quot.sound` only, zero `sorry`), with **zero Lean dependency at runtime**.
+Formally verified, production-grade Raft consensus library written in **jank** with **zero runtime Lean dependency**. Every production function (`100.0%` coverage gate) is translated from live jank Analyzer IR and machine-checked in Lean 4 using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
 
-## Coordinates (Clojars)
+## Production Capabilities
 
-```clojure
-;; deps.edn
-{:deps {io.github.jankifier/raft {:mvn/version "0.1.0"}}}
-```
+- **Consensus & Membership:** Leader election, PreVote (§9.6), Log Matching, Leader Completeness, State Machine Safety, ReadIndex linearizable reads (§6.4), Leader Transfer (`TimeoutNow`, §3.10), single-server dynamic membership (§4.1), non-voting Learners, and pipelined/batched `AppendEntries`.
+- **Disk-Backed Durability (`raft.durable`, `raft.disk-store`, `raft.wal`):**
+  - Binary TLV + IEEE 802.3 CRC32 framing (zero EDN on wire or disk).
+  - Power-loss durable `fcntl(fd, F_FULLFSYNC)` on macOS/Darwin (automatic `fsync` fallback on Linux) + directory `fsync` after every atomic rename.
+  - Segmented WAL (`seg-<id>.wal` + atomic `wal.manifest`), automatic rotation at `RAFT_MAX_SEG_BYTES`, safe sealed-segment GC (never deletes active or `>= snapshot-index` segments), and torn-tail crash recovery.
+  - Disk-streamed CRC32 chunked snapshots (`snap-<term>-<index>.part` → atomic `rename` → `.dat`) via `pread`.
+- **Networking, Security & Reactor (`raft.tcp`, `raft.tls`, `raft.transport`, `raft.reactor`):**
+  - Non-blocking TCP and mutual TLS (OpenSSL) peer transport with cluster auth tokens, 4 MiB frame bounds, and reconnect backoff.
+  - Zero-downtime mTLS certificate hot-reload via `SIGHUP` (`raft.transport/reload-tls!`): validates both replacement `SSL_CTX` handles before swapping and preserves live contexts untouched on bad/missing PEM files.
+  - OS `kqueue` (macOS/BSD) / `epoll` (Linux) reactor for non-blocking socket multiplexing.
+- **Client/Admin Binary RPC (`raft.rpc`):**
+  - Binary TLV RPC server (`:kv-put`, `:kv-get`, `:read-index`, `:add-peer`, `:remove-peer`, `:add-learner`, `:promote-learner`, `:transfer-leadership`, `:status`).
+  - Structured `{:ok false :error :not-leader :leader-hint <id> :term <t>}` replies with bounded auto-redirecting client (`raft.rpc/rpc-call-with-redirect!`).
+  - Proposal backpressure (`:overloaded`), per-peer inflight window, and bounded TTL + capacity-capped client session deduplication.
+- **Observability (`raft.http-obs`, `raft.metrics`):**
+  - Non-blocking HTTP/1.1 server exposing `GET /metrics` (Prometheus exposition format), `GET /healthz` (200/503), and `GET /readyz` (200/503), plus structured JSON lifecycle logs.
 
-## Features (All Proved in Lean 4)
-- **Core Consensus & Dynamic Membership (§4.1 + 2015 erratum):** Election Safety, One Sender per Term, Log Matching, Leader Append-Only, Leader Completeness, State Machine Safety, Snapshot Safety, Client Deduplication, single-server add/remove peer safety & bounded liveness, and unbounded weak-fairness liveness.
-- **Zero-EDN Binary Codec (`raft.bin`, `raft.codec`):** Big-endian binary TLV + IEEE CRC32 framing on both wire and WAL, proved byte-level round-trip, malformed rejection, exact byte bounds, and single-pass $O(L)$ decode progress.
-- **Durable Storage (`raft.wal`, `raft.durable`, `raft.storage`):** Incremental checksummed WAL + atomic `write`→`fsync`→`rename`→`fsync(dir)` snapshots with POSIX disk crash proofs.
-- **Hardened Transport (`raft.tcp`, `raft.tls`, `raft.transport`, `raft.wire`):** Batched `poll()`, bounded timeouts, 4 MiB frame caps, mTLS + cluster token auth, reconnect backoff.
-- **Production Extensions (`raft.protocol`, `raft.ops`, `raft.fast`, `raft.sm`, `raft.metrics`, `raft.cli`):** PreVote (§9.6), ReadIndex (§6.4), chunked `InstallSnapshot`, `TimeoutNow` (§3.10), non-voting learners, batched appends & pipelining, $O(1)$ indexed log lookup, deterministic KV state machine with Elle linearizability, Prometheus metrics, and standalone OS-process node CLI.
-
-## Building the Clojars Artifacts
+## Running a Production 3-Node mTLS Cluster (`raft.cli/run-node!`)
 
 ```bash
-./build-package.sh
-# Produces target/raft-0.1.0.jar and target/raft-proofs-0.1.0.jar
+# Node 1 (repeat with RAFT_NODE_ID=2,3 and ports 9712/9722, 9713/9723)
+RAFT_NODE_ID=1 \
+RAFT_PEERS="1:127.0.0.1:9701,2:127.0.0.1:9702,3:127.0.0.1:9703" \
+RAFT_WAL_DIR="/var/lib/raft/node-1" \
+RAFT_MAX_SEG_BYTES=67108864 \
+RAFT_CLIENT_PORT=9711 \
+RAFT_HTTP_PORT=9721 \
+RAFT_TOKEN="cluster-shared-secret" \
+RAFT_TLS_CERT="/etc/raft/tls/node.crt" \
+RAFT_TLS_KEY="/etc/raft/tls/node.key" \
+RAFT_TLS_CA="/etc/raft/tls/ca.crt" \
+RAFT_SNAPSHOT_THRESHOLD=512 \
+RAFT_ELECTION_TIMEOUT_MS=1000 \
+RAFT_RUN_TICKS=10000000 \
+  jank run src/raft_cli_main.jank
 ```
+
+### Operational Endpoints & Signals
+
+- **Metrics:** `curl -sf http://127.0.0.1:9721/metrics`
+- **Liveness:** `curl -sf http://127.0.0.1:9721/healthz`
+- **Readiness:** `curl -sf http://127.0.0.1:9721/readyz`
+- **Zero-downtime mTLS cert rotation:** Atomically replace cert/key PEM files on disk, then send `kill -HUP <pid>`.
+- **Graceful shutdown:** Send `SIGINT` or `SIGTERM`; `finally` cleanly closes reactor, RPC/HTTP listeners, peer sockets, and OpenSSL `SSL_CTX` handles.
+
+### Client Binary RPC Example
+
+```clojure
+(require '[raft.rpc :as rpc]
+         '[raft.sm :as sm])
+
+(def rpc-addrs {1 ["127.0.0.1" 9711]
+                2 ["127.0.0.1" 9712]
+                3 ["127.0.0.1" 9713]})
+
+;; Automatically follows NotLeader(leader-hint) redirects up to 6 hops:
+(rpc/rpc-call-with-redirect!
+  rpc-addrs 1
+  {:op :kv-put :cmd (sm/encode-put 1 42) :client-id 1001 :request-id 1}
+  6 4000)
+```
+
+## Verification & Packaging
+
+- Build runtime + proof JARs: `./packages/raft/build-package.sh`
+- Full formal verification suite: `./tools/prove-all.sh --jobs 6` (generates `AUDIT_REPORT.md`)
+- Multi-process OS crash/failover/mTLS chaos: `./tools/raft-prod-chaos.sh` and `./tools/raft-multiprocess-chaos.sh`

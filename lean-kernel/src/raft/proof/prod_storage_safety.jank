@@ -467,15 +467,26 @@
 
 (l/defschema raft.disk-store/i32-zero [] :i32)
 (l/defschema raft.disk-store/byte-len [[s :string]] :i32)
-(l/defschema raft.disk-store/open-seg-wal! [[dir :string] [max-seg-bytes :i32]] :any)
+(l/defschema raft.disk-store/select-manifest-state [[ok :bool] [loaded SegWalSt] [fallback SegWalSt]] SegWalSt)
+(l/defschema raft.disk-store/open-seg-wal! [[dir :string] [max-seg-bytes :i32]] SegWalSt)
+(l/defstruct-model GcStepRes
+  [[:deleted :nat] [:state SegWalSt]])
+(l/defschema raft.disk-store/append-seg-wal-step! [[dir :string] [st SegWalSt] [entry-index :i32] [rec DsWalRec]] SegWalSt)
 (l/defschema raft.disk-store/append-seg-wal-record! [[dir :string] [st-atom [:atom SegWalSt]] [entry-index :i32] [rec DsWalRec]] SegWalSt)
+(l/defschema raft.disk-store/gc-seg-wal-step! [[dir :string] [st SegWalSt] [snap-index :i32]] GcStepRes)
 (l/defschema raft.disk-store/gc-seg-wal! [[dir :string] [st-atom [:atom SegWalSt]] [snap-index :i32]] :nat)
 (l/defschema raft.disk-store/collect-seg-frames! [[dir :string] [seg-ids [:vec :i32]]] [:vec :any])
 (l/defschema raft.disk-store/recover-seg-wal! [[dir :string] [init-state DsRaftState]] DsRaftState)
 (l/defschema raft.disk-store/stream-snapshot-chunk! [[snap-path :string] [offset :i32] [chunk-size :i32]] StreamChunkRes)
 (l/defschema raft.disk-store/write-snapshot-chunk! [[dir :string] [progress SnapProg] [term :i32] [idx :i32] [offset :i32] [data :string] [expected-crc :u32] [done :bool]] WriteChunkRes)
+(l/defstruct-model ApplyChunkRes
+  [[:ok :bool]
+   [:finalized :bool]
+   [:progress SnapProg]])
 (l/defschema raft.disk-store/finalize-snapshot-file! [[dir :string] [progress SnapProg]] :bool)
 (l/defschema raft.disk-store/save-snapshot-streamed! [[dir :string] [state DsRaftState] [chunk-size :i32]] :bool)
+(l/defschema raft.disk-store/apply-disk-snap-chunk! [[dir :string] [progress SnapProg] [term :i32] [idx :i32] [chunk StreamChunkRes]] ApplyChunkRes)
+(l/defschema raft.disk-store/stream-disk-snapshot-to-dir! [[src-dir :string] [dst-dir :string] [term :i32] [idx :i32] [chunk-size :i32]] :bool)
 
 (defn ds-mk-state [term sidx]
   {:current-term term :voted-for 0 :commit-index 0
@@ -533,7 +544,7 @@
   (reset! ps-buf-live 0)
   (case op
     0 (let [st0 (ds/open-seg-wal! "/tmp/w" 1024)]
-        (and (= (nil? st0) false)
+        (and (= (:active-id st0) 1)
              (> (deref ps-mkdirs) 0)
              (> (deref ps-fsyncs) 0)
              (= (deref ps-fds) 0)
@@ -594,8 +605,15 @@
              (> (deref ps-dir-syncs) 0)
              (= (deref ps-fds) 0)
              (= (deref ps-buf-live) 0)))
-    (let [s0 (ds-mk-state 2 5)
-          ok (ds/save-snapshot-streamed! "/tmp/w" s0 4)]
+    3 (let [s0 (ds-mk-state 2 5)
+            ok (ds/save-snapshot-streamed! "/tmp/w" s0 4)]
+        (and (= ok true)
+             (> (deref ps-fsyncs) 0)
+             (> (deref ps-renames) 0)
+             (> (deref ps-dir-syncs) 0)
+             (= (deref ps-fds) 0)
+             (= (deref ps-buf-live) 0)))
+    (let [ok (ds/stream-disk-snapshot-to-dir! "/tmp/src" "/tmp/dst" 1 5 4)]
       (and (= ok true)
            (> (deref ps-fsyncs) 0)
            (> (deref ps-renames) 0)
@@ -607,12 +625,13 @@
 (l/defthm raft-real-disk-snap-stream-imperative-safety
   "WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size,
   durable/pread-slice, stream-snapshot-chunk!, write-snapshot-chunk!,
-  finalize-snapshot-file!, save-snapshot-streamed!): rejects corrupted CRC,
-  out-of-order offset, and premature finalize with ZERO disk writes/renames;
-  on valid stream, fsyncs every chunk, atomically promotes .part -> .dat +
-  sync-dir + snap.meta, with zero FD/buffer leaks."
+  finalize-snapshot-file!, save-snapshot-streamed!, apply-disk-snap-chunk!,
+  stream-disk-snapshot-to-dir!): rejects corrupted CRC, out-of-order offset,
+  and premature finalize with ZERO disk writes/renames; on valid stream and
+  disk-to-disk streaming transfer, fsyncs every chunk, atomically promotes
+  .part -> .dat + sync-dir + snap.meta, with zero FD/buffer leaks."
   [[op :i32]]
-  (l/given [h0 (or (= op 0) (= op 1) (= op 2) (= op 3))]
+  (l/given [h0 (or (= op 0) (= op 1) (= op 2) (= op 3) (= op 4))]
     (= (run-real-disk-snap-stack! op) true)
     {:effects #{:try :throw :uncaught}
      :max-heartbeats 800000
@@ -623,9 +642,13 @@
        [(l/rw [h0]) l/decide-kernel]
        [(l/rcases h0 [h0 h0])
         [(l/rw [h0]) l/decide-kernel]
-        [(l/rw [h0])
-         (l/simp :only [run-real-disk-snap-stack! ds/save-snapshot-streamed! l/state-loop-eval])
-         l/decide-kernel]]]]}))
+        [(l/rcases h0 [h0 h0])
+         [(l/rw [h0])
+          (l/simp :only [run-real-disk-snap-stack! ds/save-snapshot-streamed! l/state-loop-eval])
+          l/decide-kernel]
+         [(l/rw [h0])
+          (l/simp :only [run-real-disk-snap-stack! ds/stream-disk-snapshot-to-dir! l/state-loop-eval])
+          l/decide-kernel]]]]]}))
 
 ;; ===========================================================================
 ;; NON-VACUITY NEGATIVE MUTANTS (Both MUST fail with :status :error!)
