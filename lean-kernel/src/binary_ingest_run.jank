@@ -1,0 +1,451 @@
+(ns binary-ingest-run
+  "Section 30.1: End-to-End Automatic LLVM `.ll` / Mach-O ARM64 / ELF64 x86-64
+  Binary Ingestion & Translation Validation Proofs.
+
+  Proves universal (`∀`) equivalence directly over REAL `clang -O2` machine-code
+  bytes (decoded by pure-jank ARM64 & x86-64 decoders after container extraction
+  from Mach-O 64-bit `0xFEEDFACF` and ELF 64-bit `0x7F E L F` images) and real
+  ingested LLVM `.ll` IR against REAL production `raft.core/quorum`,
+  `raft.bin/pack-u32`, and C++ `raft_cpp::Crc32BitStep::spec_step`, plus 2
+  negative bit-flip/corrupt-header mutants."
+  (:require [jank2lean :as l :refer [by <-]]
+            [jank2lean.llvm-ir :as llvm]
+            [jank2lean.bin-ingest :as bi]
+            [llvm-validation-run :as lv]
+            [raft.core :as core]
+            [raft.bin :as bin]
+            [raft.proof.cpp-safety :as cs]))
+
+(l/defschema raft.core/quorum [[peers [:vec :i32]]] :nat)
+
+;; ---------------------------------------------------------------------------
+;; Container + Decoder Execution Wrappers
+;; ---------------------------------------------------------------------------
+
+(defn run-macho64-a64-quorum [n]
+  (:w0 (bi/a64-exec-bytes (bi/macho64-extract-text (bi/macho64-quorum-image)) n 0 0 0)))
+(l/defschema run-macho64-a64-quorum [[n :u32]] :u32)
+
+(defn run-elf64-x64-quorum [n]
+  (:eax (bi/x64-exec-bytes (bi/elf64-extract-text (bi/elf64-quorum-image)) n 0 0 0)))
+(l/defschema run-elf64-x64-quorum [[n :u32]] :u32)
+
+(defn run-a64-raw-crc32 [crc]
+  (:w0 (bi/a64-exec-bytes (bi/clang-a64-crc32-bytes) crc 0 0 0)))
+(l/defschema run-a64-raw-crc32 [[crc :u32]] :u32)
+
+(defn run-x64-raw-crc32 [crc]
+  (:eax (bi/x64-exec-bytes (bi/clang-x64-crc32-bytes) crc 0 0 0)))
+(l/defschema run-x64-raw-crc32 [[crc :u32]] :u32)
+
+(defn run-a64-raw-pack-u32 [b0 b1 b2 b3]
+  (:w0 (bi/a64-exec-bytes (bi/clang-a64-pack-u32-bytes) b0 b1 b2 b3)))
+(l/defschema run-a64-raw-pack-u32 [[b0 :u32] [b1 :u32] [b2 :u32] [b3 :u32]] :u32)
+
+(defn run-ll-ingested-quorum [n]
+  (llvm/llvm-run (bi/compile-ll-ops 1 (bi/clang-ll-quorum-ops))
+                 [(llvm/lv-i32 n)]))
+(l/defschema run-ll-ingested-quorum [[n :u32]] llvm/LlvmVal)
+
+(defn run-ll-ingested-crc32 [crc]
+  (llvm/llvm-run (bi/compile-ll-ops 1 (bi/clang-ll-crc32-ops))
+                 [(llvm/lv-i32 crc)]))
+(l/defschema run-ll-ingested-crc32 [[crc :u32]] llvm/LlvmVal)
+
+;; ---------------------------------------------------------------------------
+;; Concrete Machine-Code Decoding Lemmas (Discharged by Lean Kernel!)
+;; ---------------------------------------------------------------------------
+
+(l/deflemma macho64-quorum-decode-exact
+  "Mach-O 64-bit extraction + ARM64 32-bit opcode decoding of real `clang -O2`
+  `quorum_u32` bytes produces exact `[lsr w8,w0,#1; add w0,w8,#1; ret]`."
+  []
+  (= (bi/decode-a64-bytes (bi/macho64-extract-text (bi/macho64-quorum-image)))
+     [(bi/ad-lsr-imm 8 0 1)
+      (bi/ad-add-imm 0 8 1)
+      (bi/ad-ret)])
+  {:proof [l/decide-kernel]})
+
+(l/deflemma elf64-quorum-decode-exact
+  "ELF 64-bit extraction + x86-64 variable-length decoding of real `clang -O2`
+  `quorum_u32` bytes produces exact `[shr edi,1; lea eax,[edi+1]; ret]`."
+  []
+  (= (bi/decode-x64-bytes (bi/elf64-extract-text (bi/elf64-quorum-image)))
+     [(bi/xd-shr1 7)
+      (bi/xd-lea-disp 0 7 1)
+      (bi/xd-ret)])
+  {:proof [l/decide-kernel]})
+
+(l/deflemma a64-crc32-decode-exact
+  "ARM64 32-bit decoder on real 24-byte `clang -O2` `crc32_bit_step` bytes
+  produces exact `[sbfx; movz #0x8320; movk #0xedb8 lsl 16; and; eor lsr 1; ret]`."
+  []
+  (= (bi/decode-a64-bytes (bi/clang-a64-crc32-bytes))
+     [(bi/ad-sbfx-bit0 8 0)
+      (bi/ad-movz 9 33568 0)
+      (bi/ad-movk 9 60856 1)
+      (bi/ad-and-reg 8 8 9 0)
+      (bi/ad-eor-lsr 0 8 0 1)
+      (bi/ad-ret)])
+  {:proof [l/decide-kernel]})
+
+(l/deflemma x64-crc32-decode-exact
+  "x86-64 variable-length decoder on real 18-byte `clang -O2` `crc32_bit_step`
+  bytes produces exact `[mov eax,edi; shr eax,1; and edi,1; neg edi; and edi,0xedb88320; xor eax,edi; ret]`."
+  []
+  (= (bi/decode-x64-bytes (bi/clang-x64-crc32-bytes))
+     [(bi/xd-mov-rr 0 7)
+      (bi/xd-shr1 0)
+      (bi/xd-and-imm 7 1)
+      (bi/xd-neg 7)
+      (bi/xd-and-imm32 7 32 131 184 237)
+      (bi/xd-xor-rr 0 7)
+      (bi/xd-ret)])
+  {:proof [l/decide-kernel]})
+
+(l/deflemma a64-pack-u32-decode-exact
+  "ARM64 32-bit decoder on real 20-byte `clang -O2` `pack_u32` bytes produces
+  exact `[lsl w8,w0,#24; orr w8,w8,w1,lsl#16; orr w8,w8,w2,lsl#8; orr w0,w8,w3; ret]`."
+  []
+  (= (bi/decode-a64-bytes (bi/clang-a64-pack-u32-bytes))
+     [(bi/ad-lsl-imm 8 0 24)
+      (bi/ad-orr-lsl 8 8 1 16)
+      (bi/ad-orr-lsl 8 8 2 8)
+      (bi/ad-orr-lsl 0 8 3 0)
+      (bi/ad-ret)])
+  {:proof [l/decide-kernel]})
+
+(l/deflemma ll-quorum-compile-exact
+  "Pure-jank `.ll` compiler translates real `clang -O2 -S -emit-llvm` `quorum_u32`
+  SSA ops to exact `LlvmInstr` sequence."
+  []
+  (= (bi/compile-ll-ops 1 (bi/clang-ll-quorum-ops))
+     [(llvm/li-const-i32 1)
+      (llvm/li-lshr 0 1)
+      (llvm/li-const-i32 1)
+      (llvm/li-add-nuw 2 3)
+      (llvm/li-ret 4)])
+  {:proof [l/decide-kernel]})
+
+(l/deflemma ll-crc32-compile-exact
+  "Pure-jank `.ll` compiler translates real `clang -O2 -S -emit-llvm` `crc32_bit_step`
+  SSA ops to exact `LlvmInstr` sequence."
+  []
+  (= (bi/compile-ll-ops 1 (bi/clang-ll-crc32-ops))
+     [(llvm/li-const-i32 1)
+      (llvm/li-lshr 0 1)
+      (llvm/li-const-i32 1)
+      (llvm/li-and 0 3)
+      (llvm/li-const-i32 0)
+      (llvm/li-icmp-eq 4 5)
+      (llvm/li-const-i32 0)
+      (llvm/li-const-i32 3988292384)
+      (llvm/li-select 6 7 8)
+      (llvm/li-xor 2 9)
+      (llvm/li-ret 10)])
+  {:proof [l/decide-kernel]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: Mach-O 64-bit ARM64 Binary `quorum_u32` === REAL `raft.core/quorum`
+;; ---------------------------------------------------------------------------
+
+(l/defthm bin-macho64-arm64-quorum-valid
+  "MACH-O ARM64 BINARY VERIFICATION (∀ peers < 2^32):
+  Extracting `__TEXT,__text` from a 64-bit Mach-O (`0xFEEDFACF`) binary,
+  decoding the REAL `clang -O2` ARM64 machine-code bytes (`53017c08 11000500 d65f03c0`),
+  and executing them equals REAL `raft.core/quorum`."
+  [[peers [:vec :i32]]]
+  (l/given [hbound (< (l/int (count peers)) 4294967296)]
+    (= (run-macho64-a64-quorum (l/int (count peers)))
+       (l/int (core/quorum peers)))
+    {:uses [macho64-quorum-decode-exact lv/u32-add-exact-spec]
+     :proof
+     [(l/simp :at hbound)
+      (l/unfold run-macho64-a64-quorum bi/a64-exec-bytes)
+      (l/rw [macho64-quorum-decode-exact])
+      (l/have hushr := (l/ushr-1 (l/int (count peers)) (by l/omega) (by l/omega)))
+      (l/have heq := (lv/u32-add-exact-spec (/ (l/int (count peers)) 2) (by l/omega) 1 (by l/omega)))
+      (l/simp :at heq)
+      (l/simp [bi/ad-init bi/ad-step bi/ad-get bi/ad-set core/quorum hushr heq])
+      (l/split) [l/omega] [l/omega]]}))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: ELF 64-bit x86-64 Binary `quorum_u32` === REAL `raft.core/quorum`
+;; ---------------------------------------------------------------------------
+
+(l/defthm bin-elf64-x64-quorum-valid
+  "ELF64 x86-64 BINARY VERIFICATION (∀ peers < 2^32):
+  Extracting `.text` from a 64-bit ELF (`0x7F E L F`, `EM_X86_64`) binary,
+  decoding the REAL `clang -O2` x86-64 machine-code bytes (`d1 ef 8d 47 01 c3`),
+  and executing them equals REAL `raft.core/quorum`."
+  [[peers [:vec :i32]]]
+  (l/given [hbound (< (l/int (count peers)) 4294967296)]
+    (= (run-elf64-x64-quorum (l/int (count peers)))
+       (l/int (core/quorum peers)))
+    {:uses [elf64-quorum-decode-exact lv/u32-add-exact-spec]
+     :proof
+     [(l/simp :at hbound)
+      (l/unfold run-elf64-x64-quorum bi/x64-exec-bytes)
+      (l/rw [elf64-quorum-decode-exact])
+      (l/have hushr := (l/ushr-1 (l/int (count peers)) (by l/omega) (by l/omega)))
+      (l/have heq := (lv/u32-add-exact-spec (/ (l/int (count peers)) 2) (by l/omega) 1 (by l/omega)))
+      (l/simp :at heq)
+      (l/simp [bi/xd-init bi/xd-step bi/xd-get bi/xd-set core/quorum hushr heq])
+      (l/split) [l/omega] [l/omega]]}))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: Decoded ARM64 `crc32_bit_step` Bytes === REAL C++ `spec_step`
+;; ---------------------------------------------------------------------------
+
+(defn a64-crc32-poly-const [lo hi]
+  (bit-and 4294967295
+           (bit-or (bit-and lo 65535)
+                   (bit-and (bit-shift-left hi 16) 4294967295))))
+(l/defschema a64-crc32-poly-const [[lo :u32] [hi :u32]] :u32)
+
+(l/deflemma a64-crc32-poly-exact
+  "ARM64 `movz #0x8320; movk #0xedb8 lsl 16; and 0xffffffff` evaluates to `0xedb88320`."
+  []
+  (= (a64-crc32-poly-const 33568 60856) 3988292384)
+  {:proof
+   [(l/unfold a64-crc32-poly-const)
+    l/decide-kernel]})
+
+(l/defthm bin-arm64-raw-crc32-matches-cpp
+  "ARM64 RAW-BYTE VERIFICATION (∀ crc ∈ [0, 2^32 - 1]):
+  Decoding & executing the REAL 24-byte `clang -O2` ARM64 machine code
+  (`sbfx; movz; movk; and; eor lsr #1; ret`) is bit-exact with REAL C++
+  `raft_cpp::Crc32BitStep::spec_step`."
+  [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
+  (= (run-a64-raw-crc32 crc)
+     (cs/cpp-crc32-spec-step s crc))
+  {:uses [a64-crc32-decode-exact a64-crc32-poly-exact]
+   :proof
+   [(l/unfold run-a64-raw-crc32 bi/a64-exec-bytes)
+    (l/rw [a64-crc32-decode-exact])
+    (l/simp [bi/ad-init bi/ad-step bi/ad-get bi/ad-set cs/cpp-crc32-spec-step])
+    (l/rw [(l/band-one crc (by l/omega) (by l/omega))])
+    (l/by-cases heven (= (mod (l/int crc) 2) 0))
+    [(l/simp [heven (l/ushr-1 crc (by l/omega) (by l/omega))])
+     (l/exact (l/bxor-zero (/ (l/int crc) 2) (by l/omega) (by l/omega)))]
+    [(l/have hodd (= (mod (l/int crc) 2) 1) :by [l/omega])
+     (l/have hpoly := a64-crc32-poly-exact)
+     (l/unfold a64-crc32-poly-const :at hpoly)
+     (l/simp :at hpoly)
+     (l/simp [hodd hpoly])]]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: Decoded x86-64 `crc32_bit_step` Bytes === ARM64 === C++ `spec_step`
+;; ---------------------------------------------------------------------------
+
+(defn x64-crc32-poly-const [b0 b1 b2 b3]
+  (bit-and (bi/u32-neg 1)
+           (bit-or (bit-or b0 (bit-shift-left b1 8))
+                   (bit-or (bit-shift-left b2 16)
+                           (bit-and (bit-shift-left b3 24) 4294967295)))))
+(l/defschema x64-crc32-poly-const [[b0 :u32] [b1 :u32] [b2 :u32] [b3 :u32]] :u32)
+
+(l/deflemma x64-crc32-poly-exact
+  "x86-64 `neg 1; and 0xedb88320` evaluates to `0xedb88320`."
+  []
+  (= (x64-crc32-poly-const 32 131 184 237) 3988292384)
+  {:proof
+   [(l/unfold x64-crc32-poly-const)
+    l/decide-kernel]})
+
+(l/defthm bin-x64-raw-crc32-matches-arm64-and-cpp
+  "CROSS-ISA RAW-BYTE VERIFICATION (∀ crc ∈ [0, 2^32 - 1]):
+  Decoding & executing the REAL 18-byte `clang -O2` x86-64 ELF machine code
+  (`mov; shr 1; and 1; neg; and 0xedb88320; xor; ret`) is bit-exact with BOTH
+  the decoded ARM64 Mach-O machine code AND REAL C++ `spec_step`."
+  [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
+  (and (= (run-x64-raw-crc32 crc) (cs/cpp-crc32-spec-step s crc))
+       (= (run-x64-raw-crc32 crc) (run-a64-raw-crc32 crc)))
+  {:uses [x64-crc32-decode-exact x64-crc32-poly-exact bin-arm64-raw-crc32-matches-cpp]
+   :proof
+   [(l/have hx64 (= (run-x64-raw-crc32 crc) (cs/cpp-crc32-spec-step s crc))
+      :by [(l/unfold run-x64-raw-crc32 bi/x64-exec-bytes)
+           (l/rw [x64-crc32-decode-exact])
+           (l/simp [bi/xd-init bi/xd-step bi/xd-get bi/xd-set cs/cpp-crc32-spec-step])
+           (l/rw [(l/band-one crc (by l/omega) (by l/omega))])
+           (l/by-cases heven (= (mod (l/int crc) 2) 0))
+           [(l/simp [heven (l/ushr-1 crc (by l/omega) (by l/omega))])
+            (l/exact (l/bxor-zero (/ (l/int crc) 2) (by l/omega) (by l/omega)))]
+           [(l/have hodd (= (mod (l/int crc) 2) 1) :by [l/omega])
+            (l/have hpoly := x64-crc32-poly-exact)
+            (l/unfold x64-crc32-poly-const :at hpoly)
+            (l/simp :at hpoly)
+            (l/simp [hodd hpoly])]])
+    (l/refine [hx64 (by (l/rw [hx64 (bin-arm64-raw-crc32-matches-cpp s crc (by l/omega))]))])]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 5: Decoded ARM64 `pack_u32` Bytes === REAL `raft.bin/pack-u32`
+;; ---------------------------------------------------------------------------
+
+(l/defthm bin-arm64-raw-pack-u32-matches-real-bin
+  "ARM64 RAW-BYTE VERIFICATION (∀ b0,b1,b2,b3 ∈ [0, 255]):
+  Decoding & executing the REAL 20-byte `clang -O2` ARM64 machine code
+  (`lsl #24; orr lsl #16; orr lsl #8; orr; ret`) is bit-exact with REAL
+  `raft.bin/pack-u32`."
+  [[b0 :u8] [b1 :u8] [b2 :u8] [b3 :u8]]
+  (= (run-a64-raw-pack-u32 b0 b1 b2 b3)
+     (bin/pack-u32 b0 b1 b2 b3))
+  {:uses [a64-pack-u32-decode-exact]
+   :proof
+   [(l/unfold run-a64-raw-pack-u32 bi/a64-exec-bytes)
+    (l/rw [a64-pack-u32-decode-exact])
+    (l/simp [bi/ad-init bi/ad-step bi/ad-get bi/ad-set bin/pack-u32])
+    (l/rw [(l/band-255 b0 (by l/omega) (by l/omega))
+           (l/band-255 b1 (by l/omega) (by l/omega))
+           (l/band-255 b2 (by l/omega) (by l/omega))
+           (l/band-255 b3 (by l/omega) (by l/omega))])
+    (l/have h0 (= (mod (l/int b0) 256) b0) :by [l/omega])
+    (l/have h1 (= (mod (l/int b1) 256) b1) :by [l/omega])
+    (l/have h2 (= (mod (l/int b2) 256) b2) :by [l/omega])
+    (l/have h3 (= (mod (l/int b3) 256) b3) :by [l/omega])
+    (l/rw [h0 h1 h2 h3])
+    (l/rw [(l/shl-24 b0 (by l/omega) (by l/omega))
+           (l/shl-16 b1 (by l/omega) (by l/omega))
+           (l/shl-8 b2 (by l/omega) (by l/omega))])
+    (l/rw [(l/band-u32 (* (l/int b0) 16777216) (by l/omega) (by l/omega))
+           (l/band-u32 (* (l/int b1) 65536) (by l/omega) (by l/omega))
+           (l/band-u32 (* (l/int b2) 256) (by l/omega) (by l/omega))])
+    (l/have hm0 (= (mod (* (l/int b0) 16777216) 4294967296) (* (l/int b0) 16777216)) :by [(l/simp) l/omega])
+    (l/have hm1 (= (mod (* (l/int b1) 65536) 4294967296) (* (l/int b1) 65536)) :by [(l/simp) l/omega])
+    (l/have hm2 (= (mod (* (l/int b2) 256) 4294967296) (* (l/int b2) 256)) :by [(l/simp) l/omega])
+    (l/simp :at [hm0 hm1 hm2])
+    (l/rw [hm0 hm1 hm2])
+    (l/have hbor01 := (l/bor-24 (l/int b0) (* (l/int b1) 65536) (by l/omega) (by l/omega) (by l/omega) (by l/omega)))
+    (l/have hbor23 := (l/bor-8 (l/int b2) (l/int b3) (by l/omega) (by l/omega) (by l/omega) (by l/omega)))
+    (l/rw [hbor01 hbor23])
+    (l/have hhi (= (+ (* (l/int b0) 16777216) (* (l/int b1) 65536))
+                   (* (+ (* (l/int b0) 256) (l/int b1)) 65536)) :by [l/omega])
+    (l/rw [hhi])
+    (l/rw [(l/bor-16 (+ (* (l/int b0) 256) (l/int b1)) (* (l/int b2) 256) (by l/omega) (by l/omega) (by l/omega) (by l/omega))
+           (l/bor-16 (+ (* (l/int b0) 256) (l/int b1)) (+ (* (l/int b2) 256) (l/int b3)) (by l/omega) (by l/omega) (by l/omega) (by l/omega))])
+    (l/have hhi2 (= (+ (* (+ (* (l/int b0) 256) (l/int b1)) 65536) (* (l/int b2) 256))
+                    (* (+ (* (+ (* (l/int b0) 256) (l/int b1)) 256) (l/int b2)) 256)) :by [l/omega])
+    (l/rw [hhi2])
+    (l/rw [(l/bor-8 (+ (* (+ (* (l/int b0) 256) (l/int b1)) 256) (l/int b2)) (l/int b3) (by l/omega) (by l/omega) (by l/omega) (by l/omega))])
+    l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 6: Ingested LLVM `.ll` IR (`quorum_u32` + `crc32_bit_step`) Valid
+;; ---------------------------------------------------------------------------
+
+(l/defthm bin-ll-ingested-quorum-and-crc32-valid
+  "INGESTED LLVM `.ll` TRANSLATION VALIDATION:
+  Compiling ingested real `clang -O2 -S -emit-llvm` `.ll` statements via
+  `bi/compile-ll-stmts` produces bit-exact agreement with BOTH REAL
+  `raft.core/quorum` (∀ peers < 2^32) AND REAL C++ `spec_step` (∀ crc :u32)
+  with ZERO poison."
+  [[peers [:vec :i32]] [s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
+  (l/given [hbound (< (l/int (count peers)) 4294967296)]
+    (and (= (run-ll-ingested-quorum (l/int (count peers)))
+            (llvm/lv-i32 (l/int (core/quorum peers))))
+         (= (run-ll-ingested-crc32 crc)
+            (llvm/lv-i32 (cs/cpp-crc32-spec-step s crc))))
+    {:uses [lv/u32-add-exact-spec ll-quorum-compile-exact ll-crc32-compile-exact]
+     :proof
+     [(l/simp :at hbound)
+      (l/refine
+        [(by (l/unfold run-ll-ingested-quorum)
+             (l/rw [ll-quorum-compile-exact])
+             (l/have hushr := (l/ushr-1 (l/int (count peers)) (by l/omega) (by l/omega)))
+             (l/have heq := (lv/u32-add-exact-spec (/ (l/int (count peers)) 2) (by l/omega) 1 (by l/omega)))
+             (l/simp :at heq)
+             (l/have hlt (< (llvm/u32-add-exact (/ (l/int (count peers)) 2) 1) 4294967296)
+               :by [(l/rw [heq]) (l/simp) l/omega])
+             (l/simp [llvm/llvm-run llvm/llvm-init llvm/llvm-step llvm/llvm-push
+                      llvm/llvm-reg-get llvm/llvm-bin-i32 core/quorum hushr heq hlt])
+             (l/split) [(l/simp) l/omega] [(l/simp) l/omega])
+         (by (l/unfold run-ll-ingested-crc32)
+             (l/rw [ll-crc32-compile-exact])
+             (l/simp [llvm/llvm-run llvm/llvm-init llvm/llvm-step llvm/llvm-push
+                      llvm/llvm-reg-get llvm/llvm-bin-i32 llvm/llvm-icmp llvm/llvm-select
+                      cs/cpp-crc32-spec-step])
+             (l/rw [(l/band-one crc (by l/omega) (by l/omega))])
+             (l/by-cases heven (= (mod (l/int crc) 2) 0))
+             [(l/simp [heven (l/ushr-1 crc (by l/omega) (by l/omega))])
+              (l/exact (l/bxor-zero (/ (l/int crc) 2) (by l/omega) (by l/omega)))]
+             [(l/have hodd (= (mod (l/int crc) 2) 1) :by [l/omega])
+              (l/simp [hodd])])])]}))
+
+;; ---------------------------------------------------------------------------
+;; Negative Non-Vacuity Mutants (BOTH MUST FAIL -> :error!)
+;; ---------------------------------------------------------------------------
+
+;; Mutant 1: Flip 1 bit in ARM64 `movz w9, #0x8320` -> `#0x8321` (byte 5: 100 -> 132)
+(defn mutant-a64-flipped-crc32-bytes []
+  [8 0 0 19   9 132 144 82   9 183 189 114   8 1 9 10   0 5 64 74   192 3 95 214])
+(l/defschema mutant-a64-flipped-crc32-bytes [] [:vec :u8])
+
+(l/deflemma mutant-a64-flipped-decode-exact
+  "Decoder preserves the 1-bit flip (`0x8320 -> 0x8321`, i.e. 33568 -> 33569)."
+  []
+  (= (bi/decode-a64-bytes (mutant-a64-flipped-crc32-bytes))
+     [(bi/ad-sbfx-bit0 8 0)
+      (bi/ad-movz 9 33569 0)
+      (bi/ad-movk 9 60856 1)
+      (bi/ad-and-reg 8 8 9 0)
+      (bi/ad-eor-lsr 0 8 0 1)
+      (bi/ad-ret)])
+  {:proof [l/decide-kernel]})
+
+(l/defthm bin-mutant-flipped-a64-bit-fails
+  "NEGATIVE MUTANT: flipping 1 bit in the compiled ARM64 machine-code polynomial
+  (`0x8320 -> 0x8321`) breaks equivalence with C++ `spec_step`."
+  [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
+  (= (:w0 (bi/a64-exec-bytes (mutant-a64-flipped-crc32-bytes) crc 0 0 0))
+     (cs/cpp-crc32-spec-step s crc))
+  {:uses [mutant-a64-flipped-decode-exact]
+   :proof
+   [(l/unfold bi/a64-exec-bytes)
+    (l/rw [mutant-a64-flipped-decode-exact])
+    (l/simp [bi/ad-init bi/ad-step bi/ad-get bi/ad-set cs/cpp-crc32-spec-step])
+    l/omega]})
+
+;; Mutant 2: Corrupt Mach-O magic (`0xFEEDFACF` -> `0xFEEDFACE`, 32-bit magic)
+(defn mutant-bad-macho-image []
+  (assoc (bi/macho64-quorum-image) :hdr [206 250 237 254  12 0 0 1]))
+(l/defschema mutant-bad-macho-image [] bi/MachO64Obj)
+
+(l/defthm bin-mutant-corrupt-macho-magic-fails
+  "NEGATIVE MUTANT: corrupting Mach-O 64-bit magic (`0xFEEDFACF -> 0xFEEDFACE`)
+  causes `macho64-extract-text` to reject the image and breaks quorum equivalence."
+  [[peers [:vec :i32]]]
+  (l/given [hbound (< (l/int (count peers)) 4294967296)]
+    (= (:w0 (bi/a64-exec-bytes
+              (bi/macho64-extract-text (mutant-bad-macho-image))
+              (l/int (count peers)) 0 0 0))
+       (l/int (core/quorum peers)))
+    {:proof
+     [(l/simp [mutant-bad-macho-image bi/macho64-extract-text bi/macho64-header-ok?
+               bi/macho64-quorum-image bi/clang-a64-quorum-bytes bi/byte-at
+               bi/a64-exec-bytes bi/decode-a64-bytes bi/a64-decode-step
+               bi/ad-init core/quorum])
+      l/omega]}))
+
+;; ---------------------------------------------------------------------------
+;; Live Jank Execution Conformance Check
+;; ---------------------------------------------------------------------------
+
+(defn live-bin-ingest-conformance []
+  (and (= (run-macho64-a64-quorum 5) (core/quorum [1 2 3 4 5]))
+       (= (run-elf64-x64-quorum 5) (core/quorum [1 2 3 4 5]))
+       (= (run-a64-raw-crc32 305419896) (run-x64-raw-crc32 305419896))
+       (= (run-a64-raw-crc32 305419897) (run-x64-raw-crc32 305419897))
+       (= (run-a64-raw-pack-u32 18 52 86 120) (bin/pack-u32 18 52 86 120))
+       (= (run-ll-ingested-quorum 7) (llvm/lv-i32 (core/quorum [1 2 3 4 5 6 7])))
+       (= (run-ll-ingested-crc32 1) (llvm/lv-i32 (run-a64-raw-crc32 1)))))
+
+(defn run-checks! []
+  (println "bin-ingest-live-conformance:" (live-bin-ingest-conformance))
+  (println "bin-macho64-arm64-quorum-valid:" (:status (l/check! bin-macho64-arm64-quorum-valid)))
+  (println "bin-elf64-x64-quorum-valid:" (:status (l/check! bin-elf64-x64-quorum-valid)))
+  (println "bin-arm64-raw-crc32-matches-cpp:" (:status (l/check! bin-arm64-raw-crc32-matches-cpp)))
+  (println "bin-x64-raw-crc32-matches-arm64-and-cpp:" (:status (l/check! bin-x64-raw-crc32-matches-arm64-and-cpp)))
+  (println "bin-arm64-raw-pack-u32-matches-real-bin:" (:status (l/check! bin-arm64-raw-pack-u32-matches-real-bin)))
+  (println "bin-ll-ingested-quorum-and-crc32-valid:" (:status (l/check! bin-ll-ingested-quorum-and-crc32-valid)))
+  (println "bin-mutant-flipped-a64-bit-fails:" (:status (l/check! bin-mutant-flipped-a64-bit-fails)))
+  (println "bin-mutant-corrupt-macho-magic-fails:" (:status (l/check! bin-mutant-corrupt-macho-magic-fails))))

@@ -646,7 +646,7 @@
                (l/simp [f nt]) (l/exact [np ns0 nlog])]]]
             (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
             [(l/simp [rv vr ae ar core/handle-append-response core/append-response-state
-                      advance-commit-keeps-meta core/step-down])
+                      core/step-down advance-commit-keeps-meta])
              (l/exact [np ns0 nlog])]
             [(l/simp [rv vr ae ar m-nis]) (l/exact [np ns0 nlog])]]])
     (l/obtain [id2 np2 nsc2 ns02 nlog2] := hs-props)
@@ -1208,19 +1208,117 @@
   [[st RaftState] [id0 :i32] [ps [:vec :i32]]] RaftState
   (reduce (fn [s p] (core/handle-append-response s (ar2-msg p id0))) st ps))
 
-(l/deflemma handle-ar2-eq
-  "handle-append-response of ar2-msg p id0 on a term-1 leader with peer p updates
-  match[p]:=2, next[p]:=3, and calls advance-commit."
+(l/deflemma handle-ar2-cases
+  "On a term-1 leader with peer p, handle-append-response of ar2-msg p id0 either leaves
+  st unchanged (when match[p] >= 2) or sets match[p]:=2, next[p]:=max(next-index st p, 3) and calls advance-commit."
   [[st RaftState] [p :i32] [id0 :i32]]
   (l/given [
     h-term (= (:current-term st) 1)
     h-role (= (:role st) :leader)
     h-mem (= (core/member? (:peers st) p) true)]
-    (= (core/handle-append-response st (ar2-msg p id0))
-     (core/advance-commit (lv/with-match-next st p 2 3)))
+    (or (and (not (< (get (:match st) p 0) 2))
+             (= (core/handle-append-response st (ar2-msg p id0)) st))
+        (and (< (get (:match st) p 0) 2)
+             (= (core/handle-append-response st (ar2-msg p id0))
+                (core/advance-commit (lv/with-match-next st p 2 (max (core/next-index st p) 3))))))
     {:proof
-   [(l/unfold core/handle-append-response core/append-response-state ar2-msg core/reply-append lv/with-match-next)
-    (l/simp [h-term h-role h-mem])]}))
+     [(l/unfold core/handle-append-response core/append-response-state ar2-msg core/reply-append lv/with-match-next)
+      (l/by-cases gt (< (get (:match st) p 0) 2))
+      [(l/exact (Or/inr [gt (by (l/simp [h-term h-role h-mem gt]))]))]
+      [(l/exact (Or/inl [gt (by (l/simp [h-term h-role h-mem gt]))]))]]}))
+
+(l/deflemma handle-ar2-next-mono
+  "handle-append-response of ar2-msg never decreases next-index for p."
+  [[st RaftState] [p :i32] [id0 :i32]]
+  (l/given [
+    h-term (= (:current-term st) 1)
+    h-role (= (:role st) :leader)
+    h-mem (= (core/member? (:peers st) p) true)]
+    (not (< (core/next-index (core/handle-append-response st (ar2-msg p id0)) p)
+            (core/next-index st p)))
+    {:proof
+     [(l/obtain (or [_ eq] [_ eq]) := (handle-ar2-cases st p id0 h-term h-role h-mem))
+      [(l/rw [eq Int32/lt-iff-toInt-lt]) l/omega]
+      [(l/rw [eq])
+       (l/unfold core/next-index)
+       (l/obtain [_ _ _ _ a-log _ a-next] := (lv/advance-commit-keeps-next _))
+       (l/rw [a-next a-log])
+       (l/simp [lv/with-match-next lv/get-assoc-eq Int32/lt-iff-toInt-lt Int32/max-def])
+       (l/split)
+       [(l/rw [Int32/le-iff-toInt-le] :at *) l/omega]
+       [l/omega]]]}))
+
+(l/deflemma get-ge2-has-2
+  "If every entry in m has value in {0, 1, 2} and not (get m p 0 < 2), then (p, 2) in m."
+  [[m [:map :i32 :i32]] [p :i32]]
+  (l/given [
+    h-m012 (l/forall [q :in m] (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
+    h-ge (not (< (get m p 0) 2))]
+    (l/exists [q :in m] (and (= (nth q 0) p) (= (nth q 1) 2)))
+    {:proof
+     [(l/induction m
+        (:nil (l/simp [get] :at h-ge))
+        (:cons [hd tl ih]
+          (l/obtain [hk hv] := hd)
+          (l/unfold get :at h-ge)
+          (l/by-cases eq (= hk p))
+          [(l/simp [eq] :at h-ge)
+           (l/obtain (or h0 (or h1 h2)) := (h-m012 [hk hv] List/mem-cons-self))
+           [(l/simp :at h0) (l/rw [h0] :at h-ge) (l/simp :at h-ge)]
+           [(l/simp :at h1) (l/rw [h1] :at h-ge) (l/simp :at h-ge)]
+           [(l/refine [[hk hv] List/mem-cons-self [eq h2]])]]
+          [(l/simp [eq] :at h-ge)
+           (l/have h-ge' (not (< (get tl p 0) 2))
+             :by [(l/rw [Int32/lt-iff-toInt-lt]) (l/rw [Int32/le-iff-toInt-le] :at h-ge) l/omega])
+           (l/obtain [q hq hqk] := (ih (fn [q hq] (h-m012 q (List/mem-cons-of-mem _ hq))) h-ge'))
+           (l/refine [q (List/mem-cons-of-mem _ hq) hqk])]))]}))
+
+(l/deflemma get-lt2-of-m01
+  "If every entry in m has value in {0, 1}, then (get m p 0) < 2."
+  [[m [:map :i32 :i32]] [p :i32]]
+  (l/given [h-m01 (l/forall [q :in m] (or (= (nth q 1) 0) (= (nth q 1) 1)))]
+    (< (get m p 0) 2)
+    {:proof
+     [(l/induction m
+        (:nil (l/simp [get]))
+        (:cons [hd tl ih]
+          (l/obtain [hk hv] := hd)
+          (l/by-cases eq (= hk p))
+          [(l/simp [get eq])
+           (l/obtain (or h0 h1) := (h-m01 [hk hv] List/mem-cons-self))
+           [(l/simp :at h0) (l/rw [h0]) l/decide]
+           [(l/simp :at h1) (l/rw [h1]) l/decide]]
+          [(l/simp [get eq]) (l/exact (ih (fn [q hq] (h-m01 q (List/mem-cons-of-mem _ hq)))))]))] }))
+
+(l/deflemma leader-after-ar2s-match-unchanged
+  "If q is not in ps, leader-after-ar2s st id0 ps preserves (get (:match _) q 0)."
+  [[st RaftState] [id0 :i32] [cfg [:vec :i32]] [ps [:vec :i32]] [q :i32]]
+  (l/given [
+    h-peers (= (:peers st) cfg)
+    h-role (= (:role st) :leader)
+    h-term (= (:current-term st) 1)
+    ps-sub (l/forall [p :in ps] (l/in? p cfg))
+    q-notin (not (l/in? q ps))]
+    (= (get (:match (leader-after-ar2s st id0 ps)) q 0) (get (:match st) q 0))
+    {:proof
+     [(l/unfold leader-after-ar2s)
+      (l/induction ps :generalizing [st]
+        (:nil (l/simp))
+        (:cons [p ps ih]
+          (l/simp :only [List/foldl])
+          (l/have p-mem (= (core/member? (:peers st) p) true)
+            :by [(l/rw [h-peers]) (l/exact (Iff/mpr (lv/member-iff cfg p) (ps-sub p List/mem-cons-self)))])
+          (l/have q-ne-p (not= q p) := (fn [e] (q-notin (by (l/rw [e]) (l/exact List/mem-cons-self)))))
+          (l/have q-not-ps (not (l/in? q ps)) := (fn [h] (q-notin (List/mem-cons-of-mem p h))))
+          (l/obtain (or [_ eq] [_ eq]) := (handle-ar2-cases st p id0 h-term h-role p-mem))
+          [(l/rw [eq])
+           (l/exact (ih st h-peers h-role h-term (fn [x hx] (ps-sub x (List/mem-cons-of-mem p hx))) q-not-ps))]
+          [(l/rw [eq])
+           (l/obtain [_ a-peers a-role a-term _ a-match _] := (lv/advance-commit-with-match-next st p 2 (max (core/next-index st p) 3)))
+           (l/rw [(ih _ (by (l/rw [a-peers h-peers])) (by (l/rw [a-role h-role])) (by (l/rw [a-term h-term]))
+                      (fn [x hx] (ps-sub x (List/mem-cons-of-mem p hx))) q-not-ps)])
+           (l/rw [a-match])
+           (l/exact (lv/get-assoc-ne (:match st) q p 2 0 q-ne-p))]))]}))
 
 (l/deflemma leader-after-ar2s-inv
   "Processing match=2 acks from ps (a subset of cfg) preserves id, peers=cfg,
@@ -1262,52 +1360,64 @@
         (l/simp :only [List/foldl])
         (l/have p-mem (= (core/member? (:peers st) p) true)
           :by [(l/rw [h-peers]) (l/exact (Iff/mpr (lv/member-iff cfg p) (ps-sub p List/mem-cons-self)))])
-        (l/have step-eq := (handle-ar2-eq st p id0 h-term h-role p-mem))
-        (l/rw [step-eq])
-        (l/obtain [a-id a-peers a-role a-term a-log a-match _] := (lv/advance-commit-with-match-next st p 2 3))
-        (l/have a-snap (= (:snapshot-index (core/advance-commit (lv/with-match-next st p 2 3))) 0)
-          :by [(l/rw [(And/left (And/right (And/right (And/right (advance-commit-keeps-meta _)))))])
-               (l/simp [lv/with-match-next h-snap])])
-        (l/have w-m012 (l/forall [q :in (:match (lv/with-match-next st p 2 3))]
-                         (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
-          := (fn [q hq]
-               (by (l/unfold lv/with-match-next :at hq)
-                   (l/simp :at hq)
-                   (l/obtain (or is-new old) := (cm/assoc-pairs (:match st) p 2 q hq))
-                   [(l/exact (Or/inr (Or/inr (And/right is-new))))]
-                   [(l/exact (h-m012 q old))])))
-        (l/obtain [a-ci _]
-          := (advance-commit-12 (lv/with-match-next st p 2 3) cfg cfg-ne
-               (by (l/simp [lv/with-match-next h-term]))
-               (by (l/simp [lv/with-match-next h-log]))
-               (by (l/simp [lv/with-match-next]) (l/exact h-ci))
-               w-m012))
-        (l/have a-mnd (l/nodup? (map (fn [q] (nth q 0)) (:match (core/advance-commit (lv/with-match-next st p 2 3)))))
-          :by [(l/rw [a-match]) (l/exact (cm/assoc-keys (:match st) p 2 h-mnd))])
-        (l/have a-m012 (l/forall [q :in (:match (core/advance-commit (lv/with-match-next st p 2 3)))]
-                         (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
-          :by [(l/rw [a-match]) (l/exact (by (l/unfold lv/with-match-next :at w-m012) (l/exact w-m012)))])
-        (l/have a-has (l/forall [x :in (conj S p)]
-                        (l/exists [q :in (:match (core/advance-commit (lv/with-match-next st p 2 3)))]
-                          (and (= (nth q 0) x) (= (nth q 1) 2))))
-          := (fn [x hx]
-               (by (l/rw [a-match])
-                   (l/by-cases eqp (= x p))
-                   [(l/rw [eqp])
-                    (l/exact (lv/mem-assoc-self (:match st) p 2))]
-                   [(l/obtain (or in-s is-p) := (Iff/mp List/mem-append hx))
-                    [(l/exact (lv/mem-assoc-other (:match st) p 2 x 2 (h-has x in-s) eqp))]
-                    [(l/simp :at is-p) (l/exact (absurd is-p eqp))]])))
-        (l/have res := (ih (core/advance-commit (lv/with-match-next st p 2 3)) (conj S p)
-                         (by (l/rw [a-id h-id]))
-                         (by (l/rw [a-peers h-peers]))
-                         (by (l/rw [a-role h-role]))
-                         (by (l/rw [a-term h-term]))
-                         (by (l/rw [a-log h-log]))
-                         a-snap a-ci a-mnd a-m012 a-has
-                         (fn [q hq] (ps-sub q (List/mem-cons-of-mem _ hq)))))
-        (l/simp [List/append-assoc] :at [res :goal])
-        (l/exact res)))]}))
+        (l/obtain (or [hge step-eq] [_ step-eq]) := (handle-ar2-cases st p id0 h-term h-role p-mem))
+        [(l/rw [step-eq])
+         (l/have p-has := (get-ge2-has-2 (:match st) p h-m012 hge))
+         (l/have a-has (l/forall [x :in (conj S p)]
+                         (l/exists [q :in (:match st)] (and (= (nth q 0) x) (= (nth q 1) 2))))
+           := (fn [x hx]
+                (by (l/obtain (or in-s is-p) := (Iff/mp List/mem-append hx))
+                    [(l/exact (h-has x in-s))]
+                    [(l/simp :at is-p) (l/rw [is-p]) (l/exact p-has)])))
+         (l/have res := (ih st (conj S p) h-id h-peers h-role h-term h-log h-snap h-ci h-mnd h-m012 a-has
+                          (fn [q hq] (ps-sub q (List/mem-cons-of-mem _ hq)))))
+         (l/simp [List/append-assoc] :at [res :goal])
+         (l/exact res)]
+        [(l/rw [step-eq])
+         (l/obtain [a-id a-peers a-role a-term a-log a-match _] := (lv/advance-commit-with-match-next st p 2 (max (core/next-index st p) 3)))
+         (l/have a-snap (= (:snapshot-index (core/advance-commit (lv/with-match-next st p 2 (max (core/next-index st p) 3)))) 0)
+           :by [(l/rw [(And/left (And/right (And/right (And/right (advance-commit-keeps-meta _)))))])
+                (l/simp [lv/with-match-next h-snap])])
+         (l/have w-m012 (l/forall [q :in (:match (lv/with-match-next st p 2 (max (core/next-index st p) 3)))]
+                          (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
+           := (fn [q hq]
+                (by (l/unfold lv/with-match-next :at hq)
+                    (l/simp :at hq)
+                    (l/obtain (or is-new old) := (cm/assoc-pairs (:match st) p 2 q hq))
+                    [(l/exact (Or/inr (Or/inr (And/right is-new))))]
+                    [(l/exact (h-m012 q old))])))
+         (l/obtain [a-ci _]
+           := (advance-commit-12 (lv/with-match-next st p 2 (max (core/next-index st p) 3)) cfg cfg-ne
+                (by (l/simp [lv/with-match-next h-term]))
+                (by (l/simp [lv/with-match-next h-log]))
+                (by (l/simp [lv/with-match-next]) (l/exact h-ci))
+                w-m012))
+         (l/have a-mnd (l/nodup? (map (fn [q] (nth q 0)) (:match (core/advance-commit (lv/with-match-next st p 2 (max (core/next-index st p) 3))))))
+           :by [(l/rw [a-match]) (l/exact (cm/assoc-keys (:match st) p 2 h-mnd))])
+         (l/have a-m012 (l/forall [q :in (:match (core/advance-commit (lv/with-match-next st p 2 (max (core/next-index st p) 3))))]
+                          (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
+           :by [(l/rw [a-match]) (l/exact (by (l/unfold lv/with-match-next :at w-m012) (l/exact w-m012)))])
+         (l/have a-has (l/forall [x :in (conj S p)]
+                         (l/exists [q :in (:match (core/advance-commit (lv/with-match-next st p 2 (max (core/next-index st p) 3))))]
+                           (and (= (nth q 0) x) (= (nth q 1) 2))))
+           := (fn [x hx]
+                (by (l/rw [a-match])
+                    (l/by-cases eqp (= x p))
+                    [(l/rw [eqp])
+                     (l/exact (lv/mem-assoc-self (:match st) p 2))]
+                    [(l/obtain (or in-s is-p) := (Iff/mp List/mem-append hx))
+                     [(l/exact (lv/mem-assoc-other (:match st) p 2 x 2 (h-has x in-s) eqp))]
+                     [(l/simp :at is-p) (l/exact (absurd is-p eqp))]])))
+         (l/have res := (ih (core/advance-commit (lv/with-match-next st p 2 (max (core/next-index st p) 3))) (conj S p)
+                          (by (l/rw [a-id h-id]))
+                          (by (l/rw [a-peers h-peers]))
+                          (by (l/rw [a-role h-role]))
+                          (by (l/rw [a-term h-term]))
+                          (by (l/rw [a-log h-log]))
+                          a-snap a-ci a-mnd a-m012 a-has
+                          (fn [q hq] (ps-sub q (List/mem-cons-of-mem _ hq)))))
+         (l/simp [List/append-assoc] :at [res :goal])
+         (l/exact res)]))]}) )
 
 (l/deflemma count-at-least-2-from-subset
   "If m has distinct keys, S is Nodup, and every x in S has (x, 2) in m,
@@ -1348,6 +1458,7 @@
     h-m012 (l/forall [q :in (:match st)] (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
     h-has (l/forall [x :in S] (l/exists [q :in (:match st)] (and (= (nth q 0) x) (= (nth q 1) 2))))
     ps-sub (l/forall [p :in ps] (l/in? p cfg))
+    ps-lt2 (l/forall [p :in ps] (< (get (:match st) p 0) 2))
     nd-all (l/nodup? (concat S ps))
     enough (<= (core/quorum cfg) (l/len (concat S ps)))]
     (= (:commit-index (leader-after-ar2s st id0 ps)) 2)
@@ -1355,7 +1466,7 @@
    [(l/obtain (or empty [front last is-concat]) := (List/eq-nil-or-concat ps))
     [(l/subst empty) (l/simp :at ps-pos)]
     [(l/subst is-concat)
-     (l/rw [List/concat-eq-append] :at [nd-all enough ps-sub :goal])
+     (l/rw [List/concat-eq-append] :at [nd-all enough ps-sub ps-lt2 :goal])
      (l/unfold leader-after-ar2s)
      (l/rw [List/foldl-append])
      (l/simp :only [List/foldl])
@@ -1368,51 +1479,68 @@
             h-ci h-mnd h-m012 h-has (fn [q hq] (ps-sub q (Iff/mpr List/mem-append (Or/inl hq))))))
      (l/have last-mem (= (core/member? (:peers (leader-after-ar2s st id0 front)) last) true)
        :by [(l/rw [f-peers]) (l/exact (Iff/mpr (lv/member-iff cfg last) (ps-sub last (by (l/simp)))))])
-     (l/rw [(handle-ar2-eq (leader-after-ar2s st id0 front) last id0 f-term f-role last-mem)])
+     (l/have last-notin-front (not (l/in? last front))
+       :by [(l/rw [(<- List/append-assoc) List/nodup-append] :at nd-all)
+            (l/intro hm)
+            (l/exact ((And/right (And/right nd-all)) last (Iff/mpr List/mem-append (Or/inr hm)) last (by (l/simp)) rfl))])
+     (l/have last-lt2 (< (get (:match (leader-after-ar2s st id0 front)) last 0) 2)
+       :by [(l/rw [(leader-after-ar2s-match-unchanged st id0 cfg front last h-peers h-role h-term
+                     (fn [q hq] (ps-sub q (Iff/mpr List/mem-append (Or/inl hq)))) last-notin-front)])
+            (l/exact (ps-lt2 last (by (l/simp))))])
+     (l/have last-step
+       (= (core/handle-append-response (leader-after-ar2s st id0 front) (ar2-msg last id0))
+          (core/advance-commit (lv/with-match-next (leader-after-ar2s st id0 front) last 2
+                                 (max (core/next-index (leader-after-ar2s st id0 front) last) 3))))
+       :by [(l/obtain (or [hge _] [_ eq]) := (handle-ar2-cases (leader-after-ar2s st id0 front) last id0 f-term f-role last-mem))
+            [(l/exact (absurd last-lt2 hge))]
+            [(l/exact eq)]])
+     (l/rw [last-step])
      (l/obtain [_ _ _ _ _ _ _ r-mnd r-m012 r-has]
        := (leader-after-ar2s-inv st id0 cfg S (conj front last) cfg-ne h-id h-peers h-role h-term h-log h-snap
             h-ci h-mnd h-m012 h-has ps-sub))
      (l/have r-step (= (leader-after-ar2s st id0 (conj front last))
-                       (core/advance-commit (lv/with-match-next (leader-after-ar2s st id0 front) last 2 3)))
+                       (core/advance-commit (lv/with-match-next (leader-after-ar2s st id0 front) last 2
+                                              (max (core/next-index (leader-after-ar2s st id0 front) last) 3))))
        :by [(l/unfold leader-after-ar2s)
             (l/rw [List/foldl-append])
             (l/simp :only [List/foldl])
-            (l/rw [f-st-eq (handle-ar2-eq (leader-after-ar2s st id0 front) last id0 f-term f-role last-mem)])])
+            (l/rw [f-st-eq last-step])])
      (l/rw [r-step] :at [r-mnd r-m012 r-has])
-     (l/obtain [_ a-peers _ _ _ a-match _] := (lv/advance-commit-with-match-next (leader-after-ar2s st id0 front) last 2 3))
-     (l/have w-m012 (l/forall [q :in (:match (lv/with-match-next (leader-after-ar2s st id0 front) last 2 3))]
+     (l/obtain [_ a-peers _ _ _ a-match _] := (lv/advance-commit-with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)))
+     (l/have w-m012 (l/forall [q :in (:match (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)))]
                       (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
        :by [(l/rw [a-match] :at r-m012) (l/unfold lv/with-match-next) (l/exact r-m012)])
      (l/obtain [_ adv2]
-       := (advance-commit-12 (lv/with-match-next (leader-after-ar2s st id0 front) last 2 3) cfg cfg-ne
+       := (advance-commit-12 (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)) cfg cfg-ne
             (by (l/simp [lv/with-match-next f-term]))
             (by (l/simp [lv/with-match-next f-log]))
             (by (l/simp [lv/with-match-next]) (l/exact f-ci))
             w-m012))
      (l/apply adv2)
-     (l/have w-peers (= (:peers (lv/with-match-next (leader-after-ar2s st id0 front) last 2 3)) cfg)
+     (l/have w-peers (= (:peers (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3))) cfg)
        :by [(l/simp [lv/with-match-next f-peers])])
      (l/rw [w-peers])
      (l/have q-pos (<= 1 (core/quorum cfg)) :by [(l/unfold core/quorum) l/omega])
      (l/have count-ge (<= (l/len (concat S (conj front last)))
-                          (core/count-at-least (core/match-values (:match (lv/with-match-next (leader-after-ar2s st id0 front) last 2 3))) 2))
-       :by [(l/have m-eq (= (:match (lv/with-match-next (leader-after-ar2s st id0 front) last 2 3))
-                            (:match (core/advance-commit (lv/with-match-next (leader-after-ar2s st id0 front) last 2 3))))
+                          (core/count-at-least (core/match-values (:match (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)))) 2))
+       :by [(l/have m-eq (= (:match (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)))
+                            (:match (core/advance-commit (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)))))
               :by [(l/rw [a-match]) (l/simp [lv/with-match-next])])
             (l/rw [m-eq])
             (l/exact (count-at-least-2-from-subset _ (concat S (conj front last)) r-mnd nd-all r-has))])
      (l/exact (commit-candidate-eq-2 cfg _ w-m012 (by l/omega) q-pos))]]}))
 
 (l/deflemma leader-after-ar2s-next-le3
-  "leader-after-ar2s keeps next[q] (with default d) <= 3 whenever initial next[q] <= 3."
-  [[st RaftState] [id0 :i32] [cfg [:vec :i32]] [ps [:vec :i32]] [q :i32] [d :i32]]
+  "leader-after-ar2s keeps next[q] (with default 3) <= 3 whenever initial next[q] <= 3 and log = log2 cfg."
+  [[st RaftState] [id0 :i32] [cfg [:vec :i32]] [ps [:vec :i32]] [q :i32]]
   (l/given [
     h-peers (= (:peers st) cfg)
     h-role (= (:role st) :leader)
     h-term (= (:current-term st) 1)
+    h-log (= (:log st) (log2 cfg))
     ps-sub (l/forall [p :in ps] (l/in? p cfg))
-    q-le3 (<= (l/int (get (:next st) q d)) 3)]
-    (<= (l/int (get (:next (leader-after-ar2s st id0 ps)) q d)) 3)
+    q-le3 (<= (l/int (get (:next st) q 3)) 3)]
+    (<= (l/int (get (:next (leader-after-ar2s st id0 ps)) q 3)) 3)
     {:proof
    [(l/unfold leader-after-ar2s)
     (l/induction ps :generalizing [st]
@@ -1421,16 +1549,25 @@
         (l/simp :only [List/foldl])
         (l/have p-mem (= (core/member? (:peers st) p) true)
           :by [(l/rw [h-peers]) (l/exact (Iff/mpr (lv/member-iff cfg p) (ps-sub p List/mem-cons-self)))])
-        (l/rw [(handle-ar2-eq st p id0 h-term h-role p-mem)])
-        (l/obtain [_ a-peers a-role a-term _ _ a-next] := (lv/advance-commit-with-match-next st p 2 3))
-        (l/have q-le3' (<= (l/int (get (:next (core/advance-commit (lv/with-match-next st p 2 3))) q d)) 3)
-          :by [(l/rw [a-next])
-               (l/by-cases eq (= q p))
-               [(l/rw [eq (lv/get-assoc-eq (:next st) p 3 d)]) (l/simp)]
-               [(l/rw [(lv/get-assoc-ne (:next st) q p 3 d eq)]) (l/exact q-le3)]])
-        (l/exact (ih _ (by (l/rw [a-peers h-peers])) (by (l/rw [a-role h-role]))
-                   (by (l/rw [a-term h-term]))
-                   (fn [x hx] (ps-sub x (List/mem-cons-of-mem _ hx))) q-le3'))))]}))
+        (l/obtain (or [_ eq] [_ eq]) := (handle-ar2-cases st p id0 h-term h-role p-mem))
+        [(l/rw [eq])
+         (l/exact (ih st h-peers h-role h-term h-log (fn [x hx] (ps-sub x (List/mem-cons-of-mem _ hx))) q-le3))]
+        [(l/rw [eq])
+         (l/obtain [_ a-peers a-role a-term a-log _ a-next] := (lv/advance-commit-with-match-next st p 2 (max (core/next-index st p) 3)))
+         (l/have q-le3' (<= (l/int (get (:next (core/advance-commit (lv/with-match-next st p 2 (max (core/next-index st p) 3)))) q 3)) 3)
+           :by [(l/rw [a-next])
+                (l/by-cases eqqp (= q p))
+                [(l/rw [eqqp (lv/get-assoc-eq (:next st) p _ 3)])
+                 (l/unfold core/next-index)
+                 (l/simp [h-log core/last-index core/last-entry log2 e2-entry core/config-entry lv/log1 lv/e1-entry core/initial-log core/entry Int32/max-def])
+                 (l/rw [eqqp] :at q-le3)
+                 (l/split)
+                 [(l/simp)]
+                 [(l/exact q-le3)]]
+                [(l/rw [(lv/get-assoc-ne (:next st) q p _ 3 eqqp)]) (l/exact q-le3)]])
+         (l/exact (ih _ (by (l/rw [a-peers h-peers])) (by (l/rw [a-role h-role]))
+                    (by (l/rw [a-term h-term])) (by (l/rw [a-log h-log]))
+                    (fn [x hx] (ps-sub x (List/mem-cons-of-mem _ hx))) q-le3'))]))]}))
 
 (l/deflemma phase-deliver-ar2s
   "Delivering m match=2 AppendEntriesResponses from acked2-nodes in ps (at
@@ -1536,32 +1673,15 @@
                             (cm/step-events (leader-after-ar2s ld-st id0 (List/take j ps))
                                             (lv/deliver-step (ar2-msg (nth ps j) id0) 0)))
                     ld-sent)
-                 :by [(l/have hs2 (= (es/handled-state (leader-after-ar2s ld-st id0 (List/take j ps))
-                                                       (lv/deliver-step (ar2-msg (nth ps j) id0) 0))
-                                     (core/advance-commit (lv/with-match-next (leader-after-ar2s ld-st id0 (List/take j ps)) (nth ps j) 2 3)))
-                        :by [(l/unfold es/handled-state)
-                             (l/have ty (= (:type (ar2-msg (nth ps j) id0)) :append-entries-response) :by [(l/simp [ar2-msg core/reply-append])])
-                             (l/simp [lv/deliver-step ty])
-                             (l/exact (handle-ar2-eq _ (nth ps j) id0 j-term j-role pj-mem))])
-                      (l/have ty (= (:type (ar2-msg (nth ps j) id0)) :append-entries-response) :by [(l/simp [ar2-msg core/reply-append])])
+                 :by [(l/have ty (= (:type (ar2-msg (nth ps j) id0)) :append-entries-response) :by [(l/simp [ar2-msg core/reply-append])])
                       (l/have fr (= (:from (ar2-msg (nth ps j) id0)) (nth ps j)) :by [(l/simp [ar2-msg core/reply-append])])
-                      (l/have n-new (= (core/next-index (core/advance-commit (lv/with-match-next (leader-after-ar2s ld-st id0 (List/take j ps)) (nth ps j) 2 3)) (nth ps j)) 3)
-                        :by [(l/unfold core/next-index)
-                             (l/obtain [_ _ _ _ _ _ a-next] := (lv/advance-commit-keeps-next _))
-                             (l/rw [a-next])
-                             (l/simp [lv/with-match-next lv/get-assoc-eq])])
-                      (l/have n-old (<= (l/int (core/next-index (leader-after-ar2s ld-st id0 (List/take j ps)) (nth ps j))) 3)
-                        :by [(l/unfold core/next-index)
-                             (l/simp [j-log core/last-index core/last-entry log2 e2-entry core/config-entry lv/log1 lv/e1-entry core/initial-log core/entry])
-                             (l/exact (leader-after-ar2s-next-le3 ld-st id0 cfg (List/take j ps) (nth ps j) 3
-                                        h-peers h-role h-term
-                                        (fn [p hp] (ps-sub p (lv/mem-take-mono ps j (+ j 1) p (by l/omega) hp)))
-                                        (ps-nle (nth ps j) pj-in-t)))])
-                      (l/have not-lt (not (< (core/next-index (core/advance-commit (lv/with-match-next (leader-after-ar2s ld-st id0 (List/take j ps)) (nth ps j) 2 3)) (nth ps j))
-                                             (core/next-index (leader-after-ar2s ld-st id0 (List/take j ps)) (nth ps j))))
-                        :by [(l/rw [n-new Int32/lt-iff-toInt-lt])
-                             (l/have z3 (= (l/int 3) 3) :by [l/decide])
-                             (l/rw [z3]) l/omega])
+                      (l/have hs2 (= (es/handled-state (leader-after-ar2s ld-st id0 (List/take j ps))
+                                                       (lv/deliver-step (ar2-msg (nth ps j) id0) 0))
+                                     (core/handle-append-response (leader-after-ar2s ld-st id0 (List/take j ps))
+                                                                  (ar2-msg (nth ps j) id0)))
+                        :by [(l/simp [es/handled-state lv/deliver-step ar2-msg core/reply-append])])
+                      (l/have not-lt := (handle-ar2-next-mono (leader-after-ar2s ld-st id0 (List/take j ps))
+                                          (nth ps j) id0 j-term j-role pj-mem))
                       (l/unfold cm/step-events)
                       (l/rw [hs2])
                       (l/unfold lv/deliver-step)
@@ -1673,9 +1793,12 @@
                      (l/simp [hl ht])
                      (l/by-cases mem (= (core/member? (:peers st) q) true))
                      [(l/simp [lv/ar1-msg core/reply-append mem])
-                      (l/obtain [_ _ _ _ _ _ a-next] := (lv/advance-commit-keeps-next _))
-                      (l/rw [a-next])
-                      (l/exact (cm/assoc-keys (:next st) q _ h))]
+                      (l/by-cases gt (< (get (:match st) q 0) 1))
+                      [(l/simp [gt])
+                       (l/obtain [_ _ _ _ _ _ a-next] := (lv/advance-commit-keeps-next _))
+                       (l/rw [a-next])
+                       (l/exact (cm/assoc-keys (:next st) q _ h))]
+                      [(l/simp [gt h])]]
                      [(l/simp [lv/ar1-msg core/reply-append mem h])]]
                     [(l/by-cases hl (= (:role st) :leader))
                      [(l/have nt (not= (:term (lv/ar1-msg q id0)) (:current-term st)) := (fn [e] (ld [hl e])))
@@ -2417,6 +2540,21 @@
                     (by (l/simp)) (by l/omega) s2-id s2-peers s2-role s2-term s2-log s2-snap s2-ci s2-mnd s2-m012
                     (fn [x hx] (by (l/simp :at hx) (l/rw [hx]) (l/exact s2-has)))
                     (fn [p hp] (List/mem-cons-of-mem id0 (List/mem-of-mem-take hp)))
+                    (fn [p hp]
+                      (by (l/have p-ne-id0 (not= p id0)
+                            := (fn [e] (id0-notin (Iff/mpr List/mem-append (Or/inl (by (l/rw [(<- e)]) (l/exact (List/mem-of-mem-take hp))))))))
+                          (l/rw [(append-remove-peer-eq-adv (post-commit-leader id0 (conj (cons p0 ps) rem-id)) id0 (cons p0 ps) rem-id
+                                   nd-copy h-id h-role h-term h-log h-ci h-peers)])
+                          (l/obtain [_ _ _ _ _ a-m _] := (lv/advance-commit-keeps-next _))
+                          (l/rw [a-m])
+                          (l/unfold rem-pre-state)
+                          (l/simp)
+                          (l/obtain [_ rk-sub] := (ms/remove-peer-key-spec (:match (post-commit-leader id0 (conj (cons p0 ps) rem-id))) rem-id))
+                          (l/have rk-m01 (l/forall [q :in (core/remove-peer-key (:match (post-commit-leader id0 (conj (cons p0 ps) rem-id))) rem-id)]
+                                           (or (= (nth q 1) 0) (= (nth q 1) 1)))
+                            := (fn [q hq] (h-m01 q (And/right (rk-sub q hq)))))
+                          (l/rw [(lv/get-assoc-ne _ p id0 2 0 p-ne-id0)])
+                          (l/exact (get-lt2-of-m01 _ p rk-m01))))
                     nd-take
                     (by (l/have l1 (= (l/len (cons id0 [])) 1) :by [(l/simp)])
                         (l/rw [List/length-append l1 len-t])
@@ -2959,7 +3097,11 @@
     h-term (= (:current-term st) 1)
     ps-sub (l/forall [p :in ps] (l/in? p cfg))
     h-peers (= (:peers st) cfg)
-    q-in (l/in? q cfg)]
+    h-log (= (:log st) (log2 cfg))
+    q-in (l/in? q cfg)
+    q-notin (not (l/in? q ps))
+    q-mlt (< (get (:match st) q 0) 2)
+    q-nle (<= (l/int (get (:next st) q 3)) 3)]
     (l/forall [[d :i32]]
     (= (get (:next (leader-after-ar2s st id0 (conj ps q))) q d) 3))
     {:proof
@@ -2967,26 +3109,50 @@
     (l/have inv-mid
       (and (= (:role (leader-after-ar2s st id0 ps)) :leader)
            (= (:current-term (leader-after-ar2s st id0 ps)) 1)
-           (= (:peers (leader-after-ar2s st id0 ps)) cfg))
-      :by [(l/induction ps :generalizing [st]
-             (:nil (l/simp [leader-after-ar2s h-role h-term h-peers]))
+           (= (:peers (leader-after-ar2s st id0 ps)) cfg)
+           (= (:log (leader-after-ar2s st id0 ps)) (log2 cfg)))
+      :by [(l/clear q-notin q-mlt q-nle)
+           (l/induction ps :generalizing [st]
+             (:nil (l/simp [leader-after-ar2s h-role h-term h-peers h-log]))
              (:cons [p ps ih]
                (l/unfold leader-after-ar2s)
                (l/simp :only [List/foldl])
-               (l/rw [(handle-ar2-eq st p id0 h-term h-role
-                        (by (l/rw [h-peers]) (l/exact (Iff/mpr (lv/member-iff cfg p) (ps-sub p List/mem-cons-self)))))])
-               (l/obtain [_ a-peers a-role a-term _ _ _] := (lv/advance-commit-keeps-next (lv/with-match-next st p 2 3)))
-               (l/exact (ih _ (by (l/rw [a-role]) (l/simp [lv/with-match-next h-role]))
-                            (by (l/rw [a-term]) (l/simp [lv/with-match-next h-term]))
-                            (fn [x hx] (ps-sub x (List/mem-cons-of-mem p hx)))
-                            (by (l/rw [a-peers]) (l/simp [lv/with-match-next h-peers]))))))])
-    (l/obtain [m-role m-term m-peers] := inv-mid)
-    (l/rw [(handle-ar2-eq _ q id0 m-term m-role
-             (by (l/rw [m-peers]) (l/exact (Iff/mpr (lv/member-iff cfg q) q-in))))])
-    (l/obtain [_ _ _ _ _ _ a-next] := (lv/advance-commit-keeps-next (lv/with-match-next (leader-after-ar2s st id0 ps) q 2 3)))
+               (l/have p-mem (= (core/member? (:peers st) p) true)
+                 :by [(l/rw [h-peers]) (l/exact (Iff/mpr (lv/member-iff cfg p) (ps-sub p List/mem-cons-self)))])
+               (l/obtain (or [_ eq] [_ eq]) := (handle-ar2-cases st p id0 h-term h-role p-mem))
+               [(l/rw [eq])
+                (l/exact (ih st h-role h-term (fn [x hx] (ps-sub x (List/mem-cons-of-mem p hx))) h-peers h-log))]
+               [(l/rw [eq])
+                (l/obtain [_ a-peers a-role a-term a-log _ _] := (lv/advance-commit-keeps-next (lv/with-match-next st p 2 (max (core/next-index st p) 3))))
+                (l/exact (ih _ (by (l/rw [a-role]) (l/simp [lv/with-match-next h-role]))
+                             (by (l/rw [a-term]) (l/simp [lv/with-match-next h-term]))
+                             (fn [x hx] (ps-sub x (List/mem-cons-of-mem p hx)))
+                             (by (l/rw [a-peers]) (l/simp [lv/with-match-next h-peers]))
+                             (by (l/rw [a-log]) (l/simp [lv/with-match-next h-log]))))]))])
+    (l/obtain [m-role m-term m-peers m-log] := inv-mid)
+    (l/have q-mem (= (core/member? (:peers (leader-after-ar2s st id0 ps)) q) true)
+      :by [(l/rw [m-peers]) (l/exact (Iff/mpr (lv/member-iff cfg q) q-in))])
+    (l/have q-mlt' (< (get (:match (leader-after-ar2s st id0 ps)) q 0) 2)
+      :by [(l/rw [(leader-after-ar2s-match-unchanged st id0 cfg ps q h-peers h-role h-term ps-sub q-notin)])
+           (l/exact q-mlt)])
+    (l/have q-nle' (<= (l/int (get (:next (leader-after-ar2s st id0 ps)) q 3)) 3)
+      := (leader-after-ar2s-next-le3 st id0 cfg ps q h-peers h-role h-term h-log ps-sub q-nle))
+    (l/have q-step
+      (= (core/handle-append-response (leader-after-ar2s st id0 ps) (ar2-msg q id0))
+         (core/advance-commit (lv/with-match-next (leader-after-ar2s st id0 ps) q 2
+                                (max (core/next-index (leader-after-ar2s st id0 ps) q) 3))))
+      :by [(l/obtain (or [hge _] [_ eq]) := (handle-ar2-cases _ q id0 m-term m-role q-mem))
+           [(l/exact (absurd q-mlt' hge))]
+           [(l/exact eq)]])
+    (l/rw [q-step])
+    (l/obtain [_ _ _ _ _ _ a-next] := (lv/advance-commit-keeps-next _))
     (l/rw [a-next])
     (l/unfold lv/with-match-next)
-    (l/simp [lv/get-assoc-eq])]}))
+    (l/simp [lv/get-assoc-eq core/next-index m-log core/last-index core/last-entry log2 e2-entry
+             core/config-entry lv/log1 lv/e1-entry core/initial-log core/entry])
+    (l/have hle (<= (get (:next (leader-after-ar2s st id0 ps)) q 3) 3)
+      :by [(l/rw [Int32/le-iff-toInt-le]) (l/exact q-nle')])
+    (l/simp [Int32/max-def hle])]}))
 
 (l/deflemma nth-append-cons-head
   "Indexing (concat pre (cons m suf)) at (len pre) returns m."
@@ -3121,27 +3287,11 @@
            (l/have hs (= (es/handled-state ld-st (lv/deliver-step (ar2-msg new-id id0) 0))
                          (core/handle-append-response ld-st (ar2-msg new-id id0)))
              :by [(l/simp [es/handled-state lv/deliver-step ty])])
-           (l/have hs2 (= (es/handled-state ld-st (lv/deliver-step (ar2-msg new-id id0) 0))
-                          (core/advance-commit (lv/with-match-next ld-st new-id 2 3)))
-             :by [(l/rw [hs])
-                  (l/exact (handle-ar2-eq ld-st new-id id0 h-term h-role
-                             (by (l/rw [h-peers]) (l/exact (Iff/mpr (lv/member-iff cfg new-id) new-in)))))])
-           (l/have n-new (= (core/next-index (core/advance-commit (lv/with-match-next ld-st new-id 2 3)) new-id) 3)
-             :by [(l/unfold core/next-index)
-                  (l/obtain [_ _ _ _ _ _ a-next] := (lv/advance-commit-keeps-next _))
-                  (l/rw [a-next]) (l/simp [lv/with-match-next lv/get-assoc-eq])])
-           (l/have n-old (<= (l/int (core/next-index ld-st new-id)) 3)
-             :by [(l/unfold core/next-index)
-                  (l/simp [h-log core/last-index core/last-entry log2 e2-entry core/config-entry lv/log1 lv/e1-entry core/initial-log core/entry])
-                  (l/exact h-nle)])
-           (l/have not-lt (not (< (core/next-index (core/advance-commit (lv/with-match-next ld-st new-id 2 3)) new-id)
-                                  (core/next-index ld-st new-id)))
-             :by [(l/rw [n-new Int32/lt-iff-toInt-lt])
-                  (l/have z3 (= (l/int 3) 3) :by [l/decide])
-                  (l/rw [z3]) l/omega])
+           (l/have not-lt := (handle-ar2-next-mono ld-st new-id id0 h-term h-role
+                               (by (l/rw [h-peers]) (l/exact (Iff/mpr (lv/member-iff cfg new-id) new-in)))))
            (l/have no-send (= (reduce c/sent-step ld-sent (cm/step-events ld-st (lv/deliver-step (ar2-msg new-id id0) 0))) ld-sent)
              :by [(l/unfold cm/step-events)
-                  (l/rw [hs2])
+                  (l/rw [hs])
                   (l/unfold lv/deliver-step) (l/dsimp)
                   (l/rw [ty fr])
                   (l/simp [not-lt c/sent-step])])
@@ -3371,8 +3521,8 @@
           (<= (l/int (get (:next (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
                                    (List/take (- (core/quorum (cons id0 rest)) 1) rest))) new-id 3)) 3)
           := (leader-after-ar2s-next-le3 (core/append-add-peer (post-commit-leader id0 rest) new-id)
-               id0 (cons id0 (conj rest new-id)) (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id 3
-               s2-peers s2-role s2-term ps-take-sub (by (l/rw [(s2-nnew 3)]) (l/simp))))
+               id0 (cons id0 (conj rest new-id)) (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id
+               s2-peers s2-role s2-term s2-log ps-take-sub (by (l/rw [(s2-nnew 3)]) (l/simp))))
         (l/obtain [ld2-id ld2-peers ld2-role ld2-term ld2-log ld2-snap _ _ _ _]
           := (leader-after-ar2s-inv (core/append-add-peer (post-commit-leader id0 rest) new-id)
                id0 (cons id0 (conj rest new-id)) (cons id0 [])
@@ -3380,6 +3530,26 @@
                (by (l/simp)) s2-id s2-peers s2-role s2-term s2-log s2-snap (Or/inl s2-ci1) s2-mnd s2-m012
                (fn [x hx] (by (l/simp :at hx) (l/rw [hx]) (l/exact s2-has)))
                ps-all-sub))
+        (l/have s2-match-lt2
+          (l/forall [p :in (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)]
+            (< (get (:match (core/append-add-peer (post-commit-leader id0 rest) new-id)) p 0) 2))
+          := (fn [p hp]
+               (by (l/have p-ne-id0 (not= p id0)
+                     := (fn [e]
+                          (by (l/obtain (or h1 h2) := (Iff/mp List/mem-append hp))
+                              [(l/exact (id0-notin-rest (by (l/rw [(<- e)]) (l/exact (List/mem-of-mem-take h1)))))]
+                              [(l/simp :at h2) (l/rw [h2] :at e) (l/exact (new-ne-id0 e))])))
+                   (l/rw [(append-add-peer-eq-adv (post-commit-leader id0 rest) id0 rest new-id
+                            h-id h-role h-term h-log h-ci h-peers new-neneg1 new-ne0 new-notin-init)])
+                   (l/obtain [_ _ _ _ _ a-m _] := (lv/advance-commit-keeps-next _))
+                   (l/rw [a-m])
+                   (l/unfold add-pre-state)
+                   (l/simp)
+                   (l/by-cases eqnew (= p new-id))
+                   [(l/rw [eqnew (lv/get-assoc-eq _ new-id 0 0)]) l/decide]
+                   [(l/rw [(lv/get-assoc-ne _ p new-id 0 0 eqnew)
+                           (lv/get-assoc-ne _ p id0 2 0 p-ne-id0)])
+                    (l/exact (get-lt2-of-m01 _ p h-m01))])))
         (l/have ld2-ci2
           := (leader-after-ar2s-commit (core/append-add-peer (post-commit-leader id0 rest) new-id)
                id0 (cons id0 (conj rest new-id)) (cons id0 [])
@@ -3387,6 +3557,7 @@
                (by (l/simp)) (by (l/simp)) s2-id s2-peers s2-role s2-term s2-log s2-snap (Or/inl s2-ci1) s2-mnd s2-m012
                (fn [x hx] (by (l/simp :at hx) (l/rw [hx]) (l/exact s2-has)))
                ps-all-sub
+               s2-match-lt2
                nd-all
                (by (l/have l1 (= (l/len (cons id0 [])) 1) :by [(l/simp)])
                    (l/have l2 (= (l/len (cons new-id [])) 1) :by [(l/simp)])
@@ -3399,7 +3570,10 @@
                            (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id))) new-id 3) 3)
           := (leader-after-ar2s-next-of-mem (core/append-add-peer (post-commit-leader id0 rest) new-id)
                id0 (cons id0 (conj rest new-id)) (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id
-               s2-role s2-term ps-take-sub s2-peers (by (l/simp)) 3))
+               s2-role s2-term ps-take-sub s2-peers s2-log (by (l/simp))
+               (fn [h] (new-notin-rest (List/mem-of-mem-take h)))
+               (s2-match-lt2 new-id (by (l/simp)))
+               (by (l/rw [(s2-nnew 3)]) (l/simp)) 3))
         (l/have ld2-hb2
           (= (cluster/append-msg (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
                                    (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) new-id)

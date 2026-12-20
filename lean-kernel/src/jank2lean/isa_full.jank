@@ -1,0 +1,469 @@
+(ns jank2lean.isa-full
+  "Section 30.2: Full-ISA ARM64 (Sail ARMv8-A NZCV + AAPCS64 ABI + MemSlice)
+  and x86-64 (Intel SDM RFLAGS + SysV AMD64 ABI + MemSlice) Semantics in Pure Jank.
+
+  Extends `jank2lean.isa` (register-only kernels) with three lower-level
+  architectural layers, all executable natively in live jank AND translated
+  directly to Lean 4 via `jank2lean` (zero hand-written `.lean` files):
+  1. Byte-addressed memory loads/stores wired directly to `jank2lean.mem/MemSlice`
+     with exact OOB / UAF / RO fault detection.
+  2. Architectural condition flags following the official Sail ARMv8-A
+     `AddWithCarry` (`NZCV`, where `SUBS`/`CMP` sets `C = (a >= b)` NOT-borrow)
+     and Intel SDM x86-64 `RFLAGS` (`SF/ZF/CF/OF`, where `SUB`/`CMP` sets
+     `CF = (a < b)` borrow).
+  3. Calling-convention ABI frames: AAPCS64 (`x19..x22` callee-saved + 16-byte
+     aligned `sp` via `STP`/`LDP`) and SysV AMD64 (`rbx`/`rbp`/`r12`
+     callee-saved + `rsp` via `PUSH`/`POP`)."
+  (:require [jank2lean :as l]
+            [jank2lean.llvm-ir :as llvm]
+            [jank2lean.mem :as mem :refer [MemSlice]]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Shared Sail ARMv8-A / Intel SDM 32-bit Flag & Overflow Primitives
+;; ---------------------------------------------------------------------------
+
+(defn u32-neg-bit?
+  "Sign bit (bit 31) of an unsigned 32-bit word: true iff v >= 2^31."
+  [v]
+  (<= 2147483648 v))
+(l/defschema u32-neg-bit? [[v :u32]] :bool)
+
+(defn u32-add-wrap
+  "Exact 32-bit modular addition using 64-bit `u32-add-exact`."
+  [a b]
+  (let [s (llvm/u32-add-exact a b)]
+    (if (< s 4294967296) s (- s 4294967296))))
+(l/defschema u32-add-wrap [[a :u32] [b :u32]] :u32)
+
+(defn u32-sub-wrap
+  "Exact 32-bit modular subtraction: (a - b) mod 2^32."
+  [a b]
+  (if (<= b a)
+    (- a b)
+    (- (llvm/u32-add-exact a (- 4294967296 b)) 0)))
+(l/defschema u32-sub-wrap [[a :u32] [b :u32]] :u32)
+
+(defn u32-add-overflow?
+  "Signed 32-bit two's-complement addition overflow (ARMv8 V / x86-64 OF):
+  inputs have the same sign bit, result has the opposite sign bit."
+  [a b res]
+  (let [sa (u32-neg-bit? a)
+        sb (u32-neg-bit? b)
+        sr (u32-neg-bit? res)]
+    (and (= sa sb) (not= sa sr))))
+(l/defschema u32-add-overflow? [[a :u32] [b :u32] [res :u32]] :bool)
+
+(defn u32-sub-overflow?
+  "Signed 32-bit two's-complement subtraction overflow (ARMv8 V / x86-64 OF):
+  inputs have opposite sign bits, and result sign differs from `a`."
+  [a b res]
+  (let [sa (u32-neg-bit? a)
+        sb (u32-neg-bit? b)
+        sr (u32-neg-bit? res)]
+    (and (not= sa sb) (not= sa sr))))
+(l/defschema u32-sub-overflow? [[a :u32] [b :u32] [res :u32]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; 2. Full ARM64 Machine State: `w0..w5`, `x19..x22`, `sp`, Sail `NZCV`, `MemSlice`
+;;    Register IDs: 0..5 = w0..w5, 6..9 = callee-saved x19..x22 (contiguous 0..9)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model A64FullState
+  [[:w0 :u32] [:w1 :u32] [:w2 :u32] [:w3 :u32] [:w4 :u32] [:w5 :u32]
+   [:x19 :u32] [:x20 :u32] [:x21 :u32] [:x22 :u32]
+   [:sp :nat]
+   [:fn :bool] [:fz :bool] [:fc :bool] [:fv :bool]
+   [:mem MemSlice]
+   [:stack [:vec :u32]]
+   [:halted :bool]
+   [:fault :keyword]])
+
+(l/defdata A64FullInstr
+  [:af-mov-imm    [dst :nat] [imm :u32]]
+  [:af-mov-reg    [dst :nat] [src :nat]]
+  [:af-lsr-imm    [dst :nat] [src :nat] [sh :u32]]
+  [:af-lsl-imm    [dst :nat] [src :nat] [sh :u32]]
+  [:af-and-imm    [dst :nat] [src :nat] [imm :u32]]
+  [:af-and-reg    [dst :nat] [a :nat] [b :nat]]
+  [:af-orr-reg    [dst :nat] [a :nat] [b :nat]]
+  [:af-eor-reg    [dst :nat] [a :nat] [b :nat]]
+  [:af-adds       [dst :nat] [a :nat] [b :nat]]
+  [:af-subs       [dst :nat] [a :nat] [b :nat]]
+  [:af-cmp        [a :nat] [b :nat]]
+  [:af-tst-imm    [src :nat] [imm :u32]]
+  [:af-csel       [dst :nat] [cc :keyword] [t-reg :nat] [f-reg :nat]]
+  [:af-ldrb       [dst :nat] [off :nat]]
+  [:af-strb       [src :nat] [off :nat]]
+  [:af-stp-callee [r1 :nat] [r2 :nat]]
+  [:af-ldp-callee [r1 :nat] [r2 :nat]]
+  [:af-ret])
+
+(defn af-init [w0 w1 w2 w3 x19 x20 x21 x22 sp m]
+  {:w0 w0 :w1 w1 :w2 w2 :w3 w3 :w4 0 :w5 0
+   :x19 x19 :x20 x20 :x21 x21 :x22 x22
+   :sp sp
+   :fn false :fz false :fc false :fv false
+   :mem m :stack []
+   :halted false :fault :none})
+(l/defschema af-init
+  [[w0 :u32] [w1 :u32] [w2 :u32] [w3 :u32]
+   [x19 :u32] [x20 :u32] [x21 :u32] [x22 :u32]
+   [sp :nat] [m MemSlice]]
+  A64FullState)
+
+(defn af-get [st r]
+  (case r
+    0 (:w0 st) 1 (:w1 st) 2 (:w2 st) 3 (:w3 st) 4 (:w4 st) 5 (:w5 st)
+    6 (:x19 st) 7 (:x20 st) 8 (:x21 st) 9 (:x22 st)
+    0))
+(l/defschema af-get [[st A64FullState] [r :nat]] :u32)
+
+(defn af-set [st r v]
+  (case r
+    0 (assoc st :w0 v) 1 (assoc st :w1 v) 2 (assoc st :w2 v)
+    3 (assoc st :w3 v) 4 (assoc st :w4 v) 5 (assoc st :w5 v)
+    6 (assoc st :x19 v) 7 (assoc st :x20 v) 8 (assoc st :x21 v) 9 (assoc st :x22 v)
+    st))
+(l/defschema af-set [[st A64FullState] [r :nat] [v :u32]] A64FullState)
+
+(defn af-cond-holds?
+  "ARMv8-A Sail `ConditionHolds(cond)` over NZCV flags."
+  [st cc]
+  (cond
+    (= cc :eq) (:fz st)
+    (= cc :ne) (not (:fz st))
+    (= cc :cs) (:fc st)
+    (= cc :hs) (:fc st)
+    (= cc :cc) (not (:fc st))
+    (= cc :lo) (not (:fc st))
+    (= cc :lt) (not= (:fn st) (:fv st))
+    (= cc :ge) (= (:fn st) (:fv st))
+    :else false))
+(l/defschema af-cond-holds? [[st A64FullState] [cc :keyword]] :bool)
+
+(defn af-step [st ins]
+  (if (or (:halted st) (not= (:fault st) :none))
+    st
+    (l/match ins
+      [:af-mov-imm [dst imm]
+        (af-set st dst imm)]
+      [:af-mov-reg [dst src]
+        (af-set st dst (af-get st src))]
+      [:af-lsr-imm [dst src sh]
+        (af-set st dst (unsigned-bit-shift-right (af-get st src) sh))]
+      [:af-lsl-imm [dst src sh]
+        (af-set st dst (bit-and (bit-shift-left (af-get st src) sh) 4294967295))]
+      [:af-and-imm [dst src imm]
+        (af-set st dst (bit-and (af-get st src) imm))]
+      [:af-and-reg [dst a b]
+        (af-set st dst (bit-and (af-get st a) (af-get st b)))]
+      [:af-orr-reg [dst a b]
+        (af-set st dst (bit-or (af-get st a) (af-get st b)))]
+      [:af-eor-reg [dst a b]
+        (af-set st dst (bit-xor (af-get st a) (af-get st b)))]
+      [:af-adds [dst a b]
+        (let [va  (af-get st a)
+              vb  (af-get st b)
+              sum (llvm/u32-add-exact va vb)
+              res (if (< sum 4294967296) sum (- sum 4294967296))]
+          (assoc (af-set st dst res)
+                 :fn (u32-neg-bit? res)
+                 :fz (= res 0)
+                 :fc (<= 4294967296 sum)
+                 :fv (u32-add-overflow? va vb res)))]
+      [:af-subs [dst a b]
+        (let [va  (af-get st a)
+              vb  (af-get st b)
+              res (u32-sub-wrap va vb)]
+          (assoc (af-set st dst res)
+                 :fn (u32-neg-bit? res)
+                 :fz (= res 0)
+                 ;; ARMv8-A Sail AddWithCarry(a, ~b, 1): C = (a >= b) (NOT-borrow!)
+                 :fc (<= vb va)
+                 :fv (u32-sub-overflow? va vb res)))]
+      [:af-cmp [a b]
+        (let [va  (af-get st a)
+              vb  (af-get st b)
+              res (u32-sub-wrap va vb)]
+          (assoc st
+                 :fn (u32-neg-bit? res)
+                 :fz (= res 0)
+                 :fc (<= vb va)
+                 :fv (u32-sub-overflow? va vb res)))]
+      [:af-tst-imm [src imm]
+        (let [res (bit-and (af-get st src) imm)]
+          (assoc st
+                 :fn (u32-neg-bit? res)
+                 :fz (= res 0)
+                 :fc false
+                 :fv false))]
+      [:af-csel [dst cc t-reg f-reg]
+        (af-set st dst (if (af-cond-holds? st cc) (af-get st t-reg) (af-get st f-reg)))]
+      [:af-ldrb [dst off]
+        (l/match (mem/mem-read-u8 (:mem st) off)
+          [:mr-ok [v] (af-set st dst v)]
+          [:mr-oob    (assoc st :fault :oob)]
+          [:mr-uaf    (assoc st :fault :uaf)])]
+      [:af-strb [src off]
+        (l/match (mem/mem-write-u8 (:mem st) off (af-get st src))
+          [:mw-ok [m'] (assoc st :mem m')]
+          [:mw-oob     (assoc st :fault :oob)]
+          [:mw-uaf     (assoc st :fault :uaf)]
+          [:mw-ro      (assoc st :fault :ro)])]
+      [:af-stp-callee [r1 r2]
+        (if (and (<= 16 (:sp st)) (= (mod (:sp st) 16) 0))
+          (assoc st
+                 :sp (- (:sp st) 16)
+                 :stack (conj (conj (:stack st) (af-get st r1)) (af-get st r2)))
+          (assoc st :fault :unaligned))]
+      [:af-ldp-callee [r1 r2]
+        (let [stk (:stack st)
+              n   (count stk)]
+          (if (and (<= 2 n) (= (mod (:sp st) 16) 0))
+            (let [v1 (nth stk (- n 2))
+                  v2 (nth stk (- n 1))
+                  stk' (vec (take (- n 2) stk))]
+              (assoc (af-set (af-set st r1 v1) r2 v2)
+                     :sp (+ (:sp st) 16)
+                     :stack stk'))
+            (assoc st :fault :stack-underflow)))]
+      [:af-ret
+        (assoc st :halted true)])))
+(l/defschema af-step [[st A64FullState] [ins A64FullInstr]] A64FullState)
+
+(defn af-run [prog init-st]
+  (reduce af-step init-st prog))
+(l/defschema af-run [[prog [:vec A64FullInstr]] [init-st A64FullState]] A64FullState)
+
+;; ---------------------------------------------------------------------------
+;; 3. Full x86-64 Machine State: `eax..r8d`, `rbx/rbp/r12`, `rsp`, Intel `RFLAGS`, `MemSlice`
+;;    Register IDs: 0=eax, 1=edi, 2=esi, 3=edx, 4=ecx, 5=r8d, 6=rbx, 7=rbp, 8=r12
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model X64FullState
+  [[:eax :u32] [:edi :u32] [:esi :u32] [:edx :u32] [:ecx :u32] [:r8d :u32]
+   [:rbx :u32] [:rbp :u32] [:r12 :u32]
+   [:rsp :nat]
+   [:sf :bool] [:zf :bool] [:cf :bool] [:of :bool]
+   [:mem MemSlice]
+   [:stack [:vec :u32]]
+   [:halted :bool]
+   [:fault :keyword]])
+
+(l/defdata X64FullInstr
+  [:xf-mov-imm     [dst :nat] [imm :u32]]
+  [:xf-mov-reg     [dst :nat] [src :nat]]
+  [:xf-shr-imm     [dst :nat] [sh :u32]]
+  [:xf-shl-imm     [dst :nat] [sh :u32]]
+  [:xf-and-imm     [dst :nat] [imm :u32]]
+  [:xf-or-reg      [dst :nat] [src :nat]]
+  [:xf-xor-reg     [dst :nat] [src :nat]]
+  [:xf-add         [dst :nat] [src :nat]]
+  [:xf-sub         [dst :nat] [src :nat]]
+  [:xf-cmp         [a :nat] [b :nat]]
+  [:xf-test-imm    [src :nat] [imm :u32]]
+  [:xf-cmov        [dst :nat] [cc :keyword] [src :nat]]
+  [:xf-mov-load-b  [dst :nat] [off :nat]]
+  [:xf-mov-store-b [src :nat] [off :nat]]
+  [:xf-push-callee [r :nat]]
+  [:xf-pop-callee  [r :nat]]
+  [:xf-ret])
+
+(defn xf-init [edi esi edx ecx rbx rbp r12 rsp m]
+  {:eax 0 :edi edi :esi esi :edx edx :ecx ecx :r8d 0
+   :rbx rbx :rbp rbp :r12 r12
+   :rsp rsp
+   :sf false :zf false :cf false :of false
+   :mem m :stack []
+   :halted false :fault :none})
+(l/defschema xf-init
+  [[edi :u32] [esi :u32] [edx :u32] [ecx :u32]
+   [rbx :u32] [rbp :u32] [r12 :u32]
+   [rsp :nat] [m MemSlice]]
+  X64FullState)
+
+(defn xf-get [st r]
+  (case r
+    0 (:eax st) 1 (:edi st) 2 (:esi st) 3 (:edx st) 4 (:ecx st) 5 (:r8d st)
+    6 (:rbx st) 7 (:rbp st) 8 (:r12 st)
+    0))
+(l/defschema xf-get [[st X64FullState] [r :nat]] :u32)
+
+(defn xf-set [st r v]
+  (case r
+    0 (assoc st :eax v) 1 (assoc st :edi v) 2 (assoc st :esi v)
+    3 (assoc st :edx v) 4 (assoc st :ecx v) 5 (assoc st :r8d v)
+    6 (assoc st :rbx v) 7 (assoc st :rbp v) 8 (assoc st :r12 v)
+    st))
+(l/defschema xf-set [[st X64FullState] [r :nat] [v :u32]] X64FullState)
+
+(defn xf-cond-holds?
+  "Intel SDM x86-64 Jcc/CMOVcc condition predicates over RFLAGS."
+  [st cc]
+  (cond
+    (= cc :e)  (:zf st)
+    (= cc :ne) (not (:zf st))
+    (= cc :b)  (:cf st)          ;; unsigned below (<): CF = 1
+    (= cc :ae) (not (:cf st))    ;; unsigned above-or-equal (>=): CF = 0
+    (= cc :l)  (not= (:sf st) (:of st))
+    (= cc :ge) (= (:sf st) (:of st))
+    :else false))
+(l/defschema xf-cond-holds? [[st X64FullState] [cc :keyword]] :bool)
+
+(defn xf-step [st ins]
+  (if (or (:halted st) (not= (:fault st) :none))
+    st
+    (l/match ins
+      [:xf-mov-imm [dst imm]
+        (xf-set st dst imm)]
+      [:xf-mov-reg [dst src]
+        (xf-set st dst (xf-get st src))]
+      [:xf-shr-imm [dst sh]
+        (xf-set st dst (unsigned-bit-shift-right (xf-get st dst) sh))]
+      [:xf-shl-imm [dst sh]
+        (xf-set st dst (bit-and (bit-shift-left (xf-get st dst) sh) 4294967295))]
+      [:xf-and-imm [dst imm]
+        (xf-set st dst (bit-and (xf-get st dst) imm))]
+      [:xf-or-reg [dst src]
+        (xf-set st dst (bit-or (xf-get st dst) (xf-get st src)))]
+      [:xf-xor-reg [dst src]
+        (xf-set st dst (bit-xor (xf-get st dst) (xf-get st src)))]
+      [:xf-add [dst src]
+        (let [va  (xf-get st dst)
+              vb  (xf-get st src)
+              sum (llvm/u32-add-exact va vb)
+              res (if (< sum 4294967296) sum (- sum 4294967296))]
+          (assoc (xf-set st dst res)
+                 :sf (u32-neg-bit? res)
+                 :zf (= res 0)
+                 :cf (<= 4294967296 sum)
+                 :of (u32-add-overflow? va vb res)))]
+      [:xf-sub [dst src]
+        (let [va  (xf-get st dst)
+              vb  (xf-get st src)
+              res (u32-sub-wrap va vb)]
+          (assoc (xf-set st dst res)
+                 :sf (u32-neg-bit? res)
+                 :zf (= res 0)
+                 ;; Intel SDM SUB/CMP: CF = (a < b) (unsigned borrow, opposite of ARM64!)
+                 :cf (< va vb)
+                 :of (u32-sub-overflow? va vb res)))]
+      [:xf-cmp [a b]
+        (let [va  (xf-get st a)
+              vb  (xf-get st b)
+              res (u32-sub-wrap va vb)]
+          (assoc st
+                 :sf (u32-neg-bit? res)
+                 :zf (= res 0)
+                 :cf (< va vb)
+                 :of (u32-sub-overflow? va vb res)))]
+      [:xf-test-imm [src imm]
+        (let [res (bit-and (xf-get st src) imm)]
+          (assoc st
+                 :sf (u32-neg-bit? res)
+                 :zf (= res 0)
+                 :cf false
+                 :of false))]
+      [:xf-cmov [dst cc src]
+        (if (xf-cond-holds? st cc)
+          (xf-set st dst (xf-get st src))
+          st)]
+      [:xf-mov-load-b [dst off]
+        (l/match (mem/mem-read-u8 (:mem st) off)
+          [:mr-ok [v] (xf-set st dst v)]
+          [:mr-oob    (assoc st :fault :oob)]
+          [:mr-uaf    (assoc st :fault :uaf)])]
+      [:xf-mov-store-b [src off]
+        (l/match (mem/mem-write-u8 (:mem st) off (xf-get st src))
+          [:mw-ok [m'] (assoc st :mem m')]
+          [:mw-oob     (assoc st :fault :oob)]
+          [:mw-uaf     (assoc st :fault :uaf)]
+          [:mw-ro      (assoc st :fault :ro)])]
+      [:xf-push-callee [r]
+        (if (<= 8 (:rsp st))
+          (assoc st
+                 :rsp (- (:rsp st) 8)
+                 :stack (conj (:stack st) (xf-get st r)))
+          (assoc st :fault :stack-overflow))]
+      [:xf-pop-callee [r]
+        (let [stk (:stack st)
+              n   (count stk)]
+          (if (<= 1 n)
+            (assoc (xf-set st r (nth stk (- n 1)))
+                   :rsp (+ (:rsp st) 8)
+                   :stack (vec (take (- n 1) stk)))
+            (assoc st :fault :stack-underflow)))]
+      [:xf-ret
+        (assoc st :halted true)])))
+(l/defschema xf-step [[st X64FullState] [ins X64FullInstr]] X64FullState)
+
+(defn xf-run [prog init-st]
+  (reduce xf-step init-st prog))
+(l/defschema xf-run [[prog [:vec X64FullInstr]] [init-st X64FullState]] X64FullState)
+
+;; ---------------------------------------------------------------------------
+;; 4. Real ABI-Compliant + Memory-Backed Native Kernels
+;; ---------------------------------------------------------------------------
+
+;; ARM64 AAPCS64-compliant big-endian u32 buffer load (`mem[off..off+3] -> w0`),
+;; spilling & restoring callee-saved x19(6)/x20(7) via STP/LDP (16-byte aligned SP):
+(defn a64-load-u32-be-prog [off]
+  [(af-stp-callee 6 7)
+   (af-ldrb 6 off)
+   (af-lsl-imm 6 6 24)
+   (af-ldrb 7 (+ off 1))
+   (af-lsl-imm 7 7 16)
+   (af-orr-reg 6 6 7)
+   (af-ldrb 7 (+ off 2))
+   (af-lsl-imm 7 7 8)
+   (af-orr-reg 6 6 7)
+   (af-ldrb 7 (+ off 3))
+   (af-orr-reg 0 6 7)
+   (af-ldp-callee 6 7)
+   (af-ret)])
+(l/defschema a64-load-u32-be-prog [[off :nat]] [:vec A64FullInstr])
+
+;; ARM64 AAPCS64-compliant CRC32 bit-step using callee-saved x19(6)/x20(7) + TST + CSEL:
+(defn a64-abi-crc32-prog []
+  [(af-stp-callee 6 7)
+   (af-lsr-imm 6 0 1)
+   (af-mov-imm 7 0)
+   (af-mov-imm 4 3988292384)
+   (af-tst-imm 0 1)
+   (af-csel 5 :eq 7 4)
+   (af-eor-reg 0 6 5)
+   (af-ldp-callee 6 7)
+   (af-ret)])
+(l/defschema a64-abi-crc32-prog [] [:vec A64FullInstr])
+
+;; x86-64 SysV AMD64-compliant CRC32 bit-step using callee-saved rbx/rbp + TEST + CMOVE:
+(defn x64-abi-crc32-prog []
+  [(xf-push-callee 6)
+   (xf-push-callee 7)
+   (xf-mov-reg 6 1)            ;; rbx = crc
+   (xf-shr-imm 6 1)            ;; rbx = crc >>> 1
+   (xf-mov-imm 7 0)            ;; rbp = 0
+   (xf-mov-imm 0 3988292384)   ;; eax = 0xedb88320
+   (xf-test-imm 1 1)           ;; ZF = ((crc & 1) == 0)
+   (xf-cmov 0 :e 7)            ;; if ZF then eax = 0
+   (xf-xor-reg 6 0)            ;; rbx = (crc >>> 1) ^ mask
+   (xf-mov-reg 0 6)            ;; eax = (crc >>> 1) ^ mask
+   (xf-pop-callee 7)
+   (xf-pop-callee 6)
+   (xf-ret)])
+(l/defschema x64-abi-crc32-prog [] [:vec X64FullInstr])
+
+;; ARM64 & x86-64 unsigned min(a, b) using CMP + CSEL(:lo) vs CMP + CMOV(:b)
+;; (directly exercises opposite ARM64 C = (a >= b) vs x86-64 CF = (a < b) polarity!):
+(defn a64-umin-prog []
+  [(af-cmp 0 1)
+   (af-csel 0 :lo 0 1)
+   (af-ret)])
+(l/defschema a64-umin-prog [] [:vec A64FullInstr])
+
+(defn x64-umin-prog []
+  [(xf-cmp 1 2)
+   (xf-mov-reg 0 2)
+   (xf-cmov 0 :b 1)
+   (xf-ret)])
+(l/defschema x64-umin-prog [] [:vec X64FullInstr])

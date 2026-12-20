@@ -30,16 +30,23 @@
    :granted granted})
 
 (defn pre-vote-grant-condition? [state msg]
-  (and (>= (:term msg) (:current-term state))
+  ;; Ongaro PhD §9.6 (Bug #38 fix): an active leader NEVER grants a PreVote
+  ;; to disrupt itself.
+  (and (not= (:role state) :leader)
+       (>= (:term msg) (:current-term state))
        (core/up-to-date? state (:last-log-term msg) (:last-log-index msg))
        (core/member? (:peers state) (:candidate-id msg))))
 
 ;; PreVote NEVER advances :current-term, NEVER mutates :voted-for, and NEVER
-;; forces a receiver to step down.
+;; forces a receiver to step down. When granted, echo the candidate's requested
+;; pre-vote term (Ongaro PhD §9.6 / etcd-raft) so delayed old-term responses
+;; cannot match a future pre-election.
 (defn handle-pre-vote [state msg]
-  {:state state
-   :reply (reply-pre-vote (:id state) (:from msg) (:current-term state)
-                          (pre-vote-grant-condition? state msg))})
+  (let [granted (pre-vote-grant-condition? state msg)]
+    {:state state
+     :reply (reply-pre-vote (:id state) (:from msg)
+                            (if granted (:term msg) (:current-term state))
+                            granted)}))
 
 (defn empty-pre-vote []
   {:active false :next-term 0 :votes []})
@@ -52,11 +59,15 @@
     (empty-pre-vote)))
 
 (defn record-pre-vote [state pv msg]
-  (if (and (:active pv)
+  ;; Bug #38 fix: only a follower running an active pre-vote may record
+  ;; granted responses, and the response term MUST match (:next-term pv)
+  ;; exactly so delayed responses from past terms never trigger elections.
+  (if (and (= (:role state) :follower)
+           (:active pv)
            (= (:type msg) :pre-vote-response)
            (:granted msg)
            (core/member? (:peers state) (:from msg))
-           (<= (:term msg) (:next-term pv)))
+           (= (:term msg) (:next-term pv)))
     (assoc pv :votes (core/add-vote (:votes pv) (:from msg)))
     pv))
 
@@ -125,6 +136,7 @@
    :last-included-index last-included-index
    :last-included-term last-included-term
    :snapshot-entry snapshot-entry
+   :snapshot-client-results (empty-client-map)
    :snapshot-config snapshot-config
    :offset offset
    :data data
@@ -133,6 +145,9 @@
 (defn append-nat-vec [xs ys]
   (into xs ys))
 
+;; Bug #39 fix: forward :snapshot-client-results from the snapshot chunk into
+;; core/install-snapshot-state so client deduplication survives chunked
+;; snapshot installation.
 (defn install-reassembled [state chunk full-cmds]
   (let [req (core/install-snapshot-request
               (:leader-id chunk)
@@ -143,7 +158,7 @@
               (:last-included-term chunk)
               (:snapshot-entry chunk)
               full-cmds
-              (empty-client-map)
+              (:snapshot-client-results chunk)
               (:snapshot-config chunk))]
     (core/install-snapshot-state state req)))
 
@@ -165,9 +180,12 @@
                     :snapshot-config (:snapshot-config chunk)
                     :acc-commands buf}
            :installed false}))
+      ;; Bug #39 fix: verify :last-included-term matches the active stream too,
+      ;; preventing splicing of chunks from two different snapshots at the same index.
       (if (and (:active stream)
                (= (:term stream) (:term chunk))
                (= (:last-included-index stream) (:last-included-index chunk))
+               (= (:last-included-term stream) (:last-included-term chunk))
                (= (:offset chunk) (count (:acc-commands stream))))
         (let [buf (append-nat-vec (:acc-commands stream) (:data chunk))]
           (if (:done chunk)

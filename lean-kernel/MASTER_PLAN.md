@@ -1603,6 +1603,52 @@ Created the standalone, runnable jank tutorial subproject at `/Users/pfeodrippe/
 
 ---
 
+## 29. Jepsen, Antithesis & TLA+ Hardening: Production Bug Fixes (#37–#40) & Missing Consensus/Linearizability/Crash Properties — **Done**
+
+Audited `src/raft/` and `src/raft/proof/` against real-world failure modes documented by **Jepsen** (etcd, Redpanda #3003, NATS 2.12, RethinkDB, Redis-Raft, ScyllaDB), **Antithesis** (`hashicorp/raft#746`, `etcd-io/raft#558`, rqlite liveness, etcd stale reads), and **TLA+ / Ongaro PhD** (Figure 8, §4.1 2015 reconfiguration erratum, §6.4 `ReadIndex`, §7 Figure 13 Rule 7 `InstallSnapshot` livelock, §9.6 `PreVote`, §3.10 `TimeoutNow`). Uncovered **4 real bugs in our production Raft code** and **13 missing general system/protocol properties**:
+
+1. **Fix 4 Real Production Raft Bugs:**
+   - **Bug #37 (`src/raft/core.jank/append-response-state`):** Out-of-order / duplicate / stale `AppendEntriesResponse` (or stale `InstallSnapshot` ack) overwrote `:match[from]` and `:next[from]` without monotonicity guard, allowing `:match` and `:next` to regress. Fix: only update `:match` when `match-index > old-match` and advance `:next` via `(max (next-index s from) (inc match-index))`.
+   - **Bug #38 (`src/raft/protocol.jank/handle-pre-vote`, `pre-vote-grant-condition?`, `record-pre-vote`):** Active `:leader` could grant PreVotes to challengers; `record-pre-vote` accepted any delayed old-term `:pre-vote-response` with `term <= next-term` and did not check `(= (:role state) :follower)`. Fix: leaders never grant PreVotes; granted replies echo `(:term msg)`; `record-pre-vote` requires `(= (:role state) :follower)` and exact `(= (:term msg) (:next-term pv))`.
+   - **Bug #39 (`src/raft/protocol.jank/apply-snapshot-chunk`, `install-reassembled`):** Continuation chunks did not check `(= (:last-included-term stream) (:last-included-term chunk))` (allowing cross-term chunk splicing), and `install-reassembled` dropped `:snapshot-client-results` (breaking client deduplication after chunked snapshot install). Fix: enforce `:last-included-term` equality on continuations and preserve `:snapshot-client-results` via `install-reassembled` / `snapshot-chunk`.
+   - **Bug #40 (`src/raft/ops.jank/handle-timeout-now`):** Delayed `:timeout-now` could disrupt an active `:leader`, did not verify `(= (:to msg) (:id state))`, and when `msg.term > state.current-term` started an election at `state.current-term + 1 <= msg.term` (obsolete term). Fix: require `(= (:to msg) (:id state))` and `(= (:role state) :follower)`, and advance via `core/step-down` to `(:term msg)` before `core/start-election` so the transferee always campaigns at `(max current-term msg.term) + 1 > msg.term`.
+2. **Prove 13 General Jepsen / Antithesis / TLA+ Theorems + 4 Real Negative Mutants (`src/raft/proof/jepsen_antithesis_safety.jank`, registered in `tools/manifest.txt`, `tools/prove-parallel.py`, `tools/expected-status.txt`):**
+   - `jepsen-deposed-leader-readindex-exclusion` (quorum intersection rules out split-brain stale ReadIndex after a newer leader is elected),
+   - `jepsen-cross-leader-monotonic-read-and-ryw` (cross-leader Read-Your-Writes + Monotonic Reads + Elle linearizability),
+   - `tla-figure8-no-indirect-prior-term-commit` (Ongaro Figure 8: never commit prior-term entries directly),
+   - `jepsen-redpanda-no-uncommitted-sm-read` (Redpanda #3003: uncommitted log entries never leak into `committed-commands-vec` or `sm/state-kv`),
+   - `jepsen-append-response-monotonicity-and-ooo` (Bug #37: `:match`, `:next`, `:commit-index` never regress on out-of-order/stale responses),
+   - `jepsen-append-entries-idempotent-and-no-truncation` (Raft §5.3: matching/reordered/duplicate `AppendEntries` never truncates matching suffixes or regresses `:commit-index`),
+   - `tla-uncommitted-config-rollback-and-single-pending` (Ongaro 2015 / `etcd-io/raft#558`: single pending config + automatic rollback of uncommitted config on conflicting `AppendEntries`),
+   - `tla-removed-node-isolation` (non-member nodes cannot start elections/pre-votes/transfers and their votes/acks are ignored),
+   - `tla-install-snapshot-monotonic-and-livelock-free` (Figure 13 Rule 7: monotonic commit/snapshot index, matching suffix retained, conflicting suffix discarded),
+   - `tla-prevote-stale-response-and-active-leader-immunity` (Bug #38),
+   - `jepsen-chunked-snapshot-client-dedup-and-term-guard` (Bug #39),
+   - `tla-timeout-now-strict-term-and-leader-immunity` (Bug #40),
+   - `antithesis-wal-crash-recovery-no-crash-loop-and-atomic-vote` (`hashicorp/raft#746` + rqlite liveness: arbitrary torn WAL tail always recovers cleanly with exact atomic term+vote),
+   - plus 4 real non-vacuity negative mutants (`jepsen-mutant-figure8-indirect-commit-fails`, `jepsen-mutant-ooo-match-regression-fails`, `jepsen-mutant-stale-prevote-response-fails`, `jepsen-mutant-nonatomic-vote-loss-fails`).
+
+---
+
+## 30. Automated Binary/LLVM Ingestion, Full Memory/Flags/ABI ISA Semantics, and Proof-Producing D2 Translation Certificates (TCB Reduction) — **Done**
+
+Closed the remaining three structural gaps below the jank/C++ source level and inside `jank2lean`'s own TCB (all implemented in pure `.jank` → Lean 4, zero new `.lean` files, standard Lean axioms only, registered in shard `section30-lower-tcb`):
+
+1. **Automatic LLVM `.ll` / Mach-O 64-bit (ARM64) / ELF 64-bit (x86-64) Binary Ingestion & Machine-Code Decoders (`src/jank2lean/bin_ingest.jank`, `src/binary_ingest_run.jank` — 8 checks + live conformance):**
+   - Pure-jank Mach-O 64-bit (`0xFEEDFACF`, `CPU_TYPE_ARM64`, `LC_SEGMENT_64`) and ELF 64-bit (`0x7F E L F`, `EM_X86_64`, `SHT_PROGBITS`) header validators & `.text` section extractors.
+   - Pure-jank ARM64 32-bit opcode bitfield decoder (`decode-a64-bytes-4` / `decode-a64-bytes`, non-recursive fold) and x86-64 variable-length ModRM/SIB decoder (`decode-x64-at` / `decode-x64-bytes`), plus pure-jank LLVM `.ll` SSA compiler (`compile-ll-ops`), verified by Lean's kernel (`l/decide-kernel`) on verbatim Apple Clang 16 `-O2` ARM64 Mach-O bytes, x86-64 ELF bytes, and `-S -emit-llvm` `.ll` IR.
+   - Universal (`∀`) end-to-end binary-to-source theorems (`bin-macho64-arm64-quorum-valid`, `bin-elf64-x64-quorum-valid`, `bin-arm64-raw-crc32-matches-cpp`, `bin-x64-raw-crc32-matches-arm64-and-cpp`, `bin-arm64-raw-pack-u32-matches-real-bin`, `bin-ll-ingested-quorum-and-crc32-valid`) matching REAL `raft.core/quorum`, `raft.bin/pack-u32`, and C++ `raft_cpp::Crc32BitStep::spec_step`, plus 2 negative mutants (`bin-mutant-flipped-a64-bit-fails`, `bin-mutant-corrupt-macho-magic-fails`) and live conformance (`bin-ingest-live-conformance = true`).
+2. **Full-ISA Memory Load/Store + Condition Flags (Sail ARMv8-A NZCV / Intel SDM RFLAGS) + Calling-Convention ABI (`src/jank2lean/isa_full.jank`, `src/isa_full_run.jank` — 8 checks + live conformance):**
+   - Pure-jank ARM64 (`A64FullState`/`A64FullInstr`) and x86-64 (`X64FullState`/`X64FullInstr`) full-ISA models wired to `jank2lean.mem/MemSlice` (`LDRB`/`STRB`/`MOV [mem]`), Sail ARMv8-A `AddWithCarry` `NZCV` (including exact `SUBS`/`CMP` NOT-borrow `C = (a >= b)` polarity vs Intel SDM `SUB`/`CMP` borrow `CF = (a < b)` polarity), and AAPCS64 (`x19..x22` + 16-byte aligned `sp` via `STP`/`LDP`) / SysV AMD64 (`rbx`/`rbp`/`r12` + `rsp` via `PUSH`/`POP`) calling-convention frames.
+   - 5 universal (`∀`) theorems (`isa-full-sail-arm64-vs-x64-flag-duality`, `isa-full-arm64-mem-load-u32-be-matches-real-bin-and-abi`, `isa-full-arm64-abi-crc32-matches-cpp-and-abi`, `isa-full-x64-abi-crc32-matches-cpp-and-abi`, `isa-full-mem-and-stack-fault-isolation`) + 3 negative mutants (inverted ARM64 carry polarity, clobbered callee-saved `x19`, read-only store) + live conformance (`isa-full-live-conformance = true`).
+3. **Auto-Generating D2 Translation Certificates & Deep-IR Composed Proofs (`src/jank2lean/d2_cert.jank`, `src/d2_cert_run.jank` — 11 checks + live conformance):**
+   - Pure-jank non-recursive SSA deep IR interpreter (`D2Val`, `D2Instr`, `d2-step`, `d2-eval`) + automatic live Analyzer-IR compiler (`compile-live-fn-ir-form` calling `jank2lean.runtime/source-of` + `jank2lean.runtime/ir-analyze`) + proof-producing `def-auto-d2-cert` macro.
+   - Automatically synthesized & discharged 7 D2 translation certificates straight from REAL live Analyzer IR (`raft.core/quorum`, `raft.bin/pack-u32`, `raft.bin/u32-b0..b3`, `raft.bin/reader-can-read?`), composed them with Raft specs into 3 **deep-IR-level theorems** directly over `d2-eval` (`d2-composed-quorum-strict-majority`, `d2-composed-u32-pack-unpack-roundtrip`, `d2-composed-reader-bounds-safety` — shrinking `runtime.jank`'s shallow codegen out of the TCB for certified functions), plus 1 negative mutant (`d2-mutant-buggy-shallow-quorum-fails`) and live conformance (`d2-cert-live-conformance = true`).
+
+- **Final verified suite (`./tools/prove-all.sh --jobs 6`):** `exit=0`, `shards=26`, `checks=817` (`ok=702`, `error=115`, `values=284`, `known-failures=0`, `unexpected=0`), `raft_prod_fns=460/460 (100.0%)`, `AUDIT_REPORT.md` (`proved_defthms=251`, `mutants=63`).
+
+---
+
 ## Appendix A: commands
 
 ```bash

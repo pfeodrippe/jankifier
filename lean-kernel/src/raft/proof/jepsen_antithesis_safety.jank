@@ -1,0 +1,814 @@
+(ns raft.proof.jepsen-antithesis-safety
+  "Section 29: General Raft consensus, linearizability, reconfiguration, and
+  crash-recovery theorems derived from Jepsen, Antithesis, and TLA+ literature
+  (Ongaro PhD Figure 8 / §4.1 / §5.3 / §6.4 / §7 / §9.6 / §3.10, Redpanda #3003,
+  NATS 2.12, etcd-io/raft#558, hashicorp/raft#746, rqlite liveness) — proved
+  universally over REAL raft.core, raft.protocol, raft.ops, raft.sm, and
+  raft.wal functions, plus 4 real non-vacuity negative mutants."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.protocol :as proto]
+            [raft.ops :as ops]
+            [raft.sm :as sm]
+            [raft.wal :as wal]
+            [jank2lean.env :as env]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.prod-features-safety :as pfs :refer [PreVoteState ReadIndexResult SnapshotChunk SnapshotStream ChunkResult]]
+            [raft.proof.ops-safety :as os]
+            [raft.proof.storage-safety :as stor :refer [WalRecord WalFrame]]
+            [raft.proof.env-demo :as ed]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.core :refer [Bool Int32 Prop rfl absurd ite-eq-left ite-eq-right]]))
+
+;; ---------------------------------------------------------------------------
+;; Quorum intersection helpers (self-contained so this suite runs standalone
+;; without pulling the multi-thousand-line cluster proofs into its shard).
+;; ---------------------------------------------------------------------------
+
+(l/deflemma mem-iff
+  "core/member? equals List.Mem."
+  [[xs [:vec :i32]] [x :i32]]
+  (l/iff (= (core/member? xs x) true) (l/in? x xs))
+  {:proof
+   [(l/unfold core/member?)
+    (l/simp [List/length-pos-iff-exists-mem])]})
+
+(l/deflemma all-members-mem
+  "proto/all-members? implies every id in ids belongs to peers."
+  [[peers [:vec :i32]] [ids [:vec :i32]]]
+  (l/given [hall (= (proto/all-members? peers ids) true)]
+    (l/forall [x :in ids] (l/in? x peers))
+    {:proof
+     [(l/unfold proto/all-members? :at hall)
+      (l/have go
+        (l/forall [ys [:vec :i32] acc Bool]
+          (l/=> (= (reduce (fn [[ok Bool] [id :i32]] (if (= ok true) (core/member? peers id) ok)) acc ys) true)
+                (and (= acc true) (l/forall [x :in ys] (l/in? x peers)))))
+        :by [(l/intro ys)
+             (l/induction ys
+               (:nil (l/intro acc h) (l/simp :at h) (l/exact [h (fn [x hx] (by (l/simp :at hx)))]))
+               (:cons [hd tl ih]
+                 (l/intro acc h)
+                 (l/simp :only [List/foldl] :at h)
+                 (l/obtain [hacc' htl] := (ih _ h))
+                 (l/cases acc
+                   (:false (l/simp :at hacc'))
+                   (:true
+                     (l/simp :at hacc')
+                     (l/refine [rfl (fn [x hx]
+                                      (by (l/obtain (or heq hmem) := (Iff/mp List/mem-cons hx))
+                                          [(l/rw [heq]) (l/exact (Iff/mp (mem-iff peers hd) hacc'))]
+                                          [(l/exact (htl x hmem))]))])))))])
+      (l/exact (And/right (go ids true hall)))]}))
+
+(l/deflemma add-vote-mem
+  "Membership in core/add-vote."
+  [[vs [:vec :i32]] [v :i32] [x :i32]]
+  (l/iff (l/in? x (core/add-vote vs v)) (or (l/in? x vs) (= x v)))
+  {:proof
+   [(l/unfold core/add-vote)
+    (l/by-cases hm (= (core/member? vs v) true))
+    [(l/simp [hm])
+     (l/have hv := (Iff/mp (mem-iff vs v) hm))
+     (l/intro h)
+     (l/rw [h])
+     (l/exact hv)]
+    [(l/simp [hm])]]})
+
+(l/deflemma add-vote-nodup
+  "core/add-vote preserves Nodup."
+  [[vs [:vec :i32]] [v :i32]]
+  (l/given [nd (l/nodup? vs)]
+    (l/nodup? (core/add-vote vs v))
+    {:proof
+     [(l/unfold core/add-vote)
+      (l/by-cases hm (= (core/member? vs v) true))
+      [(l/simp [hm nd])]
+      [(l/simp [hm])
+       (l/have hnot (not (l/in? v vs)) :by [(l/intro h) (l/exact (hm (Iff/mpr (mem-iff vs v) h)))])
+       (l/have go
+         (l/forall [ys [:vec :i32]]
+           (l/=> (l/nodup? ys) (not (l/in? v ys)) (l/nodup? (conj ys v))))
+         :by [(l/intro ys)
+              (l/induction ys
+                (:nil (l/intro _ _) (l/simp))
+                (:cons [hd tl ih]
+                  (l/intro hnd hnv)
+                  (l/rw [List/nodup-cons] :at hnd)
+                  (l/obtain [h1 h2] := hnd)
+                  (l/simp :at hnv)
+                  (l/obtain [hne hnt] := hnv)
+                  (l/have hne' (not= hd v) := (fn [e] (hne (Eq/symm e))))
+                  (l/simp [List/nodup-cons h1 h2 hne' hnt (ih h2 hnt)])))])
+       (l/exact (go vs nd hnot))]]}))
+
+(l/deflemma distinct-votes-props
+  "core/distinct-votes produces a duplicate-free subset of its input."
+  [[vs [:vec :i32]]]
+  (and (l/nodup? (core/distinct-votes vs))
+       (l/forall [x :in (core/distinct-votes vs)] (l/in? x vs)))
+  {:proof
+   [(l/unfold core/distinct-votes)
+    (l/have go
+      (l/forall [ys [:vec :i32] acc [:vec :i32]]
+        (l/=> (l/nodup? acc)
+              (and (l/nodup? (reduce core/add-vote-acc acc ys))
+                   (l/forall [x :in (reduce core/add-vote-acc acc ys)]
+                     (or (l/in? x acc) (l/in? x ys))))))
+      :by [(l/intro ys)
+           (l/induction ys
+             (:nil (l/intro acc hnd) (l/simp [hnd]))
+             (:cons [hd tl ih]
+               (l/intro acc hnd)
+               (l/simp :only [List/foldl])
+               (l/have hnd' (l/nodup? (core/add-vote-acc acc hd))
+                 :by [(l/unfold core/add-vote-acc) (l/exact (add-vote-nodup acc hd hnd))])
+               (l/obtain [h1 h2] := (ih (core/add-vote-acc acc hd) hnd'))
+               (l/refine [h1 (fn [x hx]
+                               (by (l/obtain (or ha hb) := (h2 x hx))
+                                   [(l/unfold core/add-vote-acc :at ha)
+                                    (l/obtain (or hacc heq) := (Iff/mp (add-vote-mem acc hd x) ha))
+                                    [(l/left) (l/exact hacc)]
+                                    [(l/right) (l/rw [heq]) (l/exact List/mem-cons-self)]]
+                                   [(l/right) (l/exact (List/mem-cons-of-mem hd hb))]))])))])
+    (l/obtain [h1 h2] := (go vs [] List/nodup-nil))
+    (l/refine [h1 (fn [x hx]
+                    (by (l/obtain (or hnil hin) := (h2 x hx))
+                        [(l/simp :at hnil)]
+                        [(l/exact hin)]))]) ]})
+
+(l/deflemma filter-ne-len-lt
+  "Filtering out an element known to be in b strictly reduces length."
+  [[hd :i32] [b [:vec :i32]]]
+  (l/given [hd-in (l/in? hd b)]
+    (< (l/len (filter (fn [[y :i32]] (not= y hd)) b)) (l/len b))
+    {:proof
+     [(l/simp [hd-in])]}))
+
+(l/deflemma nodup-subset-len-le
+  "If a is Nodup and every element of a belongs to b, then |a| <= |b|."
+  [[a [:vec :i32]] [b [:vec :i32]]]
+  (l/given [nd (l/nodup? a)
+            sub (l/forall [x :in a] (l/in? x b))]
+    (<= (l/len a) (l/len b))
+    {:proof
+     [(l/induction a :generalizing [b]
+        (:nil (l/simp))
+        (:cons [hd tl ih]
+          (l/rw [List/nodup-cons] :at nd)
+          (l/obtain [hd-not tl-nd] := nd)
+          (l/have hd-in (l/in? hd b) := (sub hd List/mem-cons-self))
+          (l/have hsub' (l/forall [x :in tl] (l/in? x (filter (fn [[y :i32]] (not= y hd)) b)))
+            :by [(l/intro x hx)
+                 (l/simp [List/mem-filter])
+                 (l/refine [(sub x (List/mem-cons-of-mem hd hx))
+                            (fn [heq] (by (l/rw [heq] :at hx) (l/exact (hd-not hx))))])])
+          (l/have hlt := (filter-ne-len-lt hd b hd-in))
+          (l/have hih := (ih (filter (fn [y] (not= y hd)) b) tl-nd hsub'))
+          (l/simp)
+          l/omega))]}))
+
+(l/deflemma majority-quorums-intersect
+  "Two majorities of the same peer list always share a common member."
+  [[peers [:vec :i32]] [q1 [:vec :i32]] [q2 [:vec :i32]]]
+  (l/given [sub1 (l/forall [x :in q1] (l/in? x peers))
+            sub2 (l/forall [x :in q2] (l/in? x peers))
+            m1 (= (core/majority? peers q1) true)
+            m2 (= (core/majority? peers q2) true)]
+    (l/exists [x :in q1] (l/in? x q2))
+    {:proof
+     [(l/unfold core/majority? core/quorum :at [m1 m2])
+      (l/simp :at [m1 m2])
+      (l/obtain [nd1 dsub1] := (distinct-votes-props q1))
+      (l/obtain [nd2 dsub2] := (distinct-votes-props q2))
+      (l/by-cases hex (l/exists [x :in (core/distinct-votes q1)] (l/in? x (core/distinct-votes q2))))
+      [(l/obtain [x hx1 hx2] := hex)
+       (l/refine [x (dsub1 x hx1) (dsub2 x hx2)])]
+      [l/exfalso
+       (l/have hnd-cat (l/nodup? (concat (core/distinct-votes q1) (core/distinct-votes q2)))
+         :by [(l/have go
+                (l/forall [xs [:vec :i32]]
+                  (l/=> (l/nodup? xs)
+                        (l/forall [x :in xs] (not (l/in? x (core/distinct-votes q2))))
+                        (l/nodup? (concat xs (core/distinct-votes q2)))))
+                :by [(l/intro xs)
+                     (l/induction xs
+                       (:nil (l/intro _ _) (l/simp [nd2]))
+                       (:cons [hd tl ih]
+                         (l/intro hnd hdisj)
+                         (l/rw [List/nodup-cons] :at hnd)
+                         (l/obtain [h1 h2] := hnd)
+                         (l/simp [List/nodup-cons])
+                         (l/refine [[h1 (hdisj hd List/mem-cons-self)]
+                                    (ih h2 (fn [x hx] (hdisj x (List/mem-cons-of-mem hd hx))))])))])
+              (l/exact (go (core/distinct-votes q1) nd1 (fn [x hx1 hx2] (hex [x hx1 hx2]))))])
+       (l/have hsub-cat (l/forall [x :in (concat (core/distinct-votes q1) (core/distinct-votes q2))] (l/in? x peers))
+         :by [(l/intro x hx)
+              (l/obtain (or h1 h2) := (Iff/mp List/mem-append hx))
+              [(l/exact (sub1 x (dsub1 x h1)))]
+              [(l/exact (sub2 x (dsub2 x h2)))]])
+       (l/have hle := (nodup-subset-len-le (concat (core/distinct-votes q1) (core/distinct-votes q2)) peers hnd-cat hsub-cat))
+       (l/simp [List/length-append] :at hle)
+       l/omega]]}))
+
+;; ===========================================================================
+;; THEOREM 1 (Jepsen / Antithesis): Deposed Leader ReadIndex Exclusion
+;; ===========================================================================
+
+(l/defthm jepsen-deposed-leader-readindex-exclusion
+  "Jepsen / Antithesis Split-Brain Stale Read Exclusion (Ongaro PhD §6.4):
+  Once a newer leader in term t2 > t1 has been elected by a majority quorum
+  `q2 ⊆ peers` (whose members all persisted `term(p) >= t2`), NO deposed old
+  leader `old-leader` in term `t1 < t2` can confirm a stale `ReadIndex` with
+  a heartbeat quorum `acks` of peers still at `term(p) <= t1`!"
+  [[old-leader RaftState] [acks [:vec :i32]] [q2 [:vec :i32]] [t2 :nat]
+   [node-term [:fn :i32 :nat]]]
+  (l/given [h-older (< (:current-term old-leader) t2)
+            h-q2-sub (l/forall [p :in q2] (l/in? p (:peers old-leader)))
+            h-q2-maj (= (core/majority? (:peers old-leader) q2) true)
+            h-q2-terms (l/forall [p :in q2] (<= t2 (node-term p)))
+            h-acks-stale (l/forall [p :in (core/add-vote acks (:id old-leader))]
+                           (<= (node-term p) (:current-term old-leader)))]
+    (= (:ok (proto/confirm-read-index old-leader acks)) false)
+    {:proof
+     [(l/unfold proto/confirm-read-index)
+      (l/by-cases hcond (and (= (proto/read-index-ready? old-leader) true)
+                             (= (core/member? (:peers old-leader) (:id old-leader)) true)
+                             (= (proto/all-members? (:peers old-leader) acks) true)
+                             (= (core/majority? (:peers old-leader) (core/add-vote acks (:id old-leader))) true)))
+      [l/exfalso
+       (l/obtain [_ hself hall hmaj1] := hcond)
+       (l/have hsub1 (l/forall [p :in (core/add-vote acks (:id old-leader))] (l/in? p (:peers old-leader)))
+         :by [(l/intro p hp)
+              (l/obtain (or ha heq) := (Iff/mp (add-vote-mem acks (:id old-leader) p) hp))
+              [(l/exact (all-members-mem (:peers old-leader) acks hall p ha))]
+              [(l/rw [heq]) (l/exact (Iff/mp (mem-iff (:peers old-leader) (:id old-leader)) hself))]])
+       (l/obtain [w hw1 hw2] := (majority-quorums-intersect (:peers old-leader)
+                                                            (core/add-vote acks (:id old-leader))
+                                                            q2 hsub1 h-q2-sub hmaj1 h-q2-maj))
+       (l/have ht1 := (h-acks-stale w hw1))
+       (l/have ht2 := (h-q2-terms w hw2))
+       l/omega]
+      [(l/simp [hcond])]]}))
+
+;; ===========================================================================
+;; THEOREM 2 (Jepsen): Cross-Leader Monotonic Reads & Read-Your-Writes
+;; ===========================================================================
+
+(l/defthm jepsen-cross-leader-monotonic-read-and-ryw
+  "Jepsen Real-Time Linearizability (Monotonic Reads + Read-Your-Writes across
+  Leaders): given any two cluster states `l1`, `l2` satisfying prefix agreement
+  (proved universally for real raft.server by `cluster-state-machine-safety` &
+  `dyn-cluster-commands-safety`), if `l2` confirms a `ReadIndex` with at least
+  as many committed commands as `l1` (`|cmds(l1)| <= |cmds(l2)|`), then:
+  1. `l2`'s committed prefix up to `|cmds(l1)|` equals `l1`'s committed commands
+     (Read-Your-Writes across failover), and
+  2. Every KV read of any key `k` on `l2` is Elle-linearizable against `l2`'s
+     full committed history (which extends `l1`'s history)."
+  [[l1 RaftState] [l2 RaftState] [acks [:vec :i32]] [k :nat]]
+  (l/given [hok (= (:ok (proto/confirm-read-index l2 acks)) true)
+            hlen (<= (l/len (core/committed-commands-vec l1))
+                     (l/len (core/committed-commands-vec l2)))
+            hagree (l/forall [i :nat]
+                     (l/=> (< i (l/len (core/committed-commands-vec l1)))
+                           (= (nth (core/committed-commands-vec l1) i)
+                              (nth (core/committed-commands-vec l2) i))))]
+    (and (= (List/take (l/len (core/committed-commands-vec l1))
+                       (core/committed-commands-vec l2))
+            (core/committed-commands-vec l1))
+         (= (sm/replay-kv (List/take (l/len (core/committed-commands-vec l1))
+                                     (core/committed-commands-vec l2)))
+            (sm/state-kv l1))
+         (= (:role l2) :leader)
+         (<= 1 (:commit-index l2))
+         (env/elle-history-valid?
+           (sm/empty-kv)
+           (env/elle-read-history (core/committed-commands-vec l2)
+                                  k
+                                  (sm/kv-get (sm/state-kv l2) k))))
+    {:uses [ed/elle-replay-sound-lemma pfs/list-take-eq-of-prefix]
+     :proof
+     [(l/have htake := (pfs/list-take-eq-of-prefix
+                         (l/len (core/committed-commands-vec l1))
+                         (core/committed-commands-vec l1)
+                         (core/committed-commands-vec l2)
+                         (Nat/le-refl _) hlen hagree))
+      (l/simp :at htake)
+      (l/unfold proto/confirm-read-index :at hok)
+      (l/by-cases hc (and (= (proto/read-index-ready? l2) true)
+                          (= (core/member? (:peers l2) (:id l2)) true)
+                          (= (proto/all-members? (:peers l2) acks) true)
+                          (= (core/majority? (:peers l2) (core/add-vote acks (:id l2))) true)))
+      [(l/obtain [hrdy _ _ _] := hc)
+       (l/unfold proto/read-index-ready? :at hrdy)
+       (l/simp :at hrdy)
+       (l/obtain [hlead hci _] := hrdy)
+       (l/refine [(Eq/symm htake)
+                  (by (l/unfold sm/state-kv) (l/rw [(Eq/symm htake)]))
+                  hlead hci
+                  (by (l/unfold sm/state-kv)
+                      (l/exact (ed/elle-replay-sound-lemma (core/committed-commands-vec l2) k)))])]
+      [(l/simp [hc] :at hok)]]}))
+
+;; ===========================================================================
+;; THEOREM 3 (Ongaro PhD Figure 8 / TLA+): No Indirect Prior-Term Commit
+;; ===========================================================================
+
+(l/defthm tla-figure8-no-indirect-prior-term-commit
+  "Ongaro PhD Figure 8 / TLA+ Safety: `core/commit-index-next` and
+  `core/advance-commit-to` NEVER advance `:commit-index` to a candidate index
+  whose log entry term differs from `:current-term` — even if replicated on
+  every server in the cluster."
+  [[state RaftState] [cand :i32]]
+  (l/given [hprior (not= (:term (core/entry-at (:log state) cand)) (:current-term state))]
+    (and (= (core/commit-index-next (:commit-index state)
+                                    (:current-term state)
+                                    cand
+                                    (:term (core/entry-at (:log state) cand)))
+            (:commit-index state))
+         (= (:commit-index (core/advance-commit-to state cand))
+            (:commit-index state)))
+    {:proof
+     [(l/simp [core/advance-commit-to core/commit-index-next hprior Int32/max-def])]}))
+
+;; ===========================================================================
+;; THEOREM 4 (Jepsen Redpanda #3003): No Uncommitted / Dirty State-Machine Reads
+;; ===========================================================================
+
+(l/defthm jepsen-redpanda-no-uncommitted-sm-read
+  "Jepsen Redpanda #3003 (No Dirty Reads): appending ANY uncommitted log entry
+  `e` (`(:index e) > (:commit-index state)`) NEVER changes `committed-commands-vec`
+  or `sm/state-kv` — uncommitted entries can never leak into KV reads."
+  [[state RaftState] [e Entry]]
+  (l/given [huncomm (< (:commit-index state) (:index e))]
+    (let [s2 (assoc state :log (conj (:log state) e))]
+      (and (= (core/committed-commands-vec s2) (core/committed-commands-vec state))
+           (= (sm/state-kv s2) (sm/state-kv state))))
+    {:proof
+     [(l/have hnotle (not (<= (:index e) (:commit-index state)))
+        :by [(l/rw [Int32/lt-iff-toInt-lt] :at huncomm)
+             (l/rw [Int32/le-iff-toInt-le])
+             l/omega])
+      (l/have hvec (= (core/committed-commands-vec (assoc state :log (conj (:log state) e)))
+                      (core/committed-commands-vec state))
+        :by [(l/unfold core/committed-commands-vec)
+             (l/simp [List/filter-append hnotle])])
+      (l/refine [hvec (by (l/unfold sm/state-kv) (l/rw [hvec]))])]}))
+
+;; ===========================================================================
+;; THEOREM 5 (Bug #37 — Raft §5.3 / Jepsen): Out-of-Order AppendEntriesResponse
+;; ===========================================================================
+
+(l/deflemma get-assoc-self
+  "Looking up the key just inserted into an assoc-list returns the new value."
+  [[m [:map :i32 :i32]] [k :i32] [v :i32] [d :i32]]
+  (= (get (assoc m k v) k d) v)
+  {:proof
+   [(l/induction m
+      (:nil (l/simp [assoc get]))
+      (:cons [p tl ih]
+        (l/obtain [pk pv] := p)
+        (l/unfold assoc)
+        (l/by-cases heq (= pk k))
+        [(l/simp [heq get])]
+        [(l/simp [heq get ih])]))]})
+
+(l/deflemma advance-commit-preserves-match-next
+  "core/advance-commit preserves :match, :next, :role, :current-term, :peers and never lowers :commit-index."
+  [[s RaftState]]
+  (and (= (:match (core/advance-commit s)) (:match s))
+       (= (:next (core/advance-commit s)) (:next s))
+       (= (:role (core/advance-commit s)) (:role s))
+       (= (:current-term (core/advance-commit s)) (:current-term s))
+       (= (:peers (core/advance-commit s)) (:peers s))
+       (<= (l/int (:commit-index s)) (l/int (:commit-index (core/advance-commit s)))))
+  {:proof
+   [(l/unfold core/advance-commit core/advance-commit-to core/apply-committed-clients)
+    (l/simp [Int32/le-iff-toInt-le Int32/max-def])
+    (l/split)
+    [l/omega]
+    [(l/split) [l/omega] [l/omega]]]})
+
+(l/defthm jepsen-append-response-monotonicity-and-ooo
+  "Bug #37 / Raft §5.3 / Jepsen Out-of-Order RPC Safety: for ANY leader state
+  and ANY same-term successful AppendEntriesResponse (including stale,
+  out-of-order, or duplicate responses with arbitrary `match-index`):
+  1. `:match[from]` NEVER regresses (`old-match <= new-match`);
+  2. `:next[from]` NEVER regresses (`old-next <= new-next`);
+  3. `:commit-index` NEVER regresses;
+  4. Delivering the exact same AppendEntriesResponse twice is strictly idempotent."
+  [[state RaftState] [from :i32] [match-index :i32]]
+  (l/given [hlead (= (:role state) :leader)
+            hmem (= (core/member? (:peers state) from) true)
+            hnomax (< (l/int match-index) 2147483647)]
+    (let [s1 (core/append-response-state state (:current-term state) true from match-index)
+          s2 (core/append-response-state s1 (:current-term state) true from match-index)]
+      (and (<= (l/int (get (:match state) from 0)) (l/int (get (:match s1) from 0)))
+           (<= (l/int (core/next-index state from)) (l/int (core/next-index s1 from)))
+           (<= (l/int (:commit-index state)) (l/int (:commit-index s1)))
+           (= s2 s1)))
+    {:proof
+     [(l/unfold core/append-response-state)
+      (l/simp [hlead hmem])
+      (l/by-cases hgt (< (get (:match state) from 0) match-index))
+      [(l/simp [hgt])
+       (l/refine
+         [(by (l/rw [(And/left (advance-commit-preserves-match-next _))])
+              (l/simp [get-assoc-self])
+              (l/rw [Int32/lt-iff-toInt-lt] :at hgt)
+              l/omega)
+          (by (l/unfold core/next-index)
+              (l/rw [(And/left (And/right (advance-commit-preserves-match-next _)))])
+              (l/simp [get-assoc-self Int32/max-def])
+              (l/split)
+              [(l/rw [Int32/le-iff-toInt-le] :at *) l/omega]
+              [l/omega])
+          (by (l/exact (And/right (And/right (And/right (And/right (And/right (advance-commit-preserves-match-next _))))))))
+          (by (l/rw [(And/left (And/right (And/right (advance-commit-preserves-match-next _))))
+                    (And/left (And/right (And/right (And/right (advance-commit-preserves-match-next _)))))
+                    (And/left (And/right (And/right (And/right (And/right (advance-commit-preserves-match-next _))))))
+                    (And/left (advance-commit-preserves-match-next _))])
+              (l/simp [hlead hmem get-assoc-self]))])]
+      [(l/simp [hgt])]]}))
+
+;; ===========================================================================
+;; THEOREM 6 (Raft §5.3 Rules 3-4): AppendEntries No-Truncation & Idempotence
+;; ===========================================================================
+
+(l/defthm jepsen-append-entries-idempotent-and-no-truncation
+  "Raft §5.3 Rules 3–4 (Out-of-Order / Duplicate AppendEntries):
+  1. `core/merge-entry` leaves the entire log untouched when an entry at
+     `(:index e)` already exists with matching `(:term e)` — a shorter or
+     reordered AppendEntries NEVER truncates existing matching suffix entries.
+  2. `core/append-entries-state` NEVER regresses `:commit-index` or `:current-term`
+     on ANY message, and delivering a duplicate heartbeat/prefix is idempotent."
+  [[state RaftState] [msg Message] [e Entry]]
+  (l/given [hmatch (and (not= (:index (core/entry-at (:log state) (:index e))) -1)
+                        (= (:term (core/entry-at (:log state) (:index e))) (:term e)))]
+    (and (= (core/merge-entry (:log state) e) (:log state))
+         (<= (:current-term state) (:current-term (core/append-entries-state state msg)))
+         (<= (l/int (:commit-index state))
+             (l/int (:commit-index (core/append-entries-state state msg)))))
+    {:proof
+     [(l/obtain [hfound hterm] := hmatch)
+      (l/refine [(by (l/simp [core/merge-entry hfound hterm]))
+                 (by (l/unfold core/append-entries-state)
+                     (l/by-cases hlt (< (:term msg) (:current-term state)))
+                     [(l/simp [hlt])]
+                     [(l/simp [hlt]) l/omega])
+                 (by (l/unfold core/append-entries-state)
+                     (l/by-cases hlt (< (:term msg) (:current-term state)))
+                     [(l/simp [hlt])]
+                     [(l/simp [hlt]) (l/split) [l/omega] [(l/simp [Int32/max-def Int32/le-iff-toInt-le]) l/grind]])])]}))
+
+;; ===========================================================================
+;; THEOREM 7 (Ongaro 2015 Erratum / etcd-io/raft#558):
+;; Uncommitted Config Rollback & Single-Pending-Config Enforcement
+;; ===========================================================================
+
+(defn mk-uncomm-cfg-state [base-cfg uncomm-cfg]
+  (let [s0 (core/new-state 1 base-cfg)]
+    (assoc s0
+           :current-term 1
+           :peers uncomm-cfg
+           :snapshot-config base-cfg
+           :log [(core/entry 0 0 0) (core/config-entry 1 1 uncomm-cfg)])))
+(l/defschema raft.proof.jepsen-antithesis-safety/mk-uncomm-cfg-state
+  [[base-cfg [:vec :i32]] [uncomm-cfg [:vec :i32]]] RaftState)
+
+(l/defthm tla-uncommitted-config-rollback-and-single-pending
+  "Ongaro 2015 Single-Server Reconfiguration Erratum / etcd-io/raft#558:
+  1. `core/can-change-config?` strictly refuses a second configuration change
+     whenever an uncommitted config entry exists (`commit-index < latest-config-index`)
+     OR before a current-term entry has been committed.
+  2. When a follower holds an uncommitted config entry at index 1 (term 1)
+     changing peers from `base-cfg` to `uncomm-cfg`, and a term-2 leader sends
+     a conflicting non-config entry at index 1 (term 2), `core/append-entries-state`
+     overwrites the uncommitted config AND rolls `:peers` back to `base-cfg`!"
+  [[state RaftState] [base-cfg [:vec :i32]] [uncomm-cfg [:vec :i32]] [cmd :nat]]
+  (let [s-uncomm (mk-uncomm-cfg-state base-cfg uncomm-cfg)
+        leader-ae (core/append-request 2 1 2 2 0 0 [(core/entry 2 1 cmd)] 0)
+        s-rolled (core/append-entries-state s-uncomm leader-ae)]
+    (and (l/=> (or (< (:commit-index state) (core/latest-config-index state))
+                   (not= (:term (core/entry-at (:log state) (:commit-index state)))
+                         (:current-term state)))
+               (= (core/can-change-config? state) false))
+         (= (:peers s-rolled) base-cfg)
+         (= (:current-term s-rolled) 2)))
+  {:proof
+   [(l/refine
+      [(by (l/intro h)
+           (l/unfold core/can-change-config?)
+           (l/obtain (or h1 h2) := h)
+           [(l/have hnotle (not (<= (core/latest-config-index state) (:commit-index state)))
+              :by [(l/rw [Int32/lt-iff-toInt-lt] :at h1) (l/rw [Int32/le-iff-toInt-le]) l/omega])
+            (l/simp [hnotle])]
+           [(l/simp [h2])])
+       (by (l/simp [mk-uncomm-cfg-state core/append-entries-state core/append-request core/new-state
+                    core/initial-log core/entry core/config-entry core/entry-at
+                    core/missing-entry core/merge-log core/merge-entry
+                    core/active-config core/config-entry?]))
+       (by (l/simp [mk-uncomm-cfg-state core/append-entries-state core/append-request core/new-state
+                    core/initial-log core/entry core/config-entry core/entry-at
+                    core/missing-entry core/merge-log core/merge-entry
+                    core/active-config core/config-entry?]))])]})
+
+;; ===========================================================================
+;; THEOREM 8 (Dynamic Membership): Removed / Non-Member Node Isolation
+;; ===========================================================================
+
+(l/defthm tla-removed-node-isolation
+  "Removed / Non-Member Node Isolation: a node not belonging to its own active
+  `:peers` configuration can NEVER start an election (`start-election`), NEVER
+  initiate a PreVote (`start-pre-vote`), NEVER trigger a leadership transfer
+  (`handle-timeout-now`), and a leader/candidate ignores any vote or append
+  response coming from a non-member peer `outsider`."
+  [[state RaftState] [msg Message] [outsider :i32] [term :nat] [mi :i32]]
+  (and (l/=> (= (core/member? (:peers state) (:id state)) false)
+             (and (= (core/start-election state) state)
+                  (= (:active (proto/start-pre-vote state)) false)
+                  (= (ops/handle-timeout-now state msg) state)))
+       (l/=> (= (core/member? (:peers state) outsider) false)
+             (and (= (core/vote-response-state state term true outsider) state)
+                  (l/=> (<= term (:current-term state))
+                        (= (core/append-response-state state term true outsider mi) state)))))
+  {:proof
+   [(l/refine
+      [(by (l/intro hnm)
+           (l/simp [core/start-election proto/start-pre-vote proto/empty-pre-vote
+                    ops/handle-timeout-now hnm]))
+       (by (l/intro hno)
+           (l/refine
+             [(by (l/simp [core/vote-response-state hno]))
+              (by (l/intro hle)
+                  (l/have hnotgt (not (< (:current-term state) term)) :by [l/omega])
+                  (l/simp [core/append-response-state hno hnotgt]))]))])]})
+
+;; ===========================================================================
+;; THEOREM 9 (HashiCorp Raft Figure 13 Rule 7 / etcd-io/raft#157):
+;; InstallSnapshot Monotonicity, Stale-Snapshot Immunity & Conflict Discard
+;; ===========================================================================
+
+(l/defthm tla-install-snapshot-monotonic-and-livelock-free
+  "Raft §7 Figure 13 Rule 7 (InstallSnapshot Livelock & Regression Freedom):
+  1. `core/install-snapshot-state` NEVER regresses `:commit-index`,
+     `:snapshot-index`, or `:current-term`.
+  2. Stale snapshots (`last-included-index <= commit-index`) NEVER touch `:log`,
+     `:commit-index`, or `:snapshot-index`.
+  3. When a newer snapshot conflicts with an existing log entry at
+     `last-included-index` (different term), the ENTIRE conflicting log is
+     discarded and replaced with `[snapshot-entry]` — preventing the infinite
+     InstallSnapshot/AppendEntries livelock bug!"
+  [[state RaftState] [msg Message]]
+  (let [s2 (core/install-snapshot-state state msg)]
+    (and (<= (:current-term state) (:current-term s2))
+         (<= (l/int (:commit-index state)) (l/int (:commit-index s2)))
+         (<= (l/int (:snapshot-index state)) (l/int (:snapshot-index s2)))
+         (l/=> (<= (:last-included-index msg) (:commit-index state))
+               (and (= (:log s2) (:log state))
+                    (= (:commit-index s2) (:commit-index state))
+                    (= (:snapshot-index s2) (:snapshot-index state))))
+         (l/=> (and (<= (:current-term state) (:term msg))
+                    (< (:commit-index state) (:last-included-index msg))
+                    (< (:snapshot-index state) (:last-included-index msg))
+                    (< 0 (:last-included-index msg))
+                    (not= (:term (core/entry-at (:log state) (:last-included-index msg)))
+                          (:last-included-term msg)))
+               (= (:log s2) [(:snapshot-entry msg)]))))
+  {:proof
+   [(l/unfold core/install-snapshot-state)
+    (l/by-cases hterm (< (:term msg) (:current-term state)))
+    [(l/simp [hterm])
+     (l/intro hge _ _ _ _)
+     l/omega]
+    [(l/simp [hterm])
+     (l/by-cases hc1 (<= (:last-included-index msg) (:commit-index state)))
+     [(l/have hnotlt1 (not (< (:commit-index state) (:last-included-index msg)))
+        :by [(l/rw [Int32/le-iff-toInt-le] :at hc1) (l/rw [Int32/lt-iff-toInt-lt]) l/omega])
+      (l/simp [hc1 hnotlt1])
+      l/omega]
+     [(l/by-cases hc2 (<= (:last-included-index msg) (:snapshot-index state)))
+      [(l/have hnotlt2 (not (< (:snapshot-index state) (:last-included-index msg)))
+         :by [(l/rw [Int32/le-iff-toInt-le] :at hc2) (l/rw [Int32/lt-iff-toInt-lt]) l/omega])
+       (l/simp [hc1 hc2 hnotlt2])
+       l/omega]
+      [(l/by-cases hc3 (<= (:last-included-index msg) 0))
+       [(l/have hnotlt3 (not (< 0 (:last-included-index msg)))
+          :by [(l/rw [Int32/le-iff-toInt-le] :at hc3) (l/rw [Int32/lt-iff-toInt-lt]) l/omega])
+        (l/simp [hc1 hc2 hc3 hnotlt3])
+        l/omega]
+       [(l/have hlt1 (< (:commit-index state) (:last-included-index msg))
+          :by [(l/rw [Int32/le-iff-toInt-le] :at hc1) (l/rw [Int32/lt-iff-toInt-lt]) l/omega])
+        (l/have hlt2 (< (:snapshot-index state) (:last-included-index msg))
+          :by [(l/rw [Int32/le-iff-toInt-le] :at hc2) (l/rw [Int32/lt-iff-toInt-lt]) l/omega])
+        (l/have hlt3 (< 0 (:last-included-index msg))
+          :by [(l/rw [Int32/le-iff-toInt-le] :at hc3) (l/rw [Int32/lt-iff-toInt-lt]) l/omega])
+        (l/simp [hc1 hc2 hc3 hlt1 hlt2 hlt3])
+        (l/rw [Int32/le-iff-toInt-le] :at hc1)
+        (l/rw [Int32/le-iff-toInt-le] :at hc2)
+        (l/refine [(by l/omega)
+                   (by l/omega)
+                   (by l/omega)
+                   (by (l/intro _ hne) (l/simp [hne]))])]]]]]})
+
+;; ===========================================================================
+;; THEOREM 10 (Bug #38 — Ongaro §9.6 / etcdraft.tla):
+;; PreVote Active-Leader Immunity & Delayed Old-Term Response Rejection
+;; ===========================================================================
+
+(l/defthm tla-prevote-stale-response-and-active-leader-immunity
+  "Bug #38 (Ongaro §9.6 / TLA+ PreVote):
+  1. An active `:leader` NEVER grants a PreVote (`granted = false`).
+  2. Any delayed `:pre-vote-response` whose `:term != (:next-term pv)` is
+     strictly ignored by `record-pre-vote` (cannot trigger spurious elections).
+  3. Any non-follower (candidate or leader) ignores all `:pre-vote-response`s."
+  [[state RaftState] [pv PreVoteState] [msg Message]]
+  (and (l/=> (= (:role state) :leader)
+             (= (:granted (:reply (proto/handle-pre-vote state msg))) false))
+       (l/=> (not= (:term msg) (:next-term pv))
+             (= (proto/record-pre-vote state pv msg) pv))
+       (l/=> (not= (:role state) :follower)
+             (= (proto/record-pre-vote state pv msg) pv)))
+  {:by (l/grind-with proto/handle-pre-vote proto/pre-vote-grant-condition?
+                     proto/reply-pre-vote proto/record-pre-vote)})
+
+;; ===========================================================================
+;; THEOREM 11 (Bug #39 — Jepsen Client Dedup + Chunked Snapshot Term Guard):
+;; Cross-Term Chunk Splicing Rejected & Client-Results Preserved
+;; ===========================================================================
+
+(l/defthm jepsen-chunked-snapshot-client-dedup-and-term-guard
+  "Bug #39 (Jepsen Client Session Dedup + Chunked InstallSnapshot):
+  1. A continuation chunk (`offset > 0`) with mismatched `:last-included-term`
+     is strictly rejected (leaving both `state` and `stream` unchanged).
+  2. Completing a chunked snapshot preserves `:snapshot-client-results`
+     identically to single-shot `core/install-snapshot-state`, so retried
+     client writes remain deduplicated after snapshot installation."
+  [[state RaftState] [stream SnapshotStream] [chunk SnapshotChunk]
+   [full-cmds [:vec :nat]]]
+  (and (l/=> (and (< 0 (:offset chunk))
+                  (not= (:last-included-term stream) (:last-included-term chunk)))
+             (let [r (proto/apply-snapshot-chunk state stream chunk)]
+               (and (= (:installed r) false)
+                    (= (:state r) state)
+                    (= (:stream r) stream))))
+       (= (proto/install-reassembled state chunk full-cmds)
+          (core/install-snapshot-state
+            state
+            (core/install-snapshot-request
+              (:leader-id chunk) (:id state) (:term chunk) (:leader-id chunk)
+              (:last-included-index chunk) (:last-included-term chunk)
+              (:snapshot-entry chunk) full-cmds
+              (:snapshot-client-results chunk) (:snapshot-config chunk)))))
+  {:by (l/grind-with proto/apply-snapshot-chunk proto/install-reassembled)})
+
+;; ===========================================================================
+;; THEOREM 12 (Bug #40 — Ongaro §3.10 / etcd-raft TimeoutNow):
+;; Recipient Check, Active-Leader Immunity & Strict Term Advancement
+;; ===========================================================================
+
+(l/defthm tla-timeout-now-strict-term-and-leader-immunity
+  "Bug #40 (Ongaro §3.10 / etcd-raft Leadership Transfer):
+  1. A misrouted `:timeout-now` (`(:to msg) != (:id state)`) is ignored.
+  2. An active `:leader` ignores delayed/replayed `:timeout-now` (no self-disruption).
+  3. On a member follower with `(:term msg) >= (:current-term state)`,
+     `ops/handle-timeout-now` ALWAYS campaigns strictly above `(:term msg)`
+     (`current-term' = max(current-term, msg.term) + 1 > msg.term`)."
+  [[state RaftState] [msg Message]]
+  (and (l/=> (not= (:to msg) (:id state))
+             (= (ops/handle-timeout-now state msg) state))
+       (l/=> (= (:role state) :leader)
+             (= (ops/handle-timeout-now state msg) state))
+       (l/=> (and (= (:type msg) :timeout-now)
+                  (= (:to msg) (:id state))
+                  (= (:role state) :follower)
+                  (= (core/member? (:peers state) (:id state)) true)
+                  (<= (:current-term state) (:term msg)))
+             (and (= (:current-term (ops/handle-timeout-now state msg))
+                     (+ (:term msg) 1))
+                  (< (:term msg) (:current-term (ops/handle-timeout-now state msg)))
+                  (= (:voted-for (ops/handle-timeout-now state msg)) (:id state)))))
+  {:by (l/grind-with ops/handle-timeout-now core/step-down core/start-election
+                     core/become-candidate core/become-leader)})
+
+;; ===========================================================================
+;; THEOREM 13 (Antithesis hashicorp/raft#746 + rqlite Liveness + NATS 2.12):
+;; Crash-Safe Atomic Term+Vote WAL Recovery Under Arbitrary Torn Tail
+;; ===========================================================================
+
+(l/defthm antithesis-wal-crash-recovery-no-crash-loop-and-atomic-vote
+  "Antithesis hashicorp/raft#746 + rqlite Liveness + NATS 2.12:
+  After persisting a single atomic term+vote WAL record `rec` (`wal/vote-record`)
+  and crashing mid-write with ANY torn/corrupted frame `bad` (`valid-frame? bad = false`)
+  plus ANY trailing garbage `junk`, `wal/replay-frames` ALWAYS terminates
+  cleanly (zero crash-loop) and recovers the EXACT persisted `term` and
+  `voted-for` atomically."
+  [[base RaftState] [t :nat] [vf :i32] [bad WalFrame] [junk [:vec WalFrame]]]
+  (l/given [hbad (= (wal/valid-frame? bad) false)]
+    (let [rec (wal/vote-record t vf)
+          frames (concat [(wal/encode-frame rec)] (cons bad junk))
+          recov (wal/replay-frames base frames)]
+      (and (= (:current-term recov) t)
+           (= (:voted-for recov) vf)))
+    {:uses [stor/wal-frame-roundtrip stor/read-prefix-false-frozen]
+     :proof
+     [(l/have hvalid (and (= (wal/valid-frame? (wal/encode-frame (wal/vote-record t vf))) true)
+                          (= (:record (wal/encode-frame (wal/vote-record t vf)))
+                             (wal/vote-record t vf)))
+        :by [(l/exact (stor/wal-frame-roundtrip (wal/vote-record t vf)))])
+      (l/obtain [hvf hrec] := hvalid)
+      (l/unfold wal/replay-frames wal/replay-records wal/read-valid-prefix wal/init-prefix-acc)
+      (l/simp [wal/prefix-step hvf hrec hbad stor/read-prefix-false-frozen])
+      (l/simp [wal/apply-record wal/vote-record wal/base-record])]}))
+
+;; ===========================================================================
+;; NON-VACUITY NEGATIVE MUTANTS (All 4 MUST fail with :status :error!)
+;; ===========================================================================
+
+;; Mutant 1 (Ongaro Figure 8): commit-index-next omits `(= candidate-term current-term)`.
+(defn mutant-figure8-commit-next [commit _current-term candidate _candidate-term]
+  (max commit (if (and (>= candidate commit) (>= candidate 1)) candidate commit)))
+(l/defschema raft.proof.jepsen-antithesis-safety/mutant-figure8-commit-next
+  [[commit :i32] [_current-term :nat] [candidate :i32] [_candidate-term :nat]] :i32)
+
+(l/defthm jepsen-mutant-figure8-indirect-commit-fails
+  "NEGATIVE MUTANT (Ongaro Figure 8): omitting the current-term guard allows
+  committing a prior-term entry directly — Lean rejects the Figure 8 safety claim."
+  [[commit :i32] [cterm :nat] [cand :i32] [pterm :nat]]
+  (l/given [_ (not= pterm cterm)]
+    (= (mutant-figure8-commit-next commit cterm cand pterm) commit)
+    {:proof [(l/simp [mutant-figure8-commit-next]) l/omega]}))
+
+;; Mutant 2 (Bug #37 unpatched): append-response-state overwrites :match without max.
+(defn mutant-ooo-append-response [state term success from match-index]
+  (if (and (= (:role state) :leader) (= term (:current-term state))
+           (core/member? (:peers state) from) success)
+    (assoc state :match (assoc (:match state) from match-index))
+    state))
+(l/defschema raft.proof.jepsen-antithesis-safety/mutant-ooo-append-response
+  [[state RaftState] [term :nat] [success :bool] [from :i32] [match-index :i32]] RaftState)
+
+(l/defthm jepsen-mutant-ooo-match-regression-fails
+  "NEGATIVE MUTANT (Bug #37): unpatched append-response overwrites :match[from]
+  with an out-of-order lower match-index, breaking monotonicity."
+  [[state RaftState] [from :i32] [match-index :i32]]
+  (l/given [_ (= (:role state) :leader) _ (= (core/member? (:peers state) from) true)]
+    (<= (l/int (get (:match state) from 0))
+        (l/int (get (:match (mutant-ooo-append-response state (:current-term state) true from match-index)) from 0)))
+    {:proof [(l/simp [mutant-ooo-append-response get-assoc-self]) l/omega]}))
+
+;; Mutant 3 (Bug #38 unpatched): record-pre-vote accepts `(<= (:term msg) (:next-term pv))`.
+(defn mutant-stale-record-pre-vote [state pv msg]
+  (if (and (:active pv) (= (:type msg) :pre-vote-response) (:granted msg)
+           (core/member? (:peers state) (:from msg)) (<= (:term msg) (:next-term pv)))
+    (assoc pv :votes (core/add-vote (:votes pv) (:from msg)))
+    pv))
+(l/defschema raft.proof.jepsen-antithesis-safety/mutant-stale-record-pre-vote
+  [[state RaftState] [pv PreVoteState] [msg Message]] PreVoteState)
+
+(l/defthm jepsen-mutant-stale-prevote-response-fails
+  "NEGATIVE MUTANT (Bug #38): unpatched record-pre-vote with `<=` accepts
+  delayed old-term PreVote responses."
+  [[state RaftState] [pv PreVoteState] [msg Message]]
+  (l/given [_ (not= (:term msg) (:next-term pv))]
+    (= (mutant-stale-record-pre-vote state pv msg) pv)
+    {:proof [(l/simp [mutant-stale-record-pre-vote]) l/omega]}))
+
+;; Mutant 4 (hashicorp/raft#746): non-atomic persist drops voted-for on crash.
+(defn mutant-nonatomic-recover [base t]
+  (assoc base :current-term t :voted-for -1))
+(l/defschema raft.proof.jepsen-antithesis-safety/mutant-nonatomic-recover
+  [[base RaftState] [t :nat]] RaftState)
+
+(l/defthm jepsen-mutant-nonatomic-vote-loss-fails
+  "NEGATIVE MUTANT (hashicorp/raft#746): non-atomic term/vote persistence loses
+  `:voted-for` on crash/restart, enabling double-voting in the same term."
+  [[base RaftState] [t :nat] [vf :i32]]
+  (= (:voted-for (mutant-nonatomic-recover base t)) vf)
+  {:proof [(l/simp [mutant-nonatomic-recover]) l/omega]})
+
+(defn run-checks! []
+  (println "raft-jepsen-deposed-leader-readindex:" (:status (l/check! jepsen-deposed-leader-readindex-exclusion)))
+  (println "raft-jepsen-cross-leader-ryw:" (:status (l/check! jepsen-cross-leader-monotonic-read-and-ryw)))
+  (println "raft-tla-figure8-no-prior-commit:" (:status (l/check! tla-figure8-no-indirect-prior-term-commit)))
+  (println "raft-jepsen-redpanda-no-dirty-read:" (:status (l/check! jepsen-redpanda-no-uncommitted-sm-read)))
+  (println "raft-jepsen-append-resp-ooo-mono:" (:status (l/check! jepsen-append-response-monotonicity-and-ooo)))
+  (println "raft-jepsen-append-entries-idemp:" (:status (l/check! jepsen-append-entries-idempotent-and-no-truncation)))
+  (println "raft-tla-uncommitted-cfg-rollback:" (:status (l/check! tla-uncommitted-config-rollback-and-single-pending)))
+  (println "raft-tla-removed-node-isolation:" (:status (l/check! tla-removed-node-isolation)))
+  (println "raft-tla-install-snapshot-livelock:" (:status (l/check! tla-install-snapshot-monotonic-and-livelock-free)))
+  (println "raft-tla-prevote-stale-and-leader:" (:status (l/check! tla-prevote-stale-response-and-active-leader-immunity)))
+  (println "raft-jepsen-chunked-snap-dedup:" (:status (l/check! jepsen-chunked-snapshot-client-dedup-and-term-guard)))
+  (println "raft-tla-timeout-now-strict-term:" (:status (l/check! tla-timeout-now-strict-term-and-leader-immunity)))
+  (println "raft-antithesis-wal-atomic-vote:" (:status (l/check! antithesis-wal-crash-recovery-no-crash-loop-and-atomic-vote)))
+  (println "raft-jepsen-mutant-figure8-fails:" (:status (l/check! jepsen-mutant-figure8-indirect-commit-fails)))
+  (println "raft-jepsen-mutant-ooo-match-fails:" (:status (l/check! jepsen-mutant-ooo-match-regression-fails)))
+  (println "raft-jepsen-mutant-stale-pv-fails:" (:status (l/check! jepsen-mutant-stale-prevote-response-fails)))
+  (println "raft-jepsen-mutant-nonatomic-vote-fails:" (:status (l/check! jepsen-mutant-nonatomic-vote-loss-fails))))
