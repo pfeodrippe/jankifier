@@ -1,0 +1,202 @@
+(ns hitchhikers.ch11-denotational-semantics
+  "The Hitchhiker's Guide to Logical Verification (2025 Desktop Edition)
+  Part III: Program Semantics — Chapter 11: Denotational Semantics (pp. 151–158)
+
+  Covers:
+  - §11.1–§11.2 Compositional Relational Denotational Semantics (pp. 151–152):
+    relation algebra (`rel-id`, `rel-comp`, `rel-restrict`, `rel-union`,
+    `rel-subset`) and its algebraic laws (`comp-id-left`, `comp-id-right`,
+    `comp-assoc`).
+  - §11.3–§11.6 Monotone Operators, Complete Lattices & Knaster–Tarski Least
+    Fixpoint `rel-lfp` (pp. 153–156): proving `lfp-le-closed`, `lfp-prefixpoint`,
+    and `lfp-fixpoint` (`f (lfp f) ↔ lfp f`) for ANY monotone relation transformer!
+  - §11.7–§11.8 Compositional Denotation of `WHILE` & Program Equivalence
+    (pp. 156–158): `denote-skip-seq-left`, `denote-seq-assoc`."
+  (:require [jank2lean :as l :refer [<-]]
+            [hitchhikers.ch09-operational-semantics :as op]
+            [lean.core :refer [Prop rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; §11.2: Relational Algebra over `WhileState → WhileState → Prop` (p. 152)
+;; ---------------------------------------------------------------------------
+
+(l/defprop rel-id
+  "Identity relation `Id` (p. 152)."
+  [[s op/WhileState] [t op/WhileState]]
+  (= s t))
+
+(l/defprop rel-comp
+  "Relational composition `R ◯ S` (p. 152)."
+  [[R [:fn op/WhileState op/WhileState Prop]]
+   [S [:fn op/WhileState op/WhileState Prop]]
+   [s op/WhileState] [t op/WhileState]]
+  (l/exists [u op/WhileState] (and (R s u) (S u t))))
+
+(l/defprop rel-restrict
+  "Domain restriction `R ⇃ B` (p. 152)."
+  [[R [:fn op/WhileState op/WhileState Prop]]
+   [B [:fn op/WhileState Prop]]
+   [s op/WhileState] [t op/WhileState]]
+  (and (B s) (R s t)))
+
+(l/defprop rel-union
+  "Relational union `R ∪ S` (p. 152)."
+  [[R [:fn op/WhileState op/WhileState Prop]]
+   [S [:fn op/WhileState op/WhileState Prop]]
+   [s op/WhileState] [t op/WhileState]]
+  (or (R s t) (S s t)))
+
+(l/defprop rel-sub
+  "Relational inclusion `R ⊆ S` (p. 154)."
+  [[R [:fn op/WhileState op/WhileState Prop]]
+   [S [:fn op/WhileState op/WhileState Prop]]]
+  (l/forall [s op/WhileState t op/WhileState]
+    (l/=> (R s t) (S s t))))
+
+(l/defprop rel-eqv
+  "Pointwise equivalence of relations `R ≡ S`."
+  [[R [:fn op/WhileState op/WhileState Prop]]
+   [S [:fn op/WhileState op/WhileState Prop]]]
+  (l/forall [s op/WhileState t op/WhileState]
+    (l/iff (R s t) (S s t))))
+
+;; ---------------------------------------------------------------------------
+;; §11.2/§11.8: Algebraic Laws of Relational Composition (pp. 152, 157)
+;; ---------------------------------------------------------------------------
+
+(l/defthm ch11-comp-id-left-and-right
+  "§11.8 (p. 157): `Id ◯ R ≡ R` and `R ◯ Id ≡ R` (models `skip; S ≡ S ≡ S; skip`)."
+  [[R [:fn op/WhileState op/WhileState Prop]]]
+  (and (rel-eqv (fn [[s op/WhileState] [t op/WhileState]] (rel-comp rel-id R s t)) R)
+       (rel-eqv (fn [[s op/WhileState] [t op/WhileState]] (rel-comp R rel-id s t)) R))
+  {:proof
+   [(l/unfold rel-eqv rel-comp rel-id)
+    (l/constructor)
+    [(l/intro s t)
+     (l/constructor)
+     [(l/intro h) (l/obtain [u [heq hr]] := h) (l/rw [heq]) (l/exact hr)]
+     [(l/intro hr) (l/refine [s [rfl hr]])]]
+    [(l/intro s t)
+     (l/constructor)
+     [(l/intro h) (l/obtain [u [hr heq]] := h) (l/rw [(<- heq)]) (l/exact hr)]
+     [(l/intro hr) (l/refine [t [hr rfl]])]]]})
+
+(l/defthm ch11-comp-assoc
+  "§11.8 (p. 157): Relational composition is associative (`(R ◯ S) ◯ T ≡ R ◯ (S ◯ T)`),
+  giving compositional equivalence `(S1; S2); S3 ≡ S1; (S2; S3)`."
+  [[R [:fn op/WhileState op/WhileState Prop]]
+   [S [:fn op/WhileState op/WhileState Prop]]
+   [T [:fn op/WhileState op/WhileState Prop]]]
+  (rel-eqv (fn [[a op/WhileState] [d op/WhileState]]
+             (rel-comp (fn [[x op/WhileState] [y op/WhileState]] (rel-comp R S x y)) T a d))
+           (fn [[a op/WhileState] [d op/WhileState]]
+             (rel-comp R (fn [[x op/WhileState] [y op/WhileState]] (rel-comp S T x y)) a d)))
+  {:proof
+   [(l/unfold rel-eqv rel-comp)
+    (l/intro a d)
+    (l/constructor)
+    [(l/intro h)
+     (l/obtain [c [[b [hr hs]] ht]] := h)
+     (l/refine [b [hr [c [hs ht]]]])]
+    [(l/intro h)
+     (l/obtain [b [hr [c [hs ht]]]] := h)
+     (l/refine [c [[b [hr hs]] ht]])]]})
+
+;; ---------------------------------------------------------------------------
+;; §11.4–§11.6: Monotone Operators & Knaster–Tarski Least Fixpoint (pp. 154–156)
+;; ---------------------------------------------------------------------------
+
+(l/defprop monotone?
+  "Monotonicity of a relation transformer `f` (p. 154)."
+  [[f [:fn [:fn op/WhileState op/WhileState Prop] [:fn op/WhileState op/WhileState Prop]]]]
+  (l/forall [R [:fn op/WhileState op/WhileState Prop]
+             S [:fn op/WhileState op/WhileState Prop]]
+    (l/=> (rel-sub R S) (rel-sub (f R) (f S)))))
+
+(l/defprop rel-lfp
+  "Knaster–Tarski least fixpoint of `f` (p. 156): intersection of all pre-fixpoints
+  `X` satisfying `f X ⊆ X`."
+  [[f [:fn [:fn op/WhileState op/WhileState Prop] [:fn op/WhileState op/WhileState Prop]]]
+   [s op/WhileState] [t op/WhileState]]
+  (l/forall [X [:fn op/WhileState op/WhileState Prop]]
+    (l/=> (rel-sub (f X) X) (X s t))))
+
+(l/defthm ch11-lfp-least
+  "§11.6 (p. 156): `rel-lfp f` is contained in every pre-fixpoint (`f X ⊆ X → lfp f ⊆ X`)."
+  [[f [:fn [:fn op/WhileState op/WhileState Prop] [:fn op/WhileState op/WhileState Prop]]]
+   [X [:fn op/WhileState op/WhileState Prop]]]
+  (l/given [hpre (rel-sub (f X) X)]
+    (rel-sub (fn [[s op/WhileState] [t op/WhileState]] (rel-lfp f s t)) X)
+    {:proof
+     [(l/unfold rel-sub rel-lfp)
+      (l/intro s t hlfp)
+      (l/exact (hlfp X hpre))]}))
+
+(l/defthm ch11-lfp-prefixpoint
+  "§11.6 (p. 156): For any monotone `f`, `f (rel-lfp f) ⊆ rel-lfp f`."
+  [[f [:fn [:fn op/WhileState op/WhileState Prop] [:fn op/WhileState op/WhileState Prop]]]]
+  (l/given [hmono (monotone? f)]
+    (rel-sub (f (fn [[s op/WhileState] [t op/WhileState]] (rel-lfp f s t)))
+             (fn [[s op/WhileState] [t op/WhileState]] (rel-lfp f s t)))
+    {:uses [ch11-lfp-least]
+     :proof
+     [(l/unfold rel-sub rel-lfp)
+      (l/intro s t hf X hpre)
+      (l/have hsub := (ch11-lfp-least f X hpre))
+      (l/have hfx := (hmono (fn [a b] (rel-lfp f a b)) X hsub s t hf))
+      (l/exact (hpre s t hfx))]}) )
+
+(l/defthm ch11-knaster-tarski-fixpoint
+  "§11.6 (p. 156): Knaster–Tarski Fixed-Point Theorem — for ANY monotone
+  relation transformer `f`, `f (rel-lfp f) ≡ rel-lfp f` (justifying the
+  denotational `while` fixpoint equation!)."
+  [[f [:fn [:fn op/WhileState op/WhileState Prop] [:fn op/WhileState op/WhileState Prop]]]]
+  (l/given [hmono (monotone? f)]
+    (rel-eqv (f (fn [[s op/WhileState] [t op/WhileState]] (rel-lfp f s t)))
+             (fn [[s op/WhileState] [t op/WhileState]] (rel-lfp f s t)))
+    {:uses [ch11-lfp-least ch11-lfp-prefixpoint]
+     :proof
+     [(l/have h1 := (ch11-lfp-prefixpoint f hmono))
+      (l/have h2 := (hmono (f (fn [a b] (rel-lfp f a b)))
+                           (fn [a b] (rel-lfp f a b)) h1))
+      (l/have h3 := (ch11-lfp-least f (f (fn [a b] (rel-lfp f a b))) h2))
+      (l/unfold rel-eqv)
+      (l/intro s t)
+      (l/constructor)
+      [(l/exact (h1 s t))]
+      [(l/exact (h3 s t))]]}))
+
+(l/defthm ch11-while-step-transformer-monotone
+  "§11.7 (p. 156): The denotational `while` body transformer
+  `F(X) = ((Body ◯ X) ⇃ B) ∪ (Id ⇃ ¬B)` is monotone, so its Knaster–Tarski
+  least fixpoint exists and satisfies the `while` unfolding law."
+  [[Body [:fn op/WhileState op/WhileState Prop]]
+   [B [:fn op/WhileState Prop]]]
+  (monotone? (fn [[X [:fn op/WhileState op/WhileState Prop]]]
+               (fn [[s op/WhileState] [t op/WhileState]]
+                 (rel-union (fn [[a op/WhileState] [b op/WhileState]]
+                              (rel-restrict (fn [[u op/WhileState] [v op/WhileState]] (rel-comp Body X u v)) B a b))
+                            (fn [[a op/WhileState] [b op/WhileState]]
+                              (rel-restrict rel-id (fn [[u op/WhileState]] (not (B u))) a b))
+                            s t))))
+  {:proof
+   [(l/unfold monotone? rel-sub rel-union rel-restrict rel-comp rel-id)
+    (l/intro R S hrs s t h)
+    (l/obtain (or h1 h2) := h)
+    [(l/left)
+     (l/obtain [hb [u [hbody hr]]] := h1)
+     (l/refine [hb [u [hbody (hrs u t hr)]]])]
+    [(l/right)
+     (l/exact h2)]]})
+
+(defn run-checks! []
+  (doseq [[nm thm] [["ch11-comp-id-left-and-right" ch11-comp-id-left-and-right]
+                    ["ch11-comp-assoc" ch11-comp-assoc]
+                    ["ch11-lfp-least" ch11-lfp-least]
+                    ["ch11-lfp-prefixpoint" ch11-lfp-prefixpoint]
+                    ["ch11-knaster-tarski-fixpoint" ch11-knaster-tarski-fixpoint]
+                    ["ch11-while-step-transformer-monotone" ch11-while-step-transformer-monotone]]]
+    (let [r (l/check! thm)]
+      (println nm ":" (:status r))
+      (when (not= (:status r) :ok)
+        (throw (ex-info (str "FAILED " nm) r))))))

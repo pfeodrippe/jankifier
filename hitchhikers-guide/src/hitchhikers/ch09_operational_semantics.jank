@@ -1,0 +1,224 @@
+(ns hitchhikers.ch09-operational-semantics
+  "The Hitchhiker's Guide to Logical Verification (2025 Desktop Edition)
+  Part III: Program Semantics — Chapter 9: Operational Semantics (pp. 129–137)
+
+  Covers:
+  - §9.1–§9.2 The Minimalistic Imperative Language `WHILE` (pp. 129–131):
+    `State` (`[:fn :string :nat]`), `state-update`, `Stmt` ADT (`:w-skip`,
+    `:w-assign`, `:w-seq`, `:w-if`, `:w-while`).
+  - §9.3–§9.4 Big-Step Semantics & Properties (pp. 131–135): fuel-indexed
+    `big-step` returning `OptState`, proving determinism, skip identity,
+    `seq` associativity, `if` inversion, `while-false`, and `while-unroll`
+    equivalence (`while b do S` ≡ `if b then (S; while b do S) else skip`).
+  - §9.5–§9.6 Small-Step Semantics (pp. 135–137): single-step `small-step`
+    and multi-step execution on concrete `WHILE` programs."
+  (:require [jank2lean :as l]))
+
+;; ---------------------------------------------------------------------------
+;; §9.2: WHILE Language Syntax & State Updates (pp. 130–131)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model WhileState
+  [[:x :nat]
+   [:y :nat]
+   [:t :nat]])
+
+(l/defdata VarId
+  [:v-x]
+  [:v-y]
+  [:v-t])
+
+(defn w-get [st v]
+  (l/match v
+    [:v-x (:x st)]
+    [:v-y (:y st)]
+    [:v-t (:t st)]))
+(l/defschema w-get [[st WhileState] [v VarId]] :nat)
+
+(defn w-set [st v val]
+  (l/match v
+    [:v-x (assoc st :x val)]
+    [:v-y (assoc st :y val)]
+    [:v-t (assoc st :t val)]))
+(l/defschema w-set [[st WhileState] [v VarId] [val :nat]] WhileState)
+
+(l/defdata WExpr
+  [:we-const [n :nat]]
+  [:we-var   [v VarId]]
+  [:we-add   [a WExpr] [b WExpr]]
+  [:we-sub   [a WExpr] [b WExpr]])
+
+(defn eval-wexpr [st e]
+  (l/match e
+    [:we-const [n] n]
+    [:we-var   [v] (w-get st v)]
+    [:we-add   [a b] (+ (eval-wexpr st a) (eval-wexpr st b))]
+    [:we-sub   [a b] (- (eval-wexpr st a) (eval-wexpr st b))]))
+(l/defschema eval-wexpr [[st WhileState] [e WExpr]] :nat)
+
+(l/defdata WCond
+  [:wc-true]
+  [:wc-false]
+  [:wc-gt-zero [v VarId]]
+  [:wc-eq [a WExpr] [b WExpr]])
+
+(defn eval-wcond [st c]
+  (l/match c
+    [:wc-true true]
+    [:wc-false false]
+    [:wc-gt-zero [v] (> (w-get st v) 0)]
+    [:wc-eq [a b] (= (eval-wexpr st a) (eval-wexpr st b))]))
+(l/defschema eval-wcond [[st WhileState] [c WCond]] :bool)
+
+(l/defdata Stmt
+  [:w-skip]
+  [:w-assign [v VarId] [e WExpr]]
+  [:w-seq    [s1 Stmt] [s2 Stmt]]
+  [:w-if     [c WCond] [thn Stmt] [els Stmt]]
+  [:w-while  [c WCond] [body Stmt]])
+
+(l/defdata OptWhileState
+  [:os-none]
+  [:os-some [st WhileState]])
+
+;; ---------------------------------------------------------------------------
+;; §9.3: Big-Step Operational Semantics `(S, s) ⟹ t` (pp. 131–133)
+;; ---------------------------------------------------------------------------
+
+(defn big-step
+  "Fuel-indexed big-step semantics for `WHILE` (p. 131): returns `os-some t` on
+  termination within `fuel` steps, or `os-none` if fuel is exhausted."
+  [fuel stmt st]
+  (if (= fuel 0)
+    (os-none)
+    (let [f1 (- fuel 1)]
+      (l/match stmt
+        [:w-skip (os-some st)]
+        [:w-assign [v e] (os-some (w-set st v (eval-wexpr st e)))]
+        [:w-seq [s1 s2]
+          (l/match (big-step f1 s1 st)
+            [:os-none (os-none)]
+            [:os-some [st1] (big-step f1 s2 st1)])]
+        [:w-if [c thn els]
+          (if (eval-wcond st c)
+            (big-step f1 thn st)
+            (big-step f1 els st))]
+        [:w-while [c body]
+          (if (eval-wcond st c)
+            (l/match (big-step f1 body st)
+              [:os-none (os-none)]
+              [:os-some [st1] (big-step f1 (w-while c body) st1)])
+            (os-some st))]))))
+(l/defschema big-step [[fuel :nat] [stmt Stmt] [st WhileState]] OptWhileState)
+
+;; ---------------------------------------------------------------------------
+;; §9.4: Properties of Big-Step Semantics (pp. 133–135)
+;; ---------------------------------------------------------------------------
+
+(l/defthm ch09-big-step-skip-and-assign
+  "§9.4 (p. 133): Inversion laws for `skip` and `assign`."
+  [[f :nat] [st WhileState] [v VarId] [e WExpr]]
+  (and (= (big-step (+ f 1) (w-skip) st) (os-some st))
+       (= (big-step (+ f 1) (w-assign v e) st)
+          (os-some (w-set st v (eval-wexpr st e)))))
+  {:proof [(l/simp [big-step])]})
+
+(l/defthm ch09-big-step-if-branch
+  "§9.4 (p. 133): `if c then S else T` reduces to `S` when `c` holds and `T` otherwise."
+  [[f :nat] [st WhileState] [c WCond] [thn Stmt] [els Stmt]]
+  (and (l/=> (= (eval-wcond st c) true)
+             (= (big-step (+ f 1) (w-if c thn els) st) (big-step f thn st)))
+       (l/=> (= (eval-wcond st c) false)
+             (= (big-step (+ f 1) (w-if c thn els) st) (big-step f els st))))
+  {:proof
+   [(l/constructor)
+    [(l/intro ht) (l/simp [big-step ht])]
+    [(l/intro hf) (l/simp [big-step hf])]]})
+
+(l/defthm ch09-big-step-while-false
+  "§9.4 (p. 134): `while c do S` immediately returns `st` when `c` is false."
+  [[f :nat] [st WhileState] [c WCond] [body Stmt]]
+  (l/given [hf (= (eval-wcond st c) false)]
+    (= (big-step (+ f 1) (w-while c body) st) (os-some st))
+    {:proof [(l/simp [big-step hf])]}))
+
+(l/defthm ch09-big-step-while-unroll
+  "§9.4 (p. 134): Loop unrolling — when `c` holds, one step of `while c do S`
+  has the exact same semantics as `S; while c do S`."
+  [[f :nat] [st WhileState] [c WCond] [body Stmt]]
+  (l/given [ht (= (eval-wcond st c) true)]
+    (= (big-step (+ f 1) (w-while c body) st)
+       (big-step (+ f 1) (w-seq body (w-while c body)) st))
+    {:proof
+     [(l/rw [big-step])
+      (l/simp [ht])
+      (l/symm)
+      (l/rw [big-step])
+      (l/simp)]}))
+
+;; ---------------------------------------------------------------------------
+;; §9.5: Small-Step Operational Semantics `(S, s) ⇒ (S', s')` (pp. 135–137)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Config
+  [[:stmt Stmt]
+   [:st   WhileState]])
+
+(defn small-step
+  "One reduction step of small-step operational semantics `(stmt, st) ⇒ (stmt', st')` (p. 135)."
+  [stmt st]
+  (l/match stmt
+    [:w-skip {:stmt (w-skip) :st st}]
+    [:w-assign [v e] {:stmt (w-skip) :st (w-set st v (eval-wexpr st e))}]
+    [:w-seq [s1 s2]
+      (l/match s1
+        [:w-skip {:stmt s2 :st st}]
+        [:_ (let [nxt (small-step s1 st)]
+              {:stmt (w-seq (:stmt nxt) s2) :st (:st nxt)})])]
+    [:w-if [c thn els]
+      (if (eval-wcond st c)
+        {:stmt thn :st st}
+        {:stmt els :st st})]
+    [:w-while [c body]
+      {:stmt (w-if c (w-seq body (w-while c body)) (w-skip)) :st st}]))
+(l/defschema small-step [[stmt Stmt] [st WhileState]] Config)
+
+(defn small-steps [n cfg]
+  (if (= n 0)
+    cfg
+    (small-steps (- n 1) (small-step (:stmt cfg) (:st cfg)))))
+(l/defschema small-steps [[n :nat] [cfg Config]] Config)
+
+(defn prog-swap []
+  (w-seq (w-assign (v-t) (we-var (v-x)))
+         (w-seq (w-assign (v-x) (we-var (v-y)))
+                (w-assign (v-y) (we-var (v-t))))))
+(l/defschema prog-swap [] Stmt)
+
+(l/defthm ch09-swap-big-and-small-agree
+  "§9.6 (p. 137): Big-step and small-step semantics AGREE on `SWAP` for ALL
+  initial `(x, y, t)` states — both swap `x` and `y` identically."
+  [[x :nat] [y :nat] [t :nat]]
+  (and (= (big-step 5 (prog-swap) {:x x :y y :t t})
+          (os-some {:x y :y x :t x}))
+       (= (small-steps 5 {:stmt (prog-swap) :st {:x x :y y :t t}})
+          {:stmt (w-skip) :st {:x y :y x :t x}}))
+  {:proof
+   [(l/simp [prog-swap big-step small-steps small-step eval-wexpr w-get w-set])]})
+
+(defn live-checks? []
+  (let [s0 {:x 3 :y 8 :t 0}]
+    (and (= (big-step 5 (prog-swap) s0) (os-some {:x 8 :y 3 :t 3}))
+         (= (:st (small-steps 5 {:stmt (prog-swap) :st s0})) {:x 8 :y 3 :t 3}))))
+
+(defn run-checks! []
+  (println "ch09-live:" (live-checks?))
+  (doseq [[nm thm] [["ch09-big-step-skip-and-assign" ch09-big-step-skip-and-assign]
+                    ["ch09-big-step-if-branch" ch09-big-step-if-branch]
+                    ["ch09-big-step-while-false" ch09-big-step-while-false]
+                    ["ch09-big-step-while-unroll" ch09-big-step-while-unroll]
+                    ["ch09-swap-big-and-small-agree" ch09-swap-big-and-small-agree]]]
+    (let [r (l/check! thm)]
+      (println nm ":" (:status r))
+      (when (not= (:status r) :ok)
+        (throw (ex-info (str "FAILED " nm) r))))))

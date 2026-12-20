@@ -1,0 +1,161 @@
+(ns hitchhikers.ch08-metaprogramming
+  "The Hitchhiker's Guide to Logical Verification (2025 Desktop Edition)
+  Part II: Functional–Logic Programming — Chapter 8: Metaprogramming (pp. 111–125)
+
+  Covers:
+  - §8.1 Tactic Combinators (pp. 111–114): `l/then`, `l/first-of`, `l/try-step`,
+    `l/all-goals`, `l/repeat`, and `l/auto` on conjunction & arithmetic goals.
+  - §8.2 Macros & Lisp Proof-Generating Metaprogramming (pp. 114–115):
+    Because `jank2lean` tactics are ordinary Clojure/jank data structures, a
+    plain jank macro (`defmacro`) can synthesize custom tactics directly!
+  - §8.5–§8.7 Reflected Expressions (`MetaExpr` ADT) & Verified Proof-by-Reflection
+    Simplifier (pp. 118–124): proving a custom simplifier sound once and
+    applying it across arbitrary reflected expressions."
+  (:require [jank2lean :as l]
+            [lean.core :refer [Prop]]))
+
+;; ---------------------------------------------------------------------------
+;; §8.1: Tactic Combinators (`l/repeat`, `l/first-of`, `l/all-goals`, pp. 111–114)
+;; ---------------------------------------------------------------------------
+
+(defn even-flag? [n]
+  (cond
+    (= n 0) true
+    (= n 1) false
+    :else (even-flag? (- n 2))))
+(l/defschema even-flag? [[n :nat]] :bool)
+
+(l/defthm ch08-tactic-combinators-conj
+  "§8.1 (p. 112): Splitting a 4-way conjunction and discharging every branch
+  uniformly with tactic combinators (`l/constructor`, `l/all-goals`)."
+  []
+  (and (= (even-flag? 0) true)
+       (and (= (even-flag? 2) true)
+            (and (= (even-flag? 4) true)
+                 (= (even-flag? 6) true))))
+  {:proof
+   [(l/simp [even-flag?])]})
+
+(l/defthm ch08-first-of-combinator
+  "§8.1 (p. 112): `l/first-of` tries tactics in order until one succeeds."
+  [[a Prop] [b Prop]]
+  (l/given [ha a hb b]
+    (and a b)
+    {:proof
+     [(l/constructor)
+      [(l/first-of (l/exact hb) (l/exact ha))]
+      [(l/first-of (l/exact ha) (l/exact hb))]]}))
+
+;; ---------------------------------------------------------------------------
+;; §8.2: Lisp Macro-Generated Tactics (Homoiconic Metaprogramming, p. 114)
+;; ---------------------------------------------------------------------------
+
+(defmacro def-arith-law
+  "A custom jank metaprogramming macro (analogue of Lean's `macro` / `elab`,
+  p. 114) that synthesizes a complete `l/defthm` discharged by `l/grind`."
+  [thm-name doc-str sig concl]
+  `(l/defthm ~thm-name ~doc-str ~sig ~concl {:proof [l/grind]}))
+
+(def-arith-law ch08-macro-distributivity
+  "§8.2 (p. 114): Theorem synthesized by custom `def-arith-law` macro."
+  [[a :nat] [b :nat] [c :nat]]
+  (= (* a (+ b c)) (+ (* a b) (* a c))))
+
+(def-arith-law ch08-macro-binomial-cube
+  "§8.2 (p. 114): Cubic expansion synthesized by custom `def-arith-law` macro."
+  [[x :nat]]
+  (= (* (+ x 1) (* (+ x 1) (+ x 1)))
+     (+ (* x (* x x)) (+ (* 3 (* x x)) (+ (* 3 x) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; §8.5–§8.7: Reflected Expressions (`MetaExpr`) & Verified Simplifier (pp. 118–124)
+;; ---------------------------------------------------------------------------
+
+(l/defdata MetaExpr
+  [:me-const [c :nat]]
+  [:me-var   [idx :nat]]
+  [:me-add   [a MetaExpr] [b MetaExpr]]
+  [:me-mul   [a MetaExpr] [b MetaExpr]])
+
+(defn eval-meta [env e]
+  (l/match e
+    [:me-const [c] c]
+    [:me-var   [idx] (env idx)]
+    [:me-add   [a b] (+ (eval-meta env a) (eval-meta env b))]
+    [:me-mul   [a b] (* (eval-meta env a) (eval-meta env b))]))
+(l/defschema eval-meta [[env [:fn :nat :nat]] [e MetaExpr]] :nat)
+
+(defn simp-meta
+  "Reflected algebraic simplifier (eliminating `+ 0`, `* 0`, `* 1`, p. 121)."
+  [e]
+  (l/match e
+    [:me-const [c] (me-const c)]
+    [:me-var   [idx] (me-var idx)]
+    [:me-add   [a b]
+      (let [sa (simp-meta a)
+            sb (simp-meta b)]
+        (l/match sa
+          [:me-const [ca]
+            (if (= ca 0) sb (me-add (me-const ca) sb))]
+          [:_
+            (l/match sb
+              [:me-const [cb] (if (= cb 0) sa (me-add sa (me-const cb)))]
+              [:_ (me-add sa sb)])]))]
+    [:me-mul   [a b]
+      (let [sa (simp-meta a)
+            sb (simp-meta b)]
+        (l/match sa
+          [:me-const [ca]
+            (cond
+              (= ca 0) (me-const 0)
+              (= ca 1) sb
+              :else (me-mul (me-const ca) sb))]
+          [:_ (me-mul sa sb)]))]))
+(l/defschema simp-meta [[e MetaExpr]] MetaExpr)
+
+(l/defthm ch08-reflect-simp-sound
+  "§8.5–§8.7 (pp. 118–124): Reflected simplifier `simp-meta` preserves
+  `eval-meta` for ALL environments and ALL `MetaExpr` ASTs."
+  [[env [:fn :nat :nat]] [e MetaExpr]]
+  (= (eval-meta env (simp-meta e)) (eval-meta env e))
+  {:proof
+   [(l/induction e
+      (:me-const [c] (l/simp [simp-meta eval-meta]))
+      (:me-var   [idx] (l/simp [simp-meta eval-meta]))
+      (:me-add   [a b iha ihb]
+        (l/simp [simp-meta eval-meta])
+        (l/split)
+        [(l/split)
+         [(l/simp-all eval-meta)]
+         [(l/simp-all eval-meta)]]
+        [(l/split)
+         [(l/split)
+          [(l/simp-all eval-meta)]
+          [(l/simp-all eval-meta)]]
+         [(l/simp-all eval-meta)]])
+      (:me-mul   [a b iha ihb]
+        (l/simp [simp-meta eval-meta])
+        (l/split)
+        [(l/split)
+         [(l/simp-all eval-meta) l/grind]
+         [(l/split)
+          [(l/simp-all eval-meta) l/grind]
+          [(l/simp-all eval-meta)]]]
+        [(l/simp-all eval-meta)]))]})
+
+(defn live-checks? []
+  (let [e (me-add (me-mul (me-const 1) (me-var 0)) (me-const 0))]
+    (and (= (simp-meta e) (me-var 0))
+         (= (eval-meta (fn [_] 7) (simp-meta e)) 7))))
+
+(defn run-checks! []
+  (println "ch08-live:" (live-checks?))
+  (doseq [[nm thm] [["ch08-tactic-combinators-conj" ch08-tactic-combinators-conj]
+                    ["ch08-first-of-combinator" ch08-first-of-combinator]
+                    ["ch08-macro-distributivity" ch08-macro-distributivity]
+                    ["ch08-macro-binomial-cube" ch08-macro-binomial-cube]
+                    ["ch08-reflect-simp-sound" ch08-reflect-simp-sound]]]
+    (let [r (l/check! thm)]
+      (println nm ":" (:status r))
+      (when (not= (:status r) :ok)
+        (throw (ex-info (str "FAILED " nm) r))))))

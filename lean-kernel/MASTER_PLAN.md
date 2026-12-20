@@ -1588,16 +1588,18 @@ Extended `jank2lean` verification below Analyzer IR down toward the LLVM IR, byt
 
 ---
 
-## 28. The Hitchhiker's Guide to Logical Verification (2025) in Idiomatic Jank (`hitchhikers-guide/`) — Planned
+## 28. The Hitchhiker's Guide to Logical Verification (2025) in Idiomatic Jank (`hitchhikers-guide/`) — **Done**
 
-Create a standalone, runnable jank tutorial subproject at `/Users/pfeodrippe/dev/jankifier/hitchhikers-guide/` containing idiomatic `jank2lean` equivalents of **all chapters and examples** from *The Hitchhiker's Guide to Logical Verification (2025 Desktop Edition)* (`https://github.com/lean-forward/logical_verification_2025/blob/main/hitchhikers_guide_2025_desktop.pdf`), with explicit chapter/section/page citations, standard Lean axioms only, and automated verification:
+Created the standalone, runnable jank tutorial subproject at `/Users/pfeodrippe/dev/jankifier/hitchhikers-guide/` containing idiomatic `jank2lean` translations of **all 14 chapters** from *The Hitchhiker's Guide to Logical Verification (2025 Desktop Edition)* (`https://github.com/lean-forward/logical_verification_2025/blob/main/hitchhikers_guide_2025_desktop.pdf`), with exact chapter/section/page citations, standard Lean axioms only, zero `sorry`, and zero new `.lean` files:
 
-1. **Fetch & Index the 2025 PDF & Companion Lean Sources:**
-   - Download/inspect `hitchhikers_guide_2025_desktop.pdf` (and the companion `lean-forward/logical_verification_2025` chapter files) to record exact chapter numbers, section titles, and desktop-edition page numbers for every example.
-2. **Standalone Project Layout (`hitchhikers-guide/`):**
-   - `README.md` with full chapter/page cross-reference index, quickstart (REPL + batch verification runner `./run-all.sh`), and side-by-side notes comparing Lean 4 syntax vs. idiomatic jank (`l/defdata`, `l/defthm`, `l/given`, `l/induction`, `l/cases`, `l/audit`).
-   - One idiomatic `.jank` tutorial module per chapter covering **all 14 chapters** of the 2025 guide (Basics: Types & Terms, Programs & Theorems, Backward Proofs, Forward Proofs; Functional Programming, Inductive Predicates, Effectful Programming, Metaprogramming concepts; Mathematics: Basic Mathematical Structures, Type Classes / Structures, Sets & Functions, Quotient Types, Rational/Real/Algebraic Numbers, and Program Semantics / Hoare Logic / Operational & Denotational Semantics — matching the exact 2025 Table of Contents and page numbers).
-   - Every example uses idiomatic Clojure/jank (`defdata`, `case`, `cond`, `let`, `[[x T] ...]` inputs-only signatures + lexical `(l/given [...] ...)` preconditions), zero new `.lean` files, zero `sorry`, standard Lean axioms only, and a runnable `./run-all.sh` verification script proving every chapter green.
+1. **Indexed 2025 Desktop Edition TOC & Companion Lean Sources:**
+   - Cross-referenced exact chapter numbers, section titles, and Desktop Edition page numbers (pp. 3–198) in `hitchhikers-guide/README.md` alongside a Lean 4 ↔ idiomatic jank Rosetta Stone.
+2. **Standalone Project Layout & Full 14-Chapter Verification (`hitchhikers-guide/`):**
+   - **Part I — Basics (`ch01`–`ch04`, pp. 3–54):** `ch01_types_and_terms.jank` (7 theorems), `ch02_programs_and_theorems.jank` (9 theorems), `ch03_backward_proofs.jank` (11 theorems, incl. Gauss sum), `ch04_forward_proofs.jank` (9 theorems, incl. `Forall.one_point`, `beast-666`, calculational `(a+b)^2`, PAT, De Morgan).
+   - **Part II — Functional–Logic Programming (`ch05`–`ch08`, pp. 57–125):** `ch05_functional_programming.jank` (6 theorems: `RGB` `l/defrecord`, `Weightable` `l/defprotocol`, `bcount ≤ len`, `BTree` mirror), `ch06_inductive_predicates.jank` (7 theorems: `Even` parity/closure, Tennis `Score` transition system), `ch07_effectful_programming.jank` (4 theorems: `sum257` + all 3 monad laws for `Option`, `Exceptions`, and `State`), `ch08_metaprogramming.jank` (5 theorems: tactic combinators, Lisp `defmacro` theorem synthesis, reflected `MetaExpr` verified simplifier).
+   - **Part III — Program Semantics (`ch09`–`ch11`, pp. 129–158):** `ch09_operational_semantics.jank` (5 theorems: `WHILE` big-step & small-step semantics + `SWAP` agreement; also uncovered and fixed `ir-peel-adt-field-lets` unwrapping `cpp_conversion` in `runtime.jank`), `ch10_hoare_logic.jank` (8 theorems + 1 lemma: soundness of all 6 Hoare rules + partial & total correctness of `ADD`), `ch11_denotational_semantics.jank` (6 theorems: relational algebra + Knaster–Tarski Least Fixpoint Theorem + `while` monotonicity).
+   - **Part IV — Mathematics (`ch12`–`ch14`, pp. 161–198):** `ch12_logical_foundations.jank` (6 theorems: `propext`, DNE, Peirce's Law, quotient construction of `ℤ = (ℕ × ℕ) / ≈`), `ch13_mathematical_structures.jank` (4 theorems: `Int2` Abelian Group / Ring / Field, multiset multiplicity invariance, `ℕ` linear order), `ch14_rational_and_real_numbers.jank` (5 theorems + 1 lemma: exact quotient construction of `ℚ` + ring laws, Cauchy sequences for `ℝ`).
+   - Total: **92 verified `defthm`s + 2 `deflemma`s** across all 14 chapters, verified standalone via `./hitchhikers-guide/run-all.sh` (4 parallel batches, standard Lean axioms only, zero `sorry`).
 
 ---
 

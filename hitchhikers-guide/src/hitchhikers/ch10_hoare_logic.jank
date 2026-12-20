@@ -1,0 +1,276 @@
+(ns hitchhikers.ch10-hoare-logic
+  "The Hitchhiker's Guide to Logical Verification (2025 Desktop Edition)
+  Part III: Program Semantics — Chapter 10: Hoare Logic (pp. 139–149)
+
+  Covers:
+  - §10.1–§10.3 Semantic Hoare Triples `{P} S {Q}` & Soundness of ALL 6 Hoare
+    Rules (`hoare-skip`, `hoare-assign`, `hoare-seq`, `hoare-if`, `hoare-conseq`,
+    and `hoare-while` by fuel induction, pp. 139–143).
+  - §10.4 First Program: Exchanging Two Variables (`SWAP`, p. 144).
+  - §10.5–§10.7 Second Program: Adding Two Numbers via `while` Loop (`ADD`,
+    invariant `x + y = a + b`, pp. 145–148).
+  - §10.8 Total Correctness (p. 149): exact termination of `ADD` in `y + 1`
+    loop steps with `x = a + b` and `y = 0`."
+  (:require [jank2lean :as l :refer [by <-]]
+            [hitchhikers.ch09-operational-semantics :as op]
+            [lean.core :refer [Prop rfl]]))
+
+(l/deflemma opt-state-cases
+  "Exhaustive case split on `OptWhileState` preserving equality witnesses."
+  [[o op/OptWhileState]]
+  (or (= o (op/os-none))
+      (l/exists [m op/WhileState] (= o (op/os-some m))))
+  {:proof
+   [(l/cases o
+      (:os-none (l/left) (l/rfl))
+      (:os-some [m] (l/right) (l/refine [m rfl])))]})
+
+;; ---------------------------------------------------------------------------
+;; §10.1–§10.3: Semantic Hoare Triples & Soundness of ALL 6 Rules (pp. 139–143)
+;; ---------------------------------------------------------------------------
+
+(l/defprop hoare-triple
+  "Partial-correctness Hoare triple `{P} S {Q}` (p. 142):
+  for every fuel `f` and states `s, t`, if `P s` and `big-step f S s = os-some t`,
+  then `Q t`."
+  [[P [:fn op/WhileState Prop]] [S op/Stmt] [Q [:fn op/WhileState Prop]]]
+  (l/forall [f :nat s op/WhileState t op/WhileState]
+    (l/=> (P s)
+          (= (op/big-step f S s) (op/os-some t))
+          (Q t))))
+
+(l/defthm ch10-hoare-skip
+  "§10.3 (p. 142): Soundness of the Skip rule `{P} skip {P}`."
+  [[P [:fn op/WhileState Prop]]]
+  (hoare-triple P (op/w-skip) P)
+  {:proof
+   [(l/unfold hoare-triple)
+    (l/intro f s t hp hstep)
+    (l/cases f
+      (:zero (l/simp [op/big-step] :at hstep))
+      (:succ [k]
+        (l/simp [op/big-step] :at hstep)
+        (l/rw [(<- hstep)])
+        (l/exact hp)))]})
+
+(l/defthm ch10-hoare-assign
+  "§10.3 (p. 142): Soundness of the Assign rule `{fun s => Q (w-set s v (eval e))} v := e {Q}`."
+  [[v op/VarId] [e op/WExpr] [Q [:fn op/WhileState Prop]]]
+  (hoare-triple (fn [[s op/WhileState]] (Q (op/w-set s v (op/eval-wexpr s e))))
+                (op/w-assign v e)
+                Q)
+  {:proof
+   [(l/unfold hoare-triple)
+    (l/intro f s t hq hstep)
+    (l/cases f
+      (:zero (l/simp [op/big-step] :at hstep))
+      (:succ [k]
+        (l/simp [op/big-step] :at hstep)
+        (l/rw [(<- hstep)])
+        (l/exact hq)))]})
+
+(l/defthm ch10-hoare-seq
+  "§10.3 (p. 143): Soundness of the Seq rule `{P} S1 {R} ∧ {R} S2 {Q} → {P} S1; S2 {Q}`."
+  [[P [:fn op/WhileState Prop]] [R [:fn op/WhileState Prop]] [Q [:fn op/WhileState Prop]]
+   [S1 op/Stmt] [S2 op/Stmt]]
+  (l/given [h1 (hoare-triple P S1 R)
+            h2 (hoare-triple R S2 Q)]
+    (hoare-triple P (op/w-seq S1 S2) Q)
+    {:uses [opt-state-cases]
+     :proof
+     [(l/unfold hoare-triple :at [h1 h2 :goal])
+      (l/intro f s t hp hstep)
+      (l/cases f
+        (:zero (l/simp [op/big-step] :at hstep))
+        (:succ [k]
+          (l/simp [op/big-step] :at hstep)
+          (l/obtain (or hnone [mid hmid]) := (opt-state-cases (op/big-step k S1 s)))
+          [(l/simp [hnone] :at hstep)]
+          [(l/simp [hmid] :at hstep)
+           (l/exact (h2 k mid t (h1 k s mid hp hmid) hstep))]))]}))
+
+(l/defthm ch10-hoare-if
+  "§10.3 (p. 143): Soundness of the If rule."
+  [[P [:fn op/WhileState Prop]] [Q [:fn op/WhileState Prop]]
+   [c op/WCond] [thn op/Stmt] [els op/Stmt]]
+  (l/given [ht (hoare-triple (fn [[s op/WhileState]] (and (P s) (= (op/eval-wcond s c) true))) thn Q)
+            hf (hoare-triple (fn [[s op/WhileState]] (and (P s) (= (op/eval-wcond s c) false))) els Q)]
+    (hoare-triple P (op/w-if c thn els) Q)
+    {:proof
+     [(l/unfold hoare-triple :at [ht hf :goal])
+      (l/intro f s t hp hstep)
+      (l/cases f
+        (:zero (l/simp [op/big-step] :at hstep))
+        (:succ [k]
+          (l/simp [op/big-step] :at hstep)
+          (l/by-cases hc (= (op/eval-wcond s c) true))
+          [(l/simp [hc] :at hstep)
+           (l/exact (ht k s t [hp hc] hstep))]
+          [(l/have hcf (= (op/eval-wcond s c) false) :by [(l/simp [hc])])
+           (l/simp [hcf] :at hstep)
+           (l/exact (hf k s t [hp hcf] hstep))]))]}))
+
+(l/defthm ch10-hoare-conseq
+  "§10.3 (p. 143): Soundness of the Consequence rule (`P' → P`, `{P} S {Q}`, `Q → Q'`)."
+  [[P' [:fn op/WhileState Prop]] [P [:fn op/WhileState Prop]]
+   [Q [:fn op/WhileState Prop]] [Q' [:fn op/WhileState Prop]]
+   [S op/Stmt]]
+  (l/given [hp (l/forall [s op/WhileState] (l/=> (P' s) (P s)))
+            hs (hoare-triple P S Q)
+            hq (l/forall [s op/WhileState] (l/=> (Q s) (Q' s)))]
+    (hoare-triple P' S Q')
+    {:proof
+     [(l/unfold hoare-triple :at [hs :goal])
+      (l/intro f s t hp' hstep)
+      (l/exact (hq t (hs f s t (hp s hp') hstep)))]}))
+
+(l/defthm ch10-hoare-while
+  "§10.3 (p. 143): Soundness of the While rule `{I ∧ c} body {I} → {I} while c do body {I ∧ ¬c}`."
+  [[I [:fn op/WhileState Prop]] [c op/WCond] [body op/Stmt]]
+  (l/given [hbody (hoare-triple (fn [[s op/WhileState]] (and (I s) (= (op/eval-wcond s c) true))) body I)]
+    (hoare-triple I (op/w-while c body) (fn [[s op/WhileState]] (and (I s) (= (op/eval-wcond s c) false))))
+    {:uses [opt-state-cases]
+     :proof
+     [(l/unfold hoare-triple :at [hbody :goal])
+      (l/intro f)
+      (l/induction f
+        (:zero (l/intro s t _ hstep) (l/rw [op/big-step] :at hstep) (l/simp :at hstep))
+        (:succ [k ih]
+          (l/intro s t hi hstep)
+          (l/rw [op/big-step] :at hstep)
+          (l/simp :at hstep)
+          (l/by-cases hc (= (op/eval-wcond s c) true))
+          [(l/simp [hc] :at hstep)
+           (l/obtain (or hnone [mid hmid]) := (opt-state-cases (op/big-step k body s)))
+           [(l/simp [hnone] :at hstep)]
+           [(l/simp [hmid] :at hstep)
+            (l/exact (ih mid t (hbody k s mid [hi hc] hmid) hstep))]]
+          [(l/have hcf (= (op/eval-wcond s c) false) :by [(l/simp [hc])])
+           (l/simp [hcf] :at hstep)
+           (l/rw [(<- hstep)])
+           (l/exact [hi hcf])]))]}))
+
+;; ---------------------------------------------------------------------------
+;; §10.4–§10.8: Verified `ADD` Loop — Partial & Total Correctness (pp. 145–149)
+;; ---------------------------------------------------------------------------
+
+(defn prog-add
+  "Adds `y` into `x` using a `while y > 0` loop (p. 145):
+    `while y > 0 do (x := x + 1; y := y - 1)`."
+  []
+  (op/w-while (op/wc-gt-zero (op/v-y))
+              (op/w-seq (op/w-assign (op/v-x) (op/we-add (op/we-var (op/v-x)) (op/we-const 1)))
+                        (op/w-assign (op/v-y) (op/we-sub (op/we-var (op/v-y)) (op/we-const 1))))))
+(l/defschema prog-add [] op/Stmt)
+
+(l/defthm ch10-add-partial-correctness
+  "§10.5 (p. 145): Partial correctness of `ADD` via `ch10-hoare-while` +
+  loop invariant `I(s) := (:x s) + (:y s) = a + b`."
+  [[a :nat] [b :nat]]
+  (hoare-triple (fn [[s op/WhileState]] (and (= (:x s) a) (= (:y s) b)))
+                (prog-add)
+                (fn [[s op/WhileState]] (and (= (:x s) (+ a b)) (= (:y s) 0))))
+  {:uses [ch10-hoare-while ch10-hoare-conseq ch10-hoare-seq ch10-hoare-assign]
+   :proof
+   [(l/unfold prog-add)
+    (l/have hbody
+      (hoare-triple (fn [[s op/WhileState]]
+                      (and (= (+ (:x s) (:y s)) (+ a b))
+                           (= (op/eval-wcond s (op/wc-gt-zero (op/v-y))) true)))
+                    (op/w-seq (op/w-assign (op/v-x) (op/we-add (op/we-var (op/v-x)) (op/we-const 1)))
+                              (op/w-assign (op/v-y) (op/we-sub (op/we-var (op/v-y)) (op/we-const 1))))
+                    (fn [[s op/WhileState]] (= (+ (:x s) (:y s)) (+ a b))))
+      :by [(l/unfold hoare-triple)
+           (l/intro f s t hpre hstep)
+           (l/cases f
+             (:zero (l/simp [op/big-step] :at hstep))
+             (:succ [k]
+               (l/cases k
+                 (:zero (l/simp [op/big-step] :at hstep))
+                 (:succ [m]
+                   (l/simp [op/big-step op/eval-wexpr op/eval-wcond op/w-get op/w-set] :at [hpre hstep])
+                   (l/obtain [hsum hgt] := hpre)
+                   (l/rw [(<- hstep)])
+                   (l/simp)
+                   l/grind))))])
+    (l/have hw := (ch10-hoare-while (fn [s] (= (+ (:x s) (:y s)) (+ a b)))
+                                    (op/wc-gt-zero (op/v-y))
+                                    (op/w-seq (op/w-assign (op/v-x) (op/we-add (op/we-var (op/v-x)) (op/we-const 1)))
+                                              (op/w-assign (op/v-y) (op/we-sub (op/we-var (op/v-y)) (op/we-const 1))))
+                                    hbody))
+    (l/have hpre-imp
+      (l/forall [s op/WhileState]
+        (l/=> (and (= (:x s) a) (= (:y s) b))
+              (= (+ (:x s) (:y s)) (+ a b))))
+      :by [(l/intro s hs) (l/obtain [hx hy] := hs) l/omega])
+    (l/have hpost-imp
+      (l/forall [s op/WhileState]
+        (l/=> (and (= (+ (:x s) (:y s)) (+ a b))
+                   (= (op/eval-wcond s (op/wc-gt-zero (op/v-y))) false))
+              (and (= (:x s) (+ a b)) (= (:y s) 0))))
+      :by [(l/intro s hs)
+           (l/obtain [hsum hgt] := hs)
+           (l/simp [op/eval-wcond op/w-get] :at hgt)
+           (l/constructor)
+           [l/grind]
+           [l/grind]])
+    (l/exact (ch10-hoare-conseq
+               (fn [s] (and (= (:x s) a) (= (:y s) b)))
+               (fn [s] (= (+ (:x s) (:y s)) (+ a b)))
+               (fn [s] (and (= (+ (:x s) (:y s)) (+ a b))
+                            (= (op/eval-wcond s (op/wc-gt-zero (op/v-y))) false)))
+               (fn [s] (and (= (:x s) (+ a b)) (= (:y s) 0)))
+               (op/w-while (op/wc-gt-zero (op/v-y))
+                           (op/w-seq (op/w-assign (op/v-x) (op/we-add (op/we-var (op/v-x)) (op/we-const 1)))
+                                     (op/w-assign (op/v-y) (op/we-sub (op/we-var (op/v-y)) (op/we-const 1)))))
+               hpre-imp hw hpost-imp))]})
+
+(l/defthm ch10-add-total-correctness
+  "§10.8 (p. 149): Total correctness of `ADD` — terminates for EVERY `(x, y)` in
+  `y + 2` fuel steps with `(:x final) = x + y` and `(:y final) = 0`."
+  [[y :nat] [x :nat] [t :nat]]
+  (= (op/big-step (+ y 2) (prog-add) {:x x :y y :t t})
+     (op/os-some {:x (+ x y) :y 0 :t t}))
+  {:proof
+   [(l/induction y :generalizing [x]
+      (:zero
+        (l/unfold prog-add)
+        (l/rw [op/big-step])
+        (l/simp [op/eval-wcond op/w-get]))
+      (:succ [k ih]
+        (l/unfold prog-add)
+        (l/rw [op/big-step])
+        (l/simp [op/eval-wcond op/w-get])
+        (l/have hbody-step
+          (= (op/big-step (+ k 2)
+               (op/w-seq (op/w-assign (op/v-x) (op/we-add (op/we-var (op/v-x)) (op/we-const 1)))
+                         (op/w-assign (op/v-y) (op/we-sub (op/we-var (op/v-y)) (op/we-const 1))))
+               {:x x :y (+ k 1) :t t})
+             (op/os-some {:x (+ x 1) :y k :t t}))
+          :by [(l/simp [op/big-step op/eval-wexpr op/w-get op/w-set])])
+        (l/rw [hbody-step])
+        (l/simp)
+        (l/have h1 := (ih (+ x 1)))
+        (l/unfold prog-add :at h1)
+        (l/rw [h1])
+        (l/simp)
+        l/omega))]})
+
+(defn live-checks? []
+  (= (op/big-step 10 (prog-add) {:x 7 :y 5 :t 0})
+     (op/os-some {:x 12 :y 0 :t 0})))
+
+(defn run-checks! []
+  (println "ch10-live:" (live-checks?))
+  (doseq [[nm thm] [["ch10-hoare-skip" ch10-hoare-skip]
+                    ["ch10-hoare-assign" ch10-hoare-assign]
+                    ["ch10-hoare-seq" ch10-hoare-seq]
+                    ["ch10-hoare-if" ch10-hoare-if]
+                    ["ch10-hoare-conseq" ch10-hoare-conseq]
+                    ["ch10-hoare-while" ch10-hoare-while]
+                    ["ch10-add-partial-correctness" ch10-add-partial-correctness]
+                    ["ch10-add-total-correctness" ch10-add-total-correctness]]]
+    (let [r (l/check! thm)]
+      (println nm ":" (:status r))
+      (when (not= (:status r) :ok)
+        (throw (ex-info (str "FAILED " nm) r))))))
