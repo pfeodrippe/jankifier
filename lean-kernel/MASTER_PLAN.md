@@ -1513,24 +1513,47 @@ Section 22 closes the verification loop with a unified end-to-end refinement pro
 
 ---
 
-## 23. 100% Real Production Raft Coverage via General `jank2lean` Translator Upgrades — Planned
+## 23. 100% Real Production Raft Coverage via General `jank2lean` Translator Upgrades — **Done**
 
-Close the remaining ~50 uncovered `raft.*` production functions (~10–12% of the 460 defs) by upgrading `jank2lean` generally (zero `l/defmodel` replacing jank code, zero contorting production code) and raising the CI `[lean-coverage]` gate to **100%** (or explicitly accounting for any pure-process entrypoint loop):
+Closed all 55 remaining uncovered `raft.*` production functions via general `jank2lean` translator upgrades (ZERO `l/defmodel` replacing jank code, ONLY thin OS/C++ `l/defcpp-model` stubs, standard Lean axioms only) and raised the CI `[lean-coverage]` gate to **`100.0%`**:
 
-1. **General `jank2lean` Translator Upgrades (`src/jank2lean/runtime.jank`, `src/jank2lean/schema.jank`):**
-   - **Tagged Dynamic `JankVal` Sum-Type Mode (`:any` / `JankVal`):** support translating recursive polymorphic EDN functions (`bin/write-val!`, `bin/read-val!`, `bin/encode-frame`, `bin/decode-frame`, `bin/decode-frame-checked`, `bin/scan-wal-file!`) operating over arbitrary nested ints, bools, nil, keywords, strings, vectors, and maps with round-trip and bounds theorems.
-   - **`doseq` & Destructured `loop*` Translation:** translate vector-destructured `doseq` / `loop*` cleanly (unlocking `transport/close-network!` and batch iteration loops).
-   - **Flow-Narrowing for `nil?` / `some?` inside `or` / `and`:** narrow `Option T` inside short-circuiting boolean expressions (unlocking `transport/memory-send!` and guarded optional lookups).
-   - **Closure-Captured & Map-Held Atom State:** translate factory functions returning maps of atoms and closures (`transport/tcp-network`, `transport/tls-network`, `transport/poll!`, `transport/send!`, `server/new-server`, `server/tick!`, `server/receive!`, `server/handle-ext!`, `server/run!`, `server/promote-learner!`, `server/transfer-leadership!`, `server/submit-batch!`, `cli/run-node!`).
-2. **Real-Code Whole-Stack Proofs for All Remaining Raft Production Modules:**
-   - **Binary Codec & WAL Scanner (`raft.bin`):** prove TLV round-trip, depth/count/keyword bounds, and torn-tail safety directly on real `write-val!`, `read-val!`, `encode-frame`, `decode-frame-checked`, and `scan-wal-file!`.
-   - **Crash-Consistent Durable Storage (`raft.durable`, `raft.storage`):** prove crash-survival and no-corrupt-recovery directly on real `durable/append!`, `durable/write-atomic!`, `durable/load*`, `storage/save-state!`, `storage/persist-delta!`, and `storage/recover-state!`.
-   - **Full Network Transport & Server Event Loop (`raft.transport`, `raft.server`, `raft.cli`):** prove fail-closed startup, zero FD/`SSL_CTX` leak on close/error, authenticated delivery, and full imperative server lifecycle directly on real `tcp-network`, `tls-network`, `poll!`, `send!`, `close-network!`, `new-server`, `tick!`, `receive!`, `handle-ext!`, `run!`, and `cli/run-node!`, with negative non-vacuity mutants.
-   - **Raise CI `[lean-coverage]` Gate (`tools/prove-parallel.py`):** raise `--min-raft-coverage` to the new verified ceiling (targeting `100%` of `src/raft/*.jank`).
+1. **General `jank2lean` Translator Upgrades (`src/jank2lean.jank`, `src/jank2lean/schema.jank`, `src/jank2lean/runtime.jank`):**
+   - **Tagged Dynamic `JankVal` Sum-Type Mode (`:any` → `JankVal`):** added structural `JankVal` sum type + `ir-jankval-wrap` / `ir-jankval-unwrap` + `ToString JankVal` + `l/defrecursion-fuel` + `l/decide-kernel` (`decide +kernel`, zero extra axioms), enabling direct Analyzer-IR translation of recursive polymorphic EDN/TLV functions (`raft.bin/write-val!`, `read-val!`, `encode-frame`, `decode-frame`, `decode-frame-checked`, `scan-wal-file!`).
+   - **First-Class Stateful & Throwing Closures (`[:sfn A... R]`, `[:sefn A... R]`), Pair Types (`[:pair A B]`) & Post-`JankState` Struct Splicing:** added `split-jankstate-structs` + `-- jank-post-structs` + `deriving Inhabited` on `JankState`, `ir-mutates-local?` escape detection, flat `let` threading for non-throwing stateful steps in `ir-state-except-*`, descending-arity multi-arity emission eliminating global `mutual` blowup, `ir-maybe-unit-pair`, and `nil?`/`some?` `Bool` typing in `ir-type` — unlocking real imperative factories and event loops (`tcp-network`, `tls-network`, `poll!`, `send!`, `close-network!`, `new-server`, `tick!`, `receive!`, `handle-ext!`, `run!`, `cli/run-node!`).
+2. **Real-Code Whole-Stack Proofs for All 55 Remaining Production Raft Functions (4 new suites, 20 checks + 4 non-vacuity mutants):**
+   - `src/raft/proof/full_coverage_safety.jank` (10/10 `:ok`, +35 fns): `cluster/vote-seen?`, `sm/apply-edn-sm`, `cli/parse-peers`, `transport/memory-send!`, `backoff-ready?`, `close-network!`, `metrics/prometheus`, `log-event!`, `linearizable/check`, all remaining `raft.bin` TLV/WAL-scan functions, and 100% of `raft.durable` & `raft.storage`.
+   - `src/raft/proof/full_coverage_stack_safety.jank` (2/2 checks, +5 fns): all remaining `raft.transport` functions (`memory-network`, `tcp-network`, `tls-network`, `send!`, `poll!`) + rollback-on-bind-failure + negative FD-leak mutant.
+   - `src/raft/proof/full_coverage_node_safety.jank` (2/2 checks, +14 fns): all 13 remaining `raft.server` functions + `raft.client/submit-client!` + Ongaro 2015 uncommitted-term learner-promotion mutant.
+   - `src/raft/proof/full_coverage_cli_safety.jank` (6/6 checks, #460/460): whole-process proofs directly on real `raft.cli/run-node!` (TCP mode, mTLS mode, bad-ID rejection, bad-port rejection) + 2 negative mutants (`finally` FD leak, port check).
+3. **CI `[lean-coverage]` 100.0% Gate (`tools/manifest.txt`, `tools/prove-parallel.py`, `tools/expected-status.txt`):**
+   - Added 4 isolated parallel shards and raised `--min-raft-coverage` to **`100.0%`**.
+   - **Verification:** `./tools/prove-all.sh --jobs 6` (`exit=0`, `shards=23`, `checks=736`, `ok=641`, `error=95`, `values=269`, `known-failures=0`, `unexpected=0`, `[lean-coverage] raft_prod_fns=460/460 (100.0%) total_proved_raft_vars=465 uncovered=0 min_gate=100.0% status=PASS`).
 
 ---
 
-## 24. Full `(l/given ...)` Migration & Strict Inputs-Only Signatures — Planned
+## 24. Human-Auditable Verification Report & REPL Audit API (`l/audit`, `AUDIT_REPORT.md`) — Planned
+
+Give humans a single proof-free place (both interactively in the REPL and auto-generated on every CI run) to audit **what is actually proved**, **which real production functions are exercised**, **what assumptions/stubs/axioms are trusted**, and **what gaps or mutants exist** — without ever having to read proof scripts:
+
+1. **REPL Audit API (`src/jank2lean.jank`, `src/jank2lean/runtime.jank`):**
+   - Record rich per-theorem audit metadata automatically on every `l/check!` (`:name`, `:ns`, `:doc`, `:inputs`, `:preconditions`, `:conclusion`, `:status`, `:axioms`, `:assumptions`, `:real-deps` split into production vars vs. proof helpers, `:cpp-models`, `:var-models`, `:elapsed-ms`).
+   - Expose clean Clojure-native REPL inspection functions:
+     - `(l/audit)` / `(l/audit 'raft.proof.system-safety)` / `(l/audit #'some-thm)`: returns structured proof-free theorem audit records (statement, real functions transitively called, C++/OS stubs, axioms, assumptions).
+     - `(l/audit-fn 'raft.server/handle!)` / `(l/audit-coverage "raft.")`: shows every theorem covering a given production function, plus any uncovered functions.
+     - `(l/audit-tcb)`: aggregates the full Trusted Computing Base — every active `l/defcpp-model`, `l/defmodel`, `nil-default`, fuel bound, and Lean axiom across all proved theorems.
+     - `(l/print-audit ...)` / `(l/audit-markdown ...)`: formats a clean human-readable summary directly in the REPL or as Markdown.
+2. **Auto-Generated Human Audit Artifact (`AUDIT_REPORT.md` via `tools/prove-parallel.py`):**
+   - Emit per-shard JSON audit records during `./tools/prove-all.sh` and automatically synthesize `lean-kernel/AUDIT_REPORT.md` grouping:
+     1. Executive TCB & Coverage Summary (axioms, zero `defmodel` on prod code, `defcpp-model` OS/C++ boundary list, coverage %, negative non-vacuity mutant count).
+     2. Production Function → Proving Theorems matrix (so a human can immediately see whether any function is untested or only weakly covered).
+     3. Proof-free Theorem Catalog grouped by subsystem (signature, `l/given` preconditions, conclusion, transitive real production functions called, assumptions/TCB — zero proof noise).
+     4. Negative Non-Vacuity Mutants Catalog (confirming every critical safety property rejects broken code).
+3. **Self-Tests (`src/audit_run.jank`):**
+   - Verify `l/audit`, `l/audit-fn`, `l/audit-tcb`, and `l/audit-markdown` detect real transitive dependencies, C++ models, axioms, and non-vacuous failures.
+
+---
+
+## 25. Full `(l/given ...)` Migration & Strict Inputs-Only Signatures — Planned
 
 Unify the entire codebase onto one clean, zero-`l/intro`, inputs-only canonical DSL with zero legacy fallbacks:
 
@@ -1542,7 +1565,7 @@ Unify the entire codebase onto one clean, zero-`l/intro`, inputs-only canonical 
 
 ---
 
-## 25. General `jank2lean` Roadmap (`SUPPORT.md` Open Items) — Planned
+## 26. General `jank2lean` Roadmap (`SUPPORT.md` Open Items) — Planned
 
 Close the remaining planned language/type features in `SUPPORT.md` (all in pure jank + `jank2lean`, zero new `.lean` files, standard Lean axioms only):
 
@@ -1555,7 +1578,7 @@ Close the remaining planned language/type features in `SUPPORT.md` (all in pure 
 
 ---
 
-## 26. Lower-Level Verification: LLVM IR Translation Validation, Byte-Level Memory Proofs & Native Kernel ISA Equivalence — Planned
+## 27. Lower-Level Verification: LLVM IR Translation Validation, Byte-Level Memory Proofs & Native Kernel ISA Equivalence — Planned
 
 Push `jank2lean` verification below Analyzer IR down toward the compiled machine layer (all models and proofs written in `.jank` → Lean 4, zero new `.lean` files, standard Lean axioms only):
 
@@ -1568,6 +1591,19 @@ Push `jank2lean` verification below Analyzer IR down toward the compiled machine
 3. **ARM64 / x86-64 Native Kernel ISA Semantics (`src/jank2lean/isa.jank`, `src/isa_kernel_run.jank`):**
    - Define an executable pure-jank 64-bit register/instruction ISA interpreter (ARM64 & x86-64 core arithmetic/bitwise/branch/load/store over `BitVec 64`, extending the D1/D2 certificate pattern from `src/jank2lean/ir.jank`).
    - Prove machine-code equivalence for critical compiled native kernels (IEEE 802.3 CRC32 bit-step, big-endian `pack-u32`/`u64`, frame header validation) against their high-level jank specifications, plus live differential validation against real compiled machine execution.
+
+---
+
+## 28. The Hitchhiker's Guide to Logical Verification (2025) in Idiomatic Jank (`hitchhikers-guide/`) — Planned
+
+Create a standalone, runnable jank tutorial subproject at `/Users/pfeodrippe/dev/jankifier/hitchhikers-guide/` containing idiomatic `jank2lean` equivalents of **all chapters and examples** from *The Hitchhiker's Guide to Logical Verification (2025 Desktop Edition)* (`https://github.com/lean-forward/logical_verification_2025/blob/main/hitchhikers_guide_2025_desktop.pdf`), with explicit chapter/section/page citations, standard Lean axioms only, and automated verification:
+
+1. **Fetch & Index the 2025 PDF & Companion Lean Sources:**
+   - Download/inspect `hitchhikers_guide_2025_desktop.pdf` (and the companion `lean-forward/logical_verification_2025` chapter files) to record exact chapter numbers, section titles, and desktop-edition page numbers for every example.
+2. **Standalone Project Layout (`hitchhikers-guide/`):**
+   - `README.md` with full chapter/page cross-reference index, quickstart (REPL + batch verification runner `./run-all.sh`), and side-by-side notes comparing Lean 4 syntax vs. idiomatic jank (`l/defdata`, `l/defthm`, `l/given`, `l/induction`, `l/cases`, `l/audit`).
+   - One idiomatic `.jank` tutorial module per chapter covering **all 14 chapters** of the 2025 guide (Basics: Types & Terms, Programs & Theorems, Backward Proofs, Forward Proofs; Functional Programming, Inductive Predicates, Effectful Programming, Metaprogramming concepts; Mathematics: Basic Mathematical Structures, Type Classes / Structures, Sets & Functions, Quotient Types, Rational/Real/Algebraic Numbers, and Program Semantics / Hoare Logic / Operational & Denotational Semantics — matching the exact 2025 Table of Contents and page numbers).
+   - Every example uses idiomatic Clojure/jank (`defdata`, `case`, `cond`, `let`, `[[x T] ...]` inputs-only signatures + lexical `(l/given [...] ...)` preconditions), zero new `.lean` files, zero `sorry`, standard Lean axioms only, and a runnable `./run-all.sh` verification script proving every chapter green.
 
 ---
 

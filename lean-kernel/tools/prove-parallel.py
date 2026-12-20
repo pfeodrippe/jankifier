@@ -143,6 +143,41 @@ RAFT_SHARDS = [
       "src/raft/proof/system_safety.jank"],
      ["src/raft/proof/refinement_safety.jank",
       "@run raft.proof.refinement-safety"]),
+    ("raft-full-coverage",
+     ["src/raft/core.jank", "src/raft/cluster.jank", "src/raft/wal.jank",
+      "src/raft/wire.jank", "src/raft/protocol.jank", "src/raft/ops.jank",
+      "src/raft/sm.jank", "src/raft/bin.jank", "src/raft/durable.jank",
+      "src/raft/storage.jank", "src/raft/tcp.jank", "src/raft/tls.jank",
+      "src/raft/transport.jank", "src/raft/metrics.jank", "src/raft/server.jank",
+      "src/raft/client.jank", "src/raft/linearizable.jank", "src/raft/cli.jank"],
+     ["src/raft/proof/full_coverage_safety.jank",
+      "@run raft.proof.full-coverage-safety"]),
+    ("raft-full-coverage-stack",
+     ["src/raft/core.jank", "src/raft/cluster.jank", "src/raft/wal.jank",
+      "src/raft/wire.jank", "src/raft/protocol.jank", "src/raft/ops.jank",
+      "src/raft/sm.jank", "src/raft/bin.jank", "src/raft/durable.jank",
+      "src/raft/storage.jank", "src/raft/tcp.jank", "src/raft/tls.jank",
+      "src/raft/transport.jank", "src/raft/metrics.jank"],
+     ["src/raft/proof/full_coverage_stack_safety.jank",
+      "@run raft.proof.full-coverage-stack-safety"]),
+    ("raft-full-coverage-node",
+     ["src/raft/core.jank", "src/raft/cluster.jank", "src/raft/wal.jank",
+      "src/raft/wire.jank", "src/raft/protocol.jank", "src/raft/ops.jank",
+      "src/raft/sm.jank", "src/raft/bin.jank", "src/raft/durable.jank",
+      "src/raft/storage.jank", "src/raft/tcp.jank", "src/raft/tls.jank",
+      "src/raft/transport.jank", "src/raft/metrics.jank", "src/raft/server.jank",
+      "src/raft/client.jank"],
+     ["src/raft/proof/full_coverage_node_safety.jank",
+      "@run raft.proof.full-coverage-node-safety"]),
+    ("raft-full-coverage-cli",
+     ["src/raft/core.jank", "src/raft/cluster.jank", "src/raft/wal.jank",
+      "src/raft/wire.jank", "src/raft/protocol.jank", "src/raft/ops.jank",
+      "src/raft/sm.jank", "src/raft/bin.jank", "src/raft/durable.jank",
+      "src/raft/storage.jank", "src/raft/tcp.jank", "src/raft/tls.jank",
+      "src/raft/transport.jank", "src/raft/metrics.jank", "src/raft/server.jank",
+      "src/raft/client.jank", "src/raft/cli.jank"],
+     ["src/raft/proof/full_coverage_cli_safety.jank",
+      "@run raft.proof.full-coverage-cli-safety"]),
     ("jank-lang",
      [],
      ["src/jank_lang_safety.jank", "@run jank-lang-safety"]),
@@ -212,7 +247,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--no-cache", action="store_true")
-    ap.add_argument("--min-raft-coverage", type=float, default=85.0)
+    ap.add_argument("--min-raft-coverage", type=float, default=100.0)
     args = ap.parse_args()
 
     manifest = parse_manifest()

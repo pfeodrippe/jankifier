@@ -95,7 +95,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Area | Status | Notes |
 |---|---|---|
 | Default untyped integer | Supported | `Int32` semantics; `src/int32_run.jank` |
-| Detached `defschema` (`[[name type] ...]`) | Supported | `:i8`..`:u64`, `:f32`, `:f64`, `:bool`, `:char`, `:nat`, `:keyword`, `[:vec T]`, `[:map K V]`, `[:set T]`, `[:maybe T]`, `[:fn A B]` |
+| Detached `defschema` (`[[name type] ...]`) | Supported | `:i8`..`:u64`, `:f32`, `:f64`, `:bool`, `:char`, `:nat`, `:keyword`, `:any` (`JankVal`), `[:pair A B]`, `[:vec T]`, `[:map K V]`, `[:set T]`, `[:maybe T]`, `[:fn A B]`, `[:sfn A... R]`, `[:sefn A... R]` |
 | `:nat` mathematical model | Supported | induction and Recursor proofs |
 | Machine-width integers & return-range obligations (T6) | Supported | width schemas follow jank's real integer rules (32-bit wrap when both operands fit `Int32`, else 64-bit), `l/add-of-fits`/`sub-of-fits`/`mul-of-fits` lemmas, `l/check-return-range!` obligation checker, 41-case runtime conformance suite; `src/int_width_run.jank`, `src/int_conformance_run.jank`, `src/maybe_option_run.jank` |
 | Floating-point proofs | Partial / assumption | type mapping exists; limited IEEE proof coverage |
@@ -151,7 +151,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Raft dynamic membership (§4.1 single-server) | Supported | 6 dynamic safety theorems (`membership_safety.jank`) + 2 bounded liveness theorems (`membership_liveness.jank`) |
 | Raft production features (PreVote, ReadIndex, LeaderTransfer, Learners, pipelining, batching, WAL rotation, O(log N) lookup) | Supported | proved in `prod_features_safety.jank`, `ops_safety.jank`, `perf_bounds.jank`, `codec_safety.jank`, `storage_safety.jank`, `transport_safety.jank`, `fairness_liveness.jank` |
 | Raft vote-counting, quorum intersection & ghost vote log | Supported | duplicate-free quorum intersection (`quorum.jank`), vote dedup bridge (`votes.jank`), and ghost vote-log faithfulness/unicity across all cluster handlers (`election.jank`) |
-| Raft real imperative stack & end-to-end refinement proofs (`durable`, `bin`, `tcp`, `tls`, `transport`, `server`, `metrics`, `cli`, `wal`, `storage`, `linearizable`, `cluster`, `client`) | Supported | 16 whole-stack checks (`imperative_stack_safety.jank`) + 11 refinement & coverage checks incl. `raft-e2e-imperative-refinement-safety`, `raft-e2e-imperative-kv-linearizable-safety` & 3 cross-layer mutants (`refinement_safety.jank`); zero `defmodel` on jank code, CI `[lean-coverage]` gate `>= 85.0%` (`405/460`, `88.0%`) |
+| Raft real imperative stack & end-to-end refinement proofs (`durable`, `bin`, `tcp`, `tls`, `transport`, `server`, `metrics`, `cli`, `wal`, `storage`, `linearizable`, `cluster`, `client`) | Supported | 16 whole-stack checks (`imperative_stack_safety.jank`) + 11 refinement checks (`refinement_safety.jank`) + 20 full-coverage whole-stack/process checks & mutants (`full_coverage_safety.jank`, `full_coverage_stack_safety.jank`, `full_coverage_node_safety.jank`, `full_coverage_cli_safety.jank`); zero `defmodel` on jank code, CI `[lean-coverage]` gate **`100.0%` (`460/460`, `0` uncovered)** |
 | Raft I/O/codec/TLS/TCP, cross-module seams, whole-system & differential conformance | Supported | 30 pure-jank + C++ CRC32 checks (`cpp_safety.jank`), 11 server-extension/seam checks (`server_ext_safety.jank`), 7 whole-system end-to-end checks (`system_safety.jank`), 12 aux checks (`aux_safety.jank`), 51+15 runtime-vs-Lean differential checks (`diff_conformance_run.jank`, `diff_corpus_run.jank`) |
 | Raft chaos, linearizability, soak, benchmark & multi-process crash tests | Supported | `raft_chaos_run.jank`, `raft_linearizable_run.jank`, `raft_soak_run.jank`, `raft_prod_soak.jank`, `raft_bench.jank`, `tools/raft-multiprocess-chaos.sh` |
 | Clojars packaging (`jank2lean` + standalone `raft` + `raft-proofs`) | Supported | `packages/jank2lean/build-package.sh`, `packages/raft/build-package.sh` |
@@ -183,9 +183,9 @@ theorems use only Lean's standard three axioms (`propext`, `Classical.choice`,
 ## Current evidence
 
 ```text
-ParallelJankProve: exit=0, shards=19, jobs=6
-[lean-coverage] raft_prod_fns=405/460 (88.0%) total_proved_raft_vars=409 uncovered=55 min_gate=85.0% status=PASS
-checks=716 ok=625 error=91 values=269 known-failures=0 unexpected=0
+ParallelJankProve: exit=0, shards=23, jobs=6
+[lean-coverage] raft_prod_fns=460/460 (100.0%) total_proved_raft_vars=465 uncovered=0 min_gate=100.0% status=PASS
+checks=736 ok=641 error=95 values=269 known-failures=0 unexpected=0
 raft-multiprocess-chaos.sh: PASS (3 OS processes converged after SIGKILL + torn binary WAL)
-nrepl.sh live hot-reload check: PASS (ir-num-lit? hot-reloaded and verified in-process)
+nrepl.sh live hot-reload check: PASS (runtime.jank hot-reloaded and full_coverage_cli_safety verified in-process)
 ```
