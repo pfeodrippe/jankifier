@@ -772,7 +772,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Conclusion:** `(l/forall [x :u32] (= (api-add32 x) (+ x 1)))`
 - **Axioms:** `none`
 
-#### `twice-is-sum` (`:ok`, 2ms)
+#### `twice-is-sum` (`:ok`, 3ms)
 - **Conclusion:** `(l/forall [x :nat] (= (api-twice x) (+ x x)))`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
@@ -786,7 +786,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `audit-run` (1 proved)
 
-#### `audit-quad-ge-self` (`:ok`, 155ms)
+#### `audit-quad-ge-self` (`:ok`, 156ms)
 > Quadrupling a natural number is always >= the input.
 
 - **Inputs:** `[[x :nat]]`
@@ -796,7 +796,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `d3-models-run` (4 proved)
 
-#### `d3-concurrency-atomic-no-lost-updates` (`:ok`, 2050ms)
+#### `d3-concurrency-atomic-no-lost-updates` (`:ok`, 2319ms)
 > D3.7 (PROVED): under ANY arbitrary interleaving schedule `evs` of threads 1 & 2, once both threads finish their atomic swap!, `:shared` is guaranteed to equal 2 (zero lost updates across all schedules).
 
 - **Inputs:** `[[evs [:vec :nat]]]`
@@ -804,13 +804,13 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Conclusion:** `(= (:shared (run-atomic-sched (init-world) evs)) 2)`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `d3-concurrency-race-mutant-lost-update` (`:ok`, 33ms)
+#### `d3-concurrency-race-mutant-lost-update` (`:ok`, 20ms)
 > D3.7 (COUNTEREXAMPLE PROVED): the non-atomic load-then-store race mutant loses an update under interleaving [1 3 2 4] (both threads finish, yet shared = 1 != 2).
 
 - **Conclusion:** `(let [w (run-race-sched (init-world) [1 3 2 4])] (and (= (:t1-done w) true) (= (:t2-done w) true) (= (:shared w) 1)))`
 - **Axioms:** `none`
 
-#### `d3-lazy-take-drop-reconstruct` (`:ok`, 23ms)
+#### `d3-lazy-take-drop-reconstruct` (`:ok`, 13ms)
 > Finite-prefix semantics: for every prefix length n and sequence xs, (concat (take n xs) (drop n xs)) = xs and |take n xs| <= min(n, |xs|).
 
 - **Inputs:** `[[n :nat] [xs [:vec :nat]]]`
@@ -826,7 +826,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `deep-semantics-run` (4 proved)
 
-#### `deep-cert-raft-member` (`:ok`, 718ms)
+#### `deep-cert-raft-member` (`:ok`, 780ms)
 > D2 Certificate 2: `eval-ir (raft-member-ir)` agrees bit-for-bit with REAL `raft.core/member?` for ALL peer lists, ALL node IDs, and ALL fuel >= 2.
 
 - **Inputs:** `[[peers [:vec :i32]] [id :i32] [fuel :nat]]`
@@ -835,7 +835,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.core/member?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `deep-cert-raft-quorum` (`:ok`, 1201ms)
+#### `deep-cert-raft-quorum` (`:ok`, 1316ms)
 > D2 Certificate 1: `eval-ir (raft-quorum-ir)` agrees bit-for-bit with REAL `raft.core/quorum` for ALL peer lists and ALL fuel >= 6.
 
 - **Inputs:** `[[peers [:vec :i32]] [fuel :nat]]`
@@ -844,7 +844,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.core/quorum`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `deep-cert-raft-up-to-date` (`:ok`, 98ms)
+#### `deep-cert-raft-up-to-date` (`:ok`, 109ms)
 > D2 Certificate 3: `eval-ir (raft-up-to-date-ir)` agrees bit-for-bit with REAL `raft.core/up-to-date?` for ALL `RaftState`, candidate terms/indices, and ALL fuel >= 6.
 
 - **Inputs:** `[[st RaftState] [term :nat] [idx :i32] [fuel :nat]]`
@@ -853,7 +853,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (6):** `raft.core/entry`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-term`, `raft.core/missing-entry`, `raft.core/up-to-date?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `deep-ir-fuel-monotonicity` (`:ok`, 5651ms)
+#### `deep-ir-fuel-monotonicity` (`:ok`, 6186ms)
 > D1 Fuel Monotonicity: if `eval-ir prog st k` halts, then running with any larger fuel `k2 >= k` yields the exact same final `IRState`.
 
 - **Inputs:** `[[prog [:vec IRInstr]] [k :nat] [st IRState] [k2 :nat]]`
@@ -863,7 +863,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `jank-lang-safety` (16 proved)
 
-#### `jank-j1-nanbox-tags-disjoint` (`:ok`, 12456ms)
+#### `jank-j1-nanbox-tags-disjoint` (`:ok`, 11861ms)
 > J1 (PROVED on current jank oref.hpp:94-208): small_real (< 0xFFF8), small_integer (0xFFF9_0000), and pointer (0xFFFA) tags are pairwise disjoint, and tag_int / tag_ptr always classify into their exact unique bucket.
 
 - **Inputs:** `[[n [:* cpp/jank_rt_current.NanBoxCurrent]] [hi16 :i32] [mid16 :i32]]`
@@ -871,7 +871,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (6):** `jank-lang-safety/cur-is-int`, `jank-lang-safety/cur-is-ptr`, `jank-lang-safety/cur-is-real`, `jank-lang-safety/cur-tag-int-hi`, `jank-lang-safety/cur-tag-int-mid`, `jank-lang-safety/cur-tag-ptr-hi`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `jank-j10-loop-recur-fixed-holds` (`:ok`, 9ms)
+#### `jank-j10-loop-recur-fixed-holds` (`:ok`, 8ms)
 > J10 (PROVED on proposed fix): widening loop local to object_ref when recur type differs accumulates exact 4 * 0.5 = 2.0 (20 tenths) and preserves sum for all non-overflowing steps.
 
 - **Inputs:** `[[lp [:* cpp/jank_rt_fixed.LoopTypingFixed]] [acc :i32] [d :i32]]`
@@ -879,7 +879,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `jank-lang-safety/fix-loop-step`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `jank-j2-nanbox-bug-witnesses` (`:ok`, 14ms)
+#### `jank-j2-nanbox-bug-witnesses` (`:ok`, 26ms)
 > J2 (COUNTEREXAMPLE WITNESSES PROVED): in current jank oref.hpp:194: - 0xFFF8 (65528, x86 0.0/0.0 qNaN) matches NO tag bucket at all; - 0xFFF9 (65529, mid=0) causes float -> small_integer type confusion; - 0xFFFA (65530) forges an arbitrary wild heap pointer!
 
 - **Inputs:** `[[n [:* cpp/jank_rt_current.NanBoxCurrent]]]`
@@ -887,7 +887,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (4):** `jank-lang-safety/cur-is-int`, `jank-lang-safety/cur-is-ptr`, `jank-lang-safety/cur-is-real`, `jank-lang-safety/cur-tag-f64-hi`
 - **Axioms:** `propext`
 
-#### `jank-j2-nanbox-fixed-total-safety` (`:ok`, 13ms)
+#### `jank-j2-nanbox-fixed-total-safety` (`:ok`, 12ms)
 > J2 (PROVED on proposed fix): canonicalizing NaNs to positive qNaN 0x7FF8 (32760) guarantees every f64 bit pattern tags exclusively as small_real (zero type confusion, zero forged pointers).
 
 - **Inputs:** `[[n [:* cpp/jank_rt_fixed.NanBoxFixed]] [hi16 :i32] [mid16 :i32] [is-nan :bool]]`
@@ -895,7 +895,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (4):** `jank-lang-safety/fix-is-int`, `jank-lang-safety/fix-is-ptr`, `jank-lang-safety/fix-is-real`, `jank-lang-safety/fix-tag-f64-hi`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `jank-j3-boxed-add-bug-witness` (`:ok`, 500ms)
+#### `jank-j3-boxed-add-bug-witness` (`:ok`, 517ms)
 > J3 (COUNTEREXAMPLE WITNESS PROVED): at a = 2147483647, small_integer + 1 wraps to -2147483648 while unchecked_inc and integer + 1 both produce 2147483648.
 
 - **Inputs:** `[[m [:* cpp/jank_rt_current.BoxedMathCurrent]]]`
@@ -903,7 +903,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `jank-lang-safety/cur-add-ss`, `jank-lang-safety/cur-inc`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `jank-j3-boxed-add-fixed-rep-indep` (`:ok`, 11ms)
+#### `jank-j3-boxed-add-fixed-rep-indep` (`:ok`, 10ms)
 > J3 (PROVED on proposed fix): widening small_integer operands to i64 makes add_small_small agree with add_int_small for ALL i32 pairs and with unchecked_inc at b = 1 (including a = 2147483647).
 
 - **Inputs:** `[[m [:* cpp/jank_rt_fixed.BoxedMathFixed]] [a :i32] [b :i32]]`
@@ -911,7 +911,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `jank-lang-safety/fix-add-is`, `jank-lang-safety/fix-add-ss`, `jank-lang-safety/fix-inc`
 - **Axioms:** `propext`
 
-#### `jank-j4-promoting-sub-bug-witness` (`:ok`, 25ms)
+#### `jank-j4-promoting-sub-bug-witness` (`:ok`, 19ms)
 > J4 (COUNTEREXAMPLE WITNESS PROVED): at l = INT64_MIN, r = 1, current promoting_sub triggers overflow and fails exactness.
 
 - **Inputs:** `[[p [:* cpp/jank_rt_current.PromotingSubCurrent]]]`
@@ -919,7 +919,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `jank-lang-safety/cur-psub-exact`, `jank-lang-safety/cur-psub-ov`
 - **Axioms:** `propext`
 
-#### `jank-j4-promoting-sub-fixed-exact` (`:ok`, 8ms)
+#### `jank-j4-promoting-sub-fixed-exact` (`:ok`, 7ms)
 > J4 (PROVED on proposed fix): using big_integer `l - typed_r->data` on overflow makes promoting_sub exact in Z for ALL i64 pairs.
 
 - **Inputs:** `[[p [:* cpp/jank_rt_fixed.PromotingSubFixed]] [l :i64] [r :i64] [ov :bool]]`
@@ -927,7 +927,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `jank-lang-safety/fix-psub-exact`
 - **Axioms:** `none`
 
-#### `jank-j5-quot-equiv-bug-witness` (`:ok`, 11ms)
+#### `jank-j5-quot-equiv-bug-witness` (`:ok`, 10ms)
 > J5 (COUNTEREXAMPLE WITNESS PROVED): at 2^53 + 1 = 9007199254740993, f64-narrowed (quot x 1) returns 9007199254740992 != x and (== 9007199254740992 9007199254740993) returns true!
 
 - **Inputs:** `[[q [:* cpp/jank_rt_current.IntF64NarrowingCurrent]]]`
@@ -935,7 +935,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `jank-lang-safety/cur-is-equiv`, `jank-lang-safety/cur-quot-one`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `jank-j5-quot-equiv-fixed-exact` (`:ok`, 10ms)
+#### `jank-j5-quot-equiv-fixed-exact` (`:ok`, 9ms)
 > J5 (PROVED on proposed fix): exact i64 quot and is_equiv satisfy (quot x 1) = x and (is_equiv a b) <-> a = b for ALL i64 values.
 
 - **Inputs:** `[[q [:* cpp/jank_rt_fixed.IntExactOpsFixed]] [x :i64] [a :i64] [b :i64]]`
@@ -951,7 +951,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `jank-lang-safety/cur-eq-ib`, `jank-lang-safety/cur-hash-b`, `jank-lang-safety/cur-hash-i`
 - **Axioms:** `propext`
 
-#### `jank-j6-hash-eq-fixed-holds` (`:ok`, 11ms)
+#### `jank-j6-hash-eq-fixed-holds` (`:ok`, 10ms)
 > J6 (PROVED on proposed fix): delegating i64-range big_integers to hash::integer restores (= a b) -> (= (hash a) (hash b)) for ALL i64-range values.
 
 - **Inputs:** `[[h [:* cpp/jank_rt_fixed.IntHashFixed]] [a :i64] [b :i64]]`
@@ -959,7 +959,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `jank-lang-safety/fix-eq-ib`, `jank-lang-safety/fix-hash-b`, `jank-lang-safety/fix-hash-i`
 - **Axioms:** `propext`
 
-#### `jank-j7-bitshift-fixed-ub-free` (`:ok`, 198ms)
+#### `jank-j7-bitshift-fixed-ub-free` (`:ok`, 205ms)
 > J7 (PROVED on proposed fix): masking shift count via `r & 63` guarantees 0 <= shift < 64 (zero C++ shift UB) for ALL i64 inputs (including negative r).
 
 - **Inputs:** `[[s [:* cpp/jank_rt_fixed.BitShiftFixed]] [r :i64]]`
@@ -967,7 +967,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `jank-lang-safety/fix-shift-masked`, `jank-lang-safety/fix-shift-ok`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `jank-j8-atom-fixed-concurrency-safety` (`:ok`, 12ms)
+#### `jank-j8-atom-fixed-concurrency-safety` (`:ok`, 9ms)
 > J8 (PROVED on proposed fix): snapshotting persistent watches before unlock, using val.exchange in reset!, and using compare_exchange_strong in compare-and-set! guarantee re-entrant watch safety, linearizable reset! transitions, and zero spurious CAS failures.
 
 - **Inputs:** `[[a [:* cpp/jank_rt_fixed.AtomFixed]] [cw :bool] [eq :bool] [sp :bool]]`
@@ -975,7 +975,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `jank-lang-safety/fix-atom-cas`, `jank-lang-safety/fix-atom-reentrant`, `jank-lang-safety/fix-atom-reset-lin`
 - **Axioms:** `propext`
 
-#### `jank-j9-ratio-and-nil-order-holds` (`:ok`, 11ms)
+#### `jank-j9-ratio-and-nil-order-holds` (`:ok`, 10ms)
 > J9 (PROVED on current jank ratio.cpp:59, nil.cpp:39, equal.cpp:24): 1. For any non-zero denominator (> INT32_MIN), ratio_data normalizes den > 0. 2. nil comparison is antisymmetric: cmp(l, r) = -cmp(r, l) and cmp(nil, x) = -1.
 
 - **Inputs:** `[[r [:* cpp/jank_rt_current.RatioAndNilCurrent]] [den :i32] [ln :bool] [rn :bool]]`
@@ -983,7 +983,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `jank-lang-safety/cur-nil-cmp`, `jank-lang-safety/cur-ratio-den`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `jank-j9-ratio-create-box-fixed-holds` (`:ok`, 7ms)
+#### `jank-j9-ratio-create-box-fixed-holds` (`:ok`, 19ms)
 > J9 (PROVED on proposed fix): calling make_box(i64) in ratio::create produces small_integer (kind=1) iff num fits in i32, matching make_box(i64) everywhere.
 
 - **Inputs:** `[[r [:* cpp/jank_rt_fixed.RatioFixed]] [num :i64]]`
@@ -993,7 +993,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `lang-coverage-run` (1 proved)
 
-#### `shape-area-dispatch-ok` (`:ok`, 8ms)
+#### `shape-area-dispatch-ok` (`:ok`, 7ms)
 > Polymorphic tagged record dispatch (`shape->area`) proves a = b => rect(a,b) == square(a) using `->` identifier translation and automatic `l/auto`.
 
 - **Inputs:** `[[a :nat] [b :nat]]`
@@ -1002,21 +1002,21 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `maybe-option-run` (3 proved)
 
-#### `maybe-or-unwrap-spec` (`:ok`, 559ms)
+#### `maybe-or-unwrap-spec` (`:ok`, 591ms)
 > Clojure `(or opt d)` on `[:maybe :nat]` returns `d` when `opt` is `none` and returns `v` when `opt` is `(some v)`.
 
 - **Inputs:** `[[v :nat] [d :nat]]`
 - **Conclusion:** `(and (= (unwrap-nat l/none-val d) d) (= (unwrap-nat (l/some-val v) d) v))`
 - **Axioms:** `propext`
 
-#### `maybe-safe-dec-spec` (`:ok`, 14887ms)
+#### `maybe-safe-dec-spec` (`:ok`, 14790ms)
 > safe-dec returns none at 0 and (some (x - 1)) for x > 0, and nil?/some? classify it cleanly without any nil-default approximation.
 
 - **Inputs:** `[[x :nat]]`
 - **Conclusion:** `(and (= (safe-dec 0) l/none-val) (= (absent-nat? (safe-dec 0)) true) (= (present-nat? (safe-dec 0)) false) (l/=> (< 0 x) (and (= (safe-dec x) (l/some-val (- x 1))) (= (present-nat? (safe-dec x)) true) (= (absent-nat? (safe-dec x)) false))))`
 - **Axioms:** `propext, Quot.sound`
 
-#### `t6-add-of-fits-demo` (`:ok`, 953ms)
+#### `t6-add-of-fits-demo` (`:ok`, 957ms)
 > Using `l/add-of-fits`, adding two :u8 values equals exact mathematical sum <= 510.
 
 - **Inputs:** `[[a :u8] [b :u8]]`
@@ -1025,7 +1025,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.aux-safety` (10 proved)
 
-#### `cli-auto-compact-safe` (`:ok`, 319ms)
+#### `cli-auto-compact-safe` (`:ok`, 339ms)
 > Bug #25 fix: `cli/should-auto-compact?` fires iff threshold > 0, commit-idx > snap-idx, and (commit-idx - snap-idx) >= threshold; disabled when threshold = 0 and never triggers when snap-idx >= commit-idx.
 
 - **Inputs:** `[[commit-idx :nat] [snap-idx :nat] [threshold :nat]]`
@@ -1033,7 +1033,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.cli/should-auto-compact?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cli-noop-needed-raft-sec8` (`:ok`, 164ms)
+#### `cli-noop-needed-raft-sec8` (`:ok`, 134ms)
 > Raft §8 `cli/noop-needed?`: fires iff the node is currently :leader and current-term > last-noop-term; never fires for followers/candidates or a second time in the same term.
 
 - **Inputs:** `[[role :keyword] [cur-term :i32] [last-term :i32]]`
@@ -1041,7 +1041,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.cli/noop-needed?`
 - **Axioms:** `propext`
 
-#### `cli-valid-node-config-safe` (`:ok`, 294ms)
+#### `cli-valid-node-config-safe` (`:ok`, 309ms)
 > Bug #28 fix: `cli/valid-node-config?` rejects non-positive ids (<= 0) and any node id not present in `peer-ids`, accepting iff node-id > 0 and member.
 
 - **Inputs:** `[[node-id :i32] [peer-ids [:vec :i32]]]`
@@ -1049,7 +1049,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `raft.cli/valid-node-config?`, `raft.core/member?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cli-valid-port-bounds-safe` (`:ok`, 173ms)
+#### `cli-valid-port-bounds-safe` (`:ok`, 154ms)
 > Bug #35 fix: `cli/valid-port?` accepts iff port lies in [1, 65535].
 
 - **Inputs:** `[[port :i32]]`
@@ -1057,7 +1057,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.cli/valid-port?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `client-cluster-delegation-safe` (`:ok`, 2137ms)
+#### `client-cluster-delegation-safe` (`:ok`, 2345ms)
 > Bug #36 fix: `raft.client/state` and `raft.client/committed` faithfully delegate to `cluster/node` and `cluster/committed-commands` without transforming or dropping state.
 
 - **Inputs:** `[[c ClusterState] [node-id :i32]]`
@@ -1065,15 +1065,16 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (10):** `raft.client/committed`, `raft.client/state`, `raft.cluster/committed-commands`, `raft.cluster/node`, `raft.cluster/node-at`, `raft.core/committed-entries`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/initial-log`, `raft.core/new-state`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `linearizable-seq-ok-rejects-stale-read` (`:ok`, 1276ms)
+#### `linearizable-seq-ok-rejects-stale-read` (`:ok`, 1374ms)
 > Writing v1, overwriting with distinct v2 >= 0, then reading stale -v1 always fails `lin/seq-ok` (returns 0).
 
 - **Inputs:** `[[v1 :i32] [v2 :i32]]`
-- **Conclusion:** `(l/=> (< 0 v1) (<= 0 v2) (not= v1 v2) (= (lin/seq-ok [v1 v2 (- 0 v1)]) 0))`
+- **Preconditions (`l/given`):** `[[h1 (< 0 v1)] [h2 (<= 0 v2)] [hne (not= v1 v2)]]`
+- **Conclusion:** `(= (lin/seq-ok [v1 v2 (- 0 v1)]) 0)`
 - **Real production functions (2):** `raft.linearizable/seq-check`, `raft.linearizable/seq-ok`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `linearizable-seq-ok-write-read` (`:ok`, 19007ms)
+#### `linearizable-seq-ok-write-read` (`:ok`, 21000ms)
 > Writing any positive value v and immediately reading -v passes `lin/seq-ok`.
 
 - **Inputs:** `[[v :i32]]`
@@ -1081,7 +1082,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `raft.linearizable/seq-check`, `raft.linearizable/seq-ok`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `metrics-role-code-bijection` (`:ok`, 1190ms)
+#### `metrics-role-code-bijection` (`:ok`, 1319ms)
 > Prometheus `metrics/role->code` maps :follower -> 0, :candidate -> 1, :leader -> 2, and any unrecognized role keyword to -1.
 
 - **Inputs:** `[[role :keyword]]`
@@ -1089,7 +1090,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.metrics/role->code`
 - **Axioms:** `propext`
 
-#### `storage-should-snapshot-strict` (`:ok`, 496ms)
+#### `storage-should-snapshot-strict` (`:ok`, 564ms)
 > `storage/should-snapshot?` triggers an atomic snapshot rewrite + WAL truncation iff `next-snap-idx > prev-snap-idx` (never on equal/regressed indices).
 
 - **Inputs:** `[[prev-idx :i32] [next-idx :i32]]`
@@ -1097,7 +1098,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.storage/should-snapshot?`
 - **Axioms:** `propext`
 
-#### `transport-init-handles-safety` (`:ok`, 178ms)
+#### `transport-init-handles-safety` (`:ok`, 146ms)
 > Bug #32 fix: `transport/valid-listener-fd?` rejects non-positive -errno FDs; `transport/valid-tls-handles?` rejects failed server/client SSL_CTX handles (<= 0) or invalid listeners, accepting iff sctx > 0, cctx > 0, and listeners-ok.
 
 - **Inputs:** `[[fd :i64] [sctx :i64] [cctx :i64] [listeners-ok :bool]]`
@@ -1107,7 +1108,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.client-safety` (2 proved)
 
-#### `cluster-client-dedup` (`:ok`, 4780ms)
+#### `cluster-client-dedup` (`:ok`, 4444ms)
 > Client deduplication for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timer ticks, client commands (raw or deduplicated via submit-client!), compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), no node's log holds two entries at distinct indices for the same (client-id, request-id).
 
 - **Conclusion:** `(s/client-dedup false)`
@@ -1115,7 +1116,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `cluster-client-results-safety` (`:ok`, 4775ms)
+#### `cluster-client-results-safety` (`:ok`, 4879ms)
 > Client result agreement for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timer ticks, client commands (raw or deduplicated via submit-client!), compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), any two nodes that cached a result in :client-results for the same [client-id request-id] agree on the command.
 
 - **Conclusion:** `(s/client-results-safety false)`
@@ -1125,7 +1126,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.codec-safety` (10 proved)
 
-#### `codec-append-req-exact-size` (`:ok`, 221ms)
+#### `codec-append-req-exact-size` (`:ok`, 260ms)
 > AppendEntries binary encoding has exact linear byte length 50 + 24 * |entries| (a heartbeat with 0 entries is exactly 50 bytes).
 
 - **Inputs:** `[[from :nat] [to :nat] [term :nat] [pidx :nat] [pterm :nat] [lc :nat] [entries [:vec BinEntry]]]`
@@ -1133,7 +1134,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (14):** `raft.codec/append-bytes`, `raft.codec/codec-magic-0`, `raft.codec/codec-magic-1`, `raft.codec/codec-magic-2`, `raft.codec/codec-magic-3`, `raft.codec/codec-version`, `raft.codec/empty-bytes`, `raft.codec/encode-append-req-bytes`, `raft.codec/encode-bin-entries`, `raft.codec/encode-bin-entry`, `raft.codec/encode-header`, `raft.codec/encode-u32` _(+2 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `codec-append-resp-roundtrip` (`:ok`, 367ms)
+#### `codec-append-resp-roundtrip` (`:ok`, 355ms)
 > AppendEntriesResponse binary RPC encodes to exactly 31 bytes and round-trips losslessly.
 
 - **Inputs:** `[[from :nat] [to :nat] [term :nat] [success :bool] [midx :nat]]`
@@ -1142,7 +1143,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (21):** `raft.codec/append-bytes`, `raft.codec/bin-append-resp`, `raft.codec/codec-magic-0`, `raft.codec/codec-magic-1`, `raft.codec/codec-magic-2`, `raft.codec/codec-magic-3`, `raft.codec/codec-max-bytes`, `raft.codec/codec-version`, `raft.codec/decode-append-resp`, `raft.codec/decode-bool-at`, `raft.codec/decode-u32-at`, `raft.codec/decode-u64-at` _(+9 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `codec-entry-roundtrip` (`:ok`, 285ms)
+#### `codec-entry-roundtrip` (`:ok`, 334ms)
 > Every binary Raft log entry encodes to exactly 24 bytes and round-trips losslessly for all 64-bit terms, indices, and commands.
 
 - **Inputs:** `[[t :nat] [idx :nat] [cmd :nat]]`
@@ -1151,7 +1152,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (7):** `raft.codec/append-bytes`, `raft.codec/bin-entry`, `raft.codec/decode-bin-entry-at`, `raft.codec/decode-u64-at`, `raft.codec/encode-bin-entry`, `raft.codec/encode-u64`, `raft.codec/u64-bound`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `codec-linear-time-progress` (`:ok`, 261ms)
+#### `codec-linear-time-progress` (`:ok`, 291ms)
 > Every successful binary entry decode consumes strictly 24 bytes within the buffer bounds (next = off + 24 <= |bs|), guaranteeing single-pass O(|bs|) decoding with at most |bs|/24 steps and zero parser-DoS loops.
 
 - **Inputs:** `[[bs [:vec :nat]] [off :nat]]`
@@ -1160,7 +1161,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.codec/bin-entry`, `raft.codec/decode-bin-entry-at`, `raft.codec/decode-u64-at`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `codec-malformed-rejected` (`:ok`, 402ms)
+#### `codec-malformed-rejected` (`:ok`, 388ms)
 > Any byte vector shorter than the 6-byte header, larger than 4 MiB, or with invalid magic byte 0 is rejected cleanly (:ok = false) by every binary decoder.
 
 - **Inputs:** `[[bs [:vec :nat]]]`
@@ -1169,7 +1170,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (28):** `raft.codec/bin-append-resp`, `raft.codec/bin-entry`, `raft.codec/bin-vote-req`, `raft.codec/bin-vote-resp`, `raft.codec/byte-at`, `raft.codec/codec-magic-0`, `raft.codec/codec-magic-1`, `raft.codec/codec-magic-2`, `raft.codec/codec-magic-3`, `raft.codec/codec-max-bytes`, `raft.codec/codec-version`, `raft.codec/decode-append-resp` _(+16 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `codec-u32-roundtrip` (`:ok`, 234ms)
+#### `codec-u32-roundtrip` (`:ok`, 240ms)
 > Big-endian u32 binary encoding is 4 bytes and round-trips exactly for all x < 2^32.
 
 - **Inputs:** `[[x :nat]]`
@@ -1178,7 +1179,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.codec/decode-u32-at`, `raft.codec/encode-u32`, `raft.codec/u32-bound`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `codec-u64-roundtrip` (`:ok`, 275ms)
+#### `codec-u64-roundtrip` (`:ok`, 278ms)
 > Big-endian u64 binary encoding is 8 bytes and round-trips exactly for all x < 2^64.
 
 - **Inputs:** `[[x :nat]]`
@@ -1187,7 +1188,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.codec/decode-u64-at`, `raft.codec/encode-u64`, `raft.codec/u64-bound`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `codec-vote-req-roundtrip` (`:ok`, 346ms)
+#### `codec-vote-req-roundtrip` (`:ok`, 347ms)
 > RequestVote binary RPC encodes to exactly 38 bytes and round-trips losslessly.
 
 - **Inputs:** `[[from :nat] [to :nat] [term :nat] [lidx :nat] [lterm :nat]]`
@@ -1196,7 +1197,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (19):** `raft.codec/append-bytes`, `raft.codec/bin-vote-req`, `raft.codec/codec-magic-0`, `raft.codec/codec-magic-1`, `raft.codec/codec-magic-2`, `raft.codec/codec-magic-3`, `raft.codec/codec-max-bytes`, `raft.codec/codec-version`, `raft.codec/decode-u32-at`, `raft.codec/decode-u64-at`, `raft.codec/decode-vote-req`, `raft.codec/encode-header` _(+7 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `codec-vote-resp-roundtrip` (`:ok`, 398ms)
+#### `codec-vote-resp-roundtrip` (`:ok`, 428ms)
 > RequestVoteResponse binary RPC encodes to exactly 23 bytes and round-trips losslessly.
 
 - **Inputs:** `[[from :nat] [to :nat] [term :nat] [granted :bool]]`
@@ -1205,7 +1206,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (21):** `raft.codec/append-bytes`, `raft.codec/bin-vote-resp`, `raft.codec/codec-magic-0`, `raft.codec/codec-magic-1`, `raft.codec/codec-magic-2`, `raft.codec/codec-magic-3`, `raft.codec/codec-max-bytes`, `raft.codec/codec-version`, `raft.codec/decode-bool-at`, `raft.codec/decode-u32-at`, `raft.codec/decode-u64-at`, `raft.codec/decode-vote-resp` _(+9 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `codec-wal-records-roundtrip` (`:ok`, 390ms)
+#### `codec-wal-records-roundtrip` (`:ok`, 399ms)
 > Binary WAL vote (18B), commit (14B), and entry (30B) records have fixed O(1) byte sizes and round-trip losslessly for all 64-bit terms/indices/commands.
 
 - **Inputs:** `[[term :nat] [vf :nat] [cidx :nat] [eidx :nat] [ecmd :nat]]`
@@ -1216,7 +1217,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.commit-safety` (3 proved)
 
-#### `cluster-leader-completeness` (`:ok`, 4365ms)
+#### `cluster-leader-completeness` (`:ok`, 4477ms)
 > Raft's Leader Completeness, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), a leader holds every retained entry a node of its term or an earlier one has committed.
 
 - **Conclusion:** `(s/leader-completeness false)`
@@ -1224,7 +1225,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `cluster-snapshot-safety` (`:ok`, 4221ms)
+#### `cluster-snapshot-safety` (`:ok`, 4530ms)
 > Raft's Snapshot Safety, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), every node's committed-commands-vec (snapshot-commands followed by uncompacted committed log commands) has length equal to its commit-index and agrees with every other node's up to the smaller of their commit indexes.
 
 - **Conclusion:** `(s/snapshot-safety false)`
@@ -1232,7 +1233,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `cluster-state-machine-safety` (`:ok`, 52514ms)
+#### `cluster-state-machine-safety` (`:ok`, 56651ms)
 > Raft's State Machine Safety, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), every two nodes hold the same retained entries up to the smaller of their commit indexes.
 
 - **Conclusion:** `(s/state-machine-safety false)`
@@ -1242,7 +1243,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.cpp-safety` (17 proved)
 
-#### `cpp-big-endian-u16-roundtrip` (`:ok`, 215ms)
+#### `cpp-big-endian-u16-roundtrip` (`:ok`, 264ms)
 > Production raft.bin/pack-u16 / u16-b0 / u16-b1 is an exact bijection between byte pairs (b0, b1) in [0, 255]^2 and u16 values in [0, 65535].
 
 - **Inputs:** `[[b0 :u8] [b1 :u8] [v :u16]]`
@@ -1250,7 +1251,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.bin/pack-u16`, `raft.bin/u16-b0`, `raft.bin/u16-b1`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-big-endian-u32-roundtrip` (`:ok`, 233ms)
+#### `cpp-big-endian-u32-roundtrip` (`:ok`, 274ms)
 > Production raft.bin/pack-u32 / u32-b0..b3 is an exact bijection between 4-byte tuples in [0, 255]^4 and u32 values in [0, 2^32 - 1].
 
 - **Inputs:** `[[b0 :u8] [b1 :u8] [b2 :u8] [b3 :u8] [v :u32]]`
@@ -1258,15 +1259,16 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (5):** `raft.bin/pack-u32`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-big-endian-u64-roundtrip` (`:ok`, 252ms)
+#### `cpp-big-endian-u64-roundtrip` (`:ok`, 2265ms)
 > Bug #29 fix: production raft.bin/pack-u64-halves / u64-hi / u64-lo is an exact bijection for all non-negative 64-bit signed values v in [0, 2^63 - 1] and halves (hi in [0, 2^31 - 1], lo in [0, 2^32 - 1]).
 
 - **Inputs:** `[[hi :i64] [lo :i64] [v :i64]]`
-- **Conclusion:** `(l/=> (<= 0 hi) (<= hi 2147483647) (<= 0 lo) (<= lo 4294967295) (<= 0 v) (<= v 9223372036854775807) (and (= (bin/u64-hi (bin/pack-u64-halves hi lo)) hi) (= (bin/u64-lo (bin/pack-u64-halves hi lo)) lo) (= (bin/pack-u64-halves (bin/u64-hi v) (bin/u64-lo v)) v)))`
+- **Preconditions (`l/given`):** `[[hhi0 (<= 0 hi)] [hhi1 (<= hi 2147483647)] [hlo0 (<= 0 lo)] [hlo1 (<= lo 4294967295)] [hv0 (<= 0 v)] [hv1 (<= v 9223372036854775807)]]`
+- **Conclusion:** `(and (= (bin/u64-hi (bin/pack-u64-halves hi lo)) hi) (= (bin/u64-lo (bin/pack-u64-halves hi lo)) lo) (= (bin/pack-u64-halves (bin/u64-hi v) (bin/u64-lo v)) v))`
 - **Real production functions (3):** `raft.bin/pack-u64-halves`, `raft.bin/u64-hi`, `raft.bin/u64-lo`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-bin-depth-bounds-safety` (`:ok`, 214ms)
+#### `cpp-bin-depth-bounds-safety` (`:ok`, 239ms)
 > Bug #31 fix: production raft.bin/valid-depth? enforces both lower (>= 0) and upper (<= max-depth) bounds on recursive TLV encode/decode depth.
 
 - **Inputs:** `[[max-depth :i32] [depth :i32]]`
@@ -1274,7 +1276,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.bin/valid-depth?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-bin-header-reject-safety` (`:ok`, 211ms)
+#### `cpp-bin-header-reject-safety` (`:ok`, 243ms)
 > Production raft.bin/validate-header rejects truncated frames (< 13B), wrong magic (!= 0x52414654), wrong version (!= 1), negative or oversized payload length, length mismatch, and bad CRC32; and returns plen when valid.
 
 - **Inputs:** `[[max-bytes :i32] [raw-len :i32] [magic :i32] [version :i32] [plen :i32] [crc-ok :bool]]`
@@ -1282,7 +1284,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.bin/validate-header`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-bin-limits-bounds-safety` (`:ok`, 221ms)
+#### `cpp-bin-limits-bounds-safety` (`:ok`, 225ms)
 > Bug #24 fix: production raft.bin/valid-kw-len? & valid-elem-count? enforce both lower (>= 0) and upper (<= max) bounds on TLV keyword lengths and collection element counts, preventing u16 truncation and OOM.
 
 - **Inputs:** `[[max-kw-len :i32] [max-elems :i32] [n :i32]]`
@@ -1290,7 +1292,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-bin-reader-bounds-safety` (`:ok`, 235ms)
+#### `cpp-bin-reader-bounds-safety` (`:ok`, 246ms)
 > Production raft.bin/reader-can-read? / reader-next-pos / reader-ok-eof?: 1. Sticky error: err = true implies can-read = false and ok-eof = false. 2. Bounds safety: can-read = true implies 0 <= pos <= pos + n <= size and next-pos = pos + n <= size (overflow-safe, zero OOB reads). 3. Exact EOF: ok-eof = true iff err = false and pos = size.
 
 - **Inputs:** `[[size :i32] [pos :i32] [err :bool] [n :i32]]`
@@ -1298,7 +1300,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-bin-wal-scan-progress` (`:ok`, 240ms)
+#### `cpp-bin-wal-scan-progress` (`:ok`, 263ms)
 > Production raft.bin/scan-next-offset rejects torn/bad frames with -1; whenever it accepts a frame (and total <= 2147483647, max-bytes <= 4194304), the returned next offset satisfies off < next-off <= total (strict progress and zero out-of-bounds reads).
 
 - **Inputs:** `[[max-bytes :i32] [off :i32] [total :i32] [magic :i32] [version :i32] [plen :i32] [crc-ok :bool]]`
@@ -1306,14 +1308,14 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.bin/scan-next-offset`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-crc32-branchless-equiv` (`:ok`, 209ms)
+#### `cpp-crc32-branchless-equiv` (`:ok`, 224ms)
 > Real C++ Crc32BitStep::branchless_step (`(crc >> 1) ^ (0xEDB88320u & -(crc & 1))`) is bit-for-bit identical to the branching IEEE 802.3 CRC32 polynomial step for ALL uint32_t values crc in [0, 2^32 - 1].
 
 - **Inputs:** `[[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]`
 - **Conclusion:** `(= (cpp-crc32-branchless-step s crc) (cpp-crc32-spec-step s crc))`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-durable-atomic-write-safety` (`:ok`, 418ms)
+#### `cpp-durable-atomic-write-safety` (`:ok`, 458ms)
 > Production raft.durable/atomic-write-durable? / atomic-should-unlink?: durability holds iff wrote-all, fsynced-tmp, renamed, and fsynced-dir are all true; tmp unlink is triggered iff rename has not yet committed.
 
 - **Inputs:** `[[wrote-all :bool] [fsynced-tmp :bool] [renamed :bool] [fsynced-dir :bool]]`
@@ -1329,7 +1331,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `raft.durable/sync-ok?`, `raft.durable/valid-encoded-frame?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-tcp-conn-lifecycle-no-double-close` (`:ok`, 205ms)
+#### `cpp-tcp-conn-lifecycle-no-double-close` (`:ok`, 241ms)
 > Bug #20 fix: production raft.tcp/should-close-now? is true iff the socket is BOTH is-open and failed (never double-closing an already-closed FD), and closed-after-evict? transitions is-open to false.
 
 - **Inputs:** `[[is-open :bool] [failed :bool]]`
@@ -1337,7 +1339,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.tcp/can-close-on-evict?`, `raft.tcp/closed-after-evict?`, `raft.tcp/should-close-now?`
 - **Axioms:** `propext`
 
-#### `cpp-tcp-framer-safety` (`:ok`, 227ms)
+#### `cpp-tcp-framer-safety` (`:ok`, 253ms)
 > Production raft.tcp/has-complete-frame? / poll-ready? / extract-action: 1. No Bug #12 starvation: a complete buffered frame always makes poll-ready? = true, even when kernel-ready = false. 2. No Bug #14 busy-spin: when kernel-ready = false and no complete frame is buffered, poll-ready? = false. 3. No Bug #14 FIN frame loss: even when peer-eof = true, a complete buffered frame yields extract-action = 1 (deliver before closing). 4. Oversized or zero-length headers always yield extract-action = -1 (reject).
 
 - **Inputs:** `[[max-frame :i32] [buf-len :i32] [header-len :i32] [kernel-ready :bool] [peer-eof :bool]]`
@@ -1345,7 +1347,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.tcp/extract-action`, `raft.tcp/has-complete-frame?`, `raft.tcp/poll-ready?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-tcp-send-budget-safety` (`:ok`, 306ms)
+#### `cpp-tcp-send-budget-safety` (`:ok`, 359ms)
 > Production raft.tcp/valid-frame-len? / next-send-total / remaining-ms: 1. valid-frame-len? holds iff 0 < len <= max-frame. 2. Strict forward progress without overshoot: 0 <= total < len and wrote > 0 implies total < next-send-total <= len. 3. Timeout termination: deadline <= now implies remaining-ms = 0.
 
 - **Inputs:** `[[max-frame :i32] [total :i32] [len :i32] [wrote :i32] [deadline :i64] [now :i64]]`
@@ -1353,7 +1355,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.tcp/next-send-total`, `raft.tcp/remaining-ms`, `raft.tcp/valid-frame-len?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-tls-conn-guard-safety` (`:ok`, 200ms)
+#### `cpp-tls-conn-guard-safety` (`:ok`, 252ms)
 > Production raft.tls/can-app-io? / should-free-ssl? / can-drain-buffered?: 1. Mandatory mTLS + SIGPIPE guard: app I/O requires handshaken, peer-verified, nosigpipe, !failed, !closed. 2. No Bug #15 double-free: SSL_free is only called when in-table = true and closed = false. 3. Buffered drain: even after peer ZERO_RETURN, a complete frame on a live handshaken verified connection remains drainable.
 
 - **Inputs:** `[[handshaken :bool] [peer-verified :bool] [nosigpipe :bool] [failed :bool] [closed :bool] [in-table :bool] [buf-len :i32] [header-len :i32] [max-frame :i32]]`
@@ -1361,7 +1363,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/should-free-ssl?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `cpp-tls-free-ctx-guard-safety` (`:ok`, 235ms)
+#### `cpp-tls-free-ctx-guard-safety` (`:ok`, 213ms)
 > Bug #27 fix: production raft.tls/should-free-ctx? returns false for every non-positive error code (<= 0, preventing SSL_CTX_free(-1..-5) segfaults) and true iff ctx-ptr > 0.
 
 - **Inputs:** `[[ctx-ptr :i64]]`
@@ -1369,7 +1371,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.tls/should-free-ctx?`
 - **Axioms:** `propext`
 
-#### `cpp-tls-out-queue-bounds-safety` (`:ok`, 215ms)
+#### `cpp-tls-out-queue-bounds-safety` (`:ok`, 239ms)
 > Production raft.tls/can-queue-out? rejects closed/failed connections and zero/oversized frames, and whenever it accepts (for max-frame <= 4 MiB), out-len + frame-len + 4 <= 2 * max-frame with zero integer overflow.
 
 - **Inputs:** `[[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-frame :i32]]`
@@ -1379,7 +1381,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.crash-safety` (1 proved)
 
-#### `crash-vote-safety` (`:ok`, 1485ms)
+#### `crash-vote-safety` (`:ok`, 1441ms)
 > Crash-safe voting for the real raft.server: from any state with a real id where a candidate or leader voted for itself, through any deliveries, election timeouts, client commands and crashes, the votes the node sent name at most one candidate per term.
 
 - **Conclusion:** `(c/vote-safety false)`
@@ -1389,7 +1391,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.entries-safety` (2 proved)
 
-#### `cluster-leader-append-only` (`:ok`, 2150ms)
+#### `cluster-leader-append-only` (`:ok`, 2310ms)
 > Raft's Leader Append-Only, for the real raft.server: in a cluster of distinct, real ids, after any actions and any more actions (fewer than i32max in all), a node that leads one term at both points still holds every entry of its log from the first.
 
 - **Conclusion:** `(s/leader-append-only false)`
@@ -1397,7 +1399,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `cluster-unique-entries` (`:ok`, 2493ms)
+#### `cluster-unique-entries` (`:ok`, 2595ms)
 > One entry per term and index, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands and crashes (runs shorter than i32max actions), two entries with the same term and index, in any logs or messages, are the same entry.
 
 - **Conclusion:** `(s/unique-entries false)`
@@ -1407,33 +1409,33 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.env-demo` (5 proved)
 
-#### `elle-replay-sound` (`:ok`, 1488ms)
+#### `elle-replay-sound` (`:ok`, 341ms)
 > Elle rw-register linearizability soundness: for any Raft committed command sequence `cmds` and any key `k`, executing the committed writes followed by a KV read at `k` always yields a valid linearizable Elle history.
 
 - **Conclusion:** `(elle-replay-sound-claim)`
 - **Real production functions (8):** `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-get`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`
 - **Axioms:** `propext, Quot.sound`
 
-#### `env-preset-hierarchy` (`:ok`, 540ms)
+#### `env-preset-hierarchy` (`:ok`, 356ms)
 > Composable fault-profile lattice: ideal <= lossy-network <= crash-stop <= adversarial; compose is an upper bound; adversarial subsumes every profile.
 
 - **Conclusion:** `(env-preset-hierarchy-claim)`
 - **Axioms:** `propext`
 
-#### `env-trace-admissible-monotone` (`:ok`, 554ms)
+#### `env-trace-admissible-monotone` (`:ok`, 330ms)
 > Monotone environment subsumption: any execution trace admissible under a weaker fault profile is also admissible under any stronger profile (hence under adversarial).
 
 - **Conclusion:** `(env-trace-admissible-monotone-claim)`
 - **Axioms:** `propext`
 
-#### `raft-kv-cross-node-linearizable` (`:ok`, 489ms)
+#### `raft-kv-cross-node-linearizable` (`:ok`, 480ms)
 > Cross-node Raft KV linearizability: for any two Raft nodes whose committed command logs agree on their common prefix n (proved universally for the real raft.server across crashes, snapshots, and dynamic membership changes by dyn-cluster-commands-safety), both nodes hold identical KV maps at prefix n, and any KV read served by node 1 is Elle-linearizable against node 2's committed write history.
 
 - **Conclusion:** `(raft-kv-cross-node-linearizable-claim)`
 - **Real production functions (10):** `raft.core/committed-commands-vec`, `raft.core/config-entry?`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-get`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `raft-readindex-kv-linearizable` (`:ok`, 379ms)
+#### `raft-readindex-kv-linearizable` (`:ok`, 423ms)
 > ReadIndex KV linearizability: any leader whose ReadIndex confirmation passes quorum and current-term-commit checks serves Elle-linearizable KV reads of any key directly from its committed state machine without appending to the log.
 
 - **Conclusion:** `(raft-readindex-kv-linearizable-claim)`
@@ -1442,7 +1444,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.fairness-liveness` (3 proved)
 
-#### `fairness-eventual-election` (`:ok`, 635ms)
+#### `fairness-eventual-election` (`:ok`, 678ms)
 > Unbounded weak-fairness liveness (election): under ANY infinite weakly fair schedule starting after any finite delay/partition `start`, there exists a finite step T >= start at which a leader is elected.
 
 - **Inputs:** `[[sched [:fn :nat :nat]] [start :nat] [cmd :nat]]`
@@ -1451,7 +1453,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (57):** `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate` _(+45 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `fairness-non-vacuous-and-necessary` (`:ok`, 461ms)
+#### `fairness-non-vacuous-and-necessary` (`:ok`, 481ms)
 > Non-vacuity & necessity of weak fairness: (1) for every start time there exists a concrete weakly fair schedule (round-robin `(t % 4) + 1`), so the liveness theorems are non-vacuous; (2) under an unfair drop-all schedule, election never occurs, so the fairness hypothesis is essential.
 
 - **Inputs:** `[[start :nat] [cmd :nat]]`
@@ -1459,7 +1461,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (56):** `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate` _(+44 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `fairness-partition-heal-commit` (`:ok`, 509ms)
+#### `fairness-partition-heal-commit` (`:ok`, 542ms)
 > Unbounded weak-fairness liveness after partition healing: after ANY finite network partition of duration P (arbitrary message drops for t < P), once the partition heals and weak fairness holds from P onward, there exists a finite step T >= P at which a leader is elected and command `cmd` is committed.
 
 - **Inputs:** `[[sched [:fn :nat :nat]] [P :nat] [cmd :nat]]`
@@ -1470,7 +1472,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.full-coverage-cli-safety` (4 proved)
 
-#### `fcc-real-cli-run-node-mtls-safety` (`:ok`, 2581ms)
+#### `fcc-real-cli-run-node-mtls-safety` (`:ok`, 2723ms)
 > WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (mTLS mode): Allocates server & client OpenSSL `SSL_CTX`s + TLS listener, runs event loop + atomic fsync'd status writes, and `finally` frees all sockets and `SSL_CTX`s with zero leaks.
 
 - **Conclusion:** `(= (run-fcc-cli-mode! 1) true)`
@@ -1478,7 +1480,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 45):** `current_time -> raft.proof.full-coverage-cli-safety/fcc-current-time`, `raft_bin_byte_at -> raft.proof.full-coverage-cli-safety/fcc-bin-byte-at`, `raft_bin_crc32_slice -> raft.proof.full-coverage-cli-safety/fcc-bin-crc32-slice`, `raft_bin_read_file -> raft.proof.full-coverage-cli-safety/fcc-bin-read-file`, `raft_bin_slice -> raft.proof.full-coverage-cli-safety/fcc-bin-slice`, `raft_buf_abort -> raft.proof.full-coverage-cli-safety/fcc-buf-abort`, `raft_buf_finish_str -> raft.proof.full-coverage-cli-safety/fcc-buf-finish-str`, `raft_buf_new -> raft.proof.full-coverage-cli-safety/fcc-buf-new` ...
 
-#### `fcc-real-cli-run-node-rejects-bad-id` (`:ok`, 2638ms)
+#### `fcc-real-cli-run-node-rejects-bad-id` (`:ok`, 2813ms)
 > WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #28): Invalid `RAFT_NODE_ID` (not in `RAFT_PEERS`) throws BEFORE opening any socket or `SSL_CTX`.
 
 - **Conclusion:** `(= (run-fcc-cli-mode! 2) true)`
@@ -1486,7 +1488,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 45):** `current_time -> raft.proof.full-coverage-cli-safety/fcc-current-time`, `raft_bin_byte_at -> raft.proof.full-coverage-cli-safety/fcc-bin-byte-at`, `raft_bin_crc32_slice -> raft.proof.full-coverage-cli-safety/fcc-bin-crc32-slice`, `raft_bin_read_file -> raft.proof.full-coverage-cli-safety/fcc-bin-read-file`, `raft_bin_slice -> raft.proof.full-coverage-cli-safety/fcc-bin-slice`, `raft_buf_abort -> raft.proof.full-coverage-cli-safety/fcc-buf-abort`, `raft_buf_finish_str -> raft.proof.full-coverage-cli-safety/fcc-buf-finish-str`, `raft_buf_new -> raft.proof.full-coverage-cli-safety/fcc-buf-new` ...
 
-#### `fcc-real-cli-run-node-rejects-bad-port` (`:ok`, 2611ms)
+#### `fcc-real-cli-run-node-rejects-bad-port` (`:ok`, 2755ms)
 > WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #35): Invalid peer port (`99999` outside 1..65535) throws BEFORE opening any socket or `SSL_CTX`.
 
 - **Conclusion:** `(= (run-fcc-cli-mode! 3) true)`
@@ -1494,7 +1496,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 45):** `current_time -> raft.proof.full-coverage-cli-safety/fcc-current-time`, `raft_bin_byte_at -> raft.proof.full-coverage-cli-safety/fcc-bin-byte-at`, `raft_bin_crc32_slice -> raft.proof.full-coverage-cli-safety/fcc-bin-crc32-slice`, `raft_bin_read_file -> raft.proof.full-coverage-cli-safety/fcc-bin-read-file`, `raft_bin_slice -> raft.proof.full-coverage-cli-safety/fcc-bin-slice`, `raft_buf_abort -> raft.proof.full-coverage-cli-safety/fcc-buf-abort`, `raft_buf_finish_str -> raft.proof.full-coverage-cli-safety/fcc-buf-finish-str`, `raft_buf_new -> raft.proof.full-coverage-cli-safety/fcc-buf-new` ...
 
-#### `fcc-real-cli-run-node-tcp-safety` (`:ok`, 41638ms)
+#### `fcc-real-cli-run-node-tcp-safety` (`:ok`, 38142ms)
 > WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (TCP mode, #460/460 = 100% real Raft coverage): Installs SIGINT/SIGTERM handlers, recovers WAL, binds TCP listener, runs event loop + atomic fsync'd status writes, and `finally` closes all sockets with zero FD/buffer/OOB leaks.
 
 - **Conclusion:** `(= (run-fcc-cli-mode! 0) true)`
@@ -1504,7 +1506,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.full-coverage-node-safety` (1 proved)
 
-#### `fcn-real-server-and-client-full-lifecycle-safety` (`:ok`, 42624ms)
+#### `fcn-real-server-and-client-full-lifecycle-safety` (`:ok`, 40981ms)
 > WHOLE-STACK PROOF on ALL 13 remaining REAL raft.server functions + raft.client/submit-client!: new-server, persist!, send!, broadcast-learners!, reset-deadline!, tick!, start-pre-election!, handle-ext!, receive!, run!, transfer-leadership!, promote-learner!, submit-batch!, and raft.client/submit-client!. Guarantees: 0. Single-node pre-election + run! elects leader, client/submit-client! deduplicates duplicate (client-id, request-id), submit-batch! appends batch & bumps wal-fsyncs. 1. Leader tick! broadcasts to learners, promote-learner! promotes caught-up learner 3, and transfer-leadership! dispatches TimeoutNow to caught-up peer 2. 2. handle-ext! & receive! process :pre-vote, :pre-vote-response, and :timeout-now.
 
 - **Inputs:** `[[op :i32]]`
@@ -1516,14 +1518,14 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.full-coverage-safety` (10 proved)
 
-#### `fc-cli-parse-peers-safety` (`:ok`, 757ms)
+#### `fc-cli-parse-peers-safety` (`:ok`, 795ms)
 > Real raft.cli/parse-peers parses multi-peer host:port specs cleanly and ignores blank segments.
 
 - **Conclusion:** `(let [m (cli/parse-peers "1:a:80,,2:b:81")] (and (= (count m) 2) (= (contains? m 1) true) (= (contains? m 2) true)))`
 - **Real production functions (1):** `raft.cli/parse-peers`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `fc-real-bin-tlv-and-scan-safety` (`:ok`, 7897ms)
+#### `fc-real-bin-tlv-and-scan-safety` (`:ok`, 6557ms)
 > WHOLE-STACK PROOF on REAL raft.bin/write-val!, encode-frame, read-val!, decode-frame-checked, decode-frame, scan-wal-file!, and raft.transport/safe-read-msg: 1. Zero C++ byte-buffer leaks across recursive vector and map TLV encoding. 2. Zero out-of-bounds byte reads (fc-bin-oob = 0) across decode/scan/safe-read-msg. 3. Truncated/empty frames are rejected cleanly.
 
 - **Conclusion:** `(and (= (run-fc-bin-encode-kind! (fc-jv-vec)) true) (= (run-fc-bin-encode-kind! (fc-jv-map)) true) (= (run-fc-bin-decode-bad!) true) (= (run-fc-bin-scan-short!) 0))`
@@ -1531,7 +1533,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 9):** `raft_bin_byte_at -> raft.proof.full-coverage-safety/fc-bin-byte-at`, `raft_bin_crc32_slice -> raft.proof.full-coverage-safety/fc-bin-crc32-slice`, `raft_bin_read_file -> raft.proof.full-coverage-safety/fc-bin-read-file`, `raft_bin_slice -> raft.proof.full-coverage-safety/fc-bin-slice`, `raft_buf_abort -> raft.proof.full-coverage-safety/fc-buf-abort`, `raft_buf_finish_str -> raft.proof.full-coverage-safety/fc-buf-finish-str`, `raft_buf_new -> raft.proof.full-coverage-safety/fc-buf-new`, `raft_buf_push_str -> raft.proof.full-coverage-safety/fc-buf-push-str` ...
 
-#### `fc-real-bin-tlv-primitives-safety` (`:ok`, 6882ms)
+#### `fc-real-bin-tlv-primitives-safety` (`:ok`, 6846ms)
 > WHOLE-STACK PROOF on REAL raft.bin/write-val! and encode-frame for primitive EDN kinds: Zero C++ byte-buffer leaks (fc-buf-live = 0) and non-empty encoded frame across nil, bool, int, keyword, and string.
 
 - **Conclusion:** `(and (= (run-fc-bin-encode-kind! (fc-jv-nil)) true) (= (run-fc-bin-encode-kind! (fc-jv-bool true)) true) (= (run-fc-bin-encode-kind! (fc-jv-int 42)) true) (= (run-fc-bin-encode-kind! (fc-jv-kw)) true) (= (run-fc-bin-encode-kind! (fc-jv-str)) true))`
@@ -1539,7 +1541,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 6):** `raft_bin_crc32_slice -> raft.proof.full-coverage-safety/fc-bin-crc32-slice`, `raft_buf_abort -> raft.proof.full-coverage-safety/fc-buf-abort`, `raft_buf_finish_str -> raft.proof.full-coverage-safety/fc-buf-finish-str`, `raft_buf_new -> raft.proof.full-coverage-safety/fc-buf-new`, `raft_buf_push_str -> raft.proof.full-coverage-safety/fc-buf-push-str`, `raft_buf_push_u8 -> raft.proof.full-coverage-safety/fc-buf-push-u8`
 
-#### `fc-real-close-network-safety` (`:ok`, 1091ms)
+#### `fc-real-close-network-safety` (`:ok`, 1041ms)
 > WHOLE-STACK PROOF on REAL raft.transport/close-network! (destructured doseq + distinct): Deduplicates overlapping connection/client FDs (10 appears in both, closed ONCE), closes all listener FDs, and empties connections/clients/listeners maps.
 
 - **Conclusion:** `(= (run-fc-close-tcp-network!) true)`
@@ -1547,7 +1549,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 3):** `raft_tcp_raw_close -> raft.proof.full-coverage-safety/fc-tcp-raw-close`, `raft_tls_raw_close -> raft.proof.full-coverage-safety/fc-tls-raw-close`, `raft_tls_raw_free_ctx -> raft.proof.full-coverage-safety/fc-tls-raw-free-ctx`
 
-#### `fc-real-durable-full-api-safety` (`:ok`, 850ms)
+#### `fc-real-durable-full-api-safety` (`:ok`, 820ms)
 > WHOLE-STACK PROOF on ALL 10 remaining REAL raft.durable functions: frame-bytes, append!, write-atomic!, load-atomic!, load!, append-entry!, append-term!, append-vote!, append-wal-record!, and load-wal-frames!. For every op in 0..6, guarantees zero FD leaks + zero C++ buffer leaks, positive fsyncs on writes, and safe missing-file behavior on loads.
 
 - **Inputs:** `[[op :i32]]`
@@ -1557,14 +1559,14 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 16):** `raft_bin_byte_at -> raft.proof.full-coverage-safety/fc-bin-byte-at`, `raft_bin_crc32_slice -> raft.proof.full-coverage-safety/fc-bin-crc32-slice`, `raft_bin_read_file -> raft.proof.full-coverage-safety/fc-bin-read-file`, `raft_bin_slice -> raft.proof.full-coverage-safety/fc-bin-slice`, `raft_buf_abort -> raft.proof.full-coverage-safety/fc-buf-abort`, `raft_buf_finish_str -> raft.proof.full-coverage-safety/fc-buf-finish-str`, `raft_buf_new -> raft.proof.full-coverage-safety/fc-buf-new`, `raft_buf_push_str -> raft.proof.full-coverage-safety/fc-buf-push-str` ...
 
-#### `fc-real-linearizable-check-safety` (`:ok`, 1189ms)
+#### `fc-real-linearizable-check-safety` (`:ok`, 1152ms)
 > Real raft.linearizable/check & linearizable? accept a valid sequential write(42)->read(42) history and reject a stale write(42)->read(7) history.
 
 - **Conclusion:** `(and (= (lin/linearizable? 0 (fc-lin-good-history)) true) (= (lin/linearizable? 0 (fc-lin-bad-history)) false))`
 - **Real production functions (4):** `raft.linearizable/apply-op`, `raft.linearizable/candidates`, `raft.linearizable/check`, `raft.linearizable/linearizable?`
 - **Axioms:** `none`
 
-#### `fc-real-memory-send-and-backoff-safety` (`:ok`, 8351ms)
+#### `fc-real-memory-send-and-backoff-safety` (`:ok`, 8538ms)
 > WHOLE-STACK PROOF on REAL raft.transport/memory-send! and backoff-ready!: 1. Partitioned pairs [1 3] are NEVER delivered (deliver? = false, queue empty). 2. Non-partitioned pairs with duplicate-every=1 deliver twice with :auth token attached. 3. backoff-ready? returns true for unbacked-off pairs and iff now >= next-try otherwise.
 
 - **Inputs:** `[[now-ms :i64] [next-try :i64]]`
@@ -1574,7 +1576,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 1):** `current_time -> raft.proof.full-coverage-safety/fc-current-time`
 
-#### `fc-real-metrics-prometheus-and-log-safety` (`:ok`, 1921ms)
+#### `fc-real-metrics-prometheus-and-log-safety` (`:ok`, 1830ms)
 > WHOLE-STACK PROOF on REAL raft.metrics/snapshot-metrics, render-prometheus, log-event!, and raft.server/metrics-prometheus: For ALL term and commit-index, snapshot-metrics reflects live server term, role-code (:leader -> 2), commit-index, and peer/learner counts; render-prometheus and log-event! execute cleanly without mutating server state.
 
 - **Inputs:** `[[term :i32] [commit-idx :i32]]`
@@ -1583,7 +1585,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext`
 - **C++/OS stubs (`defcpp-model`, 1):** `current_time -> raft.proof.full-coverage-safety/fc-current-time`
 
-#### `fc-real-storage-full-api-safety` (`:ok`, 1061ms)
+#### `fc-real-storage-full-api-safety` (`:ok`, 1039ms)
 > WHOLE-STACK PROOF on ALL 6 remaining REAL raft.storage functions: save-state!, load-state!, append-state!, latest-state!, persist-delta! (both incremental WAL delta and atomic snapshot compaction), and recover-state!. For every op in 0..4, guarantees zero FD leaks + zero C++ buffer leaks, positive fsyncs, and safe recovery to init-state on empty disk.
 
 - **Inputs:** `[[op :i32]]`
@@ -1593,7 +1595,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 16):** `raft_bin_byte_at -> raft.proof.full-coverage-safety/fc-bin-byte-at`, `raft_bin_crc32_slice -> raft.proof.full-coverage-safety/fc-bin-crc32-slice`, `raft_bin_read_file -> raft.proof.full-coverage-safety/fc-bin-read-file`, `raft_bin_slice -> raft.proof.full-coverage-safety/fc-bin-slice`, `raft_buf_abort -> raft.proof.full-coverage-safety/fc-buf-abort`, `raft_buf_finish_str -> raft.proof.full-coverage-safety/fc-buf-finish-str`, `raft_buf_new -> raft.proof.full-coverage-safety/fc-buf-new`, `raft_buf_push_str -> raft.proof.full-coverage-safety/fc-buf-push-str` ...
 
-#### `fc-vote-seen-and-edn-sm-safety` (`:ok`, 18747ms)
+#### `fc-vote-seen-and-edn-sm-safety` (`:ok`, 18787ms)
 > Real raft.cluster/vote-seen? detects recorded votes and returns false on empty logs; real raft.sm/apply-edn-sm deterministically folds snapshot-commands and committed non-config log entries with any pluggable apply-fn.
 
 - **Inputs:** `[[term :i32] [voter :i32] [cand :i32]]`
@@ -1603,7 +1605,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.full-coverage-stack-safety` (1 proved)
 
-#### `fcs-real-transport-lifecycle-and-io-safety` (`:ok`, 41804ms)
+#### `fcs-real-transport-lifecycle-and-io-safety` (`:ok`, 42282ms)
 > WHOLE-STACK PROOF on ALL 5 remaining REAL raft.transport functions: memory-network, tcp-network, tls-network, send!, and poll! (plus close-network!). For op in 0..3: 0. Memory transport creates queues, delivers via send!, poll! returns 0. 1. TCP transport binds listeners, connects & sends binary-framed RPC, polls, and closes with ZERO FD leaks and ZERO buffer leaks. 2. TLS transport initializes SSL_CTX + listeners, handshakes & sends binary-framed RPC, polls, and closes with ZERO FD leaks, ZERO SSL_CTX leaks, ZERO buffer leaks. 3. Partial listener bind failure on port 9602 rolls back port 9601 with ZERO FD leaks.
 
 - **Inputs:** `[[op :i32]]`
@@ -1615,7 +1617,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.imperative-stack-safety` (14 proved)
 
-#### `real-append-raw-bytes-whole-stack-safety` (`:ok`, 127ms)
+#### `real-append-raw-bytes-whole-stack-safety` (`:ok`, 133ms)
 > WHOLE-STACK PROOF on the REAL raft.durable/append-raw-bytes! code: For ALL adversarial POSIX return codes (open, write, fsync): 1. Zero FD leaks: open-fds is ALWAYS 0 after return. 2. Strict durability: returns >= 0 ONLY IF open, write, and fsync ALL succeeded and executed in exact order [:open :write :fsync :close].
 
 - **Inputs:** `[[open-rc :i32] [write-rc :i32] [fsync-rc :i32]]`
@@ -1624,7 +1626,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 4):** `raft_close_fd -> raft.proof.imperative-stack-safety/posix-close-fd`, `raft_fsync_fd -> raft.proof.imperative-stack-safety/posix-fsync-fd`, `raft_open_write -> raft.proof.imperative-stack-safety/posix-open-write`, `raft_write_once -> raft.proof.imperative-stack-safety/posix-write-once`
 
-#### `real-bin-push-widths-whole-stack-safety` (`:ok`, 95ms)
+#### `real-bin-push-widths-whole-stack-safety` (`:ok`, 101ms)
 > WHOLE-STACK PROOF on REAL raft.bin/push-u16!, push-u32!, and push-i64!: For ALL integer payloads, push-u16! emits exactly 2 bytes, push-u32! emits exactly 4 bytes, and push-i64! emits exactly 8 bytes (cumulative 2/6/14).
 
 - **Inputs:** `[[v16 :u32] [v32 :u32] [v64 :i64]]`
@@ -1633,16 +1635,17 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 1):** `raft_buf_push_u8 -> raft.proof.imperative-stack-safety/c-buf-push-u8`
 
-#### `real-bin-reader-whole-stack-safety` (`:ok`, 3239ms)
+#### `real-bin-reader-whole-stack-safety` (`:ok`, 6561ms)
 > WHOLE-STACK PROOF on the REAL raft.bin/rd-u8!, rd-u16!, rd-u32!, rd-i64!, rd-str!, and read-u32-at imperative functions: For ALL reader opcodes op, sizes sz (<= 1000000), positions pos, initial err flags, and requested string lengths req-n: 1. ZERO out-of-bounds byte/slice accesses (oob = 0) on every reader operation. 2. Sticky error: if err = true initially, err stays true and pos never moves.
 
 - **Inputs:** `[[op :i32] [sz :i32] [pos :i32] [err :bool] [req-n :i32]]`
-- **Conclusion:** `(l/=> (<= (l/int sz) 1000000) (= (reader-step-safe? pos err (run-real-bin-reader-op! op sz pos err req-n)) true))`
+- **Preconditions (`l/given`):** `[[hsz (<= (l/int sz) 1000000)]]`
+- **Conclusion:** `(= (reader-step-safe? pos err (run-real-bin-reader-op! op sz pos err req-n)) true)`
 - **Real production functions (12):** `raft.bin/bin-max-bytes`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 2):** `raft_bin_byte_at -> raft.proof.imperative-stack-safety/c-bin-byte-at`, `raft_bin_slice -> raft.proof.imperative-stack-safety/c-bin-slice`
 
-#### `real-durable-aux-and-storage-whole-stack-safety` (`:ok`, 1074ms)
+#### `real-durable-aux-and-storage-whole-stack-safety` (`:ok`, 1041ms)
 > WHOLE-STACK PROOF on REAL raft.durable/file-exists?, raft.durable/crc32, raft.storage/snapshot-path, and raft.storage/should-snapshot?: 1. file-exists? returns true iff POSIX access() returned 1. 2. crc32 computes over the exact string bounds with 0 OOB accesses. 3. snapshot-path ALWAYS differs from wal-path (never overwrites live WAL). 4. should-snapshot? triggers iff next-snap-idx > prev-snap-idx.
 
 - **Inputs:** `[[exists-rc :i32] [prev-idx :i32] [next-idx :i32]]`
@@ -1651,7 +1654,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 2):** `raft_bin_crc32_slice -> raft.proof.imperative-stack-safety/c-bin-crc32-slice`, `raft_file_exists -> raft.proof.imperative-stack-safety/posix-file-exists`
 
-#### `real-durable-truncate-whole-stack-safety` (`:ok`, 3582ms)
+#### `real-durable-truncate-whole-stack-safety` (`:ok`, 3808ms)
 > WHOLE-STACK PROOF on the REAL raft.durable/truncate! code: For ALL adversarial POSIX return codes (open, fsync, sync-dir): 1. Zero FD leaks EVEN WHEN truncate! throws an exception. 2. Returns true (no throw) ONLY IF open >= 0, fsync = 0, sync-dir = 0, and the syscall trace executed in exact order [:open :fsync :close :sync-dir].
 
 - **Inputs:** `[[open-rc :i32] [fsync-rc :i32] [syncdir-rc :i32]]`
@@ -1660,7 +1663,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 4):** `raft_close_fd -> raft.proof.imperative-stack-safety/posix-close-fd`, `raft_fsync_fd -> raft.proof.imperative-stack-safety/posix-fsync-fd`, `raft_open_write -> raft.proof.imperative-stack-safety/posix-open-write`, `raft_sync_dir -> raft.proof.imperative-stack-safety/posix-sync-dir`
 
-#### `real-server-stopped-and-metrics-whole-stack-safety` (`:ok`, 2615ms)
+#### `real-server-stopped-and-metrics-whole-stack-safety` (`:ok`, 2848ms)
 > WHOLE-STACK PROOF on REAL raft.server/stop!, alive?, leader?, membership, client-result, read-index, kv-state, add-learner!, raft.metrics/inc-counter!, and raft.cli/env-str: 1. After stop!, alive? is false and add-learner! never mutates learners. 2. leader?, membership, read-index faithfully delegate to the live state atom. 3. metrics/inc-counter! increments the live counter atom by +1 (4 -> 5). 4. cli/env-str falls back to default iff raft_getenv returns empty string.
 
 - **Inputs:** `[[st RaftState] [peer :i32] [env-v :string]]`
@@ -1669,7 +1672,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 1):** `raft_getenv -> raft.proof.imperative-stack-safety/posix-getenv`
 
-#### `real-tcp-poll-and-close-whole-stack-safety` (`:ok`, 1414ms)
+#### `real-tcp-poll-and-close-whole-stack-safety` (`:ok`, 1373ms)
 > WHOLE-STACK PROOF on REAL raft.tcp/listen!, accept!, connect!, poll-clear!, poll-add!, poll-wait!, poll-ready-at?, peek-header-len, failed?, and close!: 1. Out-of-bounds poll indices (-1 and >= count) ALWAYS return false. 2. poll-ready-at? 0 accurately reflects kernel POLLIN revents (revents == 1). 3. close! clears tcp-dead (failed? = false) and invokes raw close() once.
 
 - **Inputs:** `[[fd :i32] [revents-rc :i32]]`
@@ -1678,7 +1681,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 9):** `raft_bin_byte_at -> raft.proof.imperative-stack-safety/c-bin-byte-at`, `raft_tcp_accept -> raft.proof.imperative-stack-safety/posix-tcp-accept`, `raft_tcp_connect -> raft.proof.imperative-stack-safety/posix-tcp-connect`, `raft_tcp_listen -> raft.proof.imperative-stack-safety/posix-tcp-listen`, `raft_tcp_poll_add -> raft.proof.imperative-stack-safety/posix-tcp-poll-add`, `raft_tcp_poll_clear -> raft.proof.imperative-stack-safety/posix-tcp-poll-clear`, `raft_tcp_poll_revents -> raft.proof.imperative-stack-safety/posix-tcp-poll-revents`, `raft_tcp_poll_wait -> raft.proof.imperative-stack-safety/posix-tcp-poll-wait` ...
 
-#### `real-tcp-send-empty-reject-whole-stack-safety` (`:ok`, 393ms)
+#### `real-tcp-send-empty-reject-whole-stack-safety` (`:ok`, 395ms)
 > WHOLE-STACK PROOF on the REAL raft.tcp/send! code: Sending an empty frame returns -40 immediately, calls POSIX send() 0 times, and leaks 0 byte buffers.
 
 - **Inputs:** `[[fd :i32]]`
@@ -1687,7 +1690,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 6):** `raft_buf_finish_str -> raft.proof.imperative-stack-safety/c-buf-finish-str`, `raft_buf_new -> raft.proof.imperative-stack-safety/c-buf-new`, `raft_buf_push_u8 -> raft.proof.imperative-stack-safety/c-buf-push-u8`, `raft_tcp_now_ms -> raft.proof.imperative-stack-safety/posix-tcp-now-ms`, `raft_tcp_raw_send -> raft.proof.imperative-stack-safety/posix-tcp-raw-send`, `raft_tcp_wait_fd -> raft.proof.imperative-stack-safety/posix-tcp-wait-fd`
 
-#### `real-tcp-send-frame-whole-stack-safety` (`:ok`, 111ms)
+#### `real-tcp-send-frame-whole-stack-safety` (`:ok`, 124ms)
 > WHOLE-STACK PROOF on REAL raft.tcp/make-len-prefix and raft.tcp/send-all-bounded!: For ALL adversarial POSIX send() outcomes (error < 0, EAGAIN+timeout = 0, success > 0): 1. ZERO byte-buffer leaks from make-len-prefix (otherwise sentinel -999 fails). 2. Returns exact -errno on write error, -60 on bounded send timeout, and exact payload length 3 on full delivery.
 
 - **Inputs:** `[[fd :i32] [send-rc :i32]]`
@@ -1696,7 +1699,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 6):** `raft_buf_finish_str -> raft.proof.imperative-stack-safety/c-buf-finish-str`, `raft_buf_new -> raft.proof.imperative-stack-safety/c-buf-new`, `raft_buf_push_u8 -> raft.proof.imperative-stack-safety/c-buf-push-u8`, `raft_tcp_now_ms -> raft.proof.imperative-stack-safety/posix-tcp-now-ms`, `raft_tcp_raw_send -> raft.proof.imperative-stack-safety/posix-tcp-raw-send`, `raft_tcp_wait_fd -> raft.proof.imperative-stack-safety/posix-tcp-wait-fd`
 
-#### `real-tls-accept-and-double-close-whole-stack-safety` (`:ok`, 1887ms)
+#### `real-tls-accept-and-double-close-whole-stack-safety` (`:ok`, 1836ms)
 > WHOLE-STACK PROOF on REAL raft.tls/server-ctx, client-ctx, client-ctx-nocert, listen!, accept!, failed?, send!, and close!: For ALL adversarial OpenSSL outcomes (ctx, accept-rc, nosigpipe-rc): 1. Bug #15 (Zero Double-Free): calling tls/close! TWICE calls SSL_free AT MOST ONCE (1 iff ctx > 0 && accept-rc > 0, else 0 — NEVER 2). 2. Bug #21 (SO_NOSIGPIPE): if nosigpipe != 1, failed? = true, send! returns -1, and ZERO SSL_write/SSL_read calls ever execute. 3. Bug #27 (Invalid ctx <= 0): failed? = true, send! = -1, close-calls = 0.
 
 - **Inputs:** `[[ctx :i64] [accept-rc :i64] [nsp-rc :i64]]`
@@ -1705,7 +1708,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 12):** `raft_bin_slice -> raft.proof.imperative-stack-safety/c-bin-slice`, `raft_buf_finish_str -> raft.proof.imperative-stack-safety/c-buf-finish-str`, `raft_buf_new -> raft.proof.imperative-stack-safety/c-buf-new`, `raft_buf_push_u8 -> raft.proof.imperative-stack-safety/c-buf-push-u8`, `raft_tls_client_ctx -> raft.proof.imperative-stack-safety/openssl-client-ctx`, `raft_tls_client_ctx_nocert -> raft.proof.imperative-stack-safety/openssl-client-ctx-nocert`, `raft_tls_listen -> raft.proof.imperative-stack-safety/openssl-listen`, `raft_tls_raw_accept -> raft.proof.imperative-stack-safety/openssl-raw-accept` ...
 
-#### `real-tls-free-ctx-whole-stack-safety` (`:ok`, 615ms)
+#### `real-tls-free-ctx-whole-stack-safety` (`:ok`, 634ms)
 > WHOLE-STACK PROOF on the REAL raft.tls/free-ctx! code (Bug #27): For ALL 64-bit ctx handles (including OpenSSL error codes -1..-5 and 0): 1. SSL_CTX_free is NEVER called on any non-positive handle (bad-free = false). 2. SSL_CTX_free is called exactly once iff ctx > 0, and 0 times iff ctx <= 0.
 
 - **Inputs:** `[[ctx :i64]]`
@@ -1714,7 +1717,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext`
 - **C++/OS stubs (`defcpp-model`, 1):** `raft_tls_raw_free_ctx -> raft.proof.imperative-stack-safety/openssl-raw-free-ctx`
 
-#### `real-tls-handshake-gate-whole-stack-safety` (`:ok`, 235ms)
+#### `real-tls-handshake-gate-whole-stack-safety` (`:ok`, 273ms)
 > WHOLE-STACK PROOF on REAL raft.tls/connect!, poll!, flush!, failed?, close! (Bug #17): For ALL adversarial OpenSSL handshake outcomes hs-rc != 1: 1. If hs-rc = 0 (WANT_READ/WANT_WRITE): ZERO SSL_write/SSL_read calls occur (app-io = 0). 2. If hs-rc != 1 and hs-rc != 0 (peer cert verify failure / TLS error): ZERO SSL_write/SSL_read calls occur (app-io = 0), and connection is permanently marked failed = true.
 
 - **Inputs:** `[[hs-rc :i64]]`
@@ -1724,7 +1727,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 9):** `raft_bin_byte_at -> raft.proof.imperative-stack-safety/c-bin-byte-at`, `raft_bin_slice -> raft.proof.imperative-stack-safety/c-bin-slice`, `raft_tls_raw_close -> raft.proof.imperative-stack-safety/openssl-raw-close`, `raft_tls_raw_connect -> raft.proof.imperative-stack-safety/openssl-raw-connect`, `raft_tls_raw_handshake -> raft.proof.imperative-stack-safety/openssl-raw-handshake`, `raft_tls_raw_nosigpipe -> raft.proof.imperative-stack-safety/openssl-raw-nosigpipe`, `raft_tls_raw_read -> raft.proof.imperative-stack-safety/openssl-raw-read`, `raft_tls_raw_read_status -> raft.proof.imperative-stack-safety/openssl-raw-read-status` ...
 
-#### `real-transport-auth-and-inbox-whole-stack-safety` (`:ok`, 1150ms)
+#### `real-transport-auth-and-inbox-whole-stack-safety` (`:ok`, 1063ms)
 > WHOLE-STACK PROOF on REAL raft.transport/auth-ok?, enqueue!, take!, pending?, and raft.wire/valid-msg-type?: For ANY transport kind (:memory / :tcp / :tls) and ANY forged token != tok: 1. Forged-token messages NEVER pass auth-ok? (forged-ok = false). 2. Unknown-RPC-type messages and forged messages are BOTH filtered out by take!, delivering ONLY the 1 valid authenticated message (delivered-count = 1). 3. take! completely drains the node's queue (remaining-count = 0).
 
 - **Inputs:** `[[kind :keyword] [tok :string] [forged-tok :string]]`
@@ -1733,7 +1736,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (5):** `raft.transport/auth-ok?`, `raft.transport/enqueue!`, `raft.transport/pending?`, `raft.transport/take!`, `raft.wire/valid-msg-type?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `real-write-atomic-bytes-whole-stack-safety` (`:ok`, 30237ms)
+#### `real-write-atomic-bytes-whole-stack-safety` (`:ok`, 31055ms)
 > WHOLE-STACK PROOF on the REAL raft.durable/write-atomic-bytes! code: For ALL adversarial POSIX return codes (open, write, fsync, rename, sync-dir): 1. Zero FD leaks: open-fds is ALWAYS 0 after return. 2. Zero .tmp leaks: tmp-exists is ALWAYS false after return (unlinked on write/fsync/rename failure, or atomically renamed away on success). 3. Strict durability order: write-atomic-bytes! returns >= 0 ONLY IF open, write, fsync, rename, and sync-dir ALL succeeded AND the syscall trace executed in exact durability order [:open :write :fsync :close :rename :sync-dir].
 
 - **Inputs:** `[[open-rc :i32] [write-rc :i32] [fsync-rc :i32] [rename-rc :i32] [syncdir-rc :i32]]`
@@ -1744,7 +1747,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.liveness` (3 proved)
 
-#### `cluster-all-commit-liveness` (`:ok`, 2174ms)
+#### `cluster-all-commit-liveness` (`:ok`, 2223ms)
 > Bounded Full-Cluster Commit Liveness for the real raft.server: in any non-empty cluster of distinct, real ids (neither -1 nor 0), for any client command cmd, there exists a crash-free schedule of at most 3 * |ids| + 2 actions after which every node in the cluster has committed cmd at index 1.
 
 - **Conclusion:** `(l/forall [w :world ids [:vec :i32] cmd :nat] (l/implies (= (liveness-ids-ok? ids) true) (l/exists [actions [:vec Action]] (and (<= (l/len actions) (+ (* 3 (l/len ids)) 2)) (l/forall [a :in actions] (= (:crash a) false)) (= (all-committed? (l/result w (s/run-cluster ids actions false)) cmd) true)))))`
@@ -1752,7 +1755,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `cluster-commit-liveness` (`:ok`, 2224ms)
+#### `cluster-commit-liveness` (`:ok`, 2335ms)
 > Bounded Commit Liveness for the real raft.server: in any non-empty cluster of distinct, real ids (neither -1 nor 0), for any client command cmd, there exists a crash-free schedule of at most 2 * |ids| + 2 actions after which the leader has committed cmd at index 1.
 
 - **Conclusion:** `(l/forall [w :world ids [:vec :i32] cmd :nat] (l/implies (= (liveness-ids-ok? ids) true) (l/exists [actions [:vec Action]] (and (<= (l/len actions) (+ (* 2 (l/len ids)) 2)) (l/forall [a :in actions] (= (:crash a) false)) (= (leader-committed? (l/result w (s/run-cluster ids actions false)) cmd) true)))))`
@@ -1760,7 +1763,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `cluster-election-liveness` (`:ok`, 13635ms)
+#### `cluster-election-liveness` (`:ok`, 13593ms)
 > Bounded Election Liveness for the real raft.server: in any non-empty cluster of distinct, real ids (neither -1 nor 0), there exists a crash-free schedule of at most |ids| + 1 actions after which the cluster has a leader.
 
 - **Conclusion:** `(l/forall [w :world ids [:vec :i32]] (l/implies (= (liveness-ids-ok? ids) true) (l/exists [actions [:vec Action]] (and (<= (l/len actions) (+ (l/len ids) 1)) (l/forall [a :in actions] (= (:crash a) false)) (= (has-leader? (l/result w (s/run-cluster ids actions false))) true)))))`
@@ -1770,7 +1773,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.log-safety` (1 proved)
 
-#### `log-safety` (`:ok`, 1300ms)
+#### `log-safety` (`:ok`, 1259ms)
 > Raft §5.3 on a follower: an AppendEntries that conflicts with nothing removes no entry of a valid log, committed or not.
 
 - **Conclusion:** `(lp/log-safety core/append-entries-state)`
@@ -1779,7 +1782,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.logmatch-safety` (1 proved)
 
-#### `cluster-log-matching` (`:ok`, 2444ms)
+#### `cluster-log-matching` (`:ok`, 2358ms)
 > Raft's Log Matching, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands and crashes (runs shorter than i32max actions), two logs holding an entry of the same index and term hold the same entries up to it.
 
 - **Conclusion:** `(s/log-matching false)`
@@ -1789,7 +1792,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.membership-liveness` (2 proved)
 
-#### `dyn-add-peer-liveness` (`:ok`, 3491ms)
+#### `dyn-add-peer-liveness` (`:ok`, 2990ms)
 > Bounded Dynamic Add-Peer Liveness over the real raft.server: from any valid initial cluster init-ids (size N >= 1) and valid standby server new-id not in init-ids, a crash-free schedule of length <= 4*N + 6 elects a leader, commits a term-1 entry, appends the add-peer configuration change, commits the grown configuration (conj init-ids new-id) at index 2, and brings new-id into that configuration with commit-index >= 2.
 
 - **Conclusion:** `(dyn-add-peer-liveness-claim)`
@@ -1797,7 +1800,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `dyn-remove-peer-liveness` (`:ok`, 13309ms)
+#### `dyn-remove-peer-liveness` (`:ok`, 11883ms)
 > Bounded Dynamic Remove-Peer Liveness over the real raft.server: from any valid cluster (conj base-ids rem-id) with |base-ids| = M >= 1, a crash-free schedule of length <= 3*M + 6 elects a leader, commits a term-1 entry, appends the remove-peer configuration change, and commits base-ids at index 2.
 
 - **Conclusion:** `(dyn-remove-peer-liveness-claim)`
@@ -1807,7 +1810,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.membership-safety` (6 proved)
 
-#### `dyn-cluster-commands-safety` (`:ok`, 4483ms)
+#### `dyn-cluster-commands-safety` (`:ok`, 4109ms)
 > Dynamic Committed Commands Safety over the real raft.server: every two nodes' committed state-machine command histories (excluding config entries, across snapshots and membership changes) agree on their common prefix.
 
 - **Conclusion:** `(m/dyn-commands-safety)`
@@ -1815,7 +1818,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `dyn-cluster-election-safety` (`:ok`, 16840ms)
+#### `dyn-cluster-election-safety` (`:ok`, 15459ms)
 > Dynamic Election Safety over the real raft.server: under arbitrary single-server add-peer/remove-peer reconfigurations, deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs, and crashes, at most one leader exists per term.
 
 - **Conclusion:** `(m/dyn-election-safety)`
@@ -1823,7 +1826,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `dyn-cluster-leader-completeness` (`:ok`, 4652ms)
+#### `dyn-cluster-leader-completeness` (`:ok`, 4459ms)
 > Dynamic Leader Completeness over the real raft.server: every leader holds every retained entry committed by any node of its term or an earlier term.
 
 - **Conclusion:** `(m/dyn-leader-completeness)`
@@ -1831,7 +1834,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `dyn-cluster-log-matching` (`:ok`, 5647ms)
+#### `dyn-cluster-log-matching` (`:ok`, 5709ms)
 > Dynamic Log Matching over the real raft.server: two retained entries with the same index and term agree on all retained entries up to that index.
 
 - **Conclusion:** `(m/dyn-log-matching)`
@@ -1839,7 +1842,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `dyn-cluster-one-sender` (`:ok`, 5326ms)
+#### `dyn-cluster-one-sender` (`:ok`, 5315ms)
 > Dynamic One Sender per Term over the real raft.server: every AppendEntries in a term comes from a single server, even across membership reconfigurations.
 
 - **Conclusion:** `(m/dyn-one-sender)`
@@ -1847,7 +1850,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `dyn-cluster-state-machine-safety` (`:ok`, 4339ms)
+#### `dyn-cluster-state-machine-safety` (`:ok`, 4210ms)
 > Dynamic State Machine Safety over the real raft.server: every two nodes hold the same retained entries up to the smaller of their commit indexes.
 
 - **Conclusion:** `(m/dyn-state-machine-safety)`
@@ -1857,7 +1860,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.ops-safety` (6 proved)
 
-#### `append-batch-safety` (`:ok`, 284ms)
+#### `append-batch-safety` (`:ok`, 310ms)
 > Batched command appends on a leader preserve :role, :current-term, and :voted-for, and append exactly |cmds| entries.
 
 - **Inputs:** `[[s RaftState] [cmds [:vec :nat]]]`
@@ -1866,7 +1869,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (20):** `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-command`, `raft.core/apply-committed-clients`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-index-next`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/last-entry` _(+8 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `index64-no-32bit-wrap` (`:ok`, 198ms)
+#### `index64-no-32bit-wrap` (`:ok`, 231ms)
 > 64-bit log index advancement steps cleanly past i32max (2147483647 -> 2147483648) and increases strictly without wrapping across the entire signed 64-bit range.
 
 - **Inputs:** `[[idx :nat]]`
@@ -1874,7 +1877,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.ops/next-index-64`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `learner-quorum-and-promotion-safety` (`:ok`, 294ms)
+#### `learner-quorum-and-promotion-safety` (`:ok`, 322ms)
 > Learner promotion safety: learners never modify voting :peers or quorum until promotion, and promotion succeeds only when the learner is registered, caught up to :commit-index, and satisfies §4.1 `core/can-add-peer?`.
 
 - **Inputs:** `[[state RaftState] [learners [:vec :i32]] [peer :i32]]`
@@ -1882,7 +1885,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (27):** `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/apply-committed-clients`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-index-next`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least` _(+15 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `pipeline-preserves-safety-fields` (`:ok`, 213ms)
+#### `pipeline-preserves-safety-fields` (`:ok`, 250ms)
 > AppendEntries pipelining (`pipeline-advance-next`) updates only :next[peer] and never mutates :current-term, :voted-for, :log, :commit-index, :match, :peers, or :role.
 
 - **Inputs:** `[[s RaftState] [peer :i32] [sent-last :i32]]`
@@ -1890,14 +1893,14 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (7):** `raft.core/entry`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/member?`, `raft.core/missing-entry`, `raft.core/next-index`, `raft.ops/pipeline-advance-next`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `timeout-now-liveness` (`:ok`, 318ms)
+#### `timeout-now-liveness` (`:ok`, 369ms)
 > TimeoutNow liveness: on a 3-node cluster, leader 1 transfers leadership to caught-up follower 2 via TimeoutNow, and node 2 immediately wins election.
 
 - **Conclusion:** `(l/fields= (transfer-3node-run) {:role :leader, :id 2, :current-term 1})`
 - **Real production functions (32):** `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/last-entry`, `raft.core/last-index` _(+20 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `timeout-now-vote-safety` (`:ok`, 243ms)
+#### `timeout-now-vote-safety` (`:ok`, 286ms)
 > Ongaro PhD §3.10 TimeoutNow safety: handling a TimeoutNow RPC either leaves RaftState unchanged or (only for an active member) advances :current-term by +1, votes for self, and keeps :log unchanged.
 
 - **Inputs:** `[[state RaftState] [msg Message]]`
@@ -1907,7 +1910,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.perf-bounds` (6 proved)
 
-#### `broadcast-fanout-bound` (`:ok`, 205ms)
+#### `broadcast-fanout-bound` (`:ok`, 235ms)
 > RPC fanout bound: any member broadcasting to its cluster sends strictly at most |peers| - 1 RPCs (never sends to itself).
 
 - **Inputs:** `[[peers [:vec :i32]] [self-id :i32]]`
@@ -1916,7 +1919,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (2):** `raft.core/member?`, `raft.fast/broadcast-targets`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `entry-at-fast-equiv` (`:ok`, 235ms)
+#### `entry-at-fast-equiv` (`:ok`, 256ms)
 > O(1) indexed lookup `fast/entry-at-fast` is mathematically identical to O(N) scan `core/entry-at` for every index `i` on any contiguous Raft log.
 
 - **Inputs:** `[[log [:vec Entry]] [snap :nat] [i :nat] [i32 :i32]]`
@@ -1925,7 +1928,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (4):** `raft.core/entry`, `raft.core/entry-at`, `raft.core/missing-entry`, `raft.fast/entry-at-fast`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `merge-log-fast-equiv-multi` (`:ok`, 268ms)
+#### `merge-log-fast-equiv-multi` (`:ok`, 303ms)
 > Full multi-entry O(N + M) fast-path equivalence: for ANY contiguous base log and ANY arbitrary-length strictly-increasing suffix es past last-index, `fast/merge-log-fast` returns the exact same log as `core/merge-log`.
 
 - **Inputs:** `[[base [:vec Entry]] [snap :nat] [es [:vec Entry]]]`
@@ -1934,7 +1937,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (8):** `raft.core/entry`, `raft.core/entry-at`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.fast/merge-log-fast`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `merge-log-fast-equiv-single` (`:ok`, 236ms)
+#### `merge-log-fast-equiv-single` (`:ok`, 276ms)
 > O(N + 1) fast-path append `fast/merge-log-fast` produces the exact same log as `core/merge-log` whenever appending a new entry past `last-index` on a contiguous log.
 
 - **Inputs:** `[[base [:vec Entry]] [snap :nat] [e Entry]]`
@@ -1943,7 +1946,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (8):** `raft.core/entry`, `raft.core/entry-at`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.fast/merge-log-fast`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `read-index-and-prevote-zero-writes` (`:ok`, 259ms)
+#### `read-index-and-prevote-zero-writes` (`:ok`, 286ms)
 > Performance / write-amplification bound: PreVote handling never mutates RaftState (0 log appends, 0 term bumps, 0 WAL writes), and ReadIndex serves linearizable reads purely from memory without appending to the log.
 
 - **Inputs:** `[[s RaftState] [acks [:vec :i32]] [msg Message]]`
@@ -1951,7 +1954,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (19):** `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/distinct-votes`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-term`, `raft.core/majority?`, `raft.core/member?`, `raft.core/missing-entry`, `raft.core/quorum` _(+7 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `translator-ergonomics-check` (`:ok`, 311ms)
+#### `translator-ergonomics-check` (`:ok`, 305ms)
 > Verifies jank2lean translator upgrades: `->` function names, `matches` as a binder, raw 64-bit Nat literals in omega via jank_big_lit_nat, `l/grind`, and reusable `jank2lean.stdlib` map laws.
 
 - **Inputs:** `[[matches :nat] [m [:map :nat :nat]] [k :nat] [v :nat] [k2 :nat]]`
@@ -1961,14 +1964,14 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.prod-features-safety` (6 proved)
 
-#### `chunked-snapshot-reassembly-safety` (`:ok`, 604ms)
+#### `chunked-snapshot-reassembly-safety` (`:ok`, 597ms)
 > Streaming a snapshot in two consecutive chunks (offset=0 done=false, then offset=|c1| done=true) keeps state unchanged on the partial chunk and installs the exact same RaftState on completion as single-shot install-snapshot-state over c1 ++ c2.
 
 - **Conclusion:** `(chunked-snapshot-reassembly-safety-claim)`
 - **Real production functions (19):** `raft.core/active-config`, `raft.core/config-entry?`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/initial-log`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/merge-client-results`, `raft.core/missing-entry`, `raft.core/new-state`, `raft.protocol/append-nat-vec` _(+7 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `kv-sm-prefix-determinism` (`:ok`, 979ms)
+#### `kv-sm-prefix-determinism` (`:ok`, 838ms)
 > Any two committed command logs that agree on their first n commands produce identical KV state machine maps at prefix n.
 
 - **Conclusion:** `(kv-sm-prefix-determinism-claim)`
@@ -1982,14 +1985,14 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (7):** `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/encode-put`, `raft.sm/kv-get`, `raft.sm/kv-put?`, `raft.sm/kv-radix`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `prevote-liveness` (`:ok`, 307ms)
+#### `prevote-liveness` (`:ok`, 322ms)
 > PreVote liveness: on a healthy 3-node cluster, node 1's PreVote request is granted by node 2, wins a pre-vote majority, and promotes node 1 into a real term-1 candidate election voted for itself.
 
 - **Conclusion:** `(l/fields= (prevote-3node-run 1 2) {:current-term 1, :voted-for 1, :role :candidate})`
 - **Real production functions (27):** `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/initial-log`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-term`, `raft.core/majority?` _(+15 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `prevote-preserves-term-and-vote` (`:ok`, 581ms)
+#### `prevote-preserves-term-and-vote` (`:ok`, 613ms)
 > Ongaro PhD §9.6 PreVote safety: handling any PreVote request never mutates RaftState, never advances :current-term, never alters :voted-for, and never forces a leader to step down.
 
 - **Inputs:** `[[state RaftState] [msg Message]]`
@@ -1997,7 +2000,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (10):** `raft.core/entry`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-term`, `raft.core/member?`, `raft.core/missing-entry`, `raft.core/up-to-date?`, `raft.protocol/handle-pre-vote`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/reply-pre-vote`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `read-index-requires-current-term-commit` (`:ok`, 544ms)
+#### `read-index-requires-current-term-commit` (`:ok`, 546ms)
 > Ongaro PhD §6.4 ReadIndex safety: any confirmed ReadIndex guarantees the node is leader, returns its exact :commit-index >= 1, has committed an entry from its current term at that index, and received confirmation from a majority of current configuration peers.
 
 - **Conclusion:** `(read-index-requires-current-term-commit-claim)`
@@ -2006,7 +2009,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.refinement-safety` (8 proved)
 
-#### `raft-e2e-imperative-kv-linearizable-safety` (`:ok`, 6322ms)
+#### `raft-e2e-imperative-kv-linearizable-safety` (`:ok`, 5932ms)
 > TOP-LEVEL END-TO-END REFINEMENT THEOREM (KV State Machine Agreement + OS Safety): For ANY valid cluster `ids`, ANY auth token `token`, ANY sequence `actions` of core+crash+snapshot+compaction imperative actions (length < 2^31-1), and EVERY key `k`: 1. Concrete OS/Disk/Network safety `ref-world-ok?` holds. 2. Any two live nodes in `abs-world (ref-run-core ...)` with equal commit indices return IDENTICAL `raft.sm/kv-get` values on `raft.sm/state-kv`.
 
 - **Inputs:** `[[ids [:vec :i32]] [token :nat] [actions [:vec Action]] [k :nat]]`
@@ -2016,7 +2019,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `raft-e2e-imperative-refinement-safety` (`:ok`, 8309ms)
+#### `raft-e2e-imperative-refinement-safety` (`:ok`, 7738ms)
 > TOP-LEVEL END-TO-END VERIFIED REFINEMENT THEOREM: For ANY valid cluster `ids`, ANY auth token `token`, and ANY sequence `actions` of concrete imperative OS/Disk/Network/Server actions: 1. Concrete OS/Disk/Network safety holds (`ref-world-ok?`: persist-before-send, authenticated-only wire delivery, zero FD leaks, atomic fsync+rename+sync-dir WAL). 2. Election Safety (`s/leaders-agree?`) holds directly on `abs-world (ref-run ...)` across crashes, torn WAL recovery, PreVote, TimeoutNow, batching, and wire attacks.
 
 - **Inputs:** `[[ids [:vec :i32]] [token :nat] [actions [:vec SysAction]]]`
@@ -2026,7 +2029,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `ref-cluster-and-client-safety` (`:ok`, 1803ms)
+#### `ref-cluster-and-client-safety` (`:ok`, 1906ms)
 > REAL raft.cluster/leaders, leader, elect!, replicate!, log-commands, and raft.client/submit!, leader-id.
 
 - **Inputs:** `[[c ClusterState] [id :i32] [cmd :nat]]`
@@ -2034,7 +2037,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (88):** `raft.client/leader-id`, `raft.client/submit!`, `raft.cluster/append-msg`, `raft.cluster/append-response-advance?`, `raft.cluster/append-response-send?`, `raft.cluster/broadcast-append`, `raft.cluster/deliver-append`, `raft.cluster/deliver-append-response`, `raft.cluster/deliver-one`, `raft.cluster/deliver-request-vote`, `raft.cluster/deliver-vote-response`, `raft.cluster/elect!` _(+76 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `ref-core-ops-codec-linearizable-safety` (`:ok`, 5319ms)
+#### `ref-core-ops-codec-linearizable-safety` (`:ok`, 4375ms)
 > REAL raft.core/append-client-command, commit?, snapshot, add-peer, remove-peer, raft.ops/can-transfer-leadership?, raft.codec/decode-bin-entries-step, and raft.linearizable/apply-op & candidates.
 
 - **Inputs:** `[[st RaftState] [cid :i32] [rid :i32] [cmd :nat] [idx :i32] [bs [:vec :nat]] [off :nat] [acc [:vec BinEntry]] [val :nat] [op-val :nat]]`
@@ -2042,7 +2045,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (33):** `raft.codec/bin-entry`, `raft.codec/decode-bin-entries-step`, `raft.codec/decode-bin-entry-at`, `raft.codec/decode-u64-at`, `raft.core/add-peer`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-client-command`, `raft.core/append-client-entry`, `raft.core/apply-committed-clients`, `raft.core/client-entry?`, `raft.core/commit-candidate` _(+21 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `ref-real-server-metrics-and-client-safety` (`:ok`, 997ms)
+#### `ref-real-server-metrics-and-client-safety` (`:ok`, 1229ms)
 > WHOLE-STACK PROOF on REAL raft.metrics/new-metrics, raft.server/snapshot, raft.server/committed-commands, and raft.client/result: 1. new-metrics initializes :wal-fsyncs = 0, :rpcs-sent = 0, :node-id = (:id st). 2. server/snapshot faithfully exposes (:snapshot-index st, :snapshot-term st). 3. client/result delegates identically to core/client-result on the live state atom.
 
 - **Inputs:** `[[st RaftState] [cid :i32] [rid :i32]]`
@@ -2050,7 +2053,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (19):** `raft.client/result`, `raft.core/client-result`, `raft.core/committed-entries`, `raft.core/config-entry?`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/initial-log`, `raft.core/missing-entry`, `raft.core/new-state`, `raft.core/request-key`, `raft.core/snapshot`, `raft.metrics/new-metrics` _(+7 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `ref-real-tcp-recv-whole-stack-safety` (`:ok`, 9189ms)
+#### `ref-real-tcp-recv-whole-stack-safety` (`:ok`, 8742ms)
 > WHOLE-STACK PROOF on REAL raft.tcp/recv! and raft.tcp/sleep!: For ALL adversarial recv status codes != 1 (EAGAIN = 0, EOF/error < 0): 1. When status-rc = 0 (EAGAIN) on an empty buffer, recv! leaves tcp-dead = false and returns "". 2. When status-rc != 0 and status-rc != 1 (EOF / error), recv! marks tcp-dead = true and returns "". 3. sleep! records exact sleep duration.
 
 - **Inputs:** `[[fd :i32] [status-rc :i32]]`
@@ -2060,7 +2063,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 6):** `raft_bin_byte_at -> raft.proof.refinement-safety/ref-c-bin-byte-at`, `raft_bin_slice -> raft.proof.refinement-safety/ref-c-bin-slice`, `raft_tcp_raw_close -> raft.proof.refinement-safety/ref-posix-tcp-raw-close`, `raft_tcp_raw_recv -> raft.proof.refinement-safety/posix-tcp-raw-recv`, `raft_tcp_raw_recv_status -> raft.proof.refinement-safety/posix-tcp-raw-recv-status`, `raft_tcp_sleep -> raft.proof.refinement-safety/posix-tcp-sleep`
 
-#### `ref-real-transport-mem-backoff-close-safety` (`:ok`, 2022ms)
+#### `ref-real-transport-mem-backoff-close-safety` (`:ok`, 2147ms)
 > WHOLE-STACK PROOF on REAL raft.transport/record-backoff!, evict-client!, backoff-delay-ms, and raft.server/default-clock: 1. default-clock converts nanoseconds to milliseconds (1000000000 -> 1000). 2. evict-client! closes client FD (9) once, removes it from :clients, and records bounded reconnect backoff (fails = 1, next-try = 1000 + 10 = 1010ms).
 
 - **Conclusion:** `(= (transport-backoff-close-ok? (run-real-transport-backoff-and-evict!)) true)`
@@ -2068,7 +2071,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **C++/OS stubs (`defcpp-model`, 3):** `current_time -> raft.proof.refinement-safety/posix-current-time`, `raft_tcp_raw_close -> raft.proof.refinement-safety/ref-posix-tcp-raw-close`, `raft_tls_raw_close -> raft.proof.refinement-safety/ref-openssl-raw-close`
 
-#### `ref-wal-diff-and-records-safety` (`:ok`, 32382ms)
+#### `ref-wal-diff-and-records-safety` (`:ok`, 31481ms)
 > REAL raft.wal/term-record, truncate-record, snapshot-record, diff-records, raft.storage/snapshot-commands, and raft.bin constants.
 
 - **Inputs:** `[[st RaftState] [t :nat] [v :i32] [cut :i32] [si :i32]]`
@@ -2079,7 +2082,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.server-ext-safety` (10 proved)
 
-#### `server-ext-all-rpc-constructors-valid-on-wire` (`:ok`, 249ms)
+#### `server-ext-all-rpc-constructors-valid-on-wire` (`:ok`, 275ms)
 > Cross-module seam (Bug #19): EVERY RPC constructor across raft.core, raft.protocol, and raft.ops — including `ops/timeout-now-msg`, `proto/pre-vote-request`, and `server/snapshot-chunk-reply` — passes `wire/valid-msg-type?` so no valid Raft RPC can ever be silently dropped by the transport authentication gate.
 
 - **Inputs:** `[[s RaftState] [from :i32] [to :i32] [term :nat] [idx :i32] [lt :nat] [entries [:vec Entry]] [snap-e Entry] [snap-cmds [:vec :nat]] [snap-res [:map [:vec :i32] :nat]] [snap-cfg [:vec :i32]]]`
@@ -2087,7 +2090,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (14):** `raft.core/append-request`, `raft.core/entry`, `raft.core/install-snapshot-request`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-term`, `raft.core/missing-entry`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/vote-request`, `raft.ops/timeout-now-msg`, `raft.protocol/pre-vote-request` _(+2 more real fns)_
 - **Axioms:** `propext`
 
-#### `server-ext-became-leader-transition-only` (`:ok`, 214ms)
+#### `server-ext-became-leader-transition-only` (`:ok`, 224ms)
 > Bug #23 fix: `server/became-leader?` is true iff the node transitioned from a non-leader role into `:leader`; duplicate vote replies on an already-leader node never trigger redundant broadcasts.
 
 - **Inputs:** `[[old-role :keyword] [new-role :keyword]]`
@@ -2095,7 +2098,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.server/became-leader?`
 - **Axioms:** `propext`
 
-#### `server-ext-learners-always-replicated` (`:ok`, 218ms)
+#### `server-ext-learners-always-replicated` (`:ok`, 245ms)
 > Bug #23 seam: `server/replication-targets` includes every non-self voting peer AND every non-self learner (so learners can always catch up for promotion), and never includes `self-id`.
 
 - **Inputs:** `[[self-id :i32] [peers [:vec :i32]] [learners [:vec :i32]] [x :i32]]`
@@ -2103,7 +2106,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.core/add-vote`, `raft.core/member?`, `raft.server/replication-targets`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `server-ext-prevote-crash-safety` (`:ok`, 247ms)
+#### `server-ext-prevote-crash-safety` (`:ok`, 254ms)
 > handle-ext! :pre-vote never mutates current-term, voted-for, log, or commit-index, so crashes around PreVote preserve every Raft safety invariant.
 
 - **Inputs:** `[[s RaftState] [msg Message]]`
@@ -2111,7 +2114,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (10):** `raft.core/entry`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-term`, `raft.core/member?`, `raft.core/missing-entry`, `raft.core/up-to-date?`, `raft.protocol/handle-pre-vote`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/reply-pre-vote`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `server-ext-promote-and-batch-safety` (`:ok`, 312ms)
+#### `server-ext-promote-and-batch-safety` (`:ok`, 338ms)
 > promote-learner! and submit-batch! on a leader preserve current-term, voted-for, and role, keeping single-node vote safety intact across learner promotions and batched client appends.
 
 - **Inputs:** `[[s RaftState] [learners [:vec :i32]] [peer :i32] [cmds [:vec :nat]]]`
@@ -2120,7 +2123,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (29):** `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-command`, `raft.core/apply-committed-clients`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-index-next`, `raft.core/config-entry`, `raft.core/config-entry?` _(+17 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `server-ext-snapshot-chunk-reply-advances` (`:ok`, 229ms)
+#### `server-ext-snapshot-chunk-reply-advances` (`:ok`, 230ms)
 > Bug #23 seam: completing `:install-snapshot-chunk` emits an `:append-entries-response` with `:success true`, `:term (:current-term s)`, and `:match-index (:snapshot-index s)` that passes `wire/valid-msg-type?`.
 
 - **Inputs:** `[[s RaftState] [to :i32]]`
@@ -2128,7 +2131,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (3):** `raft.core/reply-append`, `raft.server/snapshot-chunk-reply`, `raft.wire/valid-msg-type?`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `server-ext-snapshot-chunk-safety` (`:ok`, 288ms)
+#### `server-ext-snapshot-chunk-safety` (`:ok`, 353ms)
 > handle-ext! :install-snapshot-chunk leaves RaftState untouched while buffering incomplete chunks (:installed = false), and never decreases current-term or commit-index when installing the final chunk.
 
 - **Inputs:** `[[s RaftState] [strm SnapshotStream] [msg SnapshotChunk]]`
@@ -2136,7 +2139,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (18):** `raft.core/active-config`, `raft.core/config-entry?`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/initial-log`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/merge-client-results`, `raft.core/missing-entry`, `raft.core/new-state`, `raft.protocol/append-nat-vec` _(+6 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `server-ext-stale-term-never-resets-deadline` (`:ok`, 206ms)
+#### `server-ext-stale-term-never-resets-deadline` (`:ok`, 215ms)
 > Raft §5.2 (Bug #22 fix): `server/should-reset-deadline?` rejects every stale-term RPC (`msg-term < old-term`) so partitioned ex-leaders can never starve elections, and accepts every current-or-newer-term leader RPC.
 
 - **Inputs:** `[[old-term :nat] [msg-term :nat]]`
@@ -2144,7 +2147,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (1):** `raft.server/should-reset-deadline?`
 - **Axioms:** `propext`
 
-#### `server-ext-timeout-now-crash-safety` (`:ok`, 248ms)
+#### `server-ext-timeout-now-crash-safety` (`:ok`, 277ms)
 > handle-ext! :timeout-now never decreases current-term, never changes voted-for within the same term (when advancing term it increments by 1 and votes only for itself), and leaves log and commit-index intact.
 
 - **Inputs:** `[[s RaftState] [msg Message]]`
@@ -2152,7 +2155,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (15):** `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/majority?`, `raft.core/member?`, `raft.core/missing-entry` _(+3 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `transport-backoff-bounded` (`:ok`, 217ms)
+#### `transport-backoff-bounded` (`:ok`, 219ms)
 > Real raft.transport/backoff-delay-ms stays in [10, 500] ms for all positive failure counts (preventing busy loops and unbounded delays) and is monotone.
 
 - **Inputs:** `[[f1 :nat] [f2 :nat]]`
@@ -2162,7 +2165,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.servers-safety` (3 proved)
 
-#### `cluster-election-safety` (`:ok`, 9498ms)
+#### `cluster-election-safety` (`:ok`, 7302ms)
 > Election Safety for the real raft.server: in a cluster of distinct, real ids, through any deliveries (loss, duplication, reordering), election timeouts, client commands and crashes, two leaders of one term are one node.
 
 - **Conclusion:** `(s/election-safety false)`
@@ -2170,7 +2173,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `cluster-election-safety-history` (`:ok`, 1601ms)
+#### `cluster-election-safety-history` (`:ok`, 1511ms)
 > Across time: a leader of a term after any actions and a leader of that term after any more actions are one node.
 
 - **Conclusion:** `(s/election-safety-history false)`
@@ -2178,7 +2181,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `cluster-one-sender` (`:ok`, 1607ms)
+#### `cluster-one-sender` (`:ok`, 1407ms)
 > One leader per term, as the network sees it: for the real raft.server, in a cluster of distinct, real ids, through any deliveries, timeouts, client commands and crashes, every AppendEntries of a term was sent by one node.
 
 - **Conclusion:** `(s/one-sender-per-term false)`
@@ -2188,21 +2191,21 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.storage-safety` (7 proved)
 
-#### `posix-disk-crash-safety` (`:ok`, 1027ms)
+#### `posix-disk-crash-safety` (`:ok`, 991ms)
 > Under POSIX disk crashes (dropping un-fsync'd dirty WAL writes, appending any torn/corrupt tail plus garbage, and crashing either before or after atomic snapshot rename), recovery always yields either the exact pre-crash durable state or (when a snapshot rename was in flight) the exact new snapshot state.
 
 - **Conclusion:** `(posix-disk-crash-safety-claim)`
 - **Real production functions (27):** `raft.core/active-config`, `raft.core/apply-committed-clients`, `raft.core/client-entry?`, `raft.core/config-entry?`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/merge-entry`, `raft.core/missing-entry`, `raft.core/request-key`, `raft.wal/apply-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat` _(+15 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `wal-append-crash-recovery` (`:ok`, 3490ms)
+#### `wal-append-crash-recovery` (`:ok`, 3233ms)
 > Appending an encoded WAL record, fsyncing it, and suffering any torn-tail crash recovers the exact state obtained by applying that record.
 
 - **Conclusion:** `(wal-append-crash-recovery-claim)`
 - **Real production functions (27):** `raft.core/active-config`, `raft.core/apply-committed-clients`, `raft.core/client-entry?`, `raft.core/config-entry?`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/merge-entry`, `raft.core/missing-entry`, `raft.core/request-key`, `raft.wal/apply-record`, `raft.wal/encode-frame`, `raft.wal/hash-entry-i32` _(+15 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `wal-commit-replay-preserves-client-dedup` (`:ok`, 1555ms)
+#### `wal-commit-replay-preserves-client-dedup` (`:ok`, 1415ms)
 > Bug #26 fix: replaying a `:commit` WAL record that advances `:commit-index` invokes `core/apply-committed-clients` (matching `core/advance-commit-to`), so committed client results remain recorded in `:client-results` after WAL crash-recovery (and survive subsequent compaction).
 
 - **Inputs:** `[[st RaftState] [idx :i32] [cid :i32] [rid :i32] [cmd :nat]]`
@@ -2211,7 +2214,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (17):** `raft.core/active-config`, `raft.core/apply-committed-clients`, `raft.core/client-entry?`, `raft.core/client-result`, `raft.core/config-entry?`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/initial-log`, `raft.core/merge-entry`, `raft.core/missing-entry`, `raft.core/new-state` _(+5 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `wal-corrupt-rejected` (`:ok`, 874ms)
+#### `wal-corrupt-rejected` (`:ok`, 848ms)
 > Any frame with bad magic, incomplete write, or mismatched checksum is rejected.
 
 - **Inputs:** `[[f WalFrame]]`
@@ -2219,7 +2222,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (11):** `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/valid-frame?`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `wal-frame-roundtrip` (`:ok`, 3005ms)
+#### `wal-frame-roundtrip` (`:ok`, 2762ms)
 > Encoding any WAL record produces a valid frame carrying the exact record.
 
 - **Inputs:** `[[rec WalRecord]]`
@@ -2227,14 +2230,14 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (12):** `raft.wal/encode-frame`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/valid-frame?`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`
 - **Axioms:** `propext, Quot.sound`
 
-#### `wal-torn-tail-ignored` (`:ok`, 7275ms)
+#### `wal-torn-tail-ignored` (`:ok`, 7000ms)
 > Appending any torn, incomplete, or corrupted frame plus arbitrary trailing garbage after a valid fsync'd WAL is completely ignored on recovery.
 
 - **Conclusion:** `(wal-torn-tail-ignored-claim)`
 - **Real production functions (14):** `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/valid-frame?`, `raft.wal/wal-checksum` _(+2 more real fns)_
 - **Axioms:** `propext, Quot.sound`
 
-#### `wal-vote-term-crash-safety` (`:ok`, 632ms)
+#### `wal-vote-term-crash-safety` (`:ok`, 655ms)
 > After fsyncing a vote/term record and suffering any torn-tail crash, recovery preserves the exact :current-term and :voted-for (the disk durability assumption required by Raft's crash-safe voting proofs).
 
 - **Conclusion:** `(wal-vote-term-crash-safety-claim)`
@@ -2243,7 +2246,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.system-safety` (5 proved)
 
-#### `raft-whole-system-dynamic-wire-safety` (`:ok`, 4506ms)
+#### `raft-whole-system-dynamic-wire-safety` (`:ok`, 4780ms)
 > WHOLE-SYSTEM DYNAMIC MEMBERSHIP + WIRE AUTHENTICATION SAFETY: over ANY sequence of dynamic Raft actions (single-server `add-peer`/`remove-peer`, deliveries, timeouts, client commands, compactions, InstallSnapshot, crashes) interleaved with authenticated AND forged/oversized/spoofed wire frames, BOTH Dynamic Election Safety (`leaders-agree?`) AND Dynamic State Machine Safety (`commits-agree?`) hold simultaneously.
 
 - **Inputs:** `[[universe [:vec :i32]] [init [:vec :i32]] [expected-token :nat] [actions [:vec DynSysAction]]]`
@@ -2253,7 +2256,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `raft-whole-system-election-safety` (`:ok`, 46229ms)
+#### `raft-whole-system-election-safety` (`:ok`, 47728ms)
 > WHOLE-SYSTEM ELECTION SAFETY: in a cluster of distinct real ids running the full production stack (`raft.wire/verify-envelope`, `raft.server`, `raft.core`, `raft.protocol`, `raft.ops`, `raft.wal/recover-from-disk`) across ANY sequence of mixed core RPCs, authenticated/forged/oversized wire frames, PreVote, batched appends, TimeoutNow leadership transfers, snapshot chunk buffering, WAL crash recoveries, and arbitrary I/O crash cuts, two leaders of the same term are ALWAYS the same node.
 
 - **Inputs:** `[[ids [:vec :i32]] [expected-token :nat] [actions [:vec SysAction]]]`
@@ -2263,7 +2266,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `raft-whole-system-handle-stale-term-timer` (`:ok`, 390ms)
+#### `raft-whole-system-handle-stale-term-timer` (`:ok`, 393ms)
 > Bug #22 PROVED DIRECTLY ON REAL `raft.server/handle!`: delivering ANY stale-term `:append-entries` or `:install-snapshot` (`msg.term < st.current-term`) to `raft.server/handle!` NEVER modifies `(:election-deadline server)`.
 
 - **Inputs:** `[[st RaftState] [msg Message]]`
@@ -2273,7 +2276,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `raft-whole-system-kv-state-machine-safety` (`:ok`, 5209ms)
+#### `raft-whole-system-kv-state-machine-safety` (`:ok`, 4941ms)
 > WHOLE-SYSTEM KV STATE MACHINE SAFETY: composing `cluster-snapshot-safety` with the real `raft.sm/state-kv` and `raft.sm/kv-get`, in ANY reachable cluster run (deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs, crashes), any two nodes at the same commit index return IDENTICAL KV state machine values for EVERY key `k`.
 
 - **Inputs:** `[[ids [:vec :i32]] [actions [:vec Action]] [k :nat]]`
@@ -2283,7 +2286,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 - **Var models (`defmodel`):** `raft.server/persist! -> raft.proof.world/persist-model`, `raft.server/reset-deadline! -> raft.proof.world/reset-deadline-model`, `raft.server/send! -> raft.proof.world/send-model`
 
-#### `raft-whole-system-wal-client-dedup` (`:ok`, 228ms)
+#### `raft-whole-system-wal-client-dedup` (`:ok`, 267ms)
 > WHOLE-SYSTEM WAL CLIENT DEDUP (Bug #26 end-to-end): persisting a client entry + commit record as binary WAL frames, suffering ANY torn/corrupted tail crash (`bad :: junk`), and recovering via `wal/recover-from-disk` preserves the exact committed `core/client-result` for every non-negative `(cid, rid)`.
 
 - **Inputs:** `[[cid :i32] [rid :i32] [cmd :nat] [bad WalFrame] [junk [:vec WalFrame]]]`
@@ -2294,7 +2297,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `raft.proof.transport-safety` (7 proved)
 
-#### `transport-auth-dispatch-safety` (`:ok`, 497ms)
+#### `transport-auth-dispatch-safety` (`:ok`, 500ms)
 > Authenticated transport dispatch safety: any batch of unauthorized, oversized, malformed, or spoofed wire frames leaves RaftState identically unchanged.
 
 - **Inputs:** `[[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frames [:vec WireFrame]]]`
@@ -2303,14 +2306,14 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (63):** `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-leader`, `raft.core/client-entry?`, `raft.core/commit-candidate` _(+51 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `transport-wire-wal-magic-agree` (`:ok`, 194ms)
+#### `transport-wire-wal-magic-agree` (`:ok`, 219ms)
 > Cross-module seam (Bug #19): `raft.wire/wire-magic` and `raft.wal/wal-magic` both equal 0x52414654 (ASCII 'RAFT' = 1380009556), matching `raft.bin`.
 
 - **Conclusion:** `(and (= (wire/wire-magic) 1380009556) (= (wal/wal-magic) 1380009556))`
 - **Real production functions (2):** `raft.wal/wal-magic`, `raft.wire/wire-magic`
 - **Axioms:** `none`
 
-#### `wire-envelope-roundtrip` (`:ok`, 248ms)
+#### `wire-envelope-roundtrip` (`:ok`, 281ms)
 > Encoding a valid Raft message from a known peer with valid size and matching token always passes wire/verify-envelope.
 
 - **Inputs:** `[[expected-token :nat] [token :nat] [sender :i32] [recipient :i32] [byte-len :i32] [peers [:vec :i32]] [msg Message]]`
@@ -2318,7 +2321,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (9):** `raft.core/member?`, `raft.wire/encode-envelope`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/token-ok?`, `raft.wire/valid-msg-type?`, `raft.wire/verify-envelope`, `raft.wire/wire-magic`, `raft.wire/wire-version`
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `wire-forged-token-rejected` (`:ok`, 493ms)
+#### `wire-forged-token-rejected` (`:ok`, 568ms)
 > When cluster authentication is enabled (expected-token != 0), any frame with a different token fails verify-envelope and leaves RaftState untouched.
 
 - **Inputs:** `[[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]`
@@ -2326,7 +2329,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (62):** `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-leader`, `raft.core/client-entry?`, `raft.core/commit-candidate` _(+50 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `wire-oversized-rejected` (`:ok`, 483ms)
+#### `wire-oversized-rejected` (`:ok`, 600ms)
 > Frames with byte-len <= 0 or byte-len > max-frame-bytes (4 MiB) fail verify-envelope and leave RaftState untouched.
 
 - **Inputs:** `[[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]`
@@ -2335,7 +2338,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (62):** `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-leader`, `raft.core/client-entry?`, `raft.core/commit-candidate` _(+50 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `wire-spoofed-recipient-rejected` (`:ok`, 463ms)
+#### `wire-spoofed-recipient-rejected` (`:ok`, 526ms)
 > Any frame whose envelope recipient or inner RPC :to does not match the receiving node's :id fails verify-envelope and leaves RaftState untouched.
 
 - **Inputs:** `[[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]`
@@ -2343,7 +2346,7 @@ real production functions transitively exercised, and active assumptions/axioms 
 - **Real production functions (62):** `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-leader`, `raft.core/client-entry?`, `raft.core/commit-candidate` _(+50 more real fns)_
 - **Axioms:** `propext, Classical.choice, Quot.sound`
 
-#### `wire-spoofed-sender-rejected` (`:ok`, 481ms)
+#### `wire-spoofed-sender-rejected` (`:ok`, 504ms)
 > Any frame from a non-member or whose envelope sender disagrees with the inner RPC :from field fails verify-envelope and leaves RaftState untouched.
 
 - **Inputs:** `[[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]`
@@ -2353,27 +2356,27 @@ real production functions transitively exercised, and active assumptions/axioms 
 
 ### Namespace `track-f-run` (4 proved)
 
-#### `tf-native-opt-in-allowed` (`:ok`, 4ms)
+#### `tf-native-opt-in-allowed` (`:ok`, 3ms)
 > With explicit {:trust #{:native}}, native_decide passes and records trust in :assumptions.
 
 - **Conclusion:** `(= (+ 2 2) 4)`
 - **Axioms:** `JankCheck13.jank_proved._native.native_decide.ax_1`
 
-#### `tf-raw-tactic-and-cases-on` (`:ok`, 230ms)
+#### `tf-raw-tactic-and-cases-on` (`:ok`, 227ms)
 > Audited l/raw-tactic and l/cases-on work seamlessly inside canonical {:proof [...]}.
 
 - **Inputs:** `[[b :bool]]`
 - **Conclusion:** `(= (if b 1 1) 1)`
 - **Axioms:** `none`
 
-#### `tf-statement-helpers` (`:ok`, 348ms)
+#### `tf-statement-helpers` (`:ok`, 349ms)
 > Statement helpers: prefix?, subset?, unique?, sorted?.
 
 - **Inputs:** `[[xs [:vec :i32]] [x :i32]]`
 - **Conclusion:** `(and (l/prefix? xs xs) (l/prefix? xs (conj xs x)) (l/subset? xs xs) (l/unique? [1 2 3]) (l/sorted? [x]))`
 - **Axioms:** `propext, Quot.sound`
 
-#### `tf-uses-helper` (`:ok`, 333ms)
+#### `tf-uses-helper` (`:ok`, 348ms)
 > Uses tf-helper so l/deps and l/users track the dependency edge.
 
 - **Inputs:** `[[x :nat]]`

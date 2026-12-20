@@ -26,8 +26,8 @@ Follow these strictly on every change.
 ## 3. One canonical DSL syntax — zero fallbacks
 
 - **Signatures are ALWAYS vector pairs:** `[[x :nat] [xs [:vec :i32]]]` in `defschema`, `defthm`, `deflemma`, `defprop`, `defspec`, `defclaim`, and `try-prove`.
-  - Keep the input vector for typed inputs `[[x T] ...]`. Put preconditions in a lexical `(l/given [h1 (pred1 x) _ (pred2 x)] concl {:proof [...]})` block wrapping both conclusion and `:proof` (normal `let`-style bindings, `_` when unnamed, zero symbols coming from nowhere, zero `l/intro`; use `l/simp*` and 1-arg `(l/by-cases pred)` to avoid manual hypothesis boilerplate).
-  - Flat signatures (`[x :nat]`) are **refused**.
+  - Keep the input vector strictly for typed inputs `[[x T] ...]` — hypothesis/proposition pairs `[h (pred x)]` inside `[[...]]` are **refused** by `validate-sig`. Put preconditions in a lexical `(l/given [h1 (pred1 x) _ (pred2 x)] concl {:proof [...]})` block wrapping both conclusion and `:proof` (normal `let`-style bindings, `_` when unnamed, zero symbols coming from nowhere, zero top-level `l/intro`; use `l/simp*` and 1-arg `(l/by-cases pred)` to avoid manual hypothesis boilerplate).
+  - Flat signatures (`[x :nat]`) and hypothesis pairs inside `[[...]]` are both **refused**.
   - Inner expression binders (`l/forall`, `l/exists`, `l/obtain`, `l/given`, `let`, `loop`) stay flat like Clojure's `let`.
 - **Options are ALWAYS one optional trailing map:** `{:proof [...] :by ... :uses [...] :trust ...}` (omitted when `l/auto` closes the goal).
   - Flattened keyword options (`:proof [...]` outside a map) and `:given`/`:when`/`:pre` keyword syntax are **refused**.

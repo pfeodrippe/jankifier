@@ -1545,15 +1545,16 @@ Implemented a single proof-free audit layer (both interactively in the REPL and 
 
 ---
 
-## 25. Full `(l/given ...)` Migration & Strict Inputs-Only Signatures — Planned
+## 25. Full `(l/given ...)` Migration & Strict Inputs-Only Signatures — **Done**
 
-Unify the entire codebase onto one clean, zero-`l/intro`, inputs-only canonical DSL with zero legacy fallbacks:
+Unified the entire codebase onto one clean, inputs-only, lexical `(l/given ...)` canonical DSL with zero legacy hypothesis-in-signature fallbacks:
 
-1. **Migrate All Existing Proof Suites (`src/*.jank`, `src/raft/proof/*.jank`):**
-   - Rewrite every `defthm`, `deflemma`, `defprop`, `defspec`, and `defclaim` that currently places hypotheses `[h (pred x)]` inside the input vector or introduces assumptions via `l/intro` to use typed inputs `[[x T] ...]` + lexical `(l/given [h1 (pred1 x) _ (pred2 x)] concl {:proof [...]})` (using `_` where unnamed and `l/simp*` where appropriate).
-2. **Enforce Inputs-Only Signatures (`src/jank2lean.jank`, `src/jank2lean/runtime.jank`, `CONVENTIONS.md`):**
-   - Reject proposition/hypothesis pairs inside the `[[x T] ...]` signature vector with a clear structured error pointing to `(l/given [...] ...)`.
-   - Update `CONVENTIONS.md`, `SUPPORT.md`, and `src/lemma_run.jank` negative tests so the single canonical syntax is enforced permanently.
+1. **Migrated All Existing Proof Suites (`src/*.jank`, `src/raft/proof/*.jank` — 690+ forms across 27 files):**
+   - Rewrote every `defthm`, `deflemma`, and `defclaim` that previously placed hypotheses `[h (pred x)]` inside `[[x T] ...]` (plus top-level `l/=>` + `l/intro` theorems in `imperative_stack_safety.jank`, `cpp_safety.jank`, `aux_safety.jank`, `lemma_run.jank`) onto strictly typed inputs `[[x T] ...]` + lexical `(l/given [h1 (pred1 x) _ (pred2 x)] concl {:proof [...]})` (and recursive nested `(l/forall [[y U] ...] ...)` for interleaved helper lemmas, preserving bit-for-bit Lean theorem signatures and 3,133 disk-cache hits).
+2. **Enforced Strict Inputs-Only Signatures (`src/jank2lean.jank`, `src/lemma_run.jank`, `CONVENTIONS.md`):**
+   - Tightened `validate-sig` to reject proposition/hypothesis pairs inside `[[x T] ...]` with a clear structured error pointing to `(l/given [...] ...)`.
+   - Added negative test `lemma-hyp-in-sig = :refused` in `src/lemma_run.jank` + `tools/expected-status.txt`, and updated `CONVENTIONS.md` & `SUPPORT.md`.
+   - **Verification:** `./tools/prove-all.sh --jobs 6` (`exit=0`, `shards=23`, `checks=738`, `ok=642`, `error=96`, `values=275`, `unexpected=0`, `460/460 = 100.0%`, `AUDIT_REPORT.md` regenerated cleanly).
 
 ---
 

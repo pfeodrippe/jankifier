@@ -364,19 +364,47 @@
         (let [tmp (gensym "sf_")]
           (list 'let [tmp s] (mk-eqs tmp)))))
 
+    (and (seq? form) (symbol? (first form))
+         (= (name (first form)) "given")
+         (= 3 (count form))
+         (vector? (second form)))
+    (let [pairs (partition 2 (second form))
+          body (expand-statement-sugar (nth form 2))]
+      (reduce (fn [acc [_ pred]]
+                (list 'jank2lean/implies (expand-statement-sugar pred) acc))
+              body
+              (reverse pairs)))
+
+    (and (seq? form) (symbol? (first form))
+         (= (name (first form)) "forall")
+         (= 3 (count form))
+         (vector? (second form))
+         (seq (second form))
+         (every? vector? (second form)))
+    (reduce (fn [acc [n t]] (list 'jank2lean/forall [n t] acc))
+            (expand-statement-sugar (nth form 2))
+            (reverse (second form)))
+
     (seq? form) (clojure.core/apply list (map expand-statement-sugar form))
     (vector? form) (mapv expand-statement-sugar form)
     :else form))
 
 (defn validate-sig
-  "Validate jankifier's canonical vector-pair binder signature `[[name type-or-hyp] ...]`.
-  Rejects flat `[name type ...]` lists."
+  "Validate jankifier's canonical inputs-only vector-pair binder signature
+  `[[name type] ...]`. Rejects flat `[name type ...]` lists AND rejects
+  proposition/hypothesis pairs `[h (pred x)]` (use `(l/given [h (pred x)] ...)`)."
   [what sig]
   (when-not (and (vector? sig)
                  (every? (fn [p] (and (vector? p) (= 2 (count p)) (symbol? (first p)))) sig))
     (throw (ex-info (str what ": signature must be a vector of [name type] pairs, "
                          "e.g. [[x :nat] [y :nat]], not " (pr-str sig))
                     {:sig sig})))
+  (doseq [[n t] sig]
+    (when (seq? t)
+      (throw (ex-info (str what ": signature binds typed inputs only [[x T] ...]; "
+                           "move precondition " (pr-str [n t])
+                           " into (l/given [" n " " (pr-str t) "] concl ...)")
+                      {:sig sig :binder [n t]}))))
   sig)
 
 (defn parse-trailing-opts
@@ -393,33 +421,31 @@
                       {:more more}))))
 
 (defn signature->statement
-  "A canonical vector-pair signature `[[name type] ...]` and its conclusion
-  as one statement. A pair whose second element is a form is a named
-  hypothesis: `[[x Node] [x-in (l/in? x nodes)]]` then `(P x)` is
-  `(forall [x Node] (implies (l/in? x nodes) (P x)))`."
+  "A canonical inputs-only vector-pair signature `[[name type] ...]` and its
+  conclusion as one statement: `[[x Node] [y :nat]]` then `(P x y)` is
+  `(forall [x Node] (forall [y :nat] (P x y)))`."
   [sig concl]
   (reduce (fn [acc [n t]]
-            (if (seq? t)
-              (list 'jank2lean/implies t acc)
-              (list 'jank2lean/forall [n t] acc)))
+            (list 'jank2lean/forall [n t] acc))
           concl
           (reverse (validate-sig "signature" sig))))
 
 (defn parse-given-bindings
   "Parse `(l/given [h1 (pred1 x) _ (pred2 x)] concl opts?)` bindings.
   Flat `[name pred ...]` pairs just like Clojure `let`; `_` is auto-named."
-  [what bs]
-  (when-not (and (vector? bs) (even? (count bs)))
-    (throw (ex-info (str what ": l/given bindings must be a vector of [name pred ...] pairs, not " (pr-str bs))
-                    {:bindings bs})))
-  (vec (map-indexed
-         (fn [i [n pred]]
-           (when-not (symbol? n)
-             (throw (ex-info (str what ": l/given binding name must be a symbol (or _), not " (pr-str n))
-                             {:name n})))
-           [(if (= n '_) (symbol (str "__given_" i)) n)
-            (expand-statement-sugar pred)])
-         (partition 2 bs))))
+  ([what bs] (parse-given-bindings what bs 0))
+  ([what bs offset]
+   (when-not (and (vector? bs) (even? (count bs)))
+     (throw (ex-info (str what ": l/given bindings must be a vector of [name pred ...] pairs, not " (pr-str bs))
+                     {:bindings bs})))
+   (vec (map-indexed
+          (fn [i [n pred]]
+            (when-not (symbol? n)
+              (throw (ex-info (str what ": l/given binding name must be a symbol (or _), not " (pr-str n))
+                              {:name n})))
+            [(if (= n '_) (symbol (str "__given_" (+ offset i))) n)
+             (expand-statement-sugar pred)])
+          (partition 2 bs)))))
 
 (defn given-form?
   "True when `form` is `(l/given [bindings...] concl opts?)`."
@@ -430,11 +456,67 @@
        (>= (count form) 3)
        (vector? (second form))))
 
+(defn forall-sig-form?
+  "True when `form` is `(l/forall [[x T] ...] body)` with vector-pair typed inputs."
+  [form]
+  (and (seq? form)
+       (symbol? (first form))
+       (= (name (first form)) "forall")
+       (= (count form) 3)
+       (vector? (second form))
+       (seq (second form))
+       (every? vector? (second form))))
+
+(defn sig-intro-names [sig]
+  (vec (mapcat (fn [[n t]]
+                 (if (contains? #{:i8 :i16 :i64 :isize :u8 :u16 :u32 :u64 :usize} t)
+                   [n (symbol (str "__range_" (name n)))]
+                   [n]))
+               sig)))
+
+(defn unwrap-body-prefix
+  "Recursively unwrap alternating `(l/given [h P ...] inner opts?)` and
+  `(l/forall [[y U] ...] inner)` at the top of a theorem/lemma body, returning
+  `{:wrap fn :names [...] :inputs [...] :givens [...] :concl raw :extra-opts [...]}`."
+  [what form offset]
+  (cond
+    (given-form? form)
+      (let [raw-bs (second form)
+            pairs (parse-given-bindings what raw-bs offset)
+            raw-pairs (vec (map vec (partition 2 raw-bs)))
+            inner (unwrap-body-prefix what (nth form 2) (+ offset (count pairs)))
+            extra (drop 3 form)]
+        {:wrap (fn [c]
+                 (reduce (fn [acc [_ pred]] (list 'jank2lean/implies pred acc))
+                         ((:wrap inner) c)
+                         (reverse pairs)))
+         :names (into (mapv first pairs) (:names inner))
+         :inputs (:inputs inner)
+         :givens (into raw-pairs (:givens inner))
+         :concl (:concl inner)
+         :extra-opts (concat extra (:extra-opts inner))})
+    (forall-sig-form? form)
+      (let [sig (validate-sig what (second form))
+            inner (unwrap-body-prefix what (nth form 2) offset)]
+        {:wrap (fn [c] (signature->statement sig ((:wrap inner) c)))
+         :names (into (sig-intro-names sig) (:names inner))
+         :inputs (into sig (:inputs inner))
+         :givens (:givens inner)
+         :concl (:concl inner)
+         :extra-opts (:extra-opts inner)})
+    :else
+      {:wrap identity
+       :names []
+       :inputs []
+       :givens []
+       :concl form
+       :extra-opts []}))
+
 (defn lemma-parts
   "deflemma/defthm arguments after the name, as {:doc :stmt :opts :names}:
   an optional docstring, then either:
-    - a canonical vector-pair signature `[[x :nat] [y :nat]]` and a conclusion
-      (or `(l/given [h (pred x) _ (pred2 x)] concl opts?)`); or
+    - a canonical inputs-only vector-pair signature `[[x :nat] [y :nat]]` and a
+      conclusion (or `(l/given [h (pred x) _ (pred2 x)] concl opts?)`); or
     - a whole statement (or `defclaim` call);
   followed by an optional options map `{:proof [...] :by ... :uses [...]}`."
   [what args]
@@ -442,42 +524,22 @@
         args (if doc (rest args) args)
         sig? (vector? (first args))
         body0 (if sig? (second args) (first args))
-        given? (given-form? body0)
-        given-pairs (when given? (parse-given-bindings what (second body0)))
-        concl-raw (if given? (nth body0 2) body0)
-        more (if given?
-               (concat (drop 3 body0) (if sig? (drop 2 args) (rest args)))
-               (if sig? (drop 2 args) (rest args)))
+        unwrapped (unwrap-body-prefix what body0 0)
+        concl-raw (:concl unwrapped)
+        more (concat (:extra-opts unwrapped) (if sig? (drop 2 args) (rest args)))
         opts (parse-trailing-opts what more)
-        wrap-given (fn [c]
-                     (reduce (fn [acc [_ pred]]
-                               (list 'jank2lean/implies pred acc))
-                             c
-                             (reverse (or given-pairs []))))
         [stmt names inputs-meta givens-meta]
         (if sig?
           (let [sig (validate-sig what (first args))
-                concl (wrap-given (expand-statement-sugar concl-raw))
-                sig-expanded (mapv (fn [[n t]]
-                                     [n (if (seq? t) (expand-statement-sugar t) t)])
-                                   sig)
-                sig-inputs (vec (filter (fn [[_ t]] (not (seq? t))) sig))
-                sig-hyps (vec (filter (fn [[_ t]] (seq? t)) sig))
-                raw-given-pairs (when given?
-                                  (vec (map vec (partition 2 (second body0)))))
-                sig-names (vec (mapcat (fn [[n t]]
-                                         (if (contains? #{:i8 :i16 :i64 :isize :u8 :u16 :u32 :u64 :usize} t)
-                                           [n (symbol (str "__range_" (name n)))]
-                                           [n]))
-                                       sig-expanded))]
-            [(signature->statement sig-expanded concl)
-             (into sig-names (map first (or given-pairs [])))
-             sig-inputs
-             (into sig-hyps (or raw-given-pairs []))])
-          [(wrap-given (expand-statement-sugar concl-raw))
-           (mapv first (or given-pairs []))
-           []
-           (if given? (vec (map vec (partition 2 (second body0)))) [])])]
+                body-stmt ((:wrap unwrapped) (expand-statement-sugar concl-raw))]
+            [(signature->statement sig body-stmt)
+             (into (sig-intro-names sig) (:names unwrapped))
+             (into sig (:inputs unwrapped))
+             (:givens unwrapped)])
+          [((:wrap unwrapped) (expand-statement-sugar concl-raw))
+           (:names unwrapped)
+           (:inputs unwrapped)
+           (:givens unwrapped)])]
     {:doc doc
      :stmt stmt
      :opts opts
