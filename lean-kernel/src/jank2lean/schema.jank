@@ -127,6 +127,24 @@
 (defonce variants
   (atom {}))
 
+;; User-defined recursive inductive datatypes (`l/defdata`):
+;; {"Expr" {:name "Expr" :ns "..." :ctors [{:name "lit" :kw :lit :fields [[n :nat]]} ...]}}.
+(defonce adts
+  (atom {}))
+
+;; Qualified constructor var key -> {:adt "Expr" :ctor "lit" :kw :lit :fields [[n :nat]]}.
+(defonce adt-ctors
+  (atom {}))
+
+;; Qualified record constructor var key -> {:struct "Circle" :fields [[r :nat]]}.
+(defonce record-ctors
+  (atom {}))
+
+;; Closed-dispatch multimethod registry (`l/defmulti`/`l/defmethod`):
+;; {"ns/name" {:dispatch-fn sym-or-kw :params [[x T] ...] :ret R :ns "ns" :methods (atom [])}}.
+(defonce multimethods
+  (atom {}))
+
 (defn type-var
   "The var the type symbol t names in namespace ns: a defstruct-model,
   defcpp-struct or defcstruct type, or a Lean type declared with
@@ -392,6 +410,60 @@
             by-name (some (fn [[n t]] (when (= (name n) (name p)) t)) ps)
             by-pos (when (< index (count ps)) (second (nth ps index)))]
         (lean-type-name (or by-name by-pos))))))
+
+(defn register-adt!
+  "Register a user-defined recursive inductive datatype (`l/defdata`):
+  `clauses` is a vector of `[:ctor [f1 T1] [f2 T2] ...]`."
+  [type-name clauses ns]
+  (let [tstr (str type-name)
+        parsed (mapv (fn [cl]
+                       (let [kw (first cl)
+                             cname (name kw)
+                             fields (vec (rest cl))]
+                         {:name cname :kw kw :fields fields}))
+                     clauses)]
+    ;; Register ADT first so self-recursive field types pass validation.
+    (swap! adts assoc tstr {:name tstr :ns (str ns) :ctors parsed})
+    (doseq [c parsed]
+      (doseq [[_ ft] (:fields c)]
+        (when-not (= (str ft) tstr)
+          (validate-type! ft (str tstr "." (:name c)))))
+      (swap! adt-ctors assoc (str ns "/" (:name c))
+             {:adt tstr :ctor (:name c) :kw (:kw c) :fields (:fields c)}))
+    {:lean tstr :adt true :ctors parsed}))
+
+(defn register-record-ctor!
+  "Register a `l/defrecord` positional constructor `->Name` -> Lean `Name.mk`."
+  [ctor-name struct-name fields ns]
+  (swap! record-ctors assoc (str ns "/" ctor-name)
+         {:struct (str struct-name) :fields (vec fields)})
+  struct-name)
+
+(defn register-multimethod!
+  "Register a closed-dispatch `l/defmulti` for Lean translation."
+  [mname dispatch-key params ret ns]
+  (let [k (str ns "/" mname)
+        ps (validate-params! params k)]
+    (validate-type! ret k)
+    (swap! multimethods assoc k
+           {:name (str mname) :key k :dispatch dispatch-key
+            :params ps :ret ret :ns (str ns) :methods (atom [])})
+    (register! mname ns ps ret)
+    k))
+
+(defn register-defmethod!
+  "Register one closed-dispatch `l/defmethod` clause for `mkey`, validating arity."
+  [mkey dispatch-val params body-form]
+  (when-let [mm (get (deref multimethods) mkey)]
+    (when (not= (count params) (count (:params mm)))
+      (throw (ex-info (str "defmethod " mkey " " dispatch-val ": expected "
+                           (count (:params mm)) " params, got " (count params))
+                      {:multimethod mkey :dispatch dispatch-val})))
+    (let [ms (:methods mm)]
+      (swap! ms (fn [xs]
+                  (let [filtered (vec (remove (fn [m] (= (:dispatch-val m) dispatch-val)) xs))]
+                    (conj filtered {:dispatch-val dispatch-val :params (vec params) :body body-form}))))))
+  mkey)
 
 (defn lean-ret-hint
   "The Lean model type registered for `key` at `arity`."

@@ -66,7 +66,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Nilable / optional values (`[:maybe T]` → `Option T`) | Supported | exact `nil`/`some`/`nil?`/`some?`/`(or opt default)` + `Option Struct` `get`/`assoc`/flow-narrowing with zero nil-default assumptions; non-Option `nil?` still rejected; `src/maybe_option_run.jank`, `src/raft/proof/imperative_stack_safety.jank` |
 | Vector & map destructuring (`& rest`, `{:keys ...}`) | Supported | `src/collection_run.jank` |
 | Lazy sequence finite-prefix semantics (`take`/`drop`) | Supported | `src/d3_models_run.jank`, `src/lang_coverage_run.jank` |
-| Protocols / multimethods / `defrecord` / `deftype` / `reify` | Roadmap | closed-dispatch / tagged-map modeling planned under D3.2; model records/aggregates via `defstruct-model` today |
+| Protocols / multimethods / records / `reify` (`l/defprotocol`, `l/extend-protocol`, `l/defmulti`, `l/defmethod`, `l/defrecord`, `l/reify`) | Supported | closed-dispatch Lean translation + live jank execution (D3.2); `src/dispatch_run.jank` |
 | C++ aggregates via `defcstruct`, `cpp/raw`, or `defstruct-model` | Supported | clang-extracted fields/methods and explicit models; `src/cpp_struct_run.jank`, `src/raw_cstruct_run.jank`, `src/raft/proof/cpp_safety.jank` |
 | Dynamic vars (`defdynamic`, `binding`) | Supported | sequential dynamic environment threaded through calls; `src/dynamic_run.jank` |
 | Runtime namespace manipulation | Out of scope (by design) | intentionally outside the kernel model |
@@ -98,8 +98,8 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Detached `defschema` (`[[name type] ...]`) | Supported | `:i8`..`:u64`, `:f32`, `:f64`, `:bool`, `:char`, `:nat`, `:keyword`, `:any` (`JankVal`), `[:pair A B]`, `[:vec T]`, `[:map K V]`, `[:set T]`, `[:maybe T]`, `[:fn A B]`, `[:sfn A... R]`, `[:sefn A... R]` |
 | `:nat` mathematical model | Supported | induction and Recursor proofs |
 | Machine-width integers & return-range obligations (T6) | Supported | width schemas follow jank's real integer rules (32-bit wrap when both operands fit `Int32`, else 64-bit), `l/add-of-fits`/`sub-of-fits`/`mul-of-fits` lemmas, `l/check-return-range!` obligation checker, 41-case runtime conformance suite; `src/int_width_run.jank`, `src/int_conformance_run.jank`, `src/maybe_option_run.jank` |
-| Floating-point proofs | Partial / assumption | type mapping exists; limited IEEE proof coverage |
-| Arbitrary user-defined recursive Lean datatypes | Roadmap | `defstruct-model` + closed C++ variants today |
+| Floating-point proofs (`:f64`, IEEE 754 binary64) | Supported | native Lean `Float` + `l/f64-nan?`/`f64-inf?`/`f64-finite?`/`f64-abs` + universal 64-bit IEEE 754 classification/involution/clamp proofs & live `double` conformance; `src/float_safety_run.jank` |
+| Arbitrary user-defined recursive Lean datatypes (`l/defdata` / `l/defadt` / `l/match`) | Supported | compiles to Lean `inductive` + `Inhabited`/`DecidableEq`/`Repr` with structural recursion, total `match`, and `l/induction`; `src/adt_run.jank` |
 | Heap identity, aliasing, pointer provenance | Partial / assumption | `JankPtr` address/value/alive model; no mutable heap provenance |
 
 ## Effects, state, and concurrency

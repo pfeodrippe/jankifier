@@ -1,0 +1,139 @@
+(ns dispatch-run
+  "Section 26 (D3.2): Closed-dispatch protocols (`l/defprotocol`/`l/extend-protocol`),
+  typed records (`l/defrecord`), multimethods (`l/defmulti`/`l/defmethod`), and
+  `l/reify` — live executable in jank and kernel-verified in Lean 4."
+  (:require [jank2lean :as l]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Typed Closed Records (`l/defrecord`)
+;; ---------------------------------------------------------------------------
+
+(l/defrecord Vec2 [[x :nat] [y :nat]])
+
+(defn vec2-add [a b]
+  (->Vec2 (+ (:x a) (:x b)) (+ (:y a) (:y b))))
+(l/defschema vec2-add [[a Vec2] [b Vec2]] Vec2)
+
+(defn vec2-manhattan [v]
+  (+ (:x v) (:y v)))
+(l/defschema vec2-manhattan [[v Vec2]] :nat)
+
+(l/defthm dispatch-record-vec2-laws
+  "`l/defrecord` `Vec2` addition is commutative and preserves Manhattan norm additivity."
+  [[a Vec2] [b Vec2]]
+  (and (= (vec2-add a b) (vec2-add b a))
+       (= (vec2-manhattan (vec2-add a b)) (+ (vec2-manhattan a) (vec2-manhattan b))))
+  {:proof
+   [(l/cases a)
+    (l/cases b)
+    (l/simp [vec2-add vec2-manhattan])
+    l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; 2. Closed-Dispatch Protocol (`l/defprotocol` + `l/extend-protocol` + `l/reify`)
+;; ---------------------------------------------------------------------------
+
+(l/defdata Shape
+  [:circle [r :nat]]
+  [:rect [w :nat] [h :nat]]
+  [:square [side :nat]])
+
+(l/defprotocol Measurable
+  (area [[this Shape]] :nat)
+  (perimeter [[this Shape]] :nat)
+  (scale [[this Shape] [k :nat]] Shape))
+
+(l/extend-protocol Measurable Shape
+  [:circle [r]
+    (area [] (* 3 (* r r)))
+    (perimeter [] (* 6 r))
+    (scale [k] (circle (* r k)))]
+  [:rect [w h]
+    (area [] (* w h))
+    (perimeter [] (* 2 (+ w h)))
+    (scale [k] (rect (* w k) (* h k)))]
+  [:square [side]
+    (area [] (* side side))
+    (perimeter [] (* 4 side))
+    (scale [k] (square (* side k)))])
+
+(defn make-reified-unit-square [k]
+  (scale (l/reify square 1) k))
+(l/defschema make-reified-unit-square [[k :nat]] Shape)
+
+(l/defthm dispatch-protocol-scale-laws
+  "For EVERY `Shape` (`circle`, `rect`, `square`) and scale factor `k`:
+  1. Scaling multiplies `perimeter` linearly by `k`.
+  2. Scaling multiplies `area` quadratically by `k * k`.
+  3. Scaling a `l/reify` unit square by `k` yields area `k * k`."
+  [[s Shape] [k :nat]]
+  (and (= (perimeter (scale s k)) (* k (perimeter s)))
+       (= (area (scale s k)) (* (* k k) (area s)))
+       (= (area (make-reified-unit-square k)) (* k k)))
+  {:proof
+   [(l/cases s
+      (:circle [r] (l/simp [scale perimeter area make-reified-unit-square]) l/grind)
+      (:rect [w h] (l/simp [scale perimeter area make-reified-unit-square]) l/grind)
+      (:square [side] (l/simp [scale perimeter area make-reified-unit-square]) l/grind))]})
+
+;; Negative non-vacuity mutant: area does NOT scale linearly by `k`!
+(l/defthm dispatch-mutant-linear-area-fails
+  "NEGATIVE MUTANT: scaling a shape by k multiplies area by k^2, not k."
+  [[s Shape] [k :nat]]
+  (= (area (scale s k)) (* k (area s)))
+  {:proof
+   [(l/cases s
+      (:circle [r] (l/simp [scale area]) l/omega)
+      (:rect [w h] (l/simp [scale area]) l/omega)
+      (:square [side] (l/simp [scale area]) l/omega))]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Closed-Dispatch Multimethods (`l/defmulti` + `l/defmethod`)
+;; ---------------------------------------------------------------------------
+
+(l/defrecord CmdReq [[op :keyword] [v :nat]])
+
+(l/defmulti eval-cmd :op [[req CmdReq]] :nat)
+(l/defmethod eval-cmd :inc [req] (+ (:v req) 1))
+(l/defmethod eval-cmd :double [req] (* 2 (:v req)))
+(l/defmethod eval-cmd :zero [_] 0)
+(l/defmethod eval-cmd :default [req] (:v req))
+
+(l/defthm dispatch-multimethod-deterministic-spec
+  "Closed-dispatch `l/defmulti` `eval-cmd` satisfies its exact per-opcode
+  contract and falls back cleanly to `:default` on unknown opcodes."
+  [[v :nat]]
+  (and (= (eval-cmd (->CmdReq :inc v)) (+ v 1))
+       (= (eval-cmd (->CmdReq :double v)) (* 2 v))
+       (= (eval-cmd (->CmdReq :zero v)) 0)
+       (= (eval-cmd (->CmdReq :other v)) v))
+  {:proof
+   [(l/simp [eval-cmd])]})
+
+(l/defmulti partial-cmd :op [[req CmdReq]] :nat)
+(l/defmethod partial-cmd :inc [req] (+ (:v req) 1))
+
+(l/defthm dispatch-partial-multimethod-refused
+  "SOUNDNESS GUARD: a `l/defmulti` without `:default` throws in live jank on
+  unmatched dispatch, so `jank2lean` refuses to silently synthesize a default."
+  [[v :nat]]
+  (= (partial-cmd (->CmdReq :missing v)) 0)
+  {:proof [(l/simp [partial-cmd])]})
+
+;; Live jank runtime conformance
+(println "dispatch-live-exec:"
+         (and (= (vec2-manhattan (vec2-add (->Vec2 2 3) (->Vec2 4 5))) 14)
+              (Vec2? (->Vec2 1 2))
+              (= (area (scale (circle 2) 3)) 108)
+              (= (perimeter (scale (rect 3 4) 2)) 28)
+              (= (area (make-reified-unit-square 5)) 25)
+              (= (eval-cmd (->CmdReq :inc 9)) 10)
+              (= (eval-cmd (->CmdReq :double 9)) 18)
+              (= (eval-cmd (->CmdReq :zero 9)) 0)
+              (= (eval-cmd (->CmdReq :unknown 9)) 9)))
+
+(println "dispatch-record-vec2-laws:" (:status (l/check! dispatch-record-vec2-laws)))
+(println "dispatch-protocol-scale-laws:" (:status (l/check! dispatch-protocol-scale-laws)))
+(println "dispatch-mutant-linear-area-fails:" (:status (l/check! dispatch-mutant-linear-area-fails)))
+(println "dispatch-multimethod-deterministic-spec:" (:status (l/check! dispatch-multimethod-deterministic-spec)))
+(println "dispatch-partial-multimethod-refused:" (:status (l/check! dispatch-partial-multimethod-refused)))

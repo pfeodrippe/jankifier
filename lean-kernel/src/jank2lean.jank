@@ -1,7 +1,7 @@
 (ns jank2lean
   ;; These names are proof-statement forms here; excluding them keeps the
   ;; namespace reloadable at the REPL.
-  (:refer-clojure :exclude [assoc-in update-in split-at apply int sorted?])
+  (:refer-clojure :exclude [assoc-in update-in split-at apply int sorted? defmulti defmethod])
   (:require [jank2lean.runtime :as runtime]
             [clojure.string :as str]
             [clojure.walk :as walk]))
@@ -1897,6 +1897,268 @@
   "Run the first step, then each following step on every goal it leaves."
   [& steps]
   (cons 'list (cons :then (map step-code steps))))
+
+;; ---------------------------------------------------------------------------
+;; Section 26: Recursive ADTs (l/defdata, l/match), Closed-Dispatch
+;; Protocols/Records/Multimethods/Reify, and IEEE 754 Float Primitives
+;; ---------------------------------------------------------------------------
+
+(defmacro defdata
+  "Define a user-defined (possibly recursive) algebraic inductive datatype that
+  BOTH executes natively in live jank AND compiles to a Lean 4 `inductive` type:
+
+    (l/defdata Expr
+      [:lit [n :nat]]
+      [:add [l Expr] [r Expr]]
+      [:mul [l Expr] [r Expr]])
+
+  Generates live constructor functions (`lit`, `add`, `mul`) and registers
+  schemas & inductive constructors for `l/match`, structural recursion, and
+  `l/induction`."
+  [type-name & clauses]
+  (let [tstr (str type-name)
+        tkw (keyword tstr)
+        ns-str (str *ns*)
+        ctor-defs
+        (mapcat
+          (fn [cl]
+            (let [ckw (first cl)
+                  csym (symbol (name ckw))
+                  fields (vec (rest cl))
+                  params (mapv first fields)
+                  m-entries (concat [:__adt tkw :__tag ckw]
+                                    (mapcat (fn [i p] [(keyword (str "__f" i)) p (keyword (name p)) p])
+                                            (range (count params)) params))
+                  m-form (clojure.core/apply hash-map m-entries)]
+              [(list 'defn csym params m-form)
+               (list 'jank2lean.schema/register! (list 'quote csym) ns-str (list 'quote fields) (list 'quote type-name))]))
+          clauses)]
+    `(do
+       (def ~(with-meta type-name (assoc (meta type-name) :jank2lean/type true))
+         (jank2lean.schema/register-adt! '~type-name '~(vec clauses) ~ns-str))
+       ~@ctor-defs
+       ~type-name)))
+
+(defmacro defadt
+  "Alias for `l/defdata`."
+  [type-name & clauses]
+  `(jank2lean/defdata ~type-name ~@clauses))
+
+(defmacro match
+  "Pattern-match over a `l/defdata` value. Executes via `case` on `(:__tag x)`
+  in live jank and translates directly to a total native Lean 4 `match`
+  (supporting automatic structural termination on recursive datatypes):
+
+    (l/match e
+      [:lit [n] n]
+      [:add [l r] (+ (eval l) (eval r))]
+      [:_ 0])"
+  [scrutinee & clauses]
+  (let [sym (if (symbol? scrutinee) scrutinee (gensym "__match_"))
+        case-clauses (atom [])
+        default-form (atom nil)]
+    (doseq [cl clauses]
+      (let [tag (first cl)]
+        (cond
+          (or (= tag :_) (= tag :else))
+            (reset! default-form (if (= 2 (count cl)) (second cl) (cons 'do (rest cl))))
+          (and (= 2 (count cl)) (not (vector? (second cl))))
+            (swap! case-clauses into [tag (second cl)])
+          :else
+            (let [binders (second cl)
+                  body (if (= 3 (count cl)) (nth cl 2) (cons 'do (drop 2 cl)))
+                  lets (vec (mapcat (fn [i b]
+                                      [b (list (keyword (str "__f" i)) sym)])
+                                    (range (count binders)) binders))]
+              (swap! case-clauses into
+                     [tag (if (seq lets) (list 'let lets body) body)])))))
+    (let [cform (concat (list 'clojure.core/case (list :__tag sym))
+                        (deref case-clauses)
+                        [(deref default-form)])]
+      (if (symbol? scrutinee)
+        cform
+        (list 'let [sym scrutinee] cform)))))
+
+(defmacro defrecord
+  "Define a typed closed record that executes natively in jank (`->Name`,
+  `map->Name`, `Name?`) AND registers a Lean `structure` via `defstruct-model`:
+
+    (l/defrecord Circle [[r :nat]])"
+  [rec-name fields]
+  (let [ns-str (str *ns*)
+        ctor-sym (symbol (str "->" rec-name))
+        map-ctor-sym (symbol (str "map->" rec-name))
+        pred-sym (symbol (str rec-name "?"))
+        kw-fields (mapv (fn [[f t]] [(keyword (name f)) t]) fields)
+        params (mapv first fields)
+        m-entries (concat [:__record (keyword (str rec-name))]
+                          (mapcat (fn [p] [(keyword (name p)) p]) params))]
+    `(do
+       (def ~(with-meta rec-name (assoc (meta rec-name) :jank2lean/type true))
+         (jank2lean.schema/register-model-struct! '~rec-name '~kw-fields [] ~ns-str))
+       (defn ~ctor-sym ~params ~(clojure.core/apply hash-map m-entries))
+       (jank2lean.schema/register! '~ctor-sym ~ns-str '~fields '~rec-name)
+       (jank2lean.schema/register-record-ctor! '~ctor-sym '~rec-name '~fields ~ns-str)
+       (defn ~map-ctor-sym [m#] (assoc m# :__record ~(keyword (str rec-name))))
+       (defn ~pred-sym [x#] (= (:__record x#) ~(keyword (str rec-name))))
+       ~rec-name)))
+
+(defmacro defprotocol
+  "Declare a closed-dispatch protocol over a `l/defdata` sum type:
+
+    (l/defprotocol Measurable
+      (area [[this Shape]] :nat)
+      (scale [[this Shape] [k :nat]] Shape))
+
+  Use `l/extend-protocol` to bind concrete exhaustive implementations for every
+  constructor (both live-executable in jank and kernel-checked in Lean 4)."
+  [proto-name & method-sigs]
+  (let [specs (mapv (fn [ms]
+                      {:name (first ms)
+                       :params (second ms)
+                       :ret (nth ms 2)})
+                    method-sigs)]
+    `(def ~proto-name {:protocol '~proto-name :methods '~specs})))
+
+(defmacro extend-protocol
+  "Bind exhaustive closed-dispatch implementations for a `l/defprotocol` over a
+  `l/defdata` type, generating live executable `defn`s + `l/defschema`s whose
+  Analyzer IR translates directly to total Lean `match` functions:
+
+    (l/extend-protocol Measurable Shape
+      [:circle [r]
+        (area [] (* 3 (* r r)))
+        (scale [k] (circle (* r k)))]
+      [:rect [w h]
+        (area [] (* w h))
+        (scale [k] (rect (* w k) (* h k)))])"
+  [proto-name target-type & ctor-impls]
+  (let [proto-var (resolve proto-name)
+        proto (when proto-var (deref proto-var))
+        methods (:methods proto)
+        adt-def (get (deref jank2lean.schema/adts) (str target-type))
+        _ (when-not adt-def
+            (throw (ex-info (str "extend-protocol " proto-name ": unknown l/defdata target type " target-type)
+                            {:proto proto-name :target target-type})))
+        adt-by-kw (into {} (map (fn [c] [(:kw c) c]) (:ctors adt-def)))
+        impl-kws (set (map first ctor-impls))
+        _ (doseq [ci ctor-impls]
+            (let [ckw (first ci)
+                  binders (second ci)
+                  cdef (get adt-by-kw ckw)]
+              (when-not cdef
+                (throw (ex-info (str "extend-protocol " proto-name ": unknown constructor " ckw " for " target-type)
+                                {:proto proto-name :target target-type :ctor ckw})))
+              (when (not= (count binders) (count (:fields cdef)))
+                (throw (ex-info (str "extend-protocol " proto-name ": constructor " ckw " expects "
+                                     (count (:fields cdef)) " binders, got " (count binders))
+                                {:proto proto-name :target target-type :ctor ckw})))))
+        _ (doseq [c (:ctors adt-def)]
+            (when-not (contains? impl-kws (:kw c))
+              (throw (ex-info (str "extend-protocol " proto-name ": missing constructor " (:kw c) " for " target-type)
+                              {:proto proto-name :target target-type :ctor (:kw c)}))))
+        ns-str (str *ns*)
+        defns
+        (mapcat
+          (fn [{:keys [name params ret]}]
+            (let [this-sym (first (first params))
+                  extra-params (mapv first (rest params))
+                  all-params (into [this-sym] extra-params)
+                  match-clauses
+                  (mapv (fn [ci]
+                          (let [ckw (first ci)
+                                binders (second ci)
+                                mforms (drop 2 ci)
+                                hit (some (fn [mf] (when (= (first mf) name) mf)) mforms)
+                                _ (when-not hit
+                                    (throw (ex-info (str "extend-protocol " proto-name ": missing method " name " for " ckw)
+                                                    {:proto proto-name :method name :ctor ckw})))
+                                mparams (second hit)
+                                mbody (if (= 3 (count hit)) (nth hit 2) (cons 'do (drop 2 hit)))
+                                rebind (vec (mapcat (fn [mp ep] (when (not= mp ep) [mp ep])) mparams extra-params))
+                                body (if (seq rebind) (list 'let rebind mbody) mbody)]
+                            [ckw binders body]))
+                        ctor-impls)]
+              (let [defn-form (list 'defn name all-params
+                                    (cons 'jank2lean/match (cons this-sym match-clauses)))]
+                [defn-form
+                 (list 'jank2lean.runtime/register-macro-def! (str ns-str "/" name) (pr-str defn-form))
+                 (list 'jank2lean.schema/register! (list 'quote name) ns-str (list 'quote params) (list 'quote ret))])))
+          methods)]
+    `(do ~@defns ~proto-name)))
+
+(defmacro defmulti
+  "Define a closed-dispatch multimethod that executes live in jank AND
+  translates to a deterministic Lean 4 closed-dispatch function:
+
+    (l/defmulti eval-op :op [[x OpReq]] :nat)
+    (l/defmethod eval-op :inc [x] (+ (:v x) 1))"
+  [mname dispatch-key params ret]
+  (let [ns-str (str *ns*)
+        table-sym (symbol (str mname "__methods"))
+        arg-syms (mapv first params)
+        dexpr (if (keyword? dispatch-key)
+                (list dispatch-key (first arg-syms))
+                (cons dispatch-key arg-syms))]
+    `(do
+       (def ~table-sym (atom {}))
+       (defn ~mname ~arg-syms
+         (let [dv# ~dexpr
+               tbl# (deref ~table-sym)
+               f# (or (get tbl# dv#) (get tbl# :default))]
+           (when-not f#
+             (throw (ex-info (str "No defmethod for " '~mname " on " dv#) {:dispatch dv#})))
+           (f# ~@arg-syms)))
+       (jank2lean.schema/register-multimethod! '~mname '~dispatch-key '~params '~ret ~ns-str))))
+
+(defmacro defmethod
+  "Register a method implementation for a `l/defmulti` (both live in jank and
+  in the closed-dispatch Lean model)."
+  [mname dispatch-val params & body]
+  (let [ns-str (str *ns*)
+        mkey (if (namespace mname) (str mname) (str ns-str "/" (name mname)))
+        table-sym (symbol (str (name mname) "__methods"))
+        body-form (if (= 1 (count body)) (first body) (cons 'do body))]
+    `(do
+       (swap! ~table-sym assoc ~dispatch-val (fn ~params ~body-form))
+       (jank2lean.schema/register-defmethod! ~mkey '~dispatch-val '~params '~body-form))))
+
+(defmacro reify
+  "Construct an inline closed-dispatch value backed by a `l/defdata`
+  constructor (for protocol/interface reification with Lean proof support):
+
+    (l/reify square 1)"
+  [ctor & args]
+  `(~ctor ~@args))
+
+;; IEEE 754 binary64 (:f64) live + Lean primitives
+(defn f64-nan?
+  "True iff IEEE 754 binary64 `x` is NaN (in live jank: `(not= x x)`; in Lean: `Float.isNaN x`)."
+  [x]
+  (not= x x))
+(defschema f64-nan? [[x :f64]] :bool)
+
+(defn f64-inf?
+  "True iff IEEE 754 binary64 `x` is +Inf or -Inf."
+  [x]
+  (and (= x x) (or (= x (/ 1.0 0.0)) (= x (/ -1.0 0.0)))))
+(defschema f64-inf? [[x :f64]] :bool)
+
+(defn f64-finite?
+  "True iff IEEE 754 binary64 `x` is neither NaN nor ±Inf."
+  [x]
+  (and (= x x) (not (f64-inf? x))))
+(defschema f64-finite? [[x :f64]] :bool)
+
+(defn f64-abs
+  "Absolute value of IEEE 754 binary64 `x` (clears sign bit on `-0.0` to `+0.0`,
+  matching Lean `Float.abs`)."
+  [x]
+  (cond
+    (= x 0.0) 0.0
+    (< x 0.0) (- 0.0 x)
+    :else x))
+(defschema f64-abs [[x :f64]] :f64)
 
 (defmacro first-of
   "The first of the alternatives (a step or a vector of steps) that works."

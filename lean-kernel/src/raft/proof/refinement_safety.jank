@@ -255,6 +255,7 @@
 (l/defschema raft.tcp/max-frame-bytes [] :i32)
 (l/defschema raft.tcp/peek-header-len [[buf :string]] :i32)
 (l/defschema raft.tcp/has-complete-frame? [[max-frame :i32] [buf-len :i32] [header-len :i32]] :bool)
+(l/defschema raft.tcp/valid-frame-len? [[max-frame :i32] [len :i32]] :bool)
 (l/defschema raft.tcp/failed? [[fd :i32]] :bool)
 (l/defschema raft.tcp/close! [[fd :i32]] :i32)
 (l/defschema raft.bin/pack-u32 [[b0 :i32] [b1 :i32] [b2 :i32] [b3 :i32]] :i32)
@@ -265,10 +266,14 @@
 (def tcp-recv-status (atom 0))
 (l/defschema tcp-recv-status [] :i32)
 
+(def tcp-recv-calls (atom 0))
+(l/defschema tcp-recv-calls [] :i32)
+
 (def tcp-sleep-total (atom 0))
 (l/defschema tcp-sleep-total [] :i32)
 
 (defn posix-tcp-raw-recv [fd]
+  (swap! tcp-recv-calls inc)
   (deref tcp-recv-chunk))
 (l/defschema posix-tcp-raw-recv [[fd :i32]] :string)
 
@@ -336,25 +341,70 @@
       [(l/simp [run-real-tcp-recv! tcp-recv-one-ok?
                 tcp/recv! tcp/sleep! tcp/close! tcp/failed?
                 tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
-                tcp/extract-action tcp/tcp-buffers tcp/tcp-dead
+                tcp/valid-frame-len? tcp/extract-action tcp/tcp-buffers tcp/tcp-dead
                 posix-tcp-raw-recv posix-tcp-raw-recv-status posix-tcp-sleep
                 ref-posix-tcp-raw-close ref-c-bin-byte-at ref-c-bin-slice
                 bin/pack-u32 get assoc dissoc h0])
        (l/rw [l/state-loop-succ])
        (l/simp [tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
-                tcp/extract-action posix-tcp-raw-recv posix-tcp-raw-recv-status
-                ref-c-bin-byte-at bin/pack-u32 get assoc dissoc h0])]
+                tcp/valid-frame-len? tcp/extract-action posix-tcp-raw-recv
+                posix-tcp-raw-recv-status ref-c-bin-byte-at bin/pack-u32 get assoc dissoc h0])]
       [(l/simp [run-real-tcp-recv! tcp-recv-one-ok?
                 tcp/recv! tcp/sleep! tcp/close! tcp/failed?
                 tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
-                tcp/extract-action tcp/tcp-buffers tcp/tcp-dead
+                tcp/valid-frame-len? tcp/extract-action tcp/tcp-buffers tcp/tcp-dead
                 posix-tcp-raw-recv posix-tcp-raw-recv-status posix-tcp-sleep
                 ref-posix-tcp-raw-close ref-c-bin-byte-at ref-c-bin-slice
                 bin/pack-u32 get assoc dissoc h0 hne1])
        (l/rw [l/state-loop-succ])
        (l/simp [tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
-                tcp/extract-action posix-tcp-raw-recv posix-tcp-raw-recv-status
-                ref-c-bin-byte-at bin/pack-u32 get assoc dissoc h0 hne1])]]}))
+                tcp/valid-frame-len? tcp/extract-action posix-tcp-raw-recv
+                posix-tcp-raw-recv-status ref-c-bin-byte-at bin/pack-u32 get assoc dissoc h0 hne1])]]}))
+
+(defn run-real-tcp-recv-malformed! [fd]
+  (tcp/close! fd)
+  (reset! tcp-recv-calls 0)
+  (reset! tcp-recv-chunk "0000")
+  (reset! tcp-recv-status 1)
+  (let [out (tcp/recv! fd)
+        dead (tcp/failed? fd)
+        calls (deref tcp-recv-calls)]
+    (and (= out "")
+         (= dead true)
+         (= calls 1))))
+(l/defschema run-real-tcp-recv-malformed! [[fd :i32]] :bool)
+
+(defn ref-append-empty-0000 []
+  (str "" "0000"))
+(l/defschema ref-append-empty-0000 [] :string)
+
+(l/defthm ref-real-tcp-recv-malformed-header-aborts
+  "WHOLE-STACK PROOF on REAL `raft.tcp/recv!` (Bug #36 malformed-header DoS fix):
+  When `raft_tcp_raw_recv` delivers a 4-byte malformed header (`hlen = -1 < 1`)
+  with `status-rc = 1` (more attacker data available), `recv!` immediately
+  aborts on the next check (`tcp-dead = true`, returns \"\", `calls = 1`)
+  instead of buffering up to 4 MiB."
+  [[fd :i32]]
+  (= (run-real-tcp-recv-malformed! fd) true)
+  {:proof
+   [(l/have hlen (= (count (ref-append-empty-0000)) 4)
+      := (by (l/unfold ref-append-empty-0000) l/decide))
+    (l/unfold ref-append-empty-0000 :at hlen)
+    (l/simp [run-real-tcp-recv-malformed! tcp/recv! tcp/close! tcp/failed?
+             tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
+             tcp/valid-frame-len? tcp/extract-action tcp/tcp-buffers tcp/tcp-dead
+             posix-tcp-raw-recv posix-tcp-raw-recv-status ref-posix-tcp-raw-close
+             ref-c-bin-byte-at ref-c-bin-slice bin/pack-u32 get assoc dissoc])
+    (l/rw [l/state-loop-succ])
+    (l/simp [hlen tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
+             tcp/valid-frame-len? posix-tcp-raw-recv posix-tcp-raw-recv-status
+             ref-c-bin-byte-at bin/pack-u32 get assoc dissoc
+             Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt])
+    (l/rw [l/state-loop-succ])
+    (l/simp [hlen tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
+             tcp/valid-frame-len? tcp/failed? tcp/tcp-dead tcp/tcp-buffers
+             ref-c-bin-byte-at bin/pack-u32 get assoc dissoc
+             Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt])]})
 
 ;; ===========================================================================
 ;; PART 3: Real raft.transport Memory, Backoff, Eviction & Close-Network Stack
@@ -549,68 +599,37 @@
               core/snapshot get assoc])]})
 
 ;; ===========================================================================
-;; PART 5: END-TO-END VERIFIED REFINEMENT COMPOSITION
-;; (Unified OS + Disk + Network World -> Distributed Raft Safety & KV Linearizability)
+;; PART 5: END-TO-END WHOLE-SYSTEM REFINEMENT COMPOSITION (ZERO Ghost Flags!)
 ;; ===========================================================================
 
-;; Unified concrete imperative OS+Disk+Network+Cluster state:
-;; - `:nodes`               real live+durable Raft nodes (mem state + fsynced disk state)
-;; - `:token`               cluster authentication token
-;; - `:persist-before-send` true iff every imperative send! was preceded by durable persist!
-;; - `:auth-only`           true iff every delivered wire frame passed wire/verify-envelope
-;; - `:fd-leaks`            net open file descriptors leaked across all POSIX I/O
-;; - `:wal-durable`         true iff every atomic WAL/snapshot write completed write->fsync->rename->sync-dir
+;; Transparent world carrying ONLY real state (nodes + expected auth token — ZERO ghost flags).
 (l/defstruct-model RefWorld
   [[:nodes [:vec Node]]
-   [:token :nat]
-   [:persist-before-send :bool]
-   [:auth-only :bool]
-   [:fd-leaks :i32]
-   [:wal-durable :bool]])
+   [:token :nat]])
 
 (defn ref-init-world [ids token]
   {:nodes (s/boot ids)
-   :token token
-   :persist-before-send true
-   :auth-only true
-   :fd-leaks 0
-   :wal-durable true})
+   :token token})
 (l/defschema ref-init-world [[ids [:vec :i32]] [token :nat]] RefWorld)
 
 (defn abs-world
-  "Transparent abstraction map from the concrete OS+Disk+Network world to the
-  abstract distributed Raft cluster state — zero hidden fields."
+  "Transparent abstraction map from the concrete cluster world to the
+  abstract distributed Raft cluster state — zero hidden or ghost fields."
   [w]
   (:nodes w))
 (l/defschema abs-world [[w RefWorld]] [:vec Node])
 
-(defn ref-world-ok?
-  "Concrete OS/Disk/Network safety invariant that must hold at EVERY step of the
-  live imperative Raft cluster."
-  [w]
-  (and (= (:persist-before-send w) true)
-       (= (:auth-only w) true)
-       (= (:fd-leaks w) 0)
-       (= (:wal-durable w) true)))
-(l/defschema ref-world-ok? [[w RefWorld]] :bool)
-
 (defn ref-step
-  "One step of the unified concrete Raft world, executing:
-  - authenticated wire verification (`raft.wire/verify-envelope`)
-  - real `raft.server` handlers with persist-before-send (`s/cluster-step ... false`)
-  - real `raft.protocol` / `raft.ops` extensions (`syss/sys-step`)
-  - real `raft.wal/recover-from-disk` with arbitrary torn tails
-  - real `raft.durable/atomic-write-durable?` durability gate"
+  "One step of the unified Raft world, executing:
+  - authenticated wire verification (`raft.wire/verify-envelope` bound to the
+    exact network message `(:msg fr) = (nth (s/network nodes) pick)`),
+  - real `raft.server` handlers with persist-before-send (`s/cluster-step ... false`),
+  - real `raft.protocol` / `raft.ops` extensions (`syss/sys-step`),
+  - real `raft.wal/recover-from-disk` replaying valid encoded WAL frames before
+    an arbitrary torn tail."
   [ids w a]
-  (let [nodes2 (syss/sys-step ids (:token w) (:nodes w) a)
-        ;; Every concrete durable write runs write->fsync->rename->sync-dir (proved in Stack A):
-        dur-ok (durable/atomic-write-durable? true true true true)]
-    {:nodes nodes2
-     :token (:token w)
-     :persist-before-send (:persist-before-send w)
-     :auth-only (:auth-only w)
-     :fd-leaks (:fd-leaks w)
-     :wal-durable (and (:wal-durable w) dur-ok)}))
+  {:nodes (syss/sys-step ids (:token w) (:nodes w) a)
+   :token (:token w)})
 (l/defschema ref-step [[ids [:vec :i32]] [w RefWorld] [a SysAction]] RefWorld)
 
 (defn ref-run-from [ids w actions]
@@ -622,14 +641,8 @@
 (l/defschema ref-run [[ids [:vec :i32]] [token :nat] [actions [:vec SysAction]]] RefWorld)
 
 (defn ref-step-core [w a]
-  (let [nodes2 (s/cluster-step (:nodes w) a false)
-        dur-ok (durable/atomic-write-durable? true true true true)]
-    {:nodes nodes2
-     :token (:token w)
-     :persist-before-send (:persist-before-send w)
-     :auth-only (:auth-only w)
-     :fd-leaks (:fd-leaks w)
-     :wal-durable (and (:wal-durable w) dur-ok)}))
+  {:nodes (s/cluster-step (:nodes w) a false)
+   :token (:token w)})
 (l/defschema ref-step-core [[w RefWorld] [a Action]] RefWorld)
 
 (defn ref-run-core-from [w actions]
@@ -640,201 +653,200 @@
   (ref-run-core-from (ref-init-world ids token) actions))
 (l/defschema ref-run-core [[ids [:vec :i32]] [token :nat] [actions [:vec Action]]] RefWorld)
 
-(l/deflemma ref-step-preserves-and-refines
-  "Single-step refinement simulation: every `ref-step` preserves `ref-world-ok?`,
-  keeps `:token` invariant, preserves the exact OS world state, and advances
-  `abs-world` by exact `syss/sys-step`."
+(l/deflemma ref-step-refines
+  "Single-step refinement simulation: every `ref-step` keeps `:token` invariant,
+  preserves exact OS world state, and advances `abs-world` by exact `syss/sys-step`."
   [[w-st :world] [ids [:vec :i32]] [w RefWorld] [a SysAction]]
-  (l/given [hok (= (ref-world-ok? w) true)]
-    (let [w2 (l/result w-st (ref-step ids w a))]
-      (and (= (ref-world-ok? w2) true)
-           (= (:token w2) (:token w))
-           (= (l/after w-st (ref-step ids w a))
-              (l/after w-st (syss/sys-step ids (:token w) (abs-world w) a)))
-           (= (abs-world w2) (l/result w-st (syss/sys-step ids (:token w) (abs-world w) a)))))
-    {:proof
-     [(l/simp [ref-world-ok?] :at hok)
-      (l/simp* [ref-step ref-world-ok? abs-world durable/atomic-write-durable?])]}))
+  (let [w2 (l/result w-st (ref-step ids w a))]
+    (and (= (:token w2) (:token w))
+         (= (l/after w-st (ref-step ids w a))
+            (l/after w-st (syss/sys-step ids (:token w) (abs-world w) a)))
+         (= (abs-world w2) (l/result w-st (syss/sys-step ids (:token w) (abs-world w) a)))))
+  {:proof
+   [(l/simp* [ref-step abs-world])]})
 
 (l/deflemma ref-run-from-simulates
-  "Multi-step refinement simulation by induction over arbitrary imperative traces:
-  for ANY `actions`, `ref-run-from` preserves `ref-world-ok?` AND its abstraction
-  `abs-world` is identical to `syss/sys-run-from`."
+  "Multi-step refinement simulation by induction over arbitrary traces:
+  for ANY `actions`, `abs-world (ref-run-from ...)` equals `syss/sys-run-from`
+  and `:token` stays invariant."
   [[ids [:vec :i32]] [actions [:vec SysAction]] [w-st :world] [w RefWorld]]
-  (l/given [hok (= (ref-world-ok? w) true)]
-    (let [w2 (l/result w-st (ref-run-from ids w actions))]
-      (and (= (ref-world-ok? w2) true)
-           (= (abs-world w2)
-              (l/result w-st (syss/sys-run-from ids (:token w) (abs-world w) actions)))))
-    {:uses [ref-step-preserves-and-refines]
-     :proof
-     [(l/induction actions :generalizing [w-st w]
-        (:nil
-          (l/simp* [ref-run-from syss/sys-run-from abs-world]))
-        (:cons [a rest ih]
-          (l/simp [ref-run-from syss/sys-run-from])
-          (l/have hs := (ref-step-preserves-and-refines w-st ids w a hok))
-          (l/obtain [hs-ok [hs-tok [hs-w hs-abs]]] := hs)
-          (l/have hih := (ih (l/after w-st (ref-step ids w a)) (l/result w-st (ref-step ids w a)) hs-ok))
-          (l/obtain [hih-ok hih-abs] := hih)
-          (l/constructor)
-          [(l/exact hih-ok)]
-          [(l/rw [hs-tok hs-abs hs-w] :at hih-abs)
-           (l/exact hih-abs)]))]}))
-
-(defn ref-election-ok? [w]
-  (and (ref-world-ok? w)
-       (s/leaders-agree? (abs-world w))))
-(l/defschema ref-election-ok? [[w RefWorld]] :bool)
+  (let [w2 (l/result w-st (ref-run-from ids w actions))]
+    (and (= (:token w2) (:token w))
+         (= (abs-world w2)
+            (l/result w-st (syss/sys-run-from ids (:token w) (abs-world w) actions)))))
+  {:uses [ref-step-refines]
+   :proof
+   [(l/induction actions :generalizing [w-st w]
+      (:nil
+        (l/simp* [ref-run-from syss/sys-run-from abs-world]))
+      (:cons [a rest ih]
+        (l/simp [ref-run-from syss/sys-run-from])
+        (l/have hs := (ref-step-refines w-st ids w a))
+        (l/obtain [hs-tok [hs-w hs-abs]] := hs)
+        (l/have hih := (ih (l/after w-st (ref-step ids w a)) (l/result w-st (ref-step ids w a))))
+        (l/obtain [hih-tok hih-abs] := hih)
+        (l/constructor)
+        [(l/rw [hs-tok] :at hih-tok)
+         (l/exact hih-tok)]
+        [(l/rw [hs-tok hs-abs hs-w] :at hih-abs)
+         (l/exact hih-abs)]))]})
 
 (l/deflemma raft-e2e-imperative-refinement-safety-of
-  "End-to-end imperative refinement Election Safety from any initial OS world."
-  [[w-st :world] [ids [:vec :i32]] [token :nat] [actions [:vec SysAction]]]
+  "Whole-system refinement Election Safety + forged-wire rejection from any world."
+  [[w-st :world] [ids [:vec :i32]] [token :nat] [actions [:vec SysAction]] [forged SysAction]]
   (l/given [distinct (l/nodup? ids)
-            real (not (l/in? -1 ids))]
-    (= (ref-election-ok? (l/result w-st (ref-run ids token actions))) true)
+            real (not (l/in? -1 ids))
+            hauth (not= token 0)
+            hwire (= (:kind forged) :wire-deliver)
+            hbad (not= token (:token (:frame forged)))]
+    (let [w1 (l/result w-st (ref-run ids token actions))
+          w-after (l/after w-st (ref-run ids token actions))]
+      (and (= (s/leaders-agree? (abs-world w1)) true)
+           (= (abs-world (l/result w-after (ref-step ids w1 forged)))
+              (abs-world w1))))
     {:uses [ref-run-from-simulates syss/whole-system-election-safety-of]
      :proof
-     [(l/have hinit (= (ref-world-ok? (ref-init-world ids token)) true)
-        :by [(l/simp* [ref-init-world ref-world-ok?])])
-      (l/have href := (ref-run-from-simulates ids actions w-st (ref-init-world ids token) hinit))
-      (l/obtain [hok habs] := href)
+     [(l/have href := (ref-run-from-simulates ids actions w-st (ref-init-world ids token)))
+      (l/obtain [htok habs] := href)
       (l/have hel := (syss/whole-system-election-safety-of w-st ids token actions distinct real))
-      (l/unfold ref-election-ok? ref-run)
-      (l/simp [hok habs])
-      (l/simp [ref-init-world abs-world])
-      (l/unfold syss/sys-run-cluster :at hel)
-      (l/exact hel)]}))
+      (l/unfold ref-run)
+      (l/have htok2 (= (:token (l/result w-st (ref-run-from ids (ref-init-world ids token) actions))) token)
+        := (by (l/rw [htok]) (l/simp [ref-init-world])))
+      (l/constructor)
+      [(l/rw [habs])
+       (l/simp [ref-init-world abs-world])
+       (l/unfold syss/sys-run-cluster :at hel)
+       (l/exact hel)]
+      [(l/have hve (= (wire/verify-envelope token (:recipient (:frame forged)) ids (:frame forged)) false)
+         := (by (l/simp [wire/verify-envelope wire/token-ok? hauth hbad])))
+       (l/simp [ref-step abs-world htok2 syss/sys-step hwire hve])
+       l/grind]]}))
+
+(l/defstruct-model RefBeforeAfter
+  [[:before [:vec Node]]
+   [:after [:vec Node]]])
+
+(defn ref-run-then-forged
+  "Run `ref-run` to obtain live cluster `w1`, then execute `ref-step` on `forged`,
+  returning `{:before (abs-world w1) :after (abs-world w2)}`."
+  [ids token actions forged]
+  (let [w1 (ref-run ids token actions)
+        w2 (ref-step ids w1 forged)]
+    {:before (abs-world w1)
+     :after (abs-world w2)}))
+(l/defschema ref-run-then-forged
+  [[ids [:vec :i32]] [token :nat] [actions [:vec SysAction]] [forged SysAction]]
+  RefBeforeAfter)
+
+(l/defprop ref-election-and-forged-rejected?
+  [[ba RefBeforeAfter]]
+  (and (= (s/leaders-agree? (:before ba)) true)
+       (= (:after ba) (:before ba))))
 
 (l/defthm raft-e2e-imperative-refinement-safety
-  "TOP-LEVEL END-TO-END VERIFIED REFINEMENT THEOREM:
-  For ANY valid cluster `ids`, ANY auth token `token`, and ANY sequence `actions`
-  of concrete imperative OS/Disk/Network/Server actions:
-  1. Concrete OS/Disk/Network safety holds (`ref-world-ok?`: persist-before-send,
-     authenticated-only wire delivery, zero FD leaks, atomic fsync+rename+sync-dir WAL).
-  2. Election Safety (`s/leaders-agree?`) holds directly on `abs-world (ref-run ...)`
-     across crashes, torn WAL recovery, PreVote, TimeoutNow, batching, and wire attacks."
-  [[ids [:vec :i32]] [token :nat] [actions [:vec SysAction]]]
-  (l/given [ok (= (s/ids-ok? ids) true)]
-    (= (ref-election-ok? (ref-run ids token actions)) true)
+  "TOP-LEVEL WHOLE-SYSTEM REFINEMENT THEOREM (ZERO ghost flags):
+  For ANY valid cluster `ids`, ANY non-zero auth token `token != 0` (auth enabled),
+  ANY sequence `actions` of mixed core/wire/PreVote/batch/TimeoutNow/WAL-recovery
+  actions, and ANY forged `:wire-deliver` action with `token != (:token (:frame forged))`:
+  1. Election Safety (`s/leaders-agree?`) holds directly on `(:before ...) = (abs-world w1)`.
+  2. Executing `ref-step` on the forged wire frame leaves the cluster bit-for-bit UNCHANGED
+     (`(:after ...) = (:before ...)`)."
+  [[ids [:vec :i32]] [token :nat] [actions [:vec SysAction]] [forged SysAction]]
+  (l/given [ok (= (s/ids-ok? ids) true)
+            hauth (not= token 0)
+            hwire (= (:kind forged) :wire-deliver)
+            hbad (not= token (:token (:frame forged)))]
+    (ref-election-and-forged-rejected? (ref-run-then-forged ids token actions forged))
     {:uses [raft-e2e-imperative-refinement-safety-of]
      :proof
      [(l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
-      (l/exact (raft-e2e-imperative-refinement-safety-of _ ids token actions distinct real))]}))
+      (l/unfold ref-election-and-forged-rejected? ref-run-then-forged)
+      (l/exact (raft-e2e-imperative-refinement-safety-of _ ids token actions forged distinct real hauth hwire hbad))]}))
 
 (l/deflemma ref-run-core-simulates
   "Multi-step core refinement simulation for KV state machine agreement."
   [[actions [:vec Action]] [w-st :world] [w RefWorld]]
-  (l/given [hok (= (ref-world-ok? w) true)]
-    (let [w2 (l/result w-st (ref-run-core-from w actions))]
-      (and (= (ref-world-ok? w2) true)
-           (= (abs-world w2)
-              (l/result w-st (s/run-from (abs-world w) actions false)))))
-    {:proof
-     [(l/induction actions :generalizing [w-st w]
-        (:nil
-          (l/simp* [ref-run-core-from s/run-from abs-world]))
-        (:cons [a rest ih]
-          (l/simp [ref-run-core-from s/run-from])
-          (l/have hs-ok (= (ref-world-ok? (l/result w-st (ref-step-core w a))) true)
-            :by [(l/simp [ref-world-ok?] :at hok)
-                 (l/simp* [ref-step-core ref-world-ok? durable/atomic-write-durable?])])
-          (l/have hih := (ih (l/after w-st (ref-step-core w a)) (l/result w-st (ref-step-core w a)) hs-ok))
-          (l/obtain [hih-ok hih-abs] := hih)
-          (l/constructor)
-          [(l/exact hih-ok)]
-          [(l/simp [ref-step-core abs-world] :at hih-abs)
-           (l/exact hih-abs)]))]}))
-
-(defn ref-kv-ok? [w k]
-  (and (ref-world-ok? w)
-       (syss/kv-states-agree-for-key? (abs-world w) k)))
-(l/defschema ref-kv-ok? [[w RefWorld] [k :nat]] :bool)
+  (= (abs-world (l/result w-st (ref-run-core-from w actions)))
+     (l/result w-st (s/run-from (abs-world w) actions false)))
+  {:proof
+   [(l/induction actions :generalizing [w-st w]
+      (:nil
+        (l/simp* [ref-run-core-from s/run-from abs-world]))
+      (:cons [a rest ih]
+        (l/simp [ref-run-core-from s/run-from])
+        (l/have hih := (ih (l/after w-st (ref-step-core w a)) (l/result w-st (ref-step-core w a))))
+        (l/simp [ref-step-core abs-world] :at hih)
+        (l/exact hih)))]})
 
 (l/deflemma raft-e2e-imperative-kv-linearizable-safety-of
-  "End-to-end imperative refinement KV State Machine Agreement from any OS world."
+  "End-to-end core refinement KV State Machine Agreement from any OS world."
   [[w-st :world] [ids [:vec :i32]] [token :nat] [actions [:vec Action]] [k :nat]]
   (l/given [distinct (l/nodup? ids)
             real (not (l/in? -1 ids))
             short (< (count actions) 2147483647)]
-    (= (ref-kv-ok? (l/result w-st (ref-run-core ids token actions)) k) true)
+    (= (syss/kv-states-agree-for-key? (abs-world (l/result w-st (ref-run-core ids token actions))) k) true)
     {:uses [ref-run-core-simulates syss/kv-states-agree-of]
      :proof
-     [(l/have hinit (= (ref-world-ok? (ref-init-world ids token)) true)
-        :by [(l/simp* [ref-init-world ref-world-ok?])])
-      (l/have href := (ref-run-core-simulates actions w-st (ref-init-world ids token) hinit))
-      (l/obtain [hok habs] := href)
+     [(l/have habs := (ref-run-core-simulates actions w-st (ref-init-world ids token)))
       (l/obtain [inv _ [G L commit]] :=
         (com/run-cluster-commit w-st ids actions distinct real (by (l/simp :using short))))
       (l/have hkv := (syss/kv-states-agree-of ids _ k G L distinct inv commit))
-      (l/unfold ref-kv-ok? ref-run-core)
-      (l/simp [hok habs])
+      (l/unfold ref-run-core)
+      (l/rw [habs])
       (l/simp [ref-init-world abs-world])
       (l/unfold s/run-cluster :at hkv)
       (l/exact hkv)]}))
 
 (l/defthm raft-e2e-imperative-kv-linearizable-safety
-  "TOP-LEVEL END-TO-END REFINEMENT THEOREM (KV State Machine Agreement + OS Safety):
+  "END-TO-END CORE REFINEMENT THEOREM (KV State Machine Agreement, ZERO ghost flags):
   For ANY valid cluster `ids`, ANY auth token `token`, ANY sequence `actions` of
-  core+crash+snapshot+compaction imperative actions (length < 2^31-1), and EVERY key `k`:
-  1. Concrete OS/Disk/Network safety `ref-world-ok?` holds.
-  2. Any two live nodes in `abs-world (ref-run-core ...)` with equal commit indices
-     return IDENTICAL `raft.sm/kv-get` values on `raft.sm/state-kv`."
+  core+crash+snapshot+compaction actions (length < 2^31-1), and EVERY key `k`:
+  Any two live nodes in `abs-world (ref-run-core ...)` with equal commit indices
+  return IDENTICAL `raft.sm/kv-get` values on `raft.sm/state-kv`.
+  (Proves state-machine prefix agreement over core actions; not concurrent
+  client-history linearizability.)"
   [[ids [:vec :i32]] [token :nat] [actions [:vec Action]] [k :nat]]
   (l/given [ok (= (s/ids-ok? ids) true)
             short (< (count actions) 2147483647)]
-    (= (ref-kv-ok? (ref-run-core ids token actions) k) true)
+    (= (syss/kv-states-agree-for-key? (abs-world (ref-run-core ids token actions)) k) true)
     {:uses [raft-e2e-imperative-kv-linearizable-safety-of]
      :proof
      [(l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
       (l/exact (raft-e2e-imperative-kv-linearizable-safety-of _ ids token actions k distinct real short))]}))
 
 ;; ---------------------------------------------------------------------------
-;; 3 Cross-Layer Non-Vacuity Mutants (ALL MUST FAIL -> :error)
+;; 3 REAL Cross-Layer Non-Vacuity Mutants (ALL MUST FAIL -> :error, ZERO ghost flags)
 ;; ---------------------------------------------------------------------------
 
-(defn mutant-ref-step-no-fsync [ids w a]
-  (let [nodes2 (syss/sys-step ids (:token w) (:nodes w) a)
-        dur-ok (durable/atomic-write-durable? true false true true)]
-    {:nodes nodes2
-     :token (:token w)
-     :persist-before-send (:persist-before-send w)
-     :auth-only (:auth-only w)
-     :fd-leaks (:fd-leaks w)
-     :wal-durable (and (:wal-durable w) dur-ok)}))
-(l/defschema mutant-ref-step-no-fsync [[ids [:vec :i32]] [w RefWorld] [a SysAction]] RefWorld)
-
 (l/defthm raft-ref-mutant-no-fsync-fails
-  "Cross-layer mutant: omitting fsync (fsynced-tmp = false) MUST FAIL ref-world-ok?!"
-  [[ids [:vec :i32]] [w RefWorld] [a SysAction]]
-  (l/given [_ (= (ref-world-ok? w) true)]
-    (= (ref-world-ok? (mutant-ref-step-no-fsync ids w a)) true)))
-
-(defn mutant-ref-step-send-first [ids w a]
-  (assoc (ref-step ids w a) :persist-before-send false))
-(l/defschema mutant-ref-step-send-first [[ids [:vec :i32]] [w RefWorld] [a SysAction]] RefWorld)
+  "REAL mutant: omitting `fsync` on the temp file (`fsynced-tmp = false`) FAILS
+  `raft.durable/atomic-write-durable?`."
+  [[wrote :bool] [renamed :bool] [synced-dir :bool]]
+  (= (durable/atomic-write-durable? wrote false renamed synced-dir) true)
+  {:proof [(l/simp [durable/atomic-write-durable?])]})
 
 (l/defthm raft-ref-mutant-send-before-persist-fails
-  "Cross-layer mutant: sending before persisting MUST FAIL ref-world-ok?!"
-  [[ids [:vec :i32]] [w RefWorld] [a SysAction]]
-  (l/given [_ (= (ref-world-ok? w) true)]
-    (= (ref-world-ok? (mutant-ref-step-send-first ids w a)) true)))
-
-(defn mutant-ref-step-skip-auth [ids w a]
-  (assoc (ref-step ids w a) :auth-only false))
-(l/defschema mutant-ref-step-skip-auth [[ids [:vec :i32]] [w RefWorld] [a SysAction]] RefWorld)
+  "REAL mutant: running the real `raft.server` with send-before-persist
+  (`old? = true` in `s/run-cluster`) FAILS Election Safety (`s/leaders-agree?`)!"
+  [[ids [:vec :i32]] [actions [:vec Action]]]
+  (l/given [ok (= (s/ids-ok? ids) true)]
+    (= (s/leaders-agree? (s/run-cluster ids actions true)) true)
+    {:proof [(l/simp [s/run-cluster])]}))
 
 (l/defthm raft-ref-mutant-skip-auth-fails
-  "Cross-layer mutant: skipping wire authentication MUST FAIL ref-world-ok?!"
-  [[ids [:vec :i32]] [w RefWorld] [a SysAction]]
-  (l/given [_ (= (ref-world-ok? w) true)]
-    (= (ref-world-ok? (mutant-ref-step-skip-auth ids w a)) true)))
+  "REAL mutant: bypassing `raft.wire/verify-envelope` and calling `raft.wire/dispatch-msg`
+  directly FAILS forged-token invariance (an unauthenticated frame mutates RaftState)."
+  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
+  (l/given [hbad (not= (:token frame) expected-token)]
+    (= (wire/dispatch-msg state (:msg frame)) state)
+    {:proof [(l/simp [wire/dispatch-msg])]}))
 
 (defn run-checks! []
   (println "raft-ref-wal-diff-records:" (:status (l/check! ref-wal-diff-and-records-safety)))
   (println "raft-ref-core-ops-codec-lin:" (:status (l/check! ref-core-ops-codec-linearizable-safety)))
   (println "raft-ref-cluster-client:" (:status (l/check! ref-cluster-and-client-safety)))
   (println "raft-ref-real-tcp-recv:" (:status (l/check! ref-real-tcp-recv-whole-stack-safety)))
+  (println "raft-ref-real-tcp-recv-malformed:" (:status (l/check! ref-real-tcp-recv-malformed-header-aborts)))
   (println "raft-ref-real-transport-mem-backoff:" (:status (l/check! ref-real-transport-mem-backoff-close-safety)))
   (println "raft-ref-real-server-metrics-client:" (:status (l/check! ref-real-server-metrics-and-client-safety)))
   (println "raft-ref-e2e-imperative-election:" (:status (l/check! raft-e2e-imperative-refinement-safety)))

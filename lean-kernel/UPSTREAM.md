@@ -166,3 +166,13 @@ Both convert integer operands via `to_real` (`f64`, 53-bit significand). Above $
 `make_box<integer>(big_integer::to_i64(data.numerator))` allocates a heap `obj::integer` even for values fitting in `i32`, violating `make_box(i64)`'s small-integer invariant (and interacting with Bug #1 so `(+ (/ 4294967294 2) 1)` disagrees with `(+ 2147483647 1)`).
 
 **Proposed fix (proved in `src/jank_lang_safety.jank`):** `return make_box(big_integer::to_i64(data.numerator));`.
+
+## 10. `clojure.core/defmethod` expands to private `clojure.core/defmethod*`, and `defprotocol`/`defrecord`/`reify` are not yet in `clojure.core`
+
+**Status:** local note, not to be filed. Found 2026-12-20 (MASTER_PLAN §26).
+
+### Summary
+
+- Using `clojure.core/defmethod` from any user namespace fails during analysis with: `The var clojure.core/defmethod* is private and can only be accessed from namespace clojure.core`.
+- `clojure.core/defprotocol`, `clojure.core/defrecord`, and `clojure.core/reify` are not yet defined in jank's `clojure.core`.
+- `jank2lean` provides live-executable, Lean-verifiable `l/defdata`, `l/match`, `l/defrecord`, `l/defprotocol`, `l/extend-protocol`, `l/defmulti`, `l/defmethod`, and `l/reify` directly (`src/adt_run.jank`, `src/dispatch_run.jank`).

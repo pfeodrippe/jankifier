@@ -1558,16 +1558,17 @@ Unified the entire codebase onto one clean, inputs-only, lexical `(l/given ...)`
 
 ---
 
-## 26. General `jank2lean` Roadmap (`SUPPORT.md` Open Items) — Planned
+## 26. General `jank2lean` Roadmap (`SUPPORT.md` Open Items) — Done
 
-Close the remaining planned language/type features in `SUPPORT.md` (all in pure jank + `jank2lean`, zero new `.lean` files, standard Lean axioms only):
+Closed all remaining planned language/type features in `SUPPORT.md` (all in pure jank + `jank2lean`, zero new `.lean` files, standard Lean axioms only):
 
-1. **D3.2 Protocols, Multimethods & Records (`defprotocol`, `defmulti`/`defmethod`, `defrecord`, `deftype`, `reify`):**
-   - Closed-dispatch / tagged-variant Lean translation from Analyzer IR with dispatch determinism, exhaustiveness, and behavioral proof tests (`src/dispatch_run.jank`).
-2. **User-Defined Recursive Inductive Datatypes (`l/defdata` / `defadt`):**
-   - Declarative sum/recursive algebraic datatypes in jank that compile to Lean `inductive` types with structural recursion, pattern matching (`case`), and induction proofs (`src/adt_run.jank`).
-3. **IEEE 754 Floating-Point Proofs (`:f32`, `:f64`):**
-   - Faithful finite/NaN/Inf/rounding predicates, monotonicity/bounds lemmas, and differential conformance tests against live jank `double`/`float` (`src/float_safety_run.jank`).
+1. **User-Defined Recursive Inductive Datatypes (`l/defdata` / `l/defadt` / `l/match`) — Done:**
+   - Added live-executable + Lean `inductive`-generating `l/defdata` and `l/match` (`src/jank2lean.jank`, `src/jank2lean/schema.jank`, `src/jank2lean/runtime.jank`) with automatic `Inhabited`/`DecidableEq`/`Repr`, structural recursion, and `l/induction` over hyphenated & recursive constructors.
+   - Verified in `src/adt_run.jank`: recursive `ArithExpr` constant-folding optimizer soundness (`adt-opt-arith-sound`) + negative bad-opt mutant (`adt-mutant-bad-opt-fails`), `NatTree` mirror involution & size/sum preservation, `NatList` append associativity & length, plus live execution conformance (`adt-live-exec = true`).
+2. **D3.2 Protocols, Multimethods & Records (`l/defprotocol`, `l/extend-protocol`, `l/defmulti`, `l/defmethod`, `l/defrecord`, `l/reify`) — Done:**
+   - Closed-dispatch protocol/multimethod/record translation (`src/dispatch_run.jank`): typed `Vec2` record laws, `Measurable` protocol on `Shape` + `l/reify` linear perimeter / quadratic area scaling laws + negative linear-area mutant, and closed-dispatch `eval-cmd` multimethod determinism, plus live execution conformance (`dispatch-live-exec = true`).
+3. **IEEE 754 Floating-Point Proofs (`:f64`, `l/f64-nan?`, `l/f64-inf?`, `l/f64-finite?`, `l/f64-abs`) — Done:**
+   - Native Lean `Float` arithmetic & predicates plus universal $2^{64}$ bit-level IEEE 754 binary64 proofs (`src/float_safety_run.jank`): trichotomy partition (`float-ieee-partition`), negation involution (`float-ieee-neg-involutive`), `abs` idempotence (`float-ieee-abs-idempotent`), NaN-safe finite clamping (`float-ieee-safe-clamp`), negative unchecked-NaN mutant (`float-mutant-unchecked-nan-fails`), and native `:f64` Lean `Float` + live jank `double` conformance (`float-f64-native-conformance`, `float-live-conformance = true`).
 
 ---
 

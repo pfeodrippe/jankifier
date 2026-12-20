@@ -109,29 +109,48 @@
     n))
 (l/defschema sys-step-node-snap-buffer [[n Node] [target :i32] [strm SnapshotStream] [chunk SnapshotChunk]] Node)
 
+(defn pair-frames [a b]
+  [a b])
+(l/defschema pair-frames [[a WalFrame] [b WalFrame]] [:vec WalFrame])
+
+(defn cons-frame [f fs]
+  (into [f] fs))
+(l/defschema cons-frame [[f WalFrame] [fs [:vec WalFrame]]] [:vec WalFrame])
+
 (defn sys-step-node-wal-recover [n target bad junk]
   (if (and (= (:id (:mem n)) target)
            (= (wal/valid-frame? bad) false))
-    (let [recovered (wal/recover-from-disk (:disk n) true (:disk n) (into [bad] junk))]
+    (let [d (:disk n)
+          vf1 (wal/encode-frame (wal/term-record (:current-term d)))
+          vf2 (wal/encode-frame (wal/vote-record (:current-term d) (:voted-for d)))
+          recovered (wal/recover-from-disk d true d (into (pair-frames vf1 vf2) (cons-frame bad junk)))]
       (assoc n :mem recovered :disk recovered))
     n))
 (l/defschema sys-step-node-wal-recover [[n Node] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]] Node)
 
 (defn sys-step
-  "One step of the WHOLE production Raft cluster, composing the authenticated
-  wire gate (`raft.wire/verify-envelope`), real `raft.server` handlers +
-  crashes (`s/cluster-step`), `raft.protocol` (PreVote & snapshot chunk
-  buffering), `raft.ops` (batched appends & TimeoutNow leadership transfer),
-  and `raft.wal/recover-from-disk`."
+  "One step of the WHOLE production Raft cluster, composing:
+  - authenticated wire gate (`raft.wire/verify-envelope` bound to the exact
+    network message `(:msg fr) = (nth (s/network nodes) pick)`),
+  - real `raft.server` handlers + crashes (`s/cluster-step`),
+  - `raft.protocol` (PreVote & incomplete snapshot chunk buffering),
+  - `raft.ops` (batched appends & TimeoutNow leadership transfer), and
+  - real `raft.wal/recover-from-disk` replaying valid encoded WAL frames
+    followed by an arbitrary torn/corrupt tail (`bad :: junk`)."
   [ids expected-token nodes a]
   (case (:kind a)
     :core
     (s/cluster-step nodes (:core-action a) false)
 
     :wire-deliver
-    (let [fr (:frame a)]
-      (if (wire/verify-envelope expected-token (:recipient fr) ids fr)
-        (s/cluster-step nodes (assoc (:core-action a) :kind :deliver) false)
+    (let [fr (:frame a)
+          net (s/network nodes)
+          ca (assoc (:core-action a) :kind :deliver)
+          pick (:pick ca)]
+      (if (and (< pick (count net))
+               (= (:msg fr) (nth net pick))
+               (wire/verify-envelope expected-token (:recipient fr) ids fr))
+        (s/cluster-step nodes ca false)
         nodes))
 
     :pre-vote
@@ -231,32 +250,105 @@
      [(l/simp [h1 h2 h3])]]
     [(l/simp [ht])]]})
 
+(l/deflemma apply-term-vote-self
+  "Replaying a node's own `term-record` and `vote-record` is exact identity on `RaftState`."
+  [[d RaftState]]
+  (= (wal/apply-record (wal/apply-record d (wal/term-record (:current-term d)))
+                       (wal/vote-record (:current-term d) (:voted-for d)))
+     d)
+  {:proof
+   [(l/cases d)
+    (l/simp [wal/apply-record wal/term-record wal/vote-record wal/base-record])]})
+
+(defn pair-records [r1 r2]
+  (into [r1] [r2]))
+(l/defschema pair-records [[r1 stor/WalRecord] [r2 stor/WalRecord]] [:vec stor/WalRecord])
+
+(l/deflemma wal-recover-two-records
+  "Recovering `d` from snapshot `d` + ANY two valid encoded WAL records `r1`, `r2`
+  + arbitrary torn/corrupt tail `bad :: junk` replays `r1` then `r2` and ignores `bad :: junk`."
+  [[d RaftState] [r1 stor/WalRecord] [r2 stor/WalRecord] [bad WalFrame] [junk [:vec WalFrame]]]
+  (l/given [hbad (= (wal/valid-frame? bad) false)]
+    (= (wal/recover-from-disk d true d
+         (into (pair-frames (wal/encode-frame r1) (wal/encode-frame r2))
+               (cons-frame bad junk)))
+       (wal/apply-record (wal/apply-record d r1) r2))
+    {:uses [stor/wal-frame-roundtrip stor/read-valid-prefix-of-valid stor/wal-torn-tail-ignored-lemma]
+     :proof
+     [(l/have hv1 := (And/left (stor/wal-frame-roundtrip r1)))
+      (l/have hr1 := (And/right (stor/wal-frame-roundtrip r1)))
+      (l/have hv2 := (And/left (stor/wal-frame-roundtrip r2)))
+      (l/have hr2 := (And/right (stor/wal-frame-roundtrip r2)))
+      (l/have hpref := (stor/wal-torn-tail-ignored-lemma
+                         (pair-frames (wal/encode-frame r1) (wal/encode-frame r2))
+                         bad junk
+                         (by (l/simp [pair-frames stor/all-valid-frames? hv1 hv2])) hbad))
+      (l/have hall (l/forall [f :in (pair-frames (wal/encode-frame r1) (wal/encode-frame r2))]
+                     (= (wal/valid-frame? f) true))
+        := (fn [f hf] (by (l/unfold pair-frames :at hf)
+                          (l/simp :at hf)
+                          (l/obtain (or h1 h2) := hf)
+                          [(l/rw [h1]) (l/exact hv1)]
+                          [(l/rw [h2]) (l/exact hv2)])))
+      (l/have hrvp := (stor/read-valid-prefix-of-valid _ hall))
+      (l/rw [hrvp] :at hpref)
+      (l/simp [pair-frames hr1 hr2] :at hpref)
+      (l/unfold wal/recover-from-disk wal/replay-frames)
+      (l/simp [pair-frames cons-frame])
+      (l/rw [hpref])
+      (l/unfold wal/replay-records)
+      (l/simp :only [List/foldl])]}))
+
+(l/deflemma wal-recover-term-vote-self
+  "Recovering `d` from snapshot `d` + two valid encoded WAL frames (`term-record`,
+  `vote-record`) + arbitrary torn/corrupt tail `bad :: junk` returns exact `d`."
+  [[d RaftState] [bad WalFrame] [junk [:vec WalFrame]]]
+  (l/given [hbad (= (wal/valid-frame? bad) false)]
+    (= (wal/recover-from-disk d true d
+         (into (pair-frames (wal/encode-frame (wal/term-record (:current-term d)))
+                            (wal/encode-frame (wal/vote-record (:current-term d) (:voted-for d))))
+               (cons-frame bad junk)))
+       d)
+    {:uses [wal-recover-two-records apply-term-vote-self]
+     :proof
+     [(l/rw [(wal-recover-two-records d (wal/term-record (:current-term d))
+                                      (wal/vote-record (:current-term d) (:voted-for d))
+                                      bad junk hbad)])
+      (l/exact (apply-term-vote-self d))]}))
+
+(l/deflemma sys-step-wal-recover-eq
+  "For any node `n` with `(:mem n) = (:disk n)` and any corrupted frame `bad`,
+  `sys-step-node-wal-recover` validates & replays both real WAL frames
+  (`term-record`, `vote-record`), stops at `bad`, drops all `junk`, and
+  restores exact node `n`."
+  [[n Node] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]]
+  (l/given [mem-is-disk (= (:mem n) (:disk n))]
+    (= (sys-step-node-wal-recover n target bad junk) n)
+    {:uses [wal-recover-term-vote-self]
+     :proof
+     [(l/unfold sys-step-node-wal-recover)
+      (l/by-cases hcond (and (= (:id (:mem n)) target) (= (wal/valid-frame? bad) false)))
+      [(l/obtain [hid hbad] := hcond)
+       (l/simp [hid hbad])
+       (l/rw [(wal-recover-term-vote-self (:disk n) bad junk hbad)])
+       (l/cases n)
+       (l/simp :at mem-is-disk)
+       (l/simp [mem-is-disk])]
+      [(l/simp [hcond])]]}))
+
 (l/deflemma sys-step-wal-recover-node-ok
-  "WAL recovery from a node's durable snapshot + arbitrary torn/corrupted tail
-  frames (`bad :: junk`) restores exact `:disk` state (which equals `:mem` under
-  `node-ok?`), preserving `node-ok?`."
+  "WAL recovery from a node's durable snapshot + two REAL valid encoded WAL
+  frames (`term-record`, `vote-record`) + arbitrary torn/corrupted tail
+  frames (`bad :: junk`) preserves `node-ok?`, id, and sent."
   [[ids [:vec :i32]] [net [:vec Message]] [n Node] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]]
   (l/given [ok (ss/node-ok? ids net n)]
     (and (ss/node-ok? ids net (sys-step-node-wal-recover n target bad junk))
        (= (:id (:mem (sys-step-node-wal-recover n target bad junk))) (:id (:mem n)))
        (= (:sent (sys-step-node-wal-recover n target bad junk)) (:sent n)))
-    {:uses [stor/wal-torn-tail-ignored-lemma]
+    {:uses [sys-step-wal-recover-eq]
    :proof
-   [(l/have mem-is-disk (= (:mem n) (:disk n)) := (And/left (And/left ok)))
-    (l/have hrec (= {:mem (:disk n) :disk (:disk n) :sent (:sent n)} n)
-      := (by (l/cases n) (l/simp :at mem-is-disk) (l/simp [mem-is-disk])))
-    (l/unfold sys-step-node-wal-recover)
-    (l/by-cases hcond (and (= (:id (:mem n)) target) (= (wal/valid-frame? bad) false)))
-    [(l/obtain [hid hbad] := hcond)
-     (l/have torn-nil (= (wal/read-valid-prefix (cons bad junk)) stor/empty-records)
-       := (by (l/have h := (stor/wal-torn-tail-ignored-lemma stor/empty-frames bad junk
-                             (by (l/simp [stor/empty-frames stor/all-valid-frames?])) hbad))
-              (l/simp [stor/empty-frames stor/empty-records wal/read-valid-prefix wal/init-prefix-acc] :at [h :goal])
-              (l/exact h)))
-     (l/unfold stor/empty-records :at torn-nil)
-     (l/unfold wal/recover-from-disk wal/replay-frames)
-     (l/simp [hid hbad torn-nil wal/replay-records hrec ok])]
-    [(l/simp [hcond ok])]]}))
+   [(l/rw [(sys-step-wal-recover-eq n target bad junk (And/left (And/left ok)))])
+    (l/exact [ok rfl rfl])]}))
 
 (l/deflemma advance-commit-snapshot-config
   "advance-commit preserves snapshot-config."
@@ -461,9 +553,9 @@
     [(l/simp [hk1]) (l/exact (ss/cluster-step-inv w ids nodes (:core-action a) inv))]
     (l/by-cases hk2 (= (:kind a) :wire-deliver))
     [(l/simp [hk1 hk2])
-     (l/by-cases hv (= (wire/verify-envelope expected-token (:recipient (:frame a)) ids (:frame a)) true))
-     [(l/simp [hv]) (l/exact (ss/cluster-step-inv w ids nodes _ inv))]
-     [(l/simp [hv]) (l/exact inv)]]
+     (l/split)
+     [(l/exact (ss/cluster-step-inv w ids nodes _ inv))]
+     [(l/exact inv)]]
     (l/by-cases hk3 (= (:kind a) :pre-vote))
     [(l/simp [hk1 hk2 hk3])
      (l/exact (map-preserves-cluster-inv ids nodes (fn [n] (sys-step-node-pre-vote n (:node a) (:msg a)))
@@ -712,15 +804,26 @@
   (assoc d :kind :deliver))
 (l/defschema deliver-dyn-action [[d DynAction]] DynAction)
 
+(defn dyn-wire-deliver-ok? [universe expected-token nodes fr da]
+  (let [net (s/network nodes)
+        pick (:pick da)]
+    (and (< pick (count net))
+         (= (:msg fr) (nth net pick))
+         (wire/verify-envelope expected-token (:recipient fr) universe fr))))
+(l/defschema dyn-wire-deliver-ok?
+  [[universe [:vec :i32]] [expected-token :nat] [nodes [:vec Node]] [fr WireFrame] [da DynAction]]
+  :bool)
+
 (defn dyn-sys-step [universe expected-token nodes a]
   (case (:kind a)
     :dyn-core
     (m/dyn-cluster-step nodes (:dyn-action a))
 
     :dyn-wire-deliver
-    (let [fr (:frame a)]
-      (if (wire/verify-envelope expected-token (:recipient fr) universe fr)
-        (m/dyn-cluster-step nodes (deliver-dyn-action (:dyn-action a)))
+    (let [fr (:frame a)
+          da (deliver-dyn-action (:dyn-action a))]
+      (if (dyn-wire-deliver-ok? universe expected-token nodes fr da)
+        (m/dyn-cluster-step nodes da)
         nodes))
 
     nodes))
@@ -740,95 +843,94 @@
   [[universe [:vec :i32]] [init [:vec :i32]] [expected-token :nat] [actions [:vec DynSysAction]]]
   [:vec Node])
 
-(defn dyn-wire-action-step [universe expected-token acc a]
-  (case (:kind a)
-    :dyn-core
-    (conj acc (:dyn-action a))
-
-    :dyn-wire-deliver
-    (let [fr (:frame a)]
-      (if (wire/verify-envelope expected-token (:recipient fr) universe fr)
-        (conj acc (deliver-dyn-action (:dyn-action a)))
-        acc))
-
-    acc))
-(l/defschema dyn-wire-action-step
-  [[universe [:vec :i32]] [expected-token :nat] [acc [:vec DynAction]] [a DynSysAction]]
-  [:vec DynAction])
-
 (defn empty-dyn-actions []
   [])
 (l/defschema empty-dyn-actions [] [:vec DynAction])
 
-(defn filter-dyn-wire-actions [universe expected-token actions]
-  (reduce (fn [acc a] (dyn-wire-action-step universe expected-token acc a))
-          (empty-dyn-actions)
-          actions))
-(l/defschema filter-dyn-wire-actions
-  [[universe [:vec :i32]] [expected-token :nat] [actions [:vec DynSysAction]]]
-  [:vec DynAction])
+(defn cons-dyn-action [a ys]
+  (into [a] ys))
+(l/defschema cons-dyn-action [[a DynAction] [ys [:vec DynAction]]] [:vec DynAction])
 
-(l/deflemma filter-dyn-wire-append
-  "Folding `dyn-wire-action-step` from prefix `p` equals `p ++ filter-dyn-wire-actions`."
-  [[xs [:vec DynSysAction]] [universe [:vec :i32]] [expected-token :nat] [p [:vec DynAction]]]
-  (= (reduce (fn [b x] (dyn-wire-action-step universe expected-token b x)) p xs)
-     (concat p (filter-dyn-wire-actions universe expected-token xs)))
+(l/deflemma dyn-sys-step-one
+  "Single-step case characterization of `dyn-sys-step`: either executes one
+  `m/dyn-cluster-step` (for `:dyn-core`, or for `:dyn-wire-deliver` when
+  `(:msg fr)` matches the exact network message and passes `wire/verify-envelope`),
+  or leaves `(nodes, w)` unchanged."
+  [[universe [:vec :i32]] [expected-token :nat] [nodes [:vec Node]] [a DynSysAction] [w :world]]
+  (or (and (= (l/result w (dyn-sys-step universe expected-token nodes a)) nodes)
+           (= (l/after w (dyn-sys-step universe expected-token nodes a)) w))
+      (l/exists [da DynAction]
+        (and (= (l/result w (dyn-sys-step universe expected-token nodes a))
+                (l/result w (m/dyn-cluster-step nodes da)))
+             (= (l/after w (dyn-sys-step universe expected-token nodes a))
+                (l/after w (m/dyn-cluster-step nodes da))))))
   {:proof
-   [(l/unfold filter-dyn-wire-actions)
-    (l/induction xs :generalizing [p]
-      (:nil (l/simp [empty-dyn-actions]))
-      (:cons [x tl ih]
-        (l/simp :only [List/foldl])
-        (l/rw [(ih (dyn-wire-action-step universe expected-token p x))
-               (ih (dyn-wire-action-step universe expected-token (empty-dyn-actions) x))])
-        (l/unfold dyn-wire-action-step empty-dyn-actions)
-        (l/by-cases c1 (= (:kind x) :dyn-core))
-        [(l/simp [c1 List/append-assoc])]
-        (l/by-cases c2 (= (:kind x) :dyn-wire-deliver))
-        [(l/simp [c1 c2])
-         (l/by-cases cv (= (wire/verify-envelope expected-token (:recipient (:frame x)) universe (:frame x)) true))
-         [(l/simp [cv List/append-assoc])]
-         [(l/simp [cv])]]
-        [(l/simp [c1 c2])]))]})
+   [(l/unfold dyn-sys-step)
+    (l/by-cases h1 (= (:kind a) :dyn-core))
+    [(l/simp [h1])
+     (l/right)
+     (l/refine [(:dyn-action a) [rfl rfl]])]
+    (l/by-cases h2 (= (:kind a) :dyn-wire-deliver))
+    [(l/simp [h1 h2])
+     (l/by-cases hg (= (dyn-wire-deliver-ok? universe expected-token nodes (:frame a) (deliver-dyn-action (:dyn-action a))) true))
+     [(l/simp [hg])
+      (l/right)
+      (l/refine [(deliver-dyn-action (:dyn-action a)) [rfl rfl]])]
+     [(l/simp [hg])]]
+    [(l/simp [h1 h2])]]})
 
-(l/deflemma dyn-sys-simulates-filtered
-  "Running `dyn-sys-run-from` over mixed dynamic + wire-authenticated actions
-  produces the exact same cluster state as `m/run-dyn-from` on the filtered
-  valid actions, with filtered length <= input length."
+(defn cons-dyn-sys [a tl]
+  (into [a] tl))
+(l/defschema cons-dyn-sys [[a DynSysAction] [tl [:vec DynSysAction]]] [:vec DynSysAction])
+
+(l/deflemma dyn-sys-exists-filtered
+  "For ANY sequence `actions` of mixed dynamic + wire-authenticated actions
+  (where `:dyn-wire-deliver` requires `(:msg fr)` to equal the exact network
+  message `(nth (s/network nodes) pick)` AND pass `raft.wire/verify-envelope`),
+  there exists a dynamic action sequence `ys` with `len ys <= len actions`
+  producing the exact same cluster state."
   [[actions [:vec DynSysAction]] [universe [:vec :i32]] [expected-token :nat]
    [nodes [:vec Node]] [w :world]]
-  (and (= (l/result w (dyn-sys-run-from universe expected-token nodes actions))
-          (l/result w (m/run-dyn-from nodes (filter-dyn-wire-actions universe expected-token actions))))
-       (<= (l/len (filter-dyn-wire-actions universe expected-token actions)) (l/len actions)))
-  {:uses [filter-dyn-wire-append]
+  (l/exists [ys [:vec DynAction]]
+    (and (= (l/result w (dyn-sys-run-from universe expected-token nodes actions))
+            (l/result w (m/run-dyn-from nodes ys)))
+         (<= (l/len ys) (l/len actions))))
+  {:uses [dyn-sys-step-one]
    :proof
    [(l/induction actions :generalizing [nodes w]
-      (:nil (l/simp [dyn-sys-run-from m/run-dyn-from filter-dyn-wire-actions empty-dyn-actions]))
+      (:nil
+        (l/refine [(empty-dyn-actions) (by (l/simp [dyn-sys-run-from m/run-dyn-from empty-dyn-actions]))]))
       (:cons [a tl ih]
-        (l/unfold dyn-sys-run-from m/run-dyn-from filter-dyn-wire-actions)
-        (l/simp :only [List/foldl])
-        (l/rw [(filter-dyn-wire-append tl universe expected-token (dyn-wire-action-step universe expected-token (empty-dyn-actions) a))])
-        (l/unfold dyn-sys-step dyn-wire-action-step empty-dyn-actions)
-        (l/by-cases h1 (= (:kind a) :dyn-core))
-        [(l/simp [h1])
-         (l/obtain [heq hle] := (ih _ _))
-         (l/unfold dyn-sys-run-from m/run-dyn-from :at heq)
-         (l/refine [heq (by l/omega)])]
-        (l/by-cases h2 (= (:kind a) :dyn-wire-deliver))
-        [(l/simp [h1 h2])
-         (l/by-cases hv (= (wire/verify-envelope expected-token (:recipient (:frame a)) universe (:frame a)) true))
-         [(l/simp [hv])
-          (l/obtain [heq hle] := (ih _ _))
-          (l/unfold dyn-sys-run-from m/run-dyn-from :at heq)
-          (l/refine [heq (by l/omega)])]
-         [(l/simp [hv])
-          (l/obtain [heq hle] := (ih nodes w))
-          (l/unfold dyn-sys-run-from m/run-dyn-from :at heq)
-          (l/refine [heq (by l/omega)])]]
-        [(l/simp [h1 h2])
-         (l/obtain [heq hle] := (ih nodes w))
-         (l/unfold dyn-sys-run-from m/run-dyn-from :at heq)
-         (l/refine [heq (by l/omega)])]))]})
+        (l/have hcons
+          (= (l/result w (dyn-sys-run-from universe expected-token nodes (cons-dyn-sys a tl)))
+             (l/result (l/after w (dyn-sys-step universe expected-token nodes a))
+                       (dyn-sys-run-from universe expected-token
+                                         (l/result w (dyn-sys-step universe expected-token nodes a)) tl)))
+          := (by (l/unfold dyn-sys-run-from cons-dyn-sys)
+                 (l/simp :only [List/singleton-append List/foldl])))
+        (l/unfold cons-dyn-sys :at hcons)
+        (l/simp :only [List/singleton-append] :at hcons)
+        (l/have hst := (dyn-sys-step-one universe expected-token nodes a w))
+        (l/cases hst
+          (:inl [hnoop]
+            (l/obtain [hr hw] := hnoop)
+            (l/obtain [ys [heq hle]] := (ih nodes w))
+            (l/rw [hr hw] :at hcons)
+            (l/refine [ys [(Eq/trans hcons heq) (by (l/simp) l/omega)]]))
+          (:inr [hact]
+            (l/obtain [da [hr hw]] := hact)
+            (l/obtain [ys [heq hle]] := (ih (l/result w (m/dyn-cluster-step nodes da))
+                                            (l/after w (m/dyn-cluster-step nodes da))))
+            (l/rw [hr hw] :at hcons)
+            (l/have hcons2
+              (= (l/result w (m/run-dyn-from nodes (cons-dyn-action da ys)))
+                 (l/result (l/after w (m/dyn-cluster-step nodes da))
+                           (m/run-dyn-from (l/result w (m/dyn-cluster-step nodes da)) ys)))
+              := (by (l/unfold m/run-dyn-from cons-dyn-action)
+                     (l/simp :only [List/singleton-append List/foldl])))
+            (l/refine [(cons-dyn-action da ys)
+                       [(Eq/trans hcons (Eq/trans heq (Eq/symm hcons2)))
+                        (by (l/unfold cons-dyn-action) (l/simp) l/omega)]])))))]})
 
 (defn dyn-safety-ok? [nodes]
   (and (s/leaders-agree? nodes)
@@ -840,14 +942,14 @@
   [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [expected-token :nat] [actions [:vec DynSysAction]]]
   (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (l/len actions) 2147483647)]
     (= (dyn-safety-ok? (l/result w (dyn-sys-run-cluster universe init expected-token actions))) true)
-    {:uses [dyn-sys-simulates-filtered]
+    {:uses [dyn-sys-exists-filtered]
    :proof
    [(l/unfold dyn-safety-ok? dyn-sys-run-cluster)
-    (l/obtain [heq hle] := (dyn-sys-simulates-filtered actions universe expected-token (m/boot-dyn universe init) w))
-    (l/have hshort (< (l/len (filter-dyn-wire-actions universe expected-token actions)) 2147483647)
+    (l/obtain [ys [heq hle]] := (dyn-sys-exists-filtered actions universe expected-token (m/boot-dyn universe init) w))
+    (l/have hshort (< (l/len ys) 2147483647)
       := (by l/omega))
     (l/obtain [G lid L inv] :=
-      (ms/run-dyn-cluster-inv w universe init (filter-dyn-wire-actions universe expected-token actions) ok hshort))
+      (ms/run-dyn-cluster-inv w universe init ys ok hshort))
     (l/unfold m/run-dyn-cluster :at inv)
     (l/rw [heq])
     (l/simp [(ms/dyn-leaders-agree-of universe init _ _ G lid L inv)

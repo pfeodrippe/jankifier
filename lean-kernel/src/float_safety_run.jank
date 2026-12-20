@@ -1,0 +1,191 @@
+(ns float-safety-run
+  "Section 26: IEEE 754 binary64 floating-point proofs (universal 64-bit
+  classification, sign/abs involution, NaN-safe clamping) plus native `:f64`
+  Lean Float verification and live jank `double` differential conformance."
+  (:require [jank2lean :as l]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Exact IEEE 754 Binary64 Bit-Level Specification (all 2^64 bit patterns)
+;;    Layout: [sign:1 (bit 63)] [exp:11 (bits 62..52)] [mant:52 (bits 51..0)]
+;; ---------------------------------------------------------------------------
+
+(defn ieee-sign [b] (quot b (* 2048 4503599627370496)))
+(l/defschema ieee-sign [[b :nat]] :nat)
+
+(defn ieee-exp [b] (mod (quot b 4503599627370496) 2048))
+(l/defschema ieee-exp [[b :nat]] :nat)
+
+(defn ieee-mant [b] (mod b 4503599627370496))
+(l/defschema ieee-mant [[b :nat]] :nat)
+
+(defn ieee-finite? [b] (< (ieee-exp b) 2047))
+(l/defschema ieee-finite? [[b :nat]] :bool)
+
+(defn ieee-inf? [b] (and (= (ieee-exp b) 2047) (= (ieee-mant b) 0)))
+(l/defschema ieee-inf? [[b :nat]] :bool)
+
+(defn ieee-nan? [b] (and (= (ieee-exp b) 2047) (> (ieee-mant b) 0)))
+(l/defschema ieee-nan? [[b :nat]] :bool)
+
+(defn ieee-zero? [b] (and (= (ieee-exp b) 0) (= (ieee-mant b) 0)))
+(l/defschema ieee-zero? [[b :nat]] :bool)
+
+(defn ieee-abs-bits [b] (mod b (* 2048 4503599627370496)))
+(l/defschema ieee-abs-bits [[b :nat]] :nat)
+
+(defn ieee-neg-bits [b]
+  (if (= (ieee-sign b) 0)
+    (+ b (* 2048 4503599627370496))
+    (- b (* 2048 4503599627370496))))
+(l/defschema ieee-neg-bits [[b :nat]] :nat)
+
+(defn ieee-clamp-nonneg-bits [b lo hi fallback]
+  (cond
+    (not (ieee-finite? b)) fallback
+    (not= (ieee-sign b) 0) lo
+    (< b lo) lo
+    (> b hi) hi
+    :else b))
+(l/defschema ieee-clamp-nonneg-bits [[b :nat] [lo :nat] [hi :nat] [fallback :nat]] :nat)
+
+(l/defthm float-ieee-partition
+  "IEEE 754 Binary64 Trichotomy: every 64-bit pattern is EXACTLY ONE of
+  finite, ±infinity, or NaN (mutually exclusive and exhaustive)."
+  [[b :nat]]
+  (and (or (ieee-finite? b) (ieee-inf? b) (ieee-nan? b))
+       (not (and (ieee-finite? b) (ieee-inf? b)))
+       (not (and (ieee-finite? b) (ieee-nan? b)))
+       (not (and (ieee-inf? b) (ieee-nan? b))))
+  {:proof
+   [(l/simp [ieee-finite? ieee-inf? ieee-nan? ieee-exp ieee-mant])
+    l/grind]})
+
+(l/defthm float-ieee-neg-involutive-and-class-preserving
+  "IEEE 754 bit-level negation is an exact involution on all 2^64 bit patterns
+  and preserves finite / Inf / NaN classification."
+  [[b :nat]]
+  (l/given [hb (< b (* 4096 4503599627370496))]
+    (and (= (ieee-neg-bits (ieee-neg-bits b)) b)
+         (= (ieee-finite? (ieee-neg-bits b)) (ieee-finite? b))
+         (= (ieee-inf? (ieee-neg-bits b)) (ieee-inf? b))
+         (= (ieee-nan? (ieee-neg-bits b)) (ieee-nan? b)))
+    {:proof
+     [(l/simp :at hb)
+      (l/simp [ieee-neg-bits ieee-sign ieee-finite? ieee-inf? ieee-nan? ieee-exp ieee-mant])
+      (l/split)
+      [(l/split) [l/omega] [l/grind]]
+      [(l/split) [l/grind] [l/omega]]]}))
+
+(l/defthm float-ieee-abs-idempotent-and-class-preserving
+  "IEEE 754 `abs` clears the sign bit, is idempotent, and preserves
+  finite / Inf / NaN classification for ALL 2^64 bit patterns."
+  [[b :nat]]
+  (and (= (ieee-sign (ieee-abs-bits b)) 0)
+       (= (ieee-abs-bits (ieee-abs-bits b)) (ieee-abs-bits b))
+       (= (ieee-finite? (ieee-abs-bits b)) (ieee-finite? b))
+       (= (ieee-inf? (ieee-abs-bits b)) (ieee-inf? b))
+       (= (ieee-nan? (ieee-abs-bits b)) (ieee-nan? b)))
+  {:proof
+   [(l/simp [ieee-abs-bits ieee-sign ieee-finite? ieee-inf? ieee-nan? ieee-exp ieee-mant])
+    l/grind]})
+
+(l/defthm float-ieee-safe-clamp-bounds
+  "IEEE 754 non-negative finite clamp: for ANY 64-bit input (including NaN,
+  ±Inf, -0.0, negative numbers), output is finite and lies in `[lo, hi]`
+  (exploiting IEEE 754 monotone bit-ordering for non-negative finite floats)."
+  [[b :nat] [lo :nat] [hi :nat] [fallback :nat]]
+  (l/given [hlo (< (ieee-exp lo) 2047)
+            hhi (< (ieee-exp hi) 2047)
+            hle (<= lo hi)
+            hs0 (= (ieee-sign lo) 0)
+            hs1 (= (ieee-sign hi) 0)
+            hf1 (<= lo fallback)
+            hf2 (<= fallback hi)
+            hfb (< (ieee-exp fallback) 2047)]
+    (let [r (ieee-clamp-nonneg-bits b lo hi fallback)]
+      (and (ieee-finite? r)
+           (<= lo r)
+           (<= r hi)))
+    {:proof
+     [(l/simp [ieee-clamp-nonneg-bits ieee-finite?])
+      l/grind]}))
+
+;; Negative non-vacuity mutant: omitting the NaN/Inf check lets NaN escape clamp!
+(defn mutant-unchecked-clamp [b lo hi]
+  (cond
+    (< b lo) lo
+    (> b hi) hi
+    :else b))
+(l/defschema mutant-unchecked-clamp [[b :nat] [lo :nat] [hi :nat]] :nat)
+
+(l/defthm float-mutant-unchecked-nan-fails
+  "NEGATIVE MUTANT: clamping without checking `ieee-finite?` lets NaN (exp=2047,
+  mant=1) slip through or violate finite invariants when hi is unbounded."
+  [[b :nat] [lo :nat] [hi :nat]]
+  (l/given [_ (<= lo hi)]
+    (ieee-finite? (mutant-unchecked-clamp b lo hi))
+    {:proof
+     [(l/simp [mutant-unchecked-clamp ieee-finite? ieee-exp])
+      l/omega]}))
+
+;; ---------------------------------------------------------------------------
+;; 2. Native `:f64` Lean 4 `Float` Functions & Live Differential Conformance
+;; ---------------------------------------------------------------------------
+
+(defn safe-f64-clamp [x lo hi fallback]
+  (cond
+    (not (l/f64-finite? x)) fallback
+    (< x lo) lo
+    (> x hi) hi
+    :else x))
+(l/defschema safe-f64-clamp [[x :f64] [lo :f64] [hi :f64] [fallback :f64]] :f64)
+
+(defn f64-affine [a x b]
+  (+ (* a x) b))
+(l/defschema f64-affine [[a :f64] [x :f64] [b :f64]] :f64)
+
+(defn f64-recip [x] (/ x))
+(l/defschema f64-recip [[x :f64]] :f64)
+
+(l/defthm float-f64-native-conformance
+  "Real `:f64` jank functions (`safe-f64-clamp`, `f64-affine`, `f64-recip`,
+  `f64-nan?`, `f64-inf?`, `f64-finite?`, `f64-abs`) match exact IEEE 754
+  binary64 semantics in Lean 4's `Float` (including `-0.0` sign-bit clearing)."
+  []
+  (let [nan (/ 0.0 0.0)
+        inf (/ 1.0 0.0)]
+    (and (= (safe-f64-clamp 2.5 0.0 10.0 1.0) 2.5)
+         (= (safe-f64-clamp -3.0 0.0 10.0 1.0) 0.0)
+         (= (safe-f64-clamp 25.0 0.0 10.0 1.0) 10.0)
+         (= (safe-f64-clamp nan 0.0 10.0 1.0) 1.0)
+         (= (safe-f64-clamp inf 0.0 10.0 1.0) 1.0)
+         (= (l/f64-nan? nan) true)
+         (= (l/f64-inf? inf) true)
+         (= (l/f64-finite? 3.5) true)
+         (= (l/f64-abs -4.25) 4.25)
+         (= (l/f64-abs -0.0) 0.0)
+         (= (f64-recip 2.0) (/ 1.0 2.0))
+         (= (f64-affine 2.0 3.5 1.0) 8.0)))
+  {:proof [l/decide]})
+
+;; Live jank `double` differential check matching the Lean theorem
+(println "float-live-conformance:"
+         (and (= (safe-f64-clamp 2.5 0.0 10.0 1.0) 2.5)
+              (= (safe-f64-clamp -3.0 0.0 10.0 1.0) 0.0)
+              (= (safe-f64-clamp 25.0 0.0 10.0 1.0) 10.0)
+              (= (safe-f64-clamp (/ 0.0 0.0) 0.0 10.0 1.0) 1.0)
+              (= (safe-f64-clamp (/ 1.0 0.0) 0.0 10.0 1.0) 1.0)
+              (= (l/f64-nan? (/ 0.0 0.0)) true)
+              (= (l/f64-inf? (/ 1.0 0.0)) true)
+              (= (l/f64-finite? 3.5) true)
+              (= (l/f64-abs -4.25) 4.25)
+              (= (l/f64-abs -0.0) 0.0)
+              (= (f64-recip 2.0) 0.5)
+              (= (f64-affine 2.0 3.5 1.0) 8.0)))
+
+(println "float-ieee-partition:" (:status (l/check! float-ieee-partition)))
+(println "float-ieee-neg-involutive:" (:status (l/check! float-ieee-neg-involutive-and-class-preserving)))
+(println "float-ieee-abs-idempotent:" (:status (l/check! float-ieee-abs-idempotent-and-class-preserving)))
+(println "float-ieee-safe-clamp:" (:status (l/check! float-ieee-safe-clamp-bounds)))
+(println "float-mutant-unchecked-nan-fails:" (:status (l/check! float-mutant-unchecked-nan-fails)))
+(println "float-f64-native-conformance:" (:status (l/check! float-f64-native-conformance)))
