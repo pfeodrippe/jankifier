@@ -9909,21 +9909,323 @@
 (defn register-lemma!
   "Register lemma `qname` (a qualified name string) with its statement form,
   proof data and defining namespace. Optional `kind` is `:thm` or `:lemma`,
-  and optional `trust` is a set such as `#{:native}`."
+  optional `trust` is a set such as `#{:native}`, optional `effects` is a set
+  of allowed effects, and optional `spec-meta` holds proof-free human audit
+  metadata `{:doc :inputs :givens :conclusion}`."
   ([qname stmt proof ns]
-   (register-lemma! qname stmt proof ns :lemma nil nil))
+   (register-lemma! qname stmt proof ns :lemma nil nil nil))
   ([qname stmt proof ns kind]
-   (register-lemma! qname stmt proof ns kind nil nil))
+   (register-lemma! qname stmt proof ns kind nil nil nil))
   ([qname stmt proof ns kind trust]
-   (register-lemma! qname stmt proof ns kind trust nil))
+   (register-lemma! qname stmt proof ns kind trust nil nil))
   ([qname stmt proof ns kind trust effects]
+   (register-lemma! qname stmt proof ns kind trust effects nil))
+  ([qname stmt proof ns kind trust effects spec-meta]
    (let [l (merge {:name qname :stmt stmt :proof proof :ns ns :kind kind}
                   (when trust {:trust trust})
-                  (when effects {:effects effects}))]
+                  (when effects {:effects effects})
+                  (when (map? spec-meta) spec-meta))]
      (when-not (contains? (deref lemma-registry) qname)
        (swap! lemma-order conj qname))
      (swap! lemma-registry assoc qname l)
      l)))
+
+;; ---------------------------------------------------------------------------
+;; Section 24: Human-Auditable Verification Report & REPL Audit API
+;; ---------------------------------------------------------------------------
+
+(defn audit-prod-dep?
+  "True when a dependency var key represents production code rather than a
+  proof/test helper namespace."
+  [k]
+  (let [s (str k)
+        ns-part (let [idx (str/index-of s "/")] (if idx (subs s 0 idx) s))]
+    (and (not (str/includes? ns-part ".proof."))
+         (not (str/ends-with? ns-part ".proof"))
+         (not (str/ends-with? ns-part "-run"))
+         (not (str/ends-with? ns-part "_run"))
+         (not (str/starts-with? ns-part "jank2lean.")))))
+
+(defn audit-parse-assumptions
+  "Categorize a check result's `:assumptions` vector into structured TCB buckets."
+  [assumptions]
+  (reduce
+    (fn [acc a]
+      (let [s (str a)]
+        (cond
+          (str/starts-with? s "cpp-model: ")
+            (update acc :cpp-models conj (subs s (count "cpp-model: ")))
+          (str/starts-with? s "var-model: ")
+            (update acc :var-models conj (subs s (count "var-model: ")))
+          (str/starts-with? s "nil-default: ")
+            (update acc :nil-defaults conj (subs s (count "nil-default: ")))
+          (str/starts-with? s "trust: :native")
+            (assoc acc :trust-native? true)
+          (str/starts-with? s "int: ")
+            (update acc :int-notes conj (subs s (count "int: ")))
+          (or (str/includes? s "fuel") (str/includes? s "nontermination"))
+            (update acc :fuel-notes conj s)
+          :else
+            (update acc :other conj s))))
+    {:cpp-models []
+     :var-models []
+     :nil-defaults []
+     :int-notes []
+     :fuel-notes []
+     :trust-native? false
+     :other []}
+    (or assumptions [])))
+
+(defn audit-record-of
+  "Build a proof-free human audit map for registered theorem/lemma `entry`."
+  [entry]
+  (let [qname (:name entry)
+        r (get (deref named-results) qname)
+        deps (vec (sort (or (:dependencies r) [])))
+        prod-deps (vec (filter audit-prod-dep? deps))
+        helper-deps (vec (remove audit-prod-dep? deps))
+        parsed (audit-parse-assumptions (:assumptions r))]
+    {:name qname
+     :ns (:ns entry)
+     :kind (:kind entry)
+     :doc (:doc entry)
+     :inputs (or (:inputs entry) [])
+     :givens (or (:givens entry) [])
+     :conclusion (if (contains? entry :conclusion) (:conclusion entry) (:stmt entry))
+     :stmt (:stmt entry)
+     :status (if r (:status r) :unchecked)
+     :axioms (vec (or (:axioms r) []))
+     :prod-deps prod-deps
+     :helper-deps helper-deps
+     :cpp-models (:cpp-models parsed)
+     :var-models (:var-models parsed)
+     :nil-defaults (:nil-defaults parsed)
+     :int-notes (:int-notes parsed)
+     :trust-native? (:trust-native? parsed)
+     :lemmas (vec (or (:lemmas r) []))
+     :effects (vec (sort (map str (or (:effects entry) []))))
+     :elapsed-ms (:elapsed-ms r)}))
+
+(defn audit-entries
+  "Return proof-free audit records. With no argument: all registered `defthm`s
+  in declaration order. With a map (defthm/deflemma), symbol/var, or namespace
+  symbol/string: filters accordingly."
+  ([]
+   (let [reg (deref lemma-registry)]
+     (vec (keep (fn [qname]
+                  (let [e (get reg qname)]
+                    (when (and e (= (:kind e) :thm))
+                      (audit-record-of e))))
+                (deref lemma-order)))))
+  ([target]
+   (let [reg (deref lemma-registry)]
+     (cond
+       (and (map? target) (:name target))
+         (let [e (or (get reg (:name target)) target)]
+           [(audit-record-of e)])
+       (var? target)
+         (let [qname (subs (str target) 2)
+               e (get reg qname)]
+           (if e [(audit-record-of e)] []))
+       :else
+         (let [s (str target)]
+           (if-let [e (get reg s)]
+             [(audit-record-of e)]
+             (vec (keep (fn [qname]
+                          (let [e (get reg qname)]
+                            (when (and e
+                                       (= (:kind e) :thm)
+                                       (or (= (:ns e) s)
+                                           (str/starts-with? (:ns e) (str s "."))
+                                           (str/starts-with? qname s)))
+                              (audit-record-of e))))
+                        (deref lemma-order)))))))))
+
+(defn audit-fn-ref->key [fn-ref]
+  (cond
+    (var? fn-ref) (subs (str fn-ref) 2)
+    (symbol? fn-ref) (let [v (resolve fn-ref)]
+                       (if v (subs (str v) 2) (str fn-ref)))
+    :else (str fn-ref)))
+
+(defn audit-for-fn
+  "Return all checked `:ok` theorem audit records that transitively exercise `fn-ref`."
+  [fn-ref]
+  (let [k (audit-fn-ref->key fn-ref)]
+    (vec (filter (fn [rec]
+                   (and (= :ok (:status rec))
+                        (or (some (fn [d] (= d k)) (:prod-deps rec))
+                            (some (fn [d] (= d k)) (:helper-deps rec)))))
+                 (audit-entries)))))
+
+(defn audit-coverage-summary
+  "Compute a function -> proving-theorems coverage map for all checked `:ok`
+  theorems whose dependencies start with `ns-prefix`."
+  [ns-prefix]
+  (let [ok-recs (filterv (fn [rec] (= :ok (:status rec))) (audit-entries))
+        by-fn (reduce
+                (fn [acc rec]
+                  (reduce
+                    (fn [m dep]
+                      (if (and (str/starts-with? dep ns-prefix)
+                               (audit-prod-dep? dep))
+                        (update m dep (fn [xs] (conj (or xs []) (:name rec))))
+                        m))
+                    acc
+                    (:prod-deps rec)))
+                {}
+                ok-recs)]
+    {:prefix ns-prefix
+     :covered-count (count by-fn)
+     :total-ok-thms (count ok-recs)
+     :by-fn (into {} (map (fn [[k v]] [k (vec (sort (set v)))]) by-fn))}))
+
+(defn audit-tcb-summary
+  "Aggregate the full Trusted Computing Base across registered `defthm`s
+  (optionally scoped to `target`)."
+  ([] (audit-tcb-summary nil))
+  ([target]
+   (let [recs (if target (audit-entries target) (audit-entries))
+         ok-recs (filterv (fn [r] (= :ok (:status r))) recs)
+         err-recs (filterv (fn [r] (= :error (:status r))) recs)
+         unch-recs (filterv (fn [r] (= :unchecked (:status r))) recs)]
+     {:total-thms (count recs)
+      :checked-ok (count ok-recs)
+      :checked-error (count err-recs)
+      :unchecked (count unch-recs)
+      :axioms (vec (sort (set (mapcat :axioms ok-recs))))
+      :cpp-models (vec (sort (set (mapcat :cpp-models ok-recs))))
+      :var-models (vec (sort (set (mapcat :var-models ok-recs))))
+      :nil-defaults (vec (sort (set (mapcat :nil-defaults ok-recs))))
+      :trust-native-thms (vec (sort (map :name (filter :trust-native? ok-recs))))
+      :mutants (vec (sort (map :name err-recs)))})))
+
+(defn format-audit-record-md [rec]
+  (let [ins (:inputs rec)
+        givs (:givens rec)
+        pdeps (:prod-deps rec)
+        cmods (:cpp-models rec)
+        vmods (:var-models rec)
+        axs (:axioms rec)]
+    (str "### `" (:name rec) "` (" (name (:status rec))
+         (when (:elapsed-ms rec) (str ", " (:elapsed-ms rec) "ms")) ")\n\n"
+         (when (:doc rec) (str (:doc rec) "\n\n"))
+         (when (seq ins) (str "- **Inputs:** `" (pr-str ins) "`\n"))
+         (when (seq givs) (str "- **Preconditions (`l/given`):** `" (pr-str givs) "`\n"))
+         "- **Conclusion:** `" (pr-str (:conclusion rec)) "`\n"
+         (when (seq pdeps)
+           (str "- **Real production functions exercised (" (count pdeps) "):** "
+                (str/join ", " (map (fn [d] (str "`" d "`")) pdeps)) "\n"))
+         "- **Lean axioms:** `" (if (seq axs) (str/join ", " axs) "none") "`\n"
+         (when (seq cmods)
+           (str "- **C++/OS boundary stubs (`defcpp-model`):** "
+                (str/join ", " (map (fn [c] (str "`" c "`")) cmods)) "\n"))
+         (when (seq vmods)
+           (str "- **Var models (`defmodel`):** "
+                (str/join ", " (map (fn [v] (str "`" v "`")) vmods)) "\n"))
+         (when (:trust-native? rec)
+           "- **Trust opt-in:** `:native`\n")
+         "\n")))
+
+(defn format-audit-markdown
+  "Render a proof-free Markdown human audit report for `recs` and their TCB."
+  [target]
+  (let [recs (if target (audit-entries target) (audit-entries))
+        tcb (audit-tcb-summary target)
+        ok-recs (filterv (fn [r] (= :ok (:status r))) recs)
+        err-recs (filterv (fn [r] (= :error (:status r))) recs)]
+    (str "# jank2lean Proof-Free Human Audit Report\n\n"
+         "## Trusted Computing Base (TCB)\n\n"
+         "- **Proved theorems (`:ok`):** " (:checked-ok tcb) "\n"
+         "- **Negative non-vacuity mutants (`:error`):** " (:checked-error tcb) "\n"
+         "- **Unchecked:** " (:unchecked tcb) "\n"
+         "- **Lean axioms:** `" (if (seq (:axioms tcb)) (str/join ", " (:axioms tcb)) "none") "`\n"
+         "- **Active `defcpp-model` C++/OS stubs (" (count (:cpp-models tcb)) "):** "
+         (if (seq (:cpp-models tcb)) (str/join ", " (map (fn [c] (str "`" c "`")) (:cpp-models tcb))) "none") "\n"
+         "- **Active `defmodel` var models (" (count (:var-models tcb)) "):** "
+         (if (seq (:var-models tcb)) (str/join ", " (map (fn [v] (str "`" v "`")) (:var-models tcb))) "none") "\n"
+         "- **Native trust opt-ins:** "
+         (if (seq (:trust-native-thms tcb)) (str/join ", " (:trust-native-thms tcb)) "none") "\n\n"
+         "## Proved Theorems (Proof-Free Statements & Real Functions)\n\n"
+         (apply str (map format-audit-record-md ok-recs))
+         (when (seq err-recs)
+           (str "## Negative Non-Vacuity Mutants\n\n"
+                (apply str (map format-audit-record-md err-recs)))))))
+
+(defn format-audit-text
+  "Render a concise proof-free plain-text summary for REPL inspection."
+  [target]
+  (let [recs (if target (audit-entries target) (audit-entries))
+        tcb (audit-tcb-summary target)]
+    (str "=== jank2lean Audit Summary ===\n"
+         "Proved: " (:checked-ok tcb)
+         " | Mutants(:error): " (:checked-error tcb)
+         " | Unchecked: " (:unchecked tcb) "\n"
+         "Axioms: " (pr-str (:axioms tcb)) "\n"
+         "C++/OS stubs (" (count (:cpp-models tcb)) "): " (pr-str (:cpp-models tcb)) "\n"
+         "Var models (" (count (:var-models tcb)) "): " (pr-str (:var-models tcb)) "\n\n"
+         (str/join
+           "\n"
+           (map (fn [rec]
+                  (str "[" (name (:status rec)) "] " (:name rec)
+                       (when (:doc rec) (str "\n  doc: " (first (str/split-lines (:doc rec)))))
+                       (when (seq (:inputs rec)) (str "\n  inputs: " (pr-str (:inputs rec))))
+                       (when (seq (:givens rec)) (str "\n  given: " (pr-str (:givens rec))))
+                       "\n  concl: " (pr-str (:conclusion rec))
+                       "\n  prod-fns (" (count (:prod-deps rec)) "): " (pr-str (:prod-deps rec))
+                       (when (seq (:cpp-models rec)) (str "\n  cpp-models: " (pr-str (:cpp-models rec))))
+                       (when (seq (:var-models rec)) (str "\n  var-models: " (pr-str (:var-models rec))))))
+                recs)))))
+
+(defn json-escape [s]
+  (-> (str s)
+      (str/replace "\\" "\\\\")
+      (str/replace "\"" "\\\"")
+      (str/replace "\n" "\\n")
+      (str/replace "\r" "\\r")
+      (str/replace "\t" "\\t")))
+
+(defn json-str [x]
+  (cond
+    (nil? x) "null"
+    (true? x) "true"
+    (false? x) "false"
+    (number? x) (str x)
+    (string? x) (str "\"" (json-escape x) "\"")
+    (keyword? x) (str "\"" (json-escape (name x)) "\"")
+    (vector? x) (str "[" (str/join "," (map json-str x)) "]")
+    (map? x) (str "{"
+                  (str/join ","
+                            (map (fn [[k v]]
+                                   (str (json-str (if (keyword? k) (name k) (str k)))
+                                        ":" (json-str v)))
+                                 x))
+                  "}")
+    :else (json-str (pr-str x))))
+
+(defn audit-export-json
+  "Return a single-line JSON array string of all checked `defthm` audit records
+  (proof-free) in this session, for CI report synthesis."
+  []
+  (let [checked (filterv (fn [r] (not= :unchecked (:status r))) (audit-entries))
+        rows (mapv (fn [rec]
+                     {:name (:name rec)
+                      :ns (:ns rec)
+                      :doc (or (:doc rec) "")
+                      :inputs (pr-str (:inputs rec))
+                      :givens (pr-str (:givens rec))
+                      :conclusion (pr-str (:conclusion rec))
+                      :status (name (:status rec))
+                      :axioms (:axioms rec)
+                      :prod_deps (:prod-deps rec)
+                      :helper_deps (:helper-deps rec)
+                      :cpp_models (:cpp-models rec)
+                      :var_models (:var-models rec)
+                      :nil_defaults (:nil-defaults rec)
+                      :trust_native (boolean (:trust-native? rec))
+                      :elapsed_ms (or (:elapsed-ms rec) 0)})
+                   checked)]
+    (json-str rows)))
 
 (defn thms-in-ns
   "All registered `defthm` entries in namespace `ns-str`, in declaration order."
@@ -11797,7 +12099,13 @@
                                                  (map (fn [w] (str "int: " w))
                                                       (sort (deref int-notes)))
                                                  (map (fn [w] (str "cpp-model: " w))
-                                                      (sort (deref cpp-model-notes)))))
+                                                      (sort (deref cpp-model-notes)))
+                                                 (let [vms (deref var-models)
+                                                       dset (set deps)]
+                                                   (sort (keep (fn [[orig model]]
+                                                                 (when (contains? dset model)
+                                                                   (str "var-model: " orig " -> " model)))
+                                                               vms)))))
                             :model-source model-source
                             :namespace ns-name
                             :theorem (str ns-name ".jank_proved")

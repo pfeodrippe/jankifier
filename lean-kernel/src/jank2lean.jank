@@ -454,33 +454,46 @@
                                (list 'jank2lean/implies pred acc))
                              c
                              (reverse (or given-pairs []))))
-        [stmt names]
+        [stmt names inputs-meta givens-meta]
         (if sig?
           (let [sig (validate-sig what (first args))
                 concl (wrap-given (expand-statement-sugar concl-raw))
                 sig-expanded (mapv (fn [[n t]]
                                      [n (if (seq? t) (expand-statement-sugar t) t)])
                                    sig)
+                sig-inputs (vec (filter (fn [[_ t]] (not (seq? t))) sig))
+                sig-hyps (vec (filter (fn [[_ t]] (seq? t)) sig))
+                raw-given-pairs (when given?
+                                  (vec (map vec (partition 2 (second body0)))))
                 sig-names (vec (mapcat (fn [[n t]]
                                          (if (contains? #{:i8 :i16 :i64 :isize :u8 :u16 :u32 :u64 :usize} t)
                                            [n (symbol (str "__range_" (name n)))]
                                            [n]))
                                        sig-expanded))]
             [(signature->statement sig-expanded concl)
-             (into sig-names (map first (or given-pairs [])))])
+             (into sig-names (map first (or given-pairs [])))
+             sig-inputs
+             (into sig-hyps (or raw-given-pairs []))])
           [(wrap-given (expand-statement-sugar concl-raw))
-           (mapv first (or given-pairs []))])]
+           (mapv first (or given-pairs []))
+           []
+           (if given? (vec (map vec (partition 2 (second body0)))) [])])]
     {:doc doc
      :stmt stmt
      :opts opts
-     :names names}))
+     :names names
+     :inputs inputs-meta
+     :givens givens-meta
+     :conclusion concl-raw}))
 
 (defn lemma-def
   "Code defining lemma/thm var `name`: shared by deflemma and defthm. `names`
   are the signature's names, introduced first."
   ([name doc stmt opts names]
-   (lemma-def name doc stmt opts names :lemma))
+   (lemma-def name doc stmt opts names :lemma nil))
   ([name doc stmt opts names kind]
+   (lemma-def name doc stmt opts names kind nil))
+  ([name doc stmt opts names kind spec-meta]
    (let [by (or (get opts :proof) (get opts :by) 'jank2lean/auto)
          steps (concat (when (seq names) [(cons 'jank2lean/intro names)])
                        (if (vector? by) by [by]))
@@ -492,7 +505,8 @@
                                                     :jank2lean/kind kind}
                                        (if doc {:doc doc} {})))
            (list 'jank2lean.runtime/register-lemma!
-                 (str *ns* "/" name) (list 'quote stmt) proof (str *ns*) kind trust effects)))))
+                 (str *ns* "/" name) (list 'quote stmt) proof (str *ns*) kind trust effects
+                 (list 'quote spec-meta))))))
 
 (defn signature-binders
   "A canonical vector-pair signature `[[name type] ...]` as flat `[name type ...]`
@@ -962,12 +976,13 @@
 
 (defmacro deflemma
   "Define a named lemma, proved once per check and referred to by name.
-  Uses canonical vector-pair binders `[[x Node] [y :i32]]` (with optional
-  named hypotheses `[h (pred x)]`), conclusion, and optional trailing map
+  Uses canonical vector-pair binders `[[x Node] [y :i32]]`, optional lexical
+  `(l/given [h (pred x)] concl {:proof [...]})`, and optional trailing map
   `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
   [name & args]
-  (let [{:keys [doc stmt opts names]} (lemma-parts "deflemma" args)]
-    (lemma-def name doc stmt opts names :lemma)))
+  (let [{:keys [doc stmt opts names inputs givens conclusion]} (lemma-parts "deflemma" args)]
+    (lemma-def name doc stmt opts names :lemma
+               {:doc doc :inputs inputs :givens givens :conclusion conclusion})))
 
 (def auto
   "The default proof: introduce the binders, then try rfl, decide, omega,
@@ -988,12 +1003,13 @@
     (check! pipeline-preserves-safety-fields)
     (check-ns!)   ;; check every defthm in the current namespace
 
-  Uses canonical vector-pair binders `[[x T] [y U]]` (with optional named
-  hypotheses `[h (pred x)]`), conclusion, and optional trailing options map
-  `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
+  Uses canonical vector-pair binders `[[x T] [y U]]`, optional lexical
+  `(l/given [h (pred x)] concl {:proof [...]})`, and optional trailing options
+  map `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
   [name & args]
-  (let [{:keys [doc stmt opts names]} (lemma-parts "defthm" args)]
-    (lemma-def name doc stmt opts names :thm)))
+  (let [{:keys [doc stmt opts names inputs givens conclusion]} (lemma-parts "defthm" args)]
+    (lemma-def name doc stmt opts names :thm
+               {:doc doc :inputs inputs :givens givens :conclusion conclusion})))
 
 (defn check!
   "Check a theorem defined with `defthm` (or a `deflemma`). Returns the
@@ -1164,6 +1180,55 @@
   "True when a theorem result map has status :ok."
   [result]
   (= :ok (:status result)))
+
+;; ---------------------------------------------------------------------------
+;; Human-Auditable Verification & REPL Audit API (Section 24)
+;; ---------------------------------------------------------------------------
+
+(defn audit
+  "Return proof-free human audit records (statement, inputs, `l/given`
+  preconditions, conclusion, transitive real production functions exercised,
+  C++/OS stubs, var models, Lean axioms, status) — ZERO proof tactics.
+  Call `(l/audit)` for all `defthm`s, `(l/audit 'some.ns)` for a namespace,
+  or `(l/audit my-thm)` for one theorem."
+  ([] (runtime/audit-entries))
+  ([target] (runtime/audit-entries target)))
+
+(defn audit-fn
+  "Return all checked `:ok` theorem audit records that transitively exercise
+  production function `fn-ref` (symbol, var, or string like `'raft.server/handle!`)."
+  [fn-ref]
+  (runtime/audit-for-fn fn-ref))
+
+(defn audit-coverage
+  "Return `{:prefix :covered-count :total-ok-thms :by-fn {fn-key [thms...]}}`
+  for all checked `:ok` theorems covering production functions starting with `ns-prefix`."
+  [ns-prefix]
+  (runtime/audit-coverage-summary ns-prefix))
+
+(defn audit-tcb
+  "Aggregate the full Trusted Computing Base (Lean axioms, active `defcpp-model`
+  C++/OS stubs, active `defmodel` var models, nil defaults, `:native` trust
+  opt-ins, and negative non-vacuity mutants) across checked theorems."
+  ([] (runtime/audit-tcb-summary))
+  ([target] (runtime/audit-tcb-summary target)))
+
+(defn print-audit
+  "Print a concise proof-free human audit summary in the REPL."
+  ([] (println (runtime/format-audit-text nil)))
+  ([target] (println (runtime/format-audit-text target))))
+
+(defn audit-markdown
+  "Return a proof-free Markdown audit report string (for human review or docs)."
+  ([] (runtime/format-audit-markdown nil))
+  ([target] (runtime/format-audit-markdown target)))
+
+(defn audit-export-json
+  "Return a single-line JSON array of all checked `defthm` proof-free audit
+  records in this session (consumed by `tools/prove-parallel.py` to generate
+  `AUDIT_REPORT.md`)."
+  []
+  (runtime/audit-export-json))
 
 ;; ---------------------------------------------------------------------------
 ;; Proof macros. Each expands to ordinary jank data.

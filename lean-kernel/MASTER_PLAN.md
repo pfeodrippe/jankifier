@@ -1531,25 +1531,17 @@ Closed all 55 remaining uncovered `raft.*` production functions via general `jan
 
 ---
 
-## 24. Human-Auditable Verification Report & REPL Audit API (`l/audit`, `AUDIT_REPORT.md`) — Planned
+## 24. Human-Auditable Verification Report & REPL Audit API (`l/audit`, `AUDIT_REPORT.md`) — **Done**
 
-Give humans a single proof-free place (both interactively in the REPL and auto-generated on every CI run) to audit **what is actually proved**, **which real production functions are exercised**, **what assumptions/stubs/axioms are trusted**, and **what gaps or mutants exist** — without ever having to read proof scripts:
+Implemented a single proof-free audit layer (both interactively in the REPL and auto-generated on every CI run) so humans can inspect **what is actually proved**, **which real production functions are exercised**, **what assumptions/stubs/axioms are trusted**, and **what negative non-vacuity mutants exist** — with zero proof script noise:
 
 1. **REPL Audit API (`src/jank2lean.jank`, `src/jank2lean/runtime.jank`):**
-   - Record rich per-theorem audit metadata automatically on every `l/check!` (`:name`, `:ns`, `:doc`, `:inputs`, `:preconditions`, `:conclusion`, `:status`, `:axioms`, `:assumptions`, `:real-deps` split into production vars vs. proof helpers, `:cpp-models`, `:var-models`, `:elapsed-ms`).
-   - Expose clean Clojure-native REPL inspection functions:
-     - `(l/audit)` / `(l/audit 'raft.proof.system-safety)` / `(l/audit #'some-thm)`: returns structured proof-free theorem audit records (statement, real functions transitively called, C++/OS stubs, axioms, assumptions).
-     - `(l/audit-fn 'raft.server/handle!)` / `(l/audit-coverage "raft.")`: shows every theorem covering a given production function, plus any uncovered functions.
-     - `(l/audit-tcb)`: aggregates the full Trusted Computing Base — every active `l/defcpp-model`, `l/defmodel`, `nil-default`, fuel bound, and Lean axiom across all proved theorems.
-     - `(l/print-audit ...)` / `(l/audit-markdown ...)`: formats a clean human-readable summary directly in the REPL or as Markdown.
-2. **Auto-Generated Human Audit Artifact (`AUDIT_REPORT.md` via `tools/prove-parallel.py`):**
-   - Emit per-shard JSON audit records during `./tools/prove-all.sh` and automatically synthesize `lean-kernel/AUDIT_REPORT.md` grouping:
-     1. Executive TCB & Coverage Summary (axioms, zero `defmodel` on prod code, `defcpp-model` OS/C++ boundary list, coverage %, negative non-vacuity mutant count).
-     2. Production Function → Proving Theorems matrix (so a human can immediately see whether any function is untested or only weakly covered).
-     3. Proof-free Theorem Catalog grouped by subsystem (signature, `l/given` preconditions, conclusion, transitive real production functions called, assumptions/TCB — zero proof noise).
-     4. Negative Non-Vacuity Mutants Catalog (confirming every critical safety property rejects broken code).
+   - Extended `lemma-parts` → `lemma-def` → `register-lemma!` to capture proof-free spec metadata (`:doc`, `:inputs`, `:givens`, `:conclusion`), and added `"var-model: ..."` tracking alongside `"cpp-model: ..."` in `:assumptions`.
+   - Exposed `(l/audit)`, `(l/audit-fn 'raft.server/handle!)`, `(l/audit-coverage "raft.")`, `(l/audit-tcb)`, `(l/print-audit)`, `(l/audit-markdown)`, and `(l/audit-export-json)`.
+2. **Auto-Generated Human Audit Artifact (`lean-kernel/AUDIT_REPORT.md` via `tools/prove-parallel.py`):**
+   - Each shard emits `[audit-json]` and `tools/prove-parallel.py` automatically synthesizes `lean-kernel/AUDIT_REPORT.md` (Executive TCB & Coverage Summary, 460-function Production Raft Coverage Matrix, Proof-Free Theorem Catalog grouped by namespace, and Negative Non-Vacuity Mutants Catalog: `191` proved `defthm`s, `44` negative mutants).
 3. **Self-Tests (`src/audit_run.jank`):**
-   - Verify `l/audit`, `l/audit-fn`, `l/audit-tcb`, and `l/audit-markdown` detect real transitive dependencies, C++ models, axioms, and non-vacuous failures.
+   - Registered in `tools/manifest.txt` and `tools/expected-status.txt`; verified `7/7` green in `./tools/prove-all.sh --jobs 6` (`exit=0`, `checks=738`, `ok=642`, `error=96`, `values=274`, `unexpected=0`, `460/460 = 100.0%`).
 
 ---
 

@@ -133,7 +133,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Canonical DSL (`defthm`, `deflemma`, `defprop`, `defspec`, `defclaim`, `l/given`) | Supported | vector-pair typed inputs `[[x T] ...]` + lexical `(l/given [h1 (pred1 x) _ (pred2 x)] concl {:proof [...]})` + optional `{:proof [...] :by ... :uses [...] :trust ...}` map; flat sigs and flattened keyword options rejected; `src/lemma_run.jank`, `src/api_run.jank`, `src/raft/proof/refinement_safety.jank` |
 | Statement helpers (`l/prefix?`, `l/subset?`, `l/unique?`, `l/sorted?`) | Supported | with `@[simp]` lemmas; `src/track_f_run.jank` |
 | Proof tactics (`l/auto`, `l/grind`, `l/omega`, `l/simp`, `l/simp*`, `l/by-cases`, `l/rw`, `l/induction`, `l/cases`, `l/cases-on`, `l/obtain`, `l/have`, `l/given`, `l/raw-tactic`) | Supported | audited by `JankHost.lean`; `src/track_f_run.jank`, `src/jank2lean/stdlib.jank`, `src/raft/proof/refinement_safety.jank` |
-| REPL/agent inspection (`l/goals`, `l/explain`, `l/model`, `l/lean`, `l/deps`, `l/users`, `l/stale`, `l/status`, `l/proved-vars`) | Supported | structured `:reason`/`:hint` failure taxonomy + machine-verified Lean-kernel proof coverage tracking (`[lean-coverage]`); `src/inspect_run.jank`, `src/track_f_run.jank` |
+| REPL/agent inspection & human audit (`l/goals`, `l/explain`, `l/model`, `l/lean`, `l/deps`, `l/users`, `l/stale`, `l/status`, `l/proved-vars`, `l/audit`, `l/audit-fn`, `l/audit-coverage`, `l/audit-tcb`, `l/print-audit`, `l/audit-markdown`) | Supported | structured `:reason`/`:hint` failure taxonomy, machine-verified `[lean-coverage]` gate (`100.0%`), and auto-generated proof-free `AUDIT_REPORT.md`; `src/inspect_run.jank`, `src/track_f_run.jank`, `src/audit_run.jank` |
 | Lean-side counterexample search (`l/search!`) | Supported | evaluates translated model in Lean before proving; `src/raft/proof/servers_safety.jank` |
 | Content-addressed on-disk + in-memory check cache | Supported | exact-key `.key`/`.edn` cache in `target/lean-cache` + parallel shard runner (`./tools/prove-all.sh --jobs 6`) |
 | Opt-in native computation (`{:trust #{:native}}`) | Supported | `native_decide` rejected by default (`:axiom-violation`), allowed only with explicit opt-in recorded in `:assumptions`; `src/track_f_run.jank` |
@@ -185,7 +185,8 @@ theorems use only Lean's standard three axioms (`propext`, `Classical.choice`,
 ```text
 ParallelJankProve: exit=0, shards=23, jobs=6
 [lean-coverage] raft_prod_fns=460/460 (100.0%) total_proved_raft_vars=465 uncovered=0 min_gate=100.0% status=PASS
-checks=736 ok=641 error=95 values=269 known-failures=0 unexpected=0
+[audit-report] wrote AUDIT_REPORT.md (proved_defthms=191, mutants=44)
+checks=738 ok=642 error=96 values=274 known-failures=0 unexpected=0
 raft-multiprocess-chaos.sh: PASS (3 OS processes converged after SIGKILL + torn binary WAL)
 nrepl.sh live hot-reload check: PASS (runtime.jank hot-reloaded and full_coverage_cli_safety verified in-process)
 ```
