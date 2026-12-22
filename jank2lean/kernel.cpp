@@ -181,6 +181,13 @@ namespace {
       }
       return;
     }
+    /* What a do at the top holds is at the top, too. */
+    if(head->name == "do" && head->ns.empty()) {
+      for(auto rest{ form.next() }; !rest.is_nil(); rest = rest.next()) {
+        capture_form(rest.first(), code, tracked_ns, keys, only_missing);
+      }
+      return;
+    }
     if(head->name != "def" && head->name != "defn" && head->name != "defn-") {
       return;
     }
