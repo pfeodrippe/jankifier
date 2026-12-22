@@ -10,7 +10,7 @@
   :source-paths ["src" "../src"]
   :aliases {;; jank's REPL and nREPL server, with proofs: what an editor's jack-in starts.
             "repl"  ["run" "-m" "jank2lean.repl" "--"]
-            ;; lein prove FILE.jank '@run its.namespace'
+            ;; lein prove FILE.jank '@check its.namespace'
             "prove" ["run" "-m" "jank2lean.main" "--"]}
   :jank {:optimization-level 0
          :static? false}

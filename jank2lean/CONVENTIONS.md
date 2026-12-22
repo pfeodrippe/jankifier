@@ -31,7 +31,10 @@ Follow these strictly on every change.
 - **Options are ALWAYS one optional trailing map:** `{:proof [...] :by ... :uses [...] :trust ...}` (omitted when `l/auto` closes the goal).
   - Flattened keyword options (`:proof [...]` outside a map) and `:given`/`:when`/`:pre` keyword syntax are **refused**.
 - **No duplicate aliases or silent fallbacks.** Do not add compatibility fallbacks that accept rejected syntax.
-- **Proof namespaces must be REPL-friendly and side-effect free on load:** `defthm` / `deflemma` define inspectable values without executing Lean on load; expose a `(defn run-checks! [] ...)` function and invoke it via `@run <ns>` in `tools/manifest.txt` and `lein prove` — **never** create 4-line boilerplate `*_run.jank` shim files just to call `(run-checks!)`.
+- **Every proof has a name, and its result is data.** A theorem is an `l/defthm`, a lemma an `l/deflemma`, a search an `l/defsearch`: loading them runs nothing in Lean, `(l/check! name)` and `(l/check-ns!)` return maps.
+  - **No `println`, no `run-checks!`, no anonymous `l/prove!`** in proof files. `@check ns` in `tools/manifest.txt` finds every theorem and search of the namespace by itself, so none can be forgotten.
+  - **What must fail says so where it is defined:** `{:expect :error}` for a mutant, `{:expect :counterexample}` for a search. Nothing about a theorem goes in `tools/expected-status.txt`: that is for tests of running code, which print.
+  - `:expect :error` means that the proof was tried and the goal doesn't follow. A statement Lean can't read, a wrong type or a timeout isn't that, and fails the suite.
 - **Follow a REPL-driven development workflow (`lein repl`, port in `.nrepl-port`):** when iterating on jank code, schemas, specs, or proofs, stay inside a running session, re-evaluate individual forms, and use `(l/explain t)` / `(l/goals t)` to see what is left to prove, instead of restarting a cold process on every edit. Only restart when changing layers that cannot be hot-reloaded (C++ `cpp/raw` structs/functions, `kernel.cpp`, `JankHost.lean`) — and prefer making layers hot-reloadable whenever feasible. Use `./tools/prove-all.sh --jobs 6` for final full-suite verification.
 
 ## 4. Soundness, axioms, and non-vacuity

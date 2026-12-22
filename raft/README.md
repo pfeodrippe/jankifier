@@ -94,7 +94,7 @@ uses Raft needs only `src`.
 
 ## Proofs and tests
 
-- One suite: `lein prove proofs/raft/proof/crash_safety.jank '@run raft.proof.crash-safety'`
+- One suite: `lein prove proofs/raft/proof/crash_safety.jank '@check raft.proof.crash-safety'`
 - Everything: `../jank2lean/tools/prove-all.sh --jobs 6` (writes [AUDIT_REPORT.md](AUDIT_REPORT.md))
 - Real processes crashed and restarted: `./tools/raft-prod-chaos.sh` and `./tools/raft-multiprocess-chaos.sh`
 - What the proofs found: [BUGS_FOUND_BY_LEAN.md](BUGS_FOUND_BY_LEAN.md)

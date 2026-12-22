@@ -5,7 +5,7 @@ Every theorem in `lean-kernel` translates the real `raft.core` / `raft.cluster` 
 ## 1. Persist-after-send on vote replies (Election Safety / R1)
 - **Where:** `raft.server/handle!` (`:request-vote` branch).
 - **Bug:** The server originally sent the `RequestVoteResponse` before calling `persist!`. If it crashed between `send!` and `persist!`, restart loaded the old disk state (`:voted-for -1`) and allowed a second vote in the same term.
-- **How Lean caught it:** `raft-server-r1-vote` / `crash-vote-safety` could not close `vote-at?` on the post-send crash prefix; `l/search!` immediately produced a 3-node counterexample (`raft-servers-search-send-first`) electing two leaders in term 1.
+- **How Lean caught it:** `vote-reply-is-durable` / `crash-vote-safety` could not close `vote-at?` on the post-send crash prefix; `l/search!` immediately produced a 3-node counterexample (`search-send-first`) electing two leaders in term 1.
 - **Fix:** Persist state to disk before sending any reply or broadcast across every handler in `src/raft/server.jank`.
 
 ## 2. Missing follower backoff on AppendEntries rejection (Catch-up / Liveness)

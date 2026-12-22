@@ -424,7 +424,7 @@
   sig)
 
 (def theorem-options
-  #{:proof :by :uses :trust :effects})
+  #{:proof :by :uses :trust :effects :expect})
 
 (defn parse-trailing-opts
   "Parse trailing options after a theorem/lemma conclusion: either omitted
@@ -587,7 +587,8 @@
          uses (map (fn [u] (list 'jank2lean/use-lemma u u)) (get opts :uses []))
          trust (get opts :trust)
          effects (get opts :effects)
-         proof (cons 'jank2lean/tactics (concat uses (map step-code steps)))]
+         proof (cons 'jank2lean/tactics (concat uses (map step-code steps)))
+         spec-meta (assoc spec-meta :expect (get opts :expect :ok))]
      (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :lemma
                                                     :jank2lean/kind kind}
                                        (if doc {:doc doc} {})))
@@ -1094,7 +1095,7 @@
                {:doc doc :inputs inputs :givens givens :conclusion conclusion})))
 
 (defn theorem!
-  "`t`, which must be what defthm or deflemma defines."
+  "`t`, which must be what defthm, deflemma or defsearch defines."
   [t]
   (when-not (and (map? t) (contains? t :stmt))
     (throw (ex-info (str "not a theorem (what l/defthm or l/deflemma defines): " (pr-str t))
@@ -1106,23 +1107,84 @@
   result map, with :name, and records it for `(status)`. At the REPL, `explain`
   checks it too and prints what is left to prove."
   [t]
-  (runtime/check-named! (theorem! t)))
+  (if (= :search (:kind (theorem! t)))
+    (runtime/check-search! t)
+    (runtime/check-named! t)))
+
+(defn quoted [form]
+  `'~form)
+
+(defmacro defsearch
+  "A named search for values that make a statement false, to run before proving
+  it: Lean evaluates the statement on every combination of the candidates `:in`.
+
+    (defsearch a-vote-can-leave-before-it-is-saved
+      \"What sending first does.\"
+      [[st RaftState] [msg Message]]
+      (= (durable-from? st (send-first-events st msg)) true)
+      {:in {st states msg messages}
+       :expect :counterexample})
+
+  `(check! name)` answers {:status :counterexample :values {st .. msg ..}}, or
+  {:status :none-found :checked n}: no proof, as the candidates are the bound.
+  `:expect` is :none-found unless it says otherwise. What is found can be pinned
+  down too: `:witness` is the counterexample, `:index` is which combination it
+  is, and `:checked` is how many there are."
+  [name & args]
+  (let [{:keys [in expect witness index checked] :as opts} (last args)
+        options #{:in :expect :witness :index :checked}]
+    (when-not (and (map? opts) (map? in) (every? options (keys opts)))
+      (throw (ex-info (str "defsearch " name ": the last argument is a map of :in, "
+                           "{binder candidates ...}, and optionally :expect, :witness, "
+                           ":index and :checked")
+                      {:options opts})))
+    (let [{:keys [doc stmt inputs givens conclusion]} (lemma-parts "defsearch" (butlast args))
+          by-name (fn [m] (when m (into {} (map (fn [[k v]] [(quoted k) v]) m))))]
+      `(def ~(with-meta name (merge (meta name) (when doc {:doc doc})))
+         (runtime/register-search! ~(str *ns* "/" name) '~stmt ~(str *ns*)
+                                   (fn [] ~(by-name in))
+                                   ~(or expect :none-found)
+                                   (fn [] ~(into {} (remove (fn [[_ v]] (nil? v))
+                                                            {:values (by-name witness)
+                                                             :index index
+                                                             :checked checked})))
+                                   '~{:doc doc :inputs inputs :givens givens
+                                      :conclusion conclusion})))))
+
+(defn meets?
+  "Whether result `r` is what a theorem or search expects. `:expect :error` is a
+  proof that fails: it was tried, and the goal doesn't follow. A statement Lean
+  can't read, a wrong type or a timeout says nothing about the claim, so a theorem
+  that is to fail like that names it: `:expect :timeout`."
+  [expect r]
+  (case expect
+    :error (and (= (:status r) :error)
+                (contains? #{:unsolved-goals :proof-failed} (:reason r)))
+    (or (= expect (:status r)) (= expect (:reason r)))))
+
+(defn result-row
+  "What a check says of theorem or search `t`, short enough to read many: the
+  whole result, too, when it isn't what `t` expects."
+  [t]
+  (let [r (check! t)
+        row {:name (symbol (:name t)) :status (:status r)}]
+    (if (meets? (:expect t) r)
+      row
+      (merge row {:expect (:expect t)}
+             (select-keys r [:reason :values :diagnostics])))))
 
 (defn check-ns!
-  "REPL helper: check every `defthm` registered in `ns-sym` (defaults to `*ns*`)
-  in declaration order, print a concise status summary, and return the vector
-  of result maps."
+  "Check every theorem and search defined in namespace `ns-sym` (this one if
+  left out), in order: [{:name .. :status ..} ...]. One that isn't what it
+  expects (`:expect`, :ok unless a theorem says otherwise) says what it expected,
+  and why it failed; `(remove expected? (check-ns!))` is only those."
   ([] (check-ns! (str *ns*)))
-  ([ns-sym]
-   (let [ns-str (str ns-sym)
-         thms (runtime/thms-in-ns ns-str)
-         results (mapv (fn [t]
-                         (let [r (check! t)]
-                           (println (str (:name t) ": " (:status r)
-                                         (when-let [ms (:elapsed-ms r)] (str " (" ms "ms)"))))
-                           r))
-                       thms)]
-     results)))
+  ([ns-sym] (mapv result-row (runtime/thms-in-ns (str ns-sym)))))
+
+(defn expected?
+  "Whether a row of `check-ns!` is what its theorem expects."
+  [row]
+  (not (contains? row :expect)))
 
 (defmacro try-prove
   "REPL one-liner: check a theorem interactively without naming a `defthm`.

@@ -1,6 +1,7 @@
 (ns raft.proof.server-proofs
   "Proofs about raft.server itself (translated as it is, its I/O replaced by
-  the models in raft.proof.world)."
+  the models in raft.proof.world): what a node promises is on its disk before
+  anyone hears of it."
   (:require [jank2lean :as l]
             [raft.core :as core]
             [raft.server :as server]
@@ -14,23 +15,60 @@
   `(l/simp w/handle-events server/handle! w/send-model w/persist-model
            w/reset-deadline-model w/event w/model-server w/events ~@more))
 
-;; A vote request is answered by writing the vote to disk, then replying.
+(l/defthm vote-is-saved-before-the-reply
+  "A vote request is answered by writing the vote to disk, then replying."
+  [[st RaftState] [msg Message]]
+  (l/given [vote-asked (= (:type msg) :request-vote)]
+    (= (w/event-kinds st msg) [:persist :send])
+    {:proof [(unfold-server w/event-kinds vote-asked)]}))
 
-;; R1: the vote reply leaves with the vote state already on disk.
+(l/defthm vote-reply-is-durable
+  "The vote reply leaves with the vote state already on disk (R1)."
+  [[st RaftState] [msg Message]]
+  (l/given [vote-asked (= (:type msg) :request-vote)]
+    (= (w/durable-from? st (w/handle-events st msg)) true)
+    {:proof [(unfold-server w/durable-from? w/durable-step vote-asked)]}))
 
-;; The same for AppendEntries: a follower adopting a newer term (R2 resets its
-;; vote) persists before it acknowledges.
+(l/defthm append-reply-is-durable
+  "A follower that adopts a newer term, which resets its vote (R2), saves it
+  before it acknowledges."
+  [[st RaftState] [msg Message]]
+  (l/given [append-asked (= (:type msg) :append-entries)]
+    (= (w/durable-from? st (w/handle-events st msg)) true)
+    {:proof [(unfold-server w/durable-from? w/durable-step append-asked)]}))
 
-;; R1 for every message the server handles. A vote response that makes the
-;; node leader persists, then broadcasts AppendEntries to every peer (a doseq,
-;; translated as a fold); raft.proof.server-safety proves the broadcast only
-;; adds sends carrying the state just persisted. An append response after
-;; which the leader backed off persists, then sends again.
+(l/defthm every-reply-is-durable
+  "R1 for every message the server handles. A vote response that makes the node
+  leader persists, then sends AppendEntries to every peer (a doseq, translated
+  as a fold): ss/durable-broadcast says that this only adds sends of what was
+  just saved. An append response that makes the leader back off persists, then
+  sends again."
+  [[st RaftState] [msg Message]]
+  (= (w/durable-from? st (w/handle-events st msg)) true)
+  {:proof [(unfold-server w/durable-from?)
+           (l/split)                    ; :append-entries-response
+           (l/split)                    ; backed off: sends again
+           (l/simp w/durable-step)
+           (l/simp w/durable-step)
+           (l/split)                    ; :request-vote
+           (l/simp w/durable-step)
+           (l/split)                    ; :request-vote-response
+           (l/split)                    ; became leader: broadcast
+           (l/rw [ss/durable-broadcast])
+           (l/simp w/durable-step)
+           (l/simp w/durable-step)
+           (l/simp w/durable-step)
+           (l/simp w/durable-step)      ; still a candidate
+           (l/split)                    ; :append-entries
+           (l/simp w/durable-step)
+           (l/split)                    ; :install-snapshot
+           (l/simp w/durable-step)
+           (l/simp w/durable-step)]})   ; any other message
 
-; any other message
+;; ---------------------------------------------------------------------------
+;; The order that R1 replaced: reply first, then save.
+;; ---------------------------------------------------------------------------
 
-;; The order R1 fixed: reply first, then persist. The same statement is not
-;; provable for it.
 (defn handle-vote-send-first! [server msg]
   (let [state (:state server)
         r (core/handle-request-vote (deref state) msg)]
@@ -45,87 +83,35 @@
   (deref w/events))
 (l/defschema send-first-events [[st RaftState] [msg Message]] [:vec raft.proof.world/WorldEvent])
 
-;; Search before proving (§6.5): Lean evaluates the statement's model on a
-;; small domain of states and messages. On the send-first order it finds a
-;; vote that leaves before it is durable; on the real handler, none.
-(def search-states
+(l/defthm replying-first-is-not-durable
+  "Must fail: replying before saving can't be proved safe."
+  [[st RaftState] [msg Message]]
+  (= (w/durable-from? st (send-first-events st msg)) true)
+  {:expect :error
+   :proof [(unfold-server handle-vote-send-first! send-first-events
+                          w/durable-from? w/durable-step)]})
+
+(def some-states
   [(core/new-state 1 [1 2 3])
    (assoc (core/new-state 1 [1 2 3]) :current-term 2 :voted-for 3)])
 
-(def search-messages
+(def some-messages
   [(core/vote-request 2 1 2 2 0 0)
    (core/vote-request 2 1 3 2 0 0)
    (core/vote-request 3 1 1 3 0 0)])
 
-(defn run-checks!
-  "Run all Lean checks and searches in this namespace."
-  []
-  (println "raft-server-vote-order:"
-    (:status
-      (l/prove! (l/forall [st RaftState msg Message]
-                  (l/implies (l/eq (:type msg) :request-vote)
-                             (l/eq (w/event-kinds st msg) [:persist :send])))
-                (l/tactics (l/intro st msg h)
-                           (unfold-server w/event-kinds h)))))
-  (println "raft-server-r1-vote:"
-    (:status
-      (l/prove! (l/forall [st RaftState msg Message]
-                  (l/implies (l/eq (:type msg) :request-vote)
-                             (l/eq (w/durable-from? st (w/handle-events st msg)) true)))
-                (l/tactics (l/intro st msg h)
-                           (unfold-server w/durable-from? w/durable-step h)))))
-  (println "raft-server-r1-append:"
-    (:status
-      (l/prove! (l/forall [st RaftState msg Message]
-                  (l/implies (l/eq (:type msg) :append-entries)
-                             (l/eq (w/durable-from? st (w/handle-events st msg)) true)))
-                (l/tactics (l/intro st msg h)
-                           (unfold-server w/durable-from? w/durable-step h)))))
-  (println "raft-server-r1-all:"
-    (:status
-      (l/prove!
-        (l/forall [st RaftState msg Message]
-          (l/eq (w/durable-from? st (w/handle-events st msg)) true))
-        (l/tactics (l/intro st msg)
-                   (unfold-server w/durable-from?)
-                   (l/split)                    ; :append-entries-response
-                   (l/split)                    ; backed off: sends again
-                   (l/simp w/durable-step)
-                   (l/simp w/durable-step)
-                   (l/split)                    ; :request-vote
-                   (l/simp w/durable-step)
-                   (l/split)                    ; :request-vote-response
-                   (l/split)                    ; became leader: broadcast
-                   (l/rw [ss/durable-broadcast])
-                   (l/simp w/durable-step)
-                   (l/simp w/durable-step)
-                   (l/simp w/durable-step)
-                   (l/simp w/durable-step)      ; still a candidate
-                   (l/split)                    ; :append-entries
-                   (l/simp w/durable-step)
-                   (l/split)                    ; :install-snapshot
-                   (l/simp w/durable-step)
-                   (l/simp w/durable-step)))))
-  (println "raft-server-r1-send-first:"
-    (:status
-      (l/prove! (l/forall [st RaftState msg Message]
-                  (l/eq (w/durable-from? st (send-first-events st msg)) true))
-                (l/tactics (l/intro st msg)
-                           (unfold-server handle-vote-send-first! send-first-events
-                                          w/durable-from? w/durable-step)))))
-  (let [r (l/search! (l/forall [st RaftState msg Message]
-                       (l/eq (w/durable-from? st (send-first-events st msg)) true))
-                     {'st search-states 'msg search-messages})]
-    (println "raft-server-search-send-first:" (:status r))
-    (println "raft-server-search-send-first-witness:"
-             (let [v (:values r)]
-               [(:current-term (get v 'st)) (:voted-for (get v 'st))
-                (:type (get v 'msg)) (:term (get v 'msg)) (:candidate-id (get v 'msg))])))
-  (println "raft-server-search-fixed:"
-    (:status (l/search! (l/forall [st RaftState msg Message]
-                          (l/implies (l/eq (:type msg) :request-vote)
-                                     (l/eq (w/durable-from? st (w/handle-events st msg)) true)))
-                        {'st search-states 'msg search-messages}))))
+(l/defsearch replying-first-loses-a-vote
+  "Replying first, a new node votes in term 2 and the vote leaves before it is
+  on disk."
+  [[st RaftState] [msg Message]]
+  (= (w/durable-from? st (send-first-events st msg)) true)
+  {:in {st some-states msg some-messages}
+   :expect :counterexample
+   :witness {st (first some-states) msg (first some-messages)}})
 
-(comment
-  (run-checks!))
+(l/defsearch saving-first-loses-none
+  "The real handler, on the same states and messages."
+  [[st RaftState] [msg Message]]
+  (l/given [vote-asked (= (:type msg) :request-vote)]
+    (= (w/durable-from? st (w/handle-events st msg)) true))
+  {:in {st some-states msg some-messages}})

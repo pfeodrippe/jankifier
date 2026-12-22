@@ -138,7 +138,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Content-addressed on-disk + in-memory check cache | Supported | exact-key `.key`/`.edn` cache in `target/lean-cache` + parallel shard runner (`./tools/prove-all.sh --jobs 6`) |
 | Opt-in native computation (`{:trust #{:native}}`) | Supported | `native_decide` rejected by default (`:axiom-violation`), allowed only with explicit opt-in recorded in `:assumptions`; `test/track_f_run.jank` |
 | Mutation / non-vacuity checking | Supported | live-vs-mutant pairs across Raft core, cluster, C++, aux, and concurrency (`mutation_run.jank`, `cpp_safety.jank`, `aux_safety.jank`, `d3_models_run.jank`) |
-| Hot reload, nREPL workflow & `@run`/`@eval` runner | Supported | `lein repl` (`src/jank2lean/repl.jank`, `nrepl.jank`), `@run <ns>` / `@eval <form>` in `tools/manifest.txt` & `./tools/prove.sh` |
+| Hot reload, nREPL workflow & `@check`/`@eval` runner | Supported | `lein repl` (`src/jank2lean/repl.jank`, `nrepl.jank`), `@check <ns>` / `@eval <form>` in `tools/manifest.txt` & `./tools/prove.sh` |
 
 ## Workloads
 
@@ -172,12 +172,12 @@ theorems use only Lean's standard three axioms (`propext`, `Classical.choice`,
 
 | Property | Status | Evidence |
 |---|---|---|
-| Election safety (static & dynamic) | Supported | `raft-servers-election-safety`, `raft-servers-election-safety-history` (`servers_safety.jank`), `raft-dyn-election-safety` (`membership_safety.jank`); send-first mutant broken & found by `l/search!` |
-| Leader append-only | Supported | `raft-servers-leader-append-only` (`entries_safety.jank`) + node-level `proofs.jank` |
-| Log matching (static & dynamic) | Supported | `raft-servers-log-matching`, `raft-servers-unique-entries` (`logmatch_safety.jank`), `raft-dyn-log-matching` (`membership_safety.jank`) |
-| Leader completeness (static & dynamic) | Supported | `raft-servers-leader-completeness` (`commit_safety.jank`), `raft-dyn-leader-completeness` (`membership_safety.jank`) |
-| State-machine safety (static & dynamic) | Supported | `raft-servers-state-machine-safety` (`commit_safety.jank`), `raft-dyn-state-machine-safety`, `raft-dyn-commands-safety` (`membership_safety.jank`) |
-| Client deduplication & result agreement | Supported | `raft-servers-client-dedup`, `raft-servers-client-results-safety` (`client_safety.jank`) |
+| Election safety (static & dynamic) | Supported | `cluster-election-safety`, `cluster-election-safety-history` (`servers_safety.jank`), `dyn-cluster-election-safety` (`membership_safety.jank`); send-first mutant broken & found by `l/search!` |
+| Leader append-only | Supported | `cluster-leader-append-only` (`entries_safety.jank`) + node-level `proofs.jank` |
+| Log matching (static & dynamic) | Supported | `cluster-log-matching`, `cluster-unique-entries` (`logmatch_safety.jank`), `dyn-cluster-log-matching` (`membership_safety.jank`) |
+| Leader completeness (static & dynamic) | Supported | `cluster-leader-completeness` (`commit_safety.jank`), `dyn-cluster-leader-completeness` (`membership_safety.jank`) |
+| State-machine safety (static & dynamic) | Supported | `cluster-state-machine-safety` (`commit_safety.jank`), `dyn-cluster-state-machine-safety`, `dyn-cluster-commands-safety` (`membership_safety.jank`) |
+| Client deduplication & result agreement | Supported | `cluster-client-dedup`, `cluster-client-results-safety` (`client_safety.jank`) |
 | Bounded & fair-scheduler liveness | Supported | static election/commit/all-commit (`liveness.jank`), dynamic add/remove peer (`membership_liveness.jank`), fair-scheduler GST liveness (`fairness_liveness.jank`) |
 | Binary codec, WAL, CRC32 & TCP/TLS framing safety | Supported | `codec_safety.jank`, `storage_safety.jank`, `transport_safety.jank`, `cpp_safety.jank` |
 | Whole-system end-to-end safety (wire auth + server + ops + protocol + torn WAL + dynamic membership + KV SM) | Supported | `raft-whole-system-election-safety`, `raft-whole-system-kv-state-machine-safety`, `raft-whole-system-handle-stale-term-timer`, `raft-whole-system-wal-client-dedup`, `raft-whole-system-dynamic-wire-safety` + 2 mutants (`system_safety.jank`) |

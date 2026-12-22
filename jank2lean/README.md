@@ -81,8 +81,9 @@ Write what you know, evaluate, read what is left, and go on. A case without step
 - `(l/explain t)` checks `t` as it and your code are now, and prints where each error is
   and the goal at that point.
 - `(l/goals t)` gives the same goals as data: `[{:case :hyps :goal}]`.
-- `(l/check! t)` gives the whole result map; `(l/check-ns!)` checks a namespace.
-- `(l/search! …)` looks for a counterexample first (below).
+- `(l/check! t)` gives the whole result map. `(l/check-ns!)` checks every theorem and search of a
+  namespace and returns a row for each; `(remove l/expected? (l/check-ns!))` is what needs a look.
+- `(l/search! …)` looks for a counterexample first, and `l/defsearch` keeps the search (below).
 
 Several clients (you and an agent, say) can use one REPL: checks run one at a time.
 
@@ -171,6 +172,38 @@ The candidates are ordinary jank values, and the evaluation runs in Lean, on the
 same model a proof would use. A statement may be a call to your own macro (e.g.
 `(log-safety f)` that builds a `forall`); `prove!` and `search!` expand it first. So search finds only what the translation contains.
 `:none-found` means none within the domain; it is not a proof.
+
+`l/defsearch` gives a search a name and says what it must find, so that it stays with the
+proofs and is run with them:
+
+```clojure
+(l/defsearch replying-first-loses-a-vote
+  "Replying first, a new node votes in term 2 and the vote leaves before it is on disk."
+  [[st RaftState] [msg Message]]
+  (= (durable-from? st (send-first-events st msg)) true)
+  {:in {st some-states msg some-messages}
+   :expect :counterexample
+   :witness {st (first some-states) msg (first some-messages)}})
+```
+
+`:expect` is `:none-found` unless it says otherwise. `:witness`, `:index` and `:checked` pin down
+which counterexample it is, and how many combinations there are.
+
+### What must fail
+
+A theorem about broken code shows that the real one isn't true by accident. It says so itself:
+
+```clojure
+(l/defthm replying-first-is-not-durable
+  [[st RaftState] [msg Message]]
+  (= (durable-from? st (send-first-events st msg)) true)
+  {:expect :error
+   :proof [(l/simp send-first-events durable-from?)]})
+```
+
+`:expect :error` is a proof that was tried and whose goal doesn't follow (`:reason` is
+`:unsolved-goals` or `:proof-failed`). A statement that Lean can't read, a wrong type or a timeout
+says nothing about the claim, and isn't accepted. To expect one of those, name it: `:expect :timeout`.
 Statements must be decidable: compare numbers, booleans, keywords or lists of
 them, not whole structures.
 
@@ -726,7 +759,7 @@ jank proof forms above.
 - `src/jank2lean/host.jank` — loads Lean into the process and records what files define.
 - `src/jank2lean/nrepl.jank` — records what an editor evaluates.
 - `src/jank2lean/repl.jank` — what `lein repl` runs: jank's REPL and nREPL server, with proofs.
-- `src/jank2lean/main.jank` — what `lein prove` runs: files, `@run ns`, `@eval form`.
+- `src/jank2lean/main.jank` — what `lein prove` runs: files, `@check ns`, `@eval form`.
 - `src/jank2lean/schema.jank` — jankifier type vocabulary mapped to Lean model types,
   plus the `defschema` registry.
 - `src/jank2lean/runtime.jank` — dependency slicing, model generation, proof translation,
@@ -878,26 +911,26 @@ jank proof forms above.
   timeouts, client commands and crashes, two leaders of one term are one node, at the same
   point of a run and across time (a leader after any actions and one after
   any more actions). The network agrees: every AppendEntries ever sent in a
-  term came from one node (`raft-servers-one-sender-per-term`). And an entry is
+  term came from one node (`cluster-one-sender`). And an entry is
   fixed by its term and index: two entries with the same term and index, in
   any node's log or any message, are the same entry
-  (`raft-servers-unique-entries`, proved in jank in `entries_safety.jank`;
+  (`cluster-unique-entries`, proved in jank in `entries_safety.jank`;
   runs shorter than i32max actions, since indices are `:i32`). Raft's Log
   Matching holds too: two nodes' logs that hold an entry with the same index
-  and term hold the same entries up to it (`raft-servers-log-matching`, in
+  and term hold the same entries up to it (`cluster-log-matching`, in
   `logmatch_safety.jank`). And Leader Append-Only: a node that leads one term
   at two points of a run still holds, at the later one, every entry it had at
-  the first (`raft-servers-leader-append-only`, in `entries_safety.jank`).
+  the first (`cluster-leader-append-only`, in `entries_safety.jank`).
   And State Machine Safety: every two nodes hold the same retained entries up to
-  the smaller of their commit indexes (`raft-servers-state-machine-safety`, in
+  the smaller of their commit indexes (`cluster-state-machine-safety`, in
   `commit_safety.jank`). The invariant keeps a ghost `G` (each term's leader log)
   and a per-node full uncompacted log ghost `L`, as witnesses the code never
   sees. Through them the proof shows Leader Completeness: the majority that
   committed an entry and the voters of any later leader share a node, which
   passed the entry on with its vote. Leader Completeness is a theorem of its own
   too: a leader holds every node's retained log up to its commit index, for each
-  node of its term or an earlier one (`raft-servers-leader-completeness`). And
-  Snapshot Safety (`raft-servers-snapshot-safety`, in `commit_safety.jank`):
+  node of its term or an earlier one (`cluster-leader-completeness`). And
+  Snapshot Safety (`cluster-snapshot-safety`, in `commit_safety.jank`):
   across arbitrary compactions and Raft §7 `InstallSnapshot` RPCs (both Step 6
   suffix-keeping and log replacement), every node's `committed-commands-vec`
   (snapshot commands followed by uncompacted committed log commands) has length
@@ -908,17 +941,17 @@ jank proof forms above.
   `client_safety.jank`, two more properties cover `submit-client!` across
   compaction and snapshots: at-most-once client deduplication (no node's log
   holds a `(client-id, request-id)` at two distinct indices,
-  `raft-servers-client-dedup`) and client-result agreement (any two nodes'
+  `cluster-client-dedup`) and client-result agreement (any two nodes'
   cached `:client-results` entries for the same `[client-id request-id]` agree
-  on the command, `raft-servers-client-results-safety`). In `liveness.jank`, three bounded
+  on the command, `cluster-client-results-safety`). In `liveness.jank`, three bounded
   liveness theorems hold uniformly for every non-empty cluster size `N >= 1`
   (distinct ids excluding `-1` and `0`): a crash-free schedule of at most
-  `N + 1` actions elects a leader (`raft-servers-election-liveness`), at most
+  `N + 1` actions elects a leader (`cluster-election-liveness`), at most
   `2N + 2` actions commits any command at index 1 on the leader
-  (`raft-servers-commit-liveness`, which caught and fixed a real 1-node bug
+  (`cluster-commit-liveness`, which caught and fixed a real 1-node bug
   where `append-command`/`append-client-entry` never called `advance-commit`),
   and at most `3N + 2` actions commits it on every node in the cluster
-  (`raft-servers-all-commit-liveness`). The send-first mutant breaks the last
+  (`cluster-all-commit-liveness`). The send-first mutant breaks the last
   two safety properties and client-result agreement, and `l/search!` finds the runs.
   `l/search!`
   finds two leaders in one term with the send-first mutant (three nodes: a
@@ -934,14 +967,14 @@ jank proof forms above.
   bugs on pre-fix mutants (local un-replicated membership edits and omitting the
   current-term-commit guard in a 4-node cluster) and finds `:none-found` on the
   real code. Six dynamic safety theorems hold for arbitrary reconfigurations,
-  compactions, `InstallSnapshot` RPCs, and crashes (`raft-dyn-election-safety`,
-  `raft-dyn-one-sender`, `raft-dyn-log-matching`, `raft-dyn-leader-completeness`,
-  `raft-dyn-state-machine-safety`, `raft-dyn-commands-safety`), and two bounded
+  compactions, `InstallSnapshot` RPCs, and crashes (`dyn-cluster-election-safety`,
+  `dyn-cluster-one-sender`, `dyn-cluster-log-matching`, `dyn-cluster-leader-completeness`,
+  `dyn-cluster-state-machine-safety`, `dyn-cluster-commands-safety`), and two bounded
   liveness theorems hold uniformly for every valid cluster size: removing a peer
   commits the shrunk configuration in at most `3M + 6` crash-free actions
-  (`raft-dyn-remove-peer-liveness`), and adding a standby server commits the
+  (`dyn-remove-peer-liveness`), and adding a standby server commits the
   grown configuration and catches the joining server up to `commit-index >= 2`
-  in at most `4N + 6` crash-free actions (`raft-dyn-add-peer-liveness`). All
+  in at most `4N + 6` crash-free actions (`dyn-add-peer-liveness`). All
   eight theorems rest only on Lean's standard three axioms (`propext`,
   `Classical.choice`, `Quot.sound`).
 - `../raft/proofs/raft/proof/catchup.jank` — a follower that falls behind a new leader.
@@ -962,7 +995,7 @@ jank proof forms above.
   socket eviction with reconnect backoff) and pure authenticated wire envelope.
   Six machine-checked theorems prove envelope round-trip, oversized frame
   rejection, forged-token rejection, sender/recipient spoofing rejection, and
-  batch dispatch invariance (`raft-transport-auth-dispatch-safety`).
+  batch dispatch invariance (`transport-auth-dispatch-safety`).
 - `../raft/src/raft/protocol.jank` + `../raft/src/raft/sm.jank` +
   `../raft/proofs/raft/proof/prod_features_safety.jank` — production Raft protocol
   extensions: PreVote (§9.6), ReadIndex (§6.4), chunked `InstallSnapshot`
@@ -1061,9 +1094,9 @@ Replace a var with a model in proofs (the live code is unchanged):
 ## Build and run
 
 ```sh
-# prove files: a file, `@run ns` for its (run-checks!), or `@eval form`
+# a file; `@check ns`, every theorem and search of a namespace; or `@eval form`
 lein prove test/repl_run.jank
-(cd ../raft && lein prove proofs/raft/proof/crash_safety.jank '@run raft.proof.crash-safety')
+(cd ../raft && lein prove proofs/raft/proof/crash_safety.jank '@check raft.proof.crash-safety')
 
 # everything in the project's tools/manifest.txt, compared with its tools/expected-status.txt
 # (in ../raft and ../hitchhikers-guide: ../jank2lean/tools/prove-all.sh)
@@ -1201,28 +1234,28 @@ raft-committed-2: (:set-a :set-b)
 raft-leaders-failover: (2)
 raft-runtime-leaders: (3)
 raft-runtime-failover-committed: ...
-raft-proof-majority-5-duplicate: {:status :ok, :diagnostics []}
-raft-proof-request-vote-term: {:status :ok, :diagnostics []}
-raft-proof-append-command-term: {:status :ok, :diagnostics []}
-raft-proof-append-entries-term: {:status :ok, :diagnostics []}
-raft-proof-commit-index-next: {:status :ok, :diagnostics []}
-raft-proof-advance-commit: {:status :ok, :diagnostics []}
-raft-proof-step-term: {:status :ok, :diagnostics []}
-raft-proof-run-term: {:status :ok, :diagnostics []}
-raft-proof-cluster-new-node-1: {:status :ok, :diagnostics []}
-raft-proof-cluster-new-node-2: {:status :ok, :diagnostics []}
-raft-proof-cluster-set-node: {:status :ok, :diagnostics []}
+majority-5-duplicate: {:status :ok, :diagnostics []}
+request-vote-term: {:status :ok, :diagnostics []}
+append-command-term: {:status :ok, :diagnostics []}
+append-entries-term: {:status :ok, :diagnostics []}
+commit-index-next: {:status :ok, :diagnostics []}
+advance-commit: {:status :ok, :diagnostics []}
+step-term: {:status :ok, :diagnostics []}
+run-term: {:status :ok, :diagnostics []}
+cluster-new-node-1: {:status :ok, :diagnostics []}
+cluster-new-node-2: {:status :ok, :diagnostics []}
+cluster-set-node: {:status :ok, :diagnostics []}
 raft-proof-cluster-send-count: {:status :ok, :diagnostics []}
 raft-proof-cluster-send-nodes: {:status :ok, :diagnostics []}
-raft-proof-cluster-deliver-vote: {:status :ok, :diagnostics []}
-raft-proof-cluster-run-season: {:status :ok, :diagnostics []}
-raft-proof-step-leader-append: {:status :ok, :diagnostics []}
-raft-proof-quorum-general: {:status :ok, :diagnostics []}
+cluster-deliver-vote: {:status :ok, :diagnostics []}
+cluster-run-season: {:status :ok, :diagnostics []}
+step-leader-append: {:status :ok, :diagnostics []}
+two-majorities-share-a-member: {:status :ok, :diagnostics []}
 NREPL-PROOF: {:status :ok, :diagnostics []}
-raft-mutation-majority-ok: {:status :ok, :diagnostics []}
-raft-mutation-majority-buggy: {:status :error, ...}
-raft-mutation-merge-entry-ok: {:status :ok, :diagnostics []}
-raft-mutation-merge-entry-buggy: {:status :error, ...}
+majority-holds: {:status :ok, :diagnostics []}
+majority-mutant-fails: {:status :error, ...}
+merge-entry-holds: {:status :ok, :diagnostics []}
+merge-entry-mutant-fails: {:status :error, ...}
 raft-vote-duplicate-role: :candidate
 raft-vote-third-role: :leader
 runtime-cpp-new-effects: [[:alloc cpp_new]]

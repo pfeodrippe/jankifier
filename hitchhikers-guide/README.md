@@ -17,7 +17,7 @@ Jack in from your editor (`cider-jack-in`, or "Jack-in" with Leiningen in Calva)
 
 ```clojure
 (require '[hitchhikers.ch02-programs-and-theorems :as ch02] '[jank2lean :as l])
-(ch02/run-checks!)
+(l/check-ns! 'hitchhikers.ch02-programs-and-theorems)
 (l/print-audit)
 ```
 

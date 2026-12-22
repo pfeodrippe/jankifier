@@ -10369,6 +10369,17 @@
      (swap! lemma-registry assoc qname l)
      l)))
 
+(defn register-search!
+  "Register the search `qname` (defsearch): `domains` and `witness` are functions
+  of no arguments, so that what they name can be redefined at the REPL."
+  [qname stmt ns domains expect witness spec-meta]
+  (let [t (merge spec-meta {:name qname :stmt stmt :ns ns :kind :search
+                            :domains domains :expect expect :witness witness})]
+    (when-not (contains? (deref lemma-registry) qname)
+      (swap! lemma-order conj qname))
+    (swap! lemma-registry assoc qname t)
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; Section 24: Human-Auditable Verification Report & REPL Audit API
 ;; ---------------------------------------------------------------------------
@@ -10667,12 +10678,12 @@
     (json-str rows)))
 
 (defn thms-in-ns
-  "All registered `defthm` entries in namespace `ns-str`, in declaration order."
+  "What defthm and defsearch registered in namespace `ns-str`, in declaration order."
   [ns-str]
   (let [reg (deref lemma-registry)]
     (vec (keep (fn [qname]
                  (let [entry (get reg qname)]
-                   (when (and entry (= (:ns entry) ns-str) (= (:kind entry) :thm))
+                   (when (and entry (= (:ns entry) ns-str) (contains? #{:thm :search} (:kind entry)))
                      entry)))
                (deref lemma-order)))))
 
@@ -11838,6 +11849,13 @@
           "translation: analyzer IR"
           "translation: source fallback")))
 
+(def proof-failures
+  "What Lean says when a tactic understood its goal and couldn't prove it."
+  ["could not prove the goal" "`grind` failed" "`grind` has failed" "made no progress"
+   "tactic failed" "Tactic `" "decide` proved that the proposition"
+   "did not reduce to" "ould not close the goal" "not definitionally equal to the right-hand side"
+   "No goals to be solved"])
+
 (defn classify-reason
   "Structured failure taxonomy (MASTER_PLAN §7a.4): returns {:reason kw :hint str}."
   [status diags]
@@ -11875,6 +11893,9 @@
             (str/includes? msgs "l/auto: no step closed"))
           {:reason :unsolved-goals
            :hint "Inspect (l/goals t) and add missing hypotheses, induction, or targeted simp/grind steps."}
+        (some (fn [said] (str/includes? msgs said)) proof-failures)
+          {:reason :proof-failed
+           :hint "The step understood its goal but it doesn't follow: see (l/goals t)."}
         :else
           {:reason :bad-statement
            :hint "Inspect (l/explain t) for exact Lean elaboration diagnostics."}))))
@@ -12278,7 +12299,7 @@
   [r ds]
   (or (some schema-hint ds)
       ;; (These two only point at what is printed right above.)
-      (when-not (contains? #{:bad-statement :unsolved-goals} (:reason r))
+      (when-not (contains? #{:bad-statement :unsolved-goals :proof-failed} (:reason r))
         (:hint r))))
 
 (defn format-diagnostics-of
@@ -12769,9 +12790,12 @@
       (let [tuples (reduce (fn [acc n] (for [t acc v (get dom n)] (conj t v)))
                            [[]] names)
             tuples (vec tuples)]
-        (reset! search-request {:tuples tuples})
-        (let [r (try (prove-runtime-with-imports! [] "" theorem "trivial" ctx)
-                     (finally (reset! search-request nil)))
+        ;; All of it alone: a check that saw the request would run as a search.
+        (let [r ((deref call-alone-fn)
+                 (fn []
+                   (reset! search-request {:tuples tuples})
+                   (try (prove-runtime-with-imports! [] "" theorem "trivial" ctx)
+                        (finally (reset! search-request nil)))))
               out (some (fn [d]
                           (let [m (str/trim (str (:message d)))]
                             (when (or (= m "none") (str/starts-with? m "some "))
@@ -12790,6 +12814,19 @@
                      :checked (count tuples)
                      :values (zipmap (map symbol names) t)
                      :model-source (:model-source r)})))))))
+
+(defn check-search!
+  "Run a search that defsearch defined, and record its result under its name."
+  [{:keys [name stmt ns domains witness]}]
+  (let [found (assoc (search-runtime! stmt (domains) ns) :name name)
+        wanted (witness)
+        got (select-keys found (keys wanted))
+        result (if (= wanted got)
+                 found
+                 (assoc found :status :error
+                              :reason (str "found " (pr-str got) ", not " (pr-str wanted))))]
+    (swap! named-results assoc name result)
+    result))
 
 (defn check-many!
   "Check jobs, each [imports context theorem proof ctx], in its own Lean session

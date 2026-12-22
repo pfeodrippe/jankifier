@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 EVAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nrepl-eval.py")
@@ -71,6 +72,18 @@ def main():
              status("twice-is-same"))
         step("why it's false", "true",
              "(some? (re-find #\"omega could not prove the goal\" (l/format-diagnostics twice-is-same)))")
+        step("a namespace's theorems as data", "[[:ok nil] [:error :ok]]",
+             "(mapv (juxt :status :expect) (l/check-ns!))")
+        # Each of these is false: whatever else runs, it must fail at its own goal.
+        searching = threading.Thread(target=lambda: [
+            evaluate(port, f"(l/search! (l/forall [n :nat] (= (twice n) (+ n {i}))) {{'n [0 1 2]}})")
+            for i in range(1, 16)])
+        searching.start()
+        reasons = {evaluate(port, f"(:reason (l/prove! (l/forall [n :nat] (= (+ (twice n) {i}) n))"
+                                  " (l/tactics (l/intro n) (l/unfold twice) (l/omega))))")
+                   for i in range(1, 16)}
+        searching.join()
+        step("checks while another client searches", "[]" if reasons == {":proof-failed"} else str(reasons), "[]")
         step("everything in one do", ":ok",
              "(do (defn thrice [n] (+ n n n)) (l/defschema thrice [[n :nat]] :nat)"
              " (l/defthm thrice-is-3x [[n :nat]] (= (thrice n) (* 3 n)) {:proof [(l/unfold thrice) l/omega]})"

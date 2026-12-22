@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Prove a project's suite in parallel. Run in the project's folder.
 
-tools/manifest.txt lists what to prove: files, `@run ns` (its run-checks!) and `@eval form`.
-tools/expected-status.txt says what each check must answer. tools/shards.json, if any:
+tools/manifest.txt lists what to prove: files, `@check ns` (its theorems and searches) and `@eval form`.
+tools/expected-status.txt says what each test that prints must answer. tools/shards.json, if any:
 
   shards    [{name, needs, runs}]: entries proved together in one process, after the
             files they need. What needs print is left out, so a check counts once.

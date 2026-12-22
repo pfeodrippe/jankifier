@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Compare a prove-all log with tools/expected-status.txt.
+"""Judge a prove-all log.
+
+`@check ns` prints a line for each theorem and search of the namespace, which says itself what it
+expects: `[check] ns/name :ok as expected`. Any other ending fails the run, and so does an `@check`
+that didn't get to its end.
+
+Tests that print are compared with tools/expected-status.txt.
 
 Every check prints `label: <result>`, where <result> is `:ok`, `:error`, or a
 map containing `:status :ok|:error` (possibly spanning several lines when
@@ -25,6 +31,10 @@ STATUS = re.compile(r":status :(ok|error)\b")
 # Printed-value labels are kebab-case (raft-chaos-sent); this keeps continuation
 # lines of multi-line Lean messages ("Hint: ...", "Note: ...") out.
 VALUE_LABEL = re.compile(r"^[a-z][a-z0-9]*(-[\w.?!*+<>=']+)+$")
+
+
+CHECK = re.compile(r"^\[check\] (\S+) (:\S+) (as expected|but expected :\S+, reason \S+)$", re.M)
+CHECK_THREW = re.compile(r"^jank error in @check .*$", re.M)
 
 
 def parse_log(text):
@@ -164,6 +174,12 @@ def main(argv):
         if label not in seen_values:
             failures.append(f"MISSING  {label}: printed value expected but not in the log")
 
+    named = CHECK.findall(text)
+    for name, status, verdict in named:
+        if verdict != "as expected":
+            failures.append(f"UNEXPECTED {name}: {status}, {verdict}")
+    failures.extend(CHECK_THREW.findall(text))
+
     complete = "jank result:" in text
     if not complete:
         failures.append("INCOMPLETE run: no `jank result:` line (crash or abort)")
@@ -174,7 +190,8 @@ def main(argv):
         print(x)
     for f in failures:
         print(f)
-    print(f"checks={len(actual)} ok={ok} error={err} values={len(actual_values)} "
+    print(f"theorems={len(named)} proved={sum(1 for _, s, _ in named if s == ':ok')} "
+          f"checks={len(actual)} ok={ok} error={err} values={len(actual_values)} "
           f"known-failures={len(xfails)} unexpected={len(failures)}")
     return 1 if failures else 0
 
