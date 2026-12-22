@@ -72,7 +72,7 @@ be.
 
 ### Evidence
 
-`lean-kernel/src/int_conformance_run.jank` runs 41 such cases on the live
+`test/int_conformance_run.jank` runs 41 such cases on the live
 runtime. The Lean model in jank2lean's prelude (`jank_add`, `jank_sub`,
 `jank_mul`, ...) reproduces all 41, so the behavior is pinned exactly. If jank
 changes it, the conformance test names the rows that moved.
