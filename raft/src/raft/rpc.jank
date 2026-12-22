@@ -4,10 +4,14 @@
   - Structured NotLeader(leader-hint, term) rejection + bounded redirect client
   - Proposal backpressure & per-peer inflight AppendEntries window
   - Bounded TTL + capacity-capped client deduplication session table.
+  - A write is answered once it is committed, and a read index once a majority
+    of the peers answered that they know no newer leader: until then the
+    request waits in the `:waits` of the rpc-state.
   100% pure hot-reloadable jank (zero C++)."
   (:require [raft.core :as core]
             [raft.tcp :as tcp]
             [raft.bin :as bin]
+            [raft.protocol :as protocol]
             [raft.server :as server]))
 
 ;; Defined in raft.tcp: declared here too, since each module compiles on its own ahead of time.
@@ -181,26 +185,200 @@
     next-h))
 
 ;; ---------------------------------------------------------------------------
+;; Requests that wait: a write for its commit, a read index for a majority
+;; ---------------------------------------------------------------------------
+
+(defn make-wait
+  "The request of the client at `fd`, taken by the leader of `term`. A write
+  waits for `index` to be committed; a read index, whose check is numbered
+  `seq`, for `acks` to be a majority."
+  [fd op term index client-id request-id seq deadline]
+  {:fd fd :op op :term term :index index :client-id client-id
+   :request-id request-id :seq seq :acks [] :deadline deadline})
+
+(defn wait-done?
+  "Whether the leader of `state` may answer ok. Its log only grows while it
+  leads the wait's term, so the write at `:index` is still the client's."
+  [state w]
+  (if (= (:op w) :read-index)
+    (:ok (protocol/confirm-read-index state (:acks w)))
+    (>= (:commit-index state) (:index w))))
+
+(defn wait-outcome
+  "What becomes of a wait: `:ok`, `:unknown-outcome` once this node no longer
+  leads the term that took the request (the write may or may not survive),
+  `:timeout`, or `:wait`."
+  [state w now-ms]
+  (cond
+    (not (and (= (:role state) :leader)
+              (= (:current-term state) (:term w)))) :unknown-outcome
+    (wait-done? state w) :ok
+    (>= now-ms (:deadline w)) :timeout
+    :else :wait))
+
+(defn read-check-answer?
+  "A peer vouches for the leader of `msg-term` only while that is its own term:
+  a majority of such answers leaves no majority to have elected a newer leader
+  before the read was asked for."
+  [state msg]
+  (and (= (:term msg) (:current-term state))
+       (core/member? (:peers state) (:from msg))))
+
+(defn add-read-ack
+  "Count a peer's answer for the wait it is an answer to, and no other."
+  [w msg]
+  (if (and (= (:op w) :read-index)
+           (= (:term w) (:term msg))
+           (= (:seq w) (:seq msg)))
+    (assoc w :acks (core/add-vote (:acks w) (:from msg)))
+    w))
+
+(defn log-request-index
+  "The index of the client's request in the log, or 0."
+  [log client-id request-id]
+  (reduce (fn [found e]
+            (if (and (= (:client-id e) client-id)
+                     (= (:request-id e) request-id))
+              (:index e)
+              found))
+          0
+          log))
+
+(defn request-index
+  "Where a request just taken is in the log: a client's by its ids, whenever it
+  was appended, and one without them at the end. So is one that only the
+  snapshot has: it was committed, and waits for the rest of the log."
+  [log client-id request-id]
+  (let [i (if (> client-id 0)
+            (log-request-index log client-id request-id)
+            0)]
+    (if (> i 0)
+      i
+      (core/last-index log))))
+
+;; ---------------------------------------------------------------------------
 ;; Live Client/Admin RPC Server & Auto-Redirecting Client
 ;; ---------------------------------------------------------------------------
 
 (defn new-rpc-state [opts]
   {:sessions (atom [])
+   :waits (atom [])
+   :read-seq (atom 0)
+   :wait-ms (or (:wait-ms opts) 5000)
    :pending (atom 0)
    :leader-hint (atom 0)
    :max-pending (or (:max-pending opts) 1024)
    :max-sessions (or (:max-sessions opts) 4096)
    :session-ttl-ms (or (:session-ttl-ms opts) 60000)})
 
+(defn error-reply [error leader-hint term]
+  {:ok false :error error :leader-hint leader-hint :term term :value 0
+   :role :follower :id 0 :commit 0 :peers []})
+
+(defn waiting-reply
+  "Not for the client: its request waits, and finish-waits! answers it."
+  [term]
+  (error-reply :waiting 0 term))
+
+(defn own-leader-hint
+  "The leader as far as this node knows: itself, or whom it last heard from."
+  [srv rpc-state]
+  (if (= (:role (deref (:state srv))) :leader)
+    (:id srv)
+    (deref (:leader-hint rpc-state))))
+
+(defn send-read-check!
+  "Ask every peer whether it still knows no newer leader than this one."
+  [srv seq]
+  (let [s (deref (:state srv))]
+    (doseq [p (:peers s)]
+      (when (not= p (:id srv))
+        (server/send! srv p {:type :read-check :from (:id srv) :to p
+                             :term (:current-term s) :seq seq})))))
+
+(defn handle-read-msg!
+  "The messages of read indexes: answer a leader's check, or count an answer."
+  [srv rpc-state msg]
+  (let [s (deref (:state srv))]
+    (case (:type msg)
+      :read-check
+      (when (read-check-answer? s msg)
+        (server/send! srv (:from msg)
+                      {:type :read-check-ack :from (:id srv) :to (:from msg)
+                       :term (:term msg) :seq (:seq msg)}))
+
+      :read-check-ack
+      (when (read-check-answer? s msg)
+        (swap! (:waits rpc-state)
+               (fn [ws] (mapv (fn [w] (add-read-ack w msg)) ws))))
+
+      nil)
+    nil))
+
+(defn add-wait! [rpc-state w]
+  (swap! (:waits rpc-state) (fn [ws] (conj ws w)))
+  (waiting-reply (:term w)))
+
+(defn start-put!
+  "Append the client's write, unless it was taken before, and wait for its
+  commit. An answer still in the session table is given again."
+  [srv rpc-state fd req now]
+  (let [cid (:client-id req)
+        rid (:request-id req)
+        term (:current-term (deref (:state srv)))
+        cached (if (> cid 0)
+                 (lookup-client-session (deref (:sessions rpc-state)) cid rid now
+                                        (:session-ttl-ms rpc-state))
+                 (make-lookup-res false 0))]
+    (if (:found cached)
+      (ok-reply term (:result cached))
+      (do
+        (if (> cid 0)
+          (server/submit-client! srv cid rid (:cmd req))
+          (server/submit! srv (:cmd req)))
+        (swap! (:pending rpc-state) (fn [p] (accept-proposal p (:max-pending rpc-state))))
+        (add-wait! rpc-state
+                   (make-wait fd :kv-put term
+                              (request-index (:log (deref (:state srv))) cid rid)
+                              cid rid 0 (+ now (:wait-ms rpc-state))))))))
+
+(defn start-read-index! [srv rpc-state fd now]
+  (let [seq (swap! (:read-seq rpc-state) inc)
+        term (:current-term (deref (:state srv)))]
+    (send-read-check! srv seq)
+    (add-wait! rpc-state
+               (make-wait fd :read-index term 0 0 0 seq (+ now (:wait-ms rpc-state))))))
+
+(defn finish-wait!
+  "The reply of a wait whose outcome is known. A committed write is remembered
+  for the client's retries."
+  [srv rpc-state w outcome now]
+  (let [s (deref (:state srv))
+        term (:current-term s)
+        put? (= (:op w) :kv-put)]
+    (when put?
+      (swap! (:pending rpc-state) complete-proposal))
+    (when (and put? (= outcome :ok) (> (:client-id w) 0))
+      (swap! (:sessions rpc-state)
+             (fn [es]
+               (record-client-session es (:client-id w) (:request-id w) (:index w) now
+                                      (:session-ttl-ms rpc-state) (:max-sessions rpc-state)))))
+    (cond
+      (not= outcome :ok) (error-reply outcome (own-leader-hint srv rpc-state) term)
+      put? (ok-reply term (:index w))
+      :else (ok-reply term (:commit-index s)))))
+
 (defn handle-rpc-request!
   "Execute a decoded client/admin RPC request against a live Raft server,
-  enforcing leader-only mutations, backpressure, and bounded session dedup."
-  [srv rpc-state req]
+  enforcing leader-only mutations, backpressure, and bounded session dedup.
+  `:waiting` when the request of the client at `fd` has to (finish-waits!
+  answers it)."
+  [srv rpc-state fd req]
   (let [s (deref (:state srv))
         role (:role s)
         term (:current-term s)
         op (:op req)
-        hint (if (= role :leader) (:id srv) (deref (:leader-hint rpc-state)))
+        hint (own-leader-hint srv rpc-state)
         pending (deref (:pending rpc-state))
         max-p (:max-pending rpc-state)
         decision (rpc-dispatch-decision role op pending max-p)]
@@ -213,44 +391,18 @@
         {:ok true :error :none :leader-hint hint :term term :value (:commit-index s)
          :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)}
 
+        ;; This node's own state, which may be old: a linearizable read asks
+        ;; the leader for a :read-index first, and reads where :commit has it.
         (= op :kv-get)
-        (let [kv (server/kv-state srv)
-              k (:key req)]
-          (ok-reply term (get kv k 0)))
+        {:ok true :error :none :leader-hint hint :term term
+         :value (get (server/kv-state srv) (:key req) 0)
+         :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)}
 
         (= op :read-index)
-        (let [acks (if (> (count (:acks req)) 0) (:acks req) (:peers s))
-              r (server/read-index srv acks)]
-          (if (:ok r)
-            (ok-reply term (:read-index r))
-            (not-leader-reply hint term)))
+        (start-read-index! srv rpc-state fd ((:clock srv)))
 
         (= op :kv-put)
-        (let [now ((:clock srv))
-              cid (:client-id req)
-              rid (:request-id req)
-              ttl (:session-ttl-ms rpc-state)
-              max-s (:max-sessions rpc-state)
-              p-atom (:pending rpc-state)
-              s-atom (:sessions rpc-state)
-              cached (if (> cid 0)
-                       (lookup-client-session (deref s-atom) cid rid now ttl)
-                       (make-lookup-res false 0))]
-          (if (:found cached)
-            (ok-reply term (:result cached))
-            (do
-              (swap! p-atom (fn [p] (accept-proposal p max-p)))
-              (let [ok (if (> cid 0)
-                         (server/submit-client! srv cid rid (:cmd req))
-                         (server/submit! srv (:cmd req)))]
-                (swap! p-atom (fn [p] (complete-proposal p)))
-                (if ok
-                  (let [idx (core/last-index (:log (deref (:state srv))))]
-                    (when (> cid 0)
-                      (swap! s-atom
-                             (fn [es] (record-client-session es cid rid idx now ttl max-s))))
-                    (ok-reply term idx))
-                  (not-leader-reply hint term))))))
+        (start-put! srv rpc-state fd req ((:clock srv)))
 
         (= op :add-peer)
         (if (server/add-peer! srv (:peer req))
@@ -291,6 +443,24 @@
       (throw (ex-info (str "raft rpc listen failed on port " port) {:port port :rc lfd})))
     {:port port :listener lfd :clients (atom [])}))
 
+(defn finish-waits!
+  "Answer every waiting request whose outcome is known, and return how many
+  still wait."
+  [srv rpc-state]
+  (let [now ((:clock srv))
+        s (deref (:state srv))
+        waits (deref (:waits rpc-state))]
+    (reset! (:waits rpc-state)
+            (vec (filter (fn [w] (= (wait-outcome s w now) :wait)) waits)))
+    (doseq [w waits]
+      (let [outcome (wait-outcome s w now)]
+        (when (not= outcome :wait)
+          (let [reply (finish-wait! srv rpc-state w outcome now)
+                out (bin/encode-frame reply)]
+            (tcp/send! (:fd w) out)
+            (tcp/close! (:fd w))))))
+    (count (deref (:waits rpc-state)))))
+
 (defn poll-rpc-server! [rpc-srv srv rpc-state]
   (let [lfd (:listener rpc-srv)
         c-atom (:clients rpc-srv)]
@@ -307,12 +477,11 @@
                              (> (count frame) 0)
                              (let [req (bin/decode-frame frame)
                                    resp (if (map? req)
-                                          (handle-rpc-request! srv rpc-state req)
-                                          {:ok false :error :bad-frame :leader-hint 0 :term 0 :value 0
-                                           :role :follower :id 0 :commit 0 :peers []})
-                                   out (bin/encode-frame resp)]
-                               (tcp/send! cfd out)
-                               (tcp/close! cfd)
+                                          (handle-rpc-request! srv rpc-state cfd req)
+                                          (error-reply :bad-frame 0 0))]
+                               (when (not= (:error resp) :waiting)
+                                 (tcp/send! cfd (bin/encode-frame resp))
+                                 (tcp/close! cfd))
                                acc)
 
                              (tcp/failed? cfd)
@@ -323,6 +492,7 @@
                        []
                        cur-clients)]
       (reset! c-atom kept)
+      (finish-waits! srv rpc-state)
       (count cur-clients))))
 
 (defn close-rpc-server! [rpc-srv]

@@ -66,6 +66,18 @@ RAFT_RUN_TICKS=10000000 \
   6 4000)
 ```
 
+What a reply means:
+
+| Reply | Meaning |
+| --- | --- |
+| `:ok true` | A write is committed by a majority. A `:read-index` was confirmed by a majority: any node that has applied up to that index gives a linearizable read. |
+| `:error :not-leader` | Nothing was done; `:leader-hint` says who to ask. |
+| `:error :overloaded` | Nothing was done: too many writes wait for their majority. |
+| `:error :unknown-outcome` | The leader was deposed first. The write may still be applied. |
+| `:error :timeout` | No majority answered within 5 s. The write may still be applied. |
+
+After the last two, or a connection that ended without a reply (`:eof`), send the same `:client-id` and `:request-id` again: Raft applies it once.
+
 ## The REPL
 
 You need [jank](https://jank-lang.org), Leiningen, OpenSSL and, for the proofs,

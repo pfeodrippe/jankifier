@@ -144,6 +144,13 @@ Auditing the real C++ code in `bin.jank`, `tcp.jank`, `durable.jank`, and `tls.j
 2. **TCP `FIN` drops buffered frame, pipelined-frame buffer cap kill, and partial-header `poll()` spin (`raft.tcp/raft_tcp_recv`, `raft_tcp_poll_ready`):** On `recv() == 0` (peer `FIN`), `raft_tcp_recv` immediately erased `raft_tcp_buffers[fd]` even when a complete valid frame had just been read into `buf`; pipelined frames could also trip the single-frame `buf.size() > MAX_FRAME + 4` cap; and `raft_tcp_poll_ready` returned `1` on a partial 4+ byte header. Fixed via `raft_cpp::TcpFramer` (stop reading once a complete frame is buffered, deliver buffered complete frames before closing on `FIN`, wake `poll_ready` only on complete buffered frames or kernel `revents`).
 3. **TLS `SSL_free` double-free and `SSL_CTX*` error-path leaks (`raft.tls/raft_tls_close`, `raft_tls_*_ctx`):** `raft_tls_close` called `SSL_free((SSL*)ssl_)` outside the `if(it != raft_tls_conns.end())` guard (double-free if closed twice), and `raft_tls_*_ctx` returned `-2..-5` on cert/key/CA load failures without calling `SSL_CTX_free(ctx)`. Fixed and guarded by `raft_cpp::TlsConnGuard::should_free_ssl`.
 
+## 14. The client port said ok to writes that weren't committed, and to stale reads (`raft.rpc`)
+Found by reading `raft.rpc/handle-rpc-request!` against its proofs, and seen on three real processes: with both followers killed, the leader still answered ok to `:kv-put` and to `:read-index`; after a failover the acknowledged write was gone.
+- **Bug:** `:kv-put` replied as soon as the leader had appended the entry, and `:read-index` confirmed itself with the peer list (or with acks the client sent), not with answers from the peers.
+- **Why the proofs missed it:** `raft-deposed-leader-readindex-exclusion` assumes the acks come from nodes that know no newer term. Nothing proved that the caller's did.
+- **Fix:** a write or a read index waits (`:waits`, `raft.rpc/finish-waits!`). The leader asks its peers with `:read-check` and counts only the answers to that very check. The client hears `ok` once the entry is committed, or the read confirmed, in the same term; `unknown-outcome` when the leader was deposed first; `timeout` after 5 s.
+- **Proved:** `raft-rpc-write-ok-only-when-committed`, `raft-rpc-read-ack-counts-for-its-own-check`, `raft-read-ack-vouches-for-its-term` and `raft-confirmed-read-has-no-newer-leader`, which meets the assumption above. The mutants that answer at append, or count every peer, fail.
+
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.
 2. Run a targeted Lean-side `l/search!` against the broken variant to verify the failure mode produces a concrete counterexample, and `:none-found` on the fix.

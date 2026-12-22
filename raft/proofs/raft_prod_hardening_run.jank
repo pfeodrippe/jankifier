@@ -98,16 +98,19 @@
         rx-add2 (reactor/add-fd! rx (:listener http1))
         rx-dup (reactor/add-fd! rx (:listener rpc1))
         ;; Direct handler test: follower returns NotLeader with hint=1; leader writes & dedups + bounds sessions to 2
-        nl-resp (rpc/handle-rpc-request! s2 rs2 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
-        w1 (rpc/handle-rpc-request! s1 rs1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
-        w1-dup (rpc/handle-rpc-request! s1 rs1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
-        _ (rpc/handle-rpc-request! s1 rs1 {:op :kv-put :cmd (sm/encode-put 8 88) :client-id 2 :request-id 1})
-        _ (rpc/handle-rpc-request! s1 rs1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
-        sess-bounded (<= (count (deref (:sessions rs1))) 2)
+        nl-resp (rpc/handle-rpc-request! s2 rs2 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
+        w1 (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
+        w1-dup (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
+        _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 8 88) :client-id 2 :request-id 1})
+        _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
+        waiting (rpc/finish-waits! s1 rs1)
         ;; Replicate to followers (including leader-commit heartbeat)
         _ (dotimes [_ 8]
             (server/broadcast-append! s1)
             (doseq [s srvs] (server/receive! s)))
+        answered (rpc/finish-waits! s1 rs1)
+        w3-dup (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
+        sess-bounded (= (count (deref (:sessions rs1))) 2)
         ;; Non-blocking HTTP server live probe: connect -> poll -> read response
         hfd (tcp/connect! "127.0.0.1" hp)
         _ (tcp/send-all-bounded! hfd "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -135,9 +138,13 @@
         rpc-http-rx-ok (and leader-ok
                             (= (:error nl-resp) :not-leader)
                             (= (:leader-hint nl-resp) 1)
-                            (:ok w1)
-                            (:ok w1-dup)
-                            (= (:value w1) (:value w1-dup))
+                            ;; four writes, one of them twice: no ok before the commit
+                            (= (:error w1) :waiting)
+                            (= (:error w1-dup) :waiting)
+                            (= waiting 4)
+                            (= answered 0)
+                            (:ok w3-dup)
+                            (= (:value w3-dup) (core/last-index (:log (deref (:state s1)))))
                             sess-bounded
                             (= (get (server/kv-state s2) 7 0) 77)
                             rx-add1 rx-add2 (not rx-dup)

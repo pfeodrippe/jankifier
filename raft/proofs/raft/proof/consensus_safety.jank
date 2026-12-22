@@ -8,6 +8,7 @@
             [raft.core :as core]
             [raft.protocol :as proto]
             [raft.ops :as ops]
+            [raft.rpc :as rpc]
             [raft.sm :as sm]
             [raft.wal :as wal]
             [raft.proof.env :as env]
@@ -256,6 +257,90 @@
        (l/have ht2 := (h-q2-terms w hw2))
        l/omega]
       [(l/simp [hcond])]]}))
+
+;; ===========================================================================
+;; THEOREM 1b: What raft.rpc confirms is such a ReadIndex
+;; ===========================================================================
+
+(l/defstruct-model ReadWait
+  [[:op :keyword] [:term :nat] [:index :i32] [:seq :i32] [:acks [:vec :i32]]
+   [:deadline :i64]])
+(l/defstruct-model ReadCheckMsg
+  [[:from :i32] [:term :nat] [:seq :i32]])
+(l/defschema raft.rpc/wait-done? [[state RaftState] [w ReadWait]] :bool)
+(l/defschema raft.rpc/wait-outcome [[state RaftState] [w ReadWait] [now-ms :i64]] :keyword)
+(l/defschema raft.rpc/read-check-answer? [[state RaftState] [msg ReadCheckMsg]] :bool)
+(l/defschema raft.rpc/add-read-ack [[w ReadWait] [msg ReadCheckMsg]] ReadWait)
+
+(l/defthm raft-read-ack-vouches-for-its-term
+  "The acks of a waiting read are peers that were in the leader's own term when
+  they answered: a peer answers only then, and an answer is counted only for the
+  check it answers, which was sent after the read was asked for."
+  [[peer RaftState] [w ReadWait] [msg ReadCheckMsg] [term-then [:fn :i32 :nat]]]
+  (l/given [hacks (l/forall [p :in (:acks w)] (= (term-then p) (:term w)))
+            hanswer (= (rpc/read-check-answer? peer msg) true)
+            hpeer (= (term-then (:from msg)) (:current-term peer))]
+    (l/forall [p :in (:acks (rpc/add-read-ack w msg))] (= (term-then p) (:term w)))
+    {:proof
+     [(l/unfold rpc/read-check-answer? :at hanswer)
+      (l/simp :at hanswer)
+      (l/intro p hp)
+      (l/unfold rpc/add-read-ack :at hp)
+      (l/by-cases hc (and (= (:op w) :read-index) (= (:term w) (:term msg)) (= (:seq w) (:seq msg))))
+      [(l/simp [hc] :at hp)
+       (l/obtain (or ha heq) := (Iff/mp (add-vote-mem (:acks w) (:from msg) p) hp))
+       [(l/exact (hacks p ha))]
+       [(l/rw [heq hpeer]) l/grind]]
+      [(l/simp [hc] :at hp)
+       (l/exact (hacks p hp))]]}))
+
+(l/defthm raft-confirmed-read-has-no-newer-leader
+  "When raft.rpc answers a read index ok, no leader of a newer term was elected
+  before the read was asked for: every voter of `q2` would have been in that
+  newer term `t2` when it was asked (`term-then`), and a majority wasn't."
+  [[leader RaftState] [w ReadWait] [now :i64] [q2 [:vec :i32]] [t2 :nat]
+   [term-then [:fn :i32 :nat]]]
+  (l/given [hop (= (:op w) :read-index)
+            hok (= (rpc/wait-outcome leader w now) :ok)
+            hacks (l/forall [p :in (:acks w)] (= (term-then p) (:term w)))
+            hself (= (term-then (:id leader)) (:current-term leader))
+            h-q2-sub (l/forall [p :in q2] (l/in? p (:peers leader)))
+            h-q2-maj (= (core/majority? (:peers leader) q2) true)
+            h-q2-terms (l/forall [p :in q2] (<= t2 (term-then p)))]
+    (<= t2 (:term w))
+    {:uses [raft-deposed-leader-readindex-exclusion]
+     :proof
+     [(l/unfold rpc/wait-outcome rpc/wait-done? :at hok)
+      (l/have hterm (= (:current-term leader) (:term w)) :by [l/grind])
+      (l/have hread (= (:ok (proto/confirm-read-index leader (:acks w))) true) :by [l/grind])
+      (l/by-cases hle (<= t2 (:term w)))
+      [(l/exact hle)]
+      [l/exfalso
+       (l/have hstale (l/forall [p :in (core/add-vote (:acks w) (:id leader))]
+                        (<= (term-then p) (:current-term leader)))
+         :by [(l/intro p hp)
+              (l/obtain (or ha heq) := (Iff/mp (add-vote-mem (:acks w) (:id leader) p) hp))
+              [(l/have hp-term := (hacks p ha))
+               l/omega]
+              [(l/rw [heq hself]) (l/exact (Nat/le-refl _))]])
+       (l/have hno := (raft-deposed-leader-readindex-exclusion leader (:acks w) q2 t2 term-then
+                        (by l/omega) h-q2-sub h-q2-maj h-q2-terms hstale))
+       (l/simp [hread] :at hno)]]}))
+
+(defn mutant-every-peer-acks
+  "What the handler used to do: the peers themselves for their answers."
+  [state w]
+  (:ok (proto/confirm-read-index state (:peers state))))
+(l/defschema mutant-every-peer-acks [[state RaftState] [w ReadWait]] :bool)
+
+(l/defthm raft-mutant-every-peer-acks-fails
+  "NEGATIVE MUTANT: with the peers taken for their answers, a leader confirms a
+  read that no majority answered."
+  [[leader RaftState] [w ReadWait]]
+  (l/given [hok (= (mutant-every-peer-acks leader w) true)]
+    (= (core/majority? (:peers leader) (core/add-vote (:acks w) (:id leader))) true)
+    {:proof [(l/unfold mutant-every-peer-acks proto/confirm-read-index :at hok)
+             (l/simp :at *) l/grind]}))
 
 ;; ===========================================================================
 ;; THEOREM 2: Cross-Leader Monotonic Reads & Read-Your-Writes Linearizability
@@ -795,6 +880,9 @@
 
 (defn run-checks! []
   (println "raft-consensus-deposed-leader-readindex:" (:status (l/check! raft-deposed-leader-readindex-exclusion)))
+  (println "raft-consensus-read-ack-vouches:" (:status (l/check! raft-read-ack-vouches-for-its-term)))
+  (println "raft-consensus-confirmed-read-no-newer-leader:" (:status (l/check! raft-confirmed-read-has-no-newer-leader)))
+  (println "raft-consensus-mutant-every-peer-acks-fails:" (:status (l/check! raft-mutant-every-peer-acks-fails)))
   (println "raft-consensus-cross-leader-ryw:" (:status (l/check! raft-cross-leader-monotonic-read-and-ryw)))
   (println "raft-consensus-figure8-no-prior-commit:" (:status (l/check! raft-figure8-no-indirect-prior-term-commit)))
   (println "raft-consensus-no-uncommitted-sm-read:" (:status (l/check! raft-no-uncommitted-sm-read)))

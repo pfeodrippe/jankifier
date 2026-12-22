@@ -62,8 +62,19 @@
    [:client-id :i32]
    [:request-id :i32]
    [:peer :i32]
-   [:target :i32]
-   [:acks [:vec :i32]]])
+   [:target :i32]])
+
+;; A request that waits: a write for its commit, a read index for its acks.
+(l/defstruct-model RpcWait
+  [[:fd :i32]
+   [:op :keyword]
+   [:term :i32]
+   [:index :i32]
+   [:client-id :i32]
+   [:request-id :i32]
+   [:seq :i32]
+   [:acks [:vec :i32]]
+   [:deadline :i64]])
 
 (l/defschema raft.core/member? [[xs [:vec :i32]] [x :i32]] :bool)
 (l/defschema raft.rpc/make-session [[cid :i32] [rid :i32] [res :i32] [ts :i64]] RpcSession)
@@ -412,9 +423,13 @@
 (l/defstruct-model PrRpcOpts
   [[:max-pending [:maybe :i32]]
    [:max-sessions [:maybe :nat]]
-   [:session-ttl-ms [:maybe :i64]]])
+   [:session-ttl-ms [:maybe :i64]]
+   [:wait-ms [:maybe :i64]]])
 (l/defstruct-model PrRpcState
   [[:sessions [:atom [:vec RpcSession]]]
+   [:waits [:atom [:vec RpcWait]]]
+   [:read-seq [:atom :i32]]
+   [:wait-ms :i64]
    [:pending [:atom :i32]]
    [:leader-hint [:atom :i32]]
    [:max-pending :i32]
@@ -448,7 +463,8 @@
    [:last-included-index :i32] [:last-included-term :i32]
    [:snapshot-entry PrEntry] [:snapshot-commands [:vec :i32]]
    [:snapshot-client-results [:map [:vec :i32] :i32]]
-   [:snapshot-config [:vec :i32]]])
+   [:snapshot-config [:vec :i32]]
+   [:seq :i32]])
 (l/defstruct-model PrMetrics
   [[:node-id :i32] [:rpcs-sent :i32] [:rpcs-received :i32]
    [:wal-fsyncs :i32] [:elections-started :i32]
@@ -566,7 +582,7 @@
 ;; ===========================================================================
 
 (defn pr-mk-req [op]
-  {:op op :key 1 :cmd 100 :client-id 1 :request-id 1 :peer 2 :target 2 :acks []})
+  {:op op :key 1 :cmd 100 :client-id 1 :request-id 1 :peer 2 :target 2})
 (l/defschema pr-mk-req [[op :keyword]] RpcReq)
 
 (defn pr-addrs []
@@ -577,7 +593,7 @@
   (reset! pr-fds 0)
   (reset! pr-buf-live 0)
   (case op
-    0 (let [rs (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil})
+    0 (let [rs (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil :wait-ms nil})
             srv (rpc/start-rpc-server! 9701)
             _ (rpc/close-rpc-server! srv)]
         (and (= (:max-pending rs) 1024)
@@ -727,7 +743,24 @@
 (l/defschema raft.server/transfer-leadership! [[srv PrServer] [target :i32]] :bool)
 (l/defschema raft.rpc/leader-hint-for-msg [[cur-hint :i32] [cur-term :i32] [msg PrMsg]] :i32)
 (l/defschema raft.rpc/record-leader-hint! [[rpc-state PrRpcState] [cur-term :i32] [msg PrMsg]] :i32)
-(l/defschema raft.rpc/handle-rpc-request! [[srv PrServer] [rpc-state PrRpcState] [req RpcReq]] RpcReply)
+(l/defschema raft.rpc/make-wait [[fd :i32] [op :keyword] [term :i32] [index :i32] [cid :i32] [rid :i32] [seq :i32] [deadline :i64]] RpcWait)
+(l/defschema raft.rpc/wait-done? [[state PrState] [w RpcWait]] :bool)
+(l/defschema raft.rpc/wait-outcome [[state PrState] [w RpcWait] [now-ms :i64]] :keyword)
+(l/defschema raft.rpc/read-check-answer? [[state PrState] [msg PrMsg]] :bool)
+(l/defschema raft.rpc/add-read-ack [[w RpcWait] [msg PrMsg]] RpcWait)
+(l/defschema raft.rpc/log-request-index [[log [:vec PrEntry]] [cid :i32] [rid :i32]] :i32)
+(l/defschema raft.rpc/request-index [[log [:vec PrEntry]] [cid :i32] [rid :i32]] :i32)
+(l/defschema raft.rpc/error-reply [[error :keyword] [hint :i32] [term :i32]] RpcReply)
+(l/defschema raft.rpc/waiting-reply [[term :i32]] RpcReply)
+(l/defschema raft.rpc/own-leader-hint [[srv PrServer] [rpc-state PrRpcState]] :i32)
+(l/defschema raft.rpc/send-read-check! [[srv PrServer] [seq :i32]] :nil)
+(l/defschema raft.rpc/handle-read-msg! [[srv PrServer] [rpc-state PrRpcState] [msg PrMsg]] :nil)
+(l/defschema raft.rpc/add-wait! [[rpc-state PrRpcState] [w RpcWait]] RpcReply)
+(l/defschema raft.rpc/start-put! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq] [now :i64]] RpcReply)
+(l/defschema raft.rpc/start-read-index! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [now :i64]] RpcReply)
+(l/defschema raft.rpc/finish-wait! [[srv PrServer] [rpc-state PrRpcState] [w RpcWait] [outcome :keyword] [now :i64]] RpcReply)
+(l/defschema raft.rpc/finish-waits! [[srv PrServer] [rpc-state PrRpcState]] :nat)
+(l/defschema raft.rpc/handle-rpc-request! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq]] RpcReply)
 (l/defschema raft.rpc/poll-rpc-server! [[rpc-srv PrRpcSrv] [srv PrServer] [rpc-state PrRpcState]] :nat)
 
 (defn pr-clock [] (deref pr-now-ms))
@@ -764,65 +797,193 @@
                    :elections-started 0 :transfers-started 0 :batches-submitted 0})})
 (l/defschema pr-mk-server [[role :keyword]] PrServer)
 
+(defn pr-new-rpc-state []
+  (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil :wait-ms nil}))
+(l/defschema pr-new-rpc-state [] PrRpcState)
+
+(defn pr-leader-of-three
+  "The leader of peers 1, 2 and 3 in term 2, its entry 1 committed."
+  []
+  (let [srv (pr-mk-server :leader)]
+    (swap! (:state srv) (fn [s] (assoc s :peers [1 2 3])))
+    srv))
+(l/defschema pr-leader-of-three [] PrServer)
+
+(defn pr-read-ack [from seq]
+  {:type :read-check-ack :from from :to 1 :term 2 :leader-id 0
+   :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
+   :last-included-index 0 :last-included-term 0
+   :snapshot-entry {:term 0 :index 0 :command 0 :client-id 0 :request-id 0 :config []}
+   :snapshot-commands [] :snapshot-client-results {} :snapshot-config []
+   :auth nil :seq seq})
+(l/defschema pr-read-ack [[from :i32] [seq :i32]] PrMsg)
+
+(defn follower-refuses-write! []
+  (let [srv (pr-mk-server :follower)
+        rs (pr-new-rpc-state)
+        ae-msg {:type :append-entries :from 2 :to 1 :term 1 :leader-id 2
+                :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
+                :last-included-index 0 :last-included-term 0
+                :snapshot-entry {:term 0 :index 0 :command 0 :client-id 0 :request-id 0 :config []}
+                :snapshot-commands [] :snapshot-client-results {} :snapshot-config []
+                :auth nil :seq 0}
+        h-upd (rpc/record-leader-hint! rs 1 ae-msg)
+        r (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :kv-put))
+        sa (:state srv)]
+    (and (= h-upd 2)
+         (= r (rpc/not-leader-reply 2 2))
+         (= (count (deref (:waits rs))) 0)
+         (= (count (:log (deref sa))) 2))))
+(l/defschema follower-refuses-write! [] :bool)
+
+(defn write-waits-for-its-commit!
+  "A client writes, and writes the same again on another connection, before a
+  second peer has the entry; and once more after."
+  []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        sa (:state srv)
+        _ (reset! pr-fds 2)
+        r1 (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :kv-put))
+        waiting1 (rpc/finish-waits! srv rs)
+        r2 (rpc/handle-rpc-request! srv rs 6 (pr-mk-req :kv-put))
+        waiting2 (rpc/finish-waits! srv rs)
+        _ (swap! sa (fn [s] (core/advance-commit (assoc s :match {1 2, 2 2}))))
+        waiting3 (rpc/finish-waits! srv rs)
+        r3 (rpc/handle-rpc-request! srv rs 7 (pr-mk-req :kv-put))]
+    (and (= r1 (rpc/waiting-reply 2)) (= waiting1 1)
+         (= r2 (rpc/waiting-reply 2)) (= waiting2 2)
+         (= waiting3 0) (= (deref pr-fds) 0) (= (deref (:pending rs)) 0)
+         (= r3 (rpc/ok-reply 2 2))
+         (= (count (:log (deref sa))) 3))))
+(l/defschema write-waits-for-its-commit! [] :bool)
+
+(defn deposed-leader-does-not-say-ok! []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        sa (:state srv)
+        _ (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :kv-put))
+        w (nth (deref (:waits rs)) 0)
+        _ (swap! sa (fn [s] (assoc s :role :follower :current-term 3 :commit-index 2)))
+        outcome (rpc/wait-outcome (deref sa) w 0)
+        r (rpc/finish-wait! srv rs w outcome 0)]
+    (and (= outcome :unknown-outcome)
+         (= (:ok r) false)
+         (= (count (deref (:sessions rs))) 0))))
+(l/defschema deposed-leader-does-not-say-ok! [] :bool)
+
+(defn read-index-waits-for-a-majority! []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        _ (reset! pr-fds 1)
+        r (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :read-index))
+        waiting1 (rpc/finish-waits! srv rs)
+        _ (rpc/handle-read-msg! srv rs (pr-read-ack 2 9))
+        waiting2 (rpc/finish-waits! srv rs)
+        _ (rpc/handle-read-msg! srv rs (pr-read-ack 2 1))
+        waiting3 (rpc/finish-waits! srv rs)]
+    (and (= r (rpc/waiting-reply 2))
+         (= waiting1 1)
+         (= waiting2 1)
+         (= waiting3 0)
+         (= (deref pr-fds) 0))))
+(l/defschema read-index-waits-for-a-majority! [] :bool)
+
+(defn poll-leaves-nothing-open! []
+  (let [srv (pr-mk-server :leader)
+        rs (pr-new-rpc-state)
+        rpc-srv (rpc/start-rpc-server! 9702)
+        n (rpc/poll-rpc-server! rpc-srv srv rs)
+        _ (rpc/close-rpc-server! rpc-srv)]
+    (and (= n 0)
+         (= (deref pr-fds) 0))))
+(l/defschema poll-leaves-nothing-open! [] :bool)
+
 (defn run-real-rpc-handler! [op]
   (reset! pr-fds 0)
   (case op
-    0 (let [srv (pr-mk-server :follower)
-            rs (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil})
-            ae-msg {:type :append-entries :from 2 :to 1 :term 1 :leader-id 2
-                    :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
-                    :last-included-index 0 :last-included-term 0
-                    :snapshot-entry {:term 0 :index 0 :command 0 :client-id 0 :request-id 0 :config []}
-                    :snapshot-commands [] :snapshot-client-results {} :snapshot-config []
-                    :auth nil}
-            h-upd (rpc/record-leader-hint! rs 1 ae-msg)
-            r (rpc/handle-rpc-request! srv rs (pr-mk-req :kv-put))
-            sa (:state srv)]
-        (and (= h-upd 2)
-             (= (:ok r) false)
-             (= (:error r) :not-leader)
-             (= (:leader-hint r) 2)
-             (= (count (:log (deref sa))) 2)))
-    1 (let [srv (pr-mk-server :leader)
-            rs (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil})
-            r1 (rpc/handle-rpc-request! srv rs (pr-mk-req :kv-put))
-            r2 (rpc/handle-rpc-request! srv rs (pr-mk-req :kv-put))
-            rst (rpc/handle-rpc-request! srv rs (pr-mk-req :status))
-            sa (:state srv)]
-        (and (= (:ok r1) true)
-             (= (:ok r2) true)
-             (= (:value r1) (:value r2))
-             (= (count (:log (deref sa))) 3)
-             (= (:ok rst) true)))
-    (let [srv (pr-mk-server :leader)
-          rs (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil})
-          rpc-srv (rpc/start-rpc-server! 9702)
-          n (rpc/poll-rpc-server! rpc-srv srv rs)
-          _ (rpc/close-rpc-server! rpc-srv)]
-      (and (= n 0)
-           (= (deref pr-fds) 0)))))
+    0 (follower-refuses-write!)
+    1 (write-waits-for-its-commit!)
+    2 (deposed-leader-does-not-say-ok!)
+    3 (read-index-waits-for-a-majority!)
+    (poll-leaves-nothing-open!)))
 (l/defschema run-real-rpc-handler! [[op :i32]] :bool)
 
 (l/defthm raft-real-rpc-handler-and-poll-imperative-safety
-  "WHOLE-STACK PROOF on REAL raft.rpc/handle-rpc-request! and poll-rpc-server!:
+  "WHOLE-STACK PROOF on REAL raft.rpc/handle-rpc-request!, finish-waits! and
+  poll-rpc-server!:
    1. Follower rejects `:kv-put` with `:not-leader` + `:leader-hint` and ZERO
       mutation of Raft `:log`.
-   2. Leader appends `:kv-put` once, caches in bounded session table, and
-      serves duplicate `(client-id, request-id)` idempotently without re-appending.
-   3. `poll-rpc-server!` + `close-rpc-server!` leave zero leaked sockets."
+   2. Leader appends `:kv-put` once, however often the client sends it, and
+      answers ok only after a majority has the entry.
+   3. A leader deposed meanwhile answers `:unknown-outcome`, even with the index
+      committed, and remembers nothing for the client.
+   4. `:read-index` is answered once a majority answered this very check.
+   5. Every answered client is closed, and `poll-rpc-server!` +
+      `close-rpc-server!` leave zero leaked sockets."
   [[op :i32]]
-  (l/given [h0 (or (= op 0) (= op 1) (= op 2))]
+  (l/given [h0 (or (= op 0) (= op 1) (= op 2) (= op 3) (= op 4))]
     (= (run-real-rpc-handler! op) true)
     {:effects #{:try :throw :uncaught}
      :proof
      [(l/rcases h0 [h0 h0])
       [(l/rw [h0]) l/decide-kernel]
       [(l/rcases h0 [h0 h0])
-       [(l/rw [h0]) l/decide-kernel]
        [(l/rw [h0])
-        (l/unfold run-real-rpc-handler! rpc/poll-rpc-server!)
+        (l/unfold run-real-rpc-handler! write-waits-for-its-commit! rpc/finish-waits!)
         (l/simp :only [l/state-loop-eval])
-        l/decide-kernel]]]}))
+        l/decide-kernel]
+       [(l/rcases h0 [h0 h0])
+        [(l/rw [h0]) l/decide-kernel]
+        [(l/rcases h0 [h0 h0])
+         [(l/rw [h0])
+          (l/unfold run-real-rpc-handler! read-index-waits-for-a-majority! rpc/finish-waits!)
+          (l/simp :only [l/state-loop-eval])
+          l/decide-kernel]
+         [(l/rw [h0])
+          (l/unfold run-real-rpc-handler! poll-leaves-nothing-open! rpc/poll-rpc-server! rpc/finish-waits!)
+          (l/simp :only [l/state-loop-eval])
+          l/decide-kernel]]]]]}))
+
+;; ===========================================================================
+;; THEOREMS 6-7: What an ok promises the client
+;; ===========================================================================
+
+(l/defthm raft-rpc-write-ok-only-when-committed
+  "A waiting write is answered ok only by a leader still in the term that took
+  it, once its commit index reaches the write. (A leader never drops an entry
+  of its log: cluster-leader-append-only.)"
+  [[s PrState] [w RpcWait] [now :i64]]
+  (l/given [hop (not= (:op w) :read-index)
+            hok (= (rpc/wait-outcome s w now) :ok)]
+    (and (= (:role s) :leader)
+         (= (:current-term s) (:term w))
+         (>= (:commit-index s) (:index w)))
+    {:proof
+     [(l/unfold rpc/wait-outcome rpc/wait-done? :at hok)
+      (l/simp [hop] :at hok)
+      (l/simp :at *)
+      l/grind]}))
+
+(l/defthm raft-rpc-read-ack-counts-for-its-own-check
+  "Only the answer to this very check, asked in this very term, is counted."
+  [[w RpcWait] [msg PrMsg]]
+  (l/given [hother (or (not= (:term w) (:term msg)) (not= (:seq w) (:seq msg)))]
+    (= (rpc/add-read-ack w msg) w)
+    {:proof [(l/unfold rpc/add-read-ack) l/grind]}))
+
+(defn mutant-write-ok-on-append
+  "What the handler used to do: ok as soon as the leader has the write."
+  [state w now-ms]
+  (if (= (:role state) :leader) :ok :unknown-outcome))
+(l/defschema mutant-write-ok-on-append [[s PrState] [w RpcWait] [now :i64]] :keyword)
+
+(l/defthm raft-rpc-mutant-write-ok-on-append-fails
+  "NEGATIVE MUTANT: answering ok on append confirms writes that aren't committed."
+  [[s PrState] [w RpcWait] [now :i64]]
+  (l/given [hok (= (mutant-write-ok-on-append s w now) :ok)]
+    (>= (:commit-index s) (:index w))
+    {:proof [(l/unfold mutant-write-ok-on-append :at hok) (l/simp :at *) l/grind]}))
 
 ;; ===========================================================================
 ;; NON-VACUITY NEGATIVE MUTANTS (All 3 MUST fail with :status :error!)
@@ -906,6 +1067,9 @@
   (println "raft-rpc-leader-hint-freshness:" (:status (l/check! raft-rpc-leader-hint-freshness-safety)))
   (println "raft-real-rpc-transport:" (:status (l/check! raft-real-rpc-transport-imperative-safety)))
   (println "raft-real-rpc-handler-poll:" (:status (l/check! raft-real-rpc-handler-and-poll-imperative-safety)))
+  (println "raft-rpc-write-ok-committed:" (:status (l/check! raft-rpc-write-ok-only-when-committed)))
+  (println "raft-rpc-read-ack-own-check:" (:status (l/check! raft-rpc-read-ack-counts-for-its-own-check)))
+  (println "raft-rpc-mutant-ok-on-append-fails:" (:status (l/check! raft-rpc-mutant-write-ok-on-append-fails)))
   (println "raft-rpc-mutant-nonleader-fails:" (:status (l/check! raft-rpc-mutant-nonleader-allows-write-fails)))
   (println "raft-rpc-mutant-unbounded-sess-fails:" (:status (l/check! raft-rpc-mutant-unbounded-sessions-fails)))
   (println "raft-rpc-mutant-backpressure-fails:" (:status (l/check! raft-rpc-mutant-backpressure-bypass-fails))))
