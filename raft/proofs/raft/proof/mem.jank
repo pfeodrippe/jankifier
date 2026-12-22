@@ -1,0 +1,120 @@
+(ns raft.proof.mem
+  "Section 27.2: Byte-Level Memory Slice, Ownership/Lifetime & Unchecked-Indexing
+  Model in Pure Jank.
+
+  Executes natively in live jank AND translates directly via `jank2lean` into
+  Lean 4 `structure`/`inductive` types (zero hand-written `.lean` files).
+
+  Models byte-addressed buffers/slices with explicit base address, length,
+  alignment, mutability, and allocation lifetime (`:alive?`), distinguishing:
+  - `:mr-ok [val :u32]` / `:mw-ok [slice MemSlice]`
+  - `:mr-oob` / `:mw-oob` (out-of-bounds access)
+  - `:mr-uaf` / `:mw-uaf` (use-after-free)
+  - `:mr-ro`  / `:mw-ro`  (write to immutable slice)
+
+  Connects directly to REAL production `raft.bin/reader-can-read?`,
+  `raft.bin/pack-u32`, and `raft.bin/u32-b0..b3`."
+  (:require [jank2lean :as l]
+            [raft.bin :as bin]))
+
+(l/defstruct-model MemSlice
+  [[:base :nat]
+   [:len :nat]
+   [:align :nat]
+   [:mutable? :bool]
+   [:alive? :bool]
+   [:bytes [:vec :u32]]])
+
+(l/defdata MemReadRes
+  [:mr-ok [val :u32]]
+  [:mr-oob]
+  [:mr-uaf])
+
+(l/defdata MemWriteRes
+  [:mw-ok [slice MemSlice]]
+  [:mw-oob]
+  [:mw-uaf]
+  [:mw-ro])
+
+(defn mem-make [base align mutable? bs]
+  {:base base
+   :len (count bs)
+   :align align
+   :mutable? mutable?
+   :alive? true
+   :bytes bs})
+(l/defschema mem-make [[base :nat] [align :nat] [mutable? :bool] [bs [:vec :u32]]] MemSlice)
+
+(defn mem-free [s]
+  (assoc s :alive? false))
+(l/defschema mem-free [[s MemSlice]] MemSlice)
+
+(defn mem-valid? [s]
+  (and (:alive? s)
+       (= (count (:bytes s)) (:len s))))
+(l/defschema mem-valid? [[s MemSlice]] :bool)
+
+(defn mem-read-u8 [s off]
+  (cond
+    (not (:alive? s)) (mr-uaf)
+    (>= off (:len s)) (mr-oob)
+    :else (mr-ok (bit-and (nth (:bytes s) off) 255))))
+(l/defschema mem-read-u8 [[s MemSlice] [off :nat]] MemReadRes)
+
+(defn mem-read-u8-unchecked
+  "Unchecked byte read (models compiled C++ `raw[off]` after bounds & lifetime
+  are discharged statically)."
+  [s off]
+  (bit-and (nth (:bytes s) off) 255))
+(l/defschema mem-read-u8-unchecked [[s MemSlice] [off :nat]] :u32)
+
+(defn bytes-set [bs idx v]
+  (into (vec (take idx bs))
+        (into [v] (vec (drop (+ idx 1) bs)))))
+(l/defschema bytes-set [[bs [:vec :u32]] [idx :nat] [v :u32]] [:vec :u32])
+
+(defn mem-write-u8 [s off b]
+  (cond
+    (not (:alive? s))    (mw-uaf)
+    (not (:mutable? s))  (mw-ro)
+    (>= off (:len s))    (mw-oob)
+    :else (mw-ok (assoc s :bytes (bytes-set (:bytes s) off (bit-and b 255))))))
+(l/defschema mem-write-u8 [[s MemSlice] [off :nat] [b :u32]] MemWriteRes)
+
+(defn mem-subslice [s off sub-len]
+  (if (and (:alive? s) (<= (+ off sub-len) (:len s)))
+    {:base (+ (:base s) off)
+     :len sub-len
+     :align 1
+     :mutable? (:mutable? s)
+     :alive? true
+     :bytes (vec (take sub-len (drop off (:bytes s))))}
+    (assoc s :alive? false :len 0 :bytes [])))
+(l/defschema mem-subslice [[s MemSlice] [off :nat] [sub-len :nat]] MemSlice)
+
+(defn mem-read-u32-be
+  "Reads a 4-byte big-endian u32 at `off` via REAL `raft.bin/pack-u32`."
+  [s off]
+  (cond
+    (not (:alive? s))          (mr-uaf)
+    (> (+ off 4) (:len s))     (mr-oob)
+    :else (let [bs (:bytes s)]
+            (mr-ok (bin/pack-u32 (nth bs off)
+                                 (nth bs (+ off 1))
+                                 (nth bs (+ off 2))
+                                 (nth bs (+ off 3)))))))
+(l/defschema mem-read-u32-be [[s MemSlice] [off :nat]] MemReadRes)
+
+(defn mem-write-u32-be
+  "Writes a 4-byte big-endian u32 at `off` via REAL `raft.bin/u32-b0..b3`."
+  [s off v]
+  (cond
+    (not (:alive? s))          (mw-uaf)
+    (not (:mutable? s))        (mw-ro)
+    (> (+ off 4) (:len s))     (mw-oob)
+    :else (let [bs0 (bytes-set (:bytes s) off (bin/u32-b0 v))
+                bs1 (bytes-set bs0 (+ off 1) (bin/u32-b1 v))
+                bs2 (bytes-set bs1 (+ off 2) (bin/u32-b2 v))
+                bs3 (bytes-set bs2 (+ off 3) (bin/u32-b3 v))]
+            (mw-ok (assoc s :bytes bs3)))))
+(l/defschema mem-write-u32-be [[s MemSlice] [off :nat] [v :u32]] MemWriteRes)

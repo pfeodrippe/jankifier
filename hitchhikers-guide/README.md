@@ -11,26 +11,23 @@ Every chapter:
 
 ## Quickstart
 
-### Run & Verify All 14 Chapters (Parallel Batch Runner)
-
-```bash
-cd hitchhikers-guide
-./run-all.sh
-```
-
-### Interactive REPL-Driven Proof Development
-
-```bash
-cd lean-kernel
-lein repl
-```
-
-Then from your editor or `tools/nrepl-eval.py`:
+You need [jank](https://jank-lang.org), Leiningen and [elan](https://github.com/leanprover/elan).
+Jack in from your editor (`cider-jack-in`, or "Jack-in" with Leiningen in Calva), or run
+`lein repl` in this folder. Then load a chapter and look at its theorems:
 
 ```clojure
-(jank2lean/load! "../hitchhikers-guide/src/hitchhikers/ch02_programs_and_theorems.jank")
-(hitchhikers.ch02-programs-and-theorems/run-checks!)
-(jank2lean/print-audit)
+(require '[hitchhikers.ch02-programs-and-theorems :as ch02] '[jank2lean :as l])
+(ch02/run-checks!)
+(l/print-audit)
+```
+
+[Writing a proof at the REPL](../jank2lean/README.md#writing-a-proof-at-the-repl) shows how to
+go on from a goal that is left.
+
+All 14 chapters, in parallel:
+
+```sh
+../jank2lean/tools/prove-all.sh --jobs 4
 ```
 
 ---

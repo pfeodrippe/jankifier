@@ -1,0 +1,85 @@
+;; Proofs from the command line: `lein prove` and `prove-all.sh` run this.
+(ns jank2lean.main
+  (:require [clojure.string :as str]
+            [jank2lean]
+            [jank2lean.host :as host]
+            [jank2lean.runtime :as rt]))
+
+(cpp/raw "
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+
+namespace jank::util
+{
+  void print_exception(error_ref e);
+}
+
+namespace jank2lean::main_ns
+{
+  inline long long now_ms()
+  {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+  }
+
+  /* Ends the process without jank's own teardown, which crashes when an exception's
+   * stack trace was made (UPSTREAM.md). */
+  inline void finish()
+  {
+    std::cout.flush();
+    std::fflush(nullptr);
+    std::_Exit(0);
+  }
+}")
+
+(defn run-entry
+  "Run one entry: a .jank file, evaluated with its definitions recorded;
+  `@run ns`, which calls the namespace's run-checks!; or `@eval form`."
+  [entry]
+  (cond
+    (str/starts-with? entry "@eval ")
+    (eval (read-string (subs entry 6)))
+
+    (str/starts-with? entry "@run ")
+    ((deref (resolve (symbol (str/trim (subs entry 5)) "run-checks!"))))
+
+    :else
+    (host/eval-file-captured entry)))
+
+(defn run-entry-safely
+  "run-entry, printing what it throws: the entries after it run all the same, and
+  the results that are missing are what tools/check_results.py reports."
+  [entry]
+  (try
+    (host/call-with-big-stack (fn [] (run-entry entry)))
+    (catch jank.error_ref e
+      (cpp/jank.util.print_exception e))
+    (catch jank.runtime.object_ref e
+      (println "jank error in" (str entry ":") (or (ex-message e) (pr-str e)))
+      (println (pr-str (ex-data e))))
+    (catch std.exception e
+      (println "jank error in" (str entry ":") (.what e)))))
+
+(defn manifest-entries [path]
+  (->> (str/split-lines (slurp path))
+       (map str/trim)
+       (remove (fn [line] (or (empty? line) (str/starts-with? line "#"))))))
+
+(defn -main
+  "Run the entries given as arguments, or with `--manifest FILE` the file's, one
+  a line, in order. Each entry's time is printed after it."
+  [& args]
+  (reset! rt/print-check-times? true)
+  (doseq [entry (if (= "--manifest" (first args))
+                  (manifest-entries (second args))
+                  args)]
+    (let [start (cpp/jank2lean.main_ns.now_ms)]
+      (run-entry-safely entry)
+      (println "[jank-time]" entry (- (cpp/jank2lean.main_ns.now_ms) start))))
+  (println "[disk-cache]" (host/cache-stats))
+  ;; What tools/check_results.py takes for a run that got to its end.
+  (println "jank result: done")
+  (cpp/jank2lean.main_ns.finish))
