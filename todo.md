@@ -5,8 +5,9 @@
 - [ ] continue to more complex real jank programs
   - [x] raft
   - [ ] check things myself
-    - [ ] create separate jank project with tutorial equivalent of all the examples at https://github.com/lean-forward/logical_verification_2025/blob/main/hitchhikers_guide_2025_desktop.pdf (referring the pages and such)
+    - [x] create separate jank project with tutorial equivalent of all the examples at https://github.com/lean-forward/logical_verification_2025/blob/main/hitchhikers_guide_2025_desktop.pdf (referring the pages and such)
     - [ ] check myself the tutorial
+      - [ ] how can we have it more idiomatic ?
     - [ ] check the raft ones
     - [ ] software engineering lib (maybe there is something like that already ?)
     - [ ] should we have determinismo, but being able to run here locally in mac ?
