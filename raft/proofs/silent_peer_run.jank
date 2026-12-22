@@ -1,0 +1,91 @@
+(ns silent-peer-run
+  "Three nodes over real TCP, one of them silent as a machine that is gone: the
+  other two elect a leader, and no turn of theirs waits for it."
+  (:require [raft.server :as server]
+            [raft.tcp]
+            [raft.transport :as transport]))
+
+(cpp/raw "#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <vector>
+
+static std::vector<int> silent_peer_fds;
+
+// Listens on `port` with its accept queue full, so whoever connects next hears
+// nothing. 0, or -1 when the port can't be had.
+extern \"C\" long silent_peer_open(long port) {
+  int const listener = socket(AF_INET, SOCK_STREAM, 0);
+  int const on = 1;
+  setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+  sockaddr_in at{};
+  at.sin_family = AF_INET;
+  at.sin_port = htons(static_cast<unsigned short>(port));
+  at.sin_addr.s_addr = inet_addr(\"127.0.0.1\");
+  silent_peer_fds.push_back(listener);
+  if(bind(listener, reinterpret_cast<sockaddr *>(&at), sizeof(at)) != 0 || listen(listener, 1) != 0)
+    return -1;
+  for(int i = 0; i < 16; ++i) {
+    int const caller = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(caller, F_SETFL, O_NONBLOCK);
+    connect(caller, reinterpret_cast<sockaddr *>(&at), sizeof(at));
+    silent_peer_fds.push_back(caller);
+  }
+  usleep(50000);
+  return 0;
+}
+
+extern \"C\" long silent_peer_close() {
+  for(int const fd : silent_peer_fds) close(fd);
+  silent_peer_fds.clear();
+  return 0;
+}")
+
+(defn now-ms [] (cpp/raft_tcp_now_ms))
+
+(defn turn!
+  "One turn of the nodes; how many milliseconds it took."
+  [net nodes]
+  (let [start (now-ms)]
+    (transport/poll! net)
+    (doseq [node nodes] (server/tick! node))
+    (doseq [node nodes] (server/receive! node))
+    (- (now-ms) start)))
+
+(defn run-beside-a-silent-peer
+  "Nodes 1 and 2 of three run for `ms`, on the ports after `base`; node 3 is silent."
+  [base ms]
+  (let [address (fn [id] ["127.0.0.1" (+ base id)])
+        ours {1 (address 1) 2 (address 2)}
+        net (assoc (transport/tcp-network ours) :addresses (assoc ours 3 (address 3)))
+        node (fn [id]
+               (server/new-server id [1 2 3] net
+                                  {:clock now-ms :election-timeout (+ 300 (* 150 id))}))
+        nodes (mapv node [1 2])
+        silent (cpp/silent_peer_open (+ base 3))
+        end (+ (now-ms) ms)
+        longest (loop [longest 0]
+                  (if (< (now-ms) end)
+                    (let [took (turn! net nodes)]
+                      (cpp/raft_tcp_sleep 2)
+                      (recur (max longest took)))
+                    longest))
+        leaders (count (filter server/leader? nodes))]
+    (transport/close-network! net)
+    (cpp/silent_peer_close)
+    {:silent silent :longest-turn-ms longest :leaders leaders}))
+
+(defn a-silent-peer-holds-nobody-up?
+  "Whether one run of a few elects a leader without a turn as long as a wait for
+  a connection (2 s). The first ones also wait for the compiler."
+  []
+  (boolean
+   (some (fn [n]
+           (let [{:keys [silent longest-turn-ms leaders]}
+                 (run-beside-a-silent-peer (+ 9410 (* 10 n)) 3000)]
+             (and (= silent 0)
+                  (= leaders 1)
+                  (< longest-turn-ms 1500))))
+         (range 6))))

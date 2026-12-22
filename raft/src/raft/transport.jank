@@ -196,12 +196,10 @@
                    (when-let [[host port] (get (:addresses net) to)]
                      (let [c (if tls?
                                (tls/connect! (active-client-ctx net) host port)
-                               (tcp/connect! host port))]
+                               (tcp/dial! host port))]
                        (if (pos? c)
                          (do
                            (swap! clients assoc pair c)
-                           (when (:backoff net)
-                             (swap! (:backoff net) dissoc pair))
                            c)
                          (do
                            (evict-client! net pair nil tls?)
@@ -213,9 +211,14 @@
             false
             (let [n (if tls?
                       (tls/send! fd data)
-                      (tcp/send! fd data))]
+                      (tcp/post! fd data))]
               (if (pos? n)
-                true
+                (do
+                  ;; Only a peer that answered ends the backoff: a link is under way
+                  ;; at once, also to a machine that is gone.
+                  (when (and (:backoff net) (if tls? (tls/up? fd) (tcp/up? fd)))
+                    (swap! (:backoff net) dissoc pair))
+                  true)
                 (do
                   (evict-client! net pair fd tls?)
                   false)))))
@@ -265,6 +268,8 @@
                                        (vals (deref (:clients net))))))
             ;; For TCP, use a single batched POSIX poll() syscall to read only
             ;; ready sockets (TLS polls all active handles to advance handshakes).
+            _ (when-not tls?
+                (doseq [fd fds] (tcp/flush! fd)))
             ready-fds (if (or tls? (empty? fds))
                         fds
                         (do
@@ -297,7 +302,8 @@
                 ready-fds)]
           ;; Bug #20 fix: evict and close any accepted or client socket that
           ;; reached EOF/error during poll() so FDs are never leaked or double-closed.
-          (doseq [fd ready-fds]
+          ;; Every one, ready or not: a link to a silent peer is never ready to read.
+          (doseq [fd fds]
             (let [dead? (if tls? (tls/failed? fd) (tcp/failed? fd))]
               (when dead?
                 (let [in-conns? (contains? (deref (:connections net)) fd)

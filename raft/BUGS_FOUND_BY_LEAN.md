@@ -175,6 +175,15 @@ Found by the same workload: power losses, twice in a row, with clients writing. 
 - **Proved:** `raft-old-segments-are-not-read-over-a-snapshot`. The scan and the whole `raft.durable` API are proved on real bytes in `fc-real-bin-tlv-and-scan-safety` and `fc-real-durable-full-api-safety`.
 - **Tested, not proved:** that a torn end is cut and what follows survives, for every way an append can be torn: on real files, and in the workload.
 
+## 18. One machine that is gone stopped the whole cluster (`raft.tcp`, `raft.transport`)
+Found by the same workload: one node stayed down, and the two others, both healthy, had no leader for a minute.
+- **Bug:** a node has one thread, and opening a connection waited up to 2 s for an answer. A machine that is gone doesn't refuse, it says nothing: every try kept the node from its other peer for longer than an election timeout, so each election started another one.
+- **Why the proofs missed it:** they model the sockets, and in the model a connection takes no time.
+- **Fix:** nothing a node does with another node waits. `tcp/dial!` starts a connection, `tcp/post!` queues what it doesn't take yet, `tcp/flush!` goes on with it at every turn and gives up a link on which nothing moves for 2 s. The backoff ends when the peer has answered, not when the connection was started.
+- **Proved** (`raft.proof.peer-links`, where the model counts the waits): `a-peer-never-makes-a-node-wait`, `every-byte-goes-out-once-and-in-order` however the connection cuts it, `a-silent-peer-is-given-up-after-two-seconds` and not before, `a-refused-link-fails-at-once`. The old way of connecting fails the first one.
+- **Tested:** `proofs/silent_peer_run.jank`, over real sockets. The old transport never elects a leader there; now a turn takes 2 ms.
+- **Not covered:** a TLS link that is never answered doesn't make the node wait either, but it isn't given up in a set time.
+
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.
 2. Run a targeted Lean-side `l/search!` against the broken variant to verify the failure mode produces a concrete counterexample, and `:none-found` on the fix.
