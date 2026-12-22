@@ -20,10 +20,6 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
-LEAN="${LEAN:-/Users/pfeodrippe/dev/lean4/build/release/stage1/bin/lean}"
-if [ ! -f JankHost.olean ] || [ JankHost.lean -nt JankHost.olean ]; then
-  LEAN_PATH="$PWD" "$LEAN" -o "$PWD/JankHost.olean" "$PWD/JankHost.lean" || exit 1
-fi
 if [ "$JOBS" -gt 1 ]; then
   if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
     exec python3 tools/prove-parallel.py --jobs "$JOBS" "${EXTRA_ARGS[@]}"
@@ -34,9 +30,9 @@ fi
 mkdir -p target
 LOG=target/jankprove.log
 start=$(date +%s)
-LEAN_PATH="$PWD" "$LEAN" --load-dynlib="$PWD/libjank_embed.dylib" --run JankProve.lean > "$LOG" 2>&1
+lein run -m jank2lean.main -- --manifest tools/manifest.txt > "$LOG" 2>&1
 code=$?
-echo "JankProve exit=$code seconds=$(( $(date +%s) - start ))"
+echo "prove-all exit=$code seconds=$(( $(date +%s) - start ))"
 grep '^\[disk-cache\]' "$LOG" | tail -1 || true
 python3 tools/timing.py "$LOG" target
 python3 tools/check_results.py "$LOG" tools/expected-status.txt

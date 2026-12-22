@@ -1,8 +1,7 @@
-# Lean-hosted jank with REPL theorem construction
+# jank2lean: prove jank code from its REPL
 
-jank runs inside the Lean process through `libjank_embed.dylib` (no `lean-sys`, no
-jank-hosted Lean). The public API is the ordinary library namespace `jank2lean`, which
-users alias or refer. `prove!` receives the theorem form and the proof form, resolves the
+`(:require [jank2lean :as l])` in an ordinary jank process loads Lean 4 into it. The public
+API is that one namespace. `prove!` receives the theorem form and the proof form, resolves the
 jank vars mentioned by the theorem, builds a Lean model of their live dependency slice,
 and has Lean's frontend elaborate and kernel-check the theorem in the same process.
 
@@ -22,28 +21,78 @@ changes are made, and no theorem call takes a file path.
 | Proof status | A test runner / CI table; only changed slices are re-checked | `l/status`, `l/stale` |
 | Lemma | A helper function: prove it once, reuse it everywhere | `l/deflemma`, `:uses`, `l/deps`, `l/users` |
 
-## REPL
+## Quickstart
 
-```clojure
-(ns demo (:require [jank2lean :as jl]))
-(defn f [n] (+ n 1))
+You need [jank](https://jank-lang.org), Leiningen and [elan](https://github.com/leanprover/elan)
+(Lean's installer; the Lean version in `lean-toolchain` is fetched the first time). Then
+jack in from your editor (`cider-jack-in` in Emacs, "Jack-in" with Leiningen in Calva), or:
 
-(jl/prove!
-  (jl/forall [n Nat] (jl/eq (f n) (+ n 1)))
-  (jl/tactics
-    (jl/intro n)
-    (jl/rfl)))
-;; => {:status :ok, :diagnostics [], :goals [], :dependencies ["demo/f"], ...}
-
-(jl/status ...)
-;; => :ok
+```sh
+lein repl
 ```
 
-`prove!` returns a structured result map:
+The first start builds a small library between jank and Lean and caches it in
+`~/.cache/jank2lean`. Lean itself starts in the background, so the first proof may wait
+some seconds; after that a small one takes milliseconds.
+
+```clojure
+(ns demo (:require [jank2lean :as l]))
+
+(defn dbl [x] (* 2 x))
+(l/defschema dbl [[x :nat]] :nat)
+
+(l/defthm dbl-grows [[x :nat]] (>= (dbl x) x))
+
+(l/explain dbl-grows)
+;; status: :ok (no errors)
+;; axioms: propext, Classical.choice, Quot.sound
+```
+
+Load files as you always do (`C-c C-k`, `require`, `load-file`): what they define is
+recorded for proofs.
+
+## Writing a proof at the REPL
+
+Write what you know, evaluate, read what is left, and go on. A case without steps, or a
+`l/have` without a proof, is a goal left open:
+
+```clojure
+(defn sum-to [n] (if (zero? n) 0 (+ n (sum-to (dec n)))))
+(l/defschema sum-to [[n :nat]] :nat)
+
+(l/defthm gauss [[n :nat]]
+  (= (* 2 (sum-to n)) (* n (+ n 1)))
+  {:proof [(l/induction n
+             (:zero (l/simp [sum-to]))
+             (:succ [n ih]))]})
+
+(l/explain gauss)
+;; error in demo/gauss (theorem)
+;;   at src/demo.jank:14:12
+;;   step: (l/induction n (:zero (l/simp [sum-to])) (:succ [n ih]))
+;;   message:
+;;     unsolved goals
+;;     case succ
+;;     n : Nat
+;;     ih : 2 * sum-to n = n * (n + 1)
+;;     ⊢ 2 * sum-to (n + 1) = (n + 1) * (n + 1 + 1)
+```
+
+- `(l/explain t)` checks `t` as it and your code are now, and prints where each error is
+  and the goal at that point.
+- `(l/goals t)` gives the same goals as data: `[{:case :hyps :goal}]`.
+- `(l/check! t)` gives the whole result map; `(l/check-ns!)` checks a namespace.
+- `(l/search! …)` looks for a counterexample first (below).
+
+Several clients (you and an agent, say) can use one REPL: checks run one at a time.
+
+### The result map
+
+`check!` and `prove!` return:
 
 ```clojure
 {:status :ok
- :diagnostics []          ; severity, message, line, column
+ :diagnostics []          ; severity, message, and where in the .jank source
  :goals []                ; unsolved-goal diagnostics on failure
  :dependencies ["lean-kernel.medium/fact" "lean-kernel.medium/spec-fact"]
  :assumptions ["untyped numbers default to jank's 32-bit Int32 semantics; ..." ...]
@@ -53,8 +102,6 @@ changes are made, and no theorem call takes a file path.
  :cached false
  :elapsed-ms 121}
 ```
-
-Redefining `f` in the same REPL changes the model used by the next `prove!`.
 
 ### Inspecting a failed proof
 
@@ -291,10 +338,10 @@ Restoring the correct `gcd` re-runs the proof and returns to `:ok`.
 Use `(jl/check-affected! keys)` to re-run affected theorems explicitly and
 `(jl/unwatch!)` to turn automatic checking off.
 
-## Parallel checks
+## Several checks
 
-`jl/check-many!` runs independent jobs as jank futures. Each job is
-`[imports context theorem proof ctx]`:
+`jl/check-many!` checks a vector of jobs, each `[imports context theorem proof ctx]`, one
+after the other:
 
 ```clojure
 (jl/check-many!
@@ -302,8 +349,7 @@ Use `(jl/check-affected! keys)` to re-run affected theorems explicitly and
    [[] "" theorem2 proof2 "my.ns"]])
 ```
 
-Checks are independent (see above), so they can be elaborated concurrently. Shared
-caches/status registries are atoms.
+To use more cores, use more processes: `tools/prove-all.sh --jobs 6`.
 
 ## Real workload: fsdb
 
@@ -654,12 +700,11 @@ jank proof forms above.
 
 ## How it works
 
-1. `JankRepl.lean` imports `Init`, hands the kernel environment to the dylib, loads
-   `runtime.jank`, the host backend `jank2lean/host.jank`, the public `jank2lean.jank`
-   library, then the example namespaces.
-2. `jank_embed.cpp` evaluates jank forms. Every top-level `def`/`defn` is captured as
-   source in a registry keyed by `ns/name`. REPL captures happen after evaluation; file
-   captures happen before, so a file can define and prove in one pass.
+1. `jank2lean.host` builds (once, `build-bridge.sh`) and loads a library made of
+   `kernel.cpp` and `JankHost.lean`. Lean starts with the first check, on its own thread.
+2. Every top-level `def`/`defn` is recorded as source in a registry keyed by `ns/name`,
+   before it is evaluated: `jank2lean.host` wraps `clojure.core/load` for files, and
+   `jank2lean.nrepl` wraps the nREPL server's eval.
 3. `prove!` quotes the theorem and evaluates the proof macros into jank data. At runtime
    `jank2lean.runtime/prove-runtime!`:
    - resolves the theorem’s free symbols and fetches their captured definitions;
@@ -671,32 +716,25 @@ jank proof forms above.
 
 ## Files
 
-- `project.clj` — the jank project definition; `:main` is `lean-kernel.examples`.
-- `repl.sh` — starts the Lean-hosted theorem REPL with the project sources.
-- `nrepl.sh` — starts the Lean-hosted jank nREPL server (port 7888).
-- `JankNRepl.lean` — headless nREPL host; loads the project and jank's nREPL server.
+- `project.clj` — the jank project definition; `lein repl` runs `jank2lean.repl`.
+- `lean-toolchain` — the Lean version.
+- `build-bridge.sh` — builds and caches the library between jank and Lean.
+- `jank-build.bb` — include folders and OpenSSL for the jank compiler.
 - `JankHost.lean` — Lean check host: imports, the shared prelude environment, the soundness audit, diagnostics.
-- `JankRepl.lean` — the Lean-hosted jank REPL; starts in `lean-kernel.examples`.
-- `JankProve.lean` — batch runtime tests: same-file define+prove, slicing, constants,
-  theorem shapes, cross-namespace definitions, hot reload building blocks, and real
-  `fact`/`gcd` correctness proofs.
-- `JankHot.lean` — define, prove, redefine, prove, and prove-that-the-old-theorem-fails.
-- `JankLeanLib.lean` — external Lean library import test.
-- `JankRun.lean` — load a jank file in-process.
 - `src/jank2lean.jank` — public library: logic vars, `prove!`, proof macros, all
   documented.
-- `src/jank2lean/host.jank` — installs the Lean C++ backend; loaded only by the
-  Lean-hosted REPL.
-- `src/jank2lean/nrepl.jank` — installs the nREPL eval capture hook and starts jank's
-  nREPL server.
+- `src/jank2lean/host.jank` — loads Lean into the process and records what files define.
+- `src/jank2lean/nrepl.jank` — records what an editor evaluates.
+- `src/jank2lean/repl.jank` — what `lein repl` runs: jank's REPL and nREPL server, with proofs.
+- `src/jank2lean/main.jank` — what `tools/prove.sh` runs: files, `@run ns`, `@eval form`.
 - `src/jank2lean/schema.jank` — jankifier type vocabulary mapped to Lean model types,
   plus the `defschema` registry.
 - `src/jank2lean/runtime.jank` — dependency slicing, model generation, proof translation,
   elaboration bridge.
 - `src/lean_kernel/simple.jank`, `medium.jank`, `complex.jank` — ordinary jank definitions,
   specs, and callable theorem functions.
-- `src/lean_kernel/examples.jank` — the `:main` namespace; requires the three examples.
-- `src/runtime_run.jank` — scripted runtime proofs used by `JankProve.lean`.
+- `src/lean_kernel/examples.jank` — requires the three examples.
+- `src/runtime_run.jank` — scripted runtime proofs.
 - `src/collision_run.jank` — same short name in two namespaces.
 - `src/macro_run.jank` — a macro used by a definition in its own namespace.
 - `src/unsupported_run.jank` — unsupported constructs are rejected.
@@ -1001,98 +1039,18 @@ jank proof forms above.
 - `src/leanlib_run.jank` — external Lean import.
 - `LeanLibDemo.lean` — the small external Lean library used by that test.
 - `jank_kernel.hpp` / `kernel.cpp` — direct kernel bridge and definition registry.
-- `jank_embed.cpp` — jank initialization, GC integration, eval, definition capture.
 - `proofs.jank` — low-level direct kernel-term smoke test.
 - `reload.jank` — plain jank hot-reload demo.
 
-## Jank project / module resolution
+## The REPL and editors
 
-The jank sources are a normal project:
+`lein repl` is the alias `run -m jank2lean.repl` in `project.clj`: jank's own REPL and nREPL
+server, started after jank2lean is loaded. The port is in `.nrepl-port`. An editor's
+jack-in runs the same command. To connect to a REPL that is already running, use
+`cider-connect-clj` (Calva: "Connect to a running REPL") with that port.
 
-```text
-project.clj
-src/jank2lean.jank
-src/jank2lean/runtime.jank
-src/lean_kernel/simple.jank
-src/lean_kernel/medium.jank
-src/lean_kernel/complex.jank
-src/lean_kernel/examples.jank
-```
-
-`project.clj` sets `:main lean-kernel.examples`, which requires the three example
-namespaces. The Leiningen plugin passes the project classpath as the jank module path,
-so `jank2lean`, `lean-kernel.simple`, etc. resolve without hardcoded paths.
-
-The theorem REPL is the Lean-hosted one:
-
-```sh
-./repl.sh
-```
-
-Then:
-
-```clojure
-(medium/fact-correct)
-;; => {:status :ok, ...}
-
-(complex/gcd-correct)
-;; => {:status :ok, ...}
-
-(jl/status (medium/fact-correct))
-;; => :ok
-
-(ns lean-kernel.medium)
-(fact-correct)
-;; => {:status :ok, ...}
-```
-
-`./repl.sh` loads the project sources into the Lean process and starts in
-`lean-kernel.examples`. The embedded jank runtime is configured with `src` on its module
-path, so `(require '[lean-kernel.medium])` also works from the REPL.
-
-The plain jank project REPL also resolves the modules:
-
-```sh
-lein jank repl
-;; or:
-jank --module-path src repl
-jank --module-path src run src/lean_kernel/simple.jank
-```
-
-But standalone jank has no Lean backend, so a theorem call there returns:
-
-```text
-{:status :error :diagnostics [{:severity "error" :message "theorem proving requires ..."}]}
-```
-
-Without `--module-path src` (or a project), `(:require [jank2lean ...])` cannot find
-the module. That is the `runtime/module-not-found` error.
-
-## CIDER / nREPL
-
-Jank's own nREPL server runs inside the Lean process. Start it with:
-
-```sh
-./nrepl.sh
-```
-
-It listens on `127.0.0.1:7888` and writes `.nrepl-port`. In Emacs:
-
-```text
-M-x cider-connect-clj RET 127.0.0.1 RET 7888 RET
-```
-
-Open `src/lean_kernel/medium.jank` and evaluate `(fact-correct)`, or use the examples
-namespace and evaluate `(medium/fact-correct)`. The nREPL eval hook captures definitions
-before each eval, so `defn` in CIDER followed by `prove!` works in the same session.
-Standalone `lein jank repl` uses the same nREPL protocol but does **not** have the Lean
-backend; use `./nrepl.sh` for theorem checking.
-
-A plain `require` does not record a file's definitions for proofs. Load proof files with
-`(jank2lean/load! "src/raft/proof/election.jank")`. It records the sources, then requires
-the namespace with `:reload`. Evals run on a thread with a 1 GiB stack, so large proof
-files load in the REPL. When the server is ready, it is listening on port 7888. The
-"ready" line in its log is buffered, so check the port instead of the log.
+Use `(require 'my.ns :reload)` or your editor's load command after editing a file. Evals
+run on a thread with a 1 GiB stack, so large proof files load in the REPL.
 
 Replace a var with a model in proofs (the live code is unchanged):
 
@@ -1108,26 +1066,18 @@ Replace a var with a model in proofs (the live code is unchanged):
 ## Build and run
 
 ```sh
-./build-dylib.sh
+# prove files: a file, `@run ns` for its (run-checks!), or `@eval form`
+./tools/prove.sh src/raft/proof/crash_safety.jank '@run raft.proof.crash-safety'
 
-# batch runtime proofs
-LEAN_PATH="$PWD" lean --load-dynlib="$PWD/libjank_embed.dylib" --run JankProve.lean
+# everything in tools/manifest.txt, compared with tools/expected-status.txt
+./tools/prove-all.sh --jobs 6
 
-# hot reload
-LEAN_PATH="$PWD" lean --load-dynlib="$PWD/libjank_embed.dylib" --run JankHot.lean
-
-# interactive theorem REPL
-./repl.sh
-
-# scripted REPL session
-./repl.sh < demo.in
-
-# external Lean library
-lean -o LeanLibDemo.olean LeanLibDemo.lean
-LEAN_PATH="$PWD" lean --load-dynlib="$PWD/libjank_embed.dylib" --run JankLeanLib.lean
+# a proof that imports a Lean library, found through LEAN_PATH
+lean -o target/lean/LeanLibDemo.olean LeanLibDemo.lean
+LEAN_PATH="$PWD/target/lean" ./tools/prove.sh src/leanlib_run.jank
 ```
 
-`JankProve.lean` output is structured. Representative lines:
+The output is structured. Representative lines:
 
 ```text
 runtime-unsupported: {:status :error, :diagnostics [{:severity error, :message "unsupported vector literal" ...}], ...}

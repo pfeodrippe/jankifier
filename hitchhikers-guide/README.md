@@ -14,15 +14,15 @@ Every chapter:
 ### Run & Verify All 14 Chapters (Parallel Batch Runner)
 
 ```bash
-cd /Users/pfeodrippe/dev/jankifier/hitchhikers-guide
+cd hitchhikers-guide
 ./run-all.sh
 ```
 
 ### Interactive REPL-Driven Proof Development
 
 ```bash
-cd /Users/pfeodrippe/dev/jankifier/lean-kernel
-./nrepl.sh
+cd lean-kernel
+lein repl
 ```
 
 Then from your editor or `tools/nrepl-eval.py`:

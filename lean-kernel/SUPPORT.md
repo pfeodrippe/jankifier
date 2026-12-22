@@ -53,7 +53,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 
 | Area | Status | Notes / evidence |
 |---|---|---|
-| Analyzer-IR definitions and dependencies | Supported | `src/analyzer_run.jank`, `JankProve.lean` |
+| Analyzer-IR definitions and dependencies | Supported | `src/analyzer_run.jank` |
 | Deep IR reference semantics & auto-generated shallow-to-deep D2 certificates | Supported | Pure-jank `src/jank2lean/ir.jank` + `src/deep_semantics_run.jank` (D1 fuel monotonicity + D2 certificates) AND automatic live Analyzer-IR D2 certificate generator with cross-function live IR inlining `src/jank2lean/d2_cert.jank` + `src/d2_cert_run.jank` + `src/raft/proof/d2_raft_certs.jank` (`19` auto-generated live-IR certificates + `5` deep-IR composed Raft proofs + `2` mutants across `core`, `bin`, `disk-store`, `rpc`, `reactor`, `tls`, `durable`, `tcp`, `cli`) |
 | Source fallback | Partial | `:model-source :source`; narrower than analyzer IR (`0` fallbacks in full manifest) |
 | `do`, `if`, `let`, `case`, `cond` | Supported | `src/ir_control_run.jank`, `src/kw_case_run.jank` |
@@ -138,7 +138,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Content-addressed on-disk + in-memory check cache | Supported | exact-key `.key`/`.edn` cache in `target/lean-cache` + parallel shard runner (`./tools/prove-all.sh --jobs 6`) |
 | Opt-in native computation (`{:trust #{:native}}`) | Supported | `native_decide` rejected by default (`:axiom-violation`), allowed only with explicit opt-in recorded in `:assumptions`; `src/track_f_run.jank` |
 | Mutation / non-vacuity checking | Supported | live-vs-mutant pairs across Raft core, cluster, C++, aux, and concurrency (`mutation_run.jank`, `cpp_safety.jank`, `aux_safety.jank`, `d3_models_run.jank`) |
-| Hot reload, nREPL workflow & `@run`/`@eval` runner | Supported | `JankHot.lean`, `./nrepl.sh` (`src/jank2lean/nrepl.jank`), `@run <ns>` / `@eval <form>` in `tools/manifest.txt` & `./tools/prove.sh` |
+| Hot reload, nREPL workflow & `@run`/`@eval` runner | Supported | `lein repl` (`src/jank2lean/repl.jank`, `nrepl.jank`), `@run <ns>` / `@eval <form>` in `tools/manifest.txt` & `./tools/prove.sh` |
 
 ## Workloads
 
@@ -158,7 +158,6 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Lower-level LLVM `.ll` / Mach-O ARM64 / ELF64 x86-64 binary ingestion, byte-slice memory, full Sail/SDM ISA & ABI proofs | Supported | Pure-jank decoders & models proved against REAL `clang -O2` Mach-O ARM64 & ELF64 x86-64 machine-code bytes, LLVM `.ll` IR, `raft.core/quorum`, `raft.bin/pack-u32`, `raft.bin/reader-can-read?`, and `raft_cpp::Crc32BitStep` (`llvm_ir.jank` / `llvm_validation_run.jank`, `mem.jank` / `mem_safety_run.jank`, `isa.jank` / `isa_kernel_run.jank`, `bin_ingest.jank` / `binary_ingest_run.jank`, `isa_full.jank` / `isa_full_run.jank`: Sail ARMv8-A NZCV vs Intel SDM RFLAGS duality, `MemSlice` loads/stores + OOB/UAF/RO faults, AAPCS64 & SysV AMD64 callee-saved/SP ABI preservation) |
 | Raft consensus, linearizability, reconfiguration & crash-recovery safety | Supported | 13 general consensus/linearizability/crash theorems + 4 non-vacuity mutants (`src/raft/proof/consensus_safety.jank`: Figure 8 no indirect commit, no uncommitted SM reads, deposed-leader ReadIndex exclusion, cross-leader RYW, out-of-order `AppendEntriesResponse` monotonicity, idempotent `AppendEntries`, uncommitted config rollback, removed-node isolation, `InstallSnapshot` livelock/dedup, `PreVote`, `TimeoutNow`, torn WAL atomic vote recovery) + 4 production Raft bugs fixed (#37–#40) |
 | *Hitchhiker's Guide to Logical Verification* (2025) tutorial (`../hitchhikers-guide/`) | Supported | Standalone 14-chapter idiomatic jank tutorial (`92` `defthm`s + `2` `deflemma`s, pp. 3–198, zero `.lean` files, zero `sorry`, standard Lean axioms only); verified via `../hitchhikers-guide/run-all.sh` |
-| Clojars packaging (`jank2lean` + standalone `raft` + `raft-proofs`) | Supported | `packages/jank2lean/build-package.sh`, `packages/raft/build-package.sh` |
 
 ## Raft safety and liveness properties
 

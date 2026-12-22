@@ -68,6 +68,5 @@ RAFT_RUN_TICKS=10000000 \
 
 ## Verification & Packaging
 
-- Build runtime + proof JARs: `./packages/raft/build-package.sh`
 - Full formal verification suite: `./tools/prove-all.sh --jobs 6` (generates `AUDIT_REPORT.md`)
 - Multi-process OS crash/failover/mTLS chaos: `./tools/raft-prod-chaos.sh` and `./tools/raft-multiprocess-chaos.sh`

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a JankProve log with tools/expected-status.txt.
+"""Compare a prove-all log with tools/expected-status.txt.
 
 Every check prints `label: <result>`, where <result> is `:ok`, `:error`, or a
 map containing `:status :ok|:error` (possibly spanning several lines when

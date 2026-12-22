@@ -176,3 +176,22 @@ Both convert integer operands via `to_real` (`f64`, 53-bit significand). Above $
 - Using `clojure.core/defmethod` from any user namespace fails during analysis with: `The var clojure.core/defmethod* is private and can only be accessed from namespace clojure.core`.
 - `clojure.core/defprotocol`, `clojure.core/defrecord`, and `clojure.core/reify` are not yet defined in jank's `clojure.core`.
 - `jank2lean` provides live-executable, Lean-verifiable `l/defdata`, `l/match`, `l/defrecord`, `l/defprotocol`, `l/extend-protocol`, `l/defmulti`, `l/defmethod`, and `l/reify` directly (`src/adt_run.jank`, `src/dispatch_run.jank`).
+
+## 11. The process crashes on exit after an exception's stack trace was made
+
+**Status:** local note, not to be filed. Found 2026-12-22 (public build of 2026-12-17).
+
+After any exception whose stack trace was resolved, even a caught one, `llvm_shutdown` ends in a
+null dereference: `object_tracker::remove_jit_debug_objects` → `cpptrace`'s
+`jit_object_manager::remove_jit_object` → `dwarf_dealloc_die`. Buffered output is lost and the exit
+code is 139. `jank2lean.main` flushes and calls `_Exit` instead (`src/jank2lean/main.jank`).
+
+## 12. On macOS, a JIT binds OpenSSL's functions to LibreSSL or BoringSSL
+
+**Status:** local note, not to be filed. Found 2026-12-22.
+
+System frameworks bring `/usr/lib/libssl.48.dylib` and `libboringssl.dylib` into the process, and
+the JIT looks a name up in the whole process before the libraries given with `-l`. So
+`SSL_CTX_new` came from BoringSSL and `TLS_server_method` from LibreSSL, while the headers were
+OpenSSL's, and the first call crashed. `raft.tls` takes each function from the library its headers
+are of (`raft_openssl_function`).

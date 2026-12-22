@@ -2,7 +2,7 @@
 """Parallel proof manifest runner for lean-kernel.
 
 Reads the exact file list from tools/manifest.txt (single source of truth shared
-with JankProve.lean), partitions files into dependency-preserving shards
+with jank2lean.main), partitions files into dependency-preserving shards
 `(name, prefix, owned)`, runs them concurrently across `--jobs N` workers
 sharing the atomic on-disk check cache, extracts only each shard's owned output
 (zero duplicate labels), and checks every result against
@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -20,7 +21,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from generate_audit_report import write_audit_report
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LEAN = os.environ.get("LEAN", "/Users/pfeodrippe/dev/lean4/build/release/stage1/bin/lean")
 
 # Explicit Raft proof shards: (name, prefix_prereqs, owned_files).
 # Prefix prereqs are evaluated so jank2lean has every transitive source file
@@ -280,14 +280,26 @@ def extract_owned_output(raw, first_owned):
     return raw[idx:]
 
 
-def run_shard(name, prefix, owned, env):
+def jank_command():
+    """The jank command `lein run` makes of project.clj, up to the program's
+    arguments. Asked for once: this also builds what the project needs, which
+    shards starting at the same time would do over each other."""
+    out = subprocess.run(["lein", "run", "-v", "-m", "jank2lean.main", "--"], cwd=ROOT,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for line in out.stdout.splitlines():
+        if line.startswith("> jank "):
+            words = shlex.split(line[2:])
+            return words[:words.index("--") + 1]
+    sys.exit("prove-parallel: lein run didn't start jank:\n" + out.stdout)
+
+
+def run_shard(command, name, prefix, owned, env):
     t0 = time.time()
     files = list(prefix) + list(owned) + [
         '@eval (println "[proved-vars]" (pr-str (jank2lean/proved-vars "raft.")))',
         '@eval (println "[audit-json]" (jank2lean/audit-export-json))',
     ]
-    cmd = [LEAN, f"--load-dynlib={ROOT}/libjank_embed.dylib", "--run", "tools/JankTry.lean"] + files
-    proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.run(command + files, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     dt = time.time() - t0
     owned_out = extract_owned_output(proc.stdout, owned[0]) if owned else proc.stdout
     return name, proc.returncode, dt, proc.stdout, owned_out
@@ -315,6 +327,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--only", help="run only these shards (comma separated), and check nothing")
     ap.add_argument("--min-raft-coverage", type=float, default=100.0)
     args = ap.parse_args()
 
@@ -352,14 +365,17 @@ def main():
         shards.append(("core-b", base_core, tail_core[mid:]))
 
     env = os.environ.copy()
-    env["LEAN_PATH"] = ROOT
     if args.no_cache:
         env["JANK2LEAN_NO_DISK_CACHE"] = "1"
+
+    if args.only:
+        shards = [s for s in shards if s[0] in args.only.split(",")]
+    command = jank_command()
 
     t0 = time.time()
     results = {}
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futs = {pool.submit(run_shard, name, pre, ow, env): name for name, pre, ow in shards}
+        futs = {pool.submit(run_shard, command, name, pre, ow, env): name for name, pre, ow in shards}
         for fut in as_completed(futs):
             name, rc, dt, full_out, owned_out = fut.result()
             results[name] = (rc, dt, full_out, owned_out)
@@ -396,6 +412,10 @@ def main():
             out_f.write(f"=== shard {name} (exit={rc}, {dt:.1f}s) ===\n")
             out_f.write(owned_out)
             out_f.write("\n")
+
+    if args.only:
+        print(f"[log] {os.path.relpath(log_path, ROOT)}")
+        sys.exit(1 if any_fail else 0)
 
     prod_defs = count_prod_raft_defs()
     proved_defs = proved_raft & prod_defs

@@ -2,7 +2,15 @@
 
 #include <clang-c/Index.h>
 #include <algorithm>
+#include <functional>
+#include <future>
+#include <mutex>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +21,7 @@
 #include <jank/runtime/obj/symbol.hpp>
 #include <jank/runtime/rtti.hpp>
 #include <jank/runtime/context.hpp>
+#include <jank/runtime/module/loader.hpp>
 #include <jank/c_api.h>
 #include <jank/analyze/expression.hpp>
 #include <jank/analyze/expr/call.hpp>
@@ -51,8 +60,6 @@
 #include <jank/runtime/obj/persistent_array_map.hpp>
 
 #include <lean/lean.h>
-#include <kernel/declaration.h>
-#include <kernel/environment.h>
 
 #include <cstdlib>
 #include <fstream>
@@ -63,8 +70,6 @@
 #include <vector>
 
 extern "C" lean_object *l_String_toName(lean_object *);
-extern "C" lean_object *l_Lean_Environment_evalConst(lean_object *, lean_object *, lean_object *, lean_object *, uint8_t);
-extern lean_object *l_Lean_Options_empty;
 extern "C" lean_object *lean_expr_mk_const(lean_object *, lean_object *);
 extern "C" lean_object *lean_expr_mk_app(lean_object *, lean_object *);
 extern "C" lean_object *lean_expr_mk_bvar(lean_object *);
@@ -74,13 +79,24 @@ extern "C" lean_object *lean_expr_mk_forall(lean_object *, lean_object *, lean_o
 extern "C" lean_object *lean_level_mk_zero(lean_object *);
 extern "C" lean_object *lean_level_mk_succ(lean_object *);
 extern "C" lean_object *lean_level_mk_param(lean_object *);
+
+/* Lean's runtime (libleanshared). */
+extern "C" void lean_initialize();
+extern "C" void lean_init_task_manager();
+extern "C" void lean_io_mark_end_initialization();
+extern "C" void lean_initialize_thread();
+extern "C" void lean_finalize_thread();
+
+/* JankHost.lean, compiled to C and linked into this library. */
+extern "C" lean_object *initialize_JankHost(uint8_t builtin);
+extern "C" lean_object *jank2lean_init(lean_object *sysroot);
+extern "C" lean_object *jank2lean_elab(lean_object *request);
+extern "C" lean_object *jank2lean_cache_stats();
+extern "C" lean_object *jank2lean_error_string(lean_object *error);
 extern "C" lean_object *
-lean_mk_definition_val(lean_object *, lean_object *, lean_object *, lean_object *, lean_object *,
-                       uint8_t, lean_object *);
+jank2lean_add_theorem(lean_object *name, lean_object *type, lean_object *proof);
 
 namespace {
-  lean_object *g_env{ nullptr };
-  lean_object *g_host_env{ nullptr };
   std::vector<lean_object *> g_exprs;
 
   /* Keep the source of every top-level def the host has seen, keyed by
@@ -136,7 +152,7 @@ namespace {
   std::string to_std(jank::runtime::object_ref const o);
 
   void capture_form(jank::runtime::object_ref const form, std::string const &code,
-                    std::string &tracked_ns, std::vector<std::string> *keys = nullptr) {
+                    std::string &tracked_ns, std::vector<std::string> *keys, bool const only_missing) {
     if(form.is_nil() || !form.has_behavior(jank::runtime::object_behavior::sequence_like)) {
       return;
     }
@@ -157,7 +173,11 @@ namespace {
     if(head->name == "raw" && head->ns == "cpp") {
       auto const rest{ form.next() };
       if(!rest.is_nil()) {
-        g_cpp_raw.push_back(to_std(rest.first()));
+        auto const code{ to_std(rest.first()) };
+        /* A file loaded again records the same code again. */
+        if(std::find(g_cpp_raw.begin(), g_cpp_raw.end(), code) == g_cpp_raw.end()) {
+          g_cpp_raw.push_back(code);
+        }
       }
       return;
     }
@@ -174,6 +194,9 @@ namespace {
     }
     auto const ns{ name->ns.empty() ? tracked_ns : std::string(name->ns.data(), name->ns.size()) };
     auto const key{ ns + "/" + std::string(name->name.data(), name->name.size()) };
+    if(only_missing && g_defs.contains(key)) {
+      return;
+    }
     g_defs[key] = source_text(form, code);
     if(keys) {
       keys->push_back(key);
@@ -189,6 +212,8 @@ namespace {
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(
       jtl::immutable_string{ s.data(), s.size() });
   }
+
+  void start_lean();
 
   lean_object *mk_name(std::string const &s) {
     return l_String_toName(lean_mk_string(s.c_str()));
@@ -249,59 +274,135 @@ namespace {
     return jstr(std::to_string(g_exprs.size() - 1));
   }
 
-  lean_object *mk_true_or_error(jank::runtime::object_ref const &type,
-                                jank::runtime::object_ref const &proof,
-                                std::string const &name) {
-    if(!g_env) {
-      throw std::runtime_error("no Lean environment; call jankSetEnv first");
+  /* When this process started, in seconds since the epoch. */
+  time_t process_start_time() {
+#ifdef __APPLE__
+    kinfo_proc info{};
+    size_t size{ sizeof(info) };
+    int mib[4]{ CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    if(sysctl(mib, 4, &info, &size, nullptr, 0) == 0) {
+      return info.kp_proc.p_starttime.tv_sec;
     }
-    auto const n{ mk_name(name) };
-    auto const all{ lean_alloc_ctor(1, 2, 0) };
-    lean_inc(n);
-    lean_ctor_set(all, 0, n);
-    lean_ctor_set(all, 1, lean_box(0));
-    auto const te{ expr_at(to_std(type)) };
-    auto const pe{ expr_at(to_std(proof)) };
-    lean_inc(te);
-    lean_inc(pe);
-    auto const def{ lean_mk_definition_val(n, lean_box(0), te, pe, lean_box(0), 0, all) };
-    auto const decl{ lean_alloc_ctor(static_cast<unsigned>(lean::declaration_kind::Definition), 1, 0) };
-    lean_ctor_set(decl, 0, def);
-    lean::declaration const d{ decl };
-    lean::environment const env{ g_env, true };
-    /* Check the declaration against the kernel environment handed over by Lean. The
-       resulting environment is not kept: the demo proofs are independent, and swapping it
-       in for later checks is not stable. */
-    auto const new_env{ env.add(d, true) };
-    (void)new_env;
-    return nullptr;
+#else
+    struct stat s{};
+    if(::stat("/proc/self", &s) == 0) {
+      return s.st_ctime;
+    }
+#endif
+    return 0;
   }
-}
 
-extern "C" LEAN_EXPORT lean_object *l_jankSetEnv(lean_object *env, lean_object *) {
-  lean_inc(env);
-  if(g_env) {
-    lean_dec(g_env);
+  /* The result of a finished Lean IO action (consumed), or its error thrown. */
+  void check_io(lean_object *res) {
+    if(lean_io_result_is_ok(res)) {
+      return;
+    }
+    auto const e{ lean_io_result_get_error(res) };
+    lean_inc(e);
+    lean_dec(res);
+    auto const message{ jank2lean_error_string(e) };
+    std::string const out{ lean_string_cstr(message) };
+    lean_dec(message);
+    throw std::runtime_error(out);
   }
-  g_env = env;
-  return lean_io_result_mk_ok(lean_box(0));
-}
 
-extern "C" LEAN_EXPORT lean_object *jankSetEnv(lean_object *env, lean_object *world) {
-  return l_jankSetEnv(env, world);
-}
-
-extern "C" LEAN_EXPORT lean_object *l_jankSetHostEnv(lean_object *env, lean_object *) {
-  lean_inc(env);
-  if(g_host_env) {
-    lean_dec(g_host_env);
+  void io_unit(lean_object *res) {
+    check_io(res);
+    lean_dec(res);
   }
-  g_host_env = env;
-  return lean_io_result_mk_ok(lean_box(0));
-}
 
-extern "C" LEAN_EXPORT lean_object *jankSetHostEnv(lean_object *env, lean_object *world) {
-  return l_jankSetHostEnv(env, world);
+  std::string io_string(lean_object *res) {
+    check_io(res);
+    std::string const out{ lean_string_cstr(lean_io_result_get_value(res)) };
+    lean_dec(res);
+    return out;
+  }
+
+  /* Lean recurses deeply, in its initializers and in elaboration, and jank calls from
+   * threads whose stacks are small (nREPL's futures; std::thread has 512 KB on macOS). */
+  pthread_t lean_thread(void *(*run)(void *), void *arg) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256ull * 1024ull * 1024ull);
+    pthread_t thread;
+    auto const rc{ pthread_create(&thread, &attr, run, arg) };
+    pthread_attr_destroy(&attr);
+    if(rc != 0) {
+      throw std::runtime_error("can't start a thread for Lean");
+    }
+    return thread;
+  }
+
+  /* Starts Lean in this process, on the first check: a REPL that proves nothing
+   * never pays for it. Lean's main thread must outlive every use of it, and jank's
+   * callers come and go, so Lean gets a thread that initializes it and then sleeps. */
+  void start_lean() {
+    static std::mutex lock;
+    static bool started{ false };
+    std::lock_guard<std::mutex> const guard{ lock };
+    if(started) {
+      return;
+    }
+    std::promise<std::string> ready;
+    auto failure{ ready.get_future() };
+    pthread_detach(lean_thread(
+      [](void *p) -> void * {
+        std::string error;
+        try {
+          lean_initialize();
+          io_unit(initialize_JankHost(1));
+          lean_io_mark_end_initialization();
+          lean_init_task_manager();
+          io_unit(jank2lean_init(lean_mk_string(JANK2LEAN_LEAN_SYSROOT)));
+        } catch(std::exception const &e) {
+          error = std::string("can't start Lean: ") + e.what();
+        }
+        static_cast<std::promise<std::string> *>(p)->set_value(error);
+        while(true) {
+          pause();
+        }
+        return nullptr;
+      },
+      &ready));
+    auto const error{ failure.get() };
+    if(!error.empty()) {
+      throw std::runtime_error(error);
+    }
+    started = true;
+  }
+
+  /* Runs `f` (a call into Lean returning a string) on a thread of its own, known to
+   * Lean's runtime, and returns its result. `f` touches no jank object: jank's GC
+   * doesn't know the thread. */
+  std::string on_lean_thread(std::function<std::string()> const &f) {
+    struct job {
+      std::function<std::string()> const &f;
+      std::string out;
+      std::string error;
+      bool failed{ false };
+    };
+    start_lean();
+    job j{ f, {}, {} };
+    auto const thread{ lean_thread(
+      [](void *p) -> void * {
+        auto &j{ *static_cast<job *>(p) };
+        lean_initialize_thread();
+        try {
+          j.out = j.f();
+        } catch(std::exception const &e) {
+          j.error = e.what();
+          j.failed = true;
+        }
+        lean_finalize_thread();
+        return nullptr;
+      },
+      &j) };
+    pthread_join(thread, nullptr);
+    if(j.failed) {
+      throw std::runtime_error(j.error);
+    }
+    return j.out;
+  }
 }
 
 namespace lean_kernel {
@@ -310,15 +411,21 @@ namespace lean_kernel {
   }
 
   void capture_code(std::string const &code, std::string const &initial_ns, uint64_t max_forms,
-                    std::vector<std::string> *keys) {
+                    std::vector<std::string> *keys, bool const only_missing) {
     std::string tracked_ns{ initial_ns };
     for(uint64_t n{ 1 }; max_forms == 0 || n <= max_forms; ++n) {
-      auto const form{ jank::runtime::__rt_ctx->read_string(
-        jtl::immutable_string{ code.data(), code.size() }, reader_opts(), n) };
+      jank::runtime::object_ref form{};
+      try {
+        form = jank::runtime::__rt_ctx->read_string(
+          jtl::immutable_string{ code.data(), code.size() }, reader_opts(), n);
+      } catch(...) {
+        /* Code that can't be read: jank says why when it evaluates it. */
+        break;
+      }
       if(form == eof_sentinel()) {
         break;
       }
-      capture_form(form, code, tracked_ns, keys);
+      capture_form(form, code, tracked_ns, keys, only_missing);
     }
   }
 
@@ -333,11 +440,57 @@ namespace lean_kernel {
     capture_code(buf.str(), initial_ns, 0);
   }
 
+  jank::runtime::object_ref module_source_path(jank::runtime::object_ref ns) {
+    auto const module{ to_std(ns) };
+    if(jank::runtime::module::is_core_module(module)) {
+      return jstr("");
+    }
+    auto const found{ jank::runtime::__rt_ctx->module_loader.find(
+      module, jank::runtime::module::origin::source) };
+    if(found.is_err()) {
+      return jstr("");
+    }
+    auto const &sources{ found.expect_ok().sources };
+    auto const &entry{ sources.jank.is_some() ? sources.jank : sources.cljc };
+    if(entry.is_none()) {
+      return jstr("");
+    }
+    auto const &file{ entry.unwrap() };
+    std::string const path{ file.path.data(), file.path.size() };
+    if(file.archive_path.is_some()) {
+      auto const &jar{ file.archive_path.unwrap() };
+      return jstr(std::string{ jar.data(), jar.size() } + ":" + path);
+    }
+    return jstr(path);
+  }
+
+  jank::runtime::object_ref read_source(jank::runtime::object_ref path) {
+    auto const file{ jank::runtime::module::loader::read_file(to_std(path)) };
+    if(file.is_err()) {
+      throw std::runtime_error("can't read " + to_std(path));
+    }
+    auto const &view{ file.expect_ok() };
+    return jstr({ view.data(), view.size() });
+  }
+
+  jank::runtime::object_ref changed_since_start(jank::runtime::object_ref path) {
+    auto file{ to_std(path) };
+    if(auto const jar{ file.find(".jar:") }; jar != std::string::npos) {
+      file.resize(jar + 4);
+    }
+    struct stat s{};
+    if(::stat(file.c_str(), &s) != 0) {
+      return jank::runtime::make_box(true);
+    }
+    return jank::runtime::make_box(s.st_mtime >= process_start_time());
+  }
+
   jank::runtime::object_ref capture_code_obj(jank::runtime::object_ref code,
-                                             jank::runtime::object_ref ns) {
+                                             jank::runtime::object_ref ns,
+                                             bool const only_missing) {
     try {
       std::vector<std::string> keys;
-      capture_code(to_std(code), to_std(ns), 0, &keys);
+      capture_code(to_std(code), to_std(ns), 0, &keys, only_missing);
       jank::runtime::object_ref list{};
       for(auto it{ keys.rbegin() }; it != keys.rend(); ++it) {
         list = jank::runtime::make_box<jank::runtime::obj::cons>(jstr(*it), list);
@@ -677,6 +830,12 @@ namespace lean_kernel {
     }
   }
 
+  jank::runtime::object_ref call_alone(jank::runtime::object_ref fn) {
+    static std::recursive_mutex lock;
+    std::lock_guard<std::recursive_mutex> const guard{ lock };
+    return fn.call();
+  }
+
   jank::runtime::object_ref call_with_big_stack(jank::runtime::object_ref fn) {
     big_stack_call c{ fn, jank::runtime::__rt_ctx->get_thread_bindings(), {}, {} };
     pthread_attr_t attr;
@@ -711,8 +870,9 @@ namespace lean_kernel {
     if(!value) {
       return jstr("");
     }
-    auto const obj{ reinterpret_cast<jank::runtime::object *>(value) };
-    auto const s{ obj->to_string() };
+    /* (By way of object_ref: a jank pointer carries a tag.) */
+    jank::runtime::object_ref const obj{ reinterpret_cast<jank::runtime::object *>(value) };
+    auto const s{ obj.to_string() };
     std::string const out{ s.data(), s.size() };
     return jstr(out);
   }
@@ -1343,6 +1503,7 @@ namespace lean_kernel {
   jank::runtime::object_ref mk_const(jank::runtime::object_ref name,
                                      jank::runtime::object_ref levels) {
     try {
+      start_lean();
       return store(lean_expr_mk_const(mk_name(to_std(name)), mk_levels(to_std(levels))));
     } catch(std::exception const &e) {
       return jstr(std::string("error: ") + e.what());
@@ -1363,6 +1524,7 @@ namespace lean_kernel {
 
   jank::runtime::object_ref mk_bvar(jank::runtime::object_ref n) {
     try {
+      start_lean();
       auto const idx{ static_cast<unsigned>(std::stoul(to_std(n))) };
       return store(lean_expr_mk_bvar(lean_unsigned_to_nat(idx)));
     } catch(std::exception const &e) {
@@ -1372,6 +1534,7 @@ namespace lean_kernel {
 
   jank::runtime::object_ref mk_sort(jank::runtime::object_ref level) {
     try {
+      start_lean();
       return store(lean_expr_mk_sort(mk_level(to_std(level))));
     } catch(std::exception const &e) {
       return jstr(std::string("error: ") + e.what());
@@ -1433,83 +1596,34 @@ namespace lean_kernel {
 
   jank::runtime::object_ref elab(jank::runtime::object_ref code) {
     try {
-      if(!g_host_env) {
-        return jstr("error: no host environment");
-      }
-      lean::name const fn{ mk_name("jankElabHost") };
-      lean_object *r{ l_Lean_Environment_evalConst(
-        lean_box(0), g_host_env, l_Lean_Options_empty, fn.raw(), 0) };
-      if(lean_obj_tag(r) == 0) {
-        lean_dec(r);
-        return jstr("error: jankElabHost not found");
-      }
-      lean_object *f{ lean_ctor_get(r, 0) };
-      lean_inc(f);
-      lean_dec(r);
-      lean_object *s{ lean_mk_string(to_std(code).c_str()) };
-      lean_object *action{ lean_apply_1(f, s) };
-      lean_object *res{ lean_apply_1(action, lean_io_mk_world()) };
-      std::string out;
-      if(lean_io_result_is_ok(res)) {
-        lean_object *v{ lean_io_result_get_value(res) };
-        out.assign(lean_string_cstr(v));
-      } else {
-        out = "error";
-      }
-      lean_dec(res);
-      return jstr(out);
+      auto const request{ to_std(code) };
+      return jstr(on_lean_thread([&] {
+        return io_string(jank2lean_elab(lean_mk_string(request.c_str())));
+      }));
     } catch(std::exception const &e) {
       return jstr(std::string("error: ") + e.what());
-    } catch(...) {
-      return jstr("error");
     }
   }
 
-  jank::runtime::object_ref check_constant(jank::runtime::object_ref name_obj) {
-    try {
-      if(!g_env) {
-        return jstr("error: no Lean environment");
-      }
-      lean::name const name{ mk_name(to_std(name_obj)) };
-      lean::environment const env{ g_env, true };
-      auto const ci{ env.find(name) };
-      if(!ci) {
-        return jstr("error: unknown constant");
-      }
-      if(!ci->is_theorem() && !ci->is_definition()) {
-        return jstr("error: not a theorem or definition");
-      }
-      auto const type{ ci->get_type() };
-      auto const value{ ci->get_value() };
-      static uint64_t counter{ 0 };
-      auto const new_name{ mk_name(to_std(name_obj) + "-jank-check-" + std::to_string(counter++)) };
-      auto const all{ lean_alloc_ctor(1, 2, 0) };
-      lean_inc(new_name);
-      lean_ctor_set(all, 0, new_name);
-      lean_ctor_set(all, 1, lean_box(0));
-      lean_inc(type.raw());
-      lean_inc(value.raw());
-      auto const def{ lean_mk_definition_val(new_name, lean_box(0), type.raw(), value.raw(),
-                                             lean_box(0), 0, all) };
-      auto const decl{ lean_alloc_ctor(static_cast<unsigned>(lean::declaration_kind::Definition), 1, 0) };
-      lean_ctor_set(decl, 0, def);
-      lean::declaration const d{ decl };
-      auto const new_env{ env.add(d, true) };
-      (void)new_env;
-      return jstr("ok");
-    } catch(std::exception const &e) {
-      return jstr(std::string("error: ") + e.what());
-    } catch(...) {
-      return jstr("error");
-    }
+  jank::runtime::object_ref cache_stats() {
+    return jstr(on_lean_thread([] { return io_string(jank2lean_cache_stats()); }));
   }
 
   jank::runtime::object_ref add_theorem(jank::runtime::object_ref name,
                                         jank::runtime::object_ref type,
                                         jank::runtime::object_ref proof) {
     try {
-      mk_true_or_error(type, proof, to_std(name));
-      return jstr("ok");
+      auto const n{ to_std(name) };
+      auto const te{ expr_at(to_std(type)) };
+      auto const pe{ expr_at(to_std(proof)) };
+      return jstr(on_lean_thread([&] {
+        /* The terms stay in g_exprs, and now two threads use them. */
+        lean_mark_mt(te);
+        lean_mark_mt(pe);
+        lean_inc(te);
+        lean_inc(pe);
+        return io_string(jank2lean_add_theorem(lean_mk_string(n.c_str()), te, pe));
+      }));
     } catch(std::exception const &e) {
       return jstr(std::string("error: ") + e.what());
     }

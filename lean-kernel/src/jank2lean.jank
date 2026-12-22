@@ -3,6 +3,8 @@
   ;; namespace reloadable at the REPL.
   (:refer-clojure :exclude [assoc-in update-in split-at apply int sorted? defmulti defmethod])
   (:require [jank2lean.runtime :as runtime]
+            [jank2lean.schema :as schema]
+            [jank2lean.host]
             [clojure.string :as str]
             [clojure.walk :as walk]))
 
@@ -217,6 +219,9 @@
   "A proof step as code. A nested vector is one goal's branch (its own
   steps); a bare tactic name (omega, simp) is that tactic with no arguments."
   [s]
+  (when-not (or (nil? s) (seq? s) (vector? s) (symbol? s) (string? s))
+    (throw (ex-info (str "a proof step is a form like (l/simp [f]) or l/omega, not " (pr-str s))
+                    {:step s})))
   (let [loc (step-loc s)
         code (cond
                (vector? s) (cons 'vector (map step-code s))
@@ -288,9 +293,10 @@
 
 (defn proof-how
   "Code for what follows := (one term) or :by (one step, or a vector of
-  steps), like deflemma's :proof."
+  steps), like deflemma's :proof. With neither, the fact is a goal left open."
   [after]
   (cond
+    (empty? after) (list 'list :steps)
     (not= 2 (count after))
       (throw (ex-info (str (first after) " takes one form: a term after :=, a step or a vector of steps after :by")
                       {:forms after}))
@@ -301,6 +307,10 @@
 (defn branch-code
   "A case branch, (:ctor [binders] step …), as code."
   [b]
+  (when-not (and (seq? b) (keyword? (first b)))
+    (throw (ex-info (str "a case is (:name step …) or (:name [names] step …), like"
+                         " (:succ [n ih] l/omega), not " (pr-str b))
+                    {:case b})))
   (let [ctor (first b)
         more (rest b)
         binders (if (vector? (first more)) (first more) [])
@@ -409,8 +419,12 @@
       (throw (ex-info (str what ": signature binds typed inputs only [[x T] ...]; "
                            "move precondition " (pr-str [n t])
                            " into (l/given [" n " " (pr-str t) "] concl ...)")
-                      {:sig sig :binder [n t]}))))
+                      {:sig sig :binder [n t]})))
+    (schema/check-type-words! t (str what "'s " n)))
   sig)
+
+(def theorem-options
+  #{:proof :by :uses :trust :effects})
 
 (defn parse-trailing-opts
   "Parse trailing options after a theorem/lemma conclusion: either omitted
@@ -418,7 +432,13 @@
   [what more]
   (cond
     (empty? more) {}
-    (and (= 1 (count more)) (map? (first more))) (first more)
+    (and (= 1 (count more)) (map? (first more)))
+      (let [opts (first more)]
+        (when-let [k (first (remove theorem-options (keys opts)))]
+          (throw (ex-info (str what ": unknown option " (pr-str k) "; the options are "
+                               (str/join " " (sort theorem-options)))
+                          {:option k})))
+        opts)
     :else
       (throw (ex-info (str what ": options are one map after the statement, "
                            "{:proof [...] :uses [...]}, not "
@@ -792,17 +812,12 @@
                       (deref runtime/proved-vars))))))
 
 (defn load!
-  "REPL: record the definitions in source file `path` for proofs, then
-  (re)load its namespace. Use it after editing a file; a plain require loads
-  the code but proofs would not see the new definitions."
+  "REPL: (re)load the namespace of source file `path`, whose definitions
+  proofs then translate, as `(require 'the.ns :reload)` does. Use either after
+  editing a file."
   [path]
-  (let [code (slurp path)
-        ns-sym (second (read-string code))
-        capture (deref runtime/capture-code-fn)
-        keys (when capture (capture code "user"))]
-    (swap! runtime/source-files assoc (str ns-sym) path)
+  (let [ns-sym (second (read-string (slurp path)))]
     (require ns-sym :reload)
-    (when (sequential? keys) (runtime/notify-changed! keys))
     ns-sym))
 
 (defn reload-forms!
@@ -1078,11 +1093,20 @@
     (lemma-def name doc stmt opts names :thm
                {:doc doc :inputs inputs :givens givens :conclusion conclusion})))
 
+(defn theorem!
+  "`t`, which must be what defthm or deflemma defines."
+  [t]
+  (when-not (and (map? t) (contains? t :stmt))
+    (throw (ex-info (str "not a theorem (what l/defthm or l/deflemma defines): " (pr-str t))
+                    {:value t})))
+  t)
+
 (defn check!
   "Check a theorem defined with `defthm` (or a `deflemma`). Returns the
-  result map, with :name, and records it for `(status)`."
+  result map, with :name, and records it for `(status)`. At the REPL, `explain`
+  checks it too and prints what is left to prove."
   [t]
-  (runtime/check-named! t))
+  (runtime/check-named! (theorem! t)))
 
 (defn check-ns!
   "REPL helper: check every `defthm` registered in `ns-sym` (defaults to `*ns*`)
@@ -1128,16 +1152,17 @@
     (list 'jank2lean.runtime/check-return-range-runtime! k (list 'quote f) ns-str)))
 
 (defn result-of
-  "The last result of theorem `t`, checking it first if it never ran."
+  "The result of theorem `t` as it and the code it is about are now (nothing that
+  didn't change is proved again), with the goals of what failed. A result map is
+  returned as it is."
   [t]
-  (if (:status t)
-    t
-    (or (get (deref runtime/named-results) (:name t)) (check! t))))
+  (if (:status t) t (runtime/check-showing-goals! (theorem! t))))
 
 (defn goals
   "The goals a theorem's proof left unsolved, with jank names:
-  [{:case c :hyps [\"x : Int\" ...] :goal \"add32 x > x\"}]. Takes a defthm
-  (checked first if it never ran) or a result map."
+  [{:case c :hyps [\"x : Int\" ...] :goal \"add32 x > x\"}]. Takes a defthm,
+  which it checks, or a result map. A branch or a `have` without steps is a goal
+  too, so a proof can be written one goal at a time."
   [t]
   (runtime/goals-of (result-of t) (:stmt t)))
 
@@ -1148,7 +1173,8 @@
   (runtime/format-diagnostics-of (result-of t) (:stmt t)))
 
 (defn explain
-  "Print `.jank` source-mapped diagnostics for a defthm/deflemma or result map."
+  "Check a defthm/deflemma and print whether it is proved or, for each error, where
+  it is in the .jank source and which goal is left. Also takes a result map."
   [t]
   (println (format-diagnostics t)))
 
@@ -1779,10 +1805,11 @@
     (have h (< a b) :by l/omega)      ; one step
     (have h (< a b) :by [step …])     ; steps, like deflemma's :proof
     (have h := term)
+    (have h (< a b))                  ; not proved yet: a goal left open
 
   The older (have name type proof-form) still works."
   [name & more]
-  (if (some (fn [x] (or (= x :=) (= x :by))) more)
+  (if (or (= 1 (count more)) (some (fn [x] (or (= x :=) (= x :by))) more))
     (let [[before after] (before-proof more)]
       (list 'list :have2 (list 'quote name) (list 'quote (first before)) (proof-how after)))
     (list 'list :have

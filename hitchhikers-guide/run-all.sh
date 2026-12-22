@@ -8,17 +8,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LK="$ROOT/lean-kernel"
-LEAN="${LEAN:-/Users/pfeodrippe/dev/lean4/build/release/stage1/bin/lean}"
-JOBS="${JOBS:-4}"
-
-export LEAN_PATH="$LK"
 
 run_batch() {
   local label="$1"
   shift
   echo "=== Running $label ==="
-  (cd "$LK" && "$LEAN" --load-dynlib="$LK/libjank_embed.dylib" --run tools/JankTry.lean "$@")
+  (cd "$LK" && ./tools/prove.sh "$@")
 }
+
+# Leiningen's build step, once: processes that start together would each do it, in one folder.
+(cd "$LK" && ./tools/prove.sh > /dev/null)
 
 # Batch 1: Part I (Basics — Chapters 1–4)
 run_batch "Part I (Ch 01-04)" \

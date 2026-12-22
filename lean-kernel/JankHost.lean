@@ -421,3 +421,38 @@ unsafe def jankElabHost (request : String) : IO String := do
   if let some (key, nsName) := diskEntry then
     diskCacheStore key nsName resp
   return resp
+
+/-! ## Entry points for the jank bridge
+
+`JankHost.lean` is compiled to native code and linked into the bridge library
+(`build-bridge.sh`), which jank loads. `kernel.cpp` declares and calls these. -/
+
+/-- Run once, after the module initializers: where Lean finds `.olean` files
+(the toolchain's, then `LEAN_PATH`'s). -/
+@[export jank2lean_init]
+unsafe def jankBridgeInit (sysroot : String) : IO Unit := do
+  Lean.enableInitializersExecution
+  initDone.set true
+  Lean.initSearchPath sysroot
+
+@[export jank2lean_error_string]
+def jankBridgeErrorString (e : IO.Error) : String := toString e
+
+@[export jank2lean_elab]
+unsafe def jankBridgeElab (request : String) : IO String := jankElabHost request
+
+/-- This process's on-disk cache use, as `hits=N misses=N`. -/
+@[export jank2lean_cache_stats]
+def jankBridgeCacheStats : IO String := do
+  let (hits, misses) ← diskCacheStats
+  return s!"hits={hits} misses={misses}"
+
+/-- Kernel-check a hand-built term `proof : type` (see `proofs.jank`) against
+`Init`. The checked declaration is not kept. -/
+@[export jank2lean_add_theorem]
+unsafe def jankBridgeAddTheorem (name : String) (type proof : Expr) : IO String := do
+  let env ← baseEnvFor #[]
+  let decl := Declaration.thmDecl { name := .mkSimple name, levelParams := [], type, value := proof }
+  match env.toKernelEnv.addDecl {} decl with
+  | .ok _ => return "ok"
+  | .error e => return "error: " ++ (← (e.toMessageData {}).toString)

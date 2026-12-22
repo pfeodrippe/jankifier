@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal CLI client to evaluate jank forms on a running ./nrepl.sh server."""
+"""Minimal CLI client to evaluate jank forms on a running `lein repl`."""
 import argparse
 import os
 import socket

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Summarize timings from a JankProve log.
+"""Summarize timings from a prove-all log.
 
-[jank-time] <file> <ms>                 one per manifest file (JankProve.lean)
+[jank-time] <file> <ms>                 one per manifest file (jank2lean.main)
 [check-time] <ns> <ctx> <ms> <status> <bytes>   one per fresh check (runtime.jank)
 
 A check line is attributed to the next result label (`label: ...`) in the log,

@@ -4,9 +4,8 @@
             [jank2lean.schema :as schema]))
 
 ;; Internal model builder and proof translator. The documented public API is in
-;; jank2lean.jank (prove!, proof macros, logic vars). The Lean C++ bridge is
-;; installed by jank2lean.host; standalone jank gets a clear error instead of a
-;; missing-symbol crash.
+;; jank2lean.jank (prove!, proof macros, logic vars). The bridge to Lean is
+;; installed by jank2lean.host, which jank2lean loads.
 
 (defonce unsupported-reason (atom nil))
 ;; T3: places where the model reads jank's nil (or a partial operation) as a
@@ -49,12 +48,17 @@
 ;; Types of the fresh locals that stand for stateful calls in a theorem.
 (defonce fresh-result-types (atom {}))
 (defonce backend-available? (atom false))
+
+;; Calls a function while no other thread is proving. The translator keeps what it
+;; finds out about a proof in this namespace's atoms, and a REPL's sessions (yours, an
+;; agent's) evaluate on different threads.
+(defonce call-alone-fn (atom (fn [f] (f))))
 (defonce lookup-def-fn (atom (fn [_] "")))
 (defonce analyze-code-fn (atom nil))
 ;; Records a source string's top-level definitions for proofs (set by host).
 (defonce capture-code-fn (atom nil))
 (defonce elab-fn
-  (atom (fn [_] "error: theorem proving requires the Lean-hosted REPL (JankRepl.lean)")))
+  (atom (fn [_] "error: theorem proving needs jank2lean.host (require jank2lean)")))
 
 (defonce macro-def-sources (atom {}))
 (defn register-macro-def! [key src]
@@ -516,8 +520,14 @@
 (declare ir-initial-dyn)
 (declare ir-dyn-arg)
 
+;; Where the proof step being translated is in the .jank source, and where the
+;; first unsupported one was.
+(defonce current-step (atom nil))
+(defonce unsupported-step (atom nil))
+
 (defn unsupported! [what]
   (when (nil? (deref unsupported-reason))
+    (reset! unsupported-step (deref current-step))
     (reset! unsupported-reason what))
   "0")
 
@@ -667,6 +677,8 @@
   model code's types come from schemas, checked where they were declared."
   [ty env]
   (let [check! (fn [] (when (strict-names? env) (schema/check-type! ty (:ns env) "a binder")))]
+    (when (strict-names? env)
+      (schema/check-type-words! ty "a binder"))
     (cond
       (symbol? ty) (do (check!) (name ty))
       (string? ty) ty
@@ -9467,9 +9479,11 @@
 (declare term->lean)
 
 (defn steps->lean
-  "Steps as one tactic block."
+  "Steps as one tactic block. No steps leave the goal open, and Lean reports it."
   [steps env]
-  (first (tactics->lean steps env)))
+  (if (every? nil? steps)
+    "skip"
+    (first (tactics->lean steps env))))
 
 (defn by->lean [steps env]
   (let [s (steps->lean steps env)]
@@ -9589,16 +9603,34 @@
     (term->lean (second how) env)
     (str "by\n" (indent-block (steps->lean (rest how) env) 2))))
 
+;; While a failed proof is elaborated again to see what is left to prove
+;; (check-showing-goals!): whether cases without a branch stay goals, and the steps
+;; (step-id) whose goal Lean prints.
+(defonce open-cases? (atom false))
+(defonce traced-steps (atom #{}))
+
+(defn step-id [loc]
+  [(:line loc) (:col loc) (:step loc)])
+
 (defn branch->lean
-  "(:branch ctor binders step …) as one `| ctor x y =>` alternative."
+  "(:branch ctor binders step …) as one `| ctor x y =>` alternative, or as the
+  tactic `case ctor x y =>` (open-cases?), which leaves the other cases as goals."
   [b env]
   (let [ctor (nth b 1)
         binders (nth b 2)
         steps (drop 3 b)
         env2 (assoc env :bound (into (:bound env) binders))]
-    (str "| " (lean-ident (name ctor))
+    (str (if (deref open-cases?) "case " "| ") (lean-ident (name ctor))
          (if (seq binders) (str " " (join-str " " (map (fn [x] (lean-ident (name x))) binders))) "")
          " =>\n" (indent-block (steps->lean steps env2) 2))))
+
+(defn branches->lean
+  "`head`, a cases or an induction, with its case branches. Without any, every
+  case is a goal for the steps after it."
+  [head branches env]
+  (apply str head
+         (if (or (empty? branches) (deref open-cases?)) "" " with")
+         (map (fn [b] (str "\n" (branch->lean b env))) branches)))
 
 (defn one-line-step*
   "A step (or a vector of steps) on one line, for <;> and first, and the
@@ -9710,16 +9742,15 @@
                                             (first args)))
               (location->lean (second args) env)) env]
       (= opn "cases-of")
-        [(str "cases " (term->lean (first args) env) " with\n"
-              (join-str "\n" (map (fn [b] (branch->lean b env)) (rest args))))
-         env]
+        [(branches->lean (str "cases " (term->lean (first args) env)) (rest args) env) env]
       (= opn "induction-of")
         (let [target (nth args 0)
               gen (nth args 1)]
-          [(str "induction " (term->lean target env)
-                (if (seq gen) (str " generalizing " (join-str " " (map (fn [x] (lean-ident (name x))) gen))) "")
-                " with\n"
-                (join-str "\n" (map (fn [b] (branch->lean b env)) (drop 2 args))))
+          [(branches->lean
+             (str "induction " (term->lean target env)
+                  (if (seq gen) (str " generalizing " (join-str " " (map (fn [x] (lean-ident (name x))) gen))) ""))
+             (drop 2 args)
+             env)
            env])
       (= opn "by-cases-plain")
         [(str "by_cases " (lean-ident (name (first args))) " : " (expr->lean (second args) env))
@@ -9761,8 +9792,12 @@
             (let [body (steps->lean f e)]
               (recur (rest fs) e (conj acc (str "·" (subs (indent-block body 2) 1)))))
           :else
-            (let [r (tactic->lean f e)]
-              (recur (rest fs) (second r) (conj acc (first r)))))))))
+            (do
+              (when-let [loc (:jank2lean/loc (meta f))]
+                (reset! current-step loc))
+              (let [[text e2] (tactic->lean f e)
+                    traced? (contains? (deref traced-steps) (step-id (:jank2lean/loc (meta f))))]
+                (recur (rest fs) e2 (conj acc (if traced? (str "trace_state; " text) text))))))))))
 
 (defn all-goals->lean
   "all_goals: the names its steps introduce are names in every goal after."
@@ -10050,9 +10085,25 @@
 
 (declare prove-runtime-with-imports!)
 
-(defn check-named!
-  "Check a theorem or lemma map (from defthm/deflemma) as a stated theorem and
-  record the result under its name."
+(defn error? [d]
+  (str/includes? (str (:severity d)) "error"))
+
+(defn locate-errors
+  "Errors found before Lean ran, saying which theorem they are in and where, as
+  Lean's do (enrich-diagnostics)."
+  [r t]
+  (if (= :ok (:status r))
+    r
+    (let [src (var-source (:name t))
+          at (merge {:jank-kind (if (= :lemma (:kind t)) :lemma :theorem)
+                     :jank-name (:name t)}
+                    (when (:file src) {:jank-file (:file src)})
+                    (when (:line src) {:jank-line (:line src)})
+                    (when (:col src) {:jank-col (:col src)}))]
+      (assoc r :diagnostics (mapv (fn [d] (if (:jank-name d) d (merge at d)))
+                                  (:diagnostics r))))))
+
+(defn check-named-alone!
   [t]
   (let [prev (deref current-check-name)
         trust (get t :trust)
@@ -10063,14 +10114,75 @@
                       (or effects []))]
     (reset! current-check-name (:name t))
     (let [r (try
-              (assoc (prove-runtime-with-imports! nil "" (:stmt t) (:proof t) (:ns t) allowed)
-                     :name (:name t))
+              (-> (prove-runtime-with-imports! nil "" (:stmt t) (:proof t) (:ns t) allowed)
+                  (locate-errors t)
+                  (assoc :name (:name t)))
               (finally
                 (reset! current-check-name prev)))]
       (swap! named-results assoc (:name t) r)
       (when (= :ok (:status r))
         (swap! named-checked-snapshots assoc (:name t) (dep-snapshot (:dependencies r))))
       r)))
+
+(defn check-named!
+  "Check a theorem or lemma map (from defthm/deflemma) as a stated theorem and
+  record the result under its name."
+  [t]
+  ((deref call-alone-fn) (fn [] (check-named-alone! t))))
+
+(defn shows-goal? [d]
+  (str/includes? (str (:message d)) "⊢"))
+
+(defn missing-case?
+  "Whether a cases or an induction in `r`'s proof has no branch for some case."
+  [r]
+  (let [says? (fn [s] (some (fn [d] (str/includes? (str (:message d)) s)) (:diagnostics r)))]
+    (and (says? "has not been provided") (not (says? "Invalid alternative name")))))
+
+(defn diagnostic-step [d]
+  [(:jank-line d) (:jank-col d) (:jank-step d)])
+
+(defn goalless-steps
+  "The steps whose error in `r` doesn't say what the goal was (omega's doesn't)."
+  [r]
+  (set (map diagnostic-step
+            (filter (fn [d] (and (error? d) (:jank-step d) (not (shows-goal? d))))
+                    (:diagnostics r)))))
+
+(defn attach-goals
+  "Move each goal that a traced step printed into that step's error."
+  [r steps]
+  (let [printed? (fn [d] (and (not (error? d)) (shows-goal? d) (contains? steps (diagnostic-step d))))
+        goals (into {} (map (fn [d] [(diagnostic-step d) (:message d)])
+                            (filter printed? (:diagnostics r))))
+        attach (fn [d]
+                 (let [goal (get goals (diagnostic-step d))]
+                   (if (and goal (error? d) (not (shows-goal? d)))
+                     (assoc d :message (str (str/trimr (str (:message d))) "\n\nThe goal there:\n\n" goal))
+                     d)))]
+    (assoc r :diagnostics (mapv attach (remove printed? (:diagnostics r))))))
+
+(defn check-showing-goals!
+  "check-named!, for someone who will read the result: where Lean's errors don't say
+  what is left to prove, elaborate the proof again to find out."
+  [t]
+  ((deref call-alone-fn)
+   (fn []
+     (let [r (check-named! t)
+           steps (goalless-steps r)
+           missing? (missing-case? r)]
+       (if (or (not= :error (:status r)) (and (empty? steps) (not missing?)))
+         r
+         (let [again (try
+                       (reset! open-cases? missing?)
+                       (reset! traced-steps steps)
+                       (check-named! t)
+                       (finally
+                         (reset! open-cases? false)
+                         (reset! traced-steps #{})))]
+           (if (= :error (:status again))
+             (attach-goals again steps)
+             r)))))))
 
 (defn lean-of
   "Return the exact generated Lean source string for theorem/lemma `t`."
@@ -10169,14 +10281,25 @@
                     (re-seq #"[A-Za-z_][A-Za-z0-9_']*|[^A-Za-z_]+" s)))
     "✝" ""))
 
+(defn telling-errors
+  "The errors of result `r` that say something. When a statement is wrong, Lean
+  puts `sorry` in its place, and the proof's errors about that goal are noise."
+  [r]
+  (let [errors (filter error? (:diagnostics r))
+        about-sorry? (fn [d]
+                       (let [msg (str (:message d))
+                             i (str/index-of msg "⊢")]
+                         (and i (str/includes? (subs msg i) "sorry"))))
+        telling (remove about-sorry? errors)]
+    (if (seq telling) telling errors)))
+
 (defn goals-of
   "The unsolved goals of result `r` for statement `stmt`, rendered with jank
   names: [{:case :hyps :goal}]."
   [r stmt]
   (let [names (jank-name-map (:dependencies r) stmt)
-        ds (filter (fn [d] (and (str/includes? (str (:severity d)) "error")
-                                (str/includes? (str (:message d)) "⊢")))
-                   (:diagnostics r))]
+        ds (filter (fn [d] (str/includes? (str (:message d)) "⊢"))
+                   (telling-errors r))]
     (vec (mapcat (fn [d]
                    (map (fn [g]
                           {:case (:case g)
@@ -11713,6 +11836,9 @@
         (str/includes? msgs "soundness:")
           {:reason :soundness
            :hint "Fix the soundness assumption (e.g. use [:maybe T] for nilable values or explicit schemas)."}
+        (str/includes? msgs "unresolved name")
+          {:reason :unresolved-name
+           :hint "Check the name's spelling, and that its namespace is required."}
         (or (str/includes? msgs "unsupported")
             (str/includes? msgs "requires a defcpp-raw"))
           {:reason :unsupported
@@ -11722,6 +11848,7 @@
           {:reason :timeout
            :hint "Replace unbounded simp/grind with targeted unfold/simp or split into smaller deflemmas."}
         (or (str/includes? msgs "type mismatch")
+            (str/includes? msgs "Type mismatch")
             (str/includes? msgs "unknown identifier")
             (str/includes? msgs "failed to synthesize"))
           {:reason :type-error
@@ -12120,16 +12247,35 @@
                        (when (seq refs) {:jank-refs refs}))))))
       diags)))
 
+(defn schema-hint
+  "For a mismatch with Int32: the function involved that has no schema."
+  [d]
+  (when (str/includes? (str (:message d)) "Int32")
+    (when-let [f (first (remove schema/schema-for (map :name (:jank-refs d))))]
+      (str f " has no schema, so its numbers are 32-bit (Int32). Say which types it takes"
+           " and returns, e.g. (l/defschema " (name (symbol f)) " [[x :nat]] :nat)"))))
+
+(defn hint-of
+  "What to do next about the errors `ds` of result `r`, or nil."
+  [r ds]
+  (or (some schema-hint ds)
+      ;; (These two only point at what is printed right above.)
+      (when-not (contains? #{:bad-statement :unsolved-goals} (:reason r))
+        (:hint r))))
+
 (defn format-diagnostics-of
   "Format a proof result map's error diagnostics using `.jank` source locations,
   jank-rendered messages, and referenced real-code locations."
   [r stmt]
-  (let [ds (filter (fn [d] (str/includes? (str (:severity d)) "error")) (:diagnostics r))
+  (let [ds (telling-errors r)
+        hint (hint-of r ds)
         names (merge (jank-name-map (or (:dependencies r) []) stmt)
                      (into {} (map (fn [ln] [(lemma-lean-name ln) ln]) (or (:lemmas r) []))))]
     (if (empty? ds)
-      (str "status: " (:status r) " (no errors)")
-      (str/join
+      (str "status: " (:status r) " (no errors)"
+           (when (seq (:axioms r)) (str "\naxioms: " (str/join ", " (:axioms r)))))
+      (str
+       (str/join
         "\n\n"
         (map (fn [d]
                (let [hdr (str (:severity d)
@@ -12156,7 +12302,15 @@
                                        (str/join "\n" (map (fn [l] (str "    " l))
                                                            (str/split msg #"\n"))))]
                  (str/join "\n" (remove nil? [hdr loc step lean-loc refs indented-msg]))))
-             ds)))))
+             ds))
+       (when hint (str "\n\nhint: " hint))))))
+
+;; Lean's answers to failed checks, by what was asked: an unchanged failing proof
+;; answers at once, and `explain` and `goals` can always ask about the code as it is.
+(defonce error-responses (atom {}))
+
+;; tools/timing.py reads the [check-time] lines of a batch run (jank2lean.main).
+(defonce print-check-times? (atom false))
 
 (defn prove-with-backend
   ([imports context theorem proof ctx]
@@ -12165,6 +12319,7 @@
    (prove-with-backend imports context theorem proof ctx worker #{}))
   ([imports context theorem proof ctx worker allowed]
   (reset! unsupported-reason nil)
+  (reset! current-step nil)
   (reset! nil-default-notes #{})
   (reset! int-notes #{})
   (reset! cpp-model-notes #{})
@@ -12415,7 +12570,15 @@
             ;; A construct the proof translator rejected used to become a
             ;; silent "0" in the proof; report it instead.
             proof-reason
-            (let [r (error-map deps (str "unsupported in proof: " proof-reason))]
+            (let [loc (deref unsupported-step)
+                  at (merge {}
+                            (when (:file loc) {:jank-file (:file loc)})
+                            (when (:line loc) {:jank-line (:line loc)})
+                            (when (:col loc) {:jank-col (:col loc)})
+                            (when (:step loc) {:jank-step (:step loc)}))
+                  r (update (error-map deps (str "unsupported in proof: " proof-reason))
+                            :diagnostics
+                            (fn [ds] (mapv (fn [d] (merge d at)) ds)))]
               (swap! theorem-status assoc id r)
               r)
             cached
@@ -12450,9 +12613,16 @@
                                worker-hdr "\n" shared-prelude-block source)
                   _ (when-let [cn (deref current-check-name)]
                       (swap! named-sources assoc cn source))
-                  response (elab request)
-                  parsed (read-string response)
+                  known (get (deref error-responses) cache-key)
+                  response (or known (elab request))
+                  parsed (if (str/starts-with? response "error:")
+                           ;; Lean itself couldn't run.
+                           {:status "error"
+                            :diagnostics [{:severity "error" :message response :line 0 :column 0}]}
+                           (read-string response))
                   status (keyword (:status parsed))
+                  _ (when (and (= status :error) (not (str/starts-with? response "error:")))
+                      (swap! error-responses assoc cache-key response))
                   diags (if (= status :error)
                           (enrich-diagnostics
                             (:diagnostics parsed)
@@ -12495,14 +12665,15 @@
                             :model-source model-source
                             :namespace ns-name
                             :theorem (str ns-name ".jank_proved")
-                            :cached false
+                            :cached (some? known)
                             :elapsed-ms (elapsed-ms start)}
                            cls)
                   r (if (= status :error) (assoc r :source source) r)]
               ;; B0: one timing line per fresh check, printed before the
               ;; caller's result line (tools/timing.py pairs them).
-              (println (str "[check-time] " ns-name " " ctx " "
-                            (:elapsed-ms r) " " (name status) " " (count source)))
+              (when (and (deref print-check-times?) (nil? known))
+                (println (str "[check-time] " ns-name " " ctx " "
+                              (:elapsed-ms r) " " (name status) " " (count source))))
               (when (= status :ok)
                 (swap! check-cache assoc cache-key r)
                 (when-not search
@@ -12600,13 +12771,23 @@
                      :model-source (:model-source r)})))))))
 
 (defn check-many!
-  "Check independent jobs concurrently. Each job is [imports context theorem proof ctx]; each worker gets its own Lean session environment."
+  "Check jobs, each [imports context theorem proof ctx], in its own Lean session
+  environment. One after the other: a proof's translation can't share its state."
   [jobs]
-  (let [fs (map-indexed
-             (fn [i job]
-               (future (apply prove-with-backend (conj (vec job) (str i)))))
-             jobs)]
-    (mapv deref fs)))
+  (vec (map-indexed
+         (fn [i job]
+           ((deref call-alone-fn)
+            (fn [] (apply prove-with-backend (conj (vec job) (str i))))))
+         jobs)))
+
+(defn warm-up!
+  "Start Lean and elaborate the prelude, so the first check doesn't wait for it."
+  []
+  ((deref call-alone-fn)
+   (fn []
+     (elab (str "\n0\n" shared-prelude-block
+                "-- jank-block\nnamespace JankModel\nopen JankPrelude\n" check-options
+                "theorem jank_warm : True := trivial\nend JankModel\n")))))
 
 (defn prove-runtime-with-imports!
   "Elaborate and kernel-check `theorem` using `proof` (a jank proof form or raw Lean string), optional extra Lean imports, and optional raw Lean context. Returns a structured result map."
@@ -12616,8 +12797,9 @@
    (prove-runtime-with-imports! imports context theorem proof ctx #{}))
   ([imports context theorem proof ctx allowed]
    (if (deref backend-available?)
-     (prove-with-backend imports context theorem proof ctx "0" allowed)
-     (error-map [] "theorem proving requires the Lean-hosted REPL (JankRepl.lean)"))))
+     ((deref call-alone-fn)
+      (fn [] (prove-with-backend imports context theorem proof ctx "0" allowed)))
+     (error-map [] "theorem proving needs jank2lean.host (require jank2lean)"))))
 
 (defn prove-runtime-with-effects!
   "Like prove-runtime!, but allow the effect names in `effects` at the boundary."
