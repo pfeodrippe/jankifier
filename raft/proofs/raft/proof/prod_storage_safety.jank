@@ -12,6 +12,7 @@
             [raft.durable :as durable]
             [raft.disk-store :as ds]
             [lean.eq :as Eq]
+            [lean.int :as Int]
             [lean.int32 :as Int32]
             [lean.list :as List]))
 
@@ -345,6 +346,9 @@
 (l/defcpp-model "raft_open_write" ps-open-write)
 (l/defcpp-model "raft_write_once" ps-write-once)
 (l/defcpp-model "raft_fsync_fd" ps-fsync-fd)
+(defn ps-truncate-file [path len] 0)
+(l/defschema ps-truncate-file [[path :string] [len :i32]] :i32)
+(l/defcpp-model "raft_truncate_file" ps-truncate-file)
 (l/defcpp-model "raft_close_fd" ps-close-fd)
 (l/defcpp-model "raft_rename_file" ps-rename-file)
 (l/defcpp-model "raft_unlink_file" ps-unlink-file)
@@ -413,7 +417,18 @@
 (l/defrecursion-fuel raft.bin/read-val! 2)
 (l/defschema raft.bin/decode-frame-checked [[raw :string]] PsDecodeRes)
 (l/defschema raft.bin/decode-frame [[raw :string]] :any)
-(l/defschema raft.bin/scan-wal-file! [[path :string]] [:vec :any])
+(l/defstruct-model PsScanRes
+  [[:records [:vec :any]]
+   [:end :i32]
+   [:size :i32]
+   [:torn? :bool]])
+(l/defschema raft.bin/frame-end [[raw :string] [total :i32] [off :i32]]:i64)
+(l/defschema raft.bin/frame-from? [[raw :string] [total :i32] [off :i32]] :bool)
+(l/defschema raft.bin/zero-until? [[raw :string] [total :i32] [from :i32] [to :i32]] :bool)
+(l/defschema raft.bin/unwritten-sector? [[raw :string] [total :i32] [off :i32]] :bool)
+(l/defschema raft.bin/unfinished? [[raw :string] [total :i32] [off :i32]] :bool)
+(l/defschema raft.bin/scan-end [[raw :string] [total :i32] [off :i32] [records [:vec :any]]] PsScanRes)
+(l/defschema raft.bin/scan-wal-file! [[path :string]] PsScanRes)
 
 (l/defschema raft.durable/crc32 [[s :string]] :u32)
 (l/defschema raft.durable/file-exists? [[path :string]] :bool)
@@ -433,6 +448,7 @@
 (l/defschema raft.durable/frame-bytes [[record :any]] :string)
 (l/defschema raft.durable/write-atomic! [[path :string] [record :any]] :bool)
 (l/defschema raft.durable/load-atomic! [[path :string]] :any)
+(l/defschema raft.durable/cut-tail! [[path :string] [end :i32]] :bool)
 (l/defschema raft.durable/load! [[path :string]] [:vec :any])
 (l/defschema raft.durable/load-wal-frames! [[path :string]] [:vec :any])
 
@@ -483,6 +499,8 @@
 (l/defschema raft.disk-store/collect-seg-frames! [[dir :string] [seg-ids [:vec :i32]]] [:vec :any])
 (l/defschema raft.core/empty-peer-map [] [:map :i32 :i32])
 (l/defschema raft.core/restarted [[state DsRaftState]] DsRaftState)
+(l/defschema raft.disk-store/start-segment [[st SegWalSt] [next-index :i32]] SegWalSt)
+(l/defschema raft.disk-store/segments-from [[seg-ids [:vec :i32]] [from-seg :i32]] [:vec :i32])
 (l/defschema raft.disk-store/recover-seg-wal! [[dir :string] [init-state DsRaftState]] DsRaftState)
 (l/defschema raft.disk-store/stream-snapshot-chunk! [[snap-path :string] [offset :i32] [chunk-size :i32]] StreamChunkRes)
 (l/defschema raft.disk-store/write-snapshot-chunk! [[dir :string] [progress SnapProg] [term :i32] [idx :i32] [offset :i32] [data :string] [expected-crc :u32] [done :bool]] WriteChunkRes)
@@ -491,7 +509,8 @@
    [:finalized :bool]
    [:progress SnapProg]])
 (l/defschema raft.disk-store/finalize-snapshot-file! [[dir :string] [progress SnapProg]] :bool)
-(l/defschema raft.disk-store/save-snapshot-streamed! [[dir :string] [state DsRaftState] [chunk-size :i32]] :bool)
+(l/defschema raft.disk-store/save-snapshot-streamed! [[dir :string] [state DsRaftState] [from-seg :i32] [chunk-size :i32]] :bool)
+(l/defschema raft.disk-store/save-snapshot! [[dir :string] [st SegWalSt] [state DsRaftState] [chunk-size :i32]] SegWalSt)
 (l/defschema raft.disk-store/apply-disk-snap-chunk! [[dir :string] [progress SnapProg] [term :i32] [idx :i32] [chunk StreamChunkRes]] ApplyChunkRes)
 (l/defschema raft.disk-store/stream-disk-snapshot-to-dir! [[src-dir :string] [dst-dir :string] [term :i32] [idx :i32] [chunk-size :i32]] :bool)
 
@@ -585,14 +604,16 @@
 ;; ===========================================================================
 
 (l/defthm raft-restarted-node-leads-nothing
-  "Whatever the disk holds, a node that reads it back is a follower that knows
-  no leader and has no votes."
+  "Whatever the disk holds, a node that starts from it is a follower that knows
+  no leader and has no votes. (A disk that can't be read stops it instead: that
+  is the throw.)"
   [[w :world] [dir :string] [init DsRaftState]]
   (let [r (l/result w (ds/recover-seg-wal! dir init))]
     (and (= (:role r) :follower)
          (= (:leader r) 0)
          (= (:votes r) [])))
-  {:proof [(l/unfold ds/recover-seg-wal! core/restarted)
+  {:effects #{:throw :uncaught}
+   :proof [(l/unfold ds/recover-seg-wal! core/restarted)
            l/simp]})
 
 (l/defthm raft-restarted-node-keeps-what-it-promised
@@ -614,6 +635,20 @@
   (= (:role (wal/recover-from-disk init true snap frames)) :follower)
   {:proof [(l/unfold wal/recover-from-disk)
            l/grind]})
+
+(l/defthm raft-old-segments-are-not-read-over-a-snapshot
+  "A snapshot points to the segment started with it, so no segment written
+  before is read on top of it at a restart."
+  [[st SegWalSt] [next-index :i32] [ids [:vec :i32]]]
+  (l/given [older (l/forall [id :in ids] (<= (l/int id) (l/int (:active-id st))))
+            room (< (l/int (:active-id st)) 2147483647)]
+    (= (ds/segments-from ids (:active-id (ds/start-segment st next-index))) [])
+    {:proof [(l/simp [ds/segments-from ds/start-segment List/filter-eq-nil-iff])
+             (l/intro id mem)
+             (l/have h := (older id mem))
+             (l/have low := (Int32/le-toInt id))
+             (l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def])
+             l/omega]}))
 
 ;; ===========================================================================
 ;; THEOREM 5: Whole-Stack Imperative Disk-Streamed Snapshot Proof
@@ -650,7 +685,7 @@
              (= (deref ps-fds) 0)
              (= (deref ps-buf-live) 0)))
     3 (let [s0 (ds-mk-state 2 5)
-            ok (ds/save-snapshot-streamed! "/tmp/w" s0 4)]
+            ok (ds/save-snapshot-streamed! "/tmp/w" s0 2 4)]
         (and (= ok true)
              (> (deref ps-fsyncs) 0)
              (> (deref ps-renames) 0)
@@ -730,6 +765,7 @@
   (println "raft-real-seg-wal-write-gc:" (:status (l/check! raft-real-seg-wal-write-gc-imperative-safety)))
   (println "raft-real-seg-wal-open-recover:" (:status (l/check! raft-real-seg-wal-open-recover-imperative-safety)))
   (println "raft-restarted-node-leads-nothing:" (:status (l/check! raft-restarted-node-leads-nothing)))
+  (println "raft-old-segments-are-not-read-over-a-snapshot:" (:status (l/check! raft-old-segments-are-not-read-over-a-snapshot)))
   (println "raft-restarted-node-keeps-promises:" (:status (l/check! raft-restarted-node-keeps-what-it-promised)))
   (println "raft-storage-mutant-snapshot-role-fails:" (:status (l/check! raft-mutant-snapshot-role-survives-fails)))
   (println "raft-real-disk-snap-imperative:" (:status (l/check! raft-real-disk-snap-stream-imperative-safety)))

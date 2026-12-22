@@ -132,15 +132,21 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
   (atom {:active-id 1 :max-segment-bytes 67108864 :segments []}))
 
 (defn persist-seg-delta!
-  "Persist incremental Raft WAL delta records into a segmented F_FULLFSYNC WAL
-  directory (`disk-store/append-seg-wal-step!`)."
+  "Save what changed from `prev-state` to `next-state`: the whole state when it
+  has a new snapshot (its own, or one a leader sent), else the log records that
+  make the difference."
   [wal-dir prev-state next-state]
-  (let [recs (wal/diff-records prev-state next-state)
-        last-idx (core/last-index (:log next-state))]
-    (doseq [rec recs]
+  (if (> (:snapshot-index next-state) (:snapshot-index prev-state))
+    (do
       (reset! cli-seg-st
-              (disk-store/append-seg-wal-step! wal-dir (deref cli-seg-st) last-idx rec)))
-    true))
+              (disk-store/save-snapshot! wal-dir (deref cli-seg-st) next-state 65536))
+      true)
+    (let [recs (wal/diff-records prev-state next-state)
+          last-idx (core/last-index (:log next-state))]
+      (doseq [rec recs]
+        (reset! cli-seg-st
+                (disk-store/append-seg-wal-step! wal-dir (deref cli-seg-st) last-idx rec)))
+      true)))
 
 (defn maybe-start-rpc!
   "Start the binary client RPC server iff `port > 0`, else return `nil`."
@@ -291,18 +297,11 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
               (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state srv))))})
               (reset! submitted true)
               nil))
-          ;; Bug #25 fix: periodic automatic snapshot compaction + disk-streamed
-          ;; snapshot & safe sealed-segment GC when segmented WAL is enabled.
+          ;; Bug #25 fix: periodic automatic snapshot compaction. persist-fn saves
+          ;; the snapshot, as it does one that a leader sent.
           (let [s (deref (:state srv))]
             (when (should-auto-compact? (:commit-index s) (:snapshot-index s) snap-threshold)
-              (server/compact! srv (:commit-index s))
-              (when seg-wal?
-                (let [s2 (deref (:state srv))]
-                  (when (disk-store/save-snapshot-streamed! wal-dir s2 65536)
-                    (let [gc-res (disk-store/gc-seg-wal-step! wal-dir (deref cli-seg-st) (:snapshot-index s2))]
-                      (when (> (:deleted gc-res) 0)
-                        (reset! cli-seg-st (:state gc-res))
-                        nil)))))))
+              (server/compact! srv (:commit-index s))))
           (persist-fn (deref (:state srv)))
           (when (zero? (mod i 40))
             (let [s (deref (:state srv))

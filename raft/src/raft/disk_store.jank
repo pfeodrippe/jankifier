@@ -75,6 +75,25 @@ extern \"C\" long raft_rename_file(const char* src, const char* dst);")
        :max-segment-bytes maxb
        :segments updated})))
 
+(defn start-segment
+  "Seal the active segment, however small, and go on in a new one."
+  [st next-index]
+  (let [aid (:active-id st)
+        next-id (+ aid 1)]
+    {:active-id next-id
+     :max-segment-bytes (:max-segment-bytes st)
+     :segments (conj (mapv (fn [s]
+                             (if (= (:id s) aid)
+                               (update-active-seg s (:last-index s) 0 true)
+                               s))
+                           (:segments st))
+                     (new-segment next-id next-index))}))
+
+(defn segments-from
+  "The ids of the segments written since a snapshot that starts at `from-seg`."
+  [seg-ids from-seg]
+  (filterv (fn [id] (>= id from-seg)) seg-ids))
+
 (defn segment-gc-eligible?
   "A segment may be garbage-collected ONLY when:
    1. It is sealed (never still being appended to),
@@ -198,9 +217,15 @@ extern \"C\" long raft_rename_file(const char* src, const char* dst);")
         flen (byte-len frame)]
     (when-not (durable/valid-encoded-frame? flen)
       (throw (ex-info "raft disk-store empty/oversized WAL frame" {:dir dir :seg aid})))
-    (let [w (durable/append-raw-bytes! seg-p frame)]
+    (let [new-file? (not (durable/file-exists? seg-p))
+          w (durable/append-raw-bytes! seg-p frame)]
       (when (neg? w)
         (throw (ex-info (str "raft disk-store segment append failed: " w) {:path seg-p})))
+      ;; A new file's name is in its directory, which has its own sync.
+      (when new-file?
+        (let [ds (durable/sync-dir! dir)]
+          (when-not (durable/sync-ok? ds)
+            (throw (ex-info (str "raft disk-store segment sync-dir failed: " ds) {:dir dir})))))
       (let [next-st (seg-append-meta st entry-index flen)]
         (when (not= (:active-id next-st) aid)
           (durable/write-atomic! (manifest-path dir) {:kind :wal-manifest :state next-st})
@@ -257,9 +282,9 @@ extern \"C\" long raft_rename_file(const char* src, const char* dst);")
           seg-ids))
 
 (defn recover-seg-wal!
-  "Recover RaftState deterministically from atomic snapshot metadata (if any)
-  plus all live WAL segments in manifest order, cleanly truncating any torn tail
-  in the active segment."
+  "The state a node left on its disk: its last snapshot, and the log records
+  written since. Older records are in the snapshot already: replayed on top of
+  it, they would take it back to what it was before."
   [dir init-state]
   (let [snap-meta (durable/load-atomic! (snap-meta-path dir))
         snap-ok? (and (map? snap-meta) (= :disk-snap-meta (:kind snap-meta))
@@ -274,7 +299,8 @@ extern \"C\" long raft_rename_file(const char* src, const char* dst);")
         seg-ids (if (and (map? man) (= :wal-manifest (:kind man)) (map? (:state man)))
                   (segment-ids-in-order (:state man))
                   [1])
-        all-frames (collect-seg-frames! dir seg-ids)]
+        from-seg (if snap-valid? (:from-seg snap-rec) 1)
+        all-frames (collect-seg-frames! dir (segments-from seg-ids from-seg))]
     (core/restarted (wal/recover-from-disk init-state snap-valid? snap-state all-frames))))
 
 (defn stream-snapshot-chunk!
@@ -335,12 +361,13 @@ extern \"C\" long raft_rename_file(const char* src, const char* dst);")
 
 (defn save-snapshot-streamed!
   "Write a compacted RaftState snapshot to disk in bounded `chunk-size` slices
-  via write-snapshot-chunk! + finalize-snapshot-file! (crash-safe atomic promotion)."
-  [dir state chunk-size]
+  via write-snapshot-chunk! + finalize-snapshot-file! (crash-safe atomic promotion).
+  Segment `from-seg` is the first that holds records later than `state`."
+  [dir state from-seg chunk-size]
   (let [mk (durable/mkdir-p! dir)]
     (when (neg? mk)
       (throw (ex-info (str "raft disk-store snapshot mkdir failed: " mk) {:dir dir})))
-    (let [payload (durable/frame-bytes {:kind :snapshot-state :state state})
+    (let [payload (durable/frame-bytes {:kind :snapshot-state :state state :from-seg from-seg})
           total (byte-len payload)
           cs (if (> chunk-size 0) chunk-size 4096)
           term (:current-term state)
@@ -367,6 +394,18 @@ extern \"C\" long raft_rename_file(const char* src, const char* dst);")
         (if (:ok res)
           (finalize-snapshot-file! dir (:progress res))
           false)))))
+
+(defn save-snapshot!
+  "Make `state` what a restart begins from, and return the updated SegWalSt.
+  A crash leaves either the snapshot and records before, whole, or this one:
+  the new segment is there before the snapshot that points to it, and old
+  segments go only after."
+  [dir st state chunk-size]
+  (let [next-st (start-segment st (inc (core/last-index (:log state))))]
+    (durable/write-atomic! (manifest-path dir) {:kind :wal-manifest :state next-st})
+    (when-not (save-snapshot-streamed! dir state (:active-id next-st) chunk-size)
+      (throw (ex-info "raft disk-store snapshot not saved" {:dir dir :index (:snapshot-index state)})))
+    (:state (gc-seg-wal-step! dir next-st (:snapshot-index state)))))
 
 (defn apply-disk-snap-chunk!
   "Apply one received CRC32-verified snapshot chunk to `dir`'s `.part` file,

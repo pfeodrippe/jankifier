@@ -3483,6 +3483,20 @@
       (let [n (count args)]
         (mapv (fn [i] (schema/lean-param-hint-at key i "x" n)) (range n))))))
 
+(defn ir-passed-type
+  "The type that a call in `body` declares for the argument given as the local `nm`."
+  [body nm env]
+  (let [declared (fn [x]
+                   (when (contains? #{"call" "cpp_call"} (get x "kind"))
+                     (some (fn [[arg ty]]
+                             (when (and (map? arg)
+                                        (= (get arg "kind") "local_reference")
+                                        (= (str (get arg "name")) nm))
+                               ty))
+                           (map vector (get x "args") (ir-call-param-types x env)))))]
+    (when-let [call (ir-find-node body declared)]
+      (declared call))))
+
 (declare ir-state-seq)
 
 (defn ir-state-seq-discard [forms env]
@@ -4812,7 +4826,7 @@
                         ty)))
             ret (if (:discard? env) "Unit" (or (:expect env) (:ret env) "Int32"))
             env (assoc (dissoc env :discard?) :ret ret)
-            var-types (mapv (fn [init]
+            var-types (mapv (fn [nm init]
                               (if (and (:fuel? shape) (not (:explicit-measure? shape)))
                                 (let [empty-vec? (and (ir-empty-collection? init)
                                                       (let [k (get init "kind") d (get init "data")]
@@ -4820,6 +4834,7 @@
                                       empty-map? (and (ir-empty-collection? init)
                                                       (let [k (get init "kind") d (get init "data")]
                                                         (or (= k "map") (map? d))))
+                                      passed (when empty-vec? (ir-passed-type body nm env))
                                       it (ir-nonlit-type init env)]
                                   (cond
                                     (and empty-vec? (= ret "JankVal")) "List JankVal"
@@ -4828,10 +4843,11 @@
                                     (and empty-map? (lean-map-type? ret)) ret
                                     (ir-num-lit? init)
                                       (if (contains? #{"Int32" "Int" "Nat"} ret) ret "Int32")
+                                    (and (string? passed) (str/starts-with? passed "List ")) passed
                                     it it
                                     :else "Int32"))
                                 ltype))
-                            inits)
+                            names inits)
             lname (ir-fresh "jank_loop")
             loop-state (ir-fresh "jank_lstate")
             bound-name (str lname "_bound")
@@ -12378,6 +12394,7 @@
                                      (mapcat (fn [sp] [(:body sp) (:binders sp)]) specs)))}
                       [defs types] (translate-defs-ir ir-order env)
                       ir-reason (deref unsupported-reason)]
+                  (reset! last-ir-reason nil)
                   (cond
                     (nil? ir-reason)
                     [ir-order defs types (fn-arity-map ir-order) :analyzer-ir]
@@ -12474,7 +12491,9 @@
           r)
 
         reason
-        (let [r (error-map deps (str "unsupported " reason))]
+        ;; What stopped the analyzer is the reason; what the source reader then
+        ;; stumbles on only follows from it.
+        (let [r (error-map deps (str "unsupported " (or (deref last-ir-reason) reason)))]
           (swap! theorem-status assoc id r)
           r)
         :else

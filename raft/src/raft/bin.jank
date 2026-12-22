@@ -441,24 +441,77 @@ extern \"C\" long raft_buf_abort(long id) {
 (defn decode-frame [raw]
   (:val (decode-frame-checked raw)))
 
-(defn scan-wal-file! [path]
+(defn frame-end
+  "Where the frame at `off` ends, or -1 when no whole frame is there."
+  [raw total off]
+  (if (< (- total off) 13)
+    -1
+    (let [plen (read-u32-at raw total (+ off 5))
+          crc-ok (and (<= plen (bin-max-bytes))
+                      (<= (+ 13 plen) (- total off))
+                      (= (read-u32-at raw total (+ off 9 plen))
+                         (cpp/raft_bin_crc32_slice raw total off (+ 9 plen))))]
+      (scan-next-offset (bin-max-bytes) off total
+                        (read-u32-at raw total off)
+                        (cpp/raft_bin_byte_at raw total (+ off 4))
+                        plen crc-ok))))
+
+(defn frame-from?
+  "Whether a whole frame starts anywhere from `off` on."
+  [raw total off]
+  (loop [o off]
+    (cond
+      (< (- total o) 13) false
+      (>= (frame-end raw total o) 0) true
+      :else (recur (inc o)))))
+
+(defn zero-until? [raw total from to]
+  (loop [o from]
+    (cond
+      (>= o to) true
+      (= 0 (cpp/raft_bin_byte_at raw total o)) (recur (inc o))
+      :else false)))
+
+(defn unwritten-sector?
+  "Whether the bytes from `off` on cover a disk sector (512 bytes of the file, or
+  what `off` and the end leave of it) that is all zeros: room made, never written."
+  [raw total off]
+  (loop [o off]
+    (if (>= o total)
+      false
+      (let [to (min total (* 512 (inc (quot o 512))))]
+        (if (zero-until? raw total o to)
+          true
+          (recur to))))))
+
+(defn unfinished?
+  "Whether the frame at `off` is one a crash cut short: the last of the file, and
+  running past its end or with a sector never written. A whole frame that
+  doesn't add up is damage instead."
+  [raw total off]
+  (and (< off total)
+       (or (< (- total off) 13)
+           (< (- total off) (+ 13 (read-u32-at raw total (+ off 5))))
+           (unwritten-sector? raw total off))
+       (not (frame-from? raw total (inc off)))))
+
+(defn scan-end
+  "What a scan that stops at `off` answers."
+  [raw total off records]
+  {:records records :end off :size total :torn? (unfinished? raw total off)})
+
+(defn scan-wal-file!
+  "The records of the file at `path` up to the first that can't be read, as
+  {:records [...] :end <where they end> :size <bytes read> :torn? <whether the
+  rest is an append a crash cut short>}."
+  [path]
   (let [raw (cpp/raft_bin_read_file path)
         total (count raw)]
     (loop [off 0 acc []]
-      (if (< (- total off) 13)
-        acc
-        (let [magic (read-u32-at raw total off)
-              version (cpp/raft_bin_byte_at raw total (+ off 4))
-              plen (read-u32-at raw total (+ off 5))
-              crc-ok (and (<= plen (bin-max-bytes))
-                          (<= (+ 13 plen) (- total off))
-                          (= (read-u32-at raw total (+ off 9 plen))
-                             (cpp/raft_bin_crc32_slice raw total off (+ 9 plen))))
-              next-off (scan-next-offset (bin-max-bytes) off total magic version plen crc-ok)]
-          (if (< next-off 0)
-            acc
-            (let [frame (cpp/raft_bin_slice raw total off (- next-off off))
-                  res (decode-frame-checked frame)]
-              (if-not (:ok res)
-                acc
-                (recur next-off (conj acc (:val res)))))))))))
+      (let [next-off (frame-end raw total off)]
+        (if (< next-off 0)
+          (scan-end raw total off acc)
+          (let [res (decode-frame-checked (cpp/raft_bin_slice raw total off (- next-off off)))]
+            (if (:ok res)
+              (recur next-off (conj acc (:val res)))
+              (scan-end raw total off acc))))))))

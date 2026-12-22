@@ -156,12 +156,24 @@ Found by the determinismo workload (power losses and restarts under load), then 
 - **Bug:** a snapshot is the whole state of the node that saved it, role included. A node that saved one as a leader, voted for somebody in a later term and restarted, came back as leader of that later term: two leaders in one term, and two different commands committed at the same place.
 - **Why the proofs missed it:** the states that the storage proofs use left `:role`, `:leader` and `:votes` out, so no theorem could speak of them.
 - **Fix:** what is read back goes through `raft.core/restarted`: a follower that knows no leader and has no votes.
-- **Proved:** `raft-restarted-node-leads-nothing`, whatever the disk holds, and `raft-restarted-node-keeps-what-it-promised`. The mutant without `restarted` fails.
+- **Proved:** `raft-restarted-node-leads-nothing`, whatever the disk that a node starts from holds, and `raft-restarted-node-keeps-what-it-promised`. The mutant without `restarted` fails.
 
 ## 16. A follower that had compacted further than its leader was stuck for good (`raft.core`)
 Found by the same workload: once the faults stopped, one node never reached the others' commit index.
 - **Bug:** after a rejection the leader never went past what it knew the follower had. A follower whose snapshot was later than that rejected every message, and the leader sent the same one again, for ever.
 - **Fix:** `raft.core/next-after-reject` goes back while there is room, then on from the last entry that the follower says it has.
+- **Proved:** `raft-a-rejection-changes-what-is-sent`: the message after a rejection is never the one rejected. The mutant that only goes back fails.
+
+## 17. What the disk holds after a crash (`raft.durable`, `raft.bin`, `raft.disk-store`, `raft.cli`)
+Found by the same workload: power losses, twice in a row, with clients writing. Three bugs, each of which could lose a write that a client had been told is done.
+- **A torn append hid every later record.** A power loss in the middle of an append leaves a record half written, or zeros where it should be (ext4 does that, and so does plain Linux without the simulator). The node read up to there, and then appended after it: at the next restart nothing it had written since could be read.
+  - **Fix:** `durable/load!` cuts the torn end off before anything is appended. Only the end can be torn, so any other damage stops the node with "raft: PATH is damaged at byte N of M" instead of being skipped. A file that is there but can't be read stops it too: before, that counted as no file.
+- **The old log was replayed over a newer snapshot.** Records from before the snapshot took the node back to an earlier term, vote or commit index.
+  - **Fix:** a snapshot starts a new segment and says which one (`:from-seg`); a restart reads the log from there on.
+- **A snapshot sent by the leader was saved in part.** The client request ids it carried were forgotten at a restart, so a retried request could be done twice.
+  - **Fix:** the node saves its whole state whenever its snapshot moves, its own or one it was sent.
+- **Proved:** `raft-old-segments-are-not-read-over-a-snapshot`. The scan and the whole `raft.durable` API are proved on real bytes in `fc-real-bin-tlv-and-scan-safety` and `fc-real-durable-full-api-safety`.
+- **Tested, not proved:** that a torn end is cut and what follows survives, for every way an append can be torn: on real files, and in the workload.
 
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.

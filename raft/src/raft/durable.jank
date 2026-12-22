@@ -46,6 +46,14 @@ extern \"C\" long raft_fsync_fd(long fd) {
   return (long)raft_durable_fullsync_fd((int)fd);
 }
 
+extern \"C\" long raft_truncate_file(const char* path, long len) {
+  int fd = open(path, O_WRONLY);
+  if(fd < 0) return -errno;
+  long e = (ftruncate(fd, (off_t)len) == 0) ? (long)raft_durable_fullsync_fd(fd) : -errno;
+  close(fd);
+  return e;
+}
+
 extern \"C\" long raft_close_fd(long fd) {
   return (close((int)fd) == 0) ? 0 : -errno;
 }
@@ -239,10 +247,17 @@ extern \"C\" jank::runtime::object_ref raft_pread_slice(const char* path, long o
         (throw (ex-info (str "raft atomic write failed: " n) {:path path})))
       true)))
 
-(defn load-atomic! [path]
+(defn load-atomic!
+  "The record `write-atomic!` left at `path`, or nil when there is no file. Such
+  a file is never half written: one that can't be read is damage, and starting
+  without it would forget what this node promised."
+  [path]
   (if (not (file-exists? path))
     nil
-    (first (bin/scan-wal-file! path))))
+    (let [records (:records (bin/scan-wal-file! path))]
+      (when (empty? records)
+        (throw (ex-info (str "raft can't read " path) {:path path})))
+      (first records))))
 
 (defn truncate! [path]
   (let [fd (cpp/raft_open_write path 0)]
@@ -257,10 +272,29 @@ extern \"C\" jank::runtime::object_ref raft_pread_slice(const char* path, long o
         (throw (ex-info (str "raft truncate sync-dir failed: " ds) {:path path}))))
     true))
 
-(defn load! [path]
+(defn cut-tail! [path end]
+  (let [r (cpp/raft_truncate_file path end)]
+    (when-not (sync-ok? r)
+      (throw (ex-info (str "raft can't cut the torn end of " path ": " r) {:path path})))
+    true))
+
+(defn load!
+  "The records of the append-only log at `path`. A last append that a crash cut
+  short is removed: it was promised to nobody, as an append returns once it is
+  synced, and left there it would hide every later record from the next restart.
+  Any other damage is refused: records that were promised are lost."
+  [path]
   (if (not (file-exists? path))
     []
-    (bin/scan-wal-file! path)))
+    (let [size (file-size path)
+          scan (bin/scan-wal-file! path)]
+      (cond
+        (= (:end scan) size) (:records scan)
+        (and (= (:size scan) size) (:torn? scan))
+        (do (cut-tail! path (:end scan))
+            (:records scan))
+        :else (throw (ex-info (str "raft: " path " is damaged at byte " (:end scan) " of " size)
+                              {:path path :at (:end scan) :size size}))))))
 
 (defn append-entry! [path entry]
   (append! path {:kind :entry :entry entry}))
