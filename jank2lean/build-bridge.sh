@@ -94,12 +94,23 @@ if [ "$ext" = dylib ]; then
   # Apple's linker: dyld fills the terminal with warnings when jank's clang starts it.
   linker="$(xcrun -f clang++)"
   link+=(-Wl,-install_name,@rpath/libjank2lean.dylib -undefined dynamic_lookup)
-  # jank's C++ runtime when it comes with one, not the system's: an exception thrown
-  # with one isn't caught with the other, and ends the process when it unwinds through both.
+  # jank's C++ runtime, not the system's: an exception thrown with one isn't caught
+  # with the other, and ends the process when it unwinds through both. It comes with
+  # jank, or is the one that a jank built from source is linked to.
   if [ -f "$resources/lib/libc++.1.0.dylib" ]; then
     link+=(-nostdlib++ "$resources/lib/libc++.1.0.dylib" "$resources/lib/libc++abi.1.0.dylib"
            "$resources/lib/libunwind.1.0.dylib"
            -Wl,-rpath,"$(cd "$resources/lib" && pwd)")
+  else
+    runtime=($(otool -L "$jank" 2> /dev/null | awk '$1 ~ /^\/.*\/lib(c\+\+|c\+\+abi|unwind)\.[^\/]*$/ && $1 !~ /^\/usr\/lib\// { print $1 }'))
+    if [ "${#runtime[@]}" -gt 0 ]; then
+      link+=(-nostdlib++)
+      for l in "${runtime[@]}"; do
+        link+=("$l")
+        abi="$(dirname "$l")/libc++abi.1.dylib"
+        case "$l" in */libc++.*) [ -f "$abi" ] && link+=("$abi") ;; esac
+      done
+    fi
   fi
 fi
 leanlibs=()

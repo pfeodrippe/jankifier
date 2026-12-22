@@ -1,0 +1,389 @@
+(ns soundness
+  "False claims about running code that must not be provable, and true ones
+  beside them that must be. First of loops and recursion that need more steps
+  than their model counts, then of calls that throw."
+  (:require [jank2lean :as l]))
+
+;; ---- more steps than the model counts --------------------------------------
+
+(defn fueled
+  "Counts to n; the model counts three steps."
+  [n]
+  (l/with-fuel 3
+    (loop [i 0] (if (>= i n) i (recur (inc i))))))
+(l/defschema fueled [[n :nat]] :nat)
+
+(l/defthm enough-fuel [] (= (fueled 3) 3)
+  {:proof [l/decide-kernel]})
+
+(l/defthm too-little-fuel-is-not-zero
+  "It returns 10."
+  [] (= (fueled 10) 0)
+  {:expect :error :proof [l/decide-kernel]})
+
+(l/defthm too-little-fuel-refutes-nothing
+  "It does return 10."
+  [] (not= (fueled 10) 10)
+  {:expect :error :proof [l/decide-kernel]})
+
+(l/defthm two-unfinished-loops-may-differ
+  "They return 10 and 20."
+  [] (= (fueled 10) (fueled 20))
+  {:expect :error :proof [l/simp-all l/decide-kernel]})
+
+(defn deep [n] (if (= n 0) 7 (deep (- n 1))))
+(l/defschema deep [[n :nat]] :nat)
+(l/defrecursion-fuel deep 3)
+
+(l/defthm enough-recursion-fuel [] (= (deep 2) 7)
+  {:proof [l/decide-kernel]})
+
+(l/defthm too-little-recursion-fuel-is-not-zero
+  "It returns 7."
+  [] (= (deep 9) 0)
+  {:expect :error :proof [l/decide-kernel]})
+
+;; ---- a loop without an end ---------------------------------------------------
+
+(defn endless [n] (loop [i n] (recur i)))
+(l/defschema endless [[n :nat]] :nat)
+
+(l/defthm an-endless-loop-does-not-throw
+  "It never returns and never throws. A model that counts 64 turns can't tell
+  it from a loop that ends at the 65th."
+  []
+  (= (l/exception-string (endless 0)) "jank2lean nontermination")
+  {:expect :error :proof [l/rfl]})
+
+(l/defthm an-endless-loop-does-not-throw-in-partial-mode
+  []
+  (= (l/exception-string (endless 0)) "jank2lean nontermination")
+  {:expect :error :effects #{:partial} :proof [l/rfl]})
+
+(l/defthm an-endless-loop-returns-nothing
+  "Neither a value nor the error's stand-in, 7."
+  []
+  (or (= (l/exception-value (endless 0) 7) 7)
+      (= (l/exception-value (endless 0) 7) 0))
+  {:expect :error :proof [l/left l/rfl]})
+
+;; ---- loops that stop for another reason than their counter ------------------
+
+(defn stops-at-a-hundred
+  "i goes down from 5, and has no say in when the loop ends."
+  []
+  (loop [i 5 acc 0]
+    (if (not (= acc 100)) (recur (dec i) (inc acc)) acc)))
+(l/defschema stops-at-a-hundred [] :nat)
+
+(l/defthm the-counter-is-not-the-end
+  "It returns 100."
+  [] (= (stops-at-a-hundred) 5)
+  {:expect :error :proof [l/decide-kernel]})
+
+(defn measured-to-a-hundred []
+  (l/with-measure (- 5 i)
+    (loop [i 0 acc 0]
+      (if (not (= acc 100)) (recur (inc i) (inc acc)) acc))))
+(l/defschema measured-to-a-hundred [] :nat)
+
+(l/defthm the-measure-is-not-the-end
+  "It returns 100."
+  [] (= (measured-to-a-hundred) 5)
+  {:expect :error :proof [l/decide-kernel]})
+
+(defn from-below-zero [] (loop [i -3] (if (< i 3) (recur (inc i)) i)))
+(l/defschema from-below-zero [] :i32)
+
+(l/defthm a-loop-from-below-zero-does-not-end-at-zero
+  "It returns 3, after six turns."
+  [] (= (from-below-zero) 0)
+  {:expect :error :proof [l/decide-kernel]})
+
+;; ---- the same, in code that touches the world --------------------------------
+
+(def ticks (atom 0))
+(l/defschema ticks [] :nat)
+
+(defn count-up! [n]
+  (loop [i 0]
+    (if (>= i n) i (do (swap! ticks inc) (recur (inc i))))))
+(l/defschema count-up! [[n :i32]] :i32)
+
+(defn counted! [n] (let [c (count-up! n)] (+ c 0)))
+(l/defschema counted! [[n :i32]] :i32)
+
+(l/defthm ten-ticks [] (= (counted! 10) 10)
+  {:proof [l/decide-kernel]})
+
+(l/defthm a-hundred-ticks-are-not-none
+  "It returns 100; without a bound, a model counts 64 turns."
+  [] (= (counted! 100) 0)
+  {:expect :error :proof [l/decide-kernel]})
+
+;; ---- a throw stops the callers too --------------------------------------------
+
+(defn refuse! [x]
+  (swap! ticks inc)
+  (if (> x 0) (throw "no") x))
+(l/defschema refuse! [[x :nat]] :nat)
+
+(defn asks! [x]
+  (refuse! x)
+  (swap! ticks (fn [t] (+ t 10)))
+  @ticks)
+(l/defschema asks! [[x :nat]] :nat)
+
+(defn asks-anyway! [x]
+  (try (asks! x) (catch cpp/jank.runtime.object_ref e 99)))
+(l/defschema asks-anyway! [[x :nat]] :nat)
+
+(l/defthm nobody-refused [] (= (asks! 0) 11)
+  {:effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+(l/defthm a-refused-caller-does-not-carry-on
+  "It throws."
+  [] (= (asks! 1) 11)
+  {:expect :error :effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+(l/defthm a-refused-caller-returns-nothing-else
+  "It throws: it doesn't return something that isn't 11 either."
+  [] (not= (asks! 1) 11)
+  {:expect :error :effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+(l/defthm a-refused-caller-does-not-return
+  [[w :world]]
+  (not (l/returns? w (asks! 1)))
+  {:effects #{:throw :uncaught} :proof [(l/simp asks! refuse!)]})
+
+(l/defthm the-world-is-as-the-throw-left-it
+  [[w :world]]
+  (= (l/deref-in (l/after w (asks! 1)) ticks) (+ (l/deref-in w ticks) 1))
+  {:effects #{:throw :uncaught} :proof [(l/simp asks! refuse!)]})
+
+(l/defthm what-would-have-come-after-the-throw-did-not
+  [[w :world]]
+  (= (l/deref-in (l/after w (asks! 1)) ticks) (+ (l/deref-in w ticks) 11))
+  {:expect :error :effects #{:throw :uncaught} :proof [(l/simp asks! refuse!)]})
+
+(l/defthm a-call-that-throws-has-no-result
+  [[w :world]]
+  (= (l/result w (asks! 1)) 0)
+  {:expect :error :effects #{:throw :uncaught} :proof [(l/simp asks! refuse!)]})
+
+(l/defthm a-caller-that-catches-goes-on
+  [] (= (asks-anyway! 1) 99)
+  {:effects #{:try :throw :uncaught} :proof [l/decide-kernel]})
+
+;; ---- arguments run before the call -----------------------------------------------
+
+(defn plus-ticks! [x] (+ x @ticks))
+(l/defschema plus-ticks! [[x :nat]] :nat)
+
+(defn asks-then-counts! [x] (plus-ticks! (refuse! x)))
+(l/defschema asks-then-counts! [[x :nat]] :nat)
+
+(l/defthm the-call-sees-what-its-argument-did [] (= (asks-then-counts! 0) 1)
+  {:effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+;; ---- a throw ends reduce and mapv, and a struct literal ---------------------------
+
+(defn asks-all! [xs] (reduce (fn [acc x] (+ acc (refuse! x))) 0 xs))
+(l/defschema asks-all! [[xs [:vec :nat]]] :nat)
+
+(defn asks-each! [xs] (mapv (fn [x] (refuse! x)) xs))
+(l/defschema asks-each! [[xs [:vec :nat]]] [:vec :nat])
+
+(l/defstruct-model Answer [[:first-answer :nat] [:second-answer :nat]])
+(defn asks-twice! [x] {:first-answer (refuse! 0) :second-answer (refuse! x)})
+(l/defschema asks-twice! [[x :nat]] Answer)
+
+(l/defthm all-agree [] (= (asks-all! [0 0 0]) 0)
+  {:effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+(l/defthm each-agrees [] (= (asks-each! [0 0]) [0 0])
+  {:effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+(l/defthm both-agree [] (= (:second-answer (asks-twice! 0)) 0)
+  {:effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+(l/defthm nobody-is-asked-after-a-refusal
+  "The third is never asked: two ticks."
+  [[w :world]]
+  (and (= (l/deref-in (l/after w (asks-all! [0 1 0])) ticks) (+ (l/deref-in w ticks) 2))
+       (= (l/deref-in (l/after w (asks-each! [0 1 0])) ticks) (+ (l/deref-in w ticks) 2)))
+  {:effects #{:throw :uncaught} :proof [(l/simp asks-all! asks-each! refuse!)]})
+
+(l/defthm one-refusal-refuses-all [[w :world]]
+  (not (or (l/returns? w (asks-all! [0 1 0]))
+           (l/returns? w (asks-each! [0 1 0]))
+           (l/returns? w (asks-twice! 1))))
+  {:effects #{:throw :uncaught} :proof [(l/simp asks-all! asks-each! asks-twice! refuse!)]})
+
+;; ---- a let in a function that may throw ------------------------------------------
+
+(defn later-answer [a] (:second-answer a))
+(l/defschema later-answer [[a Answer]] :nat)
+
+(defn answers-first! [x]
+  (let [answer {:first-answer x :second-answer 7}
+        none? (or (= x 3) (= x 4))
+        asked (refuse! x)]
+    (if none? asked (later-answer answer))))
+(l/defschema answers-first! [[x :nat]] :nat)
+
+(l/defthm its-let-is-typed-as-anywhere-else []
+  (= (answers-first! 0) 7)
+  {:effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+;; ---- a stored function that may throw --------------------------------------------
+
+(l/defstruct-model Asker [[:ask-fn [:maybe [:sefn :nat :nat]]]])
+
+(defn ask-through! [asker x]
+  (if-let [f (:ask-fn asker)]
+    (f x)
+    0))
+(l/defschema ask-through! [[asker Asker] [x :nat]] :nat)
+
+(defn ask-refuse! [x]
+  (let [ask-fn (fn [y] (refuse! y))]
+    (ask-through! {:ask-fn ask-fn} x)))
+(l/defschema ask-refuse! [[x :nat]] :nat)
+
+(l/defthm a-stored-function-answers [] (= (ask-refuse! 0) 0)
+  {:effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+(l/defthm a-stored-function-refuses [[w :world]]
+  (not (l/returns? w (ask-refuse! 1)))
+  {:effects #{:throw :uncaught} :proof [(l/simp ask-refuse! ask-through! refuse!)]})
+
+;; ---- what counts as false --------------------------------------------------------
+;; In jank only false and nil do. An empty vector is true, and so is 0.
+
+(defn on-first [xs] (if (first xs) 1 2))
+(l/defschema on-first [[xs [:vec :i32]]] :i32)
+
+(defn on-get [m] (if (get m 1) 1 2))
+(l/defschema on-get [[m [:map :i32 :i32]]] :i32)
+
+(defn last-or [xs] (if-let [x (last xs)] x 7))
+(l/defschema last-or [[xs [:vec :i32]]] :i32)
+
+(defn get-or [m] (or (get m 1) 7))
+(l/defschema get-or [[m [:map :i32 :i32]]] :i32)
+
+(defn first-or [xs] (or (first xs) 7))
+(l/defschema first-or [[xs [:vec :i32]]] :i32)
+
+(l/defthm nothing-found-is-false []
+  (and (= (on-first []) 2)
+       (= (on-get {}) 2)
+       (= (last-or []) 7)
+       (= (get-or {}) 7)
+       (= (first-or []) 7))
+  {:proof [l/decide-kernel]})
+
+(l/defthm zero-is-found []
+  (and (= (on-first [0]) 1)
+       (= (on-get {1 0}) 1)
+       (= (last-or [5 0]) 0)
+       (= (get-or {1 0}) 0)
+       (= (first-or [0 5]) 0))
+  {:proof [l/decide-kernel]})
+
+(l/defthm nothing-found-is-not-true [] (= (on-first []) 1)
+  {:expect :error :proof [l/decide-kernel]})
+
+(l/defthm nothing-found-is-not-zero [] (= (get-or {}) 0)
+  {:expect :error :proof [l/decide-kernel]})
+
+(defn count-or [xs] (if-let [ys (seq xs)] (count ys) 5))
+(l/defschema count-or [[xs [:vec :nat]]] :nat)
+
+(l/defthm an-empty-seq-is-nil []
+  (and (= (count-or []) 5) (= (count-or [1 2]) 2))
+  {:proof [l/decide-kernel]})
+
+(defn or-none [xs] (or xs []))
+(l/defschema or-none [[xs [:vec :nat]]] [:vec :nat])
+
+(l/defthm or-an-empty-one-is-the-same [[xs [:vec :nat]]] (= (or-none xs) xs)
+  {:proof [(l/simp [or-none])]})
+
+;; Is an empty collection nil or []? The model can't tell, so it says no more.
+
+(defn on-vec [xs] (if xs 1 2))
+(l/defschema on-vec [[xs [:vec :nat]]] :nat)
+
+(defn or-nine [xs] (or xs [9]))
+(l/defschema or-nine [[xs [:vec :nat]]] [:vec :nat])
+
+(l/defthm a-bare-collection-is-no-condition [] (= (on-vec []) 2)
+  {:expect :soundness :proof [l/decide-kernel]})
+
+(l/defthm nor-is-it-in-or [] (= (or-nine []) [9])
+  {:expect :soundness :proof [l/decide-kernel]})
+
+;; ---- a condition keeps all its parts ------------------------------------------------
+
+(l/defstruct-model Peer [[:inbox [:atom :i32]] [:role :keyword]])
+
+(def leads (atom 0))
+
+(defn lead! [p]
+  (when (and (= (:role p) :leader) (:inbox p))
+    (reset! leads 1))
+  (deref leads))
+(l/defschema lead! [[p Peer]] :i32)
+
+(l/defthm a-follower-leads-nothing [[w :world] [p Peer]]
+  (l/given [_ (= (:role p) :follower)]
+    (= (l/deref-in (l/after w (lead! p)) leads) (l/deref-in w leads)))
+  {:proof [(l/simp-all lead!)]})
+
+(l/defthm a-leader-leads [[w :world] [p Peer]]
+  (l/given [_ (= (:role p) :leader)]
+    (= (l/deref-in (l/after w (lead! p)) leads) 1))
+  {:proof [(l/simp-all lead!)]})
+
+;; ---- the type of an argument is that of its place -------------------------------------
+
+(defn second-of [y x] (if y x 0))
+(l/defschema second-of [[y :bool] [x :nat]] :nat)
+
+(defn first-named-x [] (second-of true 3))
+(l/defschema first-named-x [] :nat)
+
+(l/defthm an-argument-has-the-type-of-its-place [] (= (first-named-x) 3)
+  {:proof [l/decide-kernel]})
+
+;; ---- a call that may throw, where its value may be nil --------------------------------
+
+(defn start! [port] (if (= port 9) (throw (ex-info "taken" {})) (do (swap! ticks inc) port)))
+(l/defschema start! [[port :nat]] :nat)
+
+(defn start-when-asked! [port]
+  (let [server (when (> port 0) (start! port))]
+    (if server (+ server 1) 0)))
+(l/defschema start-when-asked! [[port :nat]] :nat)
+
+(l/defthm not-asked-nothing-starts [] (= (start-when-asked! 0) 0)
+  {:effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+(l/defthm asked-it-starts [] (= (start-when-asked! 3) 4)
+  {:effects #{:throw :uncaught} :proof [l/decide-kernel]})
+
+(l/defthm asked-for-a-taken-port-it-returns-nothing [] (= (start-when-asked! 9) 0)
+  {:effects #{:throw :uncaught} :expect :error :proof [l/decide-kernel]})
+
+(defn count-when-asked! [port]
+  (let [server (when (> port 0) (do (swap! ticks inc) port))]
+    (if server (+ server 1) 0)))
+(l/defschema count-when-asked! [[port :nat]] :nat)
+
+(l/defthm not-asked-nothing-counts [] (= (count-when-asked! 0) 0)
+  {:proof [l/decide-kernel]})
+
+(l/defthm asked-it-counts [] (= (count-when-asked! 3) 4)
+  {:proof [l/decide-kernel]})

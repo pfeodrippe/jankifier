@@ -911,15 +911,17 @@
       :else
         (unsupported! "soundness: theorem equality on nested maps in a negative position (under not, an implies hypothesis, an iff, or as neq) is not modeled: list inequality does not imply jank map inequality"))))
 
-(declare stateful-op-key ir-call-name heap-field ref-value-type resolved-key)
+(declare stateful-op-key ir-call-name heap-field ref-value-type resolved-key default-for-type)
 
 (defn world-call->lean
   "(after w (f args…)) is the world after running (f args…) from world w;
-  (result w (f args…)) is the value it returns. A call that touches no atom
-  leaves the world as it is."
+  (result w (f args…)) is the value it returns; (returns? w (f args…)) says
+  that it returns rather than throws. A call that touches no atom leaves the
+  world as it is. A call that throws leaves the world as the throw found it,
+  and has no result: nothing can be proved of one."
   [op w call env]
   (if-not (and (seq? call) (symbol? (first call)))
-    (unsupported! "after and result take a world and a call (f args…)")
+    (unsupported! "after, result and returns? take a world and a call (f args…)")
     (let [f (first call)
           args (vec (rest call))
           k (stateful-op-key f env)
@@ -927,17 +929,30 @@
       (cond
         (and k (contains? (or (:dynamic-keys env) #{}) k))
           (unsupported! (str "after/result of a function with dynamic bindings: " k))
-        (and k (contains? (or (:stateful-except-keys env) #{}) k))
-          (unsupported! (str "after/result of a function that may throw: " k))
         k
           (let [n (count args)
                 call-s (str "(" (ir-call-name f args env) "__state " ws
                             (reduce (fn [acc [i a]]
-                                      (str acc " " (expr->lean a env (schema/lean-param-hint-at k i "x" n))))
+                                      (str acc " " (expr->lean a env (schema/lean-param-hint-at k i nil n))))
                                     "" (map-indexed vector args))
                             ")")]
-            (str "(" call-s (if (= op :after) ").2" ").1")))
+            (if (contains? (or (:stateful-except-keys env) #{}) k)
+              (case op
+                :after (str "(jank_world_after " call-s ")")
+                :result (str "(jank_result "
+                             (default-for-type (or (schema/lean-ret-hint k n) "Int32"))
+                             " " call-s ")")
+                :returns? (str "(jank_returns " call-s " (fun _ _ => True))"))
+              (case op
+                :after (str "(" call-s ").2")
+                :result (str "(" call-s ").1")
+                :returns? "True")))
         (= op :after) ws
+        (= op :returns?)
+          (let [key (resolved-key f (:ns env))]
+            (if (contains? (or (:except-result-keys env) #{}) key)
+              (str "((" (expr->lean call env) ").isOk = true)")
+              "True"))
         :else (expr->lean call env)))))
 
 (defn deref-in->lean
@@ -1019,7 +1034,7 @@
       (= op :in?) (str "(" (expr->lean (first args) env) " ∈ "
                        (expr->lean (second args) env) ")")
       (= op :nodup?) (str "(" (expr->lean (first args) env) ").Nodup")
-      (or (= op :after) (= op :result)) (world-call->lean op (first args) (second args) env)
+      (or (= op :after) (= op :result) (= op :returns?)) (world-call->lean op (first args) (second args) env)
       (= op :deref-in) (deref-in->lean (first args) (second args) env)
       (= op :reset-in) (reset-in->lean (first args) (second args) (nth args 2) env)
       ;; (heap w T): the world's atoms holding T values.
@@ -1422,7 +1437,7 @@
               fkey (when (and (symbol? a) (>= (count args) 3)
                               (not (contains-sym? a (:bound env))))
                      (resolved-key a (:ns env)))
-              hint (when fkey (schema/lean-param-hint-at fkey 0 "acc" 2))
+              hint (when fkey (schema/lean-param-hint-at fkey 0 nil 2))
               acc (if (>= (count args) 3) (or hint (infer-type b env)) elem)]
           (if-let [f (form-fn-value->lean a env [acc elem])]
             (if (>= (count args) 3)
@@ -1925,7 +1940,7 @@
                                           ;; A collection literal argument takes the
                                           ;; parameter's schema type.
                                           (expr->lean x env (schema/lean-param-hint-at
-                                                              key i "x" (count args)))
+                                                              key i nil (count args)))
                                           (expr->lean x env))
                                         " "))
                                  "" (map-indexed vector args))
@@ -1980,6 +1995,7 @@
           (= top :forall) "Prop"
           (= top :exists) "Prop"
           (= top :pairwise?) "Prop"
+          (= top :returns?) "Prop"
           (= top :to-int) "Int"
           (or (= top :to-nat) (= top :len)) "Nat"
           (= top :range-from) "List Nat"
@@ -2074,7 +2090,7 @@
     (let [k (resolved-key op (:ns env))]
       (when (contains? (:stateful-keys env) k) k))))
 
-(declare state-replace theorem-state->lean ir-fresh ir-call-name)
+(declare state-replace theorem-state->lean ir-fresh ir-call-name ir-initial-state)
 
 (defn state-replace-args [args env state]
   (loop [xs args
@@ -2089,23 +2105,51 @@
                (into binds bs)
                st')))))
 
-(defn state-replace [form env state]
+(def exception-ops
+  "The claim operators that look at how a call ended, a value or an error."
+  #{:exception-is-error :exception-is-ok :exception-value :exception-is-string
+    :exception-string :exception-int
+    :state-exception-is-error :state-exception-is-ok :state-exception-value
+    :state-exception-is-string :state-exception-string :state-exception-int})
+
+(defn ir-bind
+  "The start of `(let (v, s) := ...`, for a value and the world it left. Lean
+  reads nested ones many times over if it has to work out the world's type."
+  [v s]
+  (str "(let (⟨" v ", " s "⟩ : _ × JankState) := "))
+
+(defn failing-op? [op env]
+  (let [k (stateful-op-key op env)]
+    (and k
+         (:except-result? env)
+         (contains? (or (:stateful-except-keys env) #{}) k))))
+
+(defn state-replace
+  "`form` with every call that touches the world replaced by a name for its
+  value, the bindings of those names in the order the calls run, and the world
+  after them. A call that may throw binds its value only where it returns: the
+  statement around it claims that it does."
+  [form env state]
   (cond
     ;; after/result/deref-in/heap name their world: nothing to thread.
     (and (seq? form) (symbol? (first form))
-         (contains? #{:after :result :deref-in :reset-in :heap} (theorem-op (first form) (:ns env))))
+         (contains? #{:after :result :returns? :deref-in :reset-in :heap} (theorem-op (first form) (:ns env))))
       [form [] state]
     (seq? form)
       (let [op (first form)
             k (stateful-op-key op env)
-            except-stateful? (and k
-                                  (:except-result? env)
-                                  (contains? (:stateful-except-keys env) k))]
+            how-it-ended (when (contains? exception-ops (model-op op (:ns env)))
+                           (second form))]
         (cond
-          except-stateful?
-            (let [args (rest form)
-                  [new-args binds st] (state-replace-args args env state)]
-              [(cons op new-args) binds st])
+          ;; (state-exception-string (f …)): how the call ended is the point.
+          (and (seq? how-it-ended) (failing-op? (first how-it-ended) env))
+            (let [[new-args binds st] (state-replace-args (rest how-it-ended) env state)
+                  [others binds2 st2] (state-replace-args (drop 2 form) env st)]
+              (when-not (= st (ir-initial-state env))
+                (unsupported! "how a call ended, after another call changed the world"))
+              [(cons op (cons (cons (first how-it-ended) new-args) others))
+               (into binds binds2)
+               st2])
           k
             (let [args (rest form)
                   [new-args binds st] (state-replace-args args env state)
@@ -2116,15 +2160,18 @@
                   call (str "(" impl " " st " "
                             (reduce (fn [acc [i a]]
                                       (str acc (expr->lean a env
-                                                           (schema/lean-param-hint-at k i "x" n))
+                                                           (schema/lean-param-hint-at k i nil n))
                                            " "))
                                     ""
                                     (map-indexed vector new-args))
                             ")")
-                  bind (if (deref projection-lets?)
-                         (let [p (ir-fresh "jank_p")]
-                           (str "(let " p " := " call "; let " r " := " p ".1; let " s " := " p ".2; "))
-                         (str "(let (" r ", " s ") := " call "; "))
+                  bind (cond
+                         (failing-op? op env)
+                           (str "(jank_returns " call " fun " r " " s " => ")
+                         (deref projection-lets?)
+                           (let [p (ir-fresh "jank_p")]
+                             (str "(let " p " := " call "; let " r " := " p ".1; let " s " := " p ".2; "))
+                         :else (str (ir-bind r s) call "; "))
                   rty (or (get (:types env) k)
                           (schema/lean-ret-hint k (count new-args)))]
               (when rty (swap! fresh-result-types assoc r rty))
@@ -3436,7 +3483,7 @@
                   (let [key (resolved-key (if (symbol? q) q (symbol (str q))) (:ns env))]
                     (some (fn [i]
                             (let [a (nth args i)
-                                  ft (schema/lean-param-hint-at key i "x" (count args))
+                                  ft (schema/lean-param-hint-at key i nil (count args))
                                   ft-inner (if (option-type? ft) (option-inner ft) ft)]
                               (cond
                                 (and (map? a) (= (get a "kind") "local_reference")
@@ -3491,7 +3538,7 @@
                    "JankVal"
                    (ir-state-value-type x xenv))]
           (when ty (swap! fresh-result-types assoc v ty))
-          (str "(let (" v ", " s ") := " (ir-state-pair x xenv)
+          (str (ir-bind v s) (ir-state-pair x xenv)
                "; " (ir-state-args
                        (rest xs) env
                        (fn [rest-xs]
@@ -3517,7 +3564,7 @@
               :else nil)]
     (when key
       (let [n (count args)]
-        (mapv (fn [i] (schema/lean-param-hint-at key i "x" n)) (range n))))))
+        (mapv (fn [i] (schema/lean-param-hint-at key i nil n)) (range n))))))
 
 (defn ir-passed-type
   "The type that a call in `body` declares for the argument given as the local `nm`."
@@ -3545,7 +3592,7 @@
   [pair env]
   (let [s (:state-var env)
         u (ir-fresh "jank_u")]
-    (str "(let (" u ", " s ") := " pair "; ((), " s "))")))
+    (str (ir-bind u s) pair "; ((), " s "))")))
 
 (defn ir-maybe-unit-pair
   "Drop the value from `pair` only if expression `e` is not already Unit-typed
@@ -3568,61 +3615,86 @@
           v (ir-fresh "jank_stmt")]
       ;; A statement's value is dropped, so its if/case branches may differ
       ;; in type ((when c (f! x)) is f!'s value or nil).
-      (str "(let (" v ", " s ") := " (ir-state-pair (first forms) (assoc env :discard? true))
+      (str (ir-bind v s) (ir-state-pair (first forms) (assoc env :discard? true))
            "; " (ir-state-seq (rest forms) (dissoc env :discard?)) ")"))))
 
 (declare ir-let-struct-type)
 
-(declare ir-nil-test-info ir-option-alias-name)
+(declare ir-nil-test-info ir-option-alias-name ir-let-value ir-tested-if ir-check-loop-tests!
+         ir-lookup->lean)
+
+(declare ir-has-except-call?)
+
+(defn ir-let-binding
+  "How `b` is bound to `v` in a let with `pairs` left (this one first) and
+  `body`: {:env what the rest is translated in, :value what `v` is read as,
+  :value-env what it is translated in, :runs? whether `v` touches the world or may throw, :decide? whether it is a
+  proposition that the rest needs as a Bool}. The type of `v` is what it says
+  itself, or else what its uses ask for."
+  [pairs body env]
+  (let [[[b _] & more] pairs
+        v (ir-let-value pairs body env)
+        later [(mapv (fn [p] (get p 1)) more) body]
+        fn? (= (get v "kind") "function")
+        runs? (fn [x] (boolean (or (ir-has-state-op? x env)
+                                   (ir-find-throw x)
+                                   (ir-has-except-call? x env))))
+        h (ir-heap-op v env)
+        fn-use-ty (when fn? (ir-fn-use-type later (str b) env))
+        use-ty (when (and h (= (:op h) "atom"))
+                 (ir-ref-use-type later (str b) env))
+        sty (when-not (or h fn-use-ty) (ir-let-struct-type v b pairs body env))
+        expect (cond
+                 fn-use-ty fn-use-ty
+                 use-ty (str "JankRef " (schema/paren-type use-ty))
+                 :else sty)
+        venv (dissoc env :expect :ret :tail-loop? :discard?)
+        venv (if expect (assoc venv :expect expect) venv)
+        raw-ty (or fn-use-ty sty (ir-state-value-type v venv))
+        v-runs? (and (not fn?) (runs? v))
+        ;; Each branch of a value that may be nil says that it is there.
+        venv (if (and v-runs? (nil? expect) raw-ty (option-type? raw-ty))
+               (assoc venv :expect raw-ty)
+               venv)
+        need-bool? (and (not sty) (not fn-use-ty) (not v-runs?)
+                        (contains? #{"Prop" "Bool"} raw-ty)
+                        (or (:fn-pred? env) (runs? body)))
+        decide? (and need-bool? (= raw-ty "Prop"))
+        ty (if (and (= raw-ty "Prop") (or decide? v-runs?)) "Bool" raw-ty)
+        nil-info (when-not v-runs? (ir-nil-test-info v env))
+        opt-alias (when (and (not v-runs?) (option-type? ty))
+                    (ir-option-alias-name v))
+        nm (name b)]
+    {:value v
+     :value-env (if need-bool? (assoc venv :fn-pred? true) venv)
+     :runs? v-runs?
+     :decide? decide?
+     :env (cond-> (assoc env :bound (conj (:bound env) b))
+            ty (assoc-in [:local-types nm] ty)
+            nil-info (assoc-in [:nil-test-locals nm] nil-info)
+            opt-alias (assoc-in [:option-aliases nm] opt-alias))}))
+
+(defn ir-let-pure
+  "`(let x := v; rest)` for a `v` that neither touches the world nor throws."
+  [b {:keys [value value-env decide?]} rest-s]
+  (str "(let " (lean-ident (name b)) " := "
+       (if decide?
+         (str "(decide " (ir-expr->lean value value-env) ")")
+         (ir-expr->lean value value-env))
+       "; " rest-s ")"))
 
 (defn ir-state-let [pairs body env]
   (if (empty? pairs)
     (ir-state-pair body (if (:discard-body? env)
                           (assoc (dissoc env :discard-body?) :discard? true)
                           env))
-    (let [pair (first pairs)
-          b (get pair 0)
-          v (get pair 1)
-          h (ir-heap-op v env)
-          fn-use-ty (when (= (get v "kind") "function")
-                      (ir-fn-use-type [(vec (map (fn [p] (get p 1)) (rest pairs))) body]
-                                      (str b) env))
-          use-ty (when (and h (= (:op h) "atom"))
-                   (ir-ref-use-type [(vec (map (fn [p] (get p 1)) (rest pairs))) body]
-                                    (str b) env))
-          sty (when-not (or h fn-use-ty) (ir-let-struct-type v b pairs body env))
-          venv (dissoc (cond
-                         fn-use-ty (assoc env :expect fn-use-ty)
-                         use-ty (assoc env :expect (str "JankRef " (schema/paren-type use-ty)))
-                         sty (assoc env :expect sty)
-                         :else (dissoc env :expect))
-                       :ret)
-          raw-ty (or fn-use-ty sty (ir-state-value-type v venv))
-          val-stateful? (and (not= (get v "kind") "function") (ir-has-state-op? v env))
-          need-bool-rhs? (and (not sty) (not fn-use-ty) (not val-stateful?)
-                              (or (= raw-ty "Prop") (= raw-ty "Bool"))
-                              (or (:fn-pred? env) (ir-has-state-op? body env)))
-          bool-wrap? (and need-bool-rhs? (= raw-ty "Prop"))
-          venv (if need-bool-rhs? (assoc venv :fn-pred? true) venv)
-          ty (if (or bool-wrap? (and (= raw-ty "Prop") val-stateful?)) "Bool" raw-ty)
-          nil-info (when-not val-stateful? (ir-nil-test-info v env))
-          opt-alias (when (and (not val-stateful?) (option-type? ty))
-                      (ir-option-alias-name v))
-          env2 (assoc env :bound (conj (:bound env) b))
-          env2 (if ty (assoc-in env2 [:local-types (name b)] ty) env2)
-          env2 (if nil-info (assoc-in env2 [:nil-test-locals (name b)] nil-info) env2)
-          env2 (if opt-alias (assoc-in env2 [:option-aliases (name b)] opt-alias) env2)
-          s (:state-var env)]
-      (if val-stateful?
-        (str "(let (" (lean-ident (name b)) ", " s ") := "
-             (ir-state-pair v venv) "; "
-             (ir-state-let (rest pairs) body env2) ")")
-        (str "(let " (lean-ident (name b)) " := "
-             (if bool-wrap?
-               (str "(decide " (ir-expr->lean v venv) ")")
-               (ir-expr->lean v venv))
-             "; "
-             (ir-state-let (rest pairs) body env2) ")")))))
+    (let [b (get (first pairs) 0)
+          binding (ir-let-binding pairs body env)
+          rest-s (ir-state-let (rest pairs) body (:env binding))]
+      (if (:runs? binding)
+        (str (ir-bind (lean-ident (name b)) (:state-var env))
+             (ir-state-pair (:value binding) (:value-env binding)) "; " rest-s ")")
+        (ir-let-pure b binding rest-s)))))
 
 (defn ir-state-case [e env]
   (let [unit? (:unit-branches? env)
@@ -3649,7 +3721,7 @@
                       branches ")")]
         (if (ir-has-state-op? v env)
           (let [vv (ir-fresh "jank_casev")]
-            (str "(let (" vv ", " s ") := " (ir-state-pair v env)
+            (str (ir-bind vv s) (ir-state-pair v env)
                  "; (let " tmp " := " vv "; " branches "))"))
           body)))))
 
@@ -3672,7 +3744,7 @@
                                        (= (get a "kind") "local_reference")
                                        (= (str (get a "name")) nm))
                               (ref-value-type
-                                (schema/lean-param-hint-at key i "x" (count args))))))
+                                (schema/lean-param-hint-at key i nil (count args))))))
                         (range (count args)))))))
           (when (= (get x "kind") "map")
             (when-let [sn (unique-struct-for-keys (ir-map-key-set x))]
@@ -3785,9 +3857,9 @@
                           :bound (conj (:bound env) x)
                           :local-types (assoc (:local-types env) (name x) elt)
                           :expect nil)]
-          (str "(let (" u ", " s ") := List.foldl (fun (" acc " : Unit × JankState) ("
+          (str (ir-bind u s) "List.foldl (fun (" acc " : Unit × JankState) ("
                (lean-ident (name x)) " : " elt ") => (let " s " := " acc ".2; "
-               "(let (" u ", " s ") := " (ir-state-pair (:body d) (assoc benv :discard? true)) "; ((), " s ")))) "
+               (ir-bind u s) (ir-state-pair (:body d) (assoc benv :discard? true)) "; ((), " s ")))) "
                "((), " s ") " (ir-expr->lean coll (dissoc env :expect)) "; "
                "(" (nil-for env) ", " s "))"))))))
 
@@ -3830,7 +3902,7 @@
         fkind (get f "kind")
         fq (when (= fkind "var_deref") (get f "qualified_name"))
         fkey (when fq (resolved-key (symbol (str fq)) (:ns env)))
-        acc-ty (or (when fkey (schema/lean-param-hint-at fkey 0 "x" 2))
+        acc-ty (or (when fkey (schema/lean-param-hint-at fkey 0 nil 2))
                    (:expect env)
                    (:ret env)
                    (ir-type init env)
@@ -3904,7 +3976,7 @@
                            (str "(default, " s ")")))]
           (when-not res-ty (unsupported! "mapv with state: unknown result type"))
           (str "(List.foldl (fun (" a " : " lty " × JankState) (" x " : " elt ") => "
-               "(let " s " := " a ".2; (let (" y ", " s ") := " step "; ("
+               "(let " s " := " a ".2; " (ir-bind y s) step "; ("
                a ".1 ++ [" y "], " s ")))) (([] : " lty "), " s ") "
                (ir-expr->lean coll2 (dissoc env :expect)) ")"))))))
 
@@ -3982,7 +4054,7 @@
                       (if (ir-has-state-op? v env)
                         (let [x (ir-fresh "jank_field")
                               ty (field-ty kd)]
-                          (str "(let (" x ", " s ") := "
+                          (str (ir-bind x s)
                                (ir-state-pair v (assoc (dissoc env :ret) :expect ty)) "; "
                                (go (rest ps)
                                    (assoc lifted (name kd) x)
@@ -4001,6 +4073,7 @@
         ;; values inside it.
         env (dissoc env :discard? :discard-last? :discard-body? :unit-branches?)
         s (:state-var env)
+        e (if (and (map? e) (= "if_" (get e "kind"))) (ir-tested-if e env) e)
         kind (if (map? e) (get e "kind") nil)]
     (cond
       (and discard? (or (nil? e) (= kind "primitive_literal") (not (ir-has-state-op? e env))))
@@ -4029,7 +4102,7 @@
                     (let [cv (ir-fresh "jank_c")
                           then-e (get e "then")
                           then-pair (ir-maybe-unit-pair then-e (ir-state-pair then-e arm-env) env)]
-                      (str "(let (" cv ", " s ") := (" (ir-state-pair c (dissoc env :expect :ret)) " : Bool × JankState)"
+                      (str (ir-bind cv s) "(" (ir-state-pair c (dissoc env :expect :ret)) " : Bool × JankState)"
                            "; (if " cv " then " then-pair " else " else-pair "))"))
                   (and (option-type? cond-t) (map? c) (= (get c "kind") "local_reference"))
                     (let [nm (name (get c "name"))
@@ -4064,7 +4137,7 @@
       (ir-heap-op e env)
         (if (or discard? (= (:ret env) "Unit"))
           (let [u (ir-fresh "jank_u")]
-            (str "(let (" u ", " s ") := " (ir-heap-pair e env) "; ((), " s "))"))
+            (str (ir-bind u s) (ir-heap-pair e env) "; ((), " s "))"))
           (ir-heap-pair e env))
 
       (and (= kind "map") (ir-has-state-op? e env)) (ir-state-map e env)
@@ -4137,16 +4210,12 @@
                                         (map-indexed vector new-args))
                                 ")")]
                 (if (:except? info)
-                  (let [rv (ir-fresh "jank_v")
-                        rsv (ir-fresh "jank_sv")
-                        rerr (ir-fresh "jank_err")
-                        ok-v (if discard? "()" rv)
-                        err-v (if discard? "()" (default-for-type ret-t))]
-                    (str "(match " call-s " with | .ok (" rv ", " rsv ") => (" ok-v ", " rsv ")"
-                         " | .error (" rerr ", " rsv ") => (" err-v ", " rsv "))"))
+                  (do (unsupported! (str "soundness: a call of " (:name sf)
+                                         ", which may throw, where nothing passes the error on"))
+                      call-s)
                   (if discard?
                     (let [u (ir-fresh "jank_u")]
-                      (str "(let (" u ", " s ") := " call-s "; ((), " s "))"))
+                      (str (ir-bind u s) call-s "; ((), " s "))"))
                     call-s))))
             ptypes))
 
@@ -4178,21 +4247,17 @@
                                     (not= ret-t "JankVal"))]
                   (cond
                     se?
-                      (let [rv (ir-fresh "jank_v")
-                            rsv (ir-fresh "jank_sv")
-                            rerr (ir-fresh "jank_err")
-                            ok-v (if need-jv? (ir-jankval-wrap rv ret-t) rv)
-                            err-v (if need-jv? "JankVal.vnil" (default-for-type ret-t))]
-                        (str "(match " call-s " with | .ok (" rv ", " rsv ") => (" ok-v ", " rsv ")"
-                             " | .error (" rerr ", " rsv ") => (" err-v ", " rsv "))"))
+                      (do (unsupported! (str "soundness: a call of " ckey
+                                             ", which may throw, where nothing passes the error on"))
+                          call-s)
                     need-jv?
                       (let [rv (ir-fresh "jank_v")
                             rsv (ir-fresh "jank_sv")]
-                        (str "(let (" rv ", " rsv ") := " call-s "; (" (ir-jankval-wrap rv ret-t) ", " rsv "))"))
+                        (str (ir-bind rv rsv) call-s "; (" (ir-jankval-wrap rv ret-t) ", " rsv "))"))
                     (and (or discard? (= (:ret env) "Unit")) (not= ret-t "Unit"))
                       (let [rv (ir-fresh "jank_v")
                             rsv (ir-fresh "jank_sv")]
-                        (str "(let (" rv ", " rsv ") := " call-s "; ((), " rsv "))"))
+                        (str (ir-bind rv rsv) call-s "; ((), " rsv "))"))
                     :else call-s))))
             tys))
 
@@ -4224,7 +4289,7 @@
                         "__state"))
               arg-s (reduce (fn [acc i]
                               (let [a (nth args i)
-                                    t (when ck (schema/lean-param-hint-at ck i "x" (count args)))]
+                                    t (when ck (schema/lean-param-hint-at ck i nil (count args)))]
                                 (str acc (if (and t (map? a) (empty? a))
                                            (default-for-type t)
                                            (expr->lean a env t)) " ")))
@@ -4288,7 +4353,7 @@
             (ir-has-state-op? c env)
               (let [cv (ir-fresh "jank_c")
                     then-pair (ir-state-pair then arm-env)]
-                (str "(let (" cv ", " s ") := (" (ir-state-pair c (dissoc env :expect :ret)) " : Bool × JankState)"
+                (str (ir-bind cv s) "(" (ir-state-pair c (dissoc env :expect :ret)) " : Bool × JankState)"
                      "; (if " cv " then " then-pair
                      " else " else-pair "))"))
             opt-local?
@@ -4322,11 +4387,10 @@
               (let [then-pair (ir-state-pair then arm-env)]
                 (str "(if (Option.isSome " (ir-expr->lean c (dissoc env :expect)) ")"
                      " then " then-pair " else " else-pair ")"))
-            (and (string? cond-t)
-                 (or (str/starts-with? cond-t "JankRef ")
-                     (pair-type? cond-t)
-                     (contains? #{"Int32" "Int" "Nat" "String"} cond-t)))
-              (ir-state-pair then arm-env)
+            (and (string? cond-t) (str/starts-with? cond-t "List "))
+              (let [then-pair (ir-state-pair then arm-env)]
+                (str "(if !(" (ir-expr->lean c (dissoc env :expect :ret)) ").isEmpty"
+                     " then " then-pair " else " else-pair ")"))
             :else
               (let [then-pair (ir-state-pair then arm-env)]
                 (str "(if " (ir-expr->lean c (dissoc env :expect :ret))
@@ -4403,7 +4467,7 @@
             (let [v (ir-fresh "jank_sv")
                   sv (ir-fresh "jank_ss")
                   p-s (ir-state-pair f0 (assoc (dissoc env :tail-loop? :expect :ret) :discard? true))]
-              (str "(let (" v ", " sv ") := " p-s "; "
+              (str (ir-bind v sv) p-s "; "
                    (ir-state-except-seq (rest forms) (assoc (dissoc env :discard?) :state-var sv)) ")"))
             (let [v (ir-fresh "jank_sv")
                   sv (ir-fresh "jank_ss")
@@ -4425,7 +4489,10 @@
                    (ir-state-except-seq (rest forms) (assoc (dissoc env :discard?) :state-var sv))
                    " | .error (" ev ", " sv ") => Except.error (" ev ", " sv "))"))))))))
 
-(defn ir-state-except-args [xs env k]
+(defn ir-state-except-args
+  "Run the arguments `xs` in order, then `(k values)`. The world keeps its
+  name throughout, so what `k` renders in `env` runs in the world they left."
+  [xs env k]
   (if (empty? xs)
     (k [])
     (let [x (first xs)
@@ -4435,7 +4502,7 @@
       (cond
         throws?
           (let [v (ir-fresh "jank_sv")
-                sv (ir-fresh "jank_ss")
+                sv s
                 ev (ir-fresh "jank_se")
                 ty (ir-state-value-type x xenv)]
             (when ty (swap! fresh-result-types assoc v ty))
@@ -4448,10 +4515,10 @@
                  " | .error (" ev ", " sv ") => Except.error (" ev ", " sv "))"))
         (ir-has-state-op? x xenv)
           (let [v (ir-fresh "jank_sv")
-                sv (ir-fresh "jank_ss")
+                sv s
                 ty (ir-state-value-type x xenv)]
             (when ty (swap! fresh-result-types assoc v ty))
-            (str "(let (" v ", " sv ") := " (ir-state-pair x xenv) "; "
+            (str (ir-bind v sv) (ir-state-pair x xenv) "; "
                  (ir-state-except-args
                    (rest xs) (assoc env :state-var sv)
                    (fn [rest-xs]
@@ -4463,37 +4530,23 @@
             (fn [rest-xs] (k (into [x] rest-xs))))))))
 
 (defn ir-state-except-let [pairs body env]
-  (let [s (:state-var env)]
-    (if (empty? pairs)
-      (ir-state-except body env)
-      (let [pair (first pairs)
-            b (get pair 0)
-            v (get pair 1)
-            fn-use-ty (when (= (get v "kind") "function")
-                        (ir-fn-use-type [(vec (map (fn [p] (get p 1)) (rest pairs))) body]
-                                        (str b) env))
-            venv (dissoc (if fn-use-ty (assoc env :expect fn-use-ty) (dissoc env :expect))
-                         :tail-loop? :discard? :ret)
-            ty (or fn-use-ty (ir-state-value-type v venv))
-            env2 (assoc env :bound (conj (:bound env) b))
-            env2 (if ty (assoc-in env2 [:local-types (name b)] ty) env2)
-            not-fn? (not= (get v "kind") "function")
-            throws? (and not-fn? (or (ir-find-throw v) (ir-has-except-call? v venv)))]
-        (cond
-          throws?
-            (let [sv (ir-fresh "jank_ss")
-                  ev (ir-fresh "jank_se")]
-              (str "(match " (ir-state-except v venv)
-                   " with | .ok (" (lean-ident (name b)) ", " sv ") => "
-                   (ir-state-except-let (rest pairs) body (assoc env2 :state-var sv))
-                   " | .error (" ev ", " sv ") => Except.error (" ev ", " sv "))"))
-          (and not-fn? (ir-has-state-op? v venv))
-            (let [sv (ir-fresh "jank_ss")]
-              (str "(let (" (lean-ident (name b)) ", " sv ") := " (ir-state-pair v venv) "; "
-                   (ir-state-except-let (rest pairs) body (assoc env2 :state-var sv)) ")"))
-          :else
-            (str "(let " (lean-ident (name b)) " := " (ir-expr->lean v venv) "; "
-                 (ir-state-except-let (rest pairs) body env2) ")"))))))
+  (if (empty? pairs)
+    (ir-state-except body env)
+    (let [b (get (first pairs) 0)
+          {:keys [value value-env runs?] :as binding} (ir-let-binding pairs body env)
+          s (:state-var env)
+          rest-s (ir-state-except-let (rest pairs) body (:env binding))]
+      (cond
+        (and runs? (or (ir-find-throw value) (ir-has-except-call? value value-env)))
+          (let [err (ir-fresh "jank_se")]
+            (str "(match " (ir-state-except value value-env)
+                 " with | .ok (" (lean-ident (name b)) ", " s ") => " rest-s
+                 " | .error " err " => Except.error " err ")"))
+        runs?
+          (str (ir-bind (lean-ident (name b)) s)
+               (ir-state-pair value value-env) "; " rest-s ")")
+        :else
+          (ir-let-pure b binding rest-s)))))
 
 (defn ir-contains-recur? [e]
   (cond
@@ -4504,13 +4557,33 @@
                     (ir-contains-recur? (get e k))))
                 (keys e))))
 
+(declare closure-type-info ir-let-types)
+
+(defn ir-failing-var-value?
+  "f is a function that may throw, passed by name."
+  [f env]
+  (let [q (when (and (map? f) (= (get f "kind") "var_deref")) (get f "qualified_name"))
+        k (when q (resolved-key (symbol (str q)) (:ns env)))]
+    (boolean (and k (contains? (or (:stateful-except-keys env) #{}) k)))))
+
 (defn ir-has-except-call? [e env]
   (let [se (or (:stateful-except-keys env) #{})]
     (cond
       (not (map? e)) (if (sequential? e) (boolean (some (fn [x] (ir-has-except-call? x env)) e)) false)
-      (let [sf (ir-state-fn-call-info e env)] (and sf (:except? (:info sf)))) true
+      (let [src (get e "source")]
+        (and (= "call" (get e "kind"))
+             (= "local_reference" (get src "kind"))
+             (:except? (closure-type-info (get (:local-types env) (name (get src "name"))))))) true
+      ;; What a let binds may be a function that throws.
+      (and (:calls-closure? env) (= "let" (get e "kind")))
+        (or (ir-has-except-call? (get e "pairs") env)
+            (ir-has-except-call? (get e "body")
+                                 (ir-let-types (get e "pairs") (get e "body") env)))
       (let [ck (ir-stateful-call-key e env)]
         (and ck (contains? se ck))) true
+      ;; (reduce f ...) and (mapv f ...) call f.
+      (let [sh (or (ir-reduce-shape e) (ir-mapv-shape e))]
+        (and sh (ir-failing-var-value? (first sh) env))) true
       (and (= (get e "kind") "named_recursion")
            (contains? se (:current-key env))) true
       :else (boolean (some (fn [k]
@@ -4522,7 +4595,7 @@
   (if (:tail-loop? env)
     (let [v (ir-fresh "jank_tv")
           sv (ir-fresh "jank_ts")]
-      (str "(let (" v ", " sv ") := " pair-s "; Except.ok (Sum.inr " v ", " sv "))"))
+      (str (ir-bind v sv) pair-s "; Except.ok (Sum.inr " v ", " sv "))"))
     (str "(Except.ok " pair-s ")")))
 
 (defn ir-wrap-tail-except [ex-s env]
@@ -4534,7 +4607,128 @@
            " | .error (" ev ", " sv ") => Except.error (" ev ", " sv "))"))
     ex-s))
 
-(declare ir-jankval-guard ir-state-except-doseq)
+(declare ir-jankval-guard ir-state-except-doseq ir-state-except ir-state-except-args ir-state-except-map)
+
+(defn ir-fold-step
+  "One step of a fold that may throw: `f`, a fn or a function of the world,
+  called on `args`, [[name of its value, Lean type] ...]. `ret` is its type."
+  [f args ret env]
+  (let [s (:state-var env)
+        fkind (get f "kind")
+        fkey (when (= fkind "var_deref")
+               (resolved-key (symbol (str (get f "qualified_name"))) (:ns env)))]
+    (cond
+      (= fkind "function")
+        (let [arity (first (get f "arities"))
+              params (get arity "params")
+              benv (assoc env
+                          :bound (into (:bound env) params)
+                          :local-types (into (:local-types env)
+                                             (map (fn [p [_ t]] [(name p) t]) params args))
+                          :expect ret
+                          :ret ret)]
+          (str (str/join (map (fn [p [v _]] (str "(let " (lean-ident (name p)) " := " v "; "))
+                              params args))
+               (ir-state-except (get arity "body") benv)
+               (str/join (map (fn [_] ")") params))))
+
+      (and fkey (contains? (:stateful-keys env) fkey))
+        (let [call (str "(" (get (:names env) fkey) "__state " s " "
+                        (str/join " " (map first args)) ")")]
+          (if (ir-failing-var-value? f env) call (str "(Except.ok " call ")")))
+
+      :else
+        (do (unsupported! "reduce or mapv with state requires a fn or a stateful function")
+            (str "(Except.ok (default, " s "))")))))
+
+(defn ir-state-except-reduce
+  "(reduce f init coll) where a step, `init` or `coll` may throw."
+  [[f init coll] env]
+  (let [fkey (when (= (get f "kind") "var_deref")
+               (resolved-key (symbol (str (get f "qualified_name"))) (:ns env)))
+        acc-ty (or (when fkey (schema/lean-param-hint-at fkey 0 nil 2))
+                   (:expect env)
+                   (:ret env)
+                   (ir-state-value-type init env)
+                   "Int32")]
+    (ir-state-except-args
+      [init coll] env
+      (fn [[init coll]]
+        (let [elt (or (list-element-type (ir-type coll env)) "Int32")
+              a (ir-fresh "jank_acc")
+              x (ir-fresh "jank_x")
+              s (ir-fresh "jank_fs")]
+          (str "(jank_fold_except (fun (" a " : " acc-ty ") (" s " : JankState) (" x " : " elt ") => "
+               (ir-fold-step f [[a acc-ty] [x elt]] acc-ty (assoc env :state-var s)) ") "
+               (ir-expr->lean coll (dissoc env :expect)) " "
+               (ir-value->lean init (dissoc env :expect) acc-ty) " " (:state-var env) ")"))))))
+
+(defn ir-state-except-mapv
+  "(mapv f coll) or an eager (into {} (map f coll)) where a call or `coll` may
+  throw."
+  [[f coll into-map?] env]
+  (ir-state-except-args
+    [coll] env
+    (fn [[coll]]
+      (let [elt (or (list-element-type (ir-type coll env)) "Int32")
+            res-ty (or (ir-fn-result-type f elt (if into-map? (assoc env :pair-vec? true) env))
+                       (when (:expect env) (list-element-type (:expect env)))
+                       (when (:ret env) (list-element-type (:ret env))))
+            lty (str "List " (schema/paren-type (or res-ty "Int32")))
+            [a x y s s2 e] (map ir-fresh ["jank_acc" "jank_x" "jank_y" "jank_fs" "jank_fs" "jank_fe"])]
+        (when-not res-ty (unsupported! "mapv with state: unknown result type"))
+        (str "(jank_fold_except (fun (" a " : " lty ") (" s " : JankState) (" x " : " elt ") => "
+             "match " (ir-fold-step f [[x elt]] res-ty (assoc env :state-var s))
+             " with | .ok (" y ", " s2 ") => .ok (" a " ++ [" y "], " s2 ")"
+             " | .error " e " => .error " e ") "
+             (ir-expr->lean coll (dissoc env :expect)) " ([] : " lty ") " (:state-var env) ")")))))
+
+(defn ir-state-except-map
+  "A map or struct literal with values that may throw or that change the
+  world: those run first, in order, and the literal is built of their names."
+  [e env]
+  (let [s (:state-var env)
+        sdef (get (deref schema/structs) (ir-state-struct-name env))
+        field-type (fn [k]
+                     (some (fn [[f t]] (when (= (name f) k) (schema/lean-type-name t)))
+                           (:fields sdef)))
+        run-env (dissoc env :tail-loop? :ret :expect :discard?)]
+    (letfn [(build [todo done env]
+              (if (empty? todo)
+                (ir-wrap-tail-ok (ir-state-map (assoc e "pairs" done) (dissoc env :tail-loop?)) env)
+                (let [[k v :as pair] (first todo)]
+                  (if-not (or (ir-has-state-op? v env) (ir-has-except-call? v env) (ir-find-throw v))
+                    (build (rest todo) (conj done pair) env)
+                    (let [kd (get k "data")
+                          x (ir-fresh "jank_field")
+                          err (ir-fresh "jank_fe")
+                          ty (or (when (keyword? kd) (field-type (name kd)))
+                                 (ir-state-value-type v run-env))]
+                      (str "(match " (ir-state-except v (cond-> (assoc run-env :local-types (:local-types env))
+                                                         ty (assoc :expect ty)))
+                           " with | .ok (" x ", " s ") => "
+                           (build (rest todo)
+                                  (conj done [k {"kind" "local_reference" "name" x}])
+                                  (assoc env
+                                         :bound (conj (:bound env) (symbol x))
+                                         :local-types (assoc (:local-types env) x ty)))
+                           " | .error " err " => Except.error " err ")"))))))]
+      (build (get e "pairs") [] env))))
+
+(defn ir-except-answer
+  "`call`, which answers a `ty` or throws, where its value may be nil: what it
+  answers is there."
+  [call ty env]
+  (if (and ty
+           (not (option-type? ty))
+           (option-type? (or (:expect env) (:ret env))))
+    (let [v (ir-fresh "jank_v")
+          w (ir-fresh "jank_s")
+          err (ir-fresh "jank_se")]
+      (str "(match " call
+           " with | .ok (" v ", " w ") => Except.ok (some " v ", " w ")"
+           " | .error " err " => Except.error " err ")"))
+    call))
 
 (defn ir-state-except [e env]
   (if (and (map? e)
@@ -4546,23 +4740,30 @@
              (not (and (:except-loop env) (ir-contains-recur? e))))
       (ir-wrap-tail-ok (ir-state-pair e (dissoc env :tail-loop?)) env)
     (let [s (:state-var env)
+          e (if (= "if_" (get e "kind")) (ir-tested-if e env) e)
           kind (get e "kind")]
       (cond
+        ;; A condition that is never false leaves only its first branch.
+        (and (nil? (ir-find-throw e))
+             (not (ir-has-except-call? e env))
+             (not (and (:except-loop env) (ir-contains-recur? e))))
+          (ir-wrap-tail-ok (ir-state-pair e (dissoc env :tail-loop?)) env)
+
         (ir-doseq-shape e)
           (ir-wrap-tail-except (ir-state-except-doseq (ir-doseq-shape e) (dissoc env :tail-loop?)) env)
 
         (and (ir-reduce-shape e)
              (let [f (first (ir-reduce-shape e))]
                (or (ir-has-state-op? f env) (ir-stateful-var-value? f env))))
-          (ir-wrap-tail-ok (ir-state-reduce (ir-reduce-shape e) (dissoc env :tail-loop?)) env)
+          (ir-wrap-tail-except (ir-state-except-reduce (ir-reduce-shape e) (dissoc env :tail-loop?)) env)
 
         (and (ir-mapv-shape e)
              (let [f (first (ir-mapv-shape e))]
                (or (ir-has-state-op? f env) (ir-stateful-var-value? f env))))
-          (ir-wrap-tail-ok (ir-state-mapv (ir-mapv-shape e) (dissoc env :tail-loop?)) env)
+          (ir-wrap-tail-except (ir-state-except-mapv (ir-mapv-shape e) (dissoc env :tail-loop?)) env)
 
         (and (= kind "map") (ir-has-state-op? e env))
-          (ir-wrap-tail-ok (ir-state-map e (dissoc env :tail-loop?)) env)
+          (ir-state-except-map e env)
 
         (= kind "throw_")
           (str "(Except.error (" (ir-throw-value e env) ", " s "))")
@@ -4594,7 +4795,7 @@
                       else-pair (if (nil? else-e)
                                   (ir-wrap-tail-ok (str "(" (nil-for env2) ", " sv ")") env2)
                                   (ir-state-except else-e env2))]
-                  (str "(let (" cv ", " sv ") := (" (ir-state-pair c (dissoc env :tail-loop? :expect :ret :discard?)) " : Bool × JankState); "
+                  (str (ir-bind cv sv) "(" (ir-state-pair c (dissoc env :tail-loop? :expect :ret :discard?)) " : Bool × JankState); "
                        "(if " cv " then " (ir-state-except then-e env2)
                        " else " else-pair "))"))
               :else
@@ -4636,7 +4837,7 @@
                      (str (ir-call-name (symbol ck) args env) "__state"))
                 arg-s (reduce (fn [acc i]
                                 (let [a (nth args i)
-                                      t (when ck (schema/lean-param-hint-at ck i "x" (count args)))]
+                                      t (when ck (schema/lean-param-hint-at ck i nil (count args)))]
                                   (str acc (if (and t (map? a) (empty? a))
                                              (default-for-type t)
                                              (expr->lean a env t)) " ")))
@@ -4674,10 +4875,16 @@
                                               (map-indexed vector new-args))
                                       ")")]
                       (if (:except? info)
-                        (ir-wrap-tail-except call-s env)
+                        (ir-wrap-tail-except
+                          (ir-except-answer call-s (ir-state-value-type e (dissoc env :expect :ret)) env)
+                          env)
                         (ir-wrap-tail-ok call-s env)))
                   se?
-                    (ir-wrap-tail-except (ir-stateful-call (assoc e "args" new-args) (dissoc env :tail-loop?)) env)
+                    (ir-wrap-tail-except
+                      (ir-except-answer (ir-stateful-call (assoc e "args" new-args) (dissoc env :tail-loop?))
+                                        (ir-state-value-type e (dissoc env :expect :ret))
+                                        env)
+                      env)
                   :else
                     (ir-wrap-tail-ok (ir-state-pair (assoc e "args" new-args) (dissoc env :tail-loop?)) env)))))
 
@@ -4803,35 +5010,34 @@
   (let [lp (:except-loop env)
         args (get e "args")
         s (:state-var env)]
-    (if (:fuel-zero? env)
-      (str "(Except.ok (" (nil-for env) ", " s "))")
-      (if (or (nil? lp)
-              (some (fn [x] (or (ir-find-throw x) (ir-has-state-op? x env))) args))
-        (do (unsupported! "stateful recur arguments")
-            (str "(Except.ok (" (nil-for env) ", " s "))"))
-        (let [vts (or (:var-types lp) (repeat nil))
-              arg-strs (mapv (fn [x vt]
-                               (if vt
-                                 (ir-value->lean x (dissoc env :expect :ret) vt)
-                                 (ir-expr->lean x (dissoc env :expect :ret))))
-                             args vts)]
-          (cond
-            (:tail-loop? env)
-              (str "(Except.ok (Sum.inl "
-                   (ir-tuple-expr arg-strs)
-                   ", " s "))")
-            (:tuple-loop? lp)
-              (str "(" (:name lp) " " s " "
-                   (ir-tuple-expr arg-strs) ")")
-            :else
-              (str "(" (:name lp) " " s " " (:fuel lp) " "
-                   (if (:bound lp) (str (:bound lp) " ") "")
-                   (reduce (fn [acc a] (str acc a " ")) "" arg-strs)
-                   ")")))))))
+    (if (or (nil? lp)
+            (some (fn [x] (or (ir-find-throw x) (ir-has-state-op? x env))) args))
+      (do (unsupported! "stateful recur arguments")
+          (str "(Except.ok (" (nil-for env) ", " s "))"))
+      (let [vts (or (:var-types lp) (repeat nil))
+            arg-strs (mapv (fn [x vt]
+                             (if vt
+                               (ir-value->lean x (dissoc env :expect :ret) vt)
+                               (ir-expr->lean x (dissoc env :expect :ret))))
+                           args vts)]
+        (cond
+          (:tail-loop? env)
+            (str "(Except.ok (Sum.inl "
+                 (ir-tuple-expr arg-strs)
+                 ", " s "))")
+          (:tuple-loop? lp)
+            (str "(" (:name lp) " " s " "
+                 (ir-tuple-expr arg-strs) ")")
+          :else
+            (str "(" (:name lp) " " s " " (:fuel lp) " "
+                 (if (:bound lp) (str (:bound lp) " ") "")
+                 (reduce (fn [acc a] (str acc a " ")) "" arg-strs)
+                 ")"))))))
 
 (declare ir-num-lit? ir-nonlit-type ir-empty-collection?)
 
 (defn ir-state-except-loop [pairs body env]
+  (ir-check-loop-tests! pairs body env)
   (let [mini (ir-explicit-loop-measure body)
         fmini (when-not mini (ir-explicit-loop-fuel body))
         body (cond mini (:body mini)
@@ -4895,7 +5101,7 @@
                              ""
                              (map vector names var-types)))
             lp {:name lname :fuel fuel-next :bound bound-name :tuple-loop? true :var-types var-types}
-            body-env (assoc env
+            body-env (assoc (dissoc env :unknown)
                             :state-var loop-state
                             :loop lp
                             :except-loop lp
@@ -4941,16 +5147,6 @@
                                            (ir-state-except then body-env))
                              else-except (when-not general?
                                            (ir-state-except else-e body-env))
-                             else-zero-except (if (:nontermination? shape)
-                                                (str "(Except.error ((JankError.str \"jank2lean nontermination\"), "
-                                                     loop-state "))")
-                                                (if general?
-                                                  (ir-state-except
-                                                    body
-                                                    (assoc (dissoc body-env :tail-loop?) :fuel-zero? true))
-                                                  (ir-state-except
-                                                    else-e
-                                                    (assoc (dissoc body-env :tail-loop?) :fuel-zero? true))))
                              body-s (if general?
                                       (ir-state-except body body-env)
                                       (if (or (ir-find-throw cond)
@@ -4977,13 +5173,12 @@
                                        "jank_state_loop")]
                          (str "(let " bound-name " : " ltype " := " bound-val "; "
                               "(" loop-fn " (α := " arg-ty ") (β := " ret ") (σ := JankState) "
-                              "(fun (" loop-state " : JankState) (" arg-pat " : " arg-ty ") => " else-zero-except ") "
                               "(fun (" loop-state " : JankState) (" arg-pat " : " arg-ty ") => " body-s ") "
                               start-fuel " " s3 " " starts "))"))))
                    "))"))))))))
 
 (defn ir-state-loop-unwrap [e env]
-  (when (seq (ir-escaping-throw-types e))
+  (when (or (seq (ir-escaping-throw-types e)) (ir-has-except-call? e env))
     (unsupported! "throwing stateful loop requires an outer try"))
   (let [v (ir-fresh "jank_v")
         sv (ir-fresh "jank_sv")
@@ -5030,7 +5225,9 @@
         catches (get e "catches")
         fin (get e "finally")
         body-throws (ir-throws body)
-        common (ir-common-throw-type body-throws)
+        ;; What a callee throws can be anything.
+        common (when-not (ir-has-except-call? body env)
+                 (ir-common-throw-type body-throws))
         ret (or (:expect env) (:ret env) "Int32")
         body-except (str "(" (ir-state-except body env)
                          " : Except (JankError × JankState) ("
@@ -5078,11 +5275,14 @@
         uncovered (remove (fn [ty] (ir-catch-covers? catches ty)) body-types)]
     (when (and (seq all-throws) (empty? catches) (not allow-uncaught))
       (unsupported! "try without catch cannot propagate throws"))
-    (when (and (seq uncovered) (not allow-uncaught))
+    (when (seq uncovered)
       (unsupported! (str "uncaught throw type " (first uncovered))))
-    (when (and (not allow-uncaught)
-               (or (and catch-body (seq (ir-throws catch-body)))
-                   (and fin (seq (ir-throws fin)))))
+    (when (or (and (ir-has-except-call? body env)
+                   (not-any? (fn [c] (= :any (ir-catch-kind c))) catches))
+              (ir-has-except-call? (map (fn [c] (get c "body")) catches) env)
+              (ir-has-except-call? fin env)
+              (seq (ir-throws (map (fn [c] (get c "body")) catches)))
+              (seq (ir-throws fin)))
       (unsupported! "throwing catch/finally requires an outer try"))
     (let [v (ir-fresh "jank_v")
           sv (ir-fresh "jank_sv")
@@ -5381,9 +5581,22 @@
 
 (declare ir-map-value-type lean-map-key-type)
 
+(defn ir-let-types
+  "`env` with the types of what the `pairs` of a let bind."
+  [pairs body env]
+  (if (empty? pairs)
+    env
+    (let [ty (ir-type (ir-let-value pairs body env) (dissoc env :pair-vec?))]
+      (ir-let-types (rest pairs) body
+                    (if ty
+                      (assoc-in env [:local-types (name (get (first pairs) 0))] ty)
+                      env)))))
+
 (defn ir-type [e env]
   (cond
     (not (map? e)) nil
+    (get e "maybe")
+      (str "Option " (schema/paren-type (ir-type (dissoc e "maybe") env)))
     (= (get e "kind") "map")
       (let [pairs (get e "pairs")]
         (if (seq pairs)
@@ -5394,14 +5607,7 @@
     (= (get e "kind") "do_")
       (ir-type (last (get e "body")) env)
     (= (get e "kind") "let")
-      (let [env2 (reduce (fn [ac p]
-                           (let [b (get p 0)
-                                 vt (ir-type (get p 1) (dissoc ac :pair-vec?))]
-                             (if vt
-                               (assoc-in ac [:local-types (name b)] vt)
-                               ac)))
-                         env
-                         (get e "pairs"))
+      (let [env2 (ir-let-types (get e "pairs") (get e "body") env)
             bt (ir-type (get e "body") env2)]
         (when (not= bt "Prop") bt))
     (= (get e "kind") "vector")
@@ -5574,7 +5780,7 @@
                                  (get f "qualified_name"))]
                         (when fq
                           (schema/lean-param-hint-at
-                            (resolved-key (symbol (str fq)) (:ns env)) 0 "x" 2)))
+                            (resolved-key (symbol (str fq)) (:ns env)) 0 nil 2)))
                       (ir-type (second args) env))
                   (list-element-type (ir-type (second args) env)))
               (or (= opn "rest") (= opn "seq") (= opn "next"))
@@ -5906,6 +6112,10 @@
                 (and (= ty "Prop") (= expected "Bool")) (str "(decide " s ")")
                 (and (= ty "JankVal") expected (not= expected "JankVal") (not= expected "Prop"))
                   (ir-jankval-unwrap s expected)
+                ;; (map? v) made it the map that it is.
+                (and (= ty "List (JankVal × JankVal)")
+                     (contains? (deref schema/structs) expected))
+                  (ir-jankval-unwrap (str "(JankVal.vmap " s ")") expected)
                 (and (= ty "List JankVal") expected (str/starts-with? expected "List ")
                      (not= expected "List JankVal"))
                   (str "(List.map (fun __jv => "
@@ -6179,7 +6389,7 @@
                  (when (and (map? f) (= (get f "kind") "var_deref")) (get f "qualified_name")))
             f-acc (when fq
                     (schema/lean-param-hint-at
-                      (resolved-key (symbol (str fq)) (:ns env)) 0 "x" 2))
+                      (resolved-key (symbol (str fq)) (:ns env)) 0 nil 2))
             init (when (>= (count args) 3) (second args))
             ;; An empty literal init says nothing: the reduce's own expected
             ;; type is the accumulator's.
@@ -6645,11 +6855,19 @@
   (let [v (when throw (get throw "value"))]
     (if (map? v) (ir-expr->lean v env) "\"error\"")))
 
-(defn ir-throw-value [throw env]
-  (str "(" (if (= (ir-throw-type throw) "String")
-              "JankError.str"
-              "JankError.num")
-       " " (ir-throw-payload throw env) ")"))
+(defn ir-throw-value
+  "What (throw v) throws. A caught error that is thrown again is that error."
+  [throw env]
+  (let [v (get throw "value")
+        caught? (and (map? v)
+                     (= (get v "kind") "local_reference")
+                     (= "JankError" (get (:local-types env) (name (get v "name")))))]
+    (if caught?
+      (ir-expr->lean v env)
+      (str "(" (if (= (ir-throw-type throw) "String")
+                 "JankError.str"
+                 "JankError.num")
+           " " (ir-throw-payload throw env) ")"))))
 
 (defn ir-throws [e]
   (let [out (atom [])]
@@ -6792,13 +7010,13 @@
            (ir-expr->lean (assoc e "args" new-args) env)
            ")"))))
 
-(declare ir-loop-shape ir-except-loop-shape ir-if-shape ir-case-key ir-case-literal)
+(declare ir-loop-shape ir-except-loop-shape ir-if-shape ir-case-key ir-case-literal ir-strip-forms)
 
 (defn ir-except-recur [e env]
   (let [lp (:except-loop env)
         args (get e "args")]
-    (if (:fuel-zero? env)
-      (str "(Except.ok " (nil-for env) ")")
+    (if (:unknown env)
+      (str "(" (:unknown env) " (Except.ok " (nil-for env) "))")
       (if (or (nil? lp) (some ir-find-throw args))
         (do (unsupported! "recur in unsupported exception position")
             "(Except.ok 0)")
@@ -6858,6 +7076,91 @@
     (sequential? e) (some (fn [x] (ir-uses-local? x names)) e)
     :else false))
 
+(defn ir-recursion-args
+  "The argument forms of every call `e` makes to the function it is in. The
+  analyzer keeps them as forms only."
+  [e]
+  (cond
+    (sequential? e) (reduce (fn [acc x] (into acc (ir-recursion-args x))) [] e)
+    (not (map? e)) []
+    (= (get e "kind") "named_recursion") [(rest (get e "form"))]
+    :else (reduce (fn [acc k]
+                    (if (or (= k "form") (= k "value_form"))
+                      acc
+                      (into acc (ir-recursion-args (get e k)))))
+                  [] (sort (keys e)))))
+
+(defn ir-free-locals
+  "The local names that `e` uses and doesn't bind itself, in a fixed order.
+  `scope` holds the names of the locals around `e`."
+  [e scope]
+  (letfn [(over [xs bound acc] (reduce (fn [acc x] (walk x bound acc)) acc xs))
+          (used [n bound acc]
+            (if (or (contains? bound n) (some (fn [y] (= y n)) acc)) acc (conj acc n)))
+          (walk [x bound acc]
+            (cond
+              (sequential? x) (over x bound acc)
+              (not (map? x)) acc
+
+              (= (get x "kind") "local_reference")
+                (used (name (get x "name")) bound acc)
+
+              (= (get x "kind") "named_recursion")
+                (reduce (fn [acc n] (used n bound acc))
+                        acc
+                        (filter scope
+                                (map name (filter symbol? (tree-seq coll? seq (rest (get x "form")))))))
+
+              (= (get x "kind") "let")
+                (let [[bound acc] (reduce (fn [[bound acc] p]
+                                            [(conj bound (name (get p 0)))
+                                             (walk (get p 1) bound acc)])
+                                          [bound acc]
+                                          (get x "pairs"))]
+                  (walk (get x "body") bound acc))
+
+              (= (get x "kind") "function")
+                (reduce (fn [acc a]
+                          (walk (get a "body")
+                                (into bound (map name (get a "params")))
+                                acc))
+                        acc
+                        (get x "arities"))
+
+              (= (get x "kind") "try_")
+                (let [acc (walk (get x "finally") bound (walk (get x "body") bound acc))]
+                  (reduce (fn [acc c]
+                            (walk (get c "body")
+                                  (if (get c "sym") (conj bound (name (get c "sym"))) bound)
+                                  acc))
+                          acc
+                          (get x "catches")))
+
+              :else
+                (over (map (fn [k] (get x k))
+                           (sort (remove (fn [k] (or (= k "form") (= k "value_form")))
+                                         (keys x))))
+                      bound acc)))]
+    (walk e #{} [])))
+
+(defn ir-last-count
+  "What a loop does when the model has no steps left: one more turn of its
+  body, `(render env)`, in which going on gives a value nothing is known of.
+  That value is named after the loop and after all it depends on: the loop's
+  variables `names` at that turn and what `body` takes from around the loop."
+  [names body env render]
+  (let [here (ir-fresh "jank_here")
+        scope (into (set (keys (:local-types env))) (map name (:bound env)))
+        around (remove (fn [n] (some (fn [x] (= x n)) names)) (ir-free-locals body scope))
+        what (str (or (:current-key env) "loop") " "
+                  (hash (pr-str [(ir-strip-forms body) (ir-recursion-args body)])))
+        all (into (into (if (:dyn-expr env) [(:dyn-expr env)] [])
+                        (map lean-ident around))
+                  (map lean-ident names))]
+    (str "(let " here " := " (ir-tuple-expr all) "; "
+         (render (assoc env :unknown (str "jank_unknown " (pr-str what) " " here)))
+         ")")))
+
 (defn ir-condition-with-bound [c name]
   (let [args (get c "args")]
     (if (= 2 (count args))
@@ -6865,6 +7168,7 @@
       c)))
 
 (defn ir-except-loop [pairs body env t]
+  (ir-check-loop-tests! pairs body env)
   (let [mini (ir-explicit-loop-measure body)
         fmini (when-not mini (ir-explicit-loop-fuel body))
         body (cond mini (:body mini)
@@ -6905,7 +7209,7 @@
                              ""
                              names))
             lp {:name lname :fuel fuel-next :bound bound-name}
-            body-env (assoc env :loop lp :except-loop lp)
+            body-env (assoc (dissoc env :unknown) :loop lp :except-loop lp)
             general? (:general-body? shape)
             shape-if (when-not general? (ir-if-shape body))
             then (when shape-if (get shape-if "then"))
@@ -6925,26 +7229,24 @@
                   (if (leading-throw? else-e)
                     (ir-except else-e body-env t)
                     nil))
-            then-except (when-not general? (ir-except then body-env t))
-            else-except (when-not general? (ir-except else-e body-env t))
-            else-zero-except (if (:nontermination? shape)
-                               "(Except.error (JankError.str \"jank2lean nontermination\"))"
-                               (if general?
-                                 (ir-except body (assoc body-env :fuel-zero? true) t)
-                                 (ir-except else-e (assoc body-env :fuel-zero? true) t)))
-            body-s (if general?
-                     (ir-except body body-env t)
-                     (if (ir-find-throw cond)
-                       (let [c (ir-fresh "jank_c")
-                             err (ir-fresh "jank_err")]
-                         (str "(match " (ir-except cond body-env t)
-                              " with | .ok " c
-                              " => (if " c " then " then-except
-                              " else " else-except ")"
-                              " | .error " err " => Except.error " err ")"))
-                       (str "(if " (ir-expr->lean cond body-env)
-                            " then " then-except
-                            " else " else-except ")")))]
+            turn (fn [env]
+                   (if general?
+                     (ir-except body env t)
+                     (let [then-s (ir-except then env t)
+                           else-s (ir-except else-e env t)]
+                       (if (ir-find-throw cond)
+                         (let [c (ir-fresh "jank_c")
+                               err (ir-fresh "jank_err")]
+                           (str "(match " (ir-except cond env t)
+                                " with | .ok " c
+                                " => (if " c " then " then-s
+                                " else " else-s ")"
+                                " | .error " err " => Except.error " err ")"))
+                         (str "(if " (ir-expr->lean cond env)
+                              " then " then-s
+                              " else " else-s ")")))))
+            last-s (ir-last-count names body body-env turn)
+            body-s (turn body-env)]
         (ir-except-bind-values
           inits env t
           (fn [new-inits]
@@ -6968,7 +7270,7 @@
                        "((let rec " lname " (" fuel " : Nat) " lhs
                        ": Except JankError " ret " :=\n"
                        "   (match " fuel " with\n"
-                       "   | 0 => " else-zero-except "\n"
+                       "   | 0 => " last-s "\n"
                        "   | " fuel-next " + 1 =>\n"
                        "     " body-s ");\n"
                        " " lname " " start-fuel " " bound-val " " starts "))))"))))))))))
@@ -7849,6 +8151,7 @@
 
 (defn ir-loop [pairs body env]
   (ir-check-loop-float-truncation! (mapv (fn [p] (get p 1)) pairs) body)
+  (ir-check-loop-tests! pairs body env)
   (let [mini (ir-explicit-loop-measure body)
         fmini (when-not mini (ir-explicit-loop-fuel body))
         body (cond mini (:body mini)
@@ -7881,7 +8184,7 @@
             lhs (reduce (fn [acc n]
                           (str acc "(" (lean-ident n) " : " ltype ") "))
                         "" names)
-            env2 (assoc env :loop {:name lname :fuel fuel-next})
+            env2 (assoc (dissoc env :unknown) :loop {:name lname :fuel fuel-next})
             general? (:general-body? shape)
             cond-s (when-not general?
                      (ir-expr->lean (get (ir-if-shape body) "condition") env2))
@@ -7890,9 +8193,13 @@
                            (:args shape))
             else-s (when-not general?
                      (ir-expr->lean (:else shape) env2))
-            else-zero-s (if general?
-                          (ir-expr->lean body (assoc env2 :fuel-zero? true))
-                          (ir-expr->lean (:else shape) (assoc env2 :fuel-zero? true)))
+            last-s (ir-last-count
+                     names body env2
+                     (fn [env]
+                       (if general?
+                         (ir-expr->lean body env)
+                         (str "if " cond-s " then " (ir-expr->lean (get (ir-if-shape body) "then") env)
+                              " else " (ir-expr->lean (:else shape) env)))))
             then-s (if general?
                      (ir-expr->lean body env2)
                      (if (:explicit-measure? shape)
@@ -7913,7 +8220,7 @@
 "
              "   match " fuel " with
 "
-             "   | 0 => " else-zero-s "
+             "   | 0 => " last-s "
 "
              "   | " fuel-next " + 1 =>
 "
@@ -8142,7 +8449,7 @@
                             (when (and (map? a)
                                        (= (get a "kind") "local_reference")
                                        (= (str (get a "name")) nm))
-                              (schema/lean-param-hint-at key i "x" (count args)))))
+                              (schema/lean-param-hint-at key i nil (count args)))))
                         (range (count args)))))))
           (some (fn [k] (when-not (ir-skip-key? k) (ir-local-use-type (get x k) nm env)))
                 (keys x)))
@@ -8239,12 +8546,297 @@
                    (= (ir-type other envb) "Bool"))))
         :else false))))
 
+;; ---- what a condition says --------------------------------------------------
+;; In jank only false and nil are false. Lean's types have no nil, so a lookup
+;; that may find nothing is an Option where its result is tested, and a value
+;; that is never nil is true.
+
+(defn ir-unboxed [e]
+  (if (and (map? e) (contains? #{"cpp_conversion" "cpp_box" "cpp_unbox"} (get e "kind")))
+    (ir-unboxed (get e "value"))
+    e))
+
+(defn ir-core-op
+  "The name of the clojure.core function that `e` calls, or nil."
+  [e env]
+  (when (and (map? e) (contains? #{"call" "cpp_call"} (get e "kind")))
+    (let [q (or (get (get e "source") "qualified_name")
+                (get (get e "source") "value_form"))]
+      (when (and q (not (contains? (or (:names env) {})
+                                   (resolved-key (symbol (str q)) (:ns env)))))
+        (str/replace (ir-last-name q) "_" "-")))))
+
+(def nil-when-empty-ops #{"seq" "next" "not-empty" "keys" "vals"})
+(def item-ops #{"first" "last" "second" "peek"})
+(def never-nil-list-ops
+  #{"vec" "mapv" "filterv" "into" "conj" "rest" "map" "filter" "remove" "range"
+    "reverse" "concat" "vector" "list" "assoc" "hash-map" "sort" "distinct"})
+
+(defn ir-lookup
+  "The lookup `e`, marked to be read as an Option: none where jank finds nil.
+  nil if `e` is something else, or has a type that says it already."
+  [e env]
+  (let [e (ir-unboxed e)
+        op (ir-core-op e env)
+        args (when op (ir-expand-args (get e "args")))
+        type-of (fn [x] (ir-type x (dissoc env :expect :ret)))
+        ty (when op (type-of e))
+        coll-ty (when (seq args) (type-of (first args)))]
+    (when (and (string? ty)
+               (string? coll-ty)
+               (not (get e "maybe"))
+               (not (contains? #{"Bool" "Prop" "Unit" "JankVal"} ty))
+               (not (option-type? ty))
+               (str/starts-with? coll-ty "List ")
+               (or (contains? nil-when-empty-ops op)
+                   (contains? item-ops op)
+                   (and (= op "get") (= 2 (count args)) (lean-map-type? coll-ty))))
+      (assoc e "maybe" true))))
+
+(defn ir-lookup->lean
+  "A lookup that `ir-lookup` marked: `some` of what it finds, or none."
+  [e env]
+  (let [e (dissoc e "maybe")
+        env (dissoc env :expect :ret)
+        op (ir-core-op e env)
+        args (ir-expand-args (get e "args"))
+        notes (deref nil-default-notes)
+        found (ir-expr->lean e env)
+        coll (fn [] (ir-expr->lean (first args) env))
+        there (cond
+                (= op "get")
+                  (ir-expr->lean {"kind" "call"
+                                  "source" {"kind" "var_deref"
+                                            "qualified_name" (symbol "clojure.core" "contains?")}
+                                  "args" args}
+                                 env)
+                (= op "second") (str "1 < (" (coll) ").length")
+                (contains? item-ops op) (str "!(" (coll) ").isEmpty")
+                :else (str "!(" found ").isEmpty"))]
+    ;; Nothing is read by default here.
+    (reset! nil-default-notes notes)
+    (str "(if " there " then some (" found ") else none)")))
+
+(defn ir-ends-in-local?
+  "The value of `e` is that of the local `nm`, or may be."
+  [e nm]
+  (let [e (ir-unboxed e)
+        kind (when (map? e) (get e "kind"))]
+    (cond
+      (= kind "local_reference") (= nm (name (get e "name")))
+      (= kind "do_") (ir-ends-in-local? (last (get e "body")) nm)
+      (= kind "let") (ir-ends-in-local? (get e "body") nm)
+      (= kind "if_") (or (ir-ends-in-local? (get e "then") nm)
+                         (ir-ends-in-local? (get e "else") nm))
+      :else false)))
+
+(defn ir-tested-local?
+  "`x` has an `if` on the local `nm`, by this name or another one given to it."
+  [x nm]
+  (cond
+    (map? x)
+      (boolean
+        (or (and (= (get x "kind") "if_") (ir-ends-in-local? (get x "condition") nm))
+            (and (= (get x "kind") "let")
+                 (some (fn [p]
+                         (and (= "local_reference" (get (ir-unboxed (get p 1)) "kind"))
+                              (ir-ends-in-local? (get p 1) nm)
+                              (not= nm (name (get p 0)))
+                              (ir-tested-local? (get x "body") (name (get p 0)))))
+                       (get x "pairs")))
+            (some (fn [k]
+                    (when-not (contains? #{"form" "value_form"} k)
+                      (ir-tested-local? (get x k) nm)))
+                  (keys x))))
+    (sequential? x) (boolean (some (fn [y] (ir-tested-local? y nm)) x))
+    :else false))
+
+(defn ir-let-value
+  "What the first of `pairs` binds: a lookup, if the rest tests its result, is
+  an Option."
+  [pairs body env]
+  (let [[[b v] & more] pairs]
+    (or (when (ir-tested-local? [(mapv (fn [p] (get p 1)) more) body] (name b))
+          (ir-lookup v env))
+        v)))
+
+(defn never-nil-type? [t]
+  (or (contains? #{"Int32" "Int64" "Int" "Nat" "UInt8" "UInt16" "UInt32" "UInt64"
+                   "Float" "Char" "String" "JankKw"}
+                 t)
+      (str/starts-with? t "JankRef ")
+      (pair-type? t)
+      (contains? (deref schema/structs) t)))
+
+(def ir-true {"kind" "primitive_literal" "data" true})
+(def ir-false {"kind" "primitive_literal" "data" false})
+
+(defn ir-runs?
+  "`e` touches the world or may throw, so it has to run even if its value is known."
+  [e env]
+  (boolean (or (ir-has-state-op? e env) (ir-find-throw e) (ir-has-except-call? e env))))
+
+(defn ir-test-pairs
+  "[the pairs of a let that is a condition, what its body is translated in]: a
+  lookup that the let ends in is tested, like one that it tests itself."
+  [todo done body env]
+  (if (empty? todo)
+    [done env]
+    (let [[b v] (first todo)
+          v (or (when (ir-ends-in-local? body (name b)) (ir-lookup v env)) v)
+          known (ir-let-binding (into [[b v]] (rest todo)) body env)]
+      (ir-test-pairs (rest todo) (conj done [b (:value known)]) body (:env known)))))
+
+(defn ir-test
+  "The condition `c` as Lean tests it: :same if its type says when it is false,
+  :true if it never is, or other IR that says so."
+  [c env]
+  (let [c (ir-unboxed c)
+        kind (when (map? c) (get c "kind"))
+        env (dissoc env :expect :ret)
+        ;; A branch of a condition, as a Bool.
+        as-bool (fn [e env]
+                  (let [t (if (nil? e) :same (ir-test e env))
+                        nil-lit? (or (nil? e)
+                                     (and (= "primitive_literal" (get e "kind"))
+                                          (nil? (get e "data"))))
+                        tested (if (map? t) t e)]
+                    (cond
+                      nil-lit? ir-false
+                      (= t :true) (if (ir-runs? e env)
+                                    {"kind" "do_" "body" [e ir-true]}
+                                    ir-true)
+                      (option-type? (ir-type tested env))
+                        {"kind" "if_" "condition" tested "then" ir-true "else" ir-false}
+                      :else tested)))]
+    (cond
+      (or (nil? c) (= kind "try_")) :same
+
+      (and (= kind "let") (not= (get c "loop_kind") "loop_with_recur"))
+        (let [body (get c "body")
+              [pairs env] (ir-test-pairs (get c "pairs") [] body env)
+              t (ir-test body env)]
+          (cond
+            (= t :same) :same
+            (= t :true) (assoc c "pairs" pairs "body" ir-true)
+            :else (assoc c "pairs" pairs "body" t)))
+
+      (= kind "do_")
+        (let [forms (get c "body")
+              t (ir-test (last forms) env)]
+          (cond
+            (keyword? t) t
+            :else (assoc c "body" (conj (vec (butlast forms)) t))))
+
+      (= kind "if_")
+        (let [cond-e (ir-unboxed (get c "condition"))
+              cond-ty (when (= "local_reference" (get cond-e "kind")) (ir-type cond-e env))
+              then-env (if (option-type? cond-ty)
+                         (assoc-in env [:local-types (name (get cond-e "name"))] (option-inner cond-ty))
+                         env)]
+          (if (and (= :same (ir-test (get c "then") then-env))
+                   (= :same (ir-test (get c "else") env)))
+            :same
+            (assoc c
+                   "then" (as-bool (get c "then") then-env)
+                   "else" (as-bool (get c "else") env))))
+
+      :else
+        (let [ty (ir-type c env)
+              op (ir-core-op c env)
+              refuse (fn [why]
+                       (unsupported! (str "soundness: " why))
+                       :same)]
+          (cond
+            (or (not (string? ty))
+                (contains? #{"Bool" "Prop" "Unit" "JankVal"} ty)
+                (option-type? ty)) :same
+            (ir-lookup c env) (ir-lookup c env)
+            (or (contains? item-ops op)
+                (and (= op "get") (= 2 (count (ir-expand-args (get c "args"))))
+                     (nil? (ir-struct-type (first (ir-expand-args (get c "args"))) env))))
+              (refuse (str "a condition on (" op " …), which may be nil, of a collection "
+                           "whose type isn't known"))
+            (str/starts-with? ty "List ")
+              (if (or (contains? #{"vector" "map" "set" "list"} kind)
+                      (contains? never-nil-list-ops op))
+                :true
+                (refuse (str "a condition on a collection: jank takes an empty one for true "
+                             "and nil for false, and they are one value in the model. Test "
+                             "(seq xs), or give it the type [:maybe ...]")))
+            (never-nil-type? ty) :true
+            :else :same)))))
+
+(defn ir-tested-if
+  "The if `e` with a condition that says in Lean what it says in jank, or only
+  its first branch, when the condition is never false."
+  [e env]
+  (let [c (get e "condition")
+        local (fn [x] (let [x (ir-unboxed x)]
+                        (when (and (map? x) (= "local_reference" (get x "kind")))
+                          (name (get x "name")))))
+        else-e (ir-unboxed (get e "else"))
+        list? (fn [x] (str/starts-with? (str (ir-type x (dissoc env :expect :ret))) "List "))]
+    (if (and (local c)
+             (= (local c) (local (get e "then")))
+             (list? c)
+             (or (nil? else-e) (ir-empty-collection? else-e)))
+      ;; (or xs []): nil and empty give the same.
+      (get e "then")
+      (let [t (ir-test c env)]
+        (cond
+          ;; (if (seq xs) ...) is translated as a test for emptiness.
+          (or (= t :same)
+              (and (map? t) (get t "maybe")
+                   (contains? nil-when-empty-ops (ir-core-op t env)))) e
+          (= t :true) (if (ir-runs? c env)
+                        {"kind" "do_" "body" [c (get e "then")]}
+                        (get e "then"))
+          :else (assoc e "condition" t))))))
+
+(defn ir-recur-args
+  "[the arguments of a recur, what they are translated in] for each recur of `x`."
+  [x env]
+  (cond
+    (map? x)
+      (let [kind (get x "kind")
+            in-env (if (= "let" kind) (ir-let-types (get x "pairs") (get x "body") env) env)]
+        (if (= "recur" kind)
+          [[(ir-expand-args (get x "args")) env]]
+          (mapcat (fn [k] (ir-recur-args (get x k) (if (= k "body") in-env env)))
+                  (remove #{"form" "value_form"} (keys x)))))
+    (sequential? x) (mapcat (fn [y] (ir-recur-args y env)) x)
+    :else nil))
+
+(defn ir-check-loop-tests!
+  "A loop's local has one type for all turns: one that is given what a lookup
+  may not find, and is tested, is refused."
+  [pairs body env]
+  (let [tested (filter (fn [i] (ir-tested-local? body (name (get (nth pairs i) 0))))
+                       (range (count pairs)))]
+    (when (seq tested)
+      (let [given (cons [(mapv (fn [p] (get p 1)) pairs) env]
+                        (ir-recur-args body (ir-let-types pairs body env)))
+            may-be-nil? (fn [e env]
+                          (let [e (ir-unboxed e)
+                                op (ir-core-op e env)
+                                lookup? (or (= op "get")
+                                            (contains? item-ops op)
+                                            (contains? nil-when-empty-ops op))]
+                            (and lookup?
+                                 (or (ir-lookup e env)
+                                     (nil? (ir-type (first (ir-expand-args (get e "args")))
+                                                    env))))))]
+        (doseq [i tested]
+          (when (some (fn [[args env]] (may-be-nil? (nth args i nil) env)) given)
+            (unsupported! (str "soundness: the loop's " (name (get (nth pairs i) 0))
+                               " may be nil, and is tested"))))))))
+
 (defn ir-let-bindings [pairs body env]
   (if (empty? pairs)
     (ir-do-body body env)
-    (let [pair (first pairs)
-          b (get pair 0)
-          value (get pair 1)
+    (let [b (get (first pairs) 0)
+          value (ir-let-value pairs body env)
           tag-info (ir-tag-scrutinee value env)
           single-body (when (and tag-info (empty? (rest pairs)))
                         (if (and (map? body) (= (get body "kind") "do_") (= 1 (count (get body "body"))))
@@ -8451,8 +9043,11 @@
 (defn ir-expr->lean [e env]
   (if (nil? e)
     (nil-for env)
-    (let [kind (get e "kind")]
+    (let [e (if (= "if_" (get e "kind")) (ir-tested-if e env) e)
+          kind (get e "kind")]
       (cond
+        (get e "maybe") (ir-lookup->lean e env)
+
         (= kind "local_reference")
           (maybe-wrap-some (lean-ident (name (get e "name"))) e env)
 
@@ -8567,9 +9162,6 @@
                       (let [t (ir-expr->lean te env)
                             e2 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
                         (str "(if (Option.isSome " c ") then " t " else " e2 ")")))
-                (or (contains? #{"Int32" "Int" "Nat" "String"} cond-t)
-                    (pair-type? cond-t))
-                  (ir-expr->lean te env)
                 (and cond-t (str/starts-with? cond-t "List "))
                   (let [t0 (ir-expr->lean te env)
                         e0 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
@@ -8807,8 +9399,8 @@
                  (if dyn (str dyn " ") "") ")"))
 
         (= kind "recur")
-          (if (:fuel-zero? env)
-            (nil-for env)
+          (if (:unknown env)
+            (str "(" (:unknown env) " " (nil-for env) ")")
             (let [lp (:loop env)]
               (if lp
                 (str "(" (:name lp) " " (:fuel lp) " "
@@ -8949,11 +9541,49 @@
   (when (contains? (or (:dynamic-keys env) #{}) (ir-call-key e env))
     (or (:dyn-expr env) (ir-initial-dyn env))))
 
+(defn closure-type-info
+  "What `state-fn-info` says of Lean type `ty`, or of what it is an option of."
+  [ty]
+  (state-fn-info (if (option-type? ty) (option-inner ty) ty)))
+
+(defn ir-calls-closure?
+  "The function `ir` of `key`, or its definition, calls a local, and it gets a
+  function of the world as an argument or from a struct's field, of which
+  `(pred info)` holds."
+  [pred key ir]
+  (let [f (if (= "function" (get ir "kind")) ir (ir-function-value ir))
+        arities (get f "arities")
+        wanted? (fn [ty] (let [info (closure-type-info ty)]
+                           (boolean (and info (pred info)))))
+        nodes (fn nodes [x]
+                (cond
+                  (map? x) (cons x (mapcat nodes (vals (dissoc x "form" "value_form"))))
+                  (sequential? x) (mapcat nodes x)
+                  :else nil))
+        body (nodes (mapv (fn [a] (get a "body")) arities))]
+    (boolean
+      (and (some (fn [x] (and (= "call" (get x "kind"))
+                              (= "local_reference" (get (get x "source") "kind"))))
+                 body)
+           (or (some (fn [a]
+                       (let [n (count (get a "params"))]
+                         (some (fn [i] (wanted? (schema/lean-param-hint-at key i nil n)))
+                               (range n))))
+                     arities)
+               (let [fields (set (for [sdef (vals (deref schema/structs))
+                                       [field t] (:fields sdef)
+                                       :when (wanted? (schema/lean-type-name t))]
+                                   (name field)))]
+                 (some (fn [x] (let [k (get x "data")]
+                                 (and (keyword? k) (contains? fields (name k)))))
+                       body)))))))
+
 (defn ir-direct-stateful [order atoms]
   (reduce (fn [s entry]
             (let [ir (nth entry 2 nil)]
               (if (or (some (fn [r] (contains? atoms r)) (ir-var-refs ir))
-                      (and ir (not (ir-atom-def? ir)) (ir-has-heap-call? ir atoms)))
+                      (and ir (not (ir-atom-def? ir)) (ir-has-heap-call? ir atoms))
+                      (ir-calls-closure? some? (first entry) ir))
                 (conj s (first entry))
                 s)))
           #{}
@@ -8972,6 +9602,42 @@
       (if (= (count next) (count stateful))
         stateful
         (recur next)))))
+
+(defn ir-failing-closure
+  "`failing` and everything that calls one of them and touches the world: a
+  function that calls one that throws stops there too, with the world as the
+  throw left it."
+  [order failing stateful]
+  (loop [failing (set failing)]
+    (let [more (set (keep (fn [entry]
+                            (let [key (first entry)]
+                              (when (and (contains? stateful key)
+                                         (not (contains? failing key))
+                                         (some (fn [r] (and (contains? failing r) (contains? stateful r)))
+                                               (ir-var-refs (nth entry 2 nil))))
+                                key)))
+                          order))]
+      (if (empty? more) failing (recur (into failing more))))))
+
+(declare ir-function-throws?)
+
+(defn ir-failing-keys
+  "The functions whose model is an `Except`: those that throw and their
+  callers, all of them in partial mode, and the pure ones with a loop that
+  nothing bounds."
+  [order {:keys [partial? except-result? unannotated-keys stateful]}]
+  (ir-failing-closure
+    order
+    (concat (when partial?
+              (map first (filter (fn [entry] (ir-function-value (get entry 2))) order)))
+            (remove stateful unannotated-keys)
+            (keep (fn [[key _ ir]]
+                    (when (and (contains? stateful key) (ir-calls-closure? :except? key ir))
+                      key))
+                  order)
+            (when (or partial? except-result?)
+              (map first (filter (fn [entry] (ir-function-throws? (get entry 2))) order))))
+    stateful))
 
 (defn ir-global-fields [atoms]
   (reduce (fn [m k]
@@ -9007,7 +9673,9 @@
                                                               params))
                             :partial? (or (:partial? env)
                                           (contains? (or (:unannotated-loop-keys env) #{}) key))
-                            :current-key key)
+                            :current-key key
+                            :calls-closure? (and (contains? (or (:stateful-except-keys env) #{}) key)
+                                                 (ir-calls-closure? :except? key ir-value)))
                 env2 (if dynamic? (assoc env2 :dyn-expr "__dyn") env2)
                 ret (or (schema/lean-ret-hint key (count params))
                         (infer-type (last src-clause) (assoc env2 :ret "Int32")))
@@ -9034,11 +9702,17 @@
                 def-s (if fuel-form
                         (let [fuel-s (expr->lean fuel-form (assoc env2 :ret "Nat"))
                               sv (or (:state-var env2) "__jank_state")
-                              zero-v (cond
+                              ;; No steps left: the call has a result, and the model
+                              ;; doesn't know it. It depends on the arguments and the world.
+                              here (ir-tuple-expr (concat (when stateful? [sv])
+                                                          (when dynamic? ["__dyn"])
+                                                          (map (fn [p] (lean-ident (name p))) params)))
+                              some-v (cond
                                        (and stateful? except?) (str "(.ok (" (default-for-type ret) ", " sv "))")
                                        stateful? (str "(" (default-for-type ret) ", " sv ")")
                                        except? (str "(.ok " (default-for-type ret) ")")
                                        :else (default-for-type ret))
+                              zero-v (str "jank_unknown " (pr-str (str key)) " " here " " some-v)
                               pargs (ir-param-args params)]
                           (str "def " fuel-name " (__jank_fuel : Nat) "
                                (if stateful? state-param "")
@@ -9094,7 +9768,9 @@
                                                                                params))
                                              :partial? (or (:partial? env)
                                                            (contains? (or (:unannotated-loop-keys env) #{}) key))
-                                             :current-key key)
+                                             :current-key key
+                                             :calls-closure? (and (contains? (or (:stateful-except-keys env) #{}) key)
+                                                                  (ir-calls-closure? :except? key ir-value)))
                                  env2 (if (contains? (or (:dynamic-keys env) #{}) key)
                                         (assoc env2 :dyn-expr "__dyn") env2)
                                  ret (or (schema/lean-ret-hint key (count params))
@@ -9281,20 +9957,10 @@
                            (contains? allowed "uncaught")
                            partial?
                            (seq unannotated-keys))
-        except-keys (set (concat
-                           (if partial?
-                             (map first
-                                  (filter (fn [entry]
-                                            (ir-function-value (get entry 2)))
-                                          order))
-                             [])
-                           unannotated-keys
-                           (if (or partial? except-result?)
-                             (map first
-                                  (filter (fn [entry]
-                                            (ir-function-throws? (get entry 2)))
-                                          order))
-                             [])))
+        except-keys (ir-failing-keys order {:partial? partial?
+                                            :except-result? except-result?
+                                            :unannotated-keys unannotated-keys
+                                            :stateful stateful})
         env (assoc env
                    :fn-arities (fn-arity-map order)
                    :global-atoms atoms
@@ -10021,7 +10687,7 @@
       (= opn "unfold-at")
         (let [hyp (first args)
               names (rest args)]
-          [(str "unfold " (join-str " " (map (fn [a] (proof-name a env)) names))
+          [(str "unfold " (join-str " " (map (fn [a] (unfold-names a env)) names))
                 " at " (proof-name hyp env)) env])
       (= opn "exact")
         [(str "exact " (expr->lean (first args) env)) env]
@@ -11641,45 +12307,73 @@
        "  match s.toList.dropWhile (fun c => c == ' ' || c == '\\t' || c == '\\n' || c == '\\r') with\n"
        "  | '-' :: cs => -(jank_parse_nat cs 0)\n"
        "  | cs => jank_parse_nat cs 0\n\n"
+       ;; What the model doesn't know. A model takes a bounded number of steps;
+       ;; a computation that wants more has a real result, and nothing here says
+       ;; which. Both constants are opaque: Lean can prove about them only what
+       ;; holds whatever they are, so also of the real result. They take
+       ;; all that the real result depends on, so that two computations are only
+       ;; known to agree when they are the same one.
+       "/-- What a loop of the program returns when it goes on from world `s` and\n"
+       "    values `a` after the model has stopped counting. -/\n"
+       "opaque jank_unfinished {α β σ : Type}\n"
+       "    (step : σ → α → Except (JankError × σ) (Sum α β × σ)) (s : σ) (a : α) :\n"
+       "    Except (JankError × σ) (β × σ) := .error (.str \"unfinished\", s)\n"
+       "/-- The result of the computation named `what`, from `here` on. -/\n"
+       "opaque jank_unknown.{u, v} {κ : Type u} {β : Type v} (what : String) (here : κ) (some_value : β) : β :=\n"
+       "  some_value\n\n"
        "def jank_state_loop {α β σ : Type}\n"
-       "    (onZero : σ → α → Except (JankError × σ) (β × σ))\n"
        "    (step : σ → α → Except (JankError × σ) (Sum α β × σ))\n"
        "    : Nat → σ → α → Except (JankError × σ) (β × σ)\n"
-       "  | 0, s, a => onZero s a\n"
-       "  | n + 1, s, a =>\n"
+       "  | 0, s, a =>\n"
        "      match step s a with\n"
-       "      | .ok (.inl a', s') => jank_state_loop onZero step n s' a'\n"
+       "      | .ok (.inl a', s') => jank_unfinished step s' a'\n"
        "      | .ok (.inr b, s') => .ok (b, s')\n"
        "      | .error e => .error e\n"
-       "@[simp] theorem jank_state_loop_zero {α β σ : Type} (onZero step s a) :\n"
-       "    jank_state_loop (α := α) (β := β) (σ := σ) onZero step 0 s a = onZero s a := rfl\n"
-       "theorem jank_state_loop_succ {α β σ : Type} (onZero step n s a) :\n"
-       "    jank_state_loop (α := α) (β := β) (σ := σ) onZero step (n + 1) s a =\n"
+       "  | n + 1, s, a =>\n"
        "      match step s a with\n"
-       "      | .ok (.inl a', s') => jank_state_loop onZero step n s' a'\n"
+       "      | .ok (.inl a', s') => jank_state_loop step n s' a'\n"
+       "      | .ok (.inr b, s') => .ok (b, s')\n"
+       "      | .error e => .error e\n"
+       "theorem jank_state_loop_zero {α β σ : Type} (step s a) :\n"
+       "    jank_state_loop (α := α) (β := β) (σ := σ) step 0 s a =\n"
+       "      match step s a with\n"
+       "      | .ok (.inl a', s') => jank_unfinished step s' a'\n"
+       "      | .ok (.inr b, s') => .ok (b, s')\n"
+       "      | .error e => .error e := rfl\n"
+       "theorem jank_state_loop_succ {α β σ : Type} (step n s a) :\n"
+       "    jank_state_loop (α := α) (β := β) (σ := σ) step (n + 1) s a =\n"
+       "      match step s a with\n"
+       "      | .ok (.inl a', s') => jank_state_loop step n s' a'\n"
        "      | .ok (.inr b, s') => .ok (b, s')\n"
        "      | .error e => .error e := rfl\n\n"
        "def jank_fuel_loop {α β σ : Type}\n"
-       "    (onZero : σ → α → Except (JankError × σ) (β × σ))\n"
        "    (step : σ → α → Except (JankError × σ) (Sum α β × σ))\n"
        "    : Nat → σ → α → Except (JankError × σ) (β × σ)\n"
-       "  | 0, s, a => onZero s a\n"
-       "  | n + 1, s, a =>\n"
+       "  | 0, s, a =>\n"
        "      match step s a with\n"
-       "      | .ok (.inl a', s') => jank_fuel_loop onZero step n s' a'\n"
+       "      | .ok (.inl a', s') => jank_unfinished step s' a'\n"
        "      | .ok (.inr b, s') => .ok (b, s')\n"
        "      | .error e => .error e\n"
-       "@[simp] theorem jank_fuel_loop_zero {α β σ : Type} (onZero step s a) :\n"
-       "    jank_fuel_loop (α := α) (β := β) (σ := σ) onZero step 0 s a = onZero s a := rfl\n"
-       "theorem jank_fuel_loop_succ {α β σ : Type} (onZero step n s a) :\n"
-       "    jank_fuel_loop (α := α) (β := β) (σ := σ) onZero step (n + 1) s a =\n"
+       "  | n + 1, s, a =>\n"
        "      match step s a with\n"
-       "      | .ok (.inl a', s') => jank_fuel_loop onZero step n s' a'\n"
+       "      | .ok (.inl a', s') => jank_fuel_loop step n s' a'\n"
+       "      | .ok (.inr b, s') => .ok (b, s')\n"
+       "      | .error e => .error e\n"
+       "theorem jank_fuel_loop_zero {α β σ : Type} (step s a) :\n"
+       "    jank_fuel_loop (α := α) (β := β) (σ := σ) step 0 s a =\n"
+       "      match step s a with\n"
+       "      | .ok (.inl a', s') => jank_unfinished step s' a'\n"
        "      | .ok (.inr b, s') => .ok (b, s')\n"
        "      | .error e => .error e := rfl\n"
-       "theorem jank_fuel_loop_eq_state_loop {α β σ : Type} (onZero step n s a) :\n"
-       "    jank_fuel_loop (α := α) (β := β) (σ := σ) onZero step n s a =\n"
-       "      jank_state_loop onZero step n s a := by\n"
+       "theorem jank_fuel_loop_succ {α β σ : Type} (step n s a) :\n"
+       "    jank_fuel_loop (α := α) (β := β) (σ := σ) step (n + 1) s a =\n"
+       "      match step s a with\n"
+       "      | .ok (.inl a', s') => jank_fuel_loop step n s' a'\n"
+       "      | .ok (.inr b, s') => .ok (b, s')\n"
+       "      | .error e => .error e := rfl\n\n"
+       "theorem jank_fuel_loop_eq_state_loop {α β σ : Type} (step n s a) :\n"
+       "    jank_fuel_loop (α := α) (β := β) (σ := σ) step n s a =\n"
+       "      jank_state_loop step n s a := by\n"
        "  induction n generalizing s a with\n"
        "  | zero => rfl\n"
        "  | succ k ih =>\n"
@@ -11691,6 +12385,47 @@
        "      | inl a' => exact ih s' a'\n"
        "      | inr b => rfl\n"
        "    | error e => rfl\n"
+       ;; reduce, mapv: the first call that throws ends them.
+       "/-- A left fold over a world whose step may throw. -/\n"
+       "def jank_fold_except {α β σ : Type}\n"
+       "    (step : β → σ → α → Except (JankError × σ) (β × σ)) :\n"
+       "    List α → β → σ → Except (JankError × σ) (β × σ)\n"
+       "  | [], b, s => .ok (b, s)\n"
+       "  | x :: xs, b, s =>\n"
+       "      match step b s x with\n"
+       "      | .ok (b', s') => jank_fold_except step xs b' s'\n"
+       "      | .error e => .error e\n"
+       "@[simp] theorem jank_fold_except_nil {α β σ : Type} (step) (b : β) (s : σ) :\n"
+       "    jank_fold_except (α := α) step [] b s = .ok (b, s) := rfl\n"
+       "@[simp] theorem jank_fold_except_cons {α β σ : Type} (step) (x : α) (xs) (b : β) (s : σ) :\n"
+       "    jank_fold_except step (x :: xs) b s =\n"
+       "      match step b s x with\n"
+       "      | .ok (b', s') => jank_fold_except step xs b' s'\n"
+       "      | .error e => .error e := rfl\n\n"
+       ;; What a claim says of a call that may throw: it returns, and the claim
+       ;; holds of what it returned and of the world it left.
+       "/-- `x` returns, and `P` holds of its value and of the world after it. -/\n"
+       "def jank_returns {ε β σ : Type} (x : Except (ε × σ) (β × σ)) (P : β → σ → Prop) : Prop :=\n"
+       "  match x with\n"
+       "  | .ok (b, s) => P b s\n"
+       "  | .error _ => False\n"
+       "@[simp] theorem jank_returns_ok {ε β σ : Type} (b : β) (s : σ) (P : β → σ → Prop) :\n"
+       "    jank_returns (ε := ε) (.ok (b, s)) P = P b s := rfl\n"
+       "@[simp] theorem jank_returns_error {ε β σ : Type} (e : ε × σ) (P : β → σ → Prop) :\n"
+       "    jank_returns (.error e) P = False := rfl\n"
+       "instance {ε β σ : Type} (x : Except (ε × σ) (β × σ)) (P : β → σ → Prop)\n"
+       "    [∀ b s, Decidable (P b s)] : Decidable (jank_returns x P) :=\n"
+       "  match x with\n"
+       "  | .ok (b, s) => inferInstanceAs (Decidable (P b s))\n"
+       "  | .error _ => isFalse id\n"
+       "/-- The world a call leaves, whether it returns or throws. -/\n"
+       "@[simp] def jank_world_after {ε β σ : Type} : Except (ε × σ) (β × σ) → σ\n"
+       "  | .ok (_, s) => s\n"
+       "  | .error (_, s) => s\n"
+       "/-- What a call returns; of one that throws, nothing is known. -/\n"
+       "@[simp] def jank_result {ε β σ : Type} (dflt : β) : Except (ε × σ) (β × σ) → β\n"
+       "  | .ok (b, _) => b\n"
+       "  | .error e => jank_unknown \"the value of a call that throws\" e dflt\n\n"
        "attribute [irreducible] jank_fuel_loop\n\n"
        "def jank_reduce (f : Int32 → Int32 → Int32) : List Int32 → Int32\n"
        "  | [] => 0\n"
@@ -11861,13 +12596,13 @@
   ["untyped numbers default to jank's 32-bit Int32 semantics; detached defschema :nat opts into the mathematical model"
    "effects are rejected unless explicitly allowed at a boundary; FFI is outside the model"
    "uncaught exceptions are rejected unless :uncaught is allowed; :uncaught preserves them as Except results, like :except-result"
-   "a decreasing measure parameter bounds loop iterations by its initial value; an exhausted measure takes the loop exit branch"
+   "a decreasing measure parameter bounds loop iterations by its initial value; past that the result of the loop is unknown (jank_unfinished, jank_unknown)"
    "an explicit with-measure must be affine, non-negative initially, and strictly decrease on every recur; non-decreasing measures are rejected"
    "a with-measure-proof decrease proof must discharge the generated per-path Lean obligations for every supported recur; the initial measure must be non-negative and bound iterations"
    "with :except-result, escaping top-level exceptions remain Except JankError values inspected by the exception helpers; stateful functions return Except (JankError × JankState) results inspected by the state-exception helpers"
    "each cpp_raw occurrence requires a defcpp-raw model; the model-to-raw correspondence is a user assumption"
-   "with-fuel bounds loop iterations by the supplied finite fuel; exhaustion takes the loop exit branch and is an explicit termination assumption"
-   "prove-partial! models functions as Except results; unannotated loops use default fuel 64 and return .error \"jank2lean nontermination\" on exhaustion"])
+   "with-fuel bounds loop iterations by the supplied finite fuel; past that the result of the loop is unknown (jank_unfinished, jank_unknown)"
+   "prove-partial! models functions as Except results; unannotated loops get 64 steps, past which their result is unknown (jank_unfinished, jank_unknown)"])
 
 (def width-types
   ["Int8" "Int16" "Int64" "UInt8" "UInt16" "UInt32" "UInt64"])
@@ -12143,7 +12878,15 @@
                  (str/starts-with? l "def ") (subs l 4)
                  :else nil)]
     (when rest-s
-      (first (str/split rest-s #"[^A-Za-z0-9_']+")))))
+      (first (str/split rest-s #"[^A-Za-z0-9_'.]+")))))
+
+(defn def-line-key
+  "The jank function that the Lean definition on `line` is, whole or its version
+  that takes the world (__state) or some number of arguments (__2)."
+  [line lean->jank-key]
+  (when-let [n (def-line-name line)]
+    (let [whole (str/replace n #"__state$" "")]
+      (some lean->jank-key [n whole (str/replace whole #"__[0-9]+$" "")]))))
 
 (defn find-def-spans
   "Locate each translated jank `def <lean-name>` in `defs` starting at 1-based
@@ -12153,8 +12896,7 @@
     (loop [ls lines i 0 acc []]
       (if (empty? ls)
         acc
-        (let [ln (def-line-name (first ls))
-              jk (when ln (get lean->jank-key ln))]
+        (let [jk (def-line-key (first ls) lean->jank-key)]
           (recur (rest ls)
                  (inc i)
                  (if jk (conj acc {:start (+ defs-start i) :jank-name jk}) acc)))))))
@@ -12501,20 +13243,10 @@
                              (contains? allowed "uncaught")
                              partial?
                              (seq unannotated-keys))
-          except-keys (set (concat
-                             (if partial?
-                               (map first
-                                    (filter (fn [entry]
-                                              (ir-function-value (get entry 2)))
-                                            order))
-                               [])
-                             unannotated-keys
-                             (if (or partial? except-result?)
-                               (map first
-                                    (filter (fn [entry]
-                                              (ir-function-throws? (get entry 2)))
-                                            order))
-                               [])))
+          except-keys (ir-failing-keys order {:partial? partial?
+                                              :except-result? except-result?
+                                              :unannotated-keys unannotated-keys
+                                              :stateful stateful-keys})
           stateful-except-keys (set (filter (fn [k] (contains? stateful-keys k))
                                             except-keys))
           dflt (ir-dynamic-defaults order)

@@ -85,7 +85,9 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Loop translation from analyzer IR (`if`/`do`/`let`/`case` recur paths, nested loops) | Supported | `test/ir_control_run.jank`, `test/loop_measure_run.jank` |
 | Explicit affine `with-measure` & proof-carrying `with-measure-proof` | Supported | per-path Lean decrease obligations; `test/loop_measure_run.jank` |
 | Explicit `with-fuel` & stateful fueled loops (`jank_fuel_loop` / `l/state-loop-succ`) | Supported | linear-time tail-recursive `Sum α β` encoding (`jank_state_loop` reducible for `decide`, `jank_fuel_loop` irreducible with explicit 1-step `l/state-loop-succ` unfolding); `../raft/proofs/raft/proof/imperative_stack_safety.jank` |
-| Unannotated loops in normal proving | Partial / assumption | partial `Except`; default fuel 64; exhaustion returns `"jank2lean nontermination"` |
+| Unannotated loops in normal proving | Partial | 64 steps; past them the result is unknown and nothing can be proved of it; `test/soundness.jank` |
+| Conditions: only `nil` and `false` are false | Supported | tested lookups are `Option`s; a bare collection as a condition is refused; `test/soundness.jank` |
+| A lookup that finds nothing, passed on without a test | Partial | reads its type's default where jank has `nil`; listed under `nil_defaults` |
 | `prove-partial!` whole-slice partial mode | Supported | all functions `Except`-valued; `test/partial_loop_run.jank` |
 | General recursion termination | Partial / assumption | structural/measure heuristics plus explicit fuel |
 | `recur` through `try` or non-tail positions | Out of scope (by design) | jank itself rejects these |

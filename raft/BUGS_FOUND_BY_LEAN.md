@@ -184,6 +184,13 @@ Found by the same workload: one node stayed down, and the two others, both healt
 - **Tested:** `proofs/silent_peer_run.jank`, over real sockets. The old transport never elects a leader there; now a turn takes 2 ms.
 - **Not covered:** a TLS link that is never answered doesn't make the node wait either, but it isn't given up in a set time.
 
+## 19. What the prover itself had missed (`jank2lean`)
+Not bugs in Raft: every claim below is still proved. But jank2lean accepted some false claims, so these proofs said less than they seemed to.
+- **An error stopped too little.** A function that calls one that throws went on in the model as if nothing had happened. `raft-restarted-node-leads-nothing` therefore said nothing of a disk that can't be read. It now says what is true: if the node starts at all, it leads nothing (`l/returns?`).
+- **Records were cut off.** The proofs of the segmented log and of `cli/run-node!` with its whole stack read and wrote records at most 2 or 3 levels deep. Real ones go deeper, and the rest was silently dropped. They now go 6 levels deep, and what is past the limit can't be proved.
+- **An empty collection counted as false, and a lookup that finds nothing as 0.** In jank only `nil` and `false` are false.
+- **Checked:** `../jank2lean/test/soundness.jank` holds the false claims that used to be accepted.
+
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.
 2. Run a targeted Lean-side `l/search!` against the broken variant to verify the failure mode produces a concrete counterexample, and `:none-found` on the fix.

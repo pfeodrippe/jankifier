@@ -45,17 +45,15 @@ checks models of jank code; the examples below are programs a user could run.
   (inner recurs are isolated). Jank rejects `recur` through `try` and non-tail
   recur positions, so no other valid tail-recur shape remains. `with-fuel`
   supplies an explicit finite iteration bound; `prove-partial!` makes the
-  whole slice partial. Normal proving models functions containing unannotated
-  loops as `Except`. Unannotated loops use default fuel 64 and return
-  `.error "jank2lean nontermination"` on exhaustion.
-  The initial value must be non-negative and bound the iteration count, and
-  exhaustion takes the loop exit branch. Loop bounds are evaluated before the loop through
+  whole slice partial. Unannotated loops get 64 steps. Past the steps a model
+  counts, a result is unknown (an opaque Lean constant), whatever gave the count.
+  The initial value must be non-negative and bound the iteration count. Loop bounds are evaluated before the loop through
   the applicable `Except` or state/`Except` pipeline; throwing bounds unwind
   without starting the loop. A mixed-payload catch-all binds the tagged `JankError` and compares
   tagged literals with decidable equality; an unmatched catch is rejected
   unless `:uncaught` is allowed, then the escape remains an `Except` error
-  (`prove-except!` makes the mode explicit). Unannotated loops use partial
-  `Except` semantics with default fuel 64 and a nontermination error. Analyzer IR carries
+  (`prove-except!` makes the mode explicit), and stops every caller that doesn't
+  catch it. Analyzer IR carries
   `catch_all`/`catch_type` for this policy; proof diagnostics preserve these
   reasons instead of falling back to the source translator. Top-level atom
   state is threaded through nested calls, control-flow branches, and recursive

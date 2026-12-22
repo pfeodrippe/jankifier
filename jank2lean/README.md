@@ -461,18 +461,27 @@ Every result includes an `:assumptions` vector, currently:
 - uncaught exceptions are rejected unless `:uncaught` is allowed; with
   `:uncaught`, escaping exceptions remain `Except JankError` results, and
   stateful ones `Except (JankError × JankState)`. `prove-except!` makes this
-  result-preserving mode explicit. A loop's
-  decreasing measure parameter starts at its initial value and must bound the
-  iteration count; exhaustion takes the loop exit branch. An explicit
+  result-preserving mode explicit. In code that touches the world, a throw stops
+  every caller that doesn't catch it. A statement about a call claims that the
+  call returns; `(l/returns? w (f args…))` says so by itself, and nothing can be
+  proved of the `l/result` of a call that throws;
+- a model counts a loop's steps. A loop's decreasing parameter gives the
+  count, or `with-measure`, `with-fuel` (`defrecursion-fuel` for recursion), or
+  64 when nothing does. A loop that wants more steps has a result the model
+  doesn't know: an opaque Lean constant, `jank_unfinished` or `jank_unknown`, of
+  which only what holds of any value can be proved. An explicit
   `with-measure` expression must be affine in the loop locals, have a
   non-negative initial value, and strictly decrease on every `recur` in the
   integer model. `with-measure-proof` accepts a non-affine measure when its
   registered jank proof discharges the generated per-path decrease obligations
   for every supported `recur`, including `if` and `case` branches. `with-fuel`
-  accepts non-monotone loops under an explicit finite iteration bound.
-  normal proving and `prove-partial!` model unannotated loops as `Except`
-  results, using default fuel 64 and returning
-  `.error "jank2lean nontermination"` on exhaustion;
+  accepts non-monotone loops under an explicit finite iteration bound;
+- a condition is false for `nil` and `false` only, as in jank: `0`, `""` and `[]`
+  are true. A lookup that may find nothing (`first`, `get`, `(:k m)`, `peek`…) is a
+  Lean `Option` where its result is tested. A collection by itself as a condition is
+  refused, because its type doesn't say whether it can be `nil`: test `(seq xs)`, or
+  give it the type `[:maybe …]`. Elsewhere a lookup that finds nothing reads its
+  type's default, and the result lists it under `nil_defaults`;
 - effects are rejected unless explicitly allowed at a boundary with
   `prove-with-effects!` (print, filesystem, `try`/`throw`, local and top-level
   atom state, and allocation boundaries are modeled); each `cpp_raw`
@@ -664,11 +673,10 @@ bound:
     (if (< i 3) (recur (mod (+ i 1) 5)) i)))
 ```
 
-The loop is modeled for at most `fuel` iterations; exhaustion takes the exit
-branch. This is an explicit termination assumption, not a proof. Loops with no
-automatic measure and no explicit `with-measure`/`with-measure-proof` or
-`with-fuel` use the partial `Except` semantics below; there is no silent
-default truncation to a plain value.
+The loop is modeled for at most `fuel` iterations. If it wants more, its result
+is unknown and nothing can be proved of it, so too little fuel can make a true
+claim unprovable, never a false one provable. Loops with no automatic measure and
+no explicit `with-measure`/`with-measure-proof` or `with-fuel` get 64 steps.
 
 ### Partial semantics
 
@@ -677,15 +685,15 @@ Normal proving gives unannotated loops an explicit partial semantics; `prove-par
 ```clojure
 (prove-partial! []
   (forall [x Nat]
-    (eq (exception-string (nonterminating x)) "jank2lean nontermination"))
+    (eq (exception-value (terminating x) 0) (if (zero? x) 0 9)))
   (tactics (intro x) (rfl)))
 ```
 
-Functions containing unannotated loops (and every function under
-`prove-partial!`) are modeled as `Except` results. Unannotated loops use default
-fuel 64 and return `.error "jank2lean nontermination"` on exhaustion; a loop
-that terminates within the bound returns `.ok value`. This is a partial model,
-not a claim that an unannotated loop terminates.
+Pure functions containing unannotated loops (and every function under
+`prove-partial!`) are modeled as `Except` results. An unannotated loop gets 64
+steps. One that ends within them returns `.ok value`; of one that doesn't, nothing
+is known, not even that it fails: it may well return at its 65th step. So a
+statement that needs more steps can't be proved until the loop is given them.
 
 ### Modeling `cpp_raw`
 
@@ -842,12 +850,12 @@ jank proof forms above.
   stateful), a proof-carrying recur through a `let` alias, a nested loop whose
   inner `recur` is not attributed to the outer measure, an explicit finite-fuel
   loop with a non-monotone update, an unannotated loop using partial `Except`
-  semantics, a nonterminating loop proving its nontermination error, a plain
-  value claim rejected for that loop, a rejected non-decreasing affine measure,
+  semantics, a nonterminating loop of which no value can be proved, a rejected non-decreasing affine measure,
   and rejected unproved non-affine/multi-path/case measures.
-- `test/partial_loop_run.jank` — normal and `prove-partial!` proving model an
-  unannotated nonterminating loop as `.error "jank2lean nontermination"` and a
-  terminating loop as `.ok value`.
+- `test/partial_loop_run.jank` — under `prove-partial!`, a terminating loop is
+  `.ok value`.
+- `test/soundness.jank` — false claims that hold only if running out of steps
+  gives a value, or if a caller carries on after a callee threw; none may pass.
 - `test/try_top_boundary_run.jank` — explicit top-level `:uncaught` boundary:
   throwing catch/finally remain `Except` errors when allowed, and are rejected
   otherwise.
@@ -1314,9 +1322,7 @@ runtime-loop-let-alias: :ok
 runtime-loop-nested: :ok
 runtime-loop-explicit-fuel: :ok
 runtime-loop-no-fuel: :ok
-runtime-loop-normal-nontermination: :ok
 runtime-loop-plain-value-negative: :error
-runtime-partial-nontermination: :ok
 runtime-partial-value: :ok
 runtime-except-result-value: :ok
 runtime-except-result-error: :ok
@@ -1458,15 +1464,14 @@ jank for small values.
   `recur` inside a construct without a generated path condition is rejected
   rather than skipped. The measure is an explicit
   modeling boundary: its initial value must be non-negative and bound the
-  iteration count, and an exhausted measure takes the loop exit branch. Loop bounds are evaluated before the loop
+  iteration count; past it, the loop's result is unknown. Loop bounds are evaluated before the loop
   starts through the applicable `Except` or state/`Except` pipeline; a throwing
   bound unwinds without starting the loop. An unmatched catch or an escaping
   top-level throw is rejected unless `:uncaught` is allowed; with `:uncaught`, it
   remains `.error ...`, and the `exception-*` helpers expose its tag and payload
   in the theorem statement. `prove-except!` is the explicit alias for this
   result-preserving mode. Loops without an automatic or explicit measure/proof
-  or `with-fuel` are modeled with partial `Except` semantics and return
-  `.error "jank2lean nontermination"` on exhaustion. Recur collection
+  or `with-fuel` get 64 steps, past which their result is unknown. Recur collection
   covers `do`, `if`, `let` aliases,
   `case`, and nested loops (whose `recur`s belong to the inner loop). Jank
   itself rejects `recur` through `try` and non-tail `recur` positions, so no
