@@ -51,6 +51,9 @@ namespace lean_kernel {
    * call_alone. */
   jank::runtime::object_ref call_alone(jank::runtime::object_ref fn);
   jank::runtime::object_ref elab(jank::runtime::object_ref code);
+  /* The goals before and after each step of the proof in `code`, a request that
+   * elab takes, as EDN. */
+  jank::runtime::object_ref steps(jank::runtime::object_ref code);
   /* This process's on-disk check cache use: "hits=N misses=N". */
   jank::runtime::object_ref cache_stats();
 

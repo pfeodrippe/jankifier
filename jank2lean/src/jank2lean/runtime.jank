@@ -62,6 +62,11 @@
 (defonce elab-fn
   (atom (fn [_] "error: theorem proving needs jank2lean.host (require jank2lean)")))
 
+;; What each step of a proof was given and left (jank2lean.host/steps), and whether
+;; a check that fails asks for it (check-explained!).
+(defonce steps-fn (atom (fn [_] "[]")))
+(defonce wanted-steps? (atom false))
+
 (defonce macro-def-sources (atom {}))
 (defn register-macro-def! [key src]
   (swap! macro-def-sources assoc (str key) (str src)))
@@ -10911,6 +10916,66 @@
              (attach-goals again steps)
              r)))))))
 
+(defn false-goal? [goal]
+  (str/ends-with? goal "⊢ False"))
+
+(defn given-goal
+  "The goal that `step` worked on: the first it was given that it didn't leave."
+  [step]
+  (first (remove (fn [g] (some (fn [a] (= a (:goal g))) (:after step)))
+                 (:before step))))
+
+(defn step-to-false
+  "The step of `steps` that made the False that the error `d` is about, or nil."
+  [steps d]
+  (let [about (fn [goal] (and (false-goal? goal) (str/includes? (str (:message d)) goal)))
+        made? (fn [s goal] (not-any? (fn [g] (= goal (:goal g))) (:before s)))]
+    (first (filter (fn [s] (and (given-goal s)
+                                (some (fn [goal] (and (about goal) (made? s goal))) (:after s))))
+                   steps))))
+
+(defn intro-step?
+  "Whether `step` only names what the claim is about: one that the proof doesn't
+  write (jank2lean adds it), or an intro."
+  [step]
+  (or (nil? (:jank-step step))
+      (some? (re-find #"^\([^ ]*intro " (:jank-step step)))))
+
+(defn claim-asks
+  "What Lean is asked for as long as the goal is the claim, by the `steps` of its proof."
+  [steps]
+  (let [[intros others] (split-with intro-step? steps)]
+    (set (map :asks (mapcat :before (concat intros (take 1 others)))))))
+
+(defn explain-false
+  "The error `d`, about a goal that became False: at the step that did it, with the
+  goal that this step was given."
+  [d steps]
+  (if-let [s (when (error? d) (step-to-false steps d))]
+    (let [goal (given-goal s)]
+      (merge d
+             (select-keys s [:line :column :jank-file :jank-line :jank-col :jank-step])
+             {:was-false-of (assoc goal :claim? (contains? (claim-asks steps) (:asks goal)))}))
+    d))
+
+(defn check-explained!
+  "check-showing-goals!, for someone who asks why: if a goal became False, which says
+  nothing of what was wrong, Lean runs the proof again to tell what it was before."
+  [t]
+  ((deref call-alone-fn)
+   (fn []
+     (let [r (check-showing-goals! t)
+           about-false? (fn [d] (and (error? d) (str/includes? (str (:message d)) "⊢ False")))]
+       (if-not (some about-false? (:diagnostics r))
+         r
+         ;; Its errors too: the names that jank2lean makes up differ from run to run.
+         (let [again (try
+                       (reset! wanted-steps? true)
+                       (check-showing-goals! t)
+                       (finally (reset! wanted-steps? false)))
+               explained (fn [d] (explain-false d (:steps again)))]
+           (update again :diagnostics (fn [ds] (mapv explained ds)))))))))
+
 (defn lean-of
   "Return the exact generated Lean source string for theorem/lemma `t`."
   [t]
@@ -11007,6 +11072,14 @@
     (apply str (map (fn [tok] (get names tok tok))
                     (re-seq #"[A-Za-z_][A-Za-z0-9_']*|[^A-Za-z_]+" s)))
     "✝" ""))
+
+(defn lean-fn-name
+  "The jank name, by `names` (from Lean's), of the function that Lean calls `n`: as
+  it is, or its version that takes the world (__state) or some number of
+  arguments (__2)."
+  [n names]
+  (let [whole (str/replace n #"__state$" "")]
+    (some names [n whole (str/replace whole #"__[0-9]+$" "")])))
 
 (defn telling-errors
   "The errors of result `r` that say something. When a statement is wrong, Lean
@@ -12880,13 +12953,9 @@
     (when rest-s
       (first (str/split rest-s #"[^A-Za-z0-9_'.]+")))))
 
-(defn def-line-key
-  "The jank function that the Lean definition on `line` is, whole or its version
-  that takes the world (__state) or some number of arguments (__2)."
-  [line lean->jank-key]
+(defn def-line-key [line lean->jank-key]
   (when-let [n (def-line-name line)]
-    (let [whole (str/replace n #"__state$" "")]
-      (some lean->jank-key [n whole (str/replace whole #"__[0-9]+$" "")]))))
+    (lean-fn-name n lean->jank-key)))
 
 (defn find-def-spans
   "Locate each translated jank `def <lean-name>` in `defs` starting at 1-based
@@ -12954,15 +13023,14 @@
   `:jank-refs`) to every Lean diagnostic while preserving `:severity`,
   `:message`, `:line`, `:column` unchanged."
   [diags info]
-  (let [{:keys [block-header ssrc vsrc dsrc defs lean-context specs lemmas item-srcs
+  (let [{:keys [model-block block-header defs lean-context specs lemmas item-srcs
                 ns-name check-options thm proof proof-env env types deps names
                 theorem ctx search-s]} info
         bh-lines (count-newlines block-header)
         block-str (fn [text] (str block-header text "\nend JankModel\n"))
-        model-text (str ssrc "\n" vsrc "\n" dsrc "\n" defs "\n" lean-context)
-        b0-str (block-str model-text)
-        b0-end (count-newlines b0-str)
-        defs-start (+ 1 (count-newlines (str block-header ssrc "\n" vsrc "\n" dsrc "\n")))
+        b0-end (count-newlines model-block)
+        after-defs (count-newlines (str "\n" lean-context "\nend JankModel\n"))
+        defs-start (- (+ 1 b0-end) after-defs (count-newlines defs))
         defs-end (+ defs-start (count-newlines defs))
         lean->jank-key (reduce (fn [m [k ln]]
                                  (assoc m ln k (lean-name k) k (lean-qualified-name k) k))
@@ -13087,6 +13155,48 @@
       (when-not (contains? #{:bad-statement :unsolved-goals :proof-failed} (:reason r))
         (:hint r))))
 
+(defn claim-parts
+  "[what `stmt` claims, what it claims it under], as they are written. Lean asks for
+  `asks`: the names that it is for all of are left out where that does."
+  [stmt asks]
+  (loop [s stmt given []]
+    (let [op (when (and (seq? s) (symbol? (first s))) (name (first s)))]
+      (cond
+        (and (= op "forall") (not (str/starts-with? asks "∀"))) (recur (last s) given)
+        (= op "implies") (recur (last s) (conj given (second s)))
+        :else [s given]))))
+
+(defn jank-text [form]
+  (str/replace (pr-str form) "jank2lean/" "l/"))
+
+(defn indented [text]
+  (str "  " (str/replace text "\n" "\n  ")))
+
+(defn filled-text
+  "What to say of the goal `text` that has the functions `fns` filled in: nothing but
+  its length if it is too long to help."
+  [fns text names]
+  (let [n (inc (count-newlines text))
+        fns (str/join ", " fns)]
+    (if (<= n 20)
+      (str "with " fns " filled in:\n" (indented (render-jank text names)))
+      (str "(with " fns " filled in it is " n " lines long)"))))
+
+(defn was-false-text
+  "What to say of `goal`, which `step` turned into False: the claim as it is written,
+  or Lean's goal if it was something else by then, and the same with the
+  functions in it filled in."
+  [goal step stmt names]
+  (let [{:keys [asks filled filling claim?]} goal
+        [claim given] (when (and claim? stmt) (claim-parts stmt asks))
+        fns (distinct (map (fn [n] (or (lean-fn-name n names) n)) filling))]
+    (str (or step "The proof") " turned this into False:\n"
+         (indented (if claim (jank-text claim) (render-jank (:goal goal) names)))
+         (when (seq given)
+           (str "\ngiven:\n" (str/join "\n" (map (fn [g] (indented (jank-text g))) given))))
+         (when (seq fns)
+           (str "\n" (filled-text fns filled names))))))
+
 (defn format-diagnostics-of
   "Format a proof result map's error diagnostics using `.jank` source locations,
   jank-rendered messages, and referenced real-code locations."
@@ -13121,7 +13231,9 @@
                                                                              (when (:line rf) (str ":" (:line rf)))
                                                                              ")"))))
                                                 (:jank-refs d)))))
-                     msg (render-jank (str (:message d)) names)
+                     msg (if-let [goal (:was-false-of d)]
+                           (was-false-text goal (:jank-step d) stmt names)
+                           (render-jank (str (:message d)) names))
                      indented-msg (str "  message:\n"
                                        (str/join "\n" (map (fn [l] (str "    " l))
                                                            (str/split msg #"\n"))))]
@@ -13416,7 +13528,8 @@
                                     check-options)
                   block (fn [text]
                           (str block-header text "\nend JankModel\n"))
-                  source (str (block (str ssrc-pre-pfx asrc-pfx ssrc-post "\n" vsrc "\n" dsrc "\n" defs "\n" lean-context))
+                  model-block (block (str ssrc-pre-pfx asrc-pfx ssrc-post "\n" vsrc "\n" dsrc "\n" defs "\n" lean-context))
+                  source (str model-block
                               (apply str (map block item-srcs))
                               "-- jank-block\nnamespace " ns-name "\nopen JankPrelude JankModel\n"
                               check-options
@@ -13440,17 +13553,22 @@
                   status (keyword (:status parsed))
                   _ (when (and (= status :error) (not (str/starts-with? response "error:")))
                       (swap! error-responses assoc cache-key response))
+                  located (fn [ds]
+                            (enrich-diagnostics
+                              ds
+                              {:model-block model-block :block-header block-header
+                               :defs defs :lean-context lean-context
+                               :specs specs :lemmas lemmas :item-srcs item-srcs
+                               :ns-name ns-name :check-options check-options
+                               :thm thm :proof proof :proof-env proof-env
+                               :env env :types types :deps deps :names names
+                               :theorem theorem :ctx ctx :search-s search-s}))
                   diags (if (= status :error)
-                          (enrich-diagnostics
-                            (:diagnostics parsed)
-                            {:block-header block-header :ssrc ssrc :vsrc vsrc :dsrc dsrc
-                             :defs defs :lean-context lean-context
-                             :specs specs :lemmas lemmas :item-srcs item-srcs
-                             :ns-name ns-name :check-options check-options
-                             :thm thm :proof proof :proof-env proof-env
-                             :env env :types types :deps deps :names names
-                             :theorem theorem :ctx ctx :search-s search-s})
+                          (located (:diagnostics parsed))
                           (:diagnostics parsed))
+                  steps (when (and (= status :error) (deref wanted-steps?))
+                          (located (map (fn [s] (assoc s :message ""))
+                                        (read-string ((deref steps-fn) request)))))
                   cls (classify-reason status diags)
                   r (merge {:status status
                             :diagnostics diags
@@ -13485,7 +13603,8 @@
                             :cached (some? known)
                             :elapsed-ms (elapsed-ms start)}
                            cls)
-                  r (if (= status :error) (assoc r :source source) r)]
+                  r (if (= status :error) (assoc r :source source) r)
+                  r (if steps (assoc r :steps steps) r)]
               ;; B0: one timing line per fresh check, printed before the
               ;; caller's result line (tools/timing.py pairs them).
               (when (and (deref print-check-times?) (nil? known))

@@ -326,6 +326,42 @@ def parseRequest (input : String) : Option (Array String × String × String) :=
     let imports := if importsLine.isEmpty then #[] else importsLine.splitOn "," |>.toArray
     some (imports, "0", "")
 
+/-- What the check of a request is elaborated in: the environment after the
+prelude and every block before it, each kept or elaborated once, and the
+diagnostics of those blocks. An error if one of them has one. -/
+unsafe def envBeforeCheck (imports : Array String) (sharedOpt : Option String)
+    (blocks : Array (Nat × String)) :
+    IO (Except String (Environment × Array JankDiagnostic)) := do
+  let mut env ← baseEnvFor imports
+  let mut rootKey := importsKey imports
+  if let some shared := sharedOpt then
+    match ← sharedEnvFor (importsKey imports) env shared with
+    | .ok e =>
+      env := e
+      rootKey := rootKey ++ "\n" ++ shared
+    | .error msg => return .error (errorResponse msg)
+  let opts : Options := Elab.async.set {} false
+  let mut chain ← chainRootFor rootKey
+  let mut blockDiags : Array JankDiagnostic := #[]
+  for (start, text) in blocks do
+    match (← blockCache.get).get? (chain, text) with
+    | some (id, e) =>
+      chain := id
+      env := e
+    | none =>
+      let (e, messages) ← Lean.Elab.process text env opts (some "<jank-generated>")
+      let ds ← blockDiagnostics messages start
+      blockDiags := blockDiags ++ ds
+      if ds.any (fun d => d.severity == "error") then
+        return .error (responseToEdn { status := "error", diagnostics := blockDiags })
+      let id ← nextBlockId
+      hostLock.atomically do
+        if (← blockCache.get).size ≥ blockCacheLimit then blockCache.set {}
+        blockCache.modify (·.insert (chain, text) (id, e))
+      chain := id
+      env := e
+  return .ok (env, blockDiags)
+
 unsafe def jankElabHost (request : String) : IO String := do
   let some (imports, worker, rawSource) := parseRequest request
     | return errorResponse "invalid check request"
@@ -353,39 +389,13 @@ unsafe def jankElabHost (request : String) : IO String := do
         diskEntry := some (key, nsName)
   if diskEnabled then
     hostLock.atomically (diskCacheMisses.modify (· + 1))
-  let base ← baseEnvFor imports
-  let mut env := base
-  let mut rootKey := importsKey imports
-  if let some shared := sharedOpt then
-    match ← sharedEnvFor (importsKey imports) base shared with
-    | .ok e =>
-      env := e
-      rootKey := rootKey ++ "\n" ++ shared
-    | .error msg => return errorResponse msg
+  let (env, blockDiags) ← match ← envBeforeCheck imports sharedOpt blocks.pop with
+    | .ok r => pure r
+    | .error resp =>
+      if let some (key, nsName) := diskEntry then
+        diskCacheStore key nsName resp
+      return resp
   let opts : Options := Elab.async.set {} false
-  -- Every block before the check: the kept environment, or elaborate it once.
-  let mut chain ← chainRootFor rootKey
-  let mut blockDiags : Array JankDiagnostic := #[]
-  for (start, text) in blocks.pop do
-    match (← blockCache.get).get? (chain, text) with
-    | some (id, e) =>
-      chain := id
-      env := e
-    | none =>
-      let (e, messages) ← Lean.Elab.process text env opts (some "<jank-generated>")
-      let ds ← blockDiagnostics messages start
-      blockDiags := blockDiags ++ ds
-      if ds.any (fun d => d.severity == "error") then
-        let resp := responseToEdn { status := "error", diagnostics := blockDiags }
-        if let some (key, nsName) := diskEntry then
-          diskCacheStore key nsName resp
-        return resp
-      let id ← nextBlockId
-      hostLock.atomically do
-        if (← blockCache.get).size ≥ blockCacheLimit then blockCache.set {}
-        blockCache.modify (·.insert (chain, text) (id, e))
-      chain := id
-      env := e
   let (newEnv, messages) ← Lean.Elab.process check env opts (some "<jank-generated>")
   let diagnostics := blockDiags ++ (← blockDiagnostics messages checkStart)
   let hasError := diagnostics.any fun d => d.severity == "error"
@@ -422,6 +432,119 @@ unsafe def jankElabHost (request : String) : IO String := do
     diskCacheStore key nsName resp
   return resp
 
+/-! ## The goals of a proof, step by step
+
+For someone who reads why a check failed. Lean notes the goals before and after
+every tactic while it elaborates; `jankElabHost` doesn't ask for that. -/
+
+/-- A goal that a tactic was given: all of it, what it asks for without the
+hypotheses, and the same with the bodies of the model's functions `filling` in
+their place. -/
+structure JankGoal where
+  goal : String
+  asks : String
+  filled : String
+  filling : Array String
+deriving BEq
+
+/-- A tactic of a proof, from where to where it is written, the goals it was given
+and those it left. -/
+structure JankStep where
+  line : Nat
+  column : Nat
+  endLine : Nat
+  endColumn : Nat
+  before : Array JankGoal := #[]
+  after : Array String := #[]
+deriving BEq
+
+/-- Whether `b` is written inside `a`, and is not all of it. -/
+def JankStep.holds (a b : JankStep) : Bool :=
+  let key (s : JankStep) := (s.line, s.column, s.endLine, s.endColumn)
+  let le (l c l' c' : Nat) : Bool := l < l' || (l == l' && c ≤ c')
+  key a != key b && le a.line a.column b.line b.column
+    && le b.endLine b.endColumn a.endLine a.endColumn
+
+/-- `e` with each function of the model that it calls replaced by its body, once,
+and nothing else simplified, and the names of those functions. -/
+def fillIn (env : Environment) (e : Expr) : MetaM (Expr × Array Name) := do
+  let ofModel (n : Name) : MetaM Bool := do
+    let some (.defnInfo _) := env.find? n | return false
+    return (`JankModel).isPrefixOf n && !n.isInternalDetail && !env.isProjectionFn n
+      && !(← Meta.isInstance n)
+  let mut out := e
+  let mut names := #[]
+  for n in ← e.getUsedConstants.filterM ofModel do
+    if let some r ← observing? (Meta.unfold out n) then
+      out := r.expr
+      names := names.push (n.replacePrefix `JankModel .anonymous)
+  return (← Core.betaReduce (← Meta.zetaReduce (← instantiateMVars out)), names)
+
+/-- The steps of the proofs in `tree`, in the order they ran: the innermost ones,
+each once for every goal it was run on. -/
+def stepsIn (map : FileMap) (start : Nat) (tree : InfoTree) : IO (Array JankStep) := do
+  let tactics := tree.foldInfo (init := #[]) fun ctx i acc =>
+    match i with
+    | .ofTacticInfo ti => acc.push (ctx, ti)
+    | _ => acc
+  let mut steps : Array JankStep := #[]
+  let mut infos := #[]
+  for (ctx, ti) in tactics do
+    -- `by` and `·` are noted too, with all that comes after them.
+    if ti.stx.isAtom then continue
+    let (some a, some b) := (ti.stx.getPos?, ti.stx.getTailPos?) | continue
+    let (a, b) := (map.toPosition a, map.toPosition b)
+    let step : JankStep := {
+      line := a.line + start - 1, column := a.column
+      endLine := b.line + start - 1, endColumn := b.column }
+    infos := infos.push (ctx, ti, step)
+  for (ctx, ti, at_) in infos do
+    if infos.any fun (_, _, other) => at_.holds other then continue
+    let given (g : MVarId) : IO JankGoal :=
+      ctx.runMetaM {} (Meta.withMCtx ti.mctxBefore (g.withContext do
+        let asks ← instantiateMVars (← g.getType)
+        let (filled, filling) ← fillIn ctx.env asks
+        return { goal := toString (← Meta.ppGoal g), asks := toString (← Meta.ppExpr asks)
+                 filled := toString (← Meta.ppExpr filled), filling := filling.map toString }))
+    let left (g : MVarId) : IO String :=
+      ctx.runMetaM {} (Meta.withMCtx ti.mctxAfter do return toString (← Meta.ppGoal g))
+    let step := { at_ with
+      before := ← ti.goalsBefore.toArray.mapM given
+      after := ← ti.goalsAfter.toArray.mapM left }
+    unless steps.contains step do steps := steps.push step
+  return steps
+
+def stepToEdn (s : JankStep) : String :=
+  let text (x : String) : String := "\"" ++ escapeEdnString x ++ "\""
+  let vec (xs : Array String) : String := "[" ++ String.intercalate " " xs.toList ++ "]"
+  let goal (g : JankGoal) : String :=
+    "{:goal " ++ text g.goal ++ " :asks " ++ text g.asks ++ " :filled " ++ text g.filled
+      ++ " :filling " ++ vec (g.filling.map text) ++ "}"
+  "{:line " ++ toString s.line ++ " :column " ++ toString s.column
+    ++ " :end-line " ++ toString s.endLine ++ " :end-column " ++ toString s.endColumn
+    ++ " :before " ++ vec (s.before.map goal) ++ " :after " ++ vec (s.after.map text) ++ "}"
+
+/-- The steps of the check of `request`, which is what `jankElabHost` takes. It
+proves nothing, and nothing of it is kept. -/
+unsafe def jankStepsHost (request : String) : IO String := do
+  let some (imports, _, rawSource) := parseRequest request | return "[]"
+  let (sharedOpt, checkSource) :=
+    match splitShared rawSource with
+    | some (s, c) => (some s, c)
+    | none => (none, rawSource)
+  let blocks := splitBlocks checkSource
+  let some (start, check) := blocks.back? | return "[]"
+  match ← envBeforeCheck imports sharedOpt blocks.pop with
+  | .error _ => return "[]"
+  | .ok (env, _) =>
+    let input := Parser.mkInputContext check "<jank-generated>"
+    let state := Command.mkState env {} (Elab.async.set {} false)
+    let done ← IO.processCommands input {} { state with infoState.enabled := true }
+    let mut steps := #[]
+    for tree in done.commandState.infoState.trees do
+      steps := steps ++ (← stepsIn input.fileMap start tree)
+    return "[" ++ String.intercalate "\n" (steps.toList.map stepToEdn) ++ "]"
+
 /-! ## Entry points for the jank bridge
 
 `JankHost.lean` is compiled to native code and linked into the bridge library
@@ -440,6 +563,9 @@ def jankBridgeErrorString (e : IO.Error) : String := toString e
 
 @[export jank2lean_elab]
 unsafe def jankBridgeElab (request : String) : IO String := jankElabHost request
+
+@[export jank2lean_steps]
+unsafe def jankBridgeSteps (request : String) : IO String := jankStepsHost request
 
 /-- This process's on-disk cache use, as `hits=N misses=N`. -/
 @[export jank2lean_cache_stats]

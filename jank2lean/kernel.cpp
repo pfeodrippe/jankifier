@@ -91,6 +91,7 @@ extern "C" void lean_finalize_thread();
 extern "C" lean_object *initialize_JankHost(uint8_t builtin);
 extern "C" lean_object *jank2lean_init(lean_object *sysroot);
 extern "C" lean_object *jank2lean_elab(lean_object *request);
+extern "C" lean_object *jank2lean_steps(lean_object *request);
 extern "C" lean_object *jank2lean_cache_stats();
 extern "C" lean_object *jank2lean_error_string(lean_object *error);
 extern "C" lean_object *
@@ -1609,6 +1610,17 @@ namespace lean_kernel {
       }));
     } catch(std::exception const &e) {
       return jstr(std::string("error: ") + e.what());
+    }
+  }
+
+  jank::runtime::object_ref steps(jank::runtime::object_ref code) {
+    try {
+      auto const request{ to_std(code) };
+      return jstr(on_lean_thread([&] {
+        return io_string(jank2lean_steps(lean_mk_string(request.c_str())));
+      }));
+    } catch(std::exception const &) {
+      return jstr("[]");
     }
   }
 

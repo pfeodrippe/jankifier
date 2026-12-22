@@ -78,6 +78,29 @@ Write what you know, evaluate, read what is left, and go on. A case without step
 ;;     ⊢ 2 * sum-to (n + 1) = (n + 1) * (n + 1 + 1)
 ```
 
+When a step turns the goal into `False`, Lean only shows `⊢ False`. `l/explain` says which
+step did it, at which line, and what it was given: the claim as you wrote it, or Lean's goal
+if it was something else by then, and the same with your functions filled in:
+
+```clojure
+(defn add-ten [x] (+ x 10))
+(l/defschema add-ten [[x :nat]] :nat)
+
+(l/defthm wrong [[x :nat]]
+  (= (add-ten x) (+ x 11))
+  {:proof [(l/simp [add-ten])]})
+
+(l/explain wrong)
+;; error in demo/wrong (theorem)
+;;   at src/demo.jank:32:12
+;;   step: (l/simp [add-ten])
+;;   message:
+;;     (l/simp [add-ten]) turned this into False:
+;;       (= (add-ten x) (+ x 11))
+;;     with add-ten filled in:
+;;       x + 10 = x + 11
+```
+
 - `(l/explain t)` checks `t` as it and your code are now, and prints where each error is
   and the goal at that point.
 - `(l/goals t)` gives the same goals as data: `[{:case :hyps :goal}]`.
