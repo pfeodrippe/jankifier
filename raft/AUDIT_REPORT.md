@@ -11,11 +11,11 @@
 
 | Verification Dimension | Result |
 |---|---|
-| Production `raft.*` functions transitively reached by Lean 4 proofs | **585/585 (100.0%)** — 0 uncovered (static transitive closure; gate: `100.0%`) |
-| Proved Raft `defthm` theorems (`:ok`) | **407** (361 **Universal `∀`**, 10 **Finite-case**, 36 **Concrete Scenario**) |
+| Production `raft.*` functions transitively reached by Lean 4 proofs | **596/596 (100.0%)** — 0 uncovered (static transitive closure; gate: `100.0%`) |
+| Proved Raft `defthm` theorems (`:ok`) | **412** (366 **Universal `∀`**, 10 **Finite-case**, 36 **Concrete Scenario**) |
 | Raft Lean axioms | `Classical.choice, Quot.sound, propext` (**standard axioms only — zero `sorry`, zero `native_decide`**) |
 | Non-vacuity mutants confirmed failing (`:error`) | **60** Raft mutants + **14** framework/language mutants |
-| Unique C++/OS boundary syscalls stubbed (`defcpp-model`) | **60** leaf syscalls/C++ primitives (details in §3) |
+| Unique C++/OS boundary syscalls stubbed (`defcpp-model`) | **62** leaf syscalls/C++ primitives (details in §3) |
 | Abstract-layer `defmodel`s in `raft.*` | **3** (abstract multi-node cluster proofs ONLY; real imperative code verified un-mocked in §1.4 & §2.5) |
 
 ### Navigation
@@ -37,7 +37,7 @@ These are the highest-value theorems in the repository: end-to-end whole-system 
 
 Connects the abstract distributed Raft protocol, wire authentication, dynamic membership, KV state machine, binary framing, and real imperative server/storage/transport/CLI code end-to-end.
 
-#### `raft-e2e-imperative-refinement-safety` — **Universal (∀)** · `:ok` (26362ms) · [refinement_safety.jank:L748](proofs/raft/proof/refinement_safety.jank#L748)
+#### `raft-e2e-imperative-refinement-safety` — **Universal (∀)** · `:ok` (17122ms) · [refinement_safety.jank:L749](proofs/raft/proof/refinement_safety.jank#L749)
 
 TOP-LEVEL WHOLE-SYSTEM REFINEMENT THEOREM (ZERO ghost flags): For ANY valid cluster `ids`, ANY non-zero auth token `token != 0` (auth enabled), ANY sequence `actions` of mixed core/wire/PreVote/batch/TimeoutNow/WAL-recovery actions, and ANY forged `:wire-deliver` action with `token != (:token (:frame forged))`:
 1. Election Safety (`s/leaders-agree?`) holds directly on `(:before ...) = (abs-world w1)`.
@@ -63,7 +63,7 @@ TOP-LEVEL WHOLE-SYSTEM REFINEMENT THEOREM (ZERO ghost flags): For ANY valid clus
   (and (= (count (core/distinct-votes ids)) (count ids))
        (not (core/member? ids -1))))
 ```
-**`raft.proof.refinement-safety/ref-run-then-forged`** ([refinement_safety.jank:L731](proofs/raft/proof/refinement_safety.jank#L731))
+**`raft.proof.refinement-safety/ref-run-then-forged`** ([refinement_safety.jank:L732](proofs/raft/proof/refinement_safety.jank#L732))
 ```clojure
 (defn ref-run-then-forged
   "Run `ref-run` to obtain live cluster `w1`, then execute `ref-step` on `forged`,
@@ -74,12 +74,12 @@ TOP-LEVEL WHOLE-SYSTEM REFINEMENT THEOREM (ZERO ghost flags): For ANY valid clus
     {:before (abs-world w1)
      :after (abs-world w2)}))
 ```
-**`raft.proof.refinement-safety/ref-run`** ([refinement_safety.jank:L641](proofs/raft/proof/refinement_safety.jank#L641))
+**`raft.proof.refinement-safety/ref-run`** ([refinement_safety.jank:L642](proofs/raft/proof/refinement_safety.jank#L642))
 ```clojure
 (defn ref-run [ids token actions]
   (ref-run-from ids (ref-init-world ids token) actions))
 ```
-**`raft.proof.refinement-safety/ref-step`** ([refinement_safety.jank:L624](proofs/raft/proof/refinement_safety.jank#L624))
+**`raft.proof.refinement-safety/ref-step`** ([refinement_safety.jank:L625](proofs/raft/proof/refinement_safety.jank#L625))
 ```clojure
 (defn ref-step
   "One step of the unified Raft world, executing:
@@ -93,7 +93,7 @@ TOP-LEVEL WHOLE-SYSTEM REFINEMENT THEOREM (ZERO ghost flags): For ANY valid clus
   {:nodes (syss/sys-step ids (:token w) (:nodes w) a)
    :token (:token w)})
 ```
-**`raft.proof.refinement-safety/abs-world`** ([refinement_safety.jank:L617](proofs/raft/proof/refinement_safety.jank#L617))
+**`raft.proof.refinement-safety/abs-world`** ([refinement_safety.jank:L618](proofs/raft/proof/refinement_safety.jank#L618))
 ```clojure
 (defn abs-world
   "Transparent abstraction map from the concrete cluster world to the
@@ -113,7 +113,7 @@ TOP-LEVEL WHOLE-SYSTEM REFINEMENT THEOREM (ZERO ghost flags): For ANY valid clus
 
 ---
 
-#### `raft-e2e-imperative-kv-linearizable-safety` — **Universal (∀)** · `:ok` (29667ms) · [refinement_safety.jank:L802](proofs/raft/proof/refinement_safety.jank#L802)
+#### `raft-e2e-imperative-kv-linearizable-safety` — **Universal (∀)** · `:ok` (9774ms) · [refinement_safety.jank:L803](proofs/raft/proof/refinement_safety.jank#L803)
 
 END-TO-END CORE REFINEMENT THEOREM (KV State Machine Agreement, ZERO ghost flags): For ANY valid cluster `ids`, ANY auth token `token`, ANY sequence `actions` of core+crash+snapshot+compaction actions (length < 2^31-1), and EVERY key `k`: Any two live nodes in `abs-world (ref-run-core ...)` with equal commit indices return IDENTICAL `raft.sm/kv-get` values on `raft.sm/state-kv`. (Proves state-machine prefix agreement over core actions; not concurrent client-history linearizability.)
 
@@ -148,7 +148,7 @@ END-TO-END CORE REFINEMENT THEOREM (KV State Machine Agreement, ZERO ghost flags
                             true nodes)))
           true nodes))
 ```
-**`raft.proof.refinement-safety/abs-world`** ([refinement_safety.jank:L617](proofs/raft/proof/refinement_safety.jank#L617))
+**`raft.proof.refinement-safety/abs-world`** ([refinement_safety.jank:L618](proofs/raft/proof/refinement_safety.jank#L618))
 ```clojure
 (defn abs-world
   "Transparent abstraction map from the concrete cluster world to the
@@ -156,17 +156,17 @@ END-TO-END CORE REFINEMENT THEOREM (KV State Machine Agreement, ZERO ghost flags
   [w]
   (:nodes w))
 ```
-**`raft.proof.refinement-safety/ref-run-core`** ([refinement_safety.jank:L654](proofs/raft/proof/refinement_safety.jank#L654))
+**`raft.proof.refinement-safety/ref-run-core`** ([refinement_safety.jank:L655](proofs/raft/proof/refinement_safety.jank#L655))
 ```clojure
 (defn ref-run-core [ids token actions]
   (ref-run-core-from (ref-init-world ids token) actions))
 ```
-**`raft.proof.refinement-safety/ref-run-core-from`** ([refinement_safety.jank:L650](proofs/raft/proof/refinement_safety.jank#L650))
+**`raft.proof.refinement-safety/ref-run-core-from`** ([refinement_safety.jank:L651](proofs/raft/proof/refinement_safety.jank#L651))
 ```clojure
 (defn ref-run-core-from [w actions]
   (reduce (fn [cur a] (ref-step-core cur a)) w actions))
 ```
-**`raft.proof.refinement-safety/ref-init-world`** ([refinement_safety.jank:L612](proofs/raft/proof/refinement_safety.jank#L612))
+**`raft.proof.refinement-safety/ref-init-world`** ([refinement_safety.jank:L613](proofs/raft/proof/refinement_safety.jank#L613))
 ```clojure
 (defn ref-init-world [ids token]
   {:nodes (s/boot ids)
@@ -184,7 +184,7 @@ END-TO-END CORE REFINEMENT THEOREM (KV State Machine Agreement, ZERO ghost flags
 
 ---
 
-#### `raft-whole-system-election-safety` — **Universal (∀)** · `:ok` (76028ms) · [system_safety.jank:L667](proofs/raft/proof/system_safety.jank#L667)
+#### `raft-whole-system-election-safety` — **Universal (∀)** · `:ok` (78757ms) · [system_safety.jank:L667](proofs/raft/proof/system_safety.jank#L667)
 
 WHOLE-SYSTEM ELECTION SAFETY: in a cluster of distinct real ids running the full production stack (`raft.wire/verify-envelope`, `raft.server`, `raft.core`, `raft.protocol`, `raft.ops`, `raft.wal/recover-from-disk`) across ANY sequence of mixed core RPCs, authenticated/forged/oversized wire frames, PreVote, batched appends, TimeoutNow leadership transfers, snapshot chunk buffering, WAL crash recoveries, and arbitrary I/O crash cuts, two leaders of the same term are ALWAYS the same node.
 
@@ -236,7 +236,7 @@ WHOLE-SYSTEM ELECTION SAFETY: in a cluster of distinct real ids running the full
 
 ---
 
-#### `raft-whole-system-dynamic-wire-safety` — **Universal (∀)** · `:ok` (28169ms) · [system_safety.jank:L1018](proofs/raft/proof/system_safety.jank#L1018)
+#### `raft-whole-system-dynamic-wire-safety` — **Universal (∀)** · `:ok` (27190ms) · [system_safety.jank:L1018](proofs/raft/proof/system_safety.jank#L1018)
 
 WHOLE-SYSTEM DYNAMIC MEMBERSHIP + WIRE AUTHENTICATION SAFETY: over ANY sequence of dynamic Raft actions (single-server `add-peer`/`remove-peer`, deliveries, timeouts, client commands, compactions, InstallSnapshot, crashes) interleaved with authenticated AND forged/oversized/spoofed wire frames, BOTH Dynamic Election Safety (`leaders-agree?`) AND Dynamic State Machine Safety (`commits-agree?`) hold simultaneously.
 
@@ -297,7 +297,7 @@ WHOLE-SYSTEM DYNAMIC MEMBERSHIP + WIRE AUTHENTICATION SAFETY: over ANY sequence 
 
 ---
 
-#### `raft-whole-system-kv-state-machine-safety` — **Universal (∀)** · `:ok` (25643ms) · [system_safety.jank:L743](proofs/raft/proof/system_safety.jank#L743)
+#### `raft-whole-system-kv-state-machine-safety` — **Universal (∀)** · `:ok` (26036ms) · [system_safety.jank:L743](proofs/raft/proof/system_safety.jank#L743)
 
 WHOLE-SYSTEM KV STATE MACHINE SAFETY: composing `cluster-snapshot-safety` with the real `raft.sm/state-kv` and `raft.sm/kv-get`, in ANY reachable cluster run (deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs, crashes), any two nodes at the same commit index return IDENTICAL KV state machine values for EVERY key `k`.
 
@@ -344,7 +344,7 @@ WHOLE-SYSTEM KV STATE MACHINE SAFETY: composing `cluster-snapshot-safety` with t
 
 ---
 
-#### `raft-whole-system-wal-client-dedup` — **Universal (∀)** · `:ok` (2620ms) · [system_safety.jank:L810](proofs/raft/proof/system_safety.jank#L810)
+#### `raft-whole-system-wal-client-dedup` — **Universal (∀)** · `:ok` (2732ms) · [system_safety.jank:L810](proofs/raft/proof/system_safety.jank#L810)
 
 WHOLE-SYSTEM WAL CLIENT DEDUP (Bug #26 end-to-end): persisting a client entry + commit record as binary WAL frames, suffering ANY torn/corrupted tail crash (`bad :: junk`), and recovering via `wal/recover-from-disk` preserves the exact committed `core/client-result` for every non-negative `(cid, rid)`.
 
@@ -387,7 +387,7 @@ WHOLE-SYSTEM WAL CLIENT DEDUP (Bug #26 end-to-end): persisting a client entry + 
 
 ---
 
-#### `fcc-real-cli-run-node-tcp-safety` — **Concrete Scenario (0 inputs)** · `:ok` (75556ms) · [full_coverage_cli_safety.jank:L1119](proofs/raft/proof/full_coverage_cli_safety.jank#L1119)
+#### `fcc-real-cli-run-node-tcp-safety` — **Concrete Scenario (0 inputs)** · `:ok` (60122ms) · [full_coverage_cli_safety.jank:L1123](proofs/raft/proof/full_coverage_cli_safety.jank#L1123)
 
 CONCRETE SCENARIO PROOF on REAL `raft.cli/run-node!` (1-node, 1-tick TCP lifecycle): Installs SIGINT/SIGTERM/SIGHUP handlers, binds TCP listener, runs event loop + atomic fsync'd status writes, and `finally` closes every opened socket with zero FD leaks, zero double-closes, and zero buffer/OOB leaks.
 
@@ -397,14 +397,14 @@ CONCRETE SCENARIO PROOF on REAL `raft.cli/run-node!` (1-node, 1-tick TCP lifecyc
   (= (run-fcc-cli-mode! 0) true))
 ```
 
-- **Real production code verified (415 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (25), `raft.tls` (21), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
-  <details><summary>Show all 415 real production functions</summary>
+- **Real production code verified (426 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (35), `raft.tls` (22), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
+  <details><summary>Show all 426 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-poll-fds`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/has-complete-frame?`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/room-in-queue?`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/tcp-poll-fds`, `raft.tcp/up?`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.tls/up?`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
-- **Assumed C++/OS stubs (56):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+51 more)
-  <details><summary>Show all 56 C++/OS stub bindings</summary>
+- **Assumed C++/OS stubs (57):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+52 more)
+  <details><summary>Show all 57 C++/OS stub bindings</summary>
 
   - `current_time -> raft.proof.full-coverage-cli-safety/fcc-current-time`
   - `raft_bin_byte_at -> raft.proof.full-coverage-cli-safety/fcc-bin-byte-at`
@@ -435,7 +435,8 @@ CONCRETE SCENARIO PROOF on REAL `raft.cli/run-node!` (1-node, 1-tick TCP lifecyc
   - `raft_stop_requested -> raft.proof.full-coverage-cli-safety/fcc-stop-requested`
   - `raft_sync_dir -> raft.proof.full-coverage-cli-safety/fcc-sync-dir`
   - `raft_tcp_accept -> raft.proof.full-coverage-cli-safety/fcc-tcp-accept`
-  - `raft_tcp_connect -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial_state -> raft.proof.link-schemas/answers-at-once`
   - `raft_tcp_listen -> raft.proof.full-coverage-cli-safety/fcc-tcp-listen`
   - `raft_tcp_now_ms -> raft.proof.full-coverage-cli-safety/fcc-tcp-now-ms`
   - `raft_tcp_poll_add -> raft.proof.full-coverage-cli-safety/fcc-tcp-poll-add`
@@ -466,7 +467,7 @@ CONCRETE SCENARIO PROOF on REAL `raft.cli/run-node!` (1-node, 1-tick TCP lifecyc
 
 ---
 
-#### `fcc-real-cli-run-node-mtls-safety` — **Concrete Scenario (0 inputs)** · `:ok` (13907ms) · [full_coverage_cli_safety.jank:L1129](proofs/raft/proof/full_coverage_cli_safety.jank#L1129)
+#### `fcc-real-cli-run-node-mtls-safety` — **Concrete Scenario (0 inputs)** · `:ok` (6269ms) · [full_coverage_cli_safety.jank:L1133](proofs/raft/proof/full_coverage_cli_safety.jank#L1133)
 
 CONCRETE SCENARIO PROOF on REAL `raft.cli/run-node!` (1-node, 1-tick mTLS lifecycle): Allocates server & client OpenSSL `SSL_CTX`s + TLS listener, runs event loop + atomic fsync'd status writes, and `finally` frees every opened socket and `SSL_CTX` with zero leaks and zero double-closes.
 
@@ -476,14 +477,14 @@ CONCRETE SCENARIO PROOF on REAL `raft.cli/run-node!` (1-node, 1-tick mTLS lifecy
   (= (run-fcc-cli-mode! 1) true))
 ```
 
-- **Real production code verified (415 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (25), `raft.tls` (21), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
-  <details><summary>Show all 415 real production functions</summary>
+- **Real production code verified (426 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (35), `raft.tls` (22), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
+  <details><summary>Show all 426 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-poll-fds`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/has-complete-frame?`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/room-in-queue?`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/tcp-poll-fds`, `raft.tcp/up?`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.tls/up?`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
-- **Assumed C++/OS stubs (56):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+51 more)
-  <details><summary>Show all 56 C++/OS stub bindings</summary>
+- **Assumed C++/OS stubs (57):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+52 more)
+  <details><summary>Show all 57 C++/OS stub bindings</summary>
 
   - `current_time -> raft.proof.full-coverage-cli-safety/fcc-current-time`
   - `raft_bin_byte_at -> raft.proof.full-coverage-cli-safety/fcc-bin-byte-at`
@@ -514,7 +515,8 @@ CONCRETE SCENARIO PROOF on REAL `raft.cli/run-node!` (1-node, 1-tick mTLS lifecy
   - `raft_stop_requested -> raft.proof.full-coverage-cli-safety/fcc-stop-requested`
   - `raft_sync_dir -> raft.proof.full-coverage-cli-safety/fcc-sync-dir`
   - `raft_tcp_accept -> raft.proof.full-coverage-cli-safety/fcc-tcp-accept`
-  - `raft_tcp_connect -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial_state -> raft.proof.link-schemas/answers-at-once`
   - `raft_tcp_listen -> raft.proof.full-coverage-cli-safety/fcc-tcp-listen`
   - `raft_tcp_now_ms -> raft.proof.full-coverage-cli-safety/fcc-tcp-now-ms`
   - `raft_tcp_poll_add -> raft.proof.full-coverage-cli-safety/fcc-tcp-poll-add`
@@ -545,7 +547,7 @@ CONCRETE SCENARIO PROOF on REAL `raft.cli/run-node!` (1-node, 1-tick mTLS lifecy
 
 ---
 
-#### `fcn-real-server-and-client-full-lifecycle-safety` — **Finite-case** · `:ok` (63724ms) · [full_coverage_node_safety.jank:L675](proofs/raft/proof/full_coverage_node_safety.jank#L675)
+#### `fcn-real-server-and-client-full-lifecycle-safety` — **Finite-case** · `:ok` (57443ms) · [full_coverage_node_safety.jank:L679](proofs/raft/proof/full_coverage_node_safety.jank#L679)
 
 WHOLE-STACK PROOF on ALL 13 remaining REAL raft.server functions + raft.client/submit-client!: new-server, persist!, send!, broadcast-learners!, reset-deadline!, tick!, start-pre-election!, handle-ext!, receive!, run!, transfer-leadership!, promote-learner!, submit-batch!, and raft.client/submit-client!. Guarantees:
 0. Single-node pre-election + run! elects leader, client/submit-client! deduplicates
@@ -561,10 +563,10 @@ WHOLE-STACK PROOF on ALL 13 remaining REAL raft.server functions + raft.client/s
     (= (run-fcn-server-op! op) true)))
 ```
 
-- **Real production code verified (193 fns):** `raft.bin` (22), `raft.client` (1), `raft.cluster` (4), `raft.core` (70), `raft.durable` (8), `raft.metrics` (2), `raft.ops` (8), `raft.protocol` (14), `raft.server` (24), `raft.storage` (1), `raft.tcp` (13), `raft.tls` (11), `raft.transport` (12), `raft.wire` (3)
-  <details><summary>Show all 193 real production functions</summary>
+- **Real production code verified (201 fns):** `raft.bin` (22), `raft.client` (1), `raft.cluster` (4), `raft.core` (70), `raft.durable` (8), `raft.metrics` (2), `raft.ops` (8), `raft.protocol` (14), `raft.server` (24), `raft.storage` (1), `raft.tcp` (20), `raft.tls` (12), `raft.transport` (12), `raft.wire` (3)
+  <details><summary>Show all 201 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/encode-frame`, `raft.bin/max-depth`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/write-val!`, `raft.client/submit-client!`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/frame-bytes`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.metrics/inc-counter!`, `raft.metrics/new-metrics`, `raft.ops/append-batch`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-request`, `raft.protocol/pre-vote-won?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.protocol/start-pre-vote`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/receive!`, `raft.server/reset-deadline!`, `raft.server/run!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/start-pre-election!`, `raft.server/submit-batch!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.storage/append-state!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/failed?`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/valid-frame-len?`, `raft.tls/can-app-io?`, `raft.tls/can-queue-out?`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/make-len-prefix`, `raft.tls/send!`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.transport/active-client-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-network`, `raft.transport/memory-send!`, `raft.transport/record-backoff!`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tls-live-ctxs`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/encode-frame`, `raft.bin/max-depth`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/write-val!`, `raft.client/submit-client!`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/frame-bytes`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.metrics/inc-counter!`, `raft.metrics/new-metrics`, `raft.ops/append-batch`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-request`, `raft.protocol/pre-vote-won?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.protocol/start-pre-vote`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/receive!`, `raft.server/reset-deadline!`, `raft.server/run!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/start-pre-election!`, `raft.server/submit-batch!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.storage/append-state!`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/room-in-queue?`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/up?`, `raft.tcp/valid-frame-len?`, `raft.tls/can-app-io?`, `raft.tls/can-queue-out?`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/make-len-prefix`, `raft.tls/send!`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.tls/up?`, `raft.transport/active-client-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-network`, `raft.transport/memory-send!`, `raft.transport/record-backoff!`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tls-live-ctxs`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
 - **Assumed C++/OS stubs (22):** `current_time`, `raft_bin_crc32_slice`, `raft_bin_slice`, `raft_buf_abort`, `raft_buf_finish_str` (+17 more)
@@ -582,11 +584,11 @@ WHOLE-STACK PROOF on ALL 13 remaining REAL raft.server functions + raft.client/s
   - `raft_fsync_fd -> raft.proof.full-coverage-node-safety/fcn-fsync-fd`
   - `raft_open_write -> raft.proof.full-coverage-node-safety/fcn-open-write`
   - `raft_sync_dir -> raft.proof.full-coverage-node-safety/fcn-sync-dir`
-  - `raft_tcp_connect -> raft.proof.full-coverage-node-safety/fcn-tcp-connect`
+  - `raft_tcp_dial -> raft.proof.full-coverage-node-safety/fcn-tcp-connect`
+  - `raft_tcp_dial_state -> raft.proof.link-schemas/answers-at-once`
   - `raft_tcp_now_ms -> raft.proof.full-coverage-node-safety/fcn-tcp-now-ms`
   - `raft_tcp_raw_close -> raft.proof.full-coverage-node-safety/fcn-tcp-raw-close`
   - `raft_tcp_raw_send -> raft.proof.full-coverage-node-safety/fcn-tcp-raw-send`
-  - `raft_tcp_wait_fd -> raft.proof.full-coverage-node-safety/fcn-tcp-wait-fd`
   - `raft_tls_raw_close -> raft.proof.full-coverage-node-safety/fcn-tls-raw-close`
   - `raft_tls_raw_connect -> raft.proof.full-coverage-node-safety/fcn-tls-raw-connect`
   - `raft_tls_raw_nosigpipe -> raft.proof.full-coverage-node-safety/fcn-tls-raw-nosigpipe`
@@ -596,7 +598,7 @@ WHOLE-STACK PROOF on ALL 13 remaining REAL raft.server functions + raft.client/s
 
 ---
 
-#### `fcs-real-transport-lifecycle-and-io-safety` — **Finite-case** · `:ok` (63037ms) · [full_coverage_stack_safety.jank:L437](proofs/raft/proof/full_coverage_stack_safety.jank#L437)
+#### `fcs-real-transport-lifecycle-and-io-safety` — **Finite-case** · `:ok` (61238ms) · [full_coverage_stack_safety.jank:L441](proofs/raft/proof/full_coverage_stack_safety.jank#L441)
 
 WHOLE-STACK PROOF on ALL 5 remaining REAL raft.transport functions: memory-network, tcp-network, tls-network, send!, and poll! (plus close-network!). For op in 0..3:
 0. Memory transport creates queues, delivers via send!, poll! returns 0.
@@ -613,10 +615,10 @@ WHOLE-STACK PROOF on ALL 5 remaining REAL raft.transport functions: memory-netwo
     (= (run-fcs-transport-op! op) true)))
 ```
 
-- **Real production code verified (107 fns):** `raft.bin` (38), `raft.tcp` (25), `raft.tls` (21), `raft.transport` (20), `raft.wire` (3)
-  <details><summary>Show all 107 real production functions</summary>
+- **Real production code verified (115 fns):** `raft.bin` (38), `raft.tcp` (32), `raft.tls` (22), `raft.transport` (20), `raft.wire` (3)
+  <details><summary>Show all 115 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-poll-fds`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-network`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/has-complete-frame?`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/recv!`, `raft.tcp/room-in-queue?`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/tcp-poll-fds`, `raft.tcp/up?`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.tls/up?`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-network`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
 - **Assumed C++/OS stubs (34):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_slice`, `raft_buf_abort` (+29 more)
@@ -632,7 +634,8 @@ WHOLE-STACK PROOF on ALL 5 remaining REAL raft.transport functions: memory-netwo
   - `raft_buf_push_str -> raft.proof.full-coverage-stack-safety/fcs-buf-push-str`
   - `raft_buf_push_u8 -> raft.proof.full-coverage-stack-safety/fcs-buf-push-u8`
   - `raft_tcp_accept -> raft.proof.full-coverage-stack-safety/fcs-tcp-accept`
-  - `raft_tcp_connect -> raft.proof.full-coverage-stack-safety/fcs-tcp-connect`
+  - `raft_tcp_dial -> raft.proof.full-coverage-stack-safety/fcs-tcp-connect`
+  - `raft_tcp_dial_state -> raft.proof.link-schemas/answers-at-once`
   - `raft_tcp_listen -> raft.proof.full-coverage-stack-safety/fcs-tcp-listen`
   - `raft_tcp_now_ms -> raft.proof.full-coverage-stack-safety/fcs-tcp-now-ms`
   - `raft_tcp_poll_add -> raft.proof.full-coverage-stack-safety/fcs-tcp-poll-add`
@@ -643,7 +646,6 @@ WHOLE-STACK PROOF on ALL 5 remaining REAL raft.transport functions: memory-netwo
   - `raft_tcp_raw_recv -> raft.proof.full-coverage-stack-safety/fcs-tcp-raw-recv`
   - `raft_tcp_raw_recv_status -> raft.proof.full-coverage-stack-safety/fcs-tcp-raw-recv-status`
   - `raft_tcp_raw_send -> raft.proof.full-coverage-stack-safety/fcs-tcp-raw-send`
-  - `raft_tcp_wait_fd -> raft.proof.full-coverage-stack-safety/fcs-tcp-wait-fd`
   - `raft_tls_client_ctx -> raft.proof.full-coverage-stack-safety/fcs-tls-client-ctx`
   - `raft_tls_listen -> raft.proof.full-coverage-stack-safety/fcs-tls-listen`
   - `raft_tls_raw_accept -> raft.proof.full-coverage-stack-safety/fcs-tls-raw-accept`
@@ -664,7 +666,7 @@ WHOLE-STACK PROOF on ALL 5 remaining REAL raft.transport functions: memory-netwo
 
 The foundational distributed consensus invariants from Ongaro & Ousterhout proved directly over real `raft.core` / `raft.server` / `raft.sm` / `raft.cluster` / `raft.client` functions.
 
-#### `cluster-election-safety` — **Universal (∀)** · `:ok` (18670ms) · [servers_safety.jank:L1741](proofs/raft/proof/servers_safety.jank#L1741)
+#### `cluster-election-safety` — **Universal (∀)** · `:ok` (19033ms) · [servers_safety.jank:L1741](proofs/raft/proof/servers_safety.jank#L1741)
 
 Election Safety for the real raft.server: in a cluster of distinct, real ids, through any deliveries (loss, duplication, reordering), election timeouts, client commands and crashes, two leaders of one term are one node.
 
@@ -699,7 +701,7 @@ Election Safety for the real raft.server: in a cluster of distinct, real ids, th
 
 ---
 
-#### `cluster-election-safety-history` — **Universal (∀)** · `:ok` (6870ms) · [servers_safety.jank:L1752](proofs/raft/proof/servers_safety.jank#L1752)
+#### `cluster-election-safety-history` — **Universal (∀)** · `:ok` (6911ms) · [servers_safety.jank:L1752](proofs/raft/proof/servers_safety.jank#L1752)
 
 Across time: a leader of a term after any actions and a leader of that term after any more actions are one node.
 
@@ -729,7 +731,7 @@ Across time: a leader of a term after any actions and a leader of that term afte
 
 ---
 
-#### `crash-vote-safety` — **Universal (∀)** · `:ok` (4704ms) · [crash_safety.jank:L1631](proofs/raft/proof/crash_safety.jank#L1631)
+#### `crash-vote-safety` — **Universal (∀)** · `:ok` (4601ms) · [crash_safety.jank:L1631](proofs/raft/proof/crash_safety.jank#L1631)
 
 Crash-safe voting for the real raft.server: from any state with a real id where a candidate or leader voted for itself, through any deliveries, election timeouts, client commands and crashes, the votes the node sent name at most one candidate per term.
 
@@ -765,7 +767,7 @@ Crash-safe voting for the real raft.server: from any state with a real id where 
 
 ---
 
-#### `cluster-log-matching` — **Universal (∀)** · `:ok` (13285ms) · [logmatch_safety.jank:L1567](proofs/raft/proof/logmatch_safety.jank#L1567)
+#### `cluster-log-matching` — **Universal (∀)** · `:ok` (13904ms) · [logmatch_safety.jank:L1567](proofs/raft/proof/logmatch_safety.jank#L1567)
 
 Raft's Log Matching, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands and crashes (runs shorter than i32max actions), two logs holding an entry of the same index and term hold the same entries up to it.
 
@@ -801,7 +803,7 @@ Raft's Log Matching, for the real raft.server: in a cluster of distinct, real id
 
 ---
 
-#### `cluster-leader-completeness` — **Universal (∀)** · `:ok` (23605ms) · [commit_safety.jank:L6974](proofs/raft/proof/commit_safety.jank#L6974)
+#### `cluster-leader-completeness` — **Universal (∀)** · `:ok` (24946ms) · [commit_safety.jank:L6974](proofs/raft/proof/commit_safety.jank#L6974)
 
 Raft's Leader Completeness, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), a leader holds every retained entry a node of its term or an earlier one has committed.
 
@@ -837,7 +839,7 @@ Raft's Leader Completeness, for the real raft.server: in a cluster of distinct, 
 
 ---
 
-#### `cluster-state-machine-safety` — **Universal (∀)** · `:ok` (86567ms) · [commit_safety.jank:L6960](proofs/raft/proof/commit_safety.jank#L6960)
+#### `cluster-state-machine-safety` — **Universal (∀)** · `:ok` (99168ms) · [commit_safety.jank:L6960](proofs/raft/proof/commit_safety.jank#L6960)
 
 Raft's State Machine Safety, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), every two nodes hold the same retained entries up to the smaller of their commit indexes.
 
@@ -873,7 +875,7 @@ Raft's State Machine Safety, for the real raft.server: in a cluster of distinct,
 
 ---
 
-#### `cluster-snapshot-safety` — **Universal (∀)** · `:ok` (25330ms) · [commit_safety.jank:L6988](proofs/raft/proof/commit_safety.jank#L6988)
+#### `cluster-snapshot-safety` — **Universal (∀)** · `:ok` (25323ms) · [commit_safety.jank:L6988](proofs/raft/proof/commit_safety.jank#L6988)
 
 Raft's Snapshot Safety, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), every node's committed-commands-vec (snapshot-commands followed by uncompacted committed log commands) has length equal to its commit-index and agrees with every other node's up to the smaller of their commit indexes.
 
@@ -909,7 +911,7 @@ Raft's Snapshot Safety, for the real raft.server: in a cluster of distinct, real
 
 ---
 
-#### `cluster-client-dedup` — **Universal (∀)** · `:ok` (25959ms) · [client_safety.jank:L1656](proofs/raft/proof/client_safety.jank#L1656)
+#### `cluster-client-dedup` — **Universal (∀)** · `:ok` (27049ms) · [client_safety.jank:L1656](proofs/raft/proof/client_safety.jank#L1656)
 
 Client deduplication for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timer ticks, client commands (raw or deduplicated via submit-client!), compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), no node's log holds two entries at distinct indices for the same (client-id, request-id).
 
@@ -945,7 +947,7 @@ Client deduplication for the real raft.server: in a cluster of distinct, real id
 
 ---
 
-#### `cluster-client-results-safety` — **Universal (∀)** · `:ok` (26390ms) · [client_safety.jank:L1670](proofs/raft/proof/client_safety.jank#L1670)
+#### `cluster-client-results-safety` — **Universal (∀)** · `:ok` (26834ms) · [client_safety.jank:L1670](proofs/raft/proof/client_safety.jank#L1670)
 
 Client result agreement for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timer ticks, client commands (raw or deduplicated via submit-client!), compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max actions), any two nodes that cached a result in :client-results for the same [client-id request-id] agree on the command.
 
@@ -981,7 +983,7 @@ Client result agreement for the real raft.server: in a cluster of distinct, real
 
 ---
 
-#### `dyn-cluster-election-safety` — **Universal (∀)** · `:ok` (38106ms) · [membership_safety.jank:L8747](proofs/raft/proof/membership_safety.jank#L8747)
+#### `dyn-cluster-election-safety` — **Universal (∀)** · `:ok` (40223ms) · [membership_safety.jank:L8747](proofs/raft/proof/membership_safety.jank#L8747)
 
 Dynamic Election Safety over the real raft.server: under arbitrary single-server add-peer/remove-peer reconfigurations, deliveries, timeouts, client commands, compactions, InstallSnapshot RPCs, and crashes, at most one leader exists per term.
 
@@ -1022,7 +1024,7 @@ Dynamic Election Safety over the real raft.server: under arbitrary single-server
 
 ---
 
-#### `dyn-cluster-state-machine-safety` — **Universal (∀)** · `:ok` (26408ms) · [membership_safety.jank:L8784](proofs/raft/proof/membership_safety.jank#L8784)
+#### `dyn-cluster-state-machine-safety` — **Universal (∀)** · `:ok` (28118ms) · [membership_safety.jank:L8784](proofs/raft/proof/membership_safety.jank#L8784)
 
 Dynamic State Machine Safety over the real raft.server: every two nodes hold the same retained entries up to the smaller of their commit indexes.
 
@@ -1070,7 +1072,7 @@ Dynamic State Machine Safety over the real raft.server: every two nodes hold the
 
 ---
 
-#### `dyn-cluster-leader-completeness` — **Universal (∀)** · `:ok` (26507ms) · [membership_safety.jank:L8775](proofs/raft/proof/membership_safety.jank#L8775)
+#### `dyn-cluster-leader-completeness` — **Universal (∀)** · `:ok` (29006ms) · [membership_safety.jank:L8775](proofs/raft/proof/membership_safety.jank#L8775)
 
 Dynamic Leader Completeness over the real raft.server: every leader holds every retained entry committed by any node of its term or an earlier term.
 
@@ -1123,7 +1125,7 @@ Dynamic Leader Completeness over the real raft.server: every leader holds every 
 
 Proves a leader is eventually elected and client commands eventually commit after ANY finite network partition once weak fairness holds — plus dynamic add/remove liveness and non-vacuity/necessity of fairness.
 
-#### `fairness-partition-heal-commit` — **Universal (∀)** · `:ok` (2110ms) · [fairness_liveness.jank:L316](proofs/raft/proof/fairness_liveness.jank#L316)
+#### `fairness-partition-heal-commit` — **Universal (∀)** · `:ok` (1842ms) · [fairness_liveness.jank:L316](proofs/raft/proof/fairness_liveness.jank#L316)
 
 Unbounded weak-fairness liveness after partition healing: after ANY finite network partition of duration P (arbitrary message drops for t < P), once the partition heals and weak fairness holds from P onward, there exists a finite step T >= P at which a leader is elected and command `cmd` is committed.
 
@@ -1159,7 +1161,7 @@ Unbounded weak-fairness liveness after partition healing: after ANY finite netwo
 
 ---
 
-#### `fairness-eventual-election` — **Universal (∀)** · `:ok` (2402ms) · [fairness_liveness.jank:L269](proofs/raft/proof/fairness_liveness.jank#L269)
+#### `fairness-eventual-election` — **Universal (∀)** · `:ok` (2045ms) · [fairness_liveness.jank:L269](proofs/raft/proof/fairness_liveness.jank#L269)
 
 Unbounded weak-fairness liveness (election): under ANY infinite weakly fair schedule starting after any finite delay/partition `start`, there exists a finite step T >= start at which a leader is elected.
 
@@ -1194,7 +1196,7 @@ Unbounded weak-fairness liveness (election): under ANY infinite weakly fair sche
 
 ---
 
-#### `fairness-non-vacuous-and-necessary` — **Universal (∀)** · `:ok` (1565ms) · [fairness_liveness.jank:L362](proofs/raft/proof/fairness_liveness.jank#L362)
+#### `fairness-non-vacuous-and-necessary` — **Universal (∀)** · `:ok` (1321ms) · [fairness_liveness.jank:L362](proofs/raft/proof/fairness_liveness.jank#L362)
 
 Non-vacuity & necessity of weak fairness: (1) for every start time there exists a concrete weakly fair schedule (round-robin `(t % 4) + 1`), so the liveness theorems are non-vacuous; (2) under an unfair drop-all schedule, election never occurs, so the fairness hypothesis is essential.
 
@@ -1232,7 +1234,7 @@ Non-vacuity & necessity of weak fairness: (1) for every start time there exists 
 
 ---
 
-#### `cluster-all-commit-liveness` — **Universal (∀)** · `:ok` (8763ms) · [liveness.jank:L3986](proofs/raft/proof/liveness.jank#L3986)
+#### `cluster-all-commit-liveness` — **Universal (∀)** · `:ok` (9207ms) · [liveness.jank:L3986](proofs/raft/proof/liveness.jank#L3986)
 
 Bounded Full-Cluster Commit Liveness for the real raft.server: in any non-empty cluster of distinct, real ids (neither -1 nor 0), for any client command cmd, there exists a crash-free schedule of at most 3 * |ids| + 2 actions after which every node in the cluster has committed cmd at index 1.
 
@@ -1275,7 +1277,7 @@ Bounded Full-Cluster Commit Liveness for the real raft.server: in any non-empty 
 
 ---
 
-#### `dyn-add-peer-liveness` — **Universal (∀)** · `:ok` (11986ms) · [membership_liveness.jank:L3391](proofs/raft/proof/membership_liveness.jank#L3391)
+#### `dyn-add-peer-liveness` — **Universal (∀)** · `:ok` (12922ms) · [membership_liveness.jank:L3391](proofs/raft/proof/membership_liveness.jank#L3391)
 
 Bounded Dynamic Add-Peer Liveness over the real raft.server: from any valid initial cluster init-ids (size N >= 1) and valid standby server new-id not in init-ids, a crash-free schedule of length <= 4*N + 6 elects a leader, commits a term-1 entry, appends the add-peer configuration change, commits the grown configuration (conj init-ids new-id) at index 2, and brings new-id into that configuration with commit-index >= 2.
 
@@ -1326,7 +1328,7 @@ Bounded Dynamic Add-Peer Liveness over the real raft.server: from any valid init
 
 ---
 
-#### `dyn-remove-peer-liveness` — **Universal (∀)** · `:ok` (73950ms) · [membership_liveness.jank:L2183](proofs/raft/proof/membership_liveness.jank#L2183)
+#### `dyn-remove-peer-liveness` — **Universal (∀)** · `:ok` (75766ms) · [membership_liveness.jank:L2183](proofs/raft/proof/membership_liveness.jank#L2183)
 
 Bounded Dynamic Remove-Peer Liveness over the real raft.server: from any valid cluster (conj base-ids rem-id) with |base-ids| = M >= 1, a crash-free schedule of length <= 3*M + 6 elects a leader, commits a term-1 entry, appends the remove-peer configuration change, and commits base-ids at index 2.
 
@@ -1381,7 +1383,7 @@ Bounded Dynamic Remove-Peer Liveness over the real raft.server: from any valid c
 
 Universal (`∀`) proofs directly on real imperative `raft.durable`, `raft.tls`, `raft.tcp`, `raft.bin`, `raft.wal`, and `raft.wire` code under ALL adversarial OS/OpenSSL return codes and forged packets.
 
-#### `real-append-raw-bytes-whole-stack-safety` — **Universal (∀)** · `:ok` (612ms) · [imperative_stack_safety.jank:L282](proofs/raft/proof/imperative_stack_safety.jank#L282)
+#### `real-append-raw-bytes-whole-stack-safety` — **Universal (∀)** · `:ok` (226ms) · [imperative_stack_safety.jank:L283](proofs/raft/proof/imperative_stack_safety.jank#L283)
 
 WHOLE-STACK PROOF on the REAL raft.durable/append-raw-bytes! code: For ALL adversarial POSIX return codes (open, write, fsync):
 1. Zero FD leaks: open-fds is ALWAYS 0 after return.
@@ -1402,7 +1404,7 @@ WHOLE-STACK PROOF on the REAL raft.durable/append-raw-bytes! code: For ALL adver
 
 ---
 
-#### `real-write-atomic-bytes-whole-stack-safety` — **Universal (∀)** · `:ok` (48720ms) · [imperative_stack_safety.jank:L232](proofs/raft/proof/imperative_stack_safety.jank#L232)
+#### `real-write-atomic-bytes-whole-stack-safety` — **Universal (∀)** · `:ok` (42054ms) · [imperative_stack_safety.jank:L233](proofs/raft/proof/imperative_stack_safety.jank#L233)
 
 WHOLE-STACK PROOF on the REAL raft.durable/write-atomic-bytes! code: For ALL adversarial POSIX return codes (open, write, fsync, rename, sync-dir):
 1. Zero FD leaks: open-fds is ALWAYS 0 after return.
@@ -1435,7 +1437,7 @@ WHOLE-STACK PROOF on the REAL raft.durable/write-atomic-bytes! code: For ALL adv
 
 ---
 
-#### `real-tls-handshake-gate-whole-stack-safety` — **Universal (∀)** · `:ok` (5650ms) · [imperative_stack_safety.jank:L1211](proofs/raft/proof/imperative_stack_safety.jank#L1211)
+#### `real-tls-handshake-gate-whole-stack-safety` — **Universal (∀)** · `:ok` (439ms) · [imperative_stack_safety.jank:L1215](proofs/raft/proof/imperative_stack_safety.jank#L1215)
 
 WHOLE-STACK PROOF on REAL raft.tls/connect!, poll!, flush!, failed?, close! (Bug #17): For ALL adversarial OpenSSL handshake outcomes hs-rc != 1:
 1. If hs-rc = 0 (WANT_READ/WANT_WRITE): ZERO SSL_write/SSL_read calls occur (app-io = 0).
@@ -1471,7 +1473,7 @@ WHOLE-STACK PROOF on REAL raft.tls/connect!, poll!, flush!, failed?, close! (Bug
 
 ---
 
-#### `real-tcp-send-frame-whole-stack-safety` — **Universal (∀)** · `:ok` (519ms) · [imperative_stack_safety.jank:L784](proofs/raft/proof/imperative_stack_safety.jank#L784)
+#### `real-tcp-send-frame-whole-stack-safety` — **Universal (∀)** · `:ok` (428ms) · [imperative_stack_safety.jank:L787](proofs/raft/proof/imperative_stack_safety.jank#L787)
 
 WHOLE-STACK PROOF on REAL raft.tcp/make-len-prefix and raft.tcp/send-all-bounded!: For ALL adversarial POSIX send() outcomes (error < 0, EAGAIN+timeout = 0, success > 0):
 1. ZERO byte-buffer leaks from make-len-prefix (otherwise sentinel -999 fails).
@@ -1487,7 +1489,7 @@ WHOLE-STACK PROOF on REAL raft.tcp/make-len-prefix and raft.tcp/send-all-bounded
 
 <details><summary>Inspect exact assertion & harness code called above (1 helper: `expected-tcp-send-rc`)</summary>
 
-**`raft.proof.imperative-stack-safety/expected-tcp-send-rc`** ([imperative_stack_safety.jank:L777](proofs/raft/proof/imperative_stack_safety.jank#L777))
+**`raft.proof.imperative-stack-safety/expected-tcp-send-rc`** ([imperative_stack_safety.jank:L780](proofs/raft/proof/imperative_stack_safety.jank#L780))
 ```clojure
 (defn expected-tcp-send-rc [send-rc]
   (cond
@@ -1516,7 +1518,7 @@ WHOLE-STACK PROOF on REAL raft.tcp/make-len-prefix and raft.tcp/send-all-bounded
 
 ---
 
-#### `real-bin-reader-whole-stack-safety` — **Universal (∀)** · `:ok` (3640ms) · [imperative_stack_safety.jank:L498](proofs/raft/proof/imperative_stack_safety.jank#L498)
+#### `real-bin-reader-whole-stack-safety` — **Universal (∀)** · `:ok` (2017ms) · [imperative_stack_safety.jank:L499](proofs/raft/proof/imperative_stack_safety.jank#L499)
 
 WHOLE-STACK PROOF on the REAL raft.bin/rd-u8!, rd-u16!, rd-u32!, rd-i64!, rd-str!, and read-u32-at imperative functions: For ALL reader opcodes op, sizes sz (<= 1000000), positions pos, initial err flags, and requested string lengths req-n:
 1. ZERO out-of-bounds byte/slice accesses (oob = 0) on every reader operation.
@@ -1539,7 +1541,7 @@ WHOLE-STACK PROOF on the REAL raft.bin/rd-u8!, rd-u16!, rd-u32!, rd-i64!, rd-str
 
 ---
 
-#### `transport-auth-dispatch-safety` — **Universal (∀)** · `:ok` (1451ms) · [transport_safety.jank:L248](proofs/raft/proof/transport_safety.jank#L248)
+#### `transport-auth-dispatch-safety` — **Universal (∀)** · `:ok` (1311ms) · [transport_safety.jank:L248](proofs/raft/proof/transport_safety.jank#L248)
 
 Authenticated transport dispatch safety: any batch of unauthorized, oversized, malformed, or spoofed wire frames leaves RaftState identically unchanged.
 
@@ -1559,7 +1561,7 @@ Authenticated transport dispatch safety: any batch of unauthorized, oversized, m
 
 ---
 
-#### `wire-forged-token-rejected` — **Universal (∀)** · `:ok` (1506ms) · [transport_safety.jank:L155](proofs/raft/proof/transport_safety.jank#L155)
+#### `wire-forged-token-rejected` — **Universal (∀)** · `:ok` (1277ms) · [transport_safety.jank:L155](proofs/raft/proof/transport_safety.jank#L155)
 
 When cluster authentication is enabled (expected-token != 0), any frame with a different token fails verify-envelope and leaves RaftState untouched.
 
@@ -1582,7 +1584,7 @@ When cluster authentication is enabled (expected-token != 0), any frame with a d
 
 ---
 
-#### `wal-append-crash-recovery` — **Universal (∀)** · `:ok` (9589ms) · [storage_safety.jank:L362](proofs/raft/proof/storage_safety.jank#L362)
+#### `wal-append-crash-recovery` — **Universal (∀)** · `:ok` (8156ms) · [storage_safety.jank:L362](proofs/raft/proof/storage_safety.jank#L362)
 
 Appending an encoded WAL record, fsyncing it, and suffering any torn-tail crash recovers the exact state obtained by applying that record.
 
@@ -1613,7 +1615,7 @@ Appending an encoded WAL record, fsyncing it, and suffering any torn-tail crash 
 
 ---
 
-#### `posix-disk-crash-safety` — **Universal (∀)** · `:ok` (1522ms) · [storage_safety.jank:L400](proofs/raft/proof/storage_safety.jank#L400)
+#### `posix-disk-crash-safety` — **Universal (∀)** · `:ok` (1281ms) · [storage_safety.jank:L400](proofs/raft/proof/storage_safety.jank#L400)
 
 Under POSIX disk crashes (dropping un-fsync'd dirty WAL writes, appending any torn/corrupt tail plus garbage, and crashing either before or after atomic snapshot rename), recovery always yields either the exact pre-crash durable state or (when a snapshot rename was in flight) the exact new snapshot state.
 
@@ -1687,7 +1689,7 @@ All remaining proved Raft theorems (not already featured in Section 1), organize
 
 <details><summary>Expand all 6 theorems in 2.1 Remaining Distributed Consensus, Crash, Commit & Liveness Proofs</summary>
 
-#### `cluster-leader-append-only` — **Universal (∀)** · `:ok` (10694ms) · [entries_safety.jank:L2532](proofs/raft/proof/entries_safety.jank#L2532)
+#### `cluster-leader-append-only` — **Universal (∀)** · `:ok` (11192ms) · [entries_safety.jank:L2532](proofs/raft/proof/entries_safety.jank#L2532)
 
 Raft's Leader Append-Only, for the real raft.server: in a cluster of distinct, real ids, after any actions and any more actions (fewer than i32max in all), a node that leads one term at both points still holds every entry of its log from the first.
 
@@ -1718,7 +1720,7 @@ Raft's Leader Append-Only, for the real raft.server: in a cluster of distinct, r
 
 ---
 
-#### `cluster-unique-entries` — **Universal (∀)** · `:ok` (11695ms) · [entries_safety.jank:L2311](proofs/raft/proof/entries_safety.jank#L2311)
+#### `cluster-unique-entries` — **Universal (∀)** · `:ok` (11417ms) · [entries_safety.jank:L2311](proofs/raft/proof/entries_safety.jank#L2311)
 
 One entry per term and index, for the real raft.server: in a cluster of distinct, real ids, through any deliveries, timeouts, client commands and crashes (runs shorter than i32max actions), two entries with the same term and index, in any logs or messages, are the same entry.
 
@@ -1760,7 +1762,7 @@ One entry per term and index, for the real raft.server: in a cluster of distinct
 
 ---
 
-#### `cluster-commit-liveness` — **Universal (∀)** · `:ok` (7598ms) · [liveness.jank:L3226](proofs/raft/proof/liveness.jank#L3226)
+#### `cluster-commit-liveness` — **Universal (∀)** · `:ok` (8305ms) · [liveness.jank:L3226](proofs/raft/proof/liveness.jank#L3226)
 
 Bounded Commit Liveness for the real raft.server: in any non-empty cluster of distinct, real ids (neither -1 nor 0), for any client command cmd, there exists a crash-free schedule of at most 2 * |ids| + 2 actions after which the leader has committed cmd at index 1.
 
@@ -1803,7 +1805,7 @@ Bounded Commit Liveness for the real raft.server: in any non-empty cluster of di
 
 ---
 
-#### `cluster-election-liveness` — **Universal (∀)** · `:ok` (67276ms) · [liveness.jank:L1548](proofs/raft/proof/liveness.jank#L1548)
+#### `cluster-election-liveness` — **Universal (∀)** · `:ok` (82490ms) · [liveness.jank:L1548](proofs/raft/proof/liveness.jank#L1548)
 
 Bounded Election Liveness for the real raft.server: in any non-empty cluster of distinct, real ids (neither -1 nor 0), there exists a crash-free schedule of at most |ids| + 1 actions after which the cluster has a leader.
 
@@ -1846,7 +1848,7 @@ Bounded Election Liveness for the real raft.server: in any non-empty cluster of 
 
 ---
 
-#### `cluster-one-sender` — **Universal (∀)** · `:ok` (6601ms) · [servers_safety.jank:L2099](proofs/raft/proof/servers_safety.jank#L2099)
+#### `cluster-one-sender` — **Universal (∀)** · `:ok` (6600ms) · [servers_safety.jank:L2099](proofs/raft/proof/servers_safety.jank#L2099)
 
 One leader per term, as the network sees it: for the real raft.server, in a cluster of distinct, real ids, through any deliveries, timeouts, client commands and crashes, every AppendEntries of a term was sent by one node.
 
@@ -1886,7 +1888,7 @@ One leader per term, as the network sees it: for the real raft.server, in a clus
 
 ---
 
-#### `log-safety` — **Universal (∀)** · `:ok` (4990ms) · [log_safety.jank:L656](proofs/raft/proof/log_safety.jank#L656)
+#### `log-safety` — **Universal (∀)** · `:ok` (5078ms) · [log_safety.jank:L656](proofs/raft/proof/log_safety.jank#L656)
 
 Raft §5.3 on a follower: an AppendEntries that conflicts with nothing removes no entry of a valid log, committed or not.
 
@@ -1923,7 +1925,7 @@ Raft §5.3 on a follower: an AppendEntries that conflicts with nothing removes n
 
 <details><summary>Expand all 3 theorems in 2.2 Remaining Dynamic Membership & Joint Consensus Proofs</summary>
 
-#### `dyn-cluster-commands-safety` — **Universal (∀)** · `:ok` (27576ms) · [membership_safety.jank:L8793](proofs/raft/proof/membership_safety.jank#L8793)
+#### `dyn-cluster-commands-safety` — **Universal (∀)** · `:ok` (27986ms) · [membership_safety.jank:L8793](proofs/raft/proof/membership_safety.jank#L8793)
 
 Dynamic Committed Commands Safety over the real raft.server: every two nodes' committed state-machine command histories (excluding config entries, across snapshots and membership changes) agree on their common prefix.
 
@@ -1959,7 +1961,7 @@ Dynamic Committed Commands Safety over the real raft.server: every two nodes' co
 
 ---
 
-#### `dyn-cluster-log-matching` — **Universal (∀)** · `:ok` (27365ms) · [membership_safety.jank:L8766](proofs/raft/proof/membership_safety.jank#L8766)
+#### `dyn-cluster-log-matching` — **Universal (∀)** · `:ok` (28464ms) · [membership_safety.jank:L8766](proofs/raft/proof/membership_safety.jank#L8766)
 
 Dynamic Log Matching over the real raft.server: two retained entries with the same index and term agree on all retained entries up to that index.
 
@@ -2005,7 +2007,7 @@ Dynamic Log Matching over the real raft.server: two retained entries with the sa
 
 ---
 
-#### `dyn-cluster-one-sender` — **Universal (∀)** · `:ok` (26982ms) · [membership_safety.jank:L8757](proofs/raft/proof/membership_safety.jank#L8757)
+#### `dyn-cluster-one-sender` — **Universal (∀)** · `:ok` (28609ms) · [membership_safety.jank:L8757](proofs/raft/proof/membership_safety.jank#L8757)
 
 Dynamic One Sender per Term over the real raft.server: every AppendEntries in a term comes from a single server, even across membership reconfigurations.
 
@@ -2064,7 +2066,7 @@ Dynamic One Sender per Term over the real raft.server: every AppendEntries in a 
 
 <details><summary>Expand all 13 theorems in 2.3 Remaining End-to-End Refinement, Whole-System & Linearizability Proofs</summary>
 
-#### `ref-cluster-and-client-safety` — **Universal (∀)** · `:ok` (5024ms) · [refinement_safety.jank:L195](proofs/raft/proof/refinement_safety.jank#L195)
+#### `ref-cluster-and-client-safety` — **Universal (∀)** · `:ok` (4613ms) · [refinement_safety.jank:L196](proofs/raft/proof/refinement_safety.jank#L196)
 
 REAL raft.cluster/leaders, leader, elect!, replicate!, log-commands, and raft.client/submit!, leader-id.
 
@@ -2087,7 +2089,7 @@ REAL raft.cluster/leaders, leader, elect!, replicate!, log-commands, and raft.cl
 
 ---
 
-#### `raft-whole-system-handle-stale-term-timer` — **Universal (∀)** · `:ok` (1411ms) · [system_safety.jank:L773](proofs/raft/proof/system_safety.jank#L773)
+#### `raft-whole-system-handle-stale-term-timer` — **Universal (∀)** · `:ok` (737ms) · [system_safety.jank:L773](proofs/raft/proof/system_safety.jank#L773)
 
 Bug #22 PROVED DIRECTLY ON REAL `raft.server/handle!`: delivering ANY stale-term `:append-entries` or `:install-snapshot` (`msg.term < st.current-term`) to `raft.server/handle!` NEVER modifies `(:election-deadline server)`.
 
@@ -2108,7 +2110,7 @@ Bug #22 PROVED DIRECTLY ON REAL `raft.server/handle!`: delivering ANY stale-term
 
 ---
 
-#### `ref-core-ops-codec-linearizable-safety` — **Universal (∀)** · `:ok` (5621ms) · [refinement_safety.jank:L158](proofs/raft/proof/refinement_safety.jank#L158)
+#### `ref-core-ops-codec-linearizable-safety` — **Universal (∀)** · `:ok` (5966ms) · [refinement_safety.jank:L159](proofs/raft/proof/refinement_safety.jank#L159)
 
 REAL raft.core/append-client-command, commit?, snapshot, add-peer, remove-peer, raft.ops/can-transfer-leadership?, raft.codec/decode-bin-entries-step, and raft.linearizable/apply-op & candidates.
 
@@ -2151,7 +2153,7 @@ REAL raft.core/append-client-command, commit?, snapshot, add-peer, remove-peer, 
 
 ---
 
-#### `ref-wal-diff-and-records-safety` — **Universal (∀)** · `:ok` (50778ms) · [refinement_safety.jank:L121](proofs/raft/proof/refinement_safety.jank#L121)
+#### `ref-wal-diff-and-records-safety` — **Universal (∀)** · `:ok` (50788ms) · [refinement_safety.jank:L122](proofs/raft/proof/refinement_safety.jank#L122)
 
 REAL raft.wal/term-record, truncate-record, snapshot-record, diff-records, raft.storage/snapshot-commands, and raft.bin constants.
 
@@ -2191,7 +2193,7 @@ REAL raft.wal/term-record, truncate-record, snapshot-record, diff-records, raft.
 
 ---
 
-#### `raft-readindex-kv-linearizable` — **Universal (∀)** · `:ok` (1341ms) · [env_demo.jank:L389](proofs/raft/proof/env_demo.jank#L389)
+#### `raft-readindex-kv-linearizable` — **Universal (∀)** · `:ok` (778ms) · [env_demo.jank:L389](proofs/raft/proof/env_demo.jank#L389)
 
 ReadIndex KV linearizability: any leader whose ReadIndex confirmation passes quorum and current-term-commit checks serves Elle-linearizable KV reads of any key directly from its committed state machine without appending to the log.
 
@@ -2239,7 +2241,7 @@ ReadIndex KV linearizability: any leader whose ReadIndex confirmation passes quo
 
 ---
 
-#### `ref-real-server-metrics-and-client-safety` — **Universal (∀)** · `:ok` (4401ms) · [refinement_safety.jank:L584](proofs/raft/proof/refinement_safety.jank#L584)
+#### `ref-real-server-metrics-and-client-safety` — **Universal (∀)** · `:ok` (3609ms) · [refinement_safety.jank:L585](proofs/raft/proof/refinement_safety.jank#L585)
 
 WHOLE-STACK PROOF on REAL raft.metrics/new-metrics, raft.server/snapshot, raft.server/committed-commands, and raft.client/result:
 1. new-metrics initializes :wal-fsyncs = 0, :rpcs-sent = 0, :node-id = (:id st).
@@ -2267,7 +2269,7 @@ WHOLE-STACK PROOF on REAL raft.metrics/new-metrics, raft.server/snapshot, raft.s
 
 ---
 
-#### `ref-real-tcp-recv-whole-stack-safety` — **Universal (∀)** · `:ok` (14889ms) · [refinement_safety.jank:L325](proofs/raft/proof/refinement_safety.jank#L325)
+#### `ref-real-tcp-recv-whole-stack-safety` — **Universal (∀)** · `:ok` (14817ms) · [refinement_safety.jank:L326](proofs/raft/proof/refinement_safety.jank#L326)
 
 WHOLE-STACK PROOF on REAL raft.tcp/recv! and raft.tcp/sleep!: For ALL adversarial recv status codes != 1 (EAGAIN = 0, EOF/error < 0):
 1. When status-rc = 0 (EAGAIN) on an empty buffer, recv! leaves tcp-dead = false
@@ -2283,10 +2285,10 @@ WHOLE-STACK PROOF on REAL raft.tcp/recv! and raft.tcp/sleep!: For ALL adversaria
     (= (tcp-recv-one-ok? status-rc (run-real-tcp-recv! fd status-rc)) true)))
 ```
 
-- **Real production code verified (12 fns):** `raft.bin` (1), `raft.tcp` (11)
-  <details><summary>Show all 12 real production functions</summary>
+- **Real production code verified (13 fns):** `raft.bin` (1), `raft.tcp` (12)
+  <details><summary>Show all 13 real production functions</summary>
 
-  `raft.bin/pack-u32`, `raft.tcp/close!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/max-frame-bytes`, `raft.tcp/peek-header-len`, `raft.tcp/recv!`, `raft.tcp/sleep!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/valid-frame-len?`
+  `raft.bin/pack-u32`, `raft.tcp/close!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/max-frame-bytes`, `raft.tcp/peek-header-len`, `raft.tcp/recv!`, `raft.tcp/sleep!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/valid-frame-len?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
 - **Assumed C++/OS stubs (6):** `raft_bin_byte_at`, `raft_bin_slice`, `raft_tcp_raw_close`, `raft_tcp_raw_recv`, `raft_tcp_raw_recv_status` (+1 more)
@@ -2302,7 +2304,7 @@ WHOLE-STACK PROOF on REAL raft.tcp/recv! and raft.tcp/sleep!: For ALL adversaria
 
 ---
 
-#### `ref-real-tcp-recv-malformed-header-aborts` — **Universal (∀)** · `:ok` (4296ms) · [refinement_safety.jank:L378](proofs/raft/proof/refinement_safety.jank#L378)
+#### `ref-real-tcp-recv-malformed-header-aborts` — **Universal (∀)** · `:ok` (4391ms) · [refinement_safety.jank:L379](proofs/raft/proof/refinement_safety.jank#L379)
 
 WHOLE-STACK PROOF on REAL `raft.tcp/recv!` (Bug #36 malformed-header DoS fix): When `raft_tcp_raw_recv` delivers a 4-byte malformed header (`hlen = -1 < 1`) with `status-rc = 1` (more attacker data available), `recv!` immediately aborts on the next check (`tcp-dead = true`, returns "", `calls = 1`) instead of buffering up to 4 MiB.
 
@@ -2312,17 +2314,17 @@ WHOLE-STACK PROOF on REAL `raft.tcp/recv!` (Bug #36 malformed-header DoS fix): W
   (= (run-real-tcp-recv-malformed! fd) true))
 ```
 
-- **Real production code verified (11 fns):** `raft.bin` (1), `raft.tcp` (10)
-  <details><summary>Show all 11 real production functions</summary>
+- **Real production code verified (12 fns):** `raft.bin` (1), `raft.tcp` (11)
+  <details><summary>Show all 12 real production functions</summary>
 
-  `raft.bin/pack-u32`, `raft.tcp/close!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/max-frame-bytes`, `raft.tcp/peek-header-len`, `raft.tcp/recv!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/valid-frame-len?`
+  `raft.bin/pack-u32`, `raft.tcp/close!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/max-frame-bytes`, `raft.tcp/peek-header-len`, `raft.tcp/recv!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/valid-frame-len?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
 - **Assumed C++/OS stubs (5):** `raft_bin_byte_at`, `raft_bin_slice`, `raft_tcp_raw_close`, `raft_tcp_raw_recv`, `raft_tcp_raw_recv_status`
 
 ---
 
-#### `raft-kv-cross-node-linearizable` — **Universal (∀)** · `:ok` (1319ms) · [env_demo.jank:L358](proofs/raft/proof/env_demo.jank#L358)
+#### `raft-kv-cross-node-linearizable` — **Universal (∀)** · `:ok` (872ms) · [env_demo.jank:L358](proofs/raft/proof/env_demo.jank#L358)
 
 Cross-node Raft KV linearizability: for any two Raft nodes whose committed command logs agree on their common prefix n (proved universally for the real raft.server across crashes, snapshots, and dynamic membership changes by dyn-cluster-commands-safety), both nodes hold identical KV maps at prefix n, and any KV read served by node 1 is Elle-linearizable against node 2's committed write history.
 
@@ -2373,7 +2375,7 @@ Cross-node Raft KV linearizability: for any two Raft nodes whose committed comma
 
 ---
 
-#### `elle-replay-sound` — **Universal (∀)** · `:ok` (995ms) · [env_demo.jank:L328](proofs/raft/proof/env_demo.jank#L328)
+#### `elle-replay-sound` — **Universal (∀)** · `:ok` (704ms) · [env_demo.jank:L328](proofs/raft/proof/env_demo.jank#L328)
 
 Elle rw-register linearizability soundness: for any Raft committed command sequence `cmds` and any key `k`, executing the committed writes followed by a KV read at `k` always yields a valid linearizable Elle history.
 
@@ -2409,7 +2411,7 @@ Elle rw-register linearizability soundness: for any Raft committed command seque
 
 ---
 
-#### `env-preset-hierarchy` — **Universal (∀)** · `:ok` (1185ms) · [env_demo.jank:L158](proofs/raft/proof/env_demo.jank#L158)
+#### `env-preset-hierarchy` — **Universal (∀)** · `:ok` (932ms) · [env_demo.jank:L158](proofs/raft/proof/env_demo.jank#L158)
 
 Composable fault-profile lattice: ideal <= lossy-network <= crash-stop <= adversarial; compose is an upper bound; adversarial subsumes every profile.
 
@@ -2482,7 +2484,7 @@ Composable fault-profile lattice: ideal <= lossy-network <= crash-stop <= advers
 
 ---
 
-#### `env-trace-admissible-monotone` — **Universal (∀)** · `:ok` (972ms) · [env_demo.jank:L254](proofs/raft/proof/env_demo.jank#L254)
+#### `env-trace-admissible-monotone` — **Universal (∀)** · `:ok` (835ms) · [env_demo.jank:L254](proofs/raft/proof/env_demo.jank#L254)
 
 Monotone environment subsumption: any execution trace admissible under a weaker fault profile is also admissible under any stronger profile (hence under adversarial).
 
@@ -2522,7 +2524,7 @@ Monotone environment subsumption: any execution trace admissible under a weaker 
 
 ---
 
-#### `ref-real-transport-mem-backoff-close-safety` — **Concrete Scenario (0 inputs)** · `:ok` (4928ms) · [refinement_safety.jank:L497](proofs/raft/proof/refinement_safety.jank#L497)
+#### `ref-real-transport-mem-backoff-close-safety` — **Concrete Scenario (0 inputs)** · `:ok` (4949ms) · [refinement_safety.jank:L498](proofs/raft/proof/refinement_safety.jank#L498)
 
 WHOLE-STACK PROOF on REAL raft.transport/record-backoff!, evict-client!, backoff-delay-ms, and raft.server/default-clock:
 1. default-clock converts nanoseconds to milliseconds (1000000000 -> 1000).
@@ -2535,10 +2537,10 @@ WHOLE-STACK PROOF on REAL raft.transport/record-backoff!, evict-client!, backoff
   (= (transport-backoff-close-ok? (run-real-transport-backoff-and-evict!)) true))
 ```
 
-- **Real production code verified (10 fns):** `raft.server` (1), `raft.tcp` (3), `raft.tls` (3), `raft.transport` (3)
-  <details><summary>Show all 10 real production functions</summary>
+- **Real production code verified (11 fns):** `raft.server` (1), `raft.tcp` (4), `raft.tls` (3), `raft.transport` (3)
+  <details><summary>Show all 11 real production functions</summary>
 
-  `raft.server/default-clock`, `raft.tcp/close!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tls/close!`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.transport/backoff-delay-ms`, `raft.transport/evict-client!`, `raft.transport/record-backoff!`
+  `raft.server/default-clock`, `raft.tcp/close!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tls/close!`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.transport/backoff-delay-ms`, `raft.transport/evict-client!`, `raft.transport/record-backoff!`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
 - **Assumed C++/OS stubs (3):** `current_time`, `raft_tcp_raw_close`, `raft_tls_raw_close`
@@ -2551,7 +2553,7 @@ WHOLE-STACK PROOF on REAL raft.transport/record-backoff!, evict-client!, backoff
 
 <details><summary>Expand all 15 theorems in 2.4 Wire Protocol, Authentication, Transport & Binary Codec Proofs</summary>
 
-#### `wire-oversized-rejected` — **Universal (∀)** · `:ok` (1854ms) · [transport_safety.jank:L138](proofs/raft/proof/transport_safety.jank#L138)
+#### `wire-oversized-rejected` — **Universal (∀)** · `:ok` (1696ms) · [transport_safety.jank:L138](proofs/raft/proof/transport_safety.jank#L138)
 
 Frames with byte-len <= 0 or byte-len > max-frame-bytes (4 MiB) fail verify-envelope and leave RaftState untouched.
 
@@ -2573,7 +2575,7 @@ Frames with byte-len <= 0 or byte-len > max-frame-bytes (4 MiB) fail verify-enve
 
 ---
 
-#### `wire-spoofed-recipient-rejected` — **Universal (∀)** · `:ok` (1478ms) · [transport_safety.jank:L183](proofs/raft/proof/transport_safety.jank#L183)
+#### `wire-spoofed-recipient-rejected` — **Universal (∀)** · `:ok` (1325ms) · [transport_safety.jank:L183](proofs/raft/proof/transport_safety.jank#L183)
 
 Any frame whose envelope recipient or inner RPC :to does not match the receiving node's :id fails verify-envelope and leaves RaftState untouched.
 
@@ -2596,7 +2598,7 @@ Any frame whose envelope recipient or inner RPC :to does not match the receiving
 
 ---
 
-#### `wire-spoofed-sender-rejected` — **Universal (∀)** · `:ok` (1470ms) · [transport_safety.jank:L169](proofs/raft/proof/transport_safety.jank#L169)
+#### `wire-spoofed-sender-rejected` — **Universal (∀)** · `:ok` (1271ms) · [transport_safety.jank:L169](proofs/raft/proof/transport_safety.jank#L169)
 
 Any frame from a non-member or whose envelope sender disagrees with the inner RPC :from field fails verify-envelope and leaves RaftState untouched.
 
@@ -2619,7 +2621,7 @@ Any frame from a non-member or whose envelope sender disagrees with the inner RP
 
 ---
 
-#### `codec-malformed-rejected` — **Universal (∀)** · `:ok` (1720ms) · [codec_safety.jank:L412](proofs/raft/proof/codec_safety.jank#L412)
+#### `codec-malformed-rejected` — **Universal (∀)** · `:ok` (1400ms) · [codec_safety.jank:L412](proofs/raft/proof/codec_safety.jank#L412)
 
 Any byte vector shorter than the 6-byte header, larger than 4 MiB, or with invalid magic byte 0 is rejected cleanly (:ok = false) by every binary decoder.
 
@@ -2646,7 +2648,7 @@ Any byte vector shorter than the 6-byte header, larger than 4 MiB, or with inval
 
 ---
 
-#### `codec-wal-records-roundtrip` — **Universal (∀)** · `:ok` (2020ms) · [codec_safety.jank:L373](proofs/raft/proof/codec_safety.jank#L373)
+#### `codec-wal-records-roundtrip` — **Universal (∀)** · `:ok` (1781ms) · [codec_safety.jank:L373](proofs/raft/proof/codec_safety.jank#L373)
 
 Binary WAL vote (18B), commit (14B), and entry (30B) records have fixed O(1) byte sizes and round-trip losslessly for all 64-bit terms/indices/commands.
 
@@ -2679,7 +2681,7 @@ Binary WAL vote (18B), commit (14B), and entry (30B) records have fixed O(1) byt
 
 ---
 
-#### `codec-append-resp-roundtrip` — **Universal (∀)** · `:ok` (1937ms) · [codec_safety.jank:L296](proofs/raft/proof/codec_safety.jank#L296)
+#### `codec-append-resp-roundtrip` — **Universal (∀)** · `:ok` (1691ms) · [codec_safety.jank:L296](proofs/raft/proof/codec_safety.jank#L296)
 
 AppendEntriesResponse binary RPC encodes to exactly 31 bytes and round-trips losslessly.
 
@@ -2706,7 +2708,7 @@ AppendEntriesResponse binary RPC encodes to exactly 31 bytes and round-trips los
 
 ---
 
-#### `codec-vote-resp-roundtrip` — **Universal (∀)** · `:ok` (1668ms) · [codec_safety.jank:L264](proofs/raft/proof/codec_safety.jank#L264)
+#### `codec-vote-resp-roundtrip` — **Universal (∀)** · `:ok` (1510ms) · [codec_safety.jank:L264](proofs/raft/proof/codec_safety.jank#L264)
 
 RequestVoteResponse binary RPC encodes to exactly 23 bytes and round-trips losslessly.
 
@@ -2732,7 +2734,7 @@ RequestVoteResponse binary RPC encodes to exactly 23 bytes and round-trips lossl
 
 ---
 
-#### `codec-vote-req-roundtrip` — **Universal (∀)** · `:ok` (1837ms) · [codec_safety.jank:L240](proofs/raft/proof/codec_safety.jank#L240)
+#### `codec-vote-req-roundtrip` — **Universal (∀)** · `:ok` (1580ms) · [codec_safety.jank:L240](proofs/raft/proof/codec_safety.jank#L240)
 
 RequestVote binary RPC encodes to exactly 38 bytes and round-trips losslessly.
 
@@ -2760,7 +2762,7 @@ RequestVote binary RPC encodes to exactly 38 bytes and round-trips losslessly.
 
 ---
 
-#### `codec-append-req-exact-size` — **Universal (∀)** · `:ok` (1022ms) · [codec_safety.jank:L354](proofs/raft/proof/codec_safety.jank#L354)
+#### `codec-append-req-exact-size` — **Universal (∀)** · `:ok` (693ms) · [codec_safety.jank:L354](proofs/raft/proof/codec_safety.jank#L354)
 
 AppendEntries binary encoding has exact linear byte length 50 + 24 * |entries| (a heartbeat with 0 entries is exactly 50 bytes).
 
@@ -2780,7 +2782,7 @@ AppendEntries binary encoding has exact linear byte length 50 + 24 * |entries| (
 
 ---
 
-#### `wire-envelope-roundtrip` — **Universal (∀)** · `:ok` (916ms) · [transport_safety.jank:L119](proofs/raft/proof/transport_safety.jank#L119)
+#### `wire-envelope-roundtrip` — **Universal (∀)** · `:ok` (764ms) · [transport_safety.jank:L119](proofs/raft/proof/transport_safety.jank#L119)
 
 Encoding a valid Raft message from a known peer with valid size and matching token always passes wire/verify-envelope.
 
@@ -2808,7 +2810,7 @@ Encoding a valid Raft message from a known peer with valid size and matching tok
 
 ---
 
-#### `codec-entry-roundtrip` — **Universal (∀)** · `:ok` (1550ms) · [codec_safety.jank:L218](proofs/raft/proof/codec_safety.jank#L218)
+#### `codec-entry-roundtrip` — **Universal (∀)** · `:ok` (922ms) · [codec_safety.jank:L218](proofs/raft/proof/codec_safety.jank#L218)
 
 Every binary Raft log entry encodes to exactly 24 bytes and round-trips losslessly for all 64-bit terms, indices, and commands.
 
@@ -2830,7 +2832,7 @@ Every binary Raft log entry encodes to exactly 24 bytes and round-trips lossless
 
 ---
 
-#### `codec-linear-time-progress` — **Universal (∀)** · `:ok` (1355ms) · [codec_safety.jank:L446](proofs/raft/proof/codec_safety.jank#L446)
+#### `codec-linear-time-progress` — **Universal (∀)** · `:ok` (959ms) · [codec_safety.jank:L446](proofs/raft/proof/codec_safety.jank#L446)
 
 Every successful binary entry decode consumes strictly 24 bytes within the buffer bounds (next = off + 24 <= |bs|), guaranteeing single-pass O(|bs|) decoding with at most |bs|/24 steps and zero parser-DoS loops.
 
@@ -2847,7 +2849,7 @@ Every successful binary entry decode consumes strictly 24 bytes within the buffe
 
 ---
 
-#### `codec-u32-roundtrip` — **Universal (∀)** · `:ok` (856ms) · [codec_safety.jank:L190](proofs/raft/proof/codec_safety.jank#L190)
+#### `codec-u32-roundtrip` — **Universal (∀)** · `:ok` (745ms) · [codec_safety.jank:L190](proofs/raft/proof/codec_safety.jank#L190)
 
 Big-endian u32 binary encoding is 4 bytes and round-trips exactly for all x < 2^32.
 
@@ -2864,7 +2866,7 @@ Big-endian u32 binary encoding is 4 bytes and round-trips exactly for all x < 2^
 
 ---
 
-#### `codec-u64-roundtrip` — **Universal (∀)** · `:ok` (1229ms) · [codec_safety.jank:L202](proofs/raft/proof/codec_safety.jank#L202)
+#### `codec-u64-roundtrip` — **Universal (∀)** · `:ok` (881ms) · [codec_safety.jank:L202](proofs/raft/proof/codec_safety.jank#L202)
 
 Big-endian u64 binary encoding is 8 bytes and round-trips exactly for all x < 2^64.
 
@@ -2881,7 +2883,7 @@ Big-endian u64 binary encoding is 8 bytes and round-trips exactly for all x < 2^
 
 ---
 
-#### `transport-wire-wal-magic-agree` — **Concrete Scenario (0 inputs)** · `:ok` (651ms) · [transport_safety.jank:L256](proofs/raft/proof/transport_safety.jank#L256)
+#### `transport-wire-wal-magic-agree` — **Concrete Scenario (0 inputs)** · `:ok` (551ms) · [transport_safety.jank:L256](proofs/raft/proof/transport_safety.jank#L256)
 
 Cross-module seam (Bug #19): `raft.wire/wire-magic` and `raft.wal/wal-magic` both equal 0x52414654 (ASCII 'RAFT' = 1380009556), matching `raft.bin`.
 
@@ -2903,7 +2905,7 @@ Cross-module seam (Bug #19): `raft.wire/wire-magic` and `raft.wal/wal-magic` bot
 
 <details><summary>Expand all 38 theorems in 2.5 Production Ops, PreVote, Snapshots, Server Extensions & Performance Bounds</summary>
 
-#### `server-ext-promote-and-batch-safety` — **Universal (∀)** · `:ok` (1174ms) · [server_ext_safety.jank:L134](proofs/raft/proof/server_ext_safety.jank#L134)
+#### `server-ext-promote-and-batch-safety` — **Universal (∀)** · `:ok` (754ms) · [server_ext_safety.jank:L134](proofs/raft/proof/server_ext_safety.jank#L134)
 
 promote-learner! and submit-batch! on a leader preserve current-term, voted-for, and role, keeping single-node vote safety intact across learner promotions and batched client appends.
 
@@ -2924,7 +2926,7 @@ promote-learner! and submit-batch! on a leader preserve current-term, voted-for,
 
 ---
 
-#### `learner-quorum-and-promotion-safety` — **Universal (∀)** · `:ok` (973ms) · [ops_safety.jank:L137](proofs/raft/proof/ops_safety.jank#L137)
+#### `learner-quorum-and-promotion-safety` — **Universal (∀)** · `:ok` (893ms) · [ops_safety.jank:L137](proofs/raft/proof/ops_safety.jank#L137)
 
 Learner promotion safety: learners never modify voting :peers or quorum until promotion, and promotion succeeds only when the learner is registered, caught up to :commit-index, and satisfies §4.1 `core/can-add-peer?`.
 
@@ -2952,7 +2954,7 @@ Learner promotion safety: learners never modify voting :peers or quorum until pr
 
 ---
 
-#### `append-batch-safety` — **Universal (∀)** · `:ok` (1015ms) · [ops_safety.jank:L210](proofs/raft/proof/ops_safety.jank#L210)
+#### `append-batch-safety` — **Universal (∀)** · `:ok` (891ms) · [ops_safety.jank:L210](proofs/raft/proof/ops_safety.jank#L210)
 
 Batched command appends on a leader preserve :role, :current-term, and :voted-for, and append exactly |cmds| entries.
 
@@ -2975,7 +2977,7 @@ Batched command appends on a leader preserve :role, :current-term, and :voted-fo
 
 ---
 
-#### `read-index-and-prevote-zero-writes` — **Universal (∀)** · `:ok` (1307ms) · [perf_bounds.jank:L375](proofs/raft/proof/perf_bounds.jank#L375)
+#### `read-index-and-prevote-zero-writes` — **Universal (∀)** · `:ok` (630ms) · [perf_bounds.jank:L375](proofs/raft/proof/perf_bounds.jank#L375)
 
 Performance / write-amplification bound: PreVote handling never mutates RaftState (0 log appends, 0 term bumps, 0 WAL writes), and ReadIndex serves linearizable reads purely from memory without appending to the log.
 
@@ -2997,7 +2999,7 @@ Performance / write-amplification bound: PreVote handling never mutates RaftStat
 
 ---
 
-#### `chunked-snapshot-reassembly-safety` — **Universal (∀)** · `:ok` (1223ms) · [prod_features_safety.jank:L257](proofs/raft/proof/prod_features_safety.jank#L257)
+#### `chunked-snapshot-reassembly-safety` — **Universal (∀)** · `:ok` (1133ms) · [prod_features_safety.jank:L257](proofs/raft/proof/prod_features_safety.jank#L257)
 
 Streaming a snapshot in two consecutive chunks (offset=0 done=false, then offset=|c1| done=true) keeps state unchanged on the partial chunk and installs the exact same RaftState on completion as single-shot install-snapshot-state over c1 ++ c2.
 
@@ -3042,7 +3044,7 @@ Streaming a snapshot in two consecutive chunks (offset=0 done=false, then offset
 
 ---
 
-#### `server-ext-snapshot-chunk-safety` — **Universal (∀)** · `:ok` (1320ms) · [server_ext_safety.jank:L95](proofs/raft/proof/server_ext_safety.jank#L95)
+#### `server-ext-snapshot-chunk-safety` — **Universal (∀)** · `:ok` (846ms) · [server_ext_safety.jank:L95](proofs/raft/proof/server_ext_safety.jank#L95)
 
 handle-ext! :install-snapshot-chunk leaves RaftState untouched while buffering incomplete chunks (:installed = false), and never decreases current-term or commit-index when installing the final chunk.
 
@@ -3064,7 +3066,7 @@ handle-ext! :install-snapshot-chunk leaves RaftState untouched while buffering i
 
 ---
 
-#### `timeout-now-vote-safety` — **Universal (∀)** · `:ok` (1207ms) · [ops_safety.jank:L91](proofs/raft/proof/ops_safety.jank#L91)
+#### `timeout-now-vote-safety` — **Universal (∀)** · `:ok` (1101ms) · [ops_safety.jank:L91](proofs/raft/proof/ops_safety.jank#L91)
 
 Ongaro PhD §3.10 TimeoutNow safety (hardened for Bug #40): handling a TimeoutNow RPC either leaves RaftState unchanged or (only for an active follower matching :to) advances :current-term strictly above both old term and msg.term (= max(current-term, msg.term) + 1), votes for self, and keeps :log unchanged.
 
@@ -3092,7 +3094,7 @@ Ongaro PhD §3.10 TimeoutNow safety (hardened for Bug #40): handling a TimeoutNo
 
 ---
 
-#### `server-ext-timeout-now-crash-safety` — **Universal (∀)** · `:ok` (1071ms) · [server_ext_safety.jank:L68](proofs/raft/proof/server_ext_safety.jank#L68)
+#### `server-ext-timeout-now-crash-safety` — **Universal (∀)** · `:ok` (666ms) · [server_ext_safety.jank:L68](proofs/raft/proof/server_ext_safety.jank#L68)
 
 handle-ext! :timeout-now (Bug #40 hardened) never decreases current-term, never changes voted-for within the same term (when advancing term it sets current-term = max(current-term, msg.term) + 1 > current-term and votes only for itself), and leaves log and commit-index intact.
 
@@ -3119,7 +3121,7 @@ handle-ext! :timeout-now (Bug #40 hardened) never decreases current-term, never 
 
 ---
 
-#### `server-ext-all-rpc-constructors-valid-on-wire` — **Universal (∀)** · `:ok` (948ms) · [server_ext_safety.jank:L152](proofs/raft/proof/server_ext_safety.jank#L152)
+#### `server-ext-all-rpc-constructors-valid-on-wire` — **Universal (∀)** · `:ok` (724ms) · [server_ext_safety.jank:L152](proofs/raft/proof/server_ext_safety.jank#L152)
 
 Cross-module seam (Bug #19): EVERY RPC constructor across raft.core, raft.protocol, and raft.ops — including `ops/timeout-now-msg`, `proto/pre-vote-request`, and `server/snapshot-chunk-reply` — passes `wire/valid-msg-type?` so no valid Raft RPC can ever be silently dropped by the transport authentication gate.
 
@@ -3147,7 +3149,7 @@ Cross-module seam (Bug #19): EVERY RPC constructor across raft.core, raft.protoc
 
 ---
 
-#### `read-index-requires-current-term-commit` — **Universal (∀)** · `:ok` (978ms) · [prod_features_safety.jank:L211](proofs/raft/proof/prod_features_safety.jank#L211)
+#### `read-index-requires-current-term-commit` — **Universal (∀)** · `:ok` (882ms) · [prod_features_safety.jank:L211](proofs/raft/proof/prod_features_safety.jank#L211)
 
 Ongaro PhD §6.4 ReadIndex safety: any confirmed ReadIndex guarantees the node is leader, returns its exact :commit-index >= 1, has committed an entry from its current term at that index, and received confirmation from a majority of current configuration peers.
 
@@ -3183,7 +3185,7 @@ Ongaro PhD §6.4 ReadIndex safety: any confirmed ReadIndex guarantees the node i
 
 ---
 
-#### `client-cluster-delegation-safe` — **Universal (∀)** · `:ok` (4744ms) · [aux_safety.jank:L152](proofs/raft/proof/aux_safety.jank#L152)
+#### `client-cluster-delegation-safe` — **Universal (∀)** · `:ok` (4518ms) · [aux_safety.jank:L152](proofs/raft/proof/aux_safety.jank#L152)
 
 Bug #36 fix: `raft.client/state` and `raft.client/committed` faithfully delegate to `cluster/node` and `cluster/committed-commands` without transforming or dropping state.
 
@@ -3203,7 +3205,7 @@ Bug #36 fix: `raft.client/state` and `raft.client/committed` faithfully delegate
 
 ---
 
-#### `prevote-preserves-term-and-vote` — **Universal (∀)** · `:ok` (1100ms) · [prod_features_safety.jank:L163](proofs/raft/proof/prod_features_safety.jank#L163)
+#### `prevote-preserves-term-and-vote` — **Universal (∀)** · `:ok` (1078ms) · [prod_features_safety.jank:L163](proofs/raft/proof/prod_features_safety.jank#L163)
 
 Ongaro PhD §9.6 PreVote safety: handling any PreVote request never mutates RaftState, never advances :current-term, never alters :voted-for, and never forces a leader to step down.
 
@@ -3224,7 +3226,7 @@ Ongaro PhD §9.6 PreVote safety: handling any PreVote request never mutates Raft
 
 ---
 
-#### `server-ext-prevote-crash-safety` — **Universal (∀)** · `:ok` (998ms) · [server_ext_safety.jank:L56](proofs/raft/proof/server_ext_safety.jank#L56)
+#### `server-ext-prevote-crash-safety` — **Universal (∀)** · `:ok` (643ms) · [server_ext_safety.jank:L56](proofs/raft/proof/server_ext_safety.jank#L56)
 
 handle-ext! :pre-vote never mutates current-term, voted-for, log, or commit-index, so crashes around PreVote preserve every Raft safety invariant.
 
@@ -3245,7 +3247,7 @@ handle-ext! :pre-vote never mutates current-term, voted-for, log, or commit-inde
 
 ---
 
-#### `merge-log-fast-equiv-multi` — **Universal (∀)** · `:ok` (1006ms) · [perf_bounds.jank:L324](proofs/raft/proof/perf_bounds.jank#L324)
+#### `merge-log-fast-equiv-multi` — **Universal (∀)** · `:ok` (603ms) · [perf_bounds.jank:L324](proofs/raft/proof/perf_bounds.jank#L324)
 
 Full multi-entry O(N + M) fast-path equivalence: for ANY contiguous base log and ANY arbitrary-length strictly-increasing suffix es past last-index, `fast/merge-log-fast` returns the exact same log as `core/merge-log`.
 
@@ -3266,7 +3268,7 @@ Full multi-entry O(N + M) fast-path equivalence: for ANY contiguous base log and
 
 ---
 
-#### `merge-log-fast-equiv-single` — **Universal (∀)** · `:ok` (876ms) · [perf_bounds.jank:L242](proofs/raft/proof/perf_bounds.jank#L242)
+#### `merge-log-fast-equiv-single` — **Universal (∀)** · `:ok` (580ms) · [perf_bounds.jank:L242](proofs/raft/proof/perf_bounds.jank#L242)
 
 O(N + 1) fast-path append `fast/merge-log-fast` produces the exact same log as `core/merge-log` whenever appending a new entry past `last-index` on a contiguous log.
 
@@ -3286,7 +3288,7 @@ O(N + 1) fast-path append `fast/merge-log-fast` produces the exact same log as `
 
 ---
 
-#### `pipeline-preserves-safety-fields` — **Universal (∀)** · `:ok` (860ms) · [ops_safety.jank:L225](proofs/raft/proof/ops_safety.jank#L225)
+#### `pipeline-preserves-safety-fields` — **Universal (∀)** · `:ok` (755ms) · [ops_safety.jank:L225](proofs/raft/proof/ops_safety.jank#L225)
 
 AppendEntries pipelining (`pipeline-advance-next`) updates only :next[peer] and never mutates :current-term, :voted-for, :log, :commit-index, :match, :peers, or :role.
 
@@ -3302,7 +3304,7 @@ AppendEntries pipelining (`pipeline-advance-next`) updates only :next[peer] and 
 
 ---
 
-#### `kv-sm-prefix-determinism` — **Universal (∀)** · `:ok` (1021ms) · [prod_features_safety.jank:L368](proofs/raft/proof/prod_features_safety.jank#L368)
+#### `kv-sm-prefix-determinism` — **Universal (∀)** · `:ok` (815ms) · [prod_features_safety.jank:L368](proofs/raft/proof/prod_features_safety.jank#L368)
 
 Any two committed command logs that agree on their first n commands produce identical KV state machine maps at prefix n.
 
@@ -3330,7 +3332,7 @@ Any two committed command logs that agree on their first n commands produce iden
 
 ---
 
-#### `kv-sm-put-get-roundtrip` — **Universal (∀)** · `:ok` (1095ms) · [prod_features_safety.jank:L292](proofs/raft/proof/prod_features_safety.jank#L292)
+#### `kv-sm-put-get-roundtrip` — **Universal (∀)** · `:ok` (812ms) · [prod_features_safety.jank:L292](proofs/raft/proof/prod_features_safety.jank#L292)
 
 Encoding and applying put(k, v) (for v < 1000) stores v at key k and leaves every distinct key k2 untouched.
 
@@ -3358,7 +3360,7 @@ Encoding and applying put(k, v) (for v < 1000) stores v at key k and leaves ever
 
 ---
 
-#### `entry-at-fast-equiv` — **Universal (∀)** · `:ok` (886ms) · [perf_bounds.jank:L155](proofs/raft/proof/perf_bounds.jank#L155)
+#### `entry-at-fast-equiv` — **Universal (∀)** · `:ok` (589ms) · [perf_bounds.jank:L155](proofs/raft/proof/perf_bounds.jank#L155)
 
 O(1) indexed lookup `fast/entry-at-fast` is mathematically identical to O(N) scan `core/entry-at` for every index `i` on any contiguous Raft log.
 
@@ -3375,7 +3377,7 @@ O(1) indexed lookup `fast/entry-at-fast` is mathematically identical to O(N) sca
 
 ---
 
-#### `server-ext-learners-always-replicated` — **Universal (∀)** · `:ok` (717ms) · [server_ext_safety.jank:L233](proofs/raft/proof/server_ext_safety.jank#L233)
+#### `server-ext-learners-always-replicated` — **Universal (∀)** · `:ok` (584ms) · [server_ext_safety.jank:L233](proofs/raft/proof/server_ext_safety.jank#L233)
 
 Bug #23 seam: `server/replication-targets` includes every non-self voting peer AND every non-self learner (so learners can always catch up for promotion), and never includes `self-id`.
 
@@ -3394,7 +3396,7 @@ Bug #23 seam: `server/replication-targets` includes every non-self voting peer A
 
 ---
 
-#### `server-ext-snapshot-chunk-reply-advances` — **Universal (∀)** · `:ok` (1071ms) · [server_ext_safety.jank:L200](proofs/raft/proof/server_ext_safety.jank#L200)
+#### `server-ext-snapshot-chunk-reply-advances` — **Universal (∀)** · `:ok` (635ms) · [server_ext_safety.jank:L200](proofs/raft/proof/server_ext_safety.jank#L200)
 
 Bug #23 seam: completing `:install-snapshot-chunk` emits an `:append-entries-response` with `:success true`, `:term (:current-term s)`, and `:match-index (:snapshot-index s)` that passes `wire/valid-msg-type?`.
 
@@ -3416,7 +3418,7 @@ Bug #23 seam: completing `:install-snapshot-chunk` emits an `:append-entries-res
 
 ---
 
-#### `cli-valid-node-config-safe` — **Universal (∀)** · `:ok` (554ms) · [aux_safety.jank:L114](proofs/raft/proof/aux_safety.jank#L114)
+#### `cli-valid-node-config-safe` — **Universal (∀)** · `:ok` (392ms) · [aux_safety.jank:L114](proofs/raft/proof/aux_safety.jank#L114)
 
 Bug #28 fix: `cli/valid-node-config?` rejects non-positive ids (<= 0) and any node id not present in `peer-ids`, accepting iff node-id > 0 and member.
 
@@ -3437,7 +3439,7 @@ Bug #28 fix: `cli/valid-node-config?` rejects non-positive ids (<= 0) and any no
 
 ---
 
-#### `linearizable-seq-ok-rejects-stale-read` — **Universal (∀)** · `:ok` (2588ms) · [aux_safety.jank:L47](proofs/raft/proof/aux_safety.jank#L47)
+#### `linearizable-seq-ok-rejects-stale-read` — **Universal (∀)** · `:ok` (2667ms) · [aux_safety.jank:L47](proofs/raft/proof/aux_safety.jank#L47)
 
 Writing v1, overwriting with distinct v2 >= 0, then reading stale -v1 always fails `lin/seq-ok` (returns 0).
 
@@ -3453,7 +3455,7 @@ Writing v1, overwriting with distinct v2 >= 0, then reading stale -v1 always fai
 
 ---
 
-#### `linearizable-seq-ok-write-read` — **Universal (∀)** · `:ok` (29729ms) · [aux_safety.jank:L40](proofs/raft/proof/aux_safety.jank#L40)
+#### `linearizable-seq-ok-write-read` — **Universal (∀)** · `:ok` (29846ms) · [aux_safety.jank:L40](proofs/raft/proof/aux_safety.jank#L40)
 
 Writing any positive value v and immediately reading -v passes `lin/seq-ok`.
 
@@ -3470,7 +3472,7 @@ Writing any positive value v and immediately reading -v passes `lin/seq-ok`.
 
 ---
 
-#### `transport-init-handles-safety` — **Universal (∀)** · `:ok` (572ms) · [aux_safety.jank:L138](proofs/raft/proof/aux_safety.jank#L138)
+#### `transport-init-handles-safety` — **Universal (∀)** · `:ok` (1826ms) · [aux_safety.jank:L138](proofs/raft/proof/aux_safety.jank#L138)
 
 Bug #32 fix: `transport/valid-listener-fd?` rejects non-positive -errno FDs; `transport/valid-tls-handles?` rejects failed server/client SSL_CTX handles (<= 0) or invalid listeners, accepting iff sctx > 0, cctx > 0, and listeners-ok.
 
@@ -3492,7 +3494,7 @@ Bug #32 fix: `transport/valid-listener-fd?` rejects non-positive -errno FDs; `tr
 
 ---
 
-#### `broadcast-fanout-bound` — **Universal (∀)** · `:ok` (713ms) · [perf_bounds.jank:L413](proofs/raft/proof/perf_bounds.jank#L413)
+#### `broadcast-fanout-bound` — **Universal (∀)** · `:ok` (528ms) · [perf_bounds.jank:L413](proofs/raft/proof/perf_bounds.jank#L413)
 
 RPC fanout bound: any member broadcasting to its cluster sends strictly at most |peers| - 1 RPCs (never sends to itself).
 
@@ -3508,7 +3510,7 @@ RPC fanout bound: any member broadcasting to its cluster sends strictly at most 
 
 ---
 
-#### `cli-auto-compact-safe` — **Universal (∀)** · `:ok` (863ms) · [aux_safety.jank:L102](proofs/raft/proof/aux_safety.jank#L102)
+#### `cli-auto-compact-safe` — **Universal (∀)** · `:ok` (747ms) · [aux_safety.jank:L102](proofs/raft/proof/aux_safety.jank#L102)
 
 Bug #25 fix: `cli/should-auto-compact?` fires iff threshold > 0, commit-idx > snap-idx, and (commit-idx - snap-idx) >= threshold; disabled when threshold = 0 and never triggers when snap-idx >= commit-idx.
 
@@ -3528,7 +3530,7 @@ Bug #25 fix: `cli/should-auto-compact?` fires iff threshold > 0, commit-idx > sn
 
 ---
 
-#### `cli-noop-needed-raft-sec8` — **Universal (∀)** · `:ok` (524ms) · [aux_safety.jank:L91](proofs/raft/proof/aux_safety.jank#L91)
+#### `cli-noop-needed-raft-sec8` — **Universal (∀)** · `:ok` (389ms) · [aux_safety.jank:L91](proofs/raft/proof/aux_safety.jank#L91)
 
 Raft §8 `cli/noop-needed?`: fires iff the node is currently :leader and current-term > last-noop-term; never fires for followers/candidates or a second time in the same term.
 
@@ -3547,7 +3549,7 @@ Raft §8 `cli/noop-needed?`: fires iff the node is currently :leader and current
 
 ---
 
-#### `cli-valid-port-bounds-safe` — **Universal (∀)** · `:ok` (578ms) · [aux_safety.jank:L126](proofs/raft/proof/aux_safety.jank#L126)
+#### `cli-valid-port-bounds-safe` — **Universal (∀)** · `:ok` (375ms) · [aux_safety.jank:L126](proofs/raft/proof/aux_safety.jank#L126)
 
 Bug #35 fix: `cli/valid-port?` accepts iff port lies in [1, 65535].
 
@@ -3565,7 +3567,7 @@ Bug #35 fix: `cli/valid-port?` accepts iff port lies in [1, 65535].
 
 ---
 
-#### `metrics-role-code-bijection` — **Universal (∀)** · `:ok` (2881ms) · [aux_safety.jank:L63](proofs/raft/proof/aux_safety.jank#L63)
+#### `metrics-role-code-bijection` — **Universal (∀)** · `:ok` (3148ms) · [aux_safety.jank:L63](proofs/raft/proof/aux_safety.jank#L63)
 
 Prometheus `metrics/role->code` maps :follower -> 0, :candidate -> 1, :leader -> 2, and any unrecognized role keyword to -1.
 
@@ -3586,7 +3588,7 @@ Prometheus `metrics/role->code` maps :follower -> 0, :candidate -> 1, :leader ->
 
 ---
 
-#### `storage-should-snapshot-strict` — **Universal (∀)** · `:ok` (1086ms) · [aux_safety.jank:L79](proofs/raft/proof/aux_safety.jank#L79)
+#### `storage-should-snapshot-strict` — **Universal (∀)** · `:ok` (1116ms) · [aux_safety.jank:L79](proofs/raft/proof/aux_safety.jank#L79)
 
 `storage/should-snapshot?` triggers an atomic snapshot rewrite + WAL truncation iff `next-snap-idx > prev-snap-idx` (never on equal/regressed indices).
 
@@ -3603,7 +3605,7 @@ Prometheus `metrics/role->code` maps :follower -> 0, :candidate -> 1, :leader ->
 
 ---
 
-#### `index64-no-32bit-wrap` — **Universal (∀)** · `:ok` (643ms) · [ops_safety.jank:L78](proofs/raft/proof/ops_safety.jank#L78)
+#### `index64-no-32bit-wrap` — **Universal (∀)** · `:ok` (544ms) · [ops_safety.jank:L78](proofs/raft/proof/ops_safety.jank#L78)
 
 64-bit log index advancement steps cleanly past i32max (2147483647 -> 2147483648) and increases strictly without wrapping across the entire signed 64-bit range.
 
@@ -3621,7 +3623,7 @@ Prometheus `metrics/role->code` maps :follower -> 0, :candidate -> 1, :leader ->
 
 ---
 
-#### `server-ext-became-leader-transition-only` — **Universal (∀)** · `:ok` (689ms) · [server_ext_safety.jank:L190](proofs/raft/proof/server_ext_safety.jank#L190)
+#### `server-ext-became-leader-transition-only` — **Universal (∀)** · `:ok` (595ms) · [server_ext_safety.jank:L190](proofs/raft/proof/server_ext_safety.jank#L190)
 
 Bug #23 fix: `server/became-leader?` is true iff the node transitioned from a non-leader role into `:leader`; duplicate vote replies on an already-leader node never trigger redundant broadcasts.
 
@@ -3639,7 +3641,7 @@ Bug #23 fix: `server/became-leader?` is true iff the node transitioned from a no
 
 ---
 
-#### `server-ext-stale-term-never-resets-deadline` — **Universal (∀)** · `:ok` (690ms) · [server_ext_safety.jank:L169](proofs/raft/proof/server_ext_safety.jank#L169)
+#### `server-ext-stale-term-never-resets-deadline` — **Universal (∀)** · `:ok` (630ms) · [server_ext_safety.jank:L169](proofs/raft/proof/server_ext_safety.jank#L169)
 
 Raft §5.2 (Bug #22 fix): `server/should-reset-deadline?` rejects every stale-term RPC (`msg-term < old-term`) so partitioned ex-leaders can never starve elections, and accepts every current-or-newer-term leader RPC.
 
@@ -3657,7 +3659,7 @@ Raft §5.2 (Bug #22 fix): `server/should-reset-deadline?` rejects every stale-te
 
 ---
 
-#### `transport-backoff-bounded` — **Universal (∀)** · `:ok` (715ms) · [server_ext_safety.jank:L41](proofs/raft/proof/server_ext_safety.jank#L41)
+#### `transport-backoff-bounded` — **Universal (∀)** · `:ok` (577ms) · [server_ext_safety.jank:L41](proofs/raft/proof/server_ext_safety.jank#L41)
 
 Real raft.transport/backoff-delay-ms stays in [10, 500] ms for all positive failure counts (preventing busy loops and unbounded delays) and is monotone.
 
@@ -3677,7 +3679,7 @@ Real raft.transport/backoff-delay-ms stays in [10, 500] ms for all positive fail
 
 ---
 
-#### `translator-ergonomics-check` — **Universal (∀)** · `:ok` (855ms) · [perf_bounds.jank:L56](proofs/raft/proof/perf_bounds.jank#L56)
+#### `translator-ergonomics-check` — **Universal (∀)** · `:ok` (699ms) · [perf_bounds.jank:L56](proofs/raft/proof/perf_bounds.jank#L56)
 
 Verifies jank2lean translator upgrades: `->` function names, `matches` as a binder, raw 64-bit Nat literals in omega via jank_big_lit_nat, `l/grind`, and reusable `jank2lean.stdlib` map laws.
 
@@ -3695,7 +3697,7 @@ Verifies jank2lean translator upgrades: `->` function names, `matches` as a bind
 
 ---
 
-#### `timeout-now-liveness` — **Concrete Scenario (0 inputs)** · `:ok` (1101ms) · [ops_safety.jank:L125](proofs/raft/proof/ops_safety.jank#L125)
+#### `timeout-now-liveness` — **Concrete Scenario (0 inputs)** · `:ok` (977ms) · [ops_safety.jank:L125](proofs/raft/proof/ops_safety.jank#L125)
 
 TimeoutNow liveness (Bug #40 fix): on a 3-node cluster, leader 1 (term 1) transfers leadership to caught-up follower 2 via TimeoutNow, and node 2 campaigns at term 2 (> 1) and immediately wins election.
 
@@ -3732,7 +3734,7 @@ TimeoutNow liveness (Bug #40 fix): on a 3-node cluster, leader 1 (term 1) transf
 
 ---
 
-#### `prevote-liveness` — **Concrete Scenario (0 inputs)** · `:ok` (1078ms) · [prod_features_safety.jank:L187](proofs/raft/proof/prod_features_safety.jank#L187)
+#### `prevote-liveness` — **Concrete Scenario (0 inputs)** · `:ok` (1065ms) · [prod_features_safety.jank:L187](proofs/raft/proof/prod_features_safety.jank#L187)
 
 PreVote liveness: on a healthy 3-node cluster, node 1's PreVote request is granted by node 2, wins a pre-vote majority, and promotes node 1 into a real term-1 candidate election voted for itself.
 
@@ -3773,7 +3775,7 @@ PreVote liveness: on a healthy 3-node cluster, node 1's PreVote request is grant
 
 <details><summary>Expand all 28 theorems in 2.6 Remaining Imperative Stack, WAL, Storage & Full-API Lifecycle Proofs</summary>
 
-#### `real-server-stopped-and-metrics-whole-stack-safety` — **Universal (∀)** · `:ok` (2007ms) · [imperative_stack_safety.jank:L1439](proofs/raft/proof/imperative_stack_safety.jank#L1439)
+#### `real-server-stopped-and-metrics-whole-stack-safety` — **Universal (∀)** · `:ok` (1754ms) · [imperative_stack_safety.jank:L1443](proofs/raft/proof/imperative_stack_safety.jank#L1443)
 
 WHOLE-STACK PROOF on REAL raft.server/stop!, alive?, leader?, membership, client-result, read-index, kv-state, add-learner!, raft.metrics/inc-counter!, and raft.cli/env-str:
 1. After stop!, alive? is false and add-learner! never mutates learners.
@@ -3797,7 +3799,7 @@ WHOLE-STACK PROOF on REAL raft.server/stop!, alive?, leader?, membership, client
 
 ---
 
-#### `wal-vote-term-crash-safety` — **Universal (∀)** · `:ok` (2935ms) · [storage_safety.jank:L379](proofs/raft/proof/storage_safety.jank#L379)
+#### `wal-vote-term-crash-safety` — **Universal (∀)** · `:ok` (2733ms) · [storage_safety.jank:L379](proofs/raft/proof/storage_safety.jank#L379)
 
 After fsyncing a vote/term record and suffering any torn-tail crash, recovery preserves the exact :current-term and :voted-for (the disk durability assumption required by Raft's crash-safe voting proofs).
 
@@ -3830,7 +3832,7 @@ After fsyncing a vote/term record and suffering any torn-tail crash, recovery pr
 
 ---
 
-#### `real-tls-accept-and-double-close-whole-stack-safety` — **Universal (∀)** · `:ok` (1866ms) · [imperative_stack_safety.jank:L1139](proofs/raft/proof/imperative_stack_safety.jank#L1139)
+#### `real-tls-accept-and-double-close-whole-stack-safety` — **Universal (∀)** · `:ok` (1061ms) · [imperative_stack_safety.jank:L1143](proofs/raft/proof/imperative_stack_safety.jank#L1143)
 
 WHOLE-STACK PROOF on REAL raft.tls/server-ctx, client-ctx, client-ctx-nocert, listen!, accept!, failed?, send!, and close!: For ALL adversarial OpenSSL outcomes (ctx, accept-rc, nosigpipe-rc):
 1. Bug #15 (Zero Double-Free): calling tls/close! TWICE calls SSL_free AT MOST ONCE
@@ -3872,7 +3874,7 @@ WHOLE-STACK PROOF on REAL raft.tls/server-ctx, client-ctx, client-ctx-nocert, li
 
 ---
 
-#### `real-tcp-poll-and-close-whole-stack-safety` — **Universal (∀)** · `:ok` (1111ms) · [imperative_stack_safety.jank:L865](proofs/raft/proof/imperative_stack_safety.jank#L865)
+#### `real-tcp-poll-and-close-whole-stack-safety` — **Universal (∀)** · `:ok` (811ms) · [imperative_stack_safety.jank:L868](proofs/raft/proof/imperative_stack_safety.jank#L868)
 
 WHOLE-STACK PROOF on REAL raft.tcp/listen!, accept!, connect!, poll-clear!, poll-add!, poll-wait!, poll-ready-at?, peek-header-len, failed?, and close!:
 1. Out-of-bounds poll indices (-1 and >= count) ALWAYS return false.
@@ -3885,10 +3887,10 @@ WHOLE-STACK PROOF on REAL raft.tcp/listen!, accept!, connect!, poll-clear!, poll
   (= (tcp-poll-close-ok? revents-rc (run-real-tcp-poll-and-close! fd revents-rc)) true))
 ```
 
-- **Real production code verified (17 fns):** `raft.bin` (1), `raft.tcp` (16)
-  <details><summary>Show all 17 real production functions</summary>
+- **Real production code verified (18 fns):** `raft.bin` (1), `raft.tcp` (17)
+  <details><summary>Show all 18 real production functions</summary>
 
-  `raft.bin/pack-u32`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/max-frame-bytes`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-poll-fds`
+  `raft.bin/pack-u32`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/max-frame-bytes`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/tcp-poll-fds`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
 - **Assumed C++/OS stubs (9):** `raft_bin_byte_at`, `raft_tcp_accept`, `raft_tcp_connect`, `raft_tcp_listen`, `raft_tcp_poll_add` (+4 more)
@@ -3907,7 +3909,7 @@ WHOLE-STACK PROOF on REAL raft.tcp/listen!, accept!, connect!, poll-clear!, poll
 
 ---
 
-#### `wal-commit-replay-preserves-client-dedup` — **Universal (∀)** · `:ok` (1541ms) · [storage_safety.jank:L467](proofs/raft/proof/storage_safety.jank#L467)
+#### `wal-commit-replay-preserves-client-dedup` — **Universal (∀)** · `:ok` (1366ms) · [storage_safety.jank:L467](proofs/raft/proof/storage_safety.jank#L467)
 
 Bug #26 fix: replaying a `:commit` WAL record that advances `:commit-index` invokes `core/apply-committed-clients` (matching `core/advance-commit-to`), so committed client results remain recorded in `:client-results` after WAL crash-recovery (and survive subsequent compaction).
 
@@ -3947,7 +3949,7 @@ Bug #26 fix: replaying a `:commit` WAL record that advances `:commit-index` invo
 
 ---
 
-#### `wal-torn-tail-ignored` — **Universal (∀)** · `:ok` (15495ms) · [storage_safety.jank:L323](proofs/raft/proof/storage_safety.jank#L323)
+#### `wal-torn-tail-ignored` — **Universal (∀)** · `:ok` (12449ms) · [storage_safety.jank:L323](proofs/raft/proof/storage_safety.jank#L323)
 
 Appending any torn, incomplete, or corrupted frame plus arbitrary trailing garbage after a valid fsync'd WAL is completely ignored on recovery.
 
@@ -3978,7 +3980,7 @@ Appending any torn, incomplete, or corrupted frame plus arbitrary trailing garba
 
 ---
 
-#### `real-tcp-send-empty-reject-whole-stack-safety` — **Universal (∀)** · `:ok` (539ms) · [imperative_stack_safety.jank:L758](proofs/raft/proof/imperative_stack_safety.jank#L758)
+#### `real-tcp-send-empty-reject-whole-stack-safety` — **Universal (∀)** · `:ok` (348ms) · [imperative_stack_safety.jank:L761](proofs/raft/proof/imperative_stack_safety.jank#L761)
 
 WHOLE-STACK PROOF on the REAL raft.tcp/send! code: Sending an empty frame returns -40 immediately, calls POSIX send() 0 times, and leaks 0 byte buffers.
 
@@ -4007,7 +4009,7 @@ WHOLE-STACK PROOF on the REAL raft.tcp/send! code: Sending an empty frame return
 
 ---
 
-#### `wal-frame-roundtrip` — **Universal (∀)** · `:ok` (31518ms) · [storage_safety.jank:L191](proofs/raft/proof/storage_safety.jank#L191)
+#### `wal-frame-roundtrip` — **Universal (∀)** · `:ok` (33119ms) · [storage_safety.jank:L191](proofs/raft/proof/storage_safety.jank#L191)
 
 Encoding any WAL record produces a valid frame carrying the exact record.
 
@@ -4027,7 +4029,7 @@ Encoding any WAL record produces a valid frame carrying the exact record.
 
 ---
 
-#### `real-bin-push-widths-whole-stack-safety` — **Universal (∀)** · `:ok` (306ms) · [imperative_stack_safety.jank:L640](proofs/raft/proof/imperative_stack_safety.jank#L640)
+#### `real-bin-push-widths-whole-stack-safety` — **Universal (∀)** · `:ok` (194ms) · [imperative_stack_safety.jank:L641](proofs/raft/proof/imperative_stack_safety.jank#L641)
 
 WHOLE-STACK PROOF on REAL raft.bin/push-u16!, push-u32!, and push-i64!: For ALL integer payloads, push-u16! emits exactly 2 bytes, push-u32! emits exactly 4 bytes, and push-i64! emits exactly 8 bytes (cumulative 2/6/14).
 
@@ -4047,7 +4049,7 @@ WHOLE-STACK PROOF on REAL raft.bin/push-u16!, push-u32!, and push-i64!: For ALL 
 
 ---
 
-#### `wal-corrupt-rejected` — **Universal (∀)** · `:ok` (1770ms) · [storage_safety.jank:L197](proofs/raft/proof/storage_safety.jank#L197)
+#### `wal-corrupt-rejected` — **Universal (∀)** · `:ok` (1488ms) · [storage_safety.jank:L197](proofs/raft/proof/storage_safety.jank#L197)
 
 Any frame with bad magic, incomplete write, or mismatched checksum is rejected.
 
@@ -4071,7 +4073,7 @@ Any frame with bad magic, incomplete write, or mismatched checksum is rejected.
 
 ---
 
-#### `fc-real-metrics-prometheus-and-log-safety` — **Universal (∀)** · `:ok` (4353ms) · [full_coverage_safety.jank:L336](proofs/raft/proof/full_coverage_safety.jank#L336)
+#### `fc-real-metrics-prometheus-and-log-safety` — **Universal (∀)** · `:ok` (4112ms) · [full_coverage_safety.jank:L337](proofs/raft/proof/full_coverage_safety.jank#L337)
 
 WHOLE-STACK PROOF on REAL raft.metrics/snapshot-metrics, render-prometheus, log-event!, and raft.server/metrics-prometheus: For ALL term and commit-index, snapshot-metrics reflects live server term, role-code (:leader -> 2), commit-index, and peer/learner counts; render-prometheus and log-event! execute cleanly without mutating server state.
 
@@ -4087,7 +4089,7 @@ WHOLE-STACK PROOF on REAL raft.metrics/snapshot-metrics, render-prometheus, log-
 
 ---
 
-#### `real-transport-auth-and-inbox-whole-stack-safety` — **Universal (∀)** · `:ok` (973ms) · [imperative_stack_safety.jank:L1319](proofs/raft/proof/imperative_stack_safety.jank#L1319)
+#### `real-transport-auth-and-inbox-whole-stack-safety` — **Universal (∀)** · `:ok` (753ms) · [imperative_stack_safety.jank:L1323](proofs/raft/proof/imperative_stack_safety.jank#L1323)
 
 WHOLE-STACK PROOF on REAL raft.transport/auth-ok?, enqueue!, take!, pending?, and raft.wire/valid-msg-type?: For ANY transport kind (:memory / :tcp / :tls) and ANY forged token != tok:
 1. Forged-token messages NEVER pass auth-ok? (forged-ok = false).
@@ -4107,7 +4109,7 @@ WHOLE-STACK PROOF on REAL raft.transport/auth-ok?, enqueue!, take!, pending?, an
 
 ---
 
-#### `fc-vote-seen-and-edn-sm-safety` — **Universal (∀)** · `:ok` (29352ms) · [full_coverage_safety.jank:L85](proofs/raft/proof/full_coverage_safety.jank#L85)
+#### `fc-vote-seen-and-edn-sm-safety` — **Universal (∀)** · `:ok` (26933ms) · [full_coverage_safety.jank:L86](proofs/raft/proof/full_coverage_safety.jank#L86)
 
 Real raft.cluster/vote-seen? detects recorded votes and returns false on empty logs; real raft.sm/apply-edn-sm deterministically folds snapshot-commands and committed non-config log entries with any pluggable apply-fn.
 
@@ -4123,12 +4125,12 @@ Real raft.cluster/vote-seen? detects recorded votes and returns false on empty l
 
 <details><summary>Inspect exact assertion & harness code called above (3 helpers: `fc-mk-vote`, `fc-sample-state`, `fc-sum-step`)</summary>
 
-**`raft.proof.full-coverage-safety/fc-mk-vote`** ([full_coverage_safety.jank:L72](proofs/raft/proof/full_coverage_safety.jank#L72))
+**`raft.proof.full-coverage-safety/fc-mk-vote`** ([full_coverage_safety.jank:L73](proofs/raft/proof/full_coverage_safety.jank#L73))
 ```clojure
 (defn fc-mk-vote [term voter cand]
   {:term term :voter voter :candidate cand})
 ```
-**`raft.proof.full-coverage-safety/fc-sample-state`** ([full_coverage_safety.jank:L76](proofs/raft/proof/full_coverage_safety.jank#L76))
+**`raft.proof.full-coverage-safety/fc-sample-state`** ([full_coverage_safety.jank:L77](proofs/raft/proof/full_coverage_safety.jank#L77))
 ```clojure
 (defn fc-sample-state []
   {:current-term 1 :role :leader :commit-index 2 :snapshot-index 0
@@ -4138,7 +4140,7 @@ Real raft.cluster/vote-seen? detects recorded votes and returns false on empty l
          {:index 2 :term 1 :command 99 :config [1 2 3] :client-id 0 :request-id 0}]
    :peers [1 2 3]})
 ```
-**`raft.proof.full-coverage-safety/fc-sum-step`** ([full_coverage_safety.jank:L69](proofs/raft/proof/full_coverage_safety.jank#L69))
+**`raft.proof.full-coverage-safety/fc-sum-step`** ([full_coverage_safety.jank:L70](proofs/raft/proof/full_coverage_safety.jank#L70))
 ```clojure
 (defn fc-sum-step [acc cmd] (+ acc cmd))
 ```
@@ -4149,7 +4151,7 @@ Real raft.cluster/vote-seen? detects recorded votes and returns false on empty l
 
 ---
 
-#### `real-durable-aux-and-storage-whole-stack-safety` — **Universal (∀)** · `:ok` (620ms) · [imperative_stack_safety.jank:L605](proofs/raft/proof/imperative_stack_safety.jank#L605)
+#### `real-durable-aux-and-storage-whole-stack-safety` — **Universal (∀)** · `:ok` (430ms) · [imperative_stack_safety.jank:L606](proofs/raft/proof/imperative_stack_safety.jank#L606)
 
 WHOLE-STACK PROOF on REAL raft.durable/file-exists?, raft.durable/crc32, raft.storage/snapshot-path, and raft.storage/should-snapshot?:
 1. file-exists? returns true iff POSIX access() returned 1.
@@ -4171,7 +4173,7 @@ WHOLE-STACK PROOF on REAL raft.durable/file-exists?, raft.durable/crc32, raft.st
 
 ---
 
-#### `real-durable-truncate-whole-stack-safety` — **Universal (∀)** · `:ok` (6953ms) · [imperative_stack_safety.jank:L348](proofs/raft/proof/imperative_stack_safety.jank#L348)
+#### `real-durable-truncate-whole-stack-safety` — **Universal (∀)** · `:ok` (5689ms) · [imperative_stack_safety.jank:L349](proofs/raft/proof/imperative_stack_safety.jank#L349)
 
 WHOLE-STACK PROOF on the REAL raft.durable/truncate! code: For ALL adversarial POSIX return codes (open, fsync, sync-dir):
 1. Zero FD leaks EVEN WHEN truncate! throws an exception.
@@ -4192,7 +4194,7 @@ WHOLE-STACK PROOF on the REAL raft.durable/truncate! code: For ALL adversarial P
 
 ---
 
-#### `fc-real-memory-send-and-backoff-safety` — **Universal (∀)** · `:ok` (15485ms) · [full_coverage_safety.jank:L210](proofs/raft/proof/full_coverage_safety.jank#L210)
+#### `fc-real-memory-send-and-backoff-safety` — **Universal (∀)** · `:ok` (14116ms) · [full_coverage_safety.jank:L211](proofs/raft/proof/full_coverage_safety.jank#L211)
 
 WHOLE-STACK PROOF on REAL raft.transport/memory-send! and backoff-ready!:
 1. Partitioned pairs [1 3] are NEVER delivered (deliver? = false, queue empty).
@@ -4212,7 +4214,7 @@ WHOLE-STACK PROOF on REAL raft.transport/memory-send! and backoff-ready!:
 
 ---
 
-#### `real-tls-free-ctx-whole-stack-safety` — **Universal (∀)** · `:ok` (249ms) · [imperative_stack_safety.jank:L1074](proofs/raft/proof/imperative_stack_safety.jank#L1074)
+#### `real-tls-free-ctx-whole-stack-safety` — **Universal (∀)** · `:ok` (185ms) · [imperative_stack_safety.jank:L1078](proofs/raft/proof/imperative_stack_safety.jank#L1078)
 
 WHOLE-STACK PROOF on the REAL raft.tls/free-ctx! code (Bug #27): For ALL 64-bit ctx handles (including OpenSSL error codes -1..-5 and 0):
 1. SSL_CTX_free is NEVER called on any non-positive handle (bad-free = false).
@@ -4232,7 +4234,7 @@ WHOLE-STACK PROOF on the REAL raft.tls/free-ctx! code (Bug #27): For ALL 64-bit 
 
 ---
 
-#### `fc-real-storage-full-api-safety` — **Finite-case** · `:ok` (4251ms) · [full_coverage_safety.jank:L876](proofs/raft/proof/full_coverage_safety.jank#L876)
+#### `fc-real-storage-full-api-safety` — **Finite-case** · `:ok` (1385ms) · [full_coverage_safety.jank:L877](proofs/raft/proof/full_coverage_safety.jank#L877)
 
 WHOLE-STACK PROOF on ALL 6 remaining REAL raft.storage functions: save-state!, load-state!, append-state!, latest-state!, persist-delta! (both incremental WAL delta and atomic snapshot compaction), and recover-state!. For every op in 0..4, guarantees zero FD leaks + zero C++ buffer leaks, positive fsyncs, and safe recovery to init-state on empty disk.
 
@@ -4274,7 +4276,7 @@ WHOLE-STACK PROOF on ALL 6 remaining REAL raft.storage functions: save-state!, l
 
 ---
 
-#### `fc-real-durable-full-api-safety` — **Finite-case** · `:ok` (3817ms) · [full_coverage_safety.jank:L817](proofs/raft/proof/full_coverage_safety.jank#L817)
+#### `fc-real-durable-full-api-safety` — **Finite-case** · `:ok` (1657ms) · [full_coverage_safety.jank:L818](proofs/raft/proof/full_coverage_safety.jank#L818)
 
 WHOLE-STACK PROOF on ALL 10 remaining REAL raft.durable functions: frame-bytes, append!, write-atomic!, load-atomic!, load!, append-entry!, append-term!, append-vote!, append-wal-record!, and load-wal-frames!. For every op in 0..6, guarantees zero FD leaks + zero C++ buffer leaks, positive fsyncs on writes, and safe missing-file behavior on loads.
 
@@ -4316,7 +4318,7 @@ WHOLE-STACK PROOF on ALL 10 remaining REAL raft.durable functions: frame-bytes, 
 
 ---
 
-#### `fcc-real-cli-run-node-full-prod-safety` — **Concrete Scenario (0 inputs)** · `:ok` (16442ms) · [full_coverage_cli_safety.jank:L1139](proofs/raft/proof/full_coverage_cli_safety.jank#L1139)
+#### `fcc-real-cli-run-node-full-prod-safety` — **Concrete Scenario (0 inputs)** · `:ok` (6867ms) · [full_coverage_cli_safety.jank:L1143](proofs/raft/proof/full_coverage_cli_safety.jank#L1143)
 
 WHOLE-PROCESS FULL-STACK PROOF on REAL `raft.cli/run-node!` (Section 32 unified mode): Exercises segmented F_FULLFSYNC WAL (`RAFT_WAL_DIR`), binary TLV client RPC server (`RAFT_CLIENT_PORT`), HTTP/1.1 observability server (`RAFT_HTTP_PORT`), OS kqueue/epoll reactor (`raft.reactor`), mTLS + live SIGHUP zero-downtime `transport/reload-tls!`, and `finally` teardown: proves ZERO leaked sockets, ZERO leaked reactor FDs, ZERO leaked SSL_CTXs across reload+shutdown, ZERO double-closes, and SIGHUP flag cleared.
 
@@ -4326,14 +4328,14 @@ WHOLE-PROCESS FULL-STACK PROOF on REAL `raft.cli/run-node!` (Section 32 unified 
   (= (run-fcc-cli-mode! 4) true))
 ```
 
-- **Real production code verified (415 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (25), `raft.tls` (21), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
-  <details><summary>Show all 415 real production functions</summary>
+- **Real production code verified (426 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (35), `raft.tls` (22), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
+  <details><summary>Show all 426 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-poll-fds`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/has-complete-frame?`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/room-in-queue?`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/tcp-poll-fds`, `raft.tcp/up?`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.tls/up?`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
-- **Assumed C++/OS stubs (56):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+51 more)
-  <details><summary>Show all 56 C++/OS stub bindings</summary>
+- **Assumed C++/OS stubs (57):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+52 more)
+  <details><summary>Show all 57 C++/OS stub bindings</summary>
 
   - `current_time -> raft.proof.full-coverage-cli-safety/fcc-current-time`
   - `raft_bin_byte_at -> raft.proof.full-coverage-cli-safety/fcc-bin-byte-at`
@@ -4364,7 +4366,8 @@ WHOLE-PROCESS FULL-STACK PROOF on REAL `raft.cli/run-node!` (Section 32 unified 
   - `raft_stop_requested -> raft.proof.full-coverage-cli-safety/fcc-stop-requested`
   - `raft_sync_dir -> raft.proof.full-coverage-cli-safety/fcc-sync-dir`
   - `raft_tcp_accept -> raft.proof.full-coverage-cli-safety/fcc-tcp-accept`
-  - `raft_tcp_connect -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial_state -> raft.proof.link-schemas/answers-at-once`
   - `raft_tcp_listen -> raft.proof.full-coverage-cli-safety/fcc-tcp-listen`
   - `raft_tcp_now_ms -> raft.proof.full-coverage-cli-safety/fcc-tcp-now-ms`
   - `raft_tcp_poll_add -> raft.proof.full-coverage-cli-safety/fcc-tcp-poll-add`
@@ -4395,7 +4398,7 @@ WHOLE-PROCESS FULL-STACK PROOF on REAL `raft.cli/run-node!` (Section 32 unified 
 
 ---
 
-#### `fcc-real-cli-run-node-rejects-bad-client-port` — **Concrete Scenario (0 inputs)** · `:ok` (14024ms) · [full_coverage_cli_safety.jank:L1170](proofs/raft/proof/full_coverage_cli_safety.jank#L1170)
+#### `fcc-real-cli-run-node-rejects-bad-client-port` — **Concrete Scenario (0 inputs)** · `:ok` (6004ms) · [full_coverage_cli_safety.jank:L1174](proofs/raft/proof/full_coverage_cli_safety.jank#L1174)
 
 WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Section 32): Invalid `RAFT_CLIENT_PORT` (`99999` outside 0..65535) throws BEFORE opening any FD or `SSL_CTX`.
 
@@ -4405,14 +4408,14 @@ WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Section 32): Invalid `RAFT_CLI
   (= (run-fcc-cli-mode! 5) true))
 ```
 
-- **Real production code verified (415 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (25), `raft.tls` (21), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
-  <details><summary>Show all 415 real production functions</summary>
+- **Real production code verified (426 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (35), `raft.tls` (22), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
+  <details><summary>Show all 426 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-poll-fds`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/has-complete-frame?`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/room-in-queue?`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/tcp-poll-fds`, `raft.tcp/up?`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.tls/up?`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
-- **Assumed C++/OS stubs (56):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+51 more)
-  <details><summary>Show all 56 C++/OS stub bindings</summary>
+- **Assumed C++/OS stubs (57):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+52 more)
+  <details><summary>Show all 57 C++/OS stub bindings</summary>
 
   - `current_time -> raft.proof.full-coverage-cli-safety/fcc-current-time`
   - `raft_bin_byte_at -> raft.proof.full-coverage-cli-safety/fcc-bin-byte-at`
@@ -4443,7 +4446,8 @@ WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Section 32): Invalid `RAFT_CLI
   - `raft_stop_requested -> raft.proof.full-coverage-cli-safety/fcc-stop-requested`
   - `raft_sync_dir -> raft.proof.full-coverage-cli-safety/fcc-sync-dir`
   - `raft_tcp_accept -> raft.proof.full-coverage-cli-safety/fcc-tcp-accept`
-  - `raft_tcp_connect -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial_state -> raft.proof.link-schemas/answers-at-once`
   - `raft_tcp_listen -> raft.proof.full-coverage-cli-safety/fcc-tcp-listen`
   - `raft_tcp_now_ms -> raft.proof.full-coverage-cli-safety/fcc-tcp-now-ms`
   - `raft_tcp_poll_add -> raft.proof.full-coverage-cli-safety/fcc-tcp-poll-add`
@@ -4474,7 +4478,7 @@ WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Section 32): Invalid `RAFT_CLI
 
 ---
 
-#### `fcc-real-cli-run-node-rejects-bad-id` — **Concrete Scenario (0 inputs)** · `:ok` (13275ms) · [full_coverage_cli_safety.jank:L1154](proofs/raft/proof/full_coverage_cli_safety.jank#L1154)
+#### `fcc-real-cli-run-node-rejects-bad-id` — **Concrete Scenario (0 inputs)** · `:ok` (6099ms) · [full_coverage_cli_safety.jank:L1158](proofs/raft/proof/full_coverage_cli_safety.jank#L1158)
 
 WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #28): Invalid `RAFT_NODE_ID` (not in `RAFT_PEERS`) throws BEFORE opening any socket or `SSL_CTX`.
 
@@ -4484,14 +4488,14 @@ WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #28): Invalid `RAFT_NODE_I
   (= (run-fcc-cli-mode! 2) true))
 ```
 
-- **Real production code verified (415 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (25), `raft.tls` (21), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
-  <details><summary>Show all 415 real production functions</summary>
+- **Real production code verified (426 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (35), `raft.tls` (22), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
+  <details><summary>Show all 426 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-poll-fds`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/has-complete-frame?`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/room-in-queue?`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/tcp-poll-fds`, `raft.tcp/up?`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.tls/up?`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
-- **Assumed C++/OS stubs (56):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+51 more)
-  <details><summary>Show all 56 C++/OS stub bindings</summary>
+- **Assumed C++/OS stubs (57):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+52 more)
+  <details><summary>Show all 57 C++/OS stub bindings</summary>
 
   - `current_time -> raft.proof.full-coverage-cli-safety/fcc-current-time`
   - `raft_bin_byte_at -> raft.proof.full-coverage-cli-safety/fcc-bin-byte-at`
@@ -4522,7 +4526,8 @@ WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #28): Invalid `RAFT_NODE_I
   - `raft_stop_requested -> raft.proof.full-coverage-cli-safety/fcc-stop-requested`
   - `raft_sync_dir -> raft.proof.full-coverage-cli-safety/fcc-sync-dir`
   - `raft_tcp_accept -> raft.proof.full-coverage-cli-safety/fcc-tcp-accept`
-  - `raft_tcp_connect -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial_state -> raft.proof.link-schemas/answers-at-once`
   - `raft_tcp_listen -> raft.proof.full-coverage-cli-safety/fcc-tcp-listen`
   - `raft_tcp_now_ms -> raft.proof.full-coverage-cli-safety/fcc-tcp-now-ms`
   - `raft_tcp_poll_add -> raft.proof.full-coverage-cli-safety/fcc-tcp-poll-add`
@@ -4553,7 +4558,7 @@ WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #28): Invalid `RAFT_NODE_I
 
 ---
 
-#### `fcc-real-cli-run-node-rejects-bad-port` — **Concrete Scenario (0 inputs)** · `:ok` (13283ms) · [full_coverage_cli_safety.jank:L1162](proofs/raft/proof/full_coverage_cli_safety.jank#L1162)
+#### `fcc-real-cli-run-node-rejects-bad-port` — **Concrete Scenario (0 inputs)** · `:ok` (5949ms) · [full_coverage_cli_safety.jank:L1166](proofs/raft/proof/full_coverage_cli_safety.jank#L1166)
 
 WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #35): Invalid peer port (`99999` outside 1..65535) throws BEFORE opening any socket or `SSL_CTX`.
 
@@ -4563,14 +4568,14 @@ WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #35): Invalid peer port (`
   (= (run-fcc-cli-mode! 3) true))
 ```
 
-- **Real production code verified (415 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (25), `raft.tls` (21), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
-  <details><summary>Show all 415 real production functions</summary>
+- **Real production code verified (426 fns):** `raft.bin` (46), `raft.cli` (13), `raft.cluster` (4), `raft.core` (77), `raft.disk-store` (34), `raft.durable` (23), `raft.http-obs` (8), `raft.metrics` (6), `raft.ops` (8), `raft.protocol` (15), `raft.reactor` (8), `raft.rpc` (38), `raft.server` (27), `raft.sm` (8), `raft.storage` (5), `raft.tcp` (35), `raft.tls` (22), `raft.transport` (20), `raft.wal` (26), `raft.wire` (3)
+  <details><summary>Show all 426 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-poll-fds`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/frame-end`, `raft.bin/frame-from?`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/scan-end`, `raft.bin/scan-next-offset`, `raft.bin/scan-wal-file!`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/unfinished?`, `raft.bin/unwritten-sector?`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.bin/zero-until?`, `raft.cli/cli-seg-st`, `raft.cli/env-str`, `raft.cli/maybe-create-reactor!`, `raft.cli/maybe-start-http!`, `raft.cli/maybe-start-rpc!`, `raft.cli/noop-needed?`, `raft.cli/parse-peers`, `raft.cli/persist-seg-delta!`, `raft.cli/run-node!`, `raft.cli/should-auto-compact?`, `raft.cli/valid-node-config?`, `raft.cli/valid-optional-port?`, `raft.cli/valid-port?`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.cluster/request-vote-msg`, `raft.core/active-config`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-entries-reply`, `raft.core/append-entries-state`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/append-response-state`, `raft.core/apply-committed-clients`, `raft.core/become-candidate`, `raft.core/become-leader`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-clients`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/compact!`, `raft.core/compact-client-results`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/handle-append-entries`, `raft.core/handle-append-response`, `raft.core/handle-install-snapshot`, `raft.core/handle-request-vote`, `raft.core/handle-vote-response`, `raft.core/initial-log`, `raft.core/install-snapshot-reply`, `raft.core/install-snapshot-request`, `raft.core/install-snapshot-state`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-new-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/merge-client-results`, `raft.core/merge-entry`, `raft.core/merge-log`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/new-state`, `raft.core/next-after-reject`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/reply-append`, `raft.core/reply-vote`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.core/request-vote-granted?`, `raft.core/request-vote-state`, `raft.core/restarted`, `raft.core/start-election`, `raft.core/step-down`, `raft.core/up-to-date?`, `raft.core/vote-advance-state`, `raft.core/vote-grant-condition?`, `raft.core/vote-next-term`, `raft.core/vote-request`, `raft.core/vote-response-eligible?`, `raft.core/vote-response-state`, `raft.disk-store/advance-snap-progress`, `raft.disk-store/append-seg-wal-step!`, `raft.disk-store/byte-len`, `raft.disk-store/can-finalize-snap?`, `raft.disk-store/chunk-crc-valid?`, `raft.disk-store/clamp-segment-bytes`, `raft.disk-store/collect-seg-frames!`, `raft.disk-store/finalize-snapshot-file!`, `raft.disk-store/gc-seg-wal-step!`, `raft.disk-store/gc-segments-plan`, `raft.disk-store/i32-zero`, `raft.disk-store/init-seg-wal`, `raft.disk-store/init-snap-progress`, `raft.disk-store/manifest-path`, `raft.disk-store/min-segment-bytes`, `raft.disk-store/new-segment`, `raft.disk-store/open-seg-wal!`, `raft.disk-store/recover-seg-wal!`, `raft.disk-store/save-snapshot!`, `raft.disk-store/save-snapshot-streamed!`, `raft.disk-store/seg-append-meta`, `raft.disk-store/segment-gc-eligible?`, `raft.disk-store/segment-ids-in-order`, `raft.disk-store/segment-path`, `raft.disk-store/segments-from`, `raft.disk-store/select-manifest-state`, `raft.disk-store/should-rotate-segment?`, `raft.disk-store/snap-chunk-valid?`, `raft.disk-store/snap-final-path`, `raft.disk-store/snap-meta-path`, `raft.disk-store/snap-part-path`, `raft.disk-store/start-segment`, `raft.disk-store/update-active-seg`, `raft.disk-store/write-snapshot-chunk!`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/append-wal-record!`, `raft.durable/atomic-should-unlink?`, `raft.durable/atomic-write-durable?`, `raft.durable/crc32`, `raft.durable/cut-tail!`, `raft.durable/file-exists?`, `raft.durable/file-size`, `raft.durable/frame-bytes`, `raft.durable/load!`, `raft.durable/load-atomic!`, `raft.durable/load-wal-frames!`, `raft.durable/mkdir-p!`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/truncate!`, `raft.durable/unlink-file!`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.durable/write-atomic!`, `raft.durable/write-atomic-bytes!`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/inc-counter!`, `raft.metrics/log-event!`, `raft.metrics/new-metrics`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/handle-timeout-now`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/append-nat-vec`, `raft.protocol/apply-snapshot-chunk`, `raft.protocol/confirm-read-index`, `raft.protocol/dummy-state`, `raft.protocol/empty-nat-vec`, `raft.protocol/empty-pre-vote`, `raft.protocol/empty-snapshot-stream`, `raft.protocol/handle-pre-vote`, `raft.protocol/install-reassembled`, `raft.protocol/pre-vote-grant-condition?`, `raft.protocol/pre-vote-won?`, `raft.protocol/read-index-ready?`, `raft.protocol/record-pre-vote`, `raft.protocol/reply-pre-vote`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/became-leader?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/broadcast-vote!`, `raft.server/compact!`, `raft.server/default-clock`, `raft.server/handle!`, `raft.server/handle-ext!`, `raft.server/kv-state`, `raft.server/leader?`, `raft.server/new-server`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/reset-deadline!`, `raft.server/send!`, `raft.server/should-reset-deadline?`, `raft.server/snapshot-chunk-reply`, `raft.server/start-election!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/tick!`, `raft.server/tick-at!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.storage/persist-delta!`, `raft.storage/recover-state!`, `raft.storage/should-snapshot?`, `raft.storage/snapshot-path`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/has-complete-frame?`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/poll-add!`, `raft.tcp/poll-clear!`, `raft.tcp/poll-ready-at?`, `raft.tcp/poll-ready?`, `raft.tcp/poll-wait!`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/room-in-queue?`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/tcp-poll-fds`, `raft.tcp/up?`, `raft.tcp/valid-frame-len?`, `raft.tls/accept!`, `raft.tls/can-app-io?`, `raft.tls/can-drain-buffered?`, `raft.tls/can-queue-out?`, `raft.tls/client-ctx`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/free-ctx!`, `raft.tls/listen!`, `raft.tls/make-len-prefix`, `raft.tls/peek-header-len`, `raft.tls/poll!`, `raft.tls/reload-plan`, `raft.tls/send!`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.tls/up?`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/auth-ok?`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/close-network!`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/poll!`, `raft.transport/record-backoff!`, `raft.transport/reload-tls!`, `raft.transport/safe-read-msg`, `raft.transport/send!`, `raft.transport/take!`, `raft.transport/tcp-network`, `raft.transport/tls-live-ctxs`, `raft.transport/tls-network`, `raft.transport/valid-listener-fd?`, `raft.transport/valid-tls-handles?`, `raft.wal/apply-record`, `raft.wal/base-record`, `raft.wal/commit-record`, `raft.wal/diff-records`, `raft.wal/encode-frame`, `raft.wal/entry-record`, `raft.wal/hash-entry-i32`, `raft.wal/hash-entry-nat`, `raft.wal/hash-i32-vec`, `raft.wal/hash-nat-vec`, `raft.wal/init-prefix-acc`, `raft.wal/kind-tag`, `raft.wal/mix-i32`, `raft.wal/mix-nat`, `raft.wal/prefix-step`, `raft.wal/read-valid-prefix`, `raft.wal/recover-from-disk`, `raft.wal/replay-frames`, `raft.wal/replay-records`, `raft.wal/snapshot-record`, `raft.wal/truncate-record`, `raft.wal/valid-frame?`, `raft.wal/vote-record`, `raft.wal/wal-checksum`, `raft.wal/wal-checksum-nat`, `raft.wal/wal-magic`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`, `raft.wire/valid-msg-type?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
-- **Assumed C++/OS stubs (56):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+51 more)
-  <details><summary>Show all 56 C++/OS stub bindings</summary>
+- **Assumed C++/OS stubs (57):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_read_file`, `raft_bin_slice` (+52 more)
+  <details><summary>Show all 57 C++/OS stub bindings</summary>
 
   - `current_time -> raft.proof.full-coverage-cli-safety/fcc-current-time`
   - `raft_bin_byte_at -> raft.proof.full-coverage-cli-safety/fcc-bin-byte-at`
@@ -4601,7 +4606,8 @@ WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #35): Invalid peer port (`
   - `raft_stop_requested -> raft.proof.full-coverage-cli-safety/fcc-stop-requested`
   - `raft_sync_dir -> raft.proof.full-coverage-cli-safety/fcc-sync-dir`
   - `raft_tcp_accept -> raft.proof.full-coverage-cli-safety/fcc-tcp-accept`
-  - `raft_tcp_connect -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial -> raft.proof.full-coverage-cli-safety/fcc-tcp-connect`
+  - `raft_tcp_dial_state -> raft.proof.link-schemas/answers-at-once`
   - `raft_tcp_listen -> raft.proof.full-coverage-cli-safety/fcc-tcp-listen`
   - `raft_tcp_now_ms -> raft.proof.full-coverage-cli-safety/fcc-tcp-now-ms`
   - `raft_tcp_poll_add -> raft.proof.full-coverage-cli-safety/fcc-tcp-poll-add`
@@ -4632,7 +4638,7 @@ WHOLE-PROCESS PROOF on REAL `raft.cli/run-node!` (Bug #35): Invalid peer port (`
 
 ---
 
-#### `fc-real-bin-tlv-and-scan-safety` — **Concrete Scenario (0 inputs)** · `:ok` (4923ms) · [full_coverage_safety.jank:L585](proofs/raft/proof/full_coverage_safety.jank#L585)
+#### `fc-real-bin-tlv-and-scan-safety` — **Concrete Scenario (0 inputs)** · `:ok` (4071ms) · [full_coverage_safety.jank:L586](proofs/raft/proof/full_coverage_safety.jank#L586)
 
 WHOLE-STACK PROOF on REAL raft.bin/write-val!, encode-frame, read-val!, decode-frame-checked, decode-frame, scan-wal-file!, and raft.transport/safe-read-msg:
 1. Zero C++ byte-buffer leaks across recursive vector and map TLV encoding.
@@ -4650,11 +4656,11 @@ WHOLE-STACK PROOF on REAL raft.bin/write-val!, encode-frame, read-val!, decode-f
 
 <details><summary>Inspect exact assertion & harness code called above (2 helpers: `fc-jv-vec`, `fc-jv-map`)</summary>
 
-**`raft.proof.full-coverage-safety/fc-jv-vec`** ([full_coverage_safety.jank:L544](proofs/raft/proof/full_coverage_safety.jank#L544))
+**`raft.proof.full-coverage-safety/fc-jv-vec`** ([full_coverage_safety.jank:L545](proofs/raft/proof/full_coverage_safety.jank#L545))
 ```clojure
 (defn fc-jv-vec [] [1 2])
 ```
-**`raft.proof.full-coverage-safety/fc-jv-map`** ([full_coverage_safety.jank:L546](proofs/raft/proof/full_coverage_safety.jank#L546))
+**`raft.proof.full-coverage-safety/fc-jv-map`** ([full_coverage_safety.jank:L547](proofs/raft/proof/full_coverage_safety.jank#L547))
 ```clojure
 (defn fc-jv-map [] {:a 1})
 ```
@@ -4682,7 +4688,7 @@ WHOLE-STACK PROOF on REAL raft.bin/write-val!, encode-frame, read-val!, decode-f
 
 ---
 
-#### `fc-real-bin-tlv-primitives-safety` — **Concrete Scenario (0 inputs)** · `:ok` (5254ms) · [full_coverage_safety.jank:L567](proofs/raft/proof/full_coverage_safety.jank#L567)
+#### `fc-real-bin-tlv-primitives-safety` — **Concrete Scenario (0 inputs)** · `:ok` (4940ms) · [full_coverage_safety.jank:L568](proofs/raft/proof/full_coverage_safety.jank#L568)
 
 WHOLE-STACK PROOF on REAL raft.bin/write-val! and encode-frame for primitive EDN kinds: Zero C++ byte-buffer leaks (fc-buf-live = 0) and non-empty encoded frame across nil, bool, int, keyword, and string.
 
@@ -4698,23 +4704,23 @@ WHOLE-STACK PROOF on REAL raft.bin/write-val! and encode-frame for primitive EDN
 
 <details><summary>Inspect exact assertion & harness code called above (5 helpers: `fc-jv-nil`, `fc-jv-bool`, `fc-jv-int`, `fc-jv-kw` (+1 more))</summary>
 
-**`raft.proof.full-coverage-safety/fc-jv-nil`** ([full_coverage_safety.jank:L534](proofs/raft/proof/full_coverage_safety.jank#L534))
+**`raft.proof.full-coverage-safety/fc-jv-nil`** ([full_coverage_safety.jank:L535](proofs/raft/proof/full_coverage_safety.jank#L535))
 ```clojure
 (defn fc-jv-nil [] nil)
 ```
-**`raft.proof.full-coverage-safety/fc-jv-bool`** ([full_coverage_safety.jank:L536](proofs/raft/proof/full_coverage_safety.jank#L536))
+**`raft.proof.full-coverage-safety/fc-jv-bool`** ([full_coverage_safety.jank:L537](proofs/raft/proof/full_coverage_safety.jank#L537))
 ```clojure
 (defn fc-jv-bool [b] b)
 ```
-**`raft.proof.full-coverage-safety/fc-jv-int`** ([full_coverage_safety.jank:L538](proofs/raft/proof/full_coverage_safety.jank#L538))
+**`raft.proof.full-coverage-safety/fc-jv-int`** ([full_coverage_safety.jank:L539](proofs/raft/proof/full_coverage_safety.jank#L539))
 ```clojure
 (defn fc-jv-int [n] n)
 ```
-**`raft.proof.full-coverage-safety/fc-jv-kw`** ([full_coverage_safety.jank:L540](proofs/raft/proof/full_coverage_safety.jank#L540))
+**`raft.proof.full-coverage-safety/fc-jv-kw`** ([full_coverage_safety.jank:L541](proofs/raft/proof/full_coverage_safety.jank#L541))
 ```clojure
 (defn fc-jv-kw [] :raft)
 ```
-**`raft.proof.full-coverage-safety/fc-jv-str`** ([full_coverage_safety.jank:L542](proofs/raft/proof/full_coverage_safety.jank#L542))
+**`raft.proof.full-coverage-safety/fc-jv-str`** ([full_coverage_safety.jank:L543](proofs/raft/proof/full_coverage_safety.jank#L543))
 ```clojure
 (defn fc-jv-str [] "hi")
 ```
@@ -4739,7 +4745,7 @@ WHOLE-STACK PROOF on REAL raft.bin/write-val! and encode-frame for primitive EDN
 
 ---
 
-#### `fc-real-close-network-safety` — **Concrete Scenario (0 inputs)** · `:ok` (2341ms) · [full_coverage_safety.jank:L268](proofs/raft/proof/full_coverage_safety.jank#L268)
+#### `fc-real-close-network-safety` — **Concrete Scenario (0 inputs)** · `:ok` (1843ms) · [full_coverage_safety.jank:L269](proofs/raft/proof/full_coverage_safety.jank#L269)
 
 WHOLE-STACK PROOF on REAL raft.transport/close-network! (destructured doseq + distinct): Deduplicates overlapping connection/client FDs (10 appears in both, closed ONCE), closes all listener FDs, and empties connections/clients/listeners maps.
 
@@ -4749,17 +4755,17 @@ WHOLE-STACK PROOF on REAL raft.transport/close-network! (destructured doseq + di
   (= (run-fc-close-tcp-network!) true))
 ```
 
-- **Real production code verified (12 fns):** `raft.tcp` (3), `raft.tls` (5), `raft.transport` (4)
-  <details><summary>Show all 12 real production functions</summary>
+- **Real production code verified (13 fns):** `raft.tcp` (4), `raft.tls` (5), `raft.transport` (4)
+  <details><summary>Show all 13 real production functions</summary>
 
-  `raft.tcp/close!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tls/close!`, `raft.tls/free-ctx!`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/close-network!`, `raft.transport/tls-live-ctxs`
+  `raft.tcp/close!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tls/close!`, `raft.tls/free-ctx!`, `raft.tls/should-free-ctx?`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.transport/active-client-ctx`, `raft.transport/active-server-ctx`, `raft.transport/close-network!`, `raft.transport/tls-live-ctxs`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
 - **Assumed C++/OS stubs (3):** `raft_tcp_raw_close`, `raft_tls_raw_close`, `raft_tls_raw_free_ctx`
 
 ---
 
-#### `fc-real-linearizable-check-safety` — **Concrete Scenario (0 inputs)** · `:ok` (2374ms) · [full_coverage_safety.jank:L375](proofs/raft/proof/full_coverage_safety.jank#L375)
+#### `fc-real-linearizable-check-safety` — **Concrete Scenario (0 inputs)** · `:ok` (2223ms) · [full_coverage_safety.jank:L376](proofs/raft/proof/full_coverage_safety.jank#L376)
 
 Real raft.linearizable/check & linearizable? accept a valid sequential write(42)->read(42) history and reject a stale write(42)->read(7) history.
 
@@ -4772,13 +4778,13 @@ Real raft.linearizable/check & linearizable? accept a valid sequential write(42)
 
 <details><summary>Inspect exact assertion & harness code called above (2 helpers: `fc-lin-good-history`, `fc-lin-bad-history`)</summary>
 
-**`raft.proof.full-coverage-safety/fc-lin-good-history`** ([full_coverage_safety.jank:L365](proofs/raft/proof/full_coverage_safety.jank#L365))
+**`raft.proof.full-coverage-safety/fc-lin-good-history`** ([full_coverage_safety.jank:L366](proofs/raft/proof/full_coverage_safety.jank#L366))
 ```clojure
 (defn fc-lin-good-history []
   [{:op :write :value 42 :start 1 :end 2}
    {:op :read :value 42 :start 3 :end 4}])
 ```
-**`raft.proof.full-coverage-safety/fc-lin-bad-history`** ([full_coverage_safety.jank:L370](proofs/raft/proof/full_coverage_safety.jank#L370))
+**`raft.proof.full-coverage-safety/fc-lin-bad-history`** ([full_coverage_safety.jank:L371](proofs/raft/proof/full_coverage_safety.jank#L371))
 ```clojure
 (defn fc-lin-bad-history []
   [{:op :write :value 42 :start 1 :end 2}
@@ -4791,7 +4797,7 @@ Real raft.linearizable/check & linearizable? accept a valid sequential write(42)
 
 ---
 
-#### `fc-cli-parse-peers-safety` — **Concrete Scenario (0 inputs)** · `:ok` (1419ms) · [full_coverage_safety.jank:L99](proofs/raft/proof/full_coverage_safety.jank#L99)
+#### `fc-cli-parse-peers-safety` — **Concrete Scenario (0 inputs)** · `:ok` (1540ms) · [full_coverage_safety.jank:L100](proofs/raft/proof/full_coverage_safety.jank#L100)
 
 Real raft.cli/parse-peers parses multi-peer host:port specs cleanly and ignores blank segments.
 
@@ -4815,7 +4821,7 @@ Real raft.cli/parse-peers parses multi-peer host:port specs cleanly and ignores 
 
 <details><summary>Expand all 17 theorems in 2.7 C++ Hot-Path & Production Bug Regression Proofs</summary>
 
-#### `cpp-big-endian-u32-roundtrip` — **Universal (∀)** · `:ok` (2354ms) · [cpp_safety.jank:L547](proofs/raft/proof/cpp_safety.jank#L547)
+#### `cpp-big-endian-u32-roundtrip` — **Universal (∀)** · `:ok` (652ms) · [cpp_safety.jank:L547](proofs/raft/proof/cpp_safety.jank#L547)
 
 Production raft.bin/pack-u32 / u32-b0..b3 is an exact bijection between 4-byte tuples in [0, 255]^4 and u32 values in [0, 2^32 - 1].
 
@@ -4836,7 +4842,7 @@ Production raft.bin/pack-u32 / u32-b0..b3 is an exact bijection between 4-byte t
 
 ---
 
-#### `cpp-big-endian-u16-roundtrip` — **Universal (∀)** · `:ok` (3887ms) · [cpp_safety.jank:L477](proofs/raft/proof/cpp_safety.jank#L477)
+#### `cpp-big-endian-u16-roundtrip` — **Universal (∀)** · `:ok` (3437ms) · [cpp_safety.jank:L477](proofs/raft/proof/cpp_safety.jank#L477)
 
 Production raft.bin/pack-u16 / u16-b0 / u16-b1 is an exact bijection between byte pairs (b0, b1) in [0, 255]^2 and u16 values in [0, 65535].
 
@@ -4854,7 +4860,7 @@ Production raft.bin/pack-u16 / u16-b0 / u16-b1 is an exact bijection between byt
 
 ---
 
-#### `cpp-big-endian-u64-roundtrip` — **Universal (∀)** · `:ok` (921ms) · [cpp_safety.jank:L716](proofs/raft/proof/cpp_safety.jank#L716)
+#### `cpp-big-endian-u64-roundtrip` — **Universal (∀)** · `:ok` (572ms) · [cpp_safety.jank:L716](proofs/raft/proof/cpp_safety.jank#L716)
 
 Bug #29 fix: production raft.bin/pack-u64-halves / u64-hi / u64-lo is an exact bijection for all non-negative 64-bit signed values v in [0, 2^63 - 1] and halves (hi in [0, 2^31 - 1], lo in [0, 2^32 - 1]).
 
@@ -4874,7 +4880,7 @@ Bug #29 fix: production raft.bin/pack-u64-halves / u64-hi / u64-lo is an exact b
 
 ---
 
-#### `cpp-bin-reader-bounds-safety` — **Universal (∀)** · `:ok` (1124ms) · [cpp_safety.jank:L290](proofs/raft/proof/cpp_safety.jank#L290)
+#### `cpp-bin-reader-bounds-safety` — **Universal (∀)** · `:ok` (573ms) · [cpp_safety.jank:L290](proofs/raft/proof/cpp_safety.jank#L290)
 
 Production raft.bin/reader-can-read? / reader-next-pos / reader-ok-eof?:
 1. Sticky error: err = true implies can-read = false and ok-eof = false.
@@ -4903,7 +4909,7 @@ Production raft.bin/reader-can-read? / reader-next-pos / reader-ok-eof?:
 
 ---
 
-#### `cpp-tcp-conn-lifecycle-no-double-close` — **Universal (∀)** · `:ok` (679ms) · [cpp_safety.jank:L651](proofs/raft/proof/cpp_safety.jank#L651)
+#### `cpp-tcp-conn-lifecycle-no-double-close` — **Universal (∀)** · `:ok` (587ms) · [cpp_safety.jank:L651](proofs/raft/proof/cpp_safety.jank#L651)
 
 Bug #20 fix: production raft.tcp/should-close-now? is true iff the socket is BOTH is-open and failed (never double-closing an already-closed FD), and closed-after-evict? transitions is-open to false.
 
@@ -4926,7 +4932,7 @@ Bug #20 fix: production raft.tcp/should-close-now? is true iff the socket is BOT
 
 ---
 
-#### `cpp-tcp-framer-safety` — **Universal (∀)** · `:ok` (1061ms) · [cpp_safety.jank:L313](proofs/raft/proof/cpp_safety.jank#L313)
+#### `cpp-tcp-framer-safety` — **Universal (∀)** · `:ok` (951ms) · [cpp_safety.jank:L313](proofs/raft/proof/cpp_safety.jank#L313)
 
 Production raft.tcp/has-complete-frame? / poll-ready? / extract-action:
 1. No Bug #12 starvation: a complete buffered frame always makes poll-ready? = true,
@@ -4957,7 +4963,7 @@ Production raft.tcp/has-complete-frame? / poll-ready? / extract-action:
 
 ---
 
-#### `cpp-tcp-send-budget-safety` — **Universal (∀)** · `:ok` (1385ms) · [cpp_safety.jank:L441](proofs/raft/proof/cpp_safety.jank#L441)
+#### `cpp-tcp-send-budget-safety` — **Universal (∀)** · `:ok` (1288ms) · [cpp_safety.jank:L441](proofs/raft/proof/cpp_safety.jank#L441)
 
 Production raft.tcp/valid-frame-len? / next-send-total / remaining-ms:
 1. valid-frame-len? holds iff 0 < len <= max-frame.
@@ -4984,7 +4990,7 @@ Production raft.tcp/valid-frame-len? / next-send-total / remaining-ms:
 
 ---
 
-#### `cpp-tls-conn-guard-safety` — **Universal (∀)** · `:ok` (925ms) · [cpp_safety.jank:L355](proofs/raft/proof/cpp_safety.jank#L355)
+#### `cpp-tls-conn-guard-safety` — **Universal (∀)** · `:ok` (942ms) · [cpp_safety.jank:L355](proofs/raft/proof/cpp_safety.jank#L355)
 
 Production raft.tls/can-app-io? / should-free-ssl? / can-drain-buffered?:
 1. Mandatory mTLS + SIGPIPE guard: app I/O requires handshaken, peer-verified,
@@ -5020,7 +5026,7 @@ Production raft.tls/can-app-io? / should-free-ssl? / can-drain-buffered?:
 
 ---
 
-#### `cpp-bin-limits-bounds-safety` — **Universal (∀)** · `:ok` (774ms) · [cpp_safety.jank:L666](proofs/raft/proof/cpp_safety.jank#L666)
+#### `cpp-bin-limits-bounds-safety` — **Universal (∀)** · `:ok` (682ms) · [cpp_safety.jank:L666](proofs/raft/proof/cpp_safety.jank#L666)
 
 Bug #24 fix: production raft.bin/valid-kw-len? & valid-elem-count? enforce both lower (>= 0) and upper (<= max) bounds on TLV keyword lengths and collection element counts, preventing u16 truncation and OOM.
 
@@ -5042,7 +5048,7 @@ Bug #24 fix: production raft.bin/valid-kw-len? & valid-elem-count? enforce both 
 
 ---
 
-#### `cpp-durable-atomic-write-safety` — **Universal (∀)** · `:ok` (1133ms) · [cpp_safety.jank:L338](proofs/raft/proof/cpp_safety.jank#L338)
+#### `cpp-durable-atomic-write-safety` — **Universal (∀)** · `:ok` (908ms) · [cpp_safety.jank:L338](proofs/raft/proof/cpp_safety.jank#L338)
 
 Production raft.durable/atomic-write-durable? / atomic-should-unlink?: durability holds iff wrote-all, fsynced-tmp, renamed, and fsynced-dir are all true; tmp unlink is triggered iff rename has not yet committed.
 
@@ -5063,7 +5069,7 @@ Production raft.durable/atomic-write-durable? / atomic-should-unlink?: durabilit
 
 ---
 
-#### `cpp-durable-frame-and-sync-safety` — **Universal (∀)** · `:ok` (692ms) · [cpp_safety.jank:L772](proofs/raft/proof/cpp_safety.jank#L772)
+#### `cpp-durable-frame-and-sync-safety` — **Universal (∀)** · `:ok` (580ms) · [cpp_safety.jank:L772](proofs/raft/proof/cpp_safety.jank#L772)
 
 Bug #33 fix: production raft.durable/valid-encoded-frame? rejects empty or negative-length frames (preventing silent 0-byte persistence on oversized >4 MiB records), and sync-ok? holds iff POSIX sync_dir returned 0.
 
@@ -5083,7 +5089,7 @@ Bug #33 fix: production raft.durable/valid-encoded-frame? rejects empty or negat
 
 ---
 
-#### `cpp-bin-depth-bounds-safety` — **Universal (∀)** · `:ok` (754ms) · [cpp_safety.jank:L763](proofs/raft/proof/cpp_safety.jank#L763)
+#### `cpp-bin-depth-bounds-safety` — **Universal (∀)** · `:ok` (668ms) · [cpp_safety.jank:L763](proofs/raft/proof/cpp_safety.jank#L763)
 
 Bug #31 fix: production raft.bin/valid-depth? enforces both lower (>= 0) and upper (<= max-depth) bounds on recursive TLV encode/decode depth.
 
@@ -5101,7 +5107,7 @@ Bug #31 fix: production raft.bin/valid-depth? enforces both lower (>= 0) and upp
 
 ---
 
-#### `cpp-bin-header-reject-safety` — **Universal (∀)** · `:ok` (1050ms) · [cpp_safety.jank:L242](proofs/raft/proof/cpp_safety.jank#L242)
+#### `cpp-bin-header-reject-safety` — **Universal (∀)** · `:ok` (598ms) · [cpp_safety.jank:L242](proofs/raft/proof/cpp_safety.jank#L242)
 
 Production raft.bin/validate-header rejects truncated frames (< 13B), wrong magic (!= 0x52414654), wrong version (!= 1), negative or oversized payload length, length mismatch, and bad CRC32; and returns plen when valid.
 
@@ -5131,7 +5137,7 @@ Production raft.bin/validate-header rejects truncated frames (< 13B), wrong magi
 
 ---
 
-#### `cpp-bin-wal-scan-progress` — **Universal (∀)** · `:ok` (1947ms) · [cpp_safety.jank:L268](proofs/raft/proof/cpp_safety.jank#L268)
+#### `cpp-bin-wal-scan-progress` — **Universal (∀)** · `:ok` (584ms) · [cpp_safety.jank:L268](proofs/raft/proof/cpp_safety.jank#L268)
 
 Production raft.bin/scan-next-offset rejects torn/bad frames with -1; whenever it accepts a frame (and total <= 2147483647, max-bytes <= 4194304), the returned next offset satisfies off < next-off <= total (strict progress and zero out-of-bounds reads).
 
@@ -5156,7 +5162,7 @@ Production raft.bin/scan-next-offset rejects torn/bad frames with -1; whenever i
 
 ---
 
-#### `cpp-tls-free-ctx-guard-safety` — **Universal (∀)** · `:ok` (697ms) · [cpp_safety.jank:L706](proofs/raft/proof/cpp_safety.jank#L706)
+#### `cpp-tls-free-ctx-guard-safety` — **Universal (∀)** · `:ok` (585ms) · [cpp_safety.jank:L706](proofs/raft/proof/cpp_safety.jank#L706)
 
 Bug #27 fix: production raft.tls/should-free-ctx? returns false for every non-positive error code (<= 0, preventing SSL_CTX_free(-1..-5) segfaults) and true iff ctx-ptr > 0.
 
@@ -5174,7 +5180,7 @@ Bug #27 fix: production raft.tls/should-free-ctx? returns false for every non-po
 
 ---
 
-#### `cpp-tls-out-queue-bounds-safety` — **Universal (∀)** · `:ok` (1130ms) · [cpp_safety.jank:L419](proofs/raft/proof/cpp_safety.jank#L419)
+#### `cpp-tls-out-queue-bounds-safety` — **Universal (∀)** · `:ok` (986ms) · [cpp_safety.jank:L419](proofs/raft/proof/cpp_safety.jank#L419)
 
 Production raft.tls/can-queue-out? rejects closed/failed connections and zero/oversized frames, and whenever it accepts (for max-frame <= 4 MiB), out-len + frame-len + 4 <= 2 * max-frame with zero integer overflow.
 
@@ -5200,7 +5206,7 @@ Production raft.tls/can-queue-out? rejects closed/failed connections and zero/ov
 
 ---
 
-#### `cpp-crc32-branchless-equiv` — **Universal (∀)** · `:ok` (820ms) · [cpp_safety.jank:L614](proofs/raft/proof/cpp_safety.jank#L614)
+#### `cpp-crc32-branchless-equiv` — **Universal (∀)** · `:ok` (588ms) · [cpp_safety.jank:L614](proofs/raft/proof/cpp_safety.jank#L614)
 
 Real C++ Crc32BitStep::branchless_step (`(crc >> 1) ^ (0xEDB88320u & -(crc & 1))`) is bit-for-bit identical to the branching IEEE 802.3 CRC32 polynomial step for ALL uint32_t values crc in [0, 2^32 - 1].
 
@@ -5233,7 +5239,7 @@ Real C++ Crc32BitStep::branchless_step (`(crc >> 1) ^ (0xEDB88320u & -(crc & 1))
 
 ### 2.8 Other Raft Theorems
 
-#### `raft-removed-node-isolation` — **Universal (∀)** · `:ok` (683ms) · [consensus_safety.jank:L612](proofs/raft/proof/consensus_safety.jank#L612)
+#### `raft-removed-node-isolation` — **Universal (∀)** · `:ok` (356ms) · [consensus_safety.jank:L612](proofs/raft/proof/consensus_safety.jank#L612)
 
 Removed / Non-Member Node Isolation: a node not belonging to its own active `:peers` configuration can NEVER start an election (`start-election`), NEVER initiate a PreVote (`start-pre-vote`), NEVER trigger a leadership transfer (`handle-timeout-now`), and a leader/candidate ignores any vote or append response coming from a non-member peer `outsider`.
 
@@ -5259,7 +5265,7 @@ Removed / Non-Member Node Isolation: a node not belonging to its own active `:pe
 
 ---
 
-#### `raft-wal-crash-recovery-atomic-vote` — **Universal (∀)** · `:ok` (3862ms) · [consensus_safety.jank:L791](proofs/raft/proof/consensus_safety.jank#L791)
+#### `raft-wal-crash-recovery-atomic-vote` — **Universal (∀)** · `:ok` (1817ms) · [consensus_safety.jank:L791](proofs/raft/proof/consensus_safety.jank#L791)
 
 Crash-Safe Atomic Term+Vote WAL Recovery: After persisting a single atomic term+vote WAL record `rec` (`wal/vote-record`) and crashing mid-write with ANY torn/corrupted frame `bad` (`valid-frame? bad = false`) plus ANY trailing garbage `junk`, `wal/replay-frames` ALWAYS terminates cleanly (zero crash-loop) and recovers the EXACT persisted `term` and `voted-for` atomically.
 
@@ -5284,7 +5290,7 @@ Crash-Safe Atomic Term+Vote WAL Recovery: After persisting a single atomic term+
 
 ---
 
-#### `raft-cross-leader-monotonic-read-and-ryw` — **Universal (∀)** · `:ok` (3762ms) · [consensus_safety.jank:L350](proofs/raft/proof/consensus_safety.jank#L350)
+#### `raft-cross-leader-monotonic-read-and-ryw` — **Universal (∀)** · `:ok` (3372ms) · [consensus_safety.jank:L350](proofs/raft/proof/consensus_safety.jank#L350)
 
 Real-Time Linearizability (Monotonic Reads + Read-Your-Writes across Leaders): given any two cluster states `l1`, `l2` satisfying prefix agreement (proved universally for real raft.server by `cluster-state-machine-safety` & `dyn-cluster-commands-safety`), if `l2` confirms a `ReadIndex` with at least as many committed commands as `l1` (`|cmds(l1)| <= |cmds(l2)|`), then:
 1. `l2`'s committed prefix up to `|cmds(l1)|` equals `l1`'s committed commands
@@ -5366,7 +5372,7 @@ Real-Time Linearizability (Monotonic Reads + Read-Your-Writes across Leaders): g
 
 ---
 
-#### `raft-append-response-monotonicity-and-ooo` — **Universal (∀)** · `:ok` (1192ms) · [consensus_safety.jank:L484](proofs/raft/proof/consensus_safety.jank#L484)
+#### `raft-append-response-monotonicity-and-ooo` — **Universal (∀)** · `:ok` (617ms) · [consensus_safety.jank:L484](proofs/raft/proof/consensus_safety.jank#L484)
 
 Bug #37 / Raft §5.3 Out-of-Order RPC Safety: for ANY leader state and ANY same-term successful AppendEntriesResponse (including stale, out-of-order, or duplicate responses with arbitrary `match-index`):
 1. `:match[from]` NEVER regresses (`old-match <= new-match`);
@@ -5397,7 +5403,7 @@ Bug #37 / Raft §5.3 Out-of-Order RPC Safety: for ANY leader state and ANY same-
 
 ---
 
-#### `raft-chunked-snapshot-client-dedup-and-term-guard` — **Universal (∀)** · `:ok` (618ms) · [consensus_safety.jank:L732](proofs/raft/proof/consensus_safety.jank#L732)
+#### `raft-chunked-snapshot-client-dedup-and-term-guard` — **Universal (∀)** · `:ok` (306ms) · [consensus_safety.jank:L732](proofs/raft/proof/consensus_safety.jank#L732)
 
 Bug #39 (Client Session Dedup + Chunked InstallSnapshot):
 1. A continuation chunk (`offset > 0`) with mismatched `:last-included-term`
@@ -5435,7 +5441,7 @@ Bug #39 (Client Session Dedup + Chunked InstallSnapshot):
 
 ---
 
-#### `raft-timeout-now-strict-term-and-leader-immunity` — **Universal (∀)** · `:ok` (581ms) · [consensus_safety.jank:L762](proofs/raft/proof/consensus_safety.jank#L762)
+#### `raft-timeout-now-strict-term-and-leader-immunity` — **Universal (∀)** · `:ok` (244ms) · [consensus_safety.jank:L762](proofs/raft/proof/consensus_safety.jank#L762)
 
 Bug #40 (Ongaro §3.10 Leadership Transfer):
 1. A misrouted `:timeout-now` (`(:to msg) != (:id state)`) is ignored.
@@ -5472,7 +5478,7 @@ Bug #40 (Ongaro §3.10 Leadership Transfer):
 
 ---
 
-#### `raft-uncommitted-config-rollback-and-single-pending` — **Universal (∀)** · `:ok` (792ms) · [consensus_safety.jank:L571](proofs/raft/proof/consensus_safety.jank#L571)
+#### `raft-uncommitted-config-rollback-and-single-pending` — **Universal (∀)** · `:ok` (540ms) · [consensus_safety.jank:L571](proofs/raft/proof/consensus_safety.jank#L571)
 
 Ongaro 2015 Single-Server Reconfiguration Erratum (Raft §4.1):
 1. `core/can-change-config?` strictly refuses a second configuration change
@@ -5517,7 +5523,7 @@ Ongaro 2015 Single-Server Reconfiguration Erratum (Raft §4.1):
 
 ---
 
-#### `raft-confirmed-read-has-no-newer-leader` — **Universal (∀)** · `:ok` (674ms) · [consensus_safety.jank:L297](proofs/raft/proof/consensus_safety.jank#L297)
+#### `raft-confirmed-read-has-no-newer-leader` — **Universal (∀)** · `:ok` (305ms) · [consensus_safety.jank:L297](proofs/raft/proof/consensus_safety.jank#L297)
 
 When raft.rpc answers a read index ok, no leader of a newer term was elected before the read was asked for: every voter of `q2` would have been in that newer term `t2` when it was asked (`term-then`), and a majority wasn't.
 
@@ -5545,7 +5551,7 @@ When raft.rpc answers a read index ok, no leader of a newer term was elected bef
 
 ---
 
-#### `raft-deposed-leader-readindex-exclusion` — **Universal (∀)** · `:ok` (39978ms) · [consensus_safety.jank:L225](proofs/raft/proof/consensus_safety.jank#L225)
+#### `raft-deposed-leader-readindex-exclusion` — **Universal (∀)** · `:ok` (37767ms) · [consensus_safety.jank:L225](proofs/raft/proof/consensus_safety.jank#L225)
 
 Split-Brain Stale Read Exclusion (Ongaro PhD §6.4): Once a newer leader in term t2 > t1 has been elected by a majority quorum `q2 ⊆ peers` (whose members all persisted `term(p) >= t2`), NO deposed old leader `old-leader` in term `t1 < t2` can confirm a stale `ReadIndex` with a heartbeat quorum `acks` of peers still at `term(p) <= t1`!
 
@@ -5571,7 +5577,7 @@ Split-Brain Stale Read Exclusion (Ongaro PhD §6.4): Once a newer leader in term
 
 ---
 
-#### `raft-prevote-stale-response-and-active-leader-immunity` — **Universal (∀)** · `:ok` (624ms) · [consensus_safety.jank:L711](proofs/raft/proof/consensus_safety.jank#L711)
+#### `raft-prevote-stale-response-and-active-leader-immunity` — **Universal (∀)** · `:ok` (355ms) · [consensus_safety.jank:L711](proofs/raft/proof/consensus_safety.jank#L711)
 
 Bug #38 (Ongaro §9.6 PreVote):
 1. An active `:leader` NEVER grants a PreVote (`granted = false`).
@@ -5601,7 +5607,7 @@ Bug #38 (Ongaro §9.6 PreVote):
 
 ---
 
-#### `raft-no-uncommitted-sm-read` — **Universal (∀)** · `:ok` (600ms) · [consensus_safety.jank:L430](proofs/raft/proof/consensus_safety.jank#L430)
+#### `raft-no-uncommitted-sm-read` — **Universal (∀)** · `:ok` (457ms) · [consensus_safety.jank:L430](proofs/raft/proof/consensus_safety.jank#L430)
 
 No Uncommitted / Dirty State-Machine Reads: appending ANY uncommitted log entry `e` (`(:index e) > (:commit-index state)`) NEVER changes `committed-commands-vec` or `sm/state-kv` — uncommitted entries can never leak into KV reads.
 
@@ -5623,7 +5629,7 @@ No Uncommitted / Dirty State-Machine Reads: appending ANY uncommitted log entry 
 
 ---
 
-#### `raft-append-entries-idempotent-and-no-truncation` — **Universal (∀)** · `:ok` (503ms) · [consensus_safety.jank:L530](proofs/raft/proof/consensus_safety.jank#L530)
+#### `raft-append-entries-idempotent-and-no-truncation` — **Universal (∀)** · `:ok` (245ms) · [consensus_safety.jank:L530](proofs/raft/proof/consensus_safety.jank#L530)
 
 Raft §5.3 Rules 3–4 (Out-of-Order / Duplicate AppendEntries):
 1. `core/merge-entry` leaves the entire log untouched when an entry at
@@ -5651,7 +5657,7 @@ Raft §5.3 Rules 3–4 (Out-of-Order / Duplicate AppendEntries):
 
 ---
 
-#### `raft-figure8-no-indirect-prior-term-commit` — **Universal (∀)** · `:ok` (493ms) · [consensus_safety.jank:L409](proofs/raft/proof/consensus_safety.jank#L409)
+#### `raft-figure8-no-indirect-prior-term-commit` — **Universal (∀)** · `:ok` (367ms) · [consensus_safety.jank:L409](proofs/raft/proof/consensus_safety.jank#L409)
 
 Ongaro PhD Figure 8 Safety: `core/commit-index-next` and `core/advance-commit-to` NEVER advance `:commit-index` to a candidate index whose log entry term differs from `:current-term` — even if replicated on every server in the cluster.
 
@@ -5673,7 +5679,7 @@ Ongaro PhD Figure 8 Safety: `core/commit-index-next` and `core/advance-commit-to
 
 ---
 
-#### `raft-install-snapshot-monotonic-and-livelock-free` — **Universal (∀)** · `:ok` (721ms) · [consensus_safety.jank:L644](proofs/raft/proof/consensus_safety.jank#L644)
+#### `raft-install-snapshot-monotonic-and-livelock-free` — **Universal (∀)** · `:ok` (366ms) · [consensus_safety.jank:L644](proofs/raft/proof/consensus_safety.jank#L644)
 
 Raft §7 Figure 13 Rule 7 (InstallSnapshot Livelock & Regression Freedom):
 1. `core/install-snapshot-state` NEVER regresses `:commit-index`,
@@ -5708,7 +5714,7 @@ Raft §7 Figure 13 Rule 7 (InstallSnapshot Livelock & Regression Freedom):
 
 ---
 
-#### `raft-a-rejection-changes-what-is-sent` — **Universal (∀)** · `:ok` (582ms) · [consensus_safety.jank:L820](proofs/raft/proof/consensus_safety.jank#L820)
+#### `raft-a-rejection-changes-what-is-sent` — **Universal (∀)** · `:ok` (200ms) · [consensus_safety.jank:L820](proofs/raft/proof/consensus_safety.jank#L820)
 
 A leader never answers a rejection with the message that was rejected: as long as the follower and the leader both have entries past what the leader knows they share, the next index moves.
 
@@ -5729,7 +5735,7 @@ A leader never answers a rejection with the message that was rejected: as long a
 
 ---
 
-#### `raft-read-ack-vouches-for-its-term` — **Universal (∀)** · `:ok` (914ms) · [consensus_safety.jank:L275](proofs/raft/proof/consensus_safety.jank#L275)
+#### `raft-read-ack-vouches-for-its-term` — **Universal (∀)** · `:ok` (633ms) · [consensus_safety.jank:L275](proofs/raft/proof/consensus_safety.jank#L275)
 
 The acks of a waiting read are peers that were in the leader's own term when they answered: a peer answers only then, and an answer is counted only for the check it answers, which was sent after the read was asked for.
 
@@ -5747,7 +5753,7 @@ The acks of a waiting read are peers that were in the leader's own term when the
 
 ---
 
-#### `d2-composed-prod-net-tls-reactor-safety` — **Universal (∀)** · `:ok` (3106ms) · [d2_raft_certs.jank:L83](proofs/raft/proof/d2_raft_certs.jank#L83)
+#### `d2-composed-prod-net-tls-reactor-safety` — **Universal (∀)** · `:ok` (3252ms) · [d2_raft_certs.jank:L83](proofs/raft/proof/d2_raft_certs.jank#L83)
 
 DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ closed rfd ctx hs pv nsp failed max-f len): Proves DIRECTLY over `d2-eval` on the LIVE Analyzer IR of REAL `raft.reactor`, `raft.tls`, `raft.durable`, and `raft.tcp`:
 1. Closed reactor or negative reactor FD NEVER allows `should-close-reactor?`.
@@ -5787,7 +5793,7 @@ DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ closed rfd ctx hs pv nsp failed max-f 
 
 ---
 
-#### `d2-composed-prod-rpc-storage-cli-safety` — **Universal (∀)** · `:ok` (569ms) · [d2_raft_certs.jank:L138](proofs/raft/proof/d2_raft_certs.jank#L138)
+#### `d2-composed-prod-rpc-storage-cli-safety` — **Universal (∀)** · `:ok` (119ms) · [d2_raft_certs.jank:L138](proofs/raft/proof/d2_raft_certs.jank#L138)
 
 DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ pending max-p port commit-idx snap-idx thresh): Proves DIRECTLY over `d2-eval` on the LIVE Analyzer IR of REAL `raft.rpc`, `raft.disk-store`, and `raft.cli`:
 1. When `pending >= max-p` (or `max-p <= 0`), RPC backpressure rejects proposals.
@@ -5820,7 +5826,7 @@ DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ pending max-p port commit-idx snap-idx
 
 ---
 
-#### `d2-cert-auto-reactor-close` — **Universal (∀)** · `:ok` (326ms)
+#### `d2-cert-auto-reactor-close` — **Universal (∀)** · `:ok` (91ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.reactor/should-close-reactor?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5835,7 +5841,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.reactor/should-close-reactor?` (low
 
 ---
 
-#### `d2-cert-auto-cli-auto-compact` — **Universal (∀)** · `:ok` (377ms)
+#### `d2-cert-auto-cli-auto-compact` — **Universal (∀)** · `:ok` (87ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.cli/should-auto-compact?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5850,7 +5856,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.cli/should-auto-compact?` (lowered 
 
 ---
 
-#### `d2-cert-auto-cli-valid-port` — **Universal (∀)** · `:ok` (353ms)
+#### `d2-cert-auto-cli-valid-port` — **Universal (∀)** · `:ok` (86ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.cli/valid-port?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5865,7 +5871,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.cli/valid-port?` (lowered directly 
 
 ---
 
-#### `d2-cert-auto-durable-sync-ok` — **Universal (∀)** · `:ok` (301ms)
+#### `d2-cert-auto-durable-sync-ok` — **Universal (∀)** · `:ok` (98ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.durable/sync-ok?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5880,7 +5886,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.durable/sync-ok?` (lowered directly
 
 ---
 
-#### `d2-cert-auto-reactor-valid-rfd` — **Universal (∀)** · `:ok` (384ms)
+#### `d2-cert-auto-reactor-valid-rfd` — **Universal (∀)** · `:ok` (102ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.reactor/valid-reactor-fd?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5895,7 +5901,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.reactor/valid-reactor-fd?` (lowered
 
 ---
 
-#### `d2-cert-auto-reactor-valid-wfd` — **Universal (∀)** · `:ok` (367ms)
+#### `d2-cert-auto-reactor-valid-wfd` — **Universal (∀)** · `:ok` (86ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.reactor/valid-watch-fd?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5910,7 +5916,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.reactor/valid-watch-fd?` (lowered d
 
 ---
 
-#### `d2-cert-auto-rpc-backpressure` — **Universal (∀)** · `:ok` (368ms)
+#### `d2-cert-auto-rpc-backpressure` — **Universal (∀)** · `:ok` (87ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.rpc/can-accept-proposal?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5925,7 +5931,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.rpc/can-accept-proposal?` (lowered 
 
 ---
 
-#### `d2-cert-auto-rpc-complete` — **Universal (∀)** · `:ok` (431ms)
+#### `d2-cert-auto-rpc-complete` — **Universal (∀)** · `:ok` (93ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.rpc/complete-proposal` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5940,7 +5946,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.rpc/complete-proposal` (lowered dir
 
 ---
 
-#### `d2-cert-auto-seg-rotate` — **Universal (∀)** · `:ok` (29655ms)
+#### `d2-cert-auto-seg-rotate` — **Universal (∀)** · `:ok` (28816ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.disk-store/should-rotate-segment?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5955,7 +5961,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.disk-store/should-rotate-segment?` 
 
 ---
 
-#### `d2-cert-auto-tcp-frame-len` — **Universal (∀)** · `:ok` (339ms)
+#### `d2-cert-auto-tcp-frame-len` — **Universal (∀)** · `:ok` (332ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tcp/valid-frame-len?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5970,7 +5976,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tcp/valid-frame-len?` (lowered dire
 
 ---
 
-#### `d2-cert-auto-tls-app-io` — **Universal (∀)** · `:ok` (368ms)
+#### `d2-cert-auto-tls-app-io` — **Universal (∀)** · `:ok` (1823ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/can-app-io?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -5985,7 +5991,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/can-app-io?` (lowered directly 
 
 ---
 
-#### `d2-cert-auto-tls-free-ctx` — **Universal (∀)** · `:ok` (314ms)
+#### `d2-cert-auto-tls-free-ctx` — **Universal (∀)** · `:ok` (83ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -6000,7 +6006,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-run-fuel` — **Universal (∀)** · `:ok` (5177ms) · [election.jank:L8651](proofs/raft/proof/election.jank#L8651)
+#### `votes-run-fuel` — **Universal (∀)** · `:ok` (1543ms) · [election.jank:L8651](proofs/raft/proof/election.jank#L8651)
 
 ```clojure
 (l/defthm votes-run-fuel
@@ -6060,7 +6066,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-deliver-one` — **Universal (∀)** · `:ok` (1336ms) · [election.jank:L7779](proofs/raft/proof/election.jank#L7779)
+#### `cluster-invariant-deliver-one` — **Universal (∀)** · `:ok` (563ms) · [election.jank:L7779](proofs/raft/proof/election.jank#L7779)
 
 ```clojure
 (l/defthm cluster-invariant-deliver-one
@@ -6092,7 +6098,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `run-eq` — **Universal (∀)** · `:ok` (850ms) · [election.jank:L8699](proofs/raft/proof/election.jank#L8699)
+#### `run-eq` — **Universal (∀)** · `:ok` (334ms) · [election.jank:L8699](proofs/raft/proof/election.jank#L8699)
 
 ```clojure
 (l/defthm run-eq
@@ -6109,7 +6115,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-run-fuel` — **Universal (∀)** · `:ok` (1891ms) · [election.jank:L8597](proofs/raft/proof/election.jank#L8597)
+#### `nodes-run-fuel` — **Universal (∀)** · `:ok` (626ms) · [election.jank:L8597](proofs/raft/proof/election.jank#L8597)
 
 ```clojure
 (l/defthm nodes-run-fuel
@@ -6136,7 +6142,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `run-fuel-succ` — **Universal (∀)** · `:ok` (3385ms) · [election.jank:L8586](proofs/raft/proof/election.jank#L8586)
+#### `run-fuel-succ` — **Universal (∀)** · `:ok` (2483ms) · [election.jank:L8586](proofs/raft/proof/election.jank#L8586)
 
 ```clojure
 (l/defthm run-fuel-succ
@@ -6158,7 +6164,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `run-fuel-zero` — **Universal (∀)** · `:ok` (1241ms) · [election.jank:L8581](proofs/raft/proof/election.jank#L8581)
+#### `run-fuel-zero` — **Universal (∀)** · `:ok` (686ms) · [election.jank:L8581](proofs/raft/proof/election.jank#L8581)
 
 ```clojure
 (l/defthm run-fuel-zero
@@ -6175,7 +6181,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-deliver-one` — **Universal (∀)** · `:ok` (3249ms) · [election.jank:L8577](proofs/raft/proof/election.jank#L8577)
+#### `votes-deliver-one` — **Universal (∀)** · `:ok` (921ms) · [election.jank:L8577](proofs/raft/proof/election.jank#L8577)
 
 ```clojure
 (l/defthm votes-deliver-one
@@ -6238,7 +6244,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-step-1` — **Universal (∀)** · `:ok` (1381ms) · [election.jank:L8569](proofs/raft/proof/election.jank#L8569)
+#### `votes-step-1` — **Universal (∀)** · `:ok` (479ms) · [election.jank:L8569](proofs/raft/proof/election.jank#L8569)
 
 ```clojure
 (l/defthm votes-step-1
@@ -6307,7 +6313,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-step-0` — **Universal (∀)** · `:ok` (1350ms) · [election.jank:L8557](proofs/raft/proof/election.jank#L8557)
+#### `votes-step-0` — **Universal (∀)** · `:ok` (468ms) · [election.jank:L8557](proofs/raft/proof/election.jank#L8557)
 
 ```clojure
 (l/defthm votes-step-0
@@ -6374,7 +6380,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-step-2` — **Universal (∀)** · `:ok` (1206ms) · [election.jank:L8561](proofs/raft/proof/election.jank#L8561)
+#### `votes-step-2` — **Universal (∀)** · `:ok` (432ms) · [election.jank:L8561](proofs/raft/proof/election.jank#L8561)
 
 ```clojure
 (l/defthm votes-step-2
@@ -6441,7 +6447,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-step-3` — **Universal (∀)** · `:ok` (1358ms) · [election.jank:L8565](proofs/raft/proof/election.jank#L8565)
+#### `votes-step-3` — **Universal (∀)** · `:ok` (474ms) · [election.jank:L8565](proofs/raft/proof/election.jank#L8565)
 
 ```clojure
 (l/defthm votes-step-3
@@ -6508,7 +6514,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-deliver-one` — **Universal (∀)** · `:ok` (1709ms) · [election.jank:L8573](proofs/raft/proof/election.jank#L8573)
+#### `nodes-deliver-one` — **Universal (∀)** · `:ok` (601ms) · [election.jank:L8573](proofs/raft/proof/election.jank#L8573)
 
 ```clojure
 (l/defthm nodes-deliver-one
@@ -6547,7 +6553,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-step-0` — **Universal (∀)** · `:ok` (1005ms) · [election.jank:L8541](proofs/raft/proof/election.jank#L8541)
+#### `nodes-step-0` — **Universal (∀)** · `:ok` (386ms) · [election.jank:L8541](proofs/raft/proof/election.jank#L8541)
 
 ```clojure
 (l/defthm nodes-step-0
@@ -6590,7 +6596,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-step-1` — **Universal (∀)** · `:ok` (1046ms) · [election.jank:L8545](proofs/raft/proof/election.jank#L8545)
+#### `nodes-step-1` — **Universal (∀)** · `:ok` (401ms) · [election.jank:L8545](proofs/raft/proof/election.jank#L8545)
 
 ```clojure
 (l/defthm nodes-step-1
@@ -6633,7 +6639,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-step-2` — **Universal (∀)** · `:ok` (954ms) · [election.jank:L8549](proofs/raft/proof/election.jank#L8549)
+#### `nodes-step-2` — **Universal (∀)** · `:ok` (362ms) · [election.jank:L8549](proofs/raft/proof/election.jank#L8549)
 
 ```clojure
 (l/defthm nodes-step-2
@@ -6676,7 +6682,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-step-3` — **Universal (∀)** · `:ok` (1061ms) · [election.jank:L8553](proofs/raft/proof/election.jank#L8553)
+#### `nodes-step-3` — **Universal (∀)** · `:ok` (398ms) · [election.jank:L8553](proofs/raft/proof/election.jank#L8553)
 
 ```clojure
 (l/defthm nodes-step-3
@@ -6719,7 +6725,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-deliver-append-response` — **Universal (∀)** · `:ok` (531ms) · [election.jank:L7652](proofs/raft/proof/election.jank#L7652)
+#### `cluster-invariant-deliver-append-response` — **Universal (∀)** · `:ok` (237ms) · [election.jank:L7652](proofs/raft/proof/election.jank#L7652)
 
 ```clojure
 (l/defthm cluster-invariant-deliver-append-response
@@ -6744,7 +6750,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `deliver-append-response-evidence` — **Universal (∀)** · `:ok` (970ms) · [election.jank:L8493](proofs/raft/proof/election.jank#L8493)
+#### `deliver-append-response-evidence` — **Universal (∀)** · `:ok` (306ms) · [election.jank:L8493](proofs/raft/proof/election.jank#L8493)
 
 ```clojure
 (l/defthm deliver-append-response-evidence
@@ -6810,7 +6816,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-ids-deliver-append-response` — **Universal (∀)** · `:ok` (700ms) · [election.jank:L8521](proofs/raft/proof/election.jank#L8521)
+#### `nodes-ids-deliver-append-response` — **Universal (∀)** · `:ok` (228ms) · [election.jank:L8521](proofs/raft/proof/election.jank#L8521)
 
 ```clojure
 (l/defthm nodes-ids-deliver-append-response
@@ -6840,7 +6846,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-deliver-vote-response` — **Universal (∀)** · `:ok` (501ms) · [election.jank:L7687](proofs/raft/proof/election.jank#L7687)
+#### `cluster-invariant-deliver-vote-response` — **Universal (∀)** · `:ok` (189ms) · [election.jank:L7687](proofs/raft/proof/election.jank#L7687)
 
 ```clojure
 (l/defthm cluster-invariant-deliver-vote-response
@@ -6865,7 +6871,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `deliver-vote-response-evidence` — **Universal (∀)** · `:ok` (931ms) · [election.jank:L8469](proofs/raft/proof/election.jank#L8469)
+#### `deliver-vote-response-evidence` — **Universal (∀)** · `:ok` (286ms) · [election.jank:L8469](proofs/raft/proof/election.jank#L8469)
 
 ```clojure
 (l/defthm deliver-vote-response-evidence
@@ -6937,7 +6943,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-deliver-append` — **Universal (∀)** · `:ok` (499ms) · [election.jank:L7639](proofs/raft/proof/election.jank#L7639)
+#### `cluster-invariant-deliver-append` — **Universal (∀)** · `:ok` (176ms) · [election.jank:L7639](proofs/raft/proof/election.jank#L7639)
 
 ```clojure
 (l/defthm cluster-invariant-deliver-append
@@ -6962,7 +6968,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `deliver-vote-response-log` — **Universal (∀)** · `:ok` (1043ms) · [election.jank:L7290](proofs/raft/proof/election.jank#L7290)
+#### `deliver-vote-response-log` — **Universal (∀)** · `:ok` (805ms) · [election.jank:L7290](proofs/raft/proof/election.jank#L7290)
 
 ```clojure
 (l/defthm deliver-vote-response-log
@@ -6980,7 +6986,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-ids-split-deliver-vote-response` — **Universal (∀)** · `:ok` (627ms) · [election.jank:L8529](proofs/raft/proof/election.jank#L8529)
+#### `nodes-ids-split-deliver-vote-response` — **Universal (∀)** · `:ok` (214ms) · [election.jank:L8529](proofs/raft/proof/election.jank#L8529)
 
 ```clojure
 (l/defthm nodes-ids-split-deliver-vote-response
@@ -7019,7 +7025,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-deliver-request-vote` — **Universal (∀)** · `:ok` (635ms) · [election.jank:L7731](proofs/raft/proof/election.jank#L7731)
+#### `cluster-invariant-deliver-request-vote` — **Universal (∀)** · `:ok` (229ms) · [election.jank:L7731](proofs/raft/proof/election.jank#L7731)
 
 ```clojure
 (l/defthm cluster-invariant-deliver-request-vote
@@ -7053,7 +7059,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `deliver-append-evidence` — **Universal (∀)** · `:ok` (739ms) · [election.jank:L8489](proofs/raft/proof/election.jank#L8489)
+#### `deliver-append-evidence` — **Universal (∀)** · `:ok` (328ms) · [election.jank:L8489](proofs/raft/proof/election.jank#L8489)
 
 ```clojure
 (l/defthm deliver-append-evidence
@@ -7101,7 +7107,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-ids-deliver-append` — **Universal (∀)** · `:ok` (579ms) · [election.jank:L8517](proofs/raft/proof/election.jank#L8517)
+#### `nodes-ids-deliver-append` — **Universal (∀)** · `:ok` (185ms) · [election.jank:L8517](proofs/raft/proof/election.jank#L8517)
 
 ```clojure
 (l/defthm nodes-ids-deliver-append
@@ -7131,7 +7137,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `request-vote-reply-logged` — **Universal (∀)** · `:ok` (452ms) · [election.jank:L7720](proofs/raft/proof/election.jank#L7720)
+#### `request-vote-reply-logged` — **Universal (∀)** · `:ok` (207ms) · [election.jank:L7720](proofs/raft/proof/election.jank#L7720)
 
 ```clojure
 (l/defthm request-vote-reply-logged
@@ -7154,7 +7160,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `deliver-request-vote-evidence` — **Universal (∀)** · `:ok` (875ms) · [election.jank:L8497](proofs/raft/proof/election.jank#L8497)
+#### `deliver-request-vote-evidence` — **Universal (∀)** · `:ok` (293ms) · [election.jank:L8497](proofs/raft/proof/election.jank#L8497)
 
 ```clojure
 (l/defthm deliver-request-vote-evidence
@@ -7217,7 +7223,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `deliver-request-vote-log-faithful` — **Universal (∀)** · `:ok` (1112ms) · [election.jank:L8775](proofs/raft/proof/election.jank#L8775)
+#### `deliver-request-vote-log-faithful` — **Universal (∀)** · `:ok` (365ms) · [election.jank:L8775](proofs/raft/proof/election.jank#L8775)
 
 ```clojure
 (l/defthm deliver-request-vote-log-faithful
@@ -7287,7 +7293,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-ids-split-deliver-request-vote` — **Universal (∀)** · `:ok` (569ms) · [election.jank:L8525](proofs/raft/proof/election.jank#L8525)
+#### `nodes-ids-split-deliver-request-vote` — **Universal (∀)** · `:ok` (188ms) · [election.jank:L8525](proofs/raft/proof/election.jank#L8525)
 
 ```clojure
 (l/defthm nodes-ids-split-deliver-request-vote
@@ -7326,7 +7332,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `request-vote-logs-grant` — **Universal (∀)** · `:ok` (397ms) · [election.jank:L7305](proofs/raft/proof/election.jank#L7305)
+#### `request-vote-logs-grant` — **Universal (∀)** · `:ok` (125ms) · [election.jank:L7305](proofs/raft/proof/election.jank#L7305)
 
 ```clojure
 (l/defthm request-vote-logs-grant
@@ -7358,7 +7364,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `delivery-state-evidence` — **Universal (∀)** · `:ok` (619ms) · [election.jank:L8416](proofs/raft/proof/election.jank#L8416)
+#### `delivery-state-evidence` — **Universal (∀)** · `:ok` (219ms) · [election.jank:L8416](proofs/raft/proof/election.jank#L8416)
 
 ```clojure
 (l/defthm delivery-state-evidence
@@ -7423,7 +7429,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `start-election-evidence` — **Universal (∀)** · `:ok` (621ms) · [election.jank:L8282](proofs/raft/proof/election.jank#L8282)
+#### `start-election-evidence` — **Universal (∀)** · `:ok` (202ms) · [election.jank:L8282](proofs/raft/proof/election.jank#L8282)
 
 ```clojure
 (l/defthm start-election-evidence
@@ -7468,7 +7474,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `start-election-log-faithful` — **Universal (∀)** · `:ok` (880ms) · [election.jank:L8771](proofs/raft/proof/election.jank#L8771)
+#### `start-election-log-faithful` — **Universal (∀)** · `:ok` (341ms) · [election.jank:L8771](proofs/raft/proof/election.jank#L8771)
 
 ```clojure
 (l/defthm start-election-log-faithful
@@ -7529,7 +7535,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `start-election-self-vote` — **Universal (∀)** · `:ok` (339ms) · [election.jank:L7864](proofs/raft/proof/election.jank#L7864)
+#### `start-election-self-vote` — **Universal (∀)** · `:ok` (116ms) · [election.jank:L7864](proofs/raft/proof/election.jank#L7864)
 
 ```clojure
 (l/defthm start-election-self-vote
@@ -7554,7 +7560,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-evidence-append-response` — **Universal (∀)** · `:ok` (464ms) · [election.jank:L8036](proofs/raft/proof/election.jank#L8036)
+#### `votes-evidence-append-response` — **Universal (∀)** · `:ok` (122ms) · [election.jank:L8036](proofs/raft/proof/election.jank#L8036)
 
 ```clojure
 (l/defthm votes-evidence-append-response
@@ -7605,7 +7611,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `append-response-id` — **Universal (∀)** · `:ok` (336ms) · [election.jank:L8172](proofs/raft/proof/election.jank#L8172)
+#### `append-response-id` — **Universal (∀)** · `:ok` (111ms) · [election.jank:L8172](proofs/raft/proof/election.jank#L8172)
 
 ```clojure
 (l/defthm append-response-id
@@ -7631,7 +7637,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-response-message-evidence` — **Universal (∀)** · `:ok` (480ms) · [election.jank:L8378](proofs/raft/proof/election.jank#L8378)
+#### `vote-response-message-evidence` — **Universal (∀)** · `:ok` (142ms) · [election.jank:L8378](proofs/raft/proof/election.jank#L8378)
 
 ```clojure
 (l/defthm vote-response-message-evidence
@@ -7677,7 +7683,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-set-node-region` — **Universal (∀)** · `:ok` (535ms) · [election.jank:L7665](proofs/raft/proof/election.jank#L7665)
+#### `cluster-invariant-set-node-region` — **Universal (∀)** · `:ok` (267ms) · [election.jank:L7665](proofs/raft/proof/election.jank#L7665)
 
 ```clojure
 (l/defthm cluster-invariant-set-node-region
@@ -7711,7 +7717,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `handle-vote-response-id` — **Universal (∀)** · `:ok` (477ms) · [election.jank:L8159](proofs/raft/proof/election.jank#L8159)
+#### `handle-vote-response-id` — **Universal (∀)** · `:ok` (240ms) · [election.jank:L8159](proofs/raft/proof/election.jank#L8159)
 
 ```clojure
 (l/defthm handle-vote-response-id
@@ -7740,7 +7746,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-response-evidence` — **Universal (∀)** · `:ok` (308ms) · [election.jank:L7955](proofs/raft/proof/election.jank#L7955)
+#### `vote-response-evidence` — **Universal (∀)** · `:ok` (96ms) · [election.jank:L7955](proofs/raft/proof/election.jank#L7955)
 
 ```clojure
 (l/defthm vote-response-evidence
@@ -7783,7 +7789,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-response-evidence-cond` — **Universal (∀)** · `:ok` (195ms) · [election.jank:L8329](proofs/raft/proof/election.jank#L8329)
+#### `vote-response-evidence-cond` — **Universal (∀)** · `:ok` (114ms) · [election.jank:L8329](proofs/raft/proof/election.jank#L8329)
 
 ```clojure
 (l/defthm vote-response-evidence-cond
@@ -7831,7 +7837,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-broadcast` — **Universal (∀)** · `:ok` (990ms) · [election.jank:L7622](proofs/raft/proof/election.jank#L7622)
+#### `cluster-invariant-broadcast` — **Universal (∀)** · `:ok` (1054ms) · [election.jank:L7622](proofs/raft/proof/election.jank#L7622)
 
 ```clojure
 (l/defthm cluster-invariant-broadcast
@@ -7860,7 +7866,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `leader-has-majority` — **Universal (∀)** · `:ok` (3058ms) · [election.jank:L7266](proofs/raft/proof/election.jank#L7266)
+#### `leader-has-majority` — **Universal (∀)** · `:ok` (3211ms) · [election.jank:L7266](proofs/raft/proof/election.jank#L7266)
 
 ```clojure
 (l/defthm leader-has-majority
@@ -7884,7 +7890,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-response-current` — **Universal (∀)** · `:ok` (240ms) · [election.jank:L7884](proofs/raft/proof/election.jank#L7884)
+#### `vote-response-current` — **Universal (∀)** · `:ok` (75ms) · [election.jank:L7884](proofs/raft/proof/election.jank#L7884)
 
 ```clojure
 (l/defthm vote-response-current
@@ -7902,7 +7908,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-response-id` — **Universal (∀)** · `:ok` (220ms) · [election.jank:L8163](proofs/raft/proof/election.jank#L8163)
+#### `vote-response-id` — **Universal (∀)** · `:ok` (73ms) · [election.jank:L8163](proofs/raft/proof/election.jank#L8163)
 
 ```clojure
 (l/defthm vote-response-id
@@ -7919,7 +7925,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-response-votes-mem` — **Universal (∀)** · `:ok` (118ms) · [election.jank:L7902](proofs/raft/proof/election.jank#L7902)
+#### `vote-response-votes-mem` — **Universal (∀)** · `:ok` (60ms) · [election.jank:L7902](proofs/raft/proof/election.jank#L7902)
 
 ```clojure
 (l/defthm vote-response-votes-mem
@@ -7938,7 +7944,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `become-leader-majority` — **Universal (∀)** · `:ok` (242ms) · [election.jank:L8704](proofs/raft/proof/election.jank#L8704)
+#### `become-leader-majority` — **Universal (∀)** · `:ok` (189ms) · [election.jank:L8704](proofs/raft/proof/election.jank#L8704)
 
 ```clojure
 (l/defthm become-leader-majority
@@ -7961,7 +7967,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `grant-evidence` — **Universal (∀)** · `:ok` (556ms) · [election.jank:L8481](proofs/raft/proof/election.jank#L8481)
+#### `grant-evidence` — **Universal (∀)** · `:ok` (156ms) · [election.jank:L8481](proofs/raft/proof/election.jank#L8481)
 
 ```clojure
 (l/defthm grant-evidence
@@ -8092,7 +8098,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `grant-unicity` — **Universal (∀)** · `:ok` (369ms) · [election.jank:L7822](proofs/raft/proof/election.jank#L7822)
+#### `grant-unicity` — **Universal (∀)** · `:ok` (112ms) · [election.jank:L7822](proofs/raft/proof/election.jank#L7822)
 
 ```clojure
 (l/defthm grant-unicity
@@ -8121,7 +8127,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `request-vote-granted-current` — **Universal (∀)** · `:ok` (308ms) · [election.jank:L7814](proofs/raft/proof/election.jank#L7814)
+#### `request-vote-granted-current` — **Universal (∀)** · `:ok` (70ms) · [election.jank:L7814](proofs/raft/proof/election.jank#L7814)
 
 ```clojure
 (l/defthm request-vote-granted-current
@@ -8141,7 +8147,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `request-vote-granted-voted-for` — **Universal (∀)** · `:ok` (268ms) · [election.jank:L7806](proofs/raft/proof/election.jank#L7806)
+#### `request-vote-granted-voted-for` — **Universal (∀)** · `:ok` (88ms) · [election.jank:L7806](proofs/raft/proof/election.jank#L7806)
 
 ```clojure
 (l/defthm request-vote-granted-voted-for
@@ -8161,7 +8167,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `request-vote-state-same-vote` — **Universal (∀)** · `:ok` (371ms) · [election.jank:L8755](proofs/raft/proof/election.jank#L8755)
+#### `request-vote-state-same-vote` — **Universal (∀)** · `:ok` (75ms) · [election.jank:L8755](proofs/raft/proof/election.jank#L8755)
 
 ```clojure
 (l/defthm request-vote-state-same-vote
@@ -8196,7 +8202,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-evidence-request-vote` — **Universal (∀)** · `:ok` (353ms) · [election.jank:L8040](proofs/raft/proof/election.jank#L8040)
+#### `votes-evidence-request-vote` — **Universal (∀)** · `:ok` (74ms) · [election.jank:L8040](proofs/raft/proof/election.jank#L8040)
 
 ```clojure
 (l/defthm votes-evidence-request-vote
@@ -8247,7 +8253,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cond-evidence` — **Universal (∀)** · `:ok` (631ms) · [election.jank:L8477](proofs/raft/proof/election.jank#L8477)
+#### `cond-evidence` — **Universal (∀)** · `:ok` (287ms) · [election.jank:L8477](proofs/raft/proof/election.jank#L8477)
 
 ```clojure
 (l/defthm cond-evidence
@@ -8349,7 +8355,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `request-vote-id` — **Universal (∀)** · `:ok` (265ms) · [election.jank:L8155](proofs/raft/proof/election.jank#L8155)
+#### `request-vote-id` — **Universal (∀)** · `:ok` (88ms) · [election.jank:L8155](proofs/raft/proof/election.jank#L8155)
 
 ```clojure
 (l/defthm request-vote-id
@@ -8375,7 +8381,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `request-vote-state-term-le` — **Universal (∀)** · `:ok` (377ms) · [election.jank:L8751](proofs/raft/proof/election.jank#L8751)
+#### `request-vote-state-term-le` — **Universal (∀)** · `:ok` (91ms) · [election.jank:L8751](proofs/raft/proof/election.jank#L8751)
 
 ```clojure
 (l/defthm request-vote-state-term-le
@@ -8405,7 +8411,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-grant-lock` — **Universal (∀)** · `:ok` (292ms) · [election.jank:L8717](proofs/raft/proof/election.jank#L8717)
+#### `vote-grant-lock` — **Universal (∀)** · `:ok` (65ms) · [election.jank:L8717](proofs/raft/proof/election.jank#L8717)
 
 ```clojure
 (l/defthm vote-grant-lock
@@ -8429,7 +8435,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-evidence-append-entries` — **Universal (∀)** · `:ok` (345ms) · [election.jank:L8032](proofs/raft/proof/election.jank#L8032)
+#### `votes-evidence-append-entries` — **Universal (∀)** · `:ok` (94ms) · [election.jank:L8032](proofs/raft/proof/election.jank#L8032)
 
 ```clojure
 (l/defthm votes-evidence-append-entries
@@ -8480,7 +8486,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `append-entries-id` — **Universal (∀)** · `:ok` (270ms) · [election.jank:L8168](proofs/raft/proof/election.jank#L8168)
+#### `append-entries-id` — **Universal (∀)** · `:ok` (65ms) · [election.jank:L8168](proofs/raft/proof/election.jank#L8168)
 
 ```clojure
 (l/defthm append-entries-id
@@ -8506,7 +8512,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-votes-evidence-enqueue-all` — **Universal (∀)** · `:ok` (485ms) · [election.jank:L7994](proofs/raft/proof/election.jank#L7994)
+#### `cluster-votes-evidence-enqueue-all` — **Universal (∀)** · `:ok` (267ms) · [election.jank:L7994](proofs/raft/proof/election.jank#L7994)
 
 ```clojure
 (l/defthm cluster-votes-evidence-enqueue-all
@@ -8555,7 +8561,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-votes-evidence-enqueue-all-id` — **Universal (∀)** · `:ok` (106ms) · [election.jank:L8074](proofs/raft/proof/election.jank#L8074)
+#### `cluster-votes-evidence-enqueue-all-id` — **Universal (∀)** · `:ok` (85ms) · [election.jank:L8074](proofs/raft/proof/election.jank#L8074)
 
 ```clojure
 (l/defthm cluster-votes-evidence-enqueue-all-id
@@ -8595,7 +8601,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-votes-evidence-record-vote` — **Universal (∀)** · `:ok` (366ms) · [election.jank:L7998](proofs/raft/proof/election.jank#L7998)
+#### `cluster-votes-evidence-record-vote` — **Universal (∀)** · `:ok` (68ms) · [election.jank:L7998](proofs/raft/proof/election.jank#L7998)
 
 ```clojure
 (l/defthm cluster-votes-evidence-record-vote
@@ -8657,7 +8663,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-votes-evidence-record-vote-id` — **Universal (∀)** · `:ok` (117ms) · [election.jank:L8102](proofs/raft/proof/election.jank#L8102)
+#### `cluster-votes-evidence-record-vote-id` — **Universal (∀)** · `:ok` (69ms) · [election.jank:L8102](proofs/raft/proof/election.jank#L8102)
 
 ```clojure
 (l/defthm cluster-votes-evidence-record-vote-id
@@ -8712,7 +8718,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-votes-evidence-set-node` — **Universal (∀)** · `:ok` (375ms) · [election.jank:L7986](proofs/raft/proof/election.jank#L7986)
+#### `cluster-votes-evidence-set-node` — **Universal (∀)** · `:ok` (75ms) · [election.jank:L7986](proofs/raft/proof/election.jank#L7986)
 
 ```clojure
 (l/defthm cluster-votes-evidence-set-node
@@ -8768,7 +8774,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `enqueue-all-log-faithful` — **Universal (∀)** · `:ok` (106ms) · [election.jank:L8759](proofs/raft/proof/election.jank#L8759)
+#### `enqueue-all-log-faithful` — **Universal (∀)** · `:ok` (63ms) · [election.jank:L8759](proofs/raft/proof/election.jank#L8759)
 
 ```clojure
 (l/defthm enqueue-all-log-faithful
@@ -8823,7 +8829,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `record-vote-log-faithful` — **Universal (∀)** · `:ok` (169ms) · [election.jank:L8747](proofs/raft/proof/election.jank#L8747)
+#### `record-vote-log-faithful` — **Universal (∀)** · `:ok` (75ms) · [election.jank:L8747](proofs/raft/proof/election.jank#L8747)
 
 ```clojure
 (l/defthm record-vote-log-faithful
@@ -8905,7 +8911,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `record-vote-log-unicity` — **Universal (∀)** · `:ok` (290ms) · [election.jank:L8739](proofs/raft/proof/election.jank#L8739)
+#### `record-vote-log-unicity` — **Universal (∀)** · `:ok` (251ms) · [election.jank:L8739](proofs/raft/proof/election.jank#L8739)
 
 ```clojure
 (l/defthm record-vote-log-unicity
@@ -8978,7 +8984,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `set-node-log-faithful` — **Universal (∀)** · `:ok` (180ms) · [election.jank:L8743](proofs/raft/proof/election.jank#L8743)
+#### `set-node-log-faithful` — **Universal (∀)** · `:ok` (83ms) · [election.jank:L8743](proofs/raft/proof/election.jank#L8743)
 
 ```clojure
 (l/defthm set-node-log-faithful
@@ -9053,7 +9059,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-votes-evidence-enqueue` — **Universal (∀)** · `:ok` (310ms) · [election.jank:L7990](proofs/raft/proof/election.jank#L7990)
+#### `cluster-votes-evidence-enqueue` — **Universal (∀)** · `:ok` (59ms) · [election.jank:L7990](proofs/raft/proof/election.jank#L7990)
 
 ```clojure
 (l/defthm cluster-votes-evidence-enqueue
@@ -9097,7 +9103,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-votes-evidence-enqueue-id` — **Universal (∀)** · `:ok` (122ms) · [election.jank:L8044](proofs/raft/proof/election.jank#L8044)
+#### `cluster-votes-evidence-enqueue-id` — **Universal (∀)** · `:ok` (285ms) · [election.jank:L8044](proofs/raft/proof/election.jank#L8044)
 
 ```clojure
 (l/defthm cluster-votes-evidence-enqueue-id
@@ -9132,7 +9138,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `enqueue-log-faithful` — **Universal (∀)** · `:ok` (136ms) · [election.jank:L8767](proofs/raft/proof/election.jank#L8767)
+#### `enqueue-log-faithful` — **Universal (∀)** · `:ok` (58ms) · [election.jank:L8767](proofs/raft/proof/election.jank#L8767)
 
 ```clojure
 (l/defthm enqueue-log-faithful
@@ -9183,7 +9189,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `node-set-other` — **Universal (∀)** · `:ok` (135ms) · [election.jank:L7856](proofs/raft/proof/election.jank#L7856)
+#### `node-set-other` — **Universal (∀)** · `:ok` (73ms) · [election.jank:L7856](proofs/raft/proof/election.jank#L7856)
 
 ```clojure
 (l/defthm node-set-other
@@ -9199,7 +9205,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `node-set-same` — **Universal (∀)** · `:ok` (306ms) · [election.jank:L7851](proofs/raft/proof/election.jank#L7851)
+#### `node-set-same` — **Universal (∀)** · `:ok` (58ms) · [election.jank:L7851](proofs/raft/proof/election.jank#L7851)
 
 ```clojure
 (l/defthm node-set-same
@@ -9212,7 +9218,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-record-vote` — **Universal (∀)** · `:ok` (341ms) · [election.jank:L7700](proofs/raft/proof/election.jank#L7700)
+#### `cluster-invariant-record-vote` — **Universal (∀)** · `:ok` (128ms) · [election.jank:L7700](proofs/raft/proof/election.jank#L7700)
 
 ```clojure
 (l/defthm cluster-invariant-record-vote
@@ -9240,7 +9246,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-evidence-become-leader` — **Universal (∀)** · `:ok` (225ms) · [election.jank:L8002](proofs/raft/proof/election.jank#L8002)
+#### `votes-evidence-become-leader` — **Universal (∀)** · `:ok` (43ms) · [election.jank:L8002](proofs/raft/proof/election.jank#L8002)
 
 ```clojure
 (l/defthm votes-evidence-become-leader
@@ -9278,7 +9284,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `votes-evidence-node` — **Universal (∀)** · `:ok` (341ms) · [election.jank:L8412](proofs/raft/proof/election.jank#L8412)
+#### `votes-evidence-node` — **Universal (∀)** · `:ok` (70ms) · [election.jank:L8412](proofs/raft/proof/election.jank#L8412)
 
 ```clojure
 (l/defthm votes-evidence-node
@@ -9333,7 +9339,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `become-leader-id` — **Universal (∀)** · `:ok` (182ms) · [election.jank:L8150](proofs/raft/proof/election.jank#L8150)
+#### `become-leader-id` — **Universal (∀)** · `:ok` (34ms) · [election.jank:L8150](proofs/raft/proof/election.jank#L8150)
 
 ```clojure
 (l/defthm become-leader-id
@@ -9346,7 +9352,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-enqueue-all` — **Universal (∀)** · `:ok` (288ms) · [election.jank:L7579](proofs/raft/proof/election.jank#L7579)
+#### `cluster-invariant-enqueue-all` — **Universal (∀)** · `:ok` (82ms) · [election.jank:L7579](proofs/raft/proof/election.jank#L7579)
 
 ```clojure
 (l/defthm cluster-invariant-enqueue-all
@@ -9372,7 +9378,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-set-node` — **Universal (∀)** · `:ok` (283ms) · [election.jank:L7566](proofs/raft/proof/election.jank#L7566)
+#### `cluster-invariant-set-node` — **Universal (∀)** · `:ok` (62ms) · [election.jank:L7566](proofs/raft/proof/election.jank#L7566)
 
 ```clojure
 (l/defthm cluster-invariant-set-node
@@ -9393,7 +9399,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-nil` — **Universal (∀)** · `:ok` (184ms) · [election.jank:L7375](proofs/raft/proof/election.jank#L7375)
+#### `messages-logged-nil` — **Universal (∀)** · `:ok` (38ms) · [election.jank:L7375](proofs/raft/proof/election.jank#L7375)
 
 ```clojure
 (l/defthm messages-logged-nil
@@ -9406,7 +9412,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `new-cluster-ids-ok` — **Universal (∀)** · `:ok` (335ms) · [election.jank:L8230](proofs/raft/proof/election.jank#L8230)
+#### `new-cluster-ids-ok` — **Universal (∀)** · `:ok` (330ms) · [election.jank:L8230](proofs/raft/proof/election.jank#L8230)
 
 ```clojure
 (l/defthm new-cluster-ids-ok
@@ -9421,7 +9427,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `node-id` — **Universal (∀)** · `:ok` (294ms) · [election.jank:L8262](proofs/raft/proof/election.jank#L8262)
+#### `node-id` — **Universal (∀)** · `:ok` (60ms) · [election.jank:L8262](proofs/raft/proof/election.jank#L8262)
 
 ```clojure
 (l/defthm node-id
@@ -9447,7 +9453,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-assoc-move` — **Universal (∀)** · `:ok` (234ms) · [election.jank:L7753](proofs/raft/proof/election.jank#L7753)
+#### `cluster-invariant-assoc-move` — **Universal (∀)** · `:ok` (274ms) · [election.jank:L7753](proofs/raft/proof/election.jank#L7753)
 
 ```clojure
 (l/defthm cluster-invariant-assoc-move
@@ -9471,7 +9477,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-enqueue` — **Universal (∀)** · `:ok` (75ms) · [election.jank:L7406](proofs/raft/proof/election.jank#L7406)
+#### `cluster-invariant-enqueue` — **Universal (∀)** · `:ok` (81ms) · [election.jank:L7406](proofs/raft/proof/election.jank#L7406)
 
 ```clojure
 (l/defthm cluster-invariant-enqueue
@@ -9493,7 +9499,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-monotone` — **Universal (∀)** · `:ok` (120ms) · [election.jank:L7533](proofs/raft/proof/election.jank#L7533)
+#### `cluster-invariant-monotone` — **Universal (∀)** · `:ok` (97ms) · [election.jank:L7533](proofs/raft/proof/election.jank#L7533)
 
 ```clojure
 (l/defthm cluster-invariant-monotone
@@ -9520,7 +9526,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-invariant-move` — **Universal (∀)** · `:ok` (261ms) · [election.jank:L7518](proofs/raft/proof/election.jank#L7518)
+#### `cluster-invariant-move` — **Universal (∀)** · `:ok` (269ms) · [election.jank:L7518](proofs/raft/proof/election.jank#L7518)
 
 ```clojure
 (l/defthm cluster-invariant-move
@@ -9540,7 +9546,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `commit-clients-evidence` — **Universal (∀)** · `:ok` (191ms) · [election.jank:L8485](proofs/raft/proof/election.jank#L8485)
+#### `commit-clients-evidence` — **Universal (∀)** · `:ok` (54ms) · [election.jank:L8485](proofs/raft/proof/election.jank#L8485)
 
 ```clojure
 (l/defthm commit-clients-evidence
@@ -9587,7 +9593,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-append-general` — **Universal (∀)** · `:ok` (133ms) · [election.jank:L7504](proofs/raft/proof/election.jank#L7504)
+#### `messages-logged-append-general` — **Universal (∀)** · `:ok` (57ms) · [election.jank:L7504](proofs/raft/proof/election.jank#L7504)
 
 ```clojure
 (l/defthm messages-logged-append-general
@@ -9609,7 +9615,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-enqueue` — **Universal (∀)** · `:ok` (266ms) · [election.jank:L7392](proofs/raft/proof/election.jank#L7392)
+#### `messages-logged-enqueue` — **Universal (∀)** · `:ok` (284ms) · [election.jank:L7392](proofs/raft/proof/election.jank#L7392)
 
 ```clojure
 (l/defthm messages-logged-enqueue
@@ -9628,7 +9634,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-head` — **Universal (∀)** · `:ok` (213ms) · [election.jank:L8647](proofs/raft/proof/election.jank#L8647)
+#### `messages-logged-head` — **Universal (∀)** · `:ok` (82ms) · [election.jank:L8647](proofs/raft/proof/election.jank#L8647)
 
 ```clojure
 (l/defthm messages-logged-head
@@ -9661,7 +9667,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-monotone` — **Universal (∀)** · `:ok` (256ms) · [election.jank:L7450](proofs/raft/proof/election.jank#L7450)
+#### `messages-logged-monotone` — **Universal (∀)** · `:ok` (53ms) · [election.jank:L7450](proofs/raft/proof/election.jank#L7450)
 
 ```clojure
 (l/defthm messages-logged-monotone
@@ -9684,7 +9690,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-tail` — **Universal (∀)** · `:ok` (89ms) · [election.jank:L7465](proofs/raft/proof/election.jank#L7465)
+#### `messages-logged-tail` — **Universal (∀)** · `:ok` (222ms) · [election.jank:L7465](proofs/raft/proof/election.jank#L7465)
 
 ```clojure
 (l/defthm messages-logged-tail
@@ -9699,7 +9705,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-append` — **Universal (∀)** · `:ok` (499ms) · [election.jank:L7384](proofs/raft/proof/election.jank#L7384)
+#### `messages-logged-append` — **Universal (∀)** · `:ok` (343ms) · [election.jank:L7384](proofs/raft/proof/election.jank#L7384)
 
 ```clojure
 (l/defthm messages-logged-append
@@ -9715,7 +9721,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-eq-fold` — **Universal (∀)** · `:ok` (74ms) · [election.jank:L7427](proofs/raft/proof/election.jank#L7427)
+#### `messages-logged-eq-fold` — **Universal (∀)** · `:ok` (41ms) · [election.jank:L7427](proofs/raft/proof/election.jank#L7427)
 
 ```clojure
 (l/defthm messages-logged-eq-fold
@@ -9729,7 +9735,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-fold-cons` — **Universal (∀)** · `:ok` (206ms) · [election.jank:L7442](proofs/raft/proof/election.jank#L7442)
+#### `messages-logged-fold-cons` — **Universal (∀)** · `:ok` (67ms) · [election.jank:L7442](proofs/raft/proof/election.jank#L7442)
 
 ```clojure
 (l/defthm messages-logged-fold-cons
@@ -9745,7 +9751,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `reduce-ids-ok` — **Universal (∀)** · `:ok` (179ms) · [election.jank:L8214](proofs/raft/proof/election.jank#L8214)
+#### `reduce-ids-ok` — **Universal (∀)** · `:ok` (41ms) · [election.jank:L8214](proofs/raft/proof/election.jank#L8214)
 
 ```clojure
 (l/defthm reduce-ids-ok
@@ -9769,7 +9775,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `set-node-record-vote-commute` — **Universal (∀)** · `:ok` (282ms) · [election.jank:L8763](proofs/raft/proof/election.jank#L8763)
+#### `set-node-record-vote-commute` — **Universal (∀)** · `:ok` (53ms) · [election.jank:L8763](proofs/raft/proof/election.jank#L8763)
 
 ```clojure
 (l/defthm set-node-record-vote-commute
@@ -9796,7 +9802,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `append-request-logged` — **Universal (∀)** · `:ok` (190ms) · [election.jank:L7552](proofs/raft/proof/election.jank#L7552)
+#### `append-request-logged` — **Universal (∀)** · `:ok` (38ms) · [election.jank:L7552](proofs/raft/proof/election.jank#L7552)
 
 ```clojure
 (l/defthm append-request-logged
@@ -9811,7 +9817,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-fold-false` — **Universal (∀)** · `:ok` (181ms) · [election.jank:L7433](proofs/raft/proof/election.jank#L7433)
+#### `messages-logged-fold-false` — **Universal (∀)** · `:ok` (39ms) · [election.jank:L7433](proofs/raft/proof/election.jank#L7433)
 
 ```clojure
 (l/defthm messages-logged-fold-false
@@ -9824,7 +9830,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `messages-logged-fold-identity` — **Universal (∀)** · `:ok` (203ms) · [election.jank:L7438](proofs/raft/proof/election.jank#L7438)
+#### `messages-logged-fold-identity` — **Universal (∀)** · `:ok` (192ms) · [election.jank:L7438](proofs/raft/proof/election.jank#L7438)
 
 ```clojure
 (l/defthm messages-logged-fold-identity
@@ -9849,7 +9855,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `record-vote-preserves-vote-for` — **Universal (∀)** · `:ok` (284ms) · [election.jank:L7342](proofs/raft/proof/election.jank#L7342)
+#### `record-vote-preserves-vote-for` — **Universal (∀)** · `:ok` (278ms) · [election.jank:L7342](proofs/raft/proof/election.jank#L7342)
 
 ```clojure
 (l/defthm record-vote-preserves-vote-for
@@ -9869,7 +9875,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `reply-append-logged` — **Universal (∀)** · `:ok` (171ms) · [election.jank:L7559](proofs/raft/proof/election.jank#L7559)
+#### `reply-append-logged` — **Universal (∀)** · `:ok` (35ms) · [election.jank:L7559](proofs/raft/proof/election.jank#L7559)
 
 ```clojure
 (l/defthm reply-append-logged
@@ -9884,7 +9890,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `response-logged-reply` — **Universal (∀)** · `:ok` (165ms) · [election.jank:L7366](proofs/raft/proof/election.jank#L7366)
+#### `response-logged-reply` — **Universal (∀)** · `:ok` (59ms) · [election.jank:L7366](proofs/raft/proof/election.jank#L7366)
 
 ```clojure
 (l/defthm response-logged-reply
@@ -9901,7 +9907,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `add-vote-mem` — **Universal (∀)** · `:ok` (23ms) · [election.jank:L7877](proofs/raft/proof/election.jank#L7877)
+#### `add-vote-mem` — **Universal (∀)** · `:ok` (14ms) · [election.jank:L7877](proofs/raft/proof/election.jank#L7877)
 
 ```clojure
 (l/defthm add-vote-mem
@@ -9916,7 +9922,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `deliver-one-move-head` — **Universal (∀)** · `:ok` (297ms) · [election.jank:L7772](proofs/raft/proof/election.jank#L7772)
+#### `deliver-one-move-head` — **Universal (∀)** · `:ok` (256ms) · [election.jank:L7772](proofs/raft/proof/election.jank#L7772)
 
 ```clojure
 (l/defthm deliver-one-move-head
@@ -9931,7 +9937,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `enqueue-log` — **Universal (∀)** · `:ok` (240ms) · [election.jank:L7283](proofs/raft/proof/election.jank#L7283)
+#### `enqueue-log` — **Universal (∀)** · `:ok` (48ms) · [election.jank:L7283](proofs/raft/proof/election.jank#L7283)
 
 ```clojure
 (l/defthm enqueue-log
@@ -9946,7 +9952,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `granted-reply-logged` — **Universal (∀)** · `:ok` (46ms) · [election.jank:L8365](proofs/raft/proof/election.jank#L8365)
+#### `granted-reply-logged` — **Universal (∀)** · `:ok` (44ms) · [election.jank:L8365](proofs/raft/proof/election.jank#L8365)
 
 ```clojure
 (l/defthm granted-reply-logged
@@ -9967,7 +9973,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-enqueue-all-eq` — **Universal (∀)** · `:ok` (206ms) · [election.jank:L8509](proofs/raft/proof/election.jank#L8509)
+#### `nodes-enqueue-all-eq` — **Universal (∀)** · `:ok` (213ms) · [election.jank:L8509](proofs/raft/proof/election.jank#L8509)
 
 ```clojure
 (l/defthm nodes-enqueue-all-eq
@@ -9989,7 +9995,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-ids-enqueue-all` — **Universal (∀)** · `:ok` (109ms) · [election.jank:L8513](proofs/raft/proof/election.jank#L8513)
+#### `nodes-ids-enqueue-all` — **Universal (∀)** · `:ok` (87ms) · [election.jank:L8513](proofs/raft/proof/election.jank#L8513)
 
 ```clojure
 (l/defthm nodes-ids-enqueue-all
@@ -10015,7 +10021,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-ids-record-vote` — **Universal (∀)** · `:ok` (261ms) · [election.jank:L8274](proofs/raft/proof/election.jank#L8274)
+#### `nodes-ids-record-vote` — **Universal (∀)** · `:ok` (72ms) · [election.jank:L8274](proofs/raft/proof/election.jank#L8274)
 
 ```clojure
 (l/defthm nodes-ids-record-vote
@@ -10044,7 +10050,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-ids-set-node` — **Universal (∀)** · `:ok` (293ms) · [election.jank:L8266](proofs/raft/proof/election.jank#L8266)
+#### `nodes-ids-set-node` — **Universal (∀)** · `:ok` (55ms) · [election.jank:L8266](proofs/raft/proof/election.jank#L8266)
 
 ```clojure
 (l/defthm nodes-ids-set-node
@@ -10075,7 +10081,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-record-vote-eq` — **Universal (∀)** · `:ok` (200ms) · [election.jank:L8505](proofs/raft/proof/election.jank#L8505)
+#### `nodes-record-vote-eq` — **Universal (∀)** · `:ok` (207ms) · [election.jank:L8505](proofs/raft/proof/election.jank#L8505)
 
 ```clojure
 (l/defthm nodes-record-vote-eq
@@ -10097,7 +10103,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `response-logged-monotone` — **Universal (∀)** · `:ok` (202ms) · [election.jank:L7420](proofs/raft/proof/election.jank#L7420)
+#### `response-logged-monotone` — **Universal (∀)** · `:ok` (42ms) · [election.jank:L7420](proofs/raft/proof/election.jank#L7420)
 
 ```clojure
 (l/defthm response-logged-monotone
@@ -10112,7 +10118,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-for-append` — **Universal (∀)** · `:ok` (53ms) · [election.jank:L7325](proofs/raft/proof/election.jank#L7325)
+#### `vote-for-append` — **Universal (∀)** · `:ok` (16ms) · [election.jank:L7325](proofs/raft/proof/election.jank#L7325)
 
 ```clojure
 (l/defthm vote-for-append
@@ -10128,7 +10134,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `become-candidate-id` — **Universal (∀)** · `:ok` (179ms) · [election.jank:L8145](proofs/raft/proof/election.jank#L8145)
+#### `become-candidate-id` — **Universal (∀)** · `:ok` (29ms) · [election.jank:L8145](proofs/raft/proof/election.jank#L8145)
 
 ```clojure
 (l/defthm become-candidate-id
@@ -10141,7 +10147,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `eligible-granted` — **Universal (∀)** · `:ok` (47ms) · [election.jank:L8315](proofs/raft/proof/election.jank#L8315)
+#### `eligible-granted` — **Universal (∀)** · `:ok` (29ms) · [election.jank:L8315](proofs/raft/proof/election.jank#L8315)
 
 ```clojure
 (l/defthm eligible-granted
@@ -10156,7 +10162,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `eligible-term` — **Universal (∀)** · `:ok` (40ms) · [election.jank:L8322](proofs/raft/proof/election.jank#L8322)
+#### `eligible-term` — **Universal (∀)** · `:ok` (34ms) · [election.jank:L8322](proofs/raft/proof/election.jank#L8322)
 
 ```clojure
 (l/defthm eligible-term
@@ -10171,7 +10177,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `key-transport` — **Universal (∀)** · `:ok` (41ms) · [election.jank:L8473](proofs/raft/proof/election.jank#L8473)
+#### `key-transport` — **Universal (∀)** · `:ok` (34ms) · [election.jank:L8473](proofs/raft/proof/election.jank#L8473)
 
 ```clojure
 (l/defthm key-transport
@@ -10212,7 +10218,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-enqueue-eq` — **Universal (∀)** · `:ok` (365ms) · [election.jank:L8501](proofs/raft/proof/election.jank#L8501)
+#### `nodes-enqueue-eq` — **Universal (∀)** · `:ok` (438ms) · [election.jank:L8501](proofs/raft/proof/election.jank#L8501)
 
 ```clojure
 (l/defthm nodes-enqueue-eq
@@ -10234,7 +10240,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `nodes-ids-enqueue` — **Universal (∀)** · `:ok` (290ms) · [election.jank:L8270](proofs/raft/proof/election.jank#L8270)
+#### `nodes-ids-enqueue` — **Universal (∀)** · `:ok` (49ms) · [election.jank:L8270](proofs/raft/proof/election.jank#L8270)
 
 ```clojure
 (l/defthm nodes-ids-enqueue
@@ -10263,7 +10269,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `state-evidence-key` — **Universal (∀)** · `:ok` (296ms) · [election.jank:L8278](proofs/raft/proof/election.jank#L8278)
+#### `state-evidence-key` — **Universal (∀)** · `:ok` (198ms) · [election.jank:L8278](proofs/raft/proof/election.jank#L8278)
 
 ```clojure
 (l/defthm state-evidence-key
@@ -10299,7 +10305,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-for-conj` — **Universal (∀)** · `:ok` (39ms) · [election.jank:L8729](proofs/raft/proof/election.jank#L8729)
+#### `vote-for-conj` — **Universal (∀)** · `:ok` (18ms) · [election.jank:L8729](proofs/raft/proof/election.jank#L8729)
 
 ```clojure
 (l/defthm vote-for-conj
@@ -10317,7 +10323,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-for-monotone` — **Universal (∀)** · `:ok` (65ms) · [election.jank:L7333](proofs/raft/proof/election.jank#L7333)
+#### `vote-for-monotone` — **Universal (∀)** · `:ok` (16ms) · [election.jank:L7333](proofs/raft/proof/election.jank#L7333)
 
 ```clojure
 (l/defthm vote-for-monotone
@@ -10334,7 +10340,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-next-term-eq` — **Universal (∀)** · `:ok` (33ms) · [election.jank:L7799](proofs/raft/proof/election.jank#L7799)
+#### `vote-next-term-eq` — **Universal (∀)** · `:ok` (11ms) · [election.jank:L7799](proofs/raft/proof/election.jank#L7799)
 
 ```clojure
 (l/defthm vote-next-term-eq
@@ -10349,7 +10355,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-response-eligible-role` — **Universal (∀)** · `:ok` (133ms) · [election.jank:L7948](proofs/raft/proof/election.jank#L7948)
+#### `vote-response-eligible-role` — **Universal (∀)** · `:ok` (29ms) · [election.jank:L7948](proofs/raft/proof/election.jank#L7948)
 
 ```clojure
 (l/defthm vote-response-eligible-role
@@ -10364,7 +10370,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `assoc-ids-ok` — **Universal (∀)** · `:ok` (63ms) · [election.jank:L8201](proofs/raft/proof/election.jank#L8201)
+#### `assoc-ids-ok` — **Universal (∀)** · `:ok` (31ms) · [election.jank:L8201](proofs/raft/proof/election.jank#L8201)
 
 ```clojure
 (l/defthm assoc-ids-ok
@@ -10384,7 +10390,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `jank-get-assoc-other` — **Universal (∀)** · `:ok` (69ms) · [election.jank:L7844](proofs/raft/proof/election.jank#L7844)
+#### `jank-get-assoc-other` — **Universal (∀)** · `:ok` (28ms) · [election.jank:L7844](proofs/raft/proof/election.jank#L7844)
 
 ```clojure
 (l/defthm jank-get-assoc-other
@@ -10398,7 +10404,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `jank-get-assoc-same` — **Universal (∀)** · `:ok` (475ms) · [election.jank:L7839](proofs/raft/proof/election.jank#L7839)
+#### `jank-get-assoc-same` — **Universal (∀)** · `:ok` (362ms) · [election.jank:L7839](proofs/raft/proof/election.jank#L7839)
 
 ```clojure
 (l/defthm jank-get-assoc-same
@@ -10410,7 +10416,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `jank-get-id` — **Universal (∀)** · `:ok` (382ms) · [election.jank:L8176](proofs/raft/proof/election.jank#L8176)
+#### `jank-get-id` — **Universal (∀)** · `:ok` (482ms) · [election.jank:L8176](proofs/raft/proof/election.jank#L8176)
 
 ```clojure
 (l/defthm jank-get-id
@@ -10428,7 +10434,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `list-fold-and` — **Universal (∀)** · `:ok` (47ms) · [election.jank:L7495](proofs/raft/proof/election.jank#L7495)
+#### `list-fold-and` — **Universal (∀)** · `:ok` (32ms) · [election.jank:L7495](proofs/raft/proof/election.jank#L7495)
 
 ```clojure
 (l/defthm list-fold-and
@@ -10444,7 +10450,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `list-fold-false` — **Universal (∀)** · `:ok` (470ms) · [election.jank:L7490](proofs/raft/proof/election.jank#L7490)
+#### `list-fold-false` — **Universal (∀)** · `:ok` (397ms) · [election.jank:L7490](proofs/raft/proof/election.jank#L7490)
 
 ```clojure
 (l/defthm list-fold-false
@@ -10456,7 +10462,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `prod-split` — **Universal (∀)** · `:ok` (32ms) · [election.jank:L8537](proofs/raft/proof/election.jank#L8537)
+#### `prod-split` — **Universal (∀)** · `:ok` (33ms) · [election.jank:L8537](proofs/raft/proof/election.jank#L8537)
 
 ```clojure
 (l/defthm prod-split
@@ -10486,7 +10492,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `split-prod` — **Universal (∀)** · `:ok` (62ms) · [election.jank:L8533](proofs/raft/proof/election.jank#L8533)
+#### `split-prod` — **Universal (∀)** · `:ok` (31ms) · [election.jank:L8533](proofs/raft/proof/election.jank#L8533)
 
 ```clojure
 (l/defthm split-prod
@@ -10516,7 +10522,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `run-term-holds` — **Universal (∀)** · `:ok` (871ms) · [mutation_run.jank:L264](proofs/raft/proof/mutation_run.jank#L264)
+#### `run-term-holds` — **Universal (∀)** · `:ok` (427ms) · [mutation_run.jank:L264](proofs/raft/proof/mutation_run.jank#L264)
 
 ```clojure
 (l/defthm run-term-holds
@@ -10542,7 +10548,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `leader-append-holds` — **Universal (∀)** · `:ok` (1142ms) · [mutation_run.jank:L387](proofs/raft/proof/mutation_run.jank#L387)
+#### `leader-append-holds` — **Universal (∀)** · `:ok` (420ms) · [mutation_run.jank:L387](proofs/raft/proof/mutation_run.jank#L387)
 
 ```clojure
 (l/defthm leader-append-holds
@@ -10575,7 +10581,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `step-term-holds` — **Universal (∀)** · `:ok` (842ms) · [mutation_run.jank:L234](proofs/raft/proof/mutation_run.jank#L234)
+#### `step-term-holds` — **Universal (∀)** · `:ok` (399ms) · [mutation_run.jank:L234](proofs/raft/proof/mutation_run.jank#L234)
 
 ```clojure
 (l/defthm step-term-holds
@@ -10601,7 +10607,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `advance-commit-holds` — **Universal (∀)** · `:ok` (419ms) · [mutation_run.jank:L204](proofs/raft/proof/mutation_run.jank#L204)
+#### `advance-commit-holds` — **Universal (∀)** · `:ok` (222ms) · [mutation_run.jank:L204](proofs/raft/proof/mutation_run.jank#L204)
 
 ```clojure
 (l/defthm advance-commit-holds
@@ -10623,7 +10629,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-advance-log-holds` — **Universal (∀)** · `:ok` (231ms) · [mutation_run.jank:L124](proofs/raft/proof/mutation_run.jank#L124)
+#### `vote-advance-log-holds` — **Universal (∀)** · `:ok` (230ms) · [mutation_run.jank:L124](proofs/raft/proof/mutation_run.jank#L124)
 
 ```clojure
 (l/defthm vote-advance-log-holds
@@ -10645,7 +10651,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `become-candidate-holds` — **Universal (∀)** · `:ok` (222ms) · [mutation_run.jank:L98](proofs/raft/proof/mutation_run.jank#L98)
+#### `become-candidate-holds` — **Universal (∀)** · `:ok` (200ms) · [mutation_run.jank:L98](proofs/raft/proof/mutation_run.jank#L98)
 
 ```clojure
 (l/defthm become-candidate-holds
@@ -10667,7 +10673,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-enqueue-holds` — **Universal (∀)** · `:ok` (251ms) · [mutation_run.jank:L295](proofs/raft/proof/mutation_run.jank#L295)
+#### `cluster-enqueue-holds` — **Universal (∀)** · `:ok` (224ms) · [mutation_run.jank:L295](proofs/raft/proof/mutation_run.jank#L295)
 
 ```clojure
 (l/defthm cluster-enqueue-holds
@@ -10689,7 +10695,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `commit-next-holds` — **Universal (∀)** · `:ok` (227ms) · [mutation_run.jank:L175](proofs/raft/proof/mutation_run.jank#L175)
+#### `commit-next-holds` — **Universal (∀)** · `:ok` (185ms) · [mutation_run.jank:L175](proofs/raft/proof/mutation_run.jank#L175)
 
 ```clojure
 (l/defthm commit-next-holds
@@ -10711,7 +10717,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `quorum-general-holds` — **Universal (∀)** · `:ok` (63ms) · [mutation_run.jank:L401](proofs/raft/proof/mutation_run.jank#L401)
+#### `quorum-general-holds` — **Universal (∀)** · `:ok` (14ms) · [mutation_run.jank:L401](proofs/raft/proof/mutation_run.jank#L401)
 
 ```clojure
 (l/defthm quorum-general-holds
@@ -10750,7 +10756,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `vote-next-term-holds` — **Universal (∀)** · `:ok` (195ms) · [mutation_run.jank:L72](proofs/raft/proof/mutation_run.jank#L72)
+#### `vote-next-term-holds` — **Universal (∀)** · `:ok` (185ms) · [mutation_run.jank:L72](proofs/raft/proof/mutation_run.jank#L72)
 
 ```clojure
 (l/defthm vote-next-term-holds
@@ -10772,7 +10778,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-run-holds` — **Concrete Scenario (0 inputs)** · `:ok` (1072ms) · [mutation_run.jank:L362](proofs/raft/proof/mutation_run.jank#L362)
+#### `cluster-run-holds` — **Concrete Scenario (0 inputs)** · `:ok` (529ms) · [mutation_run.jank:L362](proofs/raft/proof/mutation_run.jank#L362)
 
 ```clojure
 (l/defthm cluster-run-holds
@@ -10815,7 +10821,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `cluster-deliver-holds` — **Concrete Scenario (0 inputs)** · `:ok` (1111ms) · [mutation_run.jank:L327](proofs/raft/proof/mutation_run.jank#L327)
+#### `cluster-deliver-holds` — **Concrete Scenario (0 inputs)** · `:ok` (481ms) · [mutation_run.jank:L327](proofs/raft/proof/mutation_run.jank#L327)
 
 ```clojure
 (l/defthm cluster-deliver-holds
@@ -10847,7 +10853,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `majority-holds` — **Concrete Scenario (0 inputs)** · `:ok` (211ms) · [mutation_run.jank:L44](proofs/raft/proof/mutation_run.jank#L44)
+#### `majority-holds` — **Concrete Scenario (0 inputs)** · `:ok` (185ms) · [mutation_run.jank:L44](proofs/raft/proof/mutation_run.jank#L44)
 
 ```clojure
 (l/defthm majority-holds
@@ -10868,7 +10874,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `merge-entry-holds` — **Concrete Scenario (0 inputs)** · `:ok` (327ms) · [mutation_run.jank:L144](proofs/raft/proof/mutation_run.jank#L144)
+#### `merge-entry-holds` — **Concrete Scenario (0 inputs)** · `:ok` (197ms) · [mutation_run.jank:L144](proofs/raft/proof/mutation_run.jank#L144)
 
 ```clojure
 (l/defthm merge-entry-holds
@@ -10892,7 +10898,216 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.tls/should-free-ctx?` (lowered dire
 
 ---
 
-#### `raft-reactor-lifecycle-guards-safety` — **Universal (∀)** · `:ok` (27767ms) · [prod_ops_net_safety.jank:L72](proofs/raft/proof/prod_ops_net_safety.jank#L72)
+#### `a-peer-never-makes-a-node-wait` — **Universal (∀)** · `:ok` (540ms) · [peer_links.jank:L187](proofs/raft/proof/peer_links.jank#L187)
+
+Whether the peer is silent, refuses, breaks off, or takes little or nothing.
+
+```clojure
+(l/defthm a-peer-never-makes-a-node-wait
+  []
+  (l/forall [state :in [-111 0 1] broken :in [true false] a :in [0 1 99] b :in [0 5] now :in (moments)]
+    (= (waits-with state broken a b now) 0)))
+```
+
+<details><summary>Inspect exact assertion & harness code called above (2 helpers: `moments`, `waits-with`)</summary>
+
+**`raft.proof.peer-links/moments`** ([peer_links.jank:L161](proofs/raft/proof/peer_links.jank#L161))
+```clojure
+(defn moments [] [2 2001 2002 5000])
+```
+**`raft.proof.peer-links/waits-with`** ([peer_links.jank:L174](proofs/raft/proof/peer_links.jank#L174))
+```clojure
+(defn waits-with
+  "How often dialing, posting twice and flushing wait for a socket that says
+  `state` and takes `a` and `b` bytes, or is `broken`."
+  [state broken a b now]
+  (dialed!)
+  (tcp/post! 7 "ab")
+  (reset! broken? broken)
+  (flush-at! 1 state [a b 0])
+  (tcp/post! 7 "cd")
+  (flush-at! now state [b a 0])
+  (deref waits))
+```
+</details>
+
+- **Real production code verified (23 fns):** `raft.bin` (4), `raft.tcp` (19)
+  <details><summary>Show all 23 real production functions</summary>
+
+  `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/room-in-queue?`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/valid-frame-len?`
+  </details>
+- **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
+- **Assumed C++/OS stubs (9):** `raft_bin_slice`, `raft_buf_finish_str`, `raft_buf_new`, `raft_buf_push_u8`, `raft_tcp_dial` (+4 more)
+  <details><summary>Show all 9 C++/OS stub bindings</summary>
+
+  - `raft_bin_slice -> raft.proof.peer-links/slice-model`
+  - `raft_buf_finish_str -> raft.proof.peer-links/finish-model`
+  - `raft_buf_new -> raft.proof.peer-links/new-buffer-model`
+  - `raft_buf_push_u8 -> raft.proof.peer-links/push-model`
+  - `raft_tcp_dial -> raft.proof.peer-links/dial-model`
+  - `raft_tcp_dial_state -> raft.proof.peer-links/dial-state-model`
+  - `raft_tcp_now_ms -> raft.proof.peer-links/clock-model`
+  - `raft_tcp_raw_close -> raft.proof.peer-links/close-model`
+  - `raft_tcp_raw_send -> raft.proof.peer-links/send-model`
+  </details>
+
+---
+
+#### `a-peer-that-stops-reading-is-given-up` — **Universal (∀)** · `:ok` (119ms) · [peer_links.jank:L254](proofs/raft/proof/peer_links.jank#L254)
+
+Two seconds after the last byte it took.
+
+```clojure
+(l/defthm a-peer-that-stops-reading-is-given-up
+  []
+  (l/forall [now :in (moments)]
+    (= (stuck? now) (> now 2001))))
+```
+
+<details><summary>Inspect exact assertion & harness code called above (1 helper: `moments`)</summary>
+
+**`raft.proof.peer-links/moments`** ([peer_links.jank:L161](proofs/raft/proof/peer_links.jank#L161))
+```clojure
+(defn moments [] [2 2001 2002 5000])
+```
+</details>
+
+- **Real production code verified (23 fns):** `raft.bin` (4), `raft.tcp` (19)
+  <details><summary>Show all 23 real production functions</summary>
+
+  `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/room-in-queue?`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/valid-frame-len?`
+  </details>
+- **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
+- **Assumed C++/OS stubs (9):** `raft_bin_slice`, `raft_buf_finish_str`, `raft_buf_new`, `raft_buf_push_u8`, `raft_tcp_dial` (+4 more)
+  <details><summary>Show all 9 C++/OS stub bindings</summary>
+
+  - `raft_bin_slice -> raft.proof.peer-links/slice-model`
+  - `raft_buf_finish_str -> raft.proof.peer-links/finish-model`
+  - `raft_buf_new -> raft.proof.peer-links/new-buffer-model`
+  - `raft_buf_push_u8 -> raft.proof.peer-links/push-model`
+  - `raft_tcp_dial -> raft.proof.peer-links/dial-model`
+  - `raft_tcp_dial_state -> raft.proof.peer-links/dial-state-model`
+  - `raft_tcp_now_ms -> raft.proof.peer-links/clock-model`
+  - `raft_tcp_raw_close -> raft.proof.peer-links/close-model`
+  - `raft_tcp_raw_send -> raft.proof.peer-links/send-model`
+  </details>
+
+---
+
+#### `a-refused-link-fails-at-once` — **Universal (∀)** · `:ok` (152ms) · [peer_links.jank:L237](proofs/raft/proof/peer_links.jank#L237)
+
+```clojure
+(l/defthm a-refused-link-fails-at-once
+  [[state :i32]]
+  (l/given [refused (< state 0)]
+    (= (refused? state) true)))
+```
+
+- **Real production code verified (23 fns):** `raft.bin` (4), `raft.tcp` (19)
+  <details><summary>Show all 23 real production functions</summary>
+
+  `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/room-in-queue?`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/valid-frame-len?`
+  </details>
+- **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
+- **Assumed C++/OS stubs (9):** `raft_bin_slice`, `raft_buf_finish_str`, `raft_buf_new`, `raft_buf_push_u8`, `raft_tcp_dial` (+4 more)
+  <details><summary>Show all 9 C++/OS stub bindings</summary>
+
+  - `raft_bin_slice -> raft.proof.peer-links/slice-model`
+  - `raft_buf_finish_str -> raft.proof.peer-links/finish-model`
+  - `raft_buf_new -> raft.proof.peer-links/new-buffer-model`
+  - `raft_buf_push_u8 -> raft.proof.peer-links/push-model`
+  - `raft_tcp_dial -> raft.proof.peer-links/dial-model`
+  - `raft_tcp_dial_state -> raft.proof.peer-links/dial-state-model`
+  - `raft_tcp_now_ms -> raft.proof.peer-links/clock-model`
+  - `raft_tcp_raw_close -> raft.proof.peer-links/close-model`
+  - `raft_tcp_raw_send -> raft.proof.peer-links/send-model`
+  </details>
+
+---
+
+#### `a-silent-peer-is-given-up-after-two-seconds` — **Universal (∀)** · `:ok` (8128ms) · [peer_links.jank:L218](proofs/raft/proof/peer_links.jank#L218)
+
+And not before: a slow one still gets what was posted.
+
+```clojure
+(l/defthm a-silent-peer-is-given-up-after-two-seconds
+  [[now :i64]]
+  (= (given-up? now) (> now 2000)))
+```
+
+- **Real production code verified (23 fns):** `raft.bin` (4), `raft.tcp` (19)
+  <details><summary>Show all 23 real production functions</summary>
+
+  `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/room-in-queue?`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/valid-frame-len?`
+  </details>
+- **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
+- **Assumed C++/OS stubs (9):** `raft_bin_slice`, `raft_buf_finish_str`, `raft_buf_new`, `raft_buf_push_u8`, `raft_tcp_dial` (+4 more)
+  <details><summary>Show all 9 C++/OS stub bindings</summary>
+
+  - `raft_bin_slice -> raft.proof.peer-links/slice-model`
+  - `raft_buf_finish_str -> raft.proof.peer-links/finish-model`
+  - `raft_buf_new -> raft.proof.peer-links/new-buffer-model`
+  - `raft_buf_push_u8 -> raft.proof.peer-links/push-model`
+  - `raft_tcp_dial -> raft.proof.peer-links/dial-model`
+  - `raft_tcp_dial_state -> raft.proof.peer-links/dial-state-model`
+  - `raft_tcp_now_ms -> raft.proof.peer-links/clock-model`
+  - `raft_tcp_raw_close -> raft.proof.peer-links/close-model`
+  - `raft_tcp_raw_send -> raft.proof.peer-links/send-model`
+  </details>
+
+---
+
+#### `every-byte-goes-out-once-and-in-order` — **Universal (∀)** · `:ok` (41612ms) · [peer_links.jank:L114](proofs/raft/proof/peer_links.jank#L114)
+
+What is posted before the link is up waits, and however the kernel cuts it, the peer gets each byte once, in order.
+
+```clojure
+(l/defthm every-byte-goes-out-once-and-in-order
+  []
+  (l/forall [a :in [1 2 5] b :in [0 1 6] c :in [0 1 3]]
+    (= (wire-after-cuts a b c) "LEN:abLEN:cd")))
+```
+
+<details><summary>Inspect exact assertion & harness code called above (1 helper: `wire-after-cuts`)</summary>
+
+**`raft.proof.peer-links/wire-after-cuts`** ([peer_links.jank:L102](proofs/raft/proof/peer_links.jank#L102))
+```clojure
+(defn wire-after-cuts
+  "Two frames posted before the link is up, then taken as the kernel likes."
+  [a b c]
+  (dialed!)
+  (tcp/post! 7 "ab")
+  (tcp/post! 7 "cd")
+  (flush-at! 1 1 [a b 0])
+  (flush-at! 2 1 [c 0])
+  (flush-at! 3 1 [99])
+  (deref wire))
+```
+</details>
+
+- **Real production code verified (23 fns):** `raft.bin` (4), `raft.tcp` (19)
+  <details><summary>Show all 23 real production functions</summary>
+
+  `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/room-in-queue?`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/valid-frame-len?`
+  </details>
+- **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
+- **Assumed C++/OS stubs (9):** `raft_bin_slice`, `raft_buf_finish_str`, `raft_buf_new`, `raft_buf_push_u8`, `raft_tcp_dial` (+4 more)
+  <details><summary>Show all 9 C++/OS stub bindings</summary>
+
+  - `raft_bin_slice -> raft.proof.peer-links/slice-model`
+  - `raft_buf_finish_str -> raft.proof.peer-links/finish-model`
+  - `raft_buf_new -> raft.proof.peer-links/new-buffer-model`
+  - `raft_buf_push_u8 -> raft.proof.peer-links/push-model`
+  - `raft_tcp_dial -> raft.proof.peer-links/dial-model`
+  - `raft_tcp_dial_state -> raft.proof.peer-links/dial-state-model`
+  - `raft_tcp_now_ms -> raft.proof.peer-links/clock-model`
+  - `raft_tcp_raw_close -> raft.proof.peer-links/close-model`
+  - `raft_tcp_raw_send -> raft.proof.peer-links/send-model`
+  </details>
+
+---
+
+#### `raft-reactor-lifecycle-guards-safety` — **Universal (∀)** · `:ok` (23754ms) · [prod_ops_net_safety.jank:L73](proofs/raft/proof/prod_ops_net_safety.jank#L73)
 
 OS kqueue/epoll reactor lifecycle guards on REAL raft.reactor:
 1. A closed reactor (`closed = true`) or negative reactor FD (`rfd < 0`)
@@ -10922,7 +11137,7 @@ OS kqueue/epoll reactor lifecycle guards on REAL raft.reactor:
 
 ---
 
-#### `raft-http-observability-routing-safety` — **Universal (∀)** · `:ok` (1817ms) · [prod_ops_net_safety.jank:L176](proofs/raft/proof/prod_ops_net_safety.jank#L176)
+#### `raft-http-observability-routing-safety` — **Universal (∀)** · `:ok` (1730ms) · [prod_ops_net_safety.jank:L177](proofs/raft/proof/prod_ops_net_safety.jank#L177)
 
 HTTP observability routing soundness on REAL raft.http-obs:
 1. Any non-GET method returns 405 Method Not Allowed.
@@ -10952,7 +11167,7 @@ HTTP observability routing soundness on REAL raft.http-obs:
 
 ---
 
-#### `raft-tls-atomic-cert-hot-reload-safety` — **Universal (∀)** · `:ok` (1466ms) · [prod_ops_net_safety.jank:L122](proofs/raft/proof/prod_ops_net_safety.jank#L122)
+#### `raft-tls-atomic-cert-hot-reload-safety` — **Universal (∀)** · `:ok` (1294ms) · [prod_ops_net_safety.jank:L123](proofs/raft/proof/prod_ops_net_safety.jank#L123)
 
 Zero-downtime mTLS cert hot-reload safety on REAL raft.tls/reload-plan:
 1. On ANY failed reload (`new-s <= 0` OR `new-c <= 0`):
@@ -10992,7 +11207,7 @@ Zero-downtime mTLS cert hot-reload safety on REAL raft.tls/reload-plan:
 
 ---
 
-#### `raft-real-ops-net-imperative-stack-safety` — **Finite-case** · `:ok` (33286ms) · [prod_ops_net_safety.jank:L395](proofs/raft/proof/prod_ops_net_safety.jank#L395)
+#### `raft-real-ops-net-imperative-stack-safety` — **Finite-case** · `:ok` (28595ms) · [prod_ops_net_safety.jank:L396](proofs/raft/proof/prod_ops_net_safety.jank#L396)
 
 WHOLE-STACK PROOF on REAL raft.reactor (create!/add-fd!/del-fd!/wait!/close!), raft.tls/reload-contexts!, and raft.http-obs (render-http-response/start/poll/close):
 1. Reactor rejects duplicate add, duplicate del, and double-close, leaving
@@ -11008,10 +11223,10 @@ WHOLE-STACK PROOF on REAL raft.reactor (create!/add-fd!/del-fd!/wait!/close!), r
     (= (run-real-ops-net-stack! op) true)))
 ```
 
-- **Real production code verified (38 fns):** `raft.core` (1), `raft.http-obs` (8), `raft.metrics` (3), `raft.reactor` (10), `raft.server` (1), `raft.tcp` (9), `raft.tls` (6)
-  <details><summary>Show all 38 real production functions</summary>
+- **Real production code verified (39 fns):** `raft.core` (1), `raft.http-obs` (8), `raft.metrics` (3), `raft.reactor` (10), `raft.server` (1), `raft.tcp` (10), `raft.tls` (6)
+  <details><summary>Show all 39 real production functions</summary>
 
-  `raft.core/member?`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/can-del-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/del-fd!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.server/alive?`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/listen!`, `raft.tcp/next-send-total`, `raft.tcp/remaining-ms`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tls/client-ctx`, `raft.tls/free-ctx!`, `raft.tls/reload-contexts!`, `raft.tls/reload-plan`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`
+  `raft.core/member?`, `raft.http-obs/close-http-server!`, `raft.http-obs/content-type-for-kind`, `raft.http-obs/format-http-response`, `raft.http-obs/http-route-decision`, `raft.http-obs/parse-http-request-line`, `raft.http-obs/poll-http-server!`, `raft.http-obs/render-http-response`, `raft.http-obs/start-http-server!`, `raft.metrics/render-prometheus`, `raft.metrics/role->code`, `raft.metrics/snapshot-metrics`, `raft.reactor/add-fd!`, `raft.reactor/can-add-fd?`, `raft.reactor/can-del-fd?`, `raft.reactor/close!`, `raft.reactor/create!`, `raft.reactor/del-fd!`, `raft.reactor/should-close-reactor?`, `raft.reactor/valid-reactor-fd?`, `raft.reactor/valid-watch-fd?`, `raft.reactor/wait!`, `raft.server/alive?`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/listen!`, `raft.tcp/next-send-total`, `raft.tcp/remaining-ms`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tls/client-ctx`, `raft.tls/free-ctx!`, `raft.tls/reload-contexts!`, `raft.tls/reload-plan`, `raft.tls/server-ctx`, `raft.tls/should-free-ctx?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
 - **Assumed C++/OS stubs (17):** `raft_reactor_raw_add`, `raft_reactor_raw_close`, `raft_reactor_raw_create`, `raft_reactor_raw_del`, `raft_reactor_raw_wait` (+12 more)
@@ -11038,7 +11253,7 @@ WHOLE-STACK PROOF on REAL raft.reactor (create!/add-fd!/del-fd!/wait!/close!), r
 
 ---
 
-#### `raft-rpc-write-ok-only-when-committed` — **Universal (∀)** · `:ok` (503ms) · [prod_rpc_safety.jank:L952](proofs/raft/proof/prod_rpc_safety.jank#L952)
+#### `raft-rpc-write-ok-only-when-committed` — **Universal (∀)** · `:ok` (315ms) · [prod_rpc_safety.jank:L956](proofs/raft/proof/prod_rpc_safety.jank#L956)
 
 A waiting write is answered ok only by a leader still in the term that took it, once its commit index reaches the write. (A leader never drops an entry of its log: cluster-leader-append-only.)
 
@@ -11061,7 +11276,7 @@ A waiting write is answered ok only by a leader still in the term that took it, 
 
 ---
 
-#### `raft-rpc-dispatch-and-redirect-safety` — **Universal (∀)** · `:ok` (667ms) · [prod_rpc_safety.jank:L251](proofs/raft/proof/prod_rpc_safety.jank#L251)
+#### `raft-rpc-dispatch-and-redirect-safety` — **Universal (∀)** · `:ok` (563ms) · [prod_rpc_safety.jank:L252](proofs/raft/proof/prod_rpc_safety.jank#L252)
 
 RPC dispatch & leader-redirect termination safety on REAL raft.rpc:
 1. Any non-leader (`role != :leader`) ALWAYS rejects every write/admin op
@@ -11094,7 +11309,7 @@ RPC dispatch & leader-redirect termination safety on REAL raft.rpc:
 
 ---
 
-#### `raft-rpc-session-gc-bound-and-ttl-safety` — **Universal (∀)** · `:ok` (34388ms) · [prod_rpc_safety.jank:L122](proofs/raft/proof/prod_rpc_safety.jank#L122)
+#### `raft-rpc-session-gc-bound-and-ttl-safety` — **Universal (∀)** · `:ok` (31909ms) · [prod_rpc_safety.jank:L123](proofs/raft/proof/prod_rpc_safety.jank#L123)
 
 Bounded client session GC on REAL raft.rpc:
 1. `drop-oldest-to-cap`, `prune-client-sessions`, and `record-client-session`
@@ -11128,7 +11343,7 @@ Bounded client session GC on REAL raft.rpc:
 
 ---
 
-#### `raft-rpc-backpressure-and-inflight-window-safety` — **Universal (∀)** · `:ok` (3088ms) · [prod_rpc_safety.jank:L185](proofs/raft/proof/prod_rpc_safety.jank#L185)
+#### `raft-rpc-backpressure-and-inflight-window-safety` — **Universal (∀)** · `:ok` (2952ms) · [prod_rpc_safety.jank:L186](proofs/raft/proof/prod_rpc_safety.jank#L186)
 
 Backpressure & inflight window invariants on REAL raft.rpc:
 1. When `0 <= pending <= max-pending < 2^31 - 1`, `accept-proposal` ALWAYS
@@ -11158,7 +11373,7 @@ Backpressure & inflight window invariants on REAL raft.rpc:
 
 ---
 
-#### `raft-rpc-read-ack-counts-for-its-own-check` — **Universal (∀)** · `:ok` (441ms) · [prod_rpc_safety.jank:L968](proofs/raft/proof/prod_rpc_safety.jank#L968)
+#### `raft-rpc-read-ack-counts-for-its-own-check` — **Universal (∀)** · `:ok` (290ms) · [prod_rpc_safety.jank:L972](proofs/raft/proof/prod_rpc_safety.jank#L972)
 
 Only the answer to this very check, asked in this very term, is counted.
 
@@ -11174,7 +11389,7 @@ Only the answer to this very check, asked in this very term, is counted.
 
 ---
 
-#### `raft-rpc-leader-hint-freshness-safety` — **Universal (∀)** · `:ok` (409ms) · [prod_rpc_safety.jank:L1028](proofs/raft/proof/prod_rpc_safety.jank#L1028)
+#### `raft-rpc-leader-hint-freshness-safety` — **Universal (∀)** · `:ok` (286ms) · [prod_rpc_safety.jank:L1032](proofs/raft/proof/prod_rpc_safety.jank#L1032)
 
 UNIVERSAL PROOF on REAL raft.rpc/leader-hint-for-msg:
 1. Stale-term messages (`msg.term < cur-term`) NEVER overwrite `cur-hint`.
@@ -11203,7 +11418,7 @@ UNIVERSAL PROOF on REAL raft.rpc/leader-hint-for-msg:
 
 ---
 
-#### `raft-real-rpc-handler-and-poll-imperative-safety` — **Finite-case** · `:ok` (6642ms) · [prod_rpc_safety.jank:L912](proofs/raft/proof/prod_rpc_safety.jank#L912)
+#### `raft-real-rpc-handler-and-poll-imperative-safety` — **Finite-case** · `:ok` (3338ms) · [prod_rpc_safety.jank:L916](proofs/raft/proof/prod_rpc_safety.jank#L916)
 
 WHOLE-STACK PROOF on REAL raft.rpc/handle-rpc-request!, finish-waits! and poll-rpc-server!:
 1. Follower rejects `:kv-put` with `:not-leader` + `:leader-hint` and ZERO
@@ -11223,14 +11438,14 @@ WHOLE-STACK PROOF on REAL raft.rpc/handle-rpc-request!, finish-waits! and poll-r
     (= (run-real-rpc-handler! op) true)))
 ```
 
-- **Real production code verified (201 fns):** `raft.bin` (38), `raft.cluster` (3), `raft.core` (40), `raft.durable` (8), `raft.metrics` (1), `raft.ops` (7), `raft.protocol` (3), `raft.rpc` (38), `raft.server` (13), `raft.sm` (8), `raft.storage` (1), `raft.tcp` (19), `raft.tls` (11), `raft.transport` (9), `raft.wire` (2)
-  <details><summary>Show all 201 real production functions</summary>
+- **Real production code verified (212 fns):** `raft.bin` (38), `raft.cluster` (3), `raft.core` (40), `raft.durable` (8), `raft.metrics` (1), `raft.ops` (7), `raft.protocol` (3), `raft.rpc` (38), `raft.server` (13), `raft.sm` (8), `raft.storage` (1), `raft.tcp` (29), `raft.tls` (12), `raft.transport` (9), `raft.wire` (2)
+  <details><summary>Show all 212 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/apply-committed-clients`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/install-snapshot-request`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/frame-bytes`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.metrics/inc-counter!`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/confirm-read-index`, `raft.protocol/read-index-ready?`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/kv-state`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/send!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/valid-frame-len?`, `raft.tls/can-app-io?`, `raft.tls/can-queue-out?`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/make-len-prefix`, `raft.tls/send!`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.transport/active-client-ctx`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/record-backoff!`, `raft.transport/send!`, `raft.transport/tls-live-ctxs`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.cluster/append-msg`, `raft.cluster/install-snapshot-msg`, `raft.cluster/replicate-msg`, `raft.core/add-vote`, `raft.core/add-vote-acc`, `raft.core/advance-commit`, `raft.core/advance-commit-to`, `raft.core/append-add-peer`, `raft.core/append-client-entry`, `raft.core/append-command`, `raft.core/append-remove-peer`, `raft.core/append-request`, `raft.core/apply-committed-clients`, `raft.core/can-add-peer?`, `raft.core/can-change-config?`, `raft.core/can-remove-peer?`, `raft.core/client-entry?`, `raft.core/commit-candidate`, `raft.core/commit-index-next`, `raft.core/committed-commands-vec`, `raft.core/config-entry`, `raft.core/config-entry?`, `raft.core/count-at-least`, `raft.core/distinct-votes`, `raft.core/empty-peer-map`, `raft.core/entry`, `raft.core/entry-at`, `raft.core/install-snapshot-request`, `raft.core/last-entry`, `raft.core/last-index`, `raft.core/last-term`, `raft.core/latest-config-index`, `raft.core/majority?`, `raft.core/match-values`, `raft.core/member?`, `raft.core/missing-entry`, `raft.core/new-client-request?`, `raft.core/next-index`, `raft.core/quorum`, `raft.core/remove-from-vec`, `raft.core/remove-peer-key`, `raft.core/request-key`, `raft.core/request-seen?`, `raft.durable/append!`, `raft.durable/append-raw-bytes!`, `raft.durable/frame-bytes`, `raft.durable/parent-dir`, `raft.durable/sync-dir!`, `raft.durable/sync-ok?`, `raft.durable/valid-encoded-frame?`, `raft.durable/write-all-fd!`, `raft.metrics/inc-counter!`, `raft.ops/add-learner`, `raft.ops/can-promote-learner?`, `raft.ops/can-transfer-leadership?`, `raft.ops/learner-caught-up?`, `raft.ops/promote-learner`, `raft.ops/remove-learner`, `raft.ops/timeout-now-msg`, `raft.protocol/all-members?`, `raft.protocol/confirm-read-index`, `raft.protocol/read-index-ready?`, `raft.rpc/accept-proposal`, `raft.rpc/add-read-ack`, `raft.rpc/add-wait!`, `raft.rpc/can-accept-proposal?`, `raft.rpc/close-rpc-server!`, `raft.rpc/complete-proposal`, `raft.rpc/drop-oldest-to-cap`, `raft.rpc/error-reply`, `raft.rpc/finish-wait!`, `raft.rpc/finish-waits!`, `raft.rpc/handle-read-msg!`, `raft.rpc/handle-rpc-request!`, `raft.rpc/leader-hint-for-msg`, `raft.rpc/log-request-index`, `raft.rpc/lookup-client-session`, `raft.rpc/make-lookup-res`, `raft.rpc/make-session`, `raft.rpc/make-wait`, `raft.rpc/new-rpc-state`, `raft.rpc/not-leader-reply`, `raft.rpc/ok-reply`, `raft.rpc/overloaded-reply`, `raft.rpc/own-leader-hint`, `raft.rpc/poll-rpc-server!`, `raft.rpc/read-check-answer?`, `raft.rpc/record-client-session`, `raft.rpc/record-leader-hint!`, `raft.rpc/request-index`, `raft.rpc/rpc-dispatch-decision`, `raft.rpc/send-read-check!`, `raft.rpc/session-fresh?`, `raft.rpc/start-put!`, `raft.rpc/start-read-index!`, `raft.rpc/start-rpc-server!`, `raft.rpc/wait-done?`, `raft.rpc/wait-outcome`, `raft.rpc/waiting-reply`, `raft.rpc/write-or-admin-op?`, `raft.server/add-learner!`, `raft.server/add-peer!`, `raft.server/alive?`, `raft.server/broadcast-append!`, `raft.server/broadcast-learners!`, `raft.server/kv-state`, `raft.server/persist!`, `raft.server/promote-learner!`, `raft.server/remove-peer!`, `raft.server/send!`, `raft.server/submit!`, `raft.server/submit-client!`, `raft.server/transfer-leadership!`, `raft.sm/apply-kv-cmd`, `raft.sm/decode-key`, `raft.sm/decode-val`, `raft.sm/empty-kv`, `raft.sm/kv-put?`, `raft.sm/kv-radix`, `raft.sm/replay-kv`, `raft.sm/state-kv`, `raft.storage/append-state!`, `raft.tcp/accept!`, `raft.tcp/close!`, `raft.tcp/dial!`, `raft.tcp/drop-link!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/flush!`, `raft.tcp/flush-link!`, `raft.tcp/has-complete-frame?`, `raft.tcp/keep-link!`, `raft.tcp/link-stalled?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/post!`, `raft.tcp/queue-frame!`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/room-in-queue?`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/up?`, `raft.tcp/valid-frame-len?`, `raft.tls/can-app-io?`, `raft.tls/can-queue-out?`, `raft.tls/close!`, `raft.tls/connect!`, `raft.tls/failed?`, `raft.tls/flush!`, `raft.tls/make-len-prefix`, `raft.tls/send!`, `raft.tls/should-free-ssl?`, `raft.tls/tls-conns`, `raft.tls/tls-max-frame-bytes`, `raft.tls/up?`, `raft.transport/active-client-ctx`, `raft.transport/backoff-delay-ms`, `raft.transport/backoff-ready?`, `raft.transport/enqueue!`, `raft.transport/evict-client!`, `raft.transport/memory-send!`, `raft.transport/record-backoff!`, `raft.transport/send!`, `raft.transport/tls-live-ctxs`, `raft.wire/frame-size-ok?`, `raft.wire/max-frame-bytes`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
-- **Assumed C++/OS stubs (27):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_slice`, `raft_buf_abort` (+22 more)
-  <details><summary>Show all 27 C++/OS stub bindings</summary>
+- **Assumed C++/OS stubs (28):** `current_time`, `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_slice`, `raft_buf_abort` (+23 more)
+  <details><summary>Show all 28 C++/OS stub bindings</summary>
 
   - `current_time -> raft.proof.prod-rpc-safety/pr-current-time`
   - `raft_bin_byte_at -> raft.proof.prod-rpc-safety/pr-bin-byte-at`
@@ -11246,7 +11461,8 @@ WHOLE-STACK PROOF on REAL raft.rpc/handle-rpc-request!, finish-waits! and poll-r
   - `raft_open_write -> raft.proof.prod-rpc-safety/pr-open-write`
   - `raft_sync_dir -> raft.proof.prod-rpc-safety/pr-sync-dir`
   - `raft_tcp_accept -> raft.proof.prod-rpc-safety/pr-tcp-accept`
-  - `raft_tcp_connect -> raft.proof.prod-rpc-safety/pr-tcp-connect`
+  - `raft_tcp_dial -> raft.proof.prod-rpc-safety/pr-tcp-connect`
+  - `raft_tcp_dial_state -> raft.proof.link-schemas/answers-at-once`
   - `raft_tcp_listen -> raft.proof.prod-rpc-safety/pr-tcp-listen`
   - `raft_tcp_now_ms -> raft.proof.prod-rpc-safety/pr-tcp-now-ms`
   - `raft_tcp_raw_close -> raft.proof.prod-rpc-safety/pr-tcp-raw-close`
@@ -11263,7 +11479,7 @@ WHOLE-STACK PROOF on REAL raft.rpc/handle-rpc-request!, finish-waits! and poll-r
 
 ---
 
-#### `raft-real-rpc-transport-imperative-safety` — **Finite-case** · `:ok` (27748ms) · [prod_rpc_safety.jank:L609](proofs/raft/proof/prod_rpc_safety.jank#L609)
+#### `raft-real-rpc-transport-imperative-safety` — **Finite-case** · `:ok` (30489ms) · [prod_rpc_safety.jank:L612](proofs/raft/proof/prod_rpc_safety.jank#L612)
 
 WHOLE-STACK PROOF on REAL raft.rpc/new-rpc-state, start-rpc-server!, close-rpc-server!, rpc-call!, and rpc-call-with-redirect!: Zero leaked TCP sockets (pr-fds = 0) and zero leaked C++ encode buffers (pr-buf-live = 0) across listen/close and bounded client RPC redirect paths.
 
@@ -11274,10 +11490,10 @@ WHOLE-STACK PROOF on REAL raft.rpc/new-rpc-state, start-rpc-server!, close-rpc-s
     (= (run-real-rpc-transport! op) true)))
 ```
 
-- **Real production code verified (64 fns):** `raft.bin` (38), `raft.core` (1), `raft.rpc` (6), `raft.tcp` (19)
-  <details><summary>Show all 64 real production functions</summary>
+- **Real production code verified (65 fns):** `raft.bin` (38), `raft.core` (1), `raft.rpc` (6), `raft.tcp` (20)
+  <details><summary>Show all 65 real production functions</summary>
 
-  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.core/member?`, `raft.rpc/close-rpc-server!`, `raft.rpc/new-rpc-state`, `raft.rpc/next-redirect-hop`, `raft.rpc/rpc-call!`, `raft.rpc/rpc-call-with-redirect!`, `raft.rpc/start-rpc-server!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/sleep!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/valid-frame-len?`
+  `raft.bin/bin-magic`, `raft.bin/bin-max-bytes`, `raft.bin/bin-max-elems`, `raft.bin/bin-max-kw-len`, `raft.bin/bin-version`, `raft.bin/decode-frame`, `raft.bin/decode-frame-checked`, `raft.bin/encode-frame`, `raft.bin/max-depth`, `raft.bin/pack-u16`, `raft.bin/pack-u32`, `raft.bin/pack-u64-halves`, `raft.bin/push-i64!`, `raft.bin/push-u16!`, `raft.bin/push-u32!`, `raft.bin/rd-i64!`, `raft.bin/rd-str!`, `raft.bin/rd-u16!`, `raft.bin/rd-u32!`, `raft.bin/rd-u8!`, `raft.bin/read-u32-at`, `raft.bin/read-val!`, `raft.bin/reader-can-read?`, `raft.bin/reader-next-pos`, `raft.bin/reader-ok-eof?`, `raft.bin/u16-b0`, `raft.bin/u16-b1`, `raft.bin/u32-b0`, `raft.bin/u32-b1`, `raft.bin/u32-b2`, `raft.bin/u32-b3`, `raft.bin/u64-hi`, `raft.bin/u64-lo`, `raft.bin/valid-depth?`, `raft.bin/valid-elem-count?`, `raft.bin/valid-kw-len?`, `raft.bin/validate-header`, `raft.bin/write-val!`, `raft.core/member?`, `raft.rpc/close-rpc-server!`, `raft.rpc/new-rpc-state`, `raft.rpc/next-redirect-hop`, `raft.rpc/rpc-call!`, `raft.rpc/rpc-call-with-redirect!`, `raft.rpc/start-rpc-server!`, `raft.tcp/close!`, `raft.tcp/connect!`, `raft.tcp/extract-action`, `raft.tcp/failed?`, `raft.tcp/has-complete-frame?`, `raft.tcp/listen!`, `raft.tcp/make-len-prefix`, `raft.tcp/max-frame-bytes`, `raft.tcp/next-send-total`, `raft.tcp/peek-header-len`, `raft.tcp/recv!`, `raft.tcp/remaining-ms`, `raft.tcp/send!`, `raft.tcp/send-all-bounded!`, `raft.tcp/send-timeout-ms`, `raft.tcp/sleep!`, `raft.tcp/tcp-buffers`, `raft.tcp/tcp-dead`, `raft.tcp/tcp-links`, `raft.tcp/valid-frame-len?`
   </details>
 - **Lean axioms:** `propext, Classical.choice, Quot.sound` (standard Lean axioms only)
 - **Assumed C++/OS stubs (17):** `raft_bin_byte_at`, `raft_bin_crc32_slice`, `raft_bin_slice`, `raft_buf_abort`, `raft_buf_finish_str` (+12 more)
@@ -11304,7 +11520,7 @@ WHOLE-STACK PROOF on REAL raft.rpc/new-rpc-state, start-rpc-server!, close-rpc-s
 
 ---
 
-#### `raft-restarted-node-leads-nothing` — **Universal (∀)** · `:ok` (1864ms) · [prod_storage_safety.jank:L606](proofs/raft/proof/prod_storage_safety.jank#L606)
+#### `raft-restarted-node-leads-nothing` — **Universal (∀)** · `:ok` (1739ms) · [prod_storage_safety.jank:L606](proofs/raft/proof/prod_storage_safety.jank#L606)
 
 Whatever the disk holds, a node that starts from it is a follower that knows no leader and has no votes. (A disk that can't be read stops it instead: that is the throw.)
 
@@ -11337,7 +11553,7 @@ Whatever the disk holds, a node that starts from it is a follower that knows no 
 
 ---
 
-#### `raft-seg-wal-rotation-and-clamp-safety` — **Universal (∀)** · `:ok` (32103ms) · [prod_storage_safety.jank:L129](proofs/raft/proof/prod_storage_safety.jank#L129)
+#### `raft-seg-wal-rotation-and-clamp-safety` — **Universal (∀)** · `:ok` (28405ms) · [prod_storage_safety.jank:L129](proofs/raft/proof/prod_storage_safety.jank#L129)
 
 Segmented WAL rotation safety on REAL raft.disk-store:
 1. `init-seg-wal` always clamps `:max-segment-bytes >= 1024` and starts at
@@ -11369,7 +11585,7 @@ Segmented WAL rotation safety on REAL raft.disk-store:
 
 ---
 
-#### `raft-old-segments-are-not-read-over-a-snapshot` — **Universal (∀)** · `:ok` (171ms) · [prod_storage_safety.jank:L640](proofs/raft/proof/prod_storage_safety.jank#L640)
+#### `raft-old-segments-are-not-read-over-a-snapshot` — **Universal (∀)** · `:ok` (46ms) · [prod_storage_safety.jank:L640](proofs/raft/proof/prod_storage_safety.jank#L640)
 
 A snapshot points to the segment started with it, so no segment written before is read on top of it at a restart.
 
@@ -11386,7 +11602,7 @@ A snapshot points to the segment started with it, so no segment written before i
 
 ---
 
-#### `raft-stream-snapshot-ordering-and-finalize-safety` — **Universal (∀)** · `:ok` (604ms) · [prod_storage_safety.jank:L222](proofs/raft/proof/prod_storage_safety.jank#L222)
+#### `raft-stream-snapshot-ordering-and-finalize-safety` — **Universal (∀)** · `:ok` (506ms) · [prod_storage_safety.jank:L222](proofs/raft/proof/prod_storage_safety.jank#L222)
 
 Disk-streamed snapshot safety on REAL raft.disk-store:
 1. `snap-chunk-valid?` rejects any chunk that mismatches term, mismatches
@@ -11418,7 +11634,7 @@ Disk-streamed snapshot safety on REAL raft.disk-store:
 
 ---
 
-#### `raft-restarted-node-keeps-what-it-promised` — **Universal (∀)** · `:ok` (173ms) · [prod_storage_safety.jank:L619](proofs/raft/proof/prod_storage_safety.jank#L619)
+#### `raft-restarted-node-keeps-what-it-promised` — **Universal (∀)** · `:ok` (62ms) · [prod_storage_safety.jank:L619](proofs/raft/proof/prod_storage_safety.jank#L619)
 
 Starting again changes nothing a node promised: its term, its vote, its log and what it knows committed are what its disk says.
 
@@ -11439,7 +11655,7 @@ Starting again changes nothing a node promised: its term, its vote, its log and 
 
 ---
 
-#### `raft-seg-wal-gc-safety` — **Universal (∀)** · `:ok` (2149ms) · [prod_storage_safety.jank:L187](proofs/raft/proof/prod_storage_safety.jank#L187)
+#### `raft-seg-wal-gc-safety` — **Universal (∀)** · `:ok` (1933ms) · [prod_storage_safety.jank:L187](proofs/raft/proof/prod_storage_safety.jank#L187)
 
 Crash-safe WAL segment garbage collection on REAL raft.disk-store:
 1. `segment-gc-eligible?` NEVER selects the active segment (`id = active-id`),
@@ -11462,7 +11678,7 @@ Crash-safe WAL segment garbage collection on REAL raft.disk-store:
 
 ---
 
-#### `raft-real-seg-wal-open-recover-imperative-safety` — **Finite-case** · `:ok` (4934ms) · [prod_storage_safety.jank:L586](proofs/raft/proof/prod_storage_safety.jank#L586)
+#### `raft-real-seg-wal-open-recover-imperative-safety` — **Finite-case** · `:ok` (4847ms) · [prod_storage_safety.jank:L586](proofs/raft/proof/prod_storage_safety.jank#L586)
 
 WHOLE-STACK PROOF on REAL segmented WAL open + multi-segment recovery (durable/mkdir-p!, open-seg-wal!, collect-seg-frames!, recover-seg-wal!): creates WAL dir, writes initial atomic manifest, and recovers cleanly with zero FD/buffer leaks.
 
@@ -11506,7 +11722,7 @@ WHOLE-STACK PROOF on REAL segmented WAL open + multi-segment recovery (durable/m
 
 ---
 
-#### `raft-real-seg-wal-write-gc-imperative-safety` — **Finite-case** · `:ok` (28282ms) · [prod_storage_safety.jank:L553](proofs/raft/proof/prod_storage_safety.jank#L553)
+#### `raft-real-seg-wal-write-gc-imperative-safety` — **Finite-case** · `:ok` (29623ms) · [prod_storage_safety.jank:L553](proofs/raft/proof/prod_storage_safety.jank#L553)
 
 WHOLE-STACK PROOF on REAL segmented WAL append + crash-safe GC (append-seg-wal-record!, gc-seg-wal!, durable/unlink-file!): zero FD leaks, zero C++ buffer leaks, positive fsyncs, and manifest atomic rename + dir-sync before unlinking sealed segments.
 
@@ -11544,7 +11760,7 @@ WHOLE-STACK PROOF on REAL segmented WAL append + crash-safe GC (append-seg-wal-r
 
 ---
 
-#### `raft-real-disk-snap-stream-imperative-safety` — **Finite-case** · `:ok` (1775ms) · [prod_storage_safety.jank:L705](proofs/raft/proof/prod_storage_safety.jank#L705)
+#### `raft-real-disk-snap-stream-imperative-safety` — **Finite-case** · `:ok` (1741ms) · [prod_storage_safety.jank:L705](proofs/raft/proof/prod_storage_safety.jank#L705)
 
 WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable/pread-slice, stream-snapshot-chunk!, write-snapshot-chunk!, finalize-snapshot-file!, save-snapshot-streamed!, apply-disk-snap-chunk!, stream-disk-snapshot-to-dir!): rejects corrupted CRC, out-of-order offset, and premature finalize with ZERO disk writes/renames; on valid stream and disk-to-disk streaming transfer, fsyncs every chunk, atomically promotes .part -> .dat + sync-dir + snap.meta, with zero FD/buffer leaks.
 
@@ -11586,7 +11802,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `run-term` — **Universal (∀)** · `:ok` (657ms) · [proofs.jank:L199](proofs/raft/proof/proofs.jank#L199)
+#### `run-term` — **Universal (∀)** · `:ok` (251ms) · [proofs.jank:L199](proofs/raft/proof/proofs.jank#L199)
 
 ```clojure
 (jl/defthm run-term
@@ -11604,7 +11820,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `step-leader-append` — **Universal (∀)** · `:ok` (1053ms) · [proofs.jank:L256](proofs/raft/proof/proofs.jank#L256)
+#### `step-leader-append` — **Universal (∀)** · `:ok` (391ms) · [proofs.jank:L256](proofs/raft/proof/proofs.jank#L256)
 
 ```clojure
 (jl/defthm step-leader-append
@@ -11628,7 +11844,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `step-term` — **Universal (∀)** · `:ok` (690ms) · [proofs.jank:L192](proofs/raft/proof/proofs.jank#L192)
+#### `step-term` — **Universal (∀)** · `:ok` (237ms) · [proofs.jank:L192](proofs/raft/proof/proofs.jank#L192)
 
 ```clojure
 (jl/defthm step-term
@@ -11646,7 +11862,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `append-response-term` — **Universal (∀)** · `:ok` (315ms) · [proofs.jank:L166](proofs/raft/proof/proofs.jank#L166)
+#### `append-response-term` — **Universal (∀)** · `:ok` (85ms) · [proofs.jank:L166](proofs/raft/proof/proofs.jank#L166)
 
 ```clojure
 (jl/defthm append-response-term
@@ -11664,7 +11880,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `append-command-term` — **Universal (∀)** · `:ok` (260ms) · [proofs.jank:L142](proofs/raft/proof/proofs.jank#L142)
+#### `append-command-term` — **Universal (∀)** · `:ok` (72ms) · [proofs.jank:L142](proofs/raft/proof/proofs.jank#L142)
 
 ```clojure
 (jl/defthm append-command-term
@@ -11682,7 +11898,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `vote-response-term` — **Universal (∀)** · `:ok` (111ms) · [proofs.jank:L158](proofs/raft/proof/proofs.jank#L158)
+#### `vote-response-term` — **Universal (∀)** · `:ok` (74ms) · [proofs.jank:L158](proofs/raft/proof/proofs.jank#L158)
 
 ```clojure
 (jl/defthm vote-response-term
@@ -11700,7 +11916,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `request-vote-term` — **Universal (∀)** · `:ok` (331ms) · [proofs.jank:L130](proofs/raft/proof/proofs.jank#L130)
+#### `request-vote-term` — **Universal (∀)** · `:ok` (64ms) · [proofs.jank:L130](proofs/raft/proof/proofs.jank#L130)
 
 ```clojure
 (jl/defthm request-vote-term
@@ -11718,7 +11934,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `append-entries-term` — **Universal (∀)** · `:ok` (290ms) · [proofs.jank:L149](proofs/raft/proof/proofs.jank#L149)
+#### `append-entries-term` — **Universal (∀)** · `:ok` (64ms) · [proofs.jank:L149](proofs/raft/proof/proofs.jank#L149)
 
 ```clojure
 (jl/defthm append-entries-term
@@ -11736,7 +11952,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `advance-commit` — **Universal (∀)** · `:ok` (198ms) · [proofs.jank:L184](proofs/raft/proof/proofs.jank#L184)
+#### `advance-commit` — **Universal (∀)** · `:ok` (46ms) · [proofs.jank:L184](proofs/raft/proof/proofs.jank#L184)
 
 ```clojure
 (jl/defthm advance-commit
@@ -11750,7 +11966,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `majority-spec` — **Universal (∀)** · `:ok` (21ms) · [proofs.jank:L87](proofs/raft/proof/proofs.jank#L87)
+#### `majority-spec` — **Universal (∀)** · `:ok` (18ms) · [proofs.jank:L87](proofs/raft/proof/proofs.jank#L87)
 
 ```clojure
 (jl/defthm majority-spec
@@ -11779,7 +11995,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `vote-advance-term` — **Universal (∀)** · `:ok` (189ms) · [proofs.jank:L116](proofs/raft/proof/proofs.jank#L116)
+#### `vote-advance-term` — **Universal (∀)** · `:ok` (54ms) · [proofs.jank:L116](proofs/raft/proof/proofs.jank#L116)
 
 ```clojure
 (jl/defthm vote-advance-term
@@ -11793,7 +12009,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `become-candidate-term` — **Universal (∀)** · `:ok` (31ms) · [proofs.jank:L95](proofs/raft/proof/proofs.jank#L95)
+#### `become-candidate-term` — **Universal (∀)** · `:ok` (29ms) · [proofs.jank:L95](proofs/raft/proof/proofs.jank#L95)
 
 ```clojure
 (jl/defthm become-candidate-term
@@ -11807,7 +12023,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `become-candidate-vote` — **Universal (∀)** · `:ok` (35ms) · [proofs.jank:L102](proofs/raft/proof/proofs.jank#L102)
+#### `become-candidate-vote` — **Universal (∀)** · `:ok` (28ms) · [proofs.jank:L102](proofs/raft/proof/proofs.jank#L102)
 
 ```clojure
 (jl/defthm become-candidate-vote
@@ -11821,7 +12037,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `cluster-enqueue-count` — **Universal (∀)** · `:ok` (46ms) · [proofs.jank:L224](proofs/raft/proof/proofs.jank#L224)
+#### `cluster-enqueue-count` — **Universal (∀)** · `:ok` (44ms) · [proofs.jank:L224](proofs/raft/proof/proofs.jank#L224)
 
 ```clojure
 (jl/defthm cluster-enqueue-count
@@ -11835,7 +12051,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `cluster-enqueue-nodes` — **Universal (∀)** · `:ok` (52ms) · [proofs.jank:L231](proofs/raft/proof/proofs.jank#L231)
+#### `cluster-enqueue-nodes` — **Universal (∀)** · `:ok` (45ms) · [proofs.jank:L231](proofs/raft/proof/proofs.jank#L231)
 
 ```clojure
 (jl/defthm cluster-enqueue-nodes
@@ -11848,7 +12064,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `commit-index-next` — **Universal (∀)** · `:ok` (27ms) · [proofs.jank:L177](proofs/raft/proof/proofs.jank#L177)
+#### `commit-index-next` — **Universal (∀)** · `:ok` (12ms) · [proofs.jank:L177](proofs/raft/proof/proofs.jank#L177)
 
 ```clojure
 (jl/defthm commit-index-next
@@ -11862,7 +12078,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `vote-next-term` — **Universal (∀)** · `:ok` (17ms) · [proofs.jank:L109](proofs/raft/proof/proofs.jank#L109)
+#### `vote-next-term` — **Universal (∀)** · `:ok` (9ms) · [proofs.jank:L109](proofs/raft/proof/proofs.jank#L109)
 
 ```clojure
 (jl/defthm vote-next-term
@@ -11875,7 +12091,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `cluster-run-season` — **Concrete Scenario (0 inputs)** · `:ok` (1088ms) · [proofs.jank:L248](proofs/raft/proof/proofs.jank#L248)
+#### `cluster-run-season` — **Concrete Scenario (0 inputs)** · `:ok` (511ms) · [proofs.jank:L248](proofs/raft/proof/proofs.jank#L248)
 
 ```clojure
 (jl/defthm cluster-run-season
@@ -11913,7 +12129,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `cluster-deliver-vote` — **Concrete Scenario (0 inputs)** · `:ok` (767ms) · [proofs.jank:L237](proofs/raft/proof/proofs.jank#L237)
+#### `cluster-deliver-vote` — **Concrete Scenario (0 inputs)** · `:ok` (331ms) · [proofs.jank:L237](proofs/raft/proof/proofs.jank#L237)
 
 ```clojure
 (jl/defthm cluster-deliver-vote
@@ -11936,7 +12152,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `cluster-set-node` — **Concrete Scenario (0 inputs)** · `:ok` (380ms) · [proofs.jank:L214](proofs/raft/proof/proofs.jank#L214)
+#### `cluster-set-node` — **Concrete Scenario (0 inputs)** · `:ok` (54ms) · [proofs.jank:L214](proofs/raft/proof/proofs.jank#L214)
 
 ```clojure
 (jl/defthm cluster-set-node
@@ -11958,7 +12174,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `cluster-new-node-1` — **Concrete Scenario (0 inputs)** · `:ok` (313ms) · [proofs.jank:L206](proofs/raft/proof/proofs.jank#L206)
+#### `cluster-new-node-1` — **Concrete Scenario (0 inputs)** · `:ok` (78ms) · [proofs.jank:L206](proofs/raft/proof/proofs.jank#L206)
 
 ```clojure
 (jl/defthm cluster-new-node-1
@@ -11970,7 +12186,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `cluster-new-node-2` — **Concrete Scenario (0 inputs)** · `:ok` (71ms) · [proofs.jank:L210](proofs/raft/proof/proofs.jank#L210)
+#### `cluster-new-node-2` — **Concrete Scenario (0 inputs)** · `:ok` (50ms) · [proofs.jank:L210](proofs/raft/proof/proofs.jank#L210)
 
 ```clojure
 (jl/defthm cluster-new-node-2
@@ -11982,7 +12198,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `majority-3-distinct` — **Concrete Scenario (0 inputs)** · `:ok` (49ms) · [proofs.jank:L67](proofs/raft/proof/proofs.jank#L67)
+#### `majority-3-distinct` — **Concrete Scenario (0 inputs)** · `:ok` (16ms) · [proofs.jank:L67](proofs/raft/proof/proofs.jank#L67)
 
 ```clojure
 (jl/defthm majority-3-distinct
@@ -11994,7 +12210,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `majority-3-duplicate` — **Concrete Scenario (0 inputs)** · `:ok` (28ms) · [proofs.jank:L71](proofs/raft/proof/proofs.jank#L71)
+#### `majority-3-duplicate` — **Concrete Scenario (0 inputs)** · `:ok` (16ms) · [proofs.jank:L71](proofs/raft/proof/proofs.jank#L71)
 
 ```clojure
 (jl/defthm majority-3-duplicate
@@ -12006,7 +12222,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `majority-5-distinct` — **Concrete Scenario (0 inputs)** · `:ok` (35ms) · [proofs.jank:L75](proofs/raft/proof/proofs.jank#L75)
+#### `majority-5-distinct` — **Concrete Scenario (0 inputs)** · `:ok` (17ms) · [proofs.jank:L75](proofs/raft/proof/proofs.jank#L75)
 
 ```clojure
 (jl/defthm majority-5-distinct
@@ -12018,7 +12234,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `majority-5-duplicate` — **Concrete Scenario (0 inputs)** · `:ok` (17ms) · [proofs.jank:L79](proofs/raft/proof/proofs.jank#L79)
+#### `majority-5-duplicate` — **Concrete Scenario (0 inputs)** · `:ok` (16ms) · [proofs.jank:L79](proofs/raft/proof/proofs.jank#L79)
 
 ```clojure
 (jl/defthm majority-5-duplicate
@@ -12030,7 +12246,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `majority-5-short` — **Concrete Scenario (0 inputs)** · `:ok` (23ms) · [proofs.jank:L83](proofs/raft/proof/proofs.jank#L83)
+#### `majority-5-short` — **Concrete Scenario (0 inputs)** · `:ok` (17ms) · [proofs.jank:L83](proofs/raft/proof/proofs.jank#L83)
 
 ```clojure
 (jl/defthm majority-5-short
@@ -12042,7 +12258,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `distinct-votes` — **Concrete Scenario (0 inputs)** · `:ok` (21ms) · [proofs.jank:L63](proofs/raft/proof/proofs.jank#L63)
+#### `distinct-votes` — **Concrete Scenario (0 inputs)** · `:ok` (13ms) · [proofs.jank:L63](proofs/raft/proof/proofs.jank#L63)
 
 ```clojure
 (jl/defthm distinct-votes
@@ -12054,7 +12270,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `add-vote-idempotent` — **Concrete Scenario (0 inputs)** · `:ok` (18ms) · [proofs.jank:L55](proofs/raft/proof/proofs.jank#L55)
+#### `add-vote-idempotent` — **Concrete Scenario (0 inputs)** · `:ok` (11ms) · [proofs.jank:L55](proofs/raft/proof/proofs.jank#L55)
 
 ```clojure
 (jl/defthm add-vote-idempotent
@@ -12066,7 +12282,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `add-vote-new` — **Concrete Scenario (0 inputs)** · `:ok` (29ms) · [proofs.jank:L59](proofs/raft/proof/proofs.jank#L59)
+#### `add-vote-new` — **Concrete Scenario (0 inputs)** · `:ok` (10ms) · [proofs.jank:L59](proofs/raft/proof/proofs.jank#L59)
 
 ```clojure
 (jl/defthm add-vote-new
@@ -12078,7 +12294,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `member-absent` — **Concrete Scenario (0 inputs)** · `:ok` (19ms) · [proofs.jank:L51](proofs/raft/proof/proofs.jank#L51)
+#### `member-absent` — **Concrete Scenario (0 inputs)** · `:ok` (31ms) · [proofs.jank:L51](proofs/raft/proof/proofs.jank#L51)
 
 ```clojure
 (jl/defthm member-absent
@@ -12090,7 +12306,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `member-present` — **Concrete Scenario (0 inputs)** · `:ok` (16ms) · [proofs.jank:L47](proofs/raft/proof/proofs.jank#L47)
+#### `member-present` — **Concrete Scenario (0 inputs)** · `:ok` (10ms) · [proofs.jank:L47](proofs/raft/proof/proofs.jank#L47)
 
 ```clojure
 (jl/defthm member-present
@@ -12102,7 +12318,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `quorum-3` — **Concrete Scenario (0 inputs)** · `:ok` (53ms) · [proofs.jank:L39](proofs/raft/proof/proofs.jank#L39)
+#### `quorum-3` — **Concrete Scenario (0 inputs)** · `:ok` (10ms) · [proofs.jank:L39](proofs/raft/proof/proofs.jank#L39)
 
 ```clojure
 (jl/defthm quorum-3
@@ -12114,7 +12330,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `quorum-5` — **Concrete Scenario (0 inputs)** · `:ok` (15ms) · [proofs.jank:L43](proofs/raft/proof/proofs.jank#L43)
+#### `quorum-5` — **Concrete Scenario (0 inputs)** · `:ok` (9ms) · [proofs.jank:L43](proofs/raft/proof/proofs.jank#L43)
 
 ```clojure
 (jl/defthm quorum-5
@@ -12126,7 +12342,7 @@ WHOLE-STACK PROOF on REAL disk-streamed snapshot I/O (durable/file-size, durable
 
 ---
 
-#### `two-majorities-share-a-member` — **Universal (∀)** · `:ok` (40727ms) · [quorum.jank:L67](proofs/raft/proof/quorum.jank#L67)
+#### `two-majorities-share-a-member` — **Universal (∀)** · `:ok` (36954ms) · [quorum.jank:L67](proofs/raft/proof/quorum.jank#L67)
 
 raft.core/quorum is more than half, whatever the peers.
 
@@ -12167,7 +12383,7 @@ raft.core/quorum is more than half, whatever the peers.
 
 ---
 
-#### `append-reply-is-durable` — **Universal (∀)** · `:ok` (1074ms) · [server_proofs.jank:L32](proofs/raft/proof/server_proofs.jank#L32)
+#### `append-reply-is-durable` — **Universal (∀)** · `:ok` (1125ms) · [server_proofs.jank:L32](proofs/raft/proof/server_proofs.jank#L32)
 
 A follower that adopts a newer term, which resets its vote (R2), saves it before it acknowledges.
 
@@ -12234,7 +12450,7 @@ A follower that adopts a newer term, which resets its vote (R2), saves it before
 
 ---
 
-#### `every-reply-is-durable` — **Universal (∀)** · `:ok` (5396ms) · [server_proofs.jank:L40](proofs/raft/proof/server_proofs.jank#L40)
+#### `every-reply-is-durable` — **Universal (∀)** · `:ok` (4766ms) · [server_proofs.jank:L40](proofs/raft/proof/server_proofs.jank#L40)
 
 R1 for every message the server handles. A vote response that makes the node leader persists, then sends AppendEntries to every peer (a doseq, translated as a fold): ss/durable-broadcast says that this only adds sends of what was just saved. An append response that makes the leader back off persists, then sends again.
 
@@ -12300,7 +12516,7 @@ R1 for every message the server handles. A vote response that makes the node lea
 
 ---
 
-#### `vote-is-saved-before-the-reply` — **Universal (∀)** · `:ok` (49199ms) · [server_proofs.jank:L18](proofs/raft/proof/server_proofs.jank#L18)
+#### `vote-is-saved-before-the-reply` — **Universal (∀)** · `:ok` (53149ms) · [server_proofs.jank:L18](proofs/raft/proof/server_proofs.jank#L18)
 
 A vote request is answered by writing the vote to disk, then replying.
 
@@ -12338,7 +12554,7 @@ A vote request is answered by writing the vote to disk, then replying.
 
 ---
 
-#### `vote-reply-is-durable` — **Universal (∀)** · `:ok` (1238ms) · [server_proofs.jank:L25](proofs/raft/proof/server_proofs.jank#L25)
+#### `vote-reply-is-durable` — **Universal (∀)** · `:ok` (1453ms) · [server_proofs.jank:L25](proofs/raft/proof/server_proofs.jank#L25)
 
 The vote reply leaves with the vote state already on disk (R1).
 
@@ -12405,7 +12621,7 @@ The vote reply leaves with the vote state already on disk (R1).
 
 ---
 
-#### `majority-bound` — **Universal (∀)** · `:ok` (32ms) · [votes.jank:L191](proofs/raft/proof/votes.jank#L191)
+#### `majority-bound` — **Universal (∀)** · `:ok` (18ms) · [votes.jank:L191](proofs/raft/proof/votes.jank#L191)
 
 ```clojure
 (l/defthm majority-bound
@@ -12420,7 +12636,7 @@ The vote reply leaves with the vote state already on disk (R1).
 
 ---
 
-#### `majority-intersection` — **Universal (∀)** · `:ok` (134ms) · [votes.jank:L198](proofs/raft/proof/votes.jank#L198)
+#### `majority-intersection` — **Universal (∀)** · `:ok` (66ms) · [votes.jank:L198](proofs/raft/proof/votes.jank#L198)
 
 ```clojure
 (l/defthm majority-intersection
@@ -12448,7 +12664,7 @@ The vote reply leaves with the vote state already on disk (R1).
 
 ---
 
-#### `distinct-votes-nodup` — **Universal (∀)** · `:ok` (335ms) · [votes.jank:L167](proofs/raft/proof/votes.jank#L167)
+#### `distinct-votes-nodup` — **Universal (∀)** · `:ok` (316ms) · [votes.jank:L167](proofs/raft/proof/votes.jank#L167)
 
 ```clojure
 (l/defthm distinct-votes-nodup
@@ -12461,7 +12677,7 @@ The vote reply leaves with the vote state already on disk (R1).
 
 ---
 
-#### `distinct-votes-subset` — **Universal (∀)** · `:ok` (38ms) · [votes.jank:L185](proofs/raft/proof/votes.jank#L185)
+#### `distinct-votes-subset` — **Universal (∀)** · `:ok` (22ms) · [votes.jank:L185](proofs/raft/proof/votes.jank#L185)
 
 ```clojure
 (l/defthm distinct-votes-subset
@@ -12475,7 +12691,7 @@ The vote reply leaves with the vote state already on disk (R1).
 
 ---
 
-#### `fold-add-vote-nodup` — **Universal (∀)** · `:ok` (327ms) · [votes.jank:L160](proofs/raft/proof/votes.jank#L160)
+#### `fold-add-vote-nodup` — **Universal (∀)** · `:ok` (323ms) · [votes.jank:L160](proofs/raft/proof/votes.jank#L160)
 
 ```clojure
 (l/defthm fold-add-vote-nodup
@@ -12490,7 +12706,7 @@ The vote reply leaves with the vote state already on disk (R1).
 
 ---
 
-#### `fold-add-vote-subset` — **Universal (∀)** · `:ok` (64ms) · [votes.jank:L178](proofs/raft/proof/votes.jank#L178)
+#### `fold-add-vote-subset` — **Universal (∀)** · `:ok` (19ms) · [votes.jank:L178](proofs/raft/proof/votes.jank#L178)
 
 ```clojure
 (l/defthm fold-add-vote-subset
@@ -12505,7 +12721,7 @@ The vote reply leaves with the vote state already on disk (R1).
 
 ---
 
-#### `add-vote-nodup` — **Universal (∀)** · `:ok` (1933ms) · [votes.jank:L153](proofs/raft/proof/votes.jank#L153)
+#### `add-vote-nodup` — **Universal (∀)** · `:ok` (1990ms) · [votes.jank:L153](proofs/raft/proof/votes.jank#L153)
 
 ```clojure
 (l/defthm add-vote-nodup
@@ -12533,7 +12749,7 @@ The vote reply leaves with the vote state already on disk (R1).
 
 ---
 
-#### `member-iff` — **Universal (∀)** · `:ok` (3210ms) · [votes.jank:L136](proofs/raft/proof/votes.jank#L136)
+#### `member-iff` — **Universal (∀)** · `:ok` (2570ms) · [votes.jank:L136](proofs/raft/proof/votes.jank#L136)
 
 ```clojure
 (l/defthm member-iff
@@ -12547,7 +12763,7 @@ The vote reply leaves with the vote state already on disk (R1).
 
 ---
 
-#### `member-true` — **Universal (∀)** · `:ok` (36ms) · [votes.jank:L144](proofs/raft/proof/votes.jank#L144)
+#### `member-true` — **Universal (∀)** · `:ok` (1440ms) · [votes.jank:L144](proofs/raft/proof/votes.jank#L144)
 
 ```clojure
 (l/defthm member-true
@@ -12572,94 +12788,96 @@ The vote reply leaves with the vote state already on disk (R1).
    - `raft.server/reset-deadline!` → `raft.proof.world/reset-deadline-model` ([world.jank:L57](proofs/raft/proof/world.jank#L57))
    - `raft.server/send!` → `raft.proof.world/send-model` ([world.jank:L47](proofs/raft/proof/world.jank#L47))
 
-4. **60 Unique C++/OS Syscall & Native Buffer Boundaries (`l/defcpp-model`)** — every real `raft.*` jank function runs its real Analyzer IR; ONLY these leaf POSIX/OpenSSL/C++ FFI calls are modeled as stateful/adversarial boundary stubs:
+4. **62 Unique C++/OS Syscall & Native Buffer Boundaries (`l/defcpp-model`)** — every real `raft.*` jank function runs its real Analyzer IR; ONLY these leaf POSIX/OpenSSL/C++ FFI calls are modeled as stateful/adversarial boundary stubs:
 
-<details><summary>Inspect all 60 unique C++/OS boundary stubs (grouped by subsystem with source links)</summary>
+<details><summary>Inspect all 62 unique C++/OS boundary stubs (grouped by subsystem with source links)</summary>
 
 #### C++ Binary Framing, Byte Buffers & CRC32 (9)
 
 | C++/OS Primitive | Stub Implementations |
 |---|---|
-| `raft_bin_byte_at` | [`fcc-bin-byte-at`](proofs/raft/proof/full_coverage_cli_safety.jank#L119), [`fc-bin-byte-at`](proofs/raft/proof/full_coverage_safety.jank#L428), [`fcs-bin-byte-at`](proofs/raft/proof/full_coverage_stack_safety.jank#L57), [`c-bin-byte-at`](proofs/raft/proof/imperative_stack_safety.jank#L390), [`pr-bin-byte-at`](proofs/raft/proof/prod_rpc_safety.jank#L353), [`ps-bin-byte-at`](proofs/raft/proof/prod_storage_safety.jank#L331), [`ref-c-bin-byte-at`](proofs/raft/proof/refinement_safety.jank#L223) |
-| `raft_bin_crc32_slice` | [`fcc-bin-crc32-slice`](proofs/raft/proof/full_coverage_cli_safety.jank#L127), [`fcn-bin-crc32-slice`](proofs/raft/proof/full_coverage_node_safety.jank#L65), [`fc-bin-crc32-slice`](proofs/raft/proof/full_coverage_safety.jank#L440), [`fcs-bin-crc32-slice`](proofs/raft/proof/full_coverage_stack_safety.jank#L65), [`c-bin-crc32-slice`](proofs/raft/proof/imperative_stack_safety.jank#L402), [`pr-bin-crc32-slice`](proofs/raft/proof/prod_rpc_safety.jank#L361), [`ps-bin-crc32-slice`](proofs/raft/proof/prod_storage_safety.jank#L339) |
-| `raft_bin_read_file` | [`fcc-bin-read-file`](proofs/raft/proof/full_coverage_cli_safety.jank#L131), [`fc-bin-read-file`](proofs/raft/proof/full_coverage_safety.jank#L446), [`ps-bin-read-file`](proofs/raft/proof/prod_storage_safety.jank#L343) |
-| `raft_bin_slice` | [`fcc-bin-slice`](proofs/raft/proof/full_coverage_cli_safety.jank#L123), [`fcn-bin-slice`](proofs/raft/proof/full_coverage_node_safety.jank#L61), [`fc-bin-slice`](proofs/raft/proof/full_coverage_safety.jank#L434), [`fcs-bin-slice`](proofs/raft/proof/full_coverage_stack_safety.jank#L61), [`c-bin-slice`](proofs/raft/proof/imperative_stack_safety.jank#L396), [`pr-bin-slice`](proofs/raft/proof/prod_rpc_safety.jank#L357), [`ps-bin-slice`](proofs/raft/proof/prod_storage_safety.jank#L335), [`ref-c-bin-slice`](proofs/raft/proof/refinement_safety.jank#L226) |
-| `raft_buf_abort` | [`fcc-buf-abort`](proofs/raft/proof/full_coverage_cli_safety.jank#L117), [`fcn-buf-abort`](proofs/raft/proof/full_coverage_node_safety.jank#L55), [`fc-buf-abort`](proofs/raft/proof/full_coverage_safety.jank#L423), [`fcs-buf-abort`](proofs/raft/proof/full_coverage_stack_safety.jank#L55), [`pr-buf-abort`](proofs/raft/proof/prod_rpc_safety.jank#L351), [`ps-buf-abort`](proofs/raft/proof/prod_storage_safety.jank#L329) |
-| `raft_buf_finish_str` | [`fcc-buf-finish-str`](proofs/raft/proof/full_coverage_cli_safety.jank#L115), [`fcn-buf-finish-str`](proofs/raft/proof/full_coverage_node_safety.jank#L53), [`fc-buf-finish-str`](proofs/raft/proof/full_coverage_safety.jank#L418), [`fcs-buf-finish-str`](proofs/raft/proof/full_coverage_stack_safety.jank#L53), [`c-buf-finish-str`](proofs/raft/proof/imperative_stack_safety.jank#L423), [`pr-buf-finish-str`](proofs/raft/proof/prod_rpc_safety.jank#L349), [`ps-buf-finish-str`](proofs/raft/proof/prod_storage_safety.jank#L327) |
-| `raft_buf_new` | [`fcc-buf-new`](proofs/raft/proof/full_coverage_cli_safety.jank#L109), [`fcn-buf-new`](proofs/raft/proof/full_coverage_node_safety.jank#L47), [`fc-buf-new`](proofs/raft/proof/full_coverage_safety.jank#L403), [`fcs-buf-new`](proofs/raft/proof/full_coverage_stack_safety.jank#L47), [`c-buf-new`](proofs/raft/proof/imperative_stack_safety.jank#L408), [`pr-buf-new`](proofs/raft/proof/prod_rpc_safety.jank#L343), [`ps-buf-new`](proofs/raft/proof/prod_storage_safety.jank#L321) |
-| `raft_buf_push_str` | [`fcc-buf-push-str`](proofs/raft/proof/full_coverage_cli_safety.jank#L113), [`fcn-buf-push-str`](proofs/raft/proof/full_coverage_node_safety.jank#L51), [`fc-buf-push-str`](proofs/raft/proof/full_coverage_safety.jank#L413), [`fcs-buf-push-str`](proofs/raft/proof/full_coverage_stack_safety.jank#L51), [`pr-buf-push-str`](proofs/raft/proof/prod_rpc_safety.jank#L347), [`ps-buf-push-str`](proofs/raft/proof/prod_storage_safety.jank#L325) |
-| `raft_buf_push_u8` | [`fcc-buf-push-u8`](proofs/raft/proof/full_coverage_cli_safety.jank#L111), [`fcn-buf-push-u8`](proofs/raft/proof/full_coverage_node_safety.jank#L49), [`fc-buf-push-u8`](proofs/raft/proof/full_coverage_safety.jank#L408), [`fcs-buf-push-u8`](proofs/raft/proof/full_coverage_stack_safety.jank#L49), [`c-buf-push-u8`](proofs/raft/proof/imperative_stack_safety.jank#L413), [`pr-buf-push-u8`](proofs/raft/proof/prod_rpc_safety.jank#L345), [`ps-buf-push-u8`](proofs/raft/proof/prod_storage_safety.jank#L323) |
+| `raft_bin_byte_at` | [`fcc-bin-byte-at`](proofs/raft/proof/full_coverage_cli_safety.jank#L120), [`fc-bin-byte-at`](proofs/raft/proof/full_coverage_safety.jank#L429), [`fcs-bin-byte-at`](proofs/raft/proof/full_coverage_stack_safety.jank#L58), [`c-bin-byte-at`](proofs/raft/proof/imperative_stack_safety.jank#L391), [`pr-bin-byte-at`](proofs/raft/proof/prod_rpc_safety.jank#L354), [`ps-bin-byte-at`](proofs/raft/proof/prod_storage_safety.jank#L331), [`ref-c-bin-byte-at`](proofs/raft/proof/refinement_safety.jank#L224) |
+| `raft_bin_crc32_slice` | [`fcc-bin-crc32-slice`](proofs/raft/proof/full_coverage_cli_safety.jank#L128), [`fcn-bin-crc32-slice`](proofs/raft/proof/full_coverage_node_safety.jank#L66), [`fc-bin-crc32-slice`](proofs/raft/proof/full_coverage_safety.jank#L441), [`fcs-bin-crc32-slice`](proofs/raft/proof/full_coverage_stack_safety.jank#L66), [`c-bin-crc32-slice`](proofs/raft/proof/imperative_stack_safety.jank#L403), [`pr-bin-crc32-slice`](proofs/raft/proof/prod_rpc_safety.jank#L362), [`ps-bin-crc32-slice`](proofs/raft/proof/prod_storage_safety.jank#L339) |
+| `raft_bin_read_file` | [`fcc-bin-read-file`](proofs/raft/proof/full_coverage_cli_safety.jank#L132), [`fc-bin-read-file`](proofs/raft/proof/full_coverage_safety.jank#L447), [`ps-bin-read-file`](proofs/raft/proof/prod_storage_safety.jank#L343) |
+| `raft_bin_slice` | [`fcc-bin-slice`](proofs/raft/proof/full_coverage_cli_safety.jank#L124), [`fcn-bin-slice`](proofs/raft/proof/full_coverage_node_safety.jank#L62), [`fc-bin-slice`](proofs/raft/proof/full_coverage_safety.jank#L435), [`fcs-bin-slice`](proofs/raft/proof/full_coverage_stack_safety.jank#L62), [`c-bin-slice`](proofs/raft/proof/imperative_stack_safety.jank#L397), [`slice-model`](proofs/raft/proof/peer_links.jank#L51), [`pr-bin-slice`](proofs/raft/proof/prod_rpc_safety.jank#L358), [`ps-bin-slice`](proofs/raft/proof/prod_storage_safety.jank#L335), [`ref-c-bin-slice`](proofs/raft/proof/refinement_safety.jank#L227) |
+| `raft_buf_abort` | [`fcc-buf-abort`](proofs/raft/proof/full_coverage_cli_safety.jank#L118), [`fcn-buf-abort`](proofs/raft/proof/full_coverage_node_safety.jank#L56), [`fc-buf-abort`](proofs/raft/proof/full_coverage_safety.jank#L424), [`fcs-buf-abort`](proofs/raft/proof/full_coverage_stack_safety.jank#L56), [`pr-buf-abort`](proofs/raft/proof/prod_rpc_safety.jank#L352), [`ps-buf-abort`](proofs/raft/proof/prod_storage_safety.jank#L329) |
+| `raft_buf_finish_str` | [`fcc-buf-finish-str`](proofs/raft/proof/full_coverage_cli_safety.jank#L116), [`fcn-buf-finish-str`](proofs/raft/proof/full_coverage_node_safety.jank#L54), [`fc-buf-finish-str`](proofs/raft/proof/full_coverage_safety.jank#L419), [`fcs-buf-finish-str`](proofs/raft/proof/full_coverage_stack_safety.jank#L54), [`c-buf-finish-str`](proofs/raft/proof/imperative_stack_safety.jank#L424), [`finish-model`](proofs/raft/proof/peer_links.jank#L65), [`pr-buf-finish-str`](proofs/raft/proof/prod_rpc_safety.jank#L350), [`ps-buf-finish-str`](proofs/raft/proof/prod_storage_safety.jank#L327) |
+| `raft_buf_new` | [`fcc-buf-new`](proofs/raft/proof/full_coverage_cli_safety.jank#L110), [`fcn-buf-new`](proofs/raft/proof/full_coverage_node_safety.jank#L48), [`fc-buf-new`](proofs/raft/proof/full_coverage_safety.jank#L404), [`fcs-buf-new`](proofs/raft/proof/full_coverage_stack_safety.jank#L48), [`c-buf-new`](proofs/raft/proof/imperative_stack_safety.jank#L409), [`new-buffer-model`](proofs/raft/proof/peer_links.jank#L61), [`pr-buf-new`](proofs/raft/proof/prod_rpc_safety.jank#L344), [`ps-buf-new`](proofs/raft/proof/prod_storage_safety.jank#L321) |
+| `raft_buf_push_str` | [`fcc-buf-push-str`](proofs/raft/proof/full_coverage_cli_safety.jank#L114), [`fcn-buf-push-str`](proofs/raft/proof/full_coverage_node_safety.jank#L52), [`fc-buf-push-str`](proofs/raft/proof/full_coverage_safety.jank#L414), [`fcs-buf-push-str`](proofs/raft/proof/full_coverage_stack_safety.jank#L52), [`pr-buf-push-str`](proofs/raft/proof/prod_rpc_safety.jank#L348), [`ps-buf-push-str`](proofs/raft/proof/prod_storage_safety.jank#L325) |
+| `raft_buf_push_u8` | [`fcc-buf-push-u8`](proofs/raft/proof/full_coverage_cli_safety.jank#L112), [`fcn-buf-push-u8`](proofs/raft/proof/full_coverage_node_safety.jank#L50), [`fc-buf-push-u8`](proofs/raft/proof/full_coverage_safety.jank#L409), [`fcs-buf-push-u8`](proofs/raft/proof/full_coverage_stack_safety.jank#L50), [`c-buf-push-u8`](proofs/raft/proof/imperative_stack_safety.jank#L414), [`push-model`](proofs/raft/proof/peer_links.jank#L63), [`pr-buf-push-u8`](proofs/raft/proof/prod_rpc_safety.jank#L346), [`ps-buf-push-u8`](proofs/raft/proof/prod_storage_safety.jank#L323) |
 
 #### OS Clock, Env & Signal Handling (16)
 
 | C++/OS Primitive | Stub Implementations |
 |---|---|
-| `current_time` | [`fcc-current-time`](proofs/raft/proof/full_coverage_cli_safety.jank#L50), [`fcn-current-time`](proofs/raft/proof/full_coverage_node_safety.jank#L36), [`fc-current-time`](proofs/raft/proof/full_coverage_safety.jank#L120), [`fcs-current-time`](proofs/raft/proof/full_coverage_stack_safety.jank#L35), [`pr-current-time`](proofs/raft/proof/prod_rpc_safety.jank#L319), [`posix-current-time`](proofs/raft/proof/refinement_safety.jank#L413) |
-| `raft_clear_reload_flag` | [`fcc-clear-reload-flag`](proofs/raft/proof/full_coverage_cli_safety.jank#L67) |
-| `raft_file_size` | [`fcc-file-size`](proofs/raft/proof/full_coverage_cli_safety.jank#L186), [`fc-file-size`](proofs/raft/proof/full_coverage_safety.jank#L663), [`ps-file-size`](proofs/raft/proof/prod_storage_safety.jank#L315) |
-| `raft_getenv` | [`fcc-getenv`](proofs/raft/proof/full_coverage_cli_safety.jank#L73), [`posix-getenv`](proofs/raft/proof/imperative_stack_safety.jank#L1350) |
-| `raft_install_signal_handlers` | [`fcc-install-signal-handlers`](proofs/raft/proof/full_coverage_cli_safety.jank#L54) |
-| `raft_mkdir_p` | [`fcc-mkdir-p`](proofs/raft/proof/full_coverage_cli_safety.jank#L184), [`ps-mkdir-p`](proofs/raft/proof/prod_storage_safety.jank#L313) |
+| `current_time` | [`fcc-current-time`](proofs/raft/proof/full_coverage_cli_safety.jank#L51), [`fcn-current-time`](proofs/raft/proof/full_coverage_node_safety.jank#L37), [`fc-current-time`](proofs/raft/proof/full_coverage_safety.jank#L121), [`fcs-current-time`](proofs/raft/proof/full_coverage_stack_safety.jank#L36), [`pr-current-time`](proofs/raft/proof/prod_rpc_safety.jank#L320), [`posix-current-time`](proofs/raft/proof/refinement_safety.jank#L414) |
+| `raft_clear_reload_flag` | [`fcc-clear-reload-flag`](proofs/raft/proof/full_coverage_cli_safety.jank#L68) |
+| `raft_file_size` | [`fcc-file-size`](proofs/raft/proof/full_coverage_cli_safety.jank#L187), [`fc-file-size`](proofs/raft/proof/full_coverage_safety.jank#L664), [`ps-file-size`](proofs/raft/proof/prod_storage_safety.jank#L315) |
+| `raft_getenv` | [`fcc-getenv`](proofs/raft/proof/full_coverage_cli_safety.jank#L74), [`posix-getenv`](proofs/raft/proof/imperative_stack_safety.jank#L1354) |
+| `raft_install_signal_handlers` | [`fcc-install-signal-handlers`](proofs/raft/proof/full_coverage_cli_safety.jank#L55) |
+| `raft_mkdir_p` | [`fcc-mkdir-p`](proofs/raft/proof/full_coverage_cli_safety.jank#L185), [`ps-mkdir-p`](proofs/raft/proof/prod_storage_safety.jank#L313) |
 | `raft_pread_slice` | [`ps-pread-slice`](proofs/raft/proof/prod_storage_safety.jank#L317) |
-| `raft_reactor_raw_add` | [`fcc-reactor-add`](proofs/raft/proof/full_coverage_cli_safety.jank#L195), [`pon-reactor-add`](proofs/raft/proof/prod_ops_net_safety.jank#L229) |
-| `raft_reactor_raw_close` | [`fcc-reactor-close`](proofs/raft/proof/full_coverage_cli_safety.jank#L203), [`pon-reactor-close`](proofs/raft/proof/prod_ops_net_safety.jank#L237) |
-| `raft_reactor_raw_create` | [`fcc-reactor-create`](proofs/raft/proof/full_coverage_cli_safety.jank#L193), [`pon-reactor-create`](proofs/raft/proof/prod_ops_net_safety.jank#L227) |
-| `raft_reactor_raw_del` | [`pon-reactor-del`](proofs/raft/proof/prod_ops_net_safety.jank#L231) |
-| `raft_reactor_raw_wait` | [`fcc-reactor-wait`](proofs/raft/proof/full_coverage_cli_safety.jank#L199), [`pon-reactor-wait`](proofs/raft/proof/prod_ops_net_safety.jank#L233) |
-| `raft_reactor_ready_fd` | [`fcc-reactor-ready-fd`](proofs/raft/proof/full_coverage_cli_safety.jank#L201), [`pon-reactor-ready`](proofs/raft/proof/prod_ops_net_safety.jank#L235) |
-| `raft_reload_requested` | [`fcc-reload-requested`](proofs/raft/proof/full_coverage_cli_safety.jank#L63) |
-| `raft_stop_requested` | [`fcc-stop-requested`](proofs/raft/proof/full_coverage_cli_safety.jank#L59) |
-| `raft_truncate_file` | [`fcc-truncate-file`](proofs/raft/proof/full_coverage_cli_safety.jank#L209), [`fc-truncate-file`](proofs/raft/proof/full_coverage_safety.jank#L666), [`ps-truncate-file`](proofs/raft/proof/prod_storage_safety.jank#L349) |
+| `raft_reactor_raw_add` | [`fcc-reactor-add`](proofs/raft/proof/full_coverage_cli_safety.jank#L196), [`pon-reactor-add`](proofs/raft/proof/prod_ops_net_safety.jank#L230) |
+| `raft_reactor_raw_close` | [`fcc-reactor-close`](proofs/raft/proof/full_coverage_cli_safety.jank#L204), [`pon-reactor-close`](proofs/raft/proof/prod_ops_net_safety.jank#L238) |
+| `raft_reactor_raw_create` | [`fcc-reactor-create`](proofs/raft/proof/full_coverage_cli_safety.jank#L194), [`pon-reactor-create`](proofs/raft/proof/prod_ops_net_safety.jank#L228) |
+| `raft_reactor_raw_del` | [`pon-reactor-del`](proofs/raft/proof/prod_ops_net_safety.jank#L232) |
+| `raft_reactor_raw_wait` | [`fcc-reactor-wait`](proofs/raft/proof/full_coverage_cli_safety.jank#L200), [`pon-reactor-wait`](proofs/raft/proof/prod_ops_net_safety.jank#L234) |
+| `raft_reactor_ready_fd` | [`fcc-reactor-ready-fd`](proofs/raft/proof/full_coverage_cli_safety.jank#L202), [`pon-reactor-ready`](proofs/raft/proof/prod_ops_net_safety.jank#L236) |
+| `raft_reload_requested` | [`fcc-reload-requested`](proofs/raft/proof/full_coverage_cli_safety.jank#L64) |
+| `raft_stop_requested` | [`fcc-stop-requested`](proofs/raft/proof/full_coverage_cli_safety.jank#L60) |
+| `raft_truncate_file` | [`fcc-truncate-file`](proofs/raft/proof/full_coverage_cli_safety.jank#L210), [`fc-truncate-file`](proofs/raft/proof/full_coverage_safety.jank#L667), [`ps-truncate-file`](proofs/raft/proof/prod_storage_safety.jank#L349) |
 
 #### OpenSSL TLS / mTLS (13)
 
 | C++/OS Primitive | Stub Implementations |
 |---|---|
-| `raft_tls_client_ctx` | [`fcc-tls-client-ctx`](proofs/raft/proof/full_coverage_cli_safety.jank#L294), [`fcs-tls-client-ctx`](proofs/raft/proof/full_coverage_stack_safety.jank#L136), [`openssl-client-ctx`](proofs/raft/proof/imperative_stack_safety.jank#L972), [`pon-tls-client-ctx`](proofs/raft/proof/prod_ops_net_safety.jank#L248) |
-| `raft_tls_client_ctx_nocert` | [`openssl-client-ctx-nocert`](proofs/raft/proof/imperative_stack_safety.jank#L975) |
-| `raft_tls_listen` | [`fcc-tls-listen`](proofs/raft/proof/full_coverage_cli_safety.jank#L300), [`fcs-tls-listen`](proofs/raft/proof/full_coverage_stack_safety.jank#L139), [`openssl-listen`](proofs/raft/proof/imperative_stack_safety.jank#L978) |
-| `raft_tls_raw_accept` | [`fcc-tls-raw-accept`](proofs/raft/proof/full_coverage_cli_safety.jank#L306), [`fcs-tls-raw-accept`](proofs/raft/proof/full_coverage_stack_safety.jank#L145), [`openssl-raw-accept`](proofs/raft/proof/imperative_stack_safety.jank#L961) |
-| `raft_tls_raw_close` | [`fcc-tls-raw-close`](proofs/raft/proof/full_coverage_cli_safety.jank#L324), [`fcn-tls-raw-close`](proofs/raft/proof/full_coverage_node_safety.jank#L177), [`fc-tls-raw-close`](proofs/raft/proof/full_coverage_safety.jank#L137), [`fcs-tls-raw-close`](proofs/raft/proof/full_coverage_stack_safety.jank#L163), [`openssl-raw-close`](proofs/raft/proof/imperative_stack_safety.jank#L1002), [`pr-tls-raw-close`](proofs/raft/proof/prod_rpc_safety.jank#L384), [`ref-openssl-raw-close`](proofs/raft/proof/refinement_safety.jank#L229) |
-| `raft_tls_raw_connect` | [`fcc-tls-raw-connect`](proofs/raft/proof/full_coverage_cli_safety.jank#L308), [`fcn-tls-raw-connect`](proofs/raft/proof/full_coverage_node_safety.jank#L165), [`fcs-tls-raw-connect`](proofs/raft/proof/full_coverage_stack_safety.jank#L147), [`openssl-raw-connect`](proofs/raft/proof/imperative_stack_safety.jank#L965), [`pr-tls-raw-connect`](proofs/raft/proof/prod_rpc_safety.jank#L376) |
-| `raft_tls_raw_free_ctx` | [`fcc-tls-raw-free-ctx`](proofs/raft/proof/full_coverage_cli_safety.jank#L332), [`fc-tls-raw-free-ctx`](proofs/raft/proof/full_coverage_safety.jank#L142), [`fcs-tls-raw-free-ctx`](proofs/raft/proof/full_coverage_stack_safety.jank#L167), [`openssl-raw-free-ctx`](proofs/raft/proof/imperative_stack_safety.jank#L1007), [`pon-tls-free-ctx`](proofs/raft/proof/prod_ops_net_safety.jank#L256) |
-| `raft_tls_raw_handshake` | [`fcc-tls-raw-handshake`](proofs/raft/proof/full_coverage_cli_safety.jank#L316), [`fcs-tls-raw-handshake`](proofs/raft/proof/full_coverage_stack_safety.jank#L153), [`openssl-raw-handshake`](proofs/raft/proof/imperative_stack_safety.jank#L985) |
-| `raft_tls_raw_nosigpipe` | [`fcc-tls-raw-nosigpipe`](proofs/raft/proof/full_coverage_cli_safety.jank#L314), [`fcn-tls-raw-nosigpipe`](proofs/raft/proof/full_coverage_node_safety.jank#L167), [`fcs-tls-raw-nosigpipe`](proofs/raft/proof/full_coverage_stack_safety.jank#L151), [`openssl-raw-nosigpipe`](proofs/raft/proof/imperative_stack_safety.jank#L981), [`pr-tls-raw-nosigpipe`](proofs/raft/proof/prod_rpc_safety.jank#L378) |
-| `raft_tls_raw_read` | [`fcc-tls-raw-read`](proofs/raft/proof/full_coverage_cli_safety.jank#L320), [`fcs-tls-raw-read`](proofs/raft/proof/full_coverage_stack_safety.jank#L159), [`openssl-raw-read`](proofs/raft/proof/imperative_stack_safety.jank#L994) |
-| `raft_tls_raw_read_status` | [`fcc-tls-raw-read-status`](proofs/raft/proof/full_coverage_cli_safety.jank#L322), [`fcs-tls-raw-read-status`](proofs/raft/proof/full_coverage_stack_safety.jank#L161), [`openssl-raw-read-status`](proofs/raft/proof/imperative_stack_safety.jank#L999) |
-| `raft_tls_raw_write` | [`fcc-tls-raw-write`](proofs/raft/proof/full_coverage_cli_safety.jank#L318), [`fcn-tls-raw-write`](proofs/raft/proof/full_coverage_node_safety.jank#L171), [`fcs-tls-raw-write`](proofs/raft/proof/full_coverage_stack_safety.jank#L155), [`openssl-raw-write`](proofs/raft/proof/imperative_stack_safety.jank#L989), [`pr-tls-raw-write`](proofs/raft/proof/prod_rpc_safety.jank#L382) |
-| `raft_tls_server_ctx` | [`fcc-tls-server-ctx`](proofs/raft/proof/full_coverage_cli_safety.jank#L288), [`fcs-tls-server-ctx`](proofs/raft/proof/full_coverage_stack_safety.jank#L133), [`openssl-server-ctx`](proofs/raft/proof/imperative_stack_safety.jank#L969), [`pon-tls-server-ctx`](proofs/raft/proof/prod_ops_net_safety.jank#L240) |
+| `raft_tls_client_ctx` | [`fcc-tls-client-ctx`](proofs/raft/proof/full_coverage_cli_safety.jank#L295), [`fcs-tls-client-ctx`](proofs/raft/proof/full_coverage_stack_safety.jank#L137), [`openssl-client-ctx`](proofs/raft/proof/imperative_stack_safety.jank#L975), [`pon-tls-client-ctx`](proofs/raft/proof/prod_ops_net_safety.jank#L249) |
+| `raft_tls_client_ctx_nocert` | [`openssl-client-ctx-nocert`](proofs/raft/proof/imperative_stack_safety.jank#L978) |
+| `raft_tls_listen` | [`fcc-tls-listen`](proofs/raft/proof/full_coverage_cli_safety.jank#L301), [`fcs-tls-listen`](proofs/raft/proof/full_coverage_stack_safety.jank#L140), [`openssl-listen`](proofs/raft/proof/imperative_stack_safety.jank#L981) |
+| `raft_tls_raw_accept` | [`fcc-tls-raw-accept`](proofs/raft/proof/full_coverage_cli_safety.jank#L307), [`fcs-tls-raw-accept`](proofs/raft/proof/full_coverage_stack_safety.jank#L146), [`openssl-raw-accept`](proofs/raft/proof/imperative_stack_safety.jank#L964) |
+| `raft_tls_raw_close` | [`fcc-tls-raw-close`](proofs/raft/proof/full_coverage_cli_safety.jank#L325), [`fcn-tls-raw-close`](proofs/raft/proof/full_coverage_node_safety.jank#L178), [`fc-tls-raw-close`](proofs/raft/proof/full_coverage_safety.jank#L138), [`fcs-tls-raw-close`](proofs/raft/proof/full_coverage_stack_safety.jank#L164), [`openssl-raw-close`](proofs/raft/proof/imperative_stack_safety.jank#L1005), [`pr-tls-raw-close`](proofs/raft/proof/prod_rpc_safety.jank#L385), [`ref-openssl-raw-close`](proofs/raft/proof/refinement_safety.jank#L230) |
+| `raft_tls_raw_connect` | [`fcc-tls-raw-connect`](proofs/raft/proof/full_coverage_cli_safety.jank#L309), [`fcn-tls-raw-connect`](proofs/raft/proof/full_coverage_node_safety.jank#L166), [`fcs-tls-raw-connect`](proofs/raft/proof/full_coverage_stack_safety.jank#L148), [`openssl-raw-connect`](proofs/raft/proof/imperative_stack_safety.jank#L968), [`pr-tls-raw-connect`](proofs/raft/proof/prod_rpc_safety.jank#L377) |
+| `raft_tls_raw_free_ctx` | [`fcc-tls-raw-free-ctx`](proofs/raft/proof/full_coverage_cli_safety.jank#L333), [`fc-tls-raw-free-ctx`](proofs/raft/proof/full_coverage_safety.jank#L143), [`fcs-tls-raw-free-ctx`](proofs/raft/proof/full_coverage_stack_safety.jank#L168), [`openssl-raw-free-ctx`](proofs/raft/proof/imperative_stack_safety.jank#L1010), [`pon-tls-free-ctx`](proofs/raft/proof/prod_ops_net_safety.jank#L257) |
+| `raft_tls_raw_handshake` | [`fcc-tls-raw-handshake`](proofs/raft/proof/full_coverage_cli_safety.jank#L317), [`fcs-tls-raw-handshake`](proofs/raft/proof/full_coverage_stack_safety.jank#L154), [`openssl-raw-handshake`](proofs/raft/proof/imperative_stack_safety.jank#L988) |
+| `raft_tls_raw_nosigpipe` | [`fcc-tls-raw-nosigpipe`](proofs/raft/proof/full_coverage_cli_safety.jank#L315), [`fcn-tls-raw-nosigpipe`](proofs/raft/proof/full_coverage_node_safety.jank#L168), [`fcs-tls-raw-nosigpipe`](proofs/raft/proof/full_coverage_stack_safety.jank#L152), [`openssl-raw-nosigpipe`](proofs/raft/proof/imperative_stack_safety.jank#L984), [`pr-tls-raw-nosigpipe`](proofs/raft/proof/prod_rpc_safety.jank#L379) |
+| `raft_tls_raw_read` | [`fcc-tls-raw-read`](proofs/raft/proof/full_coverage_cli_safety.jank#L321), [`fcs-tls-raw-read`](proofs/raft/proof/full_coverage_stack_safety.jank#L160), [`openssl-raw-read`](proofs/raft/proof/imperative_stack_safety.jank#L997) |
+| `raft_tls_raw_read_status` | [`fcc-tls-raw-read-status`](proofs/raft/proof/full_coverage_cli_safety.jank#L323), [`fcs-tls-raw-read-status`](proofs/raft/proof/full_coverage_stack_safety.jank#L162), [`openssl-raw-read-status`](proofs/raft/proof/imperative_stack_safety.jank#L1002) |
+| `raft_tls_raw_write` | [`fcc-tls-raw-write`](proofs/raft/proof/full_coverage_cli_safety.jank#L319), [`fcn-tls-raw-write`](proofs/raft/proof/full_coverage_node_safety.jank#L172), [`fcs-tls-raw-write`](proofs/raft/proof/full_coverage_stack_safety.jank#L156), [`openssl-raw-write`](proofs/raft/proof/imperative_stack_safety.jank#L992), [`pr-tls-raw-write`](proofs/raft/proof/prod_rpc_safety.jank#L383) |
+| `raft_tls_server_ctx` | [`fcc-tls-server-ctx`](proofs/raft/proof/full_coverage_cli_safety.jank#L289), [`fcs-tls-server-ctx`](proofs/raft/proof/full_coverage_stack_safety.jank#L134), [`openssl-server-ctx`](proofs/raft/proof/imperative_stack_safety.jank#L972), [`pon-tls-server-ctx`](proofs/raft/proof/prod_ops_net_safety.jank#L241) |
 
 #### POSIX Durable File / WAL / Dir-fsync I/O (8)
 
 | C++/OS Primitive | Stub Implementations |
 |---|---|
-| `raft_close_fd` | [`fcc-close-fd`](proofs/raft/proof/full_coverage_cli_safety.jank#L168), [`fcn-close-fd`](proofs/raft/proof/full_coverage_node_safety.jank#L98), [`fc-close-fd`](proofs/raft/proof/full_coverage_safety.jank#L641), [`posix-close-fd`](proofs/raft/proof/imperative_stack_safety.jank#L104), [`pr-close-fd`](proofs/raft/proof/prod_rpc_safety.jank#L372), [`ps-close-fd`](proofs/raft/proof/prod_storage_safety.jank#L303) |
-| `raft_file_exists` | [`fcc-file-exists`](proofs/raft/proof/full_coverage_cli_safety.jank#L182), [`fc-file-exists`](proofs/raft/proof/full_coverage_safety.jank#L657), [`posix-file-exists`](proofs/raft/proof/imperative_stack_safety.jank#L131), [`ps-file-exists`](proofs/raft/proof/prod_storage_safety.jank#L311) |
-| `raft_fsync_fd` | [`fcc-fsync-fd`](proofs/raft/proof/full_coverage_cli_safety.jank#L166), [`fcn-fsync-fd`](proofs/raft/proof/full_coverage_node_safety.jank#L96), [`fc-fsync-fd`](proofs/raft/proof/full_coverage_safety.jank#L636), [`posix-fsync-fd`](proofs/raft/proof/imperative_stack_safety.jank#L97), [`pr-fsync-fd`](proofs/raft/proof/prod_rpc_safety.jank#L370), [`ps-fsync-fd`](proofs/raft/proof/prod_storage_safety.jank#L301) |
-| `raft_open_write` | [`fcc-open-write`](proofs/raft/proof/full_coverage_cli_safety.jank#L159), [`fcn-open-write`](proofs/raft/proof/full_coverage_node_safety.jank#L92), [`fc-open-write`](proofs/raft/proof/full_coverage_safety.jank#L623), [`posix-open-write`](proofs/raft/proof/imperative_stack_safety.jank#L78), [`pr-open-write`](proofs/raft/proof/prod_rpc_safety.jank#L366), [`ps-open-write`](proofs/raft/proof/prod_storage_safety.jank#L297) |
-| `raft_rename_file` | [`fcc-rename-file`](proofs/raft/proof/full_coverage_cli_safety.jank#L176), [`fc-rename-file`](proofs/raft/proof/full_coverage_safety.jank#L646), [`posix-rename-file`](proofs/raft/proof/imperative_stack_safety.jank#L110), [`ps-rename-file`](proofs/raft/proof/prod_storage_safety.jank#L305) |
-| `raft_sync_dir` | [`fcc-sync-dir`](proofs/raft/proof/full_coverage_cli_safety.jank#L180), [`fcn-sync-dir`](proofs/raft/proof/full_coverage_node_safety.jank#L104), [`fc-sync-dir`](proofs/raft/proof/full_coverage_safety.jank#L652), [`posix-sync-dir`](proofs/raft/proof/imperative_stack_safety.jank#L124), [`pr-sync-dir`](proofs/raft/proof/prod_rpc_safety.jank#L374), [`ps-sync-dir`](proofs/raft/proof/prod_storage_safety.jank#L309) |
-| `raft_unlink_file` | [`fcc-unlink-file`](proofs/raft/proof/full_coverage_cli_safety.jank#L178), [`posix-unlink-file`](proofs/raft/proof/imperative_stack_safety.jank#L118), [`ps-unlink-file`](proofs/raft/proof/prod_storage_safety.jank#L307) |
-| `raft_write_once` | [`fcc-write-once`](proofs/raft/proof/full_coverage_cli_safety.jank#L164), [`fcn-write-once`](proofs/raft/proof/full_coverage_node_safety.jank#L94), [`fc-write-once`](proofs/raft/proof/full_coverage_safety.jank#L631), [`posix-write-once`](proofs/raft/proof/imperative_stack_safety.jank#L88), [`pr-write-once`](proofs/raft/proof/prod_rpc_safety.jank#L368), [`ps-write-once`](proofs/raft/proof/prod_storage_safety.jank#L299) |
+| `raft_close_fd` | [`fcc-close-fd`](proofs/raft/proof/full_coverage_cli_safety.jank#L169), [`fcn-close-fd`](proofs/raft/proof/full_coverage_node_safety.jank#L99), [`fc-close-fd`](proofs/raft/proof/full_coverage_safety.jank#L642), [`posix-close-fd`](proofs/raft/proof/imperative_stack_safety.jank#L105), [`pr-close-fd`](proofs/raft/proof/prod_rpc_safety.jank#L373), [`ps-close-fd`](proofs/raft/proof/prod_storage_safety.jank#L303) |
+| `raft_file_exists` | [`fcc-file-exists`](proofs/raft/proof/full_coverage_cli_safety.jank#L183), [`fc-file-exists`](proofs/raft/proof/full_coverage_safety.jank#L658), [`posix-file-exists`](proofs/raft/proof/imperative_stack_safety.jank#L132), [`ps-file-exists`](proofs/raft/proof/prod_storage_safety.jank#L311) |
+| `raft_fsync_fd` | [`fcc-fsync-fd`](proofs/raft/proof/full_coverage_cli_safety.jank#L167), [`fcn-fsync-fd`](proofs/raft/proof/full_coverage_node_safety.jank#L97), [`fc-fsync-fd`](proofs/raft/proof/full_coverage_safety.jank#L637), [`posix-fsync-fd`](proofs/raft/proof/imperative_stack_safety.jank#L98), [`pr-fsync-fd`](proofs/raft/proof/prod_rpc_safety.jank#L371), [`ps-fsync-fd`](proofs/raft/proof/prod_storage_safety.jank#L301) |
+| `raft_open_write` | [`fcc-open-write`](proofs/raft/proof/full_coverage_cli_safety.jank#L160), [`fcn-open-write`](proofs/raft/proof/full_coverage_node_safety.jank#L93), [`fc-open-write`](proofs/raft/proof/full_coverage_safety.jank#L624), [`posix-open-write`](proofs/raft/proof/imperative_stack_safety.jank#L79), [`pr-open-write`](proofs/raft/proof/prod_rpc_safety.jank#L367), [`ps-open-write`](proofs/raft/proof/prod_storage_safety.jank#L297) |
+| `raft_rename_file` | [`fcc-rename-file`](proofs/raft/proof/full_coverage_cli_safety.jank#L177), [`fc-rename-file`](proofs/raft/proof/full_coverage_safety.jank#L647), [`posix-rename-file`](proofs/raft/proof/imperative_stack_safety.jank#L111), [`ps-rename-file`](proofs/raft/proof/prod_storage_safety.jank#L305) |
+| `raft_sync_dir` | [`fcc-sync-dir`](proofs/raft/proof/full_coverage_cli_safety.jank#L181), [`fcn-sync-dir`](proofs/raft/proof/full_coverage_node_safety.jank#L105), [`fc-sync-dir`](proofs/raft/proof/full_coverage_safety.jank#L653), [`posix-sync-dir`](proofs/raft/proof/imperative_stack_safety.jank#L125), [`pr-sync-dir`](proofs/raft/proof/prod_rpc_safety.jank#L375), [`ps-sync-dir`](proofs/raft/proof/prod_storage_safety.jank#L309) |
+| `raft_unlink_file` | [`fcc-unlink-file`](proofs/raft/proof/full_coverage_cli_safety.jank#L179), [`posix-unlink-file`](proofs/raft/proof/imperative_stack_safety.jank#L119), [`ps-unlink-file`](proofs/raft/proof/prod_storage_safety.jank#L307) |
+| `raft_write_once` | [`fcc-write-once`](proofs/raft/proof/full_coverage_cli_safety.jank#L165), [`fcn-write-once`](proofs/raft/proof/full_coverage_node_safety.jank#L95), [`fc-write-once`](proofs/raft/proof/full_coverage_safety.jank#L632), [`posix-write-once`](proofs/raft/proof/imperative_stack_safety.jank#L89), [`pr-write-once`](proofs/raft/proof/prod_rpc_safety.jank#L369), [`ps-write-once`](proofs/raft/proof/prod_storage_safety.jank#L299) |
 
-#### POSIX TCP Sockets & Poll (14)
+#### POSIX TCP Sockets & Poll (16)
 
 | C++/OS Primitive | Stub Implementations |
 |---|---|
-| `raft_tcp_accept` | [`fcc-tcp-accept`](proofs/raft/proof/full_coverage_cli_safety.jank#L250), [`fcs-tcp-accept`](proofs/raft/proof/full_coverage_stack_safety.jank#L102), [`posix-tcp-accept`](proofs/raft/proof/imperative_stack_safety.jank#L686), [`pon-tcp-accept`](proofs/raft/proof/prod_ops_net_safety.jank#L261), [`pr-tcp-accept`](proofs/raft/proof/prod_rpc_safety.jank#L325) |
-| `raft_tcp_connect` | [`fcc-tcp-connect`](proofs/raft/proof/full_coverage_cli_safety.jank#L252), [`fcn-tcp-connect`](proofs/raft/proof/full_coverage_node_safety.jank#L134), [`fcs-tcp-connect`](proofs/raft/proof/full_coverage_stack_safety.jank#L104), [`posix-tcp-connect`](proofs/raft/proof/imperative_stack_safety.jank#L689), [`pr-tcp-connect`](proofs/raft/proof/prod_rpc_safety.jank#L327) |
-| `raft_tcp_listen` | [`fcc-tcp-listen`](proofs/raft/proof/full_coverage_cli_safety.jank#L244), [`fcs-tcp-listen`](proofs/raft/proof/full_coverage_stack_safety.jank#L96), [`posix-tcp-listen`](proofs/raft/proof/imperative_stack_safety.jank#L683), [`pon-tcp-listen`](proofs/raft/proof/prod_ops_net_safety.jank#L259), [`pr-tcp-listen`](proofs/raft/proof/prod_rpc_safety.jank#L323) |
-| `raft_tcp_now_ms` | [`fcc-tcp-now-ms`](proofs/raft/proof/full_coverage_cli_safety.jank#L242), [`fcn-tcp-now-ms`](proofs/raft/proof/full_coverage_node_safety.jank#L128), [`fcs-tcp-now-ms`](proofs/raft/proof/full_coverage_stack_safety.jank#L94), [`posix-tcp-now-ms`](proofs/raft/proof/imperative_stack_safety.jank#L677), [`pon-tcp-now-ms`](proofs/raft/proof/prod_ops_net_safety.jank#L263), [`pr-tcp-now-ms`](proofs/raft/proof/prod_rpc_safety.jank#L321) |
-| `raft_tcp_poll_add` | [`fcc-tcp-poll-add`](proofs/raft/proof/full_coverage_cli_safety.jank#L268), [`fcs-tcp-poll-add`](proofs/raft/proof/full_coverage_stack_safety.jank#L120), [`posix-tcp-poll-add`](proofs/raft/proof/imperative_stack_safety.jank#L695) |
-| `raft_tcp_poll_clear` | [`fcc-tcp-poll-clear`](proofs/raft/proof/full_coverage_cli_safety.jank#L266), [`fcs-tcp-poll-clear`](proofs/raft/proof/full_coverage_stack_safety.jank#L118), [`posix-tcp-poll-clear`](proofs/raft/proof/imperative_stack_safety.jank#L692) |
-| `raft_tcp_poll_revents` | [`fcc-tcp-poll-revents`](proofs/raft/proof/full_coverage_cli_safety.jank#L272), [`fcs-tcp-poll-revents`](proofs/raft/proof/full_coverage_stack_safety.jank#L124), [`posix-tcp-poll-revents`](proofs/raft/proof/imperative_stack_safety.jank#L701) |
-| `raft_tcp_poll_wait` | [`fcc-tcp-poll-wait`](proofs/raft/proof/full_coverage_cli_safety.jank#L270), [`fcs-tcp-poll-wait`](proofs/raft/proof/full_coverage_stack_safety.jank#L122), [`posix-tcp-poll-wait`](proofs/raft/proof/imperative_stack_safety.jank#L698) |
-| `raft_tcp_raw_close` | [`fcc-tcp-raw-close`](proofs/raft/proof/full_coverage_cli_safety.jank#L274), [`fcn-tcp-raw-close`](proofs/raft/proof/full_coverage_node_safety.jank#L152), [`fc-tcp-raw-close`](proofs/raft/proof/full_coverage_safety.jank#L132), [`fcs-tcp-raw-close`](proofs/raft/proof/full_coverage_stack_safety.jank#L126), [`posix-tcp-raw-close`](proofs/raft/proof/imperative_stack_safety.jank#L672), [`pon-tcp-raw-close`](proofs/raft/proof/prod_ops_net_safety.jank#L273), [`pr-tcp-raw-close`](proofs/raft/proof/prod_rpc_safety.jank#L338), [`ref-posix-tcp-raw-close`](proofs/raft/proof/refinement_safety.jank#L218) |
-| `raft_tcp_raw_recv` | [`fcc-tcp-raw-recv`](proofs/raft/proof/full_coverage_cli_safety.jank#L262), [`fcs-tcp-raw-recv`](proofs/raft/proof/full_coverage_stack_safety.jank#L114), [`pon-tcp-raw-recv`](proofs/raft/proof/prod_ops_net_safety.jank#L269), [`pr-tcp-raw-recv`](proofs/raft/proof/prod_rpc_safety.jank#L334), [`posix-tcp-raw-recv`](proofs/raft/proof/refinement_safety.jank#L272) |
-| `raft_tcp_raw_recv_status` | [`fcc-tcp-raw-recv-status`](proofs/raft/proof/full_coverage_cli_safety.jank#L264), [`fcs-tcp-raw-recv-status`](proofs/raft/proof/full_coverage_stack_safety.jank#L116), [`pon-tcp-raw-recv-status`](proofs/raft/proof/prod_ops_net_safety.jank#L271), [`pr-tcp-raw-recv-status`](proofs/raft/proof/prod_rpc_safety.jank#L336), [`posix-tcp-raw-recv-status`](proofs/raft/proof/refinement_safety.jank#L277) |
-| `raft_tcp_raw_send` | [`fcc-tcp-raw-send`](proofs/raft/proof/full_coverage_cli_safety.jank#L258), [`fcn-tcp-raw-send`](proofs/raft/proof/full_coverage_node_safety.jank#L136), [`fcs-tcp-raw-send`](proofs/raft/proof/full_coverage_stack_safety.jank#L108), [`posix-tcp-raw-send`](proofs/raft/proof/imperative_stack_safety.jank#L666), [`pon-tcp-raw-send`](proofs/raft/proof/prod_ops_net_safety.jank#L265), [`pr-tcp-raw-send`](proofs/raft/proof/prod_rpc_safety.jank#L330) |
-| `raft_tcp_sleep` | [`pr-tcp-sleep`](proofs/raft/proof/prod_rpc_safety.jank#L340), [`posix-tcp-sleep`](proofs/raft/proof/refinement_safety.jank#L281) |
-| `raft_tcp_wait_fd` | [`fcc-tcp-wait-fd`](proofs/raft/proof/full_coverage_cli_safety.jank#L260), [`fcn-tcp-wait-fd`](proofs/raft/proof/full_coverage_node_safety.jank#L138), [`fcs-tcp-wait-fd`](proofs/raft/proof/full_coverage_stack_safety.jank#L112), [`posix-tcp-wait-fd`](proofs/raft/proof/imperative_stack_safety.jank#L680), [`pon-tcp-wait-fd`](proofs/raft/proof/prod_ops_net_safety.jank#L267), [`pr-tcp-wait-fd`](proofs/raft/proof/prod_rpc_safety.jank#L332) |
+| `raft_tcp_accept` | [`fcc-tcp-accept`](proofs/raft/proof/full_coverage_cli_safety.jank#L251), [`fcs-tcp-accept`](proofs/raft/proof/full_coverage_stack_safety.jank#L103), [`posix-tcp-accept`](proofs/raft/proof/imperative_stack_safety.jank#L687), [`pon-tcp-accept`](proofs/raft/proof/prod_ops_net_safety.jank#L262), [`pr-tcp-accept`](proofs/raft/proof/prod_rpc_safety.jank#L326) |
+| `raft_tcp_connect` | [`posix-tcp-connect`](proofs/raft/proof/imperative_stack_safety.jank#L690), [`pr-tcp-connect`](proofs/raft/proof/prod_rpc_safety.jank#L328) |
+| `raft_tcp_dial` | [`fcc-tcp-connect`](proofs/raft/proof/full_coverage_cli_safety.jank#L253), [`fcn-tcp-connect`](proofs/raft/proof/full_coverage_node_safety.jank#L135), [`fcs-tcp-connect`](proofs/raft/proof/full_coverage_stack_safety.jank#L105), [`dial-model`](proofs/raft/proof/peer_links.jank#L25), [`pr-tcp-connect`](proofs/raft/proof/prod_rpc_safety.jank#L328) |
+| `raft_tcp_dial_state` | [`answers-at-once`](proofs/raft/proof/link_schemas.jank#L39), [`dial-state-model`](proofs/raft/proof/peer_links.jank#L28) |
+| `raft_tcp_listen` | [`fcc-tcp-listen`](proofs/raft/proof/full_coverage_cli_safety.jank#L245), [`fcs-tcp-listen`](proofs/raft/proof/full_coverage_stack_safety.jank#L97), [`posix-tcp-listen`](proofs/raft/proof/imperative_stack_safety.jank#L684), [`pon-tcp-listen`](proofs/raft/proof/prod_ops_net_safety.jank#L260), [`pr-tcp-listen`](proofs/raft/proof/prod_rpc_safety.jank#L324) |
+| `raft_tcp_now_ms` | [`fcc-tcp-now-ms`](proofs/raft/proof/full_coverage_cli_safety.jank#L243), [`fcn-tcp-now-ms`](proofs/raft/proof/full_coverage_node_safety.jank#L129), [`fcs-tcp-now-ms`](proofs/raft/proof/full_coverage_stack_safety.jank#L95), [`posix-tcp-now-ms`](proofs/raft/proof/imperative_stack_safety.jank#L678), [`clock-model`](proofs/raft/proof/peer_links.jank#L54), [`pon-tcp-now-ms`](proofs/raft/proof/prod_ops_net_safety.jank#L264), [`pr-tcp-now-ms`](proofs/raft/proof/prod_rpc_safety.jank#L322) |
+| `raft_tcp_poll_add` | [`fcc-tcp-poll-add`](proofs/raft/proof/full_coverage_cli_safety.jank#L269), [`fcs-tcp-poll-add`](proofs/raft/proof/full_coverage_stack_safety.jank#L121), [`posix-tcp-poll-add`](proofs/raft/proof/imperative_stack_safety.jank#L696) |
+| `raft_tcp_poll_clear` | [`fcc-tcp-poll-clear`](proofs/raft/proof/full_coverage_cli_safety.jank#L267), [`fcs-tcp-poll-clear`](proofs/raft/proof/full_coverage_stack_safety.jank#L119), [`posix-tcp-poll-clear`](proofs/raft/proof/imperative_stack_safety.jank#L693) |
+| `raft_tcp_poll_revents` | [`fcc-tcp-poll-revents`](proofs/raft/proof/full_coverage_cli_safety.jank#L273), [`fcs-tcp-poll-revents`](proofs/raft/proof/full_coverage_stack_safety.jank#L125), [`posix-tcp-poll-revents`](proofs/raft/proof/imperative_stack_safety.jank#L702) |
+| `raft_tcp_poll_wait` | [`fcc-tcp-poll-wait`](proofs/raft/proof/full_coverage_cli_safety.jank#L271), [`fcs-tcp-poll-wait`](proofs/raft/proof/full_coverage_stack_safety.jank#L123), [`posix-tcp-poll-wait`](proofs/raft/proof/imperative_stack_safety.jank#L699) |
+| `raft_tcp_raw_close` | [`fcc-tcp-raw-close`](proofs/raft/proof/full_coverage_cli_safety.jank#L275), [`fcn-tcp-raw-close`](proofs/raft/proof/full_coverage_node_safety.jank#L153), [`fc-tcp-raw-close`](proofs/raft/proof/full_coverage_safety.jank#L133), [`fcs-tcp-raw-close`](proofs/raft/proof/full_coverage_stack_safety.jank#L127), [`posix-tcp-raw-close`](proofs/raft/proof/imperative_stack_safety.jank#L673), [`close-model`](proofs/raft/proof/peer_links.jank#L57), [`pon-tcp-raw-close`](proofs/raft/proof/prod_ops_net_safety.jank#L274), [`pr-tcp-raw-close`](proofs/raft/proof/prod_rpc_safety.jank#L339), [`ref-posix-tcp-raw-close`](proofs/raft/proof/refinement_safety.jank#L219) |
+| `raft_tcp_raw_recv` | [`fcc-tcp-raw-recv`](proofs/raft/proof/full_coverage_cli_safety.jank#L263), [`fcs-tcp-raw-recv`](proofs/raft/proof/full_coverage_stack_safety.jank#L115), [`pon-tcp-raw-recv`](proofs/raft/proof/prod_ops_net_safety.jank#L270), [`pr-tcp-raw-recv`](proofs/raft/proof/prod_rpc_safety.jank#L335), [`posix-tcp-raw-recv`](proofs/raft/proof/refinement_safety.jank#L273) |
+| `raft_tcp_raw_recv_status` | [`fcc-tcp-raw-recv-status`](proofs/raft/proof/full_coverage_cli_safety.jank#L265), [`fcs-tcp-raw-recv-status`](proofs/raft/proof/full_coverage_stack_safety.jank#L117), [`pon-tcp-raw-recv-status`](proofs/raft/proof/prod_ops_net_safety.jank#L272), [`pr-tcp-raw-recv-status`](proofs/raft/proof/prod_rpc_safety.jank#L337), [`posix-tcp-raw-recv-status`](proofs/raft/proof/refinement_safety.jank#L278) |
+| `raft_tcp_raw_send` | [`fcc-tcp-raw-send`](proofs/raft/proof/full_coverage_cli_safety.jank#L259), [`fcn-tcp-raw-send`](proofs/raft/proof/full_coverage_node_safety.jank#L137), [`fcs-tcp-raw-send`](proofs/raft/proof/full_coverage_stack_safety.jank#L109), [`posix-tcp-raw-send`](proofs/raft/proof/imperative_stack_safety.jank#L667), [`send-model`](proofs/raft/proof/peer_links.jank#L41), [`pon-tcp-raw-send`](proofs/raft/proof/prod_ops_net_safety.jank#L266), [`pr-tcp-raw-send`](proofs/raft/proof/prod_rpc_safety.jank#L331) |
+| `raft_tcp_sleep` | [`pr-tcp-sleep`](proofs/raft/proof/prod_rpc_safety.jank#L341), [`posix-tcp-sleep`](proofs/raft/proof/refinement_safety.jank#L282) |
+| `raft_tcp_wait_fd` | [`fcc-tcp-wait-fd`](proofs/raft/proof/full_coverage_cli_safety.jank#L261), [`posix-tcp-wait-fd`](proofs/raft/proof/imperative_stack_safety.jank#L681), [`pon-tcp-wait-fd`](proofs/raft/proof/prod_ops_net_safety.jank#L268), [`pr-tcp-wait-fd`](proofs/raft/proof/prod_rpc_safety.jank#L333) |
 
 </details>
 
@@ -12679,8 +12897,7 @@ Every mutant intentionally injects a real bug (or asserts a false invariant) and
 
 | Mutant Theorem | Source | Bug / False Claim Confirmed Rejected |
 |---|---|---|
-| `aux-mutant-stale-read-accepted-fails` | [aux_safety.jank:L169](proofs/raft/proof/aux_safety.jank#L169) | Mutant check: claiming a stale read passes `lin/seq-ok` must fail. |
-| `aux-mutant-tls-bad-ctx-accepted-fails` | [aux_safety.jank:L178](proofs/raft/proof/aux_safety.jank#L178) | Mutant (Bug #32): checking sctx != 0 instead of sctx > 0 accepts negative   error codes (-2..-5) and fails TLS init safety. |
+| `aux-mutant-tls-bad-ctx-accepted-fails` | [aux_safety.jank:L182](proofs/raft/proof/aux_safety.jank#L182) | Mutant (Bug #32): checking sctx != 0 instead of sctx > 0 accepts negative   error codes (-2..-5) and fails TLS init safety. |
 | `raft-mutant-every-peer-acks-fails` | [consensus_safety.jank:L336](proofs/raft/proof/consensus_safety.jank#L336) | NEGATIVE MUTANT: with the peers taken for their answers, a leader confirms a   read that no majority answered. |
 | `raft-mutant-figure8-indirect-commit-fails` | [consensus_safety.jank:L841](proofs/raft/proof/consensus_safety.jank#L841) | NEGATIVE MUTANT (Ongaro Figure 8): omitting the current-term guard allows   committing a prior-term entry directly — Lean rejects the Figure 8 safety claim. |
 | `raft-mutant-next-only-goes-back-fails` | [consensus_safety.jank:L875](proofs/raft/proof/consensus_safety.jank#L875) | Must fail: at the first index there is no way back, and the follower is sent   the same message for ever. |
@@ -12701,12 +12918,12 @@ Every mutant intentionally injects a real bug (or asserts a false invariant) and
 | `cpp-mutant-empty-frame-accepted-fails` | [cpp_safety.jank:L784](proofs/raft/proof/cpp_safety.jank#L784) | Mutant (Bug #33): allowing frame-len >= 0 accepts empty 0-byte frames. |
 | `cpp-mutant-tcp-double-close-fails` | [cpp_safety.jank:L680](proofs/raft/proof/cpp_safety.jank#L680) | Mutant (Bug #20): closing on failed without checking is-open fails no-double-close. |
 | `d2-raft-mutant-buggy-port-fails` | [d2_raft_certs.jank:L192](proofs/raft/proof/d2_raft_certs.jank#L192) | NEGATIVE MUTANT: omitting `<= 65535` FAILS to certify against the REAL live   Analyzer IR of `raft.cli/valid-port?`. |
-| `fcc-mutant-cli-skip-finally-close-fails` | [full_coverage_cli_safety.jank:L1187](proofs/raft/proof/full_coverage_cli_safety.jank#L1187) | NEGATIVE MUTANT: omitting `transport/close-network!` in `finally` leaks listener FD. |
-| `fcc-mutant-cli-skip-port-check-fails` | [full_coverage_cli_safety.jank:L1205](proofs/raft/proof/full_coverage_cli_safety.jank#L1205) | NEGATIVE MUTANT: port 99999 fails `cli/valid-port?`. |
-| `fcn-mutant-promote-uncommitted-term-fails` | [full_coverage_node_safety.jank:L706](proofs/raft/proof/full_coverage_node_safety.jank#L706) | NEGATIVE MUTANT: leader without a committed current-term entry cannot promote a learner. |
-| `fcs-mutant-tcp-no-close-leaks-fd-fails` | [full_coverage_stack_safety.jank:L468](proofs/raft/proof/full_coverage_stack_safety.jank#L468) | NEGATIVE MUTANT: omitting `transport/close-network!` leaks listener FDs. |
-| `mutant-tls-double-close-fails` | [imperative_stack_safety.jank:L1260](proofs/raft/proof/imperative_stack_safety.jank#L1260) | Mutant: omitting dissoc in tls/close! MUST FAIL the <= 1 SSL_free safety invariant! |
-| `mutant-write-atomic-leaks-fd-fails` | [imperative_stack_safety.jank:L933](proofs/raft/proof/imperative_stack_safety.jank#L933) | Mutant: omitting raft_close_fd on write failure MUST FAIL zero-FD-leak safety! |
+| `fcc-mutant-cli-skip-finally-close-fails` | [full_coverage_cli_safety.jank:L1191](proofs/raft/proof/full_coverage_cli_safety.jank#L1191) | NEGATIVE MUTANT: omitting `transport/close-network!` in `finally` leaks listener FD. |
+| `fcc-mutant-cli-skip-port-check-fails` | [full_coverage_cli_safety.jank:L1209](proofs/raft/proof/full_coverage_cli_safety.jank#L1209) | NEGATIVE MUTANT: port 99999 fails `cli/valid-port?`. |
+| `fcn-mutant-promote-uncommitted-term-fails` | [full_coverage_node_safety.jank:L710](proofs/raft/proof/full_coverage_node_safety.jank#L710) | NEGATIVE MUTANT: leader without a committed current-term entry cannot promote a learner. |
+| `fcs-mutant-tcp-no-close-leaks-fd-fails` | [full_coverage_stack_safety.jank:L472](proofs/raft/proof/full_coverage_stack_safety.jank#L472) | NEGATIVE MUTANT: omitting `transport/close-network!` leaks listener FDs. |
+| `mutant-tls-double-close-fails` | [imperative_stack_safety.jank:L1264](proofs/raft/proof/imperative_stack_safety.jank#L1264) | Mutant: omitting dissoc in tls/close! MUST FAIL the <= 1 SSL_free safety invariant! |
+| `mutant-write-atomic-leaks-fd-fails` | [imperative_stack_safety.jank:L936](proofs/raft/proof/imperative_stack_safety.jank#L936) | Mutant: omitting raft_close_fd on write failure MUST FAIL zero-FD-leak safety! |
 | `advance-commit-mutant-fails` | [mutation_run.jank:L208](proofs/raft/proof/mutation_run.jank#L208) |  |
 | `become-candidate-mutant-fails` | [mutation_run.jank:L102](proofs/raft/proof/mutation_run.jank#L102) |  |
 | `cluster-deliver-mutant-fails` | [mutation_run.jank:L331](proofs/raft/proof/mutation_run.jank#L331) |  |
@@ -12721,19 +12938,20 @@ Every mutant intentionally injects a real bug (or asserts a false invariant) and
 | `step-term-mutant-fails` | [mutation_run.jank:L238](proofs/raft/proof/mutation_run.jank#L238) |  |
 | `vote-advance-log-mutant-fails` | [mutation_run.jank:L128](proofs/raft/proof/mutation_run.jank#L128) |  |
 | `vote-next-term-mutant-fails` | [mutation_run.jank:L76](proofs/raft/proof/mutation_run.jank#L76) |  |
-| `raft-ops-mutant-healthz-stopped-200-fails` | [prod_ops_net_safety.jank:L451](proofs/raft/proof/prod_ops_net_safety.jank#L451) | NEGATIVE MUTANT: returning 200 on /healthz when stopped violates liveness probe soundness. |
-| `raft-ops-mutant-reactor-double-close-fails` | [prod_ops_net_safety.jank:L429](proofs/raft/proof/prod_ops_net_safety.jank#L429) | NEGATIVE MUTANT: omitting `not closed` permits closing a reactor FD twice. |
-| `raft-ops-mutant-tls-reload-frees-live-fails` | [prod_ops_net_safety.jank:L441](proofs/raft/proof/prod_ops_net_safety.jank#L441) | NEGATIVE MUTANT: freeing live server SSL_CTX on failed reload violates hot-reload safety. |
-| `raft-rpc-mutant-backpressure-bypass-fails` | [prod_rpc_safety.jank:L1020](proofs/raft/proof/prod_rpc_safety.jank#L1020) | NEGATIVE MUTANT: bypassing `can-accept-proposal?` allows exceeding `max-pending`. |
-| `raft-rpc-mutant-nonleader-allows-write-fails` | [prod_rpc_safety.jank:L997](proofs/raft/proof/prod_rpc_safety.jank#L997) | NEGATIVE MUTANT: allowing `:kv-put` on a follower violates non-leader exclusion. |
-| `raft-rpc-mutant-unbounded-sessions-fails` | [prod_rpc_safety.jank:L1009](proofs/raft/proof/prod_rpc_safety.jank#L1009) | NEGATIVE MUTANT: omitting capacity cap breaks `length <= max-sessions`. |
-| `raft-rpc-mutant-write-ok-on-append-fails` | [prod_rpc_safety.jank:L981](proofs/raft/proof/prod_rpc_safety.jank#L981) | NEGATIVE MUTANT: answering ok on append confirms writes that aren't committed. |
+| `connecting-as-a-client-does-wait` | [peer_links.jank:L202](proofs/raft/proof/peer_links.jank#L202) | Must fail: it is why a node doesn't. |
+| `raft-ops-mutant-healthz-stopped-200-fails` | [prod_ops_net_safety.jank:L452](proofs/raft/proof/prod_ops_net_safety.jank#L452) | NEGATIVE MUTANT: returning 200 on /healthz when stopped violates liveness probe soundness. |
+| `raft-ops-mutant-reactor-double-close-fails` | [prod_ops_net_safety.jank:L430](proofs/raft/proof/prod_ops_net_safety.jank#L430) | NEGATIVE MUTANT: omitting `not closed` permits closing a reactor FD twice. |
+| `raft-ops-mutant-tls-reload-frees-live-fails` | [prod_ops_net_safety.jank:L442](proofs/raft/proof/prod_ops_net_safety.jank#L442) | NEGATIVE MUTANT: freeing live server SSL_CTX on failed reload violates hot-reload safety. |
+| `raft-rpc-mutant-backpressure-bypass-fails` | [prod_rpc_safety.jank:L1024](proofs/raft/proof/prod_rpc_safety.jank#L1024) | NEGATIVE MUTANT: bypassing `can-accept-proposal?` allows exceeding `max-pending`. |
+| `raft-rpc-mutant-nonleader-allows-write-fails` | [prod_rpc_safety.jank:L1001](proofs/raft/proof/prod_rpc_safety.jank#L1001) | NEGATIVE MUTANT: allowing `:kv-put` on a follower violates non-leader exclusion. |
+| `raft-rpc-mutant-unbounded-sessions-fails` | [prod_rpc_safety.jank:L1013](proofs/raft/proof/prod_rpc_safety.jank#L1013) | NEGATIVE MUTANT: omitting capacity cap breaks `length <= max-sessions`. |
+| `raft-rpc-mutant-write-ok-on-append-fails` | [prod_rpc_safety.jank:L985](proofs/raft/proof/prod_rpc_safety.jank#L985) | NEGATIVE MUTANT: answering ok on append confirms writes that aren't committed. |
 | `raft-mutant-snapshot-role-survives-fails` | [prod_storage_safety.jank:L632](proofs/raft/proof/prod_storage_safety.jank#L632) | Must fail: the snapshot and the log records alone say nothing of the role. |
 | `raft-storage-mutant-finalize-incomplete-snap-fails` | [prod_storage_safety.jank:L755](proofs/raft/proof/prod_storage_safety.jank#L755) | NEGATIVE MUTANT: omitting the `done` check allows promoting a truncated   `.part` snapshot file to `.dat` — Lean rejects the safety claim. |
 | `raft-storage-mutant-gc-active-segment-fails` | [prod_storage_safety.jank:L741](proofs/raft/proof/prod_storage_safety.jank#L741) | NEGATIVE MUTANT: omitting the active-segment guard lets GC delete the active   WAL segment — Lean rejects the safety claim. |
-| `raft-ref-mutant-no-fsync-fails` | [refinement_safety.jank:L823](proofs/raft/proof/refinement_safety.jank#L823) | REAL mutant: omitting `fsync` on the temp file (`fsynced-tmp = false`) FAILS   `raft.durable/atomic-write-durable?`. |
-| `raft-ref-mutant-send-before-persist-fails` | [refinement_safety.jank:L831](proofs/raft/proof/refinement_safety.jank#L831) | REAL mutant: running the real `raft.server` with send-before-persist   (`old? = true` in `s/run-cluster`) FAILS Election Safety (`s/leaders-agree?`)! |
-| `raft-ref-mutant-skip-auth-fails` | [refinement_safety.jank:L840](proofs/raft/proof/refinement_safety.jank#L840) | REAL mutant: bypassing `raft.wire/verify-envelope` and calling `raft.wire/dispatch-msg`   directly FAILS forged-token invariance (an unauthenticated frame mutates RaftState). |
+| `raft-ref-mutant-no-fsync-fails` | [refinement_safety.jank:L824](proofs/raft/proof/refinement_safety.jank#L824) | REAL mutant: omitting `fsync` on the temp file (`fsynced-tmp = false`) FAILS   `raft.durable/atomic-write-durable?`. |
+| `raft-ref-mutant-send-before-persist-fails` | [refinement_safety.jank:L832](proofs/raft/proof/refinement_safety.jank#L832) | REAL mutant: running the real `raft.server` with send-before-persist   (`old? = true` in `s/run-cluster`) FAILS Election Safety (`s/leaders-agree?`)! |
+| `raft-ref-mutant-skip-auth-fails` | [refinement_safety.jank:L841](proofs/raft/proof/refinement_safety.jank#L841) | REAL mutant: bypassing `raft.wire/verify-envelope` and calling `raft.wire/dispatch-msg`   directly FAILS forged-token invariance (an unauthenticated frame mutates RaftState). |
 | `server-ext-mutant-stale-deadline-fails` | [server_ext_safety.jank:L183](proofs/raft/proof/server_ext_safety.jank#L183) | Mutant (Bug #22): unconditionally resetting election deadline fails §5.2. |
 | `replying-first-is-not-durable` | [server_proofs.jank:L86](proofs/raft/proof/server_proofs.jank#L86) | Must fail: replying before saving can't be proved safe. |
 | `wal-mutant-commit-skips-clients-fails` | [storage_safety.jank:L489](proofs/raft/proof/storage_safety.jank#L489) | Mutant (Bug #26): pre-fix `:commit` replay that omits `apply-committed-clients`   loses committed `:client-results` after WAL crash recovery. |
@@ -12765,7 +12983,7 @@ Every mutant intentionally injects a real bug (or asserts a false invariant) and
 
 ## 5. Production Raft Function Coverage Matrix
 
-All **585/585 (100.0%)** top-level `defn`/`defn-` definitions across `src/raft/*.jank`.
+All **596/596 (100.0%)** top-level `defn`/`defn-` definitions across `src/raft/*.jank`.
 
 | Module | Verified | Total | Coverage |
 |---|---:|---:|---:|
@@ -12788,12 +13006,12 @@ All **585/585 (100.0%)** top-level `defn`/`defn-` definitions across `src/raft/*
 | `raft.server` | 39 | 39 | **100.0%** |
 | `raft.sm` | 11 | 11 | **100.0%** |
 | `raft.storage` | 9 | 9 | **100.0%** |
-| `raft.tcp` | 26 | 26 | **100.0%** |
-| `raft.tls` | 22 | 22 | **100.0%** |
+| `raft.tcp` | 36 | 36 | **100.0%** |
+| `raft.tls` | 23 | 23 | **100.0%** |
 | `raft.transport` | 21 | 21 | **100.0%** |
 | `raft.wal` | 27 | 27 | **100.0%** |
 | `raft.wire` | 11 | 11 | **100.0%** |
-| **Total** | **585** | **585** | **100.0%** |
+| **Total** | **596** | **596** | **100.0%** |
 
 <details><summary><code>raft.bin</code> — 45/45 verified</summary>
 
@@ -12830,10 +13048,10 @@ All **585/585 (100.0%)** top-level `defn`/`defn-` definitions across `src/raft/*
 | `raft.bin/scan-wal-file!` | [bin.jank:L503](src/raft/bin.jank#L503) | VERIFIED | `raft-restarted-node-leads-nothing`, `fc-real-durable-full-api-safety`, `fc-real-storage-full-api-safety`, `raft-real-seg-wal-open-recover-imperative-safety`, `fc-real-bin-tlv-and-scan-safety` (+6 more) |
 | `raft.bin/u16-b0` | [bin.jank:L187](src/raft/bin.jank#L187) | VERIFIED | `cpp-big-endian-u16-roundtrip`, `real-bin-push-widths-whole-stack-safety`, `fc-real-durable-full-api-safety`, `fc-real-storage-full-api-safety`, `raft-real-disk-snap-stream-imperative-safety` (+14 more) |
 | `raft.bin/u16-b1` | [bin.jank:L190](src/raft/bin.jank#L190) | VERIFIED | `cpp-big-endian-u16-roundtrip`, `real-bin-push-widths-whole-stack-safety`, `fc-real-durable-full-api-safety`, `fc-real-storage-full-api-safety`, `raft-real-disk-snap-stream-imperative-safety` (+14 more) |
-| `raft.bin/u32-b0` | [bin.jank:L199](src/raft/bin.jank#L199) | VERIFIED | `cpp-big-endian-u32-roundtrip`, `d2-cert-auto-bin-u32-b0`, `d2-composed-u32-pack-unpack-roundtrip`, `mem-free-rejects-all-reads-and-writes`, `mem-u32-be-write-read-roundtrip-and-frame` (+21 more) |
-| `raft.bin/u32-b1` | [bin.jank:L200](src/raft/bin.jank#L200) | VERIFIED | `cpp-big-endian-u32-roundtrip`, `d2-cert-auto-bin-u32-b1`, `d2-composed-u32-pack-unpack-roundtrip`, `mem-free-rejects-all-reads-and-writes`, `mem-u32-be-write-read-roundtrip-and-frame` (+21 more) |
-| `raft.bin/u32-b2` | [bin.jank:L201](src/raft/bin.jank#L201) | VERIFIED | `cpp-big-endian-u32-roundtrip`, `d2-cert-auto-bin-u32-b2`, `d2-composed-u32-pack-unpack-roundtrip`, `mem-free-rejects-all-reads-and-writes`, `mem-u32-be-write-read-roundtrip-and-frame` (+21 more) |
-| `raft.bin/u32-b3` | [bin.jank:L202](src/raft/bin.jank#L202) | VERIFIED | `cpp-big-endian-u32-roundtrip`, `d2-cert-auto-bin-u32-b3`, `d2-composed-u32-pack-unpack-roundtrip`, `mem-free-rejects-all-reads-and-writes`, `mem-u32-be-write-read-roundtrip-and-frame` (+21 more) |
+| `raft.bin/u32-b0` | [bin.jank:L199](src/raft/bin.jank#L199) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `cpp-big-endian-u32-roundtrip` (+26 more) |
+| `raft.bin/u32-b1` | [bin.jank:L200](src/raft/bin.jank#L200) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `cpp-big-endian-u32-roundtrip` (+26 more) |
+| `raft.bin/u32-b2` | [bin.jank:L201](src/raft/bin.jank#L201) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `cpp-big-endian-u32-roundtrip` (+26 more) |
+| `raft.bin/u32-b3` | [bin.jank:L202](src/raft/bin.jank#L202) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `cpp-big-endian-u32-roundtrip` (+26 more) |
 | `raft.bin/u64-hi` | [bin.jank:L208](src/raft/bin.jank#L208) | VERIFIED | `cpp-big-endian-u64-roundtrip`, `real-bin-push-widths-whole-stack-safety`, `fc-real-durable-full-api-safety`, `fc-real-storage-full-api-safety`, `raft-real-disk-snap-stream-imperative-safety` (+14 more) |
 | `raft.bin/u64-lo` | [bin.jank:L211](src/raft/bin.jank#L211) | VERIFIED | `cpp-big-endian-u64-roundtrip`, `real-bin-push-widths-whole-stack-safety`, `fc-real-durable-full-api-safety`, `fc-real-storage-full-api-safety`, `raft-real-disk-snap-stream-imperative-safety` (+14 more) |
 | `raft.bin/unfinished?` | [bin.jank:L487](src/raft/bin.jank#L487) | VERIFIED | `raft-restarted-node-leads-nothing`, `fc-real-durable-full-api-safety`, `fc-real-storage-full-api-safety`, `raft-real-seg-wal-open-recover-imperative-safety`, `fc-real-bin-tlv-and-scan-safety` (+6 more) |
@@ -13406,40 +13624,50 @@ All **585/585 (100.0%)** top-level `defn`/`defn-` definitions across `src/raft/*
 
 </details>
 
-<details><summary><code>raft.tcp</code> — 26/26 verified</summary>
+<details><summary><code>raft.tcp</code> — 36/36 verified</summary>
 
 | Function | Source | Status | Proving `defthm`s (targeted/universal first) |
 |---|---|---|---|
-| `raft.tcp/accept!` | [tcp.jank:L290](src/raft/tcp.jank#L290) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
-| `raft.tcp/can-close-on-evict?` | [tcp.jank:L231](src/raft/tcp.jank#L231) | VERIFIED | `cpp-tcp-conn-lifecycle-no-double-close` |
-| `raft.tcp/close!` | [tcp.jank:L385](src/raft/tcp.jank#L385) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety` (+11 more) |
-| `raft.tcp/closed-after-evict?` | [tcp.jank:L234](src/raft/tcp.jank#L234) | VERIFIED | `cpp-tcp-conn-lifecycle-no-double-close` |
-| `raft.tcp/connect!` | [tcp.jank:L293](src/raft/tcp.jank#L293) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
-| `raft.tcp/extract-action` | [tcp.jank:L206](src/raft/tcp.jank#L206) | VERIFIED | `cpp-tcp-framer-safety`, `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety` (+7 more) |
-| `raft.tcp/failed?` | [tcp.jank:L360](src/raft/tcp.jank#L360) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety` (+8 more) |
-| `raft.tcp/has-complete-frame?` | [tcp.jank:L195](src/raft/tcp.jank#L195) | VERIFIED | `cpp-tcp-framer-safety`, `real-tcp-poll-and-close-whole-stack-safety`, `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety` (+8 more) |
-| `raft.tcp/listen!` | [tcp.jank:L287](src/raft/tcp.jank#L287) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
-| `raft.tcp/make-len-prefix` | [tcp.jank:L257](src/raft/tcp.jank#L257) | VERIFIED | `real-tcp-send-empty-reject-whole-stack-safety`, `real-tcp-send-frame-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety` (+7 more) |
-| `raft.tcp/max-frame-bytes` | [tcp.jank:L192](src/raft/tcp.jank#L192) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `real-tcp-send-empty-reject-whole-stack-safety`, `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety` (+9 more) |
-| `raft.tcp/next-send-total` | [tcp.jank:L216](src/raft/tcp.jank#L216) | VERIFIED | `cpp-tcp-send-budget-safety`, `real-tcp-send-empty-reject-whole-stack-safety`, `real-tcp-send-frame-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety` (+9 more) |
-| `raft.tcp/peek-header-len` | [tcp.jank:L245](src/raft/tcp.jank#L245) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety` (+7 more) |
-| `raft.tcp/poll-add!` | [tcp.jank:L367](src/raft/tcp.jank#L367) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
-| `raft.tcp/poll-clear!` | [tcp.jank:L363](src/raft/tcp.jank#L363) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
-| `raft.tcp/poll-ready-at?` | [tcp.jank:L374](src/raft/tcp.jank#L374) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
-| `raft.tcp/poll-ready?` | [tcp.jank:L201](src/raft/tcp.jank#L201) | VERIFIED | `cpp-tcp-framer-safety`, `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
-| `raft.tcp/poll-wait!` | [tcp.jank:L371](src/raft/tcp.jank#L371) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
-| `raft.tcp/recv!` | [tcp.jank:L306](src/raft/tcp.jank#L306) | VERIFIED | `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
-| `raft.tcp/remaining-ms` | [tcp.jank:L222](src/raft/tcp.jank#L222) | VERIFIED | `cpp-tcp-send-budget-safety`, `real-tcp-send-empty-reject-whole-stack-safety`, `real-tcp-send-frame-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety` (+9 more) |
-| `raft.tcp/send!` | [tcp.jank:L296](src/raft/tcp.jank#L296) | VERIFIED | `real-tcp-send-empty-reject-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
-| `raft.tcp/send-all-bounded!` | [tcp.jank:L265](src/raft/tcp.jank#L265) | VERIFIED | `real-tcp-send-empty-reject-whole-stack-safety`, `real-tcp-send-frame-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety` (+8 more) |
-| `raft.tcp/send-timeout-ms` | [tcp.jank:L193](src/raft/tcp.jank#L193) | VERIFIED | `real-tcp-send-empty-reject-whole-stack-safety`, `real-tcp-send-frame-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety` (+8 more) |
-| `raft.tcp/should-close-now?` | [tcp.jank:L228](src/raft/tcp.jank#L228) | VERIFIED | `cpp-tcp-conn-lifecycle-no-double-close` |
-| `raft.tcp/sleep!` | [tcp.jank:L390](src/raft/tcp.jank#L390) | VERIFIED | `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-transport-imperative-safety` |
-| `raft.tcp/valid-frame-len?` | [tcp.jank:L213](src/raft/tcp.jank#L213) | VERIFIED | `cpp-tcp-send-budget-safety`, `d2-cert-auto-tcp-frame-len`, `d2-composed-prod-net-tls-reactor-safety`, `real-tcp-send-empty-reject-whole-stack-safety`, `ref-real-tcp-recv-malformed-header-aborts` (+11 more) |
+| `raft.tcp/accept!` | [tcp.jank:L315](src/raft/tcp.jank#L315) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
+| `raft.tcp/can-close-on-evict?` | [tcp.jank:L252](src/raft/tcp.jank#L252) | VERIFIED | `cpp-tcp-conn-lifecycle-no-double-close` |
+| `raft.tcp/close!` | [tcp.jank:L487](src/raft/tcp.jank#L487) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+16 more) |
+| `raft.tcp/closed-after-evict?` | [tcp.jank:L255](src/raft/tcp.jank#L255) | VERIFIED | `cpp-tcp-conn-lifecycle-no-double-close` |
+| `raft.tcp/connect!` | [tcp.jank:L318](src/raft/tcp.jank#L318) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `raft-real-rpc-transport-imperative-safety` |
+| `raft.tcp/dial!` | [tcp.jank:L334](src/raft/tcp.jank#L334) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+9 more) |
+| `raft.tcp/drop-link!` | [tcp.jank:L352](src/raft/tcp.jank#L352) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+9 more) |
+| `raft.tcp/extract-action` | [tcp.jank:L217](src/raft/tcp.jank#L217) | VERIFIED | `cpp-tcp-framer-safety`, `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety` (+7 more) |
+| `raft.tcp/failed?` | [tcp.jank:L331](src/raft/tcp.jank#L331) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+13 more) |
+| `raft.tcp/flush!` | [tcp.jank:L371](src/raft/tcp.jank#L371) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+9 more) |
+| `raft.tcp/flush-link!` | [tcp.jank:L356](src/raft/tcp.jank#L356) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+9 more) |
+| `raft.tcp/has-complete-frame?` | [tcp.jank:L206](src/raft/tcp.jank#L206) | VERIFIED | `cpp-tcp-framer-safety`, `real-tcp-poll-and-close-whole-stack-safety`, `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety` (+8 more) |
+| `raft.tcp/keep-link!` | [tcp.jank:L346](src/raft/tcp.jank#L346) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+9 more) |
+| `raft.tcp/link-stalled?` | [tcp.jank:L239](src/raft/tcp.jank#L239) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+9 more) |
+| `raft.tcp/listen!` | [tcp.jank:L312](src/raft/tcp.jank#L312) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
+| `raft.tcp/make-len-prefix` | [tcp.jank:L282](src/raft/tcp.jank#L282) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+12 more) |
+| `raft.tcp/max-frame-bytes` | [tcp.jank:L203](src/raft/tcp.jank#L203) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+14 more) |
+| `raft.tcp/next-send-total` | [tcp.jank:L227](src/raft/tcp.jank#L227) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `cpp-tcp-send-budget-safety` (+14 more) |
+| `raft.tcp/peek-header-len` | [tcp.jank:L270](src/raft/tcp.jank#L270) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety` (+7 more) |
+| `raft.tcp/poll-add!` | [tcp.jank:L469](src/raft/tcp.jank#L469) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
+| `raft.tcp/poll-clear!` | [tcp.jank:L465](src/raft/tcp.jank#L465) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
+| `raft.tcp/poll-ready-at?` | [tcp.jank:L476](src/raft/tcp.jank#L476) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
+| `raft.tcp/poll-ready?` | [tcp.jank:L212](src/raft/tcp.jank#L212) | VERIFIED | `cpp-tcp-framer-safety`, `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
+| `raft.tcp/poll-wait!` | [tcp.jank:L473](src/raft/tcp.jank#L473) | VERIFIED | `real-tcp-poll-and-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
+| `raft.tcp/post!` | [tcp.jank:L395](src/raft/tcp.jank#L395) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+9 more) |
+| `raft.tcp/queue-frame!` | [tcp.jank:L385](src/raft/tcp.jank#L385) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+9 more) |
+| `raft.tcp/recv!` | [tcp.jank:L411](src/raft/tcp.jank#L411) | VERIFIED | `ref-real-tcp-recv-malformed-header-aborts`, `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
+| `raft.tcp/remaining-ms` | [tcp.jank:L233](src/raft/tcp.jank#L233) | VERIFIED | `cpp-tcp-send-budget-safety`, `real-tcp-send-empty-reject-whole-stack-safety`, `real-tcp-send-frame-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety` (+7 more) |
+| `raft.tcp/room-in-queue?` | [tcp.jank:L244](src/raft/tcp.jank#L244) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+9 more) |
+| `raft.tcp/send!` | [tcp.jank:L321](src/raft/tcp.jank#L321) | VERIFIED | `real-tcp-send-empty-reject-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
+| `raft.tcp/send-all-bounded!` | [tcp.jank:L290](src/raft/tcp.jank#L290) | VERIFIED | `real-tcp-send-empty-reject-whole-stack-safety`, `real-tcp-send-frame-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `raft-real-rpc-transport-imperative-safety` (+6 more) |
+| `raft.tcp/send-timeout-ms` | [tcp.jank:L204](src/raft/tcp.jank#L204) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `every-byte-goes-out-once-and-in-order` (+13 more) |
+| `raft.tcp/should-close-now?` | [tcp.jank:L249](src/raft/tcp.jank#L249) | VERIFIED | `cpp-tcp-conn-lifecycle-no-double-close` |
+| `raft.tcp/sleep!` | [tcp.jank:L493](src/raft/tcp.jank#L493) | VERIFIED | `ref-real-tcp-recv-whole-stack-safety`, `raft-real-rpc-transport-imperative-safety` |
+| `raft.tcp/up?` | [tcp.jank:L343](src/raft/tcp.jank#L343) | VERIFIED | `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
+| `raft.tcp/valid-frame-len?` | [tcp.jank:L224](src/raft/tcp.jank#L224) | VERIFIED | `a-peer-never-makes-a-node-wait`, `a-peer-that-stops-reading-is-given-up`, `a-refused-link-fails-at-once`, `a-silent-peer-is-given-up-after-two-seconds`, `cpp-tcp-send-budget-safety` (+16 more) |
 
 </details>
 
-<details><summary><code>raft.tls</code> — 22/22 verified</summary>
+<details><summary><code>raft.tls</code> — 23/23 verified</summary>
 
 | Function | Source | Status | Proving `defthm`s (targeted/universal first) |
 |---|---|---|---|
@@ -13449,22 +13677,23 @@ All **585/585 (100.0%)** top-level `defn`/`defn-` definitions across `src/raft/*
 | `raft.tls/can-queue-out?` | [tls.jank:L289](src/raft/tls.jank#L289) | VERIFIED | `cpp-tls-out-queue-bounds-safety`, `real-tls-accept-and-double-close-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
 | `raft.tls/client-ctx` | [tls.jank:L329](src/raft/tls.jank#L329) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
 | `raft.tls/client-ctx-nocert` | [tls.jank:L332](src/raft/tls.jank#L332) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety` |
-| `raft.tls/close!` | [tls.jank:L463](src/raft/tls.jank#L463) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `real-tls-handshake-gate-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fc-real-close-network-safety`, `ref-real-transport-mem-backoff-close-safety` (+8 more) |
+| `raft.tls/close!` | [tls.jank:L467](src/raft/tls.jank#L467) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `real-tls-handshake-gate-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fc-real-close-network-safety`, `ref-real-transport-mem-backoff-close-safety` (+8 more) |
 | `raft.tls/connect!` | [tls.jank:L347](src/raft/tls.jank#L347) | VERIFIED | `real-tls-handshake-gate-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
 | `raft.tls/failed?` | [tls.jank:L459](src/raft/tls.jank#L459) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `real-tls-handshake-gate-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
 | `raft.tls/flush!` | [tls.jank:L356](src/raft/tls.jank#L356) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `real-tls-handshake-gate-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
-| `raft.tls/free-ctx!` | [tls.jank:L470](src/raft/tls.jank#L470) | VERIFIED | `real-tls-free-ctx-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `fc-real-close-network-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
+| `raft.tls/free-ctx!` | [tls.jank:L474](src/raft/tls.jank#L474) | VERIFIED | `real-tls-free-ctx-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `fc-real-close-network-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
 | `raft.tls/listen!` | [tls.jank:L335](src/raft/tls.jank#L335) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
 | `raft.tls/make-len-prefix` | [tls.jank:L318](src/raft/tls.jank#L318) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
 | `raft.tls/peek-header-len` | [tls.jank:L306](src/raft/tls.jank#L306) | VERIFIED | `real-tls-handshake-gate-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
 | `raft.tls/poll!` | [tls.jank:L389](src/raft/tls.jank#L389) | VERIFIED | `real-tls-handshake-gate-whole-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
-| `raft.tls/reload-contexts!` | [tls.jank:L501](src/raft/tls.jank#L501) | VERIFIED | `raft-real-ops-net-imperative-stack-safety` |
-| `raft.tls/reload-plan` | [tls.jank:L479](src/raft/tls.jank#L479) | VERIFIED | `raft-tls-atomic-cert-hot-reload-safety`, `raft-real-ops-net-imperative-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
+| `raft.tls/reload-contexts!` | [tls.jank:L505](src/raft/tls.jank#L505) | VERIFIED | `raft-real-ops-net-imperative-stack-safety` |
+| `raft.tls/reload-plan` | [tls.jank:L483](src/raft/tls.jank#L483) | VERIFIED | `raft-tls-atomic-cert-hot-reload-safety`, `raft-real-ops-net-imperative-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
 | `raft.tls/send!` | [tls.jank:L375](src/raft/tls.jank#L375) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
 | `raft.tls/server-ctx` | [tls.jank:L326](src/raft/tls.jank#L326) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `raft-real-ops-net-imperative-stack-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
 | `raft.tls/should-free-ctx?` | [tls.jank:L278](src/raft/tls.jank#L278) | VERIFIED | `cpp-tls-free-ctx-guard-safety`, `d2-cert-auto-tls-free-ctx`, `d2-composed-prod-net-tls-reactor-safety`, `raft-tls-atomic-cert-hot-reload-safety`, `real-tls-free-ctx-whole-stack-safety` (+9 more) |
 | `raft.tls/should-free-ssl?` | [tls.jank:L275](src/raft/tls.jank#L275) | VERIFIED | `cpp-tls-conn-guard-safety`, `real-tls-accept-and-double-close-whole-stack-safety`, `real-tls-handshake-gate-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fc-real-close-network-safety` (+9 more) |
 | `raft.tls/tls-max-frame-bytes` | [tls.jank:L270](src/raft/tls.jank#L270) | VERIFIED | `real-tls-accept-and-double-close-whole-stack-safety`, `real-tls-handshake-gate-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
+| `raft.tls/up?` | [tls.jank:L463](src/raft/tls.jank#L463) | VERIFIED | `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
 
 </details>
 
@@ -13474,21 +13703,21 @@ All **585/585 (100.0%)** top-level `defn`/`defn-` definitions across `src/raft/*
 |---|---|---|---|
 | `raft.transport/active-client-ctx` | [transport.jank:L65](src/raft/transport.jank#L65) | VERIFIED | `raft-real-rpc-handler-and-poll-imperative-safety`, `fc-real-close-network-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
 | `raft.transport/active-server-ctx` | [transport.jank:L57](src/raft/transport.jank#L57) | VERIFIED | `fc-real-close-network-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
-| `raft.transport/auth-ok?` | [transport.jank:L225](src/raft/transport.jank#L225) | VERIFIED | `real-transport-auth-and-inbox-whole-stack-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
+| `raft.transport/auth-ok?` | [transport.jank:L228](src/raft/transport.jank#L228) | VERIFIED | `real-transport-auth-and-inbox-whole-stack-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
 | `raft.transport/backoff-delay-ms` | [transport.jank:L154](src/raft/transport.jank#L154) | VERIFIED | `transport-backoff-bounded`, `raft-real-rpc-handler-and-poll-imperative-safety`, `ref-real-transport-mem-backoff-close-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
 | `raft.transport/backoff-ready?` | [transport.jank:L175](src/raft/transport.jank#L175) | VERIFIED | `fc-real-memory-send-and-backoff-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
-| `raft.transport/close-network!` | [transport.jank:L318](src/raft/transport.jank#L318) | VERIFIED | `fc-real-close-network-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
+| `raft.transport/close-network!` | [transport.jank:L324](src/raft/transport.jank#L324) | VERIFIED | `fc-real-close-network-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
 | `raft.transport/enqueue!` | [transport.jank:L127](src/raft/transport.jank#L127) | VERIFIED | `fc-real-memory-send-and-backoff-safety`, `real-transport-auth-and-inbox-whole-stack-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety` (+6 more) |
 | `raft.transport/evict-client!` | [transport.jank:L167](src/raft/transport.jank#L167) | VERIFIED | `raft-real-rpc-handler-and-poll-imperative-safety`, `ref-real-transport-mem-backoff-close-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
 | `raft.transport/memory-network` | [transport.jank:L13](src/raft/transport.jank#L13) | VERIFIED | `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety` |
 | `raft.transport/memory-send!` | [transport.jank:L134](src/raft/transport.jank#L134) | VERIFIED | `fc-real-memory-send-and-backoff-safety`, `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
-| `raft.transport/pending?` | [transport.jank:L247](src/raft/transport.jank#L247) | VERIFIED | `real-transport-auth-and-inbox-whole-stack-safety` |
-| `raft.transport/poll!` | [transport.jank:L252](src/raft/transport.jank#L252) | VERIFIED | `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port`, `fcc-real-cli-run-node-rejects-bad-id` (+2 more) |
+| `raft.transport/pending?` | [transport.jank:L250](src/raft/transport.jank#L250) | VERIFIED | `real-transport-auth-and-inbox-whole-stack-safety` |
+| `raft.transport/poll!` | [transport.jank:L255](src/raft/transport.jank#L255) | VERIFIED | `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port`, `fcc-real-cli-run-node-rejects-bad-id` (+2 more) |
 | `raft.transport/record-backoff!` | [transport.jank:L159](src/raft/transport.jank#L159) | VERIFIED | `raft-real-rpc-handler-and-poll-imperative-safety`, `ref-real-transport-mem-backoff-close-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety` (+5 more) |
 | `raft.transport/reload-tls!` | [transport.jank:L73](src/raft/transport.jank#L73) | VERIFIED | `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port`, `fcc-real-cli-run-node-rejects-bad-id` (+2 more) |
-| `raft.transport/safe-read-msg` | [transport.jank:L230](src/raft/transport.jank#L230) | VERIFIED | `fc-real-bin-tlv-and-scan-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
+| `raft.transport/safe-read-msg` | [transport.jank:L233](src/raft/transport.jank#L233) | VERIFIED | `fc-real-bin-tlv-and-scan-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
 | `raft.transport/send!` | [transport.jank:L182](src/raft/transport.jank#L182) | VERIFIED | `raft-real-rpc-handler-and-poll-imperative-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety` (+4 more) |
-| `raft.transport/take!` | [transport.jank:L236](src/raft/transport.jank#L236) | VERIFIED | `real-transport-auth-and-inbox-whole-stack-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
+| `raft.transport/take!` | [transport.jank:L239](src/raft/transport.jank#L239) | VERIFIED | `real-transport-auth-and-inbox-whole-stack-safety`, `fcn-real-server-and-client-full-lifecycle-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
 | `raft.transport/tcp-network` | [transport.jank:L34](src/raft/transport.jank#L34) | VERIFIED | `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port`, `fcc-real-cli-run-node-rejects-bad-id` (+2 more) |
 | `raft.transport/tls-network` | [transport.jank:L95](src/raft/transport.jank#L95) | VERIFIED | `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port`, `fcc-real-cli-run-node-rejects-bad-id` (+2 more) |
 | `raft.transport/valid-listener-fd?` | [transport.jank:L23](src/raft/transport.jank#L23) | VERIFIED | `transport-init-handles-safety`, `fcs-real-transport-lifecycle-and-io-safety`, `fcc-real-cli-run-node-full-prod-safety`, `fcc-real-cli-run-node-mtls-safety`, `fcc-real-cli-run-node-rejects-bad-client-port` (+3 more) |
@@ -13557,7 +13786,7 @@ Separate from Raft production verification: **49** proved theorems covering jank
 
 <details><summary><strong>deep-semantics-run</strong> (4 proved)</summary>
 
-#### `deep-cert-raft-up-to-date` — **Universal (∀)** · `:ok` (788ms) · [deep_semantics_run.jank:L159](proofs/deep_semantics_run.jank#L159)
+#### `deep-cert-raft-up-to-date` — **Universal (∀)** · `:ok` (417ms) · [deep_semantics_run.jank:L159](proofs/deep_semantics_run.jank#L159)
 
 D2 Certificate 3: `eval-ir (raft-up-to-date-ir)` agrees bit-for-bit with REAL `raft.core/up-to-date?` for ALL `RaftState`, candidate terms/indices, and ALL fuel >= 6.
 
@@ -13581,7 +13810,7 @@ D2 Certificate 3: `eval-ir (raft-up-to-date-ir)` agrees bit-for-bit with REAL `r
 
 ---
 
-#### `deep-cert-raft-member` — **Universal (∀)** · `:ok` (733ms) · [deep_semantics_run.jank:L130](proofs/deep_semantics_run.jank#L130)
+#### `deep-cert-raft-member` — **Universal (∀)** · `:ok` (498ms) · [deep_semantics_run.jank:L130](proofs/deep_semantics_run.jank#L130)
 
 D2 Certificate 2: `eval-ir (raft-member-ir)` agrees bit-for-bit with REAL `raft.core/member?` for ALL peer lists, ALL node IDs, and ALL fuel >= 2.
 
@@ -13602,7 +13831,7 @@ D2 Certificate 2: `eval-ir (raft-member-ir)` agrees bit-for-bit with REAL `raft.
 
 ---
 
-#### `deep-cert-raft-quorum` — **Universal (∀)** · `:ok` (1625ms) · [deep_semantics_run.jank:L73](proofs/deep_semantics_run.jank#L73)
+#### `deep-cert-raft-quorum` — **Universal (∀)** · `:ok` (256ms) · [deep_semantics_run.jank:L73](proofs/deep_semantics_run.jank#L73)
 
 D2 Certificate 1: `eval-ir (raft-quorum-ir)` agrees bit-for-bit with REAL `raft.core/quorum` for ALL peer lists and ALL fuel >= 6.
 
@@ -13621,7 +13850,7 @@ D2 Certificate 1: `eval-ir (raft-quorum-ir)` agrees bit-for-bit with REAL `raft.
 
 ---
 
-#### `deep-ir-fuel-monotonicity` — **Universal (∀)** · `:ok` (9878ms) · [deep_semantics_run.jank:L41](proofs/deep_semantics_run.jank#L41)
+#### `deep-ir-fuel-monotonicity` — **Universal (∀)** · `:ok` (9269ms) · [deep_semantics_run.jank:L41](proofs/deep_semantics_run.jank#L41)
 
 D1 Fuel Monotonicity: if `eval-ir prog st k` halts, then running with any larger fuel `k2 >= k` yields the exact same final `IRState`.
 
@@ -13641,7 +13870,7 @@ D1 Fuel Monotonicity: if `eval-ir prog st k` halts, then running with any larger
 
 <details><summary><strong>d3-models-run</strong> (4 proved)</summary>
 
-#### `d3-concurrency-atomic-no-lost-updates` — **Universal (∀)** · `:ok` (6629ms)
+#### `d3-concurrency-atomic-no-lost-updates` — **Universal (∀)** · `:ok` (5929ms)
 
 D3.7 (PROVED): under ANY arbitrary interleaving schedule `evs` of threads 1 & 2, once both threads finish their atomic swap!, `:shared` is guaranteed to equal 2 (zero lost updates across all schedules).
 
@@ -13656,7 +13885,7 @@ D3.7 (PROVED): under ANY arbitrary interleaving schedule `evs` of threads 1 & 2,
 
 ---
 
-#### `d3-lazy-take-drop-reconstruct` — **Universal (∀)** · `:ok` (581ms)
+#### `d3-lazy-take-drop-reconstruct` — **Universal (∀)** · `:ok` (496ms)
 
 Finite-prefix semantics: for every prefix length n and sequence xs, (concat (take n xs) (drop n xs)) = xs and |take n xs| <= min(n, |xs|).
 
@@ -13670,7 +13899,7 @@ Finite-prefix semantics: for every prefix length n and sequence xs, (concat (tak
 
 ---
 
-#### `d3-time-rng-oracle-bounds` — **Universal (∀)** · `:ok` (1119ms)
+#### `d3-time-rng-oracle-bounds` — **Universal (∀)** · `:ok` (924ms)
 
 Quantified over ANY monotone clock oracle `clock : Nat -> Nat` and ANY randomness oracle `rng : Nat -> Nat`:
 1. Randomized election timeout ALWAYS lies in [base, base + jitter].
@@ -13687,7 +13916,7 @@ Quantified over ANY monotone clock oracle `clock : Nat -> Nat` and ANY randomnes
 
 ---
 
-#### `d3-concurrency-race-mutant-lost-update` — **Concrete Scenario (0 inputs)** · `:ok` (91ms)
+#### `d3-concurrency-race-mutant-lost-update` — **Concrete Scenario (0 inputs)** · `:ok` (48ms)
 
 D3.7 (COUNTEREXAMPLE PROVED): the non-atomic load-then-store race mutant loses an update under interleaving [1 3 2 4] (both threads finish, yet shared = 1 != 2).
 
@@ -13705,7 +13934,7 @@ D3.7 (COUNTEREXAMPLE PROVED): the non-atomic load-then-store race mutant loses a
 
 <details><summary><strong>llvm-validation-run</strong> (4 proved)</summary>
 
-#### `llvm-pack-u32-translation-valid` — **Universal (∀)** · `:ok` (688ms) · [llvm_validation_run.jank:L120](proofs/llvm_validation_run.jank#L120)
+#### `llvm-pack-u32-translation-valid` — **Universal (∀)** · `:ok` (138ms) · [llvm_validation_run.jank:L120](proofs/llvm_validation_run.jank#L120)
 
 TRANSLATION VALIDATION (∀ b0,b1,b2,b3 ∈ [0, 255]): LLVM IR shift+mask+or sequence is bit-exact with REAL production `raft.bin/pack-u32` with ZERO poison.
 
@@ -13721,7 +13950,7 @@ TRANSLATION VALIDATION (∀ b0,b1,b2,b3 ∈ [0, 255]): LLVM IR shift+mask+or seq
 
 ---
 
-#### `llvm-quorum-translation-valid` — **Universal (∀)** · `:ok` (37476ms) · [llvm_validation_run.jank:L81](proofs/llvm_validation_run.jank#L81)
+#### `llvm-quorum-translation-valid` — **Universal (∀)** · `:ok` (37032ms) · [llvm_validation_run.jank:L81](proofs/llvm_validation_run.jank#L81)
 
 TRANSLATION VALIDATION (∀ peers < 2^32): LLVM IR `lshr i32 %0, 1; add nuw i32 %2, 1` NEVER produces poison (even at `n = 2^32 - 1`) and equals real `raft.core/quorum`.
 
@@ -13739,7 +13968,7 @@ TRANSLATION VALIDATION (∀ peers < 2^32): LLVM IR `lshr i32 %0, 1; add nuw i32 
 
 ---
 
-#### `llvm-add-nuw-poison-boundary` — **Universal (∀)** · `:ok` (460ms) · [llvm_validation_run.jank:L157](proofs/llvm_validation_run.jank#L157)
+#### `llvm-add-nuw-poison-boundary` — **Universal (∀)** · `:ok` (128ms) · [llvm_validation_run.jank:L157](proofs/llvm_validation_run.jank#L157)
 
 POISON SEMANTICS (∀ x ∈ [0, 2^32 - 1]): `add nuw i32 x, 1` returns `lv-poison` iff `x = 2^32 - 1` (unsigned 32-bit wrap), and exact `lv-i32 (x + 1)` otherwise.
 
@@ -13756,7 +13985,7 @@ POISON SEMANTICS (∀ x ∈ [0, 2^32 - 1]): `add nuw i32 x, 1` returns `lv-poiso
 
 ---
 
-#### `llvm-crc32-step-translation-valid` — **Universal (∀)** · `:ok` (973ms) · [llvm_validation_run.jank:L98](proofs/llvm_validation_run.jank#L98)
+#### `llvm-crc32-step-translation-valid` — **Universal (∀)** · `:ok` (667ms) · [llvm_validation_run.jank:L98](proofs/llvm_validation_run.jank#L98)
 
 TRANSLATION VALIDATION (∀ crc ∈ [0, 2^32 - 1]): Apple Clang 16 `-O2` LLVM IR (`lshr`/`and 1`/`icmp eq 0`/`select`/`xor 0xEDB88320`) is bit-exact with REAL compiled C++ `raft_cpp::Crc32BitStep::spec_step` with ZERO poison.
 
@@ -13775,7 +14004,7 @@ TRANSLATION VALIDATION (∀ crc ∈ [0, 2^32 - 1]): Apple Clang 16 `-O2` LLVM IR
 
 <details><summary><strong>mem-safety-run</strong> (5 proved)</summary>
 
-#### `mem-free-rejects-all-reads-and-writes` — **Universal (∀)** · `:ok` (294ms) · [mem_safety_run.jank:L51](proofs/mem_safety_run.jank#L51)
+#### `mem-free-rejects-all-reads-and-writes` — **Universal (∀)** · `:ok` (174ms) · [mem_safety_run.jank:L51](proofs/mem_safety_run.jank#L51)
 
 USE-AFTER-FREE SAFETY (∀ slice s, off, byte, u32): After `(mem-free s)`, EVERY byte read, u32 read, byte write, and u32 write at ANY offset is rejected with `:mr-uaf` / `:mw-uaf`.
 
@@ -13793,7 +14022,7 @@ USE-AFTER-FREE SAFETY (∀ slice s, off, byte, u32): After `(mem-free s)`, EVERY
 
 ---
 
-#### `mem-u32-be-write-read-roundtrip-and-frame` — **Universal (∀)** · `:ok` (2179ms) · [mem_safety_run.jank:L158](proofs/mem_safety_run.jank#L158)
+#### `mem-u32-be-write-read-roundtrip-and-frame` — **Universal (∀)** · `:ok` (3474ms) · [mem_safety_run.jank:L158](proofs/mem_safety_run.jank#L158)
 
 BIG-ENDIAN U32 ROUNDTRIP + FRAME PRESERVATION (∀ valid mutable slice s, off+4 <= len, v :u32, other ∉ [off, off+4)): Writing ANY 32-bit unsigned integer `v` via REAL `raft.bin/u32-b0..b3` at `off` and reading back via REAL `raft.bin/pack-u32` recovers exact `v`, AND every byte at `other < off` or `other >= off + 4` is bit-for-bit preserved.
 
@@ -13814,7 +14043,7 @@ BIG-ENDIAN U32 ROUNDTRIP + FRAME PRESERVATION (∀ valid mutable slice s, off+4 
 
 ---
 
-#### `mem-reader-guard-implies-safe-unchecked-read` — **Universal (∀)** · `:ok` (504ms) · [mem_safety_run.jank:L22](proofs/mem_safety_run.jank#L22)
+#### `mem-reader-guard-implies-safe-unchecked-read` — **Universal (∀)** · `:ok` (379ms) · [mem_safety_run.jank:L22](proofs/mem_safety_run.jank#L22)
 
 BOUNDS & UNCHECKED INDEXING (∀ valid slice s, pos, n, k): Whenever REAL `raft.bin/reader-can-read?` permits reading `n` bytes at `pos` on an alive slice `s` of length `size`, EVERY byte index `k` in `[pos, pos + n)` is strictly in-bounds (`k < (:len s)`) and `mem-read-u8 s k` equals `(mr-ok (mem-read-u8-unchecked s k))` — eliminating runtime bounds checks.
 
@@ -13835,7 +14064,7 @@ BOUNDS & UNCHECKED INDEXING (∀ valid slice s, pos, n, k): Whenever REAL `raft.
 
 ---
 
-#### `mem-ro-and-oob-rejected` — **Universal (∀)** · `:ok` (131ms) · [mem_safety_run.jank:L68](proofs/mem_safety_run.jank#L68)
+#### `mem-ro-and-oob-rejected` — **Universal (∀)** · `:ok` (31ms) · [mem_safety_run.jank:L68](proofs/mem_safety_run.jank#L68)
 
 IMMUTABILITY & OOB SAFETY (∀ slice s, off, byte):
 1. Writing to any alive immutable slice (`:mutable? = false`) returns `:mw-ro`.
@@ -13857,7 +14086,7 @@ IMMUTABILITY & OOB SAFETY (∀ slice s, off, byte):
 
 ---
 
-#### `mem-subslice-preserves-bytes` — **Universal (∀)** · `:ok` (193ms) · [mem_safety_run.jank:L91](proofs/mem_safety_run.jank#L91)
+#### `mem-subslice-preserves-bytes` — **Universal (∀)** · `:ok` (23ms) · [mem_safety_run.jank:L91](proofs/mem_safety_run.jank#L91)
 
 SUBSLICE SAFETY (∀ valid slice s, off, sub-len, i < sub-len): For any valid subslice `off + sub-len <= (:len s)`, the subslice is valid, alive, has length `sub-len`, and reading index `i < sub-len` from the subslice returns the EXACT same byte as reading `off + i` from the parent slice.
 
@@ -13880,7 +14109,7 @@ SUBSLICE SAFETY (∀ valid slice s, off, sub-len, i < sub-len): For any valid su
 
 <details><summary><strong>isa-kernel-run</strong> (4 proved)</summary>
 
-#### `isa-arm64-quorum-matches-real-core` — **Universal (∀)** · `:ok` (468ms) · [isa_kernel_run.jank:L142](proofs/isa_kernel_run.jank#L142)
+#### `isa-arm64-quorum-matches-real-core` — **Universal (∀)** · `:ok` (83ms) · [isa_kernel_run.jank:L142](proofs/isa_kernel_run.jank#L142)
 
 ARM64 MACHINE-CODE EQUIVALENCE (∀ peers < 2^32): ARM64 `lsr w1, w0, #1; add w0, w1, #1; ret` equals REAL `raft.core/quorum`.
 
@@ -13898,7 +14127,7 @@ ARM64 MACHINE-CODE EQUIVALENCE (∀ peers < 2^32): ARM64 `lsr w1, w0, #1; add w0
 
 ---
 
-#### `isa-x64-pack-u32-matches-real-bin` — **Universal (∀)** · `:ok` (506ms) · [isa_kernel_run.jank:L87](proofs/isa_kernel_run.jank#L87)
+#### `isa-x64-pack-u32-matches-real-bin` — **Universal (∀)** · `:ok` (98ms) · [isa_kernel_run.jank:L87](proofs/isa_kernel_run.jank#L87)
 
 x86-64 MACHINE-CODE EQUIVALENCE (∀ b0,b1,b2,b3 ∈ [0, 255]): x86-64 `and 255; shl 24/16/8; or; ret` is bit-for-bit identical to REAL production `raft.bin/pack-u32`.
 
@@ -13914,7 +14143,7 @@ x86-64 MACHINE-CODE EQUIVALENCE (∀ b0,b1,b2,b3 ∈ [0, 255]): x86-64 `and 255;
 
 ---
 
-#### `isa-arm64-crc32-matches-cpp-spec` — **Universal (∀)** · `:ok` (380ms) · [isa_kernel_run.jank:L40](proofs/isa_kernel_run.jank#L40)
+#### `isa-arm64-crc32-matches-cpp-spec` — **Universal (∀)** · `:ok` (136ms) · [isa_kernel_run.jank:L40](proofs/isa_kernel_run.jank#L40)
 
 ARM64 MACHINE-CODE EQUIVALENCE (∀ crc ∈ [0, 2^32 - 1]): ARM64 `tst #1; csel eq; lsr #1; eor; ret` is bit-for-bit identical to REAL compiled C++ `raft_cpp::Crc32BitStep::spec_step`.
 
@@ -13929,7 +14158,7 @@ ARM64 MACHINE-CODE EQUIVALENCE (∀ crc ∈ [0, 2^32 - 1]): ARM64 `tst #1; csel 
 
 ---
 
-#### `isa-x64-crc32-matches-arm64-and-cpp` — **Universal (∀)** · `:ok` (589ms) · [isa_kernel_run.jank:L61](proofs/isa_kernel_run.jank#L61)
+#### `isa-x64-crc32-matches-arm64-and-cpp` — **Universal (∀)** · `:ok` (157ms) · [isa_kernel_run.jank:L61](proofs/isa_kernel_run.jank#L61)
 
 CROSS-ISA MACHINE-CODE EQUIVALENCE (∀ crc ∈ [0, 2^32 - 1]): x86-64 `shr 1; test 1; cmove; xor; ret` is bit-for-bit identical to BOTH ARM64 `run-a64-crc32` AND REAL C++ `raft_cpp::Crc32BitStep::spec_step`.
 
@@ -13949,7 +14178,7 @@ CROSS-ISA MACHINE-CODE EQUIVALENCE (∀ crc ∈ [0, 2^32 - 1]): x86-64 `shr 1; t
 
 <details><summary><strong>binary-ingest-run</strong> (6 proved)</summary>
 
-#### `bin-arm64-raw-pack-u32-matches-real-bin` — **Universal (∀)** · `:ok` (842ms) · [binary_ingest_run.jank:L285](proofs/binary_ingest_run.jank#L285)
+#### `bin-arm64-raw-pack-u32-matches-real-bin` — **Universal (∀)** · `:ok` (157ms) · [binary_ingest_run.jank:L285](proofs/binary_ingest_run.jank#L285)
 
 ARM64 RAW-BYTE VERIFICATION (∀ b0,b1,b2,b3 ∈ [0, 255]): Decoding & executing the REAL 20-byte `clang -O2` ARM64 machine code (`lsl #24; orr lsl #16; orr lsl #8; orr; ret`) is bit-exact with REAL `raft.bin/pack-u32`.
 
@@ -13966,7 +14195,7 @@ ARM64 RAW-BYTE VERIFICATION (∀ b0,b1,b2,b3 ∈ [0, 255]): Decoding & executing
 
 ---
 
-#### `bin-elf64-x64-quorum-valid` — **Universal (∀)** · `:ok` (593ms) · [binary_ingest_run.jank:L176](proofs/binary_ingest_run.jank#L176)
+#### `bin-elf64-x64-quorum-valid` — **Universal (∀)** · `:ok` (171ms) · [binary_ingest_run.jank:L176](proofs/binary_ingest_run.jank#L176)
 
 ELF64 x86-64 BINARY VERIFICATION (∀ peers < 2^32): Extracting `.text` from a 64-bit ELF (`0x7F E L F`, `EM_X86_64`) binary, decoding the REAL `clang -O2` x86-64 machine-code bytes (`d1 ef 8d 47 01 c3`), and executing them equals REAL `raft.core/quorum`.
 
@@ -13984,7 +14213,7 @@ ELF64 x86-64 BINARY VERIFICATION (∀ peers < 2^32): Extracting `.text` from a 6
 
 ---
 
-#### `bin-ll-ingested-quorum-and-crc32-valid` — **Universal (∀)** · `:ok` (2031ms) · [binary_ingest_run.jank:L336](proofs/binary_ingest_run.jank#L336)
+#### `bin-ll-ingested-quorum-and-crc32-valid` — **Universal (∀)** · `:ok` (1163ms) · [binary_ingest_run.jank:L336](proofs/binary_ingest_run.jank#L336)
 
 INGESTED LLVM `.ll` TRANSLATION VALIDATION: Compiling ingested real `clang -O2 -S -emit-llvm` `.ll` statements via `bi/compile-ll-stmts` produces bit-exact agreement with BOTH REAL `raft.core/quorum` (∀ peers < 2^32) AND REAL C++ `spec_step` (∀ crc :u32) with ZERO poison.
 
@@ -14004,7 +14233,7 @@ INGESTED LLVM `.ll` TRANSLATION VALIDATION: Compiling ingested real `clang -O2 -
 
 ---
 
-#### `bin-macho64-arm64-quorum-valid` — **Universal (∀)** · `:ok` (40675ms) · [binary_ingest_run.jank:L152](proofs/binary_ingest_run.jank#L152)
+#### `bin-macho64-arm64-quorum-valid` — **Universal (∀)** · `:ok` (36985ms) · [binary_ingest_run.jank:L152](proofs/binary_ingest_run.jank#L152)
 
 MACH-O ARM64 BINARY VERIFICATION (∀ peers < 2^32): Extracting `__TEXT,__text` from a 64-bit Mach-O (`0xFEEDFACF`) binary, decoding the REAL `clang -O2` ARM64 machine-code bytes (`53017c08 11000500 d65f03c0`), and executing them equals REAL `raft.core/quorum`.
 
@@ -14022,7 +14251,7 @@ MACH-O ARM64 BINARY VERIFICATION (∀ peers < 2^32): Extracting `__TEXT,__text` 
 
 ---
 
-#### `bin-arm64-raw-crc32-matches-cpp` — **Universal (∀)** · `:ok` (1158ms) · [binary_ingest_run.jank:L214](proofs/binary_ingest_run.jank#L214)
+#### `bin-arm64-raw-crc32-matches-cpp` — **Universal (∀)** · `:ok` (685ms) · [binary_ingest_run.jank:L214](proofs/binary_ingest_run.jank#L214)
 
 ARM64 RAW-BYTE VERIFICATION (∀ crc ∈ [0, 2^32 - 1]): Decoding & executing the REAL 24-byte `clang -O2` ARM64 machine code (`sbfx; movz; movk; and; eor lsr #1; ret`) is bit-exact with REAL C++ `raft_cpp::Crc32BitStep::spec_step`.
 
@@ -14038,7 +14267,7 @@ ARM64 RAW-BYTE VERIFICATION (∀ crc ∈ [0, 2^32 - 1]): Decoding & executing th
 
 ---
 
-#### `bin-x64-raw-crc32-matches-arm64-and-cpp` — **Universal (∀)** · `:ok` (1304ms) · [binary_ingest_run.jank:L256](proofs/binary_ingest_run.jank#L256)
+#### `bin-x64-raw-crc32-matches-arm64-and-cpp` — **Universal (∀)** · `:ok` (600ms) · [binary_ingest_run.jank:L256](proofs/binary_ingest_run.jank#L256)
 
 CROSS-ISA RAW-BYTE VERIFICATION (∀ crc ∈ [0, 2^32 - 1]): Decoding & executing the REAL 18-byte `clang -O2` x86-64 ELF machine code (`mov; shr 1; and 1; neg; and 0xedb88320; xor; ret`) is bit-exact with BOTH the decoded ARM64 Mach-O machine code AND REAL C++ `spec_step`.
 
@@ -14058,7 +14287,7 @@ CROSS-ISA RAW-BYTE VERIFICATION (∀ crc ∈ [0, 2^32 - 1]): Decoding & executin
 
 <details><summary><strong>d2-cert-run</strong> (10 proved)</summary>
 
-#### `d2-composed-u32-pack-unpack-roundtrip` — **Universal (∀)** · `:ok` (2019ms) · [d2_cert_run.jank:L69](proofs/d2_cert_run.jank#L69)
+#### `d2-composed-u32-pack-unpack-roundtrip` — **Universal (∀)** · `:ok` (166ms) · [d2_cert_run.jank:L69](proofs/d2_cert_run.jank#L69)
 
 DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ v ∈ [0, 2^32 - 1]): Composing all 5 auto-generated D2 certificates (`u32-b0..b3` + `pack-u32`) with `bin-u32-pack-unpack-roundtrip` proves DIRECTLY over `d2-eval` on the live Analyzer IR of REAL `raft.bin` that unpacking `v` into 4 bytes and repacking them recovers `dv-u32 v` bit-for-bit!
 
@@ -14081,7 +14310,7 @@ DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ v ∈ [0, 2^32 - 1]): Composing all 5 
 
 ---
 
-#### `d2-cert-auto-bin-pack-u32` — **Universal (∀)** · `:ok` (425ms)
+#### `d2-cert-auto-bin-pack-u32` — **Universal (∀)** · `:ok` (123ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/pack-u32` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -14096,7 +14325,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/pack-u32` (lowered directly fro
 
 ---
 
-#### `d2-cert-auto-bin-reader-can-read` — **Universal (∀)** · `:ok` (661ms)
+#### `d2-cert-auto-bin-reader-can-read` — **Universal (∀)** · `:ok` (307ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/reader-can-read?` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -14111,7 +14340,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/reader-can-read?` (lowered dire
 
 ---
 
-#### `d2-cert-auto-bin-u32-b0` — **Universal (∀)** · `:ok` (329ms)
+#### `d2-cert-auto-bin-u32-b0` — **Universal (∀)** · `:ok` (111ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/u32-b0` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -14126,7 +14355,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/u32-b0` (lowered directly from 
 
 ---
 
-#### `d2-cert-auto-bin-u32-b1` — **Universal (∀)** · `:ok` (318ms)
+#### `d2-cert-auto-bin-u32-b1` — **Universal (∀)** · `:ok` (112ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/u32-b1` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -14141,7 +14370,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/u32-b1` (lowered directly from 
 
 ---
 
-#### `d2-cert-auto-bin-u32-b2` — **Universal (∀)** · `:ok` (344ms)
+#### `d2-cert-auto-bin-u32-b2` — **Universal (∀)** · `:ok` (107ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/u32-b2` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -14156,7 +14385,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/u32-b2` (lowered directly from 
 
 ---
 
-#### `d2-cert-auto-bin-u32-b3` — **Universal (∀)** · `:ok` (321ms)
+#### `d2-cert-auto-bin-u32-b3` — **Universal (∀)** · `:ok` (115ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/u32-b3` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -14171,7 +14400,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.bin/u32-b3` (lowered directly from 
 
 ---
 
-#### `d2-cert-auto-raft-quorum` — **Universal (∀)** · `:ok` (390ms)
+#### `d2-cert-auto-raft-quorum` — **Universal (∀)** · `:ok` (171ms)
 
 AUTO-GENERATED D2 CERTIFICATE for REAL `raft.core/quorum` (lowered directly from live jank Analyzer IR via `ir-analyze`).
 
@@ -14186,7 +14415,7 @@ AUTO-GENERATED D2 CERTIFICATE for REAL `raft.core/quorum` (lowered directly from
 
 ---
 
-#### `d2-composed-quorum-strict-majority` — **Universal (∀)** · `:ok` (366ms) · [d2_cert_run.jank:L54](proofs/d2_cert_run.jank#L54)
+#### `d2-composed-quorum-strict-majority` — **Universal (∀)** · `:ok` (118ms) · [d2_cert_run.jank:L54](proofs/d2_cert_run.jank#L54)
 
 DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ peers): Composing the auto-generated D2 certificate `d2-cert-auto-raft-quorum` proves DIRECTLY over `d2-eval` on the live Analyzer IR of REAL `raft.core/quorum` that the evaluated quorum `q` satisfies `2 * q > count(peers)` and `q >= 1`.
 
@@ -14204,7 +14433,7 @@ DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ peers): Composing the auto-generated D
 
 ---
 
-#### `d2-composed-reader-bounds-safety` — **Universal (∀)** · `:ok` (484ms) · [d2_cert_run.jank:L118](proofs/d2_cert_run.jank#L118)
+#### `d2-composed-reader-bounds-safety` — **Universal (∀)** · `:ok` (123ms) · [d2_cert_run.jank:L118](proofs/d2_cert_run.jank#L118)
 
 DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ size pos err n): Composing `d2-cert-auto-bin-reader-can-read` proves DIRECTLY over `d2-eval` on the live Analyzer IR of REAL `raft.bin/reader-can-read?` that whenever it returns `dv-bool true`, `err = false`, `0 <= pos <= size`, and `0 <= n <= size - pos`.
 
@@ -14231,7 +14460,7 @@ DEEP-IR COMPOSED THEOREM (TCB-SHRUNK, ∀ size pos err n): Composing `d2-cert-au
 
 <details><summary><strong>isa-full-run</strong> (5 proved)</summary>
 
-#### `isa-full-arm64-mem-load-u32-be-matches-real-bin-and-abi` — **Universal (∀)** · `:ok` (1204ms) · [isa_full_run.jank:L96](proofs/isa_full_run.jank#L96)
+#### `isa-full-arm64-mem-load-u32-be-matches-real-bin-and-abi` — **Universal (∀)** · `:ok` (241ms) · [isa_full_run.jank:L96](proofs/isa_full_run.jank#L96)
 
 MEMORY-BACKED ARM64 LOAD + AAPCS64 ABI VERIFICATION (∀ live byte slice m, off+4 <= len, ∀ x19..x22, ∀ 16-byte aligned sp >= 16): Executing `a64-load-u32-be-prog` over `MemSlice` loads 4 bytes via `LDRB` with bounds/liveness checks, computes bit-exact REAL `raft.bin/pack-u32`, faults nowhere, preserves memory `m`, and preserves all AAPCS64 callee-saved registers (`x19..x22`), `sp`, and empty stack.
 
@@ -14271,7 +14500,7 @@ MEMORY-BACKED ARM64 LOAD + AAPCS64 ABI VERIFICATION (∀ live byte slice m, off+
 
 ---
 
-#### `isa-full-arm64-abi-crc32-matches-cpp-and-abi` — **Universal (∀)** · `:ok` (774ms) · [isa_full_run.jank:L150](proofs/isa_full_run.jank#L150)
+#### `isa-full-arm64-abi-crc32-matches-cpp-and-abi` — **Universal (∀)** · `:ok` (209ms) · [isa_full_run.jank:L150](proofs/isa_full_run.jank#L150)
 
 ARM64 FULL-ISA + AAPCS64 ABI VERIFICATION (∀ crc, x19..x22, aligned sp >= 16, m): Executing `a64-abi-crc32-prog` (with STP/LDP prologue/epilogue and Sail TST+CSEL) returns bit-exact REAL C++ `raft_cpp::Crc32BitStep::spec_step` AND preserves `x19..x22`, `sp`, `stack = []`, `mem`, and `fault = :none`.
 
@@ -14299,7 +14528,7 @@ ARM64 FULL-ISA + AAPCS64 ABI VERIFICATION (∀ crc, x19..x22, aligned sp >= 16, 
 
 ---
 
-#### `isa-full-mem-and-stack-fault-isolation` — **Universal (∀)** · `:ok` (980ms) · [isa_full_run.jank:L223](proofs/isa_full_run.jank#L223)
+#### `isa-full-mem-and-stack-fault-isolation` — **Universal (∀)** · `:ok` (330ms) · [isa_full_run.jank:L223](proofs/isa_full_run.jank#L223)
 
 MEMORY & STACK FAULT SAFETY (∀ m, off, v, x19, rbx, sp):
 1. ARM64 `LDRB` on a freed slice faults `:uaf` without corrupting memory or `x19`.
@@ -14336,7 +14565,7 @@ MEMORY & STACK FAULT SAFETY (∀ m, off, v, x19, rbx, sp):
 
 ---
 
-#### `isa-full-sail-arm64-vs-x64-flag-duality` — **Universal (∀)** · `:ok` (1686ms) · [isa_full_run.jank:L22](proofs/isa_full_run.jank#L22)
+#### `isa-full-sail-arm64-vs-x64-flag-duality` — **Universal (∀)** · `:ok` (944ms) · [isa_full_run.jank:L22](proofs/isa_full_run.jank#L22)
 
 SAIL ARMv8-A vs INTEL SDM FLAG DUALITY (∀ a, b ∈ [0, 2^32 - 1]):
 1. ARM64 `CMP` (`AddWithCarry(a, ~b, 1)`) sets `C = (a >= b)` (NOT-borrow),
@@ -14365,7 +14594,7 @@ SAIL ARMv8-A vs INTEL SDM FLAG DUALITY (∀ a, b ∈ [0, 2^32 - 1]):
 
 ---
 
-#### `isa-full-x64-abi-crc32-matches-cpp-and-abi` — **Universal (∀)** · `:ok` (703ms) · [isa_full_run.jank:L187](proofs/isa_full_run.jank#L187)
+#### `isa-full-x64-abi-crc32-matches-cpp-and-abi` — **Universal (∀)** · `:ok` (203ms) · [isa_full_run.jank:L187](proofs/isa_full_run.jank#L187)
 
 x86-64 FULL-ISA + SysV AMD64 ABI VERIFICATION (∀ crc, rbx/rbp/r12, rsp >= 16, m): Executing `x64-abi-crc32-prog` (with PUSH/POP prologue/epilogue and SDM TEST+CMOVE) returns bit-exact REAL C++ `raft_cpp::Crc32BitStep::spec_step` AND preserves SysV AMD64 callee-saved `rbx/rbp/r12`, `rsp`, `stack = []`, `mem`, and `fault = :none`.
 
@@ -14395,7 +14624,7 @@ x86-64 FULL-ISA + SysV AMD64 ABI VERIFICATION (∀ crc, rbx/rbp/r12, rsp >= 16, 
 
 <details><summary><strong>maybe-option-run</strong> (3 proved)</summary>
 
-#### `maybe-or-unwrap-spec` — **Universal (∀)** · `:ok` (1078ms)
+#### `maybe-or-unwrap-spec` — **Universal (∀)** · `:ok` (1051ms)
 
 Clojure `(or opt d)` on `[:maybe :nat]` returns `d` when `opt` is `none` and returns `v` when `opt` is `(some v)`.
 
@@ -14409,7 +14638,7 @@ Clojure `(or opt d)` on `[:maybe :nat]` returns `d` when `opt` is `none` and ret
 
 ---
 
-#### `maybe-safe-dec-spec` — **Universal (∀)** · `:ok` (22264ms)
+#### `maybe-safe-dec-spec` — **Universal (∀)** · `:ok` (20571ms)
 
 safe-dec returns none at 0 and (some (x - 1)) for x > 0, and nil?/some? classify it cleanly without any nil-default approximation.
 
@@ -14423,7 +14652,7 @@ safe-dec returns none at 0 and (some (x - 1)) for x > 0, and nil?/some? classify
 
 ---
 
-#### `t6-add-of-fits-demo` — **Universal (∀)** · `:ok` (1708ms)
+#### `t6-add-of-fits-demo` — **Universal (∀)** · `:ok` (1627ms)
 
 Using `l/add-of-fits`, adding two :u8 values equals exact mathematical sum <= 510.
 
@@ -14441,7 +14670,7 @@ Using `l/add-of-fits`, adding two :u8 values equals exact mathematical sum <= 51
 
 <details><summary><strong>track-f-run</strong> (4 proved)</summary>
 
-#### `tf-raw-tactic-and-cases-on` — **Universal (∀)** · `:ok` (374ms)
+#### `tf-raw-tactic-and-cases-on` — **Universal (∀)** · `:ok` (358ms)
 
 Audited l/raw-tactic and l/cases-on work seamlessly inside canonical {:proof [...]}.
 
@@ -14455,7 +14684,7 @@ Audited l/raw-tactic and l/cases-on work seamlessly inside canonical {:proof [..
 
 ---
 
-#### `tf-statement-helpers` — **Universal (∀)** · `:ok` (556ms)
+#### `tf-statement-helpers` — **Universal (∀)** · `:ok` (537ms)
 
 Statement helpers: prefix?, subset?, unique?, sorted?.
 
@@ -14469,7 +14698,7 @@ Statement helpers: prefix?, subset?, unique?, sorted?.
 
 ---
 
-#### `tf-uses-helper` — **Universal (∀)** · `:ok` (565ms)
+#### `tf-uses-helper` — **Universal (∀)** · `:ok` (539ms)
 
 Uses tf-helper so l/deps and l/users track the dependency edge.
 
@@ -14483,7 +14712,7 @@ Uses tf-helper so l/deps and l/users track the dependency edge.
 
 ---
 
-#### `tf-native-opt-in-allowed` — **Concrete Scenario (0 inputs)** · `:ok` (14ms)
+#### `tf-native-opt-in-allowed` — **Concrete Scenario (0 inputs)** · `:ok` (7ms)
 
 With explicit {:trust #{:native}}, native_decide passes and records trust in :assumptions.
 
