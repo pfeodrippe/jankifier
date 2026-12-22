@@ -57,6 +57,18 @@
    :match (empty-peer-map)
    :next (empty-peer-map)})
 
+(defn restarted
+  "`state`, read back from disk, as a node starts with it: a follower that knows
+  no leader. Leading or counting votes ended with the process (Raft, figure 2):
+  a snapshot saved by a leader must not bring it back as one, in a later term."
+  [state]
+  (assoc state
+         :role :follower
+         :leader 0
+         :votes []
+         :match (empty-peer-map)
+         :next (empty-peer-map)))
+
 (defn missing-entry []
   (entry 0 -1 0))
 
@@ -411,6 +423,19 @@
 (defn next-index [state peer]
   (get (:next state) peer (inc (last-index (:log state)))))
 
+;; Raft §5.3: a follower that lacks the entry before next makes the leader back
+;; off and send from earlier. The rejection carries the follower's last index: go
+;; straight past it, but back at least one, and never to what the follower is
+;; known to hold. If it rejects even that, it has compacted that entry: a
+;; snapshot of its own, past the leader's. Going further back, to a snapshot it
+;; doesn't need, never ended; its last index is where to look again.
+(defn next-after-reject [state from last-index-there]
+  (let [next (next-index state from)
+        known (inc (get (:match state) from 0))]
+    (if (> next known)
+      (max known (min (dec next) (inc last-index-there)))
+      (inc (min last-index-there (last-index (:log state)))))))
+
 (defn append-response-state [state term success from match-index]
   (let [s (if (> term (:current-term state))
             (assoc state :current-term term :voted-for -1 :role :follower :leader 0)
@@ -431,14 +456,7 @@
                                  :match (assoc (:match s) from match-index)
                                  :next (assoc (:next s) from (max (next-index s from) (inc match-index)))))
           s)
-        ;; Raft §5.3: the follower lacks the entry before next, so the leader
-        ;; backs off and sends from earlier. The rejection carries the
-        ;; follower's last index: go straight past it, but back at least one
-        ;; and never below 1. next used to stay where the election put it,
-        ;; so a follower behind the new leader never caught up.
-        (assoc s :next (assoc (:next s) from
-                              (max 1 (min (dec (next-index s from))
-                                          (inc match-index)))))))))
+        (assoc s :next (assoc (:next s) from (next-after-reject s from match-index)))))))
 
 (defn handle-append-response [state msg]
   (append-response-state state (:term msg) (:success msg)

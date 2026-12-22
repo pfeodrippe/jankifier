@@ -89,6 +89,11 @@
    [:snapshot-config [:vec :i32]]
    [:peers [:vec :i32]]
    [:client-results [:map [:vec :i32] :i32]]
+   [:role :keyword]
+   [:leader :i32]
+   [:votes [:vec :i32]]
+   [:match [:map :i32 :i32]]
+   [:next [:map :i32 :i32]]
    [:log [:vec DsEntry]]])
 
 ;; ===========================================================================
@@ -476,6 +481,8 @@
 (l/defschema raft.disk-store/gc-seg-wal-step! [[dir :string] [st SegWalSt] [snap-index :i32]] GcStepRes)
 (l/defschema raft.disk-store/gc-seg-wal! [[dir :string] [st-atom [:atom SegWalSt]] [snap-index :i32]] :nat)
 (l/defschema raft.disk-store/collect-seg-frames! [[dir :string] [seg-ids [:vec :i32]]] [:vec :any])
+(l/defschema raft.core/empty-peer-map [] [:map :i32 :i32])
+(l/defschema raft.core/restarted [[state DsRaftState]] DsRaftState)
 (l/defschema raft.disk-store/recover-seg-wal! [[dir :string] [init-state DsRaftState]] DsRaftState)
 (l/defschema raft.disk-store/stream-snapshot-chunk! [[snap-path :string] [offset :i32] [chunk-size :i32]] StreamChunkRes)
 (l/defschema raft.disk-store/write-snapshot-chunk! [[dir :string] [progress SnapProg] [term :i32] [idx :i32] [offset :i32] [data :string] [expected-crc :u32] [done :bool]] WriteChunkRes)
@@ -492,7 +499,9 @@
   {:current-term term :voted-for 0 :commit-index 0
    :snapshot-index sidx :snapshot-term 0
    :snapshot-commands [] :snapshot-config [] :peers [1]
-   :client-results {} :log []})
+   :client-results {}
+   :role :follower :leader 0 :votes [] :match {} :next {}
+   :log []})
 (l/defschema ds-mk-state [[term :i32] [sidx :i32]] DsRaftState)
 
 ;; ===========================================================================
@@ -568,6 +577,43 @@
      [(l/rcases h0 [h0 h0])
       [(l/rw [h0]) l/decide-kernel]
       [(l/rw [h0]) l/decide-kernel]]}))
+
+;; ===========================================================================
+;; What a node starts as, whatever its disk holds. A snapshot is the whole state
+;; of the node that saved it: one saved by a leader, with a later term in the
+;; log records after it, used to bring back a second leader of that later term.
+;; ===========================================================================
+
+(l/defthm raft-restarted-node-leads-nothing
+  "Whatever the disk holds, a node that reads it back is a follower that knows
+  no leader and has no votes."
+  [[w :world] [dir :string] [init DsRaftState]]
+  (let [r (l/result w (ds/recover-seg-wal! dir init))]
+    (and (= (:role r) :follower)
+         (= (:leader r) 0)
+         (= (:votes r) [])))
+  {:proof [(l/unfold ds/recover-seg-wal! core/restarted)
+           l/simp]})
+
+(l/defthm raft-restarted-node-keeps-what-it-promised
+  "Starting again changes nothing a node promised: its term, its vote, its log
+  and what it knows committed are what its disk says."
+  [[s DsRaftState]]
+  (let [r (core/restarted s)]
+    (and (= (:current-term r) (:current-term s))
+         (= (:voted-for r) (:voted-for s))
+         (= (:log r) (:log s))
+         (= (:commit-index r) (:commit-index s))
+         (= (:snapshot-index r) (:snapshot-index s))
+         (= (:snapshot-commands r) (:snapshot-commands s))))
+  {:proof [(l/simp [core/restarted])]})
+
+(l/defthm raft-mutant-snapshot-role-survives-fails
+  "Must fail: the snapshot and the log records alone say nothing of the role."
+  [[init DsRaftState] [snap DsRaftState] [frames [:vec DsWalFrame]]]
+  (= (:role (wal/recover-from-disk init true snap frames)) :follower)
+  {:proof [(l/unfold wal/recover-from-disk)
+           l/grind]})
 
 ;; ===========================================================================
 ;; THEOREM 5: Whole-Stack Imperative Disk-Streamed Snapshot Proof
@@ -683,6 +729,9 @@
   (println "raft-stream-snap-ordering-finalize:" (:status (l/check! raft-stream-snapshot-ordering-and-finalize-safety)))
   (println "raft-real-seg-wal-write-gc:" (:status (l/check! raft-real-seg-wal-write-gc-imperative-safety)))
   (println "raft-real-seg-wal-open-recover:" (:status (l/check! raft-real-seg-wal-open-recover-imperative-safety)))
+  (println "raft-restarted-node-leads-nothing:" (:status (l/check! raft-restarted-node-leads-nothing)))
+  (println "raft-restarted-node-keeps-promises:" (:status (l/check! raft-restarted-node-keeps-what-it-promised)))
+  (println "raft-storage-mutant-snapshot-role-fails:" (:status (l/check! raft-mutant-snapshot-role-survives-fails)))
   (println "raft-real-disk-snap-imperative:" (:status (l/check! raft-real-disk-snap-stream-imperative-safety)))
   (println "raft-storage-mutant-gc-active-fails:" (:status (l/check! raft-storage-mutant-gc-active-segment-fails)))
   (println "raft-storage-mutant-fin-incomplete-fails:" (:status (l/check! raft-storage-mutant-finalize-incomplete-snap-fails))))

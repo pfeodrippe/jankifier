@@ -151,6 +151,18 @@ Found by reading `raft.rpc/handle-rpc-request!` against its proofs, and seen on 
 - **Fix:** a write or a read index waits (`:waits`, `raft.rpc/finish-waits!`). The leader asks its peers with `:read-check` and counts only the answers to that very check. The client hears `ok` once the entry is committed, or the read confirmed, in the same term; `unknown-outcome` when the leader was deposed first; `timeout` after 5 s.
 - **Proved:** `raft-rpc-write-ok-only-when-committed`, `raft-rpc-read-ack-counts-for-its-own-check`, `raft-read-ack-vouches-for-its-term` and `raft-confirmed-read-has-no-newer-leader`, which meets the assumption above. The mutants that answer at append, or count every peer, fail.
 
+## 15. A restarted node could come back as a leader (`raft.disk-store`, `raft.storage`)
+Found by the determinismo workload (power losses and restarts under load), then confirmed in the files of the timeline.
+- **Bug:** a snapshot is the whole state of the node that saved it, role included. A node that saved one as a leader, voted for somebody in a later term and restarted, came back as leader of that later term: two leaders in one term, and two different commands committed at the same place.
+- **Why the proofs missed it:** the states that the storage proofs use left `:role`, `:leader` and `:votes` out, so no theorem could speak of them.
+- **Fix:** what is read back goes through `raft.core/restarted`: a follower that knows no leader and has no votes.
+- **Proved:** `raft-restarted-node-leads-nothing`, whatever the disk holds, and `raft-restarted-node-keeps-what-it-promised`. The mutant without `restarted` fails.
+
+## 16. A follower that had compacted further than its leader was stuck for good (`raft.core`)
+Found by the same workload: once the faults stopped, one node never reached the others' commit index.
+- **Bug:** after a rejection the leader never went past what it knew the follower had. A follower whose snapshot was later than that rejected every message, and the leader sent the same one again, for ever.
+- **Fix:** `raft.core/next-after-reject` goes back while there is room, then on from the last entry that the follower says it has.
+
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.
 2. Run a targeted Lean-side `l/search!` against the broken variant to verify the failure mode produces a concrete counterexample, and `:none-found` on the fix.
