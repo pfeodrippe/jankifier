@@ -15,24 +15,24 @@
     entries of the message it got, or, for a leader's client command, the
     old one and one fresh entry at the next index (act-log-shape); merging
     and appending keep indices increasing (act-sorted);
-  - a leader stays leader and keeps its log while its term stays, unless it
-    gets a RequestVote from itself or an AppendEntries of its own term
-    (act-leader-keeps); neither reaches it in the cluster, since nothing is
-    sent to its own sender (no-self?) and only the node elected in a term
-    sends AppendEntries in it;
+  - a term's leader keeps its log while its term stays, leading or started
+    again as a follower, unless it gets an AppendEntries or InstallSnapshot of
+    its own term (act-led-keeps); none reaches it in the cluster, since only
+    the node elected in a term sends them in it, and nothing is sent to its own
+    sender (no-self?);
   - two nodes elected in one term are one node (elected-unique): their
     majorities meet at a voter, and a candidate's own vote is on the
     network as the RequestVote a voter granted (grant-ev?), or the cluster
     has one node;
   - every entry anywhere has a maker (made?): the node elected in its term,
-    whose disk, while in that term, leads and holds the entry. A fresh
+    whose disk, while in that term, holds the entry. A fresh
     entry's term is its leader's, so an older entry of that term was made
     by the same leader and is on its log, below the fresh index
     (fresh-old-of). Copies only move entries around, so an entry is fixed
     by its term and index (cluster-unique-entries);
-  - Leader Append-Only follows from the leader lemma (leader-keeps-of): a
+  - Leader Append-Only follows from the leader lemma (led-keeps-of): a
     node that leads a term with log L is, at every later point, past that
-    term, or still leads it and holds every entry of L (keeps-from?,
+    term, or still in it and holds every entry of L (keeps-from?,
     cluster-leader-append-only)."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
@@ -729,43 +729,11 @@
 ;; A leader stays leader through its term, and keeps its log.
 ;; ---------------------------------------------------------------------------
 
-(l/deflemma request-vote-keeps
-  "A leader stays leader through a RequestVote that leaves its term, unless
-  the RequestVote is its own: it voted for itself in its term."
-  [[st RaftState] [msg Message]]
-  (l/given [
-    leader (= (:role st) :leader)
-    self (cs/voted-for-self? st)
-    real (not= (:id st) -1)
-    not-own (not= (:from msg) (:id st))
-    same-term (= (:current-term (:state (core/handle-request-vote st msg))) (:current-term st))]
-    (= (:role (:state (core/handle-request-vote st msg))) :leader)
-    {:proof
-   [(l/have voted := (And/left (self (Or/inr leader))))
-    (l/unfold core/handle-request-vote core/request-vote-state :at [same-term :goal])
-    (l/dsimp :at [same-term :goal])
-    (l/by-cases newer (< (:current-term st) (:term msg)))
-    ;; a newer term would move it on
-    [l/exfalso
-     (l/then (l/split :at same-term)
-             (l/simp [core/vote-advance-state core/vote-next-term newer] :at same-term)
-             l/omega)]
-    [(l/by-cases grants (= (core/vote-grant-condition? st msg) true))
-     ;; a grant in its own term is for the node it voted for: itself
-     [l/exfalso
-      (l/obtain [_ from-it _ vote] := (cs/grant-spec st msg grants))
-      (l/simp [core/vote-advance-state newer voted] :at vote)
-      (l/obtain (or none for-it) := vote)
-      [(l/exact (real none))]
-      [(l/exact (not-own (Eq/trans from-it (Eq/symm for-it))))]]
-     [(l/simp :only [grants Bool/false-eq-true ite-false])
-      (l/simp [core/vote-advance-state newer leader])]]]}))
-
 (l/deflemma vote-response-keeps
-  "A leader stays leader through a vote that leaves its term."
+  "A vote that leaves the term leaves the role, unless the node campaigns."
   [[st RaftState] [msg Message]]
-  (l/given [leader (= (:role st) :leader) same-term (= (:current-term (core/handle-vote-response st msg)) (:current-term st))]
-    (= (:role (core/handle-vote-response st msg)) :leader)
+  (l/given [calm (not= (:role st) :candidate) same-term (= (:current-term (core/handle-vote-response st msg)) (:current-term st))]
+    (= (:role (core/handle-vote-response st msg)) (:role st))
     {:proof
    [(l/unfold core/handle-vote-response :at [same-term :goal])
     (l/split :at same-term)
@@ -773,17 +741,16 @@
     [(l/rename not-newer)
      (l/rw [(ite-eq-right not-newer)])
      (l/unfold core/vote-response-state core/vote-response-eligible?)
-     (l/simp [leader])]]}))
+     (l/simp [calm])]]}))
 
 (l/deflemma append-entries-keeps
-  "A leader stays leader, and keeps its log, through an AppendEntries of
-  another term that leaves its term."
+  "An AppendEntries of another term that leaves the node's term leaves its role
+  and its log."
   [[st RaftState] [msg Message]]
   (l/given [
-    leader (= (:role st) :leader)
     other-term (not= (:term msg) (:current-term st))
     same-term (= (:current-term (:state (core/handle-append-entries st msg))) (:current-term st))]
-    (and (= (:role (:state (core/handle-append-entries st msg))) :leader)
+    (and (= (:role (:state (core/handle-append-entries st msg))) (:role st))
        (= (:log (:state (core/handle-append-entries st msg))) (:log st)))
     {:proof
    [(l/unfold core/handle-append-entries core/commit-clients core/apply-committed-clients
@@ -791,18 +758,17 @@
     (l/dsimp :at [same-term :goal])
     (l/by-cases older (< (:term msg) (:current-term st)))
     ;; an older term is refused
-    [(l/simp [older leader])]
+    [(l/simp [older])]
     ;; a newer one moves the term on
     [l/exfalso
      (l/simp :only [older ite-false] :at same-term)
      (l/then (l/split :at same-term) (l/simp :at same-term) (l/exact (other-term same-term)))]]}))
 
 (l/deflemma append-response-keeps
-  "A leader stays leader through an AppendEntries answer that leaves its
-  term."
+  "An AppendEntries answer that leaves the node's term leaves its role."
   [[st RaftState] [msg Message]]
-  (l/given [leader (= (:role st) :leader) same-term (= (:current-term (core/handle-append-response st msg)) (:current-term st))]
-    (= (:role (core/handle-append-response st msg)) :leader)
+  (l/given [same-term (= (:current-term (core/handle-append-response st msg)) (:current-term st))]
+    (= (:role (core/handle-append-response st msg)) (:role st))
     {:proof
    [(l/unfold core/handle-append-response core/append-response-state :at [same-term :goal])
     (l/dsimp :at [same-term :goal])
@@ -813,27 +779,101 @@
              (l/simp [cs/advance-commit-keeps newer] :at same-term) l/omega)]
     [(l/simp :only [newer ite-false])
      (l/then l/split (l/try-step l/split) (l/try-step l/split) (l/try-step l/split)
-             (l/try-step l/split) (l/simp [cs/advance-commit-fields leader]))]]}))
+             (l/try-step l/split) (l/simp [cs/advance-commit-fields]))]]}))
 
 (l/deflemma install-snapshot-keeps
-  "A leader stays leader, and keeps its log and snapshot-index, through an
-  InstallSnapshot of another term that leaves its term."
+  "An InstallSnapshot of another term that leaves the node's term leaves its
+  role, its log and its snapshot-index."
   [[st RaftState] [msg Message]]
   (l/given [
-    leader (= (:role st) :leader)
     other-term (not= (:term msg) (:current-term st))
     same-term (= (:current-term (:state (core/handle-install-snapshot st msg))) (:current-term st))]
-    (and (= (:role (:state (core/handle-install-snapshot st msg))) :leader)
+    (and (= (:role (:state (core/handle-install-snapshot st msg))) (:role st))
        (= (:log (:state (core/handle-install-snapshot st msg))) (:log st))
        (= (:snapshot-index (:state (core/handle-install-snapshot st msg))) (:snapshot-index st)))
     {:proof
    [(l/unfold core/handle-install-snapshot core/install-snapshot-state :at [same-term :goal])
     (l/dsimp :at [same-term :goal])
     (l/by-cases older (< (:term msg) (:current-term st)))
-    [(l/simp [older leader])]
+    [(l/simp [older])]
     [l/exfalso
      (l/simp :only [older ite-false] :at same-term)
      (l/then (l/split :at same-term) (l/simp :at same-term) (l/exact (other-term same-term)))]]}))
+
+(l/deflemma handled-not-candidate
+  "Only a timeout makes a candidate, one term up: a node that doesn't campaign,
+  and stays in its term, still doesn't."
+  [[st RaftState] [step Step]]
+  (l/given [
+    calm (not= (:role st) :candidate)
+    same-term (= (:current-term (handled-state st step)) (:current-term st))]
+    (not= (:role (handled-state st step)) :candidate)
+    {:proof
+   [(l/unfold handled-state :at [same-term :goal])
+    (l/by-cases elect (= (:kind step) :tick))
+    [(l/by-cases leader (= (:role st) :leader))
+     [(l/rw [(ite-eq-left elect) (ite-eq-left leader)]) (l/exact calm)]
+     [(l/rw [(ite-eq-left elect) (ite-eq-right leader)] :at [same-term :goal])
+      (l/by-cases mem (= (core/member? (:peers st) (:id st)) true))
+      [(l/obtain [_ _ up _] := (cs/start-election-spec st mem)) l/exfalso l/omega]
+      [(l/simp [core/start-election mem calm])]]]
+    (l/rw [(ite-eq-right elect)] :at [same-term :goal])
+    (l/by-cases submit (= (:kind step) :submit))
+    [(l/rw [(ite-eq-left submit)])
+     (l/then l/split (l/simp [core/append-command cs/advance-commit-fields calm]))]
+    (l/rw [(ite-eq-right submit)] :at [same-term :goal])
+    (l/by-cases submit-c (= (:kind step) :submit-client))
+    [(l/rw [(ite-eq-left submit-c)])
+     (l/then l/split (l/simp [core/append-client-entry cs/advance-commit-fields calm]))]
+    (l/rw [(ite-eq-right submit-c)] :at [same-term :goal])
+    (l/by-cases cmp (= (:kind step) :compact))
+    [(l/rw [(ite-eq-left cmp)])
+     (l/obtain [_ _ _ role-eq _] := (cs/compact-keeps st (:compact-index step)))
+     (l/rw [role-eq])
+     (l/exact calm)]
+    (l/rw [(ite-eq-right cmp)] :at [same-term :goal])
+    (l/by-cases ap (= (:kind step) :add-peer))
+    [(l/rw [(ite-eq-left ap)])
+     (l/by-cases can (= (core/can-add-peer? st (:peer step)) true))
+     [(l/simp [can core/append-add-peer cs/advance-commit-fields calm])]
+     [(l/simp [can calm])]]
+    (l/rw [(ite-eq-right ap)] :at [same-term :goal])
+    (l/by-cases rp (= (:kind step) :remove-peer))
+    [(l/rw [(ite-eq-left rp)])
+     (l/by-cases can (= (core/can-remove-peer? st (:peer step)) true))
+     [(l/simp [can core/append-remove-peer cs/advance-commit-fields calm])]
+     [(l/simp [can calm])]]
+    (l/rw [(ite-eq-right rp)] :at [same-term :goal])
+    (l/by-cases rv (= (:type (:msg step)) :request-vote))
+    [(l/rw [(ite-eq-left rv)])
+     (l/unfold core/handle-request-vote core/request-vote-state core/vote-advance-state)
+     l/dsimp
+     (l/then l/split (l/try-step l/split) (l/simp [calm]))]
+    (l/rw [(ite-eq-right rv)] :at [same-term :goal])
+    (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
+    [(l/rw [(ite-eq-left vr)] :at [same-term :goal])
+     (l/rw [(vote-response-keeps st _ calm same-term)])
+     (l/exact calm)]
+    (l/rw [(ite-eq-right vr)] :at [same-term :goal])
+    (l/by-cases is-ae (= (:type (:msg step)) :append-entries))
+    [(l/rw [(ite-eq-left is-ae)])
+     (l/unfold core/handle-append-entries core/commit-clients core/apply-committed-clients
+               core/append-entries-state)
+     l/dsimp
+     (l/then l/split (l/try-step l/split) (l/simp [calm]))]
+    (l/rw [(ite-eq-right is-ae)] :at [same-term :goal])
+    (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
+    [(l/rw [(ite-eq-left ar)] :at [same-term :goal])
+     (l/rw [(append-response-keeps st _ same-term)])
+     (l/exact calm)]
+    (l/rw [(ite-eq-right ar)] :at [same-term :goal])
+    (l/by-cases is (= (:type (:msg step)) :install-snapshot))
+    [(l/rw [(ite-eq-left is)])
+     (l/unfold core/handle-install-snapshot core/install-snapshot-state)
+     l/dsimp
+     (l/then l/split (l/try-step l/split) (l/try-step l/split) (l/simp [calm]))]
+    (l/rw [(ite-eq-right is)])
+    (l/exact calm)]}))
 
 (l/deflemma compact-leader-keeps
   "compact! on a sorted log keeps the role, keeps last-index equal, does not
@@ -864,28 +904,25 @@
        [(l/refine [kept-last (by l/omega) (fn [e e-in ge] ?_)])
         (l/simp [e-in (Iff/mpr Int32/le-iff-toInt-le ge)])]]]]]}))
 
-(l/deflemma act-leader-keeps
-  "A leader's static action that leaves its term keeps it leader, does not
-  shrink last-index or snapshot-index, and keeps every entry at or above the
-  new snapshot-index, unless it gets a RequestVote from itself or an
-  AppendEntries or InstallSnapshot of its own term."
+(l/deflemma act-led-keeps
+  "A static action of a node that doesn't campaign, and stays in its term, keeps
+  it so, does not shrink last-index or snapshot-index, and keeps every entry at
+  or above the new snapshot-index, unless it gets an AppendEntries or
+  InstallSnapshot of its own term. So the log of a term's leader is safe with it,
+  also after it starts again as a follower."
   [[w :world] [st RaftState] [step Step]]
   (l/given [
     nap (not= (:kind step) :add-peer)
     nrp (not= (:kind step) :remove-peer)
-    leader (= (:role st) :leader)
-    self (cs/voted-for-self? st)
-    real (not= (:id st) -1)
+    calm (not= (:role st) :candidate)
     sorted (log-sorted? (:log st))
     below (< (l/int (core/last-index (:log st))) 2147483647)
     not-own-ae (l/implies (cs/delivered? step) (= (:type (:msg step)) :append-entries)
                  (not= (:term (:msg step)) (:current-term st)))
     not-own-is (l/implies (cs/delivered? step) (= (:type (:msg step)) :install-snapshot)
                  (not= (:term (:msg step)) (:current-term st)))
-    not-own-rv (l/implies (cs/delivered? step) (= (:type (:msg step)) :request-vote)
-                 (not= (:from (:msg step)) (:id st)))
     same-term (= (:current-term (:state (l/result w (c/act st step false)))) (:current-term st))]
-    (and (= (:role (:state (l/result w (c/act st step false)))) :leader)
+    (and (not= (:role (:state (l/result w (c/act st step false)))) :candidate)
        (<= (l/int (core/last-index (:log st)))
            (l/int (core/last-index (:log (:state (l/result w (c/act st step false)))))))
        (<= (l/int (:snapshot-index st))
@@ -896,40 +933,51 @@
            (l/in? e (:log (:state (l/result w (c/act st step false))))))))
     {:proof
    [(l/rw [act-state] :at [same-term :goal])
+    (l/refine [(handled-not-candidate st step calm same-term) ?_])
     (l/unfold handled-state :at [same-term :goal])
     (l/by-cases elect (= (:kind step) :tick))
-    ;; a leader's timer tick is a heartbeat: state and log stay
-    [(l/rw [(ite-eq-left elect) (ite-eq-left leader)])
-     (l/exact [leader (Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]
+    ;; a leader's timer tick is a heartbeat; another node's is a new term, or
+    ;; nothing when it isn't a member
+    [(l/by-cases leader (= (:role st) :leader))
+     [(l/rw [(ite-eq-left elect) (ite-eq-left leader)])
+      (l/exact [(Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]
+     [(l/rw [(ite-eq-left elect) (ite-eq-right leader)] :at [same-term :goal])
+      (l/by-cases mem (= (core/member? (:peers st) (:id st)) true))
+      [(l/obtain [_ _ up _] := (cs/start-election-spec st mem)) l/exfalso l/omega]
+      [(l/simp :only [core/start-election mem ite-false])
+       (l/exact [(Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]]]
     [(l/rw [(ite-eq-right elect)] :at [same-term :goal])
      (l/by-cases submit (= (:kind step) :submit))
-     ;; a client command appends to the log
-     [(l/rw [(ite-eq-left submit) (ite-eq-left leader)] :at [same-term :goal])
-      (l/have snap-same (= (:snapshot-index (core/append-command st (:command step)))
-                           (:snapshot-index st))
-        :by [(l/unfold core/append-command core/advance-commit core/advance-commit-to)
-             l/dsimp
-             (l/then l/split (l/simp [core/apply-committed-clients]))])
-      (l/refine [(by (l/simp [core/append-command cs/advance-commit-fields leader]))
-                 ?_ (by (l/rw [snap-same]) (l/exact (Int/le-refl _))) (fn [e e-in _] ?_)])
-      [(l/rw [append-command-log last-index-append-one])
-       (l/simp :only [core/entry])
-       (l/rw [(succ-to-int _ below)])
-       l/omega]
-      [(l/rw [append-command-log])
-       (l/exact (List/mem-append-left _ e-in))]]
+     ;; a client command appends to a leader's log; another node refuses it
+     [(l/by-cases leader (= (:role st) :leader))
+      [(l/rw [(ite-eq-left submit) (ite-eq-left leader)] :at [same-term :goal])
+       (l/have snap-same (= (:snapshot-index (core/append-command st (:command step)))
+                            (:snapshot-index st))
+         :by [(l/unfold core/append-command core/advance-commit core/advance-commit-to)
+              l/dsimp
+              (l/then l/split (l/simp [core/apply-committed-clients]))])
+       (l/refine [?_ (by (l/rw [snap-same]) (l/exact (Int/le-refl _))) (fn [e e-in _] ?_)])
+       [(l/rw [append-command-log last-index-append-one])
+        (l/simp :only [core/entry])
+        (l/rw [(succ-to-int _ below)])
+        l/omega]
+       [(l/rw [append-command-log])
+        (l/exact (List/mem-append-left _ e-in))]]
+      [(l/rw [(ite-eq-left submit) (ite-eq-right leader)])
+       (l/exact [(Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]]
      [(l/rw [(ite-eq-right submit)] :at [same-term :goal])
       (l/by-cases submit-c (= (:kind step) :submit-client))
       [(l/rw [(ite-eq-left submit-c)] :at [same-term :goal])
-       (l/by-cases fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true))
-       [(l/rw [(ite-eq-left (by (l/simp [leader fresh])))] :at [same-term :goal])
+       (l/by-cases fresh (and (= (:role st) :leader)
+                              (= (core/new-client-request? st (:client-id step) (:request-id step)) true)))
+       [(l/obtain [leader is-new] := fresh)
+        (l/rw [(ite-eq-left (by (l/simp [leader is-new])))] :at [same-term :goal])
         (l/have snap-same (= (:snapshot-index (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
                              (:snapshot-index st))
           :by [(l/unfold core/append-client-entry core/advance-commit core/advance-commit-to)
                l/dsimp
                (l/then l/split (l/simp [core/apply-committed-clients]))])
-        (l/refine [(by (l/simp [core/append-client-entry cs/advance-commit-fields leader]))
-                   ?_ (by (l/rw [snap-same]) (l/exact (Int/le-refl _))) (fn [e e-in _] ?_)])
+        (l/refine [?_ (by (l/rw [snap-same]) (l/exact (Int/le-refl _))) (fn [e e-in _] ?_)])
         [(l/have log-eq (= (:log (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
                            (conj (:log st) (fresh-entry st step)))
            :by [(l/have h (= (step-append st step) (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
@@ -940,13 +988,13 @@
          l/omega]
         [(l/simp [core/append-client-entry advance-commit-log])
          (l/exact (Or/inl e-in))]]
-       [(l/rw [(ite-eq-right (by (l/simp [leader fresh])))] :at [same-term :goal])
-        (l/exact [leader (Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]]
+       [(l/rw [(ite-eq-right (by (l/simp) (l/intro leader) (l/simp [leader] :at fresh) (l/simp [fresh])))])
+        (l/exact [(Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]]
       [(l/rw [(ite-eq-right submit-c)] :at [same-term :goal])
        (l/by-cases compact (= (:kind step) :compact))
        [(l/rw [(ite-eq-left compact)] :at [same-term :goal])
-        (l/obtain [same-role same-last snap-up kept] := (compact-leader-keeps st (:compact-index step) sorted))
-        (l/exact [(Eq/trans same-role leader) (by (l/rw [same-last]) (l/exact (Int/le-refl _))) snap-up kept])]
+        (l/obtain [_ same-last snap-up kept] := (compact-leader-keeps st (:compact-index step) sorted))
+        (l/exact [(by (l/rw [same-last]) (l/exact (Int/le-refl _))) snap-up kept])]
        [(l/rw [(ite-eq-right compact) (ite-eq-right nap) (ite-eq-right nrp)] :at [same-term :goal])
         (l/by-cases rv (= (:type (:msg step)) :request-vote))
         [(l/rw [(ite-eq-left rv)] :at [same-term :goal])
@@ -954,8 +1002,7 @@
                               (:snapshot-index st))
            :by [(l/unfold core/handle-request-vote core/request-vote-state core/vote-advance-state)
                 l/dsimp (l/then l/split l/simp)])
-         (l/exact [(request-vote-keeps st _ leader self real (not-own-rv [elect submit submit-c compact nap nrp] rv) same-term)
-                   (by (l/rw [request-vote-log]) (l/exact (Int/le-refl _)))
+         (l/exact [(by (l/rw [request-vote-log]) (l/exact (Int/le-refl _)))
                    (by (l/rw [snap-same]) (l/exact (Int/le-refl _)))
                    (fn [e e-in _] (by (l/rw [request-vote-log]) (l/exact e-in)))])]
         [(l/rw [(ite-eq-right rv)] :at [same-term :goal])
@@ -967,21 +1014,20 @@
                  l/split [(l/simp [core/step-down])]
                  [(l/unfold core/vote-response-state)
                   l/split [l/split [l/dsimp (l/then l/split (l/simp [core/become-leader]))] [l/rfl]] [l/rfl]]])
-          (l/exact [(vote-response-keeps st _ leader same-term)
-                    (by (l/rw [vote-response-log]) (l/exact (Int/le-refl _)))
+          (l/exact [(by (l/rw [vote-response-log]) (l/exact (Int/le-refl _)))
                     (by (l/rw [snap-same]) (l/exact (Int/le-refl _)))
                     (fn [e e-in _] (by (l/rw [vote-response-log]) (l/exact e-in)))])]
          [(l/rw [(ite-eq-right vr)] :at [same-term :goal])
           (l/by-cases ae (= (:type (:msg step)) :append-entries))
           [(l/rw [(ite-eq-left ae)] :at [same-term :goal])
-           (l/obtain [still kept] :=
-             (append-entries-keeps st _ leader (not-own-ae [elect submit submit-c compact nap nrp] ae) same-term))
+           (l/obtain [_ kept] :=
+             (append-entries-keeps st _ (not-own-ae [elect submit submit-c compact nap nrp] ae) same-term))
            (l/have snap-same (= (:snapshot-index (:state (core/handle-append-entries st (:msg step))))
                                 (:snapshot-index st))
              :by [(l/unfold core/handle-append-entries core/commit-clients core/apply-committed-clients
                             core/append-entries-state)
                   l/dsimp (l/then l/split (l/try-step l/split) l/simp)])
-           (l/exact [still (by (l/rw [kept]) (l/exact (Int/le-refl _)))
+           (l/exact [(by (l/rw [kept]) (l/exact (Int/le-refl _)))
                      (by (l/rw [snap-same]) (l/exact (Int/le-refl _)))
                      (fn [e e-in _] (by (l/rw [kept]) (l/exact e-in)))])]
           [(l/rw [(ite-eq-right ae)] :at [same-term :goal])
@@ -994,20 +1040,19 @@
                    l/dsimp (l/then l/split (l/try-step l/split) (l/try-step l/split)
                                    (l/try-step l/split) (l/try-step l/split) (l/try-step l/split)
                                    (l/try-step l/split) (l/simp [core/apply-committed-clients]))])
-            (l/exact [(append-response-keeps st _ leader same-term)
-                      (by (l/rw [append-response-log]) (l/exact (Int/le-refl _)))
+            (l/exact [(by (l/rw [append-response-log]) (l/exact (Int/le-refl _)))
                       (by (l/rw [snap-same]) (l/exact (Int/le-refl _)))
                       (fn [e e-in _] (by (l/rw [append-response-log]) (l/exact e-in)))])]
            [(l/rw [(ite-eq-right ar)] :at [same-term :goal])
             (l/by-cases is-snap (= (:type (:msg step)) :install-snapshot))
             [(l/rw [(ite-eq-left is-snap)] :at [same-term :goal])
-             (l/obtain [still kept snap-same] :=
-               (install-snapshot-keeps st _ leader (not-own-is [elect submit submit-c compact nap nrp] is-snap) same-term))
-             (l/exact [still (by (l/rw [kept]) (l/exact (Int/le-refl _)))
+             (l/obtain [_ kept snap-same] :=
+               (install-snapshot-keeps st _ (not-own-is [elect submit submit-c compact nap nrp] is-snap) same-term))
+             (l/exact [(by (l/rw [kept]) (l/exact (Int/le-refl _)))
                        (by (l/rw [snap-same]) (l/exact (Int/le-refl _)))
                        (fn [e e-in _] (by (l/rw [kept]) (l/exact e-in)))])]
-            [(l/rw [(ite-eq-right is-snap)] :at [same-term :goal])
-             (l/exact [leader (Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]]]]]]]]]]}))
+            [(l/rw [(ite-eq-right is-snap)])
+             (l/exact [(Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]]]]]]]]]]}))
 
 ;; ---------------------------------------------------------------------------
 ;; The entry invariant: every entry has a maker, the node elected in its term.
@@ -1037,8 +1082,9 @@
 
 (l/defprop made?
   "e was made by c, elected in e's term; while c's disk is in that term, c
-  leads, its last-index is at least e's index, and it holds e whenever e is
-  not compacted. An entry of term 0 is every log's first entry."
+  doesn't campaign (it leads, or it crashed and started again as a follower),
+  its last-index is at least e's index, and it holds e whenever e is not
+  compacted. An entry of term 0 is every log's first entry."
   [[ids [:vec :i32]] [nodes [:vec Node]] [e Entry]]
   (and (l/implies (= (:term e) 0) (= e (core/entry 0 0 0)))
        (l/implies (< 0 (:term e))
@@ -1048,7 +1094,7 @@
                   (l/implies (= (:id (:disk n)) c)
                     (and (<= (:term e) (:current-term (:disk n)))
                          (l/implies (= (:current-term (:disk n)) (:term e))
-                           (and (= (:role (:disk n)) :leader)
+                           (and (not= (:role (:disk n)) :candidate)
                                 (<= (l/int (:index e)) (l/int (core/last-index (:log (:disk n)))))
                                 (l/implies (<= (l/int (:snapshot-index (:disk n))) (l/int (:index e)))
                                   (l/in? e (:log (:disk n))))))))))))))
@@ -1429,9 +1475,11 @@
     (l/rw [(<- same-index)] :at fresh-index)
     l/omega]}))
 
-(l/deflemma leader-keeps-of
-  "A leader the step reaches keeps leading, does not shrink last-index or
-  snapshot-index, and keeps every uncompacted entry while its term stays."
+(l/deflemma led-keeps-of
+  "A node elected in its term, that the step reaches, doesn't campaign in it
+  again, does not shrink last-index or snapshot-index, and keeps every
+  uncompacted entry while its term stays: leading, or started again as a
+  follower."
   [[ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [step Step]]
   (l/given [
     distinct (l/nodup? ids)
@@ -1444,12 +1492,13 @@
     (l/given [x-in (l/in? x nodes) is-target (= (:id (:mem x)) target)]
     (l/forall [[v :world]]
     (l/given [
-    leader (= (:role (:disk x)) :leader)
+    calm (not= (:role (:disk x)) :candidate)
+    led (ss/elected-in? (s/network nodes) ids (:id (:disk x)) (:current-term (:disk x)))
     sorted (log-sorted? (:log (:disk x)))
     below (< (l/int (core/last-index (:log (:disk x)))) 2147483647)
     same-term (= (:current-term (:disk (l/result v (c/node-step x step false))))
                  (:current-term (:disk x)))]
-    (and (= (:role (:disk (l/result v (c/node-step x step false)))) :leader)
+    (and (not= (:role (:disk (l/result v (c/node-step x step false)))) :candidate)
        (<= (l/int (core/last-index (:log (:disk x))))
            (l/int (core/last-index (:log (:disk (l/result v (c/node-step x step false)))))))
        (<= (l/int (:snapshot-index (:disk x)))
@@ -1460,7 +1509,7 @@
            (l/in? e (:log (:disk (l/result v (c/node-step x step false))))))))))))
     {:proof
    [(l/have x-inv := (And/left (And/right inv x x-in)))
-    (l/obtain [[mem-is-disk real _ self] peers _ good] := (And/right inv x x-in))
+    (l/obtain [[mem-is-disk _] _] := (And/right inv x x-in))
     (l/have x-id-in (l/in? (:id (:disk x)) ids)
       :by [(l/rw [(<- mem-is-disk)]) (l/exact (ss/id-in-ids _ _ _ inv x-in))])
     ;; a delivered message is on the network, and goes to x
@@ -1473,9 +1522,9 @@
            (l/obtain [on-net to] := (ss/addressed-delivered _ _ _ addressed delivered))
            (l/exact [on-net (by (l/rw [to (<- is-target) mem-is-disk]))])])
     (l/obtain (or kept moved) := (node-step-disk v x step x-inv))
-    [(l/rw [kept]) (l/exact [leader (Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]
+    [(l/rw [kept]) (l/exact [calm (Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])]
     [(l/rw [moved] :at [same-term :goal])
-     (l/refine (act-leader-keeps v (:disk x) step nap nrp leader self real sorted below ?_ ?_ ?_ same-term))
+     (l/refine (act-led-keeps v (:disk x) step nap nrp calm sorted below ?_ ?_ same-term))
      ;; an AppendEntries of x's own term was sent by x: it never reaches x
      [(l/intro delivered is-ae own-term)
       (l/obtain [on-net to] := (to-x delivered))
@@ -1484,8 +1533,7 @@
       (l/obtain [c c-in _ c-sender] := (ss/sender-of _ _ (:msg step) on-net (And/right inv)))
       (l/have one := (elected-unique ids nodes _ _ _ distinct inv grants
                        (by (l/rw [(<- c-sender)]) (l/exact (ss/id-in-ids _ _ _ inv c-in)))
-                       x-id-in elected
-                       (ss/elected-of-leader ids nodes (:disk x) inv good leader peers x-id-in)))
+                       x-id-in elected led))
       (l/exact (no-self (:msg step) on-net (Or/inl is-ae) (by (l/rw [to one]))))]
      ;; an InstallSnapshot of x's own term was sent by x: it never reaches x
      [(l/intro delivered is-snap own-term)
@@ -1495,13 +1543,8 @@
       (l/obtain [c c-in _ c-sender] := (ss/sender-of _ _ (:msg step) on-net (And/right inv)))
       (l/have one := (elected-unique ids nodes _ _ _ distinct inv grants
                        (by (l/rw [(<- c-sender)]) (l/exact (ss/id-in-ids _ _ _ inv c-in)))
-                       x-id-in elected
-                       (ss/elected-of-leader ids nodes (:disk x) inv good leader peers x-id-in)))
-      (l/exact (no-self (:msg step) on-net (Or/inr (Or/inl is-snap)) (by (l/rw [to one]))))]
-     ;; a RequestVote never comes from its addressee
-     [(l/intro delivered is-rv from-x)
-      (l/obtain [on-net to] := (to-x delivered))
-      (l/exact (no-self (:msg step) on-net (Or/inr (Or/inr (Or/inr is-rv))) (by (l/rw [to from-x]))))]]]}))
+                       x-id-in elected led))
+      (l/exact (no-self (:msg step) on-net (Or/inr (Or/inl is-snap)) (by (l/rw [to one]))))]]]}))
 
 ;; ---------------------------------------------------------------------------
 ;; step-nodes keeps the entry invariant, part by part.
@@ -2022,7 +2065,7 @@
   "Every entry anywhere after step-nodes has an index in [0, k+1] and a
   maker. An old entry keeps its maker: elected on the grown network, and
   if the maker stepped, its term only moved up, and while still in the
-  entry's term it still leads and holds the entry (leader-keeps-of). A
+  entry's term it doesn't campaign and holds the entry (led-keeps-of). A
   fresh entry's maker is the leader that appended it."
   [[w :world] [ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [target :i32] [step Step]]
   (l/given [
@@ -2060,13 +2103,18 @@
                         (:current-term (:disk (l/result v (c/node-step x step false)))))
         :by [(l/obtain (or up [same _]) := term-moved) [l/omega] [l/omega]])
       (l/refine [(by l/omega) (fn [now] ?_)])
-      ;; still in e's term: it was then, as leader holding e, and kept both
-      (l/obtain [was-leader last-ge on-log] := (in-term (by l/omega)))
+      ;; still in e's term: it was then, holding e, and kept it
+      (l/obtain [was-calm last-ge on-log] := (in-term (by l/omega)))
+      (l/have led (ss/elected-in? (s/network nodes) ids (:id (:disk x)) (:current-term (:disk x)))
+        :by [(l/have x-is-c (= (:id (:disk x)) c) := (Eq/trans (Eq/symm same-id) n-is-c))
+             (l/have at-e (= (:current-term (:disk x)) (:term e)) := (by l/omega))
+             (l/rw [x-is-c at-e])
+             (l/exact c-elected)])
       (l/obtain [_ last-le-k] := (last-bound ids k nodes entries-copy x x-in))
-      (l/obtain [still-leader last-up snap-up kept] :=
-        (leader-keeps-of ids nodes target step distinct inv ae grants no-self addressed
-                         x x-in is-target v was-leader (sorted x x-in) (by l/omega) (by l/omega)))
-      (l/exact [still-leader (by l/omega) (fn [ge] (kept e (on-log (by l/omega)) ge))])]]
+      (l/obtain [still-calm last-up snap-up kept] :=
+        (led-keeps-of ids nodes target step distinct inv ae grants no-self addressed
+                      x x-in is-target v was-calm led (sorted x x-in) (by l/omega) (by l/omega)))
+      (l/exact [still-calm (by l/omega) (fn [ge] (kept e (on-log (by l/omega)) ge))])]]
     ;; a fresh entry: its maker is the leader x that appended it
     [(l/subst fresh)
      (l/obtain [last-ge last-le-k] := (last-bound ids k nodes entries-copy x x-in))
@@ -2096,7 +2144,7 @@
       (l/rw [n-is-y appended])
       (l/obtain [_ same-role same-term _ _] := (step-append-fields (:disk x) step))
       (l/rw [fresh-entry-term same-term same-role step-append-log last-index-append-one])
-      (l/refine [(by l/omega) (fn [_] [leader (Int/le-refl _) (fn [_] (by l/simp))])])]]]}))
+      (l/refine [(by l/omega) (fn [_] [(by (l/rw [leader]) l/decide) (Int/le-refl _) (fn [_] (by l/simp))])])]]]}))
 
 (l/deflemma step-nodes-unique
   "An entry is fixed by its term and index after step-nodes: two old ones
@@ -2177,6 +2225,54 @@
     (l/obtain [lower upper made] := (bounds e e-anywhere))
     (l/exact [lower (by l/omega) made])]}))
 
+(l/deflemma restart-nodes-anywhere
+  "A restart brings no entry."
+  [[nodes [:vec Node]] [target :i32] [crash :bool] [e Entry]]
+  (l/given [e-in (anywhere? (s/restart-nodes nodes target crash) e)]
+    (anywhere? nodes e)
+    {:proof
+   [(l/unfold anywhere? :at e-in)
+    (l/rw [ss/restart-nodes-network] :at e-in)
+    (l/obtain (or [y y-in on-log] on-net) := e-in)
+    [(l/obtain [x x-in from] := (ss/restart-nodes-image nodes target crash y y-in))
+     (l/refine (Or/inl [x x-in ?_]))
+     (l/obtain (or stayed again) := from)
+     [(l/subst stayed) (l/exact on-log)]
+     [(l/subst again) (l/exact on-log)]]
+    [(l/exact (Or/inr on-net))]]}))
+
+(l/deflemma restart-nodes-entries
+  "A restart keeps the entry invariant: the logs and the snapshot boundaries are
+  on disk, and a maker that starts again is a follower, not a candidate."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [entries (entry-inv? ids k nodes)]
+    (entry-inv? ids k (s/restart-nodes nodes target crash))
+    {:proof
+   [(l/obtain [grants no-self sorted bounds unique snaps snap-net] := entries)
+    (l/unfold entry-inv?)
+    (l/rw [ss/restart-nodes-network])
+    (l/refine [grants no-self (fn [y y-in] ?_) (fn [e e-in] ?_)
+               (fn [e1 e2 in1 in2] (unique e1 e2 (restart-nodes-anywhere _ _ _ _ in1)
+                                           (restart-nodes-anywhere _ _ _ _ in2)))
+               (fn [y y-in] ?_) snap-net])
+    [(l/obtain [x x-in (or stayed again)] := (ss/restart-nodes-image nodes target crash y y-in))
+     [(l/subst stayed) (l/exact (sorted _ x-in))]
+     [(l/subst again) (l/exact (sorted x x-in))]]
+    [(l/obtain [low high [zero made]] := (bounds e (restart-nodes-anywhere _ _ _ _ e-in)))
+     (l/refine [low high zero (fn [pos] ?_)])
+     (l/obtain [c c-in [elected held]] := (made pos))
+     (l/refine [c c-in (by (l/rw [ss/restart-nodes-network]) (l/exact elected)) (fn [y y-in y-is-c] ?_)])
+     (l/obtain [x x-in (or stayed again)] := (ss/restart-nodes-image nodes target crash y y-in))
+     [(l/subst stayed) (l/exact (held _ x-in y-is-c))]
+     [(l/subst again)
+      (l/obtain [up in-term] := (held x x-in y-is-c))
+      (l/refine [up (fn [same] ?_)])
+      (l/obtain [_ last-ge on-log] := (in-term same))
+      (l/exact [(by (l/simp [c/restart-node core/restarted])) last-ge on-log])]]
+    [(l/obtain [x x-in (or stayed again)] := (ss/restart-nodes-image nodes target crash y y-in))
+     [(l/subst stayed) (l/exact (snaps _ x-in))]
+     [(l/subst again) (l/exact (snaps x x-in))]]]}))
+
 (l/deflemma cluster-step-entries
   "Every cluster step keeps the entry invariant, one action later."
   [[w :world] [ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [a s/Action]]
@@ -2190,8 +2286,9 @@
     {:proof
    [(l/obtain (or same [target step addressed stepped]) := (ss/cluster-step-cases w nodes a))
     [(l/rw [same]) (l/exact (entry-inv-succ ids k nodes entries))]
-    [(l/rw [stepped])
-     (l/exact (step-nodes-entries w ids k nodes target step distinct inv ae entries small addressed))]]}))
+    [(l/rw [stepped ss/step-and-restart-result])
+     (l/exact (restart-nodes-entries _ _ _ _ _
+                (step-nodes-entries w ids k nodes target step distinct inv ae entries small addressed)))]]}))
 
 (l/deflemma boot-no-msgs
   "The booted cluster has sent nothing."
@@ -2321,25 +2418,25 @@
     (l/exact (unique-of-inv ids _ _ inv entries))]})
 
 ;; ---------------------------------------------------------------------------
-;; Leader Append-Only: a leader keeps its log while it leads its term.
+;; Leader Append-Only: a leader keeps its log while its term stays.
 ;; ---------------------------------------------------------------------------
 
 (l/defprop keeps-from?
-  "Node i, which led term t with log log: every node with its id is past t,
-  or still leads t and holds every uncompacted entry of log."
+  "Node i, which led term t with log log: every node with its id is past t, or
+  is in t, doesn't campaign, and holds every uncompacted entry of log."
   [[i :i32] [t :nat] [log [:vec Entry]] [nodes [:vec Node]]]
   (l/forall [y :in nodes]
     (l/implies (= (:id (:disk y)) i)
       (or (< t (:current-term (:disk y)))
-          (and (= (:current-term (:disk y)) t) (= (:role (:disk y)) :leader)
+          (and (= (:current-term (:disk y)) t) (not= (:role (:disk y)) :candidate)
                (l/forall [e :in log]
                  (l/implies (<= (l/int (:snapshot-index (:disk y))) (l/int (:index e)))
                    (l/in? e (:log (:disk y))))))))))
 
 (l/deflemma step-nodes-keeps
   "step-nodes of an addressed? step keeps keeps-from?: a stepped node's
-  term only moves up, and while it stays, the leader keeps leading and
-  keeps every uncompacted entry of its log (leader-keeps-of)."
+  term only moves up, and while it stays, the node it elected keeps every
+  uncompacted entry of its log (led-keeps-of)."
   [[w :world] [ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [target :i32] [step Step]]
   (l/given [
     distinct (l/nodup? ids)
@@ -2349,7 +2446,9 @@
     small (< k 2147483647)
     addressed (ss/addressed? nodes target step)]
     (l/forall [[i :i32] [t :nat] [log [:vec Entry]]]
-    (l/given [keeps (keeps-from? i t log nodes)]
+    (l/given [
+    led (ss/elected-in? (s/network nodes) ids i t)
+    keeps (keeps-from? i t log nodes)]
     (keeps-from? i t log (l/result w (s/step-nodes nodes target step false)))))
     {:proof
    [(l/have entries-copy := entries)
@@ -2364,17 +2463,33 @@
      (l/have later (<= (:current-term (:disk x))
                        (:current-term (:disk (l/result v (c/node-step x step false)))))
        :by [(l/obtain (or up [same _]) := term-moved) [l/omega] [l/omega]])
-     (l/obtain (or past [at-t leader holds]) := (keeps x x-in (Eq/trans (Eq/symm same-id) y-is-i)))
+     (l/have x-is-i := (Eq/trans (Eq/symm same-id) y-is-i))
+     (l/obtain (or past [at-t calm holds]) := (keeps x x-in x-is-i))
      [(l/exact (Or/inl (by l/omega)))]
      [(l/by-cases moved-on (< t (:current-term (:disk (l/result v (c/node-step x step false))))))
       [(l/exact (Or/inl moved-on))]
-      ;; still in term t: x still leads, and keeps its uncompacted log
+      ;; still in term t: x keeps its uncompacted log
       [(l/obtain [_ last-le-k] := (last-bound ids k nodes entries-copy x x-in))
-       (l/obtain [still-leader _ snap-up kept] :=
-         (leader-keeps-of ids nodes target step distinct inv ae grants no-self addressed
-                          x x-in is-target v leader (sorted x x-in) (by l/omega) (by l/omega)))
-       (l/exact (Or/inr [(by l/omega) still-leader
+       (l/obtain [still-calm _ snap-up kept] :=
+         (led-keeps-of ids nodes target step distinct inv ae grants no-self addressed
+                       x x-in is-target v calm (by (l/rw [x-is-i at-t]) (l/exact led))
+                       (sorted x x-in) (by l/omega) (by l/omega)))
+       (l/exact (Or/inr [(by l/omega) still-calm
                          (fn [e e-in ge] (kept e (holds e e-in (by l/omega)) ge))]))]]]]}))
+
+(l/deflemma restart-nodes-keeps
+  "A restart keeps keeps-from?: the term and the log are on disk."
+  [[nodes [:vec Node]] [target :i32] [crash :bool] [i :i32] [t :nat] [log [:vec Entry]]]
+  (l/given [keeps (keeps-from? i t log nodes)]
+    (keeps-from? i t log (s/restart-nodes nodes target crash))
+    {:proof
+   [(l/intro y y-in y-is-i)
+    (l/obtain [x x-in (or stayed again)] := (ss/restart-nodes-image nodes target crash y y-in))
+    [(l/subst stayed) (l/exact (keeps _ x-in y-is-i))]
+    [(l/subst again)
+     (l/obtain (or past [at-t _ holds]) := (keeps x x-in y-is-i))
+     [(l/exact (Or/inl past))]
+     [(l/exact (Or/inr [at-t (by (l/simp [c/restart-node core/restarted])) holds]))]]]}))
 
 (l/deflemma cluster-step-keeps
   "Every cluster step keeps keeps-from?."
@@ -2386,20 +2501,34 @@
     entries (entry-inv? ids k nodes)
     small (< k 2147483647)]
     (l/forall [[i :i32] [t :nat] [log [:vec Entry]]]
-    (l/given [keeps (keeps-from? i t log nodes)]
+    (l/given [
+    led (ss/elected-in? (s/network nodes) ids i t)
+    keeps (keeps-from? i t log nodes)]
     (keeps-from? i t log (l/result w (s/cluster-step nodes a false)))))
     {:proof
    [(l/obtain (or same [target step addressed stepped]) := (ss/cluster-step-cases w nodes a))
     [(l/rw [same]) (l/exact keeps)]
-    [(l/rw [stepped])
-     (l/exact (step-nodes-keeps w ids k nodes target step distinct inv ae entries small addressed
-                                i t log keeps))]]}))
+    [(l/rw [stepped ss/step-and-restart-result])
+     (l/exact (restart-nodes-keeps _ _ _ i t log
+                (step-nodes-keeps w ids k nodes target step distinct inv ae entries small addressed
+                                  i t log led keeps)))]]}))
+
+(l/deflemma later-elected
+  "Who was elected in a term stays elected in a later cluster."
+  [[ids [:vec :i32]] [now [:vec Node]] [later [:vec Node]] [i :i32] [t :nat]]
+  (l/given [led (ss/elected-in? (s/network now) ids i t) on (ss/later? now later)]
+    (ss/elected-in? (s/network later) ids i t)
+    {:proof
+   [(l/refine (ss/elected-mono _ _ ids i t led (fn [m m-in] ?_)))
+    (l/obtain [n n-in sent] := (Iff/mp (ss/mem-network _ _) m-in))
+    (l/obtain [n2 n2-in [_ _ kept _]] := (on n n-in))
+    (l/exact (Iff/mpr (ss/mem-network _ _) [n2 n2-in (kept m sent)]))]}))
 
 (l/deflemma run-from-keeps
   "From a cluster with the invariants after k actions, through any more
   actions (fewer than i32max in all), keeps-from? holds: a leader of term t
-  with log log is past t, or still leads t and holds every uncompacted entry
-  of log."
+  with log log is past t, or is still in t and holds every uncompacted entry of
+  log."
   [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [more [:vec s/Action]] [k :nat]]
   (l/given [
     distinct (l/nodup? ids)
@@ -2408,26 +2537,42 @@
     entries (entry-inv? ids k nodes)
     fits (< (+ k (l/len more)) 2147483647)]
     (l/forall [[i :i32] [t :nat] [log [:vec Entry]]]
-    (l/given [keeps (keeps-from? i t log nodes)]
+    (l/given [
+    led (ss/elected-in? (s/network nodes) ids i t)
+    keeps (keeps-from? i t log nodes)]
     (keeps-from? i t log (l/result w (s/run-from nodes more false)))))
     {:proof
    [(l/have counted
       (and (ss/cluster-inv? ids (l/result w (s/run-from nodes more false)))
            (ss/ae-inv? ids (l/result w (s/run-from nodes more false)))
            (entry-inv? ids (+ k (l/len more)) (l/result w (s/run-from nodes more false)))
+           (ss/elected-in? (s/network (l/result w (s/run-from nodes more false))) ids i t)
            (keeps-from? i t log (l/result w (s/run-from nodes more false))))
       := (l/reduce-count
            (fn [k ns] (and (ss/cluster-inv? ids ns) (ss/ae-inv? ids ns) (entry-inv? ids k ns)
-                           (keeps-from? i t log ns)))
+                           (ss/elected-in? (s/network ns) ids i t) (keeps-from? i t log ns)))
            _ 2147483647
-           (fn [k acc a [inv ae entries keeps] small]
+           (fn [k acc a [inv ae entries led keeps] small]
              [(ss/cluster-step-inv _ _ _ a inv)
               (ss/cluster-step-ae _ _ _ a inv ae)
               (cluster-step-entries _ ids k _ a distinct inv ae entries small)
-              (cluster-step-keeps _ ids k _ a distinct inv ae entries small i t log keeps)])
-           more k _ [inv ae entries keeps] (by l/omega)))
-    (l/obtain [_ _ _ kept] := counted)
+              (later-elected ids _ _ i t led (ss/cluster-step-later _ ids _ a inv))
+              (cluster-step-keeps _ ids k _ a distinct inv ae entries small i t log led keeps)])
+           more k _ [inv ae entries led keeps] (by l/omega)))
+    (l/obtain [_ _ _ _ kept] := counted)
     (l/exact kept)]}))
+
+(l/deflemma elected-now
+  "A leader of the cluster was elected in its term."
+  [[ids [:vec :i32]] [nodes [:vec Node]]]
+  (l/given [inv (ss/cluster-inv? ids nodes)]
+    (l/forall [[x Node]]
+    (l/given [x-in (l/in? x nodes) leader (= (:role (:disk x)) :leader)]
+    (ss/elected-in? (s/network nodes) ids (:id (:disk x)) (:current-term (:disk x)))))
+    {:proof
+   [(l/obtain [[mem-is-disk _] peers _ good] := (And/right inv x x-in))
+    (l/exact (ss/elected-of-leader ids nodes (:disk x) inv good leader peers
+               (by (l/rw [(<- mem-is-disk)]) (l/exact (ss/id-in-ids _ _ _ inv x-in)))))]}))
 
 (l/deflemma keeps-now
   "A leader of the cluster now: the only node with its id is itself, so it
@@ -2445,7 +2590,7 @@
       := (ss/node-of-id nodes y x (by (l/rw [(And/left inv)]) (l/exact distinct)) y-in x-in
            (by (l/rw [y-mem-is-disk x-mem-is-disk]) (l/exact same-id))))
     (l/subst y-is-x)
-    (l/exact (Or/inr [rfl leader (fn [e e-in _] e-in)]))]}))
+    (l/exact (Or/inr [rfl (by (l/rw [leader]) l/decide) (fn [e e-in _] e-in)]))]}))
 
 (l/deflemma keep-logs-of
   "leaders-keep-logs? holds of now and later when every leader of now
@@ -2525,7 +2670,8 @@
                        (l/result world (s/run-from now more false)))))
       := (fn [x x-in leader]
            (run-from-keeps world ids now more (l/len actions) distinct now-inv now-ae now-entries
-                           (by l/omega) _ _ _ (keeps-now ids now distinct now-inv x x-in leader))))
+                           (by l/omega) _ _ _ (elected-now ids now now-inv x x-in leader)
+                           (keeps-now ids now distinct now-inv x x-in leader))))
     (l/simp :only [ran-more] :at [later-inv kept])
     (l/exact (keep-logs-of ids now after now-inv (And/left later-inv) kept))]}))
 

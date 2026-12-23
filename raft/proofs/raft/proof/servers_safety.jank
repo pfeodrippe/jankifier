@@ -1168,8 +1168,88 @@
                 (And/left (target-step-ok _ _ _ _ x y (And/right inv x x-in) net-st nap nrp del moved))
                 (step-nodes-grows w ids nodes target step inv [nap nrp del])))]]}))
 
+;; ---------------------------------------------------------------------------
+;; A server that starts again: raft.core/restarted reads its disk.
+;; ---------------------------------------------------------------------------
+
+(l/defprop restarted-from?
+  "y is x, or x started again."
+  [[x Node] [y Node]]
+  (or (= y x) (= y (c/restart-node x))))
+
+(l/deflemma restart-crashed-from
+  "restart-crashed leaves a node as it is, or starts it again."
+  [[x Node] [target :i32] [crash :bool]]
+  (restarted-from? x (if (= (:id (:mem x)) target) (c/restart-crashed x crash) x))
+  {:proof
+   [(l/unfold c/restart-crashed)
+    l/split
+    [l/split
+     [(l/exact (Or/inr rfl))]
+     [(l/exact (Or/inl rfl))]]
+    [(l/exact (Or/inl rfl))]]})
+
+(l/deflemma restart-nodes-image
+  "Each node after restart-nodes is a node before it, or one that started again."
+  [[nodes [:vec Node]] [target :i32] [crash :bool] [y Node]]
+  (l/given [y-in (l/in? y (s/restart-nodes nodes target crash))]
+    (l/exists [x :in nodes] (restarted-from? x y))
+    {:proof
+   [(l/unfold s/restart-nodes :at y-in)
+    (l/obtain [x x-in same] := (Iff/mp List/mem-map y-in))
+    (l/subst same)
+    (l/exact [x x-in (restart-crashed-from x target crash)])]}))
+
+(l/deflemma restart-nodes-preimage
+  "Each node before restart-nodes is there after it, as it was or started again."
+  [[nodes [:vec Node]] [target :i32] [crash :bool] [x Node]]
+  (l/given [x-in (l/in? x nodes)]
+    (l/exists [y :in (s/restart-nodes nodes target crash)] (restarted-from? x y))
+    {:proof
+   [(l/unfold s/restart-nodes)
+    (l/exact [_ (List/mem-map-of-mem x-in) (restart-crashed-from x target crash)])]}))
+
+(l/deflemma restarted-from-keeps
+  "What a restart keeps: the node's id and what it sent."
+  [[x Node] [y Node]]
+  (l/given [from (restarted-from? x y) inv (cs/node-inv? x)]
+    (and (= (:id (:mem y)) (:id (:mem x))) (= (:sent y) (:sent x)))
+    {:proof
+   [(l/obtain (or stayed again) := from)
+    [(l/subst stayed) (l/exact [rfl rfl])]
+    [(l/subst again) (l/simp [c/restart-node core/restarted (And/left inv)])]]}))
+
+(l/deflemma restart-nodes-network
+  "A restart sends nothing, and what was sent stays on the network."
+  [[nodes [:vec Node]] [target :i32] [crash :bool]]
+  (= (s/network (s/restart-nodes nodes target crash)) (s/network nodes))
+  {:proof
+   [(l/have same (l/forall [n Node]
+                   (= (:sent (if (= (:id (:mem n)) target) (c/restart-crashed n crash) n)) (:sent n)))
+      :by [(l/intro n)
+           (l/unfold c/restart-crashed c/restart-node)
+           l/split
+           [l/split [l/rfl] [l/rfl]]
+           [l/rfl]])
+    (l/unfold s/network s/restart-nodes)
+    (l/rw [List/foldl-map])
+    (l/simp :only [same])]})
+
+(l/deflemma restart-nodes-none
+  "Without a crash nobody starts again."
+  [[nodes [:vec Node]] [target :i32]]
+  (= (s/restart-nodes nodes target false) nodes)
+  {:proof [(l/unfold s/restart-nodes) (l/simp [c/restart-crashed])]})
+
+(l/deflemma step-and-restart-result
+  "step-and-restart is step-nodes, then restart-nodes."
+  [[w :world] [nodes [:vec Node]] [target :i32] [step Step]]
+  (= (l/result w (s/step-and-restart nodes target step false))
+     (s/restart-nodes (l/result w (s/step-nodes nodes target step false)) target (:crash step)))
+  {:proof [(l/unfold s/step-and-restart) l/rfl]})
+
 (l/deflemma cluster-step-cases
-  "A cluster step leaves the nodes as they are, or is step-nodes of an
+  "A cluster step leaves the nodes as they are, or is step-and-restart of an
   addressed? step: a delivery is of a message on the network, to its
   addressee; a timer or a client delivers nothing."
   [[w :world] [nodes [:vec Node]] [a s/Action]]
@@ -1177,7 +1257,7 @@
       (l/exists [target :i32 step Step]
         (and (addressed? nodes target step)
              (= (l/result w (s/cluster-step nodes a false))
-                (l/result w (s/step-nodes nodes target step false))))))
+                (l/result w (s/step-and-restart nodes target step false))))))
   {:proof
    [(l/unfold s/cluster-step)
     l/split
@@ -1214,6 +1294,62 @@
         [(l/simp [submit submit-c compact] :at not-compact)]
         [(l/simp [submit submit-c compact] :at not-elect)]]]]]]})
 
+(l/deflemma restart-node-ok
+  "A node that starts again is still ok: it's a follower with the same log and members."
+  [[ids [:vec :i32]] [net [:vec Message]] [n Node]]
+  (l/given [ok (node-ok? ids net n)]
+    (node-ok? ids net (c/restart-node n))
+    {:proof
+   [(l/obtain [inv peers sent _] := ok)
+    (l/exact [(cs/restart-node-inv n inv) peers sent (good-follower net _ rfl)])]}))
+
+(l/deflemma restarted-from-ok
+  "A node is ok after a restart in the cluster, its own or not."
+  [[ids [:vec :i32]] [net [:vec Message]] [x Node] [y Node]]
+  (l/given [ok (node-ok? ids net x) from (restarted-from? x y)]
+    (node-ok? ids net y)
+    {:proof
+   [(l/obtain (or stayed again) := from)
+    [(l/rw [stayed]) (l/exact ok)]
+    [(l/rw [again]) (l/exact (restart-node-ok ids net x ok))]]}))
+
+(l/deflemma restart-nodes-ids
+  "A restart keeps the nodes' ids in order."
+  [[nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [synced (l/forall [n :in nodes] (cs/node-inv? n))]
+    (= (map (fn [n] (:id (:mem n))) (s/restart-nodes nodes target crash))
+       (map (fn [n] (:id (:mem n))) nodes))
+    {:proof
+   [(l/unfold s/restart-nodes)
+    (l/rw [List/map-map])
+    (l/apply List/map-congr-left)
+    (l/intro n n-in)
+    (l/exact (And/left (restarted-from-keeps n _ (restart-crashed-from n target crash) (synced n n-in))))]}))
+
+(l/deflemma restart-nodes-inv
+  "A restart keeps the cluster invariant."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [inv (cluster-inv? ids nodes)]
+    (cluster-inv? ids (s/restart-nodes nodes target crash))
+    {:proof
+   [(l/obtain [same-ids all-ok] := inv)
+    (l/refine [?_ ?_])
+    [(l/rw [(restart-nodes-ids nodes target crash (fn [n n-in] (And/left (all-ok n n-in))))])
+     (l/exact same-ids)]
+    [(l/intro y y-in)
+     (l/obtain [x x-in from] := (restart-nodes-image nodes target crash y y-in))
+     (l/rw [restart-nodes-network])
+     (l/exact (restarted-from-ok ids _ x y (all-ok x x-in) from))]]}))
+
+(l/deflemma step-and-restart-inv
+  "step-and-restart of an addressed? step keeps the cluster invariant."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [inv (cluster-inv? ids nodes) addressed (addressed? nodes target step)]
+    (cluster-inv? ids (l/result w (s/step-and-restart nodes target step false)))
+    {:proof
+   [(l/rw [step-and-restart-result])
+    (l/exact (restart-nodes-inv ids _ target _ (step-nodes-inv w ids nodes target step inv addressed)))]}))
+
 (l/deflemma cluster-step-inv
   "Every cluster step keeps the cluster invariant."
   [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [a s/Action]]
@@ -1222,7 +1358,7 @@
     {:proof
    [(l/obtain (or same [target step addressed stepped]) := (cluster-step-cases w nodes a))
     [(l/rw [same]) (l/exact inv)]
-    [(l/rw [stepped]) (l/exact (step-nodes-inv w ids nodes target step inv addressed))]]}))
+    [(l/rw [stepped]) (l/exact (step-and-restart-inv w ids nodes target step inv addressed))]]}))
 
 (l/deflemma boot-inv
   "The booted cluster of real ids has the invariant."
@@ -1451,15 +1587,35 @@
     [(l/rw [stayed]) (l/exact (node-later-refl x))]
     [(l/rw [stepped]) (l/exact (node-step-later v x step (And/left (all-ok x x-in))))]]})
 
+(l/deflemma restart-nodes-later
+  "A restart leaves the cluster later: the term and the vote are on disk."
+  [[nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [synced (l/forall [n :in nodes] (cs/node-inv? n))]
+    (later? nodes (s/restart-nodes nodes target crash))
+    {:proof
+   [(l/intro x x-in)
+    (l/obtain [y y-in from] := (restart-nodes-preimage nodes target crash x x-in))
+    (l/refine [y y-in ?_])
+    (l/have kept := (restarted-from-keeps x y from (synced x x-in)))
+    (l/obtain (or stayed again) := from)
+    [(l/rw [stayed]) (l/exact (node-later-refl x))]
+    [(l/refine [(And/left kept) ?_ ?_ ?_])
+     [(l/rw [again]) (l/exact [rfl (Or/inr [rfl (Or/inr rfl)])])]
+     [(l/rw [(And/right kept)]) (l/exact (fn [_ m-in] m-in))]
+     [(l/rw [(And/right kept)]) (l/exact (fn [_ m-in] (Or/inl m-in)))]]]}))
+
 (l/deflemma cluster-step-later
   "Every cluster step leaves the cluster later."
   [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [a s/Action]]
   (l/given [inv (cluster-inv? ids nodes)]
     (later? nodes (l/result w (s/cluster-step nodes a false)))
     {:proof
-   [(l/obtain (or same [target step _ stepped]) := (cluster-step-cases w nodes a))
+   [(l/obtain (or same [target step addressed stepped]) := (cluster-step-cases w nodes a))
     [(l/rw [same]) (l/exact (later-refl nodes))]
-    [(l/rw [stepped]) (l/exact (step-nodes-later w ids nodes target step inv))]]}))
+    [(l/rw [stepped step-and-restart-result])
+     (l/have inv2 := (step-nodes-inv w ids nodes target step inv addressed))
+     (l/exact (later-trans _ _ _ (step-nodes-later w ids nodes target step inv)
+                (restart-nodes-later _ target _ (fn [n n-in] (And/left (And/right inv2 n n-in))))))]]}))
 
 (l/deflemma run-from-later
   "Any actions from a cluster with the invariant keep it, and leave the
@@ -1965,6 +2121,16 @@
      [(l/obtain [[y-inv y-peers _ y-good] same-id _] := y-ok)
       (l/exact (from-leader _ y-good y-peers (by (l/rw [(<- (And/left y-inv)) same-id])) at-new))]]]}))
 
+(l/deflemma restart-nodes-ae
+  "A restart keeps ae-inv?, which is about the network only."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [ae (ae-inv? ids nodes)]
+    (ae-inv? ids (s/restart-nodes nodes target crash))
+    {:proof
+   [(l/unfold ae-inv?)
+    (l/rw [restart-nodes-network])
+    (l/exact ae)]}))
+
 (l/deflemma cluster-step-ae
   "Every cluster step keeps ae-inv?."
   [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [a s/Action]]
@@ -1973,7 +2139,8 @@
     {:proof
    [(l/obtain (or same [target step addressed stepped]) := (cluster-step-cases w nodes a))
     [(l/rw [same]) (l/exact ae)]
-    [(l/rw [stepped]) (l/exact (step-nodes-ae w ids nodes target step inv ae addressed))]]}))
+    [(l/rw [stepped step-and-restart-result])
+     (l/exact (restart-nodes-ae ids _ target _ (step-nodes-ae w ids nodes target step inv ae addressed)))]]}))
 
 (l/deflemma boot-ae
   "The booted cluster has sent nothing."

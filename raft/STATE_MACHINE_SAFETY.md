@@ -162,8 +162,8 @@ This makes the hard cases simple to describe:
 
 - **A lost message** is one that `actions` never delivers.
 - **A late or repeated message** is one that it delivers later, or again. Messages are never deleted.
-- **A crash** keeps only the first few disk writes and messages of the step. The memory is then read back from
-  the disk.
+- **A crash** keeps only the first few disk writes and messages of the step. The server then starts again from its
+  disk with the real `core/restarted`: a follower with the term, vote and log it had saved.
 
 ## How you prove something about any sequence of events
 
@@ -271,9 +271,9 @@ It's all in [membership_safety.jank](proofs/raft/proof/membership_safety.jank). 
 
 | | |
 |---|---|
-| Lemmas (small theorems it's built from) | 326 |
-| Lines, with their statements | about 11,800 |
-| Half of the lemmas have at most | 21 lines |
+| Lemmas (small theorems it's built from) | 339 |
+| Lines, with their statements | about 11,900 |
+| Half of the lemmas have at most | 20 lines |
 | The longest, `mv-dyn-peers` | 372 lines |
 
 ### The end is short
@@ -343,6 +343,11 @@ Each kind of action has to keep all 17 facts. There's a lemma for most of the fa
 `mv-dyn-`: `mv-dyn-kept`, `mv-dyn-complete` and so on. `dyn-mv-inv` puts them together, and it's the best place to start
 reading.
 
+A restart is a step of its own, and one lemma, `restart-dyn-inv`, keeps all 17 facts through it. It's short because the
+facts are about what is on disk and what was sent, and a restart changes neither. What needs care is a leader that
+crashes and comes back as a follower in the same term. It must not vote for someone else in that term, and it doesn't,
+because its vote for itself is on its disk.
+
 The two lemmas with the ideas from [above](#why-raft-keeps-the-promise) are:
 
 - `quorums-meet-one-diff`: majorities of two member lists that differ by one server share a server.
@@ -409,9 +414,6 @@ It's a strong theorem, but it isn't about everything:
   theorems are about that, such as `cluster-commit-liveness`, with fixed members.
 - **It trusts the disk.** After a crash, a server reads back exactly what it last saved. The code that writes and reads
   the files has its own, weaker theorems.
-- **Its restart is a bit different from the real one.** In the model, a server that led before the crash still leads after it.
-  The real one always comes back as a follower (`core/restarted`). That should be safer, but it isn't proved
-  here.
 - **It compares servers at one moment.** It doesn't say that what is committed now is still there later.
 - **It leaves out some messages.** PreVote, TimeoutNow and learners go through `server/handle-ext!`, which isn't in
   this model.

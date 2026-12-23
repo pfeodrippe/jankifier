@@ -948,14 +948,14 @@
     [(l/simp [k1 k2 k3 k4 k5])]]})
 
 (l/deflemma dyn-cluster-step-cases
-  "A dynamic cluster step either leaves nodes unchanged, or is step-nodes of a
-  dyn-addressed? step."
+  "A dynamic cluster step either leaves nodes unchanged, or is a dyn-addressed?
+  step, and a restart if it crashed."
   [[w :world] [nodes [:vec Node]] [a DynAction]]
   (or (= (l/result w (m/dyn-cluster-step nodes a)) nodes)
       (l/exists [target :i32 step Step]
         (and (dyn-addressed? (s/network nodes) target step)
              (= (l/result w (m/dyn-cluster-step nodes a))
-                (l/result w (s/step-nodes nodes target step false))))))
+                (l/result w (s/step-and-restart nodes target step false))))))
   {:proof
    [(l/unfold m/dyn-cluster-step)
     (l/by-cases del (= (:kind a) :deliver))
@@ -1922,7 +1922,8 @@
   "For every t > 0: if G t is empty, lid t = 0; if G t is non-empty, lid t is
   in universe, elected in (base-cfg init (G t) t), never granted a vote to
   anyone else in term t, and every node with id = lid t is in term >= t (and
-  leads with voted-for = lid t while in term t)."
+  while in term t, its vote is its own, and it doesn't campaign: it leads, or it
+  crashed and started again as a follower)."
   [[universe [:vec :i32]] [init [:vec :i32]] [nodes [:vec Node]]
    [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]]]
   (and (= (lid 0) 0)
@@ -1938,7 +1939,7 @@
                          (l/implies (= (:id (:disk y)) (lid t))
                            (and (<= t (:current-term (:disk y)))
                                 (l/implies (= (:current-term (:disk y)) t)
-                                  (and (= (:role (:disk y)) :leader)
+                                  (and (not= (:role (:disk y)) :candidate)
                                        (= (:voted-for (:disk y)) (lid t))))))))))))))
 
 (l/defprop dyn-leaders-ghost?
@@ -4599,26 +4600,6 @@
       [(l/simp [gr tm] :at leader)]]
      [(l/simp [gr] :at leader)]]]}))
 
-(l/deflemma dyn-mv-stays-leader
-  "A leader that stays in its term through a dynamic move still leads."
-  [[universe [:vec :i32]] [init [:vec :i32]] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
-  (l/given [
-    mv (dyn-moving? universe nodes nodes2 x step)
-    leaders (dyn-leaders-ghost? nodes G lid L)
-    sent (dyn-sent-ok? init nodes G lid)
-    snap-sent (dyn-snap-sent-ok? init nodes G lid)
-    ns (es/no-self? (s/network nodes))
-    was (= (:role (:disk x)) :leader)
-    same-t (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))]
-    (= (:role (es/handled-state (:disk x) step)) :leader)
-    {:proof
-   [(l/obtain [not-self not-own-rep] := (dyn-mv-not-own universe init nodes nodes2 x step G lid L mv leaders sent snap-sent ns))
-    (l/obtain [_ [_ all-ok] _ x-in _ _ _ _] := mv)
-    (l/obtain [[_ real _ self] _ _] := (all-ok x x-in))
-    (l/exact (cm/handled-leader-keeps _ step was self real (not-own-rep was)
-               (fn [del rv] (not-self del (by (l/simp [cs/wire? rv]))))
-               same-t))]}))
-
 (l/deflemma dyn-mv-new-leader
   "When x newly becomes :leader of term T in a dynamic move:
     1. T > 0 and (:peers (:disk x)) = active-config init (L x.id).
@@ -4947,7 +4928,7 @@
     (l/have inv0 := inv)
     (l/obtain [grows net-of] := (dyn-mv-net universe nodes nodes2 x step mv))
     (l/obtain [same-id term-up only-new only-old] := (dyn-mv-self universe nodes nodes2 x step mv))
-    (l/obtain [u-nd [same-ids all-ok] [same-ids2 all-ok2] x-in addr _ [after-of _ _] _] := mv0)
+    (l/obtain [u-nd [same-ids all-ok] [same-ids2 all-ok2] x-in addr _ [after-of _ _] later] := mv0)
     (l/obtain [_ gh led leaders chains snaps _ sent snap-sent _ _ _ _ _ _ _ [terms ns _ _]] := inv0)
     (l/have x-in-u (l/in? (:id (:disk x)) universe)
       := (by (l/obtain [[x-md _ _ _] _ _] := (all-ok x x-in))
@@ -4999,13 +4980,13 @@
                           (l/implies (= (:id (:disk y)) (:id (:disk x)))
                             (and (<= t (:current-term (:disk y)))
                                  (l/implies (= (:current-term (:disk y)) t)
-                                   (and (= (:role (:disk y)) :leader)
+                                   (and (not= (:role (:disk y)) :candidate)
                                         (= (:voted-for (:disk y)) (:id (:disk x))))))))
         := (fn [y y-in y-id]
              (by (l/have y-is := (only-new y y-in y-id))
                  (l/obtain [[_ _ _ y-self] _ _] := (all-ok2 y y-in))
                  (l/rw [y-is] :at [y-self :goal])
-                 (l/refine [(by l/omega) (fn [_] [ld2 (by (l/rw [(<- same-id)]) (l/exact (And/left (y-self (Or/inr ld2)))))])]))))
+                 (l/refine [(by l/omega) (fn [_] [(by (l/rw [ld2]) l/decide) (by (l/rw [(<- same-id)]) (l/exact (And/left (y-self (Or/inr ld2)))))])]))))
       (l/by-cases stayed (and (= (:role (:disk x)) :leader)
                               (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x)))))
       ;; Subcase 1a: x stayed leader in term t!
@@ -5109,15 +5090,18 @@
          (l/obtain [le-x eq-x] := (old-term x x-in x-from))
          (l/obtain [x-le t-eq _ _] := (cm/vote-granted (:disk x) (:msg step) m-gr))
          (l/have xt (= (:current-term (:disk x)) t) := (by l/omega))
-         (l/obtain [x-ld x-vf] := (eq-x xt))
+         (l/obtain [_ x-vf] := (eq-x xt))
          (l/have gr-ok (= (core/vote-grant-condition? (:disk x) (:msg step)) true)
            := (by (l/simp [core/handle-request-vote core/reply-vote core/request-vote-granted?] :at m-gr) (l/simp [m-gr])))
          (l/have tm-eq (= (:term (:msg step)) (:current-term (:disk x))) := (by l/omega))
-         (l/obtain [ntk nsub nsubc ncmp nap nrp] := del)
-         (l/have s2-t (= (:current-term (es/handled-state (:disk x) step)) t)
-           := (by (l/simp [es/handled-state ntk nsub nsubc ncmp nap nrp rv core/handle-request-vote core/request-vote-state gr-ok core/vote-advance-state core/vote-next-term tm-eq xt])))
-         (l/have still-ld := (dyn-mv-stays-leader universe init nodes nodes2 x step G lid L mv leaders sent snap-sent ns x-ld (by l/omega)))
-         (l/exact (absurd [still-ld (Eq/symm s2-t)] at-x))]
+         ;; x voted for itself in t, and that is on its disk: a vote it grants is its own
+         (l/obtain [[_ x-real _ _] _ _] := (all-ok x x-in))
+         (l/obtain [_ from-it _ vote] := (cs/grant-spec _ _ gr-ok))
+         (l/simp [core/vote-advance-state tm-eq x-vf] :at vote)
+         (l/obtain (or none for-it) := vote)
+         [(l/exact (absurd (Eq/trans x-from none) x-real))]
+         [(l/rw [is-rep])
+          (l/simp [core/handle-request-vote core/reply-vote from-it for-it])]]
         [(l/rw [is-rep] :at m-ty) (l/rw [cm/ae-reply-type] :at m-ty) (l/simp :at m-ty)]
         [(l/rw [is-rep] :at m-ty) (l/unfold core/handle-install-snapshot core/install-snapshot-reply core/reply-append :at m-ty)
          (l/dsimp :at m-ty) (l/split :at m-ty) [(l/simp :at m-ty)] [(l/simp :at m-ty)]]]]
@@ -5128,9 +5112,16 @@
         (l/rw [same-id] :at y-id)
         (l/obtain [le-x eq-x] := (old-term x x-in y-id))
         (l/refine [(by l/omega) (fn [eq-t] ?_)])
-        (l/obtain [x-ld _] := (eq-x (by l/omega)))
-        (l/have still-ld := (dyn-mv-stays-leader universe init nodes nodes2 x step G lid L mv leaders sent snap-sent ns x-ld (by l/omega)))
-        (l/exact (absurd [still-ld (Eq/symm eq-t)] at-x))]]]]] }))
+        (l/obtain [calm x-vf] := (eq-x (by l/omega)))
+        (l/refine [(es/handled-not-candidate _ step calm (by l/omega)) ?_])
+        ;; the vote it had is still there
+        (l/obtain [[_ x-real _ _] _ _] := (all-ok x x-in))
+        (l/obtain [z z-in [_ [z-id z-vote] _ _]] := (later x x-in))
+        (l/rw [(only-new z z-in z-id)] :at z-vote)
+        (l/obtain (or up [_ (or none kept)]) := z-vote)
+        [l/exfalso l/omega]
+        [(l/exact (absurd (Eq/trans y-id (Eq/trans (Eq/symm x-vf) none)) x-real))]
+        [(l/rw [kept]) (l/exact x-vf)]]]]]]}))
 
 (l/deflemma dyn-handled-stay-cand
   "If es/handled-state leaves a node as :candidate in the same term, it was
@@ -5139,85 +5130,9 @@
   (l/given [is-c (= (:role (es/handled-state d step)) :candidate) same-t (= (:current-term (es/handled-state d step)) (:current-term d))]
     (= (:role d) :candidate)
     {:proof
-   [(l/unfold es/handled-state :at [is-c same-t])
-    (l/by-cases tk (= (:kind step) :tick))
-    [(l/simp [tk] :at [is-c same-t])
-     (l/by-cases ld (= (:role d) :leader))
-     [(l/simp [ld] :at is-c)]
-     [(l/simp [ld core/start-election] :at [is-c same-t])
-      (l/by-cases mem (= (core/member? (:peers d) (:id d)) true))
-      [(l/simp [mem] :at same-t)
-       (l/split :at same-t)
-       [(l/simp [core/become-leader core/become-candidate] :at same-t)]
-       [(l/simp [core/become-candidate] :at same-t)]]
-      [(l/simp [mem] :at is-c) (l/exact is-c)]]]
-    (l/by-cases sub (= (:kind step) :submit))
-    [(l/simp [tk sub] :at is-c)
-     (l/by-cases ld (= (:role d) :leader))
-     [(l/simp [ld core/append-command cs/advance-commit-fields] :at is-c)]
-     [(l/simp [ld] :at is-c) (l/exact is-c)]]
-    (l/by-cases subc (= (:kind step) :submit-client))
-    [(l/simp [tk sub subc] :at is-c)
-     (l/by-cases ld (= (:role d) :leader))
-     [(l/by-cases nr (= (core/new-client-request? d (:client-id step) (:request-id step)) true))
-      [(l/simp [ld nr core/append-client-entry cs/advance-commit-fields] :at is-c)]
-      [(l/simp [ld nr] :at is-c)]]
-     [(l/simp [ld] :at is-c) (l/exact is-c)]]
-    (l/by-cases cmp (= (:kind step) :compact))
-    [(l/simp [tk sub subc cmp] :at is-c)
-     (l/obtain [_ _ _ rq _] := (cs/compact-keeps d (:compact-index step)))
-     (l/rw [rq] :at is-c) (l/exact is-c)]
-    (l/by-cases ap (= (:kind step) :add-peer))
-    [(l/simp [tk sub subc cmp ap] :at is-c)
-     (l/by-cases can (= (core/can-add-peer? d (:peer step)) true))
-     [(l/obtain [_ ld2 _] := (cm/can-add-peer-leader d (:peer step) can)) (l/simp [can ld2] :at is-c)]
-     [(l/simp [can] :at is-c) (l/exact is-c)]]
-    (l/by-cases rp (= (:kind step) :remove-peer))
-    [(l/simp [tk sub subc cmp ap rp] :at is-c)
-     (l/by-cases can (= (core/can-remove-peer? d (:peer step)) true))
-     [(l/obtain [_ ld2 _] := (cm/can-remove-peer-leader d (:peer step) can)) (l/simp [can ld2] :at is-c)]
-     [(l/simp [can] :at is-c) (l/exact is-c)]]
-    (l/simp [tk sub subc cmp ap rp] :at [is-c same-t])
-    (l/by-cases rv (= (:type (:msg step)) :request-vote))
-    [(l/simp [rv core/handle-request-vote core/request-vote-state] :at is-c)
-     (l/by-cases gr (= (core/vote-grant-condition? d (:msg step)) true))
-     [(l/simp [gr] :at is-c)]
-     [(l/simp [gr core/vote-advance-state core/vote-next-term] :at is-c)
-      (l/by-cases adv (< (:current-term d) (:term (:msg step))))
-      [(l/simp [adv] :at is-c)] [(l/simp [adv] :at is-c) (l/exact is-c)]]]
-    (l/by-cases vr (= (:type (:msg step)) :request-vote-response))
-    [(l/simp [rv vr core/handle-vote-response core/vote-response-state core/step-down] :at is-c)
-     (l/by-cases nw (< (:current-term d) (:term (:msg step))))
-     [(l/simp [nw] :at is-c)]
-     [(l/simp [nw] :at is-c)
-      (l/by-cases el (= (core/vote-response-eligible? d (:term (:msg step)) (:granted (:msg step))) true))
-      [(l/by-cases mem (= (core/member? (:peers d) (:from (:msg step))) true))
-       [(l/by-cases maj (= (core/majority? (:peers d) (core/add-vote (:votes d) (:from (:msg step)))) true))
-        [(l/simp [el mem maj core/become-leader] :at is-c)]
-        [(l/simp [el mem maj] :at is-c) (l/exact is-c)]]
-       [(l/simp [el mem] :at is-c) (l/exact is-c)]]
-      [(l/simp [el] :at is-c) (l/exact is-c)]]]
-    (l/by-cases ae (= (:type (:msg step)) :append-entries))
-    [(l/simp [rv vr ae core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state] :at is-c)
-     (l/by-cases old (< (:term (:msg step)) (:current-term d))) [(l/simp [old] :at is-c) (l/exact is-c)] [(l/simp [old] :at is-c)]]
-    (l/by-cases ar (= (:type (:msg step)) :append-entries-response))
-    [(l/simp [rv vr ae ar core/handle-append-response core/append-response-state] :at is-c)
-     (l/by-cases nw (< (:current-term d) (:term (:msg step))))
-     [(l/simp [nw] :at is-c)]
-     [(l/simp [nw] :at is-c)
-      (l/by-cases ld (= (:role d) :leader))
-      [(l/simp [ld] :at is-c)
-       (l/split :at is-c)
-       [(l/simp :at is-c)]
-       [(l/split :at is-c)
-        [(l/rw [(And/left (cs/advance-commit-fields _))] :at is-c)
-         (l/simp :at is-c)]
-        [(l/simp :at is-c)]]]
-      [(l/simp [ld] :at is-c) (l/exact is-c)]]]
-    (l/by-cases is (= (:type (:msg step)) :install-snapshot))
-    [(l/simp [rv vr ae ar is core/handle-install-snapshot core/install-snapshot-state] :at is-c)
-     (l/by-cases old (< (:term (:msg step)) (:current-term d))) [(l/simp [old] :at is-c) (l/exact is-c)] [(l/simp [old] :at is-c)]]
-    [(l/simp [rv vr ae ar is] :at is-c) (l/exact is-c)]]}))
+   [(l/by-cases cand (= (:role d) :candidate))
+    [(l/exact cand)]
+    [(l/exact (absurd is-c (es/handled-not-candidate d step cand same-t)))]]}))
 
 (l/deflemma can-remove-nonempty
   "A removable peer leaves a non-empty configuration."
@@ -8682,22 +8597,21 @@
     (l/exact [base2 gh2 led2 leaders2 chains2 snaps2 peers2 sent2 snap-sent2 acks2
               kept2 comp2 granted2 asked2 matches2 commits2 terms2])]}))
 
-(l/deflemma dyn-cluster-step-inv
-  "Every dynamic cluster step keeps dyn-inv? (with cap + 1), for updated ghosts."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [a DynAction]]
+(l/deflemma dyn-step-nodes-inv
+  "step-nodes of a dyn-addressed? step keeps dyn-inv? (with cap + 1), for updated
+  ghosts."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [target :i32] [step Step]]
   (l/given [
     u-nd (l/nodup? universe)
     init-val (valid-cfg? init)
-    small (< (+ cap 1) 2147483647)]
+    small (< (+ cap 1) 2147483647)
+    addr (dyn-addressed? (s/network nodes) target step)]
     (l/forall [[G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
     (l/given [inv (dyn-inv? universe init cap nodes G lid L)]
     (l/exists [G2 [:fn :nat [:vec Entry]] lid2 [:fn :nat :i32] L2 [:fn :i32 [:vec Entry]]]
-    (dyn-inv? universe init (+ cap 1) (l/result w (m/dyn-cluster-step nodes a)) G2 lid2 L2))))
+    (dyn-inv? universe init (+ cap 1) (l/result w (s/step-nodes nodes target step false)) G2 lid2 L2))))
     {:proof
-   [(l/obtain (or same [target step addr stepped]) := (dyn-cluster-step-cases w nodes a))
-    [(l/rw [same]) (l/exact [G lid L (dyn-inv-cap-mono universe init cap nodes G lid L inv)])]
-    (l/rw [stepped])
-    (l/have base := (And/left inv))
+   [(l/have base := (And/left inv))
     (l/obtain (or same2 [x x-in is-target not-quiet moved])
       := (dyn-step-nodes-view w universe nodes target step u-nd base))
     [(l/rw [same2]) (l/exact [G lid L (dyn-inv-cap-mono universe init cap nodes G lid L inv)])]
@@ -8712,6 +8626,191 @@
               (dyn-L-after L G (:disk x) step)
               (dyn-mv-inv universe init cap nodes _ x step G _ lid _ L _ init-val mv small inv
                 (fn [_] rfl) (fn [_] rfl) (fn [_] rfl))])]}))
+
+;; ---------------------------------------------------------------------------
+;; A restart keeps the invariant: it is about what is on disk and what was sent.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma restart-dyn-base
+  "A restart keeps the base invariant."
+  [[universe [:vec :i32]] [nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [base (dyn-base-inv? universe nodes)]
+    (dyn-base-inv? universe (s/restart-nodes nodes target crash))
+    {:proof
+   [(l/obtain [same-ids all-ok] := base)
+    (l/refine [?_ (fn [y y-in] ?_)])
+    [(l/rw [(ss/restart-nodes-ids nodes target crash (fn [n n-in] (And/left (all-ok n n-in))))])
+     (l/exact same-ids)]
+    (l/rw [ss/restart-nodes-network])
+    (l/obtain [x x-in (or stayed again)] := (ss/restart-nodes-image nodes target crash y y-in))
+    [(l/subst stayed) (l/exact (all-ok _ x-in))]
+    [(l/subst again)
+     (l/obtain [inv sent _] := (all-ok x x-in))
+     (l/exact [(cs/restart-node-inv x inv) sent (dyn-good-follower _ _ rfl)])]]}))
+
+(l/deflemma restart-dyn-ghost-ok
+  "A restart keeps the ghost logs well-formed."
+  [[init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [target :i32] [crash :bool] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]]]
+  (l/given [ghost (dyn-ghost-ok? init cap nodes G lid)]
+    (dyn-ghost-ok? init cap (s/restart-nodes nodes target crash) G lid)
+    {:proof
+   [(l/unfold dyn-ghost-ok? cfg-entry-ok? dyn-committed?)
+    (l/rw [ss/restart-nodes-network])
+    (l/exact ghost)]}))
+
+(l/deflemma restart-dyn-commit-ok
+  "A restart leaves a committed position committed."
+  [[init [:vec :i32]] [nodes [:vec Node]] [target :i32] [crash :bool] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [t :nat] [xs [:vec Entry]] [c :i32]]
+  (l/given [ok (dyn-commit-ok? init nodes G lid t xs c)]
+    (dyn-commit-ok? init (s/restart-nodes nodes target crash) G lid t xs c)
+    {:proof
+   [(l/unfold dyn-commit-ok? dyn-committed?)
+    (l/rw [ss/restart-nodes-network])
+    (l/exact ok)]}))
+
+(l/deflemma restart-dyn-blocked
+  "A restart leaves a blocked position blocked."
+  [[init [:vec :i32]] [nodes [:vec Node]] [target :i32] [crash :bool] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [t :nat] [k :nat]]
+  (l/given [blocked (dyn-blocked? init nodes G lid t k)]
+    (dyn-blocked? init (s/restart-nodes nodes target crash) G lid t k)
+    {:proof
+   [(l/obtain [b blocking each] := blocked)
+    (l/unfold dyn-blocked?)
+    (l/rw [ss/restart-nodes-network])
+    (l/exact [b blocking (fn [w w-in] [(cm/restart-past nodes target crash w t (And/left (each w w-in)))
+                                       (And/right (each w w-in))])])]}))
+
+(l/deflemma restart-dyn-settled
+  "A restart leaves a settled position settled."
+  [[init [:vec :i32]] [nodes [:vec Node]] [target :i32] [crash :bool] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [xs [:vec Entry]] [t :nat] [k :nat]]
+  (l/given [settled (dyn-settled? init nodes G lid xs t k)]
+    (dyn-settled? init (s/restart-nodes nodes target crash) G lid xs t k)
+    {:proof
+   [(l/obtain (or holds blocked) := settled)
+    [(l/exact (Or/inl holds))]
+    [(l/exact (Or/inr (restart-dyn-blocked init nodes target crash G lid t k blocked)))]]}))
+
+(l/deflemma restart-dyn-inv
+  "A restart keeps the 17 facts of dyn-inv?, for the same ghosts. A node that
+  starts again is a follower with the disk it had, so what they say of leaders
+  and candidates no longer speaks of it."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [target :i32] [crash :bool] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
+  (l/given [inv (dyn-inv? universe init cap nodes G lid L)]
+    (dyn-inv? universe init cap (s/restart-nodes nodes target crash) G lid L)
+    {:proof
+   [(l/obtain [base ghost [lid-zero led] leaders [node-chains ghost-chains] snaps peers sent snap-sent acks
+               kept complete granted asked matched-all commits [terms no-self bounded answered]]
+      := inv)
+    (l/have from := (ss/restart-nodes-image nodes target crash))
+    (l/have commit-ok := (restart-dyn-commit-ok init nodes target crash G lid))
+    (l/have settled := (restart-dyn-settled init nodes target crash G lid))
+    (l/have not-leader (l/forall [n Node] (not= (:role (:disk (c/restart-node n))) :leader))
+      :by [(l/intro n) (l/simp [c/restart-node core/restarted])])
+    (l/have not-candidate (l/forall [n Node] (not= (:role (:disk (c/restart-node n))) :candidate))
+      :by [(l/intro n) (l/simp [c/restart-node core/restarted])])
+    (l/refine [(restart-dyn-base universe nodes target crash base)
+               (restart-dyn-ghost-ok init cap nodes target crash G lid ghost)
+               [lid-zero (fn [t pos] [(And/left (led t pos)) (fn [long] ?_)])]
+               ?_ [?_ ghost-chains] ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ (cm/restart-asked nodes target crash asked)
+               ?_ ?_ [(cm/restart-terms nodes target crash terms) ?_ ?_ ?_]])
+    ;; dyn-ghost-led?
+    [(l/obtain [in-universe elected no-other held] := ((And/right (led t pos)) long))
+     (l/rw [ss/restart-nodes-network])
+     (l/refine [in-universe elected no-other (fn [y y-in y-is-lid] ?_)])
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (held _ x-in y-is-lid))]
+     [(l/subst again)
+      (l/obtain [up in-term] := (held x x-in y-is-lid))
+      (l/exact [up (fn [same] [(not-candidate x) (And/right (in-term same))])])]]
+    ;; dyn-leaders-ghost?
+    [(l/intro y y-in leader)
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (leaders _ x-in leader))]
+     [(l/subst again) (l/exact (absurd leader (not-leader x)))]]
+    ;; dyn-chains?
+    [(l/intro y y-in)
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (node-chains _ x-in))]
+     [(l/subst again) (l/exact (node-chains x x-in))]]
+    ;; dyn-snaps-ok?
+    [(l/intro y y-in)
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (snaps _ x-in))]
+     [(l/subst again) (l/exact (snaps x x-in))]]
+    ;; dyn-peers-ok?
+    [(l/intro y y-in)
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (peers _ x-in))]
+     [(l/subst again)
+      (l/obtain [active snap-config _ valid] := (peers x x-in))
+      (l/exact [active snap-config (fn [_] rfl) valid])]]
+    ;; dyn-sent-ok?
+    [(l/intro m m-in is-ae)
+     (l/rw [ss/restart-nodes-network] :at m-in)
+     (l/obtain [pos long from-lid entries prev frag ok] := (sent m m-in is-ae))
+     (l/exact [pos long from-lid entries prev frag (commit-ok _ _ _ ok)])]
+    ;; dyn-snap-sent-ok?
+    [(l/intro m m-in is-snap)
+     (l/rw [ss/restart-nodes-network] :at m-in)
+     (l/obtain [pos long from-lid low inside entry term commands config valid ok] := (snap-sent m m-in is-snap))
+     (l/exact [pos long from-lid low inside entry term commands config valid (commit-ok _ _ _ ok)])]
+    ;; dyn-acks-ok?
+    [(l/unfold dyn-acks-ok?) (l/rw [ss/restart-nodes-network]) (l/exact acks)]
+    ;; dyn-kept?
+    [(l/intro y y-in t k one own acked)
+     (l/rw [ss/restart-nodes-network] :at acked)
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (settled _ _ _ (kept _ x-in t k one own acked)))]
+     [(l/subst again) (l/exact (settled _ _ _ (kept x x-in t k one own acked)))]]
+    ;; dyn-complete?
+    [(l/exact (fn [t u k one before long own] (settled _ _ _ (complete t u k one before long own))))]
+    ;; dyn-granted-ok?
+    [(l/intro g g-in is-vote yes t k one before own acked)
+     (l/rw [ss/restart-nodes-network] :at [g-in acked])
+     (l/obtain (or blocked passed) := (granted g g-in is-vote yes t k one before own acked))
+     [(l/exact (Or/inl (restart-dyn-blocked init nodes target crash G lid t k blocked)))]
+     (l/refine (Or/inr (fn [y y-in y-is-to cand same-term] ?_)))
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (passed _ x-in y-is-to cand same-term))]
+     [(l/subst again) (l/exact (absurd cand (not-candidate x)))]]
+    ;; dyn-matches-ok?
+    [(l/intro y y-in leader)
+     (l/rw [ss/restart-nodes-network])
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (matched-all _ x-in leader))]
+     [(l/subst again) (l/exact (absurd leader (not-leader x)))]]
+    ;; dyn-commits-ok?
+    [(l/intro y y-in)
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (commit-ok _ _ _ (commits _ x-in)))]
+     [(l/subst again) (l/exact (commit-ok _ _ _ (commits x x-in)))]]
+    ;; dyn-terms-ok?
+    [(l/rw [ss/restart-nodes-network]) (l/exact no-self)]
+    [(l/intro y y-in)
+     (l/obtain [x x-in (or stayed again)] := (from y y-in))
+     [(l/subst stayed) (l/exact (bounded _ x-in))]
+     [(l/subst again)
+      (l/exact [(And/left (bounded x x-in)) (fn [cand] (absurd cand (not-candidate x)))])]]
+    [(l/rw [ss/restart-nodes-network]) (l/exact answered)]]}))
+
+(l/deflemma dyn-cluster-step-inv
+  "Every dynamic cluster step keeps dyn-inv? (with cap + 1), for updated ghosts."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [a DynAction]]
+  (l/given [
+    u-nd (l/nodup? universe)
+    init-val (valid-cfg? init)
+    small (< (+ cap 1) 2147483647)]
+    (l/forall [[G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
+    (l/given [inv (dyn-inv? universe init cap nodes G lid L)]
+    (l/exists [G2 [:fn :nat [:vec Entry]] lid2 [:fn :nat :i32] L2 [:fn :i32 [:vec Entry]]]
+    (dyn-inv? universe init (+ cap 1) (l/result w (m/dyn-cluster-step nodes a)) G2 lid2 L2))))
+    {:proof
+   [(l/obtain (or same [target step addr stepped]) := (dyn-cluster-step-cases w nodes a))
+    [(l/rw [same]) (l/exact [G lid L (dyn-inv-cap-mono universe init cap nodes G lid L inv)])]
+    (l/obtain [G2 lid2 L2 inv2] :=
+      (dyn-step-nodes-inv w universe init cap nodes target step u-nd init-val small addr G lid L inv))
+    (l/rw [stepped ss/step-and-restart-result])
+    (l/exact [G2 lid2 L2 (restart-dyn-inv universe init (+ cap 1) _ _ _ G2 lid2 L2 inv2)])]}))
 
 (l/deflemma run-dyn-cluster-inv
   "Every dynamic cluster run of fewer than i32max actions satisfies dyn-inv?
