@@ -10139,16 +10139,6 @@
 (declare tactic->lean)
 (declare proof-body)
 
-(defn case->lean [c env]
-  (let [case-name (second c)
-        binders (nth c 2)
-        body (rest (rest (rest c)))
-        b (into (:bound env) binders)
-        [body-s _] (tactics->lean body (assoc env :bound b))]
-    (str "| " (lean-ident (name case-name)) " "
-         (join-str " " (map (fn [x] (lean-ident (name x))) binders))
-         " =>\n" (indent-block body-s 2))))
-
 (declare tactic->lean)
 
 ;; ---------------------------------------------------------------------------
@@ -10365,13 +10355,47 @@
          (if (seq binders) (str " " (join-str " " (map (fn [x] (lean-ident (name x))) binders))) "")
          " =>\n" (indent-block (steps->lean steps env2) 2))))
 
+(defn cases-head
+  "What stands before the branches of a :cases-of, :induction-of or :induction step
+  with `args`, and the branches."
+  [opn args env]
+  (cond
+    (= opn "cases-of") [(str "cases " (term->lean (first args) env)) (rest args)]
+    (= opn "induction-of")
+      (let [[target gen & branches] args]
+        [(str "induction " (term->lean target env)
+              (if (seq gen)
+                (str " generalizing " (join-str " " (map (fn [x] (lean-ident (name x))) gen)))
+                ""))
+         branches])
+    :else
+      (let [[vars f & branches] args
+            by (proof-name f env)
+            vars (if (vector? vars) vars [vars])]
+        [(str "induction " (join-str ", " (map (fn [v] (proof-name v env)) vars)) " using "
+              (if (contains? #{"List.rec" "List.recOn" "Nat.rec" "Nat.recOn"} by)
+                by
+                (str by ".induct")))
+         branches])))
+
 (defn branches->lean
-  "`head`, a cases or an induction, with its case branches. Without any, every
+  "A :cases-of, :induction-of or :induction step with its branches. Without any, every
   case is a goal for the steps after it."
-  [head branches env]
-  (apply str head
-         (if (or (empty? branches) (deref open-cases?)) "" " with")
-         (map (fn [b] (str "\n" (branch->lean b env))) branches)))
+  [opn args env]
+  (let [[head branches] (cases-head opn args env)]
+    (apply str head
+           (if (or (empty? branches) (deref open-cases?)) "" " with")
+           (map (fn [b] (str "\n" (branch->lean b env))) branches))))
+
+(defn goal->lean
+  "The steps for one goal: a Lean bullet."
+  [steps env]
+  (str "·" (subs (indent-block (steps->lean steps env) 2) 1)))
+
+(defn test-head
+  "`by_cases h : test`, which `if` and `when` start with."
+  [[h test] env]
+  (str "by_cases " (lean-ident (name h)) " : " (expr->lean test env)))
 
 (defn one-line-step*
   "A step (or a vector of steps) on one line, for <;> and first, and the
@@ -10482,20 +10506,14 @@
                                                 (rule->lean a env)))
                                             (first args)))
               (location->lean (second args) env)) env]
-      (= opn "cases-of")
-        [(branches->lean (str "cases " (term->lean (first args) env)) (rest args) env) env]
-      (= opn "induction-of")
-        (let [target (nth args 0)
-              gen (nth args 1)]
-          [(branches->lean
-             (str "induction " (term->lean target env)
-                  (if (seq gen) (str " generalizing " (join-str " " (map (fn [x] (lean-ident (name x))) gen))) ""))
-             (drop 2 args)
-             env)
-           env])
-      (= opn "by-cases-plain")
-        [(str "by_cases " (lean-ident (name (first args))) " : " (expr->lean (second args) env))
-         (assoc env :bound (conj (:bound env) (first args)))]
+      (contains? #{"cases-of" "induction-of" "induction"} opn)
+        [(branches->lean opn args env) env]
+      ;; Its steps after it (when), and all the ones after both, know the test by name.
+      (or (= opn "if") (= opn "when"))
+        (let [env2 (assoc env :bound (conj (:bound env) (first args)))]
+          [(join-str "\n" (cons (test-head args env)
+                                (map (fn [steps] (goal->lean steps env2)) (drop 2 args))))
+           env2])
       (= opn "split-at-plain") [(str "split" (location->lean (first args) env)) env]
       (= opn "left") ["left" env]
       (= opn "right") ["right" env]
@@ -10529,9 +10547,7 @@
         (cond
           (nil? f) (recur (rest fs) e acc)
           ;; A nested vector is one goal's branch: a Lean bullet.
-          (vector? f)
-            (let [body (steps->lean f e)]
-              (recur (rest fs) e (conj acc (str "·" (subs (indent-block body 2) 1)))))
+          (vector? f) (recur (rest fs) e (conj acc (goal->lean f e)))
           :else
             (do
               (when-let [loc (:jank2lean/loc (meta f))]
@@ -10647,16 +10663,6 @@
         [(str "rw [" (join-str ", " (map (fn [a] (expr->lean a env)) args)) "] at *")
          env]
 
-      (= opn "by-cases-with")
-        (let [h (first args)
-              prop (second args)
-              env2 (assoc env :bound (conj (:bound env) h))
-              [yes _] (proof-body (nth args 2) env2)
-              [no _] (proof-body (nth args 3) env2)]
-          [(str "by_cases " (lean-ident (name h)) " : " (expr->lean prop env) "\n"
-                "·\n" (indent-block yes 2) "\n"
-                "·\n" (indent-block no 2)) env2])
-
       (= opn "exists-witness")
         (let [ty (first args)
               witness (second args)
@@ -10665,13 +10671,6 @@
                        (str " [" (join-str ", " (map (fn [a] (simp-arg a env)) lemmas)) "]")
                        "")]
           [(str "first | exact ⟨(" (expr->lean witness env ty) "), by simp" simp-s "⟩ | skip") env])
-
-      (= opn "by-cases")
-        (let [h (first args)
-              prop (second args)
-              [body _] (proof-body (nth args 2) (assoc env :bound (conj (:bound env) h)))]
-          [(str "by_cases " (lean-ident (name h)) " : " (expr->lean prop env)
-                " <;> (" (str/replace body "\n" "; ") ")") env])
 
       (= opn "simp")
         [(str "simp [" (join-str ", " (map (fn [a] (simp-arg a env)) args)) "]")
@@ -10746,21 +10745,6 @@
           [(str "rcases " (proof-name hyp env) " with "
                 (join-str " | " (map pattern->lean pats)))
            (assoc env :bound (into (:bound env) introduced))])
-
-      (= opn "induction")
-        (let [vars (first args)
-              fname (second args)
-              cases (rest (rest args))
-              var-s (if (vector? vars)
-                      (join-str ", " (map (fn [v] (proof-name v env)) vars))
-                      (proof-name vars env))
-              fn-base (proof-name fname env)
-          fn-s (if (or (= fn-base "List.rec") (= fn-base "List.recOn")
-                       (= fn-base "Nat.rec") (= fn-base "Nat.recOn"))
-                 fn-base (str fn-base ".induct"))]
-          [(str "induction " var-s " using " fn-s " with\n"
-                (join-str "\n" (map (fn [c] (case->lean c env)) cases)))
-           env])
 
       :else
         (unsupported! (str "proof tactic " opn)))))
@@ -10844,6 +10828,16 @@
       (assoc r :diagnostics (mapv (fn [d] (if (:jank-name d) d (merge at d)))
                                   (:diagnostics r))))))
 
+(defonce attempts (atom {}))
+
+(defn record-attempt!
+  "Note what came out of checking theorem `qname`, if it isn't what came out last."
+  [qname r]
+  (let [attempt (select-keys r [:status :reason :diagnostics :dependencies])
+        tried (get (deref attempts) qname [])]
+    (when (not= (dissoc attempt :dependencies) (dissoc (peek tried) :dependencies))
+      (swap! attempts assoc qname (conj (vec (take-last 99 tried)) attempt)))))
+
 (defn check-named-alone!
   [t]
   (let [prev (deref current-check-name)
@@ -10861,6 +10855,7 @@
               (finally
                 (reset! current-check-name prev)))]
       (swap! named-results assoc (:name t) r)
+      (record-attempt! (:name t) r)
       (when (= :ok (:status r))
         (swap! named-checked-snapshots assoc (:name t) (dep-snapshot (:dependencies r))))
       r)))
@@ -11116,6 +11111,81 @@
                            :goal (render-jank (:goal g) names)})
                         (parse-goals (:message d))))
                  ds))))
+
+(defn shown-goal
+  "A goal as Lean shows it, {:case :hyps :goal} with jank names."
+  [text names]
+  (let [g (goal-block text)]
+    {:case (:case g)
+     :hyps (mapv (fn [h] (render-jank h names)) (:hyps g))
+     :goal (when (:goal g) (render-jank (:goal g) names))}))
+
+(defn shown-errors
+  "The errors of a result, each with its place and its message in jank names."
+  [{:keys [diagnostics dependencies]} stmt]
+  (let [names (jank-name-map dependencies stmt)]
+    (mapv (fn [d] {:step (:jank-step d) :line (:jank-line d)
+                   :message (render-jank (str (:message d)) names)})
+          (filter error? diagnostics))))
+
+(defn error-place [d]
+  (select-keys d [:jank-file :jank-line :jank-col]))
+
+(defn left-after
+  "The goals left when Lean's step `s` ran after others left `goals`. An induction's
+  case is a step too, on a goal that no step left: it comes from the induction."
+  [goals s]
+  (let [given (map :goal (:before s))
+        mine? (fn [g] (some (fn [x] (= x g)) given))]
+    (if (some mine? goals)
+      (vec (concat (remove mine? goals) (:after s)))
+      (vec (concat goals given)))))
+
+(defn whole-steps
+  "Lean's `steps` as the steps that the proof has: one that is several in Lean is one,
+  and one that ran on several goals is there for each of them."
+  [steps]
+  (let [in-lean (juxt :line :column)
+        same-step? (fn [s m] (and (= (error-place s) (error-place m))
+                                  (not (contains? (:parts m) (in-lean s)))))]
+    (reduce (fn [done s]
+              (if-let [i (last (keep-indexed (fn [i m] (when (same-step? s m) i)) done))]
+                (update done i (fn [m] (-> m
+                                           (update :after left-after s)
+                                           (update :parts conj (in-lean s)))))
+                (conj done (assoc s :parts #{(in-lean s)}))))
+            [] steps)))
+
+(defn steps-of
+  "What each step of theorem `t`'s proof did, in the order they ran: {:name :status
+  :steps [{:step :line :col :end :before [goal ..] :after [goal ..] :errors [..]} ..]}.
+  A step that jank2lean added, which names what the theorem is about, has no :step."
+  [t]
+  (let [r ((deref call-alone-fn)
+           (fn []
+             (try
+               (reset! wanted-steps? true)
+               (check-named! t)
+               (finally (reset! wanted-steps? false)))))
+        names (jank-name-map (:dependencies r) (:stmt t))
+        errors (group-by error-place (filter error? (:diagnostics r)))]
+    {:name (:name t)
+     :status (:status r)
+     :steps (mapv (fn [s]
+                    {:step (:jank-step s) :line (:jank-line s) :col (:jank-col s) :end (:jank-end s)
+                     :before (mapv (fn [g] (shown-goal (:goal g) names)) (:before s))
+                     :after (mapv (fn [g] (shown-goal g names)) (:after s))
+                     :errors (when (:jank-step s)
+                               (mapv (fn [d] (render-jank (str (:message d)) names))
+                                     (get errors (error-place s))))})
+                  (whole-steps (:steps r)))
+     :errors (shown-errors r (:stmt t))}))
+
+(defn attempts-of
+  "What came out each time theorem `t` was checked in this process, oldest first."
+  [t]
+  (mapv (fn [r] {:status (:status r) :errors (shown-errors r (:stmt t))})
+        (get (deref attempts) (:name t))))
 
 (defn model-of
   "The Lean model of the jank function `sym` (resolved in namespace `ctx`):
@@ -12896,43 +12966,25 @@
                             [proof-s _] (proof-body proof e2)
                             steps-start (- end-line (count-newlines proof-s))]
                         (nth (collect-step-spans sub-forms e2 steps-start (inc depth)) 2))
-                    ;; (by-cases-with h prop yes no)
-                    (= opn "by-cases-with")
-                      (let [h (first args)
-                            prop (second args)
-                            e-br (assoc e :bound (conj (:bound e) h))
-                            yes (nth args 2)
-                            no (nth args 3)
-                            [yes-s _] (proof-body yes e-br)
-                            hdr-nl (count-newlines (str "by_cases " (lean-ident (name h)) " : " (expr->lean prop e)))
-                            yes-start (+ cur hdr-nl 2)
-                            yes-forms (if (vector? yes) yes [yes])
-                            no-start (+ yes-start (count-newlines yes-s) 2)
-                            no-forms (if (vector? no) no [no])]
-                        (into (nth (collect-step-spans yes-forms e-br yes-start (inc depth)) 2)
-                              (nth (collect-step-spans no-forms e-br no-start (inc depth)) 2)))
-                    ;; (cases x (:ctor [b] step ...) ...) / (induction x ... (:ctor [b] step ...) ...)
-                    (or (= opn "cases-of") (= opn "induction-of"))
-                      (let [branches (if (= opn "cases-of") (rest args) (drop 2 args))
-                            hdr-str (if (= opn "cases-of")
-                                      (str "cases " (term->lean (first args) e) " with")
-                                      (let [gen (nth args 1)]
-                                        (str "induction " (term->lean (first args) e)
-                                             (if (seq gen)
-                                               (str " generalizing " (join-str " " (map (fn [x] (lean-ident (name x))) gen)))
-                                               "")
-                                             " with")))
-                            b-start (+ cur (count-newlines hdr-str) 1)]
-                        (loop [bs branches line b-start acc []]
-                          (if (empty? bs)
-                            acc
-                            (let [b (first bs)
-                                  binders (nth b 2)
-                                  b-steps (drop 3 b)
-                                  b-env (assoc e :bound (into (:bound e) binders))
-                                  b-str (branch->lean b e)
-                                  [_ _ b-spans] (collect-step-spans b-steps b-env (+ line 1) (inc depth))]
-                              (recur (rest bs) (+ line (count-newlines b-str) 1) (into acc b-spans))))))
+                    ;; (if [h test] yes no), (when [h test] yes): the bullets come one by one
+                    (or (= opn "if") (= opn "when"))
+                      (let [e-br (assoc e :bound (conj (:bound e) (first args)))]
+                        (second
+                          (reduce (fn [[line acc] steps]
+                                    [(+ line (count-newlines (goal->lean steps e-br)) 1)
+                                     (into acc (nth (collect-step-spans steps e-br line (inc depth)) 2))])
+                                  [(+ cur (count-newlines (test-head args e)) 1) []]
+                                  (drop 2 args))))
+                    ;; The branches of a cases or an induction
+                    (contains? #{"cases-of" "induction-of" "induction"} opn)
+                      (let [[head branches] (cases-head opn args e)]
+                        (second
+                          (reduce (fn [[line acc] b]
+                                    (let [b-env (assoc e :bound (into (:bound e) (nth b 2)))]
+                                      [(+ line (count-newlines (branch->lean b e)) 1)
+                                       (into acc (nth (collect-step-spans (drop 3 b) b-env (+ line 1) (inc depth)) 2))]))
+                                  [(+ cur (count-newlines head) 1) []]
+                                  branches)))
                     :else [])]
               (recur (rest fs) e2 (+ end-line 1) (into spans child-spans))))))))
 
@@ -13146,6 +13198,7 @@
                        (when jline {:jank-line jline})
                        (when jcol {:jank-col jcol})
                        (when (:step step-loc) {:jank-step (:step step-loc)})
+                       (when (:end step-loc) {:jank-end (:end step-loc)})
                        (when (seq refs) {:jank-refs refs}))))))
       diags)))
 
@@ -13504,7 +13557,7 @@
                                     :model-source model-source :dependencies deps})
               cache-key (str worker "|" (if trust-native? "native|" "std|") (name model-source) "|"
                              (pr-str (imports->vector imports)) "|" body-core)
-              cached (get (deref check-cache) cache-key)]
+              cached (when-not (deref wanted-steps?) (get (deref check-cache) cache-key))]
           (cond
             ;; A construct the proof translator rejected used to become a
             ;; silent "0" in the proof; report it instead.
@@ -13576,7 +13629,7 @@
                   diags (if (= status :error)
                           (located (:diagnostics parsed))
                           (:diagnostics parsed))
-                  steps (when (and (= status :error) (deref wanted-steps?))
+                  steps (when (and (deref wanted-steps?) (not (str/starts-with? response "error:")))
                           (located (map (fn [s] (assoc s :message ""))
                                         (read-string ((deref steps-fn) request)))))
                   cls (classify-reason status diags)
@@ -13613,8 +13666,7 @@
                             :cached (some? known)
                             :elapsed-ms (elapsed-ms start)}
                            cls)
-                  r (if (= status :error) (assoc r :source source) r)
-                  r (if steps (assoc r :steps steps) r)]
+                  r (if (= status :error) (assoc r :source source) r)]
               ;; B0: one timing line per fresh check, printed before the
               ;; caller's result line (tools/timing.py pairs them).
               (when (and (deref print-check-times?) (nil? known))
@@ -13629,7 +13681,7 @@
                 (register-theorem!
                   id ctx theorem proof imports context deps
                   (fn [] (prove-runtime-with-imports! imports context theorem proof ctx allowed))))
-              r)))))))
+              (if steps (assoc r :steps steps) r))))))))
     (catch cpp/jank.runtime.object_ref e
       (error-map [] (str "jank exception during model generation: "
                          (or (ex-message e) (pr-str e)))))

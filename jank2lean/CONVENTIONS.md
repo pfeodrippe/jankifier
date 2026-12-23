@@ -30,6 +30,7 @@ Follow these strictly on every change.
   - Inner expression binders (`l/forall`, `l/exists`, `l/obtain`, `l/given`, `let`, `loop`) stay flat like Clojure's `let`.
 - **Options are ALWAYS one optional trailing map:** `{:proof [...] :by ... :uses [...] :trust ...}` (omitted when `l/auto` closes the goal).
   - Flattened keyword options (`:proof [...]` outside a map) and `:given`/`:when`/`:pre` keyword syntax are **refused**.
+- **A proof by cases is written like the code:** `(l/if [name test] yes no)`, `(l/when [name test] yes)`, and pairs as in `case` for `l/induction` and `l/cases`: `[]` and `[x & more]`, `0` and `(inc n)`, `true` and `false`, `:leaf` and `(:node l r)`. `:ih` names what an induction knows of the rest. Each proof is one step or a vector of steps.
 - **No duplicate aliases or silent fallbacks.** Do not add compatibility fallbacks that accept rejected syntax.
 - **Every proof has a name, and its result is data.** A theorem is an `l/defthm`, a lemma an `l/deflemma`, a search an `l/defsearch`: loading them runs nothing in Lean, `(l/check! name)` and `(l/check-ns!)` return maps.
   - **No `println`, no `run-checks!`, no anonymous `l/prove!`** in proof files. `@check ns` in `tools/manifest.txt` finds every theorem and search of the namespace by itself, so none can be forgotten.

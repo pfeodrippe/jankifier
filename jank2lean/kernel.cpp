@@ -1,5 +1,6 @@
 #include "jank_kernel.hpp"
 
+#include <exception>
 #include <clang-c/Index.h>
 #include <algorithm>
 #include <functional>
@@ -806,9 +807,9 @@ namespace lean_kernel {
       jank::runtime::obj::persistent_hash_map_ref bindings;
       jank::runtime::object_ref result;
       jank::runtime::object_ref error;
-      std::string cpp_error;
       bool failed{ false };
-      bool cpp_failed{ false };
+      /* Anything else it threw: a jank compile error or a C++ exception. */
+      std::exception_ptr other;
       /* *1 *2 *3 *e as the callee left them (the nREPL reads results there). */
       jank::runtime::object_ref repl_vars[4];
     };
@@ -826,9 +827,8 @@ namespace lean_kernel {
       } catch(jank::runtime::object_ref const o) {
         c->error = o;
         c->failed = true;
-      } catch(std::exception const &e) {
-        c->cpp_error = e.what();
-        c->cpp_failed = true;
+      } catch(...) {
+        c->other = std::current_exception();
       }
       for(int i{}; i < 4; ++i) {
         c->repl_vars[i] = repl_var(i)->deref();
@@ -865,8 +865,8 @@ namespace lean_kernel {
     if(c.failed) {
       throw c.error;
     }
-    if(c.cpp_failed) {
-      throw std::runtime_error(c.cpp_error);
+    if(c.other) {
+      std::rethrow_exception(c.other);
     }
     return c.result;
   }

@@ -1,12 +1,16 @@
 (ns jank2lean
   ;; These names are proof-statement forms here; excluding them keeps the
   ;; namespace reloadable at the REPL.
-  (:refer-clojure :exclude [assoc-in update-in split-at apply int sorted? defmulti defmethod])
-  (:require [jank2lean.runtime :as runtime]
+  (:refer-clojure :exclude [assoc-in update-in split-at apply when int sorted? defmulti defmethod])
+  (:require [jank2lean.replay :as replay]
+            [jank2lean.runtime :as runtime]
             [jank2lean.schema :as schema]
             [jank2lean.host]
             [clojure.string :as str]
             [clojure.walk :as walk]))
+
+;; This file uses Clojure's `if`, also when it is loaded again: see the end of the file.
+(ns-unmap *ns* 'if)
 
 ;; Public theorem library. Users require/alias this namespace:
 ;;
@@ -217,11 +221,12 @@
   (when-let [src (:jank/source (meta s))]
     (let [st (:start src)
           f (:file src)]
-      (when (:line st)
+      (clojure.core/when (:line st)
         (merge {:line (:line st)
                 :col (:col st)
+                :end (select-keys (:end src) [:line :col])
                 :step (step-snippet s)}
-               (when (and (string? f) (not (empty? f)) (not= f "nil"))
+               (clojure.core/when (and (string? f) (not (empty? f)) (not= f "nil"))
                  {:file f}))))))
 
 (defn step-code
@@ -313,18 +318,58 @@
     :else (let [by (second after)]
             (cons 'list (cons :steps (map step-code (if (vector? by) by [by])))))))
 
-(defn branch-code
-  "A case branch, (:ctor [binders] step …), as code."
-  [b]
-  (when-not (and (seq? b) (keyword? (first b)))
-    (throw (ex-info (str "a case is (:name step …) or (:name [names] step …), like"
-                         " (:succ [n ih] l/omega), not " (pr-str b))
-                    {:case b})))
-  (let [ctor (first b)
-        more (rest b)
-        binders (if (vector? (first more)) (first more) [])
-        steps (if (vector? (first more)) (rest more) more)]
-    (cons 'list (concat [:branch ctor (list 'quote binders)] (map step-code steps)))))
+(defn recursive-fields
+  "How many of the `n` fields of data constructor `ctor` have the constructor's own
+  type: each gives an induction one more fact. nil for one that l/defdata didn't make."
+  [ctor n]
+  (let [found (for [[_ {:keys [name ns ctors]}] (deref schema/adts)
+                    {:keys [kw fields]} ctors
+                    :when (and (= kw ctor) (= n (count fields)))]
+                [(= ns (str *ns*)) (count (filter (fn [[_ t]] (= (str t) name)) fields))])]
+    ;; Two types may have one: this namespace's is meant.
+    (second (or (first (filter first found)) (first found)))))
+
+(defn clause-pattern
+  "What a clause of `induction` or `cases` is about, as [Lean's case, its names, how
+  many facts an induction gives it]: [] and [x & more], 0 and (inc n), true and false,
+  :leaf and (:node l r)."
+  [pat]
+  (let [names? (fn [xs] (every? symbol? xs))
+        [a b c] (clojure.core/when (coll? pat) (seq pat))]
+    (cond
+      (= pat []) [:nil [] 0]
+      (and (vector? pat) (= 3 (count pat)) (= b '&) (names? pat)) [:cons [a c] 1]
+      (= pat 0) [:zero [] 0]
+      (and (seq? pat) (= a 'inc) (= 2 (count pat)) (symbol? b)) [:succ [b] 1]
+      (or (true? pat) (false? pat)) [(keyword (str pat)) [] 0]
+      (keyword? pat) [pat [] 0]
+      (and (seq? pat) (keyword? a) (names? (rest pat)))
+        [a (vec (rest pat)) (recursive-fields a (count (rest pat)))]
+      :else (throw (ex-info (str "a case is [] or [x & more], 0 or (inc n), true or false, or"
+                                 " :leaf or (:node l r) for a type of your own, not " (pr-str pat))
+                            {:case pat})))))
+
+(defn proof-steps
+  "One step, or a vector of steps, as code."
+  [proof]
+  (map step-code (if (vector? proof) proof [proof])))
+
+(defn clauses-code
+  "The clauses of `form`, a pattern and its proof in turn, as code. `ih` names what an
+  induction already knows: a name, or one for each part of the same type."
+  [form clauses ih]
+  (clojure.core/when (odd? (count clauses))
+    (throw (ex-info (str form " takes cases in pairs, what it is and then its proof: "
+                         (pr-str (last clauses)) " has no proof")
+                    {:clauses clauses})))
+  (let [ih (cond (nil? ih) [] (vector? ih) ih :else [ih])]
+    (for [[pat proof] (partition 2 clauses)]
+      (let [[ctor names facts] (clause-pattern pat)]
+        (clojure.core/when (and (seq ih) (nil? facts))
+          (throw (ex-info (str form ": what :ih names in " (pr-str pat) " isn't known, as no"
+                               " l/defdata has it")
+                          {:case pat})))
+        `(list :branch ~ctor '~(into names (take (or facts 0) ih)) ~@(proof-steps proof))))))
 
 (defn keyword-opts
   "`[positional options]`: the options are the keys among `ks`, each
@@ -424,7 +469,7 @@
                          "e.g. [[x :nat] [y :nat]], not " (pr-str sig))
                     {:sig sig})))
   (doseq [[n t] sig]
-    (when (seq? t)
+    (clojure.core/when (seq? t)
       (throw (ex-info (str what ": signature binds typed inputs only [[x T] ...]; "
                            "move precondition " (pr-str [n t])
                            " into (l/given [" n " " (pr-str t) "] concl ...)")
@@ -546,6 +591,12 @@
        :concl form
        :extra-opts []}))
 
+(defn forall-args
+  "The [name type] pairs of a whole statement `(forall [name type ...] ...)`, or nil."
+  [form]
+  (clojure.core/when (and (seq? form) (symbol? (first form)) (= "forall" (name (first form))))
+    (mapv vec (partition 2 (second form)))))
+
 (defn lemma-parts
   "deflemma/defthm arguments after the name, as {:doc :stmt :opts :names}:
   an optional docstring, then either:
@@ -554,7 +605,7 @@
     - a whole statement (or `defclaim` call);
   followed by an optional options map `{:proof [...] :by ... :uses [...]}`."
   [what args]
-  (let [doc (when (string? (first args)) (first args))
+  (let [doc (clojure.core/when (string? (first args)) (first args))
         args (if doc (rest args) args)
         sig? (vector? (first args))
         body0 (if sig? (second args) (first args))
@@ -578,38 +629,57 @@
      :stmt stmt
      :opts opts
      :names names
+     ;; nil when it isn't known here, as in `(defthm x (some-claim))`.
+     :sig (if (or sig? (seq names))
+            (vec (concat inputs-meta givens-meta))
+            (forall-args concl-raw))
      :inputs inputs-meta
      :givens givens-meta
      :conclusion concl-raw}))
 
-(defn lemma-def
-  "Code defining lemma/thm var `name`: shared by deflemma and defthm. `names`
-  are the signature's names, introduced first."
-  ([name doc stmt opts names]
-   (lemma-def name doc stmt opts names :lemma nil))
-  ([name doc stmt opts names kind]
-   (lemma-def name doc stmt opts names kind nil))
-  ([name doc stmt opts names kind spec-meta]
-   (let [by (or (get opts :proof) (get opts :by) 'jank2lean/auto)
-         steps (concat (when (seq names) [(cons 'jank2lean/intro names)])
-                       (if (vector? by) by [by]))
-         uses (map (fn [u] (list 'jank2lean/use-lemma u u)) (get opts :uses []))
-         trust (get opts :trust)
-         effects (get opts :effects)
-         proof (cons 'jank2lean/tactics (concat uses (map step-code steps)))
-         spec-meta (assoc spec-meta :expect (get opts :expect :ok))]
-     (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :lemma
-                                                    :jank2lean/kind kind}
-                                       (if doc {:doc doc} {})))
-           (list 'jank2lean.runtime/register-lemma!
-                 (str *ns* "/" name) (list 'quote stmt) proof (str *ns*) kind trust effects
-                 (list 'quote spec-meta))))))
+(defn args-meta
+  "`:arglists` for the var of a theorem or proposition, as a defn has it: its
+  signature, a premise with what it says."
+  [sig]
+  (clojure.core/when sig
+    {:arglists `'(~(vec sig))}))
 
-(defn signature-binders
-  "A canonical vector-pair signature `[[name type] ...]` as flat `[name type ...]`
-  for internal Lean spec registration."
-  [what sig]
-  (vec (mapcat identity (validate-sig what sig))))
+(defn own-step
+  "A step that jank2lean adds: it has no place in the proof that is being written."
+  [step]
+  (with-meta step nil))
+
+(defn proof-code
+  "The proof of lemma-parts as code: the names of its signature are introduced first."
+  [{:keys [opts names]}]
+  (let [by (or (:proof opts) (:by opts) (own-step `auto))
+        steps (concat (clojure.core/when (seq names) [(own-step `(intro ~@names))])
+                      (if (vector? by) by [by]))
+        uses (map (fn [u] `(use-lemma ~u ~u)) (:uses opts))]
+    `(tactics ~@uses ~@(map step-code steps))))
+
+(defn lemma-def
+  "Code defining lemma/thm var `name` from its lemma-parts: shared by deflemma and
+  defthm."
+  [name kind {:keys [doc stmt opts sig] :as parts}]
+  `(def ~(with-meta name (merge (meta name)
+                                {:jank2lean/proof :lemma :jank2lean/kind kind}
+                                (args-meta sig)
+                                (clojure.core/when doc {:doc doc})))
+     (runtime/register-lemma! ~(str *ns* "/" name) '~stmt ~(proof-code parts) ~(str *ns*)
+                              ~kind ~(:trust opts) ~(:effects opts)
+                              '~(assoc (select-keys parts [:doc :inputs :givens :conclusion])
+                                       :expect (get opts :expect :ok)))))
+
+(defn spec-def
+  "Code defining the proposition or specification function var `name`."
+  [name doc sig type body]
+  `(def ~(with-meta name (merge (meta name)
+                                {:jank2lean/proof :spec}
+                                (args-meta sig)
+                                (clojure.core/when doc {:doc doc})))
+     (runtime/register-spec! ~(str *ns* "/" name) '~(vec (mapcat identity sig)) ~type
+                             '~(expand-statement-sugar body) ~(str *ns*) ~doc)))
 
 (defmacro defprop
   "Define a named proposition using canonical vector-pair binders:
@@ -621,12 +691,9 @@
 
   Use it like a function in statements and proofs: `(sends-only a b)`."
   [name & args]
-  (let [doc (when (string? (first args)) (first args))
-        args (if doc (rest args) args)]
-    (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :spec}))
-          (list 'jank2lean.runtime/register-spec! (str *ns* "/" name)
-                (list 'quote (signature-binders "defprop" (first args))) "Prop"
-                (list 'quote (expand-statement-sugar (second args))) (str *ns*) doc))))
+  (let [doc (clojure.core/when (string? (first args)) (first args))
+        [sig body] (if doc (rest args) args)]
+    (spec-def name doc (validate-sig "defprop" sig) "Prop" body)))
 
 (defmacro defspec
   "Define a function used only by statements and proofs (a ghost value, a
@@ -636,12 +703,9 @@
       [[e Entry]] :nat
       (nat (int (:index e))))"
   [name & args]
-  (let [doc (when (string? (first args)) (first args))
-        args (if doc (rest args) args)]
-    (list 'def (with-meta name (merge (meta name) {:jank2lean/proof :spec}))
-          (list 'jank2lean.runtime/register-spec! (str *ns* "/" name)
-                (list 'quote (signature-binders "defspec" (first args))) (list 'quote (second args))
-                (list 'quote (expand-statement-sugar (nth args 2))) (str *ns*) doc))))
+  (let [doc (clojure.core/when (string? (first args)) (first args))
+        [sig type body] (if doc (rest args) args)]
+    (spec-def name doc (validate-sig "defspec" sig) `'~type body)))
 
 (def ^{:theorem-op :implies} implies
   "Theorem marker for implication. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
@@ -846,9 +910,9 @@
         capture (deref runtime/capture-code-fn)
         ;; record the file's definitions as they are now, as load! does, so
         ;; proofs translate the re-evaluated functions
-        keys (when capture (capture code "user"))]
+        keys (clojure.core/when capture (capture code "user"))]
     (swap! runtime/source-files assoc (str ns-sym) path)
-    (when (sequential? keys) (runtime/notify-changed! keys))
+    (clojure.core/when (sequential? keys) (runtime/notify-changed! keys))
     (binding [*ns* (the-ns ns-sym)]
       (let [forms (read-string (str "[" code "]"))
             picked (filter (fn [f] (and (seq? f) (symbol? (first f))
@@ -1026,7 +1090,7 @@
     ;; Classic form:
     (l/defclaim foo [old?] (l/forall [...] ...))"
   [name & args]
-  (let [doc (when (string? (first args)) (first args))
+  (let [doc (clojure.core/when (string? (first args)) (first args))
         args (if doc (rest args) args)
         a0 (first args)
         a1 (second args)
@@ -1052,7 +1116,7 @@
         template (qualify-names raw-body (set params))
         pairs (mapcat (fn [p] [(list 'quote p) p]) params)]
     `(defn ~(with-meta name (assoc (meta name) :jank2lean/theorem-fn true))
-       ~@(when doc [doc])
+       ~@(clojure.core/when doc [doc])
        ~params
        (spec-substitute '~template (hash-map ~@pairs)))))
 
@@ -1072,9 +1136,7 @@
   `(l/given [h (pred x)] concl {:proof [...]})`, and optional trailing map
   `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
   [name & args]
-  (let [{:keys [doc stmt opts names inputs givens conclusion]} (lemma-parts "deflemma" args)]
-    (lemma-def name doc stmt opts names :lemma
-               {:doc doc :inputs inputs :givens givens :conclusion conclusion})))
+  (lemma-def name :lemma (lemma-parts "deflemma" args)))
 
 (def auto
   "The default proof: introduce the binders, then try rfl, decide, omega,
@@ -1099,9 +1161,7 @@
   `(l/given [h (pred x)] concl {:proof [...]})`, and optional trailing options
   map `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
   [name & args]
-  (let [{:keys [doc stmt opts names inputs givens conclusion]} (lemma-parts "defthm" args)]
-    (lemma-def name doc stmt opts names :thm
-               {:doc doc :inputs inputs :givens givens :conclusion conclusion})))
+  (lemma-def name :thm (lemma-parts "defthm" args)))
 
 (defn theorem!
   "`t`, which must be what defthm, deflemma, defsearch or defmutant defines."
@@ -1150,9 +1210,9 @@
                            "{binder candidates ...}, and optionally :expect, :witness, "
                            ":index and :checked")
                       {:options opts})))
-    (let [{:keys [doc stmt inputs givens conclusion]} (lemma-parts "defsearch" (butlast args))
-          by-name (fn [m] (when m (into {} (map (fn [[k v]] [(quoted k) v]) m))))]
-      `(def ~(with-meta name (merge (meta name) (when doc {:doc doc})))
+    (let [{:keys [doc stmt sig inputs givens conclusion]} (lemma-parts "defsearch" (butlast args))
+          by-name (fn [m] (clojure.core/when m (into {} (map (fn [[k v]] [(quoted k) v]) m))))]
+      `(def ~(with-meta name (merge (meta name) (args-meta sig) (clojure.core/when doc {:doc doc})))
          (runtime/register-search! ~(str *ns* "/" name) '~stmt ~(str *ns*)
                                    (fn [] ~(by-name in))
                                    ~(or expect :none-found)
@@ -1288,13 +1348,8 @@
       (l/=> (= (:role s) :leader)
             (l/same-fields (f s peer) s [:current-term :voted-for])))"
   [& args]
-  (let [{:keys [stmt opts names]} (lemma-parts "try-prove" args)
-        by (or (get opts :proof) (get opts :by) 'jank2lean/auto)
-        steps (concat (when (seq names) [(cons 'jank2lean/intro names)])
-                      (if (vector? by) by [by]))
-        uses (map (fn [u] (list 'jank2lean/use-lemma u u)) (get opts :uses []))
-        proof (cons 'jank2lean/tactics (concat uses (map step-code steps)))]
-    (list 'jank2lean.runtime/prove-runtime! (list 'quote stmt) proof (str *ns*))))
+  (let [{:keys [stmt] :as parts} (lemma-parts "try-prove" args)]
+    `(runtime/prove-runtime! '~stmt ~(proof-code parts) ~(str *ns*))))
 
 (defmacro check-return-range!
   "T6 return-width obligation checker: given a `defschema`'d function whose
@@ -1336,6 +1391,26 @@
   it is in the .jank source and which goal is left. Also takes a result map."
   [t]
   (println (format-diagnostics t)))
+
+(defn steps
+  "What each step of the proof of `t` did, proved or not, in the order they ran:
+  [{:step \"(l/simp [f])\" :line .. :before [goal ..] :after [goal ..] :errors [..]} ..].
+  A goal is {:case :hyps :goal}, as in `goals`. A step with no goal after it proved
+  what it was given, or failed: then it has :errors."
+  [t]
+  (:steps (runtime/steps-of (theorem! t))))
+
+(defn attempts
+  "What came out each time `t` was checked since the REPL started, oldest first:
+  [{:status .. :errors [..]} ..]. The same result twice in a row is there once."
+  [t]
+  (runtime/attempts-of (theorem! t)))
+
+(defn replay
+  "Write a page that goes through the proof of `t`, one step at a time, with the goal
+  before and after each one, and through what was tried before. Returns its path."
+  [t]
+  (replay/write! (theorem! t)))
 
 (defn lean
   "Return the exact generated Lean source checked for defthm/deflemma `t`."
@@ -1658,12 +1733,12 @@
                 (str "#check @" lean-name))
           r (read-string ((deref elab) (str (str/join "," imports) "\n0\n" src)))
           ds (:diagnostics r)
-          info (some (fn [d] (when (= (:severity d) "information") (:message d))) ds)
-          unknown (some (fn [d] (when (and (= (:severity d) "error")
+          info (some (fn [d] (clojure.core/when (= (:severity d) "information") (:message d))) ds)
+          unknown (some (fn [d] (clojure.core/when (and (= (:severity d) "error")
                                            (str/includes? (:message d) "nknown"))
                                   (:message d)))
                         ds)
-          deprecated (some (fn [d] (when (str/includes? (:message d) "deprecated")
+          deprecated (some (fn [d] (clojure.core/when (str/includes? (:message d) "deprecated")
                                      (first (str/split-lines (:message d)))))
                            ds)]
       (cond
@@ -1674,7 +1749,7 @@
         simproc? (str lean-name ": a simp procedure (simproc); name it in simp")
         info (if (str/starts-with? info "@") (subs info 1) info)
         :else (throw (ex-info (str "deflean: Lean has no " lean-name ": "
-                                   (some (fn [d] (when (= (:severity d) "error") (:message d))) ds))
+                                   (some (fn [d] (clojure.core/when (= (:severity d) "error") (:message d))) ds))
                               {:lean lean-name :imports imports}))))))
 
 (defmacro deflean
@@ -1706,28 +1781,24 @@
   (list 'jank2lean.runtime/prove-runtime-with-effects!
         effects nil "" (list 'quote theorem) proof (str *ns*)))
 
-(defmacro by-cases
-  "Split on `prop`, optionally naming the hypothesis `h`.
-  Forms:
-    (l/by-cases (< a b))                 ; unnamed case split (use with l/simp*)
-    (l/by-cases h (< a b))               ; named case split, two branches follow
-    (l/by-cases h (< a b) step1 step2)   ; named case split applying steps to both"
-  [a & more]
-  (if (empty? more)
-    (list 'list :by-cases-plain (list 'quote (gensym "__case_")) (list 'quote a))
-    (let [h a
-          prop (first more)
-          forms (rest more)]
-      (if (seq forms)
-        (list 'list :by-cases (list 'quote h) (list 'quote prop)
-              (cons 'list (cons :tactics (map step-code forms))))
-        (list 'list :by-cases-plain (list 'quote h) (list 'quote prop))))))
+(defn test-binding
+  "[name test], as if and when take it."
+  [form b]
+  (clojure.core/when-not (and (vector? b) (= 2 (count b)) (symbol? (first b)))
+    (throw (ex-info (str form " takes [name test]: the name is that the test holds in what"
+                         " comes first, and that it doesn't after that. Not " (pr-str b))
+                    {:binding b})))
+  b)
 
-(defmacro by-cases-with
-  "Split on `prop`, naming the hypothesis `h`, with a separate proof form for
-  the true and false branches."
-  [h prop yes no]
-  (list 'list :by-cases-with (list 'quote h) (list 'quote prop) (step-code yes) (step-code no)))
+(defmacro when
+  "Get one case out of the way: `yes` proves the goal where the test holds, and the steps
+  after this one go on where it doesn't.
+
+    (l/when [h (= x 0)] (l/simp [h]))
+    (l/omega)                             ; here `h` says that x isn't 0"
+  [binding yes]
+  (let [[h test] (test-binding "l/when" binding)]
+    `(list :when '~h '~test (list ~@(proof-steps yes)))))
 
 (defmacro dsimp
   "Reduce lets and projections in the goal without rewriting; (dsimp :at h)
@@ -1986,12 +2057,19 @@
           (second more))))
 
 (defmacro cases
-  "Case-split on a value or hypothesis. With branches, each is
-  (:ctor [names] step …): (cases xs (:nil auto) (:cons [y ys] …))."
-  [x & branches]
-  (if (seq branches)
-    (cons 'list (cons :cases-of (cons (term-code x) (map branch-code branches))))
-    (list 'list :cases (list 'quote x))))
+  "Go on by the cases of a value or a fact. With clauses, each is what it is and then
+  its proof, one step or a vector of steps:
+
+    (l/cases xs
+      []         l/simp
+      [x & more] [(l/unfold f) l/simp])
+
+  A number is 0 or (inc n), a boolean is true or false, and data of l/defdata is :leaf or
+  (:node l r). Without clauses each case is a goal, and the steps after it prove them."
+  [x & clauses]
+  (if (seq clauses)
+    `(list :cases-of ~(term-code x) ~@(clauses-code "l/cases" clauses nil))
+    `(list :cases '~x)))
 
 (defmacro rcases
   "Destruct hypothesis `hyp` using the patterns in the vector `pats`, for example (rcases h [rfl rfl])."
@@ -2001,26 +2079,28 @@
         (list 'quote pats)))
 
 (defmacro induction
-  "Induction. (induction xs :generalizing [acc] (:nil step …) (:cons [x xs ih]
-  step …)); or, by a function's induction principle, (induction vars f case …)."
-  [vars & more]
-  (if (and (seq more) (symbol? (first more)))
-    (cons 'list
-          (cons :induction
-                (cons (list 'quote vars)
-                      (cons (list 'quote (first more)) (rest more)))))
-    (let [gen (if (= (first more) :generalizing) (second more) [])
-          branches (if (= (first more) :generalizing) (drop 2 more) more)]
-      (cons 'list (concat [:induction-of (term-code vars) (list 'quote gen)]
-                          (map branch-code branches))))))
+  "Induction, with the clauses of `cases`. `:ih` names what is already known of the rest,
+  and `:generalizing` the values that may differ there:
 
-(defmacro induction-case
-  "One case of an induction. `case-name` is a symbol, `binders` is a vector of case binders, and the remaining forms are the case proof."
-  [case-name binders & body]
-  (list 'list :case
-        (list 'quote case-name)
-        (list 'quote binders)
-        (cons 'jank2lean/tactics body)))
+    (l/induction xs :generalizing [acc] :ih ih
+      []         l/simp
+      [x & more] [(l/simp) (l/rw [(ih (+ acc x))]) l/omega])
+
+  For data with several parts of its own type, `:ih` is a vector with a name for each.
+  By the way a function calls itself, the cases are Lean's, with all their names:
+
+    (l/induction [a b] gcd
+      (:case1 a)         (l/simp [gcd])
+      (:case2 a b hb ih) [...])"
+  [x & more]
+  (if (symbol? (first more))
+    `(list :induction '~x '~(first more) ~@(clauses-code "l/induction" (rest more) nil))
+    (let [[opts clauses] (loop [opts {} more more]
+                           (if (contains? #{:generalizing :ih} (first more))
+                             (recur (assoc opts (first more) (second more)) (drop 2 more))
+                             [opts more]))]
+      `(list :induction-of ~(term-code x) '~(get opts :generalizing [])
+             ~@(clauses-code "l/induction" clauses (:ih opts))))))
 
 (defmacro simp
   "Simplify. (simp), (simp [lemma …]), (simp :only [lemma …]), with
@@ -2234,7 +2314,7 @@
         (scale [k] (rect (* w k) (* h k)))])"
   [proto-name target-type & ctor-impls]
   (let [proto-var (resolve proto-name)
-        proto (when proto-var (deref proto-var))
+        proto (clojure.core/when proto-var (deref proto-var))
         methods (:methods proto)
         adt-def (get (deref jank2lean.schema/adts) (str target-type))
         _ (when-not adt-def
@@ -2249,7 +2329,7 @@
               (when-not cdef
                 (throw (ex-info (str "extend-protocol " proto-name ": unknown constructor " ckw " for " target-type)
                                 {:proto proto-name :target target-type :ctor ckw})))
-              (when (not= (count binders) (count (:fields cdef)))
+              (clojure.core/when (not= (count binders) (count (:fields cdef)))
                 (throw (ex-info (str "extend-protocol " proto-name ": constructor " ckw " expects "
                                      (count (:fields cdef)) " binders, got " (count binders))
                                 {:proto proto-name :target target-type :ctor ckw})))))
@@ -2269,13 +2349,13 @@
                           (let [ckw (first ci)
                                 binders (second ci)
                                 mforms (drop 2 ci)
-                                hit (some (fn [mf] (when (= (first mf) name) mf)) mforms)
+                                hit (some (fn [mf] (clojure.core/when (= (first mf) name) mf)) mforms)
                                 _ (when-not hit
                                     (throw (ex-info (str "extend-protocol " proto-name ": missing method " name " for " ckw)
                                                     {:proto proto-name :method name :ctor ckw})))
                                 mparams (second hit)
                                 mbody (if (= 3 (count hit)) (nth hit 2) (cons 'do (drop 2 hit)))
-                                rebind (vec (mapcat (fn [mp ep] (when (not= mp ep) [mp ep])) mparams extra-params))
+                                rebind (vec (mapcat (fn [mp ep] (clojure.core/when (not= mp ep) [mp ep])) mparams extra-params))
                                 body (if (seq rebind) (list 'let rebind mbody) mbody)]
                             [ckw binders body]))
                         ctor-impls)]
@@ -2376,3 +2456,26 @@
   [hyp & names]
   (cons 'list (cons :unfold-at (cons (list 'quote hyp)
                                       (map (fn [n] (list 'quote n)) names)))))
+
+;; Last, as for jank a macro in a namespace comes before the special form of that name.
+(defmacro if
+  "Go on by cases: `h` names the test where it holds, and that it doesn't where it
+  doesn't.
+
+    (l/if [h (< a b)]
+      (l/simp [h])                        ; one step
+      [(l/unfold f) (l/simp [h])])        ; or a vector of steps
+
+  Without proofs both cases are goals, and the steps after it prove them."
+  [binding & proofs]
+  (cond
+    ;; Clojure's `if`, in a form of this namespace that is evaluated again.
+    (contains? #{&env (first &form)} 'if)
+      `(case (boolean ~binding) true ~(first proofs) ~(second proofs))
+    (contains? #{0 2} (count proofs))
+      (let [[h test] (test-binding "l/if" binding)]
+        `(list :if '~h '~test ~@(map (fn [p] `(list ~@(proof-steps p))) proofs)))
+    :else
+      (throw (ex-info (str "(l/if " (pr-str binding) " ...) takes a proof for where it holds and"
+                           " one for where it doesn't. To prove only the first here, use l/when")
+                      {:proofs proofs}))))

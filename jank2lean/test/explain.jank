@@ -3,7 +3,8 @@
 (ns explain
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
-            [jank2lean :as l]))
+            [jank2lean :as l]
+            [jank2lean.replay :as replay]))
 
 (defn shadow-demo [x]
   (let [x (+ x 10)]
@@ -116,3 +117,63 @@
 
 (deftest the-right-step-of-two-on-a-line
   (is (= (steps-of-errors wrong-about-the-world) [[6 "l/decide-kernel"]])))
+
+(l/deflemma total-from
+  "Adding to a start is the start plus the total."
+  [[xs [:vec :nat]] [n :nat]]
+  (= (reduce + n xs) (+ n (reduce + 0 xs)))
+  {:proof [(l/induction xs :generalizing [n] :ih ih
+             [] l/simp
+             [x & more]
+             [(l/simp)
+              (l/rw [(ih (+ n x)) (ih x)])
+              l/omega])]})
+
+(deftest the-steps-of-a-proof
+  (let [steps (l/steps total-from)
+        from (:line (:start (:jank/source (meta #'total-from))))]
+    ;; Each at its line, and how many goals it left. The first only names xs and n.
+    (is (= (mapv (fn [s] [(- (:line s) from) (count (:after s))]) steps)
+           [[0 1] [4 2] [5 0] [7 1] [8 1] [9 0]]))
+    (is (= (mapv :case (:after (second steps))) ["nil" "cons"]))
+    (is (= (:hyps (first (:before (nth steps 2)))) ["n : Nat"]))
+    (is (every? empty? (map :errors steps)))))
+
+(deftest the-steps-that-fail
+  (let [failed (filter (comp seq :errors) (l/steps wrong-in-a-branch))]
+    (is (= (mapv :step failed) ["l/omega" "(l/simp)"]))))
+
+(deftest what-was-tried
+  (let [tried (fn [] (mapv :status (l/attempts total-from)))
+        before (tried)]
+    (l/check! (assoc total-from :proof (l/tactics (l/intro xs n) l/omega)))
+    (l/check! total-from)
+    (l/check! total-from)
+    (is (= (tried) (into before [:error :ok])))
+    (is (= 1 (count (:errors (peek (pop (l/attempts total-from)))))))))
+
+(deftest a-page-to-go-through-it
+  (is (clojure.string/includes? (replay/page {:name "a \"b\" </script>" :steps [{:line 1 :step nil}]})
+                                "{\"name\":\"a \\\"b\\\" \\u003c/script>\",\"steps\":[{\"line\":1,\"step\":null}]}")))
+
+(l/defdata Pairs [:leaf] [:pair [l Pairs] [r Pairs]])
+
+(defn complaint
+  "What is wrong with a form, as its macro says it."
+  [f]
+  (try (f) nil (catch cpp/jank.runtime.object_ref e (ex-message e))))
+
+(deftest what-clauses-say
+  (is (= (complaint (fn [] (l/clause-pattern '(:cons [x xs ih] l/simp))))
+         (str "a case is [] or [x & more], 0 or (inc n), true or false, or :leaf or (:node l r)"
+              " for a type of your own, not (:cons [x xs ih] l/simp)")))
+  (is (= (complaint (fn [] (l/clauses-code "l/cases" '[[] l/simp [x & more]] nil)))
+         "l/cases takes cases in pairs, what it is and then its proof: [x & more] has no proof"))
+  (is (= (complaint (fn [] (l/test-binding "l/if" '(< a b))))
+         (str "l/if takes [name test]: the name is that the test holds in what comes first, and"
+              " that it doesn't after that. Not (< a b)"))))
+
+(deftest cases-whose-type-says-what-is-known
+  ;; Two parts of its own type, so two facts; and none for a number.
+  (is (= (map (fn [c] (second (nth c 3))) (l/clauses-code "l/induction" '[(:pair l r) l/simp :leaf l/simp] '[il ir]))
+         '([l r il ir] []))))

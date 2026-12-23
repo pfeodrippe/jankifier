@@ -1,0 +1,57 @@
+;; How a proof goes, step by step, as data and as a page to go through it:
+;; `l/steps`, `l/attempts` and `l/replay` in jank2lean.
+(ns jank2lean.replay
+  (:require [clojure.string :as str]
+            [jank2lean.runtime :as rt]))
+
+(cpp/raw "#include <filesystem>")
+
+(def json-escapes
+  ;; < so that no text can end the page's script.
+  {(first "\"") "\\\"" (first "\\") "\\\\" (first "\n") "\\n"
+   (first "\t") "\\t" (first "\r") "\\r" (first "<") "\\u003c"})
+
+(defn json
+  "Data as JSON: a keyword is its name, and what JSON doesn't have is a string."
+  [x]
+  (cond
+    (nil? x) "null"
+    (or (true? x) (false? x) (number? x)) (str x)
+    (map? x) (str "{" (str/join "," (map (fn [[k v]] (str (json (name k)) ":" (json v))) x)) "}")
+    (coll? x) (str "[" (str/join "," (map json x)) "]")
+    :else (str "\"" (str/escape (if (keyword? x) (name x) (str x)) json-escapes) "\"")))
+
+(defn form-lines
+  "The lines of `file` from line `from` until the next form that starts a line."
+  [file from]
+  (let [lines (drop (dec from) (str/split (slurp file) #"\n"))
+        [form] (split-with (fn [l] (not (str/starts-with? l "("))) (rest lines))
+        about-next? (fn [l] (or (str/blank? l) (str/starts-with? l ";")))]
+    (vec (cons (first lines)
+               (reverse (drop-while about-next? (reverse form)))))))
+
+(defn source-of
+  "Where theorem `t` is written: {:file :from :lines}, or nil."
+  [t]
+  (let [{:keys [file start]} (:jank/source (meta (resolve (symbol (:name t)))))]
+    (when (and file (str/starts-with? file "/"))
+      {:file file :from (:line start) :lines (form-lines file (:line start))})))
+
+(defn page
+  "The page that shows `data`, what `rt/steps-of` gives and more."
+  [data]
+  (let [here (:file (:jank/source (meta #'page)))
+        template (slurp (str/replace here ".jank" ".html"))
+        [before after] (str/split template #"/\*DATA\*/null")]
+    (str before (json data) after)))
+
+(defn write!
+  "Write the page for theorem `t`, in the project's target/, and return its path."
+  [t]
+  (let [path (str (.string (cpp/std.filesystem.current_path))
+                  "/target/replay-" (str/replace (:name t) "/" "-") ".html")]
+    (spit path (page (assoc (rt/steps-of t)
+                            :doc (:doc (meta (resolve (symbol (:name t)))))
+                            :source (source-of t)
+                            :attempts (rt/attempts-of t))))
+    path))

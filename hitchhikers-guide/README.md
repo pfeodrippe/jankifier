@@ -38,7 +38,7 @@ All 14 chapters, in parallel:
 |---|---|---|---|---|
 | **I. Basics** | **1. Types and Terms** | pp. 3–9 | [ch01_types_and_terms.jank](src/hitchhikers/ch01_types_and_terms.jank) | Types, currying, lambdas, lexical shadowing, combinators (`id-nat`, `const-nat`, `comp3`, `flip-nat`, `apply-twice`) |
 | **I. Basics** | **2. Programs and Theorems** | pp. 11–21 | [ch02_programs_and_theorems.jank](src/hitchhikers/ch02_programs_and_theorems.jank) | Inductive `MyNat`, `AExp`, `NatList`; structural recursion (`my-add`, `my-mul`, `my-power`, `my-iter`, `my-reverse`, `eval-aexp`); commutativity, associativity, `reverse` involution |
-| **I. Basics** | **3. Backward Proofs** | pp. 23–35 | [ch03_backward_proofs.jank](src/hitchhikers/ch03_backward_proofs.jank) | Tactic mode (`l/exact`, `l/apply`, `l/rfl`, `l/rw`, `l/simp`, `l/by-cases`, `l/induction`), connectives/quantifiers, Gauss sum `2 * sum(n) = n * (n + 1)` |
+| **I. Basics** | **3. Backward Proofs** | pp. 23–35 | [ch03_backward_proofs.jank](src/hitchhikers/ch03_backward_proofs.jank) | Tactic mode (`l/exact`, `l/apply`, `l/rfl`, `l/rw`, `l/simp`, `l/if`, `l/induction`), connectives/quantifiers, Gauss sum `2 * sum(n) = n * (n + 1)` |
 | **I. Basics** | **4. Forward Proofs** | pp. 37–54 | [ch04_forward_proofs.jank](src/hitchhikers/ch04_forward_proofs.jank) | Forward `l/have` chains, `Forall.one_point` & `beast-666`, `Exists.one_point`, calculational `(a+b)^2`, PAT / Curry–Howard, De Morgan |
 | **II. Functional–Logic** | **5. Functional Programming** | pp. 57–76 | [ch05_functional_programming.jank](src/hitchhikers/ch05_functional_programming.jank) | No-junk/no-confusion (`succ ≠ self`), `fact ≥ 1`, `RGB` `l/defrecord` shuffle, `l/defprotocol` `Weightable`, `bcount ≤ len`, `BTree` mirror involution & size |
 | **II. Functional–Logic** | **6. Inductive Predicates** | pp. 77–95 | [ch06_inductive_predicates.jank](src/hitchhikers/ch06_inductive_predicates.jank) | `Even` (`even-rec?`, `even-exist? ↔ k % 2 = 0`, closure under `+`/`*`), Tennis `Score` transition system (`¬ s ↝ 0–0`, absorbing game states, reachability to deuce) |
@@ -62,7 +62,7 @@ All 14 chapters, in parallel:
 | `structure S where f : A` | `(l/defrecord S [[f A]])` or `(l/defstruct-model S [[:f A]])` |
 | `class C α where op : α → R` | `(l/defprotocol C (op [[self T]] R))` + `(l/extend-protocol C T ...)` |
 | `theorem t (x : A) (h : P x) : Q x := by ...` | `(l/defthm t [[x A]] (l/given [h (P x)] (Q x) {:proof [...]}))` |
-| `induction x with \| zero => ... \| succ k ih => ...` | `(l/induction x (:zero ...) (:succ [k ih] ...))` |
+| `induction x with \| zero => ... \| succ k ih => ...` | `(l/induction x :ih ih 0 ... (inc k) ...)` |
 | `have h : P := by ...` | `(l/have h P :by [...])` |
 | `rw [← h]` | `(l/rw [(<- h)])` |
 | `#print axioms t` | `(l/check! t)` / `(l/audit)` |

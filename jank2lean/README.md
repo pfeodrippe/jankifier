@@ -62,14 +62,14 @@ Write what you know, evaluate, read what is left, and go on. A case without step
 
 (l/defthm gauss [[n :nat]]
   (= (* 2 (sum-to n)) (* n (+ n 1)))
-  {:proof [(l/induction n
-             (:zero (l/simp [sum-to]))
-             (:succ [n ih]))]})
+  {:proof [(l/induction n :ih ih
+             0       (l/simp [sum-to])
+             (inc n) [])]})
 
 (l/explain gauss)
 ;; error in demo/gauss (theorem)
 ;;   at src/demo.jank:14:12
-;;   step: (l/induction n (:zero (l/simp [sum-to])) (:succ [n ih]))
+;;   step: (l/induction n :ih ih 0 (l/simp [sum-to]) (inc n) [])
 ;;   message:
 ;;     unsolved goals
 ;;     case succ
@@ -77,6 +77,30 @@ Write what you know, evaluate, read what is left, and go on. A case without step
 ;;     ih : 2 * sum-to n = n * (n + 1)
 ;;     ⊢ 2 * sum-to (n + 1) = (n + 1) * (n + 1 + 1)
 ```
+
+A proof by cases reads like `case` and `if`:
+
+```clojure
+(l/induction xs :generalizing [acc] :ih ih    ; ih: what is already known of the rest
+  []         l/simp                           ; a pattern, then one step
+  [x & more] [(l/simp)                        ; or a vector of steps
+              (l/rw [(ih (+ acc x))])])
+
+(l/cases flag                                 ; the same, with nothing known of the rest
+  true  l/simp
+  false l/omega)
+
+(l/if [small (< n cap)]                       ; small: that it is, and in the second that it isn't
+  (l/simp [small])
+  (l/omega))
+
+(l/when [none (= n 0)] (l/simp [none]))       ; one case out of the way
+(l/omega)                                     ; from here on, n isn't 0
+```
+
+A number is `0` or `(inc n)`, a boolean `true` or `false`, and data of your own (`l/defdata`)
+`:leaf` or `(:node l r)`. If it has several parts of its own type, `:ih` is a vector with a name for
+each.
 
 When a step turns the goal into `False`, Lean only shows `⊢ False`. `l/explain` says which
 step did it, at which line, and what it was given: the claim as you wrote it, or Lean's goal
@@ -104,6 +128,11 @@ if it was something else by then, and the same with your functions filled in:
 - `(l/explain t)` checks `t` as it and your code are now, and prints where each error is
   and the goal at that point.
 - `(l/goals t)` gives the same goals as data: `[{:case :hyps :goal}]`.
+- `(l/replay t)` writes a page to go through the proof with the arrow keys, proved or not: the step in
+  your code, and the goal before and after it. It returns the page's path. `(l/steps t)` gives that as
+  data.
+- `(l/attempts t)` gives what came out each time you checked `t` since the REPL started. The page of
+  `l/replay` shows it too.
 - `(l/check! t)` gives the whole result map. `(l/check-ns!)` checks every theorem and search of a
   namespace and returns a row for each; `(remove l/expected? (l/check-ns!))` is what needs a look.
 - `(l/search! …)` looks for a counterexample first, and `l/defsearch` keeps the search (below).
@@ -300,8 +329,8 @@ data consumed by the model builder:
 | `(unfold f g ...)` | unfold definitions |
 | `(have h type proof)` | local hypothesis |
 | `(rcases h [p1 p2 ...])` | destruct a hypothesis |
-| `(induction vars fname case ...)` | use `fname.induct` |
-| `(induction-case case1 [x hx] body...)` | one induction case |
+| `(induction x :ih ih pattern proof ...)` | a proof for each case of `x` |
+| `(induction vars f (:case1 x hx) proof ...)` | a proof for each case of the recursive `f` |
 | `(exact term)` | close with a term |
 | `(constructor)` | apply the goal constructor |
 | `(or-left)` / `(or-right)` | choose a disjunct |
@@ -326,16 +355,16 @@ Example, `fact-correct`:
     (tactics
       (intro n)
       (induction n fact
-        (induction-case case1 [x hx]
-          (have h (or (eq x 0) (eq x 1)) (omega))
-          (rcases h [rfl rfl])
-          (all-goals (simp fact spec-fact)))
-        (induction-case case2 [x hx ih]
-          (rw spec-fact)
-          (simp-only hx ite-false)
-          (rw fact)
-          (simp-only hx ite-false)
-          (rw ih))))))
+        (:case1 x hx)
+        [(have h (or (eq x 0) (eq x 1)) (omega))
+         (rcases h [rfl rfl])
+         (all-goals (simp fact spec-fact))]
+        (:case2 x hx ih)
+        [(rw spec-fact)
+         (simp-only hx ite-false)
+         (rw fact)
+         (simp-only hx ite-false)
+         (rw ih)]))))
 ```
 
 ## Names in proofs
@@ -700,7 +729,7 @@ results. It is the explicit alias for `:uncaught` result-preserving mode:
 (prove-except! [:try :throw]
   (forall [x Nat]
     (eq (exception-is-error (top-error x)) (zero? x)))
-  (tactics (intro x) (by-cases h (eq x 0) (simp top-error h))))
+  (tactics (intro x) (then (l/if [h (eq x 0)]) (simp top-error h))))
 ```
 
 Functions with escaping throws return `Except JankError value`. The

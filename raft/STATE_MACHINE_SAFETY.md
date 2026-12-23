@@ -207,15 +207,14 @@ Then **any list** of transfers keeps it, because each one starts from what the l
   {:uses [one-transfer-keeps-the-total]
    :proof
    [(l/unfold run-transfers)
-    (l/induction amounts :generalizing [accounts]
-      (:nil l/rfl)
-      (:cons [n more ih]
-        (l/simp)
-        (l/rw [(ih (transfer accounts n))])
-        (l/exact (one-transfer-keeps-the-total accounts n))))]})
+    (l/induction amounts :generalizing [accounts] :ih ih
+      []         l/rfl
+      [n & more] [(l/simp)
+                  (l/rw [(ih (transfer accounts n))])
+                  (l/exact (one-transfer-keeps-the-total accounts n))])]})
 ```
 
-This is called **induction**. `:nil` is the empty list. `:cons` is one more transfer, where `ih` says that the rest
+This is called **induction**. `[]` is the empty list. `[n & more]` is one more transfer, where `ih` says that the rest
 already works. The thing that never changes is called the **invariant**.
 
 Raft's proof has exactly this shape:
