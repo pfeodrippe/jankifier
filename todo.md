@@ -15,6 +15,7 @@
       - [ ] from top -> bottom
         - well, not possible I guess as this would be basically magic... or some kind of programming, but in a higher level, not sure, will have to think more about it
         - [ ] start from the client perspective (but more of a graybox than a blackbox)
+        - [ ] maybe an agent that can just write desired theorems about the system (?)
     - [ ] check the raft ones
     - [ ] software engineering lib (maybe there is something like that already ?)
     - [ ] should we have determinismo, but being able to run here locally in mac ?
