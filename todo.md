@@ -30,6 +30,11 @@
 - [ ] watch mode
   - [ ] show goals in the REPL (structured data etc)
 
+## Other
+
+- [ ] make clojure builds reproducible with determinismo
+  - https://clojurians.slack.com/archives/C8NUSGWG6/p1798057585461919
+
 ## Game
 
 - [ ] supercollider
