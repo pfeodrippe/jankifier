@@ -18,8 +18,8 @@
     - [ ] we ask for it to be proved, but how to guarantee that we are verifying with the right theorems ? how the user can write itself non-negotiable theorems (to be proved or disproved) that are writable in a manner that really shows that what's being tested is what's being tested, e.g. something like "the system under these and that conditions, assuming whatever, respects snapshot isolated consistency for YYYY", and are not only vacuous or misleading ? in the same vein, how can we mechanically enforce that refinements are really proved and the human are not being vacuous/misleading?
       - kind of PDD (Proof-driven design) ?
       - [ ] args documentation for lemmas (e.g. when I see run-dyn-cluster-inv in nrepl, I see it as a var, no args at all), just like we have for defn
-      - [ ] check some other syntax for l/induction and similar that (that are similar to a case/cond)
-      - [ ] record/replay/viz theorem solving (so that people can see goals being solved and such) (+ agent viz that already exists?)
+      - [x] check some other syntax for l/induction and similar that (that are similar to a case/cond)
+      - [ ] learn schemas from unit tests or whatever other sources (malli-like schemas)
       - [ ] from top -> bottom
         - well, not possible I guess as this would be basically magic... or some kind of programming, but in a higher level, not sure, will have to think more about it
         - [ ] start from the client perspective (but more of a graybox than a blackbox)
