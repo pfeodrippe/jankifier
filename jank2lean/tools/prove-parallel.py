@@ -7,7 +7,8 @@ tools/expected-status.txt says what each test that prints must answer. tools/sha
   shards    [{name, needs, runs}]: entries proved together in one process, after the
             files they need. What needs print is left out, so a check counts once.
             Entries in no shard are dealt into a few more.
-  coverage  {dir, prefix}: every function of the files in dir must be in some proof.
+  coverage  {dir, prefix, program}: every function of the files in dir must be in some proof.
+            `program` is the function that runs the program: the report says which it can call.
   clean     what the suite leaves in /tmp, as globs.
 
 Shards share the on-disk cache in target/lean-cache.
@@ -124,6 +125,9 @@ def main():
     for k in range(0, len(rest), size):
         shards.append((f"rest-{k // size + 1}", [], rest[k:k + size]))
     coverage = config.get("coverage")
+    program = coverage.get("program") if coverage else None
+    if program:
+        shards.append(("program", [], [f"@eval (println \"[program]\" (pr-str (jank2lean/reached-from '{program})))"]))
 
     env = os.environ.copy()
     if args.no_cache:
@@ -182,6 +186,8 @@ def main():
     if coverage:
         defs = count_defs(coverage["dir"])
         proved_defs = proved_vars & defs
+        program_defs = {tok for m in re.finditer(r"\[program\]\s+\[(.*?)\]", results["program"][2])
+                        for tok in re.findall(r'"([^"]+)"', m.group(1))} & defs if program else set()
         cov_pct = (100.0 * len(proved_defs) / len(defs)) if defs else 0.0
         cov_fail = cov_pct < args.min_coverage
         print(f"[lean-coverage] fns={len(proved_defs)}/{len(defs)} ({cov_pct:.1f}%) min_gate={args.min_coverage:.1f}% status={'FAIL' if cov_fail else 'PASS'}")
@@ -194,10 +200,13 @@ def main():
                 "proved_defs": sorted(proved_defs),
                 "cov_pct": cov_pct,
                 "min_gate": args.min_coverage,
+                "program_defs": sorted(program_defs),
             }, adf, indent=2)
         report_path, n_ok_audit, n_err_audit = write_audit_report(
-            audit_by_name, defs, proved_defs, cov_pct, args.min_coverage
+            audit_by_name, defs, proved_defs, cov_pct, args.min_coverage, program_defs=program_defs
         )
+        if program:
+            print(f"[program] {program} can call {len(program_defs)}/{len(defs)} functions")
         print(f"[audit-report] wrote {os.path.relpath(report_path, ROOT)} (proved_defthms={n_ok_audit}, mutants={n_err_audit})")
 
     chk = subprocess.run(

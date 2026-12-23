@@ -385,12 +385,11 @@ FLAGSHIP_GROUPS = [
         "1.1 Whole-System End-to-End Composition & Refinement",
         "Connects the abstract distributed Raft protocol, wire authentication, dynamic membership, KV state machine, binary framing, and real imperative server/storage/transport/CLI code end-to-end.",
         [
-            "raft.proof.refinement-safety/raft-e2e-imperative-refinement-safety",
-            "raft.proof.refinement-safety/raft-e2e-imperative-kv-linearizable-safety",
             "raft.proof.system-safety/raft-whole-system-election-safety",
             "raft.proof.system-safety/raft-whole-system-dynamic-wire-safety",
             "raft.proof.system-safety/raft-whole-system-kv-state-machine-safety",
             "raft.proof.system-safety/raft-whole-system-wal-client-dedup",
+            "raft.proof.system-safety/a-wrong-token-changes-nothing",
             "raft.proof.full-coverage-cli-safety/fcc-real-cli-run-node-tcp-safety",
             "raft.proof.full-coverage-cli-safety/fcc-real-cli-run-node-mtls-safety",
             "raft.proof.full-coverage-node-safety/fcn-real-server-and-client-full-lifecycle-safety",
@@ -610,7 +609,7 @@ def _render_theorem_block(r, defs_by_fqn, ns_aliases, include_helpers=True):
     return lines
 
 
-def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate, root=ROOT):
+def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate, root=ROOT, program_defs=None):
     """Synthesize human-readable, importance-ordered AUDIT_REPORT.md."""
     defs_by_fqn, _, ns_aliases = index_jank_sources(root)
 
@@ -673,7 +672,8 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         "",
         "| Verification Dimension | Result |",
         "|---|---|",
-        f"| Production `raft.*` functions transitively reached by Lean 4 proofs | **{len(proved_defs)}/{len(prod_defs)} ({cov_pct:.1f}%)** — 0 uncovered (static transitive closure; gate: `{min_gate:.1f}%`) |",
+        f"| Functions of `src/raft` transitively reached by Lean 4 proofs | **{len(proved_defs)}/{len(prod_defs)} ({cov_pct:.1f}%)** (static transitive closure; gate: `{min_gate:.1f}%`) |",
+        *([f"| Of those, functions that the running node can call (`raft.cli/run-node!`) | **{len(program_defs)}/{len(prod_defs)}**: the others are library API or used by nothing (§5) |"] if program_defs else []),
         f"| Proved Raft `defthm` theorems (`:ok`) | **{len(raft_ok)}** ({raft_strength['universal']} **Universal `∀`**, {raft_strength['finite']} **Finite-case**, {raft_strength['concrete']} **Concrete Scenario**) |",
         f"| Raft Lean axioms | `{', '.join(raft_axioms) if raft_axioms else 'none'}` (**standard axioms only — zero `sorry`, zero `native_decide`**) |",
         f"| Non-vacuity mutants confirmed failing (`:error`) | **{len(raft_err)}** Raft mutants + **{len(fw_err)}** framework/language mutants |",
@@ -868,12 +868,12 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
     lines.extend([
         "---",
         "",
-        "## 5. Production Raft Function Coverage Matrix",
+        "## 5. Function Coverage Matrix",
         "",
         f"All **{len(proved_defs)}/{len(prod_defs)} ({cov_pct:.1f}%)** top-level `defn`/`defn-` definitions across `src/raft/*.jank`.",
         "",
-        "| Module | Verified | Total | Coverage |",
-        "|---|---:|---:|---:|",
+        "| Module | Verified | Total | Coverage | The node can call |",
+        "|---|---:|---:|---:|---:|",
     ])
     by_mod = defaultdict(list)
     for fn in sorted(prod_defs):
@@ -882,9 +882,17 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         fns = by_mod[mod]
         cov_mod = sum(1 for f in fns if f in proved_defs)
         pct = (100.0 * cov_mod / len(fns)) if fns else 0.0
-        lines.append(f"| `{mod}` | {cov_mod} | {len(fns)} | **{pct:.1f}%** |")
-    lines.append(f"| **Total** | **{len(proved_defs)}** | **{len(prod_defs)}** | **{cov_pct:.1f}%** |")
+        used = sum(1 for f in fns if f in program_defs) if program_defs else "?"
+        lines.append(f"| `{mod}` | {cov_mod} | {len(fns)} | **{pct:.1f}%** | {used} |")
+    lines.append(f"| **Total** | **{len(proved_defs)}** | **{len(prod_defs)}** | **{cov_pct:.1f}%** | **{len(program_defs) if program_defs else '?'}** |")
     lines.append("")
+    if program_defs:
+        beside = sorted(
+            r["name"] for r in audit_by_name.values()
+            if r.get("status") == "ok" and (deps := set(r.get("prod_deps", [])) & set(prod_defs)) and not deps & program_defs)
+        lines.append(f"**{len(beside)} theorems are only about functions that the running node never calls:** "
+                     + ", ".join(f"`{n.split('/', 1)[-1]}`" for n in beside))
+        lines.append("")
 
     def _thm_sort_key(fqn):
         short = fqn.split("/", 1)[-1]
@@ -1012,6 +1020,7 @@ if __name__ == "__main__":
             set(data["proved_defs"]),
             data["cov_pct"],
             data.get("min_gate", 100.0),
+            program_defs=set(data.get("program_defs", [])),
         )
     else:
         log_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "target", "jankprove-parallel.log")

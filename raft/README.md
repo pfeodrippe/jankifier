@@ -1,6 +1,8 @@
 # Raft
 
-Formally verified, production-grade Raft consensus library written in **jank** with **zero runtime Lean dependency**. Every production function (`100.0%` coverage gate) is translated from live jank Analyzer IR and machine-checked in Lean 4 using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
+Formally verified, production-grade Raft consensus library written in **jank** with **zero runtime Lean dependency**. The proofs are about the jank code itself, translated from live jank Analyzer IR and checked by Lean 4 using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
+
+Every function of `src/raft` is reached by at least one proof (the suite fails otherwise). That doesn't mean that everything about it is proved. [The report](AUDIT_REPORT.md) has the theorems, the known mistakes that no theorem notices yet, and which functions the running node can call. [STATE_MACHINE_SAFETY.md](STATE_MACHINE_SAFETY.md) explains the main theorem from scratch.
 
 ## Production Capabilities
 

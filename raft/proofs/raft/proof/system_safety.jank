@@ -3,19 +3,19 @@
 
   Composes ALL layers of the real Raft implementation into ONE unified
   whole-cluster execution machine (`sys-step` / `sys-run-cluster`):
-    - Wire authentication & framing gate (`raft.wire/verify-envelope`)
+    - What a node takes from the network (`raft.transport/auth-ok?`)
     - Core server handlers & crash prefixes (`raft.server/handle!`, `tick-at!`,
       `submit!`, `submit-client!`, `compact!`)
     - Production protocol extensions (`raft.protocol/handle-pre-vote`,
       `raft.protocol/apply-snapshot-chunk`, `raft.ops/append-batch`,
       `raft.ops/handle-timeout-now`)
-    - Durable WAL recovery (`raft.wal/recover-from-disk`)
+    - Durable WAL recovery (`raft.wal/recover-from-disk`, `raft.core/restarted`)
     - Pluggable KV state machine (`raft.sm/state-kv`)
 
   Proves (standard Lean axioms only, zero custom .lean files):
     1. `raft-whole-system-election-safety`: over ANY sequence of mixed
-       `SysAction`s (core RPCs, authenticated wire frames, forged/oversized/
-       spoofed wire attacks, PreVote, Leadership Transfer TimeoutNow, batched
+       `SysAction`s (core RPCs, messages with the right or a wrong token,
+       PreVote, Leadership Transfer TimeoutNow, batched
        client appends, snapshot chunk buffering, WAL crash recovery, and
        arbitrary I/O crashes), two leaders of the same term are ALWAYS the
        same node.
@@ -26,13 +26,17 @@
        `raft.server/handle!` in `raft.proof.world`: stale-term AppendEntries
        and InstallSnapshot NEVER reset `election-deadline` (Raft §5.2).
     4. Non-vacuity mutants (`:error`): unconditional deadline reset in
-       `handle!` fails Theorem 3, and unauthenticated wire dispatch fails
-       whole-system forged-frame invariance."
+       `handle!` fails Theorem 3, and a gate that takes any token fails
+       a-wrong-token-changes-nothing.
+
+  Not the program's own path yet: PreVote, batches, TimeoutNow and snapshot
+  chunks call `raft.protocol` and `raft.ops`, not `raft.server/handle-ext!`, so
+  what the server sends for them isn't on this network."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
             [raft.cluster :as cluster]
             [raft.server :as server]
-            [raft.wire :as wire]
+            [raft.transport :as transport]
             [raft.wal :as wal]
             [raft.protocol :as proto]
             [raft.ops :as ops]
@@ -45,7 +49,6 @@
             [raft.proof.servers-safety :as ss]
             [raft.proof.commit-safety :as com]
             [raft.proof.storage-safety :as stor :refer [WalFrame]]
-            [raft.proof.transport-safety :as ts :refer [WireFrame]]
             [raft.proof.prod-features-safety :as pfs :refer [SnapshotChunk SnapshotStream]]
             [raft.proof.ops-safety :as os]
             [raft.proof.membership :as m :refer [DynAction]]
@@ -60,6 +63,23 @@
             [lean.core :refer [Bool Int32 Nat rfl ite-eq-left ite-false ite-true]]))
 
 ;; ---------------------------------------------------------------------------
+;; What a node takes from the network: raft.transport's own check of the token.
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model GateNet [[:token [:maybe :string]]])
+(l/defstruct-model GateMsg
+  [[:type :keyword]
+   [:auth [:maybe :string]]])
+(l/defschema raft.wire/valid-msg-type? [[msg GateMsg]] :bool)
+(l/defschema raft.transport/auth-ok? [[net GateNet] [msg GateMsg]] :bool)
+
+(defn taken?
+  "Whether a node with `token` takes message `msg` that came with `auth`."
+  [token auth msg]
+  (transport/auth-ok? {:token token} {:type (:type msg) :auth auth}))
+(l/defschema taken? [[token [:maybe :string]] [auth [:maybe :string]] [msg Message]] :bool)
+
+;; ---------------------------------------------------------------------------
 ;; 1. Unified Whole-System Action & Step (`sys-step` / `sys-run-cluster`)
 ;; ---------------------------------------------------------------------------
 
@@ -67,7 +87,7 @@
   [[:kind :keyword]            ;; :core, :wire-deliver, :pre-vote, :submit-batch,
                                ;; :timeout-now, :snapshot-chunk-buffer, :wal-recover
    [:core-action Action]       ;; underlying core cluster action
-   [:frame WireFrame]          ;; authenticated wire envelope
+   [:auth [:maybe :string]]    ;; the token that came with a :wire-deliver
    [:node :i32]                ;; target node id
    [:cmds [:vec :nat]]         ;; batch of commands for ops/append-batch
    [:msg Message]              ;; RPC for :pre-vote / :timeout-now
@@ -120,33 +140,31 @@
     (let [d (:disk n)
           vf1 (wal/encode-frame (wal/term-record (:current-term d)))
           vf2 (wal/encode-frame (wal/vote-record (:current-term d) (:voted-for d)))
-          recovered (wal/recover-from-disk d true d (into (pair-frames vf1 vf2) (cons-frame bad junk)))]
+          recovered (core/restarted
+                      (wal/recover-from-disk d true d (into (pair-frames vf1 vf2) (cons-frame bad junk))))]
       (assoc n :mem recovered :disk recovered))
     n))
 (l/defschema sys-step-node-wal-recover [[n Node] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]] Node)
 
 (defn sys-step
   "One step of the WHOLE production Raft cluster, composing:
-  - authenticated wire gate (`raft.wire/verify-envelope` bound to the exact
-    network message `(:msg fr) = (nth (s/network nodes) pick)`),
+  - the token check of `raft.transport/auth-ok?`, on a message of the network,
   - real `raft.server` handlers + crashes (`s/cluster-step`),
   - `raft.protocol` (PreVote & incomplete snapshot chunk buffering),
   - `raft.ops` (batched appends & TimeoutNow leadership transfer), and
   - real `raft.wal/recover-from-disk` replaying valid encoded WAL frames
     followed by an arbitrary torn/corrupt tail (`bad :: junk`)."
-  [ids expected-token nodes a]
+  [token nodes a]
   (case (:kind a)
     :core
     (s/cluster-step nodes (:core-action a) false)
 
     :wire-deliver
-    (let [fr (:frame a)
-          net (s/network nodes)
+    (let [net (s/network nodes)
           ca (assoc (:core-action a) :kind :deliver)
           pick (:pick ca)]
       (if (and (< pick (count net))
-               (= (:msg fr) (nth net pick))
-               (wire/verify-envelope expected-token (:recipient fr) ids fr))
+               (taken? token (:auth a) (nth net pick)))
         (s/cluster-step nodes ca false)
         nodes))
 
@@ -166,17 +184,17 @@
     (mapv (fn [n] (sys-step-node-wal-recover n (:node a) (:wal-bad a) (:wal-junk a))) nodes)
 
     nodes))
-(l/defschema sys-step [[ids [:vec :i32]] [expected-token :nat] [nodes [:vec Node]] [a SysAction]]
+(l/defschema sys-step [[token [:maybe :string]] [nodes [:vec Node]] [a SysAction]]
   [:vec Node])
 
-(defn sys-run-from [ids expected-token nodes actions]
-  (reduce (fn [ns a] (sys-step ids expected-token ns a)) nodes actions))
-(l/defschema sys-run-from [[ids [:vec :i32]] [expected-token :nat] [nodes [:vec Node]] [actions [:vec SysAction]]]
+(defn sys-run-from [token nodes actions]
+  (reduce (fn [ns a] (sys-step token ns a)) nodes actions))
+(l/defschema sys-run-from [[token [:maybe :string]] [nodes [:vec Node]] [actions [:vec SysAction]]]
   [:vec Node])
 
-(defn sys-run-cluster [ids expected-token actions]
-  (sys-run-from ids expected-token (s/boot ids) actions))
-(l/defschema sys-run-cluster [[ids [:vec :i32]] [expected-token :nat] [actions [:vec SysAction]]]
+(defn sys-run-cluster [ids token actions]
+  (sys-run-from token (s/boot ids) actions))
+(l/defschema sys-run-cluster [[ids [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
   [:vec Node])
 
 ;; ---------------------------------------------------------------------------
@@ -325,24 +343,23 @@
       (l/exact (apply-term-vote-self d))]}))
 
 (l/deflemma sys-step-wal-recover-eq
-  "For any node `n` with `(:mem n) = (:disk n)` and any corrupted frame `bad`,
-  `sys-step-node-wal-recover` validates & replays both real WAL frames
-  (`term-record`, `vote-record`), stops at `bad`, drops all `junk`, and
-  restores exact node `n`."
+  "For any node `n` and any corrupted frame `bad`, `sys-step-node-wal-recover`
+  validates & replays both real WAL frames (`term-record`, `vote-record`), stops
+  at `bad`, drops all `junk`, and is a restart of node `n`."
   [[n Node] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]]
-  (l/given [mem-is-disk (= (:mem n) (:disk n))]
-    (= (sys-step-node-wal-recover n target bad junk) n)
-    {:uses [wal-recover-term-vote-self]
-     :proof
-     [(l/unfold sys-step-node-wal-recover)
-      (l/by-cases hcond (and (= (:id (:mem n)) target) (= (wal/valid-frame? bad) false)))
-      [(l/obtain [hid hbad] := hcond)
-       (l/simp [hid hbad])
-       (l/rw [(wal-recover-term-vote-self (:disk n) bad junk hbad)])
-       (l/cases n)
-       (l/simp :at mem-is-disk)
-       (l/simp [mem-is-disk])]
-      [(l/simp [hcond])]]}))
+  (= (sys-step-node-wal-recover n target bad junk)
+     (if (and (= (:id (:mem n)) target) (= (wal/valid-frame? bad) false))
+       (c/restart-node n)
+       n))
+  {:uses [wal-recover-term-vote-self]
+   :proof
+   [(l/unfold sys-step-node-wal-recover)
+    (l/by-cases hcond (and (= (:id (:mem n)) target) (= (wal/valid-frame? bad) false)))
+    [(l/obtain [hid hbad] := hcond)
+     (l/simp [hid hbad])
+     (l/rw [(wal-recover-term-vote-self (:disk n) bad junk hbad)])
+     (l/simp [c/restart-node])]
+    [(l/simp [hcond])]]})
 
 (l/deflemma sys-step-wal-recover-node-ok
   "WAL recovery from a node's durable snapshot + two REAL valid encoded WAL
@@ -355,8 +372,13 @@
        (= (:sent (sys-step-node-wal-recover n target bad junk)) (:sent n)))
     {:uses [sys-step-wal-recover-eq]
    :proof
-   [(l/rw [(sys-step-wal-recover-eq n target bad junk (And/left (And/left ok)))])
-    (l/exact [ok rfl rfl])]}))
+   [(l/have same := (And/left (And/left ok)))
+    (l/rw [(sys-step-wal-recover-eq n target bad junk)])
+    l/split
+    [(l/exact [(ss/restart-node-ok ids net n ok)
+               (by (l/simp [c/restart-node core/restarted same]))
+               rfl])]
+    [(l/exact [ok rfl rfl])]]}))
 
 (l/deflemma advance-commit-snapshot-config
   "advance-commit preserves snapshot-config."
@@ -601,9 +623,9 @@
 (l/deflemma sys-step-preserves-inv
   "Every step of the WHOLE production Raft system (`sys-step`) preserves
   `ss/cluster-inv?`."
-  [[w :world] [ids [:vec :i32]] [expected-token :nat] [nodes [:vec Node]] [a SysAction]]
+  [[w :world] [ids [:vec :i32]] [token [:maybe :string]] [nodes [:vec Node]] [a SysAction]]
   (l/given [inv (ss/cluster-inv? ids nodes)]
-    (ss/cluster-inv? ids (l/result w (sys-step ids expected-token nodes a)))
+    (ss/cluster-inv? ids (l/result w (sys-step token nodes a)))
     {:uses [sys-step-pre-vote-noop sys-step-snap-buffer-noop
           sys-step-wal-recover-node-ok sys-step-batch-node-ok
           sys-step-timeout-now-node-ok map-preserves-cluster-inv]
@@ -647,16 +669,16 @@
 
 (l/deflemma whole-system-election-safety-of
   "Whole-system Election Safety from any initial world."
-  [[w :world] [ids [:vec :i32]] [expected-token :nat] [actions [:vec SysAction]]]
+  [[w :world] [ids [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
   (l/given [distinct (l/nodup? ids) real (not (l/in? -1 ids))]
-    (= (s/leaders-agree? (l/result w (sys-run-cluster ids expected-token actions))) true)
+    (= (s/leaders-agree? (l/result w (sys-run-cluster ids token actions))) true)
     {:uses [sys-step-preserves-inv]
    :proof
-   [(l/have hinv (ss/cluster-inv? ids (l/result w (sys-run-cluster ids expected-token actions)))
+   [(l/have hinv (ss/cluster-inv? ids (l/result w (sys-run-cluster ids token actions)))
       := (by (l/unfold sys-run-cluster sys-run-from)
              (l/apply (l/reduce-preserves (fn [ns] (ss/cluster-inv? ids ns))))
              [(l/intro acc a inv)
-              (l/exact (sys-step-preserves-inv _ ids expected-token _ a inv))]
+              (l/exact (sys-step-preserves-inv _ ids token _ a inv))]
              [(l/exact (ss/boot-inv ids real))]))
     (l/exact (ss/leaders-agree-across-of ids _ _ distinct hinv hinv (ss/later-refl _)))]}))
 
@@ -666,19 +688,19 @@
 
 (l/defthm raft-whole-system-election-safety
   "WHOLE-SYSTEM ELECTION SAFETY: in a cluster of distinct real ids running the
-  full production stack (`raft.wire/verify-envelope`, `raft.server`, `raft.core`,
+  production functions (`raft.transport/auth-ok?`, `raft.server`, `raft.core`,
   `raft.protocol`, `raft.ops`, `raft.wal/recover-from-disk`) across ANY sequence
-  of mixed core RPCs, authenticated/forged/oversized wire frames, PreVote,
+  of mixed core RPCs, messages with the right or a wrong token, PreVote,
   batched appends, TimeoutNow leadership transfers, snapshot chunk buffering,
   WAL crash recoveries, and arbitrary I/O crash cuts, two leaders of the same
   term are ALWAYS the same node."
-  [[ids [:vec :i32]] [expected-token :nat] [actions [:vec SysAction]]]
+  [[ids [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
   (l/given [ok (= (s/ids-ok? ids) true)]
-    (= (s/leaders-agree? (sys-run-cluster ids expected-token actions)) true)
+    (= (s/leaders-agree? (sys-run-cluster ids token actions)) true)
     {:uses [whole-system-election-safety-of]
    :proof
    [(l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
-    (l/exact (whole-system-election-safety-of _ ids expected-token actions distinct real))]}))
+    (l/exact (whole-system-election-safety-of _ ids token actions distinct real))]}))
 
 ;; ---------------------------------------------------------------------------
 ;; THEOREM 2: Whole-System KV State Machine Safety (`raft.sm/state-kv`)
@@ -858,49 +880,47 @@
 (l/defstruct-model DynSysAction
   [[:kind :keyword]          ;; :dyn-core or :dyn-wire-deliver
    [:dyn-action DynAction]   ;; underlying dynamic Raft action (incl. add/remove-peer)
-   [:frame WireFrame]])      ;; authenticated wire envelope
+   [:auth [:maybe :string]]]) ;; the token that came with a :dyn-wire-deliver
 
 (defn deliver-dyn-action [d]
   (assoc d :kind :deliver))
 (l/defschema deliver-dyn-action [[d DynAction]] DynAction)
 
-(defn dyn-wire-deliver-ok? [universe expected-token nodes fr da]
+(defn dyn-wire-deliver-ok? [token auth nodes da]
   (let [net (s/network nodes)
         pick (:pick da)]
     (and (< pick (count net))
-         (= (:msg fr) (nth net pick))
-         (wire/verify-envelope expected-token (:recipient fr) universe fr))))
+         (taken? token auth (nth net pick)))))
 (l/defschema dyn-wire-deliver-ok?
-  [[universe [:vec :i32]] [expected-token :nat] [nodes [:vec Node]] [fr WireFrame] [da DynAction]]
+  [[token [:maybe :string]] [auth [:maybe :string]] [nodes [:vec Node]] [da DynAction]]
   :bool)
 
-(defn dyn-sys-step [universe expected-token nodes a]
+(defn dyn-sys-step [token nodes a]
   (case (:kind a)
     :dyn-core
     (m/dyn-cluster-step nodes (:dyn-action a))
 
     :dyn-wire-deliver
-    (let [fr (:frame a)
-          da (deliver-dyn-action (:dyn-action a))]
-      (if (dyn-wire-deliver-ok? universe expected-token nodes fr da)
+    (let [da (deliver-dyn-action (:dyn-action a))]
+      (if (dyn-wire-deliver-ok? token (:auth a) nodes da)
         (m/dyn-cluster-step nodes da)
         nodes))
 
     nodes))
 (l/defschema dyn-sys-step
-  [[universe [:vec :i32]] [expected-token :nat] [nodes [:vec Node]] [a DynSysAction]]
+  [[token [:maybe :string]] [nodes [:vec Node]] [a DynSysAction]]
   [:vec Node])
 
-(defn dyn-sys-run-from [universe expected-token nodes actions]
-  (reduce (fn [ns a] (dyn-sys-step universe expected-token ns a)) nodes actions))
+(defn dyn-sys-run-from [token nodes actions]
+  (reduce (fn [ns a] (dyn-sys-step token ns a)) nodes actions))
 (l/defschema dyn-sys-run-from
-  [[universe [:vec :i32]] [expected-token :nat] [nodes [:vec Node]] [actions [:vec DynSysAction]]]
+  [[token [:maybe :string]] [nodes [:vec Node]] [actions [:vec DynSysAction]]]
   [:vec Node])
 
-(defn dyn-sys-run-cluster [universe init expected-token actions]
-  (dyn-sys-run-from universe expected-token (m/boot-dyn universe init) actions))
+(defn dyn-sys-run-cluster [universe init token actions]
+  (dyn-sys-run-from token (m/boot-dyn universe init) actions))
 (l/defschema dyn-sys-run-cluster
-  [[universe [:vec :i32]] [init [:vec :i32]] [expected-token :nat] [actions [:vec DynSysAction]]]
+  [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec DynSysAction]]]
   [:vec Node])
 
 (defn empty-dyn-actions []
@@ -914,15 +934,14 @@
 (l/deflemma dyn-sys-step-one
   "Single-step case characterization of `dyn-sys-step`: either executes one
   `m/dyn-cluster-step` (for `:dyn-core`, or for `:dyn-wire-deliver` when
-  `(:msg fr)` matches the exact network message and passes `wire/verify-envelope`),
-  or leaves `(nodes, w)` unchanged."
-  [[universe [:vec :i32]] [expected-token :nat] [nodes [:vec Node]] [a DynSysAction] [w :world]]
-  (or (and (= (l/result w (dyn-sys-step universe expected-token nodes a)) nodes)
-           (= (l/after w (dyn-sys-step universe expected-token nodes a)) w))
+  the message is taken?), or leaves `(nodes, w)` unchanged."
+  [[token [:maybe :string]] [nodes [:vec Node]] [a DynSysAction] [w :world]]
+  (or (and (= (l/result w (dyn-sys-step token nodes a)) nodes)
+           (= (l/after w (dyn-sys-step token nodes a)) w))
       (l/exists [da DynAction]
-        (and (= (l/result w (dyn-sys-step universe expected-token nodes a))
+        (and (= (l/result w (dyn-sys-step token nodes a))
                 (l/result w (m/dyn-cluster-step nodes da)))
-             (= (l/after w (dyn-sys-step universe expected-token nodes a))
+             (= (l/after w (dyn-sys-step token nodes a))
                 (l/after w (m/dyn-cluster-step nodes da))))))
   {:proof
    [(l/unfold dyn-sys-step)
@@ -932,7 +951,7 @@
      (l/refine [(:dyn-action a) [rfl rfl]])]
     (l/by-cases h2 (= (:kind a) :dyn-wire-deliver))
     [(l/simp [h1 h2])
-     (l/by-cases hg (= (dyn-wire-deliver-ok? universe expected-token nodes (:frame a) (deliver-dyn-action (:dyn-action a))) true))
+     (l/by-cases hg (= (dyn-wire-deliver-ok? token (:auth a) nodes (deliver-dyn-action (:dyn-action a))) true))
      [(l/simp [hg])
       (l/right)
       (l/refine [(deliver-dyn-action (:dyn-action a)) [rfl rfl]])]
@@ -944,15 +963,13 @@
 (l/defschema cons-dyn-sys [[a DynSysAction] [tl [:vec DynSysAction]]] [:vec DynSysAction])
 
 (l/deflemma dyn-sys-exists-filtered
-  "For ANY sequence `actions` of mixed dynamic + wire-authenticated actions
-  (where `:dyn-wire-deliver` requires `(:msg fr)` to equal the exact network
-  message `(nth (s/network nodes) pick)` AND pass `raft.wire/verify-envelope`),
-  there exists a dynamic action sequence `ys` with `len ys <= len actions`
+  "For ANY sequence `actions` of mixed dynamic actions and deliveries that check
+  the token (`raft.transport/auth-ok?`), there exists a dynamic action sequence `ys` with `len ys <= len actions`
   producing the exact same cluster state."
-  [[actions [:vec DynSysAction]] [universe [:vec :i32]] [expected-token :nat]
+  [[actions [:vec DynSysAction]] [token [:maybe :string]]
    [nodes [:vec Node]] [w :world]]
   (l/exists [ys [:vec DynAction]]
-    (and (= (l/result w (dyn-sys-run-from universe expected-token nodes actions))
+    (and (= (l/result w (dyn-sys-run-from token nodes actions))
             (l/result w (m/run-dyn-from nodes ys)))
          (<= (l/len ys) (l/len actions))))
   {:uses [dyn-sys-step-one]
@@ -962,15 +979,15 @@
         (l/refine [(empty-dyn-actions) (by (l/simp [dyn-sys-run-from m/run-dyn-from empty-dyn-actions]))]))
       (:cons [a tl ih]
         (l/have hcons
-          (= (l/result w (dyn-sys-run-from universe expected-token nodes (cons-dyn-sys a tl)))
-             (l/result (l/after w (dyn-sys-step universe expected-token nodes a))
-                       (dyn-sys-run-from universe expected-token
-                                         (l/result w (dyn-sys-step universe expected-token nodes a)) tl)))
+          (= (l/result w (dyn-sys-run-from token nodes (cons-dyn-sys a tl)))
+             (l/result (l/after w (dyn-sys-step token nodes a))
+                       (dyn-sys-run-from token
+                                         (l/result w (dyn-sys-step token nodes a)) tl)))
           := (by (l/unfold dyn-sys-run-from cons-dyn-sys)
                  (l/simp :only [List/singleton-append List/foldl])))
         (l/unfold cons-dyn-sys :at hcons)
         (l/simp :only [List/singleton-append] :at hcons)
-        (l/have hst := (dyn-sys-step-one universe expected-token nodes a w))
+        (l/have hst := (dyn-sys-step-one token nodes a w))
         (l/cases hst
           (:inl [hnoop]
             (l/obtain [hr hw] := hnoop)
@@ -999,13 +1016,13 @@
 
 (l/deflemma whole-system-dynamic-wire-safety-of
   "Whole-system dynamic membership + wire auth safety from any initial world."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [expected-token :nat] [actions [:vec DynSysAction]]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec DynSysAction]]]
   (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (l/len actions) 2147483647)]
-    (= (dyn-safety-ok? (l/result w (dyn-sys-run-cluster universe init expected-token actions))) true)
+    (= (dyn-safety-ok? (l/result w (dyn-sys-run-cluster universe init token actions))) true)
     {:uses [dyn-sys-exists-filtered]
    :proof
    [(l/unfold dyn-safety-ok? dyn-sys-run-cluster)
-    (l/obtain [ys [heq hle]] := (dyn-sys-exists-filtered actions universe expected-token (m/boot-dyn universe init) w))
+    (l/obtain [ys [heq hle]] := (dyn-sys-exists-filtered actions token (m/boot-dyn universe init) w))
     (l/have hshort (< (l/len ys) 2147483647)
       := (by l/omega))
     (l/obtain [G lid L inv] :=
@@ -1019,15 +1036,15 @@
   "WHOLE-SYSTEM DYNAMIC MEMBERSHIP + WIRE AUTHENTICATION SAFETY: over ANY
   sequence of dynamic Raft actions (single-server `add-peer`/`remove-peer`,
   deliveries, timeouts, client commands, compactions, InstallSnapshot, crashes)
-  interleaved with authenticated AND forged/oversized/spoofed wire frames, BOTH
+  interleaved with messages that come with the right or a wrong token, BOTH
   Dynamic Election Safety (`leaders-agree?`) AND Dynamic State Machine Safety
   (`commits-agree?`) hold simultaneously."
-  [[universe [:vec :i32]] [init [:vec :i32]] [expected-token :nat] [actions [:vec DynSysAction]]]
+  [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec DynSysAction]]]
   (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (count actions) 2147483647)]
-    (= (dyn-safety-ok? (dyn-sys-run-cluster universe init expected-token actions)) true)
+    (= (dyn-safety-ok? (dyn-sys-run-cluster universe init token actions)) true)
     {:uses [whole-system-dynamic-wire-safety-of]
    :proof
-   [(l/exact (whole-system-dynamic-wire-safety-of _ universe init expected-token actions ok (by (l/simp :using short))))]}))
+   [(l/exact (whole-system-dynamic-wire-safety-of _ universe init token actions ok (by (l/simp :using short))))]}))
 
 ;; ---------------------------------------------------------------------------
 ;; Whole-System Non-Vacuity Mutants (MUST FAIL with `:error`!)
@@ -1053,14 +1070,18 @@
     (= (handle-stale-timer-mutant-keeps-deadline? st msg) true)
     {:expect :error}))
 
-(defn sys-wire-unauth-mutant [state frame]
-  (wire/dispatch-msg state (:msg frame)))
-(l/defschema sys-wire-unauth-mutant [[state RaftState] [frame WireFrame]] RaftState)
+(l/defthm a-wrong-token-changes-nothing
+  "In a cluster with a token, a message that comes with another one, or with none,
+  is dropped: no server changes, and nothing is sent."
+  [[token :string] [nodes [:vec Node]] [a SysAction]]
+  (l/given [delivery (= (:kind a) :wire-deliver)
+            wrong (not= (:auth a) token)]
+    (= (sys-step token nodes a) nodes)
+    {:proof [(l/simp [sys-step delivery taken? transport/auth-ok?])
+             l/grind]}))
 
-(l/defthm raft-whole-system-mutant-unauth-wire-fails
-  "Mutant (Bug #19 / Auth): bypassing `wire/verify-envelope` FAILS whole-system
-  forged-frame invariance."
-  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
-  (l/given [hbad (= (wire/verify-envelope expected-token (:id state) peers frame) false)]
-    (= (sys-wire-unauth-mutant state frame) state)
-    {:expect :error}))
+(l/defmutant any-token-is-taken
+  "The transport doesn't compare the token."
+  transport/auth-ok?
+  {(= (:token net) (:auth msg)) true}
+  {:noticed-by [a-wrong-token-changes-nothing]})
