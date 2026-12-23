@@ -104,7 +104,7 @@ def index_jank_sources(root=ROOT):
     ns_to_rel = {}
     ns_aliases = defaultdict(dict)  # ns -> {alias: target_ns}
     head_re = re.compile(
-        r"^\(\s*(?:[A-Za-z0-9_.\-]+/)?(defn-?|defthm|deflemma|defclaim|defcpp-model|defmodel|defstruct-model|defdata|defadt|defrecord|defmulti|def)\s+(?:\^\{[^}]*\}\s*|\^[A-Za-z0-9_.\-/:]+\s*)*([^\s\[\(\)\"]+)?"
+        r"^\(\s*(?:[A-Za-z0-9_.\-]+/)?(defn-?|defthm|deflemma|defclaim|defcpp-model|defmodel|defstruct-model|defdata|defadt|defrecord|defmulti|defmutant|def)\s+(?:\^\{[^}]*\}\s*|\^[A-Za-z0-9_.\-/:]+\s*)*([^\s\[\(\)\"]+)?"
     )
     alias_re = re.compile(r"\[\s*([A-Za-z0-9_.\-]+)\s+:as\s+([A-Za-z0-9_.\-]+)(?=[\s\]])")
     for dirpath, _, filenames in (w for top in ("src", "proofs", "test") for w in os.walk(os.path.join(root, top))):
@@ -828,9 +828,27 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         lines.append(f"| `{short}` | {loc} | {doc} |")
     lines.append("")
 
+    mistakes = [d for _, d in sorted(defs_by_fqn.items()) if d["kind"] == "defmutant"]
+    missed = [d for d in mistakes if re.search(r":expect\s+:missed", d["text"])]
+    if mistakes:
+        lines.extend([
+            f"### 4.2 Known mistakes put into the real code ({len(mistakes) - len(missed)} caught, {len(missed)} missed)",
+            "",
+            "Each `defmutant` changes one form of a production function and checks the theorems that must notice. "
+            "The run fails if one that is caught here is missed, or the other way around.",
+            "",
+            "| Mistake | Source | Caught? | What it does |",
+            "|---|---|---|---|",
+        ])
+        for d in mistakes:
+            doc = re.search(r'"((?:[^"\\]|\\.)*)"', d["text"])
+            doc = " ".join(doc.group(1).split()).replace("|", "\\|") if doc else ""
+            lines.append(f"| `{d['name']}` | {_fmt_link(d['rel'], d['line'])} | {'**No**' if d in missed else 'Yes'} | {doc} |")
+        lines.append("")
+
     if fw_err:
         lines.extend([
-            f"<details><summary><strong>4.2 Framework & Language Mutants</strong> ({len(fw_err)} confirmed failing)</summary>",
+            f"<details><summary><strong>4.3 Framework & Language Mutants</strong> ({len(fw_err)} confirmed failing)</summary>",
             "",
             "| Mutant Theorem | Source | Bug / False Claim Confirmed Rejected |",
             "|---|---|---|",

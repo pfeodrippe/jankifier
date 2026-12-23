@@ -53,6 +53,7 @@
 ;; finds out about a proof in this namespace's atoms, and a REPL's sessions (yours, an
 ;; agent's) evaluate on different threads.
 (defonce call-alone-fn (atom (fn [f] (f))))
+(defn call-alone [f] ((deref call-alone-fn) f))
 (defonce lookup-def-fn (atom (fn [_] "")))
 (defonce analyze-code-fn (atom nil))
 ;; Records a source string's top-level definitions for proofs (set by host).
@@ -11460,12 +11461,13 @@
     (json-str rows)))
 
 (defn thms-in-ns
-  "What defthm and defsearch registered in namespace `ns-str`, in declaration order."
+  "What defthm, defsearch and defmutant registered in namespace `ns-str`, in
+  declaration order."
   [ns-str]
   (let [reg (deref lemma-registry)]
     (vec (keep (fn [qname]
                  (let [entry (get reg qname)]
-                   (when (and entry (= (:ns entry) ns-str) (contains? #{:thm :search} (:kind entry)))
+                   (when (and entry (= (:ns entry) ns-str) (contains? #{:thm :search :mutant} (:kind entry)))
                      entry)))
                (deref lemma-order)))))
 
@@ -13708,6 +13710,63 @@
                      :checked (count tuples)
                      :values (zipmap (map symbol names) t)
                      :model-source (:model-source r)})))))))
+
+;; Known mistakes (defmutant): the definition of one function with some of its forms
+;; changed. Only what proofs read of it changes, while a check runs: neither its file nor
+;; the function.
+
+(defn register-mutant! [t]
+  (when-not (contains? (deref lemma-registry) (:name t))
+    (swap! lemma-order conj (:name t)))
+  (swap! lemma-registry assoc (:name t) t)
+  t)
+
+(defn times-in
+  "How many times `form` is in `code`."
+  [form code]
+  (cond
+    (= form code) 1
+    (map? code) (reduce + 0 (map (fn [[k v]] (+ (times-in form k) (times-in form v))) code))
+    (coll? code) (reduce + 0 (map (fn [x] (times-in form x)) code))
+    :else 0))
+
+(defn change-problem
+  "Why the forms that `change` maps to others can't be changed in the definition of var
+  `key`, or nil: each must be there exactly once, written as it is in the code."
+  [key change]
+  (let [source (lookup-def key)
+        code (when (seq source) (read-string source))
+        times (map (fn [form] [form (times-in form code)]) (keys change))
+        wrong (first (remove (fn [[_ n]] (= 1 n)) times))]
+    (cond
+      (empty? source) (str "no definition of " key " to change")
+      wrong (str key " has " (pr-str (first wrong)) " " (second wrong) " times, not once")
+      :else nil)))
+
+(defn changed-def
+  "The definition of var `key` with every form that `change` maps to another one
+  changed to it."
+  [key change]
+  (pr-str (walk/postwalk (fn [x] (if (contains? change x) (get change x) x))
+                         (read-string (lookup-def key)))))
+
+(defn call-with-change
+  "Call `f` while proofs read var `key` as changed-def makes it, and leave the
+  results of the checks as they were."
+  [key change f]
+  (call-alone
+    (fn []
+      (let [changed (changed-def key change)
+            lookup (deref lookup-def-fn)
+            results (deref named-results)
+            snapshots (deref named-checked-snapshots)]
+        (try
+          (reset! lookup-def-fn (fn [k] (if (= k key) changed (lookup k))))
+          (f)
+          (finally
+            (reset! lookup-def-fn lookup)
+            (reset! named-results results)
+            (reset! named-checked-snapshots snapshots)))))))
 
 (defn check-search!
   "Run a search that defsearch defined, and record its result under its name."

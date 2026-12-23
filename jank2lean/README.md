@@ -230,6 +230,33 @@ says nothing about the claim, and isn't accepted. To expect one of those, name i
 Statements must be decidable: compare numbers, booleans, keywords or lists of
 them, not whole structures.
 
+### Put a known mistake into the real code
+
+A theorem about a broken copy of a function says nothing of what you check on the real one.
+`l/defmutant` changes a form of the real function and checks the theorems that must notice:
+
+```clojure
+(l/defmutant a-read-counts-the-answers-to-older-checks
+  "Answers sent before the read began counted for it."
+  rpc/add-read-ack
+  {(= (:seq w) (:seq msg)) true}
+  {:noticed-by [raft-rpc-read-ack-counts-for-its-own-check]})
+
+(l/check! a-read-counts-the-answers-to-older-checks)
+;; {:status :caught
+;;  :checks [{:name … :status :error :reason :proof-failed}]}
+```
+
+- The map says which form becomes which. Write each as it is in the source of the function, where it
+  must be exactly once. When the code changes and it no longer fits, the check says so.
+- The code is changed as data, and only for the proofs, while the check runs. Neither the file nor the
+  function that your program calls changes.
+- `:noticed-by` is checked without the mistake first. Then every one of them must notice: a search finds
+  the wrong case (it's in `:checks`), or a goal of a proof no longer follows. For a proof, that can also
+  mean that a step doesn't fit the changed code, so a search says more.
+- `:expect :missed` is for a mistake that nothing notices yet. When something does, the check fails until
+  you remove it.
+
 ## Where the theorems are
 
 Theorems live with the code they are about, as callable zero-argument jank functions:

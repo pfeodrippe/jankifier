@@ -403,8 +403,18 @@ happened with the three rules above:
 | 3. Commit in your term before a change | `can-change-config?` | In `mv-dyn-ghost-ok`, where it looks for that committed entry |
 
 A failed proof doesn't always mean that the code is wrong. In the first row the step fails only because the condition has a
-different shape. That's why the tables [above](#what-goes-wrong-without-it) come from running the code: they
-show the two servers that disagree.
+different shape. So for each rule there is also a list of events where servers disagree when the rule is gone, and don't in the
+real code. You don't have to edit anything to see it. This takes the rule out of the real function while it checks:
+
+```clojure
+(l/check! m/votes-for-an-older-log)          ; rule 1, :status :caught
+(l/check! m/commits-an-older-term-by-count)  ; rule 2, :status :caught
+(l/check! m/changes-members-too-early)       ; rule 3, :status :caught
+```
+
+They are at the end of [membership.jank](proofs/raft/proof/membership.jank), and `:checks` in the result has the events.
+[The report](AUDIT_REPORT.md#4-negative-non-vacuity-mutants) lists every known mistake that is tried like this, and the ones
+that no theorem notices yet.
 
 ## What it doesn't say
 

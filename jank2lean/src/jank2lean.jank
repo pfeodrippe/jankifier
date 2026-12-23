@@ -1104,20 +1104,23 @@
                {:doc doc :inputs inputs :givens givens :conclusion conclusion})))
 
 (defn theorem!
-  "`t`, which must be what defthm, deflemma or defsearch defines."
+  "`t`, which must be what defthm, deflemma, defsearch or defmutant defines."
   [t]
-  (when-not (and (map? t) (contains? t :stmt))
+  (when-not (and (map? t) (or (contains? t :stmt) (= :mutant (:kind t))))
     (throw (ex-info (str "not a theorem (what l/defthm or l/deflemma defines): " (pr-str t))
                     {:value t})))
   t)
 
+(declare check-mutant! expected?)
+
 (defn check!
-  "Check a theorem defined with `defthm` (or a `deflemma`). Returns the
-  result map, with :name, and records it for `(status)`. At the REPL, `explain`
-  checks it too and prints what is left to prove."
+  "Check a theorem defined with `defthm` (or a `deflemma`), a `defsearch` or a
+  `defmutant`. Returns the result map, with :name, and records it for `(status)`.
+  At the REPL, `explain` checks it too and prints what is left to prove."
   [t]
-  (if (= :search (:kind (theorem! t)))
-    (runtime/check-search! t)
+  (case (:kind (theorem! t))
+    :search (runtime/check-search! t)
+    :mutant (check-mutant! t)
     (runtime/check-named! t)))
 
 (defn quoted [form]
@@ -1180,10 +1183,92 @@
     (if (meets? (:expect t) r)
       row
       (merge row {:expect (:expect t)}
-             (select-keys r [:reason :values :diagnostics])))))
+             (select-keys r [:reason :values :diagnostics :checks])))))
+
+(defmacro defmutant
+  "A known mistake in function `f`, and the theorems and searches that must notice it:
+  a check that also passes with the mistake doesn't say what it seems to.
+
+    (defmutant a-restart-forgets-its-vote
+      \"The server can vote twice in one term.\"
+      core/restarted
+      {(assoc state :role :follower) (assoc state :role :follower :voted-for -1)}
+      {:noticed-by [one-vote-per-term]})
+
+  The map says which form becomes which. Forms are written as they are in the source of
+  `f`, and each is there exactly once: when the code changes, a mutant that no longer
+  fits says so. Nothing but the proofs sees the mistake, and only during the check.
+
+  `(check! name)` checks everything in `:noticed-by` on the real code first, and then with
+  the mistake. It answers {:status :caught} when each one notices: a search finds the
+  wrong case, or a goal of a proof no longer follows. When one still passes it's
+  :missed, which `:expect :missed` says of a mistake that nothing notices yet."
+  [name doc f change opts]
+  (let [v (resolve f)]
+    (when-not v
+      (throw (ex-info (str "defmutant " name ": no function " f) {:of f})))
+    (when-not (and (map? change) (seq change))
+      (throw (ex-info (str "defmutant " name ": after the function comes a map, "
+                           "{form-in-its-source what-it-becomes ...}")
+                      {:change change})))
+    (when-not (and (map? opts) (every? #{:noticed-by :expect} (keys opts)) (seq (:noticed-by opts)))
+      (throw (ex-info (str "defmutant " name ": the last argument is a map of :noticed-by, "
+                           "[theorem ...], and optionally :expect")
+                      {:options opts})))
+    `(def ~(with-meta name (merge (meta name) {:doc doc}))
+       (runtime/register-mutant! {:name ~(str *ns* "/" name)
+                                  :ns ~(str *ns*)
+                                  :kind :mutant
+                                  :doc ~doc
+                                  :of ~(runtime/var-key v)
+                                  :change '~change
+                                  :noticed-by (fn [] ~(:noticed-by opts))
+                                  :expect ~(or (:expect opts) :caught)}))))
+
+(defn noticed?
+  "Whether the result `r` of a check says that something is wrong with the code: the case
+  where it is, or a goal that doesn't follow."
+  [r]
+  (or (= :counterexample (:status r))
+      (meets? :error r)))
+
+(defn mutant-verdict
+  "What the results of the checks `ts` with a mistake in the code say: whether they
+  noticed it."
+  [ts results]
+  (let [passes (filterv (fn [[t r]] (meets? (:expect t) r)) (map vector ts results))
+        unclear (remove (fn [[t r]] (or (noticed? r) (meets? (:expect t) r))) (map vector ts results))
+        names (fn [pairs] (str/join ", " (map (fn [[t _]] (:name t)) pairs)))]
+    (cond
+      (seq unclear) {:status :error
+                     :reason (str "this says nothing about the mistake: "
+                                  (str/join ", " (map (fn [[t r]] (str (:name t) " " (or (:reason r) (:status r))))
+                                                      unclear)))}
+      (seq passes) {:status :missed :reason (str (names passes) " still as before")}
+      :else {:status :caught})))
+
+(defn check-mutant-alone! [{:keys [name of change noticed-by]}]
+  (let [ts (noticed-by)
+        problem (runtime/change-problem of change)
+        already (when-not problem (remove expected? (mapv result-row ts)))]
+    (merge {:name name}
+           (cond
+             problem {:status :error :reason problem}
+             (seq already) {:status :error
+                            :reason (str "not as expected without the mistake either: "
+                                         (str/join ", " (map :name already)))}
+             :else
+             (let [results (runtime/call-with-change of change (fn [] (mapv check! ts)))]
+               (assoc (mutant-verdict ts results)
+                      :checks (mapv (fn [r] (select-keys r [:name :status :reason :values])) results)))))))
+
+(defn check-mutant!
+  "Check a mistake that defmutant defined: see there."
+  [t]
+  (runtime/call-alone (fn [] (check-mutant-alone! t))))
 
 (defn check-ns!
-  "Check every theorem and search defined in namespace `ns-sym` (this one if
+  "Check every theorem, search and mutant defined in namespace `ns-sym` (this one if
   left out), in order: [{:name .. :status ..} ...]. One that isn't what it
   expects (`:expect`, :ok unless a theorem says otherwise) says what it expected,
   and why it failed; `(remove expected? (check-ns!))` is only those."
