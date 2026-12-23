@@ -257,9 +257,9 @@ For a script that drives the REPL (a test, a video's take):
 | `(c/pointer! x y)`, `(c/click! x y)`, `(c/button! held)`, `(c/wheel! amount)`, `(c/pointer-off!)` | a scripted mouse, drawn as an arrow: what is under it answers as to a real one (the value under the cursor, ImGui's widgets, `clicked?`). For a hidden window; a window in front follows the real mouse |
 | `(c/newest-box)` | where the newest card's body was drawn, to point at something in it |
 
-The two tutorial videos (this library's and inkling's) were made this way:
-Emacs driven in a terminal on the left, the hidden window recording itself on
-the right. The scripts are in `~/Documents/jankifier/takes` (`take.py`).
+The tutorials' videos are made this way: Emacs driven in a terminal on the left,
+the hidden window recording itself on the right. The scripts are in
+[takes](takes).
 
 Not tried here: snapshots of a visible window, and the real mouse (the wheel,
 the value under the cursor): the scripted one was.

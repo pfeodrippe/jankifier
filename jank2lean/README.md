@@ -128,16 +128,37 @@ if it was something else by then, and the same with your functions filled in:
 - `(l/explain t)` checks `t` as it and your code are now, and prints where each error is
   and the goal at that point.
 - `(l/goals t)` gives the same goals as data: `[{:case :hyps :goal}]`.
-- `(l/replay t)` writes a page to go through the proof with the arrow keys, proved or not: the step in
-  your code, and the goal before and after it. It returns the page's path. `(l/steps t)` gives that as
-  data.
-- `(l/attempts t)` gives what came out each time you checked `t` since the REPL started. The page of
-  `l/replay` shows it too.
+- `(l/steps t)` gives what each step did, proved or not, as data: the step, and the goal before and
+  after it.
+- `(l/attempts t)` gives what came out each time you checked `t` since the REPL started.
+- `(lc/replay! t)` shows those two on a card, to go through the proof with the arrow keys or the
+  mouse (below).
 - `(l/check! t)` gives the whole result map. `(l/check-ns!)` checks every theorem and search of a
   namespace and returns a row for each; `(remove l/expected? (l/check-ns!))` is what needs a look.
 - `(l/search! …)` looks for a counterexample first, and `l/defsearch` keeps the search (below).
 
 Several clients (you and an agent, say) can use one REPL: checks run one at a time.
+
+### Going through a proof
+
+[cards](../cards) is this repository's window for a jank program, and a proof is one more kind of
+card in it ([viz/jank2lean/cards.jank](viz/jank2lean/cards.jank)). `tools/cards.sh` starts the REPL
+of the project you are in with that window. Connect your editor to the port in `.nrepl-port`:
+
+```sh
+cd raft && ../jank2lean/tools/cards.sh
+```
+
+```clojure
+(require '[jank2lean.cards :as lc] 'raft.proof.votes)
+(lc/replay! raft.proof.votes/majority-intersection)
+```
+
+[viz/tutorial.jank](viz/tutorial.jank) has the same with a claim that is wrong and a proof that isn't
+finished, a form at a time.
+
+The card has the step in your code, the goal before it, and what the step changed in it, in green. A proof that fails opens at the step that failed. A mark in the bar is a step, and what came
+out of earlier tries is under it.
 
 ### The result map
 
@@ -174,19 +195,19 @@ Several clients (you and an agent, say) can use one REPL: checks run one at a ti
 ### Lemmas and theorems
 
 `deflemma` and `defthm` take an optional docstring, a signature, the conclusion, and
-an options map. The signature is `defschema`'s, `[[name type] …]`; a pair whose second
-element is a form is a named hypothesis. Every name of the signature is in scope when
-the proof starts:
+an options map. The signature is `defschema`'s, `[[name type] …]`. What must hold first goes in
+`l/given`, a name and a claim for each, as in `let`. All these names are in scope when the proof
+starts:
 
 ```clojure
 (l/deflemma votes-in-ids
   "Each vote a candidate or leader of a cluster counts is one of the ids."
-  [[ids [:vec :i32]] [nodes [:vec Node]] [x Node] [v :i32]
-   [inv (cluster-inv? ids nodes)]
-   [x-in (l/in? x nodes)]
-   [campaigning (cs/campaigning? (:disk x))]
-   [v-in (l/in? v (:votes (:disk x)))]]
-  (l/in? v ids)
+  [[ids [:vec :i32]] [nodes [:vec Node]] [x Node] [v :i32]]
+  (l/given [inv (cluster-inv? ids nodes)
+            x-in (l/in? x nodes)
+            campaigning (cs/campaigning? (:disk x))
+            v-in (l/in? v (:votes (:disk x)))]
+    (l/in? v ids))
   {:proof
    [(l/obtain [[mem-is-disk _ _ _] _ _ [_ _ counted]] := (And/right inv x x-in))
     …]})
@@ -846,6 +867,7 @@ jank proof forms above.
 - `src/jank2lean/host.jank` — loads Lean into the process and records what files define.
 - `src/jank2lean/nrepl.jank` — records what an editor evaluates.
 - `src/jank2lean/repl.jank` — what `lein repl` runs: jank's REPL and nREPL server, with proofs.
+- `viz/jank2lean/cards.jank` — a proof as a card in the window of [cards](../cards); `tools/cards.sh` opens it.
 - `src/jank2lean/main.jank` — what `lein prove` runs: files, `@check ns`, `@eval form`.
 - `src/jank2lean/schema.jank` — jankifier type vocabulary mapped to Lean model types,
   plus the `defschema` registry.
