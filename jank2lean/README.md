@@ -130,35 +130,26 @@ if it was something else by then, and the same with your functions filled in:
 - `(l/goals t)` gives the same goals as data: `[{:case :hyps :goal}]`.
 - `(l/steps t)` gives what each step did, proved or not, as data: the step, and the goal before and
   after it.
-- `(l/attempts t)` gives what came out each time you checked `t` since the REPL started.
-- `(lc/replay! t)` shows those two on a card, to go through the proof with the arrow keys or the
-  mouse (below).
 - `(l/check! t)` gives the whole result map. `(l/check-ns!)` checks every theorem and search of a
   namespace and returns a row for each; `(remove l/expected? (l/check-ns!))` is what needs a look.
 - `(l/search! …)` looks for a counterexample first, and `l/defsearch` keeps the search (below).
 
 Several clients (you and an agent, say) can use one REPL: checks run one at a time.
 
-### Going through a proof
+### Seeing the proof as you work on it
 
-[cards](../cards) is this repository's window for a jank program, and a proof is one more kind of
-card in it ([viz/jank2lean/cards.jank](viz/jank2lean/cards.jank)). `tools/cards.sh` starts the REPL
-of the project you are in with that window. Connect your editor to the port in `.nrepl-port`:
+[cards](../cards) is this repository's window for a jank program. `tools/cards.sh` starts the REPL of
+the project you are in with that window, and the theorem that you last gave to `l/check!` or
+`l/explain` is on a card that stays at the top ([viz/jank2lean/cards.jank](viz/jank2lean/cards.jank)):
 
 ```sh
-cd raft && ../jank2lean/tools/cards.sh
+cd raft && ../jank2lean/tools/cards.sh      # then connect your editor to the port in .nrepl-port
 ```
 
-```clojure
-(require '[jank2lean.cards :as lc] 'raft.proof.votes)
-(lc/replay! raft.proof.votes/majority-intersection)
-```
-
-[viz/tutorial.jank](viz/tutorial.jank) has the same with a claim that is wrong and a proof that isn't
-finished, a form at a time.
-
-The card has the step in your code, the goal before it, and what the step changed in it, in green. A proof that fails opens at the step that failed. A mark in the bar is a step, and what came
-out of earlier tries is under it.
+The card has a step of the proof in your code, the goal before it, and what the step changed in it,
+in green. A proof that fails is at the step that failed, and the card stays there as you fix it. The
+arrow keys, or a click on the code or on a mark of the bar, go to another step.
+[viz/tutorial.jank](viz/tutorial.jank) goes through it, a form at a time.
 
 ### The result map
 
@@ -867,7 +858,7 @@ jank proof forms above.
 - `src/jank2lean/host.jank` — loads Lean into the process and records what files define.
 - `src/jank2lean/nrepl.jank` — records what an editor evaluates.
 - `src/jank2lean/repl.jank` — what `lein repl` runs: jank's REPL and nREPL server, with proofs.
-- `viz/jank2lean/cards.jank` — a proof as a card in the window of [cards](../cards); `tools/cards.sh` opens it.
+- `viz/jank2lean/cards.jank` — the proof you are working on, in the window of [cards](../cards); `tools/cards.sh` opens it.
 - `src/jank2lean/main.jank` — what `lein prove` runs: files, `@check ns`, `@eval form`.
 - `src/jank2lean/schema.jank` — jankifier type vocabulary mapped to Lean model types,
   plus the `defschema` registry.

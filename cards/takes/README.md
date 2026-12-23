@@ -17,7 +17,7 @@ venv/bin/python take.py cards                    # the take; about 5 minutes
 | Name | What it goes through | Needs |
 |---|---|---|
 | `cards` | `cards/tutorial.jank` | |
-| `proofs` | `jank2lean/viz/tutorial.jank`: a proof on a card, a step at a time | |
+| `proofs` | `jank2lean/viz/tutorial.jank`: a proof as it is fixed | |
 | `inkling` | `inkling/tutorial.jank` | the model file |
 | `harness` | `harness/tutorial.jank` | the model file |
 | `demo` | five sessions of an agent (`harness/demo.jank`) | the model file, the harness's sandbox |

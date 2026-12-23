@@ -10828,16 +10828,6 @@
       (assoc r :diagnostics (mapv (fn [d] (if (:jank-name d) d (merge at d)))
                                   (:diagnostics r))))))
 
-(defonce attempts (atom {}))
-
-(defn record-attempt!
-  "Note what came out of checking theorem `qname`, if it isn't what came out last."
-  [qname r]
-  (let [attempt (select-keys r [:status :reason :diagnostics :dependencies])
-        tried (get (deref attempts) qname [])]
-    (when (not= (dissoc attempt :dependencies) (dissoc (peek tried) :dependencies))
-      (swap! attempts assoc qname (conj (vec (take-last 99 tried)) attempt)))))
-
 (defn check-named-alone!
   [t]
   (let [prev (deref current-check-name)
@@ -10855,7 +10845,6 @@
               (finally
                 (reset! current-check-name prev)))]
       (swap! named-results assoc (:name t) r)
-      (record-attempt! (:name t) r)
       (when (= :ok (:status r))
         (swap! named-checked-snapshots assoc (:name t) (dep-snapshot (:dependencies r))))
       r)))
@@ -10962,6 +10951,17 @@
              {:was-false-of (assoc goal :claim? (contains? (claim-asks steps) (:asks goal)))}))
     d))
 
+(defn with-steps
+  "What `f` returns, with the :steps of each proof that it checks."
+  [f]
+  ((deref call-alone-fn)
+   (fn []
+     (let [before (deref wanted-steps?)]
+       (try
+         (reset! wanted-steps? true)
+         (f)
+         (finally (reset! wanted-steps? before)))))))
+
 (defn check-explained!
   "check-showing-goals!, for someone who asks why: if a goal became False, which says
   nothing of what was wrong, Lean runs the proof again to tell what it was before."
@@ -10973,10 +10973,7 @@
        (if-not (some about-false? (:diagnostics r))
          r
          ;; Its errors too: the names that jank2lean makes up differ from run to run.
-         (let [again (try
-                       (reset! wanted-steps? true)
-                       (check-showing-goals! t)
-                       (finally (reset! wanted-steps? false)))
+         (let [again (if (:steps r) r (with-steps (fn [] (check-showing-goals! t))))
                explained (fn [d] (explain-false d (:steps again)))]
            (update again :diagnostics (fn [ds] (mapv explained ds)))))))))
 
@@ -11120,12 +11117,16 @@
      :hyps (mapv (fn [h] (render-jank h names)) (:hyps g))
      :goal (when (:goal g) (render-jank (:goal g) names))}))
 
+(declare error-text)
+
 (defn shown-errors
-  "The errors of a result, each with its place and its message in jank names."
-  [{:keys [diagnostics dependencies]} stmt]
+  "The errors of a result with its steps, each with its place and what `explain` says of it."
+  [{:keys [diagnostics dependencies steps]} stmt]
   (let [names (jank-name-map dependencies stmt)]
-    (mapv (fn [d] {:step (:jank-step d) :line (:jank-line d)
-                   :message (render-jank (str (:message d)) names)})
+    (mapv (fn [d]
+            (let [d (explain-false d steps)]
+              (assoc (select-keys d [:jank-file :jank-line :jank-col])
+                     :step (:jank-step d) :line (:jank-line d) :message (error-text d stmt names))))
           (filter error? diagnostics))))
 
 (defn error-place [d]
@@ -11156,19 +11157,15 @@
                 (conj done (assoc s :parts #{(in-lean s)}))))
             [] steps)))
 
-(defn steps-of
-  "What each step of theorem `t`'s proof did, in the order they ran: {:name :status
+(defn proof-of
+  "What each step of theorem `t`'s proof did, by its result `r` with :steps, in the order they
+  ran: {:name :status
   :steps [{:step :file :line :col :end :before [goal ..] :after [goal ..] :errors [..]} ..]}.
   A step that jank2lean added, which names what the theorem is about, has no :step."
-  [t]
-  (let [r ((deref call-alone-fn)
-           (fn []
-             (try
-               (reset! wanted-steps? true)
-               (check-named! t)
-               (finally (reset! wanted-steps? false)))))
-        names (jank-name-map (:dependencies r) (:stmt t))
-        errors (group-by error-place (filter error? (:diagnostics r)))]
+  [t r]
+  (let [names (jank-name-map (:dependencies r) (:stmt t))
+        said (shown-errors r (:stmt t))
+        errors (group-by error-place said)]
     {:name (:name t)
      :status (:status r)
      :steps (mapv (fn [s]
@@ -11177,16 +11174,33 @@
                      :before (mapv (fn [g] (shown-goal (:goal g) names)) (:before s))
                      :after (mapv (fn [g] (shown-goal g names)) (:after s))
                      :errors (when (:jank-step s)
-                               (mapv (fn [d] (render-jank (str (:message d)) names))
-                                     (get errors (error-place s))))})
+                               (mapv :message (get errors (error-place s))))})
                   (whole-steps (:steps r)))
-     :errors (shown-errors r (:stmt t))}))
+     :errors (mapv (fn [e] (select-keys e [:step :line :message])) said)}))
 
-(defn attempts-of
-  "What came out each time theorem `t` was checked in this process, oldest first."
-  [t]
-  (mapv (fn [r] {:status (:status r) :errors (shown-errors r (:stmt t))})
-        (get (deref attempts) (:name t))))
+(defn steps-of [t]
+  (proof-of t (with-steps (fn [] (check-named! t)))))
+
+;; What shows the proof that someone works on, if anything does (the cards window): a function
+;; called with {:theorem t} when a check of `t` starts at the REPL, and with {:theorem t
+;; :proof p}, as proof-of has it, when it ends.
+(defonce follower (atom nil))
+
+(defn asked!
+  "What `f` returns, which checks theorem `t` for someone at the REPL. The follower is told."
+  [t f]
+  (if-let [tell (deref follower)]
+    (do
+      (tell {:theorem t})
+      (let [r (try
+                (with-steps f)
+                (catch cpp/jank.runtime.object_ref e
+                  (tell {:theorem t :proof {:name (:name t) :status :error :steps []
+                                            :errors [{:message (str (ex-message e))}]}})
+                  (throw e)))]
+        (tell {:theorem t :proof (proof-of t r)})
+        (dissoc r :steps)))
+    (f)))
 
 (defn model-of
   "The Lean model of the jank function `sym` (resolved in namespace `ctx`):
@@ -13261,6 +13275,13 @@
          (when (seq fns)
            (str "\n" (filled-text fns filled names))))))
 
+(defn error-text
+  "What the error `d` says, with jank names: the step that made a goal False, if one did."
+  [d stmt names]
+  (if-let [goal (:was-false-of d)]
+    (was-false-text goal (:jank-step d) stmt names)
+    (render-jank (str (:message d)) names)))
+
 (defn format-diagnostics-of
   "Format a proof result map's error diagnostics using `.jank` source locations,
   jank-rendered messages, and referenced real-code locations."
@@ -13295,9 +13316,7 @@
                                                                              (when (:line rf) (str ":" (:line rf)))
                                                                              ")"))))
                                                 (:jank-refs d)))))
-                     msg (if-let [goal (:was-false-of d)]
-                           (was-false-text goal (:jank-step d) stmt names)
-                           (render-jank (str (:message d)) names))
+                     msg (error-text d stmt names)
                      indented-msg (str "  message:\n"
                                        (str/join "\n" (map (fn [l] (str "    " l))
                                                            (str/split msg #"\n"))))]

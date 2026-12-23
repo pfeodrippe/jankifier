@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The REPL of the project this is run in, with the cards window: `../jank2lean/tools/cards.sh`.
-# Connect your editor to the port in .nrepl-port, then `(require '[jank2lean.cards :as lc])`
-# and `(lc/replay! some-theorem)`. Arguments go to the window (`--hidden`, `--scale 2`).
+# Connect your editor to the port in .nrepl-port: the theorem that you l/check! or l/explain is
+# on a card that stays. Arguments go to the window (`--hidden`, `--scale 2`).
 # The first start compiles Dear ImGui: as C++17, by the Command Line Tools, and outside
 # jank-build's sandbox (its build asks Homebrew where GLFW is).
 set -euo pipefail

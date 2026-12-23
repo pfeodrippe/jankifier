@@ -162,18 +162,16 @@ def clicks(dx, dy, times, seconds=0.9):
     return after
 
 
-def marks(total, *steps, first=4.0, seconds=2.2, tries=None):
-    """After a form, on a proof's card (jank2lean.cards): steps of its `total` gone to with their
-    marks in the bar, one after the other, each looked at for `seconds`. `tries`: the earlier
-    try, and what is there now, looked at before the last step, for that long each."""
+def marks(*steps, first=3.0, seconds=2.2):
+    """After a form, on the proof's card (jank2lean.cards): `first` seconds of the step it opened
+    at, then these steps, gone to with their marks in the bar, each looked at for `seconds`."""
     def after(window, pause):
-        def go(dx, dy, look):
-            window.point(dx, dy); pause(0.5)
-            window.click(dx, dy); pause(look)
-        pause(first)  # The step the card opened at.
+        pause(first)
         for step in steps:
-            if tries and step == steps[-1]: go(20, 44, tries); go(70, 44, 1.0)
-            go(110 + 678 * (step - 0.5) / total, 12, seconds)
+            where = window.eval(f"(jank2lean.cards/mark {step})")["value"] or ""
+            x, y = (float(re.search(r":%s ([-\d.]+)" % k, where).group(1)) for k in ("x", "y"))
+            window.eval(f"(cards.core/pointer! {x} {y})"); pause(0.5)
+            window.eval(f"(cards.core/click! {x} {y})"); pause(seconds)
         window.pointer_off()
     return after
 
@@ -231,18 +229,20 @@ TAKES = {
             ('{:steps ["build" "convert" "open" "eval"] :at 4}', {"read": 4.0}),
         ],
     },
-    # A proof on a card (jank2lean/viz), in Raft's project.
+    # The proof being worked on, on its card (jank2lean/viz), in Raft's project.
     "proofs": {
         "project": JANKIFIER + "/raft", "script": "../jank2lean/tools/cards.sh",
         "tutorial": JANKIFIER + "/jank2lean/viz/tutorial.jank",
         "forms": [
-            ("(l/defthm eleven-more", {"read": 3.0}),
-            ("(lc/replay! eleven-more", {"read": 6.0}),
+            ("(l/defthm ten-more", {"nth": 0, "read": 3.0}),
+            ("(l/check! ten-more", {"nth": 0, "read": 7.0}),
+            ("(l/defthm ten-more", {"nth": 1, "read": 2.5}),
+            ("(l/check! ten-more", {"nth": 1, "read": 4.0}),
             ("(l/defthm gauss", {"read": 3.5}),
-            ("(lc/replay! gauss)", {"nth": 0, "read": 1.0, "after": marks(4, 2, 3, 4, first=6.0, seconds=3.0)}),
-            ("(lc/replay! gauss)", {"nth": 1, "read": 1.5, "after": marks(6, 2, 3, 4, 5, 6, seconds=2.6, tries=3.5)}),
+            ("(l/check! gauss)", {"nth": 0, "read": 1.0, "after": marks(2, 3, 4, first=5.0, seconds=3.0)}),
+            ("(l/check! gauss)", {"nth": 1, "read": 1.5, "after": marks(2, 3, 4, 5, 6, first=2.5, seconds=2.8)}),
             ("(require '[raft", {"read": 1.5}),
-            ("(lc/replay! votes", {"read": 2.0, "after": marks(169, 10, 45, 100, 150, 169, seconds=3.2)}),
+            ("(l/check! votes", {"read": 2.0, "after": marks(10, 45, 100, 150, 169, first=3.5, seconds=3.2)}),
         ],
     },
     "harness": {
