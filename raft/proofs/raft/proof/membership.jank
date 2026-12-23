@@ -110,46 +110,6 @@
 (l/defschema dyn-commands-agree? [[nodes [:vec c/Node]]] :bool)
 
 ;; ---------------------------------------------------------------------------
-;; Theorem statements over the real dynamic raft.server cluster.
-;; ---------------------------------------------------------------------------
-
-(l/defclaim dyn-election-safety []
-  (l/forall [universe [:vec :i32] init-ids [:vec :i32] actions [:vec DynAction]]
-    (l/=> (dyn-ids-ok? universe init-ids)
-          (< (count actions) 2147483647)
-          (s/leaders-agree? (run-dyn-cluster universe init-ids actions)))))
-
-(l/defclaim dyn-one-sender []
-  (l/forall [universe [:vec :i32] init-ids [:vec :i32] actions [:vec DynAction]]
-    (l/=> (dyn-ids-ok? universe init-ids)
-          (< (count actions) 2147483647)
-          (s/ae-senders-agree? (s/network (run-dyn-cluster universe init-ids actions))))))
-
-(l/defclaim dyn-log-matching []
-  (l/forall [universe [:vec :i32] init-ids [:vec :i32] actions [:vec DynAction]]
-    (l/=> (dyn-ids-ok? universe init-ids)
-          (< (count actions) 2147483647)
-          (s/logs-match? (run-dyn-cluster universe init-ids actions)))))
-
-(l/defclaim dyn-leader-completeness []
-  (l/forall [universe [:vec :i32] init-ids [:vec :i32] actions [:vec DynAction]]
-    (l/=> (dyn-ids-ok? universe init-ids)
-          (< (count actions) 2147483647)
-          (s/leaders-complete? (run-dyn-cluster universe init-ids actions)))))
-
-(l/defclaim dyn-state-machine-safety []
-  (l/forall [universe [:vec :i32] init-ids [:vec :i32] actions [:vec DynAction]]
-    (l/=> (dyn-ids-ok? universe init-ids)
-          (< (count actions) 2147483647)
-          (s/commits-agree? (run-dyn-cluster universe init-ids actions)))))
-
-(l/defclaim dyn-commands-safety []
-  (l/forall [universe [:vec :i32] init-ids [:vec :i32] actions [:vec DynAction]]
-    (l/=> (dyn-ids-ok? universe init-ids)
-          (< (count actions) 2147483647)
-          (dyn-commands-agree? (run-dyn-cluster universe init-ids actions)))))
-
-;; ---------------------------------------------------------------------------
 ;; Pre-fix mutants for Lean-side l/search! bug demonstrations.
 ;; ---------------------------------------------------------------------------
 
@@ -299,150 +259,14 @@
    (dtick 3)
    (ddel 20) (ddel 31)])
 
-;; Live witness run on the REAL raft.server:
-;; universe = [1 2 3 4], init-ids = [1 2 3] (server 4 starts with peers = []).
-;;   1. 1 wins term 1, commits cmd 42 (satisfying can-change-config? in term 1!).
-;;   2. 1 adds standby server 4 (C1=[1 2 3 4]), commits C1 and replicates to 4.
-;;   3. 1 removes server 3 (C2=[1 2 4]), commits C2 and replicates to 4.
-;;   4. Newly joined server 4 wins term 2 as leader of [1 2 4]!
-(defn leader-of-term-4? [nodes]
-  (reduce (fn [found n]
-            (or found (and (= (:id (:mem n)) 4)
-                           (= (:role (:mem n)) :leader)
-                           (= (:current-term (:mem n)) 2)
-                           (= (:peers (:mem n)) [1 2 4]))))
-          false nodes))
-(l/defschema leader-of-term-4? [[nodes [:vec c/Node]]] :bool)
-
-;; Network trace for live-join-remove-run on real raft.server:
-;;   (dtick 1): sent1=[RV(1->2), RV(1->3)] (0,1)
-;;   (ddel 0): sent2=[VR(2->1)] (2)
-;;   (ddel 2): 1 leader (term 1), sends 2 HBs -> sent1=0..3, sent2=4
-;;   (dsub 1 42): 1 appends cmd 42 (idx 1), sends 2 AEs -> sent1=0..5 (4=AE->2, 5=AE->3), sent2=6
-;;   (ddel 4): 2 accepts idx 1, sends AR(2->1,m=1) -> sent2=6..7 (7=AR->1)
-;;   (ddel 7): 1 commits idx 1!
-;;   (dadd 1 4): 1 appends C1=[1 2 3 4] (idx 2), sends 3 AEs -> sent1=0..8 (6=AE->2,7=AE->3,8=AE->4), sent2=9..10
-;;   (ddel 6): 2 accepts idx 2, sends AR(2->1,m=2) -> sent2=9..11 (11=AR->1)
-;;   (ddel 8): 4 (from []) accepts idx 1 & 2 (peers=[1 2 3 4]!), sends AR(4->1,m=2) -> sent4=12
-;;   (ddel 11): 1 updates match[2]=2 (count=2 < quorum 3)
-;;   (ddel 12): 1 updates match[4]=2 (count=3 >= quorum 3 -> commits idx 2!)
-;;   (drem 1 3): 1 appends C2=[1 2 4] (idx 3), sends 2 AEs -> sent1=0..10 (9=AE->2,10=AE->4), sent2=11..13, sent4=14
-;;   (ddel 10): 4 accepts idx 3 (peers=[1 2 4]!), sends AR(4->1,m=3) -> sent4=14..15 (15=AR->1)
-;;   (ddel 15): 1 updates match[4]=3 (count=2 >= quorum 2 -> commits idx 3!)
-;;   (dtick 4): 4 (peers=[1 2 4], last-term=1, last-index=3) starts term 2!
-;;     sent4=14..17 (16=RV(4->1), 17=RV(4->2))
-;;   (ddel 17): 2 (last-index=2 < 3) grants vote to 4!
-;;     sent2=11..14 (14=VR(2->4,t=2)), sent4=15..18
-;;   (ddel 14): 4 gets {4, 2} = quorum 2 of [1 2 4] -> LEADER OF TERM 2!
-(def live-join-remove-run
-  [(dtick 1)
-   (ddel 0)
-   (ddel 2)
-   (dsub 1 42)
-   (ddel 4)
-   (ddel 7)
-   (dadd 1 4)
-   (ddel 6)
-   (ddel 8)
-   (ddel 11)
-   (ddel 12)
-   (drem 1 3)
-   (ddel 10)
-   (ddel 15)
-   (dtick 4)
-   (ddel 17)
-   (ddel 14)])
-
-;; Witness search: negation fails with :counterexample, proving server 4 really
-;; joins from [], commits [1 2 3 4] and [1 2 4], and wins term 2.
-
 (l/defsearch search-local-bug
   [[universe [:vec :i32]] [init-ids [:vec :i32]] [actions [:vec DynAction]]]
   (= (s/leaders-agree? (run-dyn-local universe init-ids actions)) true)
   {:in {universe [[1 2 3]] init-ids [[1 2 3]] actions [local-split-run]}
    :expect :counterexample})
 
-(l/defsearch search-local-fixed
-  (dyn-election-safety)
-  {:in {universe [[1 2 3]] init-ids [[1 2 3]] actions [local-split-run]}})
-
 (l/defsearch search-ongaro-2015-bug
   [[universe [:vec :i32]] [init-ids [:vec :i32]] [actions [:vec DynAction]]]
   (= (s/leaders-agree? (run-dyn-no-term-guard universe init-ids actions)) true)
   {:in {universe [[1 2 3 4]] init-ids [[1 2 3 4]] actions [ongaro-2015-split-run]}
    :expect :counterexample})
-
-(l/defsearch search-ongaro-2015-fixed
-  (dyn-election-safety)
-  {:in {universe [[1 2 3 4]] init-ids [[1 2 3 4]] actions [ongaro-2015-split-run]}})
-
-(l/defsearch search-live-join-remove
-  [[universe [:vec :i32]] [init-ids [:vec :i32]] [actions [:vec DynAction]]]
-  (= (leader-of-term-4? (run-dyn-cluster universe init-ids actions)) false)
-  {:in {universe [[1 2 3 4]] init-ids [[1 2 3]] actions [live-join-remove-run]}
-   :expect :counterexample})
-
-(l/defsearch search-live-safety
-  (dyn-state-machine-safety)
-  {:in {universe [[1 2 3 4]] init-ids [[1 2 3]] actions [live-join-remove-run]}})
-
-(l/defsearch search-live-commands
-  (dyn-commands-safety)
-  {:in {universe [[1 2 3 4]] init-ids [[1 2 3]] actions [live-join-remove-run]}})
-
-;; The three rules that keep committed entries (STATE_MACHINE_SAFETY.md): for each, a run
-;; that the real server gets through, and that ends with servers that disagree when the
-;; rule is gone.
-
-(def older-log-run
-  "Server 1 commits 42 with 2's help. Then 3, whose log is empty, asks for votes."
-  [(dtick 1) (ddel 0) (ddel 2) (dsub 1 42) (ddel 4) (ddel 7) (dtick 3) (dtick 3)
-   (ddel 11) (ddel 8) (dsub 3 7) (ddel 16) (ddel 9) (ddel 17) (ddel 10)])
-
-(def older-term-run
-  "Server 1 takes 42 and loses its term to 3, which takes 7. Leading again, 1 gets 42 to
-  most servers. Then 3 leads again: its 7 has the later term."
-  [(dtick 1) (ddel 0) (ddel 2) (dsub 1 42) (dtick 3) (dtick 3) (ddel 10) (ddel 7)
-   (dsub 3 7) (dtick 1) (ddel 6) (ddel 10) (dtick 1) (ddel 8) (ddel 13) (ddel 10)
-   (ddel 16) (ddel 12) (ddel 18) (dtick 3) (ddel 28) (ddel 19) (dtick 3) (ddel 31)
-   (ddel 20) (dsub 3 8) (ddel 36) (ddel 21) (ddel 38) (ddel 22)])
-
-(def early-change-run
-  "Server 1 commits 42 and starts to remove 4. Then 4 leads term 2 and removes 1 and 2,
-  with nothing of its own term committed. In term 3, 1 wins with 2's vote and 3 with 4's."
-  [(dtick 1) (ddel 0) (ddel 1) (ddel 3) (ddel 4) (dsub 1 42) (ddel 6) (ddel 7) (ddel 10)
-   (ddel 12) (dtick 1) (ddel 11) (drem 1 4) (dtick 4) (ddel 20) (ddel 22) (ddel 16)
-   (ddel 19) (drem 4 1) (ddel 28) (ddel 20) (drem 4 2) (ddel 30) (ddel 21) (ddel 23)
-   (dtick 1) (ddel 15) (ddel 20) (dtick 3) (ddel 28) (ddel 39)])
-
-(l/defsearch search-older-log
-  (dyn-state-machine-safety)
-  {:in {universe [[1 2 3]] init-ids [[1 2 3]] actions [older-log-run]}})
-
-(l/defsearch search-older-term
-  (dyn-state-machine-safety)
-  {:in {universe [[1 2 3]] init-ids [[1 2 3]] actions [older-term-run]}})
-
-(l/defsearch search-early-change
-  (dyn-election-safety)
-  {:in {universe [[1 2 3 4]] init-ids [[1 2 3 4]] actions [early-change-run]}})
-
-(l/defmutant votes-for-an-older-log
-  "Rule 1: a server votes only for a log at least as up to date as its own."
-  core/vote-grant-condition?
-  {(up-to-date? s (:last-log-term msg) (:last-log-index msg)) true}
-  {:noticed-by [search-older-log]})
-
-(l/defmutant commits-an-older-term-by-count
-  "Rule 2: a leader commits by counting only entries of its own term."
-  core/commit-index-next
-  {(= candidate-term current-term) true}
-  {:noticed-by [search-older-term]})
-
-(l/defmutant changes-members-too-early
-  "Rule 3: a leader changes the members only once it has committed in its own term."
-  core/can-change-config?
-  {(= (:term (entry-at (:log state) (:commit-index state)))
-      (:current-term state))
-   true}
-  {:noticed-by [search-early-change]})

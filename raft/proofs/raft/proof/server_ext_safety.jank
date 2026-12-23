@@ -1,7 +1,7 @@
 (ns raft.proof.server-ext-safety
-  "Lean 4 proofs covering the remaining raft.transport and raft.server
-  extended handler boundaries (`handle-ext!`, `transfer-leadership!`,
-  `promote-learner!`, `submit-batch!`, and `transport/backoff-delay-ms`):
+  "What the functions do that raft.server's extra handlers call, one at a time, and
+  how long raft.transport waits before it dials again. raft.proof.node-safety is
+  about `handle-ext!` and `transfer-leadership!` themselves, in a cluster:
   - `transport-backoff-bounded`: `raft.transport/backoff-delay-ms` is bounded
     in [10, 500] ms and monotone for all retry counts fails >= 1.
   - `server-ext-prevote-crash-safety`: `:pre-vote` leaves persisted Raft state
@@ -20,9 +20,10 @@
             [raft.wire :as wire]
             [raft.server :as server]
             [raft.transport :as transport]
-            [raft.proof.model :refer [Entry Message RaftState VoteResult]]
-            [raft.proof.prod-features-safety :as pfs :refer [SnapshotChunk SnapshotStream ChunkResult]]
+            [raft.proof.model :refer [Entry Message RaftState SnapshotStream VoteResult]]
+            [raft.proof.prod-features-safety :as pfs :refer [ChunkResult]]
             [raft.proof.ops-safety :as os :refer [PromoteResult]]
+            [raft.proof.transport-safety]
             [lean.int32 :as Int32]
             [lean.iff :as Iff]
             [lean.list :as List]
@@ -79,7 +80,7 @@
                   (< (:current-term s) (:current-term s2))
                   (= (:voted-for s2) (:id s))))
          (l/same-fields s2 s [:log :commit-index])))
-  {:by (l/grind-with ops/handle-timeout-now core/step-down core/start-election core/become-candidate core/become-leader)})
+  {:by (l/grind-with ops/handle-timeout-now ops/timeout-now-accepted? core/step-down core/start-election core/become-candidate core/become-leader)})
 
 ;; ---------------------------------------------------------------------------
 ;; Theorem 4: handle-ext! :install-snapshot-chunk safety (term, commit, non-install)
@@ -87,7 +88,7 @@
 
 (l/deflemma install-reassembled-safe
   "install-reassembled never decreases current-term or commit-index."
-  [[s RaftState] [msg SnapshotChunk] [buf [:vec :nat]]]
+  [[s RaftState] [msg Message] [buf [:vec :nat]]]
   (and (<= (:current-term s) (:current-term (proto/install-reassembled s msg buf)))
        (<= (l/int (:commit-index s)) (l/int (:commit-index (proto/install-reassembled s msg buf)))))
   {:by (l/grind-with proto/install-reassembled core/install-snapshot-state Int32/max-def Int32/le-iff-toInt-le)})
@@ -96,7 +97,7 @@
   "handle-ext! :install-snapshot-chunk leaves RaftState untouched while
   buffering incomplete chunks (:installed = false), and never decreases
   current-term or commit-index when installing the final chunk."
-  [[s RaftState] [strm SnapshotStream] [msg SnapshotChunk]]
+  [[s RaftState] [strm SnapshotStream] [msg Message]]
   (let [r (proto/apply-snapshot-chunk s strm msg)]
     (and (l/=> (= (:installed r) false) (= (:state r) s))
          (<= (:current-term s) (:current-term (:state r)))

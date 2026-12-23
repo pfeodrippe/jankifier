@@ -1,6 +1,6 @@
 # Two servers never disagree on what was committed
 
-This file explains one theorem, `dyn-cluster-state-machine-safety`, from scratch. You don't need
+This file explains one theorem, `raft.proof.node-safety/state-machine-safety`, from scratch. You don't need
 to know Raft or Lean. If you can read Clojure, you can read this.
 
 - [The promise](#the-promise)
@@ -98,25 +98,25 @@ real server the same events end with no leader and nothing committed.
 
 ## What the theorem says
 
-This is the whole statement, from [membership.jank](proofs/raft/proof/membership.jank):
+This is the whole statement, from [node.jank](proofs/raft/proof/node.jank):
 
 ```clojure
-(l/defclaim dyn-state-machine-safety []
-  (l/forall [universe [:vec :i32] init-ids [:vec :i32] actions [:vec DynAction]]
-    (l/=> (dyn-ids-ok? universe init-ids)
+(l/defclaim state-machine-safety []
+  (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
+    (l/=> (m/dyn-ids-ok? universe init)
           (< (count actions) 2147483647)
-          (s/commits-agree? (run-dyn-cluster universe init-ids actions)))))
+          (s/commits-agree? (run-cluster universe init actions)))))
 ```
 
 Piece by piece:
 
 - **`l/forall`**: for every value of these three. Not for some examples, for all of them.
 - **`universe`**: the ids of all the servers that will ever exist.
-- **`init-ids`**: the ones that are members at the start. The others wait to be added.
+- **`init`**: the ones that are members at the start. The others wait to be added.
 - **`actions`**: what happens, in order. Any list.
 - **`l/=>`**: "if these hold, then". The ids must be sensible (different from each other, not 0 or -1, at least one
   member), and there are fewer than 2,147,483,647 actions, because the server counts with 32-bit numbers.
-- **`run-dyn-cluster`**: starts the servers and does the actions one by one.
+- **`run-cluster`**: starts the servers and does the actions one by one.
 - **`commits-agree?`**: every two servers have the same entries up to the smaller of their commit positions.
 
 An action is one of these:
@@ -128,10 +128,11 @@ An action is one of these:
 | `:submit`, `:submit-client` | A client sends a command |
 | `:compact` | A server throws away the start of its log and keeps a snapshot |
 | `:add-peer`, `:remove-peer` | Someone asks to change the members |
+| `:transfer` | A leader hands its place to another server, with a TimeoutNow message |
 
 Any of them can also **crash** the server after any number of its disk writes and messages.
 
-`run-dyn-cluster` never decides that an action is unlikely. The list can deliver the same message ten times,
+`run-cluster` never decides that an action is unlikely. The list can deliver the same message ten times,
 fire all timers at once, or crash a server on each step.
 
 ## What is real and what is modeled
@@ -141,10 +142,11 @@ rewrote Raft for the proof.
 
 | Real server code | Stand-in |
 |---|---|
-| `server/handle!`, for all the messages it takes | Sending: the message goes to a list of all messages ever sent |
+| `server/handle-ext!`, which takes every message, as in the node's own loop | Sending: the message goes to a list of all messages ever sent |
 | `server/tick-at!`, `submit!`, `submit-client!` | Saving: the state goes to a list of disk writes |
 | `server/compact!`, `add-peer!`, `remove-peer!` | The clock: any timer can fire at any moment |
-| Everything they call in `raft.core` and `raft.cluster` | |
+| `server/transfer-leadership!` | |
+| Everything they call in `raft.core`, `raft.cluster` and `raft.ops` | |
 
 Commands are plain numbers in the model. The server only stores them and gives them back, so what's inside doesn't
 matter.
@@ -221,10 +223,10 @@ Raft's proof has exactly this shape:
 | Accounts | Raft |
 |---|---|
 | Two accounts | All the servers, and all messages ever sent |
-| `transfer` | `dyn-cluster-step`: one action |
+| `transfer` | `cluster-step`: one action |
 | The total stays the same | `dyn-inv?`: 17 facts stay true |
-| `one-transfer-keeps-the-total` | `dyn-cluster-step-inv` |
-| `any-transfers-keep-the-total` | `run-dyn-cluster-inv` |
+| `one-transfer-keeps-the-total` | `cluster-step-inv` |
+| `any-transfers-keep-the-total` | `run-cluster-inv` |
 
 The difference is the size of the invariant. "Two servers never disagree" isn't enough by itself: knowing only that,
 you can't show that it's still true after the next message. You have to find everything else that is always
@@ -267,33 +269,34 @@ save it:
 
 ## How the proof is built
 
-It's all in [membership_safety.jank](proofs/raft/proof/membership_safety.jank). The numbers:
+The end is in [node_safety.jank](proofs/raft/proof/node_safety.jank), and most of the work is in
+[membership_safety.jank](proofs/raft/proof/membership_safety.jank). The numbers, with everything they use:
 
 | | |
 |---|---|
-| Lemmas (small theorems it's built from) | 339 |
-| Lines, with their statements | about 11,900 |
-| Half of the lemmas have at most | 20 lines |
-| The longest, `mv-dyn-peers` | 372 lines |
+| Lemmas (small theorems it's built from) | 371 |
+| Lines, with their statements | about 12,300 |
+| Half of the lemmas have at most | 19 lines |
+| The longest, `mv-dyn-peers` | 371 lines |
 
 ### The end is short
 
 ```clojure
-(l/defthm dyn-cluster-state-machine-safety
-  "Dynamic State Machine Safety over the real raft.server: every two nodes hold
-  the same retained entries up to the smaller of their commit indexes."
-  (m/dyn-state-machine-safety)
+(l/defthm state-machine-safety
+  "No two nodes commit different entries at the same index, whatever happens to
+  them."
+  (n/state-machine-safety)
   {:proof
    [(l/intro universe init actions ok short)
-    (l/obtain [G lid L inv] := (run-dyn-cluster-inv _ universe init actions ok (by (l/simp :using short))))
-    (l/exact (dyn-commits-agree-of universe init _ _ G lid L inv))]})
+    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok (by (l/simp :using short))))
+    (l/exact (commits-agree-of universe init _ _ inv))]})
 ```
 
 It reads:
 
 1. Take any servers, members and actions.
-2. After all the actions, the 17 facts are true (`run-dyn-cluster-inv`).
-3. When the 17 facts are true, no two servers disagree (`dyn-commits-agree-of`).
+2. After all the actions, the 17 facts are true (`run-cluster-inv`).
+3. When the 17 facts are true, no two servers disagree (`commits-agree-of`).
 
 ### Three things that exist only in the proof
 
@@ -348,6 +351,11 @@ facts are about what is on disk and what was sent, and a restart changes neither
 crashes and comes back as a follower in the same term. It must not vote for someone else in that term, and it doesn't,
 because its vote for itself is on its disk.
 
+Handing over the leadership needed no new facts. The server that gets a TimeoutNow starts an election in the
+term after the sender's. It ends up exactly like a server whose timer fired once for each term it was behind, and
+that crashed each time after saving but before asking anyone for a vote, and whose timer then fires once more. All
+of that was already covered, so `accepted-step` shows that the two are the same, and the 17 facts stay true.
+
 The two lemmas with the ideas from [above](#why-raft-keeps-the-promise) are:
 
 - `quorums-meet-one-diff`: majorities of two member lists that differ by one server share a server.
@@ -369,13 +377,13 @@ The proof couldn't be finished until these were fixed in the server
 From the `raft` folder. It can take a few minutes the first time:
 
 ```sh
-lein prove proofs/raft/proof/membership_safety.jank '@check raft.proof.membership-safety'
+lein prove proofs/raft/proof/node_safety.jank '@check raft.proof.node-safety'
 ```
 
 This checks six theorems that come from the same 17 facts. Each prints a line like this one:
 
 ```
-[check] raft.proof.membership-safety/dyn-cluster-state-machine-safety :ok as expected
+[check] raft.proof.node-safety/state-machine-safety :ok as expected
 ```
 
 Or from a REPL (`lein repl`, or your editor):
@@ -383,12 +391,13 @@ Or from a REPL (`lein repl`, or your editor):
 ```clojure
 (require '[jank2lean :as l]
          '[raft.proof.membership :as m]
-         '[raft.proof.membership-safety :as ms])
+         '[raft.proof.node :as n]
+         '[raft.proof.node-safety :as ns])
 
-(l/check! ms/dyn-cluster-state-machine-safety)  ; :status :ok
+(l/check! ns/state-machine-safety)   ; :status :ok
 
 ;; Rule 3 taken out: Lean runs those events and finds the two leaders.
-(l/check! m/search-ongaro-2015-bug)             ; :status :counterexample
+(l/check! m/search-ongaro-2015-bug)  ; :status :counterexample
 ```
 
 ### Break it
@@ -407,12 +416,13 @@ different shape. So for each rule there is also a list of events where servers d
 real code. You don't have to edit anything to see it. This takes the rule out of the real function while it checks:
 
 ```clojure
-(l/check! m/votes-for-an-older-log)          ; rule 1, :status :caught
-(l/check! m/commits-an-older-term-by-count)  ; rule 2, :status :caught
-(l/check! m/changes-members-too-early)       ; rule 3, :status :caught
+(l/check! n/votes-for-an-older-log)          ; rule 1, :status :caught
+(l/check! n/commits-an-older-term-by-count)  ; rule 2, :status :caught
+(l/check! n/changes-members-too-early)       ; rule 3, :status :caught
+(l/check! n/leads-without-asking)            ; a hand-over without votes, :status :caught
 ```
 
-They are at the end of [membership.jank](proofs/raft/proof/membership.jank), and `:checks` in the result has the events.
+They are at the end of [node.jank](proofs/raft/proof/node.jank), and `:checks` in the result has the events.
 [The report](AUDIT_REPORT.md#4-negative-non-vacuity-mutants) lists every known mistake that is tried like this, and the ones
 that no theorem notices yet.
 
@@ -425,9 +435,9 @@ It's a strong theorem, but it isn't about everything:
 - **It trusts the disk.** After a crash, a server reads back exactly what it last saved. The code that writes and reads
   the files has its own, weaker theorems.
 - **It compares servers at one moment.** It doesn't say that what is committed now is still there later.
-- **It leaves out some messages.** PreVote, TimeoutNow and learners go through `server/handle-ext!`, which isn't in
-  this model.
-- **It compares only what is still in the logs.** `dyn-cluster-commands-safety`, right after it in the file, compares the
+- **It leaves out learners**, servers that get the log but don't vote. A server also answers PreVote requests and takes
+  snapshots in pieces, but no server sends those today, so they never happen in the theorem either.
+- **It compares only what is still in the logs.** `commands-safety`, right after it in the file, compares the
   whole list of committed commands, including the compacted ones.
 - **It trusts the translation.** If jank2lean translated some jank code wrongly, the theorem would be about
   something else.

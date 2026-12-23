@@ -1,66 +1,37 @@
 (ns raft.proof.system-safety
-  "Whole-System End-to-End Production Raft Safety Proofs.
+  "Raft's promises for the cluster of raft.proof.node, with the parts around it: a
+  node takes a message only when raft.transport/auth-ok? accepts its token, and it
+  can come back at any time from the log on its disk (raft.wal/recover-from-disk),
+  whatever a crash left at the end of the file.
 
-  Composes ALL layers of the real Raft implementation into ONE unified
-  whole-cluster execution machine (`sys-step` / `sys-run-cluster`):
-    - What a node takes from the network (`raft.transport/auth-ok?`)
-    - Core server handlers & crash prefixes (`raft.server/handle!`, `tick-at!`,
-      `submit!`, `submit-client!`, `compact!`)
-    - Production protocol extensions (`raft.protocol/handle-pre-vote`,
-      `raft.protocol/apply-snapshot-chunk`, `raft.ops/append-batch`,
-      `raft.ops/handle-timeout-now`)
-    - Durable WAL recovery (`raft.wal/recover-from-disk`, `raft.core/restarted`)
-    - Pluggable KV state machine (`raft.sm/state-kv`)
-
-  Proves (standard Lean axioms only, zero custom .lean files):
-    1. `raft-whole-system-election-safety`: over ANY sequence of mixed
-       `SysAction`s (core RPCs, messages with the right or a wrong token,
-       PreVote, Leadership Transfer TimeoutNow, batched
-       client appends, snapshot chunk buffering, WAL crash recovery, and
-       arbitrary I/O crashes), two leaders of the same term are ALWAYS the
-       same node.
-    2. `raft-whole-system-kv-state-machine-safety`: composing whole-cluster
-       `cluster-snapshot-safety` with real `raft.sm/state-kv`, any two nodes
-       with equal commit indices have IDENTICAL live KV state machine maps.
-    3. `raft-whole-system-handle-stale-term-timer`: proved directly on REAL
-       `raft.server/handle!` in `raft.proof.world`: stale-term AppendEntries
-       and InstallSnapshot NEVER reset `election-deadline` (Raft §5.2).
-    4. Non-vacuity mutants (`:error`): unconditional deadline reset in
-       `handle!` fails Theorem 3, and a gate that takes any token fails
-       a-wrong-token-changes-nothing.
-
-  Not the program's own path yet: PreVote, batches, TimeoutNow and snapshot
-  chunks call `raft.protocol` and `raft.ops`, not `raft.server/handle-ext!`, so
-  what the server sends for them isn't on this network."
+    - raft-whole-system-safety: one leader per term, and no two nodes commit
+      different entries at an index.
+    - raft-whole-system-kv-state-machine-safety: nodes with the same commit index
+      have the same key-value store (raft.sm).
+    - raft-whole-system-handle-stale-term-timer: a message from an older term
+      doesn't reset the election timer (raft.server/handle!).
+    - a-wrong-token-changes-nothing."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
-            [raft.cluster :as cluster]
             [raft.server :as server]
             [raft.transport :as transport]
             [raft.wal :as wal]
-            [raft.protocol :as proto]
-            [raft.ops :as ops]
             [raft.sm :as sm]
             [raft.proof.model :refer [Entry Message RaftState]]
             [raft.proof.world :as w :refer [Server WorldEvent]]
             [raft.proof.crash :as c :refer [Node Step]]
-            [raft.proof.crash-safety :as cs]
-            [raft.proof.servers :as s :refer [Action]]
-            [raft.proof.servers-safety :as ss]
+            [raft.proof.servers :as s]
             [raft.proof.commit-safety :as com]
             [raft.proof.storage-safety :as stor :refer [WalFrame]]
-            [raft.proof.prod-features-safety :as pfs :refer [SnapshotChunk SnapshotStream]]
-            [raft.proof.ops-safety :as os]
             [raft.proof.membership :as m :refer [DynAction]]
             [raft.proof.membership-safety :as ms]
+            [raft.proof.node :as n]
+            [raft.proof.node-safety :as ns]
             [lean.and :as And]
-            [lean.bool :as Bool]
             [lean.eq :as Eq]
             [lean.iff :as Iff]
-            [lean.int32 :as Int32]
             [lean.list :as List]
-            [lean.or :as Or]
-            [lean.core :refer [Bool Int32 Nat rfl ite-eq-left ite-false ite-true]]))
+            [lean.core :refer [rfl ite-eq-left]]))
 
 ;; ---------------------------------------------------------------------------
 ;; What a node takes from the network: raft.transport's own check of the token.
@@ -80,51 +51,14 @@
 (l/defschema taken? [[token [:maybe :string]] [auth [:maybe :string]] [msg Message]] :bool)
 
 ;; ---------------------------------------------------------------------------
-;; 1. Unified Whole-System Action & Step (`sys-step` / `sys-run-cluster`)
+;; The cluster
 ;; ---------------------------------------------------------------------------
 
 (l/defstruct-model SysAction
-  [[:kind :keyword]            ;; :core, :wire-deliver, :pre-vote, :submit-batch,
-                               ;; :timeout-now, :snapshot-chunk-buffer, :wal-recover
-   [:core-action Action]       ;; underlying core cluster action
-   [:auth [:maybe :string]]    ;; the token that came with a :wire-deliver
-   [:node :i32]                ;; target node id
-   [:cmds [:vec :nat]]         ;; batch of commands for ops/append-batch
-   [:msg Message]              ;; RPC for :pre-vote / :timeout-now
-   [:snap-strm SnapshotStream] ;; snapshot stream for :snapshot-chunk-buffer
-   [:snap-chunk SnapshotChunk] ;; snapshot chunk for :snapshot-chunk-buffer
-   [:wal-bad WalFrame]         ;; torn/corrupt WAL tail frame for :wal-recover
-   [:wal-junk [:vec WalFrame]]]) ;; arbitrary trailing bytes/frames after torn tail
-
-(defn sys-step-node-pre-vote [n target msg]
-  (if (= (:id (:mem n)) target)
-    (assoc n :mem (:state (proto/handle-pre-vote (:mem n) msg)))
-    n))
-(l/defschema sys-step-node-pre-vote [[n Node] [target :i32] [msg Message]] Node)
-
-(defn sys-step-node-batch [n target cmds]
-  (if (and (= (:id (:mem n)) target)
-           (= (:role (:mem n)) :leader))
-    (let [s2 (ops/append-batch (:mem n) cmds)]
-      (assoc n :mem s2 :disk s2))
-    n))
-(l/defschema sys-step-node-batch [[n Node] [target :i32] [cmds [:vec :nat]]] Node)
-
-(defn sys-step-node-timeout-now [n target msg]
-  (if (= (:id (:mem n)) target)
-    (let [s2 (ops/handle-timeout-now (:mem n) msg)]
-      (assoc n :mem s2 :disk s2))
-    n))
-(l/defschema sys-step-node-timeout-now [[n Node] [target :i32] [msg Message]] Node)
-
-(defn sys-step-node-snap-buffer [n target strm chunk]
-  (if (= (:id (:mem n)) target)
-    (let [r (proto/apply-snapshot-chunk (:mem n) strm chunk)]
-      (if (= (:installed r) false)
-        (assoc n :mem (:state r))
-        n))
-    n))
-(l/defschema sys-step-node-snap-buffer [[n Node] [target :i32] [strm SnapshotStream] [chunk SnapshotChunk]] Node)
+  [[:action DynAction]           ;; what happens; also :wal-recover, at its :node
+   [:auth [:maybe :string]]      ;; the token that came with a delivered message
+   [:wal-bad WalFrame]           ;; the first broken frame at the end of the log file
+   [:wal-junk [:vec WalFrame]]]) ;; and what follows it
 
 (defn pair-frames [a b]
   [a b])
@@ -134,147 +68,58 @@
   (into [f] fs))
 (l/defschema cons-frame [[f WalFrame] [fs [:vec WalFrame]]] [:vec WalFrame])
 
-(defn sys-step-node-wal-recover [n target bad junk]
-  (if (and (= (:id (:mem n)) target)
-           (= (wal/valid-frame? bad) false))
-    (let [d (:disk n)
-          vf1 (wal/encode-frame (wal/term-record (:current-term d)))
-          vf2 (wal/encode-frame (wal/vote-record (:current-term d) (:voted-for d)))
-          recovered (core/restarted
-                      (wal/recover-from-disk d true d (into (pair-frames vf1 vf2) (cons-frame bad junk))))]
-      (assoc n :mem recovered :disk recovered))
-    n))
-(l/defschema sys-step-node-wal-recover [[n Node] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]] Node)
+(defn recovered-node
+  "Node `n` started again from its disk: its snapshot, the records of its term and
+  vote, and a broken end."
+  [n bad junk]
+  (let [d (:disk n)
+        term (wal/encode-frame (wal/term-record (:current-term d)))
+        vote (wal/encode-frame (wal/vote-record (:current-term d) (:voted-for d)))
+        state (core/restarted
+                (wal/recover-from-disk d true d (into (pair-frames term vote) (cons-frame bad junk))))]
+    (assoc n :mem state :disk state)))
+(l/defschema recovered-node [[n Node] [bad WalFrame] [junk [:vec WalFrame]]] Node)
+
+(defn recover-nodes [nodes target bad junk]
+  (if (wal/valid-frame? bad)
+    nodes
+    (mapv (fn [n] (if (= (:id (:mem n)) target) (recovered-node n bad junk) n)) nodes)))
+(l/defschema recover-nodes
+  [[nodes [:vec Node]] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]] [:vec Node])
+
+(defn taken-from? [token auth nodes pick]
+  (let [net (s/network nodes)]
+    (and (< pick (count net))
+         (taken? token auth (nth net pick)))))
+(l/defschema taken-from?
+  [[token [:maybe :string]] [auth [:maybe :string]] [nodes [:vec Node]] [pick :nat]] :bool)
 
 (defn sys-step
-  "One step of the WHOLE production Raft cluster, composing:
-  - the token check of `raft.transport/auth-ok?`, on a message of the network,
-  - real `raft.server` handlers + crashes (`s/cluster-step`),
-  - `raft.protocol` (PreVote & incomplete snapshot chunk buffering),
-  - `raft.ops` (batched appends & TimeoutNow leadership transfer), and
-  - real `raft.wal/recover-from-disk` replaying valid encoded WAL frames
-    followed by an arbitrary torn/corrupt tail (`bad :: junk`)."
+  "One step of a cluster whose nodes have `token`."
   [token nodes a]
-  (case (:kind a)
-    :core
-    (s/cluster-step nodes (:core-action a) false)
-
-    :wire-deliver
-    (let [net (s/network nodes)
-          ca (assoc (:core-action a) :kind :deliver)
-          pick (:pick ca)]
-      (if (and (< pick (count net))
-               (taken? token (:auth a) (nth net pick)))
-        (s/cluster-step nodes ca false)
-        nodes))
-
-    :pre-vote
-    (mapv (fn [n] (sys-step-node-pre-vote n (:node a) (:msg a))) nodes)
-
-    :submit-batch
-    (mapv (fn [n] (sys-step-node-batch n (:node a) (:cmds a))) nodes)
-
-    :timeout-now
-    (mapv (fn [n] (sys-step-node-timeout-now n (:node a) (:msg a))) nodes)
-
-    :snapshot-chunk-buffer
-    (mapv (fn [n] (sys-step-node-snap-buffer n (:node a) (:snap-strm a) (:snap-chunk a))) nodes)
-
-    :wal-recover
-    (mapv (fn [n] (sys-step-node-wal-recover n (:node a) (:wal-bad a) (:wal-junk a))) nodes)
-
-    nodes))
-(l/defschema sys-step [[token [:maybe :string]] [nodes [:vec Node]] [a SysAction]]
-  [:vec Node])
+  (let [action (:action a)]
+    (case (:kind action)
+      :deliver (if (taken-from? token (:auth a) nodes (:pick action))
+                 (n/cluster-step nodes action)
+                 nodes)
+      :wal-recover (recover-nodes nodes (:node action) (:wal-bad a) (:wal-junk a))
+      (n/cluster-step nodes action))))
+(l/defschema sys-step [[token [:maybe :string]] [nodes [:vec Node]] [a SysAction]] [:vec Node])
 
 (defn sys-run-from [token nodes actions]
-  (reduce (fn [ns a] (sys-step token ns a)) nodes actions))
-(l/defschema sys-run-from [[token [:maybe :string]] [nodes [:vec Node]] [actions [:vec SysAction]]]
-  [:vec Node])
+  (reduce (fn [nodes a] (sys-step token nodes a)) nodes actions))
+(l/defschema sys-run-from
+  [[token [:maybe :string]] [nodes [:vec Node]] [actions [:vec SysAction]]] [:vec Node])
 
-(defn sys-run-cluster [ids token actions]
-  (sys-run-from token (s/boot ids) actions))
-(l/defschema sys-run-cluster [[ids [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
+(defn sys-run-cluster [universe init token actions]
+  (sys-run-from token (m/boot-dyn universe init) actions))
+(l/defschema sys-run-cluster
+  [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
   [:vec Node])
 
 ;; ---------------------------------------------------------------------------
-;; 2. Per-layer whole-cluster invariant preservation lemmas
+;; Coming back from the log file is a restart.
 ;; ---------------------------------------------------------------------------
-
-(l/deflemma network-map-same-sent
-  "If a node transformation preserves `:sent` on every node, the cluster network
-  is identical."
-  [[nodes [:vec Node]] [f [:fn Node Node]]]
-  (l/given [hsent (l/forall [n :in nodes] (= (:sent (f n)) (:sent n)))]
-    (= (s/network (mapv f nodes)) (s/network nodes))
-    {:proof
-   [(l/unfold s/network)
-    (l/induction nodes
-      (:nil (l/simp))
-      (:cons [hd tl ih]
-        (l/have hhd := (hsent hd (by l/simp)))
-        (l/have htl := (ih (fn [m hm] (hsent m (by (l/simp [hm]))))))
-        (l/simp :at htl)
-        (l/simp [hhd htl])))]}))
-
-(l/deflemma map-id-same
-  "If `f` preserves `(:id (:mem n))` on every element of `nodes`, mapping `id`
-  over `(mapv f nodes)` equals mapping `id` over `nodes`."
-  [[nodes [:vec Node]] [f [:fn Node Node]]]
-  (l/given [hid (l/forall [n :in nodes] (= (:id (:mem (f n))) (:id (:mem n))))]
-    (= (map (fn [n] (:id (:mem n))) (mapv f nodes))
-     (map (fn [n] (:id (:mem n))) nodes))
-    {:proof
-   [(l/induction nodes
-      (:nil (l/simp))
-      (:cons [hd tl _]
-        (l/simp)
-        (l/refine [(hid hd (by l/simp))
-                   (fn [m hm] (hid m (by (l/simp [hm]))))]))) ]}))
-
-(l/deflemma sys-step-pre-vote-noop
-  "PreVote leaves every node in the cluster identically unchanged."
-  [[n Node] [target :i32] [msg Message]]
-  (= (sys-step-node-pre-vote n target msg) n)
-  {:proof
-   [(l/unfold sys-step-node-pre-vote proto/handle-pre-vote)
-    (l/simp)]})
-
-(l/deflemma sys-step-snap-buffer-noop
-  "Buffering an incomplete snapshot chunk (`:installed = false`) leaves every
-  node identically unchanged."
-  [[n Node] [target :i32] [strm SnapshotStream] [chunk SnapshotChunk]]
-  (= (sys-step-node-snap-buffer n target strm chunk) n)
-  {:proof
-   [(l/unfold sys-step-node-snap-buffer proto/apply-snapshot-chunk)
-    (l/by-cases ht (= (:id (:mem n)) target))
-    [(l/simp [ht])
-     (l/by-cases h1 (< (:term chunk) (:current-term (:mem n))))
-     [(l/simp [h1])]
-     (l/by-cases h2 (= (:offset chunk) 0))
-     [(l/by-cases hd (= (:done chunk) true))
-      [(l/simp [h1 h2 hd])]
-      [(l/simp [h1 h2 hd])]]
-     (l/by-cases h3 (and (= (:active strm) true)
-                         (= (:term strm) (:term chunk))
-                         (= (:last-included-index strm) (:last-included-index chunk))
-                         (= (:last-included-term strm) (:last-included-term chunk))
-                         (= (:offset chunk) (count (:acc-commands strm)))))
-     [(l/obtain [ha hb hc hlt ho] := h3)
-      (l/by-cases hd (= (:done chunk) true))
-      [(l/simp [h1 h2 ha hb hc hlt ho hd])]
-      [(l/simp [h1 h2 ha hb hc hlt ho hd])]]
-     [(l/by-cases ha (= (:active strm) true))
-      [(l/by-cases hb (= (:term strm) (:term chunk)))
-       [(l/by-cases hc (= (:last-included-index strm) (:last-included-index chunk)))
-        [(l/by-cases hlt (= (:last-included-term strm) (:last-included-term chunk)))
-         [(l/have hno (not= (:offset chunk) (count (:acc-commands strm))) := (fn [o] (h3 [ha hb hc hlt o])))
-          (l/simp [h1 h2 ha hb hc hlt hno])]
-         [(l/simp [h1 h2 ha hb hc hlt])]]
-        [(l/simp [h1 h2 ha hb hc])]]
-       [(l/simp [h1 h2 ha hb])]]
-      [(l/simp [h1 h2 ha])]]]
-    [(l/simp [ht])]]})
 
 (l/deflemma apply-term-vote-self
   "Replaying a node's own `term-record` and `vote-record` is exact identity on `RaftState`."
@@ -342,373 +187,142 @@
                                       bad junk hbad)])
       (l/exact (apply-term-vote-self d))]}))
 
-(l/deflemma sys-step-wal-recover-eq
-  "For any node `n` and any corrupted frame `bad`, `sys-step-node-wal-recover`
-  validates & replays both real WAL frames (`term-record`, `vote-record`), stops
-  at `bad`, drops all `junk`, and is a restart of node `n`."
-  [[n Node] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]]
-  (= (sys-step-node-wal-recover n target bad junk)
-     (if (and (= (:id (:mem n)) target) (= (wal/valid-frame? bad) false))
-       (c/restart-node n)
-       n))
-  {:uses [wal-recover-term-vote-self]
-   :proof
-   [(l/unfold sys-step-node-wal-recover)
-    (l/by-cases hcond (and (= (:id (:mem n)) target) (= (wal/valid-frame? bad) false)))
-    [(l/obtain [hid hbad] := hcond)
-     (l/simp [hid hbad])
-     (l/rw [(wal-recover-term-vote-self (:disk n) bad junk hbad)])
-     (l/simp [c/restart-node])]
-    [(l/simp [hcond])]]})
-
-(l/deflemma sys-step-wal-recover-node-ok
-  "WAL recovery from a node's durable snapshot + two REAL valid encoded WAL
-  frames (`term-record`, `vote-record`) + arbitrary torn/corrupted tail
-  frames (`bad :: junk`) preserves `node-ok?`, id, and sent."
-  [[ids [:vec :i32]] [net [:vec Message]] [n Node] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]]
-  (l/given [ok (ss/node-ok? ids net n)]
-    (and (ss/node-ok? ids net (sys-step-node-wal-recover n target bad junk))
-       (= (:id (:mem (sys-step-node-wal-recover n target bad junk))) (:id (:mem n)))
-       (= (:sent (sys-step-node-wal-recover n target bad junk)) (:sent n)))
-    {:uses [sys-step-wal-recover-eq]
-   :proof
-   [(l/have same := (And/left (And/left ok)))
-    (l/rw [(sys-step-wal-recover-eq n target bad junk)])
-    l/split
-    [(l/exact [(ss/restart-node-ok ids net n ok)
-               (by (l/simp [c/restart-node core/restarted same]))
-               rfl])]
-    [(l/exact [ok rfl rfl])]]}))
-
-(l/deflemma advance-commit-snapshot-config
-  "advance-commit preserves snapshot-config."
-  [[s RaftState]]
-  (= (:snapshot-config (core/advance-commit s)) (:snapshot-config s))
-  {:proof
-   [(l/unfold core/advance-commit core/advance-commit-to)
-    l/dsimp
-    (l/then l/split (l/simp [core/apply-committed-clients]))]})
-
-(l/deflemma append-command-preserves-vote-fields
-  "Single core/append-command preserves id, peers, role, current-term,
-  voted-for, votes, snapshot-config, and no-config-entries."
-  [[st RaftState] [c :nat]]
-  (l/given [hnc (l/forall [e :in (:log st)] (= (:config e) []))]
-    (let [s2 (core/append-command st c)]
-    (and (= (:id s2) (:id st))
-         (= (:peers s2) (:peers st))
-         (= (:role s2) (:role st))
-         (= (:current-term s2) (:current-term st))
-         (= (:voted-for s2) (:voted-for st))
-         (= (:votes s2) (:votes st))
-         (= (:snapshot-config s2) (:snapshot-config st))
-         (l/forall [e :in (:log s2)] (= (:config e) []))))
-    {:uses [advance-commit-snapshot-config]
-   :proof
-   [(l/unfold core/append-command)
-    l/dsimp
-    (l/rw [(And/left (cs/advance-commit-keeps _))
-           (And/right (And/right (And/right (cs/advance-commit-keeps _))))
-           (And/left (cs/advance-commit-fields _))
-           (And/left (And/right (cs/advance-commit-keeps _)))
-           (And/left (And/right (And/right (cs/advance-commit-keeps _))))
-           (And/right (cs/advance-commit-fields _))
-           (advance-commit-snapshot-config _)
-           (And/left (cs/advance-commit-log-match _))])
-    (l/refine [rfl rfl rfl rfl rfl rfl rfl ?_])
-    (l/intro e he)
-    (l/simp [core/entry] :at he)
-    (l/obtain (or h1 h2) := he)
-    [(l/exact (hnc e h1))]
-    [(l/subst h2) (l/simp)]]}))
-
-(l/deflemma append-batch-preserves-vote-fields
-  "ops/append-batch on a leader preserves id, peers, role, current-term,
-  voted-for, votes, snapshot-config, and no-config-entries in log."
-  [[cmds [:vec :nat]] [s RaftState]]
-  (l/given [hlead (= (:role s) :leader) hnocfg (l/forall [e :in (:log s)] (= (:config e) []))]
-    (let [s2 (ops/append-batch s cmds)]
-    (and (= (:id s2) (:id s))
-         (= (:peers s2) (:peers s))
-         (= (:role s2) (:role s))
-         (= (:current-term s2) (:current-term s))
-         (= (:voted-for s2) (:voted-for s))
-         (= (:votes s2) (:votes s))
-         (= (:snapshot-config s2) (:snapshot-config s))
-         (l/forall [e :in (:log s2)] (= (:config e) []))))
-    {:uses [append-command-preserves-vote-fields]
-   :proof
-   [(l/unfold ops/append-batch)
-    (l/have hfold (l/forall [xs [:vec :nat] st RaftState]
-                    (l/=> (l/forall [e :in (:log st)] (= (:config e) []))
-                          (and (= (:id (reduce (fn [st0 c0] (core/append-command st0 c0)) st xs)) (:id st))
-                               (= (:peers (reduce (fn [st0 c0] (core/append-command st0 c0)) st xs)) (:peers st))
-                               (= (:role (reduce (fn [st0 c0] (core/append-command st0 c0)) st xs)) (:role st))
-                               (= (:current-term (reduce (fn [st0 c0] (core/append-command st0 c0)) st xs)) (:current-term st))
-                               (= (:voted-for (reduce (fn [st0 c0] (core/append-command st0 c0)) st xs)) (:voted-for st))
-                               (= (:votes (reduce (fn [st0 c0] (core/append-command st0 c0)) st xs)) (:votes st))
-                               (= (:snapshot-config (reduce (fn [st0 c0] (core/append-command st0 c0)) st xs)) (:snapshot-config st))
-                               (l/forall [e :in (:log (reduce (fn [st0 c0] (core/append-command st0 c0)) st xs))] (= (:config e) [])))))
-      := (by (l/intro xs)
-             (l/induction xs
-               (:nil (l/intro st hnc) (l/simp) (l/exact hnc))
-               (:cons [c tl ih]
-                 (l/intro st hnc)
-                 (l/simp [List/foldl])
-                 (l/obtain [hi hp hr ht hv hvs hsc hnc2] := (append-command-preserves-vote-fields st c hnc))
-                 (l/obtain [i1 p1 r1 t1 v1 vs1 sc1 nc1] := (ih (core/append-command st c) hnc2))
-                 (l/exact [(Eq/trans i1 hi) (Eq/trans p1 hp) (Eq/trans r1 hr) (Eq/trans t1 ht)
-                           (Eq/trans v1 hv) (Eq/trans vs1 hvs) (Eq/trans sc1 hsc) nc1])))))
-    (l/exact (hfold cmds s hnocfg))]}))
-
-(l/deflemma sys-step-batch-node-ok
-  "Batched client append on a leader preserves `node-ok?`, id, and sent."
-  [[ids [:vec :i32]] [net [:vec Message]] [n Node] [target :i32] [cmds [:vec :nat]]]
-  (l/given [ok (ss/node-ok? ids net n)]
-    (and (ss/node-ok? ids net (sys-step-node-batch n target cmds))
-       (= (:id (:mem (sys-step-node-batch n target cmds))) (:id (:mem n)))
-       (= (:sent (sys-step-node-batch n target cmds)) (:sent n)))
-    {:uses [append-batch-preserves-vote-fields]
-   :proof
-   [(l/unfold sys-step-node-batch)
-    (l/by-cases hcond (and (= (:id (:mem n)) target) (= (:role (:mem n)) :leader)))
-    [(l/obtain [hid-t hlead] := hcond)
-     (l/simp [hid-t hlead])
-     (l/obtain [[mem-is-disk real backed self] peers [from-node snap-cfg nocfg] good] := ok)
-     (l/have hnocfg-m (l/forall [e :in (:log (:mem n))] (= (:config e) []))
-       := (by (l/rw [mem-is-disk]) (l/exact nocfg)))
-     (l/obtain [hi hp hr ht hv hvs hsc hnc2] := (append-batch-preserves-vote-fields cmds (:mem n) hlead hnocfg-m))
-     (l/have hext (cs/extends? (:disk n) (ops/append-batch (:mem n) cmds))
-       := (by (l/rw [(<- mem-is-disk)])
-              (l/refine [hi (Or/inr [(Eq/symm ht) (Or/inr hv)])])))
-     (l/have hbacked := (cs/backed-after-persist (:disk n) (ops/append-batch (:mem n) cmds) (:sent n) backed hext))
-     (l/have hself (cs/voted-for-self? (ops/append-batch (:mem n) cmds))
-       := (by (l/unfold cs/voted-for-self? cs/campaigning? :at [self :goal])
-              (l/rw [hr hv hi ht mem-is-disk])
-              (l/exact self)))
-     (l/have hgood (ss/good? net (ops/append-batch (:mem n) cmds))
-       := (by (l/unfold ss/good? cs/campaigning? :at [good :goal])
-              (l/rw [hr ht hv hi hvs hp mem-is-disk])
-              (l/exact good)))
-     (l/have hfrom (l/forall [m :in (:sent n)] (and (= (:from m) (:id (ops/append-batch (:mem n) cmds))) (ss/static-msg? ids m)))
-       := (by (l/intro m hm)
-              (l/rw [hi mem-is-disk])
-              (l/exact (from-node m hm))))
-     (l/refine [[[rfl (by (l/rw [hi mem-is-disk]) (l/exact real)) hbacked hself]
-                 (by (l/rw [hp mem-is-disk]) (l/exact peers))
-                 [hfrom (by (l/rw [hsc mem-is-disk]) (l/exact snap-cfg)) hnc2]
-                 hgood]
-                (Eq/trans hi hid-t)])]
-    [(l/simp [hcond ok])]]}))
-
-(l/deflemma sys-step-timeout-now-node-ok
-  "Leadership transfer (`ops/handle-timeout-now`) preserves `node-ok?`, id, and sent."
-  [[ids [:vec :i32]] [net [:vec Message]] [n Node] [target :i32] [msg Message]]
-  (l/given [ok (ss/node-ok? ids net n)]
-    (and (ss/node-ok? ids net (sys-step-node-timeout-now n target msg))
-       (= (:id (:mem (sys-step-node-timeout-now n target msg))) (:id (:mem n)))
-       (= (:sent (sys-step-node-timeout-now n target msg)) (:sent n)))
+(l/deflemma recovered-is-restarted
+  "Whatever follows the first broken frame, the node starts from what it saved."
+  [[n Node] [bad WalFrame] [junk [:vec WalFrame]]]
+  (l/given [broken (= (wal/valid-frame? bad) false)]
+    (= (recovered-node n bad junk) (c/restart-node n))
     {:proof
-   [(l/have mem-is-disk (= (:mem n) (:disk n)) := (And/left (And/left ok)))
-    (l/have hrec (= {:mem (:mem n) :disk (:mem n) :sent (:sent n)} n)
-      := (by (l/cases n) (l/simp :at mem-is-disk) (l/simp [mem-is-disk])))
-    (l/unfold sys-step-node-timeout-now)
-    (l/by-cases ht (= (:id (:mem n)) target))
-    [(l/rw [(ite-eq-left ht)])
-     (l/unfold ops/handle-timeout-now)
-     (l/by-cases hcond (and (= (:type msg) :timeout-now)
-                            (= (:to msg) (:id (:mem n)))
-                            (= (:role (:mem n)) :follower)
-                            (= (core/member? (:peers (:mem n)) (:id (:mem n))) true)
-                            (>= (:term msg) (:current-term (:mem n)))))
-     [(l/obtain [hty hto hrl hmem hge] := hcond)
-      (l/simp [hty hto hrl hmem hge])
-      (l/obtain [[_ real backed _] peers [from-node snap-cfg nocfg] good] := ok)
-      (l/have hbase-props
-        (let [base (if (< (:current-term (:mem n)) (:term msg))
-                     (core/step-down (:mem n) (:term msg))
-                     (:mem n))]
-          (and (= (:id base) (:id (:mem n)))
-               (= (:peers base) (:peers (:mem n)))
-               (= (:log base) (:log (:mem n)))
-               (= (:snapshot-config base) (:snapshot-config (:mem n)))
-               (<= (:current-term (:mem n)) (:current-term base))
-               (ss/good? net base)))
-        :by [(l/by-cases hgt (< (:current-term (:mem n)) (:term msg)))
-             [(l/simp [hgt core/step-down])
-              (l/refine [(by l/omega) (ss/good-follower net _ (by (l/simp [core/step-down])))])]
-             [(l/simp [hgt])
-              (l/rw [mem-is-disk])
-              (l/exact good)]])
-      (l/obtain [b-id b-peers b-log b-sc b-term b-good] := hbase-props)
-      (l/have b-mem (= (core/member? (:peers (if (< (:current-term (:mem n)) (:term msg))
-                                               (core/step-down (:mem n) (:term msg))
-                                               (:mem n)))
-                                     (:id (if (< (:current-term (:mem n)) (:term msg))
-                                            (core/step-down (:mem n) (:term msg))
-                                            (:mem n))))
-                       true)
-        :by [(l/rw [b-peers b-id]) (l/exact hmem)])
-      (l/obtain [same-id _ next-term same-peers] := (cs/start-election-spec _ b-mem))
-      (l/have hlog-sc (and (= (:log (core/start-election (if (< (:current-term (:mem n)) (:term msg))
-                                                           (core/step-down (:mem n) (:term msg))
-                                                           (:mem n))))
-                              (:log (if (< (:current-term (:mem n)) (:term msg))
-                                      (core/step-down (:mem n) (:term msg))
-                                      (:mem n))))
-                           (= (:snapshot-config (core/start-election (if (< (:current-term (:mem n)) (:term msg))
-                                                                       (core/step-down (:mem n) (:term msg))
-                                                                       (:mem n))))
-                              (:snapshot-config (if (< (:current-term (:mem n)) (:term msg))
-                                                  (core/step-down (:mem n) (:term msg))
-                                                  (:mem n)))))
-        := (by (l/unfold core/start-election core/become-candidate)
-               (l/simp [b-mem core/become-leader])))
-      (l/have hext (cs/extends? (:disk n) (core/start-election (if (< (:current-term (:mem n)) (:term msg))
-                                                                 (core/step-down (:mem n) (:term msg))
-                                                                 (:mem n))))
-        := (by (l/rw [(<- mem-is-disk)])
-               (l/refine [(Eq/trans same-id b-id) (Or/inl (by (l/rw [next-term]) l/omega))])))
-      (l/have hbacked := (cs/backed-after-persist (:disk n)
-                           (core/start-election (if (< (:current-term (:mem n)) (:term msg))
-                                                  (core/step-down (:mem n) (:term msg))
-                                                  (:mem n)))
-                           (:sent n) backed hext))
-      (l/have hself := (cs/start-election-voted-for-self _ b-mem))
-      (l/have hgood := (ss/good-start-election net _ b-good))
-      (l/refine [[[rfl (by (l/rw [same-id b-id mem-is-disk]) (l/exact real)) hbacked hself]
-                  (by (l/rw [same-peers b-peers mem-is-disk]) (l/exact peers))
-                  [(fn [m hm] (by (l/rw [same-id b-id mem-is-disk]) (l/exact (from-node m hm))))
-                   (by (l/rw [(And/right hlog-sc) b-sc mem-is-disk]) (l/exact snap-cfg))
-                   (fn [e he] (by (l/rw [(And/left hlog-sc) b-log mem-is-disk] :at he) (l/exact (nocfg e he))))]
-                  hgood]
-                 (Eq/trans same-id b-id)])]
-     [(l/by-cases hty (= (:type msg) :timeout-now))
-      [(l/by-cases hto (= (:to msg) (:id (:mem n))))
-       [(l/by-cases hrl (= (:role (:mem n)) :follower))
-        [(l/by-cases hmem (= (core/member? (:peers (:mem n)) (:id (:mem n))) true))
-         [(l/have hlt (not (<= (:current-term (:mem n)) (:term msg))) := (fn [g] (hcond [hty hto hrl hmem g])))
-          (l/simp [hty hto hrl hmem hlt hrec ok])]
-         [(l/simp [hty hto hrl hmem hrec ok])]]
-        [(l/simp [hty hto hrl hrec ok])]]
-       [(l/simp [hty hto hrec ok])]]
-      [(l/simp [hty hrec ok])]]]
-    [(l/simp [ht ok])]]}))
+     [(l/unfold recovered-node)
+      l/dsimp
+      (l/rw [(wal-recover-term-vote-self (:disk n) bad junk broken)])
+      (l/simp [c/restart-node])]}))
 
-(l/deflemma map-preserves-cluster-inv
-  "Generic whole-cluster lifting lemma: any per-node transformation `f` that
-  preserves `node-ok?`, `:id`, and `:sent` preserves `ss/cluster-inv?`."
-  [[ids [:vec :i32]] [nodes [:vec Node]] [f [:fn Node Node]]]
-  (l/given [inv (ss/cluster-inv? ids nodes) hok (l/forall [n :in nodes]
-          (and (ss/node-ok? ids (s/network nodes) (f n))
-               (= (:id (:mem (f n))) (:id (:mem n)))
-               (= (:sent (f n)) (:sent n))))]
-    (ss/cluster-inv? ids (mapv f nodes))
-    {:uses [network-map-same-sent map-id-same]
-   :proof
-   [(l/have hnet (= (s/network (mapv f nodes)) (s/network nodes))
-      := (network-map-same-sent nodes f (fn [n hn] (And/right (And/right (hok n hn))))))
-    (l/have hids (= (map (fn [n] (:id (:mem n))) (mapv f nodes)) ids)
-      := (by (l/rw [(map-id-same nodes f (fn [n hn] (And/left (And/right (hok n hn)))))])
-             (l/exact (And/left inv))))
-    (l/unfold ss/cluster-inv?)
-    (l/refine [hids ?_])
-    (l/intro y hy)
-    (l/simp :only [List/mem-map] :at hy)
-    (l/obtain [x hx hfx] := hy)
-    (l/subst hfx)
-    (l/rw [hnet])
-    (l/exact (And/left (hok x hx)))]}))
+(l/deflemma recover-nodes-restart
+  "So the cluster is as it was, or one node started again."
+  [[nodes [:vec Node]] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]]
+  (or (= (recover-nodes nodes target bad junk) nodes)
+      (= (recover-nodes nodes target bad junk) (s/restart-nodes nodes target true)))
+  {:proof
+   [(l/unfold recover-nodes)
+    (l/by-cases fine (= (wal/valid-frame? bad) true))
+    [(l/simp [fine])]
+    [(l/simp :at fine)
+     (l/right)
+     (l/simp :only [fine])
+     (l/rw [ns/restart-nodes-after])
+     (l/simp)
+     (l/intro n _)
+     (l/unfold ns/restarted-after)
+     (l/simp [c/restart-crashed (recovered-is-restarted n bad junk fine)])]]})
 
-(l/deflemma sys-step-preserves-inv
-  "Every step of the WHOLE production Raft system (`sys-step`) preserves
-  `ss/cluster-inv?`."
-  [[w :world] [ids [:vec :i32]] [token [:maybe :string]] [nodes [:vec Node]] [a SysAction]]
-  (l/given [inv (ss/cluster-inv? ids nodes)]
-    (ss/cluster-inv? ids (l/result w (sys-step token nodes a)))
-    {:uses [sys-step-pre-vote-noop sys-step-snap-buffer-noop
-          sys-step-wal-recover-node-ok sys-step-batch-node-ok
-          sys-step-timeout-now-node-ok map-preserves-cluster-inv]
-   :proof
-   [(l/unfold sys-step)
-    (l/by-cases hk1 (= (:kind a) :core))
-    [(l/simp [hk1]) (l/exact (ss/cluster-step-inv w ids nodes (:core-action a) inv))]
-    (l/by-cases hk2 (= (:kind a) :wire-deliver))
-    [(l/simp [hk1 hk2])
-     (l/split)
-     [(l/exact (ss/cluster-step-inv w ids nodes _ inv))]
-     [(l/exact inv)]]
-    (l/by-cases hk3 (= (:kind a) :pre-vote))
-    [(l/simp [hk1 hk2 hk3])
-     (l/exact (map-preserves-cluster-inv ids nodes (fn [n] (sys-step-node-pre-vote n (:node a) (:msg a)))
-                inv (fn [n hn] (by (l/rw [(sys-step-pre-vote-noop n (:node a) (:msg a))])
-                                   (l/exact [(And/right inv n hn) rfl rfl])))))]
-    (l/by-cases hk4 (= (:kind a) :submit-batch))
-    [(l/simp [hk1 hk2 hk3 hk4])
-     (l/exact (map-preserves-cluster-inv ids nodes (fn [n] (sys-step-node-batch n (:node a) (:cmds a)))
-                inv (fn [n hn] (sys-step-batch-node-ok ids (s/network nodes) n (:node a) (:cmds a)
-                                 (And/right inv n hn)))))]
-    (l/by-cases hk5 (= (:kind a) :timeout-now))
-    [(l/simp [hk1 hk2 hk3 hk4 hk5])
-     (l/exact (map-preserves-cluster-inv ids nodes (fn [n] (sys-step-node-timeout-now n (:node a) (:msg a)))
-                inv (fn [n hn] (sys-step-timeout-now-node-ok ids (s/network nodes) n (:node a) (:msg a)
-                                 (And/right inv n hn)))))]
-    (l/by-cases hk6 (= (:kind a) :snapshot-chunk-buffer))
-    [(l/simp [hk1 hk2 hk3 hk4 hk5 hk6])
-     (l/exact (map-preserves-cluster-inv ids nodes
-                (fn [n] (sys-step-node-snap-buffer n (:node a) (:snap-strm a) (:snap-chunk a)))
-                inv (fn [n hn] (by (l/rw [(sys-step-snap-buffer-noop n (:node a) (:snap-strm a) (:snap-chunk a))])
-                                   (l/exact [(And/right inv n hn) rfl rfl])))))]
-    (l/by-cases hk7 (= (:kind a) :wal-recover))
-    [(l/simp [hk1 hk2 hk3 hk4 hk5 hk6 hk7])
-     (l/exact (map-preserves-cluster-inv ids nodes
-                (fn [n] (sys-step-node-wal-recover n (:node a) (:wal-bad a) (:wal-junk a)))
-                inv (fn [n hn] (sys-step-wal-recover-node-ok ids (s/network nodes) n (:node a) (:wal-bad a) (:wal-junk a)
-                                 (And/right inv n hn)))))]
-    [(l/simp [hk1 hk2 hk3 hk4 hk5 hk6 hk7]) (l/exact inv)]]}))
-
-(l/deflemma whole-system-election-safety-of
-  "Whole-system Election Safety from any initial world."
-  [[w :world] [ids [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
-  (l/given [distinct (l/nodup? ids) real (not (l/in? -1 ids))]
-    (= (s/leaders-agree? (l/result w (sys-run-cluster ids token actions))) true)
-    {:uses [sys-step-preserves-inv]
-   :proof
-   [(l/have hinv (ss/cluster-inv? ids (l/result w (sys-run-cluster ids token actions)))
-      := (by (l/unfold sys-run-cluster sys-run-from)
-             (l/apply (l/reduce-preserves (fn [ns] (ss/cluster-inv? ids ns))))
-             [(l/intro acc a inv)
-              (l/exact (sys-step-preserves-inv _ ids token _ a inv))]
-             [(l/exact (ss/boot-inv ids real))]))
-    (l/exact (ss/leaders-agree-across-of ids _ _ distinct hinv hinv (ss/later-refl _)))]}))
+(l/deflemma restart-run-inv
+  "A restart keeps what raft.proof.node-safety proves about a run."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [target :i32]]
+  (l/given [inv (ns/run-inv? universe init cap nodes)]
+    (ns/run-inv? universe init cap (s/restart-nodes nodes target true))
+    {:proof
+     [(l/obtain [sent [G lid L kept]] := inv)
+      (l/have same (= (ns/plain-nodes (s/restart-nodes nodes target true))
+                      (s/restart-nodes (ns/plain-nodes nodes) target true))
+        :by [(l/rw [ns/restart-nodes-after ns/restart-nodes-after])
+             (l/unfold ns/plain-nodes)
+             (l/simp :only [List/map-map])
+             (l/apply List/map-congr-left)
+             (l/intro n _)
+             (l/exact (ns/plain-restarted n target true))])
+      (l/refine [?_ ?_])
+      [(l/rw [ns/restart-nodes-after])
+       (l/intro y y-in msg msg-in)
+       (l/obtain [n n-in is-y] := (Iff/mp List/mem-map y-in))
+       (l/rw [(<- is-y)] :at msg-in)
+       (l/unfold ns/restarted-after c/restart-crashed c/restart-node :at msg-in)
+       (l/refine (sent n n-in msg ?_))
+       (l/by-cases mine (= (:id (:mem n)) target))
+       [(l/simp [mine] :at msg-in) (l/exact msg-in)]
+       [(l/simp [mine] :at msg-in) (l/exact msg-in)]]
+      [(l/rw [same])
+       (l/exact [G lid L (ms/restart-dyn-inv universe init cap _ target true G lid L kept)])]]}))
 
 ;; ---------------------------------------------------------------------------
-;; THEOREM 1: Whole-System End-to-End Election Safety
+;; The two promises
 ;; ---------------------------------------------------------------------------
 
-(l/defthm raft-whole-system-election-safety
-  "WHOLE-SYSTEM ELECTION SAFETY: in a cluster of distinct real ids running the
-  production functions (`raft.transport/auth-ok?`, `raft.server`, `raft.core`,
-  `raft.protocol`, `raft.ops`, `raft.wal/recover-from-disk`) across ANY sequence
-  of mixed core RPCs, messages with the right or a wrong token, PreVote,
-  batched appends, TimeoutNow leadership transfers, snapshot chunk buffering,
-  WAL crash recoveries, and arbitrary I/O crash cuts, two leaders of the same
-  term are ALWAYS the same node."
-  [[ids [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
-  (l/given [ok (= (s/ids-ok? ids) true)]
-    (= (s/leaders-agree? (sys-run-cluster ids token actions)) true)
-    {:uses [whole-system-election-safety-of]
-   :proof
-   [(l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
-    (l/exact (whole-system-election-safety-of _ ids token actions distinct real))]}))
+(l/deflemma sys-step-inv
+  "Every step keeps it."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat]
+   [nodes [:vec Node]] [a SysAction]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
+            inv (ns/run-inv? universe init cap nodes)]
+    (ns/run-inv? universe init (+ cap 1) (l/result w (sys-step token nodes a)))
+    {:proof
+     [(l/have acts := (ns/cluster-step-inv w universe init cap nodes (:action a) distinct valid small
+                        (And/left inv) (And/right inv)))
+      (l/have later (l/forall [after [:vec Node]]
+                      (l/implies (ns/run-inv? universe init cap after) (ns/run-inv? universe init (+ cap 1) after)))
+        := (fn [after [sent kept]] [sent (ns/plain-inv-later universe init cap _ kept)]))
+      (l/unfold sys-step)
+      (l/by-cases deliver (= (:kind (:action a)) :deliver))
+      [(l/by-cases takes (= (taken-from? token (:auth a) nodes (:pick (:action a))) true))
+       [(l/simp [deliver takes]) (l/exact acts)]
+       [(l/simp [deliver takes]) (l/exact (later _ inv))]]
+      (l/by-cases recover (= (:kind (:action a)) :wal-recover))
+      [(l/simp [deliver recover])
+       (l/obtain (or same again) := (recover-nodes-restart nodes (:node (:action a)) (:wal-bad a) (:wal-junk a)))
+       [(l/rw [same]) (l/exact (later _ inv))]
+       [(l/rw [again]) (l/exact (later _ (restart-run-inv universe init cap nodes _ inv)))]]
+      [(l/simp [deliver recover]) (l/exact acts)]]}))
 
-;; ---------------------------------------------------------------------------
-;; THEOREM 2: Whole-System KV State Machine Safety (`raft.sm/state-kv`)
-;; ---------------------------------------------------------------------------
+(l/deflemma sys-run-inv
+  "It holds after any actions."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec SysAction]]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (l/len actions) 2147483647)]
+    (ns/run-inv? universe init (l/len actions) (l/result w (sys-run-cluster universe init token actions)))
+    {:proof
+     [(l/obtain [distinct _ _ valid _] := (ms/dyn-ids-ok-spec universe init ok))
+      (l/unfold sys-run-cluster)
+      (l/have counted
+        (ns/run-inv? universe init (+ 0 (l/len actions))
+                     (l/result w (sys-run-from token (m/boot-dyn universe init) actions)))
+        := (l/reduce-count
+             (fn [k nodes] (ns/run-inv? universe init k nodes))
+             _ (l/len actions)
+             (fn [k acc a inv small]
+               (sys-step-inv _ token universe init k _ a distinct valid (by l/omega) inv))
+             actions 0 _
+             (ns/boot-inv universe init ok)
+             (by l/omega)))
+      (l/simp :at counted)
+      (l/exact counted)]}))
+
+(defn safe? [nodes]
+  (and (s/leaders-agree? nodes)
+       (s/commits-agree? nodes)))
+(l/defschema safe? [[nodes [:vec Node]]] :bool)
+
+(l/deflemma safe-of
+  "So the nodes are safe."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
+  (l/given [inv (ns/plain-inv? universe init cap (ns/plain-nodes nodes))]
+    (= (safe? nodes) true)
+    {:proof
+     [(l/simp [safe? (ns/leaders-agree-of universe init cap nodes inv)
+               (ns/commits-agree-of universe init cap nodes inv)])]}))
+
+(l/defthm raft-whole-system-safety
+  "Whatever arrives with whatever token, in any order and any number of times,
+  whoever times out, crashes, comes back from its log file, joins, leaves or hands
+  its leadership over: no two nodes lead in the same term, and none commits an entry
+  that another one has different."
+  [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (count actions) 2147483647)]
+    (= (safe? (sys-run-cluster universe init token actions)) true)
+    {:proof
+     [(l/obtain [_ inv] := (sys-run-inv _ token universe init actions ok (by (l/simp :using short))))
+      (l/exact (safe-of universe init _ _ inv))]}))
 
 (defn kv-states-agree-for-key?
-  "Every two nodes in the cluster with the same commit index return identical
-  `raft.sm/kv-get` values on `raft.sm/state-kv` for key `k`."
+  "Every two nodes with the same commit index have the same value for key `k`."
   [nodes k]
   (reduce (fn [ok a]
             (and ok (reduce (fn [ok2 b]
@@ -719,67 +333,65 @@
           true nodes))
 (l/defschema kv-states-agree-for-key? [[nodes [:vec Node]] [k :nat]] :bool)
 
+(l/deflemma same-commands
+  "Nodes with the same commit index have committed the same commands."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [x Node] [y Node]]
+  (l/given [small (< cap 2147483647) inv (ns/plain-inv? universe init cap nodes)
+            x-in (l/in? x nodes) y-in (l/in? y nodes)
+            same (= (:commit-index (:mem x)) (:commit-index (:mem y)))]
+    (= (core/committed-commands-vec (:mem x)) (core/committed-commands-vec (:mem y)))
+    {:proof
+     [(l/obtain [G lid L [[_ all-ok] ghost _ _ chains snaps _ _ _ _ _ complete _ _ _ commits _]] := inv)
+      (l/have x-disk (= (:mem x) (:disk x)) := (And/left (And/left (all-ok x x-in))))
+      (l/have y-disk (= (:mem y) (:disk y)) := (And/left (And/left (all-ok y y-in))))
+      (l/rw [x-disk y-disk] :at same)
+      (l/rw [x-disk y-disk])
+      (l/have x-ok := (commits x x-in))
+      (l/have y-ok := (commits y y-in))
+      (l/have x-has (< (l/nat (l/int (:commit-index (:disk x)))) (l/len (L (:id (:disk x)))))
+        := (by (l/obtain [_ [_ [_ [_ _ [has _] _]]]] := x-ok) (l/exact has)))
+      (l/have y-has (< (l/nat (l/int (:commit-index (:disk y)))) (l/len (L (:id (:disk y)))))
+        := (by (l/obtain [_ [_ [_ [_ _ [has _] _]]]] := y-ok) (l/exact has)))
+      (l/have agree := (ms/dyn-commits-meet init nodes G lid _ _ _ _ _ _ (And/left ghost)
+                         (And/right chains) complete x-ok y-ok (by (l/rw [same]) l/omega)))
+      (l/have prefix := (com/take-eq-of-agree _ _ _ agree))
+      (l/rw [(ms/committed-commands-vec-spec cap nodes L x small snaps x-in x-has)
+             (ms/committed-commands-vec-spec cap nodes L y small snaps y-in y-has)
+             prefix same])]}))
+
 (l/deflemma kv-states-agree-of
-  "Under the cluster and commit invariants, every two nodes at the same commit
-  index return identical `raft.sm/kv-get` values on `raft.sm/state-kv` for every key `k`."
-  [[ids [:vec :i32]] [nodes [:vec Node]] [k :nat] [G [:fn :nat [:vec Entry]]] [L [:fn :i32 [:vec Entry]]]]
-  (l/given [
-    distinct (l/nodup? ids)
-    inv (ss/cluster-inv? ids nodes)
-    commits (com/commit-inv? ids nodes G L)]
+  "So they have the same store."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [k :nat]]
+  (l/given [small (< cap 2147483647) inv (ns/plain-inv? universe init cap nodes)]
     (= (kv-states-agree-for-key? nodes k) true)
     {:proof
-   [(l/obtain [ghost _ _ chains _ _ _ complete _ _ _ commit-oks _ snaps _] := commits)
-    (l/unfold kv-states-agree-for-key?)
-    (l/apply l/reduce-true)
-    (l/intro a ha)
-    (l/simp)
-    (l/apply l/reduce-true)
-    (l/intro b hb)
-    (l/by-cases hcom (= (:commit-index (:mem a)) (:commit-index (:mem b))))
-    [(l/simp [hcom])
-     (l/obtain [[a-md _] _ [_ [_ a-nc]] _] := (And/right inv a ha))
-     (l/obtain [[b-md _] _ [_ [_ b-nc]] _] := (And/right inv b hb))
-     (l/obtain [_ [_ _ _ _ [a-cs _ _] _]] := (commit-oks a ha))
-     (l/obtain [_ [_ _ _ _ [b-cs _ _] _]] := (commit-oks b hb))
-     (l/obtain [a-cg a-sr a-sl _ a-lg a-cm _] := (snaps a ha))
-     (l/obtain [b-cg b-sr b-sl _ b-lg b-cm _] := (snaps b hb))
-     (l/have ca-eq := (com/committed-cmds-of-full (:disk a) (L (:id (:disk a)))
-                        a-cg a-sr a-sl a-cs a-lg a-cm a-nc))
-     (l/have cb-eq := (com/committed-cmds-of-full (:disk b) (L (:id (:disk b)))
-                        b-cg b-sr b-sl b-cs b-lg b-cm b-nc))
-     (l/have a-chain := (And/left (And/left chains a ha)))
-     (l/have b-chain := (And/left (And/left chains b hb)))
-     (l/have hcom-d (= (:commit-index (:disk a)) (:commit-index (:disk b)))
-       := (by (l/rw [(<- a-md) (<- b-md)]) (l/exact hcom)))
-     (l/have agree := (com/commits-meet nodes ids G L _ _ _ _ _ _ distinct ghost chains complete
-                        a-chain b-chain (commit-oks a ha) (commit-oks b hb)
-                        (by (l/rw [hcom-d]) l/omega)))
-     (l/have htake := (com/take-eq-of-agree _ _ _ agree))
-     (l/unfold sm/state-kv)
-     (l/rw [a-md b-md ca-eq cb-eq hcom-d])
-     (l/rw [hcom-d] :at htake)
-     (l/rw [htake])]
-    [(l/simp [hcom])]]}))
+     [(l/unfold kv-states-agree-for-key?)
+      (l/apply l/reduce-true)
+      (l/intro a a-in)
+      l/dsimp
+      (l/rw [(ite-eq-left rfl)])
+      (l/apply l/reduce-true)
+      (l/intro b b-in)
+      (l/by-cases same (= (:commit-index (:mem a)) (:commit-index (:mem b))))
+      [(l/simp [same sm/state-kv (same-commands universe init cap nodes a b small inv a-in b-in same)])]
+      [(l/simp [same])]]}))
 
 (l/defthm raft-whole-system-kv-state-machine-safety
-  "WHOLE-SYSTEM KV STATE MACHINE SAFETY: composing `cluster-snapshot-safety`
-  with the real `raft.sm/state-kv` and `raft.sm/kv-get`, in ANY reachable
-  cluster run (deliveries, timeouts, client commands, compactions,
-  InstallSnapshot RPCs, crashes), any two nodes at the same commit index return
-  IDENTICAL KV state machine values for EVERY key `k`."
-  [[ids [:vec :i32]] [actions [:vec Action]] [k :nat]]
-  (l/given [ok (= (s/ids-ok? ids) true) short (< (count actions) 2147483647)]
-    (= (kv-states-agree-for-key? (s/run-cluster ids actions false) k) true)
-    {:uses [kv-states-agree-of]
-   :proof
-   [(l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
-    (l/obtain [inv _ [G L commit]] :=
-      (com/run-cluster-commit _ ids actions distinct real (by (l/simp :using short))))
-    (l/exact (kv-states-agree-of ids _ k G L distinct inv commit))]}))
+  "Two nodes with the same commit index give the same answer for every key."
+  [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]] [k :nat]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (count actions) 2147483647)]
+    (= (kv-states-agree-for-key? (sys-run-cluster universe init token actions) k) true)
+    {:proof
+     [(l/have short-nat (< (l/len actions) 2147483647) := (by (l/simp :using short)))
+      (l/obtain [_ inv] := (sys-run-inv _ token universe init actions ok short-nat))
+      (l/have agree := (kv-states-agree-of universe init _ _ k short-nat inv))
+      (l/unfold kv-states-agree-for-key? ns/plain-nodes :at agree)
+      (l/simp :only [List/foldl-map ns/plain] :at agree)
+      (l/unfold kv-states-agree-for-key?)
+      (l/exact agree)]}))
 
 ;; ---------------------------------------------------------------------------
-;; THEOREM 3: Direct Whole-Server Stale-Term Timer Safety on REAL `server/handle!`
+;; The election timer, and commands that come back from the log file
 ;; ---------------------------------------------------------------------------
 
 (defn handle-keeps-deadline?
@@ -874,180 +486,7 @@
     (l/exact (stor/wal-commit-client-result-of cid rid cmd hcid hrid))]}))
 
 ;; ---------------------------------------------------------------------------
-;; THEOREM 5: Whole-System Dynamic Membership + Wire Authentication Safety
-;; ---------------------------------------------------------------------------
-
-(l/defstruct-model DynSysAction
-  [[:kind :keyword]          ;; :dyn-core or :dyn-wire-deliver
-   [:dyn-action DynAction]   ;; underlying dynamic Raft action (incl. add/remove-peer)
-   [:auth [:maybe :string]]]) ;; the token that came with a :dyn-wire-deliver
-
-(defn deliver-dyn-action [d]
-  (assoc d :kind :deliver))
-(l/defschema deliver-dyn-action [[d DynAction]] DynAction)
-
-(defn dyn-wire-deliver-ok? [token auth nodes da]
-  (let [net (s/network nodes)
-        pick (:pick da)]
-    (and (< pick (count net))
-         (taken? token auth (nth net pick)))))
-(l/defschema dyn-wire-deliver-ok?
-  [[token [:maybe :string]] [auth [:maybe :string]] [nodes [:vec Node]] [da DynAction]]
-  :bool)
-
-(defn dyn-sys-step [token nodes a]
-  (case (:kind a)
-    :dyn-core
-    (m/dyn-cluster-step nodes (:dyn-action a))
-
-    :dyn-wire-deliver
-    (let [da (deliver-dyn-action (:dyn-action a))]
-      (if (dyn-wire-deliver-ok? token (:auth a) nodes da)
-        (m/dyn-cluster-step nodes da)
-        nodes))
-
-    nodes))
-(l/defschema dyn-sys-step
-  [[token [:maybe :string]] [nodes [:vec Node]] [a DynSysAction]]
-  [:vec Node])
-
-(defn dyn-sys-run-from [token nodes actions]
-  (reduce (fn [ns a] (dyn-sys-step token ns a)) nodes actions))
-(l/defschema dyn-sys-run-from
-  [[token [:maybe :string]] [nodes [:vec Node]] [actions [:vec DynSysAction]]]
-  [:vec Node])
-
-(defn dyn-sys-run-cluster [universe init token actions]
-  (dyn-sys-run-from token (m/boot-dyn universe init) actions))
-(l/defschema dyn-sys-run-cluster
-  [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec DynSysAction]]]
-  [:vec Node])
-
-(defn empty-dyn-actions []
-  [])
-(l/defschema empty-dyn-actions [] [:vec DynAction])
-
-(defn cons-dyn-action [a ys]
-  (into [a] ys))
-(l/defschema cons-dyn-action [[a DynAction] [ys [:vec DynAction]]] [:vec DynAction])
-
-(l/deflemma dyn-sys-step-one
-  "Single-step case characterization of `dyn-sys-step`: either executes one
-  `m/dyn-cluster-step` (for `:dyn-core`, or for `:dyn-wire-deliver` when
-  the message is taken?), or leaves `(nodes, w)` unchanged."
-  [[token [:maybe :string]] [nodes [:vec Node]] [a DynSysAction] [w :world]]
-  (or (and (= (l/result w (dyn-sys-step token nodes a)) nodes)
-           (= (l/after w (dyn-sys-step token nodes a)) w))
-      (l/exists [da DynAction]
-        (and (= (l/result w (dyn-sys-step token nodes a))
-                (l/result w (m/dyn-cluster-step nodes da)))
-             (= (l/after w (dyn-sys-step token nodes a))
-                (l/after w (m/dyn-cluster-step nodes da))))))
-  {:proof
-   [(l/unfold dyn-sys-step)
-    (l/by-cases h1 (= (:kind a) :dyn-core))
-    [(l/simp [h1])
-     (l/right)
-     (l/refine [(:dyn-action a) [rfl rfl]])]
-    (l/by-cases h2 (= (:kind a) :dyn-wire-deliver))
-    [(l/simp [h1 h2])
-     (l/by-cases hg (= (dyn-wire-deliver-ok? token (:auth a) nodes (deliver-dyn-action (:dyn-action a))) true))
-     [(l/simp [hg])
-      (l/right)
-      (l/refine [(deliver-dyn-action (:dyn-action a)) [rfl rfl]])]
-     [(l/simp [hg])]]
-    [(l/simp [h1 h2])]]})
-
-(defn cons-dyn-sys [a tl]
-  (into [a] tl))
-(l/defschema cons-dyn-sys [[a DynSysAction] [tl [:vec DynSysAction]]] [:vec DynSysAction])
-
-(l/deflemma dyn-sys-exists-filtered
-  "For ANY sequence `actions` of mixed dynamic actions and deliveries that check
-  the token (`raft.transport/auth-ok?`), there exists a dynamic action sequence `ys` with `len ys <= len actions`
-  producing the exact same cluster state."
-  [[actions [:vec DynSysAction]] [token [:maybe :string]]
-   [nodes [:vec Node]] [w :world]]
-  (l/exists [ys [:vec DynAction]]
-    (and (= (l/result w (dyn-sys-run-from token nodes actions))
-            (l/result w (m/run-dyn-from nodes ys)))
-         (<= (l/len ys) (l/len actions))))
-  {:uses [dyn-sys-step-one]
-   :proof
-   [(l/induction actions :generalizing [nodes w]
-      (:nil
-        (l/refine [(empty-dyn-actions) (by (l/simp [dyn-sys-run-from m/run-dyn-from empty-dyn-actions]))]))
-      (:cons [a tl ih]
-        (l/have hcons
-          (= (l/result w (dyn-sys-run-from token nodes (cons-dyn-sys a tl)))
-             (l/result (l/after w (dyn-sys-step token nodes a))
-                       (dyn-sys-run-from token
-                                         (l/result w (dyn-sys-step token nodes a)) tl)))
-          := (by (l/unfold dyn-sys-run-from cons-dyn-sys)
-                 (l/simp :only [List/singleton-append List/foldl])))
-        (l/unfold cons-dyn-sys :at hcons)
-        (l/simp :only [List/singleton-append] :at hcons)
-        (l/have hst := (dyn-sys-step-one token nodes a w))
-        (l/cases hst
-          (:inl [hnoop]
-            (l/obtain [hr hw] := hnoop)
-            (l/obtain [ys [heq hle]] := (ih nodes w))
-            (l/rw [hr hw] :at hcons)
-            (l/refine [ys [(Eq/trans hcons heq) (by (l/simp) l/omega)]]))
-          (:inr [hact]
-            (l/obtain [da [hr hw]] := hact)
-            (l/obtain [ys [heq hle]] := (ih (l/result w (m/dyn-cluster-step nodes da))
-                                            (l/after w (m/dyn-cluster-step nodes da))))
-            (l/rw [hr hw] :at hcons)
-            (l/have hcons2
-              (= (l/result w (m/run-dyn-from nodes (cons-dyn-action da ys)))
-                 (l/result (l/after w (m/dyn-cluster-step nodes da))
-                           (m/run-dyn-from (l/result w (m/dyn-cluster-step nodes da)) ys)))
-              := (by (l/unfold m/run-dyn-from cons-dyn-action)
-                     (l/simp :only [List/singleton-append List/foldl])))
-            (l/refine [(cons-dyn-action da ys)
-                       [(Eq/trans hcons (Eq/trans heq (Eq/symm hcons2)))
-                        (by (l/unfold cons-dyn-action) (l/simp) l/omega)]])))))]})
-
-(defn dyn-safety-ok? [nodes]
-  (and (s/leaders-agree? nodes)
-       (s/commits-agree? nodes)))
-(l/defschema dyn-safety-ok? [[nodes [:vec Node]]] :bool)
-
-(l/deflemma whole-system-dynamic-wire-safety-of
-  "Whole-system dynamic membership + wire auth safety from any initial world."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec DynSysAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (l/len actions) 2147483647)]
-    (= (dyn-safety-ok? (l/result w (dyn-sys-run-cluster universe init token actions))) true)
-    {:uses [dyn-sys-exists-filtered]
-   :proof
-   [(l/unfold dyn-safety-ok? dyn-sys-run-cluster)
-    (l/obtain [ys [heq hle]] := (dyn-sys-exists-filtered actions token (m/boot-dyn universe init) w))
-    (l/have hshort (< (l/len ys) 2147483647)
-      := (by l/omega))
-    (l/obtain [G lid L inv] :=
-      (ms/run-dyn-cluster-inv w universe init ys ok hshort))
-    (l/unfold m/run-dyn-cluster :at inv)
-    (l/rw [heq])
-    (l/simp [(ms/dyn-leaders-agree-of universe init _ _ G lid L inv)
-             (ms/dyn-commits-agree-of universe init _ _ G lid L inv)])]}))
-
-(l/defthm raft-whole-system-dynamic-wire-safety
-  "WHOLE-SYSTEM DYNAMIC MEMBERSHIP + WIRE AUTHENTICATION SAFETY: over ANY
-  sequence of dynamic Raft actions (single-server `add-peer`/`remove-peer`,
-  deliveries, timeouts, client commands, compactions, InstallSnapshot, crashes)
-  interleaved with messages that come with the right or a wrong token, BOTH
-  Dynamic Election Safety (`leaders-agree?`) AND Dynamic State Machine Safety
-  (`commits-agree?`) hold simultaneously."
-  [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec DynSysAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (count actions) 2147483647)]
-    (= (dyn-safety-ok? (dyn-sys-run-cluster universe init token actions)) true)
-    {:uses [whole-system-dynamic-wire-safety-of]
-   :proof
-   [(l/exact (whole-system-dynamic-wire-safety-of _ universe init token actions ok (by (l/simp :using short))))]}))
-
-;; ---------------------------------------------------------------------------
-;; Whole-System Non-Vacuity Mutants (MUST FAIL with `:error`!)
+;; Known mistakes
 ;; ---------------------------------------------------------------------------
 
 (defn handle-stale-timer-mutant-keeps-deadline? [st msg]
@@ -1074,10 +513,10 @@
   "In a cluster with a token, a message that comes with another one, or with none,
   is dropped: no server changes, and nothing is sent."
   [[token :string] [nodes [:vec Node]] [a SysAction]]
-  (l/given [delivery (= (:kind a) :wire-deliver)
+  (l/given [delivery (= (:kind (:action a)) :deliver)
             wrong (not= (:auth a) token)]
     (= (sys-step token nodes a) nodes)
-    {:proof [(l/simp [sys-step delivery taken? transport/auth-ok?])
+    {:proof [(l/simp [sys-step delivery taken-from? taken? transport/auth-ok?])
              l/grind]}))
 
 (l/defmutant any-token-is-taken

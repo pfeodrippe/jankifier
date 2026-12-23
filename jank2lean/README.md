@@ -1025,9 +1025,10 @@ jank proof forms above.
   bugs on pre-fix mutants (local un-replicated membership edits and omitting the
   current-term-commit guard in a 4-node cluster) and finds `:none-found` on the
   real code. Six dynamic safety theorems hold for arbitrary reconfigurations,
-  compactions, `InstallSnapshot` RPCs, and crashes (`dyn-cluster-election-safety`,
-  `dyn-cluster-one-sender`, `dyn-cluster-log-matching`, `dyn-cluster-leader-completeness`,
-  `dyn-cluster-state-machine-safety`, `dyn-cluster-commands-safety`), and two bounded
+  compactions, `InstallSnapshot` RPCs, leadership transfers, and crashes, over
+  `server/handle-ext!` and `server/transfer-leadership!` (`node_safety.jank`:
+  `election-safety`, `one-sender-per-term`, `log-matching`, `leader-completeness`,
+  `state-machine-safety`, `commands-safety`), and two bounded
   liveness theorems hold uniformly for every valid cluster size: removing a peer
   commits the shrunk configuration in at most `3M + 6` crash-free actions
   (`dyn-remove-peer-liveness`), and adding a standby server commits the

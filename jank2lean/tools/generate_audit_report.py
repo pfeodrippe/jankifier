@@ -385,8 +385,7 @@ FLAGSHIP_GROUPS = [
         "1.1 Whole-System End-to-End Composition & Refinement",
         "Connects the abstract distributed Raft protocol, wire authentication, dynamic membership, KV state machine, binary framing, and real imperative server/storage/transport/CLI code end-to-end.",
         [
-            "raft.proof.system-safety/raft-whole-system-election-safety",
-            "raft.proof.system-safety/raft-whole-system-dynamic-wire-safety",
+            "raft.proof.system-safety/raft-whole-system-safety",
             "raft.proof.system-safety/raft-whole-system-kv-state-machine-safety",
             "raft.proof.system-safety/raft-whole-system-wal-client-dedup",
             "raft.proof.system-safety/a-wrong-token-changes-nothing",
@@ -400,6 +399,12 @@ FLAGSHIP_GROUPS = [
         "1.2 Core Raft Consensus Safety (Election, Log Matching, Commit, State Machine, Crash, Client, Dynamic Membership)",
         "The foundational distributed consensus invariants from Ongaro & Ousterhout proved directly over real `raft.core` / `raft.server` / `raft.sm` / `raft.cluster` / `raft.client` functions.",
         [
+            "raft.proof.node-safety/election-safety",
+            "raft.proof.node-safety/state-machine-safety",
+            "raft.proof.node-safety/leader-completeness",
+            "raft.proof.node-safety/log-matching",
+            "raft.proof.node-safety/one-sender-per-term",
+            "raft.proof.node-safety/commands-safety",
             "raft.proof.servers-safety/cluster-election-safety",
             "raft.proof.servers-safety/cluster-election-safety-history",
             "raft.proof.crash-safety/crash-vote-safety",
@@ -409,9 +414,6 @@ FLAGSHIP_GROUPS = [
             "raft.proof.commit-safety/cluster-snapshot-safety",
             "raft.proof.client-safety/cluster-client-dedup",
             "raft.proof.client-safety/cluster-client-results-safety",
-            "raft.proof.membership-safety/dyn-cluster-election-safety",
-            "raft.proof.membership-safety/dyn-cluster-state-machine-safety",
-            "raft.proof.membership-safety/dyn-cluster-leader-completeness",
         ],
     ),
     (
