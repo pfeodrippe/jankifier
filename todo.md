@@ -13,7 +13,8 @@
       - [ ] check some other syntax for l/induction and similar that (that are similar to a case/cond)
       - [ ] record/replay/viz theorem solving (so that people can see goals being solved and such) (+ agent viz that already exists?)
       - [ ] from top -> bottom
-        - [ ] well, not possible I guess as this would be basically magic... or some kind of programming, but in a higher level, not sure, will have to think more about it
+        - well, not possible I guess as this would be basically magic... or some kind of programming, but in a higher level, not sure, will have to think more about it
+        - [ ] start from the client perspective (but more of a graybox than a blackbox)
     - [ ] check the raft ones
     - [ ] software engineering lib (maybe there is something like that already ?)
     - [ ] should we have determinismo, but being able to run here locally in mac ?
