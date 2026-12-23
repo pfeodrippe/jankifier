@@ -1070,18 +1070,14 @@ jank proof forms above.
   admissibility, Elle rw-register replay soundness, cross-node Raft KV
   linearizability, and ReadIndex KV linearizability, paired with an end-to-end
   mTLS + binary CRC32 WAL + PreVote + ReadIndex + crash-recovery + Elle soak test.
-- `../raft/src/raft/bin.jank` + `../raft/src/raft/codec.jank` +
-  `../raft/proofs/raft/proof/codec_safety.jank` — zero-EDN binary TLV + IEEE CRC32 codec
-  wired into both TCP/mTLS transport and binary WAL/snapshot storage, plus 10
-  byte-level Lean 4 proofs (u32/u64/entry/RPC/WAL round-trips, exact byte-size
-  formulas, malformed rejection, and single-pass $O(L)$ decoding progress).
-- `../raft/src/raft/fast.jank` + `../raft/src/raft/ops.jank` + `../raft/src/raft/metrics.jank` +
-  `../raft/src/raft/cli.jank` + `../raft/proofs/raft/proof/perf_bounds.jank` +
-  `../raft/proofs/raft/proof/ops_safety.jank` + `../raft/proofs/raft/proof/fairness_liveness.jank` —
-  $O(1)$ indexed `entry-at-fast` & $O(N+M)$ `merge-log-fast` equivalence proofs,
+- `../raft/src/raft/bin.jank` — the binary TLV + IEEE CRC32 codec of both the
+  TCP/mTLS transport and the files on disk.
+- `../raft/src/raft/ops.jank` + `../raft/src/raft/metrics.jank` +
+  `../raft/src/raft/cli.jank` + `../raft/proofs/raft/proof/ops_safety.jank` +
+  `../raft/proofs/raft/proof/perf_bounds.jank` —
   batched POSIX `poll()`, `TimeoutNow` leadership transfer (§3.10), non-voting
-  learners, batched appends & pipelining, 64-bit index helper, unbounded
-  weak-fairness liveness with non-vacuity witness, Prometheus metrics, native
+  learners, batched appends & pipelining, 64-bit index helper,
+  PreVote & ReadIndex write nothing, Prometheus metrics, native
   benchmarks (`../raft/proofs/raft_bench.jank`), and a live 3-OS-process `SIGKILL` +
   torn-WAL chaos runner (`tools/raft-multiprocess-chaos.sh`).
 - `../raft/proofs/raft/proof/cpp_safety.jank` + `../raft/proofs/raft/proof/server_ext_safety.jank` —
