@@ -206,6 +206,14 @@ Found by running three real nodes, not by a proof, before it was committed.
 - **Why the proofs missed it:** a proof models each C++ function that the code calls, and the model was still there when the function wasn't.
 - **Fix:** both use `raft.bin/u32-bytes` now, which is proved.
 
+## 22. A learner could never become a member (`raft.core`)
+Found by an example run, when learners were put into the cluster theorem (`raft.proof.node/search-learner-joins`).
+- **Bug:** a leader ignored every answer that didn't come from a member. A learner that lacked an entry said so, and the leader never sent the earlier ones. The leader never saw it caught up either, so `promote-learner!` always said no once anything was committed.
+- **Why the proofs missed it:** they were about safety, and a learner that never joins breaks nothing. The cluster theorem didn't mention learners at all.
+- **Fix:** a learner's answers move its `:match` and `:next` like a member's, and the commit rule asks the members alone (`core/match-values`).
+- **Proved:** every cluster theorem of `raft.proof.node-safety`, now with learners and `promote-learner!` in it, and `outsider-never-counts`: an answer of a node that isn't a member never changes what may be committed.
+- **The mistake to avoid:** counting the learners' answers too. `raft.proof.node/counts-learners` puts it into the real function, and one server then commits 42 while the two others commit 43 in the same place.
+
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.
 2. Run a targeted Lean-side `l/search!` against the broken variant to verify the failure mode produces a concrete counterexample, and `:none-found` on the fix.

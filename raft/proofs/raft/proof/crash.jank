@@ -1,6 +1,6 @@
 (ns raft.proof.crash
   "One server that may crash while it handles a message, runs its timer
-  (tick-at!: a leader's heartbeat, anyone else's election) or takes a
+  (tick!: a leader's heartbeat, anyone else's election) or takes a
   client command: after any prefix of its I/O. The server that starts again
   begins with its last persisted state as raft.core/restarted leaves it, a follower
   that knows no leader (raft.proof.server-disk: that is what the disk gives back). The
@@ -43,7 +43,8 @@
    [:client-id :i32]
    [:request-id :i32]
    [:compact-index :i32]
-   [:peer :i32]])
+   [:peer :i32]
+   [:learners [:vec :i32]]]) ; :tick and :add-peer: the learners that a leader has
 
 ;; One action on a server in memory state st: its I/O events and the state it
 ;; leaves in memory. old? selects the pre-R1 vote handler.
@@ -53,7 +54,8 @@
     (if (= (:kind step) :tick)
       ;; The model's clock reads 0 and every deadline in model-server is 0:
       ;; the timer is due whenever the scheduler picks this action.
-      (server/tick-at! srv 0)
+      (do (reset! (:learners srv) (:learners step))
+          (server/tick! srv))
       (if (= (:kind step) :submit)
         ;; A leader appends the command, persists and replicates it; any
         ;; other node refuses (submit! answers false, and does nothing).
@@ -67,7 +69,10 @@
             (server/compact! srv (:compact-index step))
             (if (= (:kind step) :add-peer)
               ;; Replicated single-server add (Ongaro §4.1 + current-term commit guard).
-              (do (server/add-peer! srv (:peer step)) nil)
+              ;; One that was a learner until then leaves the others behind.
+              (do (reset! (:learners srv) (:learners step))
+                  (when (server/add-peer! srv (:peer step))
+                    (server/broadcast-learners! srv)))
               (if (= (:kind step) :remove-peer)
                 ;; Replicated single-server remove (Ongaro §4.1 + current-term commit guard).
                 (do (server/remove-peer! srv (:peer step)) nil)
@@ -180,7 +185,7 @@
 (def node (core/new-state 1 [1 2 3]))
 
 (defn deliver-step [m crash cut]
-  {:kind :deliver :msg m :crash crash :cut cut :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0})
+  {:kind :deliver :msg m :crash crash :cut cut :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []})
 
 ;; (vote-request from to term candidate-id last-log-index last-log-term)
 (def rv2 (core/vote-request 2 1 2 2 0 0))
@@ -197,7 +202,7 @@
 (def actions
   (vec (for [a [{:kind :deliver :msg rv2} {:kind :deliver :msg rv3} {:kind :tick :msg rv2}]
              c [[false 0] [true 0] [true 1] [true 2]]]
-         (assoc a :crash (first c) :cut (second c) :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0))))
+         (assoc a :crash (first c) :cut (second c) :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []))))
 
 (def wide-runs
   (vec (for [a actions b actions] [a b])))

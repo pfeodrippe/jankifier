@@ -1,15 +1,18 @@
 (ns raft.proof.node
   "A cluster of nodes that run what raft.cli/run-node! runs. A message from the
   network goes to server/handle-ext!, as in the node's loop, a leader can hand its
-  place over with server/transfer-leadership!, and the timer, clients, compaction
-  and membership changes are raft.proof.membership's.
+  place over with server/transfer-leadership! and make a learner a member with
+  server/promote-learner!, and the timer (server/tick!), clients, compaction and
+  membership changes are raft.proof.membership's.
+
+  An action says which learners the node has: any, since server/add-learner!, which
+  changes nothing else (learners-only), can be asked for any at any time. A learner is
+  a node of `universe` that isn't in the configuration.
 
   Only what has no jank code is a model: the network (every message sent may
   arrive late, twice or never), the clock, and the disk (it gives back the last
   state that was saved). A node can crash after any part of what a step writes and
-  sends, and starts again through raft.core/restarted.
-
-  Not here: learners (add-learner!, promote-learner!)."
+  sends, and starts again through raft.core/restarted."
   (:require [jank2lean :as l]
             [raft.core :as core]
             [raft.ops :as ops]
@@ -25,6 +28,8 @@
 (l/defschema raft.metrics/inc-counter! [[metrics [:maybe [:atom [:map :keyword :i32]]]] [k :keyword]] :nil)
 (l/defschema raft.server/handle-ext! [[server Server] [msg Message]] :nil)
 (l/defschema raft.server/transfer-leadership! [[server Server] [target :i32]] :bool)
+(l/defschema raft.server/add-learner! [[server Server] [peer :i32]] [:vec :i32])
+(l/defschema raft.server/promote-learner! [[server Server] [peer :i32]] :bool)
 
 (defn take-message
   "A node in state `st` takes `msg` from the network."
@@ -44,12 +49,23 @@
     {:events (deref w/events) :state (deref (:state srv))}))
 (l/defschema hand-over [[st RaftState] [target :i32]] Handled)
 
+(defn promote
+  "A node in state `st` with these learners is asked to make `peer` a member."
+  [st peer learners]
+  (reset! w/events [])
+  (let [srv (w/model-server st)]
+    (reset! (:learners srv) learners)
+    (server/promote-learner! srv peer)
+    {:events (deref w/events) :state (deref (:state srv))}))
+(l/defschema promote [[st RaftState] [peer :i32] [learners [:vec :i32]]] Handled)
+
 (defn act
   "What a node in state `st` writes and sends in a step, and its state after it."
   [st step]
   (case (:kind step)
     :deliver (take-message st (:msg step))
     :transfer (hand-over st (:peer step))
+    :promote (promote st (:peer step) (:learners step))
     (c/act st step false)))
 (l/defschema act [[st RaftState] [step Step]] Handled)
 
@@ -84,8 +100,8 @@
 (defn step-of
   "The step of an action that isn't a delivery."
   [a]
-  (if (= (:kind a) :transfer)
-    (assoc (m/dyn-step-of a) :kind :transfer)
+  (if (or (= (:kind a) :transfer) (= (:kind a) :promote))
+    (assoc (m/dyn-step-of a) :kind (:kind a))
     (m/dyn-step-of a)))
 (l/defschema step-of [[a DynAction]] Step)
 
@@ -99,7 +115,7 @@
         (let [msg (nth net (:pick a))]
           (step-and-restart nodes (:to msg) {:kind :deliver :msg msg :crash (:crash a) :cut (:cut a)
                                              :command 0 :client-id 0 :request-id 0
-                                             :compact-index 0 :peer 0}))
+                                             :compact-index 0 :peer 0 :learners []}))
         nodes))
     (step-and-restart nodes (:node a) (step-of a))))
 (l/defschema cluster-step [[nodes [:vec Node]] [a DynAction]] [:vec Node])
@@ -202,6 +218,66 @@
   {(core/start-election base) (core/become-leader base)}
   {:noticed-by [search-just-handed-over]})
 
+(defn replicate-to
+  "The action in which node `id`'s timer fires while it has these learners."
+  [id learners]
+  (assoc (m/dtick id) :learners learners))
+
+(defn promote-to
+  "The action in which node `id` is asked to make `peer`, one of its learners, a member."
+  [id peer learners]
+  (assoc (m/dtick id) :kind :promote :peer peer :learners learners))
+
+(def learner-joins-run
+  "Server 1 leads and commits 42 with 2's help. Its learner 4 lacks the entries before
+  what the next heartbeat brings, so 1 sends it the whole log. 4 answers, and is made a
+  member."
+  [(m/dtick 1) (m/ddel 0) (m/ddel 2) (m/dsub 1 42) (m/ddel 4) (m/ddel 7)
+   (replicate-to 1 [4]) (m/ddel 8) (m/ddel 11) (m/ddel 9) (m/ddel 13) (promote-to 1 4 [4])])
+
+(defn has-member?
+  "Whether `peer` is a member in the configuration of node `id`."
+  [nodes id peer]
+  (reduce (fn [found n]
+            (or found (and (= (:id (:mem n)) id) (core/member? (:peers (:mem n)) peer))))
+          false nodes))
+(l/defschema has-member? [[nodes [:vec Node]] [id :i32] [peer :i32]] :bool)
+
+(l/defsearch search-learner-joins
+  "It really happens: that 4 doesn't become a member is false."
+  [[universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  (= (has-member? (run-cluster universe init actions) 1 4) false)
+  {:in {universe [[1 2 3 4]] init [[1 2 3]] actions [learner-joins-run]}
+   :expect :counterexample})
+
+(def learner-behind-run
+  "The same, but 1 is asked before it has 4's answer."
+  (conj (vec (take 10 learner-joins-run)) (promote-to 1 4 [4])))
+
+(l/defsearch search-learner-behind
+  "Then 4 stays a learner."
+  [[universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  (= (has-member? (run-cluster universe init actions) 1 4) false)
+  {:in {universe [[1 2 3 4]] init [[1 2 3]] actions [learner-behind-run]}})
+
+(def learner-has-it-run
+  "Only the learner 4 has 42, which 1 took as leader of term 1. Then 2 leads term 2 with
+  3's vote, and both have 43 in the same place."
+  [(m/dtick 1) (m/ddel 0) (m/ddel 2) (m/dsub 1 42)
+   (replicate-to 1 [4]) (m/ddel 8) (m/ddel 10) (m/ddel 9) (m/ddel 12)
+   (m/dtick 2) (m/ddel 12) (m/ddel 13) (m/dsub 2 43) (m/ddel 16) (m/ddel 18)])
+
+(l/defsearch search-learner-has-it
+  (state-machine-safety)
+  {:in {universe [[1 2 3 4]] init [[1 2 3]] actions [learner-has-it-run]}})
+
+(l/defmutant counts-learners
+  "A learner's answer counts towards a commit like a member's: 1 commits 42 while 2 and
+  3 commit 43."
+  core/match-values
+  {(map (fn [p] (get match p 0)) peers) (map (fn [p] (nth p 1)) match)}
+  {:noticed-by [search-learner-has-it]})
+
 ;; Live witness run on the REAL raft.server:
 ;; universe = [1 2 3 4], init = [1 2 3] (server 4 starts with peers = []).
 ;;   1. 1 wins term 1, commits cmd 42 (satisfying can-change-config? in term 1!).
@@ -274,8 +350,8 @@
   (state-machine-safety)
   {:in {universe [[1 2 3 4]] init [[1 2 3]] actions [live-join-remove-run]}})
 
-(l/defsearch search-live-commands
-  (commands-safety)
+(l/defsearch search-live-store
+  (same-store)
   {:in {universe [[1 2 3 4]] init [[1 2 3]] actions [live-join-remove-run]}})
 
 ;; The three rules that keep committed entries (STATE_MACHINE_SAFETY.md): for each, a run

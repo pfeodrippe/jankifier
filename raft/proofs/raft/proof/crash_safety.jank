@@ -203,12 +203,30 @@
   [[srv Server] [s RaftState] [v :world] [p :i32]] :world
   (if (not= p (:id srv)) (send-step srv s v (cluster/replicate-msg s p)) v))
 
+(l/defspec learner-step
+  "broadcast-learners!'s step for learner p: a replication message, unless p is
+  srv itself or a member."
+  [[srv Server] [s RaftState] [v :world] [p :i32]] :world
+  (if (and (not= p (:id srv)) (= (core/member? (:peers s) p) false))
+    (send-step srv s v (cluster/replicate-msg s p))
+    v))
+
+(l/defspec sends-to
+  "A replication message to each of ps but srv itself, by srv in state s."
+  [[srv Server] [s RaftState] [ps [:vec :i32]]] [:vec WorldEvent]
+  (mapcat (fn [p] (if (not= p (:id srv)) [(send-event srv s (cluster/replicate-msg s p))] [])) ps))
+
+(l/defspec not-members
+  "The learners that aren't members, too."
+  [[s RaftState] [learners [:vec :i32]]] [:vec :i32]
+  (filter (fn [p] (= (core/member? (:peers s) p) false)) learners))
+
 (l/defspec append-sends
-  "What broadcast-append! logs, by srv in state s: a replication message per
-  peer but srv itself."
-  [[srv Server] [s RaftState]] [:vec WorldEvent]
-  (mapcat (fn [p] (if (not= p (:id srv)) [(send-event srv s (cluster/replicate-msg s p))] []))
-          (:peers s)))
+  "What a leader srv in state s with these learners logs when it replicates its log:
+  a message per peer (broadcast-append!) and per learner (broadcast-learners!), but
+  none to itself."
+  [[srv Server] [s RaftState] [learners [:vec :i32]]] [:vec WorldEvent]
+  (sends-to srv s (concat (:peers s) (not-members s learners))))
 
 (l/defspec vote-msgs
   "What broadcast-vote! sends, from state s: a RequestVote to every peer
@@ -234,9 +252,9 @@
   "append-step over the peers logs append-sends."
   [[srv Server] [s RaftState] [v :world]]
   (= (reduce (fn [x p] (append-step srv s x p)) v (:peers s))
-     (l/reset-in v w/events (concat (l/deref-in v w/events) (append-sends srv s))))
+     (l/reset-in v w/events (concat (l/deref-in v w/events) (append-sends srv s []))))
   {:proof
-   [(l/unfold append-sends)
+   [(l/simp [append-sends not-members sends-to])
     (l/induction (:peers s) :generalizing [v] :ih ih
       [] (l/simp)
       [p & ps]
@@ -253,7 +271,7 @@
   [[a :world] [srv Server]]
   (= (l/after a (server/broadcast-append! srv))
      (l/reset-in a w/events (concat (l/deref-in a w/events)
-                                    (append-sends srv (l/deref-in a (:state srv))))))
+                                    (append-sends srv (l/deref-in a (:state srv)) []))))
   {:proof
    [(l/rw [(<- append-steps)])
     (l/unfold server/broadcast-append!)
@@ -271,6 +289,88 @@
      [(l/simp [same-heap])]
      [(l/exact same-heap)]]
     [l/rfl]]})
+
+(l/deflemma learner-steps
+  "learner-step over the learners logs a message to each that isn't a member."
+  [[srv Server] [s RaftState] [ls [:vec :i32]] [v :world]]
+  (= (reduce (fn [x p] (learner-step srv s x p)) v ls)
+     (l/reset-in v w/events (concat (l/deref-in v w/events) (sends-to srv s (not-members s ls)))))
+  {:proof
+   [(l/unfold sends-to not-members)
+    (l/induction ls :generalizing [v] :ih ih
+      [] (l/simp)
+      [p & ps]
+      [(l/simp :only [List/foldl])
+       (l/rw [ih])
+       (l/unfold learner-step)
+       (l/if [member (= (core/member? (:peers s) p) true)]
+         (l/simp [member])
+         (l/if [self (= p (:id srv))]
+           [(l/subst self) (l/simp [member])]
+           (l/simp [self member send-step])))])]})
+
+(l/deflemma broadcast-learners-world
+  "broadcast-learners! logs a leader's messages to the learners that aren't members,
+  and changes nothing else."
+  [[a :world] [srv Server]]
+  (= (l/after a (server/broadcast-learners! srv))
+     (if (= (:role (l/deref-in a (:state srv))) :leader)
+       (l/reset-in a w/events
+                   (concat (l/deref-in a w/events)
+                           (sends-to srv (l/deref-in a (:state srv))
+                                     (not-members (l/deref-in a (:state srv)) (l/deref-in a (:learners srv))))))
+       a))
+  {:proof
+   [(l/rw [(<- learner-steps)])
+    (l/unfold server/broadcast-learners!)
+    l/dsimp
+    (l/if [leader (= (:role (l/deref-in a (:state srv))) :leader)]
+      [(l/simp :at leader)
+       (l/simp [leader])
+       (l/apply (l/doseq-fold (fn [v] (= (l/heap v RaftState) (l/heap a RaftState)))))
+       [(l/intro acc p same-heap)
+        (l/unfold learner-step send-step)
+        l/split
+        [(l/simp [w/send-model w/event send-event same-heap])]
+        [l/rfl]]
+       [(l/intro v p same-heap)
+        (l/unfold learner-step send-step)
+        l/split
+        [(l/simp [same-heap])]
+        [(l/exact same-heap)]]
+       [l/rfl]]
+      [(l/simp :at leader) (l/simp [leader])])]})
+
+(l/deflemma sends-to-both
+  "One message after the other."
+  [[srv Server] [s RaftState] [ps [:vec :i32]] [qs [:vec :i32]]]
+  (= (sends-to srv s (concat ps qs)) (concat (sends-to srv s ps) (sends-to srv s qs)))
+  {:proof [(l/simp [sends-to])]})
+
+(l/deflemma append-sends-from
+  "Each event of append-sends is a message to a peer or a learner, never to srv itself."
+  [[srv Server] [s RaftState] [learners [:vec :i32]] [e WorldEvent]]
+  (l/given [e-in (l/in? e (append-sends srv s learners))]
+    (l/exists [p :i32]
+      (and (not= p (:id srv)) (= e (send-event srv s (cluster/replicate-msg s p)))))
+    {:proof
+     [(l/simp [append-sends sends-to] :at e-in)
+      (l/obtain (or [p _ other sent] [p _ other sent]) := e-in)
+      [(l/exact [p other sent])]
+      [(l/exact [p other sent])]]}))
+
+(l/deflemma append-sends-none
+  "Without learners it is a message to each peer."
+  [[srv Server] [s RaftState]]
+  (= (append-sends srv s []) (sends-to srv s (:peers s)))
+  {:proof [(l/simp [append-sends not-members])]})
+
+(l/deflemma append-sends-both
+  "What broadcast-append! and then broadcast-learners! log."
+  [[srv Server] [s RaftState] [learners [:vec :i32]]]
+  (= (append-sends srv s learners)
+     (concat (append-sends srv s []) (sends-to srv s (not-members s learners))))
+  {:proof [(l/simp [append-sends sends-to-both not-members])]})
 
 (l/deflemma broadcast-vote-world
   "broadcast-vote! logs a send of each of vote-msgs, with the state it reads,
@@ -538,20 +638,19 @@
     (l/simp [c/vote-of cluster/request-vote-msg core/vote-request self real])]}))
 
 (l/deflemma append-sends-ok
-  "broadcast-append! by a leader that voted for itself: every event is a
+  "Replication by a leader that voted for itself: every event is a
   send, and every message is ok at the leader's state."
-  [[step Step] [srv Server] [s RaftState]]
+  [[step Step] [srv Server] [s RaftState] [learners [:vec :i32]]]
   (l/given [
     same-id (= (:id srv) (:id s))
     leader (= (:role s) :leader)
     self (voted-for-self? s)
     real (not= (:id s) -1)]
-    (l/forall [e :in (append-sends srv s)]
+    (l/forall [e :in (append-sends srv s learners)]
     (and (= (:kind e) :send) (l/forall [m :in (:msgs e)] (send-ok? step s m))))
     {:proof
    [(l/intro e e-in)
-    (l/simp [append-sends] :at e-in)
-    (l/obtain [p p-in other sent] := e-in)
+    (l/obtain [p other sent] := (append-sends-from _ _ _ _ e-in))
     (l/subst sent)
     (l/refine [rfl ?_])
     (l/intro m m-in)
@@ -977,23 +1076,24 @@
               (:state (l/result w (c/act st step false))))
     {:proof
    [(l/if [was-leader (= (:role st) :leader)]
-      [(l/simp [c/act w/model-server server/tick-at! server/alive? w/event elect was-leader
-                broadcast-append-world])
-       (l/exact (sends-only-ok _ _ _ (append-sends-ok _ _ _ rfl was-leader self real)))]
+      [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? w/event elect was-leader
+                broadcast-append-world broadcast-learners-world])
+       (l/rw [(<- append-sends-both)])
+       (l/exact (sends-only-ok _ _ _ (append-sends-ok _ _ _ _ rfl was-leader self real)))]
       (l/if [mem (= (core/member? (:peers st) (:id st)) true)]
         [(l/obtain [same-id self-vote next-term _] := (start-election-spec st mem))
          (l/have ext (extends? st (core/start-election st)) := [same-id (Or/left (by l/omega))])
          (l/have real' (not= (:id (core/start-election st)) -1) :by [(l/rw [same-id]) (l/exact real)])
-         (l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
-                  w/persist-model w/event elect was-leader mem broadcast-append-world broadcast-vote-world])
+         (l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
+                  w/persist-model w/event elect was-leader mem broadcast-append-world broadcast-vote-world broadcast-learners-world])
          l/split
          [(l/rename leader)
           (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-          (l/exact (append-sends-ok _ _ _ (Eq/symm same-id) leader (start-election-voted-for-self st mem) real'))]
+          (l/exact (append-sends-ok _ _ _ _ (Eq/symm same-id) leader (start-election-voted-for-self st mem) real'))]
          [(l/apply (persist-then-sends-ok _ _ _ _ _ ext))
           (l/exact (vote-sends-ok _ _ _ (Eq/symm same-id) (Eq/trans self-vote (Eq/symm same-id)) real'))]]
-        [(l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
-                  w/persist-model w/event elect was-leader mem])
+        [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
+                  w/persist-model w/event elect was-leader mem broadcast-learners-world])
          (l/exact [trivial rfl (by (l/simp [persists-only?]))])]))]}))
 
 (l/deflemma submit-ok
@@ -1015,7 +1115,7 @@
     (l/if [leader (= (:role st) :leader)]
       [(l/simp [leader])
        (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-       (l/exact (append-sends-ok _ _ _ (by (l/simp [core/append-command advance-commit-keeps]))
+       (l/exact (append-sends-ok _ _ _ _ (by (l/simp [core/append-command advance-commit-keeps]))
                                  (by (l/simp [core/append-command advance-commit-fields leader]))
                                  (voted-for-self-congr _ _ self
                                                        (by (l/simp [core/append-command advance-commit-fields]))
@@ -1047,7 +1147,7 @@
       (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
         [(l/simp [leader fresh])
          (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-         (l/exact (append-sends-ok _ _ _ (by (l/simp [core/append-client-entry advance-commit-keeps]))
+         (l/exact (append-sends-ok _ _ _ _ (by (l/simp [core/append-client-entry advance-commit-keeps]))
                                    (by (l/simp [core/append-client-entry advance-commit-fields leader]))
                                    (voted-for-self-congr _ _ self
                                                          (by (l/simp [core/append-client-entry advance-commit-fields]))
@@ -1090,16 +1190,19 @@
     (l/have not-submit-c (not= (:kind step) :submit-client) :by [(l/rw [ap]) l/decide])
     (l/have not-cmp (not= (:kind step) :compact) :by [(l/rw [ap]) l/decide])
     (l/simp [c/act w/model-server server/add-peer! w/persist-model w/event
-             not-elect not-submit not-submit-c not-cmp ap broadcast-append-world])
+             not-elect not-submit not-submit-c not-cmp ap broadcast-append-world broadcast-learners-world])
     (l/if [ok (= (core/can-add-peer? st (:peer step)) true)]
       [(l/have leader (= (:role st) :leader)
          :by [(l/unfold core/can-add-peer? core/can-change-config? :at ok) (l/simp :at ok) (l/exact (And/left (And/left ok)))])
        (l/have ext (extends? st (core/append-add-peer st (:peer step)))
          :by (l/simp [extends? core/append-add-peer ok advance-commit-keeps]))
-       (l/simp [ok])
+       (l/have leads (= (:role (core/append-add-peer st (:peer step))) :leader)
+         :by [(l/simp [core/append-add-peer ok advance-commit-fields leader])])
+       (l/simp [ok leads])
+       (l/rw [(<- append-sends-both)])
        (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-       (l/exact (append-sends-ok _ _ _ (by (l/simp [core/append-add-peer ok advance-commit-keeps]))
-                                 (by (l/simp [core/append-add-peer ok advance-commit-fields leader]))
+       (l/exact (append-sends-ok _ _ _ _ (by (l/simp [core/append-add-peer ok advance-commit-keeps]))
+                                 leads
                                  (voted-for-self-congr _ _ self
                                                        (by (l/simp [core/append-add-peer ok advance-commit-fields]))
                                                        (by (l/simp [core/append-add-peer ok advance-commit-keeps]))
@@ -1134,7 +1237,7 @@
          :by (l/simp [extends? core/append-remove-peer ok advance-commit-keeps]))
        (l/simp [ok])
        (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-       (l/exact (append-sends-ok _ _ _ (by (l/simp [core/append-remove-peer ok advance-commit-keeps]))
+       (l/exact (append-sends-ok _ _ _ _ (by (l/simp [core/append-remove-peer ok advance-commit-keeps]))
                                  (by (l/simp [core/append-remove-peer ok advance-commit-fields leader]))
                                  (voted-for-self-congr _ _ self
                                                        (by (l/simp [core/append-remove-peer ok advance-commit-fields]))
@@ -1198,7 +1301,7 @@
     l/split
     [(l/rename leader)
      (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-     (l/exact (append-sends-ok _ _ _ (Eq/symm (And/left ext)) (And/right leader)
+     (l/exact (append-sends-ok _ _ _ _ (Eq/symm (And/left ext)) (And/right leader)
                                (vote-response-voted-for-self st (:msg step) self)
                                (by (l/rw [(And/left ext)]) (l/exact real))))]
     [(l/exact (persist-then-sends-ok _ _ _ _ [] ext (by l/simp)))]]}))
@@ -1359,15 +1462,15 @@
     {:proof
    [(l/if [elect (= (:kind step) :tick)]
       (l/if [was-leader (= (:role st) :leader)]
-        [(l/simp [c/act w/model-server server/tick-at! server/alive? w/event elect was-leader
-                  broadcast-append-world])
+        [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? w/event elect was-leader
+                  broadcast-append-world broadcast-learners-world])
          (l/exact self)]
         (l/if [mem (= (core/member? (:peers st) (:id st)) true)]
-          [(l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
-                    w/persist-model w/event elect was-leader mem broadcast-append-world broadcast-vote-world])
+          [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
+                    w/persist-model w/event elect was-leader mem broadcast-append-world broadcast-vote-world broadcast-learners-world])
            (l/exact (start-election-voted-for-self st mem))]
-          [(l/simp [c/act w/model-server server/tick-at! server/alive? server/start-election!
-                    w/persist-model w/event elect was-leader mem])
+          [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
+                    w/persist-model w/event elect was-leader mem broadcast-learners-world])
            (l/exact self)]))
       (l/if [submit (= (:kind step) :submit)]
         [(l/simp [c/act w/model-server server/submit! w/persist-model w/event elect submit
@@ -1394,7 +1497,7 @@
              (l/exact (voted-for-self-congr _ _ self role vote id term))]
             (l/if [ap (= (:kind step) :add-peer)]
               [(l/simp [c/act w/model-server server/add-peer! w/persist-model w/event
-                        elect submit submit-c compact ap broadcast-append-world])
+                        elect submit submit-c compact ap broadcast-append-world broadcast-learners-world])
                (l/if [ok (= (core/can-add-peer? st (:peer step)) true)]
                  [(l/simp [ok])
                   (l/then (l/apply (voted-for-self-congr _ _ self))

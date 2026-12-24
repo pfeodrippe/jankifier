@@ -33,7 +33,9 @@ STATUS = re.compile(r":status :(ok|error)\b")
 VALUE_LABEL = re.compile(r"^[a-z][a-z0-9]*(-[\w.?!*+<>=']+)+$")
 
 
-CHECK = re.compile(r"^\[check\] (\S+) (:\S+) (as expected|but expected :\S+, reason \S+)$", re.M)
+# Every check prints one such line. What isn't "as expected" is a failure, whatever its
+# reason looks like: "but expected :ok, reason the search did not run in Lean".
+CHECK = re.compile(r"^\[check\] (\S+) (\S+) (.*)$", re.M)
 CHECK_THREW = re.compile(r"^jank error in @check .*$", re.M)
 
 

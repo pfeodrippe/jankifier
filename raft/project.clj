@@ -13,8 +13,13 @@
   ;; The library needs nothing else. Its proofs and tests need jank2lean, the project next
   ;; to this one (and ../src, jankifier's, which jank2lean needs).
   :profiles {:dev {:source-paths ["proofs" "../jank2lean/src" "../jank2lean/test" "../src"]
-                   :jank {:include-dirs ["../jank2lean"]}}}
-  :aliases {;; jank's REPL and nREPL server, with proofs: what an editor's jack-in starts.
+                   :jank {:include-dirs ["../jank2lean"]}}
+             ;; `lein run` and the REPL load compiled modules that they find in target/_cache,
+             ;; and crash on the ones that `lein compile` makes. So it puts them elsewhere.
+             :compile {:jank {:build-dir "target/_compiled"}}}
+  :aliases {;; The node as a program of its own: target/raft
+            "compile" ["with-profile" "+compile" "jank" "compile"]
+            ;; jank's REPL and nREPL server, with proofs: what an editor's jack-in starts.
             "repl"  ["run" "-m" "jank2lean.repl" "--"]
             ;; lein prove FILE.jank '@check its.namespace'
             "prove" ["run" "-m" "jank2lean.main" "--"]})

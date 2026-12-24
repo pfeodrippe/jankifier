@@ -43,6 +43,8 @@ RAFT_RUN_TICKS=10000000 \
   lein run
 ```
 
+`lein compile` makes a program of its own, `target/raft`, that takes the same variables.
+
 ### Operational Endpoints & Signals
 
 - **Metrics:** `curl -sf http://127.0.0.1:9721/metrics`

@@ -68,7 +68,7 @@
 (defn lift-dyn [a]
   {:kind (:kind a) :pick (:pick a) :node (:node a) :crash (:crash a) :cut (:cut a)
    :command (:command a) :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a) :peer 0})
+   :compact-index (:compact-index a) :peer 0 :learners []})
 
 (defn dyn-deliver-step-vec [start step n]
   (loop [i 0 acc []]
@@ -147,25 +147,25 @@
   "Crash-free dynamic tick action."
   [[id :i32]] DynAction
   {:kind :tick :pick 0 :node id :crash false :cut 0 :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer 0})
+   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []})
 
 (l/defspec dyn-deliver-act
   "Crash-free dynamic deliver action."
   [[pick :nat]] DynAction
   {:kind :deliver :pick pick :node 0 :crash false :cut 0 :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer 0})
+   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []})
 
 (l/defspec dyn-add-act
   "Crash-free dynamic add-peer action."
   [[id :i32] [peer :i32]] DynAction
   {:kind :add-peer :pick 0 :node id :crash false :cut 0 :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer peer})
+   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners []})
 
 (l/defspec dyn-rem-act
   "Crash-free dynamic remove-peer action."
   [[id :i32] [peer :i32]] DynAction
   {:kind :remove-peer :pick 0 :node id :crash false :cut 0 :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer peer})
+   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners []})
 
 (l/defspec empty-dyn
   "Empty list of DynAction."
@@ -182,7 +182,7 @@
   [[a Action]] DynAction
   {:kind (:kind a) :pick (:pick a) :node (:node a) :crash (:crash a) :cut (:cut a)
    :command (:command a) :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a) :peer 0})
+   :compact-index (:compact-index a) :peer 0 :learners []})
 
 (l/defspec standby-node
   "A freshly booted standby server with empty :peers and empty :sent."
@@ -200,7 +200,7 @@
    :msg (core/vote-request 0 0 0 0 0 0)
    :crash false :cut (:cut a) :command (:command a)
    :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a) :peer (:peer a)})
+   :compact-index (:compact-index a) :peer (:peer a) :learners (:learners a)})
 
 (l/defspec pure-dyn-step
   "Crash-free dyn-cluster-step without the world parameter."
@@ -395,20 +395,19 @@
        (l/exact (ih base (fn [x hx] (nocfg x (List/in-rest _ hx)))))])]}))
 
 (l/deflemma out-to-ok
-  "Every message sent by a step goes either to a peer in (:peers (handled-state st step))
+  "Every message sent by a step of a node without learners goes either to a peer in (:peers (handled-state st step))
   or (for a delivered message reply or fast-backoff retry) back to (:from (:msg step))."
   [[st RaftState] [step Step] [m Message]]
-  (l/given [out (cm/out? st step m)]
+  (l/given [out (cm/out? st step m) none (= (:learners step) [])]
     (or (l/in? (:to m) (:peers (es/handled-state st step)))
       (and (cs/delivered? step) (= (:to m) (:from (:msg step)))))
     {:proof
    [(l/obtain [e e-in [_ m-in]] := out)
     (l/have of-app
-      (l/implies (l/in? e (cs/append-sends (w/model-server st) (es/handled-state st step)))
+      (l/implies (l/in? e (cs/append-sends (w/model-server st) (es/handled-state st step) []))
         (l/in? (:to m) (:peers (es/handled-state st step))))
       := (fn [ea]
-           (by (l/unfold cs/append-sends :at ea)
-               (l/simp :at ea)
+           (by (l/simp [cs/append-sends cs/sends-to cs/not-members] :at ea)
                (l/obtain [p p-in e-in2] := ea)
                (l/if [ne (not= p (:id (w/model-server st)))]
                  [(l/simp [ne] :at e-in2)
@@ -433,6 +432,7 @@
                (l/simp [cluster/request-vote-msg core/vote-request])
                (l/exact p-in))))
     (l/unfold cm/step-events :at e-in)
+    (l/rw [none] :at e-in)
     (l/when [k1 (= (:kind step) :tick)]
       [(l/simp [k1] :at e-in)
        (l/if [ld (= (:role st) :leader)]
@@ -549,6 +549,7 @@
     nsc (not (l/in? sid (:snapshot-config (:mem n))))
     ns0 (= (:snapshot-index (:mem n)) 0)
     nlog (l/forall [e :in (:log (:mem n))] (= (core/config-entry? e) false))
+    none (= (:learners step) [])
     nsent (l/forall [m :in (:sent n)]
             (and (not= (:from m) sid) (not= (:to m) sid) (not= (:type m) :install-snapshot)
                  (l/forall [e :in (c/appended-entries m)] (= (core/config-entry? e) false))))
@@ -644,7 +645,7 @@
     (l/obtain (or old new-m) := (cm/sent-from (cm/step-events (:mem n) step) (:sent n) m hm))
     [(l/exact (nsent m old))]
     [(l/have to-ne (not= (:to m) sid)
-       :by [(l/obtain (or to-p [del to-f]) := (out-to-ok (:mem n) step m new-m))
+       :by [(l/obtain (or to-p [del to-f]) := (out-to-ok (:mem n) step m new-m none))
             [(l/intro h) (l/rw [h] :at to-p) (l/exact (np2 to-p))]
             [(l/obtain (or k1 (or k2 [_ m-from _ _ _])) := kind-ok)
              [l/exfalso (l/exact ((And/left del) k1))]
@@ -706,6 +707,7 @@
     (l/have step-closed
       (l/forall [target :i32 step Step]
         (l/implies (not= target sid)
+                   (= (:learners step) [])
                    (or (= (:kind step) :tick)
                        (= (:kind step) :submit)
                        (and (= (:kind step) :deliver)
@@ -716,7 +718,7 @@
           (and (= (lv/pure-step-nodes (conj nodes (standby-node sid)) target step)
                   (conj (lv/pure-step-nodes nodes target step) (standby-node sid)))
                (closed-for? sid (lv/pure-step-nodes nodes target step)))))
-      := (fn [target step t-ne s-ok]
+      := (fn [target step t-ne none s-ok]
            (by (l/refine [?_ ?_])
                [(l/rw [lv/pure-step-nodes-append lv/pure-step-nodes-cons])
                 (l/unfold lv/pure-step-nodes lv/pure-step-node standby-node lv/mk-node)
@@ -730,7 +732,7 @@
                 (l/if [hit (= (:id (:mem y)) target)]
                   [(l/rw [(if-holds hit)])
                    (l/obtain [a1 a2 a3 a4 a5 a6] := (cl y hy))
-                   (l/exact (pure-node-step-closed sid y step a1 a2 a3 a4 a5 a6 s-ok))]
+                   (l/exact (pure-node-step-closed sid y step a1 a2 a3 a4 a5 none a6 s-ok))]
                   [(l/rw [(if-fails hit)]) (l/exact (cl y hy))])])))
     (l/obtain (or k-del (or [k-tk n-ne] [k-sub n-ne])) := ak)
     ;; :deliver
@@ -742,16 +744,16 @@
           :by [(l/rw [List/nth-by-lookup (List/lookup-inside ok)]) (l/simp)])
         (l/obtain [y hy m-sent] := (Iff/forward (ss/mem-network _ _) m-in))
         (l/obtain [mf mt mnis ment] := ((And/right (And/right (And/right (And/right (And/right (cl y hy)))))) _ m-sent))
-        (l/exact (step-closed _ _ mt (Or/right (Or/right [rfl mf mt mnis ment]))))]
+        (l/exact (step-closed _ _ mt rfl (Or/right (Or/right [rfl mf mt mnis ment]))))]
        [(l/simp [ok]) (l/exact cl)])]
     ;; :tick
     [(l/unfold pure-dyn-step lv/pure-cluster-step lift-act dyn-action-step lv/action-step)
      (l/simp :only [k-tk ite-false])
-     (l/exact (step-closed _ _ n-ne (Or/left rfl)))]
+     (l/exact (step-closed _ _ n-ne rfl (Or/left rfl)))]
     ;; :submit
     [(l/unfold pure-dyn-step lv/pure-cluster-step lift-act dyn-action-step lv/action-step)
      (l/simp :only [k-sub ite-true ite-false])
-     (l/exact (step-closed _ _ n-ne (Or/right (Or/left rfl))))]]}))
+     (l/exact (step-closed _ _ n-ne rfl (Or/right (Or/left rfl))))]]}))
 
 (l/deflemma pure-dyn-run-snoc-closed
   "Running lifted static actions on (conj nodes (standby-node sid)) preserves
@@ -843,16 +845,16 @@
       (= (core/commit-candidate ids m) 1)
       (= (core/commit-candidate ids m) 2))
     {:proof
-   [(l/have vs-le2 (l/forall [v :in (core/match-values m)] (<= (l/int v) (l/int 2)))
+   [(l/have vs-le2 (l/forall [v :in (core/match-values ids m)] (<= (l/int v) (l/int 2)))
       := (fn [v v-in]
-           (by (l/unfold core/match-values :at v-in)
-               (l/obtain [p p-in eq] := (Iff/forward List/mem-map v-in))
-               (l/rw [(<- eq)])
-               (l/obtain (or h0 (or h1 h2)) := (all-012 p p-in))
-               [(l/simp [h0])] [(l/simp [h1])] [(l/simp [h2])])))
-    (l/have le2 := (lv/commit-candidate-fold-le (core/match-values m) (core/match-values m)
+           (by (l/obtain (or none [p p-in value]) := (lv/match-value-known ids m v v-in))
+               [(l/simp [none])]
+               [(l/rw [(<- value)])
+                (l/obtain (or h0 (or h1 h2)) := (all-012 p p-in))
+                [(l/simp [h0])] [(l/simp [h1])] [(l/simp [h2])]])))
+    (l/have le2 := (lv/commit-candidate-fold-le (core/match-values ids m) (core/match-values ids m)
                      (core/quorum ids) 0 2 (by (l/simp)) vs-le2))
-    (l/have ge0 := (lv/commit-candidate-fold-mono (core/match-values m) (core/match-values m)
+    (l/have ge0 := (lv/commit-candidate-fold-mono (core/match-values ids m) (core/match-values ids m)
                      (core/quorum ids) 0))
     (l/have z0 (= (l/int 0) 0) :by [l/decide])
     (l/have z1 (= (l/int 1) 1) :by [l/decide])
@@ -868,46 +870,20 @@
       [(l/right) (l/right) (l/apply (Iff/forward Int32/same-by-value)) (l/rw [z2]) l/omega])]}))
 
 (l/deflemma commit-candidate-eq-2
-  "If every value in match is in {0, 1, 2}, count-at-least 2 >= quorum ids,
-  and quorum ids >= 1, then commit-candidate ids match = 2."
+  "If every value in match is 0, 1 or 2, and a quorum of the members reaches 2,
+  the commit candidate is 2."
   [[ids [:vec :i32]] [m [:map :i32 :i32]]]
   (l/given [
     all-012 (l/forall [q :in m] (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
-    enough (<= (core/quorum ids) (core/count-at-least (core/match-values m) 2))
+    enough (<= (core/quorum ids) (core/count-at-least (core/match-values ids m) 2))
     q-pos (<= 1 (core/quorum ids))]
     (= (core/commit-candidate ids m) 2)
     {:proof
-   [(l/unfold core/commit-candidate)
-    (l/have vs-le2 (l/forall [v :in (core/match-values m)] (<= (l/int v) (l/int 2)))
-      := (fn [v v-in]
-           (by (l/unfold core/match-values :at v-in)
-               (l/obtain [p p-in eq] := (Iff/forward List/mem-map v-in))
-               (l/rw [(<- eq)])
-               (l/obtain (or h0 (or h1 h2)) := (all-012 p p-in))
-               [(l/simp [h0])] [(l/simp [h1])] [(l/simp [h2])])))
-    (l/have le2 := (lv/commit-candidate-fold-le (core/match-values m) (core/match-values m)
-                     (core/quorum ids) 0 2 (by (l/simp)) vs-le2))
-    (l/have has-2 (l/in? 2 (core/match-values m))
-      :by [(l/have pos (< 0 (core/count-at-least (core/match-values m) 2)) :by [l/omega])
-           (l/unfold core/count-at-least :at pos)
-           (l/obtain [v v-filt] := (Iff/forward List/length-pos-iff-exists-mem pos))
-           (l/obtain [v-in v-ge2] := (Iff/forward List/mem-filter v-filt))
-           (l/have v-ge2-int := (Iff/forward Int32/<=-by-value (by (l/simp :at v-ge2) (l/exact v-ge2))))
-           (l/have v-le2-int := (vs-le2 v v-in))
-           (l/have v-eq2 (= v 2) :by [(l/apply (Iff/forward Int32/same-by-value)) l/omega])
-           (l/rw [(<- v-eq2)])
-           (l/exact v-in)])
-    (l/have ge2 := (lv/commit-candidate-fold-ge (core/match-values m) (core/match-values m)
-                     (core/quorum ids) 0 2 has-2 enough))
-    (l/have fold-eq2
-      (= (reduce (fn [b v] (if (and (>= (core/count-at-least (core/match-values m) v) (core/quorum ids))
-                                    (> v b))
-                             v b))
-                 0 (core/match-values m))
-         2)
-      :by [(l/apply (Iff/forward Int32/same-by-value)) l/omega])
-    (l/simp :at [fold-eq2 :goal])
-    (l/exact fold-eq2)]}))
+   [(l/exact (lv/commit-candidate-is ids m 2 (by l/decide)
+               (fn [p p-in]
+                 (by (l/obtain (or h0 (or h1 h2)) := (all-012 p p-in))
+                     [(l/simp [h0])] [(l/simp [h1])] [(l/simp [h2])]))
+               enough q-pos))]}))
 
 (l/deflemma advance-commit-12
   "If a state has term=1, log=log2 cfg, commit-index in {1, 2}, and match
@@ -1420,27 +1396,6 @@
         (l/simp [List/append-assoc] :at [res :goal])
         (l/exact res)]])]}) )
 
-(l/deflemma count-at-least-2-from-subset
-  "If m has distinct keys, S is Nodup, and every x in S has (x, 2) in m,
-  then count-at-least (match-values m) 2 >= len S."
-  [[m [:map :i32 :i32]] [S [:vec :i32]]]
-  (l/given [
-    nd-m (l/nodup? (map (fn [p] (nth p 0)) m))
-    nd-S (l/nodup? S)
-    has-all (l/forall [x :in S] (l/exists [p :in m] (and (= (nth p 0) x) (= (nth p 1) 2))))]
-    (<= (l/len S) (core/count-at-least (core/match-values m) 2))
-    {:proof
-   [(l/obtain [_ r-len _] := (cm/reaching-majority m 2 nd-m))
-    (l/rw [(<- r-len)])
-    (l/apply (List/subset-is-no-longer nd-S))
-    (l/intro x x-in)
-    (l/obtain [p p-in [pk pv]] := (has-all x x-in))
-    (l/unfold cm/reaching)
-    (l/apply (Iff/backward List/mem-map))
-    (l/refine [p ?_ pk])
-    (l/apply (Iff/backward List/mem-filter))
-    (l/refine [p-in (by (l/simp [pv]))])]}))
-
 (l/deflemma leader-after-ar2s-commit
   "Once leader-after-ar2s has processed ps (with ps non-empty) such that S ++ ps
   is Nodup of length >= quorum cfg, its commit-index is 2."
@@ -1458,6 +1413,7 @@
     h-mnd (l/nodup? (map (fn [q] (nth q 0)) (:match st)))
     h-m012 (l/forall [q :in (:match st)] (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
     h-has (l/forall [x :in S] (l/exists [q :in (:match st)] (and (= (nth q 0) x) (= (nth q 1) 2))))
+    s-sub (l/forall [x :in S] (l/in? x cfg))
     ps-sub (l/forall [p :in ps] (l/in? p cfg))
     ps-lt2 (l/forall [p :in ps] (< (get (:match st) p 0) 2))
     nd-all (l/nodup? (concat S ps))
@@ -1523,12 +1479,17 @@
      (l/rw [w-peers])
      (l/have q-pos (<= 1 (core/quorum cfg)) :by [(l/unfold core/quorum) l/omega])
      (l/have count-ge (<= (l/len (concat S (conj front last)))
-                          (core/count-at-least (core/match-values (:match (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)))) 2))
+                          (core/count-at-least (core/match-values cfg (:match (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)))) 2))
        :by [(l/have m-eq (= (:match (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)))
                             (:match (core/advance-commit (lv/with-match-next (leader-after-ar2s st id0 front) last 2 (max (core/next-index (leader-after-ar2s st id0 front) last) 3)))))
               :by [(l/rw [a-match]) (l/simp [lv/with-match-next])])
             (l/rw [m-eq])
-            (l/exact (count-at-least-2-from-subset _ (concat S (conj front last)) r-mnd nd-all r-has))])
+            (l/exact (lv/count-at-least-from-subset cfg _ (concat S (conj front last)) 2 (by l/decide) r-mnd nd-all
+                       (fn [x x-in]
+                         (by (l/obtain (or in-s in-ps) := (Iff/forward List/mem-append x-in))
+                             [(l/exact (s-sub x in-s))]
+                             [(l/exact (ps-sub x in-ps))]))
+                       r-has))])
      (l/exact (commit-candidate-eq-2 cfg _ w-m012 (by l/omega) q-pos))]]}))
 
 (l/deflemma leader-after-ar2s-next-le3
@@ -1804,16 +1765,14 @@
                      (l/if [ld (and (= (:role st) :leader) (= (:term (lv/ar1-msg q id0)) (:current-term st)))]
                        [(l/obtain [hl ht] := ld)
                         (l/simp [hl ht])
-                        (l/if [mem (= (core/member? (:peers st) q) true)]
-                          [(l/simp [lv/ar1-msg core/reply-append mem])
-                           (l/if [gt (< (get (:match st) q 0) 1)]
-                             [(l/simp [gt])
-                              (l/obtain [_ _ _ _ _ _ a-next] := (lv/advance-commit-keeps-next _))
-                              (l/rw [a-next])
-                              (l/exact (cm/assoc-keys (:next st) q _ h))]
-                             [(l/simp [gt])
-                              (l/exact (cm/assoc-keys (:next st) q _ h))])]
-                          (l/simp [lv/ar1-msg core/reply-append mem h]))]
+                        (l/simp [lv/ar1-msg core/reply-append])
+                        (l/if [gt (< (get (:match st) q 0) 1)]
+                          [(l/simp [gt])
+                           (l/obtain [_ _ _ _ _ _ a-next] := (lv/advance-commit-keeps-next _))
+                           (l/rw [a-next])
+                           (l/exact (cm/assoc-keys (:next st) q _ h))]
+                          [(l/simp [gt])
+                           (l/exact (cm/assoc-keys (:next st) q _ h))])]
                        (l/if [hl (= (:role st) :leader)]
                          [(l/have nt (not= (:term (lv/ar1-msg q id0)) (:current-term st)) := (fn [e] (ld [hl e])))
                           (l/simp [hl nt h])]
@@ -1965,9 +1924,9 @@
                      (l/unfold rem-pre-state)
                      (l/simp [h-nil])
                      (l/have q1 (= (core/quorum [id0]) 1) :by [(l/unfold core/quorum) (l/simp)])
-                     (l/have cnt1 (<= 1 (core/count-at-least (core/match-values (assoc (core/remove-peer-key (:match st) rem-id) id0 2)) 2))
-                       :by [(l/have h := (count-at-least-2-from-subset (assoc (core/remove-peer-key (:match st) rem-id) id0 2)
-                                           (cons id0 []) m1-nd (by (l/simp))
+                     (l/have cnt1 (<= 1 (core/count-at-least (core/match-values [id0] (assoc (core/remove-peer-key (:match st) rem-id) id0 2)) 2))
+                       :by [(l/have h := (lv/count-at-least-from-subset (cons id0 []) (assoc (core/remove-peer-key (:match st) rem-id) id0 2)
+                                           (cons id0 []) 2 (by l/decide) m1-nd (by (l/simp)) (fn [x hx] hx)
                                            (fn [x hx] (by (l/simp :at hx) (l/rw [hx]) (l/exact (lv/mem-assoc-self _ id0 2))))))
                             (l/simp :at h) (l/exact h)])
                      (l/exact (commit-candidate-eq-2 (cons id0 []) _ m1-012 (by (l/rw [q1]) (l/exact cnt1)) (by (l/rw [q1]) l/omega)))))])]}))
@@ -2020,7 +1979,7 @@
            (l/have hk (= (:kind (dyn-action-step (dyn-rem-act id0 rem-id))) :remove-peer) :by [(l/simp [dyn-action-step dyn-rem-act])])
            (l/have hp (= (:peer (dyn-action-step (dyn-rem-act id0 rem-id))) rem-id) :by [(l/simp [dyn-action-step dyn-rem-act])])
            (l/simp [hk hp cr c/sent-step])
-           (l/unfold cs/append-sends)
+           (l/rw [cs/append-sends-none])
            (l/rw [(lv/sent-of-append-sends (w/model-server st) (core/append-remove-peer st rem-id) _ ms s2-snap)])
            (l/rw [s2-peers])
            (l/have srv-id (= (:id (w/model-server st)) id0) :by [(l/simp [w/model-server h-id])])
@@ -2077,22 +2036,19 @@
     (l/have m2-eq (= (:match (core/advance-commit (rem-pre-state st id0 (cons p0 ps) rem-id)))
                      (assoc (core/remove-peer-key (:match st) rem-id) id0 2))
       :by [(l/rw [a-m]) (l/unfold rem-pre-state) (l/exact rfl)])
-    (l/have cnt2-le1 (<= (core/count-at-least (core/match-values (:match (core/advance-commit (rem-pre-state st id0 (cons p0 ps) rem-id)))) 2) 1)
-      :by [(l/obtain [r-nd r-len r-each] := (cm/reaching-majority (:match (core/advance-commit (rem-pre-state st id0 (cons p0 ps) rem-id))) 2 s2-mnd))
-           (l/rw [(<- r-len)])
-           (l/have sub-id0 (l/forall [w :in (cm/reaching (:match (core/advance-commit (rem-pre-state st id0 (cons p0 ps) rem-id))) 2)] (l/in? w [id0]))
-             := (fn [w hw]
-                  (by (l/obtain [q hq q0 qge] := (r-each w hw))
-                      (l/rw [m2-eq] :at hq)
-                      (l/obtain (or is-new old) := (cm/assoc-pairs (core/remove-peer-key (:match st) rem-id) id0 2 q hq))
-                      [(l/simp [(Eq/symm q0) (And/left is-new)])]
-                      [l/exfalso
-                       (l/obtain [_ rk-sub] := (ms/remove-peer-key-spec (:match st) rem-id))
-                       (l/obtain (or h0 h1) := (h-m01 q (And/right (rk-sub q old))))
-                       [(l/rw [h0] :at qge) (l/simp :at qge)]
-                       [(l/rw [h1] :at qge) (l/simp :at qge)]])))
-           (l/have len-le := (List/subset-is-no-longer r-nd sub-id0))
-           (l/simp :at len-le) (l/exact len-le)])
+    (l/have nd-left (l/nodup? (cons id0 (cons p0 ps)))
+      :by [(l/have whole (l/nodup? (concat (cons id0 (cons p0 ps)) [rem-id])) := nd)
+           (l/exact (And/left (Iff/forward List/nodup-append whole)))])
+    (l/have cnt2-le1 (<= (core/count-at-least (core/match-values (cons id0 (cons p0 ps)) (:match (core/advance-commit (rem-pre-state st id0 (cons p0 ps) rem-id)))) 2) 1)
+      :by [(l/rw [m2-eq])
+           (l/apply (lv/count-at-least-one-key _ _ id0 2 nd-left (by l/decide)))
+           (l/intro q hq q-other)
+           (l/obtain [_ rk-sub] := (ms/remove-peer-key-spec (:match st) rem-id))
+           (l/obtain (or [is-id0 _] old) := (cm/assoc-pairs (core/remove-peer-key (:match st) rem-id) id0 2 q hq))
+           [(l/exact (absurd is-id0 q-other))]
+           [(l/obtain (or h0 h1) := (h-m01 q (And/right (rk-sub q old))))
+            [(l/rw [h0]) l/decide]
+            [(l/rw [h1]) l/decide]]])
     (l/have q-ge2 (<= 2 (core/quorum (cons id0 (cons p0 ps))))
       :by [(l/unfold core/quorum) (l/simp) l/omega])
     (l/have cand-lt2 (not= (core/commit-candidate (cons id0 (cons p0 ps)) (:match (core/advance-commit (rem-pre-state st id0 (cons p0 ps) rem-id)))) 2)
@@ -2553,6 +2509,7 @@
                   (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (cons p0 ps))
                   (by (l/simp)) (by l/omega) s2-id s2-peers s2-role s2-term s2-log s2-snap s2-ci s2-mnd s2-m012
                   (fn [x hx] (by (l/simp :at hx) (l/rw [hx]) (l/exact s2-has)))
+                  (fn [x hx] (by (l/simp :at hx) (l/rw [hx]) (l/exact List/first-is-in)))
                   (fn [p hp] (List/in-rest id0 (List/in-take-is-in hp)))
                   (fn [p hp]
                     (by (l/have p-ne-id0 (not= p id0)
@@ -2660,6 +2617,7 @@
   Since |conj (cons id0 rest) new-id| >= 2, quorum >= 2, so commit-index always stays 1."
   [[st RaftState] [id0 :i32] [rest [:vec :i32]] [new-id :i32]]
   (l/given [
+    nd (l/nodup? (cons id0 (conj rest new-id)))
     h-id (= (:id st) id0)
     h-role (= (:role st) :leader)
     h-term (= (:current-term st) 1)
@@ -2705,65 +2663,16 @@
                  [(l/exact (Or/left h0))] [(l/exact (Or/right (Or/left h1)))]]])))
     ;; Commit-index stays 1: only id0 has match = 2, while quorum(cfg) >= 2.
     (l/have cnt-le1
-      (<= (core/count-at-least (core/match-values (assoc (assoc (:match st) id0 2) new-id 0)) 2) 1)
-      :by [(l/have go
-             (l/forall [ms [:map :i32 :i32]]
-               (l/implies (l/nodup? (map (fn [q] (nth q 0)) ms))
-                 (l/implies (l/forall [q :in ms] (l/implies (not= (nth q 0) id0) (or (= (nth q 1) 0) (= (nth q 1) 1))))
-                   (<= (core/count-at-least (core/match-values ms) 2) 1))))
-             := (fn [ms]
-                  (by (l/induction ms :ih ih
-                        [] [(l/intro _ _) (l/simp [core/match-values core/count-at-least])]
-                        [q & qs]
-                        [(l/intro hnd hall)
-                         (l/rw [List/map-cons List/nodup-cons] :at hnd)
-                         (l/obtain [q-notin qs-nd] := hnd)
-                         (l/have qs-all := (fn [x hx xne] (hall x (List/in-rest q hx) xne)))
-                         (l/have ih-le := (ih qs-nd qs-all))
-                         (l/unfold core/match-values core/count-at-least)
-                         (l/unfold core/match-values core/count-at-least :at ih-le)
-                         (l/simp :only [List/map-cons List/filter-cons])
-                         (l/if [q-id0 (= (Prod/fst q) id0)]
-                           [(l/have no2 (l/forall [x :in qs] (or (= (Prod/snd x) 0) (= (Prod/snd x) 1)))
-                              := (fn [x hx]
-                                   (hall x (List/in-rest q hx)
-                                         (fn [eq] (q-notin (by (l/rw [q-id0 (<- eq)])
-                                                               (l/exact (Iff/backward List/mem-map [x hx rfl]))))))))
-                            (l/have c0
-                              (l/forall [ys [:map :i32 :i32]]
-                                (l/implies (l/forall [x :in ys] (or (= (Prod/snd x) 0) (= (Prod/snd x) 1)))
-                                  (= (core/count-at-least (core/match-values ys) 2) 0)))
-                              := (fn [ys]
-                                   (by (l/induction ys :ih ihy
-                                         []
-                                         [(l/intro _) (l/simp [core/count-at-least core/match-values])]
-                                         [y & ys]
-                                         [(l/intro hy)
-                                          (l/have y01 := (hy y List/first-is-in))
-                                          (l/have hlt (not (<= 2 (Prod/snd y)))
-                                            :by [(l/obtain (or h0 h1) := y01)
-                                                 [(l/rw [h0]) (l/simp)] [(l/rw [h1]) (l/simp)]])
-                                          (l/have hys := (ihy (fn [z hz] (hy z (List/in-rest y hz)))))
-                                          (l/unfold core/count-at-least core/match-values :at [hys :goal])
-                                          (l/simp [hlt hys])]))))
-                            (l/have h0 := (c0 qs no2))
-                            (l/unfold core/count-at-least core/match-values :at h0)
-                            (l/if [h2 (<= 2 (Prod/snd q))]
-                              (l/simp [h2 h0])
-                              (l/simp [h2 h0]))]
-                           [(l/have q01 := (hall q List/first-is-in q-id0))
-                            (l/have hlt (not (<= 2 (Prod/snd q)))
-                              :by [(l/obtain (or h0 h1) := q01)
-                                   [(l/rw [h0]) (l/simp)] [(l/rw [h1]) (l/simp)]])
-                            (l/simp [hlt])
-                            (l/exact ih-le)])]))))
-           (l/apply (go _ m1-nd))
-           (l/intro q hq qne)
-           (l/obtain (or is-new old) := (cm/assoc-pairs _ new-id 0 q hq))
-           [(l/exact (Or/left (And/right is-new)))]
-           [(l/obtain (or is-id0 old0) := (cm/assoc-pairs (:match st) id0 2 q old))
-            [l/exfalso (l/exact (qne (And/left is-id0)))]
-            [(l/exact (h-m01 q old0))]]])
+      (<= (core/count-at-least (core/match-values (cons id0 (conj rest new-id)) (assoc (assoc (:match st) id0 2) new-id 0)) 2) 1)
+      :by [(l/apply (lv/count-at-least-one-key _ _ id0 2 nd (by l/decide)))
+           (l/intro q hq q-other)
+           (l/obtain (or [_ is-0] old) := (cm/assoc-pairs _ new-id 0 q hq))
+           [(l/rw [is-0]) l/decide]
+           [(l/obtain (or [is-id0 _] old0) := (cm/assoc-pairs (:match st) id0 2 q old))
+            [(l/exact (absurd is-id0 q-other))]
+            [(l/obtain (or h0 h1) := (h-m01 q old0))
+             [(l/rw [h0]) l/decide]
+             [(l/rw [h1]) l/decide]]]])
     (l/have q-ge2 (<= 2 (core/quorum (cons id0 (conj rest new-id))))
       :by [(l/unfold core/quorum) (l/simp [List/length-append]) l/omega])
     (l/have cand-lt2 (not (= (core/commit-candidate (cons id0 (conj rest new-id))
@@ -2833,7 +2742,7 @@
     (l/have ca := (can-add-peer-of st new-id h-role h-term h-log h-ci ne-neg1 ne-0
                     (by (l/rw [h-peers]) (l/exact new-notin))))
     (l/obtain [_ s2-peers _ _ _ s2-snap _]
-      := (append-add-peer-props st id0 rest new-id h-id h-role h-term h-log h-ci h-snap h-peers h-mnd h-m01 ne-neg1 ne-0 new-notin))
+      := (append-add-peer-props st id0 rest new-id nd h-id h-role h-term h-log h-ci h-snap h-peers h-mnd h-m01 ne-neg1 ne-0 new-notin))
     (l/unfold pure-dyn-step)
     (l/have ndel (not= (:kind (dyn-add-act id0 new-id)) :deliver) :by [(l/simp [dyn-add-act])])
     (l/rw [(if-fails ndel)])
@@ -2854,8 +2763,9 @@
            (l/rw [hs])
            (l/have hk (= (:kind (dyn-action-step (dyn-add-act id0 new-id))) :add-peer) :by [(l/simp [dyn-action-step dyn-add-act])])
            (l/have hp (= (:peer (dyn-action-step (dyn-add-act id0 new-id))) new-id) :by [(l/simp [dyn-action-step dyn-add-act])])
-           (l/simp [hk hp ca c/sent-step])
-           (l/unfold cs/append-sends)
+           (l/have hl (= (:learners (dyn-action-step (dyn-add-act id0 new-id))) []) :by [(l/simp [dyn-action-step dyn-add-act])])
+           (l/simp [hk hp hl ca c/sent-step])
+           (l/rw [cs/append-sends-none])
            (l/rw [(lv/sent-of-append-sends (w/model-server st) (core/append-add-peer st new-id) _ ms s2-snap)])
            (l/rw [s2-peers])
            (l/have srv-id (= (:id (w/model-server st)) id0) :by [(l/simp [w/model-server h-id])])
@@ -2891,10 +2801,10 @@
     (l/have hs (= (es/handled-state st (dyn-action-step (dyn-tick-act id0))) st)
       :by [(l/simp [es/handled-state dyn-action-step dyn-tick-act h-role])])
     (l/have ev-eq (= (cm/step-events st (dyn-action-step (dyn-tick-act id0)))
-                     (cs/append-sends (w/model-server st) st))
+                     (cs/append-sends (w/model-server st) st []))
       :by [(l/unfold cm/step-events) (l/rw [hs]) (l/simp [dyn-action-step dyn-tick-act h-role])])
     (l/rw [hs ev-eq])
-    (l/unfold cs/append-sends)
+    (l/rw [cs/append-sends-none])
     (l/rw [(lv/sent-of-append-sends (w/model-server st) st _ ms h-snap)])
     (l/rw [h-peers])
     (l/have srv-id (= (:id (w/model-server st)) id0) :by [(l/simp [w/model-server h-id])])
@@ -3428,6 +3338,7 @@
        (l/have u-nd-copy := u-nd)
        (l/rw [List/nodup-cons] :at u-nd)
        (l/obtain [id0-notin-rn nd-rn] := u-nd)
+       (l/have nd-all-ids (l/nodup? (cons id0 (conj rest new-id))) := (Iff/backward List/nodup-cons [id0-notin-rn nd-rn]))
        (l/rw [List/nodup-append] :at nd-rn)
        (l/obtain [nd-rest _ rest-disj-new] := nd-rn)
        (l/have id0-notin-rest (not (l/in? id0 rest))
@@ -3473,7 +3384,7 @@
        (l/obtain [h-id h-peers h-role h-term h-log h-ci h-snap h-mnd h-m01 h-n2]
          := (post-commit-leader-props id0 rest nd-init))
        (l/obtain [s2-id s2-peers s2-role s2-term s2-log s2-snap s2-ci1 s2-mnd s2-m012 s2-has s2-nnew s2-nold]
-         := (append-add-peer-props (post-commit-leader id0 rest) id0 rest new-id
+         := (append-add-peer-props (post-commit-leader id0 rest) id0 rest new-id nd-all-ids
               h-id h-role h-term h-log h-ci h-snap h-peers h-mnd h-m01 new-neneg1 new-ne0 new-notin-init))
        (l/have sent3-len := (post-commit-sent-len id0 rest))
        (l/have s2-map-split
@@ -3571,6 +3482,7 @@
               (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)
               (by (l/simp)) (by (l/simp)) s2-id s2-peers s2-role s2-term s2-log s2-snap (Or/left s2-ci1) s2-mnd s2-m012
               (fn [x hx] (by (l/simp :at hx) (l/rw [hx]) (l/exact s2-has)))
+              (fn [x hx] (by (l/simp :at hx) (l/rw [hx]) (l/exact List/first-is-in)))
               ps-all-sub
               s2-match-lt2
               nd-all

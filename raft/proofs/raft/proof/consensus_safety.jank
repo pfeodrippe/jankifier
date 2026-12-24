@@ -611,12 +611,54 @@
 ;; THEOREM 8 (Dynamic Membership): Removed / Non-Member Node Isolation
 ;; ===========================================================================
 
+(l/deflemma get-other-after-assoc
+  "Putting a value at one key leaves what a lookup finds at another."
+  [[m [:map :i32 :i32]] [k :i32] [v :i32] [other :i32] [d :i32]]
+  (l/given [differ (not= k other)]
+    (= (get (assoc m k v) other d) (get m other d))
+    {:proof
+   [(l/have differ2 (not= other k) := (fn [h] (differ (Eq/symm h))))
+    (l/induction m :ih ih
+      [] (l/simp [assoc get differ])
+      [p & tl]
+      [(l/obtain [a b] := p)
+       (l/unfold assoc)
+       (l/if [at-k (= a k)]
+         (l/simp [at-k get differ])
+         (l/if [at-other (= a other)]
+           (l/simp [at-k at-other get differ2])
+           (l/simp [at-k at-other get ih])))])]}))
+
+(l/deflemma outsider-never-counts
+  "An append answer of a node that is not a member leaves every member's match
+  value, so what the leader may commit."
+  [[state RaftState] [outsider :i32] [term :nat] [mi :i32]]
+  (l/given [not-member (= (core/member? (:peers state) outsider) false)]
+    (= (core/commit-candidate (:peers state) (:match (core/append-response-state state term true outsider mi)))
+       (core/commit-candidate (:peers state) (:match state)))
+    {:proof
+   [(l/have same-values
+      (= (core/match-values (:peers state) (:match (core/append-response-state state term true outsider mi)))
+         (core/match-values (:peers state) (:match state)))
+      :by [(l/unfold core/match-values)
+           (l/apply List/map-congr-left)
+           (l/intro p p-in)
+           (l/have differ (not= outsider p)
+             := (fn [h] (by (l/subst h) (l/simp [core/member?] :at not-member) (l/exact (not-member p-in)))))
+           (l/unfold core/append-response-state)
+           l/dsimp
+           (l/then l/split (l/try-step l/split) (l/try-step l/split) (l/try-step l/split)
+                   (l/try-step l/split)
+                   (l/simp [advance-commit-preserves-match-next (get-other-after-assoc _ _ _ _ _ differ)]))])
+    (l/simp [core/commit-candidate same-values])]}))
+
 (l/defthm raft-removed-node-isolation
   "Removed / Non-Member Node Isolation: a node not belonging to its own active
   `:peers` configuration can NEVER start an election (`start-election`), NEVER
   initiate a PreVote (`start-pre-vote`), NEVER trigger a leadership transfer
-  (`handle-timeout-now`), and a leader/candidate ignores any vote or append
-  response coming from a non-member peer `outsider`."
+  (`handle-timeout-now`), a candidate ignores a vote from a non-member
+  `outsider`, and an outsider's append answer (a learner sends them too) never
+  changes what the leader may commit."
   [[state RaftState] [msg Message] [outsider :i32] [term :nat] [mi :i32]]
   (and (l/=> (= (core/member? (:peers state) (:id state)) false)
              (and (= (core/start-election state) state)
@@ -624,8 +666,8 @@
                   (= (ops/handle-timeout-now state msg) state)))
        (l/=> (= (core/member? (:peers state) outsider) false)
              (and (= (core/vote-response-state state term true outsider) state)
-                  (l/=> (<= term (:current-term state))
-                        (= (core/append-response-state state term true outsider mi) state)))))
+                  (= (core/commit-candidate (:peers state) (:match (core/append-response-state state term true outsider mi)))
+                     (core/commit-candidate (:peers state) (:match state))))))
   {:proof
    [(l/refine
       [(by (l/intro hnm)
@@ -634,9 +676,7 @@
        (by (l/intro hno)
            (l/refine
              [(by (l/simp [core/vote-response-state hno]))
-              (by (l/intro hle)
-                  (l/have hnotgt (not (< (:current-term state) term)) :by [l/omega])
-                  (l/simp [core/append-response-state hno hnotgt]))]))])]})
+              (outsider-never-counts state outsider term mi hno)]))])]})
 
 ;; ===========================================================================
 ;; THEOREM 9 (Raft §7 Figure 13 Rule 7):
