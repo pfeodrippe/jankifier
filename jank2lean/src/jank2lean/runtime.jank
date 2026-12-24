@@ -41,6 +41,8 @@
 (defonce var-models (atom {}))
 ;; C++ syscall models (l/defcpp-model): "raft_open_write" -> "ns/model-fn"
 (defonce cpp-fn-models (atom {}))
+;; The functions of `defunknown`.
+(defonce unknown-fns (atom #{}))
 (defonce cpp-model-notes (atom #{}))
 ;; Machine-verified proof coverage: every var key translated into a Lean
 ;; module that passed Lean's kernel with :status :ok.
@@ -122,6 +124,11 @@
     (if n
       (binding [*ns* n] (resolve sym))
       (resolve sym))))
+
+(defn head-name
+  "The name at the head of a call, \"\" if an expression is there: ((:apply m) x)."
+  [op]
+  (if (coll? op) "" (name op)))
 
 (defn theorem-op [sym ctx]
   (if (symbol? sym)
@@ -2534,6 +2541,19 @@
       (and ty (or (vector? x) (map? x) (set? x))) (expr->lean x env ty)
       :else (expr->lean x env))))
 
+(defn value-call->lean
+  "A call of what `f`, an expression, gives, as in ((:apply machine) store command)."
+  [f args env]
+  (let [t (when (seq? f) (infer-type f env))
+        [takes _] (fn-type-parts t (count args))]
+    (when-not takes
+      (unsupported! (str "a call of " (pr-str f) ", which is no function that Lean knows (it is "
+                         (or t "a collection") "): call `get`, or a function")))
+    (str "(" (expr->lean f env)
+         (reduce (fn [acc [i x]] (str acc " " (arg->lean x env (get takes i))))
+                 "" (map-indexed vector args))
+         ")")))
+
 (defn expr->lean
   ([e env] (expr->lean e env nil))
   ([e env expected]
@@ -2561,7 +2581,7 @@
             args (rest e)
             op-bound (contains-sym? op (:bound env))
             top (if op-bound nil (theorem-op op (:ns env)))
-            opn (name op)
+            opn (head-name op)
             key-op (when (and (symbol? op) (not op-bound) (contains? #{"char" "int" "keyword" "str" "subs"} opn))
                      (resolved-key op (:ns env)))
             model (if op-bound nil (model-op op (:ns env)))
@@ -2569,6 +2589,7 @@
             claim? (:claim? env)
             env (claim-env env op top opn)]
         (cond
+          (coll? op) (value-call->lean op args env)
           (keyword? op) (field-access->lean (first args) op env)
           op-bound
             (let [[takes _] (fn-type-parts (get (:local-types env) opn) (count args))]
@@ -2905,9 +2926,10 @@
     (seq? e)
       (let [op (first e)
             args (rest e)
-            opn (name op)
+            opn (head-name op)
             top (theorem-op op (:ns env))]
         (cond
+          (coll? op) (second (fn-type-parts (infer-type op env) (count args)))
           (= top :forall) "Prop"
           (= top :exists) "Prop"
           (= top :pairwise?) "Prop"
@@ -3105,7 +3127,7 @@
               ;; made, not one the statement's author wrote.
               [(with-meta (symbol r) {:jank2lean/generated true}) (conj binds bind) s])
           :else
-            (let [opn (name op)
+            (let [opn (head-name op)
                   top (theorem-op op (:ns env))]
               (if (or (= top :forall) (= top :exists) (= top :pairwise?)
                       (= opn "let") (= opn "let*")
@@ -10567,8 +10589,10 @@
                   (maybe-wrap-some res e env))
               :else (let [call-env (if (option-type? (:expect env)) (dissoc env :expect) env)
                           dyn (ir-dyn-arg e call-env)
-                          tys (ir-call-param-types e call-env)
-                          src-t (when-not q (ir-type source call-env))
+                          head-env (dissoc call-env :expect :ret)
+                          src-t (when-not q (ir-type source head-env))
+                          tys (or (ir-call-param-types e call-env)
+                                  (when-not q (first (fn-type-parts src-t (count args)))))
                           thunk? (and (empty? args) src-t
                                       (or (str/starts-with? src-t "(Unit → ")
                                           (str/starts-with? src-t "Unit → ")))
@@ -10579,7 +10603,7 @@
                                                 (mapv (fn [a] (or (ir-type a call-env) "Int32")) args)
                                                 (:expect env))
                                  local (lean-ident local)
-                                 (map? source) (ir-expr->lean source call-env)
+                                 (map? source) (ir-expr->lean source head-env)
                                  :else "unknown")
                           arg-str (if thunk? "()" (ir-call-args args call-env tys))
                           res (str "(" head
@@ -10869,6 +10893,16 @@
           {}
           (keys atoms)))
 
+(defn unknown-fn->lean
+  "A function of `defunknown`: Lean has its type, and no equation about it."
+  [key params env]
+  (let [n (count params)
+        ret (schema/lean-ret-hint key n)
+        takes (map-indexed (fn [i p] (param-type p i key n)) params)]
+    [(str "opaque " (get (:names env) key (lean-name key)) " : "
+          (join-str " → " (concat (map schema/paren-type takes) [ret])))
+     ret]))
+
 (defn ir-def->lean [key src ir env]
   (let [form (expand-in-ns (read-string src) (:ns env))
         source-value (last form)
@@ -10881,7 +10915,11 @@
         base-name (get (:names env) key (lean-name key))
         state-param (str "(" (:state-var env) " : JankState) ")
         state-ret (fn [ret] (if stateful? (str ret " × JankState") ret))]
-    (if (and (map? ir-value) (= (get ir-value "kind") "function"))
+    (cond
+      (contains? (deref unknown-fns) key)
+      (unknown-fn->lean key (get (first (get ir-value "arities")) "params") env)
+
+      (and (map? ir-value) (= (get ir-value "kind") "function"))
       (let [arities (get ir-value "arities")]
         (if (= 1 (count arities))
           (let [arity (first arities)
@@ -11035,6 +11073,8 @@
                              (str def-s (if wrapper (str "\n\n" wrapper) ""))))
                          (reverse (range (count arities))))]
             [(str/join "\n\n" chunks) (or (first (deref rets)) "Int32")])))
+
+      :else
       (let [ret (or (schema/lean-ret-hint key 0)
                     (infer-type source-value env))]
         [(str "def " base-name " : " ret " :=\n  "

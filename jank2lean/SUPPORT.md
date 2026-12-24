@@ -62,7 +62,8 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Macros | Supported | expansion in the definition namespace; `test/macro_run.jank` |
 | Simple `fn` lambdas, `letfn`, capturing closures | Supported | `test/collection_run.jank`, `test/lang_coverage_run.jank` |
 | Recursive `letfn` over `Nat` parameters | Supported | structural recursion with `termination_by`/`decreasing_by`; `test/collection_run.jank` |
-| Function-typed parameters (`[:fn A B]`) | Supported | `test/collection_run.jank`, `test/d3_models_run.jank` |
+| Function-typed parameters (`[:fn A B]`), calls of a function that a record holds or a function gives (`((:apply m) x)`) | Supported | `test/collection_run.jank`, `test/d3_models_run.jank`, `test/function_values.jank`; a call of a map (`({1 5} 1)`) is refused |
+| A function of which nothing is known (`l/defunknown`): what is proved holds for each one | Supported | `test/function_values.jank` |
 | Nilable / optional values (`[:maybe T]` → `Option T`) | Supported | exact `nil`/`some`/`nil?`/`some?`/`(or opt default)` + `Option Struct` `get`/`assoc`/flow-narrowing with zero nil-default assumptions; non-Option `nil?` still rejected; `test/maybe_option_run.jank`, `../raft/proofs/raft/proof/imperative_stack_safety.jank` |
 | Vector & map destructuring (`& rest`, `{:keys ...}`) | Supported | `test/collection_run.jank` |
 | Lazy sequence finite-prefix semantics (`take`/`drop`) | Supported | `test/d3_models_run.jank`, `test/lang_coverage_run.jank` |
