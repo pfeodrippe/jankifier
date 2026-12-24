@@ -82,9 +82,10 @@ After the last two, or a connection that ended without a reply (`:eof`), send th
 
 ## The REPL
 
-You need [jank](https://jank-lang.org), Leiningen, OpenSSL and, for the proofs,
-[elan](https://github.com/leanprover/elan). Jack in from your editor (`cider-jack-in`, or
-"Jack-in" with Leiningen in Calva), or run `lein repl` in this folder:
+You need [jank](https://jank-lang.org), Leiningen, [Babashka](https://babashka.org), OpenSSL
+and, for the proofs, [elan](https://github.com/leanprover/elan)
+([on Linux, two more](../jank2lean/README.md#quickstart)). Jack in from your editor
+(`cider-jack-in`, or "Jack-in" with Leiningen in Calva), or run `lein repl` in this folder:
 
 ```clojure
 (require '[raft.proof.crash-safety :as crash] '[jank2lean :as l])

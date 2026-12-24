@@ -4,7 +4,7 @@
 #include <clang-c/Index.h>
 #include <algorithm>
 #include <functional>
-#include <future>
+#include <condition_variable>
 #include <mutex>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -352,8 +352,15 @@ namespace {
     if(started) {
       return;
     }
-    std::promise<std::string> ready;
-    auto failure{ ready.get_future() };
+    /* Not std::promise: on Linux it needs a thread-local variable of the C++ library,
+     * which code with jank's -femulated-tls doesn't find. */
+    struct {
+      std::mutex lock;
+      std::condition_variable done;
+      bool finished{ false };
+      std::string error;
+    } start;
+    using start_t = decltype(start);
     pthread_detach(lean_thread(
       [](void *p) -> void * {
         std::string error;
@@ -366,16 +373,23 @@ namespace {
         } catch(std::exception const &e) {
           error = std::string("can't start Lean: ") + e.what();
         }
-        static_cast<std::promise<std::string> *>(p)->set_value(error);
+        {
+          auto &start{ *static_cast<start_t *>(p) };
+          std::lock_guard<std::mutex> const guard{ start.lock };
+          start.error = error;
+          start.finished = true;
+          start.done.notify_one();
+        }
         while(true) {
           pause();
         }
         return nullptr;
       },
-      &ready));
-    auto const error{ failure.get() };
-    if(!error.empty()) {
-      throw std::runtime_error(error);
+      &start));
+    std::unique_lock<std::mutex> waiting{ start.lock };
+    start.done.wait(waiting, [&] { return start.finished; });
+    if(!start.error.empty()) {
+      throw std::runtime_error(start.error);
     }
     started = true;
   }

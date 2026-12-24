@@ -11,7 +11,8 @@ Every chapter:
 
 ## Quickstart
 
-You need [jank](https://jank-lang.org), Leiningen and [elan](https://github.com/leanprover/elan).
+You need [jank](https://jank-lang.org), Leiningen, [Babashka](https://babashka.org) and
+[elan](https://github.com/leanprover/elan) ([on Linux, two more](../jank2lean/README.md#quickstart)).
 Jack in from your editor (`cider-jack-in`, or "Jack-in" with Leiningen in Calva), or run
 `lein repl` in this folder. Then load a chapter and look at its theorems:
 

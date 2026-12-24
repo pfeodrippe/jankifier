@@ -79,7 +79,7 @@ elif [ "$ext" = dylib ]; then
   done
   [ -f "$libclang" ] || die "can't find libclang: install the Command Line Tools (xcode-select --install), or set LIBCLANG"
 else
-  libclang="$(ls -d /usr/lib/llvm-*/lib/libclang.so* /usr/lib/*/libclang-*.so* /usr/lib64/libclang.so* 2> /dev/null | sort -V | tail -1 || true)"
+  libclang="$(ls -d /usr/lib/llvm-*/lib/libclang.so* /usr/lib/*/libclang-*.so* /usr/lib64/libclang.so* 2> /dev/null | grep -v libclang-cpp | sort -V | tail -1 || true)"
   [ -n "$libclang" ] || die "can't find libclang: install it (apt install libclang1), or set LIBCLANG"
 fi
 
