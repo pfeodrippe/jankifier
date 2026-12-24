@@ -49,7 +49,7 @@ Follow these strictly on every change.
 - **Prove cross-module seams and expand the model whenever a bug sits outside it.** Whenever a bug is discovered outside existing proofs (e.g. an RPC constructor rejected by a wire filter, a constant mismatch across files, a C++/jank resource ownership bug, a server-wiring gap, or an OS/socket option flag like `SO_NOSIGPIPE`), expand the model to cover that boundary and add a **cross-module or C++ theorem + negative mutant** so that bug class can never recur.
 - **Watch jank's integer semantics (`UPSTREAM.md` #1):** `(+ i32 i32)` wraps at 32 bits (`small_integer`); use `(inc x)` or explicit width schemas (`:u32`/`:u64`/`:nat`) and verify with `l/check-return-range!` and differential conformance tests (`diff_conformance_run.jank`, `diff_corpus_run.jank`).
 - **Say which collection it is.** Vectors, seqs and sets are one type in Lean. jank2lean reads which one it is from the code and the schemas, and refuses what depends on a guess: put `vec` around a `filter` or `rest` that is stored or added to, and declare a set as `[:set T]`.
-- **Use `[:maybe T]` (`Option T`) for genuinely nilable values** instead of relying on nil-defaulting; `nil?`/`some?` on non-`Option` types is rejected with `:reason :soundness`.
+- **Use `[:maybe T]` (`Option T`) for genuinely nilable values** — a lookup that finds nothing in another type gives a value nothing is known of, so what depends on it can't be proved; `nil?`/`some?` on non-`Option` types is rejected with `:reason :soundness`.
 
 ## 5. Practical Lean 4 / `jank2lean` gotchas
 

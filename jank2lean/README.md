@@ -23,9 +23,12 @@ changes are made, and no theorem call takes a file path.
 
 ## Quickstart
 
-You need [jank](https://jank-lang.org), Leiningen and [elan](https://github.com/leanprover/elan)
-(Lean's installer; the Lean version in `lean-toolchain` is fetched the first time). Then
-jack in from your editor (`cider-jack-in` in Emacs, "Jack-in" with Leiningen in Calva), or:
+You need [jank](https://jank-lang.org), Leiningen, [Babashka](https://babashka.org) (jank's Leiningen
+plugin runs `bb`) and [elan](https://github.com/leanprover/elan) (Lean's installer; the Lean
+version in `lean-toolchain` is fetched the first time). On Linux, also `bubblewrap` (the plugin
+builds inside it) and `libclang` (`apt install bubblewrap libclang1`), and on Linux on ARM,
+`export JANK_EXTRA_FLAGS=-mno-outline-atomics`. Then jack in from your editor (`cider-jack-in`
+in Emacs, "Jack-in" with Leiningen in Calva), or:
 
 ```sh
 lein repl
@@ -583,8 +586,9 @@ Every result includes an `:assumptions` vector, currently:
   are true. A lookup that may find nothing (`first`, `get`, `(:k m)`, `peek`…) is a
   Lean `Option` where its result is tested. A collection by itself as a condition is
   refused, because its type doesn't say whether it can be `nil`: test `(seq xs)`, or
-  give it the type `[:maybe …]`. Elsewhere a lookup that finds nothing reads its
-  type's default, and the result lists it under `nil_defaults`;
+  give it the type `[:maybe …]`. Elsewhere a lookup that finds nothing is `nil` in
+  the types that have one (`[:maybe …]`, `:any`), and in the others a value that
+  nothing is known of: that it is `0` can't be proved;
 - effects are rejected unless explicitly allowed at a boundary with
   `prove-with-effects!` (print, filesystem, `try`/`throw`, local and top-level
   atom state, and allocation boundaries are modeled); each `cpp_raw`

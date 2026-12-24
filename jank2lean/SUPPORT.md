@@ -89,7 +89,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Explicit `with-fuel` & stateful fueled loops (`jank_fuel_loop` / `l/state-loop-succ`) | Supported | linear-time tail-recursive `Sum α β` encoding (`jank_state_loop` reducible for `decide`, `jank_fuel_loop` irreducible with explicit 1-step `l/state-loop-succ` unfolding); `../raft/proofs/raft/proof/imperative_stack_safety.jank` |
 | Unannotated loops in normal proving | Partial | 64 steps; past them the result is unknown and nothing can be proved of it; `test/soundness.jank` |
 | Conditions: only `nil` and `false` are false | Supported | tested lookups are `Option`s; a bare collection as a condition is refused; `test/soundness.jank` |
-| A lookup that finds nothing, passed on without a test | Partial | reads its type's default where jank has `nil`; listed under `nil_defaults` |
+| A lookup that finds nothing, passed on without a test | Supported | `nil` in a type that has one (`[:maybe T]`, `:any`), else a value of the type that nothing is known of, so no proof can take it for `0`; it is one of the type's values, so what holds of all of them holds of it; `test/nothing_found.jank`. A `subs` out of range is cut to the string, listed under `nil_defaults` |
 | `prove-partial!` whole-slice partial mode | Supported | all functions `Except`-valued; `test/partial_loop_run.jank` |
 | General recursion termination | Partial / assumption | structural/measure heuristics plus explicit fuel |
 | `recur` through `try` or non-tail positions | Out of scope (by design) | jank itself rejects these |

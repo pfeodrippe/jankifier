@@ -300,13 +300,13 @@
   prev entry, when that is a real entry right before it, and between its
   entries."
   [[m Message] [j :i32] [t :nat] [before :nat]]
-  (or (and (< 0 (l/len (:entries m)))
+  (or (and (< 0 (l/len (c/appended-entries m)))
            (<= 0 (l/int (:prev-log-index m)))
-           (= (l/int (:index (nth (:entries m) 0))) (+ (l/int (:prev-log-index m)) 1))
-           (= (:index (nth (:entries m) 0)) j)
-           (= (:term (nth (:entries m) 0)) t)
+           (= (l/int (:index (nth (c/appended-entries m) 0))) (+ (l/int (:prev-log-index m)) 1))
+           (= (:index (nth (c/appended-entries m) 0)) j)
+           (= (:term (nth (c/appended-entries m) 0)) t)
            (= (:prev-log-term m) before))
-      (log-link? (:entries m) j t before)))
+      (log-link? (c/appended-entries m) j t before)))
 
 (l/deflemma nth-cut-below
   "Below the cut, a log cut at n with an entry put after holds the old
@@ -486,7 +486,8 @@
   "Merging m's entries from q on into a log contiguous from o and ready for
   them keeps it contiguous from o, with every link log's or m's."
   [[o :nat] [log [:vec Entry]] [m Message] [p :nat]]
-  (l/given [entries-contig (contig-from? (+ o p 1) (:entries m)) prev-at (= (l/int (:prev-log-index m)) (+ o p))]
+  (l/given [is-ae (= (:type m) :append-entries)
+            entries-contig (contig-from? (+ o p 1) (:entries m)) prev-at (= (l/int (:prev-log-index m)) (+ o p))]
     (l/forall [[rest [:vec Entry]] [q :nat] [acc [:vec Entry]]]
     (l/given [is-rest (= rest (drop q (:entries m))) ready (ready-from? o log m p q acc)]
     (and (contig-from? o (reduce core/merge-entry acc rest))
@@ -510,6 +511,8 @@
            (l/implies (= (:term (nth acc (+ p q))) before)
                       (msg-link? m (:index e) (:term e) before)))
          :by [(l/intro before has-before)
+              (l/unfold msg-link?)
+              (l/rw [(cs/appended-by-append m is-ae)])
               (l/if [first (= q 0)]
                 ;; the first entry, right after m's prev entry
                 [(l/rw [first] :at [e-is-entry e-index has-before])
@@ -560,6 +563,7 @@
   is the old log's or the message's."
   [[o :nat] [log [:vec Entry]] [m Message] [p :nat]]
   (l/given [
+    is-ae (= (:type m) :append-entries)
     contig (contig-from? o log)
     entries-contig (contig-from? (+ o p 1) (:entries m))
     p-in (< p (l/len log))
@@ -569,7 +573,7 @@
        (links-of? (core/merge-log log (:entries m)) log m))
     {:proof
    [(l/unfold core/merge-log)
-    (l/exact (merge-rest-from o log m p entries-contig prev-at (:entries m) 0 log (by l/simp)
+    (l/exact (merge-rest-from o log m p is-ae entries-contig prev-at (:entries m) 0 log (by l/simp)
                               [contig (by l/omega) (fn [_] prev-term)
                                (fn [one] (absurd one (by l/omega)))
                                (fn [j t before link] (Or/left link))]))]}))
@@ -635,11 +639,11 @@
   "An AppendEntries' entries are a contiguous run, right after its prev
   entry when that is a real index."
   [[m Message]]
-  (and (l/exists [o :nat] (contig-from? o (:entries m)))
-       (l/implies (< 0 (l/len (:entries m)))
+  (and (l/exists [o :nat] (contig-from? o (c/appended-entries m)))
+       (l/implies (< 0 (l/len (c/appended-entries m)))
          (l/implies (<= 0 (l/int (:prev-log-index m)))
            (l/implies (< (l/int (:prev-log-index m)) 2147483647)
-             (= (l/int (:index (nth (:entries m) 0)))
+             (= (l/int (:index (nth (c/appended-entries m) 0)))
                 (+ (l/int (:prev-log-index m)) 1)))))))
 
 (l/deflemma append-msg-entries-from
@@ -695,6 +699,8 @@
     (ae-frag? (cluster/append-msg d p))
     {:proof
    [(l/obtain [prev-is _] := (append-msg-prev d p))
+    (l/unfold ae-frag?)
+    (l/rw [(cs/appended-by-leader d p)])
     (l/refine [[_ (by (l/rw [(append-msg-entries-from o d p contig)])
                       (l/exact (drop-contig-from o (:log d) _ contig)))]
                (fn [nonempty real below] ?_)])
@@ -717,6 +723,8 @@
     (log-link? (:log d) j t before)))
     {:proof
    [(l/obtain [prev-is prev-term-is] := (append-msg-prev d p))
+    (l/unfold msg-link? :at link)
+    (l/rw [(cs/appended-by-leader d p)] :at link)
     (l/obtain (or [nonempty real first-index at-j has-t has-before]
                   [k small one-up at-j has-t has-before]) := link)
     ;; the first entry, at position pos0 = next - o, and the prev entry at pos0 - 1
@@ -913,6 +921,7 @@
            (= (:log (:state (l/result w (c/act st step false))))
               [(:snapshot-entry (:msg step))]))
       (and (cs/delivered? step)
+           (= (:type (:msg step)) :append-entries)
            (= (:snapshot-index (:state (l/result w (c/act st step false)))) (:snapshot-index st))
            (not= (:index (core/entry-at (:log st) (:prev-log-index (:msg step)))) -1)
            (= (:term (core/entry-at (:log st) (:prev-log-index (:msg step))))
@@ -984,7 +993,7 @@
                         [(l/rw [(if-holds ae)])
                          (l/obtain [snap-same (or kept [real same-term merged])] := (append-entries-log-spec st (:msg step)))
                          [(l/exact (Or/left [kept snap-same]))]
-                         [(l/exact (Or/right (Or/right (Or/right (Or/left [delivered snap-same real same-term merged])))))]]
+                         [(l/exact (Or/right (Or/right (Or/right (Or/left [delivered ae snap-same real same-term merged])))))]]
                         [(l/rw [(if-fails ae)])
                          (l/if [ar (= (:type (:msg step)) :append-entries-response)]
                            [(l/rw [(if-holds ar)])
@@ -1008,6 +1017,7 @@
   from o, and its links are the log's or the message's."
   [[o :nat] [log [:vec Entry]] [m Message]]
   (l/given [
+    is-ae (= (:type m) :append-entries)
     contig (contig-from? o log)
     frag (ae-frag? m)
     fits (<= (+ o (l/len log)) 2147483647)
@@ -1035,14 +1045,16 @@
        (l/simp :only [List/foldl])
        (l/exact [contig (fn [j t before link] (Or/left link))])]
       ;; a run right after the prev entry
-      [(l/obtain [[o2 run] first-after] := frag)
+      [(l/unfold ae-frag? :at frag)
+       (l/rw [(cs/appended-by-append m is-ae)] :at frag)
+       (l/obtain [[o2 run] first-after] := frag)
        (l/have nonempty (< 0 (l/len (:entries m))) := (Iff/backward List/length-pos-iff none))
        (l/have first-at := (first-after nonempty (by l/omega) (by l/omega)))
        (l/have first-o := (run 0 nonempty))
        (l/have run-after (contig-from? (+ o (- (l/nat (l/int (:prev-log-index m))) o) 1) (:entries m))
          :by [(l/intro j small) (l/have there := (run j small)) l/omega])
        (l/exact (merge-links-from o log m (- (l/nat (l/int (:prev-log-index m))) o)
-                                  contig run-after p-in (by l/omega) same-term))])]}))
+                                  is-ae contig run-after p-in (by l/omega) same-term))])]}))
 
 (l/defprop fresh-link?
   "The link a leader with disk d makes appending a client submission step: the
@@ -1086,7 +1098,7 @@
      (l/obtain (or [same-log same-snap]
                    [snap-up filt]
                    [delivered is-snap snap-eq replaced]
-                   [delivered same-snap real same-term merged]
+                   [delivered is-ae same-snap real same-term merged]
                    [submit leader same-snap appended]) :=
        (act-log-spec w (:disk n) step nap nrp))
      ;; unchanged
@@ -1118,7 +1130,7 @@
      ;; merged after a passing prev check
      [(l/rw [same-snap merged])
       (l/obtain [merged-contig merged-links] :=
-        (merge-checked-from _ _ _ contig (frag delivered) fits real same-term))
+        (merge-checked-from _ _ _ is-ae contig (frag delivered) fits real same-term))
       (l/refine [merged-contig (fn [j t before link] ?_)])
       (l/obtain (or old sent) := (merged-links j t before link))
       [(l/exact (Or/left old))]
@@ -1170,7 +1182,7 @@
 (l/deflemma msg-link-none
   "A message without entries carries no link."
   [[m Message]]
-  (l/given [none (= (:entries m) [])]
+  (l/given [none (= (c/appended-entries m) [])]
     (l/forall [[j :i32] [t :nat] [before :nat]]
     (not (msg-link? m j t before)))
     {:proof
@@ -1182,7 +1194,7 @@
 (l/deflemma frag-none
   "A message without entries is a run, trivially."
   [[m Message]]
-  (l/given [none (= (:entries m) [])]
+  (l/given [none (= (c/appended-entries m) [])]
     (ae-frag? m)
     {:proof
    [(l/exact [[0 (fn [j small] (absurd small (by (l/simp [none]))))]
@@ -1242,7 +1254,7 @@
                (and (< 0 (l/int (:last-included-index (:msg step))))
                     (= (:index (:snapshot-entry (:msg step))) (:last-included-index (:msg step)))))
              := (fn [delivered is-snap]
-                  (by (l/obtain [p se _] := ((And/left snap-net) _ (And/left (ss/addressed-delivered _ _ _ addressed delivered)) is-snap))
+                  (by (l/obtain [p se] := ((And/left snap-net) _ (And/left (ss/addressed-delivered _ _ _ addressed delivered)) is-snap))
                       (l/exact [p se]))))
            (l/obtain [now-contig now-links] :=
              (node-step-match v x step nap nrp (And/left (And/right inv x x-in)) (snaps x x-in)
