@@ -1,0 +1,184 @@
+;; What a key has at a version, and that leaving out old rows doesn't change it.
+(ns db.proof.versions
+  "Leaving out rows changes nothing that can still be read."
+  (:require [db.proof.rows :refer [Row in-order? only-old-rows-are-left-out sees?]]
+            [db.rows :as rows]
+            [jank2lean :as l :refer [by ?_]]
+            [lean.core :as lean]
+            [lean.or :as Or]))
+
+(l/defprop has?
+  "Whether `rows` say that `key` has `value` at `version`. A row with \"\" says that it has none."
+  [[rows [:vec Row]] [key :string] [version :i64] [value :string]]
+  (l/exists [row Row]
+    (and (sees? rows row version) (= (:key row) key) (= (:value row) value) (not= value ""))))
+
+(l/defprop older-than?
+  "Whether each row of `a` is older than those of `b` that have its key."
+  [[a [:vec Row]] [b [:vec Row]]]
+  (l/forall [x :in a y :in b]
+    (l/=> (= (:key x) (:key y)) (< (:version x) (:version y)))))
+
+(l/deflemma one-that-stays
+  "When there may be older rows elsewhere, something stays of each key that `oldest` has."
+  [[steps :nat] [rows [:vec Row]] [oldest :i64] [r Row]]
+  (l/given [ordered (in-order? rows)
+            in (l/in? r rows)
+            old (<= (:version r) oldest)
+            near (<= (- (l/int oldest) (l/int (:version r))) steps)]
+    (l/exists [s :in (rows/without-old [] rows nil oldest false)]
+      (and (= (:key s) (:key r)) (<= (:version r) (:version s)) (<= (:version s) oldest))))
+  {:proof [(l/obtain [_ _ why _] := (only-old-rows-are-left-out rows nil oldest (by l/omega) false ordered
+                                                                (by (l/simp [db.proof.rows/behind-it?]))))
+           (l/simp [db.proof.rows/one-of-them?] :at why)
+           (l/induction steps :generalizing [r] :ih ih
+             0 [(l/have reason := (why r in))
+                l/grind]
+             (inc n) [(l/rcases (why r in) [stays newer])
+                      [(l/exact [r stays l/rfl (by l/omega) old])]
+                      [(l/obtain [p [p-in same later p-old]] := newer)
+                       (l/obtain [s [s-in s-key s-later s-old]] := (ih p p-in p-old (by l/omega)))
+                       (l/exact [s s-in (by (l/rw [s-key same])) (by l/omega) s-old])]])]})
+
+(l/deflemma what-was-read-is-still-there
+  [[newer [:vec Row]] [rows [:vec Row]] [older [:vec Row]] [oldest :i64] [no-older :bool]
+   [key :string] [version :i64] [value :string]]
+  (l/given [ordered (in-order? rows)
+            seen (<= oldest version)
+            has (has? (into (into newer rows) older) key version value)]
+    (has? (into (into newer (rows/without-old [] rows nil oldest no-older)) older) key version value))
+  {:proof [(l/obtain [_ from-rows why _] := (only-old-rows-are-left-out rows nil oldest (by l/omega) no-older ordered
+                                                                        (by (l/simp [db.proof.rows/behind-it?]))))
+           (l/simp [db.proof.rows/one-of-them?] :at why)
+           (l/obtain [row [[in visible newest] of-key is some]] := has)
+           (l/simp [sees?] :at [in newest])
+           (l/refine [row [?_ visible ?_] of-key is some])
+           [(l/simp)
+            (l/rcases in [in-newer in-rows in-older])
+            [(l/exact (Or/left in-newer))]
+            [(l/rcases (why row in-rows) [stays newer-one deleted])
+             [(l/exact (Or/right (Or/left stays)))]
+             [(l/obtain [p [p-in same later p-old]] := newer-one)
+              (l/have no-newer := (newest p (Or/right (Or/left p-in)) same (by l/omega)))
+              l/omega]
+             [l/grind]]
+            [(l/exact (Or/right (Or/right in-older)))]]
+           [(l/intro r r-in same r-seen)
+            (l/simp :at r-in)
+            (l/rcases r-in [in-newer stays in-older])
+            [(l/exact (newest r (Or/left in-newer) same r-seen))]
+            [(l/exact (newest r (Or/right (Or/left (from-rows r stays))) same r-seen))]
+            [(l/exact (newest r (Or/right (Or/right in-older)) same r-seen))]]]})
+
+(l/deflemma nothing-older-shows
+  [[newer [:vec Row]] [rows [:vec Row]] [older [:vec Row]] [oldest :i64] [no-older :bool]
+   [key :string] [version :i64] [value :string]]
+  (l/given [ordered (in-order? rows)
+            above (older-than? rows newer)
+            none-older (l/=> (= no-older true) (= older []))
+            seen (<= oldest version)
+            has (has? (into (into newer (rows/without-old [] rows nil oldest no-older)) older) key version value)]
+    (has? (into (into newer rows) older) key version value))
+  {:proof [(l/obtain [_ from-rows why nothing-older] := (only-old-rows-are-left-out rows nil oldest (by l/omega) no-older ordered
+                                                                                    (by (l/simp [db.proof.rows/behind-it?]))))
+           (l/simp [db.proof.rows/one-of-them?] :at [why nothing-older])
+           (l/obtain [row [[in visible newest] of-key is some]] := has)
+           (l/simp :at [in newest])
+           (l/refine [row [?_ visible ?_] of-key is some])
+           [(l/simp)
+            (l/rcases in [in-newer stays in-older])
+            [(l/exact (Or/left in-newer))]
+            [(l/exact (Or/right (Or/left (from-rows row stays))))]
+            [(l/exact (Or/right (Or/right in-older)))]]
+           [(l/intro r r-in same r-seen)
+            (l/simp :at r-in)
+            (l/rcases r-in [in-newer in-rows in-older])
+            [(l/exact (newest r (Or/left in-newer) same r-seen))]
+            [(l/if [stays (l/in? r (rows/without-old [] rows nil oldest no-older))]
+               [(l/exact (newest r (Or/right (Or/left stays)) same r-seen))]
+               [(l/rcases (why r in-rows) [stayed newer-one [last is-deleted r-old]])
+                [(l/exact (lean/absurd stayed stays))]
+                [(l/obtain [p [p-in same-p later p-old]] := newer-one)
+                 (l/rcases in [in-newer row-stays in-older])
+                 [(l/have behind-it := (above r in-rows row in-newer (by l/grind)))
+                  l/omega]
+                 [(l/have at-least := (nothing-older row row-stays p p-in (by l/grind) p-old))
+                  l/omega]
+                 [(l/cases no-older
+                    true [(l/simp [(none-older l/rfl)] :at in-older)]
+                    false [(l/obtain [s [s-in s-key s-later s-old]] :=
+                                     (one-that-stays (l/nat (- (l/int oldest) (l/int (:version p)))) rows oldest (by l/omega) p
+                                                     ordered p-in p-old (by l/omega)))
+                           (l/have at-least := (newest s (Or/right (Or/left s-in)) (by l/grind) (by l/omega)))
+                           l/omega])]]
+                [(l/rcases in [in-newer row-stays in-older])
+                 [(l/have behind-it := (above r in-rows row in-newer (by l/grind)))
+                  l/omega]
+                 [(l/exact (nothing-older row row-stays r in-rows (by l/grind) r-old))]
+                 [(l/simp [(none-older last)] :at in-older)]]])]
+            [(l/exact (newest r (Or/right (Or/right in-older)) same r-seen))]]]})
+
+(l/defthm merging-changes-no-read
+  "Leaving out old rows of two files that are neighbours changes nothing that can be read from
+  the version `oldest` on: whatever the newer files and the older ones have."
+  [[newer [:vec Row]] [rows [:vec Row]] [older [:vec Row]] [oldest :i64] [no-older :bool]
+   [key :string] [version :i64] [value :string]]
+  (l/given [ordered (in-order? rows)
+            above (older-than? rows newer)
+            none-older (l/=> (= no-older true) (= older []))
+            seen (<= oldest version)]
+    (l/iff (has? (into (into newer (rows/without-old [] rows nil oldest no-older)) older) key version value)
+           (has? (into (into newer rows) older) key version value)))
+  {:proof [(l/constructor)
+           [(l/intro has)
+            (l/exact (nothing-older-shows newer rows older oldest (by l/omega) no-older key version (by l/omega) value
+                                          ordered above none-older seen has))]
+           [(l/intro has)
+            (l/exact (what-was-read-is-still-there newer rows older oldest (by l/omega) no-older key version (by l/omega) value
+                                                   ordered seen has))]]})
+
+;; ---------------------------------------------------------------------------
+;; Asking the newest first
+;; ---------------------------------------------------------------------------
+
+(l/defprop none-visible?
+  "Whether `version` can see no row of `key` in `rows`."
+  [[rows [:vec Row]] [key :string] [version :i64]]
+  (l/forall [r :in rows]
+    (l/=> (= (:key r) key) (> (:version r) version))))
+
+(l/defthm the-newer-ones-decide
+  "What newer rows have of a key counts, and the older ones only when these have nothing."
+  [[newer [:vec Row]] [older [:vec Row]] [key :string] [version :i64] [row Row]]
+  (l/given [below (older-than? older newer)]
+    (l/iff (and (sees? (into newer older) row version) (= (:key row) key))
+           (or (and (sees? newer row version) (= (:key row) key))
+               (and (none-visible? newer key version) (sees? older row version) (= (:key row) key)))))
+  {:proof [(l/constructor)
+           [(l/intro [[in [visible newest]] of-key])
+            (l/simp :at [in newest])
+            (l/rcases in [in-newer in-older])
+            [(l/exact (Or/left [[in-newer visible (fn [r r-in same seen] (newest r (Or/left r-in) same seen))] of-key]))]
+            [(l/refine (Or/right [(fn [r r-in same] ?_)
+                                  [in-older visible (fn [r r-in same seen] (newest r (Or/right r-in) same seen))]
+                                  of-key]))
+             (l/have newer-than-row := (below row in-older r r-in (by l/grind)))
+             (l/have at-most (l/=> (<= (:version r) version) (<= (:version r) (:version row)))
+               :by [(l/intro seen) (l/exact (newest r (Or/left r-in) (by l/grind) seen))])
+             l/omega]]
+           [(l/intro either)
+            (l/rcases either [here there])
+            [(l/obtain [[in [visible newest]] of-key] := here)
+             (l/refine [[(by (l/simp [in])) visible (fn [r r-in same seen] ?_)] of-key])
+             (l/simp :at r-in)
+             (l/rcases r-in [in-newer in-older])
+             [(l/exact (newest r in-newer same seen))]
+             [(l/have older-one := (below r in-older row in same))
+              l/omega]]
+            [(l/obtain [nothing [[in [visible newest]] of-key]] := there)
+             (l/refine [[(by (l/simp [in])) visible (fn [r r-in same seen] ?_)] of-key])
+             (l/simp :at r-in)
+             (l/rcases r-in [in-newer in-older])
+             [(l/have unseen := (nothing r in-newer (by l/grind)))
+              l/omega]
+             [(l/exact (newest r in-older same seen))]]]]})

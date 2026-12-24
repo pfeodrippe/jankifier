@@ -1,0 +1,89 @@
+(ns db.txn
+  "Transactions: what one may do, and what it does.
+
+  A transaction reads one version of the database, :seen, and says what it wants to write.
+  Nobody else sees it until then. It is a command of the log, a map:
+    {:client \"c1\" :request 7   who asks, and the number of the request, which goes up
+     :seen 41                 the version that it has read
+     :keys [\"a\"]              the keys that it has read,
+     :ranges [[\"b\" \"c\"]]      and the ranges: from the first key on, before the second (nil: all)
+     :writes {\"a\" \"...\"}}     the new value of each key, \"\" to delete it
+
+  Its version is its place in the log. It is committed when nothing that it has read was
+  written since, and otherwise it does nothing: so it is as if it had done all at once, in
+  its place in the log. Every node does the same, as all see the same log.
+
+  A client that gets no answer asks again, with the same number. It is done once: the
+  database also has a row for each client, with its last request and what became of it."
+  (:require [db.engine :as engine]
+            [raft.bin :as bin]))
+
+;; The rows of clients and those of the user's keys can't be confused.
+(defn user-key [key] (str "k" key))
+(defn client-key [client] (str "c" client))
+
+(defn end-key
+  "The row's key that `end` stands for: nil is behind all of the user's keys."
+  [end]
+  (if (nil? end) "l" (user-key end)))
+
+;; ---------------------------------------------------------------------------
+;; A client's last request
+;; ---------------------------------------------------------------------------
+
+(defn answer-bytes [request committed? version]
+  (str (bin/i64-bytes request) (bin/i64-bytes (if committed? version 0))))
+
+(defn last-answer
+  "What became of the last request of `client`, as {:request :version}: the version is 0
+  if it was refused. The request is -1 for a new client."
+  [engine client]
+  (let [value (engine/read! engine (client-key client) (engine/applied engine))]
+    (if (nil? value)
+      {:request -1 :version 0}
+      {:request (bin/i64-at value 0) :version (bin/i64-at value 8)})))
+
+;; ---------------------------------------------------------------------------
+;; A transaction
+;; ---------------------------------------------------------------------------
+
+(defn readable?
+  "Whether a transaction with the number `version` may have read the version `seen`. All
+  nodes say the same, and each still knows then what was written after `seen`."
+  [seen version]
+  (and (< seen version)
+       (>= seen (- (dec version) (engine/kept-versions)))))
+
+(defn still-so?
+  "Whether nothing that `txn` has read was written since."
+  [engine txn]
+  (let [seen (:seen txn)]
+    (and (not-any? (fn [key] (engine/changed? engine (user-key key) seen)) (:keys txn))
+         (not-any? (fn [[from end]] (engine/changed-between? engine (user-key from) (end-key end) seen))
+                   (:ranges txn)))))
+
+(defn user-writes [writes]
+  (reduce (fn [m [key value]] (assoc m (user-key key) value)) {} writes))
+
+(defn apply!
+  "Do `txn`, the command number `version` of the log."
+  [engine version txn]
+  (if (<= (:request txn) (:request (last-answer engine (:client txn))))
+    (engine/add! engine version {})
+    (let [ok (and (readable? (:seen txn) version) (still-so? engine txn))]
+      (engine/add! engine version
+                   (assoc (if ok (user-writes (:writes txn)) {})
+                          (client-key (:client txn)) (answer-bytes (:request txn) ok version))))))
+
+(defn read!
+  "The value of `key` at `version`, or nil."
+  [engine key version]
+  (engine/read! engine (user-key key) version))
+
+(defn scan!
+  "Some keys from `from` on and before `end` (nil: all) with their values at `version`:
+  {:found [[key value] ...] :next <the key to go on from, or nil when there are no more>}."
+  [engine from end version]
+  (let [part (engine/scan! engine (user-key from) (end-key end) version)]
+    {:found (mapv (fn [[key value]] [(subs key 1) value]) (:found part))
+     :next (when (some? (:next part)) (subs (:next part) 1))}))

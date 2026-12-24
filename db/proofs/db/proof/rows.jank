@@ -1,0 +1,633 @@
+(ns db.proof.rows
+  "db.rows: the order of rows, finding one, and what merging keeps."
+  (:require [db.rows :as rows]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.core :as lean]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]))
+
+(l/defstruct-model Row [[:key :string] [:version :i64] [:value :string]])
+
+;; ---------------------------------------------------------------------------
+;; The order
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.rows/before? [[a Row] [b Row]] :bool)
+
+(l/defprop in-order?
+  "Each row is before all those behind it."
+  [[rows [:vec Row]]]
+  (l/pairwise? [a b] (= (rows/before? a b) true) rows))
+
+(l/deflemma before-says
+  "The keys decide, and the versions of the same key: the newest is first."
+  [[a Row] [b Row]]
+  (l/iff (= (rows/before? a b) true)
+         (or (neg? (compare (:key a) (:key b)))
+             (and (= (:key a) (:key b)) (> (:version a) (:version b)))))
+  {:proof [(l/simp [rows/before?])]})
+
+(l/deflemma a-row-is-not-before-itself [[a Row]]
+  (= (rows/before? a a) false)
+  {:proof [(l/simp [rows/before?]) l/grind]})
+
+(l/deflemma before-goes-on [[a Row] [b Row] [c Row]]
+  (l/given [ab (= (rows/before? a b) true)
+            bc (= (rows/before? b c) true)]
+    (= (rows/before? a c) true))
+  {:proof [(l/simp [before-says] :at [ab bc ⊢])
+           l/grind]})
+
+(l/deflemma what-is-behind-is-not-before [[a Row] [b Row] [c Row]]
+  (l/given [ab (= (rows/before? a b) true)
+            not-ac (= (rows/before? a c) false)]
+    (= (rows/before? b c) false))
+  {:proof [(l/if [bc (= (rows/before? b c) true)]
+             (l/simp [(before-goes-on a b c ab bc)] :at not-ac)
+             (l/simp [bc]))]})
+
+(l/deflemma one-is-before-the-other [[a Row] [b Row]]
+  (l/given [not-after (= (rows/before? b a) false)
+            other (or (not= (:key a) (:key b)) (not= (:version a) (:version b)))]
+    (= (rows/before? a b) true))
+  {:proof [(l/simp [rows/before?] :at [not-after ⊢])
+           l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Finding a row
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.rows/first-between [[rows [:vec Row]] [row Row] [low :nat] [high :nat]] :nat)
+(l/defrecursion-measure db.rows/first-between (- high low))
+(l/defschema db.rows/first-from [[rows [:vec Row]] [row Row]] :nat)
+
+(l/defprop splits?
+  "The first `n` of `rows` are before `row`, and no other."
+  [[rows [:vec Row]] [row Row] [n :nat]]
+  (and (<= n (count rows))
+       (l/forall [i :nat]
+         (l/=> (< i (count rows))
+               (l/iff (= (rows/before? (nth rows i) row) true) (< i n))))))
+
+(l/deflemma earlier-is-before [[rows [:vec Row]] [i :nat] [j :nat]]
+  (l/given [ordered (in-order? rows)
+            earlier (< i j)
+            there (< j (count rows))]
+    (= (rows/before? (nth rows i) (nth rows j)) true))
+  {:proof [(l/simp [in-order? List/ordered-by-position] :at ordered)
+           (l/have before := (ordered i j (by l/omega) there earlier))
+           l/grind]})
+
+(l/deflemma this-is-the-place [[rows [:vec Row]] [row Row] [n :nat]]
+  (l/given [fits (<= n (count rows))
+            before (l/forall [i :nat] (l/=> (< i n) (= (rows/before? (nth rows i) row) true)))
+            behind (l/forall [i :nat]
+                     (l/=> (<= n i) (< i (count rows)) (= (rows/before? (nth rows i) row) false)))]
+    (splits? rows row n))
+  {:proof [(l/refine [fits (fn [i there] ?_)])
+           (l/if [early (< i n)]
+             (l/exact (Iff/intro (fn [_] early) (fn [_] (before i early))))
+             [(l/rw [(behind i (by l/omega) there)])
+              (l/simp [early])])]})
+
+(l/deflemma the-place-is-between
+  [[rows [:vec Row]] [row Row] [steps :nat] [low :nat] [high :nat]]
+  (l/given [ordered (in-order? rows)
+            fits (<= high (count rows))
+            low-first (<= low high)
+            enough (<= high (+ low steps))
+            before (l/forall [i :nat] (l/=> (< i low) (= (rows/before? (nth rows i) row) true)))
+            behind (l/forall [i :nat]
+                     (l/=> (<= high i) (< i (count rows)) (= (rows/before? (nth rows i) row) false)))]
+    (splits? rows row (rows/first-between rows row low high)))
+  {:proof [(l/induction steps :generalizing [low high] :ih ih
+             0 [(l/rw [(l/unfold-eq rows/first-between) (lean/if-holds (by l/omega))])
+                (l/exact (this-is-the-place rows row low (by l/omega) before (fn [i late there] (behind i (by l/omega) there))))]
+             (inc n) [(l/rw [(l/unfold-eq rows/first-between)])
+                      (l/if [done (>= low high)]
+                        [(l/rw [(lean/if-holds done)])
+                         (l/exact (this-is-the-place rows row low (by l/omega) before (fn [i late there] (behind i (by l/omega) there))))]
+                        [(l/rw [(lean/if-fails done)])
+                         (l/have middle (< (quot (+ low high) 2) high) := (by l/omega))
+                         (l/have in-front := (fn [i early] (earlier-is-before rows i (quot (+ low high) 2) ordered early (by l/omega))))
+                         (l/have after := (fn [i late there] (earlier-is-before rows (quot (+ low high) 2) i ordered late there)))
+                         (l/if [left (= (rows/before? (nth rows (quot (+ low high) 2)) row) true)]
+                           [(l/rw [(lean/if-holds left)])
+                            (l/have before-middle := (fn [i early] (before-goes-on _ _ _ (in-front i early) left)))
+                            (l/refine (ih _ _ fits (by l/omega) (by l/omega) (fn [i early] ?_) behind))
+                            (l/if [same (= i (quot (+ low high) 2))]
+                              [(l/rw [same]) (l/exact left)]
+                              (l/exact (before-middle i (by l/omega))))]
+                           [(l/rw [(lean/if-fails left)])
+                            (l/have not-left := (Bool/not-true-is-false left))
+                            (l/exact (ih _ _ (by l/omega) (by l/omega) (by l/omega) before
+                                         (fn [i late there]
+                                           (by (l/if [same (= i (quot (+ low high) 2))]
+                                                 [(l/rw [same]) (l/exact not-left)]
+                                                 (l/exact (what-is-behind-is-not-before _ _ _ (after i (by l/omega) there) not-left)))))))])])])]})
+
+(l/defthm the-first-row-from-a-place [[rows [:vec Row]] [row Row]]
+  (l/given [ordered (in-order? rows)]
+    (splits? rows row (rows/first-from rows row)))
+  {:proof [(l/simp :only [rows/first-from])
+           (l/exact (the-place-is-between rows row (count rows) 0 (count rows) ordered
+                                          (by l/omega) (by l/omega) (by l/omega)
+                                          (fn [i early] (by l/omega)) (fn [i late there] (by l/omega))))]})
+
+;; ---------------------------------------------------------------------------
+;; Merging
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Shared [[:out [:vec Row]] [:a [:vec Row]] [:b [:vec Row]]])
+(l/defschema db.rows/merge-shared [[out [:vec Row]] [a [:vec Row]] [b [:vec Row]]] Shared)
+(l/defrecursion-measure db.rows/merge-shared (+ (count a) (count b)))
+(l/defschema db.rows/merged [[a [:vec Row]] [b [:vec Row]]] [:vec Row])
+
+(l/defprop apart?
+  "No row of `a` has the key and the version of one of `b`."
+  [[a [:vec Row]] [b [:vec Row]]]
+  (l/forall [x :in a y :in b]
+    (or (not= (:key x) (:key y)) (not= (:version x) (:version y)))))
+
+(l/defprop merging?
+  "`out` is in order and all of it is before `a` and `b`, which are in order too."
+  [[out [:vec Row]] [a [:vec Row]] [b [:vec Row]]]
+  (and (in-order? (into out a)) (in-order? (into out b)) (apart? a b)))
+
+(l/deflemma one-more-is-out
+  "The first row of `b` goes next, when it is before the first of `a`."
+  [[out [:vec Row]] [x Row] [a [:vec Row]] [y Row] [b [:vec Row]]]
+  (l/given [ordered-a (in-order? (into out (cons x a)))
+            ordered-b (in-order? (into out (cons y b)))
+            first-is-y (= (rows/before? y x) true)]
+    (and (in-order? (into (conj out y) (cons x a)))
+         (in-order? (into (conj out y) b))))
+  {:proof [(l/simp [in-order? List/pairwise-append] :at [ordered-a ordered-b ⊢])
+           (l/have goes-on := before-goes-on)
+           l/grind]})
+
+(l/deflemma merging-goes-on
+  [[steps :nat] [out [:vec Row]] [a [:vec Row]] [b [:vec Row]]]
+  (l/given [enough (<= (+ (count a) (count b)) steps)
+            start (merging? out a b)]
+    (let [r (rows/merge-shared out a b)]
+      (and (or (= (:a r) []) (= (:b r) []))
+           (merging? (:out r) (:a r) (:b r))
+           (l/forall [row Row]
+             (l/iff (or (l/in? row (:out r)) (l/in? row (:a r)) (l/in? row (:b r)))
+                    (or (l/in? row out) (l/in? row a) (l/in? row b)))))))
+  {:proof [(l/induction steps :generalizing [out a b] :ih ih
+             0 [(l/cases a [] [(l/rw [(l/unfold-eq rows/merge-shared)]) (l/simp) (l/exact start)]
+                           [x & xs] (l/simp :at enough))]
+             (inc n) [(l/rw [(l/unfold-eq rows/merge-shared)])
+                      (l/cases a
+                        [] [l/simp (l/exact start)]
+                        [x & xs] [(l/cases b
+                                    [] [l/simp (l/exact start)]
+                                    [y & ys] [(l/simp)
+                                              (l/obtain [ordered-a ordered-b different] := start)
+                                              (l/if [y-first (= (rows/before? y x) true)]
+                                                [(l/obtain [goes-a goes-b] := (one-more-is-out out x xs y ys ordered-a ordered-b y-first))
+                                                 (l/obtain [one-is-done kept same]
+                                                           := (ih (conj out y) (cons x xs) ys (by (l/simp :at [enough ⊢]) l/omega)
+                                                                  (And/intro goes-a (And/intro goes-b (fn [p in-a q in-b] (different p in-a q (List/in-rest _ in-b)))))))
+                                                 (l/simp :only [y-first lean/ite-true])
+                                                 (l/refine [one-is-done kept (fn [row] ?_)])
+                                                 (l/rw [(same row)])
+                                                 l/simp
+                                                 l/grind]
+                                                [(l/have x-first := (one-is-before-the-other x y (Bool/not-true-is-false y-first)
+                                                                                              (different x List/first-is-in y List/first-is-in)))
+                                                 (l/obtain [goes-b goes-a] := (one-more-is-out out y ys x xs ordered-b ordered-a x-first))
+                                                 (l/obtain [one-is-done kept same]
+                                                           := (ih (conj out x) xs (cons y ys) (by (l/simp :at [enough ⊢]) l/omega)
+                                                                  (And/intro goes-a (And/intro goes-b (fn [p in-a q in-b] (different p (List/in-rest _ in-a) q in-b))))))
+                                                 (l/simp :only [y-first Bool/false-eq-true lean/ite-false])
+                                                 (l/refine [one-is-done kept (fn [row] ?_)])
+                                                 (l/rw [(same row)])
+                                                 l/simp
+                                                 l/grind])])])])]})
+
+(l/defthm ordered-rows-are-merged [[a [:vec Row]] [b [:vec Row]]]
+  (l/given [ordered-a (in-order? a)
+            ordered-b (in-order? b)
+            different (apart? a b)]
+    (and (in-order? (rows/merged a b))
+         (l/forall [row Row]
+           (l/iff (l/in? row (rows/merged a b)) (or (l/in? row a) (l/in? row b))))))
+  {:proof [(l/obtain [one-is-done kept same]
+                     := (merging-goes-on (+ (count a) (count b)) [] a b (by l/omega)
+                                         (And/intro (by (l/simp [ordered-a])) (And/intro (by (l/simp [ordered-b])) different))))
+           (l/obtain [rest-a rest-b _] := kept)
+           (l/simp :only [rows/merged])
+           (l/refine [?_ (fn [row] ?_)])
+           (l/rcases one-is-done [none none])
+           [(l/rw [none]) (l/simp :only [List/append-nil]) (l/exact rest-b)]
+           [(l/rw [none]) (l/simp :only [List/append-nil]) (l/exact rest-a)]
+           [(l/have same := (same row)) (l/simp :at [same ⊢]) l/grind]]})
+
+;; ---------------------------------------------------------------------------
+;; What merging leaves out
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Blocks [[:full [:vec [:vec Row]]] [:block [:vec Row]] [:size :i64]])
+(l/defschema db.rows/row-size [[row Row]] :i64)
+(l/defschema db.rows/into-block [[b Blocks] [row Row] [limit :i64]] Blocks)
+(l/defschema db.rows/in-blocks [[rows [:vec Row]] [limit :i64]] [:vec [:vec Row]])
+
+(l/defschema db.rows/hidden? [[previous [:maybe Row]] [row Row] [oldest :i64]] :bool)
+(l/defschema db.rows/without-old
+  [[out [:vec Row]] [rows [:vec Row]] [previous [:maybe Row]] [oldest :i64] [no-older :bool]] [:vec Row])
+(l/defrecursion-measure db.rows/without-old (count rows))
+
+(l/defschema db.rows/deleted-by? [[row Row] [oldest :i64]] :bool)
+(l/defschema db.rows/left-out?
+  [[previous [:maybe Row]] [row Row] [oldest :i64] [no-older :bool]] :bool)
+
+(l/deflemma left-out-says
+  [[previous [:maybe Row]] [row Row] [oldest :i64] [no-older :bool]]
+  (l/iff (= (rows/left-out? previous row oldest no-older) true)
+         (or (l/exists [p Row]
+               (and (= previous (l/some-val p)) (= (:key p) (:key row)) (<= (:version p) oldest)))
+             (and (= no-older true) (= (:value row) "") (<= (:version row) oldest))))
+  {:proof [(l/simp [rows/left-out? rows/hidden? rows/deleted-by?])
+           (l/cases-on previous)
+           (l/all-goals l/grind)]})
+
+(l/deflemma what-stays-goes-behind
+  [[out [:vec Row]] [rows [:vec Row]] [previous [:maybe Row]] [oldest :i64] [no-older :bool]]
+  (= (rows/without-old out rows previous oldest no-older)
+     (into out (rows/without-old [] rows previous oldest no-older)))
+  {:proof [(l/induction rows :generalizing [out previous] :ih ih
+             [] [(l/rw [(l/unfold-eq rows/without-old) (l/unfold-eq rows/without-old [])]) l/simp]
+             [row & more] [(l/rw [(l/unfold-eq rows/without-old) (l/unfold-eq rows/without-old [])])
+                           (l/simp)
+                           (l/if [out? (= (rows/left-out? previous row oldest no-older) true)]
+                             [(l/simp [out?])
+                              (l/exact (ih _ _))]
+                             [(l/simp [out?])
+                              (l/rw [(ih (conj out row)) (ih (cons row []))])
+                              l/simp])])]})
+
+(l/deflemma row-after-row
+  [[row Row] [rows [:vec Row]] [previous [:maybe Row]] [oldest :i64] [no-older :bool]]
+  (= (rows/without-old [] (cons row rows) previous oldest no-older)
+     (if (rows/left-out? previous row oldest no-older)
+       (rows/without-old [] rows row oldest no-older)
+       (cons row (rows/without-old [] rows row oldest no-older))))
+  {:proof [(l/rw [(l/unfold-eq rows/without-old)])
+           (l/simp)
+           (l/if [out? (= (rows/left-out? previous row oldest no-older) true)]
+             (l/simp [out?])
+             [(l/simp [out?])
+              (l/rw [(what-stays-goes-behind (cons row []))])
+              l/simp
+              l/omega])]})
+
+(l/defprop behind-it?
+  "All of `rows` come behind `previous`, if there is one."
+  [[previous [:maybe Row]] [rows [:vec Row]]]
+  (l/forall [p Row]
+    (l/=> (= previous (l/some-val p))
+          (l/forall [r :in rows] (= (rows/before? p r) true)))))
+
+(l/defprop one-of-them?
+  [[p Row] [previous [:maybe Row]] [rows [:vec Row]]]
+  (or (= previous (l/some-val p)) (l/in? p rows)))
+
+(l/defthm only-old-rows-are-left-out
+  "What stays are rows that were there, in the same order. A row that is left out is
+  older than one that `oldest` has, or is the deletion of a key that has no older rows. And
+  of a row that `oldest` has, nothing older stays."
+  [[rows [:vec Row]] [previous [:maybe Row]] [oldest :i64] [no-older :bool]]
+  (l/given [ordered (in-order? rows)
+            behind (behind-it? previous rows)]
+    (let [stays (rows/without-old [] rows previous oldest no-older)]
+      (and (in-order? stays)
+           (l/forall [r :in stays] (l/in? r rows))
+           (l/forall [r :in rows]
+             (or (l/in? r stays)
+                 (l/exists [p Row]
+                   (and (one-of-them? p previous rows)
+                        (= (:key p) (:key r)) (< (:version r) (:version p)) (<= (:version p) oldest)))
+                 (and (= no-older true) (= (:value r) "") (<= (:version r) oldest))))
+           (l/forall [r :in stays p Row]
+             (l/=> (one-of-them? p previous rows)
+                   (= (:key p) (:key r))
+                   (<= (:version p) oldest)
+                   (<= (:version p) (:version r)))))))
+  {:proof [(l/induction rows :generalizing [previous] :ih ih
+             [] [(l/rw [(l/unfold-eq rows/without-old)]) (l/simp [in-order?])]
+             [row & more] [(l/obtain [first-is-first ordered-more] := (Iff/forward List/pairwise-cons ordered))
+                           (l/obtain [ordered-stays from-rows why nothing-older]
+                                     := (ih row ordered-more (fn [p same r in] (by (l/simp :at same) (l/rw [(<- same)]) (l/exact (first-is-first r in))))))
+                           (l/rw [row-after-row])
+                           (l/have says := before-says)
+                           (l/simp :at says)
+                           (l/simp :only [behind-it? one-of-them?] :at [behind why nothing-older ⊢])
+                           (l/if [out? (= (rows/left-out? previous row oldest no-older) true)]
+                             [(l/simp :only [out? lean/ite-true])
+                              (l/refine [ordered-stays (fn [r in] (List/in-rest _ (from-rows r in))) (fn [r in] ?_) (fn [r in p here same-key old] ?_)])
+                              [(l/rw [left-out-says] :at out?)
+                               l/grind
+                               l/omega]
+                              [l/grind]]
+                             [(l/simp :only [out? Bool/false-eq-true lean/ite-false])
+                              (l/refine [(Iff/backward List/pairwise-cons [(fn [r in] (first-is-first r (from-rows r in))) ordered-stays])
+                                         (fn [r in] ?_) (fn [r in] ?_) (fn [r in p here same-key old] ?_)])
+                              [l/grind]
+                              [l/grind]
+                              [(l/rw [left-out-says] :at out?)
+                               l/grind
+                               l/omega]])
+                           l/omega])]})
+
+;; ---------------------------------------------------------------------------
+;; Reading
+;; ---------------------------------------------------------------------------
+
+(l/defprop sees?
+  "`row` is the newest of its key in `rows` that `version` can see."
+  [[rows [:vec Row]] [row Row] [version :i64]]
+  (and (l/in? row rows)
+       (<= (:version row) version)
+       (l/forall [r :in rows]
+         (l/=> (= (:key r) (:key row)) (<= (:version r) version) (<= (:version r) (:version row))))))
+
+(l/defschema db.rows/visible
+  [[found [:vec [:pair :string :string]]] [rows [:vec Row]] [done [:maybe :string]] [version :i64]]
+  [:vec [:pair :string :string]])
+(l/defrecursion-measure db.rows/visible (count rows))
+
+(l/deflemma more-is-found-behind
+  [[found [:vec [:pair :string :string]]] [rows [:vec Row]] [done [:maybe :string]] [version :i64]]
+  (= (rows/visible found rows done version)
+     (into found (rows/visible [] rows done version)))
+  {:proof [(l/induction rows :generalizing [found done] :ih ih
+             [] [(l/rw [(l/unfold-eq rows/visible) (l/unfold-eq rows/visible [])]) l/simp]
+             [row & more] [(l/rw [(l/unfold-eq rows/visible) (l/unfold-eq rows/visible [])])
+                           (l/simp)
+                           l/grind])]})
+
+(l/defprop shows?
+  "Whether a scan at `version` shows `value` for `key`: the newest row it sees there has it."
+  [[rows [:vec Row]] [key :string] [value :string] [version :i64]]
+  (l/exists [row Row]
+    (and (sees? rows row version) (= (:key row) key) (= (:value row) value) (not= value ""))))
+
+(l/deflemma another-row-changes-nothing
+  [[row Row] [rows [:vec Row]] [key :string] [value :string] [version :i64]]
+  (l/given [other (or (not= (:key row) key) (< version (:version row)))]
+    (l/iff (shows? (cons row rows) key value version) (shows? rows key value version)))
+  {:proof [(l/simp [shows? sees?]) l/grind]})
+
+(l/deflemma the-newest-comes-first
+  [[row Row] [rows [:vec Row]] [value :string] [version :i64]]
+  (l/given [first-is-first (l/forall [r :in rows] (= (rows/before? row r) true))
+            seen (<= (:version row) version)]
+    (l/iff (shows? (cons row rows) (:key row) value version)
+           (and (= value (:value row)) (not= value ""))))
+  {:proof [(l/simp [before-says] :at first-is-first)
+           (l/simp [shows? sees?])
+           l/constructor
+           [l/grind]
+           [(l/intro is-its-value) (l/exact [row (by l/grind)])]]})
+
+(l/deflemma what-shows-is-there
+  [[rows [:vec Row]] [key :string] [value :string] [version :i64]]
+  (l/given [shown (shows? rows key value version)]
+    (l/exists [r :in rows] (= (:key r) key)))
+  {:proof [(l/obtain [row [there _] is _] := shown)
+           (l/exact [row there is])]})
+
+(l/defprop looked-at?
+  "Whether the rows of the key `done`, if it is one, have come: `rows` have only older ones."
+  [[done [:maybe :string]] [rows [:vec Row]]]
+  (l/forall [key :string]
+    (l/=> (= done (l/some-val key))
+          (l/forall [r :in rows] (or (= (:key r) key) (< (compare key (:key r)) 0))))))
+
+(l/defthm scan-shows-the-newest
+  "A scan of rows in order shows the keys that have a value at `version`, with the value of
+  the newest row that it sees. It leaves out a key whose newest row says it was deleted."
+  [[rows [:vec Row]] [done [:maybe :string]] [version :i64]]
+  (l/given [ordered (in-order? rows)
+            behind (looked-at? done rows)]
+    (l/forall [key :string value :string]
+      (l/iff (l/in? [key value] (rows/visible [] rows done version))
+             (and (not= done (l/some-val key)) (shows? rows key value version)))))
+  {:proof [(l/induction rows :generalizing [done] :ih ih
+             [] [(l/rw [(l/unfold-eq rows/visible)]) (l/simp [shows? sees?])]
+             [row & more] [(l/obtain [first-is-first ordered-more] := (Iff/forward List/pairwise-cons ordered))
+                           (l/have same-done := (ih done ordered-more (fn [key is r in] (behind key is r (List/in-rest _ in)))))
+                           (l/simp :only [before-says] :at first-is-first)
+                           (l/have row-is-done
+                                   := (ih (:key row) ordered-more
+                                          (by (l/simp :only [looked-at?]) l/grind)))
+                           (l/have different := (another-row-changes-nothing row more))
+                           (l/have first-shows := (the-newest-comes-first row more))
+                           (l/simp :only [before-says] :at first-shows)
+                           (l/intro key value)
+                           (l/rw [(l/unfold-eq rows/visible)])
+                           (l/simp :only [looked-at?] :at behind)
+                           (l/have there := (what-shows-is-there more key value version))
+                           (l/have in-front := (more-is-found-behind [[(:key row) (:value row)]] more (:key row) version))
+                           (l/simp)
+                           (l/simp :at [behind first-is-first first-shows])
+                           (l/if [skipped (or (= done (l/some-val (:key row))) (< version (:version row)))]
+                             [l/grind]
+                             [l/grind])])]})
+
+(l/defthm scan-shows-a-key-once
+  "The keys that a scan shows are in order, each once."
+  [[rows [:vec Row]] [done [:maybe :string]] [version :i64]]
+  (l/given [ordered (in-order? rows)]
+    (l/pairwise? [a b] (< (compare (first a) (first b)) 0) (rows/visible [] rows done version)))
+  {:proof [(l/induction rows :generalizing [done] :ih ih
+             [] [(l/rw [(l/unfold-eq rows/visible)]) l/simp]
+             [row & more] [(l/obtain [first-is-first ordered-more] := (Iff/forward List/pairwise-cons ordered))
+                           (l/simp :only [before-says] :at first-is-first)
+                           (l/have shown := (scan-shows-the-newest more (:key row) version (by l/omega) ordered-more
+                                                                   (by (l/simp :only [looked-at?]) l/grind)))
+                           (l/have there := (what-shows-is-there more))
+                           (l/have in-front := (more-is-found-behind [[(:key row) (:value row)]] more (:key row) version (by l/omega)))
+                           (l/have rest-in-order := (fn [done] (ih done ordered-more)))
+                           (l/simp :at [first-is-first rest-in-order])
+                           (l/have later (l/forall [pair :in (rows/visible [] more (:key row) version)]
+                                           (< (compare (:key row) (first pair)) 0))
+                             :by [(l/intro [k v] in)
+                                  (l/obtain [other shows] := (Iff/forward (shown k v) in))
+                                  (l/obtain [r there is] := (there k v version (by l/omega) shows))
+                                  (l/simp)
+                                  l/grind])
+                           (l/simp :at later)
+                           (l/rw [(l/unfold-eq rows/visible)])
+                           (l/simp)
+                           (l/if [skipped (or (= done (l/some-val (:key row))) (< version (:version row)))]
+                             [l/grind]
+                             [l/grind])])]})
+
+(l/defprop good-blocks?
+  "No block is empty, and one is only begun when the one before it is full."
+  [[b Blocks] [limit :i64]]
+  (and (l/forall [block :in (:full b)] (not= block []))
+       (l/=> (= (:block b) []) (< (:size b) limit))))
+
+(l/deflemma one-more-in-a-block
+  [[b Blocks] [row Row] [limit :i64]]
+  (l/given [some-size (< 0 limit)
+            good (good-blocks? b limit)]
+    (let [more (rows/into-block b row limit)]
+      (and (= (concat (mapcat (fn [block] block) (:full more)) (:block more))
+              (concat (mapcat (fn [block] block) (:full b)) (:block b) [row]))
+           (good-blocks? more limit)
+           (not= (:block more) []))))
+  {:proof [(l/obtain [none-empty has-room] := good)
+           (l/simp :only [good-blocks? rows/into-block])
+           (l/if [room? (< (:size b) limit)]
+             [(l/simp [room?]) (l/exact none-empty)]
+             [(l/simp [room?]) l/grind])]})
+
+(l/deflemma blocks-go-on
+  [[rows [:vec Row]] [b Blocks] [limit :i64]]
+  (l/given [some-size (< 0 limit)
+            good (good-blocks? b limit)]
+    (let [end (reduce (fn [b row] (rows/into-block b row limit)) b rows)]
+      (and (= (concat (mapcat (fn [block] block) (:full end)) (:block end))
+              (concat (mapcat (fn [block] block) (:full b)) (:block b) rows))
+           (good-blocks? end limit)
+           (l/=> (or (not= rows []) (not= (:block b) [])) (not= (:block end) [])))))
+  {:proof [(l/induction rows :generalizing [b] :ih ih
+             [] [l/simp (l/exact good)]
+             [row & more]
+             [(l/simp :only [List/foldl-cons])
+              (l/obtain [has-them good-more some-in-it] := (one-more-in-a-block b row limit (by l/omega) some-size good))
+              (l/obtain [has-all good-end some-at-end] := (ih _ good-more))
+              (l/refine [?_ good-end (fn [_] (some-at-end (Or/right some-in-it)))])
+              (l/rw [has-all has-them])
+              l/simp])]})
+
+(l/defthm blocks-have-all-rows
+  [[rows [:vec Row]] [limit :i64]]
+  (l/given [some-size (< 0 limit)
+            some-rows (not= rows [])]
+    (and (= (mapcat (fn [block] block) (rows/in-blocks rows limit)) rows)
+         (l/forall [block :in (rows/in-blocks rows limit)] (not= block []))))
+  {:proof [(l/obtain [has-all [none-empty _] some-at-end]
+                     := (blocks-go-on rows {:full [] :block [] :size 0} limit (by l/omega) some-size
+                                      (by (l/simp [good-blocks? some-size]))))
+           (l/simp :at [has-all ⊢])
+           (l/simp [rows/in-blocks])
+           (l/refine [has-all (fn [block in] ?_)])
+           l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; The newest row of a key
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.rows/newest [[rows [:vec Row]] [key :string] [version :i64]] [:maybe Row])
+
+(l/deflean in-by-position "List.mem_iff_getElem")
+
+(l/deflemma a-row-has-a-place [[rows [:vec Row]] [row Row]]
+  (l/iff (l/in? row rows)
+         (l/exists [i :nat] (and (< i (count rows)) (= (nth rows i) row))))
+  {:proof [(l/simp :only [in-by-position])
+           l/constructor
+           [(l/intro [i there is]) (l/exact [i there (by (l/simp [there is]))])]
+           [(l/intro [i there is]) (l/simp [there] :at is) (l/exact [i there is])]]})
+
+(l/deflemma the-newest-is-at-its-place
+  "`n` rows are before those of `key` that `version` can see: the next one is the newest."
+  [[rows [:vec Row]] [key :string] [version :i64] [n :nat] [row Row]]
+  (l/given [ordered (in-order? rows)
+            place (l/forall [i :nat]
+                    (l/=> (< i (count rows))
+                          (l/iff (= (rows/before? (nth rows i) {:key key :version version :value ""}) true)
+                                 (< i n))))]
+    (l/iff (and (< n (count rows)) (= (:key (nth rows n)) key) (= (nth rows n) row))
+           (and (sees? rows row version) (= (:key row) key))))
+  {:proof [(l/simp :only [before-says] :at place)
+           (l/have places := (a-row-has-a-place rows))
+           (l/have earlier (l/forall [i :nat j :nat]
+                             (l/=> (< i j) (< j (count rows))
+                                   (= (rows/before? (nth rows i) (nth rows j)) true)))
+             :by [(l/intro i j first there) (l/exact (earlier-is-before rows i j ordered first there))])
+           (l/simp :only [before-says] :at earlier)
+           ;; (Now `compare` is Lean's order of strings, of which grind knows what it needs.)
+           (l/simp :at [place earlier])
+           (l/simp :only [sees?])
+           l/constructor
+           [(l/intro [there same is])
+            (l/have at-n := (place n there))
+            (l/refine [[(Iff/backward (places row) [n there is]) ?_ (fn [r in same-key seen] ?_)] ?_])
+            [l/grind]
+            [(l/obtain [i i-there is-r] := (Iff/forward (places r) in))
+             (l/have at-i := (place i i-there))
+             (l/have after := (earlier n i))
+             l/grind]
+            [l/grind]]
+           [(l/intro [[in seen newest] same-key])
+            (l/obtain [i there is] := (Iff/forward (places row) in))
+            (l/have at-i := (place i there))
+            (l/if [same (= i n)]
+              [l/grind]
+              [(l/have late (< n i) :by [l/grind])
+               (l/have n-there (< n (count rows)) :by [l/omega])
+               (l/have at-n := (place n n-there))
+               (l/have before := (earlier n i late there))
+               (l/have is-newer := (newest (nth rows n) (Iff/backward (places _) [n n-there lean/rfl])))
+               l/grind])]]})
+
+(l/defthm the-newest-is-found
+  "Of the rows of `key` that `version` can see, `newest` gives the newest, and nil only when
+  there is none."
+  [[rows [:vec Row]] [key :string] [version :i64]]
+  (l/given [ordered (in-order? rows)]
+    (l/forall [row Row]
+      (l/iff (= (rows/newest rows key version) (l/some-val row))
+             (and (sees? rows row version) (= (:key row) key)))))
+  {:proof [(l/intro row)
+           (l/obtain [fits place] := (the-first-row-from-a-place rows {:key key :version version :value ""} ordered))
+           (l/have it := (the-newest-is-at-its-place rows key version (by l/omega) _ row ordered place))
+           (l/rw [(<- it)])
+           (l/simp [rows/newest])
+           l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that these theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant sees-the-future
+  "A scan shows what was written after its version."
+  rows/visible {(> (:version row) version) false}
+  {:noticed-by [scan-shows-the-newest]})
+
+(l/defmutant shows-what-was-deleted
+  "A scan shows a deleted key, with an empty value."
+  rows/visible {(= "" (:value row)) false}
+  {:noticed-by [scan-shows-the-newest]})
+
+(l/defmutant leaves-out-what-can-be-read
+  "Merging leaves out an older row although `oldest` still reads it."
+  rows/hidden? {(<= (:version previous) oldest) true}
+  {:noticed-by [only-old-rows-are-left-out]})
+
+(l/defmutant forgets-a-deletion
+  "Merging leaves out a deletion although an older file has a row that it hides."
+  rows/left-out? {(and no-older (deleted-by? row oldest)) (deleted-by? row oldest)}
+  {:noticed-by [only-old-rows-are-left-out]})
+
+(l/defmutant drops-the-end
+  "Merging forgets what is left of one file when the other is done."
+  rows/merged {(into (into (:out r) (:a r)) (:b r)) (into (:out r) (:a r))}
+  {:noticed-by [ordered-rows-are-merged]})
+
+(l/defmutant drops-the-last-block
+  "The last block isn't written."
+  rows/in-blocks {(conj (:full b) (:block b)) (:full b)}
+  {:noticed-by [blocks-have-all-rows]})

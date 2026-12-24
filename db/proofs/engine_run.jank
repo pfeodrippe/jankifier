@@ -1,0 +1,87 @@
+(ns engine-run
+  "The storage engine on a real disk, next to a plain map that remembers every version:
+  both have to give the same, also after the engine is opened again."
+  (:require [db.engine :as engine]
+            [db.rows :as rows]))
+
+(cpp/raw "#include <cstdlib>
+extern \"C\" long db_test_random(long n) { return (long)(arc4random_uniform((uint32_t)n)); }")
+
+(defn pick [xs] (nth xs (cpp/db_test_random (count xs))))
+
+(def keys-used (mapv (fn [i] (str "key/" i)) (range 300)))
+
+(defn some-writes
+  "What a transaction might write: a few keys, one in five deleted."
+  [version]
+  (reduce (fn [m _] (assoc m (pick keys-used)
+                           (if (zero? (cpp/db_test_random 5)) "" (str "value " version " " (apply str (repeat (cpp/db_test_random 60) "x"))))))
+          {}
+          (range (inc (cpp/db_test_random 6)))))
+
+(defn plain-value
+  "What `history`, {key [[version value] ..newest first]}, has for `key` at `version`."
+  [history key version]
+  (let [[_ value] (first (filter (fn [[v _]] (<= v version)) (get history key)))]
+    (when (and value (not= "" value)) value)))
+
+(defn remember [history version writes]
+  (reduce (fn [h [key value]] (assoc h key (cons [version value] (get h key)))) history writes))
+
+(defn scan-all [e from end version]
+  (loop [from from found []]
+    (let [part (engine/scan! e from end version)
+          found (into found (:found part))]
+      (if (:next part) (recur (:next part) found) found))))
+
+(defn differences [e history versions]
+  (vec (concat
+         (for [version versions
+               key keys-used
+               :let [got (engine/read! e key version) want (plain-value history key version)]
+               :when (not= got want)]
+           [:read key version got want])
+         (for [version versions
+               [from end] [["" nil] ["key/2" "key/3"] ["key/150" "key/99"] ["x" nil]]
+               :let [got (scan-all e from end version)
+                     want (vec (for [key (sort keys-used)
+                                     :when (and (engine/before-key? key end) (not (neg? (compare key from))))
+                                     :let [value (plain-value history key version)]
+                                     :when value]
+                                 [key value]))]
+               :when (not= got want)]
+           [:scan from end version (count got) (count want)]))))
+
+(defn run-of [dir steps]
+  (loop [version 1 history {} e (engine/open! dir) saved {} wrong [] opened 0]
+    (if (or (> version steps) (seq wrong))
+      {:wrong (vec (take 3 wrong)) :opened opened :runs (mapv :at (:runs (deref (:state e)))) :oldest (engine/oldest e)}
+      (let [writes (some-writes version)
+            history (remember history version writes)]
+        (engine/add! e version writes)
+        (let [what (cpp/db_test_random 40)
+              saved (if (< what 3) (do (engine/flush! e) history) saved)]
+          (cond (< what 3) (engine/start-merge! e)
+                (< what 20) (engine/merge-part! e))
+          (if (zero? (cpp/db_test_random 150))
+            ;; the process dies: what was in memory comes again from the log, here `history`
+            (let [e (engine/open! dir)
+                  at (engine/flushed e)]
+              (doseq [v (range (inc at) (inc version))]
+                (engine/add! e v (into {} (for [[key rows] history [ver value] rows :when (= ver v)] [key value]))))
+              (recur (inc version) history e saved
+                     (differences e history [(max 1 (engine/oldest e) (- version 40)) version]) (inc opened)))
+            (recur (inc version) history e saved
+                   (if (zero? (mod version 100)) (differences e history [(max (engine/oldest e) (quot version 2)) version]) [])
+                   opened)))))))
+
+(defn next-to-a-plain-map
+  "A run of `steps` transactions. Merging leaves out what nobody can read after so few
+  versions."
+  [steps]
+  (let [kept engine/kept-versions]
+    (alter-var-root #'engine/kept-versions (constantly (constantly 200)))
+    (try
+      (let [r (run-of (str "/tmp/jank-db-engine-" (cpp/db_test_random 1000000000)) steps)]
+        {:wrong (:wrong r) :opened? (pos? (:opened r)) :left-out? (pos? (:oldest r))})
+      (finally (alter-var-root #'engine/kept-versions (constantly kept))))))

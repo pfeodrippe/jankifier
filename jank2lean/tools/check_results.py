@@ -52,6 +52,9 @@ def parse_log(text):
         m = STATUS.search(current[1])
         if m:
             results.append((current[0], m.group(1)))
+        elif VALUE_LABEL.match(current[0]):
+            # A map that a test printed, not the outcome of a check.
+            values.append((current[0], current[1].splitlines()[0]))
 
     for line in text.splitlines():
         m = LABEL.match(line)

@@ -1,0 +1,158 @@
+(ns db.proof.file
+  "db.file: what is written of rows is read back, block by block."
+  (:require [db.file :as file]
+            [db.proof.rows :refer [Row]]
+            [db.rows :as rows]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.string :as String]
+            [raft.bin :as bin]
+            [raft.proof.bytes :as bytes :refer [at?]]))
+
+(l/defstruct-model ReadRows [[:rows [:vec Row]] [:end :i64]])
+
+(l/defschema db.file/text-bytes [[s :string]] :string)
+(l/defschema db.file/row-bytes [[row Row]] :string)
+(l/defschema db.file/block-bytes [[rows [:vec Row]]] :string)
+(l/defschema db.file/read-row [[raw :string] [pos :i64]] Row)
+(l/defschema db.file/read-rows [[raw :string] [n :i64] [rows [:vec Row]] [pos :i64]] ReadRows)
+(l/defrecursion-measure db.file/read-rows (l/nat n))
+(l/defschema db.file/block-rows [[raw :string]] ReadRows)
+
+;; ---------------------------------------------------------------------------
+;; A row
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-text-takes [[s :string]]
+  (l/given [fits (<= (count s) 4294967295)]
+    (= (count (file/text-bytes s)) (+ 4 (count s))))
+  {:proof [(l/simp [file/text-bytes (bytes/a-u32-takes-4 _ fits)])]})
+
+(l/defprop fits?
+  "What jank's numbers and strings are: a version is an i64, a length fits in 4 bytes."
+  [[row Row]]
+  (and (<= -9223372036854775808 (:version row) 9223372036854775807)
+       (<= (count (:key row)) 4294967295)
+       (<= (count (:value row)) 4294967295)))
+
+(l/deflemma a-row-takes [[row Row]]
+  (l/given [fits (fits? row)]
+    (= (count (file/row-bytes row)) (+ 16 (+ (count (:key row)) (count (:value row))))))
+  {:proof [(l/obtain [version key value] := fits)
+           (l/simp [file/row-bytes (a-text-takes _ key) (a-text-takes _ value)
+                    (bytes/an-i64-takes-8 (:version row) version)])
+           l/omega]})
+
+(l/deflemma a-row-is-read-back [[raw :string] [p :nat] [row Row]]
+  (l/given [small (< (count raw) 2147483648)
+            fits (fits? row)
+            here (at? raw p (file/row-bytes row))]
+    (= (file/read-row raw p) row))
+  {:proof [(l/have room := (And/left here))
+           (l/rw [(a-row-takes row fits)] :at room)
+           (l/obtain [version key value] := fits)
+           (l/simp :only [file/row-bytes file/text-bytes String/append-assoc Int/nat-as-int] :at here)
+           (l/obtain [key-size here] := (bytes/at-one-after-the-other raw p _ _ here))
+           (l/rw [(bytes/a-u32-takes-4 _ key)] :at here)
+           (l/obtain [the-key here] := (bytes/at-one-after-the-other raw _ _ _ here))
+           (l/obtain [the-version here] := (bytes/at-one-after-the-other raw _ _ _ here))
+           (l/rw [(bytes/an-i64-takes-8 _ version)] :at here)
+           (l/obtain [value-size the-value] := (bytes/at-one-after-the-other raw _ _ _ here))
+           (l/rw [(bytes/a-u32-takes-4 _ value)] :at the-value)
+           (l/have key-size := (bytes/a-u32-is-read-back raw _ _ small key key-size))
+           (l/have the-key := (bytes/a-slice-is-read-back raw _ _ small the-key))
+           (l/have the-version := (bytes/an-i64-is-read-back raw _ _ version small the-version))
+           (l/have value-size := (bytes/a-u32-is-read-back raw _ _ small value value-size))
+           (l/have the-value := (bytes/a-slice-is-read-back raw _ _ small the-value))
+           (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at [the-key the-version value-size the-value])
+           (l/simp [file/read-row key-size])
+           (l/have twelve (= (+ (+ (+ (+ (l/int p) 4) (l/int (count (:key row)))) 8) 4)
+                             (+ (+ (+ (l/int p) 4) (l/int (count (:key row)))) 12))
+             :by [l/omega])
+           (l/rw [twelve] :at the-value)
+           (l/rw [(l/add-of-fits _ 4 (by l/omega)) (l/add-of-fits _ (l/int (count (:key row))) (by l/omega))
+                  (l/add-of-fits _ 8 (by l/omega)) (l/add-of-fits _ 12 (by l/omega))
+                  the-key the-version value-size the-value])]})
+
+(defn rows-bytes [rows] (apply str (map file/row-bytes rows)))
+(l/defschema rows-bytes [[rows [:vec Row]]] :string)
+
+(l/deflemma rows-go-one-after-the-other [[row Row] [rows [:vec Row]]]
+  (= (rows-bytes (cons row rows)) (str (file/row-bytes row) (rows-bytes rows)))
+  {:proof [(l/simp [rows-bytes])]})
+
+(l/deflemma rows-are-read-back
+  [[raw :string] [rows [:vec Row]] [before [:vec Row]] [p :nat]]
+  (l/given [small (< (count raw) 2147483648)
+            fit (l/forall [row :in rows] (fits? row))
+            here (at? raw p (rows-bytes rows))]
+    (= (file/read-rows raw (count rows) before p)
+       {:rows (into before rows) :end (+ p (count (rows-bytes rows)))}))
+  {:proof [(l/induction rows :generalizing [before p] :ih ih
+             []           [(l/rw [(l/unfold-eq file/read-rows)])
+                           (l/simp [rows-bytes])]
+             [row & more] [(l/have row-fits := (fit row List/first-is-in))
+                           (l/have size := (a-row-takes row row-fits))
+                           (l/have room := (And/left here))
+                           (l/simp :only [rows-go-one-after-the-other String/length-append size] :at [here room])
+                           (l/obtain [this others] := (bytes/at-one-after-the-other raw p _ _ here))
+                           (l/rw [size] :at others)
+                           (l/have next := (ih (conj before row) _ (fn [r in] (fit r (List/in-rest _ in))) others))
+                           (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at next)
+                           (l/rw [(l/unfold-eq file/read-rows)])
+                           (l/simp [(a-row-is-read-back raw p row small row-fits this) rows-go-one-after-the-other size])
+                           (l/have row-size (= (rows/row-size row) (+ 16 (+ (l/int (count (:key row))) (l/int (count (:value row))))))
+                             :by [(l/simp [rows/row-size]) l/omega])
+                           (l/rw [(lean/if-fails (by l/omega)) (lean/if-fails (by l/omega)) row-size
+                                  (l/add-of-fits _ _ (by l/omega)) next])
+                           (l/simp)
+                           l/omega])]})
+
+;; ---------------------------------------------------------------------------
+;; A block
+;; ---------------------------------------------------------------------------
+
+(l/deflemma rows-take-some-bytes [[rows [:vec Row]]]
+  (l/given [fit (l/forall [row :in rows] (fits? row))]
+    (<= (* 16 (count rows)) (count (rows-bytes rows))))
+  {:proof [(l/induction rows :ih ih
+             []           l/simp
+             [row & more] [(l/have rest := (ih (fn [r in] (fit r (List/in-rest _ in)))))
+                           (l/have size := (a-row-takes row (fit row List/first-is-in)))
+                           (l/simp [rows-go-one-after-the-other size])
+                           l/omega])]})
+
+(l/deflemma a-block-is [[rows [:vec Row]]]
+  (= (file/block-bytes rows) (bin/frame (str (bin/u32-bytes (count rows)) (rows-bytes rows))))
+  {:proof [(l/simp [file/block-bytes rows-bytes])]})
+
+(l/defthm a-block-is-read-back
+  "The rows that were written, all of them and in order."
+  [[rows [:vec Row]]]
+  (l/given [fit (l/forall [row :in rows] (fits? row))
+            small (<= (count (rows-bytes rows)) 2147483600)]
+    (= (file/block-rows (file/block-bytes rows))
+       {:rows rows :end (- (count (file/block-bytes rows)) 4)}))
+  {:proof [(l/have few := (rows-take-some-bytes rows fit))
+           (l/have size-fits (<= (count rows) 4294967295) :by [l/omega])
+           (l/have four := (bytes/a-u32-takes-4 (count rows) size-fits))
+           (l/have body-size (= (count (str (bin/u32-bytes (count rows)) (rows-bytes rows))) (+ 4 (count (rows-bytes rows))))
+             :by [(l/simp :only [String/length-append four])])
+           (l/have long := (bytes/count-of-a-frame (str (bin/u32-bytes (count rows)) (rows-bytes rows)) (by l/omega)))
+           (l/rw [(a-block-is rows)])
+           (l/obtain [ends body _] := (bytes/a-frame-is-read-back (bin/frame (str (bin/u32-bytes (count rows)) (rows-bytes rows)))
+                                                                  0 _ (by l/omega) (by l/omega) (bytes/all-is-there _)))
+           (l/obtain [how-many the-rows] := (bytes/at-one-after-the-other _ _ _ _ body))
+           (l/rw [four] :at the-rows)
+           (l/have how-many := (bytes/a-u32-is-read-back _ _ _ (by l/omega) size-fits how-many))
+           (l/have the-rows := (rows-are-read-back _ rows [] _ (by l/omega) fit the-rows))
+           (l/simp :at [how-many the-rows ends])
+           (l/have some-long (<= 21 (+ 17 (+ 4 (count (rows-bytes rows))))) :by [l/omega])
+           (l/simp [file/block-rows ends how-many the-rows long body-size some-long])
+           (l/rw [(lean/if-holds (by l/omega))])
+           (l/simp)
+           l/omega]})

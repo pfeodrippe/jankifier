@@ -1,0 +1,220 @@
+;; What a file's index says, and why one block is enough to find a row.
+(ns db.proof.blocks
+  "One block of a file answers what the whole file would."
+  (:require [db.proof.rows :refer [Row before-goes-on before-says earlier-is-before in-order? sees? splits?
+                                   the-first-row-from-a-place the-newest-is-found]]
+            [db.rows :as rows]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.nat :as Nat]))
+
+(l/deflean pairwise-flatten "List.pairwise_flatten")
+(l/deflean same-if-same-some "Option.ext")
+(l/deflean last-is-in "List.getLast_mem")
+
+(l/defprop same-place?
+  "Whether two rows have the same key and version: `before?` can't tell them apart."
+  [[a Row] [b Row]]
+  (and (= (:key a) (:key b)) (= (:version a) (:version b))))
+
+(l/defprop ends-with?
+  "Whether `block` has rows, and the last of them is where `end` is."
+  [[block [:vec Row]] [end Row]]
+  (l/exists [z :in block]
+    (and (same-place? z end)
+         (l/forall [x :in block] (or (= x z) (= (rows/before? x z) true))))))
+
+(l/defprop says-where?
+  "Whether `index` says of each of `blocks` where its last row is."
+  [[index [:vec Row]] [blocks [:vec [:vec Row]]]]
+  (and (= (count index) (count blocks))
+       (l/forall [n :nat]
+         (l/=> (< n (count blocks)) (ends-with? (nth blocks n) (nth index n))))))
+
+(l/deflemma one-block-after-the-other
+  [[blocks [:vec [:vec Row]]]]
+  (l/given [ordered (in-order? (mapcat (fn [block] block) blocks))]
+    (and (l/forall [n :nat] (l/=> (< n (count blocks)) (in-order? (nth blocks n))))
+         (l/forall [m :nat n :nat]
+           (l/=> (< m n) (< n (count blocks))
+                 (l/forall [x :in (nth blocks m) y :in (nth blocks n)] (= (rows/before? x y) true))))))
+  {:proof [(l/simp [in-order? pairwise-flatten] :at ordered)
+           (l/obtain [inside across] := ordered)
+           (l/simp [List/ordered-by-position] :at across)
+           (l/simp :only [in-order?])
+           (l/refine [(fn [n there] ?_) (fn [m n first there x in-x y in-y] ?_)])
+           [(l/simp [there])
+            (l/exact (inside _ (List/nth-is-in there)))]
+           [(l/have also-there (< m (count blocks)) :by [l/omega])
+            (l/simp [there also-there] :at [in-x in-y])
+            (l/exact (across m n also-there there first x in-x y in-y))]]})
+
+(l/deflemma in-one-of-the-blocks
+  [[blocks [:vec [:vec Row]]] [x Row]]
+  (l/iff (l/in? x (mapcat (fn [block] block) blocks))
+         (l/exists [n :nat] (and (< n (count blocks)) (l/in? x (nth blocks n)))))
+  {:proof [(l/simp)
+           (l/constructor)
+           [(l/intro found)
+            (l/obtain [block [in-blocks in-block]] := found)
+            (l/obtain [n [there is]] := (List/in-has-a-position in-blocks))
+            (l/refine [n there ?_])
+            (l/simp [there is in-block])]
+           [(l/intro found)
+            (l/obtain [n [there in-block]] := found)
+            (l/simp [there] :at in-block)
+            (l/exact [_ (List/nth-is-in there) in-block])]]})
+
+(l/deflemma the-same-place-is-before-the-same
+  [[a Row] [b Row] [c Row]]
+  (l/given [same (same-place? a b)]
+    (and (= (rows/before? a c) (rows/before? b c))
+         (= (rows/before? c a) (rows/before? c b))))
+  {:proof [(l/simp [rows/before? (And/left same) (And/right same)])]})
+
+(l/deflemma the-index-is-in-order
+  [[index [:vec Row]] [blocks [:vec [:vec Row]]]]
+  (l/given [ordered (in-order? (mapcat (fn [block] block) blocks))
+            right (says-where? index blocks)]
+    (in-order? index))
+  {:proof [(l/obtain [as-many ends] := right)
+           (l/obtain [_ across] := (one-block-after-the-other blocks ordered))
+           (l/simp [in-order? List/ordered-by-position])
+           (l/intro m n _ there first)
+           (l/obtain [y [in-m [same-m _]]] := (ends m (by l/omega)))
+           (l/obtain [z [in-n [same-n _]]] := (ends n (by l/omega)))
+           (l/have also-there (< m (count index)) :by [l/omega])
+           (l/have one := (across m n first (by l/omega) y in-m z in-n))
+           (l/rw [(And/left (the-same-place-is-before-the-same y _ z same-m))
+                  (And/right (the-same-place-is-before-the-same z _ _ same-n))] :at one)
+           (l/simp [there also-there] :at one)
+           (l/exact one)]})
+
+(l/deflemma an-earlier-block-is-before
+  [[index [:vec Row]] [blocks [:vec [:vec Row]]] [row Row] [m :nat]]
+  (l/given [right (says-where? index blocks)
+            there (< m (count blocks))
+            early (= (rows/before? (nth index m) row) true)]
+    (l/forall [x :in (nth blocks m)] (= (rows/before? x row) true)))
+  {:proof [(l/obtain [_ ends] := right)
+           (l/intro x in-m)
+           (l/obtain [z [_ [same all-others]]] := (ends m there))
+           (l/rw [(<- (And/left (the-same-place-is-before-the-same z _ row same)))] :at early)
+           (l/have it-or-before := (all-others x in-m))
+           (l/rcases it-or-before [is before])
+           [(l/rw [is]) (l/exact early)]
+           [(l/exact (before-goes-on x z row before early))]]})
+
+(l/deflemma a-later-block-is-older
+  "Whatever a block behind the place of `key` and `version` has of it, the block there has newer."
+  [[index [:vec Row]] [blocks [:vec [:vec Row]]] [key :string] [version :i64] [n :nat] [m :nat]]
+  (l/given [ordered (in-order? (mapcat (fn [block] block) blocks))
+            right (says-where? index blocks)
+            later (< n m)
+            there (< m (count blocks))
+            place (= (rows/before? (nth index n) {:key key :version version :value ""}) false)]
+    (l/forall [x :in (nth blocks m)]
+      (l/=> (= (:key x) key)
+            (<= (:version x) version)
+            (l/exists [z :in (nth blocks n)]
+              (and (= (:key z) key) (<= (:version z) version) (> (:version z) (:version x)))))))
+  {:proof [(l/obtain [_ ends] := right)
+           (l/obtain [_ across] := (one-block-after-the-other blocks ordered))
+           (l/intro x in-m of-key seen)
+           (l/obtain [z [in-n [same _]]] := (ends n (by l/omega)))
+           (l/rw [(<- (And/left (the-same-place-is-before-the-same z _ _ same)))] :at place)
+           (l/have before := (across n m later there z in-n x in-m))
+           (l/have not-before (not (= (rows/before? z {:key key :version version :value ""}) true)) :by [(l/simp [place])])
+           (l/rw [before-says] :at [before not-before])
+           (l/refine [z in-n ?_])
+           (l/simp :at [before not-before])
+           l/grind]})
+
+(l/deflemma what-is-before-is-not-seen
+  [[x Row] [key :string] [version :i64]]
+  (l/given [early (= (rows/before? x {:key key :version version :value ""}) true)
+            of-key (= (:key x) key)]
+    (> (:version x) version))
+  {:proof [(l/simp [before-says of-key] :at early)
+           l/grind]})
+
+(l/deflemma the-block-that-has-it
+  [[index [:vec Row]] [blocks [:vec [:vec Row]]] [key :string] [version :i64] [n :nat] [row Row]]
+  (l/given [ordered (in-order? (mapcat (fn [block] block) blocks))
+            right (says-where? index blocks)
+            place (splits? index {:key key :version version :value ""} n)]
+    (l/iff (and (sees? (mapcat (fn [block] block) blocks) row version) (= (:key row) key))
+           (and (< n (count index)) (sees? (nth blocks n) row version) (= (:key row) key))))
+  {:proof [(l/obtain [_ before] := place)
+           (l/have as-many := (And/left right))
+           (l/have not-before (l/=> (< n (count index))
+                                    (= (rows/before? (nth index n) {:key key :version version :value ""}) false))
+             :by [(l/intro there)
+                  (l/have it := (before n there))
+                  (l/simp :at it)
+                  (l/exact it)])
+           (l/have not-earlier
+             (l/forall [m :nat r Row]
+               (l/=> (< m n) (< m (count blocks)) (l/in? r (nth blocks m)) (= (:key r) key) (> (:version r) version)))
+             :by [(l/intro m r early there in-m of-key)
+                  (l/exact (what-is-before-is-not-seen r key version (by l/omega)
+                             (an-earlier-block-is-before index blocks _ m right there
+                                                         ((Iff/mpr (before m (by l/omega))) early) r in-m)
+                             of-key))])
+           (l/constructor)
+           [(l/intro [[in-file [seen newest]] of-key])
+            (l/obtain [m [there in-m]] := ((Iff/mp (in-one-of-the-blocks blocks row)) in-file))
+            (l/rcases (Nat/lt-trichotomy m n) [early here late])
+            [(l/have not-seen := (not-earlier m row early there in-m of-key))
+             l/omega]
+            [(l/subst here)
+             (l/refine [(by l/omega) [in-m seen (fn [r in-r] ?_)] of-key])
+             (l/exact (newest r ((Iff/mpr (in-one-of-the-blocks blocks r)) [m there in-r])))]
+            [(l/obtain [z in-n z-key z-seen newer] :=
+                       (a-later-block-is-older index blocks key version (by l/omega) n m ordered right late there
+                                               (not-before (by l/omega)) row in-m of-key seen))
+             (l/have no-newer := (newest z ((Iff/mpr (in-one-of-the-blocks blocks z)) [n (by l/omega) in-n])
+                                         (by (l/rw [z-key of-key])) z-seen))
+             l/omega]]
+           [(l/intro [here [[in-n [seen newest]] of-key]])
+            (l/refine [[((Iff/mpr (in-one-of-the-blocks blocks row)) [n (by l/omega) in-n]) seen (fn [r in-file same-key r-seen] ?_)] of-key])
+            (l/obtain [m [there in-m]] := ((Iff/mp (in-one-of-the-blocks blocks r)) in-file))
+            (l/rw [of-key] :at same-key)
+            (l/rcases (Nat/lt-trichotomy m n) [early same late])
+            [(l/have not-seen := (not-earlier m r early there in-m same-key))
+             l/omega]
+            [(l/subst same)
+             (l/exact (newest r in-m (by (l/rw [same-key of-key])) r-seen))]
+            [(l/obtain [z z-in z-key z-seen newer] :=
+                       (a-later-block-is-older index blocks key version (by l/omega) n m ordered right late there
+                                               (not-before here) r in-m same-key r-seen))
+             (l/have no-newer := (newest z z-in (by (l/rw [z-key of-key])) z-seen))
+             l/omega]]]})
+
+(l/defthm one-block-is-enough
+  "The newest row of a key that a version can see is in the block that the index says, if it is
+  anywhere in the file."
+  [[index [:vec Row]] [blocks [:vec [:vec Row]]] [key :string] [version :i64]]
+  (l/given [ordered (in-order? (mapcat (fn [block] block) blocks))
+            right (says-where? index blocks)]
+    (let [n (rows/first-from index {:key key :version version :value ""})]
+      (= (rows/newest (mapcat (fn [block] block) blocks) key version)
+         (when (< n (count index))
+           (rows/newest (nth blocks n) key version)))))
+  {:proof [(l/have place := (the-first-row-from-a-place index {:key key :version version :value ""}
+                                                        (the-index-is-in-order index blocks ordered right)))
+           (l/obtain [inside _] := (one-block-after-the-other blocks ordered))
+           (l/intro n)
+           (l/apply same-if-same-some)
+           (l/intro row)
+           (l/rw [(the-newest-is-found _ key version (by l/omega) ordered row)
+                  (the-block-that-has-it index blocks key version (by l/omega) _ row ordered right place)])
+           (l/if [there (< n (count index))]
+             [(l/have here (< n (count blocks)) :by [(l/rw [(<- (And/left right))]) (l/exact there)])
+              (l/rw [(lean/if-holds there) (the-newest-is-found _ key version (by l/omega) (inside n here) row)])
+              (l/simp [n there])]
+             [(l/rw [(lean/if-fails there)])
+              (l/simp [n there])])]})
