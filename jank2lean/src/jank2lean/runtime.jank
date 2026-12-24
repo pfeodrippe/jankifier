@@ -1975,6 +1975,18 @@
 (defn collection-literal? [x]
   (or (vector? x) (map? x) (set? x)))
 
+(defn if-nil-type
+  "In a claim (no function's :ret), the type of an `if` with branches `a` and `b` one of
+  which is nil: that of the other one, as an Option when it has no nil itself. nil for
+  every other `if`."
+  [a b env]
+  (when (and (contains? #{nil "Prop"} (:ret env)) (not= (nil? a) (nil? b)))
+    (let [ty (infer-type (if (nil? a) b a) env)]
+      (cond
+        (or (nil? ty) (= "Prop" ty)) nil
+        (or (= "JankVal" ty) (= "Unit" ty) (option-type? ty)) ty
+        :else (str "Option " (schema/paren-type ty))))))
+
 (defn if-branch-type
   "The type a literal branch of (if c a b) takes: the if's own when it is a
   list or struct type, else the other branch's ([] next to [x]). A scalar
@@ -2704,12 +2716,16 @@
             (let [c (expr->lean (first args) (assoc env :neg-pos? true))
                   el (nth args 2 nil)
                   bt (if-branch-type (second args) el env expected)
-                  t (expr->lean (second args) env bt)
-                  ;; In a claim (no function's :ret), a nil next to a value is that value's.
-                  ty (when (contains? #{nil "Prop"} (:ret env)) (infer-type (second args) env))
-                  nil-env (if (and ty (not= "Prop" ty)) (assoc env :expect ty :ret ty) env)
-                  e (if (nil? el) (nil-for nil-env) (expr->lean el env bt))]
-              (str "(if " c " then " t " else " e ")"))
+                  ty (if-nil-type (second args) el env)
+                  ;; With nil as the other branch, a value of `ty` is there, or isn't.
+                  branch (fn [x other]
+                           (cond
+                             (and ty (nil? x)) (nil-for (assoc env :expect ty :ret ty))
+                             (and ty (nil? other) (not= ty (infer-type x env)))
+                               (str "(some " (expr->lean x env bt) ")")
+                             (nil? x) (nil-for env)
+                             :else (expr->lean x env bt)))]
+              (str "(if " c " then " (branch (second args) el) " else " (branch el (second args)) ")"))
 
           (= opn "when")
             (expr->lean `(if ~(first args) (do ~@(rest args)) nil) env expected)
@@ -3044,7 +3060,9 @@
           (spec-of-sym op env) (spec-type (spec-of-sym op env) env)
           (and (keyword? op) (= "JankVal" (infer-type (first args) env))) "JankVal"
           (keyword? op) (source-struct-field-type (first args) (name op) env)
-          (or (= opn "if") (= opn "when")) (infer-type (second args) env)
+          (= opn "if") (or (if-nil-type (second args) (nth args 2 nil) env)
+                           (infer-type (second args) env))
+          (= opn "when") (or (if-nil-type (last args) nil env) (infer-type (last args) env))
           (or (= opn "let") (= opn "let*") (= opn "letfn") (= opn "letfn*")
               (= opn "loop") (= opn "loop*"))
             (infer-type (last args) env)
@@ -4687,7 +4705,7 @@
 
 (declare ir-let-struct-type)
 
-(declare ir-nil-test-info ir-option-alias-name ir-let-value ir-tested-if ir-check-loop-tests!
+(declare nil-allowed? ir-found ir-lookup->lean ir-note-lookup ir-nil-test-info ir-option-alias-name ir-let-value ir-tested-if ir-check-loop-tests!
          ir-lookup->lean)
 
 (declare ir-has-except-call?)
@@ -4737,6 +4755,7 @@
      :runs? v-runs?
      :decide? decide?
      :env (cond-> (assoc env :bound (conj (:bound env) b))
+            true (ir-note-lookup nm v)
             ty (assoc-in [:local-types nm] ty)
             nil-info (assoc-in [:nil-test-locals nm] nil-info)
             opt-alias (assoc-in [:option-aliases nm] opt-alias))}))
@@ -5509,6 +5528,8 @@
                   ;; What may be nil, where the schema says that it isn't.
                   there? (and (not discard?) want (option-type? ty) (= want (option-inner ty)))]
               (cond
+                (and (not discard?) (nil-allowed? want) (ir-found call-e env))
+                  (str "((" (ir-lookup->lean (ir-found call-e env) env want) "), " s ")")
                 want-jv? (str "((" (ir-jankval-wrap res ty) "), " s ")")
                 there? (str "((" (ir-value->lean call-e (dissoc env :expect) want) "), " s ")")
                 (= ty "Prop") (str "((decide " res "), " s ")")
@@ -7279,9 +7300,16 @@
             (when (and g (= (:ctor g) ".vvec")) g))
         :else nil))))
 
+(declare ir-maybe-nil-local? refuse-maybe-nil! ir-unboxed)
+
 (defn ir-value->lean [v env expected]
   (let [kind (when (map? v) (get v "kind"))]
     (cond
+      ;; What finds nothing gives nil, where nil is a value.
+      (and (nil-allowed? expected) (map? v) (ir-found v env))
+        (ir-lookup->lean (ir-found v env) env expected)
+      (and (nil-allowed? expected) (ir-maybe-nil-local? v env))
+        (refuse-maybe-nil! v)
       (= expected "JankVal")
         (cond
           (or (nil? v) (and (= kind "primitive_literal") (nil? (get v "data")))) "JankVal.vnil"
@@ -9947,12 +9975,14 @@
   #{"vec" "mapv" "filterv" "into" "conj" "rest" "map" "filter" "remove" "range"
     "reverse" "concat" "vector" "list" "assoc" "hash-map" "sort" "distinct"})
 
-(defn ir-lookup
+(defn ir-lookup-of
   "The lookup `e`, marked to be read as an Option: none where jank finds nil.
-  nil if `e` is something else, or has a type that says it already."
-  [e env]
+  nil if `e` is something else, or gives a type that is one of `known`, or one
+  that says it already."
+  [e env known]
   (let [e (ir-unboxed e)
         op (ir-core-op e env)
+        op (when (or (= op "get") (contains? nil-when-empty-ops op) (contains? item-ops op)) op)
         args (when op (ir-expand-args (get e "args")))
         type-of (fn [x] (ir-type x (dissoc env :expect :ret)))
         ty (when op (type-of e))
@@ -9960,13 +9990,30 @@
     (when (and (string? ty)
                (string? coll-ty)
                (not (get e "maybe"))
-               (not (contains? #{"Bool" "Prop" "Unit" "JankVal"} ty))
+               (not (get e "there"))
+               (not (contains? known ty))
                (not (option-type? ty))
                (str/starts-with? coll-ty "List ")
                (or (contains? nil-when-empty-ops op)
                    (contains? item-ops op)
                    (and (= op "get") (= 2 (count args)) (lean-map-type? coll-ty))))
       (assoc e "maybe" true))))
+
+(defn ir-lookup
+  "The lookup `e` where its result is tested. A boolean that isn't there counts as
+  false (ir-nil-as)."
+  [e env]
+  (ir-lookup-of e env #{"Bool" "Prop" "Unit" "JankVal"}))
+
+(defn ir-found
+  "The lookup `e` where nil is a value like the others."
+  [e env]
+  (ir-lookup-of e env #{"Prop" "Unit" "JankVal"}))
+
+(defn nil-allowed?
+  "Whether nil is a value of the Lean type `ty`."
+  [ty]
+  (boolean (and ty (or (= "JankVal" ty) (option-type? ty)))))
 
 (defn ir-nil-as
   "`e`, and if it looks up a boolean, with `flag` for the nil of one that finds
@@ -10009,8 +10056,9 @@
     :else false))
 
 (defn ir-lookup->lean
-  "A lookup that `ir-lookup` marked: `some` of what it finds, or none."
-  [e env]
+  "A lookup that `ir-lookup` marked: `some` of what it finds, or none. With `expected`,
+  what it finds as a value of this type, which has a nil."
+  [e env & [expected]]
   (let [e (dissoc e "maybe")
         env (dissoc env :expect :ret)
         op (ir-core-op e env)
@@ -10018,6 +10066,7 @@
         notes (deref nil-default-notes)
         found (ir-expr->lean e env)
         coll (fn [] (ir-expr->lean (first args) env))
+        as-is? (and expected (= expected (str "Option " (schema/paren-type (ir-type e env)))))
         there (cond
                 (= op "get")
                   (ir-expr->lean {"kind" "call"
@@ -10030,7 +10079,36 @@
                 :else (str "!(" found ").isEmpty"))]
     ;; Nothing is read by default here.
     (reset! nil-default-notes notes)
-    (str "(if " there " then some (" found ") else none)")))
+    (cond
+      (and as-is? (= op "first")) (str "(" (coll) ").head?")
+      (and as-is? (= op "last")) (str "(" (coll) ").getLast?")
+      (and as-is? (= op "second")) (str "(" (coll) ")[1]?")
+      (= expected "JankVal")
+        (str "(if " there " then " (ir-value->lean (assoc e "there" true) env expected) " else JankVal.vnil)")
+      expected
+        (str "(if " there " then some " (ir-value->lean (assoc e "there" true) env (option-inner expected)) " else none)")
+      :else (str "(if " there " then some (" found ") else none)"))))
+
+(defn ir-maybe-nil-local?
+  "`e` is a local that a lookup may have left without a value, which its type doesn't say."
+  [e env]
+  (let [e (ir-unboxed e)]
+    (and (map? e)
+         (= "local_reference" (get e "kind"))
+         (contains? (or (:maybe-nil-locals env) #{}) (name (get e "name")))
+         (not (option-type? (get (:local-types env) (name (get e "name"))))))))
+
+(defn refuse-maybe-nil! [e]
+  (unsupported! (str "soundness: " (name (get (ir-unboxed e) "name"))
+                     " may be nil here, as what it is bound to may find nothing. Give the"
+                     " lookup itself, or test it first")))
+
+(defn ir-note-lookup
+  "`env`, that knows whether the local `nm`, bound to `v`, may be nil without its type
+  saying so."
+  [env nm v]
+  (assoc env :maybe-nil-locals
+         ((if (ir-found v env) conj disj) (or (:maybe-nil-locals env) #{}) nm)))
 
 (defn ir-ends-in-local?
   "The value of `e` is that of the local `nm`, or may be."
@@ -10072,6 +10150,11 @@
   [pairs body env]
   (let [[[b v] & more] pairs]
     (cond
+      ;; The let gives it, where nil is a value.
+      (and (nil-allowed? (or (:expect env) (:ret env)))
+           (ir-ends-in-local? body (name b))
+           (ir-found v env))
+        (ir-found v env)
       (not (ir-tested-local? [(mapv (fn [p] (get p 1)) more) body] (name b))) v
       (ir-lookup v env) (ir-lookup v env)
       (ir-value-used? {"kind" "let" "pairs" more "body" body} (name b) false) v
@@ -10286,7 +10369,7 @@
           ty (if bool-wrap? "Bool" raw-ty)
           nil-info (ir-nil-test-info value env)
           opt-alias (when (option-type? ty) (ir-option-alias-name value))
-          env2 (assoc env :bound (conj (:bound env) b))
+          env2 (ir-note-lookup (assoc env :bound (conj (:bound env) b)) (name b) value)
           env2 (if ty
                  (assoc-in env2 [:local-types (name b)] ty)
                  env2)
@@ -10443,6 +10526,8 @@
 
 (defn maybe-wrap-some [code e env]
   (cond
+    (and (nil-allowed? (:expect env)) (ir-maybe-nil-local? e env))
+      (refuse-maybe-nil! e)
     (and (= (:expect env) "JankVal")
          (not (nil? e))
          (not= code "JankVal.vnil")
@@ -10472,6 +10557,10 @@
           kind (get e "kind")]
       (cond
         (get e "maybe") (ir-lookup->lean e env)
+
+        ;; What finds nothing gives nil, where nil is a value.
+        (and (nil-allowed? (:expect env)) (ir-found e env))
+          (ir-lookup->lean (ir-found e env) env (:expect env))
 
         (= kind "local_reference")
           (maybe-wrap-some (lean-ident (name (get e "name"))) e env)
