@@ -431,13 +431,14 @@ It's a strong theorem, but it isn't about everything:
 
 - **It doesn't say that anything gets done.** Servers that never commit also never disagree. Other
   theorems are about that, such as `cluster-commit-liveness`, with fixed members.
-- **It trusts the disk.** After a crash, a server reads back exactly what it last saved. The code that writes and reads
-  the files has its own, weaker theorems.
+- **It trusts the disk.** After a crash, a server reads back exactly what it last saved. That the code does so
+  has its own theorems, in `raft.proof.disk`.
 - **It compares servers at one moment.** It doesn't say that what is committed now is still there later.
-- **It leaves out learners**, servers that get the log but don't vote. A server also answers PreVote requests and takes
-  snapshots in pieces, but no server sends those today, so they never happen in the theorem either.
-- **It compares only what is still in the logs.** `commands-safety`, right after it in the file, compares the
-  whole list of committed commands, including the compacted ones.
+- **It leaves out learners**, servers that get the log but don't vote. A server also answers PreVote
+  requests, but no server sends those today, so they never happen in the theorem either.
+- **It compares only what is still in the logs.** `same-store`, right after it in the file, compares what the
+  committed commands made of the store, including the compacted ones. And `cluster-does-every-command-once`
+  says that each command was done once, with fixed members.
 - **It trusts the translation.** If jank2lean translated some jank code wrongly, the theorem would be about
   something else.
 

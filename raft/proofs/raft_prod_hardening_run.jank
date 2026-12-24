@@ -1,7 +1,6 @@
 (ns raft-prod-hardening-run
   "The parts of a production node together: real TCP sockets, the kqueue/epoll
-  reactor, HTTP/1.1 probes, and client RPC with a redirect to the leader and a
-  limited number of sessions. The disk is in storage_run.jank."
+  reactor, HTTP/1.1 probes, and client RPC with a redirect to the leader. The disk is in storage_run.jank."
   (:require [clojure.string :as str]
             [raft.core :as core]
             [raft.sm :as sm]
@@ -32,7 +31,7 @@
           (cpp/raft_tcp_raw_close fd))))))
 
 (defn run-hardening-checks! []
-  ;; Live 3-node cluster + client binary RPC + NotLeader auto-redirect + session GC + HTTP obs + kqueue reactor
+  ;; Live 3-node cluster + client binary RPC + NotLeader auto-redirect + HTTP obs + kqueue reactor
   (let [net (transport/memory-network {})
         s1 (server/new-server 1 [1 2 3] net {:election-timeout 50})
         s2 (server/new-server 2 [1 2 3] net {:election-timeout 150})
@@ -43,8 +42,8 @@
         _ (dotimes [_ 8]
             (doseq [s srvs] (server/receive! s)))
         leader-ok (server/leader? s1)
-        rs1 (rpc/new-rpc-state {:max-pending 64 :max-sessions 2 :session-ttl-ms 60000})
-        rs2 (rpc/new-rpc-state {:max-pending 64 :max-sessions 2 :session-ttl-ms 60000})
+        rs1 (rpc/new-rpc-state {:max-pending 64})
+        rs2 (rpc/new-rpc-state {:max-pending 64})
         _ (reset! (:leader-hint rs2) 1)
         p1 (+ 19700 (mod (cpp/raft_tcp_now_ms) 500))
         p2 (+ p1 1)
@@ -56,7 +55,7 @@
         rx-add1 (reactor/add-fd! rx (:listener rpc1))
         rx-add2 (reactor/add-fd! rx (:listener http1))
         rx-dup (reactor/add-fd! rx (:listener rpc1))
-        ;; Direct handler test: follower returns NotLeader with hint=1; leader writes & dedups + bounds sessions to 2
+        ;; Direct handler test: follower returns NotLeader with hint=1; the leader writes once what it is asked twice
         nl-resp (rpc/handle-rpc-request! s2 rs2 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
         w1 (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
         w1-dup (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
@@ -69,7 +68,8 @@
             (doseq [s srvs] (server/receive! s)))
         answered (rpc/finish-waits! s1 rs1)
         w3-dup (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
-        sess-bounded (= (count (deref (:sessions rs1))) 2)
+        _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 98) :client-id 3 :request-id 2})
+        w3-old (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
         ;; Non-blocking HTTP server live probe: connect -> poll -> read response
         hfd (tcp/connect! "127.0.0.1" hp)
         _ (tcp/send-all-bounded! hfd "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -102,10 +102,11 @@
                             (= (:error w1-dup) :waiting)
                             (= waiting 4)
                             (= answered 0)
-                            (:ok w3-dup)
-                            (= (:value w3-dup) (core/last-index (:log (deref (:state s1)))))
-                            sess-bounded
-                            (= (get (server/kv-state s2) 7 0) 77)
+                            ;; asked again after the commit: answered at the next look
+                            (= (:error w3-dup) :waiting)
+                            ;; and after a newer one, not at all
+                            (= (:error w3-old) :old-request)
+                            (= (get (server/contents s2) 7 0) 77)
                             rx-add1 rx-add2 (not rx-dup)
                             rx-closed1 (not rx-closed2)
                             (str/includes? m-chunk "200 OK")

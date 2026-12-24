@@ -11,8 +11,8 @@
             [raft.rpc :as rpc]
             [raft.sm :as sm]
             [raft.proof.env :as env]
-            [raft.proof.model :refer [Entry Message PreVoteState RaftState SnapshotStream]]
-            [raft.proof.prod-features-safety :as pfs :refer [ReadIndexResult ChunkResult]]
+            [raft.proof.model :refer [Entry Message PreVoteState RaftState]]
+            [raft.proof.prod-features-safety :as pfs :refer [ReadIndexResult]]
             [raft.proof.ops-safety :as os]
             [raft.proof.env-demo :as ed]
             [lean.and :as And]
@@ -313,65 +313,6 @@
              (l/simp :at *) l/grind]}))
 
 ;; ===========================================================================
-;; THEOREM 2: Cross-Leader Monotonic Reads & Read-Your-Writes Linearizability
-;; ===========================================================================
-
-(l/defthm raft-cross-leader-monotonic-read-and-ryw
-  "Real-Time Linearizability (Monotonic Reads + Read-Your-Writes across
-  Leaders): given any two cluster states `l1`, `l2` satisfying prefix agreement
-  (proved universally for real raft.server by `cluster-state-machine-safety` &
-  `raft.proof.node-safety/commands-safety`), if `l2` confirms a `ReadIndex` with at least
-  as many committed commands as `l1` (`|cmds(l1)| <= |cmds(l2)|`), then:
-  1. `l2`'s committed prefix up to `|cmds(l1)|` equals `l1`'s committed commands
-     (Read-Your-Writes across failover), and
-  2. Every KV read of any key `k` on `l2` is Elle-linearizable against `l2`'s
-     full committed history (which extends `l1`'s history)."
-  [[l1 RaftState] [l2 RaftState] [acks [:vec :i32]] [k :nat]]
-  (l/given [hok (= (:ok (proto/confirm-read-index l2 acks)) true)
-            hlen (<= (l/len (core/committed-commands-vec l1))
-                     (l/len (core/committed-commands-vec l2)))
-            hagree (l/forall [i :nat]
-                     (l/=> (< i (l/len (core/committed-commands-vec l1)))
-                           (= (nth (core/committed-commands-vec l1) i)
-                              (nth (core/committed-commands-vec l2) i))))]
-    (and (= (List/take (l/len (core/committed-commands-vec l1))
-                       (core/committed-commands-vec l2))
-            (core/committed-commands-vec l1))
-         (= (sm/replay-kv (List/take (l/len (core/committed-commands-vec l1))
-                                     (core/committed-commands-vec l2)))
-            (sm/state-kv l1))
-         (= (:role l2) :leader)
-         (<= 1 (:commit-index l2))
-         (env/elle-history-valid?
-           (sm/empty-kv)
-           (env/elle-read-history (core/committed-commands-vec l2)
-                                  k
-                                  (sm/kv-get (sm/state-kv l2) k))))
-    {:uses [ed/elle-replay-sound-lemma pfs/list-take-eq-of-prefix]
-     :proof
-     [(l/have htake := (pfs/list-take-eq-of-prefix
-                         (l/len (core/committed-commands-vec l1))
-                         (core/committed-commands-vec l1)
-                         (core/committed-commands-vec l2)
-                         (Nat/le-refl _) hlen hagree))
-      (l/simp :at htake)
-      (l/unfold proto/confirm-read-index :at hok)
-      (l/if [hc (and (= (proto/read-index-ready? l2) true)
-                     (= (core/member? (:peers l2) (:id l2)) true)
-                     (= (proto/all-members? (:peers l2) acks) true)
-                     (= (core/majority? (:peers l2) (core/add-vote acks (:id l2))) true))]
-        [(l/obtain [hrdy _ _ _] := hc)
-         (l/unfold proto/read-index-ready? :at hrdy)
-         (l/simp :at hrdy)
-         (l/obtain [hlead hci _] := hrdy)
-         (l/refine [(Eq/symm htake)
-                    (by (l/unfold sm/state-kv) (l/rw [(Eq/symm htake)]))
-                    hlead hci
-                    (by (l/unfold sm/state-kv)
-                        (l/exact (ed/elle-replay-sound-lemma (core/committed-commands-vec l2) k)))])]
-        (l/simp [hc] :at hok))]}))
-
-;; ===========================================================================
 ;; THEOREM 3 (Ongaro PhD Figure 8): No Indirect Prior-Term Commit
 ;; ===========================================================================
 
@@ -397,24 +338,19 @@
 ;; ===========================================================================
 
 (l/defthm raft-no-uncommitted-sm-read
-  "No Uncommitted / Dirty State-Machine Reads: appending ANY uncommitted log entry
-  `e` (`(:index e) > (:commit-index state)`) NEVER changes `committed-commands-vec`
-  or `sm/state-kv` — uncommitted entries can never leak into KV reads."
-  [[state RaftState] [e Entry]]
-  (l/given [huncomm (< (:commit-index state) (:index e))]
-    (let [s2 (assoc state :log (conj (:log state) e))]
-      (and (= (core/committed-commands-vec s2) (core/committed-commands-vec state))
-           (= (sm/state-kv s2) (sm/state-kv state))))
+  "An entry that isn't committed changes nothing in the store, whatever `apply-command`
+  does: no read sees it."
+  [[state RaftState] [e Entry] [apply-command [:fn :any :nat :any]]]
+  (l/given [later (< (:commit-index state) (:index e))]
+    (= (sm/committed-store (assoc state :log (conj (:log state) e)) apply-command)
+       (sm/committed-store state apply-command))
     {:proof
-     [(l/have hnotle (not (<= (:index e) (:commit-index state)))
-        :by [(l/rw [Int32/less-by-value] :at huncomm)
+     [(l/have not-yet (not (<= (:index e) (:commit-index state)))
+        :by [(l/rw [Int32/less-by-value] :at later)
              (l/rw [Int32/<=-by-value])
              l/omega])
-      (l/have hvec (= (core/committed-commands-vec (assoc state :log (conj (:log state) e)))
-                      (core/committed-commands-vec state))
-        :by [(l/unfold core/committed-commands-vec)
-             (l/simp [List/filter-append hnotle])])
-      (l/refine [hvec (by (l/unfold sm/state-kv) (l/rw [hvec]))])]}))
+      (l/simp [sm/committed-store core/committed-store core/commands-after-snapshot
+               List/filter-append not-yet])]}))
 
 ;; ===========================================================================
 ;; THEOREM 5 (Bug #37 — Raft §5.3): Out-of-Order AppendEntriesResponse
@@ -444,7 +380,7 @@
        (= (:peers (core/advance-commit s)) (:peers s))
        (<= (l/int (:commit-index s)) (l/int (:commit-index (core/advance-commit s)))))
   {:proof
-   [(l/unfold core/advance-commit core/advance-commit-to core/apply-committed-clients)
+   [(l/unfold core/advance-commit core/advance-commit-to)
     (l/simp [Int32/<=-by-value Int32/max-def])
     (l/split)
     [l/omega]
@@ -789,36 +725,6 @@
              (= (proto/record-pre-vote state pv msg) pv)))
   {:by (l/grind-with proto/handle-pre-vote proto/pre-vote-grant-condition?
                      proto/reply-pre-vote proto/record-pre-vote)})
-
-;; ===========================================================================
-;; THEOREM 11 (Bug #39 — Client Session Dedup + Chunked Snapshot Term Guard):
-;; Cross-Term Chunk Splicing Rejected & Client-Results Preserved
-;; ===========================================================================
-
-(l/defthm raft-chunked-snapshot-client-dedup-and-term-guard
-  "Bug #39 (Client Session Dedup + Chunked InstallSnapshot):
-  1. A continuation chunk (`offset > 0`) with mismatched `:last-included-term`
-     is strictly rejected (leaving both `state` and `stream` unchanged).
-  2. Completing a chunked snapshot preserves `:snapshot-client-results`
-     identically to single-shot `core/install-snapshot-state`, so retried
-     client writes remain deduplicated after snapshot installation."
-  [[state RaftState] [stream SnapshotStream] [chunk Message]
-   [full-cmds [:vec :nat]]]
-  (and (l/=> (and (< 0 (:offset chunk))
-                  (not= (:last-included-term stream) (:last-included-term chunk)))
-             (let [r (proto/apply-snapshot-chunk state stream chunk)]
-               (and (= (:installed r) false)
-                    (= (:state r) state)
-                    (= (:stream r) stream))))
-       (= (proto/install-reassembled state chunk full-cmds)
-          (core/install-snapshot-state
-            state
-            (core/install-snapshot-request
-              (:leader-id chunk) (:id state) (:term chunk) (:leader-id chunk)
-              (:last-included-index chunk) (:last-included-term chunk)
-              (:snapshot-entry chunk) full-cmds
-              (:snapshot-client-results chunk) (:snapshot-config chunk)))))
-  {:by (l/grind-with proto/apply-snapshot-chunk proto/install-reassembled)})
 
 ;; ===========================================================================
 ;; THEOREM 12 (Bug #40 — Ongaro §3.10 TimeoutNow):

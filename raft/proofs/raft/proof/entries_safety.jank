@@ -36,6 +36,7 @@
     cluster-leader-append-only)."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
+            [raft.sm :as sm]
             [raft.cluster :as cluster]
             [raft.server :as server]
             [raft.proof.model :refer [Entry Message RaftState]]
@@ -207,11 +208,11 @@
 (l/deflemma compact-log-cases
   "compact! keeps the log or filters it to indices >= index."
   [[st RaftState] [idx :i32]]
-  (or (= (:log (core/compact! st idx)) (:log st))
-      (= (:log (core/compact! st idx))
+  (or (= (:log (sm/compact! st idx w/apply-command)) (:log st))
+      (= (:log (sm/compact! st idx w/apply-command))
          (vec (filter (fn [x] (<= idx (:index x))) (:log st)))))
   {:proof
-   [(l/unfold core/compact!)
+   [(l/unfold sm/compact! core/compact!)
     l/dsimp
     (l/if [c1 (<= idx (:snapshot-index st))]
       (l/simp [c1])
@@ -270,7 +271,7 @@
   {:proof
    [(l/unfold core/advance-commit core/advance-commit-to)
     l/dsimp
-    (l/then l/split (l/simp [core/apply-committed-clients]))]})
+    (l/then l/split l/simp)]})
 
 (l/deflemma append-response-log
   "An AppendEntries answer keeps the log."
@@ -289,7 +290,7 @@
       (= (:log (:state (core/handle-append-entries st msg)))
          (core/merge-log (:log st) (:entries msg))))
   {:proof
-   [(l/unfold core/handle-append-entries core/commit-clients core/apply-committed-clients
+   [(l/unfold core/handle-append-entries
               core/append-entries-state)
     l/dsimp
     (l/then l/split (l/try-step l/split) (l/try-step l/split) l/simp)]})
@@ -524,7 +525,7 @@
           (core/append-client-entry st (:client-id step) (:request-id step) (:command step))
           st)
         (if (= (:kind step) :compact)
-          (core/compact! st (:compact-index step))
+          (sm/compact! st (:compact-index step) w/apply-command)
           (if (= (:kind step) :add-peer)
             (if (core/can-add-peer? st (:peer step))
               (core/append-add-peer st (:peer step))
@@ -753,7 +754,7 @@
     (and (= (:role (:state (core/handle-append-entries st msg))) (:role st))
        (= (:log (:state (core/handle-append-entries st msg))) (:log st)))
     {:proof
-   [(l/unfold core/handle-append-entries core/commit-clients core/apply-committed-clients
+   [(l/unfold core/handle-append-entries
               core/append-entries-state :at [same-term :goal])
     (l/dsimp :at [same-term :goal])
     (l/if [older (< (:term msg) (:current-term st))]
@@ -857,7 +858,7 @@
     (l/rw [(if-fails vr)] :at [same-term :goal])
     (l/when [is-ae (= (:type (:msg step)) :append-entries)]
       [(l/rw [(if-holds is-ae)])
-       (l/unfold core/handle-append-entries core/commit-clients core/apply-committed-clients
+       (l/unfold core/handle-append-entries
                  core/append-entries-state)
        l/dsimp
        (l/then l/split (l/try-step l/split) (l/simp [calm]))])
@@ -880,14 +881,14 @@
   lower snapshot-index, and keeps every entry at or above the new snapshot-index."
   [[st RaftState] [idx :i32]]
   (l/given [sorted (log-sorted? (:log st))]
-    (and (= (:role (core/compact! st idx)) (:role st))
-       (= (core/last-index (:log (core/compact! st idx))) (core/last-index (:log st)))
-       (<= (l/int (:snapshot-index st)) (l/int (:snapshot-index (core/compact! st idx))))
+    (and (= (:role (sm/compact! st idx w/apply-command)) (:role st))
+       (= (core/last-index (:log (sm/compact! st idx w/apply-command))) (core/last-index (:log st)))
+       (<= (l/int (:snapshot-index st)) (l/int (:snapshot-index (sm/compact! st idx w/apply-command))))
        (l/forall [e :in (:log st)]
-         (l/implies (<= (l/int (:snapshot-index (core/compact! st idx))) (l/int (:index e)))
-           (l/in? e (:log (core/compact! st idx))))))
+         (l/implies (<= (l/int (:snapshot-index (sm/compact! st idx w/apply-command))) (l/int (:index e)))
+           (l/in? e (:log (sm/compact! st idx w/apply-command))))))
     {:proof
-   [(l/unfold core/compact!)
+   [(l/unfold sm/compact! core/compact!)
     (l/if [c1 (<= idx (:snapshot-index st))]
       [(l/simp [c1]) (l/exact (fn [e e-in _] e-in))]
       (l/if [c2 (< (:commit-index st) idx)]
@@ -955,7 +956,7 @@
                                  (:snapshot-index st))
               :by [(l/unfold core/append-command core/advance-commit core/advance-commit-to)
                    l/dsimp
-                   (l/then l/split (l/simp [core/apply-committed-clients]))])
+                   (l/then l/split l/simp)])
             (l/refine [?_ (by (l/rw [snap-same]) (l/exact (Int/le-refl _))) (fn [e e-in _] ?_)])
             [(l/rw [append-command-log last-index-append-one])
              (l/simp :only [core/entry])
@@ -976,7 +977,7 @@
                                      (:snapshot-index st))
                   :by [(l/unfold core/append-client-entry core/advance-commit core/advance-commit-to)
                        l/dsimp
-                       (l/then l/split (l/simp [core/apply-committed-clients]))])
+                       (l/then l/split l/simp)])
                 (l/refine [?_ (by (l/rw [snap-same]) (l/exact (Int/le-refl _))) (fn [e e-in _] ?_)])
                 [(l/have log-eq (= (:log (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
                                    (conj (:log st) (fresh-entry st step)))
@@ -1024,7 +1025,7 @@
                            (append-entries-keeps st _ (not-own-ae [elect submit submit-c compact nap nrp] ae) same-term))
                          (l/have snap-same (= (:snapshot-index (:state (core/handle-append-entries st (:msg step))))
                                               (:snapshot-index st))
-                           :by [(l/unfold core/handle-append-entries core/commit-clients core/apply-committed-clients
+                           :by [(l/unfold core/handle-append-entries
                                           core/append-entries-state)
                                 l/dsimp (l/then l/split (l/try-step l/split) l/simp)])
                          (l/exact [(by (l/rw [kept]) (l/exact (Int/le-refl _)))
@@ -1039,7 +1040,7 @@
                                              core/advance-commit core/advance-commit-to)
                                    l/dsimp (l/then l/split (l/try-step l/split) (l/try-step l/split)
                                                    (l/try-step l/split) (l/try-step l/split) (l/try-step l/split)
-                                                   (l/try-step l/split) (l/simp [core/apply-committed-clients]))])
+                                                   (l/try-step l/split) l/simp)])
                             (l/exact [(by (l/rw [append-response-log]) (l/exact (Int/le-refl _)))
                                       (by (l/rw [snap-same]) (l/exact (Int/le-refl _)))
                                       (fn [e e-in _] (by (l/rw [append-response-log]) (l/exact e-in)))])]
@@ -1677,7 +1678,7 @@
              (l/have snap-same (= (:snapshot-index (core/append-command st (:command step)))
                                   (:snapshot-index st))
                :by [(l/unfold core/append-command core/advance-commit core/advance-commit-to)
-                    l/dsimp (l/then l/split (l/simp [core/apply-committed-clients]))])
+                    l/dsimp (l/then l/split l/simp)])
              (l/unfold node-snap?)
              (l/rw [snap-same append-command-log])
              (l/refine [snap-ge0 (fn [e e-in] ?_) ?_])
@@ -1697,7 +1698,7 @@
                   (l/have snap-same (= (:snapshot-index (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
                                        (:snapshot-index st))
                     :by [(l/unfold core/append-client-entry core/advance-commit core/advance-commit-to)
-                         l/dsimp (l/then l/split (l/simp [core/apply-committed-clients]))])
+                         l/dsimp (l/then l/split l/simp)])
                   (l/have log-eq (= (:log (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
                                     (conj (:log st) (fresh-entry st step)))
                     :by [(l/have h (= (step-append st step) (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
@@ -1717,7 +1718,7 @@
             [(l/rw [(if-fails submit-c)])
              (l/if [compact (= (:kind step) :compact)]
                [(l/rw [(if-holds compact)])
-                (l/unfold core/compact!)
+                (l/unfold sm/compact! core/compact!)
                 (l/if [c1 (<= (:compact-index step) (:snapshot-index st))]
                   [(l/simp [c1]) (l/exact [snap-ge0 floor has-snap])]
                   (l/if [c2 (< (:commit-index st) (:compact-index step))]
@@ -1758,7 +1759,7 @@
                      [(l/rw [(if-fails vr)])
                       (l/if [ae (= (:type (:msg step)) :append-entries)]
                         [(l/rw [(if-holds ae)])
-                         (l/unfold core/handle-append-entries core/commit-clients core/apply-committed-clients
+                         (l/unfold core/handle-append-entries
                                    core/append-entries-state)
                          l/dsimp
                          (l/if [older (< (:term (:msg step)) (:current-term st))]
@@ -1791,7 +1792,7 @@
                                              core/advance-commit core/advance-commit-to)
                                    l/dsimp (l/then l/split (l/try-step l/split) (l/try-step l/split)
                                                    (l/try-step l/split) (l/try-step l/split) (l/try-step l/split)
-                                                   (l/try-step l/split) (l/simp [core/apply-committed-clients]))])
+                                                   (l/try-step l/split) l/simp)])
                             (l/unfold node-snap?)
                             (l/rw [snap-same append-response-log])
                             (l/exact [snap-ge0 floor has-snap])]

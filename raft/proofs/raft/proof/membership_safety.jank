@@ -25,6 +25,7 @@
   ordered by a committed current-term entry."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
+            [raft.sm :as sm]
             [raft.cluster :as cluster]
             [raft.server :as server]
             [raft.proof.model :refer [Entry Message RaftState]]
@@ -685,12 +686,12 @@
     (dyn-good? net (core/advance-commit s))
     {:proof
    [(l/apply (dyn-good-congr net s _ g))
-    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
-    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
-    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
-    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
-    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]
-    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]]}))
+    [(l/simp [core/advance-commit core/advance-commit-to])]
+    [(l/simp [core/advance-commit core/advance-commit-to])]
+    [(l/simp [core/advance-commit core/advance-commit-to])]
+    [(l/simp [core/advance-commit core/advance-commit-to])]
+    [(l/simp [core/advance-commit core/advance-commit-to])]
+    [(l/simp [core/advance-commit core/advance-commit-to])]]}))
 
 (l/deflemma dyn-good-start-election
   "start-election preserves dyn-good?."
@@ -819,7 +820,7 @@
     (l/simp [subc])
     (l/when [cmp (= (:kind step) :compact)]
       [(l/simp [cmp])
-       (l/unfold core/compact!)
+       (l/unfold sm/compact! core/compact!)
        l/split
        [(l/exact g)]
        [(l/if [miss (= (:index (core/entry-at (:log s) (:compact-index step))) -1)]
@@ -879,7 +880,7 @@
       [(l/simp [vr]) (l/exact (dyn-good-vote-response net s (:msg step) g m-in vr m-to))])
     (l/simp [vr])
     (l/when [ae (= (:type (:msg step)) :append-entries)]
-      [(l/simp [ae core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])
+      [(l/simp [ae core/handle-append-entries core/append-entries-state])
        l/split
        [(l/exact (dyn-good-congr net s _ g rfl rfl rfl rfl rfl rfl))]
        [l/split
@@ -1874,19 +1875,6 @@
 ;; fresh-blocked-dyn, and boot-dyn-inv.
 ;; ---------------------------------------------------------------------------
 
-(defn non-cfg-cmds [xs]
-  (map (fn [e] (:command e)) (filter (fn [e] (not (core/config-entry? e))) xs)))
-(l/defschema non-cfg-cmds [[xs [:vec Entry]]] [:vec :nat])
-
-(l/deflemma non-cfg-cmds-append
-  "non-cfg-cmds distributes over append."
-  [[xs [:vec Entry]] [ys [:vec Entry]]]
-  (= (non-cfg-cmds (concat xs ys))
-     (concat (non-cfg-cmds xs) (non-cfg-cmds ys)))
-  {:proof
-   [(l/unfold non-cfg-cmds)
-    (l/rw [List/filter-append List/map-append])]})
-
 (l/defprop dyn-commit-ok?
   "Full log xs up to position c (a real one) agrees with some G u (u <= t)
   committed at some position j >= c (or u = 0 at position 0)."
@@ -1936,7 +1924,7 @@
 (l/defprop dyn-snaps-ok?
   "Each node's full log L id is contiguous from 0, fits in cap + 1, its live
   log is drop snap-idx of L id, snap-idx <= commit-index, snap-term matches
-  (L id)[snap-idx], and snapshot-commands equals non-cfg-cmds of 1..snap-idx."
+  (L id)[snap-idx], and its snapshot has the store after the entries 1..snap-idx."
   [[cap :nat] [nodes [:vec Node]] [L [:fn :i32 [:vec Entry]]]]
   (l/forall [y :in nodes]
     (and (lm/contig-from? 0 (L (:id (:disk y))))
@@ -1946,8 +1934,8 @@
          (<= (l/int (:snapshot-index (:disk y))) (l/int (:commit-index (:disk y))))
          (= (:log (:disk y)) (List/drop (l/nat (l/int (:snapshot-index (:disk y)))) (L (:id (:disk y)))))
          (= (:snapshot-term (:disk y)) (:term (nth (L (:id (:disk y))) (l/nat (l/int (:snapshot-index (:disk y)))))))
-         (= (:snapshot-commands (:disk y))
-            (non-cfg-cmds (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index (:disk y)))) 1)
+         (= (:snapshot-store (:disk y))
+            (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index (:disk y)))) 1)
                                                   (L (:id (:disk y))))))))))
 
 (l/defprop dyn-peers-ok?
@@ -2004,8 +1992,8 @@
            (< (l/nat (l/int (:last-included-index m))) (l/len (G (:term m))))
            (= (:snapshot-entry m) (nth (G (:term m)) (l/nat (l/int (:last-included-index m)))))
            (= (:last-included-term m) (:term (:snapshot-entry m)))
-           (= (:snapshot-commands m)
-              (non-cfg-cmds (List/drop 1 (List/take (+ (l/nat (l/int (:last-included-index m))) 1)
+           (= (:snapshot-store m)
+              (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:last-included-index m))) 1)
                                                     (G (:term m))))))
            (= (:snapshot-config m)
               (cfg-at init (G (:term m)) (l/nat (l/int (:last-included-index m)))))
@@ -2615,7 +2603,7 @@
                 (by (l/simp [core/new-state]))
                 (by (l/simp [core/new-state]))
                 (by (l/simp [core/new-state core/initial-log core/entry]))
-                (by (l/simp [core/new-state core/initial-log non-cfg-cmds]))])]
+                (by (l/simp [core/new-state core/initial-log s/store-after]))])]
     ;; 7. dyn-peers-ok?
     [(l/intro y hy)
      (l/unfold m/boot-dyn :at hy)
@@ -2950,301 +2938,38 @@
                       (And/right chains) comp
                       y-ok x-ok (Iff/forward Int32/<=-by-value ge)))))])]}))
 
-(l/deflemma filter-range-contig
-  "Filtering a contiguous log starting at snap (which is drop snap L) by
-  (snap < index <= commit) produces drop (snap + 1) (take (commit + 1) L)."
-  (l/forall [xs [:vec Entry] start :nat lo :i32 hi :i32]
-    (l/implies (lm/contig-from? start xs)
-      (l/implies (<= 0 (l/int lo))
-        (l/implies (<= (l/int lo) (l/int hi))
-          (l/implies (<= (+ start (l/len xs)) 2147483647)
-            (l/implies (= start (l/nat (l/int lo)))
-              (= (filter (fn [e] (and (< lo (:index e)) (<= (:index e) hi) (not (core/config-entry? e)))) xs)
-                 (filter (fn [e] (not (core/config-entry? e)))
-                         (List/drop 1 (List/take (+ (- (l/nat (l/int hi)) start) 1) xs))))))))))
-  {:proof
-   [(l/intro xs start lo hi contig lo0 lohi fits st-eq)
-    (l/have aux
-      (l/forall [ys [:vec Entry] s :nat]
-        (l/implies (lm/contig-from? s ys)
-          (l/implies (<= (+ s (l/len ys)) 2147483647)
-            (l/implies (< (l/nat (l/int lo)) s)
-              (= (filter (fn [e] (and (< lo (:index e)) (<= (:index e) hi) (not (core/config-entry? e)))) ys)
-                 (filter (fn [e] (not (core/config-entry? e)))
-                         (List/take (- (+ (l/nat (l/int hi)) 1) s) ys)))))))
-      := (by (l/intro ys)
-             (l/induction ys :ih ih
-               [] [(l/intro s _ _ _) (l/simp)]
-               [a & as]
-               [(l/intro s cys fys slo)
-                (l/have ha := (cys 0 (by l/simp)))
-                (l/simp :at ha)
-                (l/have c-as (lm/contig-from? (+ s 1) as)
-                  := (fn [i hi2] (by (l/have h := (cys (+ i 1) (by (l/simp) l/omega)))
-                                     (l/simp :at h) (l/rw [List/nth-by-lookup]) l/omega)))
-                (l/have f-as (<= (+ (+ s 1) (l/len as)) 2147483647) := (by (l/simp :at fys) l/omega))
-                (l/have a-gt (< lo (:index a)) := (by (l/rw [Int32/less-by-value]) l/omega))
-                (l/if [a-le (<= (:index a) hi)]
-                  [(l/have sle (<= s (l/nat (l/int hi))) := (by (l/have h := (Iff/forward Int32/<=-by-value a-le)) l/omega))
-                   (l/have eq1 (= (- (+ (l/nat (l/int hi)) 1) s) (+ (- (+ (l/nat (l/int hi)) 1) (+ s 1)) 1)) := (by l/omega))
-                   (l/rw [eq1 List/take-succ-cons List/filter-cons List/filter-cons])
-                   (l/if [ce (= (core/config-entry? a) true)]
-                     [(l/rw [(if-fails (by (l/simp [a-gt a-le ce])))
-                             (if-fails (by (l/simp [ce])))])
-                      (l/exact (ih (+ s 1) c-as f-as (by l/omega)))]
-                     [(l/rw [(if-holds (by (l/simp [a-gt a-le ce])))
-                             (if-holds (by (l/simp [ce])))])
-                      (l/rw [(ih (+ s 1) c-as f-as (by l/omega))])])]
-                  [(l/have sgt (< (l/nat (l/int hi)) s) := (by (l/rw [Int32/<=-by-value] :at a-le) l/omega))
-                   (l/have z0 (= (- (+ (l/nat (l/int hi)) 1) s) 0) := (by l/omega))
-                   (l/rw [z0 List/take List/filter-cons])
-                   (l/rw [(if-fails (by (l/simp [a-le])))])
-                   (l/have ih2 := (ih (+ s 1) c-as f-as (by l/omega)))
-                   (l/have z1 (= (- (+ (l/nat (l/int hi)) 1) (+ s 1)) 0) := (by l/omega))
-                   (l/rw [z1 List/take] :at ih2)
-                   (l/exact ih2)])])))
-    (l/cases xs)
-    [(l/simp)]
-    [(l/rename a as)
-     (l/have ha := (contig 0 (by l/simp)))
-     (l/simp :at ha)
-     (l/have a-not-gt (not (< lo (:index a))) := (by (l/rw [Int32/less-by-value]) l/omega))
-     (l/have c-as (lm/contig-from? (+ start 1) as)
-       := (fn [i hi2] (by (l/have h := (contig (+ i 1) (by (l/simp) l/omega)))
-                          (l/simp :at h) (l/rw [List/nth-by-lookup]) l/omega)))
-     (l/have f-as (<= (+ (+ start 1) (l/len as)) 2147483647) := (by (l/simp :at fits) l/omega))
-     (l/rw [List/take-succ-cons List/drop List/filter-cons])
-     (l/rw [(if-fails (by (l/simp [a-not-gt])))])
-     (l/have eq2 (= (- (l/nat (l/int hi)) start) (- (+ (l/nat (l/int hi)) 1) (+ start 1))) := (by l/omega))
-     (l/rw [eq2])
-     (l/exact (aux as (+ start 1) c-as f-as (by l/omega)))]]})
-
-(l/deflemma committed-commands-vec-spec
-  "Under dyn-snaps-ok? and small cap < i32max, committed-commands-vec equals
-  non-cfg-cmds of indices 1..commit-index of L id."
-  [[cap :nat] [nodes [:vec Node]] [L [:fn :i32 [:vec Entry]]] [y Node]]
-  (l/given [
-    small (< cap 2147483647)
-    snaps (dyn-snaps-ok? cap nodes L)
-    y-in (l/in? y nodes)
-    c-lt (< (l/nat (l/int (:commit-index (:disk y)))) (l/len (L (:id (:disk y)))))]
-    (= (core/committed-commands-vec (:disk y))
-     (non-cfg-cmds (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk y)))) 1)
-                                           (L (:id (:disk y)))))))
-    {:proof
-   [(l/obtain [yc ylen ysnap0 ysnap-lt ysnap-le ylog _ ycmds] := (snaps y y-in))
-    (l/unfold core/committed-commands-vec)
-    (l/rw [ylog ycmds])
-    (l/have yc-drop := (lm/drop-contig-from 0 (L (:id (:disk y))) (l/nat (l/int (:snapshot-index (:disk y)))) yc))
-    (l/rw [Nat/zero-add] :at yc-drop)
-    (l/have flt := (filter-range-contig (List/drop (l/nat (l/int (:snapshot-index (:disk y)))) (L (:id (:disk y))))
-                     (l/nat (l/int (:snapshot-index (:disk y))))
-                     (:snapshot-index (:disk y)) (:commit-index (:disk y))
-                     yc-drop ysnap0 ysnap-le
-                     (by (l/rw [List/length-drop]) l/omega) rfl))
-    (l/have flt2 := flt)
-    (l/simp :at flt2)
-    (l/have eq-app (= (concat (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index (:disk y)))) 1) (L (:id (:disk y)))))
-                              (List/drop 1 (List/take (+ (- (l/nat (l/int (:commit-index (:disk y))))
-                                                            (l/nat (l/int (:snapshot-index (:disk y))))) 1)
-                                                      (List/drop (l/nat (l/int (:snapshot-index (:disk y)))) (L (:id (:disk y)))))))
-                      (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk y)))) 1) (L (:id (:disk y))))))
-      := (by (l/apply List/same-lookups-same-list)
-             (l/intro i)
-             (l/have h1 (<= (+ (l/nat (l/int (:snapshot-index (:disk y)))) 1) (l/len (L (:id (:disk y))))) := (by l/omega))
-             (l/have h2 (<= (+ (l/nat (l/int (:commit-index (:disk y)))) 1) (l/len (L (:id (:disk y))))) := (by l/omega))
-             (l/have l1 (= (l/len (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index (:disk y)))) 1) (L (:id (:disk y))))))
-                           (l/nat (l/int (:snapshot-index (:disk y)))))
-               := (by (l/rw [List/length-drop List/length-take]) l/omega))
-             (l/have l2 (= (l/len (List/drop 1 (List/take (+ (- (l/nat (l/int (:commit-index (:disk y))))
-                                                               (l/nat (l/int (:snapshot-index (:disk y))))) 1)
-                                                         (List/drop (l/nat (l/int (:snapshot-index (:disk y)))) (L (:id (:disk y)))))))
-                           (- (l/nat (l/int (:commit-index (:disk y)))) (l/nat (l/int (:snapshot-index (:disk y))))))
-               := (by (l/rw [List/length-drop List/length-take List/length-drop]) l/omega))
-             (l/when [in1 (< i (l/nat (l/int (:snapshot-index (:disk y)))))]
-               (l/rw [(List/lookup-in-first-list (by l/omega))
-                      List/lookup-after-drop List/lookup-after-drop
-                      (List/lookup-after-take (by l/omega))
-                      (List/lookup-after-take (by l/omega))]))
-             (l/if [in2 (< i (l/nat (l/int (:commit-index (:disk y)))))]
-               [(l/rw [(List/lookup-in-second-list (by l/omega))
-                       List/lookup-after-drop List/lookup-after-drop
-                       (List/lookup-after-take (by l/omega))
-                       (List/lookup-after-take (by l/omega))
-                       List/lookup-after-drop])
-                (l/have idx-eq (= (+ (l/nat (l/int (:snapshot-index (:disk y)))) (+ 1 (- i (l/len (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index (:disk y)))) 1) (L (:id (:disk y)))))))))
-                                  (+ 1 i))
-                  := (by l/omega))
-                (l/rw [idx-eq])]
-               (l/rw [(List/lookup-outside (by (l/rw [List/length-append]) l/omega))
-                      (List/lookup-outside (by (l/rw [List/length-drop List/length-take]) l/omega))]))))
-    (l/rw [(<- eq-app) non-cfg-cmds-append])
-    (l/unfold non-cfg-cmds)
-    (l/simp [flt2])]}))
-
-(l/deflemma count-i32-fold
-  "Counting with inc starting at acc <= 2147483647 - len xs adds len xs."
-  (l/forall [xs [:vec :nat] acc :i32]
-    (l/implies (<= 0 (l/int acc))
-      (l/implies (<= (+ (l/nat (l/int acc)) (l/len xs)) 2147483647)
-        (= (l/int (reduce (fn [n _] (inc n)) acc xs))
-           (+ (l/int acc) (l/len xs))))))
-  {:proof
-   [(l/intro xs)
-    (l/induction xs :ih ih
-      [] [(l/intro acc _ _) (l/simp)]
-      [a & as]
-      [(l/intro acc acc0 fits)
-       (l/simp :only [List/foldl List/length-cons])
-       (l/rw [List/length-cons] :at fits)
-       (l/have hinc := (es/succ-to-int acc (by l/omega)))
-       (l/have ih2 := (ih (+ acc 1) (by l/omega) (by l/omega)))
-       l/omega])]})
-
-(l/deflemma count-i32-spec
-  "For a list of length < i32max, (l/int (s/count-i32 xs)) = len xs."
-  [[xs [:vec :nat]]]
-  (l/given [small (<= (l/len xs) 2147483647)]
-    (= (l/int (s/count-i32 xs)) (l/len xs))
-    {:proof
-   [(l/unfold s/count-i32)
-    (l/have h := (count-i32-fold xs 0 (by l/simp) (by (l/simp) l/omega)))
-    (l/simp :at h)
-    (l/exact h)]}))
-
-(l/deflemma len-non-cfg-cmds-le
-  "non-cfg-cmds has length at most the input list length."
-  (l/forall [zs [:vec Entry]] (<= (l/len (non-cfg-cmds zs)) (l/len zs)))
-  {:proof
-   [(l/intro zs)
-    (l/unfold non-cfg-cmds)
-    (l/induction zs :ih ih
-      [] l/simp
-      [a & as]
-      [(l/simp :only [List/filter-cons List/map-cons List/length-cons])
-       (l/if [ce (= (core/config-entry? a) true)]
-         [(l/simp [ce] :at [ih :goal]) l/omega]
-         [(l/simp [ce] :at [ih :goal]) l/omega])])]})
-
-(l/deflemma i32-min-comm
-  "min on Int32 is commutative."
-  [[a :i32] [b :i32]]
-  (= (min a b) (min b a))
-  {:proof
-   [(l/rw [Int32/min-def Int32/min-def])
-    (l/if [m1 (<= a b)]
-      (l/if [m2 (<= b a)]
-        [(l/have h1 := (Iff/forward Int32/<=-by-value m1))
-         (l/have h2 := (Iff/forward Int32/<=-by-value m2))
-         (l/have eq (= a b) := (Iff/forward Int32/same-by-value (by l/omega)))
-         (l/rw [(if-holds m1) (if-holds m2) eq])]
-        (l/rw [(if-holds m1) (if-fails m2)]))
-      [(l/have m2 (<= b a) := (by (l/rw [Int32/<=-by-value] :at [m1 :goal]) l/omega))
-       (l/rw [(if-fails m1) (if-holds m2)])])]})
-
-(l/deflemma dyn-commands-agree-of
-  "Under dyn-inv? (cap < i32max), m/dyn-commands-agree? holds (Dynamic Committed
-  Commands Safety)."
+(l/deflemma dyn-same-stores-of
+  "Under dyn-inv?, two nodes that committed as much have the same store."
   [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
-  (l/given [small (< cap 2147483647) inv (dyn-inv? universe init cap nodes G lid L)]
-    (= (m/dyn-commands-agree? nodes) true)
+  (l/given [inv (dyn-inv? universe init cap nodes G lid L)]
+    (= (s/same-stores? nodes w/apply-command) true)
     {:proof
    [(l/obtain [[_ all-ok] gh _ _ chains snaps _ _ _ _ _ comp _ _ _ commit-oks _] := inv)
-    (l/unfold m/dyn-commands-agree?)
-    (l/apply l/reduce-true)
-    (l/intro x x-in)
-    l/dsimp
-    (l/rw [(if-holds rfl)])
-    (l/apply l/reduce-true)
-    (l/intro y y-in)
-    (l/have xmd (= (:mem x) (:disk x)) := (And/left (And/left (all-ok x x-in))))
-    (l/have ymd (= (:mem y) (:disk y)) := (And/left (And/left (all-ok y y-in))))
-    (l/rw [(if-holds rfl) xmd ymd])
-    (l/have x-ok := (commit-oks x x-in))
-    (l/have y-ok := (commit-oks y y-in))
-    (l/obtain [_ xlen _ _ _ _ _ _] := (snaps x x-in))
-    (l/obtain [_ ylen _ _ _ _ _ _] := (snaps y y-in))
-    (l/have xc-lt (< (l/nat (l/int (:commit-index (:disk x)))) (l/len (L (:id (:disk x)))))
-      := (by (l/obtain [_ [_ [_ [_ _ [lt _] _]]]] := x-ok) (l/exact lt)))
-    (l/have yc-lt (< (l/nat (l/int (:commit-index (:disk y)))) (l/len (L (:id (:disk y)))))
-      := (by (l/obtain [_ [_ [_ [_ _ [lt _] _]]]] := y-ok) (l/exact lt)))
-    (l/have cx-eq := (committed-commands-vec-spec cap nodes L x small snaps x-in xc-lt))
-    (l/have cy-eq := (committed-commands-vec-spec cap nodes L y small snaps y-in yc-lt))
-    (l/rw [cx-eq cy-eq])
-    ;; Helper: if prefix1 is a prefix of prefix2 (len <= cap < i32max), then take (min len1 len2) of both are equal!
-    (l/have pref-eq
-      (l/forall [a [:vec :nat] b [:vec :nat]]
-        (l/implies (<= (l/len a) cap) (<= (l/len b) cap)
-          (l/implies (l/exists [r [:vec :nat]] (= b (concat a r)))
-            (= (List/take (l/nat (l/int (min (s/count-i32 a) (s/count-i32 b)))) a)
-               (List/take (l/nat (l/int (min (s/count-i32 a) (s/count-i32 b)))) b)))))
-      := (fn [a b al bl [r hb]]
-           (by (l/have la := (count-i32-spec a (by l/omega)))
-               (l/have lb := (count-i32-spec b (by l/omega)))
-               (l/have le-ab (<= (s/count-i32 a) (s/count-i32 b))
-                 := (by (l/rw [Int32/<=-by-value la lb hb List/length-append]) l/omega))
-               (l/have is-min (= (min (s/count-i32 a) (s/count-i32 b)) (s/count-i32 a))
-                 := (by (l/rw [Int32/min-def]) (l/simp [le-ab])))
-               (l/rw [is-min hb])
-               (l/have na (= (l/nat (l/int (s/count-i32 a))) (l/len a)) := (by l/omega))
-               (l/rw [na List/take-length])
-               (l/apply List/same-lookups-same-list)
-               (l/intro i)
-               (l/if [ilt (< i (l/len a))]
-                 (l/rw [(List/lookup-after-take ilt) (List/lookup-in-first-list ilt)])
-                 (l/rw [(List/lookup-outside (by l/omega))
-                        (List/lookup-outside (by (l/rw [List/length-take List/length-append]) l/omega))])))))
-    (l/have lx-le (<= (l/len (non-cfg-cmds (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk x)))) 1) (L (:id (:disk x))))))) cap)
-      := (by (l/have h := (len-non-cfg-cmds-le (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk x)))) 1) (L (:id (:disk x)))))))
-             (l/rw [List/length-drop List/length-take] :at h) l/omega))
-    (l/have ly-le (<= (l/len (non-cfg-cmds (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk y)))) 1) (L (:id (:disk y))))))) cap)
-      := (by (l/have h := (len-non-cfg-cmds-le (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk y)))) 1) (L (:id (:disk y)))))))
-             (l/rw [List/length-drop List/length-take] :at h) l/omega))
-    (l/have agree-prefix-cmds
-      (l/forall [xs [:vec Entry] ys [:vec Entry] c1 :nat c2 :nat]
-        (l/implies (<= c1 c2) (< c2 (l/len ys)) (cm/agree-to? xs ys c1)
-          (l/exists [r [:vec :nat]]
-            (= (non-cfg-cmds (List/drop 1 (List/take (+ c2 1) ys)))
-               (concat (non-cfg-cmds (List/drop 1 (List/take (+ c1 1) xs))) r)))))
-      := (fn [xs ys c1 c2 le c2lt [c1x c1y same]]
-           (by (l/have tk (= (List/take (+ c2 1) ys)
-                             (concat (List/take (+ c1 1) xs) (List/drop (+ c1 1) (List/take (+ c2 1) ys))))
-                 := (by (l/apply List/same-lookups-same-list)
-                        (l/intro i)
-                        (l/when [i1 (< i (+ c1 1))]
-                          [(l/rw [(List/lookup-after-take (by l/omega))
-                                  (List/lookup-in-first-list (by (l/rw [List/length-take]) l/omega))
-                                  (List/lookup-after-take i1)])
-                           (l/have hs := (same i (by l/omega)))
-                           (l/rw [List/nth-by-lookup List/nth-by-lookup
-                                  (List/lookup-inside (by l/omega))
-                                  (List/lookup-inside (by l/omega))] :at hs)
-                           (l/simp :at hs)
-                           (l/rw [(List/lookup-inside (by l/omega))
-                                  (List/lookup-inside (by l/omega)) hs])])
-                        (l/if [i2 (< i (+ c2 1))]
-                          [(l/rw [(List/lookup-after-take i2)
-                                  (List/lookup-in-second-list (by (l/rw [List/length-take]) l/omega))
-                                  List/lookup-after-drop
-                                  (List/lookup-after-take (by (l/rw [List/length-take]) l/omega))])
-                           (l/have eqi (= (+ (+ c1 1) (- i (l/len (List/take (+ c1 1) xs)))) i)
-                             := (by (l/rw [List/length-take]) l/omega))
-                           (l/rw [eqi])]
-                          (l/rw [(List/lookup-outside (by (l/rw [List/length-take]) l/omega))
-                                 (List/lookup-outside (by (l/rw [List/length-append List/length-drop List/length-take List/length-take]) l/omega))]))))
-               (l/rw [tk (List/drop-in-first-list (by (l/rw [List/length-take]) l/omega)) non-cfg-cmds-append])
-               (l/exact [_ rfl]))))
-    (l/simp :only [decide-eq-true-eq])
-    (l/if [le (<= (l/int (:commit-index (:disk x))) (l/int (:commit-index (:disk y))))]
-      [(l/have ag := (dyn-commits-meet init nodes G lid _ _ _ _ _ _ (And/left gh)
-                       (And/right chains) comp x-ok y-ok le))
-       (l/exact (pref-eq _ _ lx-le ly-le (agree-prefix-cmds _ _ _ _ (by l/omega) yc-lt ag)))]
-      [(l/have ag := (dyn-commits-meet init nodes G lid _ _ _ _ _ _ (And/left gh)
-                       (And/right chains) comp y-ok x-ok (by l/omega)))
-       (l/have heq := (pref-eq _ _ ly-le lx-le (agree-prefix-cmds _ _ _ _ (by l/omega) xc-lt ag)))
-       (l/rw [(i32-min-comm (s/count-i32 (non-cfg-cmds (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk x)))) 1) (L (:id (:disk x)))))))
-                            (s/count-i32 (non-cfg-cmds (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk y)))) 1) (L (:id (:disk y))))))))])
-       (l/exact (Eq/symm heq))])]}))
+    (l/have stores
+      (l/forall [x :in nodes]
+        (= (sm/committed-store (:mem x) w/apply-command)
+           (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk x)))) 1)
+                                                  (L (:id (:disk x))))))))
+      := (fn [x x-in]
+           (by (l/have mem-is-disk (= (:mem x) (:disk x)) := (And/left (And/left (all-ok x x-in))))
+               (l/rw [mem-is-disk])
+               (l/obtain [contig _ snap-real _ snap-le log-is _ store-is] := (snaps x x-in))
+               (l/obtain [_ [_ [_ [_ _ [small _] _]]]] := (commit-oks x x-in))
+               (l/exact (cm/committed-store-of-full (:disk x) (L (:id (:disk x)))
+                          contig snap-real snap-le small log-is store-is)))))
+    (l/simp :only [s/same-stores? List/every-iff-each])
+    (l/intro x x-in y y-in)
+    (l/rw [(stores x x-in) (stores y y-in)])
+    (l/have x-mem (= (:mem x) (:disk x)) := (And/left (And/left (all-ok x x-in))))
+    (l/have y-mem (= (:mem y) (:disk y)) := (And/left (And/left (all-ok y y-in))))
+    (l/rw [x-mem y-mem])
+    (l/if [same (= (:commit-index (:disk x)) (:commit-index (:disk y)))]
+      [(l/have agree := (dyn-commits-meet init nodes G lid _ _ _ _ _ _ (And/left gh)
+                          (And/right chains) comp (commit-oks x x-in) (commit-oks y y-in)
+                          (by (l/rw [same]) (l/exact (Int/le-refl _)))))
+       (l/rw [(cm/take-eq-of-agree _ _ _ agree) same])
+       l/simp]
+      (l/simp [same]))]}))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 4C: Dynamic Step Preservation (dyn-mv-inv).
@@ -4024,7 +3749,7 @@
        (= (:log (es/handled-state d step)) (conj (:log d) (dyn-fresh-entry d step)))
        (= (:snapshot-index (es/handled-state d step)) (:snapshot-index d))
        (= (:snapshot-term (es/handled-state d step)) (:snapshot-term d))
-       (= (:snapshot-commands (es/handled-state d step)) (:snapshot-commands d))
+       (= (:snapshot-store (es/handled-state d step)) (:snapshot-store d))
        (= (:snapshot-config (es/handled-state d step)) (:snapshot-config d))
        (= (dyn-full-step G full d step) (conj full (dyn-fresh-entry d step)))
        (= (:term (dyn-fresh-entry d step)) (:current-term d))
@@ -4071,10 +3796,10 @@
       (l/forall [s RaftState]
         (and (= (:snapshot-index (core/advance-commit s)) (:snapshot-index s))
              (= (:snapshot-term (core/advance-commit s)) (:snapshot-term s))
-             (= (:snapshot-commands (core/advance-commit s)) (:snapshot-commands s))
+             (= (:snapshot-store (core/advance-commit s)) (:snapshot-store s))
              (= (:snapshot-config (core/advance-commit s)) (:snapshot-config s))))
-      := (fn [s] (by (l/unfold core/advance-commit core/advance-commit-to core/apply-committed-clients)
-                     l/dsimp (l/split) [(l/simp)] [(l/split) [(l/simp)] [(l/simp)]])))
+      := (fn [s] (by (l/unfold core/advance-commit core/advance-commit-to)
+                     l/dsimp (l/then l/split l/simp))))
     (l/obtain (or [k ld] rest) := app)
     ;; 1. :submit
     [(l/simp [es/handled-state dyn-full-step dyn-fresh-entry k ld core/append-command
@@ -4142,7 +3867,7 @@
              (= (:commit-index s2) (:commit-index st))
              (= (:snapshot-index s2) (:snapshot-index st))
              (= (:snapshot-term s2) (:snapshot-term st))
-             (= (:snapshot-commands s2) (:snapshot-commands st))
+             (= (:snapshot-store s2) (:snapshot-store st))
              (= (:snapshot-config s2) (:snapshot-config st))
              (= (:peers s2) (:peers st))
              (= (dyn-full-step G full st step) full))
@@ -4154,7 +3879,7 @@
              (= (:peers s2) (:peers st))
              (= (:snapshot-index s2) (:snapshot-index st))
              (= (:snapshot-term s2) (:snapshot-term st))
-             (= (:snapshot-commands s2) (:snapshot-commands st))
+             (= (:snapshot-store s2) (:snapshot-store st))
              (= (:snapshot-config s2) (:snapshot-config st))
              (= (dyn-full-step G full st step) full)
              (l/exists [sb RaftState]
@@ -4166,7 +3891,7 @@
                     (= (:match sb) (:match s2)))))
         (dyn-appending? st step)
         (and (= (:kind step) :compact)
-             (= s2 (core/compact! st (:compact-index step)))
+             (= s2 (sm/compact! st (:compact-index step) w/apply-command))
              (= (dyn-full-step G full st step) full))
         (and (cs/delivered? step)
              (= (:type (:msg step)) :append-entries)
@@ -4230,7 +3955,7 @@
     (l/when [ae (= (:type (:msg step)) :append-entries)]
       [(l/when [older (< (:term (:msg step)) (:current-term st))]
          (l/exact (Or/left (by (l/simp [es/handled-state dyn-full-step tk sub subc cmp ap rp rv vr ae older
-                                        core/handle-append-entries core/commit-clients core/apply-committed-clients
+                                        core/handle-append-entries
                                         core/append-entries-state])
                                (l/intro le) l/omega))))
        (l/have ge (<= (:current-term st) (:term (:msg step))) := (by l/omega))
@@ -4240,44 +3965,44 @@
          [(l/obtain [found same] := ok)
           (l/refine (Or/right (Or/right (Or/right (Or/right (Or/left [del ae ?_ ?_ ?_ ?_ ?_]))))))
           [(l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae older found same
-                    core/handle-append-entries core/commit-clients core/apply-committed-clients
+                    core/handle-append-entries
                     core/append-entries-state])]
           [(l/unfold cm/merged?)
            (l/refine [ge found same
                       (by (l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae older found same
-                                   core/handle-append-entries core/commit-clients core/apply-committed-clients
+                                   core/handle-append-entries
                                    core/append-entries-state]))
                       (by (l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae older found same
-                                   core/handle-append-entries core/commit-clients core/apply-committed-clients
+                                   core/handle-append-entries
                                    core/append-entries-state]))
                       (by (l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae older found same
-                                   core/handle-append-entries core/commit-clients core/apply-committed-clients
+                                   core/handle-append-entries
                                    core/append-entries-state]))
                       (by (l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae older found same
-                                   core/handle-append-entries core/commit-clients core/apply-committed-clients
+                                   core/handle-append-entries
                                    core/append-entries-state]))
                       (by (l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae older found same
-                                   core/handle-append-entries core/commit-clients core/apply-committed-clients
+                                   core/handle-append-entries
                                    core/append-entries-state]))
                       (by (l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae older found same
-                                   core/handle-append-entries core/commit-clients core/apply-committed-clients
+                                   core/handle-append-entries
                                    core/append-entries-state]))])]
           [(l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae older found same
-                    core/handle-append-entries core/commit-clients core/apply-committed-clients
+                    core/handle-append-entries
                     core/append-entries-state])]
           [(l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae older found same
-                    core/handle-append-entries core/commit-clients core/apply-committed-clients
+                    core/handle-append-entries
                     core/append-entries-state])]
           [(l/simp [dyn-full-step tk sub subc cmp ap rp ae ge found same])]]
          (l/exact (Or/left (by (l/if [miss (= (:index (core/entry-at (:log st) (:prev-log-index (:msg step)))) -1)]
                                 (l/simp [es/handled-state dyn-full-step tk sub subc cmp ap rp rv vr ae older miss
-                                         core/handle-append-entries core/commit-clients core/apply-committed-clients
+                                         core/handle-append-entries
                                          core/append-entries-state])
                                 [(l/have diff (not= (:term (core/entry-at (:log st) (:prev-log-index (:msg step))))
                                                     (:prev-log-term (:msg step)))
                                    := (fn [eq] (ok [miss eq])))
                                  (l/simp [es/handled-state dyn-full-step tk sub subc cmp ap rp rv vr ae older miss diff
-                                          core/handle-append-entries core/commit-clients core/apply-committed-clients
+                                          core/handle-append-entries
                                           core/append-entries-state])])))))])
     (l/when [ar (= (:type (:msg step)) :append-entries-response)]
       [(l/when [newer (< (:current-term st) (:term (:msg step)))]
@@ -4293,10 +4018,10 @@
             (l/forall [s RaftState]
               (and (= (:snapshot-index (core/advance-commit s)) (:snapshot-index s))
                    (= (:snapshot-term (core/advance-commit s)) (:snapshot-term s))
-                   (= (:snapshot-commands (core/advance-commit s)) (:snapshot-commands s))
+                   (= (:snapshot-store (core/advance-commit s)) (:snapshot-store s))
                    (= (:snapshot-config (core/advance-commit s)) (:snapshot-config s))))
-            := (fn [s] (by (l/unfold core/advance-commit core/advance-commit-to core/apply-committed-clients)
-                           l/dsimp (l/split) [(l/simp)] [(l/split) [(l/simp)] [(l/simp)]])))
+            := (fn [s] (by (l/unfold core/advance-commit core/advance-commit-to)
+                           l/dsimp (l/then l/split l/simp))))
           (l/refine (Or/right (Or/left [del ar ld ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_])))
           [(l/simp [es/handled-state tk sub subc cmp ap rp rv vr ae ar newer ld same-t mem suc gt
                     core/handle-append-response core/append-response-state cs/advance-commit-fields])]
@@ -4511,7 +4236,7 @@
                 (l/exact is-vr)
                 [(l/simp [es/handled-state ntk nsub nsubc ncmp nap nrp nrv is-vr] :at leader)
                  (l/when [ae (= (:type (:msg step)) :append-entries)]
-                   [(l/simp [ae core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state] :at leader)
+                   [(l/simp [ae core/handle-append-entries core/append-entries-state] :at leader)
                     (l/if [old (< (:term (:msg step)) (:current-term st))]
                       [(l/simp [old] :at leader) (l/exact (absurd leader nld))]
                       (l/simp [old] :at leader))])
@@ -5411,7 +5136,7 @@
             [(l/have h (= (es/handled-state (:disk x) step) (:disk x)) := (by (l/simp [es/handled-state tk sub subc was nr])))
              (l/rw [h] :at [lift-old :goal]) (l/exact [nd lift-old])]))
         (l/when [cmp (= (:kind step) :compact)]
-          [(l/have eq-c (= (es/handled-state (:disk x) step) (core/compact! (:disk x) (:compact-index step)))
+          [(l/have eq-c (= (es/handled-state (:disk x) step) (sm/compact! (:disk x) (:compact-index step) w/apply-command))
              := (by (l/simp [es/handled-state tk sub subc cmp])))
            (l/obtain [_ _ _ _ eq-p] := (cs/compact-keeps (:disk x) (:compact-index step)))
            (l/obtain [_ eq-m] := (cm/compact-commit-match (:disk x) (:compact-index step)))
@@ -5546,8 +5271,8 @@
                       (l/simp [rv vr core/handle-vote-response core/vote-response-state core/vote-response-eligible? core/step-down was]))
                     (l/when [ae (= (:type (:msg step)) :append-entries)]
                       (l/if [old (< (:term (:msg step)) (:current-term (:disk x)))]
-                        (l/simp [rv vr ae old core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])
-                        (l/simp [rv vr ae old core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state] :at y-ld)))
+                        (l/simp [rv vr ae old core/handle-append-entries core/append-entries-state])
+                        (l/simp [rv vr ae old core/handle-append-entries core/append-entries-state] :at y-ld)))
                     (l/if [is (= (:type (:msg step)) :install-snapshot)]
                       (l/if [old (< (:term (:msg step)) (:current-term (:disk x)))]
                         (l/simp [rv vr ae is old core/handle-install-snapshot core/install-snapshot-state])
@@ -5778,22 +5503,22 @@
      ;; 4. :compact
      [(l/rw [fs eq-c])
       (l/when [c1 (<= (:compact-index step) (:snapshot-index (:disk x)))]
-        [(l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x)) :by [(l/simp [core/compact! c1])])
+        [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x)) :by [(l/simp [sm/compact! core/compact! c1])])
          (l/rw [no-op]) (l/exact [x-contig (by l/omega) x-snap-real x-snap-small x-snap-le x-log x-sterm x-cmds])])
       (l/when [c2 (< (:commit-index (:disk x)) (:compact-index step))]
-        [(l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x)) :by [(l/simp [core/compact! c1 c2])])
+        [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x)) :by [(l/simp [sm/compact! core/compact! c1 c2])])
          (l/rw [no-op]) (l/exact [x-contig (by l/omega) x-snap-real x-snap-small x-snap-le x-log x-sterm x-cmds])])
       (l/when [miss (= (:index (core/entry-at (:log (:disk x)) (:compact-index step))) -1)]
-        [(l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x)) :by [(l/simp [core/compact! c1 c2 miss])])
+        [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x)) :by [(l/simp [sm/compact! core/compact! c1 c2 miss])])
          (l/rw [no-op]) (l/exact [x-contig (by l/omega) x-snap-real x-snap-small x-snap-le x-log x-sterm x-cmds])])
       (l/if [emp (= (core/active-config (:snapshot-config (:disk x))
                       (filter (fn [z] (and (< (:snapshot-index (:disk x)) (:index z)) (<= (:index z) (:compact-index step)))) (:log (:disk x))))
                     [])]
         [(l/simp :at emp)
-         (l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x)) :by [(l/simp [core/compact! c1 c2 miss emp])])
+         (l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x)) :by [(l/simp [sm/compact! core/compact! c1 c2 miss emp])])
          (l/rw [no-op]) (l/exact [x-contig (by l/omega) x-snap-real x-snap-small x-snap-le x-log x-sterm x-cmds])]
         [(l/simp :at emp)
-         (l/unfold core/compact!)
+         (l/unfold sm/compact! core/compact!)
          (l/simp :only [c1 c2 miss ite-false])
          (l/rw [(if-fails (by (l/simp [emp])))])
          l/dsimp
@@ -5816,33 +5541,9 @@
           (l/rw [sum-eq])]
          [(l/rw [x-log ea-eq idx-at])]
          [(l/rw [x-log x-cmds])
-          (l/rw [(cm/filter-between-drop-take _ (l/nat (l/int (:snapshot-index (:disk x))))
-                   (+ (l/nat (l/int (:snapshot-index (:disk x)))) 1)
-                   (+ (l/nat (l/int (:compact-index step))) 1)
-                   _ dc (by l/omega)
-                   (fn [z _]
-                     [(fn [h]
-                        (by (l/if [gt (< (:snapshot-index (:disk x)) (:index z))]
-                              [(l/simp [gt] :at h)
-                               (l/have h1 := (Iff/forward Int32/less-by-value gt))
-                               (l/have h2 := (Iff/forward Int32/<=-by-value h))
-                               (l/exact [(by l/omega) (by l/omega)])]
-                              (l/simp [gt] :at h))))
-                      (fn [lo hi]
-                        (by (l/have gt (< (:snapshot-index (:disk x)) (:index z))
-                              := (Iff/backward Int32/less-by-value (by l/omega)))
-                            (l/have le (<= (:index z) (:compact-index step))
-                              := (Iff/backward Int32/<=-by-value (by l/omega)))
-                            (l/simp [gt le])))]))])
-          (l/have d1 (= (- (+ (l/nat (l/int (:snapshot-index (:disk x)))) 1)
-                           (l/nat (l/int (:snapshot-index (:disk x))))) 1) :by [l/omega])
-          (l/rw [d1 (<- (cm/drop-take-eq (L (:id (:disk x))) (l/nat (l/int (:snapshot-index (:disk x))))
-                                         (+ (l/nat (l/int (:compact-index step))) 1)))
-                 List/drop-drop])
-          (l/unfold non-cfg-cmds)
-          (l/rw [(<- List/map-append) (<- List/filter-append)
-                 (cm/take-drop-slice (L (:id (:disk x))) (l/nat (l/int (:snapshot-index (:disk x))))
-                                     (l/nat (l/int (:compact-index step))) (by l/omega) (by l/omega))])]])]
+          (l/refine (Eq/trans ?_ (cm/store-further (L (:id (:disk x))) (:snapshot-index (:disk x)) (:compact-index step)
+                                      x-contig x-snap-real (by l/omega) (by l/omega))))
+          l/simp]])]
      (l/obtain (or [del is-ae _ merged _ _ fs] [del is-snap _ inst _ _ fs]) := rest)
      ;; 5. :append-entries merged
      [(l/rw [fs])
@@ -6268,7 +5969,7 @@
                    (l/when [vr (= (:type (:msg step)) :request-vote-response)]
                      (l/simp [rv vr core/handle-vote-response core/vote-response-state core/vote-response-eligible? core/step-down was-f] :at is-f))
                    (l/when [ae (= (:type (:msg step)) :append-entries)]
-                     (l/simp [rv vr ae core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state was-f] :at is-f))
+                     (l/simp [rv vr ae core/handle-append-entries core/append-entries-state was-f] :at is-f))
                    (l/when [ar (= (:type (:msg step)) :append-entries-response)]
                      (l/simp [rv vr ae ar core/handle-append-response core/append-response-state was-f] :at is-f))
                    (l/if [is (= (:type (:msg step)) :install-snapshot)]
@@ -6347,19 +6048,19 @@
      ;; 4. :compact
      [(l/rw [fs eq-c] :at [s2-snap :goal])
       (l/when [c1 (<= (:compact-index step) (:snapshot-index (:disk x)))]
-        [(l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x)) :by [(l/simp [core/compact! c1])])
+        [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x)) :by [(l/simp [sm/compact! core/compact! c1])])
          (l/rw [no-op]) (l/exact [x-ac x-sc x-fof x-ne])])
       (l/when [c2 (< (:commit-index (:disk x)) (:compact-index step))]
-        [(l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x)) :by [(l/simp [core/compact! c1 c2])])
+        [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x)) :by [(l/simp [sm/compact! core/compact! c1 c2])])
          (l/rw [no-op]) (l/exact [x-ac x-sc x-fof x-ne])])
       (l/when [miss (= (:index (core/entry-at (:log (:disk x)) (:compact-index step))) -1)]
-        [(l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x)) :by [(l/simp [core/compact! c1 c2 miss])])
+        [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x)) :by [(l/simp [sm/compact! core/compact! c1 c2 miss])])
          (l/rw [no-op]) (l/exact [x-ac x-sc x-fof x-ne])])
       (l/if [emp (= (core/active-config (:snapshot-config (:disk x))
                       (filter (fn [z] (and (< (:snapshot-index (:disk x)) (:index z)) (<= (:index z) (:compact-index step)))) (:log (:disk x))))
                     [])]
         [(l/simp :at emp)
-         (l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x)) :by [(l/simp [core/compact! c1 c2 miss emp])])
+         (l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x)) :by [(l/simp [sm/compact! core/compact! c1 c2 miss emp])])
          (l/rw [no-op]) (l/exact [x-ac x-sc x-fof x-ne])]
         [(l/have emp-raw := emp)
          (l/simp :at emp)
@@ -6396,21 +6097,21 @@
                   (l/rw [d1 (<- (cm/drop-take-eq (L (:id (:disk x))) (l/nat (l/int (:snapshot-index (:disk x))))
                                                  (+ (l/nat (l/int (:compact-index step))) 1)))
                          List/drop-drop])))
-         (l/have sc-eq-raw (= (:snapshot-config (core/compact! (:disk x) (:compact-index step)))
+         (l/have sc-eq-raw (= (:snapshot-config (sm/compact! (:disk x) (:compact-index step) w/apply-command))
                               (core/active-config (:snapshot-config (:disk x))
                                 (List/drop (+ (l/nat (l/int (:snapshot-index (:disk x)))) 1)
                                            (List/take (+ (l/nat (l/int (:compact-index step))) 1) (L (:id (:disk x)))))))
-           := (by (l/rw [(<- newly-eq)]) (l/simp [core/compact! c1 c2 miss emp])))
-         (l/have si-eq-raw (= (:snapshot-index (core/compact! (:disk x) (:compact-index step))) (:compact-index step))
-           := (by (l/simp [core/compact! c1 c2 miss emp])))
+           := (by (l/rw [(<- newly-eq)]) (l/simp [sm/compact! core/compact! c1 c2 miss emp])))
+         (l/have si-eq-raw (= (:snapshot-index (sm/compact! (:disk x) (:compact-index step) w/apply-command)) (:compact-index step))
+           := (by (l/simp [sm/compact! core/compact! c1 c2 miss emp])))
          (l/obtain [_ _ _ role-eq peers-eq] := (cs/compact-keeps (:disk x) (:compact-index step)))
          (l/rw [si-eq-raw] :at s2-log)
          (l/rw [si-eq-raw] :at s2-sl)
          (l/have all-v := (chain-cfg-entries-valid init cap nodes G lid (L (:id (:disk x))) gh ((And/left chains) x x-in)))
          (l/have sc2-ok
-           (and (= (:snapshot-config (core/compact! (:disk x) (:compact-index step)))
+           (and (= (:snapshot-config (sm/compact! (:disk x) (:compact-index step) w/apply-command))
                    (cfg-at init (L (:id (:disk x))) (l/nat (l/int (:compact-index step)))))
-                (valid-cfg? (:snapshot-config (core/compact! (:disk x) (:compact-index step)))))
+                (valid-cfg? (:snapshot-config (sm/compact! (:disk x) (:compact-index step) w/apply-command))))
            := (by (l/rw [sc-eq-raw])
                   (l/obtain (or [sc0 _] [sc-cfg sc-val]) := x-sc)
                   ;; Was standby (sc = []), yet emp is false -> newly MUST contain a config entry!
@@ -7618,7 +7319,7 @@
                       (core/entry-at (:log (es/handled-state (:disk x) step))
                                      (:snapshot-index (es/handled-state (:disk x) step))))
         :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
-      (l/have m-cmds (= (:snapshot-commands m) (:snapshot-commands (es/handled-state (:disk x) step)))
+      (l/have m-cmds (= (:snapshot-store m) (:snapshot-store (es/handled-state (:disk x) step)))
         :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
       (l/have m-sc (= (:snapshot-config m) (:snapshot-config (es/handled-state (:disk x) step)))
         :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])

@@ -3,7 +3,8 @@
   - Length-prefixed binary TLV RPC server/client over raft.tcp + raft.bin
   - Structured NotLeader(leader-hint, term) rejection + bounded redirect client
   - Proposal backpressure & per-peer inflight AppendEntries window
-  - Bounded TTL + capacity-capped client deduplication session table.
+  - A client's write is done once, however often it is sent (raft.sm): a client asks
+    one thing at a time, with request ids that go up.
   - A write is answered once it is committed, and a read index once a majority
     of the peers answered that they know no newer leader: until then the
     request waits in the `:waits` of the rpc-state.
@@ -16,65 +17,6 @@
 
 ;; Defined in raft.tcp: declared here too, since each module compiles on its own ahead of time.
 (cpp/raw "extern \"C\" long raft_tcp_now_ms();")
-
-;; ---------------------------------------------------------------------------
-;; Pure, Lean-proved Bounded Session Deduplication Table (TTL + Capacity GC)
-;; ---------------------------------------------------------------------------
-
-(defn make-session [client-id request-id result ts-ms]
-  {:client-id client-id
-   :request-id request-id
-   :result result
-   :ts-ms ts-ms})
-
-(defn session-fresh?
-  "True iff session entry is still within `ttl-ms` of `now-ms`."
-  [entry now-ms ttl-ms]
-  (and (>= ttl-ms 0)
-       (<= now-ms (+ (:ts-ms entry) ttl-ms))))
-
-(defn drop-oldest-to-cap
-  "Keep at most `max-sessions` newest entries from an ordered vector."
-  [entries max-sessions]
-  (let [n (count entries)]
-    (cond
-      (<= max-sessions 0) []
-      (<= n max-sessions) entries
-      :else (vec (drop (- n max-sessions) entries)))))
-
-(defn prune-client-sessions
-  "Evict all sessions older than `ttl-ms` and bound the remaining table to
-  at most `max-sessions` newest entries."
-  [entries now-ms ttl-ms max-sessions]
-  (let [fresh (vec (filter (fn [e] (session-fresh? e now-ms ttl-ms)) entries))]
-    (drop-oldest-to-cap fresh max-sessions)))
-
-(defn make-lookup-res [found result]
-  {:found found :result result})
-
-(defn lookup-client-session
-  "Look up an active (within-TTL) cached response for `(client-id, request-id)`."
-  [entries client-id request-id now-ms ttl-ms]
-  (reduce (fn [acc e]
-            (if (and (= (:client-id e) client-id)
-                     (= (:request-id e) request-id)
-                     (session-fresh? e now-ms ttl-ms))
-              (make-lookup-res true (:result e))
-              acc))
-          (make-lookup-res false 0)
-          entries))
-
-(defn record-client-session
-  "Record `(client-id, request-id) -> result` at `now-ms`, evicting expired
-  entries and keeping total size <= max-sessions."
-  [entries client-id request-id result now-ms ttl-ms max-sessions]
-  (let [fresh (vec (filter (fn [e]
-                             (and (session-fresh? e now-ms ttl-ms)
-                                  (not (and (= (:client-id e) client-id)
-                                            (= (:request-id e) request-id)))))
-                           entries))
-        appended (conj fresh (make-session client-id request-id result now-ms))]
-    (drop-oldest-to-cap appended max-sessions)))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure, Lean-proved Proposal Backpressure & Per-Peer Inflight Window
@@ -244,32 +186,17 @@
           0
           log))
 
-(defn request-index
-  "Where a request just taken is in the log: a client's by its ids, whenever it
-  was appended, and one without them at the end. So is one that only the
-  snapshot has: it was committed, and waits for the rest of the log."
-  [log client-id request-id]
-  (let [i (if (> client-id 0)
-            (log-request-index log client-id request-id)
-            0)]
-    (if (> i 0)
-      i
-      (core/last-index log))))
-
 ;; ---------------------------------------------------------------------------
 ;; Live Client/Admin RPC Server & Auto-Redirecting Client
 ;; ---------------------------------------------------------------------------
 
 (defn new-rpc-state [opts]
-  {:sessions (atom [])
-   :waits (atom [])
+  {:waits (atom [])
    :read-seq (atom 0)
    :wait-ms (or (:wait-ms opts) 5000)
    :pending (atom 0)
    :leader-hint (atom 0)
-   :max-pending (or (:max-pending opts) 1024)
-   :max-sessions (or (:max-sessions opts) 4096)
-   :session-ttl-ms (or (:session-ttl-ms opts) 60000)})
+   :max-pending (or (:max-pending opts) 1024)})
 
 (defn error-reply [error leader-hint term]
   {:ok false :error error :leader-hint leader-hint :term term :value 0
@@ -319,28 +246,46 @@
   (swap! (:waits rpc-state) (fn [ws] (conj ws w)))
   (waiting-reply (:term w)))
 
+(defn wait-for-put!
+  "The request waits until the entry at `index` is committed."
+  [rpc-state fd req term index now]
+  (swap! (:pending rpc-state) (fn [p] (accept-proposal p (:max-pending rpc-state))))
+  (add-wait! rpc-state
+             (make-wait fd :kv-put term index (:client-id req) (:request-id req) 0
+                        (+ now (:wait-ms rpc-state)))))
+
 (defn start-put!
-  "Append the client's write, unless it was taken before, and wait for its
-  commit. An answer still in the session table is given again."
+  "Append the client's write, unless this node has it already, and wait for its commit.
+  Without a client id it is appended whenever it is asked."
   [srv rpc-state fd req now]
-  (let [cid (:client-id req)
+  (let [s (deref (:state srv))
+        term (:current-term s)
+        cid (:client-id req)
         rid (:request-id req)
-        term (:current-term (deref (:state srv)))
-        cached (if (> cid 0)
-                 (lookup-client-session (deref (:sessions rpc-state)) cid rid now
-                                        (:session-ttl-ms rpc-state))
-                 (make-lookup-res false 0))]
-    (if (:found cached)
-      (ok-reply term (:result cached))
+        newest (if (> cid 0) (core/last-request s cid) -1)
+        index (if (> cid 0) (log-request-index (:log s) cid rid) 0)]
+    (cond
+      (<= cid 0)
       (do
-        (if (> cid 0)
-          (server/submit-client! srv cid rid (:cmd req))
-          (server/submit! srv (:cmd req)))
-        (swap! (:pending rpc-state) (fn [p] (accept-proposal p (:max-pending rpc-state))))
-        (add-wait! rpc-state
-                   (make-wait fd :kv-put term
-                              (request-index (:log (deref (:state srv))) cid rid)
-                              cid rid 0 (+ now (:wait-ms rpc-state))))))))
+        (server/submit! srv (:cmd req))
+        (wait-for-put! rpc-state fd req term (core/last-index (:log (deref (:state srv)))) now))
+
+      (> rid newest)
+      (do
+        (server/submit-client! srv cid rid (:cmd req))
+        (wait-for-put! rpc-state fd req term
+                       (log-request-index (:log (deref (:state srv))) cid rid) now))
+
+      ;; The client asked something newer since: nobody waits for this answer.
+      (< rid newest)
+      (error-reply :old-request (own-leader-hint srv rpc-state) term)
+
+      (> index 0)
+      (wait-for-put! rpc-state fd req term index now)
+
+      ;; Only the snapshot has it, so it is committed.
+      :else
+      (ok-reply term (:commit-index s)))))
 
 (defn start-read-index! [srv rpc-state fd now]
   (let [seq (swap! (:read-seq rpc-state) inc)
@@ -350,19 +295,13 @@
                (make-wait fd :read-index term 0 0 0 seq (+ now (:wait-ms rpc-state))))))
 
 (defn finish-wait!
-  "The reply of a wait whose outcome is known. A committed write is remembered
-  for the client's retries."
-  [srv rpc-state w outcome now]
+  "The reply of a wait whose outcome is known."
+  [srv rpc-state w outcome]
   (let [s (deref (:state srv))
         term (:current-term s)
         put? (= (:op w) :kv-put)]
     (when put?
       (swap! (:pending rpc-state) complete-proposal))
-    (when (and put? (= outcome :ok) (> (:client-id w) 0))
-      (swap! (:sessions rpc-state)
-             (fn [es]
-               (record-client-session es (:client-id w) (:request-id w) (:index w) now
-                                      (:session-ttl-ms rpc-state) (:max-sessions rpc-state)))))
     (cond
       (not= outcome :ok) (error-reply outcome (own-leader-hint srv rpc-state) term)
       put? (ok-reply term (:index w))
@@ -370,7 +309,7 @@
 
 (defn handle-rpc-request!
   "Execute a decoded client/admin RPC request against a live Raft server,
-  enforcing leader-only mutations, backpressure, and bounded session dedup.
+  enforcing leader-only mutations and backpressure.
   `:waiting` when the request of the client at `fd` has to (finish-waits!
   answers it)."
   [srv rpc-state fd req]
@@ -395,7 +334,7 @@
         ;; the leader for a :read-index first, and reads where :commit has it.
         (= op :kv-get)
         {:ok true :error :none :leader-hint hint :term term
-         :value (get (server/kv-state srv) (:key req) 0)
+         :value (get (server/contents srv) (:key req) 0)
          :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)}
 
         (= op :read-index)
@@ -455,7 +394,7 @@
     (doseq [w waits]
       (let [outcome (wait-outcome s w now)]
         (when (not= outcome :wait)
-          (let [reply (finish-wait! srv rpc-state w outcome now)
+          (let [reply (finish-wait! srv rpc-state w outcome)
                 out (bin/encode-frame reply)]
             (tcp/send! (:fd w) out)
             (tcp/close! (:fd w))))))

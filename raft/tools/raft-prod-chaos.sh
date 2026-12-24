@@ -9,7 +9,7 @@
 #           - OS kqueue/epoll reactor (`raft.reactor`)
 #           - Live HTTP/1.1 /metrics, /healthz, /readyz verified via curl
 #           - Separate 4th OS client process using binary TLV RPC with NotLeader
-#             auto-redirect starting at a FOLLOWER port + client session dedup
+#             auto-redirect starting at a FOLLOWER port + each write done once
 #           - SIGKILL of the leader + a frame that is cut short behind its raft.log
 #           - New leader election + 2nd client RPC write via redirect
 #           - Restart of the killed leader from that file + 3-node KV convergence.

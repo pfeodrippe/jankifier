@@ -1,13 +1,12 @@
 (ns raft.sm
-  "Pluggable deterministic KV / register state machine over Raft committed
-  command logs. Pure and translatable to Lean 4 via jank2lean.
+  "What the committed commands do. A store starts as nil, and `apply-command` gives its
+  contents after a command, of the contents before it and the command: `conj` keeps every
+  command, and apply-kv-cmd is a small key-value store. It must be a pure function: every
+  node calls it, and they agree because it gives the same for the same.
 
-  Natural-number command encoding (for Lean-verified KV & Elle histories):
-    cmd = 0                      -> noop
-    cmd = (k + 1) * 1000 + v     -> put(k, v)  for key k :nat, value v < 1000.
-
-  At runtime, arbitrary EDN payloads (maps, keywords, byte vectors) are also
-  supported via `apply-edn-sm`."
+  The key-value store's commands are natural numbers:
+    0                  nothing
+    (k + 1) * 1000 + v key k has the value v, below 1000."
   (:require [raft.core :as core]))
 
 (defn kv-radix []
@@ -30,8 +29,8 @@
 
 (defn apply-kv-cmd [kv cmd]
   (if (kv-put? cmd)
-    (assoc kv (decode-key cmd) (decode-val cmd))
-    kv))
+    (assoc (or kv (empty-kv)) (decode-key cmd) (decode-val cmd))
+    (or kv (empty-kv))))
 
 (defn replay-kv [cmds]
   (reduce (fn [kv cmd] (apply-kv-cmd kv cmd)) (empty-kv) cmds))
@@ -39,13 +38,33 @@
 (defn kv-get [kv k]
   (get kv k 0))
 
-(defn state-kv [raft-state]
-  (replay-kv (core/committed-commands-vec raft-state)))
+(defn done?
+  "Whether the store has this request of the client already, or a newer one."
+  [store client-id request-id]
+  (<= request-id (get (:done store) client-id -1)))
 
-;; Runtime pluggable state machine for arbitrary EDN commands.
-(defn apply-edn-sm [init-sm apply-fn raft-state]
-  (let [cmds (concat (:snapshot-commands raft-state)
-                     (map :command
-                          (filter (fn [e] (not (core/config-entry? e)))
-                                  (rest (core/committed-entries raft-state)))))]
-    (reduce apply-fn init-sm cmds)))
+(defn apply-entry
+  "The store after the entry `e`. What a client asked is done once, however often it
+  was asked: `:done` has the last request of each client."
+  [apply-command store e]
+  (cond
+    (not (core/client-entry? e))
+    (assoc store :contents (apply-command (:contents store) (:command e)))
+
+    (done? store (:client-id e) (:request-id e))
+    store
+
+    :else
+    (assoc store
+           :contents (apply-command (:contents store) (:command e))
+           :done (assoc (:done store) (:client-id e) (:request-id e)))))
+
+(defn committed-store
+  "The store of a node: its snapshot's, and the committed entries after it."
+  [raft-state apply-command]
+  (core/committed-store raft-state (fn [store e] (apply-entry apply-command store e))))
+
+(defn compact!
+  "The node's state without the log before `index`, a committed entry."
+  [raft-state index apply-command]
+  (core/compact! raft-state index (fn [store e] (apply-entry apply-command store e))))

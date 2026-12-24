@@ -1,7 +1,6 @@
 (ns raft.proof.env-demo
   "End-to-end verification of the composable Environment & Fault Model library
-  (raft.proof.env) composed with Raft's KV state machine (raft.sm), ReadIndex
-  (raft.protocol), and dynamic Raft committed-command prefix safety:
+  (raft.proof.env) composed with Raft's KV state machine (raft.sm):
   - Composable fault-profile lattice (env-preset-hierarchy):
     ideal <= lossy-network <= crash-stop <= adversarial, compose is an upper
     bound, and adversarial subsumes every user-composed profile.
@@ -11,16 +10,8 @@
     `adversarial` automatically holds for every weaker/custom environment.
   - Elle rw-register soundness (elle-replay-sound): for ANY Raft committed
     command log `cmds` and ANY key `k`, reading `(sm/kv-get (sm/replay-kv cmds) k)`
-    is always Elle-linearizable against the committed write history.
-  - Cross-node Raft KV linearizability (raft-kv-cross-node-linearizable): for
-    ANY two Raft nodes whose committed command logs agree on their common
-    prefix (proved universally for the real raft.server by
-    raft.proof.node-safety/commands-safety), both nodes hold the exact same KV state at
-    that prefix and any read from node 1 is Elle-linearizable against node 2's
-    committed writes.
-  - ReadIndex KV linearizability (raft-readindex-kv-linearizable): any leader
-    passing ReadIndex quorum confirmation serves Elle-linearizable KV reads
-    without appending a log entry.
+    is always Elle-linearizable against the committed write history. The store of
+    every node is such a replay: raft.proof.client-safety/cluster-does-every-command-once.
   - Includes Lean-side l/search! Elle checks reproducing a stale-read anomaly
     on a broken reader mutant and verifying zero anomalies on the real Raft KV."
   (:require [jank2lean :as l :refer [by <- ?_]]
@@ -333,78 +324,6 @@
   {:proof
    [(l/intro cmds k)
     (l/exact (elle-replay-sound-lemma cmds k))]})
-
-;; ---------------------------------------------------------------------------
-;; Theorem 4: End-to-end Cross-Node Raft KV Linearizability & ReadIndex Safety.
-;; ---------------------------------------------------------------------------
-
-(l/defclaim raft-kv-cross-node-linearizable-claim []
-  (l/forall [s1 RaftState s2 RaftState n :nat k :nat]
-    (l/=> (<= n (l/len (core/committed-commands-vec s1)))
-          (<= n (l/len (core/committed-commands-vec s2)))
-          (l/forall [i :nat]
-            (l/=> (< i n)
-                  (= (nth (core/committed-commands-vec s1) i)
-                     (nth (core/committed-commands-vec s2) i))))
-          (and (= (sm/replay-kv (List/take n (core/committed-commands-vec s1)))
-                  (sm/replay-kv (List/take n (core/committed-commands-vec s2))))
-               (env/elle-history-valid?
-                 (sm/empty-kv)
-                 (env/elle-read-history
-                   (List/take n (core/committed-commands-vec s2))
-                   k
-                   (sm/kv-get (sm/replay-kv (List/take n (core/committed-commands-vec s1))) k)))))))
-
-(l/defthm raft-kv-cross-node-linearizable
-  "Cross-node Raft KV linearizability: for any two Raft nodes whose committed
-  command logs agree on their common prefix n (proved universally for the real
-  raft.server across crashes, snapshots, and dynamic membership changes by
-  raft.proof.node-safety/commands-safety), both nodes hold identical KV maps at prefix n,
-  and any KV read served by node 1 is Elle-linearizable against node 2's
-  committed write history."
-  (raft-kv-cross-node-linearizable-claim)
-  {:proof
-   [(l/intro s1 s2 n k h1 h2 h-eq)
-    (l/have h-take := (pfs/list-take-eq-of-prefix
-                        n (core/committed-commands-vec s1) (core/committed-commands-vec s2)
-                        h1 h2 h-eq))
-    (l/rw [h-take])
-    (l/refine [rfl ?_])
-    (l/exact (elle-replay-sound-lemma (List/take n (core/committed-commands-vec s2)) k))]})
-
-(l/defclaim raft-readindex-kv-linearizable-claim []
-  (l/forall [state RaftState acks [:vec :i32] k :nat]
-    (l/=> (:ok (proto/confirm-read-index state acks))
-          (and (= (:role state) :leader)
-               (<= 1 (:commit-index state))
-               (= (:term (core/entry-at (:log state) (:commit-index state)))
-                  (:current-term state))
-               (env/elle-history-valid?
-                 (sm/empty-kv)
-                 (env/elle-read-history
-                   (core/committed-commands-vec state)
-                   k
-                   (sm/kv-get (sm/state-kv state) k)))))))
-
-(l/defthm raft-readindex-kv-linearizable
-  "ReadIndex KV linearizability: any leader whose ReadIndex confirmation passes
-  quorum and current-term-commit checks serves Elle-linearizable KV reads of
-  any key directly from its committed state machine without appending to the log."
-  (raft-readindex-kv-linearizable-claim)
-  {:proof
-   [(l/intro state acks k h-ok)
-    (l/unfold proto/confirm-read-index :at h-ok)
-    (l/if [cond (and (= (proto/read-index-ready? state) true)
-                     (= (core/member? (:peers state) (:id state)) true)
-                     (= (proto/all-members? (:peers state) acks) true)
-                     (= (core/majority? (:peers state) (core/add-vote acks (:id state))) true))]
-      [(l/obtain [h-rdy _ _ _] := cond)
-       (l/unfold proto/read-index-ready? :at h-rdy)
-       (l/simp :at h-rdy)
-       (l/obtain [h-lead h-ge h-term] := h-rdy)
-       (l/unfold sm/state-kv)
-       (l/exact [h-lead h-ge h-term (elle-replay-sound-lemma (core/committed-commands-vec state) k)])]
-      (l/simp [cond] :at h-ok))]})
 
 (l/defsearch search-stale-read-mutant
   (elle-stale-mutant-claim)

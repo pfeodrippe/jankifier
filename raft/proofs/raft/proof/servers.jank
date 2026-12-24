@@ -9,7 +9,8 @@
   after a prefix of its I/O."
   (:require [jank2lean :as l]
             [raft.core :as core]
-            [raft.proof.model :refer [Entry Message]]
+            [raft.sm :as sm]
+            [raft.proof.model :refer [Entry Message AppliedStore]]
             [raft.proof.world :as w]
             [raft.proof.crash :as c]))
 
@@ -256,27 +257,26 @@
           true nodes))
 (l/defschema commits-agree? [[nodes [:vec raft.proof.crash/Node]]] :bool)
 
-(defn count-i32 [xs]
-  (reduce (fn [n _] (inc n)) 0 xs))
-(l/defschema count-i32 [[xs [:vec :nat]]] :i32)
+;; What the commands of a log make of an empty store. The user's apply-command can be
+;; any function, so what is proved here holds for every one.
+(defn store-after [entries]
+  (reduce (fn [store e] (sm/apply-entry w/apply-command store e))
+          (core/empty-store)
+          (filter (fn [e] (not (core/config-entry? e))) entries)))
+(l/defschema store-after [[entries [:vec Entry]]] AppliedStore)
 
-;; Raft's State Machine Safety across compaction and InstallSnapshot:
-;; every node's committed command history (snapshot-commands followed by
-;; committed log tail) has commit-index commands, and any two nodes agree
-;; on every committed command up to the smaller of their commit indices.
-(defn committed-commands-agree? [nodes]
-  (reduce (fn [ok x]
-            (let [cx (core/committed-commands-vec (:mem x))]
-              (and ok
-                   (= (count-i32 cx) (:commit-index (:mem x)))
-                   (reduce (fn [ok2 y]
-                             (let [cy (core/committed-commands-vec (:mem y))
-                                   n (min (:commit-index (:mem x))
-                                          (:commit-index (:mem y)))]
-                               (and ok2 (= (vec (take n cx)) (vec (take n cy))))))
-                           true nodes))))
-          true nodes))
-(l/defschema committed-commands-agree? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+;; Raft's State Machine Safety for the store: two nodes that committed as much have the
+;; same contents, whether they applied every entry or got a snapshot from another node.
+(defn same-stores? [nodes apply-command]
+  (every? (fn [x]
+            (every? (fn [y]
+                      (or (not= (:commit-index (:mem x)) (:commit-index (:mem y)))
+                          (= (:contents (sm/committed-store (:mem x) apply-command))
+                             (:contents (sm/committed-store (:mem y) apply-command)))))
+                    nodes))
+          nodes))
+(l/defschema same-stores?
+  [[nodes [:vec raft.proof.crash/Node]] [apply-command [:fn :any :nat :any]]] :bool)
 
 ;; Raft's Leader Completeness, over a state: a leader holds every uncompacted
 ;; entry up to the commit index of each node whose term is at most the leader's.
@@ -292,40 +292,48 @@
           true nodes))
 (l/defschema leaders-complete? [[nodes [:vec raft.proof.crash/Node]]] :bool)
 
-;; Client deduplication (at-most-once): no node's log holds two distinct
-;; indices for the same (client-id, request-id).
-(defn no-dup-client-log? [log]
-  (reduce (fn [ok a]
-            (and ok (or (not (core/client-entry? a))
-                        (reduce (fn [ok2 b]
-                                  (and ok2 (or (= (:index a) (:index b))
-                                               (not= (:client-id a) (:client-id b))
-                                               (not= (:request-id a) (:request-id b)))))
-                                true log))))
-          true log))
-(l/defschema no-dup-client-log? [[log [:vec Entry]]] :bool)
+;; A client asks one thing at a time, with ids that go up. Its requests are in a log in
+;; the order it asked, each of them once, so the store does every one of them.
+(defn requests-in-order? [log]
+  (every? (fn [a]
+            (every? (fn [b]
+                      (or (not (core/client-entry? a))
+                          (not (core/client-entry? b))
+                          (not= (:client-id a) (:client-id b))
+                          (<= (:index b) (:index a))
+                          (< (:request-id a) (:request-id b))))
+                    log))
+          log))
+(l/defschema requests-in-order? [[log [:vec Entry]]] :bool)
 
-(defn clients-unique? [nodes]
-  (reduce (fn [ok n] (and ok (no-dup-client-log? (:log (:mem n))))) true nodes))
-(l/defschema clients-unique? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+(defn logs-in-order? [nodes]
+  (every? (fn [n] (requests-in-order? (:log (:mem n)))) nodes))
+(l/defschema logs-in-order? [[nodes [:vec raft.proof.crash/Node]]] :bool)
 
-;; Client result agreement: any two nodes that have recorded a result for the
-;; same [client-id request-id] recorded the same command.
-(defn client-results-agree? [nodes]
-  (reduce (fn [ok a]
-            (and ok (reduce (fn [ok2 b]
-                              (and ok2
-                                   (reduce (fn [ok3 p]
-                                             (and ok3
-                                                  (reduce (fn [ok4 q]
-                                                            (and ok4
-                                                                 (or (not= (nth p 0) (nth q 0))
-                                                                     (= (nth p 1) (nth q 1)))))
-                                                          true (:client-results (:mem b)))))
-                                           true (:client-results (:mem a)))))
-                            true nodes)))
-          true nodes))
-(l/defschema client-results-agree? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+;; What the commands of these entries make of nothing, each of them done.
+(defn commands-done [entries apply-command]
+  (reduce apply-command nil
+          (map :command (filter (fn [e] (not (core/config-entry? e))) entries))))
+(l/defschema commands-done [[entries [:vec Entry]] [apply-command [:fn :any :nat :any]]] :any)
+
+;; What the node committed is the start of `history`: its log has those entries, and its
+;; store is what their commands make.
+(defn follows? [node history apply-command]
+  (let [s (:mem node)
+        committed (:commit-index s)]
+    (and (<= committed (count history))
+         (every? (fn [e]
+                   (or (<= (:index e) 0)
+                       (< committed (:index e))
+                       (= (nth history (- (:index e) 1)) e)))
+                 (:log s))
+         (= (:contents (sm/committed-store s apply-command))
+            (commands-done (take committed history) apply-command)))))
+(l/defschema follows? [[node raft.proof.crash/Node] [history [:vec Entry]] [apply-command [:fn :any :nat :any]]] :bool)
+
+(defn all-follow? [nodes history apply-command]
+  (every? (fn [n] (follows? n history apply-command)) nodes))
+(l/defschema all-follow? [[nodes [:vec raft.proof.crash/Node]] [history [:vec Entry]] [apply-command [:fn :any :nat :any]]] :bool)
 
 ;; Node ids are distinct and real (-1 is "voted for nobody").
 (defn ids-ok? [ids]
@@ -409,29 +417,31 @@
           (< (count actions) 2147483647)
           (leaders-complete? (run-cluster ids actions old?)))))
 
-;; Client deduplication: no log holds a client request at two distinct indices.
-(l/defclaim client-dedup [old?]
+;; Every log has the requests of a client in the order it asked, each of them once.
+(l/defclaim requests-in-order [old?]
   (l/forall [ids [:vec :i32] actions [:vec Action]]
     (l/=> (ids-ok? ids)
           (< (count actions) 2147483647)
-          (clients-unique? (run-cluster ids actions old?)))))
+          (logs-in-order? (run-cluster ids actions old?)))))
 
-;; Client result agreement: any two nodes with a cached client result for the
-;; same [client-id request-id] agree on the command.
-(l/defclaim client-results-safety [old?]
+;; There is one history, entries 1, 2, 3 and so on, with every request of a client once,
+;; and all that any node commits is the start of it, each command done once.
+(l/defclaim every-command-once [old? apply-command]
   (l/forall [ids [:vec :i32] actions [:vec Action]]
     (l/=> (ids-ok? ids)
           (< (count actions) 2147483647)
-          (client-results-agree? (run-cluster ids actions old?)))))
+          (l/exists [history [:vec Entry]]
+            (and (l/forall [i :nat]
+                   (l/=> (< i (count history)) (= (l/int (:index (nth history i))) (+ i 1))))
+                 (requests-in-order? history)
+                 (all-follow? (run-cluster ids actions old?) history apply-command))))))
 
-;; Raft's State Machine Safety across compaction and InstallSnapshot:
-;; every node's committed command history has commit-index commands, and
-;; any two nodes agree on every committed command up to the smaller commit.
-(l/defclaim snapshot-safety [old?]
+;; Two nodes that committed as much have the same store.
+(l/defclaim same-store [old? apply-command]
   (l/forall [ids [:vec :i32] actions [:vec Action]]
     (l/=> (ids-ok? ids)
           (< (count actions) 2147483647)
-          (committed-commands-agree? (run-cluster ids actions old?)))))
+          (same-stores? (run-cluster ids actions old?) apply-command))))
 
 ;; Search. Picks index the network: node 1's sends, then node 2's, then 3's.
 (defn tick [id crash cut]
@@ -508,10 +518,9 @@
    [(subvec commit-real-run 0 15) (subvec commit-real-run 15 23)]
    [(subvec (first commit-runs) 0 7) (subvec (first commit-runs) 7 12)]])
 
-;; Deduplicated client requests: with the send-first mutant, two leaders of
-;; term 1 commit different commands for the same [client-id request-id] (1, 1),
-;; breaking client-results-agree?. On the real server, retries of (1, 1) on
-;; the same leader and after a leader change are deduplicated.
+;; A client's requests: with the send-first mutant, two leaders of term 1 commit
+;; different commands for request 1 of client 1. On the real server, a request that is
+;; asked again, of the same leader or of the next one, is in the log once.
 (def client-runs
   [(into two-leaders-run [(client-req 1 1 1 7) (client-req 2 1 1 8) (deliver-at 5 false 0)
                           (deliver-at 14 false 0) (deliver-at 12 false 0) (deliver-at 15 false 0)])
@@ -624,45 +633,35 @@
         actions (mapv first append-only-splits)
         more (mapv second append-only-splits)}})
 
-(l/defsearch search-client-results-send-first
-  (client-results-safety true)
-  {:in {ids [[1 2 3]] actions client-runs}
-   :expect :counterexample
-   :index 0})
+;; A search runs the model, so it needs a store that does something.
+(defn keep-every [contents command]
+  [contents command])
+(l/defschema keep-every [[contents :any] [command :nat]] :any)
 
-(l/defsearch search-client-results-fixed
-  (client-results-safety false)
+(l/defsearch search-requests-in-order
+  (requests-in-order false)
   {:in {ids [[1 2 3]] actions client-runs}})
 
-(l/defsearch search-client-dedup-fixed
-  (client-dedup false)
-  {:in {ids [[1 2 3]] actions client-runs}})
-
-(l/defsearch search-snapshot-send-first
-  (snapshot-safety true)
+(l/defsearch search-same-store-send-first
+  (same-store true keep-every)
   {:in {ids [[1 2 3]] actions commit-runs}
    :expect :counterexample
    :index 0})
 
-(l/defsearch search-snapshot-fixed
-  (snapshot-safety false)
-  {:in {ids [[1 2 3]] actions snapshot-runs}})
+(l/defsearch search-same-store-fixed
+  (same-store false keep-every)
+  {:in {ids [[1 2 3]] actions commit-runs}})
 
 (l/defsearch search-snapshot-matching
   (log-matching false)
   {:in {ids [[1 2 3]] actions snapshot-runs}})
 
-(l/defsearch search-snapshot-clients
-  (client-results-safety false)
-  {:in {ids [[1 2 3]] actions snapshot-runs}})
-
+;; Not vacuous: node 3 gets a snapshot with request 2 of client 1 done, and the entry after it.
 (l/defsearch search-snapshot-catchup
   [[ids [:vec :i32]] [actions [:vec raft.proof.servers/Action]]]
   (l/eq (not (and (= (:snapshot-index (:mem (nth (run-cluster ids actions false) 2))) 2)
       (= (:commit-index (:mem (nth (run-cluster ids actions false) 2))) 3)
-      (= (core/committed-commands-vec
-      (:mem (nth (run-cluster ids actions false) 2)))
-      [7 8 9])))
+      (sm/done? (sm/committed-store (:mem (nth (run-cluster ids actions false) 2)) keep-every) 1 2)))
       true)
   {:in {ids [[1 2 3]] actions [snapshot-real-run]}
    :expect :counterexample})

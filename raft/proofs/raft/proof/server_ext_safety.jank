@@ -8,9 +8,6 @@
     completely unchanged (zero disk mutation, zero vote safety impact).
   - `server-ext-timeout-now-crash-safety`: `:timeout-now` preserves term
     monotonicity, single vote per term, log, and commit-index.
-  - `server-ext-snapshot-chunk-safety`: `:install-snapshot-chunk` never
-    decreases current-term or commit-index, and leaves state untouched while
-    streaming incomplete chunks (`:installed = false`).
   - `server-ext-promote-and-batch-safety`: `promote-learner` and `append-batch`
     preserve current-term, voted-for, role, and commit-index."
   (:require [jank2lean :as l :refer [by <- ?_]]
@@ -20,8 +17,8 @@
             [raft.wire :as wire]
             [raft.server :as server]
             [raft.transport :as transport]
-            [raft.proof.model :refer [Entry Message RaftState SnapshotStream VoteResult]]
-            [raft.proof.prod-features-safety :as pfs :refer [ChunkResult]]
+            [raft.proof.model :refer [Entry Message RaftState AppliedStore VoteResult]]
+            [raft.proof.prod-features-safety :as pfs]
             [raft.proof.ops-safety :as os :refer [PromoteResult]]
             [raft.proof.transport-safety]
             [lean.int32 :as Int32]
@@ -33,8 +30,6 @@
 (l/defschema raft.server/should-reset-deadline? [[old-term :nat] [msg-term :nat]] :bool)
 (l/defschema raft.server/became-leader? [[old-role :keyword] [new-role :keyword]] :bool)
 (l/defschema raft.server/replication-targets [[self-id :i32] [peers [:vec :i32]] [learners [:vec :i32]]] [:vec :i32])
-(l/defschema raft.server/snapshot-chunk-reply [[state RaftState] [to :i32]] Message)
-
 ;; ---------------------------------------------------------------------------
 ;; Theorem 1: Real raft.transport/backoff-delay-ms is bounded [10, 500] & monotone
 ;; ---------------------------------------------------------------------------
@@ -82,32 +77,6 @@
          (l/same-fields s2 s [:log :commit-index])))
   {:by (l/grind-with ops/handle-timeout-now ops/timeout-now-accepted? core/step-down core/start-election core/become-candidate core/become-leader)})
 
-;; ---------------------------------------------------------------------------
-;; Theorem 4: handle-ext! :install-snapshot-chunk safety (term, commit, non-install)
-;; ---------------------------------------------------------------------------
-
-(l/deflemma install-reassembled-safe
-  "install-reassembled never decreases current-term or commit-index."
-  [[s RaftState] [msg Message] [buf [:vec :nat]]]
-  (and (<= (:current-term s) (:current-term (proto/install-reassembled s msg buf)))
-       (<= (l/int (:commit-index s)) (l/int (:commit-index (proto/install-reassembled s msg buf)))))
-  {:by (l/grind-with proto/install-reassembled core/install-snapshot-state Int32/max-def Int32/<=-by-value)})
-
-(l/defthm server-ext-snapshot-chunk-safety
-  "handle-ext! :install-snapshot-chunk leaves RaftState untouched while
-  buffering incomplete chunks (:installed = false), and never decreases
-  current-term or commit-index when installing the final chunk."
-  [[s RaftState] [strm SnapshotStream] [msg Message]]
-  (let [r (proto/apply-snapshot-chunk s strm msg)]
-    (and (l/=> (= (:installed r) false) (= (:state r) s))
-         (<= (:current-term s) (:current-term (:state r)))
-         (<= (l/int (:commit-index s)) (l/int (:commit-index (:state r))))))
-  {:proof
-   [(l/have h0 := (install-reassembled-safe s msg (:data msg)))
-    (l/have h1 := (install-reassembled-safe s msg (proto/append-nat-vec (:acc-commands strm) (:data msg))))
-    (l/unfold proto/apply-snapshot-chunk)
-    l/grind]})
-
 (l/deflemma advance-commit-fields
   "core/advance-commit preserves current-term, voted-for, and role."
   [[s RaftState]]
@@ -152,20 +121,19 @@
 
 (l/defthm server-ext-all-rpc-constructors-valid-on-wire
   "Cross-module seam (Bug #19): EVERY RPC constructor across raft.core,
-  raft.protocol, and raft.ops — including `ops/timeout-now-msg`, `proto/pre-vote-request`,
-  and `server/snapshot-chunk-reply` — passes `wire/valid-msg-type?` so no valid
+  raft.protocol, and raft.ops — including `ops/timeout-now-msg` and
+  `proto/pre-vote-request` — passes `wire/valid-msg-type?` so no valid
   Raft RPC can ever be silently dropped by the transport authentication gate."
   [[s RaftState] [from :i32] [to :i32] [term :nat] [idx :i32] [lt :nat]
-   [entries [:vec Entry]] [snap-e Entry] [snap-cmds [:vec :nat]]
-   [snap-res [:map [:vec :i32] :nat]] [snap-cfg [:vec :i32]]]
+   [entries [:vec Entry]] [snap-e Entry] [store AppliedStore]
+   [snap-cfg [:vec :i32]]]
   (and (= (wire/valid-msg-type? (core/vote-request from to term from idx lt)) true)
        (= (wire/valid-msg-type? (core/reply-vote from to term true)) true)
        (= (wire/valid-msg-type? (core/append-request from to term from idx lt entries idx)) true)
        (= (wire/valid-msg-type? (core/reply-append from to term true idx)) true)
-       (= (wire/valid-msg-type? (core/install-snapshot-request from to term from idx lt snap-e snap-cmds snap-res snap-cfg)) true)
+       (= (wire/valid-msg-type? (core/install-snapshot-request from to term from idx lt snap-e store snap-cfg)) true)
        (= (wire/valid-msg-type? (proto/pre-vote-request s to)) true)
-       (= (wire/valid-msg-type? (ops/timeout-now-msg s to)) true)
-       (= (wire/valid-msg-type? (server/snapshot-chunk-reply s to)) true)))
+       (= (wire/valid-msg-type? (ops/timeout-now-msg s to)) true)))
 
 (l/defthm server-ext-stale-term-never-resets-deadline
   "Raft §5.2 (Bug #22 fix): `server/should-reset-deadline?` rejects every
@@ -197,20 +165,6 @@
        (= (server/became-leader? :candidate :leader) true)
        (l/=> (= new-role :follower)
              (= (server/became-leader? old-role new-role) false))))
-
-(l/defthm server-ext-snapshot-chunk-reply-advances
-  "Bug #23 seam: completing `:install-snapshot-chunk` emits an
-  `:append-entries-response` with `:success true`, `:term (:current-term s)`,
-  and `:match-index (:snapshot-index s)` that passes `wire/valid-msg-type?`."
-  [[s RaftState] [to :i32]]
-  (let [r (server/snapshot-chunk-reply s to)]
-    (and (= (:type r) :append-entries-response)
-         (= (:from r) (:id s))
-         (= (:to r) to)
-         (= (:term r) (:current-term s))
-         (= (:success r) true)
-         (= (:match-index r) (:snapshot-index s))
-         (= (wire/valid-msg-type? r) true))))
 
 (l/deflemma add-vote-fold-contains
   "Reducing `core/add-vote` over `xs` preserves membership of every existing

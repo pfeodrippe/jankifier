@@ -17,6 +17,7 @@
   index, for every node of its term or an earlier one."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
+            [raft.sm :as sm]
             [raft.cluster :as cluster]
             [raft.server :as server]
             [raft.proof.model :refer [Entry Message RaftState]]
@@ -1110,7 +1111,7 @@
   "Every node's full log L of its id is contiguous from 0, its retained log
   is that full log dropped past its snapshot index, its snapshot index is a
   real position at most its commit index, its snapshot term is the entry
-  there, and its snapshot commands are the commands of indices 1..snapshot."
+  there, and its snapshot has the store after the entries 1..snapshot."
   [[nodes [:vec Node]] [L [:fn :i32 [:vec Entry]]]]
   (l/forall [y :in nodes]
     (and (lm/contig-from? 0 (L (:id (:disk y))))
@@ -1119,17 +1120,16 @@
          (< (l/nat (l/int (:snapshot-index (:disk y)))) (l/len (L (:id (:disk y)))))
          (= (:log (:disk y))
             (List/drop (l/nat (l/int (:snapshot-index (:disk y)))) (L (:id (:disk y)))))
-         (= (:snapshot-commands (:disk y))
-            (map (fn [e] (:command e))
-                 (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index (:disk y)))) 1)
-                                         (L (:id (:disk y)))))))
+         (= (:snapshot-store (:disk y))
+            (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index (:disk y)))) 1)
+                                                   (L (:id (:disk y)))))))
          (= (:snapshot-term (:disk y))
             (:term (nth (L (:id (:disk y))) (l/nat (l/int (:snapshot-index (:disk y))))))))))
 
 (l/defprop snap-sent-ok?
   "Every InstallSnapshot of term t is cut from G t at its last-included-index:
-  a positive position of G t, carrying its entry, its term, the commands of
-  indices 1..last-included-index, and G t is committed up to it."
+  a positive position of G t, carrying its entry, its term, the store after
+  the entries 1..last-included-index, and G t is committed up to it."
   [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]]]
   (l/forall [m :in (s/network nodes)]
     (l/implies (= (:type m) :install-snapshot)
@@ -1139,10 +1139,9 @@
               (nth (G (:term m)) (l/nat (l/int (:last-included-index m)))))
            (= (:last-included-term m)
               (:term (nth (G (:term m)) (l/nat (l/int (:last-included-index m))))))
-           (= (:snapshot-commands m)
-              (map (fn [e] (:command e))
-                   (List/drop 1 (List/take (+ (l/nat (l/int (:last-included-index m))) 1)
-                                           (G (:term m))))))
+           (= (:snapshot-store m)
+              (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:last-included-index m))) 1)
+                                                     (G (:term m))))))
            (commit-ok? nodes ids G (:term m) (G (:term m)) (:last-included-index m))))))
 
 (l/defprop commit-inv?
@@ -1348,18 +1347,6 @@
        (l/rw [(<- comm)])
        (l/exact (ih (core/merge-entry xs e) (+ p 1) contig2 (by l/omega) (by l/omega) rest-contig))])]}))
 
-(l/deflemma filter-id
-  "Filtering by a predicate true on every element of xs returns xs."
-  [[xs [:vec Entry]] [p [:fn Entry :bool]]]
-  (l/given [all-p (l/forall [x :in xs] (= (p x) true))]
-    (= (List/filter p xs) xs)
-    {:proof
-   [(l/induction xs :ih ih
-      [] l/simp
-      [x & rest]
-      (l/simp [List/filter-cons (all-p x (List/first-is-in))
-               (ih (fn [z z-in] (all-p z (List/in-rest x z-in))))]))]}))
-
 (l/deflemma filter-between-drop-take
   "On a contiguous run from o, filtering by any predicate matching lo <= index < hi
   (with lo <= hi) on the elements of log yields (drop (lo - o) (take (hi - o) log))."
@@ -1405,9 +1392,49 @@
             (l/rw [(if-fails px-f) t0 t1])
             (l/simp)]))])]}))
 
-(l/deflemma committed-cmds-of-full
-  "Under snaps-ok?, no config entries in log, and commit-index < len full,
-  committed-commands-vec equals the commands of indices 1..commit-index in the full log."
+(l/deflemma store-further
+  "The store after the first entries up to `from`, and then the ones of the log up to `to`,
+  is the store after all of them up to `to`."
+  [[full [:vec Entry]] [from :i32] [to :i32]]
+  (l/given [
+    contig (lm/contig-from? 0 full)
+    real (<= 0 (l/int from))
+    le (<= (l/int from) (l/int to))
+    small (< (l/nat (l/int to)) (l/len full))]
+    (= (reduce (fn [store e] (sm/apply-entry w/apply-command store e))
+               (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int from)) 1) full)))
+               (filter (fn [e] (not (core/config-entry? e)))
+                       (filter (fn [e] (and (> (:index e) from) (<= (:index e) to)))
+                               (List/drop (l/nat (l/int from)) full))))
+       (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int to)) 1) full))))
+    {:proof
+   [(l/have dc := (lm/drop-contig-from 0 full (l/nat (l/int from)) contig))
+    (l/simp :only [Nat/zero-add] :at dc)
+    (l/rw [(filter-between-drop-take _ (l/nat (l/int from))
+             (+ (l/nat (l/int from)) 1) (+ (l/nat (l/int to)) 1)
+             _ dc (by l/omega)
+             (fn [z _]
+               [(fn [h]
+                  (by (l/if [gt (< from (:index z))]
+                        [(l/simp [gt] :at h)
+                         (l/have h1 := (Iff/forward Int32/less-by-value gt))
+                         (l/have h2 := (Iff/forward Int32/<=-by-value h))
+                         (l/exact [(by l/omega) (by l/omega)])]
+                        (l/simp [gt] :at h))))
+                (fn [lo hi]
+                  (by (l/have gt (< from (:index z))
+                        := (Iff/backward Int32/less-by-value (by l/omega)))
+                      (l/have le2 (<= (:index z) to)
+                        := (Iff/backward Int32/<=-by-value (by l/omega)))
+                      (l/simp [gt le2])))]))])
+    (l/have d1 (= (- (+ (l/nat (l/int from)) 1) (l/nat (l/int from))) 1) :by [l/omega])
+    (l/rw [d1 (<- (drop-take-eq full (l/nat (l/int from)) (+ (l/nat (l/int to)) 1)))
+           List/drop-drop
+           (<- (take-drop-slice full (l/nat (l/int from)) (l/nat (l/int to)) (by l/omega) small))])
+    (l/simp [s/store-after])]}))
+
+(l/deflemma committed-store-of-full
+  "A node's store is the one after the entries 1..commit-index of its full log."
   [[d RaftState] [full [:vec Entry]]]
   (l/given [
     contig (lm/contig-from? 0 full)
@@ -1415,73 +1442,17 @@
     snap-le (<= (l/int (:snapshot-index d)) (l/int (:commit-index d)))
     commit-small (< (l/nat (l/int (:commit-index d))) (l/len full))
     log-is (= (:log d) (List/drop (l/nat (l/int (:snapshot-index d))) full))
-    cmds-is (= (:snapshot-commands d)
-               (map (fn [e] (:command e))
-                    (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index d))) 1) full))))
-    no-cfg (l/forall [e :in (:log d)] (= (:config e) []))]
-    (= (core/committed-commands-vec d)
-     (map (fn [e] (:command e))
-          (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index d))) 1) full))))
+    store-is (= (:snapshot-store d)
+                (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index d))) 1) full))))]
+    (= (sm/committed-store d w/apply-command)
+       (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index d))) 1) full))))
     {:proof
-   [(l/unfold core/committed-commands-vec)
-    (l/simp :only [])
-    (l/rw [log-is] :at no-cfg)
-    (l/rw [log-is cmds-is])
-    (l/have dc := (lm/drop-contig-from 0 full (l/nat (l/int (:snapshot-index d))) contig))
-    (l/simp :only [Nat/zero-add] :at dc)
-    (l/rw [(filter-between-drop-take _ (l/nat (l/int (:snapshot-index d)))
-             (+ (l/nat (l/int (:snapshot-index d))) 1) (+ (l/nat (l/int (:commit-index d))) 1)
-             _ dc (by l/omega)
-             (fn [x x-in]
-               (by (l/have nc (= (core/config-entry? x) false)
-                     :by [(l/simp [core/config-entry? (no-cfg x x-in)])])
-                   (l/exact
-                     [(fn [h]
-                        (by (l/if [gt (< (:snapshot-index d) (:index x))]
-                              [(l/simp [gt nc] :at h)
-                               (l/have h1 := (Iff/forward Int32/less-by-value gt))
-                               (l/have h2 := (Iff/forward Int32/<=-by-value h))
-                               (l/exact [(by l/omega) (by l/omega)])]
-                              (l/simp [gt] :at h))))
-                      (fn [lo hi]
-                        (by (l/have gt (< (:snapshot-index d) (:index x))
-                              := (Iff/backward Int32/less-by-value (by l/omega)))
-                            (l/have le (<= (:index x) (:commit-index d))
-                              := (Iff/backward Int32/<=-by-value (by l/omega)))
-                            (l/simp [gt le nc])))]))))])
-    (l/have d1 (= (- (+ (l/nat (l/int (:snapshot-index d))) 1) (l/nat (l/int (:snapshot-index d)))) 1)
-      :by [l/omega])
-    (l/rw [d1 (<- (drop-take-eq full (l/nat (l/int (:snapshot-index d)))
-                                 (+ (l/nat (l/int (:commit-index d))) 1)))
-           List/drop-drop (<- List/map-append)])
-    (l/rw [(take-drop-slice full (l/nat (l/int (:snapshot-index d)))
-                            (l/nat (l/int (:commit-index d)))
-                            (by l/omega) commit-small)])]}))
-
-(l/deflemma count-i32-fold
-  "count-i32's fold adds (len xs) to acc when the sum fits in Int32."
-  [[xs [:vec :nat]] [acc :i32]]
-  (l/given [low (<= 0 (l/int acc)) fits (<= (+ (l/int acc) (l/len xs)) 2147483647)]
-    (= (l/int (reduce (fn [n _] (inc n)) acc xs)) (+ (l/int acc) (l/len xs)))
-    {:proof
-   [(l/induction xs :generalizing [acc] :ih ih
-      [] [(l/simp :only [List/foldl]) l/simp]
-      [x & rest]
-      [(l/simp :only [List/foldl List/length-cons] :at [fits :goal])
-       (l/have step := (es/succ-to-int acc (by l/omega)))
-       (l/rw [(ih (+ acc 1) (by l/omega) (by l/omega)) step])
-       l/omega])]}))
-
-(l/deflemma count-i32-len
-  "For a vector of at most i32max commands, count-i32 equals its length."
-  [[xs [:vec :nat]]]
-  (l/given [fits (<= (l/len xs) 2147483647)]
-    (= (l/int (s/count-i32 xs)) (l/len xs))
-    {:proof
-   [(l/unfold s/count-i32)
-    (l/have h := (count-i32-fold xs 0 (by l/decide) (by (l/have z (= (l/int 0) 0) :by l/decide) l/omega)))
-    (l/have z (= (l/int 0) 0) :by l/decide)
-    l/omega]}))
+   [(l/rw [(<- (store-further full (:snapshot-index d) (:commit-index d)
+                              contig snap-real snap-le commit-small))
+           (<- log-is) (<- store-is)])
+    (l/simp [sm/committed-store core/committed-store core/commands-after-snapshot
+             List/filter-of-filter
+             Bool/and-comm Bool/and-left-comm Bool/and-assoc])]}))
 
 ;; ---------------------------------------------------------------------------
 ;; State Machine Safety, Leader Completeness and Snapshot Safety from the
@@ -1766,7 +1737,7 @@
     (l/simp [lead])]}))
 
 ;; ---------------------------------------------------------------------------
-;; Snapshot Safety from the invariant: committed-commands-agree?.
+;; The same store from the invariant: s/same-stores?.
 ;; ---------------------------------------------------------------------------
 
 (l/deflemma take-eq-of-agree
@@ -1789,87 +1760,50 @@
       (l/rw [(List/lookup-outside (by (l/rw [List/length-take]) l/omega))
              (List/lookup-outside (by (l/rw [List/length-take]) l/omega))]))]}))
 
-(l/deflemma committed-commands-of
-  "Under the cluster and commit invariants, committed-commands-agree? holds."
+(l/deflemma stores-of
+  "The store of every node is the one after the entries 1..commit-index of its full log."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [L [:fn :i32 [:vec Entry]]]]
+  (l/given [
+    inv (ss/cluster-inv? ids nodes)
+    commits (commit-inv? ids nodes G L)]
+    (l/forall [x :in nodes]
+      (= (sm/committed-store (:mem x) w/apply-command)
+         (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk x)))) 1)
+                                                (L (:id (:disk x))))))))
+    {:proof
+   [(l/obtain [_ _ _ _ _ _ _ _ _ _ _ commit-oks _ snaps _] := commits)
+    (l/intro x x-in)
+    (l/obtain [[mem-is-disk _] _ _ _] := (And/right inv x x-in))
+    (l/rw [mem-is-disk])
+    (l/obtain [_ [_ _ _ _ [small _ _] _]] := (commit-oks x x-in))
+    (l/obtain [contig snap-real snap-le _ log-is store-is _] := (snaps x x-in))
+    (l/exact (committed-store-of-full (:disk x) (L (:id (:disk x)))
+               contig snap-real snap-le small log-is store-is))]}))
+
+(l/deflemma same-stores-of
+  "Under the cluster and commit invariants, s/same-stores? holds."
   [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [L [:fn :i32 [:vec Entry]]]]
   (l/given [
     distinct (l/nodup? ids)
     inv (ss/cluster-inv? ids nodes)
     commits (commit-inv? ids nodes G L)]
-    (= (s/committed-commands-agree? nodes) true)
+    (= (s/same-stores? nodes w/apply-command) true)
     {:proof
-   [(l/obtain [ghost _ _ chains _ _ _ complete _ _ _ commit-oks _ snaps _] := commits)
-    (l/unfold s/committed-commands-agree?)
-    (l/apply l/reduce-true)
-    (l/intro x x-in)
-    (l/rw [(if-holds rfl)])
-    (l/obtain [[x-mem-is-disk _] _ [_ [_ x-no-cfg]] _] := (And/right inv x x-in))
-    (l/rw [x-mem-is-disk])
-    (l/obtain [x-c-real [_ _ _ _ [x-c-small _ _] _]] := (commit-oks x x-in))
-    (l/obtain [x-contig x-snap-real x-snap-le _ x-log x-cmds _] := (snaps x x-in))
-    (l/have cx-eq := (committed-cmds-of-full (:disk x) (L (:id (:disk x)))
-                       x-contig x-snap-real x-snap-le x-c-small x-log x-cmds x-no-cfg))
-    (l/have cx-len (= (l/len (core/committed-commands-vec (:disk x))) (l/nat (l/int (:commit-index (:disk x)))))
-      :by [(l/rw [cx-eq List/length-map List/length-drop List/length-take]) l/omega])
-    (l/have cx-fits (<= (l/len (core/committed-commands-vec (:disk x))) 2147483647)
-      :by [(l/have lt := (Int32/value-below (:commit-index (:disk x))))
-           (l/simp :at lt)
-           l/omega])
-    (l/have cnt-eq (= (s/count-i32 (core/committed-commands-vec (:disk x))) (:commit-index (:disk x)))
-      := (Iff/forward Int32/same-by-value (by (l/rw [(count-i32-len _ cx-fits) cx-len]) l/omega)))
-    (l/rw [(if-holds cnt-eq)])
-    (l/apply l/reduce-true)
-    (l/intro y y-in)
-    (l/rw [(if-holds rfl)])
-    (l/obtain [[y-mem-is-disk _] _ [_ [_ y-no-cfg]] _] := (And/right inv y y-in))
-    (l/rw [y-mem-is-disk])
-    (l/obtain [y-c-real [_ _ _ _ [y-c-small _ _] _]] := (commit-oks y y-in))
-    (l/obtain [y-contig y-snap-real y-snap-le _ y-log y-cmds _] := (snaps y y-in))
-    (l/have cy-eq := (committed-cmds-of-full (:disk y) (L (:id (:disk y)))
-                       y-contig y-snap-real y-snap-le y-c-small y-log y-cmds y-no-cfg))
-    (l/have x-chain := (And/left (And/left chains x x-in)))
-    (l/have y-chain := (And/left (And/left chains y y-in)))
-    (l/have agree-min (agree-to? (L (:id (:disk x))) (L (:id (:disk y)))
-                                 (l/nat (l/int (min (:commit-index (:disk x)) (:commit-index (:disk y))))))
-      :by [(l/if [le (<= (:commit-index (:disk x)) (:commit-index (:disk y)))]
-             [(l/have is-min (= (min (:commit-index (:disk x)) (:commit-index (:disk y))) (:commit-index (:disk x)))
-                :by [(l/rw [Int32/min-def]) (l/simp [le])])
-              (l/rw [is-min])
-              (l/exact (commits-meet nodes ids G L _ _ _ _ _ _ distinct ghost chains complete
-                                     x-chain y-chain (commit-oks x x-in) (commit-oks y y-in) (Iff/forward Int32/<=-by-value le)))]
-             [(l/have ge (<= (:commit-index (:disk y)) (:commit-index (:disk x)))
-                :by [(l/rw [Int32/<=-by-value] :at [le :goal]) l/omega])
-              (l/have is-min (= (min (:commit-index (:disk x)) (:commit-index (:disk y))) (:commit-index (:disk y)))
-                :by [(l/rw [Int32/min-def]) (l/simp [le])])
-              (l/rw [is-min])
-              (l/exact (agree-symm _ _ _
-                         (commits-meet nodes ids G L _ _ _ _ _ _ distinct ghost chains complete
-                                       y-chain x-chain (commit-oks y y-in) (commit-oks x x-in) (Iff/forward Int32/<=-by-value ge))))])])
-    (l/have min-le-x (<= (l/nat (l/int (min (:commit-index (:disk x)) (:commit-index (:disk y)))))
-                         (l/nat (l/int (:commit-index (:disk x)))))
-      :by [(l/rw [Int32/min-def])
-           (l/if [le (<= (:commit-index (:disk x)) (:commit-index (:disk y)))]
-             [(l/rw [(if-holds le)]) l/omega]
-             [(l/rw [(if-fails le)]) (l/rw [Int32/<=-by-value] :at le) l/omega])])
-    (l/have min-le-y (<= (l/nat (l/int (min (:commit-index (:disk x)) (:commit-index (:disk y)))))
-                         (l/nat (l/int (:commit-index (:disk y)))))
-      :by [(l/rw [Int32/min-def])
-           (l/if [le (<= (:commit-index (:disk x)) (:commit-index (:disk y)))]
-             [(l/rw [(if-holds le)]) (l/rw [Int32/<=-by-value] :at le) l/omega]
-             [(l/rw [(if-fails le)]) l/omega])])
-    (l/have take-prefix
-      (l/forall [xs [:vec Entry] m :nat k :nat]
-        (l/implies (<= m k)
-          (= (List/take m (map (fn [e] (:command e)) (List/drop 1 (List/take (+ k 1) xs))))
-             (map (fn [e] (:command e)) (List/drop 1 (List/take (+ m 1) xs))))))
-      := (fn [xs m k mk]
-           (by (l/have sub-eq (= (- (+ m 1) 1) m) :by [l/omega])
-               (l/have min-eq (= (min (+ m 1) (+ k 1)) (+ m 1)) :by [l/omega])
-               (l/rw [(<- List/map-take) (<- sub-eq) (<- (drop-take-eq (List/take (+ k 1) xs) 1 (+ m 1)))
-                      List/take-of-take min-eq sub-eq]))))
-    (l/rw [cx-eq cy-eq (take-prefix _ _ _ min-le-x) (take-prefix _ _ _ min-le-y)
-           (take-eq-of-agree _ _ _ agree-min)])
-    l/simp]}))
+   [(l/have stores := (stores-of ids nodes G L inv commits))
+    (l/obtain [ghost _ _ chains _ _ _ complete _ _ _ commit-oks _ _ _] := commits)
+    (l/simp :only [s/same-stores? List/every-iff-each])
+    (l/intro x x-in y y-in)
+    (l/rw [(stores x x-in) (stores y y-in)])
+    (l/obtain [[x-mem _] _ _ _] := (And/right inv x x-in))
+    (l/obtain [[y-mem _] _ _ _] := (And/right inv y y-in))
+    (l/rw [x-mem y-mem])
+    (l/if [same (= (:commit-index (:disk x)) (:commit-index (:disk y)))]
+      [(l/have agree := (commits-meet nodes ids G L _ _ _ _ _ _ distinct ghost chains complete
+                          (And/left (And/left chains x x-in)) (And/left (And/left chains y y-in))
+                          (commit-oks x x-in) (commit-oks y y-in) (by (l/rw [same]) (l/exact (Int/le-refl _)))))
+       (l/rw [(take-eq-of-agree _ _ _ agree) same])
+       l/simp]
+      (l/simp [same]))]}))
 
 ;; ---------------------------------------------------------------------------
 ;; The booted cluster.
@@ -1894,7 +1828,7 @@
     (and (= (:log (:disk n)) (core/initial-log)) (= (:role (:disk n)) :follower)
        (= (:current-term (:disk n)) 0) (= (:commit-index (:disk n)) 0)
        (= (:snapshot-index (:disk n)) 0) (= (:snapshot-term (:disk n)) 0)
-       (= (:snapshot-commands (:disk n)) []))
+       (= (:snapshot-store (:disk n)) (core/empty-store)))
     {:proof
    [(l/unfold s/boot :at n-in)
     (l/simp :only [List/mem-map] :at n-in)
@@ -1983,7 +1917,7 @@
      (l/rw [log-is commit-is snap-is sterm-is scmds-is])
      (l/unfold boot-full)
      (l/refine [?_ (by l/decide) (by l/decide) (by (l/simp [core/initial-log]))
-                (by (l/simp [core/initial-log])) (by (l/simp [core/initial-log]))
+                (by (l/simp [core/initial-log])) (by (l/simp [core/initial-log s/store-after]))
                 (by (l/simp [core/initial-log core/entry]))])
      (l/intro j small)
      (l/simp [core/initial-log] :at small)
@@ -2233,10 +2167,10 @@
 (l/deflemma compact-commit-match
   "compact! keeps the commit index and match map."
   [[st RaftState] [idx :i32]]
-  (and (= (:commit-index (core/compact! st idx)) (:commit-index st))
-       (= (:match (core/compact! st idx)) (:match st)))
+  (and (= (:commit-index (sm/compact! st idx w/apply-command)) (:commit-index st))
+       (= (:match (sm/compact! st idx w/apply-command)) (:match st)))
   {:proof
-   [(l/unfold core/compact!)
+   [(l/unfold sm/compact! core/compact!)
     (l/then l/split (l/try-step l/split) l/simp)]})
 
 (l/deflemma replicate-msg-cases
@@ -2520,8 +2454,8 @@
      (l/simp [core/handle-append-entries core/append-entries-reply core/reply-append
               es/handled-state elect submit submit-c cmp ap rp ae])
      (l/if [older (< (:term (:msg step)) (:current-term st))]
-       (l/simp [older core/commit-clients core/apply-committed-clients core/append-entries-state])
-       (l/simp [older core/commit-clients core/apply-committed-clients core/append-entries-state]))]
+       (l/simp [older core/append-entries-state])
+       (l/simp [older core/append-entries-state]))]
     [(l/rw [is-is-ack])
      (l/simp [core/handle-install-snapshot core/install-snapshot-reply core/reply-append
               es/handled-state elect submit submit-c cmp ap rp is])
@@ -2649,10 +2583,10 @@
        (l/if [older (< (:term (:msg step)) (:current-term st))]
          [(l/have f-eq (l/forall [G [:fn :nat [:vec Entry]] full [:vec Entry]] (= (full-step G full st step) full))
             := (fn [G full] (by (l/unfold full-step) (l/simp [elect submit submit-c cmp ae]) (l/intro h) l/omega)))
-          (l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients
+          (l/simp [older core/handle-append-entries
                    core/append-entries-state] :at [cand :goal])
           (l/exact [cand f-eq])]
-         (l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients
+         (l/simp [older core/handle-append-entries
                   core/append-entries-state] :at cand))])
     (l/rw [(if-fails ae)] :at [cand :goal])
     (l/when [ar (= (:type (:msg step)) :append-entries-response)]
@@ -2699,9 +2633,9 @@
     snap-real (<= 0 (l/int (:snapshot-index d)))
     snap-small (< (l/nat (l/int (:snapshot-index d))) (l/len full))
     log-is (= (:log d) (List/drop (l/nat (l/int (:snapshot-index d))) full))]
-    (= (core/last-entry (:log (core/compact! d idx))) (core/last-entry (:log d)))
+    (= (core/last-entry (:log (sm/compact! d idx w/apply-command))) (core/last-entry (:log d)))
     {:proof
-   [(l/unfold core/compact!)
+   [(l/unfold sm/compact! core/compact!)
     (l/if [c1 (<= idx (:snapshot-index d))]
       (l/simp [c1])
       (l/if [c2 (< (:commit-index d) idx)]
@@ -2767,7 +2701,7 @@
       [(l/obtain (or same-log is-cmp) := same-or-cmp)
        [(l/rw [same-log])
         (l/exact (asked r old-r rv x x-in from-y was-cand (by (l/rw [(<- same-term) term-y]))))]
-       [(l/have h-eq (= (es/handled-state (:disk x) step) (core/compact! (:disk x) (:compact-index step)))
+       [(l/have h-eq (= (es/handled-state (:disk x) step) (sm/compact! (:disk x) (:compact-index step) w/apply-command))
           :by [(l/simp [es/handled-state is-cmp])])
         (l/obtain [x-contig x-snap-real _ x-snap-small x-log _ _] := (snaps x x-in))
         (l/have le := (compact-last-entry (:disk x) (L (:id (:disk x))) (:compact-index step)
@@ -3025,10 +2959,10 @@
     (l/when [ae (= (:type (:msg step)) :append-entries)]
       [(l/rw [(if-holds ae)] :at [leader fresh same-leads :goal])
        (l/if [older (< (:term (:msg step)) (:current-term st))]
-         [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients
+         [(l/simp [older core/handle-append-entries
                    core/append-entries-state] :at [leader fresh])
           (l/exact (absurd leader fresh))]
-         (l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients
+         (l/simp [older core/handle-append-entries
                   core/append-entries-state] :at leader))])
     (l/rw [(if-fails ae)] :at [leader fresh same-leads :goal])
     (l/when [ar (= (:type (:msg step)) :append-entries-response)]
@@ -3137,14 +3071,14 @@
        (l/if [older (< (:term (:msg step)) (:current-term st))]
          [(l/refine (Or/left [(Or/left ?_) ?_ ?_
                               (fn [G full] (by (l/unfold full-step) (l/simp [elect submit submit-c cmp ae]) (l/intro h) l/omega))]))
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients
+          [(l/simp [older core/handle-append-entries
                     core/append-entries-state])]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients
+          [(l/simp [older core/handle-append-entries
                     core/append-entries-state])]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients
+          [(l/simp [older core/handle-append-entries
                     core/append-entries-state])]]
          [l/exfalso
-          (l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients
+          (l/simp [older core/handle-append-entries
                    core/append-entries-state] :at same-term)
           (l/exact (other same-term))])])
     (l/rw [(if-fails ae)] :at [same-term :goal])
@@ -3250,7 +3184,7 @@
   (and (= (:match (core/advance-commit s)) (:match s))
        (= (:log (core/advance-commit s)) (:log s)))
   {:proof
-   [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients])]})
+   [(l/simp [core/advance-commit core/advance-commit-to])]})
 
 (l/deflemma matched-mono
   "matched? holds on a larger network and a state of the same id and term."
@@ -3594,7 +3528,7 @@
        (= (:commit-index s2) (max (:commit-index s) (min (:leader-commit m) (core/last-new-index m))))
        (= (:snapshot-index s2) (:snapshot-index s))
        (= (:snapshot-term s2) (:snapshot-term s))
-       (= (:snapshot-commands s2) (:snapshot-commands s))))
+       (= (:snapshot-store s2) (:snapshot-store s))))
 
 (l/defprop installed-snap?
   "s2 is s after adopting InstallSnapshot m (term >= current-term,
@@ -3607,7 +3541,7 @@
        (= (:current-term s2) (:term m))
        (= (:snapshot-index s2) (:last-included-index m))
        (= (:snapshot-term s2) (:last-included-term m))
-       (= (:snapshot-commands s2) (:snapshot-commands m))
+       (= (:snapshot-store s2) (:snapshot-store m))
        (= (:commit-index s2) (:last-included-index m))
        (or (and (not= (:index (core/entry-at (:log s) (:last-included-index m))) -1)
                 (= (:term (core/entry-at (:log s) (:last-included-index m))) (:last-included-term m))
@@ -3677,7 +3611,7 @@
            (= (:commit-index (es/handled-state st step)) (:commit-index st))
            (= (:snapshot-index (es/handled-state st step)) (:snapshot-index st))
            (= (:snapshot-term (es/handled-state st step)) (:snapshot-term st))
-           (= (:snapshot-commands (es/handled-state st step)) (:snapshot-commands st))
+           (= (:snapshot-store (es/handled-state st step)) (:snapshot-store st))
            (l/forall [G [:fn :nat [:vec Entry]] full [:vec Entry]]
              (= (full-step G full st step) full)))
       (and (= (:role st) :leader) (= (:role (es/handled-state st step)) :leader)
@@ -3685,13 +3619,13 @@
            (= (:log (es/handled-state st step)) (:log st))
            (= (:snapshot-index (es/handled-state st step)) (:snapshot-index st))
            (= (:snapshot-term (es/handled-state st step)) (:snapshot-term st))
-           (= (:snapshot-commands (es/handled-state st step)) (:snapshot-commands st))
+           (= (:snapshot-store (es/handled-state st step)) (:snapshot-store st))
            (l/forall [G [:fn :nat [:vec Entry]] full [:vec Entry]]
              (= (full-step G full st step) full)))
       (and (es/submitting? st step) (= (:role st) :leader)
            (= (es/handled-state st step) (es/step-append st step)))
       (and (= (:kind step) :compact)
-           (= (es/handled-state st step) (core/compact! st (:compact-index step)))
+           (= (es/handled-state st step) (sm/compact! st (:compact-index step) w/apply-command))
            (l/forall [G [:fn :nat [:vec Entry]] full [:vec Entry]]
              (= (full-step G full st step) full)))
       (and (cs/delivered? step) (= (:type (:msg step)) :append-entries)
@@ -3799,33 +3733,33 @@
        (l/when [older (< (:term (:msg step)) (:current-term st))]
          [(l/refine (Or/left [?_ ?_ ?_ ?_ ?_
                               (fn [G full] (by (l/unfold full-step) (l/simp [elect submit submit-c cmp ae]) (l/intro h) l/omega))]))
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]])
+          [(l/simp [older core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older core/handle-append-entries core/append-entries-state])]])
        (l/if [passes (and (not= (:index (core/entry-at (:log st) (:prev-log-index (:msg step)))) -1)
                           (= (:term (core/entry-at (:log st) (:prev-log-index (:msg step))))
                              (:prev-log-term (:msg step))))]
          [(l/obtain [found same-term] := passes)
           (l/refine (Or/right (Or/right (Or/right (Or/right (Or/left [delivered ae [(by l/omega) found same-term ?_ ?_ ?_ ?_ ?_ ?_]]))))))
-          [(l/simp [older found same-term core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older found same-term core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older found same-term core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older found same-term core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older found same-term core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older found same-term core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]]
+          [(l/simp [older found same-term core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older found same-term core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older found same-term core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older found same-term core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older found same-term core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older found same-term core/handle-append-entries core/append-entries-state])]]
          [(l/refine (Or/left [?_ ?_ ?_ ?_ ?_
                               (fn [G full]
                                 (by (l/unfold full-step) (l/simp [elect submit submit-c cmp ae])
                                     (l/intro _ found same) (l/exact (absurd [found same] passes))))]))
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])
+          [(l/simp [older core/handle-append-entries core/append-entries-state])
            (l/exact (fn [found same] (absurd [found same] passes)))]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])
+          [(l/simp [older core/handle-append-entries core/append-entries-state])
            (l/exact (fn [found same] (absurd [found same] passes)))]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]
-          [(l/simp [older core/handle-append-entries core/commit-clients core/apply-committed-clients core/append-entries-state])]])])
+          [(l/simp [older core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older core/handle-append-entries core/append-entries-state])]
+          [(l/simp [older core/handle-append-entries core/append-entries-state])]])])
     (l/rw [(if-fails ae)])
     (l/when [ar (= (:type (:msg step)) :append-entries-response)]
       [(l/rw [(if-holds ar)])
@@ -3844,9 +3778,9 @@
                   [(l/simp [newer leader same mem success gt cs/advance-commit-fields])]
                   [(l/simp [newer leader same mem success gt cs/advance-commit-keeps])]
                   [(l/simp [newer leader same mem success gt (And/right (advance-commit-match _))])]
-                  [(l/simp [newer leader same mem success gt core/advance-commit core/advance-commit-to core/apply-committed-clients])]
-                  [(l/simp [newer leader same mem success gt core/advance-commit core/advance-commit-to core/apply-committed-clients])]
-                  [(l/simp [newer leader same mem success gt core/advance-commit core/advance-commit-to core/apply-committed-clients])]]
+                  [(l/simp [newer leader same mem success gt core/advance-commit core/advance-commit-to])]
+                  [(l/simp [newer leader same mem success gt core/advance-commit core/advance-commit-to])]
+                  [(l/simp [newer leader same mem success gt core/advance-commit core/advance-commit-to])]]
                  (l/refine (Or/left [(by (l/simp [newer leader same mem success gt])) (by (l/simp [newer leader same mem success gt]))
                                      (by (l/simp [newer leader same mem success gt])) (by (l/simp [newer leader same mem success gt]))
                                      (by (l/simp [newer leader same mem success gt])) f-eq])))
@@ -4320,7 +4254,7 @@
     (l/split)
     [l/omega]
     [(l/unfold core/advance-commit-to)
-     (l/simp :only [core/apply-committed-clients])
+     l/dsimp
      (l/rw [Int32/max-def])
      (l/if [le (<= (:commit-index s)
                    (core/commit-index-next (:commit-index s) (:current-term s)
@@ -4337,21 +4271,31 @@
     {:proof
    [(l/rw [(<- ci)]) (l/exact (advance-commit-ge s))]}))
 
+(l/deflemma advance-commit-snaps
+  "advance-commit keeps the snapshot."
+  [[s RaftState]]
+  (l/same-fields (core/advance-commit s) s
+    [:snapshot-index :snapshot-term :snapshot-store])
+  {:proof
+   [(l/unfold core/advance-commit core/advance-commit-to)
+    l/dsimp
+    (l/then l/split l/simp)]})
+
 (l/deflemma step-append-snaps
   "step-append preserves snapshot metadata and does not lower commit-index."
   [[d RaftState] [step Step]]
   (and (= (:snapshot-index (es/step-append d step)) (:snapshot-index d))
        (= (:snapshot-term (es/step-append d step)) (:snapshot-term d))
-       (= (:snapshot-commands (es/step-append d step)) (:snapshot-commands d))
+       (= (:snapshot-store (es/step-append d step)) (:snapshot-store d))
        (<= (l/int (:commit-index d)) (l/int (:commit-index (es/step-append d step)))))
   {:proof
    [(l/rw [(es/step-append-eq d step)])
     (l/have h := (advance-commit-ge (es/step-append-base d step)))
     (l/simp [es/step-append-base] :at h)
     (l/refine [?_ ?_ ?_ h])
-    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients es/step-append-base])]
-    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients es/step-append-base])]
-    [(l/simp [core/advance-commit core/advance-commit-to core/apply-committed-clients es/step-append-base])]]})
+    [(l/simp [advance-commit-snaps es/step-append-base])]
+    [(l/simp [advance-commit-snaps es/step-append-base])]
+    [(l/simp [advance-commit-snaps es/step-append-base])]]})
 
 (l/deflemma merged-chain
   "Under the invariant, a node's full log merged with an AppendEntries on the
@@ -4499,30 +4443,30 @@
     ;; 4. compaction
     [(l/rw [(f-eq G (L (:id (:disk x)))) is-compact])
      (l/when [c1 (<= (:compact-index step) (:snapshot-index (:disk x)))]
-       [(l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x))
-          :by [(l/simp [core/compact! c1])])
+       [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x))
+          :by [(l/simp [sm/compact! core/compact! c1])])
         (l/rw [no-op])
         (l/exact [x-contig x-snap-real x-snap-le x-snap-small x-log x-cmds x-sterm])])
      (l/when [c2 (< (:commit-index (:disk x)) (:compact-index step))]
-       [(l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x))
-          :by [(l/simp [core/compact! c1 c2])])
+       [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x))
+          :by [(l/simp [sm/compact! core/compact! c1 c2])])
         (l/rw [no-op])
         (l/exact [x-contig x-snap-real x-snap-le x-snap-small x-log x-cmds x-sterm])])
      (l/when [miss (= (:index (core/entry-at (:log (:disk x)) (:compact-index step))) -1)]
-       [(l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x))
-          :by [(l/simp [core/compact! c1 c2 miss])])
+       [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x))
+          :by [(l/simp [sm/compact! core/compact! c1 c2 miss])])
         (l/rw [no-op])
         (l/exact [x-contig x-snap-real x-snap-le x-snap-small x-log x-cmds x-sterm])])
      (l/if [emp (= (core/active-config (:snapshot-config (:disk x))
                      (filter (fn [z] (and (< (:snapshot-index (:disk x)) (:index z)) (<= (:index z) (:compact-index step)))) (:log (:disk x))))
                    [])]
        [(l/simp :at emp)
-        (l/have no-op (= (core/compact! (:disk x) (:compact-index step)) (:disk x))
-          :by [(l/simp [core/compact! c1 c2 miss emp])])
+        (l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x))
+          :by [(l/simp [sm/compact! core/compact! c1 c2 miss emp])])
         (l/rw [no-op])
         (l/exact [x-contig x-snap-real x-snap-le x-snap-small x-log x-cmds x-sterm])]
        [(l/simp :at emp)
-        (l/unfold core/compact!)
+        (l/unfold sm/compact! core/compact!)
         (l/simp :only [c1 c2 miss ite-false])
         (l/rw [(if-fails (by (l/simp [emp])))])
         l/dsimp
@@ -4544,38 +4488,11 @@
                               (- (l/nat (l/int (:compact-index step))) (l/nat (l/int (:snapshot-index (:disk x))))))
                            (l/nat (l/int (:compact-index step)))) :by [l/omega])
          (l/rw [sum-eq])]
-        ;; snapshot commands
-        [(l/rw [x-log] :at x-no-cfg)
-         (l/rw [x-log x-cmds])
-         (l/rw [(filter-between-drop-take _ (l/nat (l/int (:snapshot-index (:disk x))))
-                  (+ (l/nat (l/int (:snapshot-index (:disk x)))) 1)
-                  (+ (l/nat (l/int (:compact-index step))) 1)
-                  _ dc (by l/omega)
-                  (fn [z _]
-                    [(fn [h]
-                       (by (l/if [gt (< (:snapshot-index (:disk x)) (:index z))]
-                             [(l/simp [gt] :at h)
-                              (l/have h1 := (Iff/forward Int32/less-by-value gt))
-                              (l/have h2 := (Iff/forward Int32/<=-by-value h))
-                              (l/exact [(by l/omega) (by l/omega)])]
-                             (l/simp [gt] :at h))))
-                     (fn [lo hi]
-                       (by (l/have gt (< (:snapshot-index (:disk x)) (:index z))
-                             := (Iff/backward Int32/less-by-value (by l/omega)))
-                           (l/have le (<= (:index z) (:compact-index step))
-                             := (Iff/backward Int32/<=-by-value (by l/omega)))
-                           (l/simp [gt le])))]))])
-         (l/rw [(filter-id _ _
-                  (fn [z z-in]
-                    (by (l/have z-in-log := (List/in-take-is-in (List/in-drop-is-in z-in)))
-                        (l/simp [core/config-entry? (x-no-cfg z z-in-log)]))))])
-         (l/have d1 (= (- (+ (l/nat (l/int (:snapshot-index (:disk x)))) 1)
-                          (l/nat (l/int (:snapshot-index (:disk x))))) 1) :by [l/omega])
-         (l/rw [d1 (<- (drop-take-eq (L (:id (:disk x))) (l/nat (l/int (:snapshot-index (:disk x))))
-                                     (+ (l/nat (l/int (:compact-index step))) 1)))
-                List/drop-drop (<- List/map-append)
-                (take-drop-slice (L (:id (:disk x))) (l/nat (l/int (:snapshot-index (:disk x))))
-                                 (l/nat (l/int (:compact-index step))) (by l/omega) (by l/omega))])]
+        ;; snapshot store
+        [(l/rw [x-log x-cmds])
+         (l/refine (Eq/trans ?_ (store-further (L (:id (:disk x))) (:snapshot-index (:disk x)) (:compact-index step)
+                                     x-contig x-snap-real (by l/omega) (by l/omega))))
+         l/simp]
         ;; snapshot term
         [(l/rw [x-log ea-eq idx-at])]])]
     ;; 5. AppendEntries merged
@@ -5754,7 +5671,7 @@
                      (core/entry-at (:log (es/handled-state (:disk x) step))
                                     (:snapshot-index (es/handled-state (:disk x) step))))
        :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
-     (l/have m-sc (= (:snapshot-commands m) (:snapshot-commands (es/handled-state (:disk x) step)))
+     (l/have m-sc (= (:snapshot-store m) (:snapshot-store (es/handled-state (:disk x) step)))
        :by [(l/rw [is-is]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])])
      (l/have ghost-is (= (G2 (:current-term (es/handled-state (:disk x) step))) (L2 (:id (:disk x))))
        :by [(l/rw [(next _) same-id]) (l/unfold ghost-after) (l/rw [(if-holds [is-leader rfl])])])
@@ -5973,18 +5890,18 @@
            (if-fails not-ap) (if-fails not-rp)
            (if-fails rv) (if-fails vr) (if-holds is-ae)])
     (l/refine [term-le found same-term ?_ ?_ ?_ ?_ ?_ ?_])
-    [(l/simp [older found same-term core/handle-append-entries core/commit-clients
-              core/apply-committed-clients core/append-entries-state])]
-    [(l/simp [older found same-term core/handle-append-entries core/commit-clients
-              core/apply-committed-clients core/append-entries-state])]
-    [(l/simp [older found same-term core/handle-append-entries core/commit-clients
-              core/apply-committed-clients core/append-entries-state])]
-    [(l/simp [older found same-term core/handle-append-entries core/commit-clients
-              core/apply-committed-clients core/append-entries-state])]
-    [(l/simp [older found same-term core/handle-append-entries core/commit-clients
-              core/apply-committed-clients core/append-entries-state])]
-    [(l/simp [older found same-term core/handle-append-entries core/commit-clients
-              core/apply-committed-clients core/append-entries-state])]]}))
+    [(l/simp [older found same-term core/handle-append-entries
+              core/append-entries-state])]
+    [(l/simp [older found same-term core/handle-append-entries
+              core/append-entries-state])]
+    [(l/simp [older found same-term core/handle-append-entries
+              core/append-entries-state])]
+    [(l/simp [older found same-term core/handle-append-entries
+              core/append-entries-state])]
+    [(l/simp [older found same-term core/handle-append-entries
+              core/append-entries-state])]
+    [(l/simp [older found same-term core/handle-append-entries
+              core/append-entries-state])]]}))
 
 (l/deflemma held-agrees
   "A chain holding a position G t owns agrees with G t up to it."
@@ -7075,18 +6992,14 @@
       (run-cluster-commit _ ids actions distinct real (by (l/simp :using short))))
     (l/exact (leaders-complete-of ids _ G L distinct inv commit))]})
 
-(l/defthm cluster-snapshot-safety
-  "Raft's Snapshot Safety, for the real raft.server: in a cluster of
-  distinct, real ids, through any deliveries, timeouts, client commands,
-  compactions, InstallSnapshot RPCs and crashes (runs shorter than i32max
-  actions), every node's committed-commands-vec (snapshot-commands followed
-  by uncompacted committed log commands) has length equal to its commit-index
-  and agrees with every other node's up to the smaller of their commit
-  indexes."
-  (s/snapshot-safety false)
+(l/defthm cluster-same-store
+  "The store of the real raft.server: through any deliveries, timeouts, client commands,
+  compactions, snapshots sent and crashes, two nodes that committed as much have the same
+  contents, whatever `apply-command` does. A run is shorter than i32max actions."
+  (s/same-store false w/apply-command)
   {:proof
    [(l/intro ids actions ok short)
     (l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
     (l/obtain [inv matching [G L commit]] :=
       (run-cluster-commit _ ids actions distinct real (by (l/simp :using short))))
-    (l/exact (committed-commands-of ids _ G L distinct inv commit))]})
+    (l/exact (same-stores-of ids _ G L distinct inv commit))]})

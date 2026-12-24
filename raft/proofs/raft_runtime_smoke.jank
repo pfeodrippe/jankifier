@@ -2,12 +2,18 @@
   (:require [raft.server :as server]
             [raft.transport :as transport]
             [raft.core :as core]
+            [raft.sm :as sm]
             [raft.storage :as storage]))
 
 (defn show [label value]
   (println label value))
 
 (def data (str "/tmp/raft-runtime-smoke-" (cpp/jank.runtime.current_time)))
+
+(defn every-command
+  "A store that keeps every command."
+  [commands command]
+  (conj (or commands []) command))
 
 (defn open-store [id peers]
   (storage/open! (str data "/" id) (core/new-state id peers)))
@@ -18,13 +24,14 @@
   (let [state (storage/state (open-store (:id s) [1 2 3]))]
     {:term (:current-term state)
      :commit-index (:commit-index state)
-     :commands (core/committed-commands-vec state)}))
+     :commands (:contents (sm/committed-store state every-command))}))
 
 (let [now (atom 0)
       clock (fn [] (deref now))
       net (transport/memory-network)
       mk (fn [id] (server/new-server id [1 2 3] net
                                      {:clock clock
+                                      :apply every-command
                                       :store (open-store id [1 2 3])}))
       servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))]
   (loop [i 0]
@@ -74,9 +81,10 @@
               (map (fn [s] [(:id s) (server/committed-commands s)]) alive))
         (when leader2
           (server/compact! leader2 (:commit-index (deref (:state leader2))))
-          (show "raft-runtime-snapshot:" (server/snapshot leader2))
+          (show "raft-runtime-snapshot:" (:contents (:snapshot-store (deref (:state leader2)))))
           (let [s4 (server/new-server 4 [] net
                                       {:clock clock
+                                       :apply every-command
                                        :store (open-store 4 [])})
                 alive4 (conj (vec alive) s4)]
             (server/add-peer! leader2 4)

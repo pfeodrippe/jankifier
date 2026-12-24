@@ -1,10 +1,10 @@
 (ns raft.proof.prod-rpc-safety
   "Section 31.2: Universal and whole-stack Lean 4 proofs over REAL raft.rpc
   (client/admin binary TLV RPC server, automatic leader redirect, bounded
-  proposal backpressure, per-peer inflight AppendEntries window, and bounded
-  TTL + capacity client session deduplication table).
+  proposal backpressure and per-peer inflight AppendEntries window). That a client's
+  write is done once is raft.proof.client-safety's.
   Zero l/defmodel replacing jank code — ONLY thin POSIX/C++ l/defcpp-model
-  stubs, standard Lean axioms only, plus 3 real non-vacuity negative mutants."
+  stubs, standard Lean axioms only, plus real negative mutants."
   (:require [jank2lean :as l :refer [by]]
             [raft.core :as core]
             [raft.bin :as bin]
@@ -31,16 +31,6 @@
 ;; ===========================================================================
 ;; Struct Models & Pure Schemas for raft.rpc
 ;; ===========================================================================
-
-(l/defstruct-model RpcSession
-  [[:client-id :i32]
-   [:request-id :i32]
-   [:result :i32]
-   [:ts-ms :i64]])
-
-(l/defstruct-model RpcLookupRes
-  [[:found :bool]
-   [:result :i32]])
 
 (l/defstruct-model RpcHopRes
   [[:follow :bool]
@@ -80,13 +70,6 @@
    [:deadline :i64]])
 
 (l/defschema raft.core/member? [[xs [:vec :i32]] [x :i32]] :bool)
-(l/defschema raft.rpc/make-session [[cid :i32] [rid :i32] [res :i32] [ts :i64]] RpcSession)
-(l/defschema raft.rpc/make-lookup-res [[found :bool] [res :i32]] RpcLookupRes)
-(l/defschema raft.rpc/session-fresh? [[e RpcSession] [now :i64] [ttl :i64]] :bool)
-(l/defschema raft.rpc/drop-oldest-to-cap [[entries [:vec RpcSession]] [max-s :nat]] [:vec RpcSession])
-(l/defschema raft.rpc/prune-client-sessions [[entries [:vec RpcSession]] [now :i64] [ttl :i64] [max-s :nat]] [:vec RpcSession])
-(l/defschema raft.rpc/lookup-client-session [[entries [:vec RpcSession]] [cid :i32] [rid :i32] [now :i64] [ttl :i64]] RpcLookupRes)
-(l/defschema raft.rpc/record-client-session [[entries [:vec RpcSession]] [cid :i32] [rid :i32] [res :i32] [now :i64] [ttl :i64] [max-s :nat]] [:vec RpcSession])
 (l/defschema raft.rpc/can-accept-proposal? [[pending :i32] [max-p :i32]] :bool)
 (l/defschema raft.rpc/accept-proposal [[pending :i32] [max-p :i32]] :i32)
 (l/defschema raft.rpc/complete-proposal [[pending :i32]] :i32)
@@ -117,69 +100,6 @@
        (l/if [heq (= pk k)]
          (l/simp [heq get])
          (l/simp [heq get ih]))])]})
-
-;; ===========================================================================
-;; THEOREM 1: Bounded Session Deduplication Table (Capacity Cap & TTL Safety)
-;; ===========================================================================
-
-(l/defthm raft-rpc-session-gc-bound-and-ttl-safety
-  "Bounded client session GC on REAL raft.rpc:
-   1. `drop-oldest-to-cap`, `prune-client-sessions`, and `record-client-session`
-      ALWAYS enforce `length <= max-sessions` for EVERY session vector, timestamp,
-      TTL, and cap — preventing unbounded memory growth.
-   2. Any session whose timestamp is older than `ttl-ms` is rejected by
-      `session-fresh?`.
-   3. Recording a fresh `(cid, rid) -> res` with `max-sessions >= 1` and
-      `0 <= ttl <= 60000` makes `lookup-client-session` immediately return
-      `{:found true :result res}`."
-  [[entries [:vec RpcSession]] [e RpcSession] [cid :i32] [rid :i32] [res :i32]
-   [now :i64] [ttl :i64] [max-s :nat]]
-  (and (<= (l/len (rpc/drop-oldest-to-cap entries max-s)) max-s)
-       (<= (l/len (rpc/prune-client-sessions entries now ttl max-s)) max-s)
-       (<= (l/len (rpc/record-client-session entries cid rid res now ttl max-s)) max-s)
-       (l/=> (and (<= 0 ttl) (<= (+ (:ts-ms e) ttl) (- now 1))
-                  (<= -1000000000 (:ts-ms e)) (<= (:ts-ms e) 1000000000)
-                  (<= -1000000000 now) (<= now 1000000000) (<= ttl 1000000000))
-             (= (rpc/session-fresh? e now ttl) false))
-       (l/=> (and (<= 1 max-s) (<= 0 ttl) (<= ttl 60000)
-                  (<= 0 now) (<= now 1000000000))
-             (= (rpc/lookup-client-session
-                  (rpc/record-client-session [] cid rid res now ttl max-s)
-                  cid rid now ttl)
-                {:found true :result res})))
-  {:proof
-   [(l/have hdrop
-      (l/forall [xs [:vec RpcSession]]
-        (<= (l/len (rpc/drop-oldest-to-cap xs max-s)) max-s))
-      :by [(l/intro xs)
-           (l/unfold rpc/drop-oldest-to-cap)
-           (l/if [hz (= max-s 0)]
-             (l/simp [hz])
-             (l/if [hle (<= (l/len xs) max-s)]
-               (l/simp [hz hle])
-               [(l/simp [hz hle List/length-drop]) l/omega]))])
-    (l/refine
-      [(hdrop entries)
-       (by (l/unfold rpc/prune-client-sessions) (l/exact (hdrop _)))
-       (by (l/unfold rpc/record-client-session) (l/exact (hdrop _)))
-       (by (l/intro h)
-           (l/obtain [ht0 hexp hts1 hts2 hn1 hn2 httl] := h)
-           (l/unfold rpc/session-fresh?)
-           (l/simp)
-           (l/intro _)
-           (l/have hadd := (l/add-of-fits (:ts-ms e) ttl (by l/omega)))
-           (l/have hsub := (l/sub-of-fits now 1 (by l/omega)))
-           (l/rw [hadd hsub] :at hexp)
-           (l/rw [hadd])
-           l/omega)
-       (by (l/intro h)
-           (l/obtain [hm1 ht0 httl hn0 hn1] := h)
-           (l/unfold rpc/record-client-session rpc/drop-oldest-to-cap
-                     rpc/lookup-client-session rpc/make-session rpc/make-lookup-res rpc/session-fresh?)
-           (l/have hnz (not (<= max-s 0)) :by [l/omega])
-           (l/have hadd := (l/add-of-fits now ttl (by l/omega)))
-           (l/simp [hnz hm1 ht0 hadd])
-           l/omega)])]})
 
 ;; ===========================================================================
 ;; THEOREM 2: Proposal Backpressure & Per-Peer Inflight Window Safety
@@ -367,19 +287,14 @@
 (l/defcpp-model "raft_tcp_sleep" pr-tcp-sleep)
 (l/defstruct-model PrRpcOpts
   [[:max-pending [:maybe :i32]]
-   [:max-sessions [:maybe :nat]]
-   [:session-ttl-ms [:maybe :i64]]
    [:wait-ms [:maybe :i64]]])
 (l/defstruct-model PrRpcState
-  [[:sessions [:atom [:vec RpcSession]]]
-   [:waits [:atom [:vec RpcWait]]]
+  [[:waits [:atom [:vec RpcWait]]]
    [:read-seq [:atom :i32]]
    [:wait-ms :i64]
    [:pending [:atom :i32]]
    [:leader-hint [:atom :i32]]
-   [:max-pending :i32]
-   [:max-sessions :nat]
-   [:session-ttl-ms :i64]])
+   [:max-pending :i32]])
 (l/defstruct-model PrRpcSrv
   [[:port :i32]
    [:listener :i32]
@@ -388,15 +303,17 @@
 (l/defstruct-model PrEntry
   [[:index :i32] [:term :i32] [:command :i32] [:config [:vec :i32]]
    [:client-id :i32] [:request-id :i32]])
+(l/defstruct-model AppliedStore
+  [[:contents [:maybe [:map :i32 :i32]]]
+   [:done [:map :i32 :i32]]])
+
 (l/defstruct-model PrState
   [[:id :i32] [:role :keyword] [:leader :i32] [:current-term :i32] [:voted-for :i32]
    [:peers [:vec :i32]] [:votes [:vec :i32]]
    [:log [:vec PrEntry]] [:commit-index :i32]
    [:next [:map :i32 :i32]] [:match [:map :i32 :i32]]
    [:snapshot-index :i32] [:snapshot-term :i32]
-   [:snapshot-commands [:vec :i32]] [:snapshot-config [:vec :i32]]
-   [:client-results [:map [:vec :i32] :i32]]
-   [:snapshot-client-results [:map [:vec :i32] :i32]]])
+   [:snapshot-store AppliedStore] [:snapshot-config [:vec :i32]]])
 (l/defstruct-model PrReadIdxRes
   [[:ok :bool] [:read-index :i32]])
 (l/defstruct-model PrPromoteRes
@@ -406,8 +323,7 @@
    [:leader-id :i32] [:prev-log-index :i32] [:prev-log-term :i32]
    [:entries [:vec PrEntry]] [:leader-commit :i32]
    [:last-included-index :i32] [:last-included-term :i32]
-   [:snapshot-entry PrEntry] [:snapshot-commands [:vec :i32]]
-   [:snapshot-client-results [:map [:vec :i32] :i32]]
+   [:snapshot-entry PrEntry] [:snapshot-store AppliedStore]
    [:snapshot-config [:vec :i32]]
    [:seq :i32]])
 (l/defstruct-model PrMetrics
@@ -442,11 +358,28 @@
    [:peers [:vec :i32]]
    [:net PrNet]
    [:clock [:fn :nil :i64]]
+   [:apply [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]
    [:store [:maybe Store]]
    [:alive [:atom :bool]]
    [:state [:atom PrState]]
    [:learners [:atom [:vec :i32]]]
    [:metrics [:atom [:map :keyword :i32]]]])
+
+(l/defschema raft.sm/empty-kv [] [:map :i32 :i32])
+(l/defschema raft.sm/apply-kv-cmd [[kv [:maybe [:map :i32 :i32]]] [cmd :i32]] [:map :i32 :i32])
+(l/defschema raft.core/empty-store [] AppliedStore)
+(l/defschema raft.core/last-request [[s PrState] [cid :i32]] :i32)
+(l/defschema raft.core/commands-after-snapshot [[s PrState]] [:vec PrEntry])
+(l/defschema raft.core/committed-store [[s PrState] [apply-entry [:fn AppliedStore PrEntry AppliedStore]]] AppliedStore)
+(l/defschema raft.core/compact! [[s PrState] [idx :i32] [apply-entry [:fn AppliedStore PrEntry AppliedStore]]] PrState)
+(l/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :i32] [lid :i32] [lii :i32] [lit :i32] [se PrEntry] [store AppliedStore] [scfg [:vec :i32]]] PrMsg)
+(l/defschema raft.sm/done? [[store AppliedStore] [cid :i32] [rid :i32]] :bool)
+(l/defschema raft.sm/apply-entry [[apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]] [store AppliedStore] [e PrEntry]] AppliedStore)
+(l/defschema raft.sm/committed-store [[s PrState] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] AppliedStore)
+(l/defschema raft.sm/compact! [[s PrState] [idx :i32] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] PrState)
+(l/defschema raft.server/contents [[srv PrServer]] [:maybe [:map :i32 :i32]])
+(l/defschema raft.rpc/wait-for-put! [[rs PrRpcState] [fd :i32] [req RpcReq] [term :i32] [index :i32] [now :i64]] RpcReply)
+(l/defschema raft.rpc/finish-wait! [[srv PrServer] [rs PrRpcState] [w RpcWait] [outcome :keyword]] RpcReply)
 
 
 (l/defstruct-model PrTcpRecvLoopRes
@@ -497,11 +430,10 @@
 (defn run-real-rpc-transport! [op]
   (reset! pr-fds 0)
   (case op
-    0 (let [rs (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil :wait-ms nil})
+    0 (let [rs (rpc/new-rpc-state {:max-pending nil :wait-ms nil})
             srv (rpc/start-rpc-server! 9701)
             _ (rpc/close-rpc-server! srv)]
         (and (= (:max-pending rs) 1024)
-             (= (:max-sessions rs) 4096)
              (= (deref pr-fds) 0)))
     (let [addrs (pr-addrs)
           r2 (rpc/rpc-call-with-redirect! addrs 1 (pr-mk-req :status) 2 10)]
@@ -545,9 +477,6 @@
 (l/defschema raft.core/last-index [[log [:vec PrEntry]]] :i32)
 (l/defschema raft.core/last-term [[log [:vec PrEntry]]] :i32)
 (l/defschema raft.core/entry-at [[log [:vec PrEntry]] [idx :i32]] PrEntry)
-(l/defschema raft.core/committed-entries [[s PrState]] [:vec PrEntry])
-(l/defschema raft.core/committed-commands-vec [[s PrState]] [:vec :i32])
-(l/defschema raft.core/request-key [[cid :i32] [rid :i32]] [:vec :i32])
 (l/defschema raft.core/new-client-request? [[s PrState] [cid :i32] [rid :i32]] :bool)
 (l/defschema raft.core/append-command [[s PrState] [cmd :i32]] PrState)
 (l/defschema raft.core/append-client-entry [[s PrState] [cid :i32] [rid :i32] [cmd :i32]] PrState)
@@ -559,11 +488,7 @@
 (l/defschema raft.core/append-remove-peer [[s PrState] [peer :i32]] PrState)
 (l/defschema raft.core/next-index [[s PrState] [p :i32]] :i32)
 (l/defschema raft.core/append-request [[from :i32] [to :i32] [term :i32] [lid :i32] [pli :i32] [plt :i32] [es [:vec PrEntry]] [lc :i32]] PrMsg)
-(l/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :i32] [lid :i32] [lii :i32] [lit :i32] [se PrEntry] [sc [:vec :i32]] [scr [:map [:vec :i32] :i32]] [scfg [:vec :i32]]] PrMsg)
 (l/defschema raft.cluster/replicate-msg [[s PrState] [to :i32]] PrMsg)
-(l/defschema raft.sm/empty-kv [] [:map :i32 :i32])
-(l/defschema raft.sm/replay-kv [[cmds [:vec :i32]]] [:map :i32 :i32])
-(l/defschema raft.sm/state-kv [[s PrState]] [:map :i32 :i32])
 (l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
 (l/defschema raft.protocol/read-index-ready? [[s PrState]] :bool)
 (l/defschema raft.protocol/confirm-read-index [[s PrState] [acks [:vec :i32]]] PrReadIdxRes)
@@ -601,14 +526,11 @@
 (l/defschema raft.sm/kv-put? [[cmd :i32]] :bool)
 (l/defschema raft.sm/decode-key [[cmd :i32]] :i32)
 (l/defschema raft.sm/decode-val [[cmd :i32]] :i32)
-(l/defschema raft.sm/apply-kv-cmd [[kv [:map :i32 :i32]] [cmd :i32]] [:map :i32 :i32])
-(l/defschema raft.core/request-seen? [[s PrState] [cid :i32] [rid :i32]] :bool)
 (l/defschema raft.core/match-values [[m [:map :i32 :i32]]] [:vec :i32])
 (l/defschema raft.core/count-at-least [[xs [:vec :i32]] [n :i32]] :nat)
 (l/defschema raft.core/commit-candidate [[peers [:vec :i32]] [m [:map :i32 :i32]]] :i32)
 (l/defschema raft.core/commit-index-next [[c :i32] [t :i32] [cand :i32] [ct :i32]] :i32)
 (l/defschema raft.core/client-entry? [[e PrEntry]] :bool)
-(l/defschema raft.core/apply-committed-clients [[s PrState] [from :i32] [to :i32]] PrState)
 (l/defschema raft.core/advance-commit-to [[s PrState] [cand :i32]] PrState)
 (l/defschema raft.core/advance-commit [[s PrState]] PrState)
 (l/defschema raft.core/remove-from-vec [[xs [:vec :i32]] [x :i32]] [:vec :i32])
@@ -626,7 +548,6 @@
 (l/defschema raft.server/broadcast-learners! [[srv PrServer]] :nil)
 (l/defschema raft.server/submit! [[srv PrServer] [cmd :i32]] :bool)
 (l/defschema raft.server/submit-client! [[srv PrServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
-(l/defschema raft.server/kv-state [[srv PrServer]] [:map :i32 :i32])
 (l/defschema raft.server/read-index [[srv PrServer] [acks [:vec :i32]]] PrReadIdxRes)
 (l/defschema raft.server/add-peer! [[srv PrServer] [p :i32]] :bool)
 (l/defschema raft.server/remove-peer! [[srv PrServer] [p :i32]] :bool)
@@ -641,7 +562,6 @@
 (l/defschema raft.rpc/read-check-answer? [[state PrState] [msg PrMsg]] :bool)
 (l/defschema raft.rpc/add-read-ack [[w RpcWait] [msg PrMsg]] RpcWait)
 (l/defschema raft.rpc/log-request-index [[log [:vec PrEntry]] [cid :i32] [rid :i32]] :i32)
-(l/defschema raft.rpc/request-index [[log [:vec PrEntry]] [cid :i32] [rid :i32]] :i32)
 (l/defschema raft.rpc/error-reply [[error :keyword] [hint :i32] [term :i32]] RpcReply)
 (l/defschema raft.rpc/waiting-reply [[term :i32]] RpcReply)
 (l/defschema raft.rpc/own-leader-hint [[srv PrServer] [rpc-state PrRpcState]] :i32)
@@ -650,7 +570,6 @@
 (l/defschema raft.rpc/add-wait! [[rpc-state PrRpcState] [w RpcWait]] RpcReply)
 (l/defschema raft.rpc/start-put! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq] [now :i64]] RpcReply)
 (l/defschema raft.rpc/start-read-index! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [now :i64]] RpcReply)
-(l/defschema raft.rpc/finish-wait! [[srv PrServer] [rpc-state PrRpcState] [w RpcWait] [outcome :keyword] [now :i64]] RpcReply)
 (l/defschema raft.rpc/finish-waits! [[srv PrServer] [rpc-state PrRpcState]] :nat)
 (l/defschema raft.rpc/handle-rpc-request! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq]] RpcReply)
 (l/defschema raft.rpc/poll-rpc-server! [[rpc-srv PrRpcSrv] [srv PrServer] [rpc-state PrRpcState]] :nat)
@@ -673,6 +592,7 @@
          :token nil
          :partition (atom #{})}
    :clock pr-clock
+   :apply sm/apply-kv-cmd
    :store nil
    :alive (atom true)
    :state (atom {:id 1 :role role :leader 1 :current-term 2 :voted-for 1
@@ -681,15 +601,14 @@
                        {:index 1 :term 2 :command 1001 :config [] :client-id -1 :request-id -1}]
                  :commit-index 1 :next {} :match {}
                  :snapshot-index 0 :snapshot-term 0
-                 :snapshot-commands [] :snapshot-config []
-                 :client-results {} :snapshot-client-results {}})
+                 :snapshot-store (core/empty-store) :snapshot-config []})
    :learners (atom [])
    :metrics (atom {:node-id 1 :rpcs-sent 0 :rpcs-received 0 :wal-fsyncs 0
                    :elections-started 0 :transfers-started 0 :batches-submitted 0})})
 (l/defschema pr-mk-server [[role :keyword]] PrServer)
 
 (defn pr-new-rpc-state []
-  (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil :wait-ms nil}))
+  (rpc/new-rpc-state {:max-pending nil :wait-ms nil}))
 (l/defschema pr-new-rpc-state [] PrRpcState)
 
 (defn pr-leader-of-three
@@ -705,7 +624,7 @@
    :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
    :last-included-index 0 :last-included-term 0
    :snapshot-entry {:term 0 :index 0 :command 0 :client-id 0 :request-id 0 :config []}
-   :snapshot-commands [] :snapshot-client-results {} :snapshot-config []
+   :snapshot-store (core/empty-store) :snapshot-config []
    :auth nil :seq seq})
 (l/defschema pr-read-ack [[from :i32] [seq :i32]] PrMsg)
 
@@ -716,7 +635,7 @@
                 :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
                 :last-included-index 0 :last-included-term 0
                 :snapshot-entry {:term 0 :index 0 :command 0 :client-id 0 :request-id 0 :config []}
-                :snapshot-commands [] :snapshot-client-results {} :snapshot-config []
+                :snapshot-store (core/empty-store) :snapshot-config []
                 :auth nil :seq 0}
         h-upd (rpc/record-leader-hint! rs 1 ae-msg)
         r (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :kv-put))
@@ -734,18 +653,19 @@
   (let [srv (pr-leader-of-three)
         rs (pr-new-rpc-state)
         sa (:state srv)
-        _ (reset! pr-fds 2)
+        _ (reset! pr-fds 3)
         r1 (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :kv-put))
         waiting1 (rpc/finish-waits! srv rs)
         r2 (rpc/handle-rpc-request! srv rs 6 (pr-mk-req :kv-put))
         waiting2 (rpc/finish-waits! srv rs)
         _ (swap! sa (fn [s] (core/advance-commit (assoc s :match {1 2, 2 2}))))
         waiting3 (rpc/finish-waits! srv rs)
-        r3 (rpc/handle-rpc-request! srv rs 7 (pr-mk-req :kv-put))]
+        r3 (rpc/handle-rpc-request! srv rs 7 (pr-mk-req :kv-put))
+        waiting4 (rpc/finish-waits! srv rs)]
     (and (= r1 (rpc/waiting-reply 2)) (= waiting1 1)
          (= r2 (rpc/waiting-reply 2)) (= waiting2 2)
          (= waiting3 0) (= (deref pr-fds) 0) (= (deref (:pending rs)) 0)
-         (= r3 (rpc/ok-reply 2 2))
+         (= r3 (rpc/waiting-reply 2)) (= waiting4 0)
          (= (count (:log (deref sa))) 3))))
 (l/defschema write-waits-for-its-commit! [] :bool)
 
@@ -757,11 +677,22 @@
         w (nth (deref (:waits rs)) 0)
         _ (swap! sa (fn [s] (assoc s :role :follower :current-term 3 :commit-index 2)))
         outcome (rpc/wait-outcome (deref sa) w 0)
-        r (rpc/finish-wait! srv rs w outcome 0)]
+        r (rpc/finish-wait! srv rs w outcome)]
     (and (= outcome :unknown-outcome)
-         (= (:ok r) false)
-         (= (count (deref (:sessions rs))) 0))))
+         (= (:ok r) false))))
 (l/defschema deposed-leader-does-not-say-ok! [] :bool)
+
+(defn an-old-request-is-not-done! []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        sa (:state srv)
+        _ (rpc/handle-rpc-request! srv rs 5 (assoc (pr-mk-req :kv-put) :request-id 2))
+        r (rpc/handle-rpc-request! srv rs 6 (pr-mk-req :kv-put))]
+    (and (= (:ok r) false)
+         (= (:error r) :old-request)
+         (= (count (deref (:waits rs))) 1)
+         (= (count (:log (deref sa))) 3))))
+(l/defschema an-old-request-is-not-done! [] :bool)
 
 (defn read-index-waits-for-a-majority! []
   (let [srv (pr-leader-of-three)
@@ -797,6 +728,7 @@
     1 (write-waits-for-its-commit!)
     2 (deposed-leader-does-not-say-ok!)
     3 (read-index-waits-for-a-majority!)
+    4 (an-old-request-is-not-done!)
     (poll-leaves-nothing-open!)))
 (l/defschema run-real-rpc-handler! [[op :i32]] :bool)
 
@@ -808,12 +740,13 @@
    2. Leader appends `:kv-put` once, however often the client sends it, and
       answers ok only after a majority has the entry.
    3. A leader deposed meanwhile answers `:unknown-outcome`, even with the index
-      committed, and remembers nothing for the client.
+      committed.
    4. `:read-index` is answered once a majority answered this very check.
-   5. Every answered client is closed, and `poll-rpc-server!` +
+   5. A request older than the client's newest is refused, and appended nowhere.
+   6. Every answered client is closed, and `poll-rpc-server!` +
       `close-rpc-server!` leave zero leaked sockets."
   [[op :i32]]
-  (l/given [h0 (or (= op 0) (= op 1) (= op 2) (= op 3) (= op 4))]
+  (l/given [h0 (or (= op 0) (= op 1) (= op 2) (= op 3) (= op 4) (= op 5))]
     (= (run-real-rpc-handler! op) true)
     {:effects #{:try :throw :uncaught}
      :proof
@@ -831,10 +764,12 @@
           (l/unfold run-real-rpc-handler! read-index-waits-for-a-majority! rpc/finish-waits!)
           (l/simp :only [l/state-loop-eval])
           l/decide-kernel]
-         [(l/rw [h0])
-          (l/unfold run-real-rpc-handler! poll-leaves-nothing-open! rpc/poll-rpc-server! rpc/finish-waits!)
-          (l/simp :only [l/state-loop-eval])
-          l/decide-kernel]]]]]}))
+         [(l/rcases h0 [h0 h0])
+          [(l/rw [h0]) l/decide-kernel]
+          [(l/rw [h0])
+           (l/unfold run-real-rpc-handler! poll-leaves-nothing-open! rpc/poll-rpc-server! rpc/finish-waits!)
+           (l/simp :only [l/state-loop-eval])
+           l/decide-kernel]]]]]]}))
 
 ;; ===========================================================================
 ;; THEOREMS 6-7: What an ok promises the client
@@ -891,7 +826,7 @@
      :proof [(l/unfold mutant-write-ok-on-append :at hok) (l/simp :at *) l/grind]}))
 
 ;; ===========================================================================
-;; NON-VACUITY NEGATIVE MUTANTS (All 3 MUST fail with :status :error!)
+;; NON-VACUITY NEGATIVE MUTANTS (both MUST fail with :status :error!)
 ;; ===========================================================================
 
 (defn mutant-nonleader-allows-write [role op]
@@ -905,17 +840,6 @@
     (= (mutant-nonleader-allows-write role :kv-put) :not-leader)
     {:expect :error
      :proof [(l/simp [mutant-nonleader-allows-write])]}))
-
-(defn mutant-unbounded-record [entries cid rid res ts]
-  (conj entries (rpc/make-session cid rid res ts)))
-(l/defschema mutant-unbounded-record [[entries [:vec RpcSession]] [cid :i32] [rid :i32] [res :i32] [ts :i64]] [:vec RpcSession])
-
-(l/defthm raft-rpc-mutant-unbounded-sessions-fails
-  "NEGATIVE MUTANT: omitting capacity cap breaks `length <= max-sessions`."
-  [[entries [:vec RpcSession]] [cid :i32] [rid :i32] [res :i32] [ts :i64] [max-s :nat]]
-  (<= (l/len (mutant-unbounded-record entries cid rid res ts)) max-s)
-  {:expect :error
-   :proof [(l/simp [mutant-unbounded-record]) l/omega]})
 
 (defn mutant-backpressure-bypass [pending _max-p]
   (+ pending 1))

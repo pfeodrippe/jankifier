@@ -29,7 +29,7 @@
             [raft.server :as server]
             [raft.client :as client]
             [raft.linearizable :as lin]
-            [raft.proof.model :refer [ClusterState Entry Message PreVoteState RaftState SnapshotStream]]
+            [raft.proof.model :refer [ClusterState Entry Message PreVoteState RaftState]]
             [raft.proof.world :as w :refer [Server WorldEvent]]
             [raft.proof.crash :as cr :refer [Node Step]]
             [raft.proof.servers :as s :refer [Action]]
@@ -51,11 +51,6 @@
 ;; PART 1: Remaining Pure Core, WAL, Storage, Codec, Cluster & Linearizable
 ;; ===========================================================================
 
-(l/defstruct-model CoreSnapshot
-  [[:index :i32]
-   [:term :nat]
-   [:commands [:vec :nat]]])
-
 (l/defstruct-model LinOp
   [[:op :keyword]
    [:value :nat]
@@ -66,12 +61,7 @@
   [[:ok :bool]
    [:state :nat]])
 
-(l/defschema raft.core/append-client-command
-  [[state RaftState] [client-id :i32] [request-id :i32] [command :nat]]
-  RaftState)
 (l/defschema raft.core/commit? [[state RaftState] [index :i32]] :bool)
-(l/defschema raft.core/committed-entries [[state RaftState]] [:vec Entry])
-(l/defschema raft.core/snapshot [[state RaftState]] CoreSnapshot)
 (l/defschema raft.core/add-peer [[state RaftState] [peer :i32]] RaftState)
 (l/defschema raft.core/remove-peer [[state RaftState] [peer :i32]] RaftState)
 (l/defschema raft.ops/can-transfer-leadership? [[state RaftState] [target :i32]] :bool)
@@ -86,33 +76,26 @@
 (l/defschema raft.linearizable/candidates [[remaining [:vec LinOp]]] [:vec LinOp])
 
 (l/defthm ref-core-ops-linearizable-safety
-  "REAL raft.core/append-client-command, commit?, snapshot, add-peer, remove-peer,
+  "REAL raft.core/commit?, add-peer, remove-peer,
   raft.ops/can-transfer-leadership?, and raft.linearizable/apply-op & candidates."
-  [[st RaftState] [cid :i32] [rid :i32] [cmd :nat] [idx :i32]
-   [val :nat] [op-val :nat]]
+  [[st RaftState] [peer :i32] [idx :i32] [val :nat] [op-val :nat]]
   (let [s-rm (core/remove-peer st (:id st))
-        snap (core/snapshot st)
         rw-w (lin/apply-op val {:op :write :value op-val :start 0 :end 1})
         rw-r (lin/apply-op val {:op :read :value val :start 0 :end 1})
         rw-bad (lin/apply-op val {:op :read :value (+ val 1) :start 0 :end 1})
         cands (lin/candidates [{:op :write :value op-val :start 0 :end 1}])]
     (and (= (core/commit? st idx) (<= idx (:commit-index st)))
-         (= (:index snap) (:snapshot-index st))
-         (= (:term snap) (:snapshot-term st))
-         (= (:commands snap) (:snapshot-commands st))
          (= (:peers s-rm) (:peers st))
-         (= (core/add-peer (core/add-peer st cid) cid) (core/add-peer st cid))
+         (= (core/add-peer (core/add-peer st peer) peer) (core/add-peer st peer))
          (= (ops/can-transfer-leadership? st (:id st)) false)
          (= (:ok rw-w) true)
          (= (:state rw-w) op-val)
          (= (:ok rw-r) true)
          (= (:ok rw-bad) false)
-         (= (count cands) 1)
-         (l/=> (= (core/new-client-request? st cid rid) false)
-               (= (core/append-client-command st cid rid cmd) st))))
+         (= (count cands) 1)))
   {:proof
-   [(l/simp* [core/commit? core/snapshot core/remove-peer core/add-peer core/member?
-              core/append-client-command ops/can-transfer-leadership?
+   [(l/simp* [core/commit? core/remove-peer core/add-peer core/member?
+              ops/can-transfer-leadership?
               lin/apply-op lin/candidates])
     (l/all-goals (l/grind))]})
 
@@ -439,80 +422,15 @@
    [:peer-count :nat]
    [:learner-count :nat]])
 
-(l/defstruct-model FullServer
-  [[:id :i32]
-   [:peers [:vec :i32]]
-   [:alive [:atom :bool]]
-   [:state [:atom RaftState]]
-   [:pre-vote [:atom PreVoteState]]
-   [:snap-stream [:atom SnapshotStream]]
-   [:learners [:atom [:vec :i32]]]
-   [:metrics [:atom [:map :keyword :i32]]]
-   [:election-deadline [:atom :i64]]
-   [:election-timeout :i64]
-   [:next-heartbeat [:atom :i64]]])
-
 (l/defschema raft.metrics/new-metrics [[node-id :i32]] [:atom [:map :keyword :i32]])
-(l/defschema raft.server/snapshot [[server FullServer]] CoreSnapshot)
-(l/defschema raft.server/committed-commands [[server FullServer]] [:vec :nat])
-(l/defschema raft.server/client-result [[server FullServer] [client-id :i32] [request-id :i32]] :nat)
-(l/defschema raft.client/result [[server FullServer] [client-id :i32] [request-id :i32]] :nat)
-
-(l/defstruct-model ServerMetricsOpsResult
-  [[:snap-idx :i32]
-   [:snap-term :nat]
-   [:committed-cnt :nat]
-   [:client-res :nat]
-   [:init-fsyncs :i32]
-   [:init-sent :i32]
-   [:node-id :i32]])
-
-(defn run-real-server-metrics-and-client! [st cid rid]
-  (let [m (metrics/new-metrics (:id st))
-        srv {:id (:id st)
-             :peers (:peers st)
-             :alive (atom true)
-             :state (atom st)
-             :pre-vote (atom (protocol/empty-pre-vote))
-             :snap-stream (atom (protocol/empty-snapshot-stream))
-             :learners (atom [])
-             :metrics m
-             :election-deadline (atom 500)
-             :election-timeout 150
-             :next-heartbeat (atom 0)}
-        sn (server/snapshot srv)
-        cc (server/committed-commands srv)
-        cr (client/result srv cid rid)
-        mv (deref m)]
-    {:snap-idx (:index sn)
-     :snap-term (:term sn)
-     :committed-cnt (count cc)
-     :client-res cr
-     :init-fsyncs (get mv :wal-fsyncs 0)
-     :init-sent (get mv :rpcs-sent 0)
-     :node-id (get mv :node-id 0)}))
-(l/defschema run-real-server-metrics-and-client!
-  [[st RaftState] [cid :i32] [rid :i32]]
-  ServerMetricsOpsResult)
-
-(l/defthm ref-real-server-metrics-and-client-safety
-  "WHOLE-STACK PROOF on REAL raft.metrics/new-metrics, raft.server/snapshot,
-  raft.server/committed-commands, and raft.client/result:
-  1. new-metrics initializes :wal-fsyncs = 0, :rpcs-sent = 0, :node-id = (:id st).
-  2. server/snapshot faithfully exposes (:snapshot-index st, :snapshot-term st).
-  3. client/result delegates identically to core/client-result on the live state atom."
-  [[st RaftState] [cid :i32] [rid :i32]]
-  (let [r (run-real-server-metrics-and-client! st cid rid)]
-    (and (= (:snap-idx r) (:snapshot-index st))
-         (= (:snap-term r) (:snapshot-term st))
-         (= (:client-res r) (core/client-result st cid rid))
-         (= (:init-fsyncs r) 0)
-         (= (:init-sent r) 0)
-         (= (:node-id r) (:id st))))
-  {:proof
-   [(l/simp* [run-real-server-metrics-and-client! metrics/new-metrics
-              server/snapshot server/committed-commands client/result server/client-result
-              core/snapshot get assoc])]})
+(l/defthm ref-new-metrics-start-at-zero
+  "The counters of a node start at zero, and know which node they are of."
+  [[w :world] [id :i32]]
+  (let [counters (l/deref-in (l/after w (metrics/new-metrics id)) (l/result w (metrics/new-metrics id)))]
+    (and (= (get counters :node-id 0) id)
+         (= (get counters :wal-fsyncs 0) 0)
+         (= (get counters :rpcs-sent 0) 0)))
+  {:proof [(l/simp [metrics/new-metrics get])]})
 
 ;; ---------------------------------------------------------------------------
 ;; Must fail

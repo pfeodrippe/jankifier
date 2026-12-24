@@ -34,7 +34,7 @@ This is a runnable, deterministic Raft implementation plus a proof slice.
 - fsync'd durable append/recovery
 - snapshot compaction to the committed index
 - one-at-a-time membership add/remove and quorum changes
-- client request IDs with retry deduplication and replicated client results
+- a request of a client done once, however often it is sent, also after a snapshot
 - chaos tests for drops/duplicates, leader partition, and restart recovery
 - shared-token authentication over memory/TCP; forged frames are dropped
 - nonblocking mutual-TLS transport with CA/client certificate verification
@@ -98,12 +98,12 @@ the concrete trace and typed `deliver-one` proofs are in `proofs.jank`.
 
 ## Gaps
 
-- TCP messages are length-prefixed EDN frames; TLS and bearer-token auth are available
+- TCP messages are length-prefixed binary frames; TLS and bearer-token auth are available
 - election timeouts are clock-jittered, but the caller must drive `tick!`
-- durable log stores state snapshots, not compacted entries yet
+- a snapshot is one message with the whole contents of the store: a store must fit in memory and in a frame
 - membership changes are one-at-a-time, without joint consensus
-- linearizability is checked exhaustively for small histories, not proved in Lean
+- that every node has the store of one history of commands, each done once, is proved
+  (`raft.proof.client-safety/cluster-does-every-command-once`); that a client sees them in
+  that order is checked exhaustively for small histories
 - mutual TLS is verified for the three-node runtime test
 - bearer-token auth remains available for non-TLS TCP
-- map-based Raft state is heterogeneous, which the current jank2lean map model
-  does not represent

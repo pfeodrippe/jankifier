@@ -11,6 +11,11 @@
    [:request-id :i32]
    [:config [:vec :i32]]])
 
+;; What the commands made of the state machine, and the last request of each client.
+(jl/defstruct-model AppliedStore
+  [[:contents :any]
+   [:done [:map :i32 :i32]]])
+
 (jl/defstruct-model RaftState
   [[:id :i32]
    [:peers [:vec :i32]]
@@ -20,10 +25,8 @@
    [:commit-index :i32]
    [:snapshot-index :i32]
    [:snapshot-term :nat]
-   [:snapshot-commands [:vec :nat]]
-   [:snapshot-client-results [:map [:vec :i32] :nat]]
+   [:snapshot-store AppliedStore]
    [:snapshot-config [:vec :i32]]
-   [:client-results [:map [:vec :i32] :nat]]
    [:role :keyword]
    [:leader :i32]
    [:votes [:vec :i32]]
@@ -49,27 +52,14 @@
    [:last-included-index :i32]
    [:last-included-term :nat]
    [:snapshot-entry Entry]
-   [:snapshot-commands [:vec :nat]]
-   [:snapshot-client-results [:map [:vec :i32] :nat]]
-   [:snapshot-config [:vec :i32]]
-   [:offset :nat]            ; a chunk of a snapshot: where it starts,
-   [:data [:vec :nat]]       ; its commands,
-   [:done :bool]])           ; and whether it is the last one
+   [:snapshot-store AppliedStore]
+   [:snapshot-config [:vec :i32]]])
 
 ;; What a server keeps between messages, besides its RaftState.
 (jl/defstruct-model PreVoteState
   [[:active :bool]
    [:next-term :nat]
    [:votes [:vec :i32]]])
-
-(jl/defstruct-model SnapshotStream
-  [[:active :bool]
-   [:term :nat]
-   [:last-included-index :i32]
-   [:last-included-term :nat]
-   [:snapshot-entry Entry]
-   [:snapshot-config [:vec :i32]]
-   [:acc-commands [:vec :nat]]])
 
 (jl/defstruct-model VoteResult
   [[:state RaftState]
@@ -105,6 +95,7 @@
 (jl/defschema raft.core/last-term [[log [:vec Entry]]] :nat)
 (jl/defschema raft.core/entry-at [[log [:vec Entry]] [i :i32]] Entry)
 (jl/defschema raft.core/empty-peer-map [] [:map :i32 :i32])
+(jl/defschema raft.core/empty-store [] AppliedStore)
 (jl/defschema raft.core/new-state [[id :i32] [peers [:vec :i32]]] RaftState)
 (jl/defschema raft.core/up-to-date? [[state RaftState] [term :nat] [index :i32]] :bool)
 (jl/defschema raft.core/vote-next-term [[current :nat] [term :nat]] :nat)
@@ -126,12 +117,9 @@
 (jl/defschema raft.core/next-after-reject [[state RaftState] [from :i32] [last-index-there :i32]] :i32)
 (jl/defschema raft.core/append-response-state [[state RaftState] [term :nat] [success :bool] [from :i32] [match-index :i32]] RaftState)
 (jl/defschema raft.core/append-command [[state RaftState] [command :nat]] RaftState)
-(jl/defschema raft.core/request-key [[client-id :i32] [request-id :i32]] [:vec :i32])
-(jl/defschema raft.core/request-seen? [[state RaftState] [client-id :i32] [request-id :i32]] :bool)
+(jl/defschema raft.core/last-request [[state RaftState] [client-id :i32]] :i32)
 (jl/defschema raft.core/new-client-request? [[state RaftState] [client-id :i32] [request-id :i32]] :bool)
 (jl/defschema raft.core/append-client-entry [[state RaftState] [client-id :i32] [request-id :i32] [command :nat]] RaftState)
-(jl/defschema raft.core/append-client-command [[state RaftState] [client-id :i32] [request-id :i32] [command :nat]] RaftState)
-(jl/defschema raft.core/client-result [[state RaftState] [client-id :i32] [request-id :i32]] :nat)
 (jl/defschema raft.core/step-raw [[state RaftState] [event RaftEvent]] RaftState)
 (jl/defschema raft.core/step [[state RaftState] [event RaftEvent]] RaftState)
 (jl/defstruct-model Vote
@@ -155,7 +143,6 @@
 (jl/defschema raft.cluster/enqueue [[cluster ClusterState] [msg Message]] ClusterState)
 (jl/defschema raft.cluster/enqueue-all [[cluster ClusterState] [msgs [:vec Message]]] ClusterState)
 (jl/defschema raft.cluster/vote [[term :nat] [voter :i32] [candidate :i32]] Vote)
-(jl/defschema raft.cluster/vote-seen? [[log [:vec Vote]] [term :nat] [voter :i32]] :bool)
 (jl/defschema raft.cluster/record-vote [[cluster ClusterState] [term :nat] [voter :i32] [candidate :i32]] ClusterState)
 (jl/defschema raft.cluster/node-down? [[cluster ClusterState] [id :i32]] :bool)
 (jl/defschema raft.cluster/request-vote-msg [[state RaftState] [peer :i32]] Message)
@@ -183,7 +170,6 @@
 (jl/defschema raft.core/last-new-index [[msg Message]] :i32)
 (jl/defschema raft.core/append-entries-state [[state RaftState] [msg Message]] RaftState)
 (jl/defschema raft.core/append-entries-reply [[state RaftState] [msg Message]] Message)
-(jl/defschema raft.core/commit-clients [[state RaftState] [old-commit :i32]] RaftState)
 (jl/defschema raft.core/match-values [[match [:map :i32 :i32]]] [:vec :i32])
 (jl/defschema raft.core/count-at-least [[values [:vec :i32]] [x :i32]] :nat)
 (jl/defschema raft.core/commit-candidate [[peers [:vec :i32]] [match [:map :i32 :i32]]] :i32)
@@ -191,8 +177,6 @@
 (jl/defschema raft.core/advance-commit-to [[state RaftState] [candidate :i32]] RaftState)
 (jl/defschema raft.core/advance-commit [[state RaftState]] RaftState)
 (jl/defschema raft.core/append-response-state [[state RaftState] [term :nat] [success :bool] [from :i32] [match-index :i32]] RaftState)
-(jl/defschema raft.core/apply-committed-clients [[state RaftState] [from :i32] [to :i32]] RaftState)
-(jl/defschema raft.core/request-key [[client-id :i32] [request-id :i32]] "List Int32")
 
 (jl/defschema raft.core/quorum [[peers "List Int32"]] :nat)
 (jl/defschema raft.core/member? [[xs "List Int32"] [x :i32]] :bool)
@@ -205,12 +189,15 @@
 (jl/defschema raft.core/config-entry [[term :nat] [index :i32] [config [:vec :i32]]] Entry)
 (jl/defschema raft.core/active-config [[base [:vec :i32]] [log [:vec Entry]]] [:vec :i32])
 (jl/defschema raft.core/latest-config-index [[state RaftState]] :i32)
-(jl/defschema raft.core/committed-commands-vec [[state RaftState]] [:vec :nat])
-(jl/defschema raft.core/compact-client-results [[base [:map [:vec :i32] :nat]] [entries [:vec Entry]]] [:map [:vec :i32] :nat])
 (jl/defschema raft.core/restarted [[state RaftState]] RaftState)
-(jl/defschema raft.core/compact! [[state RaftState] [index :i32]] RaftState)
-(jl/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :nat] [leader-id :i32] [last-included-index :i32] [last-included-term :nat] [snapshot-entry Entry] [snapshot-commands [:vec :nat]] [snapshot-client-results [:map [:vec :i32] :nat]] [snapshot-config [:vec :i32]]] Message)
-(jl/defschema raft.core/merge-client-results [[base [:map [:vec :i32] :nat]] [incoming [:map [:vec :i32] :nat]]] [:map [:vec :i32] :nat])
+(jl/defschema raft.core/commands-after-snapshot [[state RaftState]] [:vec Entry])
+(jl/defschema raft.core/committed-store [[state RaftState] [apply-entry [:fn AppliedStore Entry AppliedStore]]] AppliedStore)
+(jl/defschema raft.core/compact! [[state RaftState] [index :i32] [apply-entry [:fn AppliedStore Entry AppliedStore]]] RaftState)
+(jl/defschema raft.sm/done? [[store AppliedStore] [client-id :i32] [request-id :i32]] :bool)
+(jl/defschema raft.sm/apply-entry [[apply-command [:fn :any :nat :any]] [store AppliedStore] [e Entry]] AppliedStore)
+(jl/defschema raft.sm/committed-store [[raft-state RaftState] [apply-command [:fn :any :nat :any]]] AppliedStore)
+(jl/defschema raft.sm/compact! [[raft-state RaftState] [index :i32] [apply-command [:fn :any :nat :any]]] RaftState)
+(jl/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :nat] [leader-id :i32] [last-included-index :i32] [last-included-term :nat] [snapshot-entry Entry] [snapshot-store AppliedStore] [snapshot-config [:vec :i32]]] Message)
 (jl/defschema raft.core/install-snapshot-state [[state RaftState] [msg Message]] RaftState)
 (jl/defschema raft.core/install-snapshot-reply [[state RaftState] [msg Message]] Message)
 (jl/defschema raft.core/handle-install-snapshot [[state RaftState] [msg Message]] AppendResult)

@@ -1,8 +1,6 @@
 (ns raft.core
   "Pure Raft state machine: terms, votes, log matching, commit advancement.")
 
-(declare apply-committed-clients request-key request-seen?)
-
 (defn entry [term index command]
   ;; Every entry carries its client fields and configuration payload;
   ;; -1 means "not a client request", and [] means "not a configuration entry".
@@ -38,6 +36,12 @@
 (defn empty-peer-map []
   {})
 
+(defn empty-store
+  "What a node has applied before any entry: `:contents` is the user's, and `:done` has
+  the last request of each client."
+  []
+  {:contents nil :done {}})
+
 (defn new-state [id peers]
   {:id id
    :peers (vec peers)
@@ -47,10 +51,8 @@
    :commit-index 0
    :snapshot-index 0
    :snapshot-term 0
-   :snapshot-commands []
-   :snapshot-client-results {}
+   :snapshot-store (empty-store)
    :snapshot-config (vec peers)
-   :client-results {}
    :role :follower
    :leader 0
    :votes []
@@ -260,13 +262,9 @@
           (reply-append (:id state) (:from msg) term true
                         (last-new-index msg)))))))
 
-(defn commit-clients [state old-commit]
-  (apply-committed-clients state old-commit (:commit-index state)))
-
 (defn handle-append-entries [state msg]
-  (let [s (append-entries-state state msg)]
-    {:state (commit-clients s (:commit-index state))
-     :reply (append-entries-reply state msg)}))
+  {:state (append-entries-state state msg)
+   :reply (append-entries-reply state msg)})
 
 (defn become-candidate [state]
   (let [term (inc (:current-term state))]
@@ -308,30 +306,6 @@
         s))
     state))
 
-(defn request-key [client-id request-id]
-  [client-id request-id])
-
-(defn request-seen? [state client-id request-id]
-  (let [k (request-key client-id request-id)]
-    (or (contains? (:client-results state) k)
-        (some (fn [e]
-                (and (= client-id (:client-id e))
-                     (= request-id (:request-id e))))
-              (:log state)))))
-
-(defn apply-committed-clients [state from to]
-  (let [entries (filter (fn [e]
-                          (and (> (:index e) from)
-                               (<= (:index e) to)
-                               (client-entry? e)))
-                        (:log state))]
-    (assoc state :client-results
-           (reduce (fn [m e]
-                     (assoc m (request-key (:client-id e) (:request-id e))
-                            (:command e)))
-                   (:client-results state)
-                   entries))))
-
 (defn match-values [match]
   (map (fn [p] (nth p 1)) match))
 
@@ -362,13 +336,8 @@
         next (commit-index-next old
                                 (:current-term state)
                                 candidate
-                                (:term (entry-at (:log state) candidate)))
-        base (if (= next old)
-               state
-               (apply-committed-clients state old next))]
-    (assoc base
-           :current-term (:current-term state)
-           :commit-index (max old next))))
+                                (:term (entry-at (:log state) candidate)))]
+    (assoc state :commit-index (max old next))))
 
 (defn advance-commit [state]
   (let [cand (commit-candidate (:peers state) (:match state))]
@@ -389,10 +358,22 @@
                  :match m)]
     (advance-commit s)))
 
-(defn new-client-request? [state client-id request-id]
+(defn last-request
+  "The newest request of the client that this node has, committed or not, or -1."
+  [state client-id]
+  (reduce (fn [newest e]
+            (if (= client-id (:client-id e))
+              (max newest (:request-id e))
+              newest))
+          (get (:done (:snapshot-store state)) client-id -1)
+          (:log state)))
+
+(defn new-client-request?
+  "A client asks one thing at a time, with ids that go up."
+  [state client-id request-id]
   (and (not (neg? client-id))
        (not (neg? request-id))
-       (not (request-seen? state client-id request-id))))
+       (> request-id (last-request state client-id))))
 
 (defn append-client-entry [state client-id request-id command]
   (let [i (inc (last-index (:log state)))
@@ -406,14 +387,6 @@
                  :log (conj (:log state) e)
                  :match m)]
     (advance-commit s)))
-
-(defn append-client-command [state client-id request-id command]
-  (if (new-client-request? state client-id request-id)
-    (append-client-entry state client-id request-id command)
-    state))
-
-(defn client-result [state client-id request-id]
-  (get (:client-results state) (request-key client-id request-id)))
 
 ;; The index of the next entry the leader sends peer: its guess for the peer,
 ;; or just past its own log.
@@ -490,32 +463,25 @@
 (defn commit? [state index]
   (<= index (:commit-index state)))
 
-(defn committed-entries [state]
-  (filter (fn [e] (<= (:index e) (:commit-index state))) (:log state)))
-
-(defn committed-commands-vec [state]
+(defn commands-after-snapshot
+  "The committed entries with a command that the snapshot doesn't have yet."
+  [state]
   (let [snap (:snapshot-index state)
-        commit (:commit-index state)
-        tail (filter (fn [e] (and (> (:index e) snap)
-                                  (<= (:index e) commit)
-                                  (not (config-entry? e))))
-                     (:log state))]
-    (into (:snapshot-commands state) (map (fn [e] (:command e)) tail))))
+        commit (:commit-index state)]
+    (filter (fn [e] (and (> (:index e) snap)
+                         (<= (:index e) commit)
+                         (not (config-entry? e))))
+            (:log state))))
 
-(defn snapshot [state]
-  {:index (:snapshot-index state)
-   :term (:snapshot-term state)
-   :commands (:snapshot-commands state)})
+(defn committed-store
+  "The store after every committed entry. `apply-entry` gives the one after an entry,
+  of the one before it and the entry."
+  [state apply-entry]
+  (reduce apply-entry (:snapshot-store state) (commands-after-snapshot state)))
 
-(defn compact-client-results [base entries]
-  (reduce (fn [m e]
-            (if (client-entry? e)
-              (assoc m (request-key (:client-id e) (:request-id e)) (:command e))
-              m))
-          base
-          entries))
-
-(defn compact! [state index]
+(defn compact!
+  "Forgets the log before `index`, a committed entry: the snapshot has the store after it."
+  [state index apply-entry]
   (if (or (<= index (:snapshot-index state))
           (> index (:commit-index state)))
     state
@@ -530,20 +496,18 @@
               new-snap-cfg (active-config (:snapshot-config state) newly)]
           (if (empty? new-snap-cfg)
             state
-            (let [new-cmds (map (fn [x] (:command x))
-                                (filter (fn [x] (not (config-entry? x))) newly))
+            (let [commands (filter (fn [x] (not (config-entry? x))) newly)
                   kept (vec (filter (fn [x] (>= (:index x) index)) (:log state)))]
               (assoc state
                      :snapshot-index index
                      :snapshot-term (:term e)
-                     :snapshot-commands (into (:snapshot-commands state) new-cmds)
-                     :snapshot-client-results (compact-client-results (:snapshot-client-results state) newly)
+                     :snapshot-store (reduce apply-entry (:snapshot-store state) commands)
                      :snapshot-config new-snap-cfg
                      :log kept))))))))
 
 (defn install-snapshot-request
   [from to term leader-id last-included-index last-included-term
-   snapshot-entry snapshot-commands snapshot-client-results snapshot-config]
+   snapshot-entry snapshot-store snapshot-config]
   {:type :install-snapshot
    :from from
    :to to
@@ -552,12 +516,8 @@
    :last-included-index last-included-index
    :last-included-term last-included-term
    :snapshot-entry snapshot-entry
-   :snapshot-commands snapshot-commands
-   :snapshot-client-results snapshot-client-results
+   :snapshot-store snapshot-store
    :snapshot-config snapshot-config})
-
-(defn merge-client-results [base incoming]
-  (reduce (fn [m p] (assoc m (nth p 0) (nth p 1))) base incoming))
 
 ;; Raft §7 InstallSnapshot: adopt a leader's snapshot when it is ahead of
 ;; commit-index. Step 6 keeps existing log entries after last-included-index
@@ -584,17 +544,14 @@
                 new-log (if keep-suffix
                           (vec (filter (fn [x] (>= (:index x) last-inc)) (:log s)))
                           [(:snapshot-entry msg)])
-                snap-clients (:snapshot-client-results msg)
                 snap-cfg (:snapshot-config msg)]
             (assoc s
                    :log new-log
                    :peers (active-config snap-cfg new-log)
                    :snapshot-index last-inc
                    :snapshot-term last-term
-                   :snapshot-commands (:snapshot-commands msg)
-                   :snapshot-client-results snap-clients
+                   :snapshot-store (:snapshot-store msg)
                    :snapshot-config snap-cfg
-                   :client-results (merge-client-results (:client-results s) snap-clients)
                    :commit-index last-inc)))))))
 
 (defn install-snapshot-reply [state msg]
