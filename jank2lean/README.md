@@ -588,7 +588,9 @@ Every result includes an `:assumptions` vector, currently:
   refused, because its type doesn't say whether it can be `nil`: test `(seq xs)`, or
   give it the type `[:maybe …]`. Elsewhere a lookup that finds nothing is `nil` in
   the types that have one (`[:maybe …]`, `:any`), and in the others a value that
-  nothing is known of: that it is `0` can't be proved;
+  nothing is known of: that it is `0` can't be proved. The same in statements:
+  `(= (get prices "tea") nil)`, `(some? (first xs))` and
+  `(= (get prices "tea") (l/some-val 3))` say what jank would say;
 - effects are rejected unless explicitly allowed at a boundary with
   `prove-with-effects!` (print, filesystem, `try`/`throw`, local and top-level
   atom state, and allocation boundaries are modeled); each `cpp_raw`
@@ -697,10 +699,11 @@ and a theorem binder `[x :u32]` becomes `∀ x : Int, (0 ≤ x ∧ x ≤ 4294967
 A schema is not enforced by jank at runtime, and jank does not wrap at the
 schema's width. A jank integer is 64-bit. `+`, `-` and `*` wrap at 32 bits when
 both operands fit in an `Int32` and at 64 bits otherwise. `inc`, `dec` and
-`quot` never wrap at 32 bits. The prelude's `jank_add`, `jank_sub`, `jank_mul`,
+`quot` never wrap at 32 bits, and `+'`, `-'` and `*'` never wrap at all: use them
+where a sum of small numbers can get large. The prelude's `jank_add`, `jank_sub`, `jank_mul`,
 `jank_neg`, `jank_quot`, `jank_rem`, `jank_mod` and the bit operations model
 exactly this (T6, measured on the runtime). `test/int_conformance_run.jank` runs
-41 cases on live jank and has the kernel prove the model gives the same value.
+48 cases on live jank and has the kernel prove the model gives the same value.
 So proofs describe the real function:
 
 - `(add32 4294967295)` is `4294967296`, not `0`;
@@ -1021,7 +1024,8 @@ jank proof forms above.
   that leaves before it is durable. `../raft/proofs/raft/proof/server_safety.jank` proves,
   in jank, that a leader's `broadcast-append!` only sends, each send carrying
   the state just persisted: statements about worlds (`[w :world]`,
-  `(l/after w (f …))`, `(l/deref-in w atom)`, `(l/heap w T)`).
+  `(l/after w (f …))`, `(l/deref-in w atom)`, `(l/heap w T)`). An atom held in a
+  value keeps what is put in it only where it exists: `(l/in-world? w atom)`.
 - `../raft/proofs/raft/proof/log_proofs.jank` + `log_safety.jank` — follower log safety
   (Raft §5.3) for the real `raft.core/append-entries-state`: on a contiguous log,
   an AppendEntries that conflicts with nothing removes no entry. The whole proof

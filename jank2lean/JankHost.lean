@@ -101,7 +101,7 @@ unsafe def sharedEnvFor (importsK : String) (base : Environment) (shared : Strin
   match (← sharedEnvCache.get).get? key with
   | some env => return .ok env
   | none =>
-    let opts : Options := Elab.async.set {} false
+    let opts : Options := Elab.async.set {} true
     let (env, messages) ← Lean.Elab.process shared base opts (some "<jank-prelude>")
     let errs ← messages.toArray.filterMapM fun m => do
       if m.severity == .error then return some (← m.data.toString) else return none
@@ -324,6 +324,38 @@ def parseRequest (input : String) : Option (Array String × String × String) :=
     let imports := if importsLine.isEmpty then #[] else importsLine.splitOn "," |>.toArray
     some (imports, "0", "")
 
+/-- The last command of a text before its end. The end is a command too, one that waits
+for every proof. -/
+partial def lastCommand (s : Language.Lean.CommandParsedSnapshot) :
+    Language.Lean.CommandParsedSnapshot :=
+  match s.nextCmdSnap? with
+  | some next => if Parser.isTerminalCommand next.task.get.stx then s else lastCommand next.task.get
+  | none => s
+
+/-- A block whose proofs may still be running. -/
+structure StartedBlock where
+  /-- What the block cache keeps it under. -/
+  key : Nat × String
+  id : Nat
+  /-- The line of the check where the block starts. -/
+  start : Nat
+  env : Environment
+  first : Language.Lean.CommandParsedSnapshot
+
+/-- Starts a block: it returns as soon as every statement in it is known. Its proofs go on
+in other threads, so the next block can start. -/
+def startBlock (key : Nat × String) (start : Nat) (env : Environment) : IO StartedBlock := do
+  let input := Parser.mkInputContext key.2 "<jank-generated>"
+  let state := Command.mkState env {} (Elab.async.set {} true)
+  let first := (← Language.Lean.processCommands input {} state none).get
+  return { key, start, first, id := ← nextBlockId
+           env := (lastCommand first).elabSnap.resultSnap.get.cmdState.env }
+
+/-- What Lean says of a block, once all its proofs are done. -/
+def StartedBlock.messages (b : StartedBlock) : MessageLog :=
+  (Language.toSnapshotTree b.first).getAll.foldl (init := {}) fun log s =>
+    log ++ s.diagnostics.msgLog
+
 /-- What the check of a request is elaborated in: the environment after the
 prelude and every block before it, each kept or elaborated once, and the
 diagnostics of those blocks. An error if one of them has one. -/
@@ -338,26 +370,31 @@ unsafe def envBeforeCheck (imports : Array String) (sharedOpt : Option String)
       env := e
       rootKey := rootKey ++ "\n" ++ shared
     | .error msg => return .error (errorResponse msg)
-  let opts : Options := Elab.async.set {} false
   let mut chain ← chainRootFor rootKey
-  let mut blockDiags : Array JankDiagnostic := #[]
+  let mut started : Array StartedBlock := #[]
   for (start, text) in blocks do
     match (← blockCache.get).get? (chain, text) with
     | some (id, e) =>
       chain := id
       env := e
     | none =>
-      let (e, messages) ← Lean.Elab.process text env opts (some "<jank-generated>")
-      let ds ← blockDiagnostics messages start
-      blockDiags := blockDiags ++ ds
-      if ds.any (fun d => d.severity == "error") then
-        return .error (responseToEdn { status := "error", diagnostics := blockDiags })
-      let id ← nextBlockId
-      hostLock.atomically do
-        if (← blockCache.get).size ≥ blockCacheLimit then blockCache.set {}
-        blockCache.modify (·.insert (chain, text) (id, e))
-      chain := id
-      env := e
+      let block ← startBlock (chain, text) start env
+      started := started.push block
+      chain := block.id
+      env := block.env
+  -- In their order: the first block with an error is the answer, and those behind it stop.
+  let mut blockDiags : Array JankDiagnostic := #[]
+  for h : i in [0:started.size] do
+    let block := started[i]
+    let ds ← blockDiagnostics block.messages block.start
+    blockDiags := blockDiags ++ ds
+    if ds.any (fun d => d.severity == "error") then
+      for later in started[i+1:] do
+        for task in (Language.toSnapshotTree later.first).children do task.cancelRec
+      return .error (responseToEdn { status := "error", diagnostics := blockDiags })
+    hostLock.atomically do
+      if (← blockCache.get).size ≥ blockCacheLimit then blockCache.set {}
+      blockCache.modify (·.insert block.key (block.id, block.env))
   return .ok (env, blockDiags)
 
 unsafe def jankElabHost (request : String) : IO String := do

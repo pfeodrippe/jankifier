@@ -1,0 +1,214 @@
+;; Writing: what the engine has after a transaction's writes.
+(ns db.proof.writing
+  "What was written can be read, and what could be read before still can."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [db.engine :as engine]
+            [db.proof.disk :as disk :refer [Disk Fate Files]]
+            [db.proof.memory :as memory]
+            [db.proof.reading :as pg :refer [Run State KeptBlocks Engine Merge FileState
+                                             memory-rows right-memory? rows-of-state ready? right-engine?]]
+            [db.proof.rows :as pr :refer [Row]]
+            [db.proof.versions :as pv]
+            [db.rows :as rows]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.option :as Option]
+            [lean.or :as Or]))
+
+(l/defschema db.engine/with-row [[recent [:map :string [:vec Row]]] [row Row]] [:map :string [:vec Row]])
+(l/defschema db.engine/with-writes
+  [[state State] [version :i64] [writes [:map :string :string]]] State)
+(l/defschema db.engine/add! [[engine Engine] [version :i64] [writes [:map :string :string]]] :nil)
+
+;; ---------------------------------------------------------------------------
+;; One more row in memory
+;; ---------------------------------------------------------------------------
+
+(l/deflemma one-more-in-memory
+  [[recent [:map :string [:vec Row]]] [row Row] [r Row]]
+  (l/iff (l/in? r (memory-rows (engine/with-row recent row)))
+         (or (= r row) (l/in? r (memory-rows recent))))
+  {:proof [(l/simp [engine/with-row])
+           (l/induction recent :ih ih
+             [] [(l/simp [memory-rows assoc get])]
+             [entry & more]
+             [(l/if [here (= (first entry) (:key row))]
+                [(l/simp [memory-rows assoc get here])]
+                [(l/simp [memory-rows assoc get here] :at [ih ⊢])
+                 (l/rw [ih])
+                 l/grind])])]})
+
+(l/deflemma an-entry-after-assoc
+  [[recent [:map :string [:vec Row]]] [key :string] [rows [:vec Row]] [entry [:pair :string [:vec Row]]]]
+  (l/given [in (l/in? entry (assoc recent key rows))]
+    (or (= entry [key rows]) (l/in? entry recent)))
+  {:proof [(l/induction recent :ih ih
+             [] [(l/simp [assoc] :at in) (l/simp [in])]
+             [other & more]
+             [(l/if [here (= (first other) key)]
+                [(l/simp [assoc here] :at in) l/grind]
+                [(l/simp [assoc here] :at in) l/grind])])]})
+
+(l/deflemma memory-stays-right
+  "One more row, newer than those of its key."
+  [[recent [:map :string [:vec Row]]] [row Row]]
+  (l/given [right (right-memory? recent)
+            newest (pv/older-than? (memory-rows recent) [row])]
+    (right-memory? (engine/with-row recent row)))
+  {:proof [(l/simp [engine/with-row])
+           (l/induction recent :ih ih
+             [] [(l/simp [right-memory? memory/newest-first? assoc get])]
+             [entry & more]
+             [(l/have entries := (an-entry-after-assoc more (:key row) (cons row (get more (:key row) []))))
+              (l/simp [right-memory? memory/newest-first? pv/older-than? memory-rows] :at [ih right newest ⊢])
+              (l/if [here (= (first entry) (:key row))]
+                [(l/obtain [[keys-differ others] [of-entry of-others]] := right)
+                 (l/simp [get assoc here])
+                 (l/refine [[(by l/grind) others] (fn [key its-rows which] ?_)])
+                 (l/rcases which [[is-key is-rows] in-more])
+                 [(l/rw [is-key is-rows])
+                  (l/simp)
+                  l/grind]
+                 [(l/exact (of-others key its-rows in-more))]]
+                [(l/simp [get assoc here])
+                 l/grind])])]})
+
+;; ---------------------------------------------------------------------------
+;; The rows of a transaction
+;; ---------------------------------------------------------------------------
+
+(l/defprop one-of-each-key? [[rows [:vec Row]]]
+  (l/pairwise? [a b] (not= (:key a) (:key b)) rows))
+
+(l/deflemma all-of-them-in-memory
+  "The rows `new` go to memory one after the other: then it has them and what it had."
+  [[new [:vec Row]] [recent [:map :string [:vec Row]]]]
+  (l/given [right (right-memory? recent)
+            newest (pv/older-than? (memory-rows recent) new)
+            once (one-of-each-key? new)]
+    (and (right-memory? (reduce engine/with-row recent new))
+         (l/forall [r Row]
+           (l/iff (l/in? r (memory-rows (reduce engine/with-row recent new)))
+                  (or (l/in? r new) (l/in? r (memory-rows recent)))))))
+  {:proof [(l/induction new :generalizing [recent] :ih ih
+             [] [(l/simp) (l/exact right)]
+             [row & more]
+             [(l/have with-it := (one-more-in-memory recent row))
+              (l/have right-with-it := (memory-stays-right recent row right (by (l/simp [pv/older-than?] :at [newest ⊢]) l/grind)))
+              (l/simp [one-of-each-key?] :at once)
+              (l/have rest := (ih (engine/with-row recent row) right-with-it
+                                  (by (l/simp [pv/older-than?] :at [newest ⊢]) l/grind)
+                                  (by (l/simp [one-of-each-key?]) (l/exact (And/right once)))))
+              (l/simp)
+              (l/refine [(And/left rest) (fn [r] ?_)])
+              (l/rw [((And/right rest) r) (with-it r)])
+              l/grind])]})
+
+(l/defspec rows-written
+  "The rows for what the transaction `version` wrote."
+  [[version :i64] [writes [:map :string :string]]] [:vec Row]
+  (mapv (fn [write] {:key (first write) :version version :value (second write)}) writes))
+
+(l/defprop each-key-once?
+  "Whether the map `writes` is one: a key is in it once."
+  [[writes [:map :string :string]]]
+  (l/pairwise? [a b] (not= (first a) (first b)) writes))
+
+(l/deflemma a-row-for-each-key
+  [[version :i64] [writes [:map :string :string]]]
+  (l/given [once (each-key-once? writes)]
+    (one-of-each-key? (rows-written version writes)))
+  {:proof [(l/induction writes :ih ih
+             [] [(l/simp [one-of-each-key? rows-written])]
+             [write & more]
+             [(l/simp [one-of-each-key? rows-written each-key-once?] :at [ih once ⊢])
+              l/grind])]})
+
+(l/deflemma with-writes-says
+  "What `with-writes` changes of a state."
+  [[state State] [version :i64] [writes [:map :string :string]]]
+  (and (= (:applied (engine/with-writes state version writes)) version)
+       (= (:recent (engine/with-writes state version writes))
+          (reduce engine/with-row (:recent state) (rows-written version writes)))
+       (= (:runs (engine/with-writes state version writes)) (:runs state))
+       (= (:oldest (engine/with-writes state version writes)) (:oldest state))
+       (= (:flushed (engine/with-writes state version writes)) (:flushed state))
+       (= (:next-id (engine/with-writes state version writes)) (:next-id state)))
+  {:proof [(l/simp [engine/with-writes rows-written])]})
+
+(l/deflemma adding
+  "`add!` changes the state of the engine only."
+  [[w :world] [engine Engine] [version :i64] [writes [:map :string :string]]]
+  (= (l/after w (engine/add! engine version writes))
+     (l/reset-in w (:state engine) (engine/with-writes (l/deref-in w (:state engine)) version writes)))
+  {:proof [(l/simp [engine/add!])]})
+
+(l/defthm a-transaction-is-in-memory
+  "After `add!` the engine is right, and has what the transaction wrote besides what it had."
+  [[w :world] [engine Engine] [version :i64] [writes [:map :string :string]]
+   [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [right (right-engine? w engine written)
+            once (each-key-once? writes)
+            newest (pv/older-than? (rows-of-state (l/deref-in w (:state engine)) written)
+                                   (rows-written version writes))]
+    (let [after-it (l/after w (engine/add! engine version writes))
+          state (l/deref-in w (:state engine))
+          then (l/deref-in after-it (:state engine))]
+      (and (right-engine? after-it engine written)
+           (= (l/deref-in after-it disk/disk) (l/deref-in w disk/disk))
+           (= (:applied then) version)
+           (= (:oldest then) (:oldest state))
+           (= (:flushed then) (:flushed state))
+           (l/forall [r Row]
+             (l/iff (l/in? r (rows-of-state then written))
+                    (or (l/in? r (rows-written version writes))
+                        (l/in? r (rows-of-state state written))))))))
+  {:proof [(l/obtain [ready there right-recent right-files files-older] := right)
+           (l/obtain [is-applied is-recent is-runs is-oldest is-flushed _]
+                     := (with-writes-says (l/deref-in w (:state engine)) version (by l/omega) writes))
+           (l/have new-ones := (all-of-them-in-memory (rows-written version writes)
+                                                      (:recent (l/deref-in w (:state engine)))
+                                                      right-recent
+                                                      (by (l/simp [rows-of-state pv/older-than?] :at [newest ⊢]) l/grind)
+                                                      (a-row-for-each-key version (by l/omega) writes once)))
+           (l/have in-memory := (adding w engine version (by l/omega) writes))
+           (l/simp [ready?] :at ready)
+           (l/simp [there] :at [is-applied is-recent is-runs is-oldest is-flushed
+                                right-recent right-files files-older new-ones])
+           (l/simp [in-memory right-engine? ready? rows-of-state there
+                    is-applied is-recent is-runs is-oldest is-flushed])
+           (l/simp [rows-of-state there pv/older-than?] :at [newest files-older])
+           (l/refine [[ready (And/left new-ones) right-files ?_] ?_])
+           ;; What is in files is older than what was in memory, and than the new rows.
+           [(l/simp [pv/older-than?])
+            (l/intro old old-in r r-in)
+            (l/rcases (Iff/mp ((And/right new-ones) r) r-in) [new-one one-before])
+            [(l/exact (newest old (Or/inr old-in) r new-one))]
+            [(l/exact (files-older old old-in r one-before))]]
+           [(l/intro r)
+            (l/have of-r := ((And/right new-ones) r))
+            l/grind]]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that are noticed
+;; ---------------------------------------------------------------------------
+
+(l/defmutant only-the-last-version-stays
+  "A key's older versions are gone from memory as soon as it is written again."
+  engine/with-row
+  {(get recent (:key row) []) []}
+  {:noticed-by [a-transaction-is-in-memory]})
+
+(l/defmutant older-versions-come-first
+  "Memory has the oldest row of a key first, where reads look for the newest."
+  engine/with-row
+  {(cons row (get recent (:key row) [])) (conj (get recent (:key row) []) row)}
+  {:noticed-by [a-transaction-is-in-memory]})
+
+(l/defmutant writes-have-the-version-before
+  "A transaction's rows get the version of the transaction before it."
+  engine/with-writes
+  {{:key key :version version :value value} {:key key :version (:applied state) :value value}}
+  {:noticed-by [a-transaction-is-in-memory]})
