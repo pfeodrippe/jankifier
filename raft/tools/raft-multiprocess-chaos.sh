@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Real multi-process OS SIGKILL + binary WAL torn-tail + failover chaos test.
+# Three real processes: SIGKILL of the leader, a torn end in its file, and a restart.
 # Spawns 3 separate OS processes running raft.cli over real localhost TCP
-# (zero-EDN binary codec + cluster auth token + binary CRC32 WAL), submits KV
-# writes, SIGKILLs the leader process, corrupts its WAL tail, restarts it, and
+# (binary codec + cluster auth token + raft.storage), submits KV writes, SIGKILLs
+# the leader process, puts a frame that is cut short behind its file, restarts it, and
 # verifies cluster convergence and Elle linearizability.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,10 +17,18 @@ CMDS="$DIR/cmds.txt"
 # sm/encode-put: (k+1)*1000 + v -> put(1,111)=2111, put(2,222)=3222, put(1,333)=2333
 printf "2111\n3222\n2333\n" > "$CMDS"
 
-PIDS=()
+# `lein run` starts the node as another process: the one that listens on the node's port.
+node_pid() {
+  lsof -tiTCP:"$((9600 + $1))" -sTCP:LISTEN 2>/dev/null || true
+}
+for id in 1 2 3; do
+  if [ -n "$(node_pid "$id")" ]; then echo "port $((9600 + id)) is taken"; exit 1; fi
+done
+
 cleanup() {
-  for p in "${PIDS[@]:-}"; do
-    kill -9 "$p" 2>/dev/null || true
+  for id in 1 2 3; do
+    p=$(node_pid "$id")
+    if [ -n "$p" ]; then kill -9 "$p" 2>/dev/null || true; fi
   done
 }
 trap cleanup EXIT
@@ -30,20 +38,16 @@ start_node() {
   local ticks="$2"
   RAFT_NODE_ID="$id" \
   RAFT_PEERS="$PEERS" \
-  RAFT_WAL_PATH="$DIR/node-$id.wal" \
+  RAFT_DATA_DIR="$DIR/node-$id" \
   RAFT_STATUS_FILE="$DIR/node-$id.status" \
   RAFT_CMD_FILE="$CMDS" \
   RAFT_RUN_TICKS="$ticks" \
   RAFT_TOKEN="mp-chaos-token" \
   lein run > "$DIR/node-$id.log" 2>&1 &
-  echo $!
 }
 
 echo "[mp-chaos] starting 3 separate OS Raft processes..."
-PID1=$(start_node 1 2500)
-PID2=$(start_node 2 2500)
-PID3=$(start_node 3 2500)
-PIDS=("$PID1" "$PID2" "$PID3")
+for id in 1 2 3; do start_node "$id" 2500; done
 
 # Wait up to 90s for election + 3 KV writes committed across the cluster.
 LEADER_ID=""
@@ -64,21 +68,18 @@ if [ -z "$LEADER_ID" ]; then
   exit 1
 fi
 
-echo "[mp-chaos] leader=node-$LEADER_ID committed KV writes; injecting SIGKILL + torn WAL tail!"
-case "$LEADER_ID" in
-  1) kill -9 "$PID1" 2>/dev/null || true ;;
-  2) kill -9 "$PID2" 2>/dev/null || true ;;
-  3) kill -9 "$PID3" 2>/dev/null || true ;;
-esac
+echo "[mp-chaos] leader=node-$LEADER_ID committed KV writes; injecting SIGKILL + a torn end in raft.log!"
+kill -9 "$(node_pid "$LEADER_ID")"
 sleep 1
 
-# Append torn/corrupt bytes to killed leader's binary WAL before restart.
-printf '\x52\x41\x46\x54\x01\x00\x00\x00\x99corrupt-tail' >> "$DIR/node-$LEADER_ID.wal"
+# The start of a frame, as a crash in the middle of a write leaves it.
+printf 'RAFT' >> "$DIR/node-$LEADER_ID/raft.log"
+# What it says from here on is what it has read back.
+rm -f "$DIR/node-$LEADER_ID.status"
 rm -f "$CMDS"
 
 # Restart the killed node from disk and wait for failover + recovery.
-NEW_PID=$(start_node "$LEADER_ID" 300)
-PIDS+=("$NEW_PID")
+start_node "$LEADER_ID" 2500
 
 OK=0
 for _ in $(seq 1 60); do
@@ -101,8 +102,8 @@ for id in 1 2 3; do
 done
 
 if [ "$OK" -ne 1 ]; then
-  echo "[mp-chaos] ERROR: nodes did not converge after SIGKILL + WAL corruption"
+  echo "[mp-chaos] ERROR: nodes did not converge after SIGKILL + a torn end"
   exit 1
 fi
 
-echo "[mp-chaos] PASS: all 3 OS processes converged to {1 333, 2 222} after SIGKILL + torn binary WAL!"
+echo "[mp-chaos] PASS: all 3 OS processes converged to {1 333, 2 222} after SIGKILL + a torn end in raft.log!"

@@ -1,0 +1,70 @@
+(ns storage-run
+  "raft.storage on this computer's real disk. That it gives back what was saved is proved
+  in raft.proof.disk, about a model of the disk; here is that the real one works with it."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [raft.core :as core]
+            [raft.durable :as durable]
+            [raft.storage :as storage]))
+
+(defn new-dir
+  "A path where nothing is yet, two directories deep."
+  []
+  (str "/tmp/raft-storage-run-" (cpp/jank.runtime.current_time) "-" (rand-int 1000000) "/data/node"))
+
+(def start (core/new-state 1 [1 2 3]))
+(def voted (assoc start :current-term 3 :voted-for 2))
+(def with-an-entry (update voted :log conj (core/entry 3 1 {:put [1 "x"]})))
+(def compacted (core/compact! (assoc with-an-entry :commit-index 1) 1))
+
+(defn what-a-restart-reads [dir]
+  (storage/state (storage/open! dir start)))
+
+(defn why-not
+  "What the error of `f` says, or nil."
+  [f]
+  (try
+    (f)
+    nil
+    (catch cpp/jank.runtime.object_ref e
+      (ex-message e))))
+
+(defn filled-dir
+  "The directory of a node that saved `with-an-entry` last."
+  []
+  (let [dir (new-dir)
+        store (storage/open! dir start)]
+    (storage/save! store voted)
+    (storage/save! store with-an-entry)
+    dir))
+
+(deftest what-was-saved-comes-back
+  (let [dir (new-dir)
+        store (storage/open! dir start)]
+    (is (= start (what-a-restart-reads dir)))
+    (doseq [state [voted with-an-entry compacted voted]]
+      (is (true? (storage/save! store state)))
+      (is (= state (what-a-restart-reads dir))))))
+
+(deftest nothing-new-is-not-written
+  (let [store (storage/open! (new-dir) start)]
+    (is (not (storage/save! store start)))
+    (is (storage/save! store voted))
+    (is (not (storage/save! store voted)))))
+
+(deftest a-write-cut-short-is-as-if-it-never-was
+  (let [dir (filled-dir)]
+    (durable/append! (storage/path-in dir) "RAFT")
+    (is (= with-an-entry (what-a-restart-reads dir)))
+    ;; and the next save goes where it was
+    (storage/save! (storage/open! dir start) compacted)
+    (is (= compacted (what-a-restart-reads dir)))))
+
+(deftest a-damaged-file-is-refused
+  (let [dir (filled-dir)]
+    (durable/append! (storage/path-in dir) (str/join (repeat 40 "x")))
+    (is (some? (why-not (fn [] (what-a-restart-reads dir)))))))
+
+(deftest the-file-of-another-node-is-refused
+  (let [dir (filled-dir)]
+    (is (some? (why-not (fn [] (storage/open! dir (core/new-state 2 [1 2 3]))))))))

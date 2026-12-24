@@ -54,7 +54,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Area | Status | Notes / evidence |
 |---|---|---|
 | Analyzer-IR definitions and dependencies | Supported | `test/analyzer_run.jank` |
-| Deep IR reference semantics & auto-generated shallow-to-deep D2 certificates | Supported | Pure-jank `src/jank2lean/ir.jank` + `../raft/proofs/deep_semantics_run.jank` (D1 fuel monotonicity + D2 certificates) AND automatic live Analyzer-IR D2 certificate generator with cross-function live IR inlining `src/jank2lean/d2_cert.jank` + `../raft/proofs/d2_cert_run.jank` + `../raft/proofs/raft/proof/d2_raft_certs.jank` (`19` auto-generated live-IR certificates + `5` deep-IR composed Raft proofs + `2` mutants across `core`, `bin`, `disk-store`, `rpc`, `reactor`, `tls`, `durable`, `tcp`, `cli`) |
+| Deep IR reference semantics & auto-generated shallow-to-deep D2 certificates | Supported | Pure-jank `src/jank2lean/ir.jank` + `../raft/proofs/deep_semantics_run.jank` (D1 fuel monotonicity + D2 certificates) AND automatic live Analyzer-IR D2 certificate generator with cross-function live IR inlining `src/jank2lean/d2_cert.jank` + `../raft/proofs/d2_cert_run.jank` + `../raft/proofs/raft/proof/d2_raft_certs.jank` (`16` auto-generated live-IR certificates + `4` deep-IR composed Raft proofs + `2` mutants across `core`, `bin`, `rpc`, `reactor`, `tls`, `tcp`, `cli`) |
 | Source fallback | Partial | `:model-source :source`; narrower than analyzer IR (`0` fallbacks in full manifest) |
 | `do`, `if`, `let`, `case`, `cond` | Supported | `test/ir_control_run.jank`, `test/kw_case_run.jank` |
 | Named recursion & mutual recursion | Supported | `test/multi_run.jank`, `test/recursion_measure_run.jank` |
@@ -66,13 +66,14 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Nilable / optional values (`[:maybe T]` → `Option T`) | Supported | exact `nil`/`some`/`nil?`/`some?`/`(or opt default)` + `Option Struct` `get`/`assoc`/flow-narrowing with zero nil-default assumptions; non-Option `nil?` still rejected; `test/maybe_option_run.jank`, `../raft/proofs/raft/proof/imperative_stack_safety.jank` |
 | Vector & map destructuring (`& rest`, `{:keys ...}`) | Supported | `test/collection_run.jank` |
 | Lazy sequence finite-prefix semantics (`take`/`drop`) | Supported | `test/d3_models_run.jank`, `test/lang_coverage_run.jank` |
+| `pr-str`, `ex-message` | Partial / assumption | the text of a number, a boolean or a keyword is the one that jank writes; that of a string or a collection, and the message of a caught error, are texts that Lean knows nothing about: a theorem holds whatever they are; `test/names_and_bytes.jank` |
 | Protocols / multimethods / records / `reify` (`l/defprotocol`, `l/extend-protocol`, `l/defmulti`, `l/defmethod`, `l/defrecord`, `l/reify`) | Supported | closed-dispatch Lean translation + live jank execution (D3.2); `test/dispatch_run.jank` |
 | C++ aggregates via `defcstruct`, `cpp/raw`, or `defstruct-model` | Supported | clang-extracted fields/methods and explicit models; `test/cpp_struct_run.jank`, `test/raw_cstruct_run.jank`, `../raft/proofs/raft/proof/cpp_safety.jank` |
 | Dynamic vars (`defdynamic`, `binding`) | Supported | sequential dynamic environment threaded through calls; `test/dynamic_run.jank` |
 | Runtime namespace manipulation | Out of scope (by design) | intentionally outside the kernel model |
-| Vectors (`count`, `nth`, `conj`, `first`, `rest`, `empty?`, `subvec`, `take`, `drop`, `concat`) | Supported | `test/collection_run.jank`, `test/lang_coverage_run.jank` |
+| Vectors and seqs (`count`, `nth`, `conj`, `into`, `first`, `rest`, `reverse`, `empty?`, `subvec`, `take`, `drop`, `concat`) | Supported | both are a Lean `List`; which one it is comes from the code and the schemas, so `conj` and `into` add at the end of a vector and at the front of a seq. Refused where it can be either, where a seq reaches a parameter that is added to, `contains?` on a vector (jank asks it for an index), and `vector?` of a seq; `test/which_collection.jank` |
 | Maps (`get`, `count`, `assoc`, `dissoc`, `update`, `assoc-in`, `update-in`, `into`) | Supported | association-list model; `test/collection_run.jank`, `../raft/proofs/diff_corpus_run.jank` |
-| Sets (`contains?`, `count`, `conj`, `disj`) | Supported | list model; `test/collection_run.jank` |
+| Sets (`contains?`, `count`, `empty?`, `conj`) | Supported | a Lean `List` that `conj` adds a new item to once. Everything that shows an order is refused (`first`, `map`, `reduce`, `into`, `=`); `test/which_collection.jank` |
 | Higher-order collection ops (`map`, `filter`, `reduce`, `mapv`, `filterv`, `fold`, `some`, `every?`) | Supported | `test/collection_run.jank`, `test/lang_coverage_run.jank` |
 | Arbitrary-depth collection schemas (`[:vec T]`, `[:set T]`, `[:map K V]`, `[:maybe T]`) | Supported | `test/collection_run.jank`, `test/maybe_option_run.jank` |
 | Language & runtime soundness theorems (J1–J10) | Supported | 25 kernel-checked theorems + 4 live repros covering `int64` wrap, `quot`/`rem`, `mod`, `nth`/`subvec`, nil/truthiness, C++ FFI boundaries; `test/jank_lang_safety.jank`, `UPSTREAM.md` |
@@ -148,7 +149,7 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 |---|---|---|
 | fsdb append/log/store/recovery | Supported | `test/fsdb_run.jank`, `test/fsdb_store_run.jank`, `../raft/proofs/diff_corpus_run.jank` |
 | Elle rw-register histories | Supported | `test/elle_run.jank` |
-| Raft core, server, cluster, & binary wire/WAL runtime | Supported | binary TLV + CRC32 framing (`../raft/src/raft/bin.jank`), nonblocking TCP & mutual TLS (`../raft/src/raft/tcp.jank`, `../raft/src/raft/tls.jank`), binary CRC32 WAL with persist-before-send + `fsync` (`../raft/src/raft/durable.jank`, `../raft/src/raft/wal.jank`, `../raft/src/raft/server.jank`) |
+| Raft core, server, cluster, & binary wire/WAL runtime | Supported | binary TLV + CRC32 framing (`../raft/src/raft/bin.jank`), nonblocking TCP & mutual TLS (`../raft/src/raft/tcp.jank`, `../raft/src/raft/tls.jank`), every state on the disk before it is told to others (`../raft/src/raft/storage.jank`, `../raft/src/raft/durable.jank`, `../raft/src/raft/server.jank`) |
 | Raft snapshots, compaction & `InstallSnapshot` | Supported | repeated compaction, snapshot config/client-result propagation, `InstallSnapshot` RPC; proved in `commit_safety.jank`, `client_safety.jank` |
 | Raft dynamic membership (§4.1 single-server) | Supported | 6 dynamic safety theorems (`membership_safety.jank`) + 2 bounded liveness theorems (`membership_liveness.jank`) |
 | Raft production features (PreVote, ReadIndex, LeaderTransfer, Learners, pipelining, batching, WAL rotation) | Supported | proved in `prod_features_safety.jank`, `ops_safety.jank`, `perf_bounds.jank`, `storage_safety.jank`, `transport_safety.jank` |

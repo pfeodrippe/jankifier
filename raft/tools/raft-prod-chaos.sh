@@ -5,14 +5,14 @@
 #   Part B: 3 separate OS processes running the REAL production entrypoint
 #           `lein run` (`raft.cli/run-node!`) directly with:
 #           - OpenSSL mTLS peer transport + live `kill -HUP` mTLS cert hot-reload
-#           - Segmented binary WAL (F_FULLFSYNC) + crash recovery
+#           - raft.storage (F_FULLFSYNC) + crash recovery
 #           - OS kqueue/epoll reactor (`raft.reactor`)
 #           - Live HTTP/1.1 /metrics, /healthz, /readyz verified via curl
 #           - Separate 4th OS client process using binary TLV RPC with NotLeader
 #             auto-redirect starting at a FOLLOWER port + client session dedup
-#           - SIGKILL of leader + torn corrupt bytes appended to active WAL segment
+#           - SIGKILL of the leader + a frame that is cut short behind its raft.log
 #           - New leader election + 2nd client RPC write via redirect
-#           - Restart of killed leader from torn segmented WAL + 3-node KV convergence.
+#           - Restart of the killed leader from that file + 3-node KV convergence.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Leiningen's build step, once: nodes that start together would each do it, in one folder.
@@ -22,10 +22,18 @@ TS=$(date +%s)
 DIR="/tmp/raft-prod-chaos-$TS-$$"
 mkdir -p "$DIR/certs"
 
-PIDS=()
+# `lein run` starts the node as another process: the one that listens on the node's port.
+node_pid() {
+  lsof -tiTCP:"$((9700 + $1))" -sTCP:LISTEN 2>/dev/null || true
+}
+for id in 1 2 3; do
+  if [ -n "$(node_pid "$id")" ]; then echo "port $((9700 + id)) is taken"; exit 1; fi
+done
+
 cleanup() {
-  for p in "${PIDS[@]:-}"; do
-    kill -9 "$p" 2>/dev/null || true
+  for id in 1 2 3; do
+    p=$(node_pid "$id")
+    if [ -n "$p" ]; then kill -9 "$p" 2>/dev/null || true; fi
   done
   rm -rf "$DIR"
 }
@@ -160,8 +168,7 @@ start_prod_node() {
   local ticks="$2"
   RAFT_NODE_ID="$id" \
   RAFT_PEERS="1:127.0.0.1:9701,2:127.0.0.1:9702,3:127.0.0.1:9703" \
-  RAFT_WAL_DIR="$DIR/wal-node-$id" \
-  RAFT_MAX_SEG_BYTES="512" \
+  RAFT_DATA_DIR="$DIR/node-$id" \
   RAFT_CLIENT_PORT="$((9710 + id))" \
   RAFT_HTTP_PORT="$((9720 + id))" \
   RAFT_TLS_CERT="$DIR/node-certs/node-$id.crt" \
@@ -172,14 +179,10 @@ start_prod_node() {
   RAFT_STATUS_FILE="$DIR/node-$id.status" \
   RAFT_RUN_TICKS="$ticks" \
   lein run > "$DIR/node-$id.log" 2>&1 &
-  echo $!
 }
 
-echo "[prod-chaos] Part B: starting 3 separate OS processes running REAL raft.cli/run-node! (mTLS + segmented WAL + kqueue + RPC + HTTP)..."
-PID1=$(start_prod_node 1 40000)
-PID2=$(start_prod_node 2 40000)
-PID3=$(start_prod_node 3 40000)
-PIDS=("$PID1" "$PID2" "$PID3")
+echo "[prod-chaos] Part B: starting 3 separate OS processes running REAL raft.cli/run-node! (mTLS + raft.storage + kqueue + RPC + HTTP)..."
+for id in 1 2 3; do start_prod_node "$id" 40000; done
 
 wait_for_leader() {
   local exclude="$1"
@@ -218,17 +221,11 @@ done
 echo "[prod-chaos] HTTP /healthz, /readyz, /metrics verified via curl on all 3 OS processes!"
 
 # Test live SIGHUP mTLS cert hot-reload on a running raft.cli/run-node! OS process!
-LEADER1_PID=""
-case "$LEADER1" in
-  1) LEADER1_PID="$PID1" ;;
-  2) LEADER1_PID="$PID2" ;;
-  3) LEADER1_PID="$PID3" ;;
-esac
 cp "$DIR/certs/v2.crt" "$DIR/node-certs/node-$LEADER1.crt.tmp"
 cp "$DIR/certs/v2.key" "$DIR/node-certs/node-$LEADER1.key.tmp"
 mv "$DIR/node-certs/node-$LEADER1.crt.tmp" "$DIR/node-certs/node-$LEADER1.crt"
 mv "$DIR/node-certs/node-$LEADER1.key.tmp" "$DIR/node-certs/node-$LEADER1.key"
-kill -HUP "$LEADER1_PID"
+kill -HUP "$(node_pid "$LEADER1")"
 RELOAD_OK=0
 for _ in $(seq 1 20); do
   if grep -q '"event":"tls-reload","fields":"{:ok true}"' "$DIR/node-$LEADER1.log" 2>/dev/null; then
@@ -271,18 +268,12 @@ if [ "$REP1" -ne 1 ]; then
 fi
 echo "[prod-chaos] initial writes {1 111, 2 222} replicated via NotLeader redirect + dedup!"
 
-# SIGKILL the leader + inject torn tail into its active segmented WAL!
-echo "[prod-chaos] SIGKILLing leader node-$LEADER1 + injecting torn tail into active segmented WAL!"
-case "$LEADER1" in
-  1) kill -9 "$PID1" 2>/dev/null || true ;;
-  2) kill -9 "$PID2" 2>/dev/null || true ;;
-  3) kill -9 "$PID3" 2>/dev/null || true ;;
-esac
+# SIGKILL the leader, and leave the start of a frame, as a crash in the middle of a write does.
+echo "[prod-chaos] SIGKILLing leader node-$LEADER1 + a torn end in its raft.log"
+kill -9 "$(node_pid "$LEADER1")"
 sleep 1
 
-ACTIVE_SEG=$(ls -1 "$DIR/wal-node-$LEADER1"/seg-*.wal | sort | tail -n 1)
-printf '\x52\x41\x46\x54\x01\x00\x00\x00\x99TORN_SEG_TAIL' >> "$ACTIVE_SEG"
-echo "[prod-chaos] injected torn tail into $ACTIVE_SEG"
+printf 'RAFT' >> "$DIR/node-$LEADER1/raft.log"
 
 # Wait for remaining 2 nodes to elect a NEW leader
 LEADER2=$(wait_for_leader "$LEADER1" || true)
@@ -303,11 +294,10 @@ CLIENT_START_ID="$SURV_FOLLOWER" CLIENT_OPS="[[1 333 101 3]]" \
   lein prove "$DIR/rpc_client.jank" > "$DIR/client3.log" 2>&1
 grep -q "client-rpc-ok: true" "$DIR/client3.log" || { echo "[prod-chaos] ERROR: client3 failed"; cat "$DIR/client3.log"; exit 1; }
 
-# Restart the killed leader from its torn segmented WAL!
-echo "[prod-chaos] restarting killed node-$LEADER1 from torn segmented WAL..."
+# Restart the killed leader from its torn file.
+echo "[prod-chaos] restarting killed node-$LEADER1 from its torn file..."
 rm -f "$DIR/node-$LEADER1.status"
-NEW_PID=$(start_prod_node "$LEADER1" 20000)
-PIDS+=("$NEW_PID")
+start_prod_node "$LEADER1" 20000
 
 CONV=0
 for _ in $(seq 1 120); do
@@ -327,7 +317,7 @@ for id in 1 2 3; do
 done
 
 if [ "$CONV" -ne 1 ]; then
-  echo "[prod-chaos] ERROR: nodes did not converge after SIGKILL + torn segmented WAL + restart"
+  echo "[prod-chaos] ERROR: nodes did not converge after SIGKILL + a torn end + restart"
   for id in 1 2 3; do echo "--- node $id log ---"; tail -n 15 "$DIR/node-$id.log" 2>/dev/null || true; done
   exit 1
 fi
@@ -337,4 +327,4 @@ hp=$((9720 + LEADER1))
 curl -sf --max-time 5 "http://127.0.0.1:$hp/readyz" | grep -q '"ready":true' || { echo "[prod-chaos] ERROR: restarted node /readyz failed"; exit 1; }
 curl -sf --max-time 5 "http://127.0.0.1:$hp/metrics" | grep -q 'raft_term' || { echo "[prod-chaos] ERROR: restarted node /metrics failed"; exit 1; }
 
-echo "[prod-chaos] PASS: mTLS hot-reload + 3-process OS cluster (segmented WAL F_FULLFSYNC + kqueue + HTTP curl + RPC NotLeader redirect/dedup + SIGKILL + torn tail recovery) ALL PASSED!"
+echo "[prod-chaos] PASS: mTLS hot-reload + 3-process OS cluster (raft.storage F_FULLFSYNC + kqueue + HTTP curl + RPC NotLeader redirect/dedup + SIGKILL + torn tail recovery) ALL PASSED!"

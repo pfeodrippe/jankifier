@@ -7,11 +7,11 @@ Every function of `src/raft` is reached by at least one proof (the suite fails o
 ## Production Capabilities
 
 - **Consensus & Membership:** Leader election, PreVote (§9.6), Log Matching, Leader Completeness, State Machine Safety, ReadIndex linearizable reads (§6.4), Leader Transfer (`TimeoutNow`, §3.10), single-server dynamic membership (§4.1), non-voting Learners, and pipelined/batched `AppendEntries`.
-- **Disk-Backed Durability (`raft.durable`, `raft.disk-store`, `raft.wal`):**
-  - Binary TLV + IEEE 802.3 CRC32 framing (zero EDN on wire or disk).
-  - Power-loss durable `fcntl(fd, F_FULLFSYNC)` on macOS/Darwin (automatic `fsync` fallback on Linux) + directory `fsync` after every atomic rename.
-  - Segmented WAL (`seg-<id>.wal` + atomic `wal.manifest`), automatic rotation at `RAFT_MAX_SEG_BYTES`, safe sealed-segment GC (never deletes active or `>= snapshot-index` segments), and torn-tail crash recovery.
-  - Disk-streamed CRC32 chunked snapshots (`snap-<term>-<index>.part` → atomic `rename` → `.dat`) via `pread`.
+- **Disk (`raft.storage`, `raft.durable`, `raft.bin`):**
+  - One file per node, `raft.log` in `RAFT_DATA_DIR`: a whole state, then what each save changed. When it gets long, the whole state replaces it (a new file, renamed over the old one).
+  - `raft.storage/save!` returns when the change is on the disk: `fcntl(fd, F_FULLFSYNC)` on macOS, `fsync` on Linux, and the directory's `fsync` after a rename.
+  - Every record carries its length and a CRC32. A record cut short by a crash is taken off the end; any other damage stops the node.
+  - **Proved** from this code (`raft.proof.disk/a-node-that-starts-has-what-it-saved`): after any sequence of starts, saves and crashes, also in the middle of a write, a node that starts has the last state whose `save!` returned, or a later one whose `save!` failed. The model of the disk: what wasn't synced can be lost, all of it or from some byte on; what was synced stays.
 - **Networking, Security & Reactor (`raft.tcp`, `raft.tls`, `raft.transport`, `raft.reactor`):**
   - Non-blocking TCP and mutual TLS (OpenSSL) peer transport with cluster auth tokens, 4 MiB frame bounds, and reconnect backoff.
   - Zero-downtime mTLS certificate hot-reload via `SIGHUP` (`raft.transport/reload-tls!`): validates both replacement `SSL_CTX` handles before swapping and preserves live contexts untouched on bad/missing PEM files.
@@ -29,8 +29,7 @@ Every function of `src/raft` is reached by at least one proof (the suite fails o
 # Node 1 (repeat with RAFT_NODE_ID=2,3 and ports 9712/9722, 9713/9723)
 RAFT_NODE_ID=1 \
 RAFT_PEERS="1:127.0.0.1:9701,2:127.0.0.1:9702,3:127.0.0.1:9703" \
-RAFT_WAL_DIR="/var/lib/raft/node-1" \
-RAFT_MAX_SEG_BYTES=67108864 \
+RAFT_DATA_DIR="/var/lib/raft/node-1" \
 RAFT_CLIENT_PORT=9711 \
 RAFT_HTTP_PORT=9721 \
 RAFT_TOKEN="cluster-shared-secret" \

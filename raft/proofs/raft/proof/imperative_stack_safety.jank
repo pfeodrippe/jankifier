@@ -1,16 +1,10 @@
 (ns raft.proof.imperative-stack-safety
-  "Whole-stack formal verification of the REAL imperative Raft I/O, storage,
-  binary codec, TCP, mTLS, transport, and server outer-shell functions
-  translated DIRECTLY from Analyzer IR down to the thin OS/OpenSSL syscalls
-  via `l/defcpp-model`.
+  "The imperative functions of Raft's TCP, mTLS, transport and server, down to the
+  system and OpenSSL calls, which are models (`l/defcpp-model`). The disk's are in
+  raft.proof.disk, and the bytes' in raft.proof.bytes.
 
-  Every theorem here translates and proves the ACTUAL production imperative
-  functions (NOT extracted helper predicates):
-    - Stack A: real raft.durable/append-raw-bytes!, write-atomic-bytes!,
-               write-all-fd!, append!, write-atomic!, truncate!,
-               and raft.storage/persist-delta!, recover-state!
-    - Stack B: real raft.bin/push-u16!, push-u32!, push-i64!, read-u32-at,
-               rd-u8!, rd-u16!, rd-u32!, rd-i64!, rd-str!, decode-frame-checked
+  Every theorem calls the functions that a node runs:
+    - Stack A: the system calls of raft.durable, each of which can fail
     - Stack C: real raft.tcp/recv!, send!, poll-ready-at?, close!,
                raft.tls/accept!, connect!, flush!, send!, poll!, close!, free-ctx!,
                and raft.transport/tcp-network, tls-network, take!, close-network!
@@ -19,11 +13,11 @@
                submit-batch!, stop!"
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
-            [raft.wal :as wal]
             [raft.wire :as wire]
             [raft.bin :as bin]
             [raft.durable :as durable]
             [raft.storage :as storage]
+            [raft.proof.bytes]
             [raft.proof.link-schemas :as links]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
@@ -42,7 +36,7 @@
             [lean.core :refer [Bool Int32 Nat rfl]]))
 
 ;; ===========================================================================
-;; STACK A: Real POSIX Syscall World & Real durable / storage Proofs
+;; STACK A: the system calls of raft.durable
 ;; ===========================================================================
 ;; Adversarial POSIX filesystem world: every syscall can fail with ANY -errno
 ;; or succeed, tracked via global world atoms.
@@ -116,12 +110,6 @@
     rc))
 (l/defschema posix-rename-file [[src :string] [dst :string]] :i32)
 
-(defn posix-unlink-file [path]
-  (reset! posix-tmp-exists false)
-  (swap! posix-trace conj :unlink)
-  0)
-(l/defschema posix-unlink-file [[path :string]] :i32)
-
 (defn posix-sync-dir [dir]
   (let [rc (deref posix-syncdir-rc)]
     (when (= rc 0)
@@ -139,514 +127,12 @@
 (l/defcpp-model "raft_fsync_fd" posix-fsync-fd)
 (l/defcpp-model "raft_close_fd" posix-close-fd)
 (l/defcpp-model "raft_rename_file" posix-rename-file)
-(l/defcpp-model "raft_unlink_file" posix-unlink-file)
 (l/defcpp-model "raft_sync_dir" posix-sync-dir)
 (l/defcpp-model "raft_file_exists" posix-file-exists)
 
 ;; Schemas on the REAL production raft.durable & raft.storage imperative functions (ZERO defmodel on jank code!)
 (l/defschema raft.durable/parent-dir [[path :string]] :string)
-(l/defschema raft.durable/atomic-write-durable?
-  [[wrote-all :bool] [fsynced-tmp :bool] [renamed :bool] [fsynced-dir :bool]] :bool)
-(l/defschema raft.durable/atomic-should-unlink? [[renamed :bool]] :bool)
-(l/defschema raft.durable/sync-ok? [[rc :i32]] :bool)
-(l/defschema raft.durable/valid-encoded-frame? [[frame-len :i32]] :bool)
 (l/defschema raft.durable/file-exists? [[path :string]] :bool)
-(l/defschema raft.durable/crc32 [[s :string]] :u32)
-(l/defschema raft.durable/sync-dir! [[dir :string]] :i32)
-(l/defschema raft.durable/write-all-fd! [[fd :i32] [data :string]] :i32)
-(l/defschema raft.durable/append-raw-bytes! [[path :string] [data :string]] :i32)
-(l/defschema raft.durable/write-atomic-bytes! [[path :string] [data :string]] :i32)
-(l/defschema raft.durable/truncate! [[path :string]] :bool)
-(l/defschema raft.storage/snapshot-path [[wal-path :string]] :string)
-(l/defschema raft.storage/should-snapshot? [[prev-snap-idx :i32] [next-snap-idx :i32]] :bool)
-
-(l/defstruct-model PosixResult
-  [[:rc :i32]
-   [:open-fds :i32]
-   [:tmp-exists :bool]
-   [:trace [:vec :keyword]]])
-
-;; Driver running the REAL raft.durable/write-atomic-bytes! under arbitrary
-;; universally quantified POSIX syscall return codes!
-(defn run-real-write-atomic!
-  [open-rc write-rc fsync-rc rename-rc syncdir-rc path data]
-  (reset! posix-open-fds 0)
-  (reset! posix-tmp-exists false)
-  (reset! posix-trace [])
-  (reset! posix-open-rc open-rc)
-  (reset! posix-write-rc write-rc)
-  (reset! posix-fsync-rc fsync-rc)
-  (reset! posix-rename-rc rename-rc)
-  (reset! posix-syncdir-rc syncdir-rc)
-  (let [rc (durable/write-atomic-bytes! path data)]
-    {:rc rc
-     :open-fds (deref posix-open-fds)
-     :tmp-exists (deref posix-tmp-exists)
-     :trace (deref posix-trace)}))
-(l/defschema run-real-write-atomic!
-  [[open-rc :i32] [write-rc :i32] [fsync-rc :i32] [rename-rc :i32] [syncdir-rc :i32]
-   [path :string] [data :string]]
-  PosixResult)
-
-(defn run-real-append-raw!
-  [open-rc write-rc fsync-rc path data]
-  (reset! posix-open-fds 0)
-  (reset! posix-tmp-exists false)
-  (reset! posix-trace [])
-  (reset! posix-open-rc open-rc)
-  (reset! posix-write-rc write-rc)
-  (reset! posix-fsync-rc fsync-rc)
-  (let [rc (durable/append-raw-bytes! path data)]
-    {:rc rc
-     :open-fds (deref posix-open-fds)
-     :tmp-exists (deref posix-tmp-exists)
-     :trace (deref posix-trace)}))
-(l/defschema run-real-append-raw!
-  [[open-rc :i32] [write-rc :i32] [fsync-rc :i32] [path :string] [data :string]]
-  PosixResult)
-
-(defn write-atomic-ok? [open-rc write-rc fsync-rc rename-rc syncdir-rc r]
-  (and (= (:open-fds r) 0)
-       (= (:tmp-exists r) false)
-       (or (< (:rc r) 0)
-           (and (<= 0 open-rc)
-                (<= 0 write-rc)
-                (= fsync-rc 0)
-                (= rename-rc 0)
-                (= syncdir-rc 0)
-                (= (:trace r) [:open :write :fsync :close :rename :sync-dir])))))
-(l/defschema write-atomic-ok?
-  [[open-rc :i32] [write-rc :i32] [fsync-rc :i32] [rename-rc :i32] [syncdir-rc :i32] [r PosixResult]]
-  :bool)
-
-(defn append-raw-ok? [open-rc write-rc fsync-rc r]
-  (and (= (:open-fds r) 0)
-       (or (< (:rc r) 0)
-           (and (<= 0 open-rc)
-                (<= 0 write-rc)
-                (= fsync-rc 0)
-                (= (:trace r) [:open :write :fsync :close])))))
-(l/defschema append-raw-ok?
-  [[open-rc :i32] [write-rc :i32] [fsync-rc :i32] [r PosixResult]]
-  :bool)
-
-(l/defthm real-write-atomic-bytes-whole-stack-safety
-  "WHOLE-STACK PROOF on the REAL raft.durable/write-atomic-bytes! code:
-  For ALL adversarial POSIX return codes (open, write, fsync, rename, sync-dir):
-  1. Zero FD leaks: open-fds is ALWAYS 0 after return.
-  2. Zero .tmp leaks: tmp-exists is ALWAYS false after return (unlinked
-     on write/fsync/rename failure, or atomically renamed away on success).
-  3. Strict durability order: write-atomic-bytes! returns >= 0 ONLY IF
-     open, write, fsync, rename, and sync-dir ALL succeeded AND the syscall
-     trace executed in exact durability order [:open :write :fsync :close :rename :sync-dir]."
-  [[open-rc :i32] [write-rc :i32] [fsync-rc :i32] [rename-rc :i32] [syncdir-rc :i32]]
-  (= (write-atomic-ok? open-rc write-rc fsync-rc rename-rc syncdir-rc
-       (run-real-write-atomic! open-rc write-rc fsync-rc rename-rc syncdir-rc "x.wal" "abc"))
-     true)
-  {:proof
-   [(l/if [ho (< open-rc 0)]
-      [(l/have ho2 (not (<= 0 open-rc)) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [ho :goal]) l/omega])
-       (l/simp [run-real-write-atomic! durable/write-atomic-bytes! posix-open-write write-atomic-ok? ho ho2])]
-      [(l/have ho2 (<= 0 open-rc) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [ho :goal]) l/omega])
-       (l/if [hw (< write-rc 0)]
-         [(l/simp [run-real-write-atomic! durable/write-atomic-bytes! durable/write-all-fd!
-                   posix-open-write ho ho2])
-          (l/rw [l/state-loop-succ])
-          (l/simp [durable/atomic-should-unlink? posix-write-once posix-close-fd
-                   posix-unlink-file write-atomic-ok? ho ho2 hw])]
-         [(l/have hw2 (<= 0 write-rc) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [hw :goal]) l/omega])
-          (l/simp [run-real-write-atomic! durable/write-atomic-bytes! durable/write-all-fd!
-                   posix-open-write ho ho2])
-          (l/rw [l/state-loop-succ])
-          (l/simp [posix-write-once hw])
-          (l/rw [l/state-loop-succ])
-          (l/if [hf (= fsync-rc 0)]
-            (l/if [hr (= rename-rc 0)]
-              (l/if [hd (= syncdir-rc 0)]
-                (l/simp [durable/sync-dir! durable/parent-dir durable/atomic-write-durable?
-                         durable/atomic-should-unlink? posix-fsync-fd posix-close-fd
-                         posix-rename-file posix-unlink-file posix-sync-dir
-                         write-atomic-ok? ho ho2 hw hw2 hf hr hd])
-                [(l/simp [durable/sync-dir! durable/parent-dir durable/atomic-write-durable?
-                          durable/atomic-should-unlink? posix-fsync-fd posix-close-fd
-                          posix-rename-file posix-unlink-file posix-sync-dir
-                          write-atomic-ok? ho ho2 hw hw2 hf hr hd]) l/grind])
-              [(l/simp [durable/sync-dir! durable/parent-dir durable/atomic-write-durable?
-                        durable/atomic-should-unlink? posix-fsync-fd posix-close-fd
-                        posix-rename-file posix-unlink-file posix-sync-dir
-                        write-atomic-ok? ho ho2 hw hw2 hf hr]) l/grind])
-            [(l/simp [durable/sync-dir! durable/parent-dir durable/atomic-write-durable?
-                      durable/atomic-should-unlink? posix-fsync-fd posix-close-fd
-                      posix-rename-file posix-unlink-file posix-sync-dir
-                      write-atomic-ok? ho ho2 hw hw2 hf]) l/grind])])])]})
-
-(l/defthm real-append-raw-bytes-whole-stack-safety
-  "WHOLE-STACK PROOF on the REAL raft.durable/append-raw-bytes! code:
-  For ALL adversarial POSIX return codes (open, write, fsync):
-  1. Zero FD leaks: open-fds is ALWAYS 0 after return.
-  2. Strict durability: returns >= 0 ONLY IF open, write, and fsync ALL
-     succeeded and executed in exact order [:open :write :fsync :close]."
-  [[open-rc :i32] [write-rc :i32] [fsync-rc :i32]]
-  (= (append-raw-ok? open-rc write-rc fsync-rc
-       (run-real-append-raw! open-rc write-rc fsync-rc "x.wal" "abc"))
-     true)
-  {:proof
-   [(l/if [ho (< open-rc 0)]
-      [(l/have ho2 (not (<= 0 open-rc)) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [ho :goal]) l/omega])
-       (l/simp [run-real-append-raw! durable/append-raw-bytes! posix-open-write append-raw-ok? ho ho2])]
-      [(l/have ho2 (<= 0 open-rc) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [ho :goal]) l/omega])
-       (l/if [hw (< write-rc 0)]
-         [(l/simp [run-real-append-raw! durable/append-raw-bytes! durable/write-all-fd!
-                   posix-open-write ho ho2])
-          (l/rw [l/state-loop-succ])
-          (l/simp [posix-write-once posix-close-fd append-raw-ok? ho ho2 hw])]
-         [(l/have hw2 (<= 0 write-rc) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [hw :goal]) l/omega])
-          (l/simp [run-real-append-raw! durable/append-raw-bytes! durable/write-all-fd!
-                   posix-open-write ho ho2])
-          (l/rw [l/state-loop-succ])
-          (l/simp [posix-write-once hw])
-          (l/rw [l/state-loop-succ])
-          (l/if [hf (= fsync-rc 0)]
-            (l/simp [posix-fsync-fd posix-close-fd append-raw-ok? ho ho2 hw hw2 hf])
-            [(l/simp [posix-fsync-fd posix-close-fd append-raw-ok? ho ho2 hw hw2 hf]) l/grind])])])]})
-
-(defn call-truncate-safe! [path]
-  (try
-    (durable/truncate! path)
-    (catch cpp/jank.runtime.object_ref _ false)))
-(l/defschema call-truncate-safe! [[path :string]] :bool)
-
-(defn run-real-truncate!
-  "Runs the REAL raft.durable/truncate! under arbitrary POSIX return codes,
-  catching any thrown ex-info to inspect post-call FD count & durability trace."
-  [open-rc fsync-rc syncdir-rc path]
-  (reset! posix-open-fds 0)
-  (reset! posix-tmp-exists false)
-  (reset! posix-trace [])
-  (reset! posix-open-rc open-rc)
-  (reset! posix-fsync-rc fsync-rc)
-  (reset! posix-syncdir-rc syncdir-rc)
-  (let [ok (call-truncate-safe! path)]
-    {:rc (if ok 0 -1)
-     :open-fds (deref posix-open-fds)
-     :tmp-exists (deref posix-tmp-exists)
-     :trace (deref posix-trace)}))
-(l/defschema run-real-truncate!
-  [[open-rc :i32] [fsync-rc :i32] [syncdir-rc :i32] [path :string]]
-  PosixResult)
-
-(defn truncate-ok? [open-rc fsync-rc syncdir-rc r]
-  (and (= (:open-fds r) 0)
-       (or (< (:rc r) 0)
-           (and (<= 0 open-rc)
-                (= fsync-rc 0)
-                (= syncdir-rc 0)
-                (= (:trace r) [:open :fsync :close :sync-dir])))))
-(l/defschema truncate-ok?
-  [[open-rc :i32] [fsync-rc :i32] [syncdir-rc :i32] [r PosixResult]]
-  :bool)
-
-(l/defthm real-durable-truncate-whole-stack-safety
-  "WHOLE-STACK PROOF on the REAL raft.durable/truncate! code:
-  For ALL adversarial POSIX return codes (open, fsync, sync-dir):
-  1. Zero FD leaks EVEN WHEN truncate! throws an exception.
-  2. Returns true (no throw) ONLY IF open >= 0, fsync = 0, sync-dir = 0,
-     and the syscall trace executed in exact order [:open :fsync :close :sync-dir]."
-  [[open-rc :i32] [fsync-rc :i32] [syncdir-rc :i32]]
-  (= (truncate-ok? open-rc fsync-rc syncdir-rc
-       (run-real-truncate! open-rc fsync-rc syncdir-rc "x.wal"))
-     true)
-  {:effects #{:try :throw :uncaught}
-   :proof
-   [(l/if [ho (< open-rc 0)]
-      [(l/have ho2 (not (<= 0 open-rc)) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [ho :goal]) l/omega])
-       (l/simp [run-real-truncate! call-truncate-safe! durable/truncate! posix-open-write truncate-ok? ho ho2])]
-      [(l/have ho2 (<= 0 open-rc) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [ho :goal]) l/omega])
-       (l/if [hf (= fsync-rc 0)]
-         (l/if [hd (= syncdir-rc 0)]
-           (l/simp [run-real-truncate! call-truncate-safe! durable/truncate! durable/sync-dir! durable/parent-dir
-                    durable/sync-ok? posix-open-write posix-fsync-fd posix-close-fd posix-sync-dir
-                    truncate-ok? ho ho2 hf hd])
-           (l/simp [run-real-truncate! call-truncate-safe! durable/truncate! durable/sync-dir! durable/parent-dir
-                    durable/sync-ok? posix-open-write posix-fsync-fd posix-close-fd posix-sync-dir
-                    truncate-ok? ho ho2 hf hd]))
-         [(l/have hf2 (not (= 0 fsync-rc)) :by [l/grind])
-          (l/simp [run-real-truncate! call-truncate-safe! durable/truncate! durable/sync-dir! durable/parent-dir
-                   durable/sync-ok? posix-open-write posix-fsync-fd posix-close-fd posix-sync-dir
-                   truncate-ok? ho ho2 hf hf2])])])]})
-
-;; ===========================================================================
-;; STACK B: Real Byte-Buffer / Reader World & Real raft.bin Whole-Stack Proofs
-;; ===========================================================================
-
-(def bin-oob-reads (atom 0))
-(l/defschema bin-oob-reads [] :i32)
-
-(def bin-live-bufs (atom 0))
-(l/defschema bin-live-bufs [] :i32)
-
-(def bin-bytes-pushed (atom 0))
-(l/defschema bin-bytes-pushed [] :i32)
-
-(defn c-bin-byte-at [data total off]
-  (when (or (< off 0) (>= off total))
-    (swap! bin-oob-reads inc))
-  0)
-(l/defschema c-bin-byte-at [[data :string] [total :i32] [off :i32]] :u32)
-
-(defn c-bin-slice [data total off len]
-  (when (or (< off 0) (< len 0) (> off total) (> len (- total off)))
-    (swap! bin-oob-reads inc))
-  "")
-(l/defschema c-bin-slice [[data :string] [total :i32] [off :i32] [len :i32]] :string)
-
-(defn c-bin-crc32-slice [data total off len]
-  (when (or (< off 0) (< len 0) (> off total) (> len (- total off)))
-    (swap! bin-oob-reads inc))
-  0)
-(l/defschema c-bin-crc32-slice [[data :string] [total :i32] [off :i32] [len :i32]] :u32)
-
-(defn c-buf-new []
-  (swap! bin-live-bufs inc)
-  1)
-(l/defschema c-buf-new [] :i32)
-
-(defn c-buf-push-u8 [id b]
-  (swap! bin-bytes-pushed inc)
-  0)
-(l/defschema c-buf-push-u8 [[id :i32] [b :u32]] :i32)
-
-(defn c-buf-push-str [id s n]
-  (swap! bin-bytes-pushed (fn [x] (+ x n)))
-  0)
-(l/defschema c-buf-push-str [[id :i32] [s :string] [n :i32]] :i32)
-
-(defn c-buf-finish-str [id]
-  (swap! bin-live-bufs dec)
-  "")
-(l/defschema c-buf-finish-str [[id :i32]] :string)
-
-(defn c-buf-abort [id]
-  (swap! bin-live-bufs dec)
-  0)
-(l/defschema c-buf-abort [[id :i32]] :i32)
-
-(l/defcpp-model "raft_bin_byte_at" c-bin-byte-at)
-(l/defcpp-model "raft_bin_slice" c-bin-slice)
-(l/defcpp-model "raft_bin_crc32_slice" c-bin-crc32-slice)
-(l/defcpp-model "raft_buf_new" c-buf-new)
-(l/defcpp-model "raft_buf_push_u8" c-buf-push-u8)
-(l/defcpp-model "raft_buf_push_str" c-buf-push-str)
-(l/defcpp-model "raft_buf_finish_str" c-buf-finish-str)
-(l/defcpp-model "raft_buf_abort" c-buf-abort)
-
-(l/defstruct-model BinReader
-  [[:data :string]
-   [:size :i32]
-   [:pos :i32]
-   [:err :bool]])
-
-(l/defschema raft.bin/bin-max-bytes [] :i32)
-(l/defschema raft.bin/reader-can-read? [[size :i32] [pos :i32] [err :bool] [n :i32]] :bool)
-(l/defschema raft.bin/reader-next-pos [[size :i32] [pos :i32] [err :bool] [n :i32]] :i32)
-(l/defschema raft.bin/pack-u16 [[b0 :u32] [b1 :u32]] :u32)
-(l/defschema raft.bin/pack-u32 [[b0 :u32] [b1 :u32] [b2 :u32] [b3 :u32]] :u32)
-(l/defschema raft.bin/u16-b0 [[v :u32]] :u32)
-(l/defschema raft.bin/u16-b1 [[v :u32]] :u32)
-(l/defschema raft.bin/u32-b0 [[v :u32]] :u32)
-(l/defschema raft.bin/u32-b1 [[v :u32]] :u32)
-(l/defschema raft.bin/u32-b2 [[v :u32]] :u32)
-(l/defschema raft.bin/u32-b3 [[v :u32]] :u32)
-(l/defschema raft.bin/pack-u64-halves [[hi :i64] [lo :i64]] :i64)
-(l/defschema raft.bin/u64-hi [[v :i64]] :u32)
-(l/defschema raft.bin/u64-lo [[v :i64]] :u32)
-(l/defschema raft.bin/push-u16! [[buf :i32] [v :u32]] :i32)
-(l/defschema raft.bin/push-u32! [[buf :i32] [v :u32]] :i32)
-(l/defschema raft.bin/push-i64! [[buf :i32] [v :i64]] :i32)
-(l/defschema raft.bin/read-u32-at [[raw :string] [total :i32] [off :i32]] :u32)
-(l/defschema raft.bin/rd-u8! [[r [:atom BinReader]]] :u32)
-(l/defschema raft.bin/rd-u16! [[r [:atom BinReader]]] :u32)
-(l/defschema raft.bin/rd-u32! [[r [:atom BinReader]]] :u32)
-(l/defschema raft.bin/rd-i64! [[r [:atom BinReader]]] :i64)
-(l/defschema raft.bin/rd-str! [[r [:atom BinReader]] [n :i32]] :string)
-
-(l/defstruct-model BinReaderResult
-  [[:oob :i32]
-   [:pos :i32]
-   [:err :bool]])
-
-(defn run-real-bin-reader-op! [op sz pos err req-n]
-  (reset! bin-oob-reads 0)
-  (let [r (atom {:data "" :size sz :pos pos :err err})]
-    (cond
-      (= op 0) (do (bin/rd-u8! r) 0)
-      (= op 1) (do (bin/rd-u16! r) 0)
-      (= op 2) (do (bin/rd-u32! r) 0)
-      (= op 3) (do (bin/rd-i64! r) 0)
-      :else    (do (bin/rd-str! r req-n) 0))
-    (let [st (deref r)]
-      {:oob (deref bin-oob-reads) :pos (:pos st) :err (:err st)})))
-(l/defschema run-real-bin-reader-op!
-  [[op :i32] [sz :i32] [pos :i32] [err :bool] [req-n :i32]]
-  BinReaderResult)
-
-(defn reader-step-safe? [pos err r]
-  (and (= (:oob r) 0)
-       (or (= err false)
-           (and (= (:err r) true) (= (:pos r) pos)))))
-(l/defschema reader-step-safe? [[pos :i32] [err :bool] [r BinReaderResult]] :bool)
-
-(l/defthm real-bin-reader-whole-stack-safety
-  "WHOLE-STACK PROOF on the REAL raft.bin/rd-u8!, rd-u16!, rd-u32!, rd-i64!,
-  rd-str!, and read-u32-at imperative functions:
-  For ALL reader opcodes op, sizes sz (<= 1000000), positions pos, initial err
-  flags, and requested string lengths req-n:
-  1. ZERO out-of-bounds byte/slice accesses (oob = 0) on every reader operation.
-  2. Sticky error: if err = true initially, err stays true and pos never moves."
-  [[op :i32] [sz :i32] [pos :i32] [err :bool] [req-n :i32]]
-  (l/given [hsz (<= (l/int sz) 1000000)]
-    (= (reader-step-safe? pos err (run-real-bin-reader-op! op sz pos err req-n)) true)
-    {:proof
-     [(l/cases err)
-    [(l/when [h0 (= op 0)]
-       [(l/simp [run-real-bin-reader-op! bin/rd-u8! h0 List/getD-eq-getElem?-getD reader-step-safe?])
-        (l/if [hc (= (bin/reader-can-read? sz pos false 1) true)]
-          [(l/have hca (= (bin/reader-can-read? sz pos false 1) true) := hc)
-           (l/simp [bin/reader-can-read? Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt Int32/toInt-sub Int/bmod-def] :at hca)
-           (l/have h0a (<= 0 pos) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have h0b (not (<= sz pos)) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/simp [hc c-bin-byte-at h0a h0b])]
-          (l/simp [hc]))])
-     (l/when [h1 (= op 1)]
-       [(l/simp [run-real-bin-reader-op! bin/rd-u16! h0 h1 List/getD-eq-getElem?-getD reader-step-safe?])
-        (l/if [hc (= (bin/reader-can-read? sz pos false 2) true)]
-          [(l/have hca (= (bin/reader-can-read? sz pos false 2) true) := hc)
-           (l/simp [bin/reader-can-read? Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt Int32/toInt-sub Int/bmod-def] :at hca)
-           (l/have h0a (<= 0 pos) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have h0b (not (<= sz pos)) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have h1a (<= 0 (+ pos 1)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h1b (not (<= sz (+ pos 1))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/simp [hc c-bin-byte-at h0a h0b h1a h1b])]
-          (l/simp [hc]))])
-     (l/when [h2 (= op 2)]
-       [(l/simp [run-real-bin-reader-op! bin/rd-u32! bin/read-u32-at h0 h1 h2 List/getD-eq-getElem?-getD reader-step-safe?])
-        (l/if [hc (= (bin/reader-can-read? sz pos false 4) true)]
-          [(l/have hca (= (bin/reader-can-read? sz pos false 4) true) := hc)
-           (l/simp [bin/reader-can-read? Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt Int32/toInt-sub Int/bmod-def] :at hca)
-           (l/have h0a (<= 0 pos) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have h0b (not (<= sz pos)) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have h1a (<= 0 (+ pos 1)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h1b (not (<= sz (+ pos 1))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h2a (<= 0 (+ pos 2)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h2b (not (<= sz (+ pos 2))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h3a (<= 0 (+ pos 3)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h3b (not (<= sz (+ pos 3))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/simp [hc c-bin-byte-at h0a h0b h1a h1b h2a h2b h3a h3b])]
-          (l/simp [hc]))])
-     (l/if [h3 (= op 3)]
-       [(l/simp [run-real-bin-reader-op! bin/rd-i64! bin/read-u32-at h0 h1 h2 h3 List/getD-eq-getElem?-getD reader-step-safe?])
-        (l/if [hc (= (bin/reader-can-read? sz pos false 8) true)]
-          [(l/have hca (= (bin/reader-can-read? sz pos false 8) true) := hc)
-           (l/simp [bin/reader-can-read? Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt Int32/toInt-sub Int/bmod-def] :at hca)
-           (l/have h0a (<= 0 pos) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have h0b (not (<= sz pos)) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have h1a (<= 0 (+ pos 1)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h1b (not (<= sz (+ pos 1))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h2a (<= 0 (+ pos 2)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h2b (not (<= sz (+ pos 2))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h3a (<= 0 (+ pos 3)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h3b (not (<= sz (+ pos 3))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h4a (<= 0 (+ pos 4)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h4b (not (<= sz (+ pos 4))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h5a (<= 0 (+ (+ pos 4) 1)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h5b (not (<= sz (+ (+ pos 4) 1))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h6a (<= 0 (+ (+ pos 4) 2)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h6b (not (<= sz (+ (+ pos 4) 2))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h7a (<= 0 (+ (+ pos 4) 3)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/have h7b (not (<= sz (+ (+ pos 4) 3))) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-add Int/bmod-def]) l/omega])
-           (l/simp [hc c-bin-byte-at h0a h0b h1a h1b h2a h2b h3a h3b h4a h4b h5a h5b h6a h6b h7a h7b])]
-          (l/simp [hc]))]
-       [(l/simp [run-real-bin-reader-op! bin/rd-str! bin/bin-max-bytes h0 h1 h2 h3 List/getD-eq-getElem?-getD reader-step-safe?])
-        (l/if [hc (= (bin/reader-can-read? sz pos false req-n) true)]
-          [(l/have hca (= (bin/reader-can-read? sz pos false req-n) true) := hc)
-           (l/simp [bin/reader-can-read? Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt Int32/toInt-sub Int/bmod-def] :at hca)
-           (l/have hs1 (<= 0 pos) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have hs2 (<= 0 req-n) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have hs3 (<= pos sz) :by [(l/simp [Int32/le-iff-toInt-le]) l/omega])
-           (l/have hs4 (<= req-n (- sz pos)) :by [(l/simp [Int32/le-iff-toInt-le Int32/toInt-sub Int/bmod-def]) l/omega])
-           (l/simp [hc c-bin-slice hs1 hs2 hs3 hs4])]
-          (l/simp [hc]))])]
-    [(l/when [h0 (= op 0)]
-       (l/simp [run-real-bin-reader-op! bin/rd-u8! bin/reader-can-read? h0 List/getD-eq-getElem?-getD reader-step-safe?]))
-     (l/when [h1 (= op 1)]
-       (l/simp [run-real-bin-reader-op! bin/rd-u16! bin/reader-can-read? h0 h1 List/getD-eq-getElem?-getD reader-step-safe?]))
-     (l/when [h2 (= op 2)]
-       (l/simp [run-real-bin-reader-op! bin/rd-u32! bin/reader-can-read? h0 h1 h2 List/getD-eq-getElem?-getD reader-step-safe?]))
-     (l/if [h3 (= op 3)]
-       (l/simp [run-real-bin-reader-op! bin/rd-i64! bin/reader-can-read? h0 h1 h2 h3 List/getD-eq-getElem?-getD reader-step-safe?])
-       (l/simp [run-real-bin-reader-op! bin/rd-str! bin/reader-can-read? bin/bin-max-bytes h0 h1 h2 h3 List/getD-eq-getElem?-getD reader-step-safe?]))]]}))
-
-(l/defstruct-model DurAuxResult
-  [[:found :bool]
-   [:oob :i32]])
-
-(defn run-real-durable-aux! [exists-rc]
-  (reset! posix-file-exists-rc exists-rc)
-  (reset! bin-oob-reads 0)
-  (let [ex (durable/file-exists? "a.wal")
-        _ (durable/crc32 "raft-frame")]
-    {:found ex :oob (deref bin-oob-reads)}))
-(l/defschema run-real-durable-aux! [[exists-rc :i32]] DurAuxResult)
-
-(defn dur-aux-ok? [exists-rc r]
-  (and (= (:found r) (= exists-rc 1))
-       (= (:oob r) 0)))
-(l/defschema dur-aux-ok? [[exists-rc :i32] [r DurAuxResult]] :bool)
-
-(l/defthm real-durable-aux-and-storage-whole-stack-safety
-  "WHOLE-STACK PROOF on REAL raft.durable/file-exists?, raft.durable/crc32,
-  raft.storage/snapshot-path, and raft.storage/should-snapshot?:
-  1. file-exists? returns true iff POSIX access() returned 1.
-  2. crc32 computes over the exact string bounds with 0 OOB accesses.
-  3. snapshot-path ALWAYS differs from wal-path (never overwrites live WAL).
-  4. should-snapshot? triggers iff next-snap-idx > prev-snap-idx."
-  [[exists-rc :i32] [prev-idx :i32] [next-idx :i32]]
-  (and (= (dur-aux-ok? exists-rc (run-real-durable-aux! exists-rc)) true)
-       (not= (storage/snapshot-path "node.wal") "node.wal")
-       (= (storage/should-snapshot? prev-idx next-idx) (> next-idx prev-idx)))
-  {:proof
-   [(l/refine
-      [(by (l/if [h (= exists-rc 1)]
-             [(l/simp [run-real-durable-aux! dur-aux-ok? durable/file-exists? durable/crc32
-                       posix-file-exists c-bin-crc32-slice h])
-              (l/exact rfl)]
-             [(l/have h2 (not (= 1 exists-rc)) :by [l/grind])
-              (l/simp [run-real-durable-aux! dur-aux-ok? durable/file-exists? durable/crc32
-                       posix-file-exists c-bin-crc32-slice h h2])
-              (l/exact rfl)]))
-       (by (l/simp [storage/snapshot-path]) l/decide)
-       (by (l/simp [storage/should-snapshot?]))])]})
-
-(defn run-real-bin-push-widths! [v16 v32 v64]
-  (reset! bin-bytes-pushed 0)
-  (bin/push-u16! 1 v16)
-  (let [n1 (deref bin-bytes-pushed)]
-    (bin/push-u32! 1 v32)
-    (let [n2 (deref bin-bytes-pushed)]
-      (bin/push-i64! 1 v64)
-      (let [n3 (deref bin-bytes-pushed)]
-        (and (= n1 2) (= n2 6) (= n3 14))))))
-(l/defschema run-real-bin-push-widths! [[v16 :u32] [v32 :u32] [v64 :i64]] :bool)
-
-(l/defthm real-bin-push-widths-whole-stack-safety
-  "WHOLE-STACK PROOF on REAL raft.bin/push-u16!, push-u32!, and push-i64!:
-  For ALL integer payloads, push-u16! emits exactly 2 bytes, push-u32! emits
-  exactly 4 bytes, and push-i64! emits exactly 8 bytes (cumulative 2/6/14)."
-  [[v16 :u32] [v32 :u32] [v64 :i64]]
-  (= (run-real-bin-push-widths! v16 v32 v64) true)
-  {:proof
-   [(l/simp [run-real-bin-push-widths! bin/push-u16! bin/push-u32! bin/push-i64!
-             c-buf-push-u8])]})
 
 ;; ===========================================================================
 ;; STACK C: Real OpenSSL / mTLS & TCP Syscall Worlds & Whole-Stack Proofs
@@ -726,8 +212,7 @@
 (l/defschema raft.tcp/valid-frame-len? [[max-frame :i32] [len :i32]] :bool)
 (l/defschema raft.tcp/next-send-total [[total :i32] [len :i32] [wrote :i32]] :i32)
 (l/defschema raft.tcp/remaining-ms [[deadline :i64] [now :i64]] :i64)
-(l/defschema raft.tcp/peek-header-len [[buf :string]] :i32)
-(l/defschema raft.tcp/make-len-prefix [[len :u32]] :string)
+(l/defschema raft.tcp/peek-header-len [[buf :string]] :i64)
 (l/defschema raft.tcp/send-all-bounded! [[fd :i32] [data :string]] :i32)
 (l/defschema raft.tcp/listen! [[port :i32]] :i32)
 (l/defschema raft.tcp/accept! [[lfd :i32]] :i32)
@@ -742,26 +227,22 @@
 
 (l/defstruct-model TcpSendResult
   [[:rc :i32]
-   [:sends :i32]
-   [:live-bufs :i32]])
+   [:sends :i32]])
 
 (defn run-real-tcp-send-empty! [fd]
   (reset! tcp-raw-send-calls 0)
-  (reset! bin-live-bufs 0)
   (let [rc (tcp/send! fd "")]
     {:rc rc
-     :sends (deref tcp-raw-send-calls)
-     :live-bufs (deref bin-live-bufs)}))
+     :sends (deref tcp-raw-send-calls)}))
 (l/defschema run-real-tcp-send-empty! [[fd :i32]] TcpSendResult)
 
 (defn tcp-send-empty-ok? [r]
-  (and (= (:rc r) -40) (= (:sends r) 0) (= (:live-bufs r) 0)))
+  (and (= (:rc r) -40) (= (:sends r) 0)))
 (l/defschema tcp-send-empty-ok? [[r TcpSendResult]] :bool)
 
 (l/defthm real-tcp-send-empty-reject-whole-stack-safety
   "WHOLE-STACK PROOF on the REAL raft.tcp/send! code:
-  Sending an empty frame returns -40 immediately, calls POSIX send() 0 times,
-  and leaks 0 byte buffers."
+  Sending an empty frame returns -40 immediately and calls POSIX send() 0 times."
   [[fd :i32]]
   (= (tcp-send-empty-ok? (run-real-tcp-send-empty! fd)) true)
   {:proof
@@ -770,11 +251,7 @@
 (defn run-real-tcp-send-frame! [fd send-rc]
   (reset! tcp-raw-send-calls 0)
   (reset! tcp-raw-send-rc send-rc)
-  (reset! bin-live-bufs 0)
-  (let [_ (tcp/make-len-prefix 3)]
-    (if (= (deref bin-live-bufs) 0)
-      (tcp/send-all-bounded! fd "abc")
-      -999)))
+  (tcp/send-all-bounded! fd "abc"))
 (l/defschema run-real-tcp-send-frame! [[fd :i32] [send-rc :i32]] :i32)
 
 (defn expected-tcp-send-rc [send-rc]
@@ -785,10 +262,9 @@
 (l/defschema expected-tcp-send-rc [[send-rc :i32]] :i32)
 
 (l/defthm real-tcp-send-frame-whole-stack-safety
-  "WHOLE-STACK PROOF on REAL raft.tcp/make-len-prefix and raft.tcp/send-all-bounded!:
+  "WHOLE-STACK PROOF on REAL raft.tcp/send-all-bounded!:
   For ALL adversarial POSIX send() outcomes (error < 0, EAGAIN+timeout = 0, success > 0):
-  1. ZERO byte-buffer leaks from make-len-prefix (otherwise sentinel -999 fails).
-  2. Returns exact -errno on write error, -60 on bounded send timeout, and exact
+  returns exact -errno on write error, -60 on bounded send timeout, and exact
      payload length 3 on full delivery."
   [[fd :i32] [send-rc :i32]]
   (= (run-real-tcp-send-frame! fd send-rc)
@@ -798,15 +274,15 @@
       [(l/have hle (<= send-rc 0) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [hneg :goal]) l/omega])
        (l/have hnotp (not (< 0 send-rc)) :by [(l/simp [Int32/lt-iff-toInt-lt] :at [hneg :goal]) l/omega])
        (l/have hnez (not (= send-rc 0)) :by [(l/exact (Int32/ne-of-lt hneg))])
-       (l/simp [run-real-tcp-send-frame! expected-tcp-send-rc tcp/make-len-prefix tcp/send-all-bounded!
-                c-buf-new c-buf-push-u8 c-buf-finish-str posix-tcp-now-ms tcp/send-timeout-ms])
+       (l/simp [run-real-tcp-send-frame! expected-tcp-send-rc tcp/send-all-bounded!
+                posix-tcp-now-ms tcp/send-timeout-ms])
        (l/rw [l/state-loop-succ])
        (l/simp [posix-tcp-raw-send Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt hneg hle hnotp hnez])])
     (l/if [hgt (< 0 send-rc)]
       [(l/have hnotle (not (<= send-rc 0)) :by [(l/simp [Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt] :at [hgt :goal]) l/omega])
        (l/have hnez (not (= send-rc 0)) :by [(l/intro heq) (l/rw [heq] :at hgt) (l/simp [Int32/lt-iff-toInt-lt] :at hgt)])
-       (l/simp [run-real-tcp-send-frame! expected-tcp-send-rc tcp/make-len-prefix tcp/send-all-bounded!
-                c-buf-new c-buf-push-u8 c-buf-finish-str posix-tcp-now-ms tcp/send-timeout-ms hneg hnez])
+       (l/simp [run-real-tcp-send-frame! expected-tcp-send-rc tcp/send-all-bounded!
+                posix-tcp-now-ms tcp/send-timeout-ms hneg hnez])
        (l/rw [l/state-loop-succ])
        (l/simp [posix-tcp-raw-send tcp/next-send-total Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt hnotle])
        (l/rw [l/state-loop-succ])
@@ -815,8 +291,8 @@
          :by [(l/apply (Iff/mp Int32/toInt-inj))
               (l/simp [Int32/lt-iff-toInt-lt] :at [hneg hgt :goal])
               l/omega])
-       (l/simp [run-real-tcp-send-frame! expected-tcp-send-rc tcp/make-len-prefix tcp/send-all-bounded!
-                c-buf-new c-buf-push-u8 c-buf-finish-str posix-tcp-now-ms tcp/send-timeout-ms hz])
+       (l/simp [run-real-tcp-send-frame! expected-tcp-send-rc tcp/send-all-bounded!
+                posix-tcp-now-ms tcp/send-timeout-ms hz])
        (l/rw [l/state-loop-succ])
        (l/simp [posix-tcp-raw-send posix-tcp-now-ms posix-tcp-wait-fd tcp/send-timeout-ms tcp/remaining-ms
                 Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt hz])])]})
@@ -890,55 +366,6 @@
                 posix-tcp-listen posix-tcp-accept posix-tcp-connect posix-tcp-poll-clear
                 posix-tcp-poll-add posix-tcp-poll-wait posix-tcp-poll-revents posix-tcp-raw-close
                 get dissoc assoc List/getD-eq-getElem?-getD hr hr2])])]})
-
-;; Negative non-vacuity mutant on REAL imperative POSIX stack:
-;; A buggy write-atomic-bytes! that forgets raft_close_fd on write failure MUST FAIL!
-(defn mutant-write-atomic-leaks-fd! [path data]
-  (let [tmp (str path ".tmp")
-        fd (cpp/raft_open_write tmp 0)]
-    (if (neg? fd)
-      fd
-      (let [w (durable/write-all-fd! fd data)
-            wrote-all? (not (neg? w))]
-        (if-not wrote-all?
-          (do (cpp/raft_unlink_file tmp)
-              w)
-          (let [fs (cpp/raft_fsync_fd fd)]
-            (cpp/raft_close_fd fd)
-            (if (not= 0 fs)
-              (do (cpp/raft_unlink_file tmp) (if (neg? fs) fs -5))
-              (let [rn (cpp/raft_rename_file tmp path)]
-                (if (not= 0 rn)
-                  (do (cpp/raft_unlink_file tmp) (if (neg? rn) rn -5))
-                  (let [ds (durable/sync-dir! (durable/parent-dir path))]
-                    (if (= 0 ds) w -5)))))))))))
-(l/defschema mutant-write-atomic-leaks-fd! [[path :string] [data :string]] :i32)
-
-(defn run-mutant-write-atomic! [open-rc write-rc fsync-rc rename-rc syncdir-rc path data]
-  (reset! posix-open-fds 0)
-  (reset! posix-tmp-exists false)
-  (reset! posix-trace [])
-  (reset! posix-open-rc open-rc)
-  (reset! posix-write-rc write-rc)
-  (reset! posix-fsync-rc fsync-rc)
-  (reset! posix-rename-rc rename-rc)
-  (reset! posix-syncdir-rc syncdir-rc)
-  (let [rc (mutant-write-atomic-leaks-fd! path data)]
-    {:rc rc
-     :open-fds (deref posix-open-fds)
-     :tmp-exists (deref posix-tmp-exists)
-     :trace (deref posix-trace)}))
-(l/defschema run-mutant-write-atomic!
-  [[open-rc :i32] [write-rc :i32] [fsync-rc :i32] [rename-rc :i32] [syncdir-rc :i32]
-   [path :string] [data :string]]
-  PosixResult)
-
-(l/defthm mutant-write-atomic-leaks-fd-fails
-  "Mutant: omitting raft_close_fd on write failure MUST FAIL zero-FD-leak safety!"
-  [[open-rc :i32] [write-rc :i32] [fsync-rc :i32] [rename-rc :i32] [syncdir-rc :i32]]
-  (= (:open-fds (run-mutant-write-atomic! open-rc write-rc fsync-rc rename-rc syncdir-rc "x.wal" "abc"))
-     0)
-  {:expect :error})
 
 (def tls-free-ctx-calls (atom 0))
 (l/defschema tls-free-ctx-calls [] :i32)
@@ -1047,8 +474,7 @@
   [[handshaken :bool] [peer-verified :bool] [closed :bool] [buf-len :i32] [header-len :i32] [max-frame :i32]] :bool)
 (l/defschema raft.tls/can-queue-out?
   [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-frame :i32]] :bool)
-(l/defschema raft.tls/peek-header-len [[buf :string]] :i32)
-(l/defschema raft.tls/make-len-prefix [[len :u32]] :string)
+(l/defschema raft.tls/peek-header-len [[buf :string]] :i64)
 (l/defschema raft.tls/server-ctx [[cert :string] [key :string] [ca :string]] :i64)
 (l/defschema raft.tls/client-ctx [[cert :string] [key :string] [ca :string]] :i64)
 (l/defschema raft.tls/client-ctx-nocert [[ca :string]] :i64)

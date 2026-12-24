@@ -151,20 +151,22 @@ Found by reading `raft.rpc/handle-rpc-request!` against its proofs, and seen on 
 - **Fix:** a write or a read index waits (`:waits`, `raft.rpc/finish-waits!`). The leader asks its peers with `:read-check` and counts only the answers to that very check. The client hears `ok` once the entry is committed, or the read confirmed, in the same term; `unknown-outcome` when the leader was deposed first; `timeout` after 5 s.
 - **Proved:** `raft-rpc-write-ok-only-when-committed`, `raft-rpc-read-ack-counts-for-its-own-check`, `raft-read-ack-vouches-for-its-term` and `raft-confirmed-read-has-no-newer-leader`, which meets the assumption above. The mutants that answer at append, or count every peer, fail.
 
-## 15. A restarted node could come back as a leader (`raft.disk-store`, `raft.storage`)
+## 15. A restarted node could come back as a leader (`raft.storage`)
 Found by the determinismo workload (power losses and restarts under load), then confirmed in the files of the timeline.
 - **Bug:** a snapshot is the whole state of the node that saved it, role included. A node that saved one as a leader, voted for somebody in a later term and restarted, came back as leader of that later term: two leaders in one term, and two different commands committed at the same place.
 - **Why the proofs missed it:** the states that the storage proofs use left `:role`, `:leader` and `:votes` out, so no theorem could speak of them.
 - **Fix:** what is read back goes through `raft.core/restarted`: a follower that knows no leader and has no votes.
-- **Proved:** `raft-restarted-node-leads-nothing`, whatever the disk that a node starts from holds, and `raft-restarted-node-keeps-what-it-promised`. The mutant without `restarted` fails.
+- **Proved:** `crash-ends-the-role`: whatever a node was doing when it crashed, it is back as a follower that knows no leader and counts no votes.
 
 ## 16. A follower that had compacted further than its leader was stuck for good (`raft.core`)
 Found by the same workload: once the faults stopped, one node never reached the others' commit index.
 - **Bug:** after a rejection the leader never went past what it knew the follower had. A follower whose snapshot was later than that rejected every message, and the leader sent the same one again, for ever.
 - **Fix:** `raft.core/next-after-reject` goes back while there is room, then on from the last entry that the follower says it has.
 - **Proved:** `raft-a-rejection-changes-what-is-sent`: the message after a rejection is never the one rejected. The mutant that only goes back fails.
+- **The other half,** found by the next run: a late rejection could put the next index back below a snapshot that the follower already had. Its answers said nothing new, so the leader changed nothing and sent that snapshot for ever. Now every answer moves the next index past what the follower has.
+- **Proved:** `raft-a-leader-never-sends-what-a-follower-has`. The mutant that ignores such answers fails.
 
-## 17. What the disk holds after a crash (`raft.durable`, `raft.bin`, `raft.disk-store`, `raft.cli`)
+## 17. What the disk holds after a crash (`raft.durable`, `raft.bin`, `raft.storage`, `raft.cli`)
 Found by the same workload: power losses, twice in a row, with clients writing. Three bugs, each of which could lose a write that a client had been told is done.
 - **A torn append hid every later record.** A power loss in the middle of an append leaves a record half written, or zeros where it should be (ext4 does that, and so does plain Linux without the simulator). The node read up to there, and then appended after it: at the next restart nothing it had written since could be read.
   - **Fix:** `durable/load!` cuts the torn end off before anything is appended. Only the end can be torn, so any other damage stops the node with "raft: PATH is damaged at byte N of M" instead of being skipped. A file that is there but can't be read stops it too: before, that counted as no file.
@@ -172,8 +174,8 @@ Found by the same workload: power losses, twice in a row, with clients writing. 
   - **Fix:** a snapshot starts a new segment and says which one (`:from-seg`); a restart reads the log from there on.
 - **A snapshot sent by the leader was saved in part.** The client request ids it carried were forgotten at a restart, so a retried request could be done twice.
   - **Fix:** the node saves its whole state whenever its snapshot moves, its own or one it was sent.
-- **Proved:** `raft-old-segments-are-not-read-over-a-snapshot`. The scan and the whole `raft.durable` API are proved on real bytes in `fc-real-bin-tlv-and-scan-safety` and `fc-real-durable-full-api-safety`.
-- **Tested, not proved:** that a torn end is cut and what follows survives, for every way an append can be torn: on real files, and in the workload.
+- **Since then:** the segments, their manifest and the separate snapshot files are gone. One file, `raft.log`, holds a whole state and what changed since (`raft.storage`).
+- **Proved** (`raft.proof.disk`): `a-node-that-starts-has-what-it-saved`, for every way an append or a replacement of the file can be cut by a crash, and crashes one after another. The mutants that leave a torn end in the file, skip a sync, skip the directory's sync, or trust a change without looking fail it.
 
 ## 18. One machine that is gone stopped the whole cluster (`raft.tcp`, `raft.transport`)
 Found by the same workload: one node stayed down, and the two others, both healthy, had no leader for a minute.
@@ -186,10 +188,23 @@ Found by the same workload: one node stayed down, and the two others, both healt
 
 ## 19. What the prover itself had missed (`jank2lean`)
 Not bugs in Raft: every claim below is still proved. But jank2lean accepted some false claims, so these proofs said less than they seemed to.
-- **An error stopped too little.** A function that calls one that throws went on in the model as if nothing had happened. `raft-restarted-node-leads-nothing` therefore said nothing of a disk that can't be read. It now says what is true: if the node starts at all, it leads nothing (`l/returns?`).
-- **Records were cut off.** The proofs of the segmented log and of `cli/run-node!` with its whole stack read and wrote records at most 2 or 3 levels deep. Real ones go deeper, and the rest was silently dropped. They now go 6 levels deep, and what is past the limit can't be proved.
+- **An error stopped too little.** A function that calls one that throws went on in the model as if nothing had happened. A theorem about a node that starts from its disk therefore said nothing of a disk that can't be read. Such a theorem now says "if the node starts at all" (`l/returns?`).
+- **Records were cut off.** The proofs of the log on disk and of `cli/run-node!` with its whole stack read and wrote records at most 2 or 3 levels deep. Real ones go deeper, and the rest was silently dropped. What is past a limit can't be proved now, and `raft.proof.bytes` proves reading and writing for values of any depth that the code allows.
 - **An empty collection counted as false, and a lookup that finds nothing as 0.** In jank only `nil` and `false` are false.
-- **Checked:** `../jank2lean/test/soundness.jank` holds the false claims that used to be accepted.
+- **`conj` always added at the end.** In jank it adds at the front of a list or a lazy seq. `raft.core/run`, which no node called, gave back a log with its entries in the wrong order (`[3 2 0 1]` for `[0 1 2 3]`), and its theorem said it was fine. It is deleted, and jank2lean now tells vectors, seqs and sets apart, or refuses. The same fix covers a set that got an item twice, `contains?` on a vector, and `conj` with several values.
+- **Checked:** `../jank2lean/test/soundness.jank` and `../jank2lean/test/which_collection.jank` hold the false claims that used to be accepted.
+
+## 20. A crash between a snapshot and the shortened log took a node back (`raft.storage`)
+Found by reading the code to prove it.
+- **Bug:** a snapshot was written first and the log emptied after it. A power loss between the two left the new snapshot with the old log, and a restart replayed the old records over it: an earlier term, or a vote given back.
+- **Fix:** the new storage has one file, so there is nothing between the two: the whole state replaces the file in one rename.
+- **Proved:** by `a-node-that-starts-has-what-it-saved`, as above.
+
+## 21. Every node with a peer died at its first message (`raft.tcp`, `raft.tls`)
+Found by running three real nodes, not by a proof, before it was committed.
+- **Bug:** the new byte code replaced some C++ functions, and `raft.tcp` still called one of them. jank compiles such a call only when it is first made, so everything loaded, and every proof passed.
+- **Why the proofs missed it:** a proof models each C++ function that the code calls, and the model was still there when the function wasn't.
+- **Fix:** both use `raft.bin/u32-bytes` now, which is proved.
 
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.

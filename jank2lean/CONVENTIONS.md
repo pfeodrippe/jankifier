@@ -20,6 +20,7 @@ Follow these strictly on every change.
 - **Improve the translator instead of contorting user code.** When idiomatic jank fails to translate cleanly, fix `src/jank2lean/runtime.jank` / `schema.jank` rather than rewriting application code in unnatural ways.
 - **Minimize `cpp/raw` to thin OS/C-library syscall wrappers only.** Never bury framing, codec, buffer-management, lifecycle, guard, or retry/atomic-write state machines in non-hot-reloadable `cpp/raw` blocks. Write that logic in pure, hot-reloadable jank so it can be iterated in `lein repl` and proved directly by `jank2lean` without mirror C++ structs.
 - **Use Mathlib / Lean core lemmas via `deflean` (`src/lean/*.jank`)** instead of re-proving standard library facts.
+- **A name says what the thing is, to somebody who doesn't know Lean.** Look at how it reads where it is used: a name that needs explaining is changed before the proof is finished. That holds for theorems, helpers, hypotheses and facts taken from Lean: `List/first-is-in`, with `mem-cons-self` as its `:alias`. Proofs here use the readable name.
 - **Never use quoted list-building (`(list 'jank2lean/forall ...)`)** to build theorem statements — use `l/defclaim`, `l/defprop`, `l/deflemma`, and `l/defthm` directly.
 
 ## 3. One canonical DSL syntax — zero fallbacks
@@ -47,6 +48,7 @@ Follow these strictly on every change.
 - **Put a known mistake into the real function with `l/defmutant`**, next to the theorem that must notice it, not into a copy of the function: a copy says nothing of what the real one's theorems notice. After fixing a bug, add the bug as a mutant. One that nothing notices yet is `:expect :missed`, and its docstring says why.
 - **Prove cross-module seams and expand the model whenever a bug sits outside it.** Whenever a bug is discovered outside existing proofs (e.g. an RPC constructor rejected by a wire filter, a constant mismatch across files, a C++/jank resource ownership bug, a server-wiring gap, or an OS/socket option flag like `SO_NOSIGPIPE`), expand the model to cover that boundary and add a **cross-module or C++ theorem + negative mutant** so that bug class can never recur.
 - **Watch jank's integer semantics (`UPSTREAM.md` #1):** `(+ i32 i32)` wraps at 32 bits (`small_integer`); use `(inc x)` or explicit width schemas (`:u32`/`:u64`/`:nat`) and verify with `l/check-return-range!` and differential conformance tests (`diff_conformance_run.jank`, `diff_corpus_run.jank`).
+- **Say which collection it is.** Vectors, seqs and sets are one type in Lean. jank2lean reads which one it is from the code and the schemas, and refuses what depends on a guess: put `vec` around a `filter` or `rest` that is stored or added to, and declare a set as `[:set T]`.
 - **Use `[:maybe T]` (`Option T`) for genuinely nilable values** instead of relying on nil-defaulting; `nil?`/`some?` on non-`Option` types is rejected with `:reason :soundness`.
 
 ## 5. Practical Lean 4 / `jank2lean` gotchas

@@ -55,9 +55,8 @@ This is a runnable, deterministic Raft implementation plus a proof slice.
   conflict (Raft §5.3). Its reply's `match-index` and its commit index stop at
   the last entry the message verified.
 
-Neither bug is visible to the current proofs: the cluster model has no disk,
-crashes or stale messages. Translating the server with its I/O is the next step
-(MASTER_PLAN §6.4).
+Both would fail a proof today: the cluster theorems go through the server's own
+message handler, with crashes, restarts, and messages lost, repeated or late.
 
 ## Proof coverage
 
@@ -73,10 +72,10 @@ Kernel-checked, directly against `core.jank`:
 - `become-candidate` raises the term and votes for itself
 - `vote-next-term` never lowers the term; `vote-advance-state` preserves the log
 - `request-vote-state`, `append-entries-state`, `vote-response-state`,
-  `append-response-state`, `step`, and `run` never lower the term
+  `append-response-state` and `step` never lower the term
 - `commit-index-next` and `advance-commit-to` never lower the commit index
 - appending a command does not change the term
-- `step` and `run` enforce term monotonicity at the dispatcher boundary; the
+- `step` enforces term monotonicity at the dispatcher boundary; the
   per-transition proofs show the guard is redundant for the verified paths
 - general leader append-only over the live `step`: a leader that stays leader
   in the same term only appends to its log (jl-native kernel proof)

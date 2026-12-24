@@ -1,28 +1,18 @@
 (ns raft.bin
-  "Zero-EDN binary TLV + IEEE CRC32 frame codec for Raft network transport and
-  durable WAL/snapshot storage.
+  "Values as bytes, for messages and files.
 
-  Binary frame layout:
-    [4B magic 0x52414654 ('RAFT')]
-    [1B version = 1]
-    [4B big-endian payload_len (<= 4 MiB)]
-    [payload_len bytes of TLV-encoded value]
-    [4B big-endian IEEE CRC32 over header + payload]
+  A value is one byte that says what it is, then what it holds:
+    0 nil    1 false    2 true
+    3 a number: 8 bytes, the highest first, as all that follows
+    4 a keyword: 4 bytes of length, then its name, with its namespace
+    5 a string: 4 bytes of length, then its bytes
+    6 a vector or a sequence: 4 bytes of count, then its values
+    7 a map: 4 bytes of count, then its keys and values in turn, each counted
 
-  TLV value tags:
-    0 = nil
-    1 = false
-    2 = true
-    3 = int64 (8B big-endian two's complement)
-    4 = keyword (2B len + UTF-8 name, optional ns/name)
-    5 = string (4B len + UTF-8 bytes)
-    6 = vector / seq (4B count + elements)
-    7 = map (4B count + alternating key/value pairs)
-
-  All framing guards, bounds checks, big-endian packing, TLV encoding/decoding,
-  and WAL scanning are written in hot-reloadable, jank2lean-proved jank; C++ is
-  restricted to minimal byte-buffer accessors, file slurp, and the inner IEEE
-  CRC32 bit-step loop.")
+  A frame is a value that shows whether it is whole:
+    RAFT, a byte of version, 4 bytes of length and the CRC-32 of these 9 bytes,
+    then the value and its CRC-32.
+  So of a file cut short, or of a stream, one knows for sure how much is missing.")
 
 (cpp/raw "namespace raft_cpp {
   struct Crc32BitStep {
@@ -39,15 +29,11 @@
 
 (cpp/raw "#include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
-
-static long raft_buf_next_id = 1;
-static std::unordered_map<long, std::string> raft_byte_bufs;
 
 extern \"C\" long raft_bin_crc32_slice(const char* raw, long total, long off, long len) {
   if(off < 0 || len < 0 || off > total || len > total - off) return 0;
@@ -90,105 +76,43 @@ extern \"C\" jank::runtime::object_ref raft_bin_read_file(const char* path) {
   return jank::runtime::make_box<jank::runtime::obj::persistent_string>(raw);
 }
 
-extern \"C\" long raft_buf_new() {
-  long id = raft_buf_next_id++;
-  raft_byte_bufs[id].reserve(256);
-  return id;
+extern \"C\" jank::runtime::object_ref raft_bin_byte(long b) {
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::string(1, (char)(b & 0xFF)));
 }
 
-extern \"C\" long raft_buf_push_u8(long id, long b) {
-  raft_byte_bufs[id].push_back((char)(b & 0xFF));
-  return 0;
-}
-
-extern \"C\" long raft_buf_push_str(long id, const char* s, long len) {
-  if(len > 0) raft_byte_bufs[id].append(s, (size_t)len);
-  return 0;
-}
-
-extern \"C\" long raft_buf_size(long id) {
-  auto it = raft_byte_bufs.find(id);
-  return (it == raft_byte_bufs.end()) ? 0 : (long)it->second.size();
-}
-
-extern \"C\" jank::runtime::object_ref raft_buf_finish_str(long id) {
-  auto it = raft_byte_bufs.find(id);
-  if(it == raft_byte_bufs.end()) {
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-  }
-  std::string out = std::move(it->second);
-  raft_byte_bufs.erase(it);
-  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(out);
-}
-
-extern \"C\" long raft_buf_abort(long id) {
-  raft_byte_bufs.erase(id);
-  return 0;
+extern \"C\" jank::runtime::object_ref raft_bin_4_bytes(long a, long b, long c, long d) {
+  const char bytes[4] = { (char)(a & 0xFF), (char)(b & 0xFF), (char)(c & 0xFF), (char)(d & 0xFF) };
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::string(bytes, 4));
 }")
 
-;; ---------------------------------------------------------------------------
-;; Pure, hot-reloadable, jank2lean-proved codec guards, bounds & big-endian math
-;; ---------------------------------------------------------------------------
+(defn magic [] 1380009556)
+(defn version [] 2)
+(defn max-levels
+  "How deep a value may be: one that comes from outside can't use up the stack."
+  []
+  33)
 
-(defn bin-magic [] 1380009556)
-(defn bin-version [] 1)
-(defn bin-max-bytes [] 4194304)
-(defn bin-max-kw-len [] 65535)
-(defn bin-max-elems [] 65536)
+(defn max-bytes
+  "How long a value may be: jank adds positions up in 32 bits, and a frame has 17
+  bytes of its own."
+  []
+  2147483630)
 
-(defn valid-kw-len? [max-kw-len n]
-  (and (>= n 0) (<= n max-kw-len)))
+(defn byte-at
+  "The byte at `i`, or -1 outside of `raw`."
+  [raw i]
+  (cpp/raft_bin_byte_at raw (count raw) i))
 
-(defn valid-elem-count? [max-elems n]
-  (and (>= n 0) (<= n max-elems)))
+(defn slice [raw off n]
+  (cpp/raft_bin_slice raw (count raw) off n))
 
-(defn valid-depth? [max-depth depth]
-  (and (>= depth 0) (<= depth max-depth)))
+(defn crc32
+  "The CRC-32 of the `n` bytes from `off` on."
+  [raw off n]
+  (cpp/raft_bin_crc32_slice raw (count raw) off n))
 
-(defn validate-header [max-bytes raw-len magic version plen crc-ok]
-  (cond
-    (< raw-len 13) -1
-    (or (not= magic 1380009556) (not= version 1)) -1
-    (or (< plen 0) (> plen max-bytes)) -1
-    (not= raw-len (+ 13 plen)) -1
-    (not crc-ok) -1
-    :else plen))
-
-(defn scan-next-offset [max-bytes off total magic version plen crc-ok]
-  (cond
-    (or (< off 0) (< total off)) -1
-    (< (- total off) 13) -1
-    (or (not= magic 1380009556) (not= version 1)) -1
-    (or (< plen 0) (> plen max-bytes)) -1
-    (< (- total off) (+ 13 plen)) -1
-    (not crc-ok) -1
-    :else (+ off (+ 13 plen))))
-
-(defn reader-can-read? [size pos err n]
-  (cond
-    err false
-    (< n 0) false
-    (or (< pos 0) (> pos size)) false
-    :else (<= n (- size pos))))
-
-(defn reader-next-pos [size pos err n]
-  (cond
-    (or err (< n 0) (< pos 0) (> pos size)) pos
-    (> n (- size pos)) pos
-    :else (+ pos n)))
-
-(defn reader-ok-eof? [size pos err]
-  (and (not err) (= pos size)))
-
-(defn pack-u16 [b0 b1]
-  (bit-or (bit-shift-left (bit-and b0 255) 8)
-          (bit-and b1 255)))
-
-(defn u16-b0 [v]
-  (bit-and (unsigned-bit-shift-right v 8) 255))
-
-(defn u16-b1 [v]
-  (bit-and v 255))
+(defn byte-str [b]
+  (cpp/raft_bin_byte b))
 
 (defn pack-u32 [b0 b1 b2 b3]
   (bit-or (bit-or (bit-shift-left (bit-and b0 255) 24)
@@ -211,307 +135,246 @@ extern \"C\" long raft_buf_abort(long id) {
 (defn u64-lo [v]
   (bit-and v 4294967295))
 
+(defn u32-bytes [n]
+  (cpp/raft_bin_4_bytes (u32-b0 n) (u32-b1 n) (u32-b2 n) (u32-b3 n)))
+
+(defn i64-bytes [n]
+  (str (u32-bytes (u64-hi n)) (u32-bytes (u64-lo n))))
+
+(defn u32-at [raw off]
+  (pack-u32 (byte-at raw off) (byte-at raw (+ off 1)) (byte-at raw (+ off 2)) (byte-at raw (+ off 3))))
+
+(defn i64-at [raw off]
+  (pack-u64-halves (u32-at raw off) (u32-at raw (+ off 4))))
+
 ;; ---------------------------------------------------------------------------
-;; Hot-reloadable binary TLV encoder / decoder & WAL scanner
+;; A value to bytes
 ;; ---------------------------------------------------------------------------
 
-(def ^:private max-depth 32)
+(defn map-items
+  "A map's keys and values in turn."
+  [m]
+  (reduce (fn [acc [k x]] (conj (conj acc k) x)) [] m))
 
-(defn push-u16! [buf v]
-  (cpp/raft_buf_push_u8 buf (u16-b0 v))
-  (cpp/raft_buf_push_u8 buf (u16-b1 v)))
-
-(defn push-u32! [buf v]
-  (cpp/raft_buf_push_u8 buf (u32-b0 v))
-  (cpp/raft_buf_push_u8 buf (u32-b1 v))
-  (cpp/raft_buf_push_u8 buf (u32-b2 v))
-  (cpp/raft_buf_push_u8 buf (u32-b3 v)))
-
-(defn push-i64! [buf v]
-  (push-u32! buf (u64-hi v))
-  (push-u32! buf (u64-lo v)))
-
-(defn- write-val! [bw v depth]
-  (when-not (valid-depth? max-depth depth)
-    (throw (ex-info "raft.bin max encode depth exceeded" {:depth depth})))
+(defn encodable?
+  "Whether `v` can be read back: nil, booleans, numbers of 64 bits, keywords,
+  strings, and maps and sequences of such values, at most `levels` deep."
+  [v levels]
   (cond
-    (nil? v)
-    (cpp/raft_buf_push_u8 bw 0)
+    (zero? levels) false
+    (nil? v) true
+    (boolean? v) true
+    (integer? v) (<= -9223372036854775808 v 9223372036854775807)
+    (keyword? v) true
+    (string? v) true
+    (map? v) (every? (fn [x] (encodable? x (dec levels))) (map-items v))
+    (or (vector? v) (seq? v)) (every? (fn [x] (encodable? x (dec levels))) v)
+    :else false))
 
-    (false? v)
-    (cpp/raft_buf_push_u8 bw 1)
+(defn text-bytes [tag s]
+  (str (byte-str tag) (u32-bytes (count s)) s))
 
-    (true? v)
-    (cpp/raft_buf_push_u8 bw 2)
+(defn items-bytes [tag items]
+  (str (byte-str tag) (u32-bytes (count items))))
 
-    (integer? v)
-    (do
-      (cpp/raft_buf_push_u8 bw 3)
-      (push-i64! bw v))
+(defn add-value
+  "`parts` and then the bytes of `v`, which is `encodable?`."
+  [parts v levels]
+  (cond
+    (zero? levels) parts
+    (nil? v) (conj parts (byte-str 0))
+    (boolean? v) (conj parts (byte-str (if v 2 1)))
+    (integer? v) (conj parts (str (byte-str 3) (i64-bytes v)))
+    (keyword? v) (conj parts (text-bytes 4 (subs (str v) 1)))
+    (string? v) (conj parts (text-bytes 5 v))
+    (map? v) (let [items (map-items v)]
+               (reduce (fn [acc x] (add-value acc x (dec levels)))
+                       (conj parts (items-bytes 7 items))
+                       items))
+    :else (reduce (fn [acc x] (add-value acc x (dec levels)))
+                  (conj parts (items-bytes 6 v))
+                  v)))
 
-    (keyword? v)
-    (let [s (if-let [ns-s (namespace v)]
-              (str ns-s "/" (name v))
-              (name v))
-          n (count s)]
-      (when-not (valid-kw-len? (bin-max-kw-len) n)
-        (throw (ex-info "raft.bin keyword exceeds 65535 byte limit" {:len n})))
-      (cpp/raft_buf_push_u8 bw 4)
-      (push-u16! bw n)
-      (cpp/raft_buf_push_str bw s n))
+(defn body-bytes [v]
+  (apply str (add-value [] v (max-levels))))
 
-    (string? v)
-    (let [n (count v)]
-      (cpp/raft_buf_push_u8 bw 5)
-      (push-u32! bw n)
-      (cpp/raft_buf_push_str bw v n))
-
-    (map? v)
-    (let [n (count v)]
-      (when-not (valid-elem-count? (bin-max-elems) n)
-        (throw (ex-info "raft.bin map exceeds max element count" {:count n})))
-      (cpp/raft_buf_push_u8 bw 7)
-      (push-u32! bw n)
-      (doseq [[k val] v]
-        (write-val! bw k (inc depth))
-        (write-val! bw val (inc depth))))
-
-    (or (vector? v) (seq? v) (set? v))
-    (let [xs (vec v)
-          n (count xs)]
-      (when-not (valid-elem-count? (bin-max-elems) n)
-        (throw (ex-info "raft.bin collection exceeds max element count" {:count n})))
-      (cpp/raft_buf_push_u8 bw 6)
-      (push-u32! bw n)
-      (doseq [el xs]
-        (write-val! bw el (inc depth))))
-
-    :else
-    (throw (ex-info (str "raft.bin unsupported value: " (type v)) {}))))
+(defn frame
+  "The frame that holds the value whose bytes are `body`."
+  [body]
+  (let [n (count body)
+        head (str (u32-bytes (magic)) (byte-str (version)) (u32-bytes n))]
+    (str head (u32-bytes (crc32 head 0 9)) body (u32-bytes (crc32 body 0 n)))))
 
 (defn encode-frame [v]
-  (let [pbuf (cpp/raft_buf_new)]
-    (try
-      (write-val! pbuf v 0)
-      (let [payload (cpp/raft_buf_finish_str pbuf)
-            plen (count payload)]
-        (if (> plen (bin-max-bytes))
-          ""
-          (let [fbuf (cpp/raft_buf_new)]
-            (try
-              (push-u32! fbuf (bin-magic))
-              (cpp/raft_buf_push_u8 fbuf (bin-version))
-              (push-u32! fbuf plen)
-              (cpp/raft_buf_push_str fbuf payload plen)
-              (let [body (cpp/raft_buf_finish_str fbuf)
-                    crc (cpp/raft_bin_crc32_slice body (count body) 0 (count body))
-                    out (cpp/raft_buf_new)]
-                (try
-                  (cpp/raft_buf_push_str out body (count body))
-                  (push-u32! out crc)
-                  (cpp/raft_buf_finish_str out)
-                  (catch cpp/jank.runtime.object_ref e
-                    (cpp/raft_buf_abort out)
-                    (throw e))))
-              (catch cpp/jank.runtime.object_ref e
-                (cpp/raft_buf_abort fbuf)
-                (throw e))))))
-      (catch cpp/jank.runtime.object_ref e
-        (cpp/raft_buf_abort pbuf)
-        (throw e)))))
+  (when-not (encodable? v (max-levels))
+    (throw (ex-info "raft.bin: a value that can't be read back" {:value v})))
+  (let [body (body-bytes v)]
+    (when (> (count body) (max-bytes))
+      (throw (ex-info "raft.bin: a value of more than 2 GiB" {:bytes (count body)})))
+    (frame body)))
 
-(defn read-u32-at [raw total off]
-  (pack-u32 (cpp/raft_bin_byte_at raw total off)
-            (cpp/raft_bin_byte_at raw total (+ off 1))
-            (cpp/raft_bin_byte_at raw total (+ off 2))
-            (cpp/raft_bin_byte_at raw total (+ off 3))))
+;; ---------------------------------------------------------------------------
+;; Bytes to a value
+;; ---------------------------------------------------------------------------
 
-(defn rd-u8! [r]
-  (let [{:keys [data size pos err]} (deref r)]
-    (if-not (reader-can-read? size pos err 1)
-      (do (swap! r assoc :err true) -1)
-      (let [b (cpp/raft_bin_byte_at data size pos)]
-        (swap! r assoc :pos (reader-next-pos size pos err 1))
-        b))))
+(defn no-value []
+  {:val nil :end -1})
 
-(defn rd-u16! [r]
-  (let [{:keys [data size pos err]} (deref r)]
-    (if-not (reader-can-read? size pos err 2)
-      (do (swap! r assoc :err true) -1)
-      (let [v (pack-u16 (cpp/raft_bin_byte_at data size pos)
-                        (cpp/raft_bin_byte_at data size (+ pos 1)))]
-        (swap! r assoc :pos (reader-next-pos size pos err 2))
-        v))))
+(defn read-text
+  "The string at `pos`, behind its length."
+  [raw pos]
+  (let [n (u32-at raw pos)
+        end (+ pos 4 n)]
+    (if (<= end (count raw))
+      {:val (slice raw (+ pos 4) n) :end end}
+      (no-value))))
 
-(defn rd-u32! [r]
-  (let [{:keys [data size pos err]} (deref r)]
-    (if-not (reader-can-read? size pos err 4)
-      (do (swap! r assoc :err true) -1)
-      (let [v (read-u32-at data size pos)]
-        (swap! r assoc :pos (reader-next-pos size pos err 4))
-        v))))
+(defn read-many
+  "`n` values in a row, each read by `read-one` where the one before ended."
+  [read-one n vals pos]
+  (if (pos? n)
+    (let [r (read-one pos)]
+      (if (neg? (:end r))
+        {:vals [] :end -1}
+        (recur read-one (dec n) (conj vals (:val r)) (:end r))))
+    {:vals vals :end pos}))
 
-(defn rd-i64! [r]
-  (let [{:keys [data size pos err]} (deref r)]
-    (if-not (reader-can-read? size pos err 8)
-      (do (swap! r assoc :err true) 0)
-      (let [hi (read-u32-at data size pos)
-            lo (read-u32-at data size (+ pos 4))]
-        (swap! r assoc :pos (reader-next-pos size pos err 8))
-        (pack-u64-halves hi lo)))))
+(defn items-map
+  "`m` with the keys and values that `items` has in turn."
+  [m items]
+  (if (empty? items)
+    m
+    (recur (assoc m (first items) (second items)) (rest (rest items)))))
 
-(defn rd-str! [r n]
-  (let [{:keys [data size pos err]} (deref r)]
-    (if (or (< n 0) (> n (bin-max-bytes)) (not (reader-can-read? size pos err n)))
-      (do (swap! r assoc :err true) "")
-      (let [s (cpp/raft_bin_slice data size pos n)]
-        (swap! r assoc :pos (reader-next-pos size pos err n))
-        s))))
+(defn read-value
+  "The value that starts at `pos`, as {:val <it> :end <where it ends>}. Without
+  one, :end is -1: any value may be in a message, so none can stand for that."
+  [raw pos levels]
+  (let [tag (byte-at raw pos)
+        at (inc pos)
+        left (- (count raw) at)]
+    (cond
+      (zero? levels) (no-value)
+      (= tag 0) {:val nil :end at}
+      (= tag 1) {:val false :end at}
+      (= tag 2) {:val true :end at}
+      (= tag 3) (if (<= 8 left) {:val (i64-at raw at) :end (+ at 8)} (no-value))
+      (< left 4) (no-value)
+      (= tag 4) (let [r (read-text raw at)]
+                  (if (neg? (:end r)) r {:val (keyword (:val r)) :end (:end r)}))
+      (= tag 5) (read-text raw at)
+      (or (= tag 6) (= tag 7))
+      ;; Each value takes a byte at least, so no more of them than bytes are left.
+      (let [n (u32-at raw at)]
+        (if (> n left)
+          (no-value)
+          (let [r (read-many (fn [p] (read-value raw p (dec levels))) n [] (+ at 4))]
+            {:val (if (= tag 6) (:vals r) (items-map {} (:vals r)))
+             :end (:end r)})))
+      :else (no-value))))
 
-(defn- read-val! [r depth]
-  (if-not (valid-depth? max-depth depth)
-    ::err
-    (let [tag (rd-u8! r)]
-      (cond
-        (= tag 0) nil
-        (= tag 1) false
-        (= tag 2) true
-        (= tag 3) (rd-i64! r)
-        (= tag 4)
-        (let [n (rd-u16! r)]
-          (if (or (<= n 0) (not (valid-kw-len? (bin-max-kw-len) n)))
-            ::err
-            (let [s (rd-str! r n)]
-              (if (:err (deref r)) ::err (keyword s)))))
-        (= tag 5)
-        (let [n (rd-u32! r)]
-          (if (neg? n)
-            ::err
-            (let [s (rd-str! r n)]
-              (if (:err (deref r)) ::err s))))
-        (= tag 6)
-        (let [n (rd-u32! r)]
-          (if (or (neg? n) (not (valid-elem-count? (bin-max-elems) n)))
-            ::err
-            (loop [i 0 acc []]
-              (if (< i n)
-                (let [el (read-val! r (inc depth))]
-                  (if (= el ::err)
-                    ::err
-                    (recur (inc i) (conj acc el))))
-                acc))))
-        (= tag 7)
-        (let [n (rd-u32! r)]
-          (if (or (neg? n) (not (valid-elem-count? (bin-max-elems) n)))
-            ::err
-            (loop [i 0 acc {}]
-              (if (< i n)
-                (let [k (read-val! r (inc depth))]
-                  (if (= k ::err)
-                    ::err
-                    (let [val (read-val! r (inc depth))]
-                      (if (= val ::err)
-                        ::err
-                        (recur (inc i) (assoc acc k val))))))
-                acc))))
-        :else ::err))))
+(defn head-ok?
+  "Whether a frame starts at `off`, whole or not."
+  [raw off]
+  (and (<= 13 (- (count raw) off))
+       (= (u32-at raw off) (magic))
+       (= (byte-at raw (+ off 4)) (version))
+       (<= (u32-at raw (+ off 5)) (max-bytes))
+       (= (u32-at raw (+ off 9)) (crc32 raw off 9))))
+
+(defn frame-size
+  "How many bytes the frame at `off` has, as its head says."
+  [raw off]
+  (+ 17 (u32-at raw (+ off 5))))
+
+(defn body-ok? [raw off]
+  (let [n (u32-at raw (+ off 5))]
+    (= (u32-at raw (+ off 13 n)) (crc32 raw (+ off 13) n))))
+
+(defn frame-end
+  "Where the frame at `off` ends, or -1 when no whole one is there."
+  [raw off]
+  (if (and (head-ok? raw off)
+           (<= (frame-size raw off) (- (count raw) off))
+           (body-ok? raw off))
+    (+ off (frame-size raw off))
+    -1))
+
+(defn decode-from
+  "The value of the whole frame from `off` to `end`."
+  [raw off end]
+  (let [r (read-value raw (+ off 13) (max-levels))]
+    (if (= (:end r) (- end 4))
+      {:ok true :val (:val r)}
+      {:ok false :val nil})))
 
 (defn decode-frame-checked [raw]
-  (let [raw-len (count raw)]
-    (if (or (< raw-len 13) (> raw-len (+ (bin-max-bytes) 13)))
-      {:ok false :val nil}
-      (let [magic (read-u32-at raw raw-len 0)
-            version (cpp/raft_bin_byte_at raw raw-len 4)
-            plen (read-u32-at raw raw-len 5)
-            crc-ok (and (<= plen (bin-max-bytes))
-                        (= raw-len (+ 13 plen))
-                        (= (read-u32-at raw raw-len (+ 9 plen))
-                           (cpp/raft_bin_crc32_slice raw raw-len 0 (+ 9 plen))))
-            ok-len (validate-header (bin-max-bytes) raw-len magic version plen crc-ok)]
-        (if (< ok-len 0)
-          {:ok false :val nil}
-          (let [payload (cpp/raft_bin_slice raw raw-len 9 ok-len)
-                r (atom {:data payload :size ok-len :pos 0 :err false})
-                v (read-val! r 0)
-                st (deref r)]
-            (if (and (not= v ::err) (reader-ok-eof? (:size st) (:pos st) (:err st)))
-              {:ok true :val v}
-              {:ok false :val nil})))))))
+  (if (and (pos? (count raw)) (= (frame-end raw 0) (count raw)))
+    (decode-from raw 0 (count raw))
+    {:ok false :val nil}))
 
 (defn decode-frame [raw]
   (:val (decode-frame-checked raw)))
 
-(defn frame-end
-  "Where the frame at `off` ends, or -1 when no whole frame is there."
-  [raw total off]
-  (if (< (- total off) 13)
-    -1
-    (let [plen (read-u32-at raw total (+ off 5))
-          crc-ok (and (<= plen (bin-max-bytes))
-                      (<= (+ 13 plen) (- total off))
-                      (= (read-u32-at raw total (+ off 9 plen))
-                         (cpp/raft_bin_crc32_slice raw total off (+ 9 plen))))]
-      (scan-next-offset (bin-max-bytes) off total
-                        (read-u32-at raw total off)
-                        (cpp/raft_bin_byte_at raw total (+ off 4))
-                        plen crc-ok))))
+;; ---------------------------------------------------------------------------
+;; A file of frames
+;; ---------------------------------------------------------------------------
 
 (defn frame-from?
-  "Whether a whole frame starts anywhere from `off` on."
-  [raw total off]
-  (loop [o off]
-    (cond
-      (< (- total o) 13) false
-      (>= (frame-end raw total o) 0) true
-      :else (recur (inc o)))))
+  "Whether a frame starts anywhere from `off` on."
+  [raw off]
+  (cond
+    (< (- (count raw) off) 13) false
+    (head-ok? raw off) true
+    :else (recur raw (inc off))))
 
-(defn zero-until? [raw total from to]
-  (loop [o from]
-    (cond
-      (>= o to) true
-      (= 0 (cpp/raft_bin_byte_at raw total o)) (recur (inc o))
-      :else false)))
+(defn zero-until? [raw from to]
+  (cond
+    (>= from to) true
+    (= 0 (byte-at raw from)) (recur raw (inc from) to)
+    :else false))
 
 (defn unwritten-sector?
-  "Whether the bytes from `off` on cover a disk sector (512 bytes of the file, or
-  what `off` and the end leave of it) that is all zeros: room made, never written."
-  [raw total off]
-  (loop [o off]
-    (if (>= o total)
-      false
-      (let [to (min total (* 512 (inc (quot o 512))))]
-        (if (zero-until? raw total o to)
-          true
-          (recur to))))))
+  "Whether the bytes from `off` to `end` cover a disk sector (512 bytes of the
+  file, or what `off` and `end` leave of it) that is all zeros: room made, never
+  written."
+  [raw off end]
+  (if (>= off end)
+    false
+    (let [to (min end (* 512 (inc (quot off 512))))]
+      (if (zero-until? raw off to)
+        true
+        (recur raw to end)))))
 
-(defn unfinished?
-  "Whether the frame at `off` is one a crash cut short: the last of the file, and
-  running past its end or with a sector never written. A whole frame that
-  doesn't add up is damage instead."
-  [raw total off]
-  (and (< off total)
-       (or (< (- total off) 13)
-           (< (- total off) (+ 13 (read-u32-at raw total (+ off 5))))
-           (unwritten-sector? raw total off))
-       (not (frame-from? raw total (inc off)))))
+(defn torn?
+  "Whether what is at `off` is a frame that a crash cut short: the last of the
+  file, and running past its end or with a sector never written. A whole frame
+  that doesn't add up is damage instead."
+  [raw off]
+  (let [left (- (count raw) off)]
+    (cond
+      (zero? left) false
+      (< left 13) true
+      (head-ok? raw off) (or (< left (frame-size raw off))
+                             (and (= left (frame-size raw off))
+                                  (unwritten-sector? raw off (count raw))))
+      :else (and (unwritten-sector? raw off (+ off 13))
+                 (not (frame-from? raw (inc off)))))))
 
-(defn scan-end
-  "What a scan that stops at `off` answers."
-  [raw total off records]
-  {:records records :end off :size total :torn? (unfinished? raw total off)})
+(defn scan-from
+  "`records` and those of the frames from `off` on, as `scan` gives them."
+  [raw off records]
+  (let [end (frame-end raw off)
+        r (if (neg? end) {:ok false :val nil} (decode-from raw off end))]
+    (if (:ok r)
+      (recur raw end (conj records (:val r)))
+      {:records records :end off :torn? (torn? raw off)})))
 
-(defn scan-wal-file!
-  "The records of the file at `path` up to the first that can't be read, as
-  {:records [...] :end <where they end> :size <bytes read> :torn? <whether the
-  rest is an append a crash cut short>}."
-  [path]
-  (let [raw (cpp/raft_bin_read_file path)
-        total (count raw)]
-    (loop [off 0 acc []]
-      (let [next-off (frame-end raw total off)]
-        (if (< next-off 0)
-          (scan-end raw total off acc)
-          (let [res (decode-frame-checked (cpp/raft_bin_slice raw total off (- next-off off)))]
-            (if (:ok res)
-              (recur next-off (conj acc (:val res)))
-              (scan-end raw total off acc))))))))
+(defn scan
+  "The values of the frames in `raw`, up to the first that can't be read, as
+  {:records [...] :end <where they end> :torn? <whether a crash cut the rest>}."
+  [raw]
+  (scan-from raw 0 []))
+
+(defn read-file [path]
+  (cpp/raft_bin_read_file path))

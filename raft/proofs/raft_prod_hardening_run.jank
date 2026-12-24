@@ -1,15 +1,10 @@
 (ns raft-prod-hardening-run
-  "Section 31.4 live end-to-end runtime hardening verification exercising every
-  production-grade Raft subsystem together on real OS files, real TCP sockets,
-  real kqueue/epoll reactor, real HTTP/1.1 observability probes, real client
-  RPC with NotLeader redirect & bounded session GC, and real segmented WAL +
-  disk-streamed chunked snapshots + torn-tail crash recovery."
+  "The parts of a production node together: real TCP sockets, the kqueue/epoll
+  reactor, HTTP/1.1 probes, and client RPC with a redirect to the leader and a
+  limited number of sessions. The disk is in storage_run.jank."
   (:require [clojure.string :as str]
             [raft.core :as core]
             [raft.sm :as sm]
-            [raft.wal :as wal]
-            [raft.durable :as durable]
-            [raft.disk-store :as ds]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.transport :as transport]
@@ -37,43 +32,7 @@
           (cpp/raft_tcp_raw_close fd))))))
 
 (defn run-hardening-checks! []
-  ;; 1. Segmented WAL rotation + torn tail + disk-streamed chunked snapshot + safe GC
-  (let [dir (str "/tmp/raft-s31-hardening-" (mod (cpp/raft_tcp_now_ms) 1000000))
-        st (atom (ds/open-seg-wal! dir 1024))
-        _ (dotimes [i 12]
-            (ds/append-seg-wal-record!
-              dir st (+ i 1)
-              (wal/entry-record (core/entry 1 (+ i 1) (sm/encode-put 1 (+ 100 i))))))
-        segs-before (count (:segments (deref st)))
-        ;; Inject torn/corrupted bytes at the tail of the active segment
-        active-path (ds/segment-path dir (:active-id (deref st)))
-        _ (durable/append-raw-bytes! active-path "CORRUPT_TORN_TAIL_BYTES")
-        ;; Stream snapshot to disk in 128-byte CRC32 chunks
-        snap-st (assoc (core/new-state 1 [1])
-                       :current-term 1
-                       :commit-index 10
-                       :snapshot-index 10
-                       :snapshot-commands [(sm/encode-put 1 119)])
-        snap-ok (ds/save-snapshot-streamed! dir snap-st 1 128)
-        ;; Stream chunk 0 via pread and verify CRC32
-        ch0 (ds/stream-snapshot-chunk! (ds/snap-final-path dir 1 10) 0 128)
-        crc-ok (= (:crc32 ch0) (durable/crc32 (:data ch0)))
-        ;; Safe GC removes sealed segments <= 10, never active segment
-        gc-deleted (ds/gc-seg-wal! dir st 10)
-        active-kept (some (fn [s] (= (:id s) (:active-id (deref st)))) (:segments (deref st)))
-        ;; Recover from snapshot + remaining live segments + torn tail
-        recov (ds/recover-seg-wal! dir (core/new-state 1 [1]))
-        seg-wal-ok (and (> segs-before 2)
-                        snap-ok
-                        crc-ok
-                        (> (:len ch0) 0)
-                        (> gc-deleted 0)
-                        (true? active-kept)
-                        (= (:snapshot-index recov) 10)
-                        (= (get (sm/state-kv recov) 1 0) 119))]
-    (println "raft-prod-hardening-seg-wal-and-snap:" seg-wal-ok))
-
-  ;; 2. Live 3-node cluster + client binary RPC + NotLeader auto-redirect + session GC + HTTP obs + kqueue reactor
+  ;; Live 3-node cluster + client binary RPC + NotLeader auto-redirect + session GC + HTTP obs + kqueue reactor
   (let [net (transport/memory-network {})
         s1 (server/new-server 1 [1 2 3] net {:election-timeout 50})
         s2 (server/new-server 2 [1 2 3] net {:election-timeout 150})

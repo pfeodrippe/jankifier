@@ -402,8 +402,20 @@ a jank var, or a Lean fact declared with jank2lean/deflean`.
   A name from another Lean library names its modules,
   `(deflean double "double" :imports ["LeanLibDemo"])`; a simp procedure says so,
   `(deflean reduce-ite "reduceIte" :simproc true)`.
+  The name says what the fact is to somebody who doesn't know Lean, and what Lean calls
+  it can be its `:alias`; both are vars, and mean the same in a proof:
+
+  ```clojure
+  (deflean first-is-in "List.mem_cons_self" :alias mem-cons-self)
+  (doc List/mem-cons-self)
+  ;; Another name for first-is-in. ∀ {α : Type u_1} {a : α} {l : List α}, a ∈ a :: l
+  ```
+
+  A name with a `'`, a `?` in the middle or a number on its own is refused as hard to
+  read (`List/range'-1-concat`), except as an `:alias`. `test/lean_names.jank` checks that
+  a fact has one name in `lean.*`, besides its alias.
 - **Lean's field notation** is the function it stands for: `h.left` is
-  `(And/left h)`, `h.mp x` is `(Iff/mp h x)`, `h.symm` is `(Eq/symm h)`, from
+  `(And/left h)`, `h.mp x` is `(Iff/forward h x)`, `h.symm` is `(Eq/symm h)`, from
   `lean.and`, `lean.iff`, `lean.eq`. `(.left h)` is refused.
 - **Lean's core** (`rfl`, `absurd`, `ite-eq-left`, `trivial`, and the types `Nat`, `Int32`,
   `Bool`, `Prop`) is `lean.core`, referred: `[lean.core :refer [rfl Nat]]`.
@@ -1082,13 +1094,10 @@ jank proof forms above.
   `l/search!` found it never caught up: the leader's next index never backed
   off after a rejection (R10). After the fix the same search finds the run where
   it catches up.
-- `../raft/src/raft/wal.jank` + `../raft/src/raft/durable.jank` + `../raft/src/raft/storage.jank` +
-  `../raft/proofs/raft/proof/storage_safety.jank` — checksummed incremental WAL with IEEE
-  CRC32 framing, atomic snapshot writes (`write` → `fsync` → `rename` →
-  `fsync(dir)`), and WAL truncation. Six machine-checked theorems prove frame
-  round-trip, corruption/bit-flip rejection, torn-tail crash recovery, vote/term
-  durability, and POSIX disk crash safety (dropping dirty writes, appending torn
-  tails, and crashing before/after atomic snapshot rename).
+- `../raft/src/raft/storage.jank` + `../raft/src/raft/durable.jank` + `../raft/src/raft/bin.jank` +
+  `../raft/proofs/raft/proof/disk.jank` + `../raft/proofs/raft/proof/bytes.jank` — a node's
+  file, and the proof that a node that starts has what it saved, after any sequence of
+  starts, saves and crashes, also in the middle of a write.
 - `../raft/src/raft/tcp.jank` + `../raft/src/raft/tls.jank` + `../raft/src/raft/transport.jank` +
   `../raft/src/raft/wire.jank` + `../raft/proofs/raft/proof/transport_safety.jank` — hardened
   non-blocking TCP/mTLS transport (`poll()` timeouts replacing `EAGAIN`

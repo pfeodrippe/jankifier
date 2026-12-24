@@ -2,7 +2,7 @@
   "General Raft consensus, linearizability, reconfiguration, snapshot, and
   crash-recovery safety theorems (Ongaro PhD Figure 8 / §4.1 / §5.3 / §6.4 /
   §7 / §9.6 / §3.10) — proved universally over REAL raft.core, raft.protocol,
-  raft.ops, raft.sm, and raft.wal functions, plus 4 real non-vacuity negative
+  raft.ops, and raft.sm functions, plus 4 real non-vacuity negative
   mutants."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
@@ -10,17 +10,16 @@
             [raft.ops :as ops]
             [raft.rpc :as rpc]
             [raft.sm :as sm]
-            [raft.wal :as wal]
             [raft.proof.env :as env]
             [raft.proof.model :refer [Entry Message PreVoteState RaftState SnapshotStream]]
             [raft.proof.prod-features-safety :as pfs :refer [ReadIndexResult ChunkResult]]
             [raft.proof.ops-safety :as os]
-            [raft.proof.storage-safety :as stor :refer [WalRecord WalFrame]]
             [raft.proof.env-demo :as ed]
             [lean.and :as And]
             [lean.bool :as Bool]
             [lean.eq :as Eq]
             [lean.iff :as Iff]
+            [lean.int :as Int]
             [lean.int32 :as Int32]
             [lean.list :as List]
             [lean.nat :as Nat]
@@ -145,37 +144,6 @@
                         [(l/simp :at hnil)]
                         [(l/exact hin)]))]) ]})
 
-(l/deflemma filter-ne-len-lt
-  "Filtering out an element known to be in b strictly reduces length."
-  [[hd :i32] [b [:vec :i32]]]
-  (l/given [hd-in (l/in? hd b)]
-    (< (l/len (filter (fn [[y :i32]] (not= y hd)) b)) (l/len b))
-    {:proof
-     [(l/simp [hd-in])]}))
-
-(l/deflemma nodup-subset-len-le
-  "If a is Nodup and every element of a belongs to b, then |a| <= |b|."
-  [[a [:vec :i32]] [b [:vec :i32]]]
-  (l/given [nd (l/nodup? a)
-            sub (l/forall [x :in a] (l/in? x b))]
-    (<= (l/len a) (l/len b))
-    {:proof
-     [(l/induction a :generalizing [b] :ih ih
-        [] (l/simp)
-        [hd & tl]
-        [(l/rw [List/nodup-cons] :at nd)
-         (l/obtain [hd-not tl-nd] := nd)
-         (l/have hd-in (l/in? hd b) := (sub hd List/mem-cons-self))
-         (l/have hsub' (l/forall [x :in tl] (l/in? x (filter (fn [[y :i32]] (not= y hd)) b)))
-           :by [(l/intro x hx)
-                (l/simp [List/mem-filter])
-                (l/refine [(sub x (List/mem-cons-of-mem hd hx))
-                           (fn [heq] (by (l/rw [heq] :at hx) (l/exact (hd-not hx))))])])
-         (l/have hlt := (filter-ne-len-lt hd b hd-in))
-         (l/have hih := (ih (filter (fn [y] (not= y hd)) b) tl-nd hsub'))
-         (l/simp)
-         l/omega])]}))
-
 (l/deflemma majority-quorums-intersect
   "Two majorities of the same peer list always share a common member."
   [[peers [:vec :i32]] [q1 [:vec :i32]] [q2 [:vec :i32]]]
@@ -215,7 +183,7 @@
                 (l/obtain (or h1 h2) := (Iff/mp List/mem-append hx))
                 [(l/exact (sub1 x (dsub1 x h1)))]
                 [(l/exact (sub2 x (dsub2 x h2)))]])
-         (l/have hle := (nodup-subset-len-le (concat (core/distinct-votes q1) (core/distinct-votes q2)) peers hnd-cat hsub-cat))
+         (l/have hle := (List/subset-is-no-longer hnd-cat (fn [x] (hsub-cat x))))
          (l/simp [List/length-append] :at hle)
          l/omega])]}))
 
@@ -482,6 +450,100 @@
     [l/omega]
     [(l/split) [l/omega] [l/omega]]]})
 
+(l/deflemma assoc-again
+  "Putting a value where it is already changes nothing."
+  [[m [:map :i32 :i32]] [k :i32] [v :i32]]
+  (= (assoc (assoc m k v) k v) (assoc m k v))
+  {:proof
+   [(l/induction m :ih ih
+      [] (l/simp [assoc])
+      [p & tl]
+      [(l/obtain [pk pv] := p)
+       (l/if [heq (= pk k)]
+         (l/simp [assoc heq])
+         (l/simp [assoc heq ih]))])]})
+
+(l/deflemma a-leader-after-an-answer
+  "What a leader has once a peer answered that it holds everything up to `has`."
+  [[s RaftState] [from :i32] [has :i32]]
+  (l/given [leads (= (:role s) :leader)
+            a-peer (= (core/member? (:peers s) from) true)]
+    (let [after (core/append-response-state s (:current-term s) true from has)]
+      (and (= (:role after) :leader)
+           (= (:peers after) (:peers s))
+           (= (:current-term after) (:current-term s))
+           (= (:next after) (assoc (:next s) from (max (core/next-index s from) (+ has 1))))
+           (<= (l/int has) (l/int (get (:match after) from 0)))
+           (<= (l/int (get (:match s) from 0)) (l/int (get (:match after) from 0)))
+           (<= (l/int (:commit-index s)) (l/int (:commit-index after)))))
+    {:proof
+     [(l/unfold core/append-response-state)
+      (l/simp [leads a-peer])
+      (l/if [new (< (get (:match s) from 0) has)]
+        [(l/obtain [m n r t p c] := (advance-commit-preserves-match-next
+                                      (assoc s :match (assoc (:match s) from has)
+                                               :next (assoc (:next s) from (max (core/next-index s from) (+ has 1))))))
+         (l/simp [new leads] :at [m n r t p c :goal])
+         (l/simp [m n r t p get-assoc-self])
+         (l/simp [Int32/less-by-value] :at new)
+         l/omega]
+        [(l/simp [new leads])
+         (l/simp [Int32/less-by-value] :at new)
+         l/omega])]}))
+
+(l/defthm raft-a-leader-never-sends-what-a-follower-has
+  "Once a follower answers that it holds everything up to an index, the leader goes on
+  after it, whatever else it knew or an old rejection made it think."
+  [[s RaftState] [from :i32] [has :i32]]
+  (l/given [leads (= (:role s) :leader)
+            a-peer (= (core/member? (:peers s) from) true)
+            room (< (l/int has) 2147483647)]
+    (< (l/int has)
+       (l/int (core/next-index (core/append-response-state s (:current-term s) true from has) from)))
+    {:proof
+     [(l/obtain [_ _ _ next _ _ _] := (a-leader-after-an-answer s from has leads a-peer))
+      (l/have low := (Int32/le-toInt has))
+      (l/have one-more (= (l/int (+ has 1)) (+ (l/int has) 1))
+        :by [(l/simp [Int32/sum-by-value Int/bmod-def]) l/omega])
+      (l/rw [core/next-index next get-assoc-self])
+      (l/simp [Int32/max-def Int32/<=-by-value one-more])
+      (l/split)
+      (l/all-goals l/omega)]}))
+
+(l/defmutant the-same-snapshot-is-sent-forever
+  "An answer that says nothing new about :match left :next below the snapshot, where a
+  late rejection had put it. The follower answered that it has it, for ever."
+  core/append-response-state
+  {(let [s (assoc s :next (assoc (:next s) from (max (next-index s from) (inc match-index))))]
+     (if (> match-index (get (:match s) from 0))
+       (advance-commit (assoc s :match (assoc (:match s) from match-index)))
+       s))
+   (if (> match-index (get (:match s) from 0))
+     (advance-commit (assoc s
+                            :match (assoc (:match s) from match-index)
+                            :next (assoc (:next s) from (max (next-index s from) (inc match-index)))))
+     s)}
+  {:noticed-by [raft-a-leader-never-sends-what-a-follower-has]})
+
+(l/deflemma an-answer-heard-before-changes-nothing
+  "The leader sends from `upto` on, and is told again of what is before that."
+  [[s RaftState] [from :i32] [has :i32] [before [:map :i32 :i32]] [upto :i32]]
+  (l/given [leads (= (:role s) :leader)
+            a-peer (= (core/member? (:peers s) from) true)
+            known (<= (l/int has) (l/int (get (:match s) from 0)))
+            far (<= (+ has 1) upto)]
+    (let [sent (assoc s :next (assoc before from upto))]
+      (= (core/append-response-state sent (:current-term s) true from has) sent))
+    {:proof
+     [(l/have old (not (< (get (:match s) from 0) has)) :by [(l/simp [Int32/less-by-value]) l/omega])
+      (l/have most (= (max upto (+ has 1)) upto)
+        :by [(l/simp [Int32/max-def Int32/<=-by-value] :at [far :goal])
+             (l/intro less)
+             (l/apply (Iff/mp Int32/toInt-inj))
+             (l/simp [Int32/sum-by-value])
+             l/omega])
+      (l/simp [core/append-response-state core/next-index leads a-peer old get-assoc-self most assoc-again])]}))
+
 (l/defthm raft-append-response-monotonicity-and-ooo
   "Bug #37 / Raft §5.3 Out-of-Order RPC Safety: for ANY leader state
   and ANY same-term successful AppendEntriesResponse (including stale,
@@ -501,28 +563,31 @@
            (<= (l/int (:commit-index state)) (l/int (:commit-index s1)))
            (= s2 s1)))
     {:proof
-     [(l/unfold core/append-response-state)
-      (l/simp [hlead hmem])
-      (l/if [hgt (< (get (:match state) from 0) match-index)]
-        [(l/simp [hgt])
-         (l/refine
-           [(by (l/rw [(And/left (advance-commit-preserves-match-next _))])
-                (l/simp [get-assoc-self])
-                (l/rw [Int32/lt-iff-toInt-lt] :at hgt)
-                l/omega)
-            (by (l/unfold core/next-index)
-                (l/rw [(And/left (And/right (advance-commit-preserves-match-next _)))])
-                (l/simp [get-assoc-self Int32/max-def])
-                (l/split)
-                [(l/rw [Int32/le-iff-toInt-le] :at *) l/omega]
-                [l/omega])
-            (by (l/exact (And/right (And/right (And/right (And/right (And/right (advance-commit-preserves-match-next _))))))))
-            (by (l/rw [(And/left (And/right (And/right (advance-commit-preserves-match-next _))))
-                      (And/left (And/right (And/right (And/right (advance-commit-preserves-match-next _)))))
-                      (And/left (And/right (And/right (And/right (And/right (advance-commit-preserves-match-next _))))))
-                      (And/left (advance-commit-preserves-match-next _))])
-                (l/simp [hlead hmem get-assoc-self]))])]
-        (l/simp [hgt]))]}))
+     [(l/obtain [leads peers term next known more later]
+                := (a-leader-after-an-answer state from match-index hlead hmem))
+      (l/have grows (<= (l/int (core/next-index state from))
+                        (l/int (max (core/next-index state from) (+ match-index 1))))
+        :by [(l/simp [Int32/max-def]) (l/split) (l/all-goals (l/simp [Int32/<=-by-value] :at *)) (l/all-goals l/omega)])
+      (l/have past (<= (+ match-index 1) (max (core/next-index state from) (+ match-index 1)))
+        :by [(l/simp [Int32/max-def]) (l/split) (l/all-goals (l/simp [Int32/<=-by-value] :at *)) (l/all-goals l/omega)])
+      (l/have as-sent := (an-answer-heard-before-changes-nothing
+                         (core/append-response-state state (:current-term state) true from match-index)
+                         from match-index (:next state) (max (core/next-index state from) (+ match-index 1))
+                         leads (by (l/rw [peers]) (l/exact hmem)) known past))
+      (l/rw [(<- next)] :at as-sent)
+      (l/have again
+        (= (core/append-response-state (core/append-response-state state (:current-term state) true from match-index)
+                                       (:current-term (core/append-response-state state (:current-term state) true from match-index))
+                                       true from match-index)
+           (core/append-response-state state (:current-term state) true from match-index))
+        := as-sent)
+      (l/rw [term] :at again)
+      (l/refine [more ?_ later again])
+      (l/have sends-from (= (core/next-index (core/append-response-state state (:current-term state) true from match-index) from)
+                            (max (core/next-index state from) (+ match-index 1)))
+        :by [(l/rw [core/next-index next]) (l/exact (get-assoc-self _ _ _ _))])
+      (l/rw [sends-from])
+      (l/exact grows)]}))
 
 ;; ===========================================================================
 ;; THEOREM 6 (Raft §5.3 Rules 3-4): AppendEntries No-Truncation & Idempotence
@@ -785,37 +850,7 @@
                      core/become-candidate core/become-leader)})
 
 ;; ===========================================================================
-;; THEOREM 13 (Crash Recovery & Atomic Term+Vote Persistence):
-;; Crash-Safe Atomic Term+Vote WAL Recovery Under Arbitrary Torn Tail
-;; ===========================================================================
-
-(l/defthm raft-wal-crash-recovery-atomic-vote
-  "Crash-Safe Atomic Term+Vote WAL Recovery:
-  After persisting a single atomic term+vote WAL record `rec` (`wal/vote-record`)
-  and crashing mid-write with ANY torn/corrupted frame `bad` (`valid-frame? bad = false`)
-  plus ANY trailing garbage `junk`, `wal/replay-frames` ALWAYS terminates
-  cleanly (zero crash-loop) and recovers the EXACT persisted `term` and
-  `voted-for` atomically."
-  [[base RaftState] [t :nat] [vf :i32] [bad WalFrame] [junk [:vec WalFrame]]]
-  (l/given [hbad (= (wal/valid-frame? bad) false)]
-    (let [rec (wal/vote-record t vf)
-          frames (concat [(wal/encode-frame rec)] (cons bad junk))
-          recov (wal/replay-frames base frames)]
-      (and (= (:current-term recov) t)
-           (= (:voted-for recov) vf)))
-    {:uses [stor/wal-frame-roundtrip stor/read-prefix-false-frozen]
-     :proof
-     [(l/have hvalid (and (= (wal/valid-frame? (wal/encode-frame (wal/vote-record t vf))) true)
-                          (= (:record (wal/encode-frame (wal/vote-record t vf)))
-                             (wal/vote-record t vf)))
-        :by [(l/exact (stor/wal-frame-roundtrip (wal/vote-record t vf)))])
-      (l/obtain [hvf hrec] := hvalid)
-      (l/unfold wal/replay-frames wal/replay-records wal/read-valid-prefix wal/init-prefix-acc)
-      (l/simp [wal/prefix-step hvf hrec hbad stor/read-prefix-false-frozen])
-      (l/simp [wal/apply-record wal/vote-record wal/base-record])]}))
-
-;; ===========================================================================
-;; NON-VACUITY NEGATIVE MUTANTS (All 4 MUST fail with :status :error!)
+;; What a leader sends next to a follower that is behind
 ;; ===========================================================================
 
 (l/defthm raft-a-rejection-changes-what-is-sent
@@ -838,6 +873,10 @@
   core/next-after-reject
   {(> next known) true}
   {:noticed-by [raft-a-rejection-changes-what-is-sent]})
+
+;; ===========================================================================
+;; NON-VACUITY NEGATIVE MUTANTS (MUST fail with :status :error!)
+;; ===========================================================================
 
 ;; Mutant 1 (Ongaro Figure 8): commit-index-next omits `(= candidate-term current-term)`.
 (defn mutant-figure8-commit-next [commit _current-term candidate _candidate-term]

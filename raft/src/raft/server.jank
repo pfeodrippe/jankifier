@@ -12,17 +12,27 @@
 (defn default-clock []
   (quot (cpp/jank.runtime.current_time) 1000000))
 
-(defn new-server [id peers net opts]
+(defn first-state
+  "What node `id` goes on with: the state in `opts`, the one its store holds, or none."
+  [id peers opts]
+  (cond
+    (:state opts) (:state opts)
+    (:store opts) (storage/state (:store opts))
+    :else (core/new-state id peers)))
+
+(defn new-server
+  "Node `id` of `peers`, on the network `net`. With a :store (raft.storage/open!) in
+  `opts` it goes on where it stopped; without one it forgets all when it stops."
+  [id peers net opts]
   (let [clock (or (:clock opts) default-clock)
         timeout (or (:election-timeout opts) (+ 150 (mod (+ (* 37 id) (clock)) 100)))]
     {:id id
      :peers (vec peers)
      :net net
      :clock clock
-     :persist-path (:persist-path opts)
-     :persist-fn (:persist-fn opts)
+     :store (:store opts)
      :alive (atom true)
-     :state (atom (or (:state opts) (core/new-state id peers)))
+     :state (atom (first-state id peers opts))
      :pre-vote (atom (protocol/empty-pre-vote))
      :snap-stream (atom (protocol/empty-snapshot-stream))
      :learners (atom (vec (or (:learners opts) [])))
@@ -31,14 +41,13 @@
      :election-timeout timeout
      :next-heartbeat (atom (clock))}))
 
-(defn persist! [server]
-  (if-let [f (:persist-fn server)]
-    (do
-      (f (deref (:state server)))
-      (metrics/inc-counter! (:metrics server) :wal-fsyncs))
-    (when-let [path (:persist-path server)]
-      (storage/append-state! path (deref (:state server)))
-      (metrics/inc-counter! (:metrics server) :wal-fsyncs))))
+(defn persist!
+  "The server's state is on the disk when this returns."
+  [server]
+  (when-let [store (:store server)]
+    (when (storage/save! store (core/restarted (deref (:state server))))
+      (metrics/inc-counter! (:metrics server) :wal-fsyncs)))
+  nil)
 
 (defn send! [server to msg]
   (metrics/inc-counter! (:metrics server) :rpcs-sent)

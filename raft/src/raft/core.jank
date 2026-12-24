@@ -445,14 +445,14 @@
             (not (member? (:peers s) from)))
       s
       (if success
-        ;; Raft §5.3 (Bug #37 fix): out-of-order, duplicate, or stale
-        ;; AppendEntries / InstallSnapshot responses MUST NOT regress :match
-        ;; or :next. Only advance when match-index strictly exceeds :match[from].
-        (if (> match-index (get (:match s) from 0))
-          (advance-commit (assoc s
-                                 :match (assoc (:match s) from match-index)
-                                 :next (assoc (:next s) from (max (next-index s from) (inc match-index)))))
-          s)
+        ;; Raft §5.3: an old answer takes back neither :match nor :next. But
+        ;; :next goes past what the follower has even when :match knew it: a late
+        ;; rejection may have put it below the snapshot, and the leader would
+        ;; send that snapshot forever to a follower that has it.
+        (let [s (assoc s :next (assoc (:next s) from (max (next-index s from) (inc match-index))))]
+          (if (> match-index (get (:match s) from 0))
+            (advance-commit (assoc s :match (assoc (:match s) from match-index)))
+            s))
         (assoc s :next (assoc (:next s) from (next-after-reject s from match-index)))))))
 
 (defn handle-append-response [state msg]
@@ -726,29 +726,3 @@
 (defn step [state event]
   (let [s (step-raw state event)]
     (assoc s :current-term (max (:current-term state) (:current-term s)))))
-
-(defn prefix-entries [log commit]
-  (filter (fn [e] (<= (:index e) commit)) log))
-
-(defn suffix-entries [log commit]
-  (filter (fn [e] (> (:index e) commit)) log))
-
-(defn append-all [xs ys]
-  (into xs ys))
-
-(defn restore-prefix [old-log new-log commit]
-  (append-all (prefix-entries old-log commit)
-              (suffix-entries new-log commit)))
-
-(defn run [state events]
-  (let [s (reduce step state events)
-        t (max (:current-term state) (:current-term s))
-        v (if (= t (:current-term state))
-            (if (= (:voted-for state) -1)
-              (:voted-for s)
-              (:voted-for state))
-            (:voted-for s))]
-    (assoc s
-           :log (restore-prefix (:log state) (:log s) (:commit-index state))
-           :current-term t
-           :voted-for v)))

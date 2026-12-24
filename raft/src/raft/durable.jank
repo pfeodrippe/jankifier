@@ -1,24 +1,15 @@
 (ns raft.durable
-  "Append-only, fsync'd, binary CRC32-framed record log and atomic file writes.
-  Frames use raft.bin (magic + version + length + binary TLV payload + IEEE
-  CRC32); zero pr-str / read-string. Atomic write phase tracking, EINTR write
-  loops, temp-file cleanup, and directory sync orchestration all live in pure
-  hot-reloadable jank; C++ is restricted to minimal POSIX file syscalls."
-  (:require [clojure.string :as str]
-            [raft.bin :as bin]
-            [raft.wal :as wal]))
+  "Files that are on the disk when a call returns, and what a crash leaves of them.
 
-;; Defined in raft.bin: declared here too, since each module compiles on its own ahead of time.
-(cpp/raw "extern \"C\" long raft_bin_crc32_slice(const char* raw, long total, long off, long len);")
+  C++ does single POSIX calls. What is done with them, in which order, is here."
+  (:require [clojure.string :as str]
+            [raft.bin :as bin]))
 
 (cpp/raw "#include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <cstdio>
 #include <cerrno>
-#include <string>
-#include <jank/runtime/core/make_box.hpp>
-#include <jank/runtime/obj/persistent_string.hpp>
 
 static int raft_durable_fullsync_fd(int fd) {
 #ifdef F_FULLFSYNC
@@ -46,7 +37,8 @@ extern \"C\" long raft_fsync_fd(long fd) {
   return (long)raft_durable_fullsync_fd((int)fd);
 }
 
-extern \"C\" long raft_truncate_file(const char* path, long len) {
+// The file with its first `len` bytes only, and those on the disk.
+extern \"C\" long raft_cut_file(const char* path, long len) {
   int fd = open(path, O_WRONLY);
   if(fd < 0) return -errno;
   long e = (ftruncate(fd, (off_t)len) == 0) ? (long)raft_durable_fullsync_fd(fd) : -errno;
@@ -62,10 +54,6 @@ extern \"C\" long raft_rename_file(const char* src, const char* dst) {
   return (rename(src, dst) == 0) ? 0 : -errno;
 }
 
-extern \"C\" long raft_unlink_file(const char* path) {
-  return (unlink(path) == 0) ? 0 : -errno;
-}
-
 extern \"C\" int raft_sync_dir(const char* path) {
   int fd = open(path, O_RDONLY);
   if(fd < 0) return -errno;
@@ -74,239 +62,105 @@ extern \"C\" int raft_sync_dir(const char* path) {
   return e;
 }
 
-extern \"C\" int raft_file_exists(const char* path) {
-  return access(path, F_OK) == 0 ? 1 : 0;
+// Makes one directory, and writes down in the one it is in that it is there.
+extern \"C\" long raft_make_dir(const char* path, const char* parent) {
+  if(mkdir(path, 0755) != 0) return (errno == EEXIST) ? 0 : -errno;
+  return raft_sync_dir(parent);
 }
 
-extern \"C\" long raft_mkdir_p(const char* path) {
-  if(!path || !path[0]) return -EINVAL;
-  std::string s(path);
-  for(size_t i = 1; i < s.size(); ++i) {
-    if(s[i] == '/') {
-      s[i] = '\\0';
-      mkdir(s.c_str(), 0755);
-      s[i] = '/';
-    }
-  }
-  if(mkdir(s.c_str(), 0755) == 0 || errno == EEXIST) return 0;
-  return -errno;
+extern \"C\" int raft_file_exists(const char* path) {
+  return access(path, F_OK) == 0 ? 1 : 0;
 }
 
 extern \"C\" long raft_file_size(const char* path) {
   struct stat st{};
   if(stat(path, &st) != 0) return -errno;
   return (long)st.st_size;
-}
-
-extern \"C\" jank::runtime::object_ref raft_pread_slice(const char* path, long off, long len) {
-  if(off < 0 || len <= 0) {
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-  }
-  int fd = open(path, O_RDONLY);
-  if(fd < 0) {
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-  }
-  std::string out((size_t)len, '\\0');
-  size_t got = 0;
-  while(got < (size_t)len) {
-    ssize_t n = pread(fd, &out[got], (size_t)len - got, (off_t)(off + (long)got));
-    if(n < 0 && errno == EINTR) continue;
-    if(n <= 0) break;
-    got += (size_t)n;
-  }
-  close(fd);
-  out.resize(got);
-  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::move(out));
 }")
 
-;; ---------------------------------------------------------------------------
-;; Pure, hot-reloadable, jank2lean-proved durability phase guards
-;; ---------------------------------------------------------------------------
+;; The C++ returns 0 or how much it did, and an error as a negative number.
 
-(defn atomic-write-durable?
-  "True iff every durability barrier (write-all, fsync tmp, atomic rename,
-  fsync parent directory) succeeded."
-  [wrote-all fsynced-tmp renamed fsynced-dir]
-  (and wrote-all fsynced-tmp renamed fsynced-dir))
-
-(defn atomic-should-unlink?
-  "Clean up the temporary file on failure iff the atomic rename has not yet
-  committed."
-  [renamed]
-  (not renamed))
-
-(defn valid-encoded-frame?
-  "Bug #33 fix: encoded binary frame must be non-empty before writing to disk."
-  [frame-len]
-  (> frame-len 0))
-
-(defn sync-ok?
-  "Bug #33 fix: POSIX directory fsync succeeded iff return code is 0."
-  [rc]
-  (= rc 0))
+(defn done!
+  "`rc`, unless it is an error."
+  [rc what path]
+  (if (neg? rc)
+    (throw (ex-info (str "raft can't " what " " path ": error " (- rc)) {:path path :error (- rc)}))
+    rc))
 
 (defn parent-dir [path]
   (let [idx (str/last-index-of path "/")]
-    (if idx (subs path 0 (inc idx)) ".")))
-
-;; ---------------------------------------------------------------------------
-;; Hot-reloadable POSIX durable file operations in jank
-;; ---------------------------------------------------------------------------
-
-(defn crc32 [s]
-  (cpp/raft_bin_crc32_slice s (count s) 0 (count s)))
+    (cond
+      (nil? idx) "."
+      (zero? idx) "/"
+      :else (subs path 0 idx))))
 
 (defn file-exists? [path]
   (= 1 (cpp/raft_file_exists path)))
 
-(defn mkdir-p! [path]
-  (cpp/raft_mkdir_p path))
-
-(defn file-size [path]
-  (cpp/raft_file_size path))
-
-(defn pread-slice [path off len]
-  (cpp/raft_pread_slice path off len))
-
-(defn unlink-file! [path]
-  (cpp/raft_unlink_file path))
-
-(defn sync-dir! [dir]
-  (cpp/raft_sync_dir dir))
-
-(defn write-all-fd! [fd data]
-  (let [total (count data)]
-    (loop [written 0]
-      (if (>= written total)
-        written
-        (let [n (cpp/raft_write_once fd data written (- total written))]
-          (if (neg? n)
-            n
-            (recur (+ written n))))))))
-
-(defn append-raw-bytes! [path data]
-  (let [fd (cpp/raft_open_write path 1)]
-    (if (neg? fd)
-      fd
-      (let [w (write-all-fd! fd data)]
-        (if (neg? w)
-          (do (cpp/raft_close_fd fd) w)
-          (let [s (cpp/raft_fsync_fd fd)]
-            (cpp/raft_close_fd fd)
-            (if (not= 0 s) -5 w)))))))
-
-(defn write-atomic-bytes!
-  "Atomically write raw bytes to `path` via write-tmp -> fsync -> rename ->
-  fsync-dir, unlinking `.tmp` on any failure before rename."
-  [path data]
-  (let [tmp (str path ".tmp")
-        fd (cpp/raft_open_write tmp 0)]
-    (if (neg? fd)
-      fd
-      (let [w (write-all-fd! fd data)
-            wrote-all? (not (neg? w))]
-        (if-not wrote-all?
-          (do (cpp/raft_close_fd fd)
-              (when (atomic-should-unlink? false) (cpp/raft_unlink_file tmp))
-              w)
-          (let [fs (cpp/raft_fsync_fd fd)
-                fsynced-tmp? (= 0 fs)]
-            (cpp/raft_close_fd fd)
-            (if-not fsynced-tmp?
-              (do (when (atomic-should-unlink? false) (cpp/raft_unlink_file tmp))
-                  (if (neg? fs) fs -5))
-              (let [rn (cpp/raft_rename_file tmp path)
-                    renamed? (= 0 rn)]
-                (if-not renamed?
-                  (do (when (atomic-should-unlink? renamed?) (cpp/raft_unlink_file tmp))
-                      (if (neg? rn) rn -5))
-                  (let [ds (sync-dir! (parent-dir path))
-                        fsynced-dir? (= 0 ds)]
-                    (if (atomic-write-durable? wrote-all? fsynced-tmp? renamed? fsynced-dir?)
-                      w
-                      -5)))))))))))
-
-(defn frame-bytes [record]
-  (bin/encode-frame record))
-
-(defn append! [path record]
-  (let [frame (frame-bytes record)]
-    (when-not (valid-encoded-frame? (count frame))
-      (throw (ex-info "raft durable append encode failed (empty/oversized frame)" {:path path})))
-    (let [n (append-raw-bytes! path frame)]
-      (when (neg? n)
-        (throw (ex-info (str "raft durable append failed: " n) {:path path})))
-      true)))
-
-(defn write-atomic! [path record]
-  (let [frame (frame-bytes record)]
-    (when-not (valid-encoded-frame? (count frame))
-      (throw (ex-info "raft atomic write encode failed (empty/oversized frame)" {:path path})))
-    (let [n (write-atomic-bytes! path frame)]
-      (when (neg? n)
-        (throw (ex-info (str "raft atomic write failed: " n) {:path path})))
-      true)))
-
-(defn load-atomic!
-  "The record `write-atomic!` left at `path`, or nil when there is no file. Such
-  a file is never half written: one that can't be read is damage, and starting
-  without it would forget what this node promised."
+(defn make-dir!
+  "The directory `path`, and those that it is in."
   [path]
-  (if (not (file-exists? path))
-    nil
-    (let [records (:records (bin/scan-wal-file! path))]
-      (when (empty? records)
-        (throw (ex-info (str "raft can't read " path) {:path path})))
-      (first records))))
+  (when-not (file-exists? path)
+    (let [parent (parent-dir path)]
+      (make-dir! parent)
+      (done! (cpp/raft_make_dir path parent) "make the directory" path)))
+  path)
 
-(defn truncate! [path]
-  (let [fd (cpp/raft_open_write path 0)]
-    (when (neg? fd)
-      (throw (ex-info (str "raft truncate open failed: " fd) {:path path})))
-    (let [r (cpp/raft_fsync_fd fd)]
-      (cpp/raft_close_fd fd)
-      (when (not= 0 r)
-        (throw (ex-info (str "raft truncate fsync failed: " r) {:path path}))))
-    (let [ds (sync-dir! (parent-dir path))]
-      (when-not (sync-ok? ds)
-        (throw (ex-info (str "raft truncate sync-dir failed: " ds) {:path path}))))
-    true))
+(defn write-from!
+  "Write `data` from its byte `from` on. A write can take less than it is given."
+  [fd data from path]
+  (when (< from (count data))
+    (let [n (done! (cpp/raft_write_once fd data from (- (count data) from)) "write" path)]
+      (recur fd data (+ from n) path))))
 
-(defn cut-tail! [path end]
-  (let [r (cpp/raft_truncate_file path end)]
-    (when-not (sync-ok? r)
-      (throw (ex-info (str "raft can't cut the torn end of " path ": " r) {:path path})))
-    true))
+(defn write-to!
+  "Open `path`, to add to it or to write it anew, and return when `data` is on the disk."
+  [path add? data]
+  (let [fd (done! (cpp/raft_open_write path (if add? 1 0)) "open" path)]
+    (try
+      (write-from! fd data 0 path)
+      (done! (cpp/raft_fsync_fd fd) "sync" path)
+      (finally
+        (cpp/raft_close_fd fd))))
+  nil)
+
+(defn append!
+  "Add `data` to the end of the file at `path`. A crash can leave any part of it."
+  [path data]
+  (write-to! path true data))
+
+(defn replace!
+  "Have `data` as the file at `path`, in place of what there is. A crash leaves the
+  one or the other."
+  [path data]
+  (let [new (str path ".new")]
+    (write-to! new false data)
+    (done! (cpp/raft_rename_file new path) "rename" new)
+    (done! (cpp/raft_sync_dir (parent-dir path)) "sync the directory of" path)
+    nil))
+
+(defn undamaged?
+  "Whether what `bin/scan` found is all that a file of `size` bytes has, but for a last
+  frame that a crash cut short."
+  [found size]
+  (if (empty? (:records found))
+    false
+    (or (= (:end found) size) (:torn? found))))
 
 (defn load!
-  "The records of the append-only log at `path`. A last append that a crash cut
-  short is removed: it was promised to nobody, as an append returns once it is
-  synced, and left there it would hide every later record from the next restart.
-  Any other damage is refused: records that were promised are lost."
+  "The records of the file of frames at `path`, as {:records [..] :bytes <its length>}.
+
+  A last one that a crash cut short is removed: nobody was told of it, as `append!`
+  hadn't returned, and behind it every later one would be lost. Other damage is
+  refused. What is returned is on the disk: a process that crashed can have left
+  bytes that were never synced, and a node must not act on what can still get lost."
   [path]
-  (if (not (file-exists? path))
-    []
-    (let [size (file-size path)
-          scan (bin/scan-wal-file! path)]
-      (cond
-        (= (:end scan) size) (:records scan)
-        (and (= (:size scan) size) (:torn? scan))
-        (do (cut-tail! path (:end scan))
-            (:records scan))
-        :else (throw (ex-info (str "raft: " path " is damaged at byte " (:end scan) " of " size)
-                              {:path path :at (:end scan) :size size}))))))
-
-(defn append-entry! [path entry]
-  (append! path {:kind :entry :entry entry}))
-
-(defn append-term! [path term]
-  (append! path {:kind :term :term term}))
-
-(defn append-vote! [path term voted-for]
-  (append! path {:kind :vote :term term :voted-for voted-for}))
-
-(defn append-wal-record! [path rec]
-  (append! path (wal/encode-frame rec)))
-
-(defn load-wal-frames! [path]
-  (load! path))
+  (let [raw (bin/read-file path)
+        size (done! (cpp/raft_file_size path) "read" path)
+        found (bin/scan raw)]
+    (when-not (and (= size (count raw)) (undamaged? found size))
+      (throw (ex-info (str "raft: " path " is damaged at byte " (:end found) " of " size)
+                      {:path path :at (:end found) :size size})))
+    (done! (cpp/raft_cut_file path (:end found)) "sync" path)
+    (done! (cpp/raft_sync_dir (parent-dir path)) "sync the directory of" path)
+    {:records (:records found) :bytes (:end found)}))

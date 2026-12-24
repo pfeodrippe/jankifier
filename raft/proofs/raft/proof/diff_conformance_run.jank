@@ -1,28 +1,25 @@
 (ns raft.proof.diff-conformance-run
   "Track A3: Automated Differential Conformance Testing of the jank2lean Translator.
-  Executes live jank functions across raft.core, raft.wal, raft.ops, raft.protocol,
-  raft.sm, raft.linearizable, raft.metrics, raft.storage, and raft.cli on concrete
+  Executes live jank functions across raft.core, raft.ops, raft.protocol,
+  raft.sm, raft.linearizable, raft.metrics, raft.bin, and raft.cli on concrete
   edge-case inputs, captures the exact runtime return value, and proves in Lean 4 that the translated Lean model computes the identical value.
   Any silent semantic divergence between live jank and the Lean model fails this check."
   (:require [jank2lean :as l]
             [raft.core :as core]
-            [raft.wal :as wal]
             [raft.ops :as ops]
             [raft.protocol :as protocol]
             [raft.sm :as sm]
             [raft.linearizable :as lin]
             [raft.metrics :as metrics]
-            [raft.storage :as storage]
             [raft.cli :as cli]
             [raft.wire :as wire]
             [raft.server :as server]
             [raft.transport :as transport]
             [raft.bin :as bin]
-            [raft.durable :as durable]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.proof.model]
-            [raft.proof.storage-safety :as stor]
+            [raft.proof.bytes]
             [raft.proof.transport-safety]
             [raft.proof.ops-safety]
             [raft.proof.prod-features-safety]
@@ -50,9 +47,6 @@
       e1 (core/entry 1 1 10)
       e2 (core/entry 1 2 20)
       e2-conflict (core/entry 2 2 99)
-      ;; 2. raft.wal frame round-trip
-      wf-vote (wal/encode-frame (wal/vote-record 5 2))
-      wf-entry (wal/encode-frame (wal/entry-record (core/entry 5 3 77)))
       ;; 3. raft.ops TimeoutNow, learners, 64-bit index
       s-nonmem (core/new-state 9 [1 2 3])
       ;; 4. raft.protocol PreVote & ReadIndex
@@ -79,13 +73,6 @@
                                                   [(core/entry 2 2 99)]) 2))]
        ["core-up-to-date-higher-term" (core/up-to-date? s0 0 2)
         '(core/up-to-date? (core/new-state 1 [1 2 3]) 0 2)]
-       ;; raft.wal
-       ["wal-vote-frame-valid" (wal/valid-frame? wf-vote)
-        '(wal/valid-frame? (wal/encode-frame (wal/vote-record 5 2)))]
-       ["wal-apply-vote-voted-for" (:voted-for (wal/apply-record s0 (wal/vote-record 5 2)))
-        '(:voted-for (wal/apply-record (core/new-state 1 [1 2 3]) (wal/vote-record 5 2)))]
-       ["wal-entry-frame-valid" (wal/valid-frame? wf-entry)
-        '(wal/valid-frame? (wal/encode-frame (wal/entry-record (core/entry 5 3 77))))]
        ;; raft.ops
        ["ops-next-index-64-cross-i32" (ops/next-index-64 2147483647) '(ops/next-index-64 2147483647)]
        ["ops-timeout-now-nonmember-role" (:role (ops/handle-timeout-now s-nonmem {:type :timeout-now :term 1 :from 1 :to 9}))
@@ -98,47 +85,36 @@
        ;; raft.sm
        ["sm-encode-put-roundtrip" (sm/kv-get kv-m 3)
         '(sm/kv-get (sm/apply-kv-cmd (sm/empty-kv) (sm/encode-put 3 99)) 3)]
-       ;; raft.linearizable, raft.metrics, raft.storage, raft.cli
+       ;; raft.linearizable, raft.metrics, raft.cli
        ["lin-seq-ok-valid" (lin/seq-ok [5 -5 9 -9]) '(lin/seq-ok [5 -5 9 -9])]
        ["lin-seq-ok-stale" (lin/seq-ok [5 9 -5]) '(lin/seq-ok [5 9 -5])]
        ["metrics-role-leader" (metrics/role->code :leader) '(metrics/role->code :leader)]
-       ["storage-should-snapshot" (storage/should-snapshot? 5 10) '(storage/should-snapshot? 5 10)]
        ["cli-noop-needed" (cli/noop-needed? :leader 3 2) '(cli/noop-needed? :leader 3 2)]
        ["cli-auto-compact-true" (cli/should-auto-compact? 600 50 512) '(cli/should-auto-compact? 600 50 512)]
        ["cli-auto-compact-false" (cli/should-auto-compact? 100 50 512) '(cli/should-auto-compact? 100 50 512)]
-       ;; Bug #19/#22/#23 seam checks across wire/wal/server
+       ;; Bug #19/#22/#23 seam checks across wire/server
        ["wire-timeout-now-valid" (wire/valid-msg-type? (ops/timeout-now-msg s2 2))
         '(wire/valid-msg-type? (ops/timeout-now-msg
                                  (core/handle-vote-response (core/start-election (core/new-state 1 [1 2 3]))
                                    {:type :request-vote-response :term 1 :from 2 :to 1 :vote-granted true})
                                  2))]
        ["wire-magic-raft" (wire/wire-magic) '(wire/wire-magic)]
-       ["wal-magic-raft" (wal/wal-magic) '(wal/wal-magic)]
        ["server-stale-term-deadline" (server/should-reset-deadline? 5 3) '(server/should-reset-deadline? 5 3)]
        ["server-became-leader-dup" (server/became-leader? :leader :leader) '(server/became-leader? :leader :leader)]
        ["server-replication-targets" (server/replication-targets 1 [1 2 3] [4]) '(server/replication-targets 1 [1 2 3] [4])]
-       ;; Bug #26/#27/#28 differential conformance checks
-       ["wal-commit-client-dedup"
-        (core/client-result
-          (wal/apply-record (stor/mk-client-entry-state 42 7 77) (wal/commit-record 1))
-          42 7)
-        '(core/client-result
-           (wal/apply-record (stor/mk-client-entry-state 42 7 77) (wal/commit-record 1))
-           42 7)]
+       ;; Bug #27/#28 differential conformance checks
        ["transport-backoff-cap" (transport/backoff-delay-ms 100) '(transport/backoff-delay-ms 100)]
        ["cli-valid-node-ok" (cli/valid-node-config? 2 [1 2 3]) '(cli/valid-node-config? 2 [1 2 3])]
        ["cli-valid-node-missing" (cli/valid-node-config? 9 [1 2 3]) '(cli/valid-node-config? 9 [1 2 3])]
        ;; Section 19 pure-jank I/O/codec/TCP/TLS differential conformance checks
        ["bin-pack-u32-magic" (bin/pack-u32 82 65 70 84) '(bin/pack-u32 82 65 70 84)]
+       ["bin-u32-bytes" (bin/u32-bytes 1380009556) '(bin/u32-bytes 1380009556)]
+       ["bin-u32-at" (bin/u32-at "xRAFT" 1) '(bin/u32-at "xRAFT" 1)]
+       ["bin-crc32" (bin/crc32 "RAFT" 0 4) '(bin/crc32 "RAFT" 0 4)]
        ["bin-pack-u64-halves" (bin/pack-u64-halves 3 42) '(bin/pack-u64-halves 3 42)]
        ["tcp-extract-action-fin" (tcp/extract-action 4194304 14 10 true) '(tcp/extract-action 4194304 14 10 true)]
        ["tls-can-app-io-nosigpipe" (tls/can-app-io? true true false false false) '(tls/can-app-io? true true false false false)]
-       ["durable-atomic-ok" (durable/atomic-write-durable? true true true true) '(durable/atomic-write-durable? true true true true)]
        ;; Section 20 Audit #3 differential conformance checks
-       ["bin-valid-depth-ok" (bin/valid-depth? 32 16) '(bin/valid-depth? 32 16)]
-       ["bin-valid-depth-over" (bin/valid-depth? 32 33) '(bin/valid-depth? 32 33)]
-       ["durable-valid-frame-empty" (durable/valid-encoded-frame? 0) '(durable/valid-encoded-frame? 0)]
-       ["durable-sync-ok-err" (durable/sync-ok? -5) '(durable/sync-ok? -5)]
        ["transport-valid-listener-err" (transport/valid-listener-fd? -48) '(transport/valid-listener-fd? -48)]
        ["transport-valid-tls-handles-err" (transport/valid-tls-handles? -2 100 true) '(transport/valid-tls-handles? -2 100 true)]
        ["cli-valid-port-zero" (cli/valid-port? 0) '(cli/valid-port? 0)]]

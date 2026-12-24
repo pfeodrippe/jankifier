@@ -427,17 +427,14 @@ FLAGSHIP_GROUPS = [
     ),
     (
         "1.4 Imperative Crash Durability, Security & Zero-Leak System Invariants",
-        "Universal (`∀`) proofs directly on real imperative `raft.durable`, `raft.tls`, `raft.tcp`, `raft.bin`, `raft.wal`, and `raft.wire` code under ALL adversarial OS/OpenSSL return codes and forged packets.",
+        "Universal (`∀`) proofs directly on real imperative `raft.durable`, `raft.tls`, `raft.tcp`, `raft.bin`, `raft.storage`, and `raft.wire` code under ALL adversarial OS/OpenSSL return codes and forged packets.",
         [
-            "raft.proof.imperative-stack-safety/real-append-raw-bytes-whole-stack-safety",
-            "raft.proof.imperative-stack-safety/real-write-atomic-bytes-whole-stack-safety",
+            "raft.proof.disk/a-node-that-starts-has-what-it-saved",
+            "raft.proof.disk/a-node-has-what-it-saved",
             "raft.proof.imperative-stack-safety/real-tls-handshake-gate-whole-stack-safety",
             "raft.proof.imperative-stack-safety/real-tcp-send-frame-whole-stack-safety",
-            "raft.proof.imperative-stack-safety/real-bin-reader-whole-stack-safety",
             "raft.proof.transport-safety/transport-auth-dispatch-safety",
             "raft.proof.transport-safety/wire-forged-token-rejected",
-            "raft.proof.storage-safety/wal-append-crash-recovery",
-            "raft.proof.storage-safety/posix-disk-crash-safety",
         ],
     ),
 ]
@@ -456,8 +453,8 @@ SUBSYSTEM_DOMAINS = [
     ("2.5 Production Ops, PreVote, Snapshots, Server Extensions & Performance Bounds",
      {"raft.proof.ops-safety", "raft.proof.prod-features-safety",
       "raft.proof.server-ext-safety", "raft.proof.perf-bounds", "raft.proof.aux-safety"}),
-    ("2.6 Remaining Imperative Stack, WAL, Storage & Full-API Lifecycle Proofs",
-     {"raft.proof.imperative-stack-safety", "raft.proof.storage-safety",
+    ("2.6 Remaining Imperative Stack, Storage & Full-API Lifecycle Proofs",
+     {"raft.proof.imperative-stack-safety", "raft.proof.disk", "raft.proof.server-disk", "raft.proof.bytes",
       "raft.proof.full-coverage-cli-safety", "raft.proof.full-coverage-node-safety",
       "raft.proof.full-coverage-stack-safety", "raft.proof.full-coverage-safety"}),
     ("2.7 C++ Hot-Path & Production Bug Regression Proofs",
@@ -470,8 +467,8 @@ def _classify_syscall_subsystem(sym):
         return "OpenSSL TLS / mTLS"
     if sym.startswith("raft_tcp_"):
         return "POSIX TCP Sockets & Poll"
-    if sym.startswith(("raft_bin_", "raft_buf_")):
-        return "C++ Binary Framing, Byte Buffers & CRC32"
+    if sym.startswith("raft_bin_"):
+        return "C++ Bytes & CRC32"
     if sym in ("raft_open_write", "raft_write_once", "raft_fsync_fd", "raft_close_fd",
                "raft_sync_dir", "raft_rename_file", "raft_file_exists", "raft_unlink_file"):
         return "POSIX Durable File / WAL / Dir-fsync I/O"

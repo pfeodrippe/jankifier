@@ -1,0 +1,296 @@
+;; Keywords with their namespaces, characters, and how deep a function calls itself.
+(ns names-and-bytes
+  (:require [clojure.string :as str]
+            [jank2lean :as l]))
+
+(defn short-name [k] (name k))
+(l/defschema short-name [[k :keyword]] :string)
+
+(def seen (atom ""))
+(l/defschema seen [] :string)
+(defn note-name! [k] (reset! seen (name k)) 0)
+(l/defschema note-name! [[k :keyword]] :i64)
+
+(l/defthm a-namespace-is-part-of-a-keyword []
+  (not= :a/b :c/b)
+  {:proof [l/decide]})
+
+(l/defthm a-keyword-is-not-its-name-alone []
+  (= :a/b :b)
+  {:expect :error :proof [l/decide]})
+
+(l/defthm name-leaves-the-namespace-out [[w :world]]
+  (and (= (short-name :a/b) "b")
+       (= (l/deref-in (l/after w (note-name! :a/b)) seen) "b"))
+  {:proof [(l/unfold note-name!) l/decide-kernel]})
+
+(defn code [c] (int c))
+(l/defschema code [[c :char]] :i64)
+(defn letter [n] (char n))
+(l/defschema letter [[n :i64]] :char)
+(defn codes [s] (mapv code (vec s)))
+(l/defschema codes [[s :string]] [:vec :i64])
+
+(l/defthm a-string-is-its-characters []
+  (and (= (codes "az\u0001") [97 122 1])
+       (= (letter 98) (letter (code (letter 98)))))
+  {:proof [l/decide-kernel]})
+
+(defn total
+  "Of a number and all below it."
+  [n]
+  (if (zero? n) 0 (+ n (total (dec n)))))
+(l/defschema total [[n :nat]] :nat)
+(l/defrecursion-fuel total 100)
+
+(l/defthm at-any-depth-that-is-enough [[depth :nat] [n :nat]]
+  (l/given [enough (< n depth)]
+    (= (* 2 (l/to-depth depth (total n))) (* n (+ n 1)))
+    {:proof [(l/induction depth :generalizing [n] :ih ih
+               0 l/omega
+               (inc depth)
+               [(l/cases n
+                  0 (l/simp [total])
+                  (inc n)
+                  [(l/simp [total])
+                   (l/have less := (ih n (l/by l/omega)))
+                   l/grind])])]}))
+
+(defn down
+  "`acc` and the numbers from `n` down to 1."
+  [n acc]
+  (if (zero? n)
+    acc
+    (recur (dec n) (conj acc n))))
+(l/defschema down [[n :nat] [acc [:vec :nat]]] [:vec :nat])
+
+(l/defthm a-function-can-recur [[n :nat] [acc [:vec :nat]]]
+  (and (= (down 3 [9]) [9 3 2 1])
+       (= (count (down n acc)) (+ n (count acc))))
+  {:proof [(l/constructor)
+           l/decide-kernel
+           (l/induction n :generalizing [acc] :ih ih
+             0 (l/simp [down])
+             (inc n) [(l/rw [down]) (l/simp [ih]) l/omega])]})
+
+(defn glued [parts] (apply str parts))
+(l/defschema glued [[parts [:vec :string]]] :string)
+(defn listed [ns] (str/join ", " ns))
+(l/defschema listed [[ns [:vec :i64]]] :string)
+
+(l/defthm strings-joined [[a :string] [b :string] [parts [:vec :string]]]
+  (and (= (glued [a b]) (str a b))
+       (= (glued parts) (apply str parts))
+       (= (listed [1 -2 30]) "1, -2, 30"))
+  {:proof [(l/simp [glued])
+           l/decide-kernel]})
+
+(defn between? [low n high] (<= low n high))
+(l/defschema between? [[low :i64] [n :i64] [high :i64]] :bool)
+
+(l/defthm a-comparison-has-all-its-arguments [[a :i64] [b :i64] [c :i64]]
+  (and (l/iff (between? a b c) (and (<= a b) (<= b c)))
+       (l/iff (< a b c) (and (< a b) (< b c)))
+       (l/iff (not= a b c) (not (and (= a b) (= b c)))))
+  {:proof [(l/simp [between?])]})
+
+(l/defthm the-last-argument-counts []
+  (between? 1 2 0)
+  {:expect :error :proof [l/decide-kernel]})
+
+;; ---- values of any type -----------------------------------------------------
+
+(defn text [x] (str x))
+(l/defschema text [[x :any]] :string)
+
+(l/defthm the-text-of-a-value [[k :keyword] [s :string]]
+  (and (= (text nil) "")
+       (= (text true) "true")
+       (= (text -3) "-3")
+       (= (text :a/b) ":a/b")
+       (= (text s) s)
+       (= (keyword (subs (text k) 1)) k))
+  {:proof [(l/simp [text]) l/decide-kernel]})
+
+(l/defthm nil-is-not-written
+  "`(str nil)` is the empty string."
+  []
+  (= (text nil) "nil")
+  {:expect :error :proof [(l/simp [text])]})
+
+(l/defthm two-vectors-have-two-texts
+  "They are \"[1]\" and \"[2]\"; the model knows no collection's text, and proves nothing of it."
+  []
+  (= (text [1]) (text [2]))
+  {:expect :error :proof [(l/simp [text])]})
+
+(defn numbers-text [ns] (str ns))
+(l/defschema numbers-text [[ns [:vec :i64]]] :string)
+
+(l/defthm lean-writes-a-vector-its-own-way
+  "jank writes [1 2], Lean [1, 2]: the model has to refuse it."
+  []
+  (= (numbers-text [1 2]) "[1, 2]")
+  {:expect :unsupported :proof [l/decide-kernel]})
+
+(defn written [x] (str "<" (pr-str x) ">"))
+(l/defschema written [[x :any]] :string)
+
+(l/defthm pr-str-writes-nil-and-numbers []
+  (and (= (written nil) "<nil>")
+       (= (written -3) "<-3>")
+       (= (written :a/b) "<:a/b>"))
+  {:proof [l/decide-kernel]})
+
+(l/defthm pr-str-of-a-string-is-not-the-string
+  "It has quotes around it; the model knows that it isn't the string, and not more."
+  []
+  (= (written "a") "<a>")
+  {:expect :error :proof [l/decide-kernel]})
+
+(l/defstruct-model Found [[:ok :bool] [:val :any]])
+(defn found [x] (if (= x 1) {:ok true :val "a"} {:ok false :val nil}))
+(l/defschema found [[x :i64]] Found)
+(defn what-is-found [x] (:val (found x)))
+(l/defschema what-is-found [[x :i64]] :any)
+
+(l/defthm a-field-of-any-type-is-read-from-a-call []
+  (and (= (what-is-found 1) "a") (nil? (what-is-found 2)))
+  {:proof [l/decide-kernel]})
+
+(defn pairs-in-turn [m] (mapcat (fn [pair] [(first pair) (second pair)]) m))
+(l/defschema pairs-in-turn [[m [:map :any :any]]] [:vec :any])
+
+(l/defthm a-map-is-its-pairs-in-turn [[m [:map :any :any]]]
+  (and (= (pairs-in-turn {:a 1 "b" nil}) [:a 1 "b" nil])
+       (= (count (pairs-in-turn m)) (* 2 (count m))))
+  {:proof [(l/constructor)
+           l/decide-kernel
+           (l/induction m :ih ih
+             []         (l/simp [pairs-in-turn])
+             [p & more] [(l/simp [pairs-in-turn] :at ih) (l/simp [pairs-in-turn]) l/omega])]})
+
+(defn letters-of-both [] (mapcat (fn [pair] [(first pair)]) {:b 1 :a 2}))
+(l/defschema letters-of-both [] [:vec :keyword])
+
+(l/defthm a-map-that-is-written-is-walked-in-that-order []
+  (= (letters-of-both) [:b :a])
+  {:proof [l/decide-kernel]})
+
+(l/defthm a-map-that-is-written-is-not-sorted []
+  (= (letters-of-both) [:a :b])
+  {:expect :error :proof [l/decide-kernel]})
+
+(defn kind
+  "The first letter of what a value is."
+  [x]
+  (cond (nil? x) \n (boolean? x) \b (integer? x) \i (keyword? x) \k
+        (string? x) \s (map? x) \m :else \v))
+(l/defschema kind [[x :any]] :char)
+
+(l/defthm every-value-has-a-kind [[x :any]]
+  (< 97 (int (kind x)) 119)
+  {:proof [(l/cases x
+             nil         l/decide-kernel
+             (boolean b) (l/simp [kind])
+             (int n)     (l/simp [kind])
+             (keyword k) (l/simp [kind])
+             (string s)  (l/simp [kind])
+             (vector xs) (l/simp [kind])
+             (map m)     (l/simp [kind]))]})
+
+(defn same? [a b] (= a b))
+(l/defschema same? [[a :any] [b :any]] :bool)
+
+(l/defthm equal-maps-can-differ-in-order []
+  (and (same? {:a 1 :b [{:c 2 :d 3}]} {:b [{:d 3 :c 2}] :a 1})
+       (not (same? {:a 1 :b 2} {:a 1 :b 3}))
+       (not (same? {:a 1} {:a 1 :b 2}))
+       (not (same? [1 2] [2 1])))
+  {:proof [l/decide-kernel]})
+
+(l/defthm in-another-order-they-are-not-different []
+  (= (same? {:a 1 :b 2} {:b 2 :a 1}) false)
+  {:expect :error :proof [l/decide-kernel]})
+
+(l/defthm every-value-is-itself [[x :any]]
+  (and (same? x x) (same? [x 1] [x 1]) (same? {:a x :b 1} {:b 1 :a x}))
+  {:proof [(l/simp [same? l/any-equal l/any-pairs-in])]})
+
+(defn items-of [xs] (reduce (fn [acc x] (conj acc x)) [] xs))
+(l/defschema items-of [[xs :any]] [:vec :any])
+
+(l/defthm what-is-given-equal-may-differ-in-order
+  "They are equal in jank, and not the same for all that a program can see."
+  [[a :any] [b :any]]
+  (l/given [equal (= a b)]
+    (= (items-of a) (items-of b)))
+  {:expect :error :proof [(l/simp [equal items-of])]})
+
+;; ---------------------------------------------------------------------------
+;; What a failure says, and any-values in code with atoms
+;; ---------------------------------------------------------------------------
+
+(def notes (atom []))
+(l/defschema notes [] [:vec :any])
+
+(defn careful! [x]
+  (try
+    (when (neg? x) (throw (ex-info "negative" {:x x})))
+    (swap! notes conj x)
+    (catch cpp/jank.runtime.object_ref e
+      (swap! notes conj (ex-message e))))
+  nil)
+(l/defschema careful! [[x :i64]] :nil)
+
+(l/defthm a-failure-is-noted-too [[w :world] [x :i64]]
+  (= (count (l/deref-in (l/after w (careful! x)) notes))
+     (inc (count (l/deref-in w notes))))
+  {:effects #{:try :throw}
+   :proof [(l/if [negative (< x 0)]
+             (l/simp [careful! negative])
+             (l/simp [careful! negative]))]})
+
+(l/defthm what-a-failure-says-is-unknown [[w :world]]
+  (= (l/deref-in (l/after w (careful! -1)) notes)
+     (conj (l/deref-in w notes) "negative"))
+  {:expect :error :effects #{:try :throw} :proof [(l/simp [careful!])]})
+
+(def settings (atom {}))
+(l/defschema settings [] [:map :keyword :any])
+
+(defn setting! [k] (get (deref settings) k))
+(l/defschema setting! [[k :keyword]] :any)
+
+(defn size! [] (setting! :size))
+(l/defschema size! [] :i64)
+
+(l/defthm an-any-value-is-read-as-its-type [[w :world]]
+  (l/given [set-to (= (get (l/deref-in w settings) :size) 7)]
+    (= (l/result w (size!)) 7))
+  {:proof [(l/simp [size! setting! set-to get])]})
+
+(def last-size (atom 0))
+(l/defschema last-size [] :i64)
+
+(defn keep-size!
+  "Keeps a size, if there is one."
+  [size]
+  (when size
+    (reset! last-size size))
+  nil)
+(l/defschema keep-size! [[size [:maybe :i64]]] :nil)
+
+(l/defthm a-size-that-is-there-is-kept [[w :world] [n :i64]]
+  (= (l/deref-in (l/after w (keep-size! n)) last-size) n)
+  {:proof [(l/simp [keep-size!])]})
+
+(l/defthm no-size-changes-nothing [[w :world] [size [:maybe :i64]]]
+  (l/given [none (= size nil)]
+    (= (l/deref-in (l/after w (keep-size! size)) last-size) (l/deref-in w last-size)))
+  {:proof [(l/simp [keep-size! none])]})
+
+(l/defthm no-size-is-not-zero [[w :world] [size [:maybe :i64]]]
+  (l/given [none (= size nil)]
+    (= (l/deref-in (l/after w (keep-size! size)) last-size) 0))
+  {:expect :error :proof [(l/simp [keep-size! none])]})

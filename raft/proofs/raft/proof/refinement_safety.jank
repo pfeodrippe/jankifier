@@ -13,7 +13,6 @@
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
             [raft.cluster :as cluster]
-            [raft.wal :as wal]
             [raft.wire :as wire]
             [raft.protocol :as protocol]
             [raft.ops :as ops]
@@ -21,6 +20,7 @@
             [raft.bin :as bin]
             [raft.durable :as durable]
             [raft.storage :as storage]
+            [raft.proof.bytes]
             [raft.proof.link-schemas :as links]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
@@ -35,7 +35,6 @@
             [raft.proof.servers :as s :refer [Action]]
             [raft.proof.logmatch-safety :as lm]
             [raft.proof.commit-safety :as com]
-            [raft.proof.storage-safety :as stor :refer [WalRecord WalFrame]]
             [raft.proof.prod-features-safety :as pfs]
             [raft.proof.ops-safety :as os]
             [lean.and :as And]
@@ -57,11 +56,6 @@
    [:term :nat]
    [:commands [:vec :nat]]])
 
-(l/defstruct-model StorageSnapCmds
-  [[:term :nat]
-   [:commit-index :i32]
-   [:commands [:vec :nat]]])
-
 (l/defstruct-model LinOp
   [[:op :keyword]
    [:value :nat]
@@ -72,21 +66,6 @@
   [[:ok :bool]
    [:state :nat]])
 
-;; Schemas for previously-uncovered real production functions
-(l/defschema raft.bin/bin-magic [] :i32)
-(l/defschema raft.bin/bin-version [] :i32)
-(l/defschema raft.bin/bin-max-kw-len [] :i32)
-(l/defschema raft.bin/bin-max-elems [] :i32)
-(l/defschema raft.durable/atomic-write-durable?
-  [[wrote-all :bool] [fsynced-tmp :bool] [renamed :bool] [fsynced-dir :bool]]
-  :bool)
-(l/defschema raft.wal/term-record [[term :nat]] WalRecord)
-(l/defschema raft.wal/truncate-record [[index :i32]] WalRecord)
-(l/defschema raft.wal/snapshot-record
-  [[snap-index :i32] [snap-term :nat] [snap-commands [:vec :nat]] [snap-config [:vec :i32]]]
-  WalRecord)
-(l/defschema raft.wal/diff-records [[old-state RaftState] [new-state RaftState]] [:vec WalRecord])
-(l/defschema raft.storage/snapshot-commands [[state RaftState]] StorageSnapCmds)
 (l/defschema raft.core/append-client-command
   [[state RaftState] [client-id :i32] [request-id :i32] [command :nat]]
   RaftState)
@@ -105,43 +84,6 @@
 (l/defschema raft.client/leader-id [[c ClusterState]] :i32)
 (l/defschema raft.linearizable/apply-op [[state :nat] [op LinOp]] LinStepRes)
 (l/defschema raft.linearizable/candidates [[remaining [:vec LinOp]]] [:vec LinOp])
-
-(l/defthm ref-wal-diff-and-records-safety
-  "REAL raft.wal/term-record, truncate-record, snapshot-record, diff-records,
-  raft.storage/snapshot-commands, and raft.bin constants."
-  [[st RaftState] [t :nat] [v :i32] [cut :i32] [si :i32]]
-  (l/given [_ (< (:current-term st) t)
-            _ (= (:log st) [(core/entry 0 0 0)])
-            _ (= (:snapshot-index st) 0)]
-    (let [s-term (wal/apply-record st (wal/term-record t))
-          s-trunc (wal/apply-record st (wal/truncate-record cut))
-          s-snap (wal/apply-record st (wal/snapshot-record si t [7] [1 2 3]))
-          st-voted (assoc st :current-term t :voted-for v)
-          replayed (wal/replay-records st (wal/diff-records st st-voted))
-          sc (storage/snapshot-commands st)]
-      (and (= (bin/bin-magic) (wal/wal-magic))
-           (= (bin/bin-version) 1)
-           (= (bin/bin-max-kw-len) 65535)
-           (= (bin/bin-max-elems) 65536)
-           (= (:term sc) (:current-term st))
-           (= (:commit-index sc) (:commit-index st))
-           (= (:current-term s-term) t)
-           (= (:voted-for s-term) -1)
-           (= (:snapshot-index s-snap) si)
-           (= (:snapshot-term s-snap) t)
-           (= (:current-term replayed) t)
-           (= (:voted-for replayed) v)
-           (= (count (filter (fn [e] (> (:index e) cut)) (:log s-trunc))) 0)))
-    {:proof
-     [(l/have hne (not (= t (:current-term st))) :by [(l/omega)])
-      (l/simp* [wal/apply-record wal/term-record wal/truncate-record wal/snapshot-record
-                wal/base-record wal/diff-records wal/vote-record wal/commit-record
-                wal/replay-records wal/wal-magic
-                storage/snapshot-commands
-                bin/bin-magic bin/bin-version bin/bin-max-kw-len bin/bin-max-elems
-                core/entry core/last-index core/entry-at core/active-config
-                Int32/lt-iff-toInt-lt Int32/le-iff-toInt-le hne])
-      (l/all-goals (l/omega))]}))
 
 (l/defthm ref-core-ops-linearizable-safety
   "REAL raft.core/append-client-command, commit?, snapshot, add-peer, remove-peer,
@@ -202,19 +144,11 @@
   0)
 (l/defschema ref-posix-tcp-raw-close [[fd :i32]] :i32)
 
-(defn ref-c-bin-byte-at [data total off] 0)
-(l/defschema ref-c-bin-byte-at [[data :string] [total :i32] [off :i32]] :i32)
-
-(defn ref-c-bin-slice [data total off len] "")
-(l/defschema ref-c-bin-slice [[data :string] [total :i32] [off :i32] [len :i32]] :string)
-
 (defn ref-openssl-raw-close [ssl] 0)
 (l/defschema ref-openssl-raw-close [[ssl :i64]] :i64)
 
 (l/defcpp-model "raft_tcp_raw_close" ref-posix-tcp-raw-close)
 (l/defcpp-model "raft_tls_raw_close" ref-openssl-raw-close)
-(l/defcpp-model "raft_bin_byte_at" ref-c-bin-byte-at)
-(l/defcpp-model "raft_bin_slice" ref-c-bin-slice)
 
 (l/defstruct-model RefTlsConn
   [[:server :bool]
@@ -232,12 +166,11 @@
 (l/defschema raft.tcp/tcp-buffers [] [:map :i32 :string])
 (l/defschema raft.tcp/tcp-dead [] [:map :i32 :bool])
 (l/defschema raft.tcp/max-frame-bytes [] :i32)
-(l/defschema raft.tcp/peek-header-len [[buf :string]] :i32)
+(l/defschema raft.tcp/peek-header-len [[buf :string]] :i64)
 (l/defschema raft.tcp/has-complete-frame? [[max-frame :i32] [buf-len :i32] [header-len :i32]] :bool)
 (l/defschema raft.tcp/valid-frame-len? [[max-frame :i32] [len :i32]] :bool)
 (l/defschema raft.tcp/failed? [[fd :i32]] :bool)
 (l/defschema raft.tcp/close! [[fd :i32]] :i32)
-(l/defschema raft.bin/pack-u32 [[b0 :i32] [b1 :i32] [b2 :i32] [b3 :i32]] :i32)
 
 (def tcp-recv-chunk (atom ""))
 (l/defschema tcp-recv-chunk [] :string)
@@ -322,23 +255,23 @@
                   tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
                   tcp/valid-frame-len? tcp/extract-action tcp/tcp-buffers tcp/tcp-dead
                   posix-tcp-raw-recv posix-tcp-raw-recv-status posix-tcp-sleep
-                  ref-posix-tcp-raw-close ref-c-bin-byte-at ref-c-bin-slice
+                  ref-posix-tcp-raw-close
                   bin/pack-u32 get assoc dissoc h0])
          (l/rw [l/state-loop-succ])
          (l/simp [tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
                   tcp/valid-frame-len? tcp/extract-action posix-tcp-raw-recv
-                  posix-tcp-raw-recv-status ref-c-bin-byte-at bin/pack-u32 get assoc dissoc h0])]
+                  posix-tcp-raw-recv-status bin/pack-u32 get assoc dissoc h0])]
         [(l/simp [run-real-tcp-recv! tcp-recv-one-ok?
                   tcp/recv! tcp/sleep! tcp/close! tcp/failed?
                   tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
                   tcp/valid-frame-len? tcp/extract-action tcp/tcp-buffers tcp/tcp-dead
                   posix-tcp-raw-recv posix-tcp-raw-recv-status posix-tcp-sleep
-                  ref-posix-tcp-raw-close ref-c-bin-byte-at ref-c-bin-slice
+                  ref-posix-tcp-raw-close
                   bin/pack-u32 get assoc dissoc h0 hne1])
          (l/rw [l/state-loop-succ])
          (l/simp [tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
                   tcp/valid-frame-len? tcp/extract-action posix-tcp-raw-recv
-                  posix-tcp-raw-recv-status ref-c-bin-byte-at bin/pack-u32 get assoc dissoc h0 hne1])])]}))
+                  posix-tcp-raw-recv-status bin/pack-u32 get assoc dissoc h0 hne1])])]}))
 
 (defn run-real-tcp-recv-malformed! [fd]
   (tcp/close! fd)
@@ -366,24 +299,23 @@
   [[fd :i32]]
   (= (run-real-tcp-recv-malformed! fd) true)
   {:proof
-   [(l/have hlen (= (count (ref-append-empty-0000)) 4)
-      := (by (l/unfold ref-append-empty-0000) l/decide))
-    (l/unfold ref-append-empty-0000 :at hlen)
+   [(l/have joined (= (ref-append-empty-0000) "0000") :by [l/decide-kernel])
+    (l/unfold ref-append-empty-0000 :at joined)
+    (l/have long-enough (= (count "0000") 4) :by [l/decide-kernel])
+    (l/have no-length (= (tcp/peek-header-len "0000") -1) :by [l/decide-kernel])
     (l/simp [run-real-tcp-recv-malformed! tcp/recv! tcp/close! tcp/failed?
-             tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
+             tcp/max-frame-bytes tcp/has-complete-frame?
              tcp/valid-frame-len? tcp/extract-action tcp/tcp-buffers tcp/tcp-dead
              posix-tcp-raw-recv posix-tcp-raw-recv-status ref-posix-tcp-raw-close
-             ref-c-bin-byte-at ref-c-bin-slice bin/pack-u32 get assoc dissoc])
+             get assoc dissoc])
     (l/rw [l/state-loop-succ])
-    (l/simp [hlen tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
+    (l/simp [joined long-enough no-length tcp/max-frame-bytes tcp/has-complete-frame?
              tcp/valid-frame-len? posix-tcp-raw-recv posix-tcp-raw-recv-status
-             ref-c-bin-byte-at bin/pack-u32 get assoc dissoc
-             Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt])
+             get assoc dissoc Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt Int/bmod-def])
     (l/rw [l/state-loop-succ])
-    (l/simp [hlen tcp/max-frame-bytes tcp/peek-header-len tcp/has-complete-frame?
+    (l/simp [joined long-enough no-length tcp/max-frame-bytes tcp/has-complete-frame?
              tcp/valid-frame-len? tcp/failed? tcp/tcp-dead tcp/tcp-buffers
-             ref-c-bin-byte-at bin/pack-u32 get assoc dissoc
-             Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt])]})
+             get assoc dissoc Int32/le-iff-toInt-le Int32/lt-iff-toInt-lt Int/bmod-def])]})
 
 ;; ===========================================================================
 ;; PART 3: Real raft.transport Memory, Backoff, Eviction & Close-Network Stack
@@ -585,14 +517,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Must fail
 ;; ---------------------------------------------------------------------------
-
-(l/defthm raft-ref-mutant-no-fsync-fails
-  "REAL mutant: omitting `fsync` on the temp file (`fsynced-tmp = false`) FAILS
-  `raft.durable/atomic-write-durable?`."
-  [[wrote :bool] [renamed :bool] [synced-dir :bool]]
-  (= (durable/atomic-write-durable? wrote false renamed synced-dir) true)
-  {:expect :error
-   :proof [(l/simp [durable/atomic-write-durable?])]})
 
 (l/defthm raft-ref-mutant-send-before-persist-fails
   "REAL mutant: running the real `raft.server` with send-before-persist

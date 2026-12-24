@@ -1,66 +1,157 @@
 (ns raft.storage
-  "Durable Raft persistence: checksummed incremental WAL + atomic snapshots."
-  (:require [clojure.string :as str]
-            [raft.core :as core]
-            [raft.durable :as durable]
-            [raft.wal :as wal]))
+  "What a node has to remember when it starts again, in one file of its own: raft.log.
 
-(defn snapshot-path [wal-path]
-  (str wal-path ".snap"))
+  Its first record is a whole state. Each one after it says what a save changed, and
+  is on the disk before `save!` returns. When the file gets long, the whole state
+  replaces it.
 
-(defn save-state! [path state]
-  (durable/write-atomic! path {:kind :state :state state})
-  path)
+  `save!` writes a change only when reading it back gives the very state it was asked
+  to save. A field that a change leaves out makes a save slower, never wrong."
+  (:require [raft.bin :as bin]
+            [raft.durable :as durable]))
 
-(defn load-state! [path]
-  (let [r (durable/load-atomic! path)]
-    (if (and (map? r) (= :state (:kind r)))
-      (:state r)
-      nil)))
+;; ---------------------------------------------------------------------------
+;; Records
+;; ---------------------------------------------------------------------------
 
-(defn append-state! [path state]
-  (durable/append! path {:kind :state :state state})
-  (let [ds (durable/sync-dir! (durable/parent-dir path))]
-    (when-not (durable/sync-ok? ds)
-      (throw (ex-info (str "raft storage append-state sync-dir failed: " ds) {:path path})))))
+(defn kept
+  "How many entries at the start are the same in both logs."
+  [old new]
+  (count (take-while true? (map = old new))))
 
-(defn latest-state! [path]
-  (let [records (durable/load! path)]
-    (:state (last (filter (fn [r] (= :state (:kind r))) records)))))
+(defn other-fields
+  "The fields of `new` that aren't in `old` as they are, but for the log."
+  [old new]
+  (reduce (fn [m [k v]]
+            (if (or (= k :log) (= v (get old k))) m (assoc m k v)))
+          {} new))
 
-(defn should-snapshot?
-  "Returns true iff the compacted snapshot index strictly advanced, requiring an
-  atomic snapshot rewrite + WAL truncation instead of an incremental WAL delta."
-  [prev-snap-idx next-snap-idx]
-  (> next-snap-idx prev-snap-idx))
+(defn change
+  "What to do to `old` to have `new`, for `changed`."
+  [old new]
+  (let [n (kept (:log old) (:log new))]
+    {:kind :change
+     :kept n
+     :entries (vec (drop n (:log new)))
+     :others (other-fields old new)}))
 
-;; Incremental WAL persistence + atomic snapshot compaction.
-;; When snapshot-index advances, atomically writes the full compacted state to
-;; `<path>.snap` (write + fsync + rename + sync-dir) and truncates the WAL;
-;; otherwise appends only the minimal checksummed delta records via wal/diff-records.
-(defn persist-delta! [path prev-state next-state]
-  (if (should-snapshot? (:snapshot-index prev-state) (:snapshot-index next-state))
-    (do
-      (durable/write-atomic! (snapshot-path path) {:kind :snapshot-state :state next-state})
-      (durable/truncate! path)
-      true)
-    (let [recs (wal/diff-records prev-state next-state)]
-      (doseq [rec recs]
-        (durable/append-wal-record! path rec))
-      (when (seq recs)
-        (let [ds (durable/sync-dir! (durable/parent-dir path))]
-          (when-not (durable/sync-ok? ds)
-            (throw (ex-info (str "raft storage persist-delta sync-dir failed: " ds) {:path path})))))
-      true)))
+(defn changed
+  "`state` with the change `c`."
+  [state c]
+  (assoc (reduce (fn [s [k v]] (assoc s k v)) state (:others c))
+         :log (into (vec (take (:kept c) (:log state))) (:entries c))))
 
-(defn recover-state! [path init-state]
-  (let [snap (durable/load-atomic! (snapshot-path path))
-        snap-ok? (and (map? snap) (= :snapshot-state (:kind snap)) (map? (:state snap)))
-        snap-state (if snap-ok? (:state snap) init-state)
-        frames (durable/load-wal-frames! path)]
-    (core/restarted (wal/recover-from-disk init-state snap-ok? snap-state frames))))
+(defn whole [state]
+  {:kind :state :state state})
 
-(defn snapshot-commands [state]
-  {:term (:current-term state)
-   :commit-index (:commit-index state)
-   :commands (map :command (rest (:log state)))})
+(defn record
+  "What to write behind `old`, so that `new` is read back."
+  [old new]
+  (let [c (change old new)]
+    (if (= (changed old c) new)
+      c
+      (whole new))))
+
+(defn read-record
+  "The state after record `r`, of the one before it."
+  [state r]
+  (if (= (:kind r) :state)
+    (:state r)
+    (changed state r)))
+
+(defn state-of [records]
+  (reduce read-record nil records))
+
+;; ---------------------------------------------------------------------------
+;; The file
+;; ---------------------------------------------------------------------------
+
+(defn max-file-bytes
+  "How far changes make the file grow, before a whole state replaces it."
+  []
+  268435456)
+
+(defn path-in [dir]
+  (str dir "/raft.log"))
+
+(defn state
+  "The state that `store` holds."
+  [store]
+  (deref (:saved store)))
+
+(defn replace! [store frame]
+  (durable/replace! (:path store) frame)
+  (reset! (:size store) (count frame)))
+
+(defn append! [store frame]
+  (durable/append! (:path store) frame)
+  (swap! (:size store) + (count frame)))
+
+(defn write!
+  "Write the record `r`, which makes the state `now` of what `store` holds."
+  [store r now]
+  (let [frame (bin/encode-frame r)]
+    (cond
+      (= (:kind r) :state)
+      (replace! store frame)
+
+      (<= (count frame) (- (max-file-bytes) (deref (:size store))))
+      (append! store frame)
+
+      :else
+      (replace! store (bin/encode-frame (whole now))))))
+
+(defn save!
+  "Write `state` down: once this returns, the node has it when it starts again,
+  whatever happens. Returns whether there was anything to write.
+
+  Where it throws, nobody knows what the file holds, and `store` takes no more: open
+  it again."
+  [store state]
+  (let [old (deref (:saved store))]
+    (when (nil? old)
+      (throw (ex-info "raft: an earlier save failed, open the store again" {:path (:path store)})))
+    (if (= old state)
+      false
+      (let [r (record old state)
+            now (read-record old r)]
+        (reset! (:saved store) nil)
+        (write! store r now)
+        (reset! (:saved store) now)
+        true))))
+
+(defn new-store
+  "A store of the file `path` that holds nothing yet."
+  [path]
+  {:path path :size (atom 0) :saved (atom nil)})
+
+(defn start!
+  "Write the first state of a node that has no file."
+  [store init]
+  (replace! store (bin/encode-frame (whole init)))
+  (reset! (:saved store) init))
+
+(defn read-back!
+  "Have in `store` what its file holds, which has to be of the node `id`."
+  [store id]
+  (let [path (:path store)
+        found (durable/load! path)
+        state (state-of (:records found))]
+    (when-not (= (:id state) id)
+      (throw (ex-info (str "raft: " path " belongs to node " (:id state) ", not to " id)
+                      {:path path :id id :found (:id state)})))
+    (reset! (:size store) (:bytes found))
+    (reset! (:saved store) state)))
+
+(defn open!
+  "The store in the directory `dir`, which is made if there is none. It holds what the
+  node saved last, or `init` for a node that starts for the first time. A file that
+  is damaged, or another node's, is refused: a node that starts without what it
+  promised can elect a second leader."
+  [dir init]
+  (durable/make-dir! dir)
+  (let [store (new-store (path-in dir))]
+    (if (durable/file-exists? (:path store))
+      (read-back! store (:id init))
+      (start! store init))
+    store))

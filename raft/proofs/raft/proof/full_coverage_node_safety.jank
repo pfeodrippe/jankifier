@@ -12,7 +12,8 @@
             [raft.core :as core]
             [raft.bin :as bin]
             [raft.wire :as wire]
-            [raft.wal :as wal]
+            [raft.proof.bytes]
+            [raft.proof.disk :refer [Store]]
             [raft.proof.link-schemas :as links]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
@@ -37,84 +38,6 @@
 (defn fcn-current-time [] (deref fcn-now-ns))
 (l/defschema fcn-current-time [] :i64)
 (l/defcpp-model "jank.runtime.current_time" fcn-current-time)
-
-(def fcn-buf-live (atom 0))
-(l/defschema fcn-buf-live [] :i32)
-(def fcn-buf-bytes (atom 0))
-(l/defschema fcn-buf-bytes [] :i32)
-(def fcn-bin-oob (atom 0))
-(l/defschema fcn-bin-oob [] :i32)
-
-(defn fcn-buf-new [] (swap! fcn-buf-live inc) 1)
-(l/defschema fcn-buf-new [] :i32)
-(defn fcn-buf-push-u8 [id b] (swap! fcn-buf-bytes inc) 0)
-(l/defschema fcn-buf-push-u8 [[id :i32] [b :u32]] :i32)
-(defn fcn-buf-push-str [id s n] (swap! fcn-buf-bytes (fn [x] (+ x n))) 0)
-(l/defschema fcn-buf-push-str [[id :i32] [s :string] [n :i32]] :i32)
-(defn fcn-buf-finish-str [id] (swap! fcn-buf-live dec) "0123456789abc")
-(l/defschema fcn-buf-finish-str [[id :i32]] :string)
-(defn fcn-buf-abort [id] (swap! fcn-buf-live dec) 0)
-(l/defschema fcn-buf-abort [[id :i32]] :i32)
-(defn fcn-bin-byte-at [data total off]
-  (when (or (< off 0) (>= off total)) (swap! fcn-bin-oob inc))
-  0)
-(l/defschema fcn-bin-byte-at [[data :string] [total :i32] [off :i32]] :u32)
-(defn fcn-bin-slice [data total off len]
-  (when (or (< off 0) (< len 0) (> off total) (> len (- total off))) (swap! fcn-bin-oob inc))
-  "")
-(l/defschema fcn-bin-slice [[data :string] [total :i32] [off :i32] [len :i32]] :string)
-(defn fcn-bin-crc32-slice [data total off len]
-  (when (or (< off 0) (< len 0) (> off total) (> len (- total off))) (swap! fcn-bin-oob inc))
-  0)
-(l/defschema fcn-bin-crc32-slice [[data :string] [total :i32] [off :i32] [len :i32]] :u32)
-(defn fcn-bin-read-file [path] "")
-(l/defschema fcn-bin-read-file [[path :string]] :string)
-
-(l/defcpp-model "raft_buf_new" fcn-buf-new)
-(l/defcpp-model "raft_buf_push_u8" fcn-buf-push-u8)
-(l/defcpp-model "raft_buf_push_str" fcn-buf-push-str)
-(l/defcpp-model "raft_buf_finish_str" fcn-buf-finish-str)
-(l/defcpp-model "raft_buf_abort" fcn-buf-abort)
-(l/defcpp-model "raft_bin_byte_at" fcn-bin-byte-at)
-(l/defcpp-model "raft_bin_slice" fcn-bin-slice)
-(l/defcpp-model "raft_bin_crc32_slice" fcn-bin-crc32-slice)
-(l/defcpp-model "raft_bin_read_file" fcn-bin-read-file)
-
-;; POSIX file I/O stubs
-(def fcn-posix-fds (atom 0))
-(l/defschema fcn-posix-fds [] :i32)
-(def fcn-posix-writes (atom 0))
-(l/defschema fcn-posix-writes [] :i32)
-(def fcn-posix-fsyncs (atom 0))
-(l/defschema fcn-posix-fsyncs [] :i32)
-(def fcn-posix-dir-syncs (atom 0))
-(l/defschema fcn-posix-dir-syncs [] :i32)
-
-(defn fcn-open-write [path append] (swap! fcn-posix-fds inc) 10)
-(l/defschema fcn-open-write [[path :string] [append :i32]] :i32)
-(defn fcn-write-once [fd data off len] (swap! fcn-posix-writes inc) len)
-(l/defschema fcn-write-once [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
-(defn fcn-fsync-fd [fd] (swap! fcn-posix-fsyncs inc) 0)
-(l/defschema fcn-fsync-fd [[fd :i32]] :i32)
-(defn fcn-close-fd [fd] (when (> fd 0) (swap! fcn-posix-fds dec)) 0)
-(l/defschema fcn-close-fd [[fd :i32]] :i32)
-(defn fcn-rename-file [src dst] 0)
-(l/defschema fcn-rename-file [[src :string] [dst :string]] :i32)
-(defn fcn-unlink-file [path] 0)
-(l/defschema fcn-unlink-file [[path :string]] :i32)
-(defn fcn-sync-dir [dir] (swap! fcn-posix-dir-syncs inc) 0)
-(l/defschema fcn-sync-dir [[dir :string]] :i32)
-(defn fcn-file-exists [path] 0)
-(l/defschema fcn-file-exists [[path :string]] :i32)
-
-(l/defcpp-model "raft_open_write" fcn-open-write)
-(l/defcpp-model "raft_write_once" fcn-write-once)
-(l/defcpp-model "raft_fsync_fd" fcn-fsync-fd)
-(l/defcpp-model "raft_close_fd" fcn-close-fd)
-(l/defcpp-model "raft_rename_file" fcn-rename-file)
-(l/defcpp-model "raft_unlink_file" fcn-unlink-file)
-(l/defcpp-model "raft_sync_dir" fcn-sync-dir)
-(l/defcpp-model "raft_file_exists" fcn-file-exists)
 
 ;; TCP/TLS stubs
 (def fcn-open-fds (atom 0))
@@ -330,17 +253,10 @@
   [[:server :bool] [:handshaken :bool] [:peer-verified :bool]
    [:nosigpipe :bool] [:failed :bool] [:in :string] [:out :string]])
 
-(l/defstruct-model FcnBinReader
-  [[:data :string] [:size :i32] [:pos :i32] [:err :bool]])
-
-(l/defstruct-model FcnDecodeRes
-  [[:ok :bool] [:val :any]])
-
 (l/defstruct-model FcnServerOpts
   [[:clock [:maybe [:fn :nil :i64]]]
    [:election-timeout [:maybe :i64]]
-   [:persist-path [:maybe :string]]
-   [:persist-fn [:maybe [:fn FcnState :nil]]]
+   [:store [:maybe Store]]
    [:state [:maybe FcnState]]
    [:learners [:maybe [:vec :i32]]]])
 
@@ -349,8 +265,7 @@
    [:peers [:vec :i32]]
    [:net FcnNet]
    [:clock [:fn :nil :i64]]
-   [:persist-path [:maybe :string]]
-   [:persist-fn [:maybe [:fn FcnState :nil]]]
+   [:store [:maybe Store]]
    [:alive [:atom :bool]]
    [:state [:atom FcnState]]
    [:pre-vote [:atom FcnPreVote]]
@@ -368,10 +283,10 @@
 (l/defschema raft.core/entry [[term :i32] [idx :i32] [cmd :i32]] FcnEntry)
 (l/defschema raft.core/config-entry [[term :i32] [idx :i32] [cfg [:vec :i32]]] FcnEntry)
 (l/defschema raft.core/config-entry? [[e FcnEntry]] :bool)
-(l/defschema raft.core/client-entry [[term :i32] [idx :i32] [cmd :i32] [cid :i32] [rid :i32]] FcnEntry)
 (l/defschema raft.core/client-entry? [[e FcnEntry]] :bool)
 (l/defschema raft.core/initial-log [] [:vec FcnEntry])
 (l/defschema raft.core/empty-peer-map [] [:map :i32 :i32])
+(l/defschema raft.core/restarted [[state FcnState]] FcnState)
 (l/defschema raft.core/new-state [[id :i32] [peers [:vec :i32]]] FcnState)
 (l/defschema raft.core/missing-entry [] FcnEntry)
 (l/defschema raft.core/last-entry [[log [:vec FcnEntry]]] FcnEntry)
@@ -404,15 +319,11 @@
 (l/defschema raft.core/handle-vote-response [[state FcnState] [msg FcnMsg]] FcnState)
 (l/defschema raft.core/vote-response-eligible? [[state FcnState] [term :i32] [granted :bool]] :bool)
 (l/defschema raft.core/vote-response-state [[state FcnState] [term :i32] [granted :bool] [from :i32]] FcnState)
-(l/defschema raft.core/prefix-entries [[log [:vec FcnEntry]] [commit :i32]] [:vec FcnEntry])
-(l/defschema raft.core/suffix-entries [[log [:vec FcnEntry]] [commit :i32]] [:vec FcnEntry])
-(l/defschema raft.core/append-all [[xs [:vec FcnEntry]] [ys [:vec FcnEntry]]] [:vec FcnEntry])
 (l/defschema raft.core/merge-entry [[log [:vec FcnEntry]] [e FcnEntry]] [:vec FcnEntry])
 (l/defschema raft.core/merge-log [[base [:vec FcnEntry]] [es [:vec FcnEntry]]] [:vec FcnEntry])
 (l/defschema raft.core/last-new-index [[msg FcnMsg]] :i32)
 (l/defschema raft.core/append-entries-state [[state FcnState] [msg FcnMsg]] FcnState)
 (l/defschema raft.core/append-entries-reply [[state FcnState] [msg FcnMsg]] FcnMsg)
-(l/defschema raft.core/merge-entries [[log [:vec FcnEntry]] [es [:vec FcnEntry]]] [:vec FcnEntry])
 (l/defschema raft.core/active-config [[base [:vec :i32]] [log [:vec FcnEntry]]] [:vec :i32])
 (l/defschema raft.core/request-key [[cid :i32] [rid :i32]] [:vec :i32])
 (l/defschema raft.core/request-seen? [[state FcnState] [cid :i32] [rid :i32]] :bool)
@@ -438,12 +349,9 @@
 (l/defschema raft.core/append-client-entry [[state FcnState] [cid :i32] [rid :i32] [cmd :i32]] FcnState)
 (l/defschema raft.core/client-result [[state FcnState] [cid :i32] [rid :i32]] :i32)
 (l/defschema raft.core/can-change-config? [[state FcnState]] :bool)
-(l/defschema raft.core/pending-config? [[state FcnState]] :bool)
 (l/defschema raft.core/can-add-peer? [[state FcnState] [peer :i32]] :bool)
 (l/defschema raft.core/append-add-peer [[state FcnState] [peer :i32]] FcnState)
 (l/defschema raft.core/remove-from-vec [[xs [:vec :i32]] [x :i32]] [:vec :i32])
-(l/defschema raft.core/entries-from [[log [:vec FcnEntry]] [from :i32]] [:vec FcnEntry])
-
 (l/defschema raft.cluster/request-vote-msg [[state FcnState] [peer :i32]] FcnMsg)
 (l/defschema raft.cluster/append-msg [[leader FcnState] [peer :i32]] FcnMsg)
 (l/defschema raft.cluster/install-snapshot-msg [[leader FcnState] [peer :i32]] FcnMsg)
@@ -479,47 +387,10 @@
 (l/defschema raft.metrics/new-metrics [[node-id :i32]] [:atom [:map :keyword :i32]])
 (l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] :nil)
 
-;; Bin / Wire / Durable / Storage / TCP / TLS / Transport schemas
-(l/defschema raft.bin/bin-magic [] :u32)
-(l/defschema raft.bin/bin-version [] :u32)
-(l/defschema raft.bin/bin-max-bytes [] :i32)
-(l/defschema raft.bin/bin-max-kw-len [] :i32)
-(l/defschema raft.bin/bin-max-elems [] :i32)
-(l/defschema raft.bin/max-depth [] :i32)
-(l/defschema raft.bin/valid-depth? [[max-d :i32] [depth :i32]] :bool)
-(l/defschema raft.bin/valid-kw-len? [[max-kw :i32] [n :i32]] :bool)
-(l/defschema raft.bin/valid-elem-count? [[max-el :i32] [n :i32]] :bool)
-(l/defschema raft.bin/u16-b0 [[n :u32]] :u32)
-(l/defschema raft.bin/u16-b1 [[n :u32]] :u32)
-(l/defschema raft.bin/u32-b0 [[n :u32]] :u32)
-(l/defschema raft.bin/u32-b1 [[n :u32]] :u32)
-(l/defschema raft.bin/u32-b2 [[n :u32]] :u32)
-(l/defschema raft.bin/u32-b3 [[n :u32]] :u32)
-(l/defschema raft.bin/u64-hi [[n :i64]] :u32)
-(l/defschema raft.bin/u64-lo [[n :i64]] :u32)
-(l/defschema raft.bin/pack-u16 [[b0 :u32] [b1 :u32]] :u32)
-(l/defschema raft.bin/pack-u32 [[b0 :u32] [b1 :u32] [b2 :u32] [b3 :u32]] :u32)
-(l/defschema raft.bin/pack-u64-halves [[hi :u32] [lo :u32]] :i64)
-(l/defschema raft.bin/push-u16! [[bw :i32] [v :u32]] :i32)
-(l/defschema raft.bin/push-u32! [[bw :i32] [v :u32]] :i32)
-(l/defschema raft.bin/push-i64! [[bw :i32] [v :i64]] :i32)
-(l/defschema raft.bin/write-val! [[bw :i32] [v :any] [depth :i32]] :i32)
-(l/defrecursion-fuel raft.bin/write-val! 3)
-(l/defschema raft.bin/encode-frame [[v :any]] :string)
 
 (l/defschema raft.wire/max-frame-bytes [] :i32)
 (l/defschema raft.wire/frame-size-ok? [[n :i32]] :bool)
 (l/defschema raft.wire/valid-msg-type? [[msg FcnMsg]] :bool)
-
-(l/defschema raft.durable/parent-dir [[path :string]] :string)
-(l/defschema raft.durable/sync-ok? [[rc :i32]] :bool)
-(l/defschema raft.durable/sync-dir! [[dir :string]] :i32)
-(l/defschema raft.durable/valid-encoded-frame? [[n :i32]] :bool)
-(l/defschema raft.durable/write-all-fd! [[fd :i32] [data :string]] :i32)
-(l/defschema raft.durable/append-raw-bytes! [[path :string] [data :string]] :i32)
-(l/defschema raft.durable/frame-bytes [[record :any]] :string)
-(l/defschema raft.durable/append! [[path :string] [record :any]] :bool)
-(l/defschema raft.storage/append-state! [[path :string] [state FcnState]] :nil)
 
 (l/defschema raft.tcp/tcp-buffers [] [:map :i32 :string])
 (l/defschema raft.tcp/tcp-dead [] [:map :i32 :bool])
@@ -527,10 +398,9 @@
 (l/defschema raft.tcp/max-frame-bytes [] :i32)
 (l/defschema raft.tcp/send-timeout-ms [] :i64)
 (l/defschema raft.tcp/remaining-ms [[deadline :i64] [now :i64]] :i64)
-(l/defschema raft.tcp/peek-header-len [[buf :string]] :i32)
+(l/defschema raft.tcp/peek-header-len [[buf :string]] :i64)
 (l/defschema raft.tcp/valid-frame-len? [[max-f :i32] [len :i32]] :bool)
 (l/defschema raft.tcp/next-send-total [[total :i32] [len :i32] [w :i32]] :i32)
-(l/defschema raft.tcp/make-len-prefix [[len :u32]] :string)
 (l/defschema raft.tcp/send-all-bounded! [[fd :i32] [data :string]] :i32)
 (l/defschema raft.tcp/connect! [[host :string] [port :i32]] :i32)
 (l/defschema raft.tcp/send! [[fd :i32] [msg :string]] :i32)
@@ -542,7 +412,6 @@
 (l/defschema raft.tls/can-app-io? [[hs :bool] [pv :bool] [nsp :bool] [failed :bool] [closed :bool]] :bool)
 (l/defschema raft.tls/can-queue-out? [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-f :i32]] :bool)
 (l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
-(l/defschema raft.tls/make-len-prefix [[len :u32]] :string)
 (l/defschema raft.tls/connect! [[ctx :i32] [host :string] [port :i32]] :i32)
 (l/defschema raft.tls/flush! [[ssl :i32]] :nil)
 (l/defschema raft.tls/send! [[ssl :i32] [msg :string]] :i32)
@@ -568,6 +437,7 @@
 
 ;; ALL 13 remaining raft.server functions + raft.client/submit-client!
 (l/defschema raft.server/default-clock [] :i64)
+(l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts FcnServerOpts]] FcnState)
 (l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net FcnNet] [opts FcnServerOpts]] FcnServer)
 (l/defschema raft.server/persist! [[srv FcnServer]] :nil)
 (l/defschema raft.server/send! [[srv FcnServer] [to :i32] [msg FcnMsg]] :nil)
@@ -599,17 +469,13 @@
    :drop-every nil :duplicate-every nil :partition nil})
 (l/defschema fcn-net-opts [] FcnNetOpts)
 
-(defn fcn-noop-persist [s] nil)
-(l/defschema fcn-noop-persist [[s FcnState]] :nil)
-
 (defn fcn-fixed-clock [] 1000)
 (l/defschema fcn-fixed-clock [] :i64)
 
 (defn fcn-srv-opts [st learners]
   {:clock fcn-fixed-clock
    :election-timeout 200
-   :persist-path nil
-   :persist-fn fcn-noop-persist
+   :store nil
    :state st
    :learners learners})
 (l/defschema fcn-srv-opts [[st [:maybe FcnState]] [learners [:maybe [:vec :i32]]]] FcnServerOpts)
@@ -630,7 +496,6 @@
           (and (= (:role st) :leader)
                (= c1 true) (= c2 true) (= b1 true)
                (= (count (:log st)) 4)
-               (> (get m :wal-fsyncs 0) 0)
                (= (get m :batches-submitted 0) 1)))
 
       ;; 1: Leader + learner lifecycle: tick! (broadcast-learners!) -> promote-learner! -> transfer-leadership!
@@ -683,7 +548,7 @@
   promote-learner!, submit-batch!, and raft.client/submit-client!.
   Guarantees:
   0. Single-node pre-election + run! elects leader, client/submit-client! deduplicates
-     duplicate (client-id, request-id), submit-batch! appends batch & bumps wal-fsyncs.
+     duplicate (client-id, request-id), submit-batch! appends the batch and counts it.
   1. Leader tick! broadcasts to learners, promote-learner! promotes caught-up learner 3,
      and transfer-leadership! dispatches TimeoutNow to caught-up peer 2.
   2. handle-ext! & receive! process :pre-vote, :pre-vote-response, and :timeout-now."

@@ -1,9 +1,8 @@
 (ns raft-prod-soak
   "End-to-end production Raft integration & fault soak test:
   exercises real mTLS transport, PreVote election, KV state machine commits,
-  ReadIndex quorum-confirmed reads, CRC32 incremental WAL + atomic snapshots,
-  simulated crash with torn-tail WAL corruption + recovery from disk, dynamic
-  membership change, and Elle rw-register linearizability checking."
+  ReadIndex quorum-confirmed reads, every state on the disk before it is told to
+  others, a restart from a file with a torn end, dynamic membership change, and Elle rw-register linearizability checking."
   (:require [raft.core :as core]
             [raft.protocol :as proto]
             [raft.sm :as sm]
@@ -15,30 +14,31 @@
             [raft.tls]
             [raft.proof.env :as env]))
 
+(defn what-is-on-disk [dir]
+  (slurp (storage/path-in dir)))
+
+(defn after-a-torn-write
+  "What a node reads from a copy of the file `text` with a write cut short at its end."
+  [text dir init]
+  (durable/make-dir! dir)
+  (durable/append! (storage/path-in dir) (str text "RAFT"))
+  (storage/state (storage/open! dir init)))
+
 (let [dir "src/raft/testdata"
       cert (str dir "/server.crt")
       key (str dir "/server.key")
       ca (str dir "/ca.crt")
       ts (cpp/jank.runtime.current_time)
-      wal-paths {1 (str "/tmp/raft-soak-1-" ts ".wal")
-                 2 (str "/tmp/raft-soak-2-" ts ".wal")
-                 3 (str "/tmp/raft-soak-3-" ts ".wal")}
+      data-dir (fn [id] (str "/tmp/raft-soak-" ts "/" id))
+      open-store (fn [id] (storage/open! (data-dir id) (core/new-state id [1 2 3])))
       addresses {1 ["127.0.0.1" 9501]
                  2 ["127.0.0.1" 9502]
                  3 ["127.0.0.1" 9503]}
       net (transport/tls-network addresses {:cert cert :key key :ca ca :token "soak-secret"})
       now (atom 0)
       clock (fn [] (deref now))
-      mk (fn [id] (server/new-server id [1 2 3] net {:clock clock}))
+      mk (fn [id] (server/new-server id [1 2 3] net {:clock clock :store (open-store id)}))
       servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))
-      prev-states (atom (into {} (map (fn [[id s]] [id (deref (:state s))]) servers)))
-      persist-all! (fn []
-                     (doseq [[id s] servers]
-                       (let [cur (deref (:state s))
-                             old (get (deref prev-states) id)]
-                         (when (not= cur old)
-                           (storage/persist-delta! (get wal-paths id) old cur)
-                           (swap! prev-states assoc id cur)))))
       step-cluster! (fn [n]
                       (loop [i 0]
                         (when (< i n)
@@ -46,7 +46,6 @@
                           (transport/poll! net)
                           (doseq [s (vals servers)] (server/tick! s))
                           (doseq [s (vals servers)] (server/receive! s))
-                          (persist-all!)
                           (cpp/raft_tcp_sleep 2)
                           (recur (inc i)))))]
   ;; 1. PreVote -> Election over real mTLS + cluster token.
@@ -74,17 +73,14 @@
                         (env/elle-history-valid?
                           (sm/empty-kv)
                           (env/elle-read-history cmds 2 (sm/kv-get kv 2))))
-          ;; 4. Compact snapshot on leader, inject torn-tail corruption into WAL,
-          ;;    and verify clean POSIX disk recovery.
+          ;; 4. A snapshot on the leader, then a write that a crash cut short: a
+          ;;    restart has what the leader saved.
           _ (when leader
-              (server/compact! leader (:commit-index (deref (:state leader))))
-              (persist-all!))
-          bad-tail "{:magic 1380013895 :crc 123456 :payload \"corrupt\"}\n{:torn\n"
-          _ (when leader-id
-              (durable/append-raw-bytes! (get wal-paths leader-id) bad-tail))
+              (server/compact! leader (:commit-index (deref (:state leader)))))
+          saved (when leader-id (what-is-on-disk (data-dir leader-id)))
           recovered (when leader-id
-                      (storage/recover-state! (get wal-paths leader-id)
-                                              (core/new-state leader-id [1 2 3])))
+                      (after-a-torn-write saved (str (data-dir leader-id) "-copy")
+                                          (core/new-state leader-id [1 2 3])))
           rec-kv (when recovered (sm/state-kv recovered))
           recovery-ok? (and (boolean recovered)
                             (= 303 (sm/kv-get rec-kv 1))

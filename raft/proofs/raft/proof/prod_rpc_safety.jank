@@ -9,6 +9,8 @@
             [raft.core :as core]
             [raft.bin :as bin]
             [raft.wire :as wire]
+            [raft.proof.bytes]
+            [raft.proof.disk :refer [Store]]
             [raft.proof.link-schemas :as links]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
@@ -304,14 +306,6 @@
 
 (def pr-fds (atom 0))
 (l/defschema pr-fds [] :i32)
-(def pr-writes (atom 0))
-(l/defschema pr-writes [] :i32)
-(def pr-buf-live (atom 0))
-(l/defschema pr-buf-live [] :i32)
-(def pr-buf-bytes (atom 0))
-(l/defschema pr-buf-bytes [] :i32)
-(def pr-bin-oob (atom 0))
-(l/defschema pr-bin-oob [] :i32)
 (def pr-now-ms (atom 1000))
 (l/defschema pr-now-ms [] :i64)
 (def pr-now-ns (atom 1000000000))
@@ -341,39 +335,6 @@
 (defn pr-tcp-sleep [ms] (swap! pr-now-ms (fn [t] (+ t ms))) 0)
 (l/defschema pr-tcp-sleep [[ms :i32]] :i32)
 
-(defn pr-buf-new [] (swap! pr-buf-live inc) 1)
-(l/defschema pr-buf-new [] :i32)
-(defn pr-buf-push-u8 [id b] (swap! pr-buf-bytes inc) 0)
-(l/defschema pr-buf-push-u8 [[id :i32] [b :u32]] :i32)
-(defn pr-buf-push-str [id s n] (swap! pr-buf-bytes (fn [x] (+ x n))) 0)
-(l/defschema pr-buf-push-str [[id :i32] [s :string] [n :i32]] :i32)
-(defn pr-buf-finish-str [id] (swap! pr-buf-live dec) "01234567")
-(l/defschema pr-buf-finish-str [[id :i32]] :string)
-(defn pr-buf-abort [id] (swap! pr-buf-live dec) 0)
-(l/defschema pr-buf-abort [[id :i32]] :i32)
-(defn pr-bin-byte-at [data total off]
-  (when (or (< off 0) (>= off total)) (swap! pr-bin-oob inc))
-  0)
-(l/defschema pr-bin-byte-at [[data :string] [total :i32] [off :i32]] :u32)
-(defn pr-bin-slice [data total off len]
-  (when (or (< off 0) (< len 0) (> off total) (> len (- total off))) (swap! pr-bin-oob inc))
-  "")
-(l/defschema pr-bin-slice [[data :string] [total :i32] [off :i32] [len :i32]] :string)
-(defn pr-bin-crc32-slice [data total off len]
-  (when (or (< off 0) (< len 0) (> off total) (> len (- total off))) (swap! pr-bin-oob inc))
-  0)
-(l/defschema pr-bin-crc32-slice [[data :string] [total :i32] [off :i32] [len :i32]] :u32)
-
-(defn pr-open-write [path append-flag] (swap! pr-fds inc) 3)
-(l/defschema pr-open-write [[path :string] [append-flag :i32]] :i32)
-(defn pr-write-once [fd data off len] (swap! pr-writes inc) len)
-(l/defschema pr-write-once [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
-(defn pr-fsync-fd [fd] (swap! pr-writes inc) 0)
-(l/defschema pr-fsync-fd [[fd :i32]] :i32)
-(defn pr-close-fd [fd] (swap! pr-fds dec) 0)
-(l/defschema pr-close-fd [[fd :i32]] :i32)
-(defn pr-sync-dir [dir] (swap! pr-writes inc) 0)
-(l/defschema pr-sync-dir [[dir :string]] :i32)
 (defn pr-tls-raw-connect [ctx host port] -1)
 (l/defschema pr-tls-raw-connect [[ctx :i32] [host :string] [port :i32]] :i32)
 (defn pr-tls-raw-nosigpipe [ssl] 1)
@@ -385,11 +346,6 @@
 (defn pr-tls-raw-close [ssl] 0)
 (l/defschema pr-tls-raw-close [[ssl :i32]] :i32)
 
-(l/defcpp-model "raft_open_write" pr-open-write)
-(l/defcpp-model "raft_write_once" pr-write-once)
-(l/defcpp-model "raft_fsync_fd" pr-fsync-fd)
-(l/defcpp-model "raft_close_fd" pr-close-fd)
-(l/defcpp-model "raft_sync_dir" pr-sync-dir)
 (l/defcpp-model "raft_tls_raw_connect" pr-tls-raw-connect)
 (l/defcpp-model "raft_tls_raw_nosigpipe" pr-tls-raw-nosigpipe)
 (l/defcpp-model "raft_tls_raw_handshake" pr-tls-raw-handshake)
@@ -409,20 +365,6 @@
 (l/defcpp-model "raft_tcp_raw_recv_status" pr-tcp-raw-recv-status)
 (l/defcpp-model "raft_tcp_raw_close" pr-tcp-raw-close)
 (l/defcpp-model "raft_tcp_sleep" pr-tcp-sleep)
-(l/defcpp-model "raft_buf_new" pr-buf-new)
-(l/defcpp-model "raft_buf_push_u8" pr-buf-push-u8)
-(l/defcpp-model "raft_buf_push_str" pr-buf-push-str)
-(l/defcpp-model "raft_buf_finish_str" pr-buf-finish-str)
-(l/defcpp-model "raft_buf_abort" pr-buf-abort)
-(l/defcpp-model "raft_bin_byte_at" pr-bin-byte-at)
-(l/defcpp-model "raft_bin_slice" pr-bin-slice)
-(l/defcpp-model "raft_bin_crc32_slice" pr-bin-crc32-slice)
-
-;; Schemas for raft.bin / raft.tcp / raft.server / raft.rpc imperative stack
-(l/defstruct-model PrBinReader
-  [[:data :string] [:size :i32] [:pos :i32] [:err :bool]])
-(l/defstruct-model PrDecodeRes
-  [[:ok :bool] [:val :any]])
 (l/defstruct-model PrRpcOpts
   [[:max-pending [:maybe :i32]]
    [:max-sessions [:maybe :nat]]
@@ -447,7 +389,7 @@
   [[:index :i32] [:term :i32] [:command :i32] [:config [:vec :i32]]
    [:client-id :i32] [:request-id :i32]])
 (l/defstruct-model PrState
-  [[:id :i32] [:role :keyword] [:current-term :i32] [:voted-for :i32]
+  [[:id :i32] [:role :keyword] [:leader :i32] [:current-term :i32] [:voted-for :i32]
    [:peers [:vec :i32]] [:votes [:vec :i32]]
    [:log [:vec PrEntry]] [:commit-index :i32]
    [:next [:map :i32 :i32]] [:match [:map :i32 :i32]]
@@ -472,6 +414,7 @@
   [[:node-id :i32] [:rpcs-sent :i32] [:rpcs-received :i32]
    [:wal-fsyncs :i32] [:elections-started :i32]
    [:transfers-started :i32] [:batches-submitted :i32]])
+
 (l/defstruct-model PrBackoff
   [[:fails :i32] [:next-try :i64]])
 (l/defstruct-model PrNetOpts
@@ -499,58 +442,18 @@
    [:peers [:vec :i32]]
    [:net PrNet]
    [:clock [:fn :nil :i64]]
-   [:persist-path [:maybe :string]]
-   [:persist-fn [:maybe [:fn PrState :nil]]]
+   [:store [:maybe Store]]
    [:alive [:atom :bool]]
    [:state [:atom PrState]]
    [:learners [:atom [:vec :i32]]]
    [:metrics [:atom [:map :keyword :i32]]]])
 
-(l/defschema raft.bin/bin-magic [] :u32)
-(l/defschema raft.bin/bin-version [] :u32)
-(l/defschema raft.bin/bin-max-bytes [] :i32)
-(l/defschema raft.bin/bin-max-kw-len [] :i32)
-(l/defschema raft.bin/bin-max-elems [] :i32)
-(l/defschema raft.bin/max-depth [] :i32)
-(l/defschema raft.bin/valid-depth? [[max-d :i32] [depth :i32]] :bool)
-(l/defschema raft.bin/valid-kw-len? [[max-kw :i32] [n :i32]] :bool)
-(l/defschema raft.bin/valid-elem-count? [[max-el :i32] [n :i32]] :bool)
-(l/defschema raft.bin/u16-b0 [[n :u32]] :u32)
-(l/defschema raft.bin/u16-b1 [[n :u32]] :u32)
-(l/defschema raft.bin/u32-b0 [[n :u32]] :u32)
-(l/defschema raft.bin/u32-b1 [[n :u32]] :u32)
-(l/defschema raft.bin/u32-b2 [[n :u32]] :u32)
-(l/defschema raft.bin/u32-b3 [[n :u32]] :u32)
-(l/defschema raft.bin/u64-hi [[n :i64]] :u32)
-(l/defschema raft.bin/u64-lo [[n :i64]] :u32)
-(l/defschema raft.bin/pack-u16 [[b0 :u32] [b1 :u32]] :u32)
-(l/defschema raft.bin/pack-u32 [[b0 :u32] [b1 :u32] [b2 :u32] [b3 :u32]] :u32)
-(l/defschema raft.bin/pack-u64-halves [[hi :u32] [lo :u32]] :i64)
-(l/defschema raft.bin/push-u16! [[bw :i32] [v :u32]] :i32)
-(l/defschema raft.bin/push-u32! [[bw :i32] [v :u32]] :i32)
-(l/defschema raft.bin/push-i64! [[bw :i32] [v :i64]] :i32)
-(l/defschema raft.bin/reader-can-read? [[size :i32] [pos :i32] [err :bool] [need :i32]] :bool)
-(l/defschema raft.bin/reader-next-pos [[size :i32] [pos :i32] [err :bool] [need :i32]] :i32)
-(l/defschema raft.bin/reader-ok-eof? [[size :i32] [pos :i32] [err :bool]] :bool)
-(l/defschema raft.bin/validate-header [[max-b :i32] [raw-len :i32] [magic :u32] [version :u32] [plen :u32] [crc-ok :bool]] :i64)
-(l/defschema raft.bin/read-u32-at [[raw :string] [total :i32] [off :i32]] :u32)
-(l/defschema raft.bin/rd-u8! [[r [:atom PrBinReader]]] :i32)
-(l/defschema raft.bin/rd-u16! [[r [:atom PrBinReader]]] :i32)
-(l/defschema raft.bin/rd-u32! [[r [:atom PrBinReader]]] :i32)
-(l/defschema raft.bin/rd-i64! [[r [:atom PrBinReader]]] :i64)
-(l/defschema raft.bin/rd-str! [[r [:atom PrBinReader]] [n :i32]] :string)
-(l/defschema raft.bin/write-val! [[bw :i32] [v :any] [depth :i32]] :i32)
-(l/defrecursion-fuel raft.bin/write-val! 2)
-(l/defschema raft.bin/encode-frame [[v :any]] :string)
-(l/defschema raft.bin/read-val! [[r [:atom PrBinReader]] [depth :i32]] :any)
-(l/defrecursion-fuel raft.bin/read-val! 2)
-(l/defschema raft.bin/decode-frame-checked [[raw :string]] PrDecodeRes)
-(l/defschema raft.bin/decode-frame [[raw :string]] :any)
 
 (l/defstruct-model PrTcpRecvLoopRes
   [[:buf :string]
    [:eof :bool]
    [:overflow :bool]])
+
 (l/defschema raft.tcp/tcp-buffers [] [:map :i32 :string])
 (l/defschema raft.tcp/tcp-dead [] [:map :i32 :bool])
 (l/defschema raft.tcp/max-frame-bytes [] :i32)
@@ -560,8 +463,7 @@
 (l/defschema raft.tcp/next-send-total [[total :i32] [len :i32] [wrote :i32]] :i32)
 (l/defschema raft.tcp/remaining-ms [[deadline :i64] [now :i64]] :i64)
 (l/defschema raft.tcp/extract-action [[max-f :i32] [blen :i32] [hlen :i32] [eof :bool]] :i32)
-(l/defschema raft.tcp/peek-header-len [[buf :string]] :i32)
-(l/defschema raft.tcp/make-len-prefix [[len :u32]] :string)
+(l/defschema raft.tcp/peek-header-len [[buf :string]] :i64)
 (l/defschema raft.tcp/send-all-bounded! [[fd :i32] [data :string]] :i32)
 (l/defschema raft.tcp/listen! [[port :i32]] :i32)
 (l/defschema raft.tcp/accept! [[lfd :i32]] :i32)
@@ -594,7 +496,6 @@
 
 (defn run-real-rpc-transport! [op]
   (reset! pr-fds 0)
-  (reset! pr-buf-live 0)
   (case op
     0 (let [rs (rpc/new-rpc-state {:max-pending nil :max-sessions nil :session-ttl-ms nil :wait-ms nil})
             srv (rpc/start-rpc-server! 9701)
@@ -605,15 +506,14 @@
     (let [addrs (pr-addrs)
           r2 (rpc/rpc-call-with-redirect! addrs 1 (pr-mk-req :status) 2 10)]
       (and (= (:error r2) :connect-failed)
-           (= (deref pr-fds) 0)
-           (= (deref pr-buf-live) 0)))))
+           (= (deref pr-fds) 0)))))
 (l/defschema run-real-rpc-transport! [[op :i32]] :bool)
 
 (l/defthm raft-real-rpc-transport-imperative-safety
   "WHOLE-STACK PROOF on REAL raft.rpc/new-rpc-state, start-rpc-server!,
   close-rpc-server!, rpc-call!, and rpc-call-with-redirect!:
-  Zero leaked TCP sockets (pr-fds = 0) and zero leaked C++ encode buffers
-  (pr-buf-live = 0) across listen/close and bounded client RPC redirect paths."
+  Zero leaked TCP sockets (pr-fds = 0)
+  across listen/close and bounded client RPC redirect paths."
   [[op :i32]]
   (l/given [h0 (or (= op 0) (= op 1))]
     (= (run-real-rpc-transport! op) true)
@@ -637,11 +537,11 @@
 (l/defschema raft.core/distinct-votes [[vs [:vec :i32]]] [:vec :i32])
 (l/defschema raft.core/majority? [[peers [:vec :i32]] [vs [:vec :i32]]] :bool)
 (l/defschema raft.core/entry [[term :i32] [idx :i32] [cmd :i32]] PrEntry)
-(l/defschema raft.core/client-entry [[term :i32] [idx :i32] [cmd :i32] [cid :i32] [rid :i32]] PrEntry)
 (l/defschema raft.core/config-entry [[term :i32] [idx :i32] [peers [:vec :i32]]] PrEntry)
 (l/defschema raft.core/config-entry? [[e PrEntry]] :bool)
 (l/defschema raft.core/missing-entry [] PrEntry)
 (l/defschema raft.core/last-entry [[log [:vec PrEntry]]] PrEntry)
+(l/defschema raft.core/restarted [[state PrState]] PrState)
 (l/defschema raft.core/last-index [[log [:vec PrEntry]]] :i32)
 (l/defschema raft.core/last-term [[log [:vec PrEntry]]] :i32)
 (l/defschema raft.core/entry-at [[log [:vec PrEntry]] [idx :i32]] PrEntry)
@@ -662,8 +562,6 @@
 (l/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :i32] [lid :i32] [lii :i32] [lit :i32] [se PrEntry] [sc [:vec :i32]] [scr [:map [:vec :i32] :i32]] [scfg [:vec :i32]]] PrMsg)
 (l/defschema raft.cluster/replicate-msg [[s PrState] [to :i32]] PrMsg)
 (l/defschema raft.sm/empty-kv [] [:map :i32 :i32])
-(l/defschema raft.sm/kv-put-cmd [[k :i32] [v :i32]] :i32)
-(l/defschema raft.sm/kv-apply-cmd [[kv [:map :i32 :i32]] [cmd :i32]] [:map :i32 :i32])
 (l/defschema raft.sm/replay-kv [[cmds [:vec :i32]]] [:map :i32 :i32])
 (l/defschema raft.sm/state-kv [[s PrState]] [:map :i32 :i32])
 (l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
@@ -683,7 +581,6 @@
 (l/defschema raft.tls/can-app-io? [[hs :bool] [pv :bool] [nsp :bool] [failed :bool] [closed :bool]] :bool)
 (l/defschema raft.tls/can-queue-out? [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-f :i32]] :bool)
 (l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
-(l/defschema raft.tls/make-len-prefix [[len :u32]] :string)
 (l/defschema raft.tls/connect! [[ctx :i32] [host :string] [port :i32]] :i32)
 (l/defschema raft.tls/flush! [[ssl :i32]] :nil)
 (l/defschema raft.tls/send! [[ssl :i32] [msg :string]] :i32)
@@ -700,15 +597,6 @@
 (l/defschema raft.transport/enqueue! [[net PrNet] [to :i32] [msg PrMsg]] [:map :i32 [:vec PrMsg]])
 (l/defschema raft.transport/memory-send! [[net PrNet] [from :i32] [to :i32] [msg PrMsg]] :bool)
 (l/defschema raft.transport/send! [[net PrNet] [from :i32] [to :i32] [msg PrMsg]] :bool)
-(l/defschema raft.durable/frame-bytes [[v :any]] :string)
-(l/defschema raft.durable/valid-encoded-frame? [[n :i32]] :bool)
-(l/defschema raft.durable/write-all-fd! [[fd :i32] [data :string]] :i32)
-(l/defschema raft.durable/append-raw-bytes! [[path :string] [data :string]] :i32)
-(l/defschema raft.durable/append! [[path :string] [v :any]] :bool)
-(l/defschema raft.durable/parent-dir [[path :string]] :string)
-(l/defschema raft.durable/sync-dir! [[dir :string]] :i32)
-(l/defschema raft.durable/sync-ok? [[rc :i32]] :bool)
-(l/defschema raft.storage/append-state! [[path :string] [state PrState]] :nil)
 (l/defschema raft.sm/kv-radix [] :i32)
 (l/defschema raft.sm/kv-put? [[cmd :i32]] :bool)
 (l/defschema raft.sm/decode-key [[cmd :i32]] :i32)
@@ -785,10 +673,9 @@
          :token nil
          :partition (atom #{})}
    :clock pr-clock
-   :persist-path nil
-   :persist-fn nil
+   :store nil
    :alive (atom true)
-   :state (atom {:id 1 :role role :current-term 2 :voted-for 1
+   :state (atom {:id 1 :role role :leader 1 :current-term 2 :voted-for 1
                  :peers [1] :votes [1]
                  :log [{:index 0 :term 0 :command 0 :config [] :client-id -1 :request-id -1}
                        {:index 1 :term 2 :command 1001 :config [] :client-id -1 :request-id -1}]

@@ -1,8 +1,9 @@
 (ns raft.proof.system-safety
   "Raft's promises for the cluster of raft.proof.node, with the parts around it: a
   node takes a message only when raft.transport/auth-ok? accepts its token, and it
-  can come back at any time from the log on its disk (raft.wal/recover-from-disk),
-  whatever a crash left at the end of the file.
+  can start again at any time from what it saved. That a node which starts has what it
+  saved, whatever a crash did to its files, is
+  raft.proof.disk/a-node-that-starts-has-what-it-saved.
 
     - raft-whole-system-safety: one leader per term, and no two nodes commit
       different entries at an index.
@@ -15,14 +16,12 @@
             [raft.core :as core]
             [raft.server :as server]
             [raft.transport :as transport]
-            [raft.wal :as wal]
             [raft.sm :as sm]
             [raft.proof.model :refer [Entry Message RaftState]]
             [raft.proof.world :as w :refer [Server WorldEvent]]
             [raft.proof.crash :as c :refer [Node Step]]
             [raft.proof.servers :as s]
             [raft.proof.commit-safety :as com]
-            [raft.proof.storage-safety :as stor :refer [WalFrame]]
             [raft.proof.membership :as m :refer [DynAction]]
             [raft.proof.membership-safety :as ms]
             [raft.proof.node :as n]
@@ -55,37 +54,8 @@
 ;; ---------------------------------------------------------------------------
 
 (l/defstruct-model SysAction
-  [[:action DynAction]           ;; what happens; also :wal-recover, at its :node
-   [:auth [:maybe :string]]      ;; the token that came with a delivered message
-   [:wal-bad WalFrame]           ;; the first broken frame at the end of the log file
-   [:wal-junk [:vec WalFrame]]]) ;; and what follows it
-
-(defn pair-frames [a b]
-  [a b])
-(l/defschema pair-frames [[a WalFrame] [b WalFrame]] [:vec WalFrame])
-
-(defn cons-frame [f fs]
-  (into [f] fs))
-(l/defschema cons-frame [[f WalFrame] [fs [:vec WalFrame]]] [:vec WalFrame])
-
-(defn recovered-node
-  "Node `n` started again from its disk: its snapshot, the records of its term and
-  vote, and a broken end."
-  [n bad junk]
-  (let [d (:disk n)
-        term (wal/encode-frame (wal/term-record (:current-term d)))
-        vote (wal/encode-frame (wal/vote-record (:current-term d) (:voted-for d)))
-        state (core/restarted
-                (wal/recover-from-disk d true d (into (pair-frames term vote) (cons-frame bad junk))))]
-    (assoc n :mem state :disk state)))
-(l/defschema recovered-node [[n Node] [bad WalFrame] [junk [:vec WalFrame]]] Node)
-
-(defn recover-nodes [nodes target bad junk]
-  (if (wal/valid-frame? bad)
-    nodes
-    (mapv (fn [n] (if (= (:id (:mem n)) target) (recovered-node n bad junk) n)) nodes)))
-(l/defschema recover-nodes
-  [[nodes [:vec Node]] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]] [:vec Node])
+  [[:action DynAction]          ;; what happens; also :start-again, at its :node
+   [:auth [:maybe :string]]])   ;; the token that came with a delivered message
 
 (defn taken-from? [token auth nodes pick]
   (let [net (s/network nodes)]
@@ -102,7 +72,7 @@
       :deliver (if (taken-from? token (:auth a) nodes (:pick action))
                  (n/cluster-step nodes action)
                  nodes)
-      :wal-recover (recover-nodes nodes (:node action) (:wal-bad a) (:wal-junk a))
+      :start-again (s/restart-nodes nodes (:node action) true)
       (n/cluster-step nodes action))))
 (l/defschema sys-step [[token [:maybe :string]] [nodes [:vec Node]] [a SysAction]] [:vec Node])
 
@@ -116,105 +86,6 @@
 (l/defschema sys-run-cluster
   [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
   [:vec Node])
-
-;; ---------------------------------------------------------------------------
-;; Coming back from the log file is a restart.
-;; ---------------------------------------------------------------------------
-
-(l/deflemma apply-term-vote-self
-  "Replaying a node's own `term-record` and `vote-record` is exact identity on `RaftState`."
-  [[d RaftState]]
-  (= (wal/apply-record (wal/apply-record d (wal/term-record (:current-term d)))
-                       (wal/vote-record (:current-term d) (:voted-for d)))
-     d)
-  {:proof
-   [(l/cases d)
-    (l/simp [wal/apply-record wal/term-record wal/vote-record wal/base-record])]})
-
-(defn pair-records [r1 r2]
-  (into [r1] [r2]))
-(l/defschema pair-records [[r1 stor/WalRecord] [r2 stor/WalRecord]] [:vec stor/WalRecord])
-
-(l/deflemma wal-recover-two-records
-  "Recovering `d` from snapshot `d` + ANY two valid encoded WAL records `r1`, `r2`
-  + arbitrary torn/corrupt tail `bad :: junk` replays `r1` then `r2` and ignores `bad :: junk`."
-  [[d RaftState] [r1 stor/WalRecord] [r2 stor/WalRecord] [bad WalFrame] [junk [:vec WalFrame]]]
-  (l/given [hbad (= (wal/valid-frame? bad) false)]
-    (= (wal/recover-from-disk d true d
-         (into (pair-frames (wal/encode-frame r1) (wal/encode-frame r2))
-               (cons-frame bad junk)))
-       (wal/apply-record (wal/apply-record d r1) r2))
-    {:uses [stor/wal-frame-roundtrip stor/read-valid-prefix-of-valid stor/wal-torn-tail-ignored-lemma]
-     :proof
-     [(l/have hv1 := (And/left (stor/wal-frame-roundtrip r1)))
-      (l/have hr1 := (And/right (stor/wal-frame-roundtrip r1)))
-      (l/have hv2 := (And/left (stor/wal-frame-roundtrip r2)))
-      (l/have hr2 := (And/right (stor/wal-frame-roundtrip r2)))
-      (l/have hpref := (stor/wal-torn-tail-ignored-lemma
-                         (pair-frames (wal/encode-frame r1) (wal/encode-frame r2))
-                         bad junk
-                         (by (l/simp [pair-frames stor/all-valid-frames? hv1 hv2])) hbad))
-      (l/have hall (l/forall [f :in (pair-frames (wal/encode-frame r1) (wal/encode-frame r2))]
-                     (= (wal/valid-frame? f) true))
-        := (fn [f hf] (by (l/unfold pair-frames :at hf)
-                          (l/simp :at hf)
-                          (l/obtain (or h1 h2) := hf)
-                          [(l/rw [h1]) (l/exact hv1)]
-                          [(l/rw [h2]) (l/exact hv2)])))
-      (l/have hrvp := (stor/read-valid-prefix-of-valid _ hall))
-      (l/rw [hrvp] :at hpref)
-      (l/simp [pair-frames hr1 hr2] :at hpref)
-      (l/unfold wal/recover-from-disk wal/replay-frames)
-      (l/simp [pair-frames cons-frame])
-      (l/rw [hpref])
-      (l/unfold wal/replay-records)
-      (l/simp :only [List/foldl])]}))
-
-(l/deflemma wal-recover-term-vote-self
-  "Recovering `d` from snapshot `d` + two valid encoded WAL frames (`term-record`,
-  `vote-record`) + arbitrary torn/corrupt tail `bad :: junk` returns exact `d`."
-  [[d RaftState] [bad WalFrame] [junk [:vec WalFrame]]]
-  (l/given [hbad (= (wal/valid-frame? bad) false)]
-    (= (wal/recover-from-disk d true d
-         (into (pair-frames (wal/encode-frame (wal/term-record (:current-term d)))
-                            (wal/encode-frame (wal/vote-record (:current-term d) (:voted-for d))))
-               (cons-frame bad junk)))
-       d)
-    {:uses [wal-recover-two-records apply-term-vote-self]
-     :proof
-     [(l/rw [(wal-recover-two-records d (wal/term-record (:current-term d))
-                                      (wal/vote-record (:current-term d) (:voted-for d))
-                                      bad junk hbad)])
-      (l/exact (apply-term-vote-self d))]}))
-
-(l/deflemma recovered-is-restarted
-  "Whatever follows the first broken frame, the node starts from what it saved."
-  [[n Node] [bad WalFrame] [junk [:vec WalFrame]]]
-  (l/given [broken (= (wal/valid-frame? bad) false)]
-    (= (recovered-node n bad junk) (c/restart-node n))
-    {:proof
-     [(l/unfold recovered-node)
-      l/dsimp
-      (l/rw [(wal-recover-term-vote-self (:disk n) bad junk broken)])
-      (l/simp [c/restart-node])]}))
-
-(l/deflemma recover-nodes-restart
-  "So the cluster is as it was, or one node started again."
-  [[nodes [:vec Node]] [target :i32] [bad WalFrame] [junk [:vec WalFrame]]]
-  (or (= (recover-nodes nodes target bad junk) nodes)
-      (= (recover-nodes nodes target bad junk) (s/restart-nodes nodes target true)))
-  {:proof
-   [(l/unfold recover-nodes)
-    (l/if [fine (= (wal/valid-frame? bad) true)]
-      (l/simp [fine])
-      [(l/simp :at fine)
-       (l/right)
-       (l/simp :only [fine])
-       (l/rw [ns/restart-nodes-after])
-       (l/simp)
-       (l/intro n _)
-       (l/unfold ns/restarted-after)
-       (l/simp [c/restart-crashed (recovered-is-restarted n bad junk fine)])])]})
 
 (l/deflemma restart-run-inv
   "A restart keeps what raft.proof.node-safety proves about a run."
@@ -266,12 +137,10 @@
         (l/if [takes (= (taken-from? token (:auth a) nodes (:pick (:action a))) true)]
           [(l/simp [deliver takes]) (l/exact acts)]
           [(l/simp [deliver takes]) (l/exact (later _ inv))]))
-      (l/if [recover (= (:kind (:action a)) :wal-recover)]
-        [(l/simp [deliver recover])
-         (l/obtain (or same again) := (recover-nodes-restart nodes (:node (:action a)) (:wal-bad a) (:wal-junk a)))
-         [(l/rw [same]) (l/exact (later _ inv))]
-         [(l/rw [again]) (l/exact (later _ (restart-run-inv universe init cap nodes _ inv)))]]
-        [(l/simp [deliver recover]) (l/exact acts)])]}))
+      (l/if [again (= (:kind (:action a)) :start-again)]
+        [(l/simp [deliver again])
+         (l/exact (later _ (restart-run-inv universe init cap nodes _ inv)))]
+        [(l/simp [deliver again]) (l/exact acts)])]}))
 
 (l/deflemma sys-run-inv
   "It holds after any actions."
@@ -311,8 +180,7 @@
 
 (l/defthm raft-whole-system-safety
   "Whatever arrives with whatever token, in any order and any number of times,
-  whoever times out, crashes, comes back from its log file, joins, leaves or hands
-  its leadership over: no two nodes lead in the same term, and none commits an entry
+  whoever times out, crashes, starts again, joins, leaves or hands its leadership over: no two nodes lead in the same term, and none commits an entry
   that another one has different."
   [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
   (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (count actions) 2147483647)]
@@ -391,7 +259,7 @@
       (l/exact agree)]}))
 
 ;; ---------------------------------------------------------------------------
-;; The election timer, and commands that come back from the log file
+;; The election timer
 ;; ---------------------------------------------------------------------------
 
 (defn handle-keeps-deadline?
@@ -421,69 +289,6 @@
               w/persist-model w/send-model w/reset-deadline-model w/event his])
      (l/have hnot (not (<= (:current-term st) (:term msg))) := (by l/omega))
      (l/simp [hnot])]]}))
-
-;; ---------------------------------------------------------------------------
-;; THEOREM 4: Whole-System Client Deduplication Across Torn-Tail WAL Crash Recovery
-;; ---------------------------------------------------------------------------
-
-(defn client-entry-1 [cid rid cmd]
-  (assoc (core/entry 1 1 cmd) :client-id cid :request-id rid))
-(l/defschema client-entry-1 [[cid :i32] [rid :i32] [cmd :nat]] Entry)
-
-(defn wal-client-crash-recover [cid rid cmd bad junk]
-  (let [s0 (core/new-state 1 [1])
-        e (client-entry-1 cid rid cmd)
-        f1 (wal/encode-frame (wal/entry-record e))
-        f2 (wal/encode-frame (wal/commit-record 1))
-        frames (into [f1 f2] (into [bad] junk))]
-    (wal/recover-from-disk s0 false s0 frames)))
-(l/defschema wal-client-crash-recover
-  [[cid :i32] [rid :i32] [cmd :nat] [bad WalFrame] [junk [:vec WalFrame]]]
-  RaftState)
-
-(l/defthm raft-whole-system-wal-client-dedup
-  "WHOLE-SYSTEM WAL CLIENT DEDUP (Bug #26 end-to-end): persisting a client entry
-  + commit record as binary WAL frames, suffering ANY torn/corrupted tail crash
-  (`bad :: junk`), and recovering via `wal/recover-from-disk` preserves the exact
-  committed `core/client-result` for every non-negative `(cid, rid)`."
-  [[cid :i32] [rid :i32] [cmd :nat] [bad WalFrame] [junk [:vec WalFrame]]]
-  (l/given [
-    hcid (<= 0 cid)
-    hrid (<= 0 rid)
-    hbad (= (wal/valid-frame? bad) false)]
-    (= (core/client-result (wal-client-crash-recover cid rid cmd bad junk) cid rid) cmd)
-    {:uses [stor/wal-frame-roundtrip stor/read-valid-prefix-of-valid stor/wal-append-crash-recovery-lemma stor/wal-commit-client-result-of]
-   :proof
-   [(l/unfold wal-client-crash-recover wal/recover-from-disk)
-    l/dsimp
-    (l/have hbase (= (if (= false true) (core/new-state 1 [1]) (core/new-state 1 [1])) (core/new-state 1 [1]))
-      := (by l/simp))
-    (l/rw [hbase])
-    (l/have f1-ok := (And/left (stor/wal-frame-roundtrip (wal/entry-record (client-entry-1 cid rid cmd)))))
-    (l/have f1-rec := (And/right (stor/wal-frame-roundtrip (wal/entry-record (client-entry-1 cid rid cmd)))))
-    (l/have fs1-ok (= (stor/all-valid-frames? (cons (wal/encode-frame (wal/entry-record (client-entry-1 cid rid cmd))) stor/empty-frames)) true)
-      := (by (l/unfold stor/all-valid-frames? stor/empty-frames) (l/simp [f1-ok])))
-    (l/have hrec := (stor/wal-append-crash-recovery-lemma
-                      (core/new-state 1 [1])
-                      (cons (wal/encode-frame (wal/entry-record (client-entry-1 cid rid cmd))) stor/empty-frames)
-                      (wal/commit-record 1) bad junk fs1-ok hbad))
-    (l/simp :only [stor/empty-frames List/singleton-append List/append-assoc List/append-nil] :at hrec)
-    (l/simp :only [List/singleton-append])
-    (l/rw [hrec])
-    (l/have hall (l/forall [f :in (cons (wal/encode-frame (wal/entry-record (client-entry-1 cid rid cmd))) stor/empty-frames)]
-                   (= (wal/valid-frame? f) true))
-      := (fn [f hf] (by (l/unfold stor/empty-frames :at hf) (l/simp :at hf) (l/rw [hf]) (l/exact f1-ok))))
-    (l/have hrvp := (stor/read-valid-prefix-of-valid _ hall))
-    (l/simp :only [stor/empty-frames] :at hrvp)
-    (l/unfold wal/replay-frames)
-    (l/rw [hrvp])
-    (l/unfold wal/replay-records)
-    (l/simp :only [List/map-cons List/foldl f1-rec])
-    (l/have hmk (= (wal/apply-record (core/new-state 1 [1]) (wal/entry-record (client-entry-1 cid rid cmd)))
-                   (stor/mk-client-entry-state cid rid cmd))
-      := (by (l/unfold stor/mk-client-entry-state client-entry-1) (l/exact rfl)))
-    (l/rw [hmk])
-    (l/exact (stor/wal-commit-client-result-of cid rid cmd hcid hrid))]}))
 
 ;; ---------------------------------------------------------------------------
 ;; Known mistakes
