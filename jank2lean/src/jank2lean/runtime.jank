@@ -1338,10 +1338,23 @@
 (def soundness-map-eq-msg
   "soundness: equality on a value that contains a map (a nested map, or a struct with a map field) is not modeled: jank map equality ignores entry order, the model's association lists do not")
 
+(defn fn-type?
+  "Whether the Lean type `t` is a function's: it has an arrow outside of parentheses."
+  [t]
+  (let [bare (if (and (string? t) (str/starts-with? t "(") (str/ends-with? t ")"))
+               (subs t 1 (dec (count t)))
+               t)
+        parts (when (string? bare) (str/split bare #" → "))
+        closed? (fn [part]
+                  (= (count (filter (fn [c] (= c \()) part))
+                     (count (filter (fn [c] (= c \))) part))))]
+    (boolean (some (fn [n] (closed? (str/join " → " (take n parts))))
+                   (range 1 (count parts))))))
+
 (defn option-type?
   "True when Lean type string `t` is an `Option ...` from schema `[:maybe T]`."
   [t]
-  (and (string? t) (str/starts-with? t "Option ")))
+  (and (string? t) (str/starts-with? t "Option ") (not (fn-type? t))))
 
 (defn option-inner
   "Inner Lean type string of `Option T`."
@@ -2078,6 +2091,9 @@
      (and (seq? f) (or (= (name (first f)) "fn") (= (name (first f)) "fn*")))
        (or (eta-fn-value->lean f env)
            (fn->lean (rest f) env param-types ret-of))
+     ;; :k is (fn [x] (:k x)).
+     (and (keyword? f) (contains? (deref schema/structs) (first param-types)))
+       (fn->lean `([~'item] (~f ~'item)) env param-types ret-of)
      :else nil)))
 
 (defn vector-type
@@ -2530,6 +2546,7 @@
                     (symbol? x) (get (:local-types env) (name x))
                     :else (infer-type x env))]
     (cond
+      (and (nil? x) (option-type? ty)) "none"
       (and any? (literal? x)) (jank-val-literal x)
       (and any? (vector? x))
         (str "(JankVal.vvec [" (join-str ", " (map (fn [y] (arg->lean y env ty)) x)) "])")
@@ -2999,6 +3016,15 @@
             (let [t (infer-type (first args) env)] (if (= "String" t) "List Char" t))
           (or (= opn "first") (= opn "second") (= opn "last"))
             (item-type (infer-type (first args) env) opn)
+          ;; (map :k xs) is a list of what the field holds.
+          (and (or (= opn "map") (= opn "mapv")) (keyword? (first args)))
+            (let [item (gensym "item")
+                  env2 (assoc env
+                              :bound (conj (:bound env) item)
+                              :local-types (assoc (:local-types env) (name item)
+                                                  (list-element-type (infer-type (second args) env))))]
+              (when-let [t (infer-type `(~(first args) ~item) env2)]
+                (str "List " (schema/paren-type t))))
           (and (or (= opn "map") (= opn "mapv"))
                (fn-value-ret-type (first args) env 1))
             (str "List " (let [t (fn-value-ret-type (first args) env 1)]
@@ -6634,6 +6660,9 @@
           (or (when k (schema/lean-ret-hint k (count elems)))
               (when-let [literal (core-fn-literal f (count elems) env)]
                 (ir-fn-result-type literal elem env))))
+      ;; An argument of the function around it.
+      (= kind "local_reference")
+        (fn-value-ret-type (symbol (get f "name")) env (count elems))
       (= kind "function")
         (let [arity (first (get f "arities"))
               params (get arity "params")]
@@ -6918,6 +6947,8 @@
                         (when fq
                           (schema/lean-param-hint-at
                             (resolved-key (symbol (str fq)) (:ns env)) 0 nil 2)))
+                      (when (= (get (first args) "kind") "local_reference")
+                        (ir-fn-result-type (first args) [nil nil] env))
                       (reduced-from (second args) env))
                   (list-element-type (ir-type (second args) env)))
               (or (= opn "rest") (= opn "seq") (= opn "next"))
@@ -6980,7 +7011,8 @@
     (or (= (get e "kind") "primitive_literal") (= (get e "kind") "cpp_literal"))
       (let [d (get e "data")] (when (map? d) (map-value-type d)))
     (= (get e "kind") "cpp_conversion") (ir-map-value-type (get e "value") env)
-    :else (lean-map-value-type (ir-type e env))))
+    :else (let [t (ir-type e env)]
+            (lean-map-value-type (or (option-inner t) t)))))
 
 
 (defn ir-field-name [e]
@@ -7241,6 +7273,11 @@
                                     pairs))
                      "] : " mt ")"))
             :else (map-form->lean (get v "form") env expected)))
+      ;; A function by its name. Its type in `env` is what it returns; one without
+      ;; parameters is a value in Lean, which the case below makes a function.
+      (and (= kind "var_deref") (fn-type? expected)
+           (not (re-find #"^\(?Unit → " expected)))
+        (ir-expr->lean v (dissoc env :expect))
       :else (let [ty (ir-nonlit-type v env)
                   s (ir-expr->lean v (if expected (assoc env :expect expected) env))]
               (cond
@@ -7623,7 +7660,12 @@
                    (ir-expr->lean target (dissoc env :expect)) ") "
                    (default-for-type ft-s) ")"))
           :else
-            (str "(jank_get " (ir-expr->lean target (dissoc env :expect)) " "
+            (str "(jank_get "
+                 ;; (get nil k d) is d.
+                 (if (option-type? target-t)
+                   (str "(Option.getD " (ir-expr->lean target (dissoc env :expect)) " [])")
+                   (ir-expr->lean target (dissoc env :expect)))
+                 " "
                  (ir-expr->lean (second args) env) " "
                  (if (>= (count args) 3)
                    (let [d (nth args 2)
@@ -10310,7 +10352,9 @@
           (ir-fn->lean e env)
 
         (or (= kind "vector") (= kind "list"))
-          (ir-vector->lean e env (or (:expect env) (:ret env)))
+          (if (= (:expect env) "JankVal")
+            (ir-value->lean e (dissoc env :expect) "JankVal")
+            (ir-vector->lean e env (or (:expect env) (:ret env))))
         (= kind "map")
           (ir-value->lean e (dissoc env :expect) (:expect env))
 
