@@ -72,16 +72,18 @@ extern \"C\" long db_delete_file(const char* path) {
 (defn files-path [dir]
   (str dir "/files"))
 
+(defn told
+  "What the file `files` says of `state`."
+  [state]
+  {:flushed (:flushed state)
+   :oldest (:oldest state)
+   :next-id (:next-id state)
+   :runs (mapv (fn [run] [(:id run) (:at run) (:size run) (:newest run)]) (:runs state))})
+
 (defn save-files!
   "From now on the files of `state` are those that count."
   [dir state]
-  (durable/replace! (files-path dir)
-                    (bin/encode-frame
-                      {:flushed (:flushed state)
-                       :oldest (:oldest state)
-                       :next-id (:next-id state)
-                       :runs (mapv (fn [run] [(:id run) (:at run) (:size run) (:newest run)])
-                                   (:runs state))})))
+  (durable/replace! (files-path dir) (bin/encode-frame (told state))))
 
 (defn read-run!
   "The file number `id` in `dir`, whose index has `size` bytes from `at` on."
@@ -263,7 +265,7 @@ extern \"C\" long db_delete_file(const char* path) {
   [recent from end]
   (let [near (filter (fn [key] (and (not (neg? (compare key from))) (before-key? key end)))
                      (keys recent))]
-    (reduce (fn [rows key] (reduce conj rows (get recent key))) [] (sort near))))
+    (reduce (fn [rows key] (reduce conj rows (get recent key []))) [] (sort near))))
 
 (defn part!
   "The rows in memory and in `runs` from the key `from` on and before `end`, in order, as
@@ -371,21 +373,35 @@ extern \"C\" long db_delete_file(const char* path) {
     (durable/sync-dir! dir)
     {:id id :at at :size size :newest newest :index (:index file)}))
 
+(defn write-run!
+  "`rows`, which are in order, in a new file of `dir` as the run number `id`. It is on the
+  disk, and so is its name."
+  [dir id rows newest]
+  (new-run! dir (file/add! (file/new-file (run-path dir id)) rows) id newest))
+
+(defn all-flushed
+  "`state` when all that was applied is in files."
+  [state]
+  (assoc state :flushed (:applied state)))
+
+(defn with-memory-in-a-run
+  "`state` when the rows in memory are in the new file of `run`."
+  [state run]
+  (assoc (all-flushed state)
+         :recent {}
+         :recent-size 0
+         :runs (into [run] (:runs state))))
+
 (defn flush!
   "Have all rows in files."
   [engine]
   (let [id (new-id! engine)
         state (deref (:state engine))
-        rows (recent-rows (:recent state) "" nil)
-        saved (assoc state :flushed (:applied state))]
+        rows (recent-rows (:recent state) "" nil)]
     (if (empty? rows)
-      (use-files! engine saved)
-      (let [file (file/add! (file/new-file (run-path (:dir engine) id)) rows)
-            run (new-run! (:dir engine) file id (:applied state))]
-        (use-files! engine (assoc saved
-                                  :recent {}
-                                  :recent-size 0
-                                  :runs (into [run] (:runs state))))))))
+      (use-files! engine (all-flushed state))
+      (let [run (write-run! (:dir engine) id rows (:applied state))]
+        (use-files! engine (with-memory-in-a-run state run))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Merging
@@ -450,7 +466,7 @@ extern \"C\" long db_delete_file(const char* path) {
         out (:out r)]
     (if (empty? out)
       [m rows]
-      [(assoc m :newer-rows (:a r) :older-rows (:b r) :previous (peek out))
+      [(assoc m :newer-rows (:a r) :older-rows (:b r) :previous (last out))
        (into rows (rows/without-old [] out (:previous m) (:oldest m) (:no-older m)))])))
 
 (defn merge-some!

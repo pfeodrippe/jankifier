@@ -33,8 +33,13 @@ locked() {
     my $rc = system(@ARGV); exit($rc == -1 ? 1 : $rc >> 8)' "$@"
 }
 
-if [ $# -gt 0 ] && ! locked "$lake" build --no-build "$@" > /dev/null 2>&1; then
-  say "building $*"
-  locked "$lake" build "$@" >&2 || die "Lake couldn't build $*"
+# Lean comes with its own modules (Std...) built.
+modules=()
+for module in "$@"; do
+  [ -f "$lean/lib/lean/${module//.//}.olean" ] || modules+=("$module")
+done
+if [ ${#modules[@]} -gt 0 ] && ! locked "$lake" build --no-build "${modules[@]}" > /dev/null 2>&1; then
+  say "building ${modules[*]}"
+  locked "$lake" build "${modules[@]}" >&2 || die "Lake couldn't build ${modules[*]}"
 fi
 locked "$lake" env printenv LEAN_PATH

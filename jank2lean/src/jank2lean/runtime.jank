@@ -2057,10 +2057,32 @@
                 (contains? (deref schema/adts) ty))) (str "(default : " ty ")")
     :else "0"))
 
+(declare of-two-kinds? infer-type strip-outer-parens)
+
+(defn pair-form-type
+  "The type of [a b] in a statement, when it can only be a pair: a list has no items of two kinds."
+  [xs env]
+  (when (= 2 (count xs))
+    (let [known (fn [x]
+                  (let [t (cond
+                            (symbol? x) (get (:local-types env) (name x))
+                            (seq? x) (infer-type x env)
+                            (coll? x) nil
+                            :else (collection-form-type x))]
+                    ;; Int32 is what is said of anything that isn't known.
+                    (when-not (and (= t "Int32") (not (number? x))) t)))
+          a (known (first xs))
+          b (known (second xs))]
+      (when (of-two-kinds? a b)
+        (str "(" (strip-outer-parens a) " × " (strip-outer-parens b) ")")))))
+
 (defn vector-form->lean
   ([forms env] (vector-form->lean forms env nil))
   ([forms env expected]
-   (let [xs (vec forms)]
+   (let [xs (vec forms)
+         expected (if (and expected (or (pair-type? expected) (str/starts-with? expected "List ")))
+                    expected
+                    (or (pair-form-type xs env) expected))]
      (if (and expected (pair-type? expected) (= 2 (count xs)))
        (str "(" (expr->lean (first xs) env (pair-component-type expected 0))
             ", " (expr->lean (second xs) env (pair-component-type expected 1)) ")")
@@ -2251,11 +2273,28 @@
         (when-let [key (resolved-key f (:ns env))]
           (schema/lean-ret-hint key arity))))))
 
+(def core-fns-as-values
+  "Functions of clojure.core that a statement can name as a value: (map first pairs)."
+  #{"first" "second" "last" "rest" "count" "conj" "cons" "concat" "into" "vector" "str" "not"
+    "get" "nth" "reverse" "sort" "keys" "vals" "vec" "compare" "=" "not=" "<" "<=" ">" ">="
+    "some?" "nil?" "neg?" "pos?" "empty?"})
+
+(defn core-fn-literal-form
+  "The `f` of clojure.core, named as a value, as a literal function of `n` arguments."
+  [f env n]
+  (when (and (symbol? f) (not (contains-sym? f (:bound env)))
+             (= (resolved-key f (:ns env)) (str "clojure.core/" (name f)))
+             (contains? core-fns-as-values (name f)))
+    (let [params (mapv (fn [i] (symbol (str "x" i))) (range n))]
+      `(~'fn ~params (~(symbol (name f)) ~@params)))))
+
 (defn applied-type
   "The type of what `f` gives for arguments of the types `elems`: a function with a schema,
   or a literal one, (fn [x] …), by its body."
   [f env elems]
   (or (fn-value-ret-type f env (count elems))
+      (when-let [literal (core-fn-literal-form f env (count elems))]
+        (applied-type literal env elems))
       (when (and (seq? f) (= 3 (count f)) (symbol? (first f)) (contains? #{"fn" "fn*"} (name (first f)))
                  (vector? (second f)) (every? symbol? (second f)) (= (count elems) (count (second f)))
                  (every? some? elems))
@@ -2275,7 +2314,10 @@
      (symbol? f) (or (when (contains-sym? f (:bound env)) (lean-ident (name f)))
                      (when (contains? arithmetic-fns (name f)) (arithmetic-fn->lean f env param-types))
                      (known-fn->lean (name f))
-                     (model-fn-value->lean f env (when param-types (count param-types))))
+                     (model-fn-value->lean f env (when param-types (count param-types)))
+                     (when (and param-types (every? some? param-types))
+                       (when-let [literal (core-fn-literal-form f env (count param-types))]
+                         (fn->lean (rest literal) env param-types ret-of))))
      (and (seq? f) (or (= (name (first f)) "fn") (= (name (first f)) "fn*")))
        (or (eta-fn-value->lean f env)
            (fn->lean (rest f) env param-types ret-of))
@@ -2401,7 +2443,9 @@
   "The functions on collections that a statement may use."
   #{"count" "nth" "conj" "first" "second" "last" "vec" "rest" "next" "seq" "empty?" "get" "contains?"
     "contains" "map" "filter" "reduce" "fold" "mapv" "filterv" "foldl" "assoc" "dissoc" "update"
-    "into" "take" "drop" "concat" "mapcat" "remove" "reverse"})
+    "into" "take" "drop" "concat" "mapcat" "remove" "reverse" "sort" "keys" "vals"})
+
+(declare source-struct-field-type)
 
 (defn collection-op->lean [op args env]
   (let [a (first args)
@@ -2446,6 +2490,9 @@
       (= op "first") (str "((" (expr->lean a env) ").head?.getD jank_absent)")
       (= op "second") (str "(" (expr->lean a env) ".getD 1 jank_absent)")
       (= op "reverse") (str "(" (expr->lean a env) ").reverse")
+      (= op "sort") (str "(jank_sort " (expr->lean a env) ")")
+      (= op "keys") (str "(List.map Prod.fst " (expr->lean a env) ")")
+      (= op "vals") (str "(List.map Prod.snd " (expr->lean a env) ")")
       (= op "last") (str "((" (expr->lean a env) ").getLast?.getD jank_absent)")
       (= op "vec") (if (= "String" (infer-type a env))
                      (str "(String.toList " (expr->lean a env) ")")
@@ -2518,7 +2565,7 @@
                  (join-str ", "
                            (map (fn [[k v]]
                                   (str (lean-ident (name k)) " := "
-                                       (expr->lean v env)))
+                                       (arg->lean v env (source-struct-field-type a (name k) env))))
                                 pairs))
                  " })"))
           (let [ty (infer-type a env)
@@ -3180,6 +3227,7 @@
 (defn infer-type [e env]
   (cond
     (nil? e) (if (= (:ret env) "Prop") "Prop" "Int32")
+    (and (vector? e) (pair-form-type e env)) (pair-form-type e env)
     ;; [(f …) …]: a list of what the first call returns. [x …]: of what x is.
     (and (vector? e) (or (seq? (first e))
                          (and (symbol? (first e)) (contains-sym? (first e) (:bound env)))))
@@ -3297,8 +3345,12 @@
           (or (= opn "map") (= opn "filter")
               (= opn "mapv") (= opn "filterv") (= opn "remove")
               (= opn "take") (= opn "drop")) (seq-type (infer-type (second args) env))
-          (or (= opn "reverse") (= opn "seq") (= opn "rest") (= opn "next"))
+          (or (= opn "reverse") (= opn "seq") (= opn "rest") (= opn "next") (= opn "sort"))
             (seq-type (infer-type (first args) env))
+          (= opn "keys")
+            (when-let [t (lean-map-key-type (infer-type (first args) env))] (list-of t))
+          (= opn "vals")
+            (when-let [t (lean-map-value-type (infer-type (first args) env))] (list-of t))
           (= opn "mapcat")
             (seq-type (applied-type (first args) env [(list-element-type (infer-type (second args) env))]))
           (or (= opn "reduce") (= opn "fold"))
@@ -7044,14 +7096,17 @@
             ;; (Named after the namespace that refers it.)
             (resolved-key (symbol (str (get f "qualified_name"))) (:ns env)))]
     (when (and q (str/starts-with? q "clojure.core/"))
-      (let [params (mapv (fn [i] (symbol (str "jank_x" i))) (range n))]
+      (let [params (mapv (fn [i] (symbol (str "jank_x" i))) (range n))
+            args (mapv (fn [p] {"kind" "local_reference" "name" p "form" p}) params)]
         {"kind" "function"
          "arities" [{"params" params
                      "body" {"kind" "do_"
-                             "body" [{"kind" "call"
-                                      "source" (assoc f "form" (symbol q))
-                                      "form" (cons (symbol q) params)
-                                      "args" (mapv (fn [p] {"kind" "local_reference" "name" p "form" p}) params)}]}}]}))))
+                             "body" [(if (= q "clojure.core/vector")
+                                       {"kind" "vector" "form" params "items" args}
+                                       {"kind" "call"
+                                        "source" (assoc f "form" (symbol q))
+                                        "form" (cons (symbol q) params)
+                                        "args" args})]}}]}))))
 
 (defn ir-fn-result-type
   "The type of (f x) for x of type `elem`, or of (f x y) for a vector of types, where f is
@@ -7166,6 +7221,17 @@
         (mapv (fn [a] (if (any? a) {"kind" "as_number" "value" a} a)) args)
       :else args)))
 
+(defn of-two-kinds?
+  "Whether no list has items of both Lean types, as far as they are known: [a b] is a pair then."
+  [a b]
+  (let [number #{"Int" "Int32" "Nat"}
+        inside (fn [t] (if (option-type? t) (option-inner t) t))]
+    (boolean (and a b (not= a b)
+                  (not (and (contains? number a) (contains? number b)))
+                  (not= (inside a) (inside b))
+                  (not (contains? #{a b} "JankVal"))
+                  (not (contains? #{a b} "Prop"))))))
+
 (defn ir-type [e env]
   (cond
     (not (map? e)) nil
@@ -7191,7 +7257,10 @@
     (= (get e "kind") "vector")
       (let [items (vec (or (get e "items") []))]
         (cond
-          (and (:pair-vec? env) (= 2 (count items)))
+          (and (= 2 (count items))
+               (or (:pair-vec? env)
+                   (of-two-kinds? (ir-type (first items) (dissoc env :expect))
+                                  (ir-type (second items) (dissoc env :expect)))))
             (str "(" (or (ir-type (first items) (dissoc env :pair-vec?)) "Int32")
                  " × " (or (ir-type (second items) (dissoc env :pair-vec?)) "Int32") ")")
           (seq items)
@@ -7485,7 +7554,8 @@
       (ir-expr->lean k env))))
 
 (defn ir-vector->lean [e env expected]
-  (let [items (vec (or (get e "items") []))]
+  (let [items (vec (or (get e "items") []))
+        expected (or expected (let [t (ir-type e env)] (when (pair-type? t) t)))]
     (if (and expected (pair-type? expected) (= 2 (count items)))
       (str "(" (ir-value->lean (first items) (dissoc env :expect) (pair-component-type expected 0))
            ", " (ir-value->lean (second items) (dissoc env :expect) (pair-component-type expected 1)) ")")
@@ -7786,8 +7856,8 @@
                 :else s)))))
 
 (defn env-struct-type [e env]
-  (when (symbol? e)
-    (let [ty (get (:local-types env) (name e))]
+  (when (or (symbol? e) (seq? e))
+    (let [ty (if (symbol? e) (get (:local-types env) (name e)) (infer-type e env))]
       (when (and ty (contains? (deref schema/structs) ty)) ty))))
 
 (defn ir-unary-op->lean [e env]
@@ -8079,7 +8149,8 @@
       (let [n (first args)
             nt (ir-type n env)
             ns (ir-expr->lean n env)
-            nn (cond (= nt "Nat") ns
+            nn (cond (integer? (get n "data")) (str (max 0 (get n "data")))
+                     (= nt "Nat") ns
                      (= nt "Int") (str "(" ns ").toNat")
                      :else (str "(" ns ").toInt.toNat"))]
         (str "(List." op " " nn " " (ir-expr->lean (second args) env) ")"))
@@ -8128,9 +8199,12 @@
             acc (if (>= (count args) 3)
                   (or (accumulator-type (first args) (second args) env) (:expect env))
                   elem)
-            acc (if (and (>= (count args) 3) (ir-arithmetic-fn? (first args) env))
-                  (sum-type acc (ir-num-lit? (second args)) elem)
-                  acc)]
+            literal? (and (>= (count args) 3) (ir-num-lit? (second args)))
+            acc (cond
+                  (and (>= (count args) 3) (ir-arithmetic-fn? (first args) env)) (sum-type acc literal? elem)
+                  ;; A number to start with is of the type that the place wants.
+                  (and literal? (contains? #{"Int" "Nat"} (:expect env))) (:expect env)
+                  :else acc)]
         (if-let [f (ir-fn-value->lean (first args) env [acc elem])]
           (if (>= (count args) 3)
             (str "(List.foldl " f " " (ir-value->lean (second args) (dissoc env :expect) acc) " "
@@ -12232,13 +12306,18 @@
          (term->lean body env2) ")")))
 
 (defn claimed-types
-  "The types of what `stmt` is for all of, in order."
+  "The types of what `stmt` is for all of, in order. A nil is for a fact: that a number is in
+  its type's range, or that something is in its collection."
   [stmt env]
   (loop [s stmt types []]
     (if (and (seq? s) (symbol? (first s)) (= "forall" (name (first s))) (vector? (second s)))
       (recur (last s)
-             (into types (map (fn [[_ kind ty]] (when (= kind :type) (binder-type ty env)))
-                              (binder-triples (second s)))))
+             (into types (mapcat (fn [[_ kind ty]]
+                                   (cond
+                                     (not= kind :type) [nil nil]
+                                     (and (keyword? ty) (get schema/width-ranges ty)) [(binder-type ty env) nil]
+                                     :else [(binder-type ty env)]))
+                                 (binder-triples (second s)))))
       types)))
 
 (defn term-args->lean
@@ -14216,6 +14295,7 @@
        "  match m with\n"
        "  | [] => d\n"
        "  | (k', v') :: rest => if k' == k then v' else jank_get rest k d\n\n"
+       "@[simp] theorem jank_get_nil [BEq α] (k : α) (d : β) : jank_get ([] : List (α × β)) k d = d := rfl\n"
        "/-- What is found of `j` after `k` got `v`, or `d`. -/\n"
        "theorem jank_get_assoc [BEq α] [LawfulBEq α] [DecidableEq α] (m : List (α × β)) (k j : α) (v d : β) :\n"
        "    jank_get (jank_assoc m k v) j d = if j = k then v else jank_get m j d := by\n"
@@ -14942,6 +15022,8 @@
        "  | .error _ => False\n"
        "@[simp] theorem jank_returns_ok {ε β σ : Type} (b : β) (s : σ) (P : β → σ → Prop) :\n"
        "    jank_returns (ε := ε) (.ok (b, s)) P = P b s := rfl\n"
+       "@[simp] theorem jank_returns_ok_both {ε β σ : Type} (x : β × σ) (P : β → σ → Prop) :\n"
+       "    jank_returns (ε := ε) (.ok x) P = P x.1 x.2 := rfl\n"
        "@[simp] theorem jank_returns_error {ε β σ : Type} (e : ε × σ) (P : β → σ → Prop) :\n"
        "    jank_returns (.error e) P = False := rfl\n"
        "instance {ε β σ : Type} (x : Except (ε × σ) (β × σ)) (P : β → σ → Prop)\n"
@@ -14987,6 +15069,9 @@
        "  | .ok (b, _) => b\n"
        "  | .error e => jank_unknown \"the value of a call that throws\" e dflt\n\n"
        "attribute [irreducible] jank_fuel_loop\n\n"
+       ;; To use a hypothesis Lean opens it, to see if it is a function: of jank_returns that
+       ;; would compute the whole call. Its theorems above say what it means.
+       "attribute [irreducible] jank_returns\n\n"
        "def jank_reduce (f : Int32 → Int32 → Int32) : List Int32 → Int32\n"
        "  | [] => 0\n"
        "  | x :: xs => List.foldl f x xs\n\n"

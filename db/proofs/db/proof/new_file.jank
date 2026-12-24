@@ -1,0 +1,521 @@
+;; Writing a file of rows, block after block.
+(ns db.proof.new-file
+  "A file has all rows that were added to it, and its index says where each block is."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [db.engine :as engine]
+            [db.file :as file]
+            [db.proof.blocks :as blocks]
+            [db.proof.disk :as disk :refer [Disk Fate Files]]
+            [db.proof.file :as pf]
+            [db.proof.reading :as pg :refer [Run State KeptBlocks Engine Merge FileState where-it-is? fits-in-a-block?]]
+            [db.proof.rows :as pr :refer [Row]]
+            [db.rows :as rows]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.string :as String]
+            [raft.bin :as bin]
+            [raft.durable :as durable]
+            [raft.proof.bytes :as bytes]))
+
+(l/defschema db.file/index-row [[rows [:vec Row]] [at :i64] [size :i64]] Row)
+(l/defschema db.file/new-file [[path :string]] FileState)
+(l/defschema db.file/with-block [[file FileState] [rows [:vec Row]] [block :string]] FileState)
+(l/defschema db.file/max-write [] :i64)
+(l/defschema db.file/max-size [] :i64)
+(l/defschema db.file/max-block [] :i64)
+(l/defschema db.file/write! [[file FileState] [data :string]] :nil)
+(l/defschema db.file/add! [[file FileState] [rows [:vec Row]]] FileState)
+
+;; ---------------------------------------------------------------------------
+;; Bytes that stay where they are
+;; ---------------------------------------------------------------------------
+
+(l/deflean drop-from-both "List.drop_append")
+
+(l/deflemma it-is-at
+  [[data [:vec :char]] [p :nat] [s :string]]
+  (l/given [fits (<= (+ p (count s)) (count data))
+            here (= (take (count s) (drop p data)) (vec s))]
+    (bytes/at? (disk/text-of data) p s))
+  {:proof [(l/refine [(by (l/simp) l/omega) ?_])
+           (l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs here])]})
+
+(l/deflemma what-comes-behind-changes-nothing
+  [[data [:vec :char]] [more [:vec :char]] [p :nat] [s :string]]
+  (l/given [there (bytes/at? (disk/text-of data) p s)]
+    (bytes/at? (disk/text-of (into data more)) p s))
+  {:proof [(l/have fits := (And/left there))
+           (l/have is := (bytes/at-as-lists _ _ _ there))
+           (l/simp :at [fits is])
+           (l/apply it-is-at)
+           [(l/simp) l/omega]
+           [(l/rw [drop-from-both List/take-from-both])
+            (l/simp [is])
+            l/omega]]})
+
+(l/deflemma the-new-one-is-at-the-end
+  [[data [:vec :char]] [s :string]]
+  (bytes/at? (disk/text-of (into data (vec s))) (count data) s)
+  {:proof [(l/apply it-is-at)
+           (l/all-goals (l/simp [(<- String/length-toList)]))]})
+
+;; ---------------------------------------------------------------------------
+;; One more block
+;; ---------------------------------------------------------------------------
+
+(l/deflean nothing-or-one-at-the-end "List.eq_nil_or_concat")
+
+(l/deflemma the-last-row-ends-it
+  [[rows [:vec Row]] [at :i64] [size :i64]]
+  (l/given [some-rows (not= rows [])
+            ordered (pr/in-order? rows)]
+    (blocks/ends-with? rows (file/index-row rows at size)))
+  {:proof [(l/rcases (nothing-or-one-at-the-end rows) [none [others [z is]]])
+           [(l/exact (lean/absurd none some-rows))]
+           [(l/subst is)
+            (l/simp [pr/in-order?] :at ordered)
+            (l/refine [z ?_ ?_ ?_])
+            [(l/simp)]
+            [(l/simp [blocks/same-place? file/index-row])]
+            [(l/intro x x-in)
+             (l/simp :at x-in)
+             l/grind]]]})
+
+(l/deflemma the-index-says-it
+  "The row of an index gives back where the block starts and how long it is."
+  [[rows [:vec Row]] [at :i64] [size :i64]]
+  (and (= (file/block-at (file/index-row rows at size)) at)
+       (= (file/block-size (file/index-row rows at size)) size))
+  {:proof [(l/have long-1 := (bytes/an-i64-takes-8 at (by l/omega)))
+           (l/have long-2 := (bytes/an-i64-takes-8 size (by l/omega)))
+           (l/have small (< (count (str (bin/i64-bytes at) (bin/i64-bytes size))) 2147483648)
+             :by [(l/simp [long-1 long-2])])
+           (l/obtain [is-at is-size] := (bytes/at-one-after-the-other _ _ _ _ (bytes/all-is-there (str (bin/i64-bytes at) (bin/i64-bytes size)))))
+           (l/rw [long-1] :at is-size)
+           (l/simp :only [file/block-at file/block-size file/index-row])
+           (l/exact [(bytes/an-i64-is-read-back _ 0 at (by l/omega) small is-at)
+                     (bytes/an-i64-is-read-back _ 8 size (by l/omega) small is-size)])]})
+
+(l/defprop right-file?
+  "Whether `file` says what is written: `data`, which has `blocks` where the index says."
+  [[file FileState] [data [:vec :char]] [blocks [:vec [:vec Row]]]]
+  (and (= (:size file) (l/int (count data)))
+       (= (count (:index file)) (count blocks))
+       (l/forall [n :nat]
+         (l/=> (< n (count blocks)) (where-it-is? data (nth (:index file) n) (nth blocks n))))))
+
+(l/deflemma a-block-stays
+  [[data [:vec :char]] [more [:vec :char]] [entry Row] [rows [:vec Row]]]
+  (l/given [there (where-it-is? data entry rows)]
+    (where-it-is? (into data more) entry rows))
+  {:proof [(l/obtain [at [at-is size-is it-is others]] := there)
+           (l/exact [at at-is size-is (what-comes-behind-changes-nothing _ more _ _ it-is) others])]})
+
+(l/deflemma one-more-block
+  [[file FileState] [data [:vec :char]] [blocks [:vec [:vec Row]]] [rows [:vec Row]]]
+  (l/given [right (right-file? file data blocks)
+            fit (fits-in-a-block? rows)
+            some-rows (not= rows [])
+            ordered (pr/in-order? rows)
+            small (< (+ (count data) (count (file/block-bytes rows))) 9223372036854775808)]
+    (right-file? (file/with-block file rows (file/block-bytes rows))
+                 (into data (vec (file/block-bytes rows)))
+                 (conj blocks rows)))
+  {:proof [(l/obtain [size-is as-many each] := right)
+           (l/refine [(by (l/simp [file/with-block size-is String/length-toList])) (by (l/simp [file/with-block as-many])) (fn [n there] ?_)])
+           (l/simp :only [List/nth-by-lookup] :at each)
+           (l/simp [file/with-block])
+           (l/if [old (< n (count blocks))]
+             [(l/have before := (a-block-stays _ (vec (file/block-bytes rows)) _ _ (each n old)))
+              (l/simp [as-many old] :at before)
+              (l/simp [List/lookup-in-first-list as-many old])
+              (l/exact before)]
+             [(l/have last-one (= n (count blocks)) :by [(l/simp :at there) l/omega])
+              (l/subst last-one)
+              (l/obtain [at-is size-is-2] := (the-index-says-it rows (count data) (by l/omega) (count (file/block-bytes rows)) (by l/omega)))
+              (l/simp [as-many size-is])
+              (l/exact [(count data) at-is size-is-2 (the-new-one-is-at-the-end data _) fit
+                        (the-last-row-ends-it rows (count data) (by l/omega) (count (file/block-bytes rows)) (by l/omega) some-rows ordered)])])]})
+
+(l/defspec with-parts
+  "`file` with a block for each of `parts`."
+  [[file FileState] [parts [:vec [:vec Row]]]] FileState
+  (reduce (fn [f rows] (file/with-block f rows (file/block-bytes rows))) file parts))
+
+(l/defspec bytes-of-parts [[parts [:vec [:vec Row]]]] :string
+  (apply str (mapv file/block-bytes parts)))
+
+(l/deflemma the-first-part-and-the-rest [[rows [:vec Row]] [parts [:vec [:vec Row]]]]
+  (= (bytes-of-parts (cons rows parts)) (str (file/block-bytes rows) (bytes-of-parts parts)))
+  {:proof [(l/simp [bytes-of-parts])]})
+
+(l/defprop good-part?
+  "Rows that can be a block: some, in order, and not too many."
+  [[rows [:vec Row]]]
+  (and (fits-in-a-block? rows) (not= rows []) (pr/in-order? rows)))
+
+(l/deflemma all-the-parts
+  [[parts [:vec [:vec Row]]] [file FileState] [data [:vec :char]] [blocks [:vec [:vec Row]]]]
+  (l/given [right (right-file? file data blocks)
+            good (l/forall [rows :in parts] (good-part? rows))
+            small (< (+ (count data) (count (bytes-of-parts parts))) 9223372036854775808)]
+    (and (right-file? (with-parts file parts) (into data (vec (bytes-of-parts parts))) (into blocks parts))
+         (= (:path (with-parts file parts)) (:path file))))
+  {:proof [(l/induction parts :generalizing [file data blocks] :ih ih
+             [] [(l/simp [with-parts bytes-of-parts])
+                 (l/exact right)]
+             [rows & more]
+             [(l/rw [the-first-part-and-the-rest])
+              (l/simp :only [the-first-part-and-the-rest String/length-append] :at small)
+              (l/obtain [fit some-rows ordered] := (good rows List/first-is-in))
+              (l/have one := (one-more-block file data blocks rows right fit some-rows ordered (by l/omega)))
+              (l/have rest := (ih _ _ _ one (fn [r in] (good r (List/in-rest _ in)))
+                                  (by (l/simp [String/length-toList]) l/omega)))
+              (l/simp [with-parts file/with-block String/toList-append] :at [rest ⊢])
+              (l/exact rest)])]})
+
+;; ---------------------------------------------------------------------------
+;; On the disk
+;; ---------------------------------------------------------------------------
+
+(l/defprop written-so-far?
+  "Whether the disk has `file` with `blocks`. One without any isn't there yet."
+  [[d Disk] [file FileState] [data [:vec :char]] [blocks [:vec [:vec Row]]]]
+  (and (right-file? file data blocks)
+       (l/iff (= data []) (= blocks []))
+       (or (= data []) (disk/here? d (:path file) [(l/some-val data)]))))
+
+(l/deflemma too-large
+  "`write!` throws before it writes anything."
+  [[w :world] [file FileState] [more :string]]
+  (l/given [large (or (> (l/int (count more)) (file/max-write)) (> (:size file) (file/max-size)))]
+    (and (= (l/after w (file/write! file more)) w)
+         (not (l/returns? w (file/write! file more)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [long (> (l/int (count more)) (file/max-write))]
+             [(l/simp [file/write! long])]
+             [(l/have long-file (> (:size file) (file/max-size)) :by [l/omega])
+              (l/simp [file/write! long long-file])])]})
+
+(l/deflemma not-too-large
+  [[w :world] [file FileState] [more :string]]
+  (l/given [small (<= (l/int (count more)) (file/max-write))
+            small-file (<= (:size file) (file/max-size))]
+    (and (= (l/after w (file/write! file more))
+            (l/after w (durable/write-to! (:path file) (pos? (:size file)) more)))
+         (l/iff (l/returns? w (file/write! file more))
+                (l/returns? w (durable/write-to! (:path file) (pos? (:size file)) more)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have short (not (> (l/int (count more)) (file/max-write))) :by [l/omega])
+           (l/have short-file (not (> (:size file) (file/max-size))) :by [l/omega])
+           (l/simp [file/write! short short-file])]})
+
+(l/deflemma writing-to-the-file
+  "`write!` adds to one file only. When it returns, all of it is on the disk."
+  [[w :world] [file FileState] [more :string] [data [:vec :char]] [blocks [:vec [:vec Row]]]]
+  (l/given [sound (disk/sound-disk? (l/deref-in w disk/disk))
+            so-far (written-so-far? (l/deref-in w disk/disk) file data blocks)]
+    (l/exists [e Disk]
+      (and (= (l/after w (file/write! file more)) (l/reset-in w disk/disk e))
+           (disk/others-stay? (l/deref-in w disk/disk) e [(:path file)])
+           (l/=> (l/returns? w (file/write! file more))
+                 (and (<= (count more) (file/max-write))
+                      (<= (l/int (count data)) (file/max-size))
+                      (disk/here? e (:path file) [(l/some-val (into data (vec more)))]))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [[size-is _] none here] := so-far)
+           (l/if [large (or (> (l/int (count more)) (file/max-write)) (> (:size file) (file/max-size)))]
+             [(l/obtain [nothing throws] := (too-large w file more large))
+              (l/exact [(l/deref-in w disk/disk) nothing (And/left (disk/nothing-happens _ _))
+                        (fn [back] (lean/absurd back throws))])]
+             [(l/obtain [the-same as-well] := (not-too-large w file more (by l/omega) (by l/omega)))
+              (l/have ready (disk/ready-for? (l/deref-in w disk/disk) (:path file) (pos? (:size file)) data)
+                :by [(l/rcases here [empty here])
+                     [(l/simp [disk/ready-for? size-is empty])]
+                     [(l/if [empty (= data [])]
+                        [(l/simp [disk/ready-for? size-is empty])]
+                        [(l/simp [disk/ready-for? size-is here])
+                         (l/have some-of-it := (Iff/mpr List/length-pos-iff empty))
+                         l/omega])]])
+              (l/obtain [e is-then stay all] := (disk/writing-to w (:path file) (pos? (:size file)) more data sound ready (by (l/simp [file/max-write] :at large) l/omega)))
+              (l/refine [e (Eq/trans the-same is-then) stay (fn [back] [(by l/omega) (by l/omega) (all (Iff/mp as-well back))])])])]})
+
+;; ---------------------------------------------------------------------------
+;; Rows that were written are ones that can be read
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-row-has-its-bytes [[row Row]]
+  (and (<= (count (:key row)) (count (file/row-bytes row)))
+       (<= (count (:value row)) (count (file/row-bytes row))))
+  {:proof [(l/simp [file/row-bytes file/text-bytes])
+           l/omega]})
+
+(l/deflemma its-rows-have-their-bytes [[rows [:vec Row]] [row Row]]
+  (l/given [in (l/in? row rows)]
+    (<= (count (file/row-bytes row)) (count (pf/rows-bytes rows))))
+  {:proof [(l/induction rows :ih ih
+             [] [(l/simp :at in)]
+             [other & more]
+             [(l/rw [pf/rows-go-one-after-the-other])
+              (l/simp :only [String/length-append])
+              (l/simp :at in)
+              (l/rcases in [this-one one-of-more])
+              [(l/subst this-one) l/omega]
+              [(l/have before := (ih one-of-more)) l/omega]])]})
+
+(l/deflemma a-block-has-its-rows [[rows [:vec Row]]]
+  (<= (count (pf/rows-bytes rows)) (count (file/block-bytes rows)))
+  {:proof [(l/rw [pf/a-block-is])
+           (l/simp [bin/frame])
+           l/omega]})
+
+(l/deflemma the-parts-have-their-bytes [[parts [:vec [:vec Row]]] [rows [:vec Row]]]
+  (l/given [in (l/in? rows parts)]
+    (<= (count (file/block-bytes rows)) (count (bytes-of-parts parts))))
+  {:proof [(l/induction parts :ih ih
+             [] [(l/simp :at in)]
+             [other & more]
+             [(l/rw [the-first-part-and-the-rest])
+              (l/simp :only [String/length-append])
+              (l/simp :at in)
+              (l/rcases in [this-one one-of-more])
+              [(l/subst this-one) l/omega]
+              [(l/have before := (ih one-of-more)) l/omega]])]})
+
+(l/defprop i64-versions?
+  "Whether the versions of `rows` are what jank's numbers are."
+  [[rows [:vec Row]]]
+  (l/forall [row :in rows] (<= -9223372036854775808 (:version row) 9223372036854775807)))
+
+(l/deflemma what-was-written-can-be-read
+  [[parts [:vec [:vec Row]]]]
+  (l/given [versions (i64-versions? (pg/rows-of parts))
+            ordered (pr/in-order? (pg/rows-of parts))
+            none-empty (l/forall [rows :in parts] (not= rows []))
+            small (<= (count (bytes-of-parts parts)) 2147483600)]
+    (l/forall [rows :in parts] (good-part? rows)))
+  {:proof [(l/intro rows in)
+           (l/have in-all := (the-parts-have-their-bytes parts rows in))
+           (l/have in-block := (a-block-has-its-rows rows))
+           (l/refine [[(fn [row row-in] ?_) (by l/omega)] (none-empty rows in) ?_])
+           [(l/have in-rows := (its-rows-have-their-bytes rows row row-in))
+            (l/have of-row := (a-row-has-its-bytes row))
+            (l/refine [(versions row (by (l/simp [pg/rows-of]) (l/exact [rows in row-in]))) (by l/omega) (by l/omega)])]
+           [(l/obtain [n [there is]] := (Iff/mp pr/in-by-position in))
+            (l/have so := ((And/left (blocks/one-block-after-the-other parts ordered)) n there))
+            (l/simp [there is] :at so)
+            (l/exact so)]]})
+
+(l/deflemma some-parts-have-bytes [[parts [:vec [:vec Row]]]]
+  (l/given [good (l/forall [rows :in parts] (good-part? rows))]
+    (l/iff (= (vec (bytes-of-parts parts)) []) (= parts [])))
+  {:proof [(l/cases parts
+             [] [(l/simp [bytes-of-parts])]
+             [rows & more]
+             [(l/have some-bytes := (pg/a-block-takes-some-bytes rows (And/left (good rows List/first-is-in))))
+              (l/rw [the-first-part-and-the-rest])
+              (l/simp :only [String/toList-append])
+              (l/simp)
+              (l/intro none)
+              (l/simp [none] :at some-bytes)
+              l/omega])]})
+
+(l/deflean each-with-its-own "List.zipWith_map_right")
+(l/deflean each-with-itself "List.zipWith_self")
+
+(l/defthm adding-rows
+  "`add!` puts the rows behind those that the file has. When it returns they are on the disk."
+  [[w :world] [file FileState] [rows [:vec Row]] [data [:vec :char]] [blocks [:vec [:vec Row]]]]
+  (l/given [sound (disk/sound-disk? (l/deref-in w disk/disk))
+            so-far (written-so-far? (l/deref-in w disk/disk) file data blocks)
+            versions (i64-versions? rows)
+            ordered (pr/in-order? rows)]
+    (l/exists [e Disk]
+      (and (= (l/after w (file/add! file rows)) (l/reset-in w disk/disk e))
+           (disk/others-stay? (l/deref-in w disk/disk) e [(:path file)])
+           (l/=> (l/returns? w (file/add! file rows))
+                 (l/exists [all [:vec :char] more [:vec [:vec Row]]]
+                   (and (written-so-far? e (l/result w (file/add! file rows)) all (into blocks more))
+                        (= (:path (l/result w (file/add! file rows))) (:path file))
+                        (= (pg/rows-of more) rows)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [none (= rows [])]
+             [(l/refine [(l/deref-in w disk/disk) ?_ (And/left (disk/nothing-happens _ _)) (fn [_] [data [] ?_ ?_ ?_])])
+              (l/all-goals (l/simp [file/add! none pg/rows-of]))
+              (l/exact so-far)]
+             [(l/obtain [has-all none-empty] := (pr/blocks-have-all-rows rows (file/max-block) (by (l/simp [file/max-block])) (by (l/simp [file/max-block])) none))
+              (l/obtain [e is-then stay all] := (writing-to-the-file w file (bytes-of-parts (rows/in-blocks rows (file/max-block))) data blocks sound so-far))
+              (l/if [wrote (l/returns? w (file/write! file (bytes-of-parts (rows/in-blocks rows (file/max-block)))))]
+                [(l/obtain [small small-file here] := (all wrote))
+                 (l/obtain [gave after-it is _] := (l/returned wrote))
+                 (l/simp [file/max-write file/max-size] :at [small small-file])
+                 (l/have good := (what-was-written-can-be-read
+                                   (rows/in-blocks rows (file/max-block))
+                                   (by (l/simp [pg/rows-of has-all]) (l/exact versions))
+                                   (by (l/simp [pg/rows-of has-all]) (l/exact ordered))
+                                   none-empty (by l/omega)))
+                 (l/obtain [right its-path] := (all-the-parts _ file data blocks (And/left so-far) good (by l/omega)))
+                 (l/simp [is] :at is-then)
+                 (l/simp :only [bytes-of-parts] :at is)
+                 (l/have some-bytes := (some-parts-have-bytes _ good))
+                 (l/have some-parts (not= (rows/in-blocks rows (file/max-block)) [])
+                   :by [(l/intro no-parts) (l/simp [no-parts] :at has-all) (l/exact (none has-all))])
+                 (l/refine [e ?_ stay (fn [_] [(into data (vec (bytes-of-parts (rows/in-blocks rows (file/max-block)))))
+                                               (rows/in-blocks rows (file/max-block))
+                                               [?_ (by (l/simp [some-bytes some-parts])) (Or/inr ?_)] ?_ has-all])])
+                 [(l/simp [file/add! none is is-then])]
+                 [(l/simp [file/add! none is each-with-its-own each-with-itself List/foldl-map])
+                  (l/exact right)]
+                 [(l/simp [file/add! none is each-with-its-own each-with-itself List/foldl-map])
+                  (l/simp :only [with-parts] :at its-path)
+                  (l/simp [its-path])
+                  (l/exact here)]
+                 [(l/simp [file/add! none is each-with-its-own each-with-itself List/foldl-map])
+                  (l/exact its-path)]]
+                [(l/obtain [thrown after-it is] := (l/threw wrote))
+                 (l/simp [is] :at is-then)
+                 (l/simp :only [bytes-of-parts] :at is)
+                 (l/refine [e ?_ stay (fn [back] ?_)])
+                 [(l/simp [file/add! none is is-then])]
+                 [(l/simp [file/add! none is] :at back)]])])]})
+
+;; ---------------------------------------------------------------------------
+;; The index
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Place [[:at :i64] [:size :i64]])
+(l/defschema db.file/finish! [[file FileState]] Place)
+(l/defschema db.engine/new-run! [[dir :string] [file FileState] [id :i64] [newest :i64]] Run)
+
+(l/deflemma what-is-short-fits
+  "Rows whose block isn't too long can be read back."
+  [[rows [:vec Row]]]
+  (l/given [versions (i64-versions? rows)
+            small (<= (count (file/block-bytes rows)) 2147483600)]
+    (fits-in-a-block? rows))
+  {:proof [(l/have in-block := (a-block-has-its-rows rows))
+           (l/refine [(fn [row row-in] ?_) (by l/omega)])
+           (l/have in-rows := (its-rows-have-their-bytes rows row row-in))
+           (l/have of-row := (a-row-has-its-bytes row))
+           (l/exact [(versions row row-in) (by l/omega) (by l/omega)])]})
+
+(l/deflemma versions-of-the-index
+  [[file FileState] [data [:vec :char]] [blocks [:vec [:vec Row]]]]
+  (l/given [right (right-file? file data blocks)
+            versions (i64-versions? (pg/rows-of blocks))]
+    (i64-versions? (:index file)))
+  {:proof [(l/obtain [_ as-many each] := right)
+           (l/intro entry in)
+           (l/obtain [n [there is]] := (Iff/mp pr/in-by-position in))
+           (l/have there-too (< n (count blocks)) :by [l/omega])
+           (l/obtain [at [_ _ _ _ [z [z-in [_ same-version] _]]]] := (each n there-too))
+           (l/simp [there there-too is] :at [z-in same-version])
+           (l/have of-z := (versions z (by (l/simp [pg/rows-of]) (l/exact [_ (List/nth-is-in there-too) z-in]))))
+           (l/omega)]})
+
+(l/deflemma finishing
+  "`finish!` puts the index behind the blocks, and says where it is."
+  [[w :world] [file FileState] [data [:vec :char]] [blocks [:vec [:vec Row]]]]
+  (l/given [sound (disk/sound-disk? (l/deref-in w disk/disk))
+            so-far (written-so-far? (l/deref-in w disk/disk) file data blocks)]
+    (l/exists [e Disk]
+      (and (= (l/after w (file/finish! file)) (l/reset-in w disk/disk e))
+           (disk/others-stay? (l/deref-in w disk/disk) e [(:path file)])
+           (l/=> (l/returns? w (file/finish! file))
+                 (and (<= (l/int (count (file/block-bytes (:index file)))) (file/max-write))
+                      (= (:at (l/result w (file/finish! file))) (:size file))
+                      (= (:size (l/result w (file/finish! file))) (l/int (count (file/block-bytes (:index file)))))
+                      (disk/here? e (:path file) [(l/some-val (into data (vec (file/block-bytes (:index file)))))]))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [e is-then stay all] := (writing-to-the-file w file (file/block-bytes (:index file)) data blocks sound so-far))
+           (l/if [wrote (l/returns? w (file/write! file (file/block-bytes (:index file))))]
+             [(l/obtain [small small-file here] := (all wrote))
+              (l/obtain [gave after-it is _] := (l/returned wrote))
+              (l/simp [is] :at is-then)
+              (l/refine [e (by (l/simp [file/finish! is is-then])) stay (fn [_] [small ?_ ?_ here])])
+              (l/all-goals (l/simp [file/finish! is]))]
+             [(l/obtain [thrown after-it is] := (l/threw wrote))
+              (l/simp [is] :at is-then)
+              (l/refine [e (by (l/simp [file/finish! is is-then])) stay (fn [back] ?_)])
+              (l/simp [file/finish! is] :at back)])]})
+
+;; ---------------------------------------------------------------------------
+;; The file as a run of the engine
+;; ---------------------------------------------------------------------------
+
+(l/defthm a-new-run
+  "`new-run!` puts the index behind the blocks and syncs the directory: when it returns, the
+  file is on the disk with its name, whatever happens to the disk afterwards."
+  [[w :world] [dir :string] [file FileState] [id :i64] [newest :i64] [data [:vec :char]] [blocks [:vec [:vec Row]]]]
+  (l/given [sound (disk/sound-disk? (l/deref-in w disk/disk))
+            its-dir (= dir (:dir (l/deref-in w disk/disk)))
+            so-far (written-so-far? (l/deref-in w disk/disk) file data blocks)]
+    (l/exists [e Disk]
+      (and (= (l/after w (engine/new-run! dir file id newest)) (l/reset-in w disk/disk e))
+           (disk/others-stay? (l/deref-in w disk/disk) e [(:path file)])
+           (l/=> (l/returns? w (engine/new-run! dir file id newest))
+                 (and (<= (l/int (count (file/block-bytes (:index file)))) (file/max-write))
+                      (= (l/result w (engine/new-run! dir file id newest))
+                         {:id id :at (:size file) :size (l/int (count (file/block-bytes (:index file))))
+                          :newest newest :index (:index file)})
+                      (disk/on-disk? e (:path file) [(l/some-val (into data (vec (file/block-bytes (:index file)))))]))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [e is-then stay all] := (finishing w file data blocks sound so-far))
+           (l/if [finished (l/returns? w (file/finish! file))]
+             [(l/obtain [small at size here] := (all finished))
+              (l/obtain [place after-it is _] := (l/returned finished))
+              (l/simp [is] :at [is-then at size])
+              (l/obtain [f then-is stay-too named] := (disk/naming after-it dir))
+              (l/simp [is-then] :at [then-is stay-too named])
+              (l/have stays := (disk/one-after-the-other _ _ _ _ _ [(:path file)] stay stay-too
+                                                         (fn [_ in] in) (fn [_ in] (by (l/simp :at in)))))
+              (l/if [back (l/returns? after-it (durable/sync-dir! dir))]
+                [(l/obtain [nothing at-last is-too _] := (l/returned back))
+                 (l/simp [is-then] :at [is-too back])
+                 (l/simp [is-too] :at then-is)
+                 (l/refine [f (by (l/simp [engine/new-run! is is-then is-too then-is])) stays (fn [_] [small ?_ ?_])])
+                 [(l/simp [engine/new-run! is is-then is-too at size])]
+                 [(l/exact (named (by (l/rw [its-dir (And/left stay)])) back _ _ here))]]
+                [(l/obtain [thrown at-last is-too] := (l/threw back))
+                 (l/simp [is-then] :at is-too)
+                 (l/simp [is-too] :at then-is)
+                 (l/refine [f (by (l/simp [engine/new-run! is is-then is-too then-is])) stays (fn [back] ?_)])
+                 (l/simp [engine/new-run! is is-then is-too] :at back)])]
+             [(l/obtain [thrown after-it is] := (l/threw finished))
+              (l/simp [is] :at is-then)
+              (l/refine [e (by (l/simp [engine/new-run! is is-then])) stay (fn [back] ?_)])
+              (l/simp [engine/new-run! is] :at back)])]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that the theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant the-index-has-the-first-rows
+  "The index has the first row of each block, so a search looks in the block before."
+  file/index-row
+  {(last rows) (first rows)}
+  {:noticed-by [adding-rows]})
+
+(l/defmutant places-wrap-at-2-gb
+  "In a file of more than 2 GB the place of a block is computed in 32 bits."
+  file/with-block
+  {(+' at (count block)) (+ at (count block))}
+  {:noticed-by [adding-rows]})
+
+(l/defmutant the-index-is-looked-for-in-the-blocks
+  "The file says that its index is at the start."
+  file/finish!
+  {{:at (:size file) :size (count block)} {:at 0 :size (count block)}}
+  {:noticed-by [a-new-run]})
+
+(l/defmutant a-file-without-its-name
+  "The directory isn't synced: after a power loss the file can have no name."
+  engine/new-run!
+  {(durable/sync-dir! dir) nil}
+  {:noticed-by [a-new-run]})
