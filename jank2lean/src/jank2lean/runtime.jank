@@ -43,6 +43,23 @@
 (defonce cpp-fn-models (atom {}))
 ;; The functions of `defunknown`.
 (defonce unknown-fns (atom #{}))
+
+;; Functions of a Lean library that translated code calls (deflean's :takes), by their var:
+;; what Lean calls each.
+(defonce lean-fns (atom {}))
+
+;; The modules that Lean needs for a name of a Lean library (deflean's :imports).
+(defonce modules-of (atom {}))
+
+(defn modules-for
+  "`imports` and the modules of each Lean library that `text` uses a name of."
+  [imports text]
+  (reduce (fn [found [lean-name modules]]
+            (if (clojure.string/includes? text lean-name)
+              (into found (remove (set found) modules))
+              found))
+          (vec imports)
+          (sort (deref modules-of))))
 (defonce cpp-model-notes (atom #{}))
 ;; Machine-verified proof coverage: every var key translated into a Lean
 ;; module that passed Lean's kernel with :status :ok.
@@ -254,7 +271,8 @@
         (if (empty? src) nil [k src])))
     (let [v (resolve-in (qualified-sym sym ctx) ctx)]
       (if v
-        (if (or (:theorem-op (meta v)) (proof-var-kind v) (:jank2lean/lean (meta v)))
+        (if (or (:theorem-op (meta v)) (proof-var-kind v)
+                (and (:jank2lean/lean (meta v)) (not (get (deref lean-fns) (var-key v)))))
           nil
           (let [k (model-key (var-key v))
                 src (lookup-def k)]
@@ -1136,7 +1154,10 @@
       (fn [m entry]
         (let [k (first entry)
               base (lean-name k)
-              v (if (> (get counts base 0) 1) (lean-qualified-name k) base)]
+              v (cond
+                  (get (deref lean-fns) k) (get (deref lean-fns) k)
+                  (> (get counts base 0) 1) (lean-qualified-name k)
+                  :else base)]
           (assoc m k v)))
       {}
       order)))
@@ -1154,6 +1175,17 @@
         (symbol-key s ctx)))))
 
 (declare list-element-type joins-strings? text->lean joined->lean lean-fact-of jank-var? unresolved! unsupported!)
+
+(defn library-fn
+  "The key of the function that `op` names, if Lean has it from a library (deflean's
+  :takes)."
+  [op env]
+  (when (and (symbol? op) (seq (deref lean-fns)))
+    (if (:jank2lean/generated (meta op))
+      ;; A statement has Lean's name already (lower-lean-names).
+      (some (fn [[key lean-name]] (when (= lean-name (str op)) key)) (deref lean-fns))
+      (let [key (when-not (contains-sym? op (:bound env)) (resolved-key op (:ns env)))]
+        (when (get (deref lean-fns) key) key)))))
 
 (defn strict-names?
   "In a statement or a proof every name is a binder or a var."
@@ -1975,17 +2007,32 @@
 (defn collection-literal? [x]
   (or (vector? x) (map? x) (set? x)))
 
+(defn cond->ifs
+  "The clauses of a cond as the ifs that they are."
+  [[test value & more]]
+  (cond
+    (contains? #{:else true} test) value
+    (empty? more) `(if ~test ~value nil)
+    :else `(if ~test ~value ~(cond->ifs more))))
+
 (defn if-nil-type
   "In a claim (no function's :ret), the type of an `if` with branches `a` and `b` one of
-  which is nil: that of the other one, as an Option when it has no nil itself. nil for
-  every other `if`."
+  which is nil, or can be: that of the other one, as an Option when it has no nil itself.
+  nil for every other `if`."
   [a b env]
-  (when (and (contains? #{nil "Prop"} (:ret env)) (not= (nil? a) (nil? b)))
-    (let [ty (infer-type (if (nil? a) b a) env)]
+  (when (and (contains? #{nil "Prop"} (:ret env)) (not (and (nil? a) (nil? b))))
+    (let [maybe (fn [ty]
+                  (cond
+                    (or (nil? ty) (= "Prop" ty)) nil
+                    (or (= "JankVal" ty) (= "Unit" ty) (option-type? ty)) ty
+                    :else (str "Option " (schema/paren-type ty))))]
       (cond
-        (or (nil? ty) (= "Prop" ty)) nil
-        (or (= "JankVal" ty) (= "Unit" ty) (option-type? ty)) ty
-        :else (str "Option " (schema/paren-type ty))))))
+        (nil? a) (maybe (infer-type b env))
+        (nil? b) (maybe (infer-type a env))
+        :else (let [ta (infer-type a env)
+                    tb (infer-type b env)]
+                (when (and (not= ta tb) (= (maybe ta) (maybe tb)))
+                  (maybe ta)))))))
 
 (defn if-branch-type
   "The type a literal branch of (if c a b) takes: the if's own when it is a
@@ -2690,6 +2737,13 @@
                    (reduce (fn [acc [i x]] (str acc (arg->lean x env (get takes i)) " "))
                            "" (map-indexed vector args))
                    ")"))
+          (library-fn op env)
+            (let [key (library-fn op env)]
+              (str "(" (get (deref lean-fns) key)
+                   (reduce (fn [acc [i x]]
+                             (str acc " " (arg->lean x env (schema/lean-param-hint-at key i nil (count args)))))
+                           "" (map-indexed vector args))
+                   ")"))
           (and (not top) (symbol? op) (namespace op) (lean-fact-of op env))
             (str "(" (lean-fact-of op env)
                  (reduce (fn [acc x] (str acc " " (expr->lean x env))) "" args) ")")
@@ -2717,18 +2771,20 @@
                   el (nth args 2 nil)
                   bt (if-branch-type (second args) el env expected)
                   ty (if-nil-type (second args) el env)
+                  inside (or bt (when ty (option-inner ty)))
                   ;; With nil as the other branch, a value of `ty` is there, or isn't.
-                  branch (fn [x other]
+                  branch (fn [x]
                            (cond
                              (and ty (nil? x)) (nil-for (assoc env :expect ty :ret ty))
-                             (and ty (nil? other) (not= ty (infer-type x env)))
-                               (str "(some " (expr->lean x env bt) ")")
+                             (and ty (not= ty (infer-type x env)))
+                               (str "(some " (expr->lean x env inside) ")")
                              (nil? x) (nil-for env)
                              :else (expr->lean x env bt)))]
-              (str "(if " c " then " (branch (second args) el) " else " (branch el (second args)) ")"))
+              (str "(if " c " then " (branch (second args)) " else " (branch el) ")"))
 
           (= opn "when")
             (expr->lean `(if ~(first args) (do ~@(rest args)) nil) env expected)
+          (= opn "cond") (expr->lean (cond->ifs args) env expected)
 
           (or (= opn "fn") (= opn "fn*"))
             (fn->lean args env)
@@ -3058,11 +3114,13 @@
                                        (if (str/includes? t " ") (str "(" t ")") t)))
           top "Prop"
           (spec-of-sym op env) (spec-type (spec-of-sym op env) env)
+          (library-fn op env) (schema/lean-ret-hint (library-fn op env) (count args))
           (and (keyword? op) (= "JankVal" (infer-type (first args) env))) "JankVal"
           (keyword? op) (source-struct-field-type (first args) (name op) env)
           (= opn "if") (or (if-nil-type (second args) (nth args 2 nil) env)
                            (infer-type (second args) env))
           (= opn "when") (or (if-nil-type (last args) nil env) (infer-type (last args) env))
+          (= opn "cond") (infer-type (cond->ifs args) env)
           (or (= opn "let") (= opn "let*") (= opn "letfn") (= opn "letfn*")
               (= opn "loop") (= opn "loop*"))
             (infer-type (last args) env)
@@ -4705,7 +4763,7 @@
 
 (declare ir-let-struct-type)
 
-(declare nil-allowed? ir-found ir-lookup->lean ir-note-lookup ir-nil-test-info ir-option-alias-name ir-let-value ir-tested-if ir-check-loop-tests!
+(declare nil-allowed? ir-found ir-lookup->lean ir-note-lookup ir-nil-test-info ir-option-alias-name ir-let-value ir-tested-if ir-with-truth ir-check-loop-tests!
          ir-lookup->lean)
 
 (declare ir-has-except-call?)
@@ -5172,7 +5230,7 @@
         ;; values inside it.
         env (dissoc env :discard? :discard-last? :discard-body? :unit-branches?)
         s (:state-var env)
-        e (if (and (map? e) (= "if_" (get e "kind"))) (ir-tested-if e env) e)
+        e (if (and (map? e) (= "if_" (get e "kind"))) (ir-with-truth (ir-tested-if e env) env) e)
         kind (if (map? e) (get e "kind") nil)]
     (cond
       (and discard? (or (nil? e) (= kind "primitive_literal") (not (ir-has-state-op? e env))))
@@ -5874,7 +5932,7 @@
              (not (and (:except-loop env) (ir-contains-recur? e))))
       (ir-wrap-tail-ok (ir-state-pair e (dissoc env :tail-loop?)) env)
     (let [s (:state-var env)
-          e (if (= "if_" (get e "kind")) (ir-tested-if e env) e)
+          e (if (= "if_" (get e "kind")) (ir-with-truth (ir-tested-if e env) env) e)
           kind (get e "kind")]
       (cond
         ;; A condition that is never false leaves only its first branch.
@@ -6947,6 +7005,7 @@
             :else (or tt et))))
     (= (get e "kind") "as_value") "JankVal"
     (= (get e "kind") "as_items") "List JankVal"
+    (= (get e "kind") "as_truth") "Bool"
     (= (get e "kind") "as_number") "Int"
     (= (get e "kind") "named_recursion")
       (or (when-let [ck (:current-key env)]
@@ -10272,6 +10331,18 @@
             (never-nil-type? ty) :true
             :else :same)))))
 
+(defn ir-with-truth
+  "The if `e` with a condition that is true or false in Lean, too: any value, and a (seq xs)."
+  [e env]
+  (let [c (get e "condition")
+        env (dissoc env :expect :ret)
+        ty (when (and (= "if_" (get e "kind")) (map? c)
+                      (not (ir-has-state-op? c env)) (not (ir-find-throw c)))
+             (ir-type c env))]
+    (if (and (string? ty) (or (= ty "JankVal") (str/starts-with? ty "List ")))
+      (assoc e "condition" {"kind" "as_truth" "value" c})
+      e)))
+
 (defn ir-tested-if
   "The if `e` with a condition that says in Lean what it says in jank, or only
   its first branch, when the condition is never false."
@@ -10605,6 +10676,13 @@
         ;; A branch of an if whose branches are of different types.
         (= kind "as_value") (ir-value->lean (get e "value") env "JankVal")
         (= kind "as_items") (str "(jank_val_items " (ir-expr->lean (get e "value") (dissoc env :expect)) ")")
+        (= kind "as_truth")
+          (let [value (get e "value")
+                env (dissoc env :expect :ret)
+                lean (ir-expr->lean value env)]
+            (if (= "JankVal" (ir-type value env))
+              (str "(jank_val_truthy " lean ")")
+              (str "(!(" lean ").isEmpty)")))
         (= kind "as_number")
           (ir-jankval-unwrap (ir-expr->lean (get e "value") (dissoc env :expect)) "Int")
 
@@ -11201,6 +11279,10 @@
         state-param (str "(" (:state-var env) " : JankState) ")
         state-ret (fn [ret] (if stateful? (str ret " × JankState") ret))]
     (cond
+      ;; Lean has it already.
+      (get (deref lean-fns) key)
+      ["" (schema/lean-ret-hint key (count (get (first (get ir-value "arities")) "params")))]
+
       (contains? (deref unknown-fns) key)
       (unknown-fn->lean key (get (first (get ir-value "arities")) "params") env)
 
@@ -12197,7 +12279,11 @@
          env]
       (= opn "rfl") ["rfl" env]
       (= opn "omega") ["jank_omega" env]
-      (= opn "grind") ["grind" env]
+      (= opn "grind")
+        [(str "grind"
+              (when (seq (first args))
+                (str " [" (join-str ", " (map (fn [a] (simp-arg a env)) (first args))) "]")))
+         env]
       ;; l/auto: the default proof. Introduce binders, then try the cheap
       ;; closers in order, unfolding the slice's jank definitions.
       (= opn "auto")
@@ -13590,6 +13676,11 @@
     :else false))
 
 (defn struct-source-one [all sname]
+          (if-let [lean (:lean (get all sname))]
+            ;; A type of a Lean library (deflean's :type).
+            (str "abbrev " sname " := " lean "\n"
+                 "instance : Inhabited " sname " := by\n"
+                 "  first | infer_instance | exact ⟨{}⟩ | (constructor; constructor <;> exact default)")
           (let [sdef (get all sname)
                 fields (:fields sdef)
                 inhabit? (:inhabit? sdef)
@@ -13642,7 +13733,7 @@
                    inhabit? "\n  deriving Inhabited"
                    :else "")
                  (if (seq methods) (str "\n\n" (str/join "\n\n" method-s)) "")
-                 (if (seq fields) (str "\n\n" ite-lemmas) ""))))
+                 (if (seq fields) (str "\n\n" ite-lemmas) "")))))
 
 (defn source-tokens
   "Identifier tokens of Lean source (dots split, so `RaftState.mk` yields
@@ -15428,8 +15519,9 @@
                                      " := " proof-code)))
               _ (reset! last-model {:lean defs :structs ssrc :names names
                                     :model-source model-source :dependencies deps})
+              imports (modules-for (imports->vector imports) body-core)
               cache-key (str worker "|" (if trust-native? "native|" "std|") (name model-source) "|"
-                             (pr-str (imports->vector imports)) "|" body-core)
+                             (pr-str imports) "|" body-core)
               cached (when-not (deref wanted-steps?) (get (deref check-cache) cache-key))]
           (cond
             ;; A construct the proof translator rejected used to become a
@@ -15475,7 +15567,7 @@
                                      "theorem jank_proved : " thm " := " proof-code))
                               "\n\nend " ns-name)
                   worker-hdr (if trust-native? (str worker "|trust=native") worker)
-                  request (str (str/join "," (imports->vector imports)) "\n"
+                  request (str (str/join "," imports) "\n"
                                worker-hdr "\n" shared-prelude-block source)
                   _ (when-let [cn (deref current-check-name)]
                       (swap! named-sources assoc cn source))

@@ -36,7 +36,8 @@ VALUE_LABEL = re.compile(r"^[a-z][a-z0-9]*(-[\w.?!*+<>=']+)+$")
 # Every check prints one such line. What isn't "as expected" is a failure, whatever its
 # reason looks like: "but expected :ok, reason the search did not run in Lean".
 CHECK = re.compile(r"^\[check\] (\S+) (\S+) (.*)$", re.M)
-CHECK_THREW = re.compile(r"^jank error in @check .*$", re.M)
+# A file that couldn't be loaded, too: the theorems behind the error were never checked.
+ENTRY_THREW = re.compile(r"^jank error in .*$", re.M)
 
 
 def parse_log(text):
@@ -183,7 +184,7 @@ def main(argv):
     for name, status, verdict in named:
         if verdict != "as expected":
             failures.append(f"UNEXPECTED {name}: {status}, {verdict}")
-    failures.extend(CHECK_THREW.findall(text))
+    failures.extend(ENTRY_THREW.findall(text))
 
     complete = "jank result:" in text
     if not complete:

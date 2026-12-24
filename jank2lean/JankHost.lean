@@ -55,7 +55,6 @@ initialize baseEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {
 the prelude's hash. Checks elaborate on top of these and are never added
 back, so every check sees the same environment, whatever ran before it. -/
 initialize sharedEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
-initialize initDone : IO.Ref Bool ← IO.mkRef false
 initialize hostLock : Std.Mutex Unit ← Std.Mutex.new ()
 
 def importsKey (imports : Array String) : String :=
@@ -68,9 +67,8 @@ unsafe def baseEnvFor (imports : Array String) : IO Environment := do
     match cache.get? key with
     | some env => return env
     | none =>
-      if !(← initDone.get) then
-        Lean.enableInitializersExecution
-        initDone.set true
+      -- Every import switches this off again.
+      Lean.enableInitializersExecution
       let mods := #[{ module := `Init }, { module := `Init, isMeta := true },
                      { module := `Init.Omega }]
         ++ imports.map (fun s => { module := s.toName })
@@ -554,8 +552,6 @@ unsafe def jankStepsHost (request : String) : IO String := do
 (the toolchain's, then `LEAN_PATH`'s). -/
 @[export jank2lean_init]
 unsafe def jankBridgeInit (sysroot : String) : IO Unit := do
-  Lean.enableInitializersExecution
-  initDone.set true
   Lean.initSearchPath sysroot
 
 @[export jank2lean_error_string]

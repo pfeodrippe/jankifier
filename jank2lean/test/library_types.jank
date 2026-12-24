@@ -1,0 +1,142 @@
+(ns library-types
+  "Values of a Lean library's types in translated code, and calls of its functions."
+  (:require [jank2lean :as l :refer [?_]]))
+
+;; ---------------------------------------------------------------------------
+;; A queue
+;; ---------------------------------------------------------------------------
+
+(l/deflean Queue "Std.Queue Nat" :imports ["Init.Data.Queue"] :type true)
+(l/deflean with-last "Std.Queue.enqueue" :imports ["Init.Data.Queue"]
+  :takes [[n :nat] [queue Queue]] :gives Queue)
+(l/deflean first-ones "Std.Queue.dList" :imports ["Init.Data.Queue"]
+  :takes [[queue Queue]] :gives [:vec :nat])
+(l/deflean last-ones "Std.Queue.eList" :imports ["Init.Data.Queue"]
+  :takes [[queue Queue]] :gives [:vec :nat])
+
+(defn with-both [queue a b]
+  (with-last b (with-last a queue)))
+(l/defschema with-both [[queue Queue] [a :nat] [b :nat]] Queue)
+
+(defn all-of [queue]
+  (concat (first-ones queue) (reverse (last-ones queue))))
+(l/defschema all-of [[queue Queue]] [:vec :nat])
+
+(l/defthm both-are-behind [[queue Queue] [a :nat] [b :nat]]
+  (= (all-of (with-both queue a b)) (concat (all-of queue) [a b]))
+  {:proof [(l/simp [all-of with-both with-last])]})
+
+(l/defthm they-are-not-in-front [[queue Queue] [a :nat] [b :nat]]
+  (= (all-of (with-both queue a b)) (concat [a b] (all-of queue)))
+  {:expect :error :proof [(l/simp [all-of with-both with-last])]})
+
+(def waiting (atom nil))
+(l/defschema waiting [] Queue)
+
+(defn wait! [n]
+  (swap! waiting (fn [queue] (with-last n queue)))
+  nil)
+(l/defschema wait! [[n :nat]] :nil)
+
+(l/defthm an-atom-can-have-one [[w :world] [n :nat]]
+  (= (all-of (l/deref-in (l/after w (wait! n)) waiting))
+     (concat (all-of (l/deref-in w waiting)) [n]))
+  {:proof [(l/simp [all-of wait! with-last])]})
+
+(l/defthm a-call-in-a-pair-has-its-type [[queue Queue] [n :nat] [pairs [:vec [:pair :nat [:vec :nat]]]]]
+  (= (count (cons [n (last-ones queue)] pairs)) (+ (count pairs) 1))
+  {:proof [(l/simp)]})
+
+;; ---------------------------------------------------------------------------
+;; Another library in the same process
+;; ---------------------------------------------------------------------------
+
+(l/deflean Ages "Std.ExtTreeMap String Nat" :imports ["Std.Data.ExtTreeMap"] :type true)
+(l/deflean age-of "Std.ExtTreeMap.get?" :imports ["Std.Data.ExtTreeMap"]
+  :takes [[ages Ages] [name :string]] :gives [:maybe :nat])
+(l/deflean with-age "Std.ExtTreeMap.insert" :imports ["Std.Data.ExtTreeMap"]
+  :takes [[ages Ages] [name :string] [age :nat]] :gives Ages)
+
+(defn grown-up? [ages name]
+  (let [age (age-of ages name)]
+    (and (some? age) (>= age 18))))
+(l/defschema grown-up? [[ages Ages] [name :string]] :bool)
+
+(l/defthm of-age [[ages Ages] [name :string]]
+  (= (grown-up? (with-age ages name 18) name) true)
+  {:proof [(l/simp [grown-up? age-of with-age])]})
+
+;; ---------------------------------------------------------------------------
+;; What statements and proofs can say
+;; ---------------------------------------------------------------------------
+
+(defn size-of [n]
+  (cond
+    (< n 10) :small
+    (< n 100) :middle
+    :else :big))
+(l/defschema size-of [[n :i64]] :keyword)
+
+(l/defthm a-statement-has-cond [[n :i64]]
+  (= (size-of n)
+     (cond
+       (< n 10) :small
+       (< n 100) :middle
+       :else :big))
+  {:proof [(l/unfold size-of) (l/split) (l/all-goals l/grind)]})
+
+(l/defthm a-cond-can-have-no-else [[n :nat]]
+  (= (cond (= n 0) 1 (= n 1) 2) (when (<= n 1) (+ n 1)))
+  {:proof [(l/grind)]})
+
+(defn twice [n] (+ n n))
+(l/defschema twice [[n :nat]] :nat)
+
+(l/deflemma twice-is-no-less [[n :nat]]
+  (<= n (twice n))
+  {:proof [(l/simp [twice])]})
+
+(l/defthm grind-is-given-facts [[n :nat] [m :nat]]
+  (l/given [less (< m n)]
+    (< m (twice (twice n))))
+  {:proof [(l/grind [twice-is-no-less])]})
+
+(l/defthm grind-does-not-know-them [[n :nat] [m :nat]]
+  (l/given [less (< m n)]
+    (< m (twice (twice n))))
+  {:expect :error :proof [(l/grind)]})
+
+;; ---------------------------------------------------------------------------
+;; What code that changes state can test
+;; ---------------------------------------------------------------------------
+
+(def calls (atom []))
+(l/defschema calls [] [:vec :nat])
+
+(defn forget-first! []
+  (when (seq (deref calls))
+    (swap! calls (fn [all] (vec (rest all)))))
+  nil)
+(l/defschema forget-first! [] :nil)
+
+(l/defthm the-first-is-forgotten [[w :world]]
+  (= (l/deref-in (l/after w (forget-first!)) calls) (rest (l/deref-in w calls)))
+  {:proof [(l/simp [forget-first!]) (l/intro none) (l/simp [none])]})
+
+(defn forget-for! [reason]
+  (if reason
+    (do (reset! calls []) 1)
+    (if (seq (deref calls)) (throw (ex-info "there are calls" {})) 0)))
+(l/defschema forget-for! [[reason :any]] :i64)
+
+(l/defthm any-value-is-a-reason [[w :world]]
+  (and (= (l/result w (forget-for! :old)) 1)
+       (= (l/deref-in (l/after w (forget-for! :old)) calls) [])
+       (l/=> (= (l/deref-in w calls) []) (= (l/result w (forget-for! nil)) 0))
+       (l/=> (not (= (l/deref-in w calls) [])) (not (l/returns? w (forget-for! false)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/refine [?_ ?_ ?_ ?_])
+           [(l/simp [forget-for!])]
+           [(l/simp [forget-for!])]
+           [(l/intro none) (l/simp [forget-for! none])]
+           [(l/intro some-left) (l/simp [forget-for! some-left])]]})

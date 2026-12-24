@@ -52,7 +52,7 @@ def parse_manifest():
 
 
 def extract_owned_output(raw, first_owned):
-    marker = f"jank_eval_file_c {first_owned}"
+    marker = f"[file] {first_owned}"
     idx = raw.find(marker)
     if idx < 0:
         return raw

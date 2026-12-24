@@ -816,11 +816,37 @@ explicit user assumption.
 
 ## Using Lean libraries
 
-Yes. `prove-with-imports!` takes a jank collection of Lean module names:
+A project names the Lean libraries that its proofs use in `lean/lakefile.toml`, as every
+Lean project does, with a `lean/lean-toolchain` that says the same Lean as jank2lean's:
+
+```toml
+name = "db-proofs"
+
+[[require]]
+name = "determinismo"
+git = "https://github.com/determinismo-dst/determinismo.git"
+rev = "5a46bf24f6a59e511fdb7021d0be81ca3ef6d49b"
+subDir = "sdk/lean"
+```
+
+`deflean` then gives a name to what the library has: a fact, a type (`:type true`), or a
+function with the types of its arguments and of its answer (`:takes`, `:gives`):
 
 ```clojure
-(ns leanlib-run (:require [jank2lean :as jl]))
+(l/deflean Files "Determinismo.FileSystem Char" :imports ["Determinismo.Disk"] :type true)
+(l/deflean synced "Determinismo.FileSystem.sync" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [name :string]] :gives Files)
+```
 
+The first load downloads and builds the library (`lean-libraries.sh`); later ones only
+look whether it is there. Statements, proofs and the models of C++ calls use these names
+like any others; when the program runs they do nothing. `db/proofs/db/proof/disk.jank`
+takes its whole disk with power losses from such a library, and
+`test/library_types.jank` has small examples.
+
+`prove-with-imports!` takes the modules as an argument, for a single statement:
+
+```clojure
 (jl/prove-with-imports!
   ["LeanLibDemo"]
   ""
@@ -831,10 +857,7 @@ Yes. `prove-with-imports!` takes a jank collection of Lean module names:
 ;; => {:status :ok, ...}
 ```
 
-`LeanLibDemo.lean` defines `double` and `double_eq`; its olean is found through
-`LEAN_PATH`. The same mechanism works for Mathlib or any other Lean library whose oleans
-match the Lean toolchain; use `["Mathlib"]` (and the appropriate `LEAN_PATH`) instead of
-`["LeanLibDemo"]`.
+Modules that aren't from the project's `lakefile.toml` are found through `LEAN_PATH`.
 
 The second argument is Lean text placed after the generated model (lemmas about the
 translated functions, by their Lean names). When that text talks about jank functions

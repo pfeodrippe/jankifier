@@ -26,7 +26,7 @@ for line in open(log, errors="replace"):
             checks.append(c + ("?",))
         pending = []
         continue
-    m = re.match(r"jank_eval_file_c (\S+)", line)
+    m = re.match(r"\[file\] (\S+)", line)
     if m:
         current_file = m.group(1)
         continue

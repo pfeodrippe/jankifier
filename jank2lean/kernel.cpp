@@ -888,13 +888,11 @@ namespace lean_kernel {
   jank::runtime::object_ref eval_file_captured(jank::runtime::object_ref path) {
     auto const p{ to_std(path) };
     capture_file(p, current_ns_name());
-    auto const value{ jank_eval_file_c(p.c_str()) };
-    if(!value) {
-      return jstr("");
-    }
-    /* (By way of object_ref: a jank pointer carries a tag.) */
-    jank::runtime::object_ref const obj{ reinterpret_cast<jank::runtime::object *>(value) };
-    auto const s{ obj.to_string() };
+    /* (Not jank_eval_file_c: it only prints what the file throws, and a run would go on
+     * without the theorems that come behind it.) */
+    std::cout << "[file] " << p << std::endl;
+    auto const value{ jank::runtime::__rt_ctx->eval_file(p).unwrap_or(jank::runtime::jank_nil) };
+    auto const s{ value.to_string() };
     std::string const out{ s.data(), s.size() };
     return jstr(out);
   }

@@ -1,0 +1,1532 @@
+;; The disk that the engine's proofs assume.
+(ns db.proof.disk
+  "What the disk may do: it is determinismo's (Determinismo.Disk), whatever happens to it.
+
+  A write can take only a part of what it is given. What isn't synced can be lost, all of it
+  or any end of it, for each file on its own. After a power loss the directory is as it was
+  at any moment since its last sync. Every call can fail, once or for good.
+
+  Raft's disk code (raft.durable) and the engine's are translated as they are. Only their
+  C++ calls are replaced, by what is here."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean :refer [ite-true ite-false]]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.string :as String]
+            [raft.durable :as durable]))
+
+;; ---------------------------------------------------------------------------
+;; determinismo's files
+;; ---------------------------------------------------------------------------
+
+(l/deflean Files "Determinismo.FileSystem Char" :imports ["Determinismo.Disk"] :type true)
+(l/deflean Change "Determinismo.Write Char" :imports ["Determinismo.Disk"] :type true)
+
+(l/deflean behind "Determinismo.Write.append" :imports ["Determinismo.Disk"]
+  :takes [[data [:vec :char]]] :gives Change)
+(l/deflean instead "Determinismo.Write.replace" :imports ["Determinismo.Disk"]
+  :takes [[data [:vec :char]]] :gives Change)
+(l/deflean created "Determinismo.FileSystem.create" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [name :string]] :gives Files)
+(l/deflean written "Determinismo.FileSystem.write" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [name :string] [change Change]] :gives Files)
+(l/deflean synced "Determinismo.FileSystem.sync" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [name :string]] :gives Files)
+(l/deflean renamed "Determinismo.FileSystem.rename" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [from :string] [to :string]] :gives Files)
+(l/deflean removed "Determinismo.FileSystem.unlink" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [name :string]] :gives Files)
+(l/deflean directory-synced "Determinismo.FileSystem.syncDir" :imports ["Determinismo.Disk"]
+  :takes [[files Files]] :gives Files)
+(l/deflean contents "Determinismo.FileSystem.read" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [name :string]] :gives [:maybe [:vec :char]])
+(l/deflean names "Determinismo.FileSystem.names" :imports ["Determinismo.Disk"]
+  :takes [[files Files]] :gives [:vec [:pair :string :nat]])
+
+;; What a file has, on the disk and as reads see it, and what was written since its last sync.
+(l/deflean File "Determinismo.File Char" :imports ["Determinismo.Disk"] :type true)
+(l/deflean on-disk "Determinismo.File.disk" :imports ["Determinismo.Disk"]
+  :takes [[file File]] :gives [:vec :char])
+(l/deflean as-read "Determinismo.File.cache" :imports ["Determinismo.Disk"]
+  :takes [[file File]] :gives [:vec :char])
+(l/deflean unsynced "Determinismo.File.pending" :imports ["Determinismo.Disk"]
+  :takes [[file File]] :gives [:vec Change])
+(l/deflean all-applied "Determinismo.File.applyAll" :imports ["Determinismo.Disk"]
+  :takes [[changes [:vec Change]] [data [:vec :char]]] :gives [:vec :char])
+(l/deflean all-applied-in-parts "Determinismo.File.applyAll_append" :imports ["Determinismo.Disk"])
+(l/deflean applied "Determinismo.Write.apply" :imports ["Determinismo.Disk"])
+(l/deflean file-written "Determinismo.File.write" :imports ["Determinismo.Disk"]
+  :takes [[file File] [change Change]] :gives File)
+(l/deflean file-synced "Determinismo.File.syncOk" :imports ["Determinismo.Disk"]
+  :takes [[file File]] :gives File)
+(l/deflean file-sync-failed "Determinismo.File.syncFailed" :imports ["Determinismo.Disk"]
+  :takes [[file File] [reached [:vec :bool]]] :gives File)
+(l/deflean file-after-crash "Determinismo.File.crash" :imports ["Determinismo.Disk"]
+  :takes [[file File] [kept :nat] [torn :nat]] :gives File)
+
+(l/deflean synced-names "Determinismo.FileSystem.namesDisk" :imports ["Determinismo.Disk"]
+  :takes [[files Files]] :gives [:vec [:pair :string :nat]])
+(l/deflean numbered "Determinismo.FileSystem.inodes" :imports ["Determinismo.Disk"]
+  :takes [[files Files]] :gives [:vec [:pair :nat File]])
+(l/deflean next-number "Determinismo.FileSystem.nextInode" :imports ["Determinismo.Disk"]
+  :takes [[files Files]] :gives :nat)
+(l/deflean number-of "Determinismo.FileSystem.inode" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [name :string]] :gives [:maybe :nat])
+(l/deflean file-named "Determinismo.FileSystem.file?" :imports ["Determinismo.Disk"])
+(l/deflean with-file "Determinismo.FileSystem.setInode" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [i :nat] [file File]] :gives Files)
+(l/deflean after-power-loss "Determinismo.FileSystem.crash" :imports ["Determinismo.Disk"]
+  :takes [[files Files] [kept :nat] [torn :nat]] :gives Files)
+(l/deflean lookup "List.lookup")
+(l/deflean text-of "String.ofList" :takes [[data [:vec :char]]] :gives :string)
+(l/deflean the-same-inside "Option.some.inj")
+(l/deflean file-number "List.lookup"
+  :takes [[i :nat] [numbered [:vec [:pair :nat File]]]] :gives [:maybe File])
+
+(defn sync-failed
+  "The file `name` after a sync of it that failed: which of its changes reached the disk says
+  `reached`, and the others never will."
+  [files name reached]
+  (let [i (number-of files name)]
+    (if (some? i)
+      (let [file (file-number i (numbered files))]
+        (if (some? file)
+          (with-file files i (file-sync-failed file reached))
+          files))
+      files)))
+(l/defschema sync-failed [[files Files] [name :string] [reached [:vec :bool]]] Files)
+
+;; ---------------------------------------------------------------------------
+;; What it says about a file
+;; ---------------------------------------------------------------------------
+
+(l/defprop means?
+  "In the directory `dir`, `name` is the file number `i`, and no other name is."
+  [[dir [:vec [:pair :string :nat]]] [name :string] [i :nat]]
+  (and (= (lookup name dir) (l/some-val i))
+       (l/forall [other :string]
+         (l/=> (= (lookup other dir) (l/some-val i)) (= other name)))))
+
+(l/defprop settled?
+  "All that the file number `i` has is on the disk, and it is one of `options`."
+  [[files Files] [i :nat] [options [:vec [:maybe [:vec :char]]]]]
+  (and (< i (next-number files))
+       (l/exists [f File]
+         (and (= (lookup i (numbered files)) (l/some-val f))
+              (= (as-read f) (on-disk f))
+              (= (unsynced f) [])
+              (l/in? (l/some-val (on-disk f)) options)))))
+
+(l/defprop is-there?
+  "In `dir`, `name` has one of `options`, all of it on the disk, and no other name leads to
+  this file now."
+  [[files Files] [dir [:vec [:pair :string :nat]]] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/exists [i :nat]
+    (and (means? dir name i)
+         (l/forall [other :string]
+           (l/=> (= (lookup other (names files)) (l/some-val i)) (= other name)))
+         (settled? files i options))))
+
+(l/defprop keeps?
+  "In each of the directories `dirs`, `name` has one of `options`. None says that there is no
+  file of this name."
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/forall [dir :in dirs]
+    (or (and (= (lookup name dir) l/none-val) (l/in? l/none-val options))
+        (is-there? files dir name options))))
+
+(l/defprop being-written?
+  "`name` has `data` for reads, and once it is synced the disk has it, too."
+  [[files Files] [name :string] [data [:vec :char]]]
+  (l/exists [i :nat f File]
+    (and (means? (names files) name i)
+         (< i (next-number files))
+         (= (lookup i (numbered files)) (l/some-val f))
+         (= (as-read f) data)
+         (= (all-applied (unsynced f) (on-disk f)) data))))
+
+(l/defprop sound?
+  "In each of the directories `dirs`, two names are two files."
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]]]
+  (l/forall [dir :in dirs]
+    (l/forall [name :string i :nat]
+      (l/=> (= (lookup name dir) (l/some-val i))
+            (and (< i (next-number files))
+                 (l/forall [other :string]
+                   (l/=> (= (lookup other dir) (l/some-val i)) (= other name))))))))
+
+;; ---------------------------------------------------------------------------
+;; Another file is made, or changed
+;; ---------------------------------------------------------------------------
+
+(l/deflemma another-file-stays
+  [[files Files] [i :nat] [j :nat] [f File]]
+  (l/given [another (not= i j)]
+    (= (lookup i (numbered (with-file files j f))) (lookup i (numbered files))))
+  {:proof [(l/simp [with-file])
+           (l/induction (numbered files) :ih ih
+             [] [(l/grind)]
+             [entry & more] [(l/grind)])]})
+
+(l/deflemma the-file-is-what-was-put
+  [[files Files] [i :nat] [f File]]
+  (= (lookup i (numbered (with-file files i f))) (l/some-val f))
+  {:proof [(l/simp [with-file])]})
+
+(l/deflemma of-the-names-that-stay
+  [[dir [:vec [:pair :string :nat]]] [stays? [:fn :string :bool]] [name :string]]
+  (= (lookup name (filter (fn [entry] (stays? (first entry))) dir))
+     (if (= (stays? name) true) (lookup name dir) l/none-val))
+  {:proof [(l/induction dir :ih ih
+             [] [(l/simp)]
+             [entry & more] [(l/grind)])]})
+
+(l/deflemma it-is-there-already
+  [[files Files] [name :string] [i :nat]]
+  (l/given [there (= (lookup name (names files)) (l/some-val i))]
+    (= (created files name) files))
+  {:proof [(l/simp [created number-of there])]})
+
+(l/deflemma made-anew
+  [[files Files] [name :string]]
+  (l/given [new (= (lookup name (names files)) l/none-val)]
+    (l/exists [f File]
+      (and (= (names (created files name)) (cons [name (next-number files)] (names files)))
+           (= (synced-names (created files name)) (synced-names files))
+           (= (next-number (created files name)) (+ (next-number files) 1))
+           (= (numbered (created files name)) (numbered (with-file files (next-number files) f))))))
+  {:proof [(l/simp [created number-of new with-file])]})
+
+(l/deflemma made-beside
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/given [kept (keeps? files dirs name options)
+            another (not= other name)]
+    (keeps? (created files other) dirs name options))
+  {:proof [(l/rcases (Option/nothing-or-something (lookup other (names files))) [new [n there]])
+           [(l/intro dir in-dirs)
+            (l/rcases (kept dir in-dirs) [none [i [means [now [small [f [there rest]]]]]]])
+            [(l/exact (Or/left none))]
+            [(l/obtain [g [names-are [_ [next-is files-are]]]] := (made-anew files other new))
+             (l/have same := (another-file-stays files i (next-number files) g (by l/omega)))
+             (l/refine (Or/right [i means ?_ (by l/omega) f ?_ rest]))
+             [(l/grind)]
+             [(l/grind)]]]
+           [(l/rw [(it-is-there-already files other n there)])
+            (l/exact kept)]]})
+
+(l/deflemma made-soundly
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string]]
+  (l/given [sound (sound? files dirs)
+            now (l/in? (names files) dirs)]
+    (sound? (created files name) (cons (names (created files name)) dirs)))
+  {:proof [(l/rcases (Option/nothing-or-something (lookup name (names files))) [new [n there]])
+           [(l/obtain [g [names-are [_ [next-is files-are]]]] := (made-anew files name new))
+            (l/intro dir in-dirs one i)
+            (l/intro means)
+            (l/have before := (sound (names files) now))
+            (l/rcases (Iff/mp List/mem-cons in-dirs) [is-new was])
+            [(l/subst is-new) (l/grind)]
+            [(l/have then := (sound dir was one i)) (l/grind)]]
+           [(l/rw [(it-is-there-already files name n there)])
+            (l/intro dir in-dirs)
+            (l/exact (sound dir (by (l/grind))))]]})
+
+(l/deflemma another-is-changed
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]] [n :nat] [f File]]
+  (l/given [kept (keeps? files dirs name options)
+            another (not= other name)
+            its (= (lookup other (names files)) (l/some-val n))]
+    (keeps? (with-file files n f) dirs name options))
+  {:proof [(l/intro dir in-dirs)
+           (l/rcases (kept dir in-dirs) [none [i [means [now [small [g [there rest]]]]]]])
+           [(l/exact (Or/left none))]
+           [(l/have differ (not= i n) :by [(l/intro same) (l/subst same) (l/exact (another (now other its)))])
+            (l/refine (Or/right [i means now small g ?_ rest]))
+            (l/rw [(another-file-stays files i n f differ)])
+            (l/exact there)]]})
+
+(l/deflemma written-in-place
+  "To write is to make the file, if there is none, and then to change it."
+  [[files Files] [name :string] [change Change]]
+  (l/exists [n :nat f File]
+    (and (= (lookup name (names (created files name))) (l/some-val n))
+         (= (written files name change) (with-file (created files name) n (file-written f change)))
+         (l/forall [g File]
+           (l/=> (= (lookup n (numbered (created files name))) (l/some-val g)) (= f g)))))
+  {:proof [(l/have there (l/exists [n :nat] (= (lookup name (names (created files name))) (l/some-val n)))
+             :by [(l/rcases (Option/nothing-or-something (lookup name (names files))) [new [n is]])
+                  [(l/obtain [g [names-are _]] := (made-anew files name new))
+                   (l/exact [(next-number files) (by (l/simp [names-are]))])]
+                  [(l/exact [n (by (l/simp [(it-is-there-already files name n is) is]))])]])
+           (l/obtain [n is] := there)
+           (l/refine [n _ is (by (l/simp [written number-of is]) l/rfl) ?_])
+           (l/intro g found)
+           (l/simp [found])]})
+
+(l/deflemma written-beside
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]] [change Change]]
+  (l/given [kept (keeps? files dirs name options)
+            another (not= other name)]
+    (keeps? (written files other change) dirs name options))
+  {:proof [(l/obtain [n [f [its [is _]]]] := (written-in-place files other change))
+           (l/rw [is])
+           (l/exact (another-is-changed _ dirs name other options n _
+                                        (made-beside files dirs name other options kept another) another its))]})
+
+(l/deflemma names-after-writing
+  [[files Files] [name :string] [change Change]]
+  (and (= (names (written files name change)) (names (created files name)))
+       (= (synced-names (written files name change)) (synced-names files)))
+  {:proof [(l/obtain [n [f [its [is _]]]] := (written-in-place files name change))
+           (l/rw [is])
+           (l/simp [with-file])
+           (l/rcases (Option/nothing-or-something (lookup name (names files))) [new [i there]])
+           [(l/obtain [g [_ [synced-are _]]] := (made-anew files name new))
+            (l/exact synced-are)]
+           [(l/rw [(it-is-there-already files name i there)])]]})
+
+(l/deflemma written-soundly
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [change Change]]
+  (l/given [sound (sound? files dirs)
+            now (l/in? (names files) dirs)]
+    (sound? (written files name change) (cons (names (written files name change)) dirs)))
+  {:proof [(l/rw [(And/left (names-after-writing files name change))])
+           (l/obtain [n [f [its [is _]]]] := (written-in-place files name change))
+           (l/rw [is])
+           (l/exact (made-soundly files dirs name sound now))]})
+
+(l/deflemma one-more-change
+  [[changes [:vec Change]] [change Change] [data [:vec :char]]]
+  (= (all-applied (conj changes change) data) (applied change (all-applied changes data)))
+  {:proof [(l/simp [all-applied])]})
+
+(l/deflemma begun-anew
+  "A file opened to be written anew has nothing."
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string]]
+  (l/given [sound (sound? files dirs)
+            now (l/in? (names files) dirs)]
+    (being-written? (written files name (instead [])) name []))
+  {:proof [(l/have sound-now := (written-soundly files dirs name (instead []) sound now _ List/first-is-in name))
+           (l/obtain [n [f [its [is _]]]] := (written-in-place files name (instead [])))
+           (l/rw [is] :at sound-now)
+           (l/rw [is])
+           (l/have alone := (sound-now n its))
+           (l/exact [n _ [its (And/right alone)] (And/left alone) (the-file-is-what-was-put _ _ _) l/rfl
+                     (by (l/simp [file-written one-more-change applied]))])]})
+
+(l/deflemma written-behind
+  [[files Files] [name :string] [had [:vec :char]] [data [:vec :char]]]
+  (l/given [open (being-written? files name had)]
+    (being-written? (written files name (behind data)) name (into had data)))
+  {:proof [(l/obtain [i [f [means [small [there [reads disk]]]]]] := open)
+           (l/obtain [n [g [its [is found]]]] := (written-in-place files name (behind data)))
+           (l/rw [(it-is-there-already files name i (And/left means))] :at [its is found])
+           (l/have same (= n i) :by [(l/have one := (And/left means)) (l/grind)])
+           (l/subst same)
+           (l/have f-is := (found f there))
+           (l/subst f-is)
+           (l/rw [is])
+           (l/refine [n _ means small (the-file-is-what-was-put _ _ _) ?_ ?_])
+           [(l/simp [file-written applied reads])]
+           [(l/simp [file-written one-more-change applied disk])]]})
+
+
+(l/deflemma it-has-it
+  [[files Files] [name :string] [data [:vec :char]]]
+  (l/given [kept (keeps? files [(names files)] name [(l/some-val data)])]
+    (is-there? files (names files) name [(l/some-val data)]))
+  {:proof [(l/rcases (kept (names files) List/first-is-in) [[_ none] there])
+           [(l/simp :at none)]
+           [(l/exact there)]]})
+
+(l/deflemma written-on
+  "A file that is on the disk can be opened to add to it."
+  [[files Files] [name :string] [had [:vec :char]]]
+  (l/given [kept (keeps? files [(names files)] name [(l/some-val had)])]
+    (and (= (created files name) files)
+         (being-written? files name had)))
+  {:proof [(l/obtain [i [means [_ [small [f [there [same [none one]]]]]]]] := (it-has-it files name had kept))
+           (l/have is := (the-same-inside (Iff/mp List/mem-singleton one)))
+           (l/exact [(it-is-there-already files name i (And/left means))
+                     [i f means small there (by (l/rw [same is])) (by (l/simp [none all-applied is]))]])]})
+
+;; ---------------------------------------------------------------------------
+;; A file is synced
+;; ---------------------------------------------------------------------------
+
+(l/deflemma synced-in-place
+  [[files Files] [name :string] [n :nat] [f File]]
+  (l/given [its (= (lookup name (names files)) (l/some-val n))
+            there (= (lookup n (numbered files)) (l/some-val f))]
+    (= (synced files name) (with-file files n (file-synced f))))
+  {:proof [(l/simp [synced number-of its there])]})
+
+(l/deflemma nothing-to-sync
+  [[files Files] [name :string]]
+  (l/given [none (= (lookup name (names files)) l/none-val)]
+    (= (synced files name) files))
+  {:proof [(l/simp [synced number-of none])]})
+
+(l/deflemma then-it-is-on-the-disk
+  [[files Files] [name :string] [data [:vec :char]]]
+  (l/given [open (being-written? files name data)]
+    (keeps? (synced files name) [(names (synced files name))] name [(l/some-val data)]))
+  {:proof [(l/obtain [i [f [means [small [there [reads disk]]]]]] := open)
+           (l/rw [(synced-in-place files name i f (And/left means) there)])
+           (l/intro dir in-dirs)
+           (l/have is := (Iff/mp List/mem-singleton in-dirs))
+           (l/subst is)
+           (l/exact (Or/right [i means (And/right means) small _ (the-file-is-what-was-put _ _ _)
+                               (by (l/simp [file-synced reads disk])) l/rfl
+                               (by (l/simp [file-synced disk]))]))]})
+
+(l/deflemma synced-beside
+  "To sync another file changes nothing here, whether it works or not."
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]] [reached [:vec :bool]]]
+  (l/given [kept (keeps? files dirs name options)
+            another (not= other name)]
+    (and (keeps? (synced files other) dirs name options)
+         (keeps? (sync-failed files other reached) dirs name options)))
+  {:proof [(l/rcases (Option/nothing-or-something (lookup other (names files))) [none [n its]])
+           [(l/simp [synced sync-failed number-of none])
+            (l/exact kept)]
+           [(l/rcases (Option/nothing-or-something (lookup n (numbered files))) [no-file [g there]])
+            [(l/simp [synced sync-failed number-of its no-file])
+             (l/exact [(another-is-changed files dirs name other options n _ kept another its) kept])]
+            [(l/simp [synced sync-failed number-of its there])
+             (l/exact [(another-is-changed files dirs name other options n _ kept another its)
+                       (another-is-changed files dirs name other options n _ kept another its)])]]]})
+
+(l/deflemma syncing-changes-no-name
+  [[files Files] [name :string] [reached [:vec :bool]]]
+  (and (= (names (synced files name)) (names files))
+       (= (synced-names (synced files name)) (synced-names files))
+       (= (next-number (synced files name)) (next-number files))
+       (= (names (sync-failed files name reached)) (names files))
+       (= (synced-names (sync-failed files name reached)) (synced-names files))
+       (= (next-number (sync-failed files name reached)) (next-number files)))
+  {:proof [(l/rcases (Option/nothing-or-something (lookup name (names files))) [none [n its]])
+           [(l/simp [synced sync-failed number-of none])]
+           [(l/rcases (Option/nothing-or-something (lookup n (numbered files))) [no-file [g there]])
+            [(l/simp [synced sync-failed number-of its no-file with-file])]
+            [(l/simp [synced sync-failed number-of its there with-file])]]]})
+
+;; ---------------------------------------------------------------------------
+;; A name changes
+;; ---------------------------------------------------------------------------
+
+(l/deflemma nothing-but-the-names
+  [[files Files] [from :string] [to :string]]
+  (and (= (numbered (renamed files from to)) (numbered files))
+       (= (next-number (renamed files from to)) (next-number files))
+       (= (synced-names (renamed files from to)) (synced-names files))
+       (= (numbered (removed files from)) (numbered files))
+       (= (next-number (removed files from)) (next-number files))
+       (= (synced-names (removed files from)) (synced-names files)))
+  {:proof [(l/rcases (Option/nothing-or-something (lookup from (names files))) [none [n its]])
+           [(l/simp [renamed removed number-of none])]
+           [(l/simp [renamed removed number-of its])]]})
+
+(l/deflemma the-names-then
+  "After a rename the name `to` means what `from` did, `from` nothing, and the others the same."
+  [[files Files] [from :string] [to :string] [name :string] [n :nat]]
+  (l/given [its (= (lookup from (names files)) (l/some-val n))
+            differ (not= from to)]
+    (= (lookup name (names (renamed files from to)))
+       (cond
+         (= name to) (l/some-val n)
+         (= name from) l/none-val
+         :else (lookup name (names files)))))
+  {:proof [(l/have others := (of-the-names-that-stay (names files)
+                                                     (fn [x] (and (not= x from) (not= x to))) name))
+           (l/simp [renamed number-of its])
+           (l/grind)]})
+
+(l/deflemma the-names-without
+  [[files Files] [gone :string] [name :string]]
+  (= (lookup name (names (removed files gone)))
+     (if (= name gone) l/none-val (lookup name (names files))))
+  {:proof [(l/have others := (of-the-names-that-stay (names files) (fn [x] (not= x gone)) name))
+           (l/simp [removed])
+           (l/grind)]})
+
+
+(l/deflemma renamed-beside
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [from :string] [to :string] [options [:vec [:maybe [:vec :char]]]] [n :nat]]
+  (l/given [kept (keeps? files dirs name options)
+            its (= (lookup from (names files)) (l/some-val n))
+            differ (not= from to)
+            one (not= from name)
+            two (not= to name)
+            now (l/in? (names files) dirs)]
+    (keeps? (renamed files from to) (cons (names (renamed files from to)) dirs) name options))
+  {:proof [(l/have look := (fn [x] (the-names-then files from to x n its differ)))
+           (l/obtain [files-are [next-is _]] := (nothing-but-the-names files from to))
+           (l/intro dir in-dirs)
+           (l/rcases (Iff/mp List/mem-cons in-dirs) [is-new was])
+           [(l/subst is-new)
+            (l/rcases (kept (names files) now) [[none allowed] [i [means [only settled]]]])
+            [(l/exact (Or/left [(by (l/grind)) allowed]))]
+            [(l/refine (Or/right [i ?_ ?_ ?_]))
+             [(l/simp [means?] :at [means ⊢]) (l/grind)]
+             [(l/grind)]
+             [(l/simp [settled? files-are next-is] :at [settled ⊢]) (l/exact settled)]]]
+           [(l/rcases (kept dir was) [none [i [means [only settled]]]])
+            [(l/exact (Or/left none))]
+            [(l/refine (Or/right [i means ?_ ?_]))
+             [(l/grind)]
+             [(l/simp [settled? files-are next-is] :at [settled ⊢]) (l/exact settled)]]]]})
+
+(l/deflemma one-or-the-other
+  "Once `from`, all of it on the disk, is renamed to `to`, that name has what it had, or this,
+  whatever moment of the directory a power loss brings back."
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [from :string] [to :string] [before [:vec [:maybe [:vec :char]]]] [after [:vec :char]]]
+  (l/given [kept (keeps? files dirs to before)
+            new (keeps? files [(names files)] from [(l/some-val after)])
+            differ (not= from to)]
+    (keeps? (renamed files from to) (cons (names (renamed files from to)) dirs) to
+            (conj before (l/some-val after))))
+  {:proof [(l/obtain [n [means-n [only-n settled-n]]] := (it-has-it files from after new))
+           (l/have look := (fn [x] (the-names-then files from to x n (And/left means-n) differ)))
+           (l/obtain [files-are [next-is _]] := (nothing-but-the-names files from to))
+           (l/intro dir in-dirs)
+           (l/rcases (Iff/mp List/mem-cons in-dirs) [is-new was])
+           [(l/subst is-new)
+            (l/refine (Or/right [n ?_ ?_ ?_]))
+            [(l/simp [means?] :at [means-n ⊢]) (l/grind)]
+            [(l/simp [means?] :at means-n) (l/grind)]
+            [(l/simp [settled? files-are next-is] :at [settled-n ⊢]) (l/grind)]]
+           [(l/rcases (kept dir was) [[none allowed] [i [means [only settled]]]])
+            [(l/exact (Or/left [none (List/mem-append-left _ allowed)]))]
+            [(l/refine (Or/right [i means ?_ ?_]))
+             [(l/simp [means?] :at means-n) (l/grind)]
+             [(l/simp [settled? files-are next-is] :at [settled ⊢]) (l/grind)]]]]})
+
+(l/deflemma renamed-to-it
+  [[files Files] [from :string] [to :string] [data [:vec :char]]]
+  (l/given [new (keeps? files [(names files)] from [(l/some-val data)])
+            differ (not= from to)]
+    (keeps? (renamed files from to) [(names (renamed files from to))] to [(l/some-val data)]))
+  {:proof [(l/have none (keeps? files [] to []) :by [(l/simp [keeps?])])
+           (l/exact (one-or-the-other files [] from to [] data none new differ))]})
+
+(l/deflemma renamed-soundly
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [from :string] [to :string]]
+  (l/given [sound (sound? files dirs)
+            differ (not= from to)
+            now (l/in? (names files) dirs)]
+    (sound? (renamed files from to) (cons (names (renamed files from to)) dirs)))
+  {:proof [(l/obtain [_ [next-is _]] := (nothing-but-the-names files from to))
+           (l/intro dir in-dirs)
+           (l/rcases (Iff/mp List/mem-cons in-dirs) [is-new was])
+           [(l/subst is-new)
+            (l/have before := (sound (names files) now))
+            (l/rcases (Option/nothing-or-something (lookup from (names files))) [none [n its]])
+            [(l/have same (= (renamed files from to) files) :by [(l/simp [renamed number-of none])])
+             (l/rw [same])
+             (l/exact before)]
+            [(l/have look := (fn [x] (the-names-then files from to x n its differ)))
+             (l/grind)]]
+           [(l/have before := (sound dir was)) (l/grind)]]})
+
+(l/deflemma removed-beside
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/given [kept (keeps? files dirs name options)
+            another (not= other name)
+            now (l/in? (names files) dirs)]
+    (keeps? (removed files other) (cons (names (removed files other)) dirs) name options))
+  {:proof [(l/have look := (the-names-without files other))
+           (l/obtain [_ [_ [_ [files-are [next-is _]]]]] := (nothing-but-the-names files other other))
+           (l/intro dir in-dirs)
+           (l/rcases (Iff/mp List/mem-cons in-dirs) [is-new was])
+           [(l/subst is-new)
+            (l/rcases (kept (names files) now) [[none allowed] [i [means [only settled]]]])
+            [(l/exact (Or/left [(by (l/grind)) allowed]))]
+            [(l/refine (Or/right [i ?_ ?_ ?_]))
+             [(l/simp [means?] :at [means ⊢]) (l/grind)]
+             [(l/grind)]
+             [(l/simp [settled? files-are next-is] :at [settled ⊢]) (l/exact settled)]]]
+           [(l/rcases (kept dir was) [none [i [means [only settled]]]])
+            [(l/exact (Or/left none))]
+            [(l/refine (Or/right [i means ?_ ?_]))
+             [(l/grind)]
+             [(l/simp [settled? files-are next-is] :at [settled ⊢]) (l/exact settled)]]]]})
+
+(l/deflemma removed-soundly
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string]]
+  (l/given [sound (sound? files dirs)
+            now (l/in? (names files) dirs)]
+    (sound? (removed files name) (cons (names (removed files name)) dirs)))
+  {:proof [(l/have look := (the-names-without files name))
+           (l/obtain [_ [_ [_ [_ [next-is _]]]]] := (nothing-but-the-names files name name))
+           (l/intro dir in-dirs)
+           (l/rcases (Iff/mp List/mem-cons in-dirs) [is-new was])
+           [(l/subst is-new) (l/have before := (sound (names files) now)) (l/grind)]
+           [(l/have before := (sound dir was)) (l/grind)]]})
+
+;; ---------------------------------------------------------------------------
+;; A crash
+;; ---------------------------------------------------------------------------
+
+(l/defspec directories
+  "What the directory can be after a power loss: what it is, what it was at its last sync, and
+  each moment between them."
+  [[files Files] [seen [:vec [:vec [:pair :string :nat]]]]] [:vec [:vec [:pair :string :nat]]]
+  (cons (names files) (cons (synced-names files) seen)))
+
+(l/deflemma its-names-are-synced
+  [[files Files] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/given [kept (keeps? files [(names files)] name options)]
+    (keeps? (directory-synced files) (directories (directory-synced files) []) name options))
+  {:proof [(l/intro dir in-dirs)
+           (l/have is (= dir (names files)) :by [(l/simp [directories directory-synced] :at in-dirs) (l/exact in-dirs)])
+           (l/subst is)
+           (l/exact (kept (names files) List/first-is-in))]})
+
+(l/defprop may-leave?
+  "Whether a power loss, when the node had `files`, may leave `after`. The directory is as at
+  any moment since its last sync. Of each file some of the changes that weren't synced may be
+  there, and a part of the next one."
+  [[files Files] [seen [:vec [:vec [:pair :string :nat]]]] [after Files]]
+  (and (l/in? (names after) (directories files seen))
+       (= (synced-names after) (names after))
+       (= (next-number after) (next-number files))
+       (l/forall [i :nat]
+         (l/exists [kept :nat torn :nat]
+           (and (l/forall [f File]
+                  (l/=> (= (lookup i (numbered files)) (l/some-val f))
+                        (= (lookup i (numbered after)) (l/some-val (file-after-crash f kept torn)))))
+                (l/=> (= (lookup i (numbered files)) l/none-val)
+                      (= (lookup i (numbered after)) l/none-val)))))))
+
+(l/deflemma what-is-synced-stays
+  [[files Files] [seen [:vec [:vec [:pair :string :nat]]]] [after Files] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/given [kept (keeps? files (directories files seen) name options)
+            left (may-leave? files seen after)]
+    (keeps? after (directories after []) name options))
+  {:proof [(l/obtain [was [synced-are [next-is files-are]]] := left)
+           (l/intro dir in-dirs)
+           (l/have is (= dir (names after)) :by [(l/simp [directories synced-are] :at in-dirs) (l/exact in-dirs)])
+           (l/subst is)
+           (l/rcases (kept (names after) was) [gone [i [means [_ [small [f [there [same [none one]]]]]]]]])
+           [(l/exact (Or/left gone))]
+           [(l/obtain [n [torn [found _]]] := (files-are i))
+            (l/refine (Or/right [i means (And/right means) (by l/omega) (file-after-crash f n torn) (found f there)
+                                 ?_ ?_ ?_]))
+            [(l/simp [file-after-crash])]
+            [(l/simp [file-after-crash])]
+            [(l/simp [file-after-crash none all-applied]) (l/exact one)]]]})
+
+(l/deflemma still-sound
+  [[files Files] [seen [:vec [:vec [:pair :string :nat]]]] [after Files]]
+  (l/given [sound (sound? files (directories files seen))
+            left (may-leave? files seen after)]
+    (sound? after (directories after [])))
+  {:proof [(l/obtain [was [synced-are [next-is _]]] := left)
+           (l/intro dir in-dirs)
+           (l/have is (= dir (names after)) :by [(l/simp [directories synced-are] :at in-dirs) (l/exact in-dirs)])
+           (l/subst is)
+           (l/have before := (sound (names after) was))
+           (l/grind)]})
+
+(l/defthm determinismos-power-loss-is-one
+  "The power losses of determinismo's own model are among those that these proofs allow."
+  [[files Files] [seen [:vec [:vec [:pair :string :nat]]]] [kept :nat] [torn :nat]]
+  (may-leave? files seen (after-power-loss files kept torn))
+  {:proof [(l/refine [(by (l/simp [after-power-loss directories])) l/rfl l/rfl ?_])
+           (l/intro i)
+           (l/refine [kept torn ?_])
+           (l/simp :only [after-power-loss])
+           (l/induction (numbered files) :ih ih
+             [] [(l/simp)]
+             [entry & more] [(l/grind)])]})
+
+(l/deflemma reads-what-it-has
+  [[files Files] [name :string] [data [:vec :char]]]
+  (l/given [kept (keeps? files [(names files)] name [(l/some-val data)])]
+    (= (contents files name) (l/some-val data)))
+  {:proof [(l/obtain [i [means [_ [_ [f [there [same [_ one]]]]]]]] := (it-has-it files name data kept))
+           (l/have is := (the-same-inside (Iff/mp List/mem-singleton one)))
+           (l/have its := (And/left means))
+           (l/simp [contents file-named number-of its there same is])]})
+
+(l/deflemma of-fewer-moments
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [fewer [:vec [:vec [:pair :string :nat]]]] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/given [kept (keeps? files dirs name options)
+            among (l/forall [dir :in fewer] (l/in? dir dirs))]
+    (keeps? files fewer name options))
+  {:proof [(l/exact (fn [dir in-fewer] (kept dir (among dir in-fewer))))]})
+
+;; ---------------------------------------------------------------------------
+;; What the C++ calls do
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Fate
+  [;; what is to happen to a call: whether it works, how much it does at most, and which of a
+   ;; file's changes reach the disk when a sync of it fails
+   [:works :bool]
+   [:amount :nat]
+   [:reached [:vec :bool]]])
+
+(l/defstruct-model Disk
+  [[:files Files]
+   ;; the directory of the files, and how it was at each moment since its last sync
+   [:dir :string]
+   [:seen [:vec [:vec [:pair :string :nat]]]]
+   ;; the file that is open to be written
+   [:opened :string]
+   ;; of each call to come; none behind them works
+   [:fates [:vec Fate]]])
+
+(def disk (atom nil))
+(l/defschema disk [] Disk)
+
+(defn no-luck [] {:works false :amount 0 :reached []})
+(l/defschema no-luck [] Fate)
+
+(defn next-fate [d]
+  (if (empty? (:fates d)) (no-luck) (first (:fates d))))
+(l/defschema next-fate [[d Disk]] Fate)
+
+(defn later [d]
+  (assoc d :fates (rest (:fates d))))
+(l/defschema later [[d Disk]] Disk)
+
+(defn renaming
+  "The directory changes with `files`. It may still be as it is now after a power loss."
+  [d files]
+  (assoc d :files files :seen (conj (:seen d) (names (:files d)))))
+(l/defschema renaming [[d Disk] [files Files]] Disk)
+
+(defn after-open [d path add]
+  (assoc (renaming d (if (= add 1)
+                       (created (:files d) path)
+                       (written (:files d) path (instead []))))
+         :opened path))
+(l/defschema after-open [[d Disk] [path :string] [add :i64]] Disk)
+
+(defn after-write [d part]
+  (assoc d :files (written (:files d) (:opened d) (behind part))))
+(l/defschema after-write [[d Disk] [part [:vec :char]]] Disk)
+
+(defn after-sync [d]
+  (assoc d :files (synced (:files d) (:opened d))))
+(l/defschema after-sync [[d Disk]] Disk)
+
+(defn after-failed-sync [d reached]
+  (assoc d :files (sync-failed (:files d) (:opened d) reached)))
+(l/defschema after-failed-sync [[d Disk] [reached [:vec :bool]]] Disk)
+
+(defn after-directory-sync [d]
+  (assoc d :files (directory-synced (:files d)) :seen []))
+(l/defschema after-directory-sync [[d Disk]] Disk)
+
+(defn open-write [path add]
+  (let [d (deref disk)]
+    (if (:works (next-fate d))
+      (do (reset! disk (after-open (later d) path add)) 3)
+      (do (reset! disk (later d)) -5))))
+(l/defschema open-write [[path :string] [add :i64]] :i64)
+
+(defn taken
+  "How much of `n` bytes a write takes: some of them, or all."
+  [n fate]
+  (max 1 (min n (:amount fate))))
+(l/defschema taken [[n :i64] [fate Fate]] :i64)
+
+(defn write-once [fd data from n]
+  (let [d (deref disk)
+        fate (next-fate d)
+        n (taken n fate)]
+    (if (:works fate)
+      (do (reset! disk (after-write (later d) (vec (subs data from (+ from n))))) n)
+      (do (reset! disk (later d)) -5))))
+(l/defschema write-once [[fd :i64] [data :string] [from :i64] [n :i64]] :i64)
+
+(defn fsync [fd]
+  (let [d (deref disk)
+        fate (next-fate d)]
+    (if (:works fate)
+      (do (reset! disk (after-sync (later d))) 0)
+      (do
+        ;; (Nothing more happens to a process that is dead.)
+        (when (seq (:fates d))
+          (reset! disk (after-failed-sync (later d) (:reached fate))))
+        -5))))
+(l/defschema fsync [[fd :i64]] :i64)
+
+(defn close-file [fd] 0)
+(l/defschema close-file [[fd :i64]] :i64)
+
+(defn rename-file [from to]
+  (let [d (deref disk)]
+    (if (:works (next-fate d))
+      (do (reset! disk (renaming (later d) (renamed (:files d) from to))) 0)
+      (do (reset! disk (later d)) -5))))
+(l/defschema rename-file [[from :string] [to :string]] :i64)
+
+(defn delete-file [path]
+  (let [d (deref disk)]
+    (if (:works (next-fate d))
+      (do (reset! disk (renaming (later d) (removed (:files d) path))) 0)
+      (do (reset! disk (later d)) -5))))
+(l/defschema delete-file [[path :string]] :i64)
+
+(defn sync-dir [path]
+  (let [d (deref disk)]
+    (cond
+      (not (:works (next-fate d))) (do (reset! disk (later d)) -5)
+      (= path (:dir d)) (do (reset! disk (after-directory-sync (later d))) 0)
+      :else (do (reset! disk (later d)) 0))))
+(l/defschema sync-dir [[path :string]] :i64)
+
+(defn part-of
+  "What is of a file from `at` to `end`, or nothing when there is no file."
+  [data at end]
+  (if (nil? data) "" (subs (text-of data) at end)))
+(l/defschema part-of [[data [:maybe [:vec :char]]] [at :i64] [end :i64]] :string)
+
+(defn read-part
+  "The `n` bytes from `at` on, or only a start of them."
+  [path at n]
+  (let [d (deref disk)
+        fate (next-fate d)]
+    (reset! disk (later d))
+    (part-of (contents (:files d) path) at (+ at (if (:works fate) n (min n (:amount fate)))))))
+(l/defschema read-part [[path :string] [at :i64] [n :i64]] :string)
+
+(l/defcpp-model "raft_open_write" open-write)
+(l/defcpp-model "raft_write_once" write-once)
+(l/defcpp-model "raft_fsync_fd" fsync)
+(l/defcpp-model "raft_close_fd" close-file)
+(l/defcpp-model "raft_rename_file" rename-file)
+(l/defcpp-model "raft_sync_dir" sync-dir)
+(l/defcpp-model "db_delete_file" delete-file)
+(l/defcpp-model "db_read_part" read-part)
+
+;; ---------------------------------------------------------------------------
+;; What a call leaves on the disk
+;; ---------------------------------------------------------------------------
+
+(l/defspec moments
+  "What the directory can be after a power loss."
+  [[d Disk]] [:vec [:vec [:pair :string :nat]]]
+  (directories (:files d) (:seen d)))
+
+(l/defprop on-disk?
+  "Whatever happens, `name` has one of `options`."
+  [[d Disk] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (keeps? (:files d) (moments d) name options))
+
+(l/defprop here?
+  "All that `name` has is on the disk, and it is one of `options`. The name itself may not be."
+  [[d Disk] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (keeps? (:files d) [(names (:files d))] name options))
+
+(l/defprop open?
+  "The open file has `data`, and once it is synced the disk has it, too."
+  [[d Disk] [data [:vec :char]]]
+  (being-written? (:files d) (:opened d) data))
+
+(l/defprop sound-disk? [[d Disk]]
+  (sound? (:files d) (moments d)))
+
+(l/defprop others-stay?
+  "What is on the disk `d` is on `e`, too, but for the names `but`."
+  [[d Disk] [e Disk] [but [:vec :string]]]
+  (and (= (:dir e) (:dir d))
+       (l/=> (sound-disk? d) (sound-disk? e))
+       (l/forall [name :string options [:vec [:maybe [:vec :char]]]]
+         (l/=> (not (l/in? name but))
+               (and (l/=> (on-disk? d name options) (on-disk? e name options))
+                    (l/=> (here? d name options) (here? e name options)))))))
+
+(l/deflemma nothing-happens [[d Disk] [but [:vec :string]]]
+  (and (others-stay? d d but) (others-stay? d (later d) but))
+  {:proof [(l/exact [[l/rfl (fn [x] x) (fn [name options other] [(fn [x] x) (fn [x] x)])]
+                     [l/rfl (fn [x] x) (fn [name options other] [(fn [x] x) (fn [x] x)])]])]})
+
+(l/deflemma one-after-the-other
+  [[d Disk] [e Disk] [f Disk] [a [:vec :string]] [b [:vec :string]] [but [:vec :string]]]
+  (l/given [first (others-stay? d e a)
+            then (others-stay? e f b)
+            a-among (l/forall [name :in a] (l/in? name but))
+            b-among (l/forall [name :in b] (l/in? name but))]
+    (others-stay? d f but))
+  {:proof [(l/obtain [dir-a [sound-a stay-a]] := first)
+           (l/obtain [dir-b [sound-b stay-b]] := then)
+           (l/refine [(by (l/rw [dir-b dir-a])) (fn [x] (sound-b (sound-a x))) ?_])
+           (l/intro name options other)
+           (l/have not-a := (fn [in] (other (a-among name in))))
+           (l/have not-b := (fn [in] (other (b-among name in))))
+           (l/exact [(fn [x] ((And/left (stay-b name options not-b)) ((And/left (stay-a name options not-a)) x)))
+                     (fn [x] ((And/right (stay-b name options not-b)) ((And/right (stay-a name options not-a)) x)))])]})
+
+(l/deflemma in-the-new-names-too
+  [[files Files] [new Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/given [kept (keeps? new dirs name options)
+            now (l/in? (names files) dirs)
+            same (= (lookup name (names new)) (lookup name (names files)))]
+    (keeps? new (cons (names new) dirs) name options))
+  {:proof [(l/intro dir in-dirs)
+           (l/rcases (Iff/mp List/mem-cons in-dirs) [is-new was])
+           [(l/subst is-new)
+            (l/rcases (kept (names files) now) [[none allowed] [i [means [only settled]]]])
+            [(l/exact (Or/left [(by (l/rw [same]) (l/exact none)) allowed]))]
+            [(l/exact (Or/right [i [(by (l/rw [same]) (l/exact (And/left means))) only] only settled]))]]
+           [(l/exact (kept dir was))]]})
+
+(l/deflemma another-name-means-the-same
+  [[files Files] [name :string] [other :string]]
+  (l/given [another (not= other name)]
+    (= (lookup name (names (created files other))) (lookup name (names files))))
+  {:proof [(l/rcases (Option/nothing-or-something (lookup other (names files))) [new [n there]])
+           [(l/obtain [g [names-are _]] := (made-anew files other new))
+            (l/rw [names-are])
+            (l/grind)]
+           [(l/rw [(it-is-there-already files other n there)])]]})
+
+(l/deflemma what-the-directory-can-be
+  [[d Disk] [new Files] [dir [:vec [:pair :string :nat]]]]
+  (l/given [same (= (synced-names new) (synced-names (:files d)))
+            can (l/in? dir (moments (renaming d new)))]
+    (l/in? dir (cons (names new) (moments d))))
+  {:proof [(l/simp [moments directories renaming same] :at can)
+           (l/simp [moments directories])
+           (l/grind)]})
+
+(l/deflemma the-directory-changes
+  "What has to be shown when files are made or named: it stays so in the directory as it is then."
+  [[d Disk] [new Files] [but [:vec :string]]]
+  (l/given [same (= (synced-names new) (synced-names (:files d)))
+            sound (l/=> (sound? (:files d) (moments d))
+                        (sound? new (cons (names new) (moments d))))
+            stay (l/forall [dirs [:vec [:vec [:pair :string :nat]]] name :string options [:vec [:maybe [:vec :char]]]]
+                   (l/=> (not (l/in? name but))
+                         (l/in? (names (:files d)) dirs)
+                         (keeps? (:files d) dirs name options)
+                         (keeps? new (cons (names new) dirs) name options)))]
+    (others-stay? d (renaming d new) but))
+  {:proof [(l/refine [l/rfl ?_ ?_])
+           [(l/intro was dir can)
+            (l/exact (sound was dir (what-the-directory-can-be d new dir same can)))]
+           [(l/intro name options other)
+            (l/refine [?_ ?_])
+            [(l/intro was dir can)
+             (l/exact (stay (moments d) name options other List/first-is-in was
+                            dir (what-the-directory-can-be d new dir same can)))]
+            [(l/intro was dir can)
+             (l/have is := (Iff/mp List/mem-singleton can))
+             (l/subst is)
+             (l/exact (stay _ name options other List/first-is-in was _ List/first-is-in))]]]})
+
+(l/deflemma a-made-one-is-not-synced
+  [[files Files] [name :string]]
+  (= (synced-names (created files name)) (synced-names files))
+  {:proof [(l/rcases (Option/nothing-or-something (lookup name (names files))) [new [n there]])
+           [(l/obtain [g [_ [is _]]] := (made-anew files name new)) (l/exact is)]
+           [(l/rw [(it-is-there-already files name n there)])]]})
+
+(l/deflemma not-this-one [[name :string] [path :string]]
+  (l/given [out (not (l/in? name [path]))]
+    (not= path name))
+  {:proof [(l/intro is) (l/exact (out (by (l/simp [is]))))]})
+
+(l/deflemma opened-beside
+  "To open a file changes nothing for the others."
+  [[d Disk] [path :string] [add :i64]]
+  (others-stay? d (after-open d path add) [path])
+  {:proof [(l/if [adding (= add 1)]
+             [(l/have all := (the-directory-changes d (created (:files d) path) [path]
+                               (a-made-one-is-not-synced (:files d) path)
+                               (fn [sound] (made-soundly (:files d) (moments d) path sound List/first-is-in))
+                               (fn [dirs name options out now kept]
+                                 (in-the-new-names-too (:files d) _ dirs name options
+                                   (made-beside (:files d) dirs name path options kept (not-this-one name path out))
+                                   now
+                                   (another-name-means-the-same (:files d) name path (not-this-one name path out))))))
+              (l/simp :only [after-open adding ite-true])
+              (l/exact all)]
+             [(l/have named := (names-after-writing (:files d) path (instead [])))
+              (l/have all := (the-directory-changes d (written (:files d) path (instead [])) [path]
+                               (And/right named)
+                               (fn [sound] (written-soundly (:files d) (moments d) path (instead []) sound List/first-is-in))
+                               (fn [dirs name options out now kept]
+                                 (in-the-new-names-too (:files d) _ dirs name options
+                                   (written-beside (:files d) dirs name path options (instead []) kept
+                                                   (not-this-one name path out))
+                                   now
+                                   (by (l/rw [(And/left named)])
+                                       (l/exact (another-name-means-the-same (:files d) name path
+                                                                            (not-this-one name path out))))))))
+              (l/simp :only [after-open adding ite-false])
+              (l/exact all)])]})
+
+(l/deflemma opened-anew
+  [[d Disk] [path :string]]
+  (l/given [sound (sound-disk? d)]
+    (open? (after-open d path 0) []))
+  {:proof [(l/exact (begun-anew (:files d) (moments d) path sound List/first-is-in))]})
+
+(l/deflemma opened-to-add
+  [[d Disk] [path :string] [had [:vec :char]]]
+  (l/given [kept (here? d path [(l/some-val had)])]
+    (open? (after-open d path 1) had))
+  {:proof [(l/obtain [same open] := (written-on (:files d) path had kept))
+           (l/simp :only [open? after-open renaming same ite-true])
+           (l/exact open)]})
+
+;; ---------------------------------------------------------------------------
+;; Writing to the open file, and syncing it
+;; ---------------------------------------------------------------------------
+
+(l/deflemma the-names-stay
+  "What changes in the open file only changes nothing for the others."
+  [[d Disk] [new Files]]
+  (l/given [same (= (names new) (names (:files d)))
+            synced-same (= (synced-names new) (synced-names (:files d)))
+            next-same (= (next-number new) (next-number (:files d)))
+            stay (l/forall [dirs [:vec [:vec [:pair :string :nat]]] name :string options [:vec [:maybe [:vec :char]]]]
+                   (l/=> (not (l/in? name [(:opened d)]))
+                         (keeps? (:files d) dirs name options)
+                         (keeps? new dirs name options)))]
+    (others-stay? d (assoc d :files new) [(:opened d)]))
+  {:proof [(l/simp :only [others-stay? sound-disk? on-disk? here? moments directories same synced-same])
+           (l/refine [(by l/trivial) ?_ ?_])
+           [(l/simp :only [sound? next-same]) (l/exact (fn [x] x))]
+           [(l/intro name options out)
+            (l/exact [(stay _ name options out) (stay _ name options out)])]]})
+
+(l/deflemma it-is-there [[d Disk] [had [:vec :char]]]
+  (l/given [open (open? d had)]
+    (= (created (:files d) (:opened d)) (:files d)))
+  {:proof [(l/obtain [i [_ [means _]]] := open)
+           (l/exact (it-is-there-already (:files d) (:opened d) i (And/left means)))]})
+
+(l/deflemma written-beside-the-others
+  [[d Disk] [had [:vec :char]] [part [:vec :char]]]
+  (l/given [open (open? d had)]
+    (and (open? (after-write d part) (into had part))
+         (others-stay? d (after-write d part) [(:opened d)])))
+  {:proof [(l/have there := (it-is-there d had open))
+           (l/obtain [named synced-named] := (names-after-writing (:files d) (:opened d) (behind part)))
+           (l/obtain [n [f [_ [is _]]]] := (written-in-place (:files d) (:opened d) (behind part)))
+           (l/rw [there] :at [named is])
+           (l/refine [(written-behind (:files d) (:opened d) had part open)
+                      (the-names-stay d (written (:files d) (:opened d) (behind part)) named synced-named ?_ ?_)])
+           [(l/rw [is]) l/rfl]
+           [(l/intro dirs name options out kept)
+            (l/exact (written-beside (:files d) dirs name (:opened d) options (behind part) kept
+                                     (not-this-one name (:opened d) out)))]]})
+
+(l/deflemma synced-beside-the-others
+  [[d Disk] [reached [:vec :bool]]]
+  (and (others-stay? d (after-sync d) [(:opened d)])
+       (others-stay? d (after-failed-sync d reached) [(:opened d)]))
+  {:proof [(l/obtain [a [b [c [a-failed [b-failed c-failed]]]]] :=
+                     (syncing-changes-no-name (:files d) (:opened d) reached))
+           (l/exact [(the-names-stay d (synced (:files d) (:opened d)) a b c
+                       (fn [dirs name options out kept]
+                         (And/left (synced-beside (:files d) dirs name (:opened d) options reached kept
+                                                  (not-this-one name (:opened d) out)))))
+                     (the-names-stay d (sync-failed (:files d) (:opened d) reached) a-failed b-failed c-failed
+                       (fn [dirs name options out kept]
+                         (And/right (synced-beside (:files d) dirs name (:opened d) options reached kept
+                                                   (not-this-one name (:opened d) out)))))])]})
+
+(l/deflemma once-it-is-synced
+  [[d Disk] [data [:vec :char]]]
+  (l/given [open (open? d data)]
+    (here? (after-sync d) (:opened d) [(l/some-val data)]))
+  {:proof [(l/exact (then-it-is-on-the-disk (:files d) (:opened d) data open))]})
+
+;; ---------------------------------------------------------------------------
+;; Names change, and are synced
+;; ---------------------------------------------------------------------------
+
+(l/deflemma neither-of-them [[name :string] [from :string] [to :string]]
+  (l/given [out (not (l/in? name [from to]))]
+    (and (not= from name) (not= to name)))
+  {:proof [(l/exact [(by (l/intro is) (l/exact (out (by (l/simp [is])))))
+                     (by (l/intro is) (l/exact (out (by (l/simp [is])))))])]})
+
+(l/deflemma renamed-beside-the-others
+  [[d Disk] [from :string] [to :string]]
+  (l/given [differ (not= from to)]
+    (others-stay? d (renaming d (renamed (:files d) from to)) [from to]))
+  {:proof [(l/obtain [_ [_ [synced-same _]]] := (nothing-but-the-names (:files d) from to))
+           (l/refine (the-directory-changes d _ [from to] synced-same
+                       (fn [sound] (renamed-soundly (:files d) (moments d) from to sound differ List/first-is-in))
+                       ?_))
+           (l/intro dirs name options out now kept)
+           (l/obtain [not-from not-to] := (neither-of-them name from to out))
+           (l/rcases (Option/nothing-or-something (lookup from (names (:files d)))) [none [n its]])
+           [(l/have same (= (renamed (:files d) from to) (:files d)) :by [(l/simp [renamed number-of none])])
+            (l/rw [same])
+            (l/exact (in-the-new-names-too (:files d) (:files d) dirs name options kept now l/rfl))]
+           [(l/exact (renamed-beside (:files d) dirs name from to options n kept its differ not-from not-to now))]]})
+
+(l/deflemma removed-beside-the-others
+  [[d Disk] [path :string]]
+  (others-stay? d (renaming d (removed (:files d) path)) [path])
+  {:proof [(l/obtain [_ [_ [_ [_ [_ synced-same]]]]] := (nothing-but-the-names (:files d) path path))
+           (l/exact (the-directory-changes d _ [path] synced-same
+                      (fn [sound] (removed-soundly (:files d) (moments d) path sound List/first-is-in))
+                      (fn [dirs name options out now kept]
+                        (removed-beside (:files d) dirs name path options kept (not-this-one name path out) now))))]})
+
+(l/deflemma put-in-its-place
+  "Once what is on the disk is renamed, the new name has this, or what it had before."
+  [[d Disk] [from :string] [to :string] [before [:vec [:maybe [:vec :char]]]] [data [:vec :char]]]
+  (l/given [kept (on-disk? d to before)
+            new (here? d from [(l/some-val data)])
+            differ (not= from to)]
+    (and (on-disk? (renaming d (renamed (:files d) from to)) to (conj before (l/some-val data)))
+         (here? (renaming d (renamed (:files d) from to)) to [(l/some-val data)])))
+  {:proof [(l/obtain [_ [_ [synced-same _]]] := (nothing-but-the-names (:files d) from to))
+           (l/refine [?_ (renamed-to-it (:files d) from to data new differ)])
+           (l/intro dir can)
+           (l/exact (one-or-the-other (:files d) (moments d) from to before data kept new differ dir
+                                      (what-the-directory-can-be d _ dir synced-same can)))]})
+
+(l/deflemma nothing-else-to-lose [[d Disk]]
+  (and (= (names (:files (after-directory-sync d))) (names (:files d)))
+       (= (moments (after-directory-sync d)) [(names (:files d)) (names (:files d))])
+       (= (numbered (:files (after-directory-sync d))) (numbered (:files d)))
+       (= (next-number (:files (after-directory-sync d))) (next-number (:files d))))
+  {:proof [(l/exact [l/rfl l/rfl l/rfl l/rfl])]})
+
+(l/deflemma then-its-name-is-on-the-disk
+  [[d Disk] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/given [kept (here? d name options)]
+    (on-disk? (after-directory-sync d) name options))
+  {:proof [(l/intro dir can)
+           (l/have is (= dir (names (:files d))) :by [(l/rw [(And/left (And/right (nothing-else-to-lose d)))] :at can)
+                                                     (l/simp :at can) (l/exact can)])
+           (l/subst is)
+           (l/exact (kept _ List/first-is-in))]})
+
+(l/deflemma what-is-on-the-disk-is-here
+  [[d Disk] [name :string] [options [:vec [:maybe [:vec :char]]]]]
+  (l/given [kept (on-disk? d name options)]
+    (here? d name options))
+  {:proof [(l/intro dir can)
+           (l/have is := (Iff/mp List/mem-singleton can))
+           (l/subst is)
+           (l/exact (kept _ List/first-is-in))]})
+
+(l/deflemma a-synced-directory-changes-nothing
+  [[d Disk] [but [:vec :string]]]
+  (others-stay? d (after-directory-sync d) but)
+  {:proof [(l/refine [l/rfl ?_ ?_])
+           [(l/intro sound dir can)
+            (l/have is (= dir (names (:files d))) :by [(l/rw [(And/left (And/right (nothing-else-to-lose d)))] :at can)
+                                                       (l/simp :at can) (l/exact can)])
+            (l/subst is)
+            (l/exact (sound _ List/first-is-in))]
+           [(l/intro name options out)
+            (l/exact [(fn [kept] (then-its-name-is-on-the-disk d name options (what-is-on-the-disk-is-here d name options kept)))
+                      (fn [kept] kept)])]]})
+
+;; ---------------------------------------------------------------------------
+;; raft.durable
+;; ---------------------------------------------------------------------------
+
+(l/defschema raft.durable/done! [[rc :i64] [what :string] [path :string]] :i64)
+(l/defschema raft.durable/parent-dir [[path :string]] :string)
+(l/defschema raft.durable/sync-dir! [[path :string]] :nil)
+(l/defschema raft.durable/write-from! [[fd :i64] [data :string] [from :i64] [path :string]] :nil)
+(l/defrecursion-fuel raft.durable/write-from! (inc (count data)))
+(l/defschema raft.durable/write-to! [[path :string] [add? :bool] [data :string]] :nil)
+(l/defschema raft.durable/replace! [[path :string] [data :string]] :nil)
+
+(l/deflemma what-is-taken
+  [[n :i64] [fate Fate]]
+  (l/given [some-left (<= 1 n)]
+    (l/exists [m :nat]
+      (and (= (taken n fate) m) (<= 1 m) (<= (l/int m) (l/int n)))))
+  {:proof [(l/simp :only [taken])
+           (l/refine [(l/nat (max 1 (min (l/int n) (l/int (:amount fate))))) ?_ ?_ ?_])
+           (l/all-goals l/omega)]})
+
+(l/deflemma another-disk
+  [[w :world] [d Disk] [e Disk]]
+  (= (l/reset-in (l/reset-in w disk d) disk e) (l/reset-in w disk e))
+  {:proof [l/rfl]})
+
+(l/deflemma the-same-disk
+  [[w :world]]
+  (= (l/reset-in w disk (l/deref-in w disk)) w)
+  {:proof [l/rfl]})
+
+(l/deflemma two-parts-together
+  [[s :string] [i :nat] [j :nat] [k :nat]]
+  (l/given [a (<= i j)
+            b (<= j k)]
+    (= (str (subs s i j) (subs s j k)) (subs s i k)))
+  {:proof [(l/have whole (= (- k i) (+ (- j i) (- k j))) :by [l/omega])
+           (l/have there (= (+ i (- j i)) j) :by [l/omega])
+           (l/simp :only [subs (<- String/ofList-append) whole List/take-add List/drop-drop there])]})
+
+(l/deflemma then-the-rest
+  [[had [:vec :char]] [s :string] [i :nat] [j :nat] [k :nat]]
+  (l/given [a (<= i j)
+            b (<= j k)]
+    (= (into (into had (vec (subs s i j))) (vec (subs s j k)))
+       (into had (vec (subs s i k)))))
+  {:proof [(l/rw [(<- (two-parts-together s i j k a b))])
+           (l/simp [List/append-assoc String/toList-append])]})
+
+(l/deflemma writing-from
+  "Some of the data is added to the open file, and all of it when the function returns.
+  Nothing else changes."
+  [[depth :nat] [w :world] [fd :i64] [data :string] [from :nat] [path :string] [had [:vec :char]]]
+  (l/given [open (open? (l/deref-in w disk) had)
+            inside (<= from (count data))
+            enough (< (- (l/int (count data)) (l/int from)) (l/int depth))
+            small (< (count data) 2147483648)]
+    (l/exists [e Disk to :nat]
+      (and (<= from to)
+           (<= to (count data))
+           (= (l/after w (l/to-depth depth (durable/write-from! fd data from path))) (l/reset-in w disk e))
+           (= (:opened e) (:opened (l/deref-in w disk)))
+           (others-stay? (l/deref-in w disk) e [(:opened (l/deref-in w disk))])
+           (open? e (into had (vec (subs data from to))))
+           (l/implies (l/returns? w (l/to-depth depth (durable/write-from! fd data from path)))
+                      (= to (count data))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/induction depth :generalizing [w from had] :ih ih
+             0        [l/omega]
+             (inc k)  [(l/have none (= (into had (vec (subs data from from))) had) :by [(l/simp [subs])])
+                       (l/if [more (< from (count data))]
+                         [(l/if [works (= (:works (next-fate (l/deref-in w disk))) true)]
+                            [(l/have size := (l/sub-of-fits (l/int (count data)) (l/int from) (by l/omega)))
+                             (l/obtain [n is low high] := (what-is-taken (- (l/int (count data)) (l/int from)) (by l/omega)
+                                                                         (next-fate (l/deref-in w disk))
+                                                                         (by l/omega)))
+                             (l/have on := (l/add-of-fits (l/int from) (l/int n) (by l/omega)))
+                             (l/have there (= (l/nat (+ (l/int from) (l/int n))) (+ from n)) :by [l/omega])
+                             (l/have no-error (not (< (l/int n) 0)) :by [l/omega])
+                             (l/obtain [open-then stay] :=
+                                       (written-beside-the-others (later (l/deref-in w disk)) had
+                                                                  (vec (subs data from (+ from n))) open))
+                             (l/obtain [e to further inside-too is-then the-same stay-too open-too all] :=
+                                       (ih (l/reset-in w disk (after-write (later (l/deref-in w disk))
+                                                                           (vec (subs data from (+ from n)))))
+                                           (+ from n) _ open-then (by l/omega) (by l/omega)))
+                             (l/rw [(then-the-rest _ _ _ _ _ (by l/omega) further)] :at open-too)
+                             (l/simp :at [is-then all])
+                             (l/refine [e to (by l/omega) inside-too ?_ the-same
+                                        (one-after-the-other _ _ _ _ _ _ stay stay-too (fn [name in] in) (fn [name in] in))
+                                        open-too ?_])
+                             (l/all-goals
+                               (l/simp [durable/write-from! more write-once works durable/done! size is on no-error there is-then]))
+                             (l/exact all)]
+                            [(l/refine [(later (l/deref-in w disk)) from (by l/omega) inside ?_ l/rfl
+                                        (And/right (nothing-happens _ _)) (by (l/rw [none]) (l/exact open)) ?_])
+                             (l/all-goals (l/simp [durable/write-from! more write-once works durable/done!]))])]
+                         [(l/have all (= from (count data)) :by [l/omega])
+                          (l/refine [(l/deref-in w disk) from (by l/omega) inside ?_ l/rfl
+                                     (And/left (nothing-happens _ _)) (by (l/rw [none]) (l/exact open)) ?_])
+                          (l/all-goals (l/simp [durable/write-from! all]))])])]})
+
+(l/deflemma writing
+  "The same of the whole of the data."
+  [[w :world] [fd :i64] [data :string] [path :string] [had [:vec :char]]]
+  (l/given [open (open? (l/deref-in w disk) had)
+            small (< (count data) 2147483648)]
+    (l/exists [e Disk]
+      (and (= (l/after w (durable/write-from! fd data 0 path)) (l/reset-in w disk e))
+           (= (:opened e) (:opened (l/deref-in w disk)))
+           (others-stay? (l/deref-in w disk) e [(:opened (l/deref-in w disk))])
+           (l/implies (l/returns? w (durable/write-from! fd data 0 path))
+                      (open? e (into had (vec data)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [e to _ inside is-then the-same stay open-too all] :=
+                     (writing-from (+ (count data) 1) w fd (by l/omega) data 0 path had open (by l/omega) (by l/omega) small))
+           (l/refine [e is-then the-same stay ?_])
+           (l/intro back)
+           (l/have to-is := (all back))
+           (l/subst to-is)
+           (l/have whole (= (vec (subs data 0 (count data))) (vec data)) :by [(l/simp [subs])
+                                                                                       (l/exact (List/take-all (Nat/le-of-eq String/length-toList)))])
+           (l/rw [whole] :at open-too)
+           (l/exact open-too)]})
+
+(l/deflemma syncing
+  [[w :world] [fd :i64]]
+  (l/exists [e Disk]
+    (and (= (l/after w (fsync fd)) (l/reset-in w disk e))
+         (others-stay? (l/deref-in w disk) e [(:opened (l/deref-in w disk))])
+         (or (and (= (l/result w (fsync fd)) 0)
+                  (= e (after-sync (later (l/deref-in w disk)))))
+             (= (l/result w (fsync fd)) -5))))
+  {:proof [(l/if [works (= (:works (next-fate (l/deref-in w disk))) true)]
+             [(l/refine [(after-sync (later (l/deref-in w disk))) ?_
+                         (And/left (synced-beside-the-others (later (l/deref-in w disk)) []))
+                         (Or/left [?_ l/rfl])])
+              (l/all-goals (l/simp [fsync works]))]
+             [(l/if [dead (= (:fates (l/deref-in w disk)) [])]
+                [(l/refine [(l/deref-in w disk) ?_ (And/left (nothing-happens _ _)) (Or/right ?_)])
+                 (l/all-goals (l/simp [fsync works dead]))]
+                [(l/refine [(after-failed-sync (later (l/deref-in w disk)) (:reached (next-fate (l/deref-in w disk)))) ?_
+                            (And/right (synced-beside-the-others (later (l/deref-in w disk)) _))
+                            (Or/right ?_)])
+                 (l/all-goals (l/simp [fsync works dead]))])])]})
+
+(l/deflemma opening
+  [[w :world] [path :string] [add :i64]]
+  (l/given [works (= (:works (next-fate (l/deref-in w disk))) true)]
+    (and (= (l/result w (open-write path add)) 3)
+         (= (l/after w (open-write path add))
+            (l/reset-in w disk (after-open (later (l/deref-in w disk)) path add)))))
+  {:proof [(l/simp [open-write works])]})
+
+(l/deflemma opening-fails
+  [[w :world] [path :string] [add :i64]]
+  (l/given [fails (not (= (:works (next-fate (l/deref-in w disk))) true))]
+    (and (= (l/result w (open-write path add)) -5)
+         (= (l/after w (open-write path add)) (l/reset-in w disk (later (l/deref-in w disk))))))
+  {:proof [(l/simp [open-write fails])]})
+
+(l/defprop ready-for?
+  "Whether `path` can be written: anew, or behind `had`, which is on the disk."
+  [[d Disk] [path :string] [add? :bool] [had [:vec :char]]]
+  (or (and (= add? true) (here? d path [(l/some-val had)]))
+      (and (= add? false) (= had []))))
+
+(l/deflemma opened-for
+  [[d Disk] [path :string] [add? :bool] [had [:vec :char]]]
+  (l/given [sound (sound-disk? d)
+            ready (ready-for? d path add? had)]
+    (open? (after-open (later d) path (if add? 1 0)) had))
+  {:proof [(l/rcases ready [[adding kept] [anew none]])
+           [(l/subst adding) (l/exact (opened-to-add (later d) path had kept))]
+           [(l/subst anew) (l/subst none) (l/exact (opened-anew (later d) path sound))]]})
+
+(l/deflemma writing-to
+  "`write-to!` changes one file only, and all that it has is on the disk when it returns."
+  [[w :world] [path :string] [add? :bool] [data :string] [had [:vec :char]]]
+  (l/given [sound (sound-disk? (l/deref-in w disk))
+            ready (ready-for? (l/deref-in w disk) path add? had)
+            small (< (count data) 2147483648)]
+    (l/exists [e Disk]
+      (and (= (l/after w (durable/write-to! path add? data)) (l/reset-in w disk e))
+           (others-stay? (l/deref-in w disk) e [path])
+           (l/implies (l/returns? w (durable/write-to! path add? data))
+                      (here? e path [(l/some-val (into had (vec data)))])))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [works (= (:works (next-fate (l/deref-in w disk))) true)]
+             [(l/obtain [fd-is open-now] := (opening w path (if add? 1 0) (by (l/split) (l/all-goals l/omega)) works))
+              (l/have opened-is := (opened-for (l/deref-in w disk) path add? had sound ready))
+              (l/have first-step := (opened-beside (later (l/deref-in w disk)) path (if add? 1 0) (by (l/split) (l/all-goals l/omega))))
+              (l/obtain [e is-then the-same stay all] :=
+                        (writing (l/reset-in w disk (after-open (later (l/deref-in w disk)) path (if add? 1 0)))
+                                 3 (by l/omega) data path had opened-is small))
+              (l/if [back (l/returns? (l/reset-in w disk (after-open (later (l/deref-in w disk)) path (if add? 1 0)))
+                                      (durable/write-from! 3 data 0 path))]
+                [(l/obtain [gave after-it is _] := (l/returned back))
+                 (l/have open-too := (all back))
+                 (l/simp [is] :at is-then)
+                 (l/subst is-then)
+                 (l/have its-path (= (:opened e) path) :by [(l/rw [the-same]) l/rfl])
+                 (l/obtain [f synced-now stay-synced worked] := (syncing (l/reset-in w disk e) 3 (by l/omega)))
+                 (l/have others (others-stay? (l/deref-in w disk) f [path])
+                   :by [(l/refine (one-after-the-other _ _ _ _ _ [path]
+                                    (one-after-the-other _ _ _ _ _ [path] first-step stay (fn [name in] in) (fn [name in] in))
+                                    stay-synced (fn [name in] in) ?_))
+                        (l/intro name in)
+                        (l/rw [(<- its-path)])
+                        (l/exact in)])
+                 (l/rcases worked [[done f-is] failed])
+                 [(l/have saved := (once-it-is-synced (later e) _ open-too))
+                  (l/refine [f ?_ others ?_])
+                  [(l/simp [durable/write-to! fd-is open-now durable/done! is done synced-now])]
+                  [(l/intro _)
+                   (l/rw [f-is (<- its-path)])
+                   (l/exact saved)]]
+                 [(l/refine [f ?_ others ?_])
+                  (l/all-goals (l/simp [durable/write-to! fd-is open-now durable/done! is failed synced-now]))]]
+                [(l/obtain [thrown after-it is] := (l/threw back))
+                 (l/simp [is] :at is-then)
+                 (l/refine [e ?_ (one-after-the-other _ _ _ _ _ _ first-step stay
+                                    (fn [name in] in) (fn [name in] in)) ?_])
+                 (l/all-goals
+                   (l/simp [durable/write-to! fd-is open-now durable/done! is is-then]))])]
+             [(l/obtain [failed after-is] := (opening-fails w path (if add? 1 0) (by (l/split) (l/all-goals l/omega)) works))
+              (l/refine [(later (l/deref-in w disk)) ?_ (And/right (nothing-happens _ _)) ?_])
+              (l/all-goals (l/simp [durable/write-to! failed after-is durable/done!]))])]})
+
+(l/deflemma syncing-the-directory
+  [[w :world] [path :string]]
+  (l/exists [e Disk]
+    (and (= (l/after w (sync-dir path)) (l/reset-in w disk e))
+         (others-stay? (l/deref-in w disk) e [])
+         (or (and (= (l/result w (sync-dir path)) 0)
+                  (l/=> (= path (:dir (l/deref-in w disk)))
+                        (= e (after-directory-sync (later (l/deref-in w disk))))))
+             (= (l/result w (sync-dir path)) -5))))
+  {:proof [(l/if [works (= (:works (next-fate (l/deref-in w disk))) true)]
+             [(l/if [its-own (= path (:dir (l/deref-in w disk)))]
+                [(l/refine [(after-directory-sync (later (l/deref-in w disk))) ?_
+                            (a-synced-directory-changes-nothing (later (l/deref-in w disk)) [])
+                            (Or/left [?_ (fn [_] l/rfl)])])
+                 (l/all-goals (l/simp [sync-dir works its-own]))]
+                [(l/refine [(later (l/deref-in w disk)) ?_ (And/right (nothing-happens _ _))
+                            (Or/left [?_ (fn [is] (lean/absurd is its-own))])])
+                 (l/all-goals (l/simp [sync-dir works its-own]))])]
+             [(l/refine [(later (l/deref-in w disk)) ?_ (And/right (nothing-happens _ _)) (Or/right ?_)])
+              (l/all-goals (l/simp [sync-dir works]))])]})
+
+(l/deflemma naming
+  "Once `sync-dir!` returns, the names of all files are on the disk."
+  [[w :world] [path :string]]
+  (l/exists [e Disk]
+    (and (= (l/after w (durable/sync-dir! path)) (l/reset-in w disk e))
+         (others-stay? (l/deref-in w disk) e [])
+         (l/=> (= path (:dir (l/deref-in w disk)))
+               (l/returns? w (durable/sync-dir! path))
+               (l/forall [name :string options [:vec [:maybe [:vec :char]]]]
+                 (l/=> (here? (l/deref-in w disk) name options) (on-disk? e name options))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [e is stay worked] := (syncing-the-directory w path))
+           (l/refine [e ?_ stay ?_])
+           [(l/rcases worked [[done _] failed])
+            [(l/simp [durable/sync-dir! durable/done! done is])]
+            [(l/simp [durable/sync-dir! durable/done! failed is])]]
+           [(l/intro its-own back name options kept)
+            (l/rcases worked [[_ e-is] failed])
+            [(l/rw [(e-is its-own)])
+             (l/exact (then-its-name-is-on-the-disk (later (l/deref-in w disk)) name options kept))]
+            [(l/simp [durable/sync-dir! durable/done! failed] :at back)]]]})
+
+(l/deflemma deleting
+  [[w :world] [path :string]]
+  (l/exists [e Disk]
+    (and (= (l/after w (delete-file path)) (l/reset-in w disk e))
+         (others-stay? (l/deref-in w disk) e [path])))
+  {:proof [(l/if [works (= (:works (next-fate (l/deref-in w disk))) true)]
+             [(l/refine [(renaming (later (l/deref-in w disk)) (removed (:files (l/deref-in w disk)) path)) ?_
+                         (removed-beside-the-others (later (l/deref-in w disk)) path)])
+              (l/simp [delete-file works])]
+             [(l/refine [(later (l/deref-in w disk)) ?_ (And/right (nothing-happens _ _))])
+              (l/simp [delete-file works])])]})
+
+(l/deflemma renaming-a-file
+  [[w :world] [from :string] [to :string]]
+  (l/exists [e Disk]
+    (and (= (l/after w (rename-file from to)) (l/reset-in w disk e))
+         (or (and (= (l/result w (rename-file from to)) 0)
+                  (= e (renaming (later (l/deref-in w disk)) (renamed (:files (l/deref-in w disk)) from to))))
+             (and (= (l/result w (rename-file from to)) -5)
+                  (= e (later (l/deref-in w disk)))))))
+  {:proof [(l/if [works (= (:works (next-fate (l/deref-in w disk))) true)]
+             [(l/refine [(renaming (later (l/deref-in w disk)) (renamed (:files (l/deref-in w disk)) from to)) ?_
+                         (Or/left [?_ l/rfl])])
+              (l/all-goals (l/simp [rename-file works]))]
+             [(l/refine [(later (l/deref-in w disk)) ?_ (Or/right [?_ l/rfl])])
+              (l/all-goals (l/simp [rename-file works]))])]})
+
+(l/deflemma one-of-more
+  [[d Disk] [name :string] [options [:vec [:maybe [:vec :char]]]] [data [:vec :char]]]
+  (l/given [kept (on-disk? d name options)]
+    (on-disk? d name (conj options (l/some-val data))))
+  {:proof [(l/intro dir can)
+           (l/rcases (kept dir can) [[none allowed] [i [means [only [small [f [there [same [clean one]]]]]]]]])
+           [(l/exact (Or/left [none (List/mem-append-left _ allowed)]))]
+           [(l/exact (Or/right [i means only small f there same clean (List/mem-append-left _ one)]))]]})
+
+(l/deflemma another-path [[path :string]]
+  (not= (str path ".new") path)
+  {:proof [l/simp]})
+
+(l/defthm replacing
+  "Whatever call fails, and whenever the process dies or the power goes: after `replace!` the
+  file at `path` has what it had, or all of `data`, and it has `data` when it returned. The
+  other files are as they were."
+  [[w :world] [path :string] [data :string] [before [:vec [:maybe [:vec :char]]]]]
+  (l/given [sound (sound-disk? (l/deref-in w disk))
+            kept (on-disk? (l/deref-in w disk) path before)
+            its-dir (= (durable/parent-dir path) (:dir (l/deref-in w disk)))
+            small (< (count data) 2147483648)]
+    (l/exists [e Disk]
+      (and (= (l/after w (durable/replace! path data)) (l/reset-in w disk e))
+           (others-stay? (l/deref-in w disk) e [(str path ".new") path])
+           (on-disk? e path (conj before (l/some-val (vec data))))
+           (l/=> (l/returns? w (durable/replace! path data))
+                 (on-disk? e path [(l/some-val (vec data))])))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have differ := (another-path path))
+           (l/have new-among (l/forall [name :in [(str path ".new")]] (l/in? name [(str path ".new") path]))
+             :by [(l/intro name in) (l/rw [(Iff/mp List/mem-singleton in)]) (l/exact List/first-is-in)])
+           (l/obtain [e is-then stay all] := (writing-to w (str path ".new") false data [] sound (Or/right [l/rfl l/rfl]) small))
+           (l/have kept-now (on-disk? e path before)
+             :by [(l/exact ((And/left ((And/right (And/right stay)) path before
+                              (fn [in] (differ (Eq/symm (Iff/mp List/mem-singleton in)))))) kept))])
+           (l/if [back (l/returns? w (durable/write-to! (str path ".new") false data))]
+             [(l/have new := (all back))
+              (l/obtain [gave after-it is _] := (l/returned back))
+              (l/simp [is] :at is-then)
+              (l/subst is-then)
+              (l/obtain [f renamed-now moved] := (renaming-a-file (l/reset-in w disk e) (str path ".new") path))
+              (l/rcases moved [[done f-is] [failed f-is]])
+              [(l/have stay-too := (renamed-beside-the-others (later e) (str path ".new") path differ))
+               (l/obtain [either now-new] := (put-in-its-place (later e) (str path ".new") path before (vec data)
+                                                               kept-now new differ))
+               (l/obtain [g named-now stay-named named] := (naming (l/reset-in w disk f) (durable/parent-dir path)))
+               (l/have either-now := ((And/left ((And/right (And/right stay-named)) path _ List/not-mem-nil))
+                                      (by (l/rw [f-is]) (l/exact either))))
+               (l/have others (others-stay? (l/deref-in w disk) g [(str path ".new") path])
+                 :by [(l/refine (one-after-the-other _ _ _ _ _ _
+                                  (one-after-the-other _ e f _ _ _ stay (by (l/rw [f-is]) (l/exact stay-too))
+                                                       new-among (fn [name in] in))
+                                  stay-named (fn [name in] in) (fn [name in] (lean/absurd in List/not-mem-nil))))])
+               (l/have its-dir-now (= (durable/parent-dir path) (:dir f))
+                 :by [(l/rw [its-dir (<- (And/left stay)) f-is]) l/rfl])
+               (l/if [back-too (l/returns? (l/reset-in w disk f) (durable/sync-dir! (durable/parent-dir path)))]
+                 [(l/have there := (named its-dir-now back-too path _ (by (l/rw [f-is]) (l/exact now-new))))
+                  (l/obtain [gave-too after-too is-too _] := (l/returned back-too))
+                  (l/simp [is-too] :at named-now)
+                  (l/refine [g ?_ others either-now (fn [_] there)])
+                  (l/simp [durable/replace! is renamed-now durable/done! done is-too named-now])]
+                 [(l/obtain [thrown after-too is-too] := (l/threw back-too))
+                  (l/simp [is-too] :at named-now)
+                  (l/refine [g ?_ others either-now ?_])
+                  (l/all-goals (l/simp [durable/replace! is renamed-now durable/done! done is-too named-now]))])]
+              [(l/refine [f ?_ ?_ ?_ ?_])
+               [(l/simp [durable/replace! is renamed-now durable/done! failed])]
+               [(l/rw [f-is])
+                (l/exact (one-after-the-other _ _ _ _ _ _ stay (And/right (nothing-happens e [])) new-among
+                                              (fn [name in] (lean/absurd in List/not-mem-nil))))]
+               [(l/rw [f-is]) (l/exact (one-of-more e path before (vec data) kept-now))]
+               [(l/intro gone) (l/simp [durable/replace! is durable/done! failed] :at gone)]]]
+             [(l/obtain [thrown after-it is] := (l/threw back))
+              (l/simp [is] :at is-then)
+              (l/refine [e ?_ ?_ (one-of-more e path before (vec data) kept-now) ?_])
+              [(l/simp [durable/replace! is is-then])]
+              [(l/exact (one-after-the-other _ _ _ _ _ _ stay (And/left (nothing-happens e [])) new-among
+                                             (fn [name in] (lean/absurd in List/not-mem-nil))))]
+              [(l/simp [durable/replace! is])]])]})
+
+(l/defmutant data-is-not-synced
+  "The new file is renamed before its data is on the disk."
+  durable/write-to!
+  {(done! (cpp/raft_fsync_fd fd) "sync" path) nil}
+  {:noticed-by [replacing]})
+
+(l/defmutant the-name-is-not-synced
+  "`replace!` returns before the new name is on the disk."
+  durable/replace!
+  {(sync-dir! (parent-dir path)) nil}
+  {:noticed-by [replacing]})
+
+(l/defmutant written-in-place-of-it
+  "The file itself is written, and not another one that is renamed then."
+  durable/replace!
+  {(str path ".new") path}
+  {:noticed-by [replacing]})
