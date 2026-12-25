@@ -196,12 +196,18 @@
 
 (declare validate-type!)
 
-(defn normalize-method [m]
-  (let [n (first m)
-        ret (second m)
-        args (nth m 2)
-        body (rest (rest (rest m)))]
-    {:name n :ret ret :args args :body body}))
+(defn normalize-method-body
+  "The reader of C++ gives one [:cpp ...], a defcstruct has a list of forms."
+  [m]
+  (update m :body (fn [b] (if (vector? b) (list b) b))))
+
+(defn normalize-method
+  "A method is a map already, or (name ret args & body)."
+  [m]
+  (if (map? m)
+    (normalize-method-body m)
+    (let [[n ret args & body] m]
+      {:name n :ret ret :args args :body body})))
 
 (defn register-struct!
   "Register a C++ struct as a Lean structure with fields and optional methods."
@@ -291,16 +297,20 @@
 (defn cstruct-fields [d]
   (mapv (fn [f] [(keyword (name (:name f))) (:type f)]) (:fields d)))
 
-(defn cstruct-methods [d]
+(defn cstruct-methods
+  "The methods of a defcstruct. A uint64_t goes beyond jank's numbers, so one that takes it
+  isn't read."
+  [d]
   (->> (:methods d)
        (remove (fn [m] (= :void (get-in m [:ret :type]))))
        (mapv (fn [m]
-               (concat [(keyword (name (:name m)))
-                        (get-in m [:ret :type])
-                        (mapv (fn [a]
-                                [(keyword (name (:name a))) (:type a)])
-                              (:args m))]
-                       (:body m))))))
+               (let [args (mapv (fn [a] [(keyword (name (:name a))) (:type a)]) (:args m))
+                     read? (not-any? (fn [[_ t]] (= :u64 t)) args)]
+                 {:name (keyword (name (:name m)))
+                  :ret (get-in m [:ret :type])
+                  :args args
+                  :body (when read? (:body m))
+                  :why (when-not read? "its uint64_t parameter")})))))
 
 (defn register-cstruct!
   "Register the Lean model for a `defcstruct` var from its
@@ -323,13 +333,6 @@
   [base]
   (filter (fn [d] (some (fn [b] (= (str b) (str (:cpp-name base)))) (:bases d)))
           (raw-structs)))
-
-(defn normalize-method-body [m]
-  (update m :body
-          (fn [b]
-            (if (and (seq? b) (not (seq? (first b))))
-              (list b)
-              b))))
 
 (defn register-variant!
   [lean-name base derived]
@@ -357,11 +360,7 @@
       (if (and (seq derived)
                (some (fn [m] (:virtual m)) (:methods r)))
         (register-variant! lean-name r derived)
-        (register-struct! lean-name (:fields r)
-                          (mapv (fn [m]
-                                  (list (:name m) (:ret m) (:args m)
-                                        (:body m)))
-                                (:methods r)))))))
+        (register-struct! lean-name (:fields r) (:methods r))))))
 
 (defn ensure-cstruct-type!
   [t ns seen]

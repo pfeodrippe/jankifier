@@ -1231,6 +1231,164 @@
 
 (declare effect-names)
 
+;; ---------------------------------------------------------------------------
+;; The methods of C++ structs, as their reader (kernel.cpp, body_reader) gives them.
+;; ---------------------------------------------------------------------------
+
+(def cpp-sums
+  "On an int32_t, an Int32 here, and on a double."
+  {:add "+" :sub "-" :mul "*" :div "/" :rem "%"
+   :band "&&&" :bor "|||" :bxor "^^^" :shl "<<<" :shr ">>>"})
+
+(def cpp-sums-of-ints
+  "On the other whole numbers, which are Ints here."
+  {:div "jank_quot" :rem "jank_rem"
+   :band "jank_band" :bor "jank_bor" :bxor "jank_bxor" :shl "jank_shl" :shr "jank_shr"})
+
+(def cpp-sizes
+  "How many values a whole number of each type has."
+  {:i8 "256" :i16 "65536" :u8 "256" :u16 "65536" :u32 "4294967296" :u64 "18446744073709551616"})
+
+(def cpp-halves {:i8 "128" :i16 "32768"})
+
+(defn cpp-number
+  "The number of type `t` that C++ makes of `x`, an Int."
+  [t x]
+  (cond
+    (= t :i32) (str "(Int32.ofInt " x ")")
+    (= t :i64) (str "(jank_wrap64 " x ")")
+    (contains? cpp-halves t) (str "((" x " + " (cpp-halves t) ") % " (cpp-sizes t) " - " (cpp-halves t) ")")
+    :else (str "(" x " % " (cpp-sizes t) ")")))
+
+(defn cpp-bits [t] (get {:i8 8 :u8 8 :i16 16 :u16 16 :i32 32 :u32 32 :i64 64 :u64 64} t))
+(defn cpp-unsigned? [t] (contains? #{:u8 :u16 :u32 :u64} t))
+
+(defn cpp-converted
+  "`x`, a whole number of type `from`, as one of type `to`."
+  [to from x]
+  (let [n (if (= from :i32) (str "(Int32.toInt " x ")") x)
+        fits? (if (= (cpp-unsigned? from) (cpp-unsigned? to))
+                (<= (cpp-bits from) (cpp-bits to))
+                (and (cpp-unsigned? from) (< (cpp-bits from) (cpp-bits to))))]
+    (cond
+      (= from to) x
+      (and fits? (not= to :i32)) n
+      :else (cpp-number to n))))
+
+(defn cpp-argument
+  "`x`, of Lean's type `type`, as jank hands it to a C++ parameter of type `t`: a number that
+  is too large is cut, without an error."
+  [t type x]
+  (let [n (get {"Int" x "Nat" (str "(" x " : Int)") "Int32" (str "(Int32.toInt " x ")")} type)]
+    (cond
+      (or (nil? n) (nil? (cpp-bits t)) (and (= t :i32) (= type "Int32"))) x
+      (= t :i64) n
+      :else (cpp-number t n))))
+
+(def cpp-comparisons
+  {:lt "<" :le "≤" :gt ">" :ge "≥" :eq "=" :ne "≠"})
+
+(declare cpp->lean)
+
+(defn cpp-truth->lean
+  "A C++ condition as a proposition."
+  [e field]
+  (let [[op t a b] e]
+    (cond
+      (= op :and) (str "(" (cpp-truth->lean a field) " ∧ " (cpp-truth->lean b field) ")")
+      (= op :or) (str "(" (cpp-truth->lean a field) " ∨ " (cpp-truth->lean b field) ")")
+      (= op :not) (str "(¬ " (cpp-truth->lean a field) ")")
+      ;; A NaN isn't equal to itself.
+      (and (contains? #{:eq :ne} op) (contains? #{:f32 :f64} t))
+        (str "((" (cpp->lean a field) " == " (cpp->lean b field) ") = " (= op :eq) ")")
+      (contains? cpp-comparisons op)
+        (str "(" (cpp->lean a field) " " (cpp-comparisons op) " " (cpp->lean b field) ")")
+      :else (str "(" (cpp->lean e field) " = true)"))))
+
+(defn cpp->lean
+  "Lean's text for a value of a C++ method: [:add :i32 a b], [:if question a b], ...
+  `field` gives the text of one of the object's own fields."
+  [e field]
+  (let [[op t a b c] e
+        value (fn [x] (cpp->lean x field))
+        ;; Every whole number but an int32_t is an Int, which doesn't end by itself.
+        int? (and (some? (cpp-bits t)) (not= t :i32))]
+    (cond
+      (= op :if) (str "(if " (cpp-truth->lean t field) " then " (value a) " else " (value b) ")")
+      (= op :const) (if (= t :bool) a (str "(" a " : " (schema/lean-type-name t) ")"))
+      (= op :name) (lean-ident a)
+      (= op :field) (field a)
+      (= op :let) (str "(let " (lean-ident a) " : " (schema/lean-type-name t) " := " (value b) "; " (value c) ")")
+      (= op :int) (cpp-converted t a (value b))
+      (= op :neg) (cond
+                    int? (cpp-number t (str "(- " (value a) ")"))
+                    (= t :i32) (str "(0 - " (value a) ")")
+                    :else (str "(- " (value a) ")"))
+      (= op :bnot) (cond
+                     (= t :i32) (str "(~~~ " (value a) ")")
+                     (cpp-unsigned? t) (cpp-number t (str "(jank_bnot " (value a) ")"))
+                     :else (str "(jank_bnot " (value a) ")"))
+      (and int? (contains? cpp-sums-of-ints op))
+        (let [unsigned? (cpp-unsigned? t)
+              sum (str "(" (if (and unsigned? (= op :shr)) "jank_ushr" (cpp-sums-of-ints op))
+                       " " (value a) " " (value b) ")")]
+          ;; These work on 64 bits with a sign.
+          (if (or (and unsigned? (= op :shl))
+                  (and (= t :u64) (contains? #{:band :bor :bxor} op)))
+            (cpp-number t sum)
+            sum))
+      (contains? cpp-sums op)
+        (let [sum (str "(" (value a) " " (cpp-sums op) " " (value b) ")")]
+          (if int? (cpp-number t sum) sum))
+      :else (str "(if " (cpp-truth->lean e field) " then true else false)"))))
+
+(defn cpp-result
+  "What jank gets of `x`, which a method returns: a uint64_t is an int64_t for it."
+  [ret x]
+  (if (= ret :u64) (str "(jank_wrap64 " x ")") x))
+
+(defn cstruct-result
+  "`x`, which the body of a defcstruct method gives, as the method returns it."
+  [ret x]
+  (if (contains? #{:i8 :i16 :u8 :u16 :u32} ret) (cpp-number ret x) x))
+
+(defn cpp-body
+  "What the reader made of the body of C++ method `m`, or nil."
+  [m]
+  (let [b (last (:body m))]
+    (when (and (vector? b) (= :cpp (first b))) (second b))))
+
+(defn method-named
+  "one-more in a defcstruct is one_more in C++."
+  [methods mname]
+  (some (fn [m] (when (= (lean-ident (name (:name m))) (lean-ident mname)) m)) methods))
+
+(defn cpp-method [type mname]
+  (method-named (:methods (or (get (deref schema/variants) (str type)) (get (deref schema/structs) (str type))))
+                mname))
+
+(defn cpp-arguments
+  "The arguments `xs`, of Lean's types `types`, for method `mname` of `type`."
+  [type mname types xs]
+  (let [m (cpp-method type mname)]
+    (if (and m (= (count xs) (count (:args m))))
+      (map (fn [[_ t] type x] (cpp-argument t type x)) (:args m) types xs)
+      xs)))
+
+(defn method-not-read
+  "Why method `mname` of the C++ type `type` has no model, or nil if it has one."
+  [type mname]
+  (let [variant (get (deref schema/variants) (str type))
+        m (cpp-method type mname)
+        unread (if variant
+                 (some (fn [v] (let [own (method-named (:methods v) mname)]
+                                 (when (nil? (last (:body own))) (or own m))))
+                       (:variants variant))
+                 (when (and m (nil? (last (:body m)))) m))]
+    (when unread
+      (str "soundness: the C++ method " mname " isn't read, because of "
+           (or (:why unread) "its missing body")))))
+
 (defn no-translation
   "What is said of a function of Clojure's that the model doesn't know."
   [nm]
@@ -3251,8 +3409,7 @@
           (= opn "<=") (comparison->lean "≤" args env)
           (= opn ">") (comparison->lean ">" args env)
           (= opn ">=") (comparison->lean "≥" args env)
-          ;; T6: jank's exact integer rules on Int operands (C++ struct methods
-          ;; use 64-bit wrapping arithmetic, not jank's 32-bit small_integer bug).
+          ;; T6: jank's exact integer rules on Int operands.
           ;; +', -' and *' never wrap: past 64 bits jank goes on with big integers.
           (and (contains? #{"+'" "-'" "*'"} opn)
                (seq args)
@@ -3264,21 +3421,14 @@
           (and (contains? #{"+" "-" "*"} opn)
                (seq args)
                (some (fn [a] (= "Int" (infer-type a env))) args))
-            (if (:cpp? env)
-              (let [op-str opn]
-                (if (and (= op-str "-") (= 1 (count args)))
-                  (str "(jank_wrap64 (- (" (expr->lean (first args) env) " : Int)))")
-                  (reduce (fn [acc x] (str "(jank_wrap64 ((" acc " : Int) " op-str " (" (expr->lean x env) " : Int)))"))
-                          (expr->lean (first args) env)
-                          (rest args))))
-              (let [f (cond (= opn "+") "jank_add"
-                            (= opn "-") "jank_sub"
-                            :else "jank_mul")]
-                (if (and (= f "jank_sub") (= 1 (count args)))
-                  (str "(jank_neg " (expr->lean (first args) env) ")")
-                  (reduce (fn [acc x] (str "(" f " " acc " " (expr->lean x env) ")"))
-                          (expr->lean (first args) env)
-                          (rest args)))))
+            (let [f (cond (= opn "+") "jank_add"
+                          (= opn "-") "jank_sub"
+                          :else "jank_mul")]
+              (if (and (= f "jank_sub") (= 1 (count args)))
+                (str "(jank_neg " (expr->lean (first args) env) ")")
+                (reduce (fn [acc x] (str "(" f " " acc " " (expr->lean x env) ")"))
+                        (expr->lean (first args) env)
+                        (rest args))))
           (and (contains? #{"mod" "quot" "rem"} opn)
                (= 2 (count args))
                (some (fn [a] (= "Int" (infer-type a env))) args))
@@ -3340,10 +3490,14 @@
 
           (and (symbol? op) (str/starts-with? (name op) ".")
                (not (str/starts-with? (name op) ".-")))
-            (str "(" (expr->lean (first args) env) "."
-                 (lean-ident (subs (name op) 1)) " "
-                 (reduce (fn [acc x] (str acc (expr->lean x env) " ")) "" (rest args))
-                 ")")
+            (if-let [why (method-not-read (infer-type (first args) env) (subs (name op) 1))]
+              (unsupported! why)
+              (str "(" (expr->lean (first args) env) "."
+                   (lean-ident (subs (name op) 1)) " "
+                   (join-str " " (cpp-arguments (infer-type (first args) env) (subs (name op) 1)
+                                                (map (fn [x] (infer-type x env)) (rest args))
+                                                (map (fn [x] (expr->lean x env)) (rest args))))
+                   ")"))
 
           (= key-op "clojure.core/str")
             (if (empty? args)
@@ -4448,6 +4602,7 @@
     "bit_not" "bit_and_not" "bit_shift_left" "bit_shift_right"
     "bit_unsigned_shift_right" "shl" "shr"
     "int" "long" "double" "float" "char" "bool" "unsigned"
+    "int8_t" "int16_t" "int32_t" "int64_t" "uint8_t" "uint16_t" "uint32_t" "uint64_t"
     "is_nil" "is_some" "is_pos" "is_neg" "is_even" "is_odd" "not_"
     "is_true" "is_false" "is_map" "true?" "false?" "map?"
     "boolean?" "is_boolean" "is_bool" "integer?" "int?" "is_integer" "is_integral" "keyword?" "is_keyword"
@@ -5959,6 +6114,8 @@
 
 (declare ir-jankval-wrap)
 
+(declare cpp-cast)
+
 (defn ir-state-pair [e env]
   (let [discard? (:discard? env)
         ;; Statement-position flags apply to this form only, never to the
@@ -6338,7 +6495,9 @@
         (ir-state-pair (get e "value") env)
 
       (and (= kind "cpp_constructor_call") (= 1 (count (get e "args"))))
-        (ir-state-pair (first (get e "args")) env)
+        (if (or (nil? (cpp-cast e)) (= (ir-type e env) (ir-type (first (get e "args")) env) "Int32"))
+          (ir-state-pair (first (get e "args")) env)
+          (unsupported! "soundness: a C++ number made of what changes an atom"))
 
       (= kind "cpp_member_access")
         (ir-state-args
@@ -7418,6 +7577,16 @@
 
 (declare ir-type)
 
+(declare ir-form-name)
+
+(defn cpp-cast
+  "The type that (cpp/int x) and the like make of x, or nil for a constructor of something else."
+  [e]
+  (get {"int" :i32 "long" :i64 "unsigned" :u32 "double" :f64 "float" :f32 "char" :char "bool" :bool
+        "int8_t" :i8 "int16_t" :i16 "int32_t" :i32 "int64_t" :i64
+        "uint8_t" :u8 "uint16_t" :u16 "uint32_t" :u32 "uint64_t" :u64 "size_t" :u64}
+       (str (ir-form-name (get e "form")))))
+
 (defn ir-num-lit? [e]
   (cond
     (not (map? e)) false
@@ -7426,7 +7595,7 @@
     (contains? #{"cpp_conversion" "cpp_box" "cpp_unbox"} (get e "kind"))
       (ir-num-lit? (get e "value"))
     (and (= (get e "kind") "cpp_constructor_call") (= 1 (count (get e "args"))))
-      (ir-num-lit? (first (get e "args")))
+      (and (contains? #{nil :i32} (cpp-cast e)) (ir-num-lit? (first (get e "args"))))
     (= (get e "kind") "if_")
       (and (ir-num-lit? (get e "then")) (ir-num-lit? (get e "else")))
     :else false))
@@ -7784,8 +7953,17 @@
         (= (get e "kind") "cpp_box")
         (= (get e "kind") "cpp_unbox"))
       (ir-type (get e "value") env)
+    (= (get e "kind") "cpp_builtin_operator_call")
+      (let [op (get e "op")
+            x (first (get e "args"))]
+        (cond
+          (contains? #{14 16 17 30 31 32 33 35 36} op) "Bool"
+          (or (ir-num-lit? x) (= (get x "kind") "local_reference")) (or (ir-type x env) "Int32")
+          :else (ir-type x env)))
     (and (= (get e "kind") "cpp_constructor_call") (= 1 (count (get e "args"))))
-      (ir-type (first (get e "args")) env)
+      (if-let [to (cpp-cast e)]
+        (schema/lean-type-name to)
+        (ir-type (first (get e "args")) env))
     (= (get e "kind") "if_")
       (if-let [nv (ir-map-normalized-value e)]
         (ir-type nv env)
@@ -9160,8 +9338,30 @@
 
 
 
+;; The analyzer doesn't say what C++ types a native operator has, and sizes and signs change its
+;; value, so the model has it for int, and what doesn't depend on that.
+(defn cpp-operands-known? [op args env]
+  (let [types (distinct (map (fn [a]
+                               (cond
+                                 (ir-num-lit? a) "Int32"
+                                 ;; An argument without a schema is an Int32.
+                                 (= (get a "kind") "local_reference") (or (ir-type a env) "Int32")
+                                 :else (ir-type a env)))
+                             args))]
+    (cond
+      (contains? #{14 35 36} op) (every? (fn [t] (contains? #{"Bool" "Prop"} t)) types)
+      ;; = on the same type; a NaN isn't equal to itself.
+      (contains? #{15} op) (= 1 (count types))
+      (contains? #{30 31} op) (contains? #{["Int32"] ["Bool"]} (vec types))
+      (contains? #{5 6 7 8 16 17 18 19 20 21 32 33} op) (contains? #{["Int32"] ["Float"] ["Float32"]} (vec types))
+      :else (= ["Int32"] (vec types)))))
+
+(def cpp-operator-not-known
+  "soundness: a C++ operator on something else than int: the model has them for int")
+
 (defn ir-cpp-builtin [op args env]
   (cond
+    (not (cpp-operands-known? op args env)) (unsupported! cpp-operator-not-known)
     (= op 15)
       (let [target (first args) value (second args)]
         (if (= (get target "kind") "local_reference")
@@ -9237,13 +9437,15 @@
                  (= (get (first args) "kind") "local_reference"))
         (let [target (name (get (first args) "name"))
               value (second args)
-              value-s (if (= op 15)
-                        (ir-expr->lean value env)
-                        (let [op-s (case op
-                                     18 "+" 19 "-" 20 "*" 21 "/" 22 "%"
-                                     23 "^^^" 24 "&&&" 25 "|||" 28 "<<<" 29 ">>>")]
-                          (str "(" (lean-ident target) " " op-s " "
-                               (ir-expr->lean value env) ")")))]
+              value-s (cond
+                        (not (cpp-operands-known? op args env)) (unsupported! cpp-operator-not-known)
+                        (= op 15) (ir-expr->lean value env)
+                        :else
+                          (let [op-s (case op
+                                       18 "+" 19 "-" 20 "*" 21 "/" 22 "%"
+                                       23 "^^^" 24 "&&&" 25 "|||" 28 "<<<" 29 ">>>")]
+                            (str "(" (lean-ident target) " " op-s " "
+                                 (ir-expr->lean value env) ")")))]
           [target value-s])))))
 
 (defn ir-find-throw [e]
@@ -11865,8 +12067,13 @@
                 obj (first args)
                 rest-args (rest args)
                 fname (get e "fn_name")]
-            (str "(" (ir-expr->lean obj env) "." (lean-ident (name fname)) " "
-                 (ir-call-args rest-args env) ")"))
+            (if-let [why (method-not-read (ir-type obj env) (name fname))]
+              (unsupported! why)
+              (str "(" (ir-expr->lean obj env) "." (lean-ident (name fname)) " "
+                   (join-str " " (cpp-arguments (ir-type obj env) (name fname)
+                                                (map (fn [x] (ir-type x env)) rest-args)
+                                                (map (fn [x] (ir-expr->lean x env)) rest-args)))
+                   ")")))
 
         (= kind "cpp_builtin_operator_call")
           (let [call-env (if (option-type? (:expect env)) (dissoc env :expect) env)]
@@ -12073,10 +12280,16 @@
           (unsupported! (str "analyzer IR form " kind))
 
         (= kind "cpp_constructor_call")
-          (let [args (get e "args")]
-            (if (= 1 (count args))
-              (ir-expr->lean (first args) env)
-              (unsupported! "cpp constructor call")))
+          (let [args (get e "args")
+                x (first args)
+                to (cpp-cast e)
+                lean-type (when to (schema/lean-type-name to))]
+            (cond
+              (not= 1 (count args)) (unsupported! "cpp constructor call")
+              (or (nil? to) (= lean-type (ir-type x env)) (= to :i32) (cpp-bits to))
+                (let [value (ir-expr->lean x (dissoc env :expect))]
+                  (if (cpp-bits to) (cpp-argument to (ir-type x env) value) value))
+              :else (unsupported! (str "soundness: a C++ " (name to) " made of a " (ir-type x env)))))
 
         (or (= kind "cpp_box") (= kind "cpp_unbox"))
           (ir-expr->lean (get e "value") env)
@@ -14548,39 +14761,19 @@
 (defn variant-ctor [n]
   (str/lower-case (name n)))
 
+(defn variant-field-binder
+  "The name of a field in the case of its struct. No name in C++ has a '."
+  [f]
+  (str (lean-ident (name f)) "'"))
+
 (defn variant-field-binders [fields]
-  (join-str " " (map (fn [[f _]] (lean-ident (name f))) fields)))
+  (join-str " " (map (fn [[f _]] (variant-field-binder f)) fields)))
 
 (defn variant-field-decls [fields]
   (join-str " " (map (fn [[f t]]
                        (str "(" (lean-ident (name f)) " : "
                             (schema/lean-type-name t) ")"))
                     fields)))
-
-(defn variant-method-source [base variant bm dm]
-  (let [fields (:fields variant)
-        args (:args bm)
-        env {:ns "model"
-             :bound []
-             :local-types (into {}
-                                (concat
-                                  (map (fn [[f t]] [(name f) (schema/lean-type-name t)]) fields)
-                                  (map (fn [[a t]] [(name a) (schema/lean-type-name t)]) args)))
-             :fn-arities {}}
-        params (join-str " "
-                         (map (fn [[a t]]
-                                (str " (" (lean-ident (name a)) " : "
-                                     (schema/lean-type-name t) ")"))
-                              args))
-        branch (str "  | ." (variant-ctor (:name variant))
-                    (if (seq fields)
-                      (str " " (variant-field-binders fields))
-                      "")
-                    " => " (expr->lean (last (:body dm)) env))]
-    (str "def " (lean-ident (name (:name base))) "." (lean-ident (name (:name bm)))
-         " (self : " (lean-ident (name (:name base))) ")" params " : "
-         (schema/lean-type-name (:ret bm)) " :=\n"
-         "  match self with\n" branch)))
 
 (defn needed-adts
   "User-defined `l/defdata` ADTs referenced by `text` (plus transitive ADT deps),
@@ -14671,30 +14864,15 @@
                     (let [branches
                           (map
                             (fn [var]
-                              (let [dm (some (fn [m]
-                                               (when (= (name (:name m)) (name (:name bm)))
-                                                 m))
-                                             (:methods var))]
-                                (when (and dm (:body dm))
-                                  (str "  | ." (variant-ctor (:name var))
-                                       (if (seq (:fields var))
-                                         (str " " (variant-field-binders (:fields var)))
-                                         "")
-                                       " => "
-                                       (expr->lean
-                                         (last (:body dm))
-                                         {:ns "model"
-                                          :bound []
-                                          :local-types (into {}
-                                                             (concat
-                                                               (map (fn [[f t]] [(name f) (schema/lean-type-name t)])
-                                                                    (:fields var))
-                                                               (map (fn [[a t]] [(name a) (schema/lean-type-name t)])
-                                                                    (:args bm))))
-                                          :fn-arities {}})))))
-                            variants)
-                          branches (remove nil? branches)]
-                      (when (seq branches)
+                              (when-let [body (some-> (method-named (:methods var) (name (:name bm))) cpp-body)]
+                                (str "  | ." (variant-ctor (:name var))
+                                     (if (seq (:fields var))
+                                       (str " " (variant-field-binders (:fields var)))
+                                       "")
+                                     " => " (cpp-result (:ret bm) (cpp->lean body variant-field-binder)))))
+                            variants)]
+                      ;; Without one of them it isn't read: method-not-read.
+                      (when (and (seq branches) (every? some? branches))
                         (str "def " (lean-ident (name base)) "." (lean-ident (name (:name bm)))
                              " (self : " (lean-ident (name base)) ")"
                              (join-str " "
@@ -14704,7 +14882,7 @@
                                             (:args bm)))
                              " : " (schema/lean-type-name (:ret bm)) " :=\n  match self with\n"
                              (join-str "\n" branches)))))
-                  virtuals))]
+                  (remove (fn [bm] (method-not-read base (name (:name bm)))) virtuals)))]
           (str "inductive " (lean-ident (name base)) " where\n" ctor-lines
                (if (seq method-defs) (str "\n\n" method-defs) ""))))
       (deref schema/variants))))
@@ -14770,18 +14948,20 @@
                                        fields))
                 method-s (map (fn [m]
                                 (let [args (:args m)
+                                      read (cpp-body m)
                                       ;; Its names are its own: a parameter num isn't Clojure's.
-                                      env {:ns "model" :cpp? true
+                                      env {:ns "model"
                                            :bound (mapv (fn [[n _]] (symbol (name n))) (concat fields args))
                                            :local-types (into {}
                                                               (concat
                                                                 (map (fn [[f t]] [(name f) (schema/lean-type-name t)]) fields)
                                                                 (map (fn [[a t]] [(name a) (schema/lean-type-name t)]) args)))
                                            :fn-arities {}}
+                                      ;; A parameter with a field's name is the parameter.
                                       lets (reduce (fn [acc [f _]]
                                                      (str acc "let " (lean-ident (name f))
                                                           " := self." (lean-ident (name f)) "; "))
-                                                   "" fields)
+                                                   "" (remove (fn [[f _]] (or read (some (fn [[a _]] (= (name a) (name f))) args))) fields))
                                       params (reduce (fn [acc [a t]]
                                                        (str acc " (" (lean-ident (name a)) " : "
                                                             (schema/lean-type-name t) ")"))
@@ -14791,12 +14971,15 @@
                                       wrapped-body (if (= ret-ty "Bool")
                                                      (wrap-bool-leaves raw-body)
                                                      raw-body)
-                                      body (expr->lean wrapped-body env ret-ty)]
+                                      body (if read
+                                             (cpp-result (:ret m) (cpp->lean read (fn [f] (str "self." (lean-ident f)))))
+                                             ;; The body of a defcstruct method is jank's.
+                                             (cstruct-result (:ret m) (expr->lean wrapped-body env ret-ty)))]
                                   (str "@[simp] def " sname "." (lean-ident (name (:name m)))
                                        " (self : " sname ")" params " : "
                                        ret-ty " :=\n  "
                                        lets body)))
-                              methods)
+                              (remove (fn [m] (nil? (last (:body m)))) methods))
                 ite-lemmas (str/join "\n"
                                      (map (fn [[f _]]
                                             (let [fn (lean-ident (name f))]
@@ -15171,6 +15354,10 @@
        "    have hpow : ((2 ^ k : Nat) : Int) = (2 ^ k : Int) := by simp\n"
        "    exact jank_nat_mul_pow_or_of_lt a.toNat b.toNat k (by omega)\n"
        "  rw [jank_bv64_toInt_of_lt _ (by rw [hn]; omega), hn, Int.natCast_add, hcast, Int.toNat_of_nonneg hb]\n"
+       "theorem jank_uint8_fits (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 255) : a % 256 = a := by omega\n"
+       "theorem jank_uint16_fits (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 65535) : a % 65536 = a := by omega\n"
+       "theorem jank_uint32_fits (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : a % 4294967296 = a := by omega\n"
+       "theorem jank_uint64_fits (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 18446744073709551615) : a % 18446744073709551616 = a := by omega\n"
        "theorem jank_ushr_1 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_ushr a 1 = a / 2 := jank_ushr_u32 a h0 h1 1 (by decide)\n"
        "theorem jank_ushr_8 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_ushr a 8 = a / 256 := jank_ushr_u32 a h0 h1 8 (by decide)\n"
        "theorem jank_ushr_16 (a : Int) (h0 : 0 ≤ a) (h1 : a ≤ 4294967295) : jank_ushr a 16 = a / 65536 := jank_ushr_u32 a h0 h1 16 (by decide)\n"

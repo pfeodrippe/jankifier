@@ -666,10 +666,22 @@ default model path for the examples.
 
 ### Types: detached jankifier schemas
 
-C++ structs declared with `cpp/raw` are extracted with clang for the
-supported subset: plain fields and methods whose bodies are a single
-identifier, field, or binary arithmetic expression. The schema names the
-actual C++ pointer type, e.g.:
+C++ structs declared with `cpp/raw` are read with clang: their fields and their
+methods. A method is read if all of its body is `return`, `if`, `?:`, variables that
+get a value once, and arithmetic, bits, shifts by a known number and comparisons, on
+numbers and bools. Types, constants and conversions are the ones clang gives, so
+`a + 100 > 200` with a `uint8_t a` doesn't wrap at 256, and `(uint8_t)(a + b)` does. A
+method with anything else (a loop, an assignment, a call, a `switch`) has no model, and
+a theorem that uses it is refused with the reason:
+
+    the C++ method looped isn't read, because of a loop
+
+At the call jank converts numbers without an error: 300 for a `uint8_t` is 44. The
+model does the same. `test/cpp_methods.jank` runs the compiled methods, and Lean proves
+that the model gives the same values. What C++ leaves undefined isn't noticed: an
+`int32_t` sum that is too large wraps in the model, and a division by 0 gives 0.
+
+The schema names the actual C++ pointer type, e.g.:
 
 ```clojure
 (jl/defschema raw-x [[p [:* cpp/raw_cstruct_run.Pair]]] :f64)
@@ -978,6 +990,10 @@ jank proof forms above.
 - `test/cpp_struct_run.jank` — a real `defcstruct` with fields and a method;
   the Lean structure and method model are derived from `:jankifier/struct`
   metadata; member access and member call are both kernel-checked.
+- `test/cpp_methods.jank` — methods of `cpp/raw` structs: compiled code and model
+  give the same values, and what can't be read is refused with the reason.
+- `test/cpp_numbers.jank` — `(cpp/int x)` and `(cpp/+ a b)` straight from jank, compared
+  with what jank gives.
 - `test/raw_cstruct_run.jank` — a `cpp/raw` struct whose fields and simple
   method are extracted with clang and kernel-checked through pointer type
   hints.

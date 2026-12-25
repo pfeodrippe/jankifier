@@ -6,6 +6,8 @@
 #include <functional>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
+#include <regex>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -978,7 +980,8 @@ namespace lean_kernel {
     }
 
     std::string cpp_type_of_cursor_type(CXType ct, subst_map const &subst) {
-      auto sp{ cxstr(clang_getTypeSpelling(ct)) };
+      // In a const method a field of type T is a const T.
+      auto sp{ cxstr(clang_getTypeSpelling(clang_getUnqualifiedType(ct))) };
       auto k{ cpp_type_keyword(substituted_type(subst, sp)) };
       if(!k.empty()) return k;
       auto canon{ cxstr(clang_getTypeSpelling(clang_getCanonicalType(ct))) };
@@ -1009,6 +1012,15 @@ namespace lean_kernel {
         parent = clang_getCursorSemanticParent(parent);
       }
       return out;
+    }
+
+    std::string edn_string(std::string const &s) {
+      std::string out{ "\"" };
+      for(char const c : s) {
+        if(c == '"' || c == '\\') { out += '\\'; }
+        out += (c == '\n' ? ' ' : c);
+      }
+      return out + "\"";
     }
 
     struct raw_struct {
@@ -1042,236 +1054,452 @@ namespace lean_kernel {
       return ts;
     }
 
-    std::string normalize_num_literal(std::string tok) {
-      while(!tok.empty() && (tok.back() == 'u' || tok.back() == 'U' ||
-                             tok.back() == 'l' || tok.back() == 'L' ||
-                             tok.back() == 'f' || tok.back() == 'F')) {
-        tok.pop_back();
+    // What the body of a C++ method says, as data for jank2lean.runtime/cpp->lean:
+    //   [:if c a b]  [:let :i32 "x" init body]  [:add :i32 a b]  [:const :u8 "255"]
+    // A body is read only if all of it has the same value in the model: return, if, variables
+    // that never change, and sums and questions on numbers. Types, constants and conversions
+    // are clang's own. Anything else (a loop, an assignment, a call) is refused, and `why` says
+    // what it was.
+    struct body_reader {
+      CXTranslationUnit tu;
+      subst_map const &subst;
+      std::string why;
+
+      std::string no(std::string const &what) {
+        if(why.empty()) { why = what; }
+        return "";
       }
-      if(tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
-        try {
-          unsigned long long v = std::stoull(tok, nullptr, 16);
-          return std::to_string(v);
-        } catch(...) {
-          return tok;
+
+      static bool is_int(std::string const &t) {
+        return t == ":i8" || t == ":i16" || t == ":i32" || t == ":i64" ||
+               t == ":u8" || t == ":u16" || t == ":u32" || t == ":u64";
+      }
+      static bool is_float(std::string const &t) { return t == ":f32" || t == ":f64"; }
+      static bool is_signed(std::string const &t) { return t[1] == 'i'; }
+      static int bits(std::string const &t) { return std::stoi(t.substr(2)); }
+
+      // Every value of `from` is one of `to`, too.
+      static bool keeps_values(std::string const &from, std::string const &to) {
+        if(!is_int(to)) { return false; }
+        if(from == ":bool") { return true; }
+        if(!is_int(from)) { return false; }
+        if(is_signed(from) == is_signed(to)) { return bits(from) <= bits(to); }
+        return is_signed(to) && bits(from) < bits(to);
+      }
+
+      static bool fits(__int128 const v, std::string const &t) {
+        if(t == ":bool") { return v == 0 || v == 1; }
+        auto const one{ static_cast<__int128>(1) };
+        if(is_signed(t)) {
+          return v >= -(one << (bits(t) - 1)) && v < (one << (bits(t) - 1));
         }
+        return v >= 0 && v < (one << bits(t));
       }
-      return tok;
-    }
 
-    bool is_prop_sexp(std::string const &s) {
-      return s.rfind("(= ", 0) == 0 || s.rfind("(not= ", 0) == 0 ||
-             s.rfind("(< ", 0) == 0 || s.rfind("(<= ", 0) == 0 ||
-             s.rfind("(> ", 0) == 0 || s.rfind("(>= ", 0) == 0 ||
-             s.rfind("(and ", 0) == 0 || s.rfind("(or ", 0) == 0 ||
-             s.rfind("(not ", 0) == 0;
-    }
+      static std::string constant_text(std::string const &t, __int128 v) {
+        if(t == ":bool") { return v ? "[:const :bool \"true\"]" : "[:const :bool \"false\"]"; }
+        bool const negative{ v < 0 };
+        std::string digits;
+        do {
+          auto const d{ static_cast<int>(v % 10) };
+          digits.insert(digits.begin(), static_cast<char>('0' + (d < 0 ? -d : d)));
+          v /= 10;
+        } while(v != 0);
+        return "[:const " + t + " \"" + (negative ? "-" : "") + digits + "\"]";
+      }
 
-    std::string token_expr(CXTranslationUnit tu, CXCursor expr) {
-      auto ts{ range_tokens(tu, clang_getCursorExtent(expr)) };
-      if(ts.size() == 3 && ts[0] == "this" && ts[1] == "->") {
-        return ts[2];
+      static std::string node(std::string const &op, std::string const &t,
+                              std::string const &a, std::string const &b) {
+        if(a.empty() || b.empty()) { return ""; }
+        return "[" + op + " " + t + " " + a + " " + b + "]";
       }
-      if(ts.size() == 1) {
-        return normalize_num_literal(ts[0]);
-      }
-      if(ts.size() == 3) {
-        auto const op{ ts[1] };
-        if(op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
-           op == "<" || op == ">" || op == "==" || op == "!=") {
-          std::string sop = (op == "==") ? "=" : (op == "!=") ? "not=" : op;
-          return "(" + sop + " " + normalize_num_literal(ts[0]) + " " +
-                 normalize_num_literal(ts[2]) + ")";
-        }
-      }
-      return "";
-    }
 
-    std::string ast_expr(CXTranslationUnit tu, CXCursor c);
+      static bool is_cast(CXCursorKind const k) {
+        return k == CXCursor_ParenExpr || k == CXCursor_UnexposedExpr ||
+               k == CXCursor_CStyleCastExpr || k == CXCursor_CXXStaticCastExpr ||
+               k == CXCursor_CXXFunctionalCastExpr;
+      }
 
-    std::string as_cond(CXTranslationUnit tu, CXCursor c) {
-      auto s{ ast_expr(tu, c) };
-      if(s.empty()) return "";
-      if(is_prop_sexp(s)) return s;
-      auto ct{ clang_getCanonicalType(clang_getCursorType(c)) };
-      if(ct.kind == CXType_Bool || s == "true" || s == "false") {
-        return "(= " + s + " true)";
-      }
-      return "(not= " + s + " 0)";
-    }
-
-    std::string ast_expr(CXTranslationUnit tu, CXCursor c) {
-      auto const k{ clang_getCursorKind(c) };
-      if(k == CXCursor_ParenExpr || k == CXCursor_UnexposedExpr ||
-         k == CXCursor_CStyleCastExpr || k == CXCursor_CXXStaticCastExpr ||
-         k == CXCursor_CXXFunctionalCastExpr) {
-        auto ch{ cursor_children(c) };
-        for(auto const &sub : ch) {
-          auto sk{ clang_getCursorKind(sub) };
-          if(sk == CXCursor_TypeRef || sk == CXCursor_NamespaceRef ||
-             sk == CXCursor_TemplateRef) {
-            continue;
-          }
-          auto r{ ast_expr(tu, sub) };
-          if(!r.empty()) return r;
-        }
-        return token_expr(tu, c);
-      }
-      if(k == CXCursor_IntegerLiteral || k == CXCursor_FloatingLiteral ||
-         k == CXCursor_CXXBoolLiteralExpr) {
-        auto ts{ range_tokens(tu, clang_getCursorExtent(c)) };
-        return ts.empty() ? "" : normalize_num_literal(ts[0]);
-      }
-      if(k == CXCursor_DeclRefExpr || k == CXCursor_MemberRefExpr) {
-        auto sp{ cxstr(clang_getCursorSpelling(c)) };
-        if(!sp.empty()) return sp;
-        return token_expr(tu, c);
-      }
-      if(k == CXCursor_UnaryOperator) {
-        auto ch{ cursor_children(c) };
-        auto ts{ range_tokens(tu, clang_getCursorExtent(c)) };
-        if(ch.size() == 1 && !ts.empty()) {
-          auto const op{ ts[0] };
-          if(op == "!") {
-            auto sub{ as_cond(tu, ch[0]) };
-            return sub.empty() ? "" : "(not " + sub + ")";
-          }
-          if(op == "-") {
-            auto sub{ ast_expr(tu, ch[0]) };
-            if(sub.empty()) return "";
-            if(!sub.empty() && std::isdigit(static_cast<unsigned char>(sub[0]))) {
-              return "-" + sub;
-            }
-            return "(- 0 " + sub + ")";
-          }
-          if(op == "+") {
-            return ast_expr(tu, ch[0]);
-          }
-          if(op == "~") {
-            auto sub{ ast_expr(tu, ch[0]) };
-            return sub.empty() ? "" : "(bit-not " + sub + ")";
+      // The expressions right below c, without the names of types.
+      static std::vector<CXCursor> parts(CXCursor c) {
+        std::vector<CXCursor> out;
+        for(auto const &ch : cursor_children(c)) {
+          auto const k{ clang_getCursorKind(ch) };
+          if(k != CXCursor_TypeRef && k != CXCursor_NamespaceRef && k != CXCursor_TemplateRef) {
+            out.push_back(ch);
           }
         }
-        return token_expr(tu, c);
+        return out;
       }
-      if(k == CXCursor_BinaryOperator) {
-        auto ch{ cursor_children(c) };
-        if(ch.size() == 2) {
-          auto gap{ clang_getRange(clang_getRangeEnd(clang_getCursorExtent(ch[0])),
-                                   clang_getRangeStart(clang_getCursorExtent(ch[1]))) };
-          auto gts{ range_tokens(tu, gap) };
-          std::string op;
-          for(auto const &t : gts) {
-            if(t != "(" && t != ")" && !t.empty()) { op = t; break; }
-          }
-          if(op == "&&") {
-            auto l{ as_cond(tu, ch[0]) };
-            auto r{ as_cond(tu, ch[1]) };
-            return (l.empty() || r.empty()) ? "" : "(and " + l + " " + r + ")";
-          }
-          if(op == "||") {
-            auto l{ as_cond(tu, ch[0]) };
-            auto r{ as_cond(tu, ch[1]) };
-            return (l.empty() || r.empty()) ? "" : "(or " + l + " " + r + ")";
-          }
-          auto l{ ast_expr(tu, ch[0]) };
-          auto r{ ast_expr(tu, ch[1]) };
-          if(l.empty() || r.empty()) return "";
-          if(op == "==") return "(= " + l + " " + r + ")";
-          if(op == "!=") return "(not= " + l + " " + r + ")";
-          if(op == "+" || op == "-" || op == "*" ||
-             op == "<" || op == "<=" || op == ">" || op == ">=") {
-            return "(" + op + " " + l + " " + r + ")";
-          }
-          if(op == "/") {
-            auto ct{ clang_getCanonicalType(clang_getCursorType(c)) };
-            bool is_fp = (ct.kind == CXType_Float || ct.kind == CXType_Double);
-            return (is_fp ? "(/ " : "(quot ") + l + " " + r + ")";
-          }
-          if(op == "%") return "(mod " + l + " " + r + ")";
-          if(op == "&") return "(bit-and " + l + " " + r + ")";
-          if(op == "|") return "(bit-or " + l + " " + r + ")";
-          if(op == "^") return "(bit-xor " + l + " " + r + ")";
-          if(op == "<<") return "(bit-shift-left " + l + " " + r + ")";
-          if(op == ">>") {
-            auto ct{ clang_getCanonicalType(clang_getCursorType(c)) };
-            bool is_unsigned = (ct.kind == CXType_UChar || ct.kind == CXType_UShort ||
-                                ct.kind == CXType_UInt || ct.kind == CXType_ULong ||
-                                ct.kind == CXType_ULongLong);
-            return (is_unsigned ? "(unsigned-bit-shift-right " : "(bit-shift-right ") + l + " " + r + ")";
-          }
-        }
-        return token_expr(tu, c);
-      }
-      if(k == CXCursor_ConditionalOperator) {
-        auto ch{ cursor_children(c) };
-        if(ch.size() == 3) {
-          auto cond{ as_cond(tu, ch[0]) };
-          auto t{ ast_expr(tu, ch[1]) };
-          auto e{ ast_expr(tu, ch[2]) };
-          if(!cond.empty() && !t.empty() && !e.empty()) {
-            return "(if " + cond + " " + t + " " + e + ")";
-          }
+
+      // The type of an expression. In a template clang leaves the type of a sum open.
+      std::string type(CXCursor c) {
+        auto const t{ cpp_type_of_cursor_type(clang_getCursorType(c), subst) };
+        if(!t.empty() || subst.empty()) { return t; }
+        auto const k{ clang_getCursorKind(c) };
+        auto const ps{ parts(c) };
+        if(k == CXCursor_ParenExpr && ps.size() == 1) { return type(ps[0]); }
+        if(k == CXCursor_UnaryOperator && ps.size() == 1) { return type(ps[0]); }
+        if(k == CXCursor_BinaryOperator && ps.size() == 2) {
+          auto const op{ clang_getCursorBinaryOperatorKind(c) };
+          if(op >= CXBinaryOperator_LT && op <= CXBinaryOperator_NE) { return ":bool"; }
+          if(op == CXBinaryOperator_LAnd || op == CXBinaryOperator_LOr) { return ":bool"; }
+          auto const l{ constant(ps[0]) ? type(ps[1]) : type(ps[0]) };
+          auto const r{ constant(ps[1]) ? l : type(ps[1]) };
+          // Smaller numbers would be made int first, which a template doesn't show.
+          return (l == r && (is_float(l) || (is_int(l) && bits(l) >= 32))) ? l : "";
         }
         return "";
       }
-      return token_expr(tu, c);
-    }
 
-    std::string ast_stmts(CXTranslationUnit tu, std::vector<CXCursor> const &stmts, size_t idx) {
-      while(idx < stmts.size()) {
-        auto c{ stmts[idx] };
-        auto k{ clang_getCursorKind(c) };
-        if(k == CXCursor_CompoundStmt) {
-          auto ch{ cursor_children(c) };
-          auto r{ ast_stmts(tu, ch, 0) };
-          if(!r.empty()) return r;
-          ++idx;
-          continue;
+      // Nothing in c changes anything, so that its value is all there is to it.
+      static bool only_a_value(CXCursor c) {
+        auto const k{ clang_getCursorKind(c) };
+        if(k == CXCursor_CallExpr || k == CXCursor_CompoundAssignOperator ||
+           k == CXCursor_CXXThrowExpr || k == CXCursor_CXXNewExpr ||
+           k == CXCursor_CXXDeleteExpr || k == CXCursor_LambdaExpr || k == CXCursor_StmtExpr) {
+          return false;
         }
-        if(k == CXCursor_ReturnStmt) {
-          auto ch{ cursor_children(c) };
-          return ch.empty() ? "" : ast_expr(tu, ch[0]);
+        if(k == CXCursor_BinaryOperator) {
+          auto const op{ clang_getCursorBinaryOperatorKind(c) };
+          if(op >= CXBinaryOperator_Assign || op == CXBinaryOperator_Invalid) { return false; }
         }
-        if(k == CXCursor_IfStmt) {
-          auto ch{ cursor_children(c) };
-          if(ch.size() >= 2) {
-            auto cond{ as_cond(tu, ch[0]) };
-            auto then_s{ ast_stmts(tu, { ch[1] }, 0) };
-            auto else_s{ (ch.size() >= 3) ? ast_stmts(tu, { ch[2] }, 0)
-                                          : ast_stmts(tu, stmts, idx + 1) };
-            if(!cond.empty() && !then_s.empty() && !else_s.empty()) {
-              return "(if " + cond + " " + then_s + " " + else_s + ")";
-            }
+        if(k == CXCursor_UnaryOperator) {
+          auto const op{ clang_getCursorUnaryOperatorKind(c) };
+          if(op != CXUnaryOperator_Plus && op != CXUnaryOperator_Minus &&
+             op != CXUnaryOperator_Not && op != CXUnaryOperator_LNot) {
+            return false;
           }
-          return "";
+        }
+        for(auto const &ch : cursor_children(c)) {
+          if(!only_a_value(ch)) { return false; }
+        }
+        return true;
+      }
+
+      // The value of c, if clang knows it already: 0x1F, -1, 9223372036854775807 - 1.
+      std::optional<__int128> constant(CXCursor c) {
+        auto const t{ cpp_type_of_cursor_type(clang_getCursorType(c), subst) };
+        if(!is_int(t) && t != ":bool") { return std::nullopt; }
+        auto const k{ clang_getCursorKind(c) };
+        if(!subst.empty() && k != CXCursor_IntegerLiteral && k != CXCursor_CXXBoolLiteralExpr) {
+          auto const ps{ parts(c) };
+          if(k == CXCursor_UnaryOperator && ps.size() == 1 &&
+             clang_getCursorUnaryOperatorKind(c) == CXUnaryOperator_Minus && is_signed(t)) {
+            if(auto const v{ constant(ps[0]) }) { return -*v; }
+          }
+          return std::nullopt;
+        }
+        if(!only_a_value(c)) { return std::nullopt; }
+        auto const r{ clang_Cursor_Evaluate(c) };
+        if(!r) { return std::nullopt; }
+        std::optional<__int128> v;
+        if(clang_EvalResult_getKind(r) == CXEval_Int) {
+          v = clang_EvalResult_isUnsignedInt(r)
+                ? static_cast<__int128>(clang_EvalResult_getAsUnsigned(r))
+                : static_cast<__int128>(clang_EvalResult_getAsLongLong(r));
+        }
+        clang_EvalResult_dispose(r);
+        if(v && !fits(*v, t)) { return std::nullopt; }
+        return v;
+      }
+
+      // c as a number of type t, when it is one: of that type, a constant, or a number of that
+      // type that was only made wider. Empty, without a reason, when it isn't.
+      std::string as(CXCursor c, std::string const &t) {
+        if(auto const v{ constant(c) }) {
+          if(is_float(t)) { return "[:const " + t + " " + std::to_string(static_cast<long long>(*v)) + "]"; }
+          return ((is_int(t) || t == ":bool") && fits(*v, t)) ? constant_text(t, *v) : "";
+        }
+        auto const own{ type(c) };
+        if(!own.empty() && own == t) { return expr(c); }
+        auto const ps{ parts(c) };
+        if(is_cast(clang_getCursorKind(c)) && ps.size() == 1 && !own.empty() &&
+           keeps_values(type(ps[0]), own)) {
+          return as(ps[0], t);
+        }
+        return "";
+      }
+
+      // c, cut to the last bits(t) bits. Sums don't care whether that is done before or after.
+      std::string cut_to(CXCursor c, std::string const &t) {
+        auto const own{ type(c) };
+        if(own == t) { return expr(c); }
+        if(!is_int(own) || bits(own) < bits(t)) { return ""; }
+        auto const k{ clang_getCursorKind(c) };
+        auto const ps{ parts(c) };
+        if(auto const v{ constant(c) }) {
+          auto const all{ static_cast<__int128>(1) << bits(t) };
+          auto rest{ *v % all };
+          if(rest < 0) { rest += all; }
+          return constant_text(t, fits(rest, t) ? rest : rest - all);
+        }
+        if(is_cast(k) && ps.size() == 1) { return cut_to(ps[0], t); }
+        if(k == CXCursor_UnaryOperator && ps.size() == 1) {
+          auto const op{ clang_getCursorUnaryOperatorKind(c) };
+          auto const a{ cut_to(ps[0], t) };
+          if(a.empty()) { return ""; }
+          if(op == CXUnaryOperator_Minus) { return "[:neg " + t + " " + a + "]"; }
+          if(op == CXUnaryOperator_Not) { return "[:bnot " + t + " " + a + "]"; }
+          return op == CXUnaryOperator_Plus ? a : "";
+        }
+        if(k == CXCursor_BinaryOperator && ps.size() == 2) {
+          std::string op;
+          switch(clang_getCursorBinaryOperatorKind(c)) {
+            case CXBinaryOperator_Add: op = ":add"; break;
+            case CXBinaryOperator_Sub: op = ":sub"; break;
+            case CXBinaryOperator_Mul: op = ":mul"; break;
+            case CXBinaryOperator_And: op = ":band"; break;
+            case CXBinaryOperator_Or: op = ":bor"; break;
+            case CXBinaryOperator_Xor: op = ":bxor"; break;
+            default: return "";
+          }
+          return node(op, t, cut_to(ps[0], t), cut_to(ps[1], t));
+        }
+        return "";
+      }
+
+      std::string truth(CXCursor c) {
+        auto const t{ type(c) };
+        if(t == ":bool") { return expr(c); }
+        if(is_int(t)) { return node(":ne", t, expr(c), constant_text(t, 0)); }
+        return no("a condition that is neither a bool nor a whole number");
+      }
+
+      // The type two numbers had before C++ made them the same: for 200 < b with a uint8_t b
+      // that is uint8_t.
+      std::string compared(std::string const &op, CXCursor l, CXCursor r) {
+        for(auto const &side : { l, r }) {
+          auto c{ side };
+          while(is_cast(clang_getCursorKind(c)) && parts(c).size() == 1) {
+            c = parts(c)[0];
+            auto const t{ type(c) };
+            if(t.empty()) { break; }
+            auto const before{ why };
+            auto const both{ node(op, t, as(l, t), as(r, t)) };
+            if(!both.empty()) { return both; }
+            why = before;
+          }
+        }
+        auto const t{ constant(l) ? type(r) : type(l) };
+        if(!is_int(t) && !is_float(t) && t != ":bool") {
+          return no("a comparison of what isn't a number");
+        }
+        auto const both{ node(op, t, as(l, t), as(r, t)) };
+        return both.empty() ? no("a comparison of numbers of two types") : both;
+      }
+
+      std::string converted(CXCursor c, CXCursor from) {
+        auto const t{ type(c) };
+        auto const s{ type(from) };
+        if(t.empty() || s.empty()) {
+          return no("a value of type " + cxstr(clang_getTypeSpelling(clang_getCursorType(c))));
+        }
+        if(s == t) { return expr(from); }
+        if(t == ":bool" && is_int(s)) { return truth(from); }
+        if(is_int(t) && s == ":bool") {
+          auto const p{ expr(from) };
+          return p.empty() ? "" : "[:if " + p + " " + constant_text(t, 1) + " " + constant_text(t, 0) + "]";
+        }
+        if(is_float(t) && constant(from)) { return as(from, t); }
+        if(is_int(t) && is_int(s)) {
+          // (uint32_t)(-(int32_t)n) is -n in uint32_t.
+          auto const before{ why };
+          auto const r{ keeps_values(s, t) ? "" : cut_to(from, t) };
+          if(!r.empty()) { return r; }
+          why = before;
+          auto const v{ expr(from) };
+          return v.empty() ? "" : "[:int " + t + " " + s + " " + v + "]";
+        }
+        return no("a conversion from " + s.substr(1) + " to " + t.substr(1));
+      }
+
+      std::string expr(CXCursor c) {
+        auto const t{ type(c) };
+        if(auto const v{ constant(c) }) { return constant_text(t, *v); }
+        auto const k{ clang_getCursorKind(c) };
+        auto const ps{ parts(c) };
+        if(is_cast(k)) {
+          if(ps.size() != 1) { return no("an expression clang gives no name"); }
+          return converted(c, ps[0]);
+        }
+        if(k == CXCursor_FloatingLiteral) {
+          auto const ts{ range_tokens(tu, clang_getCursorExtent(c)) };
+          auto s{ ts.empty() ? std::string{} : ts[0] };
+          while(!s.empty() && std::string{ "fFlL" }.find(s.back()) != std::string::npos) { s.pop_back(); }
+          static std::regex const plain{ "[0-9]+\\.[0-9]+([eE][-+]?[0-9]+)?" };
+          if(!is_float(t) || !std::regex_match(s, plain)) { return no("the number " + s); }
+          return "[:const " + t + " \"" + s + "\"]";
+        }
+        if(k == CXCursor_DeclRefExpr) {
+          auto const name{ cxstr(clang_getCursorSpelling(c)) };
+          auto const ref{ clang_getCursorReferenced(c) };
+          auto const rk{ clang_getCursorKind(ref) };
+          if((rk != CXCursor_ParmDecl && rk != CXCursor_VarDecl) ||
+             clang_getCursorLinkage(ref) != CXLinkage_NoLinkage) {
+            return no("the name " + name + ", neither a parameter nor a variable of the method");
+          }
+          if(t.empty()) { return no(name + ", of a type the model doesn't have"); }
+          return "[:name " + t + " \"" + name + "\"]";
+        }
+        if(k == CXCursor_MemberRefExpr) {
+          auto const name{ cxstr(clang_getCursorSpelling(c)) };
+          // Without a part it is the object's own: x, not other.x.
+          if(ps.size() > 1 || (ps.size() == 1 && clang_getCursorKind(ps[0]) != CXCursor_CXXThisExpr)) {
+            return no("the field " + name + " of another object");
+          }
+          if(t.empty()) { return no("the field " + name + ", of a type the model doesn't have"); }
+          return "[:field " + t + " \"" + name + "\"]";
+        }
+        if(k == CXCursor_UnaryOperator && ps.size() == 1) {
+          auto const op{ clang_getCursorUnaryOperatorKind(c) };
+          if(op == CXUnaryOperator_LNot) {
+            auto const p{ truth(ps[0]) };
+            return p.empty() ? "" : "[:not :bool " + p + "]";
+          }
+          auto const a{ (op == CXUnaryOperator_Minus || op == CXUnaryOperator_Not ||
+                         op == CXUnaryOperator_Plus) && !t.empty() ? as(ps[0], t) : "" };
+          if(a.empty()) { return no("the operator " + cxstr(clang_getUnaryOperatorKindSpelling(op))); }
+          if(op == CXUnaryOperator_Minus) { return "[:neg " + t + " " + a + "]"; }
+          if(op == CXUnaryOperator_Not) { return is_int(t) ? "[:bnot " + t + " " + a + "]" : no("~"); }
+          return a;
+        }
+        if(k == CXCursor_ConditionalOperator && ps.size() == 3) {
+          if(t.empty()) { return no("a value of a type the model doesn't have"); }
+          auto const p{ truth(ps[0]) };
+          auto const a{ as(ps[1], t) };
+          auto const b{ as(ps[2], t) };
+          if(p.empty() || a.empty() || b.empty()) { return no("the parts of a ?:"); }
+          return "[:if " + p + " " + a + " " + b + "]";
+        }
+        if(k == CXCursor_BinaryOperator && ps.size() == 2) { return sum(c, t, ps[0], ps[1]); }
+        auto const sp{ cxstr(clang_getCursorKindSpelling(k)) };
+        if(k == CXCursor_CallExpr) {
+          return no("a call of " + cxstr(clang_getCursorSpelling(c)));
+        }
+        return no("an expression that isn't read (" + sp + ")");
+      }
+
+      std::string sum(CXCursor c, std::string const &t, CXCursor l, CXCursor r) {
+        auto const op{ clang_getCursorBinaryOperatorKind(c) };
+        auto const sp{ cxstr(clang_getBinaryOperatorKindSpelling(op)) };
+        auto const both = [&](std::string const &name, bool const whole) -> std::string {
+          if(!is_int(t) && (whole || !is_float(t))) { return no(sp + " on what isn't a number"); }
+          auto const a{ as(l, t) };
+          auto const b{ as(r, t) };
+          if(a.empty() || b.empty()) { return no(sp + " on numbers of two types"); }
+          return node(name, t, a, b);
+        };
+        switch(op) {
+          case CXBinaryOperator_LAnd: return node(":and", ":bool", truth(l), truth(r));
+          case CXBinaryOperator_LOr: return node(":or", ":bool", truth(l), truth(r));
+          case CXBinaryOperator_LT: return compared(":lt", l, r);
+          case CXBinaryOperator_LE: return compared(":le", l, r);
+          case CXBinaryOperator_GT: return compared(":gt", l, r);
+          case CXBinaryOperator_GE: return compared(":ge", l, r);
+          case CXBinaryOperator_EQ: return compared(":eq", l, r);
+          case CXBinaryOperator_NE: return compared(":ne", l, r);
+          case CXBinaryOperator_Add: return both(":add", false);
+          case CXBinaryOperator_Sub: return both(":sub", false);
+          case CXBinaryOperator_Mul: return both(":mul", false);
+          case CXBinaryOperator_Div: return both(":div", false);
+          case CXBinaryOperator_Rem: return both(":rem", true);
+          case CXBinaryOperator_And: return both(":band", true);
+          case CXBinaryOperator_Or: return both(":bor", true);
+          case CXBinaryOperator_Xor: return both(":bxor", true);
+          case CXBinaryOperator_Shl:
+          case CXBinaryOperator_Shr: {
+            // C++ gives a shift by more than the number has no meaning.
+            auto const by{ constant(r) };
+            if(is_int(t) && by && *by >= 0 && *by < bits(t)) {
+              return node(op == CXBinaryOperator_Shl ? ":shl" : ":shr", t, as(l, t),
+                          constant_text(t, *by));
+            }
+            return no("a shift by what isn't a known number of bits");
+          }
+          case CXBinaryOperator_Assign: return no("an assignment");
+          default: return no("the operator " + sp);
+        }
+      }
+
+      // What the statements from i on return, as a value of type ret.
+      std::string stmts(std::vector<CXCursor> const &all, size_t i, std::string const &ret) {
+        while(i < all.size() && clang_getCursorKind(all[i]) == CXCursor_NullStmt) { ++i; }
+        if(i >= all.size()) { return no("a way through that returns nothing"); }
+        auto const c{ all[i] };
+        auto const k{ clang_getCursorKind(c) };
+        auto const ch{ cursor_children(c) };
+        if(k == CXCursor_CompoundStmt) { return stmts(ch, 0, ret); }
+        if(k == CXCursor_ReturnStmt) {
+          if(ch.size() != 1) { return no("a return without a value"); }
+          auto const v{ as(ch[0], ret) };
+          return v.empty() ? no("a return of another type") : v;
+        }
+        if(k == CXCursor_IfStmt && (ch.size() == 2 || ch.size() == 3) &&
+           !clang_isStatement(clang_getCursorKind(ch[0])) && !clang_isDeclaration(clang_getCursorKind(ch[0]))) {
+          auto const p{ truth(ch[0]) };
+          auto const a{ stmts({ ch[1] }, 0, ret) };
+          auto const b{ ch.size() == 3 ? stmts({ ch[2] }, 0, ret) : stmts(all, i + 1, ret) };
+          return (p.empty() || a.empty() || b.empty()) ? "" : "[:if " + p + " " + a + " " + b + "]";
         }
         if(k == CXCursor_DeclStmt) {
-          auto ch{ cursor_children(c) };
-          if(ch.size() == 1 && clang_getCursorKind(ch[0]) == CXCursor_VarDecl) {
-            auto vname{ cxstr(clang_getCursorSpelling(ch[0])) };
-            auto vch{ cursor_children(ch[0]) };
-            std::string init_s;
-            for(auto const &sub : vch) {
-              auto sk{ clang_getCursorKind(sub) };
-              if(sk == CXCursor_TypeRef || sk == CXCursor_NamespaceRef) continue;
-              init_s = ast_expr(tu, sub);
-              if(!init_s.empty()) break;
+          std::string lets;
+          for(auto const &v : ch) {
+            auto const name{ cxstr(clang_getCursorSpelling(v)) };
+            auto const t{ cpp_type_of_cursor_type(clang_getCursorType(v), subst) };
+            auto const ps{ parts(v) };
+            if(clang_getCursorKind(v) != CXCursor_VarDecl ||
+               clang_Cursor_getStorageClass(v) == CX_SC_Static || t.empty() || ps.size() != 1) {
+              return no("the variable " + name + ", of a type the model doesn't have, static, or without a value");
             }
-            auto rest{ ast_stmts(tu, stmts, idx + 1) };
-            if(!vname.empty() && !init_s.empty() && !rest.empty()) {
-              return "(let [" + vname + " " + init_s + "] " + rest + ")";
-            }
+            auto const init{ as(ps[0], t) };
+            if(init.empty()) { return no("the value of the variable " + name); }
+            lets += "[:let " + t + " \"" + name + "\" " + init + " ";
           }
+          auto const rest{ stmts(all, i + 1, ret) };
+          return rest.empty() ? "" : lets + rest + std::string(ch.size(), ']');
         }
-        ++idx;
+        switch(k) {
+          case CXCursor_ForStmt:
+          case CXCursor_WhileStmt:
+          case CXCursor_DoStmt:
+          case CXCursor_CXXForRangeStmt: return no("a loop");
+          case CXCursor_CompoundAssignOperator: return no("an assignment");
+          case CXCursor_BinaryOperator:
+          case CXCursor_UnaryOperator:
+          case CXCursor_CallExpr: { auto const e{ expr(c) }; return no("a statement that isn't a return"); }
+          default: return no("a statement that isn't read (" + cxstr(clang_getCursorKindSpelling(k)) + ")");
+        }
       }
-      return "";
-    }
 
-    struct body_ctx {
-      CXTranslationUnit tu;
-      std::string body;
+      // Does clang itself complain about something inside c? What it then makes of c isn't C++'s.
+      std::string complaint(CXCursor c) {
+        unsigned from{};
+        unsigned to{};
+        auto const extent{ clang_getCursorExtent(c) };
+        clang_getFileLocation(clang_getRangeStart(extent), nullptr, nullptr, nullptr, &from);
+        clang_getFileLocation(clang_getRangeEnd(extent), nullptr, nullptr, nullptr, &to);
+        std::string found;
+        for(unsigned i{}; i < clang_getNumDiagnostics(tu) && found.empty(); ++i) {
+          auto const d{ clang_getDiagnostic(tu, i) };
+          unsigned at{};
+          clang_getFileLocation(clang_getDiagnosticLocation(d), nullptr, nullptr, nullptr, &at);
+          if(clang_getDiagnosticSeverity(d) >= CXDiagnostic_Error && at >= from && at <= to) {
+            found = cxstr(clang_getDiagnosticSpelling(d));
+          }
+          clang_disposeDiagnostic(d);
+        }
+        return found;
+      }
+
+      std::string body(CXCursor method, std::string const &ret) {
+        for(auto const &c : cursor_children(method)) {
+          if(clang_getCursorKind(c) != CXCursor_CompoundStmt) { continue; }
+          auto const bad{ complaint(method) };
+          return bad.empty() ? stmts({ c }, 0, ret) : no("what clang can't read here: " + bad);
+        }
+        return no("no body where it is declared");
+      }
     };
 
     struct root_ctx {
@@ -1284,17 +1512,6 @@ namespace lean_kernel {
       raw_struct *s;
       CXTranslationUnit tu;
     };
-
-    std::string extract_method_body(CXTranslationUnit tu, CXCursor method) {
-      auto ch{ cursor_children(method) };
-      for(auto const &sub : ch) {
-        if(clang_getCursorKind(sub) == CXCursor_CompoundStmt) {
-          auto r{ ast_stmts(tu, { sub }, 0) };
-          if(!r.empty()) return r;
-        }
-      }
-      return "";
-    }
 
     struct fill_ctx {
       raw_struct *s;
@@ -1335,7 +1552,8 @@ namespace lean_kernel {
             if(!args.empty()) { args += " "; }
             args += "[" + an + " " + at + "]";
           }
-          auto mbody{ extract_method_body(fc->tu, child) };
+          body_reader reader{ fc->tu, *fc->subst, {} };
+          auto const said{ reader.body(child, ret) };
           bool throws{ false };
           clang_visitChildren(child, [](CXCursor cc, CXCursor, CXClientData d) {
             auto *out{ static_cast<bool *>(d) };
@@ -1344,7 +1562,7 @@ namespace lean_kernel {
           }, &throws);
           rs->methods.push_back("{:name " + mname + " :ret " + ret +
                                 " :args [" + args + "] :body " +
-                                (mbody.empty() ? std::string("nil") : mbody) +
+                                (said.empty() ? "nil :why " + edn_string(reader.why) : "[:cpp " + said + "]") +
                                 " :virtual " +
                                 (clang_CXXMethod_isVirtual(child) ? "true" : "false") +
                                 " :throws " + (throws ? "true" : "false") + "}");
@@ -1435,7 +1653,7 @@ namespace lean_kernel {
           CXCursor templ_decl{};
           bool found_template{ false };
           for(auto const t : rctx->templates) {
-            if(cxstr(clang_getCursorSpelling(t)) == cxstr(clang_getCursorSpelling(decl))) {
+            if(cpp_qualified_name(t) == cpp_qualified_name(decl)) {
               templ_decl = t;
               found_template = true;
               break;

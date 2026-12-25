@@ -134,9 +134,10 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 
 | Area | Status | Notes |
 |---|---|---|
-| Arithmetic, bitwise, shift, conversions, compound assignment | Supported | `test/bit_run.jank`, `test/cpp_builtin_run.jank`, `test/cpp_compound_run.jank` |
+| Arithmetic, bitwise, shift, conversions, compound assignment | Supported | `(cpp/uint8_t x)` and the like convert as C++ does; the operators (`cpp/+`) only on `int` and, without bits, `double`; on other types they are refused; `test/cpp_numbers.jank`, `test/bit_run.jank`, `test/cpp_builtin_run.jank`, `test/cpp_compound_run.jank` |
 | Member access/calls & `defstruct-model` / `defcstruct` | Supported | `test/cpp_member_ir_run.jank`, `test/cpp_struct_run.jank` |
 | `cpp/raw` + libclang AST extraction, `defcpp-raw` & `l/defcpp-model` | Supported (boundary assumption) | unmodeled `cpp/raw` is rejected; `l/defcpp-model` models thin `cpp/*` syscall boundaries (recorded in `:assumptions`) so real imperative jank functions translate directly from Analyzer IR (`../raft/proofs/raft/proof/imperative_stack_safety.jank`, `../raft/proofs/raft/proof/cpp_safety.jank`) |
+| Methods of `cpp/raw` structs | Supported | `return`, `if`, `?:`, variables that get a value once, sums, bits and comparisons, with C++'s own types and conversions; a method with a loop, an assignment or a call is refused, with the reason; undefined behaviour (an `int32_t` that gets too large) isn't noticed. The methods of a `defcstruct` are jank code and have jank's rules; `test/cpp_methods.jank` |
 | Templates & inheritance / virtual dispatch | Supported | concrete type-parameter instantiations and closed variant dispatch; `test/raw_template_run.jank`, `test/raw_virtual_run.jank` |
 | `cpp_new`/`cpp_delete`, pointer ownership, C++ RAII/exceptions | Partial / assumption | `JankPtr` ownership flags + destructor/throw metadata (`test/raw_pointer_run.jank`, `test/raw_raii_run.jank`); automatic RAII unwind not modeled |
 
