@@ -16,6 +16,12 @@
 #include <unordered_map>
 #include <vector>
 
+#if __has_include(<clang/Frontend/CompilerInstance.h>) && __has_include(<CppInterOp/Compatibility.h>)
+  #include <clang/Frontend/CompilerInstance.h>
+  #include <CppInterOp/Compatibility.h>
+  #define JANK2LEAN_CLANG
+#endif
+
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/cons.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
@@ -1634,6 +1640,20 @@ namespace lean_kernel {
     } catch(std::exception const &) {
       return jstr("[]");
     }
+  }
+
+  /* With all of it, clang describes jank's own classes again for each snippet, and LLVM
+   * compares each description with all earlier ones that look alike. So a process gets slower
+   * with everything it compiles: most of the time of a check was that. */
+  void keep_only_lines() {
+#ifdef JANK2LEAN_CLANG
+    auto const interpreter{ jank::runtime::__rt_ctx->jit_prc.interpreter.lock() };
+    auto &opts{ const_cast<clang::CodeGenOptions &>(
+      (*interpreter)->getCompilerInstance()->getCodeGenOpts()) };
+    if(opts.getDebugInfo() > llvm::codegenoptions::DebugLineTablesOnly) {
+      opts.setDebugInfo(llvm::codegenoptions::DebugLineTablesOnly);
+    }
+#endif
   }
 
   jank::runtime::object_ref cache_stats() {

@@ -57,6 +57,10 @@ namespace lean_kernel {
   /* This process's on-disk check cache use: "hits=N misses=N". */
   jank::runtime::object_ref cache_stats();
 
+  /* Have what jank compiles from now on know the lines it came from, for stack traces, and no
+   * more of its debug information. */
+  void keep_only_lines();
+
   /* Definition registry: definitions are captured as they are evaluated, so a
    * theorem call sees the live REPL definitions rather than a file snapshot. */
   std::string current_ns_name();

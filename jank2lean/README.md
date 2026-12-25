@@ -454,6 +454,11 @@ The first check in a process pays the initial import cost (seconds for `Init.Ome
 After that, small proofs typically take single-digit to low-hundreds of milliseconds;
 cache hits report `:elapsed-ms 0`. Every result carries its own `:elapsed-ms`.
 
+Once jank2lean is loaded, what jank compiles keeps the lines of its source, for stack traces,
+and no other debug information (`keep_only_lines` in `kernel.cpp`). With all of it each form
+takes longer to compile than the one before, and a check of one file took a minute instead
+of ten seconds.
+
 ## Watch mode
 
 ```clojure
