@@ -11767,26 +11767,23 @@
                         defaults)) " }")
       "{}")))
 
-(defn ir-dynamic-direct [order defaults]
-  (reduce (fn [s entry]
-            (if (some (fn [r] (contains? defaults r))
-                      (ir-var-refs (nth entry 2 nil)))
-              (conj s (first entry))
-              s))
-          #{}
-          order))
+(defn- refs-in
+  "Of each entry of `order`, its key and the keys that its IR refers to."
+  [order]
+  (mapv (fn [entry] [(first entry) (set (ir-var-refs (nth entry 2 nil)))]) order))
 
-(defn ir-dynamic-closure [order direct]
-  (loop [dyn direct]
-    (let [next (reduce (fn [acc entry]
-                         (let [key (first entry)
-                               refs (ir-var-refs (nth entry 2 nil))]
-                           (if (some (fn [r] (contains? dyn r)) refs)
-                             (conj acc key)
-                             acc)))
-                       dyn
-                       order)]
-      (if (= next dyn) dyn (recur next)))))
+(defn ir-dynamic-direct [order defaults]
+  (set (keep (fn [[key refs]] (when (some (fn [r] (contains? defaults r)) refs) key))
+             (refs-in order))))
+
+(defn ir-callers-closure
+  "`found`, and every function of `order` that refers to one of these, directly or not."
+  [order found]
+  (let [refs (refs-in order)]
+    (loop [found (set found)]
+      (let [more (into found (keep (fn [[key rs]] (when (some (fn [r] (contains? found r)) rs) key))
+                                   refs))]
+        (if (= (count more) (count found)) found (recur more))))))
 
 (defn ir-call-key [e env]
   (let [q (get (get e "source") "qualified_name")]
@@ -11845,20 +11842,6 @@
           #{}
           order))
 
-(defn ir-stateful-closure [order direct]
-  (loop [stateful direct]
-    (let [next (reduce (fn [acc entry]
-                         (let [key (first entry)
-                               refs (ir-var-refs (nth entry 2 nil))]
-                           (if (some (fn [r] (contains? stateful r)) refs)
-                             (conj acc key)
-                             acc)))
-                       stateful
-                       order)]
-      (if (= (count next) (count stateful))
-        stateful
-        (recur next)))))
-
 (defn ir-calls-one-of?
   "Whether `e` calls one of `fns`, or names one, other than to ask what it threw."
   [e fns]
@@ -11875,17 +11858,17 @@
   "`failing` and everything that calls one of them: a function that calls one that
   throws stops there too, with the world as the throw left it."
   [order failing stateful]
-  (loop [failing (set failing)]
-    (let [more (set (keep (fn [entry]
-                            (let [key (first entry)]
-                              (when (and (not (contains? failing key))
-                                         (if (contains? stateful key)
-                                           (some (fn [r] (contains? failing r))
-                                                 (ir-var-refs (nth entry 2 nil)))
-                                           (ir-calls-one-of? (nth entry 2 nil) failing)))
-                                key)))
-                          order))]
-      (if (empty? more) failing (recur (into failing more))))))
+  (let [refs (into {} (refs-in (filter (fn [entry] (contains? stateful (first entry))) order)))]
+    (loop [failing (set failing)]
+      (let [more (set (keep (fn [entry]
+                              (let [key (first entry)]
+                                (when (and (not (contains? failing key))
+                                           (if (contains? stateful key)
+                                             (some (fn [r] (contains? failing r)) (get refs key))
+                                             (ir-calls-one-of? (nth entry 2 nil) failing)))
+                                  key)))
+                            order))]
+        (if (empty? more) failing (recur (into failing more)))))))
 
 (declare ir-function-throws?)
 
@@ -12240,7 +12223,7 @@
   (reset! cpp-raw-decls [])
   (let [atoms (ir-global-atoms order)
         direct (ir-direct-stateful order atoms)
-        stateful (ir-stateful-closure order direct)
+        stateful (ir-callers-closure order direct)
         allowed (:allowed-effects env)
         partial? (or (contains? allowed :partial)
                      (contains? allowed "partial"))
@@ -14424,11 +14407,18 @@
                  (if (seq methods) (str "\n\n" (str/join "\n\n" method-s)) "")
                  (if (seq fields) (str "\n\n" ite-lemmas) "")))))
 
+;; The tokens of short sources, such as a struct's: each check asks for the same ones.
+(defonce ^:private tokens-of (atom {}))
+
 (defn source-tokens
   "Identifier tokens of Lean source (dots split, so `RaftState.mk` yields
   `RaftState`)."
   [text]
-  (set (str/split text #"[^A-Za-z0-9_']+")))
+  (or (get (deref tokens-of) text)
+      (let [tokens (set (str/split text #"[^A-Za-z0-9_']+"))]
+        (when (< (count text) 4000)
+          (swap! tokens-of assoc text tokens))
+        tokens)))
 
 (defn needed-structs
   "The registered structs a check uses: those named in `text` (the check's
@@ -14440,7 +14430,7 @@
         names (keys all)
         toks (source-tokens text)]
     (loop [need (set (filter (fn [n] (contains? toks (str n))) names))]
-      (let [stoks (source-tokens (str/join " " (map (fn [n] (struct-source-one all n)) need)))
+      (let [stoks (reduce into #{} (map (fn [n] (source-tokens (struct-source-one all n))) need))
             nxt (into need (filter (fn [n] (contains? stoks (str n))) names))]
         (if (= (count nxt) (count need)) need (recur nxt))))))
 
@@ -16306,7 +16296,7 @@
                       env {:ns ctx :bound [] :names names :types {}
                            :dynamic-defaults dflt
                            :dynamic-fields (dynamic-fields dflt)
-                           :dynamic-keys (ir-dynamic-closure
+                           :dynamic-keys (ir-callers-closure
                                            ir-order (ir-dynamic-direct ir-order dflt))
                            :allowed-effects allowed
                            :statement-heaps
@@ -16349,7 +16339,7 @@
           names (name-map order)
           atoms (ir-global-atoms order)
           fields (ir-global-fields atoms)
-          stateful-keys (ir-stateful-closure
+          stateful-keys (ir-callers-closure
                           order
                           (ir-direct-stateful order atoms))
           partial? (or (contains? allowed :partial)
@@ -16371,7 +16361,7 @@
           env {:ns ctx :bound [] :names names :types {}
                :dynamic-defaults dflt
                :dynamic-fields (dynamic-fields dflt)
-               :dynamic-keys (ir-dynamic-closure
+               :dynamic-keys (ir-callers-closure
                                order (ir-dynamic-direct order dflt))
                :fn-arities fn-arities
                :global-atoms atoms
