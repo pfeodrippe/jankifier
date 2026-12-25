@@ -43,7 +43,7 @@ for pair in 12 13 23; do
   for _ in $(seq 200); do [ -n "$(links_pid $pair)" ] && continue 2; sleep 0.2; done
   tail "$DIR/links-$pair.log"; exit 1
 done
-for n in 1 2 3; do start_node $n; done
+for n in 1 2 3; do DB_NODES=$(nodes_for $n) DB_NODE=$n DB_DIR=$DIR/node-$n target/db new; start_node $n; done
 for n in 1 2 3; do for _ in $(seq 100); do [ -n "$(node_pid $n)" ] && break; sleep 0.2; done; done
 CLIENT_PIDS=()
 for c in $(seq "$CLIENTS"); do

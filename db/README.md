@@ -39,17 +39,35 @@ is safe: a request is done once at most. A connection is for one thread.
 
 ```bash
 # Node 1. The others have DB_NODE=2 and 3, and the same DB_NODES.
-DB_NODE=1 DB_DIR=/var/lib/db/1 DB_TOKEN=a-secret \
-DB_NODES=1:10.0.0.1:9601:9701,2:10.0.0.2:9601:9701,3:10.0.0.3:9601:9701 \
-  lein run
+export DB_NODE=1 DB_DIR=/var/lib/db/1 DB_TOKEN=a-secret
+export DB_NODES=1:10.0.0.1:9601:9701,2:10.0.0.2:9601:9701,3:10.0.0.3:9601:9701
+lein run new     # once: makes DB_DIR
+lein run
 ```
 
-`lein compile` makes a program of its own, `target/db`, which starts at once and is much
-faster. Use that one for anything but trying it out.
+`lein compile` makes a program of its own, `target/db`, which takes the same commands, starts
+at once and is much faster. Use that one for anything but trying it out.
 
-A node that is killed goes on from its disk. One that was away for long copies the files of
-another. A node that has lost its `DB_DIR` must not come back with the same number: it has
-forgotten what it promised to the others.
+`target/db status` says what each node says of itself. A node that is killed goes on from its
+disk. One that was away for long copies the files of another.
+
+### Replace a node
+
+A node that has lost its `DB_DIR` has forgotten what it promised to the others, so it can't come
+back, and won't start. Another one takes its place, with a new number:
+
+```bash
+# 1. Give all nodes a DB_NODES that has the new one too, and start them again one by one.
+# 2. On the new node:
+export DB_NODE=4 DB_DIR=/var/lib/db/4
+target/db join
+target/db
+# 3. Anywhere, with that DB_NODES:
+target/db add 4      # returns when the node has all data, and a vote
+target/db remove 3
+```
+
+A program can do it with `db.client/add-node!` and `remove-node!`. Clients go on meanwhile.
 
 ## How it works
 
@@ -75,7 +93,7 @@ The proofs are in [`proofs/db/proof`](proofs/db/proof), about the functions that
 
 | Theorem | It says |
 | --- | --- |
-| `clients/strictly-serializable` | For any run of the cluster (any messages lost, late or twice, any nodes stopped and started): the committed transactions have no cycle in Adya's graph, as [Elle](https://github.com/jepsen-io/elle)'s Lean twin defines it, with each client's order and real time in it. |
+| `clients/strictly-serializable` | For any run of the cluster (any messages lost, late or twice, any nodes stopped, started, added or removed): the committed transactions have no cycle in Adya's graph, as [Elle](https://github.com/jepsen-io/elle)'s Lean twin defines it, with each client's order and real time in it. |
 | `clients/what-any-node-answers-is-true` | A node that says that a transaction was committed or refused says what is so in the one history of the cluster. |
 | `serializable/each-request-is-done-once` | However often a client asks again. |
 | `cluster/a-nodes-whole-life` | From an empty directory on, through crashes at any moment, a node has done a beginning of that history, and nothing that wasn't committed. |
@@ -101,6 +119,7 @@ What isn't proved, only tested:
 
 - One file of proofs: `lein prove proofs/db/proof/cluster.jank '@check db.proof.cluster'`
 - All of them: `../jank2lean/tools/prove-all.sh --jobs 6`
+- Every node replaced by a new one while clients use them: `./tools/run-with-new-nodes.sh 60`
 - Real processes, killed, frozen and cut off from each other while clients use them, with Elle
   as the judge of what the clients saw: `./tools/run-under-faults.sh 120` (needs `clojure`).
   To see that it can notice a mistake, let `db.requests/begin!` answer without asking the
@@ -111,5 +130,5 @@ What isn't proved, only tested:
 - All data is on every node, and all writes go through one leader.
 - A transaction, with what it says that it has read, must stay below 2 MiB.
 - One that takes so long that 10,000 others are committed meanwhile starts again.
-- The nodes are fixed when the cluster starts. Links aren't encrypted: the token keeps out
-  mistakes, not somebody who listens. Run it in a network of your own.
+- Links aren't encrypted: the token keeps out mistakes, not somebody who listens. Run it in a
+  network of your own.

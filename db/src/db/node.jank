@@ -15,6 +15,7 @@
             [db.requests :as requests]
             [db.txn :as txn]
             [raft.core :as core]
+            [raft.durable :as durable]
             [raft.metrics :as metrics]
             [raft.rpc :as rpc]
             [raft.server :as server]
@@ -53,16 +54,17 @@
   10000)
 
 (defn all-have
-  "The last entry that all nodes have, as far as this leader knows, or `most` if that's less."
-  [state most]
+  "The last entry that all nodes have, as far as this leader knows, or `most` if that's less.
+  `learners` are the nodes that are being added."
+  [state learners most]
   (if (= (:role state) :leader)
-    (reduce (fn [least peer] (min least (get (:match state) peer 0))) most (:peers state))
+    (reduce (fn [least peer] (min least (get (:match state) peer 0))) most (concat (:peers state) learners))
     most))
 
 (defn log-end
   "Up to which entry the log can be forgotten when `done` entries are done."
-  [state done]
-  (max (all-have state (- done (kept-entries)))
+  [state learners done]
+  (max (all-have state learners (- done (kept-entries)))
        (- done (most-kept))))
 
 (defn shorten-log!
@@ -70,7 +72,7 @@
   [node]
   (let [engine (deref (:engine node))
         state (deref (:state (:server node)))
-        end (log-end state (engine/applied engine))]
+        end (log-end state (deref (:learners (:server node))) (engine/applied engine))]
     (when (>= (- end (:snapshot-index state)) (kept-entries))
       (when (< (engine/flushed engine) end)
         (engine/flush! engine))
@@ -130,23 +132,47 @@
   (tcp/poll-wait! ms)
   nil)
 
+(defn log-dir [dir]
+  (str dir "/log"))
+
+(defn made?
+  "Whether `dir` has the data of a node."
+  [dir]
+  (durable/file-exists? (storage/path-in (log-dir dir))))
+
+(defn make!
+  "Make the data directory `dir` of the node `id`, which has none yet. `members` are the nodes
+  that begin a new database together, or [] for a node that is added to one
+  (db.client/add-node!).
+
+  A node that lost its directory must not make another: it has forgotten what it promised to
+  the others. Remove it, and add a node with a new number."
+  [id members dir]
+  (when (made? dir)
+    (throw (ex-info (str "db: " dir " has a node's data already") {:dir dir})))
+  (durable/make-dir! dir)
+  (storage/open! (log-dir dir) (core/new-state id members))
+  nil)
+
 (defn start!
-  "The node `id` with its data in `dir`, which goes on where it stopped. `nodes` has for each
-  node its host, the port for other nodes and the port for clients:
+  "The node `id` with its data in `dir` (make!), which goes on where it stopped. `nodes` has
+  for each node its host, the port for other nodes and the port for clients:
     {1 [\"10.0.0.1\" 9601 9701] ...}
   `opts` has the :token that all have to know, if any, and Raft's :election-timeout in ms."
   [id nodes dir opts]
   (when-not (get nodes id)
     (throw (ex-info (str "db: node " id " isn't one of the nodes") {:id id :nodes nodes})))
-  (let [ids (vec (sort (keys nodes)))
-        addresses (reduce (fn [m [id [host port _]]] (assoc m id [host port])) {} nodes)
+  (when-not (made? dir)
+    (throw (ex-info (str "db: " dir " has no data of a node") {:dir dir})))
+  (let [addresses (reduce (fn [m [id [host port _]]] (assoc m id [host port])) {} nodes)
         [_ _ client-port] (get nodes id)
-        store (storage/open! (str dir "/log") (core/restarted (core/new-state id ids)))
+        store (storage/open! (log-dir dir) (core/new-state id []))
         net (assoc (transport/tcp-network {id (get addresses id)} {:token (:token opts)})
                    :addresses addresses)]
-    {:server (server/new-server id ids net {:store store
-                                            :apply (fn [contents command] nil)
-                                            :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))})
+    {:server (server/new-server id (sort (keys nodes)) net
+                                {:store store
+                                 :apply (fn [contents command] nil)
+                                 :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))})
      :net net
      :nodes nodes
      :dir dir

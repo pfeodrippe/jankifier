@@ -27,7 +27,8 @@
   };
 }")
 
-(cpp/raw "#include <cstdint>
+(cpp/raw "#include <array>
+#include <cstdint>
 #include <string>
 #include <fcntl.h>
 #include <unistd.h>
@@ -35,17 +36,34 @@
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
 
-extern \"C\" long raft_bin_crc32_slice(const char* raw, long total, long off, long len) {
-  if(off < 0 || len < 0 || off > total || len > total - off) return 0;
+// tables[0] is what the steps make of a byte, tables[n] of one with n zeros after it.
+static std::array<std::array<uint32_t, 256>, 8> raft_bin_crc32_tables() {
   raft_cpp::Crc32BitStep stepper{ 0xEDB88320u };
-  uint32_t crc = 0xFFFFFFFFu;
-  const uint8_t* p = (const uint8_t*)raw + off;
-  for(long i = 0; i < len; ++i) {
-    crc ^= p[i];
-    for(int b = 0; b < 8; ++b) {
-      crc = stepper.branchless_step(crc);
+  std::array<std::array<uint32_t, 256>, 8> tables{};
+  for(uint32_t byte = 0; byte < 256; ++byte) {
+    uint32_t crc = byte;
+    for(auto &table : tables) {
+      for(int b = 0; b < 8; ++b) crc = stepper.branchless_step(crc);
+      table[byte] = crc;
     }
   }
+  return tables;
+}
+
+// Eight bytes at a time: the disk and the network wait for this.
+extern \"C\" long raft_bin_crc32_slice(const char* raw, long total, long off, long len) {
+  if(off < 0 || len < 0 || off > total || len > total - off) return 0;
+  static std::array<std::array<uint32_t, 256>, 8> const t = raft_bin_crc32_tables();
+  uint32_t crc = 0xFFFFFFFFu;
+  const uint8_t* p = (const uint8_t*)raw + off;
+  long i = 0;
+  for(; i + 8 <= len; i += 8) {
+    uint32_t const four = crc ^ ((uint32_t)p[i] | (uint32_t)p[i + 1] << 8
+                                 | (uint32_t)p[i + 2] << 16 | (uint32_t)p[i + 3] << 24);
+    crc = t[7][four & 255] ^ t[6][(four >> 8) & 255] ^ t[5][(four >> 16) & 255] ^ t[4][four >> 24]
+          ^ t[3][p[i + 4]] ^ t[2][p[i + 5]] ^ t[1][p[i + 6]] ^ t[0][p[i + 7]];
+  }
+  for(; i < len; ++i) crc = (crc >> 8) ^ t[0][(crc ^ p[i]) & 255];
   return (long)(uint32_t)(~crc);
 }
 

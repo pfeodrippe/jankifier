@@ -8,6 +8,8 @@
     {:ask :scan :version 41 :from \"a\" :end \"c\"}
     {:ask :commit :txn {...}}            a transaction (db.txn), of the leader
     {:ask :status}
+    {:ask :add-node :id 4}               of the leader, again and again until it is done
+    {:ask :remove-node :id 3}
 
   A new version and a commit wait for other nodes, so they are answered later: a version
   once a majority said that it knows no newer leader (raft.rpc), and a commit once this node
@@ -20,6 +22,8 @@
             [db.txn :as txn]
             [raft.bin :as bin]
             [raft.core :as core]
+            [raft.metrics :as metrics]
+            [raft.ops :as ops]
             [raft.rpc :as rpc]
             [raft.server :as server]
             [raft.tcp :as tcp]))
@@ -92,6 +96,7 @@
     {:ok true
      :id (:id s)
      :role (:role s)
+     :nodes (:peers s)
      :term (:current-term s)
      :committed (:commit-index s)
      :applied (engine/applied engine)
@@ -191,6 +196,57 @@
     :else nil))
 
 ;; ---------------------------------------------------------------------------
+;; The nodes that belong to the database
+;; ---------------------------------------------------------------------------
+
+(defn nodes-reply
+  "Which nodes belong to the database, once a majority of them know it."
+  [state]
+  (if (<= (core/latest-config-index state) (:commit-index state))
+    {:ok true :nodes (:peers state)}
+    (failed :not-yet)))
+
+(defn add-node!
+  "Have the node `id` belong to the database. It gets all data before it gets a vote: until
+  then the reply is :not-yet."
+  [node id]
+  (let [server (:server node)
+        state (deref (:state server))]
+    (cond
+      (not (leader? node)) (not-leader node)
+      (nil? (get (:nodes node) id)) (failed :unknown-node)
+      (core/member? (:peers state) id) (nodes-reply state)
+      :else (do
+              (server/add-learner! server id)
+              (when (server/promote-learner! server id)
+                (metrics/log-event! :info (:id server) :adds {:id id}))
+              (failed :not-yet)))))
+
+(defn hand-over!
+  "Have another node lead, one that has the whole log."
+  [server]
+  (let [state (deref (:state server))]
+    (when-let [next (first (filter (fn [p] (ops/can-transfer-leadership? state p)) (:peers state)))]
+      (server/transfer-leadership! server next))
+    nil))
+
+(defn remove-node!
+  "Have the node `id` no longer belong to the database. A leader first has another one lead."
+  [node id]
+  (let [server (:server node)
+        state (deref (:state server))]
+    (cond
+      (not (leader? node)) (not-leader node)
+      (not (core/member? (:peers state) id)) (nodes-reply state)
+      (= [id] (:peers state)) (failed :last-node)
+      :else (do
+              (if (= id (:id state))
+                (hand-over! server)
+                (when (server/remove-peer! server id)
+                  (metrics/log-event! :info (:id server) :removes {:id id})))
+              (failed :not-yet)))))
+
+;; ---------------------------------------------------------------------------
 ;; The links
 ;; ---------------------------------------------------------------------------
 
@@ -212,6 +268,8 @@
       :scan (scan! node request)
       :commit (commit! node fd (:txn request))
       :status (status node)
+      :add-node (add-node! node (:id request))
+      :remove-node (remove-node! node (:id request))
       (failed :bad-request))))
 
 (defn accept!
