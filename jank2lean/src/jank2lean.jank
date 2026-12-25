@@ -294,7 +294,9 @@
 (defn step-loc
   "Extract `.jank` source location metadata from a proof step form `s`."
   [s]
-  (when-let [src (:jank/source (meta s))]
+  ;; A step that has its location already was made here, by a template: its own is this file's.
+  (when-let [src (clojure.core/when-not (and (seq? s) (= 'jank2lean.runtime/tag-step-loc (first s)))
+                   (:jank/source (meta s)))]
     (let [st (:start src)
           f (:file src)]
       (clojure.core/when (:line st)
@@ -319,13 +321,13 @@
       (throw (ex-info (str "there is no proof step " head) {:step s}))))
   (let [loc (step-loc s)
         code (cond
-               (vector? s) (cons 'vector (map step-code s))
+               (vector? s) `(vector ~@(map step-code s))
                (and (symbol? s)
                     (let [v (resolve s)] (and v (:macro (meta v)))))
                  (list s)
                :else s)]
     (if loc
-      (list 'jank2lean.runtime/tag-step-loc code (list 'quote loc))
+      `(jank2lean.runtime/tag-step-loc ~code '~loc)
       code)))
 
 (defn proof-syntax!
@@ -346,16 +348,16 @@
   (cond
     (and (seq? t) (symbol? (first t)) (= (name (first t)) "by"))
       (do (proof-syntax! (first t))
-          (cons 'list (cons :jank2lean/by (map step-code (rest t)))))
+          `(list :jank2lean/by ~@(map step-code (rest t))))
     (and (seq? t) (symbol? (first t)) (= (name (first t)) "<-"))
       (do (proof-syntax! (first t))
-          (list 'list (list 'quote (first t)) (term-code (second t))))
+          `(list '~(first t) ~(term-code (second t))))
     (and (symbol? t) (= (name t) "?_"))
-      (do (proof-syntax! t) (list 'quote t))
-    (seq? t) (cons 'list (map term-code t))
-    (vector? t) (cons 'vector (map term-code t))
-    (symbol? t) (list 'quote t)
-    (or (map? t) (set? t)) (list 'quote t)
+      (do (proof-syntax! t) `'~t)
+    (seq? t) `(list ~@(map term-code t))
+    (vector? t) `(vector ~@(map term-code t))
+    (symbol? t) `'~t
+    (or (map? t) (set? t)) `'~t
     :else t))
 
 (defmacro by
@@ -391,13 +393,13 @@
   steps), like deflemma's :proof. With neither, the fact is a goal left open."
   [after]
   (cond
-    (empty? after) (list 'list :steps)
+    (empty? after) `(list :steps)
     (not= 2 (count after))
       (throw (ex-info (str (first after) " takes one form: a term after :=, a step or a vector of steps after :by")
                       {:forms after}))
-    (= (first after) :=) (list 'list :term (term-code (second after)))
+    (= (first after) :=) `(list :term ~(term-code (second after)))
     :else (let [by (second after)]
-            (cons 'list (cons :steps (map step-code (if (vector? by) by [by])))))))
+            `(list :steps ~@(map step-code (if (vector? by) by [by]))))))
 
 (defn recursive-fields
   "How many of the `n` fields of data constructor `ctor` have the constructor's own
@@ -494,7 +496,7 @@
           b (expand-statement-sugar (nth form 2))
           ks (nth form 3)
           mk-eqs (fn [target]
-                   (let [eqs (map (fn [k] (list '= (list k target) (list k b))) ks)]
+                   (let [eqs (map (fn [k] `(~'= ~(list k target) ~(list k b))) ks)]
                      (cond
                        (empty? eqs) true
                        (= 1 (count eqs)) (first eqs)
@@ -502,7 +504,7 @@
       (if (symbol? a)
         (mk-eqs a)
         (let [tmp (gensym "sf_")]
-          (list 'let [tmp a] (mk-eqs tmp)))))
+          `(let [~tmp ~a] ~(mk-eqs tmp)))))
 
     (and (seq? form) (symbol? (first form))
          (= (name (first form)) "fields=")
@@ -512,7 +514,7 @@
           m (nth form 2)
           mk-eqs (fn [target]
                    (let [eqs (map (fn [[k v]]
-                                    (list '= (list k target) (expand-statement-sugar v)))
+                                    `(~'= ~(list k target) ~(expand-statement-sugar v)))
                                   m)]
                      (cond
                        (empty? eqs) true
@@ -521,7 +523,7 @@
       (if (symbol? s)
         (mk-eqs s)
         (let [tmp (gensym "sf_")]
-          (list 'let [tmp s] (mk-eqs tmp)))))
+          `(let [~tmp ~s] ~(mk-eqs tmp)))))
 
     (and (seq? form) (symbol? (first form))
          (= (name (first form)) "given")
@@ -530,7 +532,7 @@
     (let [pairs (partition 2 (second form))
           body (expand-statement-sugar (nth form 2))]
       (reduce (fn [acc [_ pred]]
-                (list 'jank2lean/implies (expand-statement-sugar pred) acc))
+                `(jank2lean/implies ~(expand-statement-sugar pred) ~acc))
               body
               (reverse pairs)))
 
@@ -540,7 +542,7 @@
          (vector? (second form))
          (seq (second form))
          (every? vector? (second form)))
-    (reduce (fn [acc [n t]] (list 'jank2lean/forall [n t] acc))
+    (reduce (fn [acc [n t]] `(jank2lean/forall [~n ~t] ~acc))
             (expand-statement-sugar (nth form 2))
             (reverse (second form)))
 
@@ -595,7 +597,7 @@
   `(forall [x Node] (forall [y :nat] (P x y)))`."
   [sig concl]
   (reduce (fn [acc [n t]]
-            (list 'jank2lean/forall [n t] acc))
+            `(jank2lean/forall [~n ~t] ~acc))
           concl
           (reverse (validate-sig "signature" sig))))
 
@@ -656,7 +658,7 @@
             inner (unwrap-body-prefix what (nth form 2) (+ offset (count pairs)))
             extra (drop 3 form)]
         {:wrap (fn [c]
-                 (reduce (fn [acc [_ pred]] (list 'jank2lean/implies pred acc))
+                 (reduce (fn [acc [_ pred]] `(jank2lean/implies ~pred ~acc))
                          ((:wrap inner) c)
                          (reverse pairs)))
          :names (into (mapv first pairs) (:names inner))
@@ -934,14 +936,14 @@
   use `exception-value`, `exception-is-error`, `exception-string`, and
   `exception-int` in the theorem statement."
   [effects theorem proof]
-  (list 'jank2lean.runtime/prove-runtime-with-except!
-        effects nil "" (list 'quote theorem) proof (str *ns*)))
+  `(jank2lean.runtime/prove-runtime-with-except!
+     ~effects nil "" '~theorem ~proof ~(str *ns*)))
 
 (defmacro defcpp-raw
   "Register a pure jank model for a raw C++ expression, keyed by its raw source.
   The model is the user's semantic assumption for that expression."
   [raw model]
-  (list 'swap! 'jank2lean.runtime/cpp-raw-models 'assoc raw model))
+  `(swap! jank2lean.runtime/cpp-raw-models assoc ~raw ~model))
 
 (defmacro defmodel
   "Translate var `v` as `model` in every proof: wherever the translator meets
@@ -952,9 +954,9 @@
 
     (l/defmodel raft.server/send! my.world/send-model)"
   [v model]
-  (list 'swap! 'jank2lean.runtime/var-models 'assoc
-        (list 'jank2lean.runtime/var-key (list 'var v))
-        (list 'jank2lean.runtime/var-key (list 'var model))))
+  `(swap! jank2lean.runtime/var-models assoc
+          (jank2lean.runtime/var-key (var ~v))
+          (jank2lean.runtime/var-key (var ~model))))
 
 (defmacro defcpp-model
   "Map a raw C++ syscall call `cpp-name` (e.g. \"raft_open_write\") to a formal
@@ -963,9 +965,9 @@
   directly from Analyzer IR into Lean 4. Every active mapping is recorded in
   `:assumptions`."
   [cpp-name model]
-  (list 'swap! 'jank2lean.runtime/cpp-fn-models 'assoc
-        (name cpp-name)
-        (list 'jank2lean.runtime/var-key (list 'var model))))
+  `(swap! jank2lean.runtime/cpp-fn-models assoc
+          ~(name cpp-name)
+          (jank2lean.runtime/var-key (var ~model))))
 
 (defmacro defunknown
   "A function that a proof knows nothing about but its types, so that what is proved
@@ -1038,7 +1040,7 @@
   {:status :counterexample :values {st .. msg ..}}, or {:status :none-found
   :checked n}. The domain is the bound: none-found is not a proof."
   [stmt domains]
-  (list 'jank2lean.runtime/search-runtime! (list 'quote stmt) domains (str *ns*)))
+  `(jank2lean.runtime/search-runtime! '~stmt ~domains ~(str *ns*)))
 
 (defn models
   "The registered var models: {\"ns/var\" \"ns/model\"}."
@@ -1050,8 +1052,8 @@
   Unannotated loops get 64 steps: of one that wants more, nothing can be proved,
   not even that it fails."
   [effects theorem proof]
-  (list 'jank2lean.runtime/prove-runtime-with-partial!
-        effects nil "" (list 'quote theorem) proof (str *ns*)))
+  `(jank2lean.runtime/prove-runtime-with-partial!
+     ~effects nil "" '~theorem ~proof ~(str *ns*)))
 
 (defmacro assoc-in
   "Associate a value at a nested map path using the supported `assoc`/`get`
@@ -1060,11 +1062,11 @@
   (let [k (first ks)
         rest (rest ks)]
     (if (empty? rest)
-      (list 'assoc m k v)
-      (list 'assoc m k
-            (list 'jank2lean/assoc-in
-                  (list 'get m k {})
-                  (vec rest) v)))))
+      `(assoc ~m ~k ~v)
+      `(assoc ~m ~k
+              (jank2lean/assoc-in
+                (~'get ~m ~k {})
+                ~(vec rest) ~v)))))
 
 (defmacro update-in
   "Update a value at a nested map path using the supported `update` model."
@@ -1072,27 +1074,27 @@
   (let [k (first ks)
         rest (rest ks)]
     (if (empty? rest)
-      (list 'update m k f)
-      (list 'assoc m k
-            (list 'jank2lean/update-in
-                  (list 'get m k {})
-                  (vec rest) f)))))
+      `(~'update ~m ~k ~f)
+      `(assoc ~m ~k
+              (jank2lean/update-in
+                (~'get ~m ~k {})
+                ~(vec rest) ~f)))))
 
 (defmacro fold
   "Alias for `reduce` with an explicit initial value."
   [f init coll]
-  (list 'reduce f init coll))
+  `(~'reduce ~f ~init ~coll))
 
 (defmacro foldl
   "Alias for `fold`/`reduce` with an explicit initial value."
   [f init coll]
-  (list 'reduce f init coll))
+  `(~'reduce ~f ~init ~coll))
 
 (defmacro prove!
   "Prove `theorem` with the jank proof form `proof`. The theorem form is quoted; the proof form is evaluated by the proof macros in this namespace into jank data, then translated to Lean and kernel-checked. Returns \"ok\" or an error string."
   [theorem proof]
-  (list 'jank2lean.runtime/prove-runtime!
-        (list 'quote theorem) proof (str *ns*)))
+  `(jank2lean.runtime/prove-runtime!
+     '~theorem ~proof ~(str *ns*)))
 
 (defn theorem-symbol
   "Normalize a theorem parameter to the definition symbol the translator uses.
@@ -1221,7 +1223,7 @@
           :else
           [a0 (expand-statement-sugar a1)])
         template (qualify-names raw-body (set params))
-        pairs (mapcat (fn [p] [(list 'quote p) p]) params)]
+        pairs (mapcat (fn [p] [`'~p p]) params)]
     `(defn ~(with-meta name (assoc (meta name) :jank2lean/theorem-fn true))
        ~@(clojure.core/when doc [doc])
        ~params
@@ -1230,12 +1232,12 @@
 (defmacro prove-theorem!
   "Prove an already-built theorem value, e.g. `(prove-theorem! (foo 'raft.core/bar) proof)`."
   [theorem proof]
-  (list 'jank2lean.runtime/prove-runtime! theorem proof (str *ns*)))
+  `(jank2lean.runtime/prove-runtime! ~theorem ~proof ~(str *ns*)))
 
 (defmacro have-theorem
   "Introduce a local hypothesis whose type is an already-built theorem value."
   [name theorem proof]
-  (list 'list :have (list 'quote name) theorem proof))
+  `(list :have '~name ~theorem ~proof))
 
 (defmacro deflemma
   "Define a named lemma, proved once per check and referred to by name.
@@ -1378,8 +1380,13 @@
   the mistake. It answers {:status :caught} when each one notices: a search finds the
   wrong case, or a goal of a proof no longer follows. When one still passes it's
   :missed, which `:expect :missed` says of a mistake that nothing notices yet."
-  [name doc f change opts]
-  (let [v (resolve f)]
+  [name & args]
+  (let [_ (when-not (and (= 4 (count args)) (string? (first args)))
+            (throw (ex-info (str "defmutant " name ": give what goes wrong as a text, the function, the change and "
+                                 "who notices: (defmutant " name " \"…\" f {form what-it-becomes} {:noticed-by [theorem]})")
+                            {:args args})))
+        [doc f change opts] args
+        v (resolve f)]
     (when-not v
       (throw (ex-info (str "defmutant " name ": no function " f) {:of f})))
     (when-not (and (map? change) (seq change))
@@ -1494,7 +1501,7 @@
   [f]
   (let [ns-str (str *ns*)
         k (if (namespace f) (str f) (str ns-str "/" (name f)))]
-    (list 'jank2lean.runtime/check-return-range-runtime! k (list 'quote f) ns-str)))
+    `(jank2lean.runtime/check-return-range-runtime! ~k '~f ~ns-str)))
 
 (defn result-of
   "The result of theorem `t` as it and the code it is about are now (nothing that
@@ -1577,20 +1584,20 @@
   `sorry` and user axioms."
   [trust theorem proof]
   (let [allowed (if (and (set? trust) (contains? trust :native)) #{:trust-native} #{})]
-    (list 'jank2lean.runtime/prove-runtime-with-imports!
-          nil "" (list 'quote theorem) proof (str *ns*) allowed)))
+    `(jank2lean.runtime/prove-runtime-with-imports!
+       nil "" '~theorem ~proof ~(str *ns*) ~allowed)))
 
 (defmacro model
   "The Lean model of jank function `f`: {:lean defs :structs ... :names
   {jank-key lean-name} :model-source ... :assumptions ... :status}."
   [f]
-  (list 'jank2lean.runtime/model-of (list 'quote f) (str *ns*)))
+  `(jank2lean.runtime/model-of '~f ~(str *ns*)))
 
 (defmacro use-lemma
   "Proof step: bring lemma `lemma` (defined with `deflemma`) into scope as
   hypothesis `h`."
   [h lemma]
-  (list 'list :use-lemma (list 'quote h) (list :name lemma)))
+  `(list :use-lemma '~h ~(list :name lemma)))
 
 (defn prove-lemma!
   "Check a lemma on its own, as a stated theorem."
@@ -1600,14 +1607,14 @@
 (defmacro prove-with!
   "Low-level variant of prove! that prepends a raw Lean context string before the generated theorem. Prefer prove! and prove-with-imports!; this is the escape hatch for hand-written Lean declarations. Returns a structured result map."
   [context theorem proof]
-  (list 'jank2lean.runtime/prove-runtime-with!
-        context (list 'quote theorem) proof (str *ns*)))
+  `(jank2lean.runtime/prove-runtime-with!
+     ~context '~theorem ~proof ~(str *ns*)))
 
 (defmacro prove-with-imports!
   "Like prove!, but first imports the Lean modules named in the jank collection `imports` (for example [\"Mathlib\"]). `context` is an optional raw Lean context string; pass \"\" normally. The imported oleans must be on Lean's LEAN_PATH."
   [imports context theorem proof]
-  (list 'jank2lean.runtime/prove-runtime-with-imports!
-        imports context (list 'quote theorem) proof (str *ns*)))
+  `(jank2lean.runtime/prove-runtime-with-imports!
+     ~imports ~context '~theorem ~proof ~(str *ns*)))
 
 (defn watch!
   "Enable automatic re-checking of registered theorems when their captured definitions change."
@@ -1715,8 +1722,8 @@
         body (drop 2 loop-form)]
     (list (first loop-form)
           bindings
-          (list 'let ['jank2lean-measure measure]
-                (cons 'do body)))))
+          `(let [~'jank2lean-measure ~measure]
+             (do ~@body)))))
 
 (defmacro with-fuel
   "Give a `loop` an explicit finite fuel bound. The loop is modeled for at most
@@ -1731,8 +1738,8 @@
         body (drop 2 loop-form)]
     (list (first loop-form)
           bindings
-          (list 'let ['jank2lean-fuel fuel]
-                (cons 'do body)))))
+          `(let [~'jank2lean-fuel ~fuel]
+             (do ~@body)))))
 
 (defmacro defmeasure
   "Register `proof` as the decrease proof named `name` for `with-measure-proof`.
@@ -1781,9 +1788,9 @@
             (str *ns* "/" (name measure-name)))]
     (list (first loop-form)
           bindings
-          (list 'let ['jank2lean-measure measure
-                      'jank2lean-measure-proof k]
-                (cons 'do body)))))
+          `(let [~'jank2lean-measure ~measure
+                 ~'jank2lean-measure-proof ~k]
+             (do ~@body)))))
 
 (defmacro defdynamic
   "Define a dynamic var and register its default for the model:
@@ -1791,10 +1798,10 @@
   [name value]
   (let [k (if (namespace name) (str name) (str *ns* "/" name))
         dyn (with-meta name {:dynamic true})]
-    (list 'do
-          (list 'def dyn value)
-          (list 'swap! 'jank2lean.runtime/dynamic-defaults 'assoc k value)
-          (list 'quote name))))
+    `(do
+       (def ~dyn ~value)
+       (swap! jank2lean.runtime/dynamic-defaults assoc ~k ~value)
+       '~name)))
 
 (defmacro defschema
   "Attach detached type schemas to the var `name`. A single arity uses
@@ -1821,13 +1828,13 @@
   Fields and simple methods are read from captured `cpp/raw` sources.
   `defcpp-struct` must run after the corresponding `cpp/raw` form."
   [lean-name cpp-name]
-  (list 'def (with-meta lean-name {:jank2lean/type (str lean-name)
-                                   :doc (str "Lean structure " lean-name
-                                             ", the C++ type " cpp-name)})
-        (list 'do
-              (list 'jank2lean.schema/register-cpp-struct!
-                    (list 'quote lean-name) cpp-name (str *ns*))
-              {:lean (str lean-name) :cpp cpp-name})))
+  `(def ~(with-meta lean-name {:jank2lean/type (str lean-name)
+                               :doc (str "Lean structure " lean-name
+                                      ", the C++ type " cpp-name)})
+     (do
+       (jank2lean.schema/register-cpp-struct!
+         '~lean-name ~cpp-name ~(str *ns*))
+       {:lean ~(str lean-name) :cpp ~cpp-name})))
 
 (defmacro defstruct-model
   "Define a Lean structure for a model type, as a var of that name that
@@ -1836,12 +1843,12 @@
 
     (defstruct-model Entry [[:term :nat] [:index :i32]])"
   [name fields & methods]
-  (list 'def (with-meta name {:jank2lean/type (str name)
-                              :doc (str "Lean structure " name ": "
-                                        (pr-str fields))})
-        (list 'jank2lean.schema/register-model-struct!
-              (list 'quote name) (list 'quote fields) (list 'quote (vec methods))
-              (str *ns*))))
+  `(def ~(with-meta name {:jank2lean/type (str name)
+                          :doc (str "Lean structure " name ": "
+                                 (pr-str fields))})
+     (jank2lean.schema/register-model-struct!
+       '~name '~fields '~(vec methods)
+       ~(str *ns*))))
 
 (defn lean-statement
   "Lean's statement of the constant lean-name, as #check prints it, with the
@@ -1945,8 +1952,8 @@
   value. `:uncaught` is different: escaping exceptions remain `Except` results.
   Other effects are still rejected with `:effects`."
   [effects theorem proof]
-  (list 'jank2lean.runtime/prove-runtime-with-effects!
-        effects nil "" (list 'quote theorem) proof (str *ns*)))
+  `(jank2lean.runtime/prove-runtime-with-effects!
+     ~effects nil "" '~theorem ~proof ~(str *ns*)))
 
 (defn test-binding
   "[name test], as if and when take it."
@@ -1972,19 +1979,18 @@
   or (dsimp :at [h :goal]) in hypotheses too."
   [& args]
   (if (= (first args) :at)
-    (list 'list :dsimp (list 'quote (second args)))
-    (list 'list :dsimp)))
+    `(list :dsimp '~(second args))
+    `(list :dsimp)))
 
 (defmacro simp-all
   "Simplify the goal and all hypotheses with the given lemmas or local hypotheses."
   [& args]
-  (cons 'list (cons :simp-all (map (fn [a] (list 'quote a)) args))))
+  `(list :simp-all ~@(map (fn [a] `'~a) args)))
 
 (defmacro simp-at
   "Simplify hypothesis `hyp` with the given lemmas or local hypotheses."
   [hyp & args]
-  (cons 'list (cons :simp-at (cons (list 'quote hyp)
-                                   (map (fn [a] (list 'quote a)) args)))))
+  `(list :simp-at '~hyp ~@(map (fn [a] `'~a) args)))
 
 (defmacro simp*
   "Simplify using ALL preconditions/hypotheses in scope (`simp [*, ...]`) plus
@@ -1995,37 +2001,33 @@
         lemmas (cond (vector? only) only
                      (vector? (first pos)) (first pos)
                      :else pos)]
-    (list 'list :simp2
-          (list 'hash-map
-                :lemmas (cons 'vector (map term-code lemmas))
-                :only (vector? only)
-                :star true
-                :at (list 'quote (get m :at))
-                :using (term-code (get m :using))))))
+    `(list :simp2
+           (hash-map
+             :lemmas (vector ~@(map term-code lemmas))
+             :only ~(vector? only)
+             :star true
+             :at '~(get m :at)
+             :using ~(term-code (get m :using))))))
 
 (defmacro simp-only-all
   "Simplify the goal and all hypotheses using only the given lemmas or local hypotheses."
   [& args]
-  (cons 'list (cons :simp-only-all (map (fn [a] (list 'quote a)) args))))
+  `(list :simp-only-all ~@(map (fn [a] `'~a) args)))
 
 (defmacro split-at
   "Split the first if/match in hypothesis `hyp`, then run `proof` on every resulting goal."
   [hyp proof]
-  (list 'list :split-at (list 'quote hyp) proof))
+  `(list :split-at '~hyp ~proof))
 
 (defmacro exists-witness
   "Close an existential goal with `witness` of type `ty`; the remaining equality is closed by simp with `lemmas`."
   [ty witness & lemmas]
-  (cons 'list
-        (cons :exists-witness
-              (cons (list 'quote ty)
-                    (cons (list 'quote witness)
-                          (map (fn [l] (list 'quote l)) lemmas))))))
+  `(list :exists-witness '~ty '~witness ~@(map (fn [l] `'~l) lemmas)))
 
 (defmacro rw-all
   "Rewrite the goal and all hypotheses with the given terms, left to right."
   [& terms]
-  (cons 'list (cons :rw-all (map (fn [a] (list 'quote a)) terms))))
+  `(list :rw-all ~@(map (fn [a] `'~a) terms)))
 
 (defmacro tactics
   "Sequence proof forms. The forms are evaluated by the proof macros and
@@ -2033,15 +2035,15 @@
   written in (runtime/qualify-in), so a proof built by a function in one
   namespace can be checked from another."
   [& forms]
-  (list 'jank2lean.runtime/qualify-in (cons 'list (cons :tactics (map step-code forms))) (str *ns*)))
+  `(jank2lean.runtime/qualify-in (list :tactics ~@(map step-code forms)) ~(str *ns*)))
 
 (defmacro set-local
   "Bind `name : type := value` in the goal, replacing occurrences of `value`."
   [name type value]
-  (list 'list :set-local
-        (list 'quote name)
-        (list 'quote type)
-        (list 'quote value)))
+  `(list :set-local
+         '~name
+         '~type
+         '~value))
 
 (defmacro given
   "Lexically bind forall/implication arguments for a nested proof block
@@ -2049,42 +2051,39 @@
     (l/given [heq] [(l/rw [heq] :at hgt) ...])"
   [binders body]
   (let [steps (if (vector? body) body [body])]
-    (cons 'list
-          (cons :tactics
-                (cons (cons 'list (cons :intro (map (fn [n] (list 'quote n)) binders)))
-                      (map step-code steps))))))
+    `(list :tactics (list :intro ~@(map (fn [n] `'~n) binders)) ~@(map step-code steps))))
 
 (defmacro intro
   "Introduce one or more forall/function binders. The names are syntax, not jank locals."
   [& names]
-  (cons 'list (cons :intro (map (fn [n] (list 'quote n)) names))))
+  `(list :intro ~@(map (fn [n] `'~n) names)))
 
 (defmacro subst
   "Substitute a local variable using an equality hypothesis."
   [& names]
-  (cons 'list (cons :subst (map (fn [n] (list 'quote n)) names))))
+  `(list :subst ~@(map (fn [n] `'~n) names)))
 
 (defmacro clear
   "Remove hypotheses from the context: (clear ih h)."
   [& names]
-  (cons 'list (cons :clear (map (fn [n] (list 'quote n)) names))))
+  `(list :clear ~@(map (fn [n] `'~n) names)))
 
 (defmacro rename
   "Name the newest unnamed hypotheses, the last one last: after split or
   cases, (rename h) names the condition the branch assumes."
   [& names]
-  (cons 'list (cons :rename (map (fn [n] (list 'quote n)) names))))
+  `(list :rename ~@(map (fn [n] `'~n) names)))
 
 (defmacro ^{:jank2lean/lean "rfl"} rfl
   "Close the goal by reflexivity. As a proof term, (Exists/intro 0 rfl), it
   is Lean's rfl."
   []
-  (list 'list :rfl))
+  `(list :rfl))
 
 (defmacro omega
   "Close a linear arithmetic goal using Lean's omega tactic."
   []
-  (list 'list :omega))
+  `(list :omega))
 
 (defmacro grind
   "Close a goal using Lean 4's built-in SMT/congruence/boolean grind tactic, with
@@ -2096,104 +2095,104 @@
   "Simplify using the named definitions/lemmas, then close with Lean 4's grind:
   `(l/grind-with ops/pipeline-advance-next)`."
   [& fns]
-  (cons 'list (cons :grind-with (map (fn [f] (list 'quote f)) fns))))
+  `(list :grind-with ~@(map (fn [f] `'~f) fns)))
 
 (defmacro raw-tactic
   "Audited escape hatch: emit a raw Lean tactic string inside a proof block.
   Still subject to the full A1 axiom/sorry/kernel audit."
   [s]
-  (list 'list :raw-tactic s))
+  `(list :raw-tactic ~s))
 
 (defmacro cases-on
   "Case-split on expression `expr` (e.g. `(l/cases-on (:type e))` or a Bool/Option)."
   [expr]
-  (list 'list :cases-on (term-code expr)))
+  `(list :cases-on ~(term-code expr)))
 
 (defmacro decide
   "Close a decidable goal using Lean's decide tactic."
   []
-  (list 'list :decide))
+  `(list :decide))
 
 (defmacro decide-kernel
   "Close a decidable goal using Lean's kernel reducer (`decide +kernel`), which
   reduces irreducible definitions (such as fueled stateful loops) directly in the
   kernel with ZERO extra axioms."
   []
-  (list 'list :decide-kernel))
+  `(list :decide-kernel))
 
 (defmacro assumption
   "Close the goal using a local hypothesis."
   []
-  (list 'list :assumption))
+  `(list :assumption))
 
 (defmacro contradiction
   "Close the goal from contradictory hypotheses."
   []
-  (list 'list :contradiction))
+  `(list :contradiction))
 
 (defmacro constructor
   "Apply the goal's constructor, creating one subgoal per constructor argument."
   []
-  (list 'list :constructor))
+  `(list :constructor))
 
 (defmacro or-left
   "Choose the left disjunct of an or goal."
   []
-  (list 'list :or-left))
+  `(list :or-left))
 
 (defmacro or-right
   "Choose the right disjunct of an or goal."
   []
-  (list 'list :or-right))
+  `(list :or-right))
 
 (defmacro all-goals
   "Apply the given proof forms to every current goal."
   [& forms]
-  (cons 'list (cons :all-goals (map step-code forms))))
+  `(list :all-goals ~@(map step-code forms)))
 
 (defmacro split
   "Split the goal (if/match/and/iff) into subgoals; (split :at h) splits the
   if/match in hypothesis h."
   [& args]
   (if (= (first args) :at)
-    (list 'list :split-at-plain (list 'quote (second args)))
-    (list 'list :split)))
+    `(list :split-at-plain '~(second args))
+    `(list :split)))
 
 (defmacro split-ifs
   "Case-split every if-then-else in the goal."
   []
-  (list 'list :split-ifs))
+  `(list :split-ifs))
 
 (defmacro apply
   "Apply the proof term `term` to the goal, leaving its premises as goals."
   [term]
-  (list 'list :apply (term-code term)))
+  `(list :apply ~(term-code term)))
 
 (defmacro exact
   "Close the goal with the proof term `term`: a lemma called like a function,
   a hypothesis, [a b] for an and/exists, (fn [x hx] …), (by step …)."
   [term]
-  (list 'list :exact (term-code term)))
+  `(list :exact ~(term-code term)))
 
 (defmacro refine
   "Like exact, with ?_ holes left as goals: (refine [ha ?_])."
   [term]
-  (list 'list :refine (term-code term)))
+  `(list :refine ~(term-code term)))
 
 (defmacro specialize
   "Replace hypothesis h by h applied to arguments: (specialize (h x hx))."
   [term]
-  (list 'list :specialize (term-code term)))
+  `(list :specialize ~(term-code term)))
 
 (defmacro witness
   "Prove an exists goal by naming the witnesses: (witness x y)."
   [& terms]
-  (cons 'list (cons :exists-intro (map term-code terms))))
+  `(list :exists-intro ~@(map term-code terms)))
 
 (defmacro show
   "State the goal in an equal form: (show (= a b))."
   [ty]
-  (list 'list :show (list 'quote ty)))
+  `(list :show '~ty))
 
 (defmacro obtain
   "Destructure a fact into names, like let destructuring:
@@ -2203,7 +2202,7 @@
     (obtain [p hp] T :by [step …])    ; state T, prove it, destructure it"
   [pat & more]
   (let [[before after] (before-proof more)]
-    (list 'list :obtain (list 'quote pat) (list 'quote (first before)) (proof-how after))))
+    `(list :obtain '~pat '~(first before) ~(proof-how after))))
 
 (defmacro have
   "Add a fact named `name`:
@@ -2216,13 +2215,15 @@
 
   The older (have name type proof-form) still works."
   [name & more]
-  (if (or (= 1 (count more)) (some (fn [x] (or (= x :=) (= x :by))) more))
-    (let [[before after] (before-proof more)]
-      (list 'list :have2 (list 'quote name) (list 'quote (first before)) (proof-how after)))
-    (list 'list :have
-          (list 'quote name)
-          (list 'quote (first more))
-          (second more))))
+  (if (or (symbol? (last more)) (= 1 (count more)) (some (fn [x] (or (= x :=) (= x :by))) more))
+    (let [[before after] (before-proof more)
+          ;; (have h (< a b) l/omega): a step's name is that step.
+          [before after] (if (= 2 (count before)) [(take 1 before) [:by (second before)]] [before after])]
+      `(list :have2 '~name '~(first before) ~(proof-how after)))
+    `(list :have
+           '~name
+           '~(first more)
+           ~(second more))))
 
 (defmacro cases
   "Go on by the cases of a value or a fact. With clauses, each is what it is and then
@@ -2242,9 +2243,9 @@
 (defmacro rcases
   "Destruct hypothesis `hyp` using the patterns in the vector `pats`, for example (rcases h [rfl rfl])."
   [hyp pats]
-  (list 'list :rcases
-        (if (seq? hyp) (term-code hyp) (list 'quote hyp))
-        (list 'quote pats)))
+  `(list :rcases
+         ~(if (seq? hyp) (term-code hyp) `'~hyp)
+         '~pats))
 
 (defmacro induction
   "Induction, with the clauses of `cases`. `:ih` names what is already known of the rest,
@@ -2282,13 +2283,13 @@
           lemmas (cond (vector? only) only
                        (vector? (first pos)) (first pos)
                        :else pos)]
-      (list 'list :simp2
-            (list 'hash-map
-                  :lemmas (cons 'vector (map term-code lemmas))
-                  :only (vector? only)
-                  :at (list 'quote (get m :at))
-                  :using (term-code (get m :using)))))
-    (cons 'list (cons :simp (map (fn [a] (list 'quote a)) args)))))
+      `(list :simp2
+             (hash-map
+               :lemmas (vector ~@(map term-code lemmas))
+               :only ~(vector? only)
+               :at '~(get m :at)
+               :using ~(term-code (get m :using)))))
+    `(list :simp ~@(map (fn [a] `'~a) args))))
 
 (defmacro simp*
   "Simplify using ALL preconditions/hypotheses in scope (`simp [*, ...]`) plus
@@ -2299,18 +2300,18 @@
         lemmas (cond (vector? only) only
                      (vector? (first pos)) (first pos)
                      :else pos)]
-    (list 'list :simp2
-          (list 'hash-map
-                :lemmas (cons 'vector (map term-code lemmas))
-                :only (vector? only)
-                :star true
-                :at (list 'quote (get m :at))
-                :using (term-code (get m :using))))))
+    `(list :simp2
+           (hash-map
+             :lemmas (vector ~@(map term-code lemmas))
+             :only ~(vector? only)
+             :star true
+             :at '~(get m :at)
+             :using ~(term-code (get m :using))))))
 
 (defmacro simp-only
   "Simplify the goal using only the given lemmas or local hypotheses."
   [& args]
-  (cons 'list (cons :simp-only (map (fn [a] (list 'quote a)) args))))
+  `(list :simp-only ~@(map (fn [a] `'~a) args)))
 
 (defmacro rw
   "Rewrite with equations: (rw [h (<- lemma) …]) or (rw [h] :at hx). The
@@ -2319,32 +2320,32 @@
   [& args]
   (if (vector? (first args))
     (let [[pos m] (keyword-opts args #{:at})]
-      (list 'list :rewrite (cons 'vector (map term-code (first pos)))
-            (list 'quote (get m :at))))
-    (cons 'list (cons :rw (map (fn [a] (list 'quote a)) args)))))
+      `(list :rewrite (vector ~@(map term-code (first pos)))
+             '~(get m :at)))
+    `(list :rw ~@(map (fn [a] `'~a) args))))
 
 (defmacro unfold
   "Unfold the named definitions in the goal, or with :at in a hypothesis."
   [& names]
   (if (some (fn [a] (= a :at)) names)
     (let [[pos m] (keyword-opts names #{:at})]
-      (list 'list :unfold2 (list 'quote (vec pos)) (list 'quote (get m :at))))
-    (cons 'list (cons :unfold (map (fn [n] (list 'quote n)) names)))))
+      `(list :unfold2 '~(vec pos) '~(get m :at)))
+    `(list :unfold ~@(map (fn [n] `'~n) names))))
 
-(defmacro left "Prove an or goal by its left side." [] (list 'list :left))
-(defmacro right "Prove an or goal by its right side." [] (list 'list :right))
-(defmacro exfalso "Prove the goal by proving False." [] (list 'list :exfalso))
-(defmacro trivial "Close a trivial goal." [] (list 'list :trivial))
-(defmacro symm "Swap the sides of an equality goal." [] (list 'list :symm))
+(defmacro left "Prove an or goal by its left side." [] `(list :left))
+(defmacro right "Prove an or goal by its right side." [] `(list :right))
+(defmacro exfalso "Prove the goal by proving False." [] `(list :exfalso))
+(defmacro trivial "Close a trivial goal." [] `(list :trivial))
+(defmacro symm "Swap the sides of an equality goal." [] `(list :symm))
 (defmacro congr
   "Reduce f a = f b to a = b, `n` levels deep (default: all)."
   [& n]
-  (cons 'list (cons :congr n)))
+  `(list :congr ~@n))
 
 (defmacro then
   "Run the first step, then each following step on every goal it leaves."
   [& steps]
-  (cons 'list (cons :then (map step-code steps))))
+  `(list :then ~@(map step-code steps)))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 26: Recursive ADTs (l/defdata, l/match), Closed-Dispatch
@@ -2378,8 +2379,8 @@
                                     (mapcat (fn [i p] [(keyword (str "__f" i)) p (keyword (name p)) p])
                                             (range (count params)) params))
                   m-form (clojure.core/apply hash-map m-entries)]
-              [(list 'defn csym params m-form)
-               (list 'jank2lean.schema/register! (list 'quote csym) ns-str (list 'quote fields) (list 'quote type-name))]))
+              [`(~'defn ~csym ~params ~m-form)
+               `(jank2lean.schema/register! '~csym ~ns-str '~fields '~type-name)]))
           clauses)]
     `(do
        (def ~(with-meta type-name (assoc (meta type-name) :jank2lean/type true))
@@ -2409,23 +2410,23 @@
       (let [tag (first cl)]
         (cond
           (or (= tag :_) (= tag :else))
-            (reset! default-form (if (= 2 (count cl)) (second cl) (cons 'do (rest cl))))
+            (reset! default-form (if (= 2 (count cl)) (second cl) `(do ~@(rest cl))))
           (and (= 2 (count cl)) (not (vector? (second cl))))
             (swap! case-clauses into [tag (second cl)])
           :else
             (let [binders (second cl)
-                  body (if (= 3 (count cl)) (nth cl 2) (cons 'do (drop 2 cl)))
+                  body (if (= 3 (count cl)) (nth cl 2) `(do ~@(drop 2 cl)))
                   lets (vec (mapcat (fn [i b]
                                       [b (list (keyword (str "__f" i)) sym)])
                                     (range (count binders)) binders))]
               (swap! case-clauses into
-                     [tag (if (seq lets) (list 'let lets body) body)])))))
-    (let [cform (concat (list 'clojure.core/case (list :__tag sym))
+                     [tag (if (seq lets) `(let ~lets ~body) body)])))))
+    (let [cform (concat `(clojure.core/case ~(list :__tag sym))
                         (deref case-clauses)
                         [(deref default-form)])]
       (if (symbol? scrutinee)
         cform
-        (list 'let [sym scrutinee] cform)))))
+        `(let [~sym ~scrutinee] ~cform)))))
 
 (defmacro defrecord
   "Define a typed closed record that executes natively in jank (`->Name`,
@@ -2522,16 +2523,16 @@
                                     (throw (ex-info (str "extend-protocol " proto-name ": missing method " name " for " ckw)
                                                     {:proto proto-name :method name :ctor ckw})))
                                 mparams (second hit)
-                                mbody (if (= 3 (count hit)) (nth hit 2) (cons 'do (drop 2 hit)))
+                                mbody (if (= 3 (count hit)) (nth hit 2) `(do ~@(drop 2 hit)))
                                 rebind (vec (mapcat (fn [mp ep] (clojure.core/when (not= mp ep) [mp ep])) mparams extra-params))
-                                body (if (seq rebind) (list 'let rebind mbody) mbody)]
+                                body (if (seq rebind) `(let ~rebind ~mbody) mbody)]
                             [ckw binders body]))
                         ctor-impls)]
-              (let [defn-form (list 'defn name all-params
-                                    (cons 'jank2lean/match (cons this-sym match-clauses)))]
+              (let [defn-form `(~'defn ~name ~all-params
+                                 (jank2lean/match ~this-sym ~@match-clauses))]
                 [defn-form
-                 (list 'jank2lean.runtime/register-macro-def! (str ns-str "/" name) (pr-str defn-form))
-                 (list 'jank2lean.schema/register! (list 'quote name) ns-str (list 'quote params) (list 'quote ret))])))
+                 `(jank2lean.runtime/register-macro-def! ~(str ns-str "/" name) ~(pr-str defn-form))
+                 `(jank2lean.schema/register! '~name ~ns-str '~params '~ret)])))
           methods)]
     `(do ~@defns ~proto-name)))
 
@@ -2566,7 +2567,7 @@
   (let [ns-str (str *ns*)
         mkey (if (namespace mname) (str mname) (str ns-str "/" (name mname)))
         table-sym (symbol (str (name mname) "__methods"))
-        body-form (if (= 1 (count body)) (first body) (cons 'do body))]
+        body-form (if (= 1 (count body)) (first body) `(do ~@body))]
     `(do
        (swap! ~table-sym assoc ~dispatch-val (fn ~params ~body-form))
        (jank2lean.schema/register-defmethod! ~mkey '~dispatch-val '~params '~body-form))))
@@ -2611,19 +2612,18 @@
 (defmacro first-of
   "The first of the alternatives (a step or a vector of steps) that works."
   [& alternatives]
-  (cons 'list (cons :first-of (map step-code alternatives))))
+  `(list :first-of ~@(map step-code alternatives)))
 
 (defmacro try-step
   "Run a step (or a vector of steps) if it works; otherwise do nothing
   (Lean's try)."
   [step]
-  (list 'list :try-step (step-code step)))
+  `(list :try-step ~(step-code step)))
 
 (defmacro unfold-at
   "Unfold the named definitions in hypothesis `hyp`."
   [hyp & names]
-  (cons 'list (cons :unfold-at (cons (list 'quote hyp)
-                                      (map (fn [n] (list 'quote n)) names)))))
+  `(list :unfold-at '~hyp ~@(map (fn [n] `'~n) names)))
 
 ;; Last, as for jank a macro in a namespace comes before the special form of that name.
 (defmacro if

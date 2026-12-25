@@ -1,0 +1,82 @@
+(ns local-functions
+  "Functions that a let binds, and fields that are asked about before they are read. What is
+  proved of each function on some values is what the function gives for them, too."
+  (:require [clojure.test :refer [deftest is]]
+            [jank2lean :as l]))
+
+(l/defstruct-model Row [[:id :i64] [:note [:maybe :string]] [:size [:maybe :i64]]])
+
+;; A local function has the types of the place where it is used.
+(defn doubled [xs] (let [twice (fn [x] (*' 2 x))] (mapv twice xs)))
+(l/defschema doubled [[xs [:vec :i64]]] [:vec :i64])
+(defn doubled-once-more [x xs] (let [twice (fn [x] (*' 2 x))] (into [(twice (twice x))] (mapv twice xs))))
+(l/defschema doubled-once-more [[x :i64] [xs [:vec :i64]]] [:vec :i64])
+;; One function, two types.
+(defn same-size? [xs names] (let [some-of (fn [ys] (count ys))] (= (some-of xs) (some-of names))))
+(l/defschema same-size? [[xs [:vec :i64]] [names [:vec :string]]] :bool)
+;; The arguments change places.
+(defn other-way [x y] (let [less (fn [x y] (-' x y))] (less y x)))
+(l/defschema other-way [[x :i64] [y :i64]] :i64)
+;; What the function closes over is another value where it is used.
+(defn by-its-own [k x] (let [times (fn [y] (*' k y)) k 100] (+' k (times x))))
+(l/defschema by-its-own [[k :i64] [x :i64]] :i64)
+;; Kept by a filter, and given to a function of ours.
+(defn at-least [low xs] (let [enough? (fn [x] (>= x low))] (filterv enough? xs)))
+(l/defschema at-least [[low :i64] [xs [:vec :i64]]] [:vec :i64])
+
+(l/defthm doubled-is-that [[xs [:vec :i64]]]
+  (= (doubled xs) (mapv (fn [x] (*' 2 x)) xs))
+  {:proof [(l/simp [doubled])]})
+(l/defthm twice-twice [[x :i64]]
+  (= (doubled-once-more x [x]) [(*' 4 x) (*' 2 x)])
+  {:proof [(l/simp [doubled-once-more]) l/omega]})
+(l/defthm as-many [[x :i64] [name :string]] (= (same-size? [x] [name]) true)
+  {:proof [(l/simp [same-size?])]})
+(l/defthm it-is-y-less-x [[x :i64] [y :i64]] (= (other-way x y) (-' y x))
+  {:proof [(l/simp [other-way])]})
+(l/defthm not-x-less-y [] (= (other-way 1 5) -4)
+  {:expect :error :proof [(l/simp [other-way])]})
+(l/defthm only-enough [[low :i64] [xs [:vec :i64]]]
+  (every? (fn [x] (>= x low)) (at-least low xs))
+  {:proof [(l/simp [at-least])]})
+
+;; A field that isn't nil where it is read again
+(defn note-size [r] (if (some? (:note r)) (count (:note r)) 0))
+(l/defschema note-size [[r Row]] :nat)
+(defn note-size-too [r] (if (nil? (:note r)) 0 (count (:note r))))
+(l/defschema note-size-too [[r Row]] :nat)
+(defn one-more [r] (if (:size r) (+' (:size r) 1) 0))
+(l/defschema one-more [[r Row]] :i64)
+(defn sized? [r] (boolean (and (:size r) (> (:size r) 0))))
+(l/defschema sized? [[r Row]] :bool)
+;; Another row of the same name inside
+(defn size-of-the-other [r other] (if (some? (:size r)) (let [r other] (if (nil? (:size r)) -1 (:size r))) 0))
+(l/defschema size-of-the-other [[r Row] [other Row]] :i64)
+
+(l/defthm the-two-agree [[r Row]] (= (note-size r) (note-size-too r))
+  {:proof [(l/simp [note-size note-size-too]) (l/cases-on (:note r)) l/rfl l/rfl]})
+(l/defthm more-than-nothing [[id :i64]]
+  (and (= (one-more {:id id :note nil :size 4}) 5) (= (one-more {:id id :note "a" :size nil}) 0))
+  {:proof [(l/simp [one-more])]})
+(l/defthm sized-by-one [[id :i64]]
+  (and (= (sized? {:id id :note nil :size 1}) true) (= (sized? {:id id :note nil :size nil}) false))
+  {:proof [(l/simp [sized?])]})
+(l/defthm the-others [[id :i64]]
+  (and (= (size-of-the-other {:id id :note nil :size 1} {:id id :note nil :size 7}) 7)
+       (= (size-of-the-other {:id id :note nil :size 1} {:id id :note nil :size nil}) -1)
+       (= (size-of-the-other {:id id :note nil :size nil} {:id id :note nil :size 7}) 0))
+  {:proof [(l/simp [size-of-the-other])]})
+
+(deftest the-functions-give-that
+  (is (= [2 4] (doubled [1 2])))
+  (is (= [12 6] (doubled-once-more 3 [3])))
+  (is (same-size? [1] ["a"]))
+  (is (= 4 (other-way 1 5)))
+  (is (= 106 (by-its-own 2 3)))
+  (is (= [3 4] (at-least 3 [1 3 2 4])))
+  (is (= 3 (note-size {:id 1 :note "abc" :size nil}) (note-size-too {:id 1 :note "abc" :size nil})))
+  (is (= [5 0] [(one-more {:id 1 :note nil :size 4}) (one-more {:id 1 :note "a" :size nil})]))
+  (is (= [true false] [(sized? {:id 1 :note nil :size 1}) (sized? {:id 1 :note nil :size nil})]))
+  (is (= 7 (size-of-the-other {:id 1 :note nil :size 1} {:id 1 :note nil :size 7})))
+  (is (= -1 (size-of-the-other {:id 1 :note nil :size 1} {:id 1 :note nil :size nil})))
+  (is (= 0 (size-of-the-other {:id 1 :note nil :size nil} {:id 1 :note nil :size 7}))))

@@ -53,8 +53,7 @@ milliseconds.
 ;; axioms: propext, Classical.choice, Quot.sound
 ```
 
-Load files as you always do (`C-c C-k`, `require`, `load-file`): what they define is
-recorded for proofs.
+Load files as you always do (`C-c C-k`, `require`): what they define is recorded for proofs.
 
 ## Writing a proof at the REPL
 
@@ -221,6 +220,31 @@ Options: `:proof` (or `:by`), a step or a vector of steps (default `l/auto`), an
 refused with the map form in the message. Other proofs call a lemma like a function,
 `(votes-in-ids ids nodes x v inv x-in campaigning v-in)`.
 
+### What a statement can say
+
+A statement is Clojure, and means what it does when it runs. Beside calls of your own
+functions, comparisons and arithmetic, these are translated there:
+
+| Write | Notes |
+| --- | --- |
+| `if`, `when`, `cond`, `and`, `or`, `not`, `do` | |
+| `let` and `fn`, also with `[a b]` and `{:keys [a b] :as all}` | not with `& more` |
+| `(every? f xs)`, `(not-any? f xs)`, `(some f xs)` | `some` gives nil, not false: to compare it, write `(boolean (some f xs))` |
+| `map`, `mapv`, `filter`, `filterv`, `remove`, `mapcat`, `reduce`, `(apply + xs)`, `(apply concat xss)` | with a function, a `fn` or a keyword |
+| `(first xs)`, `(last xs)`, `(nth xs i nil)`, `(get m k)` | nil where nothing is found, compared with nil, with another lookup, or with a value that can be nil |
+| `{:id id :note "a"}` | where a struct is expected, the struct; a field of type `[:maybe T]` takes a `T` or nil |
+| `l/forall`, `l/exists`, `l/implies`, `l/given`, `l/in?` | not Clojure: what mathematics adds |
+
+Another function of `clojure.core` is refused, with its name: write a function that uses it, and
+call that. `test/statement_words.jank` has an example of each.
+
+One thing differs from jank: a count or a `:nat` can't go below 0 in a statement, so
+`(- (count xs) 1)` is 0 for an empty `xs`, where jank gives -1. Write `(- (l/int (count xs)) 1)`
+for jank's number. In your code, `-` is always jank's.
+
+`test/same_as_jank.jank` does some 280 small calls, in code and in statements, and has Lean prove
+that the model gives the value that jank gives.
+
 ### Search before proving
 
 `search!` asks Lean for a counterexample before you write a proof. Lean evaluates
@@ -305,84 +329,86 @@ A theorem about a broken copy of a function says nothing of what you check on th
 
 ## Where the theorems are
 
-Theorems live with the code they are about, as callable zero-argument jank functions:
+Theorems live with the code they are about, or in files of their own. Three to start from:
 
-- `test/lean_kernel/simple.jank` — `(lean-kernel.simple/add1-correct)`
-- `test/lean_kernel/medium.jank` — `(lean-kernel.medium/fact-correct)`;
-  `spec-fact` is an ordinary jank function included in the model.
-- `test/lean_kernel/complex.jank` — `(lean-kernel.complex/gcd-correct)`
+- `test/lean_kernel/simple.jank`: `add1-correct`
+- `test/lean_kernel/medium.jank`: `fact-correct`; its specification, `spec-fact`, is an ordinary
+  jank function
+- `test/lean_kernel/complex.jank`: `gcd-correct`, with a lemma
 
-From the REPL:
+A theorem is data until you check it:
 
 ```clojure
-(lean-kernel.medium/fact-correct)
-;; => structured result map
-
-(jl/status (lean-kernel.medium/fact-correct))
-;; => :ok
-;; or
-(ns lean-kernel.medium)
-(fact-correct)
+(l/check! fact-correct)            ; the result, a map
+(l/explain fact-correct)           ; the same for you to read
+(l/check-ns! 'lean-kernel.medium)  ; every theorem of a namespace
 ```
 
-The namespace requirements refer `prove!`, `forall`, `eq`, and the proof macros used by
-those files, so a new theorem can also be written directly in that namespace.
+The [Hitchhiker's Guide](../hitchhikers-guide) goes through it all from the start, and
+[raft](../raft) and [db](../db) are proofs about real programs.
 
 ## Proof forms
 
 The proof macros are real macros in `jank2lean`, with docstrings. They evaluate to jank
-data consumed by the model builder:
+data consumed by the model builder. The ones that proofs use most:
 
-| Form | Meaning |
+| Step | What it does |
 | --- | --- |
-| `(tactics f1 f2 ...)` | sequence a proof |
-| `(intro x y ...)` | introduce binders |
-| `(rfl)` | reflexivity |
-| `(omega)` | linear arithmetic |
-| `(decide)` | decide a decidable goal |
-| `(simp a b ...)` | simplify with lemmas/locals |
-| `(simp-only a b ...)` | simplify with only those lemmas |
-| `(rw t1 t2 ...)` | rewrite left-to-right |
-| `(unfold f g ...)` | unfold definitions |
-| `(have h type proof)` | local hypothesis |
-| `(rcases h [p1 p2 ...])` | destruct a hypothesis |
-| `(induction x :ih ih pattern proof ...)` | a proof for each case of `x` |
-| `(induction vars f (:case1 x hx) proof ...)` | a proof for each case of the recursive `f` |
-| `(exact term)` | close with a term |
-| `(constructor)` | apply the goal constructor |
-| `(or-left)` / `(or-right)` | choose a disjunct |
-| `(all-goals f1 f2 ...)` | apply forms to every goal |
+| `l/auto` | tries the usual steps; the default when there is no `:proof` |
+| `(l/simp [f fact])`, `:at [h]`, `:only […]` | simplify the goal, or what `h` says, with these definitions and facts |
+| `l/omega` | whole numbers: sums, multiples, `<`, `=` |
+| `(l/grind [f])` | search for a proof with these definitions and facts |
+| `l/rfl`, `l/decide`, `l/decide-kernel` | both sides are the same; run it and see, also through loops |
+| `(l/have name claim :by [step …])`, `(l/have name := term)` | a fact for the steps after it |
+| `(l/obtain [a b] := term)`, `(l/rcases h [a b])` | the parts of a fact, or its cases `[[a b] [c d]]` |
+| `(l/cases x pattern steps …)`, `(l/cases-on (f x))` | go on by the cases of a value |
+| `(l/induction x :ih ih pattern steps …)` | a proof for each case of `x`, with `ih` for the smaller ones |
+| `(l/if [h test] [yes …] [no …])`, `(l/when [h test] […])` | go on by whether something holds |
+| `l/split`, `l/split-ifs`, `(l/split-at h step)` | a goal for each branch of an `if`, in the goal or in `h` |
+| `(l/rw [fact …])`, `(l/rw-all fact …)` | replace the left side of an equality by the right one |
+| `(l/unfold f)`, `(l/unfold-at h f)`, `(l/dsimp)` | put a definition in, or a `let`'s values |
+| `(l/exact term)`, `(l/refine [h ?_])` | the fact that is the goal, whole or with goals left |
+| `l/constructor`, `l/or-left`, `l/or-right`, `(l/exists-witness type x)` | prove both sides, one of them, or give the example |
+| `l/contradiction`, `l/exfalso` | what is known can't be |
+| `(l/first-of a b)`, `(l/try-step a)`, `(l/all-goals a)` | the first step that works, a step if it works, a step for every goal |
+| `(l/intro x)`, `(l/rename h)`, `(l/clear h)`, `(l/subst h)`, `(l/specialize (h x))` | names of what is known, and what to forget |
 
-The public logic vars, proof macros, and theorem functions have docstrings:
-
-```clojure
-(:doc (meta (var jank2lean/tactics)))
-;; => "Sequence proof forms. ..."
-(:doc (meta (var lean-kernel.medium/fact-correct)))
-;; => "Prove that the recursive fact computes the spec-fact specification."
-```
-
-Example, `fact-correct`:
+Each has a docstring: `(doc l/induction)`, or `C-c C-d C-d` in CIDER. An example, from
+`test/lean_kernel/medium.jank`:
 
 ```clojure
-(defn fact-correct []
-  (prove!
-    (forall [n Nat]
-      (eq (fact n) (spec-fact n)))
-    (tactics
-      (intro n)
-      (induction n fact
-        (:case1 x hx)
-        [(have h (or (eq x 0) (eq x 1)) (omega))
-         (rcases h [rfl rfl])
-         (all-goals (simp fact spec-fact))]
-        (:case2 x hx ih)
-        [(rw spec-fact)
-         (simp-only hx ite-false)
-         (rw fact)
-         (simp-only hx ite-false)
-         (rw ih)]))))
+(l/defthm fact-correct
+  "fact computes what spec-fact says."
+  [[n :nat]]
+  (= (fact n) (spec-fact n))
+  {:proof [(l/induction n fact
+             (:case1 n small) [(l/have either (or (= n 0) (= n 1)) :by [l/omega])
+                               (l/rcases either [is-0 is-1])
+                               [(l/simp [is-0 fact spec-fact])]
+                               [(l/simp [is-1 fact spec-fact])]]
+             (:case2 n more ih) [(l/have not-0 (not (= n 0)) :by l/omega)
+                                 (l/have not-1 (not (= n 1)) :by l/omega)
+                                 (l/rw [fact spec-fact])
+                                 (l/simp [more not-0 not-1 ih Nat/mul-comm])])]})
 ```
+
+### Facts about jank's own functions
+
+`l/simp` knows what `get`, `count`, `conj` and the others do. These facts are for you to name:
+
+| Fact | What it says |
+| --- | --- |
+| `l/get-after-assoc`, `l/get-after-dissoc` | what `(get (assoc m k v) j)` finds, and `(get (dissoc m k) j)` |
+| `l/range-goes-up` | each number of `(range a b)` is less than those behind it |
+| `l/doseq-keeps`, `l/doseq-each`, `l/doseq-fold` | what holds before a `doseq` and is kept by each step holds after it; the same when a step may throw; the `doseq` as a `reduce` |
+| `l/mapv-keeps` | the same for `(mapv f xs)` where `f` changes something or throws |
+| `(l/returned h)`, `(l/threw h)` | of a call with effects: what it gave, or threw, and the world after it |
+| `(l/gave h)`, `(l/failed h)` | of a call without effects that may throw: what it gave, or threw |
+
+What your code can't say itself, because C++ or someone else does it, is assumed in the open:
+`(l/defunknown name "doc" [[x T]] R)` is a function of which only its types are known, so a theorem
+with it holds whatever it does, and `(l/defcpp-model "c_name" model)` says which jank function
+stands for a C++ call; the result map lists those under `:assumptions`.
 
 ## Names in proofs
 
@@ -392,7 +418,8 @@ neither is refused when the proof is translated: `unresolved name x: not a hypot
 a jank var, or a Lean fact declared with jank2lean/deflean`.
 
 - **Lean library names** are vars made by `deflean`, grouped in `lean.*` namespaces
-  (`src/lean/`): `lean.list` holds `mem-append` for Lean's `List.mem_append`, so a proof
+  (`src/lean/`: `lean.list`, `lean.nat`, `lean.order` for whatever can be compared, …):
+  `lean.list` holds `mem-append` for Lean's `List.mem_append`, so a proof
   that requires `[lean.list :as List]` writes `List/mem-append`. Loading a `deflean`
   asks Lean for the name, so a misspelt one fails at load
   (`deflean: Lean has no List.mem_apend: Unknown constant`), and so does one Lean

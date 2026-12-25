@@ -1229,6 +1229,14 @@
                                     "jank2lean/f64-finite?" "jank2lean/f64-abs"} vk))))
            (nil? (source-of (symbol (subs (str v) 2)) (:ns env)))))))
 
+(declare effect-names)
+
+(defn no-translation
+  "What is said of a function of Clojure's that the model doesn't know."
+  [nm]
+  (str nm ", which has no translation: write what you need of it with functions that have one (SUPPORT.md"
+       " lists them), or say what it does with l/defmodel"))
+
 (defn symbol->lean [s env]
   (if (contains-sym? s (:bound env))
     (lean-ident (name s))
@@ -1242,12 +1250,20 @@
         (and (strict-names? env) (not (:jank2lean/generated (meta s)))
              (not (jank-var? s env)))
           (unresolved! s)
+        (and (:in-proof? env) (:arglists (meta (var-in s (:ns env)))) (str/starts-with? (str key) "jank2lean/"))
+          (unsupported! (str s " is a step, and here goes a term, the name of a fact with its arguments:"
+                             " write (l/have name := (fact x y)), or (l/have name statement :by [" s " …])"))
         (and (strict-names? env) (not (:jank2lean/generated (meta s)))
              (unmodeled-var? s env))
           (unsupported! (str "no model for " s ": its source was not recorded, so"
                              " proofs cannot translate it (load its file with"
                              " jank2lean/load!, or re-evaluate it with"
                              " jank2lean/reload-forms!)"))
+        (and (:strict-names? env) (not (:jank2lean/generated (meta s))) (str/starts-with? (str key) "clojure.core/"))
+          (unsupported! (str (name s) " here in a statement: write a function that uses it, and call that"))
+        (and (not (:in-proof? env)) (str/starts-with? (str key) "clojure.") (not (contains? effect-names (name s)))
+             (:arglists (meta (var-in s (:ns env)))))
+          (unsupported! (no-translation key))
         :else (name s))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1510,9 +1526,35 @@
     (dissoc env :claim?)
     env))
 
+;; Names for values that a statement takes apart; not gensyms, so that a statement always
+;; becomes the same Lean text.
+(defn- name-of-whole [env]
+  (first (remove (fn [s] (contains-sym? s (:bound env)))
+                 (map (fn [i] (symbol (str "whole_" i))) (range)))))
+
+(defn parts-of
+  "The bindings that take the value of the name `whole` apart as `pattern` says:
+  [a b], or {:keys [a b] :as whole} and {a :a}."
+  [pattern whole]
+  (cond
+    (and (vector? pattern) (not-any? (fn [x] (contains? #{'& :as} x)) pattern))
+      (vec (mapcat (fn [i x] (when-not (= '_ x) [x `(~'nth ~whole ~i nil)])) (range) pattern))
+    (and (map? pattern) (every? (fn [[k v]] (or (contains? #{:keys :as} k) (and (symbol? k) (keyword? v)))) pattern))
+      (vec (concat (when-let [all (:as pattern)] [all whole])
+                   (mapcat (fn [x] [x (list (keyword (name x)) whole)]) (:keys pattern))
+                   (mapcat (fn [[k v]] (when (symbol? k) [k (list v whole)])) pattern)))
+    :else (do (unsupported! (str "taking a value apart with " (pr-str pattern)
+                                 " in a statement: name its parts with [a b] or {:keys [a b]}"))
+              [])))
+
 (defn let->lean [bindings body env]
-  (if (empty? bindings)
-    (do-body body env)
+  (cond
+    (empty? bindings) (do-body body env)
+    (not (symbol? (first bindings)))
+      (let [[pattern value & more] bindings
+            whole (name-of-whole env)]
+        (let->lean (concat [whole value] (parts-of pattern whole) more) body env))
+    :else
     (let [b (first bindings)
           value (second bindings)
           ty (infer-type value env)
@@ -1626,6 +1668,8 @@
     (cond
       (and (nil? other) (lookup->lean e env)) (lookup->lean e env)
       (and (nil? e) (lookup->lean other env)) "none"
+      ;; Two lookups: nil where there is nothing, and nil is nil.
+      (and (lookup->lean e env) (lookup->lean other env)) (lookup->lean e env)
       (option-type? other-ty) (optional->lean e env other-ty)
       :else
     (case other-ty
@@ -1662,7 +1706,12 @@
     (= op "≠") (str "(¬ " (chained->lean "=" args pair->lean) ")")
     :else (str "(" (str/join " ∧ " (map (fn [a b] (pair->lean op a b)) args (rest args))) ")")))
 
+(defn- asks-some? [x env]
+  (and (seq? x) (symbol? (first x)) (= "clojure.core/some" (resolved-key (first x) (:ns env)))))
+
 (defn comparison->lean [op args env]
+  (when (some (fn [x] (asks-some? x env)) args)
+    (unsupported! "a comparison with (some f xs), which is nil rather than false: write (boolean (some f xs))"))
   (chained->lean op args
                  (fn [op a b]
                    (let [eq-like (or (= op "=") (= op "≠"))
@@ -1890,6 +1939,7 @@
                        (untyped? (first args) env)
                          (str "(jank_int% (" (expr->lean (first args) env) "))")
                        :else (str "(" (expr->lean (first args) env) ").toInt"))
+      (and (= op :to-nat) (integer? (first args)) (not (neg? (first args)))) (str "(" (first args) " : Nat)")
       (= op :to-nat) (str "(" (expr->lean (first args) env) ").toNat")
       (= op :len) (str "(" (expr->lean (first args) env) ").length")
       ;; [k v] and {:a 1} are what the collection holds: a pair, a struct.
@@ -1939,6 +1989,17 @@
 
 (declare infer-type list-element-type)
 
+(defn typed-binder?
+  "Whether `p` is [x T], a name and its type, rather than the names of two parts."
+  [p env]
+  (let [[x ty] p]
+    (and (= 2 (count p)) (symbol? x)
+         (or (not (symbol? ty))
+             (contains-sym? ty (:bound env))
+             (some? (namespace ty))
+             (:jank2lean/generated (meta ty))
+             (some? (schema/type-var ty (:ns env)))))))
+
 (defn fn->lean
   ([args env] (fn->lean args env nil nil))
   ([args env param-types] (fn->lean args env param-types nil))
@@ -1947,6 +2008,16 @@
      (if (= 1 (count clauses))
        (let [params (first (first clauses))
              body (rest (first clauses))
+             ;; (fn [[a b]] …) takes its argument apart; [x T] is a name and its type.
+             apart? (fn [p] (or (map? p) (and (vector? p) (not (typed-binder? p env)))))
+             wholes (reduce (fn [names p]
+                              (conj names (when (apart? p)
+                                            (name-of-whole (assoc env :bound (into (:bound env) (concat names params)))))))
+                            [] params)
+             body (if (some some? wholes)
+                    [`(~'let [~@(mapcat (fn [p w] (when w [p w])) params wholes)] ~@body)]
+                    body)
+             params (mapv (fn [p w] (or w p)) params wholes)
              ;; A typed binder's type may name the binders before it:
              ;; (fn* [[x Message] [hx (List/Mem x ms)]] …).
              pairs (first
@@ -2200,6 +2271,7 @@
     (= n "min") "(fun jank_x jank_y => min jank_x jank_y)"
     (= n "max") "(fun jank_x jank_y => max jank_x jank_y)"
     (= n "blank?") "jank_str_blank"
+    (= n "identity") "(fun jank_x => jank_x)"
     :else nil))
 
 (def arithmetic-fns #{"+" "-" "*" "+'" "-'" "*'"})
@@ -2330,7 +2402,8 @@
    (cond
      (symbol? f) (or (when (contains-sym? f (:bound env)) (lean-ident (name f)))
                      (when (contains? arithmetic-fns (name f)) (arithmetic-fn->lean f env param-types))
-                     (known-fn->lean (name f))
+                     (when-not (get (:fn-arities env) (resolved-key f (:ns env)))
+                       (known-fn->lean (name f)))
                      (model-fn-value->lean f env (when param-types (count param-types)))
                      (when (and param-types (every? some? param-types))
                        (when-let [literal (core-fn-literal-form f env (count param-types))]
@@ -2470,19 +2543,79 @@
 
 (declare source-struct-field-type)
 
+(def item-questions
+  "What asks something of each item of a collection."
+  #{"clojure.core/every?" "clojure.core/some" "clojure.core/not-any?"})
+
+(defn item-question->lean
+  "(every? f xs), (some f xs) or (not-any? f xs) in a statement, as a Bool."
+  [key [f xs] env]
+  (let [;; The items of a literal are what the function takes.
+        takes (when (and (vector? xs) (symbol? f) (not (contains-sym? f (:bound env))))
+                (schema/lean-param-hint-at (resolved-key f (:ns env)) 0 nil 1))
+        ty (if takes (str "List " (schema/paren-type takes)) (infer-type xs env))]
+  (if-let [f (form-fn-value->lean f env [(list-element-type ty)])]
+    (let [xs (if takes (str "(" (expr->lean xs env ty) " : " ty ")") (expr->lean xs env))]
+      (cond (= key "clojure.core/every?") (str "(List.all " xs " " f ")")
+            ;; (As code says it, so that simp brings both to the same words.)
+            (= key "clojure.core/some") (str "(decide (List.any " xs " " f " = true))")
+            :else (str "(!(decide (List.any " xs " " f " = true)))")))
+    (do (unsupported! (str (name (symbol key)) " takes a function that says true or false")) "false"))))
+
+(defn applied-form
+  "(apply f xs) of a statement as what it does: (reduce + 0 xs), (mapcat identity xss). Else nil."
+  [f xs env]
+  (when (symbol? f)
+    (let [key (resolved-key f (:ns env))]
+      (cond
+        (contains? #{"clojure.core/+" "clojure.core/+'"} key) (list 'reduce f 0 xs)
+        (contains? #{"clojure.core/*" "clojure.core/*'"} key) (list 'reduce f 1 xs)
+        (= "clojure.core/concat" key) (list 'mapcat '(fn [xs] xs) xs)))))
+
 (def range-msg "range takes the end, or the start and the end")
 
+(def most-arguments
+  "How many arguments of each of these the model knows about. jank does something with more, so
+  one that is left out of the model would be a wrong model."
+  (into {}
+        (mapcat (fn [[n ops]] (map (fn [op] [op n]) ops))
+                {1 ["first" "second" "last" "rest" "next" "seq" "empty?" "is_empty" "not-empty" "count"
+                    "sequence_length" "vec" "set" "distinct" "reverse" "name" "namespace" "keyword" "keys" "vals"
+                    "inc" "dec" "zero?" "pos?" "neg?" "nil?" "some?" "not" "boolean" "int" "split-lines" "blank?"
+                    "peek" "pop" "read-string" "identity" "sort"]
+                 2 ["take" "drop" "take-while" "filter" "filterv" "remove" "keep" "every?" "not-any?" "some" "into"
+                    "cons" "contains?" "contains" "join" "split" "compare" "starts-with?" "ends-with?" "last-index-of"
+                    "bit_and_not"]
+                 3 ["get" "nth" "update" "update-in" "assoc-in" "reduce" "fold" "subs"]})))
+
+(defn all-arguments-known!
+  "Refuses a call with an argument that the model would leave out."
+  [op args]
+  (let [most (get most-arguments op)]
+    (when (and most (> (count args) most))
+      (unsupported! (str "soundness: " op " with " (count args) " arguments, of which the model knows "
+                         most)))))
+
 (defn collection-op->lean [op args env]
+  (all-arguments-known! op args)
   (let [a (first args)
         b (second args)]
     (cond
       (= op "count") (str "(" (expr->lean a env) ").length")
       (= op "nth")
-        (if (and (pair-type? (infer-type a env)) (number? b))
-          (str "(" (expr->lean a env) ")." (if (= 0 b) "1" "2"))
-          (let [target-s (expr->lean a env)
-                idx-s (expr->lean b env)]
-            (str "(" target-s ".getD " idx-s " jank_absent)")))
+        (let [ty (infer-type a env)]
+          (cond
+            (and (pair-type? ty) (contains? #{0 1} b))
+              (str "(" (expr->lean a env) ")." (if (= 0 b) "1" "2"))
+            (pair-type? ty)
+              (do (unsupported! (str "item " (pr-str b) " of a pair")) "0")
+            (= 2 (count args))
+              (str "(" (expr->lean a env) ".getD " (expr->lean b env) " jank_absent)")
+            (nil? (nth args 2))
+              (str "(" (expr->lean a env) ")[" (expr->lean b env) "]?")
+            :else
+              (str "(" (expr->lean a env) ".getD " (expr->lean b env) " "
+                   (expr->lean (nth args 2) env (list-element-type ty)) ")")))
       (= op "cons") (let [ty (infer-type b env)
                           ty (when (and ty (str/starts-with? ty "List ")) ty)]
                       ;; One item on an empty literal is a list of whatever it is.
@@ -2561,9 +2694,12 @@
                      (resolved-key a (:ns env)))
               hint (when fkey (schema/lean-param-hint-at fkey 0 nil 2))
               acc (if (>= (count args) 3) (or hint (infer-type b env)) elem)
+              ;; (reduce conj [] xs): the list that is made holds the same items.
+              collects? (and (= b []) (symbol? a) (= "clojure.core/conj" (resolved-key a (:ns env))) elem)
+              acc (if collects? (list-of elem) acc)
               sum? (and (symbol? a) (not (contains-sym? a (:bound env))) (contains? arithmetic-fns (name a)))
               acc (if sum? (sum-type acc (number? b) elem) acc)
-              hint (if sum? acc hint)]
+              hint (if (or sum? collects?) acc hint)]
           (if-let [f (form-fn-value->lean a env [acc elem])]
             (if (>= (count args) 3)
               (str "(List.foldl " f " " (if sum? (arg->lean b env acc) (expr->lean b env hint)) " "
@@ -2607,8 +2743,10 @@
                            (arg->lean k env key-type) " " (arg->lean v env value-type) ")"))
                     (expr->lean a env)
                     (partition 2 (rest args)))))
-      (= op "dissoc") (str "(jank_dissoc " (expr->lean a env) " "
-                           (expr->lean b env) ")")
+      (= op "dissoc")
+        (reduce (fn [m k] (str "(jank_dissoc " m " " (expr->lean k env) ")"))
+                (expr->lean a env)
+                (rest args))
       (= op "update") (if-let [f (form-fn-value->lean (nth args 2) env)]
                         (str "(jank_update " (expr->lean a env) " "
                              (expr->lean b env) " " f ")")
@@ -2640,7 +2778,7 @@
                                ty (schema/lean-type-name t)]
                            (if (nil? v)
                              (absent->lean ty)
-                             (if (= ty "JankVal") (arg->lean v env ty) (expr->lean v env ty)))))
+                             (if (= ty "JankVal") (arg->lean v env ty) (placed->lean v env ty)))))
                        (:fields sdef))]
          (str "(" expected ".mk " (join-str " " args) ")"))
        (let [;; In jank's own order: code that walks the literal gets them so.
@@ -2801,6 +2939,36 @@
           :else false))
     :else false))
 
+(defn jank-number
+  "The number that arithmetic on plain numbers gives, (* 2 (quot -7 2)), or nil for anything
+  else. With `exact?`, what it would give if sums and products never wrapped."
+  [form env exact?]
+  (cond
+    (integer? form) form
+    (and (seq? form) (symbol? (first form)) (next form) (not (contains-sym? (first form) (:bound env))))
+      (let [op (resolved-key (first form) (:ns env))
+            f (case op
+                "clojure.core/+" (if exact? +' +)
+                "clojure.core/-" (if exact? -' -)
+                "clojure.core/*" (if exact? *' *)
+                "clojure.core/quot" quot
+                "clojure.core/rem" rem
+                "clojure.core/mod" mod
+                nil)
+            xs (when f (map (fn [x] (jank-number x env exact?)) (rest form)))]
+        (when (and f (every? some? xs)
+                   (or (contains? #{"clojure.core/+" "clojure.core/-" "clojure.core/*"} op)
+                       (and (= 2 (count xs)) (not= 0 (second xs)))))
+          (apply f xs)))
+    :else nil))
+
+(defn unlike-lean?
+  "Whether Lean's own arithmetic could give another number than jank for `form`, whose value is `n`."
+  [form n env]
+  (or (neg? n)
+      (not= n (jank-number form env true))
+      (some (fn [x] (and (integer? x) (neg? x))) (tree-seq seq? seq form))))
+
 (def lean-escapes
   "What a Lean string literal can't hold as it is, and how it says it."
   (into [["\\" "\\\\"] ["\"" "\\\""] ["\n" "\\n"] ["\r" "\\r"] ["\t" "\\t"]]
@@ -2937,8 +3105,11 @@
             op-bound (contains-sym? op (:bound env))
             top (if op-bound nil (theorem-op op (:ns env)))
             opn (head-name op)
-            key-op (when (and (symbol? op) (not op-bound) (contains? #{"char" "int" "keyword" "str" "subs" "starts-with?" "ends-with?" "blank?"} opn))
+            key-op (when (and (symbol? op) (not op-bound) (contains? #{"char" "int" "keyword" "str" "subs" "starts-with?" "ends-with?" "blank?"
+                                                                                    "every?" "some" "not-any?" "boolean" "apply"} opn))
                      (resolved-key op (:ns env)))
+            _ (when key-op (all-arguments-known! opn args))
+            number (when (and (not op-bound) (not top)) (jank-number e env false))
             model (if op-bound nil (model-op op (:ns env)))
             ;; whether this form is itself a claim; its operands get claim-env
             claim? (:claim? env)
@@ -2946,6 +3117,13 @@
         (cond
           (coll? op) (value-call->lean op args env)
           (keyword? op) (field-access->lean (first args) op env)
+          ;; Of plain numbers, the number that jank gives: Lean rounds, wraps and subtracts in other ways.
+          (and number (unlike-lean? e number env)) (expr->lean number env expected)
+          ;; Lean's take two: (max a b c) is (max (max a b) c).
+          (and (contains? #{"min" "max" "bit-and" "bit-or" "bit-xor"} opn) (not op-bound) (not= 2 (count args)))
+            (if (next args)
+              (expr->lean `(~op (~op ~@(butlast args)) ~(last args)) env expected)
+              (expr->lean (first args) env expected))
           op-bound
             (let [[takes _] (fn-type-parts (get (:local-types env) opn) (count args))]
               (str "(" (expr->lean op env) " "
@@ -3170,7 +3348,9 @@
           (= key-op "clojure.core/str")
             (if (empty? args)
               "\"\""
-              (str "(" (str/join " ++ " (map (fn [a] (text->lean (expr->lean a env) (infer-type a env))) args)) ")"))
+              (str "(" (str/join " ++ " (map (fn [a]
+                                                (if (nil? a) "\"\"" (text->lean (expr->lean a env) (infer-type a env))))
+                                              args)) ")"))
           (joins-strings? op args env)
             (let [args (if (= opn "apply") (rest args) args)
                   xs (last args)]
@@ -3190,6 +3370,15 @@
             (str "(Char.ofNat (Int.toNat " (expr->lean (first args) env) "))")
           (and (= key-op "clojure.core/int") (= "Char" (infer-type (first args) env)))
             (str "(Int.ofNat (Char.toNat " (expr->lean (first args) env) "))")
+
+          (and (contains? item-questions key-op) (= 2 (count args)))
+            (item-question->lean key-op args env)
+          (and (= key-op "clojure.core/boolean") (= "Bool" (infer-type (first args) env)))
+            (expr->lean (first args) env)
+          (and (= key-op "clojure.core/boolean") (= "Prop" (infer-type (first args) env)))
+            (str "(decide " (expr->lean (first args) env) ")")
+          (and (= key-op "clojure.core/apply") (= 2 (count args)) (applied-form (first args) (second args) env))
+            (expr->lean (applied-form (first args) (second args) env) env expected)
 
           (or (contains? collection-ops opn)
               (and (= opn "cons") (= 2 (count args))))
@@ -3348,6 +3537,10 @@
             (infer-type (last args) env)
           (= opn "do") (infer-type (last e) env)
           (or (= opn "str") (= opn "subs") (joins-strings? op args env)) "String"
+          (and (symbol? op) (contains? item-questions (resolved-key op (:ns env)))) "Bool"
+          (= opn "boolean") "Bool"
+          (and (= opn "apply") (= 2 (count args)) (applied-form (first args) (second args) env))
+            (infer-type (applied-form (first args) (second args) env) env)
           (= opn "char") "Char"
           (= opn "compare") "Int"
           (= opn "keyword") "JankKw"
@@ -3381,7 +3574,11 @@
           (= opn "nth")
             (or (when (number? (second args))
                   (pair-component-type (infer-type (first args) env) (second args)))
-                (list-element-type (infer-type (first args) env)))
+                (let [item (list-element-type (infer-type (first args) env))]
+                  ;; (nth xs i nil) is nil where there is none.
+                  (if (and item (= 3 (count args)) (nil? (nth args 2)) (not (option-type? item)))
+                    (str "Option " (schema/paren-type item))
+                    item)))
           (= opn "vec")
             (let [t (infer-type (first args) env)] (if (= "String" t) "List Char" (seq-type t)))
           (or (= opn "first") (= opn "second") (= opn "last"))
@@ -3851,6 +4048,19 @@
          (= 2 (count args))
          (= "str" (ir-last-name (get (first args) "qualified_name"))))))
 
+(defn ir-applied
+  "Of (apply + xs) or (apply * xs) the function and what the sum or the product starts with;
+  of (apply concat xss) only identity, for (mapcat identity xss). Else nil."
+  [e]
+  (let [[f _ :as args] (get e "args")]
+    (when (and (= (get e "kind") "call") (= "apply" (ir-op-name e)) (= 2 (count args)))
+      ;; (jank's analysis names a function of clojure.core in the namespace that uses it.)
+      (case (when-let [v (when-let [q (get f "qualified_name")] (resolve (symbol (ir-last-name q))))] (var-key v))
+        ("clojure.core/+" "clojure.core/+'") [f 0]
+        ("clojure.core/*" "clojure.core/*'") [f 1]
+        "clojure.core/concat" [{"kind" "var_deref" "qualified_name" 'clojure.core/identity}]
+        nil))))
+
 (defn ir-boolean-arg
   "x of a call (boolean x), or nil."
   [e]
@@ -3861,8 +4071,8 @@
 
 (defn ir-fold-truthy-ifs
   "The IR with every if_ on an always-truthy literal replaced by its then
-  branch, which is what jank runs, (apply str xs) by (str/join xs), (boolean x) by
-  (if x true false), and (not-any? f xs) by (if (some f xs) false true). Source forms
+  branch, which is what jank runs, (apply str xs) by (str/join xs), (apply + xs) by
+  (reduce + 0 xs), (apply concat xss) by (mapcat identity xss), (boolean x) by (if x true false), and (not-any? f xs) by (if (some f xs) false true). Source forms
   (form, value_form) are kept."
   [e]
   (cond
@@ -3878,6 +4088,12 @@
        "condition" (ir-fold-truthy-ifs (ir-boolean-arg e))
        "then" {"kind" "primitive_literal" "data" true}
        "else" {"kind" "primitive_literal" "data" false}}
+    (and (map? e) (ir-applied e))
+      (let [[f start] (ir-applied e)
+            xs (ir-fold-truthy-ifs (second (get e "args")))]
+        {"kind" "call"
+         "source" {"kind" "var_deref" "qualified_name" (if start 'clojure.core/reduce 'clojure.core/mapcat)}
+         "args" (if start [f {"kind" "primitive_literal" "data" start} xs] [f xs])})
     (and (map? e) (ir-apply-str? e))
       {"kind" "call"
        "source" {"kind" "var_deref" "qualified_name" 'clojure.string/join}
@@ -3893,11 +4109,171 @@
     (vector? e) (mapv ir-fold-truthy-ifs e)
     :else e))
 
+;; ---------------------------------------------------------------------------
+;; Code into code that does the same, and says more about its types
+;; ---------------------------------------------------------------------------
+
+(declare ir-tested-local?)
+
+(def source-form? #{"form" "value_form"})
+
+(defn- ir-map-parts [f e]
+  (cond
+    (map? e) (reduce (fn [m k] (if (source-form? k) m (assoc m k (f (get e k))))) e (keys e))
+    (sequential? e) (mapv f e)
+    :else e))
+
+(defn- ir-nodes
+  "`x` and every node of the IR inside it."
+  [x]
+  (cond
+    (map? x) (cons x (mapcat ir-nodes (vals (dissoc x "form" "value_form"))))
+    (sequential? x) (mapcat ir-nodes x)
+    :else nil))
+
+(defn- ir-without-forms [e]
+  (cond
+    (map? e) (into {} (map (fn [[k v]] [k (ir-without-forms v)])
+                           (dissoc e "form" "value_form" "unique_name")))
+    (sequential? e) (mapv ir-without-forms e)
+    :else e))
+
+(defn- ir-local [nm] {"kind" "local_reference" "form" nm "name" nm})
+
+(defn- ir-refers-to? [nm e]
+  (and (= "local_reference" (get e "kind")) (= (name nm) (name (get e "name")))))
+
+(defn- ir-names-bound
+  "The names that a let, a loop or a function inside `x` binds, or nil if something else there
+  binds names, too."
+  [x]
+  (let [nodes (ir-nodes x)]
+    (when-not (some (fn [e] (contains? #{"try_" "letfn" "catch"} (get e "kind"))) nodes)
+      (set (map name (mapcat (fn [e] (concat (when (= "let" (get e "kind")) (map first (get e "pairs")))
+                                             (mapcat (fn [a] (get a "params")) (get e "arities"))))
+                             nodes))))))
+
+(defn- ir-field-of
+  "The local that `e` reads a field of, as (:k x) or (get x :k), or nil."
+  [e]
+  (let [[x k :as args] (when (map? e) (get e "args"))]
+    (when (and (= "cpp_call" (get e "kind")) (= 2 (count args)) (= "get" (ir-op-name e))
+               (= "local_reference" (get x "kind")) (keyword? (get k "data")))
+      (name (get x "name")))))
+
+(defn- ir-field-asked
+  "[field read, :then or :else] of an if that asks whether a field is nil: the read, and the
+  branch where it isn't."
+  [condition]
+  (let [asked (first (get condition "args"))
+        op (ir-op-name condition)]
+    (cond
+      (ir-field-of condition) [condition "then"]
+      (and (contains? #{"some?" "is_some"} op) (ir-field-of asked)) [asked "then"]
+      (and (contains? #{"nil?" "is_nil"} op) (ir-field-of asked)) [asked "else"]
+      :else nil)))
+
+(defn- ir-with-field-named
+  "(if (some? (:k x)) … (:k x) …) as (let [k-of-x (:k x)] (if (some? k-of-x) … k-of-x …)): a
+  local that was asked about isn't nil there, and a field read twice is the same value."
+  [e]
+  (or (when (= "if_" (get e "kind"))
+        (when-let [[read branch] (ir-field-asked (get e "condition"))]
+          (let [bare (ir-without-forms read)
+                nm (symbol (str (name (get (second (get read "args")) "data")) "-of-" (ir-field-of read)))
+                bound (ir-names-bound e)
+                same? (fn [x] (and (map? x) (= (get x "kind") "cpp_call") (= bare (ir-without-forms x))))
+                put (fn put [x] (if (same? x) (ir-local nm) (ir-map-parts put x)))]
+            (when (and bound (not (contains? bound (ir-field-of read))) (not (contains? bound (name nm)))
+                       (some same? (ir-nodes (get e branch))))
+              {"kind" "let" "loop_kind" "normal" "form" (get e "form")
+               "pairs" [[nm read]] "body" (put e)}))))
+      ;; (and (:k x) (f (:k x))) is (let [it (:k x)] (if it (f (:k x)) it)).
+      (when (and (= "let" (get e "kind")) (= 1 (count (get e "pairs"))) (not= "loop_with_recur" (get e "loop_kind")))
+        (let [[nm read] (first (get e "pairs"))
+              body (get e "body")]
+          (when (and (ir-field-of read) (ir-tested-local? body (name nm)))
+            (let [bare (ir-without-forms read)
+                  bound (ir-names-bound body)
+                  same? (fn [x] (and (map? x) (= (get x "kind") "cpp_call") (= bare (ir-without-forms x))))
+                  put (fn put [x] (if (same? x) (ir-local nm) (ir-map-parts put x)))]
+              (when (and bound (not (contains? bound (ir-field-of read))) (not (contains? bound (name nm)))
+                         (not= (name nm) (ir-field-of read)))
+                (assoc e "body" (put body)))))))
+      e))
+
+(defn- ir-with-function-in-place
+  "The let `e` without its first local that is a function, which is where it's called or given
+  to another function instead: its arguments have the types of that place. Else nil: also for
+  one that is kept, in a map or a vector."
+  [e]
+  (let [pairs (vec (get e "pairs"))
+        fits (fn [i]
+               (let [[nm f] (nth pairs i)
+                     arities (get f "arities")
+                     after [(mapv second (drop (inc i) pairs)) (get e "body")]
+                     bound (when-let [inside (ir-names-bound after)]
+                             (into inside (map (comp name first) (drop (inc i) pairs))))
+                     nodes (ir-nodes f)
+                     params (set (map name (get (first arities) "params")))
+                     free (remove params (map (fn [x] (name (get x "name")))
+                                              (filter (fn [x] (= "local_reference" (get x "kind"))) nodes)))
+                     calls (filter (fn [x] (and (= "call" (get x "kind")) (ir-refers-to? nm (get x "source"))))
+                                   (ir-nodes after))
+                     here? (fn [x] (and (map? x) (ir-refers-to? nm x)))
+                     uses (count (filter here? (ir-nodes after)))
+                     given (count (filter here? (mapcat (fn [x] (when (contains? #{"call" "cpp_call"} (get x "kind"))
+                                                                  (get x "args")))
+                                                        (ir-nodes after))))]
+                 (and (= "function" (get f "kind")) (= uses (+ (count calls) given)) (= 1 (count arities)) bound
+                      (not (contains? bound (name nm)))
+                      (not-any? (fn [x] (contains? #{"recur" "try_" "letfn"} (get x "kind"))) nodes)
+                      (not-any? bound free)
+                      (not (contains? (set free) (name nm)))
+                      (not-any? #{"&"} params)
+                      (every? (fn [call] (= (count (get call "args")) (count params))) calls))))]
+    (when-let [i (when (and (= "let" (get e "kind")) (not= "loop_with_recur" (get e "loop_kind")))
+                   (first (filter fits (range (count pairs)))))]
+      (let [[nm f] (nth pairs i)
+            arity (first (get f "arities"))
+            params (get arity "params")
+            put (fn put [x]
+                  (cond
+                    (and (map? x) (= "call" (get x "kind")) (ir-refers-to? nm (get x "source")))
+                      (let [args (map put (get x "args"))
+                            ;; (f y x) of (fn [x y] …): the y that is given isn't the parameter y.
+                            mixed? (some (fn [n] (and (= "local_reference" (get n "kind"))
+                                                      (some (fn [p] (ir-refers-to? p n)) params)))
+                                         (mapcat ir-nodes args))
+                            given (fn [p] (symbol (str (name p) "-given")))]
+                        {"kind" "let" "loop_kind" "normal" "form" (get x "form")
+                         "pairs" (if (and mixed? (next params))
+                                   (into (mapv (fn [p a] [(given p) a]) params args)
+                                         (map (fn [p] [p (ir-local (given p))]) params))
+                                   (mapv vector params args))
+                         "body" (get arity "body")})
+                    (and (map? x) (ir-refers-to? nm x)) f
+                    :else (ir-map-parts put x)))
+            more (into (subvec pairs 0 i)
+                       (mapv (fn [[b v]] [b (put v)]) (subvec pairs (inc i))))]
+        (assoc e "pairs" more "body" (put (get e "body")))))))
+
+(defn ir-say-more
+  "The IR with local functions where they are used, and a name for a field that is asked about."
+  [e]
+  (let [e (ir-map-parts ir-say-more e)]
+    (if (map? e)
+      (loop [e e]
+        (if-let [without (ir-with-function-in-place e)]
+          (recur without)
+          (ir-with-field-named e)))
+      e)))
+
 (defn ir-analyze [src ctx]
   (let [f (deref analyze-code-fn)
         n (if ctx (find-ns (symbol ctx)) nil)]
     (if (and f n)
-      (binding [*ns* n] (ir-fold-truthy-ifs (first (f src))))
+      (binding [*ns* n] (ir-say-more (ir-fold-truthy-ifs (first (f src)))))
       nil)))
 
 (defn ir-map? [x] (and x (map? x)))
@@ -4072,7 +4448,7 @@
     "bit_not" "bit_and_not" "bit_shift_left" "bit_shift_right"
     "bit_unsigned_shift_right" "shl" "shr"
     "int" "long" "double" "float" "char" "bool" "unsigned"
-    "is_nil" "is_some" "is_pos" "is_neg" "not_"
+    "is_nil" "is_some" "is_pos" "is_neg" "is_even" "is_odd" "not_"
     "is_true" "is_false" "is_map" "true?" "false?" "map?"
     "boolean?" "is_boolean" "is_bool" "integer?" "int?" "is_integer" "is_integral" "keyword?" "is_keyword"
     "string?" "is_string" "vector?" "is_vector" "seq?" "is_seq" "set?" "is_set" "is_list" "type"
@@ -7012,9 +7388,11 @@
           (if nm
             nm
             (unsupported! (str "no arity " n " for " key))))
-        (if (contains? (:names env) key)
-          (get (:names env) key)
-          (lean-ident (name sym)))))))
+        (cond
+          (contains? (:names env) key) (get (:names env) key)
+          (and (str/starts-with? (str key) "clojure.") (not (contains? effect-names (name sym))))
+            (unsupported! (no-translation key))
+          :else (lean-ident (name sym)))))))
 
 (declare ir-type)
 
@@ -7514,7 +7892,7 @@
                   (= opn "<") (= opn "lt") (= opn "<=") (= opn "lte")
                   (= opn ">") (= opn "gt") (= opn ">=") (= opn "gte")
                   (= opn "not") (= opn "not_") (= opn "zero?") (= opn "is_zero")
-                  (= opn "pos?") (= opn "is_pos") (= opn "neg?") (= opn "is_neg")
+                  (= opn "pos?") (= opn "is_pos") (= opn "neg?") (= opn "is_neg") (= opn "is_even") (= opn "is_odd")
                   (= opn "contains") (= opn "contains?") (= opn "empty?") (= opn "is_empty"))
                 "Prop"
               (or (= opn "f64-nan?") (= opn "f64-inf?") (= opn "f64-finite?")) "Bool"
@@ -8181,12 +8559,26 @@
 
 (declare ir-ends-in-local? ir-nil-as)
 
+(defn character-of-pattern
+  "The character that a pattern of the code stands for, #\",\" or #\"\\\\.\", or nil when it is another pattern."
+  [node]
+  (let [written (when (map? node) (pr-str (get node "data")))
+        [a b & more] (when (and written (str/starts-with? written "#\""))
+                       (subs written 2 (dec (count written))))
+        special? (fn [c] (str/includes? ".|+*?()[]{}^$" (str c)))]
+    (cond
+      (or (nil? a) more) nil
+      (nil? b) (when-not (or (special? a) (= a \\)) a)
+      ;; \\. is a dot, but \\d is any digit.
+      (= a \\) (when (special? b) b))))
+
 (defn ir-operator [op args env]
   (let [absent (or (:absent env) "jank_absent")
         env (dissoc env :absent)
         dot (str/last-index-of op ".")
         op (if dot (subs op (inc dot)) op)
         args (ir-any-args op (ir-expand-args args) env)]
+  (all-arguments-known! op args)
   (cond
     ;; IEEE 754 Float / Float32 native operations
     (= op "f64-nan?") (str "(Float.isNaN " (ir-expr->lean (first args) (dissoc env :expect)) ")")
@@ -8266,6 +8658,8 @@
     (= op "not=") (ir-comparison "≠" args env)
     (= op "is_zero") (str "(" (ir-expr->lean (first args) env) " = 0)")
     (= op "zero?") (str "(" (ir-expr->lean (first args) env) " = 0)")
+    (= op "is_even") (str "(" (ir-expr->lean (first args) env) " % 2 = 0)")
+    (= op "is_odd") (str "(" (ir-expr->lean (first args) env) " % 2 ≠ 0)")
     (= op "is_pos") (str "(0 < " (ir-expr->lean (first args) env) ")")
     (= op "pos?") (str "(0 < " (ir-expr->lean (first args) env) ")")
     (= op "is_neg") (str "(" (ir-expr->lean (first args) env) " < 0)")
@@ -8475,8 +8869,10 @@
                      v-s ")"))))
           (ir-expr->lean target env)
           (partition 2 (rest args)))))
-    (= op "dissoc") (str "(jank_dissoc " (ir-expr->lean (first args) env) " "
-                         (ir-key->lean (second args) (first args) env) ")")
+    (= op "dissoc")
+      (reduce (fn [m k] (str "(jank_dissoc " m " " (ir-key->lean k (first args) env) ")"))
+              (ir-expr->lean (first args) env)
+              (rest args))
     (= op "update") (if-let [f (ir-fn-value->lean (nth args 2) env)]
                       (str "(jank_update " (ir-expr->lean (first args) env) " "
                            (ir-key->lean (second args) (first args) env) " " f ")")
@@ -8519,7 +8915,7 @@
     (= op "keys")
       (str "(List.map Prod.fst " (ir-expr->lean (first args) (dissoc env :expect)) ")")
     (= op "split-lines")
-      (str "(jank_str_split " (ir-expr->lean (first args) (dissoc env :expect)) " \"\\n\")")
+      (str "(jank_str_lines " (ir-expr->lean (first args) (dissoc env :expect)) ")")
     (= op "keep")
       (let [elt (list-element-type (ir-type (second args) env))
             r (ir-fn-result-type (first args) elt env)
@@ -8615,12 +9011,22 @@
       (let [target (first args)
             idx (second args)
             ty (ir-type target env)
-            n (get idx "data")]
-        (if (and (pair-type? ty) (number? n))
-          (str "(" (ir-expr->lean target env) ")." (if (= 0 n) "1" "2"))
-          (let [target-s (ir-expr->lean target env)
-                idx-s (ir-index->lean idx env)]
-            (str "(" target-s ".getD " idx-s " " absent ")"))))
+            n (get idx "data")
+            other (nth args 2 nil)]
+        (cond
+          (and (pair-type? ty) (contains? #{0 1} n))
+            (str "(" (ir-expr->lean target env) ")." (if (= 0 n) "1" "2"))
+          (pair-type? ty)
+            (do (unsupported! (str "item " (or n "that is computed") " of a pair")) "0")
+          :else
+            (str "(" (ir-expr->lean target env) ".getD " (ir-index->lean idx env) " "
+                 ;; (nth xs i nil), as in [a b], finds a value or, in a type without nil, one of
+                 ;; which nothing is known. Another default is what it says.
+                 (if (or (nil? other) (ir-nil-literal? other))
+                   absent
+                   (let [item (list-element-type ty)]
+                     (if item (ir-value->lean other (dissoc env :expect) item) (ir-expr->lean other env))))
+                 ")")))
     (= op "conj")
       (let [ty (ir-type (first args) (dissoc env :expect))
             item (when (and ty (not (lean-map-type? ty))) (list-element-type ty))]
@@ -8703,16 +9109,9 @@
                       (ir-expr->lean xs xs-env)
                       (ir-type xs xs-env)))
     (= op "split")
-      (let [s-arg (ir-expr->lean (first args) (dissoc env :expect))
-            pat-node (second args)
-            pat-d (when (map? pat-node) (get pat-node "data"))
-            pat-ps (when (some? pat-d) (pr-str pat-d))
-            pat-s (cond
-                    (string? pat-d) (pr-str pat-d)
-                    (and pat-ps (str/starts-with? pat-ps "#\"") (str/ends-with? pat-ps "\""))
-                      (pr-str (subs pat-ps 2 (dec (count pat-ps))))
-                    :else (ir-expr->lean pat-node (dissoc env :expect)))]
-        (str "(jank_str_split " s-arg " " pat-s ")"))
+      (if-let [separator (character-of-pattern (second args))]
+        (str "(jank_str_split " (ir-expr->lean (first args) (dissoc env :expect)) " " (char->lean separator) ")")
+        (do (unsupported! "soundness: split by a pattern that isn't one character, as #\",\" is") "[]"))
     (or (= op "starts-with?") (= op "ends-with?"))
       (str "(jank_str_" (if (= op "ends-with?") "ends" "starts") "_with "
            (join-str " " (map (fn [a] (ir-expr->lean a (assoc env :expect "String"))) args)) " = true)")
@@ -11176,7 +11575,11 @@
      (reduce (fn [acc x] (str acc (ir-expr->lean x env) " ")) "" args))))
 
 (defn ir-str-call [args env]
-  (let [parts (map (fn [x] (text->lean (ir-expr->lean x env) (ir-type x env))) args)]
+  (let [parts (map (fn [x]
+                     (if (ir-nil-literal? x)
+                       "\"\""
+                       (text->lean (ir-expr->lean x env) (ir-type x env))))
+                   args)]
     (cond
       (empty? parts) "\"\""
       (= 1 (count parts)) (first parts)
@@ -11632,7 +12035,9 @@
               known
               (maybe-wrap-some known e env)
               :else
-              (unsupported! (str "cpp operator " op))))
+              (unsupported! (if (or (str/starts-with? op "jank.") (str/starts-with? op "clojure."))
+                              (no-translation (str/replace (ir-last-name op) "_" "-"))
+                              (str "cpp operator " op)))))
 
         (= kind "cpp_conversion")
           (ir-expr->lean (get e "value") env)
@@ -14365,7 +14770,9 @@
                                        fields))
                 method-s (map (fn [m]
                                 (let [args (:args m)
-                                      env {:ns "model" :bound [] :cpp? true
+                                      ;; Its names are its own: a parameter num isn't Clojure's.
+                                      env {:ns "model" :cpp? true
+                                           :bound (mapv (fn [[n _]] (symbol (name n))) (concat fields args))
                                            :local-types (into {}
                                                               (concat
                                                                 (map (fn [[f t]] [(name f) (schema/lean-type-name t)]) fields)
@@ -15077,16 +15484,26 @@
        "  | c :: cs, acc =>\n"
        "      if c == sep then String.ofList acc.reverse :: jank_split_chars sep cs []\n"
        "      else jank_split_chars sep cs (c :: acc)\n\n"
-       "@[simp] def jank_str_split (s sep : String) : List String :=\n"
-       "  match sep.toList with\n"
-       "  | [c] => jank_split_chars c s.toList []\n"
-       "  | _ => [s]\n\n"
+       ;; jank gives no empty pieces at the end, except the whole of a text that has no separator.
+       "def jank_split_said : List String → List String\n"
+       "  | [one] => [one]\n"
+       "  | pieces => (pieces.reverse.dropWhile (· == \"\")).reverse\n\n"
+       "@[simp] def jank_str_split (s : String) (sep : Char) : List String :=\n"
+       "  jank_split_said (jank_split_chars sep s.toList [])\n\n"
+       ;; A line ends with \\n or with \\r\\n.
+       "def jank_line_chars : List Char → List Char → List String\n"
+       "  | [], acc => [String.ofList acc.reverse]\n"
+       "  | c :: cs, acc =>\n"
+       "      if c == '\\n' then\n"
+       "        String.ofList (if acc.head? == some '\\r' then acc.tail.reverse else acc.reverse) :: jank_line_chars cs []\n"
+       "      else jank_line_chars cs (c :: acc)\n\n"
+       "@[simp] def jank_str_lines (s : String) : List String := jank_split_said (jank_line_chars s.toList [])\n\n"
        "@[simp] def jank_kw_name (k : JankKw) : String :=\n"
-       "  match jank_str_split k.name \"/\" with\n"
+       "  match jank_split_chars '/' k.name.toList [] with\n"
        "  | [_, n] => n\n"
        "  | _ => k.name\n\n"
        "@[simp] def jank_kw_ns (k : JankKw) : Option String :=\n"
-       "  match jank_str_split k.name \"/\" with\n"
+       "  match jank_split_chars '/' k.name.toList [] with\n"
        "  | [ns, _] => some ns\n"
        "  | _ => none\n\n"
        "def jank_parse_nat : List Char → Int → Int\n"
@@ -16386,8 +16803,10 @@
       (cond
         (seq blocked)
         (let [r (merge (error-map deps
-                          (str "effectful/unknown operation in model slice: "
-                               (join-str ", " (map (fn [e] (str (:kind e) " " (:name e))) blocked))))
+                          (if-let [unknown (seq (filter (fn [e] (= :unknown-call (:kind e))) blocked))]
+                            (str "unsupported " (join-str "; " (distinct (map (fn [e] (no-translation (:name e))) unknown))))
+                            (str "effectful operation in model slice: "
+                                 (join-str ", " (map (fn [e] (str (:kind e) " " (:name e))) blocked)))))
                        {:effects effects
                         :model-source model-source})]
           (swap! theorem-status assoc id r)
