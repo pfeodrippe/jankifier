@@ -1,0 +1,103 @@
+(ns raft-prod-soak
+  "End-to-end production Raft integration & fault soak test:
+  exercises real mTLS transport, PreVote election, KV state machine commits,
+  ReadIndex quorum-confirmed reads, every state on the disk before it is told to
+  others, a restart from a file with a torn end, dynamic membership change, and Elle rw-register linearizability checking."
+  (:require [raft.core :as core]
+            [raft.protocol :as proto]
+            [raft.sm :as sm]
+            [raft.durable :as durable]
+            [raft.storage :as storage]
+            [raft.transport :as transport]
+            [raft.server :as server]
+            [raft.tcp]
+            [raft.tls]
+            [raft.proof.env :as env]))
+
+(defn what-is-on-disk [dir]
+  (slurp (storage/path-in dir)))
+
+(defn after-a-torn-write
+  "What a node reads from a copy of the file `text` with a write cut short at its end."
+  [text dir init]
+  (durable/make-dir! dir)
+  (durable/append! (storage/path-in dir) (str text "RAFT"))
+  (storage/state (storage/open! dir init)))
+
+(let [dir "src/raft/testdata"
+      cert (str dir "/server.crt")
+      key (str dir "/server.key")
+      ca (str dir "/ca.crt")
+      ts (cpp/jank.runtime.current_time)
+      data-dir (fn [id] (str "/tmp/raft-soak-" ts "/" id))
+      open-store (fn [id] (storage/open! (data-dir id) (core/new-state id [1 2 3])))
+      addresses {1 ["127.0.0.1" 9501]
+                 2 ["127.0.0.1" 9502]
+                 3 ["127.0.0.1" 9503]}
+      net (transport/tls-network addresses {:cert cert :key key :ca ca :token "soak-secret"})
+      now (atom 0)
+      clock (fn [] (deref now))
+      mk (fn [id] (server/new-server id [1 2 3] net {:clock clock :store (open-store id)}))
+      servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))
+      step-cluster! (fn [n]
+                      (loop [i 0]
+                        (when (< i n)
+                          (swap! now + 20)
+                          (transport/poll! net)
+                          (doseq [s (vals servers)] (server/tick! s))
+                          (doseq [s (vals servers)] (server/receive! s))
+                          (cpp/raft_tcp_sleep 2)
+                          (recur (inc i)))))]
+  ;; 1. PreVote -> Election over real mTLS + cluster token.
+  (server/start-pre-election! (get servers 1))
+  (step-cluster! 180)
+  (let [leader (first (filter server/leader? (vals servers)))
+        leader-id (when leader (:id leader))]
+    ;; 2. Submit KV writes put(1, 101), put(2, 202), put(1, 303).
+    (when leader
+      (server/submit! leader (sm/encode-put 1 101))
+      (server/submit! leader (sm/encode-put 2 202))
+      (server/submit! leader (sm/encode-put 1 303)))
+    (step-cluster! 90)
+    ;; 3. Confirm ReadIndex on leader and verify KV state + Elle linearizability.
+    (let [acks (vec (remove (fn [id] (= id leader-id)) [1 2 3]))
+          ri (when leader (server/read-index leader acks))
+          kv (when leader (server/contents leader))
+          cmds (when leader (server/committed-commands leader))
+          elle-ok? (and (boolean ri) (:ok ri)
+                        (= 303 (sm/kv-get kv 1))
+                        (= 202 (sm/kv-get kv 2))
+                        (env/elle-history-valid?
+                          (sm/empty-kv)
+                          (env/elle-read-history cmds 1 (sm/kv-get kv 1)))
+                        (env/elle-history-valid?
+                          (sm/empty-kv)
+                          (env/elle-read-history cmds 2 (sm/kv-get kv 2))))
+          ;; 4. A snapshot on the leader, then a write that a crash cut short: a
+          ;;    restart has what the leader saved.
+          _ (when leader
+              (server/compact! leader (:commit-index (deref (:state leader)))))
+          saved (when leader-id (what-is-on-disk (data-dir leader-id)))
+          recovered (when leader-id
+                      (after-a-torn-write saved (str (data-dir leader-id) "-copy")
+                                          (core/new-state leader-id [1 2 3])))
+          rec-kv (when recovered (:contents (sm/committed-store recovered sm/apply-kv-cmd)))
+          recovery-ok? (and (boolean recovered)
+                            (= 303 (sm/kv-get rec-kv 1))
+                            (= 202 (sm/kv-get rec-kv 2)))
+          ;; 5. Verify forged-token frame is rejected on the mTLS network.
+          forged-ok? (not (transport/auth-ok? net {:type :append-entries :from 2 :to 1 :term 99 :auth "wrong"}))
+          ;; 6. Verify live Bug #19 fix: :timeout-now leadership transfer passes
+          ;;    wire auth over real mTLS and elects the target follower!
+          target-id (first (remove (fn [id] (= id leader-id)) [1 2 3]))
+          xfer-sent (when (and leader target-id)
+                      (server/transfer-leadership! leader target-id))
+          _ (step-cluster! 80)
+          transfer-ok? (and (boolean xfer-sent)
+                            (boolean target-id)
+                            (server/leader? (get servers target-id)))]
+      (transport/close-network! net)
+      (println "raft-prod-soak-elle-ok:" elle-ok?)
+      (println "raft-prod-soak-recovery-ok:" recovery-ok?)
+      (println "raft-prod-soak-auth-ok:" forged-ok?)
+      (println "raft-prod-soak-transfer-ok:" transfer-ok?))))

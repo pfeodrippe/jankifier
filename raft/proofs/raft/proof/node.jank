@@ -1,0 +1,518 @@
+(ns raft.proof.node
+  "A cluster of nodes that run what raft.cli/run-node! runs. A message from the
+  network goes to server/handle-ext!, as in the node's loop, a leader can hand its
+  place over with server/transfer-leadership!, make a learner a member with
+  server/promote-learner! and take several commands in one write with
+  server/submit-batch!, and the timer (server/tick!), clients, compaction and
+  membership changes are raft.proof.membership's.
+
+  An action says which learners the node has: any, since server/add-learner!, which
+  changes nothing else (learners-only), can be asked for any at any time. A learner is
+  a node of `universe` that isn't in the configuration.
+
+  Only what has no jank code is a model: the network (every message sent may
+  arrive late, twice or never), the clock, and the disk (it gives back the last
+  state that was saved). A node can crash after any part of what a step writes and
+  sends, and starts again through raft.core/restarted."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.ops :as ops]
+            [raft.server :as server]
+            [raft.sm :as sm]
+            [raft.proof.crash :as c :refer [Handled Node Step]]
+            [raft.proof.membership :as m :refer [DynAction]]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.ops-safety]
+            [raft.proof.prod-features-safety]
+            [raft.proof.servers :as s]
+            [raft.proof.world :as w :refer [Server Waits]]))
+
+(l/defschema raft.server/handle-ext! [[server Server] [msg Message]] :nil)
+(l/defschema raft.server/transfer-leadership! [[server Server] [target :i32]] :bool)
+(l/defschema raft.server/add-learner! [[server Server] [peer :i32]] [:vec :i32])
+(l/defschema raft.server/promote-learner! [[server Server] [peer :i32]] :bool)
+
+(defn take-message
+  "A node in state `st` takes `msg` from the network. `rooms` is what it may send its
+  peers now."
+  [st msg rooms waits]
+  (reset! w/events [])
+  (let [srv (w/model-server st)]
+    (reset! (:rooms srv) rooms)
+    (reset! (:pre-vote srv) (:pre-vote waits))
+    (reset! (:election-deadline srv) (:deadline waits))
+    (server/handle-ext! srv msg)
+    {:events (deref w/events) :state (deref (:state srv))}))
+(l/defschema take-message [[st RaftState] [msg Message] [rooms [:map :i32 :i64]] [waits Waits]] Handled)
+
+(defn on-time
+  "The timer of a node in state `st` with these learners fires."
+  [st learners rooms waits]
+  (reset! w/events [])
+  (let [srv (w/model-server st)]
+    (reset! (:rooms srv) rooms)
+    (reset! (:learners srv) learners)
+    (reset! (:election-deadline srv) (:deadline waits))
+    (server/tick! srv)
+    {:events (deref w/events) :state (deref (:state srv))}))
+(l/defschema on-time [[st RaftState] [learners [:vec :i32]] [rooms [:map :i32 :i64]] [waits Waits]] Handled)
+
+(defn hand-over
+  "A node in state `st` is asked to make `target` the leader."
+  [st target]
+  (reset! w/events [])
+  (let [srv (w/model-server st)]
+    (server/transfer-leadership! srv target)
+    {:events (deref w/events) :state (deref (:state srv))}))
+(l/defschema hand-over [[st RaftState] [target :i32]] Handled)
+
+(defn promote
+  "A node in state `st` with these learners is asked to make `peer` a member."
+  [st peer learners rooms]
+  (reset! w/events [])
+  (let [srv (w/model-server st)]
+    (reset! (:rooms srv) rooms)
+    (reset! (:learners srv) learners)
+    (server/promote-learner! srv peer)
+    {:events (deref w/events) :state (deref (:state srv))}))
+(l/defschema promote [[st RaftState] [peer :i32] [learners [:vec :i32]] [rooms [:map :i32 :i64]]] Handled)
+
+(defn submit-batch
+  "A node in state `st` is asked to take these commands."
+  [st commands rooms]
+  (reset! w/events [])
+  (let [srv (w/model-server st)]
+    (reset! (:rooms srv) rooms)
+    (server/submit-batch! srv commands)
+    {:events (deref w/events) :state (deref (:state srv))}))
+(l/defschema submit-batch [[st RaftState] [commands [:vec :any]] [rooms [:map :i32 :i64]]] Handled)
+
+(defn act
+  "What a node in state `st` writes and sends in a step, and its state after it."
+  [st step]
+  (case (:kind step)
+    :deliver (take-message st (:msg step) (:rooms step) (:waits step))
+    :tick (on-time st (:learners step) (:rooms step) (:waits step))
+    :transfer (hand-over st (:peer step))
+    :promote (promote st (:peer step) (:learners step) (:rooms step))
+    :submit-batch (submit-batch st (:commands step) (:rooms step))
+    (c/act st step false)))
+(l/defschema act [[st RaftState] [step Step]] Handled)
+
+(defn node-step
+  "A node after a step. If it crashed, only the first `:cut` writes and sends of the
+  step happened, and its memory is what is on its disk."
+  [n step]
+  (let [h (act (:mem n) step)
+        evs (if (:crash step) (vec (take (:cut step) (:events h))) (:events h))
+        disk (reduce c/disk-step (:disk n) evs)]
+    {:mem (if (:crash step) disk (:state h))
+     :disk disk
+     :sent (reduce c/sent-step (:sent n) evs)}))
+(l/defschema node-step [[n Node] [step Step]] Node)
+
+(defn step-node
+  "The node with id `target` takes the step; the others stay as they are."
+  [n target step]
+  (if (= (:id (:mem n)) target) (node-step n step) n))
+(l/defschema step-node [[n Node] [target :i32] [step Step]] Node)
+
+(defn step-nodes [nodes target step]
+  (mapv (fn [n] (step-node n target step)) nodes))
+(l/defschema step-nodes [[nodes [:vec Node]] [target :i32] [step Step]] [:vec Node])
+
+(defn step-and-restart
+  "The node `target` takes the step, and starts again if it crashed in it."
+  [nodes target step]
+  (s/restart-nodes (step-nodes nodes target step) target (:crash step)))
+(l/defschema step-and-restart [[nodes [:vec Node]] [target :i32] [step Step]] [:vec Node])
+
+(defn step-of
+  "The step of an action that isn't a delivery."
+  [a]
+  (if (or (= (:kind a) :transfer) (= (:kind a) :promote) (= (:kind a) :submit-batch))
+    (assoc (m/dyn-step-of a) :kind (:kind a))
+    (m/dyn-step-of a)))
+(l/defschema step-of [[a DynAction]] Step)
+
+(defn cluster-step
+  "One node of the cluster acts: it takes any message ever sent to it, its timer
+  fires, or somebody asks it for something."
+  [nodes a]
+  (if (= (:kind a) :deliver)
+    (let [net (s/network nodes)]
+      (if (< (:pick a) (count net))
+        (let [msg (nth net (:pick a))]
+          (step-and-restart nodes (:to msg) {:kind :deliver :msg msg :crash (:crash a) :cut (:cut a)
+                                             :rooms (:rooms a) :command 0 :client-id 0 :request-id 0
+                                             :compact-index 0 :peer 0 :learners [] :commands []
+                                             :waits (:waits a)}))
+        nodes))
+    (step-and-restart nodes (:node a) (step-of a))))
+(l/defschema cluster-step [[nodes [:vec Node]] [a DynAction]] [:vec Node])
+
+(defn run-from [nodes actions]
+  (reduce (fn [nodes a] (cluster-step nodes a)) nodes actions))
+(l/defschema run-from [[nodes [:vec Node]] [actions [:vec DynAction]]] [:vec Node])
+
+(defn run-cluster
+  "The nodes of `universe` after `actions`. Those in `init` start as its members,
+  the others with no configuration, until they are added."
+  [universe init actions]
+  (run-from (m/boot-dyn universe init) actions))
+(l/defschema run-cluster [[universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  [:vec Node])
+
+(defn size-of
+  "How many entries an action can add to a log."
+  [a]
+  (if (= (:kind a) :submit-batch) (count (:commands a)) 1))
+(l/defschema size-of [[a DynAction]] :nat)
+
+(defn work [actions]
+  (reduce (fn [total a] (+ total (size-of a))) 0 actions))
+(l/defschema work [[actions [:vec DynAction]]] :nat)
+
+(defn keeps-to?
+  "Whether what the node committed is the beginning of `history`: its log has those
+  entries, and its store is what their commands make."
+  [node history]
+  (let [s (:mem node)
+        committed (:commit-index s)]
+    (and (<= committed (count history))
+         (every? (fn [e]
+                   (or (<= (:index e) 0)
+                       (< committed (:index e))
+                       (= (nth history (- (:index e) 1)) e)))
+                 (:log s))
+         (= (:contents (sm/committed-store s w/apply-command))
+            (:contents (s/store-after (take committed history)))))))
+(l/defschema keeps-to? [[node Node] [history [:vec Entry]]] :bool)
+
+(defn all-keep-to? [nodes history]
+  (every? (fn [n] (keeps-to? n history)) nodes))
+(l/defschema all-keep-to? [[nodes [:vec Node]] [history [:vec Entry]]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; What raft.proof.node-safety proves, for any nodes and any actions.
+;; ---------------------------------------------------------------------------
+
+(l/defclaim election-safety []
+  (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
+    (l/=> (m/dyn-ids-ok? universe init)
+          (< (work actions) 2147483647)
+          (s/leaders-agree? (run-cluster universe init actions)))))
+
+(l/defclaim one-sender-per-term []
+  (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
+    (l/=> (m/dyn-ids-ok? universe init)
+          (< (work actions) 2147483647)
+          (s/ae-senders-agree? (s/network (run-cluster universe init actions))))))
+
+(l/defclaim log-matching []
+  (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
+    (l/=> (m/dyn-ids-ok? universe init)
+          (< (work actions) 2147483647)
+          (s/logs-match? (run-cluster universe init actions)))))
+
+(l/defclaim leader-completeness []
+  (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
+    (l/=> (m/dyn-ids-ok? universe init)
+          (< (work actions) 2147483647)
+          (s/leaders-complete? (run-cluster universe init actions)))))
+
+(l/defclaim state-machine-safety []
+  (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
+    (l/=> (m/dyn-ids-ok? universe init)
+          (< (work actions) 2147483647)
+          (s/commits-agree? (run-cluster universe init actions)))))
+
+(l/defclaim same-store []
+  (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
+    (l/=> (m/dyn-ids-ok? universe init)
+          (< (work actions) 2147483647)
+          (s/same-stores? (run-cluster universe init actions) w/apply-command))))
+
+;; ---------------------------------------------------------------------------
+;; Runs of the program that Lean goes through step by step.
+;; ---------------------------------------------------------------------------
+
+(defn leads?
+  "Whether node `id` leads in `term`."
+  [nodes id term]
+  (reduce (fn [found n]
+            (or found (and (= (:id (:mem n)) id)
+                           (= (:role (:mem n)) :leader)
+                           (= (:current-term (:mem n)) term))))
+          false nodes))
+(l/defschema leads? [[nodes [:vec Node]] [id :i32] [term :nat]] :bool)
+
+(l/defstruct-model Told
+  [[:action DynAction]
+   [:to :i32] [:type :keyword] [:from :i32] ; a :deliver is of the last such message
+   [:promised [:vec :i32]]])                ; who promised :to a vote before that
+
+(defn told
+  "An action that isn't a delivery, as a step of a run."
+  [action]
+  {:action action :to 0 :type :none :from 0 :promised []})
+
+(defn gets
+  "The step in which `to` gets the last message of the type `type` that `from` sent it."
+  [to type from]
+  {:action (m/ddel 0) :to to :type type :from from :promised []})
+
+(defn starts
+  "The timer of `id` fires, each of `voters` promises it a vote, and it starts an election."
+  [id voters]
+  (concat [(told (m/dtick id))]
+          (map (fn [v] (gets v :pre-vote id)) voters)
+          [(assoc (gets id :pre-vote-response (last voters)) :promised (into [id] (butlast voters)))]))
+
+(defn votes-of
+  "Each of `voters` gets the vote request of `id`, and `id` gets their answers."
+  [id voters]
+  (concat (map (fn [v] (gets v :request-vote id)) voters)
+          (map (fn [v] (gets id :request-vote-response v)) voters)))
+
+(defn elects [id voters]
+  (concat (starts id voters) (votes-of id voters)))
+
+(defn sends
+  "`to` gets the last entries that `from` sent it, and `from` the answer."
+  [from to]
+  [(gets to :append-entries from) (gets from :append-entries-response to)])
+
+(defn like? [msg {:keys [to type from]}]
+  (and (= (:to msg) to) (= (:type msg) type) (= (:from msg) from)))
+(l/defschema like? [[msg Message] [step Told]] :bool)
+
+(defn last-of
+  "The place in `net` of the last message like that, or the one after all of them."
+  [net step]
+  (let [later (count (take-while (fn [msg] (not (like? msg step))) (reverse net)))]
+    (if (= later (count net)) later (- (- (count net) later) 1))))
+(l/defschema last-of [[net [:vec Message]] [step Told]] :nat)
+
+(defn action-of
+  "The action of the cluster that a step of a run is, when the nodes are like that."
+  [nodes step]
+  (if (= (:kind (:action step)) :deliver)
+    (let [net (s/network nodes)
+          pick (last-of net step)
+          term (if (< pick (count net)) (:term (nth net pick)) 0)]
+      (assoc (:action step)
+             :pick pick
+             :waits {:pre-vote {:active true :next-term term :votes (:promised step)} :deadline 0}))
+    (:action step)))
+(l/defschema action-of [[nodes [:vec Node]] [step Told]] DynAction)
+
+(defn run-told
+  "The nodes of `universe` after the steps of a run."
+  [universe init steps]
+  (reduce (fn [nodes step] (cluster-step nodes (action-of nodes step))) (m/boot-dyn universe init) steps))
+(l/defschema run-told [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]] [:vec Node])
+
+(defn hand-to
+  "The step in which node `id` hands its leadership to `peer`."
+  [id peer]
+  (told (assoc (m/dtick id) :kind :transfer :peer peer)))
+
+(def just-handed-over-run
+  "Server 1 leads term 1 with 2's vote and hands over to 2, which has the message."
+  (vec (concat (elects 1 [2]) [(hand-to 1 2) (gets 2 :timeout-now 1)])))
+
+(def hand-over-run
+  "And 2 leads term 2 with 1's vote, and no timer but the first."
+  (into just-handed-over-run (votes-of 2 [1])))
+
+(l/defsearch search-hand-over
+  "It really happens: that 2 doesn't lead term 2 is false."
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (= (leads? (run-told universe init steps) 2 2) false)
+  {:in {universe [[1 2 3]] init [[1 2 3]] steps [hand-over-run]}
+   :expect :counterexample})
+
+(l/defsearch search-just-handed-over
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (s/leaders-agree? (run-told universe init steps))
+  {:in {universe [[1 2 3]] init [[1 2 3]] steps [just-handed-over-run hand-over-run]}})
+
+(l/defmutant leads-without-asking
+  "A server that is handed the leadership takes it without the others' votes, while the
+  old leader still leads."
+  ops/handle-timeout-now
+  {(core/start-election state) (core/become-leader state)}
+  {:noticed-by [search-just-handed-over]})
+
+(defn replicate-to
+  "The step in which node `id`'s timer fires while it has these learners."
+  [id learners]
+  (told (assoc (m/dtick id) :learners learners)))
+
+(defn promote-to
+  "The step in which node `id` is asked to make `peer`, one of its learners, a member."
+  [id peer learners]
+  (told (assoc (m/dtick id) :kind :promote :peer peer :learners learners)))
+
+(def learner-behind-run
+  "Server 1 leads and commits 42 with 2's help. Its learner 4 lacks the entries before
+  what the next heartbeat brings, so 1 sends it the whole log. It is asked to make 4 a
+  member before it has 4's answer."
+  (vec (concat (elects 1 [2]) [(told (m/dsub 1 42))] (sends 1 2)
+               [(replicate-to 1 [4])] (sends 1 4)
+               [(gets 4 :append-entries 1) (promote-to 1 4 [4])])))
+
+(def learner-joins-run
+  "The same, and it is asked again when it has the answer."
+  (into learner-behind-run [(gets 1 :append-entries-response 4) (promote-to 1 4 [4])]))
+
+(defn has-member?
+  "Whether `peer` is a member in the configuration of node `id`."
+  [nodes id peer]
+  (reduce (fn [found n]
+            (or found (and (= (:id (:mem n)) id) (core/member? (:peers (:mem n)) peer))))
+          false nodes))
+(l/defschema has-member? [[nodes [:vec Node]] [id :i32] [peer :i32]] :bool)
+
+(l/defsearch search-learner-joins
+  "It really happens: that 4 doesn't become a member is false."
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (= (has-member? (run-told universe init steps) 1 4) false)
+  {:in {universe [[1 2 3 4]] init [[1 2 3]] steps [learner-joins-run]}
+   :expect :counterexample})
+
+(l/defsearch search-learner-behind
+  "Then 4 stays a learner."
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (= (has-member? (run-told universe init steps) 1 4) false)
+  {:in {universe [[1 2 3 4]] init [[1 2 3]] steps [learner-behind-run]}})
+
+(def learner-has-it-run
+  "Only the learner 4 has 42, which 1 took as leader of term 1. Then 2 leads term 2 with
+  3's vote, and both have 43 in the same place."
+  (vec (concat (elects 1 [2]) [(told (m/dsub 1 42)) (replicate-to 1 [4])] (sends 1 4) (sends 1 4)
+               (elects 2 [3]) [(told (m/dsub 2 43))] (sends 2 3))))
+
+(l/defsearch search-learner-has-it
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (s/commits-agree? (run-told universe init steps))
+  {:in {universe [[1 2 3 4]] init [[1 2 3]] steps [learner-has-it-run]}})
+
+(l/defmutant counts-learners
+  "A learner's answer counts towards a commit like a member's: 1 commits 42 while 2 and
+  3 commit 43."
+  core/match-values
+  {(map (fn [p] (get match p 0)) peers) (map (fn [p] (nth p 1)) match)}
+  {:noticed-by [search-learner-has-it]})
+
+(def live-join-remove-run
+  "Server 1 commits 42, adds 4, which started with no members at all, and removes 3. Then 4
+  leads term 2 with 2's vote."
+  (vec (concat (elects 1 [2]) [(told (m/dsub 1 42))] (sends 1 2)
+               [(told (m/dadd 1 4))] (sends 1 2) (sends 1 4)
+               [(told (m/drem 1 3))] (sends 1 4)
+               (elects 4 [2]))))
+
+(defn four-leads-term-2? [nodes]
+  (reduce (fn [found n]
+            (or found (and (= (:id (:mem n)) 4)
+                           (= (:role (:mem n)) :leader)
+                           (= (:current-term (:mem n)) 2)
+                           (= (:peers (:mem n)) [1 2 4]))))
+          false nodes))
+(l/defschema four-leads-term-2? [[nodes [:vec Node]]] :bool)
+
+(l/defsearch search-local-fixed
+  (election-safety)
+  {:in {universe [[1 2 3]] init [[1 2 3]] actions [m/local-split-run]}})
+
+(l/defsearch search-ongaro-2015-fixed
+  (election-safety)
+  {:in {universe [[1 2 3 4]] init [[1 2 3 4]] actions [m/ongaro-2015-split-run]}})
+
+(l/defsearch search-live-join-remove
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (= (four-leads-term-2? (run-told universe init steps)) false)
+  {:in {universe [[1 2 3 4]] init [[1 2 3]] steps [live-join-remove-run]}
+   :expect :counterexample})
+
+(l/defsearch search-live-safety
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (s/commits-agree? (run-told universe init steps))
+  {:in {universe [[1 2 3 4]] init [[1 2 3]] steps [live-join-remove-run]}})
+
+(l/defsearch search-live-store
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (s/same-stores? (run-told universe init steps) w/apply-command)
+  {:in {universe [[1 2 3 4]] init [[1 2 3]] steps [live-join-remove-run]}})
+
+;; The three rules that keep committed entries (STATE_MACHINE_SAFETY.md): for each, a run
+;; that the real server gets through, and that ends with servers that disagree when the
+;; rule is gone.
+
+(def older-log-run
+  "3, whose log is empty, asks, and 2 promises its vote. Server 1 commits 42 with 2's help.
+  Only then 3 gets the promise, twice, and asks for votes."
+  (vec (concat [(told (m/dtick 3)) (gets 2 :pre-vote 3)]
+               (elects 1 [2]) [(told (m/dsub 1 42))] (sends 1 2)
+               (repeat 2 (assoc (gets 3 :pre-vote-response 2) :promised [3]))
+               (votes-of 3 [2]) [(told (m/dsub 3 7))] (sends 3 2) (sends 3 2))))
+
+(def older-term-run
+  "Server 1 takes 42 and loses its term to 3, which takes 7. Leading again, 1 gets 42 to
+  most servers. Then 3 leads again: its 7 has the later term."
+  (vec (concat (elects 1 [2]) [(told (m/dsub 1 42))]
+               (starts 3 [2]) (elects 3 [2]) [(told (m/dsub 3 7))]
+               [(told (m/dtick 1))] (sends 1 2) ; 1 hears of a later term
+               (elects 1 [2]) (sends 1 2) (sends 1 2)
+               [(told (m/dtick 3))] (sends 3 2)
+               (elects 3 [2]) [(told (m/dsub 3 8))] (sends 3 2) (sends 3 2))))
+
+(def early-change-run
+  "Server 1 commits 42 and starts to remove 4. Then 4 leads term 2 and removes 1 and 2,
+  with nothing of its own term committed. In term 3, 1 wins with 2's vote, and 3, to which 4
+  hands over, with 4's."
+  (vec (concat (elects 1 [2 3]) [(told (m/dsub 1 42))] (sends 1 2) (sends 1 3)
+               [(told (m/dtick 1))] (sends 1 4) ; 4 hears that 42 is committed
+               [(told (m/drem 1 4))]
+               (starts 4 [2 3]) [(gets 1 :request-vote 4)] (votes-of 4 [2 3])
+               [(told (m/drem 4 1))] (sends 4 3)
+               [(told (m/drem 4 2))] (sends 4 3)
+               (elects 1 [2])
+               [(hand-to 4 3) (gets 3 :timeout-now 4)] (votes-of 3 [4]))))
+
+(l/defsearch search-older-log
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (s/commits-agree? (run-told universe init steps))
+  {:in {universe [[1 2 3]] init [[1 2 3]] steps [older-log-run]}})
+
+(l/defsearch search-older-term
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (s/commits-agree? (run-told universe init steps))
+  {:in {universe [[1 2 3]] init [[1 2 3]] steps [older-term-run]}})
+
+(l/defsearch search-early-change
+  [[universe [:vec :i32]] [init [:vec :i32]] [steps [:vec Told]]]
+  (s/leaders-agree? (run-told universe init steps))
+  {:in {universe [[1 2 3 4]] init [[1 2 3 4]] steps [early-change-run]}})
+
+(l/defmutant votes-for-an-older-log
+  "Rule 1: a server votes only for a log at least as up to date as its own."
+  core/vote-grant-condition?
+  {(up-to-date? s (:last-log-term msg) (:last-log-index msg)) true}
+  {:noticed-by [search-older-log]})
+
+(l/defmutant commits-an-older-term-by-count
+  "Rule 2: a leader commits by counting only entries of its own term."
+  core/commit-index-next
+  {(= candidate-term current-term) true}
+  {:noticed-by [search-older-term]})
+
+(l/defmutant changes-members-too-early
+  "Rule 3: a leader changes the members only once it has committed in its own term."
+  core/can-change-config?
+  {(= (:term (entry-at (:log state) (:commit-index state)))
+      (:current-term state))
+   true}
+  {:noticed-by [search-early-change]})

@@ -1,0 +1,273 @@
+(ns raft.proof.transport-safety
+  "The envelope of raft.wire, with a size, a token, a sender and a recipient.
+  raft.cli/run-node! doesn't use it: a node takes what raft.transport/auth-ok?
+  accepts, which checks the type and the token but not the sender
+  (raft.proof.system-safety).
+  - Envelope round-trip for valid member RPCs (wire-envelope-roundtrip).
+  - Frame size cap enforcement: zero, negative, or > 4 MiB frames are rejected
+    and never mutate RaftState (wire-oversized-rejected).
+  - Cluster token authentication: forged tokens are rejected and never mutate
+    RaftState (wire-forged-token-rejected).
+  - Sender identity binding: non-members and frames whose envelope sender
+    disagrees with the inner RPC :from field are rejected
+    (wire-spoofed-sender-rejected).
+  - Recipient binding: frames addressed to another node (in envelope or inner
+    RPC :to) are rejected (wire-spoofed-recipient-rejected).
+  - Batch dispatch safety: any sequence of unauthorized, oversized, or spoofed
+    frames leaves RaftState completely unchanged (transport-auth-dispatch-safety).
+  - Includes Lean-side l/search! checks reproducing forged-token leader demotion
+    and oversized-frame acceptance on pre-fix mutants."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.wire :as wire]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.or :as Or]
+            [lean.core :refer [Bool if-holds if-fails ite-false ite-true rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; Model struct and schemas for the real raft.wire functions.
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model WireFrame
+  [[:magic :i32]
+   [:version :i32]
+   [:byte-len :i32]
+   [:token :nat]
+   [:sender :i32]
+   [:recipient :i32]
+   [:msg Message]])
+
+(l/defschema raft.wire/max-frame-bytes [] :i32)
+(l/defschema raft.wire/wire-version [] :i32)
+(l/defschema raft.wire/wire-magic [] :i32)
+(l/defschema raft.wire/frame-size-ok? [[byte-len :i32]] :bool)
+(l/defschema raft.wire/token-ok? [[expected-token :nat] [frame-token :nat]] :bool)
+(l/defschema raft.wire/valid-msg-type? [[msg Message]] :bool)
+(l/defschema raft.wire/encode-envelope
+  [[token :nat] [sender :i32] [recipient :i32] [byte-len :i32] [msg Message]]
+  WireFrame)
+(l/defschema raft.wire/verify-envelope
+  [[expected-token :nat] [expected-recipient :i32] [peers [:vec :i32]] [frame WireFrame]]
+  :bool)
+(l/defschema raft.wire/dispatch-msg [[state RaftState] [msg Message]] RaftState)
+(l/defschema raft.wire/dispatch-authenticated
+  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
+  RaftState)
+(l/defschema raft.wire/dispatch-batch
+  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frames [:vec WireFrame]]]
+  RaftState)
+
+;; ---------------------------------------------------------------------------
+;; Lean-side search demonstrations: forged-token & oversized-frame mutants.
+;; ---------------------------------------------------------------------------
+
+(defn dispatch-unauth-mutant [state _expected-token _peers frame]
+  (wire/dispatch-msg state (:msg frame)))
+(l/defschema raft.proof.transport-safety/dispatch-unauth-mutant
+  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
+  RaftState)
+
+(defn verify-unbounded-mutant [expected-token expected-recipient peers frame]
+  (let [msg (:msg frame)]
+    (and (= (:magic frame) (wire/wire-magic))
+         (= (:version frame) (wire/wire-version))
+         (wire/token-ok? expected-token (:token frame))
+         (= (:recipient frame) expected-recipient)
+         (= (:to msg) expected-recipient)
+         (= (:from msg) (:sender frame))
+         (core/member? peers (:sender frame))
+         (wire/valid-msg-type? msg))))
+(l/defschema raft.proof.transport-safety/verify-unbounded-mutant
+  [[expected-token :nat] [expected-recipient :i32] [peers [:vec :i32]] [frame WireFrame]]
+  :bool)
+
+(defn empty-entries []
+  (rest [(core/entry 0 0 0)]))
+(l/defschema raft.proof.transport-safety/empty-entries [] [:vec Entry])
+
+(defn leader-term1 []
+  (core/become-leader (core/become-candidate (core/new-state 1 [1 2 3]))))
+(l/defschema raft.proof.transport-safety/leader-term1 [] RaftState)
+
+(defn forged-step-down-frame [bad-token]
+  (wire/encode-envelope bad-token 2 1 128
+                        (core/append-request 2 1 99 2 0 0 (empty-entries) 0)))
+(l/defschema raft.proof.transport-safety/forged-step-down-frame [[bad-token :nat]] WireFrame)
+
+(defn oversized-frame [big-len]
+  (wire/encode-envelope 42 2 1 big-len
+                        (core/append-request 2 1 1 2 0 0 (empty-entries) 0)))
+(l/defschema raft.proof.transport-safety/oversized-frame [[big-len :i32]] WireFrame)
+
+(l/defclaim forged-step-down-claim [dispatch-fn] [[bad-token :nat]]
+  (l/=> (not= bad-token 42)
+        (= (:role (dispatch-fn (leader-term1) 42 [1 2 3] (forged-step-down-frame bad-token))) :leader)))
+
+(l/defclaim oversized-reject-claim [verify-fn] [[big-len :i32]]
+  (l/=> (< (wire/max-frame-bytes) big-len)
+        (= (verify-fn 42 1 [1 2 3] (oversized-frame big-len)) false)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: Valid envelope round-trip.
+;; ---------------------------------------------------------------------------
+
+(l/defthm wire-envelope-roundtrip
+  "Encoding a valid Raft message from a known peer with valid size and matching
+  token always passes wire/verify-envelope."
+  [[expected-token :nat] [token :nat] [sender :i32] [recipient :i32]
+   [byte-len :i32] [peers [:vec :i32]] [msg Message]]
+  (l/=> (wire/frame-size-ok? byte-len)
+        (wire/token-ok? expected-token token)
+        (= (:to msg) recipient)
+        (= (:from msg) sender)
+        (core/member? peers sender)
+        (wire/valid-msg-type? msg)
+        (wire/verify-envelope expected-token recipient peers
+                              (wire/encode-envelope token sender recipient byte-len msg)))
+  {:by (l/grind-with wire/verify-envelope wire/encode-envelope)})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: Oversized or non-positive frames are rejected and leave state unchanged.
+;; ---------------------------------------------------------------------------
+
+(l/defthm wire-oversized-rejected
+  "Frames with byte-len <= 0 or byte-len > max-frame-bytes (4 MiB) fail
+  verify-envelope and leave RaftState untouched."
+  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
+  (l/given [h-bad (or (<= (:byte-len frame) 0)
+              (< (wire/max-frame-bytes) (:byte-len frame)))]
+    (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
+       (= (wire/dispatch-authenticated state expected-token peers frame) state))
+    {:proof
+   [(l/simp [wire/dispatch-authenticated wire/verify-envelope wire/frame-size-ok? wire/max-frame-bytes
+             Int32/<=-by-value Int32/less-by-value] :at [h-bad :goal])
+    l/grind]}))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: Forged authentication tokens are rejected.
+;; ---------------------------------------------------------------------------
+
+(l/defthm wire-forged-token-rejected
+  "When cluster authentication is enabled (expected-token != 0), any frame with
+  a different token fails verify-envelope and leaves RaftState untouched."
+  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
+  (l/=> (not= expected-token 0)
+        (not= (:token frame) expected-token)
+        (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
+             (= (wire/dispatch-authenticated state expected-token peers frame) state)))
+  {:by (l/grind-with wire/dispatch-authenticated wire/verify-envelope wire/token-ok?)})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: Spoofed or non-member senders are rejected.
+;; ---------------------------------------------------------------------------
+
+(l/defthm wire-spoofed-sender-rejected
+  "Any frame from a non-member or whose envelope sender disagrees with the inner
+  RPC :from field fails verify-envelope and leaves RaftState untouched."
+  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
+  (l/=> (or (= (core/member? peers (:sender frame)) false)
+            (not= (:from (:msg frame)) (:sender frame)))
+        (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
+             (= (wire/dispatch-authenticated state expected-token peers frame) state)))
+  {:by (l/grind-with wire/dispatch-authenticated wire/verify-envelope)})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 5: Misaddressed or spoofed recipients are rejected.
+;; ---------------------------------------------------------------------------
+
+(l/defthm wire-spoofed-recipient-rejected
+  "Any frame whose envelope recipient or inner RPC :to does not match the
+  receiving node's :id fails verify-envelope and leaves RaftState untouched."
+  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
+  (l/=> (or (not= (:recipient frame) (:id state))
+            (not= (:to (:msg frame)) (:id state)))
+        (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
+             (= (wire/dispatch-authenticated state expected-token peers frame) state)))
+  {:by (l/grind-with wire/dispatch-authenticated wire/verify-envelope)})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 6: Arbitrary batch of rejected frames leaves RaftState unchanged.
+;; ---------------------------------------------------------------------------
+
+(defn all-rejected-from? [acc expected-token id peers frames]
+  (reduce (fn [ok f]
+            (and ok (= (wire/verify-envelope expected-token id peers f) false)))
+          acc
+          frames))
+(l/defschema raft.proof.transport-safety/all-rejected-from?
+  [[acc :bool] [expected-token :nat] [id :i32] [peers [:vec :i32]] [frames [:vec WireFrame]]]
+  :bool)
+
+(defn all-rejected-frames? [expected-token id peers frames]
+  (all-rejected-from? true expected-token id peers frames))
+(l/defschema raft.proof.transport-safety/all-rejected-frames?
+  [[expected-token :nat] [id :i32] [peers [:vec :i32]] [frames [:vec WireFrame]]]
+  :bool)
+
+(l/deflemma foldl-all-rejected-false
+  "Once the all-rejected accumulator becomes false, it stays false."
+  [[expected-token :nat] [id :i32] [peers [:vec :i32]] [frames [:vec WireFrame]]]
+  (= (all-rejected-from? false expected-token id peers frames) false)
+  {:proof
+   [(l/induction frames :ih ih
+      [] (l/simp [all-rejected-from?])
+      [hd & tl]
+      [(l/unfold all-rejected-from? :at [ih :goal])
+       (l/simp [List/foldl] :at [ih :goal])
+       (l/exact ih)])]})
+
+(l/deflemma transport-auth-dispatch-safety-lemma
+  "Any sequence of rejected frames leaves RaftState completely unchanged."
+  [[frames [:vec WireFrame]] [state RaftState] [expected-token :nat] [peers [:vec :i32]]]
+  (l/given [h-all (= (all-rejected-frames? expected-token (:id state) peers frames) true)]
+    (= (wire/dispatch-batch state expected-token peers frames) state)
+    {:proof
+   [(l/induction frames :ih ih
+      [] (l/simp [wire/dispatch-batch])
+      [hd & tl]
+      [(l/unfold all-rejected-frames? all-rejected-from? :at h-all)
+       (l/simp [List/foldl] :at h-all)
+       (l/if [h-hd (= (wire/verify-envelope expected-token (:id state) peers hd) false)]
+         [(l/simp [h-hd] :at h-all)
+          (l/have h-tl (= (all-rejected-frames? expected-token (:id state) peers tl) true)
+            :by [(l/unfold all-rejected-frames? all-rejected-from?) (l/exact h-all)])
+          (l/unfold wire/dispatch-batch)
+          (l/simp [List/foldl wire/dispatch-authenticated h-hd])
+          (l/exact (ih h-tl))]
+         [(l/simp :at h-hd)
+          (l/have h-f := (foldl-all-rejected-false expected-token (:id state) peers tl))
+          (l/unfold all-rejected-from? :at h-f)
+          (l/simp :at h-f)
+          (l/simp [h-hd h-f] :at h-all)])])]}))
+
+(l/defthm transport-auth-dispatch-safety
+  "Authenticated transport dispatch safety: any batch of unauthorized, oversized,
+  malformed, or spoofed wire frames leaves RaftState identically unchanged."
+  [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frames [:vec WireFrame]]]
+  (l/given [h-all (all-rejected-frames? expected-token (:id state) peers frames)]
+    (= (wire/dispatch-batch state expected-token peers frames) state)
+    {:proof [(l/exact (transport-auth-dispatch-safety-lemma frames state expected-token peers h-all))]}))
+
+(l/defsearch search-forged-mutant
+  (forged-step-down-claim dispatch-unauth-mutant)
+  {:in {bad-token [0 1 7]}
+   :expect :counterexample})
+
+(l/defsearch search-forged-fixed
+  (forged-step-down-claim wire/dispatch-authenticated)
+  {:in {bad-token [0 1 7]}})
+
+(l/defsearch search-oversized-mutant
+  (oversized-reject-claim verify-unbounded-mutant)
+  {:in {big-len [4194305 8388608]}
+   :expect :counterexample})
+
+(l/defsearch search-oversized-fixed
+  (oversized-reject-claim wire/verify-envelope)
+  {:in {big-len [4194305 8388608]}})

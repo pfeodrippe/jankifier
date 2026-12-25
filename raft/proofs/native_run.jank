@@ -1,0 +1,50 @@
+(ns native-run
+  "jank compiles a call to C++ only when it is first made. So a function that isn't there
+  is found by the first node that needs it: here it is found before."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]))
+
+(def files
+  (mapv (fn [n] (str "src/raft/" n ".jank"))
+        ["bin" "cli" "client" "cluster" "core" "durable" "http_obs" "linearizable" "metrics"
+         "ops" "protocol" "reactor" "rpc" "server" "sm" "storage" "tcp" "tls" "transport" "wire"]))
+
+(defn forms-in [path]
+  (read-string (str "[" (slurp path) "\n]")))
+
+(defn calls
+  "The names of the C++ functions of Raft that `forms` call."
+  [forms]
+  (->> (tree-seq coll? seq forms)
+       (filter symbol?)
+       (map str)
+       (filter (fn [s] (str/starts-with? s "cpp/raft_")))
+       (mapv (fn [s] (subs s 4)))))
+
+(defn native-code
+  "The C++ in `forms`."
+  [forms]
+  (->> forms
+       (filter (fn [f] (and (seq? f) (= 'cpp/raw (first f)))))
+       (map second)
+       (str/join "\n")))
+
+(defn defined
+  "The functions of Raft with a body in the C++ `code`: declaring one isn't enough."
+  [code]
+  (set (map second (re-seq #"(raft_[a-z0-9_]+)\([^;{}()]*\)\s*\{" code))))
+
+(defn missing
+  "The C++ functions that `forms` call and `code` doesn't define."
+  [forms code]
+  (vec (sort (remove (defined code) (set (calls forms))))))
+
+(deftest every-native-function-is-there
+  (let [forms (vec (mapcat forms-in files))]
+    (is (< 50 (count (set (calls forms)))))
+    (is (= [] (missing forms (native-code forms))))))
+
+(deftest one-that-is-not-there-is-named
+  (is (= ["raft_declared" "raft_gone"]
+         (missing '[(cpp/raft_here 1) (cpp/raft_gone) (do (cpp/raft_declared))]
+                  "int raft_declared(); int raft_here(int x) { if (raft_declared()) { return x; } }"))))

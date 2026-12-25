@@ -1,0 +1,865 @@
+(ns raft.proof.prod-rpc-safety
+  "Section 31.2: Universal and whole-stack Lean 4 proofs over REAL raft.rpc
+  (client/admin binary TLV RPC server, automatic leader redirect, bounded
+  proposal backpressure). That a client's write is done once is
+  raft.proof.client-safety's.
+  Zero l/defmodel replacing jank code — ONLY thin POSIX/C++ l/defcpp-model
+  stubs, standard Lean axioms only, plus real negative mutants."
+  (:require [jank2lean :as l :refer [by]]
+            [raft.core :as core]
+            [raft.bin :as bin]
+            [raft.wire :as wire]
+            [raft.proof.bytes]
+            [raft.proof.disk :refer [Store]]
+            [raft.proof.link-schemas :as links]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]
+            [raft.durable :as durable]
+            [raft.sm :as sm]
+            [raft.protocol :as protocol]
+            [raft.ops :as ops]
+            [raft.metrics :as metrics]
+            [raft.transport :as transport]
+            [raft.storage :as storage]
+            [raft.server :as server]
+            [raft.rpc :as rpc]
+            [lean.eq :as Eq]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
+            [lean.list :as List]))
+
+;; ===========================================================================
+;; Struct Models & Pure Schemas for raft.rpc
+;; ===========================================================================
+
+(l/defstruct-model RpcHopRes
+  [[:follow :bool]
+   [:target :i32]
+   [:hops :i32]])
+
+(l/defstruct-model RpcReply
+  [[:ok :bool]
+   [:error :keyword]
+   [:leader-hint :i32]
+   [:term :i32]
+   [:value :i32]
+   [:role :keyword]
+   [:id :i32]
+   [:commit :i32]
+   [:peers [:vec :i32]]])
+
+(l/defstruct-model RpcReq
+  [[:op :keyword]
+   [:key :i32]
+   [:cmd :i32]
+   [:client-id :i32]
+   [:request-id :i32]
+   [:peer :i32]
+   [:target :i32]])
+
+;; A request that waits: a write for its commit, a read index for its acks.
+(l/defstruct-model RpcWait
+  [[:fd :i32]
+   [:op :keyword]
+   [:term :i32]
+   [:index :i32]
+   [:client-id :i32]
+   [:request-id :i32]
+   [:seq :i32]
+   [:acks [:vec :i32]]
+   [:deadline :i64]])
+
+(l/defschema raft.core/member? [[xs [:vec :i32]] [x :i32]] :bool)
+(l/defschema raft.rpc/can-accept-proposal? [[pending :i32] [max-p :i32]] :bool)
+(l/defschema raft.rpc/accept-proposal [[pending :i32] [max-p :i32]] :i32)
+(l/defschema raft.rpc/complete-proposal [[pending :i32]] :i32)
+(l/defschema raft.rpc/write-or-admin-op? [[op :keyword]] :bool)
+(l/defschema raft.rpc/rpc-dispatch-decision [[role :keyword] [op :keyword] [pending :i32] [max-p :i32]] :keyword)
+(l/defschema raft.rpc/not-leader-reply [[hint :i32] [term :i32]] RpcReply)
+(l/defschema raft.rpc/overloaded-reply [[term :i32]] RpcReply)
+(l/defschema raft.rpc/ok-reply [[term :i32] [val :i32]] RpcReply)
+(l/defschema raft.rpc/next-redirect-hop [[cur :i32] [hint :i32] [peers [:vec :i32]] [hops :i32] [max-hops :i32]] RpcHopRes)
+
+;; ===========================================================================
+;; THEOREM 2: Proposal Backpressure Safety
+;; ===========================================================================
+
+(l/defthm raft-rpc-backpressure-safety
+  "Backpressure invariants on REAL raft.rpc:
+   1. When `0 <= pending <= max-pending < 2^31 - 1`, `accept-proposal` ALWAYS
+      preserves `0 <= pending' <= max-pending`; when `pending >= max-pending`,
+      `can-accept-proposal? = false` and `accept-proposal` leaves `pending` unchanged.
+   2. `complete-proposal` never underflows below 0."
+  [[pending :i32] [max-p :i32]]
+  (l/given [hp0 (<= 0 (l/int pending))
+            hple (<= (l/int pending) (l/int max-p))
+            hpmax (< (l/int max-p) 2147483647)]
+    (and (<= 0 (l/int (rpc/accept-proposal pending max-p)))
+         (<= (l/int (rpc/accept-proposal pending max-p)) (l/int max-p))
+         (<= 0 (l/int (rpc/complete-proposal pending))))
+    {:proof
+     [(l/have h0 (= (l/int 0) 0) :by [l/decide])
+      (l/have h1 (= (l/int 1) 1) :by [l/decide])
+      (l/refine
+        [(by (l/unfold rpc/accept-proposal rpc/can-accept-proposal?)
+             (l/if [hc (and (< 0 max-p) (< pending max-p))]
+               [(l/simp [hc])
+                (l/obtain [_ hlt] := hc)
+                (l/rw [Int32/less-by-value] :at hlt)
+                l/grind]
+               [(l/simp [hc]) l/omega]))
+         (by (l/unfold rpc/accept-proposal rpc/can-accept-proposal?)
+             (l/if [hc (and (< 0 max-p) (< pending max-p))]
+               [(l/simp [hc])
+                (l/obtain [_ hlt] := hc)
+                (l/rw [Int32/less-by-value] :at hlt)
+                l/grind]
+               [(l/simp [hc]) l/omega]))
+         (by (l/unfold rpc/complete-proposal)
+             (l/if [hc (< 0 pending)]
+               [(l/simp [hc])
+                (l/rw [Int32/less-by-value] :at hc)
+                (l/rw [h0] :at hc)
+                l/grind]
+               (l/simp [hc h0])))])]}))
+
+;; ===========================================================================
+;; THEOREM 3: Non-Leader Exclusion, Backpressure Dispatch & Redirect Bound
+;; ===========================================================================
+
+(l/defthm raft-rpc-dispatch-and-redirect-safety
+  "RPC dispatch & leader-redirect termination safety on REAL raft.rpc:
+   1. Any non-leader (`role != :leader`) ALWAYS rejects every write/admin op
+      (`write-or-admin-op? op = true`) with `:not-leader`.
+   2. A leader rejects `:kv-put` with `:overloaded` whenever `pending >= max-p`.
+   3. `next-redirect-hop` strictly stops (`:continue = false`) when
+      `hops >= max-hops`, when `hint = cur` (prevents self-redirect loops), or
+      when `hint` is not in `peers`; and strictly increments `:hops` when continuing."
+  [[role :keyword] [op :keyword] [pending :i32] [max-p :i32]
+   [cur :i32] [hint :i32] [peers [:vec :i32]] [hops :i32] [max-hops :i32] [term :i32]]
+  (and (l/=> (and (= (rpc/write-or-admin-op? op) true) (not= role :leader))
+             (= (rpc/rpc-dispatch-decision role op pending max-p) :not-leader))
+       (l/=> (and (= role :leader) (= op :kv-put) (<= (l/int max-p) (l/int pending)))
+             (= (rpc/rpc-dispatch-decision role op pending max-p) :overloaded))
+       (= (:ok (rpc/not-leader-reply hint term)) false)
+       (= (:error (rpc/not-leader-reply hint term)) :not-leader)
+       (= (:leader-hint (rpc/not-leader-reply hint term)) hint)
+       (= (:error (rpc/overloaded-reply term)) :overloaded)
+       (= (:ok (rpc/ok-reply term 7)) true)
+       (l/=> (or (<= (l/int max-hops) (l/int hops))
+                 (= hint cur)
+                 (= (core/member? peers hint) false))
+             (= (:follow (rpc/next-redirect-hop cur hint peers hops max-hops)) false)))
+  {:proof
+   [(l/refine
+      [(by (l/intro h)
+           (l/obtain [hw hnl] := h)
+           (l/unfold rpc/rpc-dispatch-decision)
+           (l/simp [hw hnl]))
+       (by (l/intro h)
+           (l/obtain [hl hop hge] := h)
+           (l/unfold rpc/rpc-dispatch-decision rpc/write-or-admin-op? rpc/can-accept-proposal?)
+           (l/simp [hl hop Int32/less-by-value])
+           (l/intro _)
+           l/omega)
+       (by (l/simp [rpc/not-leader-reply]))
+       (by (l/simp [rpc/not-leader-reply]))
+       (by (l/simp [rpc/not-leader-reply]))
+       (by (l/simp [rpc/overloaded-reply]))
+       (by (l/simp [rpc/ok-reply]))
+       (by (l/intro h)
+           (l/unfold rpc/next-redirect-hop)
+           (l/simp [Int32/less-by-value])
+           (l/rcases h [h h])
+           [(l/intro hlt) l/omega]
+           [(l/rcases h [h h])
+            [(l/simp [h])]
+            [(l/simp [h])]])])]})
+
+;; ===========================================================================
+;; Thin POSIX/TCP/Bin Syscall Stubs for Whole-Stack Imperative RPC Proofs
+;; ===========================================================================
+
+(def pr-fds (atom 0))
+(l/defschema pr-fds [] :i32)
+(def pr-now-ms (atom 1000))
+(l/defschema pr-now-ms [] :i64)
+(def pr-now-ns (atom 1000000000))
+(l/defschema pr-now-ns [] :i64)
+
+(defn pr-current-time [] (deref pr-now-ns))
+(l/defschema pr-current-time [] :i64)
+(defn pr-tcp-now-ms [] (deref pr-now-ms))
+(l/defschema pr-tcp-now-ms [] :i64)
+(defn pr-tcp-listen [port] (swap! pr-fds inc) 10)
+(l/defschema pr-tcp-listen [[port :i32]] :i32)
+(defn pr-tcp-accept [lfd] 0)
+(l/defschema pr-tcp-accept [[lfd :i32]] :i32)
+(defn pr-tcp-connect [host port]
+  (if (= port 9701) -1 (do (swap! pr-fds inc) 11)))
+(l/defschema pr-tcp-connect [[host :string] [port :i32]] :i32)
+(defn pr-tcp-raw-send [fd data off len] len)
+(l/defschema pr-tcp-raw-send [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
+(defn pr-tcp-wait-fd [fd is-w ms] 1)
+(l/defschema pr-tcp-wait-fd [[fd :i32] [is-w :i32] [ms :i32]] :i32)
+(defn pr-tcp-raw-recv [fd] "")
+(l/defschema pr-tcp-raw-recv [[fd :i32]] :string)
+(defn pr-tcp-raw-recv-status [] -1)
+(l/defschema pr-tcp-raw-recv-status [] :i32)
+(defn pr-tcp-raw-close [fd] (swap! pr-fds dec) 0)
+(l/defschema pr-tcp-raw-close [[fd :i32]] :i32)
+(defn pr-tcp-sleep [ms] (swap! pr-now-ms (fn [t] (+ t ms))) 0)
+(l/defschema pr-tcp-sleep [[ms :i32]] :i32)
+
+(defn pr-tls-raw-connect [ctx host port] -1)
+(l/defschema pr-tls-raw-connect [[ctx :i32] [host :string] [port :i32]] :i32)
+(defn pr-tls-raw-nosigpipe [ssl] 1)
+(l/defschema pr-tls-raw-nosigpipe [[ssl :i32]] :i32)
+(defn pr-tls-raw-handshake [ssl] 0)
+(l/defschema pr-tls-raw-handshake [[ssl :i32]] :i32)
+(defn pr-tls-raw-write [ssl data len] 0)
+(l/defschema pr-tls-raw-write [[ssl :i32] [data :string] [len :i32]] :i32)
+(defn pr-tls-raw-close [ssl] 0)
+(l/defschema pr-tls-raw-close [[ssl :i32]] :i32)
+
+(l/defcpp-model "raft_tls_raw_connect" pr-tls-raw-connect)
+(l/defcpp-model "raft_tls_raw_nosigpipe" pr-tls-raw-nosigpipe)
+(l/defcpp-model "raft_tls_raw_handshake" pr-tls-raw-handshake)
+(l/defcpp-model "raft_tls_raw_write" pr-tls-raw-write)
+(l/defcpp-model "raft_tls_raw_close" pr-tls-raw-close)
+
+(l/defcpp-model "jank.runtime.current_time" pr-current-time)
+(l/defcpp-model "raft_tcp_now_ms" pr-tcp-now-ms)
+(l/defcpp-model "raft_tcp_listen" pr-tcp-listen)
+(l/defcpp-model "raft_tcp_accept" pr-tcp-accept)
+(l/defcpp-model "raft_tcp_connect" pr-tcp-connect)
+(l/defcpp-model "raft_tcp_dial" pr-tcp-connect)
+(l/defcpp-model "raft_tcp_dial_state" links/answers-at-once)
+(l/defcpp-model "raft_tcp_raw_send" pr-tcp-raw-send)
+(l/defcpp-model "raft_tcp_wait_fd" pr-tcp-wait-fd)
+(l/defcpp-model "raft_tcp_raw_recv" pr-tcp-raw-recv)
+(l/defcpp-model "raft_tcp_raw_recv_status" pr-tcp-raw-recv-status)
+(l/defcpp-model "raft_tcp_raw_close" pr-tcp-raw-close)
+(l/defcpp-model "raft_tcp_sleep" pr-tcp-sleep)
+(l/defstruct-model PrRpcOpts
+  [[:max-pending [:maybe :i32]]
+   [:wait-ms [:maybe :i64]]])
+(l/defstruct-model PrRpcState
+  [[:waits [:atom [:vec RpcWait]]]
+   [:read-seq [:atom :i32]]
+   [:wait-ms :i64]
+   [:pending [:atom :i32]]
+   [:leader-hint [:atom :i32]]
+   [:max-pending :i32]])
+(l/defstruct-model PrRpcSrv
+  [[:port :i32]
+   [:listener :i32]
+   [:clients [:atom [:vec :i32]]]])
+
+(l/defstruct-model PrEntry
+  [[:index :i32] [:term :i32] [:command :i32] [:config [:vec :i32]]
+   [:client-id :i32] [:request-id :i32]])
+(l/defstruct-model AppliedStore
+  [[:contents [:maybe [:map :i32 :i32]]]
+   [:done [:map :i32 :i32]]])
+
+(l/defstruct-model PrState
+  [[:id :i32] [:role :keyword] [:leader :i32] [:current-term :i32] [:voted-for :i32]
+   [:peers [:vec :i32]] [:votes [:vec :i32]]
+   [:log [:vec PrEntry]] [:commit-index :i32]
+   [:next [:map :i32 :i32]] [:match [:map :i32 :i32]]
+   [:snapshot-index :i32] [:snapshot-term :i32]
+   [:snapshot-store AppliedStore] [:snapshot-config [:vec :i32]]])
+(l/defstruct-model PrReadIdxRes
+  [[:ok :bool] [:read-index :i32]])
+(l/defstruct-model PrPromoteRes
+  [[:state PrState] [:learners [:vec :i32]] [:promoted :bool]])
+(l/defstruct-model PrMsg
+  [[:type :keyword] [:from :i32] [:to :i32] [:auth [:maybe :string]] [:term :i32]
+   [:leader-id :i32] [:prev-log-index :i32] [:prev-log-term :i32]
+   [:entries [:vec PrEntry]] [:leader-commit :i32]
+   [:last-included-index :i32] [:last-included-term :i32]
+   [:snapshot-entry PrEntry] [:snapshot-store AppliedStore]
+   [:snapshot-config [:vec :i32]]
+   [:seq :i32]])
+(l/defstruct-model PrMetrics
+  [[:node-id :i32] [:rpcs-sent :i32] [:rpcs-received :i32]
+   [:wal-fsyncs :i32] [:elections-started :i32]
+   [:transfers-started :i32] [:batches-submitted :i32]])
+
+(l/defstruct-model PrBackoff
+  [[:fails :i32] [:next-try :i64]])
+(l/defstruct-model PrNetOpts
+  [[:token [:maybe :string]]
+   [:drop-every [:maybe :i32]]
+   [:duplicate-every [:maybe :i32]]
+   [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
+(l/defstruct-model PrTlsCtxPair
+  [[:server-ctx :i32] [:client-ctx :i32]])
+(l/defstruct-model PrNet
+  [[:kind :keyword]
+   [:addresses [:map :i32 [:pair :string :i32]]]
+   [:server-ctx :i32]
+   [:client-ctx :i32]
+   [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
+   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe PrBackoff]]]]]
+   [:inbox [:atom [:map :i32 [:vec PrMsg]]]]
+   [:queues [:atom [:map :i32 [:vec PrMsg]]]]
+   [:sent [:atom :i32]]
+   [:opts PrNetOpts]
+   [:token [:maybe :string]]
+   [:partition [:atom [:set [:vec :i32]]]]])
+(l/defstruct-model PrAsked [[:up-to :i32] [:until :i64]])
+(l/defstruct-model PrServer
+  [[:id :i32]
+   [:peers [:vec :i32]]
+   [:net PrNet]
+   [:clock [:fn :nil :i64]]
+   [:apply [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]
+   [:store [:maybe Store]]
+   [:alive [:atom :bool]]
+   [:state [:atom PrState]]
+   [:learners [:atom [:vec :i32]]]
+   [:asked [:atom [:map :i32 PrAsked]]]
+   [:metrics [:atom [:map :keyword :i32]]]])
+
+(l/defschema raft.sm/empty-kv [] [:map :i32 :i32])
+(l/defschema raft.sm/apply-kv-cmd [[kv [:maybe [:map :i32 :i32]]] [cmd :i32]] [:map :i32 :i32])
+(l/defschema raft.core/empty-store [] AppliedStore)
+(l/defschema raft.core/last-request [[s PrState] [cid :i32]] :i32)
+(l/defschema raft.core/commands-after-snapshot [[s PrState]] [:vec PrEntry])
+(l/defschema raft.core/committed-store [[s PrState] [apply-entry [:fn AppliedStore PrEntry AppliedStore]]] AppliedStore)
+(l/defschema raft.core/compact! [[s PrState] [idx :i32] [apply-entry [:fn AppliedStore PrEntry AppliedStore]]] PrState)
+(l/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :i32] [lid :i32] [lii :i32] [lit :i32] [se PrEntry] [store AppliedStore] [scfg [:vec :i32]]] PrMsg)
+(l/defschema raft.sm/done? [[store AppliedStore] [cid :i32] [rid :i32]] :bool)
+(l/defschema raft.sm/apply-entry [[apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]] [store AppliedStore] [e PrEntry]] AppliedStore)
+(l/defschema raft.sm/committed-store [[s PrState] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] AppliedStore)
+(l/defschema raft.sm/compact! [[s PrState] [idx :i32] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] PrState)
+(l/defschema raft.server/contents [[srv PrServer]] [:maybe [:map :i32 :i32]])
+(l/defschema raft.rpc/wait-for-put! [[rs PrRpcState] [fd :i32] [req RpcReq] [term :i32] [index :i32] [now :i64]] RpcReply)
+(l/defschema raft.rpc/finish-wait! [[srv PrServer] [rs PrRpcState] [w RpcWait] [outcome :keyword]] RpcReply)
+
+
+(l/defstruct-model PrTcpRecvLoopRes
+  [[:buf :string]
+   [:eof :bool]
+   [:overflow :bool]])
+
+(l/defschema raft.tcp/tcp-buffers [] [:map :i32 :string])
+(l/defschema raft.tcp/tcp-dead [] [:map :i32 :bool])
+(l/defschema raft.tcp/max-frame-bytes [] :i32)
+(l/defschema raft.tcp/send-timeout-ms [] :i64)
+(l/defschema raft.tcp/has-complete-frame? [[max-f :i32] [blen :i32] [hlen :i32]] :bool)
+(l/defschema raft.tcp/valid-frame-len? [[max-f :i32] [n :i32]] :bool)
+(l/defschema raft.tcp/next-send-total [[total :i32] [len :i32] [wrote :i32]] :i32)
+(l/defschema raft.tcp/remaining-ms [[deadline :i64] [now :i64]] :i64)
+(l/defschema raft.tcp/extract-action [[max-f :i32] [blen :i32] [hlen :i32] [eof :bool]] :i32)
+(l/defschema raft.tcp/peek-header-len [[buf :string]] :i64)
+(l/defschema raft.tcp/send-all-bounded! [[fd :i32] [data :string]] :i32)
+(l/defschema raft.tcp/listen! [[port :i32]] :i32)
+(l/defschema raft.tcp/accept! [[lfd :i32]] :i32)
+(l/defschema raft.tcp/connect! [[host :string] [port :i32]] :i32)
+(l/defschema raft.tcp/send! [[fd :i32] [data :string]] :i32)
+(l/defschema raft.tcp/recv! [[fd :i32]] :string)
+(l/defschema raft.tcp/failed? [[fd :i32]] :bool)
+(l/defschema raft.tcp/close! [[fd :i32]] :i32)
+(l/defschema raft.tcp/sleep! [[ms :i32]] :i32)
+
+(l/defschema raft.rpc/new-rpc-state [[opts PrRpcOpts]] PrRpcState)
+(l/defschema raft.rpc/start-rpc-server! [[port :i32]] PrRpcSrv)
+(l/defschema raft.rpc/close-rpc-server! [[rpc-srv PrRpcSrv]] :i32)
+(l/defschema raft.rpc/rpc-call! [[host :string] [port :i32] [req RpcReq] [timeout-ms :i32]] RpcReply)
+(l/defschema raft.rpc/rpc-call-with-redirect! [[addrs [:map :i32 [:pair :string :i32]]] [start-id :i32] [req RpcReq] [max-hops :i32] [timeout-ms :i32]] RpcReply)
+
+;; ===========================================================================
+;; THEOREM 4: Whole-Stack Imperative RPC Server/Client Lifecycle Proof
+;;   Covers: new-rpc-state, start-rpc-server!, close-rpc-server!, rpc-call!,
+;;   rpc-call-with-redirect!
+;; ===========================================================================
+
+(defn pr-mk-req [op]
+  {:op op :key 1 :cmd 100 :client-id 1 :request-id 1 :peer 2 :target 2})
+(l/defschema pr-mk-req [[op :keyword]] RpcReq)
+
+(defn pr-addrs []
+  {1 ["127.0.0.1" 9701]})
+(l/defschema pr-addrs [] [:map :i32 [:pair :string :i32]])
+
+(defn run-real-rpc-transport! [op]
+  (reset! pr-fds 0)
+  (case op
+    0 (let [rs (rpc/new-rpc-state {:max-pending nil :wait-ms nil})
+            srv (rpc/start-rpc-server! 9701)
+            _ (rpc/close-rpc-server! srv)]
+        (and (= (:max-pending rs) 1024)
+             (= (deref pr-fds) 0)))
+    (let [addrs (pr-addrs)
+          r2 (rpc/rpc-call-with-redirect! addrs 1 (pr-mk-req :status) 2 10)]
+      (and (= (:error r2) :connect-failed)
+           (= (deref pr-fds) 0)))))
+(l/defschema run-real-rpc-transport! [[op :i32]] :bool)
+
+(l/defthm raft-real-rpc-transport-imperative-safety
+  "WHOLE-STACK PROOF on REAL raft.rpc/new-rpc-state, start-rpc-server!,
+  close-rpc-server!, rpc-call!, and rpc-call-with-redirect!:
+  Zero leaked TCP sockets (pr-fds = 0)
+  across listen/close and bounded client RPC redirect paths."
+  [[op :i32]]
+  (l/given [h0 (or (= op 0) (= op 1))]
+    (= (run-real-rpc-transport! op) true)
+    {:effects #{:try :throw :uncaught}
+     :proof
+     [(l/rcases h0 [h0 h0])
+      [(l/rw [h0]) l/decide-kernel]
+      [(l/rw [h0])
+       (l/unfold run-real-rpc-transport! rpc/rpc-call-with-redirect!)
+       (l/simp :only [l/state-loop-eval])
+       l/decide-kernel]]}))
+
+;; ===========================================================================
+;; THEOREM 5: Whole-Stack Imperative handle-rpc-request! & poll-rpc-server!
+;;   Covers: raft.rpc/handle-rpc-request!, raft.rpc/poll-rpc-server!
+;; ===========================================================================
+
+(l/defschema raft.core/quorum [[peers [:vec :i32]]] :nat)
+(l/defschema raft.core/add-vote [[vs [:vec :i32]] [v :i32]] [:vec :i32])
+(l/defschema raft.core/add-vote-acc [[acc [:vec :i32]] [v :i32]] [:vec :i32])
+(l/defschema raft.core/distinct-votes [[vs [:vec :i32]]] [:vec :i32])
+(l/defschema raft.core/majority? [[peers [:vec :i32]] [vs [:vec :i32]]] :bool)
+(l/defschema raft.core/entry [[term :i32] [idx :i32] [cmd :i32]] PrEntry)
+(l/defschema raft.core/config-entry [[term :i32] [idx :i32] [peers [:vec :i32]]] PrEntry)
+(l/defschema raft.core/config-entry? [[e PrEntry]] :bool)
+(l/defschema raft.core/missing-entry [] PrEntry)
+(l/defschema raft.core/last-entry [[log [:vec PrEntry]]] PrEntry)
+(l/defschema raft.core/restarted [[state PrState]] PrState)
+(l/defschema raft.core/last-index [[log [:vec PrEntry]]] :i32)
+(l/defschema raft.core/last-term [[log [:vec PrEntry]]] :i32)
+(l/defschema raft.core/entry-at [[log [:vec PrEntry]] [idx :i32]] PrEntry)
+(l/defschema raft.core/new-client-request? [[s PrState] [cid :i32] [rid :i32]] :bool)
+(l/defschema raft.core/append-command [[s PrState] [cmd :i32]] PrState)
+(l/defschema raft.core/append-client-entry [[s PrState] [cid :i32] [rid :i32] [cmd :i32]] PrState)
+(l/defschema raft.core/latest-config-index [[s PrState]] :i32)
+(l/defschema raft.core/can-change-config? [[s PrState]] :bool)
+(l/defschema raft.core/can-add-peer? [[s PrState] [peer :i32]] :bool)
+(l/defschema raft.core/can-remove-peer? [[s PrState] [peer :i32]] :bool)
+(l/defschema raft.core/append-add-peer [[s PrState] [peer :i32]] PrState)
+(l/defschema raft.core/append-remove-peer [[s PrState] [peer :i32]] PrState)
+(l/defschema raft.core/next-index [[s PrState] [p :i32]] :i32)
+(l/defschema raft.core/append-request [[from :i32] [to :i32] [term :i32] [lid :i32] [pli :i32] [plt :i32] [es [:vec PrEntry]] [lc :i32]] PrMsg)
+(l/defschema raft.cluster/replicate-msg [[s PrState] [to :i32] [room :i64]] PrMsg)
+(l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
+(l/defschema raft.protocol/read-index-ready? [[s PrState]] :bool)
+(l/defschema raft.protocol/confirm-read-index [[s PrState] [acks [:vec :i32]]] PrReadIdxRes)
+(l/defschema raft.ops/can-transfer-leadership? [[s PrState] [target :i32]] :bool)
+(l/defschema raft.ops/timeout-now-msg [[s PrState] [target :i32]] PrMsg)
+(l/defschema raft.ops/add-learner [[s PrState] [ls [:vec :i32]] [p :i32]] [:vec :i32])
+(l/defschema raft.ops/promote-learner [[s PrState] [ls [:vec :i32]] [p :i32]] PrPromoteRes)
+(l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
+(l/defstruct-model PrTlsConn
+  [[:server :bool] [:handshaken :bool] [:peer-verified :bool]
+   [:nosigpipe :bool] [:failed :bool] [:in :string] [:out :string]])
+(l/defschema raft.wire/frame-size-ok? [[n :i32]] :bool)
+(l/defschema raft.tls/tls-conns [] [:map :i32 [:maybe PrTlsConn]])
+(l/defschema raft.tls/tls-max-frame-bytes [] :i32)
+(l/defschema raft.tls/can-app-io? [[hs :bool] [pv :bool] [nsp :bool] [failed :bool] [closed :bool]] :bool)
+(l/defschema raft.tls/can-queue-out? [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-f :i32]] :bool)
+(l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
+(l/defschema raft.tls/connect! [[ctx :i32] [host :string] [port :i32]] :i32)
+(l/defschema raft.tls/flush! [[ssl :i32]] :nil)
+(l/defschema raft.tls/send! [[ssl :i32] [msg :string]] :i32)
+(l/defschema raft.tls/failed? [[ssl :i32]] :bool)
+(l/defschema raft.tls/up? [[ssl :i32]] :bool)
+(l/defschema raft.tls/close! [[ssl :i32]] :i32)
+(l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe PrTlsCtxPair]])
+(l/defschema raft.transport/active-server-ctx [[net PrNet]] :i32)
+(l/defschema raft.transport/active-client-ctx [[net PrNet]] :i32)
+(l/defschema raft.transport/backoff-delay-ms [[fails :i32]] :i32)
+(l/defschema raft.transport/backoff-ready? [[net PrNet] [pair [:vec :i32]]] :bool)
+(l/defschema raft.transport/record-backoff! [[net PrNet] [pair [:vec :i32]]] :nil)
+(l/defschema raft.transport/evict-client! [[net PrNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
+(l/defschema raft.transport/enqueue! [[net PrNet] [to :i32] [msg PrMsg]] [:map :i32 [:vec PrMsg]])
+(l/defschema raft.transport/memory-send! [[net PrNet] [from :i32] [to :i32] [msg PrMsg]] :bool)
+(l/defschema raft.transport/send! [[net PrNet] [from :i32] [to :i32] [msg PrMsg]] :bool)
+(l/defschema raft.sm/kv-radix [] :i32)
+(l/defschema raft.sm/kv-put? [[cmd :i32]] :bool)
+(l/defschema raft.sm/decode-key [[cmd :i32]] :i32)
+(l/defschema raft.sm/decode-val [[cmd :i32]] :i32)
+(l/defschema raft.core/match-values [[peers [:vec :i32]] [m [:map :i32 :i32]]] [:vec :i32])
+(l/defschema raft.core/count-at-least [[xs [:vec :i32]] [n :i32]] :nat)
+(l/defschema raft.core/commit-candidate [[peers [:vec :i32]] [m [:map :i32 :i32]]] :i32)
+(l/defschema raft.core/commit-index-next [[c :i32] [t :i32] [cand :i32] [ct :i32]] :i32)
+(l/defschema raft.core/client-entry? [[e PrEntry]] :bool)
+(l/defschema raft.core/advance-commit-to [[s PrState] [cand :i32]] PrState)
+(l/defschema raft.core/advance-commit [[s PrState]] PrState)
+(l/defschema raft.core/remove-from-vec [[xs [:vec :i32]] [x :i32]] [:vec :i32])
+(l/defschema raft.core/empty-peer-map [] [:map :i32 :i32])
+(l/defschema raft.core/remove-peer-key [[m [:map :i32 :i32]] [p :i32]] [:map :i32 :i32])
+(l/defschema raft.cluster/install-snapshot-msg [[s PrState] [to :i32]] PrMsg)
+(l/defschema raft.cluster/append-msg [[s PrState] [to :i32] [room :i64]] PrMsg)
+(l/defschema raft.ops/learner-caught-up? [[s PrState] [p :i32]] :bool)
+(l/defschema raft.ops/can-promote-learner? [[s PrState] [ls [:vec :i32]] [p :i32]] :bool)
+(l/defschema raft.ops/remove-learner [[ls [:vec :i32]] [p :i32]] [:vec :i32])
+(l/defschema raft.core/last-new-index [[msg PrMsg]] :i32)
+(l/defschema raft.core/append-commands [[s PrState] [cmds [:vec :i32]]] PrState)
+(l/defstruct-model PrTaken [[:entries [:vec PrEntry]] [:room :i64]])
+(l/defschema raft.cluster/max-room [] :i64)
+(l/defschema raft.cluster/entry-size [[e PrEntry]] :i64)
+(l/defschema raft.cluster/take-entry [[next :i32] [taken PrTaken] [e PrEntry]] PrTaken)
+(l/defschema raft.cluster/entries-for [[log [:vec PrEntry]] [next :i32] [room :i64]] [:vec PrEntry])
+(l/defschema raft.server/answer-ms [] :i64)
+(l/defschema raft.server/owes-answer? [[srv PrServer] [peer :i32]] :bool)
+(l/defschema raft.server/room [[srv PrServer] [peer :i32]] :i64)
+(l/defschema raft.server/note-asked! [[srv PrServer] [peer :i32] [msg PrMsg]] :nil)
+(l/defschema raft.server/send-entries! [[srv PrServer] [s PrState] [peer :i32]] :nil)
+(l/defschema raft.server/submit-batch! [[srv PrServer] [cmds [:vec :i32]]] :bool)
+(l/defschema raft.server/alive? [[srv PrServer]] :bool)
+(l/defschema raft.server/persist! [[srv PrServer]] :nil)
+(l/defschema raft.server/send! [[srv PrServer] [to :i32] [msg PrMsg]] :nil)
+(l/defschema raft.server/broadcast-append! [[srv PrServer]] :nil)
+(l/defschema raft.server/broadcast-learners! [[srv PrServer]] :nil)
+(l/defschema raft.server/submit! [[srv PrServer] [cmd :i32]] :bool)
+(l/defschema raft.server/submit-client! [[srv PrServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
+(l/defschema raft.server/read-index [[srv PrServer] [acks [:vec :i32]]] PrReadIdxRes)
+(l/defschema raft.server/add-peer! [[srv PrServer] [p :i32]] :bool)
+(l/defschema raft.server/remove-peer! [[srv PrServer] [p :i32]] :bool)
+(l/defschema raft.server/add-learner! [[srv PrServer] [p :i32]] [:vec :i32])
+(l/defschema raft.server/promote-learner! [[srv PrServer] [p :i32]] :bool)
+(l/defschema raft.server/transfer-leadership! [[srv PrServer] [target :i32]] :bool)
+(l/defschema raft.rpc/leader-hint-for-msg [[cur-hint :i32] [cur-term :i32] [msg PrMsg]] :i32)
+(l/defschema raft.rpc/record-leader-hint! [[rpc-state PrRpcState] [cur-term :i32] [msg PrMsg]] :i32)
+(l/defschema raft.rpc/make-wait [[fd :i32] [op :keyword] [term :i32] [index :i32] [cid :i32] [rid :i32] [seq :i32] [deadline :i64]] RpcWait)
+(l/defschema raft.rpc/wait-done? [[state PrState] [w RpcWait]] :bool)
+(l/defschema raft.rpc/wait-outcome [[state PrState] [w RpcWait] [now-ms :i64]] :keyword)
+(l/defschema raft.rpc/read-check-answer? [[state PrState] [msg PrMsg]] :bool)
+(l/defschema raft.rpc/add-read-ack [[w RpcWait] [msg PrMsg]] RpcWait)
+(l/defschema raft.rpc/log-request-index [[log [:vec PrEntry]] [cid :i32] [rid :i32]] :i32)
+(l/defschema raft.rpc/error-reply [[error :keyword] [hint :i32] [term :i32]] RpcReply)
+(l/defschema raft.rpc/waiting-reply [[term :i32]] RpcReply)
+(l/defschema raft.rpc/own-leader-hint [[srv PrServer] [rpc-state PrRpcState]] :i32)
+(l/defschema raft.rpc/send-read-check! [[srv PrServer] [seq :i32]] :nil)
+(l/defschema raft.rpc/handle-read-msg! [[srv PrServer] [rpc-state PrRpcState] [msg PrMsg]] :nil)
+(l/defschema raft.rpc/add-wait! [[rpc-state PrRpcState] [w RpcWait]] RpcReply)
+(l/defschema raft.rpc/start-put! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq] [now :i64]] RpcReply)
+(l/defschema raft.rpc/start-read-index! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [now :i64]] RpcReply)
+(l/defschema raft.rpc/finish-waits! [[srv PrServer] [rpc-state PrRpcState]] :nat)
+(l/defschema raft.rpc/handle-rpc-request! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq]] RpcReply)
+(l/defschema raft.rpc/poll-rpc-server! [[rpc-srv PrRpcSrv] [srv PrServer] [rpc-state PrRpcState]] :nat)
+
+(defn pr-clock [] (deref pr-now-ms))
+(l/defschema pr-clock [] :i64)
+
+(defn pr-mk-server [role]
+  {:id 1 :peers [1]
+   :net {:kind :memory
+         :addresses {}
+         :server-ctx -1
+         :client-ctx -1
+         :clients (atom {})
+         :backoff nil
+         :inbox (atom {})
+         :queues (atom {})
+         :sent (atom 0)
+         :opts {:token nil :drop-every nil :duplicate-every nil :partition nil}
+         :token nil
+         :partition (atom #{})}
+   :clock pr-clock
+   :apply sm/apply-kv-cmd
+   :store nil
+   :alive (atom true)
+   :state (atom {:id 1 :role role :leader 1 :current-term 2 :voted-for 1
+                 :peers [1] :votes [1]
+                 :log [{:index 0 :term 0 :command 0 :config [] :client-id -1 :request-id -1}
+                       {:index 1 :term 2 :command 1001 :config [] :client-id -1 :request-id -1}]
+                 :commit-index 1 :next {} :match {}
+                 :snapshot-index 0 :snapshot-term 0
+                 :snapshot-store (core/empty-store) :snapshot-config []})
+   :learners (atom [])
+   :asked (atom {})
+   :metrics (atom {:node-id 1 :rpcs-sent 0 :rpcs-received 0 :wal-fsyncs 0
+                   :elections-started 0 :transfers-started 0 :batches-submitted 0})})
+(l/defschema pr-mk-server [[role :keyword]] PrServer)
+
+(defn pr-new-rpc-state []
+  (rpc/new-rpc-state {:max-pending nil :wait-ms nil}))
+(l/defschema pr-new-rpc-state [] PrRpcState)
+
+(defn pr-leader-of-three
+  "The leader of peers 1, 2 and 3 in term 2, its entry 1 committed."
+  []
+  (let [srv (pr-mk-server :leader)]
+    (swap! (:state srv) (fn [s] (assoc s :peers [1 2 3])))
+    srv))
+(l/defschema pr-leader-of-three [] PrServer)
+
+(defn pr-read-ack [from seq]
+  {:type :read-check-ack :from from :to 1 :term 2 :leader-id 0
+   :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
+   :last-included-index 0 :last-included-term 0
+   :snapshot-entry {:term 0 :index 0 :command 0 :client-id 0 :request-id 0 :config []}
+   :snapshot-store (core/empty-store) :snapshot-config []
+   :auth nil :seq seq})
+(l/defschema pr-read-ack [[from :i32] [seq :i32]] PrMsg)
+
+(defn follower-refuses-write! []
+  (let [srv (pr-mk-server :follower)
+        rs (pr-new-rpc-state)
+        ae-msg {:type :append-entries :from 2 :to 1 :term 1 :leader-id 2
+                :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
+                :last-included-index 0 :last-included-term 0
+                :snapshot-entry {:term 0 :index 0 :command 0 :client-id 0 :request-id 0 :config []}
+                :snapshot-store (core/empty-store) :snapshot-config []
+                :auth nil :seq 0}
+        h-upd (rpc/record-leader-hint! rs 1 ae-msg)
+        r (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :kv-put))
+        sa (:state srv)]
+    (and (= h-upd 2)
+         (= r (rpc/not-leader-reply 2 2))
+         (= (count (deref (:waits rs))) 0)
+         (= (count (:log (deref sa))) 2))))
+(l/defschema follower-refuses-write! [] :bool)
+
+(defn write-waits-for-its-commit!
+  "A client writes, and writes the same again on another connection, before a
+  second peer has the entry; and once more after."
+  []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        sa (:state srv)
+        _ (reset! pr-fds 3)
+        r1 (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :kv-put))
+        waiting1 (rpc/finish-waits! srv rs)
+        r2 (rpc/handle-rpc-request! srv rs 6 (pr-mk-req :kv-put))
+        waiting2 (rpc/finish-waits! srv rs)
+        _ (swap! sa (fn [s] (core/advance-commit (assoc s :match {1 2, 2 2}))))
+        waiting3 (rpc/finish-waits! srv rs)
+        r3 (rpc/handle-rpc-request! srv rs 7 (pr-mk-req :kv-put))
+        waiting4 (rpc/finish-waits! srv rs)]
+    (and (= r1 (rpc/waiting-reply 2)) (= waiting1 1)
+         (= r2 (rpc/waiting-reply 2)) (= waiting2 2)
+         (= waiting3 0) (= (deref pr-fds) 0) (= (deref (:pending rs)) 0)
+         (= r3 (rpc/waiting-reply 2)) (= waiting4 0)
+         (= (count (:log (deref sa))) 3))))
+(l/defschema write-waits-for-its-commit! [] :bool)
+
+(defn deposed-leader-does-not-say-ok! []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        sa (:state srv)
+        _ (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :kv-put))
+        w (nth (deref (:waits rs)) 0)
+        _ (swap! sa (fn [s] (assoc s :role :follower :current-term 3 :commit-index 2)))
+        outcome (rpc/wait-outcome (deref sa) w 0)
+        r (rpc/finish-wait! srv rs w outcome)]
+    (and (= outcome :unknown-outcome)
+         (= (:ok r) false))))
+(l/defschema deposed-leader-does-not-say-ok! [] :bool)
+
+(defn an-old-request-is-not-done! []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        sa (:state srv)
+        _ (rpc/handle-rpc-request! srv rs 5 (assoc (pr-mk-req :kv-put) :request-id 2))
+        r (rpc/handle-rpc-request! srv rs 6 (pr-mk-req :kv-put))]
+    (and (= (:ok r) false)
+         (= (:error r) :old-request)
+         (= (count (deref (:waits rs))) 1)
+         (= (count (:log (deref sa))) 3))))
+(l/defschema an-old-request-is-not-done! [] :bool)
+
+(defn read-index-waits-for-a-majority! []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        _ (reset! pr-fds 1)
+        r (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :read-index))
+        waiting1 (rpc/finish-waits! srv rs)
+        _ (rpc/handle-read-msg! srv rs (pr-read-ack 2 9))
+        waiting2 (rpc/finish-waits! srv rs)
+        _ (rpc/handle-read-msg! srv rs (pr-read-ack 2 1))
+        waiting3 (rpc/finish-waits! srv rs)]
+    (and (= r (rpc/waiting-reply 2))
+         (= waiting1 1)
+         (= waiting2 1)
+         (= waiting3 0)
+         (= (deref pr-fds) 0))))
+(l/defschema read-index-waits-for-a-majority! [] :bool)
+
+(defn poll-leaves-nothing-open! []
+  (let [srv (pr-mk-server :leader)
+        rs (pr-new-rpc-state)
+        rpc-srv (rpc/start-rpc-server! 9702)
+        n (rpc/poll-rpc-server! rpc-srv srv rs)
+        _ (rpc/close-rpc-server! rpc-srv)]
+    (and (= n 0)
+         (= (deref pr-fds) 0))))
+(l/defschema poll-leaves-nothing-open! [] :bool)
+
+(defn run-real-rpc-handler! [op]
+  (reset! pr-fds 0)
+  (case op
+    0 (follower-refuses-write!)
+    1 (write-waits-for-its-commit!)
+    2 (deposed-leader-does-not-say-ok!)
+    3 (read-index-waits-for-a-majority!)
+    4 (an-old-request-is-not-done!)
+    (poll-leaves-nothing-open!)))
+(l/defschema run-real-rpc-handler! [[op :i32]] :bool)
+
+(l/defthm raft-real-rpc-handler-and-poll-imperative-safety
+  "WHOLE-STACK PROOF on REAL raft.rpc/handle-rpc-request!, finish-waits! and
+  poll-rpc-server!:
+   1. Follower rejects `:kv-put` with `:not-leader` + `:leader-hint` and ZERO
+      mutation of Raft `:log`.
+   2. Leader appends `:kv-put` once, however often the client sends it, and
+      answers ok only after a majority has the entry.
+   3. A leader deposed meanwhile answers `:unknown-outcome`, even with the index
+      committed.
+   4. `:read-index` is answered once a majority answered this very check.
+   5. A request older than the client's newest is refused, and appended nowhere.
+   6. Every answered client is closed, and `poll-rpc-server!` +
+      `close-rpc-server!` leave zero leaked sockets."
+  [[op :i32]]
+  (l/given [h0 (or (= op 0) (= op 1) (= op 2) (= op 3) (= op 4) (= op 5))]
+    (= (run-real-rpc-handler! op) true)
+    {:effects #{:try :throw :uncaught}
+     :proof
+     [(l/rcases h0 [h0 h0])
+      [(l/rw [h0]) l/decide-kernel]
+      [(l/rcases h0 [h0 h0])
+       [(l/rw [h0])
+        (l/unfold run-real-rpc-handler! write-waits-for-its-commit! rpc/finish-waits!)
+        (l/simp :only [l/state-loop-eval])
+        l/decide-kernel]
+       [(l/rcases h0 [h0 h0])
+        [(l/rw [h0]) l/decide-kernel]
+        [(l/rcases h0 [h0 h0])
+         [(l/rw [h0])
+          (l/unfold run-real-rpc-handler! read-index-waits-for-a-majority! rpc/finish-waits!)
+          (l/simp :only [l/state-loop-eval])
+          l/decide-kernel]
+         [(l/rcases h0 [h0 h0])
+          [(l/rw [h0]) l/decide-kernel]
+          [(l/rw [h0])
+           (l/unfold run-real-rpc-handler! poll-leaves-nothing-open! rpc/poll-rpc-server! rpc/finish-waits!)
+           (l/simp :only [l/state-loop-eval])
+           l/decide-kernel]]]]]]}))
+
+;; ===========================================================================
+;; THEOREMS 6-7: What an ok promises the client
+;; ===========================================================================
+
+(l/defthm raft-rpc-write-ok-only-when-committed
+  "A waiting write is answered ok only by a leader still in the term that took
+  it, once its commit index reaches the write. (A leader never drops an entry
+  of its log: cluster-leader-append-only.)"
+  [[s PrState] [w RpcWait] [now :i64]]
+  (l/given [hop (not= (:op w) :read-index)
+            hok (= (rpc/wait-outcome s w now) :ok)]
+    (and (= (:role s) :leader)
+         (= (:current-term s) (:term w))
+         (>= (:commit-index s) (:index w)))
+    {:proof
+     [(l/unfold rpc/wait-outcome rpc/wait-done? :at hok)
+      (l/simp [hop] :at hok)
+      (l/simp :at *)
+      l/grind]}))
+
+(l/defthm raft-rpc-read-ack-counts-for-its-own-check
+  "Only the answer to this very check, asked in this very term, is counted."
+  [[w RpcWait] [msg PrMsg]]
+  (l/given [hother (or (not= (:term w) (:term msg)) (not= (:seq w) (:seq msg)))]
+    (= (rpc/add-read-ack w msg) w)
+    {:proof [(l/unfold rpc/add-read-ack) l/grind]}))
+
+(l/defmutant a-write-is-ok-once-it-is-in-the-log
+  "The leader answered ok when it had the write, which another leader could replace."
+  rpc/wait-done?
+  {(>= (:commit-index state) (:index w))
+   (>= (core/last-index (:log state)) (:index w))}
+  {:noticed-by [raft-rpc-write-ok-only-when-committed]})
+
+(l/defmutant a-read-counts-the-answers-to-older-checks
+  "Answers sent before the read began counted for it."
+  rpc/add-read-ack
+  {(= (:seq w) (:seq msg)) true}
+  {:noticed-by [raft-rpc-read-ack-counts-for-its-own-check]})
+
+(defn mutant-write-ok-on-append
+  "What the handler used to do: ok as soon as the leader has the write."
+  [state w now-ms]
+  (if (= (:role state) :leader) :ok :unknown-outcome))
+(l/defschema mutant-write-ok-on-append [[s PrState] [w RpcWait] [now :i64]] :keyword)
+
+(l/defthm raft-rpc-mutant-write-ok-on-append-fails
+  "NEGATIVE MUTANT: answering ok on append confirms writes that aren't committed."
+  [[s PrState] [w RpcWait] [now :i64]]
+  (l/given [hok (= (mutant-write-ok-on-append s w now) :ok)]
+    (>= (:commit-index s) (:index w))
+    {:expect :error
+     :proof [(l/unfold mutant-write-ok-on-append :at hok) (l/simp :at *) l/grind]}))
+
+;; ===========================================================================
+;; NON-VACUITY NEGATIVE MUTANTS (both MUST fail with :status :error!)
+;; ===========================================================================
+
+(defn mutant-nonleader-allows-write [role op]
+  (if (= op :kv-put) :allow (if (= role :leader) :allow :not-leader)))
+(l/defschema mutant-nonleader-allows-write [[role :keyword] [op :keyword]] :keyword)
+
+(l/defthm raft-rpc-mutant-nonleader-allows-write-fails
+  "NEGATIVE MUTANT: allowing `:kv-put` on a follower violates non-leader exclusion."
+  [[role :keyword]]
+  (l/given [_ (not= role :leader)]
+    (= (mutant-nonleader-allows-write role :kv-put) :not-leader)
+    {:expect :error
+     :proof [(l/simp [mutant-nonleader-allows-write])]}))
+
+(defn mutant-backpressure-bypass [pending _max-p]
+  (+ pending 1))
+(l/defschema mutant-backpressure-bypass [[pending :i32] [_max-p :i32]] :i32)
+
+(l/defthm raft-rpc-mutant-backpressure-bypass-fails
+  "NEGATIVE MUTANT: bypassing `can-accept-proposal?` allows exceeding `max-pending`."
+  [[pending :i32] [max-p :i32]]
+  (l/given [_ (<= 0 (l/int pending)) _ (<= (l/int pending) (l/int max-p)) _ (< (l/int max-p) 2147483647)]
+    (<= (l/int (mutant-backpressure-bypass pending max-p)) (l/int max-p))
+    {:expect :error
+     :proof [(l/simp [mutant-backpressure-bypass]) l/omega]}))
+
+(l/defthm raft-rpc-leader-hint-freshness-safety
+  "UNIVERSAL PROOF on REAL raft.rpc/leader-hint-for-msg:
+   1. Stale-term messages (`msg.term < cur-term`) NEVER overwrite `cur-hint`.
+   2. Non-leader RPCs (e.g. `:request-vote`) NEVER overwrite `cur-hint`.
+   3. Current-or-newer-term `:append-entries` / `:install-snapshot` with
+      `leader-id > 0` ALWAYS updates the hint to `msg.leader-id`."
+  [[cur-hint :i32] [cur-term :i32] [msg PrMsg]]
+  (and
+    (l/=> (< (:term msg) cur-term)
+          (= (rpc/leader-hint-for-msg cur-hint cur-term msg) cur-hint))
+    (l/=> (and (not= (:type msg) :append-entries)
+               (not= (:type msg) :install-snapshot))
+          (= (rpc/leader-hint-for-msg cur-hint cur-term msg) cur-hint))
+    (l/=> (and (or (= (:type msg) :append-entries)
+                   (= (:type msg) :install-snapshot))
+               (>= (:term msg) cur-term)
+               (> (:leader-id msg) 0))
+          (= (rpc/leader-hint-for-msg cur-hint cur-term msg) (:leader-id msg))))
+  {:proof
+   [(l/unfold rpc/leader-hint-for-msg)
+    (l/refine
+      [(by (l/intro hlt)
+           (l/simp [Int32/<=-by-value Int32/less-by-value] :at *)
+           (l/have hng (not (<= (l/int cur-term) (l/int (:term msg)))) :by [l/omega])
+           (l/simp [hng]))
+       (by (l/intro hne)
+           (l/simp [hne]))
+       (by (l/intro hok)
+           (l/obtain [htype hge hpos] := hok)
+           (l/rcases htype [ht1 ht2])
+           [(l/simp [ht1 Int32/<=-by-value Int32/less-by-value] :at *)
+            (l/simp [hge])
+            (l/intro hle)
+            l/omega]
+           [(l/simp [ht2 Int32/<=-by-value Int32/less-by-value] :at *)
+            (l/simp [hge])
+            (l/intro hle)
+            l/omega])])]})

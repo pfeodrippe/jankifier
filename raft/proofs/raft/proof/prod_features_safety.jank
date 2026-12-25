@@ -1,0 +1,290 @@
+(ns raft.proof.prod-features-safety
+  "Formal verification of production Raft protocol extensions (raft.protocol)
+  and deterministic KV state machine (raft.sm), proved in jank2lean over the
+  real code:
+  - PreVote safety (Ongaro PhD §9.6): handle-pre-vote NEVER advances
+    :current-term, mutates :voted-for, or changes :role/:log
+    (prevote-preserves-term-and-vote).
+  - PreVote liveness: on a healthy 3-node cluster, a member starting PreVote
+    and receiving a peer grant wins the pre-election and enters a real election
+    at term+1 voted for itself (prevote-liveness).
+  - ReadIndex safety (Ongaro PhD §6.4): any confirmed ReadIndex guarantees the
+    node is :leader, read-index = :commit-index >= 1, the entry at read-index
+    belongs to :current-term, and a majority of :peers confirmed leadership
+    (read-index-requires-current-term-commit).
+  - KV state machine put/get round-trip & isolation (kv-sm-put-get-roundtrip)
+    and prefix determinism across committed command logs (kv-sm-prefix-determinism).
+  - Includes Lean-side l/search! mutant checks for disruptive PreVote term bumps
+    and unsafe ReadIndex without a current-term commit."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.protocol :as proto]
+            [raft.sm :as sm]
+            [raft.proof.model :refer [Entry Message PreVoteState RaftState VoteResult]]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.core :refer [Bool if-holds if-fails ite-false ite-true rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; Model structs and schemas for raft.protocol and raft.sm.
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model ReadIndexResult
+  [[:ok :bool]
+   [:read-index :i32]
+   [:term :nat]])
+
+(l/defschema raft.protocol/pre-vote-request [[state RaftState] [peer :i32]] Message)
+(l/defschema raft.protocol/reply-pre-vote [[from :i32] [to :i32] [term :nat] [granted :bool]] Message)
+(l/defschema raft.protocol/pre-vote-grant-condition? [[state RaftState] [msg Message]] :bool)
+(l/defschema raft.protocol/handle-pre-vote [[state RaftState] [msg Message]] VoteResult)
+(l/defschema raft.protocol/empty-pre-vote [] PreVoteState)
+(l/defschema raft.protocol/start-pre-vote [[state RaftState]] PreVoteState)
+(l/defschema raft.protocol/record-pre-vote [[state RaftState] [pv PreVoteState] [msg Message]] PreVoteState)
+(l/defschema raft.protocol/pre-vote-won? [[state RaftState] [pv PreVoteState]] :bool)
+(l/defschema raft.protocol/promote-from-prevote [[state RaftState] [pv PreVoteState]] RaftState)
+
+(l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
+(l/defschema raft.protocol/read-index-ready? [[state RaftState]] :bool)
+(l/defschema raft.protocol/confirm-read-index [[state RaftState] [acks [:vec :i32]]] ReadIndexResult)
+
+(l/defschema raft.sm/kv-radix [] :nat)
+(l/defschema raft.sm/empty-kv [] [:map :nat :nat])
+(l/defschema raft.sm/encode-put [[k :nat] [v :nat]] :nat)
+(l/defschema raft.sm/kv-put? [[cmd :nat]] :bool)
+(l/defschema raft.sm/decode-key [[cmd :nat]] :nat)
+(l/defschema raft.sm/decode-val [[cmd :nat]] :nat)
+(l/defschema raft.sm/apply-kv-cmd [[kv [:maybe [:map :nat :nat]]] [cmd :nat]] [:map :nat :nat])
+(l/defschema raft.sm/replay-kv [[cmds [:vec :nat]]] [:map :nat :nat])
+(l/defschema raft.sm/kv-get [[kv [:map :nat :nat]] [k :nat]] :nat)
+;; ---------------------------------------------------------------------------
+;; Lean-side search demonstrations: PreVote & ReadIndex pre-fix mutants.
+;; ---------------------------------------------------------------------------
+
+(defn handle-prevote-disruptive-mutant [state msg]
+  (let [s2 (if (> (:term msg) (:current-term state))
+             (core/step-down state (:term msg))
+             state)]
+    {:state s2
+     :reply (proto/reply-pre-vote (:id s2) (:from msg) (:current-term s2)
+                                  (proto/pre-vote-grant-condition? s2 msg))}))
+(l/defschema raft.proof.prod-features-safety/handle-prevote-disruptive-mutant
+  [[state RaftState] [msg Message]] VoteResult)
+
+(defn confirm-read-index-unguarded-mutant [state acks]
+  (if (and (= (:role state) :leader)
+           (core/majority? (:peers state) (core/add-vote acks (:id state))))
+    {:ok true :read-index (:commit-index state) :term (:current-term state)}
+    {:ok false :read-index 0 :term (:current-term state)}))
+(l/defschema raft.proof.prod-features-safety/confirm-read-index-unguarded-mutant
+  [[state RaftState] [acks [:vec :i32]]] ReadIndexResult)
+
+(defn active-leader-t1 []
+  (core/become-leader (core/become-candidate (core/new-state 1 [1 2 3]))))
+(l/defschema raft.proof.prod-features-safety/active-leader-t1 [] RaftState)
+
+(defn disruptive-prevote-msg [hi-term]
+  {:type :pre-vote :from 3 :to 1 :term hi-term :candidate-id 3 :last-log-index 0 :last-log-term 0})
+(l/defschema raft.proof.prod-features-safety/disruptive-prevote-msg [[hi-term :nat]] Message)
+
+(l/defclaim prevote-non-disruptive-claim [handler] [[hi-term :nat]]
+  (l/=> (< 1 hi-term)
+        (= (:current-term (:state (handler (active-leader-t1) (disruptive-prevote-msg hi-term)))) 1)))
+
+;; A newly elected leader with no current-term commit yet (commit-index = 0).
+(l/defclaim readindex-guarded-claim [confirm-fn] [[peer :i32]]
+  (l/=> (= peer 2)
+        (= (:ok (confirm-fn (active-leader-t1) [peer])) false)))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: PreVote preserves term, voted-for, role, and entire RaftState.
+;; ---------------------------------------------------------------------------
+
+(l/defthm prevote-preserves-term-and-vote
+  "Ongaro PhD §9.6 PreVote safety: handling any PreVote request never mutates
+  RaftState, never advances :current-term, never alters :voted-for, and never
+  forces a leader to step down."
+  [[state RaftState] [msg Message]]
+  (and (= (:state (proto/handle-pre-vote state msg)) state)
+       (l/same-fields (:state (proto/handle-pre-vote state msg)) state
+         [:current-term :voted-for :role])))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: PreVote liveness on a healthy 3-node cluster.
+;; ---------------------------------------------------------------------------
+
+(defn prevote-3node-run [cand-id voter-id]
+  (let [s-cand (core/new-state cand-id [1 2 3])
+        s-voter (core/new-state voter-id [1 2 3])
+        pv0 (proto/start-pre-vote s-cand)
+        req (proto/pre-vote-request s-cand voter-id)
+        resp (:reply (proto/handle-pre-vote s-voter req))
+        pv1 (proto/record-pre-vote s-cand pv0 resp)]
+    (proto/promote-from-prevote s-cand pv1)))
+(l/defschema raft.proof.prod-features-safety/prevote-3node-run
+  [[cand-id :i32] [voter-id :i32]] RaftState)
+
+(l/defthm prevote-liveness
+  "PreVote liveness: on a healthy 3-node cluster, node 1's PreVote request is
+  granted by node 2, wins a pre-vote majority, and promotes node 1 into a real
+  term-1 candidate election voted for itself."
+  []
+  (l/fields= (prevote-3node-run 1 2) {:current-term 1 :voted-for 1 :role :candidate})
+  {:by l/decide})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: ReadIndex requires leader role, current-term commit, and quorum.
+;; ---------------------------------------------------------------------------
+
+(l/defclaim read-index-requires-current-term-commit-claim []
+  (l/forall [state RaftState acks [:vec :i32]]
+    (l/=> (:ok (proto/confirm-read-index state acks))
+          (and (= (:role state) :leader)
+               (= (:read-index (proto/confirm-read-index state acks)) (:commit-index state))
+               (= (:term (proto/confirm-read-index state acks)) (:current-term state))
+               (<= 1 (:commit-index state))
+               (= (:term (core/entry-at (:log state) (:commit-index state)))
+                  (:current-term state))
+               (proto/all-members? (:peers state) acks)
+               (core/majority? (:peers state) (core/add-vote acks (:id state)))))))
+
+(l/defthm read-index-requires-current-term-commit
+  "Ongaro PhD §6.4 ReadIndex safety: any confirmed ReadIndex guarantees the node
+  is leader, returns its exact :commit-index >= 1, has committed an entry from
+  its current term at that index, and received confirmation from a majority of
+  current configuration peers."
+  (read-index-requires-current-term-commit-claim)
+  {:proof
+   [(l/intro state acks h-ok)
+    (l/unfold proto/confirm-read-index :at [h-ok :goal])
+    (l/if [cond (and (= (proto/read-index-ready? state) true)
+                     (= (core/member? (:peers state) (:id state)) true)
+                     (= (proto/all-members? (:peers state) acks) true)
+                     (= (core/majority? (:peers state) (core/add-vote acks (:id state))) true))]
+      [(l/obtain [h-rdy h-self h-mem h-maj] := cond)
+       (l/simp [h-rdy h-self h-mem h-maj])
+       (l/unfold proto/read-index-ready? :at h-rdy)
+       (l/simp :at h-rdy)
+       (l/obtain [h-lead h-ge h-term] := h-rdy)
+       (l/exact [h-lead h-ge h-term])]
+      (l/simp [cond] :at h-ok))]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 5: KV state machine put/get round-trip and key isolation.
+;; ---------------------------------------------------------------------------
+
+(l/defclaim kv-sm-put-get-roundtrip-claim []
+  (l/forall [kv [:map :nat :nat] k :nat v :nat k2 :nat]
+    (l/=> (< v 1000)
+          (and (= (sm/kv-get (sm/apply-kv-cmd kv (sm/encode-put k v)) k) v)
+               (l/=> (not= k2 k)
+                     (= (sm/kv-get (sm/apply-kv-cmd kv (sm/encode-put k v)) k2)
+                        (sm/kv-get kv k2)))))))
+
+(l/defthm kv-sm-put-get-roundtrip
+  "Encoding and applying put(k, v) (for v < 1000) stores v at key k and leaves
+  every distinct key k2 untouched."
+  (kv-sm-put-get-roundtrip-claim)
+  {:proof
+   [(l/intro kv k v k2 hv)
+    (l/have h-ge (<= 1000 (+ (* (+ k 1) 1000) v)) :by [l/omega])
+    (l/have h-vq (= (/ v 1000) 0) :by [l/omega])
+    (l/have h-vm (= (mod v 1000) v) :by [l/omega])
+    (l/simp [sm/apply-kv-cmd sm/encode-put sm/kv-put? sm/decode-key sm/decode-val
+             sm/kv-radix sm/kv-get h-ge h-vq h-vm])
+    (l/refine [?_ ?_])
+    [(l/induction kv :ih ih
+       [] (l/simp [get assoc])
+       [p & tl]
+       [(l/obtain [pk pv] := p)
+        (l/unfold assoc)
+        (l/if [hp (= pk k)]
+          (l/simp [hp get])
+          (l/simp [hp get ih]))])]
+    [(l/intro h-neq)
+     (l/have h-neq' (not= k k2) :by [(l/intro h) (l/exact (h-neq (Eq/symm h)))])
+     (l/induction kv :ih ih
+       [] (l/simp [get assoc h-neq h-neq'])
+       [p & tl]
+       [(l/obtain [pk pv] := p)
+        (l/unfold assoc)
+        (l/if [hp (= pk k)]
+          (l/simp [hp get h-neq h-neq'])
+          (l/if [hp2 (= pk k2)]
+            (l/simp [hp hp2 h-neq get])
+            (l/simp [hp hp2 get ih])))])]]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 6: KV state machine prefix determinism across Raft command logs.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma list-take-eq-of-prefix
+  "Two lists that agree at every index i < n have identical n-prefixes."
+  [[n :nat] [xs [:vec :nat]] [ys [:vec :nat]]]
+  (l/given [
+    hx (<= n (l/len xs))
+    hy (<= n (l/len ys))
+    h-eq (l/forall [i :nat] (l/=> (< i n) (= (nth xs i) (nth ys i))))]
+    (= (List/take n xs) (List/take n ys))
+    {:proof
+   [(l/induction n :generalizing [xs ys] :ih ih
+      0 (l/simp)
+      (inc m)
+      (l/cases xs
+        [] (l/simp :at hx)
+        [x & xtl]
+        (l/cases ys
+          [] (l/simp :at hy)
+          [y & ytl]
+          [(l/have h0 (= x y)
+             :by [(l/have hz := (h-eq 0 (by l/omega)))
+                  (l/simp :at hz)
+                  (l/exact hz)])
+           (l/have htl (= (List/take m xtl) (List/take m ytl))
+             :by [(l/refine (ih xtl ytl (by (l/simp :at hx) l/omega)
+                                      (by (l/simp :at hy) l/omega) ?_))
+                  (l/intro i hi)
+                  (l/have hs := (h-eq (+ i 1) (by l/omega)))
+                  (l/simp :at hs)
+                  (l/exact hs)])
+           (l/simp [h0 htl])])))]}))
+
+(l/defclaim kv-sm-prefix-determinism-claim []
+  (l/forall [n :nat xs [:vec :nat] ys [:vec :nat]]
+    (l/=> (<= n (l/len xs))
+          (<= n (l/len ys))
+          (l/forall [i :nat] (l/=> (< i n) (= (nth xs i) (nth ys i))))
+          (= (sm/replay-kv (List/take n xs))
+             (sm/replay-kv (List/take n ys))))))
+
+(l/defthm kv-sm-prefix-determinism
+  "Any two committed command logs that agree on their first n commands produce
+  identical KV state machine maps at prefix n."
+  (kv-sm-prefix-determinism-claim)
+  {:proof
+   [(l/intro n xs ys hx hy h-eq)
+    (l/rw [(list-take-eq-of-prefix n xs ys hx hy h-eq)])]})
+
+(l/defsearch search-prevote-mutant
+  (prevote-non-disruptive-claim handle-prevote-disruptive-mutant)
+  {:in {hi-term [2 5 99]}
+   :expect :counterexample})
+
+(l/defsearch search-prevote-fixed
+  (prevote-non-disruptive-claim proto/handle-pre-vote)
+  {:in {hi-term [2 5 99]}})
+
+(l/defsearch search-readindex-mutant
+  (readindex-guarded-claim confirm-read-index-unguarded-mutant)
+  {:in {peer [2]}
+   :expect :counterexample})
+
+(l/defsearch search-readindex-fixed
+  (readindex-guarded-claim proto/confirm-read-index)
+  {:in {peer [2]}})

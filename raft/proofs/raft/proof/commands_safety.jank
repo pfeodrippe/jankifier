@@ -1,0 +1,593 @@
+(ns raft.proof.commands-safety
+  "Nobody invents a command: what is in a log, on a disk or in a message was given to some
+  node before, or is one of raft's own. So a command that is given after another one was
+  committed comes behind it."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [raft.cluster :as cluster]
+            [raft.core :as core]
+            [raft.ops :as ops]
+            [raft.sm :as sm]
+            [raft.proof.client-safety :as cl]
+            [raft.proof.commit-safety :as cm]
+            [raft.proof.crash :as c :refer [Node Step]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.entries-safety :as es]
+            [raft.proof.logmatch-safety :as lm]
+            [raft.proof.membership :as m :refer [DynAction]]
+            [raft.proof.membership-safety :as ms]
+            [raft.proof.model :refer [Entry Message RaftState Room]]
+            [raft.proof.node :as n]
+            [raft.proof.node-safety :as ns]
+            [raft.proof.servers :as s]
+            [raft.proof.servers-safety :as ss]
+            [raft.proof.world :as w :refer [Server WorldEvent]]
+            [lean.and :as And]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.or :as Or]
+            [lean.core :refer [absurd if-fails if-holds rfl trivial]]))
+
+;; ---------------------------------------------------------------------------
+;; What a node may know
+;; ---------------------------------------------------------------------------
+
+(l/defprop known?
+  "The command of `e` is one of `commands`, or raft's own: nil in the first entry of a log, 0 in
+  an entry that changes the members."
+  [[commands [:vec :any]] [e Entry]]
+  (l/in? (:command e) (cons nil (cons 0 commands))))
+
+(l/defprop knows-only?
+  "All commands in the log of a node in state `st` are known, and it forgot no more than the
+  first `top` entries."
+  [[commands [:vec :any]] [top :nat] [st RaftState]]
+  (and (l/forall [e :in (:log st)] (known? commands e))
+       (<= (l/int (:snapshot-index st)) top)))
+
+(l/defprop tells-only?
+  "So does what `msg` tells."
+  [[commands [:vec :any]] [top :nat] [msg Message]]
+  (and (l/implies (= (:type msg) :append-entries)
+         (l/forall [e :in (:entries msg)] (known? commands e)))
+       (l/implies (= (:type msg) :install-snapshot)
+         (and (known? commands (:snapshot-entry msg))
+              (<= (l/int (:last-included-index msg)) top)))))
+
+(l/deflemma the-missing-entry-is-known
+  "An entry found in a log is one of it, or the missing one, whose command is 0."
+  [[commands [:vec :any]] [log [:vec Entry]] [i :i32]]
+  (l/given [all (l/forall [e :in log] (known? commands e))]
+    (known? commands (core/entry-at log i))
+    {:proof
+     [(l/obtain (or missing in) := (es/entry-at-fold-mem log i (core/missing-entry)))
+      [(l/unfold known? core/entry-at)
+       (l/rw [missing])
+       (l/simp [core/missing-entry core/entry])]
+      [(l/exact (all _ (And/left in)))]]}))
+
+;; ---------------------------------------------------------------------------
+;; What a step changes
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-new-entry-is-known
+  [[commands [:vec :any]] [st RaftState] [step Step]]
+  (l/given [its (l/in? (:command step) (cons nil (cons 0 commands)))]
+    (known? commands (ms/dyn-fresh-entry st step))
+    {:proof
+     [(l/unfold known? ms/dyn-fresh-entry)
+      (l/if [submit (= (:kind step) :submit)]
+        [(l/simp [submit core/entry] :at [its :goal]) (l/exact its)]
+        (l/if [client (= (:kind step) :submit-client)]
+          [(l/simp [client core/entry] :at [its :goal]) (l/exact its)]
+          (l/if [add (= (:kind step) :add-peer)]
+            (l/simp [add core/entry core/config-entry])
+            (l/if [remove (= (:kind step) :remove-peer)]
+              (l/simp [remove core/entry core/config-entry])
+              (l/simp [submit client add remove core/entry core/missing-entry])))))]}))
+
+(l/deflemma only-what-is-committed-is-forgotten
+  [[st RaftState] [index :i32] [top :nat]]
+  (l/given [far (<= (l/int (:snapshot-index st)) top)
+            committed (<= (l/int (:commit-index st)) top)]
+    (<= (l/int (:snapshot-index (sm/compact! st index w/apply-command))) top)
+    {:proof
+     [(l/unfold sm/compact! core/compact!)
+      l/dsimp
+      (l/if [old (<= index (:snapshot-index st))]
+        [(l/simp [old]) (l/exact far)]
+        (l/if [early (< (:commit-index st) index)]
+          [(l/simp [old early]) (l/exact far)]
+          [(l/have not-later := (Iff/forward Int32/not-less early))
+           (l/rw [Int32/<=-by-value] :at not-later)
+           (l/simp [old early])
+           (l/if [missing (= (:index (core/entry-at (:log st) index)) -1)]
+             [(l/simp [missing]) (l/exact far)]
+             [(l/simp [missing])
+              l/split
+              [(l/exact far)]
+              [l/omega]])]))]}))
+
+(l/deflemma handled-knows
+  "A step of raft.proof.crash tells a node nothing but what is in its message and its command."
+  [[commands [:vec :any]] [top :nat] [st RaftState] [step Step]]
+  (l/given [knew (knows-only? commands top st)
+            its (l/in? (:command step) (cons nil (cons 0 commands)))
+            told (l/implies (cs/delivered? step) (tells-only? commands top (:msg step)))
+            committed (<= (l/int (:commit-index st)) top)]
+    (knows-only? commands top (es/handled-state st step))
+    {:proof
+     [(l/have same (l/forall [st2 RaftState]
+                     (l/implies (= (:log st2) (:log st)) (= (:snapshot-index st2) (:snapshot-index st))
+                                (knows-only? commands top st2)))
+        := (fn [st2 log snap] (by (l/unfold knows-only?) (l/rw [log snap]) (l/exact knew))))
+      (l/obtain [all far] := knew)
+      (l/obtain (or [log _ snap _] [_ _ _ _ _ log _ snap _] app [compact is _] [del ae _ merged _] [del type _ installed _])
+        := (ms/dyn-handled-log-commit (fn [_] []) [] st step))
+      [(l/exact (same _ log snap))]
+      [(l/exact (same _ log snap))]
+      [(l/obtain [_ _ _ _ log snap _] := (ms/dyn-handled-append-spec (fn [_] []) [] st step app))
+       (l/unfold knows-only?)
+       (l/rw [log snap])
+       (l/refine [(fn [e e-in] ?_) far])
+       (l/obtain (or old new) := (Iff/forward List/mem-append e-in))
+       [(l/exact (all e old))]
+       [(l/rw [(Iff/forward List/mem-singleton new)])
+        (l/exact (a-new-entry-is-known commands st step its))]]
+      [(l/rw [is])
+       (l/obtain (or [log snap] [_ snap log]) := (lm/compact-spec st (:compact-index step)))
+       [(l/exact (same _ log snap))]
+       [(l/have near := (only-what-is-committed-is-forgotten st (:compact-index step) top far committed))
+        (l/refine [(fn [e e-in] ?_) near])
+        (l/rw [log] :at e-in)
+        (l/exact (all e (And/left (Iff/forward List/mem-filter e-in))))]]
+      [(l/obtain [_ _ _ log _ _ snap _] := merged)
+       (l/have told-entries := ((And/left (told del)) ae))
+       (l/unfold knows-only?)
+       (l/rw [log snap])
+       (l/refine [(fn [e e-in] ?_) far])
+       (l/obtain (or old new) := (es/merge-log-sub _ _ e e-in))
+       [(l/exact (all e old))]
+       [(l/exact (told-entries e new))]]
+      [(l/obtain [_ _ _ _ _ snap _ _ _ cases] := installed)
+       (l/obtain [known near] := ((And/right (told del)) type))
+       (l/unfold knows-only?)
+       (l/rw [snap])
+       (l/refine [(fn [e e-in] ?_) near])
+       (l/obtain (or [_ _ log] [_ log]) := cases)
+       [(l/rw [log] :at e-in)
+        (l/exact (all e (And/left (Iff/forward List/mem-filter e-in))))]
+       [(l/rw [log] :at e-in)
+        (l/rw [(Iff/forward List/mem-singleton e-in)])
+        (l/exact known)]]]}))
+
+;; ---------------------------------------------------------------------------
+;; What a step tells others
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-leader-tells
+  "The messages by which a leader replicates its log."
+  [[commands [:vec :any]] [top :nat] [st RaftState] [peer :i32] [room Room]]
+  (l/given [knows (knows-only? commands top st)]
+    (and (tells-only? commands top (cluster/append-msg st peer room))
+         (tells-only? commands top (cluster/install-snapshot-msg st peer)))
+    {:proof
+     [(l/obtain [all far] := knows)
+      (l/refine [[(fn [_ e e-in] (all e (cs/sent-entry-is-in-the-log _ _ _ e e-in))) (fn [other] ?_)]
+                 [(fn [other] ?_) (fn [_] [(the-missing-entry-is-known commands _ _ all) far])]])
+      [(l/simp [cluster/append-msg core/append-request] :at other)]
+      [(l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at other)]]}))
+
+(l/deflemma others-tell-nothing
+  "Only two kinds of messages have entries."
+  [[commands [:vec :any]] [top :nat] [msg Message]]
+  (l/given [no-append (not= (:type msg) :append-entries) no-snapshot (not= (:type msg) :install-snapshot)]
+    (tells-only? commands top msg)
+    {:proof [(l/exact [(fn [is] (absurd is no-append)) (fn [is] (absurd is no-snapshot))])]}))
+
+(l/deflemma a-step-tells
+  "What a step of raft.proof.crash sends."
+  [[commands [:vec :any]] [top :nat] [st RaftState] [step Step] [msg Message]]
+  (l/given [knows (knows-only? commands top (es/handled-state st step))
+            out (cm/out? st step msg)]
+    (tells-only? commands top msg)
+    {:proof
+     [(l/obtain (or [_ [room same]] [_ _ same] [_ _ same] [_ _ same] [_ _ same] [_ _ same])
+        := (cm/out-cases st step msg out))
+      [(l/rw [same]) (l/exact (And/left (a-leader-tells commands top _ _ room knows)))]
+      [(l/rw [same]) (l/exact (And/right (a-leader-tells commands top _ _ 0 knows)))]
+      [(l/rw [same])
+       (l/apply others-tell-nothing)
+       [(l/simp [cluster/request-vote-msg core/vote-request])]
+       [(l/simp [cluster/request-vote-msg core/vote-request])]]
+      [(l/rw [same])
+       (l/apply others-tell-nothing)
+       [(l/simp [core/handle-request-vote core/reply-vote])]
+       [(l/simp [core/handle-request-vote core/reply-vote])]]
+      [(l/have answer := (And/left (cs/append-entries-reply-shape st (:msg step))))
+       (l/rw [(<- same)] :at answer)
+       (l/apply others-tell-nothing)
+       [(l/simp [answer])]
+       [(l/simp [answer])]]
+      [(l/have answer := (And/left (cs/install-snapshot-reply-shape st (:msg step))))
+       (l/rw [(<- same)] :at answer)
+       (l/apply others-tell-nothing)
+       [(l/simp [answer])]
+       [(l/simp [answer])]]]}))
+
+;; ---------------------------------------------------------------------------
+;; A node after a step, also one that crashes in it
+;; ---------------------------------------------------------------------------
+
+(l/defprop all-known?
+  "All that a node has in memory, on its disk and in what it sent is known."
+  [[commands [:vec :any]] [top :nat] [node Node]]
+  (and (knows-only? commands top (:mem node))
+       (knows-only? commands top (:disk node))
+       (l/forall [msg :in (:sent node)] (tells-only? commands top msg))))
+
+(l/defprop events-known?
+  "All that is written and sent in `events` is known."
+  [[commands [:vec :any]] [top :nat] [events [:vec WorldEvent]]]
+  (l/forall [e :in events]
+    (and (l/implies (= (:kind e) :persist) (knows-only? commands top (:state e)))
+         (l/implies (= (:kind e) :send) (l/forall [msg :in (:msgs e)] (tells-only? commands top msg))))))
+
+(l/deflemma known-after-events
+  [[commands [:vec :any]] [top :nat] [events [:vec WorldEvent]]]
+  (l/given [known (events-known? commands top events)]
+    (l/forall [disk RaftState sent [:vec Message]]
+      (l/implies (knows-only? commands top disk) (l/forall [msg :in sent] (tells-only? commands top msg))
+        (and (knows-only? commands top (reduce c/disk-step disk events))
+             (l/forall [msg :in (reduce c/sent-step sent events)] (tells-only? commands top msg)))))
+    {:proof
+     [(l/induction events :ih ih
+        [] [(l/intro disk sent on-disk told) (l/exact [on-disk told])]
+        [e & es]
+        [(l/intro disk sent on-disk told)
+         (l/obtain [writes sends] := (known e List/first-is-in))
+         (l/simp :only [List/foldl])
+         (l/apply (ih (fn [x x-in] (known x (List/in-rest _ x-in)))))
+         [(l/unfold c/disk-step)
+          (l/if [persist (= (:kind e) :persist)]
+            [(l/rw [(if-holds persist)]) (l/exact (writes persist))]
+            [(l/rw [(if-fails persist)]) (l/exact on-disk)])]
+         [(l/unfold c/sent-step)
+          (l/if [send (= (:kind e) :send)]
+            [(l/rw [(if-holds send)])
+             (l/intro msg msg-in)
+             (l/obtain (or old new) := (Iff/forward List/mem-append msg-in))
+             [(l/exact (told msg old))]
+             [(l/exact (sends send msg new))]]
+            [(l/rw [(if-fails send)]) (l/exact told)])]])]}))
+
+(l/deflemma settled-known
+  "A node after some events, which leave it in state `st`; if it crashes, after the first ones."
+  [[commands [:vec :any]] [top :nat] [node Node] [step Step] [events [:vec WorldEvent]] [st RaftState]]
+  (l/given [before (all-known? commands top node)
+            known (events-known? commands top events)
+            knows (knows-only? commands top st)]
+    (all-known? commands top (ns/settled node step events st))
+    {:proof
+     [(l/obtain [_ on-disk told] := before)
+      (l/unfold ns/settled)
+      (l/if [crash (= (:crash step) true)]
+        [(l/rw [(if-holds crash)])
+         (l/obtain [disk sent] := (known-after-events commands top (List/take (:cut step) events)
+                                    (fn [e e-in] (known e (List/in-take-is-in e-in))) _ _ on-disk told))
+         (l/exact [disk disk sent])]
+        [(l/rw [(if-fails crash)])
+         (l/obtain [disk sent] := (known-after-events commands top events known _ _ on-disk told))
+         (l/exact [knows disk sent])])]}))
+
+;; ---------------------------------------------------------------------------
+;; The program's steps
+;; ---------------------------------------------------------------------------
+
+
+(l/deflemma leader-events-known
+  "A write of the state `st`, and the messages that replicate its log."
+  [[commands [:vec :any]] [top :nat] [srv Server] [id :i32] [st RaftState] [learners [:vec :i32]] [rooms [:map :i32 :i64]]]
+  (l/given [knows (knows-only? commands top st)]
+    (events-known? commands top (cons {:kind :persist :node id :msgs [] :state st}
+                                      (cs/append-sends srv st learners rooms)))
+    {:proof
+     [(l/intro e e-in)
+      (l/obtain (or first later) := (Iff/forward List/mem-cons e-in))
+      [(l/subst first)
+       (l/refine [(fn [_] knows) (fn [send] ?_)])
+       (l/simp :at send)]
+      [(l/unfold cs/append-sends cs/sends-to :at later)
+       (l/obtain [peer _ sent] := (Iff/forward List/in-mapcat-iff later))
+       (l/if [other (not= peer (:id srv))]
+         [(l/rw [(if-holds other)] :at sent)
+          (l/rw [(Iff/forward List/mem-singleton sent)])
+          (l/refine [(fn [persist] ?_) (fn [_ msg msg-in] ?_)])
+          [(l/simp [cs/send-event] :at persist)]
+          [(l/simp [cs/send-event] :at msg-in)
+           (l/rw [msg-in])
+           (l/unfold cluster/replicate-msg)
+           l/split
+           [(l/exact (And/right (a-leader-tells commands top _ _ 0 knows)))]
+           [(l/exact (And/left (a-leader-tells commands top _ _ _ knows)))]]]
+         [(l/rw [(if-fails other)] :at sent)
+          (l/simp :at sent)])]]}))
+
+(l/deflemma step-events-known
+  "What a step of raft.proof.crash writes and sends."
+  [[commands [:vec :any]] [top :nat] [st RaftState] [step Step]]
+  (l/given [knows (knows-only? commands top (es/handled-state st step))]
+    (events-known? commands top (cm/step-events st step))
+    {:proof
+     [(l/intro e e-in)
+      (l/refine [(fn [persist] ?_)
+                 (fn [send msg msg-in] (a-step-tells commands top st step msg knows [e e-in send msg-in]))])
+      (l/obtain (or [_ sends] [others [is sends]]) := (cm/step-events-shape st step))
+      [(l/have send := (sends e e-in))
+       (l/rw [persist] :at send)
+       (l/simp :at send)]
+      [(l/rw [is] :at e-in)
+       (l/obtain (or first later) := (Iff/forward List/mem-cons e-in))
+       [(l/rw [first]) (l/exact knows)]
+       [(l/have send := (sends e later))
+        (l/rw [persist] :at send)
+        (l/simp :at send)]]]}))
+
+(l/deflemma an-advance-forgets-nothing
+  "Commits don't shorten the log."
+  [[st RaftState]]
+  (= (:snapshot-index (core/advance-commit st)) (:snapshot-index st))
+  {:proof [(l/unfold core/advance-commit core/advance-commit-to)
+           l/dsimp
+           (l/then l/split l/simp)]})
+
+(l/deflemma knows-after-commands
+  "A leader takes some commands."
+  [[commands [:vec :any]] [top :nat] [more [:vec :any]]]
+  (l/given [its (l/forall [command :in more] (l/in? command (cons nil (cons 0 commands))))]
+    (l/forall [st RaftState]
+      (l/implies (knows-only? commands top st) (knows-only? commands top (core/append-commands st more))))
+    {:proof
+     [(l/unfold core/append-commands)
+      (l/induction more :ih ih
+        [] [(l/intro st knows) (l/exact knows)]
+        [command & others]
+        [(l/intro st knows)
+         (l/simp :only [List/foldl])
+         (l/apply (ih (fn [x x-in] (its x (List/in-rest _ x-in)))))
+         (l/obtain [all far] := knows)
+         (l/have snap (= (:snapshot-index (core/append-command st command)) (:snapshot-index st))
+           :by [(l/simp [core/append-command an-advance-forgets-nothing])])
+         (l/unfold knows-only?)
+         (l/rw [es/append-command-log snap])
+         (l/refine [(fn [e e-in] ?_) far])
+         (l/obtain (or old new) := (Iff/forward List/mem-append e-in))
+         [(l/exact (all e old))]
+         [(l/rw [(Iff/forward List/mem-singleton new)])
+          (l/exact (its command List/first-is-in))]])]}))
+
+(l/deflemma real-step-known
+  "A step of the program tells a node nothing but what is in its message and its commands."
+  [[commands [:vec :any]] [top :nat] [node Node] [step Step]]
+  (l/given [before (all-known? commands top node)
+            its (l/in? (:command step) (cons nil (cons 0 commands)))
+            theirs (l/forall [command :in (:commands step)] (l/in? command (cons nil (cons 0 commands))))
+            told (tells-only? commands top (:msg step))
+            committed (<= (l/int (:commit-index (:mem node))) top)]
+    (all-known? commands top
+                (ns/settled node step (ns/real-events (:mem node) step) (ns/real-state (:mem node) step)))
+    {:proof
+     [(l/have before-too := before)
+      (l/obtain [knew _] := before-too)
+      (l/have nothing (events-known? commands top []) := (fn [e e-in] (by (l/simp :at e-in))))
+      (l/have ordinary (l/forall [step2 Step]
+                         (l/implies (l/in? (:command step2) (cons nil (cons 0 commands)))
+                                    (l/implies (cs/delivered? step2) (tells-only? commands top (:msg step2)))
+                           (and (events-known? commands top (cm/step-events (:mem node) step2))
+                                (knows-only? commands top (es/handled-state (:mem node) step2)))))
+        := (fn [step2 its2 told2]
+             (by (l/have knows := (handled-knows commands top (:mem node) step2 knew its2 told2 committed))
+                 (l/exact [(step-events-known commands top (:mem node) step2 knows) knows]))))
+      (l/have both (and (events-known? commands top (ns/real-events (:mem node) step))
+                        (knows-only? commands top (ns/real-state (:mem node) step)))
+        :by [(l/unfold ns/real-events ns/real-state)
+             (l/when [transfer (= (:kind step) :transfer)]
+               [(l/rw [(if-holds transfer) (if-holds transfer)])
+                (l/refine [?_ knew])
+                (l/if [can (= (ops/can-transfer-leadership? (:mem node) (:peer step)) true)]
+                  [(l/rw [(if-holds can)])
+                   (l/intro e e-in)
+                   (l/rw [(Iff/forward List/mem-singleton e-in)])
+                   (l/refine [(fn [persist] ?_) (fn [_ msg msg-in] ?_)])
+                   [(l/simp :at persist)]
+                   [(l/rw [(Iff/forward List/mem-singleton msg-in)])
+                    (l/apply others-tell-nothing)
+                    [(l/simp [ops/timeout-now-msg])]
+                    [(l/simp [ops/timeout-now-msg])]]]
+                  [(l/rw [(if-fails can)]) (l/exact nothing)])])
+             (l/rw [(if-fails transfer) (if-fails transfer)])
+             (l/when [promote (= (:kind step) :promote)]
+               [(l/rw [(if-holds promote) (if-holds promote)])
+                (l/if [can (= (ops/can-promote-learner? (:mem node) (:learners step) (:peer step)) true)]
+                  [(l/rw [(if-holds can) (if-holds can)])
+                   (l/exact (ordinary (ns/promotion step) its (by (l/simp [cs/delivered? ns/promotion]))))]
+                  [(l/rw [(if-fails can) (if-fails can)]) (l/exact [nothing knew])])])
+             (l/rw [(if-fails promote) (if-fails promote)])
+             (l/when [batch (= (:kind step) :submit-batch)]
+               [(l/rw [(if-holds batch) (if-holds batch)])
+                (l/if [takes (and (= (:role (:mem node)) :leader) (not (empty? (:commands step))))]
+                  [(l/rw [(if-holds takes) (if-holds takes)])
+                   (l/have knows := (knows-after-commands commands top _ theirs _ knew))
+                   (l/exact [(leader-events-known commands top _ _ _ _ _ knows) knows])]
+                  [(l/rw [(if-fails takes) (if-fails takes)]) (l/exact [nothing knew])])])
+             (l/rw [(if-fails batch) (if-fails batch)])
+             (l/if [starts (= (ns/starts-election? (:mem node) step) true)]
+               [(l/rw [(if-holds starts) (if-holds starts)])
+                (l/exact (ordinary (ns/timer (:crash step) (:cut step) (:rooms step)) (by (l/simp [ns/timer])) (by (l/simp [cs/delivered? ns/timer]))))]
+               [(l/rw [(if-fails starts) (if-fails starts)])
+                (l/if [beside (= (ns/aside? (:mem node) step) true)]
+                  [(l/rw [(if-holds beside) (if-holds beside)])
+                   (l/refine [(fn [e e-in] ?_) knew])
+                   (l/obtain [send side] := (ns/beside-is-quiet _ _ e e-in))
+                   (l/refine [(fn [persist] ?_) (fn [_ msg msg-in] ?_)])
+                   [(l/simp [send] :at persist)]
+                   [(l/apply others-tell-nothing)
+                    [(l/rcases (side msg msg-in) [is is is])
+                     [(l/simp [is])] [(l/simp [is])] [(l/simp [is])]]
+                    [(l/rcases (side msg msg-in) [is is is])
+                     [(l/simp [is])] [(l/simp [is])] [(l/simp [is])]]]]
+                  [(l/rw [(if-fails beside) (if-fails beside)])
+                   (l/exact (ordinary step its (fn [_] told)))])])])
+      (l/exact (settled-known commands top node step _ _ before (And/left both) (And/right both)))]}))
+
+;; ---------------------------------------------------------------------------
+;; The cluster
+;; ---------------------------------------------------------------------------
+
+(l/defprop nothing-invented?
+  "All that the nodes know is known."
+  [[commands [:vec :any]] [top :nat] [nodes [:vec Node]]]
+  (l/forall [node :in nodes] (all-known? commands top node)))
+
+(l/deflemma known-after-a-restart
+  [[commands [:vec :any]] [top :nat] [nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [before (nothing-invented? commands top nodes)]
+    (nothing-invented? commands top (map (fn [n] (ns/restarted-after n target crash)) nodes))
+    {:proof
+     [(l/intro y y-in)
+      (l/obtain [n n-in is] := (Iff/forward List/mem-map y-in))
+      (l/rw [(<- is)])
+      (l/obtain [knew [all far] told] := (before n n-in))
+      (l/unfold ns/restarted-after c/restart-crashed)
+      (l/if [mine (= (:id (:mem n)) target)]
+        [(l/rw [(if-holds mine)])
+         (l/if [crashed (= crash true)]
+           [(l/rw [(if-holds crashed)])
+            (l/exact [[all far] [all far] told])]
+           [(l/rw [(if-fails crashed)])
+            (l/exact [knew [all far] told])])]
+        [(l/rw [(if-fails mine)])
+         (l/exact [knew [all far] told])])]}))
+
+(l/deflemma known-after-a-step
+  "One node of the cluster takes a step."
+  [[w :world] [commands [:vec :any]] [top :nat] [nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [before (nothing-invented? commands top nodes)
+            its (l/in? (:command step) (cons nil (cons 0 commands)))
+            theirs (l/forall [command :in (:commands step)] (l/in? command (cons nil (cons 0 commands))))
+            told (tells-only? commands top (:msg step))
+            committed (l/forall [n :in nodes] (<= (l/int (:commit-index (:mem n))) top))
+            sent (l/implies (= (:kind step) :deliver) (ns/node-msg? (:msg step)))]
+    (nothing-invented? commands top (l/result w (n/step-and-restart nodes target step)))
+    {:proof
+     [(l/rw [(ns/real-step-and-restart w nodes target step sent)])
+      (l/have stepped (nothing-invented? commands top (map (fn [n] (ns/real-stepped n target step)) nodes))
+        :by [(l/intro y y-in)
+             (l/obtain [n n-in is] := (Iff/forward List/mem-map y-in))
+             (l/rw [(<- is)])
+             (l/unfold ns/real-stepped)
+             (l/if [mine (= (:id (:mem n)) target)]
+               [(l/rw [(if-holds mine)])
+                (l/exact (real-step-known commands top n step (before n n-in) its theirs told (committed n n-in)))]
+               [(l/rw [(if-fails mine)])
+                (l/exact (before n n-in))])])
+      (l/have done := (known-after-a-restart commands top _ target (:crash step) stepped))
+      (l/rw [List/map-map] :at done)
+      (l/exact done)]}))
+
+(l/deflemma known-after-an-action
+  "Whatever happens in the cluster, only the commands of the action are new."
+  [[w :world] [commands [:vec :any]] [top :nat] [nodes [:vec Node]] [a DynAction]]
+  (l/given [before (nothing-invented? commands top nodes)
+            its (l/in? (:command a) (cons nil (cons 0 commands)))
+            theirs (l/forall [command :in (:commands a)] (l/in? command (cons nil (cons 0 commands))))
+            committed (l/forall [n :in nodes] (<= (l/int (:commit-index (:mem n))) top))
+            sent (ns/only-node-msgs? nodes)]
+    (nothing-invented? commands top (l/result w (n/cluster-step nodes a)))
+    {:proof
+     [(l/unfold n/cluster-step)
+      (l/if [deliver (= (:kind a) :deliver)]
+        [(l/if [there (< (:pick a) (l/len (s/network nodes)))]
+           [(l/simp [deliver there])
+            (l/obtain [n n-in is-sent] := (Iff/forward (ss/mem-network _ _) (List/nth-is-in there)))
+            (l/obtain [_ _ told] := (before n n-in))
+            (l/exact (known-after-a-step w commands top nodes _ _ before (by (l/simp)) (by (l/simp)) (told _ is-sent)
+                       committed (fn [_] (sent n n-in _ is-sent))))]
+           [(l/simp [deliver there])
+            (l/exact before)])]
+        [(l/simp [deliver])
+         (l/have kinds (and (= (:command (n/step-of a)) (:command a)) (= (:commands (n/step-of a)) (:commands a))
+                            (= (:msg (n/step-of a)) (core/vote-request 0 0 0 0 0 0)) (not= (:kind (n/step-of a)) :deliver))
+           :by [(l/unfold n/step-of m/dyn-step-of)
+                l/grind])
+         (l/obtain [one more msg other] := kinds)
+         (l/exact (known-after-a-step w commands top nodes _ _ before (by (l/rw [one]) (l/exact its)) (by (l/rw [more]) (l/exact theirs))
+                    (by (l/rw [msg])
+                        (l/exact (others-tell-nothing commands top _ (by (l/simp [core/vote-request])) (by (l/simp [core/vote-request])))))
+                    committed (fn [is] (absurd is other))))])]}))
+
+(l/deflemma known-from-the-start
+  "The nodes start with nothing that anybody gave them."
+  [[universe [:vec :i32]] [init [:vec :i32]]]
+  (nothing-invented? [] 0 (m/boot-dyn universe init))
+  {:proof
+   [(l/intro node node-in)
+    (l/unfold m/boot-dyn :at node-in)
+    (l/obtain [id _ same] := (Iff/forward List/mem-map node-in))
+    (l/rw [(<- same)])
+    (l/have knows (knows-only? [] 0 (core/new-state id (if (= (core/member? init id) true) init [])))
+      :by [(l/refine [(fn [e e-in] ?_) (by (l/simp [core/new-state]))])
+           (l/simp [core/new-state core/initial-log] :at e-in)
+           (l/rw [e-in])
+           (l/simp [known? core/entry])])
+    (l/exact [knows knows (fn [msg msg-in] (by (l/simp :at msg-in)))])]})
+
+(l/deflemma known-by-more
+  [[commands [:vec :any]] [more [:vec :any]] [e Entry]]
+  (l/given [known (known? commands e)]
+    (known? (concat commands more) e)
+    {:proof
+     [(l/unfold known? :at [known :goal])
+      (l/simp :at [known :goal])
+      (l/obtain (or first change its) := known)
+      [(l/exact (Or/left first))]
+      [(l/exact (Or/right (Or/left change)))]
+      [(l/exact (Or/right (Or/right (Or/left its))))]]}))
+
+(l/deflemma still-known
+  "What was known is known when there are more commands, and more entries."
+  [[commands [:vec :any]] [more [:vec :any]] [top :nat] [later :nat] [nodes [:vec Node]]]
+  (l/given [before (nothing-invented? commands top nodes) grew (<= top later)]
+    (nothing-invented? (concat commands more) later nodes)
+    {:proof
+     [(l/have wider := (known-by-more commands more))
+      (l/have state-too (l/forall [st RaftState] (l/implies (knows-only? commands top st) (knows-only? (concat commands more) later st)))
+        := (fn [st [all far]] [(fn [e e-in] (wider e (all e e-in))) (by l/omega)]))
+      (l/intro node node-in)
+      (l/obtain [mem disk told] := (before node node-in))
+      (l/refine [(state-too _ mem) (state-too _ disk) (fn [msg msg-in] ?_)])
+      (l/obtain [entries snapshot] := (told msg msg-in))
+      (l/refine [(fn [append e e-in] (wider e (entries append e e-in))) (fn [is] ?_)])
+      (l/obtain [known near] := (snapshot is))
+      (l/exact [(wider _ known) (by l/omega)])]}))
+
+(l/deflemma all-of-the-history-is-known
+  "So is what the nodes committed since."
+  [[commands [:vec :any]] [nodes [:vec Node]] [history [:vec Entry]] [more [:vec Entry]]]
+  (l/given [old (l/forall [e :in history] (known? commands e))
+            knows (nothing-invented? commands (l/len history) nodes)
+            new (l/forall [e :in more]
+                  (l/exists [n :in nodes]
+                    (or (l/in? e (:log (:mem n)))
+                        (< (l/len history) (l/nat (l/int (:snapshot-index (:mem n))))))))]
+    (l/forall [e :in (concat history more)] (known? commands e))
+    {:proof
+     [(l/intro e e-in)
+      (l/obtain (or before since) := (Iff/forward List/mem-append e-in))
+      [(l/exact (old e before))]
+      [(l/obtain [n n-in cases] := (new e since))
+       (l/obtain [[all far] _] := (knows n n-in))
+       (l/obtain (or logged forgotten) := cases)
+       [(l/exact (all e logged))]
+       [l/omega]]]}))

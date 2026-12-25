@@ -1,0 +1,129 @@
+(ns db.cli
+  "A node of the database as a process:
+
+    export DB_NODE=1 DB_DIR=/var/lib/db/1
+    export DB_NODES=1:10.0.0.1:9601:9701,2:10.0.0.2:9601:9701,3:10.0.0.3:9601:9701
+    lein run new        make DB_DIR, for a new database of these nodes: once on each
+    lein run            run the node
+
+  A node that joins a database that is there already:
+
+    lein run join       make DB_DIR, on the new node. Then `lein run` there.
+    lein run add 4      wherever DB_NODES is set, once all nodes run with a DB_NODES that
+                        has the new node
+    lein run remove 3
+    lein run status
+
+  DB_NODES has for each node its number, its host, the port for other nodes and the one for
+  clients. DB_DIR is where this node keeps its data: a node that lost it can't come back. It
+  has to be removed, and another one added.
+
+  DB_TOKEN is a secret that nodes and clients have to know, and DB_ELECTION_TIMEOUT_MS how
+  long a node waits for its leader. Both may be left out."
+  (:refer-clojure :exclude [run!])
+  (:require [clojure.string :as str]
+            [db.client :as client]
+            [db.node :as node]
+            [raft.metrics :as metrics]))
+
+(cpp/raw "#include <atomic>
+#include <csignal>
+#include <cstdlib>
+#include <cstdio>
+#include <string>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+static std::atomic<long> db_cli_stop{ 0 };
+static void db_cli_on_signal(int) { db_cli_stop.store(1); }
+
+extern \"C\" long db_cli_set_up() {
+  // What is logged is there also when the process is killed.
+  std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+  std::signal(SIGINT, db_cli_on_signal);
+  std::signal(SIGTERM, db_cli_on_signal);
+  std::signal(SIGPIPE, SIG_IGN);
+  return 0;
+}
+
+extern \"C\" long db_cli_stopped() { return db_cli_stop.load(); }
+
+extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
+  const char* value = std::getenv(name);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(value ? value : \"\");
+}")
+
+(defn env [name]
+  (let [value (cpp/db_cli_env name)]
+    (when (seq value) value)))
+
+(defn needed [name]
+  (or (env name)
+      (throw (ex-info (str "db: " name " has to be set") {:name name}))))
+
+(defn parse-nodes
+  "The nodes that `text` names, as db.node/start! wants them."
+  [text]
+  (reduce (fn [nodes part]
+            (let [[id host port client-port :as fields] (str/split part #":")]
+              (when-not (= 4 (count fields))
+                (throw (ex-info (str "db: a node is number:host:port:client-port, not " part) {:node part})))
+              (assoc nodes (parse-long id) [host (parse-long port) (parse-long client-port)])))
+          {}
+          (str/split text #",")))
+
+(defn nodes []
+  (parse-nodes (needed "DB_NODES")))
+
+(defn make-dir!
+  "Make this node's data directory, for a database of `members` (db.node/make!)."
+  [members]
+  (node/make! (parse-long (needed "DB_NODE")) members (needed "DB_DIR")))
+
+(defn run!
+  "Run the node that the environment describes, until the process is told to stop."
+  []
+  (let [id (parse-long (needed "DB_NODE"))
+        _ (cpp/db_cli_set_up)
+        node (node/start! id
+                          (nodes)
+                          (needed "DB_DIR")
+                          {:token (env "DB_TOKEN")
+                           :election-timeout (when-let [ms (env "DB_ELECTION_TIMEOUT_MS")] (parse-long ms))})]
+    (metrics/log-event! :info id :node-start {})
+    (node/run! node (fn [] (pos? (cpp/db_cli_stopped))))
+    (metrics/log-event! :info id :node-stop {})))
+
+(defn ask!
+  "What `(f conn)` gives, with a connection to the nodes `nodes`."
+  [nodes timeout f]
+  (let [addresses (mapv (fn [[_ [host _ port]]] [host port]) nodes)
+        conn (client/connect addresses {:token (env "DB_TOKEN") :timeout timeout})]
+    (try
+      (f conn)
+      (finally (client/close! conn)))))
+
+(defn status!
+  "What each node says of itself, or :no-answer."
+  []
+  (doseq [[id address] (sort (nodes))]
+    (println id (try
+                  (ask! [[id address]] 1000 client/status!)
+                  (catch cpp/jank.runtime.object_ref e :no-answer)))))
+
+(defn patience
+  "How long to wait until a node has all data, in ms: a day."
+  []
+  86400000)
+
+(defn main!
+  "Do what `args` say (see above)."
+  [[what id]]
+  (case what
+    nil (run!)
+    "new" (make-dir! (vec (sort (keys (nodes)))))
+    "join" (make-dir! [])
+    "add" (println (ask! (nodes) (patience) (fn [conn] (client/add-node! conn (parse-long id)))))
+    "remove" (println (ask! (nodes) (patience) (fn [conn] (client/remove-node! conn (parse-long id)))))
+    "status" (status!)
+    (throw (ex-info (str "db: there is no command " what) {:command what}))))

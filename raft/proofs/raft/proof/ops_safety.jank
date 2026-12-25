@@ -1,0 +1,218 @@
+(ns raft.proof.ops-safety
+  "Formal verification of operational Raft extensions (raft.ops), proved in
+  jank2lean over the real code:
+  - 64-bit log index advancement: `next-index-64` advances past 2^31 - 1
+    without 32-bit wrap (index64-no-32bit-wrap).
+  - Leadership transfer safety (Ongaro PhD §3.10): `handle-timeout-now` either
+    leaves the state unchanged or advances the term by 1 and votes for the node itself
+    (timeout-now-vote-safety).
+  - Leadership transfer liveness: on a 3-node cluster, leader 1 transfers
+    leadership to caught-up follower 2 and peer 3's grant elects node 2
+    (timeout-now-liveness).
+  - Non-voting learner quorum invariance & safe promotion: adding/removing
+    learners never alters :peers or quorum, and promotion requires caught-up
+    state + core/can-add-peer? (learner-quorum-and-promotion-safety).
+  - Commands in a batch: `core/append-commands` puts exactly them at the end of a
+    leader's log, in order, and preserves term, vote and role (append-commands-safety).
+  - Includes Lean-side l/search! mutant check for unguarded non-member TimeoutNow."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.ops :as ops]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.core :refer [Bool if-holds if-fails ite-false ite-true rfl]]))
+
+(l/defstruct-model PromoteResult
+  [[:state RaftState]
+   [:learners [:vec :i32]]
+   [:promoted :bool]])
+
+(l/defschema raft.ops/next-index-64 [[idx :nat]] :nat)
+(l/defschema raft.ops/can-transfer-leadership? [[state RaftState] [target :i32]] :bool)
+(l/defschema raft.ops/timeout-now-msg [[leader RaftState] [target :i32]] Message)
+(l/defschema raft.ops/timeout-now-accepted? [[state RaftState] [msg Message]] :bool)
+(l/defschema raft.ops/handle-timeout-now [[state RaftState] [msg Message]] RaftState)
+(l/defschema raft.ops/add-learner [[state RaftState] [learners [:vec :i32]] [peer :i32]] [:vec :i32])
+(l/defschema raft.ops/remove-learner [[learners [:vec :i32]] [peer :i32]] [:vec :i32])
+(l/defschema raft.ops/learner-caught-up? [[state RaftState] [learner :i32]] :bool)
+(l/defschema raft.ops/can-promote-learner? [[state RaftState] [learners [:vec :i32]] [learner :i32]] :bool)
+(l/defschema raft.ops/promote-learner [[state RaftState] [learners [:vec :i32]] [learner :i32]] PromoteResult)
+
+;; ---------------------------------------------------------------------------
+;; Lean-side search: unguarded TimeoutNow on a removed non-member server.
+;; ---------------------------------------------------------------------------
+
+(defn handle-timeout-now-unguarded-mutant [state msg]
+  (if (and (= (:type msg) :timeout-now)
+           (>= (:term msg) (:current-term state)))
+    (core/become-candidate state)
+    state))
+(l/defschema raft.proof.ops-safety/handle-timeout-now-unguarded-mutant
+  [[state RaftState] [msg Message]] RaftState)
+
+(defn removed-node-4 []
+  (core/new-state 4 [1 2 3]))
+(l/defschema raft.proof.ops-safety/removed-node-4 [] RaftState)
+
+(defn stray-timeout-now [t]
+  {:type :timeout-now :from 1 :to 4 :term t :candidate-id 4 :last-log-index 0 :last-log-term 0})
+(l/defschema raft.proof.ops-safety/stray-timeout-now [[t :nat]] Message)
+
+(l/defclaim timeout-nonmember-claim [handler] [[t :nat]]
+  (= (:role (handler (removed-node-4) (stray-timeout-now t))) :follower))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: 64-bit log index advancement never wraps at 2^31 - 1.
+;; ---------------------------------------------------------------------------
+
+(l/defthm index64-no-32bit-wrap
+  "64-bit log index advancement steps cleanly past i32max (2147483647 -> 2147483648)
+  and increases strictly without wrapping across the entire signed 64-bit range."
+  [[idx :nat]]
+  (l/=> (< idx 9223372036854775807)
+        (and (= (ops/next-index-64 2147483647) 2147483648)
+             (< idx (ops/next-index-64 idx))
+             (<= (ops/next-index-64 idx) 9223372036854775807))))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: TimeoutNow leadership transfer vote safety.
+;; ---------------------------------------------------------------------------
+
+(l/defthm timeout-now-vote-safety
+  "Ongaro PhD §3.10 TimeoutNow safety (hardened for Bug #40): handling a
+  TimeoutNow RPC either leaves RaftState unchanged or (only for an active
+  follower matching :to) advances :current-term strictly above both old term
+  and msg.term (= max(current-term, msg.term) + 1), votes for self, and keeps
+  :log unchanged."
+  [[state RaftState] [msg Message]]
+  (let [s2 (ops/handle-timeout-now state msg)]
+    (or (= s2 state)
+        (and (= (:role state) :follower)
+             (= (:to msg) (:id state))
+             (core/member? (:peers state) (:id state))
+             (= (:current-term s2) (+ (max (:current-term state) (:term msg)) 1))
+             (> (:current-term s2) (:term msg))
+             (= (:voted-for s2) (:id state))
+             (= (:log s2) (:log state)))))
+  {:by (l/grind-with ops/handle-timeout-now ops/timeout-now-accepted? core/step-down core/start-election core/become-candidate core/become-leader)})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: TimeoutNow leadership transfer liveness on a 3-node cluster.
+;; ---------------------------------------------------------------------------
+
+(defn transfer-3node-run []
+  (let [l1 (core/become-leader (core/become-candidate (core/new-state 1 [1 2 3])))
+        ;; 2 has all that 1 has, and tells it.
+        heartbeat (core/append-request 1 2 1 1 0 0 [] 0)
+        answer (core/handle-append-entries (core/new-state 2 [1 2 3]) heartbeat)
+        l1 (core/handle-append-response l1 (:reply answer))
+        f2 (:state answer)
+        f3 (core/new-state 3 [1 2 3])
+        c2 (if (ops/can-transfer-leadership? l1 2)
+             (ops/handle-timeout-now f2 (ops/timeout-now-msg l1 2))
+             f2)
+        vr (core/vote-request 2 3 (:current-term c2) 2 (core/last-index (:log c2)) (core/last-term (:log c2)))
+        resp (:reply (core/handle-request-vote f3 vr))]
+    (core/handle-vote-response c2 resp)))
+(l/defschema raft.proof.ops-safety/transfer-3node-run [] RaftState)
+
+(l/defthm timeout-now-liveness
+  "On a 3-node cluster, leader 1 (term 1) hands over to follower 2, which has answered
+  its heartbeat: 2 campaigns at once, in term 2, and wins with 3's vote."
+  []
+  (l/fields= (transfer-3node-run) {:role :leader :id 2 :current-term 2})
+  {:by l/decide})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: Non-voting learner quorum invariance & safe promotion.
+;; ---------------------------------------------------------------------------
+
+(l/defthm learner-quorum-and-promotion-safety
+  "Learner promotion safety: learners never modify voting :peers or quorum until
+  promotion, and promotion succeeds only when the learner is registered, caught
+  up to :commit-index, and satisfies §4.1 `core/can-add-peer?`."
+  [[state RaftState] [learners [:vec :i32]] [peer :i32]]
+  (let [r (ops/promote-learner state learners peer)]
+    (and (l/=> (= (:promoted r) true)
+               (and (core/member? learners peer)
+                    (ops/learner-caught-up? state peer)
+                    (core/can-add-peer? state peer)
+                    (= (:state r) (core/append-add-peer state peer))))
+         (l/=> (= (:promoted r) false)
+               (and (= (:state r) state)
+                    (= (:learners r) learners)))))
+  {:by (l/grind-with ops/promote-learner ops/can-promote-learner?)})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 5: Commands in a batch.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma advance-commit-to-fields
+  "advance-commit-to preserves :role, :current-term, :voted-for, and :log."
+  [[s RaftState] [cand :i32]]
+  (l/same-fields (core/advance-commit-to s cand) s
+    [:role :current-term :voted-for :log])
+  {:proof
+   [(l/simp [core/advance-commit-to])]})
+
+(l/deflemma append-command-preserves-fields
+  "One command keeps the term, the vote and the role, and is put at the end of the log."
+  [[s RaftState] [c :any]]
+  (and (= (:role (core/append-command s c)) (:role s))
+       (= (:current-term (core/append-command s c)) (:current-term s))
+       (= (:voted-for (core/append-command s c)) (:voted-for s))
+       (= (map :command (:log (core/append-command s c)))
+          (concat (map :command (:log s)) [c])))
+  {:proof
+   [(l/unfold core/append-command core/advance-commit)
+    (l/then l/split (l/simp [advance-commit-to-fields core/entry]))]})
+
+(l/deflemma append-commands-safety-lemma
+  "All the commands: see append-commands-safety."
+  [[commands [:vec :any]] [s RaftState]]
+  (and (= (:role (core/append-commands s commands)) (:role s))
+       (= (:current-term (core/append-commands s commands)) (:current-term s))
+       (= (:voted-for (core/append-commands s commands)) (:voted-for s))
+       (= (map :command (:log (core/append-commands s commands)))
+          (concat (map :command (:log s)) commands)))
+  {:proof
+   [(l/induction commands :generalizing [s] :ih ih
+      [] (l/simp [core/append-commands])
+      [c & more]
+      [(l/obtain [role term vote log] := (append-command-preserves-fields s c))
+       (l/have rest := (ih (core/append-command s c)))
+       (l/simp [core/append-commands role term vote log] :at rest)
+       (l/simp [core/append-commands])
+       (l/exact rest)])]})
+
+(l/defthm append-commands-safety
+  "The commands that a leader takes at once are at the end of its log, all of them and in
+  their order, and its term, its vote and its role stay as they are."
+  [[s RaftState] [commands [:vec :any]]]
+  (and (= (:role (core/append-commands s commands)) (:role s))
+       (= (:current-term (core/append-commands s commands)) (:current-term s))
+       (= (:voted-for (core/append-commands s commands)) (:voted-for s))
+       (= (map :command (:log (core/append-commands s commands)))
+          (concat (map :command (:log s)) commands)))
+  {:proof [(l/exact (append-commands-safety-lemma commands s))]})
+
+(l/defmutant only-the-first-command-is-taken
+  "A leader takes only the first of the commands it is given at once."
+  core/append-commands
+  {(reduce append-command state commands) (reduce append-command state (take 1 commands))}
+  {:noticed-by [append-commands-safety]})
+
+(l/defsearch search-timeout-nonmember-mutant
+  (timeout-nonmember-claim handle-timeout-now-unguarded-mutant)
+  {:in {t [0 1 2]}
+   :expect :counterexample})
+
+(l/defsearch search-timeout-nonmember-fixed
+  (timeout-nonmember-claim ops/handle-timeout-now)
+  {:in {t [0 1 2]}})

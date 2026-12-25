@@ -1,0 +1,2278 @@
+(ns raft.proof.servers-safety
+  "Election Safety for raft.server, proved over the real code (the cluster of
+  raft.proof.servers): in a cluster of distinct, real ids, through any
+  deliveries of any message ever sent (so loss, duplication and
+  reordering), election timeouts, client commands and crashes after any
+  prefix of a handler's I/O, two leaders of one term are one node. It
+  builds on raft.proof.crash-safety (one vote per term at each node).
+
+  The argument:
+  - two majorities of the same distinct ids share a member (quorums-meet);
+  - each node is crash-safe (node-inv?), its peers are the cluster's ids,
+    what it sent is from it, and its state is good?: a candidate or leader
+    voted for itself, a leader has a majority of votes, and each vote it
+    counts is its own or a granted vote on the network;
+  - each real handler keeps good?, so every cluster step keeps the cluster
+    invariant, and the network only grows;
+  - a leader of a term holds a majority of the ids, so two leaders of one
+    term share a voter, which voted for both in that term: its votes agree,
+    so they are one node;
+  - across time, each node only moves forward (later?): its disk extends,
+    what it sent grows, and every vote it sends since is later than its old
+    disk, so a leader of a term and a later leader of that term share a
+    voter too (cluster-election-safety-history);
+  - every AppendEntries on the network is from a node elected in its term
+    (ae-inv?), since only a good? leader sends one, so two AppendEntries of
+    one term have one sender (cluster-one-sender)."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.sm :as sm]
+            [raft.cluster :as cluster]
+            [raft.metrics :as metrics]
+            [raft.server :as server]
+            [raft.proof.model :refer [Message RaftState]]
+            [raft.proof.world :as w :refer [WorldEvent]]
+            [raft.proof.crash :as c :refer [Node Step]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.servers :as s]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.function :as Function]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.or :as Or]
+            [lean.core :refer [Bool absurd decide-eq-true-eq if-fails if-holds ite-false ite-true rfl or-assoc]]))
+
+;; ---------------------------------------------------------------------------
+;; Distinct votes and quorums.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma member-iff
+  "member? is list membership."
+  [[xs [:vec :i32]] [x :i32]]
+  (l/iff (= (core/member? xs x) true) (l/in? x xs))
+  {:proof
+   [(l/unfold core/member?)
+    (l/simp [List/length-pos-iff-exists-mem])]})
+
+(l/deflemma add-votes-mem
+  "Adding the votes of l to acc, a vote is in the result when it is in acc or
+  in l."
+  (l/forall [x :i32 l [:vec :i32] acc [:vec :i32]]
+    (l/iff (l/in? x (reduce core/add-vote-acc acc l))
+           (or (l/in? x acc) (l/in? x l))))
+  {:proof
+   [(l/intro x l)
+    (l/induction l :ih ih
+      [] [(l/intro acc) l/simp]
+      [y & ys]
+      [(l/intro acc)
+       (l/simp :only [List/foldl])
+       (l/rw [ih])
+       (l/unfold core/add-vote-acc core/add-vote)
+       l/split
+       ;; y was already counted
+       [(l/rename counted)
+        (l/have y-in (l/in? y acc) := (Iff/forward (member-iff acc y) counted))
+        (l/constructor)
+        [(l/intro (or in-acc in-ys))
+         [(l/exact (Or/left in-acc))]
+         [(l/exact (Or/right (List/in-rest _ in-ys)))]]
+        [(l/intro (or in-acc in-l))
+         [(l/exact (Or/left in-acc))]
+         [(l/obtain (or is-y in-ys) := (Iff/forward List/mem-cons in-l))
+          [(l/subst is-y) (l/exact (Or/left y-in))]
+          [(l/exact (Or/right in-ys))]]]]
+       [(l/simp [or-assoc])]])]})
+
+(l/deflemma add-votes-nodup
+  "Adding votes to distinct votes leaves them distinct."
+  (l/forall [l [:vec :i32] acc [:vec :i32]]
+    (l/implies (l/nodup? acc) (l/nodup? (reduce core/add-vote-acc acc l))))
+  {:proof
+   [(l/intro l)
+    (l/induction l :ih ih
+      [] [(l/intro acc distinct) (l/exact distinct)]
+      [y & ys]
+      [(l/intro acc distinct)
+       (l/simp :only [List/foldl])
+       (l/apply ih)
+       (l/unfold core/add-vote-acc core/add-vote)
+       l/split
+       [(l/exact distinct)]
+       [(l/rename new)
+        (l/have y-new (not (l/in? y acc)) := (fn [y-in] (new (Iff/backward (member-iff acc y) y-in))))
+        (l/simp [List/nodup-append distinct])
+        (l/intro a a-in same)
+        (l/subst same)
+        (l/exact (y-new a-in))]])]})
+
+(l/deflemma add-votes-length
+  "Adding the votes of l to acc adds at most (count l) votes."
+  (l/forall [l [:vec :i32] acc [:vec :i32]]
+    (<= (l/len (reduce core/add-vote-acc acc l)) (+ (l/len acc) (l/len l))))
+  {:proof
+   [(l/intro l)
+    (l/induction l :ih ih
+      [] [(l/intro acc) l/simp]
+      [y & ys]
+      [(l/intro acc)
+       (l/simp :only [List/foldl List/length-cons])
+       (l/have rest := (ih (core/add-vote-acc acc y)))
+       (l/have first-vote (<= (l/len (core/add-vote-acc acc y)) (+ (l/len acc) 1))
+         :by [(l/unfold core/add-vote-acc core/add-vote) (l/then l/split l/simp)])
+       l/omega])]})
+
+(l/deflemma add-votes-full
+  "When adding the votes of l to distinct acc adds all of them, acc and l
+  together are distinct."
+  (l/forall [l [:vec :i32] acc [:vec :i32]]
+    (l/implies (l/nodup? acc)
+               (= (l/len (reduce core/add-vote-acc acc l)) (+ (l/len acc) (l/len l)))
+      (l/nodup? (concat acc l))))
+  {:proof
+   [(l/intro l)
+    (l/induction l :ih ih
+      [] [(l/intro acc distinct _) (l/simp :using distinct)]
+      [y & ys]
+      [(l/intro acc distinct all-added)
+       (l/simp :only [List/foldl List/length-cons] :at all-added)
+       (l/if [counted (= (core/member? acc y) true)]
+         ;; y was already counted: then not all of the votes were added
+         [(l/have same (= (core/add-vote-acc acc y) acc)
+            :by (l/simp [core/add-vote-acc core/add-vote counted]))
+          (l/rw [same] :at all-added)
+          (l/have at-most := (add-votes-length ys acc))
+          l/omega]
+         [(l/have added (= (core/add-vote-acc acc y) (conj acc y))
+            :by (l/simp [core/add-vote-acc core/add-vote counted]))
+          (l/rw [added] :at all-added)
+          (l/have y-new (not (l/in? y acc)) := (fn [y-in] (counted (Iff/backward (member-iff acc y) y-in))))
+          (l/have distinct' (l/nodup? (conj acc y))
+            :by [(l/simp [List/nodup-append distinct])
+                 (l/intro a a-in same)
+                 (l/subst same)
+                 (l/exact (y-new a-in))])
+          (l/have all := (ih (conj acc y) distinct' (by (l/simp :at [all-added :goal]) l/omega)))
+          (l/simp :using all)])])]})
+
+(l/deflemma distinct-votes-mem
+  "distinct-votes keeps exactly the votes."
+  [[l [:vec :i32]] [x :i32]]
+  (l/iff (l/in? x (core/distinct-votes l)) (l/in? x l))
+  {:proof
+   [(l/unfold core/distinct-votes)
+    (l/rw [add-votes-mem])
+    l/simp]})
+
+(l/deflemma distinct-votes-nodup
+  "distinct-votes are distinct."
+  [[l [:vec :i32]]]
+  (l/nodup? (core/distinct-votes l))
+  {:proof
+   [(l/unfold core/distinct-votes)
+    (l/exact (add-votes-nodup l [] List/nodup-nil))]})
+
+(l/deflemma ids-ok-spec
+  "ids-ok?: the ids are distinct and none is -1."
+  [[ids [:vec :i32]]]
+  (l/given [ok (= (s/ids-ok? ids) true)]
+    (and (l/nodup? ids) (not (l/in? -1 ids)))
+    {:proof
+   [(l/unfold s/ids-ok? :at ok)
+    (l/simp :at ok)
+    (l/obtain [all-distinct real] := ok)
+    (l/refine [?_ (fn [has] (by (l/rw [(<- member-iff)] :at has) l/simp-all))])
+    (l/have distinct := (add-votes-full ids [] List/nodup-nil
+                                        (by (l/simp [core/distinct-votes] :using all-distinct))))
+    (l/simp :using distinct)]}))
+
+(l/deflemma quorums-meet
+  "Two majorities of the same distinct ids share a member."
+  [[ids [:vec :i32]] [a [:vec :i32]] [b [:vec :i32]]]
+  (l/given [
+    distinct (l/nodup? ids)
+    a-distinct (l/nodup? a)
+    b-distinct (l/nodup? b)
+    a-in-ids (l/forall [x :in a] (l/in? x ids))
+    b-in-ids (l/forall [x :in b] (l/in? x ids))
+    a-quorum (<= (core/quorum ids) (l/len a))
+    b-quorum (<= (core/quorum ids) (l/len b))]
+    (l/exists [x :in a] (l/in? x b))
+    {:proof
+   [(l/if [meet (l/exists [x :in a] (l/in? x b))]
+      (l/exact meet)
+      ;; else a and b together are distinct ids, more of them than there are
+      [(l/have both-distinct (l/nodup? (concat a b))
+         :by [(l/rw [List/nodup-append])
+              (l/refine [a-distinct b-distinct ?_])
+              (l/intro x x-in y y-in same)
+              (l/subst same)
+              (l/exact (meet [x x-in y-in]))])
+       (l/have within (l/forall [x :in (concat a b)] (l/in? x ids))
+         :by [(l/intro x x-in)
+              (l/obtain (or in-a in-b) := (Iff/forward List/mem-append x-in))
+              [(l/exact (a-in-ids x in-a))]
+              [(l/exact (b-in-ids x in-b))]])
+       (l/have too-many := (List/subset-is-no-longer both-distinct within))
+       (l/simp [core/quorum] :at [a-quorum b-quorum])
+       (l/simp :at too-many)
+       l/omega])]}))
+
+;; ---------------------------------------------------------------------------
+;; What a candidate's or leader's state says, and each handler keeps it.
+;; ---------------------------------------------------------------------------
+
+(l/defprop granted?
+  "m is a vote that voter granted to cand for term t."
+  [[m Message] [t :nat] [cand :i32] [voter :i32]]
+  (and (= (:type m) :request-vote-response) (= (:granted m) true) (= (:term m) t)
+       (= (:to m) cand) (= (:from m) voter)))
+
+(l/defprop good?
+  "A candidate or leader voted for itself, a leader has a majority of votes,
+  and every vote it counts is its own or a granted vote on the network."
+  [[net [:vec Message]] [s RaftState]]
+  (and (l/implies (cs/campaigning? s) (= (:voted-for s) (:id s)))
+       (l/implies (= (:role s) :leader) (= (core/majority? (:peers s) (:votes s)) true))
+       (l/implies (cs/campaigning? s)
+         (l/forall [v :in (:votes s)]
+           (or (= v (:id s))
+               (l/exists [m :in net] (granted? m (:current-term s) (:id s) v)))))))
+
+(l/deflemma good-mono
+  "good? against a network holds against any larger one."
+  [[net [:vec Message]] [net2 [:vec Message]] [s RaftState]]
+  (l/implies (good? net s) (l/forall [m :in net] (l/in? m net2))
+    (good? net2 s))
+  {:proof
+   [(l/intro [self majority counted] grows)
+    (l/refine [self majority ?_])
+    (l/intro campaigning v v-in)
+    (l/obtain (or own [m m-in granted]) := (counted campaigning v v-in))
+    [(l/exact (Or/left own))]
+    [(l/exact (Or/right [m (grows m m-in) granted]))]]})
+
+(l/deflemma good-follower
+  "A follower is good?."
+  [[net [:vec Message]] [s RaftState]]
+  (l/given [follower (= (:role s) :follower)]
+    (good? net s)
+    {:proof
+   [(l/have quiet (not (cs/campaigning? s)) :by [(l/unfold cs/campaigning?) (l/rw [follower]) l/decide])
+    (l/have not-leader (not= (:role s) :leader) :by [(l/rw [follower]) l/decide])
+    (l/exact [(fn [c] (absurd c quiet)) (fn [leader] (absurd leader not-leader))
+              (fn [c] (absurd c quiet))])]}))
+
+(l/deflemma good-congr
+  "good? depends only on the role, the vote, the id, the peers, the votes
+  and the term."
+  [[net [:vec Message]] [s RaftState] [s2 RaftState]]
+  (l/given [
+    good (good? net s)
+    same-role (= (:role s2) (:role s))
+    same-vote (= (:voted-for s2) (:voted-for s))
+    same-id (= (:id s2) (:id s))
+    same-peers (= (:peers s2) (:peers s))
+    same-votes (= (:votes s2) (:votes s))
+    same-term (= (:current-term s2) (:current-term s))]
+    (good? net s2)
+    {:proof
+   [(l/unfold good? cs/campaigning?)
+    (l/rw [same-role same-vote same-id same-peers same-votes same-term])
+    (l/exact good)]}))
+
+(l/deflemma good-start-election
+  "start-election leaves a good? state: a candidate, a leader at once with
+  its own vote a majority, or the old state when not in its own peers."
+  [[net [:vec Message]] [st RaftState]]
+  (l/given [good (good? net st)]
+    (good? net (core/start-election st))
+    {:proof
+   [(l/unfold core/start-election core/become-candidate)
+    l/split
+    [l/dsimp
+     l/split
+     [(l/rename won)
+      (l/refine [(fn [_] (by (l/simp [core/become-leader])))
+                 (fn [_] (by (l/simp [core/become-leader] :using won)))
+                 ?_])
+      (l/intro _ v v-in)
+      l/left
+      (l/simp [core/become-leader] :using v-in)]
+     [(l/refine [(fn [_] (by l/simp))
+                 (fn [leader] (by (l/simp :at leader)))
+                 (fn [_ v v-in] (Or/left (by (l/simp :using v-in))))])]]
+    [(l/exact good)]]}))
+
+(l/deflemma good-request-vote
+  "Handling a RequestVote keeps good?."
+  [[net [:vec Message]] [st RaftState] [msg Message]]
+  (l/given [good (good? net st)]
+    (good? net (:state (core/handle-request-vote st msg)))
+    {:proof
+   [(l/unfold core/handle-request-vote core/request-vote-state)
+    l/dsimp
+    l/split
+    [(l/exact (good-follower _ _ (by l/simp)))]
+    [(l/unfold core/vote-advance-state core/vote-next-term)
+     (l/if [newer (< (:current-term st) (:term msg))]
+       (l/exact (good-follower _ _ (by (l/simp [newer]))))
+       (l/then (l/apply (good-congr _ _ _ good)) (l/simp [newer])))]]}))
+
+(l/deflemma good-vote-response
+  "Handling a vote reply keeps good?, when the reply is on the network and
+  addressed to the node: the vote it counts is a granted one."
+  [[net [:vec Message]] [st RaftState] [msg Message]]
+  (l/given [
+    good (good? net st)
+    on-net (l/in? msg net)
+    to-node (= (:to msg) (:id st))
+    reply (= (:type msg) :request-vote-response)]
+    (good? net (core/handle-vote-response st msg))
+    {:proof
+   [(l/unfold core/handle-vote-response)
+    l/split
+    [(l/exact (good-follower _ _ (by (l/simp [core/step-down]))))]
+    [(l/unfold core/vote-response-state)
+     l/split
+     [(l/rename eligible)
+      (l/unfold core/vote-response-eligible? :at eligible)
+      (l/simp :at eligible)
+      (l/obtain [candidate granted same-term] := eligible)
+      (l/have self (= (:voted-for st) (:id st)) := (And/left good (Or/left candidate)))
+      ;; every vote counted is the node's own or a granted one on the network
+      (l/have counted
+        (l/forall [v :in (core/add-vote (:votes st) (:from msg))]
+          (or (= v (:id st))
+              (l/exists [m :in net] (granted? m (:current-term st) (:id st) v))))
+        :by [(l/intro v v-in)
+             (l/unfold core/add-vote :at v-in)
+             (l/split :at v-in)
+             [(l/exact (And/right (And/right good) (Or/left candidate) v v-in))]
+             [(l/obtain (or old new) := (Iff/forward List/mem-append v-in))
+              [(l/exact (And/right (And/right good) (Or/left candidate) v old))]
+              [(l/simp :at new)
+               (l/subst new)
+               (l/exact (Or/right [msg on-net reply granted same-term to-node rfl]))]]])
+      l/split
+      [l/dsimp
+       l/split
+       [(l/rename won)
+        (l/refine [(fn [_] (by (l/simp [core/become-leader self])))
+                   (fn [_] (by (l/simp [core/become-leader] :using won)))
+                   ?_])
+        (l/intro _ v v-in)
+        (l/simp [core/become-leader] :at [v-in :goal])
+        (l/exact (counted v v-in))]
+       [(l/refine [(fn [_] (by (l/simp :using self)))
+                   (fn [leader] (by (l/simp [candidate] :at leader)))
+                   ?_])
+        (l/intro _ v v-in)
+        (l/simp :using (counted v v-in))]]
+      [(l/exact good)]]
+     [(l/exact good)]]]}))
+
+(l/deflemma good-append-entries
+  "Handling an AppendEntries keeps good?."
+  [[net [:vec Message]] [st RaftState] [msg Message]]
+  (l/given [good (good? net st)]
+    (good? net (:state (core/handle-append-entries st msg)))
+    {:proof
+   [(l/unfold core/handle-append-entries
+              core/append-entries-state)
+    l/dsimp
+    (l/if [older (< (:term msg) (:current-term st))]
+      [(l/simp :only [older ite-true])
+       (l/then (l/apply (good-congr _ _ _ good)) l/simp)]
+      [(l/simp :only [older ite-false])
+       (l/then l/split (l/exact (good-follower _ _ (by l/simp))))])]}))
+
+(l/deflemma good-install-snapshot
+  "Handling an InstallSnapshot keeps good?."
+  [[net [:vec Message]] [st RaftState] [msg Message]]
+  (l/given [good (good? net st)]
+    (good? net (:state (core/handle-install-snapshot st msg)))
+    {:proof
+   [(l/unfold core/handle-install-snapshot core/install-snapshot-state)
+    l/dsimp
+    (l/if [older (< (:term msg) (:current-term st))]
+      [(l/simp :only [older ite-true])
+       (l/exact good)]
+      [(l/simp :only [older ite-false])
+       (l/then l/split (l/exact (good-follower _ _ (by l/simp))))])]}))
+
+(l/deflemma good-compact
+  "compact! keeps good?."
+  [[net [:vec Message]] [st RaftState] [idx :i32]]
+  (l/given [good (good? net st)]
+    (good? net (sm/compact! st idx w/apply-command))
+    {:proof
+   [(l/unfold sm/compact! core/compact!)
+    (l/then l/split (l/try-step l/split)
+            (l/first-of (l/exact good)
+                        [(l/then (l/apply (good-congr _ _ _ good)) l/simp)]))]}))
+
+(l/deflemma good-append-response
+  "Handling an AppendEntries answer keeps good?."
+  [[net [:vec Message]] [st RaftState] [msg Message]]
+  (l/given [good (good? net st)]
+    (good? net (core/handle-append-response st msg))
+    {:proof
+   [(l/unfold core/handle-append-response core/append-response-state)
+    l/dsimp
+    (l/if [newer (< (:current-term st) (:term msg))]
+      [(l/simp :only [newer ite-true])
+       l/split
+       [(l/exact (good-follower _ _ (by l/simp)))]
+       [(l/rename leader) (l/simp :at leader)]]
+      [(l/simp :only [newer ite-false])
+       (l/then l/split (l/try-step l/split) (l/try-step l/split) (l/try-step l/split)
+               (l/first-of
+                 (l/exact good)
+                 [(l/then (l/apply (good-congr _ _ _ good))
+                          (l/simp [(cs/advance-commit-fields _) (cs/advance-commit-keeps _)]))]
+                 [(l/then (l/apply (good-congr _ _ _ good)) l/simp)]))])]}))
+
+(l/deflemma act-good
+  "Every static action of the real server keeps good?, when a delivered
+  message is on the network and addressed to the node."
+  [[w :world] [st RaftState] [step Step] [net [:vec Message]]]
+  (l/given [
+    good (good? net st)
+    nap (not= (:kind step) :add-peer)
+    nrp (not= (:kind step) :remove-peer)
+    addressed (l/implies (cs/delivered? step)
+                (and (l/in? (:msg step) net) (= (:to (:msg step)) (:id st))))]
+    (good? net (:state (l/result w (c/act st step false))))
+    {:proof
+   [(l/if [elect (= (:kind step) :tick)]
+      (l/if [was-leader (= (:role st) :leader)]
+        [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? w/event elect was-leader
+                  cs/broadcast-append-world cs/broadcast-learners-world])
+         (l/exact good)]
+        (l/if [mem (= (core/member? (:peers st) (:id st)) true)]
+          [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
+                    w/persist-model w/event elect was-leader mem cs/broadcast-append-world cs/broadcast-vote-world cs/broadcast-learners-world])
+           (l/exact (good-start-election net st good))]
+          [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
+                    w/persist-model w/event elect was-leader mem cs/broadcast-learners-world])
+           (l/exact good)]))
+      (l/if [submit (= (:kind step) :submit)]
+        [(l/simp [c/act w/model-server server/submit! server/submit-batch! metrics/inc-counter! core/append-commands w/persist-model w/event elect submit
+                  cs/broadcast-append-world])
+         (l/if [leader (= (:role st) :leader)]
+           [(l/simp [leader])
+            (l/then (l/apply (good-congr _ _ _ good))
+                    (l/simp [core/append-command cs/advance-commit-fields cs/advance-commit-keeps]))]
+           [(l/simp [leader]) (l/exact good)])]
+        (l/if [submit-c (= (:kind step) :submit-client)]
+          [(l/simp [c/act w/model-server server/submit-client! w/persist-model w/event elect submit submit-c
+                    cs/broadcast-append-world])
+           (l/if [leader (= (:role st) :leader)]
+             (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+               [(l/simp [leader fresh])
+                (l/then (l/apply (good-congr _ _ _ good))
+                        (l/simp [core/append-client-entry cs/advance-commit-fields cs/advance-commit-keeps]))]
+               [(l/simp [leader fresh]) (l/exact good)])
+             [(l/simp [leader]) (l/exact good)])]
+          (l/if [compact (= (:kind step) :compact)]
+            [(l/simp [c/act w/model-server server/compact! w/persist-model w/event
+                      elect submit submit-c compact])
+             (l/exact (good-compact net st _ good))]
+            ;; a delivered message: on the network, to this node
+            [(l/obtain [on-net to-node] := (addressed [elect submit submit-c compact nap nrp]))
+             (l/simp [c/act w/model-server server/handle! server/send-entries! w/room-model w/persist-model w/send-model w/event
+                      w/reset-deadline-model elect submit submit-c compact nap nrp cs/broadcast-append-world])
+             (l/if [rv (= (:type (:msg step)) :request-vote)]
+               [(l/simp [rv]) (l/exact (good-request-vote net st _ good))]
+               (l/if [vr (= (:type (:msg step)) :request-vote-response)]
+                 [(l/simp [rv vr]) (l/exact (good-vote-response net st _ good on-net to-node vr))]
+                 (l/if [ae (= (:type (:msg step)) :append-entries)]
+                   [(l/simp [rv vr ae]) (l/exact (good-append-entries net st _ good))]
+                   (l/if [ar (= (:type (:msg step)) :append-entries-response)]
+                     [(l/simp [rv vr ae ar]) (l/exact (good-append-response net st _ good))]
+                     (l/if [is-snap (= (:type (:msg step)) :install-snapshot)]
+                       [(l/simp [rv vr ae ar is-snap]) (l/exact (good-install-snapshot net st _ good))]
+                       [(l/simp [rv vr ae ar is-snap]) (l/exact good)])))))]))))]}))
+
+;; ---------------------------------------------------------------------------
+;; Static-configuration helpers: without :add-peer/:remove-peer, no entry
+;; carries a configuration payload and every node keeps ids as its peers.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma active-config-none
+  "active-config leaves base unchanged when no entry carries a configuration."
+  (l/forall [log [:vec raft.proof.model/Entry] base [:vec :i32]]
+    (l/implies (l/forall [e :in log] (= (:config e) []))
+      (= (core/active-config base log) base)))
+  {:proof
+   [(l/intro log)
+    (l/induction log :ih ih
+      [] [(l/intro base _) (l/simp [core/active-config])]
+      [x & xs]
+      [(l/intro base h)
+       (l/unfold core/active-config)
+       (l/simp :only [List/foldl])
+       (l/have hx (= (:config x) []) := (h x (by l/simp)))
+       (l/have hcfg (= (core/config-entry? x) false) :by (l/simp [core/config-entry? hx]))
+       (l/simp [hcfg])
+       (l/exact (ih base (fn [e e-in] (h e (List/in-rest _ e-in)))))])]})
+
+(l/deflemma merge-entry-no-config
+  "merge-entry preserves absence of configuration entries."
+  [[log [:vec raft.proof.model/Entry]] [e raft.proof.model/Entry]]
+  (l/given [hl (l/forall [x :in log] (= (:config x) [])) he (= (:config e) [])]
+    (l/forall [x :in (core/merge-entry log e)] (= (:config x) []))
+    {:proof
+   [(l/intro x x-in)
+    (l/unfold core/merge-entry :at x-in)
+    (l/dsimp :at x-in)
+    (l/split :at x-in)
+    [(l/split :at x-in)
+     [(l/exact (hl x x-in))]
+     [(l/simp :at x-in)
+      (l/obtain (or [in-l _] eq-e) := x-in)
+      [(l/exact (hl x in-l))]
+      [(l/rw [eq-e]) (l/exact he)]]]
+    [(l/simp :at x-in)
+     (l/obtain (or [in-l _] eq-e) := x-in)
+     [(l/exact (hl x in-l))]
+     [(l/rw [eq-e]) (l/exact he)]]]}))
+
+(l/deflemma merge-log-no-config
+  "merge-log preserves absence of configuration entries."
+  (l/forall [es [:vec raft.proof.model/Entry] base [:vec raft.proof.model/Entry]]
+    (l/implies (l/forall [x :in base] (= (:config x) []))
+               (l/forall [x :in es] (= (:config x) []))
+      (l/forall [x :in (core/merge-log base es)] (= (:config x) []))))
+  {:proof
+   [(l/intro es)
+    (l/induction es :ih ih
+      [] [(l/intro base hb _) (l/simp [core/merge-log] :using hb)]
+      [e & rest]
+      [(l/intro base hb hes)
+       (l/unfold core/merge-log)
+       (l/simp :only [List/foldl])
+       (l/exact (ih _ (merge-entry-no-config base e hb (hes e (by l/simp)))
+                    (fn [x x-in] (hes x (List/in-rest _ x-in)))))])]})
+
+(l/defprop static-msg?
+  "A message in a static cluster carries no config entries and carries ids as
+  its snapshot config."
+  [[ids [:vec :i32]] [m Message]]
+  (and (l/forall [e :in (c/appended-entries m)] (= (:config e) []))
+       (l/implies (= (:type m) :install-snapshot)
+         (and (= (:snapshot-config m) ids)
+              (= (:config (:snapshot-entry m)) [])))))
+
+(l/defprop static-state?
+  "A state in a static cluster has peers = ids, snapshot-config = ids, and no
+  config entries in its log."
+  [[ids [:vec :i32]] [s RaftState]]
+  (and (= (:peers s) ids)
+       (= (:snapshot-config s) ids)
+       (l/forall [e :in (:log s)] (= (:config e) []))))
+
+(l/deflemma static-state-of-send
+  "A message ok at a static state is static-msg?."
+  [[ids [:vec :i32]] [step Step] [d RaftState] [m Message]]
+  (l/given [st-ok (static-state? ids d) ok (cs/send-ok? step d m)]
+    (static-msg? ids m)
+    {:proof
+   [(l/obtain [_ same-sc no-cfg] := st-ok)
+    (l/obtain [_ _ _ es-in _ _ _ is-snap _] := ok)
+    (l/refine [(fn [e e-in] (no-cfg e (es-in e e-in))) ?_])
+    (l/intro h-is)
+    (l/obtain [is-msg _] := (is-snap h-is))
+    (l/rw [is-msg])
+    (l/simp [cluster/install-snapshot-msg core/install-snapshot-request same-sc])
+    (l/have step-mem
+      (l/forall [xs [:vec raft.proof.model/Entry] a raft.proof.model/Entry]
+        (or (= (reduce (fn [f e] (if (= (:index e) (:snapshot-index d)) e f)) a xs) a)
+            (l/in? (reduce (fn [f e] (if (= (:index e) (:snapshot-index d)) e f)) a xs) xs)))
+      :by [(l/intro xs)
+           (l/induction xs :ih ih
+             [] [(l/intro a) (l/exact (Or/left rfl))]
+             [x & xs']
+             [(l/intro a)
+              (l/simp :only [List/foldl])
+              (l/split)
+              [(l/obtain (or h1 h2) := (ih x))
+               [(l/rw [h1]) (l/exact (Or/right (by l/simp)))]
+               [(l/exact (Or/right (List/in-rest _ h2)))]]
+              [(l/obtain (or h1 h2) := (ih a))
+               [(l/exact (Or/left h1))]
+               [(l/exact (Or/right (List/in-rest _ h2)))]]])])
+    (l/have fold-mem (or (= (core/entry-at (:log d) (:snapshot-index d)) (core/missing-entry))
+                         (l/in? (core/entry-at (:log d) (:snapshot-index d)) (:log d)))
+      :by [(l/unfold core/entry-at)
+           (l/exact (step-mem (:log d) (core/missing-entry)))])
+    (l/obtain (or is-miss in-log) := fold-mem)
+    [(l/rw [is-miss]) (l/simp [core/missing-entry core/entry])]
+    [(l/exact (no-cfg _ in-log))]]}))
+
+(l/deflemma advance-commit-static
+  "advance-commit keeps static-state?."
+  [[ids [:vec :i32]] [s RaftState]]
+  (l/given [st-ok (static-state? ids s)]
+    (static-state? ids (core/advance-commit s))
+    {:proof
+   [(l/obtain [p sc nc] := st-ok)
+    (l/unfold static-state? core/advance-commit core/advance-commit-to)
+    l/dsimp
+    (l/then l/split (l/try-step l/split) (l/exact [p sc nc]))]}))
+
+(l/deflemma act-static
+  "Every static action of the real server keeps static-state?."
+  [[w :world] [ids [:vec :i32]] [st RaftState] [step Step]]
+  (l/given [
+    st-ok (static-state? ids st)
+    nap (not= (:kind step) :add-peer)
+    nrp (not= (:kind step) :remove-peer)
+    msg-ok (l/implies (cs/delivered? step) (static-msg? ids (:msg step)))]
+    (static-state? ids (:state (l/result w (c/act st step false))))
+    {:proof
+   [(l/obtain [same-peers same-sc no-cfg] := st-ok)
+    (l/if [elect (= (:kind step) :tick)]
+      (l/if [was-leader (= (:role st) :leader)]
+        [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? w/event elect was-leader
+                  cs/broadcast-append-world cs/broadcast-learners-world])
+         (l/exact [same-peers same-sc no-cfg])]
+        (l/if [mem (= (core/member? (:peers st) (:id st)) true)]
+          [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
+                    w/persist-model w/event elect was-leader mem cs/broadcast-append-world cs/broadcast-vote-world cs/broadcast-learners-world])
+           (l/unfold static-state? core/start-election core/become-candidate)
+           (l/simp [mem core/become-leader same-peers same-sc])
+           (l/exact no-cfg)]
+          [(l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
+                    w/persist-model w/event elect was-leader mem cs/broadcast-learners-world])
+           (l/exact [same-peers same-sc no-cfg])]))
+      (l/if [submit (= (:kind step) :submit)]
+        [(l/simp [c/act w/model-server server/submit! server/submit-batch! metrics/inc-counter! core/append-commands w/persist-model w/event elect submit
+                  cs/broadcast-append-world])
+         (l/if [leader (= (:role st) :leader)]
+           [(l/simp [leader])
+            (l/unfold core/append-command)
+            l/dsimp
+            (l/apply advance-commit-static)
+            (l/refine [same-peers same-sc ?_])
+            (l/intro e e-in)
+            (l/simp [core/entry] :at e-in)
+            (l/obtain (or old eq) := e-in)
+            [(l/exact (no-cfg e old))] [(l/rw [eq])]]
+           [(l/simp [leader]) (l/exact [same-peers same-sc no-cfg])])]
+        (l/if [submit-c (= (:kind step) :submit-client)]
+          [(l/simp [c/act w/model-server server/submit-client! w/persist-model w/event elect submit submit-c
+                    cs/broadcast-append-world])
+           (l/if [leader (= (:role st) :leader)]
+             (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+               [(l/simp [leader fresh])
+                (l/unfold core/append-client-entry)
+                l/dsimp
+                (l/apply advance-commit-static)
+                (l/refine [same-peers same-sc ?_])
+                (l/intro e e-in)
+                (l/simp [core/entry] :at e-in)
+                (l/obtain (or old eq) := e-in)
+                [(l/exact (no-cfg e old))] [(l/rw [eq])]]
+               [(l/simp [leader fresh]) (l/exact [same-peers same-sc no-cfg])])
+             [(l/simp [leader]) (l/exact [same-peers same-sc no-cfg])])]
+          (l/if [compact (= (:kind step) :compact)]
+            [(l/simp [c/act w/model-server server/compact! w/persist-model w/event
+                      elect submit submit-c compact])
+             (l/unfold sm/compact! core/compact!)
+             (l/split)
+             [(l/exact [same-peers same-sc no-cfg])]
+             [l/dsimp
+              (l/split)
+              [(l/exact [same-peers same-sc no-cfg])]
+              [(l/split)
+               [(l/exact [same-peers same-sc no-cfg])]
+               [(l/unfold static-state?)
+                l/dsimp
+                (l/refine [same-peers ?_ ?_])
+                [(l/rw [(active-config-none _ _ (fn [e e-in] (by (l/simp :at e-in) (l/exact (no-cfg e (And/left e-in))))))])
+                 (l/exact same-sc)]
+                [(l/intro e e-in) (l/simp :at e-in) (l/exact (no-cfg e (And/left e-in)))]]]]]
+            [(l/have m-ok := (msg-ok [elect submit submit-c compact nap nrp]))
+             (l/simp [c/act w/model-server server/handle! server/send-entries! w/room-model w/persist-model w/send-model w/event
+                      w/reset-deadline-model elect submit submit-c compact nap nrp cs/broadcast-append-world])
+             (l/if [rv (= (:type (:msg step)) :request-vote)]
+               [(l/simp [rv])
+                (l/unfold core/handle-request-vote core/request-vote-state core/vote-advance-state)
+                l/dsimp (l/split)
+                [(l/exact [same-peers same-sc no-cfg])]
+                [(l/exact [same-peers same-sc no-cfg])]]
+               (l/if [vr (= (:type (:msg step)) :request-vote-response)]
+                 [(l/simp [vr rv])
+                  (l/unfold core/handle-vote-response core/vote-response-state)
+                  (l/split)
+                  [(l/unfold core/step-down static-state?) (l/exact [same-peers same-sc no-cfg])]
+                  [(l/split)
+                   [(l/split)
+                    [l/dsimp (l/split)
+                     [(l/unfold core/become-leader static-state?) (l/exact [same-peers same-sc no-cfg])]
+                     [(l/unfold static-state?) (l/exact [same-peers same-sc no-cfg])]]
+                    [(l/exact [same-peers same-sc no-cfg])]]
+                   [(l/exact [same-peers same-sc no-cfg])]]]
+                 (l/if [ae (= (:type (:msg step)) :append-entries)]
+                   [(l/simp [ae vr rv])
+                    (l/unfold core/handle-append-entries
+                              core/append-entries-state)
+                    l/dsimp
+                    (l/have merged-nc := (merge-log-no-config (:entries (:msg step)) (:log st) no-cfg
+                                                           (by (l/rw [(<- (cs/appended-by-append _ ae))])
+                                                               (l/exact (And/left m-ok)))))
+                    (l/then l/split (l/try-step l/split) (l/try-step l/split)
+                            (l/first-of
+                              [(l/unfold static-state?) (l/exact [same-peers same-sc no-cfg])]
+                              [(l/unfold static-state?) l/dsimp
+                               (l/exact [(Eq/trans (active-config-none _ _ merged-nc) same-sc)
+                                         same-sc merged-nc])]))]
+                   (l/if [ar (= (:type (:msg step)) :append-entries-response)]
+                     [(l/simp [ar ae vr rv])
+                      (l/unfold core/handle-append-response core/append-response-state)
+                      l/dsimp
+                      (l/if [newer (< (:current-term st) (:term (:msg step)))]
+                        [(l/simp [newer])
+                         (l/unfold static-state?)
+                         (l/exact [same-peers same-sc no-cfg])]
+                        [(l/simp :only [newer ite-false])
+                         (l/if [leader (= (:role st) :leader)]
+                           (l/if [same-t (= (:term (:msg step)) (:current-term st))]
+                             (l/if [succ (= (:success (:msg step)) true)]
+                               (l/if [gt (< (get (:match st) (:from (:msg step)) 0) (:match-index (:msg step)))]
+                                 [(l/simp [leader same-t succ gt])
+                                  (l/apply advance-commit-static)
+                                  (l/unfold static-state?)
+                                  (l/exact [same-peers same-sc no-cfg])]
+                                 [(l/simp [leader same-t succ gt])
+                                  (l/unfold static-state?)
+                                  (l/exact [same-peers same-sc no-cfg])])
+                               [(l/simp [leader same-t succ])
+                                (l/unfold static-state?)
+                                (l/exact [same-peers same-sc no-cfg])])
+                             [(l/simp [leader same-t]) (l/exact [same-peers same-sc no-cfg])])
+                           [(l/simp [leader]) (l/exact [same-peers same-sc no-cfg])])])]
+                     (l/if [is-snap (= (:type (:msg step)) :install-snapshot)]
+                       [(l/simp [is-snap ar ae vr rv])
+                        (l/obtain [msg-sc msg-se-nc] := ((And/right m-ok) is-snap))
+                        (l/unfold core/handle-install-snapshot core/install-snapshot-state)
+                        l/dsimp
+                        (l/if [older (< (:term (:msg step)) (:current-term st))]
+                          [(l/simp [older]) (l/exact [same-peers same-sc no-cfg])]
+                          [(l/simp :only [older ite-false])
+                           (l/if [c1 (<= (:last-included-index (:msg step)) (:commit-index st))]
+                             [(l/simp [c1]) (l/unfold static-state?) (l/exact [same-peers same-sc no-cfg])]
+                             (l/if [c2 (<= (:last-included-index (:msg step)) (:snapshot-index st))]
+                               [(l/simp [c1 c2]) (l/unfold static-state?) (l/exact [same-peers same-sc no-cfg])]
+                               (l/if [c3 (<= (:last-included-index (:msg step)) 0)]
+                                 [(l/simp [c1 c2 c3]) (l/unfold static-state?) (l/exact [same-peers same-sc no-cfg])]
+                                 [(l/simp :only [c1 c2 c3 ite-false])
+                                  (l/if [f1 (= (:index (core/entry-at (:log st) (:last-included-index (:msg step)))) -1)]
+                                    [(l/simp [f1])
+                                     (l/have se-nc (l/forall [e :in [(:snapshot-entry (:msg step))]] (= (:config e) []))
+                                       :by [(l/intro e e-in) (l/simp :at e-in) (l/rw [e-in]) (l/exact msg-se-nc)])
+                                     (l/unfold static-state?) l/dsimp
+                                     (l/exact [(Eq/trans (active-config-none _ _ se-nc) msg-sc) msg-sc se-nc])]
+                                    (l/if [f2 (= (:term (core/entry-at (:log st) (:last-included-index (:msg step))))
+                                                 (:last-included-term (:msg step)))]
+                                      [(l/simp [f1 f2])
+                                       (l/have filt-nc
+                                         (l/forall [e :in (vec (filter (fn [x] (<= (:last-included-index (:msg step)) (:index x))) (:log st)))]
+                                           (= (:config e) []))
+                                         :by [(l/intro e e-in) (l/simp :at e-in) (l/exact (no-cfg e (And/left e-in)))])
+                                       (l/unfold static-state?) l/dsimp
+                                       (l/exact [(Eq/trans (active-config-none _ _ filt-nc) msg-sc) msg-sc filt-nc])]
+                                      [(l/simp [f1 f2])
+                                       (l/have se-nc (l/forall [e :in [(:snapshot-entry (:msg step))]] (= (:config e) []))
+                                         :by [(l/intro e e-in) (l/simp :at e-in) (l/rw [e-in]) (l/exact msg-se-nc)])
+                                       (l/unfold static-state?) l/dsimp
+                                       (l/exact [(Eq/trans (active-config-none _ _ se-nc) msg-sc) msg-sc se-nc])]))])))])]
+                       [(l/simp [is-snap ar ae vr rv])
+                        (l/exact [same-peers same-sc no-cfg])])))))]))))]}))
+
+;; ---------------------------------------------------------------------------
+;; One node's step inside the cluster.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma events-frame
+  "Ok events keep the id, and what they send is from the node."
+  (l/forall [step Step evs [:vec WorldEvent] d RaftState ms [:vec Message]]
+    (l/implies (cs/events-ok? step d evs)
+      (and (= (:id (reduce c/disk-step d evs)) (:id d))
+           (l/forall [m :in (reduce c/sent-step ms evs)]
+             (or (l/in? m ms) (= (:from m) (:id d)))))))
+  {:proof
+   [(l/intro step evs)
+    (l/induction evs :ih ih
+      [] [(l/intro d ms _) (l/exact [rfl (fn [_ m-in] (Or/left m-in))])]
+      [e & es]
+      [(l/intro d ms ok)
+       (l/obtain [persist-ok send-ok rest-ok] := ok)
+       (l/simp :only [List/foldl])
+       (l/obtain [same-id from-node] := (ih _ _ rest-ok))
+       ;; the first event: a persist, a send, or neither
+       (l/have first-ok
+         (and (= (:id (c/disk-step d e)) (:id d))
+              (l/forall [m :in (c/sent-step ms e)] (or (l/in? m ms) (= (:from m) (:id d)))))
+         :by [(l/unfold c/disk-step c/sent-step)
+              (l/if [persist (= (:kind e) :persist)]
+                [(l/have not-send (not= (:kind e) :send) :by [(l/rw [persist]) l/decide])
+                 (l/rw [(if-holds persist) (if-fails not-send)])
+                 (l/exact [(And/left (persist-ok persist))
+                           (fn [_ m-in] (Or/left m-in))])]
+                [(l/rw [(if-fails persist)])
+                 (l/if [send (= (:kind e) :send)]
+                   [(l/rw [(if-holds send)])
+                    (l/refine [rfl ?_])
+                    (l/intro m m-in)
+                    (l/obtain (or old new) := (Iff/forward List/mem-append m-in))
+                    [(l/exact (Or/left old))]
+                    [(l/exact (Or/right (And/left (And/right (send-ok send m new)))))]]
+                   [(l/rw [(if-fails send)]) (l/exact [rfl (fn [_ m-in] (Or/left m-in))])])])])
+       (l/refine [(Eq/trans same-id (And/left first-ok)) ?_])
+       (l/intro m m-in)
+       (l/obtain (or earlier from-it) := (from-node m m-in))
+       [(l/exact (And/right first-ok m earlier))]
+       [(l/exact (Or/right (Eq/trans from-it (And/left first-ok))))]])]})
+
+(l/deflemma sent-grows
+  "What a node sent only grows."
+  (l/forall [evs [:vec WorldEvent] ms [:vec Message] m Message]
+    (l/implies (l/in? m ms) (l/in? m (reduce c/sent-step ms evs))))
+  {:proof
+   [(l/intro evs)
+    (l/induction evs :ih ih
+      [] [(l/intro ms m m-in) (l/exact m-in)]
+      [e & es]
+      [(l/intro ms m m-in)
+       (l/simp :only [List/foldl])
+       (l/apply ih)
+       (l/unfold c/sent-step)
+       l/split
+       [(l/exact (List/in-first-list _ m-in))]
+       [(l/exact m-in)]])]})
+
+(l/deflemma events-send-static
+  "If both the old disk and persisted state are static-state?, every newly
+  sent message is static-msg?."
+  (l/forall [ids [:vec :i32] step Step s RaftState evs [:vec WorldEvent] d RaftState ms [:vec Message]]
+    (l/implies (cs/events-ok? step d evs) (cs/persists-only? s evs)
+               (static-state? ids d) (static-state? ids s)
+      (l/forall [m :in (reduce c/sent-step ms evs)]
+        (or (l/in? m ms) (static-msg? ids m)))))
+  {:proof
+   [(l/intro ids step s evs)
+    (l/induction evs :ih ih
+      [] [(l/intro d ms _ _ _ _ m m-in) (l/exact (Or/left m-in))]
+      [e & es]
+      [(l/intro d ms ok only d-st s-st)
+       (l/obtain [_ sends-ok rest-ok] := ok)
+       (l/simp :only [List/foldl])
+       (l/intro m m-in)
+       (l/have rest-only (cs/persists-only? s es)
+         := (fn [x x-in] (only x (List/in-rest _ x-in))))
+       (l/if [persist (= (:kind e) :persist)]
+         [(l/have to-s (= (c/disk-step d e) s)
+            :by [(l/unfold c/disk-step) (l/rw [(if-holds persist)])
+                 (l/exact (only e (by l/simp) persist))])
+          (l/have not-send (not= (:kind e) :send) :by [(l/rw [persist]) l/decide])
+          (l/have sends-nothing (= (c/sent-step ms e) ms)
+            :by [(l/unfold c/sent-step) (l/rw [(if-fails not-send)])])
+          (l/rw [to-s] :at rest-ok)
+          (l/rw [sends-nothing] :at m-in)
+          (l/exact (ih s ms rest-ok rest-only s-st s-st m m-in))]
+         [(l/have kept (= (c/disk-step d e) d)
+            :by [(l/unfold c/disk-step) (l/rw [(if-fails persist)])])
+          (l/rw [kept] :at rest-ok)
+          (l/obtain (or old new-st) := (ih d (c/sent-step ms e) rest-ok rest-only d-st s-st m m-in))
+          [(l/unfold c/sent-step :at old)
+           (l/if [send (= (:kind e) :send)]
+             [(l/rw [(if-holds send)] :at old)
+              (l/obtain (or before sent-now) := (Iff/forward List/mem-append old))
+              [(l/exact (Or/left before))]
+              [(l/exact (Or/right (static-state-of-send ids step d m d-st (sends-ok send m sent-now))))]]
+             [(l/rw [(if-fails send)] :at old)
+              (l/exact (Or/left old))])]
+          [(l/exact (Or/right new-st))]])])]})
+
+(l/defprop node-ok?
+  "A node in a static cluster: crash-safe, its peers are the cluster's ids,
+  what it sent is from it with no config entries (and its snapshot-config is
+  ids with no config entries in its log), and its state is good? against the
+  network."
+  [[ids [:vec :i32]] [net [:vec Message]] [n Node]]
+  (and (cs/node-inv? n)
+       (= (:peers (:disk n)) ids)
+       (and (l/forall [m :in (:sent n)] (and (= (:from m) (:id (:disk n))) (static-msg? ids m)))
+            (= (:snapshot-config (:disk n)) ids)
+            (l/forall [e :in (:log (:disk n))] (= (:config e) [])))
+       (good? net (:disk n))))
+
+(l/deflemma node-ok-mono
+  "node-ok? against a network holds against any larger one."
+  [[ids [:vec :i32]] [net [:vec Message]] [net2 [:vec Message]] [n Node]]
+  (l/implies (node-ok? ids net n) (l/forall [m :in net] (l/in? m net2))
+    (node-ok? ids net2 n))
+  {:proof
+   [(l/intro [inv peers from-node good] grows)
+    (l/exact [inv peers from-node (good-mono _ _ _ good grows)])]})
+
+(l/deflemma node-step-ok
+  "A node's static step in the cluster keeps node-ok? and its id, and what it
+  sent only grows, when a delivered message is on the network and addressed
+  to it."
+  [[w :world] [n Node] [step Step] [ids [:vec :i32]] [net [:vec Message]]]
+  (l/implies (node-ok? ids net n)
+             (l/forall [m :in net] (static-msg? ids m))
+             (not= (:kind step) :add-peer)
+             (not= (:kind step) :remove-peer)
+             (l/implies (cs/delivered? step)
+               (and (l/in? (:msg step) net) (= (:to (:msg step)) (:id (:mem n)))))
+    (and (node-ok? ids net (l/result w (c/node-step n step false)))
+         (= (:id (:mem (l/result w (c/node-step n step false)))) (:id (:mem n)))
+         (l/forall [m :in (:sent n)] (l/in? m (:sent (l/result w (c/node-step n step false)))))))
+  {:proof
+   [(l/intro [inv same-peers [from-node same-sc no-cfg] good] net-st nap nrp addressed)
+    (l/have inv-after := (cs/node-step-inv w n step inv))
+    (l/obtain [mem-is-disk real backed self] := inv)
+    (l/have ok := (cs/act-ok w (:disk n) step real self))
+    (l/have good-after := (act-good w (:disk n) step net good nap nrp
+                                    (by (l/rw [(<- mem-is-disk)]) (l/exact addressed))))
+    (l/have st-before (static-state? ids (:disk n)) := [same-peers same-sc no-cfg])
+    (l/have st-after := (act-static w ids (:disk n) step st-before nap nrp
+                                    (fn [del] (net-st _ (And/left (addressed del))))))
+    (l/unfold c/node-step :at [inv-after :goal])
+    (l/rw [mem-is-disk] :at [inv-after :goal])
+    l/split
+    (l/rename h world result)
+    (l/simp :only [result] :at [inv-after ok good-after st-after])
+    (l/obtain [events-ok to-final only] := ok)
+    (l/if [crash (= (:crash step) true)]
+      ;; a crash: the disk is the old one or the final state
+      [(l/simp :only [crash ite-true] :at [inv-after :goal])
+       (l/obtain [id-kept from-it] :=
+         (events-frame _ _ (:disk n) (:sent n) (cs/events-ok-take _ _ _ (:cut step) events-ok)))
+       (l/have sent-st :=
+         (events-send-static ids _ _ _ (:disk n) (:sent n)
+                             (cs/events-ok-take _ _ _ (:cut step) events-ok)
+                             (cs/persists-only-take _ _ (:cut step) only) st-before st-after))
+       (l/have disk-st (static-state? ids (reduce c/disk-step (:disk n) (take (:cut step) (:events h))))
+         :by [(l/obtain (or old new) :=
+                (cs/disk-of-persists _ _ (:disk n) (cs/persists-only-take _ _ (:cut step) only)))
+              [(l/rw [old]) (l/exact st-before)]
+              [(l/rw [new]) (l/exact st-after)]])
+       (l/obtain [d-peers d-sc d-nc] := disk-st)
+       (l/refine [[inv-after d-peers [?_ d-sc d-nc] ?_] id-kept
+                  (fn [m m-in] (sent-grows _ _ m m-in))])
+       [(l/intro m m-in)
+        (l/refine [?_ ?_])
+        [(l/rw [id-kept])
+         (l/obtain (or old new) := (from-it m m-in))
+         [(l/exact (And/left (from-node m old)))]
+         [(l/exact new)]]
+        [(l/obtain (or old new) := (sent-st m m-in))
+         [(l/exact (And/right (from-node m old)))]
+         [(l/exact new)]]]
+       [(l/obtain (or old new) :=
+          (cs/disk-of-persists _ _ (:disk n) (cs/persists-only-take _ _ (:cut step) only)))
+        [(l/rw [old]) (l/exact good)]
+        [(l/rw [new]) (l/exact good-after)]]]
+      ;; no crash: memory and disk are the final state
+      [(l/simp :only [crash Bool/false-eq-true ite-false] :at [inv-after :goal])
+       (l/obtain [id-kept from-it] := (events-frame _ _ (:disk n) (:sent n) events-ok))
+       (l/have sent-st :=
+         (events-send-static ids _ _ _ (:disk n) (:sent n) events-ok only st-before st-after))
+       (l/obtain [a-peers a-sc a-nc] := st-after)
+       (l/refine [[inv-after (by (l/rw [to-final]) (l/exact a-peers))
+                   [?_ (by (l/rw [to-final]) (l/exact a-sc)) (by (l/rw [to-final]) (l/exact a-nc))]
+                   (by (l/rw [to-final]) (l/exact good-after))]
+                  ?_ (fn [m m-in] (sent-grows _ _ m m-in))])
+       [(l/intro m m-in)
+        (l/refine [?_ ?_])
+        [(l/rw [id-kept])
+         (l/obtain (or old new) := (from-it m m-in))
+         [(l/exact (And/left (from-node m old)))]
+         [(l/exact new)]]
+        [(l/obtain (or old new) := (sent-st m m-in))
+         [(l/exact (And/right (from-node m old)))]
+         [(l/exact new)]]]
+       [(l/rw [(<- to-final)]) (l/exact id-kept)]])]})
+
+;; ---------------------------------------------------------------------------
+;; The cluster: every step keeps the invariant.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma mem-network
+  "A message is on the network when some node sent it."
+  [[nodes [:vec Node]] [m Message]]
+  (l/iff (l/in? m (s/network nodes)) (l/exists [n :in nodes] (l/in? m (:sent n))))
+  {:proof
+   [(l/unfold s/network)
+    (l/rw [(<- List/flatMap-eq-foldl)])
+    l/simp]})
+
+(l/defprop cluster-inv?
+  "The nodes are the ids, in order, and each is ok against the network."
+  [[ids [:vec :i32]] [nodes [:vec Node]]]
+  (and (= (map (fn [n] (:id (:mem n))) nodes) ids)
+       (l/forall [n :in nodes] (node-ok? ids (s/network nodes) n))))
+
+(l/deflemma network-static
+  "Under cluster-inv?, every message on the network is static-msg?."
+  [[ids [:vec :i32]] [nodes [:vec Node]]]
+  (l/given [inv (cluster-inv? ids nodes)]
+    (l/forall [m :in (s/network nodes)] (static-msg? ids m))
+    {:proof
+   [(l/intro m m-in)
+    (l/obtain [n n-in sent] := (Iff/forward (mem-network _ _) m-in))
+    (l/obtain [_ _ [from-st _ _] _] := (And/right inv n n-in))
+    (l/exact (And/right (from-st m sent)))]}))
+
+(l/defprop target-step?
+  "In a cluster step a node stays, or it is the target and takes the step
+  (from some world)."
+  [[target :i32] [step Step] [x Node] [y Node]]
+  (or (= y x)
+      (and (= (:id (:mem x)) target)
+           (l/exists [v :world] (= y (l/result v (c/node-step x step false)))))))
+
+(l/deflemma step-node-target
+  "step-node: the target takes the step, any other node stays."
+  [[w :world] [x Node] [target :i32] [step Step]]
+  (target-step? target step x (l/result w (s/step-node x target step false)))
+  {:proof
+   [(l/unfold s/step-node)
+    l/split
+    [(l/rename is-target) (l/exact (Or/right [is-target w rfl]))]
+    [(l/exact (Or/left rfl))]]})
+
+(l/deflemma target-step-ok
+  "A node's stay or static step in a cluster step keeps node-ok? and its id,
+  and what it sent only grows, when a delivered message is on the network and
+  addressed to the target."
+  [[ids [:vec :i32]] [net [:vec Message]] [target :i32] [step Step] [x Node] [y Node]]
+  (l/given [
+    ok (node-ok? ids net x)
+    net-st (l/forall [m :in net] (static-msg? ids m))
+    nap (not= (:kind step) :add-peer)
+    nrp (not= (:kind step) :remove-peer)
+    addressed (l/implies (cs/delivered? step)
+                (and (l/in? (:msg step) net) (= (:to (:msg step)) target)))
+    moved (target-step? target step x y)]
+    (and (node-ok? ids net y)
+       (= (:id (:mem y)) (:id (:mem x)))
+       (l/forall [m :in (:sent x)] (l/in? m (:sent y))))
+    {:proof
+   [(l/obtain (or stayed [is-target [v stepped]]) := moved)
+    [(l/subst stayed) (l/exact [ok rfl (fn [_ m-in] m-in)])]
+    [(l/subst stepped)
+     (l/exact (node-step-ok v x step ids net ok net-st nap nrp
+                (fn [delivered] [(And/left (addressed delivered))
+                                 (Eq/trans (And/right (addressed delivered)) (Eq/symm is-target))])))]]}))
+
+(l/deflemma step-nodes-image
+  "Each node after step-nodes is a node before it that stayed or stepped."
+  [[w :world] [nodes [:vec Node]] [target :i32] [step Step] [y Node]]
+  (l/given [y-in (l/in? y (l/result w (s/step-nodes nodes target step false)))]
+    (l/exists [x :in nodes] (target-step? target step x y))
+    {:proof
+   [(l/unfold s/step-nodes :at y-in)
+    (l/obtain [x x-in v same] :=
+      (l/mapv-image (fn [v n] (l/result v (s/step-node n target step false)))
+                    (fn [v n] (l/after v (s/step-node n target step false)))
+                    y-in (fn [_ _] rfl)))
+    (l/subst same)
+    (l/exact [x x-in (step-node-target v x target step)])]}))
+
+(l/deflemma step-nodes-preimage
+  "Each node before step-nodes, stayed or stepped, is a node after it."
+  [[w :world] [nodes [:vec Node]] [target :i32] [step Step] [x Node]]
+  (l/given [x-in (l/in? x nodes)]
+    (l/exists [y :in (l/result w (s/step-nodes nodes target step false))]
+    (target-step? target step x y))
+    {:proof
+   [(l/unfold s/step-nodes)
+    (l/obtain [v after] :=
+      (l/mapv-preimage (fn [v n] (l/result v (s/step-node n target step false)))
+                       (fn [v n] (l/after v (s/step-node n target step false)))
+                       w x-in (fn [_ _] rfl)))
+    (l/exact [_ after (step-node-target v x target step)])]}))
+
+(l/deflemma step-nodes-ids
+  "step-nodes keeps the nodes' ids in order, when each node's stay or step
+  keeps its id."
+  [[w :world] [nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [keeps (l/forall [x :in nodes y Node]
+            (l/implies (target-step? target step x y) (= (:id (:mem y)) (:id (:mem x)))))]
+    (= (map (fn [n] (:id (:mem n))) (l/result w (s/step-nodes nodes target step false)))
+     (map (fn [n] (:id (:mem n))) nodes))
+    {:proof
+   [(l/unfold s/step-nodes)
+    (l/apply (l/mapv-map (fn [v n] (l/result v (s/step-node n target step false)))
+                         (fn [v n] (l/after v (s/step-node n target step false)))
+                         _ _ (fn [_ _] rfl)))
+    (l/intro v x x-in)
+    (l/exact (keeps x x-in _ (step-node-target v x target step)))]}))
+
+(l/defprop addressed?
+  "A static cluster step: never :add-peer or :remove-peer, and a delivered
+  message is on the network and addressed to the target."
+  [[nodes [:vec Node]] [target :i32] [step Step]]
+  (and (not= (:kind step) :add-peer)
+       (not= (:kind step) :remove-peer)
+       (l/implies (cs/delivered? step)
+         (and (l/in? (:msg step) (s/network nodes)) (= (:to (:msg step)) target)))))
+
+(l/deflemma addressed-delivered
+  "Extract the delivery clause from addressed?."
+  [[nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [addressed (addressed? nodes target step) delivered (cs/delivered? step)]
+    (and (l/in? (:msg step) (s/network nodes)) (= (:to (:msg step)) target))
+    {:proof [(l/exact ((And/right (And/right addressed)) delivered))]}))
+
+(l/deflemma step-nodes-grows
+  "step-nodes of an addressed? step only grows the network: each node's
+  stay or step keeps what it sent."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [inv (cluster-inv? ids nodes) addressed (addressed? nodes target step)]
+    (l/forall [m :in (s/network nodes)]
+    (l/in? m (s/network (l/result w (s/step-nodes nodes target step false)))))
+    {:proof
+   [(l/obtain [nap nrp del] := addressed)
+    (l/intro m m-in)
+    (l/obtain [x x-in sent] := (Iff/forward (mem-network _ _) m-in))
+    (l/obtain [y y-in moved] := (step-nodes-preimage w nodes target step x x-in))
+    (l/have kept := (target-step-ok _ _ _ _ x y (And/right inv x x-in) (network-static ids nodes inv) nap nrp del moved))
+    (l/exact (Iff/backward (mem-network _ _) [y y-in (And/right (And/right kept) m sent)]))]}))
+
+(l/deflemma step-nodes-inv
+  "step-nodes of an addressed? step keeps the cluster invariant."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [inv (cluster-inv? ids nodes) addressed (addressed? nodes target step)]
+    (cluster-inv? ids (l/result w (s/step-nodes nodes target step false)))
+    {:proof
+   [(l/obtain [nap nrp del] := addressed)
+    (l/have net-st := (network-static ids nodes inv))
+    (l/refine [?_ ?_])
+    ;; each node's stay or step keeps its id
+    [(l/rw [(<- (And/left inv))])
+     (l/exact (step-nodes-ids w nodes target step
+                (fn [x x-in y moved]
+                  (And/left (And/right (target-step-ok _ _ _ _ x y (And/right inv x x-in) net-st nap nrp del moved))))))]
+    ;; and keeps it ok, against the grown network
+    [(l/intro y y-in)
+     (l/obtain [x x-in moved] := (step-nodes-image w nodes target step y y-in))
+     (l/exact (node-ok-mono _ _ _ _
+                (And/left (target-step-ok _ _ _ _ x y (And/right inv x x-in) net-st nap nrp del moved))
+                (step-nodes-grows w ids nodes target step inv [nap nrp del])))]]}))
+
+;; ---------------------------------------------------------------------------
+;; A server that starts again: raft.core/restarted reads its disk.
+;; ---------------------------------------------------------------------------
+
+(l/defprop restarted-from?
+  "y is x, or x started again."
+  [[x Node] [y Node]]
+  (or (= y x) (= y (c/restart-node x))))
+
+(l/deflemma restart-crashed-from
+  "restart-crashed leaves a node as it is, or starts it again."
+  [[x Node] [target :i32] [crash :bool]]
+  (restarted-from? x (if (= (:id (:mem x)) target) (c/restart-crashed x crash) x))
+  {:proof
+   [(l/unfold c/restart-crashed)
+    l/split
+    [l/split
+     [(l/exact (Or/right rfl))]
+     [(l/exact (Or/left rfl))]]
+    [(l/exact (Or/left rfl))]]})
+
+(l/deflemma restart-nodes-image
+  "Each node after restart-nodes is a node before it, or one that started again."
+  [[nodes [:vec Node]] [target :i32] [crash :bool] [y Node]]
+  (l/given [y-in (l/in? y (s/restart-nodes nodes target crash))]
+    (l/exists [x :in nodes] (restarted-from? x y))
+    {:proof
+   [(l/unfold s/restart-nodes :at y-in)
+    (l/obtain [x x-in same] := (Iff/forward List/mem-map y-in))
+    (l/subst same)
+    (l/exact [x x-in (restart-crashed-from x target crash)])]}))
+
+(l/deflemma restart-nodes-preimage
+  "Each node before restart-nodes is there after it, as it was or started again."
+  [[nodes [:vec Node]] [target :i32] [crash :bool] [x Node]]
+  (l/given [x-in (l/in? x nodes)]
+    (l/exists [y :in (s/restart-nodes nodes target crash)] (restarted-from? x y))
+    {:proof
+   [(l/unfold s/restart-nodes)
+    (l/exact [_ (List/mapped-is-in x-in) (restart-crashed-from x target crash)])]}))
+
+(l/deflemma restarted-from-keeps
+  "What a restart keeps: the node's id and what it sent."
+  [[x Node] [y Node]]
+  (l/given [from (restarted-from? x y) inv (cs/node-inv? x)]
+    (and (= (:id (:mem y)) (:id (:mem x))) (= (:sent y) (:sent x)))
+    {:proof
+   [(l/obtain (or stayed again) := from)
+    [(l/subst stayed) (l/exact [rfl rfl])]
+    [(l/subst again) (l/simp [c/restart-node core/restarted (And/left inv)])]]}))
+
+(l/deflemma restart-nodes-network
+  "A restart sends nothing, and what was sent stays on the network."
+  [[nodes [:vec Node]] [target :i32] [crash :bool]]
+  (= (s/network (s/restart-nodes nodes target crash)) (s/network nodes))
+  {:proof
+   [(l/have same (l/forall [n Node]
+                   (= (:sent (if (= (:id (:mem n)) target) (c/restart-crashed n crash) n)) (:sent n)))
+      :by [(l/intro n)
+           (l/unfold c/restart-crashed c/restart-node)
+           l/split
+           [l/split [l/rfl] [l/rfl]]
+           [l/rfl]])
+    (l/unfold s/network s/restart-nodes)
+    (l/rw [List/foldl-map])
+    (l/simp :only [same])]})
+
+(l/deflemma restart-nodes-none
+  "Without a crash nobody starts again."
+  [[nodes [:vec Node]] [target :i32]]
+  (= (s/restart-nodes nodes target false) nodes)
+  {:proof [(l/unfold s/restart-nodes) (l/simp [c/restart-crashed])]})
+
+(l/deflemma step-and-restart-result
+  "step-and-restart is step-nodes, then restart-nodes."
+  [[w :world] [nodes [:vec Node]] [target :i32] [step Step]]
+  (= (l/result w (s/step-and-restart nodes target step false))
+     (s/restart-nodes (l/result w (s/step-nodes nodes target step false)) target (:crash step)))
+  {:proof [(l/unfold s/step-and-restart) l/rfl]})
+
+(l/deflemma cluster-step-cases
+  "A cluster step leaves the nodes as they are, or is step-and-restart of an
+  addressed? step: a delivery is of a message on the network, to its
+  addressee; a timer or a client delivers nothing."
+  [[w :world] [nodes [:vec Node]] [a s/Action]]
+  (or (= (l/result w (s/cluster-step nodes a false)) nodes)
+      (l/exists [target :i32 step Step]
+        (and (addressed? nodes target step)
+             (= (l/result w (s/cluster-step nodes a false))
+                (l/result w (s/step-and-restart nodes target step false))))))
+  {:proof
+   [(l/unfold s/cluster-step)
+    l/split
+    [l/dsimp
+     l/split
+     [(l/rename picked)
+      (l/refine (Or/right [_ _ [(by l/simp) (by l/simp) ?_] rfl]))
+      (l/intro _)
+      (l/refine [?_ rfl])
+      (l/rw [List/nth-by-lookup (List/lookup-inside picked)])
+      (l/exact (List/nth-is-in picked))]
+     [(l/exact (Or/left rfl))]]
+    [(l/refine (Or/right [_ _ [?_ ?_ ?_] rfl]))
+     [(l/if [submit (= (:kind a) :submit)]
+        (l/simp [submit])
+        (l/if [submit-c (= (:kind a) :submit-client)]
+          (l/simp [submit submit-c])
+          (l/if [compact (= (:kind a) :compact)]
+            (l/simp [submit submit-c compact])
+            (l/simp [submit submit-c compact]))))]
+     [(l/if [submit (= (:kind a) :submit)]
+        (l/simp [submit])
+        (l/if [submit-c (= (:kind a) :submit-client)]
+          (l/simp [submit submit-c])
+          (l/if [compact (= (:kind a) :compact)]
+            (l/simp [submit submit-c compact])
+            (l/simp [submit submit-c compact]))))]
+     [(l/intro [not-elect not-submit not-submit-c not-compact _ _])
+      (l/if [submit (= (:kind a) :submit)]
+        (l/simp [submit] :at not-submit)
+        (l/if [submit-c (= (:kind a) :submit-client)]
+          (l/simp [submit submit-c] :at not-submit-c)
+          (l/if [compact (= (:kind a) :compact)]
+            (l/simp [submit submit-c compact] :at not-compact)
+            (l/simp [submit submit-c compact] :at not-elect))))]]]})
+
+(l/deflemma restart-node-ok
+  "A node that starts again is still ok: it's a follower with the same log and members."
+  [[ids [:vec :i32]] [net [:vec Message]] [n Node]]
+  (l/given [ok (node-ok? ids net n)]
+    (node-ok? ids net (c/restart-node n))
+    {:proof
+   [(l/obtain [inv peers sent _] := ok)
+    (l/exact [(cs/restart-node-inv n inv) peers sent (good-follower net _ rfl)])]}))
+
+(l/deflemma restarted-from-ok
+  "A node is ok after a restart in the cluster, its own or not."
+  [[ids [:vec :i32]] [net [:vec Message]] [x Node] [y Node]]
+  (l/given [ok (node-ok? ids net x) from (restarted-from? x y)]
+    (node-ok? ids net y)
+    {:proof
+   [(l/obtain (or stayed again) := from)
+    [(l/rw [stayed]) (l/exact ok)]
+    [(l/rw [again]) (l/exact (restart-node-ok ids net x ok))]]}))
+
+(l/deflemma restart-nodes-ids
+  "A restart keeps the nodes' ids in order."
+  [[nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [synced (l/forall [n :in nodes] (cs/node-inv? n))]
+    (= (map (fn [n] (:id (:mem n))) (s/restart-nodes nodes target crash))
+       (map (fn [n] (:id (:mem n))) nodes))
+    {:proof
+   [(l/unfold s/restart-nodes)
+    (l/rw [List/map-map])
+    (l/apply List/map-congr-left)
+    (l/intro n n-in)
+    (l/exact (And/left (restarted-from-keeps n _ (restart-crashed-from n target crash) (synced n n-in))))]}))
+
+(l/deflemma restart-nodes-inv
+  "A restart keeps the cluster invariant."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [inv (cluster-inv? ids nodes)]
+    (cluster-inv? ids (s/restart-nodes nodes target crash))
+    {:proof
+   [(l/obtain [same-ids all-ok] := inv)
+    (l/refine [?_ ?_])
+    [(l/rw [(restart-nodes-ids nodes target crash (fn [n n-in] (And/left (all-ok n n-in))))])
+     (l/exact same-ids)]
+    [(l/intro y y-in)
+     (l/obtain [x x-in from] := (restart-nodes-image nodes target crash y y-in))
+     (l/rw [restart-nodes-network])
+     (l/exact (restarted-from-ok ids _ x y (all-ok x x-in) from))]]}))
+
+(l/deflemma step-and-restart-inv
+  "step-and-restart of an addressed? step keeps the cluster invariant."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [inv (cluster-inv? ids nodes) addressed (addressed? nodes target step)]
+    (cluster-inv? ids (l/result w (s/step-and-restart nodes target step false)))
+    {:proof
+   [(l/rw [step-and-restart-result])
+    (l/exact (restart-nodes-inv ids _ target _ (step-nodes-inv w ids nodes target step inv addressed)))]}))
+
+(l/deflemma cluster-step-inv
+  "Every cluster step keeps the cluster invariant."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [a s/Action]]
+  (l/given [inv (cluster-inv? ids nodes)]
+    (cluster-inv? ids (l/result w (s/cluster-step nodes a false)))
+    {:proof
+   [(l/obtain (or same [target step addressed stepped]) := (cluster-step-cases w nodes a))
+    [(l/rw [same]) (l/exact inv)]
+    [(l/rw [stepped]) (l/exact (step-and-restart-inv w ids nodes target step inv addressed))]]}))
+
+(l/deflemma boot-inv
+  "The booted cluster of real ids has the invariant."
+  [[ids [:vec :i32]]]
+  (l/given [real (not (l/in? -1 ids))]
+    (cluster-inv? ids (s/boot ids))
+    {:proof
+   [(l/unfold s/boot)
+    (l/refine [(by (l/simp [core/new-state Function/comp-def])) ?_])
+    (l/intro n n-in)
+    (l/simp :only [List/mem-map] :at n-in)
+    (l/obtain [id id-in booted] := n-in)
+    (l/subst booted)
+    (l/refine [[rfl ?_ (by (l/simp [cs/votes-backed?]))
+                (cs/follower-voted-for-self _ (by (l/simp [core/new-state])))]
+               (by (l/simp [core/new-state]))
+               [(by l/simp) (by (l/simp [core/new-state]))
+                (by (l/simp [core/new-state core/initial-log core/entry]))]
+               (good-follower _ _ (by (l/simp [core/new-state])))])
+    (l/simp :only [core/new-state])
+    (l/intro is-none)
+    (l/subst is-none)
+    (l/exact (real id-in))]}))
+
+;; ---------------------------------------------------------------------------
+;; Across time: a node only moves forward.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma extends-refl
+  "A disk extends itself."
+  [[d RaftState]]
+  (cs/extends? d d)
+  {:proof [(l/exact [rfl (Or/right [rfl (Or/right rfl)])])]})
+
+(l/deflemma extends-trans
+  "extends? is transitive."
+  [[d RaftState] [s RaftState] [u RaftState]]
+  (l/implies (cs/extends? d s) (cs/extends? s u)
+    (cs/extends? d u))
+  {:proof
+   [(l/intro [id1 later1] [id2 later2])
+    (l/refine [(Eq/trans id2 id1) ?_])
+    (l/obtain (or higher1 [same1 vote1]) := later1)
+    [(l/obtain (or higher2 [same2 _]) := later2)
+     [(l/exact (Or/left (by l/omega)))]
+     [(l/exact (Or/left (by l/omega)))]]
+    [(l/obtain (or higher2 [same2 vote2]) := later2)
+     [(l/exact (Or/left (by l/omega)))]
+     ;; the same term throughout: s kept d's vote (or d had none), u kept s's
+     [(l/refine (Or/right [(Eq/trans same1 same2) ?_]))
+      (l/obtain (or none1 kept1) := vote1)
+      [(l/exact (Or/left none1))]
+      [(l/obtain (or none2 kept2) := vote2)
+       [(l/exact (Or/left (Eq/trans (Eq/symm kept1) none2)))]
+       [(l/exact (Or/right (Eq/trans kept2 kept1)))]]]]]})
+
+(l/defprop vote-later?
+  "A vote m cast at a disk that extends d: not for an older term than d's,
+  and in d's term only for d's candidate (if d had voted)."
+  [[d RaftState] [m Message]]
+  (l/implies (= (:some (c/vote-of m)) true)
+    (and (<= (:current-term d) (:term (c/vote-of m)))
+         (l/implies (= (:term (c/vote-of m)) (:current-term d))
+           (or (= (:voted-for d) -1) (= (:candidate (c/vote-of m)) (:voted-for d)))))))
+
+(l/deflemma vote-later-of-vote-at
+  "A vote recorded by a disk that extends d is later than d."
+  [[d RaftState] [d2 RaftState] [m Message]]
+  (l/implies (cs/extends? d d2) (cs/vote-at? d2 m)
+    (vote-later? d m))
+  {:proof
+   [(l/intro [_ later] recorded casts)
+    (l/obtain [term vote _] := (recorded casts))
+    (l/obtain (or higher [same kept]) := later)
+    [(l/exact [(by l/omega) (fn [_] (by l/omega))])]
+    [(l/refine [(by l/omega) (fn [_] ?_)])
+     (l/obtain (or none same-vote) := kept)
+     [(l/exact (Or/left none))]
+     [(l/exact (Or/right (Eq/trans (Eq/symm vote) same-vote)))]]]})
+
+(l/deflemma vote-later-trans
+  "A vote later than a disk that extends d is later than d."
+  [[d RaftState] [d2 RaftState] [m Message]]
+  (l/implies (cs/extends? d d2) (vote-later? d2 m)
+    (vote-later? d m))
+  {:proof
+   [(l/intro [_ later] after casts)
+    (l/obtain [at-least in-term] := (after casts))
+    (l/obtain (or higher [same kept]) := later)
+    [(l/exact [(by l/omega) (fn [_] (by l/omega))])]
+    [(l/refine [(by l/omega) (fn [_] ?_)])
+     (l/obtain (or none same-vote) := kept)
+     [(l/exact (Or/left none))]
+     [(l/obtain (or none2 for-it) := (in-term (by l/omega)))
+      [(l/exact (Or/left (Eq/trans (Eq/symm same-vote) none2)))]
+      [(l/exact (Or/right (Eq/trans for-it same-vote)))]]]]})
+
+(l/deflemma events-later
+  "Ok events: the disk only extends, and every vote they send is later than
+  the disk's."
+  (l/forall [step Step evs [:vec WorldEvent] d RaftState ms [:vec Message]]
+    (l/implies (cs/events-ok? step d evs)
+      (and (cs/extends? d (reduce c/disk-step d evs))
+           (l/forall [m :in (reduce c/sent-step ms evs)] (or (l/in? m ms) (vote-later? d m))))))
+  {:proof
+   [(l/intro step evs)
+    (l/induction evs :ih ih
+      [] [(l/intro d ms _) (l/exact [(extends-refl d) (fn [_ m-in] (Or/left m-in))])]
+      [e & es]
+      [(l/intro d ms ok)
+       (l/obtain [persist-ok send-ok rest-ok] := ok)
+       (l/simp :only [List/foldl])
+       (l/obtain [extended later] := (ih _ _ rest-ok))
+       ;; the first event: a persist, a send, or neither
+       (l/have first-ok
+         (and (cs/extends? d (c/disk-step d e))
+              (l/forall [m :in (c/sent-step ms e)] (or (l/in? m ms) (vote-later? d m))))
+         :by [(l/unfold c/disk-step c/sent-step)
+              (l/if [persist (= (:kind e) :persist)]
+                [(l/have not-send (not= (:kind e) :send) :by [(l/rw [persist]) l/decide])
+                 (l/rw [(if-holds persist) (if-fails not-send)])
+                 (l/exact [(persist-ok persist) (fn [_ m-in] (Or/left m-in))])]
+                [(l/rw [(if-fails persist)])
+                 (l/if [send (= (:kind e) :send)]
+                   [(l/rw [(if-holds send)])
+                    (l/refine [(extends-refl d) ?_])
+                    (l/intro m m-in)
+                    (l/obtain (or old new) := (Iff/forward List/mem-append m-in))
+                    [(l/exact (Or/left old))]
+                    [(l/exact (Or/right (vote-later-of-vote-at _ _ _ (extends-refl d)
+                                                               (And/left (send-ok send m new)))))]]
+                   [(l/rw [(if-fails send)]) (l/exact [(extends-refl d) (fn [_ m-in] (Or/left m-in))])])])])
+       (l/refine [(extends-trans _ _ _ (And/left first-ok) extended) ?_])
+       (l/intro m m-in)
+       (l/obtain (or earlier since) := (later m m-in))
+       [(l/exact (And/right first-ok m earlier))]
+       [(l/exact (Or/right (vote-later-trans _ _ _ (And/left first-ok) since)))]])]})
+
+(l/defprop node-later?
+  "y is x later: the same node, its disk extended, what it sent grown, and
+  every vote it sent since is later than x's disk."
+  [[x Node] [y Node]]
+  (and (= (:id (:mem y)) (:id (:mem x)))
+       (cs/extends? (:disk x) (:disk y))
+       (l/forall [m :in (:sent x)] (l/in? m (:sent y)))
+       (l/forall [m :in (:sent y)] (or (l/in? m (:sent x)) (vote-later? (:disk x) m)))))
+
+(l/deflemma node-later-refl
+  "A node is later than itself."
+  [[x Node]]
+  (node-later? x x)
+  {:proof
+   [(l/exact [rfl (extends-refl _) (fn [_ m-in] m-in) (fn [_ m-in] (Or/left m-in))])]})
+
+(l/deflemma node-later-trans
+  "node-later? is transitive."
+  [[x Node] [y Node] [z Node]]
+  (l/implies (node-later? x y) (node-later? y z)
+    (node-later? x z))
+  {:proof
+   [(l/intro [id1 ext1 grow1 votes1] [id2 ext2 grow2 votes2])
+    (l/refine [(Eq/trans id2 id1) (extends-trans _ _ _ ext1 ext2)
+               (fn [m m-in] (grow2 m (grow1 m m-in))) ?_])
+    (l/intro m m-in)
+    (l/obtain (or earlier since) := (votes2 m m-in))
+    [(l/exact (votes1 m earlier))]
+    [(l/exact (Or/right (vote-later-trans _ _ _ ext1 since)))]]})
+
+(l/deflemma node-step-later
+  "A node's step leaves it later, crash or not."
+  [[w :world] [n Node] [step Step]]
+  (l/implies (cs/node-inv? n)
+    (node-later? n (l/result w (c/node-step n step false))))
+  {:proof
+   [(l/intro [mem-is-disk real _ self])
+    (l/have ok := (cs/act-ok w (:disk n) step real self))
+    (l/unfold c/node-step)
+    (l/rw [mem-is-disk])
+    l/split
+    (l/rename h world result)
+    (l/simp :only [result] :at ok)
+    (l/obtain [events-ok to-final _] := ok)
+    (l/if [crash (= (:crash step) true)]
+      [(l/simp :only [crash ite-true])
+       (l/obtain [extended later] :=
+         (events-later _ _ (:disk n) (:sent n) (cs/events-ok-take _ _ _ (:cut step) events-ok)))
+       (l/exact [(by (l/rw [(And/left extended) mem-is-disk])) extended
+                 (fn [m m-in] (sent-grows _ _ m m-in)) later])]
+      [(l/simp :only [crash Bool/false-eq-true ite-false])
+       (l/obtain [extended later] := (events-later _ _ (:disk n) (:sent n) events-ok))
+       (l/exact [(by (l/rw [(<- to-final) (And/left extended) mem-is-disk])) extended
+                 (fn [m m-in] (sent-grows _ _ m m-in)) later])])]})
+
+(l/defprop later?
+  "ys is xs later: each node of xs is, later, a node of ys."
+  [[xs [:vec Node]] [ys [:vec Node]]]
+  (l/forall [x :in xs] (l/exists [y :in ys] (node-later? x y))))
+
+(l/deflemma later-refl
+  "A cluster is later than itself."
+  [[xs [:vec Node]]]
+  (later? xs xs)
+  {:proof [(l/intro x x-in) (l/exact [x x-in (node-later-refl x)])]})
+
+(l/deflemma later-trans
+  "later? is transitive."
+  [[xs [:vec Node]] [ys [:vec Node]] [zs [:vec Node]]]
+  (l/given [first-later (later? xs ys) then-later (later? ys zs)]
+    (later? xs zs)
+    {:proof
+   [(l/intro x x-in)
+    (l/obtain [y y-in x-to-y] := (first-later x x-in))
+    (l/obtain [z z-in y-to-z] := (then-later y y-in))
+    (l/exact [z z-in (node-later-trans _ _ _ x-to-y y-to-z)])]}))
+
+(l/deflemma step-nodes-later
+  "step-nodes leaves the cluster later."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [step Step]]
+  (l/implies (cluster-inv? ids nodes)
+    (later? nodes (l/result w (s/step-nodes nodes target step false))))
+  {:proof
+   [(l/intro [_ all-ok] x x-in)
+    (l/obtain [y y-in moved] := (step-nodes-preimage w nodes target step x x-in))
+    (l/refine [y y-in ?_])
+    (l/obtain (or stayed [_ [v stepped]]) := moved)
+    [(l/rw [stayed]) (l/exact (node-later-refl x))]
+    [(l/rw [stepped]) (l/exact (node-step-later v x step (And/left (all-ok x x-in))))]]})
+
+(l/deflemma restart-nodes-later
+  "A restart leaves the cluster later: the term and the vote are on disk."
+  [[nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [synced (l/forall [n :in nodes] (cs/node-inv? n))]
+    (later? nodes (s/restart-nodes nodes target crash))
+    {:proof
+   [(l/intro x x-in)
+    (l/obtain [y y-in from] := (restart-nodes-preimage nodes target crash x x-in))
+    (l/refine [y y-in ?_])
+    (l/have kept := (restarted-from-keeps x y from (synced x x-in)))
+    (l/obtain (or stayed again) := from)
+    [(l/rw [stayed]) (l/exact (node-later-refl x))]
+    [(l/refine [(And/left kept) ?_ ?_ ?_])
+     [(l/rw [again]) (l/exact [rfl (Or/right [rfl (Or/right rfl)])])]
+     [(l/rw [(And/right kept)]) (l/exact (fn [_ m-in] m-in))]
+     [(l/rw [(And/right kept)]) (l/exact (fn [_ m-in] (Or/left m-in)))]]]}))
+
+(l/deflemma cluster-step-later
+  "Every cluster step leaves the cluster later."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [a s/Action]]
+  (l/given [inv (cluster-inv? ids nodes)]
+    (later? nodes (l/result w (s/cluster-step nodes a false)))
+    {:proof
+   [(l/obtain (or same [target step addressed stepped]) := (cluster-step-cases w nodes a))
+    [(l/rw [same]) (l/exact (later-refl nodes))]
+    [(l/rw [stepped step-and-restart-result])
+     (l/have inv2 := (step-nodes-inv w ids nodes target step inv addressed))
+     (l/exact (later-trans _ _ _ (step-nodes-later w ids nodes target step inv)
+                (restart-nodes-later _ target _ (fn [n n-in] (And/left (And/right inv2 n n-in))))))]]}))
+
+(l/deflemma run-from-later
+  "Any actions from a cluster with the invariant keep it, and leave the
+  cluster later."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [more [:vec s/Action]]]
+  (l/given [inv (cluster-inv? ids nodes)]
+    (and (cluster-inv? ids (l/result w (s/run-from nodes more false)))
+       (later? nodes (l/result w (s/run-from nodes more false))))
+    {:proof
+   [(l/unfold s/run-from)
+    (l/apply (l/reduce-preserves (fn [ns] (and (cluster-inv? ids ns) (later? nodes ns)))))
+    [(l/intro acc a [inv-now later-now])
+     (l/exact [(cluster-step-inv _ _ _ a inv-now)
+               (later-trans _ _ _ later-now (cluster-step-later _ _ _ a inv-now))])]
+    [(l/exact [inv (later-refl nodes)])]]}))
+
+(l/deflemma run-cluster-inv
+  "Every run of a cluster of real ids keeps the invariant."
+  [[w :world] [ids [:vec :i32]] [actions [:vec s/Action]]]
+  (l/given [real (not (l/in? -1 ids))]
+    (cluster-inv? ids (l/result w (s/run-cluster ids actions false)))
+    {:proof
+   [(l/unfold s/run-cluster)
+    (l/exact (And/left (run-from-later w ids (s/boot ids) actions (boot-inv ids real))))]}))
+
+;; ---------------------------------------------------------------------------
+;; Election Safety: two leaders of one term, in a cluster or a cluster and
+;; any later one, are one node.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma node-of-id
+  "Among nodes with distinct ids, two with one id are one node."
+  (l/forall [nodes [:vec Node] x Node y Node]
+    (l/implies (l/nodup? (map (fn [n] (:id (:mem n))) nodes)) (l/in? x nodes) (l/in? y nodes)
+               (= (:id (:mem x)) (:id (:mem y)))
+      (= x y)))
+  {:proof
+   [(l/intro nodes)
+    (l/induction nodes :ih ih
+      [] [(l/intro x y _ x-in) (l/simp :at x-in)]
+      [z & zs]
+      [(l/intro x y distinct x-in y-in same-id)
+       (l/rw [List/map-cons List/nodup-cons] :at distinct)
+       (l/obtain [z-new rest-distinct] := distinct)
+       (l/obtain (or x-z x-rest) := (Iff/forward List/mem-cons x-in))
+       [(l/obtain (or y-z y-rest) := (Iff/forward List/mem-cons y-in))
+        [(l/rw [x-z y-z])]
+        [(l/subst x-z) l/exfalso (l/apply z-new) (l/rw [same-id])
+         (l/exact (List/mapped-is-in y-rest))]]
+       [(l/obtain (or y-z y-rest) := (Iff/forward List/mem-cons y-in))
+        [(l/subst y-z) l/exfalso (l/apply z-new) (l/rw [(<- same-id)])
+         (l/exact (List/mapped-is-in x-rest))]
+        [(l/exact (ih x y rest-distinct x-rest y-rest same-id))]]])]})
+
+(l/deflemma id-in-ids
+  "A node of a cluster with the invariant has one of the ids."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [x Node]]
+  (l/implies (cluster-inv? ids nodes) (l/in? x nodes)
+    (l/in? (:id (:mem x)) ids))
+  {:proof
+   [(l/intro [same-ids _] x-in)
+    (l/rw [(<- same-ids)])
+    (l/exact (List/mapped-is-in x-in))]})
+
+(l/deflemma sender-of
+  "A message on the network was sent by a node whose id is its sender."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [m Message]]
+  (l/given [on-net (l/in? m (s/network nodes)) all-ok (l/forall [n :in nodes] (node-ok? ids (s/network nodes) n))]
+    (l/exists [c :in nodes] (and (l/in? m (:sent c)) (= (:id (:mem c)) (:from m))))
+    {:proof
+   [(l/obtain [c c-in sent] := (Iff/forward (mem-network _ _) on-net))
+    (l/obtain [[mem-is-disk _ _ _] _ [from-node _ _] _] := (all-ok c c-in))
+    (l/exact [c c-in sent (by (l/rw [mem-is-disk (And/left (from-node m sent))]))])]}))
+
+(l/deflemma vote-of-granted
+  "A granted vote casts the vote for its candidate, in its term."
+  [[m Message] [t :nat] [cand :i32] [voter :i32]]
+  (l/implies (granted? m t cand voter)
+    (and (= (:some (c/vote-of m)) true) (= (:term (c/vote-of m)) t)
+         (= (:candidate (c/vote-of m)) cand)))
+  {:proof
+   [(l/intro [reply granted term to _])
+    (l/simp [c/vote-of reply granted term to])]})
+
+(l/deflemma granted-from
+  "A vote voter granted is from voter."
+  [[m Message] [t :nat] [cand :i32] [voter :i32]]
+  (l/given [granted (granted? m t cand voter)]
+    (= (:from m) voter)
+    {:proof [(l/obtain [_ _ _ _ from] := granted) (l/exact from)]}))
+
+(l/deflemma votes-in-ids
+  "Each vote a candidate or leader of a cluster counts is one of the ids."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [x Node] [v :i32]]
+  (l/given [
+    inv (cluster-inv? ids nodes)
+    x-in (l/in? x nodes)
+    campaigning (cs/campaigning? (:disk x))
+    v-in (l/in? v (:votes (:disk x)))]
+    (l/in? v ids)
+    {:proof
+   [(l/obtain [[mem-is-disk _ _ _] _ _ [_ _ counted]] := (And/right inv x x-in))
+    (l/obtain (or own [m on-net granted]) := (counted campaigning v v-in))
+    [(l/rw [own (<- mem-is-disk)]) (l/exact (id-in-ids _ _ _ inv x-in))]
+    ;; a granted vote: its voter sent it, and is one of the nodes
+    [(l/obtain [c c-in _ sender] := (sender-of _ _ m on-net (And/right inv)))
+     (l/rw [(<- (granted-from _ _ _ _ granted)) (<- sender)])
+     (l/exact (id-in-ids _ _ _ inv c-in))]]}))
+
+(l/deflemma leader-majority
+  "A leader of a cluster with the invariant holds a majority of the ids:
+  its distinct votes."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [x Node]]
+  (l/given [
+    inv (cluster-inv? ids nodes)
+    x-in (l/in? x nodes)
+    leader (= (:role (:disk x)) :leader)]
+    (<= (core/quorum ids) (l/len (core/distinct-votes (:votes (:disk x)))))
+    {:proof
+   [(l/obtain [_ same-peers _ [_ majority _]] := (And/right inv x x-in))
+    (l/have won := (majority leader))
+    (l/rw [same-peers] :at won)
+    (l/unfold core/majority? :at won)
+    (l/simp :only [decide-eq-true-eq] :at won)
+    (l/exact won)]}))
+
+(l/deflemma leaders-across
+  "A leader of a term in a cluster with the invariant and a leader of that
+  term in the same or any later such cluster are one node: their
+  majorities share a voter, which voted for both in that term."
+  [[ids [:vec :i32]] [xs [:vec Node]] [ys [:vec Node]] [a Node] [b Node]]
+  (l/given [
+    distinct (l/nodup? ids)
+    xs-inv (cluster-inv? ids xs)
+    ys-inv (cluster-inv? ids ys)
+    later (later? xs ys)
+    a-in (l/in? a xs)
+    b-in (l/in? b ys)
+    a-leader (= (:role (:mem a)) :leader)
+    b-leader (= (:role (:mem b)) :leader)
+    same-term (= (:current-term (:mem a)) (:current-term (:mem b)))]
+    (= (:id (:mem a)) (:id (:mem b)))
+    {:proof
+   [(l/obtain [[a-mem a-real [_ a-backs] _] _ _ a-good] := (And/right xs-inv a a-in))
+    (l/obtain [[b-mem _ [_ b-backs] _] _ _ b-good] := (And/right ys-inv b b-in))
+    (l/rw [a-mem] :at [a-leader same-term :goal])
+    (l/rw [b-mem] :at [b-leader same-term :goal])
+    ;; nodes of ys with one id are one node
+    (l/have one-node
+      (l/forall [x :in ys y :in ys] (l/implies (= (:id (:mem x)) (:id (:mem y))) (= x y)))
+      := (fn [x x-in y y-in same]
+           (node-of-id ys x y (by (l/rw [(And/left ys-inv)]) (l/exact distinct)) x-in y-in same)))
+    ;; the two majorities share a voter v
+    (l/obtain [v v-a v-b] :=
+      (quorums-meet ids _ _ distinct (distinct-votes-nodup _) (distinct-votes-nodup _)
+        (fn [x x-in] (votes-in-ids _ _ a x xs-inv a-in (Or/right a-leader)
+                                   (Iff/forward (distinct-votes-mem _ _) x-in)))
+        (fn [x x-in] (votes-in-ids _ _ b x ys-inv b-in (Or/right b-leader)
+                                   (Iff/forward (distinct-votes-mem _ _) x-in)))
+        (leader-majority _ _ a xs-inv a-in a-leader)
+        (leader-majority _ _ b ys-inv b-in b-leader)))
+    (l/rw [distinct-votes-mem] :at [v-a v-b])
+    (l/obtain [a-self _ a-counted] := a-good)
+    (l/obtain [b-self _ b-counted] := b-good)
+    (l/have a-voted (= (:voted-for (:disk a)) (:id (:disk a))) := (a-self (Or/right a-leader)))
+    (l/have b-voted (= (:voted-for (:disk b)) (:id (:disk b))) := (b-self (Or/right b-leader)))
+    (l/obtain (or v-is-a [m1 m1-net m1-granted]) := (a-counted (Or/right a-leader) v v-a))
+    [(l/obtain (or v-is-b [m2 m2-net m2-granted]) := (b-counted (Or/right b-leader) v v-b))
+     ;; v is a and b
+     [(l/rw [(<- v-is-a) v-is-b])]
+     ;; a granted b its vote in a's term: before (a's disk backs it, and voted
+     ;; for a) or since (later than a's disk, which voted for a)
+     [(l/obtain [a-now a-now-in [a-same-id _ _ a-votes-since]] := (later a a-in))
+      (l/obtain [c c-in m2-sent c-sender] := (sender-of _ _ m2 m2-net (And/right ys-inv)))
+      (l/have c-is-a (= c a-now)
+        := (one-node c c-in a-now a-now-in
+             (by (l/rw [c-sender (granted-from _ _ _ _ m2-granted) v-is-a
+                        a-same-id a-mem]))))
+      (l/rw [c-is-a] :at m2-sent)
+      (l/obtain [casts in-term for-b] := (vote-of-granted _ _ _ _ m2-granted))
+      (l/obtain (or before since) := (a-votes-since m2 m2-sent))
+      [(l/obtain [_ in-own-term _] := (a-backs m2 before casts))
+       (l/have backed-vote := (in-own-term (by (l/rw [in-term same-term]))))
+       (l/rw [for-b] :at backed-vote)
+       (l/rw [(<- backed-vote) a-voted])]
+      [(l/obtain (or none for-it) := (And/right (since casts) (by (l/rw [in-term same-term]))))
+       [(l/rw [a-voted] :at none) (l/exact (absurd none a-real))]
+       [(l/rw [for-b a-voted] :at for-it) (l/exact (Eq/symm for-it))]]]]
+    [(l/obtain (or v-is-b [m2 m2-net m2-granted]) := (b-counted (Or/right b-leader) v v-b))
+     ;; b granted a its vote, before: b's disk backs it, and voted for b
+     [(l/obtain [c c-in m1-sent c-sender] := (sender-of _ _ m1 m1-net (And/right xs-inv)))
+      (l/obtain [c-now c-now-in [c-same-id _ c-keeps-sent _]] := (later c c-in))
+      (l/have c-is-b (= c-now b)
+        := (one-node c-now c-now-in b b-in
+             (by (l/rw [c-same-id c-sender (granted-from _ _ _ _ m1-granted)
+                        v-is-b b-mem]))))
+      (l/have m1-at-b (l/in? m1 (:sent b))
+        :by [(l/rw [(<- c-is-b)]) (l/exact (c-keeps-sent m1 m1-sent))])
+      (l/obtain [casts in-term for-a] := (vote-of-granted _ _ _ _ m1-granted))
+      (l/obtain [_ in-own-term _] := (b-backs m1 m1-at-b casts))
+      (l/have backed-vote := (in-own-term (by (l/rw [in-term same-term]))))
+      (l/rw [for-a] :at backed-vote)
+      (l/rw [(<- backed-vote) b-voted])]
+     ;; v granted both: its later self sent both, and its votes agree
+     [(l/obtain [c1 c1-in m1-sent c1-sender] := (sender-of _ _ m1 m1-net (And/right xs-inv)))
+      (l/obtain [c1-now c1-now-in [c1-same-id _ c1-keeps-sent _]] := (later c1 c1-in))
+      (l/obtain [c2 c2-in m2-sent c2-sender] := (sender-of _ _ m2 m2-net (And/right ys-inv)))
+      (l/have one-voter (= c1-now c2)
+        := (one-node c1-now c1-now-in c2 c2-in
+             (by (l/rw [c1-same-id c1-sender c2-sender
+                        (granted-from _ _ _ _ m1-granted)
+                        (granted-from _ _ _ _ m2-granted)]))))
+      (l/have m1-at-c2 (l/in? m1 (:sent c2))
+        :by [(l/rw [(<- one-voter)]) (l/exact (c1-keeps-sent m1 m1-sent))])
+      (l/obtain [[_ _ [agree _] _] _ _ _] := (And/right ys-inv c2 c2-in))
+      (l/have agreed := (agree m1 m1-at-c2 m2 m2-sent))
+      (l/rw [cs/votes-agree-iff] :at agreed)
+      (l/obtain [casts1 term1 for-a] := (vote-of-granted _ _ _ _ m1-granted))
+      (l/obtain [casts2 term2 for-b] := (vote-of-granted _ _ _ _ m2-granted))
+      (l/have one := (agreed casts1 casts2 (by (l/rw [term1 term2 same-term]))))
+      (l/rw [for-a for-b] :at one)
+      (l/exact one)]]]}))
+
+(l/deflemma leaders-agree-across-of
+  "Two clusters with the invariant, the second later than the first:
+  leaders-agree-across?."
+  [[ids [:vec :i32]] [xs [:vec Node]] [ys [:vec Node]]]
+  (l/given [
+    distinct (l/nodup? ids)
+    xs-inv (cluster-inv? ids xs)
+    ys-inv (cluster-inv? ids ys)
+    later (later? xs ys)]
+    (= (s/leaders-agree-across? xs ys) true)
+    {:proof
+   [(l/unfold s/leaders-agree-across?)
+    (l/apply l/reduce-true)
+    (l/intro a a-in)
+    l/dsimp
+    (l/rw [(if-holds rfl)])
+    (l/apply l/reduce-true)
+    (l/intro b b-in)
+    (l/have one := (leaders-across ids xs ys a b distinct xs-inv ys-inv later a-in b-in))
+    (l/simp :only [s/leader?])
+    (l/if [a-leads (= (:role (:mem a)) :leader)]
+      (l/if [b-leads (= (:role (:mem b)) :leader)]
+        (l/if [same-term (= (:current-term (:mem a)) (:current-term (:mem b)))]
+          (l/simp [a-leads b-leads same-term (one a-leads b-leads same-term)])
+          (l/simp [same-term]))
+        (l/simp [b-leads]))
+      (l/simp [a-leads]))]}))
+
+(l/deflemma leaders-agree-later-of
+  "The cluster after any actions, and after any more: leaders-agree-later?."
+  [[w :world] [ids [:vec :i32]] [actions [:vec s/Action]] [more [:vec s/Action]]]
+  (l/given [distinct (l/nodup? ids) real (not (l/in? -1 ids))]
+    (= (l/result w (s/leaders-agree-later? ids actions more false)) true)
+    {:proof
+   [(l/have now-inv := (run-cluster-inv w ids actions real))
+    (l/unfold s/leaders-agree-later?)
+    l/split
+    (l/rename now world ran)
+    (l/simp :only [ran] :at now-inv)
+    l/split
+    (l/rename after world2 ran-more)
+    (l/have later-inv := (run-from-later world ids now more now-inv))
+    (l/simp :only [ran-more] :at later-inv)
+    (l/exact (leaders-agree-across-of ids now after distinct now-inv (And/left later-inv)
+                                      (And/right later-inv)))]}))
+
+(l/deflemma leaders-agree-of
+  "Any run of a cluster of distinct, real ids: leaders-agree?."
+  [[w :world] [ids [:vec :i32]] [actions [:vec s/Action]]]
+  (l/given [distinct (l/nodup? ids) real (not (l/in? -1 ids))]
+    (= (s/leaders-agree? (l/result w (s/run-cluster ids actions false))) true)
+    {:proof
+   [(l/have inv := (run-cluster-inv w ids actions real))
+    (l/exact (leaders-agree-across-of ids _ _ distinct inv inv (later-refl _)))]}))
+
+(l/defthm cluster-election-safety
+  "Election Safety for the real raft.server: in a cluster of distinct, real
+  ids, through any deliveries (loss, duplication, reordering), election
+  timeouts, client commands and crashes, two leaders of one term are one
+  node."
+  (s/election-safety false)
+  {:proof
+   [(l/intro ids actions ok)
+    (l/obtain [distinct real] := (ids-ok-spec ids ok))
+    (l/exact (leaders-agree-of _ ids actions distinct real))]})
+
+(l/defthm cluster-election-safety-history
+  "Across time: a leader of a term after any actions and a leader of that
+  term after any more actions are one node."
+  (s/election-safety-history false)
+  {:proof
+   [(l/intro ids actions more ok)
+    (l/obtain [distinct real] := (ids-ok-spec ids ok))
+    (l/exact (leaders-agree-later-of _ ids actions more distinct real))]})
+
+;; ---------------------------------------------------------------------------
+;; One sender of AppendEntries per term: every AppendEntries on the network
+;; comes from a node elected in its term, and two elections of one term
+;; share a voter, whose votes agree.
+;; ---------------------------------------------------------------------------
+
+(l/defprop elected-in?
+  "c holds a majority of the ids in term t: distinct voters among the ids,
+  a quorum of them, each c itself or a voter that granted c its vote on the
+  network."
+  [[net [:vec Message]] [ids [:vec :i32]] [c :i32] [t :nat]]
+  (l/exists [voters [:vec :i32]]
+    (and (l/nodup? voters)
+         (l/forall [v :in voters] (l/in? v ids))
+         (<= (core/quorum ids) (l/len voters))
+         (l/forall [v :in voters]
+           (or (= v c) (l/exists [m :in net] (granted? m t c v)))))))
+
+(l/deflemma elected-mono
+  "elected-in? against a network holds against any larger one."
+  [[net [:vec Message]] [net2 [:vec Message]] [ids [:vec :i32]] [c :i32] [t :nat]]
+  (l/implies (elected-in? net ids c t) (l/forall [m :in net] (l/in? m net2))
+    (elected-in? net2 ids c t))
+  {:proof
+   [(l/intro [voters distinct within quorum each] grows)
+    (l/refine [voters distinct within quorum ?_])
+    (l/intro v v-in)
+    (l/obtain (or own [m m-in granted]) := (each v v-in))
+    [(l/exact (Or/left own))]
+    [(l/exact (Or/right [m (grows m m-in) granted]))]]})
+
+(l/defprop ae-inv?
+  "Every AppendEntries or InstallSnapshot on the network is from a node
+  elected in its term."
+  [[ids [:vec :i32]] [nodes [:vec Node]]]
+  (l/forall [m :in (s/network nodes)]
+    (l/implies (or (= (:type m) :append-entries) (= (:type m) :install-snapshot))
+      (elected-in? (s/network nodes) ids (:from m) (:term m)))))
+
+(l/deflemma elected-of-leader
+  "A good? leader with the cluster's ids as peers, and one of them as its
+  id, is elected in its term: by its distinct votes."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [d RaftState]]
+  (l/given [inv (cluster-inv? ids nodes)]
+    (l/implies (good? (s/network nodes) d) (= (:role d) :leader) (= (:peers d) ids) (l/in? (:id d) ids)
+    (elected-in? (s/network nodes) ids (:id d) (:current-term d)))
+    {:proof
+   [(l/intro [_ majority counted] leader same-peers real-id)
+    (l/have won := (majority leader))
+    (l/rw [same-peers] :at won)
+    (l/unfold core/majority? :at won)
+    (l/simp :only [decide-eq-true-eq] :at won)
+    (l/refine [(core/distinct-votes (:votes d)) (distinct-votes-nodup _) ?_ won ?_])
+    ;; each voter is d, or granted d a vote, so it is a node of the cluster
+    [(l/intro v v-in)
+     (l/rw [distinct-votes-mem] :at v-in)
+     (l/obtain (or own [m on-net granted]) := (counted (Or/right leader) v v-in))
+     [(l/rw [own]) (l/exact real-id)]
+     [(l/obtain [c c-in _ sender] := (sender-of _ _ m on-net (And/right inv)))
+      (l/rw [(<- (granted-from _ _ _ _ granted)) (<- sender)])
+      (l/exact (id-in-ids _ _ _ inv c-in))]]
+    [(l/intro v v-in)
+     (l/rw [distinct-votes-mem] :at v-in)
+     (l/exact (counted (Or/right leader) v v-in))]]}))
+
+(l/deflemma vote-of-ae
+  "An AppendEntries or InstallSnapshot casts its sender's vote, in its term."
+  [[m Message]]
+  (l/given [ae (or (= (:type m) :append-entries) (= (:type m) :install-snapshot))]
+    (and (= (:some (c/vote-of m)) true) (= (:term (c/vote-of m)) (:term m))
+       (= (:candidate (c/vote-of m)) (:from m)))
+    {:proof
+   [(l/obtain (or h h) := ae)
+    [(l/simp [c/vote-of h])]
+    [(l/simp [c/vote-of h])]]}))
+
+(l/deflemma events-send-ok
+  "What events that persist only s send is old, or ok at the disk before
+  them, or ok at the disk after them (sent after the persist of s, which
+  then stays the disk)."
+  (l/forall [step Step s RaftState evs [:vec WorldEvent] d RaftState ms [:vec Message]]
+    (l/implies (cs/events-ok? step d evs) (cs/persists-only? s evs)
+      (l/forall [m :in (reduce c/sent-step ms evs)]
+        (or (l/in? m ms) (cs/send-ok? step d m)
+            (cs/send-ok? step (reduce c/disk-step d evs) m)))))
+  {:proof
+   [(l/intro step s evs)
+    (l/induction evs :ih ih
+      [] [(l/intro d ms _ _ m m-in) (l/exact (Or/left m-in))]
+      [e & es]
+      [(l/intro d ms ok only)
+       (l/obtain [_ sends-ok rest-ok] := ok)
+       (l/simp :only [List/foldl])
+       (l/intro m m-in)
+       (l/have rest-only (cs/persists-only? s es)
+         := (fn [x x-in] (only x (List/in-rest _ x-in))))
+       (l/if [persist (= (:kind e) :persist)]
+         ;; a persist: of s, which stays the disk; it sends nothing
+         [(l/have to-s (= (c/disk-step d e) s)
+            :by [(l/unfold c/disk-step) (l/rw [(if-holds persist)])
+                 (l/exact (only e (by l/simp) persist))])
+          (l/have not-send (not= (:kind e) :send) :by [(l/rw [persist]) l/decide])
+          (l/have sends-nothing (= (c/sent-step ms e) ms)
+            :by [(l/unfold c/sent-step) (l/rw [(if-fails not-send)])])
+          (l/have stays (= (reduce c/disk-step s es) s)
+            :by [(l/obtain (or kept persisted) := (cs/disk-of-persists s es s rest-only))
+                 [(l/exact kept)]
+                 [(l/exact persisted)]])
+          (l/rw [to-s] :at [rest-ok :goal])
+          (l/rw [sends-nothing] :at m-in)
+          (l/rw [stays])
+          (l/obtain (or old at-s at-end) := (ih s ms rest-ok rest-only m m-in))
+          [(l/exact (Or/left old))]
+          [(l/exact (Or/right (Or/right at-s)))]
+          [(l/rw [stays] :at at-end) (l/exact (Or/right (Or/right at-end)))]]
+         ;; no persist: the disk stays d; a send's messages are ok at d
+         [(l/have kept (= (c/disk-step d e) d)
+            :by [(l/unfold c/disk-step) (l/rw [(if-fails persist)])])
+          (l/rw [kept] :at [rest-ok :goal])
+          (l/obtain (or old at-d at-end) := (ih d (c/sent-step ms e) rest-ok rest-only m m-in))
+          [(l/unfold c/sent-step :at old)
+           (l/if [send (= (:kind e) :send)]
+             [(l/rw [(if-holds send)] :at old)
+              (l/obtain (or before sent-now) := (Iff/forward List/mem-append old))
+              [(l/exact (Or/left before))]
+              [(l/exact (Or/right (Or/left (sends-ok send m sent-now))))]]
+             [(l/rw [(if-fails send)] :at old)
+              (l/exact (Or/left old))])]
+          [(l/exact (Or/right (Or/left at-d)))]
+          [(l/exact (Or/right (Or/right at-end)))]])])]})
+
+(l/deflemma node-step-sends
+  "What a node's step sends is old, or ok at its old disk or at its new
+  one, crash or not."
+  [[w :world] [n Node] [step Step]]
+  (l/implies (cs/node-inv? n)
+    (l/forall [m :in (:sent (l/result w (c/node-step n step false)))]
+      (or (l/in? m (:sent n)) (cs/send-ok? step (:disk n) m)
+          (cs/send-ok? step (:disk (l/result w (c/node-step n step false))) m))))
+  {:proof
+   [(l/intro [mem-is-disk real _ self])
+    (l/have ok := (cs/act-ok w (:disk n) step real self))
+    (l/unfold c/node-step)
+    (l/rw [mem-is-disk])
+    l/split
+    (l/rename h world result)
+    (l/simp :only [result] :at ok)
+    (l/obtain [events-ok _ only] := ok)
+    (l/if [crash (= (:crash step) true)]
+      [(l/simp :only [crash ite-true])
+       (l/exact (events-send-ok _ _ _ (:disk n) (:sent n)
+                  (cs/events-ok-take _ _ _ (:cut step) events-ok)
+                  (cs/persists-only-take _ _ (:cut step) only)))]
+      [(l/simp :only [crash Bool/false-eq-true ite-false])
+       (l/exact (events-send-ok _ _ _ (:disk n) (:sent n) events-ok only))])]})
+
+(l/deflemma step-nodes-ae
+  "step-nodes of an addressed? step keeps ae-inv?: an AppendEntries sent
+  before stays on the growing network, and a new one is from a leader,
+  elected in its term."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [
+    inv (cluster-inv? ids nodes)
+    ae (ae-inv? ids nodes)
+    addressed (addressed? nodes target step)]
+    (ae-inv? ids (l/result w (s/step-nodes nodes target step false)))
+    {:proof
+   [(l/intro m m-in is-ae)
+    (l/have grows := (step-nodes-grows w ids nodes target step inv addressed))
+    (l/obtain [y y-in sent] := (Iff/forward (mem-network _ _) m-in))
+    (l/obtain [x x-in moved] := (step-nodes-image w nodes target step y y-in))
+    (l/obtain [nap nrp del] := addressed)
+    (l/have x-ok := (And/right inv x x-in))
+    (l/have y-ok := (target-step-ok _ _ _ _ x y x-ok (network-static ids nodes inv) nap nrp del moved))
+    ;; an AppendEntries x had sent: elected before, so still
+    (l/have sent-before
+      (l/implies (l/in? m (:sent x))
+        (elected-in? (s/network (l/result w (s/step-nodes nodes target step false)))
+                     ids (:from m) (:term m)))
+      := (fn [old] (elected-mono _ _ _ _ _ (ae m (Iff/backward (mem-network _ _) [x x-in old]) is-ae)
+                                 grows)))
+    ;; an AppendEntries ok at one of x's disks: that disk is an elected leader
+    (l/have from-leader
+      (l/forall [d RaftState]
+        (l/implies (good? (s/network nodes) d) (= (:peers d) ids) (= (:id d) (:id (:mem x)))
+                   (cs/send-ok? step d m)
+          (elected-in? (s/network (l/result w (s/step-nodes nodes target step false)))
+                       ids (:from m) (:term m))))
+      :by [(l/intro d good same-peers same-id [recorded from-d leads _])
+           (l/obtain [casts in-term _] := (vote-of-ae m is-ae))
+           (l/obtain [at-term _] := (recorded casts))
+           (l/rw [from-d (<- in-term) at-term])
+           (l/exact (elected-mono _ _ _ _ _
+                      (elected-of-leader ids nodes d inv good (leads is-ae) same-peers
+                        (by (l/rw [same-id]) (l/exact (id-in-ids _ _ _ inv x-in))))
+                      grows))])
+    (l/obtain (or stayed [_ [v stepped]]) := moved)
+    [(l/subst stayed) (l/exact (sent-before sent))]
+    ;; x stepped: what it sent is old, or ok at its old or new disk
+    [(l/subst stepped)
+     (l/obtain (or old at-old at-new) := (node-step-sends v x step (And/left x-ok) m sent))
+     [(l/exact (sent-before old))]
+     [(l/obtain [x-inv x-peers _ x-good] := x-ok)
+      (l/exact (from-leader _ x-good x-peers (by (l/rw [(And/left x-inv)])) at-old))]
+     [(l/obtain [[y-inv y-peers _ y-good] same-id _] := y-ok)
+      (l/exact (from-leader _ y-good y-peers (by (l/rw [(<- (And/left y-inv)) same-id])) at-new))]]]}))
+
+(l/deflemma restart-nodes-ae
+  "A restart keeps ae-inv?, which is about the network only."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [target :i32] [crash :bool]]
+  (l/given [ae (ae-inv? ids nodes)]
+    (ae-inv? ids (s/restart-nodes nodes target crash))
+    {:proof
+   [(l/unfold ae-inv?)
+    (l/rw [restart-nodes-network])
+    (l/exact ae)]}))
+
+(l/deflemma cluster-step-ae
+  "Every cluster step keeps ae-inv?."
+  [[w :world] [ids [:vec :i32]] [nodes [:vec Node]] [a s/Action]]
+  (l/given [inv (cluster-inv? ids nodes) ae (ae-inv? ids nodes)]
+    (ae-inv? ids (l/result w (s/cluster-step nodes a false)))
+    {:proof
+   [(l/obtain (or same [target step addressed stepped]) := (cluster-step-cases w nodes a))
+    [(l/rw [same]) (l/exact ae)]
+    [(l/rw [stepped step-and-restart-result])
+     (l/exact (restart-nodes-ae ids _ target _ (step-nodes-ae w ids nodes target step inv ae addressed)))]]}))
+
+(l/deflemma boot-ae
+  "The booted cluster has sent nothing."
+  [[ids [:vec :i32]]]
+  (ae-inv? ids (s/boot ids))
+  {:proof
+   [(l/intro m m-in)
+    (l/obtain [n n-in sent] := (Iff/forward (mem-network _ _) m-in))
+    (l/unfold s/boot :at n-in)
+    (l/simp :only [List/mem-map] :at n-in)
+    (l/obtain [id _ booted] := n-in)
+    (l/subst booted)
+    (l/simp :at sent)]})
+
+(l/deflemma run-cluster-ae
+  "Every run of a cluster of real ids keeps the invariant and ae-inv?."
+  [[w :world] [ids [:vec :i32]] [actions [:vec s/Action]]]
+  (l/given [real (not (l/in? -1 ids))]
+    (and (cluster-inv? ids (l/result w (s/run-cluster ids actions false)))
+       (ae-inv? ids (l/result w (s/run-cluster ids actions false))))
+    {:proof
+   [(l/unfold s/run-cluster s/run-from)
+    (l/apply (l/reduce-preserves (fn [ns] (and (cluster-inv? ids ns) (ae-inv? ids ns)))))
+    [(l/intro acc a [inv ae])
+     (l/exact [(cluster-step-inv _ _ _ a inv) (cluster-step-ae _ _ _ a inv ae)])]
+    [(l/exact [(boot-inv ids real) (boot-ae ids)])]]}))
+
+(l/deflemma ae-senders-unique
+  "Two AppendEntries of one term on the network have one sender: their
+  elections share a voter, whose votes in that term agree."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [m1 Message] [m2 Message]]
+  (l/given [
+    distinct (l/nodup? ids)
+    inv (cluster-inv? ids nodes)
+    ae (ae-inv? ids nodes)
+    m1-in (l/in? m1 (s/network nodes))
+    m2-in (l/in? m2 (s/network nodes))
+    m1-ae (or (= (:type m1) :append-entries) (= (:type m1) :install-snapshot))
+    m2-ae (or (= (:type m2) :append-entries) (= (:type m2) :install-snapshot))
+    same-term (= (:term m1) (:term m2))]
+    (= (:from m1) (:from m2))
+    {:proof
+   [(l/have agree
+      (l/forall [a :in (s/network nodes) b :in (s/network nodes)]
+        (l/implies (= (:from a) (:from b)) (= (c/votes-agree? (c/vote-of a) (c/vote-of b)) true)))
+      := (fn [a a-in b b-in same-from]
+           (by (l/obtain [c1 c1-in a-sent c1-sender] := (sender-of _ _ a a-in (And/right inv)))
+               (l/obtain [c2 c2-in b-sent c2-sender] := (sender-of _ _ b b-in (And/right inv)))
+               (l/have one (= c1 c2)
+                 := (node-of-id nodes c1 c2 (by (l/rw [(And/left inv)]) (l/exact distinct)) c1-in c2-in
+                      (by (l/rw [c1-sender c2-sender same-from]))))
+               (l/rw [one] :at a-sent)
+               (l/obtain [[_ _ [agrees _] _] _ _ _] := (And/right inv c2 c2-in))
+               (l/exact (agrees a a-sent b b-sent)))))
+    (l/obtain [voters1 distinct1 within1 quorum1 each1] := (ae m1 m1-in m1-ae))
+    (l/obtain [voters2 distinct2 within2 quorum2 each2] := (ae m2 m2-in m2-ae))
+    (l/obtain [v v1 v2] := (quorums-meet ids _ _ distinct distinct1 distinct2 within1 within2
+                                         quorum1 quorum2))
+    (l/obtain [casts1 term1 for1] := (vote-of-ae m1 m1-ae))
+    (l/obtain [casts2 term2 for2] := (vote-of-ae m2 m2-ae))
+    (l/obtain (or v-is-1 [g1 g1-in g1-granted]) := (each1 v v1))
+    [(l/obtain (or v-is-2 [g2 g2-in g2-granted]) := (each2 v v2))
+     ;; v sent both
+     [(l/rw [(<- v-is-1) v-is-2])]
+     ;; m1's sender v granted m2's sender a vote in the term
+     [(l/obtain [g-casts g-term g-for] := (vote-of-granted _ _ _ _ g2-granted))
+      (l/have one := (Iff/forward (cs/votes-agree-iff _ _)
+                      (agree m1 m1-in g2 g2-in
+                        (by (l/rw [(granted-from _ _ _ _ g2-granted) v-is-1])))
+                      casts1 g-casts (by (l/rw [term1 g-term same-term]))))
+      (l/rw [for1 g-for] :at one)
+      (l/exact one)]]
+    [(l/obtain (or v-is-2 [g2 g2-in g2-granted]) := (each2 v v2))
+     ;; v granted m1's sender a vote in the term, and sent m2
+     [(l/obtain [g-casts g-term g-for] := (vote-of-granted _ _ _ _ g1-granted))
+      (l/have one := (Iff/forward (cs/votes-agree-iff _ _)
+                      (agree g1 g1-in m2 m2-in
+                        (by (l/rw [(granted-from _ _ _ _ g1-granted) v-is-2])))
+                      g-casts casts2 (by (l/rw [g-term term2 same-term]))))
+      (l/rw [g-for for2] :at one)
+      (l/exact one)]
+     ;; v granted both senders a vote in the term
+     [(l/obtain [g1-casts g1-term g1-for] := (vote-of-granted _ _ _ _ g1-granted))
+      (l/obtain [g2-casts g2-term g2-for] := (vote-of-granted _ _ _ _ g2-granted))
+      (l/have one := (Iff/forward (cs/votes-agree-iff _ _)
+                      (agree g1 g1-in g2 g2-in
+                        (by (l/rw [(granted-from _ _ _ _ g1-granted)
+                                   (granted-from _ _ _ _ g2-granted)])))
+                      g1-casts g2-casts (by (l/rw [g1-term g2-term same-term]))))
+      (l/rw [g1-for g2-for] :at one)
+      (l/exact one)]]]}))
+
+(l/deflemma ae-agree-of
+  "A cluster with the invariant and ae-inv?: ae-senders-agree?."
+  [[ids [:vec :i32]] [nodes [:vec Node]]]
+  (l/given [
+    distinct (l/nodup? ids)
+    inv (cluster-inv? ids nodes)
+    ae (ae-inv? ids nodes)]
+    (= (s/ae-senders-agree? (s/network nodes)) true)
+    {:proof
+   [(l/unfold s/ae-senders-agree?)
+    (l/apply l/reduce-true)
+    (l/intro a a-in)
+    l/dsimp
+    (l/rw [(if-holds rfl)])
+    (l/apply l/reduce-true)
+    (l/intro b b-in)
+    (l/have one := (ae-senders-unique ids nodes a b distinct inv ae a-in b-in))
+    (l/unfold s/leader-msg?)
+    (l/if [a-lm (or (= (:type a) :append-entries) (= (:type a) :install-snapshot))]
+      (l/if [b-lm (or (= (:type b) :append-entries) (= (:type b) :install-snapshot))]
+        (l/if [same-term (= (:term a) (:term b))]
+          (l/simp [a-lm b-lm (one a-lm b-lm same-term)])
+          (l/simp [a-lm b-lm same-term]))
+        [(l/have b1 (not= (:type b) :append-entries) := (fn [h] (b-lm (Or/left h))))
+         (l/have b2 (not= (:type b) :install-snapshot) := (fn [h] (b-lm (Or/right h))))
+         (l/simp [a-lm b1 b2])])
+      [(l/have a1 (not= (:type a) :append-entries) := (fn [h] (a-lm (Or/left h))))
+       (l/have a2 (not= (:type a) :install-snapshot) := (fn [h] (a-lm (Or/right h))))
+       (l/simp [a1 a2])])]}))
+
+(l/defthm cluster-one-sender
+  "One leader per term, as the network sees it: for the real raft.server,
+  in a cluster of distinct, real ids, through any deliveries, timeouts,
+  client commands and crashes, every AppendEntries of a term was sent by
+  one node."
+  (s/one-sender-per-term false)
+  {:proof
+   [(l/intro ids actions ok)
+    (l/obtain [distinct real] := (ids-ok-spec ids ok))
+    (l/obtain [inv ae] := (run-cluster-ae _ ids actions real))
+    (l/exact (ae-agree-of ids _ distinct inv ae))]})

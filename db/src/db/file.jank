@@ -1,0 +1,170 @@
+(ns db.file
+  "Files of rows (db.rows).
+
+  A file is one block after another. A block is a frame of raft.bin, so it shows whether
+  it is whole, and has rows in order, some thousand bytes of them. Of a row it has
+    4 bytes of length and the key, 8 bytes of version, 4 bytes of length and the value.
+
+  The last block says where the others are. It has a row for each: the key and the
+  version of the block's last row, and as its value where the block starts and how long it
+  is. So one row is found by reading one block."
+  (:require [db.rows :as rows]
+            [raft.bin :as bin]
+            [raft.durable :as durable]))
+
+(cpp/raw "#include <cstdint>
+#include <string>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+// The `n` bytes from `at` on, or fewer when there are no more or they can't be read.
+extern \"C\" jank::runtime::object_ref db_read_part(const char* path, long at, long n) {
+  std::string raw;
+  int fd = open(path, O_RDONLY);
+  if(fd >= 0 && at >= 0 && n > 0) {
+    raw.resize((size_t)n);
+    size_t have = 0;
+    while(have < (size_t)n) {
+      ssize_t got = pread(fd, raw.data() + have, (size_t)n - have, (off_t)(at + (long)have));
+      if(got < 0 && errno == EINTR) continue;
+      if(got <= 0) break;
+      have += (size_t)got;
+    }
+    raw.resize(have);
+  }
+  if(fd >= 0) close(fd);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(raw);
+}")
+
+;; ---------------------------------------------------------------------------
+;; A block
+;; ---------------------------------------------------------------------------
+
+(defn text-bytes [s]
+  (str (bin/u32-bytes (count s)) s))
+
+(defn row-bytes [row]
+  (str (text-bytes (:key row)) (bin/i64-bytes (:version row)) (text-bytes (:value row))))
+
+(defn block-bytes [rows]
+  (bin/frame (str (bin/u32-bytes (count rows)) (apply str (map row-bytes rows)))))
+
+(defn read-row
+  "The row that starts at `pos`."
+  [raw pos]
+  (let [key-size (bin/u32-at raw pos)
+        at (+ pos 4 key-size)
+        value-size (bin/u32-at raw (+ at 8))]
+    {:key (bin/slice raw (+ pos 4) key-size)
+     :version (bin/i64-at raw at)
+     :value (bin/slice raw (+ at 12) value-size)}))
+
+(defn read-rows
+  "`rows` and the `n` rows from `pos` on, as {:rows [...] :end <where they end>}: -1 when
+  there are fewer."
+  [raw n rows pos]
+  (cond
+    (<= n 0) {:rows rows :end pos}
+    (>= pos (count raw)) {:rows [] :end -1}
+    :else (let [row (read-row raw pos)]
+            (recur raw (dec n) (conj rows row) (+ pos (rows/row-size row))))))
+
+(defn block-rows
+  "The rows of the block that `raw` is. Their :end is -1 when it isn't whole."
+  [raw]
+  (let [size (count raw)
+        found (if (and (>= size 21) (= (bin/frame-end raw 0) size))
+                (read-rows raw (bin/u32-at raw 13) [] 17)
+                {:rows [] :end -1})]
+    (if (= (:end found) (- size 4))
+      found
+      {:rows [] :end -1})))
+
+(defn read-part!
+  "The `n` bytes of the file `path` from `at` on, or fewer when there are no more."
+  [path at n]
+  (cpp/db_read_part path at n))
+
+(defn read-block!
+  "The rows of the block of `size` bytes at `at` in the file `path`."
+  [path at size]
+  (let [raw (cpp/db_read_part path at size)
+        found (block-rows raw)]
+    (when-not (and (= (count raw) size) (pos? (:end found)))
+      (throw (ex-info (str "db: " path " is damaged at byte " at) {:path path :at at :size size})))
+    (:rows found)))
+
+;; ---------------------------------------------------------------------------
+;; The index
+;; ---------------------------------------------------------------------------
+
+(defn index-row
+  "The row for the block of `rows`, which has `size` bytes from `at` on."
+  [rows at size]
+  (assoc (last rows) :value (str (bin/i64-bytes at) (bin/i64-bytes size))))
+
+(defn block-at [index-row]
+  (bin/i64-at (:value index-row) 0))
+
+(defn block-size [index-row]
+  (bin/i64-at (:value index-row) 8))
+
+;; ---------------------------------------------------------------------------
+;; Writing a file
+;; ---------------------------------------------------------------------------
+
+(defn new-file
+  "A file at `path` that has no block yet."
+  [path]
+  {:path path :size 0 :index []})
+
+(defn with-block
+  "`file` with a block of `rows`, which is `block` in bytes, behind the others."
+  [file rows block]
+  (let [at (:size file)]
+    (assoc file
+           ;; (+ wraps where two small numbers have a sum of more than 32 bits, and +' doesn't.)
+           :size (+' at (count block))
+           :index (conj (:index file) (index-row rows at (count block))))))
+
+(defn max-write
+  "The most that is written at once: a block's length has 4 bytes."
+  []
+  2147483600)
+
+(defn max-size
+  "The most that a file may have before something is added to it."
+  []
+  4611686018427387904)
+
+(defn write!
+  "Add `data` to `file`. The first bytes make it anew."
+  [file data]
+  (when (or (> (count data) (max-write)) (> (:size file) (max-size)))
+    (throw (ex-info (str "db: " (:path file) " gets too large") {:path (:path file) :size (:size file)})))
+  (durable/write-to! (:path file) (pos? (:size file)) data))
+
+(defn max-block
+  "A block ends once it has this many bytes."
+  []
+  8192)
+
+(defn add!
+  "`file` with `rows` behind those that it has. They are on the disk."
+  [file rows]
+  (if (empty? rows)
+    file
+    (let [parts (rows/in-blocks rows (max-block))
+          blocks (mapv block-bytes parts)]
+      (write! file (apply str blocks))
+      (reduce (fn [f [rows block]] (with-block f rows block)) file (map vector parts blocks)))))
+
+(defn finish!
+  "Write the index of `file`. Returns where it is, as {:at :size}."
+  [file]
+  (let [block (block-bytes (:index file))]
+    (write! file block)
+    {:at (:size file) :size (count block)}))

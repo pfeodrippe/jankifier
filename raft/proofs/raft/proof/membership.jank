@@ -1,0 +1,262 @@
+(ns raft.proof.membership
+  "Dynamic cluster membership over the real raft.server (Ongaro PhD §4.1
+  single-server membership changes + 2015 current-term-commit fix).
+
+  Every node runs the real raft.proof.crash/node-step (handle!, tick-at!,
+  submit!, submit-client!, compact!, add-peer!, remove-peer!). Servers in the
+  universe start either in init-ids (initial members) or with empty :peers
+  (standby joining servers).
+
+  Includes Lean-side l/search! demonstrations of two real split-brain bugs:
+    1. Un-replicated local membership changes (two leaders in term 1).
+    2. The 2015 Ongaro §4.1 bug (omitting the current-term-commit guard lets a
+       4-node cluster elect two leaders in term 3).
+  Both produce :counterexample on the broken variants and :none-found on the
+  real raft.server, alongside a witness run where a standby server joins,
+  commits, removes an old member, and wins a subsequent election."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.cluster :as cluster]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.world :as w :refer [Waits]]
+            [raft.proof.crash :as c :refer [Node]]
+            [raft.proof.servers :as s]))
+
+(l/defstruct-model DynAction
+  [[:kind :keyword]       ; :deliver, :tick, :submit, :submit-client, :compact,
+                          ; :add-peer, :remove-peer, or what raft.proof.node adds
+   [:pick :nat]           ; :deliver: index into the network
+   [:node :i32]           ; target node id for non-deliver actions
+   [:crash :bool]         ; crash after first `cut` I/O events
+   [:cut :nat]
+   [:command :any]        ; :submit / :submit-client
+   [:rooms [:map :i32 :i64]] ; how much each peer may get now of the entries it lacks
+   [:client-id :i32]      ; :submit-client
+   [:request-id :i32]     ; :submit-client
+   [:compact-index :i32]  ; :compact
+   [:peer :i32]           ; :add-peer / :remove-peer
+   [:learners [:vec :i32]] ; :tick / :add-peer: the learners of a node that leads
+   [:commands [:vec :any]] ; :submit-batch
+   [:waits Waits]])        ; :tick, :deliver: what the node waits for
+
+;; Initial cluster: nodes in init-ids boot with peers = init-ids; standby nodes
+;; in universe \ init-ids boot with empty peers [].
+(defn boot-dyn [universe init-ids]
+  (mapv (fn [id]
+          (let [ps (if (core/member? init-ids id) init-ids [])
+                st (core/new-state id ps)]
+            {:mem st :disk st :sent []}))
+        universe))
+(l/defschema boot-dyn [[universe [:vec :i32]] [init-ids [:vec :i32]]] [:vec c/Node])
+
+(defn dyn-step-of [a]
+  {:kind (if (= (:kind a) :submit) :submit
+           (if (= (:kind a) :submit-client) :submit-client
+             (if (= (:kind a) :compact) :compact
+               (if (= (:kind a) :add-peer) :add-peer
+                 (if (= (:kind a) :remove-peer) :remove-peer :tick)))))
+   :msg (core/vote-request 0 0 0 0 0 0)
+   :crash (:crash a) :cut (:cut a) :rooms (:rooms a) :command (:command a)
+   :client-id (:client-id a) :request-id (:request-id a)
+   :compact-index (:compact-index a) :peer (:peer a) :learners (:learners a)
+   :commands (:commands a) :waits (:waits a)})
+(l/defschema dyn-step-of [[a DynAction]] c/Step)
+
+(defn dyn-cluster-step [nodes a]
+  (if (= (:kind a) :deliver)
+    (let [net (s/network nodes)]
+      (if (< (:pick a) (count net))
+        (let [m (nth net (:pick a))
+              step {:kind :deliver :msg m :crash (:crash a) :cut (:cut a) :rooms (:rooms a) :command 0
+                    :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)}]
+          (s/step-and-restart nodes (:to m) step false))
+        nodes))
+    (s/step-and-restart nodes (:node a) (dyn-step-of a) false)))
+(l/defschema dyn-cluster-step [[nodes [:vec c/Node]] [a DynAction]] [:vec c/Node])
+
+(defn run-dyn-from [nodes actions]
+  (reduce (fn [ns a] (dyn-cluster-step ns a)) nodes actions))
+(l/defschema run-dyn-from [[nodes [:vec c/Node]] [actions [:vec DynAction]]] [:vec c/Node])
+
+(defn run-dyn-cluster [universe init-ids actions]
+  (run-dyn-from (boot-dyn universe init-ids) actions))
+(l/defschema run-dyn-cluster [[universe [:vec :i32]] [init-ids [:vec :i32]]
+                              [actions [:vec DynAction]]]
+  [:vec c/Node])
+
+;; Valid dynamic universe and initial configuration: distinct real ids (not -1
+;; or 0), non-empty init-ids, and every initial member in universe.
+(defn subset-ids? [xs ys]
+  (reduce (fn [ok x] (and ok (core/member? ys x))) true xs))
+(l/defschema subset-ids? [[xs [:vec :i32]] [ys [:vec :i32]]] :bool)
+
+(defn dyn-ids-ok? [universe init-ids]
+  (and (s/ids-ok? universe)
+       (s/ids-ok? init-ids)
+       (not (core/member? universe 0))
+       (not (core/member? init-ids 0))
+       (> (count init-ids) 0)
+       (subset-ids? init-ids universe)))
+(l/defschema dyn-ids-ok? [[universe [:vec :i32]] [init-ids [:vec :i32]]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; Pre-fix mutants for Lean-side l/search! bug demonstrations.
+;; ---------------------------------------------------------------------------
+
+;; Mutant 1: Un-replicated local membership changes (pre-Milestone 5 bug).
+(defn dyn-step-local [nodes a]
+  (if (= (:kind a) :add-peer)
+    (mapv (fn [n]
+            (if (= (:id (:mem n)) (:node a))
+              (let [s2 (core/add-peer (:mem n) (:peer a))]
+                {:mem s2 :disk s2 :sent (:sent n)})
+              n))
+          nodes)
+    (if (= (:kind a) :remove-peer)
+      (mapv (fn [n]
+              (if (= (:id (:mem n)) (:node a))
+                (let [s2 (core/remove-peer (:mem n) (:peer a))]
+                  {:mem s2 :disk s2 :sent (:sent n)})
+                n))
+            nodes)
+      (dyn-cluster-step nodes a))))
+(l/defschema dyn-step-local [[nodes [:vec c/Node]] [a DynAction]] [:vec c/Node])
+
+(defn run-dyn-local [universe init-ids actions]
+  (reduce (fn [ns a] (dyn-step-local ns a)) (boot-dyn universe init-ids) actions))
+(l/defschema run-dyn-local [[universe [:vec :i32]] [init-ids [:vec :i32]]
+                            [actions [:vec DynAction]]]
+  [:vec c/Node])
+
+;; Mutant 2: Naive Ongaro §4.1 without the 2015 current-term-commit check.
+;; Allows a leader to append a single-server config change as soon as
+;; latest-config-index <= commit-index, even before committing an entry in its
+;; own current term.
+(defn can-change-no-term? [state]
+  (and (= (:role state) :leader)
+       (<= (core/latest-config-index state) (:commit-index state))))
+(l/defschema can-change-no-term? [[state RaftState]] :bool)
+
+(defn append-remove-no-term [state peer]
+  (if (and (can-change-no-term? state)
+           (core/member? (:peers state) peer)
+           (> (count (:peers state)) 1))
+    (let [i (inc (core/last-index (:log state)))
+          new-peers (core/remove-from-vec (:peers state) peer)
+          e (core/config-entry (:current-term state) i new-peers)
+          m0 (core/remove-peer-key (:match state) peer)
+          m1 (if (core/member? new-peers (:id state))
+               (assoc m0 (:id state) i)
+               m0)
+          n1 (core/remove-peer-key (:next state) peer)
+          s (assoc state
+                   :peers new-peers
+                   :log (conj (:log state) e)
+                   :match m1
+                   :next n1)]
+      (core/advance-commit s))
+    state))
+(l/defschema append-remove-no-term [[state RaftState] [peer :i32]] RaftState)
+
+(defn dyn-step-no-term-guard [nodes a]
+  (if (= (:kind a) :remove-peer)
+    (mapv (fn [n]
+            (if (= (:id (:mem n)) (:node a))
+              (let [st (:mem n)]
+                (if (and (can-change-no-term? st)
+                         (core/member? (:peers st) (:peer a))
+                         (> (count (:peers st)) 1))
+                  (let [s2 (append-remove-no-term st (:peer a))
+                        others (filter (fn [p] (not= p (:id s2))) (:peers s2))
+                        sends (mapv (fn [p] (cluster/replicate-msg s2 p (cluster/max-room))) others)]
+                    {:mem s2 :disk s2 :sent (into (:sent n) sends)})
+                  n))
+              n))
+          nodes)
+    (dyn-cluster-step nodes a)))
+(l/defschema dyn-step-no-term-guard [[nodes [:vec c/Node]] [a DynAction]] [:vec c/Node])
+
+(defn run-dyn-no-term-guard [universe init-ids actions]
+  (reduce (fn [ns a] (dyn-step-no-term-guard ns a)) (boot-dyn universe init-ids) actions))
+(l/defschema run-dyn-no-term-guard [[universe [:vec :i32]] [init-ids [:vec :i32]]
+                                    [actions [:vec DynAction]]]
+  [:vec c/Node])
+
+;; ---------------------------------------------------------------------------
+;; Action constructors & Lean-side l/search! runs.
+;; ---------------------------------------------------------------------------
+
+(defn dtick [id]
+  {:kind :tick :pick 0 :node id :crash false :cut 0 :rooms {} :command 0
+   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)})
+
+(defn ddel [pick]
+  {:kind :deliver :pick pick :node 0 :crash false :cut 0 :rooms {} :command 0
+   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)})
+
+(defn dsub [id cmd]
+  {:kind :submit :pick 0 :node id :crash false :cut 0 :rooms {} :command cmd
+   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)})
+
+(defn dadd [id peer]
+  {:kind :add-peer :pick 0 :node id :crash false :cut 0 :rooms {} :command 0
+   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners [] :commands [] :waits (w/idle)})
+
+(defn drem [id peer]
+  {:kind :remove-peer :pick 0 :node id :crash false :cut 0 :rooms {} :command 0
+   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners [] :commands [] :waits (w/idle)})
+
+;; Bug 1 run (3 nodes [1 2 3]): local un-replicated removals split [1 2 3] into
+;; disjoint quorums {1, 2} and {3}, electing both 1 and 3 in term 1.
+;; Network indices on local mutant:
+;;   node 1 sends: 0: RV(1->2)
+;;   node 2 sends: 1: VR(2->1)
+(def local-split-run
+  [(drem 1 3)     ; 1 locally removes 3 -> peers [1 2]
+   (drem 3 1)     ; 3 locally removes 1 -> peers [2 3]
+   (drem 3 2)     ; 3 locally removes 2 -> peers [3] (quorum 1!)
+   (dtick 3)      ; 3 wins term 1 immediately!
+   (dtick 1)      ; 1 campaigns in [1 2], sends RV(1->2) [idx 0]
+   (ddel 0)       ; 2 grants vote to 1, sends VR(2->1) [idx 1]
+   (ddel 1)])     ; 1 wins term 1 -> TWO LEADERS IN TERM 1!
+
+;; Bug 2 run (4 nodes [1 2 3 4]): Ongaro's famous 2015 §4.1 counterexample!
+;;   1. Node 1 wins term 1 via {1, 2, 3} (quorum 3 of [1 2 3 4]), appends
+;;      uncommitted C1=[1 2 3] (remove 4, term 1, index 1).
+;;   2. Node 4 (empty log) wins term 2 via {2, 3, 4} (quorum 3 of [1 2 3 4]).
+;;   3. Without committing a term-2 entry first, node 4 appends & commits
+;;      C2=[2 3 4] (via {3, 4}), then appends & commits C3=[3 4] (via {3, 4}).
+;;   4. In term 3, node 1 (in C1=[1 2 3], log [(t=1,i=1)]) wins {1, 2} (2's log
+;;      is still empty!) while follower 3 (in C3=[3 4]) wins {3, 4} -> TWO
+;;      LEADERS (1 and 3) IN TERM 3!
+(def ongaro-2015-split-run
+  [(dtick 1)
+   (ddel 0) (ddel 1)
+   (ddel 3) (ddel 4)
+   (drem 1 4)
+   (ddel 5)
+   (dtick 4)
+   (ddel 12) (ddel 14)
+   (ddel 9) (ddel 11)
+   (drem 4 1)
+   (ddel 20)
+   (ddel 12)
+   (drem 4 2)
+   (ddel 22)
+   (ddel 15)
+   (dtick 1)
+   (ddel 9) (ddel 13)
+   (dtick 3)
+   (ddel 20) (ddel 31)])
+
+(l/defsearch search-local-bug
+  [[universe [:vec :i32]] [init-ids [:vec :i32]] [actions [:vec DynAction]]]
+  (= (s/leaders-agree? (run-dyn-local universe init-ids actions)) true)
+  {:in {universe [[1 2 3]] init-ids [[1 2 3]] actions [local-split-run]}
+   :expect :counterexample})
+
+(l/defsearch search-ongaro-2015-bug
+  [[universe [:vec :i32]] [init-ids [:vec :i32]] [actions [:vec DynAction]]]
+  (= (s/leaders-agree? (run-dyn-no-term-guard universe init-ids actions)) true)
+  {:in {universe [[1 2 3 4]] init-ids [[1 2 3 4]] actions [ongaro-2015-split-run]}
+   :expect :counterexample})

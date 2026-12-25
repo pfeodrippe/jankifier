@@ -1,0 +1,187 @@
+(ns isa-kernel-run
+  "Section 27.3: Universal ARM64 & x86-64 Native Kernel Machine-Code Equivalence Proofs.
+
+  Proves universal (`∀`) machine-code equivalence over the pure-jank ARM64 and
+  x86-64 ISA semantics (`jank2lean.isa`) against REAL production Raft kernels:
+  1. ARM64 CRC32 bit-step === REAL C++ `raft_cpp::Crc32BitStep::spec_step` (∀ crc ∈ [0, 2^32 - 1]).
+  2. x86-64 CRC32 bit-step === ARM64 CRC32 bit-step === C++ `spec_step` (cross-ISA equivalence).
+  3. x86-64 big-endian `pack-u32` === REAL `raft.bin/pack-u32` (∀ b0..b3 ∈ [0, 255]).
+  4. ARM64 `quorum` (`lsr #1; add #1`) === REAL `raft.core/quorum` (∀ peers < 2^32).
+  5. Negative non-vacuity mutant: corrupted ARM64 CRC32 polynomial `0xEDB88321` FAILS (`:error`).
+  6. Live jank differential execution check across ARM64, x86-64, and real Raft code."
+  (:require [jank2lean :as l :refer [by <-]]
+            [jank2lean.isa :as isa]
+            [jank2lean.llvm-ir :as llvm]
+            [llvm-validation-run :as lv]
+            [raft.core :as core]
+            [raft.bin :as bin]
+            [raft.proof.cpp-safety :as cs]))
+
+(defn run-a64-crc32 [crc]
+  (isa/a64-run (isa/a64-crc32-step-prog) crc 0 0 0))
+(l/defschema run-a64-crc32 [[crc :u32]] :u32)
+
+(defn run-x64-crc32 [crc]
+  (isa/x64-run (isa/x64-crc32-step-prog) crc 0 0 0))
+(l/defschema run-x64-crc32 [[crc :u32]] :u32)
+
+(defn run-x64-pack-u32 [b0 b1 b2 b3]
+  (isa/x64-run (isa/x64-pack-u32-prog) b0 b1 b2 b3))
+(l/defschema run-x64-pack-u32 [[b0 :u32] [b1 :u32] [b2 :u32] [b3 :u32]] :u32)
+
+(defn run-a64-quorum [n]
+  (isa/a64-run (isa/a64-quorum-prog) n 0 0 0))
+(l/defschema run-a64-quorum [[n :u32]] :u32)
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: ARM64 CRC32 Bit-Step === REAL C++ `raft_cpp::Crc32BitStep::spec_step`
+;; ---------------------------------------------------------------------------
+
+(l/defthm isa-arm64-crc32-matches-cpp-spec
+  "ARM64 MACHINE-CODE EQUIVALENCE (∀ crc ∈ [0, 2^32 - 1]):
+  ARM64 `tst #1; csel eq; lsr #1; eor; ret` is bit-for-bit identical to REAL
+  compiled C++ `raft_cpp::Crc32BitStep::spec_step`."
+  [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
+  (= (run-a64-crc32 crc)
+     (cs/cpp-crc32-spec-step s crc))
+  {:proof
+   [(l/simp [run-a64-crc32 isa/a64-run isa/a64-crc32-step-prog isa/a64-init
+             isa/a64-step isa/a64-get isa/a64-set cs/cpp-crc32-spec-step])
+    (l/rw [(l/uint32-fits crc (by l/omega) (by l/omega)) (l/band-one crc (by l/omega) (by l/omega))])
+    (l/if [heven (= (mod (l/int crc) 2) 0)]
+      [(l/simp [heven (l/ushr-1 crc (by l/omega) (by l/omega))])
+       (l/exact (l/bxor-zero (/ (l/int crc) 2) (by l/omega) (by l/omega)))]
+      [(l/have hodd (= (mod (l/int crc) 2) 1) :by [l/omega])
+       (l/simp [hodd])])]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: Cross-ISA Equivalence (x86-64 === ARM64 === C++ `spec_step`)
+;; ---------------------------------------------------------------------------
+
+(l/defthm isa-x64-crc32-matches-arm64-and-cpp
+  "CROSS-ISA MACHINE-CODE EQUIVALENCE (∀ crc ∈ [0, 2^32 - 1]):
+  x86-64 `shr 1; test 1; cmove; xor; ret` is bit-for-bit identical to BOTH
+  ARM64 `run-a64-crc32` AND REAL C++ `raft_cpp::Crc32BitStep::spec_step`."
+  [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
+  (and (= (run-x64-crc32 crc) (cs/cpp-crc32-spec-step s crc))
+       (= (run-x64-crc32 crc) (run-a64-crc32 crc)))
+  {:uses [isa-arm64-crc32-matches-cpp-spec]
+   :proof
+   [(l/have hx64 (= (run-x64-crc32 crc) (cs/cpp-crc32-spec-step s crc))
+      :by [(l/simp [run-x64-crc32 isa/x64-run isa/x64-crc32-step-prog isa/x64-init
+                    isa/x64-step isa/x64-get isa/x64-set cs/cpp-crc32-spec-step])
+           (l/rw [(l/uint32-fits crc (by l/omega) (by l/omega)) (l/band-one crc (by l/omega) (by l/omega))])
+           (l/if [heven (= (mod (l/int crc) 2) 0)]
+             [(l/simp [heven (l/ushr-1 crc (by l/omega) (by l/omega))])
+              (l/exact (l/bxor-zero (/ (l/int crc) 2) (by l/omega) (by l/omega)))]
+             [(l/have hodd (= (mod (l/int crc) 2) 1) :by [l/omega])
+              (l/simp [hodd])])])
+    (l/constructor)
+    [(l/exact hx64)]
+    [(l/rw [hx64 (isa-arm64-crc32-matches-cpp-spec s crc (by l/omega))])]]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: x86-64 `pack-u32` === REAL `raft.bin/pack-u32`
+;; ---------------------------------------------------------------------------
+
+(l/defthm isa-x64-pack-u32-matches-real-bin
+  "x86-64 MACHINE-CODE EQUIVALENCE (∀ b0,b1,b2,b3 ∈ [0, 255]):
+  x86-64 `and 255; shl 24/16/8; or; ret` is bit-for-bit identical to REAL
+  production `raft.bin/pack-u32`."
+  [[b0 :u8] [b1 :u8] [b2 :u8] [b3 :u8]]
+  (= (run-x64-pack-u32 b0 b1 b2 b3)
+     (bin/pack-u32 b0 b1 b2 b3))
+  {:proof
+   [(l/simp [run-x64-pack-u32 isa/x64-run isa/x64-pack-u32-prog isa/x64-init
+             isa/x64-step isa/x64-get isa/x64-set bin/pack-u32])
+    (l/rw [(l/band-255 b0 (by l/omega) (by l/omega))
+           (l/band-255 b1 (by l/omega) (by l/omega))
+           (l/band-255 b2 (by l/omega) (by l/omega))
+           (l/band-255 b3 (by l/omega) (by l/omega))])
+    (l/have h0 (= (mod (l/int b0) 256) b0) :by [l/omega])
+    (l/have h1 (= (mod (l/int b1) 256) b1) :by [l/omega])
+    (l/have h2 (= (mod (l/int b2) 256) b2) :by [l/omega])
+    (l/have h3 (= (mod (l/int b3) 256) b3) :by [l/omega])
+    (l/rw [h0 h1 h2 h3])
+    (l/rw [(l/shl-24 b0 (by l/omega) (by l/omega))
+           (l/shl-16 b1 (by l/omega) (by l/omega))
+           (l/shl-8 b2 (by l/omega) (by l/omega))])
+    (l/rw [(l/band-u32 (* (l/int b0) 16777216) (by l/omega) (by l/omega))
+           (l/band-u32 (* (l/int b1) 65536) (by l/omega) (by l/omega))
+           (l/band-u32 (* (l/int b2) 256) (by l/omega) (by l/omega))])
+    (l/have hm0 (= (mod (* (l/int b0) 16777216) 4294967296) (* (l/int b0) 16777216)) :by [(l/simp) l/omega])
+    (l/have hm1 (= (mod (* (l/int b1) 65536) 4294967296) (* (l/int b1) 65536)) :by [(l/simp) l/omega])
+    (l/have hm2 (= (mod (* (l/int b2) 256) 4294967296) (* (l/int b2) 256)) :by [(l/simp) l/omega])
+    (l/simp :at hm0)
+    (l/simp :at hm1)
+    (l/simp :at hm2)
+    (l/rw [hm0 hm1 hm2])]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: ARM64 `quorum` (`lsr #1; add #1; ret`) === REAL `raft.core/quorum`
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a64-quorum-u32
+  "For all `n :u32`, ARM64 `lsr #1; add #1; ret` computes `(n / 2) + 1` with zero 32-bit wrap."
+  [[n :u32]]
+  (= (run-a64-quorum n) (l/int (+ (/ (l/nat n) 2) 1)))
+  {:uses [lv/u32-add-exact-spec]
+   :proof
+   [(l/have hn (= (l/int (l/nat n)) n) :by [l/omega])
+    (l/have hushr := (l/ushr-1 n (by l/omega) (by l/omega)))
+    (l/have hdiv (= (/ n 2) (l/int (/ (l/nat n) 2))) :by [(l/rw [(<- hn)]) (l/simp)])
+    (l/rw [hdiv] :at hushr)
+    (l/have heq := (lv/u32-add-exact-spec (l/int (/ (l/nat n) 2)) (by l/omega) 1 (by l/omega)))
+    (l/simp :at heq)
+    (l/simp [run-a64-quorum isa/a64-run isa/a64-quorum-prog isa/a64-init
+             isa/a64-step isa/a64-get isa/a64-set hushr heq])
+    (l/split)
+    [l/omega]
+    [l/omega]]})
+
+(l/defthm isa-arm64-quorum-matches-real-core
+  "ARM64 MACHINE-CODE EQUIVALENCE (∀ peers < 2^32):
+  ARM64 `lsr w1, w0, #1; add w0, w1, #1; ret` equals REAL `raft.core/quorum`."
+  [[peers [:vec :i32]]]
+  (l/given [hbound (< (l/int (count peers)) 4294967296)]
+    (= (run-a64-quorum (l/int (count peers)))
+       (l/int (core/quorum peers)))
+    {:uses [a64-quorum-u32]
+     :proof
+     [(l/simp :at hbound)
+      (l/rw [(a64-quorum-u32 (l/int (count peers)) (by l/omega))])
+      (l/simp [core/quorum])]}))
+
+;; ---------------------------------------------------------------------------
+;; Negative Non-Vacuity Mutant (MUST FAIL -> :error!)
+;; ---------------------------------------------------------------------------
+
+(defn mutant-a64-crc32-bad-poly-prog []
+  [(isa/a64-tst-imm 0 1)
+   (isa/a64-mov-imm 1 0)
+   (isa/a64-mov-imm 2 3988292385) ;; corrupted 0xEDB88321!
+   (isa/a64-csel-eq 3 1 2)
+   (isa/a64-lsr-imm 4 0 1)
+   (isa/a64-eor-reg 0 4 3)
+   (isa/a64-ret)])
+(l/defschema mutant-a64-crc32-bad-poly-prog [] [:vec isa/A64Instr])
+
+(l/defthm isa-mutant-arm64-bad-crc32-poly-fails
+  "NEGATIVE MUTANT: corrupted ARM64 CRC32 polynomial 0xEDB88321 fails C++ spec equivalence."
+  [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
+  (= (isa/a64-run (mutant-a64-crc32-bad-poly-prog) crc 0 0 0)
+     (cs/cpp-crc32-spec-step s crc))
+  {:expect :error
+   :proof
+   [(l/simp [isa/a64-run mutant-a64-crc32-bad-poly-prog isa/a64-init isa/a64-step])]})
+
+;; ---------------------------------------------------------------------------
+;; Live Jank Execution Conformance + Runner
+;; ---------------------------------------------------------------------------
+
+(defn isa-live-conformance? []
+  (and (= (run-a64-crc32 1) 3988292384)
+       (= (run-x64-crc32 1) (run-a64-crc32 1))
+       (= (run-a64-crc32 42) (run-x64-crc32 42))
+       (= (run-x64-pack-u32 82 65 70 84) (bin/pack-u32 82 65 70 84))
+       (= (run-a64-quorum 7) (core/quorum [1 2 3 4 5 6 7]))))

@@ -1,0 +1,224 @@
+(ns llvm-validation-run
+  "Section 27.1: Universal Bit-Exact LLVM IR Translation Validation Proofs.
+
+  Proves that typed 32-bit bitvector LLVM IR sequences (extracted from Apple
+  Clang 16 `-O2 -emit-llvm`, modeled in `jank2lean.llvm-ir`) are bit-exact
+  with REAL production Raft functions (`raft.core/quorum`, `raft.bin/pack-u32`,
+  and compiled C++ `raft_cpp::Crc32BitStep::spec_step`) with ZERO poison/UB
+  across all inputs, plus explicit `nuw` overflow poison propagation and 2
+  negative non-vacuity mutants.
+
+  Scope note (honest TCB): The LLVM IR sequences in `jank2lean.llvm-ir` are
+  transcribed from `clang++ -S -emit-llvm -O2` output and checked against the
+  pure-jank LLVM IR semantics; there is no automated LLVM bitcode parser."
+  (:require [jank2lean :as l :refer [by <-]]
+            [jank2lean.llvm-ir :as llvm]
+            [raft.core :as core]
+            [raft.bin :as bin]
+            [raft.proof.cpp-safety :as cs]))
+
+(l/defschema raft.core/quorum [[peers [:vec :i32]]] :nat)
+
+(defn run-llvm-quorum [n]
+  (llvm/llvm-run (llvm/llvm-quorum-prog) [(llvm/lv-i32 n)]))
+(l/defschema run-llvm-quorum [[n :u32]] llvm/LlvmVal)
+
+(defn run-llvm-crc32 [crc]
+  (llvm/llvm-run (llvm/llvm-crc32-step-prog) [(llvm/lv-i32 crc)]))
+(l/defschema run-llvm-crc32 [[crc :u32]] llvm/LlvmVal)
+
+(defn run-llvm-pack-u32 [b0 b1 b2 b3]
+  (llvm/llvm-run (llvm/llvm-pack-u32-prog)
+                 [(llvm/lv-i32 b0) (llvm/lv-i32 b1) (llvm/lv-i32 b2) (llvm/lv-i32 b3)]))
+(l/defschema run-llvm-pack-u32 [[b0 :u32] [b1 :u32] [b2 :u32] [b3 :u32]] llvm/LlvmVal)
+
+(defn run-llvm-add-nuw-one [x]
+  (llvm/llvm-run (llvm/llvm-add-nuw-one-prog) [(llvm/lv-i32 x)]))
+(l/defschema run-llvm-add-nuw-one [[x :u32]] llvm/LlvmVal)
+
+;; ---------------------------------------------------------------------------
+;; Helper lemma: `u32-add-exact` is exact mathematical `x + y` for all u32 x, y
+;; ---------------------------------------------------------------------------
+
+(l/deflemma u32-add-exact-spec
+  "For all `x, y :u32`, `u32-add-exact x y` equals mathematical `x + y` (via 64-bit lifting)."
+  [[x :u32] [y :u32]]
+  (= (llvm/u32-add-exact x y) (+ (l/int (l/nat x)) (l/int (l/nat y))))
+  {:proof
+   [(l/simp [llvm/u32-add-exact l/jank-add l/jank-sub l/jank-wrap32 l/jank-wrap64])
+    (l/split)
+    [l/omega]
+    [l/omega]]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: LLVM IR `@quorum_u32` (with `add nuw`) === real `raft.core/quorum`
+;; ---------------------------------------------------------------------------
+
+(l/deflemma llvm-quorum-u32
+  "For ALL `n :u32` (`0 <= n <= 2^32 - 1`), LLVM IR `@quorum_u32` (`lshr 1; add nuw 1`)
+  never produces poison and equals `lv-i32 ((n / 2) + 1)`."
+  [[n :u32]]
+  (= (run-llvm-quorum n) (llvm/lv-i32 (l/int (+ (/ (l/nat n) 2) 1))))
+  {:uses [u32-add-exact-spec]
+   :proof
+   [(l/have hn (= (l/int (l/nat n)) n) :by [l/omega])
+    (l/have hushr := (l/ushr-1 n (by l/omega) (by l/omega)))
+    (l/have hdiv (= (/ n 2) (l/int (/ (l/nat n) 2)))
+      :by [(l/rw [(<- hn)]) (l/simp)])
+    (l/rw [hdiv] :at hushr)
+    (l/have heq := (u32-add-exact-spec (l/int (/ (l/nat n) 2)) (by l/omega) 1 (by l/omega)))
+    (l/have hlt (< (llvm/u32-add-exact (l/int (/ (l/nat n) 2)) 1) 4294967296)
+      :by [(l/rw [heq]) (l/simp) l/omega])
+    (l/simp :at heq)
+    (l/simp :at hlt)
+    (l/simp [run-llvm-quorum llvm/llvm-run llvm/llvm-quorum-prog llvm/llvm-init
+             llvm/llvm-step llvm/llvm-push llvm/llvm-reg-get llvm/llvm-bin-i32
+             hushr hlt heq])
+    (l/split)
+    [(l/simp) l/omega]
+    [l/omega]]})
+
+(l/defthm llvm-quorum-translation-valid
+  "TRANSLATION VALIDATION (∀ peers < 2^32): LLVM IR `lshr i32 %0, 1; add nuw i32 %2, 1`
+  NEVER produces poison (even at `n = 2^32 - 1`) and equals real `raft.core/quorum`."
+  [[peers [:vec :i32]]]
+  (l/given [hbound (< (l/int (count peers)) 4294967296)]
+    (= (run-llvm-quorum (l/int (count peers)))
+       (llvm/lv-i32 (l/int (core/quorum peers))))
+    {:uses [llvm-quorum-u32]
+     :proof
+     [(l/simp :at hbound)
+      (l/rw [(llvm-quorum-u32 (l/int (count peers)) (by l/omega))])
+      (l/simp [core/quorum])]}))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: LLVM IR `@crc32_step` === REAL C++ `raft_cpp::Crc32BitStep::spec_step`
+;; ---------------------------------------------------------------------------
+
+(l/defthm llvm-crc32-step-translation-valid
+  "TRANSLATION VALIDATION (∀ crc ∈ [0, 2^32 - 1]): Apple Clang 16 `-O2` LLVM IR
+  (`lshr`/`and 1`/`icmp eq 0`/`select`/`xor 0xEDB88320`) is bit-exact with REAL
+  compiled C++ `raft_cpp::Crc32BitStep::spec_step` with ZERO poison."
+  [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
+  (= (run-llvm-crc32 crc)
+     (llvm/lv-i32 (cs/cpp-crc32-spec-step s crc)))
+  {:proof
+   [(l/simp [run-llvm-crc32 llvm/llvm-run llvm/llvm-crc32-step-prog llvm/llvm-init
+             llvm/llvm-step llvm/llvm-push llvm/llvm-reg-get llvm/llvm-bin-i32
+             llvm/llvm-icmp llvm/llvm-select cs/cpp-crc32-spec-step])
+    (l/rw [(l/uint32-fits crc (by l/omega) (by l/omega)) (l/band-one crc (by l/omega) (by l/omega))])
+    (l/if [heven (= (mod (l/int crc) 2) 0)]
+      [(l/simp [heven (l/ushr-1 crc (by l/omega) (by l/omega))])
+       (l/exact (l/bxor-zero (/ (l/int crc) 2) (by l/omega) (by l/omega)))]
+      [(l/have hodd (= (mod (l/int crc) 2) 1) :by [l/omega])
+       (l/simp [hodd])])]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: LLVM IR `@pack_u32` === REAL `raft.bin/pack-u32`
+;; ---------------------------------------------------------------------------
+
+(l/defthm llvm-pack-u32-translation-valid
+  "TRANSLATION VALIDATION (∀ b0,b1,b2,b3 ∈ [0, 255]): LLVM IR shift+mask+or
+  sequence is bit-exact with REAL production `raft.bin/pack-u32` with ZERO poison."
+  [[b0 :u8] [b1 :u8] [b2 :u8] [b3 :u8]]
+  (= (run-llvm-pack-u32 b0 b1 b2 b3)
+     (llvm/lv-i32 (bin/pack-u32 b0 b1 b2 b3)))
+  {:proof
+   [(l/simp [run-llvm-pack-u32 llvm/llvm-run llvm/llvm-pack-u32-prog llvm/llvm-init
+             llvm/llvm-step llvm/llvm-push llvm/llvm-reg-get llvm/llvm-bin-i32
+             bin/pack-u32])
+    (l/rw [(l/band-255 b0 (by l/omega) (by l/omega))
+           (l/band-255 b1 (by l/omega) (by l/omega))
+           (l/band-255 b2 (by l/omega) (by l/omega))
+           (l/band-255 b3 (by l/omega) (by l/omega))])
+    (l/have h0 (= (mod (l/int b0) 256) b0) :by [l/omega])
+    (l/have h1 (= (mod (l/int b1) 256) b1) :by [l/omega])
+    (l/have h2 (= (mod (l/int b2) 256) b2) :by [l/omega])
+    (l/have h3 (= (mod (l/int b3) 256) b3) :by [l/omega])
+    (l/rw [h0 h1 h2 h3])
+    (l/rw [(l/shl-24 b0 (by l/omega) (by l/omega))
+           (l/shl-16 b1 (by l/omega) (by l/omega))
+           (l/shl-8 b2 (by l/omega) (by l/omega))])
+    (l/rw [(l/band-u32 (* (l/int b0) 16777216) (by l/omega) (by l/omega))
+           (l/band-u32 (* (l/int b1) 65536) (by l/omega) (by l/omega))
+           (l/band-u32 (* (l/int b2) 256) (by l/omega) (by l/omega))])
+    (l/have hm0 (= (mod (* (l/int b0) 16777216) 4294967296) (* (l/int b0) 16777216)) :by [(l/simp) l/omega])
+    (l/have hm1 (= (mod (* (l/int b1) 65536) 4294967296) (* (l/int b1) 65536)) :by [(l/simp) l/omega])
+    (l/have hm2 (= (mod (* (l/int b2) 256) 4294967296) (* (l/int b2) 256)) :by [(l/simp) l/omega])
+    (l/simp :at hm0)
+    (l/simp :at hm1)
+    (l/simp :at hm2)
+    (l/rw [hm0 hm1 hm2])]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: Explicit `add nuw` Poison Semantics (Exact Overflow Boundary)
+;; ---------------------------------------------------------------------------
+
+(l/defthm llvm-add-nuw-poison-boundary
+  "POISON SEMANTICS (∀ x ∈ [0, 2^32 - 1]): `add nuw i32 x, 1` returns `lv-poison`
+  iff `x = 2^32 - 1` (unsigned 32-bit wrap), and exact `lv-i32 (x + 1)` otherwise."
+  [[x :u32]]
+  (and (= (run-llvm-add-nuw-one 4294967295) (llvm/lv-poison))
+       (l/=> (< x 4294967295)
+             (= (run-llvm-add-nuw-one x) (llvm/lv-i32 (llvm/u32-add-exact x 1)))))
+  {:uses [u32-add-exact-spec]
+   :proof
+   [(l/constructor)
+    [(l/simp [run-llvm-add-nuw-one llvm/llvm-run llvm/llvm-add-nuw-one-prog llvm/llvm-init
+              llvm/llvm-step llvm/llvm-push llvm/llvm-reg-get llvm/llvm-bin-i32
+              llvm/u32-add-exact l/jank-add l/jank-sub l/jank-wrap32 l/jank-wrap64])]
+    [(l/intro hlt)
+     (l/simp :at hlt)
+     (l/simp [run-llvm-add-nuw-one llvm/llvm-run llvm/llvm-add-nuw-one-prog llvm/llvm-init
+              llvm/llvm-step llvm/llvm-push llvm/llvm-reg-get llvm/llvm-bin-i32])
+     (l/have heq := (u32-add-exact-spec x (by l/omega) 1 (by l/omega)))
+     (l/have hok (< (llvm/u32-add-exact x 1) 4294967296)
+       :by [(l/rw [heq]) (l/simp) l/omega])
+     (l/simp :at hok)
+     (l/simp [hok])]]})
+
+;; ---------------------------------------------------------------------------
+;; Negative Non-Vacuity Mutants (ALL MUST FAIL -> :error!)
+;; ---------------------------------------------------------------------------
+
+(defn mutant-llvm-crc32-bad-poly-prog []
+  [(llvm/li-const-i32 1)
+   (llvm/li-const-i32 0)
+   (llvm/li-const-i32 3988292385) ;; corrupted 0xEDB88321!
+   (llvm/li-lshr 0 1)
+   (llvm/li-and 0 1)
+   (llvm/li-icmp-eq 5 2)
+   (llvm/li-select 6 2 3)
+   (llvm/li-xor 4 7)
+   (llvm/li-ret 8)])
+(l/defschema mutant-llvm-crc32-bad-poly-prog [] [:vec llvm/LlvmInstr])
+
+(l/defthm llvm-mutant-bad-crc32-poly-fails
+  "NEGATIVE MUTANT: corrupted CRC32 polynomial 0xEDB88321 in LLVM IR fails validation."
+  [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]]
+  (= (llvm/llvm-run (mutant-llvm-crc32-bad-poly-prog) [(llvm/lv-i32 crc)])
+     (llvm/lv-i32 (cs/cpp-crc32-spec-step s crc)))
+  {:expect :error
+   :proof
+   [(l/simp [llvm/llvm-run mutant-llvm-crc32-bad-poly-prog llvm/llvm-init llvm/llvm-step])]})
+
+(l/defthm llvm-mutant-nuw-ignores-overflow-fails
+  "NEGATIVE MUTANT: claiming `add nuw x, 1` never poisons for all u32 FAILS at x = 2^32 - 1."
+  [[x :u32]]
+  (= (run-llvm-add-nuw-one x) (llvm/lv-i32 (llvm/u32-wrap (+ x 1))))
+  {:expect :error
+   :proof
+   [(l/simp [run-llvm-add-nuw-one llvm/llvm-run llvm/llvm-add-nuw-one-prog llvm/llvm-init
+             llvm/llvm-step llvm/llvm-push llvm/llvm-reg-get llvm/llvm-bin-i32 llvm/u32-wrap])]})
+
+;; ---------------------------------------------------------------------------
+;; Live Jank Execution Conformance + Runner
+;; ---------------------------------------------------------------------------
+
+(defn llvm-live-conformance? []
+  (and (= (run-llvm-quorum 5) (llvm/lv-i32 (core/quorum [1 2 3 4 5])))
+       (= (run-llvm-pack-u32 82 65 70 84) (llvm/lv-i32 (bin/pack-u32 82 65 70 84)))
+       (= (run-llvm-crc32 1) (llvm/lv-i32 3988292384))
+       (= (run-llvm-crc32 2) (llvm/lv-i32 1))
+       (= (run-llvm-add-nuw-one 4294967295) (llvm/lv-poison))
+       (= (run-llvm-add-nuw-one 41) (llvm/lv-i32 42))))

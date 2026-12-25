@@ -1,0 +1,100 @@
+;; A client that writes down what it sees, for Elle (tools/run-under-faults.sh).
+(ns db-history
+  "Transactions of a few reads and appends each, on lists that other clients append to at the
+  same time. Every transaction is printed twice, as it begins and as it ends, in the form that
+  Elle's elle.list-append reads: {:process 1 :type :ok :f :txn :value [[:append 7 1] [:r 7 [1]]]}."
+  (:refer-clojure :exclude [run!])
+  (:require [clojure.string :as str]
+            [db.client :as db]
+            [raft.tcp :as tcp]))
+
+(defn lists-at
+  "The numbers of the lists in use at the time `now`: others after a while, as Elle has to
+  look at each of them as a whole."
+  [now]
+  (let [first-one (* 5 (quot now 3000))]
+    (range first-one (+ first-one 5))))
+
+(defn key-of [n]
+  (str "list/" n))
+
+(defn elements [text]
+  (if (nil? text) [] (mapv parse-long (str/split text #","))))
+
+(defn reader?
+  "Every third client only reads: such a one has no reason to leave a node that nobody else
+  hears any more, as long as that answers."
+  [me]
+  (= 0 (rem me 3)))
+
+(defn random-op
+  "An operation of the client `me`, whose appends are numbered: no two append the same."
+  [me appended lists]
+  (let [n (nth lists (rand-int (count lists)))
+        kind (rand-int 10)]
+    (cond
+      (and (< kind 5) (not (reader? me))) [:append n (+ (* me 1000000) (swap! appended inc))]
+      (< kind 9) [:r n nil]
+      :else [:all (first lists) nil])))
+
+(defn do-op!
+  "Do an operation in `tx`: what Elle is told of it."
+  [tx [kind n value]]
+  (case kind
+    :append (let [old (db/get tx (key-of n))]
+              (db/put! tx (key-of n) (if (nil? old) (str value) (str old "," value)))
+              [[:append n value]])
+    :r [[:r n (elements (db/get tx (key-of n)))]]
+    ;; All five lists, by a scan. Their keys have the same length.
+    :all (let [found (into {} (db/scan tx (key-of n) (key-of (+ n 5))))]
+           (mapv (fn [i] [:r i (elements (get found (key-of i)))]) (range n (+ n 5))))))
+
+(defn asked
+  "The operations as Elle wants them before they are done."
+  [ops]
+  (reduce (fn [all [kind n value]]
+            (if (= kind :all)
+              (into all (map (fn [i] [:r i nil]) (range n (+ n 5))))
+              (conj all [kind n value])))
+          []
+          ops))
+
+(defn tell! [process type value]
+  (println (pr-str {:process process :type type :f :txn :value value :time (tcp/now-ms)})))
+
+(defn transaction!
+  "One transaction. Whether it ended: when no node answers, nobody knows if it was done."
+  [conn process ops]
+  (tell! process :invoke (asked ops))
+  (try
+    (let [value (db/transact! conn (fn [tx] (reduce (fn [all op] (into all (do-op! tx op))) [] ops)))]
+      (tell! process :ok value)
+      true)
+    (catch cpp/jank.runtime.object_ref e
+      (tell! process :info (asked ops))
+      false)))
+
+(defn run!
+  "The client `me` for `ms`. After a transaction that didn't end it goes on under another
+  number, as Elle takes it that a process does one thing at a time."
+  [addresses me ms]
+  (let [conn (db/connect addresses {:timeout 10000})
+        appended (atom 0)
+        end (+' (tcp/now-ms) ms)]
+    (loop [process me]
+      (let [now (tcp/now-ms)]
+        (when (< now end)
+          (let [lists (lists-at now)
+                ops (mapv (fn [_] (random-op me appended lists)) (range (inc (rand-int 4))))
+                ended? (transaction! conn process ops)]
+            ;; The clock has ms: the next one begins at a later one.
+            (tcp/sleep! (if (reader? me) 20 2))
+            (recur (if ended? process (+ process 1000)))))))
+    (db/close! conn)))
+
+(defn -main
+  "db-history CLIENT MS HOST:PORT ..."
+  [me ms & nodes]
+  (run! (mapv (fn [node] (let [[host port] (str/split node #":")] [host (parse-long port)])) nodes)
+        (parse-long me)
+        (parse-long ms)))

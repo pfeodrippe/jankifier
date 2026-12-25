@@ -1,0 +1,192 @@
+;; What l/explain says of a proof that fails: where it goes wrong in the .jank source,
+;; and what was wrong there.
+(ns explain
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [jank2lean :as l]
+            [jank2lean.runtime :as runtime]))
+
+(defn shadow-demo [x]
+  (let [x (+ x 10)]
+    x))
+(l/defschema shadow-demo [[x :nat]] :nat)
+
+(defn clamp [x]
+  (if (> x 10) 10 x))
+(l/defschema clamp [[x :nat]] :nat)
+
+(def ticks (atom 0))
+(defn tick! [x]
+  (swap! ticks inc)
+  x)
+(l/defschema tick! [[x :nat]] :nat)
+
+(defn said
+  "What l/explain says went wrong in theorem `t`, without where."
+  [t]
+  (let [text (l/format-diagnostics t)
+        start "  message:\n    "]
+    (str/replace (subs text (+ (str/index-of text start) (count start)))
+                 "\n    " "\n")))
+
+(defn steps-of-errors
+  "[line in this file, step] of each error of theorem `t`, the line counted from the
+  theorem's first."
+  [t]
+  (let [from (:line (:start (:jank/source (meta (resolve (symbol (:name t)))))))]
+    (mapv (fn [d] [(- (:jank-line d) from) (:jank-step d)])
+          (:diagnostics (jank2lean.runtime/check-explained! t)))))
+
+(l/defthm wrong-sum
+  [[x :nat]]
+  (= (shadow-demo x) (+ x 11))
+  {:expect :error
+   :proof [(l/simp [shadow-demo])]})
+
+(deftest the-claim-that-became-false
+  (is (= (said wrong-sum)
+         (str "(l/simp [shadow-demo]) turned this into False:\n"
+              "  (= (shadow-demo x) (+ x 11))\n"
+              "with shadow-demo filled in:\n"
+              "  x + 10 = x + 11"))))
+
+(deftest at-the-step-that-did-it
+  (is (= (steps-of-errors wrong-sum) [[4 "(l/simp [shadow-demo])"]])))
+
+(l/defthm wrong-in-a-branch
+  [[x :nat]]
+  (l/given [big (> x 3)]
+    (= (clamp x) (+ x 1)))
+  {:expect :error
+   :proof [(l/unfold clamp)
+           (l/split)
+           [l/omega]
+           [(l/simp)]]})
+
+(deftest a-goal-in-the-middle-of-a-proof
+  (is (str/includes? (l/format-diagnostics wrong-in-a-branch) "⊢ x = x + 1"))
+  (is (= (map second (steps-of-errors wrong-in-a-branch)) ["l/omega" "(l/simp)"])))
+
+(l/defthm wrong-given
+  [[x :nat]]
+  (l/given [big (> x 3)]
+    (= (shadow-demo x) (+ x 11)))
+  {:expect :error
+   :proof [(l/simp [shadow-demo])]})
+
+(deftest what-the-claim-is-under
+  (is (= (said wrong-given)
+         (str "(l/simp [shadow-demo]) turned this into False:\n"
+              "  (= (shadow-demo x) (+ x 11))\n"
+              "given:\n"
+              "  (> x 3)\n"
+              "with shadow-demo filled in:\n"
+              "  x + 10 = x + 11"))))
+
+(l/defthm not-finished
+  [[x :nat]]
+  (= (clamp (clamp x)) (clamp x))
+  {:expect :error
+   :proof [(l/unfold clamp)]})
+
+(deftest a-goal-that-is-only-not-proved-yet
+  (is (str/includes? (l/format-diagnostics not-finished) "unsolved goals"))
+  (is (not (str/includes? (l/format-diagnostics not-finished) "turned this into False"))))
+
+(l/defthm not-contradicted
+  [[x :nat]]
+  (l/given [less (< (shadow-demo x) 5)]
+    (= x 100))
+  {:expect :error
+   :proof [(l/exfalso)
+           (l/simp [shadow-demo] :at less)]})
+
+(deftest a-contradiction-that-is-not-finished
+  (is (str/includes? (l/format-diagnostics not-contradicted) "unsolved goals"))
+  (is (not (str/includes? (l/format-diagnostics not-contradicted) "turned this into False"))))
+
+;; Lean's names for what a call returned are new in every run.
+(l/defthm wrong-after-a-call
+  [[w :world] [x :nat]]
+  (= (l/result w (tick! x)) (+ x 1))
+  {:expect :error
+   :proof [(l/unfold tick!)
+           (l/simp)]})
+
+(deftest a-claim-about-a-call
+  (is (str/starts-with? (said wrong-after-a-call)
+                        "(l/simp) turned this into False:\n"))
+  (is (= (map second (steps-of-errors wrong-after-a-call)) ["(l/simp)"])))
+
+(l/defthm wrong-about-the-world
+  [[x :nat]]
+  (l/given [small (or (= x 0) (= x 1))]
+    (= (tick! x) 1))
+  {:expect :error
+   :proof [(l/rcases small [small small])
+           [(l/rw [small]) l/decide-kernel]
+           [(l/rw [small]) l/decide-kernel]]})
+
+(deftest the-right-step-of-two-on-a-line
+  (is (= (steps-of-errors wrong-about-the-world) [[6 "l/decide-kernel"]])))
+
+(l/deflemma total-from
+  "Adding to a start is the start plus the total."
+  [[xs [:vec :nat]] [n :nat]]
+  (= (reduce + n xs) (+ n (reduce + 0 xs)))
+  {:proof [(l/induction xs :generalizing [n] :ih ih
+             [] l/simp
+             [x & more]
+             [(l/simp)
+              (l/rw [(ih (+ n x)) (ih x)])
+              l/omega])]})
+
+(deftest the-steps-of-a-proof
+  (let [steps (l/steps total-from)
+        from (:line (:start (:jank/source (meta #'total-from))))]
+    ;; Each at its line, and how many goals it left. The first only names xs and n.
+    (is (= (mapv (fn [s] [(- (:line s) from) (count (:after s))]) steps)
+           [[0 1] [4 2] [5 0] [7 1] [8 1] [9 0]]))
+    (is (= (mapv :case (:after (second steps))) ["nil" "cons"]))
+    (is (= (:hyps (first (:before (nth steps 2)))) ["n : Nat"]))
+    (is (every? empty? (map :errors steps)))))
+
+(deftest the-steps-that-fail
+  (let [failed (filter (comp seq :errors) (l/steps wrong-in-a-branch))]
+    (is (= (mapv :step failed) ["l/omega" "(l/simp)"]))))
+
+(deftest what-a-window-is-told
+  ;; Of a theorem that someone checks: that it started, and its proof, a step at a time.
+  (let [told (atom [])
+        before @runtime/follower]
+    (try
+      (reset! runtime/follower (fn [t] (swap! told conj t)))
+      (l/check! total-from)
+      (l/goals wrong-in-a-branch)
+      (finally (reset! runtime/follower before)))
+    (is (= (map :theorem @told) [total-from total-from wrong-in-a-branch wrong-in-a-branch]))
+    (is (= (map (comp :status :proof) @told) [nil :ok nil :error]))
+    (is (= (:steps (:proof (second @told))) (l/steps total-from)))))
+
+(l/defdata Pairs [:leaf] [:pair [l Pairs] [r Pairs]])
+
+(defn complaint
+  "What is wrong with a form, as its macro says it."
+  [f]
+  (try (f) nil (catch cpp/jank.runtime.object_ref e (ex-message e))))
+
+(deftest what-clauses-say
+  (is (= (complaint (fn [] (l/clause-pattern '(:cons [x xs ih] l/simp))))
+         (str "a case is [] or [x & more], 0 or (inc n), true or false, :leaf or (:node l r)"
+              " for a type of your own, or for an :any value nil or (boolean x) or (int x)"
+              " or (keyword x) or (string x) or (vector x) or (map x), not (:cons [x xs ih] l/simp)")))
+  (is (= (complaint (fn [] (l/clauses-code "l/cases" '[[] l/simp [x & more]] nil)))
+         "l/cases takes cases in pairs, what it is and then its proof: [x & more] has no proof"))
+  (is (= (complaint (fn [] (l/test-binding "l/if" '(< a b))))
+         (str "l/if takes [name test]: the name is that the test holds in what comes first, and"
+              " that it doesn't after that. Not (< a b)"))))
+
+(deftest cases-whose-type-says-what-is-known
+  ;; Two parts of its own type, so two facts; and none for a number.
+  (is (= (map (fn [c] (second (nth c 3))) (l/clauses-code "l/induction" '[(:pair l r) l/simp :leaf l/simp] '[il ir]))
+         '([l r il ir] []))))

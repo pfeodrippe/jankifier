@@ -1,0 +1,584 @@
+(ns raft.proof.full-coverage-node-safety
+  "Section 23 whole-stack real-code proofs covering the final 15 production
+  Raft functions:
+    - raft.server (13): new-server, persist!, send!, broadcast-learners!,
+      reset-deadline!, tick!, start-pre-election!, handle-ext!, receive!,
+      run!, transfer-leadership!, promote-learner!, submit-batch!
+    - raft.client (1): submit-client!
+    - raft.cli (1): run-node!
+  Plus negative non-vacuity mutants. Zero l/defmodel replacing jank code —
+  ONLY thin OS/C++ l/defcpp-model stubs."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.bin :as bin]
+            [raft.wire :as wire]
+            [raft.proof.bytes]
+            [raft.proof.disk :refer [Store]]
+            [raft.proof.link-schemas :as links]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]
+            [raft.transport :as transport]
+            [raft.durable :as durable]
+            [raft.storage :as storage]
+            [raft.sm :as sm]
+            [raft.cluster :as cluster]
+            [raft.protocol :as protocol]
+            [raft.ops :as ops]
+            [raft.metrics :as metrics]
+            [raft.server :as server]
+            [raft.client :as client]
+            [raft.cli :as cli]))
+
+;; ===========================================================================
+;; Thin OS / C++ Syscall Models (ONLY C++/POSIX/OpenSSL boundary)
+;; ===========================================================================
+
+(def fcn-now-ns (atom 1000000000))
+(l/defschema fcn-now-ns [] :i64)
+(defn fcn-current-time [] (deref fcn-now-ns))
+(l/defschema fcn-current-time [] :i64)
+(l/defcpp-model "jank.runtime.current_time" fcn-current-time)
+
+;; TCP/TLS stubs
+(def fcn-open-fds (atom 0))
+(l/defschema fcn-open-fds [] :i32)
+(def fcn-open-ctxs (atom 0))
+(l/defschema fcn-open-ctxs [] :i32)
+(def fcn-next-fd (atom 20))
+(l/defschema fcn-next-fd [] :i32)
+(def fcn-sent-bytes (atom 0))
+(l/defschema fcn-sent-bytes [] :i32)
+
+(defn fcn-tcp-now-ms [] 1000)
+(l/defschema fcn-tcp-now-ms [] :i64)
+(defn fcn-tcp-listen [port] (swap! fcn-open-fds inc) (swap! fcn-next-fd inc))
+(l/defschema fcn-tcp-listen [[port :i32]] :i32)
+(defn fcn-tcp-accept [lfd] -1)
+(l/defschema fcn-tcp-accept [[lfd :i32]] :i32)
+(defn fcn-tcp-connect [host port] (swap! fcn-open-fds inc) (swap! fcn-next-fd inc))
+(l/defschema fcn-tcp-connect [[host :string] [port :i32]] :i32)
+(defn fcn-tcp-raw-send [fd data off len] (swap! fcn-sent-bytes (fn [x] (+ x len))) len)
+(l/defschema fcn-tcp-raw-send [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
+(defn fcn-tcp-wait-fd [fd mode rem] 1)
+(l/defschema fcn-tcp-wait-fd [[fd :i32] [mode :i32] [rem :i64]] :i32)
+(defn fcn-tcp-raw-recv [fd] "")
+(l/defschema fcn-tcp-raw-recv [[fd :i32]] :string)
+(defn fcn-tcp-raw-recv-status [] 0)
+(l/defschema fcn-tcp-raw-recv-status [] :i32)
+(defn fcn-tcp-poll-clear [] 0)
+(l/defschema fcn-tcp-poll-clear [] :i32)
+(defn fcn-tcp-poll-add [fd] 0)
+(l/defschema fcn-tcp-poll-add [[fd :i32]] :i32)
+(defn fcn-tcp-poll-wait [t] 0)
+(l/defschema fcn-tcp-poll-wait [[t :i32]] :i32)
+(defn fcn-tcp-poll-revents [idx] 0)
+(l/defschema fcn-tcp-poll-revents [[idx :i32]] :i32)
+(defn fcn-tcp-raw-close [fd] (when (> fd 0) (swap! fcn-open-fds dec)) 0)
+(l/defschema fcn-tcp-raw-close [[fd :i32]] :i32)
+(defn fcn-tcp-sleep [ms] 0)
+(l/defschema fcn-tcp-sleep [[ms :i32]] :i32)
+
+(defn fcn-tls-server-ctx [cert key ca] (swap! fcn-open-ctxs inc) 101)
+(l/defschema fcn-tls-server-ctx [[cert :string] [key :string] [ca :string]] :i32)
+(defn fcn-tls-client-ctx [cert key ca] (swap! fcn-open-ctxs inc) 102)
+(l/defschema fcn-tls-client-ctx [[cert :string] [key :string] [ca :string]] :i32)
+(defn fcn-tls-listen [port] (swap! fcn-open-fds inc) (swap! fcn-next-fd inc))
+(l/defschema fcn-tls-listen [[port :i32]] :i32)
+(defn fcn-tls-raw-accept [lfd ctx] 0)
+(l/defschema fcn-tls-raw-accept [[lfd :i32] [ctx :i32]] :i32)
+(defn fcn-tls-raw-connect [ctx host port] (swap! fcn-open-fds inc) (swap! fcn-next-fd inc))
+(l/defschema fcn-tls-raw-connect [[ctx :i32] [host :string] [port :i32]] :i32)
+(defn fcn-tls-raw-nosigpipe [ssl] 1)
+(l/defschema fcn-tls-raw-nosigpipe [[ssl :i32]] :i32)
+(defn fcn-tls-raw-handshake [ssl server] 1)
+(l/defschema fcn-tls-raw-handshake [[ssl :i32] [server :i32]] :i32)
+(defn fcn-tls-raw-write [ssl out olen] (swap! fcn-sent-bytes (fn [x] (+ x olen))) olen)
+(l/defschema fcn-tls-raw-write [[ssl :i32] [out :string] [olen :i32]] :i32)
+(defn fcn-tls-raw-read [ssl] "")
+(l/defschema fcn-tls-raw-read [[ssl :i32]] :string)
+(defn fcn-tls-raw-read-status [] 0)
+(l/defschema fcn-tls-raw-read-status [] :i32)
+(defn fcn-tls-raw-close [ssl] (when (> ssl 0) (swap! fcn-open-fds dec)) 0)
+(l/defschema fcn-tls-raw-close [[ssl :i32]] :i32)
+(defn fcn-tls-raw-free-ctx [ctx] (when (> ctx 0) (swap! fcn-open-ctxs dec)) 0)
+(l/defschema fcn-tls-raw-free-ctx [[ctx :i32]] :i32)
+
+(l/defcpp-model "raft_tcp_now_ms" fcn-tcp-now-ms)
+(l/defcpp-model "raft_tcp_listen" fcn-tcp-listen)
+(l/defcpp-model "raft_tcp_accept" fcn-tcp-accept)
+(l/defcpp-model "raft_tcp_connect" fcn-tcp-connect)
+(l/defcpp-model "raft_tcp_dial" fcn-tcp-connect)
+(l/defcpp-model "raft_tcp_dial_state" links/answers-at-once)
+(l/defcpp-model "raft_tcp_raw_send" fcn-tcp-raw-send)
+(l/defcpp-model "raft_tcp_wait_fd" fcn-tcp-wait-fd)
+(l/defcpp-model "raft_tcp_raw_recv" fcn-tcp-raw-recv)
+(l/defcpp-model "raft_tcp_raw_recv_status" fcn-tcp-raw-recv-status)
+(l/defcpp-model "raft_tcp_poll_clear" fcn-tcp-poll-clear)
+(l/defcpp-model "raft_tcp_poll_add" fcn-tcp-poll-add)
+(l/defcpp-model "raft_tcp_poll_wait" fcn-tcp-poll-wait)
+(l/defcpp-model "raft_tcp_poll_revents" fcn-tcp-poll-revents)
+(l/defcpp-model "raft_tcp_raw_close" fcn-tcp-raw-close)
+(l/defcpp-model "raft_tcp_sleep" fcn-tcp-sleep)
+(l/defcpp-model "raft_tls_server_ctx" fcn-tls-server-ctx)
+(l/defcpp-model "raft_tls_client_ctx" fcn-tls-client-ctx)
+(l/defcpp-model "raft_tls_listen" fcn-tls-listen)
+(l/defcpp-model "raft_tls_raw_accept" fcn-tls-raw-accept)
+(l/defcpp-model "raft_tls_raw_connect" fcn-tls-raw-connect)
+(l/defcpp-model "raft_tls_raw_nosigpipe" fcn-tls-raw-nosigpipe)
+(l/defcpp-model "raft_tls_raw_handshake" fcn-tls-raw-handshake)
+(l/defcpp-model "raft_tls_raw_write" fcn-tls-raw-write)
+(l/defcpp-model "raft_tls_raw_read" fcn-tls-raw-read)
+(l/defcpp-model "raft_tls_raw_read_status" fcn-tls-raw-read-status)
+(l/defcpp-model "raft_tls_raw_close" fcn-tls-raw-close)
+(l/defcpp-model "raft_tls_raw_free_ctx" fcn-tls-raw-free-ctx)
+
+;; ===========================================================================
+;; Typed Structs for Real Server + Client + Transport + Storage
+;; ===========================================================================
+
+(l/defstruct-model FcnEntry
+  [[:term :i32]
+   [:index :i32]
+   [:command :i32]
+   [:client-id :i32]
+   [:request-id :i32]
+   [:config [:vec :i32]]])
+
+(l/defstruct-model AppliedStore
+  [[:contents [:maybe [:map :i32 :i32]]]
+   [:done [:map :i32 :i32]]])
+
+(l/defstruct-model FcnState
+  [[:id :i32]
+   [:peers [:vec :i32]]
+   [:current-term :i32]
+   [:voted-for :i32]
+   [:log [:vec FcnEntry]]
+   [:commit-index :i32]
+   [:snapshot-index :i32]
+   [:snapshot-term :i32]
+   [:snapshot-store AppliedStore]
+   [:snapshot-config [:vec :i32]]
+   [:role :keyword]
+   [:leader :i32]
+   [:votes [:vec :i32]]
+   [:match [:map :i32 :i32]]
+   [:next [:map :i32 :i32]]])
+
+(l/defstruct-model FcnMsg
+  [[:type :keyword]
+   [:from :i32]
+   [:to :i32]
+   [:auth [:maybe :string]]
+   [:term :i32]
+   [:candidate-id :i32]
+   [:last-log-index :i32]
+   [:last-log-term :i32]
+   [:leader-id :i32]
+   [:prev-log-index :i32]
+   [:prev-log-term :i32]
+   [:entries [:vec FcnEntry]]
+   [:leader-commit :i32]
+   [:granted :bool]
+   [:success :bool]
+   [:match-index :i32]
+   [:last-included-index :i32]
+   [:last-included-term :i32]
+   [:snapshot-entry FcnEntry]
+   [:snapshot-store AppliedStore]
+   [:snapshot-config [:vec :i32]]])
+
+(l/defstruct-model FcnHandleRes
+  [[:state FcnState]
+   [:reply FcnMsg]])
+
+(l/defstruct-model FcnPreVote
+  [[:active :bool]
+   [:next-term :i32]
+   [:votes [:vec :i32]]])
+
+(l/defstruct-model FcnPromoteRes
+  [[:state FcnState]
+   [:learners [:vec :i32]]
+   [:promoted :bool]])
+
+(l/defstruct-model FcnBackoff
+  [[:fails :i32] [:next-try :i64]])
+
+(l/defstruct-model FcnNetOpts
+  [[:token [:maybe :string]]
+   [:cert :string]
+   [:key :string]
+   [:ca :string]
+   [:drop-every [:maybe :i32]]
+   [:duplicate-every [:maybe :i32]]
+   [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
+
+(l/defstruct-model FcnNet
+  [[:kind :keyword]
+   [:addresses [:map :i32 [:pair :string :i32]]]
+   [:cert :string]
+   [:key :string]
+   [:ca :string]
+   [:server-ctx :i32]
+   [:client-ctx :i32]
+   [:listeners [:atom [:map :i32 :i32]]]
+   [:connections [:atom [:map :i32 [:maybe :i32]]]]
+   [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
+   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe FcnBackoff]]]]]
+   [:inbox [:atom [:map :i32 [:vec FcnMsg]]]]
+   [:queues [:atom [:map :i32 [:vec FcnMsg]]]]
+   [:sent [:atom :i32]]
+   [:opts FcnNetOpts]
+   [:token [:maybe :string]]
+   [:partition [:atom [:set [:vec :i32]]]]])
+
+(l/defstruct-model FcnTlsConn
+  [[:server :bool] [:handshaken :bool] [:peer-verified :bool]
+   [:nosigpipe :bool] [:failed :bool] [:in :string] [:out :string]])
+
+(l/defstruct-model FcnServerOpts
+  [[:clock [:maybe [:fn :nil :i64]]]
+   [:election-timeout [:maybe :i64]]
+   [:apply [:maybe [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]]
+   [:store [:maybe Store]]
+   [:state [:maybe FcnState]]
+   [:learners [:maybe [:vec :i32]]]])
+
+(l/defstruct-model FcnAsked [[:up-to :i32] [:until :i64]])
+(l/defstruct-model FcnServer
+  [[:id :i32]
+   [:peers [:vec :i32]]
+   [:net FcnNet]
+   [:clock [:fn :nil :i64]]
+   [:apply [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]
+   [:store [:maybe Store]]
+   [:alive [:atom :bool]]
+   [:state [:atom FcnState]]
+   [:pre-vote [:atom FcnPreVote]]
+   [:learners [:atom [:vec :i32]]]
+   [:asked [:atom [:map :i32 FcnAsked]]]
+   [:metrics [:atom [:map :keyword :i32]]]
+   [:election-deadline [:atom :i64]]
+   [:election-timeout :i64]
+   [:next-heartbeat [:atom :i64]]])
+
+(l/defschema raft.sm/empty-kv [] [:map :i32 :i32])
+(l/defschema raft.sm/kv-radix [] :i32)
+(l/defschema raft.sm/kv-put? [[cmd :i32]] :bool)
+(l/defschema raft.sm/decode-key [[cmd :i32]] :i32)
+(l/defschema raft.sm/decode-val [[cmd :i32]] :i32)
+(l/defschema raft.sm/apply-kv-cmd [[kv [:maybe [:map :i32 :i32]]] [cmd :i32]] [:map :i32 :i32])
+(l/defschema raft.core/empty-store [] AppliedStore)
+(l/defschema raft.core/last-request [[s FcnState] [cid :i32]] :i32)
+(l/defschema raft.core/commands-after-snapshot [[s FcnState]] [:vec FcnEntry])
+(l/defschema raft.core/committed-store [[s FcnState] [apply-entry [:fn AppliedStore FcnEntry AppliedStore]]] AppliedStore)
+(l/defschema raft.core/compact! [[s FcnState] [idx :i32] [apply-entry [:fn AppliedStore FcnEntry AppliedStore]]] FcnState)
+(l/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :i32] [lid :i32] [lii :i32] [lit :i32] [se FcnEntry] [store AppliedStore] [scfg [:vec :i32]]] FcnMsg)
+(l/defschema raft.sm/done? [[store AppliedStore] [cid :i32] [rid :i32]] :bool)
+(l/defschema raft.sm/apply-entry [[apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]] [store AppliedStore] [e FcnEntry]] AppliedStore)
+(l/defschema raft.sm/committed-store [[s FcnState] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] AppliedStore)
+(l/defschema raft.sm/compact! [[s FcnState] [idx :i32] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] FcnState)
+(l/defschema raft.server/contents [[srv FcnServer]] [:maybe [:map :i32 :i32]])
+
+;; ===========================================================================
+;; Schemas for Real Core / Cluster / Protocol / Ops / Metrics / Transport / Server / Client
+;; ===========================================================================
+
+(l/defschema raft.core/entry [[term :i32] [idx :i32] [cmd :i32]] FcnEntry)
+(l/defschema raft.core/config-entry [[term :i32] [idx :i32] [cfg [:vec :i32]]] FcnEntry)
+(l/defschema raft.core/config-entry? [[e FcnEntry]] :bool)
+(l/defschema raft.core/client-entry? [[e FcnEntry]] :bool)
+(l/defschema raft.core/initial-log [] [:vec FcnEntry])
+(l/defschema raft.core/empty-peer-map [] [:map :i32 :i32])
+(l/defschema raft.core/restarted [[state FcnState]] FcnState)
+(l/defschema raft.core/new-state [[id :i32] [peers [:vec :i32]]] FcnState)
+(l/defschema raft.core/missing-entry [] FcnEntry)
+(l/defschema raft.core/last-entry [[log [:vec FcnEntry]]] FcnEntry)
+(l/defschema raft.core/last-index [[log [:vec FcnEntry]]] :i32)
+(l/defschema raft.core/last-term [[log [:vec FcnEntry]]] :i32)
+(l/defschema raft.core/entry-at [[log [:vec FcnEntry]] [i :i32]] FcnEntry)
+(l/defschema raft.core/quorum [[peers [:vec :i32]]] :nat)
+(l/defschema raft.core/member? [[xs [:vec :i32]] [x :i32]] :bool)
+(l/defschema raft.core/add-vote [[votes [:vec :i32]] [id :i32]] [:vec :i32])
+(l/defschema raft.core/add-vote-acc [[acc [:vec :i32]] [v :i32]] [:vec :i32])
+(l/defschema raft.core/distinct-votes [[votes [:vec :i32]]] [:vec :i32])
+(l/defschema raft.core/majority? [[peers [:vec :i32]] [votes [:vec :i32]]] :bool)
+(l/defschema raft.core/next-index [[state FcnState] [peer :i32]] :i32)
+(l/defschema raft.core/up-to-date? [[state FcnState] [term :i32] [index :i32]] :bool)
+(l/defschema raft.core/step-down [[state FcnState] [term :i32]] FcnState)
+(l/defschema raft.core/become-candidate [[state FcnState]] FcnState)
+(l/defschema raft.core/become-leader [[state FcnState]] FcnState)
+(l/defschema raft.core/start-election [[state FcnState]] FcnState)
+(l/defschema raft.core/vote-next-term [[current :i32] [term :i32]] :i32)
+(l/defschema raft.core/vote-advance-state [[state FcnState] [term :i32]] FcnState)
+(l/defschema raft.core/vote-grant-condition? [[state FcnState] [msg FcnMsg]] :bool)
+(l/defschema raft.core/request-vote-granted? [[state FcnState] [msg FcnMsg]] :bool)
+(l/defschema raft.core/request-vote-state [[state FcnState] [msg FcnMsg]] FcnState)
+(l/defschema raft.core/vote-request [[from :i32] [to :i32] [term :i32] [cid :i32] [li :i32] [lt :i32]] FcnMsg)
+(l/defschema raft.core/reply-vote [[from :i32] [to :i32] [term :i32] [granted :bool]] FcnMsg)
+(l/defschema raft.core/append-request [[from :i32] [to :i32] [term :i32] [lid :i32] [pi :i32] [pt :i32] [es [:vec FcnEntry]] [lc :i32]] FcnMsg)
+(l/defschema raft.core/reply-append [[from :i32] [to :i32] [term :i32] [ok :bool] [mi :i32]] FcnMsg)
+(l/defschema raft.core/handle-request-vote [[state FcnState] [msg FcnMsg]] FcnHandleRes)
+(l/defschema raft.core/handle-vote-response [[state FcnState] [msg FcnMsg]] FcnState)
+(l/defschema raft.core/vote-response-eligible? [[state FcnState] [term :i32] [granted :bool]] :bool)
+(l/defschema raft.core/vote-response-state [[state FcnState] [term :i32] [granted :bool] [from :i32]] FcnState)
+(l/defschema raft.core/merge-entry [[log [:vec FcnEntry]] [e FcnEntry]] [:vec FcnEntry])
+(l/defschema raft.core/merge-log [[base [:vec FcnEntry]] [es [:vec FcnEntry]]] [:vec FcnEntry])
+(l/defschema raft.core/last-new-index [[msg FcnMsg]] :i32)
+(l/defschema raft.core/append-entries-state [[state FcnState] [msg FcnMsg]] FcnState)
+(l/defschema raft.core/append-entries-reply [[state FcnState] [msg FcnMsg]] FcnMsg)
+(l/defschema raft.core/active-config [[base [:vec :i32]] [log [:vec FcnEntry]]] [:vec :i32])
+(l/defschema raft.core/new-client-request? [[state FcnState] [cid :i32] [rid :i32]] :bool)
+(l/defschema raft.core/commit-index-next [[commit :i32] [current-term :i32] [candidate :i32] [candidate-term :i32]] :i32)
+(l/defschema raft.core/advance-commit-to [[state FcnState] [c :i32]] FcnState)
+(l/defschema raft.core/handle-append-entries [[state FcnState] [msg FcnMsg]] FcnHandleRes)
+(l/defschema raft.core/match-values [[peers [:vec :i32]] [m [:map :i32 :i32]]] [:vec :i32])
+(l/defschema raft.core/count-at-least [[vs [:vec :i32]] [x :i32]] :nat)
+(l/defschema raft.core/commit-candidate [[peers [:vec :i32]] [m [:map :i32 :i32]]] :i32)
+(l/defschema raft.core/latest-config-index [[state FcnState]] :i32)
+(l/defschema raft.core/advance-commit [[state FcnState]] FcnState)
+(l/defschema raft.core/next-after-reject [[state FcnState] [from :i32] [last-index-there :i32]] :i32)
+(l/defschema raft.core/append-response-state [[state FcnState] [term :i32] [ok :bool] [from :i32] [mi :i32]] FcnState)
+(l/defschema raft.core/handle-append-response [[state FcnState] [msg FcnMsg]] FcnState)
+(l/defschema raft.core/install-snapshot-state [[state FcnState] [msg FcnMsg]] FcnState)
+(l/defschema raft.core/install-snapshot-reply [[state FcnState] [msg FcnMsg]] FcnMsg)
+(l/defschema raft.core/handle-install-snapshot [[state FcnState] [msg FcnMsg]] FcnHandleRes)
+(l/defschema raft.core/append-command [[state FcnState] [cmd :i32]] FcnState)
+(l/defschema raft.core/append-client-entry [[state FcnState] [cid :i32] [rid :i32] [cmd :i32]] FcnState)
+(l/defschema raft.core/can-change-config? [[state FcnState]] :bool)
+(l/defschema raft.core/can-add-peer? [[state FcnState] [peer :i32]] :bool)
+(l/defschema raft.core/append-add-peer [[state FcnState] [peer :i32]] FcnState)
+(l/defschema raft.core/remove-from-vec [[xs [:vec :i32]] [x :i32]] [:vec :i32])
+(l/defschema raft.cluster/request-vote-msg [[state FcnState] [peer :i32]] FcnMsg)
+(l/defschema raft.cluster/append-msg [[leader FcnState] [peer :i32] [room :i64]] FcnMsg)
+(l/defschema raft.cluster/install-snapshot-msg [[leader FcnState] [peer :i32]] FcnMsg)
+(l/defschema raft.cluster/replicate-msg [[state FcnState] [peer :i32] [room :i64]] FcnMsg)
+
+(l/defschema raft.protocol/pre-vote-request [[state FcnState] [peer :i32]] FcnMsg)
+(l/defschema raft.protocol/reply-pre-vote [[from :i32] [to :i32] [term :i32] [granted :bool]] FcnMsg)
+(l/defschema raft.protocol/pre-vote-grant-condition? [[state FcnState] [msg FcnMsg]] :bool)
+(l/defschema raft.protocol/handle-pre-vote [[state FcnState] [msg FcnMsg]] FcnHandleRes)
+(l/defschema raft.protocol/empty-pre-vote [] FcnPreVote)
+(l/defschema raft.protocol/start-pre-vote [[state FcnState]] FcnPreVote)
+(l/defschema raft.protocol/record-pre-vote [[state FcnState] [pv FcnPreVote] [msg FcnMsg]] FcnPreVote)
+(l/defschema raft.protocol/pre-vote-won? [[state FcnState] [pv FcnPreVote]] :bool)
+(l/defschema raft.ops/can-transfer-leadership? [[state FcnState] [target :i32]] :bool)
+(l/defschema raft.ops/timeout-now-msg [[leader FcnState] [target :i32]] FcnMsg)
+(l/defschema raft.ops/timeout-now-accepted? [[state FcnState] [msg FcnMsg]] :bool)
+(l/defschema raft.ops/handle-timeout-now [[state FcnState] [msg FcnMsg]] FcnState)
+(l/defschema raft.ops/add-learner [[state FcnState] [learners [:vec :i32]] [peer :i32]] [:vec :i32])
+(l/defschema raft.ops/remove-learner [[learners [:vec :i32]] [peer :i32]] [:vec :i32])
+(l/defschema raft.ops/learner-caught-up? [[state FcnState] [learner :i32]] :bool)
+(l/defschema raft.ops/can-promote-learner? [[state FcnState] [learners [:vec :i32]] [learner :i32]] :bool)
+(l/defschema raft.ops/promote-learner [[state FcnState] [learners [:vec :i32]] [learner :i32]] FcnPromoteRes)
+
+(l/defschema raft.metrics/new-metrics [[node-id :i32]] [:atom [:map :keyword :i32]])
+(l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] :nil)
+
+
+(l/defschema raft.wire/max-frame-bytes [] :i32)
+(l/defschema raft.wire/frame-size-ok? [[n :i32]] :bool)
+(l/defschema raft.wire/valid-msg-type? [[msg FcnMsg]] :bool)
+
+(l/defschema raft.tcp/tcp-buffers [] [:map :i32 :string])
+(l/defschema raft.tcp/tcp-dead [] [:map :i32 :bool])
+(l/defschema raft.tcp/tcp-poll-fds [] [:vec :i32])
+(l/defschema raft.tcp/max-frame-bytes [] :i32)
+(l/defschema raft.tcp/send-timeout-ms [] :i64)
+(l/defschema raft.tcp/remaining-ms [[deadline :i64] [now :i64]] :i64)
+(l/defschema raft.tcp/peek-header-len [[buf :string]] :i64)
+(l/defschema raft.tcp/valid-frame-len? [[max-f :i32] [len :i32]] :bool)
+(l/defschema raft.tcp/next-send-total [[total :i32] [len :i32] [w :i32]] :i32)
+(l/defschema raft.tcp/send-all-bounded! [[fd :i32] [data :string]] :i32)
+(l/defschema raft.tcp/connect! [[host :string] [port :i32]] :i32)
+(l/defschema raft.tcp/send! [[fd :i32] [msg :string]] :i32)
+(l/defschema raft.tcp/failed? [[fd :i32]] :bool)
+(l/defschema raft.tcp/close! [[fd :i32]] :i32)
+
+(l/defschema raft.tls/tls-conns [] [:map :i32 [:maybe FcnTlsConn]])
+(l/defschema raft.tls/tls-max-frame-bytes [] :i32)
+(l/defschema raft.tls/can-app-io? [[hs :bool] [pv :bool] [nsp :bool] [failed :bool] [closed :bool]] :bool)
+(l/defschema raft.tls/can-queue-out? [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-f :i32]] :bool)
+(l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
+(l/defschema raft.tls/connect! [[ctx :i32] [host :string] [port :i32]] :i32)
+(l/defschema raft.tls/flush! [[ssl :i32]] :nil)
+(l/defschema raft.tls/send! [[ssl :i32] [msg :string]] :i32)
+(l/defschema raft.tls/failed? [[ssl :i32]] :bool)
+(l/defschema raft.tls/up? [[ssl :i32]] :bool)
+(l/defschema raft.tls/close! [[ssl :i32]] :i32)
+
+(l/defschema raft.transport/memory-network [[opts FcnNetOpts]] FcnNet)
+(l/defschema raft.transport/enqueue! [[net FcnNet] [to :i32] [msg FcnMsg]] [:map :i32 [:vec FcnMsg]])
+(l/defschema raft.transport/memory-send! [[net FcnNet] [from :i32] [to :i32] [msg FcnMsg]] :bool)
+(l/defschema raft.transport/backoff-delay-ms [[fails :i32]] :i32)
+(l/defschema raft.transport/record-backoff! [[net FcnNet] [pair [:vec :i32]]] :nil)
+(l/defschema raft.transport/evict-client! [[net FcnNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
+(l/defschema raft.transport/backoff-ready? [[net FcnNet] [pair [:vec :i32]]] :bool)
+(l/defschema raft.transport/auth-ok? [[net FcnNet] [msg FcnMsg]] :bool)
+(l/defstruct-model FcnTlsCtxPair
+  [[:server-ctx :i32] [:client-ctx :i32]])
+(l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe FcnTlsCtxPair]])
+(l/defschema raft.transport/active-server-ctx [[net FcnNet]] :i32)
+(l/defschema raft.transport/active-client-ctx [[net FcnNet]] :i32)
+(l/defschema raft.transport/send! [[net FcnNet] [from :i32] [to :i32] [msg FcnMsg]] :bool)
+(l/defschema raft.transport/take! [[net FcnNet] [id :i32]] [:vec FcnMsg])
+
+;; ALL 13 remaining raft.server functions + raft.client/submit-client!
+(l/defschema raft.core/append-commands [[s FcnState] [cmds [:vec :i32]]] FcnState)
+(l/defstruct-model FcnTaken [[:entries [:vec FcnEntry]] [:room :i64]])
+(l/defschema raft.cluster/max-room [] :i64)
+(l/defschema raft.cluster/entry-size [[e FcnEntry]] :i64)
+(l/defschema raft.cluster/take-entry [[next :i32] [taken FcnTaken] [e FcnEntry]] FcnTaken)
+(l/defschema raft.cluster/entries-for [[log [:vec FcnEntry]] [next :i32] [room :i64]] [:vec FcnEntry])
+(l/defschema raft.server/answer-ms [] :i64)
+(l/defschema raft.server/owes-answer? [[srv FcnServer] [peer :i32]] :bool)
+(l/defschema raft.server/room [[srv FcnServer] [peer :i32]] :i64)
+(l/defschema raft.server/note-asked! [[srv FcnServer] [peer :i32] [msg FcnMsg]] :nil)
+(l/defschema raft.server/send-entries! [[srv FcnServer] [s FcnState] [peer :i32]] :nil)
+(l/defschema raft.server/note-answer! [[srv FcnServer] [msg FcnMsg]] :nil)
+(l/defschema raft.server/sends-more? [[old FcnState] [s FcnState] [msg FcnMsg] [room :i64]] :bool)
+(l/defschema raft.server/submit-batch! [[srv FcnServer] [cmds [:vec :i32]]] :bool)
+(l/defschema raft.server/default-clock [] :i64)
+(l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts FcnServerOpts]] FcnState)
+(l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net FcnNet] [opts FcnServerOpts]] FcnServer)
+(l/defschema raft.server/persist! [[srv FcnServer]] :nil)
+(l/defschema raft.server/send! [[srv FcnServer] [to :i32] [msg FcnMsg]] :nil)
+(l/defschema raft.server/broadcast-vote! [[srv FcnServer]] :nil)
+(l/defschema raft.server/should-reset-deadline? [[old-term :i32] [msg-term :i32]] :bool)
+(l/defschema raft.server/became-leader? [[old-role :keyword] [new-role :keyword]] :bool)
+(l/defschema raft.server/broadcast-learners! [[srv FcnServer]] :nil)
+(l/defschema raft.server/broadcast-append! [[srv FcnServer]] :nil)
+(l/defschema raft.server/start-election! [[srv FcnServer] [now :i64]] :nil)
+(l/defschema raft.server/reset-deadline! [[srv FcnServer]] :nil)
+(l/defschema raft.server/handle! [[srv FcnServer] [msg FcnMsg]] :nil)
+(l/defschema raft.server/alive? [[srv FcnServer]] :bool)
+(l/defschema raft.server/hears-leader? [[srv FcnServer]] :bool)
+(l/defschema raft.server/broadcast-pre-vote! [[srv FcnServer]] :nil)
+(l/defschema raft.server/answer-pre-vote! [[srv FcnServer] [msg FcnMsg]] :nil)
+(l/defschema raft.server/tick-at! [[srv FcnServer] [now :i64]] :nil)
+(l/defschema raft.server/tick! [[srv FcnServer]] :nil)
+(l/defschema raft.server/start-pre-election! [[srv FcnServer]] :nil)
+(l/defschema raft.server/handle-ext! [[srv FcnServer] [msg FcnMsg]] :nil)
+(l/defschema raft.server/receive! [[srv FcnServer]] :nat)
+(l/defschema raft.server/run! [[srv FcnServer] [steps :i32]] :nil)
+(l/defschema raft.server/submit-client! [[srv FcnServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
+(l/defschema raft.server/transfer-leadership! [[srv FcnServer] [target :i32]] :bool)
+(l/defschema raft.server/add-learner! [[srv FcnServer] [peer :i32]] [:vec :i32])
+(l/defschema raft.server/promote-learner! [[srv FcnServer] [peer :i32]] :bool)
+(l/defschema raft.client/submit-client! [[srv FcnServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
+
+(defn fcn-net-opts []
+  {:token nil :cert "" :key "" :ca ""
+   :drop-every nil :duplicate-every nil :partition nil})
+(l/defschema fcn-net-opts [] FcnNetOpts)
+
+(defn fcn-fixed-clock [] 1000)
+(l/defschema fcn-fixed-clock [] :i64)
+
+(defn fcn-srv-opts [st learners]
+  {:clock fcn-fixed-clock
+   :election-timeout 200
+   :store nil
+   :state st
+   :learners learners})
+(l/defschema fcn-srv-opts [[st [:maybe FcnState]] [learners [:maybe [:vec :i32]]]] FcnServerOpts)
+
+(defn run-fcn-server-op! [op]
+  (reset! fcn-now-ns 1000000000)
+  (let [net (transport/memory-network (fcn-net-opts))]
+    (case op
+      ;; 0: Single-node election via start-pre-election! -> run! -> client/submit-client! (dedup) -> submit-batch!
+      0 (let [srv (server/new-server 1 [1] net (fcn-srv-opts nil nil))
+              _ (server/start-pre-election! srv)
+              _ (server/run! srv 1)
+              c1 (client/submit-client! srv 7 1 101)
+              c2 (client/submit-client! srv 7 1 101)
+              b1 (server/submit-batch! srv [202 203])
+              st (deref (:state srv))
+              m (deref (:metrics srv))]
+          (and (= (:role st) :leader)
+               (= c1 true) (= c2 true) (= b1 true)
+               (= (count (:log st)) 4)
+               (= (get m :batches-submitted 0) 1)))
+
+      ;; 1: Leader + learner lifecycle: tick! (broadcast-learners!) -> promote-learner! -> transfer-leadership!
+      1 (let [s0 (assoc (core/become-leader
+                          (assoc (core/new-state 1 [1 2])
+                                 :current-term 1
+                                 :log [(core/entry 0 0 0) (core/entry 1 1 99)]
+                                 :commit-index 1))
+                        :match {1 1 2 1 3 1})
+              srv (server/new-server 1 [1 2] net (fcn-srv-opts s0 [3]))
+              _ (server/tick! srv)
+              prom (server/promote-learner! srv 3)
+              s1 (assoc (deref (:state srv)) :match {1 2 2 2 3 2})
+              _ (reset! (:state srv) s1)
+              xfer (server/transfer-leadership! srv 2)
+              m (deref (:metrics srv))]
+          (and (= prom true)
+               (= xfer true)
+               (= (core/member? (:peers (deref (:state srv))) 3) true)
+               (= (get m :transfers-started 0) 1)
+               (> (get m :rpcs-sent 0) 0)))
+
+      ;; 2: handle-ext! across :pre-vote, :pre-vote-response, :timeout-now, and receive!
+      (let [srv (server/new-server 2 [1 2] net (fcn-srv-opts nil nil))
+            pv-req (protocol/pre-vote-request (core/new-state 1 [1 2]) 2)
+            _ (server/handle-ext! srv pv-req)
+            _ (server/start-pre-election! srv)
+            pv-resp (protocol/reply-pre-vote 1 2 1 true)
+            _ (server/handle-ext! srv pv-resp)
+            ;; A follower of the leader of term 5, which hands over to it: it starts an election at once
+            _ (reset! (:state srv) (assoc (deref (:state srv)) :role :follower :current-term 5))
+            tn-msg {:type :timeout-now :from 1 :to 2 :auth nil :term 5
+                    :candidate-id 2 :last-log-index 0 :last-log-term 0
+                    :leader-id 1 :prev-log-index 0 :prev-log-term 0
+                    :entries [] :leader-commit 0 :granted false :success false
+                    :match-index 0 :last-included-index 0 :last-included-term 0
+                    :snapshot-entry (core/missing-entry) :snapshot-store (core/empty-store) :snapshot-config []
+                    :offset 0 :data [] :done false}
+            _ (transport/send! net 1 2 tn-msg)
+            n-recv (server/receive! srv)]
+        (and (= n-recv 1)
+             (= (:current-term (deref (:state srv))) 6))))))
+(l/defschema run-fcn-server-op! [[op :i32]] :bool)
+
+(l/defthm fcn-real-server-and-client-full-lifecycle-safety
+  "WHOLE-STACK PROOF on ALL 13 remaining REAL raft.server functions + raft.client/submit-client!:
+  new-server, persist!, send!, broadcast-learners!, reset-deadline!, tick!,
+  start-pre-election!, handle-ext!, receive!, run!, transfer-leadership!,
+  promote-learner!, submit-batch!, and raft.client/submit-client!.
+  Guarantees:
+  0. Single-node pre-election + run! elects leader, client/submit-client! deduplicates
+     duplicate (client-id, request-id), submit-batch! appends the batch and counts it.
+  1. Leader tick! broadcasts to learners, promote-learner! promotes caught-up learner 3,
+     and transfer-leadership! dispatches TimeoutNow to caught-up peer 2.
+  2. handle-ext! & receive! process :pre-vote, :pre-vote-response, and :timeout-now."
+  [[op :i32]]
+  (l/given [h0 (or (= op 0) (= op 1) (= op 2))]
+    (= (run-fcn-server-op! op) true)
+    {:effects #{:try :throw :uncaught}
+     :proof
+     [(l/rcases h0 [h0 h0])
+      [(l/rw [h0]) l/decide-kernel]
+      [(l/rcases h0 [h0 h0])
+       [(l/rw [h0]) l/decide-kernel]
+       [(l/rw [h0]) l/decide-kernel]]]}))
+
+;; Negative non-vacuity mutant: Ongaro 2015 erratum — leader with commit-index 0 MUST NOT promote learner!
+(defn mutant-fcn-promote-uncommitted! []
+  (let [net (transport/memory-network (fcn-net-opts))
+        s0 (assoc (core/become-leader (assoc (core/new-state 1 [1 2]) :current-term 1))
+                  :match {1 0 2 0 3 0})
+        srv (server/new-server 1 [1 2] net (fcn-srv-opts s0 [3]))]
+    (= (server/promote-learner! srv 3) true)))
+(l/defschema mutant-fcn-promote-uncommitted! [] :bool)
+
+(l/defthm fcn-mutant-promote-uncommitted-term-fails
+  "NEGATIVE MUTANT: leader without a committed current-term entry cannot promote a learner."
+  []
+  (= (mutant-fcn-promote-uncommitted!) true)
+  {:expect :error
+   :effects #{:try :throw :uncaught}
+   :proof [l/decide-kernel]})

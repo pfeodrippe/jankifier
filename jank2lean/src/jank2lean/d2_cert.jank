@@ -1,0 +1,422 @@
+(ns jank2lean.d2-cert
+  "Section 30.3: Automatic D2 Shallow-to-Deep Translation Certificate Generator
+  (Shrinking `runtime.jank` Out of the TCB).
+
+  1. Defines a pure-jank, non-recursive SSA deep IR interpreter (`D2Val`,
+     `D2Instr`, `d2-step`, `d2-eval`) that BOTH runs natively in live jank AND
+     translates directly to Lean 4 (zero hand-written `.lean` files, zero fuel).
+  2. Provides a live Analyzer-IR -> SSA `D2Instr` compiler (`compile-live-fn-ir-form`)
+     that invokes `jank2lean.runtime/source-of` + `jank2lean.runtime/ir-analyze`
+     to extract the REAL jank compiler Analyzer IR of production Raft functions
+     (`raft.core/quorum`, `raft.bin/pack-u32`, `raft.bin/u32-b0..b3`,
+     `raft.bin/reader-can-read?`) and lowers it automatically into flat SSA
+     `[:vec D2Instr]`.
+  3. Provides the `def-auto-d2-cert` macro that auto-emits BOTH the compiled
+     `[:vec D2Instr]` program AND its machine-checked Lean 4 D2 equivalence
+     certificate:
+       ∀ args, d2-eval (<auto-ir-fn>) (encode args) = encode (f args)
+     discharged automatically with zero hand-transcribed IR and zero hand-written
+     proof terms, allowing downstream Raft theorems to be composed directly over
+     `d2-eval` without trusting `runtime.jank`'s shallow translator!"
+  (:require [clojure.string :as str]
+            [jank2lean :as l]
+            [jank2lean.runtime :as rt]
+            [lean.int32 :as Int32]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure-Jank Deep SSA Value, Instruction & Non-Recursive Interpreter
+;; ---------------------------------------------------------------------------
+
+(l/defdata D2Val
+  [:dv-nat     [n :nat]]
+  [:dv-i32     [i :i32]]
+  [:dv-u32     [u :u32]]
+  [:dv-bool    [b :bool]]
+  [:dv-vec-i32 [xs [:vec :i32]]]
+  [:dv-err])
+
+(l/defdata D2Instr
+  [:di-const-nat  [n :nat]]
+  [:di-const-i32  [i :i32]]
+  [:di-const-u32  [u :u32]]
+  [:di-const-bool [b :bool]]
+  [:di-copy       [a :nat]]
+  [:di-select     [c :nat] [t :nat] [e :nat]]
+  [:di-un         [op :keyword] [a :nat]]
+  [:di-bin        [op :keyword] [a :nat] [b :nat]])
+
+(defn d2-reg-get [regs idx]
+  (if (< idx (count regs))
+    (nth regs idx)
+    (dv-err)))
+(l/defschema d2-reg-get [[regs [:vec D2Val]] [idx :nat]] D2Val)
+
+(defn d2-as-nat [v]
+  (l/match v [:dv-nat [n] n] [:_ 0]))
+(l/defschema d2-as-nat [[v D2Val]] :nat)
+
+(defn d2-as-i32 [v]
+  (l/match v [:dv-i32 [i] i] [:_ 0]))
+(l/defschema d2-as-i32 [[v D2Val]] :i32)
+
+(defn d2-as-u32 [v]
+  (l/match v [:dv-u32 [u] u] [:_ 0]))
+(l/defschema d2-as-u32 [[v D2Val]] :u32)
+
+(defn d2-as-bool [v]
+  (l/match v [:dv-bool [b] b] [:_ false]))
+(l/defschema d2-as-bool [[v D2Val]] :bool)
+
+(defn d2-empty-vec [] [])
+(l/defschema d2-empty-vec [] [:vec :i32])
+
+(defn d2-as-vec [v]
+  (l/match v
+    [:dv-vec-i32 [xs] xs]
+    [:_ (d2-empty-vec)]))
+(l/defschema d2-as-vec [[v D2Val]] [:vec :i32])
+
+(defn d2-truthy? [v]
+  (l/match v
+    [:dv-bool [b] b]
+    [:dv-err false]
+    [:dv-nat [_] true]
+    [:dv-i32 [_] true]
+    [:dv-u32 [_] true]
+    [:dv-vec-i32 [_] true]))
+(l/defschema d2-truthy? [[v D2Val]] :bool)
+
+(l/deflean bool-eq-iff "Bool.eq_iff_iff")
+
+(defn d2-eval-un [op va]
+  (cond
+    (= op :not)     (dv-bool (not (d2-truthy? va)))
+    (= op :vec-len) (dv-nat (count (d2-as-vec va)))
+    (= op :inc-nat) (dv-nat (+ (d2-as-nat va) 1))
+    :else           (dv-err)))
+(l/defschema d2-eval-un [[op :keyword] [va D2Val]] D2Val)
+
+(defn d2-eval-bin [op va vb]
+  (cond
+    (= op :quot-nat) (dv-nat (quot (d2-as-nat va) (d2-as-nat vb)))
+    (= op :add-nat)  (dv-nat (+ (d2-as-nat va) (d2-as-nat vb)))
+    (= op :sub-i32)  (dv-i32 (- (d2-as-i32 va) (d2-as-i32 vb)))
+    (= op :add-i32)  (dv-i32 (+ (d2-as-i32 va) (d2-as-i32 vb)))
+    (= op :lt-i32)   (dv-bool (< (d2-as-i32 va) (d2-as-i32 vb)))
+    (= op :le-i32)   (dv-bool (<= (d2-as-i32 va) (d2-as-i32 vb)))
+    (= op :gt-i32)   (dv-bool (> (d2-as-i32 va) (d2-as-i32 vb)))
+    (= op :eq-i32)   (dv-bool (= (d2-as-i32 va) (d2-as-i32 vb)))
+    (= op :band-u32) (dv-u32 (bit-and (d2-as-u32 va) (d2-as-u32 vb)))
+    (= op :bor-u32)  (dv-u32 (bit-or (d2-as-u32 va) (d2-as-u32 vb)))
+    (= op :shl-u32)  (dv-u32 (bit-shift-left (d2-as-u32 va) (d2-as-u32 vb)))
+    (= op :ushr-u32) (dv-u32 (unsigned-bit-shift-right (d2-as-u32 va) (d2-as-u32 vb)))
+    (= op :or-bool)  (dv-bool (or (d2-truthy? va) (d2-truthy? vb)))
+    (= op :and-bool) (dv-bool (and (d2-truthy? va) (d2-truthy? vb)))
+    :else            (dv-err)))
+(l/defschema d2-eval-bin [[op :keyword] [va D2Val] [vb D2Val]] D2Val)
+
+(defn d2-step
+  "Execute one SSA instruction, appending its result value to the register file."
+  [regs ins]
+  (let [v (l/match ins
+            [:di-const-nat [n]  (dv-nat n)]
+            [:di-const-i32 [i]  (dv-i32 i)]
+            [:di-const-u32 [u]  (dv-u32 u)]
+            [:di-const-bool [b] (dv-bool b)]
+            [:di-copy [a]       (d2-reg-get regs a)]
+            [:di-select [c t e] (if (d2-truthy? (d2-reg-get regs c))
+                                  (d2-reg-get regs t)
+                                  (d2-reg-get regs e))]
+            [:di-un [op a]      (d2-eval-un op (d2-reg-get regs a))]
+            [:di-bin [op a b]   (d2-eval-bin op (d2-reg-get regs a) (d2-reg-get regs b))])]
+    (conj regs v)))
+(l/defschema d2-step [[regs [:vec D2Val]] [ins D2Instr]] [:vec D2Val])
+
+(defn d2-eval
+  "Execute a compiled SSA `[:vec D2Instr]` program over initial argument registers
+  and return the final register value (pure non-recursive fold, zero fuel)."
+  [prog init-regs]
+  (let [final (reduce d2-step init-regs prog)]
+    (if (= (count final) 0)
+      (dv-err)
+      (d2-reg-get final (- (count final) 1)))))
+(l/defschema d2-eval [[prog [:vec D2Instr]] [init-regs [:vec D2Val]]] D2Val)
+
+;; ---------------------------------------------------------------------------
+;; 2. Automatic Live Jank Analyzer-IR -> Flat SSA `[:vec D2Instr]` Compiler
+;; ---------------------------------------------------------------------------
+
+(defn- ir-op-short-name [src]
+  (when (map? src)
+    (let [k (get src "kind")]
+      (cond
+        (= k "cpp_value")
+        (let [vf (str (get src "value_form"))
+              parts (str/split vf #"\.")]
+          (last parts))
+        (or (= k "var_deref") (= k "var_ref"))
+        (let [qn (str (get src "qualified_name"))
+              parts (str/split qn #"/")]
+          (last parts))
+        :else nil))))
+
+(defn- emit-ins [st ins-form]
+  (let [r (:next st)]
+    [r {:ins (conj (:ins st) ins-form) :next (+ r 1)}]))
+
+(defn- lit-ins [v mode]
+  (cond
+    (boolean? v) `(jank2lean.d2-cert/di-const-bool ~v)
+    (number? v)  (case mode
+                   :nat `(jank2lean.d2-cert/di-const-nat ~v)
+                   :u32 `(jank2lean.d2-cert/di-const-u32 ~v)
+                   `(jank2lean.d2-cert/di-const-i32 ~v))
+    :else (throw (ex-info (str "d2-cert: unsupported literal " (pr-str v)) {:val v}))))
+
+(defn- lower-ir-node
+  "Lowers a live jank Analyzer IR map into flat SSA `D2Instr` forms.
+  Returns `[result-reg-idx new-state]`."
+  [node env-map mode st]
+  (let [kind (get node "kind")]
+    (cond
+      (or (= kind "cpp_conversion") (= kind "cpp_box") (= kind "cpp_unbox"))
+      (lower-ir-node (get node "value") env-map mode st)
+
+      (= kind "do_")
+      (lower-ir-node (last (get node "body")) env-map mode st)
+
+      (or (= kind "primitive_literal") (= kind "cpp_literal"))
+      (emit-ins st (lit-ins (get node "data") mode))
+
+      (= kind "local_reference")
+      (let [nm (name (get node "name"))
+            idx (get env-map nm)]
+        (if (nil? idx)
+          (throw (ex-info (str "d2-cert: unbound local " nm) {:env env-map}))
+          [idx st]))
+
+      (= kind "if_")
+      (let [[rc st1] (lower-ir-node (get node "condition") env-map mode st)
+            [rt st2] (lower-ir-node (get node "then") env-map mode st1)
+            [re st3] (lower-ir-node (get node "else") env-map mode st2)]
+        (emit-ins st3 `(jank2lean.d2-cert/di-select ~rc ~rt ~re)))
+
+      (or (= kind "let") (= kind "let_"))
+      (let [pairs (get node "pairs")
+            body  (get node "body")
+            bexpr (if (= (get body "kind") "do_") (last (get body "body")) body)]
+        ;; Recognize Clojure/jank `(or a b)` macroexpansion: (let [g a] (if g g b))
+        (if (and (= 1 (count pairs))
+                 (= (get bexpr "kind") "if_")
+                 (= (get (get bexpr "condition") "kind") "local_reference")
+                 (= (get (get bexpr "then") "kind") "local_reference")
+                 (= (name (first (first pairs))) (name (get (get bexpr "condition") "name")))
+                 (= (name (first (first pairs))) (name (get (get bexpr "then") "name"))))
+          (let [[r0 s1] (lower-ir-node (second (first pairs)) env-map mode st)
+                [r1 s2] (lower-ir-node (get bexpr "else") env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :or-bool ~r0 ~r1)))
+          (letfn [(step-pairs [ps em s]
+                    (if (empty? ps)
+                      (lower-ir-node body em mode s)
+                      (let [p (first ps)
+                            nm (name (first p))
+                            [r s'] (lower-ir-node (second p) em mode s)]
+                        (step-pairs (rest ps) (assoc em nm r) s'))))]
+            (step-pairs pairs env-map st))))
+
+      (or (= kind "cpp_call") (= kind "call"))
+      (let [op   (ir-op-short-name (get node "source"))
+            args (get node "args")]
+        (cond
+          (or (= op "sequence_length") (= op "count"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)]
+            (emit-ins s1 `(jank2lean.d2-cert/di-un :vec-len ~r0)))
+
+          (= op "inc")
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)]
+            (emit-ins s1 `(jank2lean.d2-cert/di-un :inc-nat ~r0)))
+
+          (or (= op "not_") (= op "not"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)]
+            (emit-ins s1 `(jank2lean.d2-cert/di-un :not ~r0)))
+
+          (= op "quot")
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :quot-nat ~r0 ~r1)))
+
+          (or (= op "add") (= op "+"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin
+                            ~(if (= mode :nat) :add-nat :add-i32) ~r0 ~r1)))
+
+          (or (= op "sub") (= op "-"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :sub-i32 ~r0 ~r1)))
+
+          (or (= op "lt") (= op "<"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :lt-i32 ~r0 ~r1)))
+
+          (or (= op "lte") (= op "<="))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :le-i32 ~r0 ~r1)))
+
+          (or (= op "gte") (= op ">="))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :le-i32 ~r1 ~r0)))
+
+          (or (= op "gt") (= op ">"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :gt-i32 ~r0 ~r1)))
+
+          (or (= op "eq") (= op "equal") (= op "="))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :eq-i32 ~r0 ~r1)))
+
+          (or (= op "bit_and") (= op "bit-and"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :band-u32 ~r0 ~r1)))
+
+          (or (= op "bit_or") (= op "bit-or"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :bor-u32 ~r0 ~r1)))
+
+          (or (= op "bit_shift_left") (= op "bit-shift-left"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :shl-u32 ~r0 ~r1)))
+
+          (or (= op "bit_unsigned_shift_right") (= op "unsigned-bit-shift-right"))
+          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode st)
+                [r1 s2] (lower-ir-node (nth args 1) env-map mode s1)]
+            (emit-ins s2 `(jank2lean.d2-cert/di-bin :ushr-u32 ~r0 ~r1)))
+
+          :else
+          (let [qname (get (get node "source") "qualified_name")
+                qns   (when (symbol? qname) (namespace qname))
+                found (when qns (rt/source-of qname qns))]
+            (if found
+              (let [[arg-regs s-args]
+                    (reduce (fn [[rs s] a]
+                              (let [[ra s2] (lower-ir-node a env-map mode s)]
+                                [(conj rs ra) s2]))
+                            [[] st]
+                            args)
+                    cir    (rt/ir-analyze (second found) qns)
+                    cfval  (get cir "value")
+                    carity (first (get cfval "arities"))
+                    cparams (get carity "params")
+                    cbody  (get carity "body")
+                    cenv   (into {} (map-indexed (fn [i p] [(name p) (nth arg-regs i)]) cparams))
+                    s-rec  (update s-args :inlined (fn [v] (conj (or v []) qname)))]
+                (lower-ir-node cbody cenv mode s-rec))
+              (throw (ex-info (str "d2-cert: unsupported call op " (pr-str op)) {:node node}))))))
+
+      :else
+      (throw (ex-info (str "d2-cert: unsupported IR kind " (pr-str kind)) {:node node})))))
+
+(defn compile-live-fn-ir-info
+  "Extracts the REAL live Analyzer IR of `fn-sym` via `jank2lean.runtime/source-of`
+  and `jank2lean.runtime/ir-analyze`, lowering it automatically (including any
+  inlined pure callees) to `{:ins [:vec D2Instr] :inlined [sym ...]}`."
+  [fn-sym mode]
+  (let [ns-str (namespace fn-sym)
+        found  (rt/source-of fn-sym ns-str)]
+    (when-not found
+      (throw (ex-info (str "d2-cert: source not found for " fn-sym) {:fn fn-sym})))
+    (let [src    (second found)
+          ir     (rt/ir-analyze src ns-str)
+          fval   (get ir "value")
+          arity  (first (get fval "arities"))
+          params (get arity "params")
+          body   (get arity "body")
+          env-m  (into {} (map-indexed (fn [i p] [(name p) i]) params))
+          [res-r st-out] (lower-ir-node body env-m mode {:ins [] :next (count params) :inlined []})
+          ins-v  (if (= res-r (- (:next st-out) 1))
+                   (:ins st-out)
+                   (conj (:ins st-out) `(jank2lean.d2-cert/di-copy ~res-r)))]
+      {:ins ins-v :inlined (vec (distinct (:inlined st-out)))})))
+
+(defn compile-live-fn-ir-form
+  "Extracts the REAL live Analyzer IR of `fn-sym` via `jank2lean.runtime/source-of`
+  and `jank2lean.runtime/ir-analyze`, and lowers it automatically to a quoted
+  `[:vec D2Instr]` SSA instruction vector."
+  [fn-sym mode]
+  (:ins (compile-live-fn-ir-info fn-sym mode)))
+
+(defn- val-ctor-for-type [ty]
+  (cond
+    (= ty :nat)        'jank2lean.d2-cert/dv-nat
+    (= ty :i32)        'jank2lean.d2-cert/dv-i32
+    (= ty :u32)        'jank2lean.d2-cert/dv-u32
+    (= ty :u8)         'jank2lean.d2-cert/dv-u32
+    (= ty :bool)       'jank2lean.d2-cert/dv-bool
+    (= ty [:vec :i32]) 'jank2lean.d2-cert/dv-vec-i32
+    :else (throw (ex-info (str "d2-cert: unsupported param/ret type " (pr-str ty)) {:ty ty}))))
+
+(defmacro def-auto-d2-cert
+  "AUTOMATIC D2 TRANSLATION CERTIFICATE GENERATOR:
+  Given a REAL loaded jank function `fn-sym`, extracts its live compiler Analyzer
+  IR via `jank2lean.runtime/ir-analyze`, lowers it to a pure-jank SSA
+  `[:vec D2Instr]` function `<ir-fn-name>`, AND auto-generates the Lean 4
+  equivalence certificate `<cert-name>`:
+    ∀ args, d2-eval (<ir-fn-name>) (encode args) = encode (fn-sym args)
+  discharged automatically with zero hand-transcribed IR and zero hand-written
+  proof terms."
+  [cert-name ir-fn-name fn-sym mode params ret-ty]
+  (let [info      (compile-live-fn-ir-info fn-sym mode)
+        d2-vec    (:ins info)
+        inlined   (:inlined info)
+        arg-syms  (mapv first params)
+        enc-args  (mapv (fn [[p t]] (list (val-ctor-for-type t) p)) params)
+        ret-ctor  (val-ctor-for-type ret-ty)
+        doc-str   (str "AUTO-GENERATED D2 CERTIFICATE for REAL `" fn-sym
+                       "` (lowered directly from live jank Analyzer IR via `ir-analyze`).")
+        sel-cnt   (count (filter (fn [ins] (= (first ins) 'jank2lean.d2-cert/di-select)) d2-vec))
+        defn-form `(~'defn ~ir-fn-name [] ~d2-vec)
+        defn-src  (pr-str defn-form)
+        ns-str    (str *ns*)
+        simp-step `(l/simp [~ir-fn-name ~fn-sym ~@inlined
+                            jank2lean.d2-cert/d2-eval jank2lean.d2-cert/d2-step
+                            jank2lean.d2-cert/d2-eval-un jank2lean.d2-cert/d2-eval-bin
+                            jank2lean.d2-cert/d2-reg-get
+                            jank2lean.d2-cert/d2-as-nat jank2lean.d2-cert/d2-as-i32
+                            jank2lean.d2-cert/d2-as-u32 jank2lean.d2-cert/d2-as-bool
+                            jank2lean.d2-cert/d2-as-vec jank2lean.d2-cert/d2-truthy?
+                            lean.int32/lt-iff-toInt-lt lean.int32/le-iff-toInt-le])
+        pre-splits  (vec (mapcat (fn [_]
+                                   [`(l/all-goals (l/raw-tactic "try split"))
+                                    `(l/all-goals (l/raw-tactic "try simp_all"))])
+                                 (range (max 0 (- sel-cnt 1)))))
+        proof-vec (if (> sel-cnt 0)
+                    (vec (concat [simp-step]
+                                 pre-splits
+                                 [`(l/all-goals (l/raw-tactic "try split"))
+                                  `(l/all-goals (l/raw-tactic "try congr 1"))
+                                  `(l/all-goals (l/raw-tactic "try rw [Bool.eq_iff_iff]"))
+                                  `(l/all-goals (l/raw-tactic "try simp_all"))
+                                  `(l/all-goals (l/raw-tactic "try omega"))]))
+                    [simp-step])
+        uses-vec  []]
+    `(do
+       (when-let [cap# (deref jank2lean.runtime/capture-code-fn)]
+         (cap# ~defn-src ~ns-str))
+       ~defn-form
+       (l/defschema ~ir-fn-name [] [:vec jank2lean.d2-cert/D2Instr])
+       (l/defthm ~cert-name
+         ~doc-str
+         ~params
+         (= (jank2lean.d2-cert/d2-eval (~ir-fn-name) ~enc-args)
+           (~ret-ctor (~fn-sym ~@arg-syms)))
+         {:uses ~uses-vec
+          :proof ~proof-vec}))))

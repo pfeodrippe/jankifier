@@ -1,0 +1,292 @@
+(ns raft.proof.peer-links
+  "Proofs about raft.tcp's links to other nodes, translated as they are over a
+  model of the socket calls: a peer that doesn't answer never makes a node wait,
+  is given up in time, and one that answers gets every byte once, in order."
+  (:require [jank2lean :as l]
+            [raft.proof.bytes :as bytes]
+            [raft.proof.link-schemas :refer [Link]]
+            [raft.tcp :as tcp]))
+
+;; The socket: what it says about a dial, how many bytes each send takes, and
+;; whether the connection broke.
+(def dial-says (atom 0))
+(l/defschema dial-says [] :i32)
+(def takes (atom []))
+(l/defschema takes [] [:vec :i32])
+(def broken? (atom false))
+(l/defschema broken? [] :bool)
+(def clock (atom 0))
+(l/defschema clock [] :i64)
+;; What came of it: the bytes on the wire, how often anything waited, and how long the last
+;; time.
+(def wire (atom ""))
+(l/defschema wire [] :string)
+(def waits (atom 0))
+(l/defschema waits [] :nat)
+(def waited (atom 0))
+(l/defschema waited [] :i64)
+
+(defn dial-model [host port] 7)
+(l/defschema dial-model [[host :string] [port :i32]] :i32)
+
+(defn dial-state-model [fd] (deref dial-says))
+(l/defschema dial-state-model [[fd :i32]] :i32)
+
+(defn wait-model [fd write? ms]
+  (swap! waits inc)
+  (reset! waited ms)
+  0)
+(l/defschema wait-model [[fd :i32] [write? :i32] [ms :i64]] :i32)
+
+(defn connect-model [host port]
+  (swap! waits inc)
+  7)
+(l/defschema connect-model [[host :string] [port :i32]] :i32)
+
+(defn send-model [fd data off len]
+  (if (deref broken?)
+    -1
+    (let [answer (first (deref takes))
+          n (if (> answer len) len answer)]
+      (swap! takes rest)
+      (swap! wire str (subs data off (+ off n)))
+      n)))
+(l/defschema send-model [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
+
+(defn clock-model [] (deref clock))
+(l/defschema clock-model [] :i64)
+
+(defn close-model [fd] 0)
+(l/defschema close-model [[fd :i32]] :i32)
+
+(l/defcpp-model "raft_tcp_raw_close" close-model)
+(l/defcpp-model "raft_tcp_dial" dial-model)
+(l/defcpp-model "raft_tcp_dial_state" dial-state-model)
+(l/defcpp-model "raft_tcp_wait_fd" wait-model)
+(l/defcpp-model "raft_tcp_connect" connect-model)
+(l/defcpp-model "raft_tcp_raw_send" send-model)
+(l/defcpp-model "raft_tcp_now_ms" clock-model)
+
+(defn dialed!
+  "A new link at time 0, to a machine that hasn't answered."
+  []
+  (tcp/close! 7)
+  (reset! dial-says 0)
+  (reset! takes [])
+  (reset! broken? false)
+  (reset! clock 0)
+  (reset! wire "")
+  (reset! waits 0)
+  (tcp/dial! "peer" 9001))
+(l/defschema dialed! [] :i32)
+
+(defn flush-at!
+  "Flush at `now`, when the socket says `state` and takes `sends`, a call each."
+  [now state sends]
+  (reset! clock now)
+  (reset! dial-says state)
+  (reset! takes sends)
+  (tcp/flush! 7))
+(l/defschema flush-at! [[now :i64] [state :i32] [sends [:vec :i32]]] :nil)
+
+(defn wire-after-cuts
+  "Two frames posted before the link is up, then taken as the kernel likes."
+  [a b c]
+  (dialed!)
+  (tcp/post! 7 "ab")
+  (tcp/post! 7 "cd")
+  (flush-at! 1 1 [a b 0])
+  (flush-at! 2 1 [c 0])
+  (flush-at! 3 1 [99])
+  (deref wire))
+(l/defschema wire-after-cuts [[a :i32] [b :i32] [c :i32]] :string)
+
+(l/defthm every-byte-goes-out-once-and-in-order
+  "What is posted before the link is up waits, and however the kernel cuts it, the
+  peer gets each byte once, in order."
+  []
+  (l/forall [a :in [1 2 5] b :in [0 1 6] c :in [0 1 3]]
+    (= (wire-after-cuts a b c)
+       (str (bytes/four-bytes 0 0 0 2) "ab" (bytes/four-bytes 0 0 0 2) "cd")))
+  {:proof [l/decide-kernel]})
+
+(defn told-to-a-client
+  "Two frames for somebody who opened the link, taken as the kernel likes."
+  [a b c]
+  (dialed!)
+  (tcp/keep-accepted! 7)
+  (reset! takes [a b 0 0 0])
+  (tcp/post! 7 "ab")
+  (tcp/post! 7 "cd")
+  (flush-at! 2 1 [c 0])
+  (flush-at! 3 1 [99])
+  (deref wire))
+(l/defschema told-to-a-client [[a :i32] [b :i32] [c :i32]] :string)
+
+(l/defthm a-client-gets-every-byte-once-and-in-order
+  "A link that somebody else opened is as good as one that this node opened."
+  []
+  (l/forall [a :in [1 2 5] b :in [0 1 6] c :in [0 1 3]]
+    (= (told-to-a-client a b c)
+       (str (bytes/four-bytes 0 0 0 2) "ab" (bytes/four-bytes 0 0 0 2) "cd")))
+  {:proof [l/decide-kernel]})
+
+(defn waits-until
+  "How long one waits at `now` for something to read before `deadline`."
+  [now deadline]
+  (reset! clock now)
+  (tcp/wait! 7 (- deadline (tcp/now-ms)))
+  (deref waited))
+(l/defschema waits-until [[now :i64] [deadline :i64]] :i64)
+
+(l/defthm nobody-waits-past-a-deadline
+  "And not at all when it is over: the system would take a time below 0 for `forever`."
+  [[now :i64] [deadline :i64]]
+  (l/given [real (<= 0 now) later (<= 0 deadline)]
+    (= (waits-until now deadline) (if (< now deadline) (- (l/int deadline) (l/int now)) 0)))
+  {:proof [(l/simp [waits-until tcp/wait! tcp/now-ms clock-model wait-model l/jank-sub l/jank-wrap32 l/jank-wrap64])
+           l/omega]})
+
+(l/deflemma link-just-stored
+  [[links [:map :i32 [:maybe Link]]] [fd :i32] [link [:maybe Link]] [other [:maybe Link]]]
+  (= (get (assoc links fd link) fd other) link)
+  {:proof
+   [(l/induction links :ih ih
+      [] (l/simp [get assoc])
+      [entry & more]
+      [(l/obtain [k v] := entry)
+       (l/unfold assoc)
+       (l/if [same (= k fd)]
+         (l/simp [same get])
+         (l/simp [same get ih]))])]})
+
+(l/deflemma just-marked
+  [[dead [:map :i32 :bool]] [fd :i32] [mark :bool] [other :bool]]
+  (= (get (assoc dead fd mark) fd other) mark)
+  {:proof
+   [(l/induction dead :ih ih
+      [] (l/simp [get assoc])
+      [entry & more]
+      [(l/obtain [k v] := entry)
+       (l/unfold assoc)
+       (l/if [same (= k fd)]
+         (l/simp [same get])
+         (l/simp [same get ih]))])]})
+
+(l/deflemma just-cleared
+  [[dead [:map :i32 :bool]] [fd :i32] [other :bool]]
+  (= (get (dissoc dead fd) fd other) other)
+  {:proof
+   [(l/unfold dissoc)
+    (l/induction dead :ih ih
+      [] (l/simp [get])
+      [entry & more]
+      [(l/obtain [k v] := entry)
+       (l/if [same (= k fd)]
+         (l/simp [same ih])
+         (l/simp [same get ih]))])]})
+
+(defn moments [] [2 2001 2002 5000])
+(l/defschema moments [] [:vec :i64])
+
+(defmacro run-links
+  "The simp set that runs raft.tcp's links over the model."
+  [& more]
+  `(l/simp dialed! flush-at! tcp/close! tcp/dial! tcp/post! tcp/flush! tcp/flush-link!
+           tcp/queue-frame! tcp/drop-link! tcp/keep-link! tcp/failed? tcp/link-stalled?
+           tcp/send-timeout-ms tcp/room-in-queue? tcp/valid-frame-len? tcp/max-frame-bytes
+           dial-model dial-state-model clock-model close-model
+           link-just-stored just-marked just-cleared ~@more))
+
+(defn waits-with
+  "How often dialing, posting twice and flushing wait for a socket that says
+  `state` and takes `a` and `b` bytes, or is `broken`."
+  [state broken a b now]
+  (dialed!)
+  (tcp/post! 7 "ab")
+  (reset! broken? broken)
+  (flush-at! 1 state [a b 0])
+  (tcp/post! 7 "cd")
+  (flush-at! now state [b a 0])
+  (deref waits))
+(l/defschema waits-with [[state :i32] [broken :bool] [a :i32] [b :i32] [now :i64]] :nat)
+
+(l/defthm a-peer-never-makes-a-node-wait
+  "Whether the peer is silent, refuses, breaks off, or takes little or nothing."
+  []
+  (l/forall [state :in [-111 0 1] broken :in [true false] a :in [0 1 99] b :in [0 5] now :in (moments)]
+    (= (waits-with state broken a b now) 0))
+  {:proof [l/decide-kernel]})
+
+(l/defmutant a-dial-that-waits
+  "A link to another node was made as a client makes it, which waits up to 2 s."
+  tcp/dial!
+  {(cpp/raft_tcp_dial host port) (cpp/raft_tcp_connect host port)}
+  {:noticed-by [a-peer-never-makes-a-node-wait]})
+
+(defn waits-the-old-way
+  "Connecting as a client does, which is how nodes used to: until 2 s passed."
+  []
+  (dialed!)
+  (tcp/connect! "peer" 9001)
+  (deref waits))
+(l/defschema waits-the-old-way [] :nat)
+
+(l/defthm connecting-as-a-client-does-wait
+  "Must fail: it is why a node doesn't."
+  []
+  (= (waits-the-old-way) 0)
+  {:expect :error
+   :proof [l/decide-kernel]})
+
+(defn given-up?
+  "Whether a link to a machine that never answers is given up at `now`."
+  [now]
+  (dialed!)
+  (tcp/post! 7 "ab")
+  (flush-at! now 0 [])
+  (tcp/failed? 7))
+(l/defschema given-up? [[now :i64]] :bool)
+
+(l/defthm a-silent-peer-is-given-up-after-two-seconds
+  "And not before: a slow one still gets what was posted."
+  [[now :i64]]
+  (= (given-up? now) (> now 2000))
+  {:proof [(run-links given-up?)
+           (l/have elapsed (= (- now 0) now)
+             :by [(l/simp [l/jank-sub l/jank-wrap32 l/jank-wrap64]) l/omega])
+           (l/rw [elapsed])
+           (l/if [late (< 2000 now)]
+             (l/simp [late just-marked])
+             (l/simp [late just-cleared]))]})
+
+(defn refused?
+  [state]
+  (dialed!)
+  (flush-at! 1 state [])
+  (tcp/failed? 7))
+(l/defschema refused? [[state :i32]] :bool)
+
+(l/defthm a-refused-link-fails-at-once
+  [[state :i32]]
+  (l/given [refused (< state 0)]
+    (= (refused? state) true)
+    {:proof [(l/have not-up (not= state 1) :by [l/grind])
+             (run-links refused? refused not-up)]}))
+
+(defn stuck?
+  "A link that is up, whose peer takes one byte at time 1 and no more: is it given up at `now`?"
+  [now]
+  (dialed!)
+  (tcp/post! 7 "ab")
+  (flush-at! 1 1 [1 0])
+  (flush-at! now 1 [0])
+  (tcp/failed? 7))
+(l/defschema stuck? [[now :i64]] :bool)
+
+(l/defthm a-peer-that-stops-reading-is-given-up
+  "Two seconds after the last byte it took."
+  []
+  (l/forall [now :in (moments)]
+    (= (stuck? now) (> now 2001)))
+  {:proof [l/decide-kernel]})

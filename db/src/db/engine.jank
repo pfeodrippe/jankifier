@@ -1,0 +1,473 @@
+(ns db.engine
+  "The rows of one node (db.rows): what each key was, version after version.
+
+  New rows are in memory, and go to a file once there are enough of them. Two files of
+  about the same size are merged into one, a part at a time, so that there are few
+  files to look into. A file never changes. The file `files` names those that count, and
+  is replaced in one step, so a crash leaves the files of before or those of after.
+
+  What is only in memory is lost in a crash. The node's log has it: `flushed` says up
+  to which version the files have everything.
+
+  Every version from `oldest` on can be read. Merging leaves out what only older ones
+  could see."
+  (:require [clojure.string :as str]
+            [db.file :as file]
+            [db.rows :as rows]
+            [raft.bin :as bin]
+            [raft.durable :as durable]))
+
+(cpp/raw "#include <string>
+#include <dirent.h>
+#include <unistd.h>
+#include <cerrno>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+// The names in the directory, each with a line break behind it.
+extern \"C\" jank::runtime::object_ref db_names_in(const char* path) {
+  std::string names;
+  if(DIR* d = opendir(path)) {
+    while(struct dirent* e = readdir(d)) names.append(e->d_name).append(1, '\\n');
+    closedir(d);
+  }
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(names);
+}
+
+extern \"C\" long db_delete_file(const char* path) {
+  return (unlink(path) == 0 || errno == ENOENT) ? 0 : -errno;
+}")
+
+;; ---------------------------------------------------------------------------
+;; Limits
+;; ---------------------------------------------------------------------------
+
+(defn kept-versions
+  "How many versions back can always be read."
+  []
+  10000)
+
+(defn max-recent
+  "How many bytes of rows are in memory before they go to a file."
+  []
+  524288)
+
+(defn part-size
+  "How many bytes one step of a merge reads, about."
+  []
+  262144)
+
+(defn max-version []
+  9223372036854775807)
+
+;; ---------------------------------------------------------------------------
+;; The files that count
+;; ---------------------------------------------------------------------------
+
+(defn run-path
+  "Where the rows of the file number `id` are."
+  [dir id]
+  (str dir "/" id ".rows"))
+
+(defn files-path [dir]
+  (str dir "/files"))
+
+(defn told
+  "What the file `files` says of `state`."
+  [state]
+  {:flushed (:flushed state)
+   :oldest (:oldest state)
+   :next-id (:next-id state)
+   :runs (mapv (fn [run] [(:id run) (:at run) (:size run) (:newest run)]) (:runs state))})
+
+(defn save-files!
+  "From now on the files of `state` are those that count."
+  [dir state]
+  (durable/replace! (files-path dir) (bin/encode-frame (told state))))
+
+(defn read-run!
+  "The file number `id` in `dir`, whose index has `size` bytes from `at` on."
+  [dir [id at size newest]]
+  {:id id :at at :size size :newest newest
+   :index (file/read-block! (run-path dir id) at size)})
+
+(defn read-runs!
+  "The files that `entries` tell of, each with its index."
+  [dir entries]
+  (mapv (fn [entry] (read-run! dir entry)) entries))
+
+(defn delete-others!
+  "Delete the files of rows in `dir` that aren't of `runs`: a crash left them."
+  [dir runs]
+  (let [ours (set (map (fn [run] (str (:id run) ".rows")) runs))]
+    (doseq [name (str/split-lines (cpp/db_names_in dir))]
+      (when (and (str/ends-with? name ".rows") (not (contains? ours name)))
+        (cpp/db_delete_file (str dir "/" name))))))
+
+(defn no-rows []
+  {:applied 0 :flushed 0 :oldest 0 :next-id 1 :recent {} :recent-size 0 :runs []})
+
+(defn read-files!
+  "The state that the file `files` of `dir` tells."
+  [dir]
+  (let [raw (bin/read-file (files-path dir))
+        found (bin/decode-frame-checked raw)
+        told (:val found)]
+    (when-not (:ok found)
+      (throw (ex-info (str "db: " (files-path dir) " is damaged") {:path (files-path dir)})))
+    (assoc (no-rows)
+           :applied (:flushed told)
+           :flushed (:flushed told)
+           :oldest (:oldest told)
+           :next-id (:next-id told)
+           :runs (read-runs! dir (:runs told)))))
+
+(defn begin!
+  "The file `files` of `dir`, if there is none yet: it has no rows."
+  [dir]
+  (when-not (durable/file-exists? (files-path dir))
+    (save-files! dir (no-rows))))
+
+(defn open!
+  "The rows in the directory `dir`, which is made if there is none. It has every row up
+  to the version `(flushed engine)`."
+  [dir]
+  (durable/make-dir! dir)
+  (begin! dir)
+  ;; A process that died can have left names that were never synced, and the node must not
+  ;; act on what can still get lost.
+  (durable/sync-dir! dir)
+  (let [state (read-files! dir)]
+    (delete-others! dir (:runs state))
+    {:dir dir
+     :state (atom state)
+     :merge (atom nil)
+     :blocks (atom {:new {} :old {}})}))
+
+(defn applied
+  "The version up to which the engine has the rows."
+  [engine]
+  (:applied (deref (:state engine))))
+
+(defn flushed
+  "The version up to which the rows are in files."
+  [engine]
+  (:flushed (deref (:state engine))))
+
+(defn oldest
+  "The oldest version that can be read."
+  [engine]
+  (:oldest (deref (:state engine))))
+
+;; ---------------------------------------------------------------------------
+;; Reading
+;; ---------------------------------------------------------------------------
+
+(defn max-blocks
+  "How many blocks are kept in memory, at least. It is up to twice as many."
+  []
+  1024)
+
+(defn block-id
+  "What the block number `n` of `run` is kept under."
+  [run n]
+  [(:id run) n])
+
+(defn keep-block
+  "`blocks` with one more. When there are many new ones, the old ones go."
+  [blocks id found]
+  (if (>= (count (:new blocks)) (max-blocks))
+    {:new {id found} :old (:new blocks)}
+    (assoc blocks :new (assoc (:new blocks) id found))))
+
+(defn read-block!
+  "The block number `n` of `run`, from its file."
+  [engine run n]
+  (let [row (nth (:index run) n)]
+    (file/read-block! (run-path (:dir engine) (:id run)) (file/block-at row) (file/block-size row))))
+
+(defn block!
+  "The block number `n` of `run`, from memory if it was read lately."
+  [engine run n]
+  (let [id (block-id run n)
+        blocks (deref (:blocks engine))]
+    (or (get (:new blocks) id)
+        (let [found (or (get (:old blocks) id) (read-block! engine run n))]
+          (swap! (:blocks engine) keep-block id found)
+          found))))
+
+(defn row-in-memory
+  "The newest of a key's `rows` that `version` can see, or nil. They are the newest first."
+  [rows version]
+  (first (filter (fn [row] (<= (:version row) version)) rows)))
+
+(defn row-in-run!
+  "The newest row of `key` in `run` that `version` can see, or nil."
+  [engine run key version]
+  (let [n (rows/first-from (:index run) {:key key :version version :value ""})]
+    (when (< n (count (:index run)))
+      (rows/newest (block! engine run n) key version))))
+
+(defn row-in-runs!
+  "The newest row of `key` in `runs` that `version` can see, or nil. They are the newest
+  first."
+  [engine runs key version]
+  (some (fn [run] (row-in-run! engine run key version)) runs))
+
+(defn newest-row!
+  "The newest row of `key` in memory and in `runs` that `version` can see, or nil. What is in
+  memory is newer than what is in files."
+  [engine runs key version]
+  (or (row-in-memory (get (:recent (deref (:state engine))) key []) version)
+      (row-in-runs! engine runs key version)))
+
+(defn row!
+  "The newest row of `key` that `version` can see, or nil."
+  [engine key version]
+  (newest-row! engine (:runs (deref (:state engine))) key version))
+
+(defn read!
+  "The value that `key` had at `version`, or nil when it had none."
+  [engine key version]
+  (when (< version (oldest engine))
+    (throw (ex-info "db: this version can't be read any more" {:version version :oldest (oldest engine)})))
+  (let [row (row! engine key version)]
+    (when (and (some? row) (not= "" (:value row)))
+      (:value row))))
+
+;; ---------------------------------------------------------------------------
+;; The rows in memory in their order (db.ranges reads those in files, too)
+;; ---------------------------------------------------------------------------
+
+(defn before-key?
+  "Whether `key` is before `end`. nil is behind all."
+  [key end]
+  (or (nil? end) (neg? (compare key end))))
+
+(defn recent-rows
+  "The rows in memory from the key `from` on and before `end`, in order."
+  [recent from end]
+  (let [near (filter (fn [key] (and (not (neg? (compare key from))) (before-key? key end)))
+                     (keys recent))]
+    (reduce (fn [rows key] (reduce conj rows (get recent key []))) [] (sort near))))
+
+;; ---------------------------------------------------------------------------
+;; What changed
+;; ---------------------------------------------------------------------------
+
+(defn newer-runs
+  "The files that can have rows newer than `version`."
+  [engine version]
+  (filterv (fn [run] (> (:newest run) version)) (:runs (deref (:state engine)))))
+
+(defn changed?
+  "Whether `key` was written after `version`. Only files with newer rows are read."
+  [engine key version]
+  (let [row (newest-row! engine (newer-runs engine version) key (max-version))]
+    (and (some? row) (> (:version row) version))))
+
+;; ---------------------------------------------------------------------------
+;; Writing
+;; ---------------------------------------------------------------------------
+
+(defn with-row [recent row]
+  (assoc recent (:key row) (cons row (get recent (:key row) []))))
+
+(defn with-writes
+  "`state` after the transaction `version`, which wrote `writes`: {key value}."
+  [state version writes]
+  (let [new (mapv (fn [[key value]] {:key key :version version :value value}) writes)]
+    (assoc state
+           :applied version
+           :recent (reduce with-row (:recent state) new)
+           :recent-size (reduce +' (:recent-size state) (map rows/row-size new)))))
+
+(defn add!
+  "Have what the transaction `version` wrote, {key value}. It is in memory only."
+  [engine version writes]
+  (swap! (:state engine) with-writes version writes)
+  nil)
+
+(defn use-files!
+  "Have the files of `state` count, and then `state` itself."
+  [engine state]
+  (save-files! (:dir engine) state)
+  (reset! (:state engine) state)
+  nil)
+
+(defn new-id!
+  "The number for a new file. No number is given twice: when the disk fails, nobody knows
+  whether the file `files` names the last one."
+  [engine]
+  (let [id (:next-id (deref (:state engine)))]
+    (swap! (:state engine) assoc :next-id (inc id))
+    id))
+
+(defn new-run!
+  "The file `file` of `dir`, with its index, as the run number `id`. It is on the disk, and
+  so is its name."
+  [dir file id newest]
+  (let [{:keys [at size]} (file/finish! file)]
+    (durable/sync-dir! dir)
+    {:id id :at at :size size :newest newest :index (:index file)}))
+
+(defn write-run!
+  "`rows`, which are in order, in a new file of `dir` as the run number `id`. It is on the
+  disk, and so is its name."
+  [dir id rows newest]
+  (new-run! dir (file/add! (file/new-file (run-path dir id)) rows) id newest))
+
+(defn all-flushed
+  "`state` when all that was applied is in files."
+  [state]
+  (assoc state :flushed (:applied state)))
+
+(defn with-memory-in-a-run
+  "`state` when the rows in memory are in the new file of `run`."
+  [state run]
+  (assoc (all-flushed state)
+         :recent {}
+         :recent-size 0
+         :runs (into [run] (:runs state))))
+
+(defn flush!
+  "Have all rows in files."
+  [engine]
+  (let [id (new-id! engine)
+        state (deref (:state engine))
+        rows (recent-rows (:recent state) "" nil)]
+    (if (empty? rows)
+      (use-files! engine (all-flushed state))
+      (let [run (write-run! (:dir engine) id rows (:applied state))]
+        (use-files! engine (with-memory-in-a-run state run))))))
+
+;; ---------------------------------------------------------------------------
+;; Merging
+;; ---------------------------------------------------------------------------
+
+(defn pair-to-merge
+  "The position of the first of two neighbours to merge, or nil: the older one has to be
+  no more than twice as long. So each file left is more than twice as long as the
+  one before, and there are few."
+  [sizes]
+  (first (filter (fn [i] (<= (nth sizes (inc i)) (*' 2 (nth sizes i))))
+                 (range (dec (count sizes))))))
+
+(defn start-merge!
+  "Start to merge two files, if there are two to merge."
+  [engine]
+  (let [state (deref (:state engine))
+        runs (:runs state)
+        i (pair-to-merge (mapv :at runs))]
+    (when (some? i)
+      (let [id (new-id! engine)]
+        (reset! (:merge engine)
+                {:id id
+                 :newer (nth runs i)
+                 :older (nth runs (inc i))
+                 ;; how many blocks of each were read, and their rows that aren't merged yet
+                 :newer-read 0
+                 :older-read 0
+                 :newer-rows []
+                 :older-rows []
+                 ;; the last row that was merged, whether it stayed or not
+                 :previous nil
+                 ;; counted from what files have: after a crash the node goes on from there, and
+                 ;; must decide on each transaction like the others
+                 :oldest (max (:oldest state) (- (:flushed state) (kept-versions)))
+                 :no-older (= (+' i 2) (count runs))
+                 :file (file/new-file (run-path (:dir engine) id))})))
+    nil))
+
+(defn with-newer!
+  "The merge `m` with rows of its newer file, if there are any left."
+  [engine m]
+  (let [n (:newer-read m)]
+    (if (and (empty? (:newer-rows m)) (< n (count (:index (:newer m)))))
+      (assoc m :newer-rows (read-block! engine (:newer m) n) :newer-read (inc n))
+      m)))
+
+(defn with-older! [engine m]
+  (let [n (:older-read m)]
+    (if (and (empty? (:older-rows m)) (< n (count (:index (:older m)))))
+      (assoc m :older-rows (read-block! engine (:older m) n) :older-read (inc n))
+      m)))
+
+(defn merged-some
+  "[m rows]: `rows` with those that are next in the merge `m`, which has rows of both files
+  as long as these have any."
+  [m rows]
+  (let [a (:newer-rows m)
+        b (:older-rows m)
+        r (cond
+            (empty? a) {:out (vec b) :a [] :b []}
+            (empty? b) {:out (vec a) :a [] :b []}
+            :else (rows/merge-shared [] a b))
+        out (:out r)]
+    (if (empty? out)
+      [m rows]
+      [(assoc m :newer-rows (:a r) :older-rows (:b r) :previous (last out))
+       (into rows (rows/without-old [] out (:previous m) (:oldest m) (:no-older m)))])))
+
+(defn merge-some!
+  "[m rows]: the merge `m` some blocks further, `left` steps, and `rows` with those to
+  write for them."
+  [engine m rows left]
+  (if (zero? left)
+    [m rows]
+    (let [[m rows] (merged-some (with-older! engine (with-newer! engine m)) rows)]
+      (recur engine m rows (dec left)))))
+
+(defn merged?
+  "Whether the merge `m` has gone through both files."
+  [m]
+  (and (empty? (:newer-rows m))
+       (empty? (:older-rows m))
+       (= (:newer-read m) (count (:index (:newer m))))
+       (= (:older-read m) (count (:index (:older m))))))
+
+(defn with-merged
+  "`runs` with `run` in place of the two that it was merged from. It isn't there when it has no rows."
+  [runs m run]
+  (vec (mapcat (fn [r]
+                 (cond
+                   (= (:id r) (:id (:older m))) []
+                   (not= (:id r) (:id (:newer m))) [r]
+                   (empty? (:index run)) []
+                   :else [run]))
+               runs)))
+
+(defn finish-merge!
+  "Have the merged file count, in place of the two."
+  [engine m]
+  (let [state (deref (:state engine))
+        run (new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))]
+    (use-files! engine (assoc state
+                              :oldest (:oldest m)
+                              :runs (with-merged (:runs state) m run)))
+    (cpp/db_delete_file (run-path (:dir engine) (:id (:newer m))))
+    (cpp/db_delete_file (run-path (:dir engine) (:id (:older m))))
+    nil))
+
+(defn merge-part!
+  "Go on with the merge, if there is one. It is forgotten when the disk fails: a file that
+  was written in part can't be added to."
+  [engine]
+  (when-let [m (deref (:merge engine))]
+    (reset! (:merge engine) nil)
+    (let [[m rows] (merge-some! engine m [] (quot (part-size) (file/max-block)))
+          m (assoc m :file (file/add! (:file m) rows))]
+      (if (merged? m)
+        (finish-merge! engine m)
+        (reset! (:merge engine) m))))
+  nil)
+
+(defn tidy!
+  "The next bit of work on the files, if there is any. To be called often: it never
+  takes long."
+  [engine]
+  (cond
+    ;; Memory first: it would grow without end while a long merge goes on.
+    (>= (:recent-size (deref (:state engine))) (max-recent)) (flush! engine)
+    (some? (deref (:merge engine))) (merge-part! engine)
+    :else (start-merge! engine)))

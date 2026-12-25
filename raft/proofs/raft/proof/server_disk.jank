@@ -1,0 +1,207 @@
+(ns raft.proof.server-disk
+  "What a server has on its disk, with raft.server/persist! and raft.storage as they are.
+
+  The cluster theorems assume that a node which starts again has its state of the last
+  persist!, as raft.core/restarted leaves it. This is where that comes from: persist!
+  saves that very state, raft.proof.disk proves that opening the store gives back what
+  was saved, whatever happened meanwhile, and a new server goes on with that."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [lean.iff :as Iff]
+            [raft.bin :as bin]
+            [raft.core :as core]
+            [raft.metrics :as metrics]
+            [raft.proof.bytes :as bytes]
+            [raft.proof.disk :as disk :refer [Store]]
+            [raft.proof.model :refer [PreVoteState]]
+            [raft.protocol :as protocol]
+            [raft.server :as server]
+            [raft.storage :as storage]))
+
+(l/defstruct-model Server
+  [[:state [:atom :any]]
+   [:store [:maybe Store]]
+   [:metrics [:maybe [:atom [:map :keyword :i32]]]]])
+
+(l/defschema raft.core/empty-peer-map [] :any)
+(l/defschema raft.core/restarted [[state :any]] :any)
+(l/defschema raft.metrics/inc-counter! [[metrics [:maybe [:atom [:map :keyword :i32]]]] [k :keyword]] :nil)
+(l/defschema raft.server/persist! [[server Server]] :nil)
+
+(l/deflemma what-another-key-has
+  "Putting a value at one key changes what no other has."
+  [[m [:map :any :any]] [k :keyword] [other :keyword] [v :any]]
+  (l/given [differ (not= k other)]
+    (= (get (assoc m k v) other) (get m other)))
+  {:proof [(l/induction m :ih ih
+             [] [(l/simp [assoc get differ])]
+             [p & more] [(l/simp [assoc])
+                         (l/split)
+                         [(l/simp [get]) l/grind]
+                         [(l/simp [get ih])]])]})
+
+(l/deflemma a-field-beside-the-log
+  "A state with another field than its log changed is a state."
+  [[s :any] [k :keyword] [v :any]]
+  (l/given [state (disk/node-state? s)
+            real (disk/jank-value? v)
+            beside (not= k :log)]
+    (disk/node-state? (assoc s k v)))
+  {:proof [(l/obtain [fields log] := state)
+           (l/refine [(disk/a-field-put s k v fields real) ?_])
+           (l/obtain [m is _ _] := fields)
+           (l/rw [is] :at log)
+           (l/rw [is])
+           (l/have same := (what-another-key-has m k :log v beside))
+           (l/simp :at log)
+           (l/simp [same])
+           (l/exact log)]})
+
+(l/deflemma jank-has-these []
+  (and (disk/jank-value? 0)
+       (disk/jank-value? [])
+       (disk/jank-value? (core/empty-peer-map)))
+  {:proof [(l/refine [?_ ?_ ?_])
+           (l/all-goals (l/intro levels))
+           (l/all-goals (l/cases levels))
+           (l/all-goals (l/rw [(l/unfold-eq bytes/real?)]))
+           (l/all-goals (l/simp [core/empty-peer-map bin/map-items into assoc (l/unfold-eq bytes/no-key-twice?)]))]})
+
+(l/deflemma its-field-is-real
+  "What a state has at a key, if anything, is a value that jank can have."
+  [[s :any] [k :keyword]]
+  (l/given [state (disk/node-state? s)]
+    (disk/jank-value? (get s k)))
+  {:proof [(l/obtain [[m is _ all] _] := state)
+           (l/rw [is])
+           (l/obtain [_ each] := ((Iff/forward (disk/a-map-of-values m)) all))
+           (l/refine (disk/a-field-is-real m k nil (fn [p in] ?_) (disk/nothing-in-nil)))
+           (l/obtain [_ real] := (each p in))
+           (l/exact real)]})
+
+(l/deflemma a-restarted-state
+  "It is a state of a node as before."
+  [[s :any]]
+  (l/given [state (disk/node-state? s)]
+    (disk/node-state? (core/restarted s)))
+  {:proof [(l/obtain [zero no-votes no-peers] := (jank-has-these))
+           (l/have commit := (a-field-beside-the-log s :commit-index _ state (its-field-is-real s :snapshot-index state) (by l/simp)))
+           (l/have role := (a-field-beside-the-log _ :role :follower commit (disk/nothing-in-a-keyword :follower) (by l/simp)))
+           (l/have leader := (a-field-beside-the-log _ :leader 0 role zero (by l/simp)))
+           (l/have votes := (a-field-beside-the-log _ :votes [] leader no-votes (by l/simp)))
+           (l/have match := (a-field-beside-the-log _ :match _ votes no-peers (by l/simp)))
+           (l/have next := (a-field-beside-the-log _ :next _ match no-peers (by l/simp)))
+           (l/exact next)]})
+
+(l/deflemma counting-leaves-the-store
+  [[w :world] [store Store] [s :any] [counters [:maybe [:atom [:map :keyword :i32]]]] [k :keyword]]
+  (l/given [open (disk/holds? w store s)]
+    (disk/holds? (l/after w (metrics/inc-counter! counters k)) store s))
+  {:proof [(l/cases counters)
+           (l/all-goals (l/simp [metrics/inc-counter!]))
+           (l/all-goals (l/exact open))]})
+
+(l/defthm a-server-saves-itself-as-it-starts
+  "When persist! returns, the store has the server's state on the disk, as a follower that
+  knows no leader and counts no votes."
+  [[w :world] [server Server] [store Store] [before :any]]
+  (l/given [its-store (= (:store server) store)
+            open (disk/holds? w store before)
+            state (disk/node-state? (l/deref-in w (:state server)))
+            saved (l/returns? w (server/persist! server))]
+    (l/exists [now :any]
+      (and (disk/same? now (core/restarted (l/deref-in w (:state server))))
+           (disk/holds? (l/after w (server/persist! server)) store now))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [now same is _ _ done _] :=
+                     (disk/saving w store before before (core/restarted (l/deref-in w (:state server)))
+                                  open (a-restarted-state _ state)))
+           (l/refine [now same ?_])
+           (l/if [back (l/returns? w (storage/save! store (core/restarted (l/deref-in w (:state server)))))]
+             [(l/have now-has := (done back))
+              (l/obtain [wrote after-it it _] := (l/returned back))
+              (l/rw [it] :at now-has)
+              (l/simp :at [it now-has])
+              (l/have counted := (counting-leaves-the-store _ store now (:metrics server) :wal-fsyncs now-has))
+              (l/cases wrote)
+              (l/all-goals (l/simp [server/persist! its-store it]))
+              [(l/exact now-has)]
+              [(l/exact counted)]]
+             [(l/obtain [thrown after-it it] := (l/threw back))
+              (l/simp :at it)
+              (l/simp [server/persist! its-store it] :at saved)])]})
+
+(l/defmutant a-leader-is-saved-as-one
+  "What is saved is the state as it is: a node could start as a leader."
+  server/persist!
+  {(core/restarted (deref (:state server))) (deref (:state server))}
+  {:noticed-by [a-server-saves-itself-as-it-starts]})
+
+(l/defmutant nothing-is-saved
+  "The server goes on without having saved anything."
+  server/persist!
+  {(storage/save! store (core/restarted (deref (:state server)))) true}
+  {:noticed-by [a-server-saves-itself-as-it-starts]})
+
+;; ---------------------------------------------------------------------------
+;; What a new server starts with
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Options
+  [[:clock [:maybe [:fn :nil :i64]]]
+   [:election-timeout [:maybe :i64]]
+   [:state [:maybe :any]]
+   [:store [:maybe Store]]
+   [:apply [:maybe [:fn :any :nat :any]]]
+   [:learners [:maybe [:vec :i32]]]])
+
+(l/defstruct-model Asked [[:up-to :i32] [:until :i64]])
+
+(l/defstruct-model StartedServer
+  [[:id :i32]
+   [:peers [:vec :i32]]
+   [:net :any]
+   [:clock [:fn :nil :i64]]
+   [:apply [:fn :any :nat :any]]
+   [:store [:maybe Store]]
+   [:alive [:atom :bool]]
+   [:state [:atom :any]]
+   [:pre-vote [:atom PreVoteState]]
+   [:learners [:atom [:vec :i32]]]
+   [:asked [:atom [:map :i32 Asked]]]
+   [:metrics [:atom [:map :keyword :i32]]]
+   [:election-deadline [:atom :i64]]
+   [:election-timeout :i64]
+   [:next-heartbeat [:atom :i64]]])
+
+(l/defschema raft.sm/empty-kv [] :any)
+(l/defschema raft.sm/kv-radix [] :nat)
+(l/defschema raft.sm/kv-put? [[cmd :nat]] :bool)
+(l/defschema raft.sm/decode-key [[cmd :nat]] :nat)
+(l/defschema raft.sm/decode-val [[cmd :nat]] :nat)
+(l/defschema raft.sm/apply-kv-cmd [[kv :any] [cmd :nat]] :any)
+(l/defschema raft.core/new-state [[id :i32] [peers [:vec :i32]]] :any)
+(l/defschema raft.metrics/new-metrics [[id :i32]] [:atom [:map :keyword :i32]])
+(l/defschema raft.protocol/empty-pre-vote [] PreVoteState)
+(l/defschema raft.server/default-clock [] :i64)
+(l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts Options]] :any)
+(l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net :any] [opts Options]] StartedServer)
+
+(defn now-ns [] 0)
+(l/defschema now-ns [] :i64)
+(l/defcpp-model "jank.runtime.current_time" now-ns)
+
+(l/defthm a-server-starts-with-what-its-store-has
+  "A new server that is given a store, and no state, goes on with the state in the store."
+  [[w :world] [id :i32] [peers [:vec :i32]] [net :any] [opts Options] [store Store]]
+  (l/given [no-state (= (:state opts) nil)
+            its-store (= (:store opts) store)]
+    (= (l/deref-in (l/after w (server/new-server id peers net opts))
+                   (:state (l/result w (server/new-server id peers net opts))))
+       (l/result w (storage/state store))))
+  {:proof [(l/simp [server/new-server server/first-state no-state its-store storage/state metrics/new-metrics])]})
+
+(l/defmutant a-server-starts-anew
+  "The store was opened, and the server didn't look at it."
+  server/first-state
+  {(storage/state (:store opts)) (core/new-state id peers)}
+  {:noticed-by [a-server-starts-with-what-its-store-has]})

@@ -1,0 +1,70 @@
+(ns raft.sm
+  "What the committed commands do. A store starts as nil, and `apply-command` gives its
+  contents after a command, of the contents before it and the command: `conj` keeps every
+  command, and apply-kv-cmd is a small key-value store. It must be a pure function: every
+  node calls it, and they agree because it gives the same for the same.
+
+  The key-value store's commands are natural numbers:
+    0                  nothing
+    (k + 1) * 1000 + v key k has the value v, below 1000."
+  (:require [raft.core :as core]))
+
+(defn kv-radix []
+  1000)
+
+(defn empty-kv []
+  {})
+
+(defn encode-put [k v]
+  (+ (* (+ k 1) (kv-radix)) v))
+
+(defn kv-put? [cmd]
+  (>= cmd (kv-radix)))
+
+(defn decode-key [cmd]
+  (- (quot cmd (kv-radix)) 1))
+
+(defn decode-val [cmd]
+  (mod cmd (kv-radix)))
+
+(defn apply-kv-cmd [kv cmd]
+  (if (kv-put? cmd)
+    (assoc (or kv (empty-kv)) (decode-key cmd) (decode-val cmd))
+    (or kv (empty-kv))))
+
+(defn replay-kv [cmds]
+  (reduce (fn [kv cmd] (apply-kv-cmd kv cmd)) (empty-kv) cmds))
+
+(defn kv-get [kv k]
+  (get kv k 0))
+
+(defn done?
+  "Whether the store has this request of the client already, or a newer one."
+  [store client-id request-id]
+  (<= request-id (get (:done store) client-id -1)))
+
+(defn apply-entry
+  "The store after the entry `e`. What a client asked is done once, however often it
+  was asked: `:done` has the last request of each client."
+  [apply-command store e]
+  (cond
+    (not (core/client-entry? e))
+    (assoc store :contents (apply-command (:contents store) (:command e)))
+
+    (done? store (:client-id e) (:request-id e))
+    store
+
+    :else
+    (assoc store
+           :contents (apply-command (:contents store) (:command e))
+           :done (assoc (:done store) (:client-id e) (:request-id e)))))
+
+(defn committed-store
+  "The store of a node: its snapshot's, and the committed entries after it."
+  [raft-state apply-command]
+  (core/committed-store raft-state (fn [store e] (apply-entry apply-command store e))))
+
+(defn compact!
+  "The node's state without the log before `index`, a committed entry."
+  [raft-state index apply-command]
+  (core/compact! raft-state index (fn [store e] (apply-entry apply-command store e))))

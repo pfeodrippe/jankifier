@@ -1,0 +1,259 @@
+(ns raft.proof.proofs
+  "Kernel-checked properties of the Raft core functions used by the runtime.
+  These proofs reference raft.core directly; there are no standalone model
+  copies."
+  (:require [jank2lean :as jl]
+            [raft.core]
+            [raft.cluster]
+            [raft.proof.model :refer [ClusterState Message RaftEvent RaftState]]
+            [raft.proof.quorum]
+            [raft.proof.votes]
+            [raft.proof.leader-append :as la]
+            [lean.core :refer [Bool Int32 Nat]]))
+
+;; Live state transitions.
+
+;; Cluster state refactor: typed node lookup over the live cluster functions.
+
+;; Typed live cluster queue.
+
+;; Typed live cluster delivery: a RequestVote through deliver-one grants the
+;; vote and updates the target node.
+
+;; Concrete cluster run: the live message loop elects exactly one leader.
+(defn leader-count-3 [c]
+  (+ (if (= (:role (raft.cluster/node c 1)) :leader) 1 0)
+     (if (= (:role (raft.cluster/node c 2)) :leader) 1 0)
+     (if (= (:role (raft.cluster/node c 3)) :leader) 1 0)))
+(jl/defschema leader-count-3 [[c ClusterState]] :i32)
+
+(defn trace-20 [c]
+  (reduce (fn [c _] (raft.cluster/deliver-one c))
+          c
+          [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]))
+(jl/defschema trace-20 [[c ClusterState]] ClusterState)
+
+;; General leader append-only over the live step function: a leader that stays
+;; leader in the same term only extends its log. The proof is jl data.
+
+(jl/defthm quorum-3
+  (jl/eq (raft.core/quorum [1 2 3]) 2)
+  {:proof [(jl/decide)]})
+
+(jl/defthm quorum-5
+  (jl/eq (raft.core/quorum [1 2 3 4 5]) 3)
+  {:proof [(jl/decide)]})
+
+(jl/defthm member-present
+  (jl/eq (raft.core/member? [1 2 3] 2) true)
+  {:proof [(jl/decide)]})
+
+(jl/defthm member-absent
+  (jl/eq (raft.core/member? [1 2 3] 4) false)
+  {:proof [(jl/decide)]})
+
+(jl/defthm add-vote-idempotent
+  (jl/eq (raft.core/add-vote [1 2] 2) [1 2])
+  {:proof [(jl/decide)]})
+
+(jl/defthm add-vote-new
+  (jl/eq (raft.core/add-vote [1 2] 3) [1 2 3])
+  {:proof [(jl/decide)]})
+
+(jl/defthm distinct-votes
+  (jl/eq (raft.core/distinct-votes [1 1 2 1 2 3]) [1 2 3])
+  {:proof [(jl/decide)]})
+
+(jl/defthm majority-3-distinct
+  (jl/eq (raft.core/majority? [1 2 3] [1 2]) true)
+  {:proof [(jl/decide)]})
+
+(jl/defthm majority-3-duplicate
+  (jl/eq (raft.core/majority? [1 2 3] [1 1]) false)
+  {:proof [(jl/decide)]})
+
+(jl/defthm majority-5-distinct
+  (jl/eq (raft.core/majority? [1 2 3 4 5] [1 2 3]) true)
+  {:proof [(jl/decide)]})
+
+(jl/defthm majority-5-duplicate
+  (jl/eq (raft.core/majority? [1 2 3 4 5] [1 1 1]) false)
+  {:proof [(jl/decide)]})
+
+(jl/defthm majority-5-short
+  (jl/eq (raft.core/majority? [1 2 3 4 5] [1 2]) false)
+  {:proof [(jl/decide)]})
+
+(jl/defthm majority-spec
+  [[peers "List Int32"] [votes "List Int32"]]
+  (jl/iff (jl/eq (raft.core/majority? peers votes) true)
+          (<= (raft.core/quorum peers)
+              (count (raft.core/distinct-votes votes))))
+  {:proof [(jl/unfold raft.core/majority?)
+           (jl/simp)]})
+
+(jl/defthm become-candidate-term
+  [[state RaftState]]
+  (jl/eq (:current-term (raft.core/become-candidate state))
+         (+ (:current-term state) 1))
+  {:proof [(jl/unfold raft.core/become-candidate)
+           (jl/simp)]})
+
+(jl/defthm become-candidate-vote
+  [[state RaftState]]
+  (jl/eq (:voted-for (raft.core/become-candidate state))
+         (:id state))
+  {:proof [(jl/unfold raft.core/become-candidate)
+           (jl/simp)]})
+
+(jl/defthm vote-next-term
+  [[current :nat] [term :nat]]
+  (>= (raft.core/vote-next-term current term) current)
+  {:proof [(jl/unfold raft.core/vote-next-term)
+           (jl/split)
+           (jl/all-goals (jl/omega))]})
+
+(jl/defthm vote-advance-term
+  [[state RaftState] [term :nat]]
+  (jl/eq (:current-term (raft.core/vote-advance-state state term))
+         (raft.core/vote-next-term (:current-term state) term))
+  {:proof [(jl/unfold raft.core/vote-advance-state)
+           (jl/simp)]})
+
+(jl/defthm vote-advance-log
+  [[state RaftState] [term :nat]]
+  (jl/eq (:log (raft.core/vote-advance-state state term))
+         (:log state))
+  {:proof [(jl/unfold raft.core/vote-advance-state)
+           (jl/simp)]})
+
+(jl/defthm request-vote-term
+  [[state RaftState] [msg Message]]
+  (>= (:current-term (raft.core/request-vote-state state msg))
+      (:current-term state))
+  {:proof [(jl/unfold raft.core/request-vote-state)
+           (jl/then (jl/if [h (raft.core/vote-grant-condition? state msg)])
+                    [(jl/unfold raft.core/vote-advance-state
+                                raft.core/vote-next-term)
+                     (jl/simp)
+                     (jl/split)
+                     (jl/all-goals (jl/omega))])]})
+
+(jl/defthm append-command-term
+  [[state RaftState] [command :any]]
+  (>= (:current-term (raft.core/append-command state command))
+      (:current-term state))
+  {:proof [(jl/unfold raft.core/append-command raft.core/advance-commit raft.core/advance-commit-to)
+           (jl/simp)]})
+
+(jl/defthm append-entries-term
+  [[state RaftState] [msg Message]]
+  (>= (:current-term (raft.core/append-entries-state state msg))
+      (:current-term state))
+  {:proof [(jl/unfold raft.core/append-entries-state)
+           (jl/simp)
+           (jl/split)
+           (jl/all-goals (jl/omega))]})
+
+(jl/defthm vote-response-term
+  [[state RaftState] [term :nat] [granted :bool] [from :i32]]
+  (>= (:current-term (raft.core/vote-response-state state term granted from))
+      (:current-term state))
+  {:proof [(jl/unfold raft.core/vote-response-state
+                      raft.core/become-leader)
+           (jl/simp)]})
+
+(jl/defthm append-response-term
+  [[state RaftState] [term :nat] [success :bool] [from :i32] [match-index :i32]]
+  (>= (:current-term (raft.core/append-response-state state term success from match-index))
+      (:current-term state))
+  {:proof [(jl/unfold raft.core/append-response-state
+                      raft.core/advance-commit
+                      raft.core/advance-commit-to)
+           (jl/simp)
+           (jl/split)
+           (jl/all-goals (jl/omega))]})
+
+(jl/defthm commit-index-next
+  [[commit :i32] [current-term :nat] [candidate :i32] [candidate-term :nat]]
+  (>= (raft.core/commit-index-next commit current-term candidate candidate-term)
+      commit)
+  {:proof [(jl/unfold raft.core/commit-index-next)
+           (jl/simp)]})
+
+(jl/defthm advance-commit
+  [[state RaftState] [candidate :i32]]
+  (>= (:commit-index (raft.core/advance-commit-to state candidate))
+      (:commit-index state))
+  {:proof [(jl/unfold raft.core/advance-commit-to
+                      raft.core/commit-index-next)
+           (jl/simp)]})
+
+(jl/defthm step-term
+  [[state RaftState] [event RaftEvent]]
+  (>= (:current-term (raft.core/step state event))
+      (:current-term state))
+  {:proof [(jl/unfold raft.core/step)
+           (jl/simp)]})
+
+(jl/defthm cluster-new-node-1
+  (jl/eq (:id (raft.cluster/node (raft.cluster/new-cluster [1 2 3]) 1)) 1)
+  {:proof [(jl/decide)]})
+
+(jl/defthm cluster-new-node-2
+  (jl/eq (:id (raft.cluster/node (raft.cluster/new-cluster [1 2 3]) 2)) 2)
+  {:proof [(jl/decide)]})
+
+(jl/defthm cluster-set-node
+  (jl/eq (:id (raft.cluster/node
+                (raft.cluster/set-node
+                  (raft.cluster/new-cluster [1 2 3])
+                  1
+                  (raft.core/new-state 1 [1 2 3]))
+                1))
+         1)
+  {:proof [(jl/decide)]})
+
+(jl/defthm cluster-enqueue-count
+  [[c ClusterState] [msg Message]]
+  (jl/eq (count (:messages (raft.cluster/enqueue c msg)))
+         (+ (count (:messages c)) 1))
+  {:proof [(jl/unfold raft.cluster/enqueue)
+           (jl/simp)]})
+
+(jl/defthm cluster-enqueue-nodes
+  [[c ClusterState] [msg Message]]
+  (jl/eq (:nodes (raft.cluster/enqueue c msg)) (:nodes c))
+  {:proof [(jl/unfold raft.cluster/enqueue)
+           (jl/simp)]})
+
+(jl/defthm cluster-deliver-vote
+  (jl/eq (:voted-for
+           (raft.cluster/node
+             (raft.cluster/deliver-one
+               (raft.cluster/enqueue
+                 (raft.cluster/new-cluster [1 2 3])
+                 (raft.core/vote-request 2 1 1 2 0 0)))
+             1))
+         2)
+  {:proof [(jl/rfl)]})
+
+(jl/defthm cluster-run-season
+  (jl/eq (leader-count-3
+           (trace-20
+             (raft.cluster/start-election
+               (raft.cluster/new-cluster [1 2 3]) 1)))
+         1)
+  {:proof [(jl/rfl)]})
+
+(jl/defthm step-leader-append
+  (jl/forall [state RaftState event RaftEvent]
+  (jl/implies (jl/eq (:role state) :leader)
+    (jl/implies (jl/eq (:role (raft.core/step state event)) :leader)
+      (jl/implies
+        (jl/eq (:current-term (raft.core/step state event))
+               (:current-term state))
+        (jl/exists [suffix "List Entry"]
+          (jl/eq (:log (raft.core/step state event))
+                 (into (:log state) suffix)))))))
+  {:proof [(la/leader-append-proof)]})

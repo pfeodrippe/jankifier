@@ -1,0 +1,466 @@
+(ns raft.server
+  (:refer-clojure :exclude [run!])
+  (:require [raft.core :as core]
+            [raft.cluster :as cluster]
+            [raft.protocol :as protocol]
+            [raft.ops :as ops]
+            [raft.metrics :as metrics]
+            [raft.sm :as sm]
+            [raft.transport :as transport]
+            [raft.storage :as storage]))
+
+(defn default-clock []
+  (quot (cpp/jank.runtime.current_time) 1000000))
+
+(defn first-state
+  "What node `id` goes on with: the state in `opts`, the one its store holds, or none."
+  [id peers opts]
+  (cond
+    (:state opts) (:state opts)
+    (:store opts) (storage/state (:store opts))
+    :else (core/new-state id peers)))
+
+(defn new-server
+  "Node `id` of `peers`, on the network `net`. With a :store (raft.storage/open!) in
+  `opts` it goes on where it stopped; without one it forgets all when it stops. What the
+  commands do is :apply (raft.sm), the small key-value store if there is none."
+  [id peers net opts]
+  (let [clock (or (:clock opts) default-clock)
+        timeout (or (:election-timeout opts) (+ 150 (mod (+ (* 37 id) (clock)) 100)))]
+    {:id id
+     :peers (vec peers)
+     :net net
+     :clock clock
+     :store (:store opts)
+     :apply (or (:apply opts) sm/apply-kv-cmd)
+     :alive (atom true)
+     :state (atom (first-state id peers opts))
+     :pre-vote (atom (protocol/empty-pre-vote))
+     :learners (atom (vec (or (:learners opts) [])))
+     :asked (atom {})
+     :metrics (metrics/new-metrics id)
+     :election-deadline (atom (+' (clock) timeout))
+     :election-timeout timeout
+     ;; for a node that doesn't lead: when it may ask the next time to be elected
+     :next-heartbeat (atom (clock))}))
+
+(defn persist!
+  "The server's state is on the disk when this returns."
+  [server]
+  (when-let [store (:store server)]
+    (when (storage/save! store (core/restarted (deref (:state server))))
+      (metrics/inc-counter! (:metrics server) :wal-fsyncs)))
+  nil)
+
+(defn send! [server to msg]
+  (metrics/inc-counter! (:metrics server) :rpcs-sent)
+  (transport/send! (:net server) (:id server) to msg)
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Entries for a peer: some at a time, and the next when it answered
+;; ---------------------------------------------------------------------------
+
+(defn answer-ms
+  "How long a peer may take to answer before it is sent the same entries again."
+  []
+  300)
+
+(defn owes-answer?
+  "Whether `peer` was sent entries lately and didn't answer yet."
+  [server peer]
+  (let [asked (get (deref (:asked server)) peer)]
+    (and (some? asked) (< ((:clock server)) (:until asked)))))
+
+(defn room
+  "How many bytes of entries `peer` may get now."
+  [server peer]
+  (if (owes-answer? server peer) 0 (cluster/max-room)))
+
+(defn note-asked!
+  "Remember that `peer` has to answer for the entries of `msg`."
+  [server peer msg]
+  (when (seq (:entries msg))
+    (swap! (:asked server) assoc peer {:up-to (core/last-new-index msg)
+                                       :until (+' ((:clock server)) (answer-ms))}))
+  nil)
+
+(defn note-answer!
+  "A peer answered. It may get more, when it was about all that it was sent or a refusal."
+  [server msg]
+  (let [peer (:from msg)
+        asked (get (deref (:asked server)) peer)]
+    (when (and (some? asked)
+               (or (not (:success msg)) (>= (:match-index msg) (:up-to asked))))
+      (swap! (:asked server) dissoc peer))
+    nil))
+
+(defn send-entries!
+  "Send `peer` what comes next for it of the log of the leader `s`."
+  [server s peer]
+  (let [msg (cluster/replicate-msg s peer (room server peer))]
+    (note-asked! server peer msg)
+    (send! server peer msg)))
+
+(defn broadcast-vote! [server]
+  (let [s (deref (:state server))
+        peers (remove (fn [p] (= p (:id server))) (:peers s))
+        msgs (map (fn [p] (cluster/request-vote-msg s p)) peers)]
+    (doseq [msg msgs] (send! server (:to msg) msg))))
+
+(defn broadcast-pre-vote! [server]
+  (let [s (deref (:state server))
+        peers (remove (fn [p] (= p (:id server))) (:peers s))
+        msgs (map (fn [p] (protocol/pre-vote-request s p)) peers)]
+    (doseq [msg msgs] (send! server (:to msg) msg))))
+
+(defn should-reset-deadline?
+  "Raft §5.2 (Bug #22 fix): only a current-or-newer-term leader's AppendEntries
+  or InstallSnapshot may reset our election timer; stale-term messages never
+  starve elections."
+  [old-term msg-term]
+  (>= msg-term old-term))
+
+(defn became-leader?
+  "Bug #23 fix: true iff a RequestVoteResponse transitioned the node from a
+  non-leader role into :leader (preventing duplicate vote re-broadcasts)."
+  [old-role new-role]
+  (and (not= old-role :leader)
+       (= new-role :leader)))
+
+(defn broadcast-learners!
+  "Replicate log/snapshot entries to all non-voting learners of a leader."
+  [server]
+  (let [s (deref (:state server))]
+    (when (and (= (:role s) :leader) (:learners server))
+      (doseq [l (deref (:learners server))]
+        (when (and (not= l (:id server))
+                   (not (core/member? (:peers s) l)))
+          (send-entries! server s l)))))
+  nil)
+
+(defn broadcast-append! [server]
+  (let [s (deref (:state server))]
+    (doseq [p (:peers s)]
+      (when (not= p (:id server))
+        (send-entries! server s p)))))
+
+;; Every state change is persisted before any message that depends on it
+;; leaves the node (Raft's "persist before responding"). Sending first let a
+;; crash between the send and the fsync forget a granted vote, so a restarted
+;; node could vote twice in one term and elect two leaders (R1).
+
+(defn start-election! [server now]
+  (let [s (deref (:state server))]
+    (when (core/member? (:peers s) (:id s))
+      (swap! (:state server) core/start-election)
+      (reset! (:election-deadline server) (+' now (:election-timeout server)))
+      (persist! server)
+      (if (= (:role (deref (:state server))) :leader)
+        (broadcast-append! server)
+        (broadcast-vote! server))))
+  nil)
+
+(defn reset-deadline! [server]
+  (reset! (:election-deadline server)
+          (+' ((:clock server)) (:election-timeout server))))
+
+(defn sends-more?
+  "Whether the leader goes on at once, after the answer `msg` made `s` of its state `old`:
+  with earlier entries when the follower lacks some (core/append-response-state backed
+  off), or with those that came after what it has now, when there is `room` for them."
+  [old s msg room]
+  (let [next (core/next-index s (:from msg))]
+    (and (= (:role s) :leader)
+         (or (< next (core/next-index old (:from msg)))
+             (and (:success msg) (pos? room) (<= next (core/last-index (:log s))))))))
+
+(defn handle! [server msg]
+  (let [state (:state server)]
+    (case (:type msg)
+      :request-vote
+      (let [r (core/handle-request-vote (deref state) msg)]
+        (reset! state (:state r))
+        ;; Only a granted vote defers our own election (R8): a denied stale
+        ;; candidate must not keep us from timing out.
+        (when (:granted (:reply r))
+          (reset-deadline! server))
+        (persist! server)
+        (send! server (:from msg) (:reply r)))
+
+      :request-vote-response
+      (let [old (deref state)
+            s (core/handle-vote-response old msg)]
+        (reset! state s)
+        (persist! server)
+        (when (became-leader? (:role old) (:role s))
+          (broadcast-append! server)))
+
+      :append-entries
+      (let [old (deref state)
+            r (core/handle-append-entries old msg)]
+        (reset! state (:state r))
+        (when (should-reset-deadline? (:current-term old) (:term msg))
+          (reset-deadline! server))
+        (persist! server)
+        (send! server (:from msg) (:reply r)))
+
+      :append-entries-response
+      (let [old (deref state)
+            s (core/handle-append-response old msg)
+            peer (:from msg)]
+        (reset! state s)
+        (persist! server)
+        (note-answer! server msg)
+        (when (sends-more? old s msg (room server peer))
+          (send-entries! server s peer)))
+
+      :install-snapshot
+      (let [old (deref state)
+            r (core/handle-install-snapshot old msg)]
+        (reset! state (:state r))
+        (when (should-reset-deadline? (:current-term old) (:term msg))
+          (reset-deadline! server))
+        (persist! server)
+        (send! server (:from msg) (:reply r)))
+
+      nil)
+    nil))
+
+(defn stop! [server]
+  (reset! (:alive server) false)
+  nil)
+
+(defn alive? [server]
+  (deref (:alive server)))
+
+(defn hears-leader?
+  "Whether this node heard a leader lately, or somebody who may become one."
+  [server]
+  (< ((:clock server)) (deref (:election-deadline server))))
+
+(defn start-pre-election!
+  "Ask the others whether they'd elect this node (PreVote, Ongaro PhD 9.6). It changes nothing
+  for them. So one that was cut off, or stopped for a while, doesn't disturb a leader that
+  they hear. A node that is alone elects itself."
+  [server]
+  (when (alive? server)
+    (metrics/inc-counter! (:metrics server) :elections-started)
+    (let [s (deref (:state server))
+          pv (protocol/start-pre-vote s)]
+      (reset! (:pre-vote server) pv)
+      (when (:active pv)
+        (if (protocol/pre-vote-won? s pv)
+          (start-election! server ((:clock server)))
+          (broadcast-pre-vote! server)))))
+  nil)
+
+(defn tick-at!
+  "The server's timers at time now: a leader sends AppendEntries to its peers
+  when a heartbeat is due; any other node asks to be elected when its deadline
+  passed, and again until it is, or until it hears a leader."
+  [server now]
+  (let [s (deref (:state server))]
+    (when (alive? server)
+      (cond
+        (< now (deref (:next-heartbeat server)))
+        nil
+
+        (= (:role s) :leader)
+        (do
+          (reset! (:next-heartbeat server) (+' now 50))
+          (broadcast-append! server))
+
+        (>= now (deref (:election-deadline server)))
+        (do
+          (reset! (:next-heartbeat server) (+' now 50))
+          (start-pre-election! server))
+
+        :else nil))
+    nil))
+
+(defn tick! [server]
+  (let [now ((:clock server))
+        was-due (and (alive? server)
+                     (= (:role (deref (:state server))) :leader)
+                     (>= now (deref (:next-heartbeat server))))]
+    (tick-at! server now)
+    (when was-due
+      (broadcast-learners! server))))
+
+(defn answer-pre-vote!
+  "Tell whether this node would vote for the one that asks. Not while it hears a leader."
+  [server msg]
+  (let [s (deref (:state server))]
+    (send! server (:from msg)
+           (if (hears-leader? server)
+             (protocol/reply-pre-vote (:id s) (:from msg) (:current-term s) false)
+             (:reply (protocol/handle-pre-vote s msg))))))
+
+(defn handle-ext! [server msg]
+  (case (:type msg)
+    :pre-vote
+    (answer-pre-vote! server msg)
+
+    :pre-vote-response
+    (let [s (deref (:state server))
+          pv (protocol/record-pre-vote s (deref (:pre-vote server)) msg)]
+      (reset! (:pre-vote server) pv)
+      (when (protocol/pre-vote-won? s pv)
+        (reset! (:pre-vote server) (protocol/empty-pre-vote))
+        (start-election! server ((:clock server)))))
+
+    :timeout-now
+    (let [old (deref (:state server))]
+      (when (ops/timeout-now-accepted? old msg)
+        (let [s2 (ops/handle-timeout-now old msg)]
+          (reset! (:state server) s2)
+          (reset-deadline! server)
+          (persist! server)
+          (if (= (:role s2) :leader)
+            (broadcast-append! server)
+            (broadcast-vote! server)))))
+
+    (handle! server msg))
+  nil)
+
+(defn receive! [server]
+  (let [msgs (transport/take! (:net server) (:id server))]
+    (when (alive? server)
+      (doseq [msg msgs]
+        (metrics/inc-counter! (:metrics server) :rpcs-received)
+        (handle-ext! server msg)))
+    (count msgs)))
+
+(defn run! [server steps]
+  (loop [i 0]
+    (when (< i steps)
+      (tick! server)
+      (receive! server)
+      (recur (inc i)))))
+
+(defn submit-client! [server client-id request-id command]
+  (let [s (deref (:state server))]
+    (if (= (:role s) :leader)
+      (do
+        (when (core/new-client-request? s client-id request-id)
+          (reset! (:state server) (core/append-client-entry s client-id request-id command))
+          (persist! server)
+          (broadcast-append! server))
+        true)
+      false)))
+
+(defn contents
+  "What the committed commands made of this node's store."
+  [server]
+  (:contents (sm/committed-store (deref (:state server)) (:apply server))))
+
+(defn client-done?
+  "Whether this request of the client, or a newer one, is committed as far as this node
+  knows. A client asks one thing at a time."
+  [server client-id request-id]
+  (sm/done? (sm/committed-store (deref (:state server)) (:apply server))
+            client-id request-id))
+
+(defn submit-batch!
+  "Have a leader put `commands` at the end of its log, in one write. Another node says false
+  and does nothing."
+  [server commands]
+  (let [s (deref (:state server))]
+    (cond
+      (not= (:role s) :leader) false
+      (empty? commands) true
+      :else (do
+              (reset! (:state server) (core/append-commands s commands))
+              (metrics/inc-counter! (:metrics server) :batches-submitted)
+              (persist! server)
+              (broadcast-append! server)
+              true))))
+
+(defn submit! [server command]
+  (submit-batch! server [command]))
+
+(defn compact! [server index]
+  (reset! (:state server) (sm/compact! (deref (:state server)) index (:apply server)))
+  (persist! server)
+  nil)
+
+(defn add-peer! [server peer]
+  (let [s (deref (:state server))]
+    (if (core/can-add-peer? s peer)
+      (do
+        (reset! (:state server) (core/append-add-peer s peer))
+        (persist! server)
+        (broadcast-append! server)
+        true)
+      false)))
+
+(defn remove-peer! [server peer]
+  (let [s (deref (:state server))]
+    (if (core/can-remove-peer? s peer)
+      (do
+        (reset! (:state server) (core/append-remove-peer s peer))
+        (persist! server)
+        (broadcast-append! server)
+        true)
+      false)))
+
+(defn membership [server]
+  (core/membership (deref (:state server))))
+
+(defn leader? [server]
+  (= (:role (deref (:state server))) :leader))
+
+(defn read-index [server acks]
+  (protocol/confirm-read-index (deref (:state server)) acks))
+
+(defn transfer-leadership! [server target]
+  (let [s (deref (:state server))]
+    (if (and (alive? server) (ops/can-transfer-leadership? s target))
+      (do
+        (metrics/inc-counter! (:metrics server) :transfers-started)
+        (send! server target (ops/timeout-now-msg s target))
+        true)
+      false)))
+
+(defn add-learner! [server peer]
+  (if (alive? server)
+    (let [s (deref (:state server))
+          ls (ops/add-learner s (deref (:learners server)) peer)]
+      (reset! (:learners server) ls)
+      ls)
+    (deref (:learners server))))
+
+(defn promote-learner! [server peer]
+  (if (alive? server)
+    (let [r (ops/promote-learner (deref (:state server)) (deref (:learners server)) peer)]
+      (when (:promoted r)
+        (reset! (:state server) (:state r))
+        (reset! (:learners server) (:learners r))
+        (persist! server)
+        (broadcast-append! server)
+        (broadcast-learners! server))
+      (:promoted r))
+    false))
+
+(defn metrics-prometheus [server]
+  (metrics/render-prometheus server))
+
+(defn behind?
+  "Whether the log has no longer all that comes after the entry `index`. Whoever did only
+  the entries up to `index` has to get what the others made of it from another node."
+  [server index]
+  (< index (:snapshot-index (deref (:state server)))))
+
+(defn committed-after
+  "The committed entries after `index`, in order: what is next for whoever did all up to
+  `index` and isn't behind?."
+  [server index]
+  (let [s (deref (:state server))]
+    (filterv (fn [e] (and (> (:index e) index) (<= (:index e) (:commit-index s))))
+             (:log s))))
+
+(defn committed-commands
+  "The commands that this node committed after its snapshot."
+  [server]
+  (map :command (core/commands-after-snapshot (deref (:state server)))))

@@ -1,0 +1,243 @@
+(ns raft.cluster
+  (:require [raft.bin :as bin]
+            [raft.core :as core]))
+
+(defn empty-nodes []
+  {})
+
+(defn node-at [nodes id]
+  (get nodes id (core/new-state id [id])))
+
+(defn set-node-at [nodes id state]
+  (assoc nodes id state))
+
+(defn new-cluster [ids]
+  {:nodes (reduce (fn [m id] (assoc m id (core/new-state id ids)))
+                  (empty-nodes)
+                  ids)
+   :messages []
+   :down []
+   :events []
+   :vote-log []})
+
+(defn node [cluster id]
+  (node-at (:nodes cluster) id))
+
+(defn set-node [cluster id state]
+  (assoc cluster :nodes (set-node-at (:nodes cluster) id state)))
+
+(defn node-down? [cluster id]
+  (reduce (fn [acc x] (or acc (= x id))) false (:down cluster)))
+
+(defn enqueue [cluster msg]
+  (assoc cluster :messages (conj (:messages cluster) msg)))
+
+(defn vote [term voter candidate]
+  {:term term :voter voter :candidate candidate})
+
+(defn record-vote [cluster term voter candidate]
+  (assoc cluster :vote-log
+         (conj (:vote-log cluster) (vote term voter candidate))))
+
+(defn enqueue-all [cluster msgs]
+  (reduce enqueue cluster msgs))
+
+(defn request-vote-msg [state peer]
+  (core/vote-request (:id state) peer
+                     (:current-term state)
+                     (:id state)
+                     (core/last-index (:log state))
+                     (core/last-term (:log state))))
+
+(defn max-room
+  "How many bytes of entries one message may have before the last of them. A frame has at
+  most 4 MiB (raft.wire), so a command has to stay below 2 MiB."
+  []
+  2097152)
+
+(defn entry-size
+  "How many bytes the entry `e` has in a message."
+  [e]
+  (+ 117 (* 9 (count (:config e))) (count (bin/body-bytes (:command e)))))
+
+(defn take-entry
+  "`taken` with the entry `e` too, unless `e` is before the index `next` or no room is left."
+  [next taken e]
+  (if (or (< (:index e) next) (<= (:room taken) 0))
+    taken
+    {:entries (conj (:entries taken) e)
+     :room (- (:room taken) (entry-size e))}))
+
+(defn entries-for
+  "The entries of `log` from the index `next` on, as long as there is any `room` left."
+  [log next room]
+  (:entries (reduce (fn [taken e] (take-entry next taken e))
+                    {:entries [] :room room}
+                    log)))
+
+(defn append-msg
+  "What `peer` lacks of the leader's log, as much as `room` bytes hold. Without room it only
+  says that the leader is there."
+  [leader peer room]
+  (let [next (core/next-index leader peer)
+        prev (dec next)
+        prev-entry (core/entry-at (:log leader) prev)
+        entries (entries-for (:log leader) next room)]
+    (core/append-request (:id leader) peer
+                         (:current-term leader)
+                         (:id leader)
+                         prev
+                         (:term prev-entry)
+                         entries
+                         (:commit-index leader))))
+
+(defn install-snapshot-msg [leader peer]
+  (let [idx (:snapshot-index leader)]
+    (core/install-snapshot-request (:id leader) peer
+                                   (:current-term leader)
+                                   (:id leader)
+                                   idx
+                                   (:snapshot-term leader)
+                                   (core/entry-at (:log leader) idx)
+                                   (:snapshot-store leader)
+                                   (:snapshot-config leader))))
+
+;; Raft §7: when a peer's next-index falls at or below a compacted leader's
+;; snapshot-index, replicate via InstallSnapshot instead of AppendEntries.
+(defn replicate-msg [leader peer room]
+  (if (and (> (:snapshot-index leader) 0)
+           (<= (core/next-index leader peer) (:snapshot-index leader)))
+    (install-snapshot-msg leader peer)
+    (append-msg leader peer room)))
+
+(defn broadcast-append [cluster leader]
+  (let [peers (filter (fn [p] (not= p (:id leader))) (:peers leader))]
+    (enqueue-all cluster (map (fn [p] (append-msg leader p (max-room))) peers))))
+
+(defn start-election [cluster id]
+  (if (node-down? cluster id)
+    cluster
+    (let [s (core/become-candidate (node cluster id))
+          peers (filter (fn [p] (not= p id)) (:peers s))
+          msgs (map (fn [p] (request-vote-msg s p)) peers)]
+      (enqueue-all (set-node (record-vote cluster
+                                          (:current-term s) (:id s) (:id s))
+                             id s)
+                   msgs))))
+
+(defn deliver-request-vote [cluster msg]
+  (if (node-down? cluster (:to msg))
+    cluster
+    (let [target (node cluster (:to msg))
+          r (core/handle-request-vote target msg)
+          c0 (set-node cluster (:to msg) (:state r))
+          c (if (:granted (:reply r))
+              (record-vote c0 (:term (:reply r))
+                           (:from (:reply r)) (:to (:reply r)))
+              c0)]
+      (enqueue c (:reply r)))))
+
+(defn deliver-vote-response [cluster msg]
+  (if (node-down? cluster (:to msg))
+    cluster
+    (let [target (node cluster (:to msg))
+          s (core/handle-vote-response target msg)
+          c (set-node cluster (:to msg) s)]
+      (if (= (:role s) :leader)
+        (broadcast-append c s)
+        c))))
+
+(defn deliver-append [cluster msg]
+  (if (node-down? cluster (:to msg))
+    cluster
+    (let [target (node cluster (:to msg))
+          r (core/handle-append-entries target msg)
+          c (set-node cluster (:to msg) (:state r))]
+      (enqueue c (:reply r)))))
+
+(defn append-response-advance? [s msg]
+  (let [match (get (:match s) (:from msg) 0)
+        last (core/last-index (:log s))]
+    (and (= (:role s) :leader)
+         (:success msg)
+         (< match last))))
+
+;; After a node in state `before` handles an append response msg (and is in
+;; state `after`), it sends the peer AppendEntries again: the peer took
+;; entries and there are more, or it rejected them and the leader backed off.
+(defn append-response-send? [before after msg]
+  (let [peer (:from msg)]
+    (or (append-response-advance? after msg)
+        (and (= (:role after) :leader)
+             (< (core/next-index after peer) (core/next-index before peer))))))
+
+(defn deliver-append-response [cluster msg]
+  (if (node-down? cluster (:to msg))
+    cluster
+    (let [target (node cluster (:to msg))
+          s (core/handle-append-response target msg)
+          c (set-node cluster (:to msg) s)]
+      (if (append-response-send? target s msg)
+        (enqueue c (append-msg s (:from msg) (max-room)))
+        c))))
+
+(defn deliver-one [cluster]
+  (let [msgs (:messages cluster)]
+    (if (empty? msgs)
+      cluster
+      (let [msg (first msgs)
+            rest (vec (rest msgs))
+            c (assoc cluster
+                     :messages rest
+                     :events (conj (:events cluster) msg))]
+        (if (= (:type msg) :request-vote)
+          (deliver-request-vote c msg)
+          (if (= (:type msg) :request-vote-response)
+            (deliver-vote-response c msg)
+            (if (= (:type msg) :append-entries)
+              (deliver-append c msg)
+              (if (= (:type msg) :append-entries-response)
+                (deliver-append-response c msg)
+                c))))))))
+
+(defn empty-messages? [ms]
+  (empty? ms))
+
+(defn no-messages? [cluster]
+  (empty-messages? (:messages cluster)))
+
+(defn run-fuel [cluster n]
+  (if (or (zero? n) (no-messages? cluster))
+    cluster
+    (run-fuel (deliver-one cluster) (dec n))))
+
+(defn run [cluster]
+  (run-fuel cluster 1000))
+
+(defn leaders [cluster]
+  (filter (fn [id]
+            (and (not (node-down? cluster id))
+                 (= (:role (node cluster id)) :leader)))
+          (keys (:nodes cluster))))
+
+(defn leader [cluster]
+  (first (leaders cluster)))
+
+(defn elect! [cluster id]
+  (run (start-election cluster id)))
+
+(defn replicate! [cluster command]
+  (let [leader-id (first (leaders cluster))
+        leader (node cluster leader-id)
+        s (core/append-command leader command)
+        c (run (broadcast-append (set-node cluster leader-id s) s))
+        leader (node c leader-id)]
+    (run (broadcast-append c leader))))
+
+(defn log-commands [cluster id]
+  (map :command (rest (:log (node cluster id)))))
+
+(defn committed-commands
+  "The commands that node `id` committed after its snapshot."
+  [cluster id]
+  (map :command (core/commands-after-snapshot (node cluster id))))

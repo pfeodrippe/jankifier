@@ -1,0 +1,141 @@
+(ns raft.http-obs
+  "Non-blocking HTTP/1.1 observability server for Raft nodes:
+  - GET /metrics  -> Prometheus exposition format (raft.metrics/render-prometheus)
+  - GET /healthz  -> 200 OK when server alive, 503 when stopped
+  - GET /readyz   -> 200 OK when alive and active cluster member, 503 otherwise
+  100% pure hot-reloadable jank on top of raft.tcp (zero C++)."
+  (:require [clojure.string :as str]
+            [raft.core :as core]
+            [raft.tcp :as tcp]
+            [raft.server :as server]
+            [raft.metrics :as metrics]))
+
+;; Defined in raft.tcp: declared here too, since each module compiles on its own ahead of time.
+(cpp/raw "#include <jank/runtime/object.hpp>
+extern \"C\" long raft_tcp_raw_close(long fd);
+extern \"C\" jank::runtime::object_ref raft_tcp_raw_recv(long fd);
+extern \"C\" long raft_tcp_raw_recv_status();")
+
+;; ---------------------------------------------------------------------------
+;; Pure, Lean-proved HTTP/1.1 Request Routing & Response Framing
+;; ---------------------------------------------------------------------------
+
+(defn http-route-decision
+  "Pure HTTP router for observability endpoints:
+   - Non-GET methods -> 405
+   - GET /metrics -> 200 :metrics
+   - GET /healthz -> 200 if alive else 503
+   - GET /readyz  -> 200 if alive and cluster member else 503
+   - Any other path -> 404"
+  [method path alive? is-member?]
+  (cond
+    (not= method "GET")
+    {:status 405 :reason "Method Not Allowed" :kind :method-not-allowed}
+
+    (= path "/metrics")
+    {:status 200 :reason "OK" :kind :metrics}
+
+    (= path "/healthz")
+    (if alive?
+      {:status 200 :reason "OK" :kind :healthz}
+      {:status 503 :reason "Service Unavailable" :kind :healthz})
+
+    (= path "/readyz")
+    (if (and alive? is-member?)
+      {:status 200 :reason "OK" :kind :readyz}
+      {:status 503 :reason "Service Unavailable" :kind :readyz})
+
+    :else
+    {:status 404 :reason "Not Found" :kind :not-found}))
+
+(defn content-type-for-kind [kind]
+  (cond
+    (= kind :metrics) "text/plain; version=0.0.4; charset=utf-8"
+    (= kind :healthz) "application/json"
+    (= kind :readyz) "application/json"
+    :else "text/plain"))
+
+(defn parse-http-request-line
+  "Extract `{:method :path}` from the request line of an HTTP/1.1 request."
+  [raw]
+  (let [lines (str/split-lines raw)
+        line (if (> (count lines) 0) (nth lines 0) "")
+        parts (str/split line #" ")]
+    (if (>= (count parts) 2)
+      {:method (nth parts 0) :path (nth parts 1)}
+      {:method "" :path ""})))
+
+(defn format-http-response [status reason content-type body]
+  (str "HTTP/1.1 " status " " reason "\r\n"
+       "Content-Type: " content-type "\r\n"
+       "Content-Length: " (count body) "\r\n"
+       "Connection: close\r\n"
+       "\r\n"
+       body))
+
+(defn render-http-response
+  "Generate the full HTTP/1.1 wire response for a raw request against `srv`."
+  [raw srv]
+  (let [req (parse-http-request-line raw)
+        alive? (server/alive? srv)
+        s (deref (:state srv))
+        is-member? (core/member? (:peers s) (:id s))
+        route (http-route-decision (:method req) (:path req) alive? is-member?)
+        kind (:kind route)
+        ctype (content-type-for-kind kind)
+        body (cond
+               (= kind :metrics) (metrics/render-prometheus srv)
+               (= kind :healthz) (if alive? "{\"status\":\"ok\"}\n" "{\"status\":\"stopped\"}\n")
+               (= kind :readyz) (if (and alive? is-member?)
+                                  (str "{\"ready\":true,\"term\":" (:current-term s)
+                                       ",\"commit\":" (:commit-index s) "}\n")
+                                  "{\"ready\":false}\n")
+               (= kind :method-not-allowed) "method not allowed\n"
+               :else "not found\n")]
+    (format-http-response (:status route) (:reason route) ctype body)))
+
+;; ---------------------------------------------------------------------------
+;; Live Non-Blocking HTTP Server on raft.tcp
+;; ---------------------------------------------------------------------------
+
+(defn start-http-server! [port]
+  (let [lfd (tcp/listen! port)]
+    (when (neg? lfd)
+      (throw (ex-info (str "raft http-obs listen failed on port " port) {:port port :rc lfd})))
+    {:port port :listener lfd :clients (atom [])}))
+
+(defn poll-http-server! [http-srv srv]
+  (let [lfd (:listener http-srv)
+        c-atom (:clients http-srv)]
+    (loop [rem 64]
+      (when (> rem 0)
+        (let [cfd (tcp/accept! lfd)]
+          (when (> cfd 0)
+            (swap! c-atom (fn [cs] (conj cs cfd)))
+            (recur (dec rem))))))
+    (let [cur (deref c-atom)
+          kept (reduce (fn [acc cfd]
+                         (let [chunk (cpp/raft_tcp_raw_recv cfd)
+                               st (cpp/raft_tcp_raw_recv_status)]
+                           (cond
+                             (> (count chunk) 0)
+                             (let [resp (render-http-response chunk srv)]
+                               (tcp/send-all-bounded! cfd resp)
+                               (cpp/raft_tcp_raw_close cfd)
+                               acc)
+
+                             (< st 0)
+                             (do (cpp/raft_tcp_raw_close cfd) acc)
+
+                             :else
+                             (conj acc cfd))))
+                       []
+                       cur)]
+      (reset! c-atom kept)
+      (count cur))))
+
+(defn close-http-server! [http-srv]
+  (let [c-atom (:clients http-srv)
+        _ (reduce (fn [_ cfd] (cpp/raft_tcp_raw_close cfd)) 0 (deref c-atom))]
+    (reset! c-atom [])
+    (tcp/close! (:listener http-srv))))

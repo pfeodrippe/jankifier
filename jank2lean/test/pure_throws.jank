@@ -1,0 +1,122 @@
+;; Functions that touch no state and call one that may throw.
+(ns pure-throws
+  "A call that throws ends its caller, wherever the call stands. The model says so, or refuses
+  the code: it never goes on as if the call had returned."
+  (:require [jank2lean :as l]))
+
+(defn small! [x] (if (< 10 x) (throw (ex-info "too big" {})) x))
+(l/defschema small! [[x :i64]] :i64)
+
+;; ---------------------------------------------------------------------------
+;; A call that is there only for its check
+;; ---------------------------------------------------------------------------
+
+(defn checked [x] (small! x) x)
+(l/defschema checked [[x :i64]] :i64)
+
+(l/defthm a-check-can-stop-its-caller []
+  (not (l/exception-is-ok (checked 11)))
+  {:effects #{:throw :uncaught} :proof [(l/simp [checked small!])]})
+
+(l/defthm a-check-that-passes-changes-nothing [[x :i64]]
+  (l/given [fits (<= x 10)]
+    (and (l/exception-is-ok (checked x))
+         (= (l/exception-value (checked x) 0) x)))
+  {:effects #{:throw :uncaught}
+   :proof [(l/have not-big (not (< 10 x)) :by [l/omega])
+           (l/simp [checked small! not-big])]})
+
+(l/defthm a-check-is-never-forgotten [[x :i64]]
+  (= (checked x) x)
+  {:effects #{:throw :uncaught} :expect :type-error :proof [(l/simp [checked])]})
+
+;; ---------------------------------------------------------------------------
+;; Its value is used: in an argument, a let, a condition, a case, a caller's caller
+;; ---------------------------------------------------------------------------
+
+(defn is-one? [x] (= 1 (small! x)))
+(l/defschema is-one? [[x :i64]] :bool)
+
+(l/defthm in-an-argument []
+  (and (= (l/exception-value (is-one? 1) false) true)
+       (= (l/exception-value (is-one? 2) true) false)
+       (not (l/exception-is-ok (is-one? 11))))
+  {:effects #{:throw :uncaught} :proof [(l/simp [is-one? small!])]})
+
+(defn twice-small [x] (let [y (small! x) z (small! (+' y 5))] (+' y z)))
+(l/defschema twice-small [[x :i64]] :i64)
+
+(l/defthm in-a-let []
+  (and (= (l/exception-value (twice-small 3) 0) 11)
+       (not (l/exception-is-ok (twice-small 6)))
+       (not (l/exception-is-ok (twice-small 11))))
+  {:effects #{:throw :uncaught} :proof [(l/simp [twice-small small!])]})
+
+(defn small-or-not [x] (if (< 5 (small! x)) :more :less))
+(l/defschema small-or-not [[x :i64]] :keyword)
+
+(l/defthm in-a-condition []
+  (and (= (l/exception-value (small-or-not 6) :none) :more)
+       (= (l/exception-value (small-or-not 5) :none) :less)
+       (not (l/exception-is-ok (small-or-not 11))))
+  {:effects #{:throw :uncaught} :proof [(l/simp [small-or-not small!])]})
+
+(defn both-small [x y]
+  (let [more? (< 5 (small! x))] (and more? (< 5 (small! y)))))
+(l/defschema both-small [[x :i64] [y :i64]] :bool)
+
+(l/defthm in-an-and []
+  (and (= (l/exception-value (both-small 6 7) false) true)
+       (= (l/exception-value (both-small 6 5) true) false)
+       (= (l/exception-value (both-small 5 11) true) false)
+       (not (l/exception-is-ok (both-small 6 11))))
+  {:effects #{:throw :uncaught} :proof [(l/simp [both-small small!])]})
+
+(defn named [x] (case (small! x) 1 :one 2 :two :many))
+(l/defschema named [[x :i64]] :keyword)
+
+(l/defthm in-a-case []
+  (and (= (l/exception-value (named 2) :none) :two)
+       (= (l/exception-value (named 3) :none) :many)
+       (not (l/exception-is-ok (named 11))))
+  {:effects #{:throw :uncaught} :proof [(l/simp [named small!])]})
+
+(defn one-more [x] (inc (twice-small x)))
+(l/defschema one-more [[x :i64]] :i64)
+
+(l/defthm in-the-callers-caller []
+  (and (= (l/exception-value (one-more 3) 0) 12)
+       (not (l/exception-is-ok (one-more 6))))
+  {:effects #{:throw :uncaught} :proof [(l/simp [one-more twice-small small!])]})
+
+;; ---------------------------------------------------------------------------
+;; A function that calls itself
+;; ---------------------------------------------------------------------------
+
+(defn last-small [n] (if (zero? n) (small! 7) (last-small (dec n))))
+(l/defschema last-small [[n :nat]] :i64)
+
+(l/defthm in-a-recursion [[n :nat]]
+  (= (l/exception-value (last-small n) 0) 7)
+  {:effects #{:throw :uncaught}
+   :proof [(l/induction n :ih ih
+             0       [(l/rw [(l/unfold-eq last-small)]) (l/simp [small!])]
+             (inc n) [(l/rw [(l/unfold-eq last-small)]) (l/simp) (l/simp :at ih) (l/exact ih)])]})
+
+;; ---------------------------------------------------------------------------
+;; Where the model has no place for the throw, the code is refused
+;; ---------------------------------------------------------------------------
+
+(defn how-many [xs] (count (map small! xs)))
+(l/defschema how-many [[xs [:vec :i64]]] :i64)
+
+(l/defthm not-as-a-function-value [[xs [:vec :i64]]]
+  (= (how-many xs) (count xs))
+  {:effects #{:throw :uncaught} :expect :soundness :proof [(l/simp [how-many])]})
+
+(defn how-many-more [xs] (count (map (fn [x] (small! x)) xs)))
+(l/defschema how-many-more [[xs [:vec :i64]]] :i64)
+
+(l/defthm not-inside-a-function [[xs [:vec :i64]]]
+  (= (how-many-more xs) (count xs))
+  {:effects #{:throw :uncaught} :expect :unsupported :proof [(l/simp [how-many-more])]})

@@ -1,0 +1,261 @@
+(ns raft.proof.crash
+  "One server that may crash while it handles a message, runs its timer
+  (tick!: a leader's heartbeat, anyone else's election) or takes a
+  client command: after any prefix of its I/O. The server that starts again
+  begins with its last persisted state as raft.core/restarted leaves it, a follower
+  that knows no leader (raft.proof.server-disk: that is what the disk gives back). The
+  server code is raft.server's own; only its I/O is modeled (raft.proof.world)."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.server :as server]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.world :as w :refer [Waits]]))
+
+;; The pre-R1 vote handler: reply, then persist. Every other message is
+;; handled by the real handle!.
+(defn handle-send-first! [srv msg]
+  (if (= (:type msg) :request-vote)
+    (let [state (:state srv)
+          r (core/handle-request-vote (deref state) msg)]
+      (reset! state (:state r))
+      (server/send! srv (:from msg) (:reply r))
+      (server/persist! srv)
+      nil)
+    (server/handle! srv msg)))
+(l/defschema handle-send-first! [[srv raft.proof.world/Server] [msg Message]] :nil)
+
+(l/defstruct-model Handled
+  [[:events [:vec raft.proof.world/WorldEvent]]
+   [:state RaftState]])
+
+(l/defstruct-model Step
+  [[:kind :keyword]          ; :deliver msg, :tick (a leader's heartbeat, or
+                             ; anyone else starts an election),
+                             ; :submit (a client submits a command),
+                             ; :submit-client (deduplicated client request),
+                             ; :submit-batch (raft.proof.node: `commands` at once),
+                             ; :compact (compact committed log up to compact-index),
+                             ; :add-peer (replicated single-server add), or
+                             ; :remove-peer (replicated single-server remove)
+   [:msg Message]
+   [:crash :bool]            ; crash after the first `cut` I/O events
+   [:cut :nat]
+   [:command :any]
+   [:client-id :i32]
+   [:request-id :i32]
+   [:compact-index :i32]
+   [:peer :i32]
+   [:learners [:vec :i32]]   ; :tick and :add-peer: the learners that a leader has
+   [:rooms [:map :i32 :i64]] ; how much each peer may get now of the entries it lacks
+   [:commands [:vec :any]]
+   [:waits Waits]])
+
+;; One action on a server in memory state st: its I/O events and the state it
+;; leaves in memory. old? selects the pre-R1 vote handler.
+(defn act [st step old?]
+  (reset! w/events [])
+  (let [srv (w/model-server st)]
+    (reset! (:rooms srv) (:rooms step))
+    (reset! (:pre-vote srv) (:pre-vote (:waits step)))
+    (reset! (:election-deadline srv) (:deadline (:waits step)))
+    (if (= (:kind step) :tick)
+      ;; The model's clock reads 0 and every deadline in model-server is 0:
+      ;; the timer is due whenever the scheduler picks this action. A node may
+      ;; start an election at any time; raft.proof.node says when it does.
+      (if (= (:role st) :leader)
+        (do (reset! (:learners srv) (:learners step))
+            (server/tick! srv))
+        (server/start-election! srv 0))
+      (if (= (:kind step) :submit)
+        ;; A leader appends the command, persists and replicates it; any
+        ;; other node refuses (submit! answers false, and does nothing).
+        (do (server/submit! srv (:command step)) nil)
+        (if (= (:kind step) :submit-client)
+          ;; Deduplicated client request: a leader appends, persists and
+          ;; replicates it only when it is valid and not yet seen.
+          (do (server/submit-client! srv (:client-id step) (:request-id step) (:command step)) nil)
+          (if (= (:kind step) :compact)
+            ;; Compact committed prefix up to compact-index and persist.
+            (server/compact! srv (:compact-index step))
+            (if (= (:kind step) :add-peer)
+              ;; Replicated single-server add (Ongaro §4.1 + current-term commit guard).
+              ;; One that was a learner until then leaves the others behind.
+              (do (reset! (:learners srv) (:learners step))
+                  (when (server/add-peer! srv (:peer step))
+                    (server/broadcast-learners! srv)))
+              (if (= (:kind step) :remove-peer)
+                ;; Replicated single-server remove (Ongaro §4.1 + current-term commit guard).
+                (do (server/remove-peer! srv (:peer step)) nil)
+                (if old?
+                  (handle-send-first! srv (:msg step))
+                  (server/handle! srv (:msg step)))))))))
+    {:events (deref w/events) :state (deref (:state srv))}))
+(l/defschema act [[st RaftState] [step Step] [old? :bool]] Handled)
+
+(l/defstruct-model Node
+  [[:mem RaftState]          ; the server's memory
+   [:disk RaftState]         ; its last persisted state
+   [:sent [:vec Message]]])  ; every message that left it
+
+(defn disk-step [d ev]
+  (if (= (:kind ev) :persist) (:state ev) d))
+(l/defschema disk-step [[d RaftState] [ev raft.proof.world/WorldEvent]] RaftState)
+
+(defn sent-step [ms ev]
+  (if (= (:kind ev) :send) (into ms (:msgs ev)) ms))
+(l/defschema sent-step [[ms [:vec Message]] [ev raft.proof.world/WorldEvent]] [:vec Message])
+
+;; What the step leaves. A server that crashed in it has only its disk and what it
+;; sent; restart-crashed starts it again.
+(defn node-step [n step old?]
+  (let [h (act (:mem n) step old?)
+        evs (if (:crash step) (vec (take (:cut step) (:events h))) (:events h))
+        disk (reduce disk-step (:disk n) evs)]
+    {:mem (if (:crash step) disk (:state h))
+     :disk disk
+     :sent (reduce sent-step (:sent n) evs)}))
+(l/defschema node-step [[n Node] [step Step] [old? :bool]] Node)
+
+;; The process starts again: its memory is what it reads from its disk. The disk is
+;; only ever read here, so the model keeps it as it is read (restarted twice is
+;; restarted once), and a server's memory is still its disk.
+(defn restart-node [n]
+  (let [st (core/restarted (:disk n))]
+    {:mem st :disk st :sent (:sent n)}))
+(l/defschema restart-node [[n Node]] Node)
+
+(defn restart-crashed [n crash]
+  (if crash (restart-node n) n))
+(l/defschema restart-crashed [[n Node] [crash :bool]] Node)
+
+(defn run-node [st steps old?]
+  (reduce (fn [n step] (restart-crashed (node-step n step old?) (:crash step)))
+          {:mem st :disk st :sent []}
+          steps))
+(l/defschema run-node [[st RaftState] [steps [:vec Step]] [old? :bool]] Node)
+
+(defn appended-entries
+  "The entries of an AppendEntries. No other message has any."
+  [m]
+  (if (= (:type m) :append-entries) (:entries m) []))
+(l/defschema appended-entries [[m Message]] [:vec Entry])
+
+;; The votes a server cast, as the messages carry them: a granted reply
+;; (term, the candidate it goes to), its own request for votes (term, itself),
+;; or AppendEntries, which only a leader sends, and a leader voted for itself
+;; in its term (term, itself).
+(l/defstruct-model CastVote
+  [[:some :bool]
+   [:term :nat]
+   [:candidate :i32]])
+
+(defn vote-of [m]
+  (if (and (= (:type m) :request-vote-response) (:granted m))
+    {:some true :term (:term m) :candidate (:to m)}
+    (if (= (:type m) :request-vote)
+      {:some true :term (:term m) :candidate (:candidate-id m)}
+      (if (or (= (:type m) :append-entries) (= (:type m) :install-snapshot))
+        {:some true :term (:term m) :candidate (:from m)}
+        {:some false :term 0 :candidate 0}))))
+(l/defschema vote-of [[m Message]] CastVote)
+
+(defn votes-agree? [a b]
+  (or (not (:some a)) (not (:some b))
+      (not= (:term a) (:term b))
+      (= (:candidate a) (:candidate b))))
+(l/defschema votes-agree? [[a CastVote] [b CastVote]] :bool)
+
+;; At most one candidate per term among the votes in ms.
+(defn one-vote-per-term? [ms]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b] (and ok2 (votes-agree? (vote-of a) (vote-of b))))
+                            true ms)))
+          true ms))
+(l/defschema one-vote-per-term? [[ms [:vec Message]]] :bool)
+
+;; A candidate or leader voted for itself in its term. Every state the server
+;; reaches from new-state is so.
+(defn self-voted? [st]
+  (or (not (or (= (:role st) :candidate) (= (:role st) :leader)))
+      (and (= (:voted-for st) (:id st)) (> (:current-term st) 0))))
+(l/defschema self-voted? [[st RaftState]] :bool)
+
+;; Crash-safe voting: whatever the node receives, whenever its timer fires or
+;; a client submits, and wherever it crashes, the votes that leave
+;; it name at most one candidate per term. Its own id must be a real one (-1
+;; is "voted for nobody"), and it starts from a state the server can reach.
+(l/defclaim vote-safety [old?]
+  (l/forall [st RaftState steps [:vec Step]]
+    (l/=> (not= (:id st) -1)
+          (self-voted? st)
+          (one-vote-per-term? (:sent (run-node st steps old?))))))
+
+;; Search: a fresh node at term 1 receives vote requests for term 2 from
+;; candidates 2 and 3, and may crash after the first I/O event of the first.
+(def node (core/new-state 1 [1 2 3]))
+
+(defn deliver-step [m crash cut]
+  {:kind :deliver :msg m :crash crash :cut cut :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)})
+
+;; (vote-request from to term candidate-id last-log-index last-log-term)
+(def rv2 (core/vote-request 2 1 2 2 0 0))
+(def rv3 (core/vote-request 3 1 2 3 0 0))
+
+(def search-runs
+  [[(deliver-step rv2 false 0) (deliver-step rv3 false 0)]
+   [(deliver-step rv2 true 0) (deliver-step rv3 false 0)]
+   [(deliver-step rv2 true 1) (deliver-step rv3 false 0)]
+   [(deliver-step rv2 true 2) (deliver-step rv3 false 0)]])
+
+;; A wider search on the real code: every sequence of two actions among vote
+;; requests for term 2 from candidates 2 and 3 and the node's own timer, each with no crash or a crash after 0, 1 or 2 I/O events.
+(def actions
+  (vec (for [a [{:kind :deliver :msg rv2} {:kind :deliver :msg rv3} {:kind :tick :msg rv2}]
+             c [[false 0] [true 0] [true 1] [true 2]]]
+         (assoc a :crash (first c) :cut (second c) :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)))))
+
+(def wide-runs
+  (vec (for [a actions b actions] [a b])))
+
+;; The proof for the real server, over every state, every sequence of
+;; deliveries, timer ticks and client commands, and every crash point,
+;; is raft.proof.crash-safety's crash-vote-safety, of (vote-safety false).
+
+(l/defsearch sending-first-votes-twice
+  "Sending first, a node that crashes after its first I/O event, the vote reply,
+  votes again in the same term: the vote never reached the disk."
+  (vote-safety true)
+  {:in {st [node] steps search-runs}
+   :expect :counterexample
+   :index 2})
+
+(l/defsearch saving-first-votes-once
+  "The real server, on the same runs."
+  (vote-safety false)
+  {:in {st [node] steps search-runs}})
+
+(l/defsearch saving-first-votes-once-wide
+  "The real server, on every run of two actions."
+  (vote-safety false)
+  {:in {st [node] steps wide-runs}
+   :checked 144})
+
+(l/defmutant a-restart-that-forgets-its-vote
+  "The server votes for 2, crashes, and votes for 3 in the same term."
+  core/restarted
+  {(assoc state
+          :commit-index (:snapshot-index state)
+          :role :follower
+          :leader 0
+          :votes []
+          :match (empty-peer-map)
+          :next (empty-peer-map))
+   (assoc state
+          :commit-index (:snapshot-index state)
+          :role :follower
+          :leader 0
+          :votes []
+          :match (empty-peer-map)
+          :next (empty-peer-map)
+          :voted-for -1)}
+  {:noticed-by [saving-first-votes-once saving-first-votes-once-wide]})

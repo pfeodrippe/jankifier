@@ -1,0 +1,151 @@
+(ns raft.proof.application
+  "What a node gives its application: the committed entries that it hasn't done yet, in
+  their order (raft.server/committed-after), unless the node forgot some of them already
+  (raft.server/behind?).
+
+  what-comes-next: whatever the application did, up to some entry of the one history of
+  raft.proof.system-safety, it gets exactly what comes after that in the history. So an
+  application that does all that it gets, in order, has done a beginning of the history,
+  and all nodes' applications the same one.
+
+  a-node-waits-for-each-link: an application that waits on raft.transport/open-links misses
+  no other node that says something."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [raft.core :as core]
+            [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.proof.logmatch-safety :as lm]
+            [raft.proof.model :refer [Entry RaftState]]
+            [raft.proof.node-safety :as ns]
+            [raft.proof.world :as w :refer [Server]]
+            [lean.iff :as Iff]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.core :refer [if-fails if-holds rfl]]))
+
+(l/defschema raft.server/behind? [[server Server] [index :i32]] :bool)
+(l/defschema raft.server/committed-after [[server Server] [index :i32]] [:vec Entry])
+
+(l/deflemma between-in-a-log
+  "The entries after `done` up to `top`, of a log whose first entry has the index `o`."
+  [[log [:vec Entry]] [o :nat] [done :i32] [top :i32]]
+  (l/given [contig (lm/contig-from? o log) real (<= 0 (l/int done)) top-real (<= 0 (l/int top))]
+    (= (filterv (fn [e] (and (> (:index e) done) (<= (:index e) top))) log)
+       (List/drop (- (+ (l/nat (l/int done)) 1) o) (List/take (- (+ (l/nat (l/int top)) 1) o) log)))
+    {:proof
+     [(l/induction log :generalizing [o] :ih ih
+        [] (l/simp)
+        [e & es]
+        [(l/obtain [at-o others] := (lm/contig-cons o e es contig))
+         (l/have rest := (ih (+ o 1) others))
+         (l/if [inside (<= o (l/nat (l/int top)))]
+           [(l/have more (= (- (+ (l/nat (l/int top)) 1) o) (+ (- (+ (l/nat (l/int top)) 1) (+ o 1)) 1)) :by [l/omega])
+            (l/have small (<= (:index e) top) := (Iff/backward Int32/<=-by-value (by l/omega)))
+            (l/if [old (<= o (l/nat (l/int done)))]
+              [(l/have not-after (not (< done (:index e)))
+                 := (fn [after] (by (l/rw [Int32/less-by-value] :at after) l/omega)))
+               (l/have skip (= (- (+ (l/nat (l/int done)) 1) o) (+ (- (+ (l/nat (l/int done)) 1) (+ o 1)) 1)) :by [l/omega])
+               (l/rw [more skip])
+               (l/simp [not-after small])
+               (l/simp :at rest)
+               (l/exact rest)]
+              [(l/have after (< done (:index e)) := (Iff/backward Int32/less-by-value (by l/omega)))
+               (l/have none (= (- (+ (l/nat (l/int done)) 1) o) 0) :by [l/omega])
+               (l/have none2 (= (- (+ (l/nat (l/int done)) 1) (+ o 1)) 0) :by [l/omega])
+               (l/rw [none2] :at rest)
+               (l/rw [more none])
+               (l/simp [after small])
+               (l/simp :at rest)
+               (l/exact rest)])]
+           [(l/have large (not (<= (:index e) top))
+              := (fn [small] (by (l/rw [Int32/<=-by-value] :at small) l/omega)))
+            (l/have none (= (- (+ (l/nat (l/int top)) 1) o) 0) :by [l/omega])
+            (l/have none2 (= (- (+ (l/nat (l/int top)) 1) (+ o 1)) 0) :by [l/omega])
+            (l/rw [none2] :at rest)
+            (l/rw [none])
+            (l/simp [large])
+            (l/simp :at rest)
+            (l/exact rest)])])]}))
+
+(l/defthm what-comes-next
+  "An application that did the first `done` entries of the history gets those after them, up
+  to what this node committed."
+  [[w :world] [srv Server] [done :i32] [history [:vec Entry]]]
+  (l/given [keeps (ns/keeps? (l/deref-in w (:state srv)) history)
+            real (<= 0 (l/int done))
+            has-it (= (l/result w (server/behind? srv done)) false)]
+    (= (l/result w (server/committed-after srv done))
+       (List/drop (l/nat (l/int done))
+                  (List/take (l/nat (l/int (:commit-index (l/deref-in w (:state srv))))) history)))
+    {:proof
+     [(l/obtain [c-real inside snap below [own contig log-is start] _] := keeps)
+      (l/have not-behind (<= (l/int (:snapshot-index (l/deref-in w (:state srv)))) (l/int done))
+        :by [(l/simp [server/behind?] :at has-it)
+             (l/exact (Iff/forward Int32/<=-by-value has-it))])
+      (l/have gives (= (l/result w (server/committed-after srv done))
+                       (filterv (fn [e] (and (> (:index e) done)
+                                             (<= (:index e) (:commit-index (l/deref-in w (:state srv))))))
+                                (:log (l/deref-in w (:state srv)))))
+        :by [(l/simp [server/committed-after])])
+      (l/rw [gives log-is (between-in-a-log _ _ done _ (lm/drop-contig own _ contig) real c-real)
+             (<- start) (<- List/drop-of-take) List/drop-drop List/drop-drop])
+      (l/have place (= (+ (l/nat (l/int (:snapshot-index (l/deref-in w (:state srv)))))
+                          (- (+ (l/nat (l/int done)) 1)
+                             (l/nat (l/int (:snapshot-index (l/deref-in w (:state srv)))))))
+                       (+ 1 (l/nat (l/int done))))
+        :by [l/omega])
+      (l/rw [place])]}))
+
+(l/defthm nothing-is-forgotten
+  "What comes next begins right after what was done: were the first of it in the log missing,
+  the node would say that it is behind."
+  [[w :world] [srv Server] [done :i32]]
+  (l/given [behind (< (l/int done) (l/int (:snapshot-index (l/deref-in w (:state srv)))))]
+    (= (l/result w (server/behind? srv done)) true)
+    {:proof
+     [(l/have less (< done (:snapshot-index (l/deref-in w (:state srv)))) := (Iff/backward Int32/less-by-value behind))
+      (l/simp [server/behind?])
+      (l/simp :at less)
+      (l/exact less)]}))
+
+;; ---------------------------------------------------------------------------
+;; What to wait for
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Links
+  [[:kind :keyword]
+   [:listeners [:atom [:map :i32 :i32]]]
+   [:connections [:atom [:map :i32 :i32]]]
+   [:clients [:atom [:map [:pair :i32 :i32] :i32]]]])
+(l/defschema transport/open-links [[net Links]] [:vec :i32])
+
+(l/defthm a-node-waits-for-each-link
+  "The descriptors that a node waits for are those on which others dial it, those of the
+  others that did, and those that it dialed itself."
+  [[w :world] [net Links]]
+  (l/given [over-tcp (or (= (:kind net) :tcp) (= (:kind net) :tls))]
+    (l/forall [fd :i32]
+      (l/iff (l/in? fd (l/result w (transport/open-links net)))
+             (or (l/in? fd (vals (l/deref-in w (:listeners net))))
+                 (l/in? fd (keys (l/deref-in w (:connections net))))
+                 (l/in? fd (vals (l/deref-in w (:clients net))))))))
+  {:proof [(l/then (l/rcases over-tcp [is is])
+                   (l/simp [transport/open-links is]))]})
+
+(l/defmutant never-behind
+  "A node that forgot entries which the application lacks gives it the later ones."
+  server/behind?
+  {(< index (:snapshot-index (deref (:state server)))) false}
+  {:noticed-by [what-comes-next]})
+
+(l/defmutant gives-what-isn-t-committed
+  "The application gets the whole log, also what another leader may still replace."
+  server/committed-after
+  {(<= (:index e) (:commit-index s)) true}
+  {:noticed-by [what-comes-next]})
+
+(l/defmutant a-link-is-left-out
+  "The node doesn't wait for the others that dialed it, and hears them only when it looks anyway."
+  transport/open-links
+  {(keys (deref (:connections net))) []}
+  {:noticed-by [a-node-waits-for-each-link]})

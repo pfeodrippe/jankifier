@@ -1,0 +1,2554 @@
+(ns raft.proof.disk
+  "What a node has when it starts again is what it saved, whatever happened meanwhile.
+
+  raft.storage and raft.durable are translated as they are. Only their C++ calls are
+  replaced, with a disk that keeps no more than a real one has to: a write can take a
+  part of what it is given, what isn't synced can be lost, all of it or an end of it, a
+  rename too until its directory is synced, and the power can go before any call."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.string :as String]
+            [raft.bin :as bin]
+            [raft.durable :as durable]
+            [raft.proof.bytes :as bytes]
+            [raft.storage :as storage]))
+
+;; ---------------------------------------------------------------------------
+;; The disk
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model File
+  [[:there :bool]
+   [:bytes :string]
+   ;; how many of them are on the disk for sure
+   [:kept :nat]])
+
+(l/defstruct-model Disk
+  [;; the file of the store, and the one that is to replace it
+   [:log File]
+   [:new File]
+   ;; what the store's name still means on the disk, if its directory isn't synced
+   [:before File]
+   [:named :bool]])
+
+(def disk (atom nil))
+(l/defschema disk [] Disk)
+
+(def log-path (atom ""))
+(l/defschema log-path [] :string)
+
+(def calls-left
+  "How many calls are done before the power goes."
+  (atom 0))
+(l/defschema calls-left [] :nat)
+
+(def amounts
+  "How much a write takes, by how many calls are left."
+  (atom []))
+(l/defschema amounts [] [:vec :nat])
+
+(defn power? []
+  (if (zero? (deref calls-left))
+    false
+    (do
+      (swap! calls-left dec)
+      true)))
+(l/defschema power? [] :bool)
+
+(defn no-file [] {:there false :bytes "" :kept 0})
+(l/defschema no-file [] File)
+
+(defn file-of
+  "What is behind the descriptor `fd`: the file of the store is 3."
+  [d fd]
+  (if (= fd 3) (:log d) (:new d)))
+(l/defschema file-of [[d Disk] [fd :i64]] File)
+
+(defn with-file [d fd f]
+  (if (= fd 3) (assoc d :log f) (assoc d :new f)))
+(l/defschema with-file [[d Disk] [fd :i64] [f File]] Disk)
+
+(defn opened [f add]
+  (if (= add 1)
+    (assoc f :there true)
+    {:there true :bytes "" :kept 0}))
+(l/defschema opened [[f File] [add :i64]] File)
+
+(defn open-write [path add]
+  (if (power?)
+    (let [fd (if (= path (deref log-path)) 3 4)]
+      (swap! disk (fn [d] (with-file d fd (opened (file-of d fd) add))))
+      fd)
+    -5))
+(l/defschema open-write [[path :string] [add :i64]] :i64)
+
+(defn written [f data]
+  (assoc f :bytes (str (:bytes f) data)))
+(l/defschema written [[f File] [data :string]] File)
+
+(defn taken
+  "How many of `n` bytes a write takes: one or more."
+  [n amounts left]
+  (max 1 (min n (nth amounts left 0))))
+(l/defschema taken [[n :i64] [amounts [:vec :nat]] [left :nat]] :i64)
+
+(defn write-once [fd data from n]
+  (if (power?)
+    (let [some-of-it (taken n (deref amounts) (deref calls-left))
+          part (subs data from (+ from some-of-it))]
+      (swap! disk (fn [d] (with-file d fd (written (file-of d fd) part))))
+      some-of-it)
+    -5))
+(l/defschema write-once [[fd :i64] [data :string] [from :i64] [n :i64]] :i64)
+
+(defn synced [f]
+  (assoc f :kept (count (:bytes f))))
+(l/defschema synced [[f File]] File)
+
+(defn fsync [fd]
+  (if (power?)
+    (do
+      (swap! disk (fn [d] (with-file d fd (synced (file-of d fd)))))
+      0)
+    -5))
+(l/defschema fsync [[fd :i64]] :i64)
+
+(defn close-file [fd] 0)
+(l/defschema close-file [[fd :i64]] :i64)
+
+(defn renamed
+  "The new file in place of the store's, whose name may still mean the old one on the disk."
+  [d]
+  {:log (:new d)
+   :new (no-file)
+   :before (if (:named d) (:log d) (:before d))
+   :named false})
+(l/defschema renamed [[d Disk]] Disk)
+
+(defn with-its-name
+  "The name of the store's file is on the disk."
+  [d]
+  (assoc d :named true))
+(l/defschema with-its-name [[d Disk]] Disk)
+
+(defn rename-file [from to]
+  (if (and (= to (deref log-path)) (power?))
+    (do
+      (swap! disk renamed)
+      0)
+    -5))
+(l/defschema rename-file [[from :string] [to :string]] :i64)
+
+(defn sync-dir [path]
+  (if (power?)
+    (do
+      (swap! disk with-its-name)
+      0)
+    -5))
+(l/defschema sync-dir [[path :string]] :i64)
+
+(defn make-dir [path parent] 0)
+(l/defschema make-dir [[path :string] [parent :string]] :i64)
+
+(defn exists [path]
+  (cond
+    (not (power?)) -5
+    (= path (deref log-path)) (if (:there (:log (deref disk))) 1 0)
+    :else 1))
+(l/defschema exists [[path :string]] :i64)
+
+(defn size-of [path]
+  (count (:bytes (:log (deref disk)))))
+(l/defschema size-of [[path :string]] :i64)
+
+(defn read-whole [path]
+  (:bytes (:log (deref disk))))
+(l/defschema read-whole [[path :string]] :string)
+
+(defn cut
+  "The first `n` bytes of the store's file, on the disk."
+  [d n]
+  (assoc d :log (synced (assoc (:log d) :bytes (subs (:bytes (:log d)) 0 n)))))
+(l/defschema cut [[d Disk] [n :i64]] Disk)
+
+(defn cut-file [path n]
+  (if (power?)
+    (do
+      (swap! disk (fn [d] (cut d n)))
+      0)
+    -5))
+(l/defschema cut-file [[path :string] [n :i64]] :i64)
+
+(l/defcpp-model "raft_open_write" open-write)
+(l/defcpp-model "raft_write_once" write-once)
+(l/defcpp-model "raft_fsync_fd" fsync)
+(l/defcpp-model "raft_close_fd" close-file)
+(l/defcpp-model "raft_rename_file" rename-file)
+(l/defcpp-model "raft_sync_dir" sync-dir)
+(l/defcpp-model "raft_make_dir" make-dir)
+(l/defcpp-model "raft_file_exists" exists)
+(l/defcpp-model "raft_file_size" size-of)
+(l/defcpp-model "raft_bin_read_file" read-whole)
+(l/defcpp-model "raft_cut_file" cut-file)
+
+(l/defstruct-model Crash
+  [;; whether the machine stopped too, and not only the process
+   [:lost :bool]
+   ;; whether a rename that isn't synced is lost, and how much of a file is left at most
+   [:renamed :bool]
+   [:left :nat]])
+
+(defn left-of [f c]
+  (let [n (max (:kept f) (min (:left c) (count (:bytes f))))]
+    {:there (:there f) :bytes (subs (:bytes f) 0 n) :kept n}))
+(l/defschema left-of [[f File] [c Crash]] File)
+
+(defn after-crash [d c]
+  (if (:lost c)
+    (let [f (left-of (if (or (:named d) (:renamed c)) (:log d) (:before d)) c)]
+      {:log f :new (left-of (:new d) c) :before f :named true})
+    d))
+(l/defschema after-crash [[d Disk] [c Crash]] Disk)
+
+;; ---------------------------------------------------------------------------
+;; raft.durable and raft.storage
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Store
+  [[:path :string]
+   [:size [:atom :i64]]
+   [:saved [:atom :any]]])
+
+(l/defstruct-model Loaded
+  [[:records [:vec :any]]
+   [:bytes :i64]])
+
+(l/defschema raft.bin/read-file [[path :string]] :string)
+(l/defschema raft.durable/done! [[rc :i64] [what :string] [path :string]] :i64)
+(l/defschema raft.durable/parent-dir [[path :string]] :string)
+(l/defschema raft.durable/file-exists? [[path :string]] :bool)
+(l/defschema raft.durable/sync-dir! [[path :string]] :nil)
+(l/defschema raft.durable/make-dir! [[path :string]] :string)
+(l/defrecursion-fuel raft.durable/make-dir! (inc (count path)))
+(l/defschema raft.durable/write-from! [[fd :i64] [data :string] [from :i64] [path :string]] :nil)
+(l/defrecursion-fuel raft.durable/write-from! (inc (count data)))
+(l/defschema raft.durable/write-to! [[path :string] [add? :bool] [data :string]] :nil)
+(l/defschema raft.durable/append! [[path :string] [data :string]] :nil)
+(l/defschema raft.durable/replace! [[path :string] [data :string]] :nil)
+(l/defschema raft.durable/undamaged? [[found bytes/Scanned] [size :i64]] :bool)
+(l/defschema raft.durable/load! [[path :string]] Loaded)
+
+(l/defschema raft.storage/path-in [[dir :string]] :string)
+(l/defschema raft.storage/max-file-bytes [] :i64)
+(l/defschema raft.storage/whole [[state :any]] :any)
+(l/defschema raft.storage/state [[store Store]] :any)
+(l/defschema raft.storage/replace! [[store Store] [frame :string]] :i64)
+(l/defschema raft.storage/append! [[store Store] [frame :string]] :i64)
+(l/defschema raft.storage/write! [[store Store] [r :any] [now :any]] :i64)
+(l/defschema raft.storage/save! [[store Store] [state :any]] :bool)
+(l/defschema raft.storage/new-store [[path :string]] Store)
+(l/defschema raft.storage/start! [[store Store] [init :any]] :any)
+(l/defschema raft.storage/read-back! [[store Store] [id :any]] :any)
+(l/defschema raft.storage/open! [[dir :string] [init :any]] Store)
+
+;; ---------------------------------------------------------------------------
+;; A record is read back
+;; ---------------------------------------------------------------------------
+
+(l/defschema raft.storage/kept [[old :any] [new :any]] :nat)
+(l/defschema raft.storage/other-fields [[old :any] [new :any]] :any)
+(l/defschema raft.storage/change [[old :any] [new :any]] :any)
+(l/defschema raft.storage/changed [[state :any] [c :any]] :any)
+(l/defschema raft.storage/record [[old :any] [new :any]] :any)
+(l/defschema raft.storage/read-record [[state :any] [r :any]] :any)
+(l/defschema raft.storage/state-of [[records [:vec :any]]] :any)
+
+(defn same? [a b] (= a b))
+(l/defschema same? [[a :any] [b :any]] :bool)
+
+(l/deflemma a-change-says-that-it-is-one
+  [[old :any] [new :any]]
+  (= (:kind (storage/change old new)) :change)
+  {:proof [l/rfl]})
+
+(l/deflemma a-change-is-applied
+  [[state :any] [old :any] [new :any]]
+  (= (storage/read-record state (storage/change old new))
+     (storage/changed state (storage/change old new)))
+  {:uses [a-change-says-that-it-is-one]
+   :proof [(l/unfold storage/read-record)
+           (l/rw [a-change-says-that-it-is-one])
+           (l/simp)]})
+
+(l/deflemma a-state-is-taken-as-it-is
+  [[state :any] [new :any]]
+  (= (storage/read-record state (storage/whole new)) new)
+  {:proof [l/rfl]})
+
+(l/defthm what-is-recorded-is-read-back
+  "Whatever a node had and has now, the record of it gives back what it has now."
+  [[old :any] [new :any]]
+  (same? (storage/read-record old (storage/record old new)) new)
+  {:uses [a-change-is-applied a-state-is-taken-as-it-is]
+   :proof [(l/simp :only [same? storage/record])
+           (l/split)
+           [(l/rw [a-change-is-applied]) l/assumption]
+           [(l/rw [a-state-is-taken-as-it-is]) (l/simp)]]})
+
+;; ---------------------------------------------------------------------------
+;; What is written is a value that jank can have
+;; ---------------------------------------------------------------------------
+
+(l/defprop jank-value?
+  "Whether jank can have `v`: none of the maps in it has a key twice."
+  [[v :any]]
+  (l/forall [levels :nat] (= (bytes/real? v levels) true)))
+
+(defn keyword-keys? [m]
+  (every? (fn [[k _]] (keyword? k)) m))
+(l/defschema keyword-keys? [[m [:map :any :any]]] :bool)
+
+(l/deflemma a-vector-of-values
+  [[xs [:vec :any]]]
+  (l/iff (jank-value? xs)
+         (l/forall [x :in xs] (jank-value? x)))
+  {:proof [(l/refine [?_ ?_])
+           [(l/intro all x in levels)
+            (l/have one-deeper := (all (inc levels)))
+            (l/rw [(l/unfold-eq bytes/real?)] :at one-deeper)
+            (l/simp :at one-deeper)
+            (l/exact (one-deeper x in))]
+           [(l/intro each levels)
+            (l/cases levels
+              0 [(l/rw [(l/unfold-eq bytes/real?)]) l/simp]
+              (inc k) [(l/rw [(l/unfold-eq bytes/real?)])
+                       l/simp
+                       (l/intro x in)
+                       (l/exact (each x in k))])]]})
+
+(l/deflemma a-map-of-values
+  [[m [:map :any :any]]]
+  (l/iff (jank-value? m)
+         (and (bytes/no-key-twice? m)
+              (l/forall [p :in m] (and (jank-value? (first p)) (jank-value? (second p))))))
+  {:proof [(l/refine [?_ ?_])
+           [(l/intro all)
+            (l/have once := (all 1))
+            (l/rw [(l/unfold-eq bytes/real?)] :at once)
+            (l/simp :at once)
+            (l/have itself := (bytes/a-map-is-itself m (And/left once)))
+            (l/refine [(And/left once) ?_])
+            [(l/have deeper (l/forall [p :in m]
+                              (l/forall [levels :nat]
+                                (and (= (bytes/real? (first p) levels) true)
+                                     (= (bytes/real? (second p) levels) true))))
+               :by [(l/intro p in levels)
+                    (l/have one-deeper := (all (inc levels)))
+                    (l/rw [(l/unfold-eq bytes/real?)] :at one-deeper)
+                    (l/simp [bytes/the-items-of-a-map itself] :at one-deeper)
+                    l/grind])
+             (l/intro p in)
+             (l/exact [(fn [levels] (And/left (deeper p in levels))) (fn [levels] (And/right (deeper p in levels)))])]]
+           [(l/intro both levels)
+            (l/obtain [once each] := both)
+            (l/have itself := (bytes/a-map-is-itself m once))
+            (l/cases levels
+              0 [(l/rw [(l/unfold-eq bytes/real?)]) l/simp]
+              (inc k) [(l/rw [(l/unfold-eq bytes/real?)])
+                       (l/simp [bytes/the-items-of-a-map itself once])
+                       (l/intro x v in)
+                       (l/exact [(And/left (each _ in) k) (And/right (each _ in) k)])])]]})
+
+(l/deflemma it-is-a-keyword
+  [[v :any]]
+  (l/given [is (keyword? v)]
+    (l/exists [k :keyword] (= v k)))
+  {:proof [(l/cases v
+             nil (l/simp :at is)
+             (boolean b) (l/simp :at is)
+             (int n) (l/simp :at is)
+             (keyword k) (l/exact [k l/rfl])
+             (string t) (l/simp :at is)
+             (vector xs) (l/simp :at is)
+             (map m) (l/simp :at is))]})
+
+(l/deflemma still-lacked
+  [[m [:map :any :any]] [k :keyword] [v :any] [x :keyword]]
+  (l/given [other (not (= x k))
+            lacked (bytes/lacks? m x)]
+    (bytes/lacks? (assoc m k v) x))
+  {:proof [(l/induction m :ih ih
+             [] [(l/simp [bytes/lacks? assoc]) l/grind]
+             [p & more] [(l/simp [bytes/lacks?] :at [lacked ih])
+                         (l/simp [assoc bytes/lacks?])
+                         l/grind])]})
+
+(l/deflemma a-key-put-is-there-once
+  [[m [:map :any :any]] [k :keyword] [v :any]]
+  (l/given [keys (keyword-keys? m)
+            once (bytes/no-key-twice? m)]
+    (bytes/no-key-twice? (assoc m k v)))
+  {:proof [(l/induction m :ih ih
+             [] [(l/simp [(l/unfold-eq bytes/no-key-twice?) assoc bytes/lacks?])]
+             [p & more] [(l/rw [(l/unfold-eq bytes/no-key-twice?)] :at once)
+                         (l/simp [keyword-keys? List/head!] :at [keys once])
+                         (l/obtain [x is-x] := (it-is-a-keyword _ (And/left keys)))
+                         (l/have others := (ih (by (l/simp [keyword-keys?]) (l/exact (And/right keys)))
+                                               (by l/grind)))
+                         (l/have lacked := (still-lacked more k v x))
+                         (l/simp [is-x] :at once)
+                         (l/simp [assoc is-x])
+                         (l/if [same (= x k)]
+                           [(l/simp [same] :at once)
+                            (l/simp [same])
+                            (l/rw [(l/unfold-eq bytes/no-key-twice?)])
+                            (l/simp [List/head!])
+                            l/grind]
+                           [(l/simp [same])
+                            (l/rw [(l/unfold-eq bytes/no-key-twice?)])
+                            (l/simp [List/head!])
+                            l/grind])])]})
+
+(l/defprop fields?
+  "Whether `s` is a map from keywords to values that jank can have."
+  [[s :any]]
+  (l/exists [m [:map :any :any]]
+    (and (= s m) (keyword-keys? m) (jank-value? m))))
+
+(l/deflemma what-was-put
+  [[m [:map :any :any]] [k :any] [v :any] [p [:pair :any :any]]]
+  (l/given [in (l/in? p (assoc m k v))]
+    (or (= p [k v]) (l/in? p m)))
+  {:proof [(l/induction m :ih ih
+             [] [(l/simp [assoc] :at in) l/grind]
+             [q & more] [(l/simp [assoc] :at in) l/grind])]})
+
+(l/deflemma nothing-in-a-keyword
+  [[k :keyword]]
+  (jank-value? k)
+  {:proof [(l/intro levels)
+           (l/cases levels
+             0 [(l/rw [(l/unfold-eq bytes/real?)]) l/simp]
+             (inc n) [(l/rw [(l/unfold-eq bytes/real?)]) l/simp])]})
+
+(l/deflemma a-field-put-in-a-map
+  [[m [:map :any :any]] [k :keyword] [v :any]]
+  (l/given [keys (keyword-keys? m)
+            all (jank-value? m)
+            real (jank-value? v)]
+    (fields? (assoc m k v)))
+  {:proof [(l/obtain [once each] := ((Iff/forward (a-map-of-values m)) all))
+           (l/refine [(assoc m k v) l/rfl ?_
+                      ((Iff/backward (a-map-of-values _)) [(a-key-put-is-there-once m k v keys once) ?_])])
+           [(l/simp [keyword-keys?] :at keys)
+            (l/simp [keyword-keys?])
+            (l/intro x y in)
+            (l/obtain (or new old) := (what-was-put m k v _ in))
+            [(l/simp :at new) (l/simp [new])]
+            [(l/exact (keys _ _ old))]]
+           [(l/intro p in)
+            (l/obtain (or new old) := (what-was-put m k v p in))
+            [(l/rw [new]) (l/exact [(nothing-in-a-keyword k) real])]
+            [(l/exact (each p old))]]]})
+
+(l/deflemma a-field-put
+  [[s :any] [k :keyword] [v :any]]
+  (l/given [before (fields? s)
+            real (jank-value? v)]
+    (fields? (assoc s k v)))
+  {:proof [(l/obtain [m is keys all] := before)
+           (l/rw [is])
+           (l/exact (a-field-put-in-a-map m k v keys all real))]})
+
+(l/deflemma fields-put
+  [[others [:map :any :any]] [s :any]]
+  (l/given [before (fields? s)
+            keys (keyword-keys? others)
+            each (l/forall [p :in others] (jank-value? (second p)))]
+    (fields? (reduce (fn [s p] (assoc s (first p) (second p))) s others)))
+  {:proof [(l/induction others :generalizing [s] :ih ih
+             [] [(l/exact before)]
+             [p & more] [(l/simp [keyword-keys?] :at keys)
+                         (l/obtain [k is-k] := (it-is-a-keyword _ (And/left keys)))
+                         (l/rw [List/foldl-cons is-k])
+                         (l/exact (ih _ (a-field-put s k _ before (each p (by l/simp)))
+                                      (by (l/simp [keyword-keys?]) (l/exact (And/right keys)))
+                                      (fn [q in] (each q (by (l/simp [in]))))))])]})
+
+(l/defprop node-state?
+  "Whether `s` is what a node has: named fields, one of them its log."
+  [[s :any]]
+  (and (fields? s) (vector? (:log s))))
+
+(l/deflemma it-is-a-vector
+  [[v :any]]
+  (l/given [is (vector? v)]
+    (l/exists [xs [:vec :any]] (= v xs)))
+  {:proof [(l/cases v
+             nil (l/simp :at is)
+             (boolean b) (l/simp :at is)
+             (int n) (l/simp :at is)
+             (keyword k) (l/simp :at is)
+             (string t) (l/simp :at is)
+             (vector xs) (l/exact [xs l/rfl])
+             (map m) (l/simp :at is))]})
+
+(l/deflemma what-a-change-does
+  [[s :any] [n :nat] [entries [:vec :any]] [others [:map :any :any]]]
+  (l/given [has-log (vector? (:log s))]
+    (l/exists [log [:vec :any]]
+      (and (= (:log s) log)
+           (= (storage/changed s {:kind :change :kept n :entries entries :others others})
+              (assoc (reduce (fn [s p] (assoc s (first p) (second p))) s others)
+                     :log (into (vec (take n log)) entries))))))
+  {:proof [(l/obtain [log is] := (it-is-a-vector _ has-log))
+           (l/refine [log is ?_])
+           (l/unfold storage/changed)
+           (l/rw [is])
+           (l/simp [get List/foldl-map])]})
+
+(l/deflemma the-field-that-was-put
+  [[m [:map :any :any]] [k :any] [v :any]]
+  (= (get (assoc m k v) k) v)
+  {:proof [(l/induction m :ih ih
+             [] [(l/simp [assoc get])]
+             [p & more] [(l/simp [assoc])
+                         (l/split)
+                         [(l/simp [get])]
+                         [(l/rw [get]) (l/simp [ih]) l/grind]])]})
+
+(l/deflemma a-field-is-real
+  [[m [:map :any :any]] [k :any] [v :any]]
+  (l/given [each (l/forall [p :in m] (jank-value? (second p)))
+            missing (jank-value? v)]
+    (jank-value? (get m k v)))
+  {:proof [(l/induction m :ih ih
+             [] [(l/simp [get missing])]
+             [p & more] [(l/have others := (ih (fn [q in] (each q (by (l/simp [in]))))))
+                         (l/have first-one := (each p (by l/simp)))
+                         (l/simp [get])
+                         (l/split)
+                         (l/all-goals l/assumption)])]})
+
+(l/deflemma nothing-in-nil []
+  (jank-value? nil)
+  {:proof [(l/intro levels)
+           (l/cases levels
+             0 [(l/rw [(l/unfold-eq bytes/real?)]) l/simp]
+             (inc n) [(l/rw [(l/unfold-eq bytes/real?)]) l/simp])]})
+
+(l/deflemma changed-is-a-state
+  [[s :any] [n :nat] [entries [:vec :any]] [others [:map :any :any]]]
+  (l/given [state (node-state? s)
+            real (l/forall [x :in entries] (jank-value? x))
+            keys (keyword-keys? others)
+            each (l/forall [p :in others] (jank-value? (second p)))]
+    (node-state? (storage/changed s {:kind :change :kept n :entries entries :others others})))
+  {:proof [(l/obtain [log is does] := (what-a-change-does s n entries others (And/right state)))
+           (l/obtain [m is-m _ all] := (And/left state))
+           (l/have in-log (l/forall [x :in log] (jank-value? x))
+             :by [(l/obtain [_ real-ones] := ((Iff/forward (a-map-of-values m)) all))
+                  (l/have the-log := (a-field-is-real m :log nil (fn [p in] (And/right (real-ones p in))) nothing-in-nil))
+                  (l/rw [is-m] :at is)
+                  (l/simp :at is)
+                  (l/rw [is] :at the-log)
+                  (l/exact ((Iff/forward (a-vector-of-values _)) the-log))])
+           (l/have now := (fields-put others s (And/left state) keys each))
+           (l/rw [does])
+           (l/refine [(a-field-put _ _ _ now ((Iff/backward (a-vector-of-values _)) ?_)) ?_])
+           [(l/intro x in)
+            (l/obtain (or old new) := ((Iff/forward List/mem-append) in))
+            [(l/exact (in-log x (List/in-take-is-in old)))]
+            [(l/exact (real x new))]]
+           [(l/obtain [_ is-now _ _] := now)
+            (l/rw [is-now])
+            (l/simp [the-field-that-was-put])]]})
+
+(l/deflemma no-fields []
+  (fields? {})
+  {:proof [(l/refine [[] l/rfl (by (l/simp [keyword-keys?])) ((Iff/backward (a-map-of-values _)) [?_ ?_])])
+           [(l/rw [(l/unfold-eq bytes/no-key-twice?)]) l/simp]
+           [l/simp]]})
+
+(l/deflemma the-other-fields-are-fields
+  [[old :any] [m [:map :any :any]]]
+  (l/given [state (fields? m)]
+    (fields? (storage/other-fields old m)))
+  {:proof [(l/obtain [_ is keys all] := state)
+           (l/simp :at is)
+           (l/subst is)
+           (l/obtain [_ real-ones] := ((Iff/forward (a-map-of-values _)) all))
+           (l/simp [keyword-keys?] :at keys)
+           (l/unfold storage/other-fields)
+           (l/apply (List/reduce-keeps _ _ no-fields))
+           (l/intro o before p in)
+           (l/simp :at in)
+           (l/obtain [k v in-m is-p] := in)
+           (l/obtain [name is-name] := (it-is-a-keyword k (keys _ _ in-m)))
+           (l/subst is-p)
+           (l/simp :only [])
+           (l/split)
+           [(l/exact before)]
+           [(l/split)
+            [(l/exact before)]
+            [(l/subst is-name)
+             (l/exact (a-field-put o name v before (And/right (real-ones _ in-m))))]]]})
+
+(l/deflemma entries-of
+  [[s :any]]
+  (l/given [state (node-state? s)]
+    (l/exists [log [:vec :any]]
+      (and (= (:log s) log)
+           (l/forall [x :in log] (jank-value? x)))))
+  {:proof [(l/obtain [log is] := (it-is-a-vector _ (And/right state)))
+           (l/obtain [m is-m _ all] := (And/left state))
+           (l/obtain [_ real-ones] := ((Iff/forward (a-map-of-values m)) all))
+           (l/have the-log := (a-field-is-real m :log nil (fn [p in] (And/right (real-ones p in))) nothing-in-nil))
+           (l/refine [log is ?_])
+           (l/rw [is-m] :at is)
+           (l/simp :at is)
+           (l/rw [is] :at the-log)
+           (l/exact ((Iff/forward (a-vector-of-values _)) the-log))]})
+
+(l/deflemma what-a-change-is
+  [[old :any] [new :any]]
+  (l/given [state (node-state? new)]
+    (l/exists [n :nat entries [:vec :any] others [:map :any :any]]
+      (and (= (storage/change old new) {:kind :change :kept n :entries entries :others others})
+           (l/forall [x :in entries] (jank-value? x))
+           (keyword-keys? others)
+           (jank-value? others))))
+  {:proof [(l/obtain [log is real] := (entries-of new state))
+           (l/obtain [m is-m _ _] := (And/left state))
+           (l/have fields (fields? (storage/other-fields old new))
+             :by [(l/have it := (And/left state))
+                  (l/rw [is-m] :at it)
+                  (l/rw [is-m])
+                  (l/exact (the-other-fields-are-fields old _ it))])
+           (l/obtain [others is-others keys all] := fields)
+           (l/refine [(storage/kept (:log old) (:log new))
+                      (drop (storage/kept (:log old) (:log new)) log)
+                      others ?_ (fn [x in] (real x (List/in-drop-is-in in))) keys all])
+           (l/unfold storage/change)
+           (l/rw [is-others is])
+           l/rfl]})
+
+(l/deflemma nothing-in-a-number
+  [[n :nat]]
+  (jank-value? n)
+  {:proof [(l/intro levels)
+           (l/cases levels
+             0 [(l/rw [(l/unfold-eq bytes/real?)]) l/simp]
+             (inc n) [(l/rw [(l/unfold-eq bytes/real?)]) l/simp])]})
+
+(l/deflemma one-key-more
+  [[k :any] [v :any] [more [:map :any :any]]]
+  (l/given [other (bytes/lacks? more k)
+            once (bytes/no-key-twice? more)]
+    (bytes/no-key-twice? (cons [k v] more)))
+  {:proof [(l/rw [(l/unfold-eq bytes/no-key-twice?)])
+           (l/simp [List/head! other once])]})
+
+(l/deflemma no-key []
+  (bytes/no-key-twice? [])
+  {:proof [(l/rw [(l/unfold-eq bytes/no-key-twice?)]) l/simp]})
+
+(l/deflemma a-record-is-a-value
+  [[old :any] [new :any]]
+  (l/given [state (node-state? new)]
+    (jank-value? (storage/record old new)))
+  {:proof [(l/unfold storage/record)
+           (l/simp :only [])
+           (l/split)
+           [(l/obtain [n entries others is real keys all] := (what-a-change-is old new state))
+            (l/rw [is])
+            (l/apply (Iff/backward (a-map-of-values _)))
+            (l/refine [(one-key-more _ _ _ ?_ (one-key-more _ _ _ ?_ (one-key-more _ _ _ ?_ (one-key-more _ _ _ ?_ no-key)))) ?_])
+            [(l/simp [bytes/lacks?])]
+            [(l/simp [bytes/lacks?])]
+            [(l/simp [bytes/lacks?])]
+            [(l/simp [bytes/lacks?])]
+            [(l/simp [nothing-in-a-keyword all])
+             (l/exact [(nothing-in-a-number n) ((Iff/backward (a-vector-of-values _)) real)])]]
+           [(l/unfold storage/whole)
+            (l/obtain [m is-m _ all] := (And/left state))
+            (l/rw [(<- is-m)] :at all)
+            (l/apply (Iff/backward (a-map-of-values _)))
+            (l/refine [(one-key-more _ _ _ ?_ (one-key-more _ _ _ ?_ no-key)) ?_])
+            [(l/simp [bytes/lacks?])]
+            [(l/simp [bytes/lacks?])]
+            [(l/simp [nothing-in-a-keyword all])]]]})
+
+(l/deflemma read-back-is-a-state
+  [[old :any] [new :any]]
+  (l/given [before (node-state? old)
+            state (node-state? new)]
+    (node-state? (storage/read-record old (storage/record old new))))
+  {:proof [(l/unfold storage/record)
+           (l/simp :only [])
+           (l/split)
+           [(l/obtain [n entries others is real keys all] := (what-a-change-is old new state))
+            (l/rw [a-change-is-applied is])
+            (l/exact (changed-is-a-state old n entries others before real keys
+                       (fn [p in] (And/right ((And/right ((Iff/forward (a-map-of-values _)) all)) p in)))))]
+           [(l/rw [a-state-is-taken-as-it-is])
+            (l/exact state)]]})
+
+;; ---------------------------------------------------------------------------
+;; What each call can leave on the disk
+;; ---------------------------------------------------------------------------
+
+(l/defspec with-disk
+  "World `w` with the disk `d`, and `left` calls until the power goes."
+  [[w :world] [d Disk] [left :nat]] :world
+  (l/reset-in (l/reset-in w disk d) calls-left left))
+
+(l/deflemma what-is-taken
+  [[n :i64] [amounts [:vec :nat]] [left :nat]]
+  (l/given [some-left (<= 1 n)]
+    (l/exists [m :nat]
+      (and (= (taken n amounts left) m) (<= 1 m) (<= (l/int m) (l/int n)))))
+  {:proof [(l/simp :only [taken])
+           (l/refine [(l/nat (max 1 (min (l/int n) (l/int (nth amounts left 0))))) ?_ ?_ ?_])
+           (l/all-goals l/omega)]})
+
+(l/deflemma the-file-is-what-was-put
+  [[d Disk] [fd :i64] [f File]]
+  (= (file-of (with-file d fd f) fd) f)
+  {:proof [(l/if [log (= fd 3)]
+             [(l/simp [file-of with-file log])]
+             [(l/simp [file-of with-file log])])]})
+
+(l/deflemma the-last-one-put-stays
+  [[d Disk] [fd :i64] [f File] [g File]]
+  (= (with-file (with-file d fd f) fd g) (with-file d fd g))
+  {:proof [(l/if [log (= fd 3)]
+             [(l/simp [with-file log])]
+             [(l/simp [with-file log])])]})
+
+(l/deflemma putting-back-changes-nothing
+  [[d Disk] [fd :i64]]
+  (= (with-file d fd (file-of d fd)) d)
+  {:proof [(l/if [log (= fd 3)]
+             [(l/simp [with-file file-of log])]
+             [(l/simp [with-file file-of log])])]})
+
+(l/deflemma nothing-written
+  [[f File]]
+  (= (written f "") f)
+  {:proof [(l/simp [written])]})
+
+(l/deflemma written-in-two-parts
+  [[f File] [a :string] [b :string]]
+  (= (written (written f a) b) (written f (str a b)))
+  {:proof [(l/simp [written String/append-assoc])]})
+
+(l/deflemma two-parts-together
+  [[s :string] [i :nat] [j :nat] [k :nat]]
+  (l/given [a (<= i j)
+            b (<= j k)]
+    (= (str (subs s i j) (subs s j k)) (subs s i k)))
+  {:proof [(l/have whole (= (- k i) (+ (- j i) (- k j))) :by [l/omega])
+           (l/have there (= (+ i (- j i)) j) :by [l/omega])
+           (l/simp :only [subs (<- String/ofList-append) whole List/take-add List/drop-drop there])]})
+
+(l/deflemma nothing-changes
+  [[w :world] [fd :i64] [data :string] [i :nat]]
+  (= (with-disk w
+                (with-file (l/deref-in w disk) fd
+                           (written (file-of (l/deref-in w disk) fd) (subs data i i)))
+                (l/deref-in w calls-left))
+     w)
+  {:proof [(l/have none (= (subs data i i) "") :by [(l/simp [subs])])
+           (l/rw [none nothing-written (putting-back-changes-nothing _ _ (by l/omega))])
+           l/rfl]})
+
+(l/deflemma another-disk
+  [[w :world] [d Disk] [i :nat] [e Disk] [j :nat]]
+  (= (with-disk (with-disk w d i) e j) (with-disk w e j))
+  {:proof [l/rfl]})
+
+(l/deflemma writing-from
+  "Some of the data is added to the file, and all of it when the function returns."
+  [[depth :nat] [w :world] [fd :i64] [data :string] [from :nat] [path :string]]
+  (l/given [inside (<= from (count data))
+            enough (< (- (l/int (count data)) (l/int from)) (l/int depth))
+            small (< (count data) 2147483648)]
+    (l/exists [to :nat left :nat]
+      (and (<= from to)
+           (<= to (count data))
+           (= (l/after w (l/to-depth depth (durable/write-from! fd data from path)))
+              (with-disk w
+                         (with-file (l/deref-in w disk) fd
+                                    (written (file-of (l/deref-in w disk) fd) (subs data from to)))
+                         left))
+           (l/implies (l/returns? w (l/to-depth depth (durable/write-from! fd data from path)))
+                      (= to (count data))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/induction depth :generalizing [w from] :ih ih
+             0        [l/omega]
+             (inc k)  [(l/if [more (< from (count data))]
+                         [(l/if [off (= (l/deref-in w calls-left) 0)]
+                            [(l/refine [from (l/deref-in w calls-left) (by l/omega) inside ?_ ?_])
+                             (l/rw [(nothing-changes _ _ (by l/omega) _ _)])
+                             (l/all-goals (l/simp [durable/write-from! more write-once power? off durable/done!]))]
+                            [(l/have size := (l/sub-of-fits (l/int (count data)) (l/int from) (by l/omega)))
+                             (l/obtain [n is low high] := (what-is-taken (- (l/int (count data)) (l/int from)) (by l/omega)
+                                                                         (l/deref-in w amounts)
+                                                                         (- (l/deref-in w calls-left) 1)
+                                                                         (by l/omega)))
+                             (l/have on := (l/add-of-fits (l/int from) (l/int n) (by l/omega)))
+                             (l/obtain [to left further inside-too is-then all] :=
+                                       (ih (with-disk w
+                                                      (with-file (l/deref-in w disk) fd
+                                                                 (written (file-of (l/deref-in w disk) fd)
+                                                                          (subs data from (+ from n))))
+                                                      (- (l/deref-in w calls-left) 1))
+                                           (+ from n) (by l/omega) (by l/omega)))
+                             (l/have both-parts := (two-parts-together data from (+ from n) to (by l/omega) further))
+                             (l/have no-error (not (< (l/int n) 0)) :by [l/omega])
+                             (l/have there (= (l/nat (+ (l/int from) (l/int n))) (+ from n)) :by [l/omega])
+                             (l/rw [another-disk] :at is-then)
+                             (l/simp [with-disk (the-file-is-what-was-put _ _ (by l/omega) _)
+                                      (the-last-one-put-stays _ _ (by l/omega) _ _)
+                                      written-in-two-parts both-parts] :at [is-then all])
+                             (l/refine [to left (by l/omega) inside-too ?_ ?_])
+                             (l/all-goals
+                               (l/simp [durable/write-from! more write-once power? off durable/done! size is on
+                                        no-error there with-disk is-then]))
+                             (l/exact all)])]
+                         [(l/have all (= from (count data)) :by [l/omega])
+                          (l/refine [from (l/deref-in w calls-left) (by l/omega) inside ?_ ?_])
+                          (l/rw [(nothing-changes _ _ (by l/omega) _ _)])
+                          (l/all-goals (l/simp [durable/write-from! all]))])])]})
+
+(l/deflemma writing
+  "The same of the whole of the data."
+  [[w :world] [fd :i64] [data :string] [path :string]]
+  (l/given [small (< (count data) 2147483648)]
+    (l/exists [to :nat left :nat]
+      (and (<= to (count data))
+           (= (l/after w (durable/write-from! fd data 0 path))
+              (with-disk w
+                         (with-file (l/deref-in w disk) fd
+                                    (written (file-of (l/deref-in w disk) fd) (subs data 0 to)))
+                         left))
+           (l/implies (l/returns? w (durable/write-from! fd data 0 path))
+                      (= to (count data))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [to left _ inside is-then all] :=
+                     (writing-from (+ (count data) 1) w fd (by l/omega) data 0 path (by l/omega) (by l/omega) small))
+           (l/exact [to left inside is-then all])]})
+
+(l/defprop what-a-write-leaves?
+  "Whether `f` is what can be left of `f0`, when `data` is written behind it: a start of
+  the data, not synced, or all of it."
+  [[f0 File] [data :string] [f File]]
+  (or (l/exists [to :nat]
+        (and (<= to (count data))
+             (= f (written f0 (subs data 0 to)))))
+      (= f (synced (written f0 data)))))
+
+(l/deflemma without-power
+  "Nothing is done, and each call says so."
+  [[w :world] [path :string] [add :i64] [fd :i64]]
+  (l/given [off (= (l/deref-in w calls-left) 0)]
+    (and (= (l/result w (open-write path add)) -5)
+         (= (l/after w (open-write path add)) w)
+         (= (l/result w (fsync fd)) -5)
+         (= (l/after w (fsync fd)) w)))
+  {:proof [(l/simp [open-write fsync power? off])]})
+
+(l/defspec with-open-file
+  "World `w` after the file behind `fd` was opened, to add to it or to write it anew."
+  [[w :world] [fd :i64] [add? :bool]] :world
+  (with-disk w
+             (with-file (l/deref-in w disk) fd
+                        (opened (file-of (l/deref-in w disk) fd) (if add? 1 0)))
+             (- (l/deref-in w calls-left) 1)))
+
+(l/deflemma opening
+  [[w :world] [path :string] [add? :bool] [fd :i64]]
+  (l/given [on (not (= (l/deref-in w calls-left) 0))
+            its-fd (= fd (if (= path (l/deref-in w log-path)) 3 4))]
+    (and (= (l/result w (open-write path (if add? 1 0))) fd)
+         (= (l/after w (open-write path (if add? 1 0))) (with-open-file w fd add?))))
+  {:proof [(l/if [log (= path (l/deref-in w log-path))]
+             [(l/simp [log] :at its-fd) (l/simp [open-write power? on log its-fd with-open-file with-disk])]
+             [(l/simp [log] :at its-fd) (l/simp [open-write power? on log its-fd with-open-file with-disk])])]})
+
+(l/deflemma the-same-disk
+  [[w :world]]
+  (= (with-disk w (l/deref-in w disk) (l/deref-in w calls-left)) w)
+  {:proof [l/rfl]})
+
+(l/deflemma syncing
+  [[w :world] [fd :i64]]
+  (l/given [on (not (= (l/deref-in w calls-left) 0))]
+    (and (= (l/result w (fsync fd)) 0)
+         (= (l/after w (fsync fd))
+            (with-disk w
+                       (with-file (l/deref-in w disk) fd (synced (file-of (l/deref-in w disk) fd)))
+                       (- (l/deref-in w calls-left) 1)))))
+  {:proof [(l/simp [fsync power? on with-disk])]})
+
+(l/deflemma after-writing
+  "The world that `writing` leaves, when the file was opened first."
+  [[w :world] [fd :i64] [add? :bool] [data :string] [left :nat]]
+  (= (with-disk (with-open-file w fd add?)
+                (with-file (l/deref-in (with-open-file w fd add?) disk) fd
+                           (written (file-of (l/deref-in (with-open-file w fd add?) disk) fd) data))
+                left)
+     (with-disk w
+                (with-file (l/deref-in w disk) fd
+                           (written (opened (file-of (l/deref-in w disk) fd) (if add? 1 0)) data))
+                left))
+  {:proof [(l/simp [with-open-file with-disk
+                    (the-file-is-what-was-put _ _ (by l/omega) _)
+                    (the-last-one-put-stays _ _ (by l/omega) _ _)])]})
+
+(l/deflemma after-syncing
+  "The world that `syncing` leaves, when `data` was written before."
+  [[w :world] [fd :i64] [f File] [left :nat] [then :nat]]
+  (= (with-disk (with-disk w (with-file (l/deref-in w disk) fd f) left)
+                (with-file (l/deref-in (with-disk w (with-file (l/deref-in w disk) fd f) left) disk) fd
+                           (synced (file-of (l/deref-in (with-disk w (with-file (l/deref-in w disk) fd f) left) disk) fd)))
+                then)
+     (with-disk w (with-file (l/deref-in w disk) fd (synced f)) then))
+  {:proof [(l/simp [with-disk
+                    (the-file-is-what-was-put _ _ (by l/omega) _)
+                    (the-last-one-put-stays _ _ (by l/omega) _ _)])]})
+
+(l/deflemma all-of-it
+  [[data :string]]
+  (= (subs data 0 (count data)) data)
+  {:proof [(l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs])
+           (l/exact (List/take-all (Nat/le-of-eq String/length-toList)))]})
+
+(l/deflemma writing-to
+  "`write-to!` changes one file, and all is on the disk when it returns."
+  [[w :world] [path :string] [add? :bool] [data :string] [fd :i64]]
+  (l/given [small (< (count data) 2147483648)
+            its-fd (= fd (if (= path (l/deref-in w log-path)) 3 4))]
+    (l/exists [d Disk left :nat]
+      (and (= (l/after w (durable/write-to! path add? data)) (with-disk w d left))
+           (or (= d (l/deref-in w disk))
+               (l/exists [f File]
+                 (and (= d (with-file (l/deref-in w disk) fd f))
+                      (what-a-write-leaves? (opened (file-of (l/deref-in w disk) fd) (if add? 1 0)) data f))))
+           (l/implies (l/returns? w (durable/write-to! path add? data))
+                      (= d (with-file (l/deref-in w disk) fd
+                                      (synced (written (opened (file-of (l/deref-in w disk) fd) (if add? 1 0))
+                                                       data))))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [off (= (l/deref-in w calls-left) 0)]
+             [(l/refine [(l/deref-in w disk) (l/deref-in w calls-left) ?_ (Or/left l/rfl) ?_])
+              (l/rw [the-same-disk])
+              (l/all-goals (l/simp [durable/write-to! open-write power? off durable/done!]))]
+             [(l/obtain [its-fd-is open-now] := (opening w path add? fd (by l/omega) off its-fd))
+              (l/have no-error (not (< fd 0)) :by [(l/rw [its-fd]) (l/split) (l/all-goals l/omega)])
+              (l/obtain [to left inside is-then all] := (writing (with-open-file w fd add?) fd (by l/omega) data path small))
+              (l/if [back (l/returns? (with-open-file w fd add?) (durable/write-from! fd data 0 path))]
+                [(l/obtain [gave after-it is _] := (l/returned back))
+                 (l/have to-is := (all back))
+                 (l/subst to-is)
+                 (l/simp [is] :at is-then)
+                 (l/rw [(after-writing _ _ (by l/omega) _ _ _) all-of-it] :at is-then)
+                 (l/if [off-now (= (l/deref-in after-it calls-left) 0)]
+                   [(l/obtain [_ _ failed nothing-done] := (without-power after-it path 0 (by l/omega) fd (by l/omega) off-now))
+                    (l/rw [is-then] :at [failed nothing-done])
+                    (l/refine [(with-file (l/deref-in w disk) fd
+                                          (written (opened (file-of (l/deref-in w disk) fd) (if add? 1 0)) data))
+                               left ?_
+                               (Or/right [_ l/rfl (Or/left [(count data) (by l/omega) (by (l/rw [all-of-it]))])])
+                               ?_])
+                    (l/all-goals
+                      (l/simp [durable/write-to! its-fd-is open-now durable/done! no-error is failed nothing-done is-then]))]
+                   [(l/obtain [worked synced-now] := (syncing after-it fd (by l/omega) off-now))
+                    (l/rw [is-then] :at worked)
+                    (l/rw [is-then (after-syncing _ _ (by l/omega) _ _ _)] :at synced-now)
+                    (l/refine [(with-file (l/deref-in w disk) fd
+                                          (synced (written (opened (file-of (l/deref-in w disk) fd) (if add? 1 0)) data)))
+                               (- (l/deref-in after-it calls-left) 1) ?_
+                               (Or/right [_ l/rfl (Or/right l/rfl)])
+                               ?_])
+                    (l/all-goals
+                      (l/simp [durable/write-to! its-fd-is open-now durable/done! no-error is worked synced-now is-then]))])]
+                [(l/obtain [thrown after-it is] := (l/threw back))
+                 (l/simp [is] :at is-then)
+                 (l/rw [(after-writing _ _ (by l/omega) _ _ _)] :at is-then)
+                 (l/refine [(with-file (l/deref-in w disk) fd
+                                       (written (opened (file-of (l/deref-in w disk) fd) (if add? 1 0)) (subs data 0 to)))
+                            left ?_
+                            (Or/right [_ l/rfl (Or/left [to inside l/rfl])])
+                            ?_])
+                 (l/all-goals
+                   (l/simp [durable/write-to! its-fd-is open-now durable/done! no-error is is-then]))])])]})
+
+(l/deflemma appending
+  "`append!` leaves the store's file as it was, with a start of the data behind it, or
+  with all of it."
+  [[w :world] [path :string] [data :string]]
+  (l/given [small (< (count data) 2147483648)
+            the-store (= path (l/deref-in w log-path))]
+    (l/exists [d Disk left :nat]
+      (and (= (l/after w (durable/append! path data)) (with-disk w d left))
+           (or (= d (l/deref-in w disk))
+               (l/exists [f File]
+                 (and (= d (with-file (l/deref-in w disk) 3 f))
+                      (what-a-write-leaves? (opened (:log (l/deref-in w disk)) 1) data f))))
+           (l/implies (l/returns? w (durable/append! path data))
+                      (= d (with-file (l/deref-in w disk) 3
+                                      (synced (written (opened (:log (l/deref-in w disk)) 1) data))))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [d left is-then changed all] := (writing-to w path true data 3 (by l/omega) small (by (l/simp [the-store]))))
+           (l/simp [file-of] :at [changed all])
+           (l/exact [d left is-then changed all])]})
+
+(defn whole-file
+  "A file with `data`, all of it on the disk."
+  [data]
+  {:there true :bytes data :kept (count data)})
+(l/defschema whole-file [[data :string]] File)
+
+(l/deflemma another-path
+  [[path :string]]
+  (not (= (str path ".new") path))
+  {:proof [l/simp]})
+
+(l/deflemma renaming
+  [[w :world] [d Disk] [left :nat] [from :string] [to :string]]
+  (l/given [on (not (= left 0))
+            the-store (= to (l/deref-in w log-path))]
+    (and (= (l/result (with-disk w d left) (rename-file from to)) 0)
+         (= (l/after (with-disk w d left) (rename-file from to)) (with-disk w (renamed d) (- left 1)))))
+  {:proof [(l/simp [rename-file power? on the-store with-disk])]})
+
+(l/deflemma naming
+  [[w :world] [d Disk] [left :nat] [path :string]]
+  (l/given [on (not (= left 0))]
+    (and (= (l/result (with-disk w d left) (sync-dir path)) 0)
+         (= (l/after (with-disk w d left) (sync-dir path)) (with-disk w (with-its-name d) (- left 1)))))
+  {:proof [(l/simp [sync-dir power? on with-disk])]})
+
+(l/deflemma neither-without-power
+  [[w :world] [d Disk] [from :string] [to :string] [path :string]]
+  (and (= (l/result (with-disk w d 0) (rename-file from to)) -5)
+       (= (l/after (with-disk w d 0) (rename-file from to)) (with-disk w d 0))
+       (= (l/result (with-disk w d 0) (sync-dir path)) -5)
+       (= (l/after (with-disk w d 0) (sync-dir path)) (with-disk w d 0)))
+  {:proof [(l/simp [rename-file sync-dir power? with-disk])]})
+
+(l/defprop the-old-or-the-new?
+  "Whether the disk `d` has, for the store, what `d0` had, or `data`, whose name may still
+  mean what `d0` had."
+  [[d0 Disk] [d Disk] [data :string]]
+  (or (and (= (:log d) (:log d0))
+           (= (:before d) (:before d0))
+           (= (:named d) (:named d0)))
+      (and (= (:log d) (whole-file data))
+           (or (= (:named d) true)
+               (= (:before d) (if (:named d0) (:log d0) (:before d0)))))))
+
+(l/deflemma written-anew
+  "What is written to a file that was opened anew, and synced, is the whole file."
+  [[f File] [data :string]]
+  (= (synced (written (opened f 0) data)) (whole-file data))
+  {:proof [(l/simp [synced written opened whole-file])]})
+
+(l/deflemma replacing
+  "`replace!` leaves the store's file as it was, or all of `data` in its place; when it
+  returns, the latter, and its name is on the disk too."
+  [[w :world] [path :string] [data :string]]
+  (l/given [small (< (count data) 2147483648)
+            the-store (= path (l/deref-in w log-path))]
+    (l/exists [d Disk left :nat]
+      (and (= (l/after w (durable/replace! path data)) (with-disk w d left))
+           (the-old-or-the-new? (l/deref-in w disk) d data)
+           (l/implies (l/returns? w (durable/replace! path data))
+                      (and (= (:log d) (whole-file data)) (= (:named d) true))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [d left is-then changed all] :=
+                     (writing-to w (str path ".new") false data 4 (by l/omega) small
+                                 (by (l/simp [(<- the-store)]))))
+           (l/have as-it-was (and (= (:log d) (:log (l/deref-in w disk)))
+                                  (= (:before d) (:before (l/deref-in w disk)))
+                                  (= (:named d) (:named (l/deref-in w disk))))
+             :by [(l/obtain (or same [f is _]) := changed)
+                  [(l/simp [same])]
+                  [(l/simp [is with-file])]])
+           (l/if [back (l/returns? w (durable/write-to! (str path ".new") false data))]
+             [(l/obtain [gave after-it is _] := (l/returned back))
+              (l/have d-is := (all back))
+              (l/simp [is] :at is-then)
+              (l/subst is-then)
+              (l/cases left
+                0 [(l/obtain [failed nothing-done _ _] := (neither-without-power w d (str path ".new") path path))
+                   (l/refine [d 0 ?_ (Or/left as-it-was) ?_])
+                   (l/all-goals (l/simp [durable/replace! durable/sync-dir! durable/done! is failed nothing-done]))]
+                (inc more) [(l/obtain [worked renamed-now] := (renaming w d (+ more 1) (str path ".new") path (by l/omega) the-store))
+                            (l/have the-new (= (:log (renamed d)) (whole-file data))
+                              :by [(l/rw [d-is])
+                                   (l/simp [renamed with-file file-of (written-anew _ _)])])
+                            (l/have the-one-before
+                              (= (:before (renamed d))
+                                 (if (:named (l/deref-in w disk))
+                                   (:log (l/deref-in w disk))
+                                   (:before (l/deref-in w disk))))
+                              :by [(l/obtain [log before named] := as-it-was)
+                                   (l/simp [renamed log before named])])
+                            (l/cases more
+                              0 [(l/obtain [_ _ failed nothing-done] :=
+                                           (neither-without-power w (renamed d) path path (durable/parent-dir path)))
+                                 (l/refine [(renamed d) 0 ?_ (Or/right [the-new (Or/right the-one-before)]) ?_])
+                                 (l/all-goals (l/simp [durable/replace! durable/sync-dir! durable/done! is worked renamed-now failed nothing-done]))]
+                              (inc still) [(l/obtain [synced-it named-now] :=
+                                                     (naming w (renamed d) (+ still 1) (durable/parent-dir path) (by l/omega)))
+                                           (l/refine [(with-its-name (renamed d)) still ?_
+                                                      (Or/right [(by (l/simp [with-its-name the-new]))
+                                                                 (Or/left (by (l/simp [with-its-name])))])
+                                                      ?_])
+                                           (l/all-goals
+                                             (l/simp [durable/replace! durable/sync-dir! durable/done! is worked renamed-now synced-it
+                                                      named-now with-its-name the-new]))])])]
+             [(l/obtain [thrown after-it is] := (l/threw back))
+              (l/simp [is] :at is-then)
+              (l/refine [d left ?_ (Or/left as-it-was) ?_])
+              (l/all-goals (l/simp [durable/replace! is is-then]))])]})
+
+;; ---------------------------------------------------------------------------
+;; What a file gives to a node that starts with it
+;; ---------------------------------------------------------------------------
+
+(l/defprop cut-frame?
+  "Whether `cut` is a start of the frame of a record, and not all of it."
+  [[cut :string]]
+  (l/exists [r :any]
+    (and (<= (count (bin/body-bytes r)) 2147483630)
+         (= cut (subs (bin/frame (bin/body-bytes r)) 0 (count cut)))
+         (< (count cut) (count (bin/frame (bin/body-bytes r)))))))
+
+(l/defprop gives?
+  "Whether a node that starts with the file `f` has the state `s`; `init` is what one has
+  that never ran."
+  [[f File] [init :any] [s :any]]
+  (or (and (= (:there f) false) (= s init))
+      (and (= (:there f) true)
+           (< (count (:bytes f)) 2147483648)
+           (l/exists [records [:vec :any] cut :string]
+             (and (= (:bytes f) (str (bytes/frames records) cut))
+                  (l/forall [r :in records] (bytes/saved? r))
+                  (< 0 (count records))
+                  (= (storage/state-of records) s)
+                  (cut-frame? cut))))))
+
+(l/defprop settled?
+  "Whether `s` is on the disk, and nothing that happens to the machine takes it away."
+  [[d Disk] [s :any]]
+  (and (= (:named d) true)
+       (= (:there (:log d)) true)
+       (= (:kept (:log d)) (count (:bytes (:log d))))
+       (< (count (:bytes (:log d))) 2147483648)
+       (l/exists [records [:vec :any]]
+         (and (= (:bytes (:log d)) (bytes/frames records))
+              (l/forall [r :in records] (bytes/saved? r))
+              (< 0 (count records))
+              (= (storage/state-of records) s)))))
+
+(l/defprop gives-either?
+  "Whether a node has `a` or `b` when it starts again, whatever happens to the machine."
+  [[d Disk] [init :any] [a :any] [b :any]]
+  (l/forall [c Crash]
+    (or (gives? (:log (after-crash d c)) init a)
+        (gives? (:log (after-crash d c)) init b))))
+
+(l/defprop gives-it-or-what-it-did?
+  "Whether, whatever happens to the machine, a node that starts with the disk `d` has `s`,
+  or finds the very file that it would have found with `before`."
+  [[before Disk] [d Disk] [init :any] [s :any]]
+  (l/forall [c Crash]
+    (or (gives? (:log (after-crash d c)) init s)
+        (= (:log (after-crash d c)) (:log (after-crash before c))))))
+
+(l/deflemma nothing-cut []
+  (cut-frame? "")
+  {:proof [(l/have short (<= (count (bin/body-bytes nil)) 2147483630) :by [l/decide-kernel])
+           (l/have size := (bytes/count-of-a-frame _ short))
+           (l/refine [nil short (by (l/simp [subs])) ?_])
+           (l/simp :only [size String/length-empty])
+           l/omega]})
+
+(l/deflemma what-is-kept-stays
+  [[f File] [c Crash]]
+  (l/given [all (= (:kept f) (count (:bytes f)))]
+    (= (left-of f c) f))
+  {:proof [(l/have same (= (max (:kept f) (min (:left c) (count (:bytes f)))) (count (:bytes f)))
+             :by [(l/rw [all]) l/omega])
+           (l/unfold left-of)
+           (l/rw [same])
+           (l/simp :only [all-of-it])
+           (l/rw [(<- all)])]})
+
+(l/deflemma a-settled-file-stays
+  [[d Disk] [s :any] [c Crash]]
+  (l/given [is (settled? d s)]
+    (= (:log (after-crash d c)) (:log d)))
+  {:proof [(l/obtain [named _ kept _ _] := is)
+           (l/unfold after-crash)
+           (l/split)
+           [(l/simp [named (what-is-kept-stays _ c kept)])]
+           [l/rfl]]})
+
+(l/deflemma settled-is-given
+  [[d Disk] [init :any] [s :any] [c Crash]]
+  (l/given [is (settled? d s)]
+    (gives? (:log (after-crash d c)) init s))
+  {:proof [(l/rw [(a-settled-file-stays d s c is)])
+           (l/obtain [_ there _ small [records are saved some state]] := is)
+           (l/exact (Or/right [there small [records "" (by (l/simp [are])) saved some state nothing-cut]]))]})
+
+(l/deflemma a-start-of-both
+  [[a :string] [b :string] [n :nat]]
+  (l/given [past (<= (count a) n)]
+    (= (subs (str a b) 0 n) (str a (subs b 0 (- n (count a))))))
+  {:proof [(l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs String/toList-append List/take-from-both])
+           (l/rw [String/length-toList (List/take-all (by (l/rw [String/length-toList]) (l/exact past)))])]})
+
+(l/deflemma a-start-of-a-start
+  [[s :string] [n :nat] [k :nat]]
+  (l/given [less (<= k n)]
+    (= (subs (subs s 0 n) 0 k) (subs s 0 k)))
+  {:proof [(l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs List/take-of-take])
+           l/omega]})
+
+(l/deflemma frames-and-one-more
+  [[records [:vec :any]] [r :any]]
+  (= (bytes/frames (conj records r))
+     (str (bytes/frames records) (bin/frame (bin/body-bytes r))))
+  {:proof [(l/simp [bytes/frames])]})
+
+(l/deflemma the-state-of-one-more
+  [[records [:vec :any]] [r :any]]
+  (= (storage/state-of (conj records r))
+     (storage/read-record (storage/state-of records) r))
+  {:proof [(l/simp [storage/state-of])]})
+
+(l/deflemma a-start-of-a-frame-gives
+  "The state before, or with all of the frame the one after its record."
+  [[f File] [init :any] [records [:vec :any]] [r :any] [n :nat]]
+  (l/given [there (= (:there f) true)
+            small (< (count (:bytes f)) 2147483648)
+            saved (l/forall [x :in records] (bytes/saved? x))
+            some (< 0 (count records))
+            saved-too (bytes/saved? r)
+            are (= (:bytes f) (str (bytes/frames records) (subs (bin/frame (bin/body-bytes r)) 0 n)))
+            inside (<= n (count (bin/frame (bin/body-bytes r))))]
+    (or (gives? f init (storage/state-of records))
+        (gives? f init (storage/read-record (storage/state-of records) r))))
+  {:proof [(l/if [all (= n (count (bin/frame (bin/body-bytes r))))]
+             [(l/rw [all all-of-it (<- (frames-and-one-more records r))] :at are)
+              (l/refine (Or/right (Or/right [there small [(conj records r) "" (by (l/simp [are])) ?_ (by l/simp)
+                                                           (the-state-of-one-more records r) nothing-cut]])))
+              (l/intro x in)
+              (l/obtain (or old new) := ((Iff/forward List/mem-append) in))
+              [(l/exact (saved x old))]
+              [(l/simp :at new) (l/rw [new]) (l/exact saved-too)]]
+             [(l/have size (= (count (subs (bin/frame (bin/body-bytes r)) 0 n)) n)
+                :by [(l/simp [subs]) (l/rw [String/length-toList]) l/omega])
+              (l/refine (Or/left (Or/right [there small [records _ are saved some l/rfl
+                                                          [r (And/right (And/right saved-too)) ?_ ?_]]])))
+              [(l/rw [size])]
+              [(l/rw [size]) l/omega]])]})
+
+(l/deflemma what-a-crash-leaves-of-an-append
+  [[f File] [old :string] [data :string] [n :nat] [c Crash]]
+  (l/given [are (= (:bytes f) (str old (subs data 0 n)))
+            inside (<= n (count data))
+            kept (<= (count old) (:kept f))
+            no-more (<= (:kept f) (count (:bytes f)))]
+    (l/exists [k :nat]
+      (and (= (:bytes (left-of f c)) (str old (subs data 0 k)))
+           (<= k (count data))
+           (<= (count (:bytes (left-of f c))) (count (:bytes f))))))
+  {:proof [(l/have part (= (count (subs data 0 n)) n)
+             :by [(l/simp [subs]) (l/rw [String/length-toList]) l/omega])
+           (l/have size (= (count (:bytes f)) (+ (count old) n))
+             :by [(l/rw [are]) (l/simp :only [String/length-append part])])
+           (l/have m (l/exists [m :nat]
+                       (and (= (max (:kept f) (min (:left c) (count (:bytes f)))) m)
+                            (<= (count old) m) (<= m (+ (count old) n))))
+             :by [(l/exact [_ l/rfl (by l/omega) (by l/omega)])])
+           (l/obtain [m is-m past within] := m)
+           (l/have now (= (:bytes (left-of f c)) (str old (subs data 0 (- m (count old)))))
+             :by [(l/unfold left-of)
+                  (l/rw [is-m are])
+                  (l/simp :only [])
+                  (l/rw [(a-start-of-both _ _ _ past) (a-start-of-a-start _ _ _ (by l/omega))])])
+           (l/refine [(- m (count old)) now (by l/omega) ?_])
+           (l/rw [now size])
+           (l/simp [subs])
+           l/omega]})
+
+(l/deflemma after-a-replace
+  "What `replace!` leaves gives the new state, or the file that was there."
+  [[before Disk] [d Disk] [init :any] [s :any]]
+  (l/given [is (the-old-or-the-new? before d (bin/frame (bin/body-bytes (storage/whole s))))
+            saved (bytes/saved? (storage/whole s))]
+    (gives-it-or-what-it-did? before d init s))
+  {:proof [(l/intro c)
+           (l/have size := (bytes/count-of-a-frame _ (And/right (And/right saved))))
+           (l/have new (gives? (whole-file (bin/frame (bin/body-bytes (storage/whole s)))) init s)
+             :by [(l/refine (Or/right [l/rfl ?_ [(cons (storage/whole s) []) "" ?_ ?_ (by l/simp) ?_ nothing-cut]]))
+                  [(l/simp :only [whole-file size])
+                   (l/have fits := (And/right (And/right saved)))
+                   l/omega]
+                  [(l/simp [whole-file bytes/frames])]
+                  [(l/simp) (l/exact saved)]
+                  [l/rfl]])
+           (l/obtain (or [log was named] [log then-named]) := is)
+           [(l/refine (Or/right ?_))
+            (l/simp [after-crash log was named])]
+           [(l/if [stays (or (= (:lost c) false) (= (:named d) true) (= (:renamed c) true))]
+              [(l/refine (Or/left ?_))
+               (l/have same (= (:log (after-crash d c)) (:log d))
+                 :by [(l/have whole-one := (what-is-kept-stays (:log d) c (by (l/rw [log]) l/rfl)))
+                      (l/simp [after-crash whole-one])
+                      l/grind])
+               (l/rw [same log])
+               (l/exact new)]
+              [(l/refine (Or/right ?_))
+               (l/simp :at stays)
+               (l/obtain [lost not-named not-renamed] := stays)
+               (l/simp [not-named] :at then-named)
+               (l/simp [after-crash lost not-named not-renamed then-named])])]]})
+
+(l/deflemma after-an-append
+  "What `append!` leaves gives the state that was there, or the one after the record."
+  [[before Disk] [f File] [init :any] [s :any] [r :any]]
+  (l/given [was (settled? before s)
+            saved (bytes/saved? r)
+            fits (< (+ (count (:bytes (:log before))) (count (bin/frame (bin/body-bytes r)))) 2147483648)
+            is (what-a-write-leaves? (opened (:log before) 1) (bin/frame (bin/body-bytes r)) f)]
+    (gives-either? (with-file before 3 f) init s (storage/read-record s r)))
+  {:proof [(l/intro c)
+           (l/obtain [named there kept small [records are all-saved some state]] := was)
+           (l/have written-so-far
+             (l/exists [n :nat]
+               (and (= (:there f) true)
+                    (= (:bytes f) (str (bytes/frames records) (subs (bin/frame (bin/body-bytes r)) 0 n)))
+                    (<= n (count (bin/frame (bin/body-bytes r))))
+                    (<= (count (bytes/frames records)) (:kept f))
+                    (<= (:kept f) (count (:bytes f)))))
+             :by [(l/obtain (or [n inside is-f] is-f) := is)
+                  [(l/refine [n (by (l/rw [is-f]) l/rfl) (by (l/rw [is-f]) (l/simp [written opened are]))
+                              inside ?_ ?_])
+                   [(l/rw [is-f]) (l/simp [written opened kept are])]
+                   [(l/rw [is-f]) (l/simp [written opened kept])]]
+                  [(l/refine [(count (bin/frame (bin/body-bytes r))) (by (l/rw [is-f]) l/rfl)
+                              (by (l/rw [is-f all-of-it]) (l/simp [synced written opened are]))
+                              (Nat/le-refl _) ?_ ?_])
+                   [(l/rw [is-f]) (l/simp [synced written opened are])]
+                   [(l/rw [is-f]) (l/simp [synced])]]])
+           (l/obtain [n f-there f-bytes inside f-kept no-more] := written-so-far)
+           (l/have f-small (<= (count (:bytes f)) (+ (count (bytes/frames records)) (count (bin/frame (bin/body-bytes r)))))
+             :by [(l/rw [f-bytes])
+                  (l/simp [subs])
+                  l/omega])
+           (l/rw [are] :at fits)
+           (l/subst state)
+           (l/if [lost (= (:lost c) true)]
+             [(l/have log (= (:log (after-crash (with-file before 3 f) c)) (left-of f c))
+                :by [(l/simp [after-crash with-file lost named])])
+              (l/rw [log])
+              (l/obtain [k bytes-left in-frame no-longer] :=
+                        (what-a-crash-leaves-of-an-append f _ _ n c f-bytes inside f-kept no-more))
+              (l/exact (a-start-of-a-frame-gives _ init records r k (by (l/simp [left-of f-there])) (by l/omega)
+                                                 all-saved some saved bytes-left in-frame))]
+             [(l/simp :at lost)
+              (l/have log (= (:log (after-crash (with-file before 3 f) c)) f)
+                :by [(l/simp [after-crash with-file lost])])
+              (l/rw [log])
+              (l/exact (a-start-of-a-frame-gives _ init records r n f-there (by l/omega)
+                                                 all-saved some saved f-bytes inside))])]})
+
+(l/deflemma settled-with-one-more
+  [[before Disk] [s :any] [r :any]]
+  (l/given [was (settled? before s)
+            saved (bytes/saved? r)
+            fits (< (+ (count (:bytes (:log before))) (count (bin/frame (bin/body-bytes r)))) 2147483648)]
+    (settled? (with-file before 3
+                         (synced (written (opened (:log before) 1) (bin/frame (bin/body-bytes r)))))
+              (storage/read-record s r)))
+  {:proof [(l/obtain [named there kept small [records are all-saved some state]] := was)
+           (l/subst state)
+           (l/refine [(by (l/simp [with-file named])) (by (l/simp [with-file synced written opened]))
+                      (by (l/simp [with-file synced])) ?_
+                      [(conj records r) ?_ ?_ (by l/simp) (the-state-of-one-more records r)]])
+           [(l/simp [with-file synced written opened])
+            l/omega]
+           [(l/rw [frames-and-one-more])
+            (l/simp [with-file synced written opened are])]
+           [(l/intro x in)
+            (l/obtain (or old new) := ((Iff/forward List/mem-append) in))
+            [(l/exact (all-saved x old))]
+            [(l/simp :at new) (l/rw [new]) (l/exact saved)]]]})
+
+(l/deflemma settled-when-replaced
+  [[d Disk] [s :any]]
+  (l/given [log (= (:log d) (whole-file (bin/frame (bin/body-bytes (storage/whole s)))))
+            named (= (:named d) true)
+            saved (bytes/saved? (storage/whole s))]
+    (settled? d s))
+  {:proof [(l/have size := (bytes/count-of-a-frame _ (And/right (And/right saved))))
+           (l/have fits := (And/right (And/right saved)))
+           (l/refine [named (by (l/rw [log]) l/rfl) (by (l/rw [log]) l/rfl) ?_
+                      [(cons (storage/whole s) []) ?_ ?_ (by l/simp) l/rfl]])
+           [(l/rw [log])
+            (l/simp :only [whole-file size])
+            l/omega]
+           [(l/rw [log]) (l/simp [whole-file bytes/frames])]
+           [(l/simp) (l/exact saved)]]})
+
+;; ---------------------------------------------------------------------------
+;; The calls on the store's file
+;; ---------------------------------------------------------------------------
+
+(l/deflemma after-a-cut
+  "What `load!` leaves of a file that a crash cut short gives what the file gave, and once
+  the file's name is on the disk it always does."
+  [[before Disk] [init :any] [records [:vec :any]] [rest-of-it :string]]
+  (l/given [there (= (:there (:log before)) true)
+            small (< (count (:bytes (:log before))) 2147483648)
+            are (= (:bytes (:log before)) (str (bytes/frames records) rest-of-it))
+            saved (l/forall [r :in records] (bytes/saved? r))
+            some (< 0 (count records))]
+    (and (= (:log (cut before (count (bytes/frames records)))) (whole-file (bytes/frames records)))
+         (gives-it-or-what-it-did? before (cut before (count (bytes/frames records))) init (storage/state-of records))
+         (settled? (with-its-name (cut before (count (bytes/frames records)))) (storage/state-of records))))
+  {:proof [(l/have log (= (:log (cut before (count (bytes/frames records)))) (whole-file (bytes/frames records)))
+             :by [(l/simp [cut synced whole-file there are])
+                  (l/have start := (a-start-of-both (bytes/frames records) rest-of-it (count (bytes/frames records)) (Nat/le-refl _)))
+                  (l/have none (= (subs rest-of-it 0 0) "") :by [(l/simp [subs])])
+                  (l/simp [none] :at start)
+                  (l/simp [start])])
+           (l/have fits (< (count (bytes/frames records)) 2147483648)
+             :by [(l/rw [are] :at small) (l/simp :only [String/length-append] :at small) l/omega])
+           (l/refine [log ?_ [l/rfl (by (l/simp [with-its-name log]) l/rfl) (by (l/simp [with-its-name log]) l/rfl)
+                              (by (l/simp [with-its-name log]) (l/exact fits))
+                              [records (by (l/simp [with-its-name log]) l/rfl) saved some l/rfl]]])
+           (l/intro c)
+           (l/have gives (gives? (whole-file (bytes/frames records)) init (storage/state-of records))
+             :by [(l/exact (Or/right [l/rfl fits [records "" (by (l/simp [whole-file])) saved some l/rfl nothing-cut]]))])
+           (l/if [stays (or (= (:lost c) false) (= (:named before) true) (= (:renamed c) true))]
+             [(l/refine (Or/left ?_))
+              (l/have same (= (:log (after-crash (cut before (count (bytes/frames records))) c)) (whole-file (bytes/frames records)))
+                :by [(l/have whole-one := (what-is-kept-stays (whole-file (bytes/frames records)) c l/rfl))
+                     (l/have named (= (:named (cut before (count (bytes/frames records)))) (:named before)) :by [l/rfl])
+                     (l/simp [after-crash named log whole-one])
+                     l/grind])
+              (l/rw [same])
+              (l/exact gives)]
+             [(l/refine (Or/right ?_))
+              (l/simp :at stays)
+              (l/obtain [lost not-named not-renamed] := stays)
+              (l/simp [after-crash cut lost not-named not-renamed])])]})
+
+(l/deflemma reading
+  "Nothing is changed by it."
+  [[w :world] [path :string]]
+  (and (= (l/result w (read-whole path)) (:bytes (:log (l/deref-in w disk))))
+       (= (l/after w (read-whole path)) w)
+       (= (l/result w (size-of path)) (l/int (count (:bytes (:log (l/deref-in w disk))))))
+       (= (l/after w (size-of path)) w))
+  {:proof [(l/simp [read-whole size-of])]})
+
+(l/deflemma cutting
+  [[w :world] [path :string] [n :i64]]
+  (and (l/implies (= (l/deref-in w calls-left) 0)
+                  (and (= (l/result w (cut-file path n)) -5)
+                       (= (l/after w (cut-file path n)) w)))
+       (l/implies (not (= (l/deref-in w calls-left) 0))
+                  (and (= (l/result w (cut-file path n)) 0)
+                       (= (l/after w (cut-file path n))
+                          (with-disk w (cut (l/deref-in w disk) n) (- (l/deref-in w calls-left) 1))))))
+  {:proof [(l/refine [?_ ?_])
+           (l/all-goals (l/intro power))
+           (l/all-goals (l/simp [cut-file power? power with-disk]))]})
+
+(l/deflemma what-a-crash-leaves-is-undamaged
+  [[records [:vec :any]] [cut :string] [found bytes/Scanned]]
+  (l/given [ends (= (:end found) (count (bytes/frames records)))
+            torn (l/iff (:torn? found) (< 0 (count cut)))
+            some (not (= (count (:records found)) 0))]
+    (durable/undamaged? found (l/int (count (str (bytes/frames records) cut)))))
+  {:proof [(l/if [none (= (count cut) 0)]
+             [(l/simp [durable/undamaged? ends none])
+              (l/intro is-empty)
+              (l/simp [is-empty] :at some)]
+             [(l/have is-torn := ((Iff/backward torn) (by l/omega)))
+              (l/simp [durable/undamaged? is-torn])
+              (l/intro is-empty)
+              (l/simp [is-empty] :at some)])]})
+
+(l/deflemma a-count-is-no-error
+  [[n :nat]]
+  (not (< (l/int n) 0))
+  {:proof [l/omega]})
+
+(l/deflemma loading
+  "`load!` leaves the file as it was, or without what a crash had cut short; when it
+  returns, that is on the disk, and what it returns is what the file gives."
+  [[w :world] [path :string] [init :any] [s :any]]
+  (l/given [the-store (= path (l/deref-in w log-path))
+            there (= (:there (:log (l/deref-in w disk))) true)
+            is (gives? (:log (l/deref-in w disk)) init s)]
+    (l/exists [d Disk left :nat]
+      (and (= (l/after w (durable/load! path)) (with-disk w d left))
+           (gives-it-or-what-it-did? (l/deref-in w disk) d init s)
+           (l/implies (l/returns? w (durable/load! path))
+                      (and (settled? d s)
+                           (= (:bytes (l/result w (durable/load! path))) (count (:bytes (:log d))))
+                           (= (storage/state-of (:records (l/result w (durable/load! path)))) s))))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/obtain (or [not-there _] [_ small [records torn-off are saved some state [r fits part not-all]]]) := is)
+           [(l/rw [there] :at not-there) (l/simp :at not-there)]
+           [(l/have in-31 (< (+ (count (bytes/frames records)) (count torn-off)) 2147483648)
+              :by [(l/rw [are] :at small) (l/simp :only [String/length-append] :at small) l/omega])
+            (l/obtain [found ends torn] :=
+                      (bytes/what-a-crash-leaves-is-read records r torn-off saved fits part not-all in-31))
+            (l/have fine := (what-a-crash-leaves-is-undamaged records torn-off _ ends torn
+                              (by (l/rw [found]) l/omega)))
+            (l/obtain [raw same-1 size same-2] := (reading w path))
+            (l/rw [(<- are)] :at [found ends fine])
+            (l/obtain [kept no-worse settled] :=
+                      (after-a-cut (l/deref-in w disk) init records torn-off there small are saved some))
+            (l/obtain [without with] := (cutting w path (l/int (count (bytes/frames records))) (by l/omega)))
+            (l/subst state)
+            (l/if [off (= (l/deref-in w calls-left) 0)]
+              [(l/obtain [failed nothing-done] := (without off))
+               (l/refine [(l/deref-in w disk) (l/deref-in w calls-left) ?_ (fn [c] (Or/right l/rfl)) ?_])
+               (l/all-goals
+                 (l/simp [durable/load! bin/read-file durable/sync-dir! durable/done! a-count-is-no-error raw same-1 size same-2 found ends fine failed nothing-done
+                          the-same-disk]))]
+              [(l/obtain [worked cut-now] := (with off))
+               (l/if [last-one (= (- (l/deref-in w calls-left) 1) 0)]
+                 [(l/rw [last-one] :at cut-now)
+                  (l/obtain [_ _ failed nothing-done] :=
+                            (neither-without-power w (cut (l/deref-in w disk) (count (bytes/frames records)))
+                                                   path path (durable/parent-dir path)))
+                  (l/refine [(cut (l/deref-in w disk) (count (bytes/frames records))) 0 ?_ no-worse ?_])
+                  (l/all-goals
+                    (l/simp [durable/load! bin/read-file durable/sync-dir! durable/done! a-count-is-no-error raw same-1 size same-2 found ends fine worked cut-now
+                             failed nothing-done]))]
+                 [(l/obtain [synced-it named-now] :=
+                            (naming w (cut (l/deref-in w disk) (count (bytes/frames records)))
+                                    (- (l/deref-in w calls-left) 1) (durable/parent-dir path) last-one))
+                  (l/refine [(with-its-name (cut (l/deref-in w disk) (count (bytes/frames records))))
+                             (- (- (l/deref-in w calls-left) 1) 1) ?_
+                             (fn [c] (Or/left (settled-is-given _ init _ c settled))) ?_])
+                  [(l/simp [durable/load! bin/read-file durable/sync-dir! durable/done! a-count-is-no-error raw same-1 size same-2 found ends
+                            fine worked cut-now synced-it named-now])]
+                  [(l/intro _)
+                   (l/refine [settled ?_ ?_])
+                   (l/all-goals
+                     (l/simp [durable/load! bin/read-file durable/sync-dir! durable/done! a-count-is-no-error raw same-1 size same-2 found ends
+                              fine worked cut-now synced-it named-now with-its-name kept whole-file]))]])])]]})
+
+;; ---------------------------------------------------------------------------
+;; save!
+;; ---------------------------------------------------------------------------
+
+(l/defprop holds-a-size?
+  "Whether the store's atom for the size is one: what is put in it is there."
+  [[w :world] [store Store]]
+  (l/forall [n :i64]
+    (= (l/deref-in (l/reset-in w (:size store) n) (:size store)) n)))
+
+(l/defprop as-to-the-rest?
+  "Whether world `b` is like `a` in what a write has nothing to do with."
+  [[a :world] [b :world] [store Store]]
+  (and (= (l/deref-in b log-path) (l/deref-in a log-path))
+       (= (l/heap b :any) (l/heap a :any))
+       (l/implies (holds-a-size? a store) (holds-a-size? b store))))
+
+(l/deflemma a-size-put
+  "The store's atom for the size stays one, whatever is put in it."
+  [[w :world] [store Store] [n :i64] [d Disk] [left :nat]]
+  (l/given [size-atom (holds-a-size? w store)]
+    (and (as-to-the-rest? w (l/reset-in (with-disk w d left) (:size store) n) store)
+         (as-to-the-rest? w (with-disk w d left) store)
+         (= (l/deref-in (l/reset-in (with-disk w d left) (:size store) n) (:size store)) n)))
+  {:proof [(l/refine [[l/rfl l/rfl ?_] [l/rfl l/rfl (fn [it] it)] (size-atom n (by l/omega))])
+           (l/intro _ m in-64)
+           (l/have it := (size-atom m in-64))
+           (l/simp [with-disk] :at it)
+           (l/simp [with-disk it])]})
+
+(l/deflemma replacing-the-file
+  [[w :world] [store Store] [frame :string]]
+  (l/given [the-store (= (:path store) (l/deref-in w log-path))
+            small (< (count frame) 2147483648)
+            size-atom (holds-a-size? w store)]
+    (and (as-to-the-rest? w (l/after w (storage/replace! store frame)) store)
+         (the-old-or-the-new? (l/deref-in w disk) (l/deref-in (l/after w (storage/replace! store frame)) disk) frame)
+         (l/implies (l/returns? w (storage/replace! store frame))
+                    (and (= (:log (l/deref-in (l/after w (storage/replace! store frame)) disk)) (whole-file frame))
+                         (= (:named (l/deref-in (l/after w (storage/replace! store frame)) disk)) true)
+                         (= (l/deref-in (l/after w (storage/replace! store frame)) (:size store)) (count frame))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [d left is-then changed all] := (replacing w (:path store) frame small the-store))
+           (l/if [back (l/returns? w (durable/replace! (:path store) frame))]
+             [(l/obtain [gave after-it is _] := (l/returned back))
+              (l/have done := (all back))
+              (l/simp [is] :at is-then)
+              (l/subst is-then)
+              (l/obtain [rest _ holds] := (a-size-put w store (count frame) (by l/omega) d left size-atom))
+              (l/simp [storage/replace! is])
+              (l/exact [rest changed (And/left done) (And/right done) (by (l/simp :at holds) (l/exact holds))])]
+             [(l/obtain [thrown after-it is] := (l/threw back))
+              (l/simp [is] :at is-then)
+              (l/subst is-then)
+              (l/obtain [_ rest _] := (a-size-put w store 0 (by l/omega) d left size-atom))
+              (l/simp [storage/replace! is])
+              (l/exact [rest changed])])]})
+
+(l/deflemma appending-to-the-file
+  [[w :world] [store Store] [frame :string]]
+  (l/given [the-store (= (:path store) (l/deref-in w log-path))
+            size (= (l/deref-in w (:size store)) (count (:bytes (:log (l/deref-in w disk)))))
+            small (< (+ (count (:bytes (:log (l/deref-in w disk)))) (count frame)) 2147483648)
+            size-atom (holds-a-size? w store)]
+    (and (as-to-the-rest? w (l/after w (storage/append! store frame)) store)
+         (or (= (l/deref-in (l/after w (storage/append! store frame)) disk) (l/deref-in w disk))
+             (l/exists [f File]
+               (and (= (l/deref-in (l/after w (storage/append! store frame)) disk) (with-file (l/deref-in w disk) 3 f))
+                    (what-a-write-leaves? (opened (:log (l/deref-in w disk)) 1) frame f))))
+         (l/implies (l/returns? w (storage/append! store frame))
+                    (and (= (l/deref-in (l/after w (storage/append! store frame)) disk)
+                            (with-file (l/deref-in w disk) 3
+                                       (synced (written (opened (:log (l/deref-in w disk)) 1) frame))))
+                         (= (l/deref-in (l/after w (storage/append! store frame)) (:size store))
+                            (+ (count (:bytes (:log (l/deref-in w disk)))) (count frame)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [d left is-then changed all] := (appending w (:path store) frame (by l/omega) the-store))
+           (l/if [back (l/returns? w (durable/append! (:path store) frame))]
+             [(l/obtain [gave after-it is _] := (l/returned back))
+              (l/have done := (all back))
+              (l/simp [is] :at is-then)
+              (l/subst is-then)
+              (l/obtain [rest _ holds] :=
+                        (a-size-put w store (+ (l/int (count (:bytes (:log (l/deref-in w disk))))) (l/int (count frame)))
+                                    (by l/omega) d left size-atom))
+              (l/have sum := (l/add-of-fits (l/int (count (:bytes (:log (l/deref-in w disk))))) (l/int (count frame)) (by l/omega)))
+              (l/have size-then (= (l/deref-in (with-disk w d left) (:size store)) (count (:bytes (:log (l/deref-in w disk)))))
+                :by [(l/exact size)])
+              (l/simp :at [size-then holds])
+              (l/simp [storage/append! is size-then sum])
+              (l/exact [rest changed done holds])]
+             [(l/obtain [thrown after-it is] := (l/threw back))
+              (l/simp [is] :at is-then)
+              (l/subst is-then)
+              (l/obtain [_ rest _] := (a-size-put w store 0 (by l/omega) d left size-atom))
+              (l/simp [storage/append! is])
+              (l/exact [rest changed])])]})
+
+(l/deflemma what-is-encoded
+  "`encode-frame` throws, or gives the frame of a value that is read back."
+  [[v :any]]
+  (l/given [real (jank-value? v)
+            taken (l/exception-is-ok (bin/encode-frame v))]
+    (and (bytes/saved? v)
+         (= (l/exception-value (bin/encode-frame v) "") (bin/frame (bin/body-bytes v)))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/if [encodable (= (bin/encodable? v (bin/max-levels)) true)]
+             [(l/if [long (< 2147483630 (l/int (count (bin/body-bytes v))))]
+                [(l/simp [bin/encode-frame encodable bin/max-bytes long] :at taken)]
+                [(l/simp [bin/encode-frame encodable bin/max-bytes long])
+                 (l/exact [encodable (real _) (by l/omega)])])]
+             [(l/simp [bin/encode-frame encodable] :at taken)])]})
+
+(l/defprop has?
+  "Whether the store's file has `s` for good, and the store knows its size."
+  [[w :world] [store Store] [s :any]]
+  (and (= (:path store) (l/deref-in w log-path))
+       (holds-a-size? w store)
+       (settled? (l/deref-in w disk) s)
+       (= (l/deref-in w (:size store)) (count (:bytes (:log (l/deref-in w disk)))))))
+
+(l/defprop on-the-way?
+  "Whether world `b` is what can be left of world `a`, where the file had `s`, when `x` is
+  written: a node that starts again has the one or the other."
+  [[a :world] [b :world] [store Store] [init :any] [s :any] [x :any]]
+  (and (as-to-the-rest? a b store)
+       (gives-either? (l/deref-in b disk) init s x)))
+
+(l/deflemma writing-a-whole-state
+  [[w :world] [store Store] [init :any] [s :any] [x :any]]
+  (l/given [had (has? w store s)
+            saved (bytes/saved? (storage/whole x))]
+    (and (on-the-way? w (l/after w (storage/replace! store (bin/frame (bin/body-bytes (storage/whole x))))) store init s x)
+         (l/implies (l/returns? w (storage/replace! store (bin/frame (bin/body-bytes (storage/whole x)))))
+                    (has? (l/after w (storage/replace! store (bin/frame (bin/body-bytes (storage/whole x))))) store x))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [the-store size-atom was size] := had)
+           (l/have long := (bytes/count-of-a-frame _ (And/right (And/right saved))))
+           (l/have fits := (And/right (And/right saved)))
+           (l/obtain [rest changed all] :=
+                     (replacing-the-file w store (bin/frame (bin/body-bytes (storage/whole x))) the-store (by l/omega) size-atom))
+           (l/refine [[rest (fn [c] ?_)] (fn [back] ?_)])
+           [(l/obtain (or new same) := (after-a-replace _ _ init x changed saved c))
+            [(l/exact (Or/right new))]
+            [(l/rw [same])
+             (l/exact (Or/left (settled-is-given _ init s c was)))]]
+           [(l/obtain [log named now-size] := (all back))
+            (l/obtain [path-same _ atom-same] := rest)
+            (l/exact [(by (l/rw [path-same]) (l/exact the-store)) (atom-same size-atom)
+                      (settled-when-replaced _ x log named saved)
+                      (by (l/rw [now-size log]) l/rfl)])]]})
+
+(l/deflemma writing-a-change
+  [[w :world] [store Store] [init :any] [s :any] [r :any]]
+  (l/given [had (has? w store s)
+            saved (bytes/saved? r)
+            fits (< (+ (count (:bytes (:log (l/deref-in w disk)))) (count (bin/frame (bin/body-bytes r)))) 2147483648)]
+    (and (on-the-way? w (l/after w (storage/append! store (bin/frame (bin/body-bytes r)))) store init s (storage/read-record s r))
+         (l/implies (l/returns? w (storage/append! store (bin/frame (bin/body-bytes r))))
+                    (has? (l/after w (storage/append! store (bin/frame (bin/body-bytes r)))) store (storage/read-record s r)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [the-store size-atom was size] := had)
+           (l/obtain [rest changed all] :=
+                     (appending-to-the-file w store (bin/frame (bin/body-bytes r)) the-store size fits size-atom))
+           (l/refine [[rest (fn [c] ?_)] (fn [back] ?_)])
+           [(l/obtain (or same [f is left]) := changed)
+            [(l/rw [same])
+             (l/exact (Or/left (settled-is-given _ init s c was)))]
+            [(l/rw [is])
+             (l/exact (after-an-append _ f init s r was saved fits left c))]]
+           [(l/obtain [now now-size] := (all back))
+            (l/obtain [path-same _ atom-same] := rest)
+            (l/refine [(by (l/rw [path-same]) (l/exact the-store)) (atom-same size-atom) ?_ ?_])
+            [(l/rw [now]) (l/exact (settled-with-one-more _ s r was saved fits))]
+            [(l/rw [now-size now])
+             (l/obtain [_ there _ _ _] := was)
+             (l/simp [with-file synced written opened])]]]})
+
+(l/deflemma a-whole-state-is-a-value
+  [[x :any]]
+  (l/given [state (node-state? x)]
+    (jank-value? (storage/whole x)))
+  {:proof [(l/unfold storage/whole)
+           (l/obtain [m is-m _ all] := (And/left state))
+           (l/rw [(<- is-m)] :at all)
+           (l/apply (Iff/backward (a-map-of-values _)))
+           (l/refine [(one-key-more _ _ _ ?_ (one-key-more _ _ _ ?_ no-key)) ?_])
+           [(l/simp [bytes/lacks?])]
+           [(l/simp [bytes/lacks?])]
+           [(l/simp [nothing-in-a-keyword all])]]})
+
+(l/deflemma nothing-on-the-way
+  [[w :world] [store Store] [init :any] [s :any] [x :any]]
+  (l/given [had (has? w store s)]
+    (on-the-way? w w store init s x))
+  {:proof [(l/obtain [_ _ was _] := had)
+           (l/exact [[l/rfl l/rfl (fn [it] it)] (fn [c] (Or/left (settled-is-given _ init s c was)))])]})
+
+(l/deflemma writing-the-record
+  "`write!` of what makes `new` of `s`: a node that starts again has `s`, or what reading
+  the record back gives; the latter when it returned."
+  [[w :world] [store Store] [init :any] [s :any] [new :any]]
+  (l/given [had (has? w store s)
+            before (node-state? s)
+            state (node-state? new)]
+    (and (on-the-way? w
+                      (l/after w (storage/write! store (storage/record s new) (storage/read-record s (storage/record s new))))
+                      store init s (storage/read-record s (storage/record s new)))
+         (l/implies (l/returns? w (storage/write! store (storage/record s new) (storage/read-record s (storage/record s new))))
+                    (has? (l/after w (storage/write! store (storage/record s new) (storage/read-record s (storage/record s new))))
+                          store (storage/read-record s (storage/record s new))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have real := (a-record-is-a-value s new state))
+           (l/have later := (read-back-is-a-state s new before state))
+           (l/have record-is (or (= (storage/record s new) (storage/whole new))
+                                 (= (storage/record s new) (storage/change s new)))
+             :by [(l/unfold storage/record)
+                  (l/simp :only [])
+                  (l/split)
+                  [(l/exact (Or/right l/rfl))]
+                  [(l/exact (Or/left l/rfl))]])
+           (l/obtain (or is is) := record-is)
+           [(l/rw [is] :at real)
+            (l/rw [is (a-state-is-taken-as-it-is s new)])
+            (l/have kind (= (:kind (storage/whole new)) :state) :by [l/rfl])
+            (l/simp :at kind)
+            (l/if [fine (l/exception-is-ok (bin/encode-frame (storage/whole new)))]
+              [(l/obtain [saved frame-is] := (what-is-encoded _ real fine))
+               (l/obtain [frame gives] := (l/gave fine))
+               (l/simp [gives] :at frame-is)
+               (l/subst frame-is)
+               (l/simp [storage/write! gives kind])
+               (l/have it := (writing-a-whole-state w store init s new had saved))
+               (l/simp :at it)
+               (l/exact it)]
+              [(l/obtain [error gives] := (l/failed fine))
+               (l/simp [storage/write! gives])
+               (l/exact (nothing-on-the-way w store init s new had))])]
+           [(l/rw [is] :at [real later])
+            (l/rw [is])
+            (l/have kind := (a-change-says-that-it-is-one s new))
+            (l/simp :at kind)
+            (l/have the-file := had)
+            (l/obtain [_ _ [_ _ _ small _] size] := the-file)
+            (l/simp :at size)
+            (l/have limit (= (storage/max-file-bytes) 268435456) :by [l/rfl])
+            (l/have left := (l/sub-of-fits 268435456 (l/int (count (:bytes (:log (l/deref-in w disk))))) (by l/omega)))
+            (l/if [fine (l/exception-is-ok (bin/encode-frame (storage/change s new)))]
+              [(l/obtain [saved frame-is] := (what-is-encoded _ real fine))
+               (l/obtain [frame gives] := (l/gave fine))
+               (l/simp [gives] :at frame-is)
+               (l/subst frame-is)
+               (l/if [room (<= (l/int (count (bin/frame (bin/body-bytes (storage/change s new)))))
+                               (- 268435456 (l/int (count (:bytes (:log (l/deref-in w disk)))))))]
+                 [(l/have it := (writing-a-change w store init s _ had saved (by l/omega)))
+                  (l/simp :at it)
+                  (l/simp [storage/write! gives kind limit size left room])
+                  (l/exact it)]
+                 [(l/have whole-real := (a-whole-state-is-a-value _ later))
+                  (l/if [whole-fine (l/exception-is-ok (bin/encode-frame (storage/whole (storage/read-record s (storage/change s new)))))]
+                    [(l/obtain [whole-saved whole-is] := (what-is-encoded _ whole-real whole-fine))
+                     (l/obtain [whole-frame whole-gives] := (l/gave whole-fine))
+                     (l/simp [whole-gives] :at whole-is)
+                     (l/subst whole-is)
+                     (l/have it := (writing-a-whole-state w store init s _ had whole-saved))
+                     (l/simp :at it)
+                     (l/simp [storage/write! gives kind limit size left room whole-gives])
+                     (l/exact it)]
+                    [(l/obtain [error whole-gives] := (l/failed whole-fine))
+                     (l/simp [storage/write! gives kind limit size left room whole-gives])
+                     (l/exact (nothing-on-the-way w store init s _ had))])])]
+              [(l/obtain [error gives] := (l/failed fine))
+               (l/simp [storage/write! gives])
+               (l/exact (nothing-on-the-way w store init s _ had))])]]})
+
+(l/defprop holds-a-state?
+  "Whether the store's atom for the state is one: what is put in it is there."
+  [[w :world] [store Store]]
+  (l/forall [v :any]
+    (= (l/deref-in (l/reset-in w (:saved store) v) (:saved store)) v)))
+
+(l/defprop holds?
+  "Whether the store is open and holds `s`, in its atom and in its file."
+  [[w :world] [store Store] [s :any]]
+  (and (has? w store s)
+       (holds-a-state? w store)
+       (node-state? s)
+       (= (l/deref-in w (:saved store)) s)))
+
+(l/deflemma a-state-put
+  "What is put in the store's atom for the state is there, and changes nothing else."
+  [[w :world] [store Store] [v :any]]
+  (l/given [state-atom (holds-a-state? w store)]
+    (and (holds-a-state? (l/reset-in w (:saved store) v) store)
+         (= (l/deref-in (l/reset-in w (:saved store) v) (:saved store)) v)))
+  {:proof [(l/refine [?_ (state-atom v)])
+           (l/intro m)
+           (l/have it := (state-atom m))
+           (l/simp :at it)
+           (l/simp [it])]})
+
+(l/deflemma the-atom-stays
+  [[a :world] [b :world] [store Store]]
+  (l/given [rest (as-to-the-rest? a b store)
+            state-atom (holds-a-state? a store)]
+    (holds-a-state? b store))
+  {:proof [(l/obtain [_ states _] := rest)
+           (l/intro m)
+           (l/have it := (state-atom m))
+           (l/simp :at [it states])
+           (l/simp [states it])]})
+
+(l/deflemma saving
+  "`save!` of `new` by a store that holds `s`: whatever happens on the way, a node that
+  starts again has `s` or what was to be saved, and once `save!` returned it has the
+  latter and the store holds it."
+  [[w :world] [store Store] [init :any] [s :any] [new :any]]
+  (l/given [open (holds? w store s)
+            state (node-state? new)]
+    (l/exists [now :any]
+      (and (same? now new)
+           (node-state? now)
+           (= (l/deref-in (l/after w (storage/save! store new)) log-path) (l/deref-in w log-path))
+           (gives-either? (l/deref-in (l/after w (storage/save! store new)) disk) init s now)
+           (l/implies (l/returns? w (storage/save! store new))
+                      (holds? (l/after w (storage/save! store new)) store now))
+           (l/implies (not (l/returns? w (storage/save! store new)))
+                      (= (l/deref-in (l/after w (storage/save! store new)) (:saved store)) nil)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [had state-atom before is] := open)
+           (l/have still-there (= (nil? s) false)
+             :by [(l/obtain [[m is-m _ _] _] := before) (l/rw [is-m]) (l/simp)])
+           (l/simp :at [is still-there])
+           (l/obtain [cleared-atom is-cleared] := (a-state-put w store nil state-atom))
+           (l/have cleared (has? (l/reset-in w (:saved store) nil) store s) :by [(l/exact had)])
+           (l/if [same (= (same? s new) true)]
+             [(l/have as-code := same)
+              (l/simp [same?] :at as-code)
+              (l/refine [s same before ?_ ?_ ?_ ?_])
+              (l/all-goals (l/simp [storage/save! is still-there as-code]))
+              [(l/obtain [_ _ was _] := had)
+               (l/exact (fn [c] (Or/left (settled-is-given _ init s c was))))]
+              [(l/exact [had state-atom before (by (l/simp [is]))])]]
+             [(l/have as-code := same)
+              (l/simp [same?] :at as-code)
+              (l/obtain [[rest given] written] :=
+                        (writing-the-record (l/reset-in w (:saved store) nil) store init s new cleared before state))
+              (l/have still-one := (the-atom-stays _ _ store rest cleared-atom))
+              (l/refine [(storage/read-record s (storage/record s new))
+                         (what-is-recorded-is-read-back s new)
+                         (read-back-is-a-state s new before state) ?_])
+              (l/if [back (l/returns? (l/reset-in w (:saved store) nil)
+                                      (storage/write! store (storage/record s new) (storage/read-record s (storage/record s new))))]
+                [(l/have now-has := (written back))
+                 (l/obtain [gave after-it it _] := (l/returned back))
+                 (l/rw [it] :at [rest given still-one now-has])
+                 (l/obtain [put-atom put] := (a-state-put _ store (storage/read-record s (storage/record s new)) still-one))
+                 (l/simp :at it)
+                 (l/simp [storage/save! is still-there as-code it])
+                 (l/exact [(And/left rest) given
+                           [now-has put-atom (read-back-is-a-state s new before state) put]])]
+                [(l/obtain [thrown after-it it] := (l/threw back))
+                 (l/rw [it] :at [rest given])
+                 (l/simp :at it)
+                 (l/have closed := (And/left (And/right rest)))
+                 (l/simp :at [closed is-cleared])
+                 (l/simp [storage/save! is still-there as-code it])
+                 (l/exact [(And/left rest) given (by (l/rw [closed]) (l/exact is-cleared))])])])]})
+
+;; ---------------------------------------------------------------------------
+;; open!
+;; ---------------------------------------------------------------------------
+
+(l/deflemma looking-for-a-file
+  "To look for a file changes nothing, and fails when the power is gone."
+  [[w :world] [path :string]]
+  (l/exists [left :nat]
+    (and (= (l/after w (durable/file-exists? path)) (l/reset-in w calls-left left))
+         (l/implies (l/returns? w (durable/file-exists? path))
+                    (l/iff (= (l/result w (durable/file-exists? path)) true)
+                           (or (not (= path (l/deref-in w log-path))) (= (:there (:log (l/deref-in w disk))) true)))))) 
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [gone (= (l/deref-in w calls-left) 0)]
+             [(l/refine [(l/deref-in w calls-left) ?_])
+              (l/simp [durable/file-exists? durable/done! exists power? gone])
+              (l/rw [(<- gone)])]
+             [(l/refine [(dec (l/deref-in w calls-left)) ?_])
+              (l/if [its (= path (l/deref-in w log-path))]
+                [(l/if [there (= (:there (:log (l/deref-in w disk))) true)]
+                   [(l/simp [durable/file-exists? durable/done! exists power? gone its there])]
+                   [(l/simp [durable/file-exists? durable/done! exists power? gone its there])])]
+                [(l/simp [durable/file-exists? durable/done! exists power? gone its])])])]})
+
+(l/deflemma a-directory-is-there
+  "In this world the store's directory is there, so nothing is done to have it."
+  [[w :world] [dir :string]]
+  (l/given [the-store (= (storage/path-in dir) (l/deref-in w log-path))]
+    (l/exists [left :nat]
+      (= (l/after w (durable/make-dir! dir)) (l/reset-in w calls-left left))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have other (not (= dir (l/deref-in w log-path)))
+             :by [(l/rw [(<- the-store)])
+                  (l/have longer (not (= (str dir "/raft.log") dir)) :by [l/simp])
+                  (l/intro same)
+                  (l/apply longer)
+                  l/symm
+                  (l/exact same)])
+           (l/obtain [left after-is says] := (looking-for-a-file w dir))
+           (l/refine [left ?_])
+           (l/if [back (l/returns? w (durable/file-exists? dir))]
+             [(l/obtain [found v gives _] := (l/returned back))
+              (l/have it-is := (Iff/mpr (says back) (Or/inl other)))
+              (l/simp [gives] :at [after-is it-is])
+              (l/simp [durable/make-dir! gives it-is])
+              (l/exact after-is)]
+             [(l/obtain [thrown v stops] := (l/threw back))
+              (l/simp [stops] :at after-is)
+              (l/simp [durable/make-dir! stops])
+              (l/exact after-is)])]})
+
+(l/deflemma a-new-store
+  "The atoms of a new store are its own, and the rest of the world is as it was."
+  [[w :world] [path :string]]
+  (and (= (:path (l/result w (storage/new-store path))) path)
+       (= (l/deref-in (l/after w (storage/new-store path)) log-path) (l/deref-in w log-path))
+       (= (l/deref-in (l/after w (storage/new-store path)) disk) (l/deref-in w disk))
+       (holds-a-size? (l/after w (storage/new-store path)) (l/result w (storage/new-store path)))
+       (holds-a-state? (l/after w (storage/new-store path)) (l/result w (storage/new-store path))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/simp [storage/new-store holds-a-size? holds-a-state?])]})
+
+(l/deflemma a-new-file
+  "`start!` of a node that has no file: whatever happens, one that starts again has none
+  either, or has `init`."
+  [[w :world] [store Store] [init :any]]
+  (l/given [the-store (= (:path store) (l/deref-in w log-path))
+            size-atom (holds-a-size? w store)
+            state-atom (holds-a-state? w store)
+            state (node-state? init)]
+    (and (= (l/deref-in (l/after w (storage/start! store init)) log-path) (l/deref-in w log-path))
+         (gives-it-or-what-it-did? (l/deref-in w disk) (l/deref-in (l/after w (storage/start! store init)) disk) init init)
+         (l/implies (l/returns? w (storage/start! store init))
+                    (holds? (l/after w (storage/start! store init)) store init))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have real := (a-whole-state-is-a-value init state))
+           (l/if [fine (l/exception-is-ok (bin/encode-frame (storage/whole init)))]
+             [(l/obtain [saved frame-is] := (what-is-encoded _ real fine))
+              (l/obtain [frame gives] := (l/gave fine))
+              (l/simp [gives] :at frame-is)
+              (l/subst frame-is)
+              (l/have long := (bytes/count-of-a-frame _ (And/right (And/right saved))))
+              (l/have fits := (And/right (And/right saved)))
+              (l/obtain [rest changed all] :=
+                        (replacing-the-file w store (bin/frame (bin/body-bytes (storage/whole init))) the-store (by l/omega) size-atom))
+              (l/have given := (after-a-replace _ _ init init changed saved))
+              (l/have still-one := (the-atom-stays _ _ store rest state-atom))
+              (l/obtain [path-same _ size-same] := rest)
+              (l/if [back (l/returns? w (storage/replace! store (bin/frame (bin/body-bytes (storage/whole init)))))]
+                [(l/obtain [log named now-size] := (all back))
+                 (l/have now-has (has? (l/after w (storage/replace! store (bin/frame (bin/body-bytes (storage/whole init))))) store init)
+                   :by [(l/exact [(by (l/rw [path-same]) (l/exact the-store)) (size-same size-atom)
+                                  (settled-when-replaced _ init log named saved)
+                                  (by (l/rw [now-size log]) l/rfl)])])
+                 (l/obtain [gave after-it it _] := (l/returned back))
+                 (l/rw [it] :at [path-same given still-one now-has])
+                 (l/obtain [put-atom put] := (a-state-put _ store init still-one))
+                 (l/simp [storage/start! gives it])
+                 (l/exact [path-same given [now-has put-atom state put]])]
+                [(l/obtain [thrown after-it it] := (l/threw back))
+                 (l/rw [it] :at [path-same given])
+                 (l/simp [storage/start! gives it])
+                 (l/exact [path-same given])])]
+             [(l/obtain [error gives] := (l/failed fine))
+              (l/simp [storage/start! gives])
+              (l/exact (fn [c] (Or/right l/rfl)))])]})
+
+(l/deflemma same-as-code-says
+  [[a :any] [b :any]]
+  (= (same? a b) (l/any-equal a b))
+  {:proof [(l/simp [same?])]})
+
+(l/deflemma reading-the-file-back
+  "`read-back!` of a file that gives `s`: whatever happens, a node that starts again has
+  `s`, or finds the file as it was."
+  [[w :world] [store Store] [id :any] [init :any] [s :any]]
+  (l/given [the-store (= (:path store) (l/deref-in w log-path))
+            size-atom (holds-a-size? w store)
+            state-atom (holds-a-state? w store)
+            there (= (:there (:log (l/deref-in w disk))) true)
+            is (gives? (:log (l/deref-in w disk)) init s)
+            state (node-state? s)]
+    (and (= (l/deref-in (l/after w (storage/read-back! store id)) log-path) (l/deref-in w log-path))
+         (gives-it-or-what-it-did? (l/deref-in w disk) (l/deref-in (l/after w (storage/read-back! store id)) disk) init s)
+         (l/implies (l/returns? w (storage/read-back! store id))
+                    (holds? (l/after w (storage/read-back! store id)) store s))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [d left after-is given all] := (loading w (:path store) init s the-store there is))
+           (l/if [back (l/returns? w (durable/load! (:path store)))]
+             [(l/obtain [settled long gave-s] := (all back))
+              (l/obtain [found after-it it _] := (l/returned back))
+              (l/simp [it] :at [after-is long gave-s])
+              (l/subst after-is)
+              (l/have small := (And/left (And/right (And/right (And/right settled)))))
+              (l/obtain [rest _ sized] := (a-size-put w store (count (:bytes (:log d))) (by l/omega) d left size-atom))
+              (l/obtain [put-atom put] := (a-state-put _ store s (the-atom-stays _ _ store rest state-atom)))
+              (l/obtain [_ _ size-same] := rest)
+              (l/if [ours (= (same? (:id s) id) true)]
+                [(l/rw [same-as-code-says] :at ours)
+                 (l/simp :at ours)
+                 (l/simp [storage/read-back! it gave-s ours long])
+                 (l/exact [l/rfl given [[the-store (size-same size-atom) settled sized] put-atom state put]])]
+                [(l/rw [same-as-code-says] :at ours)
+                 (l/simp :at ours)
+                 (l/simp [storage/read-back! it gave-s ours])
+                 (l/exact [l/rfl given])])]
+             [(l/obtain [thrown after-it it] := (l/threw back))
+              (l/simp [it] :at after-is)
+              (l/subst after-is)
+              (l/simp [storage/read-back! it])
+              (l/exact [l/rfl given])])]})
+
+(l/deflemma opening-a-store
+  "`open!` of a store whose file gives `s`: whatever happens, a node that starts again has
+  `s`, or finds the file as it was, and once `open!` returned, the store holds `s`."
+  [[w :world] [dir :string] [init :any] [s :any]]
+  (l/given [the-store (= (storage/path-in dir) (l/deref-in w log-path))
+            is (gives? (:log (l/deref-in w disk)) init s)
+            state (node-state? s)]
+    (and (= (l/deref-in (l/after w (storage/open! dir init)) log-path) (l/deref-in w log-path))
+         (gives-it-or-what-it-did? (l/deref-in w disk) (l/deref-in (l/after w (storage/open! dir init)) disk) init s)
+         (l/implies (l/returns? w (storage/open! dir init))
+                    (holds? (l/after w (storage/open! dir init)) (l/result w (storage/open! dir init)) s))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [left-1 after-1] := (a-directory-is-there w dir the-store))
+           (l/if [made-dir (l/returns? w (durable/make-dir! dir))]
+             [(l/obtain [had v1 made _] := (l/returned made-dir))
+              (l/simp [made] :at after-1)
+              (l/obtain [path same-path same-disk size-atom state-atom] := (a-new-store v1 (storage/path-in dir)))
+              (l/have path-1 (= (l/deref-in v1 log-path) (l/deref-in w log-path)) :by [(l/rw [after-1])])
+              (l/have disk-1 (= (l/deref-in v1 disk) (l/deref-in w disk)) :by [(l/rw [after-1])])
+              (l/rw [path-1] :at same-path)
+              (l/rw [disk-1] :at same-disk)
+              (l/obtain [left-2 after-2 says] := (looking-for-a-file (l/after v1 (storage/new-store (storage/path-in dir))) (:path (l/result v1 (storage/new-store (storage/path-in dir))))))
+              (l/if [known (l/returns? (l/after v1 (storage/new-store (storage/path-in dir))) (durable/file-exists? (:path (l/result v1 (storage/new-store (storage/path-in dir))))))]
+                [(l/obtain [found v2 gives-2 _] := (l/returned known))
+                 (l/have found-is := (says known))
+                 (l/simp [gives-2] :at [after-2 found-is])
+                 (l/have path-2 (= (l/deref-in v2 log-path) (l/deref-in w log-path)) :by [(l/rw [after-2]) (l/exact same-path)])
+                 (l/have disk-2 (= (l/deref-in v2 disk) (l/deref-in w disk)) :by [(l/rw [after-2]) (l/exact same-disk)])
+                 (l/have the-new-store (= (:path (l/result v1 (storage/new-store (storage/path-in dir)))) (l/deref-in v2 log-path)) :by [(l/rw [path path-2]) (l/exact the-store)])
+                 (l/have size-2 (holds-a-size? v2 (l/result v1 (storage/new-store (storage/path-in dir)))) :by [(l/rw [after-2]) (l/exact size-atom)])
+                 (l/have state-2 (holds-a-state? v2 (l/result v1 (storage/new-store (storage/path-in dir)))) :by [(l/rw [after-2]) (l/exact state-atom)])
+                 (l/rw [same-disk same-path path the-store] :at found-is)
+                 (l/have the-same := is)
+                 (l/obtain (or [none same-s] [there _ _]) := the-same)
+                 [(l/simp [none] :at found-is)
+                  (l/rw [same-s] :at state)
+                  (l/rw [same-s])
+                  (l/obtain [log-same gives now-holds] := (a-new-file v2 (l/result v1 (storage/new-store (storage/path-in dir))) init the-new-store size-2 state-2 state))
+                  (l/rw [path-2] :at log-same)
+                  (l/rw [disk-2] :at gives)
+                  (l/if [back (l/returns? v2 (storage/start! (l/result v1 (storage/new-store (storage/path-in dir))) init))]
+                    [(l/have held := (now-holds back))
+                     (l/obtain [gave after-it it _] := (l/returned back))
+                     (l/rw [it] :at [log-same gives held])
+                     (l/simp [storage/open! made gives-2 found-is it])
+                     (l/exact [log-same gives held])]
+                    [(l/obtain [thrown after-it it] := (l/threw back))
+                     (l/rw [it] :at [log-same gives])
+                     (l/simp [storage/open! made gives-2 found-is it])
+                     (l/exact [log-same gives])])]
+                 [(l/simp [there] :at found-is)
+                  (l/obtain [log-same gives now-holds] :=
+                            (reading-the-file-back v2 (l/result v1 (storage/new-store (storage/path-in dir))) (:id init) init s the-new-store size-2 state-2
+                                                   (by (l/rw [disk-2]) (l/exact there)) (by (l/rw [disk-2]) (l/exact is)) state))
+                  (l/rw [path-2] :at log-same)
+                  (l/rw [disk-2] :at gives)
+                  (l/if [back (l/returns? v2 (storage/read-back! (l/result v1 (storage/new-store (storage/path-in dir))) (:id init)))]
+                    [(l/have held := (now-holds back))
+                     (l/obtain [gave after-it it _] := (l/returned back))
+                     (l/rw [it] :at [log-same gives held])
+                     (l/simp :at it)
+                     (l/simp [storage/open! made gives-2 found-is it])
+                     (l/exact [log-same gives held])]
+                    [(l/obtain [thrown after-it it] := (l/threw back))
+                     (l/rw [it] :at [log-same gives])
+                     (l/simp :at it)
+                     (l/simp [storage/open! made gives-2 found-is it])
+                     (l/exact [log-same gives])])]]
+                [(l/obtain [thrown v2 stops-2] := (l/threw known))
+                 (l/simp [stops-2] :at after-2)
+                 (l/simp [storage/open! made stops-2 after-2 same-path same-disk])
+                 (l/exact (fn [c] (Or/inr l/rfl)))])]
+             [(l/obtain [thrown v1 stops] := (l/threw made-dir))
+              (l/simp [stops] :at after-1)
+              (l/simp [storage/open! stops after-1])
+              (l/exact (fn [c] (Or/inr l/rfl)))])]})
+
+;; ---------------------------------------------------------------------------
+;; A node's life: it starts, saves, and the machine stops, in any order
+;; ---------------------------------------------------------------------------
+
+(l/deflemma length-of-a-start
+  [[s :string] [n :nat]]
+  (= (count (subs s 0 n)) (min n (count s)))
+  {:proof [(l/simp [subs String/length-toList])]})
+
+(l/deflemma the-same-start-again
+  [[s :string] [n :nat]]
+  (= (subs (subs s 0 n) 0 n) (subs s 0 n))
+  {:proof [(l/simp [subs List/take-of-take])]})
+
+(l/deflemma left-of-what-was-left
+  [[f File] [a Crash] [b Crash]]
+  (= (left-of (left-of f a) b) (left-of f a))
+  {:proof [(l/have no-less (= (max (max (:kept f) (min (:left a) (count (:bytes f))))
+                                   (min (:left b) (min (max (:kept f) (min (:left a) (count (:bytes f)))) (count (:bytes f)))))
+                              (max (:kept f) (min (:left a) (count (:bytes f)))))
+             :by [l/omega])
+           (l/simp :only [left-of length-of-a-start no-less the-same-start-again])]})
+
+(l/deflemma crashed-twice
+  "A crash right after another one: the file is as the first left it, or, where the first
+  stopped only the process, as the second leaves it."
+  [[d Disk] [a Crash] [b Crash]]
+  (or (= (:log (after-crash (after-crash d a) b)) (:log (after-crash d a)))
+      (= (:log (after-crash (after-crash d a) b)) (:log (after-crash d b))))
+  {:proof [(l/if [stopped (= (:lost a) true)]
+             [(l/apply Or/left)
+              (l/simp [after-crash stopped])
+              (l/exact (fn [_] (left-of-what-was-left _ a b)))]
+             [(l/exact (Or/right (by (l/simp [after-crash stopped]))))])]})
+
+(l/defprop gives-one-of?
+  "Whether a node that starts with the file `f` has one of `states`."
+  [[f File] [init :any] [states [:vec :any]]]
+  (l/exists [s :in states now :any]
+    (and (same? now s) (node-state? now) (gives? f init now))))
+
+(l/defprop may-have?
+  "Whether, whatever happens to the machine, a node that starts again has one of `states`."
+  [[d Disk] [init :any] [states [:vec :any]]]
+  (l/forall [c Crash]
+    (gives-one-of? (:log (after-crash d c)) init states)))
+
+(l/deflemma still-one-of-them
+  [[f File] [init :any] [s :any] [now :any] [states [:vec :any]]]
+  (l/given [in (l/in? s states)
+            same (= (same? now s) true)
+            state (node-state? now)
+            is (gives? f init now)]
+    (gives-one-of? f init states))
+  {:proof [(l/exact [s in now same state is])]})
+
+(l/deflemma may-have-after-a-crash
+  [[d Disk] [c Crash] [init :any] [states [:vec :any]]]
+  (l/given [may (may-have? d init states)]
+    (may-have? (after-crash d c) init states))
+  {:proof [(l/intro b)
+           (l/obtain (or same same) := (crashed-twice d c b))
+           [(l/rw [same]) (l/exact (may c))]
+           [(l/rw [same]) (l/exact (may b))]]})
+
+(l/defstruct-model Event
+  [;; :start, :save, or :crash
+   [:what :keyword]
+   ;; the state to save
+   [:state :any]
+   ;; how it crashes, and what the disk does until the next time
+   [:crash Crash]
+   [:calls :nat]
+   [:amounts [:vec :nat]]])
+
+(l/defstruct-model Node
+  [;; none while it is down, or after a start that failed
+   [:store [:maybe Store]]
+   ;; the last state whose save returned, and those whose saves failed since
+   [:possible [:vec :any]]])
+
+(defn start-node! [node dir init]
+  (assoc node :store
+         (try
+           (storage/open! dir init)
+           (catch cpp/jank.runtime.object_ref e nil))))
+(l/defschema start-node! [[node Node] [dir :string] [init :any]] Node)
+
+(defn save-state! [node state]
+  (if-let [store (:store node)]
+    (let [saved? (try
+                   (storage/save! store state)
+                   true
+                   (catch cpp/jank.runtime.object_ref e false))]
+      (if saved?
+        (assoc node :possible [state])
+        (assoc node :possible (conj (:possible node) state))))
+    node))
+(l/defschema save-state! [[node Node] [state :any]] Node)
+
+(defn crash! [node event]
+  (swap! disk (fn [d] (after-crash d (:crash event))))
+  (reset! calls-left (:calls event))
+  (reset! amounts (:amounts event))
+  (assoc node :store nil))
+(l/defschema crash! [[node Node] [event Event]] Node)
+
+(defn no-crash [] {:lost false :renamed false :left 0})
+(l/defschema no-crash [] Crash)
+
+(l/deflemma it-has-one-now
+  [[d Disk] [init :any] [states [:vec :any]]]
+  (l/given [may (may-have? d init states)]
+    (gives-one-of? (:log d) init states))
+  {:proof [(l/exact (may (no-crash)))]})
+
+(l/defprop fine?
+  "Whether the store is closed, or has one of the states that are possible, and so has
+  a node that starts again."
+  [[w :world] [node Node] [init :any]]
+  (and (may-have? (l/deref-in w disk) init (:possible node))
+       (l/forall [store Store]
+         (l/implies (= (:store node) store)
+                    (or (= (l/deref-in w (:saved store)) nil)
+                        (l/exists [s :in (:possible node) now :any]
+                          (and (same? now s) (holds? w store now))))))))
+
+(l/deflemma starting
+  [[w :world] [node Node] [dir :string] [init :any]]
+  (l/given [the-store (= (storage/path-in dir) (l/deref-in w log-path))
+            fine (fine? w node init)]
+    (and (l/returns? w (start-node! node dir init))
+         (= (l/deref-in (l/after w (start-node! node dir init)) log-path) (l/deref-in w log-path))
+         (fine? (l/after w (start-node! node dir init)) (l/result w (start-node! node dir init)) init)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [may _] := fine)
+           (l/obtain [s in now same state is] := (it-has-one-now _ init _ may))
+           (l/obtain [log-same gives now-holds] := (opening-a-store w dir init now the-store is state))
+           (l/have may-then (may-have? (l/deref-in (l/after w (storage/open! dir init)) disk) init (:possible node))
+             :by [(l/intro c)
+                  (l/obtain (or new as-before) := (gives c))
+                  [(l/exact (still-one-of-them _ init s now _ in same state new))]
+                  [(l/rw [as-before]) (l/exact (may c))]])
+           (l/if [back (l/returns? w (storage/open! dir init))]
+             [(l/have held := (now-holds back))
+              (l/obtain [store after-it it _] := (l/returned back))
+              (l/rw [it] :at [log-same may-then held])
+              (l/simp [start-node! it])
+              (l/exact [log-same may-then (fn [_ is-it] (by (l/simp :at is-it) (l/subst is-it) (l/exact (Or/right [s in now same held]))))])]
+             [(l/obtain [thrown after-it it] := (l/threw back))
+              (l/rw [it] :at [log-same may-then])
+              (l/simp [start-node! it])
+              (l/exact [log-same may-then (fn [_ is-it] (by (l/simp :at is-it)))])])]})
+
+(l/deflemma open-or-not
+  [[it [:maybe Store]]]
+  (or (= it nil)
+      (l/exists [store Store] (= it store)))
+  {:proof [(l/cases it)
+           (l/all-goals l/simp)]})
+
+(l/deflemma a-closed-store
+  "`save!` with a store whose earlier save failed: it throws, and does nothing."
+  [[w :world] [store Store] [state :any]]
+  (l/given [closed (= (l/deref-in w (:saved store)) nil)]
+    (and (= (l/after w (storage/save! store state)) w)
+         (not (l/returns? w (storage/save! store state)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/simp :at closed)
+           (l/simp [storage/save! closed])]})
+
+(l/deflemma saving-a-state
+  [[w :world] [node Node] [state :any] [init :any]]
+  (l/given [fine (fine? w node init)
+            real (node-state? state)]
+    (and (l/returns? w (save-state! node state))
+         (= (l/deref-in (l/after w (save-state! node state)) log-path) (l/deref-in w log-path))
+         (fine? (l/after w (save-state! node state)) (l/result w (save-state! node state)) init)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain (or closed [store is-open]) := (open-or-not (:store node)))
+           [(l/simp [save-state! closed])
+            (l/exact fine)]
+           [(l/obtain [may held-any] := fine)
+            (l/obtain (or closed [s in now same held]) := (held-any store is-open))
+            [(l/obtain [nothing-done fails] := (a-closed-store w store state closed))
+             (l/obtain [thrown after-it it] := (l/threw fails))
+             (l/rw [it] :at nothing-done)
+             (l/simp :at nothing-done)
+             (l/subst nothing-done)
+             (l/simp [save-state! is-open it])
+             (l/refine [(fn [c] ?_) (fn [_ is-it] (by (l/simp [is-open] :at is-it) (l/subst is-it) (l/exact (Or/left closed))))])
+             (l/obtain [s in now same state-now gives] := (may c))
+             (l/exact (still-one-of-them _ init s now _ (List/in-first-list _ in) same state-now gives))]
+            (l/obtain [new same-new state-new log-same gives now-holds closes] := (saving w store init now state held real))
+            (l/have now-real := (And/left (And/right (And/right held))))
+            (l/if [back (l/returns? w (storage/save! store state))]
+              [(l/have held-new := (now-holds back))
+               (l/obtain [gave after-it it _] := (l/returned back))
+               (l/rw [it] :at [log-same held-new])
+               (l/have settled := (And/left (And/right (And/right (And/left held-new)))))
+               (l/simp [save-state! is-open it])
+               (l/refine [log-same (fn [c] (still-one-of-them _ init state new _ ?_ same-new state-new (settled-is-given _ init new c settled))) ?_])
+               [l/simp]
+               [(l/intro _ is-it)
+                (l/simp [is-open] :at is-it)
+                (l/subst is-it)
+                (l/exact (Or/right [state (by l/simp) new same-new held-new]))]]
+              [(l/have closed := (closes back))
+               (l/obtain [thrown after-it it] := (l/threw back))
+               (l/rw [it] :at [log-same gives closed])
+               (l/simp [save-state! is-open it])
+               (l/refine [log-same (fn [c] ?_)
+                          (fn [_ is-it] (by (l/simp [is-open] :at is-it) (l/subst is-it) (l/exact (Or/left closed))))])
+               (l/obtain (or old-one new-one) := (gives c))
+               [(l/exact (still-one-of-them _ init s now _ (List/in-first-list _ in) same now-real old-one))]
+               [(l/exact (still-one-of-them _ init state new _ (by l/simp) same-new state-new new-one))]])]]})
+
+(l/deflemma crashing
+  [[w :world] [node Node] [event Event] [init :any]]
+  (l/given [fine (fine? w node init)]
+    (and (= (l/deref-in (l/after w (crash! node event)) log-path) (l/deref-in w log-path))
+         (fine? (l/after w (crash! node event)) (l/result w (crash! node event)) init)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [may _] := fine)
+           (l/simp [crash! fine?])
+           (l/exact (may-have-after-a-crash _ _ init _ may))]})
+
+(defn next! [node event dir init]
+  (cond
+    (= (:what event) :start) (start-node! node dir init)
+    (= (:what event) :save) (save-state! node (:state event))
+    :else (crash! node event)))
+(l/defschema next! [[node Node] [event Event] [dir :string] [init :any]] Node)
+
+(defn go-on! [node events dir init]
+  (reduce (fn [n event] (next! n event dir init)) node events))
+(l/defschema go-on! [[node Node] [events [:vec Event]] [dir :string] [init :any]] Node)
+
+(defn life!
+  "What becomes of a node that never ran, after all that happens to it."
+  [events dir init]
+  (go-on! {:store nil :possible [init]} events dir init))
+(l/defschema life! [[events [:vec Event]] [dir :string] [init :any]] Node)
+
+(defn empty-disk []
+  {:log (no-file) :new (no-file) :before (no-file) :named true})
+(l/defschema empty-disk [] Disk)
+
+(l/deflemma what-comes-next
+  [[w :world] [node Node] [event Event] [dir :string] [init :any]]
+  (l/given [the-store (= (storage/path-in dir) (l/deref-in w log-path))
+            fine (fine? w node init)
+            state (node-state? (:state event))]
+    (and (l/returns? w (next! node event dir init))
+         (= (l/deref-in (l/after w (next! node event dir init)) log-path) (l/deref-in w log-path))
+         (fine? (l/after w (next! node event dir init)) (l/result w (next! node event dir init)) init)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [start (= (:what event) :start)]
+             [(l/have it := (starting w node dir init the-store fine))
+              (l/simp :at it)
+              (l/simp [next! start])
+              (l/exact it)]
+             [(l/if [save (= (:what event) :save)]
+                [(l/have it := (saving-a-state w node (:state event) init fine state))
+                 (l/simp :at it)
+                 (l/simp [next! save])
+                 (l/exact it)]
+                [(l/simp [next! start save])
+                 (l/exact (crashing w node event init fine))])])]})
+
+(l/deflemma the-whole-life
+  [[w :world] [node Node] [events [:vec Event]] [dir :string] [init :any]]
+  (l/given [the-store (= (storage/path-in dir) (l/deref-in w log-path))
+            fine (fine? w node init)
+            states (l/forall [event :in events] (node-state? (:state event)))]
+    (and (= (l/deref-in (l/after w (go-on! node events dir init)) log-path) (l/deref-in w log-path))
+         (fine? (l/after w (go-on! node events dir init)) (l/result w (go-on! node events dir init)) init)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/induction events :generalizing [w node] :ih ih
+             [] [(l/simp [go-on!]) (l/exact fine)]
+             [event & more]
+             [(l/obtain [returned log-same fine-then] :=
+                        (what-comes-next w node event dir init the-store fine (states event (by l/simp))))
+              (l/obtain [now after-it it _] := (l/returned returned))
+              (l/simp [it] :at [log-same fine-then])
+              (l/have later := (ih after-it now (by (l/rw [log-same]) (l/exact the-store)) fine-then
+                                   (fn [e in] (states e (List/in-rest _ in)))))
+              (l/simp [go-on! log-same] :at later)
+              (l/simp [go-on! it])
+              (l/exact later)])]})
+
+(l/deflemma an-empty-disk
+  [[init :any] [c Crash]]
+  (gives? (:log (after-crash (empty-disk) c)) init init)
+  {:proof [(l/simp [gives? after-crash empty-disk no-file left-of])]})
+
+(l/deflemma a-life
+  [[w :world] [dir :string] [init :any] [events [:vec Event]]]
+  (l/given [the-store (= (storage/path-in dir) (l/deref-in w log-path))
+            never-ran (= (l/deref-in w disk) (empty-disk))
+            first-state (node-state? init)
+            states (l/forall [event :in events] (node-state? (:state event)))]
+    (and (= (l/deref-in (l/after w (life! events dir init)) log-path) (l/deref-in w log-path))
+         (fine? (l/after w (life! events dir init)) (l/result w (life! events dir init)) init)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have fine (fine? w {:store nil :possible [init]} init)
+             :by [(l/refine [(fn [c] ?_) (fn [_ is-it] (by (l/simp :at is-it)))])
+                  (l/rw [never-ran])
+                  (l/exact (still-one-of-them _ init init init _ (by l/simp) (by (l/simp [same?])) first-state
+                                              (an-empty-disk init c)))])
+           (l/exact (the-whole-life w _ events dir init the-store fine states))]})
+
+(l/defthm a-node-has-what-it-saved
+  "Let a node that never ran start, save and stop in any order, the power going at any
+  moment, also in the middle of a write or of a start. Its store has the last state whose
+  `save!` returned, or one whose `save!` failed after that, or it is closed."
+  [[w :world] [dir :string] [init :any] [events [:vec Event]] [store Store]]
+  (l/given [the-store (= (storage/path-in dir) (l/deref-in w log-path))
+            never-ran (= (l/deref-in w disk) (empty-disk))
+            first-state (node-state? init)
+            states (l/forall [event :in events] (node-state? (:state event)))
+            has (= (:store (l/result w (life! events dir init))) store)]
+    (or (= (l/deref-in (l/after w (life! events dir init)) (:saved store)) nil)
+        (l/exists [s :in (:possible (l/result w (life! events dir init)))]
+          (same? (l/deref-in (l/after w (life! events dir init)) (:saved store)) s))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [_ [_ any]] := (a-life w dir init events the-store never-ran first-state states))
+           (l/obtain (or closed [s in now same held]) := (any store has))
+           [(l/exact (Or/left closed))]
+           (l/apply Or/right)
+           (l/obtain [_ _ _ is-now] := held)
+           (l/exact [s in (by (l/rw [is-now]) (l/exact same))])]})
+
+(l/defthm a-node-that-starts-has-what-it-saved
+  "After any such life, wherever the power went: a node whose `open!` returns has the last
+  state whose `save!` returned, or one whose `save!` failed after that."
+  [[w :world] [dir :string] [init :any] [events [:vec Event]]]
+  (l/given [the-store (= (storage/path-in dir) (l/deref-in w log-path))
+            never-ran (= (l/deref-in w disk) (empty-disk))
+            first-state (node-state? init)
+            states (l/forall [event :in events] (node-state? (:state event)))
+            starts (l/returns? (l/after w (life! events dir init)) (storage/open! dir init))]
+    (l/exists [s :in (:possible (l/result w (life! events dir init)))]
+      (same? (l/deref-in (l/after (l/after w (life! events dir init)) (storage/open! dir init))
+                         (:saved (l/result (l/after w (life! events dir init)) (storage/open! dir init))))
+             s)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [log-same [may _]] := (a-life w dir init events the-store never-ran first-state states))
+           (l/obtain [s in now same state is] := (it-has-one-now _ init _ may))
+           (l/obtain [_ _ now-holds] := (opening-a-store _ dir init now (by (l/rw [log-same]) (l/exact the-store)) is state))
+           (l/obtain [_ _ _ held] := (now-holds starts))
+           (l/exact [s in (by (l/rw [held]) (l/exact same))])]})
+
+;; ---------------------------------------------------------------------------
+;; Known mistakes: each loses something that was saved, and the theorem notices
+;; ---------------------------------------------------------------------------
+
+(l/defmutant a-write-that-isnt-synced
+  "A save returns when its bytes are in the page cache, and the power goes."
+  durable/write-to!
+  {(done! (cpp/raft_fsync_fd fd) "sync" path) nil}
+  {:noticed-by [a-node-that-starts-has-what-it-saved]})
+
+(l/defmutant a-new-file-without-its-name
+  "The new file is on the disk, and its name isn't: the old one is back."
+  durable/replace!
+  {(sync-dir! (parent-dir path)) nil}
+  {:noticed-by [a-node-that-starts-has-what-it-saved]})
+
+(l/defmutant a-torn-end-stays
+  "What a crash cut short stays in the file, and later records are lost behind it."
+  durable/load!
+  {(done! (cpp/raft_cut_file path (:end found)) "sync" path) nil}
+  {:noticed-by [a-node-that-starts-has-what-it-saved]})
+
+(l/defmutant a-failed-save-is-forgotten
+  "After a save that failed the store goes on, behind bytes that nobody can read."
+  storage/save!
+  {(reset! (:saved store) nil) nil}
+  {:noticed-by [a-node-that-starts-has-what-it-saved]})
+
+(l/defmutant a-change-is-taken-on-trust
+  "A change is written without a look at what reading it back gives."
+  storage/record
+  {(= (changed old c) new) true}
+  {:noticed-by [a-node-that-starts-has-what-it-saved]})
+
+(l/defmutant entries-stay-after-the-new-ones
+  "A follower replaces the end of its log, and the old end is still read."
+  storage/changed
+  {(take (:kept c) (:log state)) (:log state)}
+  {:noticed-by [a-node-that-starts-has-what-it-saved]})

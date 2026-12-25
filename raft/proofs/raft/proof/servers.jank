@@ -1,0 +1,667 @@
+(ns raft.proof.servers
+  "A cluster of real raft.server nodes. Each node is raft.proof.crash's node
+  (memory, disk, every message it sent) running the real handle!, tick-at!,
+  submit! and submit-client!. The network is every message any node ever sent:
+  an action delivers any of them to the node it is addressed to (so messages
+  are lost, duplicated and reordered at will), fires a node's timer (a leader
+  sends heartbeats, any other node starts an election) or gives a node a
+  client command (raw or deduplicated), and any of them may crash the node
+  after a prefix of its I/O."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.sm :as sm]
+            [raft.proof.model :refer [Entry Message AppliedStore]]
+            [raft.proof.world :as w]
+            [raft.proof.crash :as c]))
+
+(l/defstruct-model Action
+  [[:kind :keyword]   ; :deliver a message, :tick (a node's timer fired: a
+                      ; leader's heartbeat, anyone else's election),
+                      ; :submit (a client sends a node a command),
+                      ; :submit-client (deduplicated client request), or
+                      ; :compact (compact committed prefix up to compact-index)
+   [:pick :nat]       ; :deliver: which message of the network
+   [:node :i32]       ; :tick, :submit, :submit-client and :compact: the node
+   [:crash :bool]     ; the node crashes after the first `cut` I/O events
+   [:cut :nat]
+   [:command :any]    ; :submit and :submit-client: the command
+   [:rooms [:map :i32 :i64]] ; how much each peer may get now of the entries it lacks
+   [:client-id :i32]  ; :submit-client: the client id
+   [:request-id :i32] ; :submit-client: the request id
+   [:compact-index :i32]]) ; :compact: index to compact up to
+
+;; Every message any node sent, node by node.
+(defn network [nodes]
+  (reduce (fn [ms n] (into ms (:sent n))) [] nodes))
+(l/defschema network [[nodes [:vec raft.proof.crash/Node]]] [:vec Message])
+
+;; The node with id `target` takes the step; the others stay as they are.
+(defn step-node [n target step old?]
+  (if (= (:id (:mem n)) target) (c/node-step n step old?) n))
+(l/defschema step-node [[n raft.proof.crash/Node] [target :i32] [step raft.proof.crash/Step]
+                        [old? :bool]]
+  raft.proof.crash/Node)
+
+;; Every node of the cluster sees the step; only the target takes it.
+(defn step-nodes [nodes target step old?]
+  (mapv (fn [n] (step-node n target step old?)) nodes))
+(l/defschema step-nodes [[nodes [:vec raft.proof.crash/Node]] [target :i32]
+                         [step raft.proof.crash/Step] [old? :bool]]
+  [:vec raft.proof.crash/Node])
+
+;; The node that crashed in the step starts again (raft.core/restarted).
+(defn restart-nodes [nodes target crash]
+  (mapv (fn [n] (if (= (:id (:mem n)) target) (c/restart-crashed n crash) n)) nodes))
+(l/defschema restart-nodes [[nodes [:vec raft.proof.crash/Node]] [target :i32] [crash :bool]]
+  [:vec raft.proof.crash/Node])
+
+;; The target takes the step, and starts again if it crashed in it.
+(defn step-and-restart [nodes target step old?]
+  (restart-nodes (step-nodes nodes target step old?) target (:crash step)))
+(l/defschema step-and-restart [[nodes [:vec raft.proof.crash/Node]] [target :i32]
+                               [step raft.proof.crash/Step] [old? :bool]]
+  [:vec raft.proof.crash/Node])
+
+(defn cluster-step [nodes a old?]
+  (if (= (:kind a) :deliver)
+    (let [net (network nodes)]
+      (if (< (:pick a) (count net))
+        (let [m (nth net (:pick a))
+              step {:kind :deliver :msg m :crash (:crash a) :cut (:cut a) :rooms (:rooms a) :command 0
+                    :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)}]
+          (step-and-restart nodes (:to m) step old?))
+        nodes))
+    ;; A timer, client or compact action carries no message; the step's message is unused.
+    (let [step {:kind (if (= (:kind a) :submit) :submit
+                        (if (= (:kind a) :submit-client) :submit-client
+                          (if (= (:kind a) :compact) :compact :tick)))
+                :msg (core/vote-request 0 0 0 0 0 0)
+                :crash (:crash a) :cut (:cut a) :rooms (:rooms a) :command (:command a)
+                :client-id (:client-id a) :request-id (:request-id a)
+                :compact-index (:compact-index a) :peer 0 :learners [] :commands [] :waits (w/idle)}]
+      (step-and-restart nodes (:node a) step old?))))
+(l/defschema cluster-step [[nodes [:vec raft.proof.crash/Node]] [a Action] [old? :bool]]
+  [:vec raft.proof.crash/Node])
+
+;; Every node starts as new-state, nothing on disk but that, nothing sent.
+(defn boot [ids]
+  (mapv (fn [id] (let [s (core/new-state id ids)] {:mem s :disk s :sent []})) ids))
+(l/defschema boot [[ids [:vec :i32]]] [:vec raft.proof.crash/Node])
+
+(defn run-from [nodes actions old?]
+  (reduce (fn [nodes a] (cluster-step nodes a old?)) nodes actions))
+(l/defschema run-from [[nodes [:vec raft.proof.crash/Node]] [actions [:vec Action]] [old? :bool]]
+  [:vec raft.proof.crash/Node])
+
+(defn run-cluster [ids actions old?]
+  (run-from (boot ids) actions old?))
+(l/defschema run-cluster [[ids [:vec :i32]] [actions [:vec Action]] [old? :bool]]
+  [:vec raft.proof.crash/Node])
+
+(defn leader? [n]
+  (= (:role (:mem n)) :leader))
+(l/defschema leader? [[n raft.proof.crash/Node]] :bool)
+
+;; A leader in xs and a leader in ys of the same term are the same node.
+(defn leaders-agree-across? [xs ys]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b]
+                              (and ok2 (or (not (leader? a)) (not (leader? b))
+                                           (not= (:current-term (:mem a)) (:current-term (:mem b)))
+                                           (= (:id (:mem a)) (:id (:mem b))))))
+                            true ys)))
+          true xs))
+(l/defschema leaders-agree-across? [[xs [:vec raft.proof.crash/Node]]
+                                    [ys [:vec raft.proof.crash/Node]]]
+  :bool)
+
+;; Raft's Election Safety: two leaders of the same term are the same node.
+(defn leaders-agree? [nodes]
+  (leaders-agree-across? nodes nodes))
+(l/defschema leaders-agree? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+
+;; A replication message from a leader: AppendEntries or InstallSnapshot.
+(defn leader-msg? [m]
+  (or (= (:type m) :append-entries) (= (:type m) :install-snapshot)))
+(l/defschema leader-msg? [[m Message]] :bool)
+
+;; Two AppendEntries or InstallSnapshot messages of the same term were sent by
+;; the same node: one leader per term, as the network sees it.
+(defn ae-senders-agree? [ms]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b]
+                              (and ok2 (or (not (leader-msg? a))
+                                           (not (leader-msg? b))
+                                           (not= (:term a) (:term b))
+                                           (= (:from a) (:from b)))))
+                            true ms)))
+          true ms))
+(l/defschema ae-senders-agree? [[ms [:vec Message]]] :bool)
+
+;; Entries carried by a message: AppendEntries' slice, or InstallSnapshot's anchor entry.
+(defn msg-entries [m]
+  (if (= (:type m) :install-snapshot)
+    [(:snapshot-entry m)]
+    (c/appended-entries m)))
+(l/defschema msg-entries [[m Message]] [:vec Entry])
+
+;; Every entry anywhere: each node's log, then every entry a message carries.
+(defn all-entries [nodes]
+  (into (reduce (fn [es n] (into es (:log (:mem n)))) [] nodes)
+        (reduce (fn [es m] (into es (msg-entries m))) [] (network nodes))))
+(l/defschema all-entries [[nodes [:vec raft.proof.crash/Node]]] [:vec Entry])
+
+(defn same-entry? [a b]
+  (and (= (:command a) (:command b))
+       (= (:client-id a) (:client-id b))
+       (= (:request-id a) (:request-id b))
+       (= (:config a) (:config b))))
+(l/defschema same-entry? [[a Entry] [b Entry]] :bool)
+
+;; Two entries with the same term and index are the same entry.
+(defn entries-unique? [es]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b]
+                              (and ok2 (or (not= (:term a) (:term b))
+                                           (not= (:index a) (:index b))
+                                           (same-entry? a b))))
+                            true es)))
+          true es))
+(l/defschema entries-unique? [[es [:vec Entry]]] :bool)
+
+;; The log holds this very entry.
+(defn has-entry? [log x]
+  (reduce (fn [found y]
+            (or found (and (= (:index y) (:index x)) (= (:term y) (:term x))
+                           (same-entry? x y))))
+          false log))
+(l/defschema has-entry? [[log [:vec Entry]] [x Entry]] :bool)
+
+;; Every entry of as up to index i is in bs.
+(defn prefix-in? [as bs i]
+  (reduce (fn [ok x] (and ok (or (> (:index x) i) (has-entry? bs x)))) true as))
+(l/defschema prefix-in? [[as [:vec Entry]] [bs [:vec Entry]] [i :i32]] :bool)
+
+;; Every entry of as with lo <= index <= hi is in bs (log matching / commit
+;; safety across compacted suffixes starting at lo).
+(defn prefix-in-from? [as bs lo hi]
+  (reduce (fn [ok x]
+            (and ok (or (< (:index x) lo) (> (:index x) hi) (has-entry? bs x))))
+          true as))
+(l/defschema prefix-in-from? [[as [:vec Entry]] [bs [:vec Entry]] [lo :i32] [hi :i32]] :bool)
+
+;; Two logs that hold an entry with the same index and term hold the same
+;; entries up to it, from lo (bs's snapshot index) on.
+(defn logs-agree-from? [as bs lo]
+  (reduce (fn [ok a]
+            (and ok (reduce (fn [ok2 b]
+                              (and ok2 (or (not= (:index a) (:index b))
+                                           (not= (:term a) (:term b))
+                                           (prefix-in-from? as bs lo (:index a)))))
+                            true bs)))
+          true as))
+(l/defschema logs-agree-from? [[as [:vec Entry]] [bs [:vec Entry]] [lo :i32]] :bool)
+
+;; Two logs that hold an entry with the same index and term hold the same
+;; entries up to it (uncompacted form).
+(defn logs-agree? [as bs]
+  (logs-agree-from? as bs 0))
+(l/defschema logs-agree? [[as [:vec Entry]] [bs [:vec Entry]]] :bool)
+
+;; Raft's Log Matching, over every pair of nodes (respecting each node's
+;; snapshot compaction boundary).
+(defn logs-match? [nodes]
+  (reduce (fn [ok x]
+            (and ok (reduce (fn [ok2 y]
+                              (and ok2 (logs-agree-from? (:log (:mem x)) (:log (:mem y))
+                                                         (:snapshot-index (:mem y)))))
+                            true nodes)))
+          true nodes))
+(l/defschema logs-match? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+
+;; Every entry of as is in bs.
+(defn log-within? [as bs]
+  (reduce (fn [ok x] (and ok (has-entry? bs x))) true as))
+(l/defschema log-within? [[as [:vec Entry]] [bs [:vec Entry]]] :bool)
+
+;; Every entry of as from lo on is in bs.
+(defn log-within-from? [as bs lo]
+  (reduce (fn [ok x] (and ok (or (< (:index x) lo) (has-entry? bs x)))) true as))
+(l/defschema log-within-from? [[as [:vec Entry]] [bs [:vec Entry]] [lo :i32]] :bool)
+
+;; A node that leads one term in now and in later holds, in later, every
+;; uncompacted entry of its log in now.
+(defn leaders-keep-logs? [now later]
+  (reduce (fn [ok x]
+            (and ok (reduce (fn [ok2 y]
+                              (and ok2 (or (not (leader? x)) (not (leader? y))
+                                           (not= (:id (:mem x)) (:id (:mem y)))
+                                           (not= (:current-term (:mem x)) (:current-term (:mem y)))
+                                           (log-within-from? (:log (:mem x)) (:log (:mem y))
+                                                             (:snapshot-index (:mem y))))))
+                            true later)))
+          true now))
+(l/defschema leaders-keep-logs? [[now [:vec raft.proof.crash/Node]]
+                                 [later [:vec raft.proof.crash/Node]]]
+  :bool)
+
+;; Raft's State Machine Safety over retained logs: two nodes hold the same
+;; uncompacted entries up to the smaller of their commit indices.
+(defn commits-agree? [nodes]
+  (reduce (fn [ok x]
+            (and ok (reduce (fn [ok2 y]
+                              (and ok2 (prefix-in-from? (:log (:mem x)) (:log (:mem y))
+                                                        (:snapshot-index (:mem y))
+                                                        (min (:commit-index (:mem x))
+                                                             (:commit-index (:mem y))))))
+                            true nodes)))
+          true nodes))
+(l/defschema commits-agree? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+
+;; What the commands of a log make of an empty store. The user's apply-command can be
+;; any function, so what is proved here holds for every one.
+(defn store-after [entries]
+  (reduce (fn [store e] (sm/apply-entry w/apply-command store e))
+          (core/empty-store)
+          (filter (fn [e] (not (core/config-entry? e))) entries)))
+(l/defschema store-after [[entries [:vec Entry]]] AppliedStore)
+
+;; Raft's State Machine Safety for the store: two nodes that committed as much have the
+;; same contents, whether they applied every entry or got a snapshot from another node.
+(defn same-stores? [nodes apply-command]
+  (every? (fn [x]
+            (every? (fn [y]
+                      (or (not= (:commit-index (:mem x)) (:commit-index (:mem y)))
+                          (= (:contents (sm/committed-store (:mem x) apply-command))
+                             (:contents (sm/committed-store (:mem y) apply-command)))))
+                    nodes))
+          nodes))
+(l/defschema same-stores?
+  [[nodes [:vec raft.proof.crash/Node]] [apply-command [:fn :any :any :any]]] :bool)
+
+;; Raft's Leader Completeness, over a state: a leader holds every uncompacted
+;; entry up to the commit index of each node whose term is at most the leader's.
+(defn leaders-complete? [nodes]
+  (reduce (fn [ok y]
+            (and ok (or (not (leader? y))
+                        (reduce (fn [ok2 x]
+                                  (and ok2 (or (> (:current-term (:mem x)) (:current-term (:mem y)))
+                                               (prefix-in-from? (:log (:mem x)) (:log (:mem y))
+                                                                (:snapshot-index (:mem y))
+                                                                (:commit-index (:mem x))))))
+                                true nodes))))
+          true nodes))
+(l/defschema leaders-complete? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+
+;; A client asks one thing at a time, with ids that go up. Its requests are in a log in
+;; the order it asked, each of them once, so the store does every one of them.
+(defn requests-in-order? [log]
+  (every? (fn [a]
+            (every? (fn [b]
+                      (or (not (core/client-entry? a))
+                          (not (core/client-entry? b))
+                          (not= (:client-id a) (:client-id b))
+                          (<= (:index b) (:index a))
+                          (< (:request-id a) (:request-id b))))
+                    log))
+          log))
+(l/defschema requests-in-order? [[log [:vec Entry]]] :bool)
+
+(defn logs-in-order? [nodes]
+  (every? (fn [n] (requests-in-order? (:log (:mem n)))) nodes))
+(l/defschema logs-in-order? [[nodes [:vec raft.proof.crash/Node]]] :bool)
+
+;; What the commands of these entries make of nothing, each of them done.
+(defn commands-done [entries apply-command]
+  (reduce apply-command nil
+          (map :command (filter (fn [e] (not (core/config-entry? e))) entries))))
+(l/defschema commands-done [[entries [:vec Entry]] [apply-command [:fn :any :any :any]]] :any)
+
+;; What the node committed is the start of `history`: its log has those entries, and its
+;; store is what their commands make.
+(defn follows? [node history apply-command]
+  (let [s (:mem node)
+        committed (:commit-index s)]
+    (and (<= committed (count history))
+         (every? (fn [e]
+                   (or (<= (:index e) 0)
+                       (< committed (:index e))
+                       (= (nth history (- (:index e) 1)) e)))
+                 (:log s))
+         (= (:contents (sm/committed-store s apply-command))
+            (commands-done (take committed history) apply-command)))))
+(l/defschema follows? [[node raft.proof.crash/Node] [history [:vec Entry]] [apply-command [:fn :any :any :any]]] :bool)
+
+(defn all-follow? [nodes history apply-command]
+  (every? (fn [n] (follows? n history apply-command)) nodes))
+(l/defschema all-follow? [[nodes [:vec raft.proof.crash/Node]] [history [:vec Entry]] [apply-command [:fn :any :any :any]]] :bool)
+
+;; Node ids are distinct and real (-1 is "voted for nobody").
+(defn ids-ok? [ids]
+  (and (= (count (core/distinct-votes ids)) (count ids))
+       (not (core/member? ids -1))))
+(l/defschema ids-ok? [[ids [:vec :i32]]] :bool)
+
+(l/defclaim election-safety [old?]
+  (l/forall [ids [:vec :i32] actions [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (leaders-agree? (run-cluster ids actions old?)))))
+
+;; The cluster after `actions`, and after `more` actions from there: their
+;; leaders of one term are one node.
+(defn leaders-agree-later? [ids actions more old?]
+  (let [now (run-cluster ids actions old?)]
+    (leaders-agree-across? now (run-from now more old?))))
+(l/defschema leaders-agree-later? [[ids [:vec :i32]] [actions [:vec Action]]
+                                   [more [:vec Action]] [old? :bool]]
+  :bool)
+
+;; Election Safety across time: a leader of a term at any point of a run and
+;; a leader of that term at any later point are the same node.
+(l/defclaim election-safety-history [old?]
+  (l/forall [ids [:vec :i32] actions [:vec Action] more [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (leaders-agree-later? ids actions more old?))))
+
+;; Every AppendEntries ever sent in a term comes from one node.
+(l/defclaim one-sender-per-term [old?]
+  (l/forall [ids [:vec :i32] actions [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (ae-senders-agree? (network (run-cluster ids actions old?))))))
+
+;; An entry is fixed by its term and index, in every log and every message.
+;; Indices are :i32 and a leader appends at (inc last-index), so the runs
+;; are shorter than i32max actions: each action makes at most one entry.
+(l/defclaim unique-entries [old?]
+  (l/forall [ids [:vec :i32] actions [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (< (count actions) 2147483647)
+          (entries-unique? (all-entries (run-cluster ids actions old?))))))
+
+;; Raft's Log Matching: two logs with an entry of the same index and term
+;; are identical up to it. Runs are shorter than i32max actions, as above.
+(l/defclaim log-matching [old?]
+  (l/forall [ids [:vec :i32] actions [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (< (count actions) 2147483647)
+          (logs-match? (run-cluster ids actions old?)))))
+
+;; Raft's Leader Append-Only: a node that leads one term after `actions` and
+;; after `more` actions from there kept every entry of its log. Runs are
+;; shorter than i32max actions in all.
+(defn leaders-append-only? [ids actions more old?]
+  (let [now (run-cluster ids actions old?)]
+    (leaders-keep-logs? now (run-from now more old?))))
+(l/defschema leaders-append-only? [[ids [:vec :i32]] [actions [:vec Action]]
+                                   [more [:vec Action]] [old? :bool]]
+  :bool)
+
+(l/defclaim leader-append-only [old?]
+  (l/forall [ids [:vec :i32] actions [:vec Action] more [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (< (+ (count actions) (count more)) 2147483647)
+          (leaders-append-only? ids actions more old?))))
+
+;; Raft's State Machine Safety: two nodes hold the same entries up to the
+;; smaller of their commit indices. Runs are shorter than i32max actions.
+(l/defclaim state-machine-safety [old?]
+  (l/forall [ids [:vec :i32] actions [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (< (count actions) 2147483647)
+          (commits-agree? (run-cluster ids actions old?)))))
+
+;; Raft's Leader Completeness: a leader holds what any node of its term or an
+;; earlier one committed. Runs are shorter than i32max actions.
+(l/defclaim leader-completeness [old?]
+  (l/forall [ids [:vec :i32] actions [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (< (count actions) 2147483647)
+          (leaders-complete? (run-cluster ids actions old?)))))
+
+;; Every log has the requests of a client in the order it asked, each of them once.
+(l/defclaim requests-in-order [old?]
+  (l/forall [ids [:vec :i32] actions [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (< (count actions) 2147483647)
+          (logs-in-order? (run-cluster ids actions old?)))))
+
+;; There is one history, entries 1, 2, 3 and so on, with every request of a client once,
+;; and all that any node commits is the start of it, each command done once.
+(l/defclaim every-command-once [old? apply-command]
+  (l/forall [ids [:vec :i32] actions [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (< (count actions) 2147483647)
+          (l/exists [history [:vec Entry]]
+            (and (l/forall [i :nat]
+                   (l/=> (< i (count history)) (= (l/int (:index (nth history i))) (+ i 1))))
+                 (requests-in-order? history)
+                 (all-follow? (run-cluster ids actions old?) history apply-command))))))
+
+;; Two nodes that committed as much have the same store.
+(l/defclaim same-store [old? apply-command]
+  (l/forall [ids [:vec :i32] actions [:vec Action]]
+    (l/=> (ids-ok? ids)
+          (< (count actions) 2147483647)
+          (same-stores? (run-cluster ids actions old?) apply-command))))
+
+;; Search. Picks index the network: node 1's sends, then node 2's, then 3's.
+(defn tick [id crash cut]
+  {:kind :tick :pick 0 :node id :crash crash :cut cut :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0})
+
+(defn deliver-at [pick crash cut]
+  {:kind :deliver :pick pick :node 0 :crash crash :cut cut :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0})
+
+;; 1 runs for term 1 and asks 2 and 3 (network: 0 1->2, 1 1->3). 2 grants
+;; and crashes after its first I/O event (2 1). 2 runs for term 1 (3 2->1,
+;; 4 2->3); 3 grants (5 3->2); 2 counts it and leads; 1 counts 2's vote.
+(def two-leaders-run
+  [(tick 1 false 0) (deliver-at 0 true 1) (tick 2 false 0)
+   (deliver-at 4 false 0) (deliver-at 5 false 0) (deliver-at 2 false 0)])
+
+(defn client-submit [id command]
+  {:kind :submit :pick 0 :node id :crash false :cut 0 :rooms {} :command command :client-id 0 :request-id 0 :compact-index 0})
+
+(defn client-req [id client-id request-id command]
+  {:kind :submit-client :pick 0 :node id :crash false :cut 0 :rooms {} :command command
+   :client-id client-id :request-id request-id :compact-index 0})
+
+(defn compact-node [id index]
+  {:kind :compact :pick 0 :node id :crash false :cut 0 :rooms {} :command 0
+   :client-id 0 :request-id 0 :compact-index index})
+
+(def search-runs
+  [two-leaders-run
+   (assoc two-leaders-run 1 (deliver-at 0 false 0))
+   (assoc two-leaders-run 1 (deliver-at 0 true 0))
+   (assoc two-leaders-run 1 (deliver-at 0 true 2))])
+
+;; The same runs: with the send-first mutant both leaders send AppendEntries
+;; in term 1.
+
+;; Both leaders of the send-first mutant take a command: two different
+;; entries at index 1 of term 1.
+(def entry-runs
+  (mapv (fn [run] (into run [(client-submit 1 7) (client-submit 2 8)])) search-runs))
+
+;; Runs that commit. With the send-first mutant 1 and 2 both lead term 1
+;; (two-leaders-run); each appends its own command at index 1; 3 takes 1's (5)
+;; and acks it (14), then takes 2's, which has the same index and term, keeps
+;; its own and acks that too (12, 15): both leaders commit index 1, with
+;; different commands. On the real code: 1 leads term 1 and commits 7 and 8
+;; through 2; 3 runs twice and is refused (its log is behind); 2 leads term 2,
+;; commits 9 through 1; 3 rejects 2's AppendEntries, 2 backs off and 3 catches
+;; up to commit 3. Stale messages are delivered along the way.
+(def commit-real-run
+  [(tick 1 false 0) (deliver-at 0 false 0) (deliver-at 2 false 0) (client-submit 1 7)
+   (deliver-at 4 false 0) (deliver-at 7 false 0) (client-submit 1 8) (deliver-at 6 false 0)
+   (tick 3 false 0) (tick 3 false 0) (deliver-at 13 false 0) (tick 2 false 0)
+   (deliver-at 12 false 0) (deliver-at 9 false 0) (client-submit 2 9)
+   (deliver-at 17 false 0) (deliver-at 10 false 0) (deliver-at 19 false 0)
+   (deliver-at 24 false 0) (client-submit 2 10) (deliver-at 21 false 0) (deliver-at 20 false 0)
+   (deliver-at 23 false 0)])
+
+(def commit-runs
+  [(into two-leaders-run [(client-submit 1 7) (client-submit 2 8) (deliver-at 5 false 0)
+                          (deliver-at 14 false 0) (deliver-at 12 false 0) (deliver-at 15 false 0)])
+   (subvec commit-real-run 0 8)
+   (subvec commit-real-run 0 18)
+   commit-real-run])
+
+;; The same runs break Leader Completeness with the send-first mutant: each
+;; of the two leaders of term 1 lacks the other's committed command.
+
+;; Leader Append-Only does not hang on the persist order: a leader merges
+;; nothing (an AppendEntries makes it a follower), and after every action
+;; memory is the disk. The search finds nothing with either order, over
+;; splits of the commit runs where the same node leads at both points.
+(def append-only-splits
+  [[(subvec commit-real-run 0 4) (subvec commit-real-run 4 8)]
+   [(subvec commit-real-run 0 15) (subvec commit-real-run 15 23)]
+   [(subvec (first commit-runs) 0 7) (subvec (first commit-runs) 7 12)]])
+
+;; A client's requests: with the send-first mutant, two leaders of term 1 commit
+;; different commands for request 1 of client 1. On the real server, a request that is
+;; asked again, of the same leader or of the next one, is in the log once.
+(def client-runs
+  [(into two-leaders-run [(client-req 1 1 1 7) (client-req 2 1 1 8) (deliver-at 5 false 0)
+                          (deliver-at 14 false 0) (deliver-at 12 false 0) (deliver-at 15 false 0)])
+   [(tick 1 false 0) (deliver-at 0 false 0) (deliver-at 2 false 0)
+    (client-req 1 1 1 7) (client-req 1 1 1 8)
+    (deliver-at 4 false 0) (deliver-at 7 false 0)
+    (tick 2 false 0) (deliver-at 9 false 0) (deliver-at 10 false 0)
+    (client-req 2 1 1 9) (client-req 2 1 2 10)
+    (deliver-at 11 false 0) (deliver-at 14 false 0)]])
+
+;; Compaction and InstallSnapshot: leader 1 commits client commands (1,1)->7
+;; and (1,2)->8 through 2, compacts to 1, commits 9, compacts again to 2,
+;; replicates to lagging follower 3 via InstallSnapshot (last-inc=2) followed
+;; by AppendEntries (index 3), and deduplicates a retry of compacted (1,1).
+(def snapshot-real-run
+  [(tick 1 false 0) (deliver-at 0 false 0) (deliver-at 2 false 0)
+   (client-req 1 1 1 7) (deliver-at 4 false 0) (deliver-at 7 false 0)
+   (client-req 1 1 2 8) (deliver-at 6 false 0) (deliver-at 10 false 0)
+   (compact-node 1 1)
+   (client-submit 1 9) (deliver-at 8 false 0) (deliver-at 13 false 0)
+   (compact-node 1 2)
+   (tick 1 false 0) (deliver-at 11 false 0) (deliver-at 16 false 0)
+   (deliver-at 12 false 0) (client-req 1 1 1 99)])
+
+(def snapshot-runs
+  [snapshot-real-run
+   (subvec snapshot-real-run 0 14)
+   (subvec snapshot-real-run 0 17)])
+
+;; Witness search: confirms follower 3 genuinely installed snapshot 2 and caught
+;; up to commit 3 with all three committed commands [7 8 9].
+
+;; The proofs for the real servers, every cluster of distinct, real ids,
+;; every sequence of deliveries, timeouts, client commands and crash points,
+;; are jank lemmas over this model: Election Safety, across time too, and one
+;; AppendEntries sender per term in raft.proof.servers-safety; one entry per
+;; term and index, and Leader Append-Only, in raft.proof.entries-safety; Log
+;; Matching in raft.proof.logmatch-safety.
+
+(l/defsearch search-send-first
+  (election-safety true)
+  {:in {ids [[1 2 3]] actions search-runs}
+   :expect :counterexample
+   :index 0})
+
+(l/defsearch search-fixed
+  (election-safety false)
+  {:in {ids [[1 2 3]] actions search-runs}})
+
+(l/defsearch search-senders-send-first
+  (one-sender-per-term true)
+  {:in {ids [[1 2 3]] actions search-runs}
+   :expect :counterexample
+   :index 0})
+
+(l/defsearch search-senders-fixed
+  (one-sender-per-term false)
+  {:in {ids [[1 2 3]] actions search-runs}})
+
+(l/defsearch search-entries-send-first
+  (unique-entries true)
+  {:in {ids [[1 2 3]] actions entry-runs}
+   :expect :counterexample
+   :index 0})
+
+(l/defsearch search-entries-fixed
+  (unique-entries false)
+  {:in {ids [[1 2 3]] actions entry-runs}})
+
+(l/defsearch search-matching-send-first
+  (log-matching true)
+  {:in {ids [[1 2 3]] actions entry-runs}
+   :expect :counterexample
+   :index 0})
+
+(l/defsearch search-matching-fixed
+  (log-matching false)
+  {:in {ids [[1 2 3]] actions entry-runs}})
+
+(l/defsearch search-commits-send-first
+  (state-machine-safety true)
+  {:in {ids [[1 2 3]] actions commit-runs}
+   :expect :counterexample
+   :index 0})
+
+(l/defsearch search-commits-fixed
+  (state-machine-safety false)
+  {:in {ids [[1 2 3]] actions commit-runs}})
+
+(l/defsearch search-completeness-send-first
+  (leader-completeness true)
+  {:in {ids [[1 2 3]] actions commit-runs}
+   :expect :counterexample
+   :index 0})
+
+(l/defsearch search-completeness-fixed
+  (leader-completeness false)
+  {:in {ids [[1 2 3]] actions commit-runs}})
+
+(l/defsearch search-append-only-send-first
+  (leader-append-only true)
+  {:in {ids [[1 2 3]]
+        actions (mapv first append-only-splits)
+        more (mapv second append-only-splits)}})
+
+(l/defsearch search-append-only-fixed
+  (leader-append-only false)
+  {:in {ids [[1 2 3]]
+        actions (mapv first append-only-splits)
+        more (mapv second append-only-splits)}})
+
+;; A search runs the model, so it needs a store that does something.
+(defn keep-every [contents command]
+  [contents command])
+(l/defschema keep-every [[contents :any] [command :any]] :any)
+
+(l/defsearch search-requests-in-order
+  (requests-in-order false)
+  {:in {ids [[1 2 3]] actions client-runs}})
+
+(l/defsearch search-same-store-send-first
+  (same-store true keep-every)
+  {:in {ids [[1 2 3]] actions commit-runs}
+   :expect :counterexample
+   :index 0})
+
+(l/defsearch search-same-store-fixed
+  (same-store false keep-every)
+  {:in {ids [[1 2 3]] actions commit-runs}})
+
+(l/defsearch search-snapshot-matching
+  (log-matching false)
+  {:in {ids [[1 2 3]] actions snapshot-runs}})
+
+;; Not vacuous: node 3 gets a snapshot with request 2 of client 1 done, and the entry after it.
+(l/defsearch search-snapshot-catchup
+  [[ids [:vec :i32]] [actions [:vec raft.proof.servers/Action]]]
+  (l/eq (not (and (= (:snapshot-index (:mem (nth (run-cluster ids actions false) 2))) 2)
+      (= (:commit-index (:mem (nth (run-cluster ids actions false) 2))) 3)
+      (sm/done? (sm/committed-store (:mem (nth (run-cluster ids actions false) 2)) keep-every) 1 2)))
+      true)
+  {:in {ids [[1 2 3]] actions [snapshot-real-run]}
+   :expect :counterexample})

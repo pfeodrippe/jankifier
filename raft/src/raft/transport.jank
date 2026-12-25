@@ -1,0 +1,353 @@
+(ns raft.transport
+  "Hardened pluggable message transport. Memory transport is deterministic; TCP
+  and mTLS transports use the zero-EDN binary TLV + CRC32 codec (raft.bin) with
+  bounded frame sizes (4 MiB), recipient binding on accepted sockets,
+  authentication tokens, and automatic dead-socket eviction with backoff."
+  (:require [raft.tcp :as tcp]
+            [raft.tls :as tls]
+            [raft.bin :as bin]
+            [raft.wire :as wire]))
+
+(cpp/raw "#include <jank/runtime/core/make_box.hpp>")
+
+(defn memory-network
+  ([] (memory-network {}))
+  ([opts]
+   {:kind :memory
+    :queues (atom {})
+    :sent (atom 0)
+    :opts opts
+    :token (:token opts)
+    :partition (or (:partition opts) (atom #{}))}))
+
+(defn valid-listener-fd?
+  "Bug #32 fix: POSIX listener FD must be strictly positive (not a negative -errno)."
+  [fd]
+  (> fd 0))
+
+(defn valid-tls-handles?
+  "Bug #32 fix: TLS network requires positive server/client SSL_CTX handles and
+  valid listener sockets before serving traffic."
+  [server-ctx client-ctx listeners-ok]
+  (and (> server-ctx 0) (> client-ctx 0) listeners-ok))
+
+(defn tcp-network
+  ([addresses] (tcp-network addresses {}))
+  ([addresses opts]
+   (let [listeners (into {}
+                         (map (fn [[id [host port]]]
+                                [id (tcp/listen! port)])
+                              addresses))]
+     (when-not (every? valid-listener-fd? (vals listeners))
+       (doseq [[_ lfd] listeners]
+         (when (valid-listener-fd? lfd)
+           (tcp/close! lfd)))
+       (throw (ex-info "raft tcp-network failed to bind listener" {:listeners listeners})))
+     {:kind :tcp
+      :addresses addresses
+      :listeners (atom listeners)
+      :connections (atom {})
+      :clients (atom {})
+      :backoff (atom {})
+      :inbox (atom {})
+      :token (:token opts)})))
+
+(def ^:private tls-live-ctxs (atom {}))
+
+(defn active-server-ctx
+  "Resolve the current live server SSL_CTX handle for `net`, supporting
+  zero-downtime hot-reload via `reload-tls!`."
+  [net]
+  (let [base (:server-ctx net)
+        rec (get (deref tls-live-ctxs) base)]
+    (if (nil? rec) base (:server-ctx rec))))
+
+(defn active-client-ctx
+  "Resolve the current live client SSL_CTX handle for `net`, supporting
+  zero-downtime hot-reload via `reload-tls!`."
+  [net]
+  (let [base (:server-ctx net)
+        rec (get (deref tls-live-ctxs) base)]
+    (if (nil? rec) (:client-ctx net) (:client-ctx rec))))
+
+(defn reload-tls!
+  "Zero-downtime mTLS certificate hot-reload on a live `tls-network`.
+  Validates both replacement SSL_CTX handles BEFORE swapping; on failure
+  leaves live contexts untouched with zero handle leaks."
+  [net cert key ca]
+  (if (not= (:kind net) :tls)
+    false
+    (let [base (:server-ctx net)
+          old-s (active-server-ctx net)
+          old-c (active-client-ctx net)
+          new-s (tls/server-ctx cert key ca)
+          new-c (if (tls/should-free-ctx? new-s) (tls/client-ctx cert key ca) -1)
+          plan (tls/reload-plan old-s old-c new-s new-c)]
+      (when (:ok plan)
+        (swap! tls-live-ctxs assoc base {:server-ctx (:server-ctx plan)
+                                         :client-ctx (:client-ctx plan)}))
+      (when (:free-old-sctx plan) (tls/free-ctx! old-s))
+      (when (:free-old-cctx plan) (tls/free-ctx! old-c))
+      (when (:free-new-sctx plan) (tls/free-ctx! new-s))
+      (when (:free-new-cctx plan) (tls/free-ctx! new-c))
+      (:ok plan))))
+
+(defn tls-network [addresses opts]
+  (let [cert (:cert opts)
+        key (:key opts)
+        ca (:ca opts)
+        sctx (tls/server-ctx cert key ca)
+        cctx (tls/client-ctx cert key ca)
+        listeners (into {}
+                        (map (fn [[id [host port]]]
+                               [id (tls/listen! port)])
+                             addresses))
+        listeners-ok (every? valid-listener-fd? (vals listeners))]
+    (when-not (valid-tls-handles? sctx cctx listeners-ok)
+      (doseq [[_ lfd] listeners]
+        (when (valid-listener-fd? lfd)
+          (tcp/close! lfd)))
+      (tls/free-ctx! sctx)
+      (tls/free-ctx! cctx)
+      (throw (ex-info "raft tls-network failed to initialize"
+                      {:server-ctx sctx :client-ctx cctx :listeners listeners})))
+    (swap! tls-live-ctxs assoc sctx {:server-ctx sctx :client-ctx cctx})
+    {:kind :tls
+     :addresses addresses
+     :cert cert :key key :ca ca
+     :server-ctx sctx
+     :client-ctx cctx
+     :listeners (atom listeners)
+     :connections (atom {})
+     :clients (atom {})
+     :backoff (atom {})
+     :inbox (atom {})
+     :token (:token opts)}))
+
+(defn enqueue! [net to msg]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (swap! (:inbox net)
+           (fn [qs] (assoc qs to (conj (get qs to []) msg))))
+    (swap! (:queues net)
+           (fn [qs] (assoc qs to (conj (get qs to []) msg))))))
+
+(defn memory-send! [net from to msg]
+  (let [opts (:opts net)
+        part (deref (:partition net))
+        blocked (or (contains? part [from to])
+                    (contains? part [to from]))
+        n (swap! (:sent net) inc)
+        drop-every (:drop-every opts)
+        duplicate-every (:duplicate-every opts)
+        deliver? (and (not blocked)
+                      (or (nil? drop-every)
+                          (not (zero? (mod n drop-every)))))
+        duplicate? (and deliver?
+                        duplicate-every
+                        (zero? (mod n duplicate-every)))]
+    (when deliver?
+      (enqueue! net to (assoc msg :from from :to to :auth (:token net))))
+    (when duplicate?
+      (enqueue! net to (assoc msg :from from :to to :auth (:token net))))
+    deliver?))
+
+(defn backoff-delay-ms
+  "Bounded linear reconnect backoff in milliseconds (10ms per failure, capped at 500ms)."
+  [fails]
+  (min 500 (* 10 fails)))
+
+(defn record-backoff! [net pair]
+  (when (:backoff net)
+    (let [now (quot (cpp/jank.runtime.current_time) 1000000)
+          prev (get (deref (:backoff net)) pair {:fails 0 :next-try 0})
+          fails (inc (:fails prev))
+          delay-ms (backoff-delay-ms fails)]
+      (swap! (:backoff net) assoc pair {:fails fails :next-try (+' now delay-ms)}))))
+
+(defn evict-client! [net pair fd tls?]
+  (when (and fd (pos? fd))
+    (if tls?
+      (tls/close! fd)
+      (tcp/close! fd)))
+  (swap! (:clients net) dissoc pair)
+  (record-backoff! net pair))
+
+(defn backoff-ready? [net pair]
+  (if-let [b (:backoff net)]
+    (let [entry (get (deref b) pair)]
+      (or (nil? entry)
+          (>= (quot (cpp/jank.runtime.current_time) 1000000) (:next-try entry))))
+    true))
+
+(defn send! [net from to msg]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (let [pair [from to]
+          clients (:clients net)
+          tls? (= (:kind net) :tls)
+          existing (get (deref clients) pair)
+          existing (if (and existing (pos? existing)
+                            (if tls?
+                              (tls/failed? existing)
+                              (tcp/failed? existing)))
+                     (do (evict-client! net pair existing tls?) nil)
+                     existing)
+          fd (or existing
+                 (when (backoff-ready? net pair)
+                   (when-let [[host port] (get (:addresses net) to)]
+                     (let [c (if tls?
+                               (tls/connect! (active-client-ctx net) host port)
+                               (tcp/dial! host port))]
+                       (if (pos? c)
+                         (do
+                           (swap! clients assoc pair c)
+                           c)
+                         (do
+                           (evict-client! net pair nil tls?)
+                           nil))))))]
+      (if (and fd (pos? fd))
+        (let [data (bin/encode-frame (assoc msg :from from :to to :auth (:token net)))
+              dlen (count data)]
+          (if (not (wire/frame-size-ok? dlen))
+            false
+            (let [n (if tls?
+                      (tls/send! fd data)
+                      (tcp/post! fd data))]
+              (if (pos? n)
+                (do
+                  ;; Only a peer that answered ends the backoff: a link is under way
+                  ;; at once, also to a machine that is gone.
+                  (when (and (:backoff net) (if tls? (tls/up? fd) (tcp/up? fd)))
+                    (swap! (:backoff net) dissoc pair))
+                  true)
+                (do
+                  (evict-client! net pair fd tls?)
+                  false)))))
+        false))
+    (memory-send! net from to msg)))
+
+(defn auth-ok? [net msg]
+  (and (map? msg)
+       (wire/valid-msg-type? msg)
+       (or (nil? (:token net)) (= (:token net) (:auth msg)))))
+
+(defn safe-read-msg [data]
+  (if (not (wire/frame-size-ok? (count data)))
+    nil
+    (let [v (bin/decode-frame data)]
+      (if (map? v) v nil))))
+
+(defn take! [net id]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (let [msgs (filter (fn [m] (auth-ok? net m))
+                       (get (deref (:inbox net)) id []))]
+      (swap! (:inbox net) assoc id [])
+      msgs)
+    (let [qs (deref (:queues net))
+          msgs (filter (fn [m] (auth-ok? net m)) (get qs id []))]
+      (swap! (:queues net) assoc id [])
+      msgs)))
+
+(defn pending? [net id]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (seq (get (deref (:inbox net)) id []))
+    (seq (get (deref (:queues net)) id []))))
+
+(defn poll! [net]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (let [tls? (= (:kind net) :tls)]
+      (doseq [[id lfd] (deref (:listeners net))]
+        (loop []
+          (let [fd (if tls?
+                     (tls/accept! lfd (active-server-ctx net))
+                     (tcp/accept! lfd))]
+            (when (pos? fd)
+              (swap! (:connections net) assoc fd id)
+              (recur)))))
+      (let [conns (deref (:connections net))
+            fds (vec (distinct (concat (keys conns)
+                                       (vals (deref (:clients net))))))
+            ;; For TCP, use a single batched POSIX poll() syscall to read only
+            ;; ready sockets (TLS polls all active handles to advance handshakes).
+            _ (when-not tls?
+                (doseq [fd fds] (tcp/flush! fd)))
+            ready-fds (if (or tls? (empty? fds))
+                        fds
+                        (do
+                          (tcp/poll-clear!)
+                          (doseq [fd fds] (tcp/poll-add! fd))
+                          (let [_ (tcp/poll-wait! 0)]
+                            (loop [i 0 acc []]
+                              (if (< i (count fds))
+                                (if (tcp/poll-ready-at? i)
+                                  (recur (inc i) (conj acc (nth fds i)))
+                                  (recur (inc i) acc))
+                                acc)))))]
+        (let [total
+              (reduce
+                (fn [n fd]
+                  (loop [cnt n]
+                    (let [data (if tls?
+                                 (tls/poll! fd)
+                                 (tcp/recv! fd))]
+                      (if (empty? data)
+                        cnt
+                        (let [msg (safe-read-msg data)
+                              expected-to (get conns fd)]
+                          (if (and msg
+                                   (auth-ok? net msg)
+                                   (or (nil? expected-to) (= expected-to (:to msg))))
+                            (do (enqueue! net (:to msg) msg) (recur (inc cnt)))
+                            (recur cnt)))))))
+                0
+                ready-fds)]
+          ;; Bug #20 fix: evict and close any accepted or client socket that
+          ;; reached EOF/error during poll() so FDs are never leaked or double-closed.
+          ;; Every one, ready or not: a link to a silent peer is never ready to read.
+          (doseq [fd fds]
+            (let [dead? (if tls? (tls/failed? fd) (tcp/failed? fd))]
+              (when dead?
+                (let [in-conns? (contains? (deref (:connections net)) fd)
+                      client-pairs (keep (fn [[pair cfd]] (when (= cfd fd) pair))
+                                         (deref (:clients net)))]
+                  (when in-conns?
+                    (swap! (:connections net) dissoc fd))
+                  (doseq [pair client-pairs]
+                    (swap! (:clients net) dissoc pair)
+                    (record-backoff! net pair))
+                  (when (or in-conns? (seq client-pairs))
+                    (if tls?
+                      (tls/close! fd)
+                      (tcp/close! fd)))))))
+          total)))
+    0))
+
+(defn open-links
+  "The descriptors on which other nodes can say something, to wait for."
+  [net]
+  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (vec (distinct (concat (vals (deref (:listeners net)))
+                           (keys (deref (:connections net)))
+                           (vals (deref (:clients net))))))
+    []))
+
+(defn close-network! [net]
+  (when (or (= (:kind net) :tcp) (= (:kind net) :tls))
+    (let [tls? (= (:kind net) :tls)
+          open-fds (vec (distinct (concat (keys (deref (:connections net)))
+                                          (vals (deref (:clients net))))))]
+      (reset! (:connections net) {})
+      (reset! (:clients net) {})
+      (doseq [fd open-fds]
+        (when (and fd (pos? fd))
+          (if tls? (tls/close! fd) (tcp/close! fd))))
+      (doseq [[_ lfd] (deref (:listeners net))]
+        (when (and lfd (pos? lfd))
+          (tcp/close! lfd)))
+      (reset! (:listeners net) {})
+      (when tls?
+        (let [cur-s (active-server-ctx net)
+              cur-c (active-client-ctx net)]
+          (swap! tls-live-ctxs dissoc (:server-ctx net))
+          (tls/free-ctx! cur-s)
+          (tls/free-ctx! cur-c)))))
+  nil)

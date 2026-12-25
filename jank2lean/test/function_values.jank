@@ -1,0 +1,480 @@
+(ns function-values
+  "Calls of a function that a record holds, or that a function gives."
+  (:require [jank2lean :as l]
+            [lean.list :as List]))
+
+(l/defstruct-model Machine [[:start :any] [:apply [:fn :any :i64 :any]]])
+
+(defn run-all [machine commands]
+  (reduce (fn [store c] ((:apply machine) store c)) (:start machine) commands))
+(l/defschema run-all [[machine Machine] [commands [:vec :i64]]] :any)
+
+(l/defthm no-command-leaves-the-start [[m Machine]]
+  (= (run-all m []) (:start m))
+  {:proof [(l/simp [run-all])]})
+
+(l/defthm one-after-the-others [[m Machine] [cs [:vec :i64]] [c :i64]]
+  (= (run-all m (conj cs c)) ((:apply m) (run-all m cs) c))
+  {:proof [(l/simp [run-all])]})
+
+(l/defthm a-command-changes-something [[m Machine] [cs [:vec :i64]] [c :i64]]
+  (= (run-all m (conj cs c)) (run-all m cs))
+  {:expect :error :proof [(l/simp [run-all])]})
+
+;; The same with the store in an atom, as a server has it.
+(def store (atom nil))
+(l/defschema store [] :any)
+
+(defn step! [machine c]
+  (reset! store ((:apply machine) (deref store) c))
+  nil)
+(l/defschema step! [[machine Machine] [c :i64]] :nil)
+
+(l/defthm a-step-applies-the-command [[w :world] [m Machine] [c :i64]]
+  (= (l/deref-in (l/after w (step! m c)) store)
+     ((:apply m) (l/deref-in w store) c))
+  {:proof [(l/simp [step!])]})
+
+(defn add-to [n] (fn [x] (+ x n)))
+(l/defschema add-to [[n :i64]] [:fn :i64 :i64])
+
+(l/defthm what-a-function-gives-can-be-called [[n :i64] [x :i64]]
+  (= ((add-to n) x) (+ x n))
+  {:proof [(l/simp [add-to])]})
+
+;; A map can be called in jank. It is no function in Lean, and says so.
+(l/defthm a-map-is-called [] (= ({1 5} 1) 5)
+  {:expect :unsupported :proof [l/decide-kernel]})
+
+(l/defunknown apply-command "Whatever a store does with a command."
+  [[contents :any] [command :i64]] :any)
+
+(defn after-all [commands] (reduce apply-command nil commands))
+(l/defschema after-all [[commands [:vec :i64]]] :any)
+
+(l/defthm whatever-it-does-it-does-to-the-store-before [[cs [:vec :i64]] [c :i64]]
+  (= (after-all (conj cs c)) (apply-command (after-all cs) c))
+  {:proof [(l/simp [after-all])]})
+
+(l/defthm the-same-commands-give-the-same [[as [:vec :i64]] [bs [:vec :i64]]]
+  (l/given [same (= as bs)]
+    (= (after-all as) (after-all bs)))
+  {:proof [(l/simp [same])]})
+
+;; At runtime it gives nil, but nothing says so.
+(l/defthm what-it-does-is-unknown [[c :i64]] (= (apply-command nil c) nil)
+  {:expect :error :proof [(l/simp [apply-command])]})
+(l/defthm it-may-change-something [[c :i64]] (= (after-all [c]) (after-all []))
+  {:expect :error :proof [(l/simp [after-all])]})
+
+;; A record that holds the function by its name.
+(defn any-machine [start] {:start start :apply apply-command})
+(l/defschema any-machine [[start :any]] Machine)
+
+(l/defthm a-record-holds-a-function-by-its-name [[start :any] [c :i64]]
+  (= (run-all (any-machine start) [c]) (apply-command start c))
+  {:proof [(l/simp [run-all any-machine])]})
+
+(defn keep-every [contents command] [contents command])
+(l/defschema keep-every [[contents :any] [command :i64]] :any)
+
+(l/defthm a-vector-is-a-store-too [[start :any] [c :i64]]
+  (= (run-all {:start start :apply keep-every} [c]) [start c])
+  {:proof [(l/simp [run-all keep-every])]})
+
+;; A keyword is a function of a record, in a statement as in a program.
+(l/defstruct-model Item [[:name :string] [:price :i64]])
+(defn prices [items] (map :price items))
+(l/defschema prices [[items [:vec Item]]] [:vec :i64])
+
+(l/defthm a-keyword-is-a-function [[items [:vec Item]]]
+  (= (prices items) (map :price items))
+  {:proof [(l/simp [prices])]})
+
+(l/defthm what-it-gives-has-the-fields-type [[items [:vec Item]]]
+  (= (reduce + 0 (prices items)) (reduce + 0 (map :price items)))
+  {:proof [(l/simp [prices])]})
+
+(l/defthm it-gives-that-field-and-no-other [[items [:vec Item]]]
+  (= (prices items) (map (fn [i] (+ (:price i) 1)) items))
+  {:expect :error :proof [(l/simp [prices])]})
+
+;; What the function gives is an item of the vector that the schema names, also where the
+;; other branch reads an atom.
+(l/defstruct-model Counted [[:item Item] [:left :i64]])
+(defn take-one [stock shut? closed]
+  (if shut?
+    (deref closed)
+    (mapv (fn [s] (if (pos? (:left s)) {:item (:item s) :left (dec (:left s))} s)) stock)))
+(l/defschema take-one [[stock [:vec Counted]] [shut? :bool] [closed [:atom [:vec Counted]]]] [:vec Counted])
+
+(l/defthm one-less-is-left [[w :world] [item Item] [closed [:atom [:vec Counted]]]]
+  (= (l/result w (take-one [{:item item :left 3}] false closed)) [{:item item :left 2}])
+  {:proof [(l/simp [take-one])]})
+
+(defn fresh-stock [items] (mapv (fn [n] {:item (nth items 0) :left n}) [1 2]))
+(l/defschema fresh-stock [[items [:vec Item]]] [:vec Counted])
+
+(l/defthm the-items-that-go-in-are-numbers [[items [:vec Item]]]
+  (= (map :left (fresh-stock items)) [1 2])
+  {:proof [(l/simp [fresh-stock])]})
+
+;; A lookup in a map that may be nil.
+(defn price-of [prices name] (get prices name 0))
+(l/defschema price-of [[prices [:maybe [:map :string :i64]]] [name :string]] :i64)
+
+(l/defthm nil-has-no-prices [[name :string]]
+  (= (price-of nil name) 0)
+  {:proof [(l/simp [price-of get])]})
+
+(l/defthm a-map-has-them [[prices [:map :string :i64]] [name :string]]
+  (= (price-of prices name) (get prices name 0))
+  {:proof [(l/simp [price-of])]})
+
+;; A reduce that builds a record, and a collection of pairs.
+(l/defstruct-model Tally [[:sum :i64] [:seen [:vec :i64]]])
+
+(defn tallied [tally x most]
+  (if (< x most)
+    (assoc tally :sum (+ (:sum tally) x) :seen (conj (:seen tally) x))
+    tally))
+(l/defschema tallied [[tally Tally] [x :i64] [most :i64]] Tally)
+
+(defn sum-of-the-small [xs most]
+  (let [tally (reduce (fn [tally x] (tallied tally x most)) {:sum 0 :seen []} xs)]
+    (conj (:seen tally) (:sum tally))))
+(l/defschema sum-of-the-small [[xs [:vec :i64]] [most :i64]] [:vec :i64])
+
+(l/defthm the-sum-comes-last []
+  (= (sum-of-the-small [1 20 2] 10) [1 2 3])
+  {:proof [(l/simp [sum-of-the-small tallied]) (l/decide)]})
+
+(defn with-its-length [found word]
+  (conj found [word (count word)]))
+(l/defschema with-its-length [[found [:vec [:pair :string :i64]]] [word :string]] [:vec [:pair :string :i64]])
+
+(l/defthm one-more-word [[found [:vec [:pair :string :i64]]] [word :string]]
+  (= (count (with-its-length found word)) (+ (count found) 1))
+  {:proof [(l/simp [with-its-length])]})
+
+;; Pairs in a vector are no map: of two with the same first item both stay.
+(defn both [xs ys] (into xs ys))
+(l/defschema both [[xs [:vec [:pair :string :i64]]] [ys [:vec [:pair :string :i64]]]] [:vec [:pair :string :i64]])
+
+(l/defthm no-pair-is-replaced []
+  (= (count (both [["a" 1]] [["a" 2]])) 2)
+  {:proof [(l/simp [both])]})
+
+(l/defthm a-pair-is-replaced []
+  (= (count (both [["a" 1]] [["a" 2]])) 1)
+  {:proof [(l/simp [both]) (l/decide)]
+   :expect :error})
+
+;; What comes out of a function that gives collections of collections is a collection.
+(defn alone [xs] (mapv (fn [x] [x]) xs))
+(l/defschema alone [[xs [:vec :string]]] [:vec [:vec :string]])
+
+(l/defthm none-is-empty [[xs [:vec :string]]]
+  (l/forall [ys :in (alone xs)] (not= ys []))
+  {:proof [(l/simp [alone])]})
+
+;; A lemma's arguments as jank writes them.
+(l/deflemma adding-counts [[tally Tally] [xs [:vec :i64]]]
+  (= (count (into (:seen tally) xs)) (+ (count (:seen tally)) (count xs)))
+  {:proof [l/simp]})
+
+(l/defthm of-these-two [[x :i64]]
+  (= (count (into [x] [x 2])) 3)
+  {:proof [(l/exact (adding-counts {:sum 0 :seen [x]} [x 2]))]})
+
+(l/defthm it-is-in-there [[found [:vec [:pair :string :i64]]]]
+  (l/in? ["ab" 2] (with-its-length found "ab"))
+  {:proof [(l/simp [with-its-length])]})
+
+;; when in a statement, and a proof that splits what a hypothesis gives.
+(defn first-long [words] (first (filter (fn [w] (< 3 (count w))) words)))
+(l/defschema first-long [[words [:vec :string]]] [:maybe :string])
+
+(l/defthm only-the-first-counts [[word :string]]
+  (= (first-long [word]) (when (< 3 (count word)) word))
+  {:proof [(l/if [long (< 3 (count word))]
+             [(l/simp [first-long long])]
+             [(l/simp [first-long long])])]})
+
+(l/defthm nil-is-no-word [[word :string]]
+  (= (first-long [word]) (when (< 3 (count word)) nil))
+  {:proof [(l/simp [first-long]) l/grind]
+   :expect :error})
+
+(l/defthm one-or-the-other [[n :nat] [m :nat]]
+  (l/given [either (l/forall [k :nat] (or (< k n) (<= n k)))]
+    (or (< m n) (<= n m)))
+  {:proof [(l/rcases (either m) [less more])
+           [(l/simp [less])]
+           [(l/simp [more])]]})
+
+;; The entries of a map one after the other are pairs, and stay when more come behind them.
+(defn entries-and [prices more] (into (vec prices) more))
+(l/defschema entries-and [[prices [:map :string :i64]] [more [:vec [:pair :string :i64]]]] [:vec [:pair :string :i64]])
+
+(l/defthm no-entry-is-replaced [[more [:vec [:pair :string :i64]]]]
+  (= (count (entries-and {"a" 1} more)) (+ 1 (count more)))
+  {:proof [(l/simp [entries-and]) l/omega]})
+
+;; A vector of pairs as a value of any type, and back.
+(defn length [x] (if (vector? x) (count x) 0))
+(l/defschema length [[x :any]] :i64)
+(defn length-of-pairs [pairs] (length pairs))
+(l/defschema length-of-pairs [[pairs [:vec [:pair :string :i64]]]] :i64)
+
+(l/defthm pairs-are-a-vector [[pairs [:vec [:pair :string :i64]]]]
+  (= (length-of-pairs pairs) (count pairs))
+  {:proof [(l/simp [length-of-pairs length])]})
+
+(defn firsts [pairs] (mapv first pairs))
+(l/defschema firsts [[pairs [:vec [:pair :any :any]]]] [:vec :any])
+(defn firsts-of [x] (firsts x))
+(l/defschema firsts-of [[x :any]] [:vec :any])
+
+(l/defthm pairs-come-back [[a :any] [b :any]]
+  (= (firsts-of [[a b]]) [a])
+  {:proof [(l/simp [firsts-of firsts])]})
+
+;; Of a map where pairs in a vector should be, nothing is claimed.
+(l/defthm a-map-isnt-pairs [[m [:map :any :any]]]
+  (= (firsts-of m) [])
+  {:proof [(l/simp [firsts-of firsts])]
+   :expect :error})
+
+;; What finds nothing gives nil, also when nothing tests it.
+(defn first-word [words] (first words))
+(l/defschema first-word [[words [:vec :string]]] [:maybe :string])
+(defn word-behind [words n] (let [rest-of-them (drop n words) word (first rest-of-them)] word))
+(l/defschema word-behind [[words [:vec :string]] [n :nat]] [:maybe :string])
+(defn price-if-any [prices name] (get prices name))
+(l/defschema price-if-any [[prices [:map :string :i64]] [name :string]] :any)
+(defn last-flag [flags] (last flags))
+(l/defschema last-flag [[flags [:vec :bool]]] [:maybe :bool])
+(defn or-none [word] (or word "none"))
+(l/defschema or-none [[word [:maybe :string]]] :string)
+(defn second-or-none [words] (or-none (second words)))
+(l/defschema second-or-none [[words [:vec :string]]] :string)
+(defn named-second [words] (let [word (second words)] (str (or-none word) "!")))
+(l/defschema named-second [[words [:vec :string]]] :string)
+
+(l/defthm no-words-no-first-one []
+  (= (first-word []) nil)
+  {:proof [(l/simp [first-word])]})
+
+(l/defthm the-first-word-is-there [[word :string] [words [:vec :string]]]
+  (= (first-word (into [word] words)) (l/some-val word))
+  {:proof [(l/simp [first-word])]})
+
+(l/defthm nothing-that-far [[words [:vec :string]]]
+  (= (word-behind words (count words)) nil)
+  {:proof [(l/simp [word-behind])]})
+
+(l/defthm no-price-is-nil [[name :string]]
+  (= (price-if-any {} name) nil)
+  {:proof [(l/simp [price-if-any])]})
+
+(l/defthm no-flag-isnt-false []
+  (= (last-flag []) (l/some-val false))
+  {:proof [(l/simp [last-flag]) (l/decide)]
+   :expect :error})
+
+(l/defthm no-second-word [[word :string]]
+  (= (second-or-none [word]) "none")
+  {:proof [(l/simp [second-or-none or-none])]})
+
+;; A name for what may be nil, given to a function that tells nil apart: refused.
+(l/defthm a-name-for-nil [[word :string]]
+  (= (named-second [word]) "none!")
+  {:proof [(l/simp [named-second or-none])]
+   :expect :soundness})
+
+;; The same in statements: what a lookup finds may be nil.
+(l/defthm a-price-that-is-missing []
+  (and (= (get {"tea" 3} "milk") nil)
+       (= (get {"tea" 3} "tea") (l/some-val 3))
+       (nil? (get {"tea" 3} "milk"))
+       (some? (get {"tea" 3} "tea")))
+  {:proof [(l/simp)]})
+
+(l/defthm not-every-price-is-there [[prices [:map :string :i64]]]
+  (l/exists [price :i64] (= (get prices "milk") (l/some-val price)))
+  {:proof [(l/simp)]
+   :expect :error})
+
+(l/defthm nor-is-any-first-one [[words [:vec :string]]]
+  (not= (first words) nil)
+  {:proof [(l/simp)]
+   :expect :error})
+
+(l/defthm the-first-of-some [[word :string] [words [:vec :string]]]
+  (and (= (first (into [word] words)) (l/some-val word))
+       (= (first (into [word] words)) (first-word (into [word] words)))
+       (= (first (into [word] words)) word))
+  {:proof [(l/simp [first-word])]})
+
+;; + as a function wraps where a call of it does; +' never does.
+(defn sum-of [xs] (reduce + 0 xs))
+(l/defschema sum-of [[xs [:vec :i64]]] :i64)
+
+(defn large-sum-of [xs] (reduce +' 0 xs))
+(l/defschema large-sum-of [[xs [:vec :i64]]] :i64)
+
+(l/defthm a-sum-wraps-as-in-jank []
+  (= (sum-of [2147480000 8192]) -2147479104)
+  {:proof [l/decide-kernel]})
+
+(l/defthm a-sum-is-not-exact []
+  (= (sum-of [2147480000 8192]) 2147488192)
+  {:expect :error :proof [l/decide-kernel]})
+
+(l/defthm a-large-sum-is []
+  (= (large-sum-of [2147480000 8192]) 2147488192)
+  {:proof [l/decide-kernel]})
+
+;; A map literal in a function is the struct that has its fields, in code and in statements.
+(l/defstruct-model Sold [[:item :string] [:paid :i64]])
+
+(defn first-sale [day prices]
+  (let [sales (mapv (fn [[item price]] {:item item :paid (+ day price)}) prices)]
+    (first (filter (fn [sale] (> (:paid sale) 10)) sales))))
+(l/defschema first-sale [[day :i64] [prices [:map :string :i64]]] [:maybe Sold])
+
+(l/defspec sales [[day :i64] [prices [:map :string :i64]]] [:vec Sold]
+  (mapv (fn [entry] {:item (first entry) :paid (+ day (second entry))}) prices))
+
+(l/defthm each-sale-is-one [[day :i64] [prices [:map :string :i64]]]
+  (= (first-sale day prices) (first (filter (fn [sale] (> (:paid sale) 10)) (sales day prices))))
+  {:proof [(l/simp [first-sale sales])]})
+
+;; cons in stateful code: jank compiles it to its C++ function.
+(defn newest-first [by-item sale]
+  (assoc by-item (:item sale) (cons sale (get by-item (:item sale) []))))
+(l/defschema newest-first [[by-item [:map :string [:vec Sold]]] [sale Sold]] [:map :string [:vec Sold]])
+
+(defn sell! [sold day prices]
+  (swap! sold (fn [now] (reduce newest-first now (mapv (fn [[item price]] {:item item :paid (+ day price)}) prices))))
+  nil)
+(l/defschema sell! [[sold [:atom [:map :string [:vec Sold]]]] [day :i64] [prices [:map :string :i64]]] :nil)
+
+(l/defthm what-is-sold-is-kept
+  [[w :world] [sold [:atom [:map :string [:vec Sold]]]] [day :i64] [prices [:map :string :i64]]]
+  (= (l/after w (sell! sold day prices))
+     (l/reset-in w sold (reduce newest-first (l/deref-in w sold) (sales day prices))))
+  {:proof [(l/simp [sell! sales])]})
+
+(l/defthm the-last-sold-comes-first [[by-item [:map :string [:vec Sold]]] [sale Sold]]
+  (= (get (newest-first by-item sale) (:item sale) [])
+     (cons sale (get by-item (:item sale) [])))
+  {:proof [(l/simp [newest-first l/get-after-assoc])]})
+
+(defn sold-out [by-item item]
+  (dissoc by-item item))
+(l/defschema sold-out [[by-item [:map :string :i64]] [item :string]] [:map :string :i64])
+
+(l/defthm only-what-is-sold-out-is-gone [[by-item [:map :string :i64]] [item :string] [other :string]]
+  (= (get (sold-out by-item item) other)
+     (if (= other item) nil (get by-item other)))
+  {:proof [(l/simp [sold-out l/get-after-dissoc])]})
+
+(defn one-item [x] (cons x nil))
+(l/defschema one-item [[x :i64]] [:vec :i64])
+
+(l/defthm onto-nothing [[x :i64]]
+  (= (one-item x) [x])
+  {:proof [(l/simp [one-item])]})
+
+;; vector as a function: two things of two kinds are a pair.
+(defn with-lengths [names]
+  (map vector names (map count names)))
+(l/defschema with-lengths [[names [:vec :string]]] [:vec [:pair :string :nat]])
+
+(defn total-length [names]
+  (reduce (fn [sum [name length]] (+' sum length)) 0 (map vector names (mapv count names))))
+(l/defschema total-length [[names [:vec :string]]] :nat)
+
+(l/defthm each-name-with-its-length [[names [:vec :string]]]
+  (= (with-lengths names) (mapv (fn [name] [name (count name)]) names))
+  {:proof [(l/induction names :ih ih
+             [] [(l/simp [with-lengths])]
+             [name & more] [(l/simp [with-lengths] :at [ih ⊢]) (l/exact ih)])]})
+
+(l/defthm the-lengths-together []
+  (= (total-length ["ab" "cde"]) 5)
+  {:proof [l/decide-kernel]})
+
+(l/defthm not-one-more []
+  (= (total-length ["ab" "cde"]) 6)
+  {:expect :error :proof [l/decide-kernel]})
+
+;; The last of some structs can be changed in a statement, too.
+(defn last-one-paid [sales] (assoc (last sales) :paid 0))
+(l/defschema last-one-paid [[sales [:vec Sold]]] Sold)
+
+(l/defthm only-the-price-changes [[sales [:vec Sold]]]
+  (= (last-one-paid sales) (assoc (last sales) :paid 0))
+  {:proof [(l/simp [last-one-paid])]})
+
+;; Functions of clojure.core named in a statement, keys, vals and sort.
+(defn all-in-order [prices]
+  (reduce (fn [found name] (conj found (get prices name 0))) [] (sort (keys prices))))
+(l/defschema all-in-order [[prices [:map :string :i64]]] [:vec :i64])
+
+(l/deflemma one-price-each [[prices [:map :string :i64]] [names [:vec :string]] [found [:vec :i64]]]
+  (= (reduce (fn [found name] (conj found (get prices name 0))) found names)
+     (concat found (map (fn [name] (get prices name 0)) names)))
+  {:proof [(l/induction names :ih ih :generalizing [found]
+             [] [(l/simp)]
+             [name & more] [(l/simp :only [List/foldl-cons ih])
+                            (l/simp)])]})
+
+(l/defthm prices-by-name [[prices [:map :string :i64]]]
+  (= (all-in-order prices) (map (fn [name] (get prices name 0)) (sort (map first prices))))
+  {:proof [(l/simp :only [all-in-order one-price-each])
+           (l/simp)]})
+
+(l/defthm as-many-keys-as-values [[prices [:map :string :i64]]]
+  (= (map count [(keys prices)]) (map count [(vals prices)]))
+  {:proof [(l/simp)]})
+
+;; A number by itself says how many.
+(defn first-two [names] (concat (take 2 names) (drop -1 (drop 2 names))))
+(l/defschema first-two [[names [:vec :string]]] [:vec :string])
+
+(l/defthm in-two-parts [[names [:vec :string]]]
+  (= (first-two names) names)
+  {:proof [(l/simp [first-two])]})
+
+;; A field takes what its type says, also an empty map.
+(l/defstruct-model Shelf [[:size :i64] [:books [:map :string [:vec :i64]]]])
+
+(l/defspec emptied [[shelf Shelf]] Shelf (assoc shelf :size 0 :books {}))
+
+(l/defthm an-empty-shelf-has-no-book [[shelf Shelf] [title :string]]
+  (= (get (:books (emptied shelf)) title []) [])
+  {:proof [(l/simp [emptied])]})
+
+;; A list goes to its own place behind a number, which takes a fact of its own.
+(l/deflemma one-more-than [[n :i64] [names [:vec :string]] [numbers [:vec :i64]]]
+  (l/given [some (= (count names) (inc (count numbers)))]
+    (< (count numbers) (count names)))
+  {:proof [(l/rw [some]) l/omega]})
+
+(l/defthm two-names-and-a-number [[n :i64]]
+  (< (count [n]) (count ["a" "b"]))
+  {:proof [(l/exact (one-more-than n (l/by l/omega) ["a" "b"] [n] l/rfl))]})
+
+;; An inline function in a statement has the types of the parameter that it goes to.
+(l/defprop has-all-of?
+  "Whether `value-of` gives what `entries` say."
+  [[value-of [:fn :string [:maybe :i64]]] [entries [:vec [:pair :string :i64]]]]
+  (l/forall [entry :in entries] (= (value-of (first entry)) (l/some-val (second entry)))))
+
+(l/defthm a-lookup-as-a-function [[m [:map :string :i64]]]
+  (l/given [there (= (get m "a") (l/some-val 1))]
+    (has-all-of? (fn [k] (get m k)) [["a" 1]]))
+  {:proof [(l/simp [has-all-of? there])]})

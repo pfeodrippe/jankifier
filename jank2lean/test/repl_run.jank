@@ -1,0 +1,120 @@
+;; What someone writing code and proofs at the REPL relies on: a redefinition changes
+;; what is proved, and what isn't proved yet, or is written wrong, is said clearly.
+(ns repl-run
+  (:require [clojure.string :as str]
+            [jank2lean :as l]
+            [jank2lean.host :as host]
+            [jank2lean.runtime :as rt]))
+
+(defn enter!
+  "Record and evaluate `code`, as jank2lean.nrepl does for an editor."
+  [code]
+  (rt/notify-changed! (host/capture-code code "repl-run"))
+  (binding [*ns* (the-ns 'repl-run)]
+    (eval (read-string code))))
+
+(defn why-not
+  "The message of what `f` throws."
+  [f]
+  (try
+    (f)
+    "nothing"
+    (catch jank.runtime.object_ref e
+      (ex-message e))))
+
+;; ---- redefinition ----
+(defn f [n] (+ n 1))
+(l/defschema f [[n :nat]] :nat)
+(l/defthm f-adds-one [[n :nat]] (= (f n) (+ n 1)))
+(l/defthm f-adds-two [[n :nat]] (= (f n) (+ n 2)))
+
+(println "repl-before:" (:status (l/check! f-adds-one)))
+(println "repl-goals-before:" (l/goals f-adds-one))
+(enter! "(defn f [n] (+ n 2))")
+(println "repl-after:" (:status (l/check! f-adds-two)))
+(println "repl-old-theorem:" (:status (l/check! f-adds-one)))
+;; not the result recorded before the redefinition
+(println "repl-goals-after:" (map :goal (l/goals f-adds-one)))
+
+;; ---- what is left to prove ----
+(defn sum-to [n] (if (zero? n) 0 (+ n (sum-to (dec n)))))
+(l/defschema sum-to [[n :nat]] :nat)
+(defn dbl [x] (* 2 x))
+(l/defschema dbl [[x :nat]] :nat)
+
+(l/defthm empty-case [[n :nat]]
+  (= (* 2 (sum-to n)) (* n (+ n 1)))
+  {:proof [(l/induction n :ih ih
+             0 (l/simp [sum-to])
+             (inc n) [])]})
+(println "repl-empty-case:" (l/goals empty-case))
+
+(l/defthm no-case [[n :nat]]
+  (= (* 2 (sum-to n)) (* n (+ n 1)))
+  {:proof [(l/induction n 0 (l/simp [sum-to]))]})
+(println "repl-no-case:" (map (juxt :case :goal) (l/goals no-case)))
+
+(l/defthm no-cases [[n :nat]]
+  (= (* 2 (sum-to n)) (* n (+ n 1)))
+  {:proof [(l/induction n)]})
+(println "repl-no-cases:" (map :case (l/goals no-cases)))
+
+(l/defthm open-fact [[x :nat]]
+  (> (+ (dbl x) 1) x)
+  {:proof [(l/have h (= (dbl x) (* 2 x)))
+           (l/omega)]})
+(println "repl-open-fact:" (map :goal (l/goals open-fact)))
+
+;; omega's own error doesn't say what the goal was
+(l/defthm failing-step [[x :nat]]
+  (= (dbl x) (+ x x x))
+  {:proof [(l/unfold dbl)
+           (l/omega)]})
+(println "repl-failing-step:" (l/goals failing-step))
+(println "repl-failing-step-status:" (:status (l/check! failing-step)))
+
+;; ---- what is written wrong ----
+(l/defthm unknown-name [[x :nat]]
+  (= (dbl x) (* 2 x))
+  {:proof [(l/rw [nope])]})
+(let [d (first (:diagnostics (l/check! unknown-name)))]
+  (println "repl-unknown-name:" (:jank-name d) (:jank-step d) (str/includes? (:message d) "unresolved name nope")))
+
+(defn no-schema [x] (+ x 1))
+(l/defthm wants-schema [[x :nat]] (> (no-schema x) x))
+(println "repl-schema-hint:" (str/includes? (l/format-diagnostics wants-schema) "repl-run/no-schema has no schema"))
+(println "repl-no-sorry:" (not (str/includes? (l/format-diagnostics wants-schema) "sorry")))
+
+(defn refused? [start f]
+  (str/starts-with? (why-not f) start))
+(println "repl-unknown-type:"
+         (refused? "Unknown type :natt" (fn [] (l/validate-sig "defthm" '[[x :natt]]))))
+(println "repl-unknown-type-inside:"
+         (refused? "Unknown type :natt" (fn [] (l/validate-sig "defthm" '[[xs [:vec :natt]]]))))
+(println "repl-unknown-option:"
+         (refused? "defthm: unknown option :prooof" (fn [] (l/parse-trailing-opts "defthm" [{:prooof []}]))))
+(println "repl-wrong-case:"
+         (refused? "a case is [] or [x & more]" (fn [] (l/clause-pattern '[x more]))))
+(println "repl-wrong-step:"
+         (refused? "a proof step is a form" (fn [] (l/step-code 3))))
+(println "repl-no-such-step:"
+         (refused? "there is no proof step l/repeat" (fn [] (l/step-code '(l/repeat (l/split))))))
+(println "repl-not-a-theorem:"
+         (refused? "not a theorem" (fn [] (l/check! dbl))))
+;; a missing parenthesis is jank's to report: recording what was typed doesn't throw
+(println "repl-unreadable:" (empty? (host/capture-code "(defn g [x] (inc x)" "repl-run")))
+
+;; ---- what is recorded ----
+(enter! "(do (defn in-do [n] (+ n 3)) (do (defn in-do-in-do [n] (+ n 4))))")
+(println "repl-do:" (mapv (fn [v] (count (host/lookup-def (str "repl-run/" v)))) ["in-do" "in-do-in-do"]))
+;; starting a REPL loads clojure.core again
+(alter-var-root #'clojure.core/load (constantly host/jank-load))
+((deref rt/record-loads-fn))
+(println "repl-records-loads:" (= clojure.core/load host/load-recording))
+
+;; ---- two clients at once ----
+(let [good? (fn [] (= :ok (:status (l/check! f-adds-two))))
+      bad? (fn [] (str/includes? (:message (first (:diagnostics (l/check! unknown-name)))) "unresolved name nope"))
+      client (fn [] (future (every? true? (map (fn [_] (and (good?) (bad?))) (range 10)))))
+      clients [(client) (client) (client)]]
+  (println "repl-clients:" (mapv deref clients)))

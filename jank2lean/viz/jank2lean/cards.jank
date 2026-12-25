@@ -1,0 +1,345 @@
+;; The proof that you are working on, in the cards window (cards.core): one card that stays,
+;; with the last theorem that you checked. There is nothing to call: l/check! and l/explain
+;; put it there, proved or not.
+;;
+;;   cd raft && ../jank2lean/tools/cards.sh       ; the REPL, with the window
+;;
+;; The card has a step of the proof in your code, the goal before it, and what the step
+;; changed in it, in green. A proof that fails is at the step that failed, and stays there
+;; as you fix it. The arrow keys go from step to step, and so do a click on a line of the
+;; code and one on a mark of the bar: a mark is a step, green when it proved what it was
+;; given, red when it failed.
+(ns jank2lean.cards
+  (:require [clojure.string :as str]
+            [cards.core :as c]
+            [cards.main :as window]
+            [jank2lean :as l]
+            [jank2lean.runtime :as rt]))
+
+;; What a proof's card holds.
+
+(defn- first-index [f xs]
+  (first (keep-indexed (fn [i x] (when (f x) i)) xs)))
+
+(defn- lines-of [text]
+  (str/split text #"\n"))
+
+(defn form-lines
+  "The `lines` of the form that is on line `from`: until the next one that starts a line."
+  [lines from]
+  (let [[top & lines] (drop (dec from) lines)
+        [form] (split-with (fn [l] (not (str/starts-with? l "("))) lines)
+        about-next? (fn [l] (or (str/blank? l) (str/starts-with? l ";")))]
+    (vec (cons top (reverse (drop-while about-next? (reverse form)))))))
+
+;; The theorems evaluated on their own, as they were sent to the REPL: {name {:theorem :lines}}.
+;; An editor sends what is on the screen, which needn't be saved in the file.
+(defonce ^:private sent (atom {}))
+
+(defn- note-sent!
+  "`code` was evaluated and gave `value`: kept when it is one theorem."
+  [code value _]
+  (when (and (map? value) (:stmt value) (:name value))
+    (let [lines (lines-of code)]
+      (when (and (str/includes? (first lines) (name (symbol (:name value))))
+                 (= lines (form-lines lines 1)))
+        (swap! sent assoc (:name value) {:theorem value :lines lines})))))
+
+(defn- source-of
+  "The code of theorem `t`: {:file :from :lines}, or nil. As it was sent to the REPL, or as
+  its file has it."
+  [t]
+  (let [{:keys [file start]} (:jank/source (meta (resolve (symbol (:name t)))))
+        {:keys [theorem lines]} (get @sent (:name t))
+        ;; What it starts at is its name. What was sent starts with the form, wherever that was.
+        indented (fn [[top & more]]
+                   (let [name-at (str/index-of top (name (symbol (:name t))))
+                         before (- (:col start) 1 name-at)]
+                     (vec (cons (str (str/join (repeat before " ")) top) more))))]
+    (cond
+      (and lines (identical? t theorem)) {:file file :from (:line start) :lines (indented lines)}
+      (and file (str/starts-with? file "/")) {:file file :from (:line start)
+                                              :lines (form-lines (lines-of (slurp file)) (:line start))})))
+
+(defn- holds? [{:keys [file from lines]} step]
+  (and (= file (:file step)) (<= from (:line step) (+ from (count lines) -1))))
+
+(defn- form-around
+  "The form of the step's file that the step is written in: a function that made a part of
+  the proof."
+  [{:keys [file line]}]
+  (let [lines (lines-of (slurp file))
+        from (or (last (keep-indexed (fn [i l] (when (str/starts-with? l "(") (inc i))) (take line lines))) 1)]
+    {:file file :from from :lines (form-lines lines from)}))
+
+;; The proof on the card, and which step is looked at: {:name :status :steps :source :step
+;; :checking?}, {} until something is checked.
+(defonce ^:private shown (atom {}))
+(defonce ^:private laid (atom nil))         ; {:of :width :rows :height}: what is drawn, until it changes
+(defonce ^:private bar-at (atom nil))       ; where the bar was drawn last
+
+(defn- errors-at-steps
+  "Lean says of the whole theorem that something was left to prove, not of a step. Here it is
+  the last step's: what the proof ended with."
+  [{:keys [steps errors] :as p}]
+  (let [placed (set (mapcat :errors steps))
+        others (remove placed (map :message errors))]
+    (if (and (seq steps) (seq others))
+      (update-in p [:steps (dec (count steps)) :errors] (fn [said] (vec (concat said others))))
+      p)))
+
+(defn- opened
+  "`proof`, of theorem `t`, for the card: at the step that failed, else where the one before
+  it, `was`, was left."
+  [t proof was]
+  (let [p (errors-at-steps proof)
+        failed (first-index (fn [s] (seq (:errors s))) (:steps p))
+        same (if (= (:name was) (:name p)) (:step was 0) 0)]
+    (assoc p :source (source-of t)
+             :step (or failed (max 0 (min same (dec (count (:steps p)))))))))
+
+(defn- follow!
+  "The theorem that is being checked goes on the card, and its proof once Lean has it."
+  [{:keys [theorem proof]}]
+  (let [was @shown]
+    (reset! shown (cond
+                    proof (opened theorem proof was)
+                    (= (:name was) (:name theorem)) (assoc was :checking? true)
+                    :else {:name (:name theorem) :checking? true}))))
+
+;; Rows of text. The code and the goals are rows, and drawing a row is all there is to draw.
+
+(def ^:private line 20)
+(def ^:private code-lines 18)               ; of a longer theorem, those around the step
+(def ^:private most-facts 14)              ; of what is known before a step, those nearest to the goal
+(def ^:private bar 34)
+
+(defn- indent [text]
+  (- (count text) (count (str/triml text))))
+
+(defn- marked
+  "From where to where `step` is in line `n` of the file, or nil."
+  [step n text]
+  (when-let [from (:line step)]
+    (let [end (:end step)
+          to (or (:line end) from)]
+      (when (<= from n to)
+        [(if (= n from) (dec (:col step)) (indent text))
+         (if (and end (= n to)) (min (count text) (dec (:col end))) (count text))]))))
+
+(defn- around
+  "At most `most` of `rows`, those around the first that is marked."
+  [most rows]
+  (let [at (or (first-index :mark rows) 0)
+        from (max 0 (min (- at (quot most 3)) (- (count rows) most)))]
+    (take most (drop from rows))))
+
+(defn- code-rows
+  "The code that step `at` is written in, with the step marked: the theorem's, or that of a
+  function that made a part of its proof. The steps alone when the theorem is in no file."
+  [{:keys [steps source]} at]
+  (around code-lines
+          (if source
+            (let [step (when at (nth steps at))
+                  code (if (and (:file step) (not (holds? source step))) (form-around step) source)]
+              (map-indexed (fn [i text]
+                             (let [n (+ (:from code) i)]
+                               {:number n :text text
+                                :go (first-index (fn [s] (and (= n (:line s)) (= (:file code) (:file s)))) steps)
+                                :mark (when step (marked step n text))}))
+                           (:lines code)))
+            (map-indexed (fn [i s]
+                           (let [text (or (:step s) "the claim")]
+                             {:number (inc i) :text text :go i
+                              :mark (when (= i at) [0 (count text)])}))
+                         steps))))
+
+(defn- text-rows
+  "`text` in as many rows as it takes in `width` points. The window's font has no ⊢ and
+  no ∣: the nearest that it has."
+  [width color text more]
+  (map (fn [part] (merge {:text part :size c/mono :color color} more))
+       (c/wrap-words c/mono width (-> text (str/replace "⊢" "├") (str/replace "∣" "|")) 40)))
+
+(defn- title-row [text]
+  [{:space 8} {:text text :size c/small :color c/muted}])
+
+(defn- goal-rows
+  "A goal. What is `known` from the step before is counted, not written again, and the rest
+  is in green. Of the facts of a long one, the last: a click shows them `all?`."
+  [width {:keys [case hyps goal]} known all?]
+  (let [new? (fn [text] (and known (not (contains? known text))))
+        said (fn [color text] (text-rows width color text {:new (new? text)}))
+        same (if known (count (remove new? hyps)) 0)
+        facts (if known (filter new? hyps) hyps)
+        above (if all? 0 (max 0 (- (count facts) most-facts)))]
+    (concat (when (seq case) (title-row (str "case " case)))
+            (when (pos? same)
+              [{:text (str same (if (= 1 same) " line" " lines") " as before") :size c/small :color c/muted}])
+            (when (pos? above)
+              [{:text (str above " more") :size c/small :color c/blue :all true}])
+            (mapcat (fn [h] (said c/ink h)) (drop above facts))
+            (said c/blue (str "⊢ " goal)))))
+
+(defn- goals-rows
+  "The goals under a title. Only the first is worked on. With `before`, the goals as they
+  were, those that the step made or changed."
+  [width name goals before all?]
+  (let [known (when before
+                (into #{} (mapcat (fn [g] (conj (vec (:hyps g)) (str "⊢ " (:goal g)))) before)))
+        shown (if before
+                (remove (fn [g] (some (fn [b] (= (dissoc g :case) (dissoc b :case))) before)) goals)
+                (take 1 goals))
+        waiting (- (count goals) (max 1 (count shown)))]
+    (concat
+      (title-row name)
+      (cond
+        (empty? goals) [{:text "Nothing left: this step proved it." :size c/mono :color c/green}]
+        (empty? shown) (cons {:text "This goal is proved. The next one:" :size c/mono :color c/green}
+                             (goal-rows width (first goals) nil all?))
+        :else (mapcat (fn [g] (goal-rows width g known all?)) shown))
+      (when (pos? waiting)
+        [{:text (str "and " waiting " more to prove") :size c/small :color c/muted}]))))
+
+(defn- error-rows [width text]
+  (text-rows width c/red text nil))
+
+(defn- rows
+  "All that is under the bar."
+  [p width]
+  (let [step (get (:steps p) (:step p))
+        all? (:all? p)]
+    (concat
+      (when (or step (:source p)) (code-rows p (when step (:step p))))
+      (mapcat (fn [e] (concat [{:space 8}] (error-rows width (if step e (:message e)))))
+              (if step (:errors step) (:errors p)))
+      (when step (goals-rows width "Before" (:before step) nil all?))
+      (when (and step (or (seq (:after step)) (empty? (:errors step))))
+        (goals-rows width "After" (:after step) (:before step) all?)))))
+
+(defn- row-height [row] (or (:space row) line))
+
+(defn- laid-out
+  "The rows of `p` and their height, made again when it or the width changes."
+  [p width]
+  (let [was @laid]
+    (if (and (identical? p (:of was)) (= width (:width was)))
+      was
+      (let [these (vec (rows p (- width 16)))]
+        (reset! laid {:of p :width width :rows these
+                      :height (reduce + 0 (map row-height these))})))))
+
+;; Going from step to step, and drawing.
+
+(defn- go! [n]
+  (swap! shown (fn [p] (if (< -1 n (count (:steps p))) (assoc p :step n) p)))
+  nil)
+
+(defn- key? [arrow]
+  (cpp/ImGui.IsKeyPressed arrow))
+
+(defn- arrow-keys! [p]
+  (cond (key? cpp/ImGuiKey_RightArrow) (go! (inc (:step p 0)))
+        (key? cpp/ImGuiKey_LeftArrow) (go! (dec (:step p 0)))))
+
+(defn- step-color [s]
+  (cond (seq (:errors s)) c/red
+        (< (count (:after s)) (count (:before s))) c/green
+        :else c/blue))
+
+(defn- draw-bar
+  "Whether it is proved, and a mark for each step."
+  [p x y width]
+  (let [[color said] (cond (:checking? p) [c/muted "checking"]
+                           (= :ok (:status p)) [c/green "proved"]
+                           :else [c/red "not proved"])
+        steps (:steps p)
+        left (+ x 110)
+        room (- width 190)
+        gap (/ (double room) (max 1 (count steps)))]
+    (reset! bar-at {:x left :y y :gap gap})
+    (c/text! x (+ y 4) color c/mono-bold said)
+    (doseq [[i s] (map-indexed vector steps)]
+      (let [x1 (+ left (* gap i))
+            x2 (+ x1 (max 2.0 (- gap 3.0)))
+            now (= i (:step p))]
+        (c/rect! x1 (+ y (if now 2 7)) x2 (+ y (if now 22 17)) (step-color s) (if now 1.0 0.35) 2.0)
+        (when (c/clicked? x1 y (+ x1 gap) (+ y 24))
+          (go! i))))
+    (when (seq steps)
+      (c/text! (+ left room 12) (+ y 5) c/muted c/small (str (inc (:step p)) " of " (count steps))))))
+
+(defn mark
+  "Where the mark of step `n` (the first is 1) was drawn, for a script that clicks on it."
+  [n]
+  (let [{:keys [x y gap]} @bar-at]
+    {:x (+ x (* gap (- n 0.5))) :y (+ y 12)}))
+
+(defn- draw-row [row x y width]
+  (cond
+    (:space row) nil
+    (:number row)
+    (let [{:keys [number text mark go]} row
+          code (+ x 46)
+          at (fn [column] (+ code (c/text-width c/mono (subs text 0 (min column (count text))))))]
+      (when mark
+        (c/rect! (- (at (first mark)) 2) y (+ (at (second mark)) 2) (+ y line) c/orange 0.28 3.0))
+      (c/text! x (+ y 3) (if go c/blue c/muted) c/small (str number))
+      (c/text! code (+ y 1) c/ink c/mono (c/clip c/mono (- width 46) text))
+      (when (and go (c/clicked? x y (+ x width) (+ y line)))
+        (go! go)))
+    :else
+    (do
+      (when (:new row)
+        (c/rect! x y (+ x width) (+ y line) c/green 0.16 0.0))
+      (when (and (:all row) (c/clicked? x y (+ x width) (+ y line)))
+        (swap! shown assoc :all? true))
+      (c/text! (+ x 8) (+ y 1) (:color row) (:size row) (:text row)))))
+
+(c/defview! ::proof
+  {:shape (fn [value] (when (and (map? value) (:name value)) value))
+   :height (fn [p width] (+ bar (:height (laid-out p width))))
+   :draw (fn [p x y width]
+           (arrow-keys! p)
+           (draw-bar p x y width)
+           (loop [rows (:rows (laid-out p width)) y (+ y bar)]
+             (when-let [row (first rows)]
+               (draw-row row x y width)
+               (recur (rest rows) (+ y (row-height row))))))})
+
+(defn- card [p]
+  (if (:name p)
+    (c/as ::proof (:name p) p)
+    [:text {:color :muted} "(l/check! theorem) or (l/explain theorem) puts its proof here."]))
+
+(defn pin!
+  "Keep the card in the window: for a window of your own, as tools/cards.sh does it."
+  []
+  (window/quiet! "jank2lean.cards/mark")
+  (c/on-evaluation! note-sent!)
+  (reset! rt/follower follow!)
+  (c/pin! "proof" shown card))
+
+;; On the cards of what you evaluate, a theorem is its claim, and what came out of a check
+;; is a word: the card that stays has the rest.
+(c/defview! ::theorem
+  {:shape (fn [value]
+            (when (and (map? value) (:stmt value) (contains? #{:thm :lemma} (:kind value)))
+              (c/shaped (c/layout (into [:col]
+                                        (concat (for [[h claim] (:givens value)]
+                                                  [:text {:size :mono :color :muted} (str h ": " (pr-str claim))])
+                                                [[:text {:size :mono} (pr-str (:conclusion value))]]))))))})
+
+(c/defview! ::result
+  {:shape (fn [value]
+            (when (and (map? value) (:status value) (:name value) (contains? value :dependencies))
+              (c/shaped (c/layout (if (= :ok (:status value))
+                                    [:text {:color :green} "proved"]
+                                    [:text {:color :red} "not proved"])))))})
+
+(defn -main
+  "The window, with jank's REPL and nREPL server in it. Lean starts in the background."
+  [& args]
+  (future (rt/warm-up!))
+  (pin!)
+  (window/run! (assoc (window/options args) :title "proofs" :evaluations true)))

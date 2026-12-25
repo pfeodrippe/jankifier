@@ -1,0 +1,83 @@
+(ns raft.ops
+  "Operational Raft protocol extensions over raft.core:
+  - 64-bit overflow-free log index advancement (avoids jank 32-bit wrap).
+  - Leadership transfer (`TimeoutNow`, Ongaro PhD §3.10).
+  - Non-voting learner nodes with safe caught-up promotion via §4.1 `append-add-peer`."
+  (:require [raft.core :as core]))
+
+;; ---------------------------------------------------------------------------
+;; 64-bit overflow-free log index helper (uses inc / 64-bit widening)
+;; ---------------------------------------------------------------------------
+
+(defn next-index-64 [idx]
+  (inc idx))
+
+;; ---------------------------------------------------------------------------
+;; Leadership Transfer (TimeoutNow, Ongaro PhD §3.10)
+;; ---------------------------------------------------------------------------
+
+(defn can-transfer-leadership? [state target]
+  (and (= (:role state) :leader)
+       (not= target (:id state))
+       (core/member? (:peers state) target)
+       (>= (get (:match state) target 0) (core/last-index (:log state)))))
+
+(defn timeout-now-msg [leader target]
+  {:type :timeout-now
+   :from (:id leader)
+   :to target
+   :term (:current-term leader)
+   :candidate-id target
+   :last-log-index (core/last-index (:log leader))
+   :last-log-term (core/last-term (:log leader))})
+
+(defn timeout-now-accepted?
+  "Whether a node starts an election when it gets `msg`: it is for the node, which is a
+  follower and a member, and from the leader of its own term. (A leader hands over only
+  to a node that answered it in its term, so none can be ahead of the node's.)"
+  [state msg]
+  (and (= (:type msg) :timeout-now)
+       (= (:to msg) (:id state))
+       (= (:role state) :follower)
+       (core/member? (:peers state) (:id state))
+       (= (:term msg) (:current-term state))))
+
+(defn handle-timeout-now
+  "The state of a node that got `msg`: an election starts at once, without waiting for
+  the timer."
+  [state msg]
+  (if (timeout-now-accepted? state msg)
+    (core/start-election state)
+    state))
+
+;; ---------------------------------------------------------------------------
+;; Non-Voting Learner Nodes
+;; ---------------------------------------------------------------------------
+
+(defn add-learner [state learners peer]
+  (if (and (not= peer -1)
+           (not= peer 0)
+           (not (core/member? (:peers state) peer))
+           (not (core/member? learners peer)))
+    (conj learners peer)
+    learners))
+
+(defn remove-learner [learners peer]
+  (core/remove-from-vec learners peer))
+
+(defn learner-caught-up? [state learner]
+  (>= (get (:match state) learner 0) (:commit-index state)))
+
+(defn can-promote-learner? [state learners learner]
+  (and (core/member? learners learner)
+       (learner-caught-up? state learner)
+       (core/can-add-peer? state learner)))
+
+(defn promote-learner [state learners learner]
+  (if (can-promote-learner? state learners learner)
+    {:state (core/append-add-peer state learner)
+     :learners (remove-learner learners learner)
+     :promoted true}
+    {:state state
+     :learners learners
+     :promoted false}))

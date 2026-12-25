@@ -1,0 +1,132 @@
+(ns db.rows
+  "Rows, in the order in which a file has them, and what is read from them.
+
+  A row says that a key has a value from a version on:
+    {:key \"user/7\" :version 41 :value \"...\"}
+  Keys and values are strings of bytes. An empty value says that the key was deleted. A
+  version is the number of the transaction that wrote the row, so a key has one row of each
+  version at most.
+
+  Rows are in order when their keys are, and of a key the newest row is the first.")
+
+(defn before?
+  "Whether the row `a` comes before `b`."
+  [a b]
+  (let [c (compare (:key a) (:key b))]
+    (or (neg? c)
+        (and (zero? c) (> (:version a) (:version b))))))
+
+;; ---------------------------------------------------------------------------
+;; Finding a row
+;; ---------------------------------------------------------------------------
+
+(defn first-between
+  "`first-from`, when the answer is known to be from `low` to `high`."
+  [rows row low high]
+  (if (>= low high)
+    low
+    (let [mid (quot (+ low high) 2)]
+      (if (before? (nth rows mid) row)
+        (recur rows row (inc mid) high)
+        (recur rows row low mid)))))
+
+(defn first-from
+  "The position of the first of `rows` that isn't before `row`: how many are before it."
+  [rows row]
+  (first-between rows row 0 (count rows)))
+
+(defn newest
+  "The newest of `rows` that is of `key` and that `version` can see, or nil."
+  [rows key version]
+  (let [n (first-from rows {:key key :version version :value ""})]
+    (when (< n (count rows))
+      (let [row (nth rows n)]
+        (when (= key (:key row))
+          row)))))
+
+;; ---------------------------------------------------------------------------
+;; Merging
+;; ---------------------------------------------------------------------------
+
+(defn merge-shared
+  "Rows of `a` and `b` in one order, until one of them has no more:
+  {:out the rows :a what is left of a :b what is left of b}."
+  [out a b]
+  (cond
+    (or (empty? a) (empty? b)) {:out out :a a :b b}
+    (before? (first b) (first a)) (recur (conj out (first b)) a (rest b))
+    :else (recur (conj out (first a)) (rest a) b)))
+
+(defn merged
+  "The rows of `a` and `b` in one order."
+  [a b]
+  (let [r (merge-shared [] a b)]
+    (into (into (:out r) (:a r)) (:b r))))
+
+(defn hidden?
+  "Whether nobody can read `row` from the version `oldest` on: `previous`, the row before
+  it or nil, is of the same key and is in `oldest` already."
+  [previous row oldest]
+  (and (some? previous)
+       (= (:key previous) (:key row))
+       (<= (:version previous) oldest)))
+
+(defn deleted-by?
+  "Whether `row` says that its key was deleted, in the version `oldest` already."
+  [row oldest]
+  (and (= "" (:value row)) (<= (:version row) oldest)))
+
+(defn left-out?
+  "Whether `without-old` leaves out `row`, which comes behind `previous`."
+  [previous row oldest no-older]
+  (or (hidden? previous row oldest)
+      (and no-older (deleted-by? row oldest))))
+
+(defn without-old
+  "`out` and those of `rows` that can still be read from the version `oldest` on. When there
+  are `no-older` rows of these keys anywhere, a key that was deleted by then goes too."
+  [out rows previous oldest no-older]
+  (if (empty? rows)
+    out
+    (let [row (first rows)]
+      (recur (if (left-out? previous row oldest no-older) out (conj out row))
+             (rest rows) row oldest no-older))))
+
+;; ---------------------------------------------------------------------------
+;; Reading
+;; ---------------------------------------------------------------------------
+
+(defn visible
+  "`found` and the [key value] of each key in `rows` that has a value at `version`. `done`
+  is the key that was looked at last, or nil: its other rows are older."
+  [found rows done version]
+  (if (empty? rows)
+    found
+    (let [row (first rows)]
+      (cond
+        (or (= done (:key row)) (> (:version row) version)) (recur found (rest rows) done version)
+        (= "" (:value row)) (recur found (rest rows) (:key row) version)
+        :else (recur (conj found [(:key row) (:value row)]) (rest rows) (:key row) version)))))
+
+;; ---------------------------------------------------------------------------
+;; Blocks for a file
+;; ---------------------------------------------------------------------------
+
+(defn row-size
+  "How many bytes a row takes in a file."
+  [row]
+  (+ 16 (count (:key row)) (count (:value row))))
+
+(defn into-block
+  "`b` with one more row. {:full the blocks that are done :block the rows of the next one
+  :size how many bytes these take}. A block is done once it has `limit` bytes."
+  [b row limit]
+  (if (< (:size b) limit)
+    (assoc b :block (conj (:block b) row) :size (+ (:size b) (row-size row)))
+    {:full (conj (:full b) (:block b)) :block [row] :size (row-size row)}))
+
+(defn in-blocks
+  "`rows`, of which there are some, as blocks of about `limit` bytes."
+  [rows limit]
+  (let [b (reduce (fn [b row] (into-block b row limit)) {:full [] :block [] :size 0} rows)]
+    (conj (:full b) (:block b))))

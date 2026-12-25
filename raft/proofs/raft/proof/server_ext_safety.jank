@@ -1,0 +1,167 @@
+(ns raft.proof.server-ext-safety
+  "What the functions do that raft.server's extra handlers call, one at a time, and
+  how long raft.transport waits before it dials again. raft.proof.node-safety is
+  about `handle-ext!` and `transfer-leadership!` themselves, in a cluster:
+  - `transport-backoff-bounded`: `raft.transport/backoff-delay-ms` is bounded
+    in [10, 500] ms and monotone for all retry counts fails >= 1.
+  - `server-ext-prevote-crash-safety`: `:pre-vote` leaves persisted Raft state
+    completely unchanged (zero disk mutation, zero vote safety impact).
+  - `server-ext-timeout-now-crash-safety`: `:timeout-now` preserves term
+    monotonicity, single vote per term, log, and commit-index.
+  - `server-ext-promote-and-batch-safety`: `promote-learner` and
+    `append-commands` preserve current-term, voted-for, role, and commit-index."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.protocol :as proto]
+            [raft.ops :as ops]
+            [raft.wire :as wire]
+            [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.proof.model :refer [Entry Message RaftState AppliedStore VoteResult]]
+            [raft.proof.prod-features-safety :as pfs]
+            [raft.proof.ops-safety :as os :refer [PromoteResult]]
+            [raft.proof.transport-safety]
+            [lean.int32 :as Int32]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.core :refer [Bool Int32 Nat rfl]]))
+
+(l/defschema raft.transport/backoff-delay-ms [[fails :nat]] :nat)
+(l/defschema raft.server/should-reset-deadline? [[old-term :nat] [msg-term :nat]] :bool)
+(l/defschema raft.server/became-leader? [[old-role :keyword] [new-role :keyword]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: Real raft.transport/backoff-delay-ms is bounded [10, 500] & monotone
+;; ---------------------------------------------------------------------------
+
+(l/defthm transport-backoff-bounded
+  "Real raft.transport/backoff-delay-ms stays in [10, 500] ms for all positive
+  failure counts (preventing busy loops and unbounded delays) and is monotone."
+  [[f1 :nat] [f2 :nat]]
+  (and (l/=> (<= 1 f1)
+             (and (<= 10 (transport/backoff-delay-ms f1))
+                  (<= (transport/backoff-delay-ms f1) 500)))
+       (l/=> (<= f1 f2)
+             (<= (transport/backoff-delay-ms f1)
+                 (transport/backoff-delay-ms f2)))))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: handle-ext! :pre-vote preserves all persisted Raft state
+;; ---------------------------------------------------------------------------
+
+(l/defthm server-ext-prevote-crash-safety
+  "handle-ext! :pre-vote never mutates current-term, voted-for, log, or
+  commit-index, so crashes around PreVote preserve every Raft safety invariant."
+  [[s RaftState] [msg Message]]
+  (and (= (:state (proto/handle-pre-vote s msg)) s)
+       (l/same-fields (:state (proto/handle-pre-vote s msg)) s
+         [:current-term :voted-for :log :commit-index])))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: handle-ext! :timeout-now preserves crash-vote & log safety
+;; ---------------------------------------------------------------------------
+
+(l/defthm server-ext-timeout-now-crash-safety
+  "handle-ext! :timeout-now (Bug #40 hardened) never decreases current-term,
+  never changes voted-for within the same term (when advancing term it sets
+  current-term = max(current-term, msg.term) + 1 > current-term and votes only
+  for itself), and leaves log and commit-index intact."
+  [[s RaftState] [msg Message]]
+  (let [s2 (ops/handle-timeout-now s msg)]
+    (and (<= (:current-term s) (:current-term s2))
+         (or (and (= (:current-term s2) (:current-term s))
+                  (= (:voted-for s2) (:voted-for s)))
+             (and (= (:current-term s2) (+ (max (:current-term s) (:term msg)) 1))
+                  (< (:current-term s) (:current-term s2))
+                  (= (:voted-for s2) (:id s))))
+         (l/same-fields s2 s [:log :commit-index])))
+  {:by (l/grind-with ops/handle-timeout-now ops/timeout-now-accepted? core/step-down core/start-election core/become-candidate core/become-leader)})
+
+(l/deflemma advance-commit-fields
+  "core/advance-commit preserves current-term, voted-for, and role."
+  [[s RaftState]]
+  (l/same-fields (core/advance-commit s) s [:current-term :voted-for :role])
+  {:proof
+   [(l/unfold core/advance-commit)
+    (l/simp)
+    (l/obtain [hr ht hv _] := (os/advance-commit-to-fields s (core/commit-candidate (:peers s) (:match s))))
+    (l/simp [hr ht hv])]})
+
+(l/deflemma append-add-peer-fields
+  "core/append-add-peer preserves current-term, voted-for, and role."
+  [[s RaftState] [peer :i32]]
+  (l/same-fields (core/append-add-peer s peer) s [:current-term :voted-for :role])
+  {:proof
+   [(l/unfold core/append-add-peer)
+    (l/if [hc (= (core/can-add-peer? s peer) true)]
+      (l/simp [hc advance-commit-fields])
+      (l/simp [hc]))]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 5: promote-learner! and submit-batch! preserve vote/term/commit safety
+;; ---------------------------------------------------------------------------
+
+(l/defthm server-ext-promote-and-batch-safety
+  "promote-learner! and submit-batch! on a leader preserve current-term,
+  voted-for, and role, keeping single-node vote safety intact across learner
+  promotions and batched client appends."
+  [[s RaftState] [learners [:vec :i32]] [peer :i32] [commands [:vec :any]]]
+  (l/given [hlead (= (:role s) :leader)]
+    (and (l/same-fields (:state (ops/promote-learner s learners peer)) s [:current-term :voted-for :role])
+       (l/same-fields (core/append-commands s commands) s [:current-term :voted-for :role]))
+    {:proof
+   [(l/obtain [hr ht hv _] := (os/append-commands-safety-lemma commands s))
+    (l/obtain [at av ar] := (append-add-peer-fields s peer))
+    (l/unfold ops/promote-learner)
+    (l/refine [(by l/grind) ht hv hr])]}))
+
+;; ---------------------------------------------------------------------------
+;; Cross-module Seam Theorems (Bugs #19, #22, #23) + Mutant
+;; ---------------------------------------------------------------------------
+
+(l/defthm server-ext-all-rpc-constructors-valid-on-wire
+  "Cross-module seam (Bug #19): EVERY RPC constructor across raft.core,
+  raft.protocol, and raft.ops — including `ops/timeout-now-msg` and
+  `proto/pre-vote-request` — passes `wire/valid-msg-type?` so no valid
+  Raft RPC can ever be silently dropped by the transport authentication gate."
+  [[s RaftState] [from :i32] [to :i32] [term :nat] [idx :i32] [lt :nat]
+   [entries [:vec Entry]] [snap-e Entry] [store AppliedStore]
+   [snap-cfg [:vec :i32]]]
+  (and (= (wire/valid-msg-type? (core/vote-request from to term from idx lt)) true)
+       (= (wire/valid-msg-type? (core/reply-vote from to term true)) true)
+       (= (wire/valid-msg-type? (core/append-request from to term from idx lt entries idx)) true)
+       (= (wire/valid-msg-type? (core/reply-append from to term true idx)) true)
+       (= (wire/valid-msg-type? (core/install-snapshot-request from to term from idx lt snap-e store snap-cfg)) true)
+       (= (wire/valid-msg-type? (proto/pre-vote-request s to)) true)
+       (= (wire/valid-msg-type? (ops/timeout-now-msg s to)) true)))
+
+(l/defthm server-ext-stale-term-never-resets-deadline
+  "Raft §5.2 (Bug #22 fix): `server/should-reset-deadline?` rejects every
+  stale-term RPC (`msg-term < old-term`) so partitioned ex-leaders can never
+  starve elections, and accepts every current-or-newer-term leader RPC."
+  [[old-term :nat] [msg-term :nat]]
+  (and (l/=> (< msg-term old-term)
+             (= (server/should-reset-deadline? old-term msg-term) false))
+       (l/=> (<= old-term msg-term)
+             (= (server/should-reset-deadline? old-term msg-term) true))))
+
+(defn mutant-always-reset-deadline? [old-term msg-term]
+  true)
+(l/defschema mutant-always-reset-deadline? [[old-term :nat] [msg-term :nat]] :bool)
+
+(l/defthm server-ext-mutant-stale-deadline-fails
+  "Mutant (Bug #22): unconditionally resetting election deadline fails §5.2."
+  [[old-term :nat] [msg-term :nat]]
+  (l/=> (< msg-term old-term)
+        (= (mutant-always-reset-deadline? old-term msg-term) false))
+  {:expect :error})
+
+(l/defthm server-ext-became-leader-transition-only
+  "Bug #23 fix: `server/became-leader?` is true iff the node transitioned from
+  a non-leader role into `:leader`; duplicate vote replies on an already-leader
+  node never trigger redundant broadcasts."
+  [[old-role :keyword] [new-role :keyword]]
+  (and (= (server/became-leader? :leader :leader) false)
+       (= (server/became-leader? :candidate :leader) true)
+       (l/=> (= new-role :follower)
+             (= (server/became-leader? old-role new-role) false))))

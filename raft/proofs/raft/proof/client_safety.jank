@@ -1,0 +1,880 @@
+(ns raft.proof.client-safety
+  "What the real raft.server does with the requests of its clients, in the cluster of
+  raft.proof.servers: through any deliveries, timer ticks, client commands, compactions,
+  snapshots sent and crashes after any part of a handler's I/O. A run is shorter than
+  i32max actions.
+
+  A client asks one thing at a time, with ids that go up:
+
+  - cluster-requests-in-order: every log has a client's requests in the order it asked,
+    each of them once, also after a snapshot replaced the earlier ones;
+  - cluster-does-every-command-once: so no committed command is passed over. There is
+    one list of entries, the logs have its entries, and a node's store is what the
+    user's `apply-command` makes of the first of them, one after the other.
+
+  It builds on the ghost logs G and full logs L of raft.proof.commit-safety."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.sm :as sm]
+            [raft.client :as client]
+            [raft.server :as server]
+            [raft.proof.model :refer [Entry RaftState AppliedStore]]
+            [raft.proof.crash :refer [Node Step]]
+            [raft.proof.world :as w]
+            [raft.proof.servers :as s]
+            [raft.proof.servers-safety :as ss]
+            [raft.proof.entries-safety :as es]
+            [raft.proof.logmatch-safety :as lm]
+            [raft.proof.commit-safety :as cm]
+            [lean.and :as And]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.bool :as Bool]
+            [lean.nat :as Nat]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.prod :as Prod]
+            [lean.core :refer [decide-eq-true-eq absurd if-fails if-holds rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; Logs and maps
+;; ---------------------------------------------------------------------------
+
+(l/deflemma mem-to-pos
+  "An entry in xs sits at some position < (len xs)."
+  [[xs [:vec Entry]] [e Entry]]
+  (l/given [e-in (l/in? e xs)]
+    (l/exists [i :nat] (and (< i (l/len xs)) (= (nth xs i) e)))
+    {:proof
+   [(l/obtain [i small at-i] := (List/in-has-a-position e-in))
+    (l/refine [i small ?_])
+    (l/rw [List/nth-by-lookup (List/lookup-inside small) Option/value-of-some at-i])]}))
+
+(l/deflemma contig-pos-of
+  "In a log contiguous from 0, an entry e sits at position (nat (int (:index e)))."
+  [[xs [:vec Entry]] [e Entry]]
+  (l/given [contig (lm/contig-from? 0 xs) e-in (l/in? e xs)]
+    (and (<= 0 (l/int (:index e)))
+       (< (l/nat (l/int (:index e))) (l/len xs))
+       (= (nth xs (l/nat (l/int (:index e)))) e))
+    {:proof
+   [(l/obtain [i small at-i] := (mem-to-pos xs e e-in))
+    (l/have idx-i := (contig i small))
+    (l/rw [at-i] :at idx-i)
+    (l/have i-eq (= (l/nat (l/int (:index e))) i) :by [l/omega])
+    (l/rw [i-eq])
+    (l/exact [(by l/omega) small at-i])]}))
+
+(l/deflemma mem-drop-of-ge
+  "In a log contiguous from 0, an entry with index >= snap is in (drop snap full)."
+  [[full [:vec Entry]] [snap :i32] [e Entry]]
+  (l/given [
+    contig (lm/contig-from? 0 full)
+    snap-real (<= 0 (l/int snap))
+    e-in (l/in? e full)
+    ge (<= (l/int snap) (l/int (:index e)))]
+    (l/in? e (List/drop (l/nat (l/int snap)) full))
+    {:proof
+   [(l/obtain [_ e-small at-e] := (contig-pos-of full e contig e-in))
+    (l/have pos-lt (< (- (l/nat (l/int (:index e))) (l/nat (l/int snap)))
+                      (l/len (List/drop (l/nat (l/int snap)) full)))
+      :by [(l/rw [List/length-drop]) l/omega])
+    (l/have at-d (= (nth (List/drop (l/nat (l/int snap)) full)
+                         (- (l/nat (l/int (:index e))) (l/nat (l/int snap))))
+                    e)
+      :by [(l/rw [cm/nth-drop])
+           (l/have sum-eq (= (+ (l/nat (l/int snap))
+                                (- (l/nat (l/int (:index e))) (l/nat (l/int snap))))
+                             (l/nat (l/int (:index e)))) :by [l/omega])
+           (l/rw [sum-eq at-e])])
+    (l/rw [(<- at-d)])
+    (l/exact (lm/nth-mem _ _ pos-lt))]}))
+
+(l/deflemma client-entry-spec
+  "client-entry? holds iff client-id >= 0 and request-id >= 0."
+  [[e Entry]]
+  (l/given [ok (= (core/client-entry? e) true)]
+    (and (<= 0 (l/int (:client-id e))) (<= 0 (l/int (:request-id e))))
+    {:proof
+   [(l/unfold core/client-entry? :at ok)
+    (l/if [c-ok (<= 0 (:client-id e))]
+      [(l/simp [c-ok] :at ok)
+       (l/have c0 := (Iff/forward Int32/<=-by-value c-ok))
+       (l/have r0 := (Iff/forward Int32/<=-by-value ok))
+       (l/simp :at [c0 r0])
+       (l/exact [c0 r0])]
+      (l/simp [c-ok] :at ok))]}))
+
+(l/deflemma get-after-assoc
+  "What a map has at `k2` after it got `v` at `k`."
+  [[m [:map :i32 :i32]] [k :i32] [v :i32] [k2 :i32] [d :i32]]
+  (= (get (assoc m k v) k2 d) (if (= k k2) v (get m k2 d)))
+  {:proof
+   [(l/induction m :ih ih
+      [] (l/simp [assoc get])
+      [p & ps]
+      [(l/simp :only [assoc])
+       (l/if [at-p (= (Prod/fst p) k)]
+         (l/if [same (= k k2)]
+           (l/simp [get at-p same])
+           (l/simp [get at-p same]))
+         (l/if [at-p2 (= (Prod/fst p) k2)]
+           [(l/have other (not= k k2) := (fn [h] (at-p (Eq/trans at-p2 (Eq/symm h)))))
+            (l/have other2 (not= k2 k) := (fn [h] (other (Eq/symm h))))
+            (l/simp [get at-p2 other other2])]
+           (l/simp [get at-p at-p2 ih])))])]})
+
+;; ---------------------------------------------------------------------------
+;; What a store says is done
+;; ---------------------------------------------------------------------------
+
+(l/deflemma an-entry-done
+  "After an entry, the last request of each client isn't an earlier one than before, and
+  the entry's own request is done."
+  [[store AppliedStore] [e Entry]]
+  (and (l/forall [c :i32]
+         (<= (l/int (get (:done store) c -1))
+             (l/int (get (:done (sm/apply-entry w/apply-command store e)) c -1))))
+       (l/implies (= (core/client-entry? e) true)
+         (<= (l/int (:request-id e))
+             (l/int (get (:done (sm/apply-entry w/apply-command store e)) (:client-id e) -1)))))
+  {:proof
+   [(l/unfold sm/apply-entry)
+    (l/if [asked (= (core/client-entry? e) true)]
+      (l/if [done (<= (:request-id e) (get (:done store) (:client-id e) -1))]
+        [(l/simp [asked sm/done? done])
+         (l/exact (Iff/forward Int32/<=-by-value done))]
+        [(l/simp [asked sm/done? done get-after-assoc])
+         (l/rw [Int32/<=-by-value] :at done)
+         (l/intro c)
+         (l/if [same (= (:client-id e) c)]
+           [(l/simp [same]) (l/rw [same] :at done) l/omega]
+           (l/simp [same]))])
+      (l/simp [asked]))]})
+
+(l/deflemma entries-done
+  "The same after a list of entries: every client's request in it is done."
+  [[es [:vec Entry]] [store AppliedStore]]
+  (and (l/forall [c :i32]
+         (<= (l/int (get (:done store) c -1))
+             (l/int (get (:done (reduce (fn [store e] (sm/apply-entry w/apply-command store e)) store es)) c -1))))
+       (l/forall [e :in es]
+         (l/implies (= (core/client-entry? e) true)
+           (<= (l/int (:request-id e))
+               (l/int (get (:done (reduce (fn [store e] (sm/apply-entry w/apply-command store e)) store es))
+                           (:client-id e) -1))))))
+  {:proof
+   [(l/induction es :generalizing [store] :ih ih
+      [] l/simp
+      [x & rest]
+      [(l/simp :only [List/foldl])
+       (l/obtain [up own] := (an-entry-done store x))
+       (l/obtain [up2 others] := (ih (sm/apply-entry w/apply-command store x)))
+       (l/refine [(fn [c] ?_) (fn [e e-in asked] ?_)])
+       [(l/have a := (up c)) (l/have b := (up2 c)) l/omega]
+       [(l/simp :only [List/mem-cons] :at e-in)
+        (l/obtain (or is-x in-rest) := e-in)
+        [(l/subst is-x)
+         (l/have a := (own asked)) (l/have b := (up2 (:client-id e))) l/omega]
+        [(l/exact (others e in-rest asked))]]])]})
+
+(l/deflemma newest-in-log
+  "The fold of `last-request` is at least what it starts with, and at least every request
+  of the client in the log."
+  [[log [:vec Entry]] [c :i32] [start :i32]]
+  (and (<= (l/int start)
+           (l/int (reduce (fn [newest e] (if (= c (:client-id e)) (max newest (:request-id e)) newest)) start log)))
+       (l/forall [e :in log]
+         (l/implies (= (:client-id e) c)
+           (<= (l/int (:request-id e))
+               (l/int (reduce (fn [newest e] (if (= c (:client-id e)) (max newest (:request-id e)) newest)) start log))))))
+  {:proof
+   [(l/induction log :generalizing [start] :ih ih
+      [] l/simp
+      [x & rest]
+      [(l/simp :only [List/foldl])
+       (l/have step
+         (and (<= (l/int start) (l/int (if (= c (:client-id x)) (max start (:request-id x)) start)))
+              (l/implies (= (:client-id x) c)
+                (<= (l/int (:request-id x)) (l/int (if (= c (:client-id x)) (max start (:request-id x)) start)))))
+         :by [(l/if [mine (= c (:client-id x))]
+                [(l/simp :only [(if-holds mine) Int32/max-def])
+                 (l/if [le (<= start (:request-id x))]
+                   [(l/simp :only [(if-holds le)])
+                    (l/rw [Int32/<=-by-value] :at le)
+                    (l/exact [le (fn [_] (Int/le-refl _))])]
+                   [(l/simp :only [(if-fails le)])
+                    (l/rw [Int32/<=-by-value] :at le)
+                    (l/exact [(Int/le-refl _) (fn [_] (by l/omega))])])]
+                [(l/simp :only [(if-fails mine)])
+                 (l/exact [(Int/le-refl _) (fn [h] (absurd (Eq/symm h) mine))])])])
+       (l/obtain [up own] := step)
+       (l/obtain [up2 others] := (ih (if (= c (:client-id x)) (max start (:request-id x)) start)))
+       (l/refine [(by l/omega) (fn [e e-in same] ?_)])
+       (l/simp :only [List/mem-cons] :at e-in)
+       (l/obtain (or is-x in-rest) := e-in)
+       [(l/subst is-x) (l/have a := (own same)) l/omega]
+       [(l/exact (others e in-rest same))]])]})
+
+(l/defschema raft.server/client-done? [[server w/Server] [client-id :i32] [request-id :i32]] :bool)
+(l/defschema raft.client/done? [[server w/Server] [client-id :i32] [request-id :i32]] :bool)
+(l/defschema raft.server/committed-commands [[server w/Server]] [:vec :any])
+
+(defn of-the-user [server]
+  (assoc server :apply w/apply-command))
+(l/defschema of-the-user [[server w/Server]] w/Server)
+
+(l/defthm a-committed-request-is-done
+  "A client that asks about a request that this server committed is told that it is done,
+  its command is among the committed ones, and asking changes nothing."
+  [[w :world] [server w/Server] [e Entry]]
+  (l/given [committed (l/in? e (core/commands-after-snapshot (l/deref-in w (:state server))))
+            asked (= (core/client-entry? e) true)]
+    (and (= (l/result w (client/done? (of-the-user server) (:client-id e) (:request-id e))) true)
+         (= (l/after w (client/done? (of-the-user server) (:client-id e) (:request-id e))) w)
+         (l/in? (:command e) (l/result w (server/committed-commands (of-the-user server)))))
+    {:proof
+     [(l/have done := ((And/right (entries-done (core/commands-after-snapshot (l/deref-in w (:state server)))
+                                                (:snapshot-store (l/deref-in w (:state server)))))
+                       e committed asked))
+      (l/unfold client/done? server/client-done? server/committed-commands sm/done?
+                sm/committed-store core/committed-store of-the-user)
+      (l/simp [Int32/<=-by-value done])
+      (l/exact [done e committed rfl])]}))
+
+;; ---------------------------------------------------------------------------
+;; The requests of a client are in the order it asked
+;; ---------------------------------------------------------------------------
+
+(l/defprop in-order?
+  "Of two requests of a client in xs, the later one has the higher id. And no request is
+  a change of the members."
+  [[xs [:vec Entry]]]
+  (and (l/forall [a :in xs]
+         (l/implies (= (core/client-entry? a) true) (= (:config a) [])))
+       (l/forall [a :in xs b :in xs]
+         (l/implies (= (core/client-entry? a) true)
+                    (= (core/client-entry? b) true)
+                    (= (:client-id a) (:client-id b))
+                    (< (l/int (:index a)) (l/int (:index b)))
+           (< (l/int (:request-id a)) (l/int (:request-id b)))))))
+
+(l/defprop ghosts-in-order?
+  "So it is in the log of every term."
+  [[G [:fn :nat [:vec Entry]]]]
+  (l/forall [t :nat] (in-order? (G t))))
+
+(l/deflemma chain-in-order
+  "And in every chain of them: two of its entries are both in the log of the later one's term."
+  [[G [:fn :nat [:vec Entry]]] [xs [:vec Entry]]]
+  (l/given [contig (lm/contig-from? 0 xs) ordered (ghosts-in-order? G) chain (cm/chain? G xs)]
+    (in-order? xs)
+    {:proof
+   [(l/have in-later
+      (l/forall [a :in xs b :in xs]
+        (l/implies (<= (l/int (:index a)) (l/int (:index b)))
+          (l/in? a (G (:term b)))))
+      := (fn [a a-in b b-in not-after]
+           (by (l/obtain [_ a-small at-a] := (contig-pos-of xs a contig a-in))
+               (l/obtain [_ b-small at-b] := (contig-pos-of xs b contig b-in))
+               (l/obtain [_ g-len g-same] := ((And/right chain) (l/nat (l/int (:index b))) b-small))
+               (l/rw [at-b] :at [g-len g-same])
+               (l/have same := (g-same (l/nat (l/int (:index a))) (by l/omega)))
+               (l/rw [at-a] :at same)
+               (l/rw [same])
+               (l/exact (lm/nth-mem _ _ (by l/omega))))))
+    (l/refine [(fn [a a-in asked] ?_) (fn [a a-in b b-in a-asked b-asked same-client before] ?_)])
+    [(l/exact ((And/left (ordered (:term a))) a (in-later a a-in a a-in (Int/le-refl _)) asked))]
+    [(l/exact ((And/right (ordered (:term b)))
+               a (in-later a a-in b b-in (by l/omega)) b (in-later b b-in b b-in (Int/le-refl _))
+               a-asked b-asked same-client before))]]}))
+
+(l/deflemma a-new-request-is-the-newest
+  "A request that a node takes as new has a higher id than every one of the client in its
+  full log: those in the log it still has, and those that its snapshot did."
+  [[st RaftState] [full [:vec Entry]] [client :i32] [request :i32]]
+  (l/given [
+    contig (lm/contig-from? 0 full)
+    starts (= (nth full 0) (core/entry 0 0 nil))
+    ordered (in-order? full)
+    snap-real (<= 0 (l/int (:snapshot-index st)))
+    log-is (= (:log st) (List/drop (l/nat (l/int (:snapshot-index st))) full))
+    store-is (= (:snapshot-store st)
+                (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index st))) 1) full))))
+    new (= (core/new-client-request? st client request) true)]
+    (l/forall [e :in full]
+      (l/implies (= (core/client-entry? e) true)
+                 (= (:client-id e) client)
+        (< (l/int (:request-id e)) (l/int request))))
+    {:proof
+   [(l/intro e e-in asked same)
+    (l/have above (< (l/int (core/last-request st client)) (l/int request))
+      :by [(l/unfold core/new-client-request? :at new)
+           (l/simp :at new)
+           (l/obtain [_ _ higher] := new)
+           (l/exact (Iff/forward Int32/less-by-value higher))])
+    (l/unfold core/last-request :at above)
+    (l/obtain [from-start in-log] := (newest-in-log (:log st) client (get (:done (:snapshot-store st)) client -1)))
+    (l/if [ge (<= (l/int (:snapshot-index st)) (l/int (:index e)))]
+      [(l/have e-in-log (l/in? e (:log st))
+         :by [(l/rw [log-is]) (l/exact (mem-drop-of-ge full (:snapshot-index st) e contig snap-real e-in ge))])
+       (l/have h := (in-log e e-in-log same))
+       l/omega]
+      [(l/obtain [e-real e-small at-e] := (contig-pos-of full e contig e-in))
+       ;; Entry 0 is nobody's request.
+       (l/have not-first (< 0 (l/nat (l/int (:index e))))
+         :by [(l/if [first (= (l/nat (l/int (:index e))) 0)]
+                [l/exfalso
+                 (l/rw [first starts] :at at-e)
+                 (l/rw [(<- at-e)] :at asked)
+                 (l/simp [core/client-entry? core/entry] :at asked)]
+                l/omega)])
+       (l/have e-in-snap
+         (l/in? e (filter (fn [e] (not (core/config-entry? e)))
+                          (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index st))) 1) full))))
+         :by [(l/rw [List/mem-filter])
+              (l/refine [?_ (by (l/simp [core/config-entry? ((And/left ordered) e e-in asked)]))])
+              (l/have at-pos
+                (= (nth (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index st))) 1) full))
+                        (- (l/nat (l/int (:index e))) 1)) e)
+                :by [(l/rw [cm/nth-drop List/nth-by-lookup (List/lookup-after-take (by l/omega)) (<- List/nth-by-lookup)])
+                     (l/have sum (= (+ 1 (- (l/nat (l/int (:index e))) 1)) (l/nat (l/int (:index e)))) :by [l/omega])
+                     (l/rw [sum at-e])])
+              (l/have in-it := (lm/nth-mem (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index st))) 1) full))
+                                 (- (l/nat (l/int (:index e))) 1)
+                                 (by (l/rw [List/length-drop List/length-take]) l/omega)))
+              (l/rw [at-pos] :at in-it)
+              (l/exact in-it)])
+       (l/have did (<= (l/int (:request-id e)) (l/int (get (:done (:snapshot-store st)) client -1)))
+         :by [(l/rw [store-is (<- same)])
+              (l/exact ((And/right (entries-done _ (core/empty-store))) e e-in-snap asked))])
+       l/omega])]}))
+
+(l/deflemma a-new-entry-in-order
+  "A command that a leader takes keeps the requests in order, with a client or without."
+  [[st RaftState] [full [:vec Entry]] [step Step]]
+  (l/given [
+    contig (lm/contig-from? 0 full)
+    starts (= (nth full 0) (core/entry 0 0 nil))
+    snap-real (<= 0 (l/int (:snapshot-index st)))
+    log-is (= (:log st) (List/drop (l/nat (l/int (:snapshot-index st))) full))
+    store-is (= (:snapshot-store st)
+                (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:snapshot-index st))) 1) full))))
+    ordered (in-order? full)
+    longer (lm/contig-from? 0 (conj full (es/fresh-entry st step)))
+    sub (es/submitting? st step)]
+    (in-order? (conj full (es/fresh-entry st step)))
+    {:proof
+   [(l/have at-end (= (l/int (:index (es/fresh-entry st step))) (l/len full))
+      :by [(l/have h := (longer (l/len full) (by (l/simp []))))
+           (l/simp :at h)
+           l/omega])
+    (l/have no-config (= (:config (es/fresh-entry st step)) [])
+      :by [(l/unfold es/fresh-entry) (l/then l/split (l/simp [core/entry]))])
+    (l/refine [(fn [a a-in asked] ?_) (fn [a a-in b b-in a-asked b-asked same-client before] ?_)])
+    [(l/obtain (or a-old a-new) := (Iff/forward List/mem-append a-in))
+     [(l/exact ((And/left ordered) a a-old asked))]
+     [(l/simp :at a-new) (l/rw [a-new no-config])]]
+    [(l/obtain (or a-old a-new) := (Iff/forward List/mem-append a-in))
+     [(l/obtain (or b-old b-new) := (Iff/forward List/mem-append b-in))
+      [(l/exact ((And/right ordered) a a-old b b-old a-asked b-asked same-client before))]
+      [(l/simp :at b-new)
+       (l/rw [b-new] :at [b-asked same-client])
+       (l/rw [b-new])
+       (l/obtain (or plain [is-client new]) := sub)
+       ;; A command without a client is nobody's request.
+       [l/exfalso
+        (l/obtain [real _] := (client-entry-spec _ b-asked))
+        (l/simp [es/fresh-entry plain core/entry] :at real)]
+       [(l/have not-plain (not= (:kind step) :submit) :by [(l/rw [is-client]) l/decide])
+        (l/simp [es/fresh-entry not-plain] :at same-client)
+        (l/simp [es/fresh-entry not-plain])
+        (l/exact (a-new-request-is-the-newest st full (:client-id step) (:request-id step)
+                   contig starts ordered snap-real log-is store-is new a a-old a-asked same-client))]]]
+     [(l/simp :at a-new)
+      (l/rw [a-new] :at before)
+      (l/obtain [_ b-small _] := (contig-pos-of _ b longer b-in))
+      (l/simp :only [List/length-append List/length-cons List/length-nil] :at b-small)
+      l/exfalso l/omega]]]}))
+
+(l/deflemma mv-ghosts-in-order
+  "A move of a node keeps the log of every term in order."
+  [[ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step] [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]] [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]]]
+  (l/given [
+    mv (cm/moving? ids k nodes nodes2 x step)
+    ghost2 (cm/ghost-ok? G2)
+    ghost (cm/ghost-ok? G)
+    chains (cm/chains? nodes G L)
+    snaps (cm/snaps-ok? nodes L)
+    ordered (ghosts-in-order? G)
+    next-l (cm/next-full? L L2 G (:disk x) step)
+    next (cm/next-ghost? G G2 L2 (es/handled-state (:disk x) step))]
+    (ghosts-in-order? G2)
+    {:proof
+   [(l/have leader-log := (cm/mv-leader-log ids k nodes nodes2 x step G L L2 mv next-l))
+    (l/obtain [same-id _ _ _ _] := (cm/mv-self ids k nodes nodes2 x step mv))
+    (l/obtain [_ _ _ _ _ _ _ _ _ x-in _ _ _ _] := mv)
+    (l/obtain [x-contig x-snap-real _ _ x-log x-store _] := (snaps x x-in))
+    (l/have x-chain := (And/left (And/left chains x x-in)))
+    (l/have x-ordered := (chain-in-order G (L (:id (:disk x))) x-contig ordered x-chain))
+    (l/have x-starts (= (nth (L (:id (:disk x))) 0) (core/entry 0 0 nil))
+      :by [(l/obtain [_ _ same] := (And/left x-chain))
+           (l/rw [(same 0 (Nat/le-refl _)) (And/left ghost)])
+           (l/simp [core/initial-log])])
+    (l/intro u)
+    (l/have contig2 := (And/left ((And/right ghost2) u)))
+    (l/rw [(next u)] :at contig2)
+    (l/rw [(next u)])
+    (l/unfold cm/ghost-after :at [contig2 :goal])
+    (l/if [at-leader (and (= (:role (es/handled-state (:disk x) step)) :leader)
+                          (= u (:current-term (es/handled-state (:disk x) step))))]
+      [(l/rw [(if-holds at-leader) same-id] :at [contig2 :goal])
+       (l/obtain (or same-log [_ _ sub _ l2-app]) := (leader-log (And/left at-leader)))
+       [(l/rw [same-log]) (l/exact x-ordered)]
+       [(l/rw [l2-app] :at [contig2 :goal])
+        (l/exact (a-new-entry-in-order (:disk x) (L (:id (:disk x))) step
+                   x-contig x-starts x-snap-real x-log x-store x-ordered contig2 sub))]]
+      [(l/rw [(if-fails at-leader)]) (l/exact (ordered u))])]}))
+
+(l/deflemma boot-ghosts-in-order
+  "Before anything happens there is no request."
+  []
+  (ghosts-in-order? cm/boot-ghost)
+  {:proof
+   [(l/have nobody
+      (l/forall [t :nat a :in (cm/boot-ghost t)] (not (= (core/client-entry? a) true)))
+      := (fn [t a a-in asked]
+           (by (l/unfold cm/boot-ghost :at a-in)
+               (l/if [z (= t 0)]
+                 [(l/simp [z core/initial-log core/entry] :at a-in)
+                  (l/rw [a-in] :at asked)
+                  (l/simp [core/client-entry?] :at asked)]
+                 (l/simp [z] :at a-in)))))
+    (l/exact (fn [t] [(fn [a a-in asked] (absurd asked (nobody t a a-in)))
+                      (fn [a a-in b b-in asked _ _ _] (absurd asked (nobody t a a-in)))]))]})
+
+;; ---------------------------------------------------------------------------
+;; Along every run
+;; ---------------------------------------------------------------------------
+
+(l/deflemma step-nodes-requests
+  "A step of a node keeps commit-inv? and ghosts-in-order?."
+  [[w :world] [ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [
+    distinct (l/nodup? ids)
+    inv (ss/cluster-inv? ids nodes)
+    ae (ss/ae-inv? ids nodes)
+    entries (es/entry-inv? ids k nodes)
+    small (< k 2147483647)
+    matching (lm/match-inv? nodes)
+    addressed (ss/addressed? nodes target step)]
+    (l/forall [[G [:fn :nat [:vec Entry]]] [L [:fn :i32 [:vec Entry]]]]
+      (l/given [commit (cm/commit-inv? ids nodes G L)
+                ordered (ghosts-in-order? G)]
+        (l/exists [G2 [:fn :nat [:vec Entry]] L2 [:fn :i32 [:vec Entry]]]
+          (and (cm/commit-inv? ids (l/result w (s/step-nodes nodes target step false)) G2 L2)
+               (ghosts-in-order? G2)))))
+    {:proof
+   [(l/have inv2 := (ss/step-nodes-inv w ids nodes target step inv addressed))
+    (l/have ae2 := (ss/step-nodes-ae w ids nodes target step inv ae addressed))
+    (l/have entries2 := (es/step-nodes-entries w ids k nodes target step distinct inv ae entries small addressed))
+    (l/have matching2 := (lm/step-nodes-match w ids k nodes target step distinct inv entries small matching addressed))
+    (l/have later := (ss/step-nodes-later w ids nodes target step inv))
+    (l/obtain (or same2 [x x-in is-target not-quiet moved]) :=
+      (cm/step-nodes-view w ids nodes target step distinct inv))
+    [(l/rw [same2]) (l/exact [G L commit ordered])]
+    (l/rw [(<- is-target)] :at addressed)
+    (l/have mv
+      (cm/moving? ids k nodes (l/result w (s/step-nodes nodes target step false)) x step)
+      :by [(l/exact [distinct inv ae entries matching inv2 ae2 entries2 matching2 x-in addressed
+                     not-quiet moved later])])
+    (l/have kept := commit)
+    (l/obtain [ghost _ _ chains _ _ _ _ _ _ _ _ _ snaps _] := kept)
+    (l/have commit2 := (cm/mv-commit-inv ids k nodes _ x step G _ L _ mv small commit (fn [id] rfl) (fn [t] rfl)))
+    (l/exact [(cm/ghost-after G (es/handled-state (:disk x) step)
+                (cm/full-after L G (:disk x) step (:id (es/handled-state (:disk x) step))))
+              (cm/full-after L G (:disk x) step)
+              commit2
+              (mv-ghosts-in-order ids k nodes _ x step G _ L _ mv (And/left commit2) ghost chains snaps ordered
+                (fn [id] rfl) (fn [t] rfl))])]}))
+
+(l/deflemma cluster-step-requests
+  "And so does every action of the cluster."
+  [[w :world] [ids [:vec :i32]] [k :nat] [nodes [:vec Node]] [a s/Action]]
+  (l/given [
+    distinct (l/nodup? ids)
+    inv (ss/cluster-inv? ids nodes)
+    ae (ss/ae-inv? ids nodes)
+    entries (es/entry-inv? ids k nodes)
+    small (< k 2147483647)
+    matching (lm/match-inv? nodes)]
+    (l/forall [[G [:fn :nat [:vec Entry]]] [L [:fn :i32 [:vec Entry]]]]
+      (l/given [commit (cm/commit-inv? ids nodes G L)
+                ordered (ghosts-in-order? G)]
+        (l/exists [G2 [:fn :nat [:vec Entry]] L2 [:fn :i32 [:vec Entry]]]
+          (and (cm/commit-inv? ids (l/result w (s/cluster-step nodes a false)) G2 L2)
+               (ghosts-in-order? G2)))))
+    {:proof
+   [(l/obtain (or same [target step addressed stepped]) := (ss/cluster-step-cases w nodes a))
+    [(l/rw [same]) (l/exact [G L commit ordered])]
+    (l/obtain [G2 L2 commit2 ordered2] :=
+      (step-nodes-requests w ids k nodes target step distinct inv ae entries small matching addressed
+        G L commit ordered))
+    (l/rw [stepped ss/step-and-restart-result])
+    (l/exact [G2 L2 (cm/restart-nodes-commit ids _ _ _ G2 L2 commit2) ordered2])]}))
+
+(l/deflemma run-cluster-requests
+  "Every run keeps the invariants of the cluster, and the requests in order."
+  [[w :world] [ids [:vec :i32]] [actions [:vec s/Action]]]
+  (l/given [
+    distinct (l/nodup? ids)
+    real (not (l/in? -1 ids))
+    short (< (l/len actions) 2147483647)]
+    (and (ss/cluster-inv? ids (l/result w (s/run-cluster ids actions false)))
+         (l/exists [G [:fn :nat [:vec Entry]] L [:fn :i32 [:vec Entry]]]
+           (and (cm/commit-inv? ids (l/result w (s/run-cluster ids actions false)) G L)
+                (ghosts-in-order? G))))
+    {:proof
+   [(l/have counted
+      (and (ss/cluster-inv? ids (l/result w (s/run-cluster ids actions false)))
+           (ss/ae-inv? ids (l/result w (s/run-cluster ids actions false)))
+           (es/entry-inv? ids (+ 0 (l/len actions)) (l/result w (s/run-cluster ids actions false)))
+           (lm/match-inv? (l/result w (s/run-cluster ids actions false)))
+           (l/exists [G [:fn :nat [:vec Entry]] L [:fn :i32 [:vec Entry]]]
+             (and (cm/commit-inv? ids (l/result w (s/run-cluster ids actions false)) G L)
+                  (ghosts-in-order? G))))
+      := (l/reduce-count
+           (fn [k ns] (and (ss/cluster-inv? ids ns) (ss/ae-inv? ids ns) (es/entry-inv? ids k ns)
+                           (lm/match-inv? ns)
+                           (l/exists [G [:fn :nat [:vec Entry]] L [:fn :i32 [:vec Entry]]]
+                             (and (cm/commit-inv? ids ns G L) (ghosts-in-order? G)))))
+           _ 2147483647
+           (fn [k acc a [inv ae entries matching [G L commit ordered]] small]
+             [(ss/cluster-step-inv _ _ _ a inv)
+              (ss/cluster-step-ae _ _ _ a inv ae)
+              (es/cluster-step-entries _ ids k _ a distinct inv ae entries small)
+              (lm/cluster-step-match _ ids k _ a distinct inv entries small matching)
+              (cluster-step-requests _ ids k _ a distinct inv ae entries small matching G L commit ordered)])
+           actions 0 _ [(ss/boot-inv ids real) (ss/boot-ae ids) (es/boot-entries ids) (lm/boot-match ids)
+                        [cm/boot-ghost cm/boot-full (cm/boot-commit ids) boot-ghosts-in-order]]
+           (by l/omega)))
+    (l/obtain [inv _ _ _ requests] := counted)
+    (l/exact [inv requests])]}))
+
+(l/deflemma logs-in-order-of
+  "So the requests are in order in the log of every node."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [L [:fn :i32 [:vec Entry]]]]
+  (l/given [
+    inv (ss/cluster-inv? ids nodes)
+    commit (cm/commit-inv? ids nodes G L)
+    ordered (ghosts-in-order? G)]
+    (= (s/logs-in-order? nodes) true)
+    {:proof
+   [(l/obtain [_ _ _ chains _ _ _ _ _ _ _ _ _ snaps _] := commit)
+    (l/simp :only [s/logs-in-order? s/requests-in-order? List/every-iff-each])
+    (l/intro n n-in a a-in b b-in)
+    (l/obtain [[mem-is-disk _] _] := (And/right inv n n-in))
+    (l/obtain [contig _ _ _ log-is _ _] := (snaps n n-in))
+    (l/rw [mem-is-disk log-is] :at [a-in b-in])
+    (l/obtain [_ in-it] := (chain-in-order G (L (:id (:disk n))) contig ordered
+                             (And/left (And/left chains n n-in))))
+    (l/have before := (in-it a (List/in-drop-is-in a-in) b (List/in-drop-is-in b-in)))
+    (l/if [a-asked (= (core/client-entry? a) true)]
+      (l/if [b-asked (= (core/client-entry? b) true)]
+        (l/if [same (= (:client-id a) (:client-id b))]
+          (l/if [later (<= (:index b) (:index a))]
+            (l/simp [later])
+            [(l/have less (< (:request-id a) (:request-id b))
+               := (Iff/backward Int32/less-by-value
+                    (before a-asked b-asked same (by (l/rw [Int32/<=-by-value] :at later) l/omega))))
+             (l/simp [less])])
+          (l/simp [same]))
+        (l/simp [b-asked]))
+      (l/simp [a-asked]))]}))
+
+(l/defthm cluster-requests-in-order
+  "Every log of the real raft.server has the requests of a client in the order it asked,
+  each of them once: through any deliveries, timer ticks, commands, compactions, snapshots
+  sent and crashes. So a request asked twice, of one leader or of two, is there once."
+  (s/requests-in-order false)
+  {:proof
+   [(l/intro ids actions ok short)
+    (l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
+    (l/obtain [inv [G L commit ordered]] :=
+      (run-cluster-requests _ ids actions distinct real (by (l/simp :using short))))
+    (l/exact (logs-in-order-of ids _ G L inv commit ordered))]})
+
+;; ---------------------------------------------------------------------------
+;; What the store makes of a request
+;; ---------------------------------------------------------------------------
+
+(l/deflemma nothing-is-skipped
+  "When the requests of every client come in the order it asked, and after those that the
+  store has, the store does the command of every entry."
+  [[es [:vec Entry]] [k :nat] [store AppliedStore]]
+  (l/given [
+    contig (lm/contig-from? k es)
+    ordered (l/forall [a :in es b :in es]
+              (l/implies (= (core/client-entry? a) true)
+                         (= (core/client-entry? b) true)
+                         (= (:client-id a) (:client-id b))
+                         (< (l/int (:index a)) (l/int (:index b)))
+                (< (l/int (:request-id a)) (l/int (:request-id b)))))
+    new (l/forall [e :in es]
+          (l/implies (= (core/client-entry? e) true)
+            (< (l/int (get (:done store) (:client-id e) -1)) (l/int (:request-id e)))))]
+    (= (:contents (reduce (fn [store e] (sm/apply-entry w/apply-command store e)) store
+                          (filter (fn [e] (not (core/config-entry? e))) es)))
+       (reduce w/apply-command (:contents store)
+               (map :command (filter (fn [e] (not (core/config-entry? e))) es))))
+    {:proof
+   [(l/induction es :generalizing [k store] :ih ih
+      [] l/simp
+      [x & rest]
+      [(l/obtain [at-k contig-rest] := (lm/contig-cons k x rest contig))
+       (l/have ordered-rest := (fn [a a-in b b-in] (ordered a (List/in-rest _ a-in) b (List/in-rest _ b-in))))
+       (l/have new-rest := (fn [e e-in] (new e (List/in-rest _ e-in))))
+       (l/if [change (= (core/config-entry? x) true)]
+         [(l/have done := (ih (+ k 1) store contig-rest ordered-rest new-rest))
+          (l/simp :at done)
+          (l/simp [change done])]
+         (l/if [asked (= (core/client-entry? x) true)]
+           [(l/have not-yet (not (<= (:request-id x) (get (:done store) (:client-id x) -1)))
+              :by [(l/rw [Int32/<=-by-value])
+                   (l/have h := (new x (by l/simp) asked))
+                   l/omega])
+            (l/have new-after
+              (l/forall [e :in rest]
+                (l/implies (= (core/client-entry? e) true)
+                  (< (l/int (get (:done (sm/apply-entry w/apply-command store x)) (:client-id e) -1))
+                     (l/int (:request-id e)))))
+              :by [(l/intro e e-in e-asked)
+                   (l/simp [sm/apply-entry sm/done? asked not-yet get-after-assoc])
+                   (l/if [same (= (:client-id x) (:client-id e))]
+                     [(l/simp [same])
+                      (l/obtain [i small at-i] := (mem-to-pos rest e e-in))
+                      (l/have later := (contig-rest i small))
+                      (l/rw [at-i] :at later)
+                      (l/exact (ordered x (by l/simp) e (List/in-rest _ e-in) asked e-asked same (by l/omega)))]
+                     [(l/simp [same])
+                      (l/exact (new-rest e e-in e-asked))])])
+            (l/have done := (ih (+ k 1) (sm/apply-entry w/apply-command store x) contig-rest ordered-rest new-after))
+            (l/simp :at done)
+            (l/simp [change done])
+            (l/simp [sm/apply-entry sm/done? asked not-yet])]
+           [(l/have same-done (= (:done (sm/apply-entry w/apply-command store x)) (:done store))
+              :by [(l/simp [sm/apply-entry asked])])
+            (l/have done := (ih (+ k 1) (sm/apply-entry w/apply-command store x) contig-rest ordered-rest
+                              (by (l/rw [same-done]) (l/exact new-rest))))
+            (l/simp :at done)
+            (l/simp [change done])
+            (l/simp [sm/apply-entry asked])]))])]}))
+
+(l/deflemma one-node-committed-most
+  "Some node's commit index is as high as any other's."
+  [[nodes [:vec Node]]]
+  (l/given [some-node (< 0 (l/len nodes))]
+    (l/exists [x :in nodes]
+      (l/forall [y :in nodes]
+        (<= (l/int (:commit-index (:disk y))) (l/int (:commit-index (:disk x))))))
+    {:proof
+   [(l/induction nodes :ih ih
+      [] (l/simp :at some-node)
+      [n & rest]
+      [(l/if [last (= (l/len rest) 0)]
+         [(l/rw [(Iff/forward List/length-eq-zero-iff last)])
+          (l/refine [n (by l/simp) ?_])
+          (l/simp)]
+         [(l/obtain [x x-in most] := (ih (by l/omega)))
+          (l/if [more (<= (l/int (:commit-index (:disk n))) (l/int (:commit-index (:disk x))))]
+            [(l/refine [x (List/in-rest _ x-in) ?_])
+             (l/intro y y-in)
+             (l/simp :only [List/mem-cons] :at y-in)
+             (l/obtain (or is-n in-rest) := y-in)
+             [(l/rw [is-n]) (l/exact more)]
+             [(l/exact (most y in-rest))]]
+            [(l/refine [n (by l/simp) ?_])
+             (l/intro y y-in)
+             (l/simp :only [List/mem-cons] :at y-in)
+             (l/obtain (or is-n in-rest) := y-in)
+             [(l/rw [is-n]) (l/exact (Int/le-refl _))]
+             [(l/have h := (most y in-rest)) l/omega]])])])]}))
+
+(l/deflemma in-order-is-checked
+  "requests-in-order? says it of the requests of a list as the invariant does."
+  [[xs [:vec Entry]]]
+  (l/given [ordered (in-order? xs)]
+    (= (s/requests-in-order? xs) true)
+    {:proof
+   [(l/simp :only [s/requests-in-order? List/every-iff-each])
+    (l/intro a a-in b b-in)
+    (l/have before := ((And/right ordered) a a-in b b-in))
+    (l/if [a-asked (= (core/client-entry? a) true)]
+      (l/if [b-asked (= (core/client-entry? b) true)]
+        (l/if [same (= (:client-id a) (:client-id b))]
+          (l/if [later (<= (:index b) (:index a))]
+            (l/simp [later])
+            [(l/have less (< (:request-id a) (:request-id b))
+               := (Iff/backward Int32/less-by-value
+                    (before a-asked b-asked same (by (l/rw [Int32/<=-by-value] :at later) l/omega))))
+             (l/simp [less])])
+          (l/simp [same]))
+        (l/simp [b-asked]))
+      (l/simp [a-asked]))]}))
+
+(l/deflemma a-node-follows
+  "A node whose log and store are a full log's, which up to its commit index is `full`,
+  follows the entries 1..top of `full`."
+  [[node Node] [own [:vec Entry]] [full [:vec Entry]] [top :i32]]
+  (l/given [
+    contig (lm/contig-from? 0 full)
+    ordered (in-order? full)
+    top-in (< (l/nat (l/int top)) (l/len full))
+    real (<= 0 (l/int (:commit-index (:mem node))))
+    below (<= (l/int (:commit-index (:mem node))) (l/int top))
+    own-contig (lm/contig-from? 0 own)
+    log-is (= (:log (:mem node)) (List/drop (l/nat (l/int (:snapshot-index (:mem node)))) own))
+    agree (cm/agree-to? own full (l/nat (l/int (:commit-index (:mem node)))))
+    store-is (= (sm/committed-store (:mem node) w/apply-command)
+                (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:mem node)))) 1) own))))]
+    (= (s/follows? node (List/drop 1 (List/take (+ (l/nat (l/int top)) 1) full)) w/apply-command) true)
+    {:proof
+   [(l/have start
+      (= (List/take (l/nat (l/int (:commit-index (:mem node))))
+                    (List/drop 1 (List/take (+ (l/nat (l/int top)) 1) full)))
+         (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:mem node)))) 1) full)))
+      :by [(l/rw [List/drop-of-take List/drop-of-take List/take-of-take])
+           (l/have less (= (min (l/nat (l/int (:commit-index (:mem node)))) (- (+ (l/nat (l/int top)) 1) 1))
+                           (- (+ (l/nat (l/int (:commit-index (:mem node)))) 1) 1)) :by [l/omega])
+           (l/rw [less])])
+    (l/have store
+      (= (:contents (sm/committed-store (:mem node) w/apply-command))
+         (s/commands-done (List/take (l/nat (l/int (:commit-index (:mem node))))
+                                     (List/drop 1 (List/take (+ (l/nat (l/int top)) 1) full)))
+                          w/apply-command))
+      :by [(l/rw [start store-is (cm/take-eq-of-agree _ _ _ agree)])
+           (l/unfold s/store-after s/commands-done)
+           (l/exact (nothing-is-skipped _ 1 (core/empty-store)
+                      (lm/drop-contig _ 1 (cm/take-contig-from0 full _ contig))
+                      (fn [a a-in b b-in]
+                        ((And/right ordered) a (List/in-take-is-in (List/in-drop-is-in a-in))
+                                             b (List/in-take-is-in (List/in-drop-is-in b-in))))
+                      (fn [e e-in asked]
+                        (by (l/have real := (client-entry-spec e asked))
+                            (l/simp [core/empty-store get])
+                            l/omega))))])
+    (l/simp :only [s/follows? store List/every-iff-each Bool/and-is-true Bool/or-is-true
+             decide-eq-true-eq])
+    (l/rw [(if-holds ?_)])
+    [(l/rw [(if-holds ?_)])
+     [(l/simp)]
+     [(l/intro e e-in)
+      (l/rw [log-is] :at e-in)
+      (l/obtain [e-real e-small at-e] := (contig-pos-of own e own-contig (List/in-drop-is-in e-in)))
+      (l/if [zero (<= (:index e) 0)]
+        (l/simp [zero])
+        (l/if [later (< (:commit-index (:mem node)) (:index e))]
+          (l/simp [zero later])
+          [(l/rw [(if-fails zero) (if-fails later) decide-eq-true-eq cm/nth-drop (<- Int32/value-as-position)])
+           (l/rw [Int32/<=-by-value] :at zero)
+           (l/rw [Int32/less-by-value] :at later)
+           (l/obtain [_ _ same] := agree)
+           (l/have there := (same (l/nat (l/int (:index e))) (by l/omega)))
+           (l/simp :at zero)
+           (l/have place (= (+ 1 (l/nat (l/int (- (:index e) 1)))) (l/nat (l/int (:index e))))
+             :by [(l/have one-less (= (l/int (- (:index e) 1)) (- (l/int (:index e)) 1))
+                    :by [(l/have high := (Int32/value-below (:index e)))
+                         (l/simp [Int32/difference-by-value Int/signed-mod-is])
+                         l/omega])
+                  (l/rw [one-less])
+                  l/omega])
+           (l/rw [place List/nth-by-lookup (List/lookup-after-take (by l/omega)) (<- List/nth-by-lookup)
+                  (<- there) at-e])
+           (l/simp)]))]]
+    [(l/have size (= (l/len (List/drop 1 (List/take (+ (l/nat (l/int top)) 1) full))) (l/nat (l/int top)))
+       :by [(l/rw [List/length-drop List/length-take]) l/omega])
+     (l/have small := (Int32/value-below top))
+     (l/rw [size Int32/<=-by-value (Int32/value-of-count (by l/omega))])
+     l/omega]]}))
+
+(l/deflemma every-command-once-of
+  "Under the cluster and commit invariants the history is the committed start of the log
+  of a node that has committed most."
+  [[ids [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [L [:fn :i32 [:vec Entry]]]]
+  (l/given [
+    distinct (l/nodup? ids)
+    inv (ss/cluster-inv? ids nodes)
+    commit (cm/commit-inv? ids nodes G L)
+    ordered (ghosts-in-order? G)]
+    (l/exists [history [:vec Entry]]
+      (and (l/forall [i :nat]
+             (l/implies (< i (l/len history)) (= (l/int (:index (nth history i))) (+ i 1))))
+           (= (s/requests-in-order? history) true)
+           (= (s/all-follow? nodes history w/apply-command) true)))
+    {:proof
+   [(l/if [empty (= (l/len nodes) 0)]
+      [(l/refine [[] (by l/simp) (by (l/simp [s/requests-in-order?])) ?_])
+       (l/rw [(Iff/forward List/length-eq-zero-iff empty)])
+       (l/simp [s/all-follow?])]
+      [(l/have stores := (cm/stores-of ids nodes G L inv commit))
+       (l/obtain [x x-in most] := (one-node-committed-most nodes (by l/omega)))
+       (l/obtain [ghost _ _ chains _ _ _ complete _ _ _ commit-oks _ snaps _] := commit)
+       (l/have x-chain := (And/left (And/left chains x x-in)))
+       (l/obtain [x-contig _ _ _ _ _ _] := (snaps x x-in))
+       (l/have x-ordered := (chain-in-order G (L (:id (:disk x))) x-contig ordered x-chain))
+       (l/have x-ok := (commit-oks x x-in))
+       (l/obtain [x-real [_ _ _ _ [x-small _ _] _]] := (commit-oks x x-in))
+       (l/refine [(List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk x)))) 1) (L (:id (:disk x)))))
+                  ?_ ?_ ?_])
+       [(l/intro i small)
+        (l/have at-i := (lm/drop-contig _ 1 (cm/take-contig-from0 (L (:id (:disk x))) _ x-contig) i small))
+        (l/rw [at-i])
+        l/omega]
+       [(l/apply in-order-is-checked)
+        (l/refine [(fn [a a-in] ((And/left x-ordered) a (List/in-take-is-in (List/in-drop-is-in a-in))))
+                   (fn [a a-in b b-in] ((And/right x-ordered) a (List/in-take-is-in (List/in-drop-is-in a-in))
+                                                              b (List/in-take-is-in (List/in-drop-is-in b-in))))])]
+       [(l/simp :only [s/all-follow? List/every-iff-each])
+        (l/intro y y-in)
+        (l/obtain [[y-mem _] _ _ _] := (And/right inv y y-in))
+        (l/obtain [y-contig _ _ _ y-log _ _] := (snaps y y-in))
+        (l/have y-ok := (commit-oks y y-in))
+        (l/have store := (stores y y-in))
+        (l/have agree := (cm/commits-meet nodes ids G L _ _ _ _ _ _ distinct ghost chains complete
+                           (And/left (And/left chains y y-in)) x-chain y-ok x-ok (most y y-in)))
+        (l/exact (a-node-follows y (L (:id (:disk y))) (L (:id (:disk x))) (:commit-index (:disk x))
+                   x-contig x-ordered x-small
+                   (by (l/rw [y-mem]) (l/exact (And/left y-ok)))
+                   (by (l/rw [y-mem]) (l/exact (most y y-in)))
+                   y-contig
+                   (by (l/rw [y-mem]) (l/exact y-log))
+                   (by (l/rw [y-mem]) (l/exact agree))
+                   (by (l/rw [store y-mem]))))]])]}))
+
+(l/defthm cluster-does-every-command-once
+  "Every node of the real raft.server has the store that one history of commands makes,
+  each command done once: entries 1, 2, 3 and so on, in which a request of a client is
+  once and in the order the client asked, however often it sent it and whoever led. A
+  node may be behind, never different."
+  (s/every-command-once false w/apply-command)
+  {:proof
+   [(l/intro ids actions ok short)
+    (l/obtain [distinct real] := (ss/ids-ok-spec ids ok))
+    (l/obtain [inv [G L commit ordered]] :=
+      (run-cluster-requests _ ids actions distinct real (by (l/simp :using short))))
+    (l/exact (every-command-once-of ids _ G L distinct inv commit ordered))]})
+
+(l/defmutant a-request-is-taken-again
+  "A leader puts a request in its log each time the client sends it."
+  core/new-client-request?
+  {(> request-id (last-request state client-id)) true}
+  {:noticed-by [cluster-does-every-command-once]})
+
+(l/defmutant a-snapshot-forgets-commands
+  "The snapshot keeps the old store, without the commands whose entries it replaces."
+  core/compact!
+  {(reduce apply-entry (:snapshot-store state) commands) (:snapshot-store state)}
+  {:noticed-by [cluster-does-every-command-once]})

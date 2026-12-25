@@ -1,0 +1,160 @@
+;; Many small calls: jank does each one, and Lean proves that the model gives the same value.
+(ns same-as-jank
+  "Clojure's functions on small values: what jank gives for each call is what the model gives."
+  (:require [clojure.string :as str]
+            [jank2lean :as l]
+            [jank2lean.runtime :as rt]))
+
+(defn plain
+  "A seq as the vector that a statement can hold."
+  [v]
+  (if (sequential? v) (mapv plain v) v))
+
+(defmacro defsame
+  "The theorem `nm`: each of `calls`, which give a `type`, has in the model the value that jank gives it."
+  [nm type & calls]
+  (let [names (map (fn [i] (symbol (str (name nm) "-" i))) (range (count calls)))]
+    `(do ~@(mapcat (fn [n call]
+                     [`(defn ~n [] ~call)
+                      ;; Proofs know a function by its source, and this one is in no file.
+                      `(rt/register-macro-def! ~(str *ns* "/" n) ~(pr-str `(~'defn ~n [] ~call)))
+                      `(l/defschema ~n [] ~type)])
+                   names calls)
+         (l/defthm ~nm []
+           (~'and ~@(map (fn [n call] `(~'= (~n) ~(plain (eval call)))) names calls))
+           {:proof [(l/refine [~@(map (fn [_] `l/?_) calls)])
+                    (l/all-goals (l/first-of [l/decide-kernel] [(l/simp [~@names])]))]}))))
+
+(defsame numbers :i32
+  (quot 7 -2) (quot -7 2) (rem 7 -2) (rem -7 2) (mod 7 -2) (mod -7 2) (mod -7 -2) (mod 6 -2)
+  (+ 1 2 3) (- 10 1 2) (- 5) (* 2 3 4) (+) (*)
+  (+ 2147483647 1) (* 65536 65536) (- -2147483648)
+  (max 1 3 5) (max 5 3 1) (max 7) (min 4 3 2) (min 2 3 4) (bit-and 12 10) (bit-or 12 10) (bit-xor 12 10) (bit-not 5)
+  (bit-and 15 14 4) (bit-or 1 2 4) (bit-xor 1 3 7))
+
+(defsame exact-numbers :i64
+  (+' 2147483647 1) (*' 65536 65536))
+
+(defsame branches :i32
+  (if 0 1 2) (and 1 2) (cond false 1 :else 2) (case 5 1 2 3) (case 1 1 2 3) (case :b (:a :b) 2 3)
+  (if-let [x (first [])] 1 2) (if-let [x (first [0])] 1 2))
+
+(defsame taken-apart :i32
+  (let [[a b] [1 2]] b) (let [[a & more] [1 2 3]] (first more)) (let [{:keys [a b]} {:a 1 :b 2}] b)
+  (last [1 2]) (second [1 2]) (peek [1 2]) (first (rest [1 2])) (nth [1 2] 5 7) (nth [1 2] 1 7))
+
+(defsame folds :i32
+  (reduce (fn [a x] (- a x)) 10 [1 2]) (reduce (fn [a x] (- a x)) [10 1 2]) (reduce max [3 9 2])
+  (reduce + 5 []) (reduce + [1 2 3]) (reduce - [10 2 3]) (apply + [1 2 3]) (apply * [2 3 4]))
+
+(defsame looked-up :i32
+  (get {:a 1 :b 2} :b) (get {:a 1} :b 7) (get {:a 1} :a 7) (:b {:a 1} 7) (:a {:a 1} 7)
+  (get (assoc {:a 1} :b 2 :a 3) :a) (get (assoc {:a 1} :b 2 :a 3) :b)
+  (get (dissoc {:a 1 :b 2} :a :b) :b 9) (get (dissoc {:a 1 :b 2} :a :c) :b 9) (get (dissoc {:a 1 :b 2}) :b 9)
+  (get (into {:a 1 :b 5} {:a 2}) :a) (get (into {:a 1 :b 5} {:a 2}) :b) (get (update {:a 1} :a inc) :a)
+  (get {1 10 2 20} 2) (get {"a" 1} "a") (get {[1 2] 5} [1 2]))
+
+(defsame counted :nat
+  (count "abc") (count "") (count {:a 1 :b 2}) (count [1 2]) (count (rest [])) (count (take -1 [1 2]))
+  (count #{1 2}) (count (conj #{1} 1 2)) (count (conj #{1} 1)) (count (set [1 1 2])) (count (distinct [1 1 2]))
+  (count (assoc {:a 1} :a 2)) (count (dissoc {:a 1 :b 2} :a)) (count (range 3 1)) (count (keys {:a 1 :b 2})))
+
+(defsame collections [:vec :i32]
+  (conj [1] 2 3) (conj '(1) 2 3) (conj [] 1) (conj nil 1) (cons 1 [2 3]) (cons 1 nil)
+  (concat [1] [2] [3]) (concat [1]) (into [1] [2 3]) (into '(1) [2 3]) (into [] '(1 2))
+  (mapv + [1 2] [10 20]) (mapv - [1 2] [10 20 30]) (map max [1 5] [3 2]) (map second [[1 2] [3 4]])
+  (take 2 [1 2 3]) (take 5 [1 2 3]) (take -1 [1 2]) (drop 2 [1 2 3]) (drop -1 [1 2])
+  (take-while pos? [1 2 -1 3]) (filter even? [1 2 3 4 -2]) (filter odd? [1 2 -3]) (remove even? [1 2 3])
+  (keep (fn [x] (when (> x 1) x)) [1 2 3]) (mapcat (fn [x] [x 0]) [1 2])
+  (reverse [1 2 3]) (distinct [1 2 1 3 2]) (rest []) (rest [1 2]) (next [1 2])
+  (vals {:a 1 :b 2}) (vals (assoc {:a 1 :b 2} :a 3)))
+
+(defsame ranges [:vec :i64]
+  (range 3) (range 1 3) (range 3 1) (range -2 1))
+
+(defsame compared :bool
+  (< 1 2 3) (< 1 3 2) (< 1 2 2) (<= 1 1 0) (> 3 2 2) (>= 3 2 3) (= 1 1 2) (not= 1 1 2) (not= 1 2 1)
+  (= "a" "a") (= '(1) [1]) (= {:a 1 :b 2} {:b 2 :a 1}) (= :a :b)
+  (< (compare "a" "b") 0) (> (compare "abc" "ab") 0) (= 0 (compare "a" "a")) (neg? (compare 1 2)))
+
+(defsame asked :bool
+  (zero? 0) (neg? 0) (pos? 1) (even? 4) (odd? 4) (even? -3) (odd? -3) (even? 0) (empty? []) (empty? [nil]) (empty? "")
+  (contains? #{1 2} 1) (contains? #{1 2} 3) (contains? {:a 1} :b) (contains? {:a nil} :a)
+  (every? pos? []) (every? pos? [1 -1]) (not-any? even? [1 3])
+  (boolean (some even? [1 3])) (boolean (some even? [1 4])) (boolean (some pos? [])) (boolean (seq []))
+  (str/starts-with? "abc" "") (str/starts-with? "abc" "bc") (str/ends-with? "abc" "bc")
+  (str/blank? " ") (str/blank? ""))
+
+(defsame texts :string
+  (str) (str nil) (str "a" nil) (str nil "a") (str "a" 1 nil :k) (str :a/b) (str -12) (str true) (str \a)
+  (subs "hello" 1) (subs "hello" 1 3) (str/join ["a" "b"]) (str/join "," ["a" "b"]) (apply str ["a" "b"])
+  (name :a/b) (name :a) (name "x") (pr-str :x) (pr-str 5))
+
+(defsame pieces [:vec :string]
+  (str/split "a,b,c" #",") (str/split "a,b,," #",") (str/split "a.b" #"\.") (str/split "," #",") (str/split "" #",")
+  (str/split ",a" #",") (str/split "a" #",") (str/split-lines "a\nb\n") (str/split-lines "a\r\nb")
+  (str/split-lines "\n") (str/split-lines "") (str/split-lines "\n\na\r"))
+
+;; What a statement says is translated by itself, not as code is.
+
+(defmacro defsaid
+  "The theorem `nm`: a statement gives each of `calls` the value that jank gives it."
+  [nm & calls]
+  `(l/defthm ~nm []
+     (~'and ~@(map (fn [call] `(~'= ~call ~(plain (eval call)))) calls))
+     {:proof [(l/refine [~@(map (fn [_] `l/?_) calls)])
+              (l/all-goals (l/first-of [l/decide-kernel] [l/simp]))]}))
+
+(defsaid said-numbers
+  (quot 7 2) (quot -7 2) (mod 7 -2) (mod -7 2) (mod -7 -2) (- 10 1 2) (- 2 3) (- 5) (* 2 3 4) (+) (*)
+  (+ 2147483647 1) (* 65536 65536) (- -2147483648) (* 2 (quot -7 2)) (max 1 3 5) (max 5 3 1) (max 7) (min 4 3 2) (min 2 3 4)
+  (bit-and 15 14 4) (bit-or 1 2 4) (bit-xor 1 3 7))
+
+(defsaid said-lookups
+  (get {:a 1 :b 2} :b) (get {:a 1} :b 7) (:a {:a 1} 7) (get (assoc {:a 1} :b 2 :a 3) :a)
+  (get (dissoc {:a 1 :b 2} :a :b) :b 9) (get {"a" 1} "a") (last [1 2]) (second [1 2])
+  (nth [1 2] 5 7) (nth [1 2] 1 7) (reduce - [10 2 3]) (apply + [1 2 3]))
+
+(defsaid said-collections
+  (conj [1] 2 3) (cons 1 [2 3]) (concat [1] [2] [3]) (into [1] [2 3]) (take 5 [1 2 3]) (take -1 [1 2])
+  (drop 2 [1 2 3]) (drop -1 [1 2]) (filter even? [1 2 3 4 -2]) (filter odd? [1 2 -3]) (remove even? [1 2 3])
+  (reverse [1 2 3]) (rest []) (rest [1 2]) (count (rest [])) (count "abc") (count (dissoc {:a 1 :b 2} :a)))
+
+(defsaid said-questions
+  (< 1 2 3) (< 1 3 2) (< 1 2 2) (<= 1 1 0) (> 3 2 2) (>= 3 2 3) (= 1 1 2) (not= 1 1 2) (not= 1 2 1) (empty? []) (empty? "")
+  (contains? #{1 2} 1) (contains? {:a 1} :b) (every? pos? []) (not-any? even? [1 3]) (boolean (some even? [1 4]))
+  (str/starts-with? "abc" "bc") (str/ends-with? "abc" "bc") (str/blank? " ") (< (compare "a" "b") 0))
+
+(defsaid said-texts
+  (str) (str nil) (str "a" nil) (str "a" 1 nil :k) (str -12) (subs "hello" 1) (subs "hello" 1 3))
+
+;; An argument that the model knows nothing of isn't left out: the model is refused.
+(defn two-part-keyword [ns-str nm] (keyword ns-str nm))
+(l/defschema two-part-keyword [[ns-str :string] [nm :string]] :keyword)
+(l/defthm the-second-part-counts []
+  (= (two-part-keyword "a" "b") (two-part-keyword "a" "c"))
+  {:expect :soundness :proof [(l/simp [two-part-keyword])]})
+(l/defthm so-it-does-in-a-statement []
+  (= (keyword "a" "b") (keyword "a" "c"))
+  {:expect :soundness :proof [l/decide-kernel]})
+(defn at-most [text] (str/split text #"," 2))
+(l/defschema at-most [[text :string]] [:vec :string])
+(l/defthm a-limit-counts []
+  (= (at-most "a,b,c") ["a" "b" "c"])
+  {:expect :soundness :proof [l/decide-kernel]})
+(defn by-spaces [text] (str/split text #"\s+"))
+(l/defschema by-spaces [[text :string]] [:vec :string])
+(l/defthm a-pattern-isn-t-text []
+  (= (by-spaces "a b") ["a b"])
+  {:expect :soundness :proof [l/decide-kernel]})
+
+(defn all-but-the-last [xs] (butlast xs))
+(l/defschema all-but-the-last [[xs [:vec :i64]]] [:vec :i64])
+(l/defthm butlast-has-no-model [[xs [:vec :i64]]]
+  (= (all-but-the-last xs) xs)
+  {:expect :unsupported})
+(defn downwards [xs] (sort > xs))
+(l/defschema downwards [[xs [:vec :i32]]] [:vec :i32])
+(l/defthm the-order-counts []
+  (= (downwards [1 2]) [1 2])
+  {:expect :soundness :proof [l/decide-kernel]})

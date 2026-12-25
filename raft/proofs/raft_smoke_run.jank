@@ -1,0 +1,61 @@
+(ns raft-smoke-run
+  (:require [raft.cluster :as raft]
+            [raft.core :as core]
+            [raft.client :as client]
+            [raft.sm :as sm]
+            [raft.storage :as storage]))
+
+(defn show [label value]
+  (println label value))
+
+(defn every-command
+  "A store that keeps every command."
+  [commands command]
+  (conj (or commands []) command))
+
+(let [c0 (raft/new-cluster [1 2 3])
+      c1 (raft/elect! c0 1)
+      l1 (raft/leaders c1)
+      c2 (raft/replicate! c1 :set-a)
+      c3 (raft/replicate! c2 :set-b)
+      c4 (assoc c3 :down [1])
+      c5 (raft/elect! c4 2)
+      l2 (raft/leaders c5)]
+  (show "raft-leaders-1:" l1)
+  (show "raft-log-1:" (raft/log-commands c3 1))
+  (show "raft-log-2:" (raft/log-commands c3 2))
+  (show "raft-log-3:" (raft/log-commands c3 3))
+  (show "raft-committed-2:" (raft/committed-commands c3 2))
+  (show "raft-leaders-failover:" l2)
+  (show "raft-log-2-after-failover:" (raft/log-commands c5 2))
+  (show "raft-term-2-after-failover:" (:current-term (raft/node c5 2)))
+  (show "raft-roles-failover:" (map (fn [id] [id (:role (raft/node c5 id))]) [1 2 3]))
+  (show "raft-votes-2:" (:votes (raft/node c5 2)))
+  (show "raft-term-3:" (:current-term (raft/node c5 3)))
+  (show "raft-messages:" (count (:messages c5)))
+  (show "raft-node2-log:" (:log (raft/node c5 2)))
+  (show "raft-node3-log:" (:log (raft/node c5 3)))
+  (show "raft-node3-voted:" (:voted-for (raft/node c5 3)))
+  (let [dir (str "/tmp/raft-smoke-" (cpp/jank.runtime.current_time))
+        init (core/new-state 2 [1 2 3])
+        _ (storage/save! (storage/open! dir init) (client/state c5 2))
+        saved (storage/state (storage/open! dir init))]
+    (show "raft-persisted-commands:"
+          {:term (:current-term saved)
+           :commit-index (:commit-index saved)
+           :commands (:contents (sm/committed-store saved every-command))})
+    (show "raft-persisted-term:" (:current-term saved))
+  (let [commit (:commit-index (raft/node c3 1))
+        nodes (into {} (map (fn [[id s]]
+                              [id (sm/compact! s commit every-command)])
+                            (:nodes c3)))]
+    (show "raft-compacted-commit:" commit)
+    (show "raft-compacted-logs:"
+          (map (fn [[id s]] [id (map :index (:log s))]) nodes))
+    (show "raft-snapshot-stores:"
+          (map (fn [[id s]] [id (:contents (:snapshot-store s))]) nodes))
+    (let [n1 (core/add-peer (get nodes 1) 4)
+          n1 (core/remove-peer n1 3)]
+      (show "raft-membership-add:" (:peers n1))
+      (show "raft-membership-quorum:" (core/quorum (:peers n1)))
+      (show "raft-membership-after-remove:" (:peers (core/remove-peer n1 4)))))))

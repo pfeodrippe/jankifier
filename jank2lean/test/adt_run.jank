@@ -1,0 +1,178 @@
+(ns adt-run
+  "Section 26: User-defined recursive inductive datatypes (`l/defdata` & `l/match`)
+  that execute natively in live jank AND compile to Lean 4 `inductive` types
+  with automatic structural termination and `l/induction` proofs."
+  (:require [jank2lean :as l]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Recursive Arithmetic Expressions + Verified Constant-Folding Optimizer
+;; ---------------------------------------------------------------------------
+
+(l/defdata ArithExpr
+  [:lit [n :nat]]
+  [:add [l ArithExpr] [r ArithExpr]]
+  [:mul [l ArithExpr] [r ArithExpr]])
+
+(defn eval-arith [e]
+  (l/match e
+    [:lit [n] n]
+    [:add [l r] (+ (eval-arith l) (eval-arith r))]
+    [:mul [l r] (* (eval-arith l) (eval-arith r))]))
+(l/defschema eval-arith [[e ArithExpr]] :nat)
+
+(defn opt-arith [e]
+  (l/match e
+    [:lit [n] (lit n)]
+    [:add [l r]
+      (let [ol (opt-arith l)
+            or_ (opt-arith r)]
+        (l/match ol
+          [:lit [n] (if (= n 0) or_ (add (lit n) or_))]
+          [:_ (add ol or_)]))]
+    [:mul [l r]
+      (let [ol (opt-arith l)
+            or_ (opt-arith r)]
+        (l/match ol
+          [:lit [n] (cond (= n 0) (lit 0) (= n 1) or_ :else (mul (lit n) or_))]
+          [:_ (mul ol or_)]))]))
+(l/defschema opt-arith [[e ArithExpr]] ArithExpr)
+
+(l/defthm adt-opt-arith-sound
+  "Constant-folding `opt-arith` preserves semantics for ALL recursive `ArithExpr` trees."
+  [[e ArithExpr]]
+  (= (eval-arith (opt-arith e)) (eval-arith e))
+  {:proof
+   [(l/induction e :ih [ihl ihr]
+      (:lit n) (l/simp [opt-arith eval-arith])
+      (:add l r)
+      [(l/simp [opt-arith eval-arith])
+       (l/split)
+       [(l/split)
+        [(l/simp-all eval-arith)]
+        [(l/simp-all eval-arith)]]
+       [(l/simp-all eval-arith)]]
+      (:mul l r)
+      [(l/simp [opt-arith eval-arith])
+       (l/split)
+       [(l/split)
+        [(l/simp-all eval-arith) l/grind]
+        [(l/split)
+         [(l/simp-all eval-arith) l/grind]
+         [(l/simp-all eval-arith)]]]
+       [(l/simp-all eval-arith)]])]} )
+
+;; Negative non-vacuity mutant: replacing (* 1 x) with (lit 0) breaks soundness!
+(defn mutant-bad-opt [e]
+  (l/match e
+    [:lit [n] (lit n)]
+    [:add [l r] (add (mutant-bad-opt l) (mutant-bad-opt r))]
+    [:mul [l r] (lit 0)]))
+(l/defschema mutant-bad-opt [[e ArithExpr]] ArithExpr)
+
+(l/defthm adt-mutant-bad-opt-fails
+  "NEGATIVE MUTANT: collapsing multiplication to 0 breaks semantic preservation."
+  [[e ArithExpr]]
+  (= (eval-arith (mutant-bad-opt e)) (eval-arith e))
+  {:proof
+   [(l/induction e :ih [ihl ihr]
+      (:lit n) (l/simp [mutant-bad-opt eval-arith])
+      (:add l r) (l/simp [mutant-bad-opt eval-arith ihl ihr])
+      (:mul l r) (l/simp [mutant-bad-opt eval-arith]))]})
+
+;; ---------------------------------------------------------------------------
+;; 2. Recursive Binary Trees: Mirror Involution & Size/Sum Preservation
+;; ---------------------------------------------------------------------------
+
+(l/defdata NatTree
+  [:leaf]
+  [:node [v :nat] [l NatTree] [r NatTree]])
+
+(defn tree-mirror [t]
+  (l/match t
+    [:leaf (leaf)]
+    [:node [v l r] (node v (tree-mirror r) (tree-mirror l))]))
+(l/defschema tree-mirror [[t NatTree]] NatTree)
+
+(defn tree-size [t]
+  (l/match t
+    [:leaf 0]
+    [:node [v l r] (+ 1 (+ (tree-size l) (tree-size r)))]))
+(l/defschema tree-size [[t NatTree]] :nat)
+
+(defn tree-sum [t]
+  (l/match t
+    [:leaf 0]
+    [:node [v l r] (+ v (+ (tree-sum l) (tree-sum r)))]))
+(l/defschema tree-sum [[t NatTree]] :nat)
+
+(l/defthm adt-tree-mirror-involutive
+  "Mirroring any binary tree twice returns the exact original tree."
+  [[t NatTree]]
+  (= (tree-mirror (tree-mirror t)) t)
+  {:proof
+   [(l/induction t :ih [ihl ihr]
+      :leaf (l/simp [tree-mirror])
+      (:node v l r) (l/simp [tree-mirror ihl ihr]))]})
+
+(l/defthm adt-tree-mirror-preserves-size-and-sum
+  "Mirroring any binary tree preserves both its node count and sum of values."
+  [[t NatTree]]
+  (and (= (tree-size (tree-mirror t)) (tree-size t))
+       (= (tree-sum (tree-mirror t)) (tree-sum t)))
+  {:proof
+   [(l/induction t :ih [ihl ihr]
+      :leaf (l/simp [tree-mirror tree-size tree-sum])
+      (:node v l r)
+      [(l/simp [tree-mirror tree-size tree-sum])
+       l/omega])]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Recursive Linked List ADT: Append Associativity & Length
+;; ---------------------------------------------------------------------------
+
+(l/defdata NatList
+  [:nl-nil]
+  [:nl-cons [hd :nat] [tl NatList]])
+
+(defn nl-append [xs ys]
+  (l/match xs
+    [:nl-nil ys]
+    [:nl-cons [h t] (nl-cons h (nl-append t ys))]))
+(l/defschema nl-append [[xs NatList] [ys NatList]] NatList)
+
+(defn nl-len [xs]
+  (l/match xs
+    [:nl-nil 0]
+    [:nl-cons [_ t] (+ 1 (nl-len t))]))
+(l/defschema nl-len [[xs NatList]] :nat)
+
+(l/defthm adt-nlist-append-assoc-and-len
+  "Custom recursive `NatList` append is associative and additive on length."
+  [[xs NatList] [ys NatList] [zs NatList]]
+  (and (= (nl-append (nl-append xs ys) zs) (nl-append xs (nl-append ys zs)))
+       (= (nl-len (nl-append xs ys)) (+ (nl-len xs) (nl-len ys))))
+  {:proof
+   [(l/induction xs :ih ih
+      :nl-nil (l/simp [nl-append nl-len])
+      (:nl-cons h t)
+      [(l/simp [nl-append nl-len ih])
+       l/omega])]})
+
+;; Live jank execution conformance check
+(let [e (add (lit 0) (mul (lit 1) (add (lit 3) (lit 4))))
+      t (node 10 (node 3 (leaf) (leaf)) (node 7 (leaf) (leaf)))
+      xs (nl-cons 1 (nl-cons 2 (nl-nil)))
+      ys (nl-cons 3 (nl-nil))]
+  (println "adt-live-exec:"
+           (and (= (eval-arith e) 7)
+                (= (eval-arith (opt-arith e)) 7)
+                (= (tree-size (tree-mirror t)) 3)
+                (= (tree-sum (tree-mirror t)) 20)
+                (= (tree-mirror (tree-mirror t)) t)
+                (= (nl-len (nl-append xs ys)) 3))))
+
+(println "adt-opt-arith-sound:" (:status (l/check! adt-opt-arith-sound)))
+(println "adt-mutant-bad-opt-fails:" (:status (l/check! adt-mutant-bad-opt-fails)))
+(println "adt-tree-mirror-involutive:" (:status (l/check! adt-tree-mirror-involutive)))
+(println "adt-tree-mirror-preserves-size-and-sum:" (:status (l/check! adt-tree-mirror-preserves-size-and-sum)))
+(println "adt-nlist-append-assoc-and-len:" (:status (l/check! adt-nlist-append-assoc-and-len)))

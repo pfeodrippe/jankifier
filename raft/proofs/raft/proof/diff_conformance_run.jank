@@ -1,0 +1,123 @@
+(ns raft.proof.diff-conformance-run
+  "Track A3: Automated Differential Conformance Testing of the jank2lean Translator.
+  Executes live jank functions across raft.core, raft.ops, raft.protocol,
+  raft.sm, raft.linearizable, raft.metrics, raft.bin, and raft.cli on concrete
+  edge-case inputs, captures the exact runtime return value, and proves in Lean 4 that the translated Lean model computes the identical value.
+  Any silent semantic divergence between live jank and the Lean model fails this check."
+  (:require [jank2lean :as l]
+            [raft.core :as core]
+            [raft.ops :as ops]
+            [raft.protocol :as protocol]
+            [raft.sm :as sm]
+            [raft.linearizable :as lin]
+            [raft.metrics :as metrics]
+            [raft.cli :as cli]
+            [raft.wire :as wire]
+            [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.bin :as bin]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]
+            [raft.proof.model]
+            [raft.proof.bytes]
+            [raft.proof.transport-safety]
+            [raft.proof.ops-safety]
+            [raft.proof.prod-features-safety]
+            [raft.proof.perf-bounds]
+            [raft.proof.server-ext-safety]
+            [raft.proof.aux-safety]
+            [raft.proof.cpp-safety]))
+
+;; Helper: run a live jank computation returning a scalar/bool/keyword/vec of ints,
+;; then prove in Lean 4 that the translated model expression equals that exact value.
+(defn check-diff! [label runtime-val lean-expr]
+  (let [r (l/prove-theorem! (list '= lean-expr runtime-val) l/auto)]
+    (when (not= (:status r) :ok)
+      (println "DIFF-MISMATCH" label "runtime=" runtime-val "status=" (:status r)
+               "diag=" (mapv :message (take 2 (:diagnostics r)))))
+    (= (:status r) :ok)))
+
+(let [;; 1. raft.core edge cases
+      s0 (core/new-state 1 [1 2 3])
+      s1 (core/start-election s0)
+      s2 (core/handle-vote-response s1 {:type :request-vote-response :term 1 :from 2 :to 1 :granted true})
+      s3 (core/append-command s2 42)
+      ;; Stale follower merge & conflict overwrite
+      e0 (core/entry 0 0 0)
+      e1 (core/entry 1 1 10)
+      e2 (core/entry 1 2 20)
+      e2-conflict (core/entry 2 2 99)
+      ;; 3. raft.ops TimeoutNow, learners, 64-bit index
+      s-nonmem (core/new-state 9 [1 2 3])
+      ;; 4. raft.protocol PreVote & ReadIndex
+      pv0 (protocol/start-pre-vote s0)
+      ;; 5. raft.sm KV encoding
+      kv-cmd (sm/encode-put 3 99)
+      kv-m (sm/apply-kv-cmd (sm/empty-kv) kv-cmd)
+
+      cases
+      [;; raft.core
+       ["core-quorum-3" (core/quorum [1 2 3]) '(core/quorum [1 2 3])]
+       ["core-quorum-5" (core/quorum [1 2 3 4 5]) '(core/quorum [1 2 3 4 5])]
+       ["core-start-election-term" (:current-term s1) '(:current-term (core/start-election (core/new-state 1 [1 2 3])))]
+       ["core-start-election-voted" (:voted-for s1) '(:voted-for (core/start-election (core/new-state 1 [1 2 3])))]
+       ["core-leader-role" (:role s2) '(:role (core/handle-vote-response (core/start-election (core/new-state 1 [1 2 3]))
+                                                {:type :request-vote-response :term 1 :from 2 :to 1 :granted true}))]
+       ["core-append-last-index" (core/last-index (:log s3))
+        '(core/last-index (:log (core/append-command
+                                  (core/handle-vote-response (core/start-election (core/new-state 1 [1 2 3]))
+                                    {:type :request-vote-response :term 1 :from 2 :to 1 :granted true})
+                                  42)))]
+       ["core-merge-conflict-cmd" (:command (core/entry-at (core/merge-log [e0 e1 e2] [e2-conflict]) 2))
+        '(:command (core/entry-at (core/merge-log [(core/entry 0 0 0) (core/entry 1 1 10) (core/entry 1 2 20)]
+                                                  [(core/entry 2 2 99)]) 2))]
+       ["core-up-to-date-higher-term" (core/up-to-date? s0 0 2)
+        '(core/up-to-date? (core/new-state 1 [1 2 3]) 0 2)]
+       ;; raft.ops
+       ["ops-next-index-64-cross-i32" (ops/next-index-64 2147483647) '(ops/next-index-64 2147483647)]
+       ["ops-timeout-now-nonmember-role" (:role (ops/handle-timeout-now s-nonmem {:type :timeout-now :term 1 :from 1 :to 9}))
+        '(:role (ops/handle-timeout-now (core/new-state 9 [1 2 3]) {:type :timeout-now :term 1 :from 1 :to 9}))]
+       ["ops-timeout-now-member-term" (:current-term (ops/handle-timeout-now s0 {:type :timeout-now :term 0 :from 2 :to 1}))
+        '(:current-term (ops/handle-timeout-now (core/new-state 1 [1 2 3]) {:type :timeout-now :term 0 :from 2 :to 1}))]
+       ;; raft.protocol
+       ["protocol-prevote-active" (:active pv0) '(:active (protocol/start-pre-vote (core/new-state 1 [1 2 3])))]
+       ["protocol-prevote-next-term" (:next-term pv0) '(:next-term (protocol/start-pre-vote (core/new-state 1 [1 2 3])))]
+       ;; raft.sm
+       ["sm-encode-put-roundtrip" (sm/kv-get kv-m 3)
+        '(sm/kv-get (sm/apply-kv-cmd (sm/empty-kv) (sm/encode-put 3 99)) 3)]
+       ;; raft.linearizable, raft.metrics, raft.cli
+       ["lin-seq-ok-valid" (lin/seq-ok [5 -5 9 -9]) '(lin/seq-ok [5 -5 9 -9])]
+       ["lin-seq-ok-stale" (lin/seq-ok [5 9 -5]) '(lin/seq-ok [5 9 -5])]
+       ["metrics-role-leader" (metrics/role->code :leader) '(metrics/role->code :leader)]
+       ["cli-noop-needed" (cli/noop-needed? :leader 3 2) '(cli/noop-needed? :leader 3 2)]
+       ["cli-auto-compact-true" (cli/should-auto-compact? 600 50 512) '(cli/should-auto-compact? 600 50 512)]
+       ["cli-auto-compact-false" (cli/should-auto-compact? 100 50 512) '(cli/should-auto-compact? 100 50 512)]
+       ;; Bug #19/#22/#23 seam checks across wire/server
+       ["wire-timeout-now-valid" (wire/valid-msg-type? (ops/timeout-now-msg s2 2))
+        '(wire/valid-msg-type? (ops/timeout-now-msg
+                                 (core/handle-vote-response (core/start-election (core/new-state 1 [1 2 3]))
+                                   {:type :request-vote-response :term 1 :from 2 :to 1 :granted true})
+                                 2))]
+       ["wire-magic-raft" (wire/wire-magic) '(wire/wire-magic)]
+       ["server-stale-term-deadline" (server/should-reset-deadline? 5 3) '(server/should-reset-deadline? 5 3)]
+       ["server-became-leader-dup" (server/became-leader? :leader :leader) '(server/became-leader? :leader :leader)]
+       ;; Bug #27/#28 differential conformance checks
+       ["transport-backoff-cap" (transport/backoff-delay-ms 100) '(transport/backoff-delay-ms 100)]
+       ["cli-valid-node-ok" (cli/valid-node-config? 2 [1 2 3]) '(cli/valid-node-config? 2 [1 2 3])]
+       ["cli-valid-node-missing" (cli/valid-node-config? 9 [1 2 3]) '(cli/valid-node-config? 9 [1 2 3])]
+       ;; Section 19 pure-jank I/O/codec/TCP/TLS differential conformance checks
+       ["bin-pack-u32-magic" (bin/pack-u32 82 65 70 84) '(bin/pack-u32 82 65 70 84)]
+       ["bin-u32-bytes" (bin/u32-bytes 1380009556) '(bin/u32-bytes 1380009556)]
+       ["bin-u32-at" (bin/u32-at "xRAFT" 1) '(bin/u32-at "xRAFT" 1)]
+       ["bin-crc32" (bin/crc32 "RAFT" 0 4) '(bin/crc32 "RAFT" 0 4)]
+       ["bin-pack-u64-halves" (bin/pack-u64-halves 3 42) '(bin/pack-u64-halves 3 42)]
+       ["tcp-extract-action-fin" (tcp/extract-action 4194304 14 10 true) '(tcp/extract-action 4194304 14 10 true)]
+       ["tls-can-app-io-nosigpipe" (tls/can-app-io? true true false false false) '(tls/can-app-io? true true false false false)]
+       ;; Section 20 Audit #3 differential conformance checks
+       ["transport-valid-listener-err" (transport/valid-listener-fd? -48) '(transport/valid-listener-fd? -48)]
+       ["transport-valid-tls-handles-err" (transport/valid-tls-handles? -2 100 true) '(transport/valid-tls-handles? -2 100 true)]
+       ["cli-valid-port-zero" (cli/valid-port? 0) '(cli/valid-port? 0)]]
+      results (mapv (fn [[lbl rv expr]] (check-diff! lbl rv expr)) cases)
+      all-ok (every? true? results)]
+  (println "raft-diff-conformance-count:" (count results))
+  (println "raft-diff-conformance-all-ok:" all-ok))

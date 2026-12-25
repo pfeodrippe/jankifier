@@ -1,0 +1,2653 @@
+(ns jank2lean
+  ;; These names are proof-statement forms here; excluding them keeps the
+  ;; namespace reloadable at the REPL.
+  (:refer-clojure :exclude [assoc-in update-in split-at apply when int sorted? defmulti defmethod])
+  (:require [jank2lean.bridge] ; first: it makes the others load faster
+            [jank2lean.runtime :as runtime]
+            [jank2lean.schema :as schema]
+            [jank2lean.host]
+            [clojure.string :as str]
+            [clojure.walk :as walk]))
+
+;; This file uses Clojure's `if`, also when it is loaded again: see the end of the file.
+(clojure.core/when (:macro (meta (ns-resolve *ns* 'if)))
+  (ns-unmap *ns* 'if))
+
+;; Public theorem library. Users require/alias this namespace:
+;;
+;;   (ns demo (:require [jank2lean :as jl]))
+;;   (jl/prove!
+;;     (jl/forall [n Nat] (jl/eq (f n) (+ n 1)))
+;;     (jl/tactics
+;;       (jl/intro n)
+;;       (jl/rfl)))
+;;
+;; The logic names are ordinary vars with :theorem-op metadata. The proof names
+;; are ordinary macros that evaluate to jank data consumed by the model builder.
+;; clojure.core is not modified.
+
+(def ^{:theorem-op :forall} forall
+  "Theorem marker for universal quantification. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
+  nil)
+
+(def ^{:theorem-op :exists} exists
+  "Theorem marker for existential quantification. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
+  nil)
+
+(def ^{:theorem-op :to-int} int
+  "In a statement: a jank integer as a mathematical integer (Lean Int), so
+  arithmetic on it does not wrap. (int (:index e))"
+  nil)
+
+(def ^{:theorem-op :to-nat} nat
+  "In a statement: a mathematical integer as a natural number (negative
+  values are 0). (nat (int (:index e)))"
+  nil)
+
+(def ^{:theorem-op :len} len
+  "In a statement: the length of a collection as a natural number (jank's
+  count is a jank int)."
+  nil)
+
+(def ^{:theorem-op :in?} in?
+  "In a statement: x is an element of the collection xs. (in? x xs)"
+  nil)
+
+(def ^{:theorem-op :after} after
+  "In a statement: (after w (f args…)) is the world after running (f args…)
+  from world w (binders of type :world are worlds: every atom's value)."
+  nil)
+
+(def ^{:theorem-op :result} result
+  "In a statement: (result w (f args…)) is what (f args…) returns when run
+  from world w."
+  nil)
+
+(def ^{:theorem-op :returns?} returns?
+  "In a statement: (returns? w (f args…)) says that (f args…), run from world
+  w, returns rather than throws. Nothing can be proved of the result of a call
+  that throws, so a statement about one says when it returns:
+
+    (l/given [h (l/returns? w (load! path))]
+      (= (:role (l/result w (load! path))) :follower))"
+  nil)
+
+(def ^{:theorem-op :to-depth} to-depth
+  "In a statement: (to-depth n (f args…)) is (f args…) that may call itself n
+  deep, for an f with defrecursion-fuel. What holds for every depth is proved by
+  induction on it:
+
+    (l/induction n :generalizing [v] :ih ih
+      0       …                          ; no call left: nothing is known of it
+      (inc n) …)                         ; ih: about the calls inside"
+  nil)
+
+(def ^{:theorem-op :deref-in} deref-in
+  "In a statement: (deref-in w a) is atom a's value in world w, for a global
+  atom (a def) or an atom held in a value, like (:state server)."
+  nil)
+
+(def ^{:theorem-op :reset-in} reset-in
+  "In a statement: (reset-in w a v) is world w with atom a set to v, for a
+  global atom or an atom held in a value. With deref-in it states what a
+  function does to the world: (= (after w (f …)) (reset-in w a v))."
+  nil)
+
+(def ^{:theorem-op :in-world} in-world?
+  "In a statement: (in-world? w a) says that atom a, one held in a value like
+  (:state server), is there in world w. Then (deref-in (reset-in w a v) a) is v."
+  nil)
+
+(def ^{:theorem-op :heap} heap
+  "In a statement: (heap w T) is every atom of world w that holds a T value;
+  (= (heap a T) (heap b T)) says no such atom changed."
+  nil)
+
+(def ^{:jank2lean/lean "jank_lookup_assoc"} get-after-assoc
+  "Proof fact: what (get (assoc m k v) j) finds: v where j is k, and what
+  (get m j) finds elsewhere. In simp it is also the one of (get (assoc m k v) j default)."
+  nil)
+
+(def ^{:jank2lean/lean "jank_range_goes_up"} range-goes-up
+  "Proof fact: of the numbers of (range a b) each is less than all those behind it."
+  nil)
+
+(def ^{:jank2lean/lean "jank_lookup_dissoc"} get-after-dissoc
+  "Proof fact: what (get (dissoc m k) j) finds: nothing where j is k, and what (get m j) finds
+  elsewhere."
+  nil)
+
+(def ^{:jank2lean/lean "jank_doseq_fold"} doseq-fold
+  "Proof fact: a doseq whose step does F to the world (while P holds of it)
+  does the fold of F over the world:
+  (doseq-fold p f-world f step keep ps acc hp) gives
+  (= (after-doseq) (reduce f-world world ps)). Use it with rw or apply
+  after unfolding the function."
+  nil)
+
+(def ^{:jank2lean/lean "jank_doseq_keeps"} doseq-keeps
+  "Proof fact: what holds of the world before a doseq, and is kept by each step, holds after
+  it: (doseq-keeps p f items step acc before), with p of the world and a step
+  (fn [acc item there so-far] ..). Use it with refine after simp has unfolded the function."
+  nil)
+
+(def ^{:jank2lean/lean "jank_doseq_each"} doseq-each
+  "Proof fact: a doseq whose steps may throw, and what holds of the world after each number of
+  them. When all return, p of their number holds after it; when one throws, q holds then:
+  (doseq-each p q _ items (fn [i item _ w there before] ..) _ w before), with p of a number and
+  a world, there of (= (List/lookup items i) (some item)), and for each step
+  [(fn [returned] ..) (fn [threw] ..)]. Use it with refine after unfolding the function."
+  nil)
+
+(def ^{:jank2lean/lean "jank_mapv_keeps"} mapv-keeps
+  "Proof fact: (mapv f xs) where a call may throw, and xs are h of ys. What holds of the world
+  before, and is kept by each call, holds after it; when all calls return, the values are g of ys:
+  (mapv-keeps p h g f _ xs ys same (fn [y w there before] ..) w before), with same of
+  (= xs (mapv h ys)). Use it with refine after unfolding the function."
+  nil)
+
+(def ^{:jank2lean/lean "jank_some_keeps"} some-keeps
+  "Proof fact: (some f xs), where a call of f gives a boolean and may throw. What holds of the
+  world before, and is kept by each call, holds after it. When it returns, it says whether q
+  holds of one of xs, if each call that returns says so of its item:
+  (some-keeps p q _ xs (fn [x w in before] ..) w before). Use it with refine after unfolding the
+  function."
+  nil)
+
+(def ^{:jank2lean/lean "jank_not_any_keeps"} not-any-keeps
+  "Proof fact: what some-keeps says, for (not-any? f xs): it says whether q holds of none."
+  nil)
+
+(def ^{:jank2lean/lean "jank_reduce_preserves"} reduce-preserves
+  "Proof fact: a property of a reduce's value holds after the reduce when
+  each step keeps it: (reduce-preserves p f step xs acc h), the model's
+  reduce threading the world alongside the value."
+  nil)
+
+(def ^{:jank2lean/lean "jank_reduce_count"} reduce-count
+  "Proof fact: a property of a reduce's value and of its count of steps
+  holds after the reduce, when each step keeps it while the count is under
+  bound: (reduce-count p f bound step xs k acc h fits), p of the count and
+  the value, fits saying k plus the steps stays within bound."
+  nil)
+
+(def ^{:jank2lean/lean "jank_reduce_true"} reduce-true
+  "Proof fact: a reduce that ands from true is true when each step from
+  true is: (reduce-true f xs each) for
+  (reduce (fn [ok x] (and ok (p x))) true xs)."
+  nil)
+
+(def ^{:jank2lean/lean "jank_reduce_found"} reduce-found
+  "Proof fact: a reduce that ors is true once some step from false is, when
+  a step from true stays true: (reduce-found f keep xs found hit) for
+  (reduce (fn [found x] (or found (p x))) found xs), keep saying f of true
+  is true, hit that found is true or (p x) is for some x of xs."
+  nil)
+
+(def ^{:jank2lean/lean "jank_mapv_image"} mapv-image
+  "Proof fact, for a mapv of a function that threads the world, r its
+  result and a the world after it, as (fn [v x] (result v (f x))) and
+  (fn [v x] (after v (f x))): (mapv-image r a y-in (fn [_ _] rfl)) says
+  each y of the result is (r s x) for some x and world s."
+  nil)
+
+(def ^{:jank2lean/lean "jank_mapv_preimage"} mapv-preimage
+  "Proof fact: (mapv-preimage r a w x-in (fn [_ _] rfl)) says each x of the
+  mapv's input has (r s x), for some world s, in the result run from w."
+  nil)
+
+(def ^{:jank2lean/lean "jank_mapv_map"} mapv-map
+  "Proof fact: (mapv-map r a f f2 (fn [_ _] rfl) xs w keeps) says the
+  mapv's result seen through f is xs seen through f2, when (f (r s x)) is
+  (f2 x) for each x of xs."
+  nil)
+
+(def ^{:jank2lean/lean "jank_doseq_preserves"} doseq-preserves
+  "Proof fact: a relation on worlds that is reflexive and transitive holds
+  across a doseq when it holds across each step:
+  (doseq-preserves r refl trans f step ps acc), the model's doseq being a
+  fold f over ps. Use it with apply after unfolding the function."
+  nil)
+
+(def ^{:jank2lean/lean "jank_band_zero"} band-zero "jank_band a 0 = 0." nil)
+(def ^{:jank2lean/lean "jank_band_neg_one"} band-neg-one "jank_band a (-1) = a for u32 a." nil)
+(def ^{:jank2lean/lean "jank_bxor_zero"} bxor-zero "jank_bxor a 0 = a for u32 a." nil)
+(def ^{:jank2lean/lean "jank_band_one"} band-one "jank_band a 1 = a % 2 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_band_255"} band-255 "jank_band a 255 = a % 256 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_band_63"} band-63 "0 <= jank_band a 63 < 64 for all Int a." nil)
+(def ^{:jank2lean/lean "jank_uint8_fits"} uint8-fits "A number that is a uint8_t already stays what it is." nil)
+(def ^{:jank2lean/lean "jank_uint16_fits"} uint16-fits "A number that is a uint16_t already stays what it is." nil)
+(def ^{:jank2lean/lean "jank_uint32_fits"} uint32-fits "A number that is a uint32_t already stays what it is." nil)
+(def ^{:jank2lean/lean "jank_uint64_fits"} uint64-fits "A number that is a uint64_t already stays what it is." nil)
+(def ^{:jank2lean/lean "jank_ushr_1"} ushr-1 "jank_ushr a 1 = a / 2 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_ushr_8"} ushr-8 "jank_ushr a 8 = a / 256 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_ushr_16"} ushr-16 "jank_ushr a 16 = a / 65536 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_ushr_24"} ushr-24 "jank_ushr a 24 = a / 16777216 for u32 a." nil)
+(def ^{:jank2lean/lean "jank_shl_8"} shl-8 "jank_shl a 8 = a * 256 for 0 <= a <= 16777215." nil)
+(def ^{:jank2lean/lean "jank_shl_16"} shl-16 "jank_shl a 16 = a * 65536 for 0 <= a <= 65535." nil)
+(def ^{:jank2lean/lean "jank_shl_24"} shl-24 "jank_shl a 24 = a * 16777216 for 0 <= a <= 255." nil)
+(def ^{:jank2lean/lean "jank_bor_8"} bor-8 "jank_bor (a * 256) b = a * 256 + b for b < 256." nil)
+(def ^{:jank2lean/lean "jank_bor_16"} bor-16 "jank_bor (a * 65536) b = a * 65536 + b for b < 65536." nil)
+(def ^{:jank2lean/lean "jank_bor_24"} bor-24 "jank_bor (a * 16777216) b = a * 16777216 + b for b < 16777216." nil)
+(def ^{:jank2lean/lean "jank_band_u32"} band-u32 "jank_band a 4294967295 = a % 4294967296 for 0 <= a <= 2^63-1." nil)
+(def ^{:jank2lean/lean "jank_val_eqv"} any-equal "Whether two :any values are =, as jank compares them: maps in any order." nil)
+(def ^{:jank2lean/lean "jank_vals_eqv"} any-items-equal "Whether two lists of :any values are =, one by one." nil)
+(def ^{:jank2lean/lean "jank_returned"} returned "Of a call that `l/returns?`: what it gave and the world it left, as (l/obtain [value world is _] := (l/returned back))." nil)
+(def ^{:jank2lean/lean "jank_threw"} threw "Of a call that doesn't return: what it threw and the world it left, as (l/obtain [error world is] := (l/threw failed))." nil)
+(def ^{:jank2lean/lean "jank_gave"} gave "Of a call that touches no world and is `l/exception-is-ok`: what it gave, as (l/obtain [value is] := (l/gave fine))." nil)
+(def ^{:jank2lean/lean "jank_failed"} failed "Of a call that touches no world and isn't `l/exception-is-ok`: what it threw, as (l/obtain [error is] := (l/failed bad))." nil)
+(def ^{:jank2lean/lean "jank_pairs_in"} any-pairs-in "Whether a map of :any values has all the pairs of another." nil)
+(def ^{:jank2lean/lean "jank_band_u32_any"} band-u32-any "jank_band a 4294967295 = a % 4294967296 for any a." nil)
+(def ^{:jank2lean/lean "jank_bxor_u32"} xor-u32 "bit-xor of two numbers of 32 bits has 32 bits." nil)
+(def ^{:jank2lean/lean "jank_ushr_32_any"} ushr-32-any "jank_ushr a 32 = a % 2^64 / 4294967296 for any a." nil)
+(def ^{:jank2lean/lean "jank_halves_64"} halves-64 "A 64-bit number put together from its u32 halves." nil)
+(def ^{:jank2lean/lean "jank_ushr_32"} ushr-32 "jank_ushr a 32 = a / 4294967296 for 0 <= a <= 2^63-1." nil)
+(def ^{:jank2lean/lean "jank_shl_32"} shl-32 "jank_shl a 32 = a * 4294967296 for 0 <= a <= 2^31-1." nil)
+(def ^{:jank2lean/lean "jank_bor_32"} bor-32 "jank_bor (a * 4294967296) b = a * 4294967296 + b for u31 a and u32 b." nil)
+(def ^{:jank2lean/lean "jank_fuel_loop_succ"} state-loop-succ "Unfold one iteration of a fueled stateful loop." nil)
+(def ^{:jank2lean/lean "jank_fuel_loop_eq_state_loop"} state-loop-eval "Switch an irreducible fueled stateful loop to its kernel-reducible equivalent for decide." nil)
+(def ^{:jank2lean/lean "jank_quot"} jank-quot "Lean model of jank's truncating integer quotient `quot`." nil)
+(def ^{:jank2lean/lean "jank_mod"} jank-mod "Lean model of jank's floor modulo `mod`." nil)
+(def ^{:jank2lean/lean "jank_add"} jank-add "Lean model of jank's integer `+`." nil)
+(def ^{:jank2lean/lean "jank_sub"} jank-sub "Lean model of jank's integer `-`." nil)
+(def ^{:jank2lean/lean "jank_wrap32"} jank-wrap32 "Lean model of 32-bit signed wrapping." nil)
+(def ^{:jank2lean/lean "jank_wrap64"} jank-wrap64 "Lean model of 64-bit signed wrapping." nil)
+(def ^{:jank2lean/lean "jank_big_lit"} jank-big-lit "Lean wrapper for >32-bit integer literals." nil)
+(def ^{:jank2lean/lean "jank_big_lit_int"} big-int "A number above 32 bits, as an Int: for (l/simp :only [l/big-int])." nil)
+(def ^{:jank2lean/lean "jank_big_lit_nat"} big-nat "A number above 32 bits, as a Nat: for (l/simp :only [l/big-nat])." nil)
+(def ^{:jank2lean/lean "jank_add_of_fits"} add-of-fits "jank_add a b = a + b when a + b fits in Int32." nil)
+(def ^{:jank2lean/lean "jank_sub_of_fits"} sub-of-fits "jank_sub a b = a - b when a - b fits in Int32." nil)
+(def ^{:jank2lean/lean "jank_mul_of_fits"} mul-of-fits "jank_mul a b = a * b when a * b fits in Int32." nil)
+(def ^{:jank2lean/lean "Option.some"} some-val "Construct a present [:maybe T] (Lean Option.some) in theorem statements." nil)
+(def ^{:jank2lean/lean "Option.none"} none-val "The absent [:maybe T] (Lean Option.none) in theorem statements." nil)
+(def ^{:jank2lean/lean "jank_prefix"} prefix? "In a statement: `(l/prefix? xs ys)` holds when `ys = xs ++ suf` for some suffix `suf`." nil)
+(def ^{:jank2lean/lean "jank_subset"} subset? "In a statement: `(l/subset? xs ys)` holds when every element of `xs` is in `ys`." nil)
+(def ^{:jank2lean/lean "List.Nodup"} unique? "In a statement: `(l/unique? xs)` holds when `xs` has no duplicate elements." nil)
+(def ^{:jank2lean/lean "jank_sorted"} sorted? "In a statement: `(l/sorted? xs)` holds when `xs` is pairwise `<=`." nil)
+(def ^{:jank2lean/lean "jank_prefix_refl"} prefix-refl "Every list is a prefix of itself." nil)
+(def ^{:jank2lean/lean "jank_prefix_conj"} prefix-conj "xs is a prefix of (conj xs x)." nil)
+(def ^{:jank2lean/lean "jank_subset_refl"} subset-refl "Every list is a subset of itself." nil)
+
+(def ^{:theorem-op :nodup?} nodup?
+  "In a statement: the collection has no duplicate elements."
+  nil)
+
+(def ^{:theorem-op :pairwise?} pairwise?
+  "In a statement: (pairwise? [a b] claim xs), the claim holds of each a
+  before b in xs (Lean's List.Pairwise). (pairwise? [a b] (< (int (:index
+  a)) (int (:index b))) log): indices increase along the log."
+  nil)
+
+(def ^{:theorem-op :range-from} range-from
+  "In a statement: the n natural numbers start, start+1, …
+  (range-from start n)"
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Proof steps are ordinary macro calls that evaluate to data. A step can take
+;; nested steps (evaluated) and proof terms (quoted data); these helpers build
+;; the code for both.
+;; ---------------------------------------------------------------------------
+
+(defn step-snippet [s]
+  (let [txt (pr-str s)]
+    (if (> (count txt) 96)
+      (str (subs txt 0 93) "...")
+      txt)))
+
+(defn step-loc
+  "Extract `.jank` source location metadata from a proof step form `s`."
+  [s]
+  ;; A step that has its location already was made here, by a template: its own is this file's.
+  (when-let [src (clojure.core/when-not (and (seq? s) (= 'jank2lean.runtime/tag-step-loc (first s)))
+                   (:jank/source (meta s)))]
+    (let [st (:start src)
+          f (:file src)]
+      (clojure.core/when (:line st)
+        (merge {:line (:line st)
+                :col (:col st)
+                :end (select-keys (:end src) [:line :col])
+                :step (step-snippet s)}
+               (clojure.core/when (and (string? f) (not (empty? f)) (not= f "nil"))
+                 {:file f}))))))
+
+(defn step-code
+  "A proof step as code. A nested vector is one goal's branch (its own
+  steps); a bare tactic name (omega, simp) is that tactic with no arguments."
+  [s]
+  (when-not (or (nil? s) (seq? s) (vector? s) (symbol? s) (string? s))
+    (throw (ex-info (str "a proof step is a form like (l/simp [f]) or l/omega, not " (pr-str s))
+                    {:step s})))
+  ;; l/repeat would be clojure.core's, which never ends.
+  (let [head (if (seq? s) (first s) s)]
+    (clojure.core/when (and (symbol? head) (namespace head)
+                            (str/starts-with? (str (resolve head)) "#'clojure.core/"))
+      (throw (ex-info (str "there is no proof step " head) {:step s}))))
+  (let [loc (step-loc s)
+        code (cond
+               (vector? s) `(vector ~@(map step-code s))
+               (and (symbol? s)
+                    (let [v (resolve s)] (and v (:macro (meta v)))))
+                 (list s)
+               :else s)]
+    (if loc
+      `(jank2lean.runtime/tag-step-loc ~code '~loc)
+      code)))
+
+(defn proof-syntax!
+  "The proof-term syntax symbol s (by, <-, ?_) must name jank2lean's var of
+  that name, like every other name in a proof: refer it from jank2lean."
+  [s]
+  (let [v (resolve s)]
+    (when-not (and v (= (str v) (str "#'jank2lean/" (name s))))
+      (throw (ex-info (str s " in a proof names no var: refer it, [jank2lean :refer [" (name s) "]],"
+                           " or write l/" (name s))
+                      {:symbol s}))))
+  s)
+
+(defn term-code
+  "A proof term as code that builds its data: quoted, except the steps of
+  each (by …) inside it, which are tactic forms and are evaluated."
+  [t]
+  (cond
+    (and (seq? t) (symbol? (first t)) (= (name (first t)) "by"))
+      (do (proof-syntax! (first t))
+          `(list :jank2lean/by ~@(map step-code (rest t))))
+    (and (seq? t) (symbol? (first t)) (= (name (first t)) "<-"))
+      (do (proof-syntax! (first t))
+          `(list '~(first t) ~(term-code (second t))))
+    (and (symbol? t) (= (name t) "?_"))
+      (do (proof-syntax! t) `'~t)
+    (seq? t) `(list ~@(map term-code t))
+    (vector? t) `(vector ~@(map term-code t))
+    (symbol? t) `'~t
+    (or (map? t) (set? t)) `'~t
+    :else t))
+
+(defmacro by
+  "A proof term made by tactic steps, Lean's `by`: (by l/simp),
+  (by (l/rw [h]) l/omega). It evaluates to the term's data."
+  [& steps]
+  (term-code (cons (symbol "jank2lean" "by") steps)))
+
+(defmacro <-
+  "A rule used right to left, Lean's ← h: (l/rw [(<- h)]), (l/simp [(<- h)])."
+  [rule]
+  (term-code (list (symbol "jank2lean" "<-") rule)))
+
+(defmacro unfold-eq
+  "The equation the translator proves for a recursive jank function f,
+  f args = its body, as a proof term (Lean's f_unfold):
+  (l/rw (l/unfold-eq raft.cluster/run-fuel c (+ k 1)))."
+  [f & args]
+  (term-code (cons (symbol "jank2lean" "unfold-eq") (cons f args))))
+
+(def ^{:jank2lean/lean "?_"} ?_
+  "In a proof term, a hole Lean turns into a new goal (Lean's ?_):
+  (l/refine (And/intro ?_ h))."
+  '?_)
+
+(defn before-proof
+  "Split a have/obtain's arguments at the first := or :by."
+  [args]
+  (split-with (fn [x] (not (or (= x :=) (= x :by)))) args))
+
+(defn proof-how
+  "Code for what follows := (one term) or :by (one step, or a vector of
+  steps), like deflemma's :proof. With neither, the fact is a goal left open."
+  [after]
+  (cond
+    (empty? after) `(list :steps)
+    (not= 2 (count after))
+      (throw (ex-info (str (first after) " takes one form: a term after :=, a step or a vector of steps after :by")
+                      {:forms after}))
+    (= (first after) :=) `(list :term ~(term-code (second after)))
+    :else (let [by (second after)]
+            `(list :steps ~@(map step-code (if (vector? by) by [by]))))))
+
+(defn recursive-fields
+  "How many of the `n` fields of data constructor `ctor` have the constructor's own
+  type: each gives an induction one more fact. nil for one that l/defdata didn't make."
+  [ctor n]
+  (let [found (for [[_ {:keys [name ns ctors]}] (deref schema/adts)
+                    {:keys [kw fields]} ctors
+                    :when (and (= kw ctor) (= n (count fields)))]
+                [(= ns (str *ns*)) (count (filter (fn [[_ t]] (= (str t) name)) fields))])]
+    ;; Two types may have one: this namespace's is meant.
+    (second (or (first (filter first found)) (first found)))))
+
+(def value-kinds
+  "What an :any value can be other than nil, and Lean's case for it."
+  '{boolean :vbool int :vint keyword :vkw string :vstr vector :vvec map :vmap})
+
+(defn clause-pattern
+  "What a clause of `induction` or `cases` is about, as [Lean's case, its names, how
+  many facts an induction gives it]: [] and [x & more], 0 and (inc n), true and false,
+  :leaf and (:node l r), and for an :any value nil, (int n), (string s) and the others
+  of `value-kinds`."
+  [pat]
+  (let [names? (fn [xs] (every? symbol? xs))
+        [a b c] (clojure.core/when (coll? pat) (seq pat))]
+    (cond
+      (= pat []) [:nil [] 0]
+      (and (vector? pat) (= 3 (count pat)) (= b '&) (names? pat)) [:cons [a c] 1]
+      (= pat 0) [:zero [] 0]
+      (and (seq? pat) (= a 'inc) (= 2 (count pat)) (symbol? b)) [:succ [b] 1]
+      (or (true? pat) (false? pat)) [(keyword (str pat)) [] 0]
+      (keyword? pat) [pat [] 0]
+      (nil? pat) [:vnil [] 0]
+      (and (seq? pat) (contains? value-kinds a) (= 2 (count pat)) (symbol? b)) [(get value-kinds a) [b] 0]
+      (and (seq? pat) (keyword? a) (names? (rest pat)))
+        [a (vec (rest pat)) (recursive-fields a (count (rest pat)))]
+      :else (throw (ex-info (str "a case is [] or [x & more], 0 or (inc n), true or false,"
+                                 " :leaf or (:node l r) for a type of your own, or for an :any value nil"
+                                 (str/join (map (fn [k] (str " or (" k " x)")) (keys value-kinds)))
+                                 ", not " (pr-str pat))
+                            {:case pat})))))
+
+(defn proof-steps
+  "One step, or a vector of steps, as code."
+  [proof]
+  (map step-code (if (vector? proof) proof [proof])))
+
+(defn clauses-code
+  "The clauses of `form`, a pattern and its proof in turn, as code. `ih` names what an
+  induction already knows: a name, or one for each part of the same type."
+  [form clauses ih]
+  (clojure.core/when (odd? (count clauses))
+    (throw (ex-info (str form " takes cases in pairs, what it is and then its proof: "
+                         (pr-str (last clauses)) " has no proof")
+                    {:clauses clauses})))
+  (let [ih (cond (nil? ih) [] (vector? ih) ih :else [ih])]
+    (for [[pat proof] (partition 2 clauses)]
+      (let [[ctor names facts] (clause-pattern pat)]
+        (clojure.core/when (and (seq ih) (nil? facts))
+          (throw (ex-info (str form ": what :ih names in " (pr-str pat) " isn't known, as no"
+                               " l/defdata has it")
+                          {:case pat})))
+        `(list :branch ~ctor '~(into names (take (or facts 0) ih)) ~@(proof-steps proof))))))
+
+(defn keyword-opts
+  "`[positional options]`: the options are the keys among `ks`, each
+  followed by its value."
+  [args ks]
+  (loop [as (seq args) pos [] m {}]
+    (cond
+      (empty? as) [pos m]
+      (contains? ks (first as)) (recur (drop 2 as) pos (assoc m (first as) (second as)))
+      :else (recur (rest as) (conj pos (first as)) m))))
+
+(def ^{:theorem-sugar true} same-fields
+  "Statement sugar: `(l/same-fields s2 s [:a :b :c])` expands to
+  `(and (= (:a s2) (:a s)) (= (:b s2) (:b s)) (= (:c s2) (:c s)))`,
+  evaluating `s2` once when it is a compound expression."
+  nil)
+
+(def ^{:theorem-sugar true} fields=
+  "Statement sugar: `(l/fields= s {:a v1 :b v2})` expands to
+  `(and (= (:a s) v1) (= (:b s) v2))`."
+  nil)
+
+(defn expand-statement-sugar
+  "Expand pure-Clojure statement combinators (`same-fields`, `fields=`) inside
+  a theorem/lemma/claim/prop statement before translation."
+  [form]
+  (cond
+    (and (seq? form) (symbol? (first form))
+         (= (name (first form)) "same-fields")
+         (= 4 (count form)))
+    (let [a (expand-statement-sugar (nth form 1))
+          b (expand-statement-sugar (nth form 2))
+          ks (nth form 3)
+          mk-eqs (fn [target]
+                   (let [eqs (map (fn [k] `(~'= ~(list k target) ~(list k b))) ks)]
+                     (cond
+                       (empty? eqs) true
+                       (= 1 (count eqs)) (first eqs)
+                       :else (cons 'and eqs))))]
+      (if (symbol? a)
+        (mk-eqs a)
+        (let [tmp (gensym "sf_")]
+          `(let [~tmp ~a] ~(mk-eqs tmp)))))
+
+    (and (seq? form) (symbol? (first form))
+         (= (name (first form)) "fields=")
+         (= 3 (count form))
+         (map? (nth form 2)))
+    (let [s (expand-statement-sugar (nth form 1))
+          m (nth form 2)
+          mk-eqs (fn [target]
+                   (let [eqs (map (fn [[k v]]
+                                    `(~'= ~(list k target) ~(expand-statement-sugar v)))
+                                  m)]
+                     (cond
+                       (empty? eqs) true
+                       (= 1 (count eqs)) (first eqs)
+                       :else (cons 'and eqs))))]
+      (if (symbol? s)
+        (mk-eqs s)
+        (let [tmp (gensym "sf_")]
+          `(let [~tmp ~s] ~(mk-eqs tmp)))))
+
+    (and (seq? form) (symbol? (first form))
+         (= (name (first form)) "given")
+         (= 3 (count form))
+         (vector? (second form)))
+    (let [pairs (partition 2 (second form))
+          body (expand-statement-sugar (nth form 2))]
+      (reduce (fn [acc [_ pred]]
+                `(jank2lean/implies ~(expand-statement-sugar pred) ~acc))
+              body
+              (reverse pairs)))
+
+    (and (seq? form) (symbol? (first form))
+         (= (name (first form)) "forall")
+         (= 3 (count form))
+         (vector? (second form))
+         (seq (second form))
+         (every? vector? (second form)))
+    (reduce (fn [acc [n t]] `(jank2lean/forall [~n ~t] ~acc))
+            (expand-statement-sugar (nth form 2))
+            (reverse (second form)))
+
+    (seq? form) (clojure.core/apply list (map expand-statement-sugar form))
+    (vector? form) (mapv expand-statement-sugar form)
+    :else form))
+
+(defn validate-sig
+  "Validate jankifier's canonical inputs-only vector-pair binder signature
+  `[[name type] ...]`. Rejects flat `[name type ...]` lists AND rejects
+  proposition/hypothesis pairs `[h (pred x)]` (use `(l/given [h (pred x)] ...)`)."
+  [what sig]
+  (when-not (and (vector? sig)
+                 (every? (fn [p] (and (vector? p) (= 2 (count p)) (symbol? (first p)))) sig))
+    (throw (ex-info (str what ": signature must be a vector of [name type] pairs, "
+                         "e.g. [[x :nat] [y :nat]], not " (pr-str sig))
+                    {:sig sig})))
+  (doseq [[n t] sig]
+    (clojure.core/when (seq? t)
+      (throw (ex-info (str what ": signature binds typed inputs only [[x T] ...]; "
+                           "move precondition " (pr-str [n t])
+                           " into (l/given [" n " " (pr-str t) "] concl ...)")
+                      {:sig sig :binder [n t]})))
+    (schema/check-type-words! t (str what "'s " n)))
+  sig)
+
+(def theorem-options
+  #{:proof :by :uses :trust :effects :expect})
+
+(defn parse-trailing-opts
+  "Parse trailing options after a theorem/lemma conclusion: either omitted
+  (defaults to `l/auto`) or one options map `{:proof [...] :by ... :uses [...]}`."
+  [what more]
+  (cond
+    (empty? more) {}
+    (and (= 1 (count more)) (map? (first more)))
+      (let [opts (first more)]
+        (when-let [k (first (remove theorem-options (keys opts)))]
+          (throw (ex-info (str what ": unknown option " (pr-str k) "; the options are "
+                               (str/join " " (sort theorem-options)))
+                          {:option k})))
+        opts)
+    :else
+      (throw (ex-info (str what ": options are one map after the statement, "
+                           "{:proof [...] :uses [...]}, not "
+                           (pr-str (first more)) " ...")
+                      {:more more}))))
+
+(defn signature->statement
+  "A canonical inputs-only vector-pair signature `[[name type] ...]` and its
+  conclusion as one statement: `[[x Node] [y :nat]]` then `(P x y)` is
+  `(forall [x Node] (forall [y :nat] (P x y)))`."
+  [sig concl]
+  (reduce (fn [acc [n t]]
+            `(jank2lean/forall [~n ~t] ~acc))
+          concl
+          (reverse (validate-sig "signature" sig))))
+
+(defn parse-given-bindings
+  "Parse `(l/given [h1 (pred1 x) _ (pred2 x)] concl opts?)` bindings.
+  Flat `[name pred ...]` pairs just like Clojure `let`; `_` is auto-named."
+  ([what bs] (parse-given-bindings what bs 0))
+  ([what bs offset]
+   (when-not (and (vector? bs) (even? (count bs)))
+     (throw (ex-info (str what ": l/given bindings must be a vector of [name pred ...] pairs, not " (pr-str bs))
+                     {:bindings bs})))
+   (vec (map-indexed
+          (fn [i [n pred]]
+            (when-not (symbol? n)
+              (throw (ex-info (str what ": l/given binding name must be a symbol (or _), not " (pr-str n))
+                              {:name n})))
+            [(if (= n '_) (symbol (str "__given_" (+ offset i))) n)
+             (expand-statement-sugar pred)])
+          (partition 2 bs)))))
+
+(defn given-form?
+  "True when `form` is `(l/given [bindings...] concl opts?)`."
+  [form]
+  (and (seq? form)
+       (symbol? (first form))
+       (= (name (first form)) "given")
+       (>= (count form) 3)
+       (vector? (second form))))
+
+(defn forall-sig-form?
+  "True when `form` is `(l/forall [[x T] ...] body)` with vector-pair typed inputs."
+  [form]
+  (and (seq? form)
+       (symbol? (first form))
+       (= (name (first form)) "forall")
+       (= (count form) 3)
+       (vector? (second form))
+       (seq (second form))
+       (every? vector? (second form))))
+
+(defn sig-intro-names [sig]
+  (vec (mapcat (fn [[n t]]
+                 (if (contains? #{:i8 :i16 :i64 :isize :u8 :u16 :u32 :u64 :usize} t)
+                   [n (symbol (str "__range_" (name n)))]
+                   [n]))
+               sig)))
+
+(defn unwrap-body-prefix
+  "Recursively unwrap alternating `(l/given [h P ...] inner opts?)` and
+  `(l/forall [[y U] ...] inner)` at the top of a theorem/lemma body, returning
+  `{:wrap fn :names [...] :inputs [...] :givens [...] :concl raw :extra-opts [...]}`."
+  [what form offset]
+  (cond
+    (given-form? form)
+      (let [raw-bs (second form)
+            pairs (parse-given-bindings what raw-bs offset)
+            raw-pairs (vec (map vec (partition 2 raw-bs)))
+            inner (unwrap-body-prefix what (nth form 2) (+ offset (count pairs)))
+            extra (drop 3 form)]
+        {:wrap (fn [c]
+                 (reduce (fn [acc [_ pred]] `(jank2lean/implies ~pred ~acc))
+                         ((:wrap inner) c)
+                         (reverse pairs)))
+         :names (into (mapv first pairs) (:names inner))
+         :inputs (:inputs inner)
+         :givens (into raw-pairs (:givens inner))
+         :concl (:concl inner)
+         :extra-opts (concat extra (:extra-opts inner))})
+    (forall-sig-form? form)
+      (let [sig (validate-sig what (second form))
+            inner (unwrap-body-prefix what (nth form 2) offset)]
+        {:wrap (fn [c] (signature->statement sig ((:wrap inner) c)))
+         :names (into (sig-intro-names sig) (:names inner))
+         :inputs (into sig (:inputs inner))
+         :givens (:givens inner)
+         :concl (:concl inner)
+         :extra-opts (:extra-opts inner)})
+    :else
+      {:wrap identity
+       :names []
+       :inputs []
+       :givens []
+       :concl form
+       :extra-opts []}))
+
+(defn forall-args
+  "The [name type] pairs of a whole statement `(forall [name type ...] ...)`, or nil."
+  [form]
+  (clojure.core/when (and (seq? form) (symbol? (first form)) (= "forall" (name (first form))))
+    (mapv vec (partition 2 (second form)))))
+
+(defn lemma-parts
+  "deflemma/defthm arguments after the name, as {:doc :stmt :opts :names}:
+  an optional docstring, then either:
+    - a canonical inputs-only vector-pair signature `[[x :nat] [y :nat]]` and a
+      conclusion (or `(l/given [h (pred x) _ (pred2 x)] concl opts?)`); or
+    - a whole statement (or `defclaim` call);
+  followed by an optional options map `{:proof [...] :by ... :uses [...]}`."
+  [what args]
+  (let [doc (clojure.core/when (string? (first args)) (first args))
+        args (if doc (rest args) args)
+        sig? (vector? (first args))
+        body0 (if sig? (second args) (first args))
+        unwrapped (unwrap-body-prefix what body0 0)
+        concl-raw (:concl unwrapped)
+        more (concat (:extra-opts unwrapped) (if sig? (drop 2 args) (rest args)))
+        opts (parse-trailing-opts what more)
+        [stmt names inputs-meta givens-meta]
+        (if sig?
+          (let [sig (validate-sig what (first args))
+                body-stmt ((:wrap unwrapped) (expand-statement-sugar concl-raw))]
+            [(signature->statement sig body-stmt)
+             (into (sig-intro-names sig) (:names unwrapped))
+             (into sig (:inputs unwrapped))
+             (:givens unwrapped)])
+          [((:wrap unwrapped) (expand-statement-sugar concl-raw))
+           (:names unwrapped)
+           (:inputs unwrapped)
+           (:givens unwrapped)])]
+    {:doc doc
+     :stmt stmt
+     :opts opts
+     :names names
+     ;; nil when it isn't known here, as in `(defthm x (some-claim))`.
+     :sig (if (or sig? (seq names))
+            (vec (concat inputs-meta givens-meta))
+            (forall-args concl-raw))
+     :inputs inputs-meta
+     :givens givens-meta
+     :conclusion concl-raw}))
+
+(defn args-meta
+  "`:arglists` for the var of a theorem or proposition, as a defn has it: its
+  signature, a premise with what it says."
+  [sig]
+  (clojure.core/when sig
+    {:arglists `'(~(vec sig))}))
+
+(defn own-step
+  "A step that jank2lean adds: it has no place in the proof that is being written."
+  [step]
+  (with-meta step nil))
+
+(defn proof-code
+  "The proof of lemma-parts as code: the names of its signature are introduced first."
+  [{:keys [opts names]}]
+  (let [by (or (:proof opts) (:by opts) (own-step `auto))
+        steps (concat (clojure.core/when (seq names) [(own-step `(intro ~@names))])
+                      (if (vector? by) by [by]))
+        uses (map (fn [u] `(use-lemma ~u ~u)) (:uses opts))]
+    `(tactics ~@uses ~@(map step-code steps))))
+
+(defn lemma-def
+  "Code defining lemma/thm var `name` from its lemma-parts: shared by deflemma and
+  defthm."
+  [name kind {:keys [doc stmt opts sig] :as parts}]
+  `(def ~(with-meta name (merge (meta name)
+                                {:jank2lean/proof :lemma :jank2lean/kind kind}
+                                (args-meta sig)
+                                (clojure.core/when doc {:doc doc})))
+     (runtime/register-lemma! ~(str *ns* "/" name) '~stmt ~(proof-code parts) ~(str *ns*)
+                              ~kind ~(:trust opts) ~(:effects opts)
+                              '~(assoc (select-keys parts [:doc :inputs :givens :conclusion])
+                                       :expect (get opts :expect :ok)))))
+
+(defn spec-def
+  "Code defining the proposition or specification function var `name`."
+  [name doc sig type body]
+  `(def ~(with-meta name (merge (meta name)
+                                {:jank2lean/proof :spec}
+                                (args-meta sig)
+                                (clojure.core/when doc {:doc doc})))
+     (runtime/register-spec! ~(str *ns* "/" name) '~(vec (mapcat identity sig)) ~type
+                             '~(expand-statement-sugar body) ~(str *ns*) ~doc)))
+
+(defmacro defprop
+  "Define a named proposition using canonical vector-pair binders:
+
+    (defprop sends-only
+      \"From world a to b only sends were added.\"
+      [[a :world] [b :world]]
+      (and ...))
+
+  Use it like a function in statements and proofs: `(sends-only a b)`."
+  [name & args]
+  (let [doc (clojure.core/when (string? (first args)) (first args))
+        [sig body] (if doc (rest args) args)]
+    (spec-def name doc (validate-sig "defprop" sig) "Prop" body)))
+
+(defmacro defspec
+  "Define a function used only by statements and proofs (a ghost value, a
+  natural-number view): `[[name type] ...] return-type body`.
+
+    (defspec nidx \"An entry's index as a natural number.\"
+      [[e Entry]] :nat
+      (nat (int (:index e))))"
+  [name & args]
+  (let [doc (clojure.core/when (string? (first args)) (first args))
+        [sig type body] (if doc (rest args) args)]
+    (spec-def name doc (validate-sig "defspec" sig) `'~type body)))
+
+(def ^{:theorem-op :implies} implies
+  "Theorem marker for implication. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
+  nil)
+
+(def ^{:theorem-op :implies} =>
+  "Alias for implies, for theorem statements."
+  nil)
+
+(def ^{:theorem-op :iff} iff
+  "Theorem marker for logical equivalence. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
+  nil)
+
+(def ^{:theorem-op :eq} eq
+  "Theorem marker for equality. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
+  nil)
+
+(def ^{:theorem-op :neq} neq
+  "Theorem marker for inequality. Use in a prove! statement; the model builder resolves this var and reads :theorem-op."
+  nil)
+
+(def ^{:model-op :ptr-new}
+  ptr-new
+  "Model-level allocation: `(ptr-new v)` is a live JankPtr holding `v`."
+  nil)
+
+(def ^{:model-op :ptr-delete}
+  ptr-delete
+  "Model-level ownership release: `(ptr-delete p)` marks `p` not alive."
+  nil)
+
+(def ^{:model-op :ptr-dead}
+  ptr-dead
+  "True when a modeled JankPtr has lost ownership (`alive = false`)."
+  nil)
+
+(def ^{:model-op :ptr-value}
+  ptr-value
+  "Dereference the value stored in a modeled JankPtr."
+  nil)
+
+(def ^{:model-op :ptr-alive}
+  ptr-alive
+  "The ownership flag of a modeled JankPtr."
+  nil)
+
+(def ^{:model-op :ptr-addr}
+  ptr-addr
+  "The address of a modeled JankPtr."
+  nil)
+
+(def ^{:model-op :cpp-variant}
+  cpp-variant
+  "Internal model-level constructor for a C++ variant, e.g.
+  `(cpp-variant \"Shape\" \"circle\" r)`."
+  nil)
+
+(def ^{:model-op :error-is-string}
+  error-is-string
+  "Catch-all helper: true when the preserved JankError carries a String payload."
+  nil)
+
+(def ^{:model-op :error-string}
+  error-string
+  "Catch-all helper: the String payload, or \"\" for a non-string JankError."
+  nil)
+
+(def ^{:model-op :error-int}
+  error-int
+  "Catch-all helper: the Int32 payload, or 0 for a non-integer JankError."
+  nil)
+
+(def ^{:model-op :exception-is-error}
+  exception-is-error
+  "True when an `Except` result is an error."
+  nil)
+
+(def ^{:model-op :exception-is-ok}
+  exception-is-ok
+  "True when an `Except` result is a value."
+  nil)
+
+(def ^{:model-op :exception-value}
+  exception-value
+  "The value of an `Except` result, or the supplied default for an error."
+  nil)
+
+(def ^{:model-op :exception-is-string}
+  exception-is-string
+  "True when an `Except` error carries a String payload."
+  nil)
+
+(def ^{:model-op :exception-string}
+  exception-string
+  "The String payload of an `Except` error, or \"\" for other errors."
+  nil)
+
+(def ^{:model-op :exception-int}
+  exception-int
+  "The Int32 payload of an `Except` error, or 0 for other errors."
+  nil)
+
+(def ^{:model-op :state-exception-is-error}
+  state-exception-is-error
+  "True when a stateful `Except (JankError × JankState)` result is an error."
+  nil)
+
+(def ^{:model-op :state-exception-is-ok}
+  state-exception-is-ok
+  "True when a stateful `Except` result is a value."
+  nil)
+
+(def ^{:model-op :state-exception-value}
+  state-exception-value
+  "The value of a stateful `Except` result, or the supplied default for an error."
+  nil)
+
+(def ^{:model-op :state-exception-is-string}
+  state-exception-is-string
+  "True when a stateful `Except` error carries a String payload."
+  nil)
+
+(def ^{:model-op :state-exception-string}
+  state-exception-string
+  "The String payload of a stateful `Except` error, or \"\" for other errors."
+  nil)
+
+(def ^{:model-op :state-exception-int}
+  state-exception-int
+  "The Int32 payload of a stateful `Except` error, or 0 for other errors."
+  nil)
+
+(defmacro prove-except!
+  "Explicit result-preserving alias for `prove-with-effects! [:uncaught]`.
+  Functions with escaping throws return `Except JankError value`;
+  use `exception-value`, `exception-is-error`, `exception-string`, and
+  `exception-int` in the theorem statement."
+  [effects theorem proof]
+  `(jank2lean.runtime/prove-runtime-with-except!
+     ~effects nil "" '~theorem ~proof ~(str *ns*)))
+
+(defmacro defcpp-raw
+  "Register a pure jank model for a raw C++ expression, keyed by its raw source.
+  The model is the user's semantic assumption for that expression."
+  [raw model]
+  `(swap! jank2lean.runtime/cpp-raw-models assoc ~raw ~model))
+
+(defmacro defmodel
+  "Translate var `v` as `model` in every proof: wherever the translator meets
+  a call to `v`, it uses `model`'s definition instead. Use it for code that
+  has no Lean meaning (I/O, clocks, C++ calls): the model says what the call
+  does to the modeled world, e.g. a send! that appends to a modeled network.
+  The model is an assumption about `v`; test it against `v` on live jank.
+
+    (l/defmodel raft.server/send! my.world/send-model)"
+  [v model]
+  `(swap! jank2lean.runtime/var-models assoc
+          (jank2lean.runtime/var-key (var ~v))
+          (jank2lean.runtime/var-key (var ~model))))
+
+(defmacro defcpp-model
+  "Map a raw C++ syscall call `cpp-name` (e.g. \"raft_open_write\") to a formal
+  jank model function `model` (pure or stateful over modeled world atoms) so
+  real imperative jank functions calling `(cpp/<cpp-name> ...)` translate
+  directly from Analyzer IR into Lean 4. Every active mapping is recorded in
+  `:assumptions`."
+  [cpp-name model]
+  `(swap! jank2lean.runtime/cpp-fn-models assoc
+          ~(name cpp-name)
+          (jank2lean.runtime/var-key (var ~model))))
+
+(defmacro defunknown
+  "A function that a proof knows nothing about but its types, so that what is proved
+  with it holds for every function of these types:
+
+    (defunknown apply-command \"Whatever the user's store does.\"
+      [[contents :any] [command :nat]] :any)
+
+  Only proofs call it: at runtime it gives nil."
+  [fname doc args ret]
+  (let [params (mapv first args)
+        key (str *ns* "/" fname)]
+    `(do
+       (defn ~fname ~doc ~params nil)
+       (runtime/register-macro-def! ~key ~(pr-str (list 'defn fname params nil)))
+       (swap! runtime/unknown-fns conj ~key)
+       (defschema ~fname ~args ~ret))))
+
+(defn proved-vars
+  "Return the sorted vector of all var keys translated into Lean modules that
+  passed Lean's kernel with :status :ok in this session."
+  ([] (vec (sort (deref runtime/proved-vars))))
+  ([ns-prefix]
+   (vec (sort (filter (fn [k] (str/starts-with? k ns-prefix))
+                      (deref runtime/proved-vars))))))
+
+(defn load!
+  "REPL: (re)load the namespace of source file `path`, whose definitions
+  proofs then translate, as `(require 'the.ns :reload)` does. Use either after
+  editing a file."
+  [path]
+  (let [ns-sym (second (read-string (slurp path)))]
+    (require ns-sym :reload)
+    ns-sym))
+
+(defn reload-forms!
+  "REPL: re-evaluate only the top-level definitions named `names` from source
+  file `path`, in its namespace and in file order: any form whose head is a
+  def… (defn, def, defmacro, and deflemma, defthm, defprop, defschema …, by
+  alias too). After editing a few functions of a large namespace (the
+  translator), or a few lemmas of a proof, this recompiles only them; a full
+  reload recompiles every function, and each is compiled again on its first
+  call, which takes minutes. The file's definitions are recorded for proofs
+  first, as load! records them."
+  [path names]
+  (let [code (slurp path)
+        ns-sym (second (read-string code))
+        wanted (set (map name names))
+        capture (deref runtime/capture-code-fn)
+        ;; record the file's definitions as they are now, as load! does, so
+        ;; proofs translate the re-evaluated functions
+        keys (clojure.core/when capture (capture code "user"))]
+    (swap! runtime/source-files assoc (str ns-sym) path)
+    (clojure.core/when (sequential? keys) (runtime/notify-changed! keys))
+    (binding [*ns* (the-ns ns-sym)]
+      (let [forms (read-string (str "[" code "]"))
+            picked (filter (fn [f] (and (seq? f) (symbol? (first f))
+                                        (str/starts-with? (name (first f)) "def")
+                                        (symbol? (second f))
+                                        (contains? wanted (name (second f)))))
+                           (rest forms))]
+        (doseq [f picked] (eval f))
+        (mapv second picked)))))
+
+(defmacro search!
+  "Search the Lean model for a counterexample to `stmt`, a (forall [x T ...]
+  body), before trying to prove it. `domains` maps each binder to candidate
+  values, e.g. {'st [s1 s2] 'msg [m1 m2]}; Lean evaluates the translated body
+  on every combination and returns the first one where it is false:
+  {:status :counterexample :values {st .. msg ..}}, or {:status :none-found
+  :checked n}. The domain is the bound: none-found is not a proof."
+  [stmt domains]
+  `(jank2lean.runtime/search-runtime! '~stmt ~domains ~(str *ns*)))
+
+(defn models
+  "The registered var models: {\"ns/var\" \"ns/model\"}."
+  []
+  (deref runtime/var-models))
+
+(defmacro prove-partial!
+  "Like `prove-except!`, but model every function as a partial `Except` result.
+  Unannotated loops get 64 steps: of one that wants more, nothing can be proved,
+  not even that it fails."
+  [effects theorem proof]
+  `(jank2lean.runtime/prove-runtime-with-partial!
+     ~effects nil "" '~theorem ~proof ~(str *ns*)))
+
+(defmacro assoc-in
+  "Associate a value at a nested map path using the supported `assoc`/`get`
+  collection model."
+  [m ks v]
+  (let [k (first ks)
+        rest (rest ks)]
+    (if (empty? rest)
+      `(assoc ~m ~k ~v)
+      `(assoc ~m ~k
+              (jank2lean/assoc-in
+                (~'get ~m ~k {})
+                ~(vec rest) ~v)))))
+
+(defmacro update-in
+  "Update a value at a nested map path using the supported `update` model."
+  [m ks f]
+  (let [k (first ks)
+        rest (rest ks)]
+    (if (empty? rest)
+      `(~'update ~m ~k ~f)
+      `(assoc ~m ~k
+              (jank2lean/update-in
+                (~'get ~m ~k {})
+                ~(vec rest) ~f)))))
+
+(defmacro fold
+  "Alias for `reduce` with an explicit initial value."
+  [f init coll]
+  `(~'reduce ~f ~init ~coll))
+
+(defmacro foldl
+  "Alias for `fold`/`reduce` with an explicit initial value."
+  [f init coll]
+  `(~'reduce ~f ~init ~coll))
+
+(defmacro prove!
+  "Prove `theorem` with the jank proof form `proof`. The theorem form is quoted; the proof form is evaluated by the proof macros in this namespace into jank data, then translated to Lean and kernel-checked. Returns \"ok\" or an error string."
+  [theorem proof]
+  `(jank2lean.runtime/prove-runtime!
+     '~theorem ~proof ~(str *ns*)))
+
+(defn theorem-symbol
+  "Normalize a theorem parameter to the definition symbol the translator uses.
+  Accepts a symbol or a var; rejects runtime values that have no definition."
+  [x]
+  (cond
+    (symbol? x) x
+    (var? x) (symbol (subs (str x) 2))
+    :else (throw (str "theorem parameter must be a symbol or var: " x))))
+
+(defn theorem-substitute
+  "Replace symbols in theorem data using `replacements`."
+  [form replacements]
+  (walk/postwalk
+    (fn [x]
+      (if (contains? replacements x)
+        (theorem-symbol (get replacements x))
+        x))
+    form))
+
+(defn spec-value
+  "Normalize a defspec parameter value: vars become qualified symbols;
+  symbols, booleans, numbers, keywords and collections stay as-is."
+  [x]
+  (if (var? x)
+    (symbol (subs (str x) 2))
+    x))
+
+(defn spec-substitute
+  "Replace parameter symbols in spec data using `replacements`."
+  [form replacements]
+  (walk/postwalk
+    (fn [x]
+      (if (contains? replacements x)
+        (spec-value (get replacements x))
+        x))
+    form))
+
+(defn qualify-names
+  "Statement data that means the same in whatever namespace proves it: a
+  symbol through an alias (List/Mem) is qualified with its var's namespace
+  (lean.list/Mem), and so is any non-core var (RaftState, ids-ok?, etc.).
+  Binder names introduced by forall/exists, clojure.core ops, and symbols
+  in `keep`, stay as written."
+  [form keep]
+  (cond
+    (and (symbol? form) (not (contains? keep form)))
+      (let [v (resolve form)]
+        (if (and v (or (namespace form)
+                       (not (str/starts-with? (str v) "#'clojure.core/"))))
+          (symbol (subs (str v) 2))
+          form))
+    (and (seq? form) (symbol? (first form))
+         (or (= (name (first form)) "forall") (= (name (first form)) "exists"))
+         (vector? (second form)))
+      (let [bs (second form)
+            pairs (partition 2 bs)
+            keep2 (into keep (map first pairs))
+            bs2 (vec (mapcat (fn [[b t]] [b (qualify-names t keep)]) pairs))]
+        (clojure.core/apply list
+          (qualify-names (first form) keep)
+          bs2
+          (map (fn [x] (qualify-names x keep2)) (drop 2 form))))
+    (and (seq? form) (symbol? (first form))
+         (or (= (name (first form)) "let") (= (name (first form)) "let*"))
+         (vector? (second form)))
+      (let [bs (second form)
+            pairs (partition 2 bs)
+            [bs2 keep2]
+            (reduce (fn [[acc k] [b rhs]]
+                      [(conj acc b (qualify-names rhs k)) (conj k b)])
+                    [[] keep]
+                    pairs)]
+        (clojure.core/apply list
+          (first form)
+          bs2
+          (map (fn [x] (qualify-names x keep2)) (drop 2 form))))
+    (seq? form) (clojure.core/apply list (map (fn [x] (qualify-names x keep)) form))
+    (vector? form) (mapv (fn [x] (qualify-names x keep)) form)
+    :else form))
+
+(defn vector-pair-sig?
+  "True when `v` is a non-empty canonical vector-pair signature `[[x T] ...]`."
+  [v]
+  (and (vector? v) (seq v) (every? vector? v)))
+
+(defmacro defclaim
+  "Define a reusable theorem claim function (usable in `defthm`, `search!`,
+  `prove-theorem!`, and at the REPL). Uses canonical vector-pair binders:
+
+    ;; Universal claim with vector-pair binders directly (no l/forall needed):
+    (l/defclaim bad-magic [[m0 :nat]]
+      (l/=> (not= m0 82)
+            (= (:ok (decode m0)) false)))
+
+    ;; Parameterized + universal claim (meta-params first, vector-pair binders second):
+    (l/defclaim state-machine-safety [old?]
+      [[ids [:vec :i32]] [actions [:vec Action]]]
+      (l/=> (ids-ok? ids) (< (count actions) 2147483647)
+            (commits-agree? (run-cluster ids actions old?))))
+
+    ;; Classic form:
+    (l/defclaim foo [old?] (l/forall [...] ...))"
+  [name & args]
+  (let [doc (clojure.core/when (string? (first args)) (first args))
+        args (if doc (rest args) args)
+        a0 (first args)
+        a1 (second args)
+        [params raw-body]
+        (cond
+          ;; [meta-params] [[x T] ...] concl
+          (and (vector? a0) (vector-pair-sig? a1))
+          (let [sig (mapv (fn [[n t]] [n (if (seq? t) (expand-statement-sugar t) t)])
+                          (validate-sig "defclaim" a1))
+                concl (expand-statement-sugar (nth args 2))]
+            [a0 (signature->statement sig concl)])
+
+          ;; [[x T] ...] concl  (0 meta-params)
+          (vector-pair-sig? a0)
+          (let [sig (mapv (fn [[n t]] [n (if (seq? t) (expand-statement-sugar t) t)])
+                          (validate-sig "defclaim" a0))
+                concl (expand-statement-sugar a1)]
+            [[] (signature->statement sig concl)])
+
+          ;; Classic [meta-params] form
+          :else
+          [a0 (expand-statement-sugar a1)])
+        template (qualify-names raw-body (set params))
+        pairs (mapcat (fn [p] [`'~p p]) params)]
+    `(defn ~(with-meta name (assoc (meta name) :jank2lean/theorem-fn true))
+       ~@(clojure.core/when doc [doc])
+       ~params
+       (spec-substitute '~template (hash-map ~@pairs)))))
+
+(defmacro prove-theorem!
+  "Prove an already-built theorem value, e.g. `(prove-theorem! (foo 'raft.core/bar) proof)`."
+  [theorem proof]
+  `(jank2lean.runtime/prove-runtime! ~theorem ~proof ~(str *ns*)))
+
+(defmacro have-theorem
+  "Introduce a local hypothesis whose type is an already-built theorem value."
+  [name theorem proof]
+  `(list :have '~name ~theorem ~proof))
+
+(defmacro deflemma
+  "Define a named lemma, proved once per check and referred to by name.
+  Uses canonical vector-pair binders `[[x Node] [y :i32]]`, optional lexical
+  `(l/given [h (pred x)] concl {:proof [...]})`, and optional trailing map
+  `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
+  [name & args]
+  (lemma-def name :lemma (lemma-parts "deflemma" args)))
+
+(def auto
+  "The default proof: introduce the binders, then try rfl, decide, omega,
+  simp_all, (simp [unfold]; grind) and grind in turn, unfolding the jank
+  definitions of the slice. A value (not a call): write `{:by l/auto}` or omit
+  the trailing options map altogether."
+  (list :auto))
+
+(defmacro defthm
+  "Define a named theorem about jank code. It is data until checked:
+
+    (defthm pipeline-preserves-safety-fields
+      \"AppendEntries pipelining preserves all Raft safety fields.\"
+      [[s RaftState] [peer :i32] [sent-last :i32]]
+      (l/same-fields (ops/pipeline-advance-next s peer sent-last) s
+        [:current-term :voted-for :log :commit-index :match :peers :role]))
+
+    (check! pipeline-preserves-safety-fields)
+    (check-ns!)   ;; check every defthm in the current namespace
+
+  Uses canonical vector-pair binders `[[x T] [y U]]`, optional lexical
+  `(l/given [h (pred x)] concl {:proof [...]})`, and optional trailing options
+  map `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
+  [name & args]
+  (lemma-def name :thm (lemma-parts "defthm" args)))
+
+(defn theorem!
+  "`t`, which must be what defthm, deflemma, defsearch or defmutant defines."
+  [t]
+  (when-not (and (map? t) (or (contains? t :stmt) (= :mutant (:kind t))))
+    (throw (ex-info (str "not a theorem (what l/defthm or l/deflemma defines): " (pr-str t))
+                    {:value t})))
+  t)
+
+(declare check-mutant! expected?)
+
+(defn check-one!
+  "check!, as one of many."
+  [t]
+  (case (:kind (theorem! t))
+    :search (runtime/check-search! t)
+    :mutant (check-mutant! t)
+    (runtime/check-named! t)))
+
+(defn check!
+  "Check a theorem defined with `defthm` (or a `deflemma`), a `defsearch` or a
+  `defmutant`. Returns the result map, with :name, and records it for `(status)`.
+  At the REPL, `explain` checks it too and prints what is left to prove. In the cards
+  window (tools/cards.sh) its proof is on the card that stays."
+  [t]
+  (if (contains? #{:search :mutant} (:kind (theorem! t)))
+    (check-one! t)
+    (runtime/asked! t (fn [] (check-one! t)))))
+
+(defn quoted [form]
+  `'~form)
+
+(defmacro defsearch
+  "A named search for values that make a statement false, to run before proving
+  it: Lean evaluates the statement on every combination of the candidates `:in`.
+
+    (defsearch a-vote-can-leave-before-it-is-saved
+      \"What sending first does.\"
+      [[st RaftState] [msg Message]]
+      (= (durable-from? st (send-first-events st msg)) true)
+      {:in {st states msg messages}
+       :expect :counterexample})
+
+  `(check! name)` answers {:status :counterexample :values {st .. msg ..}}, or
+  {:status :none-found :checked n}: no proof, as the candidates are the bound.
+  `:expect` is :none-found unless it says otherwise. What is found can be pinned
+  down too: `:witness` is the counterexample, `:index` is which combination it
+  is, and `:checked` is how many there are."
+  [name & args]
+  (let [{:keys [in expect witness index checked] :as opts} (last args)
+        options #{:in :expect :witness :index :checked}]
+    (when-not (and (map? opts) (map? in) (every? options (keys opts)))
+      (throw (ex-info (str "defsearch " name ": the last argument is a map of :in, "
+                           "{binder candidates ...}, and optionally :expect, :witness, "
+                           ":index and :checked")
+                      {:options opts})))
+    (let [{:keys [doc stmt sig inputs givens conclusion]} (lemma-parts "defsearch" (butlast args))
+          by-name (fn [m] (clojure.core/when m (into {} (map (fn [[k v]] [(quoted k) v]) m))))]
+      `(def ~(with-meta name (merge (meta name) (args-meta sig) (clojure.core/when doc {:doc doc})))
+         (runtime/register-search! ~(str *ns* "/" name) '~stmt ~(str *ns*)
+                                   (fn [] ~(by-name in))
+                                   ~(or expect :none-found)
+                                   (fn [] ~(into {} (remove (fn [[_ v]] (nil? v))
+                                                            {:values (by-name witness)
+                                                             :index index
+                                                             :checked checked})))
+                                   '~{:doc doc :inputs inputs :givens givens
+                                      :conclusion conclusion})))))
+
+(defn meets?
+  "Whether result `r` is what a theorem or search expects. `:expect :error` is a
+  proof that fails: it was tried, and the goal doesn't follow. A statement Lean
+  can't read, a wrong type or a timeout says nothing about the claim, so a theorem
+  that is to fail like that names it: `:expect :timeout`."
+  [expect r]
+  (case expect
+    :error (and (= (:status r) :error)
+                (contains? #{:unsolved-goals :proof-failed} (:reason r)))
+    (or (= expect (:status r)) (= expect (:reason r)))))
+
+(defn result-row
+  "What a check says of theorem or search `t`, short enough to read many: the
+  whole result, too, when it isn't what `t` expects."
+  [t]
+  (let [r (check-one! t)
+        row {:name (symbol (:name t)) :status (:status r)}]
+    (if (meets? (:expect t) r)
+      row
+      (merge row {:expect (:expect t)}
+             (select-keys r [:reason :values :diagnostics :checks])))))
+
+(defmacro defmutant
+  "A known mistake in function `f`, and the theorems and searches that must notice it:
+  a check that also passes with the mistake doesn't say what it seems to.
+
+    (defmutant a-restart-forgets-its-vote
+      \"The server can vote twice in one term.\"
+      core/restarted
+      {(assoc state :role :follower) (assoc state :role :follower :voted-for -1)}
+      {:noticed-by [one-vote-per-term]})
+
+  The map says which form becomes which. Forms are written as they are in the source of
+  `f`, and each is there exactly once: when the code changes, a mutant that no longer
+  fits says so. Nothing but the proofs sees the mistake, and only during the check.
+
+  `(check! name)` checks everything in `:noticed-by` on the real code first, and then with
+  the mistake. It answers {:status :caught} when each one notices: a search finds the
+  wrong case, or a goal of a proof no longer follows. When one still passes it's
+  :missed, which `:expect :missed` says of a mistake that nothing notices yet."
+  [name & args]
+  (let [_ (when-not (and (= 4 (count args)) (string? (first args)))
+            (throw (ex-info (str "defmutant " name ": give what goes wrong as a text, the function, the change and "
+                                 "who notices: (defmutant " name " \"…\" f {form what-it-becomes} {:noticed-by [theorem]})")
+                            {:args args})))
+        [doc f change opts] args
+        v (resolve f)]
+    (when-not v
+      (throw (ex-info (str "defmutant " name ": no function " f) {:of f})))
+    (when-not (and (map? change) (seq change))
+      (throw (ex-info (str "defmutant " name ": after the function comes a map, "
+                           "{form-in-its-source what-it-becomes ...}")
+                      {:change change})))
+    (when-not (and (map? opts) (every? #{:noticed-by :expect} (keys opts)) (seq (:noticed-by opts)))
+      (throw (ex-info (str "defmutant " name ": the last argument is a map of :noticed-by, "
+                           "[theorem ...], and optionally :expect")
+                      {:options opts})))
+    `(def ~(with-meta name (merge (meta name) {:doc doc}))
+       (runtime/register-mutant! {:name ~(str *ns* "/" name)
+                                  :ns ~(str *ns*)
+                                  :kind :mutant
+                                  :doc ~doc
+                                  :of ~(runtime/var-key v)
+                                  :change '~change
+                                  :noticed-by (fn [] ~(:noticed-by opts))
+                                  :expect ~(or (:expect opts) :caught)}))))
+
+(defn steps-dont-fit?
+  "Whether the wrong types in the result `r` are all in steps of a proof, and none is in
+  the code or the statement. The proof fits the code as it is, so its goals are others now."
+  [r]
+  (and (= :type-error (:reason r))
+       (not-any? (fn [d]
+                   (and (not (:jank-step d))
+                        (= :type-error (:reason (runtime/classify-reason :error [d])))))
+                 (:diagnostics r))))
+
+(defn noticed?
+  "Whether the result `r` of a check with a mistake in the code says that something is
+  wrong with it: the case where it is, or a goal that doesn't follow."
+  [r]
+  (or (= :counterexample (:status r))
+      (meets? :error r)
+      (steps-dont-fit? r)))
+
+(defn mutant-verdict
+  "What the results of the checks `ts` with a mistake in the code say: whether they
+  noticed it."
+  [ts results]
+  (let [passes (filterv (fn [[t r]] (meets? (:expect t) r)) (map vector ts results))
+        unclear (remove (fn [[t r]] (or (noticed? r) (meets? (:expect t) r))) (map vector ts results))
+        names (fn [pairs] (str/join ", " (map (fn [[t _]] (:name t)) pairs)))]
+    (cond
+      (seq unclear) {:status :error
+                     :reason (str "this says nothing about the mistake: "
+                                  (str/join ", " (map (fn [[t r]] (str (:name t) " " (or (:reason r) (:status r))))
+                                                      unclear)))}
+      (seq passes) {:status :missed :reason (str (names passes) " still as before")}
+      :else {:status :caught})))
+
+(defn check-mutant-alone! [{:keys [name of change noticed-by]}]
+  (let [ts (noticed-by)
+        problem (runtime/change-problem of change)
+        already (when-not problem (remove expected? (mapv result-row ts)))]
+    (merge {:name name}
+           (cond
+             problem {:status :error :reason problem}
+             (seq already) {:status :error
+                            :reason (str "not as expected without the mistake either: "
+                                         (str/join ", " (map :name already)))}
+             :else
+             (let [results (runtime/call-with-change of change (fn [] (mapv check-one! ts)))]
+               (assoc (mutant-verdict ts results)
+                      :checks (mapv (fn [r] (select-keys r [:name :status :reason :values])) results)))))))
+
+(defn check-mutant!
+  "Check a mistake that defmutant defined: see there."
+  [t]
+  (runtime/call-alone (fn [] (check-mutant-alone! t))))
+
+(defn check-ns!
+  "Check every theorem, search and mutant defined in namespace `ns-sym` (this one if
+  left out), in order: [{:name .. :status ..} ...]. One that isn't what it
+  expects (`:expect`, :ok unless a theorem says otherwise) says what it expected,
+  and why it failed; `(remove expected? (check-ns!))` is only those."
+  ([] (check-ns! (str *ns*)))
+  ([ns-sym]
+   (let [ts (runtime/thms-in-ns (str ns-sym))
+         rows (mapv result-row ts)]
+     ;; The first that isn't as expected is the one to look at.
+     (when-let [t (first (for [[t row] (map vector ts rows)
+                               :when (and @runtime/follower (= :thm (:kind t)) (not (expected? row)))]
+                           t))]
+       (runtime/asked! t (fn [] (check-one! t))))
+     rows)))
+
+(defn expected?
+  "Whether a row of `check-ns!` is what its theorem expects."
+  [row]
+  (not (contains? row :expect)))
+
+(defmacro try-prove
+  "REPL one-liner: check a theorem interactively without naming a `defthm`.
+
+    (l/try-prove [[x :nat] [y :nat]] (= (+ x y) (+ y x)))
+    (l/try-prove [[s RaftState] [peer :i32]]
+      (l/=> (= (:role s) :leader)
+            (l/same-fields (f s peer) s [:current-term :voted-for])))"
+  [& args]
+  (let [{:keys [stmt] :as parts} (lemma-parts "try-prove" args)]
+    `(runtime/prove-runtime! '~stmt ~(proof-code parts) ~(str *ns*))))
+
+(defmacro check-return-range!
+  "T6 return-width obligation checker: given a `defschema`'d function whose
+  return type is a bounded width type (`:u8`, `:u16`, `:u32`, `:u64`, `:i8`,
+  `:i16`, `:i64`, `:isize`, `:usize`), proves that for all inputs in their
+  declared parameter ranges, the return value stays within its declared return
+  range `[lo, hi]` (checked, not assumed!)."
+  [f]
+  (let [ns-str (str *ns*)
+        k (if (namespace f) (str f) (str ns-str "/" (name f)))]
+    `(jank2lean.runtime/check-return-range-runtime! ~k '~f ~ns-str)))
+
+(defn result-of
+  "The result of theorem `t` as it and the code it is about are now (nothing that
+  didn't change is proved again), with the goals of what failed. A result map is
+  returned as it is."
+  [t]
+  (if (:status t) t (runtime/asked! (theorem! t) (fn [] (runtime/check-showing-goals! t)))))
+
+(defn goals
+  "The goals a theorem's proof left unsolved, with jank names:
+  [{:case c :hyps [\"x : Int\" ...] :goal \"add32 x > x\"}]. Takes a defthm,
+  which it checks, or a result map. A branch or a `have` without steps is a goal
+  too, so a proof can be written one goal at a time."
+  [t]
+  (runtime/goals-of (result-of t) (:stmt t)))
+
+(defn format-diagnostics
+  "Format error diagnostics for a defthm/deflemma or result map with `.jank`
+  file/line/step locations, jank-rendered messages, and real-code references. If a
+  step turned the goal into False, it says which step, and what that goal was."
+  [t]
+  (runtime/format-diagnostics-of
+    (if (:status t) t (runtime/asked! (theorem! t) (fn [] (runtime/check-explained! t))))
+    (:stmt t)))
+
+(defn explain
+  "Check a defthm/deflemma and print whether it is proved or, for each error, where
+  it is in the .jank source and which goal is left. Also takes a result map. Of a mistake
+  that defmutant defined it says whether the theorems noticed it."
+  [t]
+  (println (if (= :mutant (:kind t))
+             (let [r (check-mutant! t)
+                   by (str/join ", " (map :name (:checks r)))]
+               (case (:status r)
+                 :caught (str (:name t) ": noticed by " by)
+                 (str (:name t) ": " (name (:status r)) ", " (:reason r))))
+             (format-diagnostics t))))
+
+(defn steps
+  "What each step of the proof of `t` did, proved or not, in the order they ran:
+  [{:step \"(l/simp [f])\" :line .. :before [goal ..] :after [goal ..] :errors [..]} ..].
+  A goal is {:case :hyps :goal}, as in `goals`. A step with no goal after it proved
+  what it was given, or failed: then it has :errors."
+  [t]
+  (:steps (runtime/steps-of (theorem! t))))
+
+(defn lean
+  "Return the exact generated Lean source checked for defthm/deflemma `t`."
+  [t]
+  (runtime/lean-of t))
+
+(defn deps
+  "Return the vector of lemma names that defthm/deflemma `t` depends on."
+  [t]
+  (runtime/deps-of t))
+
+(defn users
+  "Return every checked defthm/deflemma that depends on `t`."
+  [t]
+  (runtime/users-of t))
+
+(defn reached-from
+  "The names of `f`, a qualified symbol, and of all the functions with source that
+  it uses, directly or not. Code that isn't there for your program's main function
+  is code that it never runs, whatever is proved of it."
+  [f]
+  (when-not (find-ns (symbol (namespace f)))
+    (require (symbol (namespace f))))
+  (runtime/reached-from (str f)))
+
+(defn stale
+  "Return registered defthms/deflemmas whose dependency slice changed since they
+  last checked `:ok`."
+  []
+  (runtime/stale-thms))
+
+(defmacro prove-with-trust!
+  "Opt-in trust escape hatch (e.g. `#{:native}` for `native_decide`/`bv_decide`).
+  Records the trust policy explicitly in `:assumptions` while still forbidding
+  `sorry` and user axioms."
+  [trust theorem proof]
+  (let [allowed (if (and (set? trust) (contains? trust :native)) #{:trust-native} #{})]
+    `(jank2lean.runtime/prove-runtime-with-imports!
+       nil "" '~theorem ~proof ~(str *ns*) ~allowed)))
+
+(defmacro model
+  "The Lean model of jank function `f`: {:lean defs :structs ... :names
+  {jank-key lean-name} :model-source ... :assumptions ... :status}."
+  [f]
+  `(jank2lean.runtime/model-of '~f ~(str *ns*)))
+
+(defmacro use-lemma
+  "Proof step: bring lemma `lemma` (defined with `deflemma`) into scope as
+  hypothesis `h`."
+  [h lemma]
+  `(list :use-lemma '~h ~(list :name lemma)))
+
+(defn prove-lemma!
+  "Check a lemma on its own, as a stated theorem."
+  [lemma]
+  (runtime/prove-runtime! (:stmt lemma) (:proof lemma) (:ns lemma)))
+
+(defmacro prove-with!
+  "Low-level variant of prove! that prepends a raw Lean context string before the generated theorem. Prefer prove! and prove-with-imports!; this is the escape hatch for hand-written Lean declarations. Returns a structured result map."
+  [context theorem proof]
+  `(jank2lean.runtime/prove-runtime-with!
+     ~context '~theorem ~proof ~(str *ns*)))
+
+(defmacro prove-with-imports!
+  "Like prove!, but first imports the Lean modules named in the jank collection `imports` (for example [\"Mathlib\"]). `context` is an optional raw Lean context string; pass \"\" normally. The imported oleans must be on Lean's LEAN_PATH."
+  [imports context theorem proof]
+  `(jank2lean.runtime/prove-runtime-with-imports!
+     ~imports ~context '~theorem ~proof ~(str *ns*)))
+
+(defn watch!
+  "Enable automatic re-checking of registered theorems when their captured definitions change."
+  []
+  (runtime/watch!))
+
+(defn unwatch!
+  "Disable automatic re-checking."
+  []
+  (runtime/unwatch!))
+
+(defn statuses
+  "Return the map of theorem id -> last structured result."
+  []
+  (runtime/statuses))
+
+(defn check-many!
+  "Check independent [imports context theorem proof ctx] jobs concurrently, one Lean session per job."
+  [jobs]
+  (runtime/check-many! jobs))
+
+(defn check-affected!
+  "Re-run registered theorems whose dependency slice intersects the given definition keys."
+  [keys]
+  (runtime/check-affected! keys))
+
+(defn status
+  "With no argument: a table (one map per row) of every defthm/deflemma with
+  its last status (:unchecked if never checked), time and lemmas. With a
+  result map: its :status."
+  ([] (runtime/named-status-table))
+  ([result] (:status result)))
+
+(defn ok?
+  "True when a theorem result map has status :ok."
+  [result]
+  (= :ok (:status result)))
+
+;; ---------------------------------------------------------------------------
+;; Human-Auditable Verification & REPL Audit API (Section 24)
+;; ---------------------------------------------------------------------------
+
+(defn audit
+  "Return proof-free human audit records (statement, inputs, `l/given`
+  preconditions, conclusion, transitive real production functions exercised,
+  C++/OS stubs, var models, Lean axioms, status) — ZERO proof tactics.
+  Call `(l/audit)` for all `defthm`s, `(l/audit 'some.ns)` for a namespace,
+  or `(l/audit my-thm)` for one theorem."
+  ([] (runtime/audit-entries))
+  ([target] (runtime/audit-entries target)))
+
+(defn audit-fn
+  "Return all checked `:ok` theorem audit records that transitively exercise
+  production function `fn-ref` (symbol, var, or string like `'raft.server/handle!`)."
+  [fn-ref]
+  (runtime/audit-for-fn fn-ref))
+
+(defn audit-coverage
+  "Return `{:prefix :covered-count :total-ok-thms :by-fn {fn-key [thms...]}}`
+  for all checked `:ok` theorems covering production functions starting with `ns-prefix`."
+  [ns-prefix]
+  (runtime/audit-coverage-summary ns-prefix))
+
+(defn audit-tcb
+  "Aggregate the full Trusted Computing Base (Lean axioms, active `defcpp-model`
+  C++/OS stubs, active `defmodel` var models, nil defaults, `:native` trust
+  opt-ins, and negative non-vacuity mutants) across checked theorems."
+  ([] (runtime/audit-tcb-summary))
+  ([target] (runtime/audit-tcb-summary target)))
+
+(defn print-audit
+  "Print a concise proof-free human audit summary in the REPL."
+  ([] (println (runtime/format-audit-text nil)))
+  ([target] (println (runtime/format-audit-text target))))
+
+(defn audit-markdown
+  "Return a proof-free Markdown audit report string (for human review or docs)."
+  ([] (runtime/format-audit-markdown nil))
+  ([target] (runtime/format-audit-markdown target)))
+
+(defn audit-export-json
+  "Return a single-line JSON array of all checked `defthm` proof-free audit
+  records in this session (consumed by `tools/prove-parallel.py` to generate
+  `AUDIT_REPORT.md`)."
+  []
+  (runtime/audit-export-json))
+
+;; ---------------------------------------------------------------------------
+;; Proof macros. Each expands to ordinary jank data.
+;; ---------------------------------------------------------------------------
+
+(defmacro with-measure
+  "Give a `loop` an explicit affine Nat termination measure. The measure is
+  evaluated with the loop bindings in scope and must decrease by at least one on
+  every `recur`; its initial value must be non-negative and bound the iteration
+  count. Use it when the loop has no automatically recognized decreasing
+  parameter; see `with-measure-proof` for non-affine measures with a registered
+  proof, e.g.
+
+    (with-measure (- 5 i)
+      (loop [i 0]
+        (if (< i 3) (recur (inc i)) i)))"
+  [measure loop-form]
+  (let [bindings (second loop-form)
+        body (drop 2 loop-form)]
+    (list (first loop-form)
+          bindings
+          `(let [~'jank2lean-measure ~measure]
+             (do ~@body)))))
+
+(defmacro with-fuel
+  "Give a `loop` an explicit finite fuel bound. The loop is modeled for at most
+  `fuel` iterations; if it wants more, its result is unknown and nothing can
+  be proved of it. Too little fuel never makes a false claim provable.
+
+    (with-fuel 5
+      (loop [i 0]
+        (if (< i 3) (recur (mod (+ i 1) 5)) i)))"
+  [fuel loop-form]
+  (let [bindings (second loop-form)
+        body (drop 2 loop-form)]
+    (list (first loop-form)
+          bindings
+          `(let [~'jank2lean-fuel ~fuel]
+             (do ~@body)))))
+
+(defmacro defmeasure
+  "Register `proof` as the decrease proof named `name` for `with-measure-proof`.
+  The proof is ordinary jank proof data, e.g. `(tactics (omega))`."
+  [mname proof]
+  (let [k (if (namespace mname) (str mname) (str *ns* "/" (name mname)))]
+    `(do
+       (swap! runtime/measure-proofs assoc ~k ~proof)
+       '~mname)))
+
+(defmacro defrecursion-measure
+  "Attach a user-supplied termination measure to named recursion. The measure
+  is an expression over the function parameters and is emitted as Lean's
+  `termination_by`; `decreasing_by` uses omega and Nat division/mod lemmas.
+
+    (defrecursion-measure f (- 10 n))"
+  [fname measure]
+  (let [k (if (namespace fname) (str fname) (str *ns* "/" (name fname)))]
+    `(do
+       (swap! runtime/named-measures assoc ~k {:measure '~measure :ns ~(str *ns*)})
+       '~fname)))
+
+(defmacro defrecursion-fuel
+  "Bound named recursion by a Nat fuel expression over the function parameters
+  using structural recursion on Nat (zero partial, zero sorry).
+
+    (defrecursion-fuel raft.linearizable/check (+ (count remaining) 1))"
+  [fname fuel]
+  (let [k (if (namespace fname) (str fname) (str *ns* "/" (name fname)))]
+    `(do
+       (swap! runtime/named-fuels assoc ~k {:fuel '~fuel :ns ~(str *ns*)})
+       '~fname)))
+
+(defmacro with-measure-proof
+  "Give a `loop` an explicit measure plus a registered decrease proof. The
+  measure is evaluated with the loop bindings in scope; `measure-name` names a
+  proof registered with `defmeasure`. The generated Lean obligations state that
+  the measure strictly decreases on every supported `recur` path, including
+  `if` and `case` branches, and the supplied jank proof must discharge each of
+  them."
+  [measure-name measure loop-form]
+  (let [bindings (second loop-form)
+        body (drop 2 loop-form)
+        k (if (namespace measure-name)
+            (str measure-name)
+            (str *ns* "/" (name measure-name)))]
+    (list (first loop-form)
+          bindings
+          `(let [~'jank2lean-measure ~measure
+                 ~'jank2lean-measure-proof ~k]
+             (do ~@body)))))
+
+(defmacro defdynamic
+  "Define a dynamic var and register its default for the model:
+    (defdynamic *x* 1)"
+  [name value]
+  (let [k (if (namespace name) (str name) (str *ns* "/" name))
+        dyn (with-meta name {:dynamic true})]
+    `(do
+       (def ~dyn ~value)
+       (swap! jank2lean.runtime/dynamic-defaults assoc ~k ~value)
+       '~name)))
+
+(defmacro defschema
+  "Attach detached type schemas to the var `name`. A single arity uses
+  jankifier's canonical nested parameter form `(defschema f [[x :u32]] :u32)`;
+  several arities repeat `([[args]] ret)`. Flat `[x :u32]` parameter lists are
+  rejected.
+  Types are jankifier keywords; `:nat` is the mathematical opt-out. The
+  function definition itself stays unannotated. A function of another
+  namespace is named as in code: `engine/flush!` or `db.engine/flush!`."
+  [name & specs]
+  (cond
+    (and (= 1 (count specs)) (vector? (first specs)))
+      `(jank2lean.schema/register! '~name ~(str *ns*) '~(first specs) nil)
+    (and (= 2 (count specs)) (vector? (first specs)))
+      `(jank2lean.schema/register! '~name ~(str *ns*) '~(first specs) '~(second specs))
+    :else
+      `(jank2lean.schema/register-arities! '~name ~(str *ns*) '~(vec specs))))
+
+(defmacro defcpp-struct
+  "Map a fully qualified C++ type to a Lean model name, a type var:
+
+    (defcpp-struct Pair \"raw_cstruct_run::Pair\")
+
+  Fields and simple methods are read from captured `cpp/raw` sources.
+  `defcpp-struct` must run after the corresponding `cpp/raw` form."
+  [lean-name cpp-name]
+  `(def ~(with-meta lean-name {:jank2lean/type (str lean-name)
+                               :doc (str "Lean structure " lean-name
+                                      ", the C++ type " cpp-name)})
+     (do
+       (jank2lean.schema/register-cpp-struct!
+         '~lean-name ~cpp-name ~(str *ns*))
+       {:lean ~(str lean-name) :cpp ~cpp-name})))
+
+(defmacro defstruct-model
+  "Define a Lean structure for a model type, as a var of that name that
+  binders, schemas and other structures name as their type. Methods are
+  `(method ret [[arg type] ...] body)`.
+
+    (defstruct-model Entry [[:term :nat] [:index :i32]])"
+  [name fields & methods]
+  `(def ~(with-meta name {:jank2lean/type (str name)
+                          :doc (str "Lean structure " name ": "
+                                 (pr-str fields))})
+     (jank2lean.schema/register-model-struct!
+       '~name '~fields '~(vec methods)
+       ~(str *ns*))))
+
+(defn lean-statement
+  "Lean's statement of the constant lean-name, as #check prints it, with the
+  Lean modules `imports` loaded; nil when no Lean host is loaded. Throws
+  when Lean has no such name. A simproc (simproc? true) has no statement:
+  it is checked by naming it to simp."
+  [lean-name imports simproc?]
+  (when-let [elab (resolve 'jank2lean.host/elab)]
+    (let [src (if simproc?
+                (str "#check (by simp only [" lean-name "] : True)")
+                (str "#check @" lean-name))
+          r (read-string ((deref elab) (str (str/join "," imports) "\n0\n" src)))
+          ds (:diagnostics r)
+          info (some (fn [d] (clojure.core/when (= (:severity d) "information") (:message d))) ds)
+          unknown (some (fn [d] (clojure.core/when (and (= (:severity d) "error")
+                                           (str/includes? (:message d) "nknown"))
+                                  (:message d)))
+                        ds)
+          deprecated (some (fn [d] (clojure.core/when (str/includes? (:message d) "deprecated")
+                                     (first (str/split-lines (:message d)))))
+                           ds)]
+      (cond
+        unknown (throw (ex-info (str "deflean: Lean has no " lean-name ": " unknown)
+                                {:lean lean-name :imports imports}))
+        deprecated (throw (ex-info (str "deflean: " deprecated)
+                                   {:lean lean-name :imports imports}))
+        simproc? (str lean-name ": a simp procedure (simproc); name it in simp")
+        info (if (str/starts-with? info "@") (subs info 1) info)
+        :else (throw (ex-info (str "deflean: Lean has no " lean-name ": "
+                                   (some (fn [d] (clojure.core/when (= (:severity d) "error") (:message d))) ds))
+                              {:lean lean-name :imports imports}))))))
+
+(defn hard-to-read
+  "What makes the name of a Lean fact hard to read, or nil."
+  [sym]
+  (let [n (name sym)]
+    (cond
+      (str/includes? n "'") "the '"
+      (re-find #"[?!]." n) "the ? or ! inside of it"
+      (re-find #"(^|-)[0-9]+(-|$)" n) "the bare number"
+      :else nil)))
+
+(defmacro deflean
+  "A Lean library fact, definition or type, as a var proofs and statements
+  name: (deflean mem-append \"List.mem_append\"). Loading it asks Lean for
+  the name, so a name Lean lacks fails here; the var's doc and value are
+  Lean's statement of it; a name Lean deprecates is refused with Lean's
+  replacement. Proofs use it like any var: with lean.list required :as
+  List, List/mem-append. A name from a Lean library outside
+  Lean's core names its modules: (deflean double \"double\" :imports
+  [\"LeanLibDemo\"]); a simp procedure says so: (deflean reduce-ite
+  \"reduceIte\" :simproc true).
+  The name says what the fact is, to who doesn't know Lean. What Lean calls it can be
+  its :alias: (deflean first-is-in \"List.mem_cons_self\" :alias mem-cons-self).
+
+  Translated code can use a library, too. Of a function it needs what a defschema says,
+  and of a type that values have, that it is one:
+
+    (deflean Files \"Determinismo.FileSystem Char\" :imports [\"Determinismo.Disk\"] :type true)
+    (deflean sync \"Determinismo.FileSystem.sync\" :imports [\"Determinismo.Disk\"]
+      :takes [[files Files] [name :string]] :gives Files)
+
+  At runtime these do nothing: they are for models, such as a defcpp-model.
+
+  Where the library comes from says lean/lakefile.toml of the project, as in every Lean
+  project. It is downloaded and built when it is first needed."
+  [sym lean-name & {:keys [imports simproc alias type takes gives]}]
+  (let [why (hard-to-read sym)
+        _ (cond why (throw (ex-info (str "deflean: " sym " is hard to read: " why
+                                         ". Name it after what the fact says, and give this name as its :alias")
+                                    {:name sym :lean lean-name})))
+        build (resolve 'jank2lean.host/build-modules!)
+        _ (cond (and build (seq imports)) ((deref build) imports))
+        stmt (lean-statement lean-name (or imports []) simproc)
+        value {:lean lean-name :statement stmt}
+        key (str *ns* "/" sym)]
+    `(do
+       (def ~(with-meta sym (merge {:doc stmt}
+                                   (if type
+                                     {:jank2lean/type (str sym)}
+                                     {:jank2lean/lean lean-name})))
+         ~value)
+       ~@(cond (seq imports) [`(swap! runtime/modules-of assoc ~lean-name ~(vec imports))])
+       ~@(cond type [`(jank2lean.schema/register-lean-type! ~(str sym) ~lean-name)])
+       ~@(cond takes [`(runtime/register-macro-def! ~key ~(pr-str (list 'defn sym (mapv first takes) nil)))
+                      `(swap! runtime/lean-fns assoc ~key ~lean-name)
+                      `(defschema ~sym ~takes ~gives)])
+       ~@(cond alias [`(def ~(with-meta alias {:jank2lean/lean lean-name
+                                               :doc (str "Another name for " sym ". " stmt)})
+                         ~value)])
+       (var ~sym))))
+
+(defmacro prove-with-effects!
+  "Like `prove!`, but allow the listed effect names at a boundary, e.g.
+
+    (prove-with-effects! [:println]
+      (forall [x Nat] (eq (print-add x) (+ x 1)))
+      (tactics (intro x) (rfl)))
+
+  Allowed effects are modeled as unit; the theorem is about the pure return
+  value. `:uncaught` is different: escaping exceptions remain `Except` results.
+  Other effects are still rejected with `:effects`."
+  [effects theorem proof]
+  `(jank2lean.runtime/prove-runtime-with-effects!
+     ~effects nil "" '~theorem ~proof ~(str *ns*)))
+
+(defn test-binding
+  "[name test], as if and when take it."
+  [form b]
+  (clojure.core/when-not (and (vector? b) (= 2 (count b)) (symbol? (first b)))
+    (throw (ex-info (str form " takes [name test]: the name is that the test holds in what"
+                         " comes first, and that it doesn't after that. Not " (pr-str b))
+                    {:binding b})))
+  b)
+
+(defmacro when
+  "Get one case out of the way: `yes` proves the goal where the test holds, and the steps
+  after this one go on where it doesn't.
+
+    (l/when [h (= x 0)] (l/simp [h]))
+    (l/omega)                             ; here `h` says that x isn't 0"
+  [binding yes]
+  (let [[h test] (test-binding "l/when" binding)]
+    `(list :when '~h '~test (list ~@(proof-steps yes)))))
+
+(defmacro dsimp
+  "Reduce lets and projections in the goal without rewriting; (dsimp :at h)
+  or (dsimp :at [h :goal]) in hypotheses too."
+  [& args]
+  (if (= (first args) :at)
+    `(list :dsimp '~(second args))
+    `(list :dsimp)))
+
+(defmacro simp-all
+  "Simplify the goal and all hypotheses with the given lemmas or local hypotheses."
+  [& args]
+  `(list :simp-all ~@(map (fn [a] `'~a) args)))
+
+(defmacro simp-at
+  "Simplify hypothesis `hyp` with the given lemmas or local hypotheses."
+  [hyp & args]
+  `(list :simp-at '~hyp ~@(map (fn [a] `'~a) args)))
+
+(defmacro simp*
+  "Simplify using ALL preconditions/hypotheses in scope (`simp [*, ...]`) plus
+  the given lemmas/definitions, eliminating manual hypothesis naming."
+  [& args]
+  (let [[pos m] (keyword-opts args #{:only :at :using})
+        only (get m :only)
+        lemmas (cond (vector? only) only
+                     (vector? (first pos)) (first pos)
+                     :else pos)]
+    `(list :simp2
+           (hash-map
+             :lemmas (vector ~@(map term-code lemmas))
+             :only ~(vector? only)
+             :star true
+             :at '~(get m :at)
+             :using ~(term-code (get m :using))))))
+
+(defmacro simp-only-all
+  "Simplify the goal and all hypotheses using only the given lemmas or local hypotheses."
+  [& args]
+  `(list :simp-only-all ~@(map (fn [a] `'~a) args)))
+
+(defmacro split-at
+  "Split the first if/match in hypothesis `hyp`, then run `proof` on every resulting goal."
+  [hyp proof]
+  `(list :split-at '~hyp ~proof))
+
+(defmacro exists-witness
+  "Close an existential goal with `witness` of type `ty`; the remaining equality is closed by simp with `lemmas`."
+  [ty witness & lemmas]
+  `(list :exists-witness '~ty '~witness ~@(map (fn [l] `'~l) lemmas)))
+
+(defmacro rw-all
+  "Rewrite the goal and all hypotheses with the given terms, left to right."
+  [& terms]
+  `(list :rw-all ~@(map (fn [a] `'~a) terms)))
+
+(defmacro tactics
+  "Sequence proof forms. The forms are evaluated by the proof macros and
+  become one tactic block, its names qualified in the namespace it is
+  written in (runtime/qualify-in), so a proof built by a function in one
+  namespace can be checked from another."
+  [& forms]
+  `(jank2lean.runtime/qualify-in (list :tactics ~@(map step-code forms)) ~(str *ns*)))
+
+(defmacro set-local
+  "Bind `name : type := value` in the goal, replacing occurrences of `value`."
+  [name type value]
+  `(list :set-local
+         '~name
+         '~type
+         '~value))
+
+(defmacro given
+  "Lexically bind forall/implication arguments for a nested proof block
+  (replaces imperative `l/intro`):
+    (l/given [heq] [(l/rw [heq] :at hgt) ...])"
+  [binders body]
+  (let [steps (if (vector? body) body [body])]
+    `(list :tactics (list :intro ~@(map (fn [n] `'~n) binders)) ~@(map step-code steps))))
+
+(defmacro intro
+  "Introduce one or more forall/function binders. The names are syntax, not jank locals."
+  [& names]
+  `(list :intro ~@(map (fn [n] `'~n) names)))
+
+(defmacro subst
+  "Substitute a local variable using an equality hypothesis."
+  [& names]
+  `(list :subst ~@(map (fn [n] `'~n) names)))
+
+(defmacro clear
+  "Remove hypotheses from the context: (clear ih h)."
+  [& names]
+  `(list :clear ~@(map (fn [n] `'~n) names)))
+
+(defmacro rename
+  "Name the newest unnamed hypotheses, the last one last: after split or
+  cases, (rename h) names the condition the branch assumes."
+  [& names]
+  `(list :rename ~@(map (fn [n] `'~n) names)))
+
+(defmacro ^{:jank2lean/lean "rfl"} rfl
+  "Close the goal by reflexivity. As a proof term, (Exists/intro 0 rfl), it
+  is Lean's rfl."
+  []
+  `(list :rfl))
+
+(defmacro omega
+  "Close a linear arithmetic goal using Lean's omega tactic."
+  []
+  `(list :omega))
+
+(defmacro grind
+  "Close a goal using Lean 4's built-in SMT/congruence/boolean grind tactic, with
+  these facts and definitions, too: `(l/grind)`, `(l/grind [created another-file])`."
+  [& [facts]]
+  `(list :grind ~(mapv quoted facts)))
+
+(defmacro grind-with
+  "Simplify using the named definitions/lemmas, then close with Lean 4's grind:
+  `(l/grind-with ops/pipeline-advance-next)`."
+  [& fns]
+  `(list :grind-with ~@(map (fn [f] `'~f) fns)))
+
+(defmacro raw-tactic
+  "Audited escape hatch: emit a raw Lean tactic string inside a proof block.
+  Still subject to the full A1 axiom/sorry/kernel audit."
+  [s]
+  `(list :raw-tactic ~s))
+
+(defmacro cases-on
+  "Case-split on expression `expr` (e.g. `(l/cases-on (:type e))` or a Bool/Option)."
+  [expr]
+  `(list :cases-on ~(term-code expr)))
+
+(defmacro decide
+  "Close a decidable goal using Lean's decide tactic."
+  []
+  `(list :decide))
+
+(defmacro decide-kernel
+  "Close a decidable goal using Lean's kernel reducer (`decide +kernel`), which
+  reduces irreducible definitions (such as fueled stateful loops) directly in the
+  kernel with ZERO extra axioms."
+  []
+  `(list :decide-kernel))
+
+(defmacro assumption
+  "Close the goal using a local hypothesis."
+  []
+  `(list :assumption))
+
+(defmacro contradiction
+  "Close the goal from contradictory hypotheses."
+  []
+  `(list :contradiction))
+
+(defmacro constructor
+  "Apply the goal's constructor, creating one subgoal per constructor argument."
+  []
+  `(list :constructor))
+
+(defmacro or-left
+  "Choose the left disjunct of an or goal."
+  []
+  `(list :or-left))
+
+(defmacro or-right
+  "Choose the right disjunct of an or goal."
+  []
+  `(list :or-right))
+
+(defmacro all-goals
+  "Apply the given proof forms to every current goal."
+  [& forms]
+  `(list :all-goals ~@(map step-code forms)))
+
+(defmacro split
+  "Split the goal (if/match/and/iff) into subgoals; (split :at h) splits the
+  if/match in hypothesis h."
+  [& args]
+  (if (= (first args) :at)
+    `(list :split-at-plain '~(second args))
+    `(list :split)))
+
+(defmacro split-ifs
+  "Case-split every if-then-else in the goal."
+  []
+  `(list :split-ifs))
+
+(defmacro apply
+  "Apply the proof term `term` to the goal, leaving its premises as goals."
+  [term]
+  `(list :apply ~(term-code term)))
+
+(defmacro exact
+  "Close the goal with the proof term `term`: a lemma called like a function,
+  a hypothesis, [a b] for an and/exists, (fn [x hx] …), (by step …)."
+  [term]
+  `(list :exact ~(term-code term)))
+
+(defmacro refine
+  "Like exact, with ?_ holes left as goals: (refine [ha ?_])."
+  [term]
+  `(list :refine ~(term-code term)))
+
+(defmacro specialize
+  "Replace hypothesis h by h applied to arguments: (specialize (h x hx))."
+  [term]
+  `(list :specialize ~(term-code term)))
+
+(defmacro witness
+  "Prove an exists goal by naming the witnesses: (witness x y)."
+  [& terms]
+  `(list :exists-intro ~@(map term-code terms)))
+
+(defmacro show
+  "State the goal in an equal form: (show (= a b))."
+  [ty]
+  `(list :show '~ty))
+
+(defmacro obtain
+  "Destructure a fact into names, like let destructuring:
+
+    (obtain [a b] := term)            ; and / exists
+    (obtain (or h1 h2) := term)       ; or: one goal per case
+    (obtain [p hp] T :by [step …])    ; state T, prove it, destructure it"
+  [pat & more]
+  (let [[before after] (before-proof more)]
+    `(list :obtain '~pat '~(first before) ~(proof-how after))))
+
+(defmacro have
+  "Add a fact named `name`:
+
+    (have h (< a b) := term)
+    (have h (< a b) :by l/omega)      ; one step
+    (have h (< a b) :by [step …])     ; steps, like deflemma's :proof
+    (have h := term)
+    (have h (< a b))                  ; not proved yet: a goal left open
+
+  The older (have name type proof-form) still works."
+  [name & more]
+  (if (or (symbol? (last more)) (= 1 (count more)) (some (fn [x] (or (= x :=) (= x :by))) more))
+    (let [[before after] (before-proof more)
+          ;; (have h (< a b) l/omega): a step's name is that step.
+          [before after] (if (= 2 (count before)) [(take 1 before) [:by (second before)]] [before after])]
+      `(list :have2 '~name '~(first before) ~(proof-how after)))
+    `(list :have
+           '~name
+           '~(first more)
+           ~(second more))))
+
+(defmacro cases
+  "Go on by the cases of a value or a fact. With clauses, each is what it is and then
+  its proof, one step or a vector of steps:
+
+    (l/cases xs
+      []         l/simp
+      [x & more] [(l/unfold f) l/simp])
+
+  A number is 0 or (inc n), a boolean is true or false, and data of l/defdata is :leaf or
+  (:node l r). Without clauses each case is a goal, and the steps after it prove them."
+  [x & clauses]
+  (if (seq clauses)
+    `(list :cases-of ~(term-code x) ~@(clauses-code "l/cases" clauses nil))
+    `(list :cases '~x)))
+
+(defmacro rcases
+  "Destruct hypothesis `hyp` using the patterns in the vector `pats`, for example (rcases h [rfl rfl])."
+  [hyp pats]
+  `(list :rcases
+         ~(if (seq? hyp) (term-code hyp) `'~hyp)
+         '~pats))
+
+(defmacro induction
+  "Induction, with the clauses of `cases`. `:ih` names what is already known of the rest,
+  and `:generalizing` the values that may differ there:
+
+    (l/induction xs :generalizing [acc] :ih ih
+      []         l/simp
+      [x & more] [(l/simp) (l/rw [(ih (+ acc x))]) l/omega])
+
+  For data with several parts of its own type, `:ih` is a vector with a name for each.
+  By the way a function calls itself, the cases are Lean's, with all their names:
+
+    (l/induction [a b] gcd
+      (:case1 a)         (l/simp [gcd])
+      (:case2 a b hb ih) [...])"
+  [x & more]
+  (if (symbol? (first more))
+    `(list :induction '~x '~(first more) ~@(clauses-code "l/induction" (rest more) nil))
+    (let [[opts clauses] (loop [opts {} more more]
+                           (if (contains? #{:generalizing :ih} (first more))
+                             (recur (assoc opts (first more) (second more)) (drop 2 more))
+                             [opts more]))]
+      `(list :induction-of ~(term-code x) '~(get opts :generalizing [])
+             ~@(clauses-code "l/induction" clauses (:ih opts))))))
+
+(defmacro simp
+  "Simplify. (simp), (simp [lemma …]), (simp :only [lemma …]), with
+  :at h / :at [h1 :goal] / :at :all, and :using term (simpa). A lemma is a
+  lemma var, a hypothesis, a definition to unfold, (<- rule), or a Lean
+  library fact (List/foldl). The older (simp a b) still works."
+  [& args]
+  (if (some (fn [a] (or (keyword? a) (vector? a))) args)
+    (let [[pos m] (keyword-opts args #{:only :at :using})
+          only (get m :only)
+          lemmas (cond (vector? only) only
+                       (vector? (first pos)) (first pos)
+                       :else pos)]
+      `(list :simp2
+             (hash-map
+               :lemmas (vector ~@(map term-code lemmas))
+               :only ~(vector? only)
+               :at '~(get m :at)
+               :using ~(term-code (get m :using)))))
+    `(list :simp ~@(map (fn [a] `'~a) args))))
+
+(defmacro simp*
+  "Simplify using ALL preconditions/hypotheses in scope (`simp [*, ...]`) plus
+  the given lemmas/definitions, eliminating manual hypothesis naming."
+  [& args]
+  (let [[pos m] (keyword-opts args #{:only :at :using})
+        only (get m :only)
+        lemmas (cond (vector? only) only
+                     (vector? (first pos)) (first pos)
+                     :else pos)]
+    `(list :simp2
+           (hash-map
+             :lemmas (vector ~@(map term-code lemmas))
+             :only ~(vector? only)
+             :star true
+             :at '~(get m :at)
+             :using ~(term-code (get m :using))))))
+
+(defmacro simp-only
+  "Simplify the goal using only the given lemmas or local hypotheses."
+  [& args]
+  `(list :simp-only ~@(map (fn [a] `'~a) args)))
+
+(defmacro rw
+  "Rewrite with equations: (rw [h (<- lemma) …]) or (rw [h] :at hx). The
+  older (rw a b) still works. Inside a proof term, (rw h t) is t rewritten
+  with h."
+  [& args]
+  (if (vector? (first args))
+    (let [[pos m] (keyword-opts args #{:at})]
+      `(list :rewrite (vector ~@(map term-code (first pos)))
+             '~(get m :at)))
+    `(list :rw ~@(map (fn [a] `'~a) args))))
+
+(defmacro unfold
+  "Unfold the named definitions in the goal, or with :at in a hypothesis."
+  [& names]
+  (if (some (fn [a] (= a :at)) names)
+    (let [[pos m] (keyword-opts names #{:at})]
+      `(list :unfold2 '~(vec pos) '~(get m :at)))
+    `(list :unfold ~@(map (fn [n] `'~n) names))))
+
+(defmacro left "Prove an or goal by its left side." [] `(list :left))
+(defmacro right "Prove an or goal by its right side." [] `(list :right))
+(defmacro exfalso "Prove the goal by proving False." [] `(list :exfalso))
+(defmacro trivial "Close a trivial goal." [] `(list :trivial))
+(defmacro symm "Swap the sides of an equality goal." [] `(list :symm))
+(defmacro congr
+  "Reduce f a = f b to a = b, `n` levels deep (default: all)."
+  [& n]
+  `(list :congr ~@n))
+
+(defmacro then
+  "Run the first step, then each following step on every goal it leaves."
+  [& steps]
+  `(list :then ~@(map step-code steps)))
+
+;; ---------------------------------------------------------------------------
+;; Section 26: Recursive ADTs (l/defdata, l/match), Closed-Dispatch
+;; Protocols/Records/Multimethods/Reify, and IEEE 754 Float Primitives
+;; ---------------------------------------------------------------------------
+
+(defmacro defdata
+  "Define a user-defined (possibly recursive) algebraic inductive datatype that
+  BOTH executes natively in live jank AND compiles to a Lean 4 `inductive` type:
+
+    (l/defdata Expr
+      [:lit [n :nat]]
+      [:add [l Expr] [r Expr]]
+      [:mul [l Expr] [r Expr]])
+
+  Generates live constructor functions (`lit`, `add`, `mul`) and registers
+  schemas & inductive constructors for `l/match`, structural recursion, and
+  `l/induction`."
+  [type-name & clauses]
+  (let [tstr (str type-name)
+        tkw (keyword tstr)
+        ns-str (str *ns*)
+        ctor-defs
+        (mapcat
+          (fn [cl]
+            (let [ckw (first cl)
+                  csym (symbol (name ckw))
+                  fields (vec (rest cl))
+                  params (mapv first fields)
+                  m-entries (concat [:__adt tkw :__tag ckw]
+                                    (mapcat (fn [i p] [(keyword (str "__f" i)) p (keyword (name p)) p])
+                                            (range (count params)) params))
+                  m-form (clojure.core/apply hash-map m-entries)]
+              [`(~'defn ~csym ~params ~m-form)
+               `(jank2lean.schema/register! '~csym ~ns-str '~fields '~type-name)]))
+          clauses)]
+    `(do
+       (def ~(with-meta type-name (assoc (meta type-name) :jank2lean/type true))
+         (jank2lean.schema/register-adt! '~type-name '~(vec clauses) ~ns-str))
+       ~@ctor-defs
+       ~type-name)))
+
+(defmacro defadt
+  "Alias for `l/defdata`."
+  [type-name & clauses]
+  `(jank2lean/defdata ~type-name ~@clauses))
+
+(defmacro match
+  "Pattern-match over a `l/defdata` value. Executes via `case` on `(:__tag x)`
+  in live jank and translates directly to a total native Lean 4 `match`
+  (supporting automatic structural termination on recursive datatypes):
+
+    (l/match e
+      [:lit [n] n]
+      [:add [l r] (+ (eval l) (eval r))]
+      [:_ 0])"
+  [scrutinee & clauses]
+  (let [sym (if (symbol? scrutinee) scrutinee (gensym "__match_"))
+        case-clauses (atom [])
+        default-form (atom nil)]
+    (doseq [cl clauses]
+      (let [tag (first cl)]
+        (cond
+          (or (= tag :_) (= tag :else))
+            (reset! default-form (if (= 2 (count cl)) (second cl) `(do ~@(rest cl))))
+          (and (= 2 (count cl)) (not (vector? (second cl))))
+            (swap! case-clauses into [tag (second cl)])
+          :else
+            (let [binders (second cl)
+                  body (if (= 3 (count cl)) (nth cl 2) `(do ~@(drop 2 cl)))
+                  lets (vec (mapcat (fn [i b]
+                                      [b (list (keyword (str "__f" i)) sym)])
+                                    (range (count binders)) binders))]
+              (swap! case-clauses into
+                     [tag (if (seq lets) `(let ~lets ~body) body)])))))
+    (let [cform (concat `(clojure.core/case ~(list :__tag sym))
+                        (deref case-clauses)
+                        [(deref default-form)])]
+      (if (symbol? scrutinee)
+        cform
+        `(let [~sym ~scrutinee] ~cform)))))
+
+(defmacro defrecord
+  "Define a typed closed record that executes natively in jank (`->Name`,
+  `map->Name`, `Name?`) AND registers a Lean `structure` via `defstruct-model`:
+
+    (l/defrecord Circle [[r :nat]])"
+  [rec-name fields]
+  (let [ns-str (str *ns*)
+        ctor-sym (symbol (str "->" rec-name))
+        map-ctor-sym (symbol (str "map->" rec-name))
+        pred-sym (symbol (str rec-name "?"))
+        kw-fields (mapv (fn [[f t]] [(keyword (name f)) t]) fields)
+        params (mapv first fields)
+        m-entries (concat [:__record (keyword (str rec-name))]
+                          (mapcat (fn [p] [(keyword (name p)) p]) params))]
+    `(do
+       (def ~(with-meta rec-name (assoc (meta rec-name) :jank2lean/type true))
+         (jank2lean.schema/register-model-struct! '~rec-name '~kw-fields [] ~ns-str))
+       (defn ~ctor-sym ~params ~(clojure.core/apply hash-map m-entries))
+       (jank2lean.schema/register! '~ctor-sym ~ns-str '~fields '~rec-name)
+       (jank2lean.schema/register-record-ctor! '~ctor-sym '~rec-name '~fields ~ns-str)
+       (defn ~map-ctor-sym [m#] (assoc m# :__record ~(keyword (str rec-name))))
+       (defn ~pred-sym [x#] (= (:__record x#) ~(keyword (str rec-name))))
+       ~rec-name)))
+
+(defmacro defprotocol
+  "Declare a closed-dispatch protocol over a `l/defdata` sum type:
+
+    (l/defprotocol Measurable
+      (area [[this Shape]] :nat)
+      (scale [[this Shape] [k :nat]] Shape))
+
+  Use `l/extend-protocol` to bind concrete exhaustive implementations for every
+  constructor (both live-executable in jank and kernel-checked in Lean 4)."
+  [proto-name & method-sigs]
+  (let [specs (mapv (fn [ms]
+                      {:name (first ms)
+                       :params (second ms)
+                       :ret (nth ms 2)})
+                    method-sigs)]
+    `(def ~proto-name {:protocol '~proto-name :methods '~specs})))
+
+(defmacro extend-protocol
+  "Bind exhaustive closed-dispatch implementations for a `l/defprotocol` over a
+  `l/defdata` type, generating live executable `defn`s + `l/defschema`s whose
+  Analyzer IR translates directly to total Lean `match` functions:
+
+    (l/extend-protocol Measurable Shape
+      [:circle [r]
+        (area [] (* 3 (* r r)))
+        (scale [k] (circle (* r k)))]
+      [:rect [w h]
+        (area [] (* w h))
+        (scale [k] (rect (* w k) (* h k)))])"
+  [proto-name target-type & ctor-impls]
+  (let [proto-var (resolve proto-name)
+        proto (clojure.core/when proto-var (deref proto-var))
+        methods (:methods proto)
+        adt-def (get (deref jank2lean.schema/adts) (str target-type))
+        _ (when-not adt-def
+            (throw (ex-info (str "extend-protocol " proto-name ": unknown l/defdata target type " target-type)
+                            {:proto proto-name :target target-type})))
+        adt-by-kw (into {} (map (fn [c] [(:kw c) c]) (:ctors adt-def)))
+        impl-kws (set (map first ctor-impls))
+        _ (doseq [ci ctor-impls]
+            (let [ckw (first ci)
+                  binders (second ci)
+                  cdef (get adt-by-kw ckw)]
+              (when-not cdef
+                (throw (ex-info (str "extend-protocol " proto-name ": unknown constructor " ckw " for " target-type)
+                                {:proto proto-name :target target-type :ctor ckw})))
+              (clojure.core/when (not= (count binders) (count (:fields cdef)))
+                (throw (ex-info (str "extend-protocol " proto-name ": constructor " ckw " expects "
+                                     (count (:fields cdef)) " binders, got " (count binders))
+                                {:proto proto-name :target target-type :ctor ckw})))))
+        _ (doseq [c (:ctors adt-def)]
+            (when-not (contains? impl-kws (:kw c))
+              (throw (ex-info (str "extend-protocol " proto-name ": missing constructor " (:kw c) " for " target-type)
+                              {:proto proto-name :target target-type :ctor (:kw c)}))))
+        ns-str (str *ns*)
+        defns
+        (mapcat
+          (fn [{:keys [name params ret]}]
+            (let [this-sym (first (first params))
+                  extra-params (mapv first (rest params))
+                  all-params (into [this-sym] extra-params)
+                  match-clauses
+                  (mapv (fn [ci]
+                          (let [ckw (first ci)
+                                binders (second ci)
+                                mforms (drop 2 ci)
+                                hit (some (fn [mf] (clojure.core/when (= (first mf) name) mf)) mforms)
+                                _ (when-not hit
+                                    (throw (ex-info (str "extend-protocol " proto-name ": missing method " name " for " ckw)
+                                                    {:proto proto-name :method name :ctor ckw})))
+                                mparams (second hit)
+                                mbody (if (= 3 (count hit)) (nth hit 2) `(do ~@(drop 2 hit)))
+                                rebind (vec (mapcat (fn [mp ep] (clojure.core/when (not= mp ep) [mp ep])) mparams extra-params))
+                                body (if (seq rebind) `(let ~rebind ~mbody) mbody)]
+                            [ckw binders body]))
+                        ctor-impls)]
+              (let [defn-form `(~'defn ~name ~all-params
+                                 (jank2lean/match ~this-sym ~@match-clauses))]
+                [defn-form
+                 `(jank2lean.runtime/register-macro-def! ~(str ns-str "/" name) ~(pr-str defn-form))
+                 `(jank2lean.schema/register! '~name ~ns-str '~params '~ret)])))
+          methods)]
+    `(do ~@defns ~proto-name)))
+
+(defmacro defmulti
+  "Define a closed-dispatch multimethod that executes live in jank AND
+  translates to a deterministic Lean 4 closed-dispatch function:
+
+    (l/defmulti eval-op :op [[x OpReq]] :nat)
+    (l/defmethod eval-op :inc [x] (+ (:v x) 1))"
+  [mname dispatch-key params ret]
+  (let [ns-str (str *ns*)
+        table-sym (symbol (str mname "__methods"))
+        arg-syms (mapv first params)
+        dexpr (if (keyword? dispatch-key)
+                (list dispatch-key (first arg-syms))
+                (cons dispatch-key arg-syms))]
+    `(do
+       (def ~table-sym (atom {}))
+       (defn ~mname ~arg-syms
+         (let [dv# ~dexpr
+               tbl# (deref ~table-sym)
+               f# (or (get tbl# dv#) (get tbl# :default))]
+           (when-not f#
+             (throw (ex-info (str "No defmethod for " '~mname " on " dv#) {:dispatch dv#})))
+           (f# ~@arg-syms)))
+       (jank2lean.schema/register-multimethod! '~mname '~dispatch-key '~params '~ret ~ns-str))))
+
+(defmacro defmethod
+  "Register a method implementation for a `l/defmulti` (both live in jank and
+  in the closed-dispatch Lean model)."
+  [mname dispatch-val params & body]
+  (let [ns-str (str *ns*)
+        mkey (if (namespace mname) (str mname) (str ns-str "/" (name mname)))
+        table-sym (symbol (str (name mname) "__methods"))
+        body-form (if (= 1 (count body)) (first body) `(do ~@body))]
+    `(do
+       (swap! ~table-sym assoc ~dispatch-val (fn ~params ~body-form))
+       (jank2lean.schema/register-defmethod! ~mkey '~dispatch-val '~params '~body-form))))
+
+(defmacro reify
+  "Construct an inline closed-dispatch value backed by a `l/defdata`
+  constructor (for protocol/interface reification with Lean proof support):
+
+    (l/reify square 1)"
+  [ctor & args]
+  `(~ctor ~@args))
+
+;; IEEE 754 binary64 (:f64) live + Lean primitives
+(defn f64-nan?
+  "True iff IEEE 754 binary64 `x` is NaN (in live jank: `(not= x x)`; in Lean: `Float.isNaN x`)."
+  [x]
+  (not= x x))
+(defschema f64-nan? [[x :f64]] :bool)
+
+(defn f64-inf?
+  "True iff IEEE 754 binary64 `x` is +Inf or -Inf."
+  [x]
+  (and (= x x) (or (= x (/ 1.0 0.0)) (= x (/ -1.0 0.0)))))
+(defschema f64-inf? [[x :f64]] :bool)
+
+(defn f64-finite?
+  "True iff IEEE 754 binary64 `x` is neither NaN nor ±Inf."
+  [x]
+  (and (= x x) (not (f64-inf? x))))
+(defschema f64-finite? [[x :f64]] :bool)
+
+(defn f64-abs
+  "Absolute value of IEEE 754 binary64 `x` (clears sign bit on `-0.0` to `+0.0`,
+  matching Lean `Float.abs`)."
+  [x]
+  (cond
+    (= x 0.0) 0.0
+    (< x 0.0) (- 0.0 x)
+    :else x))
+(defschema f64-abs [[x :f64]] :f64)
+
+(defmacro first-of
+  "The first of the alternatives (a step or a vector of steps) that works."
+  [& alternatives]
+  `(list :first-of ~@(map step-code alternatives)))
+
+(defmacro try-step
+  "Run a step (or a vector of steps) if it works; otherwise do nothing
+  (Lean's try)."
+  [step]
+  `(list :try-step ~(step-code step)))
+
+(defmacro unfold-at
+  "Unfold the named definitions in hypothesis `hyp`."
+  [hyp & names]
+  `(list :unfold-at '~hyp ~@(map (fn [n] `'~n) names)))
+
+;; Last, as for jank a macro in a namespace comes before the special form of that name.
+(defmacro if
+  "Go on by cases: `h` names the test where it holds, and that it doesn't where it
+  doesn't.
+
+    (l/if [h (< a b)]
+      (l/simp [h])                        ; one step
+      [(l/unfold f) (l/simp [h])])        ; or a vector of steps
+
+  Without proofs both cases are goals, and the steps after it prove them."
+  [binding & proofs]
+  (cond
+    ;; Clojure's `if`, in a form of this namespace that is evaluated again.
+    (contains? #{&env (first &form)} 'if)
+      `(case (boolean ~binding) true ~(first proofs) ~(second proofs))
+    (contains? #{0 2} (count proofs))
+      (let [[h test] (test-binding "l/if" binding)]
+        `(list :if '~h '~test ~@(map (fn [p] `(list ~@(proof-steps p))) proofs)))
+    :else
+      (throw (ex-info (str "(l/if " (pr-str binding) " ...) takes a proof for where it holds and"
+                           " one for where it doesn't. To prove only the first here, use l/when")
+                      {:proofs proofs}))))

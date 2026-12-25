@@ -1,0 +1,80 @@
+(ns raft-chaos-run
+  (:require [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.core :as core]
+            [raft.storage :as storage]
+            [clojure.string :as str]))
+
+(defn show [label value]
+  (println label value))
+
+(defn run-steps [servers net now n]
+  (loop [i 0]
+    (when (< i n)
+      (swap! now + 20)
+      (transport/poll! net)
+      (doseq [s (vals servers)] (server/tick! s))
+      (doseq [s (vals servers)] (server/receive! s))
+      (recur (inc i)))))
+
+(defn make-servers [net clock]
+  (into {} (map (fn [id] [id (server/new-server id [1 2 3] net {:clock clock})])
+                [1 2 3])))
+
+(let [now (atom 0)
+      clock (fn [] (deref now))
+      net (transport/memory-network {:drop-every 11 :duplicate-every 7})
+      servers (make-servers net clock)]
+  (run-steps servers net now 200)
+  (let [leader (first (filter server/leader? (vals servers)))]
+    (show "raft-chaos-drop-leader:" (when leader (:id leader)))
+    (when leader
+      (server/submit! leader :chaos-a))
+    (run-steps servers net now 120)
+    (show "raft-chaos-drop-committed:"
+          (map (fn [s] [(:id s) (server/committed-commands s)]) (vals servers)))
+    (show "raft-chaos-sent:" (deref (:sent net)))))
+
+(let [now (atom 0)
+      clock (fn [] (deref now))
+      net (transport/memory-network)
+      servers (make-servers net clock)]
+  (run-steps servers net now 40)
+  (let [leader (first (filter server/leader? (vals servers)))
+        old (:id leader)
+        peers [1 2 3]
+        pairs (into #{} (mapcat (fn [p] [[old p] [p old]]) peers))]
+    (reset! (:partition net) pairs)
+    (run-steps servers net now 120)
+    (let [others (filter (fn [s] (and (not= (:id s) old)
+                                      (server/leader? s)))
+                         (vals servers))]
+      (show "raft-chaos-partition-old:" old)
+      (show "raft-chaos-partition-new:" (map (fn [s] (:id s)) others)))))
+
+(let [dir (str "/tmp/raft-chaos-restart-" (cpp/jank.runtime.current_time))
+      open-store (fn [] (storage/open! dir (core/new-state 1 [1 2 3])))
+      now (atom 0)
+      clock (fn [] (deref now))
+      net (transport/memory-network)
+      s1 (server/new-server 1 [1 2 3] net {:clock clock :store (open-store)})
+      s2 (server/new-server 2 [1 2 3] net {:clock clock})
+      s3 (server/new-server 3 [1 2 3] net {:clock clock})
+      servers {1 s1 2 s2 3 s3}]
+  (run-steps servers net now 40)
+  (let [leader (first (filter server/leader? (vals servers)))]
+    (when leader
+      (server/submit! leader :restart-a))
+    (run-steps servers net now 60)
+    (server/stop! s1)
+    (let [restarted (server/new-server 1 [1 2 3] net {:clock clock :store (open-store)})
+          servers2 {1 restarted 2 s2 3 s3}]
+      (run-steps servers2 net now 80)
+      ;; A new leader commits what an older one left with the first command of its own term.
+      (when-let [leader (first (filter server/leader? (vals servers2)))]
+        (server/submit! leader :restart-b))
+      (run-steps servers2 net now 40)
+      (show "raft-chaos-restart-log:"
+            (map :command (rest (:log (deref (:state restarted))))))
+      (show "raft-chaos-restart-committed:"
+            (server/committed-commands restarted)))))

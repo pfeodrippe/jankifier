@@ -1,0 +1,697 @@
+(ns raft.core
+  "Pure Raft state machine: terms, votes, log matching, commit advancement.")
+
+(defn entry [term index command]
+  ;; Every entry carries its client fields and configuration payload;
+  ;; -1 means "not a client request", and [] means "not a configuration entry".
+  ;; Client ids are >= 0 (the soak test uses 0), and nothing here relies on nil.
+  {:term term :index index :command command :client-id -1 :request-id -1 :config []})
+
+(defn config-entry? [e]
+  (not (empty? (:config e))))
+
+(defn config-entry [term index config]
+  (assoc (entry term index 0) :config (vec config)))
+
+(defn active-config [base log]
+  (reduce (fn [cfg e]
+            (if (config-entry? e) (:config e) cfg))
+          base
+          log))
+
+(defn latest-config-index [state]
+  (reduce (fn [idx e]
+            (if (config-entry? e) (:index e) idx))
+          0
+          (:log state)))
+
+(defn client-entry? [e]
+  ;; `get` with -1 also reads entries persisted before the fields existed.
+  (and (>= (get e :client-id -1) 0)
+       (>= (get e :request-id -1) 0)))
+
+(defn initial-log []
+  [(entry 0 0 nil)])
+
+(defn empty-peer-map []
+  {})
+
+(defn empty-store
+  "What a node has applied before any entry: `:contents` is the user's, and `:done` has
+  the last request of each client."
+  []
+  {:contents nil :done {}})
+
+(defn new-state [id peers]
+  {:id id
+   :peers (vec peers)
+   :current-term 0
+   :voted-for -1
+   :log (initial-log)
+   :commit-index 0
+   :snapshot-index 0
+   :snapshot-term 0
+   :snapshot-store (empty-store)
+   :snapshot-config (vec peers)
+   :role :follower
+   :leader 0
+   :votes []
+   :match (empty-peer-map)
+   :next (empty-peer-map)})
+
+(defn restarted
+  "`state`, read back from disk, as a node starts with it: a follower that knows
+  no leader. Leading or counting votes ended with the process (Raft, figure 2):
+  a snapshot saved by a leader must not bring it back as one, in a later term.
+  How far the log is committed it learns again from a leader, so a node needn't
+  save that: only what its snapshot has is committed for sure."
+  [state]
+  (assoc state
+         :commit-index (:snapshot-index state)
+         :role :follower
+         :leader 0
+         :votes []
+         :match (empty-peer-map)
+         :next (empty-peer-map)))
+
+(defn missing-entry []
+  (entry 0 -1 0))
+
+(defn last-entry [log]
+  (or (peek log) (missing-entry)))
+
+(defn last-index [log]
+  (:index (last-entry log)))
+
+(defn last-term [log]
+  (:term (last-entry log)))
+
+(defn entry-at [log i]
+  (reduce
+    (fn [found e]
+      (if (= (:index e) i) e found))
+    (missing-entry)
+    log))
+
+(defn quorum [peers]
+  (inc (quot (count peers) 2)))
+
+(defn member? [xs x]
+  (pos? (count (filter (fn [v] (= v x)) xs))))
+
+(defn add-vote [votes id]
+  (if (member? votes id)
+    votes
+    (conj votes id)))
+
+(defn add-vote-acc [acc v]
+  (add-vote acc v))
+
+(defn distinct-votes [votes]
+  (reduce add-vote-acc [] votes))
+
+(defn majority? [peers votes]
+  (>= (count (distinct-votes votes)) (quorum peers)))
+
+(defn up-to-date? [state term index]
+  (let [lt (last-term (:log state))
+        li (last-index (:log state))]
+    (or (> term lt)
+        (and (= term lt) (>= index li)))))
+
+(defn vote-request [from to term candidate-id last-log-index last-log-term]
+  {:type :request-vote
+   :from from
+   :to to
+   :term term
+   :candidate-id candidate-id
+   :last-log-index last-log-index
+   :last-log-term last-log-term})
+
+(defn reply-vote [from to term granted]
+  {:type :request-vote-response
+   :from from
+   :to to
+   :term term
+   :granted granted})
+
+(defn vote-next-term [current term]
+  (if (> term current) term current))
+
+(defn vote-advance-state [state term]
+  (let [current (:current-term state)
+        advanced (> term current)]
+    (assoc state
+           :current-term (vote-next-term current term)
+           :voted-for (if advanced -1 (:voted-for state))
+           :role (if advanced :follower (:role state))
+           :leader (if advanced 0 (:leader state)))))
+
+(defn vote-grant-condition? [state msg]
+  (let [term (:term msg)
+        current (:current-term state)
+        s (vote-advance-state state term)]
+    (and (not (< term current))
+         (= (:from msg) (:candidate-id msg))
+         (not (= (:candidate-id msg) 0))
+         (not (= (:candidate-id msg) -1))
+         (or (= (:voted-for s) -1)
+             (= (:voted-for s) (:candidate-id msg)))
+         (up-to-date? s (:last-log-term msg) (:last-log-index msg)))))
+
+(defn request-vote-granted? [state msg]
+  (vote-grant-condition? state msg))
+
+(defn request-vote-state [state msg]
+  (if (vote-grant-condition? state msg)
+    (assoc (vote-advance-state state (:term msg))
+           :voted-for (:candidate-id msg)
+           :role :follower
+           :leader 0)
+    (vote-advance-state state (:term msg))))
+
+(defn handle-request-vote [state msg]
+  (let [s (request-vote-state state msg)]
+    {:state s
+     :reply (reply-vote (:id state) (:from msg)
+                        (:current-term s)
+                        (request-vote-granted? state msg))}))
+
+(defn append-request [from to term leader-id prev-log-index prev-log-term entries leader-commit]
+  {:type :append-entries
+   :from from
+   :to to
+   :term term
+   :leader-id leader-id
+   :prev-log-index prev-log-index
+   :prev-log-term prev-log-term
+   :entries entries
+   :leader-commit leader-commit})
+
+(defn reply-append [from to term success match-index]
+  {:type :append-entries-response
+   :from from
+   :to to
+   :term term
+   :success success
+   :match-index match-index})
+
+(defn merge-entry [log e]
+  (let [i (:index e)
+        old (entry-at log i)]
+    (if (and (not= (:index old) -1)
+             (= (:term old) (:term e)))
+      log
+      (conj (vec (filter (fn [x] (< (:index x) i)) log)) e))))
+
+(defn merge-log [base entries]
+  (reduce merge-entry base entries))
+
+;; Index of the last entry an AppendEntries carries (its prev index when it
+;; carries none): the follower's log is verified against the leader's only up
+;; to here, so the reply and the commit index stop here too.
+(defn last-new-index [msg]
+  (let [entries (:entries msg)]
+    (if (empty? entries)
+      (:prev-log-index msg)
+      (:index (last entries)))))
+
+(defn append-entries-state [state msg]
+  (let [term (:term msg)
+        current (:current-term state)]
+    (if (< term current)
+      state
+      ;; A higher term clears the vote (R2): voted-for belongs to a term.
+      (let [s (assoc state
+                     :current-term term
+                     :voted-for (if (> term current) -1 (:voted-for state))
+                     :role :follower
+                     :leader (:leader-id msg))
+            prev (:prev-log-index msg)
+            prev-term (:prev-log-term msg)
+            existing (entry-at (:log s) prev)]
+        (if (or (= (:index existing) -1)
+                (not= (:term existing) prev-term))
+          s
+          ;; Raft §5.3: delete entries only on a conflict (merge-entry). The
+          ;; follower used to truncate everything after prev first, so a stale
+          ;; or reordered AppendEntries erased entries it did not mention,
+          ;; including committed ones.
+          (let [entries (:entries msg)
+                log (merge-log (:log s) entries)
+                last-new (last-new-index msg)
+                commit (min (:leader-commit msg) last-new)
+                s2 (assoc s
+                          :log log
+                          :peers (active-config (:snapshot-config s) log)
+                          :commit-index (max (:commit-index s) commit))]
+            s2))))))
+
+(defn append-entries-reply [state msg]
+  (let [term (:term msg)
+        current (:current-term state)]
+    (if (< term current)
+      (reply-append (:id state) (:from msg) current false 0)
+      (let [s (assoc state
+                     :current-term term
+                     :role :follower
+                     :leader (:leader-id msg))
+            prev (:prev-log-index msg)
+            prev-term (:prev-log-term msg)
+            existing (entry-at (:log s) prev)]
+        (if (or (= (:index existing) -1)
+                (not= (:term existing) prev-term))
+          (reply-append (:id state) (:from msg) term false (last-index (:log s)))
+          (reply-append (:id state) (:from msg) term true
+                        (last-new-index msg)))))))
+
+(defn handle-append-entries [state msg]
+  {:state (append-entries-state state msg)
+   :reply (append-entries-reply state msg)})
+
+(defn become-candidate [state]
+  (let [term (inc (:current-term state))]
+    (assoc state
+           :current-term term
+           :role :candidate
+           :voted-for (:id state)
+           :leader 0
+           :votes [(:id state)]
+           :match {}
+           :next {})))
+
+(defn become-leader [state]
+  (let [peers (:peers state)
+        li (last-index (:log state))
+        match (reduce (fn [m p]
+                        (assoc m p (if (= p (:id state)) li 0)))
+                      (empty-peer-map) peers)
+        next (reduce (fn [m p] (assoc m p (inc li)))
+                     (empty-peer-map) peers)]
+    (assoc state
+           :current-term (:current-term state)
+           :role :leader
+           :leader (:id state)
+           :votes (:votes state)
+           :match match
+           :next next)))
+
+(defn start-election
+  "Become a candidate for the next term when this node is a member of its
+  active configuration. A single-node cluster elects itself at once: its own
+  vote is a majority (R6). A non-member (unconfigured joining node or removed
+  node) does not start elections."
+  [state]
+  (if (member? (:peers state) (:id state))
+    (let [s (become-candidate state)]
+      (if (majority? (:peers s) (:votes s))
+        (become-leader s)
+        s))
+    state))
+
+(defn match-values
+  "How far each member's log is known to match the leader's: 0 for a member
+  that has not answered. A learner's answers are in `match` too, and are left
+  out here, as only members decide what is committed."
+  [peers match]
+  (map (fn [p] (get match p 0)) peers))
+
+(defn count-at-least [values x]
+  (count (filter (fn [v] (>= v x)) values)))
+
+(defn commit-candidate [peers match]
+  (let [values (match-values peers match)
+        q (quorum peers)]
+    (reduce (fn [best v]
+              (if (and (>= (count-at-least values v) q)
+                       (> v best))
+                v
+                best))
+            0
+            values)))
+
+(defn commit-index-next [commit current-term candidate candidate-term]
+  (max commit
+       (if (and (>= candidate commit)
+                (>= candidate 1)
+                (= candidate-term current-term))
+         candidate
+         commit)))
+
+(defn advance-commit-to [state candidate]
+  (let [old (:commit-index state)
+        next (commit-index-next old
+                                (:current-term state)
+                                candidate
+                                (:term (entry-at (:log state) candidate)))]
+    (assoc state :commit-index (max old next))))
+
+(defn advance-commit [state]
+  (let [cand (commit-candidate (:peers state) (:match state))]
+    (if (or (<= cand (:commit-index state)) (< cand (latest-config-index state)))
+      state
+      (advance-commit-to state cand))))
+
+(defn append-command
+  "The leader's state with `command` at the end of its log. Its own match index goes up
+  with it (when it is a member), and a cluster of one node commits at once."
+  [state command]
+  (let [i (inc (last-index (:log state)))
+        m (if (member? (:peers state) (:id state))
+            (assoc (:match state) (:id state) i)
+            (:match state))
+        s (assoc state
+                 :log (conj (:log state) (entry (:current-term state) i command))
+                 :match m)]
+    (advance-commit s)))
+
+(defn append-commands
+  "The leader's state with all of `commands` at the end of its log."
+  [state commands]
+  (reduce append-command state commands))
+
+(defn last-request
+  "The newest request of the client that this node has, committed or not, or -1."
+  [state client-id]
+  (reduce (fn [newest e]
+            (if (= client-id (:client-id e))
+              (max newest (:request-id e))
+              newest))
+          (get (:done (:snapshot-store state)) client-id -1)
+          (:log state)))
+
+(defn new-client-request?
+  "A client asks one thing at a time, with ids that go up."
+  [state client-id request-id]
+  (and (not (neg? client-id))
+       (not (neg? request-id))
+       (> request-id (last-request state client-id))))
+
+(defn append-client-entry [state client-id request-id command]
+  (let [i (inc (last-index (:log state)))
+        e (assoc (entry (:current-term state) i command)
+                 :client-id client-id
+                 :request-id request-id)
+        m (if (member? (:peers state) (:id state))
+            (assoc (:match state) (:id state) i)
+            (:match state))
+        s (assoc state
+                 :log (conj (:log state) e)
+                 :match m)]
+    (advance-commit s)))
+
+;; The index of the next entry the leader sends peer: its guess for the peer,
+;; or just past its own log.
+(defn next-index [state peer]
+  (get (:next state) peer (inc (last-index (:log state)))))
+
+;; Raft §5.3: a follower that lacks the entry before next makes the leader back
+;; off and send from earlier. The rejection carries the follower's last index: go
+;; straight past it, but back at least one, and never to what the follower is
+;; known to hold. If it rejects even that, it has compacted that entry: a
+;; snapshot of its own, past the leader's. Going further back, to a snapshot it
+;; doesn't need, never ended; its last index is where to look again.
+(defn next-after-reject [state from last-index-there]
+  (let [next (next-index state from)
+        known (inc (get (:match state) from 0))]
+    (if (> next known)
+      (max known (min (dec next) (inc last-index-there)))
+      (inc (min last-index-there (last-index (:log state)))))))
+
+(defn append-response-state [state term success from match-index]
+  (let [s (if (> term (:current-term state))
+            (assoc state :current-term term :voted-for -1 :role :follower :leader 0)
+            state)]
+    ;; Only a response in this leader's own term counts: a success from an older
+    ;; term matched an older log. A learner's answer moves its :match and :next
+    ;; like a member's, which is how it catches up; match-values leaves it out of
+    ;; the commit.
+    (if (or (not= (:role s) :leader)
+            (not= term (:current-term s)))
+      s
+      (if success
+        ;; Raft §5.3: an old answer takes back neither :match nor :next. But
+        ;; :next goes past what the follower has even when :match knew it: a late
+        ;; rejection may have put it below the snapshot, and the leader would
+        ;; send that snapshot forever to a follower that has it.
+        (let [s (assoc s :next (assoc (:next s) from (max (next-index s from) (inc match-index))))]
+          (if (> match-index (get (:match s) from 0))
+            (advance-commit (assoc s :match (assoc (:match s) from match-index)))
+            s))
+        (assoc s :next (assoc (:next s) from (next-after-reject s from match-index)))))))
+
+(defn handle-append-response [state msg]
+  (append-response-state state (:term msg) (:success msg)
+                         (:from msg) (:match-index msg)))
+
+(defn vote-response-eligible? [state term granted]
+  (if (= (:role state) :candidate)
+    (if granted
+      (= term (:current-term state))
+      false)
+    false))
+
+(defn vote-response-state [state term granted from]
+  (if (vote-response-eligible? state term granted)
+    (if (member? (:peers state) from)
+      (let [votes (add-vote (:votes state) from)]
+        (if (majority? (:peers state) votes)
+          (become-leader (assoc state :votes votes))
+          (assoc state :votes votes)))
+      state)
+    state))
+
+(defn step-down
+  "Adopt a newer term as a follower with no vote in it."
+  [state term]
+  (assoc state :current-term term :voted-for -1 :role :follower :leader 0))
+
+(defn handle-vote-response [state msg]
+  (if (> (:term msg) (:current-term state))
+    ;; A newer term exists: step down (R3).
+    (step-down state (:term msg))
+    (vote-response-state state (:term msg) (:granted msg) (:from msg))))
+
+(defn commit? [state index]
+  (<= index (:commit-index state)))
+
+(defn commands-after-snapshot
+  "The committed entries with a command that the snapshot doesn't have yet."
+  [state]
+  (let [snap (:snapshot-index state)
+        commit (:commit-index state)]
+    (filter (fn [e] (and (> (:index e) snap)
+                         (<= (:index e) commit)
+                         (not (config-entry? e))))
+            (:log state))))
+
+(defn committed-store
+  "The store after every committed entry. `apply-entry` gives the one after an entry,
+  of the one before it and the entry."
+  [state apply-entry]
+  (reduce apply-entry (:snapshot-store state) (commands-after-snapshot state)))
+
+(defn compact!
+  "Forgets the log before `index`, a committed entry: the snapshot has the store after it."
+  [state index apply-entry]
+  (if (or (<= index (:snapshot-index state))
+          (> index (:commit-index state)))
+    state
+    (let [e (entry-at (:log state) index)]
+      (if (= (:index e) -1)
+        state
+        (let [old-snap (:snapshot-index state)
+              newly (filter (fn [x]
+                              (and (> (:index x) old-snap)
+                                   (<= (:index x) index)))
+                            (:log state))
+              new-snap-cfg (active-config (:snapshot-config state) newly)]
+          (if (empty? new-snap-cfg)
+            state
+            (let [commands (filter (fn [x] (not (config-entry? x))) newly)
+                  kept (vec (filter (fn [x] (>= (:index x) index)) (:log state)))]
+              (assoc state
+                     :snapshot-index index
+                     :snapshot-term (:term e)
+                     :snapshot-store (reduce apply-entry (:snapshot-store state) commands)
+                     :snapshot-config new-snap-cfg
+                     :log kept))))))))
+
+(defn install-snapshot-request
+  [from to term leader-id last-included-index last-included-term
+   snapshot-entry snapshot-store snapshot-config]
+  {:type :install-snapshot
+   :from from
+   :to to
+   :term term
+   :leader-id leader-id
+   :last-included-index last-included-index
+   :last-included-term last-included-term
+   :snapshot-entry snapshot-entry
+   :snapshot-store snapshot-store
+   :snapshot-config snapshot-config})
+
+;; Raft §7 InstallSnapshot: adopt a leader's snapshot when it is ahead of
+;; commit-index. Step 6 keeps existing log entries after last-included-index
+;; when the entry at last-included-index already matches its term.
+(defn install-snapshot-state [state msg]
+  (let [term (:term msg)
+        current (:current-term state)]
+    (if (< term current)
+      state
+      (let [s (assoc state
+                     :current-term term
+                     :voted-for (if (> term current) -1 (:voted-for state))
+                     :role :follower
+                     :leader (:leader-id msg))
+            last-inc (:last-included-index msg)
+            last-term (:last-included-term msg)]
+        (if (or (<= last-inc (:commit-index s))
+                (<= last-inc (:snapshot-index s))
+                (<= last-inc 0))
+          s
+          (let [existing (entry-at (:log s) last-inc)
+                keep-suffix (and (not= (:index existing) -1)
+                                 (= (:term existing) last-term))
+                new-log (if keep-suffix
+                          (vec (filter (fn [x] (>= (:index x) last-inc)) (:log s)))
+                          [(:snapshot-entry msg)])
+                snap-cfg (:snapshot-config msg)]
+            (assoc s
+                   :log new-log
+                   :peers (active-config snap-cfg new-log)
+                   :snapshot-index last-inc
+                   :snapshot-term last-term
+                   :snapshot-store (:snapshot-store msg)
+                   :snapshot-config snap-cfg
+                   :commit-index last-inc)))))))
+
+(defn install-snapshot-reply [state msg]
+  (let [term (:term msg)
+        current (:current-term state)]
+    (if (< term current)
+      (reply-append (:id state) (:from msg) current false 0)
+      (reply-append (:id state) (:from msg) term true (:last-included-index msg)))))
+
+(defn handle-install-snapshot [state msg]
+  {:state (install-snapshot-state state msg)
+   :reply (install-snapshot-reply state msg)})
+
+;; Local peer-list helpers (for unit tests / offline configuration).
+;; Live Raft clusters must use the log-replicated single-server transitions
+;; `append-add-peer` / `append-remove-peer` (wired into `raft.server/add-peer!`
+;; and `raft.server/remove-peer!`).
+(defn add-peer [state peer]
+  (if (some (fn [p] (= p peer)) (:peers state))
+    state
+    (assoc state :peers (conj (:peers state) peer))))
+
+(defn remove-peer [state peer]
+  (if (= peer (:id state))
+    state
+    (assoc state :peers (vec (remove (fn [p] (= p peer)) (:peers state))))))
+
+;; Raft single-server membership changes (Ongaro PhD §4.1 + 2015 erratum):
+;; A leader may append a single-server add/remove configuration entry only
+;; when every prior configuration entry in its log is already committed AND
+;; the leader has committed an entry from its own current term. The new
+;; configuration takes effect immediately upon log append, and rolls back
+;; automatically if an uncommitted configuration entry is overwritten.
+
+(defn remove-from-vec [xs x]
+  (vec (filter (fn [p] (not= p x)) xs)))
+
+(defn remove-peer-key [m peer]
+  (reduce (fn [acc p]
+            (if (= (nth p 0) peer) acc (assoc acc (nth p 0) (nth p 1))))
+          (empty-peer-map)
+          m))
+
+(defn can-change-config? [state]
+  (and (= (:role state) :leader)
+       (<= (latest-config-index state) (:commit-index state))
+       (>= (:commit-index state) 1)
+       (= (:term (entry-at (:log state) (:commit-index state)))
+          (:current-term state))))
+
+(defn can-add-peer? [state peer]
+  (and (can-change-config? state)
+       (not= peer -1)
+       (not= peer 0)
+       (not (member? (:peers state) peer))))
+
+(defn append-add-peer [state peer]
+  (if (can-add-peer? state peer)
+    (let [i (inc (last-index (:log state)))
+          new-peers (conj (:peers state) peer)
+          e (config-entry (:current-term state) i new-peers)
+          m0 (if (member? new-peers (:id state))
+               (assoc (:match state) (:id state) i)
+               (:match state))
+          m1 (assoc m0 peer 0)
+          n1 (assoc (:next state) peer 1)
+          s (assoc state
+                   :peers new-peers
+                   :log (conj (:log state) e)
+                   :match m1
+                   :next n1)]
+      (advance-commit s))
+    state))
+
+(defn can-remove-peer? [state peer]
+  (and (can-change-config? state)
+       (member? (:peers state) peer)
+       (> (count (:peers state)) 1)))
+
+(defn append-remove-peer [state peer]
+  (if (can-remove-peer? state peer)
+    (let [i (inc (last-index (:log state)))
+          new-peers (remove-from-vec (:peers state) peer)
+          e (config-entry (:current-term state) i new-peers)
+          m0 (remove-peer-key (:match state) peer)
+          m1 (if (member? new-peers (:id state))
+               (assoc m0 (:id state) i)
+               m0)
+          n1 (remove-peer-key (:next state) peer)
+          s (assoc state
+                   :peers new-peers
+                   :log (conj (:log state) e)
+                   :match m1
+                   :next n1)]
+      (advance-commit s))
+    state))
+
+(defn membership [state]
+  (:peers state))
+
+(defn step-raw [state event]
+  (if (= (:type event) :request-vote)
+    (request-vote-state state
+                        (vote-request 0 0
+                                      (:term event)
+                                      (:candidate-id event)
+                                      (:last-log-index event)
+                                      (:last-log-term event)))
+    (if (= (:type event) :append-entries)
+      (append-entries-state state
+                            (append-request 0 0
+                                            (:term event)
+                                            (:leader-id event)
+                                            (:prev-log-index event)
+                                            (:prev-log-term event)
+                                            (:entries event)
+                                            (:leader-commit event)))
+      (if (= (:type event) :vote-response)
+        (vote-response-state state (:term event) (:granted event) (:from event))
+        (if (= (:type event) :append-response)
+          (append-response-state state (:term event) (:success event)
+                                 (:from event) (:match-index event))
+          (if (= (:type event) :election-timeout)
+            (become-candidate state)
+            (if (= (:type event) :client-append)
+              (append-command state (:command event))
+              state)))))))
+
+(defn step [state event]
+  (let [s (step-raw state event)]
+    (assoc s :current-term (max (:current-term state) (:current-term s)))))

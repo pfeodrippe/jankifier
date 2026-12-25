@@ -1,0 +1,108 @@
+(ns raft.protocol
+  "Production Raft protocol extensions over raft.core:
+  - PreVote (Ongaro PhD §9.6): prevents partitioned/disruptive nodes from
+    bumping cluster terms before confirming a quorum would grant a vote.
+  - ReadIndex (Ongaro PhD §6.4): linearizable reads served directly from the
+    leader's commit-index after confirming leadership with a quorum and a
+    current-term commit, without appending log entries."
+  (:require [raft.core :as core]))
+
+;; ---------------------------------------------------------------------------
+;; PreVote (Ongaro PhD §9.6)
+;; ---------------------------------------------------------------------------
+
+(defn pre-vote-request [state peer]
+  {:type :pre-vote
+   :from (:id state)
+   :to peer
+   :term (+ (:current-term state) 1)
+   :candidate-id (:id state)
+   :last-log-index (core/last-index (:log state))
+   :last-log-term (core/last-term (:log state))})
+
+(defn reply-pre-vote [from to term granted]
+  {:type :pre-vote-response
+   :from from
+   :to to
+   :term term
+   :granted granted})
+
+(defn pre-vote-grant-condition? [state msg]
+  ;; Ongaro PhD §9.6 (Bug #38 fix): an active leader NEVER grants a PreVote
+  ;; to disrupt itself.
+  (and (not= (:role state) :leader)
+       (>= (:term msg) (:current-term state))
+       (core/up-to-date? state (:last-log-term msg) (:last-log-index msg))
+       (core/member? (:peers state) (:candidate-id msg))))
+
+;; PreVote NEVER advances :current-term, NEVER mutates :voted-for, and NEVER
+;; forces a receiver to step down. When granted, echo the candidate's requested
+;; pre-vote term (Ongaro PhD §9.6 / etcd-raft) so delayed old-term responses
+;; cannot match a future pre-election.
+(defn handle-pre-vote [state msg]
+  (let [granted (pre-vote-grant-condition? state msg)]
+    {:state state
+     :reply (reply-pre-vote (:id state) (:from msg)
+                            (if granted (:term msg) (:current-term state))
+                            granted)}))
+
+(defn empty-pre-vote []
+  {:active false :next-term 0 :votes []})
+
+(defn start-pre-vote [state]
+  (if (core/member? (:peers state) (:id state))
+    {:active true
+     :next-term (+ (:current-term state) 1)
+     :votes [(:id state)]}
+    (empty-pre-vote)))
+
+(defn record-pre-vote [state pv msg]
+  ;; Bug #38 fix: only a node that doesn't lead and runs an active pre-vote may
+  ;; record granted responses (a candidate that wasn't elected asks again), and the
+  ;; response term MUST match (:next-term pv) exactly so delayed responses from
+  ;; past terms never trigger elections.
+  (if (and (not= (:role state) :leader)
+           (:active pv)
+           (= (:type msg) :pre-vote-response)
+           (:granted msg)
+           (core/member? (:peers state) (:from msg))
+           (= (:term msg) (:next-term pv)))
+    (assoc pv :votes (core/add-vote (:votes pv) (:from msg)))
+    pv))
+
+(defn pre-vote-won? [state pv]
+  (and (not= (:role state) :leader)
+       (:active pv)
+       (core/majority? (:peers state) (:votes pv))))
+
+(defn promote-from-prevote [state pv]
+  (if (pre-vote-won? state pv)
+    (core/start-election state)
+    state))
+
+;; ---------------------------------------------------------------------------
+;; ReadIndex (Ongaro PhD §6.4)
+;; ---------------------------------------------------------------------------
+
+(defn all-members? [peers ids]
+  (reduce (fn [ok id] (and ok (core/member? peers id))) true ids))
+
+;; A leader may serve ReadIndex only after committing at least one entry from
+;; its own current term (Ongaro PhD §6.4).
+(defn read-index-ready? [state]
+  (and (= (:role state) :leader)
+       (>= (:commit-index state) 1)
+       (= (:term (core/entry-at (:log state) (:commit-index state)))
+          (:current-term state))))
+
+(defn confirm-read-index [state acks]
+  (if (and (read-index-ready? state)
+           (core/member? (:peers state) (:id state))
+           (all-members? (:peers state) acks)
+           (core/majority? (:peers state) (core/add-vote acks (:id state))))
+    {:ok true
+     :read-index (:commit-index state)
+     :term (:current-term state)}
+    {:ok false
+     :read-index 0
+     :term (:current-term state)}))

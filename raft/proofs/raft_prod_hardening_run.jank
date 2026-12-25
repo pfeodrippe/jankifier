@@ -1,0 +1,120 @@
+(ns raft-prod-hardening-run
+  "The parts of a production node together: real TCP sockets, the kqueue/epoll
+  reactor, HTTP/1.1 probes, and client RPC with a redirect to the leader. The disk is in storage_run.jank."
+  (:require [clojure.string :as str]
+            [raft.core :as core]
+            [raft.sm :as sm]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]
+            [raft.transport :as transport]
+            [raft.server :as server]
+            [raft.rpc :as rpc]
+            [raft.reactor :as reactor]
+            [raft.http-obs :as http-obs]))
+
+(defn- send-raw-http! [host port req-str]
+  (let [fd (tcp/connect! host port)]
+    (if (neg? fd)
+      ""
+      (try
+        (tcp/send-all-bounded! fd req-str)
+        (let [deadline (+ (cpp/raft_tcp_now_ms) 2000)]
+          (loop [acc ""]
+            (let [chunk (cpp/raft_tcp_raw_recv fd)
+                  st (cpp/raft_tcp_raw_recv_status)]
+              (cond
+                (> (count chunk) 0) (recur (str acc chunk))
+                (< st 0) acc
+                (>= (cpp/raft_tcp_now_ms) deadline) acc
+                :else (do (tcp/sleep! 2) (recur acc))))))
+        (finally
+          (cpp/raft_tcp_raw_close fd))))))
+
+(defn run-hardening-checks! []
+  ;; Live 3-node cluster + client binary RPC + NotLeader auto-redirect + HTTP obs + kqueue reactor
+  (let [net (transport/memory-network {})
+        s1 (server/new-server 1 [1 2 3] net {:election-timeout 50})
+        s2 (server/new-server 2 [1 2 3] net {:election-timeout 150})
+        s3 (server/new-server 3 [1 2 3] net {:election-timeout 250})
+        srvs [s1 s2 s3]
+        ;; Elect leader on node 1
+        _ (server/start-election! s1 1000)
+        _ (dotimes [_ 8]
+            (doseq [s srvs] (server/receive! s)))
+        leader-ok (server/leader? s1)
+        rs1 (rpc/new-rpc-state {:max-pending 64})
+        rs2 (rpc/new-rpc-state {:max-pending 64})
+        _ (reset! (:leader-hint rs2) 1)
+        p1 (+ 19700 (mod (cpp/raft_tcp_now_ms) 500))
+        p2 (+ p1 1)
+        hp (+ p1 2)
+        rpc1 (rpc/start-rpc-server! p1)
+        rpc2 (rpc/start-rpc-server! p2)
+        http1 (http-obs/start-http-server! hp)
+        rx (reactor/create!)
+        rx-add1 (reactor/add-fd! rx (:listener rpc1))
+        rx-add2 (reactor/add-fd! rx (:listener http1))
+        rx-dup (reactor/add-fd! rx (:listener rpc1))
+        ;; Direct handler test: follower returns NotLeader with hint=1; the leader writes once what it is asked twice
+        nl-resp (rpc/handle-rpc-request! s2 rs2 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
+        w1 (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
+        w1-dup (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
+        _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 8 88) :client-id 2 :request-id 1})
+        _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
+        waiting (rpc/finish-waits! s1 rs1)
+        ;; Replicate to followers (including leader-commit heartbeat)
+        _ (dotimes [_ 8]
+            (server/broadcast-append! s1)
+            (doseq [s srvs] (server/receive! s)))
+        answered (rpc/finish-waits! s1 rs1)
+        w3-dup (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
+        _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 98) :client-id 3 :request-id 2})
+        w3-old (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
+        ;; Non-blocking HTTP server live probe: connect -> poll -> read response
+        hfd (tcp/connect! "127.0.0.1" hp)
+        _ (tcp/send-all-bounded! hfd "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        _ (dotimes [_ 4] (http-obs/poll-http-server! http1 s1) (tcp/sleep! 2))
+        m-chunk (cpp/raft_tcp_raw_recv hfd)
+        _ (cpp/raft_tcp_raw_close hfd)
+        hfd2 (tcp/connect! "127.0.0.1" hp)
+        _ (tcp/send-all-bounded! hfd2 "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        _ (dotimes [_ 4] (http-obs/poll-http-server! http1 s1) (tcp/sleep! 2))
+        h-chunk (cpp/raft_tcp_raw_recv hfd2)
+        _ (cpp/raft_tcp_raw_close hfd2)
+        hfd3 (tcp/connect! "127.0.0.1" hp)
+        _ (tcp/send-all-bounded! hfd3 "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        _ (dotimes [_ 4] (http-obs/poll-http-server! http1 s1) (tcp/sleep! 2))
+        r-chunk (cpp/raft_tcp_raw_recv hfd3)
+        _ (cpp/raft_tcp_raw_close hfd3)
+        ;; Clean teardown
+        _ (reactor/del-fd! rx (:listener rpc1))
+        _ (reactor/del-fd! rx (:listener http1))
+        rx-closed1 (reactor/close! rx)
+        rx-closed2 (reactor/close! rx)
+        _ (rpc/close-rpc-server! rpc1)
+        _ (rpc/close-rpc-server! rpc2)
+        _ (http-obs/close-http-server! http1)
+        rpc-http-rx-ok (and leader-ok
+                            (= (:error nl-resp) :not-leader)
+                            (= (:leader-hint nl-resp) 1)
+                            ;; four writes, one of them twice: no ok before the commit
+                            (= (:error w1) :waiting)
+                            (= (:error w1-dup) :waiting)
+                            (= waiting 4)
+                            (= answered 0)
+                            ;; asked again after the commit: answered at the next look
+                            (= (:error w3-dup) :waiting)
+                            ;; and after a newer one, not at all
+                            (= (:error w3-old) :old-request)
+                            (= (get (server/contents s2) 7 0) 77)
+                            rx-add1 rx-add2 (not rx-dup)
+                            rx-closed1 (not rx-closed2)
+                            (str/includes? m-chunk "200 OK")
+                            (str/includes? m-chunk "raft_term")
+                            (str/includes? h-chunk "200 OK")
+                            (str/includes? h-chunk "\"ok\"")
+                            (str/includes? r-chunk "200 OK")
+                            (str/includes? r-chunk "\"ready\":true"))]
+    (println "raft-prod-hardening-rpc-http-reactor:" rpc-http-rx-ok)))
+
+(run-hardening-checks!)

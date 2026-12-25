@@ -1,0 +1,238 @@
+(ns db.client
+  "The database for a program that uses it.
+
+    (def conn (db/connect [[\"10.0.0.1\" 9701] [\"10.0.0.2\" 9701] [\"10.0.0.3\" 9701]] {}))
+
+    (db/transact! conn
+      (fn [tx]
+        (let [a (parse-long (or (db/get tx \"account/a\") \"0\"))]
+          (db/put! tx \"account/a\" (str (- a 10))))))
+
+  A transaction reads one version of the database, and what it writes is seen at once or not
+  at all. When somebody has written meanwhile what it has read, or it took so long that the
+  version is gone, its function is called again: so it must not do anything else. Transactions are strictly serializable: each is as if
+  it had been alone, and comes after all that were done before it began.
+
+  Keys and values are strings. Keys are in the order of `compare`. The value \"\" is none.
+
+  A connection is used by one thread."
+  (:refer-clojure :exclude [get])
+  (:require [raft.bin :as bin]
+            [raft.tcp :as tcp]))
+
+;; ---------------------------------------------------------------------------
+;; The link
+;; ---------------------------------------------------------------------------
+
+(defn connect
+  "A connection to the database at `addresses`, the [host port] of each node for clients.
+  `opts`: the :token of the nodes, if they have one, and for how long to try, :timeout in ms."
+  [addresses opts]
+  {:addresses (vec addresses)
+   :token (:token opts)
+   :timeout (or (:timeout opts) 30000)
+   :name (str (random-uuid))
+   :request (atom 0)
+   ;; the node that was asked last, and the link to it
+   :to (atom (first addresses))
+   :link (atom nil)})
+
+(defn close! [conn]
+  (when-let [fd (deref (:link conn))]
+    (tcp/close! fd))
+  (reset! (:link conn) nil)
+  nil)
+
+(defn turn-to!
+  "Ask the node at `address` from now on: the next one of the addresses if it is nil."
+  [conn address]
+  (close! conn)
+  (let [all (:addresses conn)
+        now (deref (:to conn))
+        behind (rest (drop-while (fn [a] (not= a now)) all))]
+    (reset! (:to conn) (or address (first behind) (first all)))
+    nil))
+
+(defn link!
+  "The link to the node that is asked, or nil when there is no way to it."
+  [conn]
+  (or (deref (:link conn))
+      (let [[host port] (deref (:to conn))
+            fd (tcp/connect! host port)]
+        (when (pos? fd)
+          (reset! (:link conn) fd)
+          fd))))
+
+(defn reply!
+  "What comes back on `fd` before `deadline`, or nil."
+  [fd deadline]
+  (let [frame (tcp/recv! fd)]
+    (cond
+      (seq frame) (bin/decode-frame frame)
+      (tcp/failed? fd) nil
+      (>= (tcp/now-ms) deadline) nil
+      :else (do (tcp/wait! fd (- deadline (tcp/now-ms)))
+                (recur fd deadline)))))
+
+(defn ask-once!
+  "The reply to `request`, or nil when none came."
+  [conn request]
+  (when-let [fd (link! conn)]
+    (let [sent (tcp/send! fd (bin/encode-frame (assoc request :token (:token conn))))]
+      (when (pos? sent)
+        (reply! fd (+ (tcp/now-ms) 6000))))))
+
+(defn moved?
+  "Whether to ask again somewhere, after `reply`."
+  [reply]
+  (or (nil? reply)
+      (contains? #{:not-leader :unknown :behind :too-new :overloaded :not-yet} (:error reply))))
+
+(defn same-node?
+  "Whether to ask the same node again, after `reply`."
+  [reply]
+  (contains? #{:overloaded :not-yet} (:error reply)))
+
+(defn ask!
+  "The reply to `request`, of whichever node can give it. It asks until :timeout has passed,
+  and then throws."
+  [conn request]
+  (let [deadline (+' (tcp/now-ms) (:timeout conn))]
+    (loop []
+      (let [reply (ask-once! conn request)]
+        (cond
+          (not (moved? reply)) reply
+
+          (>= (tcp/now-ms) deadline)
+          (throw (ex-info "db: no node answers" {:request (:ask request) :reply reply}))
+
+          :else
+          (do
+            (when-not (same-node? reply)
+              (turn-to! conn (:leader reply)))
+            (tcp/sleep! (if (:leader reply) 1 20))
+            (recur)))))))
+
+(defn told!
+  "`reply`, unless it is an error."
+  [reply]
+  (when-not (:ok reply)
+    (throw (ex-info (str "db: " (:error reply)) {:error (:error reply)})))
+  reply)
+
+;; ---------------------------------------------------------------------------
+;; Inside of a transaction
+;; ---------------------------------------------------------------------------
+
+(defn get
+  "The value of `key`, or nil."
+  [tx key]
+  (let [mine (clojure.core/get (deref (:writes tx)) key)]
+    (if (some? mine)
+      (when (not= mine "") mine)
+      (do
+        (swap! (:keys tx) conj key)
+        (:value (told! (ask! (:conn tx) {:ask :read :version (:version tx) :key key})))))))
+
+(defn put!
+  "Give `key` the value `value`, when the transaction is done."
+  [tx key value]
+  (swap! (:writes tx) assoc key value)
+  nil)
+
+(defn delete! [tx key]
+  (put! tx key ""))
+
+(defn scan-parts!
+  "`found` and all that the database has from `from` on and before `end`."
+  [tx found from end]
+  (let [part (told! (ask! (:conn tx) {:ask :scan :version (:version tx) :from from :end end}))
+        found (reduce (fn [m [key value]] (assoc m key value)) found (:found part))]
+    (if (nil? (:next part))
+      found
+      (recur tx found (:next part) end))))
+
+(defn scan
+  "All keys from `from` on and before `end` (nil: all) with their values, as
+  [[key value] ...] in order."
+  [tx from end]
+  (swap! (:ranges tx) conj [from end])
+  (let [in-range? (fn [key] (and (<= 0 (compare key from))
+                                 (or (nil? end) (neg? (compare key end)))))
+        found (scan-parts! tx {} from end)
+        all (reduce (fn [m [key value]]
+                      (cond
+                        (not (in-range? key)) m
+                        (= value "") (dissoc m key)
+                        :else (assoc m key value)))
+                    found
+                    (deref (:writes tx)))]
+    (mapv (fn [key] [key (clojure.core/get all key)]) (sort (keys all)))))
+
+;; ---------------------------------------------------------------------------
+;; Transactions
+;; ---------------------------------------------------------------------------
+
+(defn begin!
+  "A new transaction, which reads the newest version."
+  [conn]
+  {:conn conn
+   :version (:version (told! (ask! conn {:ask :begin})))
+   :keys (atom #{})
+   :ranges (atom [])
+   :writes (atom {})})
+
+(defn commit!
+  "Have `tx` done. Returns whether it was: not when somebody else wrote what it has read."
+  [tx]
+  (let [conn (:conn tx)
+        txn {:client (:name conn)
+             :request (swap! (:request conn) inc)
+             :seen (:version tx)
+             :keys (vec (deref (:keys tx)))
+             :ranges (deref (:ranges tx))
+             :writes (deref (:writes tx))}]
+    (:committed (told! (ask! conn {:ask :commit :txn txn})))))
+
+(defn attempt!
+  "Call `f` with `tx` and have done what it wrote: whether it was `:done`, and what `f` gave.
+  It isn't when the version that `tx` reads is so old that the nodes have dropped it."
+  [tx f]
+  (try
+    (let [result (f tx)]
+      {:done (or (empty? (deref (:writes tx))) (commit! tx))
+       :result result})
+    (catch cpp/jank.runtime.object_ref e
+      (if (= (:error (ex-data e)) :too-old)
+        {:done false}
+        (throw e)))))
+
+(defn transact!
+  "Call `f` with a transaction, and have done what it wrote. Returns what `f` gave."
+  [conn f]
+  (let [tried (attempt! (begin! conn) f)]
+    (if (:done tried)
+      (:result tried)
+      (recur conn f))))
+
+;; ---------------------------------------------------------------------------
+;; The nodes
+;; ---------------------------------------------------------------------------
+
+(defn add-node!
+  "Have the node `id` belong to the database, and wait until it has all data and a vote. It
+  has to run, and the others have to know its address. Returns the nodes there are now.
+  With much data that takes a while: give `connect` a long :timeout."
+  [conn id]
+  (:nodes (told! (ask! conn {:ask :add-node :id id}))))
+
+(defn remove-node!
+  "Have the node `id` no longer belong to the database. It can be stopped then. Returns the
+  nodes that are left."
+  [conn id]
+  (:nodes (told! (ask! conn {:ask :remove-node :id id}))))
+
+(defn status!
+  "What the node says of itself that is asked now."
+  [conn]
+  (told! (ask! conn {:ask :status})))

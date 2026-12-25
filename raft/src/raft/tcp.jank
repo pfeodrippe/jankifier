@@ -1,0 +1,510 @@
+(ns raft.tcp
+  "Hardened length-prefixed non-blocking TCP transport for Raft RPC.
+  Enforces MAX_FRAME_BYTES on send and receive, uses poll() with bounded timeouts
+  instead of EAGAIN busy-loops. Links to other nodes (dial!, post!, flush!)
+  never wait: what a connection doesn't take yet is queued.
+  All framing, buffering, send-budget, dead-FD lifecycle, and poll-readiness
+  logic lives in pure hot-reloadable jank proved directly by jank2lean; C++ is
+  restricted to minimal POSIX socket syscalls."
+  (:require [raft.bin :as bin]))
+
+;; Defined in raft.bin: declared here too, since each module compiles on its own ahead of time.
+(cpp/raw "#include <jank/runtime/object.hpp>
+extern \"C\" long raft_bin_byte_at(const char* raw, long total, long idx);
+extern \"C\" jank::runtime::object_ref raft_bin_slice(const char* raw, long total, long off, long len);")
+
+(cpp/raw "#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <poll.h>
+#include <time.h>
+#include <cerrno>
+#include <cstring>
+#include <cstdint>
+#include <string>
+#include <vector>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+static constexpr int RAFT_CONNECT_TIMEOUT_MS = 2000;
+static std::vector<struct pollfd> raft_poll_batch;
+static thread_local long raft_tcp_last_recv_status = 0;
+
+extern \"C\" long raft_tcp_now_ms() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long)((int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000));
+}
+
+extern \"C\" long raft_tcp_wait_fd(long fd, long is_write, long timeout_ms) {
+  struct pollfd pfd{};
+  pfd.fd = (int)fd;
+  pfd.events = is_write ? POLLOUT : POLLIN;
+  while(true) {
+    int r = poll(&pfd, 1, (int)timeout_ms);
+    if(r < 0 && errno == EINTR) continue;
+    return (long)r;
+  }
+}
+
+// Small frames go out at once, not when there is more to send.
+static void raft_tcp_no_delay(int fd) {
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+extern \"C\" long raft_tcp_listen(long port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if(fd < 0) return -errno;
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons((uint16_t)port);
+  if(bind(fd, (sockaddr*)&addr, sizeof(addr)) != 0) { int e = -errno; close(fd); return e; }
+  if(listen(fd, 64) != 0) { int e = -errno; close(fd); return e; }
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+  return fd;
+}
+
+extern \"C\" long raft_tcp_accept(long lfd) {
+  int fd = accept((int)lfd, nullptr, nullptr);
+  if(fd < 0) return 0;
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  raft_tcp_no_delay(fd);
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+  return fd;
+}
+
+// A connection under way: its descriptor at once, whether or not anyone answers.
+extern \"C\" long raft_tcp_dial(const char* host, long port) {
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  std::string p = std::to_string(port);
+  if(getaddrinfo(host, p.c_str(), &hints, &res) != 0) return -1;
+  int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+  if(fd < 0) { freeaddrinfo(res); return -1; }
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  raft_tcp_no_delay(fd);
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+  int r = connect(fd, res->ai_addr, res->ai_addrlen);
+  int e = errno;
+  freeaddrinfo(res);
+  if(r != 0 && e != EINPROGRESS) { close(fd); return -e; }
+  return fd;
+}
+
+// What became of a dialed connection: 0 under way, 1 connected, or -errno.
+extern \"C\" long raft_tcp_dial_state(long fd) {
+  if(raft_tcp_wait_fd(fd, 1, 0) <= 0) return 0;
+  int so_err = 0;
+  socklen_t slen = sizeof(so_err);
+  if(getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) return -errno;
+  return so_err ? -so_err : 1;
+}
+
+// For a client with one server to talk to: waits until connected. A node never calls it.
+extern \"C\" long raft_tcp_connect(const char* host, long port) {
+  long fd = raft_tcp_dial(host, port);
+  if(fd <= 0) return fd;
+  long state = raft_tcp_wait_fd(fd, 1, RAFT_CONNECT_TIMEOUT_MS) > 0 ? raft_tcp_dial_state(fd) : -ETIMEDOUT;
+  if(state != 1) { close((int)fd); return state ? state : -ETIMEDOUT; }
+  return fd;
+}
+
+extern \"C\" long raft_tcp_raw_send(long fd, const char* buf, long off, long len) {
+#ifdef MSG_NOSIGNAL
+  int flags = MSG_NOSIGNAL;
+#else
+  int flags = 0;
+#endif
+  while(true) {
+    ssize_t w = send((int)fd, buf + off, (size_t)len, flags);
+    if(w > 0) return (long)w;
+    if(w < 0 && errno == EINTR) continue;
+    if(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return (w == 0) ? -EPIPE : -errno;
+  }
+}
+
+extern \"C\" jank::runtime::object_ref raft_tcp_raw_recv(long fd) {
+  char tmp[4096];
+  while(true) {
+    ssize_t n = recv((int)fd, tmp, sizeof(tmp), 0);
+    if(n > 0) {
+      raft_tcp_last_recv_status = 1;
+      return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::string(tmp, (size_t)n));
+    }
+    if(n < 0 && errno == EINTR) continue;
+    if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      raft_tcp_last_recv_status = 0;
+      return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+    }
+    raft_tcp_last_recv_status = -1;
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
+  }
+}
+
+extern \"C\" long raft_tcp_raw_recv_status() {
+  return raft_tcp_last_recv_status;
+}
+
+extern \"C\" long raft_tcp_poll_clear() {
+  raft_poll_batch.clear();
+  return 0;
+}
+
+extern \"C\" long raft_tcp_poll_add(long fd) {
+  struct pollfd p{};
+  p.fd = (int)fd;
+  p.events = POLLIN;
+  p.revents = 0;
+  raft_poll_batch.push_back(p);
+  return (long)raft_poll_batch.size();
+}
+
+extern \"C\" long raft_tcp_poll_wait(long timeout_ms) {
+  if(raft_poll_batch.empty()) return 0;
+  while(true) {
+    int r = poll(raft_poll_batch.data(), (nfds_t)raft_poll_batch.size(), (int)timeout_ms);
+    if(r < 0 && errno == EINTR) continue;
+    return (long)r;
+  }
+}
+
+extern \"C\" long raft_tcp_poll_revents(long idx) {
+  if(idx < 0 || (size_t)idx >= raft_poll_batch.size()) return 0;
+  return (raft_poll_batch[(size_t)idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0 ? 1 : 0;
+}
+
+extern \"C\" long raft_tcp_raw_close(long fd) {
+  return close((int)fd);
+}
+
+extern \"C\" long raft_tcp_sleep(long ms) {
+  usleep((useconds_t)(ms * 1000));
+  return 0;
+}")
+
+;; ---------------------------------------------------------------------------
+;; Pure, hot-reloadable, jank2lean-proved TCP framing, send-budget & lifecycle
+;; ---------------------------------------------------------------------------
+
+(defn max-frame-bytes [] 4194304)
+(defn send-timeout-ms [] 2000)
+
+(defn has-complete-frame? [max-frame buf-len header-len]
+  (cond
+    (< buf-len 4) false
+    (or (<= header-len 0) (> header-len max-frame)) false
+    :else (>= (- buf-len 4) header-len)))
+
+(defn poll-ready? [max-frame buf-len header-len kernel-ready]
+  (if (has-complete-frame? max-frame buf-len header-len)
+    true
+    kernel-ready))
+
+(defn extract-action [max-frame buf-len header-len peer-eof]
+  (cond
+    (< buf-len 4) (if peer-eof -1 0)
+    (or (<= header-len 0) (> header-len max-frame)) -1
+    (>= (- buf-len 4) header-len) 1
+    :else (if peer-eof -1 0)))
+
+(defn valid-frame-len? [max-frame len]
+  (and (> len 0) (<= len max-frame)))
+
+(defn next-send-total [total len wrote]
+  (cond
+    (or (< total 0) (< len total) (<= wrote 0)) total
+    (> wrote (- len total)) len
+    :else (+ total wrote)))
+
+(defn remaining-ms [deadline now]
+  (if (<= deadline now)
+    0
+    (let [diff (- deadline now)]
+      (if (> diff 2147483647) 2147483647 diff))))
+
+(defn link-stalled?
+  "A link whose oldest unsent byte has waited longer than a send may take."
+  [since now]
+  (> (- now since) (send-timeout-ms)))
+
+(defn room-in-queue?
+  "Whether a link that already has `out-len` unsent bytes takes a frame more."
+  [out-len frame-len]
+  (<= (+ out-len frame-len 4) (* 2 (max-frame-bytes))))
+
+(defn should-close-now? [is-open failed]
+  (and is-open failed))
+
+(defn can-close-on-evict? [is-open]
+  is-open)
+
+(defn closed-after-evict? []
+  false)
+
+;; ---------------------------------------------------------------------------
+;; Hot-reloadable TCP connection buffers, dead-FD table & framed send/recv
+;; ---------------------------------------------------------------------------
+
+(def ^:private tcp-buffers (atom {}))
+(def ^:private tcp-dead (atom {}))
+(def ^:private tcp-poll-fds (atom []))
+;; Links to other nodes, fd -> {:up? :since :out}: what is still to send, and since
+;; when it waits. Nobody waits for them: a peer that doesn't answer must not keep
+;; this node from the others.
+(def ^:private tcp-links (atom {}))
+
+(defn- peek-header-len [buf]
+  (let [n (count buf)]
+    (if (< n 4)
+      0
+      (let [hlen (bin/pack-u32 (cpp/raft_bin_byte_at buf n 0)
+                               (cpp/raft_bin_byte_at buf n 1)
+                               (cpp/raft_bin_byte_at buf n 2)
+                               (cpp/raft_bin_byte_at buf n 3))]
+        (if (or (<= hlen 0) (> hlen (max-frame-bytes)))
+          -1
+          hlen)))))
+
+(defn send-all-bounded! [fd data]
+  (let [len (count data)
+        deadline (+' (cpp/raft_tcp_now_ms) (send-timeout-ms))]
+    (loop [total 0]
+      (if (>= total len)
+        total
+        (let [w (cpp/raft_tcp_raw_send fd data total (- len total))]
+          (cond
+            (> w 0)
+            (recur (next-send-total total len w))
+
+            (= w 0)
+            (let [rem (remaining-ms deadline (cpp/raft_tcp_now_ms))]
+              (if (<= rem 0)
+                -60
+                (let [pr (cpp/raft_tcp_wait_fd fd 1 rem)]
+                  (if (<= pr 0)
+                    -60
+                    (recur total)))))
+
+            :else w))))))
+
+(defn listen! [port]
+  (cpp/raft_tcp_listen port))
+
+(defn accept! [lfd]
+  (cpp/raft_tcp_accept lfd))
+
+(defn connect! [host port]
+  (cpp/raft_tcp_connect host port))
+
+(defn send! [fd data]
+  (let [len (count data)]
+    (if-not (valid-frame-len? (max-frame-bytes) len)
+      -40
+      (let [hr (send-all-bounded! fd (bin/u32-bytes len))]
+        (if (< hr 0)
+          hr
+          (let [dr (send-all-bounded! fd data)]
+            (if (< dr 0) dr len)))))))
+
+(defn failed? [fd]
+  (true? (get (deref tcp-dead) fd)))
+
+(defn dial!
+  "A link to another node, usable at once: what is posted before it is up waits."
+  [host port]
+  (let [fd (cpp/raft_tcp_dial host port)
+        now (cpp/raft_tcp_now_ms)]
+    (when (pos? fd)
+      (swap! tcp-links assoc fd {:up? false :since now :out ""}))
+    fd))
+
+(defn keep-accepted!
+  "Have a link of the connection `fd` that somebody else opened, so that one can post! on it."
+  [fd]
+  (let [now (cpp/raft_tcp_now_ms)]
+    (swap! tcp-links assoc fd {:up? true :since now :out ""}))
+  nil)
+
+(defn up? [fd]
+  (true? (:up? (get (deref tcp-links) fd))))
+
+(defn- keep-link!
+  "The link is up and `out` is still to send, waiting since `since`."
+  [fd out since]
+  (swap! tcp-links assoc fd {:up? true :since since :out out})
+  nil)
+
+(defn- drop-link! [fd]
+  (swap! tcp-dead assoc fd true)
+  nil)
+
+(defn- flush-link!
+  "Send what the connection takes now of `out`, which waits since `since`."
+  [fd out since now]
+  (let [len (count out)]
+    (loop [sent 0]
+      (if (>= sent len)
+        (keep-link! fd "" now)
+        (let [n (cpp/raft_tcp_raw_send fd out sent (- len sent))]
+          (cond
+            (> n 0) (recur (next-send-total sent len n))
+            (< n 0) (drop-link! fd)
+            (> sent 0) (keep-link! fd (cpp/raft_bin_slice out len sent (- len sent)) now)
+            (link-stalled? since now) (drop-link! fd)
+            :else (keep-link! fd out since)))))))
+
+(defn flush!
+  "Go on with a link, without waiting: is it up, and does it take what is unsent?
+  One that was refused, broke or stalled is `failed?` from then on."
+  [fd]
+  (when-let [link (get (deref tcp-links) fd)]
+    (let [now (cpp/raft_tcp_now_ms)
+          since (:since link)
+          state (if (:up? link) 1 (cpp/raft_tcp_dial_state fd))]
+      (cond
+        (= state 1) (flush-link! fd (:out link) (if (:up? link) since now) now)
+        (or (< state 0) (link-stalled? since now)) (drop-link! fd)
+        :else nil)))
+  nil)
+
+(defn- queue-frame!
+  "A frame more to send on a link. What was sent in full doesn't count as waiting."
+  [fd link data]
+  (let [unsent (:out link)
+        now (cpp/raft_tcp_now_ms)
+        since (if (and (:up? link) (empty? unsent)) now (:since link))
+        prefix (bin/u32-bytes (count data))]
+    (swap! tcp-links assoc fd {:up? (:up? link) :since since :out (str unsent prefix data)})
+    nil))
+
+(defn post!
+  "Queue a frame on a link and send what can be sent now: the frame's length, or
+  an error (< 0) when it was not queued or the link failed."
+  [fd data]
+  (let [len (count data)
+        link (get (deref tcp-links) fd)]
+    (cond
+      (not (valid-frame-len? (max-frame-bytes) len)) -40
+      (or (nil? link) (failed? fd)) -1
+      (not (room-in-queue? (count (:out link)) len)) -55
+      :else
+      (do
+        (queue-frame! fd link data)
+        (flush! fd)
+        (if (failed? fd) -1 len)))))
+
+(defn recv! [fd]
+  (let [maxf (max-frame-bytes)
+        res (loop [buf (get (deref tcp-buffers) fd "")
+                   eof false]
+              (let [blen (count buf)
+                    hlen (peek-header-len buf)]
+                (cond
+                  (has-complete-frame? maxf blen hlen)
+                  {:buf buf :eof eof :overflow false}
+
+                  (or (> blen (+ maxf 4))
+                      (and (>= blen 4) (not (valid-frame-len? maxf hlen))))
+                  {:buf "" :eof true :overflow true}
+
+                  :else
+                  (let [chunk (cpp/raft_tcp_raw_recv fd)
+                        st (cpp/raft_tcp_raw_recv_status)]
+                    (cond
+                      (= st 1) (recur (str buf chunk) eof)
+                      (= st 0) {:buf buf :eof eof :overflow false}
+                      :else {:buf buf :eof true :overflow false})))))]
+    (if (:overflow res)
+      (do
+        (swap! tcp-dead assoc fd true)
+        (swap! tcp-buffers dissoc fd)
+        "")
+      (let [buf (:buf res)
+            eof (:eof res)
+            blen (count buf)
+            hlen (peek-header-len buf)
+            act (extract-action maxf blen hlen eof)]
+        (cond
+          (= act 1)
+          (let [out (cpp/raft_bin_slice buf blen 4 hlen)
+                rem-len (- blen (+ 4 hlen))
+                rem (if (> rem-len 0) (cpp/raft_bin_slice buf blen (+ 4 hlen) rem-len) "")]
+            (if (and eof (empty? rem))
+              (do
+                (swap! tcp-dead assoc fd true)
+                (swap! tcp-buffers dissoc fd))
+              (swap! tcp-buffers assoc fd rem))
+            out)
+
+          (< act 0)
+          (do
+            (swap! tcp-dead assoc fd true)
+            (swap! tcp-buffers dissoc fd)
+            "")
+
+          :else
+          (do
+            (swap! tcp-buffers assoc fd buf)
+            ""))))))
+
+(defn poll-clear! []
+  (reset! tcp-poll-fds [])
+  (cpp/raft_tcp_poll_clear))
+
+(defn poll-add! [fd]
+  (swap! tcp-poll-fds conj fd)
+  (cpp/raft_tcp_poll_add fd))
+
+(defn poll-wait! [timeout-ms]
+  (cpp/raft_tcp_poll_wait timeout-ms))
+
+(defn poll-ready-at? [idx]
+  (let [fds (deref tcp-poll-fds)]
+    (if (or (< idx 0) (>= idx (count fds)))
+      false
+      (let [fd (nth fds idx)
+            kready (= 1 (cpp/raft_tcp_poll_revents idx))
+            buf (get (deref tcp-buffers) fd "")
+            blen (count buf)
+            hlen (peek-header-len buf)]
+        (poll-ready? (max-frame-bytes) blen hlen kready)))))
+
+(defn close! [fd]
+  (swap! tcp-buffers dissoc fd)
+  (swap! tcp-dead dissoc fd)
+  (swap! tcp-links dissoc fd)
+  (cpp/raft_tcp_raw_close fd))
+
+(defn now-ms
+  "A clock that only goes forward."
+  []
+  (cpp/raft_tcp_now_ms))
+
+(defn wait!
+  "Wait until there is something to read on `fd`, or `ms` have passed."
+  [fd ms]
+  (cpp/raft_tcp_wait_fd fd 0 (max 0 ms))
+  nil)
+
+(defn sleep! [ms]
+  (cpp/raft_tcp_sleep ms))

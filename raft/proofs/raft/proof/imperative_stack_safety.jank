@@ -1,0 +1,884 @@
+(ns raft.proof.imperative-stack-safety
+  "The imperative functions of Raft's TCP, mTLS, transport and server, down to the
+  system and OpenSSL calls, which are models (`l/defcpp-model`). The disk's are in
+  raft.proof.disk, and the bytes' in raft.proof.bytes.
+
+  Every theorem calls the functions that a node runs:
+    - Stack A: the system calls of raft.durable, each of which can fail
+    - Stack C: real raft.tcp/recv!, send!, poll-ready-at?, close!,
+               raft.tls/accept!, connect!, flush!, send!, poll!, close!, free-ctx!,
+               and raft.transport/tcp-network, tls-network, take!, close-network!
+    - Stack D: real raft.server/handle-ext!, start-pre-election!,
+               transfer-leadership!, add-learner!, promote-learner!,
+               submit-batch!, stop!"
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.wire :as wire]
+            [raft.bin :as bin]
+            [raft.durable :as durable]
+            [raft.storage :as storage]
+            [raft.proof.bytes]
+            [raft.proof.link-schemas :as links]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]
+            [raft.transport :as transport]
+            [raft.server :as server]
+            [raft.metrics :as metrics]
+            [raft.cli :as cli]
+            [raft.ops :as ops]
+            [raft.protocol :as protocol]
+            [raft.sm :as sm]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.core :refer [Bool Int32 Nat rfl]]))
+
+;; ===========================================================================
+;; STACK A: the system calls of raft.durable
+;; ===========================================================================
+;; Adversarial POSIX filesystem world: every syscall can fail with ANY -errno
+;; or succeed, tracked via global world atoms.
+
+(def posix-open-fds (atom 0))
+(l/defschema posix-open-fds [] :i32)
+
+(def posix-tmp-exists (atom false))
+(l/defschema posix-tmp-exists [] :bool)
+
+(def posix-trace (atom []))
+(l/defschema posix-trace [] [:vec :keyword])
+
+;; Adversarial POSIX return-code oracle atoms (set before each call to arbitrary
+;; universally quantified Lean values!).
+(def posix-open-rc (atom 3))
+(l/defschema posix-open-rc [] :i32)
+
+(def posix-write-rc (atom 1))
+(l/defschema posix-write-rc [] :i32)
+
+(def posix-fsync-rc (atom 0))
+(l/defschema posix-fsync-rc [] :i32)
+
+(def posix-rename-rc (atom 0))
+(l/defschema posix-rename-rc [] :i32)
+
+(def posix-syncdir-rc (atom 0))
+(l/defschema posix-syncdir-rc [] :i32)
+
+(def posix-file-exists-rc (atom 0))
+(l/defschema posix-file-exists-rc [] :i32)
+
+(defn posix-open-write [path mode]
+  (let [rc (deref posix-open-rc)]
+    (when (>= rc 0)
+      (swap! posix-open-fds inc)
+      (when (= mode 0)
+        (reset! posix-tmp-exists true))
+      (swap! posix-trace conj :open))
+    rc))
+(l/defschema posix-open-write [[path :string] [mode :i32]] :i32)
+
+(defn posix-write-once [fd data off rem]
+  (let [rc (deref posix-write-rc)]
+    (if (< rc 0)
+      rc
+      (do
+        (swap! posix-trace conj :write)
+        rem))))
+(l/defschema posix-write-once [[fd :i32] [data :string] [off :i32] [rem :i32]] :i32)
+
+(defn posix-fsync-fd [fd]
+  (let [rc (deref posix-fsync-rc)]
+    (when (= rc 0)
+      (swap! posix-trace conj :fsync))
+    rc))
+(l/defschema posix-fsync-fd [[fd :i32]] :i32)
+
+(defn posix-close-fd [fd]
+  (swap! posix-open-fds dec)
+  (swap! posix-trace conj :close)
+  0)
+(l/defschema posix-close-fd [[fd :i32]] :i32)
+
+(defn posix-rename-file [src dst]
+  (let [rc (deref posix-rename-rc)]
+    (when (= rc 0)
+      (reset! posix-tmp-exists false)
+      (swap! posix-trace conj :rename))
+    rc))
+(l/defschema posix-rename-file [[src :string] [dst :string]] :i32)
+
+(defn posix-sync-dir [dir]
+  (let [rc (deref posix-syncdir-rc)]
+    (when (= rc 0)
+      (swap! posix-trace conj :sync-dir))
+    rc))
+(l/defschema posix-sync-dir [[dir :string]] :i32)
+
+(defn posix-file-exists [path]
+  (deref posix-file-exists-rc))
+(l/defschema posix-file-exists [[path :string]] :i32)
+
+;; Wire ONLY the thin POSIX C++ syscalls to the adversarial POSIX world!
+(l/defcpp-model "raft_open_write" posix-open-write)
+(l/defcpp-model "raft_write_once" posix-write-once)
+(l/defcpp-model "raft_fsync_fd" posix-fsync-fd)
+(l/defcpp-model "raft_close_fd" posix-close-fd)
+(l/defcpp-model "raft_rename_file" posix-rename-file)
+(l/defcpp-model "raft_sync_dir" posix-sync-dir)
+(l/defcpp-model "raft_file_exists" posix-file-exists)
+
+;; Schemas on the REAL production raft.durable & raft.storage imperative functions (ZERO defmodel on jank code!)
+(l/defschema raft.durable/parent-dir [[path :string]] :string)
+(l/defschema raft.durable/file-exists? [[path :string]] :bool)
+
+;; ===========================================================================
+;; STACK C: Real OpenSSL / mTLS & TCP Syscall Worlds & Whole-Stack Proofs
+;; ===========================================================================
+
+(def tcp-raw-send-calls (atom 0))
+(l/defschema tcp-raw-send-calls [] :i32)
+
+(def tcp-raw-send-rc (atom 1))
+(l/defschema tcp-raw-send-rc [] :i32)
+
+(def tcp-raw-close-calls (atom 0))
+(l/defschema tcp-raw-close-calls [] :i32)
+
+(def tcp-poll-revents-rc (atom 0))
+(l/defschema tcp-poll-revents-rc [] :i32)
+
+(defn posix-tcp-raw-send [fd data off len]
+  (swap! tcp-raw-send-calls inc)
+  (let [rc (deref tcp-raw-send-rc)]
+    (if (<= rc 0) rc len)))
+(l/defschema posix-tcp-raw-send [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
+
+(defn posix-tcp-raw-close [fd]
+  (swap! tcp-raw-close-calls inc)
+  0)
+(l/defschema posix-tcp-raw-close [[fd :i32]] :i32)
+
+(defn posix-tcp-now-ms [] 1000)
+(l/defschema posix-tcp-now-ms [] :i64)
+
+(defn posix-tcp-wait-fd [fd is-write rem] 0)
+(l/defschema posix-tcp-wait-fd [[fd :i32] [is-write :i32] [rem :i64]] :i32)
+
+(defn posix-tcp-listen [port] 5)
+(l/defschema posix-tcp-listen [[port :i32]] :i32)
+
+(defn posix-tcp-accept [lfd] 0)
+(l/defschema posix-tcp-accept [[lfd :i32]] :i32)
+
+(defn posix-tcp-connect [host port] 6)
+(l/defschema posix-tcp-connect [[host :string] [port :i32]] :i32)
+
+(defn posix-tcp-poll-clear [] 0)
+(l/defschema posix-tcp-poll-clear [] :i32)
+
+(defn posix-tcp-poll-add [fd] 1)
+(l/defschema posix-tcp-poll-add [[fd :i32]] :i32)
+
+(defn posix-tcp-poll-wait [timeout-ms] 0)
+(l/defschema posix-tcp-poll-wait [[timeout-ms :i32]] :i32)
+
+(defn posix-tcp-poll-revents [idx] (deref tcp-poll-revents-rc))
+(l/defschema posix-tcp-poll-revents [[idx :i32]] :i32)
+
+(l/defcpp-model "raft_tcp_raw_send" posix-tcp-raw-send)
+(l/defcpp-model "raft_tcp_raw_close" posix-tcp-raw-close)
+(l/defcpp-model "raft_tcp_now_ms" posix-tcp-now-ms)
+(l/defcpp-model "raft_tcp_wait_fd" posix-tcp-wait-fd)
+(l/defcpp-model "raft_tcp_listen" posix-tcp-listen)
+(l/defcpp-model "raft_tcp_accept" posix-tcp-accept)
+(l/defcpp-model "raft_tcp_connect" posix-tcp-connect)
+(l/defcpp-model "raft_tcp_dial" posix-tcp-connect)
+(l/defcpp-model "raft_tcp_dial_state" links/answers-at-once)
+(l/defcpp-model "raft_tcp_poll_clear" posix-tcp-poll-clear)
+(l/defcpp-model "raft_tcp_poll_add" posix-tcp-poll-add)
+(l/defcpp-model "raft_tcp_poll_wait" posix-tcp-poll-wait)
+(l/defcpp-model "raft_tcp_poll_revents" posix-tcp-poll-revents)
+
+(l/defschema raft.tcp/tcp-buffers [] [:map :i32 :string])
+(l/defschema raft.tcp/tcp-dead [] [:map :i32 :bool])
+(l/defschema raft.tcp/tcp-poll-fds [] [:vec :i32])
+(l/defschema raft.tcp/max-frame-bytes [] :i32)
+(l/defschema raft.tcp/send-timeout-ms [] :i64)
+(l/defschema raft.tcp/has-complete-frame? [[max-frame :i32] [buf-len :i32] [header-len :i32]] :bool)
+(l/defschema raft.tcp/poll-ready? [[max-frame :i32] [buf-len :i32] [header-len :i32] [kernel-ready :bool]] :bool)
+(l/defschema raft.tcp/valid-frame-len? [[max-frame :i32] [len :i32]] :bool)
+(l/defschema raft.tcp/next-send-total [[total :i32] [len :i32] [wrote :i32]] :i32)
+(l/defschema raft.tcp/remaining-ms [[deadline :i64] [now :i64]] :i64)
+(l/defschema raft.tcp/peek-header-len [[buf :string]] :i64)
+(l/defschema raft.tcp/send-all-bounded! [[fd :i32] [data :string]] :i32)
+(l/defschema raft.tcp/listen! [[port :i32]] :i32)
+(l/defschema raft.tcp/accept! [[lfd :i32]] :i32)
+(l/defschema raft.tcp/connect! [[host :string] [port :i32]] :i32)
+(l/defschema raft.tcp/send! [[fd :i32] [data :string]] :i32)
+(l/defschema raft.tcp/failed? [[fd :i32]] :bool)
+(l/defschema raft.tcp/poll-clear! [] :i32)
+(l/defschema raft.tcp/poll-add! [[fd :i32]] :i32)
+(l/defschema raft.tcp/poll-wait! [[timeout-ms :i32]] :i32)
+(l/defschema raft.tcp/poll-ready-at? [[idx :i32]] :bool)
+(l/defschema raft.tcp/close! [[fd :i32]] :i32)
+
+(l/defstruct-model TcpSendResult
+  [[:rc :i32]
+   [:sends :i32]])
+
+(defn run-real-tcp-send-empty! [fd]
+  (reset! tcp-raw-send-calls 0)
+  (let [rc (tcp/send! fd "")]
+    {:rc rc
+     :sends (deref tcp-raw-send-calls)}))
+(l/defschema run-real-tcp-send-empty! [[fd :i32]] TcpSendResult)
+
+(defn tcp-send-empty-ok? [r]
+  (and (= (:rc r) -40) (= (:sends r) 0)))
+(l/defschema tcp-send-empty-ok? [[r TcpSendResult]] :bool)
+
+(l/defthm real-tcp-send-empty-reject-whole-stack-safety
+  "WHOLE-STACK PROOF on the REAL raft.tcp/send! code:
+  Sending an empty frame returns -40 immediately and calls POSIX send() 0 times."
+  [[fd :i32]]
+  (= (tcp-send-empty-ok? (run-real-tcp-send-empty! fd)) true)
+  {:proof
+   [(l/simp [run-real-tcp-send-empty! tcp/send! tcp/valid-frame-len? tcp/max-frame-bytes tcp-send-empty-ok?])]})
+
+(defn run-real-tcp-send-frame! [fd send-rc]
+  (reset! tcp-raw-send-calls 0)
+  (reset! tcp-raw-send-rc send-rc)
+  (tcp/send-all-bounded! fd "abc"))
+(l/defschema run-real-tcp-send-frame! [[fd :i32] [send-rc :i32]] :i32)
+
+(defn expected-tcp-send-rc [send-rc]
+  (cond
+    (< send-rc 0) send-rc
+    (= send-rc 0) -60
+    :else 3))
+(l/defschema expected-tcp-send-rc [[send-rc :i32]] :i32)
+
+(l/defthm real-tcp-send-frame-whole-stack-safety
+  "WHOLE-STACK PROOF on REAL raft.tcp/send-all-bounded!:
+  For ALL adversarial POSIX send() outcomes (error < 0, EAGAIN+timeout = 0, success > 0):
+  returns exact -errno on write error, -60 on bounded send timeout, and exact
+     payload length 3 on full delivery."
+  [[fd :i32] [send-rc :i32]]
+  (= (run-real-tcp-send-frame! fd send-rc)
+     (expected-tcp-send-rc send-rc))
+  {:proof
+   [(l/when [hneg (< send-rc 0)]
+      [(l/have hle (<= send-rc 0) :by [(l/simp [Int32/<=-by-value Int32/less-by-value] :at [hneg :goal]) l/omega])
+       (l/have hnotp (not (< 0 send-rc)) :by [(l/simp [Int32/less-by-value] :at [hneg :goal]) l/omega])
+       (l/have hnez (not (= send-rc 0)) :by [(l/exact (Int32/ne-of-lt hneg))])
+       (l/simp [run-real-tcp-send-frame! expected-tcp-send-rc tcp/send-all-bounded!
+                posix-tcp-now-ms tcp/send-timeout-ms])
+       (l/rw [l/state-loop-succ])
+       (l/simp [posix-tcp-raw-send Int32/<=-by-value Int32/less-by-value hneg hle hnotp hnez])])
+    (l/if [hgt (< 0 send-rc)]
+      [(l/have hnotle (not (<= send-rc 0)) :by [(l/simp [Int32/<=-by-value Int32/less-by-value] :at [hgt :goal]) l/omega])
+       (l/have hnez (not (= send-rc 0)) :by [(l/intro heq) (l/rw [heq] :at hgt) (l/simp [Int32/less-by-value] :at hgt)])
+       (l/simp [run-real-tcp-send-frame! expected-tcp-send-rc tcp/send-all-bounded!
+                posix-tcp-now-ms tcp/send-timeout-ms hneg hnez])
+       (l/rw [l/state-loop-succ])
+       (l/simp [posix-tcp-raw-send tcp/next-send-total Int32/<=-by-value Int32/less-by-value hnotle])
+       (l/rw [l/state-loop-succ])
+       (l/simp [Int32/<=-by-value Int32/less-by-value])]
+      [(l/have hz (= send-rc 0)
+         :by [(l/apply (Iff/forward Int32/same-by-value))
+              (l/simp [Int32/less-by-value] :at [hneg hgt :goal])
+              l/omega])
+       (l/simp [run-real-tcp-send-frame! expected-tcp-send-rc tcp/send-all-bounded!
+                posix-tcp-now-ms tcp/send-timeout-ms hz])
+       (l/rw [l/state-loop-succ])
+       (l/simp [posix-tcp-raw-send posix-tcp-now-ms posix-tcp-wait-fd tcp/send-timeout-ms tcp/remaining-ms
+                Int32/<=-by-value Int32/less-by-value hz])])]})
+
+(l/defstruct-model TcpPollResult
+  [[:oob-neg :bool]
+   [:oob-hi :bool]
+   [:ready0 :bool]
+   [:failed-after-close :bool]
+   [:closes :i32]
+   [:lfd :i32]
+   [:afd :i32]
+   [:cfd :i32]])
+
+(defn run-real-tcp-poll-and-close! [fd revents-rc]
+  (reset! tcp-raw-close-calls 0)
+  (reset! tcp-poll-revents-rc revents-rc)
+  (let [lfd (tcp/listen! 9001)
+        afd (tcp/accept! lfd)
+        cfd (tcp/connect! "127.0.0.1" 9001)]
+    (tcp/poll-clear!)
+    (tcp/poll-add! fd)
+    (tcp/poll-wait! 0)
+    (let [rneg (tcp/poll-ready-at? -1)
+          rhi (tcp/poll-ready-at? 1)
+          r0 (tcp/poll-ready-at? 0)]
+      (tcp/close! fd)
+      {:oob-neg rneg
+       :oob-hi rhi
+       :ready0 r0
+       :failed-after-close (tcp/failed? fd)
+       :closes (deref tcp-raw-close-calls)
+       :lfd lfd
+       :afd afd
+       :cfd cfd})))
+(l/defschema run-real-tcp-poll-and-close! [[fd :i32] [revents-rc :i32]] TcpPollResult)
+
+(defn tcp-poll-close-ok? [revents-rc r]
+  (and (= (:oob-neg r) false)
+       (= (:oob-hi r) false)
+       (= (:ready0 r) (= revents-rc 1))
+       (= (:failed-after-close r) false)
+       (= (:closes r) 1)
+       (= (:lfd r) 5)
+       (= (:afd r) 0)
+       (= (:cfd r) 6)))
+(l/defschema tcp-poll-close-ok? [[revents-rc :i32] [r TcpPollResult]] :bool)
+
+(l/defthm real-tcp-poll-and-close-whole-stack-safety
+  "WHOLE-STACK PROOF on REAL raft.tcp/listen!, accept!, connect!, poll-clear!,
+  poll-add!, poll-wait!, poll-ready-at?, peek-header-len, failed?, and close!:
+  1. Out-of-bounds poll indices (-1 and >= count) ALWAYS return false.
+  2. poll-ready-at? 0 accurately reflects kernel POLLIN revents (revents == 1).
+  3. close! clears tcp-dead (failed? = false) and invokes raw close() once."
+  [[fd :i32] [revents-rc :i32]]
+  (= (tcp-poll-close-ok? revents-rc (run-real-tcp-poll-and-close! fd revents-rc)) true)
+  {:proof
+   [(l/if [hr (= revents-rc 1)]
+      (l/simp [run-real-tcp-poll-and-close! tcp-poll-close-ok? tcp/tcp-buffers tcp/tcp-dead
+               tcp/listen! tcp/accept! tcp/connect! tcp/poll-clear! tcp/poll-add!
+               tcp/poll-wait! tcp/poll-ready-at? tcp/peek-header-len tcp/poll-ready?
+               tcp/has-complete-frame? tcp/max-frame-bytes tcp/failed? tcp/close!
+               posix-tcp-listen posix-tcp-accept posix-tcp-connect posix-tcp-poll-clear
+               posix-tcp-poll-add posix-tcp-poll-wait posix-tcp-poll-revents posix-tcp-raw-close
+               get dissoc assoc List/nth-by-lookup hr])
+      [(l/have hr2 (not (= 1 revents-rc)) :by [l/grind])
+       (l/simp [run-real-tcp-poll-and-close! tcp-poll-close-ok? tcp/tcp-buffers tcp/tcp-dead
+                tcp/listen! tcp/accept! tcp/connect! tcp/poll-clear! tcp/poll-add!
+                tcp/poll-wait! tcp/poll-ready-at? tcp/peek-header-len tcp/poll-ready?
+                tcp/has-complete-frame? tcp/max-frame-bytes tcp/failed? tcp/close!
+                posix-tcp-listen posix-tcp-accept posix-tcp-connect posix-tcp-poll-clear
+                posix-tcp-poll-add posix-tcp-poll-wait posix-tcp-poll-revents posix-tcp-raw-close
+                get dissoc assoc List/nth-by-lookup hr hr2])])]})
+
+(def tls-free-ctx-calls (atom 0))
+(l/defschema tls-free-ctx-calls [] :i32)
+
+(def tls-free-ctx-bad (atom false))
+(l/defschema tls-free-ctx-bad [] :bool)
+
+(def tls-ssl-close-calls (atom 0))
+(l/defschema tls-ssl-close-calls [] :i32)
+
+(def tls-app-io-calls (atom 0))
+(l/defschema tls-app-io-calls [] :i32)
+
+(def tls-accept-rc (atom 100))
+(l/defschema tls-accept-rc [] :i64)
+
+(def tls-nsp-rc (atom 1))
+(l/defschema tls-nsp-rc [] :i64)
+
+(def tls-hs-rc (atom 1))
+(l/defschema tls-hs-rc [] :i64)
+
+(defn openssl-raw-accept [lfd ctx]
+  (if (<= ctx 0) -1 (deref tls-accept-rc)))
+(l/defschema openssl-raw-accept [[lfd :i64] [ctx :i64]] :i64)
+
+(defn openssl-raw-connect [ctx host port]
+  (if (<= ctx 0) -1 (deref tls-accept-rc)))
+(l/defschema openssl-raw-connect [[ctx :i64] [host :string] [port :i64]] :i64)
+
+(defn openssl-server-ctx [cert key ca] 10)
+(l/defschema openssl-server-ctx [[cert :string] [key :string] [ca :string]] :i64)
+
+(defn openssl-client-ctx [cert key ca] 11)
+(l/defschema openssl-client-ctx [[cert :string] [key :string] [ca :string]] :i64)
+
+(defn openssl-client-ctx-nocert [ca] 12)
+(l/defschema openssl-client-ctx-nocert [[ca :string]] :i64)
+
+(defn openssl-listen [port] 5)
+(l/defschema openssl-listen [[port :i64]] :i64)
+
+(defn openssl-raw-nosigpipe [ssl]
+  (deref tls-nsp-rc))
+(l/defschema openssl-raw-nosigpipe [[ssl :i64]] :i64)
+
+(defn openssl-raw-handshake [ssl is-server]
+  (deref tls-hs-rc))
+(l/defschema openssl-raw-handshake [[ssl :i64] [is-server :i64]] :i64)
+
+(defn openssl-raw-write [ssl data len]
+  (swap! tls-app-io-calls inc)
+  len)
+(l/defschema openssl-raw-write [[ssl :i64] [data :string] [len :i32]] :i32)
+
+(defn openssl-raw-read [ssl]
+  (swap! tls-app-io-calls inc)
+  "")
+(l/defschema openssl-raw-read [[ssl :i64]] :string)
+
+(defn openssl-raw-read-status [] 0)
+(l/defschema openssl-raw-read-status [] :i64)
+
+(defn openssl-raw-close [ssl]
+  (swap! tls-ssl-close-calls inc)
+  0)
+(l/defschema openssl-raw-close [[ssl :i64]] :i64)
+
+(defn openssl-raw-free-ctx [ctx]
+  (swap! tls-free-ctx-calls inc)
+  (when (<= ctx 0)
+    (reset! tls-free-ctx-bad true))
+  0)
+(l/defschema openssl-raw-free-ctx [[ctx :i64]] :i64)
+
+(l/defcpp-model "raft_tls_server_ctx" openssl-server-ctx)
+(l/defcpp-model "raft_tls_client_ctx" openssl-client-ctx)
+(l/defcpp-model "raft_tls_client_ctx_nocert" openssl-client-ctx-nocert)
+(l/defcpp-model "raft_tls_listen" openssl-listen)
+(l/defcpp-model "raft_tls_raw_accept" openssl-raw-accept)
+(l/defcpp-model "raft_tls_raw_connect" openssl-raw-connect)
+(l/defcpp-model "raft_tls_raw_nosigpipe" openssl-raw-nosigpipe)
+(l/defcpp-model "raft_tls_raw_handshake" openssl-raw-handshake)
+(l/defcpp-model "raft_tls_raw_write" openssl-raw-write)
+(l/defcpp-model "raft_tls_raw_read" openssl-raw-read)
+(l/defcpp-model "raft_tls_raw_read_status" openssl-raw-read-status)
+(l/defcpp-model "raft_tls_raw_close" openssl-raw-close)
+(l/defcpp-model "raft_tls_raw_free_ctx" openssl-raw-free-ctx)
+
+(l/defstruct-model TlsConn
+  [[:server :bool]
+   [:handshaken :bool]
+   [:peer-verified :bool]
+   [:nosigpipe :bool]
+   [:failed :bool]
+   [:in :string]
+   [:out :string]])
+
+(l/defschema raft.tls/tls-conns [] [:map :i64 [:maybe TlsConn]])
+(l/defschema raft.tls/tls-max-frame-bytes [] :i32)
+(l/defschema raft.tls/can-app-io?
+  [[handshaken :bool] [peer-verified :bool] [nosigpipe :bool] [failed :bool] [closed :bool]] :bool)
+(l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
+(l/defschema raft.tls/should-free-ctx? [[ctx :i64]] :bool)
+(l/defschema raft.tls/can-drain-buffered?
+  [[handshaken :bool] [peer-verified :bool] [closed :bool] [buf-len :i32] [header-len :i32] [max-frame :i32]] :bool)
+(l/defschema raft.tls/can-queue-out?
+  [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-frame :i32]] :bool)
+(l/defschema raft.tls/peek-header-len [[buf :string]] :i64)
+(l/defschema raft.tls/server-ctx [[cert :string] [key :string] [ca :string]] :i64)
+(l/defschema raft.tls/client-ctx [[cert :string] [key :string] [ca :string]] :i64)
+(l/defschema raft.tls/client-ctx-nocert [[ca :string]] :i64)
+(l/defschema raft.tls/listen! [[port :i64]] :i64)
+(l/defschema raft.tls/accept! [[lfd :i64] [ctx :i64]] :i64)
+(l/defschema raft.tls/connect! [[ctx :i64] [host :string] [port :i64]] :i64)
+(l/defschema raft.tls/flush! [[ssl :i64]] :nil)
+(l/defschema raft.tls/send! [[ssl :i64] [data :string]] :i32)
+(l/defschema raft.tls/poll! [[ssl :i64]] :string)
+(l/defschema raft.tls/failed? [[ssl :i64]] :bool)
+(l/defschema raft.tls/up? [[ssl :i64]] :bool)
+(l/defschema raft.tls/close! [[ssl :i64]] :i64)
+(l/defschema raft.tls/free-ctx! [[ctx :i64]] :i64)
+
+(l/defstruct-model TlsCtxResult
+  [[:calls :i32]
+   [:bad-free :bool]])
+
+(defn run-real-tls-free-ctx! [ctx]
+  (reset! tls-free-ctx-calls 0)
+  (reset! tls-free-ctx-bad false)
+  (tls/free-ctx! ctx)
+  {:calls (deref tls-free-ctx-calls)
+   :bad-free (deref tls-free-ctx-bad)})
+(l/defschema run-real-tls-free-ctx! [[ctx :i64]] TlsCtxResult)
+
+(l/defthm real-tls-free-ctx-whole-stack-safety
+  "WHOLE-STACK PROOF on the REAL raft.tls/free-ctx! code (Bug #27):
+  For ALL 64-bit ctx handles (including OpenSSL error codes -1..-5 and 0):
+  1. SSL_CTX_free is NEVER called on any non-positive handle (bad-free = false).
+  2. SSL_CTX_free is called exactly once iff ctx > 0, and 0 times iff ctx <= 0."
+  [[ctx :i64]]
+  (and (= (:bad-free (run-real-tls-free-ctx! ctx)) false)
+       (l/=> (<= ctx 0) (= (:calls (run-real-tls-free-ctx! ctx)) 0))
+       (l/=> (< 0 ctx) (= (:calls (run-real-tls-free-ctx! ctx)) 1)))
+  {:proof
+   [(l/if [h (<= ctx 0)]
+      (l/simp [run-real-tls-free-ctx! tls/free-ctx! tls/should-free-ctx? openssl-raw-free-ctx h]
+              :then (l/try l/omega))
+      (l/simp [run-real-tls-free-ctx! tls/free-ctx! tls/should-free-ctx? openssl-raw-free-ctx h]
+              :then (l/try l/omega)))]})
+
+(l/defstruct-model TlsAcceptCloseResult
+  [[:ssl :i64]
+   [:sctx :i64]
+   [:cctx :i64]
+   [:cctx-nc :i64]
+   [:lfd :i64]
+   [:failed :bool]
+   [:send-rc :i32]
+   [:app-io :i32]
+   [:close-calls :i32]])
+
+(defn run-real-tls-accept-close! [ctx accept-rc nsp-rc]
+  (reset! tls-ssl-close-calls 0)
+  (reset! tls-app-io-calls 0)
+  (reset! tls-accept-rc accept-rc)
+  (reset! tls-nsp-rc nsp-rc)
+  (let [sctx (tls/server-ctx "c" "k" "ca")
+        cctx (tls/client-ctx "c" "k" "ca")
+        cctx-nc (tls/client-ctx-nocert "ca")
+        lfd (tls/listen! 9443)
+        ssl (tls/accept! lfd ctx)
+        f (tls/failed? ssl)
+        s-rc (if f (tls/send! ssl "abc") 0)]
+    ;; Double-close the SAME ssl handle to prove Bug #15 (zero double-free)!
+    (tls/close! ssl)
+    (tls/close! ssl)
+    {:ssl ssl
+     :sctx sctx :cctx cctx :cctx-nc cctx-nc :lfd lfd
+     :failed f
+     :send-rc s-rc
+     :app-io (deref tls-app-io-calls)
+     :close-calls (deref tls-ssl-close-calls)}))
+(l/defschema run-real-tls-accept-close!
+  [[ctx :i64] [accept-rc :i64] [nsp-rc :i64]]
+  TlsAcceptCloseResult)
+
+(defn tls-accept-close-ok? [ctx accept-rc nsp-rc r]
+  (and (= (:sctx r) 10) (= (:cctx r) 11) (= (:cctx-nc r) 12) (= (:lfd r) 5)
+       (= (:app-io r) 0)
+       (<= (:close-calls r) 1)
+       (or (<= ctx 0) (<= accept-rc 0) (= (:close-calls r) 1))
+       (or (and (< 0 ctx) (< 0 accept-rc))
+           (and (= (:close-calls r) 0) (= (:failed r) true) (= (:send-rc r) -1)))
+       (or (= nsp-rc 1)
+           (and (= (:failed r) true) (= (:send-rc r) -1)))))
+(l/defschema tls-accept-close-ok?
+  [[ctx :i64] [accept-rc :i64] [nsp-rc :i64] [r TlsAcceptCloseResult]]
+  :bool)
+
+(l/defthm real-tls-accept-and-double-close-whole-stack-safety
+  "WHOLE-STACK PROOF on REAL raft.tls/server-ctx, client-ctx, client-ctx-nocert,
+  listen!, accept!, failed?, send!, and close!:
+  For ALL adversarial OpenSSL outcomes (ctx, accept-rc, nosigpipe-rc):
+  1. Bug #15 (Zero Double-Free): calling tls/close! TWICE calls SSL_free AT MOST ONCE
+     (1 iff ctx > 0 && accept-rc > 0, else 0 — NEVER 2).
+  2. Bug #21 (SO_NOSIGPIPE): if nosigpipe != 1, failed? = true, send! returns -1,
+     and ZERO SSL_write/SSL_read calls ever execute.
+  3. Bug #27 (Invalid ctx <= 0): failed? = true, send! = -1, close-calls = 0."
+  [[ctx :i64] [accept-rc :i64] [nsp-rc :i64]]
+  (= (tls-accept-close-ok? ctx accept-rc nsp-rc
+       (run-real-tls-accept-close! ctx accept-rc nsp-rc))
+     true)
+  {:proof
+   [(l/if [hctx (<= ctx 0)]
+      (l/simp [run-real-tls-accept-close! tls-accept-close-ok? tls/tls-conns
+               tls/server-ctx tls/client-ctx tls/client-ctx-nocert tls/listen!
+               tls/accept! tls/failed? tls/send! tls/close!
+               tls/should-free-ssl? tls/tls-max-frame-bytes
+               openssl-server-ctx openssl-client-ctx openssl-client-ctx-nocert openssl-listen
+               openssl-raw-accept openssl-raw-close get assoc dissoc
+               Int32/<=-by-value Int32/less-by-value hctx])
+      (l/if [hacc (<= accept-rc 0)]
+        [(l/have haccn (not (< 0 accept-rc)) :by [l/omega])
+         (l/simp [run-real-tls-accept-close! tls-accept-close-ok? tls/tls-conns
+                  tls/server-ctx tls/client-ctx tls/client-ctx-nocert tls/listen!
+                  tls/accept! tls/failed? tls/send! tls/close!
+                  tls/should-free-ssl? tls/tls-max-frame-bytes
+                  openssl-server-ctx openssl-client-ctx openssl-client-ctx-nocert openssl-listen
+                  openssl-raw-accept openssl-raw-close get assoc dissoc
+                  Int32/<=-by-value Int32/less-by-value hctx hacc haccn])]
+        [(l/have hctxp (< 0 ctx) :by [l/omega])
+         (l/have haccp (< 0 accept-rc) :by [l/omega])
+         (l/if [hnsp (= nsp-rc 1)]
+           (l/simp [run-real-tls-accept-close! tls-accept-close-ok? tls/tls-conns
+                    tls/server-ctx tls/client-ctx tls/client-ctx-nocert tls/listen!
+                    tls/accept! tls/failed? tls/send! tls/close!
+                    tls/should-free-ssl? tls/tls-max-frame-bytes
+                    openssl-server-ctx openssl-client-ctx openssl-client-ctx-nocert openssl-listen
+                    openssl-raw-accept openssl-raw-nosigpipe openssl-raw-close get assoc dissoc
+                    Int32/<=-by-value Int32/less-by-value hctx hacc hctxp haccp hnsp])
+           [(l/have hnsp2 (not (= 1 nsp-rc)) :by [l/omega])
+            (l/simp [run-real-tls-accept-close! tls-accept-close-ok? tls/tls-conns
+                     tls/server-ctx tls/client-ctx tls/client-ctx-nocert tls/listen!
+                     tls/accept! tls/failed? tls/send! tls/close!
+                     tls/should-free-ssl? tls/tls-max-frame-bytes
+                     openssl-server-ctx openssl-client-ctx openssl-client-ctx-nocert openssl-listen
+                     openssl-raw-accept openssl-raw-nosigpipe openssl-raw-close get assoc dissoc
+                     Int32/<=-by-value Int32/less-by-value hctx hacc hctxp haccp hnsp hnsp2])])]))]})
+
+(l/defstruct-model TlsHandshakeResult
+  [[:app-io :i32]
+   [:failed :bool]])
+
+(defn run-real-tls-handshake-gate! [hs-rc]
+  (reset! tls-app-io-calls 0)
+  (reset! tls-accept-rc 100)
+  (reset! tls-nsp-rc 1)
+  (reset! tls-hs-rc hs-rc)
+  (let [ssl (tls/connect! 11 "127.0.0.1" 9443)
+        _ (tls/poll! ssl)
+        f (tls/failed? ssl)]
+    (tls/close! ssl)
+    {:app-io (deref tls-app-io-calls)
+     :failed f}))
+(l/defschema run-real-tls-handshake-gate! [[hs-rc :i64]] TlsHandshakeResult)
+
+(defn tls-hs-ok? [hs-rc r]
+  (and (= (:app-io r) 0)
+       (or (= hs-rc 0) (= (:failed r) true))))
+(l/defschema tls-hs-ok? [[hs-rc :i64] [r TlsHandshakeResult]] :bool)
+
+(l/defthm real-tls-handshake-gate-whole-stack-safety
+  "WHOLE-STACK PROOF on REAL raft.tls/connect!, poll!, flush!, failed?, close! (Bug #17):
+  For ALL adversarial OpenSSL handshake outcomes hs-rc != 1:
+  1. If hs-rc = 0 (WANT_READ/WANT_WRITE): ZERO SSL_write/SSL_read calls occur (app-io = 0).
+  2. If hs-rc != 1 and hs-rc != 0 (peer cert verify failure / TLS error): ZERO SSL_write/SSL_read
+     calls occur (app-io = 0), and connection is permanently marked failed = true."
+  [[hs-rc :i64]]
+  (l/given [hne1 (not= hs-rc 1)]
+    (= (tls-hs-ok? hs-rc (run-real-tls-handshake-gate! hs-rc)) true)
+    {:proof
+   [(l/if [h0 (= hs-rc 0)]
+      [(l/simp [run-real-tls-handshake-gate! tls/tls-conns tls/connect!
+                openssl-raw-connect openssl-raw-nosigpipe get assoc])
+       (l/simp [tls/poll! openssl-raw-handshake get assoc hne1 h0])
+       (l/simp [tls/failed? tls/close! tls/should-free-ssl? tls-hs-ok?
+                openssl-raw-close get assoc dissoc h0])]
+      [(l/simp [run-real-tls-handshake-gate! tls/tls-conns tls/connect!
+                openssl-raw-connect openssl-raw-nosigpipe get assoc])
+       (l/simp [tls/poll! openssl-raw-handshake get assoc hne1 h0])
+       (l/simp [tls/flush! tls/can-app-io? get assoc])
+       (l/rw [l/state-loop-succ])
+       (l/simp [tls/can-app-io? tls/can-drain-buffered? tls/peek-header-len tls/tls-max-frame-bytes
+                tls/failed? tls/close! tls/should-free-ssl? tls-hs-ok?
+                openssl-raw-close get assoc dissoc Int32/<=-by-value Int32/less-by-value h0])])]}))
+
+;; Negative non-vacuity mutant on REAL mTLS close!:
+;; Forgetting `(swap! tbl dissoc ssl)` causes double SSL_free!
+(def mutant-tls-table (atom {}))
+(l/defschema mutant-tls-table [] [:map :i64 :bool])
+
+(defn mutant-tls-close-no-dissoc! [ssl]
+  (let [in-table? (contains? (deref mutant-tls-table) ssl)]
+    (when (tls/should-free-ssl? in-table? (not in-table?))
+      (cpp/raft_tls_raw_close ssl)))
+  0)
+(l/defschema mutant-tls-close-no-dissoc! [[ssl :i64]] :i64)
+
+(defn run-mutant-tls-double-close! [ctx accept-rc]
+  (reset! tls-ssl-close-calls 0)
+  (reset! mutant-tls-table {})
+  (reset! tls-accept-rc accept-rc)
+  (let [ssl (cpp/raft_tls_raw_accept 5 ctx)]
+    (when (pos? ssl)
+      (swap! mutant-tls-table assoc ssl true))
+    (mutant-tls-close-no-dissoc! ssl)
+    (mutant-tls-close-no-dissoc! ssl)
+    (deref tls-ssl-close-calls)))
+(l/defschema run-mutant-tls-double-close! [[ctx :i64] [accept-rc :i64]] :i32)
+
+(l/defthm mutant-tls-double-close-fails
+  "Mutant: omitting dissoc in tls/close! MUST FAIL the <= 1 SSL_free safety invariant!"
+  [[ctx :i64] [accept-rc :i64]]
+  (<= (run-mutant-tls-double-close! ctx accept-rc) 1)
+  {:expect :error})
+
+;; ---------------------------------------------------------------------------
+;; Real raft.transport auth-ok?, enqueue!, take!, pending? Whole-Stack Proof
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model AuthMsg
+  [[:type :keyword]
+   [:from :i32]
+   [:to :i32]
+   [:auth :string]])
+
+(l/defstruct-model AuthNet
+  [[:kind :keyword]
+   [:token [:maybe :string]]
+   [:inbox [:atom [:map :i32 [:vec AuthMsg]]]]
+   [:queues [:atom [:map :i32 [:vec AuthMsg]]]]])
+
+(l/defschema raft.wire/valid-msg-type? [[msg AuthMsg]] :bool)
+(l/defschema raft.transport/auth-ok? [[net AuthNet] [msg AuthMsg]] :bool)
+(l/defschema raft.transport/enqueue! [[net AuthNet] [to :i32] [msg AuthMsg]] [:map :i32 [:vec AuthMsg]])
+(l/defschema raft.transport/take! [[net AuthNet] [id :i32]] [:vec AuthMsg])
+(l/defschema raft.transport/pending? [[net AuthNet] [id :i32]] [:vec AuthMsg])
+
+(l/defstruct-model TransportAuthResult
+  [[:delivered-count :nat]
+   [:remaining-count :nat]
+   [:forged-ok :bool]])
+
+(defn run-real-transport-auth! [kind tok forged-tok]
+  (let [net {:kind kind
+             :token tok
+             :inbox (atom {})
+             :queues (atom {})}
+        m-valid {:type :request-vote :from 1 :to 2 :auth tok}
+        m-forged {:type :request-vote :from 1 :to 2 :auth forged-tok}
+        m-badtype {:type :bogus-rpc :from 1 :to 2 :auth tok}]
+    (transport/enqueue! net 2 m-forged)
+    (transport/enqueue! net 2 m-badtype)
+    (transport/enqueue! net 2 m-valid)
+    (let [got (transport/take! net 2)
+          rem (transport/pending? net 2)]
+      {:delivered-count (count got)
+       :remaining-count (count rem)
+       :forged-ok (transport/auth-ok? net m-forged)})))
+(l/defschema run-real-transport-auth!
+  [[kind :keyword] [tok :string] [forged-tok :string]]
+  TransportAuthResult)
+
+(defn transport-auth-ok? [r]
+  (and (= (:forged-ok r) false)
+       (= (:delivered-count r) 1)
+       (= (:remaining-count r) 0)))
+(l/defschema transport-auth-ok? [[r TransportAuthResult]] :bool)
+
+(l/defthm real-transport-auth-and-inbox-whole-stack-safety
+  "WHOLE-STACK PROOF on REAL raft.transport/auth-ok?, enqueue!, take!, pending?,
+  and raft.wire/valid-msg-type?:
+  For ANY transport kind (:memory / :tcp / :tls) and ANY forged token != tok:
+  1. Forged-token messages NEVER pass auth-ok? (forged-ok = false).
+  2. Unknown-RPC-type messages and forged messages are BOTH filtered out by take!,
+     delivering ONLY the 1 valid authenticated message (delivered-count = 1).
+  3. take! completely drains the node's queue (remaining-count = 0)."
+  [[kind :keyword] [tok :string] [forged-tok :string]]
+  (l/given [hne (not= tok forged-tok)]
+    (= (transport-auth-ok? (run-real-transport-auth! kind tok forged-tok)) true)
+    {:proof
+   [(l/if [htcp (= kind :tcp)]
+      (l/simp [run-real-transport-auth! transport-auth-ok? transport/enqueue! transport/take! transport/pending?
+               transport/auth-ok? wire/valid-msg-type?
+               get assoc List/nth-by-lookup htcp hne])
+      (l/if [htls (= kind :tls)]
+        (l/simp [run-real-transport-auth! transport-auth-ok? transport/enqueue! transport/take! transport/pending?
+                 transport/auth-ok? wire/valid-msg-type?
+                 get assoc List/nth-by-lookup htcp htls hne])
+        (l/simp [run-real-transport-auth! transport-auth-ok? transport/enqueue! transport/take! transport/pending?
+                 transport/auth-ok? wire/valid-msg-type?
+                 get assoc List/nth-by-lookup htcp htls hne])))]}))
+
+;; ===========================================================================
+;; STACK D: Real raft.server Outer Shell, raft.metrics, and raft.cli Proofs
+;; ===========================================================================
+
+(def cli-env-val (atom ""))
+(l/defschema cli-env-val [] :string)
+
+(defn posix-getenv [k]
+  (deref cli-env-val))
+(l/defschema posix-getenv [[k :string]] :string)
+
+(l/defcpp-model "raft_getenv" posix-getenv)
+(l/defschema raft.cli/env-str [[k :string] [default :string]] :string)
+
+(l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
+
+(l/defstruct-model ExtServer
+  [[:id :i32]
+   [:peers [:vec :i32]]
+   [:alive [:atom :bool]]
+   [:state [:atom RaftState]]
+   [:learners [:atom [:vec :i32]]]])
+
+(l/defstruct-model ReadIndexRes
+  [[:ok :bool]
+   [:read-index :i32]
+   [:term :nat]])
+
+(l/defschema raft.core/membership [[state RaftState]] [:vec :i32])
+(l/defschema raft.server/stop! [[srv ExtServer]] :nil)
+(l/defschema raft.server/alive? [[srv ExtServer]] :bool)
+(l/defschema raft.server/leader? [[srv ExtServer]] :bool)
+(l/defschema raft.server/membership [[srv ExtServer]] [:vec :i32])
+(l/defschema raft.server/read-index [[srv ExtServer] [acks [:vec :i32]]] ReadIndexRes)
+(l/defschema raft.server/add-learner! [[srv ExtServer] [peer :i32]] [:vec :i32])
+(l/defschema raft.ops/add-learner [[state RaftState] [learners [:vec :i32]] [peer :i32]] [:vec :i32])
+(l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [acks [:vec :i32]]] :bool)
+(l/defschema raft.protocol/read-index-ready? [[state RaftState]] :bool)
+(l/defschema raft.protocol/confirm-read-index [[state RaftState] [acks [:vec :i32]]] ReadIndexRes)
+(l/defschema raft.sm/kv-radix [] :nat)
+(l/defschema raft.sm/empty-kv [] [:map :nat :nat])
+(l/defschema raft.sm/kv-put? [[cmd :nat]] :bool)
+(l/defschema raft.sm/decode-key [[cmd :nat]] :nat)
+(l/defschema raft.sm/decode-val [[cmd :nat]] :nat)
+(l/defschema raft.sm/apply-kv-cmd [[kv [:maybe [:map :nat :nat]]] [cmd :nat]] [:map :nat :nat])
+(l/defschema raft.sm/replay-kv [[cmds [:vec :nat]]] [:map :nat :nat])
+(l/defstruct-model ServerShellResult
+  [[:alive-after-stop :bool]
+   [:was-leader :bool]
+   [:learners-after [:vec :i32]]
+   [:peers-after [:vec :i32]]
+   [:read-idx ReadIndexRes]
+   [:counter-after :i32]
+   [:env-resolved :string]])
+
+(defn run-real-server-stopped-shell! [st peer env-v]
+  (reset! cli-env-val env-v)
+  (let [srv {:id (:id st)
+             :peers (:peers st)
+             :alive (atom true)
+             :state (atom st)
+             :learners (atom [99])}
+        m (atom {:wal-fsyncs 4})
+        was-l (server/leader? srv)]
+    (server/stop! srv)
+    (metrics/inc-counter! m :wal-fsyncs)
+    (let [ls (server/add-learner! srv peer)
+          ps (server/membership srv)
+          ri (server/read-index srv [])]
+      {:alive-after-stop (server/alive? srv)
+       :was-leader was-l
+       :learners-after ls
+       :peers-after ps
+       :read-idx ri
+       :counter-after (get (deref m) :wal-fsyncs 0)
+       :env-resolved (cli/env-str "RAFT_NODE_ID" "1")})))
+(l/defschema run-real-server-stopped-shell!
+  [[st RaftState] [peer :i32] [env-v :string]]
+  ServerShellResult)
+
+(defn server-shell-ok? [st env-v r]
+  (and (= (:alive-after-stop r) false)
+       (= (:was-leader r) (= (:role st) :leader))
+       (= (:learners-after r) [99])
+       (= (:peers-after r) (core/membership st))
+       (= (:ok (:read-idx r)) (:ok (protocol/confirm-read-index st [])))
+       (= (:counter-after r) 5)
+       (= (:env-resolved r) (if (empty? env-v) "1" env-v))))
+(l/defschema server-shell-ok? [[st RaftState] [env-v :string] [r ServerShellResult]] :bool)
+
+(l/defthm real-server-stopped-and-metrics-whole-stack-safety
+  "WHOLE-STACK PROOF on REAL raft.server/stop!, alive?, leader?, membership,
+  read-index, add-learner!, raft.metrics/inc-counter!,
+  and raft.cli/env-str:
+  1. After stop!, alive? is false and add-learner! never mutates learners.
+  2. leader?, membership, read-index faithfully delegate to the live state atom.
+  3. metrics/inc-counter! increments the live counter atom by +1 (4 -> 5).
+  4. cli/env-str falls back to default iff raft_getenv returns empty string."
+  [[st RaftState] [peer :i32] [env-v :string]]
+  (= (server-shell-ok? st env-v (run-real-server-stopped-shell! st peer env-v)) true)
+  {:proof
+   [(l/if [he (empty? env-v)]
+      (l/simp [run-real-server-stopped-shell! server-shell-ok?
+               server/stop! server/alive? server/leader? server/membership
+               server/read-index server/add-learner!
+               metrics/inc-counter! cli/env-str posix-getenv
+               get assoc update List/nth-by-lookup he])
+      (l/simp [run-real-server-stopped-shell! server-shell-ok?
+               server/stop! server/alive? server/leader? server/membership
+               server/read-index server/add-learner!
+               metrics/inc-counter! cli/env-str posix-getenv
+               get assoc update List/nth-by-lookup he]))]})

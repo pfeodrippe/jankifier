@@ -1,0 +1,177 @@
+(ns raft.durable
+  "Files that are on the disk when a call returns, and what a crash leaves of them.
+
+  C++ does single POSIX calls. What is done with them, in which order, is here."
+  (:require [clojure.string :as str]
+            [raft.bin :as bin]))
+
+(cpp/raw "#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <cstdio>
+#include <cerrno>
+
+static int raft_durable_fullsync_fd(int fd) {
+#ifdef F_FULLFSYNC
+  if(fcntl(fd, F_FULLFSYNC) == 0) return 0;
+#endif
+  return (fsync(fd) == 0) ? 0 : -errno;
+}
+
+extern \"C\" long raft_open_write(const char* path, long append_flag) {
+  int flags = O_CREAT | O_WRONLY | (append_flag ? O_APPEND : O_TRUNC);
+  int fd = open(path, flags, 0644);
+  return (fd < 0) ? -errno : (long)fd;
+}
+
+extern \"C\" long raft_write_once(long fd, const char* data, long off, long len) {
+  while(true) {
+    ssize_t n = write((int)fd, data + off, (size_t)len);
+    if(n < 0 && errno == EINTR) continue;
+    if(n <= 0) return (n == 0) ? -EIO : -errno;
+    return (long)n;
+  }
+}
+
+extern \"C\" long raft_fsync_fd(long fd) {
+  return (long)raft_durable_fullsync_fd((int)fd);
+}
+
+// The file with its first `len` bytes only, and those on the disk.
+extern \"C\" long raft_cut_file(const char* path, long len) {
+  int fd = open(path, O_WRONLY);
+  if(fd < 0) return -errno;
+  long e = (ftruncate(fd, (off_t)len) == 0) ? (long)raft_durable_fullsync_fd(fd) : -errno;
+  close(fd);
+  return e;
+}
+
+extern \"C\" long raft_close_fd(long fd) {
+  return (close((int)fd) == 0) ? 0 : -errno;
+}
+
+extern \"C\" long raft_rename_file(const char* src, const char* dst) {
+  return (rename(src, dst) == 0) ? 0 : -errno;
+}
+
+extern \"C\" int raft_sync_dir(const char* path) {
+  int fd = open(path, O_RDONLY);
+  if(fd < 0) return -errno;
+  int e = raft_durable_fullsync_fd(fd);
+  close(fd);
+  return e;
+}
+
+// Makes one directory, and writes down in the one it is in that it is there.
+extern \"C\" long raft_make_dir(const char* path, const char* parent) {
+  if(mkdir(path, 0755) != 0) return (errno == EEXIST) ? 0 : -errno;
+  return raft_sync_dir(parent);
+}
+
+// 1 or 0, or an error: then nobody knows.
+extern \"C\" int raft_file_exists(const char* path) {
+  if(access(path, F_OK) == 0) return 1;
+  return (errno == ENOENT || errno == ENOTDIR) ? 0 : -errno;
+}
+
+extern \"C\" long raft_file_size(const char* path) {
+  struct stat st{};
+  if(stat(path, &st) != 0) return -errno;
+  return (long)st.st_size;
+}")
+
+;; The C++ returns 0 or how much it did, and an error as a negative number.
+
+(defn done!
+  "`rc`, unless it is an error."
+  [rc what path]
+  (if (neg? rc)
+    (throw (ex-info (str "raft can't " what " " path ": error " (- rc)) {:path path :error (- rc)}))
+    rc))
+
+(defn parent-dir [path]
+  (let [idx (str/last-index-of path "/")]
+    (cond
+      (nil? idx) "."
+      (zero? idx) "/"
+      :else (subs path 0 idx))))
+
+(defn file-exists?
+  "Whether there is a file or a directory `path`. Throws when that can't be told: a node that
+  took it for no would start without what it has."
+  [path]
+  (= 1 (done! (cpp/raft_file_exists path) "look for" path)))
+
+(defn make-dir!
+  "The directory `path`, and those that it is in."
+  [path]
+  (when-not (file-exists? path)
+    (let [parent (parent-dir path)]
+      (make-dir! parent)
+      (done! (cpp/raft_make_dir path parent) "make the directory" path)))
+  path)
+
+(defn sync-dir!
+  "Return when the names of the files in the directory `path` are on the disk."
+  [path]
+  (done! (cpp/raft_sync_dir path) "sync the directory" path)
+  nil)
+
+(defn write-from!
+  "Write `data` from its byte `from` on. A write can take less than it is given."
+  [fd data from path]
+  (when (< from (count data))
+    (let [n (done! (cpp/raft_write_once fd data from (- (count data) from)) "write" path)]
+      (recur fd data (+ from n) path))))
+
+(defn write-to!
+  "Open `path`, to add to it or to write it anew, and return when `data` is on the disk."
+  [path add? data]
+  (let [fd (done! (cpp/raft_open_write path (if add? 1 0)) "open" path)]
+    (try
+      (write-from! fd data 0 path)
+      (done! (cpp/raft_fsync_fd fd) "sync" path)
+      (finally
+        (cpp/raft_close_fd fd))))
+  nil)
+
+(defn append!
+  "Add `data` to the end of the file at `path`. A crash can leave any part of it."
+  [path data]
+  (write-to! path true data))
+
+(defn replace!
+  "Have `data` as the file at `path`, in place of what there is. A crash leaves the
+  one or the other."
+  [path data]
+  (let [new (str path ".new")]
+    (write-to! new false data)
+    (done! (cpp/raft_rename_file new path) "rename" new)
+    (sync-dir! (parent-dir path))
+    nil))
+
+(defn undamaged?
+  "Whether what `bin/scan` found is all that a file of `size` bytes has, but for a last
+  frame that a crash cut short."
+  [found size]
+  (if (empty? (:records found))
+    false
+    (or (= (:end found) size) (:torn? found))))
+
+(defn load!
+  "The records of the file of frames at `path`, as {:records [..] :bytes <its length>}.
+
+  A last one that a crash cut short is removed: nobody was told of it, as `append!`
+  hadn't returned, and behind it every later one would be lost. Other damage is
+  refused. What is returned is on the disk: a process that crashed can have left
+  bytes that were never synced, and a node must not act on what can still get lost."
+  [path]
+  (let [raw (bin/read-file path)
+        size (done! (cpp/raft_file_size path) "read" path)
+        found (bin/scan raw)]
+    (when-not (and (= size (count raw)) (undamaged? found size))
+      (throw (ex-info (str "raft: " path " is damaged at byte " (:end found) " of " size)
+                      {:path path :at (:end found) :size size})))
+    (done! (cpp/raft_cut_file path (:end found)) "sync" path)
+    (sync-dir! (parent-dir path))
+    {:records (:records found) :bytes (:end found)}))

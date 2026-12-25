@@ -1,0 +1,1275 @@
+(ns raft.proof.bytes
+  "raft.bin gives back every value: what a node sends or saves is what is read.
+
+  The C++ is described here byte for byte. A string of jank is bytes, and here it
+  is Lean characters from 0 to 255, one for each byte."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.bin :as bin]
+            [lean.and :as And]
+            [lean.char :as Char]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.string :as String]
+            [lean.uint32 :as UInt32]))
+
+;; ---------------------------------------------------------------------------
+;; What the C++ of raft.bin does
+;; ---------------------------------------------------------------------------
+
+(defn byte-at [raw total i]
+  (if (or (< i 0) (>= i total)) -1 (int (nth (vec raw) i))))
+(l/defschema byte-at [[raw :string] [total :i64] [i :i64]] :i64)
+
+(defn slice [raw total off n]
+  (if (or (< off 0) (< n 0) (> off total) (> n (- total off)))
+    ""
+    (subs raw off (+ off n))))
+(l/defschema slice [[raw :string] [total :i64] [off :i64] [n :i64]] :string)
+
+(defn byte-str [b]
+  (str (char (mod b 256))))
+(l/defschema byte-str [[b :i64]] :string)
+
+(defn four-bytes [a b c d]
+  (str (byte-str a) (byte-str b) (byte-str c) (byte-str d)))
+(l/defschema four-bytes [[a :i64] [b :i64] [c :i64] [d :i64]] :string)
+
+(defn crc-bit
+  "One step of the CRC-32 of zip and Ethernet. raft.proof.cpp-safety proves that
+  the C++ takes this step."
+  [crc]
+  (if (= 1 (mod crc 2))
+    (bit-xor (quot crc 2) 3988292384)
+    (quot crc 2)))
+(l/defschema crc-bit [[crc :i64]] :i64)
+(defn crc-byte [crc c]
+  (reduce (fn [acc _] (crc-bit acc)) (bit-xor crc (int c)) [1 2 3 4 5 6 7 8]))
+(l/defschema crc-byte [[crc :i64] [c :char]] :i64)
+(defn crc-from
+  "The state after the bytes `cs`. It is never negative: the question has Lean work out
+  each state before the next one, so that a proof can run on a message of any length."
+  [crc cs]
+  (if (or (empty? cs) (neg? crc))
+    crc
+    (crc-from (crc-byte crc (first cs)) (rest cs))))
+(l/defschema crc-from [[crc :i64] [cs [:vec :char]]] :i64)
+(l/defrecursion-fuel crc-from (inc (count cs)))
+(defn crc-of [bytes]
+  (bit-xor 4294967295 (crc-from 4294967295 (vec bytes))))
+(l/defschema crc-of [[bytes :string]] :i64)
+(defn crc32-slice [raw total off n]
+  (crc-of (slice raw total off n)))
+(l/defschema crc32-slice [[raw :string] [total :i64] [off :i64] [n :i64]] :i64)
+
+(l/defcpp-model "raft_bin_byte_at" byte-at)
+(l/defcpp-model "raft_bin_slice" slice)
+(l/defcpp-model "raft_bin_byte" byte-str)
+(l/defcpp-model "raft_bin_4_bytes" four-bytes)
+(l/defcpp-model "raft_bin_crc32_slice" crc32-slice)
+
+(l/defthm the-crc-is-the-one-of-zip
+  "The value that every description of CRC-32 gives for 123456789."
+  []
+  (= (crc-of "123456789") 3421780262)
+  {:proof [l/decide-kernel]})
+
+;; ---------------------------------------------------------------------------
+;; raft.bin
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Read [[:val :any] [:end :i64]])
+(l/defstruct-model ReadMany [[:vals [:vec :any]] [:end :i64]])
+(l/defstruct-model Decoded [[:ok :bool] [:val :any]])
+
+(l/defschema raft.bin/magic [] :i64)
+(l/defschema raft.bin/version [] :i64)
+(l/defschema raft.bin/max-levels [] :nat)
+(l/defschema raft.bin/byte-at [[raw :string] [i :i64]] :i64)
+(l/defschema raft.bin/slice [[raw :string] [off :i64] [n :i64]] :string)
+(l/defschema raft.bin/crc32 [[raw :string] [off :i64] [n :i64]] :i64)
+(l/defschema raft.bin/byte-str [[b :i64]] :string)
+(l/defschema raft.bin/pack-u32 [[b0 :i64] [b1 :i64] [b2 :i64] [b3 :i64]] :i64)
+(l/defschema raft.bin/u32-b0 [[v :i64]] :i64)
+(l/defschema raft.bin/u32-b1 [[v :i64]] :i64)
+(l/defschema raft.bin/u32-b2 [[v :i64]] :i64)
+(l/defschema raft.bin/u32-b3 [[v :i64]] :i64)
+(l/defschema raft.bin/pack-u64-halves [[hi :i64] [lo :i64]] :i64)
+(l/defschema raft.bin/u64-hi [[v :i64]] :i64)
+(l/defschema raft.bin/u64-lo [[v :i64]] :i64)
+(l/defschema raft.bin/u32-bytes [[n :i64]] :string)
+(l/defschema raft.bin/i64-bytes [[n :i64]] :string)
+(l/defschema raft.bin/u32-at [[raw :string] [off :i64]] :i64)
+(l/defschema raft.bin/i64-at [[raw :string] [off :i64]] :i64)
+(l/defschema raft.bin/map-items [[m [:map :any :any]]] [:vec :any])
+(l/defschema raft.bin/least-number [] :i64)
+(l/defschema raft.bin/encodable? [[v :any] [levels :nat]] :bool)
+(l/defschema raft.bin/text-bytes [[tag :i64] [s :string]] :string)
+(l/defschema raft.bin/items-bytes [[tag :i64] [items [:vec :any]]] :string)
+(l/defschema raft.bin/add-value [[parts [:vec :string]] [v :any] [levels :nat]] [:vec :string])
+(l/defschema raft.bin/body-bytes [[v :any]] :string)
+(l/defschema raft.bin/frame [[body :string]] :string)
+(l/defschema raft.bin/encode-frame [[v :any]] :string)
+(l/defschema raft.bin/no-value [] Read)
+(l/defschema raft.bin/read-text [[raw :string] [pos :i64]] Read)
+(l/defschema raft.bin/read-many [[read-one [:fn :i64 Read]] [n :i64] [vals [:vec :any]] [pos :i64]] ReadMany)
+(l/defrecursion-measure raft.bin/read-many (l/nat n))
+(l/defschema raft.bin/items-map [[m [:map :any :any]] [items [:vec :any]]] [:map :any :any])
+(l/defrecursion-measure raft.bin/items-map (count items))
+(l/defschema raft.bin/read-value [[raw :string] [pos :i64] [levels :nat]] Read)
+(l/defschema raft.bin/head-ok? [[raw :string] [off :i64]] :bool)
+(l/defschema raft.bin/max-bytes [] :i64)
+(l/defschema raft.bin/frame-size [[raw :string] [off :i64]] :i64)
+(l/defschema raft.bin/body-ok? [[raw :string] [off :i64]] :bool)
+(l/defschema raft.bin/frame-end [[raw :string] [off :i64]] :i64)
+(l/defschema raft.bin/decode-from [[raw :string] [off :i64] [end :i64]] Decoded)
+(l/defschema raft.bin/decode-frame-checked [[raw :string]] Decoded)
+(l/defschema raft.bin/decode-frame [[raw :string]] :any)
+(l/defstruct-model Scanned [[:records [:vec :any]] [:end :i64] [:torn? :bool]])
+(l/defschema raft.bin/frame-from? [[raw :string] [off :i64]] :bool)
+(l/defrecursion-fuel raft.bin/frame-from? (inc (count raw)))
+(l/defschema raft.bin/zero-until? [[raw :string] [from :i64] [to :i64]] :bool)
+(l/defrecursion-fuel raft.bin/zero-until? (inc (count raw)))
+(l/defschema raft.bin/unwritten-sector? [[raw :string] [off :i64] [end :i64]] :bool)
+(l/defrecursion-fuel raft.bin/unwritten-sector? (inc (count raw)))
+(l/defschema raft.bin/torn? [[raw :string] [off :i64]] :bool)
+(l/defschema raft.bin/scan-from [[raw :string] [off :i64] [records [:vec :any]]] Scanned)
+(l/defrecursion-fuel raft.bin/scan-from (inc (count raw)))
+(l/defschema raft.bin/scan [[raw :string]] Scanned)
+
+;; ---------------------------------------------------------------------------
+;; Every value comes back
+;; ---------------------------------------------------------------------------
+
+(defn lacks?
+  "Whether no pair has the key `k`. (Asked both ways: that = goes both ways is so in
+  jank, and nowhere else said here.)"
+  [pairs k]
+  (every? (fn [[x _]] (and (not= x k) (not= k x))) pairs))
+(l/defschema lacks? [[pairs [:vec [:pair :any :any]]] [k :any]] :bool)
+(defn no-key-twice? [pairs]
+  (if (empty? pairs)
+    true
+    (and (lacks? (rest pairs) (first (first pairs)))
+         (no-key-twice? (rest pairs)))))
+(l/defschema no-key-twice? [[pairs [:vec [:pair :any :any]]]] :bool)
+
+(defn real?
+  "Whether `v` is a value of jank. Lean's maps are lists of pairs, and of those
+  jank has none with a key twice."
+  [v levels]
+  (cond
+    (zero? levels) true
+    (map? v) (and (no-key-twice? (vec v))
+                  (every? (fn [x] (real? x (dec levels))) (bin/map-items v)))
+    (vector? v) (every? (fn [x] (real? x (dec levels))) v)
+    :else true))
+(l/defschema real? [[v :any] [levels :nat]] :bool)
+
+(l/defprop at?
+  "The bytes of `raw` from `p` on start with `s`."
+  [[raw :string] [p :nat] [s :string]]
+  (and (<= (+ p (count s)) (count raw))
+       (= (subs raw p (+ p (count s))) s)))
+
+(l/deflemma at-as-lists
+  [[raw :string] [p :nat] [s :string]]
+  (l/given [here (at? raw p s)]
+    (= (take (count s) (drop p (vec raw))) (vec s)))
+  {:proof [(l/have same (= (vec (subs raw p (+ p (count s)))) (vec s)) :by (l/rw [(And/right here)]))
+           (l/simp [subs] :at same)
+           (l/simp :using same)]})
+
+(l/deflemma at-one-after-the-other
+  "Where `a` followed by `b` is, `a` is, and `b` right after it."
+  [[raw :string] [p :nat] [a :string] [b :string]]
+  (l/given [here (at? raw p (str a b))]
+    (and (at? raw p a) (at? raw (+ p (count a)) b)))
+  {:proof [(l/have fits := (And/left here))
+           (l/have both := (at-as-lists raw p (str a b) here))
+           (l/simp :only [String/length-append String/toList-append] :at [fits both])
+           (l/rw [List/take-add] :at both)
+           (l/have as-long (= (count (take (count a) (drop p (vec raw)))) (count (vec a)))
+             :by [(l/simp :only [List/length-take List/length-drop String/length-toList]) l/omega])
+           (l/obtain [is-a is-b] := (List/append-inj both as-long))
+           (l/refine [[(by l/omega) ?_] [(by l/omega) ?_]])
+           (l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs is-a])
+           (l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs (<- is-b) List/drop-drop])]})
+
+(l/deflemma the-byte-at
+  "Byte `i` of what is at `p`."
+  [[raw :string] [p :nat] [s :string] [i :nat]]
+  (l/given [here (at? raw p s)
+            inside (< i (count s))]
+    (= (bin/byte-at raw (+ p i)) (int (nth (vec s) i))))
+  {:proof [(l/have fits := (And/left here))
+           (l/have both := (at-as-lists raw p s here))
+           (l/rw [(<- both)])
+           (l/simp [bin/byte-at byte-at])
+           l/grind]})
+
+;; Numbers.
+
+(l/deflemma every-code-is-a-char []
+  (l/forall [n :nat] (l/implies (< n 256) (= (int (char n)) n)))
+  {:proof [l/decide-kernel]})
+
+(l/deflemma the-pieces-of-a-u32
+  [[n :nat]]
+  (l/given [fits (<= n 4294967295)]
+    (and (= (bin/u32-b0 n) (quot n 16777216))
+         (= (bin/u32-b1 n) (mod (quot n 65536) 256))
+         (= (bin/u32-b2 n) (mod (quot n 256) 256))
+         (= (bin/u32-b3 n) (mod n 256))))
+  {:proof [(l/simp :only [bin/u32-b0 bin/u32-b1 bin/u32-b2 bin/u32-b3])
+           (l/rw [(l/ushr-24 _ (by l/omega) (by l/omega)) (l/ushr-16 _ (by l/omega) (by l/omega))
+                  (l/ushr-8 _ (by l/omega) (by l/omega))
+                  (l/band-255 _ (by l/omega) (by l/omega)) (l/band-255 _ (by l/omega) (by l/omega))
+                  (l/band-255 _ (by l/omega) (by l/omega)) (l/band-255 _ (by l/omega) (by l/omega))])
+           (l/refine [?_ ?_ ?_ ?_])
+           (l/all-goals l/omega)]})
+
+(l/deflemma four-bytes-make-a-u32
+  [[a :nat] [b :nat] [c :nat] [d :nat]]
+  (l/given [a-byte (< a 256)
+            b-byte (< b 256)
+            c-byte (< c 256)
+            d-byte (< d 256)]
+    (= (bin/pack-u32 a b c d)
+       (+ (* a 16777216) (* b 65536) (* c 256) d)))
+  {:proof [(l/simp :only [bin/pack-u32])
+           (l/rw [(l/band-255 a (by l/omega) (by l/omega)) (l/band-255 b (by l/omega) (by l/omega))
+                  (l/band-255 c (by l/omega) (by l/omega)) (l/band-255 d (by l/omega) (by l/omega))
+                  (Int/mod-of-small (by l/omega) (by l/omega)) (Int/mod-of-small (by l/omega) (by l/omega))
+                  (Int/mod-of-small (by l/omega) (by l/omega)) (Int/mod-of-small (by l/omega) (by l/omega))
+                  (l/shl-24 a (by l/omega) (by l/omega)) (l/shl-16 b (by l/omega) (by l/omega))
+                  (l/shl-8 c (by l/omega) (by l/omega))
+                  (l/bor-8 c d (by l/omega) (by l/omega) (by l/omega) (by l/omega))
+                  (l/bor-24 a _ (by l/omega) (by l/omega) (by l/omega) (by l/omega))])
+           ;; The two high bytes are a number of their own, times 65536.
+           (l/have high (= (+ (* (l/int a) 16777216) (* (l/int b) 65536))
+                           (* (+ (* (l/int a) 256) (l/int b)) 65536))
+                   :by [l/omega])
+           (l/rw [high (l/bor-16 _ _ (by l/omega) (by l/omega) (by l/omega) (by l/omega))])
+           l/omega]})
+
+(l/deflemma the-bytes-of-a-u32
+  [[n :nat]]
+  (l/given [fits (<= n 4294967295)]
+    (= (vec (bin/u32-bytes n))
+       [(char (quot n 16777216)) (char (mod (quot n 65536) 256))
+        (char (mod (quot n 256) 256)) (char (mod n 256))]))
+  {:proof [(l/obtain [b0 b1 b2 b3] := (the-pieces-of-a-u32 n fits))
+           (l/simp :only [bin/u32-bytes b0 b1 b2 b3])
+           (l/simp [four-bytes byte-str l/jank-mod Int/floor-mod-is-mod])
+           (l/congr 2)
+           l/omega]})
+
+(l/deflemma a-u32-takes-4
+  [[n :nat]]
+  (l/given [fits (<= n 4294967295)]
+    (= (count (bin/u32-bytes n)) 4))
+  {:proof [(l/rw [(<- String/length-toList) (the-bytes-of-a-u32 n fits)])
+           l/rfl]})
+
+;; Numbers and text, where they were written.
+
+(l/deflemma a-u32-is-read-back
+  [[raw :string] [p :nat] [n :nat]]
+  (l/given [small (< (count raw) 2147483648)
+            fits (<= n 4294967295)
+            here (at? raw p (bin/u32-bytes n))]
+    (= (bin/u32-at raw p) n))
+  {:proof [(l/have long := (a-u32-takes-4 n fits))
+           (l/have room := (And/left here))
+           (l/rw [long] :at room)
+           (l/have b0 := (the-byte-at raw p (bin/u32-bytes n) 0 here (by l/omega)))
+           (l/have b1 := (the-byte-at raw p (bin/u32-bytes n) 1 here (by l/omega)))
+           (l/have b2 := (the-byte-at raw p (bin/u32-bytes n) 2 here (by l/omega)))
+           (l/have b3 := (the-byte-at raw p (bin/u32-bytes n) 3 here (by l/omega)))
+           (l/simp :only [(the-bytes-of-a-u32 n fits) List/nth-zero List/nth-in-rest Nat/add-zero]
+                   :at [b0 b1 b2 b3])
+           (l/simp :only [bin/u32-at])
+           (l/rw [(l/add-of-fits _ 1 (by l/omega)) (l/add-of-fits _ 2 (by l/omega)) (l/add-of-fits _ 3 (by l/omega))])
+           (l/have c0 := (every-code-is-a-char (quot n 16777216) (by l/omega)))
+           (l/have c1 := (every-code-is-a-char (mod (quot n 65536) 256) (by l/omega)))
+           (l/have c2 := (every-code-is-a-char (mod (quot n 256) 256) (by l/omega)))
+           (l/have c3 := (every-code-is-a-char (mod n 256) (by l/omega)))
+           (l/have made := (four-bytes-make-a-u32 (quot n 16777216) (mod (quot n 65536) 256)
+                                                  (mod (quot n 256) 256) (mod n 256)
+                                                  (by l/omega) (by l/omega) (by l/omega) (by l/omega)))
+           l/grind]})
+
+(l/deflemma an-i64-from-its-halves
+  [[n :i64]]
+  (and (= (bin/pack-u64-halves (bin/u64-hi n) (bin/u64-lo n)) n)
+       (<= 0 (bin/u64-hi n)) (<= (bin/u64-hi n) 4294967295)
+       (<= 0 (bin/u64-lo n)) (<= (bin/u64-lo n) 4294967295))
+  {:proof [(l/simp :only [bin/u64-hi bin/u64-lo bin/pack-u64-halves l/big-int Int/nat-literal-as-int])
+           (l/rw [l/ushr-32-any l/band-u32-any l/band-u32-any l/band-u32-any
+                  (l/halves-64 _ _ (by l/omega) (by l/omega) (by l/omega) (by l/omega))])
+           (l/simp :only [l/jank-wrap64])
+           l/omega]})
+
+(l/deflemma the-halves-of-an-i64
+  [[n :i64]]
+  (l/exists [hi :nat lo :nat]
+    (and (<= hi 4294967295) (<= lo 4294967295)
+         (= (bin/u64-hi n) hi) (= (bin/u64-lo n) lo)
+         (= (bin/pack-u64-halves hi lo) n)))
+  {:proof [(l/obtain [whole hi0 hi1 lo0 lo1] := (an-i64-from-its-halves n __range_n))
+           (l/have hi (= (l/int (l/nat (bin/u64-hi n))) (bin/u64-hi n)) :by [l/omega])
+           (l/have lo (= (l/int (l/nat (bin/u64-lo n))) (bin/u64-lo n)) :by [l/omega])
+           (l/refine [(l/nat (bin/u64-hi n)) (l/nat (bin/u64-lo n)) (by l/omega) (by l/omega) (Eq/symm hi) (Eq/symm lo) ?_])
+           (l/rw [hi lo])
+           (l/exact whole)]})
+
+;; How each kind of value is written.
+
+(defn bytes-of [v levels]
+  (apply str (bin/add-value [] v levels)))
+(l/defschema bytes-of [[v :any] [levels :nat]] :string)
+
+(defn bytes-of-all [vs levels]
+  (apply str (mapcat (fn [v] (bin/add-value [] v levels)) vs)))
+(l/defschema bytes-of-all [[vs [:vec :any]] [levels :nat]] :string)
+
+(l/deflemma parts-go-at-the-end
+  "A step that only adds at the end can add to nothing first."
+  [[add [:fn [:vec :string] :any [:vec :string]]] [vs [:vec :any]] [parts [:vec :string]]]
+  (l/given [one (l/forall [parts [:vec :string] v :any] (= (add parts v) (into parts (add [] v))))]
+    (= (reduce add parts vs)
+       (into parts (mapcat (fn [v] (add [] v)) vs))))
+  {:proof [(l/induction vs :generalizing [parts] :ih ih
+             []         l/simp
+             [v & more] [(l/simp :only [List/foldl-cons List/flatMap-cons])
+                         (l/rw [ih (one parts v) List/append-assoc])])]})
+
+(l/deflemma a-value-goes-at-the-end
+  [[levels :nat] [v :any] [parts [:vec :string]]]
+  (= (bin/add-value parts v levels)
+     (into parts (bin/add-value [] v levels)))
+  {:proof [(l/induction levels :generalizing [v parts] :ih ih
+             0
+             [(l/rw [(l/unfold-eq bin/add-value parts) (l/unfold-eq bin/add-value [])])
+              l/simp]
+             (inc levels)
+             [(l/rw [(l/unfold-eq bin/add-value parts) (l/unfold-eq bin/add-value [])])
+              (l/cases v
+                nil         l/simp
+                (boolean b) l/simp
+                (int n)     l/simp
+                (keyword k) l/simp
+                (string s)  l/simp
+                (vector xs) [l/simp
+                             (l/rw [(parts-go-at-the-end _ xs _ (fn [parts v] (ih v parts)))
+                                    (parts-go-at-the-end _ xs _ (fn [parts v] (ih v parts)))])
+                             l/simp]
+                (map m)     [l/simp
+                             (l/rw [(parts-go-at-the-end _ (bin/map-items (into {} m)) _ (fn [parts v] (ih v parts)))
+                                    (parts-go-at-the-end _ (bin/map-items (into {} m)) _ (fn [parts v] (ih v parts)))])
+                             l/simp])])]})
+
+(l/deflemma nil-is-written
+  [[levels :nat]]
+  (= (bytes-of nil (inc levels)) (bin/byte-str 0))
+  {:proof [(l/simp [bytes-of (l/unfold-eq bin/add-value [] nil)])]})
+
+(l/deflemma a-boolean-is-written
+  [[b :bool] [levels :nat]]
+  (= (bytes-of b (inc levels)) (bin/byte-str (if b 2 1)))
+  {:proof [(l/cases b
+             true  (l/simp [bytes-of (l/unfold-eq bin/add-value [] true)])
+             false (l/simp [bytes-of (l/unfold-eq bin/add-value [] false)]))]})
+
+(l/deflemma a-number-is-written
+  [[n :i64] [levels :nat]]
+  (= (bytes-of n (inc levels)) (str (bin/byte-str 3) (bin/i64-bytes n)))
+  {:proof [(l/simp [bytes-of (l/unfold-eq bin/add-value [])])]})
+
+(l/deflemma a-string-is-written
+  [[s :string] [levels :nat]]
+  (= (bytes-of s (inc levels)) (bin/text-bytes 5 s))
+  {:proof [(l/simp [bytes-of (l/unfold-eq bin/add-value [])])]})
+
+(l/deflemma a-vector-is-written
+  [[xs [:vec :any]] [levels :nat]]
+  (= (bytes-of xs (inc levels))
+     (str (bin/items-bytes 6 xs) (bytes-of-all xs levels)))
+  {:proof [(l/simp [bytes-of bytes-of-all (l/unfold-eq bin/add-value [] xs)])
+           (l/rw [(parts-go-at-the-end _ xs _ (fn [parts v] (a-value-goes-at-the-end levels v parts)))])
+           l/simp]})
+
+(l/deflemma a-map-is-written
+  [[m [:map :any :any]] [levels :nat]]
+  (= (bytes-of m (inc levels))
+     (str (bin/items-bytes 7 (bin/map-items (into {} m))) (bytes-of-all (bin/map-items (into {} m)) levels)))
+  {:proof [(l/simp [bytes-of bytes-of-all (l/unfold-eq bin/add-value [] m)])
+           (l/rw [(parts-go-at-the-end _ (bin/map-items (into {} m)) _ (fn [parts v] (a-value-goes-at-the-end levels v parts)))])
+           l/simp]})
+
+(l/deflemma a-keyword-is-written
+  [[k :keyword] [levels :nat]]
+  (= (bytes-of k (inc levels)) (bin/text-bytes 4 (subs (str k) 1)))
+  {:proof [(l/simp [bytes-of (l/unfold-eq bin/add-value [] k)])]})
+
+(l/deflemma values-are-written-in-turn
+  [[v :any] [vs [:vec :any]] [levels :nat]]
+  (= (bytes-of-all (cons v vs) levels) (str (bytes-of v levels) (bytes-of-all vs levels)))
+  {:proof [(l/simp [bytes-of bytes-of-all])]})
+
+;; Reading them.
+
+(l/deflemma a-byte-is-one-char
+  [[t :nat]]
+  (l/given [small-tag (< t 256)]
+    (= (vec (bin/byte-str t)) [(char t)]))
+  {:proof [(l/simp [bin/byte-str byte-str l/jank-mod Int/floor-mod-is-mod])
+           (l/congr 1)
+           l/omega]})
+
+(l/deflemma a-byte-takes-1
+  [[t :nat]]
+  (= (count (bin/byte-str t)) 1)
+  {:proof [(l/simp [bin/byte-str byte-str])]})
+
+(l/deflemma the-kind-and-the-rest
+  "Where a byte and then `more` are, that byte is, and `more` right after it."
+  [[raw :string] [p :nat] [t :nat] [more :string]]
+  (l/given [small-tag (< t 256)
+            here (at? raw p (str (bin/byte-str t) more))]
+    (and (= (bin/byte-at raw p) t)
+         (at? raw (+ p 1) more)))
+  {:proof [(l/obtain [kind others] := (at-one-after-the-other raw p _ more here))
+           (l/rw [(a-byte-takes-1 t)] :at others)
+           (l/have b := (the-byte-at raw p _ 0 kind (by (l/rw [(a-byte-takes-1 t)]) l/omega)))
+           (l/rw [(a-byte-is-one-char t small-tag)] :at b)
+           (l/simp :only [List/nth-zero Nat/add-zero (every-code-is-a-char t small-tag)] :at b)
+           (l/exact [b others])]})
+
+(l/deflemma a-slice-is-read-back
+  [[raw :string] [p :nat] [s :string]]
+  (l/given [small (< (count raw) 2147483648)
+            here (at? raw p s)]
+    (= (bin/slice raw p (count s)) s))
+  {:proof [(l/obtain [fits is-s] := here)
+           (l/simp :only [bin/slice slice Int/nat-as-int])
+           (l/rw [(l/sub-of-fits _ _ (by l/omega)) (l/add-of-fits _ _ (by l/omega))])
+           (l/have from-0 (not (< (l/int p) 0)) :by [l/omega])
+           (l/have some-long (not (< (l/int (count s)) 0)) :by [l/omega])
+           (l/have starts-in (not (< (l/int (count raw)) (l/int p))) :by [l/omega])
+           (l/have ends-in (not (< (- (l/int (count raw)) (l/int p)) (l/int (count s)))) :by [l/omega])
+           (l/simp :only [from-0 some-long starts-in ends-in lean/ite-false])
+           (l/have to (= (Int/toNat (+ (l/int p) (l/int (count s)))) (+ p (count s))) :by [l/omega])
+           (l/rw [to Int/nat-as-int-and-back])
+           (l/exact is-s)]})
+
+(l/deflemma text-is-read-back
+  [[raw :string] [p :nat] [s :string]]
+  (l/given [small (< (count raw) 2147483648)
+            here (at? raw p (str (bin/u32-bytes (count s)) s))]
+    (= (bin/read-text raw p) {:val s :end (+ (+ p 4) (count s))}))
+  {:proof [(l/obtain [size text] := (at-one-after-the-other raw p _ s here))
+           (l/have long (<= (count s) 4294967295) :by [(l/have fits := (And/left text)) l/omega])
+           (l/rw [(a-u32-takes-4 _ long)] :at text)
+           (l/have fits := (And/left text))
+           (l/simp :only [bin/read-text])
+           (l/rw [(a-u32-is-read-back raw p (count s) small long size)
+                  (l/add-of-fits _ 4 (by l/omega)) (l/add-of-fits _ _ (by l/omega))])
+           (l/have there := (a-slice-is-read-back raw (+ p 4) s small text))
+           (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at there)
+           (l/simp :only [Int/nat-as-int there])
+           (l/rw [(lean/if-holds (by l/omega))])]})
+
+(l/deflemma an-i64-is-read-back
+  [[raw :string] [p :nat] [n :i64]]
+  (l/given [small (< (count raw) 2147483648)
+            here (at? raw p (bin/i64-bytes n))]
+    (= (bin/i64-at raw p) n))
+  {:proof [(l/obtain [hi lo hi-fits lo-fits is-hi is-lo whole] := (the-halves-of-an-i64 n __range_n))
+           (l/simp :only [bin/i64-bytes is-hi is-lo] :at here)
+           (l/obtain [first-4 last-4] := (at-one-after-the-other raw p _ _ here))
+           (l/rw [(a-u32-takes-4 hi hi-fits)] :at last-4)
+           (l/have fits := (And/left last-4))
+           (l/simp :only [bin/i64-at])
+           (l/rw [(l/add-of-fits _ 4 (by l/omega))
+                  (a-u32-is-read-back raw p hi small hi-fits first-4)])
+           (l/have there := (a-u32-is-read-back raw (+ p 4) lo small lo-fits last-4))
+           (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at there)
+           (l/rw [there])
+           (l/exact whole)]})
+
+(l/deflemma an-i64-takes-8
+  [[n :i64]]
+  (= (count (bin/i64-bytes n)) 8)
+  {:proof [(l/obtain [hi lo hi-fits lo-fits is-hi is-lo whole] := (the-halves-of-an-i64 n __range_n))
+           (l/simp :only [bin/i64-bytes is-hi is-lo String/length-append
+                          (a-u32-takes-4 hi hi-fits) (a-u32-takes-4 lo lo-fits)])]})
+
+;; Values one after another.
+
+(l/deflemma encodable-needs-a-level
+  [[v :any] [levels :nat]]
+  (l/given [ok (bin/encodable? v levels)]
+    (l/exists [k :nat] (= levels (inc k))))
+  {:proof [(l/cases levels
+             0       [(l/rw [(l/unfold-eq bin/encodable? v 0)] :at ok)
+                      (l/simp :at ok)]
+             (inc k) (l/exact [k l/rfl]))]})
+
+(l/deflemma a-value-takes-a-byte
+  [[v :any] [levels :nat]]
+  (<= 1 (count (bytes-of v (inc levels))))
+  {:proof [(l/cases v
+             nil         (l/simp [nil-is-written bin/byte-str byte-str])
+             (boolean b) (l/simp [a-boolean-is-written bin/byte-str byte-str])
+             (int n)     (l/simp [bytes-of (l/unfold-eq bin/add-value []) bin/byte-str byte-str])
+             (keyword k) [(l/simp [a-keyword-is-written bin/text-bytes bin/byte-str byte-str]) l/omega]
+             (string s)  [(l/simp [a-string-is-written bin/text-bytes bin/byte-str byte-str]) l/omega]
+             (vector xs) [(l/simp [a-vector-is-written bin/items-bytes bin/byte-str byte-str]) l/omega]
+             (map m)     [(l/simp [a-map-is-written bin/items-bytes bin/byte-str byte-str]) l/omega])]})
+
+(l/deflemma as-many-bytes-as-values
+  [[vs [:vec :any]] [levels :nat]]
+  (l/given [each (l/forall [v :in vs] (bin/encodable? v levels))]
+    (<= (count vs) (count (bytes-of-all vs levels))))
+  {:proof [(l/induction vs :ih ih
+             []         l/simp
+             [v & more] [(l/obtain [k is-k] := (encodable-needs-a-level v levels (each v (by l/simp))))
+                         (l/have some-bytes := (a-value-takes-a-byte v k))
+                         (l/rw [(<- is-k)] :at some-bytes)
+                         (l/have others := (ih (fn [x in] (each x (by (l/simp [in]))))))
+                         (l/simp :only [values-are-written-in-turn String/length-append List/length-cons])
+                         l/omega])]})
+
+(l/deflemma many-are-read-back
+  [[raw :string] [levels :nat] [read-one [:fn :i64 Read]] [vs [:vec :any]] [before [:vec :any]] [p :nat]]
+  (l/given [one (l/forall [v :in vs]
+                  (l/forall [p :nat]
+                    (l/implies (at? raw p (bytes-of v levels))
+                               (= (read-one p) {:val v :end (+ p (count (bytes-of v levels)))}))))
+            here (at? raw p (bytes-of-all vs levels))]
+    (= (bin/read-many read-one (count vs) before p)
+       {:vals (into before vs) :end (+ p (count (bytes-of-all vs levels)))}))
+  {:proof [(l/induction vs :generalizing [before p] :ih ih
+             []         [(l/rw [(l/unfold-eq bin/read-many)])
+                         (l/simp [bytes-of-all])]
+             [v & more] [(l/rw [values-are-written-in-turn] :at here)
+                         (l/obtain [first-one others] := (at-one-after-the-other raw p _ _ here))
+                         (l/rw [(l/unfold-eq bin/read-many) (one v (by l/simp) p first-one)])
+                         (l/have next := (ih (into before [v]) (+ p (count (bytes-of v levels)))
+                                             (fn [x in] (one x (by (l/simp [in])))) others))
+                         (l/simp :only [Int/nat-sum-as-int] :at next)
+                         (l/simp [values-are-written-in-turn])
+                         (l/rw [(lean/if-fails (by l/omega)) next])
+                         (l/simp)
+                         l/omega])]})
+
+;; Maps.
+
+(l/deflemma the-items-of-a-map
+  [[m [:map :any :any]]]
+  (= (bin/map-items m) (mapcat (fn [pair] [(first pair) (second pair)]) m))
+  {:proof [(l/have from (l/forall [before [:vec :any]]
+                          (= (reduce (fn [acc pair] (conj (conj acc (first pair)) (second pair))) before m)
+                             (into before (mapcat (fn [pair] [(first pair) (second pair)]) m))))
+             :by [(l/induction m :ih ih
+                    []         l/simp
+                    [p & more] [(l/intro before)
+                                (l/simp :only [List/foldl-cons List/flatMap-cons])
+                                (l/rw [ih])
+                                l/simp])])
+           (l/have all := (from []))
+           (l/simp :only [bin/map-items])
+           (l/simp :using all)]})
+
+(l/deflemma a-new-key-goes-at-the-end
+  [[before [:map :any :any]] [k :any] [x :any]]
+  (l/given [new (lacks? before k)]
+    (= (assoc before k x) (concat before [[k x]])))
+  {:proof [(l/induction before :ih ih
+             []         l/rfl
+             [p & more] [(l/simp [lacks?] :at new)
+                         (l/have others := (ih (by (l/simp [lacks?]) (l/exact (And/right new)))))
+                         (l/simp [assoc others])
+                         (l/simp-all)
+                         (l/intro same)
+                         (l/simp [same] :at new)])]})
+
+(l/deflemma each-key-stays
+  [[m [:map :any :any]] [before [:map :any :any]]]
+  (l/given [once (no-key-twice? m)
+            new (l/forall [pair :in m] (lacks? before (first pair)))]
+    (= (into before m) (concat before m)))
+  {:proof [(l/induction m :generalizing [before] :ih ih
+             []         [(l/simp [into])]
+             [p & more] [(l/rw [(l/unfold-eq no-key-twice?)] :at once)
+                         (l/simp [List/head!] :at once)
+                         (l/have once-after (= (no-key-twice? more) true) :by [l/grind])
+                         (l/have one-further (= (into before (cons p more)) (into (assoc before (first p) (second p)) more)) := l/rfl)
+                         (l/rw [one-further (a-new-key-goes-at-the-end before _ _ (new p (by l/simp)))
+                                (ih _ once-after ?_)])
+                         [l/simp]
+                         [(l/intro q in)
+                          (l/have q-new := (new q (by (l/simp [in]))))
+                          (l/simp [lacks?] :at [once q-new])
+                          (l/simp [lacks?])
+                          l/grind]])]})
+
+(l/deflemma a-map-is-itself
+  [[m [:map :any :any]]]
+  (l/given [once (no-key-twice? m)]
+    (= (into {} m) m))
+  {:proof [(l/rw [(each-key-stays m [] once (by (l/simp [lacks?])))])
+           l/simp]})
+
+(l/deflemma a-map-comes-back
+  "From its keys and values in turn, as long as none of its keys is there twice."
+  [[m [:map :any :any]] [before [:map :any :any]]]
+  (l/given [once (no-key-twice? m)
+            new (l/forall [pair :in m] (lacks? before (first pair)))]
+    (= (bin/items-map before (bin/map-items m)) (concat before m)))
+  {:proof [(l/rw [the-items-of-a-map])
+           (l/induction m :generalizing [before] :ih ih
+             []         [(l/rw [(l/unfold-eq bin/items-map)]) l/simp]
+             [p & more] [(l/rw [(l/unfold-eq no-key-twice?)] :at once)
+                         (l/simp [List/head!] :at once)
+                         (l/have once-after (= (no-key-twice? more) true) :by [l/grind])
+                         (l/rw [List/flatMap-cons (l/unfold-eq bin/items-map)])
+                         (l/simp [List/head!])
+                         (l/rw [(a-new-key-goes-at-the-end before _ _ (new p (by l/simp)))
+                                (ih _ once-after ?_)])
+                         [l/simp]
+                         [(l/intro q in)
+                          (l/have q-new := (new q (by (l/simp [in]))))
+                          (l/simp [lacks?] :at [once q-new])
+                          (l/simp [lacks?])
+                          l/grind]])]})
+
+;; A vector or a map, whole.
+
+(l/deflemma items-are-read-back
+  [[raw :string] [p :nat] [levels :nat] [t :nat] [vs [:vec :any]]]
+  (l/given [small (< (count raw) 2147483648)
+            kind (or (= t 6) (= t 7))
+            each (l/forall [v :in vs] (bin/encodable? v levels))
+            one (l/forall [v :in vs]
+                  (l/forall [q :nat]
+                    (l/implies (at? raw q (bytes-of v levels))
+                               (= (bin/read-value raw q levels)
+                                  {:val v :end (+ q (count (bytes-of v levels)))}))))
+            here (at? raw p (str (bin/items-bytes t vs) (bytes-of-all vs levels)))]
+    (and (l/implies (= t 6)
+                    (= (bin/read-value raw p (inc levels))
+                       {:val vs :end (+ p (count (str (bin/items-bytes t vs) (bytes-of-all vs levels))))}))
+         (l/implies (= t 7)
+                    (= (bin/read-value raw p (inc levels))
+                       {:val (bin/items-map {} vs) :end (+ p (count (str (bin/items-bytes t vs) (bytes-of-all vs levels))))}))))
+  {:proof [(l/have t-small (< t 256) :by [l/omega])
+           (l/simp :only [bin/items-bytes String/append-assoc Int/nat-as-int] :at here)
+           (l/obtain [is-t at-1] := (the-kind-and-the-rest raw p t _ t-small here))
+           (l/obtain [size values] := (at-one-after-the-other raw (+ p 1) _ _ at-1))
+           (l/have enough := (as-many-bytes-as-values vs levels each))
+           (l/have long (<= (count vs) 4294967295) :by [(l/have in := (And/left values)) l/omega])
+           (l/rw [(a-u32-takes-4 _ long)] :at values)
+           (l/have fits := (And/left values))
+           (l/have how-many := (a-u32-is-read-back raw (+ p 1) (count vs) small long size))
+           (l/have all := (many-are-read-back raw levels (fn [q] (bin/read-value raw q levels)) vs [] _ one values))
+           (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at [how-many all])
+           (l/rw [(l/unfold-eq bin/read-value raw p (inc levels))])
+           (l/simp :only [is-t Int/nat-as-int])
+           (l/have left := (l/sub-of-fits (l/int (count raw)) (+ (l/int p) 1) (by l/omega)))
+           (l/have after := (l/add-of-fits (+ (l/int p) 1) 4 (by l/omega)))
+           (l/have room (not (< (- (l/int (count raw)) (+ (l/int p) 1)) 4)) :by [l/omega])
+           (l/have not-more (not (< (- (l/int (count raw)) (+ (l/int p) 1)) (l/int (count vs)))) :by [l/omega])
+           (l/have long-bytes := (a-u32-takes-4 _ long))
+           (l/obtain (or six seven) := kind)
+           [(l/simp [six left after room not-more how-many all bin/items-bytes long-bytes bin/byte-str byte-str]) l/omega]
+           [(l/simp [seven left after room not-more how-many all bin/items-bytes long-bytes bin/byte-str byte-str]) l/omega]]})
+
+(l/deflemma a-kind-alone
+  [[raw :string] [p :nat] [t :nat]]
+  (l/given [small-tag (< t 256)
+            here (at? raw p (bin/byte-str t))]
+    (= (bin/byte-at raw p) t))
+  {:proof [(l/have b := (the-byte-at raw p _ 0 here (by (l/rw [(a-byte-takes-1 t)]) l/omega)))
+           (l/rw [(a-byte-is-one-char t small-tag)] :at b)
+           (l/simp :only [List/nth-zero Nat/add-zero (every-code-is-a-char t small-tag)] :at b)
+           (l/exact b)]})
+
+(l/deflemma a-keyword-from-its-text
+  [[k :keyword]]
+  (= (keyword (subs (str k) 1)) k)
+  {:proof [l/simp]})
+
+(l/defthm a-value-is-read-back
+  "Where the bytes of a value are, `read-value` gives that value, and the position after it."
+  [[raw :string] [v :any] [levels :nat] [p :nat]]
+  (l/given [small (< (count raw) 2147483648)
+            encodable (bin/encodable? v levels)
+            real (real? v levels)
+            here (at? raw p (bytes-of v levels))]
+    (= (bin/read-value raw p levels)
+       {:val v :end (+ p (count (bytes-of v levels)))}))
+  {:proof [(l/induction levels :generalizing [v p] :ih ih
+             0
+             [(l/rw [(l/unfold-eq bin/encodable? v 0)] :at encodable)
+              (l/simp :at encodable)]
+             (inc k)
+             [(l/rw [(l/unfold-eq bin/encodable? v (inc k))] :at encodable)
+              (l/rw [(l/unfold-eq real? v (inc k))] :at real)
+              (l/have in-raw := (And/left here))
+              (l/have takes-1 := (a-value-takes-a-byte v k))
+              (l/have left := (l/sub-of-fits (l/int (count raw)) (+ (l/int p) 1) (by l/omega)))
+              (l/have unfolded := (l/unfold-eq bin/read-value raw p (inc k)))
+              (l/cases v
+                nil
+                [(l/rw [nil-is-written] :at here)
+                 (l/have kind := (a-kind-alone raw p 0 (by l/omega) here))
+                 (l/simp :at kind)
+                 (l/simp [unfolded kind nil-is-written bin/byte-str byte-str])]
+
+                (boolean b)
+                [(l/rw [a-boolean-is-written] :at here)
+                 (l/cases b
+                   true  [(l/have kind := (a-kind-alone raw p 2 (by l/omega) here))
+                          (l/simp :at kind)
+                          (l/simp [unfolded kind a-boolean-is-written bin/byte-str byte-str])]
+                   false [(l/have kind := (a-kind-alone raw p 1 (by l/omega) here))
+                          (l/simp :at kind)
+                          (l/simp [unfolded kind a-boolean-is-written bin/byte-str byte-str])])]
+
+                (int n)
+                [(l/have range (and (<= -9223372036854775808 n) (<= n 9223372036854775807))
+                   :by [(l/exact (lean/of-decide-eq-true encodable))])
+                 (l/have written := (a-number-is-written n range k))
+                 (l/have takes-8 := (an-i64-takes-8 n range))
+                 (l/rw [written] :at here)
+                 (l/obtain [kind number] := (the-kind-and-the-rest raw p 3 _ (by l/omega) here))
+                 (l/simp :at kind)
+                 (l/have fits := (And/left number))
+                 (l/have it := (an-i64-is-read-back raw (+ p 1) n range small number))
+                 (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at it)
+                 (l/have after := (l/add-of-fits (+ (l/int p) 1) 8 (by l/omega)))
+                 (l/have room (<= 8 (- (l/int (count raw)) (+ (l/int p) 1))) :by [l/omega])
+                 (l/simp [unfolded kind left after room it written takes-8 bin/byte-str byte-str])
+                 l/omega]
+
+                (keyword w)
+                [(l/rw [a-keyword-is-written] :at here)
+                 (l/simp :only [bin/text-bytes String/append-assoc Int/nat-as-int] :at here)
+                 (l/obtain [kind text] := (the-kind-and-the-rest raw p 4 _ (by l/omega) here))
+                 (l/have fits := (And/left text))
+                 (l/simp :only [String/length-append] :at fits)
+                 (l/have long (<= (count (subs (str w) 1)) 4294967295) :by [l/omega])
+                 (l/have takes-4 := (a-u32-takes-4 _ long))
+                 (l/simp :at [kind text fits takes-4])
+                 (l/have it := (text-is-read-back raw (+ p 1) _ small text))
+                 (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at it)
+                 (l/have room (not (< (- (l/int (count raw)) (+ (l/int p) 1)) 4)) :by [l/omega])
+                 (l/simp [unfolded kind left room it a-keyword-is-written bin/text-bytes takes-4 bin/byte-str byte-str])
+                 (l/rw [(lean/if-fails (by l/omega))])
+                 l/simp
+                 l/omega]
+
+                (string s)
+                [(l/rw [a-string-is-written] :at here)
+                 (l/simp :only [bin/text-bytes String/append-assoc Int/nat-as-int] :at here)
+                 (l/obtain [kind text] := (the-kind-and-the-rest raw p 5 _ (by l/omega) here))
+                 (l/simp :at kind)
+                 (l/have it := (text-is-read-back raw (+ p 1) s small text))
+                 (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at it)
+                 (l/have fits := (And/left text))
+                 (l/simp :only [String/length-append] :at fits)
+                 (l/have long (<= (count s) 4294967295) :by [l/omega])
+                 (l/have takes-4 := (a-u32-takes-4 _ long))
+                 (l/have room (not (< (- (l/int (count raw)) (+ (l/int p) 1)) 4)) :by [l/omega])
+                 (l/simp [unfolded kind left room it a-string-is-written bin/text-bytes takes-4 bin/byte-str byte-str])
+                 l/omega]
+
+                (vector xs)
+                [(l/simp :at [encodable real])
+                 (l/rw [a-vector-is-written] :at here)
+                 (l/have items := (items-are-read-back raw p k 6 xs small (by l/simp) encodable
+                                    (fn [x in q at-q] (ih x q (encodable x in) (real x in) at-q)) here))
+                 (l/rw [((And/left items) lean/rfl) a-vector-is-written])
+                 l/rfl]
+
+                (map m)
+                [(l/simp :at [encodable real])
+                 (l/have itself := (a-map-is-itself m (And/left real)))
+                 (l/simp :only [itself] :at [encodable real])
+                 (l/rw [a-map-is-written itself] :at here)
+                 (l/have items := (items-are-read-back raw p k 7 (bin/map-items m) small (by l/simp) encodable
+                                    (fn [x in q at-q] (ih x q (encodable x in) ((And/right real) x in) at-q)) here))
+                 (l/rw [((And/right items) lean/rfl) a-map-is-written itself
+                        (a-map-comes-back m _ (And/left real) (by (l/simp [lacks?])))])
+                 l/rfl])])]})
+
+;; ---------------------------------------------------------------------------
+;; Frames
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-crc-bit-keeps-32-bits
+  [[crc :i64]]
+  (l/given [fits (<= 0 crc 4294967295)]
+    (<= 0 (crc-bit crc) 4294967295))
+  {:proof [(l/have half (<= 0 (quot crc 2) 4294967295)
+             :by [(l/simp :only [quot (Int/quot-of-nonnegative (And/left fits))]) l/omega])
+           (l/simp :only [crc-bit])
+           (l/split)
+           [(l/exact (l/xor-u32 _ _ (And/left half) (And/right half) (by l/omega) (by l/omega)))]
+           [(l/exact half)]]})
+
+(l/deflemma a-crc-byte-keeps-32-bits
+  [[crc :i64] [c :char]]
+  (l/given [fits (<= 0 crc 4294967295)]
+    (<= 0 (crc-byte crc c) 4294967295))
+  {:proof [(l/have code (<= (int c) 4294967295)
+             :by [(l/have below (< (Char/toNat c) 4294967296) :by [(l/exact (UInt32/toNat-lt _))])
+                  l/omega])
+           (l/have mixed := (l/xor-u32 crc (int c) (And/left fits) (And/right fits) (by l/omega) code))
+           (l/have after (l/forall [n [:vec :i32] x :i64]
+                           (l/implies (<= 0 x 4294967295)
+                                      (<= 0 (reduce (fn [acc _] (crc-bit acc)) x n) 4294967295)))
+             :by [(l/intro n)
+                  (l/induction n :ih ih
+                    []         [(l/intro x range ok) (l/exact ok)]
+                    [y & more] [(l/intro x range ok)
+                                (l/have next := (a-crc-bit-keeps-32-bits x range ok))
+                                (l/exact (ih _ (by l/omega) next))])])
+           (l/simp :only [crc-byte])
+           (l/exact (after _ _ (by l/omega) mixed))]})
+
+(l/deflemma a-crc-has-32-bits
+  [[bytes :string]]
+  (<= 0 (crc-of bytes) 4294967295)
+  {:proof [(l/have after (l/forall [n :nat cs [:vec :char] x :i64]
+                           (l/implies (<= 0 x 4294967295)
+                             (l/implies (< (count cs) n)
+                               (<= 0 (l/to-depth n (crc-from x cs)) 4294967295))))
+             :by [(l/intro n)
+                  (l/induction n :ih ih
+                    0       [(l/intro cs x range ok enough) l/omega]
+                    (inc n) [(l/intro cs x range ok enough)
+                             (l/cases cs
+                               []         [(l/simp [crc-from]) l/omega]
+                               [c & more] [(l/have next := (a-crc-byte-keeps-32-bits x range c ok))
+                                           (l/simp :only [List/length-cons] :at enough)
+                                           (l/have others := (ih more _ (by l/omega) next (by l/omega)))
+                                           (l/have there (not (< x 0)) :by [l/omega])
+                                           (l/simp [crc-from there])
+                                           (l/exact others)])])])
+           (l/have all := (after (inc (count (vec bytes))) (vec bytes) 4294967295
+                              (by l/omega) (by l/omega) (by l/omega)))
+           (l/simp :only [crc-of])
+           (l/exact (l/xor-u32 _ _ (by l/omega) (by l/omega) (And/left all) (And/right all)))]})
+
+(l/deflemma the-crc-of-what-is-there
+  [[raw :string] [p :nat] [s :string]]
+  (l/given [small (< (count raw) 2147483648)
+            here (at? raw p s)]
+    (= (bin/crc32 raw p (count s)) (crc-of s)))
+  {:proof [(l/have it := (a-slice-is-read-back raw p s small here))
+           (l/simp :only [bin/slice] :at it)
+           (l/simp :only [bin/crc32 crc32-slice it])]})
+
+(l/deflemma all-is-there
+  [[s :string]]
+  (at? s 0 s)
+  {:proof [(l/refine [(by l/omega) ?_])
+           (l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs])
+           (l/rw [(<- String/length-toList) List/take-length])]})
+
+(l/deflemma the-crc-of-all
+  [[s :string]]
+  (l/given [small (< (count s) 2147483648)]
+    (= (bin/crc32 s 0 (count s)) (crc-of s)))
+  {:proof [(l/exact (the-crc-of-what-is-there s 0 s small (all-is-there s)))]})
+
+(defn head [n]
+  (str (bin/u32-bytes (bin/magic)) (bin/byte-str (bin/version)) (bin/u32-bytes n)))
+(l/defschema head [[n :i64]] :string)
+
+(l/deflemma a-head-takes-9
+  [[n :nat]]
+  (l/given [fits (<= n 4294967295)]
+    (= (count (head n)) 9))
+  {:proof [(l/have magic-4 := (a-u32-takes-4 1380009556 (by l/omega)))
+           (l/have version-1 := (a-byte-takes-1 3))
+           (l/have n-4 := (a-u32-takes-4 n fits))
+           (l/simp :only [head bin/magic bin/version String/length-append])
+           (l/simp :at [magic-4 version-1 n-4])
+           (l/simp [magic-4 version-1 n-4])]})
+
+(l/deflemma a-frame-is
+  [[body :string]]
+  (l/given [fits (<= (count body) 2147483630)]
+    (= (bin/frame body)
+       (str (head (count body))
+            (bin/u32-bytes (crc-of (head (count body))))
+            body
+            (bin/u32-bytes (crc-of body)))))
+  {:proof [(l/have nine := (a-head-takes-9 (count body) (by l/omega)))
+           (l/have of-head := (the-crc-of-all (head (count body)) (by l/omega)))
+           (l/have of-body := (the-crc-of-all body (by l/omega)))
+           (l/rw [nine] :at of-head)
+           (l/simp [head] :at of-head)
+           (l/simp [bin/frame head of-head of-body])]})
+
+(l/deflemma positions-in-a-head
+  "They are small enough to be added up as jank does it."
+  [[p :nat] [total :nat]]
+  (l/given [small (< total 2147483648)
+            inside (<= (+ p 13) total)]
+    (and (= (l/jank-add (l/int p) 4) (+ (l/int p) 4))
+         (= (l/jank-add (l/int p) 5) (+ (l/int p) 5))
+         (= (l/jank-add (l/int p) 9) (+ (l/int p) 9))
+         (= (l/jank-add (l/int p) 13) (+ (l/int p) 13))
+         (= (l/jank-sub (l/int total) (l/int p)) (- (l/int total) (l/int p)))
+         (= (+ (+ (l/int p) 4) 1) (+ (l/int p) 5))
+         (<= 13 (- (l/int total) (l/int p)))))
+  {:proof [(l/refine [(l/add-of-fits _ _ (by l/omega)) (l/add-of-fits _ _ (by l/omega))
+                      (l/add-of-fits _ _ (by l/omega)) (l/add-of-fits _ _ (by l/omega))
+                      (l/sub-of-fits _ _ (by l/omega)) ?_ ?_])
+           (l/all-goals l/omega)]})
+
+(l/deflemma a-head-is-read-back
+  [[raw :string] [p :nat] [n :nat]]
+  (l/given [small (< (count raw) 2147483648)
+            fits (<= n 2147483630)
+            here (at? raw p (str (head n) (bin/u32-bytes (crc-of (head n)))))]
+    (and (= (bin/head-ok? raw p) true)
+         (= (bin/u32-at raw (+ (l/int p) 5)) (l/int n))
+         (= (bin/frame-size raw p) (+ 17 (l/int n)))))
+  {:proof [(l/have n-small (<= n 4294967295) :by [l/omega])
+           (l/have nine := (a-head-takes-9 n n-small))
+           (l/have in-32 := (a-crc-has-32-bits (head n)))
+           (l/obtain [c is-c] := (Int/nonnegative-is-a-nat (And/left in-32)))
+           (l/have c-small (<= c 4294967295) :by [l/omega])
+           (l/rw [is-c] :at here)
+           (l/have c-4 := (a-u32-takes-4 c c-small))
+           (l/have end := (And/left here))
+           (l/simp :only [String/length-append nine c-4] :at end)
+           (l/obtain [to-4 to-5 to-9 to-13 left at-5 room] := (positions-in-a-head p (count raw) small (by l/omega)))
+           (l/have size := (l/add-of-fits 17 (l/int n) (by l/omega)))
+           (l/obtain [at-head at-9] := (at-one-after-the-other raw p _ _ here))
+           (l/have head-crc := (the-crc-of-what-is-there raw p _ small at-head))
+           (l/rw [nine] :at [at-9 head-crc])
+           (l/have read-c := (a-u32-is-read-back raw _ c small c-small at-9))
+           (l/have fits-int (<= (l/int n) 2147483630) :by [l/omega])
+           (l/simp :only [head bin/magic bin/version String/append-assoc Int/nat-sum-as-int Int/nat-literal-as-int]
+                   :at [at-head head-crc read-c is-c])
+           (l/obtain [at-magic at-4] := (at-one-after-the-other raw p _ _ at-head))
+           (l/have read-magic := (a-u32-is-read-back raw p 1380009556 small (by l/omega) at-magic))
+           (l/have magic-4 := (a-u32-takes-4 1380009556 (by l/omega)))
+           (l/simp :only [Int/nat-literal-as-int] :at [read-magic magic-4])
+           (l/rw [magic-4] :at at-4)
+           (l/obtain [read-version at-n] := (the-kind-and-the-rest raw (+ p 4) 3 _ (by l/omega) at-4))
+           (l/have read-n := (a-u32-is-read-back raw _ n small n-small at-n))
+           (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at [read-version read-n])
+           (l/rw [at-5] :at read-n)
+           (l/refine [?_ read-n ?_])
+           [(l/simp [bin/head-ok? bin/magic bin/version bin/max-bytes to-4 to-5 to-9 left room fits-int
+                     read-magic read-version read-n read-c head-crc is-c])]
+           [(l/simp [bin/frame-size to-5 read-n size])]]})
+
+(l/deflemma positions-in-a-frame
+  [[p :nat] [n :nat] [total :nat]]
+  (l/given [small (< total 2147483648)
+            inside (<= (+ p (+ 17 n)) total)]
+    (and (= (l/jank-add (l/int p) 5) (+ (l/int p) 5))
+         (= (l/jank-add (l/int p) 13) (+ (l/int p) 13))
+         (= (l/jank-add (+ (l/int p) 13) (l/int n)) (+ (+ (l/int p) 13) (l/int n)))
+         (= (l/jank-add (l/int p) (+ 17 (l/int n))) (+ (l/int p) (+ 17 (l/int n))))
+         (= (l/jank-sub (l/int total) (l/int p)) (- (l/int total) (l/int p)))
+         (<= (+ 17 (l/int n)) (- (l/int total) (l/int p)))))
+  {:proof [(l/refine [(l/add-of-fits _ _ (by l/omega)) (l/add-of-fits _ _ (by l/omega))
+                      (l/add-of-fits _ _ (by l/omega)) (l/add-of-fits _ _ (by l/omega))
+                      (l/sub-of-fits _ _ (by l/omega)) ?_])
+           l/omega]})
+
+(l/deflemma count-of-a-frame
+  [[body :string]]
+  (l/given [fits (<= (count body) 2147483630)]
+    (= (count (bin/frame body)) (+ 17 (count body))))
+  {:proof [(l/have n-small (<= (count body) 4294967295) :by [l/omega])
+           (l/have nine := (a-head-takes-9 (count body) n-small))
+           (l/have in-32-1 := (a-crc-has-32-bits (head (count body))))
+           (l/have in-32-2 := (a-crc-has-32-bits body))
+           (l/obtain [c1 is-c1] := (Int/nonnegative-is-a-nat (And/left in-32-1)))
+           (l/obtain [c2 is-c2] := (Int/nonnegative-is-a-nat (And/left in-32-2)))
+           (l/have c1-4 := (a-u32-takes-4 c1 (by l/omega)))
+           (l/have c2-4 := (a-u32-takes-4 c2 (by l/omega)))
+           (l/rw [(a-frame-is body fits) is-c1 is-c2])
+           (l/simp :only [String/length-append nine c1-4 c2-4])
+           l/omega]})
+
+(l/deflemma a-frame-is-read-back
+  [[raw :string] [p :nat] [body :string]]
+  (l/given [small (< (count raw) 2147483648)
+            fits (<= (count body) 2147483630)
+            here (at? raw p (bin/frame body))]
+    (and (= (bin/frame-end raw p) (+ p (count (bin/frame body))))
+         (at? raw (+ p 13) body)
+         (= (count (bin/frame body)) (+ 17 (count body)))))
+  {:proof [(l/have n-small (<= (count body) 4294967295) :by [l/omega])
+           (l/have nine := (a-head-takes-9 (count body) n-small))
+           (l/have is := (a-frame-is body fits))
+           (l/have in-32-1 := (a-crc-has-32-bits (head (count body))))
+           (l/have in-32-2 := (a-crc-has-32-bits body))
+           (l/obtain [c1 is-c1] := (Int/nonnegative-is-a-nat (And/left in-32-1)))
+           (l/obtain [c2 is-c2] := (Int/nonnegative-is-a-nat (And/left in-32-2)))
+           (l/have small-1 (<= c1 4294967295) :by [l/omega])
+           (l/have small-2 (<= c2 4294967295) :by [l/omega])
+           (l/have c1-4 := (a-u32-takes-4 c1 small-1))
+           (l/have c2-4 := (a-u32-takes-4 c2 small-2))
+           (l/have long := (count-of-a-frame body fits))
+           (l/have end := (And/left here))
+           (l/rw [long] :at end)
+           (l/obtain [to-5 to-13 to-crc to-end left room] := (positions-in-a-frame p (count body) (count raw) small end))
+           (l/rw [is String/append-assoc] :at here)
+           (l/obtain [at-head at-13] := (at-one-after-the-other raw p _ _ here))
+           (l/obtain [head-fine read-n size] := (a-head-is-read-back raw p (count body) small fits at-head))
+           (l/have thirteen (= (count (str (head (count body)) (bin/u32-bytes (crc-of (head (count body)))))) 13)
+             :by [(l/rw [is-c1]) (l/simp :only [String/length-append nine c1-4])])
+           (l/rw [thirteen] :at at-13)
+           (l/obtain [at-body at-c2] := (at-one-after-the-other raw (+ p 13) _ _ at-13))
+           (l/have body-crc := (the-crc-of-what-is-there raw _ _ small at-body))
+           (l/rw [is-c2] :at at-c2)
+           (l/have read-c2 := (a-u32-is-read-back raw _ c2 small small-2 at-c2))
+           (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at [body-crc read-c2])
+           (l/refine [?_ at-body long])
+           (l/simp [bin/frame-end bin/body-ok? head-fine size read-n to-5 to-13 to-crc to-end left room
+                    read-c2 body-crc is-c2 long])]})
+
+(l/defthm a-frame-gives-its-value
+  "Wherever it is in a file or a stream."
+  [[raw :string] [p :nat] [v :any]]
+  (l/given [small (< (count raw) 2147483648)
+            encodable (bin/encodable? v (bin/max-levels))
+            real (real? v (bin/max-levels))
+            fits (<= (count (bin/body-bytes v)) 2147483630)
+            here (at? raw p (bin/frame (bin/body-bytes v)))]
+    (and (= (bin/frame-end raw p) (+ p (count (bin/frame (bin/body-bytes v)))))
+         (= (bin/decode-from raw p (+ p (count (bin/frame (bin/body-bytes v)))))
+            {:ok true :val v})))
+  {:proof [(l/obtain [ends at-body long] := (a-frame-is-read-back raw p _ small fits here))
+           (l/have end := (And/left here))
+           (l/rw [long] :at end)
+           (l/obtain [_ to-13 _ _ _ _] := (positions-in-a-frame p _ (count raw) small end))
+           (l/have it := (a-value-is-read-back raw v (bin/max-levels) (+ p 13) small encodable real at-body))
+           (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at it)
+           (l/have before-crc := (l/sub-of-fits (+ (l/int p) (+ 17 (l/int (count (bin/body-bytes v))))) 4 (by l/omega)))
+           (l/refine [ends ?_])
+           (l/simp :only [bin/decode-from to-13 it long Int/nat-sum-as-int Int/nat-literal-as-int before-crc])
+           (l/rw [(lean/if-holds ?_)])
+           (l/simp :only [bytes-of bin/body-bytes])
+           l/omega]})
+
+(l/defthm what-is-encoded-is-decoded
+  "What a node sends or saves is what is read: `decode-frame` undoes `encode-frame`, for
+  every value that it takes."
+  [[v :any]]
+  (l/given [real (real? v (bin/max-levels))
+            taken (l/exception-is-ok (bin/encode-frame v))]
+    (= (bin/decode-frame-checked (l/exception-value (bin/encode-frame v) ""))
+       {:ok true :val v}))
+  {:effects #{:throw :uncaught}
+   :proof [(l/if [encodable (= (bin/encodable? v (bin/max-levels)) true)]
+             [(l/if [long (< 2147483630 (l/int (count (bin/body-bytes v))))]
+                [(l/simp [bin/encode-frame encodable bin/max-bytes long] :at taken)]
+                [(l/have fits (<= (count (bin/body-bytes v)) 2147483630) :by [l/omega])
+                 (l/have size := (count-of-a-frame _ fits))
+                 (l/obtain [ends val] := (a-frame-gives-its-value _ 0 v (by l/omega) encodable real fits (all-is-there _)))
+                 (l/simp :at [ends val])
+                 (l/simp [bin/encode-frame encodable bin/max-bytes long bin/decode-frame-checked ends val])
+                 (l/intro is-empty)
+                 (l/rw [is-empty] :at size)
+                 (l/simp :at size)
+                 l/omega])]
+             [(l/simp [bin/encode-frame encodable] :at taken)])]})
+
+;; ---------------------------------------------------------------------------
+;; A file of frames
+;; ---------------------------------------------------------------------------
+
+(defn frames [vs]
+  (apply str (map (fn [v] (bin/frame (bin/body-bytes v))) vs)))
+(l/defschema frames [[vs [:vec :any]]] :string)
+
+(l/defprop saved?
+  "Whether `v` is a value that `encode-frame` takes, and that jank can have."
+  [[v :any]]
+  (and (bin/encodable? v (bin/max-levels))
+       (real? v (bin/max-levels))
+       (<= (count (bin/body-bytes v)) 2147483630)))
+
+(l/deflemma every-record-is-read
+  [[vs [:vec :any]] [raw :string] [p :nat] [before [:vec :any]] [depth :nat]]
+  (l/given [small (< (count raw) 2147483648)
+            each (l/forall [v :in vs] (saved? v))
+            here (at? raw p (frames vs))]
+    (= (l/to-depth (+ depth (count vs)) (bin/scan-from raw p before))
+       (l/to-depth depth (bin/scan-from raw (+ p (count (frames vs))) (into before vs)))))
+  {:proof [(l/induction vs :generalizing [p before] :ih ih
+             []         [(l/simp [frames])]
+             [v & more] [(l/have all (= (frames (cons v more)) (str (bin/frame (bin/body-bytes v)) (frames more)))
+                           :by [(l/simp [frames])])
+                         (l/rw [all] :at here)
+                         (l/obtain [first-one others] := (at-one-after-the-other raw p _ _ here))
+                         (l/obtain [enc real fits] := (each v (by l/simp)))
+                         (l/obtain [ends val] := (a-frame-gives-its-value raw p v small enc real fits first-one))
+                         (l/have next := (ih (+ p (count (bin/frame (bin/body-bytes v)))) (into before [v])
+                                             (fn [x in] (each x (by (l/simp [in])))) others))
+                         (l/have some-end (not (< (+ (l/int p) (l/int (count (bin/frame (bin/body-bytes v))))) 0))
+                           :by [l/omega])
+                         (l/simp :only [Int/nat-sum-as-int] :at next)
+                         (l/rw [List/length-cons (<- Nat/add-assoc)])
+                         (l/simp :only [bin/scan-from ends val some-end])
+                         (l/simp [next all String/length-append Int/add-assoc])])]})
+
+(l/deflemma frames-take-more-bytes-than-records
+  [[vs [:vec :any]]]
+  (l/given [each (l/forall [v :in vs] (saved? v))]
+    (<= (count vs) (count (frames vs))))
+  {:proof [(l/induction vs :ih ih
+             []         l/simp
+             [v & more] [(l/have all (= (frames (cons v more)) (str (bin/frame (bin/body-bytes v)) (frames more)))
+                           :by [(l/simp [frames])])
+                         (l/obtain [_ _ fits] := (each v (by l/simp)))
+                         (l/have is := (a-frame-is (bin/body-bytes v) fits))
+                         (l/have nine := (a-head-takes-9 (count (bin/body-bytes v)) (by l/omega)))
+                         (l/have others := (ih (fn [x in] (each x (by (l/simp [in]))))))
+                         (l/rw [all])
+                         (l/simp :only [is nine String/length-append List/length-cons])
+                         l/omega])]})
+
+(l/deflemma a-start-is-there
+  "Where the first bytes of `a` and `b` are, and those are all of `a`'s, `a` is."
+  [[raw :string] [p :nat] [cut :string] [a :string] [b :string]]
+  (l/given [here (at? raw p cut)
+            part (= cut (subs (str a b) 0 (count cut)))
+            enough (<= (count a) (count cut))]
+    (at? raw p a))
+  {:proof [(l/have there := (at-as-lists raw p cut here))
+           (l/have fits := (And/left here))
+           (l/have same (= (vec cut) (take (count cut) (into (vec a) (vec b))))
+             :by [(l/have it (= (vec cut) (vec (subs (str a b) 0 (count cut)))) :by [(l/rw [(<- part)])])
+                  (l/rw [it])
+                  (l/simp [subs])])
+           (l/have less (= (take (count a) (drop p (vec raw)))
+                           (take (count a) (take (count cut) (drop p (vec raw)))))
+             :by [(l/rw [List/take-of-take (Nat/min-eq-left enough)])])
+           (l/refine [(by l/omega) ?_])
+           (l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs])
+           (l/rw [less there same List/take-of-take (Nat/min-eq-left enough)])
+           (l/exact (List/take-first-of-two String/length-toList))]})
+
+(l/deflemma a-cut-frame-is-not-read
+  "Where the last append was cut short, or nothing follows, no frame is read, and it's
+  known which of the two it was."
+  [[raw :string] [p :nat] [cut :string] [v :any]]
+  (l/given [small (< (count raw) 2147483648)
+            fits (<= (count (bin/body-bytes v)) 2147483630)
+            ends (= (+ p (count cut)) (count raw))
+            here (at? raw p cut)
+            part (= cut (subs (bin/frame (bin/body-bytes v)) 0 (count cut)))
+            not-all (< (count cut) (count (bin/frame (bin/body-bytes v))))]
+    (and (= (bin/frame-end raw p) -1)
+         (l/iff (bin/torn? raw p) (< 0 (count cut)))))
+  {:proof [(l/have left := (l/sub-of-fits (l/int (count raw)) (l/int p) (by l/omega)))
+           (l/have is-cut (= (- (l/int (count raw)) (l/int p)) (l/int (count cut))) :by [l/omega])
+           (l/rw [is-cut] :at left)
+           (l/if [no-head (< (count cut) 13)]
+             [(l/have not-13 (not (<= 13 (l/int (count cut)))) :by [l/omega])
+              (l/have less-13 (< (l/int (count cut)) 13) :by [l/omega])
+              (l/simp [bin/frame-end bin/head-ok? bin/torn? left not-13 less-13 Nat/pos-iff-ne-zero])]
+             [(l/have n-small (<= (count (bin/body-bytes v)) 4294967295) :by [l/omega])
+              (l/have is := (a-frame-is (bin/body-bytes v) fits))
+              (l/have nine := (a-head-takes-9 (count (bin/body-bytes v)) n-small))
+              (l/have in-32 := (a-crc-has-32-bits (head (count (bin/body-bytes v)))))
+              (l/obtain [c is-c] := (Int/nonnegative-is-a-nat (And/left in-32)))
+              (l/have c-4 := (a-u32-takes-4 c (by l/omega)))
+              (l/have long := (count-of-a-frame (bin/body-bytes v) fits))
+              (l/rw [is String/append-assoc] :at part)
+              (l/have at-head := (a-start-is-there raw p cut _ _ here part
+                                   (by (l/rw [is-c]) (l/simp :only [String/length-append nine c-4]) l/omega)))
+              (l/obtain [head-fine read-n size] := (a-head-is-read-back raw p _ small fits at-head))
+              (l/have some-left (not (= (l/int (count cut)) 0)) :by [l/omega])
+              (l/have not-less (not (< (l/int (count cut)) 13)) :by [l/omega])
+              (l/have too-long (not (<= (+ 17 (l/int (count (bin/body-bytes v)))) (l/int (count cut)))) :by [l/omega])
+              (l/have less (< (l/int (count cut)) (+ 17 (l/int (count (bin/body-bytes v))))) :by [l/omega])
+              (l/have some (< 0 (count cut)) :by [l/omega])
+              (l/simp :only [bin/frame-end bin/torn? head-fine size Int/nat-as-int left some-left not-less too-long less some])
+              l/simp])]})
+
+(l/deflemma nothing-after-the-last
+  [[raw :string]]
+  (l/given [small (< (count raw) 2147483648)]
+    (and (= (bin/frame-end raw (count raw)) -1)
+         (= (bin/torn? raw (count raw)) false)))
+  {:proof [(l/have left := (l/sub-of-fits (l/int (count raw)) (l/int (count raw)) (by l/omega)))
+           (l/simp [bin/frame-end bin/head-ok? bin/torn? left])]})
+
+(l/deflemma a-file-is-read
+  "Up to a frame that isn't there."
+  [[raw :string] [records [:vec :any]]]
+  (l/given [small (< (count raw) 2147483648)
+            each (l/forall [v :in records] (saved? v))
+            there (at? raw 0 (frames records))
+            no-more (= (bin/frame-end raw (count (frames records))) -1)]
+    (= (bin/scan raw)
+       {:records records :end (count (frames records)) :torn? (bin/torn? raw (count (frames records)))}))
+  {:proof [(l/have fits := (And/left there))
+           (l/have fewer := (frames-take-more-bytes-than-records records each))
+           (l/have steps (= (+ (count raw) 1) (+ (+ (- (count raw) (count records)) 1) (count records)))
+             :by [l/omega])
+           (l/have read := (every-record-is-read records raw 0 [] (+ (- (count raw) (count records)) 1) small each there))
+           (l/rw [(<- steps)] :at read)
+           (l/simp :at read)
+           (l/have here (= (bin/scan-from raw 0 [])
+                           (l/to-depth (+ (- (count raw) (count records)) 1)
+                             (bin/scan-from raw (count (frames records)) records)))
+             :by [(l/exact read)])
+           (l/rw [bin/scan here])
+           (l/simp [bin/scan-from no-more])]})
+
+(l/defthm what-a-crash-leaves-is-read
+  "A log is written one frame after another, and a crash can cut the last one short
+  anywhere, or not at all. All others are read back, in their order, and it is seen
+  where they end and whether there is a rest to remove."
+  [[records [:vec :any]] [last-one :any] [cut :string]]
+  (l/given [each (l/forall [v :in records] (saved? v))
+            fits (<= (count (bin/body-bytes last-one)) 2147483630)
+            part (= cut (subs (bin/frame (bin/body-bytes last-one)) 0 (count cut)))
+            not-all (< (count cut) (count (bin/frame (bin/body-bytes last-one))))
+            small (< (+ (count (frames records)) (count cut)) 2147483648)]
+    (and (= (:records (bin/scan (str (frames records) cut))) records)
+         (= (:end (bin/scan (str (frames records) cut))) (count (frames records)))
+         (l/iff (:torn? (bin/scan (str (frames records) cut))) (< 0 (count cut)))))
+  {:proof [(l/have small-raw (< (count (str (frames records) cut)) 2147483648)
+             :by [(l/simp :only [String/length-append]) l/omega])
+           (l/obtain [there rest-there] := (at-one-after-the-other _ 0 _ _ (all-is-there (str (frames records) cut))))
+           (l/simp :only [Nat/zero-add] :at rest-there)
+           (l/obtain [no-more torn] := (a-cut-frame-is-not-read _ _ cut last-one small-raw fits
+                                         (by (l/simp :only [String/length-append])) rest-there part not-all))
+           (l/rw [(a-file-is-read _ records small-raw each there no-more)])
+           (l/exact [l/rfl l/rfl torn])]})
+
+(l/defthm a-whole-file-is-read
+  [[records [:vec :any]]]
+  (l/given [each (l/forall [v :in records] (saved? v))
+            small (< (count (frames records)) 2147483648)]
+    (= (bin/scan (frames records))
+       {:records records :end (count (frames records)) :torn? false}))
+  {:proof [(l/have end := (nothing-after-the-last (frames records) small))
+           (l/rw [(a-file-is-read _ records small each (all-is-there _) (And/left end))])
+           (l/simp [(And/right end)])]})
