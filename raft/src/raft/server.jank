@@ -37,8 +37,9 @@
      :state (atom (first-state id peers opts))
      :pre-vote (atom (protocol/empty-pre-vote))
      :learners (atom (vec (or (:learners opts) [])))
+     :asked (atom {})
      :metrics (metrics/new-metrics id)
-     :election-deadline (atom (+ (clock) timeout))
+     :election-deadline (atom (+' (clock) timeout))
      :election-timeout timeout
      :next-heartbeat (atom (clock))}))
 
@@ -54,6 +55,51 @@
   (metrics/inc-counter! (:metrics server) :rpcs-sent)
   (transport/send! (:net server) (:id server) to msg)
   nil)
+
+;; ---------------------------------------------------------------------------
+;; Entries for a peer: some at a time, and the next when it answered
+;; ---------------------------------------------------------------------------
+
+(defn answer-ms
+  "How long a peer may take to answer before it is sent the same entries again."
+  []
+  300)
+
+(defn owes-answer?
+  "Whether `peer` was sent entries lately and didn't answer yet."
+  [server peer]
+  (let [asked (get (deref (:asked server)) peer)]
+    (and (some? asked) (< ((:clock server)) (:until asked)))))
+
+(defn room
+  "How many bytes of entries `peer` may get now."
+  [server peer]
+  (if (owes-answer? server peer) 0 (cluster/max-room)))
+
+(defn note-asked!
+  "Remember that `peer` has to answer for the entries of `msg`."
+  [server peer msg]
+  (when (seq (:entries msg))
+    (swap! (:asked server) assoc peer {:up-to (core/last-new-index msg)
+                                       :until (+' ((:clock server)) (answer-ms))}))
+  nil)
+
+(defn note-answer!
+  "A peer answered. It may get more, when it was about all that it was sent or a refusal."
+  [server msg]
+  (let [peer (:from msg)
+        asked (get (deref (:asked server)) peer)]
+    (when (and (some? asked)
+               (or (not (:success msg)) (>= (:match-index msg) (:up-to asked))))
+      (swap! (:asked server) dissoc peer))
+    nil))
+
+(defn send-entries!
+  "Send `peer` what comes next for it of the log of the leader `s`."
+  [server s peer]
+  (let [msg (cluster/replicate-msg s peer (room server peer))]
+    (note-asked! server peer msg)
+    (send! server peer msg)))
 
 (defn broadcast-vote! [server]
   (let [s (deref (:state server))
@@ -83,14 +129,14 @@
       (doseq [l (deref (:learners server))]
         (when (and (not= l (:id server))
                    (not (core/member? (:peers s) l)))
-          (send! server l (cluster/replicate-msg s l))))))
+          (send-entries! server s l)))))
   nil)
 
 (defn broadcast-append! [server]
   (let [s (deref (:state server))]
     (doseq [p (:peers s)]
       (when (not= p (:id server))
-        (send! server p (cluster/replicate-msg s p))))))
+        (send-entries! server s p)))))
 
 ;; Every state change is persisted before any message that depends on it
 ;; leaves the node (Raft's "persist before responding"). Sending first let a
@@ -101,7 +147,7 @@
   (let [s (deref (:state server))]
     (when (core/member? (:peers s) (:id s))
       (swap! (:state server) core/start-election)
-      (reset! (:election-deadline server) (+ now (:election-timeout server)))
+      (reset! (:election-deadline server) (+' now (:election-timeout server)))
       (persist! server)
       (if (= (:role (deref (:state server))) :leader)
         (broadcast-append! server)
@@ -110,7 +156,17 @@
 
 (defn reset-deadline! [server]
   (reset! (:election-deadline server)
-          (+ ((:clock server)) (:election-timeout server))))
+          (+' ((:clock server)) (:election-timeout server))))
+
+(defn sends-more?
+  "Whether the leader goes on at once, after the answer `msg` made `s` of its state `old`:
+  with earlier entries when the follower lacks some (core/append-response-state backed
+  off), or with those that came after what it has now, when there is `room` for them."
+  [old s msg room]
+  (let [next (core/next-index s (:from msg))]
+    (and (= (:role s) :leader)
+         (or (< next (core/next-index old (:from msg)))
+             (and (:success msg) (pos? room) (<= next (core/last-index (:log s))))))))
 
 (defn handle! [server msg]
   (let [state (:state server)]
@@ -148,11 +204,9 @@
             peer (:from msg)]
         (reset! state s)
         (persist! server)
-        ;; The follower lacks earlier entries: the leader backed off
-        ;; (core/append-response-state) and sends again from there.
-        (when (and (= (:role s) :leader)
-                   (< (core/next-index s peer) (core/next-index old peer)))
-          (send! server peer (cluster/replicate-msg s peer))))
+        (note-answer! server msg)
+        (when (sends-more? old s msg (room server peer))
+          (send-entries! server s peer)))
 
       :install-snapshot
       (let [old (deref state)
@@ -183,7 +237,7 @@
       (cond
         (= (:role s) :leader)
         (when (>= now (deref (:next-heartbeat server)))
-          (reset! (:next-heartbeat server) (+ now 50))
+          (reset! (:next-heartbeat server) (+' now 50))
           (broadcast-append! server))
 
         (>= now (deref (:election-deadline server)))
@@ -281,15 +335,23 @@
   (sm/done? (sm/committed-store (deref (:state server)) (:apply server))
             client-id request-id))
 
-(defn submit! [server command]
+(defn submit-batch!
+  "Have a leader put `commands` at the end of its log, in one write. Another node says false
+  and does nothing."
+  [server commands]
   (let [s (deref (:state server))]
-    (if (= (:role s) :leader)
-      (do
-        (reset! (:state server) (core/append-command s command))
-        (persist! server)
-        (broadcast-append! server)
-        true)
-      false)))
+    (cond
+      (not= (:role s) :leader) false
+      (empty? commands) true
+      :else (do
+              (reset! (:state server) (core/append-commands s commands))
+              (metrics/inc-counter! (:metrics server) :batches-submitted)
+              (persist! server)
+              (broadcast-append! server)
+              true))))
+
+(defn submit! [server command]
+  (submit-batch! server [command]))
 
 (defn compact! [server index]
   (reset! (:state server) (sm/compact! (deref (:state server)) index (:apply server)))
@@ -354,20 +416,22 @@
       (:promoted r))
     false))
 
-(defn submit-batch! [server cmds]
-  (let [s (deref (:state server))]
-    (if (and (alive? server) (= (:role s) :leader))
-      (do
-        (reset! (:state server) (ops/append-batch s cmds))
-        (metrics/inc-counter! (:metrics server) :batches-submitted)
-        (persist! server)
-        (broadcast-append! server)
-        (broadcast-learners! server)
-        true)
-      false)))
-
 (defn metrics-prometheus [server]
   (metrics/render-prometheus server))
+
+(defn behind?
+  "Whether the log has no longer all that comes after the entry `index`. Whoever did only
+  the entries up to `index` has to get what the others made of it from another node."
+  [server index]
+  (< index (:snapshot-index (deref (:state server)))))
+
+(defn committed-after
+  "The committed entries after `index`, in order: what is next for whoever did all up to
+  `index` and isn't behind?."
+  [server index]
+  (let [s (deref (:state server))]
+    (filterv (fn [e] (and (> (:index e) index) (<= (:index e) (:commit-index s))))
+             (:log s))))
 
 (defn committed-commands
   "The commands that this node committed after its snapshot."

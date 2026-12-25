@@ -1,0 +1,210 @@
+;; What the clients of the whole cluster see.
+(ns db.proof.clients
+  "What clients see of the database, whichever nodes they ask and whatever happens to those:
+  what they are told of their transactions is true (db.requests), and the transactions are
+  strictly serializable."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [db.engine :as engine]
+            [db.requests :as requests]
+            [db.txn :as txn]
+            [db.proof.cluster :as cluster]
+            [db.proof.disk :as disk :refer [Disk Fate]]
+            [db.proof.history :as history :refer [Transaction]]
+            [db.proof.reading :as pg :refer [Run FileState State Merge KeptBlocks Engine]]
+            [db.proof.rows :as pr :refer [Row]]
+            [db.proof.serializable :as serial :refer [Arrows Graph Orders]]
+            [db.proof.transactions :as txns :refer [Txn Command Outcome Answer]]
+            [raft.proof.crash :refer [Node]]
+            [raft.proof.membership :as m]
+            [raft.proof.model :refer [Entry RaftState]]
+            [raft.proof.node :as n]
+            [raft.proof.node-safety :as ns]
+            [raft.proof.system-safety :as raft :refer [SysAction]]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.option :as Option]
+            [lean.or :as Or]))
+
+(l/defstruct-model CommitReply [[:ok :bool] [:committed :bool] [:version :i64]])
+(l/defschema requests/answer-of [[engine Engine] [client :string] [request :i64]] [:maybe CommitReply])
+
+(l/defthm an-answer-is-true
+  "When a node tells a client that its transaction was committed or refused, the history says
+  so, and the version is the transaction's place in it. A node that doesn't know says nothing."
+  [[w :world] [engine Engine] [client :string] [request :i64] [past [:vec Outcome]]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (history/has-the-history? w engine written saved (txns/history-of past))
+            right (txns/right-past? past)
+            real (<= 0 request)
+            back (l/returns? w (requests/answer-of engine client request))]
+    (or (= (l/result w (requests/answer-of engine client request)) nil)
+        (l/exists [o Outcome]
+          (and (l/in? o past)
+               (= (:new? o) true)
+               (= (:client (:txn o)) client)
+               (= (:request (:txn o)) request)
+               (= (l/result w (requests/answer-of engine client request))
+                  (l/some-val {:ok true :committed (:committed? o) :version (if (:committed? o) (:version o) 0)}))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [returns (l/returns? w (txn/last-answer engine client))]
+             [(l/have whose := (txns/whose-answer-it-is w engine client past written saved ok right returns))
+              (l/obtain [last v is _] := (l/returned returns))
+              (l/simp [is] :at whose)
+              (l/simp [requests/answer-of is])
+              (l/rcases whose [none [o in new its same]])
+              [(l/rw [none])
+               (l/exact (Or/inl (by l/omega)))]
+              [(l/have numbers := (And/right (right o in)))
+               (l/rw [same])
+               (l/if [asked (= (:request (:txn o)) request)]
+                 [(l/refine (Or/inr [o in new its asked asked ?_ l/rfl]))
+                  (l/if [yes (= (:committed? o) true)]
+                    [(l/simp [yes]) (l/exact (by l/omega))]
+                    [(l/simp :at yes) (l/simp [yes])])]
+                 [(l/exact (Or/inl asked))])]]
+             [(l/obtain [thrown v is] := (l/threw returns))
+              (l/simp [requests/answer-of is] :at back)])]})
+
+(l/deflemma what-was-done-stays-done
+  [[log [:vec Command]] [past [:vec Outcome]] [o Outcome]]
+  (l/given [in (l/in? o past)]
+    (l/in? o (txns/outcomes-after past log)))
+  {:proof [(l/induction log :generalizing [past] :ih ih
+             [] [(l/simp [txns/outcomes-after]) (l/exact in)]
+             [c & more] [(l/simp [txns/outcomes-after])
+                         (l/exact (ih _ (Iff/mpr List/mem-append (Or/inl in))))])]})
+
+(l/deflemma the-first-ones-are-of-the-history
+  [[history [:vec Entry]] [n :nat] [o Outcome]]
+  (l/given [in (l/in? o (txns/outcomes (cluster/commands-of (List/take n history))))]
+    (l/in? o (txns/outcomes (cluster/commands-of history))))
+  {:proof [(l/have both (= (cluster/commands-of history) (concat (cluster/commands-of (List/take n history)) (cluster/commands-of (List/drop n history))))
+             :by [(l/simp :only [cluster/commands-of])
+                  (l/rw [(<- List/map-append) List/take-append-drop])])
+           (l/have split (= (txns/outcomes (cluster/commands-of history)) (txns/outcomes-after (txns/outcomes (cluster/commands-of (List/take n history))) (cluster/commands-of (List/drop n history))))
+             :by [(l/rw [both])
+                  (l/simp [txns/outcomes txns/outcomes-after])])
+           (l/rw [split])
+           (l/exact (what-was-done-stays-done _ _ o in))]})
+
+(l/defthm what-any-node-answers-is-true
+  "At any moment of its life, a node that says that a transaction was committed or refused says
+  what is so in the one history of the cluster, and that part of it was committed before. So
+  all nodes say the same of a request, as one transaction of the history at most is it
+  (db.proof.serializable/each-request-is-done-once)."
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [committed [:fn :nat :nat]] [dirs [:fn :nat :string]] [history [:vec Entry]] [now :nat]
+   [engine Engine] [client :string] [request :i64]]
+  (l/given [new (= (engines 0) nil)
+            empty (cluster/empty-directory? (l/deref-in (worlds 0) disk/disk) (dirs 0))
+            numbered (ns/numbered? history)
+            short (< (l/len history) 2147483648)
+            life (cluster/lives? worlds engines committed dirs history now)
+            runs (= (engines now) (l/some-val engine))
+            real (<= 0 request)
+            back (l/returns? (worlds now) (requests/answer-of engine client request))]
+    (or (= (l/result (worlds now) (requests/answer-of engine client request)) nil)
+        (l/exists [o Outcome earlier :nat]
+          (and (l/in? o (txns/outcomes (cluster/commands-of history)))
+               (= (:new? o) true)
+               (= (:client (:txn o)) client)
+               (= (:request (:txn o)) request)
+               (< earlier now)
+               (<= (:version o) (committed earlier))
+               (= (l/result (worlds now) (requests/answer-of engine client request))
+                  (l/some-val {:ok true :committed (:committed? o) :version (if (:committed? o) (:version o) 0)}))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [n [inside has-them] told] := (cluster/a-nodes-whole-life worlds engines committed dirs history now new empty numbered short life))
+           (l/rcases has-them [[e [written [saved [is dir-is did]]]] [written [saved [none _]]]])
+           [(l/rw [runs] :at is)
+            (l/simp :at is)
+            (l/subst is)
+            (l/obtain [_ applied [right log]] := did)
+            (l/obtain [right-past _] := (serial/right-outcomes _ right))
+            (l/have all := log)
+            (l/obtain [_ _ _ _ until _ _ _] := all)
+            (l/rcases (an-answer-is-true (worlds now) engine client request (by l/omega) _ written saved log right-past real back) [nothing [o in new-one its asked says]])
+            [(l/exact (Or/inl nothing))]
+            [(l/have most := (until {:version (:version o) :writes (txns/writes-of o)} (Iff/mpr List/mem-map [o in l/rfl])))
+             (l/have least := (And/left (And/right (And/right (right-past o in)))))
+             (l/simp :only [applied] :at most)
+             (l/rcases told [none [i before known]])
+             [(l/exact (lean/absurd most (by l/omega)))]
+             [(l/exact (Or/inr [o i (the-first-ones-are-of-the-history history n o in) new-one its asked before (by l/omega) says]))]]]
+           [(l/rw [runs] :at none)
+            (l/simp :at none)]]})
+
+;; ---------------------------------------------------------------------------
+;; Real time
+;; ---------------------------------------------------------------------------
+
+(l/defprop done-before?
+  "Whether some node knew that the transaction with the number `a` is committed at a time when
+  nobody had sent the one with the number `b` yet. That is so whenever a client has the answer
+  for `a` before another sends `b`: a node answers only what it did, and it does only what it
+  knows to be committed (db.proof.cluster/a-nodes-whole-life). The time is the number of
+  actions `k` that the cluster had done."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]
+   [history [:vec Entry]] [a :nat] [b :nat]]
+  (l/exists [k :nat node Node i :nat e Entry]
+    (and (l/in? node (l/result w (raft/sys-run-cluster universe init token (List/take k actions))))
+         (<= a (l/int (:commit-index (:mem node))))
+         (= b (+ i 1))
+         (< i (l/len history))
+         (= (nth history i) e)
+         (not (l/in? (:command e) (cons nil (cons 0 (raft/commands-in (List/take k actions)))))))))
+
+(l/deflean of-the-first "List.mem_take_iff_getElem")
+
+(l/deflemma what-is-sent-later-comes-later
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]
+   [history [:vec Entry]] [a :nat] [b :nat]]
+  (l/given [known (l/forall [k :nat
+                             node :in (l/result w (raft/sys-run-cluster universe init token (List/take k actions)))
+                             e :in (List/take (l/nat (l/int (:commit-index (:mem node)))) history)]
+                    (l/in? (:command e) (cons nil (cons 0 (raft/commands-in (List/take k actions))))))
+            before (done-before? w universe init token actions history a b)]
+    (< a b))
+  {:proof [(l/obtain [k node i e there at-least is inside its unsent] := before)
+           (l/subst is)
+           (l/if [yes (< a (+ i 1))]
+             [(l/exact yes)]
+             [(l/have here (l/in? e (List/take (l/nat (l/int (:commit-index (:mem node)))) history))
+                :by [(l/rw [List/nth-by-lookup (List/lookup-inside inside)] :at its)
+                     (l/simp :at its)
+                     (l/exact (Iff/mpr of-the-first [i (by l/omega) its]))])
+              (l/exact (lean/absurd (known k node there e here) unsent))])]})
+
+(l/defthm strictly-serializable
+  "Whatever happens to the cluster, its transactions are strictly serializable. There is one
+  history that all nodes keep to. In it each committed transaction comes after all that it
+  depends on, after the client's earlier ones, and after each whose answer was there before it
+  was sent: Elle's graph with all these arrows has no cycle."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true)
+            short (< (raft/work actions) 2147483647)]
+    (l/exists [history [:vec Entry]]
+      (and (ns/numbered? history)
+           (l/forall [k :nat]
+             (= (n/all-keep-to? (l/result w (raft/sys-run-cluster universe init token (List/take k actions))) history)
+                true))
+           (serial/right-log? (cluster/commands-of history))
+           (not (serial/cycle-of-writes-and-reads?
+                  (serial/graph-of (txns/outcomes (cluster/commands-of history))
+                                   (fn [[a :nat] [b :nat]] (done-before? w universe init token actions history a b)))
+                  serial/in-real-time))
+           (not (serial/cycle-under-snapshots?
+                  (serial/graph-of (txns/outcomes (cluster/commands-of history))
+                                   (fn [[a :nat] [b :nat]] (done-before? w universe init token actions history a b)))
+                  serial/in-real-time))
+           (not (serial/cycle-with-an-overwritten-read?
+                  (serial/graph-of (txns/outcomes (cluster/commands-of history))
+                                   (fn [[a :nat] [b :nat]] (done-before? w universe init token actions history a b)))
+                  serial/in-real-time)))))
+  {:proof [(l/obtain [history numbered few keep known] := (raft/one-history w universe init token actions ok short))
+           (l/have right := (cluster/a-history-is-a-right-log history numbered few))
+           (l/exact [history numbered keep right
+                     (serial/no-cycle (cluster/commands-of history) _ right
+                                      (fn [a b before] (what-is-sent-later-comes-later w universe init token actions history a b known before)))])]})

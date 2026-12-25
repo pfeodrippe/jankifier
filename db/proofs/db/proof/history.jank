@@ -399,6 +399,21 @@
 (l/defschema engine/max-recent [] :i64)
 (l/defschema engine/tidy! [[engine Engine]] :nil)
 
+(l/defthm flushing-keeps-it
+  "Wherever `flush!` stops, the engine still has the history, and its files never have less."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
+  (l/given [ok (has-the-history? w engine written saved history)
+            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)]
+    (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+      (and (has-the-history? (l/after w (engine/flush! engine)) engine has now history)
+           (= (:applied (l/deref-in (l/after w (engine/flush! engine)) (:state engine))) (:applied (l/deref-in w (:state engine))))
+           (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in (l/after w (engine/flush! engine)) (:state engine)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [returned threw] := (flushing/flushing w engine written saved (And/left ok) room))
+           (l/if [back (l/returns? w (engine/flush! engine))]
+             [(l/exact (it-has-it-after-a-flush w _ engine written saved true history ok (returned back)))]
+             [(l/exact (it-has-it-after-a-flush w _ engine written saved false history ok (threw back)))])]})
+
 (l/defthm tidying-keeps-it
   "Wherever `tidy!` stops, the engine still has the history, and its files never have less."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
@@ -414,10 +429,7 @@
            (l/if [full (<= (engine/max-recent) (:recent-size (l/deref-in w (:state engine))))]
              [(l/have is (= (l/after w (engine/tidy! engine)) (l/after w (engine/flush! engine))) :by [(l/simp :at full) (l/simp [engine/tidy! full])])
               (l/rw [is])
-              (l/obtain [returned threw] := (flushing/flushing w engine written saved right room))
-              (l/if [back (l/returns? w (engine/flush! engine))]
-                [(l/exact (it-has-it-after-a-flush w _ engine written saved true history ok (returned back)))]
-                [(l/exact (it-has-it-after-a-flush w _ engine written saved false history ok (threw back)))])]
+              (l/exact (flushing-keeps-it w engine written saved history ok room))]
              [(l/rcases (Option/nothing-or-something (l/deref-in w (:merge engine))) [none [m some]])
                 [(l/have is (= (l/after w (engine/tidy! engine)) (l/after w (engine/start-merge! engine))) :by [(l/simp :at [full none]) (l/simp [engine/tidy! none]) l/grind])
                  (l/rw [is])
@@ -634,29 +646,29 @@
 ;; ---------------------------------------------------------------------------
 
 (l/defprop has-it-on-disk?
-  "Whether the disk has the transactions of `history`, up to one that isn't before `from`, for
-  the next process that opens it."
-  [[d Disk] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]] [from :i64]]
+  "Whether the disk has the transactions of `history`, up to one that isn't before `from` nor
+  after `top`, for the next process that opens it."
+  [[d Disk] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]] [from :i64] [top :i64]]
   (and (opening/left-behind? d dir written saved)
        (one-after-another? history)
-       (l/forall [state :in saved] (and (<= from (:flushed state)) (files-say? state written history)))))
+       (l/forall [state :in saved] (and (<= from (:flushed state)) (<= (:flushed state) top) (files-say? state written history)))))
 
 (l/defthm all-that-was-flushed-is-on-disk
   "Wherever a process stops, the disk has all transactions up to `(flushed engine)`, or more."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (has-the-history? w engine written saved history)]
-    (has-it-on-disk? (l/deref-in w disk/disk) (:dir engine) written saved history (:flushed (l/deref-in w (:state engine)))))
+    (has-it-on-disk? (l/deref-in w disk/disk) (:dir engine) written saved history
+                     (:flushed (l/deref-in w (:state engine))) (:applied (l/deref-in w (:state engine)))))
   {:proof [(l/obtain [right _ _ ordered _ _ _ each] := ok)
            (l/refine [(opening/what-a-process-leaves w engine written saved right) ordered (fn [state in] ?_)])
-           (l/obtain [not-less _ say] := (each state in))
-           (l/exact [not-less say])]})
+           (l/exact (each state in))]})
 
 (l/defthm a-crash-loses-nothing-more
   "The disk still has them after a crash, whenever that comes: also after others."
-  [[d Disk] [e Disk] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]] [from :i64]]
-  (l/given [ok (has-it-on-disk? d dir written saved history from)
+  [[d Disk] [e Disk] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]] [from :i64] [top :i64]]
+  (l/given [ok (has-it-on-disk? d dir written saved history from top)
             crash (opening/after-a-crash? d e)]
-    (has-it-on-disk? e dir written saved history from))
+    (has-it-on-disk? e dir written saved history from top))
   {:proof [(l/obtain [left rest] := ok)
            (l/exact [(opening/a-crash-keeps-it d e dir written saved left crash) rest])]})
 
@@ -671,16 +683,17 @@
 
 (l/defthm opening-gives-the-history
   "Wherever `open!` stops, the disk still has what it had. When it returns, the engine has all
-  transactions up to a version that isn't before `from`, and no other."
-  [[w :world] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]] [from :i64]]
-  (l/given [ok (has-it-on-disk? (l/deref-in w disk/disk) dir written saved history from)]
+  transactions up to a version that isn't before `from` nor after `top`, and no other."
+  [[w :world] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]] [from :i64] [top :i64]]
+  (l/given [ok (has-it-on-disk? (l/deref-in w disk/disk) dir written saved history from top)]
     (l/exists [now [:vec State]]
-      (and (has-it-on-disk? (l/deref-in (l/after w (engine/open! dir)) disk/disk) dir written now history from)
+      (and (has-it-on-disk? (l/deref-in (l/after w (engine/open! dir)) disk/disk) dir written now history from top)
            (l/=> (l/returns? w (engine/open! dir))
                  (l/exists [engine Engine has [:fn :i64 [:vec [:vec Row]]]]
                    (and (= (l/result w (engine/open! dir)) engine)
                         (= (:dir engine) dir)
                         (<= from (:flushed (l/deref-in (l/after w (engine/open! dir)) (:state engine))))
+                        (<= (:flushed (l/deref-in (l/after w (engine/open! dir)) (:state engine))) top)
                         (= (:applied (l/deref-in (l/after w (engine/open! dir)) (:state engine))) (:flushed (l/deref-in (l/after w (engine/open! dir)) (:state engine))))
                         (has-the-history? (l/after w (engine/open! dir)) engine has now
                                           (up-to history (:applied (l/deref-in (l/after w (engine/open! dir)) (:state engine)))))))))))
@@ -690,7 +703,7 @@
            (l/refine [now [left-now ordered (fn [state in] (each state (none-new state in)))] (fn [returned] ?_)])
            (l/obtain [state engine now-is result-is dir-is merge-in no-merge state-is right] := (back returned))
            (l/subst now-is)
-           (l/obtain [not-less say] := (each state (none-new state List/first-is-in)))
+           (l/obtain [not-less not-more say] := (each state (none-new state List/first-is-in)))
            (l/obtain [_ _ _ _ whole] := left-now)
            (l/obtain [files _ _] := (whole state List/first-is-in))
            (l/have same-files (= (pg/rows-of-runs (:runs state) (opening/files-below written (:next-id state))) (pg/rows-of-runs (:runs state) written))
@@ -711,9 +724,10 @@
              :by [(l/simp :only [files-say?] :at [say ⊢])
                   (l/rw [same-files (all-up-to (up-to history (:flushed state)) (:flushed state) (by l/omega) all-there)])
                   (l/exact say)])
-           (l/refine [engine (opening/files-below written (:next-id state)) result-is dir-is ?_ ?_ [right merge-in (fn [m is] ?_) ?_ ?_ ?_ ?_ ?_]])
+           (l/refine [engine (opening/files-below written (:next-id state)) result-is dir-is ?_ ?_ ?_ [right merge-in (fn [m is] ?_) ?_ ?_ ?_ ?_ ?_]])
            (l/all-goals (l/simp :only [state-is applied-is flushed-is]))
            [(l/exact not-less)]
+           [(l/exact not-more)]
            [(l/rw [no-merge] :at is) (l/simp :at is)]
            [(l/exact (ordered-up-to history _ (by l/omega) ordered))]
            [(l/exact all-there)]
@@ -725,8 +739,8 @@
 
 (l/defthm after-a-crash
   "A process had the engine open and stopped anywhere, by itself or by a power loss. When the
-  next one opens it, it has the transactions up to a version that isn't before `(flushed engine)`:
-  a read of any version still kept gives what a plain map has after them."
+  next one opens it, it has the transactions up to a version that isn't before `(flushed engine)`
+  nor after `(applied engine)`: a read of any version still kept gives what a plain map has after them."
   [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (has-the-history? w engine written saved history)
             crash (opening/after-a-crash? (l/deref-in w disk/disk) (l/deref-in v disk/disk))
@@ -734,16 +748,17 @@
     (l/exists [another Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (= (l/result v (engine/open! (:dir engine))) another)
            (<= (:flushed (l/deref-in w (:state engine))) (:applied (l/deref-in (l/after v (engine/open! (:dir engine))) (:state another))))
+           (<= (:applied (l/deref-in (l/after v (engine/open! (:dir engine))) (:state another))) (:applied (l/deref-in w (:state engine))))
            (has-the-history? (l/after v (engine/open! (:dir engine))) another has now
                              (up-to history (:applied (l/deref-in (l/after v (engine/open! (:dir engine))) (:state another))))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have right := (And/left ok))
            (l/obtain [_ _ _ _ _ _ _ [_ flushed-0 behind at-most _] _] := right)
-           (l/have there := (a-crash-loses-nothing-more _ _ (:dir engine) written saved history (:flushed (l/deref-in w (:state engine))) (by l/omega)
+           (l/have there := (a-crash-loses-nothing-more _ _ (:dir engine) written saved history (:flushed (l/deref-in w (:state engine))) (by l/omega) (:applied (l/deref-in w (:state engine))) (by l/omega)
                                                         (all-that-was-flushed-is-on-disk w engine written saved history ok) crash))
-           (l/obtain [now _ back] := (opening-gives-the-history v (:dir engine) written saved history (:flushed (l/deref-in w (:state engine))) (by l/omega) there))
-           (l/obtain [another has result-is dir-is not-less all-flushed has-it] := (back opened))
-           (l/exact [another has now result-is (by l/omega) has-it])]})
+           (l/obtain [now _ back] := (opening-gives-the-history v (:dir engine) written saved history (:flushed (l/deref-in w (:state engine))) (by l/omega) (:applied (l/deref-in w (:state engine))) (by l/omega) there))
+           (l/obtain [another has result-is dir-is not-less not-more all-flushed has-it] := (back opened))
+           (l/exact [another has now result-is (by l/omega) (by l/omega) has-it])]})
 
 (l/defthm a-new-directory
   "It begins with an empty directory: that has all transactions of no history."
@@ -751,7 +766,7 @@
   (l/given [no-files (and (= (disk/names (:files d)) []) (= (disk/synced-names (:files d)) []) (= (:seen d) []))
             its-dir (= (:dir d) dir)
             its-parent (= (durable/parent-dir (engine/files-path dir)) dir)]
-    (has-it-on-disk? d dir written [(engine/no-rows)] [] 0))
+    (has-it-on-disk? d dir written [(engine/no-rows)] [] 0 0))
   {:proof [(l/obtain [no-names none-synced none-seen] := no-files)
            (l/refine [[?_ (Eq/symm its-dir) (by (l/rw [its-dir]) (l/exact its-parent)) (Or/inr [l/rfl ?_]) (fn [state in] ?_)] ?_ (fn [state in] ?_)])
            [(l/simp [disk/sound-disk? disk/sound? disk/moments disk/directories no-names none-synced none-seen disk/lookup])]

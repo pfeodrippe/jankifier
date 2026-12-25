@@ -1,0 +1,54 @@
+;; Many clients at once, to see how much a running database does.
+(ns db-load
+  (:require [db.client :as db]
+            [raft.bin :as bin]
+            [raft.tcp :as tcp]))
+
+(defn send-next!
+  "The client `c` asks for the commit of one more transaction, which writes one key."
+  [c keys size]
+  (let [request (inc (:request c))
+        key (str "load/" (rand-int keys))
+        txn {:client (:name c) :request request :seen (:version c) :keys [key] :ranges []
+             :writes {key (apply str (repeat size "x"))}}]
+    (tcp/send! (:fd c) (bin/encode-frame {:ask :commit :txn txn}))
+    (assoc c :request request)))
+
+(defn new-client! [[host port] version]
+  {:fd (tcp/connect! host port) :name (str (random-uuid)) :request 0 :version version})
+
+(defn counted [counts reply]
+  (let [kind (cond (:committed reply) :committed (:ok reply) :refused :else (:error reply))]
+    (assoc counts kind (inc (get counts kind 0)))))
+
+(defn turn!
+  "[clients counts]: those with a reply go on."
+  [clients counts keys size]
+  (reduce (fn [[done counts] c]
+            (let [frame (tcp/recv! (:fd c))]
+              (if (empty? frame)
+                [(conj done c) counts]
+                (let [reply (bin/decode-frame frame)
+                      version (max (:version c) (or (:version reply) 0))]
+                  [(conj done (send-next! (assoc c :version version) keys size))
+                   (counted counts reply)]))))
+          [[] counts]
+          clients))
+
+(defn run!
+  "`n` clients at the leader for `ms`: how many commits a second, and what the replies were.
+  Each reads and writes one of `keys` keys, with a value of `size` characters."
+  [leader n ms keys size]
+  (let [conn (db/connect [leader] {})
+        version (:version (db/begin! conn))
+        clients (mapv (fn [_] (send-next! (new-client! leader version) keys size)) (range n))
+        start (tcp/now-ms)]
+    (loop [clients clients counts {}]
+      (if (< (- (tcp/now-ms) start) ms)
+        (let [[clients counts] (turn! clients counts keys size)]
+          (tcp/sleep! 1)
+          (recur clients counts))
+        (do
+          (doseq [c clients] (tcp/close! (:fd c)))
+          (db/close! conn)
+          {:per-second (quot (* 1000 (:committed counts 0)) ms) :replies counts})))))

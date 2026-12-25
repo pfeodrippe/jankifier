@@ -15,6 +15,7 @@ extern \"C\" jank::runtime::object_ref raft_bin_slice(const char* raw, long tota
 
 (cpp/raw "#include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <fcntl.h>
@@ -50,6 +51,12 @@ extern \"C\" long raft_tcp_wait_fd(long fd, long is_write, long timeout_ms) {
   }
 }
 
+// Small frames go out at once, not when there is more to send.
+static void raft_tcp_no_delay(int fd) {
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
 extern \"C\" long raft_tcp_listen(long port) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if(fd < 0) return -errno;
@@ -75,6 +82,7 @@ extern \"C\" long raft_tcp_accept(long lfd) {
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+  raft_tcp_no_delay(fd);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
   return fd;
 }
@@ -93,6 +101,7 @@ extern \"C\" long raft_tcp_dial(const char* host, long port) {
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+  raft_tcp_no_delay(fd);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
   int r = connect(fd, res->ai_addr, res->ai_addrlen);
   int e = errno;
@@ -278,7 +287,7 @@ extern \"C\" long raft_tcp_sleep(long ms) {
 
 (defn send-all-bounded! [fd data]
   (let [len (count data)
-        deadline (+ (cpp/raft_tcp_now_ms) (send-timeout-ms))]
+        deadline (+' (cpp/raft_tcp_now_ms) (send-timeout-ms))]
     (loop [total 0]
       (if (>= total len)
         total
@@ -328,6 +337,13 @@ extern \"C\" long raft_tcp_sleep(long ms) {
     (when (pos? fd)
       (swap! tcp-links assoc fd {:up? false :since now :out ""}))
     fd))
+
+(defn keep-accepted!
+  "Have a link of the connection `fd` that somebody else opened, so that one can post! on it."
+  [fd]
+  (let [now (cpp/raft_tcp_now_ms)]
+    (swap! tcp-links assoc fd {:up? true :since now :out ""}))
+  nil)
 
 (defn up? [fd]
   (true? (:up? (get (deref tcp-links) fd))))
@@ -478,6 +494,17 @@ extern \"C\" long raft_tcp_sleep(long ms) {
   (swap! tcp-dead dissoc fd)
   (swap! tcp-links dissoc fd)
   (cpp/raft_tcp_raw_close fd))
+
+(defn now-ms
+  "A clock that only goes forward."
+  []
+  (cpp/raft_tcp_now_ms))
+
+(defn wait!
+  "Wait until there is something to read on `fd`, or `ms` have passed."
+  [fd ms]
+  (cpp/raft_tcp_wait_fd fd 0 (max 0 ms))
+  nil)
 
 (defn sleep! [ms]
   (cpp/raft_tcp_sleep ms))

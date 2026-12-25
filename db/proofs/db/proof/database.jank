@@ -184,10 +184,12 @@
             fits (txns/right-txn? t)
             next (< (:applied (l/deref-in w (:state engine))) version)]
     (and (l/=> (l/returns? w (txn/apply! engine version t))
-               (did-the-log? (l/after w (txn/apply! engine version t)) engine written saved
-                             (conj log {:version version :txn t})))
+               (and (did-the-log? (l/after w (txn/apply! engine version t)) engine written saved
+                                  (conj log {:version version :txn t}))
+                    (= (:applied (l/deref-in (l/after w (txn/apply! engine version t)) (:state engine))) version)))
          (l/=> (not (l/returns? w (txn/apply! engine version t)))
-               (did-the-log? (l/after w (txn/apply! engine version t)) engine written saved log))))
+               (and (did-the-log? (l/after w (txn/apply! engine version t)) engine written saved log)
+                    (= (l/deref-in (l/after w (txn/apply! engine version t)) (:state engine)) (l/deref-in w (:state engine)))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have older := (fn [c in] (no-command-is-newer w engine written saved log c did in)))
            (l/obtain [right ok] := did)
@@ -195,9 +197,10 @@
            (l/obtain [done not-done] := (txns/a-command-is-done w engine version (by l/omega) t _ written saved ok right-past fits next))
            (l/have right-now := (And/left ok))
            (l/obtain [_ _ _ _ _ _ _ [_ from-0 behind _] _] := right-now)
-           (l/refine [(fn [back] [(right-with-one-more log version (by l/omega) t right fits (by l/omega) (fn [c in] (by (l/have o := (older c in)) l/omega))) ?_])
-                      (fn [back] [right (not-done back)])])
-           (l/have now := (done back))
+           (l/refine [(fn [back] [[(right-with-one-more log version (by l/omega) t right fits (by l/omega) (fn [c in] (by (l/have o := (older c in)) l/omega))) ?_]
+                                  (And/right (done back))])
+                      (fn [back] [[right (And/left (not-done back))] (And/right (not-done back))])])
+           (l/have now := (And/left (done back)))
            (l/simp [txns/outcomes txns/outcomes-after] :at [now ⊢])
            (l/exact now)]})
 
@@ -208,13 +211,15 @@
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
   (l/given [did (did-the-log? w engine written saved log)]
     (and (did-the-log? (l/after w (txn/read! engine key version)) engine written saved log)
+         (= (l/deref-in (l/after w (txn/read! engine key version)) (:state engine)) (l/deref-in w (:state engine)))
          (l/=> (l/returns? w (txn/read! engine key version))
                (= (l/result w (txn/read! engine key version)) (get (serial/database (txns/outcomes log) version) key)))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [right ok] := did)
            (l/obtain [right-past _] := (serial/right-outcomes log right))
            (l/simp :only [txn/read!])
-           (l/refine [[right (history/a-read-keeps-it w engine (txn/user-key key) version (by l/omega) written saved _ ok)] (fn [back] ?_)])
+           (l/obtain [only _] := (pg/a-read-gives-what-the-rows-say w engine (txn/user-key key) version (by l/omega) written (And/left (And/left ok))))
+           (l/refine [[right (history/a-read-keeps-it w engine (txn/user-key key) version (by l/omega) written saved _ ok)] (txns/the-state-stays _ _ _ _ only) (fn [back] ?_)])
            (l/rw [(history/a-read-is-a-lookup w engine (txn/user-key key) version (by l/omega) written saved _ ok back)])
            (l/apply history/same-if-same-some)
            (l/intro value)
@@ -360,6 +365,7 @@
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
   (l/given [did (did-the-log? w engine written saved log)]
     (and (did-the-log? (l/after w (txn/scan! engine from end version)) engine written saved log)
+         (= (l/deref-in (l/after w (txn/scan! engine from end version)) (:state engine)) (l/deref-in w (:state engine)))
          (l/=> (l/returns? w (txn/scan! engine from end version))
                (in-ranges/shows-the-range? (l/result w (txn/scan! engine from end version))
                                            (fn [key] (get (serial/database (txns/outcomes log) version) key)) from end))))
@@ -367,20 +373,23 @@
    :proof [(l/obtain [right ok] := did)
            (l/obtain [right-past _] := (serial/right-outcomes log right))
            (l/have kept := (in-ranges/a-scan-keeps-it w engine (txn/user-key from) (l/some-val (txn/end-key end)) version (by l/omega) written saved _ ok))
+           (l/have same := (txns/the-state-stays _ _ _ _ (in-ranges/a-scan-only-reads w engine (txn/user-key from) (l/some-val (txn/end-key end)) version (by l/omega) written saved _ ok)))
            (l/have shows := (in-ranges/a-scan-is-a-part-of-the-map w engine (txn/user-key from) (l/some-val (txn/end-key end)) version (by l/omega) written saved _ ok))
            (l/if [back (l/returns? w (ranges/scan! engine (txn/user-key from) (l/some-val (txn/end-key end)) version))]
              [(l/have shown := (shows back))
               (l/obtain [part v is _] := (l/returned back))
-              (l/simp :only [is] :at [kept shown])
-              (l/simp :at shown)
+              (l/simp :only [is] :at [kept shown same])
+              (l/simp :at [shown same])
               (l/simp [txn/scan! is])
               (l/exact [[right kept]
+                        same
                         (a-scan-of-the-users-keys part _ _ from end shown
                           (fn [key value] (has-the-same-value _ {} {} key version (by l/omega) right-past (by l/simp) value)))])]
              [(l/obtain [thrown v is] := (l/threw back))
-              (l/simp :only [is] :at kept)
+              (l/simp :only [is] :at [kept same])
+              (l/simp :at same)
               (l/simp [txn/scan! is])
-              (l/exact [right kept])])]})
+              (l/exact [[right kept] same])])]})
 
 (l/defspec commands-up-to
   "The commands of `log` up to `version`."
@@ -456,14 +465,15 @@
     (l/exists [another Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (= (l/result v (engine/open! (:dir engine))) another)
            (<= (:flushed (l/deref-in w (:state engine))) (:applied (l/deref-in (l/after v (engine/open! (:dir engine))) (:state another))))
+           (<= (:applied (l/deref-in (l/after v (engine/open! (:dir engine))) (:state another))) (:applied (l/deref-in w (:state engine))))
            (did-the-log? (l/after v (engine/open! (:dir engine))) another has now
                          (commands-up-to log (:applied (l/deref-in (l/after v (engine/open! (:dir engine))) (:state another))))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [right ok] := did)
-           (l/obtain [another has now is not-less has-it] := (history/after-a-crash w v engine written saved _ ok crash opened))
+           (l/obtain [another has now is not-less not-more has-it] := (history/after-a-crash w v engine written saved _ ok crash opened))
            (l/have right-then := (And/left has-it))
            (l/obtain [_ _ _ _ _ _ _ [_ from-0 behind at-most _] _] := right-then)
-           (l/refine [another has now is not-less (a-part-of-a-right-log _ _ (by l/omega) right) ?_])
+           (l/refine [another has now is not-less not-more (a-part-of-a-right-log _ _ (by l/omega) right) ?_])
            (l/simp :only [txns/outcomes] :at [has-it ⊢])
            (l/rw [(<- (a-part-of-the-log-says-the-same log [] _ (by l/omega) (And/left right) (by l/simp)))])
            (l/exact has-it)]})
@@ -480,8 +490,8 @@
            (did-the-log? (l/after w (engine/open! dir)) engine has now []))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have on-disk := (history/a-new-directory _ dir written no-files its-dir its-parent))
-           (l/obtain [now _ back] := (history/opening-gives-the-history w dir written _ [] 0 (by l/omega) on-disk))
-           (l/obtain [engine has is _ _ _ has-it] := (back opened))
+           (l/obtain [now _ back] := (history/opening-gives-the-history w dir written _ [] 0 (by l/omega) 0 (by l/omega) on-disk))
+           (l/obtain [engine has is _ _ _ _ has-it] := (back opened))
            (l/simp [history/up-to] :at has-it)
            (l/exact [engine has now is (by (l/simp [serial/right-log? serial/numbers-go-up?]))
                      (by (l/simp [txns/outcomes txns/outcomes-after txns/history-of]) (l/exact has-it))])]})
@@ -492,11 +502,12 @@
   (l/given [did (did-the-log? w engine written saved log)
             room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)]
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
-      (did-the-log? (l/after w (engine/tidy! engine)) engine has now log)))
+      (and (did-the-log? (l/after w (engine/tidy! engine)) engine has now log)
+           (= (:applied (l/deref-in (l/after w (engine/tidy! engine)) (:state engine))) (:applied (l/deref-in w (:state engine)))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [right ok] := did)
-           (l/obtain [has now still _ _] := (history/tidying-keeps-it w engine written saved _ ok room))
-           (l/exact [has now right still])]})
+           (l/obtain [has now still same _] := (history/tidying-keeps-it w engine written saved _ ok room))
+           (l/exact [has now [right still] same])]})
 
 ;; ---------------------------------------------------------------------------
 ;; Mistakes that the theorems notice

@@ -2,7 +2,7 @@
 
 When working in this repository, read and follow the conventions for the area you touch:
 
-- **`jank2lean/` (the prover), `raft/` (the library and its proofs) and `hitchhikers-guide/`:**
+- **`jank2lean/` (the prover), `raft/` (the library and its proofs), `db/` (a replicated database on it) and `hitchhikers-guide/`:**
   Read [jank2lean/CONVENTIONS.md](jank2lean/CONVENTIONS.md) before editing code or writing proofs.
   Key highlights:
   - Write models, interpreters, specs, and proofs in `.jank` using `jank2lean` — do **not** add new `.lean` files or edit `.lean` files to register suites (use the project's `tools/manifest.txt`).

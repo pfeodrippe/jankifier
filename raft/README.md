@@ -19,7 +19,7 @@ Every function of `src/raft` is reached by at least one proof (the suite fails o
 - **Client/Admin Binary RPC (`raft.rpc`):**
   - Binary TLV RPC server (`:kv-put`, `:kv-get`, `:read-index`, `:add-peer`, `:remove-peer`, `:add-learner`, `:promote-learner`, `:transfer-leadership`, `:status`).
   - Structured `{:ok false :error :not-leader :leader-hint <id> :term <t>}` replies with bounded auto-redirecting client (`raft.rpc/rpc-call-with-redirect!`).
-  - Proposal backpressure (`:overloaded`), and per-peer inflight window.
+  - Proposal backpressure (`:overloaded`).
   - A client's write is done once, however often it is sent: the store has the last request of each client. A client asks one thing at a time, with request ids that go up.
 - **Observability (`raft.http-obs`, `raft.metrics`):**
   - Non-blocking HTTP/1.1 server exposing `GET /metrics` (Prometheus exposition format), `GET /healthz` (200/503), and `GET /readyz` (200/503), plus structured JSON lifecycle logs.

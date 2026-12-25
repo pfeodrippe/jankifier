@@ -1,0 +1,44 @@
+;; Links between nodes that can be cut (tools/run-under-faults.sh).
+(ns db-links
+  "A process that passes on what nodes say to each other. While it is frozen, those nodes don't
+  hear from each other, though each works and clients reach both. When it goes on, what was
+  said long ago comes at last."
+  (:require [clojure.string :as str]
+            [raft.tcp :as tcp]))
+
+(defn accept!
+  "`links` with those that nodes opened since the last time: [from to], two descriptors each."
+  [links [listener port]]
+  (loop [links links]
+    (let [from (tcp/accept! listener)]
+      (if (pos? from)
+        (recur (conj links [from (tcp/dial! "127.0.0.1" port)]))
+        links))))
+
+(defn pass-on!
+  "Whether the link still stands."
+  [[from to]]
+  (loop []
+    (let [frame (tcp/recv! from)]
+      (when (seq frame)
+        (tcp/post! to frame)
+        (recur))))
+  (tcp/flush! to)
+  (let [broken? (or (not (pos? to)) (tcp/failed? from) (tcp/failed? to))]
+    (when broken?
+      (tcp/close! from)
+      (when (pos? to) (tcp/close! to)))
+    (not broken?)))
+
+(defn -main
+  "db-links MS PORT:TO ... : for MS ms, what comes to PORT goes to the port TO."
+  [ms & ports]
+  (let [end (+' (tcp/now-ms) (parse-long ms))
+        listeners (mapv (fn [text]
+                          (let [[port to] (mapv parse-long (str/split text #":"))]
+                            [(tcp/listen! port) to]))
+                        ports)]
+    (loop [links []]
+      (tcp/sleep! 1)
+      (when (< (tcp/now-ms) end)
+        (recur (filterv pass-on! (reduce accept! links listeners)))))))

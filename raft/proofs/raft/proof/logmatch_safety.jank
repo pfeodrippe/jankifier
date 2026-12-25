@@ -34,7 +34,7 @@
             [raft.core :as core]
             [raft.sm :as sm]
             [raft.cluster :as cluster]
-            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.model :refer [Entry Message RaftState Room]]
             [raft.proof.crash :as c :refer [Node Step]]
             [raft.proof.world :as w]
             [raft.proof.crash-safety :as cs]
@@ -646,65 +646,74 @@
              (= (l/int (:index (nth (c/appended-entries m) 0)))
                 (+ (l/int (:prev-log-index m)) 1)))))))
 
+(l/deflemma take-contig-from
+  "The first entries of a contiguous log are contiguous, too."
+  [[o :nat] [log [:vec Entry]] [n :nat]]
+  (l/given [contig (contig-from? o log)]
+    (contig-from? o (take n log))
+    {:proof
+     [(l/intro j small)
+      (l/rw [List/length-take] :at small)
+      (l/have there := (contig j (by l/omega)))
+      (l/rw [List/nth-by-lookup (List/lookup-after-take (by l/omega)) (<- List/nth-by-lookup)])
+      (l/exact there)]}))
+
 (l/deflemma append-msg-entries-from
   "A leader's AppendEntries to p carries its log (contiguous from o) from
-  position (next-index - o) on."
-  [[o :nat] [d RaftState] [p :i32]]
+  position (next-index - o) on, as much of it as there is room for."
+  [[o :nat] [d RaftState] [p :i32] [room Room]]
   (l/given [contig (contig-from? o (:log d))]
-    (= (:entries (cluster/append-msg d p))
-     (drop (- (l/nat (l/int (core/next-index d p))) o) (:log d)))
+    (l/exists [n :nat]
+      (= (:entries (cluster/append-msg d p room))
+         (take n (drop (- (l/nat (l/int (core/next-index d p))) o) (:log d)))))
     {:proof
-   [(l/simp :only [cluster/append-msg core/append-request])
+   [(l/obtain [n is] := (cs/sent-are-the-first-lacked (:log d) (core/next-index d p) room))
+    (l/refine [n ?_])
+    (l/simp :only [cluster/append-msg core/append-request])
+    (l/rw [is cs/lacked])
     (l/rw [(filter-ge-drop (:log d) o _ contig)])]}))
-
-(l/deflemma append-msg-entries
-  "A leader's AppendEntries to p carries its log from p's next index on."
-  [[d RaftState] [p :i32]]
-  (l/given [contig (contig-from? 0 (:log d))]
-    (= (:entries (cluster/append-msg d p))
-     (drop (l/nat (l/int (core/next-index d p))) (:log d)))
-    {:proof
-   [(l/rw [(append-msg-entries-from 0 d p contig) Nat/sub-zero])]}))
 
 (l/deflemma append-msg-prev
   "A leader's AppendEntries to p: its prev index is one below p's next
   index, and its prev term the term at that index."
-  [[d RaftState] [p :i32]]
-  (and (= (:prev-log-index (cluster/append-msg d p)) (- (core/next-index d p) 1))
-       (= (:prev-log-term (cluster/append-msg d p))
+  [[d RaftState] [p :i32] [room Room]]
+  (and (= (:prev-log-index (cluster/append-msg d p room)) (- (core/next-index d p) 1))
+       (= (:prev-log-term (cluster/append-msg d p room))
           (:term (core/entry-at (:log d) (- (core/next-index d p) 1)))))
   {:proof [(l/simp [cluster/append-msg core/append-request])]})
 
 (l/deflemma append-msg-nth-from
   "Entry k of a leader's AppendEntries to p is its log's entry at position
   (next-index - o) + k."
-  [[o :nat] [d RaftState] [p :i32]]
+  [[o :nat] [d RaftState] [p :i32] [room Room]]
   (l/given [contig (contig-from? o (:log d))]
     (l/forall [[k :nat]]
-    (l/given [small (< k (l/len (:entries (cluster/append-msg d p))))]
+    (l/given [small (< k (l/len (:entries (cluster/append-msg d p room))))]
     (and (< (+ (- (l/nat (l/int (core/next-index d p))) o) k) (l/len (:log d)))
-       (= (nth (:entries (cluster/append-msg d p)) k)
+       (= (nth (:entries (cluster/append-msg d p room)) k)
           (nth (:log d) (+ (- (l/nat (l/int (core/next-index d p))) o) k))))))
     {:proof
-   [(l/rw [(append-msg-entries-from o d p contig)] :at [small :goal])
-    (l/rw [List/length-drop] :at small)
+   [(l/obtain [n is] := (append-msg-entries-from o d p room contig))
+    (l/rw [is] :at [small :goal])
+    (l/rw [List/length-take List/length-drop] :at small)
     (l/refine [(by l/omega) ?_])
-    (l/rw [List/nth-by-lookup List/nth-by-lookup List/lookup-after-drop])]}))
+    (l/rw [List/nth-by-lookup List/nth-by-lookup (List/lookup-after-take (by l/omega)) List/lookup-after-drop])]}))
 
 (l/deflemma append-msg-frag-from
   "A leader's AppendEntries (sent at a valid snapshot boundary: o = 0 or
   o < next-index) is a contiguous run of its log, right after its prev entry."
-  [[o :nat] [d RaftState] [p :i32]]
+  [[o :nat] [d RaftState] [p :i32] [room Room]]
   (l/given [contig (contig-from? o (:log d)) boundary (or (= o 0) (< o (l/int (core/next-index d p))))]
-    (ae-frag? (cluster/append-msg d p))
+    (ae-frag? (cluster/append-msg d p room))
     {:proof
-   [(l/obtain [prev-is _] := (append-msg-prev d p))
+   [(l/obtain [prev-is _] := (append-msg-prev d p room))
     (l/unfold ae-frag?)
-    (l/rw [(cs/appended-by-leader d p)])
-    (l/refine [[_ (by (l/rw [(append-msg-entries-from o d p contig)])
-                      (l/exact (drop-contig-from o (:log d) _ contig)))]
+    (l/rw [(cs/appended-by-leader d p room)])
+    (l/obtain [n is] := (append-msg-entries-from o d p room contig))
+    (l/refine [[_ (by (l/rw [is])
+                      (l/exact (take-contig-from _ _ n (drop-contig-from o (:log d) _ contig))))]
                (fn [nonempty real below] ?_)])
-    (l/obtain [inside at-0] := (append-msg-nth-from o d p contig 0 nonempty))
+    (l/obtain [inside at-0] := (append-msg-nth-from o d p room contig 0 nonempty))
     (l/rw [at-0])
     (l/have index-there := (contig _ inside))
     (l/rw [prev-is] :at [real below :goal])
@@ -716,19 +725,19 @@
 (l/deflemma append-msg-links-from
   "A leader's AppendEntries (sent at a valid snapshot boundary) carries only
   its log's links."
-  [[o :nat] [d RaftState] [p :i32]]
+  [[o :nat] [d RaftState] [p :i32] [room Room]]
   (l/given [contig (contig-from? o (:log d)) boundary (or (= o 0) (< o (l/int (core/next-index d p))))]
     (l/forall [[j :i32] [t :nat] [before :nat]]
-    (l/given [link (msg-link? (cluster/append-msg d p) j t before)]
+    (l/given [link (msg-link? (cluster/append-msg d p room) j t before)]
     (log-link? (:log d) j t before)))
     {:proof
-   [(l/obtain [prev-is prev-term-is] := (append-msg-prev d p))
+   [(l/obtain [prev-is prev-term-is] := (append-msg-prev d p room))
     (l/unfold msg-link? :at link)
-    (l/rw [(cs/appended-by-leader d p)] :at link)
+    (l/rw [(cs/appended-by-leader d p room)] :at link)
     (l/obtain (or [nonempty real first-index at-j has-t has-before]
                   [k small one-up at-j has-t has-before]) := link)
     ;; the first entry, at position pos0 = next - o, and the prev entry at pos0 - 1
-    [(l/obtain [inside at-0] := (append-msg-nth-from o d p contig 0 nonempty))
+    [(l/obtain [inside at-0] := (append-msg-nth-from o d p room contig 0 nonempty))
      (l/rw [at-0] :at [first-index at-j has-t])
      (l/rw [prev-is] :at [real first-index])
      (l/have index-there := (contig _ inside))
@@ -744,9 +753,9 @@
             (entry-at-contig-from o (:log d) contig _ prev-inside (- (core/next-index d p) 1)
                                   (by l/omega))])]
     ;; a later entry k, and entry k - 1 before it
-    [(l/obtain [inside at-k] := (append-msg-nth-from o d p contig k small))
-     (l/have before-small (< (- k 1) (l/len (:entries (cluster/append-msg d p)))) :by [l/omega])
-     (l/obtain [_ at-before] := (append-msg-nth-from o d p contig (- k 1) before-small))
+    [(l/obtain [inside at-k] := (append-msg-nth-from o d p room contig k small))
+     (l/have before-small (< (- k 1) (l/len (:entries (cluster/append-msg d p room)))) :by [l/omega])
+     (l/obtain [_ at-before] := (append-msg-nth-from o d p room contig (- k 1) before-small))
      (l/rw [at-k] :at [at-j has-t])
      (l/rw [at-before] :at has-before)
      (l/have shift (= (+ (- (l/nat (l/int (core/next-index d p))) o) (- k 1))
@@ -766,7 +775,8 @@
   (l/given [contig (contig-from? o log) nonempty (< 0 (l/len log))]
     (= (+ (l/int (core/last-index log)) 1) (+ o (l/len log)))
     {:proof
-   [(l/unfold core/last-index core/last-entry)
+   [(l/unfold core/last-index)
+    (l/simp :only [es/last-entry-by-reduce])
     (l/obtain (or empty [front last is-concat]) := (List/empty-or-has-last log))
     [(l/subst empty) (l/simp :at nonempty)]
     [(l/subst is-concat)
@@ -1288,16 +1298,16 @@
            [(l/obtain (or old [x x-in [is-target [v y-in (or at-old at-new)]]]) :=
               (es/step-nodes-new-msgs w ids nodes target step inv m m-net))
             [(l/exact (Or/left (Or/right [m old carried])))]
-            [(l/obtain [_ _ _ _ _ _ (or none [is-append bound]) _] := at-old)
+            [(l/obtain [_ _ _ _ _ _ (or none [[room is-append] bound]) _] := at-old)
              [(l/exact (absurd carried (msg-link-none m none j t before)))]
              [(l/rw [is-append] :at carried)
               (l/obtain [snap-ge0 _] := (snaps x x-in))
               (l/have b-nat (or (= (l/nat (l/int (:snapshot-index (:disk x)))) 0)
                                 (< (l/nat (l/int (:snapshot-index (:disk x)))) (l/int (core/next-index (:disk x) (:to m)))))
                 :by [(l/obtain (or np gt) := bound) [(l/exact (Or/left (by l/omega)))] [(l/exact (Or/right (by l/omega)))]])
-              (l/exact (Or/left (Or/left [x x-in (append-msg-links-from _ _ _ (contigs x x-in) b-nat j t before
+              (l/exact (Or/left (Or/left [x x-in (append-msg-links-from _ _ _ _ (contigs x x-in) b-nat j t before
                                                                         carried)])))]]
-            [(l/obtain [_ _ _ _ _ _ (or none [is-append bound]) _] := at-new)
+            [(l/obtain [_ _ _ _ _ _ (or none [[room is-append] bound]) _] := at-new)
              [(l/exact (absurd carried (msg-link-none m none j t before)))]
              [(l/rw [is-append] :at carried)
               (l/obtain [snap-ge0 _] := (snaps2 _ y-in))
@@ -1307,7 +1317,7 @@
                 :by [(l/obtain (or np gt) := bound) [(l/exact (Or/left (by l/omega)))] [(l/exact (Or/right (by l/omega)))]])
               (l/obtain [now-contig now-links] := (stepped x x-in is-target v))
               (l/obtain (or old [submit leader fresh]) :=
-                (now-links j t before (append-msg-links-from _ _ _ now-contig b-nat j t before carried)))
+                (now-links j t before (append-msg-links-from _ _ _ _ now-contig b-nat j t before carried)))
               [(l/exact (Or/left old))]
               [(l/exact (Or/right [x x-in is-target submit leader fresh]))]]]]])
     ;; a fresh link is new: no old link has its index and term
@@ -1334,15 +1344,15 @@
      (l/obtain (or old [x x-in [is-target [v y-in (or at-old at-new)]]]) :=
        (es/step-nodes-new-msgs w ids nodes target step inv m m-net))
      [(l/exact (frags m old))]
-     [(l/obtain [_ _ _ _ _ _ (or none [is-append bound]) _] := at-old)
+     [(l/obtain [_ _ _ _ _ _ (or none [[room is-append] bound]) _] := at-old)
       [(l/exact (frag-none m none))]
       [(l/rw [is-append])
        (l/obtain [snap-ge0 _] := (snaps x x-in))
        (l/have b-nat (or (= (l/nat (l/int (:snapshot-index (:disk x)))) 0)
                          (< (l/nat (l/int (:snapshot-index (:disk x)))) (l/int (core/next-index (:disk x) (:to m)))))
          :by [(l/obtain (or np gt) := bound) [(l/exact (Or/left (by l/omega)))] [(l/exact (Or/right (by l/omega)))]])
-       (l/exact (append-msg-frag-from _ _ _ (contigs x x-in) b-nat))]]
-     [(l/obtain [_ _ _ _ _ _ (or none [is-append bound]) _] := at-new)
+       (l/exact (append-msg-frag-from _ _ _ _ (contigs x x-in) b-nat))]]
+     [(l/obtain [_ _ _ _ _ _ (or none [[room is-append] bound]) _] := at-new)
       [(l/exact (frag-none m none))]
       [(l/rw [is-append])
        (l/obtain [snap-ge0 _] := (snaps2 _ y-in))
@@ -1350,7 +1360,7 @@
                          (< (l/nat (l/int (:snapshot-index (:disk (l/result v (c/node-step x step false))))))
                             (l/int (core/next-index (:disk (l/result v (c/node-step x step false))) (:to m)))))
          :by [(l/obtain (or np gt) := bound) [(l/exact (Or/left (by l/omega)))] [(l/exact (Or/right (by l/omega)))]])
-       (l/exact (append-msg-frag-from _ _ _ (And/left (stepped x x-in is-target v)) b-nat))]]]
+       (l/exact (append-msg-frag-from _ _ _ _ (And/left (stepped x x-in is-target v)) b-nat))]]]
     ;; an index and term fix the term before
     [(l/intro j t t1 t2 link1 link2)
      (l/obtain (or old1 [x1 x1-in [is-target1 _ leader1 fresh1]]) := (new-links j t t1 link1))

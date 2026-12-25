@@ -38,8 +38,9 @@
             [raft.core :as core]
             [raft.sm :as sm]
             [raft.cluster :as cluster]
+            [raft.metrics :as metrics]
             [raft.server :as server]
-            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.model :refer [Entry Message RaftState Room]]
             [raft.proof.world :as w]
             [raft.proof.crash :as c :refer [Node Step]]
             [raft.proof.crash-safety :as cs]
@@ -169,12 +170,23 @@
    [(l/unfold core/entry-at)
     (l/exact (entry-at-fold-hits log log i (core/missing-entry) (fn [x x-in] x-in) (Or/right has)))]}))
 
+(l/deflemma last-entry-by-reduce
+  "The last entry is what is left when each entry takes the place of the one before."
+  [[xs [:vec Entry]]]
+  (= (core/last-entry xs) (reduce (fn [last e] e) (core/missing-entry) xs))
+  {:proof
+   [(l/unfold core/last-entry)
+    (l/obtain (or empty [front last is-concat]) := (List/empty-or-has-last xs))
+    [(l/subst empty) (l/simp)]
+    [(l/subst is-concat) (l/simp)]]})
+
 (l/deflemma last-index-append-one
   "Appending one entry sets last-index to that entry's index."
   [[xs [:vec Entry]] [e Entry]]
   (= (core/last-index (conj xs e)) (:index e))
   {:proof
-   [(l/unfold core/last-index core/last-entry)
+   [(l/unfold core/last-index)
+    (l/simp :only [last-entry-by-reduce])
     (l/rw [List/foldl-append])
     (l/simp :only [List/foldl])]})
 
@@ -413,7 +425,7 @@
      (l/have e-le := (sorted-le-last (conj front last) (core/missing-entry) sorted e e-in))
      (l/have last-at (= (:index (reduce (fn [_ x] x) (core/missing-entry) (conj front last)))
                         (:index last))
-       := (last-index-append-one front last))
+       := (by (l/simp)))
      (l/rw [last-at e-idx] :at e-le)
      (l/have idx-le (<= idx (:index last)) := (Iff/backward Int32/<=-by-value e-le))
      (l/rw [List/filter-append])
@@ -563,7 +575,7 @@
           (l/simp [c/act w/model-server server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
                    core/start-election w/persist-model w/event elect was-leader mem cs/broadcast-learners-world])))
       (l/if [submit (= (:kind step) :submit)]
-        [(l/simp [c/act w/model-server server/submit! w/persist-model w/event elect submit
+        [(l/simp [c/act w/model-server server/submit! server/submit-batch! metrics/inc-counter! core/append-commands w/persist-model w/event elect submit
                   cs/broadcast-append-world])
          (l/then l/split (l/rw [List/lookup-of-last-added Option/value-of-some]))]
         (l/if [submit-c (= (:kind step) :submit-client)]
@@ -589,7 +601,7 @@
                  (l/if [ok (= (core/can-remove-peer? st (:peer step)) true)]
                    (l/simp [ok])
                    (l/simp [ok]))]
-                [(l/simp [c/act w/model-server server/handle! w/persist-model w/send-model w/event
+                [(l/simp [c/act w/model-server server/handle! server/send-entries! w/room-model w/persist-model w/send-model w/event
                           w/reset-deadline-model elect submit submit-c compact ap rp cs/broadcast-append-world])
                  (l/if [rv (= (:type (:msg step)) :request-vote)]
                    (l/simp [rv])
@@ -681,7 +693,7 @@
 (l/deflemma append-command-log
   "A client command appends one entry: the current term's, at the next
   index."
-  [[st RaftState] [c :nat]]
+  [[st RaftState] [c :any]]
   (= (:log (core/append-command st c))
      (conj (:log st) (core/entry (:current-term st) (+ (core/last-index (:log st)) 1) c)))
   {:proof [(l/simp [core/append-command advance-commit-log])]})
@@ -705,7 +717,8 @@
     (l/rw [(succ-to-int _ below)])
     ;; a is at most the last entry, which the new one follows
     (l/have at-most := (sorted-le-last log (core/missing-entry) ok a a-in))
-    (l/unfold core/last-index core/last-entry)
+    (l/unfold core/last-index)
+    (l/simp :only [last-entry-by-reduce])
     l/omega]}))
 
 (l/deflemma act-sorted
@@ -1419,7 +1432,8 @@
     (and (<= -1 (l/int (core/last-index (:log (:disk x)))))
        (<= (l/int (core/last-index (:log (:disk x)))) k))))
     {:proof
-   [(l/unfold core/last-index core/last-entry)
+   [(l/unfold core/last-index)
+    (l/simp :only [last-entry-by-reduce])
     (l/obtain (or missing member) := (last-mem (:log (:disk x)) (core/missing-entry)))
     ;; an empty log: the missing entry's index, -1
     [(l/rw [missing])
@@ -1651,7 +1665,7 @@
            (l/obtain (or empty [front last is-concat]) := (List/empty-or-has-last (:log st)))
            [(l/rw [empty] :at e0-in) (l/simp :at e0-in)]
            [(l/rw [is-concat])
-            (l/unfold core/last-entry)
+            (l/simp :only [last-entry-by-reduce])
             (l/rw [List/concat-eq-append List/foldl-append])
             (l/simp :only [List/foldl])
             (l/simp)]])
@@ -1855,15 +1869,16 @@
        (l/exact (net-ae (:msg step) (And/left (ss/addressed-delivered _ _ _ addressed delivered)) is-ae))]]]]}))
 
 (l/deflemma append-msg-entries-gt-prev
-  "Every entry in (append-msg d p) has index > prev-log-index when
+  "Every entry in (append-msg d p room) has index > prev-log-index when
   prev-log-index < i32max."
-  [[d RaftState] [p :i32] [e Entry]]
-  (l/given [e-in (l/in? e (:entries (cluster/append-msg d p))) prev-lt (< (l/int (:prev-log-index (cluster/append-msg d p))) 2147483647)]
-    (< (l/int (:prev-log-index (cluster/append-msg d p))) (l/int (:index e)))
+  [[d RaftState] [p :i32] [room Room] [e Entry]]
+  (l/given [e-in (l/in? e (:entries (cluster/append-msg d p room))) prev-lt (< (l/int (:prev-log-index (cluster/append-msg d p room))) 2147483647)]
+    (< (l/int (:prev-log-index (cluster/append-msg d p room))) (l/int (:index e)))
     {:proof
    [(l/simp :only [cluster/append-msg core/append-request] :at [prev-lt :goal])
     (l/simp [cluster/append-msg core/append-request] :at e-in)
-    (l/have ge := (Iff/forward Int32/<=-by-value (And/right e-in)))
+    (l/have lacks := (cs/sent-entry-is-lacked _ _ _ _ e-in))
+    (l/have ge := (Iff/forward Int32/<=-by-value lacks))
     (l/have pred := (pred-to-int-of-lt (core/next-index d p) prev-lt))
     l/omega]}))
 
@@ -1900,13 +1915,13 @@
        (step-nodes-new-msgs w ids nodes target step inv m m-net))
      [(l/exact (net-ae m old is-ae e e-in prev-lt))]
      [(l/obtain [_ _ _ _ _ _ _ _ ae-ok] := at-old)
-      (l/obtain [is-msg _] := (ae-ok is-ae))
+      (l/obtain [[room is-msg] _] := (ae-ok is-ae))
       (l/rw [is-msg] :at [e-in prev-lt :goal])
-      (l/exact (append-msg-entries-gt-prev (:disk x) (:to m) e e-in prev-lt))]
+      (l/exact (append-msg-entries-gt-prev (:disk x) (:to m) room e e-in prev-lt))]
      [(l/obtain [_ _ _ _ _ _ _ _ ae-ok] := at-new)
-      (l/obtain [is-msg _] := (ae-ok is-ae))
+      (l/obtain [[room is-msg] _] := (ae-ok is-ae))
       (l/rw [is-msg] :at [e-in prev-lt :goal])
-      (l/exact (append-msg-entries-gt-prev _ (:to m) e e-in prev-lt))]]]}))
+      (l/exact (append-msg-entries-gt-prev _ (:to m) room e e-in prev-lt))]]]}))
 
 (l/deflemma stepped-disk-entries
   "An entry on the new disk of the step's target was anywhere before, or is

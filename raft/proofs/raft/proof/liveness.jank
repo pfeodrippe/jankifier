@@ -60,7 +60,7 @@
                         (<= 1 (:commit-index (:mem n)))
                         (= (:command (core/entry-at (:log (:mem n)) 1)) cmd))))
           false nodes))
-(l/defschema leader-committed? [[nodes [:vec Node]] [cmd :nat]] :bool)
+(l/defschema leader-committed? [[nodes [:vec Node]] [cmd :any]] :bool)
 
 ;; Every node in the cluster has committed `cmd` at index 1.
 (defn all-committed? [nodes cmd]
@@ -69,7 +69,7 @@
                  (<= 1 (:commit-index (:mem n)))
                  (= (:command (core/entry-at (:log (:mem n)) 1)) cmd)))
           true nodes))
-(l/defschema all-committed? [[nodes [:vec Node]] [cmd :nat]] :bool)
+(l/defschema all-committed? [[nodes [:vec Node]] [cmd :any]] :bool)
 
 ;; ---------------------------------------------------------------------------
 ;; Concrete Lean-side search checks for cluster sizes N = 1..6.
@@ -110,11 +110,11 @@
     (has-leader? (s/run-cluster ids actions false))))
 
 (l/defclaim commit-reaches-leader []
-  (l/forall [ids [:vec :i32] actions [:vec s/Action] cmd :nat]
+  (l/forall [ids [:vec :i32] actions [:vec s/Action] cmd :any]
     (leader-committed? (s/run-cluster ids actions false) cmd)))
 
 (l/defclaim replicate-reaches-all []
-  (l/forall [ids [:vec :i32] actions [:vec s/Action] cmd :nat]
+  (l/forall [ids [:vec :i32] actions [:vec s/Action] cmd :any]
     (all-committed? (s/run-cluster ids actions false) cmd)))
 
 ;; ---------------------------------------------------------------------------
@@ -125,17 +125,17 @@
 (l/defspec tick-act
   "A crash-free timer action for node id."
   [[id :i32]] Action
-  {:kind :tick :pick 0 :node id :crash false :cut 0 :command 0 :client-id 0 :request-id 0 :compact-index 0})
+  {:kind :tick :pick 0 :node id :crash false :cut 0 :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0})
 
 (l/defspec deliver-act
   "A crash-free delivery of message index pick on the network."
   [[pick :nat]] Action
-  {:kind :deliver :pick pick :node 0 :crash false :cut 0 :command 0 :client-id 0 :request-id 0 :compact-index 0})
+  {:kind :deliver :pick pick :node 0 :crash false :cut 0 :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0})
 
 (l/defspec submit-act
   "A crash-free client command submission to node id."
-  [[id :i32] [cmd :nat]] Action
-  {:kind :submit :pick 0 :node id :crash false :cut 0 :command cmd :client-id 0 :request-id 0 :compact-index 0})
+  [[id :i32] [cmd :any]] Action
+  {:kind :submit :pick 0 :node id :crash false :cut 0 :rooms {} :command cmd :client-id 0 :request-id 0 :compact-index 0})
 
 (l/defspec deliver-picks
   "n crash-free deliveries at network indices start, start+step, ..., start+(n-1)*step."
@@ -161,8 +161,8 @@
 
 (l/defspec deliver-step
   "The crash-free Step produced by cluster-step for a delivered message."
-  [[m Message] [cut :nat]] Step
-  {:kind :deliver :msg m :crash false :cut cut :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []})
+  [[m Message] [cut :nat] [rooms [:map :i32 :i64]]] Step
+  {:kind :deliver :msg m :crash false :cut cut :rooms rooms :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands []})
 
 (l/defspec action-step
   "The crash-free Step produced by cluster-step for a non-deliver action."
@@ -171,10 +171,10 @@
            (if (= (:kind a) :submit-client) :submit-client
              (if (= (:kind a) :compact) :compact :tick)))
    :msg (core/vote-request 0 0 0 0 0 0)
-   :crash false :cut (:cut a) :command (:command a)
+   :crash false :cut (:cut a) :rooms (:rooms a) :command (:command a)
    :client-id (:client-id a) :request-id (:request-id a)
    :compact-index (:compact-index a)
-   :peer 0 :learners []})
+   :peer 0 :learners [] :commands []})
 
 (l/defspec pure-cluster-step
   "Crash-free cluster-step without the world parameter."
@@ -183,7 +183,7 @@
     (let [net (s/network nodes)]
       (if (< (:pick a) (l/len net))
         (let [m (nth net (:pick a))]
-          (pure-step-nodes nodes (:to m) (deliver-step m (:cut a))))
+          (pure-step-nodes nodes (:to m) (deliver-step m (:cut a) (:rooms a))))
         nodes))
     (pure-step-nodes nodes (:node a) (action-step a))))
 
@@ -326,18 +326,18 @@
   for each peer p != (:id srv)."
   [[srv Server] [s RaftState] [peers [:vec :i32]] [acc [:vec Message]]]
   (l/given [snap0 (= (:snapshot-index s) 0)]
-    (= (reduce c/sent-step acc (cs/sends-to srv s peers))
-     (concat acc (map (fn [p] (cluster/append-msg s p)) (filter (fn [p] (not= p (:id srv))) peers))))
+    (= (reduce c/sent-step acc (cs/sends-to srv s {} peers))
+     (concat acc (map (fn [p] (cluster/append-msg s p (cluster/max-room))) (filter (fn [p] (not= p (:id srv))) peers))))
     {:proof
-   [(l/unfold cs/sends-to)
+   [(l/unfold cs/sends-to cs/room-of)
     (l/induction peers :generalizing [acc] :ih ih
       [] (l/simp)
       [p & ps]
-      [(l/have rm (= (cluster/replicate-msg s p) (cluster/append-msg s p))
+      [(l/have rm (= (cluster/replicate-msg s p (cluster/max-room)) (cluster/append-msg s p (cluster/max-room)))
          :by [(l/simp [cluster/replicate-msg snap0])])
        (l/if [diff (not= p (:id srv))]
-         [(l/have h := (ih (concat acc [(cluster/append-msg s p)])))
-          (l/simp [diff rm c/sent-step cs/send-event] :at [h :goal])
+         [(l/have h := (ih (concat acc [(cluster/append-msg s p (cluster/max-room))])))
+          (l/simp [diff rm c/sent-step cs/send-event get] :at [h :goal])
           (l/exact h)]
          [(l/have eq-p (= p (:id srv)) :by [(l/simp :at diff) (l/exact diff)])
           (l/have h := (ih acc))
@@ -659,7 +659,7 @@
 (l/defspec hb0-msgs
   "id0's initial term-1 heartbeats upon becoming leader."
   [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [rest [:vec :i32]]] [:vec Message]
-  (map (fn [p] (cluster/append-msg (leader-state0 id0 ids vs) p)) rest))
+  (map (fn [p] (cluster/append-msg (leader-state0 id0 ids vs) p (cluster/max-room))) rest))
 
 (l/deflemma remove-eq-not-in
   "Removing x from a list not containing x leaves it unchanged."
@@ -863,7 +863,7 @@
     (l/have st-eq
       (= (es/handled-state (core/new-state id0 (cons id0 rest))
            {:kind :tick :msg (core/vote-request 0 0 0 0 0 0) :crash false :cut 0
-            :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []})
+            :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands []})
          (cand-state id0 (cons id0 rest) [id0]))
       :by [(l/simp [es/handled-state core/start-election core/become-candidate core/new-state
                     core/member? not-maj cand-state])])
@@ -879,7 +879,7 @@
   "A freshly booted peer p grants id0's term-1 RequestVote and sends vr-msg."
   [[p :i32] [id0 :i32] [ids [:vec :i32]]]
   (l/given [ne0 (not= id0 0) neneg1 (not= id0 -1)]
-    (= (pure-node-step (init-node p ids) (deliver-step (rv-msg id0 p) 0))
+    (= (pure-node-step (init-node p ids) (deliver-step (rv-msg id0 p) 0 {}))
      (voted-node p id0 ids))
     {:proof
    [(l/unfold init-node voted-node)
@@ -889,14 +889,14 @@
                     core/up-to-date? core/new-state core/last-term core/last-index
                     core/last-entry core/initial-log core/entry rv-msg core/vote-request
                     ne0 neneg1])])
-    (l/have st-eq (= (es/handled-state (core/new-state p ids) (deliver-step (rv-msg id0 p) 0))
+    (l/have st-eq (= (es/handled-state (core/new-state p ids) (deliver-step (rv-msg id0 p) 0 {}))
                      (voted-state p id0 ids))
       :by [(l/unfold es/handled-state deliver-step)
            (l/simp [rv-msg core/vote-request core/handle-request-vote core/request-vote-state]
                    :at [grants :goal])
            (l/simp [grants voted-state])])
     (l/have ev-eq
-      (= (cm/step-events (core/new-state p ids) (deliver-step (rv-msg id0 p) 0))
+      (= (cm/step-events (core/new-state p ids) (deliver-step (rv-msg id0 p) 0 {}))
          [(persist-event p (voted-state p id0 ids))
           (cs/send-event (w/model-server (core/new-state p ids)) (voted-state p id0 ids) (vr-msg p id0))])
       :by [(l/unfold cm/step-events)
@@ -1004,7 +1004,7 @@
          := (fn [eq] (id0-notin (by (l/rw [eq]) (l/exact (nth-mem-i32 rest j j-lt))))))
        (l/have head-stay
          (= (pure-step-node (mk-node (cand-state id0 (cons id0 rest) [id0]) (rv-msgs id0 rest))
-                            (nth rest j) (deliver-step (rv-msg id0 (nth rest j)) 0))
+                            (nth rest j) (deliver-step (rv-msg id0 (nth rest j)) 0 {}))
             (mk-node (cand-state id0 (cons id0 rest) [id0]) (rv-msgs id0 rest)))
          :by [(l/unfold pure-step-node)
               (l/have ne (not= (:id (:mem (mk-node (cand-state id0 (cons id0 rest) [id0]) (rv-msgs id0 rest))))
@@ -1016,7 +1016,7 @@
        ;; take j rest does not contain nth rest j
        (l/have take-stay
          (= (pure-step-nodes (map (fn [p] (voted-node p id0 (cons id0 rest))) (List/take j rest))
-                             (nth rest j) (deliver-step (rv-msg id0 (nth rest j)) 0))
+                             (nth rest j) (deliver-step (rv-msg id0 (nth rest j)) 0 {}))
             (map (fn [p] (voted-node p id0 (cons id0 rest))) (List/take j rest)))
          :by [(l/apply pure-step-nodes-unchanged)
               (l/intro n n-in)
@@ -1035,7 +1035,7 @@
        ;; drop (j + 1) rest does not contain nth rest j
        (l/have drop-stay
          (= (pure-step-nodes (map (fn [p] (init-node p (cons id0 rest))) (List/drop (+ j 1) rest))
-                             (nth rest j) (deliver-step (rv-msg id0 (nth rest j)) 0))
+                             (nth rest j) (deliver-step (rv-msg id0 (nth rest j)) 0 {}))
             (map (fn [p] (init-node p (cons id0 rest))) (List/drop (+ j 1) rest)))
          :by [(l/apply pure-step-nodes-unchanged)
               (l/intro n n-in)
@@ -1050,7 +1050,7 @@
        (l/rw [head-stay take-stay drop-split List/map-cons pure-step-nodes-cons drop-stay])
        (l/have hit
          (= (pure-step-node (init-node (nth rest j) (cons id0 rest))
-                            (nth rest j) (deliver-step (rv-msg id0 (nth rest j)) 0))
+                            (nth rest j) (deliver-step (rv-msg id0 (nth rest j)) 0 {}))
             (voted-node (nth rest j) id0 (cons id0 rest)))
          :by [(l/unfold pure-step-node)
               (l/have id-eq (= (:id (:mem (init-node (nth rest j) (cons id0 rest)))) (nth rest j))
@@ -1088,7 +1088,7 @@
     p-fresh (not (l/in? p vs))
     short (< (+ (l/len vs) 1) (core/quorum (cons id0 rest)))]
     (= (pure-node-step (mk-node (cand-state id0 (cons id0 rest) vs) ms)
-                     (deliver-step (vr-msg p id0) 0))
+                     (deliver-step (vr-msg p id0) 0 {}))
      (mk-node (cand-state id0 (cons id0 rest) (concat vs [p])) ms))
     {:proof
    [(l/rw [pure-node-step-synced])
@@ -1107,14 +1107,14 @@
            (l/simp)
            l/omega])
     (l/have st-eq
-      (= (es/handled-state (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0))
+      (= (es/handled-state (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0 {}))
          (cand-state id0 (cons id0 rest) (concat vs [p])))
       :by [(l/unfold es/handled-state deliver-step)
            (l/simp [vr-msg core/reply-vote core/handle-vote-response core/vote-response-state
                     core/vote-response-eligible? cand-state core/become-candidate core/new-state
                     p-mem (add-vote-new vs p p-fresh) not-maj])])
     (l/have ev-eq
-      (= (cm/step-events (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0))
+      (= (cm/step-events (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0 {}))
          [(persist-event id0 (cand-state id0 (cons id0 rest) (concat vs [p])))])
       :by [(l/unfold cm/step-events)
            (l/rw [st-eq])
@@ -1135,7 +1135,7 @@
     p-fresh (not (l/in? p vs))
     reaches (<= (core/quorum (cons id0 rest)) (+ (l/len vs) 1))]
     (= (pure-node-step (mk-node (cand-state id0 (cons id0 rest) vs) ms)
-                     (deliver-step (vr-msg p id0) 0))
+                     (deliver-step (vr-msg p id0) 0 {}))
      (mk-node (leader-state0 id0 (cons id0 rest) (concat vs [p]))
               (concat ms (hb0-msgs id0 (cons id0 rest) (concat vs [p]) rest))))
     {:proof
@@ -1155,17 +1155,17 @@
            (l/simp)
            l/omega])
     (l/have st-eq
-      (= (es/handled-state (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0))
+      (= (es/handled-state (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0 {}))
          (leader-state0 id0 (cons id0 rest) (concat vs [p])))
       :by [(l/unfold es/handled-state deliver-step)
            (l/simp [vr-msg core/reply-vote core/handle-vote-response core/vote-response-state
                     core/vote-response-eligible? cand-state leader-state0 core/become-candidate
                     core/new-state p-mem (add-vote-new vs p p-fresh) maj])])
     (l/have ev-eq
-      (= (cm/step-events (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0))
+      (= (cm/step-events (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0 {}))
          (cons (persist-event id0 (leader-state0 id0 (cons id0 rest) (concat vs [p])))
                (cs/append-sends (w/model-server (cand-state id0 (cons id0 rest) vs))
-                                (leader-state0 id0 (cons id0 rest) (concat vs [p])) [])))
+                                (leader-state0 id0 (cons id0 rest) (concat vs [p])) [] {})))
       :by [(l/unfold cm/step-events)
            (l/rw [st-eq])
            (l/unfold deliver-step)
@@ -1263,7 +1263,7 @@
        ;; tail nodes have ids in rest, so != id0
        (l/have t1-stay
          (= (pure-step-nodes (map (fn [p] (voted-node p id0 (cons id0 rest))) (List/take r rest))
-                             id0 (deliver-step (vr-msg (nth rest j) id0) 0))
+                             id0 (deliver-step (vr-msg (nth rest j) id0) 0 {}))
             (map (fn [p] (voted-node p id0 (cons id0 rest))) (List/take r rest)))
          :by [(l/apply pure-step-nodes-unchanged)
               (l/intro n n-in)
@@ -1276,7 +1276,7 @@
               (l/exact (List/in-take-is-in p-in))])
        (l/have t2-stay
          (= (pure-step-nodes (map (fn [p] (init-node p (cons id0 rest))) (List/drop r rest))
-                             id0 (deliver-step (vr-msg (nth rest j) id0) 0))
+                             id0 (deliver-step (vr-msg (nth rest j) id0) 0 {}))
             (map (fn [p] (init-node p (cons id0 rest))) (List/drop r rest)))
          :by [(l/apply pure-step-nodes-unchanged)
               (l/intro n n-in)
@@ -1455,7 +1455,7 @@
          (= (pure-step-nodes
               (map (fn [p] (voted-node p id0 (cons id0 (cons p0 ps))))
                    (List/take (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps)))
-              id0 (deliver-step (vr-msg (nth (cons p0 ps) (- (core/quorum (cons id0 (cons p0 ps))) 2)) id0) 0))
+              id0 (deliver-step (vr-msg (nth (cons p0 ps) (- (core/quorum (cons id0 (cons p0 ps))) 2)) id0) 0 {}))
             (map (fn [p] (voted-node p id0 (cons id0 (cons p0 ps))))
                  (List/take (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps))))
          :by [(l/apply pure-step-nodes-unchanged)
@@ -1471,7 +1471,7 @@
          (= (pure-step-nodes
               (map (fn [p] (init-node p (cons id0 (cons p0 ps))))
                    (List/drop (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps)))
-              id0 (deliver-step (vr-msg (nth (cons p0 ps) (- (core/quorum (cons id0 (cons p0 ps))) 2)) id0) 0))
+              id0 (deliver-step (vr-msg (nth (cons p0 ps) (- (core/quorum (cons id0 (cons p0 ps))) 2)) id0) 0 {}))
             (map (fn [p] (init-node p (cons id0 (cons p0 ps))))
                  (List/drop (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps))))
          :by [(l/apply pure-step-nodes-unchanged)
@@ -1908,22 +1908,22 @@
 
 (l/defspec e1-entry
   "The term-1, index-1 entry for client command cmd."
-  [[cmd :nat]] Entry
+  [[cmd :any]] Entry
   (core/entry 1 1 cmd))
 
 (l/defspec log1
   "The 2-entry log [e0, e1(cmd)]."
-  [[cmd :nat]] [:vec Entry]
+  [[cmd :any]] [:vec Entry]
   (conj (core/initial-log) (e1-entry cmd)))
 
 (l/defspec ae1-msg
   "Leader id0's term-1 AppendEntries carrying [e1(cmd)] with prev=0, leader-commit=0."
-  [[id0 :i32] [p :i32] [cmd :nat]] Message
+  [[id0 :i32] [p :i32] [cmd :any]] Message
   (core/append-request id0 p 1 id0 0 0 [(e1-entry cmd)] 0))
 
 (l/defspec ae1-msgs
   "id0's AppendEntries carrying [e1(cmd)] to each peer in rest."
-  [[id0 :i32] [rest [:vec :i32]] [cmd :nat]] [:vec Message]
+  [[id0 :i32] [rest [:vec :i32]] [cmd :any]] [:vec Message]
   (map (fn [p] (ae1-msg id0 p cmd)) rest))
 
 (l/defspec ar1-msg
@@ -1933,22 +1933,22 @@
 
 (l/defspec leader-state1
   "Leader id0 right after submitting cmd."
-  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :nat]] RaftState
+  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :any]] RaftState
   (core/append-command (leader-state0 id0 ids vs) cmd))
 
 (l/defspec acked-state
   "Peer p after receiving ae1-msg from leader id0."
-  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :nat]] RaftState
-  (es/handled-state (voted-state p id0 ids) (deliver-step (ae1-msg id0 p cmd) 0)))
+  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :any]] RaftState
+  (es/handled-state (voted-state p id0 ids) (deliver-step (ae1-msg id0 p cmd) 0 {})))
 
 (l/defspec acked-node
   "Peer p node after receiving ae1-msg from leader id0."
-  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :nat]] Node
+  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :any]] Node
   (mk-node (acked-state p id0 ids cmd) (two-msgs (vr-msg p id0) (ar1-msg p id0))))
 
 (l/defspec leader-after-ars
   "Leader id0 after processing successful term-1 acks from peers ps."
-  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [ps [:vec :i32]]] RaftState
+  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :any] [ps [:vec :i32]]] RaftState
   (reduce (fn [st p] (core/handle-append-response st (ar1-msg p id0)))
           (leader-state1 id0 ids vs cmd) ps))
 
@@ -1984,7 +1984,7 @@
 
 (l/deflemma leader-state1-singleton
   "In a 1-node cluster, submitting cmd commits index 1 immediately."
-  [[id0 :i32] [cmd :nat]]
+  [[id0 :i32] [cmd :any]]
   (let [st (leader-state1 id0 [id0] [id0] cmd)]
     (and (= (:id st) id0)
          (= (:role st) :leader)
@@ -2004,7 +2004,7 @@
 (l/deflemma leader-state1-multi
   "In a multi-node cluster (len rest > 0), submitting cmd appends e1(cmd), sets
   match[id0]=1, keeps commit-index=0, and append-msg for any peer p in rest is ae1-msg."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any]]
   (l/given [nd (l/nodup? (cons id0 rest)) pos (< 0 (l/len rest))]
     (let [ids (cons id0 rest)
         st (leader-state1 id0 ids vs cmd)]
@@ -2018,7 +2018,7 @@
          (l/forall [q :in (:match st)] (or (= (nth q 1) 0) (= (nth q 1) 1)))
          (l/exists [q :in (:match st)] (and (= (nth q 0) id0) (= (nth q 1) 1)))
          (l/forall [p :in ids d :i32] (= (get (:next st) p d) 1))
-         (l/forall [p :in rest] (= (cluster/append-msg st p) (ae1-msg id0 p cmd)))))
+         (l/forall [p :in rest] (= (cluster/append-msg st p (cluster/max-room)) (ae1-msg id0 p cmd)))))
     {:proof
    [(l/obtain [s0-id s0-peers s0-role s0-term s0-log s0-ci s0-mnd s0-m0 s0-n1]
       := (leader-state0-maps id0 (cons id0 rest) vs))
@@ -2066,11 +2066,12 @@
     [(l/intro p p-in)
      (l/unfold cluster/append-msg core/next-index)
      (l/rw [st-id st-term st-log st-ci st-n (s0-n1 p (List/in-rest _ p-in) _)])
-     (l/simp [core/entry-at core/initial-log core/entry log1 e1-entry ae1-msg core/append-request])]]}))
+     (l/simp [core/entry-at core/initial-log core/entry log1 e1-entry ae1-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])]]}))
 
 (l/deflemma step-submit-singleton
   "Submitting cmd to the 1-node leader after election commits index 1."
-  [[id0 :i32] [cmd :nat]]
+  [[id0 :i32] [cmd :any]]
   (= (pure-cluster-step [(mk-node (leader-state0 id0 [id0] [id0]) (empty-msgs))] (submit-act id0 cmd))
      [(mk-node (leader-state1 id0 [id0] [id0] cmd) (empty-msgs))])
   {:proof
@@ -2093,7 +2094,7 @@
 (l/deflemma step-submit-multi
   "Submitting cmd to leader id0 in a multi-node cluster moves head to leader-state1
   and appends ae1-msgs to id0's sent list, leaving all peers in tail unchanged."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [ms [:vec Message]] [tail [:vec Node]]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [ms [:vec Message]] [tail [:vec Node]]]
   (l/given [
     nd (l/nodup? (cons id0 rest))
     id0-notin (not (l/in? id0 rest))
@@ -2125,7 +2126,7 @@
       (= (cm/step-events (leader-state0 id0 (cons id0 rest) vs) (action-step (submit-act id0 cmd)))
          (cons (persist-event id0 (leader-state1 id0 (cons id0 rest) vs cmd))
                (cs/append-sends (w/model-server (leader-state0 id0 (cons id0 rest) vs))
-                                (leader-state1 id0 (cons id0 rest) vs cmd) [])))
+                                (leader-state1 id0 (cons id0 rest) vs cmd) [] {})))
       :by [(l/unfold cm/step-events)
            (l/rw [st-eq])
            (l/simp [action-step submit-act s0-id s0-role persist-event])])
@@ -2148,14 +2149,14 @@
            (l/exact a-in)])
     (l/rw [peers-eq])
     (l/have map-eq
-      (= (map (fn [p] (cluster/append-msg (leader-state1 id0 (cons id0 rest) vs cmd) p)) rest)
+      (= (map (fn [p] (cluster/append-msg (leader-state1 id0 (cons id0 rest) vs cmd) p (cluster/max-room))) rest)
          (ae1-msgs id0 rest cmd))
       :by [(l/unfold ae1-msgs)
            (l/have go
              (l/forall [ps [:vec :i32]]
-               (l/implies (l/forall [p :in ps] (= (cluster/append-msg (leader-state1 id0 (cons id0 rest) vs cmd) p)
+               (l/implies (l/forall [p :in ps] (= (cluster/append-msg (leader-state1 id0 (cons id0 rest) vs cmd) p (cluster/max-room))
                                                  (ae1-msg id0 p cmd)))
-                 (= (map (fn [p] (cluster/append-msg (leader-state1 id0 (cons id0 rest) vs cmd) p)) ps)
+                 (= (map (fn [p] (cluster/append-msg (leader-state1 id0 (cons id0 rest) vs cmd) p (cluster/max-room))) ps)
                     (map (fn [p] (ae1-msg id0 p cmd)) ps))))
              :by [(l/intro ps)
                   (l/induction ps :ih ih
@@ -2170,7 +2171,7 @@
 
 (l/deflemma acked-state-fields
   "acked-state p id0 ids cmd has id=p, term=1, log=log1 cmd, commit-index=0."
-  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :nat]]
+  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :any]]
   (let [st (acked-state p id0 ids cmd)]
     (and (= (:id st) p)
          (= (:current-term st) 1)
@@ -2187,8 +2188,8 @@
 
 (l/deflemma voted-node-gets-ae1
   "Stepping voted-node p with ae1-msg moves it to acked-node p."
-  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :nat]]
-  (= (pure-node-step (voted-node p id0 ids) (deliver-step (ae1-msg id0 p cmd) 0))
+  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :any]]
+  (= (pure-node-step (voted-node p id0 ids) (deliver-step (ae1-msg id0 p cmd) 0 {}))
      (acked-node p id0 ids cmd))
   {:proof
    [(l/unfold voted-node acked-node)
@@ -2203,11 +2204,11 @@
     (l/have vid (= (:id (voted-state p id0 ids)) p)
       :by [(l/simp [voted-state core/vote-advance-state core/new-state])])
     (l/have st-eq
-      (= (es/handled-state (voted-state p id0 ids) (deliver-step (ae1-msg id0 p cmd) 0))
+      (= (es/handled-state (voted-state p id0 ids) (deliver-step (ae1-msg id0 p cmd) 0 {}))
          (acked-state p id0 ids cmd))
       :by [(l/unfold acked-state) l/rfl])
     (l/have ev-eq
-      (= (cm/step-events (voted-state p id0 ids) (deliver-step (ae1-msg id0 p cmd) 0))
+      (= (cm/step-events (voted-state p id0 ids) (deliver-step (ae1-msg id0 p cmd) 0 {}))
          [(persist-event p (acked-state p id0 ids cmd))
           (cs/send-event (w/model-server (voted-state p id0 ids))
                          (acked-state p id0 ids cmd) (ar1-msg p id0))])
@@ -2277,7 +2278,7 @@
   "Delivering the first m AppendEntries (m <= r <= len rest) at 2*k .. 2*k+m-1
   moves take m rest from voted-node to acked-node while leaving head and the
   remaining nodes unchanged."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [r :nat] [m :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [r :nat] [m :nat]]
   (l/given [
     nd (l/nodup? (cons id0 rest))
     pos (< 0 (l/len rest))
@@ -2348,7 +2349,8 @@
               (l/exact (nth-map-i32-msg rest (fn [p] (ae1-msg id0 p cmd)) j j-lt))])
        (l/rw [msg-at])
        (l/have to-is (= (:to (ae1-msg id0 (nth rest j) cmd)) (nth rest j))
-         :by [(l/simp [ae1-msg core/append-request])])
+         :by [(l/simp [ae1-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
        (l/rw [to-is pure-step-nodes-cons pure-step-nodes-append pure-step-nodes-append])
        ;; head stays
        (l/have head-ne (not= id0 (nth rest j))
@@ -2357,7 +2359,7 @@
          (= (pure-step-node (mk-node (leader-state1 id0 (cons id0 rest) vs cmd)
                                      (concat (concat (rv-msgs id0 rest) (hb0-msgs id0 (cons id0 rest) vs rest))
                                              (ae1-msgs id0 rest cmd)))
-                            (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0))
+                            (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0 {}))
             (mk-node (leader-state1 id0 (cons id0 rest) vs cmd)
                      (concat (concat (rv-msgs id0 rest) (hb0-msgs id0 (cons id0 rest) vs rest))
                              (ae1-msgs id0 rest cmd))))
@@ -2371,7 +2373,7 @@
        ;; take j rest stays
        (l/have t1-stay
          (= (pure-step-nodes (map (fn [p] (acked-node p id0 (cons id0 rest) cmd)) (List/take j rest))
-                             (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0))
+                             (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0 {}))
             (map (fn [p] (acked-node p id0 (cons id0 rest) cmd)) (List/take j rest)))
          :by [(l/apply pure-step-nodes-unchanged)
               (l/intro n n-in)
@@ -2389,7 +2391,7 @@
        (l/have t2-stay
          (= (pure-step-nodes (map (fn [p] (voted-node p id0 (cons id0 rest)))
                                   (List/drop (+ j 1) (List/take r rest)))
-                             (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0))
+                             (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0 {}))
             (map (fn [p] (voted-node p id0 (cons id0 rest)))
                  (List/drop (+ j 1) (List/take r rest))))
          :by [(l/apply pure-step-nodes-unchanged)
@@ -2405,7 +2407,7 @@
        ;; drop r rest stays
        (l/have t3-stay
          (= (pure-step-nodes (map (fn [p] (init-node p (cons id0 rest))) (List/drop r rest))
-                             (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0))
+                             (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0 {}))
             (map (fn [p] (init-node p (cons id0 rest))) (List/drop r rest)))
          :by [(l/apply pure-step-nodes-unchanged)
               (l/intro n n-in)
@@ -2420,7 +2422,7 @@
        (l/rw [head-stay t1-stay dt-split List/map-cons pure-step-nodes-cons t2-stay t3-stay])
        (l/have hit
          (= (pure-step-node (voted-node (nth rest j) id0 (cons id0 rest))
-                            (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0))
+                            (nth rest j) (deliver-step (ae1-msg id0 (nth rest j) cmd) 0 {}))
             (acked-node (nth rest j) id0 (cons id0 rest) cmd))
          :by [(l/unfold pure-step-node)
               (l/have id-eq (= (:id (:mem (voted-node (nth rest j) id0 (cons id0 rest)))) (nth rest j))
@@ -2522,7 +2524,7 @@
   "If a state has term=1, log=log1 cmd, commit-index in {0, 1}, and match values
   in {0, 1}, then advance-commit keeps commit-index in {0, 1}, and sets it to 1
   whenever commit-candidate = 1."
-  [[st RaftState] [cmd :nat]]
+  [[st RaftState] [cmd :any]]
   (l/given [
     h-term (= (:current-term st) 1)
     h-log (= (:log st) (log1 cmd))
@@ -2569,7 +2571,7 @@
 
 (l/deflemma leader-after-ars-match0
   "For any p != id0 not in ps, get (:match (leader-after-ars ... ps)) p 0 = 0."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [ps [:vec :i32]] [p :i32]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [ps [:vec :i32]] [p :i32]]
   (l/given [ne (not= p id0) notin (not (l/in? p ps))]
     (= (get (:match (leader-after-ars id0 (cons id0 rest) vs cmd ps)) p 0) 0)
     {:proof
@@ -2618,7 +2620,7 @@
   the leader keeps id, peers, role=:leader, term=1, log=log1 cmd, commit-index in {0, 1};
   match has distinct keys, values in {0, 1}, and (x, 1) for every x in id0 :: take m rest;
   next maps every p in take m rest to 2 and every p in drop m rest to 1."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [m :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [m :nat]]
   (l/given [
     nd (l/nodup? (cons id0 rest))
     pos (< 0 (l/len rest))
@@ -2796,7 +2798,7 @@
 (l/deflemma leader-after-ars-commit
   "Once the leader has processed r = quorum ids - 1 successful term-1 acks
   (with len rest > 0), its commit-index is 1."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any]]
   (l/given [nd (l/nodup? (cons id0 rest)) pos (< 0 (l/len rest))]
     (let [ids (cons id0 rest)
         r (- (core/quorum ids) 1)]
@@ -2911,7 +2913,7 @@
   "Delivering the first m AppendEntriesResponses (m <= r <= len rest) at
   3*k + 1, 3*k + 3, ..., moves the leader to leader-after-ars ... (take m rest)
   without changing sent3 or tail."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [r :nat] [m :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [r :nat] [m :nat]]
   (l/given [
     nd (l/nodup? (cons id0 rest))
     pos (< 0 (l/len rest))
@@ -2998,7 +3000,7 @@
        ;; tail nodes have ids != id0
        (l/have t1-stay
          (= (pure-step-nodes (map (fn [p] (acked-node p id0 (cons id0 rest) cmd)) (List/take r rest))
-                             id0 (deliver-step (ar1-msg (nth rest j) id0) 0))
+                             id0 (deliver-step (ar1-msg (nth rest j) id0) 0 {}))
             (map (fn [p] (acked-node p id0 (cons id0 rest) cmd)) (List/take r rest)))
          :by [(l/apply pure-step-nodes-unchanged)
               (l/intro n n-in)
@@ -3012,7 +3014,7 @@
               (l/exact (List/in-take-is-in p-in))])
        (l/have t2-stay
          (= (pure-step-nodes (map (fn [p] (init-node p (cons id0 rest))) (List/drop r rest))
-                             id0 (deliver-step (ar1-msg (nth rest j) id0) 0))
+                             id0 (deliver-step (ar1-msg (nth rest j) id0) 0 {}))
             (map (fn [p] (init-node p (cons id0 rest))) (List/drop r rest)))
          :by [(l/apply pure-step-nodes-unchanged)
               (l/intro n n-in)
@@ -3027,7 +3029,7 @@
        ;; head steps without sending (next-index goes 1 -> 2, not down)
        (l/obtain [h-id _ h-role h-term _ _ _ _ _ _ h-n1]
          := (leader-after-ars-inv id0 rest vs cmd j nd-copy pos (by l/omega)))
-       (l/obtain [_ _ _ _ _ _ _ _ _ next-n2 _]
+       (l/obtain [_ _ _ _ next-log _ _ _ _ next-n2 _]
          := (leader-after-ars-inv id0 rest vs cmd (+ j 1) nd-copy pos (by l/omega)))
        (l/unfold pure-step-node)
        (l/have head-id
@@ -3039,7 +3041,7 @@
        (l/rw [(if-holds head-id) pure-node-step-synced])
        (l/have st-eq
          (= (es/handled-state (leader-after-ars id0 (cons id0 rest) vs cmd (List/take j rest))
-                              (deliver-step (ar1-msg (nth rest j) id0) 0))
+                              (deliver-step (ar1-msg (nth rest j) id0) 0 {}))
             (leader-after-ars id0 (cons id0 rest) vs cmd (List/take (+ j 1) rest)))
          :by [(l/unfold es/handled-state deliver-step leader-after-ars)
               (l/rw [(take-append-nth rest j j-lt) List/foldl-append])
@@ -3062,9 +3064,17 @@
               (l/have in-tj (l/in? (nth rest j) (List/take (+ j 1) rest))
                 :by [(l/rw [(take-append-nth rest j j-lt)]) (l/simp)])
               (l/exact (next-n2 (nth rest j) in-tj _))])
+       (l/have no-more := (cs/sends-no-more
+                            (leader-after-ars id0 (cons id0 rest) vs cmd (List/take j rest))
+                            (leader-after-ars id0 (cons id0 rest) vs cmd (List/take (+ j 1) rest))
+                            (ar1-msg (nth rest j) id0) (cs/room-of {} (nth rest j))
+                            (by (l/simp :only [ar1-msg core/reply-append]) (l/rw [old-ni new-ni]) l/decide)
+                            (by (l/simp :only [ar1-msg core/reply-append])
+                                (l/rw [next-log new-ni])
+                                (l/simp [log1 e1-entry core/last-index core/last-entry core/initial-log core/entry]))))
        (l/have ev-eq
          (= (cm/step-events (leader-after-ars id0 (cons id0 rest) vs cmd (List/take j rest))
-                            (deliver-step (ar1-msg (nth rest j) id0) 0))
+                            (deliver-step (ar1-msg (nth rest j) id0) 0 {}))
             [(persist-event id0 (leader-after-ars id0 (cons id0 rest) vs cmd (List/take (+ j 1) rest)))])
          :by [(l/unfold cm/step-events)
               (l/rw [st-eq])
@@ -3076,14 +3086,14 @@
                 :by [(l/unfold leader-after-ars)
                      (l/rw [(take-append-nth rest j j-lt) List/foldl-append])
                      (l/simp)])
-              (l/simp [ar1-msg core/reply-append] :at [ar-eq old-ni new-ni :goal])
-              (l/simp [ar-eq h-id old-ni new-ni persist-event])])
+              (l/simp [ar1-msg core/reply-append] :at [ar-eq no-more :goal])
+              (l/simp [ar-eq h-id no-more persist-event])])
        (l/rw [st-eq ev-eq])
        (l/simp [persist-event c/sent-step])])]}))
 
 (l/defspec commit-actions
   "The crash-free commit schedule for ids = cons id0 rest and command cmd."
-  [[id0 :i32] [rest [:vec :i32]] [cmd :nat]] [:vec Action]
+  [[id0 :i32] [rest [:vec :i32]] [cmd :any]] [:vec Action]
   (let [k (l/len rest)
         r (- (core/quorum (cons id0 rest)) 1)]
     (concat (election-actions id0 rest)
@@ -3093,7 +3103,7 @@
 
 (l/deflemma commit-actions-ok
   "commit-actions has length at most 2 * |ids| + 2 and is crash-free."
-  [[id0 :i32] [rest [:vec :i32]] [cmd :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [cmd :any]]
   (and (<= (l/len (commit-actions id0 rest cmd)) (+ (* 2 (l/len (cons id0 rest))) 2))
        (l/forall [a :in (commit-actions id0 rest cmd)] (= (:crash a) false)))
   {:proof
@@ -3117,7 +3127,7 @@
   "After commit-actions on (boot (cons id0 rest)), id0 is term-1 leader with
   log = log1 cmd and commit-index = 1, holding sent3 = rv ++ hb0 ++ ae1,
   take r rest are acked-node, and drop r rest are init-node."
-  [[id0 :i32] [rest [:vec :i32]] [cmd :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [cmd :any]]
   (l/given [
     nd (l/nodup? (cons id0 rest))
     ne0 (not= id0 0)
@@ -3232,7 +3242,7 @@
   of distinct, real ids (neither -1 nor 0), for any client command cmd, there
   exists a crash-free schedule of at most 2 * |ids| + 2 actions after which
   the leader has committed cmd at index 1."
-  (l/forall [w :world ids [:vec :i32] cmd :nat]
+  (l/forall [w :world ids [:vec :i32] cmd :any]
     (l/implies (= (liveness-ids-ok? ids) true)
       (l/exists [actions [:vec Action]]
         (and (<= (l/len actions) (+ (* 2 (l/len ids)) 2))
@@ -3290,18 +3300,18 @@
 
 (l/defspec hb2-init-msg
   "Leader id0's commit heartbeat to a peer in drop r rest (next=1, prev=0, entries=[e1], leader-commit=1)."
-  [[id0 :i32] [p :i32] [cmd :nat]] Message
+  [[id0 :i32] [p :i32] [cmd :any]] Message
   (core/append-request id0 p 1 id0 0 0 [(e1-entry cmd)] 1))
 
 (l/defspec done-acked-node
   "A peer in take r rest after receiving the commit heartbeat."
-  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :nat]] Node
-  (pure-node-step (acked-node p id0 ids cmd) (deliver-step (hb2-acked-msg id0 p) 0)))
+  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :any]] Node
+  (pure-node-step (acked-node p id0 ids cmd) (deliver-step (hb2-acked-msg id0 p) 0 {})))
 
 (l/defspec done-init-node
   "A peer in drop r rest after receiving the commit heartbeat carrying e1."
-  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :nat]] Node
-  (pure-node-step (init-node p ids) (deliver-step (hb2-init-msg id0 p cmd) 0)))
+  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :any]] Node
+  (pure-node-step (init-node p ids) (deliver-step (hb2-init-msg id0 p cmd) 0 {})))
 
 (l/deflemma deliver-picks-split
   "deliver-picks start 1 (a + b) = deliver-picks start 1 a ++ deliver-picks (start + a) 1 b."
@@ -3319,7 +3329,7 @@
 
 (l/deflemma done-acked-node-fields
   "done-acked-node has id = p, log = log1 cmd, and commit-index = 1."
-  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :nat]]
+  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :any]]
   (let [n (done-acked-node p id0 ids cmd)]
     (and (= (:id (:mem n)) p)
          (= (:log (:mem n)) (log1 cmd))
@@ -3336,7 +3346,7 @@
 
 (l/deflemma done-init-node-fields
   "done-init-node has id = p, log = log1 cmd, and commit-index = 1."
-  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :nat]]
+  [[p :i32] [id0 :i32] [ids [:vec :i32]] [cmd :any]]
   (let [n (done-init-node p id0 ids cmd)]
     (and (= (:id (:mem n)) p)
          (= (:log (:mem n)) (log1 cmd))
@@ -3351,14 +3361,14 @@
 
 (l/deflemma hb2-msg-of-acked
   "For p in take r rest, append-msg from leader-after-ars ... (take r rest) is hb2-acked-msg."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [p :i32]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [p :i32]]
   (l/given [
     nd (l/nodup? (cons id0 rest))
     pos (< 0 (l/len rest))
     p-in (l/in? p (List/take (- (core/quorum (cons id0 rest)) 1) rest))]
     (= (cluster/append-msg
        (leader-after-ars id0 (cons id0 rest) vs cmd (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-       p)
+       p (cluster/max-room))
      (hb2-acked-msg id0 p))
     {:proof
    [(l/obtain [_ q-le _ _] := (quorum-bounds id0 rest))
@@ -3368,18 +3378,19 @@
     (l/unfold cluster/append-msg core/next-index)
     (l/rw [h-id h-term h-log h-ci (h-n2 p p-in _)])
     (l/simp [core/entry-at core/initial-log core/entry log1 e1-entry hb2-acked-msg empty-entries
-             core/append-request])]}))
+             core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])]}))
 
 (l/deflemma hb2-msg-of-init
   "For p in drop r rest, append-msg from leader-after-ars ... (take r rest) is hb2-init-msg."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [p :i32]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [p :i32]]
   (l/given [
     nd (l/nodup? (cons id0 rest))
     pos (< 0 (l/len rest))
     p-in (l/in? p (List/drop (- (core/quorum (cons id0 rest)) 1) rest))]
     (= (cluster/append-msg
        (leader-after-ars id0 (cons id0 rest) vs cmd (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-       p)
+       p (cluster/max-room))
      (hb2-init-msg id0 p cmd))
     {:proof
    [(l/obtain [_ q-le _ _] := (quorum-bounds id0 rest))
@@ -3389,11 +3400,12 @@
     (l/unfold cluster/append-msg core/next-index)
     (l/rw [h-id h-term h-log h-ci (h-n1 p p-in _)])
     (l/simp [core/entry-at core/initial-log core/entry log1 e1-entry hb2-init-msg
-             core/append-request])]}))
+             core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])]}))
 
 (l/deflemma leader-after-ars-snap
   "leader-after-ars keeps snapshot-index = 0."
-  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [ps [:vec :i32]]]
+  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :any] [ps [:vec :i32]]]
   (= (:snapshot-index (leader-after-ars id0 ids vs cmd ps)) 0)
   {:proof
    [(l/unfold leader-after-ars)
@@ -3438,7 +3450,7 @@
     h-snap (= (:snapshot-index st) 0)
     tail-ne (l/forall [n :in tail] (not= (:id (:mem n)) id0))]
     (= (pure-cluster-step (cons (mk-node st ms) tail) (tick-act id0))
-     (cons (mk-node st (concat ms (map (fn [p] (cluster/append-msg st p)) rest))) tail))
+     (cons (mk-node st (concat ms (map (fn [p] (cluster/append-msg st p (cluster/max-room))) rest))) tail))
     {:proof
    [(l/unfold pure-cluster-step)
     (l/have ne-del (not= (:kind (tick-act id0)) :deliver) :by [(l/simp [tick-act])])
@@ -3452,7 +3464,7 @@
     (l/have st-eq (= (es/handled-state st (action-step (tick-act id0))) st)
       :by [(l/simp [es/handled-state action-step tick-act h-role])])
     (l/have ev-eq (= (cm/step-events st (action-step (tick-act id0)))
-                     (cs/append-sends (w/model-server st) st []))
+                     (cs/append-sends (w/model-server st) st [] {}))
       :by [(l/unfold cm/step-events)
            (l/rw [st-eq])
            (l/simp [action-step tick-act h-role])])
@@ -3471,7 +3483,7 @@
 (l/deflemma phase-deliver-hb2-acked
   "Delivering the first m commit heartbeats (m <= r) at 3*k .. 3*k+m-1 moves
   take m rest from acked-node to done-acked-node."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [m :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [m :nat]]
   (l/given [
     nd (l/nodup? (cons id0 rest))
     pos (< 0 (l/len rest))
@@ -3480,7 +3492,7 @@
         r (- (core/quorum ids) 1)
         st (leader-after-ars id0 ids vs cmd (List/take r rest))
         sent3 (concat (concat (rv-msgs id0 rest) (hb0-msgs id0 ids vs rest)) (ae1-msgs id0 rest cmd))
-        hb2 (map (fn [p] (cluster/append-msg st p)) rest)
+        hb2 (map (fn [p] (cluster/append-msg st p (cluster/max-room))) rest)
         head (mk-node st (concat sent3 hb2))]
     (= (pure-run
          (cons head
@@ -3527,7 +3539,7 @@
                                             (map (fn [p] (cluster/append-msg
                                                            (leader-after-ars id0 (cons id0 rest) vs cmd
                                                              (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                           p))
+                                                           p (cluster/max-room)))
                                                  rest)))
                            (concat (map (fn [p] (done-acked-node p id0 (cons id0 rest) cmd)) (List/take j rest))
                                    (concat (map (fn [p] (acked-node p id0 (cons id0 rest) cmd))
@@ -3551,7 +3563,7 @@
                                           (map (fn [p] (cluster/append-msg
                                                          (leader-after-ars id0 (cons id0 rest) vs cmd
                                                            (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                         p))
+                                                         p (cluster/max-room)))
                                                rest)))
                          (concat (map (fn [p] (done-acked-node p id0 (cons id0 rest) cmd)) (List/take j rest))
                                  (concat (map (fn [p] (acked-node p id0 (cons id0 rest) cmd))
@@ -3569,7 +3581,8 @@
               (l/exact msg-eq)])
        (l/rw [msg-at])
        (l/have to-is (= (:to (hb2-acked-msg id0 (nth rest j))) (nth rest j))
-         :by [(l/simp [hb2-acked-msg core/append-request])])
+         :by [(l/simp [hb2-acked-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
        (l/rw [to-is pure-step-nodes-cons pure-step-nodes-append pure-step-nodes-append])
        (l/have head-ne (not= id0 (nth rest j))
          := (fn [eq] (id0-notin (by (l/rw [eq]) (l/exact (nth-mem-i32 rest j j-lt))))))
@@ -3581,9 +3594,9 @@
                                              (map (fn [p] (cluster/append-msg
                                                             (leader-after-ars id0 (cons id0 rest) vs cmd
                                                               (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                            p))
+                                                            p (cluster/max-room)))
                                                   rest)))
-                            (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0))
+                            (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0 {}))
             (mk-node (leader-after-ars id0 (cons id0 rest) vs cmd
                        (List/take (- (core/quorum (cons id0 rest)) 1) rest))
                      (concat (concat (concat (rv-msgs id0 rest) (hb0-msgs id0 (cons id0 rest) vs rest))
@@ -3591,7 +3604,7 @@
                              (map (fn [p] (cluster/append-msg
                                             (leader-after-ars id0 (cons id0 rest) vs cmd
                                               (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                            p))
+                                            p (cluster/max-room)))
                                   rest))))
          :by [(l/unfold pure-step-node)
               (l/have ne (not= (:id (:mem (mk-node (leader-after-ars id0 (cons id0 rest) vs cmd
@@ -3601,14 +3614,14 @@
                                                     (map (fn [p] (cluster/append-msg
                                                                    (leader-after-ars id0 (cons id0 rest) vs cmd
                                                                      (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                                   p))
+                                                                   p (cluster/max-room)))
                                                          rest)))))
                                (nth rest j))
                 :by [(l/simp [mk-node h-id]) (l/simp :at head-ne) (l/exact head-ne)])
               (l/rw [(if-fails ne)])])
        (l/have t1-stay
          (= (pure-step-nodes (map (fn [p] (done-acked-node p id0 (cons id0 rest) cmd)) (List/take j rest))
-                             (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0))
+                             (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0 {}))
             (map (fn [p] (done-acked-node p id0 (cons id0 rest) cmd)) (List/take j rest)))
          :by [(l/apply pure-step-nodes-unchanged)
               (l/intro n n-in)
@@ -3625,7 +3638,7 @@
        (l/have t2-stay
          (= (pure-step-nodes (map (fn [p] (acked-node p id0 (cons id0 rest) cmd))
                                   (List/drop (+ j 1) (List/take (- (core/quorum (cons id0 rest)) 1) rest)))
-                             (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0))
+                             (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0 {}))
             (map (fn [p] (acked-node p id0 (cons id0 rest) cmd))
                  (List/drop (+ j 1) (List/take (- (core/quorum (cons id0 rest)) 1) rest))))
          :by [(l/apply pure-step-nodes-unchanged)
@@ -3642,7 +3655,7 @@
        (l/have t3-stay
          (= (pure-step-nodes (map (fn [p] (init-node p (cons id0 rest)))
                                   (List/drop (- (core/quorum (cons id0 rest)) 1) rest))
-                             (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0))
+                             (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0 {}))
             (map (fn [p] (init-node p (cons id0 rest)))
                  (List/drop (- (core/quorum (cons id0 rest)) 1) rest)))
          :by [(l/apply pure-step-nodes-unchanged)
@@ -3658,7 +3671,7 @@
        (l/rw [head-stay t1-stay dt-split List/map-cons pure-step-nodes-cons t2-stay t3-stay])
        (l/have hit
          (= (pure-step-node (acked-node (nth rest j) id0 (cons id0 rest) cmd)
-                            (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0))
+                            (nth rest j) (deliver-step (hb2-acked-msg id0 (nth rest j)) 0 {}))
             (done-acked-node (nth rest j) id0 (cons id0 rest) cmd))
          :by [(l/unfold pure-step-node done-acked-node)
               (l/obtain [p-id _ _ _] := (acked-state-fields (nth rest j) id0 (cons id0 rest) cmd))
@@ -3708,7 +3721,7 @@
 (l/deflemma phase-deliver-hb2-init
   "Delivering the remaining m commit heartbeats (m <= len rest - r) at
   3*k + r .. 3*k + r + m - 1 moves take m (drop r rest) from init-node to done-init-node."
-  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [m :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [m :nat]]
   (l/given [
     nd (l/nodup? (cons id0 rest))
     pos (< 0 (l/len rest))
@@ -3717,7 +3730,7 @@
         r (- (core/quorum ids) 1)
         st (leader-after-ars id0 ids vs cmd (List/take r rest))
         sent3 (concat (concat (rv-msgs id0 rest) (hb0-msgs id0 ids vs rest)) (ae1-msgs id0 rest cmd))
-        hb2 (map (fn [p] (cluster/append-msg st p)) rest)
+        hb2 (map (fn [p] (cluster/append-msg st p (cluster/max-room))) rest)
         head (mk-node st (concat sent3 hb2))]
     (= (pure-run
          (cons head
@@ -3767,7 +3780,7 @@
                                             (map (fn [p] (cluster/append-msg
                                                            (leader-after-ars id0 (cons id0 rest) vs cmd
                                                              (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                           p))
+                                                           p (cluster/max-room)))
                                                  rest)))
                            (concat (map (fn [p] (done-acked-node p id0 (cons id0 rest) cmd))
                                         (List/take (- (core/quorum (cons id0 rest)) 1) rest))
@@ -3798,7 +3811,7 @@
                                           (map (fn [p] (cluster/append-msg
                                                          (leader-after-ars id0 (cons id0 rest) vs cmd
                                                            (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                         p))
+                                                         p (cluster/max-room)))
                                                rest)))
                          (concat (map (fn [p] (done-acked-node p id0 (cons id0 rest) cmd))
                                       (List/take (- (core/quorum (cons id0 rest)) 1) rest))
@@ -3818,7 +3831,8 @@
        (l/rw [msg-at])
        (l/have to-is (= (:to (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd))
                         (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)))
-         :by [(l/simp [hb2-init-msg core/append-request])])
+         :by [(l/simp [hb2-init-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
        (l/rw [to-is pure-step-nodes-cons pure-step-nodes-append pure-step-nodes-append])
        ;; head stays
        (l/have head-ne (not= id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)))
@@ -3831,10 +3845,10 @@
                                              (map (fn [p] (cluster/append-msg
                                                             (leader-after-ars id0 (cons id0 rest) vs cmd
                                                               (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                            p))
+                                                            p (cluster/max-room)))
                                                   rest)))
                             (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j))
-                            (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0))
+                            (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0 {}))
             (mk-node (leader-after-ars id0 (cons id0 rest) vs cmd
                        (List/take (- (core/quorum (cons id0 rest)) 1) rest))
                      (concat (concat (concat (rv-msgs id0 rest) (hb0-msgs id0 (cons id0 rest) vs rest))
@@ -3842,7 +3856,7 @@
                              (map (fn [p] (cluster/append-msg
                                             (leader-after-ars id0 (cons id0 rest) vs cmd
                                               (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                            p))
+                                            p (cluster/max-room)))
                                   rest))))
          :by [(l/unfold pure-step-node)
               (l/have ne (not= (:id (:mem (mk-node (leader-after-ars id0 (cons id0 rest) vs cmd
@@ -3852,7 +3866,7 @@
                                                     (map (fn [p] (cluster/append-msg
                                                                    (leader-after-ars id0 (cons id0 rest) vs cmd
                                                                      (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                                   p))
+                                                                   p (cluster/max-room)))
                                                          rest)))))
                                (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)))
                 :by [(l/simp [mk-node h-id]) (l/simp :at head-ne) (l/exact head-ne)])
@@ -3869,7 +3883,7 @@
          (= (pure-step-nodes (map (fn [p] (done-acked-node p id0 (cons id0 rest) cmd))
                                   (List/take (- (core/quorum (cons id0 rest)) 1) rest))
                              (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j))
-                             (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0))
+                             (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0 {}))
             (map (fn [p] (done-acked-node p id0 (cons id0 rest) cmd))
                  (List/take (- (core/quorum (cons id0 rest)) 1) rest)))
          :by [(l/apply pure-step-nodes-unchanged)
@@ -3894,7 +3908,7 @@
          (= (pure-step-nodes (map (fn [p] (done-init-node p id0 (cons id0 rest) cmd))
                                   (List/take j (List/drop (- (core/quorum (cons id0 rest)) 1) rest)))
                              (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j))
-                             (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0))
+                             (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0 {}))
             (map (fn [p] (done-init-node p id0 (cons id0 rest) cmd))
                  (List/take j (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
          :by [(l/apply pure-step-nodes-unchanged)
@@ -3921,7 +3935,7 @@
          (= (pure-step-nodes (map (fn [p] (init-node p (cons id0 rest)))
                                   (List/drop (+ (+ (- (core/quorum (cons id0 rest)) 1) j) 1) rest))
                              (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j))
-                             (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0))
+                             (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0 {}))
             (map (fn [p] (init-node p (cons id0 rest)))
                  (List/drop (+ (+ (- (core/quorum (cons id0 rest)) 1) j) 1) rest)))
          :by [(l/apply pure-step-nodes-unchanged)
@@ -3938,7 +3952,7 @@
        (l/have hit
          (= (pure-step-node (init-node (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) (cons id0 rest))
                             (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j))
-                            (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0))
+                            (deliver-step (hb2-init-msg id0 (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) cmd) 0 {}))
             (done-init-node (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) id0 (cons id0 rest) cmd))
          :by [(l/unfold pure-step-node done-init-node)
               (l/have id-eq (= (:id (:mem (init-node (nth rest (+ (- (core/quorum (cons id0 rest)) 1) j)) (cons id0 rest))))
@@ -3959,7 +3973,7 @@
 
 (l/defspec replicate-all-actions
   "The crash-free schedule that commits cmd on every node of ids = cons id0 rest."
-  [[id0 :i32] [rest [:vec :i32]] [cmd :nat]] [:vec Action]
+  [[id0 :i32] [rest [:vec :i32]] [cmd :any]] [:vec Action]
   (let [k (l/len rest)]
     (concat (commit-actions id0 rest cmd)
             (concat [(tick-act id0)]
@@ -3967,7 +3981,7 @@
 
 (l/deflemma replicate-all-actions-ok
   "replicate-all-actions has length at most 3 * |ids| + 2 and is crash-free."
-  [[id0 :i32] [rest [:vec :i32]] [cmd :nat]]
+  [[id0 :i32] [rest [:vec :i32]] [cmd :any]]
   (and (<= (l/len (replicate-all-actions id0 rest cmd)) (+ (* 3 (l/len (cons id0 rest))) 2))
        (l/forall [a :in (replicate-all-actions id0 rest cmd)] (= (:crash a) false)))
   {:proof
@@ -3990,7 +4004,7 @@
   non-empty cluster of distinct, real ids (neither -1 nor 0), for any client
   command cmd, there exists a crash-free schedule of at most 3 * |ids| + 2
   actions after which every node in the cluster has committed cmd at index 1."
-  (l/forall [w :world ids [:vec :i32] cmd :nat]
+  (l/forall [w :world ids [:vec :i32] cmd :any]
     (l/implies (= (liveness-ids-ok? ids) true)
       (l/exists [actions [:vec Action]]
         (and (<= (l/len actions) (+ (* 3 (l/len ids)) 2))
@@ -4105,7 +4119,7 @@
                                                   (leader-after-ars id0 (cons id0 (cons p0 ps))
                                                     (cons id0 (List/take (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps)))
                                                     cmd (List/take (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps)))
-                                                  p))
+                                                  p (cluster/max-room)))
                                         (cons p0 ps))))
                   (concat (map (fn [p] (acked-node p id0 (cons id0 (cons p0 ps)) cmd))
                                (List/take (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps)))

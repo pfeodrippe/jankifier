@@ -17,14 +17,20 @@
             [raft.proof.node :as n]
             [raft.proof.servers :as s]
             [raft.proof.servers-safety :as ss]
-            [raft.proof.world :as w :refer [WorldEvent]]
+            [raft.proof.world :as w :refer [Server WorldEvent]]
             [lean.and :as And]
+            [raft.proof.client-safety :as cl]
+            [raft.proof.logmatch-safety :as lm]
+            [raft.sm :as sm]
+            [lean.bool :as Bool]
             [lean.eq :as Eq]
             [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
             [lean.list :as List]
             [lean.nat :as Nat]
             [lean.or :as Or]
-            [lean.core :refer [absurd if-holds if-fails ite-false ite-true rfl trivial]]))
+            [lean.core :refer [absurd if-holds if-fails decide-eq-true-eq ite-false ite-true rfl trivial]]))
 
 (l/defprop base-msg?
   "A message that handle-ext! gives to handle!."
@@ -50,96 +56,27 @@
 
 (defn timer
   "The election timer, in a step that may crash."
-  [crash cut]
+  [crash cut rooms]
   {:kind :tick :msg (core/vote-request 0 0 0 0 0 0) :crash crash :cut cut
-   :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []})
-(l/defschema timer [[crash :bool] [cut :nat]] Step)
-
-(defn timed-out
-  "`st` after its election timer fired `n` times, and each time it crashed when it
-  had saved its new term, before it asked anybody for a vote."
-  [st n]
-  (if (= n 0)
-    st
-    (assoc (core/restarted st)
-           :current-term (+ (:current-term st) n)
-           :voted-for (:id st))))
-(l/defschema timed-out [[st RaftState] [n :nat]] RaftState)
-
-(l/deflemma timed-out-keeps
-  "A node that timed out is a follower, some terms later."
-  [[st RaftState] [n :nat]]
-  (l/given [follower (= (:role st) :follower)]
-    (and (= (:id (timed-out st n)) (:id st))
-         (= (:peers (timed-out st n)) (:peers st))
-         (= (:role (timed-out st n)) :follower)
-         (= (:current-term (timed-out st n)) (+ (:current-term st) n)))
-    {:proof
-     [(l/unfold timed-out)
-      (l/if [none (= n 0)]
-        (l/simp [none follower])
-        (l/simp [none core/restarted]))]}))
-
-(l/deflemma timed-out-again
-  "One more time."
-  [[st RaftState] [n :nat]]
-  (l/given [member (= (core/member? (:peers st) (:id st)) true)]
-    (= (core/restarted (core/start-election (timed-out st n))) (timed-out st (+ n 1)))
-    {:proof
-     [(l/have sum (= (+ (+ (:current-term st) n) 1) (+ (:current-term st) (+ n 1))) :by [l/omega])
-      (l/unfold timed-out)
-      (l/if [none (= n 0)]
-        (l/simp [none core/start-election core/become-candidate core/become-leader core/restarted member])
-        (l/simp [none core/start-election core/become-candidate core/become-leader core/restarted member sum]))]}))
-
-(l/deflemma election-forgets
-  "An election starts the same way in a node that adopted a newer term and in one
-  that timed out until it had that term."
-  [[st RaftState] [n :nat]]
-  (l/given [member (= (core/member? (:peers st) (:id st)) true)]
-    (= (core/start-election (if (< (:current-term st) (+ (:current-term st) n))
-                              (core/step-down st (+ (:current-term st) n))
-                              st))
-       (core/start-election (timed-out st n)))
-    {:proof
-     [(l/unfold timed-out)
-      (l/if [none (= n 0)]
-        (l/simp [none])
-        [(l/have newer (< (:current-term st) (+ (:current-term st) n)) :by [l/omega])
-         (l/simp [none newer core/start-election core/become-candidate core/become-leader core/step-down
-                  core/restarted member])])]}))
-
-(l/deflemma accepted-timeout-now
-  "What a node checks before it takes a TimeoutNow."
-  [[st RaftState] [msg Message]]
-  (l/given [accepted (= (ops/timeout-now-accepted? st msg) true)]
-    (and (= (:role st) :follower)
-         (= (core/member? (:peers st) (:id st)) true)
-         (<= (:current-term st) (:term msg)))
-    {:proof
-     [(l/unfold ops/timeout-now-accepted? :at accepted)
-      (l/simp :at accepted)
-      (l/obtain [_ _ follower member newer] := accepted)
-      (l/exact [follower member newer])]}))
+   :rooms rooms :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands []})
+(l/defschema timer [[crash :bool] [cut :nat] [rooms [:map :i32 :i64]]] Step)
 
 (l/deflemma act-timeout-now
-  "TimeoutNow starts the election of a node that timed out until it had the
-  leader's term."
-  [[w :world] [st RaftState] [step Step] [n :nat] [crash :bool] [cut :nat]]
+  "TimeoutNow starts an election, as the timer does."
+  [[w :world] [st RaftState] [step Step]]
   (l/given [deliver (= (:kind step) :deliver)
             now (= (:type (:msg step)) :timeout-now)
-            accepted (= (ops/timeout-now-accepted? st (:msg step)) true)
-            term (= (:term (:msg step)) (+ (:current-term st) n))]
+            accepted (= (ops/timeout-now-accepted? st (:msg step)) true)]
     (= (l/result w (n/act st step))
-       (l/result w (c/act (timed-out st n) (timer crash cut) false)))
+       (l/result w (c/act st (timer (:crash step) (:cut step) (:rooms step)) false)))
     {:proof
-     [(l/obtain [follower member _] := (accepted-timeout-now st (:msg step) accepted))
-      (l/have same (= (ops/handle-timeout-now st (:msg step)) (core/start-election (timed-out st n)))
-        :by [(l/rw [(<- (election-forgets st n member))])
-             (l/simp [ops/handle-timeout-now accepted term])])
-      (l/obtain [id peers role _] := (timed-out-keeps st n follower))
-      (l/simp [n/act n/take-message c/act timer server/handle-ext! server/tick! w/time-zero server/tick-at! server/alive? server/start-election!
-               w/model-server w/persist-model w/event w/reset-deadline-model deliver now accepted same id peers role member
+     [(l/have checked := accepted)
+      (l/unfold ops/timeout-now-accepted? :at checked)
+      (l/simp :at checked)
+      (l/obtain [_ _ follower member _] := checked)
+      (l/simp [n/act n/take-message c/act timer server/handle-ext! server/tick! w/time-zero server/tick-at!
+               server/alive? server/start-election! ops/handle-timeout-now
+               w/model-server w/persist-model w/event w/reset-deadline-model deliver now accepted follower member
                cs/broadcast-append-world cs/broadcast-vote-world cs/broadcast-learners-world])]}))
 
 (l/deflemma act-timeout-now-ignored
@@ -158,7 +95,7 @@
     (= (l/after w (server/add-learner! srv peer))
        (l/reset-in w (:learners srv)
                    (ops/add-learner (l/deref-in w (:state srv)) (l/deref-in w (:learners srv)) peer)))
-    {:proof [(l/simp [server/add-learner! server/alive? alive])]}))
+    {:proof [(l/simp :at alive) (l/simp [server/add-learner! server/alive? alive])]}))
 
 (l/defspec promotion
   "The step of raft.proof.crash that makes the learner a member."
@@ -190,39 +127,86 @@
         (l/simp [n/act n/promote server/promote-learner! server/alive? ops/promote-learner w/model-server
                  promote can]))]}))
 
+(l/defspec batch-events
+  "What a leader in state `st` writes and sends when it takes `commands`: one write, then
+  their entries to its peers."
+  [[st RaftState] [commands [:vec :any]] [rooms [:map :i32 :i64]]] [:vec WorldEvent]
+  (cons {:kind :persist :node (:id st) :msgs [] :state (core/append-commands st commands)}
+        (cs/append-sends (w/model-server st) (core/append-commands st commands) [] rooms)))
+
+(l/deflemma act-submit-batch
+  "submit-batch! writes once, and does nothing without commands or if the node doesn't lead."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [batch (= (:kind step) :submit-batch)]
+    (and (= (:events (l/result w (n/act st step)))
+            (if (and (= (:role st) :leader) (not (empty? (:commands step))))
+              (batch-events st (:commands step) (:rooms step))
+              []))
+         (= (:state (l/result w (n/act st step)))
+            (if (and (= (:role st) :leader) (not (empty? (:commands step))))
+              (core/append-commands st (:commands step))
+              st)))
+    {:proof
+     [(l/if [leads (= (:role st) :leader)]
+        (l/if [none (= (empty? (:commands step)) true)]
+          (l/simp [n/act n/submit-batch server/submit-batch! w/model-server batch leads none])
+          [(l/simp :at none)
+           (l/simp [n/act n/submit-batch server/submit-batch! metrics/inc-counter! w/model-server
+                    w/persist-model w/event cs/broadcast-append-world batch-events batch leads none
+                    cs/append-sends cs/sends-to cs/not-members cs/send-event])])
+        (l/simp [n/act n/submit-batch server/submit-batch! w/model-server batch leads]))]}))
+
 (l/defspec real-events
   "What a node in state `st` writes and sends in a step, by the steps of
-  raft.proof.crash: a TimeoutNow is the timer of a node that timed out until it had
-  the leader's term, and a promoted learner is an added peer."
+  raft.proof.crash: a TimeoutNow is the node's timer, and a promoted learner is an
+  added peer."
   [[st RaftState] [step Step]] [:vec WorldEvent]
-  (if (= (:kind step) :transfer)
+  (cond
+    (= (:kind step) :transfer)
     (if (= (ops/can-transfer-leadership? st (:peer step)) true)
       [{:kind :send :node (:id st) :msgs [(ops/timeout-now-msg st (:peer step))] :state st}]
       [])
-    (if (= (:kind step) :promote)
-      (if (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)
-        (cm/step-events st (promotion step))
-        [])
-      (if (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))
-        (if (= (ops/timeout-now-accepted? st (:msg step)) true)
-          (cm/step-events (timed-out st (- (:term (:msg step)) (:current-term st))) (timer (:crash step) (:cut step)))
-          [])
-        (cm/step-events st step)))))
+
+    (= (:kind step) :promote)
+    (if (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)
+      (cm/step-events st (promotion step))
+      [])
+
+    (= (:kind step) :submit-batch)
+    (if (and (= (:role st) :leader) (not (empty? (:commands step))))
+      (batch-events st (:commands step) (:rooms step))
+      [])
+
+    (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))
+    (if (= (ops/timeout-now-accepted? st (:msg step)) true)
+      (cm/step-events st (timer (:crash step) (:cut step) (:rooms step)))
+      [])
+
+    :else (cm/step-events st step)))
 
 (l/defspec real-state
   "The state of the node after it."
   [[st RaftState] [step Step]] RaftState
-  (if (= (:kind step) :transfer)
+  (cond
+    (= (:kind step) :transfer)
     st
-    (if (= (:kind step) :promote)
-      (if (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)
-        (es/handled-state st (promotion step))
-        st)
-      (if (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))
-        (if (= (ops/timeout-now-accepted? st (:msg step)) true)
-          (es/handled-state (timed-out st (- (:term (:msg step)) (:current-term st))) (timer (:crash step) (:cut step)))
-          st)
-        (es/handled-state st step)))))
+
+    (= (:kind step) :promote)
+    (if (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)
+      (es/handled-state st (promotion step))
+      st)
+
+    (= (:kind step) :submit-batch)
+    (if (and (= (:role st) :leader) (not (empty? (:commands step))))
+      (core/append-commands st (:commands step))
+      st)
+
+    (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))
+    (if (= (ops/timeout-now-accepted? st (:msg step)) true)
+      (es/handled-state st (timer (:crash step) (:cut step) (:rooms step)))
+      st)
+
+    :else (es/handled-state st step)))
 
 (l/defprop node-msg?
   "A message that some node sends."
@@ -247,6 +231,10 @@
         [(l/obtain [events state] := (act-promote w st step promote))
          (l/rw [events state])
          (l/simp [promote])])
+      (l/when [batch (= (:kind step) :submit-batch)]
+        [(l/obtain [events state] := (act-submit-batch w st step batch))
+         (l/rw [events state])
+         (l/simp [batch])])
       (l/if [deliver (= (:kind step) :deliver)]
         [(l/obtain (or base now) := (known deliver))
          [(l/have not-now (not= (:type (:msg step)) :timeout-now)
@@ -254,19 +242,18 @@
           (l/rw [(take-base-message w st step deliver base)])
           (l/simp [transfer deliver not-now es/act-state cm/act-events])]
          [(l/if [accepted (= (ops/timeout-now-accepted? st (:msg step)) true)]
-            [(l/obtain [_ _ newer] := (accepted-timeout-now st (:msg step) accepted))
-             (l/rw [(act-timeout-now w st step (- (:term (:msg step)) (:current-term st)) (:crash step) (:cut step)
-                                     deliver now accepted (by l/omega))])
+            [(l/rw [(act-timeout-now w st step deliver now accepted)])
              (l/simp [transfer deliver now accepted es/act-state cm/act-events])]
             [(l/simp :at accepted)
              (l/rw [(act-timeout-now-ignored w st step deliver now accepted)])
              (l/simp [transfer deliver now accepted])])]]
-        (l/simp [n/act transfer promote deliver es/act-state cm/act-events]))]}))
+        (l/simp [n/act transfer promote batch deliver es/act-state cm/act-events]))]}))
 
 ;; ---------------------------------------------------------------------------
-;; A whole node. The cluster without its TimeoutNow messages is one that
-;; raft.proof.membership can reach: where a node here takes a TimeoutNow, its
-;; timer fires there.
+;; Beside any cluster there is one that raft.proof.membership can reach, whose
+;; nodes have the same memory and disk and sent at least the same messages, but
+;; for TimeoutNow. Where a node here takes a TimeoutNow, its timer fires there,
+;; and a batch of commands is there one command after the other.
 ;; ---------------------------------------------------------------------------
 
 (l/defspec settled
@@ -305,158 +292,248 @@
         (l/simp [crash events state])
         (l/simp [crash events state]))]}))
 
-(defn kept
-  "The messages that aren't TimeoutNow."
-  [msgs]
-  (vec (filter (fn [msg] (not= (:type msg) :timeout-now)) msgs)))
-(l/defschema kept [[msgs [:vec Message]]] [:vec Message])
+(l/defprop sent-too?
+  "All of `xs` but the TimeoutNow messages are in `ys`."
+  [[xs [:vec Message]] [ys [:vec Message]]]
+  (l/forall [msg :in xs] (l/implies (not= (:type msg) :timeout-now) (l/in? msg ys))))
 
-(defn plain
-  "The node without the TimeoutNow messages it sent."
-  [n]
-  {:mem (:mem n) :disk (:disk n) :sent (kept (:sent n))})
-(l/defschema plain [[n Node]] Node)
+(l/defprop beside?
+  "`m` is as the node `n`, and sent at least as much."
+  [[m Node] [n Node]]
+  (and (= (:mem m) (:mem n)) (= (:disk m) (:disk n)) (sent-too? (:sent n) (:sent m))))
 
-(l/defprop sends-base?
-  "Every message that the events send is a base message."
-  [[events [:vec WorldEvent]]]
-  (l/forall [e :in events]
-    (l/implies (= (:kind e) :send) (l/forall [msg :in (:msgs e)] (base-msg? msg)))))
-
-(l/deflemma kept-sends
-  "Base messages are kept."
-  [[events [:vec WorldEvent]]]
-  (l/given [base (sends-base? events)]
-    (l/forall [msgs [:vec Message]]
-      (= (kept (reduce c/sent-step msgs events)) (reduce c/sent-step (kept msgs) events)))
+(l/deflemma sends-too
+  "Whoever sent as much has after the same events."
+  [[events [:vec WorldEvent]] [xs [:vec Message]] [ys [:vec Message]]]
+  (l/given [before (sent-too? xs ys)]
+    (sent-too? (reduce c/sent-step xs events) (reduce c/sent-step ys events))
     {:proof
-     [(l/induction events :ih ih
-        [] [(l/intro msgs) (l/simp)]
+     [(l/induction events :generalizing [xs ys] :ih ih
+        [] [(l/simp) (l/exact before)]
         [e & es]
-        [(l/intro msgs)
-         (l/simp :only [List/foldl])
-         (l/rw [(ih (fn [e2 e2-in] (base e2 (List/in-rest _ e2-in))))])
-         (l/have one (= (kept (c/sent-step msgs e)) (c/sent-step (kept msgs) e))
-           :by [(l/unfold c/sent-step kept)
-                (l/if [send (= (:kind e) :send)]
-                  [(l/have all := (base e (by l/simp) send))
-                   (l/simp [send List/filter-append])
-                   (l/intro msg msg-in now)
-                   (l/have one := (all msg msg-in))
-                   (l/simp [base-msg? now] :at one)]
-                  (l/simp [send]))])
-         (l/rw [one])])]}))
+        [(l/simp :only [List/foldl])
+         (l/apply ih)
+         (l/intro msg msg-in other)
+         (l/unfold c/sent-step :at [msg-in :goal])
+         (l/if [send (= (:kind e) :send)]
+           [(l/simp [send] :at [msg-in :goal])
+            (l/obtain (or old new) := msg-in)
+            [(l/exact (Or/left (before msg old other)))]
+            [(l/exact (Or/right new))]]
+           [(l/simp [send] :at [msg-in :goal])
+            (l/exact (before msg msg-in other))])])]}))
 
-(l/deflemma step-sends-base
-  "The steps of raft.proof.crash send only base messages."
-  [[st RaftState] [step Step]]
-  (sends-base? (cm/step-events st step))
-  {:proof
-   [(l/intro e e-in send msg msg-in)
-    (l/unfold base-msg?)
-    (l/obtain (or [_ same] [_ _ same] [_ _ same] [_ _ same] [_ _ same] [_ _ same])
-      := (cm/out-cases st step msg [e e-in send msg-in]))
-    [(l/rw [same]) (l/simp [cluster/append-msg core/append-request])]
-    [(l/rw [same]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])]
-    [(l/rw [same]) (l/simp [cluster/request-vote-msg core/vote-request])]
-    [(l/rw [same]) (l/simp [core/handle-request-vote core/reply-vote])]
-    [(l/have answer := (And/left (cs/append-entries-reply-shape st (:msg step))))
-     (l/rw [(<- same)] :at answer) (l/simp [answer])]
-    [(l/have answer := (And/left (cs/install-snapshot-reply-shape st (:msg step))))
-     (l/rw [(<- same)] :at answer) (l/simp [answer])]]})
-
-(l/deflemma plain-settled
-  "Settling base messages is the same with and without the TimeoutNow messages."
-  [[n Node] [step Step] [events [:vec WorldEvent]] [st RaftState]]
-  (l/given [base (sends-base? events)]
-    (= (plain (settled n step events st)) (settled (plain n) step events st))
+(l/deflemma sent-stays
+  "What was sent stays sent."
+  [[events [:vec WorldEvent]] [xs [:vec Message]] [msg Message]]
+  (l/given [before (l/in? msg xs)]
+    (l/in? msg (reduce c/sent-step xs events))
     {:proof
-     [(l/unfold settled)
-      (l/if [crash (= (:crash step) true)]
-        [(l/simp [crash plain])
-         (l/exact (kept-sends _ (fn [e e-in] (base e (List/in-take-is-in e-in))) _))]
-        [(l/simp [crash plain])
-         (l/exact (kept-sends _ base _))])]}))
+     [(l/induction events :generalizing [xs] :ih ih
+        [] [(l/simp) (l/exact before)]
+        [e & es]
+        [(l/simp :only [List/foldl])
+         (l/apply ih)
+         (l/unfold c/sent-step)
+         (l/if [send (= (:kind e) :send)]
+           [(l/simp [send]) (l/exact (Or/left before))]
+           [(l/simp [send]) (l/exact before)])])]}))
+
+(l/deflemma beside-settled
+  "The same step keeps them so."
+  [[m Node] [n Node] [step2 Step] [step Step] [events [:vec WorldEvent]] [st RaftState]]
+  (l/given [near (beside? m n)
+            crash (= (:crash step2) (:crash step))
+            cut (= (:cut step2) (:cut step))]
+    (beside? (settled m step2 events st) (settled n step events st))
+    {:proof
+     [(l/obtain [_ disk sent] := near)
+      (l/unfold settled)
+      (l/rw [crash cut disk])
+      (l/if [crashed (= (:crash step) true)]
+        [(l/rw [(if-holds crashed) (if-holds crashed)])
+         (l/exact [rfl rfl (sends-too _ _ _ sent)])]
+        [(l/rw [(if-fails crashed) (if-fails crashed)])
+         (l/exact [rfl rfl (sends-too _ _ _ sent)])])]}))
 
 (l/defprop synced?
   "The node's state is on its disk."
   [[n Node]]
   (= (:mem n) (:disk n)))
 
-(l/deflemma settled-nothing
-  "Nothing happens to a node without events."
-  [[n Node] [step Step] [events [:vec WorldEvent]]]
-  (l/given [synced (synced? n) none (= (l/len events) 0)]
-    (= (settled n step events (:mem n)) n)
+(l/defprop quiet?
+  "These events only send TimeoutNow messages."
+  [[events [:vec WorldEvent]]]
+  (l/forall [e :in events]
+    (and (= (:kind e) :send) (l/forall [msg :in (:msgs e)] (= (:type msg) :timeout-now)))))
+
+(l/deflemma quiet-disk
+  "They write nothing."
+  [[events [:vec WorldEvent]] [st RaftState]]
+  (l/given [quiet (quiet? events)]
+    (= (reduce c/disk-step st events) st)
     {:proof
-     [(l/obtain [mem disk sent] := n)
+     [(l/induction events :ih ih
+        [] (l/simp)
+        [e & es]
+        [(l/have send := (And/left (quiet e List/first-is-in)))
+         (l/have one (= (c/disk-step st e) st) :by [(l/simp [c/disk-step send])])
+         (l/simp :only [List/foldl])
+         (l/rw [one])
+         (l/exact (ih (fn [e2 e2-in] (quiet e2 (List/in-rest _ e2-in)))))])]}))
+
+(l/deflemma quiet-sends
+  "And send nothing else."
+  [[events [:vec WorldEvent]] [xs [:vec Message]] [ys [:vec Message]]]
+  (l/given [quiet (quiet? events) before (sent-too? xs ys)]
+    (sent-too? (reduce c/sent-step xs events) ys)
+    {:proof
+     [(l/intro msg msg-in other)
+      (l/obtain (or old [e e-in _ in-e]) := (cm/sent-from _ _ msg msg-in))
+      [(l/exact (before msg old other))]
+      [(l/exact (absurd ((And/right (quiet e e-in)) msg in-e) other))]]}))
+
+(l/deflemma beside-quiet
+  "So the other node needs no step for them."
+  [[m Node] [n Node] [step Step] [events [:vec WorldEvent]]]
+  (l/given [near (beside? m n) synced (synced? n) quiet (quiet? events)]
+    (beside? m (settled n step events (:mem n)))
+    {:proof
+     [(l/obtain [mem disk sent] := near)
       (l/unfold synced? :at synced)
-      (l/simp :only [] :at synced)
-      (l/subst synced)
-      (l/rw [(Iff/forward List/length-eq-zero-iff none)])
       (l/unfold settled)
-      (l/then l/split (l/simp))]}))
+      (l/if [crashed (= (:crash step) true)]
+        [(l/have start (quiet? (List/take (:cut step) events)) := (fn [e e-in] (quiet e (List/in-take-is-in e-in))))
+         (l/rw [(if-holds crashed)])
+         (l/refine [?_ ?_ (quiet-sends _ _ _ start sent)])
+         [(l/simp :only [(quiet-disk _ (:disk n) start)]) (l/rw [mem synced])]
+         [(l/simp :only [(quiet-disk _ (:disk n) start)]) (l/exact disk)]]
+        [(l/rw [(if-fails crashed)])
+         (l/refine [mem ?_ (quiet-sends _ _ _ quiet sent)])
+         (l/simp :only [(quiet-disk _ (:disk n) quiet)])
+         (l/exact disk)])]}))
 
-(l/deflemma settled-too-early
-  "Nor to one that crashes before the first."
-  [[n Node] [step Step] [events [:vec WorldEvent]] [st RaftState]]
-  (l/given [synced (synced? n) crash (= (:crash step) true) first (= (:cut step) 0)]
-    (= (settled n step events st) n)
+(l/defspec restarted-after
+  "Node `n` after the node `target` started again, if it crashed."
+  [[n Node] [target :i32] [crash :bool]] Node
+  (if (= (:id (:mem n)) target) (c/restart-crashed n crash) n))
+
+(l/deflemma beside-restarted
+  "A restart keeps them so, too."
+  [[m Node] [n Node] [target :i32] [crash :bool]]
+  (l/given [near (beside? m n)]
+    (beside? (restarted-after m target crash) (restarted-after n target crash))
     {:proof
-     [(l/obtain [mem disk sent] := n)
-      (l/unfold synced? :at synced)
-      (l/simp :only [] :at synced)
-      (l/subst synced)
-      (l/simp [settled crash first])]}))
+     [(l/obtain [mem disk sent] := near)
+      (l/unfold restarted-after c/restart-crashed)
+      (l/rw [mem])
+      (l/if [mine (= (:id (:mem n)) target)]
+        (l/if [crashed (= crash true)]
+          [(l/rw [(if-holds mine) (if-holds mine) (if-holds crashed) (if-holds crashed)])
+           (l/unfold c/restart-node)
+           (l/rw [disk])
+           (l/exact [rfl rfl sent])]
+          [(l/rw [(if-holds mine) (if-holds mine) (if-fails crashed) (if-fails crashed)])
+           (l/exact [mem disk sent])])
+        [(l/rw [(if-fails mine) (if-fails mine)])
+         (l/exact [mem disk sent])])]}))
 
-(defn node-with [mem disk sent]
-  {:mem mem :disk disk :sent sent})
-(l/defschema node-with [[mem RaftState] [disk RaftState] [sent [:vec Message]]] Node)
-
-(l/deflemma settled-saves-first
-  "What a node had in memory and on disk doesn't matter once the step has saved a
-  state."
-  [[mem RaftState] [disk RaftState] [mem2 RaftState] [disk2 RaftState] [sent [:vec Message]]
-   [step Step] [id :i32] [st RaftState] [rest [:vec WorldEvent]]]
-  (l/given [saved (not (and (= (:crash step) true) (= (:cut step) 0)))]
-    (= (settled (node-with mem disk sent) step
-                (cons {:kind :persist :node id :msgs [] :state st} rest) st)
-       (settled (node-with mem2 disk2 sent) step
-                (cons {:kind :persist :node id :msgs [] :state st} rest) st))
+(l/deflemma beside-trans
+  "What is beside a node that is beside a third is beside that, too."
+  [[a Node] [b Node] [c Node]]
+  (l/given [ab (beside? a b) bc (beside? b c)]
+    (beside? a c)
     {:proof
-     [(l/unfold settled node-with)
-      (l/if [crash (= (:crash step) true)]
-        [(l/obtain [k cut] := (Nat/nonzero-is-inc (fn [none] (saved [crash none]))))
-         (l/simp [crash cut c/disk-step c/sent-step])]
-        (l/simp [crash c/disk-step c/sent-step]))]}))
+     [(l/obtain [mem disk sent] := ab)
+      (l/obtain [mem2 disk2 sent2] := bc)
+      (l/exact [(Eq/trans mem mem2) (Eq/trans disk disk2)
+                (fn [msg msg-in other] (sent msg (sent2 msg msg-in other) other))])]}))
 
 ;; ---------------------------------------------------------------------------
-;; The timer's steps in the plain cluster.
+;; Clusters beside each other
 ;; ---------------------------------------------------------------------------
 
-(l/deflemma timer-events
-  "The timer of a member that follows: it saves its new state, then sends."
-  [[st RaftState] [crash :bool] [cut :nat]]
-  (l/given [follower (= (:role st) :follower) member (= (core/member? (:peers st) (:id st)) true)]
-    (and (= (es/handled-state st (timer crash cut)) (core/start-election st))
-         (l/exists [rest [:vec WorldEvent]]
-           (= (cm/step-events st (timer crash cut))
-              (cons {:kind :persist :node (:id st) :msgs [] :state (core/start-election st)} rest))))
-    {:proof
-     [(l/have same (= (es/handled-state st (timer crash cut)) (core/start-election st))
-        :by [(l/simp [es/handled-state timer follower])])
-      (l/refine [same ?_])
-      (l/unfold cm/step-events)
-      (l/rw [same])
-      (l/simp [timer follower member])]}))
+(l/defprop all-beside?
+  "Each node of `ms` is beside the one of `nodes` at its place."
+  [[ms [:vec Node]] [nodes [:vec Node]]]
+  (and (= (l/len ms) (l/len nodes))
+       (l/forall [i :nat] (l/implies (< i (l/len nodes)) (beside? (nth ms i) (nth nodes i))))))
 
-(l/defspec timed-out-node
-  "Node `n` after its timer fired `times` times, and each time it crashed when it
-  had saved its new term."
-  [[n Node] [target :i32] [times :nat]] Node
-  (if (= (:id (:mem n)) target)
-    (node-with (timed-out (:mem n) times) (timed-out (:mem n) times) (:sent n))
-    n))
+(l/deflemma all-beside-mapped
+  "They stay so when each node changes in a way that keeps it beside its own."
+  [[ms [:vec Node]] [nodes [:vec Node]] [f [:fn Node Node]] [g [:fn Node Node]]]
+  (l/given [near (all-beside? ms nodes)
+            keeps (l/forall [m :in ms n :in nodes] (l/implies (beside? m n) (beside? (f m) (g n))))]
+    (all-beside? (map f ms) (map g nodes))
+    {:proof
+     [(l/obtain [size each] := near)
+      (l/refine [(by (l/simp [size])) (fn [i small] ?_)])
+      (l/simp :at small)
+      (l/have m-small (< i (l/len ms)) := (by l/omega))
+      (l/rw [List/nth-by-lookup List/nth-by-lookup])
+      (l/simp [List/lookup-inside m-small small])
+      (l/have one := (each i small))
+      (l/rw [List/nth-by-lookup List/nth-by-lookup] :at one)
+      (l/simp [List/lookup-inside m-small small] :at one)
+      (l/exact (keeps _ (by l/simp) _ (by l/simp) one))]}))
+
+(l/deflemma the-one-beside
+  "Each node has one beside it."
+  [[ms [:vec Node]] [nodes [:vec Node]] [n Node]]
+  (l/given [near (all-beside? ms nodes) n-in (l/in? n nodes)]
+    (l/exists [m :in ms] (beside? m n))
+    {:proof
+     [(l/obtain [size each] := near)
+      (l/obtain [i small is-n] := (List/in-has-a-position n-in))
+      (l/have m-small (< i (l/len ms)) := (by l/omega))
+      (l/have m-in (l/in? (nth ms i) ms)
+        :by [(l/rw [List/nth-by-lookup (List/lookup-inside m-small)]) (l/simp)])
+      (l/refine [(nth ms i) m-in ?_])
+      (l/have one := (each i small))
+      (l/have there (= (nth nodes i) n)
+        :by [(l/rw [List/nth-by-lookup (List/lookup-inside small) is-n]) (l/simp)])
+      (l/rw [there] :at one)
+      (l/exact one)]}))
+
+(l/deflemma sent-beside
+  "What is on the network is on the other one, but for the TimeoutNow messages."
+  [[ms [:vec Node]] [nodes [:vec Node]]]
+  (l/given [near (all-beside? ms nodes)]
+    (sent-too? (s/network nodes) (s/network ms))
+    {:proof
+     [(l/intro msg msg-in other)
+      (l/obtain [n n-in in-n] := (Iff/forward (ss/mem-network _ _) msg-in))
+      (l/obtain [m m-in [_ _ sent]] := (the-one-beside ms nodes n near n-in))
+      (l/exact (Iff/backward (ss/mem-network _ _) [m m-in (sent msg in-n other)]))]}))
+
+(defn bare
+  "The node without what it sent."
+  [n]
+  {:mem (:mem n) :disk (:disk n) :sent []})
+(l/defschema bare [[n Node]] Node)
+
+(l/deflemma bare-beside
+  "But for that they are the same."
+  [[ms [:vec Node]] [nodes [:vec Node]]]
+  (l/given [near (all-beside? ms nodes)]
+    (= (map bare ms) (map bare nodes))
+    {:proof
+     [(l/obtain [size each] := near)
+      (l/apply List/same-lookups-same-list)
+      (l/intro i)
+      (l/if [small (< i (l/len nodes))]
+        [(l/have m-small (< i (l/len ms)) := (by l/omega))
+         (l/obtain [mem disk _] := (each i small))
+         (l/rw [List/nth-by-lookup List/nth-by-lookup] :at [mem disk])
+         (l/simp [List/lookup-inside m-small small] :at [mem disk])
+         (l/simp [List/lookup-inside m-small small bare mem disk])]
+        [(l/have m-not (<= (l/len ms) i) := (by l/omega))
+         (l/have not-there (<= (l/len nodes) i) := (by l/omega))
+         (l/simp [List/lookup-outside m-not not-there])])]}))
+
+;; ---------------------------------------------------------------------------
+;; Steps of the clusters
+;; ---------------------------------------------------------------------------
 
 (l/defspec stepped
   "Node `n` after the node `target` took a step of raft.proof.crash."
@@ -464,35 +541,6 @@
   (if (= (:id (:mem n)) target)
     (settled n step (cm/step-events (:mem n) step) (es/handled-state (:mem n) step))
     n))
-
-(l/defspec restarted-after
-  "Node `n` after the node `target` started again, if it crashed."
-  [[n Node] [target :i32] [crash :bool]] Node
-  (if (= (:id (:mem n)) target) (c/restart-crashed n crash) n))
-
-(l/deflemma timed-out-node-again
-  "One more time."
-  [[n Node] [target :i32] [times :nat]]
-  (l/given [follower (l/implies (= (:id (:mem n)) target)
-                       (and (= (:role (:mem n)) :follower)
-                            (= (core/member? (:peers (:mem n)) (:id (:mem n))) true)))]
-    (= (restarted-after (stepped (timed-out-node n target times) target (timer true 1)) target true)
-       (timed-out-node n target (+ times 1)))
-    {:proof
-     [(l/unfold timed-out-node stepped restarted-after)
-      (l/if [mine (= (:id (:mem n)) target)]
-        [(l/obtain [follows member] := (follower mine))
-         (l/obtain [id peers role _] := (timed-out-keeps (:mem n) times follows))
-         (l/obtain [state [rest events]] := (timer-events (timed-out (:mem n) times) true 1 role
-                                              (by (l/rw [peers id]) (l/exact member))))
-         (l/have again := (timed-out-again (:mem n) times member))
-         (l/have id2 := (And/left (timed-out-keeps (:mem n) (+ times 1) follows)))
-         (l/have id3 (= (:id (core/start-election (timed-out (:mem n) times))) target)
-           :by [(l/rw [(<- mine) (<- id2) (<- again)]) (l/simp [core/restarted])])
-         (l/simp [mine node-with id])
-         (l/rw [events state])
-         (l/simp [settled timer c/disk-step c/sent-step id3 c/restart-crashed c/restart-node again])]
-        (l/simp [mine]))]}))
 
 (l/deflemma step-nodes-stepped
   "The nodes after a step of raft.proof.crash."
@@ -523,137 +571,12 @@
      (map (fn [n] (restarted-after n target crash)) nodes))
   {:proof [(l/unfold s/restart-nodes restarted-after) (l/simp)]})
 
-(l/deflemma start-election-id
-  "An election doesn't change who the node is."
-  [[st RaftState]]
-  (= (:id (core/start-election st)) (:id st))
-  {:proof
-   [(l/if [member (= (core/member? (:peers st) (:id st)) true)]
-      (l/exact (And/left (cs/start-election-spec st member)))
-      (l/simp [core/start-election member]))]})
-
-(l/deflemma timer-keeps-inv
-  "The timer's step keeps the invariant, and adds nothing to a log."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
-   [target :i32] [crash :bool] [cut :nat]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)]
-    (l/forall [[G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
-      (l/given [inv (ms/dyn-inv? universe init cap nodes G lid L)]
-        (l/exists [G2 [:fn :nat [:vec Entry]] lid2 [:fn :nat :i32] L2 [:fn :i32 [:vec Entry]]]
-          (ms/dyn-inv? universe init cap
-                       (l/result w (s/step-nodes nodes target (timer crash cut) false)) G2 lid2 L2))))
-    {:proof
-     [(l/have base := (And/left inv))
-      (l/have inv0 := inv)
-      (l/obtain [_ ghosts _ _ _ snaps _] := inv0)
-      (l/have addressed (ms/dyn-addressed? (s/network nodes) target (timer crash cut))
-        := (Or/right (Or/left (by (l/simp [timer])))))
-      (l/obtain (or same [x x-in is-target not-quiet moved])
-        := (ms/dyn-step-nodes-view w universe nodes target (timer crash cut) distinct base))
-      [(l/rw [same]) (l/exact [G lid L inv])]
-      (l/obtain [base2 _] := (ms/dyn-step-nodes-base w universe nodes target (timer crash cut) distinct base addressed))
-      (l/have later := (ms/dyn-step-nodes-later w universe nodes target (timer crash cut) base))
-      (l/rw [(<- is-target)] :at addressed)
-      (l/have mv (ms/dyn-moving? universe nodes (l/result w (s/step-nodes nodes target (timer crash cut) false))
-                                 x (timer crash cut))
-        := [distinct base base2 x-in addressed not-quiet moved later])
-      (l/have inv2 (ms/dyn-inv? universe init (+ cap 1)
-                                (l/result w (s/step-nodes nodes target (timer crash cut) false))
-                                (cm/ghost-after G (es/handled-state (:disk x) (timer crash cut))
-                                  (ms/dyn-L-after L G (:disk x) (timer crash cut) (:id (:disk x))))
-                                (ms/dyn-lid-after lid (es/handled-state (:disk x) (timer crash cut)))
-                                (ms/dyn-L-after L G (:disk x) (timer crash cut)))
-        := (ms/dyn-mv-inv universe init cap nodes _ x _ G _ lid _ L _ valid mv small inv
-             (fn [_] rfl) (fn [_] rfl) (fn [_] rfl)))
-      (l/have logs (l/forall [id :i32] (= (ms/dyn-L-after L G (:disk x) (timer crash cut) id) (L id)))
-        :by [(l/intro id) (l/simp [ms/dyn-L-after ms/dyn-full-step timer])])
-      (l/have x-id (= (:id (es/handled-state (:disk x) (timer crash cut))) (:id (:disk x)))
-        :by [(l/simp [es/handled-state timer start-election-id])])
-      (l/have short (l/forall [y :in nodes] (<= (l/len (L (:id (:disk y)))) (+ cap 1)))
-        := (fn [y y-in] (And/left (And/right (snaps y y-in)))))
-      (l/obtain [base3 ghosts3 led leaders chains snaps3 peers sent snap-sent acks
-                 kept3 complete granted asked matched commits terms] := inv2)
-      (l/refine [_ _ _ [base3 ?_ led leaders chains ?_ peers sent snap-sent acks
-                        kept3 complete granted asked matched commits terms]])
-      [(l/refine [(And/left ghosts3) (fn [u] ?_)])
-       (l/obtain [contiguous _ low rising configs] := ((And/right ghosts3) u))
-       (l/refine [contiguous ?_ low rising configs])
-       (l/unfold cm/ghost-after)
-       l/split
-       [(l/rw [logs]) (l/exact (short x x-in))]
-       [(l/exact (And/left (And/right ((And/right ghosts) u))))]]
-      [(l/intro y y-in)
-       (l/obtain [contiguous _ rest] := (snaps3 y y-in))
-       (l/refine [contiguous ?_ rest])
-       (l/rw [logs])
-       (l/obtain (or [stayed _] [disk _ _]) := ((And/left moved) y y-in))
-       [(l/exact (short y stayed))]
-       [(l/rw [disk x-id]) (l/exact (short x x-in))]]]}))
-
-(l/deflemma timed-out-node-none
-  "No time."
-  [[n Node] [target :i32]]
-  (l/given [ok (cs/node-inv? n)]
-    (= (timed-out-node n target 0) n)
-    {:proof
-     [(l/obtain [synced _] := ok)
-      (l/obtain [mem disk sent] := n)
-      (l/simp :only [] :at synced)
-      (l/subst synced)
-      (l/unfold timed-out-node timed-out node-with)
-      (l/simp)]}))
-
-(l/deflemma timed-out-nodes-inv
-  "The cluster keeps its invariant while the timer of a member that follows fires
-  and the node crashes, any number of times."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [target :i32]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
-            follower (l/forall [n :in nodes]
-                       (l/implies (= (:id (:mem n)) target)
-                         (and (= (:role (:mem n)) :follower)
-                              (= (core/member? (:peers (:mem n)) (:id (:mem n))) true))))]
-    (l/forall [[times :nat] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
-      (l/given [inv (ms/dyn-inv? universe init cap nodes G lid L)]
-        (l/exists [G2 [:fn :nat [:vec Entry]] lid2 [:fn :nat :i32] L2 [:fn :i32 [:vec Entry]]]
-          (ms/dyn-inv? universe init cap (map (fn [n] (timed-out-node n target times)) nodes) G2 lid2 L2))))
-    {:proof
-     [(l/induction times :ih ih
-        0
-        [(l/have same (= (map (fn [n] (timed-out-node n target 0)) nodes) (map (fn [n] n) nodes))
-           := (List/map-congr-left
-                (fn [n n-in] (timed-out-node-none n target (And/left ((And/right (And/left inv)) n n-in))))))
-         (l/have none (= (map (fn [n] (timed-out-node n target 0)) nodes) nodes)
-           := (Eq/trans same (by (l/simp))))
-         (l/rw [none])
-         (l/exact [G lid L inv])]
-        (inc k)
-        [(l/obtain [G2 lid2 L2 inv2] := ih)
-         (l/obtain [G3 lid3 L3 inv3]
-           := (timer-keeps-inv w universe init cap _ target true 1 distinct valid small G2 lid2 L2 inv2))
-         (l/have inv4 := (ms/restart-dyn-inv universe init cap _ target true G3 lid3 L3 inv3))
-         (l/rw [step-nodes-stepped restart-nodes-after List/map-map List/map-map] :at inv4)
-         (l/have same (= (map (fn [n] (restarted-after (stepped (timed-out-node n target k) target (timer true 1))
-                                                       target true)) nodes)
-                         (map (fn [n] (timed-out-node n target (+ k 1))) nodes))
-           := (List/map-congr-left (fn [n n-in] (timed-out-node-again n target k (follower n n-in)))))
-         (l/rw [(<- same)])
-         (l/exact [G3 lid3 L3 inv4])])]}))
-
-;; ---------------------------------------------------------------------------
-;; The program's step in the plain cluster.
-;; ---------------------------------------------------------------------------
-
 (l/defspec real-stepped
   "Node `n` after the node `target` took a step of the program."
   [[n Node] [target :i32] [step Step]] Node
   (if (= (:id (:mem n)) target)
     (settled n step (real-events (:mem n) step) (real-state (:mem n) step))
     n))
-
-(l/defprop timeout-now?
-  "The step delivers a TimeoutNow."
-  [[step Step]]
-  (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now)))
 
 (l/deflemma real-step-and-restart
   "The nodes after a step of the program."
@@ -678,17 +601,165 @@
         (l/simp [mine (real-step-settled v n step known)])
         (l/simp [mine]))]}))
 
-(l/deflemma plain-restarted
-  "A restart sends nothing."
-  [[n Node] [target :i32] [crash :bool]]
-  (= (plain (restarted-after n target crash)) (restarted-after (plain n) target crash))
+(l/defprop sends-base?
+  "Every message that the events send is a base message."
+  [[events [:vec WorldEvent]]]
+  (l/forall [e :in events]
+    (l/implies (= (:kind e) :send) (l/forall [msg :in (:msgs e)] (base-msg? msg)))))
+
+(l/deflemma step-sends-base
+  "The steps of raft.proof.crash send only base messages."
+  [[st RaftState] [step Step]]
+  (sends-base? (cm/step-events st step))
   {:proof
-   [(l/unfold restarted-after c/restart-crashed)
-    (l/if [mine (= (:id (:mem n)) target)]
-      (l/if [crashed (= crash true)]
-        (l/simp [mine crashed plain c/restart-node])
-        (l/simp [mine crashed plain]))
-      (l/simp [mine plain]))]})
+   [(l/intro e e-in send msg msg-in)
+    (l/unfold base-msg?)
+    (l/obtain (or [_ [room same]] [_ _ same] [_ _ same] [_ _ same] [_ _ same] [_ _ same])
+      := (cm/out-cases st step msg [e e-in send msg-in]))
+    [(l/rw [same]) (l/simp [cluster/append-msg core/append-request])]
+    [(l/rw [same]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])]
+    [(l/rw [same]) (l/simp [cluster/request-vote-msg core/vote-request])]
+    [(l/rw [same]) (l/simp [core/handle-request-vote core/reply-vote])]
+    [(l/have answer := (And/left (cs/append-entries-reply-shape st (:msg step))))
+     (l/rw [(<- same)] :at answer) (l/simp [answer])]
+    [(l/have answer := (And/left (cs/install-snapshot-reply-shape st (:msg step))))
+     (l/rw [(<- same)] :at answer) (l/simp [answer])]]})
+
+(l/deflemma beside-itself
+  [[n Node]]
+  (beside? n n)
+  {:proof [(l/exact [rfl rfl (fn [_ msg-in _] msg-in)])]})
+
+(l/deflemma all-beside-trans
+  "Clusters that are beside each other."
+  [[as [:vec Node]] [bs [:vec Node]] [cs [:vec Node]]]
+  (l/given [ab (all-beside? as bs) bc (all-beside? bs cs)]
+    (all-beside? as cs)
+    {:proof
+     [(l/obtain [size each] := ab)
+      (l/obtain [size2 each2] := bc)
+      (l/exact [(Eq/trans size size2)
+                (fn [i small] (beside-trans _ _ _ (each i (by l/omega)) (each2 i small)))])]}))
+
+(l/deflemma all-beside-themselves
+  [[nodes [:vec Node]]]
+  (all-beside? nodes nodes)
+  {:proof [(l/exact [rfl (fn [i _] (beside-itself _))])]})
+
+;; ---------------------------------------------------------------------------
+;; What holds after every step
+;; ---------------------------------------------------------------------------
+
+(l/defprop only-node-msgs?
+  "Every message on the network is one that some node sends."
+  [[nodes [:vec Node]]]
+  (l/forall [n :in nodes] (l/forall [msg :in (:sent n)] (node-msg? msg))))
+
+(l/defprop committed?
+  "The entries of `history` are committed, and so they stay."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]]
+   [history [:vec Entry]]]
+  (l/exists [t :nat xs [:vec Entry] c :i32]
+    (and (ms/dyn-commit-ok? init nodes G lid t xs c)
+         (= history (List/drop 1 (List/take (+ (l/nat (l/int c)) 1) xs))))))
+
+(l/defprop ordinary?
+  "The invariant of raft.proof.membership-safety, for some logs and leaders of the terms,
+  by which `history` is committed."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/exists [G [:fn :nat [:vec Entry]] lid [:fn :nat :i32] L [:fn :i32 [:vec Entry]]]
+    (and (ms/dyn-inv? universe init cap nodes G lid L)
+         (committed? init nodes G lid history))))
+
+(l/defprop inv?
+  "It holds for a cluster beside this one."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/exists [ms [:vec Node]]
+    (and (all-beside? ms nodes) (ordinary? universe init cap ms history))))
+
+(l/deflemma ordinary-later
+  "It allows for longer logs."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (ordinary? universe init cap nodes history)]
+    (ordinary? universe init (+ cap 1) nodes history)
+    {:proof
+     [(l/obtain [G lid L kept fixed] := inv)
+      (l/exact [G lid L (ms/dyn-inv-cap-mono universe init cap _ G lid L kept) fixed])]}))
+
+(l/deflemma inv-later
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
+    (inv? universe init (+ cap 1) nodes history)
+    {:proof
+     [(l/obtain [ms near kept] := inv)
+      (l/exact [ms near (ordinary-later universe init cap ms history kept)])]}))
+
+(l/deflemma ordinary-restarted
+  "A restart keeps it."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [target :i32] [crash :bool]]
+  (l/given [inv (ordinary? universe init cap nodes history)]
+    (ordinary? universe init cap (map (fn [n] (restarted-after n target crash)) nodes) history)
+    {:proof
+     [(l/obtain [G lid L kept [t xs c ok same]] := inv)
+      (l/rw [(<- (restart-nodes-after nodes target crash))])
+      (l/exact [G lid L (ms/restart-dyn-inv universe init cap _ target crash G lid L kept)
+                [t xs c (ms/restart-dyn-commit-ok init nodes target crash G lid t xs c ok) same]])]}))
+
+(l/deflemma ordinary-step
+  "A step of raft.proof.membership keeps it."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [target :i32] [step Step]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
+            addressed (ms/dyn-addressed? (s/network nodes) target step)
+            inv (ordinary? universe init cap nodes history)]
+    (ordinary? universe init (+ cap 1)
+               (map (fn [n] (restarted-after (stepped n target step) target (:crash step))) nodes) history)
+    {:proof
+     [(l/obtain [G lid L kept [t xs c ok same]] := inv)
+      (l/obtain [G2 lid2 L2 [kept2 stays]]
+        := (ms/dyn-step-nodes-inv w universe init cap _ target step distinct valid small addressed G lid L kept))
+      (l/rw [step-nodes-stepped] :at [kept2 stays])
+      (l/have again := (ordinary-restarted universe init _ _ history target (:crash step)
+                         [G2 lid2 L2 kept2 [t xs c (stays t xs c ok) same]]))
+      (l/simp :only [List/map-map] :at again)
+      (l/exact again)]}))
+
+(l/deflemma nodes-synced
+  "The nodes are synced."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
+    (l/forall [n :in nodes] (synced? n))
+    {:proof
+     [(l/intro n n-in)
+      (l/obtain [ms near [G lid L [[_ all-ok] _] _]] := inv)
+      (l/obtain [m m-in [mem disk _]] := (the-one-beside ms nodes n near n-in))
+      (l/unfold synced?)
+      (l/rw [(<- mem) (<- disk)])
+      (l/exact (And/left (And/left (all-ok m m-in))))]}))
+
+(l/deflemma nodes-ids
+  "The nodes are those of `universe`."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
+    (= (map (fn [n] (:id (:mem n))) nodes) universe)
+    {:proof
+     [(l/obtain [ms near [G lid L [[same _] _] _]] := inv)
+      (l/have alike (= (map (fn [n] (:id (:mem n))) ms) (map (fn [n] (:id (:mem n))) nodes))
+        :by [(l/have there (= (map (fn [n] (:id (:mem n))) (map bare ms)) (map (fn [n] (:id (:mem n))) (map bare nodes)))
+               :by [(l/rw [(bare-beside ms nodes near)])])
+             (l/simp [List/map-map bare] :at there)
+             (l/exact there)])
+      (l/exact (Eq/trans (Eq/symm alike) same))]}))
+
+;; ---------------------------------------------------------------------------
+;; What a step of the program is there
+;; ---------------------------------------------------------------------------
+
+(l/defprop timeout-now?
+  "The step delivers a TimeoutNow."
+  [[step Step]]
+  (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now)))
 
 (l/defprop acts-as?
   "What the node `target` does in `step` is `step2` of raft.proof.crash."
@@ -701,142 +772,573 @@
                 (= (real-state (:mem n) step) (es/handled-state (:mem n) step2)))))))
 
 (l/deflemma acts-as-itself
-  "Any step but a hand-over, a promotion or a TimeoutNow is the same step there."
+  "Most steps are the same step there."
   [[nodes [:vec Node]] [target :i32] [step Step]]
   (l/given [stays (not= (:kind step) :transfer) same (not= (:kind step) :promote)
+            single (not= (:kind step) :submit-batch)
             other (not (timeout-now? step))]
     (acts-as? nodes target step step)
     {:proof
      [(l/unfold timeout-now? :at other)
       (l/refine [rfl rfl (fn [n _ _] ?_)])
       (l/unfold real-events real-state)
-      (l/simp [stays same other])]}))
+      (l/simp [stays same single other])]}))
 
-(l/deflemma plain-ordinary
-  "Such a step is that step in the plain cluster."
-  [[nodes [:vec Node]] [n Node] [target :i32] [step Step] [step2 Step]]
-  (l/given [as (acts-as? nodes target step step2) n-in (l/in? n nodes)]
-    (= (plain (real-stepped n target step)) (stepped (plain n) target step2))
+(l/deflemma acts-as-the-timer
+  "A TimeoutNow that is accepted is the timer there."
+  [[nodes [:vec Node]] [target :i32] [step Step]]
+  (l/given [now (timeout-now? step)
+            accepted (l/forall [n :in nodes]
+                       (l/implies (= (:id (:mem n)) target)
+                         (= (ops/timeout-now-accepted? (:mem n) (:msg step)) true)))]
+    (acts-as? nodes target step (timer (:crash step) (:cut step) (:rooms step)))
+    {:proof
+     [(l/obtain [deliver type] := now)
+      (l/refine [rfl rfl (fn [n n-in mine] ?_)])
+      (l/unfold real-events real-state)
+      (l/simp [deliver type (accepted n n-in mine)])]}))
+
+(l/deflemma acts-beside
+  "Two nodes that are beside each other stay so when they do the same."
+  [[nodes [:vec Node]] [m Node] [n Node] [target :i32] [step Step] [step2 Step]]
+  (l/given [as (acts-as? nodes target step step2) n-in (l/in? n nodes) near (beside? m n)]
+    (beside? (restarted-after (stepped m target step2) target (:crash step2))
+             (restarted-after (real-stepped n target step) target (:crash step)))
     {:proof
      [(l/obtain [crash cut does] := as)
-      (l/unfold real-stepped stepped)
+      (l/rw [crash])
+      (l/apply beside-restarted)
+      (l/unfold stepped real-stepped)
+      (l/rw [(And/left near)])
       (l/if [mine (= (:id (:mem n)) target)]
         [(l/obtain [events state] := (does n n-in mine))
-         (l/have mine2 (= (:id (:mem (plain n))) target) :by [(l/simp [plain mine])])
-         (l/rw [(if-holds mine) (if-holds mine2) events state
-                (plain-settled n step _ _ (step-sends-base (:mem n) step2))])
-         (l/unfold settled)
-         (l/rw [crash cut])
-         (l/simp [plain])]
-        (l/simp [mine plain]))]}))
+         (l/rw [(if-holds mine) (if-holds mine) events state])
+         (l/exact (beside-settled m n step2 step _ _ near crash cut))]
+        [(l/rw [(if-fails mine) (if-fails mine)])
+         (l/exact near)])]}))
 
-(l/deflemma plain-transfer
-  "A hand-over changes nothing in the plain cluster."
+(l/deflemma acting-inv
+  "A step that is one of raft.proof.crash there keeps the invariant."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [target :i32] [step Step] [step2 Step]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
+            known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
+            as (acts-as? nodes target step step2)
+            addressed (l/forall [net [:vec Message]]
+                        (l/implies (sent-too? (s/network nodes) net) (ms/dyn-addressed? net target step2)))
+            inv (inv? universe init cap nodes history)]
+    (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history)
+    {:proof
+     [(l/obtain [ms near kept] := inv)
+      (l/rw [(real-step-and-restart w nodes target step known)])
+      (l/exact [_ (all-beside-mapped ms nodes _ _ near
+                    (fn [m _ n n-in one] (acts-beside nodes m n target step step2 as n-in one)))
+                (ordinary-step w universe init cap ms history target step2 distinct valid small
+                  (addressed _ (sent-beside ms nodes near)) kept)])]}))
+
+(l/defprop still?
+  "The step of the program changes nothing for a node beside `n`."
+  [[n Node] [target :i32] [step Step]]
+  (l/forall [m Node] (l/implies (beside? m n) (beside? m (real-stepped n target step)))))
+
+(l/defprop only-hands-over?
+  "The step changes nothing for `n`, which sends at most a TimeoutNow."
+  [[n Node] [step Step]]
+  (and (quiet? (real-events (:mem n) step))
+       (= (real-state (:mem n) step) (:mem n))))
+
+(l/deflemma quiet-is-still
+  "So it is when nothing but a TimeoutNow is sent."
+  [[n Node] [target :i32] [step Step]]
+  (l/given [synced (synced? n)
+            quiet (l/implies (= (:id (:mem n)) target) (only-hands-over? n step))]
+    (still? n target step)
+    {:proof
+     [(l/intro m near)
+      (l/unfold real-stepped)
+      (l/if [mine (= (:id (:mem n)) target)]
+        [(l/obtain [quietly stays] := (quiet mine))
+         (l/rw [(if-holds mine) stays])
+         (l/exact (beside-quiet m n step _ near synced quietly))]
+        [(l/rw [(if-fails mine)])
+         (l/exact near)])]}))
+
+(l/deflemma still-step-inv
+  "Such a step keeps the invariant."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [target :i32] [step Step]]
+  (l/given [known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
+            still (l/forall [n :in nodes] (still? n target step))
+            inv (inv? universe init cap nodes history)]
+    (inv? universe init cap (l/result w (n/step-and-restart nodes target step)) history)
+    {:proof
+     [(l/obtain [ms near kept] := inv)
+      (l/rw [(real-step-and-restart w nodes target step known)])
+      (l/exact [_ (all-beside-mapped ms nodes _ _ near
+                    (fn [m _ n n-in one] (beside-restarted _ _ target (:crash step) (still n n-in m one))))
+                (ordinary-restarted universe init cap ms history target (:crash step) kept)])]}))
+
+(l/defprop only-node?
+  "`x` is the only node with id `target`."
+  [[nodes [:vec Node]] [target :i32] [x Node]]
+  (l/forall [n :in nodes] (l/implies (= (:id (:mem n)) target) (= n x))))
+
+(l/deflemma only-node-of
+  "The nodes have different ids."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [target :i32] [x Node]]
+  (l/given [distinct (l/nodup? universe)
+            inv (inv? universe init cap nodes history)
+            x-in (l/in? x nodes) is-target (= (:id (:mem x)) target)]
+    (only-node? nodes target x)
+    {:proof
+     [(l/have ids := (nodes-ids universe init cap nodes history inv))
+      (l/intro n n-in mine)
+      (l/exact (ss/node-of-id nodes n x (by (l/rw [ids]) (l/exact distinct)) n-in x-in
+                              (Eq/trans mine (Eq/symm is-target))))]}))
+
+(l/deflemma timeout-now-step-inv
+  "A TimeoutNow keeps the invariant."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [target :i32] [step Step]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
+            known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
+            now (timeout-now? step)
+            inv (inv? universe init cap nodes history)]
+    (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history)
+    {:proof
+     [(l/if [does (l/exists [x :in nodes]
+                    (and (= (:id (:mem x)) target)
+                         (= (ops/timeout-now-accepted? (:mem x) (:msg step)) true)))]
+        [(l/obtain [x x-in is-target accepted] := does)
+         (l/have only := (only-node-of universe init cap nodes history target x distinct inv x-in is-target))
+         (l/refine (acting-inv w universe init cap nodes history target step _ distinct valid small known
+                     (acts-as-the-timer nodes target step now (fn [n n-in mine] ?_)) (fn [_ _] ?_) inv))
+         [(l/rw [(only n n-in mine)]) (l/exact accepted)]
+         [(l/simp [ms/dyn-addressed? timer])]]
+        [(l/have synced := (nodes-synced universe init cap nodes history inv))
+         (l/apply (inv-later universe init cap _ history))
+         (l/refine (still-step-inv w universe init cap nodes history target step known ?_ inv))
+         (l/intro n n-in)
+         (l/obtain [deliver type] := now)
+         (l/have ignored (l/implies (= (:id (:mem n)) target)
+                           (= (ops/timeout-now-accepted? (:mem n) (:msg step)) false))
+           := (fn [mine]
+                (by (l/if [accepted (= (ops/timeout-now-accepted? (:mem n) (:msg step)) true)]
+                      (l/exact (absurd [n n-in mine accepted] does))
+                      [(l/simp :at accepted) (l/exact accepted)]))))
+         (l/refine (quiet-is-still n target step (synced n n-in) (fn [mine] [?_ ?_])))
+         [(l/simp [real-events deliver type (ignored mine) quiet?])]
+         [(l/simp [real-state deliver type (ignored mine)])]])]}))
+
+(l/deflemma transfer-is-still
+  "A hand-over only sends a TimeoutNow."
   [[n Node] [target :i32] [step Step]]
   (l/given [synced (synced? n) transfer (= (:kind step) :transfer)]
-    (= (plain (real-stepped n target step)) (plain n))
+    (still? n target step)
+    {:proof
+     [(l/refine (quiet-is-still n target step synced (fn [_] [?_ ?_])))
+      [(l/if [can (= (ops/can-transfer-leadership? (:mem n) (:peer step)) true)]
+         (l/simp [real-events transfer can quiet? ops/timeout-now-msg])
+         (l/simp [real-events transfer can quiet?]))]
+      [(l/simp [real-state transfer])]]}))
+
+(l/deflemma promotion-inv
+  "Asking a node to make a learner a member keeps the invariant."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [target :i32] [step Step]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
+            promote (= (:kind step) :promote)
+            inv (inv? universe init cap nodes history)]
+    (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history)
+    {:proof
+     [(l/have known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
+        := (fn [is] (by (l/simp [promote] :at is))))
+      (l/if [does (l/exists [x :in nodes]
+                    (and (= (:id (:mem x)) target)
+                         (= (ops/can-promote-learner? (:mem x) (:learners step) (:peer step)) true)))]
+        [(l/obtain [x x-in is-target can] := does)
+         (l/have only := (only-node-of universe init cap nodes history target x distinct inv x-in is-target))
+         (l/refine (acting-inv w universe init cap nodes history target step (promotion step) distinct valid small
+                     known [rfl rfl (fn [n n-in mine] ?_)] (fn [_ _] ?_) inv))
+         [(l/rw [(only n n-in mine)])
+          (l/simp [real-events real-state promote can])]
+         [(l/simp [ms/dyn-addressed? promotion])]]
+        [(l/have synced := (nodes-synced universe init cap nodes history inv))
+         (l/apply (inv-later universe init cap _ history))
+         (l/refine (still-step-inv w universe init cap nodes history target step known ?_ inv))
+         (l/intro n n-in)
+         (l/have cannot (l/implies (= (:id (:mem n)) target)
+                          (not= (ops/can-promote-learner? (:mem n) (:learners step) (:peer step)) true))
+           := (fn [mine can] (does [n n-in mine can])))
+         (l/refine (quiet-is-still n target step (synced n n-in) (fn [mine] [?_ ?_])))
+         [(l/simp [real-events promote (cannot mine) quiet?])]
+         [(l/simp [real-state promote (cannot mine)])]])]}))
+
+;; ---------------------------------------------------------------------------
+;; A batch of commands: there the leader takes one after the other
+;; ---------------------------------------------------------------------------
+
+(l/defspec single
+  "The step that takes only `command`."
+  [[step Step] [command :any] [crash :bool]] Step
+  (assoc step :kind :submit :command command :crash crash))
+
+(l/defspec batch-stepped
+  "Node `m` after the node `target` took these commands at once."
+  [[m Node] [target :i32] [step Step] [commands [:vec :any]]] Node
+  (restarted-after
+   (if (and (= (:id (:mem m)) target) (= (:role (:mem m)) :leader))
+     (settled m step (batch-events (:mem m) commands (:rooms step)) (core/append-commands (:mem m) commands))
+     m)
+   target (:crash step)))
+
+(l/deflemma settled-nothing
+  "Nothing happens to a node without events."
+  [[n Node] [step Step] [events [:vec WorldEvent]]]
+  (l/given [synced (synced? n) none (= (l/len events) 0)]
+    (= (settled n step events (:mem n)) n)
     {:proof
      [(l/obtain [mem disk sent] := n)
       (l/unfold synced? :at synced)
       (l/simp :only [] :at synced)
       (l/subst synced)
-      (l/unfold real-stepped real-events real-state settled)
-      (l/simp [transfer])
-      (l/if [mine (= (:id mem) target)]
-        [(l/simp [mine])
-         (l/if [can (= (ops/can-transfer-leadership? mem (:peer step)) true)]
-           (l/if [crash (= (:crash step) true)]
-             (l/if [first (= (:cut step) 0)]
-               (l/simp [can crash first plain])
-               [(l/obtain [k cut] := (Nat/nonzero-is-inc first))
-                (l/simp [can crash cut plain kept c/disk-step c/sent-step ops/timeout-now-msg])])
-             (l/simp [can crash plain kept c/disk-step c/sent-step ops/timeout-now-msg]))
-           (l/simp [can plain]))]
-        (l/simp [mine plain]))]}))
+      (l/rw [(Iff/forward List/length-eq-zero-iff none)])
+      (l/unfold settled)
+      (l/then l/split (l/simp))]}))
 
-(l/deflemma plain-ignored
-  "So does a TimeoutNow that isn't accepted, or a crash before anything is saved."
-  [[n Node] [target :i32] [step Step]]
-  (l/given [synced (synced? n)
-            now (timeout-now? step)
-            nothing (l/implies (= (:id (:mem n)) target)
-                      (or (= (ops/timeout-now-accepted? (:mem n) (:msg step)) false)
-                          (and (= (:crash step) true) (= (:cut step) 0))))]
-    (= (plain (real-stepped n target step)) (plain n))
+(l/deflemma single-stepped
+  "The step that takes one command."
+  [[m Node] [target :i32] [step Step] [command :any] [crash :bool]]
+  (l/given [synced (synced? m)]
+    (= (stepped m target (single step command crash))
+       (if (and (= (:id (:mem m)) target) (= (:role (:mem m)) :leader))
+         (settled m (single step command crash) (batch-events (:mem m) [command] (:rooms step))
+                  (core/append-commands (:mem m) [command]))
+         m))
     {:proof
-     [(l/obtain [deliver type] := now)
-      (l/unfold real-stepped)
-      (l/if [mine (= (:id (:mem n)) target)]
-        [(l/rw [(if-holds mine)])
-         (l/obtain (or ignored [crash first]) := (nothing mine))
-         [(l/have none (= (real-events (:mem n) step) [])
-            :by [(l/simp [real-events deliver type ignored])])
-          (l/have stays (= (real-state (:mem n) step) (:mem n))
-            :by [(l/simp [real-state deliver type ignored])])
-          (l/rw [stays (settled-nothing n step _ synced (by (l/rw [none]) (l/simp)))])]
-         [(l/rw [(settled-too-early n step _ _ synced crash first)])]]
-        (l/rw [(if-fails mine)]))]}))
+     [(l/unfold stepped)
+      (l/if [mine (= (:id (:mem m)) target)]
+        (l/if [leads (= (:role (:mem m)) :leader)]
+          [(l/have events (= (cm/step-events (:mem m) (single step command crash))
+                             (batch-events (:mem m) [command] (:rooms step)))
+             :by [(l/simp [cm/step-events es/handled-state batch-events single leads core/append-commands])])
+           (l/have state (= (es/handled-state (:mem m) (single step command crash))
+                            (core/append-commands (:mem m) [command]))
+             :by [(l/simp [es/handled-state single leads core/append-commands])])
+           (l/rw [(if-holds mine) (if-holds [mine leads]) events state])]
+          [(l/have events (= (cm/step-events (:mem m) (single step command crash)) [])
+             :by [(l/simp [cm/step-events single leads])])
+           (l/have state (= (es/handled-state (:mem m) (single step command crash)) (:mem m))
+             :by [(l/simp [es/handled-state single leads])])
+           (l/rw [(if-holds mine) (if-fails (fn [both] (leads (And/right both)))) state
+                  (settled-nothing m _ _ synced (by (l/rw [events]) (l/simp)))])])
+        (l/rw [(if-fails mine) (if-fails (fn [both] (mine (And/left both))))]))]}))
 
-(l/deflemma plain-accepted
-  "A TimeoutNow that is accepted, and saved, is a timer in the plain cluster, once
-  the node has timed out until it had the leader's term."
-  [[n Node] [target :i32] [step Step]]
-  (l/given [now (timeout-now? step)
-            accepted (l/implies (= (:id (:mem n)) target)
-                       (= (ops/timeout-now-accepted? (:mem n) (:msg step)) true))
-            saved (not (and (= (:crash step) true) (= (:cut step) 0)))]
-    (= (plain (real-stepped n target step))
-       (stepped (timed-out-node (plain n) target (- (:term (:msg step)) (:current-term (:mem n))))
-                target (timer (:crash step) (:cut step))))
+(l/deflemma one-alone
+  "A batch of one command."
+  [[m Node] [target :i32] [step Step] [command :any]]
+  (l/given [synced (synced? m)]
+    (= (restarted-after (stepped m target (single step command (:crash step))) target (:crash step))
+       (batch-stepped m target step [command]))
     {:proof
-     [(l/obtain [deliver type] := now)
-      (l/unfold real-stepped stepped timed-out-node)
-      (l/if [mine (= (:id (:mem n)) target)]
-        [(l/have yes := (accepted mine))
-         (l/obtain [follower member _] := (accepted-timeout-now (:mem n) (:msg step) yes))
-         (l/obtain [id peers role _] := (timed-out-keeps (:mem n) (- (:term (:msg step)) (:current-term (:mem n))) follower))
-         (l/obtain [state [rest events]]
-           := (timer-events (timed-out (:mem n) (- (:term (:msg step)) (:current-term (:mem n))))
-                            (:crash step) (:cut step) role (by (l/rw [peers id]) (l/exact member))))
-         (l/have mine2 (= (:id (:mem (plain n))) target) :by [(l/simp [plain mine])])
-         (l/have mine3 (= (:id (timed-out (:mem n) (- (:term (:msg step)) (:current-term (:mem n))))) target)
-           := (Eq/trans id mine))
-         (l/have does (= (real-events (:mem n) step)
-                         (cm/step-events (timed-out (:mem n) (- (:term (:msg step)) (:current-term (:mem n))))
-                                         (timer (:crash step) (:cut step))))
-           :by [(l/simp [real-events deliver type yes])])
-         (l/have ends (= (real-state (:mem n) step)
-                         (es/handled-state (timed-out (:mem n) (- (:term (:msg step)) (:current-term (:mem n))))
-                                           (timer (:crash step) (:cut step))))
-           :by [(l/simp [real-state deliver type yes])])
-         (l/rw [(if-holds mine) (if-holds mine2) does ends
-                (plain-settled n step _ _ (step-sends-base _ _))])
-         (l/simp :only [node-with plain mine3 ite-true])
+     [(l/rw [(single-stepped m target step command (:crash step) synced)])
+      (l/unfold batch-stepped)
+      (l/if [crashed (= (:crash step) true)]
+        (l/simp [settled single crashed])
+        (l/simp [settled single crashed]))]}))
+
+(l/deflemma appended-keeps
+  "A leader stays one when it takes a command."
+  [[st RaftState] [command :any]]
+  (and (= (:id (core/append-command st command)) (:id st))
+       (= (:role (core/append-command st command)) (:role st)))
+  {:proof [(l/simp [core/append-command core/advance-commit core/advance-commit-to])]})
+
+(l/deflemma only-sends-write-nothing
+  [[events [:vec WorldEvent]] [st RaftState]]
+  (l/given [all (l/forall [e :in events] (= (:kind e) :send))]
+    (= (reduce c/disk-step st events) st)
+    {:proof
+     [(l/induction events :ih ih
+        [] (l/simp)
+        [e & es]
+        [(l/have one (= (c/disk-step st e) st) :by [(l/simp [c/disk-step (all e List/first-is-in)])])
+         (l/simp :only [List/foldl])
+         (l/rw [one])
+         (l/exact (ih (fn [e2 e2-in] (all e2 (List/in-rest _ e2-in)))))])]}))
+
+(l/deflemma sends-write-nothing
+  "What a leader sends writes nothing."
+  [[srv Server] [s RaftState] [rooms [:map :i32 :i64]] [st RaftState]]
+  (= (reduce c/disk-step st (cs/append-sends srv s [] rooms)) st)
+  {:proof
+   [(l/apply only-sends-write-nothing)
+    (l/intro e e-in)
+    (l/obtain [p room other sent] := (cs/append-sends-from srv s [] rooms e e-in))
+    (l/rw [sent])
+    (l/simp [cs/send-event])]})
+
+(l/deflemma one-then-the-rest
+  "Taking one command, and then the others at once, sends at least what taking all at once
+  does, and leaves the same. That is when a crash comes after the first write."
+  [[m Node] [target :i32] [step Step] [command :any] [next :any] [more [:vec :any]]]
+  (l/given [synced (synced? m) wrote (l/implies (= (:crash step) true) (< 0 (:cut step)))]
+    (beside? (batch-stepped (restarted-after (stepped m target (single step command false)) target false)
+                            target step (cons next more))
+             (batch-stepped m target step (cons command (cons next more))))
+    {:proof
+     [(l/rw [(single-stepped m target step command false synced)])
+      (l/if [does (and (= (:id (:mem m)) target) (= (:role (:mem m)) :leader))]
+        [(l/obtain [mine leads] := does)
+         (l/have state (= (core/append-commands (core/append-command (:mem m) command) (cons next more))
+                          (core/append-commands (:mem m) (cons command (cons next more))))
+           :by [(l/simp [core/append-commands])])
+         (l/obtain [same-id same-role] := (appended-keeps (:mem m) command))
+         (l/have events (= (batch-events (core/append-command (:mem m) command) (cons next more) (:rooms step))
+                           (batch-events (:mem m) (cons command (cons next more)) (:rooms step)))
+           :by [(l/unfold batch-events)
+                (l/rw [state same-id])
+                (l/simp [cs/append-sends cs/sends-to cs/not-members cs/send-event w/model-server same-id])])
+         (l/have first (= (restarted-after (settled m (single step command false)
+                                                    (batch-events (:mem m) [command] (:rooms step))
+                                                    (core/append-commands (:mem m) [command])) target false)
+                          {:mem (core/append-command (:mem m) command)
+                           :disk (core/append-command (:mem m) command)
+                           :sent (reduce c/sent-step (:sent m) (batch-events (:mem m) [command] (:rooms step)))})
+           :by [(l/unfold restarted-after c/restart-crashed)
+                (l/simp [settled single batch-events core/append-commands c/disk-step sends-write-nothing])])
+         (l/rw [(if-holds [mine leads]) first])
+         (l/unfold batch-stepped)
+         (l/apply beside-restarted)
+         (l/have both (and (= (:id (core/append-command (:mem m) command)) target)
+                           (= (:role (core/append-command (:mem m) command)) :leader))
+           := [(by (l/rw [same-id]) (l/exact mine)) (by (l/rw [same-role]) (l/exact leads))])
+         (l/rw [(if-holds both) (if-holds [mine leads])])
+         (l/simp :only [])
          (l/rw [events state])
-         (l/exact (settled-saves-first (:mem n) (:disk n) _ _ (kept (:sent n)) step _ _ rest saved))]
-        [(l/have not-mine (not= (:id (:mem (plain n))) target) :by [(l/simp [plain mine])])
-         (l/rw [(if-fails mine) (if-fails not-mine) (if-fails not-mine)])])]}))
+         (l/have too (sent-too? (:sent m) (reduce c/sent-step (:sent m) (batch-events (:mem m) [command] (:rooms step))))
+           := (fn [msg msg-in _] (sent-stays _ _ _ msg-in)))
+         (l/unfold settled)
+         (l/if [crashed (= (:crash step) true)]
+           [(l/have positive (not= (:cut step) 0) := (by (l/have some := (wrote crashed)) l/omega))
+            (l/obtain [k is-cut] := (Nat/nonzero-is-inc positive))
+            (l/rw [(if-holds crashed) (if-holds crashed) is-cut])
+            (l/have disk (= (reduce c/disk-step (core/append-command (:mem m) command)
+                                    (List/take (+ k 1) (batch-events (:mem m) (cons command (cons next more)) (:rooms step))))
+                            (reduce c/disk-step (:disk m)
+                                    (List/take (+ k 1) (batch-events (:mem m) (cons command (cons next more)) (:rooms step)))))
+              :by [(l/simp [batch-events c/disk-step])])
+            (l/exact [disk disk (sends-too _ _ _ too)])]
+           [(l/rw [(if-fails crashed) (if-fails crashed)])
+            (l/refine [rfl ?_ (sends-too _ _ _ too)])
+            (l/simp [batch-events c/disk-step])])]
+        [(l/rw [(if-fails does)])
+         (l/have same (= (restarted-after m target false) m)
+           :by [(l/simp [restarted-after c/restart-crashed])])
+         (l/rw [same])
+         (l/unfold batch-stepped)
+         (l/rw [(if-fails does) (if-fails does)])
+         (l/exact (beside-itself _))])]}))
+
+(l/deflemma all-beside-each
+  "Clusters whose nodes come from the same ones."
+  [[nodes [:vec Node]] [f [:fn Node Node]] [g [:fn Node Node]]]
+  (l/given [each (l/forall [n :in nodes] (beside? (f n) (g n)))]
+    (all-beside? (map f nodes) (map g nodes))
+    {:proof
+     [(l/refine [(by l/simp) (fn [i small] ?_)])
+      (l/simp :at small)
+      (l/rw [List/nth-by-lookup List/nth-by-lookup])
+      (l/simp [List/lookup-inside small])
+      (l/exact (each _ (by l/simp)))]}))
+
+(l/deflemma ordinary-synced
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (ordinary? universe init cap nodes history)]
+    (l/forall [n :in nodes] (synced? n))
+    {:proof
+     [(l/exact (nodes-synced universe init cap nodes history [nodes (all-beside-themselves nodes) inv]))]}))
+
+(l/deflemma one-by-one
+  "There is an ordinary cluster beside one that took a batch: there the commands came one
+  after the other."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [history [:vec Entry]] [target :i32] [step Step]
+   [rest [:vec :any]]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
+            wrote (l/implies (= (:crash step) true) (< 0 (:cut step)))]
+    (l/forall [first :any cap :nat nodes [:vec Node]]
+      (l/implies (< (+ cap (+ (l/len rest) 1)) 2147483647)
+                 (ordinary? universe init cap nodes history)
+        (l/exists [ms [:vec Node]]
+          (and (all-beside? ms (map (fn [n] (batch-stepped n target step (cons first rest))) nodes))
+               (ordinary? universe init (+ cap (+ (l/len rest) 1)) ms history)))))
+    {:proof
+     [(l/induction rest :ih ih
+        []
+        [(l/intro first cap nodes small inv)
+         (l/have synced := (ordinary-synced universe init cap nodes history inv))
+         (l/have after := (ordinary-step w universe init cap nodes history target (single step first (:crash step))
+                            distinct valid (by (l/simp :at small) l/omega) (by (l/simp [ms/dyn-addressed? single])) inv))
+         (l/have same (= (map (fn [n] (restarted-after (stepped n target (single step first (:crash step))) target
+                                                       (:crash (single step first (:crash step))))) nodes)
+                         (map (fn [n] (batch-stepped n target step [first])) nodes))
+           :by [(l/apply List/map-congr-left)
+                (l/intro n n-in)
+                (l/exact (one-alone n target step first (synced n n-in)))])
+         (l/rw [same] :at after)
+         (l/refine [_ (all-beside-themselves _) ?_])
+         (l/simp)
+         (l/exact after)]
+        [next & more]
+        [(l/intro first cap nodes small inv)
+         (l/simp :at small)
+         (l/have synced := (ordinary-synced universe init cap nodes history inv))
+         (l/have after := (ordinary-step w universe init cap nodes history target (single step first false)
+                            distinct valid (by l/omega) (by (l/simp [ms/dyn-addressed? single])) inv))
+         (l/obtain [ms near kept] := (ih next (+ cap 1) _ (by l/omega) after))
+         (l/refine [ms (all-beside-trans _ _ _ near ?_) ?_])
+         [(l/simp :only [List/map-map])
+          (l/exact (all-beside-each nodes _ _
+                     (fn [n n-in] (one-then-the-rest n target step first next more (synced n n-in) wrote))))]
+         [(l/have size (= (+ cap (+ (l/len (cons next more)) 1)) (+ (+ cap 1) (+ (l/len more) 1)))
+            :by [(l/simp) l/omega])
+          (l/rw [size])
+          (l/exact kept)]])]}))
+
+(l/deflemma inv-much-later
+  "The invariant allows for much longer logs."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [more :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
+    (inv? universe init (+ cap more) nodes history)
+    {:proof
+     [(l/induction more :ih ih
+        0 [(l/simp) (l/exact inv)]
+        (inc k) (l/exact (inv-later universe init (+ cap k) nodes history ih)))]}))
+
+(l/deflemma empty-or-first
+  [[xs [:vec :any]]]
+  (or (= xs []) (l/exists [first :any more [:vec :any]] (= xs (cons first more))))
+  {:proof
+   [(l/cases xs)
+    [(l/exact (Or/left rfl))]
+    [(l/rename x more) (l/exact (Or/right [x more rfl]))]]})
+
+(l/deflemma batch-inv
+  "A batch keeps the invariant."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [target :i32] [step Step]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
+            small (< (+ cap (l/len (:commands step))) 2147483647)
+            batch (= (:kind step) :submit-batch)
+            inv (inv? universe init cap nodes history)]
+    (inv? universe init (+ cap (l/len (:commands step))) (l/result w (n/step-and-restart nodes target step)) history)
+    {:proof
+     [(l/have known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
+        := (fn [is] (by (l/simp [batch] :at is))))
+      (l/have synced := (nodes-synced universe init cap nodes history inv))
+      (l/obtain (or none [first more is]) := (empty-or-first (:commands step)))
+      ;; Without commands it does nothing.
+      [(l/rw [none])
+       (l/refine (still-step-inv w universe init cap nodes history target step known (fn [n n-in] ?_) inv))
+       (l/refine (quiet-is-still n target step (synced n n-in) (fn [_] [?_ ?_])))
+       [(l/simp [real-events batch none quiet?])]
+       [(l/simp [real-state batch none])]]
+      (l/if [early (and (= (:crash step) true) (= (:cut step) 0))]
+        ;; Nor when it crashes before the first write.
+        [(l/obtain [crash cut] := early)
+         (l/have kept := (still-step-inv w universe init cap nodes history target step known
+                           (fn [n n-in m near] (by (l/unfold real-stepped)
+                                                   (l/if [mine (= (:id (:mem n)) target)]
+                                                     [(l/obtain [mem disk sent] := near)
+                                                      (l/have saved := (synced n n-in))
+                                                      (l/unfold synced? :at saved)
+                                                      (l/rw [(if-holds mine)])
+                                                      (l/unfold settled)
+                                                      (l/rw [(if-holds crash) cut])
+                                                      (l/simp)
+                                                      (l/exact [(Eq/trans mem saved) disk sent])]
+                                                     [(l/rw [(if-fails mine)]) (l/exact near)])))
+                           inv))
+         (l/exact (inv-much-later universe init cap _ _ history kept))]
+        [(l/obtain [ms near kept] := inv)
+         (l/have wrote (l/implies (= (:crash step) true) (< 0 (:cut step)))
+           := (fn [crash] (by (l/if [zero (= (:cut step) 0)]
+                                (l/exact (absurd [crash zero] early))
+                                l/omega))))
+         (l/have size (= (l/len (:commands step)) (+ (l/len more) 1)) :by [(l/rw [is]) (l/simp)])
+         (l/rw [size] :at small)
+         (l/obtain [ms2 near2 kept2]
+           := (one-by-one w universe init history target step more distinct valid wrote first cap ms small kept))
+         (l/rw [(real-step-and-restart w nodes target step known) size])
+         (l/refine [ms2 (all-beside-trans _ _ _ near2 (all-beside-mapped ms nodes _ _ near ?_)) kept2])
+         (l/intro m _ n n-in one)
+         (l/unfold batch-stepped)
+         (l/apply beside-restarted)
+         (l/have alike (= (if (and (= (:id (:mem n)) target) (= (:role (:mem n)) :leader))
+                            (settled n step (batch-events (:mem n) (cons first more) (:rooms step))
+                                     (core/append-commands (:mem n) (cons first more)))
+                            n)
+                          (real-stepped n target step))
+           :by [(l/unfold real-stepped)
+                (l/if [mine (= (:id (:mem n)) target)]
+                  (l/if [leads (= (:role (:mem n)) :leader)]
+                    [(l/rw [(if-holds [mine leads]) (if-holds mine)])
+                     (l/simp [real-events real-state batch leads is])]
+                    [(l/have events (= (real-events (:mem n) step) []) :by [(l/simp [real-events batch leads])])
+                     (l/have state (= (real-state (:mem n) step) (:mem n)) :by [(l/simp [real-state batch leads])])
+                     (l/rw [(if-fails (fn [both] (leads (And/right both)))) (if-holds mine) state
+                            (settled-nothing n step _ (synced n n-in) (by (l/rw [events]) (l/simp)))])])
+                  (l/rw [(if-fails (fn [both] (mine (And/left both)))) (if-fails mine)]))])
+         (l/rw [(<- alike) (And/left one)])
+         (l/if [does (and (= (:id (:mem n)) target) (= (:role (:mem n)) :leader))]
+           [(l/rw [(if-holds does) (if-holds does)])
+            (l/exact (beside-settled m n step step _ _ one rfl rfl))]
+           [(l/rw [(if-fails does) (if-fails does)])
+            (l/exact one)])])]}))
 
 ;; ---------------------------------------------------------------------------
-;; The cluster: whatever a node of it does, the plain cluster keeps the invariant
-;; of raft.proof.membership-safety, and only messages that a node sends travel.
+;; Every step of the cluster
 ;; ---------------------------------------------------------------------------
 
-(defn plain-nodes [nodes]
-  (mapv (fn [n] (plain n)) nodes))
-(l/defschema plain-nodes [[nodes [:vec Node]]] [:vec Node])
-
-(l/defprop only-node-msgs?
-  "Every message on the network is one that some node sends."
-  [[nodes [:vec Node]]]
-  (l/forall [n :in nodes] (l/forall [msg :in (:sent n)] (node-msg? msg))))
-
-(l/defprop plain-inv?
-  "The invariant holds in the plain cluster, for some history of terms, leaders and
-  logs."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (l/exists [G [:fn :nat [:vec Entry]] lid [:fn :nat :i32] L [:fn :i32 [:vec Entry]]]
-    (ms/dyn-inv? universe init cap nodes G lid L)))
+(l/deflemma step-of-cases
+  "The step of an action that isn't a delivery: a hand-over, a promotion, a batch, or
+  one of raft.proof.membership's."
+  [[a DynAction]]
+  (and (l/implies (= (:kind a) :transfer) (= (:kind (n/step-of a)) :transfer))
+       (l/implies (= (:kind a) :promote) (= (:kind (n/step-of a)) :promote))
+       (l/implies (= (:kind a) :submit-batch) (= (:kind (n/step-of a)) :submit-batch))
+       (l/implies (not= (:kind a) :transfer) (not= (:kind a) :promote) (not= (:kind a) :submit-batch)
+                  (= (n/step-of a) (m/dyn-step-of a)))
+       (= (:commands (n/step-of a)) (:commands a))
+       (not= (:kind (n/step-of a)) :deliver)
+       (not= (:kind (m/dyn-step-of a)) :deliver)
+       (not= (:kind (m/dyn-step-of a)) :transfer)
+       (not= (:kind (m/dyn-step-of a)) :promote)
+       (not= (:kind (m/dyn-step-of a)) :submit-batch))
+  {:proof
+   [(l/have old (and (not= (:kind (m/dyn-step-of a)) :deliver) (not= (:kind (m/dyn-step-of a)) :transfer)
+                     (not= (:kind (m/dyn-step-of a)) :promote) (not= (:kind (m/dyn-step-of a)) :submit-batch))
+      :by [(l/unfold m/dyn-step-of)
+           (l/when [k1 (= (:kind a) :submit)] (l/simp [k1]))
+           (l/when [k2 (= (:kind a) :submit-client)] (l/simp [k1 k2]))
+           (l/when [k3 (= (:kind a) :compact)] (l/simp [k1 k2 k3]))
+           (l/when [k4 (= (:kind a) :add-peer)] (l/simp [k1 k2 k3 k4]))
+           (l/when [k5 (= (:kind a) :remove-peer)] (l/simp [k1 k2 k3 k4 k5]))
+           (l/simp [k1 k2 k3 k4 k5])])
+    (l/refine [?_ ?_ ?_ ?_ ?_ ?_ old])
+    [(l/intro transfer) (l/simp [n/step-of transfer])]
+    [(l/intro promote) (l/simp [n/step-of promote])]
+    [(l/intro batch) (l/simp [n/step-of batch])]
+    [(l/intro stays same single) (l/simp [n/step-of stays same single])]
+    [(l/unfold n/step-of m/dyn-step-of) (l/then l/split l/rfl)]
+    [(l/if [transfer (= (:kind a) :transfer)]
+       (l/simp [n/step-of transfer])
+       (l/if [promote (= (:kind a) :promote)]
+         (l/simp [n/step-of promote])
+         (l/if [batch (= (:kind a) :submit-batch)]
+           (l/simp [n/step-of batch])
+           (l/simp [n/step-of transfer promote batch (And/left old)]))))]]})
 
 (l/deflemma events-send-node-msgs
   "The program sends only node-msg?s."
@@ -846,28 +1348,43 @@
   {:proof
    [(l/intro e e-in send msg msg-in)
     (l/unfold real-events :at e-in)
-    (l/if [transfer (= (:kind step) :transfer)]
+    (l/when [transfer (= (:kind step) :transfer)]
       (l/if [can (= (ops/can-transfer-leadership? st (:peer step)) true)]
         [(l/simp [transfer can] :at e-in)
          (l/subst e-in)
          (l/simp [] :at msg-in)
          (l/subst msg-in)
          (l/exact (Or/right (by (l/simp [ops/timeout-now-msg]))))]
-        (l/simp [transfer can] :at e-in))
-      (l/if [promote (= (:kind step) :promote)]
-        (l/if [can (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)]
-          [(l/rw [(if-fails transfer) (if-holds promote) (if-holds can)] :at e-in)
-           (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))]
-          [(l/rw [(if-fails transfer) (if-holds promote) (if-fails can)] :at e-in)
-           (l/simp :at e-in)])
-        (l/if [now (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))]
-          (l/if [accepted (= (ops/timeout-now-accepted? st (:msg step)) true)]
-            [(l/rw [(if-fails transfer) (if-fails promote) (if-holds now) (if-holds accepted)] :at e-in)
-             (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))]
-            [(l/rw [(if-fails transfer) (if-fails promote) (if-holds now) (if-fails accepted)] :at e-in)
-             (l/simp :at e-in)])
-          [(l/rw [(if-fails transfer) (if-fails promote) (if-fails now)] :at e-in)
-           (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))])))]})
+        (l/simp [transfer can] :at e-in)))
+    (l/when [promote (= (:kind step) :promote)]
+      (l/if [can (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)]
+        [(l/rw [(if-fails transfer) (if-holds promote) (if-holds can)] :at e-in)
+         (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))]
+        [(l/rw [(if-fails transfer) (if-holds promote) (if-fails can)] :at e-in)
+         (l/simp :at e-in)]))
+    (l/when [batch (= (:kind step) :submit-batch)]
+      (l/if [does (and (= (:role st) :leader) (not (empty? (:commands step))))]
+        [(l/rw [(if-fails transfer) (if-fails promote) (if-holds batch) (if-holds does)] :at e-in)
+         (l/simp :only [batch-events List/mem-cons] :at e-in)
+         (l/obtain (or write sends) := e-in)
+         [(l/rw [write] :at send) (l/simp :at send)]
+         [(l/obtain [p room _ sent] := (cs/append-sends-from _ _ _ _ e sends))
+          (l/rw [sent] :at msg-in)
+          (l/simp [cs/send-event] :at msg-in)
+          (l/rw [msg-in])
+          (l/unfold node-msg? base-msg? cluster/replicate-msg)
+          (l/then l/split (l/simp [cluster/install-snapshot-msg core/install-snapshot-request
+                                   cluster/append-msg core/append-request]))]]
+        [(l/rw [(if-fails transfer) (if-fails promote) (if-holds batch) (if-fails does)] :at e-in)
+         (l/simp :at e-in)]))
+    (l/if [now (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))]
+      (l/if [accepted (= (ops/timeout-now-accepted? st (:msg step)) true)]
+        [(l/rw [(if-fails transfer) (if-fails promote) (if-fails batch) (if-holds now) (if-holds accepted)] :at e-in)
+         (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))]
+        [(l/rw [(if-fails transfer) (if-fails promote) (if-fails batch) (if-holds now) (if-fails accepted)] :at e-in)
+         (l/simp :at e-in)])
+      [(l/rw [(if-fails transfer) (if-fails promote) (if-fails batch) (if-fails now)] :at e-in)
+       (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))])]})
 
 (l/deflemma real-step-sends
   "So a node that has sent only those has sent only those after its step."
@@ -915,267 +1432,6 @@
       (l/rw [(<- same)])
       (l/exact (real-step-sends x target step (before x x-in)))]}))
 
-(l/deflemma plain-ordinary-step
-  "An ordinary step of the cluster is one of raft.proof.membership's."
-  [[w :world] [nodes [:vec Node]] [target :i32] [step Step] [step2 Step]]
-  (l/given [known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
-            as (acts-as? nodes target step step2)]
-    (= (plain-nodes (l/result w (n/step-and-restart nodes target step)))
-       (l/result w (s/step-and-restart (plain-nodes nodes) target step2 false)))
-    {:proof
-     [(l/rw [(real-step-and-restart w nodes target step known) ss/step-and-restart-result
-             step-nodes-stepped restart-nodes-after (And/left as)])
-      (l/unfold plain-nodes)
-      (l/simp :only [List/map-map])
-      (l/apply List/map-congr-left)
-      (l/intro n n-in)
-      (l/have one := (plain-restarted (real-stepped n target step) target (:crash step)))
-      (l/rw [(plain-ordinary nodes n target step step2 as n-in)] :at one)
-      (l/exact one)]}))
-
-(l/defprop still?
-  "Nothing changes for node `n` in the plain cluster."
-  [[n Node] [target :i32] [step Step]]
-  (= (plain (real-stepped n target step)) (plain n)))
-
-(l/deflemma plain-still-step
-  "A step that sends nothing but a TimeoutNow is at most a restart in the plain
-  cluster."
-  [[w :world] [nodes [:vec Node]] [target :i32] [step Step]]
-  (l/given [known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
-            still (l/forall [n :in nodes] (still? n target step))]
-    (= (plain-nodes (l/result w (n/step-and-restart nodes target step)))
-       (s/restart-nodes (plain-nodes nodes) target (:crash step)))
-    {:proof
-     [(l/rw [(real-step-and-restart w nodes target step known) restart-nodes-after])
-      (l/unfold plain-nodes)
-      (l/simp :only [List/map-map])
-      (l/apply List/map-congr-left)
-      (l/intro n n-in)
-      (l/have one := (plain-restarted (real-stepped n target step) target (:crash step)))
-      (l/have same := (still n n-in))
-      (l/unfold still? :at same)
-      (l/rw [same] :at one)
-      (l/exact one)]}))
-
-(l/deflemma plain-synced
-  "The nodes are synced."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (l/given [inv (plain-inv? universe init cap (plain-nodes nodes))]
-    (l/forall [n :in nodes] (synced? n))
-    {:proof
-     [(l/intro n n-in)
-      (l/obtain [G lid L [base _]] := inv)
-      (l/have in-plain (l/in? (plain n) (plain-nodes nodes))
-        :by [(l/unfold plain-nodes) (l/exact (List/mapped-is-in n-in))])
-      (l/have ok := ((And/right base) (plain n) in-plain))
-      (l/exact (And/left (And/left ok)))]}))
-
-(l/deflemma still-step-inv
-  "Such a step keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
-   [target :i32] [step Step]]
-  (l/given [known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
-            still (l/forall [n :in nodes] (still? n target step))
-            inv (plain-inv? universe init cap (plain-nodes nodes))]
-    (plain-inv? universe init cap (plain-nodes (l/result w (n/step-and-restart nodes target step))))
-    {:proof
-     [(l/obtain [G lid L kept] := inv)
-      (l/rw [(plain-still-step w nodes target step known still)])
-      (l/exact [G lid L (ms/restart-dyn-inv universe init cap _ target (:crash step) G lid L kept)])]}))
-
-(l/deflemma ordinary-step-inv
-  "So does a step of raft.proof.membership's."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
-   [target :i32] [step Step] [step2 Step]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
-            known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
-            as (acts-as? nodes target step step2)
-            addressed (ms/dyn-addressed? (s/network (plain-nodes nodes)) target step2)
-            inv (plain-inv? universe init cap (plain-nodes nodes))]
-    (plain-inv? universe init (+ cap 1)
-                (plain-nodes (l/result w (n/step-and-restart nodes target step))))
-    {:proof
-     [(l/obtain [G lid L kept] := inv)
-      (l/obtain [G2 lid2 L2 inv2]
-        := (ms/dyn-step-nodes-inv w universe init cap _ target step2 distinct valid small addressed G lid L kept))
-      (l/rw [(plain-ordinary-step w nodes target step step2 known as) ss/step-and-restart-result])
-      (l/exact [G2 lid2 L2 (ms/restart-dyn-inv universe init _ _ target (:crash step2) G2 lid2 L2 inv2)])]}))
-
-(l/defprop only-node?
-  "`x` is the only node with id `target`."
-  [[nodes [:vec Node]] [target :i32] [x Node]]
-  (l/forall [n :in nodes] (l/implies (= (:id (:mem n)) target) (= n x))))
-
-(l/deflemma accepted-step
-  "A TimeoutNow that its addressee accepts and saves: timers, and crashes, in the
-  plain cluster."
-  [[w :world] [nodes [:vec Node]] [target :i32] [step Step] [x Node]]
-  (l/given [known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
-            now (timeout-now? step)
-            only (only-node? nodes target x)
-            accepted (= (ops/timeout-now-accepted? (:mem x) (:msg step)) true)
-            saved (not (and (= (:crash step) true) (= (:cut step) 0)))]
-    (= (plain-nodes (l/result w (n/step-and-restart nodes target step)))
-       (s/restart-nodes
-         (l/result w
-           (s/step-nodes (map (fn [n] (timed-out-node n target (- (:term (:msg step)) (:current-term (:mem x)))))
-                              (plain-nodes nodes))
-                         target (timer (:crash step) (:cut step)) false))
-         target (:crash step)))
-    {:proof
-     [(l/rw [(real-step-and-restart w nodes target step known) step-nodes-stepped restart-nodes-after])
-      (l/unfold plain-nodes)
-      (l/simp :only [List/map-map])
-      (l/apply List/map-congr-left)
-      (l/intro n n-in)
-      (l/have one := (plain-restarted (real-stepped n target step) target (:crash step)))
-      (l/have accepts (l/implies (= (:id (:mem n)) target)
-                        (= (ops/timeout-now-accepted? (:mem n) (:msg step)) true))
-        := (fn [mine] (by (l/rw [(only n n-in mine)]) (l/exact accepted))))
-      (l/rw [(plain-accepted n target step now accepts saved)] :at one)
-      (l/have times (= (timed-out-node (plain n) target (- (:term (:msg step)) (:current-term (:mem n))))
-                       (timed-out-node (plain n) target (- (:term (:msg step)) (:current-term (:mem x)))))
-        :by [(l/if [mine (= (:id (:mem n)) target)]
-               (l/rw [(only n n-in mine)])
-               [(l/have not-mine (not= (:id (:mem (plain n))) target) :by [(l/simp [plain mine])])
-                (l/unfold timed-out-node)
-                (l/rw [(if-fails not-mine) (if-fails not-mine)])])])
-      (l/rw [times] :at one)
-      (l/exact one)]}))
-
-(l/deflemma timeout-now-step-inv
-  "A TimeoutNow keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
-   [target :i32] [step Step]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
-            known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
-            now (timeout-now? step)
-            inv (plain-inv? universe init cap (plain-nodes nodes))]
-    (plain-inv? universe init cap (plain-nodes (l/result w (n/step-and-restart nodes target step))))
-    {:proof
-     [(l/have synced := (plain-synced universe init cap nodes inv))
-      (l/if [does (l/exists [x :in nodes]
-                    (and (= (:id (:mem x)) target)
-                         (= (ops/timeout-now-accepted? (:mem x) (:msg step)) true)
-                         (not (and (= (:crash step) true) (= (:cut step) 0)))))]
-        [(l/obtain [x x-in is-target accepted saved] := does)
-         (l/obtain [G lid L kept] := inv)
-         (l/have only := (only-node-of universe init cap nodes target x distinct [G lid L kept] x-in is-target))
-         (l/obtain [follower member _] := (accepted-timeout-now (:mem x) (:msg step) accepted))
-         (l/have follows (l/forall [n :in (plain-nodes nodes)]
-                           (l/implies (= (:id (:mem n)) target)
-                             (and (= (:role (:mem n)) :follower)
-                                  (= (core/member? (:peers (:mem n)) (:id (:mem n))) true))))
-           :by [(l/intro y y-in mine)
-                (l/unfold plain-nodes :at y-in)
-                (l/obtain [n n-in same] := (Iff/forward List/mem-map y-in))
-                (l/have mems (= (:mem y) (:mem n)) :by [(l/rw [(<- same)]) l/rfl])
-                (l/rw [mems] :at mine)
-                (l/rw [mems (only n n-in mine)])
-                (l/exact [follower member])])
-         (l/obtain [G2 lid2 L2 inv2]
-           := (timed-out-nodes-inv w universe init cap (plain-nodes nodes) target distinct valid small follows
-                (- (:term (:msg step)) (:current-term (:mem x))) G lid L kept))
-         (l/obtain [G3 lid3 L3 inv3]
-           := (timer-keeps-inv w universe init cap _ target (:crash step) (:cut step) distinct valid small G2 lid2 L2 inv2))
-         (l/rw [(accepted-step w nodes target step x known now only accepted saved)])
-         (l/exact [G3 lid3 L3 (ms/restart-dyn-inv universe init cap _ target (:crash step) G3 lid3 L3 inv3)])]
-        [(l/refine (still-step-inv w universe init cap nodes target step known ?_ inv))
-         (l/intro n n-in)
-         (l/refine (plain-ignored n target step (synced n n-in) now ?_))
-         (l/intro mine)
-         (l/if [accepted (= (ops/timeout-now-accepted? (:mem n) (:msg step)) true)]
-           (l/if [early (and (= (:crash step) true) (= (:cut step) 0))]
-             (l/exact (Or/right early))
-             (l/exact (absurd [n n-in mine accepted early] does)))
-           [(l/simp :at accepted) (l/exact (Or/left accepted))])])]}))
-
-(l/deflemma only-node-of
-  "The nodes have different ids."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [target :i32] [x Node]]
-  (l/given [distinct (l/nodup? universe)
-            inv (plain-inv? universe init cap (plain-nodes nodes))
-            x-in (l/in? x nodes) is-target (= (:id (:mem x)) target)]
-    (only-node? nodes target x)
-    {:proof
-     [(l/obtain [_ _ _ kept] := inv)
-      (l/have ids (= (map (fn [n] (:id (:mem n))) nodes) universe)
-        :by [(l/have same := (And/left (And/left kept)))
-             (l/unfold plain-nodes :at same)
-             (l/simp :only [List/map-map] :at same)
-             (l/exact same)])
-      (l/intro n n-in mine)
-      (l/exact (ss/node-of-id nodes n x (by (l/rw [ids]) (l/exact distinct)) n-in x-in
-                              (Eq/trans mine (Eq/symm is-target))))]}))
-
-(l/deflemma promotion-inv
-  "Asking a node to make a learner a member keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
-   [target :i32] [step Step]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
-            promote (= (:kind step) :promote)
-            inv (plain-inv? universe init cap (plain-nodes nodes))]
-    (plain-inv? universe init (+ cap 1)
-                (plain-nodes (l/result w (n/step-and-restart nodes target step))))
-    {:proof
-     [(l/have known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
-        := (fn [is] (by (l/simp [promote] :at is))))
-      (l/if [does (l/exists [x :in nodes]
-                    (and (= (:id (:mem x)) target)
-                         (= (ops/can-promote-learner? (:mem x) (:learners step) (:peer step)) true)))]
-        [(l/obtain [x x-in is-target can] := does)
-         (l/have only := (only-node-of universe init cap nodes target x distinct inv x-in is-target))
-         (l/refine (ordinary-step-inv w universe init cap nodes target step (promotion step) distinct valid small
-                     known [rfl rfl (fn [n n-in mine] ?_)] ?_ inv))
-         [(l/rw [(only n n-in mine)])
-          (l/simp [real-events real-state promote can])]
-         [(l/simp [ms/dyn-addressed? promotion])]]
-        [(l/have synced := (plain-synced universe init cap nodes inv))
-         (l/apply (plain-inv-later universe init cap _))
-         (l/refine (still-step-inv w universe init cap nodes target step known ?_ inv))
-         (l/intro n n-in)
-         (l/unfold still? real-stepped)
-         (l/if [mine (= (:id (:mem n)) target)]
-           [(l/have cannot (not= (ops/can-promote-learner? (:mem n) (:learners step) (:peer step)) true)
-              := (fn [can] (does [n n-in mine can])))
-            (l/have none (= (real-events (:mem n) step) []) :by [(l/simp [real-events promote cannot])])
-            (l/have stays (= (real-state (:mem n) step) (:mem n)) :by [(l/simp [real-state promote cannot])])
-            (l/rw [(if-holds mine) stays
-                   (settled-nothing n step _ (synced n n-in) (by (l/rw [none]) (l/simp)))])]
-           (l/rw [(if-fails mine)]))])]}))
-
-(l/deflemma step-of-cases
-  "The step of an action that isn't a delivery: a hand-over, a promotion, or one of
-  raft.proof.membership's."
-  [[a DynAction]]
-  (and (l/implies (= (:kind a) :transfer) (= (:kind (n/step-of a)) :transfer))
-       (l/implies (= (:kind a) :promote) (= (:kind (n/step-of a)) :promote))
-       (l/implies (not= (:kind a) :transfer) (not= (:kind a) :promote) (= (n/step-of a) (m/dyn-step-of a)))
-       (not= (:kind (n/step-of a)) :deliver)
-       (not= (:kind (m/dyn-step-of a)) :deliver)
-       (not= (:kind (m/dyn-step-of a)) :transfer)
-       (not= (:kind (m/dyn-step-of a)) :promote))
-  {:proof
-   [(l/have old (and (not= (:kind (m/dyn-step-of a)) :deliver) (not= (:kind (m/dyn-step-of a)) :transfer)
-                     (not= (:kind (m/dyn-step-of a)) :promote))
-      :by [(l/unfold m/dyn-step-of)
-           (l/when [k1 (= (:kind a) :submit)] (l/simp [k1]))
-           (l/when [k2 (= (:kind a) :submit-client)] (l/simp [k1 k2]))
-           (l/when [k3 (= (:kind a) :compact)] (l/simp [k1 k2 k3]))
-           (l/when [k4 (= (:kind a) :add-peer)] (l/simp [k1 k2 k3 k4]))
-           (l/when [k5 (= (:kind a) :remove-peer)] (l/simp [k1 k2 k3 k4 k5]))
-           (l/simp [k1 k2 k3 k4 k5])])
-    (l/refine [?_ ?_ ?_ ?_ old])
-    [(l/intro transfer) (l/simp [n/step-of transfer])]
-    [(l/intro promote) (l/simp [n/step-of promote])]
-    [(l/intro stays same) (l/simp [n/step-of stays same])]
-    [(l/if [transfer (= (:kind a) :transfer)]
-       (l/simp [n/step-of transfer])
-       (l/if [promote (= (:kind a) :promote)]
-         (l/simp [n/step-of promote])
-         (l/simp [n/step-of transfer promote (And/left old)])))]]})
-
 (l/deflemma mem-network-nodes
   "Every message on the network is one that some node sends."
   [[nodes [:vec Node]]]
@@ -1186,154 +1442,460 @@
       (l/obtain [n n-in in-n] := (Iff/forward (ss/mem-network _ _) msg-in))
       (l/exact (sent n n-in msg in-n))]}))
 
-(l/deflemma mem-plain-network
-  "The plain cluster's network has every message but the TimeoutNow ones."
-  [[nodes [:vec Node]] [msg Message]]
-  (l/given [other (not= (:type msg) :timeout-now)]
-    (l/iff (l/in? msg (s/network (plain-nodes nodes))) (l/in? msg (s/network nodes)))
-    {:proof
-     [(l/constructor)
-      [(l/intro msg-in)
-       (l/obtain [y y-in in-y] := (Iff/forward (ss/mem-network _ _) msg-in))
-       (l/unfold plain-nodes :at y-in)
-       (l/obtain [n n-in same] := (Iff/forward List/mem-map y-in))
-       (l/rw [(<- same)] :at in-y)
-       (l/simp [plain kept] :at in-y)
-       (l/exact (Iff/backward (ss/mem-network _ _) [n n-in (And/left in-y)]))]
-      [(l/intro msg-in)
-       (l/obtain [n n-in in-n] := (Iff/forward (ss/mem-network _ _) msg-in))
-       (l/refine (Iff/backward (ss/mem-network _ _) [(plain n) (by (l/unfold plain-nodes) (l/exact (List/mapped-is-in n-in))) ?_]))
-       (l/simp [plain kept in-n other])]]}))
-
-(l/deflemma plain-inv-later
-  "The invariant allows for longer logs."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (l/given [inv (plain-inv? universe init cap nodes)]
-    (plain-inv? universe init (+ cap 1) nodes)
-    {:proof
-     [(l/obtain [G lid L kept] := inv)
-      (l/exact [G lid L (ms/dyn-inv-cap-mono universe init cap _ G lid L kept)])]}))
-
 (l/deflemma delivery-inv
   "Taking a message that was sent keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
    [target :i32] [step Step]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
             sent (only-node-msgs? nodes)
             deliver (= (:kind step) :deliver)
             addressed (= (:to (:msg step)) target)
             msg-in (l/in? (:msg step) (s/network nodes))
-            inv (plain-inv? universe init cap (plain-nodes nodes))]
+            inv (inv? universe init cap nodes history)]
     (and (only-node-msgs? (l/result w (n/step-and-restart nodes target step)))
-         (plain-inv? universe init (+ cap 1)
-                     (plain-nodes (l/result w (n/step-and-restart nodes target step)))))
+         (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history))
     {:proof
      [(l/have known := (mem-network-nodes nodes sent _ msg-in))
       (l/refine [(step-sends-node-msgs w nodes _ _ (fn [_] known) sent) ?_])
       (l/if [now (= (:type (:msg step)) :timeout-now)]
-        (l/exact (plain-inv-later universe init cap _
-                   (timeout-now-step-inv w universe init cap nodes _ _ distinct valid small
-                     (fn [_] known) [deliver now] inv)))
-        (l/exact (ordinary-step-inv w universe init cap nodes _ _ _ distinct valid small
+        (l/exact (timeout-now-step-inv w universe init cap nodes history _ _ distinct valid small
+                   (fn [_] known) [deliver now] inv))
+        (l/exact (acting-inv w universe init cap nodes history _ _ _ distinct valid small
                    (fn [_] known)
-                   (acts-as-itself nodes _ _ (by (l/simp [deliver])) (by (l/simp [deliver]))
+                   (acts-as-itself nodes _ _ (by (l/simp [deliver])) (by (l/simp [deliver])) (by (l/simp [deliver]))
                                    (fn [both] (now (And/right both))))
-                   (Or/left [deliver (Iff/backward (mem-plain-network nodes _ now) msg-in) addressed])
+                   (fn [_ too] (Or/left [deliver (too _ msg-in now) addressed]))
                    inv)))]}))
 
 (l/deflemma action-inv
   "Any other action keeps it too."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [a DynAction]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [a DynAction]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap (n/size-of a)) 2147483647)
+            other (not= (:kind a) :deliver)
             sent (only-node-msgs? nodes)
-            inv (plain-inv? universe init cap (plain-nodes nodes))]
+            inv (inv? universe init cap nodes history)]
     (and (only-node-msgs? (l/result w (n/step-and-restart nodes (:node a) (n/step-of a))))
-         (plain-inv? universe init (+ cap 1)
-                     (plain-nodes (l/result w (n/step-and-restart nodes (:node a) (n/step-of a))))))
+         (inv? universe init (+ cap (n/size-of a))
+               (l/result w (n/step-and-restart nodes (:node a) (n/step-of a))) history))
     {:proof
-     [(l/obtain [hand-over promotes ordinary not-deliver old-not-deliver old-not-transfer old-not-promote] := (step-of-cases a))
+     [(l/obtain [hand-over promotes batches ordinary same-commands not-deliver
+                 old-not-deliver old-not-transfer old-not-promote old-not-batch] := (step-of-cases a))
       (l/have known (l/implies (= (:kind (n/step-of a)) :deliver) (node-msg? (:msg (n/step-of a))))
         := (fn [is] (absurd is not-deliver)))
       (l/refine [(step-sends-node-msgs w nodes _ _ known sent) ?_])
+      (l/when [batch (= (:kind a) :submit-batch)]
+        [(l/have size (= (n/size-of a) (l/len (:commands (n/step-of a))))
+           :by [(l/rw [same-commands]) (l/simp [n/size-of batch])])
+         (l/rw [size] :at [small :goal])
+         (l/exact (batch-inv w universe init cap nodes history _ _ distinct valid small (batches batch) inv))])
+      (l/have size (= (n/size-of a) 1) :by [(l/simp [n/size-of batch])])
+      (l/rw [size] :at [small :goal])
       (l/if [transfer (= (:kind a) :transfer)]
-        [(l/have synced := (plain-synced universe init cap nodes inv))
-         (l/exact (plain-inv-later universe init cap _
-                    (still-step-inv w universe init cap nodes _ _ known
-                      (fn [n n-in] (plain-transfer n _ _ (synced n n-in) (hand-over transfer))) inv)))]
+        [(l/have synced := (nodes-synced universe init cap nodes history inv))
+         (l/exact (inv-later universe init cap _ history
+                    (still-step-inv w universe init cap nodes history _ _ known
+                      (fn [n n-in] (transfer-is-still n _ _ (synced n n-in) (hand-over transfer))) inv)))]
         (l/if [promote (= (:kind a) :promote)]
-          (l/exact (promotion-inv w universe init cap nodes _ _ distinct valid small (promotes promote) inv))
-          [(l/have same := (ordinary transfer promote))
+          (l/exact (promotion-inv w universe init cap nodes history _ _ distinct valid small (promotes promote) inv))
+          [(l/have same := (ordinary transfer promote batch))
            (l/rw [same])
-           (l/exact (ordinary-step-inv w universe init cap nodes _ _ _ distinct valid small
+           (l/exact (acting-inv w universe init cap nodes history _ _ _ distinct valid small
                       (fn [is] (absurd is old-not-deliver))
-                      (acts-as-itself nodes _ _ old-not-transfer old-not-promote
+                      (acts-as-itself nodes _ _ old-not-transfer old-not-promote old-not-batch
                                       (fn [now] (old-not-deliver (And/left now))))
-                      (ms/dyn-step-of-addressed _ _ a) inv))]))]}))
-
-(l/deflemma cluster-step-inv
-  "Every step of the cluster keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [a DynAction]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
-            sent (only-node-msgs? nodes)
-            inv (plain-inv? universe init cap (plain-nodes nodes))]
-    (and (only-node-msgs? (l/result w (n/cluster-step nodes a)))
-         (plain-inv? universe init (+ cap 1) (plain-nodes (l/result w (n/cluster-step nodes a)))))
-    {:proof
-     [(l/unfold n/cluster-step)
-      (l/if [deliver (= (:kind a) :deliver)]
-        (l/if [there (< (:pick a) (l/len (s/network nodes)))]
-          [(l/simp [deliver there])
-           (l/refine (delivery-inv w universe init cap nodes _ _ distinct valid small sent rfl rfl ?_ inv))
-           (l/exact (List/nth-is-in there))]
-          [(l/simp [deliver there])
-           (l/exact [sent (plain-inv-later universe init cap _ inv)])])
-        [(l/simp [deliver])
-         (l/exact (action-inv w universe init cap nodes a distinct valid small sent inv))])]}))
+                      (fn [_ _] (ms/dyn-step-of-addressed _ _ a)) inv))]))]}))
 
 (l/defprop run-inv?
-  "What holds after `cap` actions."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (and (only-node-msgs? nodes) (plain-inv? universe init cap (plain-nodes nodes))))
+  "What holds after actions of the size `cap`."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (and (only-node-msgs? nodes) (inv? universe init cap nodes history)))
+
+(l/deflemma cluster-step-inv
+  "Every step of the cluster keeps the invariant, and what was committed."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+   [a DynAction]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap (n/size-of a)) 2147483647)
+            inv (run-inv? universe init cap nodes history)]
+    (run-inv? universe init (+ cap (n/size-of a)) (l/result w (n/cluster-step nodes a)) history)
+    {:proof
+     [(l/obtain [sent kept] := inv)
+      (l/unfold n/cluster-step)
+      (l/if [deliver (= (:kind a) :deliver)]
+        [(l/have size (= (n/size-of a) 1) :by [(l/simp [n/size-of deliver])])
+         (l/rw [size] :at [small :goal])
+         (l/if [there (< (:pick a) (l/len (s/network nodes)))]
+           [(l/simp [deliver there])
+            (l/refine (delivery-inv w universe init cap nodes history _ _ distinct valid small sent rfl rfl ?_ kept))
+            (l/exact (List/nth-is-in there))]
+           [(l/simp [deliver there])
+            (l/exact [sent (inv-later universe init cap _ history kept)])])]
+        [(l/simp [deliver])
+         (l/exact (action-inv w universe init cap nodes history a distinct valid small deliver sent kept))])]}))
 
 (l/deflemma boot-inv
-  "It holds when the nodes start: none has sent anything."
+  "It holds when the nodes start: none has sent anything, and nothing is committed."
   [[universe [:vec :i32]] [init [:vec :i32]]]
   (l/given [ok (= (m/dyn-ids-ok? universe init) true)]
-    (run-inv? universe init 0 (m/boot-dyn universe init))
+    (run-inv? universe init 0 (m/boot-dyn universe init) [])
     {:proof
      [(l/obtain [_ real _ valid _] := (ms/dyn-ids-ok-spec universe init ok))
-      (l/have same (= (plain-nodes (m/boot-dyn universe init)) (m/boot-dyn universe init))
-        :by [(l/simp [plain-nodes m/boot-dyn plain kept])])
-      (l/refine [?_ ?_])
+      (l/refine [?_ [(m/boot-dyn universe init) (all-beside-themselves _)
+                     [ms/boot-G ms/boot-lid ms/boot-L (ms/boot-dyn-inv universe init real valid)
+                      [0 (core/initial-log) 0 ?_ ?_]]]])
       [(l/intro n n-in msg msg-in)
        (l/unfold m/boot-dyn :at n-in)
-       (l/obtain [id _ same2] := (Iff/forward List/mem-map n-in))
-       (l/rw [(<- same2)] :at msg-in)
+       (l/obtain [id _ same] := (Iff/forward List/mem-map n-in))
+       (l/rw [(<- same)] :at msg-in)
        (l/simp :at msg-in)]
-      [(l/rw [same])
-       (l/exact [ms/boot-G ms/boot-lid ms/boot-L (ms/boot-dyn-inv universe init real valid)])]]}))
+      [(l/refine [(by l/decide) [0 0 [(by l/omega) (by l/decide) (cm/agree-refl _ _ (by l/decide)) (Or/left rfl)]]])]
+      [(l/simp [core/initial-log])]]}))
+
+;; ---------------------------------------------------------------------------
+;; One history
+;; ---------------------------------------------------------------------------
+
+(l/deflemma beginning-of-a-beginning
+  "The first entries of a log begin with fewer of them."
+  [[xs [:vec Entry]] [i :nat] [j :nat]]
+  (l/given [less (<= i j) inside (< i (l/len xs))]
+    (l/exists [more [:vec Entry]]
+      (= (List/drop 1 (List/take (+ j 1) xs))
+         (concat (List/drop 1 (List/take (+ i 1) xs)) more)))
+    {:proof
+     [(l/refine [(List/drop (+ i 1) (List/take (+ j 1) xs)) ?_])
+      (l/cases xs)
+      [(l/simp :at inside)]
+      [(l/rename x rest)
+       (l/simp)
+       (l/have both := (List/take-append-drop i (List/take j rest)))
+       (l/rw [List/take-of-take] :at both)
+       (l/have least (= (min i j) i) :by [l/omega])
+       (l/rw [least] :at both)
+       (l/exact (Eq/symm both))]]}))
+
+(l/defprop store-of?
+  "The store of `node` is what the committed entries of the whole log `own` make."
+  [[node Node] [own [:vec Entry]]]
+  (= (sm/committed-store (:mem node) w/apply-command)
+     (s/store-after (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:mem node)))) 1) own)))))
+
+(l/defprop keeps?
+  "What a node in state `st` committed is the beginning of `history`: its log is what comes after its
+  snapshot in a whole log `own`, numbered from 0, whose committed entries are those of the
+  history, and its store is what their commands make."
+  [[st RaftState] [history [:vec Entry]]]
+  (and (<= 0 (l/int (:commit-index st)))
+       (<= (l/int (:commit-index st)) (l/len history))
+       (<= 0 (l/int (:snapshot-index st)))
+       (<= (l/int (:snapshot-index st)) (l/int (:commit-index st)))
+       (l/exists [own [:vec Entry]]
+         (and (lm/contig-from? 0 own)
+              (= (:log st) (List/drop (l/nat (l/int (:snapshot-index st))) own))
+              (= (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index st))) 1) own))
+                 (List/take (l/nat (l/int (:commit-index st))) history))))
+       (= (sm/committed-store st w/apply-command)
+          (s/store-after (List/take (l/nat (l/int (:commit-index st))) history)))))
+
+(l/deflemma keeps-longer
+  "It keeps to every history that goes on from there."
+  [[st RaftState] [history [:vec Entry]] [more [:vec Entry]]]
+  (l/given [keeps (keeps? st history)]
+    (keeps? st (concat history more))
+    {:proof
+     [(l/obtain [real inside snap below [own contig log-is start] store] := keeps)
+      (l/have same (= (List/take (l/nat (l/int (:commit-index st))) (concat history more))
+                      (List/take (l/nat (l/int (:commit-index st))) history))
+        :by [(l/have none (= (- (l/nat (l/int (:commit-index st))) (l/len history)) 0) :by [l/omega])
+             (l/rw [List/take-from-both none])
+             (l/simp)])
+      (l/unfold keeps?)
+      (l/rw [same])
+      (l/exact [real (by (l/simp) l/omega) snap below [own contig log-is start] store])]}))
+
+(l/deflemma nth-in-the-first
+  "An entry among the first `n` of a log is the one at its place in the log."
+  [[xs [:vec Entry]] [n :nat] [j :nat]]
+  (l/given [lt (< j n)]
+    (= (nth (List/take n xs) j) (nth xs j))
+    {:proof [(l/rw [List/nth-by-lookup List/nth-by-lookup (List/lookup-after-take lt)])]}))
+
+(l/deflemma seen-to-keep
+  "The program sees it, too."
+  [[node Node] [history [:vec Entry]]]
+  (l/given [keeps (keeps? (:mem node) history) short (< (l/len history) 2147483648)]
+    (= (n/keeps-to? node history) true)
+    {:proof
+     [(l/obtain [real inside snap below [own contig log-is start] store] := keeps)
+      (l/have store-is (= (:contents (sm/committed-store (:mem node) w/apply-command))
+                          (:contents (s/store-after (List/take (l/nat (l/int (:commit-index (:mem node)))) history))))
+        :by [(l/rw [store])])
+      (l/simp :only [n/keeps-to? store-is List/every-iff-each Bool/and-is-true Bool/or-is-true decide-eq-true-eq])
+      (l/rw [(if-holds ?_)])
+      [(l/rw [(if-holds ?_)])
+       [(l/simp)]
+       [(l/intro e e-in)
+        (l/rw [log-is] :at e-in)
+        (l/obtain [e-real e-small at-e] := (cl/contig-pos-of own e contig (List/in-drop-is-in e-in)))
+        (l/if [zero (<= (:index e) 0)]
+          (l/simp [zero])
+          (l/if [later (< (:commit-index (:mem node)) (:index e))]
+            (l/simp [zero later])
+            [(l/rw [(if-fails zero) (if-fails later) decide-eq-true-eq (<- Int32/value-as-position)])
+             (l/rw [Int32/<=-by-value] :at zero)
+             (l/rw [Int32/less-by-value] :at later)
+             (l/simp :at zero)
+             (l/have one-less (= (l/int (- (:index e) 1)) (- (l/int (:index e)) 1))
+               :by [(l/have high := (Int32/value-below (:index e)))
+                    (l/simp [Int32/difference-by-value Int/signed-mod-is])
+                    l/omega])
+             (l/have place (= (l/nat (l/int (- (:index e) 1))) (- (l/nat (l/int (:index e))) 1))
+               :by [(l/rw [one-less]) l/omega])
+             (l/have there (= (nth history (- (l/nat (l/int (:index e))) 1)) e)
+               :by [(l/have at-place
+                      (= (nth (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:mem node)))) 1) own))
+                              (- (l/nat (l/int (:index e))) 1))
+                         (nth (List/take (l/nat (l/int (:commit-index (:mem node)))) history)
+                              (- (l/nat (l/int (:index e))) 1)))
+                      :by [(l/rw [start])])
+                    (l/have next (= (+ 1 (- (l/nat (l/int (:index e))) 1)) (l/nat (l/int (:index e)))) :by [l/omega])
+                    (l/rw [cm/nth-drop next (nth-in-the-first _ _ _ (by l/omega)) (nth-in-the-first _ _ _ (by l/omega))] :at at-place)
+                    (l/rw [(<- at-place)])
+                    (l/exact at-e)])
+             (l/rw [place there])
+             (l/simp)]))]]
+      [(l/rw [Int32/<=-by-value (Int32/value-of-count short)])
+       l/omega]]}))
+
+(l/deflemma a-node-keeps
+  "A node whose log and store are a full log's, which up to its commit index is `full`,
+  keeps to the entries 1..top of `full`."
+  [[node Node] [own [:vec Entry]] [full [:vec Entry]] [top :i32]]
+  (l/given [top-in (< (l/nat (l/int top)) (l/len full))
+            real (<= 0 (l/int (:commit-index (:mem node))))
+            below (<= (l/int (:commit-index (:mem node))) (l/int top))
+            snap (<= 0 (l/int (:snapshot-index (:mem node))))
+            snap-below (<= (l/int (:snapshot-index (:mem node))) (l/int (:commit-index (:mem node))))
+            contig (lm/contig-from? 0 own)
+            log-is (= (:log (:mem node)) (List/drop (l/nat (l/int (:snapshot-index (:mem node)))) own))
+            agree (cm/agree-to? own full (l/nat (l/int (:commit-index (:mem node)))))
+            store (store-of? node own)]
+    (keeps? (:mem node) (List/drop 1 (List/take (+ (l/nat (l/int top)) 1) full)))
+    {:proof
+     [(l/have start
+        (= (List/take (l/nat (l/int (:commit-index (:mem node))))
+                      (List/drop 1 (List/take (+ (l/nat (l/int top)) 1) full)))
+           (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:mem node)))) 1) full)))
+        :by [(l/rw [List/drop-of-take List/drop-of-take List/take-of-take])
+             (l/have less (= (min (l/nat (l/int (:commit-index (:mem node)))) (- (+ (l/nat (l/int top)) 1) 1))
+                             (- (+ (l/nat (l/int (:commit-index (:mem node)))) 1) 1)) :by [l/omega])
+             (l/rw [less])])
+      (l/have same := (cm/take-eq-of-agree _ _ _ agree))
+      (l/unfold store-of? :at store)
+      (l/unfold keeps?)
+      (l/rw [start])
+      (l/exact [real
+                (by (l/rw [List/length-drop List/length-take]) l/omega)
+                snap snap-below
+                [own contig log-is (by (l/rw [same]))]
+                (by (l/rw [store same]))])]}))
+
+(l/deflemma all-keep-to-commit
+  "All nodes keep to what is committed, when none has committed more."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [ms [:vec Node]] [nodes [:vec Node]]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]] [t :nat] [xs [:vec Entry]] [c :i32]]
+  (l/given [near (all-beside? ms nodes)
+            inv (ms/dyn-inv? universe init cap ms G lid L)
+            ok (ms/dyn-commit-ok? init ms G lid t xs c)
+            most (l/forall [m :in ms] (<= (l/int (:commit-index (:disk m))) (l/int c)))]
+    (l/forall [n :in nodes] (keeps? (:mem n) (List/drop 1 (List/take (+ (l/nat (l/int c)) 1) xs))))
+    {:proof
+     [(l/obtain [[_ all-ok] ghost _ _ chains snaps _ _ _ _ _ complete _ _ _ commits _] := inv)
+      (l/intro n n-in)
+      (l/obtain [m m-in [mem disk _]] := (the-one-beside ms nodes n near n-in))
+      (l/have saved (= (:mem n) (:disk m)) := (Eq/trans (Eq/symm mem) (And/left (And/left (all-ok m m-in)))))
+      (l/have m-ok := (commits m m-in))
+      (l/obtain [contig _ snap-real _ snap-le log-is _ store-is] := (snaps m m-in))
+      (l/obtain [_ own-small] := (ms/dyn-commit-ok-len _ _ _ _ _ _ _ m-ok))
+      (l/exact (a-node-keeps n (L (:id (:disk m))) xs c
+                 (And/right (ms/dyn-commit-ok-len _ _ _ _ _ _ _ ok))
+                 (by (l/rw [saved]) (l/exact (And/left m-ok)))
+                 (by (l/rw [saved]) (l/exact (most m m-in)))
+                 (by (l/rw [saved]) (l/exact snap-real))
+                 (by (l/rw [saved]) (l/exact snap-le))
+                 contig
+                 (by (l/rw [saved]) (l/exact log-is))
+                 (by (l/rw [saved])
+                     (l/exact (ms/dyn-commits-meet init ms G lid _ _ _ _ _ _ (And/left ghost)
+                                (And/right chains) complete m-ok ok (most m m-in))))
+                 (by (l/unfold store-of?)
+                     (l/rw [saved])
+                     (l/exact (cm/committed-store-of-full (:disk m) (L (:id (:disk m)))
+                                contig snap-real snap-le own-small log-is store-is)))))]}))
+
+(l/deflemma the-one-of-it
+  "Each node of `ms` is beside one."
+  [[ms [:vec Node]] [nodes [:vec Node]] [m Node]]
+  (l/given [near (all-beside? ms nodes) m-in (l/in? m ms)]
+    (l/exists [n :in nodes] (beside? m n))
+    {:proof
+     [(l/obtain [size each] := near)
+      (l/obtain [i small is-m] := (List/in-has-a-position m-in))
+      (l/have n-small (< i (l/len nodes)) := (by l/omega))
+      (l/have n-in (l/in? (nth nodes i) nodes)
+        :by [(l/rw [List/nth-by-lookup (List/lookup-inside n-small)]) (l/simp)])
+      (l/refine [(nth nodes i) n-in ?_])
+      (l/have one := (each i n-small))
+      (l/have there (= (nth ms i) m)
+        :by [(l/rw [List/nth-by-lookup (List/lookup-inside small) is-m]) (l/simp)])
+      (l/rw [there] :at one)
+      (l/exact one)]}))
+
+(l/deflemma the-rest-is-in-the-log
+  "What is behind `history` in the whole log `own` is in the log after a snapshot that isn't
+  behind it."
+  [[own [:vec Entry]] [history [:vec Entry]] [more [:vec Entry]] [to :nat] [snap :nat]]
+  (l/given [is (= (concat history more) (List/drop 1 (List/take (+ to 1) own)))
+            near (<= snap (l/len history))]
+    (l/forall [e :in more] (l/in? e (List/drop snap own)))
+    {:proof
+     [(l/intro e e-in)
+      (l/have rest (= more (List/drop (l/len history) (concat history more))) :by [(l/simp)])
+      (l/rw [rest is List/drop-drop List/drop-of-take] :at e-in)
+      (l/have there := (List/in-take-is-in e-in))
+      (l/have far (= (+ 1 (l/len history)) (+ snap (- (+ 1 (l/len history)) snap))) :by [l/omega])
+      (l/rw [far (<- List/drop-drop)] :at there)
+      (l/exact (List/in-drop-is-in there))]}))
+
+(l/deflemma history-grows
+  "With what the nodes have committed until now, the history begins as before. What is new in
+  it is in a node's log, or a node has forgotten more than the history had."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
+    (l/exists [more [:vec Entry]]
+      (and (inv? universe init cap nodes (concat history more))
+           (l/forall [n :in nodes] (keeps? (:mem n) (concat history more)))
+           (l/forall [e :in more]
+             (l/exists [n :in nodes]
+               (or (l/in? e (:log (:mem n)))
+                   (< (l/len history) (l/nat (l/int (:snapshot-index (:mem n))))))))))
+    {:proof
+     [(l/obtain [ms near [G lid L kept [t xs c ok same]]] := inv)
+      (l/if [enough (l/forall [m :in ms] (<= (l/int (:commit-index (:disk m))) (l/int c)))]
+        [(l/refine [[] ?_ ?_ (fn [e e-in] (by (l/simp :at e-in)))])
+         [(l/simp) (l/exact [ms near [G lid L kept [t xs c ok same]]])]
+         [(l/simp :only [List/append-nil])
+          (l/rw [same])
+          (l/exact (all-keep-to-commit universe init cap ms nodes G lid L t xs c near kept ok enough))]]
+        [(l/have some (< 0 (l/len ms))
+           :by [(l/if [none (= (l/len ms) 0)]
+                  [(l/have empty := (Iff/forward List/length-eq-zero-iff none))
+                   (l/exact (absurd (fn [m m-in] (by (l/rw [empty] :at m-in) (l/simp :at m-in))) enough))]
+                  l/omega)])
+         (l/obtain [x x-in most] := (cl/one-node-committed-most ms some))
+         (l/have less (<= (l/int c) (l/int (:commit-index (:disk x))))
+           :by [(l/if [le (<= (l/int c) (l/int (:commit-index (:disk x))))]
+                  (l/exact le)
+                  (l/exact (absurd (fn [m m-in] (by (l/have one := (most m m-in)) l/omega)) enough)))])
+         (l/have kept0 := kept)
+         (l/obtain [_ ghost _ _ chains _ _ _ _ _ _ complete _ _ _ commits _] := kept0)
+         (l/have x-ok := (commits x x-in))
+         (l/obtain [low small] := (ms/dyn-commit-ok-len _ _ _ _ _ _ _ x-ok))
+         (l/have agree := (ms/dyn-commits-meet init ms G lid _ _ _ _ _ _ (And/left ghost)
+                            (And/right chains) complete ok x-ok less))
+         (l/obtain [more longer]
+           := (beginning-of-a-beginning (L (:id (:disk x))) (l/nat (l/int c)) (l/nat (l/int (:commit-index (:disk x))))
+                (by l/omega) (And/left (And/right agree))))
+         (l/have is (= (concat history more)
+                       (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk x)))) 1) (L (:id (:disk x))))))
+           :by [(l/rw [same (cm/take-eq-of-agree _ _ _ agree) longer])])
+         (l/refine [more [ms near [G lid L kept [_ _ _ x-ok is]]] ?_ (fn [e e-in] ?_)])
+         [(l/rw [is])
+          (l/exact (all-keep-to-commit universe init cap ms nodes G lid L _ _ _ near kept x-ok most))]
+         [(l/obtain [n n-in [mem _]] := (the-one-of-it ms nodes x near x-in))
+          (l/refine [n n-in ?_])
+          (l/obtain [[_ all-ok] _ _ _ _ snaps _] := kept)
+          (l/have saved (= (:mem n) (:disk x)) := (Eq/trans (Eq/symm mem) (And/left (And/left (all-ok x x-in)))))
+          (l/rw [saved])
+          (l/if [behind (< (l/len history) (l/nat (l/int (:snapshot-index (:disk x)))))]
+            (l/exact (Or/right behind))
+            [(l/obtain [_ _ _ _ _ log-is _] := (snaps x x-in))
+             (l/rw [log-is])
+             (l/exact (Or/left (the-rest-is-in-the-log _ history more _ _ is (by l/omega) e e-in)))])]])]}))
+
+(l/deflemma history-is-short
+  "It has no more entries than an index can count."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
+    (< (l/len history) 2147483648)
+    {:proof
+     [(l/obtain [ms _ [G lid L _ [t xs c ok same]]] := inv)
+      (l/have top := (Int32/value-below c))
+      (l/rw [same List/length-drop List/length-take])
+      l/omega]}))
+
+(l/deflemma all-seen-to-keep
+  [[nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [keep (l/forall [n :in nodes] (keeps? (:mem n) history)) short (< (l/len history) 2147483648)]
+    (= (n/all-keep-to? nodes history) true)
+    {:proof
+     [(l/simp :only [n/all-keep-to? List/every-iff-each])
+      (l/exact (fn [n n-in] (seen-to-keep n history (keep n n-in) short)))]}))
+
+(l/defprop numbered?
+  "The entries of `history` are number 1, 2, 3 and so on of the log."
+  [[history [:vec Entry]]]
+  (l/forall [i :nat] (l/implies (< i (l/len history)) (= (l/int (:index (nth history i))) (+ i 1)))))
+
+(l/deflemma history-is-numbered
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
+    (numbered? history)
+    {:proof
+     [(l/obtain [ms _ [G lid L [_ [_ ghost] _] [t xs c ok same]]] := inv)
+      (l/obtain [_ [u j [_ _ agree _]]] := ok)
+      (l/obtain [contig _] := (ghost u))
+      (l/rw [same (cm/take-eq-of-agree _ _ _ agree)])
+      (l/intro i small)
+      (l/have at-i := (lm/drop-contig _ 1 (cm/take-contig-from0 (G u) _ contig) i small))
+      (l/rw [at-i])
+      l/omega]}))
+
+(l/deflemma work-with-one-more
+  [[actions [:vec DynAction]] [a DynAction]]
+  (= (n/work (concat actions [a])) (+ (n/work actions) (n/size-of a)))
+  {:proof [(l/simp [n/work])]})
 
 (l/deflemma run-cluster-inv
-  "It holds after any actions."
+  "The invariant holds after any actions."
   [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (l/len actions) 2147483647)]
-    (run-inv? universe init (l/len actions) (l/result w (n/run-cluster universe init actions)))
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (n/work actions) 2147483647)]
+    (run-inv? universe init (n/work actions) (l/result w (n/run-cluster universe init actions)) [])
     {:proof
      [(l/obtain [distinct _ _ valid _] := (ms/dyn-ids-ok-spec universe init ok))
-      (l/unfold n/run-cluster)
-      (l/have counted
-        (run-inv? universe init (+ 0 (l/len actions))
-                  (l/result w (n/run-from (m/boot-dyn universe init) actions)))
-        := (l/reduce-count
-             (fn [k nodes] (run-inv? universe init k nodes))
-             _ (l/len actions)
-             (fn [k acc a [sent inv] small]
-               (cluster-step-inv _ universe init k _ a distinct valid (by l/omega) sent inv))
-             actions 0 _
-             (boot-inv universe init ok)
-             (by l/omega)))
-      (l/simp :at counted)
-      (l/exact counted)]}))
+      (l/have each
+        (l/forall [size :nat acts [:vec DynAction]]
+          (l/implies (= (l/len acts) size) (< (n/work acts) 2147483647)
+            (run-inv? universe init (n/work acts) (l/result w (n/run-cluster universe init acts)) [])))
+        :by [(l/intro size)
+             (l/induction size :ih ih
+               0
+               [(l/intro acts none _)
+                (l/rw [(Iff/forward List/length-eq-zero-iff none)])
+                (l/simp [n/run-cluster n/run-from n/work])
+                (l/exact (boot-inv universe init ok))]
+               (inc k)
+               [(l/intro acts size small)
+                (l/obtain (or none [before a is]) := (List/empty-or-has-last acts))
+                [(l/rw [none] :at size) (l/simp :at size)]
+                [(l/subst is)
+                 (l/rw [List/concat-eq-append] :at [size small :goal])
+                 (l/rw [work-with-one-more] :at [small :goal])
+                 (l/have kept := (ih before (by (l/simp :at size) l/omega) (by l/omega)))
+                 (l/unfold n/run-cluster n/run-from)
+                 (l/simp :only [List/foldl-append List/foldl])
+                 (l/exact (cluster-step-inv _ universe init _ _ [] a distinct valid small kept))]])])
+      (l/exact (each _ actions rfl short))]}))
 
 ;; ---------------------------------------------------------------------------
 ;; Raft's promises.
@@ -1341,14 +1903,16 @@
 
 (l/deflemma leaders-agree-of
   "No two nodes lead in the same term."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (l/given [inv (plain-inv? universe init cap (plain-nodes nodes))]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
     (= (s/leaders-agree? nodes) true)
     {:proof
-     [(l/obtain [G lid L kept] := inv)
+     [(l/obtain [ms near [G lid L kept _]] := inv)
       (l/have agree := (ms/dyn-leaders-agree-of universe init _ _ G lid L kept))
-      (l/simp [s/leaders-agree? s/leaders-agree-across? plain-nodes List/foldl-map plain s/leader?] :at agree)
-      (l/simp [s/leaders-agree? s/leaders-agree-across? s/leader?])
+      (l/have bare-ones (l/forall [ns [:vec Node]] (= (s/leaders-agree? (map bare ns)) (s/leaders-agree? ns)))
+        :by [(l/intro ns) (l/unfold s/leaders-agree? s/leaders-agree-across?)
+             (l/simp :only [List/foldl-map]) (l/exact rfl)])
+      (l/rw [(<- (bare-ones nodes)) (<- (bare-beside ms nodes near)) (bare-ones ms)])
       (l/exact agree)]}))
 
 (l/defthm election-safety
@@ -1358,33 +1922,33 @@
   (n/election-safety)
   {:proof
    [(l/intro universe init actions ok short)
-    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok (by (l/simp :using short))))
-    (l/exact (leaders-agree-of universe init _ _ inv))]})
+    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
+    (l/exact (leaders-agree-of universe init _ _ _ inv))]})
 
 (l/deflemma leaders-send
   "What a leader sends is from the one leader of its term."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (l/given [inv (plain-inv? universe init cap (plain-nodes nodes))]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
     (l/exists [lid [:fn :nat :i32]]
       (l/forall [msg :in (s/network nodes)]
         (l/implies (= (s/leader-msg? msg) true) (= (:from msg) (lid (:term msg))))))
     {:proof
-     [(l/obtain [G lid L [_ _ _ _ _ _ _ sent snap-sent _]] := inv)
+     [(l/obtain [ms near [G lid L [_ _ _ _ _ _ _ sent snap-sent _] _]] := inv)
       (l/refine [lid (fn [msg msg-in leads] ?_)])
       (l/simp [s/leader-msg?] :at leads)
-      (l/have in-plain := (Iff/backward (mem-plain-network nodes msg
-                                     (fn [now] (by (l/simp [now] :at leads)))) msg-in))
+      (l/have there := (sent-beside ms nodes near msg msg-in
+                         (fn [now] (by (l/simp [now] :at leads)))))
       (l/obtain (or entries snap) := leads)
-      [(l/obtain [_ _ from _] := (sent msg in-plain entries)) (l/exact from)]
-      [(l/obtain [_ _ from _] := (snap-sent msg in-plain snap)) (l/exact from)]]}))
+      [(l/obtain [_ _ from _] := (sent msg there entries)) (l/exact from)]
+      [(l/obtain [_ _ from _] := (snap-sent msg there snap)) (l/exact from)]]}))
 
 (l/deflemma one-sender-of
   "So what is sent in one term comes from one node."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (l/given [inv (plain-inv? universe init cap (plain-nodes nodes))]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
     (= (s/ae-senders-agree? (s/network nodes)) true)
     {:proof
-     [(l/obtain [lid from-lid] := (leaders-send universe init cap nodes inv))
+     [(l/obtain [lid from-lid] := (leaders-send universe init cap nodes history inv))
       (l/unfold s/ae-senders-agree?)
       (l/apply l/reduce-true)
       (l/intro a a-in)
@@ -1405,44 +1969,62 @@
   (n/one-sender-per-term)
   {:proof
    [(l/intro universe init actions ok short)
-    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok (by (l/simp :using short))))
-    (l/exact (one-sender-of universe init _ _ inv))]})
+    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
+    (l/exact (one-sender-of universe init _ _ _ inv))]})
+
+(l/deflemma logs-match-of
+  "When two logs have the same entry at an index, they are the same up to it."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
+    (= (s/logs-match? nodes) true)
+    {:proof
+     [(l/obtain [ms near [G lid L kept _]] := inv)
+      (l/have agree := (ms/dyn-logs-match-of universe init _ _ G lid L kept))
+      (l/have bare-ones (l/forall [ns [:vec Node]] (= (s/logs-match? (map bare ns)) (s/logs-match? ns)))
+        :by [(l/intro ns) (l/unfold s/logs-match?) (l/simp :only [List/foldl-map]) (l/exact rfl)])
+      (l/rw [(<- (bare-ones nodes)) (<- (bare-beside ms nodes near)) (bare-ones ms)])
+      (l/exact agree)]}))
 
 (l/defthm log-matching
   "When two logs have the same entry at an index, they are the same up to it."
   (n/log-matching)
   {:proof
    [(l/intro universe init actions ok short)
-    (l/obtain [_ [G lid L inv]] := (run-cluster-inv _ universe init actions ok (by (l/simp :using short))))
-    (l/have agree := (ms/dyn-logs-match-of universe init _ _ G lid L inv))
-    (l/unfold s/logs-match? plain-nodes :at agree)
-    (l/simp :only [List/foldl-map plain] :at agree)
-    (l/unfold s/logs-match?)
-    (l/exact agree)]})
+    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
+    (l/exact (logs-match-of universe init _ _ _ inv))]})
+
+(l/deflemma leaders-complete-of
+  "A leader has every entry that was committed in its term or an earlier one."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
+    (= (s/leaders-complete? nodes) true)
+    {:proof
+     [(l/obtain [ms near [G lid L kept _]] := inv)
+      (l/have agree := (ms/dyn-leaders-complete-of universe init _ _ G lid L kept))
+      (l/have bare-ones (l/forall [ns [:vec Node]] (= (s/leaders-complete? (map bare ns)) (s/leaders-complete? ns)))
+        :by [(l/intro ns) (l/unfold s/leaders-complete?) (l/simp :only [List/foldl-map]) (l/exact rfl)])
+      (l/rw [(<- (bare-ones nodes)) (<- (bare-beside ms nodes near)) (bare-ones ms)])
+      (l/exact agree)]}))
 
 (l/defthm leader-completeness
   "A leader has every entry that was committed in its term or an earlier one."
   (n/leader-completeness)
   {:proof
    [(l/intro universe init actions ok short)
-    (l/obtain [_ [G lid L inv]] := (run-cluster-inv _ universe init actions ok (by (l/simp :using short))))
-    (l/have agree := (ms/dyn-leaders-complete-of universe init _ _ G lid L inv))
-    (l/unfold s/leaders-complete? s/leader? plain-nodes :at agree)
-    (l/simp :only [List/foldl-map plain] :at agree)
-    (l/unfold s/leaders-complete? s/leader?)
-    (l/exact agree)]})
+    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
+    (l/exact (leaders-complete-of universe init _ _ _ inv))]})
 
 (l/deflemma commits-agree-of
   "No two nodes commit different entries at the same index."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (l/given [inv (plain-inv? universe init cap (plain-nodes nodes))]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
     (= (s/commits-agree? nodes) true)
     {:proof
-     [(l/obtain [G lid L kept] := inv)
+     [(l/obtain [ms near [G lid L kept _]] := inv)
       (l/have agree := (ms/dyn-commits-agree-of universe init _ _ G lid L kept))
-      (l/unfold s/commits-agree? plain-nodes :at agree)
-      (l/simp :only [List/foldl-map plain] :at agree)
-      (l/unfold s/commits-agree?)
+      (l/have bare-ones (l/forall [ns [:vec Node]] (= (s/commits-agree? (map bare ns)) (s/commits-agree? ns)))
+        :by [(l/intro ns) (l/simp :only [s/commits-agree? List/foldl-map bare])])
+      (l/rw [(<- (bare-ones nodes)) (<- (bare-beside ms nodes near)) (bare-ones ms)])
       (l/exact agree)]}))
 
 (l/defthm state-machine-safety
@@ -1451,20 +2033,21 @@
   (n/state-machine-safety)
   {:proof
    [(l/intro universe init actions ok short)
-    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok (by (l/simp :using short))))
-    (l/exact (commits-agree-of universe init _ _ inv))]})
+    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
+    (l/exact (commits-agree-of universe init _ _ _ inv))]})
 
 (l/deflemma same-stores-of
   "So two nodes that committed as much have the same store."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (l/given [inv (plain-inv? universe init cap (plain-nodes nodes))]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (inv? universe init cap nodes history)]
     (= (s/same-stores? nodes w/apply-command) true)
     {:proof
-     [(l/obtain [G lid L kept] := inv)
+     [(l/obtain [ms near [G lid L kept _]] := inv)
       (l/have same := (ms/dyn-same-stores-of universe init _ _ G lid L kept))
-      (l/unfold s/same-stores? plain-nodes :at same)
-      (l/simp :only [List/every-of-map plain] :at same)
-      (l/unfold s/same-stores?)
+      (l/have bare-ones (l/forall [ns [:vec Node]]
+                          (= (s/same-stores? (map bare ns) w/apply-command) (s/same-stores? ns w/apply-command)))
+        :by [(l/intro ns) (l/unfold s/same-stores?) (l/simp :only [List/every-of-map]) (l/exact rfl)])
+      (l/rw [(<- (bare-ones nodes)) (<- (bare-beside ms nodes near)) (bare-ones ms)])
       (l/exact same)]}))
 
 (l/defthm same-store
@@ -1473,5 +2056,5 @@
   (n/same-store)
   {:proof
    [(l/intro universe init actions ok short)
-    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok (by (l/simp :using short))))
-    (l/exact (same-stores-of universe init _ _ inv))]})
+    (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
+    (l/exact (same-stores-of universe init _ _ _ inv))]})

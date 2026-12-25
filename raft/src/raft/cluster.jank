@@ -1,5 +1,6 @@
 (ns raft.cluster
-  (:require [raft.core :as core]))
+  (:require [raft.bin :as bin]
+            [raft.core :as core]))
 
 (defn empty-nodes []
   {})
@@ -48,11 +49,40 @@
                      (core/last-index (:log state))
                      (core/last-term (:log state))))
 
-(defn append-msg [leader peer]
+(defn max-room
+  "How many bytes of entries one message may have before the last of them. A frame has at
+  most 4 MiB (raft.wire), so a command has to stay below 2 MiB."
+  []
+  2097152)
+
+(defn entry-size
+  "How many bytes the entry `e` has in a message."
+  [e]
+  (+ 117 (* 9 (count (:config e))) (count (bin/body-bytes (:command e)))))
+
+(defn take-entry
+  "`taken` with the entry `e` too, unless `e` is before the index `next` or no room is left."
+  [next taken e]
+  (if (or (< (:index e) next) (<= (:room taken) 0))
+    taken
+    {:entries (conj (:entries taken) e)
+     :room (- (:room taken) (entry-size e))}))
+
+(defn entries-for
+  "The entries of `log` from the index `next` on, as long as there is any `room` left."
+  [log next room]
+  (:entries (reduce (fn [taken e] (take-entry next taken e))
+                    {:entries [] :room room}
+                    log)))
+
+(defn append-msg
+  "What `peer` lacks of the leader's log, as much as `room` bytes hold. Without room it only
+  says that the leader is there."
+  [leader peer room]
   (let [next (core/next-index leader peer)
         prev (dec next)
         prev-entry (core/entry-at (:log leader) prev)
-        entries (vec (filter (fn [e] (>= (:index e) next)) (:log leader)))]
+        entries (entries-for (:log leader) next room)]
     (core/append-request (:id leader) peer
                          (:current-term leader)
                          (:id leader)
@@ -74,15 +104,15 @@
 
 ;; Raft §7: when a peer's next-index falls at or below a compacted leader's
 ;; snapshot-index, replicate via InstallSnapshot instead of AppendEntries.
-(defn replicate-msg [leader peer]
+(defn replicate-msg [leader peer room]
   (if (and (> (:snapshot-index leader) 0)
            (<= (core/next-index leader peer) (:snapshot-index leader)))
     (install-snapshot-msg leader peer)
-    (append-msg leader peer)))
+    (append-msg leader peer room)))
 
 (defn broadcast-append [cluster leader]
   (let [peers (filter (fn [p] (not= p (:id leader))) (:peers leader))]
-    (enqueue-all cluster (map (fn [p] (append-msg leader p)) peers))))
+    (enqueue-all cluster (map (fn [p] (append-msg leader p (max-room))) peers))))
 
 (defn start-election [cluster id]
   (if (node-down? cluster id)
@@ -148,7 +178,7 @@
           s (core/handle-append-response target msg)
           c (set-node cluster (:to msg) s)]
       (if (append-response-send? target s msg)
-        (enqueue c (append-msg s (:from msg)))
+        (enqueue c (append-msg s (:from msg) (max-room)))
         c))))
 
 (defn deliver-one [cluster]

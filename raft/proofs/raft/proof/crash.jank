@@ -31,26 +31,30 @@
 (l/defstruct-model Step
   [[:kind :keyword]          ; :deliver msg, :tick (the node's timer fired:
                              ; a leader's heartbeat, anyone else's election),
-                             ; :submit (a client submits command),
+                             ; :submit (a client submits a command),
                              ; :submit-client (deduplicated client request),
+                             ; :submit-batch (raft.proof.node: `commands` at once),
                              ; :compact (compact committed log up to compact-index),
                              ; :add-peer (replicated single-server add), or
                              ; :remove-peer (replicated single-server remove)
    [:msg Message]
    [:crash :bool]            ; crash after the first `cut` I/O events
    [:cut :nat]
-   [:command :nat]
+   [:command :any]
    [:client-id :i32]
    [:request-id :i32]
    [:compact-index :i32]
    [:peer :i32]
-   [:learners [:vec :i32]]]) ; :tick and :add-peer: the learners that a leader has
+   [:learners [:vec :i32]]   ; :tick and :add-peer: the learners that a leader has
+   [:rooms [:map :i32 :i64]] ; how much each peer may get now of the entries it lacks
+   [:commands [:vec :any]]])
 
 ;; One action on a server in memory state st: its I/O events and the state it
 ;; leaves in memory. old? selects the pre-R1 vote handler.
 (defn act [st step old?]
   (reset! w/events [])
   (let [srv (w/model-server st)]
+    (reset! (:rooms srv) (:rooms step))
     (if (= (:kind step) :tick)
       ;; The model's clock reads 0 and every deadline in model-server is 0:
       ;; the timer is due whenever the scheduler picks this action.
@@ -185,7 +189,7 @@
 (def node (core/new-state 1 [1 2 3]))
 
 (defn deliver-step [m crash cut]
-  {:kind :deliver :msg m :crash crash :cut cut :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []})
+  {:kind :deliver :msg m :crash crash :cut cut :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands []})
 
 ;; (vote-request from to term candidate-id last-log-index last-log-term)
 (def rv2 (core/vote-request 2 1 2 2 0 0))
@@ -202,7 +206,7 @@
 (def actions
   (vec (for [a [{:kind :deliver :msg rv2} {:kind :deliver :msg rv3} {:kind :tick :msg rv2}]
              c [[false 0] [true 0] [true 1] [true 2]]]
-         (assoc a :crash (first c) :cut (second c) :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []))))
+         (assoc a :crash (first c) :cut (second c) :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands []))))
 
 (def wide-runs
   (vec (for [a actions b actions] [a b])))
@@ -234,12 +238,14 @@
   "The server votes for 2, crashes, and votes for 3 in the same term."
   core/restarted
   {(assoc state
+          :commit-index (:snapshot-index state)
           :role :follower
           :leader 0
           :votes []
           :match (empty-peer-map)
           :next (empty-peer-map))
    (assoc state
+          :commit-index (:snapshot-index state)
           :role :follower
           :leader 0
           :votes []

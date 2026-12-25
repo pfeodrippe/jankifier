@@ -1,0 +1,270 @@
+(ns raft.proof.limited-sends
+  "A leader sends a peer that is behind some entries at a time (raft.server/send-entries!):
+  the next ones that it lacks, and nothing more until it answered or didn't for a while.
+
+    - the-next-entry-is-sent: a message with any room begins with the next entry that the
+      peer lacks, however large that is. So a peer never stays behind for the size of what
+      it lacks.
+    - a-message-stays-small: beyond the room there is at most one entry.
+    - who-owes-an-answer-waits, an-answer-makes-room, others-get-what-they-got: what
+      raft.server/room gives.
+
+  The proofs of the cluster let the room be any number (raft.proof.world)."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [raft.bin :as bin]
+            [raft.cluster :as cluster]
+            [raft.core :as core]
+            [raft.server :as server]
+            [raft.proof.model :refer [Entry Message Room Taken]]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.or :as Or]
+            [lean.core :refer [if-fails if-holds rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; The entries of a message
+;; ---------------------------------------------------------------------------
+
+(l/deflemma what-was-taken-stays-first
+  "What a message has already stays at its front."
+  [[log [:vec Entry]] [next :i32] [first-one Entry] [others [:vec Entry]] [room Room]]
+  (l/exists [more [:vec Entry]]
+    (= (:entries (reduce (fn [taken e] (cluster/take-entry next taken e))
+                         {:entries (cons first-one others) :room room} log))
+       (cons first-one more)))
+  {:proof
+   [(l/induction log :generalizing [others room] :ih ih
+      [] (l/exact [others rfl])
+      [e & es]
+      [(l/simp :only [List/foldl])
+       (l/if [before (< (:index e) next)]
+         [(l/simp :only [cluster/take-entry before])
+          (l/exact (ih others room))]
+         (l/if [full (<= room 0)]
+           [(l/simp [cluster/take-entry before full])
+            (l/exact (ih others room))]
+           [(l/simp [cluster/take-entry before full])
+            (l/exact (ih _ _))]))])]})
+
+(l/defthm the-next-entry-is-sent
+  "With any room, the first entry of a message is the first that the peer lacks."
+  [[log [:vec Entry]] [next :i32] [room :i64]]
+  (l/given [some-room (< 0 room)]
+    (= (first (cluster/entries-for log next room))
+       (first (filter (fn [e] (>= (:index e) next)) log)))
+    {:proof
+     [(l/unfold cluster/entries-for)
+      (l/induction log :ih ih
+        [] (l/simp)
+        [e & es]
+        [(l/simp :only [List/foldl])
+         (l/if [before (< (:index e) next)]
+           [(l/have same (= (cluster/take-entry next {:entries [] :room room} e) {:entries [] :room room})
+              :by (l/simp [cluster/take-entry before]))
+            (l/rw [same ih])
+            (l/simp [before])]
+           [(l/have full (not (<= room 0)) :by [l/omega])
+            (l/have one (= (cluster/take-entry next {:entries [] :room room} e)
+                           {:entries [e] :room (- room (cluster/entry-size e))})
+              :by (l/simp [cluster/take-entry before full]))
+            (l/obtain [more all] := (what-was-taken-stays-first es next e [] (- room (cluster/entry-size e))))
+            (l/have lacks-it (<= next (:index e)) := (Iff/forward Int32/not-less before))
+            (l/rw [one all])
+            (l/simp [lacks-it])])])]}))
+
+(l/defspec size
+  "How many bytes the entries have."
+  [[entries [:vec Entry]]] :i64
+  (reduce (fn [[total :i64] [e Entry]] (+' total (cluster/entry-size e))) 0 entries))
+
+(l/deflemma one-more-is-larger
+  [[entries [:vec Entry]] [e Entry]]
+  (= (size (conj entries e)) (+' (size entries) (cluster/entry-size e)))
+  {:proof [(l/simp [size])]})
+
+(l/deflemma taken-stay-small
+  "What is taken has at most one entry more than there was room for."
+  [[log [:vec Entry]] [next :i32] [most :i64] [start :i64] [taken Taken]]
+  (l/given [each (l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) most)))
+            until-now (or (= (+' (size (:entries taken)) (:room taken)) start) (<= (:room taken) 0))
+            small (<= (size (:entries taken)) (+' start most))
+            start-fits (<= start 2147483647) most-fits (<= most 2147483647)
+            room-fits (<= (:room taken) start)
+            real (<= 0 most)]
+    (<= (size (:entries (reduce (fn [t e] (cluster/take-entry next t e)) taken log))) (+' start most))
+    {:proof
+     [(l/induction log :generalizing [taken] :ih ih
+        [] (l/exact small)
+        [e & es]
+        [(l/simp :only [List/foldl])
+         (l/have others (l/forall [e2 :in es] (and (<= 0 (cluster/entry-size e2)) (<= (cluster/entry-size e2) most)))
+           := (fn [e2 e2-in] (each e2 (List/in-rest _ e2-in))))
+         (l/obtain [above below] := (each e List/first-is-in))
+         (l/if [before (< (:index e) next)]
+           [(l/have same (= (cluster/take-entry next taken e) taken) :by [(l/simp [cluster/take-entry before])])
+            (l/rw [same])
+            (l/exact (ih taken others until-now small room-fits))]
+           (l/if [full (<= (:room taken) 0)]
+             [(l/have same (= (cluster/take-entry next taken e) taken) :by [(l/simp [cluster/take-entry full])])
+              (l/rw [same])
+              (l/exact (ih taken others until-now small room-fits))]
+             [(l/have left := (l/sub-of-fits (:room taken) (cluster/entry-size e) (by l/omega)))
+              (l/have one (= (cluster/take-entry next taken e)
+                             {:entries (conj (:entries taken) e) :room (-' (:room taken) (cluster/entry-size e))})
+                :by [(l/simp [cluster/take-entry before full left])])
+              (l/have more := (one-more-is-larger (:entries taken) e))
+              (l/rw [one])
+              (l/refine (ih _ others ?_ ?_ ?_))
+              [(l/simp :only [more]) l/omega]
+              [(l/simp :only [more]) l/omega]
+              [(l/simp :only []) l/omega]]))])]}))
+
+(l/defthm a-message-stays-small
+  "The entries of a message have at most 2 MiB and one entry more."
+  [[log [:vec Entry]] [next :i32] [most :i64]]
+  (l/given [each (l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) most)))
+            real (<= 0 most) fits (<= most 2147483647)]
+    (<= (size (cluster/entries-for log next (cluster/max-room))) (+' (cluster/max-room) most))
+    {:proof
+     [(l/have room (= (cluster/max-room) 2097152) := rfl)
+      (l/unfold cluster/entries-for)
+      (l/rw [room])
+      (l/exact (taken-stay-small log next most (by l/omega) 2097152 (by l/omega) {:entries [] :room 2097152} each
+                 (Or/left (by (l/simp [size]))) (by (l/simp [size]) l/omega) (by l/omega) fits (by l/omega) real))]}))
+
+;; ---------------------------------------------------------------------------
+;; How much a peer may get
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Asked [[:up-to :i32] [:until :i64]])
+
+(l/defstruct-model Sender
+  [[:asked [:atom [:map :i32 Asked]]]
+   [:clock [:fn :nil :i64]]])
+
+(l/defschema raft.server/answer-ms [] :i64)
+(l/defschema raft.server/owes-answer? [[server Sender] [peer :i32]] :bool)
+(l/defschema raft.server/room [[server Sender] [peer :i32]] :i64)
+(l/defschema raft.server/note-asked! [[server Sender] [peer :i32] [msg Message]] :nil)
+(l/defschema raft.server/note-answer! [[server Sender] [msg Message]] :nil)
+
+(defn time-of [server]
+  ((:clock server)))
+(l/defschema time-of [[server Sender]] :i64)
+
+(defn waits?
+  "Whether `peer` still has to answer for what `asked` says, at `now`."
+  [asked peer now]
+  (let [one (get asked peer)]
+    (and (some? one) (< now (:until one)))))
+(l/defschema waits? [[asked [:map :i32 Asked]] [peer :i32] [now :i64]] :bool)
+
+(l/deflemma the-room
+  "What a peer gets depends on what it was asked, and on the time."
+  [[w :world] [server Sender] [peer :i32]]
+  (= (l/result w (server/room server peer))
+     (if (= (waits? (l/deref-in w (:asked server)) peer (time-of server)) true) 0 (cluster/max-room)))
+  {:proof
+   [(l/simp [server/room server/owes-answer? waits? time-of])
+    l/grind]})
+
+(l/deflemma after-asking
+  "What a server knows after it sent the entries of `msg`."
+  [[w :world] [server Sender] [peer :i32] [msg Message]]
+  (l/given [there (l/in-world? w (:asked server)) entries (= (empty? (:entries msg)) false)]
+    (= (l/deref-in (l/after w (server/note-asked! server peer msg)) (:asked server))
+       (assoc (l/deref-in w (:asked server)) peer
+              {:up-to (core/last-new-index msg) :until (+' (time-of server) (server/answer-ms))}))
+    {:proof [(l/simp :at entries) (l/simp [server/note-asked! entries there time-of])]}))
+
+(defn answers?
+  "Whether `msg` answers for all that its sender was asked, or refuses."
+  [asked msg]
+  (let [one (get asked (:from msg))]
+    (and (some? one) (or (not (:success msg)) (>= (:match-index msg) (:up-to one))))))
+(l/defschema answers? [[asked [:map :i32 Asked]] [msg Message]] :bool)
+
+(l/deflemma after-the-answer
+  "What a server knows after the answer `msg`."
+  [[w :world] [server Sender] [msg Message]]
+  (l/given [there (l/in-world? w (:asked server))]
+    (= (l/deref-in (l/after w (server/note-answer! server msg)) (:asked server))
+       (if (= (answers? (l/deref-in w (:asked server)) msg) true)
+         (dissoc (l/deref-in w (:asked server)) (:from msg))
+         (l/deref-in w (:asked server))))
+    {:proof
+     [(l/simp [server/note-answer! answers? there])
+      l/grind]}))
+
+(l/defspec at
+  "The server when its clock says `now`."
+  [[server Sender] [now :i64]] Sender
+  (assoc server :clock (fn [_] now)))
+
+(l/defthm who-owes-an-answer-waits
+  "A peer that was sent entries gets no more for `answer-ms`, and then all the room again."
+  [[w :world] [server Sender] [peer :i32] [msg Message] [now :i64] [later :i64]]
+  (l/given [there (l/in-world? w (:asked server))
+            entries (= (empty? (:entries msg)) false)]
+    (= (l/result (l/after w (server/note-asked! (at server now) peer msg)) (server/room (at server later) peer))
+       (if (< later (+' now 300)) 0 (cluster/max-room)))
+    {:proof
+     [(l/have same (= (:asked (at server later)) (:asked (at server now))) := rfl)
+      (l/have one (= (time-of (at server now)) now) := rfl)
+      (l/have two (= (time-of (at server later)) later) := rfl)
+      (l/rw [the-room same (after-asking w (at server now) peer msg there entries) one two])
+      (l/simp [waits? l/get-after-assoc server/answer-ms])]}))
+
+(l/defthm a-heartbeat-asks-nothing
+  "A message without entries needs no answer."
+  [[w :world] [server Sender] [peer :i32] [msg Message]]
+  (l/given [none (= (empty? (:entries msg)) true)]
+    (= (l/after w (server/note-asked! server peer msg)) w)
+    {:proof [(l/simp :at none) (l/simp [server/note-asked! none])]}))
+
+(l/defthm an-answer-makes-room
+  "When a peer answers for all that it was sent, or refuses, it gets all the room again."
+  [[w :world] [server Sender] [msg Message]]
+  (l/given [there (l/in-world? w (:asked server))
+            answers (= (answers? (l/deref-in w (:asked server)) msg) true)]
+    (= (l/result (l/after w (server/note-answer! server msg)) (server/room server (:from msg)))
+       (cluster/max-room))
+    {:proof
+     [(l/rw [the-room (after-the-answer w server msg there) (if-holds answers)])
+      (l/simp [waits? l/get-after-dissoc])]}))
+
+(l/defthm others-get-what-they-got
+  "What one peer is sent, and what it answers, changes nothing for another one."
+  [[w :world] [server Sender] [peer :i32] [other :i32] [msg Message]]
+  (l/given [there (l/in-world? w (:asked server)) apart (not= other peer)]
+    (and (= (l/result (l/after w (server/note-asked! server peer msg)) (server/room server other))
+            (l/result w (server/room server other)))
+         (l/implies (= (:from msg) peer)
+           (= (l/result (l/after w (server/note-answer! server msg)) (server/room server other))
+              (l/result w (server/room server other)))))
+    {:proof
+     [(l/refine [?_ (fn [from] ?_)])
+      [(l/if [none (= (empty? (:entries msg)) true)]
+         (l/rw [(a-heartbeat-asks-nothing w server peer msg none)])
+         [(l/rw [the-room the-room (after-asking w server peer msg there (by (l/simp :at none) (l/simp [none])))])
+          (l/simp [waits? l/get-after-assoc apart])])]
+      [(l/rw [the-room the-room (after-the-answer w server msg there)])
+       (l/if [answers (= (answers? (l/deref-in w (:asked server)) msg) true)]
+         [(l/rw [(if-holds answers)])
+          (l/simp [waits? l/get-after-dissoc from apart])]
+         (l/rw [(if-fails answers)]))]]}))
+
+(l/defmutant a-large-entry-never-fits
+  "An entry is only taken when there is room for all of it: a peer that lacks a larger one
+  is never sent anything again."
+  cluster/take-entry
+  {(<= (:room taken) 0) (< (:room taken) (entry-size e))}
+  {:noticed-by [the-next-entry-is-sent]})
+
+(l/defmutant asks-forever
+  "A peer that doesn't answer is never sent anything again: a lost message is enough."
+  server/owes-answer?
+  {(< ((:clock server)) (:until asked)) true}
+  {:noticed-by [who-owes-an-answer-waits]})

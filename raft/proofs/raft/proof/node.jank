@@ -1,8 +1,9 @@
 (ns raft.proof.node
   "A cluster of nodes that run what raft.cli/run-node! runs. A message from the
   network goes to server/handle-ext!, as in the node's loop, a leader can hand its
-  place over with server/transfer-leadership! and make a learner a member with
-  server/promote-learner!, and the timer (server/tick!), clients, compaction and
+  place over with server/transfer-leadership!, make a learner a member with
+  server/promote-learner! and take several commands in one write with
+  server/submit-batch!, and the timer (server/tick!), clients, compaction and
   membership changes are raft.proof.membership's.
 
   An action says which learners the node has: any, since server/add-learner!, which
@@ -17,28 +18,30 @@
             [raft.core :as core]
             [raft.ops :as ops]
             [raft.server :as server]
+            [raft.sm :as sm]
             [raft.proof.crash :as c :refer [Handled Node Step]]
             [raft.proof.membership :as m :refer [DynAction]]
-            [raft.proof.model :refer [Message RaftState]]
+            [raft.proof.model :refer [Entry Message RaftState]]
             [raft.proof.ops-safety]
             [raft.proof.prod-features-safety]
             [raft.proof.servers :as s]
             [raft.proof.world :as w :refer [Server]]))
 
-(l/defschema raft.metrics/inc-counter! [[metrics [:maybe [:atom [:map :keyword :i32]]]] [k :keyword]] :nil)
 (l/defschema raft.server/handle-ext! [[server Server] [msg Message]] :nil)
 (l/defschema raft.server/transfer-leadership! [[server Server] [target :i32]] :bool)
 (l/defschema raft.server/add-learner! [[server Server] [peer :i32]] [:vec :i32])
 (l/defschema raft.server/promote-learner! [[server Server] [peer :i32]] :bool)
 
 (defn take-message
-  "A node in state `st` takes `msg` from the network."
-  [st msg]
+  "A node in state `st` takes `msg` from the network. `rooms` is what it may send its
+  peers now."
+  [st msg rooms]
   (reset! w/events [])
   (let [srv (w/model-server st)]
+    (reset! (:rooms srv) rooms)
     (server/handle-ext! srv msg)
     {:events (deref w/events) :state (deref (:state srv))}))
-(l/defschema take-message [[st RaftState] [msg Message]] Handled)
+(l/defschema take-message [[st RaftState] [msg Message] [rooms [:map :i32 :i64]]] Handled)
 
 (defn hand-over
   "A node in state `st` is asked to make `target` the leader."
@@ -51,21 +54,33 @@
 
 (defn promote
   "A node in state `st` with these learners is asked to make `peer` a member."
-  [st peer learners]
+  [st peer learners rooms]
   (reset! w/events [])
   (let [srv (w/model-server st)]
+    (reset! (:rooms srv) rooms)
     (reset! (:learners srv) learners)
     (server/promote-learner! srv peer)
     {:events (deref w/events) :state (deref (:state srv))}))
-(l/defschema promote [[st RaftState] [peer :i32] [learners [:vec :i32]]] Handled)
+(l/defschema promote [[st RaftState] [peer :i32] [learners [:vec :i32]] [rooms [:map :i32 :i64]]] Handled)
+
+(defn submit-batch
+  "A node in state `st` is asked to take these commands."
+  [st commands rooms]
+  (reset! w/events [])
+  (let [srv (w/model-server st)]
+    (reset! (:rooms srv) rooms)
+    (server/submit-batch! srv commands)
+    {:events (deref w/events) :state (deref (:state srv))}))
+(l/defschema submit-batch [[st RaftState] [commands [:vec :any]] [rooms [:map :i32 :i64]]] Handled)
 
 (defn act
   "What a node in state `st` writes and sends in a step, and its state after it."
   [st step]
   (case (:kind step)
-    :deliver (take-message st (:msg step))
+    :deliver (take-message st (:msg step) (:rooms step))
     :transfer (hand-over st (:peer step))
-    :promote (promote st (:peer step) (:learners step))
+    :promote (promote st (:peer step) (:learners step) (:rooms step))
+    :submit-batch (submit-batch st (:commands step) (:rooms step))
     (c/act st step false)))
 (l/defschema act [[st RaftState] [step Step]] Handled)
 
@@ -100,7 +115,7 @@
 (defn step-of
   "The step of an action that isn't a delivery."
   [a]
-  (if (or (= (:kind a) :transfer) (= (:kind a) :promote))
+  (if (or (= (:kind a) :transfer) (= (:kind a) :promote) (= (:kind a) :submit-batch))
     (assoc (m/dyn-step-of a) :kind (:kind a))
     (m/dyn-step-of a)))
 (l/defschema step-of [[a DynAction]] Step)
@@ -114,8 +129,8 @@
       (if (< (:pick a) (count net))
         (let [msg (nth net (:pick a))]
           (step-and-restart nodes (:to msg) {:kind :deliver :msg msg :crash (:crash a) :cut (:cut a)
-                                             :command 0 :client-id 0 :request-id 0
-                                             :compact-index 0 :peer 0 :learners []}))
+                                             :rooms (:rooms a) :command 0 :client-id 0 :request-id 0
+                                             :compact-index 0 :peer 0 :learners [] :commands []}))
         nodes))
     (step-and-restart nodes (:node a) (step-of a))))
 (l/defschema cluster-step [[nodes [:vec Node]] [a DynAction]] [:vec Node])
@@ -132,6 +147,36 @@
 (l/defschema run-cluster [[universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
   [:vec Node])
 
+(defn size-of
+  "How many entries an action can add to a log."
+  [a]
+  (if (= (:kind a) :submit-batch) (count (:commands a)) 1))
+(l/defschema size-of [[a DynAction]] :nat)
+
+(defn work [actions]
+  (reduce (fn [total a] (+ total (size-of a))) 0 actions))
+(l/defschema work [[actions [:vec DynAction]]] :nat)
+
+(defn keeps-to?
+  "Whether what the node committed is the beginning of `history`: its log has those
+  entries, and its store is what their commands make."
+  [node history]
+  (let [s (:mem node)
+        committed (:commit-index s)]
+    (and (<= committed (count history))
+         (every? (fn [e]
+                   (or (<= (:index e) 0)
+                       (< committed (:index e))
+                       (= (nth history (- (:index e) 1)) e)))
+                 (:log s))
+         (= (:contents (sm/committed-store s w/apply-command))
+            (:contents (s/store-after (take committed history)))))))
+(l/defschema keeps-to? [[node Node] [history [:vec Entry]]] :bool)
+
+(defn all-keep-to? [nodes history]
+  (every? (fn [n] (keeps-to? n history)) nodes))
+(l/defschema all-keep-to? [[nodes [:vec Node]] [history [:vec Entry]]] :bool)
+
 ;; ---------------------------------------------------------------------------
 ;; What raft.proof.node-safety proves, for any nodes and any actions.
 ;; ---------------------------------------------------------------------------
@@ -139,37 +184,37 @@
 (l/defclaim election-safety []
   (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
     (l/=> (m/dyn-ids-ok? universe init)
-          (< (count actions) 2147483647)
+          (< (work actions) 2147483647)
           (s/leaders-agree? (run-cluster universe init actions)))))
 
 (l/defclaim one-sender-per-term []
   (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
     (l/=> (m/dyn-ids-ok? universe init)
-          (< (count actions) 2147483647)
+          (< (work actions) 2147483647)
           (s/ae-senders-agree? (s/network (run-cluster universe init actions))))))
 
 (l/defclaim log-matching []
   (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
     (l/=> (m/dyn-ids-ok? universe init)
-          (< (count actions) 2147483647)
+          (< (work actions) 2147483647)
           (s/logs-match? (run-cluster universe init actions)))))
 
 (l/defclaim leader-completeness []
   (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
     (l/=> (m/dyn-ids-ok? universe init)
-          (< (count actions) 2147483647)
+          (< (work actions) 2147483647)
           (s/leaders-complete? (run-cluster universe init actions)))))
 
 (l/defclaim state-machine-safety []
   (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
     (l/=> (m/dyn-ids-ok? universe init)
-          (< (count actions) 2147483647)
+          (< (work actions) 2147483647)
           (s/commits-agree? (run-cluster universe init actions)))))
 
 (l/defclaim same-store []
   (l/forall [universe [:vec :i32] init [:vec :i32] actions [:vec DynAction]]
     (l/=> (m/dyn-ids-ok? universe init)
-          (< (count actions) 2147483647)
+          (< (work actions) 2147483647)
           (s/same-stores? (run-cluster universe init actions) w/apply-command))))
 
 ;; ---------------------------------------------------------------------------
@@ -215,7 +260,7 @@
   "A server that is handed the leadership takes it without the others' votes, while the
   old leader still leads."
   ops/handle-timeout-now
-  {(core/start-election base) (core/become-leader base)}
+  {(core/start-election state) (core/become-leader state)}
   {:noticed-by [search-just-handed-over]})
 
 (defn replicate-to

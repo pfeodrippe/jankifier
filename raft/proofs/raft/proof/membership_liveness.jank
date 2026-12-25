@@ -14,7 +14,7 @@
             [raft.core :as core]
             [raft.cluster :as cluster]
             [raft.server :as server]
-            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.model :refer [Entry Message RaftState Room]]
             [raft.proof.world :as w :refer [Server WorldEvent]]
             [raft.proof.crash :as c :refer [Node Step]]
             [raft.proof.servers :as s :refer [Action]]
@@ -67,8 +67,8 @@
 
 (defn lift-dyn [a]
   {:kind (:kind a) :pick (:pick a) :node (:node a) :crash (:crash a) :cut (:cut a)
-   :command (:command a) :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a) :peer 0 :learners []})
+   :rooms (:rooms a) :command (:command a) :client-id (:client-id a) :request-id (:request-id a)
+   :compact-index (:compact-index a) :peer 0 :learners [] :commands []})
 
 (defn dyn-deliver-step-vec [start step n]
   (loop [i 0 acc []]
@@ -146,26 +146,26 @@
 (l/defspec dyn-tick-act
   "Crash-free dynamic tick action."
   [[id :i32]] DynAction
-  {:kind :tick :pick 0 :node id :crash false :cut 0 :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []})
+  {:kind :tick :pick 0 :node id :crash false :cut 0 :rooms {} :command 0
+   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands []})
 
 (l/defspec dyn-deliver-act
   "Crash-free dynamic deliver action."
   [[pick :nat]] DynAction
-  {:kind :deliver :pick pick :node 0 :crash false :cut 0 :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []})
+  {:kind :deliver :pick pick :node 0 :crash false :cut 0 :rooms {} :command 0
+   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands []})
 
 (l/defspec dyn-add-act
   "Crash-free dynamic add-peer action."
   [[id :i32] [peer :i32]] DynAction
-  {:kind :add-peer :pick 0 :node id :crash false :cut 0 :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners []})
+  {:kind :add-peer :pick 0 :node id :crash false :cut 0 :rooms {} :command 0
+   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners [] :commands []})
 
 (l/defspec dyn-rem-act
   "Crash-free dynamic remove-peer action."
   [[id :i32] [peer :i32]] DynAction
-  {:kind :remove-peer :pick 0 :node id :crash false :cut 0 :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners []})
+  {:kind :remove-peer :pick 0 :node id :crash false :cut 0 :rooms {} :command 0
+   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners [] :commands []})
 
 (l/defspec empty-dyn
   "Empty list of DynAction."
@@ -181,8 +181,8 @@
   "Lift a static Action to a DynAction."
   [[a Action]] DynAction
   {:kind (:kind a) :pick (:pick a) :node (:node a) :crash (:crash a) :cut (:cut a)
-   :command (:command a) :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a) :peer 0 :learners []})
+   :rooms (:rooms a) :command (:command a) :client-id (:client-id a) :request-id (:request-id a)
+   :compact-index (:compact-index a) :peer 0 :learners [] :commands []})
 
 (l/defspec standby-node
   "A freshly booted standby server with empty :peers and empty :sent."
@@ -198,9 +198,10 @@
                (if (= (:kind a) :add-peer) :add-peer
                  (if (= (:kind a) :remove-peer) :remove-peer :tick)))))
    :msg (core/vote-request 0 0 0 0 0 0)
-   :crash false :cut (:cut a) :command (:command a)
+   :crash false :cut (:cut a) :rooms (:rooms a) :command (:command a)
    :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a) :peer (:peer a) :learners (:learners a)})
+   :compact-index (:compact-index a) :peer (:peer a) :learners (:learners a)
+   :commands (:commands a)})
 
 (l/defspec pure-dyn-step
   "Crash-free dyn-cluster-step without the world parameter."
@@ -209,7 +210,7 @@
     (let [net (s/network nodes)]
       (if (< (:pick a) (l/len net))
         (let [m (nth net (:pick a))]
-          (lv/pure-step-nodes nodes (:to m) (lv/deliver-step m (:cut a))))
+          (lv/pure-step-nodes nodes (:to m) (lv/deliver-step m (:cut a) (:rooms a))))
         nodes))
     (lv/pure-step-nodes nodes (:node a) (dyn-action-step a))))
 
@@ -404,7 +405,7 @@
     {:proof
    [(l/obtain [e e-in [_ m-in]] := out)
     (l/have of-app
-      (l/implies (l/in? e (cs/append-sends (w/model-server st) (es/handled-state st step) []))
+      (l/implies (l/in? e (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step)))
         (l/in? (:to m) (:peers (es/handled-state st step))))
       := (fn [ea]
            (by (l/simp [cs/append-sends cs/sends-to cs/not-members] :at ea)
@@ -517,7 +518,8 @@
         (l/unfold cluster/replicate-msg)
         l/split
         [(l/simp [cluster/install-snapshot-msg core/install-snapshot-request])]
-        [(l/simp [cluster/append-msg core/append-request])]]])
+        [(l/simp [cluster/append-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])]]])
     (l/if [is (= (:type (:msg step)) :install-snapshot)]
       [(l/simp [rv vr ae ar is] :at e-in)
        (l/obtain (or hd tl) := e-in)
@@ -651,7 +653,7 @@
              [l/exfalso (l/exact ((And/left del) k1))]
              [l/exfalso (l/exact ((And/left (And/right del)) k2))]
              [(l/rw [to-f]) (l/exact m-from)]]])
-     (l/obtain (or [_ eq] [_ snap-pos eq] [_ _ eq] [del _ eq] [del _ eq] [del is-is eq])
+     (l/obtain (or [_ [room eq]] [_ snap-pos eq] [_ _ eq] [del _ eq] [del _ eq] [del is-is eq])
        := (cm/out-cases (:mem n) step m new-m))
      ;; append-msg
      [(l/rw [eq])
@@ -660,7 +662,7 @@
                  (by (l/simp [cluster/append-msg core/append-request]))
                  (fn [e he]
                    (by (l/simp [c/appended-entries cluster/append-msg core/append-request] :at he)
-                       (l/exact (nlog2 e (And/left he)))))])]
+                       (l/exact (nlog2 e (cs/sent-entry-is-in-the-log _ _ _ e he)))))])]
      ;; install-snapshot-msg (impossible since snapshot-index = 0!)
      [(l/rw [ns02] :at snap-pos) (l/simp :at snap-pos)]
      ;; request-vote-msg
@@ -794,7 +796,7 @@
 
 (l/deflemma commit-actions-kind-ok
   "Every action in lv/commit-actions id0 rest cmd is :deliver, :tick id0, or :submit id0."
-  [[id0 :i32] [rest [:vec :i32]] [cmd :nat] [sid :i32]]
+  [[id0 :i32] [rest [:vec :i32]] [cmd :any] [sid :i32]]
   (l/given [ne-id0 (not= id0 sid)]
     (l/forall [[a Action]]
     (l/given [ha (l/in? a (lv/commit-actions id0 rest cmd))]
@@ -997,17 +999,18 @@
 (l/deflemma acked-node-gets-ae2
   "Delivering ae2-acked-msg to an acked-node turns it into acked2-node."
   [[p :i32] [id0 :i32] [ids [:vec :i32]] [cfg [:vec :i32]]]
-  (= (lv/pure-node-step (lv/acked-node p id0 ids 0) (lv/deliver-step (ae2-acked-msg id0 p cfg) 0))
+  (= (lv/pure-node-step (lv/acked-node p id0 ids 0) (lv/deliver-step (ae2-acked-msg id0 p cfg) 0 {}))
      (acked2-node p id0 ids cfg))
   {:proof
    [(l/obtain [h-id h-term h-log _] := (lv/acked-state-fields p id0 ids 0))
     (l/unfold lv/acked-node acked2-node acked2-state)
     (l/rw [(lv/pure-node-step-synced (lv/acked-state p id0 ids 0)
              (lv/two-msgs (lv/vr-msg p id0) (lv/ar1-msg p id0))
-             (lv/deliver-step (ae2-acked-msg id0 p cfg) 0))])
-    (l/have hs (= (es/handled-state (lv/acked-state p id0 ids 0) (lv/deliver-step (ae2-acked-msg id0 p cfg) 0))
+             (lv/deliver-step (ae2-acked-msg id0 p cfg) 0 {}))])
+    (l/have hs (= (es/handled-state (lv/acked-state p id0 ids 0) (lv/deliver-step (ae2-acked-msg id0 p cfg) 0 {}))
                   (:state (core/handle-append-entries (lv/acked-state p id0 ids 0) (ae2-acked-msg id0 p cfg))))
-      :by [(l/simp [es/handled-state lv/deliver-step ae2-acked-msg core/append-request])])
+      :by [(l/simp [es/handled-state lv/deliver-step ae2-acked-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
     (l/have reply-eq (= (:reply (core/handle-append-entries (lv/acked-state p id0 ids 0) (ae2-acked-msg id0 p cfg)))
                         (ar2-msg p id0))
       :by [(l/unfold core/handle-append-entries core/append-entries-reply core/reply-append)
@@ -1016,11 +1019,12 @@
                     core/last-new-index core/last-index e2-entry core/config-entry])])
     (l/have sent-eq
       (= (reduce c/sent-step (lv/two-msgs (lv/vr-msg p id0) (lv/ar1-msg p id0))
-                 (cm/step-events (lv/acked-state p id0 ids 0) (lv/deliver-step (ae2-acked-msg id0 p cfg) 0)))
+                 (cm/step-events (lv/acked-state p id0 ids 0) (lv/deliver-step (ae2-acked-msg id0 p cfg) 0 {})))
          (three-msgs (lv/vr-msg p id0) (lv/ar1-msg p id0) (ar2-msg p id0)))
       :by [(l/unfold cm/step-events)
            (l/have ty (= (:type (ae2-acked-msg id0 p cfg)) :append-entries)
-             :by [(l/simp [ae2-acked-msg core/append-request])])
+             :by [(l/simp [ae2-acked-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
            (l/simp [lv/deliver-step ty reply-eq c/sent-step cs/send-event
                     lv/two-msgs three-msgs lv/empty-msgs])])
     (l/rw [hs sent-eq])]})
@@ -1035,13 +1039,14 @@
     h-log (= (:log st) (log2 cfg))
     h-ci (= (:commit-index st) 1)
     h-next (= (get (:next st) p 3) 2)]
-    (= (cluster/append-msg st p) (ae2-acked-msg id0 p cfg))
+    (= (cluster/append-msg st p (cluster/max-room)) (ae2-acked-msg id0 p cfg))
     {:proof
    [(l/unfold cluster/append-msg ae2-acked-msg core/next-index)
     (l/simp [h-id h-term h-log h-ci core/last-index core/last-entry log2 e2-entry
              core/config-entry lv/log1 lv/e1-entry core/initial-log core/entry])
     (l/have h3 (= (get (:next st) p 3) 2) := h-next)
-    (l/simp [h3 core/entry-at core/append-request lv/empty-entries])]}))
+    (l/simp [h3 core/entry-at core/append-request lv/empty-entries
+             cluster/entries-for cluster/take-entry cluster/max-room])]}))
 
 (l/deflemma phase-deliver-ae2s
   "Delivering m index-2 AppendEntries messages (from prefix ++ map ae2 ps ++ suffix
@@ -1104,18 +1109,19 @@
        (l/have is-del (= (:kind (dyn-deliver-act (+ (l/len prefix-sent) (* j 1)))) :deliver) :by [(l/simp [dyn-deliver-act])])
        (l/simp :only [is-del ite-true dyn-deliver-act idx-eq in-net msg-eq])
        (l/have to-eq (= (:to (ae2-acked-msg id0 (nth ps j) cfg)) (nth ps j))
-         :by [(l/simp [ae2-acked-msg core/append-request])])
+         :by [(l/simp [ae2-acked-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
        (l/rw [to-eq])
        (l/have ld-ne (not= id0 (nth ps j)) := (fn [h] (id0-notin (by (l/rw [h]) (l/exact pj-in)))))
        (l/rw [lv/pure-step-nodes-cons lv/pure-step-nodes-append lv/pure-step-nodes-append])
        (l/have head-stay (= (lv/pure-step-node (lv/mk-node ld-st (concat prefix-sent (concat (map (fn [p] (ae2-acked-msg id0 p cfg)) ps) suffix-sent)))
-                                               (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0))
+                                               (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0 {}))
                             (lv/mk-node ld-st (concat prefix-sent (concat (map (fn [p] (ae2-acked-msg id0 p cfg)) ps) suffix-sent))))
          :by [(l/unfold lv/pure-step-node lv/mk-node)
               (l/have hne (not= (:id ld-st) (nth ps j)) :by [(l/rw [h-ld-id]) (l/exact ld-ne)])
               (l/rw [(if-fails hne)])])
        (l/have left-stay (= (lv/pure-step-nodes (map (fn [p] (acked2-node p id0 ids cfg)) (List/take j ps))
-                              (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0))
+                              (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0 {}))
                             (map (fn [p] (acked2-node p id0 ids cfg)) (List/take j ps)))
          :by [(l/apply lv/pure-step-nodes-unchanged)
               (l/intro n hn)
@@ -1125,7 +1131,7 @@
               (l/intro eq2)
               (l/rw [eq2] :at hq)
               (l/exact (lv/nth-not-in-take ps j nd-ps j-lt hq))])
-       (l/have tail-stay (= (lv/pure-step-nodes rest-tail (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0))
+       (l/have tail-stay (= (lv/pure-step-nodes rest-tail (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0 {}))
                             rest-tail)
          :by [(l/apply lv/pure-step-nodes-unchanged)
               (l/intro n hn)
@@ -1136,12 +1142,12 @@
               (l/simp)])
        (l/have right-step
          (= (lv/pure-step-nodes (map (fn [p] (lv/acked-node p id0 ids 0)) (List/drop j ps))
-              (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0))
+              (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0 {}))
             (cons (acked2-node (nth ps j) id0 ids cfg)
                   (map (fn [p] (lv/acked-node p id0 ids 0)) (List/drop (+ j 1) ps))))
          :by [(l/rw [drop-eq List/map-cons lv/pure-step-nodes-cons])
               (l/have hit-node
-                (= (lv/pure-step-node (lv/acked-node (nth ps j) id0 ids 0) (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0))
+                (= (lv/pure-step-node (lv/acked-node (nth ps j) id0 ids 0) (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0 {}))
                    (acked2-node (nth ps j) id0 ids cfg))
                 :by [(l/unfold lv/pure-step-node)
                      (l/obtain [hid _ _ _] := (lv/acked-state-fields (nth ps j) id0 ids 0))
@@ -1151,7 +1157,7 @@
                      (l/exact (acked-node-gets-ae2 (nth ps j) id0 ids cfg))])
               (l/have rest-stay
                 (= (lv/pure-step-nodes (map (fn [p] (lv/acked-node p id0 ids 0)) (List/drop (+ j 1) ps))
-                     (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0))
+                     (nth ps j) (lv/deliver-step (ae2-acked-msg id0 (nth ps j) cfg) 0 {}))
                    (map (fn [p] (lv/acked-node p id0 ids 0)) (List/drop (+ j 1) ps)))
                 :by [(l/apply lv/pure-step-nodes-unchanged)
                      (l/intro n hn)
@@ -1223,6 +1229,42 @@
        (l/split)
        [(l/rw [Int32/<=-by-value] :at *) l/omega]
        [l/omega]]]}))
+
+(l/deflemma ar2-has-all
+  "A leader whose log is log2 has nothing more for p after p's answer that it holds 2 entries."
+  [[st RaftState] [p :i32] [id0 :i32] [cfg [:vec :i32]] [room Room]]
+  (l/given [
+    h-term (= (:current-term st) 1)
+    h-role (= (:role st) :leader)
+    h-mem (= (core/member? (:peers st) p) true)
+    h-log (= (:log st) (log2 cfg))]
+    (= (server/sends-more? st (core/handle-append-response st (ar2-msg p id0)) (ar2-msg p id0) room) false)
+    {:proof
+     [(l/have no-less := (handle-ar2-next-mono st p id0 h-term h-role h-mem))
+      (l/have from (= (:from (ar2-msg p id0)) p) :by [(l/simp [ar2-msg core/reply-append])])
+      (l/have last-is-2 (= (core/last-index (log2 cfg)) 2)
+        :by [(l/simp [core/last-index core/last-entry log2 e2-entry core/config-entry core/entry])])
+      (l/have past (not (<= (core/next-index (core/handle-append-response st (ar2-msg p id0)) p)
+                            (core/last-index (:log (core/handle-append-response st (ar2-msg p id0))))))
+        :by [(l/obtain (or [_ eq] [_ eq]) := (handle-ar2-cases st p id0 h-term h-role h-mem))
+             [(l/rw [eq])
+              (l/simp :only [sending-from h-log last-is-2])
+              (l/unfold core/next-index)
+              (l/simp [lv/get-assoc-eq Int32/less-by-value Int32/<=-by-value Int32/max-def])
+              (l/split)
+              [l/decide]
+              [l/omega]]
+             [(l/rw [eq])
+              (l/obtain [_ _ _ _ a-log _ a-next] := (lv/advance-commit-keeps-next _))
+              (l/unfold core/next-index)
+              (l/rw [a-next a-log])
+              (l/simp :only [lv/with-match-next h-log last-is-2])
+              (l/simp [lv/get-assoc-eq Int32/less-by-value Int32/<=-by-value Int32/max-def])
+              (l/split)
+              [l/decide]
+              [l/omega]]])
+      (l/exact (cs/sends-no-more st _ (ar2-msg p id0) room (by (l/rw [from]) (l/exact no-less))
+                                 (by (l/rw [from]) (l/exact past))))]}))
 
 (l/deflemma get-ge2-has-2
   "If every entry in m has value in {0, 1, 2} and not (get m p 0 < 2), then (p, 2) in m."
@@ -1615,7 +1657,7 @@
        (l/rw [to-eq lv/pure-step-nodes-cons])
        (l/have tail-stay
          (= (lv/pure-step-nodes (concat (map (fn [p] (acked2-node p id0 ids cfg)) ps) rest-tail)
-              id0 (lv/deliver-step (ar2-msg (nth ps j) id0) 0))
+              id0 (lv/deliver-step (ar2-msg (nth ps j) id0) 0 {}))
             (concat (map (fn [p] (acked2-node p id0 ids cfg)) ps) rest-tail))
          :by [(l/apply lv/pure-step-nodes-unchanged) (l/exact rest-all-ne)])
        (l/rw [tail-stay])
@@ -1629,14 +1671,14 @@
          :by [(l/rw [j-peers]) (l/exact (Iff/backward (lv/member-iff cfg (nth ps j)) (ps-sub (nth ps j) pj-in-t)))])
        (l/have head-step
          (= (lv/pure-step-node (lv/mk-node (leader-after-ar2s ld-st id0 (List/take j ps)) ld-sent)
-              id0 (lv/deliver-step (ar2-msg (nth ps j) id0) 0))
+              id0 (lv/deliver-step (ar2-msg (nth ps j) id0) 0 {}))
             (lv/mk-node (leader-after-ar2s ld-st id0 (List/take (+ j 1) ps)) ld-sent))
          :by [(l/unfold lv/pure-step-node)
               (l/have hid (= (:id (:mem (lv/mk-node (leader-after-ar2s ld-st id0 (List/take j ps)) ld-sent))) id0)
                 :by [(l/unfold lv/mk-node) (l/exact j-id)])
               (l/rw [(if-holds hid) (lv/pure-node-step-synced _ ld-sent _)])
               (l/have hs (= (es/handled-state (leader-after-ar2s ld-st id0 (List/take j ps))
-                                              (lv/deliver-step (ar2-msg (nth ps j) id0) 0))
+                                              (lv/deliver-step (ar2-msg (nth ps j) id0) 0 {}))
                             (leader-after-ar2s ld-st id0 (List/take (+ j 1) ps)))
                 :by [(l/rw [(lv/take-append-nth ps j j-lt)])
                      (l/unfold leader-after-ar2s)
@@ -1645,24 +1687,24 @@
               (l/have no-send
                 (= (reduce c/sent-step ld-sent
                            (cm/step-events (leader-after-ar2s ld-st id0 (List/take j ps))
-                                           (lv/deliver-step (ar2-msg (nth ps j) id0) 0)))
+                                           (lv/deliver-step (ar2-msg (nth ps j) id0) 0 {})))
                    ld-sent)
                 :by [(l/have ty (= (:type (ar2-msg (nth ps j) id0)) :append-entries-response) :by [(l/simp [ar2-msg core/reply-append])])
                      (l/have fr (= (:from (ar2-msg (nth ps j) id0)) (nth ps j)) :by [(l/simp [ar2-msg core/reply-append])])
                      (l/have hs2 (= (es/handled-state (leader-after-ar2s ld-st id0 (List/take j ps))
-                                                      (lv/deliver-step (ar2-msg (nth ps j) id0) 0))
+                                                      (lv/deliver-step (ar2-msg (nth ps j) id0) 0 {}))
                                     (core/handle-append-response (leader-after-ar2s ld-st id0 (List/take j ps))
                                                                  (ar2-msg (nth ps j) id0)))
                        :by [(l/simp [es/handled-state lv/deliver-step ar2-msg core/reply-append])])
-                     (l/have not-lt := (handle-ar2-next-mono (leader-after-ar2s ld-st id0 (List/take j ps))
-                                         (nth ps j) id0 j-term j-role pj-mem))
+                     (l/have no-more := (ar2-has-all (leader-after-ar2s ld-st id0 (List/take j ps))
+                                          (nth ps j) id0 cfg (cs/room-of {} (nth ps j)) j-term j-role pj-mem j-log))
                      (l/unfold cm/step-events)
                      (l/rw [hs2])
                      (l/unfold lv/deliver-step)
                      (l/dsimp)
                      (l/rw [ty fr])
-                     (l/rw [List/nth-by-lookup] :at not-lt)
-                     (l/simp [not-lt c/sent-step])])
+                     (l/rw [List/nth-by-lookup] :at no-more)
+                     (l/simp [no-more c/sent-step])])
               (l/rw [hs no-send])])
        (l/rw [head-step])])]}))
 
@@ -1724,7 +1766,7 @@
 
 (l/deflemma leader-after-ars-next-nodup
   "leader-after-ars keeps distinct keys in :next."
-  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :nat] [ps [:vec :i32]]]
+  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :any] [ps [:vec :i32]]]
   (l/nodup? (map (fn [q] (nth q 0)) (:next (lv/leader-after-ars id0 ids vs cmd ps))))
   {:proof
    [(l/have init-nd (l/nodup? (map (fn [q] (nth q 0)) (:next (lv/leader-state1 id0 ids vs cmd))))
@@ -1950,7 +1992,7 @@
     tail-ne (l/forall [n :in tail] (not= (:id (:mem n)) id0))]
     (let [s2 (core/append-remove-peer st rem-id)]
     (= (pure-dyn-step (cons (lv/mk-node st ms) tail) (dyn-rem-act id0 rem-id))
-       (cons (lv/mk-node s2 (concat ms (map (fn [p] (cluster/append-msg s2 p)) mid))) tail)))
+       (cons (lv/mk-node s2 (concat ms (map (fn [p] (cluster/append-msg s2 p (cluster/max-room))) mid))) tail)))
     {:proof
    [l/dsimp
     (l/have cr := (can-remove-peer-of st id0 mid rem-id h-role h-term h-log h-ci h-peers))
@@ -1973,12 +2015,13 @@
       :by [(l/simp [es/handled-state dyn-action-step dyn-rem-act cr])])
     (l/have sent-eq
       (= (reduce c/sent-step ms (cm/step-events st (dyn-action-step (dyn-rem-act id0 rem-id))))
-         (concat ms (map (fn [p] (cluster/append-msg (core/append-remove-peer st rem-id) p)) mid)))
+         (concat ms (map (fn [p] (cluster/append-msg (core/append-remove-peer st rem-id) p (cluster/max-room))) mid)))
       :by [(l/unfold cm/step-events)
            (l/rw [hs])
            (l/have hk (= (:kind (dyn-action-step (dyn-rem-act id0 rem-id))) :remove-peer) :by [(l/simp [dyn-action-step dyn-rem-act])])
            (l/have hp (= (:peer (dyn-action-step (dyn-rem-act id0 rem-id))) rem-id) :by [(l/simp [dyn-action-step dyn-rem-act])])
-           (l/simp [hk hp cr c/sent-step])
+           (l/have hr (= (:rooms (dyn-action-step (dyn-rem-act id0 rem-id))) {}) :by [(l/simp [dyn-action-step dyn-rem-act])])
+           (l/simp [hk hp hr cr c/sent-step])
            (l/rw [cs/append-sends-none])
            (l/rw [(lv/sent-of-append-sends (w/model-server st) (core/append-remove-peer st rem-id) _ ms s2-snap)])
            (l/rw [s2-peers])
@@ -2096,7 +2139,7 @@
     h-log (= (:log st) (log2 cfg))
     h-ci (= (:commit-index st) 1)
     h-next (l/forall [p :in ps] (= (get (:next st) p 3) 2))]
-    (= (map (fn [p] (cluster/append-msg st p)) ps)
+    (= (map (fn [p] (cluster/append-msg st p (cluster/max-room))) ps)
      (map (fn [p] (ae2-acked-msg id0 p cfg)) ps))
     {:proof
    [(l/induction ps :ih ih
@@ -2361,7 +2404,7 @@
                   (cons (dyn-rem-act id0 rem-id) empty-dyn))
                 (cons (lv/mk-node (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id)
                                   (concat (post-commit-sent id0 (concat (cons p0 ps) [rem-id]))
-                                          (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p)) (cons p0 ps))))
+                                          (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p (cluster/max-room))) (cons p0 ps))))
                       (concat (map (fn [p] (lv/acked-node p id0 (cons id0 (concat (cons p0 ps) [rem-id])) 0))
                                    (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (concat (cons p0 ps) [rem-id])))
                               (map (fn [p] (lv/init-node p (cons id0 (concat (cons p0 ps) [rem-id]))))
@@ -2384,17 +2427,17 @@
                   (l/intro hm) (l/exact ((And/right (And/right nd-rest)) rem-id hm rem-id (by (l/simp)) rfl))])
            (l/have sent3-len := (post-commit-sent-len id0 (concat (cons p0 ps) [rem-id])))
            (l/have map-split
-             (= (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p)) (cons p0 ps))
+             (= (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p (cluster/max-room))) (cons p0 ps))
                 (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (cons p0 ps))))
                              (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (cons p0 ps)))
-                        (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p))
+                        (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p (cluster/max-room)))
                              (List/drop (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (cons p0 ps)))))
              :by [(l/have sp (= (cons p0 ps)
                                 (concat (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (cons p0 ps))
                                         (List/drop (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (cons p0 ps))))
                     :by [(l/rw [List/take-append-drop])])
                   (l/have eq-take
-                    (= (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p))
+                    (= (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p (cluster/max-room)))
                             (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (cons p0 ps)))
                        (map (fn [p] (ae2-acked-msg id0 p (cons id0 (cons p0 ps))))
                             (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (cons p0 ps))))
@@ -2457,7 +2500,7 @@
                 (+ (l/len (concat (post-commit-sent id0 (concat (cons p0 ps) [rem-id]))
                                   (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (cons p0 ps))))
                                                (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (cons p0 ps)))
-                                          (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p))
+                                          (map (fn [p] (cluster/append-msg (core/append-remove-peer (post-commit-leader id0 (concat (cons p0 ps) [rem-id])) rem-id) p (cluster/max-room)))
                                                (List/drop (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (cons p0 ps))))))
                    2))
              :by [(l/simp :only [List/length-append List/length-map sent3-len List/length-take List/length-drop rest-len])
@@ -2726,7 +2769,7 @@
     tail-ne (l/forall [n :in tail] (not= (:id (:mem n)) id0))]
     (let [s2 (core/append-add-peer st new-id)]
     (= (pure-dyn-step (cons (lv/mk-node st ms) tail) (dyn-add-act id0 new-id))
-       (cons (lv/mk-node s2 (concat ms (map (fn [p] (cluster/append-msg s2 p)) (conj rest new-id)))) tail)))
+       (cons (lv/mk-node s2 (concat ms (map (fn [p] (cluster/append-msg s2 p (cluster/max-room))) (conj rest new-id)))) tail)))
     {:proof
    [l/dsimp
     (l/have id0-notin-rn (not (l/in? id0 (conj rest new-id)))
@@ -2758,13 +2801,14 @@
       :by [(l/simp [es/handled-state dyn-action-step dyn-add-act ca])])
     (l/have sent-eq
       (= (reduce c/sent-step ms (cm/step-events st (dyn-action-step (dyn-add-act id0 new-id))))
-         (concat ms (map (fn [p] (cluster/append-msg (core/append-add-peer st new-id) p)) (conj rest new-id))))
+         (concat ms (map (fn [p] (cluster/append-msg (core/append-add-peer st new-id) p (cluster/max-room))) (conj rest new-id))))
       :by [(l/unfold cm/step-events)
            (l/rw [hs])
            (l/have hk (= (:kind (dyn-action-step (dyn-add-act id0 new-id))) :add-peer) :by [(l/simp [dyn-action-step dyn-add-act])])
            (l/have hp (= (:peer (dyn-action-step (dyn-add-act id0 new-id))) new-id) :by [(l/simp [dyn-action-step dyn-add-act])])
            (l/have hl (= (:learners (dyn-action-step (dyn-add-act id0 new-id))) []) :by [(l/simp [dyn-action-step dyn-add-act])])
-           (l/simp [hk hp hl ca c/sent-step])
+           (l/have hr (= (:rooms (dyn-action-step (dyn-add-act id0 new-id))) {}) :by [(l/simp [dyn-action-step dyn-add-act])])
+           (l/simp [hk hp hl hr ca c/sent-step])
            (l/rw [cs/append-sends-none])
            (l/rw [(lv/sent-of-append-sends (w/model-server st) (core/append-add-peer st new-id) _ ms s2-snap)])
            (l/rw [s2-peers])
@@ -2785,7 +2829,7 @@
     h-snap (= (:snapshot-index st) 0)
     tail-ne (l/forall [n :in tail] (not= (:id (:mem n)) id0))]
     (= (pure-dyn-step (cons (lv/mk-node st ms) tail) (dyn-tick-act id0))
-     (cons (lv/mk-node st (concat ms (map (fn [p] (cluster/append-msg st p)) ps))) tail))
+     (cons (lv/mk-node st (concat ms (map (fn [p] (cluster/append-msg st p (cluster/max-room))) ps))) tail))
     {:proof
    [(l/unfold pure-dyn-step)
     (l/have ndel (not= (:kind (dyn-tick-act id0)) :deliver) :by [(l/simp [dyn-tick-act])])
@@ -2801,7 +2845,7 @@
     (l/have hs (= (es/handled-state st (dyn-action-step (dyn-tick-act id0))) st)
       :by [(l/simp [es/handled-state dyn-action-step dyn-tick-act h-role])])
     (l/have ev-eq (= (cm/step-events st (dyn-action-step (dyn-tick-act id0)))
-                     (cs/append-sends (w/model-server st) st []))
+                     (cs/append-sends (w/model-server st) st [] {}))
       :by [(l/unfold cm/step-events) (l/rw [hs]) (l/simp [dyn-action-step dyn-tick-act h-role])])
     (l/rw [hs ev-eq])
     (l/rw [cs/append-sends-none])
@@ -2884,6 +2928,12 @@
   [[id0 :i32] [new-id :i32]] Message
   (core/append-request id0 new-id 1 id0 2 1 lv/empty-entries 2))
 
+(l/deflemma first-entry-leaves-room
+  "The entry of the command 0 is so small that the next one has room behind it."
+  []
+  (< 0 (- (cluster/max-room) (cluster/entry-size (lv/e1-entry 0))))
+  {:proof [l/decide-kernel]})
+
 (l/deflemma append-msg-ae2-new
   "For a leader with id=id0, term=1, log=log2 cfg, commit-index=1, and
   next[new-id] = 1 (with default 3), append-msg st new-id equals ae2-new-msg."
@@ -2894,13 +2944,16 @@
     h-log (= (:log st) (log2 cfg))
     h-ci (= (:commit-index st) 1)
     h-next (= (get (:next st) new-id 3) 1)]
-    (= (cluster/append-msg st new-id) (ae2-new-msg id0 new-id cfg))
+    (= (cluster/append-msg st new-id (cluster/max-room)) (ae2-new-msg id0 new-id cfg))
     {:proof
    [(l/unfold cluster/append-msg ae2-new-msg core/next-index)
     (l/simp [h-id h-term h-log h-ci core/last-index core/last-entry log2 e2-entry
              core/config-entry lv/log1 lv/e1-entry core/initial-log core/entry])
     (l/have h3 (= (get (:next st) new-id 3) 1) := h-next)
-    (l/simp [h3 core/entry-at core/append-request lv/empty-entries])]}))
+    (l/have small := first-entry-leaves-room)
+    (l/simp [lv/e1-entry core/entry cluster/max-room] :at small)
+    (l/simp [h3 core/entry-at core/append-request lv/empty-entries small
+             cluster/entries-for cluster/take-entry cluster/max-room])]}))
 
 (l/deflemma append-msg-hb2-new
   "For a leader with id=id0, term=1, log=log2 cfg, commit-index=2, and
@@ -2912,13 +2965,14 @@
     h-log (= (:log st) (log2 cfg))
     h-ci (= (:commit-index st) 2)
     h-next (= (get (:next st) new-id 3) 3)]
-    (= (cluster/append-msg st new-id) (hb2-new-msg id0 new-id))
+    (= (cluster/append-msg st new-id (cluster/max-room)) (hb2-new-msg id0 new-id))
     {:proof
    [(l/unfold cluster/append-msg hb2-new-msg core/next-index)
     (l/simp [h-id h-term h-log h-ci core/last-index core/last-entry log2 e2-entry
              core/config-entry lv/log1 lv/e1-entry core/initial-log core/entry])
     (l/have h3 (= (get (:next st) new-id 3) 3) := h-next)
-    (l/simp [h3 core/entry-at core/append-request lv/empty-entries])]}))
+    (l/simp [h3 core/entry-at core/append-request lv/empty-entries
+             cluster/entries-for cluster/take-entry cluster/max-room])]}))
 
 (l/defspec joined-state
   "State of standby server new-id after receiving ae2-new-msg id0 new-id cfg."
@@ -2954,14 +3008,15 @@
 (l/deflemma standby-gets-ae2-new
   "Delivering ae2-new-msg id0 new-id cfg to standby-node new-id yields joined-node."
   [[new-id :i32] [id0 :i32] [cfg [:vec :i32]]]
-  (= (lv/pure-node-step (standby-node new-id) (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0))
+  (= (lv/pure-node-step (standby-node new-id) (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0 {}))
      (joined-node new-id id0 cfg))
   {:proof
    [(l/unfold standby-node joined-node joined-state lv/empty-msgs)
     (l/rw [(lv/pure-node-step-synced _ _ _)])
-    (l/have hs (= (es/handled-state (core/new-state new-id []) (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0))
+    (l/have hs (= (es/handled-state (core/new-state new-id []) (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0 {}))
                   (:state (core/handle-append-entries (core/new-state new-id []) (ae2-new-msg id0 new-id cfg))))
-      :by [(l/simp [es/handled-state lv/deliver-step ae2-new-msg core/append-request])])
+      :by [(l/simp [es/handled-state lv/deliver-step ae2-new-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
     (l/have hr (= (:reply (core/handle-append-entries (core/new-state new-id []) (ae2-new-msg id0 new-id cfg)))
                   (ar2-msg new-id id0))
       :by [(l/unfold ae2-new-msg ar2-msg)
@@ -2971,10 +3026,11 @@
                     core/append-request core/config-entry
                     core/client-entry? e2-entry lv/e1-entry lv/empty-entries Int32/min-def Int32/max-def])])
     (l/have sent-eq
-      (= (reduce c/sent-step [] (cm/step-events (core/new-state new-id []) (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0)))
+      (= (reduce c/sent-step [] (cm/step-events (core/new-state new-id []) (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0 {})))
          [(ar2-msg new-id id0)])
       :by [(l/unfold cm/step-events)
-           (l/have ty (= (:type (ae2-new-msg id0 new-id cfg)) :append-entries) :by [(l/simp [ae2-new-msg core/append-request])])
+           (l/have ty (= (:type (ae2-new-msg id0 new-id cfg)) :append-entries) :by [(l/simp [ae2-new-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
            (l/simp [lv/deliver-step ty hr c/sent-step cs/send-event])])
     (l/rw [hs sent-eq])]})
 
@@ -3122,28 +3178,30 @@
     (l/have is-del (= (:kind (dyn-deliver-act (l/len pre))) :deliver) :by [(l/simp [dyn-deliver-act])])
     (l/have pick-eq (= (:pick (dyn-deliver-act (l/len pre))) (l/len pre)) :by [(l/simp [dyn-deliver-act])])
     (l/have cut-eq (= (:cut (dyn-deliver-act (l/len pre))) 0) :by [(l/simp [dyn-deliver-act])])
-    (l/rw [(if-holds is-del) pick-eq (if-holds lt) at-p cut-eq])
+    (l/have rooms-eq (= (:rooms (dyn-deliver-act (l/len pre))) {}) :by [(l/simp [dyn-deliver-act])])
+    (l/rw [(if-holds is-del) pick-eq (if-holds lt) at-p cut-eq rooms-eq])
     l/dsimp
-    (l/have to-eq (= (:to (ae2-new-msg id0 new-id cfg)) new-id) :by [(l/simp [ae2-new-msg core/append-request])])
+    (l/have to-eq (= (:to (ae2-new-msg id0 new-id cfg)) new-id) :by [(l/simp [ae2-new-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
     (l/rw [to-eq lv/pure-step-nodes-cons lv/pure-step-nodes-append lv/pure-step-nodes-cons])
     (l/have head-stay
       (= (lv/pure-step-node (lv/mk-node ld-st (concat pre (cons (ae2-new-msg id0 new-id cfg) lv/empty-msgs)))
-                            new-id (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0))
+                            new-id (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0 {}))
          (lv/mk-node ld-st (concat pre (cons (ae2-new-msg id0 new-id cfg) lv/empty-msgs))))
       :by [(l/unfold lv/pure-step-node)
            (l/have ne (not= (:id (:mem (lv/mk-node ld-st (concat pre (cons (ae2-new-msg id0 new-id cfg) lv/empty-msgs))))) new-id)
              :by [(l/simp [lv/mk-node ld-ne])])
            (l/rw [(if-fails ne)])])
-    (l/have mid-stay (= (lv/pure-step-nodes mid new-id (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0)) mid)
+    (l/have mid-stay (= (lv/pure-step-nodes mid new-id (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0 {})) mid)
       :by [(l/apply lv/pure-step-nodes-unchanged) (l/exact mid-ne)])
     (l/have last-hit
-      (= (lv/pure-step-node (standby-node new-id) new-id (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0))
+      (= (lv/pure-step-node (standby-node new-id) new-id (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0 {}))
          (joined-node new-id id0 cfg))
       :by [(l/unfold lv/pure-step-node)
            (l/have eq (= (:id (:mem (standby-node new-id))) new-id) :by [(l/simp [standby-node lv/mk-node core/new-state])])
            (l/rw [(if-holds eq)])
            (l/exact (standby-gets-ae2-new new-id id0 cfg))])
-    (l/have nil-stay (= (lv/pure-step-nodes empty-nodes new-id (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0)) empty-nodes)
+    (l/have nil-stay (= (lv/pure-step-nodes empty-nodes new-id (lv/deliver-step (ae2-new-msg id0 new-id cfg) 0 {})) empty-nodes)
       :by [(l/simp [empty-nodes lv/pure-step-nodes])])
     (l/rw [head-stay mid-stay last-hit nil-stay])]}))
 
@@ -3186,40 +3244,41 @@
     (l/have is-del (= (:kind (dyn-deliver-act (+ (l/len ld-sent) mlen))) :deliver) :by [(l/simp [dyn-deliver-act])])
     (l/have pick-eq (= (:pick (dyn-deliver-act (+ (l/len ld-sent) mlen))) (+ (l/len ld-sent) mlen)) :by [(l/simp [dyn-deliver-act])])
     (l/have cut-eq (= (:cut (dyn-deliver-act (+ (l/len ld-sent) mlen))) 0) :by [(l/simp [dyn-deliver-act])])
-    (l/rw [(if-holds is-del) pick-eq (if-holds lt) at-p cut-eq])
+    (l/have rooms-eq (= (:rooms (dyn-deliver-act (+ (l/len ld-sent) mlen))) {}) :by [(l/simp [dyn-deliver-act])])
+    (l/rw [(if-holds is-del) pick-eq (if-holds lt) at-p cut-eq rooms-eq])
     l/dsimp
     (l/have to-eq (= (:to (ar2-msg new-id id0)) id0) :by [(l/simp [ar2-msg core/reply-append])])
     (l/rw [to-eq lv/pure-step-nodes-cons lv/pure-step-nodes-append lv/pure-step-nodes-cons])
-    (l/have mid-stay (= (lv/pure-step-nodes mid id0 (lv/deliver-step (ar2-msg new-id id0) 0)) mid)
+    (l/have mid-stay (= (lv/pure-step-nodes mid id0 (lv/deliver-step (ar2-msg new-id id0) 0 {})) mid)
       :by [(l/apply lv/pure-step-nodes-unchanged) (l/exact mid-ne)])
     (l/obtain [j-id _ _ _ _] := (joined-state-fields new-id id0 cfg cfg-ne))
     (l/have last-stay
-      (= (lv/pure-step-node (joined-node new-id id0 cfg) id0 (lv/deliver-step (ar2-msg new-id id0) 0))
+      (= (lv/pure-step-node (joined-node new-id id0 cfg) id0 (lv/deliver-step (ar2-msg new-id id0) 0 {}))
          (joined-node new-id id0 cfg))
       :by [(l/unfold lv/pure-step-node)
            (l/have ne (not= (:id (:mem (joined-node new-id id0 cfg))) id0) :by [(l/simp [joined-node lv/mk-node j-id new-ne-id0])])
            (l/rw [(if-fails ne)])])
-    (l/have nil-stay (= (lv/pure-step-nodes empty-nodes id0 (lv/deliver-step (ar2-msg new-id id0) 0)) empty-nodes)
+    (l/have nil-stay (= (lv/pure-step-nodes empty-nodes id0 (lv/deliver-step (ar2-msg new-id id0) 0 {})) empty-nodes)
       :by [(l/simp [empty-nodes lv/pure-step-nodes])])
     (l/have head-hit
-      (= (lv/pure-step-node (lv/mk-node ld-st ld-sent) id0 (lv/deliver-step (ar2-msg new-id id0) 0))
+      (= (lv/pure-step-node (lv/mk-node ld-st ld-sent) id0 (lv/deliver-step (ar2-msg new-id id0) 0 {}))
          (lv/mk-node (core/handle-append-response ld-st (ar2-msg new-id id0)) ld-sent))
       :by [(l/unfold lv/pure-step-node)
            (l/have eq (= (:id (:mem (lv/mk-node ld-st ld-sent))) id0) :by [(l/simp [lv/mk-node h-id])])
            (l/rw [(if-holds eq) (lv/pure-node-step-synced ld-st ld-sent _)])
            (l/have ty (= (:type (ar2-msg new-id id0)) :append-entries-response) :by [(l/simp [ar2-msg core/reply-append])])
            (l/have fr (= (:from (ar2-msg new-id id0)) new-id) :by [(l/simp [ar2-msg core/reply-append])])
-           (l/have hs (= (es/handled-state ld-st (lv/deliver-step (ar2-msg new-id id0) 0))
+           (l/have hs (= (es/handled-state ld-st (lv/deliver-step (ar2-msg new-id id0) 0 {}))
                          (core/handle-append-response ld-st (ar2-msg new-id id0)))
              :by [(l/simp [es/handled-state lv/deliver-step ty])])
-           (l/have not-lt := (handle-ar2-next-mono ld-st new-id id0 h-term h-role
-                               (by (l/rw [h-peers]) (l/exact (Iff/backward (lv/member-iff cfg new-id) new-in)))))
-           (l/have no-send (= (reduce c/sent-step ld-sent (cm/step-events ld-st (lv/deliver-step (ar2-msg new-id id0) 0))) ld-sent)
+           (l/have no-more := (ar2-has-all ld-st new-id id0 cfg (cs/room-of {} new-id) h-term h-role
+                                (by (l/rw [h-peers]) (l/exact (Iff/backward (lv/member-iff cfg new-id) new-in))) h-log))
+           (l/have no-send (= (reduce c/sent-step ld-sent (cm/step-events ld-st (lv/deliver-step (ar2-msg new-id id0) 0 {}))) ld-sent)
              :by [(l/unfold cm/step-events)
                   (l/rw [hs])
                   (l/unfold lv/deliver-step) (l/dsimp)
                   (l/rw [ty fr])
-                  (l/simp [not-lt c/sent-step])])
+                  (l/simp [no-more c/sent-step])])
            (l/rw [hs no-send])])
     (l/rw [head-hit mid-stay last-stay nil-stay])]}))
 
@@ -3236,7 +3295,7 @@
                       (dyn-deliver-act (l/len pre)))
        (cons (lv/mk-node ld-st ld-sent)
              (concat mid (cons (lv/pure-node-step (joined-node new-id id0 cfg)
-                                                  (lv/deliver-step (hb2-new-msg id0 new-id) 0))
+                                                  (lv/deliver-step (hb2-new-msg id0 new-id) 0 {}))
                                empty-nodes)))))
     {:proof
    [l/dsimp
@@ -3258,28 +3317,30 @@
     (l/have is-del (= (:kind (dyn-deliver-act (l/len pre))) :deliver) :by [(l/simp [dyn-deliver-act])])
     (l/have pick-eq (= (:pick (dyn-deliver-act (l/len pre))) (l/len pre)) :by [(l/simp [dyn-deliver-act])])
     (l/have cut-eq (= (:cut (dyn-deliver-act (l/len pre))) 0) :by [(l/simp [dyn-deliver-act])])
-    (l/rw [(if-holds is-del) pick-eq (if-holds lt) at-p cut-eq])
+    (l/have rooms-eq (= (:rooms (dyn-deliver-act (l/len pre))) {}) :by [(l/simp [dyn-deliver-act])])
+    (l/rw [(if-holds is-del) pick-eq (if-holds lt) at-p cut-eq rooms-eq])
     l/dsimp
-    (l/have to-eq (= (:to (hb2-new-msg id0 new-id)) new-id) :by [(l/simp [hb2-new-msg core/append-request])])
+    (l/have to-eq (= (:to (hb2-new-msg id0 new-id)) new-id) :by [(l/simp [hb2-new-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
     (l/rw [to-eq lv/pure-step-nodes-cons lv/pure-step-nodes-append lv/pure-step-nodes-cons])
     (l/have head-stay
       (= (lv/pure-step-node (lv/mk-node ld-st (concat pre (cons (hb2-new-msg id0 new-id) lv/empty-msgs)))
-                            new-id (lv/deliver-step (hb2-new-msg id0 new-id) 0))
+                            new-id (lv/deliver-step (hb2-new-msg id0 new-id) 0 {}))
          (lv/mk-node ld-st (concat pre (cons (hb2-new-msg id0 new-id) lv/empty-msgs))))
       :by [(l/unfold lv/pure-step-node)
            (l/have ne (not= (:id (:mem (lv/mk-node ld-st (concat pre (cons (hb2-new-msg id0 new-id) lv/empty-msgs))))) new-id)
              :by [(l/simp [lv/mk-node ld-ne])])
            (l/rw [(if-fails ne)])])
-    (l/have mid-stay (= (lv/pure-step-nodes mid new-id (lv/deliver-step (hb2-new-msg id0 new-id) 0)) mid)
+    (l/have mid-stay (= (lv/pure-step-nodes mid new-id (lv/deliver-step (hb2-new-msg id0 new-id) 0 {})) mid)
       :by [(l/apply lv/pure-step-nodes-unchanged) (l/exact mid-ne)])
     (l/obtain [j-id _ _ _ _] := (joined-state-fields new-id id0 cfg cfg-ne))
     (l/have last-hit
-      (= (lv/pure-step-node (joined-node new-id id0 cfg) new-id (lv/deliver-step (hb2-new-msg id0 new-id) 0))
-         (lv/pure-node-step (joined-node new-id id0 cfg) (lv/deliver-step (hb2-new-msg id0 new-id) 0)))
+      (= (lv/pure-step-node (joined-node new-id id0 cfg) new-id (lv/deliver-step (hb2-new-msg id0 new-id) 0 {}))
+         (lv/pure-node-step (joined-node new-id id0 cfg) (lv/deliver-step (hb2-new-msg id0 new-id) 0 {})))
       :by [(l/unfold lv/pure-step-node)
            (l/have eq (= (:id (:mem (joined-node new-id id0 cfg))) new-id) :by [(l/simp [joined-node lv/mk-node j-id])])
            (l/rw [(if-holds eq)])])
-    (l/have nil-stay (= (lv/pure-step-nodes empty-nodes new-id (lv/deliver-step (hb2-new-msg id0 new-id) 0)) empty-nodes)
+    (l/have nil-stay (= (lv/pure-step-nodes empty-nodes new-id (lv/deliver-step (hb2-new-msg id0 new-id) 0 {})) empty-nodes)
       :by [(l/simp [empty-nodes lv/pure-step-nodes])])
     (l/rw [head-stay mid-stay last-hit nil-stay])]}))
 
@@ -3388,17 +3449,17 @@
               h-id h-role h-term h-log h-ci h-snap h-peers h-mnd h-m01 new-neneg1 new-ne0 new-notin-init))
        (l/have sent3-len := (post-commit-sent-len id0 rest))
        (l/have s2-map-split
-         (= (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p)) (conj rest new-id))
+         (= (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room))) (conj rest new-id))
             (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                          (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                    (concat (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                    (concat (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                  (List/drop (- (core/quorum (cons id0 rest)) 1) rest))
                             (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs))))
          :by [(l/have sp (= rest (concat (List/take (- (core/quorum (cons id0 rest)) 1) rest)
                                          (List/drop (- (core/quorum (cons id0 rest)) 1) rest)))
                 :by [(l/rw [List/take-append-drop])])
               (l/have eq-take
-                (= (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                (= (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                         (List/take (- (core/quorum (cons id0 rest)) 1) rest))
                    (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                         (List/take (- (core/quorum (cons id0 rest)) 1) rest)))
@@ -3406,7 +3467,7 @@
                      (fn [p hp]
                        (by (l/have pne (not= p new-id) := (fn [e] (new-notin-rest (by (l/rw [(<- e)]) (l/exact (List/in-take-is-in hp))))))
                            (l/rw [(s2-nold p 3 pne) (h-n2 p hp 3)])))))
-              (l/have eq-new (= (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) new-id)
+              (l/have eq-new (= (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) new-id (cluster/max-room))
                                 (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))))
                 := (append-msg-ae2-new _ id0 new-id (cons id0 (conj rest new-id)) s2-id s2-term s2-log s2-ci1 (s2-nnew 3)))
               (l/rw [(<- eq-take) (<- List/append-assoc) (<- List/map-append) (<- sp) List/map-append])
@@ -3503,7 +3564,7 @@
               (by (l/rw [(s2-nnew 3)]) (l/simp)) 3))
        (l/have ld2-hb2
          (= (cluster/append-msg (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
-                                  (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) new-id)
+                                  (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) new-id (cluster/max-room))
             (hb2-new-msg id0 new-id))
          := (append-msg-hb2-new _ id0 new-id (cons id0 (conj rest new-id)) ld2-id ld2-term ld2-log ld2-ci2 ld2-nnew3))
        ;; Exact final cluster state after running add-actions from world w!
@@ -3514,18 +3575,18 @@
                               (concat (concat (concat (post-commit-sent id0 rest)
                                                       (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                                    (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                              (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                              (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                                    (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                               (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs))
                                       (concat (map (fn [p] (cluster/append-msg (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
-                                                                                 (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p)) rest)
+                                                                                 (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p (cluster/max-room))) rest)
                                               (cons (hb2-new-msg id0 new-id) lv/empty-msgs))))
                   (concat (concat (map (fn [p] (acked2-node p id0 (cons id0 rest) (cons id0 (conj rest new-id))))
                                        (List/take (- (core/quorum (cons id0 rest)) 1) rest))
                                   (map (fn [p] (lv/init-node p (cons id0 rest)))
                                        (List/drop (- (core/quorum (cons id0 rest)) 1) rest)))
                           (cons (lv/pure-node-step (joined-node new-id id0 (cons id0 (conj rest new-id)))
-                                                   (lv/deliver-step (hb2-new-msg id0 new-id) 0))
+                                                   (lv/deliver-step (hb2-new-msg id0 new-id) 0 {}))
                                 empty-nodes))))
          :by [(l/unfold m/run-dyn-cluster)
               (l/rw [(run-dyn-from-pure w _ _ all-cf)])
@@ -3600,7 +3661,7 @@
                      (cons (dyn-add-act id0 new-id) empty-dyn))
                    (cons (lv/mk-node (core/append-add-peer (post-commit-leader id0 rest) new-id)
                                      (concat (post-commit-sent id0 rest)
-                                             (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p)) (conj rest new-id))))
+                                             (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room))) (conj rest new-id))))
                          (concat (map (fn [p] (lv/acked-node p id0 (cons id0 rest) 0))
                                       (List/take (- (core/quorum (cons id0 rest)) 1) rest))
                                  (concat (map (fn [p] (lv/init-node p (cons id0 rest)))
@@ -3653,13 +3714,13 @@
                 (= (concat (post-commit-sent id0 rest)
                            (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                         (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                   (concat (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                   (concat (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                 (List/drop (- (core/quorum (cons id0 rest)) 1) rest))
                                            (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs))))
                    (concat (concat (post-commit-sent id0 rest)
                                    (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                 (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                           (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                           (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                 (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                            (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs)))
                 :by [(l/simp [List/append-assoc])])
@@ -3679,7 +3740,7 @@
                 (= (l/len (concat (post-commit-sent id0 rest)
                                   (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                          (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                          (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                (List/drop (- (core/quorum (cons id0 rest)) 1) rest)))))
                    (* 4 (l/len rest)))
                 :by [(l/simp :only [List/length-append List/length-map sent3-len List/length-take List/length-drop]) l/omega])
@@ -3704,7 +3765,7 @@
                                        (concat (concat (post-commit-sent id0 rest)
                                                        (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                                     (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                               (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                               (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                                     (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                                (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs)))
                            (concat (concat (map (fn [p] (acked2-node p id0 (cons id0 rest) (cons id0 (conj rest new-id))))
@@ -3717,7 +3778,7 @@
                                      (concat (concat (post-commit-sent id0 rest)
                                                      (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                                   (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                             (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                             (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                                   (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                              (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs)))
                          (concat (concat (map (fn [p] (acked2-node p id0 (cons id0 rest) (cons id0 (conj rest new-id))))
@@ -3747,7 +3808,7 @@
                 (= (l/len (concat (concat (post-commit-sent id0 rest)
                                           (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                        (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                  (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                  (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                        (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                   (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs)))
                    (+ (* 4 (l/len rest)) 1))
@@ -3757,7 +3818,7 @@
                    (+ (l/len (concat (concat (post-commit-sent id0 rest)
                                              (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                           (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                     (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                     (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                           (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                      (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs)))
                       2))
@@ -3824,7 +3885,7 @@
                                        (concat (concat (post-commit-sent id0 rest)
                                                        (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                                     (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                               (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                               (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                                     (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                                (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs)))
                            (concat (concat (map (fn [p] (acked2-node p id0 (cons id0 rest) (cons id0 (conj rest new-id))))
@@ -3838,7 +3899,7 @@
                                      (concat (concat (post-commit-sent id0 rest)
                                                      (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                                   (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                             (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                             (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                                   (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                              (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs)))
                          (concat (concat (map (fn [p] (acked2-node p id0 (cons id0 rest) (cons id0 (conj rest new-id))))
@@ -3869,10 +3930,10 @@
               (l/rw [(step-tick-leader-dyn id0 (conj rest new-id) _ _ _ id0-notin-rn ld2-id ld2-peers ld2-role ld2-snap tail6-ne)])
               (l/have map-hb2
                 (= (map (fn [p] (cluster/append-msg (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
-                                                      (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p))
+                                                      (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p (cluster/max-room)))
                         (conj rest new-id))
                    (concat (map (fn [p] (cluster/append-msg (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
-                                                              (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p)) rest)
+                                                              (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p (cluster/max-room))) rest)
                            (cons (hb2-new-msg id0 new-id) lv/empty-msgs)))
                 :by [(l/rw [List/map-append]) (l/simp [ld2-hb2 lv/empty-msgs])])
               (l/rw [map-hb2])
@@ -3880,31 +3941,31 @@
                 (= (concat (concat (concat (post-commit-sent id0 rest)
                                            (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                         (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                   (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                   (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                         (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                    (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs))
                            (concat (map (fn [p] (cluster/append-msg (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
-                                                                      (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p)) rest)
+                                                                      (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p (cluster/max-room))) rest)
                                    (cons (hb2-new-msg id0 new-id) lv/empty-msgs)))
                    (concat (concat (concat (concat (post-commit-sent id0 rest)
                                                    (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                                 (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                           (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                           (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                                 (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                            (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs))
                                    (map (fn [p] (cluster/append-msg (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
-                                                                      (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p)) rest))
+                                                                      (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p (cluster/max-room))) rest))
                            (cons (hb2-new-msg id0 new-id) lv/empty-msgs)))
                 :by [(l/simp [List/append-assoc])])
               (l/have pre7-len
                 (= (l/len (concat (concat (concat (post-commit-sent id0 rest)
                                                   (concat (map (fn [p] (ae2-acked-msg id0 p (cons id0 (conj rest new-id))))
                                                                (List/take (- (core/quorum (cons id0 rest)) 1) rest))
-                                                          (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p))
+                                                          (map (fn [p] (cluster/append-msg (core/append-add-peer (post-commit-leader id0 rest) new-id) p (cluster/max-room)))
                                                                (List/drop (- (core/quorum (cons id0 rest)) 1) rest))))
                                           (cons (ae2-new-msg id0 new-id (cons id0 (conj rest new-id))) lv/empty-msgs))
                                   (map (fn [p] (cluster/append-msg (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
-                                                                     (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p)) rest)))
+                                                                     (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p (cluster/max-room))) rest)))
                    (+ (* 5 (l/len rest)) 1))
                 :by [(l/rw [List/length-append sent2-len List/length-map]) l/omega])
               (l/rw [sent3-assoc (<- pre7-len)])
@@ -3927,13 +3988,14 @@
        [(l/rw [run-eq])
         (l/obtain [dj-id dj-peers dj-ci] := (done-joined-state-fields new-id id0 (cons id0 (conj rest new-id)) (by (l/simp))))
         (l/have dj-mem (= (:mem (lv/pure-node-step (joined-node new-id id0 (cons id0 (conj rest new-id)))
-                                                   (lv/deliver-step (hb2-new-msg id0 new-id) 0)))
+                                                   (lv/deliver-step (hb2-new-msg id0 new-id) 0 {})))
                           (done-joined-state new-id id0 (cons id0 (conj rest new-id))))
           :by [(l/unfold joined-node lv/pure-node-step done-joined-state)
-               (l/simp [lv/mk-node es/handled-state lv/deliver-step hb2-new-msg core/append-request])])
+               (l/simp [lv/mk-node es/handled-state lv/deliver-step hb2-new-msg core/append-request
+             cluster/entries-for cluster/take-entry cluster/max-room])])
         (l/apply (node-in-config-of _ new-id (cons id0 (conj rest new-id))
                    (lv/pure-node-step (joined-node new-id id0 (cons id0 (conj rest new-id)))
-                                      (lv/deliver-step (hb2-new-msg id0 new-id) 0))))
+                                      (lv/deliver-step (hb2-new-msg id0 new-id) 0 {}))))
         [(l/simp)]
         [(l/rw [dj-mem]) (l/exact dj-id)]
         [(l/rw [dj-mem]) (l/exact dj-peers)]

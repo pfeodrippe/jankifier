@@ -17,11 +17,14 @@
 (l/defschema broken? [] :bool)
 (def clock (atom 0))
 (l/defschema clock [] :i64)
-;; What came of it: the bytes on the wire, and how often anything waited.
+;; What came of it: the bytes on the wire, how often anything waited, and how long the last
+;; time.
 (def wire (atom ""))
 (l/defschema wire [] :string)
 (def waits (atom 0))
 (l/defschema waits [] :nat)
+(def waited (atom 0))
+(l/defschema waited [] :i64)
 
 (defn dial-model [host port] 7)
 (l/defschema dial-model [[host :string] [port :i32]] :i32)
@@ -31,6 +34,7 @@
 
 (defn wait-model [fd write? ms]
   (swap! waits inc)
+  (reset! waited ms)
   0)
 (l/defschema wait-model [[fd :i32] [write? :i32] [ms :i64]] :i32)
 
@@ -105,6 +109,43 @@
     (= (wire-after-cuts a b c)
        (str (bytes/four-bytes 0 0 0 2) "ab" (bytes/four-bytes 0 0 0 2) "cd")))
   {:proof [l/decide-kernel]})
+
+(defn told-to-a-client
+  "Two frames for somebody who opened the link, taken as the kernel likes."
+  [a b c]
+  (dialed!)
+  (tcp/keep-accepted! 7)
+  (reset! takes [a b 0 0 0])
+  (tcp/post! 7 "ab")
+  (tcp/post! 7 "cd")
+  (flush-at! 2 1 [c 0])
+  (flush-at! 3 1 [99])
+  (deref wire))
+(l/defschema told-to-a-client [[a :i32] [b :i32] [c :i32]] :string)
+
+(l/defthm a-client-gets-every-byte-once-and-in-order
+  "A link that somebody else opened is as good as one that this node opened."
+  []
+  (l/forall [a :in [1 2 5] b :in [0 1 6] c :in [0 1 3]]
+    (= (told-to-a-client a b c)
+       (str (bytes/four-bytes 0 0 0 2) "ab" (bytes/four-bytes 0 0 0 2) "cd")))
+  {:proof [l/decide-kernel]})
+
+(defn waits-until
+  "How long one waits at `now` for something to read before `deadline`."
+  [now deadline]
+  (reset! clock now)
+  (tcp/wait! 7 (- deadline (tcp/now-ms)))
+  (deref waited))
+(l/defschema waits-until [[now :i64] [deadline :i64]] :i64)
+
+(l/defthm nobody-waits-past-a-deadline
+  "And not at all when it is over: the system would take a time below 0 for `forever`."
+  [[now :i64] [deadline :i64]]
+  (l/given [real (<= 0 now) later (<= 0 deadline)]
+    (= (waits-until now deadline) (if (< now deadline) (- (l/int deadline) (l/int now)) 0)))
+  {:proof [(l/simp [waits-until tcp/wait! tcp/now-ms clock-model wait-model l/jank-sub l/jank-wrap32 l/jank-wrap64])
+           l/omega]})
 
 (l/deflemma link-just-stored
   [[links [:map :i32 [:maybe Link]]] [fd :i32] [link [:maybe Link]] [other [:maybe Link]]]

@@ -245,6 +245,7 @@
    [:state [:maybe FcnState]]
    [:learners [:maybe [:vec :i32]]]])
 
+(l/defstruct-model FcnAsked [[:up-to :i32] [:until :i64]])
 (l/defstruct-model FcnServer
   [[:id :i32]
    [:peers [:vec :i32]]
@@ -256,6 +257,7 @@
    [:state [:atom FcnState]]
    [:pre-vote [:atom FcnPreVote]]
    [:learners [:atom [:vec :i32]]]
+   [:asked [:atom [:map :i32 FcnAsked]]]
    [:metrics [:atom [:map :keyword :i32]]]
    [:election-deadline [:atom :i64]]
    [:election-timeout :i64]
@@ -349,9 +351,9 @@
 (l/defschema raft.core/append-add-peer [[state FcnState] [peer :i32]] FcnState)
 (l/defschema raft.core/remove-from-vec [[xs [:vec :i32]] [x :i32]] [:vec :i32])
 (l/defschema raft.cluster/request-vote-msg [[state FcnState] [peer :i32]] FcnMsg)
-(l/defschema raft.cluster/append-msg [[leader FcnState] [peer :i32]] FcnMsg)
+(l/defschema raft.cluster/append-msg [[leader FcnState] [peer :i32] [room :i64]] FcnMsg)
 (l/defschema raft.cluster/install-snapshot-msg [[leader FcnState] [peer :i32]] FcnMsg)
-(l/defschema raft.cluster/replicate-msg [[state FcnState] [peer :i32]] FcnMsg)
+(l/defschema raft.cluster/replicate-msg [[state FcnState] [peer :i32] [room :i64]] FcnMsg)
 
 (l/defschema raft.protocol/pre-vote-request [[state FcnState] [peer :i32]] FcnMsg)
 (l/defschema raft.protocol/reply-pre-vote [[from :i32] [to :i32] [term :i32] [granted :bool]] FcnMsg)
@@ -370,7 +372,6 @@
 (l/defschema raft.ops/learner-caught-up? [[state FcnState] [learner :i32]] :bool)
 (l/defschema raft.ops/can-promote-learner? [[state FcnState] [learners [:vec :i32]] [learner :i32]] :bool)
 (l/defschema raft.ops/promote-learner [[state FcnState] [learners [:vec :i32]] [learner :i32]] FcnPromoteRes)
-(l/defschema raft.ops/append-batch [[state FcnState] [cmds [:vec :i32]]] FcnState)
 
 (l/defschema raft.metrics/new-metrics [[node-id :i32]] [:atom [:map :keyword :i32]])
 (l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] :nil)
@@ -424,6 +425,20 @@
 (l/defschema raft.transport/take! [[net FcnNet] [id :i32]] [:vec FcnMsg])
 
 ;; ALL 13 remaining raft.server functions + raft.client/submit-client!
+(l/defschema raft.core/append-commands [[s FcnState] [cmds [:vec :i32]]] FcnState)
+(l/defstruct-model FcnTaken [[:entries [:vec FcnEntry]] [:room :i64]])
+(l/defschema raft.cluster/max-room [] :i64)
+(l/defschema raft.cluster/entry-size [[e FcnEntry]] :i64)
+(l/defschema raft.cluster/take-entry [[next :i32] [taken FcnTaken] [e FcnEntry]] FcnTaken)
+(l/defschema raft.cluster/entries-for [[log [:vec FcnEntry]] [next :i32] [room :i64]] [:vec FcnEntry])
+(l/defschema raft.server/answer-ms [] :i64)
+(l/defschema raft.server/owes-answer? [[srv FcnServer] [peer :i32]] :bool)
+(l/defschema raft.server/room [[srv FcnServer] [peer :i32]] :i64)
+(l/defschema raft.server/note-asked! [[srv FcnServer] [peer :i32] [msg FcnMsg]] :nil)
+(l/defschema raft.server/send-entries! [[srv FcnServer] [s FcnState] [peer :i32]] :nil)
+(l/defschema raft.server/note-answer! [[srv FcnServer] [msg FcnMsg]] :nil)
+(l/defschema raft.server/sends-more? [[old FcnState] [s FcnState] [msg FcnMsg] [room :i64]] :bool)
+(l/defschema raft.server/submit-batch! [[srv FcnServer] [cmds [:vec :i32]]] :bool)
 (l/defschema raft.server/default-clock [] :i64)
 (l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts FcnServerOpts]] FcnState)
 (l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net FcnNet] [opts FcnServerOpts]] FcnServer)
@@ -448,7 +463,6 @@
 (l/defschema raft.server/transfer-leadership! [[srv FcnServer] [target :i32]] :bool)
 (l/defschema raft.server/add-learner! [[srv FcnServer] [peer :i32]] [:vec :i32])
 (l/defschema raft.server/promote-learner! [[srv FcnServer] [peer :i32]] :bool)
-(l/defschema raft.server/submit-batch! [[srv FcnServer] [cmds [:vec :i32]]] :bool)
 (l/defschema raft.client/submit-client! [[srv FcnServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
 
 (defn fcn-net-opts []
@@ -512,8 +526,8 @@
             _ (server/start-pre-election! srv)
             pv-resp (protocol/reply-pre-vote 1 2 1 true)
             _ (server/handle-ext! srv pv-resp)
-            ;; Reset srv back to follower so TimeoutNow (Bug #40) triggers immediate election at term 5+1=6
-            _ (reset! (:state srv) (assoc (deref (:state srv)) :role :follower))
+            ;; A follower of the leader of term 5, which hands over to it: it starts an election at once
+            _ (reset! (:state srv) (assoc (deref (:state srv)) :role :follower :current-term 5))
             tn-msg {:type :timeout-now :from 1 :to 2 :auth nil :term 5
                     :candidate-id 2 :last-log-index 0 :last-log-term 0
                     :leader-id 1 :prev-log-index 0 :prev-log-term 0

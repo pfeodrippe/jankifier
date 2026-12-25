@@ -24,7 +24,8 @@
    [:node :i32]       ; :tick, :submit, :submit-client and :compact: the node
    [:crash :bool]     ; the node crashes after the first `cut` I/O events
    [:cut :nat]
-   [:command :nat]    ; :submit and :submit-client: the command
+   [:command :any]    ; :submit and :submit-client: the command
+   [:rooms [:map :i32 :i64]] ; how much each peer may get now of the entries it lacks
    [:client-id :i32]  ; :submit-client: the client id
    [:request-id :i32] ; :submit-client: the request id
    [:compact-index :i32]]) ; :compact: index to compact up to
@@ -66,8 +67,8 @@
     (let [net (network nodes)]
       (if (< (:pick a) (count net))
         (let [m (nth net (:pick a))
-              step {:kind :deliver :msg m :crash (:crash a) :cut (:cut a) :command 0
-                    :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners []}]
+              step {:kind :deliver :msg m :crash (:crash a) :cut (:cut a) :rooms (:rooms a) :command 0
+                    :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands []}]
           (step-and-restart nodes (:to m) step old?))
         nodes))
     ;; A timer, client or compact action carries no message; the step's message is unused.
@@ -75,9 +76,9 @@
                         (if (= (:kind a) :submit-client) :submit-client
                           (if (= (:kind a) :compact) :compact :tick)))
                 :msg (core/vote-request 0 0 0 0 0 0)
-                :crash (:crash a) :cut (:cut a) :command (:command a)
+                :crash (:crash a) :cut (:cut a) :rooms (:rooms a) :command (:command a)
                 :client-id (:client-id a) :request-id (:request-id a)
-                :compact-index (:compact-index a) :peer 0 :learners []}]
+                :compact-index (:compact-index a) :peer 0 :learners [] :commands []}]
       (step-and-restart nodes (:node a) step old?))))
 (l/defschema cluster-step [[nodes [:vec raft.proof.crash/Node]] [a Action] [old? :bool]]
   [:vec raft.proof.crash/Node])
@@ -276,7 +277,7 @@
                     nodes))
           nodes))
 (l/defschema same-stores?
-  [[nodes [:vec raft.proof.crash/Node]] [apply-command [:fn :any :nat :any]]] :bool)
+  [[nodes [:vec raft.proof.crash/Node]] [apply-command [:fn :any :any :any]]] :bool)
 
 ;; Raft's Leader Completeness, over a state: a leader holds every uncompacted
 ;; entry up to the commit index of each node whose term is at most the leader's.
@@ -314,7 +315,7 @@
 (defn commands-done [entries apply-command]
   (reduce apply-command nil
           (map :command (filter (fn [e] (not (core/config-entry? e))) entries))))
-(l/defschema commands-done [[entries [:vec Entry]] [apply-command [:fn :any :nat :any]]] :any)
+(l/defschema commands-done [[entries [:vec Entry]] [apply-command [:fn :any :any :any]]] :any)
 
 ;; What the node committed is the start of `history`: its log has those entries, and its
 ;; store is what their commands make.
@@ -329,11 +330,11 @@
                  (:log s))
          (= (:contents (sm/committed-store s apply-command))
             (commands-done (take committed history) apply-command)))))
-(l/defschema follows? [[node raft.proof.crash/Node] [history [:vec Entry]] [apply-command [:fn :any :nat :any]]] :bool)
+(l/defschema follows? [[node raft.proof.crash/Node] [history [:vec Entry]] [apply-command [:fn :any :any :any]]] :bool)
 
 (defn all-follow? [nodes history apply-command]
   (every? (fn [n] (follows? n history apply-command)) nodes))
-(l/defschema all-follow? [[nodes [:vec raft.proof.crash/Node]] [history [:vec Entry]] [apply-command [:fn :any :nat :any]]] :bool)
+(l/defschema all-follow? [[nodes [:vec raft.proof.crash/Node]] [history [:vec Entry]] [apply-command [:fn :any :any :any]]] :bool)
 
 ;; Node ids are distinct and real (-1 is "voted for nobody").
 (defn ids-ok? [ids]
@@ -445,10 +446,10 @@
 
 ;; Search. Picks index the network: node 1's sends, then node 2's, then 3's.
 (defn tick [id crash cut]
-  {:kind :tick :pick 0 :node id :crash crash :cut cut :command 0 :client-id 0 :request-id 0 :compact-index 0})
+  {:kind :tick :pick 0 :node id :crash crash :cut cut :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0})
 
 (defn deliver-at [pick crash cut]
-  {:kind :deliver :pick pick :node 0 :crash crash :cut cut :command 0 :client-id 0 :request-id 0 :compact-index 0})
+  {:kind :deliver :pick pick :node 0 :crash crash :cut cut :rooms {} :command 0 :client-id 0 :request-id 0 :compact-index 0})
 
 ;; 1 runs for term 1 and asks 2 and 3 (network: 0 1->2, 1 1->3). 2 grants
 ;; and crashes after its first I/O event (2 1). 2 runs for term 1 (3 2->1,
@@ -458,14 +459,14 @@
    (deliver-at 4 false 0) (deliver-at 5 false 0) (deliver-at 2 false 0)])
 
 (defn client-submit [id command]
-  {:kind :submit :pick 0 :node id :crash false :cut 0 :command command :client-id 0 :request-id 0 :compact-index 0})
+  {:kind :submit :pick 0 :node id :crash false :cut 0 :rooms {} :command command :client-id 0 :request-id 0 :compact-index 0})
 
 (defn client-req [id client-id request-id command]
-  {:kind :submit-client :pick 0 :node id :crash false :cut 0 :command command
+  {:kind :submit-client :pick 0 :node id :crash false :cut 0 :rooms {} :command command
    :client-id client-id :request-id request-id :compact-index 0})
 
 (defn compact-node [id index]
-  {:kind :compact :pick 0 :node id :crash false :cut 0 :command 0
+  {:kind :compact :pick 0 :node id :crash false :cut 0 :rooms {} :command 0
    :client-id 0 :request-id 0 :compact-index index})
 
 (def search-runs
@@ -543,8 +544,7 @@
    (client-submit 1 9) (deliver-at 8 false 0) (deliver-at 13 false 0)
    (compact-node 1 2)
    (tick 1 false 0) (deliver-at 11 false 0) (deliver-at 16 false 0)
-   (tick 1 false 0) (deliver-at 13 false 0) (deliver-at 10 false 0)
-   (client-req 1 1 1 99)])
+   (deliver-at 12 false 0) (client-req 1 1 1 99)])
 
 (def snapshot-runs
   [snapshot-real-run
@@ -636,7 +636,7 @@
 ;; A search runs the model, so it needs a store that does something.
 (defn keep-every [contents command]
   [contents command])
-(l/defschema keep-every [[contents :any] [command :nat]] :any)
+(l/defschema keep-every [[contents :any] [command :any]] :any)
 
 (l/defsearch search-requests-in-order
   (requests-in-order false)

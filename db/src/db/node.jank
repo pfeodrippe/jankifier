@@ -1,0 +1,157 @@
+(ns db.node
+  "A node of the database.
+
+  Raft (raft.server) keeps one log, the same on every node, and each transaction is a
+  command of it. A node does the committed ones in their order (db.txn) on its own rows
+  (db.engine), so all nodes come to have the same.
+
+  The rows that are only in memory are lost when a node stops. It goes on from what its
+  files have and does the rest of the log again, so the log is only shortened up to what
+  is in files. A node that misses more than the logs of the others still have copies the
+  files of one of them (db.copy)."
+  (:refer-clojure :exclude [run!])
+  (:require [db.copy :as copy]
+            [db.engine :as engine]
+            [db.requests :as requests]
+            [db.txn :as txn]
+            [raft.core :as core]
+            [raft.metrics :as metrics]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.storage :as storage]
+            [raft.tcp :as tcp]
+            [raft.transport :as transport]))
+
+;; ---------------------------------------------------------------------------
+;; What the log says
+;; ---------------------------------------------------------------------------
+
+(defn apply-entries!
+  "Do the entries `entries` of the log. Raft has some of its own there, which do nothing."
+  [engine entries]
+  (doseq [entry entries]
+    (txn/apply! engine (:index entry) (txn/in-command (:command entry)))))
+
+(defn apply-committed!
+  "Do the committed transactions that this node hasn't done yet."
+  [node]
+  (let [engine (deref (:engine node))
+        done (engine/applied engine)]
+    (when-not (server/behind? (:server node) done)
+      (apply-entries! engine (server/committed-after (:server node) done)))
+    nil))
+
+(defn max-log
+  "How many entries the log may have before it is shortened. Half of them stay, for nodes
+  that miss only a few."
+  []
+  1000)
+
+(defn shorten-log!
+  "Forget the first half of the log when it is long. Its rows go to files first."
+  [node]
+  (let [engine (deref (:engine node))
+        done (engine/applied engine)
+        end (- done (quot (max-log) 2))]
+    (when (> (- done (:snapshot-index (deref (:state (:server node))))) (max-log))
+      (when (< (engine/flushed engine) end)
+        (engine/flush! engine))
+      (server/compact! (:server node) end))
+    nil))
+
+(defn begin-term!
+  "A new leader writes an entry that does nothing: with it, what earlier leaders left in the
+  log is committed too (Raft, section 8)."
+  [node]
+  (let [s (deref (:state (:server node)))]
+    (when (and (= (:role s) :leader)
+               (> (:current-term s) (deref (:begun-term node))))
+      (reset! (:begun-term node) (:current-term s))
+      (metrics/log-event! :info (:id s) :leads {:term (:current-term s)})
+      (server/submit! (:server node) 0))
+    nil))
+
+;; ---------------------------------------------------------------------------
+;; Running
+;; ---------------------------------------------------------------------------
+
+(defn handle!
+  "What another node says: to Raft, or to db.copy."
+  [node msg]
+  (let [server (:server node)]
+    (metrics/inc-counter! (:metrics server) :rpcs-received)
+    (rpc/record-leader-hint! (:rpc node) (:current-term (deref (:state server))) msg)
+    (rpc/handle-read-msg! server (:rpc node) msg)
+    (copy/handle! node msg)
+    (server/handle-ext! server msg)
+    nil))
+
+(defn step!
+  "Do what there is to do now. It never waits."
+  [node]
+  (let [{:keys [server net]} node]
+    (transport/poll! net)
+    (server/tick! server)
+    (doseq [msg (transport/take! net (:id server))]
+      (handle! node msg))
+    (requests/take! node)
+    (begin-term! node)
+    (apply-committed! node)
+    (requests/answer! node)
+    (engine/tidy! (deref (:engine node)))
+    (shorten-log! node)
+    (copy/go-on! node)
+    nil))
+
+(defn wait!
+  "Wait until another node or a client says something, or `ms` have passed."
+  [node ms]
+  (tcp/poll-clear!)
+  (doseq [fd (concat (transport/open-links (:net node)) (requests/open-links node))]
+    (tcp/poll-add! fd))
+  (tcp/poll-wait! ms)
+  nil)
+
+(defn start!
+  "The node `id` with its data in `dir`, which goes on where it stopped. `nodes` has for each
+  node its host, the port for other nodes and the port for clients:
+    {1 [\"10.0.0.1\" 9601 9701] ...}
+  `opts` has the :token that all have to know, if any, and Raft's :election-timeout in ms."
+  [id nodes dir opts]
+  (when-not (get nodes id)
+    (throw (ex-info (str "db: node " id " isn't one of the nodes") {:id id :nodes nodes})))
+  (let [ids (vec (sort (keys nodes)))
+        addresses (reduce (fn [m [id [host port _]]] (assoc m id [host port])) {} nodes)
+        [_ _ client-port] (get nodes id)
+        store (storage/open! (str dir "/log") (core/restarted (core/new-state id ids)))
+        net (assoc (transport/tcp-network {id (get addresses id)} {:token (:token opts)})
+                   :addresses addresses)]
+    {:server (server/new-server id ids net {:store store
+                                            :apply (fn [contents command] nil)
+                                            :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))})
+     :net net
+     :nodes nodes
+     :dir dir
+     :token (:token opts)
+     :engine (atom (copy/open! dir))
+     :copy (atom nil)
+     :rpc (rpc/new-rpc-state {})
+     :begun-term (atom 0)
+     :requests (requests/listen! client-port)}))
+
+(defn stop!
+  "Close all links. What the node has is on its disk already."
+  [node]
+  (requests/close! node)
+  (transport/close-network! (:net node))
+  nil)
+
+(defn run!
+  "Run the node until `(stop?)`."
+  [node stop?]
+  (loop []
+    (when-not (stop?)
+      (step! node)
+      (wait! node 5)
+      (recur)))
+  (stop! node))

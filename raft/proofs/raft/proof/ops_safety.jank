@@ -4,7 +4,7 @@
   - 64-bit log index advancement: `next-index-64` advances past 2^31 - 1
     without 32-bit wrap (index64-no-32bit-wrap).
   - Leadership transfer safety (Ongaro PhD §3.10): `handle-timeout-now` either
-    leaves state unchanged or advances term by +1 and votes for self
+    leaves the state unchanged or advances the term by 1 and votes for the node itself
     (timeout-now-vote-safety).
   - Leadership transfer liveness: on a 3-node cluster, leader 1 transfers
     leadership to caught-up follower 2 and peer 3's grant elects node 2
@@ -12,11 +12,8 @@
   - Non-voting learner quorum invariance & safe promotion: adding/removing
     learners never alters :peers or quorum, and promotion requires caught-up
     state + core/can-add-peer? (learner-quorum-and-promotion-safety).
-  - Batched command appends: `append-batch` preserves term/vote/role and
-    appends exactly |cmds| entries on a leader (append-batch-safety).
-  - AppendEntries pipelining: `pipeline-advance-next` mutates only :next and
-    leaves term, vote, log, commit-index, match, peers, and role untouched
-    (pipeline-preserves-safety-fields).
+  - Commands in a batch: `core/append-commands` puts exactly them at the end of a
+    leader's log, in order, and preserves term, vote and role (append-commands-safety).
   - Includes Lean-side l/search! mutant check for unguarded non-member TimeoutNow."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
@@ -46,8 +43,6 @@
 (l/defschema raft.ops/learner-caught-up? [[state RaftState] [learner :i32]] :bool)
 (l/defschema raft.ops/can-promote-learner? [[state RaftState] [learners [:vec :i32]] [learner :i32]] :bool)
 (l/defschema raft.ops/promote-learner [[state RaftState] [learners [:vec :i32]] [learner :i32]] PromoteResult)
-(l/defschema raft.ops/append-batch [[state RaftState] [cmds [:vec :nat]]] RaftState)
-(l/defschema raft.ops/pipeline-advance-next [[state RaftState] [peer :i32] [sent-last :i32]] RaftState)
 
 ;; ---------------------------------------------------------------------------
 ;; Lean-side search: unguarded TimeoutNow on a removed non-member server.
@@ -113,20 +108,23 @@
 
 (defn transfer-3node-run []
   (let [l1 (core/become-leader (core/become-candidate (core/new-state 1 [1 2 3])))
-        l1 (assoc l1 :match (assoc (:match l1) 2 0))
-        f2 (core/new-state 2 [1 2 3])
+        ;; 2 has all that 1 has, and tells it.
+        heartbeat (core/append-request 1 2 1 1 0 0 [] 0)
+        answer (core/handle-append-entries (core/new-state 2 [1 2 3]) heartbeat)
+        l1 (core/handle-append-response l1 (:reply answer))
+        f2 (:state answer)
         f3 (core/new-state 3 [1 2 3])
-        tn (ops/timeout-now-msg l1 2)
-        c2 (ops/handle-timeout-now f2 tn)
+        c2 (if (ops/can-transfer-leadership? l1 2)
+             (ops/handle-timeout-now f2 (ops/timeout-now-msg l1 2))
+             f2)
         vr (core/vote-request 2 3 (:current-term c2) 2 (core/last-index (:log c2)) (core/last-term (:log c2)))
         resp (:reply (core/handle-request-vote f3 vr))]
     (core/handle-vote-response c2 resp)))
 (l/defschema raft.proof.ops-safety/transfer-3node-run [] RaftState)
 
 (l/defthm timeout-now-liveness
-  "TimeoutNow liveness (Bug #40 fix): on a 3-node cluster, leader 1 (term 1)
-  transfers leadership to caught-up follower 2 via TimeoutNow, and node 2
-  campaigns at term 2 (> 1) and immediately wins election."
+  "On a 3-node cluster, leader 1 (term 1) hands over to follower 2, which has answered
+  its heartbeat: 2 campaigns at once, in term 2, and wins with 3's vote."
   []
   (l/fields= (transfer-3node-run) {:role :leader :id 2 :current-term 2})
   {:by l/decide})
@@ -152,7 +150,7 @@
   {:by (l/grind-with ops/promote-learner ops/can-promote-learner?)})
 
 ;; ---------------------------------------------------------------------------
-;; Theorem 5: Batched command append preserves term/vote/role & appends |cmds|.
+;; Theorem 5: Commands in a batch.
 ;; ---------------------------------------------------------------------------
 
 (l/deflemma advance-commit-to-fields
@@ -164,61 +162,51 @@
    [(l/simp [core/advance-commit-to])]})
 
 (l/deflemma append-command-preserves-fields
-  "Single append-command preserves term, vote, role, and adds 1 entry on a leader."
-  [[s RaftState] [c :nat]]
-  (l/given [hlead (= (:role s) :leader)]
-    (and (= (:role (core/append-command s c)) :leader)
+  "One command keeps the term, the vote and the role, and is put at the end of the log."
+  [[s RaftState] [c :any]]
+  (and (= (:role (core/append-command s c)) (:role s))
        (= (:current-term (core/append-command s c)) (:current-term s))
        (= (:voted-for (core/append-command s c)) (:voted-for s))
-       (= (l/len (:log (core/append-command s c))) (+ (l/len (:log s)) 1)))
-    {:proof
+       (= (map :command (:log (core/append-command s c)))
+          (concat (map :command (:log s)) [c])))
+  {:proof
    [(l/unfold core/append-command core/advance-commit)
-    (l/if [hm (= (core/member? (:peers s) (:id s)) true)]
-      (l/simp [hm advance-commit-to-fields hlead])
-      (l/simp [hm advance-commit-to-fields hlead]))]}))
+    (l/then l/split (l/simp [advance-commit-to-fields core/entry]))]})
 
-(l/deflemma append-batch-safety-lemma
-  "Appending a batch of `cmds` on a leader preserves term, vote, role and grows
-  the log by exactly |cmds| entries."
-  [[cmds [:vec :nat]] [s RaftState]]
-  (l/given [hlead (= (:role s) :leader)]
-    (and (= (:role (ops/append-batch s cmds)) :leader)
-       (= (:current-term (ops/append-batch s cmds)) (:current-term s))
-       (= (:voted-for (ops/append-batch s cmds)) (:voted-for s))
-       (= (l/len (:log (ops/append-batch s cmds))) (+ (l/len (:log s)) (l/len cmds))))
-    {:proof
-   [(l/induction cmds :generalizing [s] :ih ih
-      [] (l/simp [ops/append-batch hlead])
-      [c & tl]
-      [(l/obtain [hr ht hv hl] := (append-command-preserves-fields s c hlead))
-       (l/have hrec := (ih (core/append-command s c) hr))
-       (l/unfold ops/append-batch :at [hrec :goal])
-       (l/simp [List/foldl] :at [hrec :goal])
-       (l/obtain [r1 r2 r3 r4] := hrec)
-       (l/refine [r1 (by (l/rw [r2 ht])) (by (l/rw [r3 hv])) (by (l/rw [r4 hl]) l/omega)])])]}))
+(l/deflemma append-commands-safety-lemma
+  "All the commands: see append-commands-safety."
+  [[commands [:vec :any]] [s RaftState]]
+  (and (= (:role (core/append-commands s commands)) (:role s))
+       (= (:current-term (core/append-commands s commands)) (:current-term s))
+       (= (:voted-for (core/append-commands s commands)) (:voted-for s))
+       (= (map :command (:log (core/append-commands s commands)))
+          (concat (map :command (:log s)) commands)))
+  {:proof
+   [(l/induction commands :generalizing [s] :ih ih
+      [] (l/simp [core/append-commands])
+      [c & more]
+      [(l/obtain [role term vote log] := (append-command-preserves-fields s c))
+       (l/have rest := (ih (core/append-command s c)))
+       (l/simp [core/append-commands role term vote log] :at rest)
+       (l/simp [core/append-commands])
+       (l/exact rest)])]})
 
-(l/defthm append-batch-safety
-  "Batched command appends on a leader preserve :role, :current-term, and
-  :voted-for, and append exactly |cmds| entries."
-  [[s RaftState] [cmds [:vec :nat]]]
-  (l/given [hlead (= (:role s) :leader)]
-    (and (= (:role (ops/append-batch s cmds)) :leader)
-       (= (:current-term (ops/append-batch s cmds)) (:current-term s))
-       (= (:voted-for (ops/append-batch s cmds)) (:voted-for s))
-       (= (l/len (:log (ops/append-batch s cmds))) (+ (l/len (:log s)) (l/len cmds))))
-    {:proof [(l/exact (append-batch-safety-lemma cmds s hlead))]}))
+(l/defthm append-commands-safety
+  "The commands that a leader takes at once are at the end of its log, all of them and in
+  their order, and its term, its vote and its role stay as they are."
+  [[s RaftState] [commands [:vec :any]]]
+  (and (= (:role (core/append-commands s commands)) (:role s))
+       (= (:current-term (core/append-commands s commands)) (:current-term s))
+       (= (:voted-for (core/append-commands s commands)) (:voted-for s))
+       (= (map :command (:log (core/append-commands s commands)))
+          (concat (map :command (:log s)) commands)))
+  {:proof [(l/exact (append-commands-safety-lemma commands s))]})
 
-;; ---------------------------------------------------------------------------
-;; Theorem 6: AppendEntries pipelining preserves all safety-critical fields.
-;; ---------------------------------------------------------------------------
-
-(l/defthm pipeline-preserves-safety-fields
-  "AppendEntries pipelining (`pipeline-advance-next`) updates only :next[peer]
-  and never mutates :current-term, :voted-for, :log, :commit-index, :match,
-  :peers, or :role."
-  [[s RaftState] [peer :i32] [sent-last :i32]]
-  (l/same-fields (ops/pipeline-advance-next s peer sent-last) s
-    [:current-term :voted-for :log :commit-index :match :peers :role]))
+(l/defmutant only-the-first-command-is-taken
+  "A leader takes only the first of the commands it is given at once."
+  core/append-commands
+  {(reduce append-command state commands) (reduce append-command state (take 1 commands))}
+  {:noticed-by [append-commands-safety]})
 
 (l/defsearch search-timeout-nonmember-mutant
   (timeout-nonmember-claim handle-timeout-now-unguarded-mutant)

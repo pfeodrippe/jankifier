@@ -7,8 +7,9 @@
 
     - raft-whole-system-safety: one leader per term, and no two nodes commit
       different entries at an index.
-    - raft-whole-system-kv-state-machine-safety: nodes with the same commit index
-      have the same key-value store (raft.sm).
+    - one-history: over the whole run the nodes commit the entries of one list, in its
+      order, and none is ever taken back.
+    - raft-whole-system-same-store: nodes with the same commit index have the same store.
     - raft-whole-system-handle-stale-term-timer: a message from an older term
       doesn't reset the election timer (raft.server/handle!).
     - a-wrong-token-changes-nothing."
@@ -21,6 +22,7 @@
             [raft.proof.world :as w :refer [Server WorldEvent]]
             [raft.proof.crash :as c :refer [Node Step]]
             [raft.proof.servers :as s]
+            [raft.proof.commands-safety :as known]
             [raft.proof.commit-safety :as com]
             [raft.proof.membership :as m :refer [DynAction]]
             [raft.proof.membership-safety :as ms]
@@ -87,51 +89,56 @@
   [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
   [:vec Node])
 
+(defn work
+  "How many entries the actions can add to a log."
+  [actions]
+  (n/work (mapv (fn [a] (:action a)) actions)))
+(l/defschema work [[actions [:vec SysAction]]] :nat)
+
+(defn commands-in
+  "The commands that somebody gave to some node."
+  [actions]
+  (mapcat (fn [a] (cons (:command (:action a)) (:commands (:action a)))) actions))
+(l/defschema commands-in [[actions [:vec SysAction]]] [:vec :any])
+
 (l/deflemma restart-run-inv
   "A restart keeps what raft.proof.node-safety proves about a run."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [target :i32]]
-  (l/given [inv (ns/run-inv? universe init cap nodes)]
-    (ns/run-inv? universe init cap (s/restart-nodes nodes target true))
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [target :i32]]
+  (l/given [inv (ns/run-inv? universe init cap nodes history)]
+    (ns/run-inv? universe init cap (s/restart-nodes nodes target true) history)
     {:proof
-     [(l/obtain [sent [G lid L kept]] := inv)
-      (l/have same (= (ns/plain-nodes (s/restart-nodes nodes target true))
-                      (s/restart-nodes (ns/plain-nodes nodes) target true))
-        :by [(l/rw [ns/restart-nodes-after ns/restart-nodes-after])
-             (l/unfold ns/plain-nodes)
-             (l/simp :only [List/map-map])
-             (l/apply List/map-congr-left)
-             (l/intro n _)
-             (l/exact (ns/plain-restarted n target true))])
-      (l/refine [?_ ?_])
-      [(l/rw [ns/restart-nodes-after])
-       (l/intro y y-in msg msg-in)
-       (l/obtain [n n-in is-y] := (Iff/forward List/mem-map y-in))
-       (l/rw [(<- is-y)] :at msg-in)
-       (l/unfold ns/restarted-after c/restart-crashed c/restart-node :at msg-in)
-       (l/refine (sent n n-in msg ?_))
-       (l/if [mine (= (:id (:mem n)) target)]
-         [(l/simp [mine] :at msg-in) (l/exact msg-in)]
-         [(l/simp [mine] :at msg-in) (l/exact msg-in)])]
-      [(l/rw [same])
-       (l/exact [G lid L (ms/restart-dyn-inv universe init cap _ target true G lid L kept)])]]}))
+     [(l/obtain [sent [ms near kept]] := inv)
+      (l/rw [ns/restart-nodes-after])
+      (l/refine [?_ [_ (ns/all-beside-mapped ms nodes _ _ near
+                         (fn [_ _ _ _ one] (ns/beside-restarted _ _ target true one)))
+                     (ns/ordinary-restarted universe init cap ms history target true kept)]])
+      (l/intro y y-in msg msg-in)
+      (l/obtain [n n-in is-y] := (Iff/forward List/mem-map y-in))
+      (l/rw [(<- is-y)] :at msg-in)
+      (l/unfold ns/restarted-after c/restart-crashed c/restart-node :at msg-in)
+      (l/refine (sent n n-in msg ?_))
+      (l/if [mine (= (:id (:mem n)) target)]
+        [(l/simp [mine] :at msg-in) (l/exact msg-in)]
+        [(l/simp [mine] :at msg-in) (l/exact msg-in)])]}))
 
 ;; ---------------------------------------------------------------------------
-;; The two promises
+;; The promises
 ;; ---------------------------------------------------------------------------
 
 (l/deflemma sys-step-inv
-  "Every step keeps it."
+  "Every step keeps it, and what was committed."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat]
-   [nodes [:vec Node]] [a SysAction]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
-            inv (ns/run-inv? universe init cap nodes)]
-    (ns/run-inv? universe init (+ cap 1) (l/result w (sys-step token nodes a)))
+   [nodes [:vec Node]] [history [:vec Entry]] [a SysAction]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
+            small (< (+ cap (n/size-of (:action a))) 2147483647)
+            inv (ns/run-inv? universe init cap nodes history)]
+    (ns/run-inv? universe init (+ cap (n/size-of (:action a))) (l/result w (sys-step token nodes a)) history)
     {:proof
-     [(l/have acts := (ns/cluster-step-inv w universe init cap nodes (:action a) distinct valid small
-                        (And/left inv) (And/right inv)))
+     [(l/have acts := (ns/cluster-step-inv w universe init cap nodes history (:action a) distinct valid small inv))
       (l/have later (l/forall [after [:vec Node]]
-                      (l/implies (ns/run-inv? universe init cap after) (ns/run-inv? universe init (+ cap 1) after)))
-        := (fn [after [sent kept]] [sent (ns/plain-inv-later universe init cap _ kept)]))
+                      (l/implies (ns/run-inv? universe init cap after history)
+                                 (ns/run-inv? universe init (+ cap (n/size-of (:action a))) after history)))
+        := (fn [after [sent kept]] [sent (ns/inv-much-later universe init cap _ _ history kept)]))
       (l/unfold sys-step)
       (l/when [deliver (= (:kind (:action a)) :deliver)]
         (l/if [takes (= (taken-from? token (:auth a) nodes (:pick (:action a))) true)]
@@ -139,30 +146,198 @@
           [(l/simp [deliver takes]) (l/exact (later _ inv))]))
       (l/if [again (= (:kind (:action a)) :start-again)]
         [(l/simp [deliver again])
-         (l/exact (later _ (restart-run-inv universe init cap nodes _ inv)))]
+         (l/exact (later _ (restart-run-inv universe init cap nodes history _ inv)))]
         [(l/simp [deliver again]) (l/exact acts)])]}))
+
+(l/deflemma known-after-a-sys-step
+  "Every step tells the nodes only the commands of its action."
+  [[w :world] [token [:maybe :string]] [commands [:vec :any]] [top :nat] [nodes [:vec Node]] [a SysAction]]
+  (l/given [before (known/nothing-invented? commands top nodes)
+            committed (l/forall [n :in nodes] (<= (l/int (:commit-index (:mem n))) top))
+            sent (ns/only-node-msgs? nodes)]
+    (known/nothing-invented? (concat commands (commands-in [a])) top (l/result w (sys-step token nodes a)))
+    {:proof
+     [(l/have all-the-same := (known/still-known commands (commands-in [a]) top top nodes before (by l/omega)))
+      (l/have acts := (known/known-after-an-action w (concat commands (commands-in [a])) top nodes (:action a) all-the-same
+                        (by (l/simp [commands-in]))
+                        (fn [command in] (by (l/simp [commands-in]) (l/simp [in])))
+                        committed sent))
+      (l/unfold sys-step)
+      (l/when [deliver (= (:kind (:action a)) :deliver)]
+        (l/if [takes (= (taken-from? token (:auth a) nodes (:pick (:action a))) true)]
+          [(l/simp [deliver takes]) (l/exact acts)]
+          [(l/simp [deliver takes]) (l/exact all-the-same)]))
+      (l/if [again (= (:kind (:action a)) :start-again)]
+        [(l/simp [deliver again])
+         (l/rw [ns/restart-nodes-after])
+         (l/exact (known/known-after-a-restart _ top nodes _ true all-the-same))]
+        [(l/simp [deliver again]) (l/exact acts)])]}))
+
+(l/deflemma work-with-one-more
+  [[actions [:vec SysAction]] [a SysAction]]
+  (= (work (concat actions [a])) (+ (work actions) (n/size-of (:action a))))
+  {:proof [(l/unfold work) (l/rw [List/map-append]) (l/exact (ns/work-with-one-more _ _))]})
+
+(l/deflemma commands-with-one-more
+  [[actions [:vec SysAction]] [a SysAction]]
+  (= (commands-in (concat actions [a])) (concat (commands-in actions) (commands-in [a])))
+  {:proof [(l/simp [commands-in])]})
+
+(l/defprop given-until-then?
+  "What the node with the state `st` committed of `history` is of these commands."
+  [[commands [:vec :any]] [st RaftState] [history [:vec Entry]]]
+  (l/forall [e :in (List/take (l/nat (l/int (:commit-index st))) history)] (known/known? commands e)))
+
+(l/defprop the-history-of?
+  "The nodes kept to `history` all along the run `actions`: the invariant of raft.proof.node-safety
+  holds for the nodes at the end, after each number of actions the nodes kept to it, and all
+  that they have was given to some node before."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec SysAction]]
+   [history [:vec Entry]]]
+  (and (ns/run-inv? universe init (work actions) (l/result w (sys-run-cluster universe init token actions)) history)
+       (l/forall [k :nat n :in (l/result w (sys-run-cluster universe init token (List/take k actions)))]
+         (and (ns/keeps? (:mem n) history)
+              (given-until-then? (commands-in (List/take k actions)) (:mem n) history)))
+       (known/nothing-invented? (commands-in actions) (l/len history)
+                                (l/result w (sys-run-cluster universe init token actions)))
+       (l/forall [e :in history] (known/known? (commands-in actions) e))))
+
+(l/deflemma the-history-begins
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true)]
+    (l/exists [history [:vec Entry]] (the-history-of? w token universe init [] history))
+    {:proof
+     [(l/have start := (ns/boot-inv universe init ok))
+      (l/have clean := (known/known-from-the-start universe init))
+      (l/obtain [more grown keep new] := (ns/history-grows universe init 0 _ [] (And/right start)))
+      (l/have all := (known/all-of-the-history-is-known [] _ [] more (fn [e e-in] (by (l/simp :at e-in))) clean new))
+      (l/have clean-now := (known/still-known [] [] 0 (l/len more) _ clean (by l/omega)))
+      (l/rw [List/nil-append] :at [grown keep all clean-now])
+      (l/refine [more ?_ (fn [k n n-in] ?_) ?_ ?_])
+      [(l/simp [sys-run-cluster sys-run-from work n/work])
+       (l/exact [(And/left start) grown])]
+      [(l/simp [sys-run-cluster sys-run-from] :at n-in)
+       (l/refine [(keep n n-in) (fn [e e-in] ?_)])
+       (l/simp [commands-in])
+       (l/exact (all e (List/in-take-is-in e-in)))]
+      [(l/simp [sys-run-cluster sys-run-from commands-in])
+       (l/exact clean-now)]
+      [(l/simp [commands-in])
+       (l/exact all)]]}))
+
+(l/deflemma one-more-action
+  "The run of one more action goes on from where the others left the nodes."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [before [:vec SysAction]] [a SysAction]]
+  (= (l/result w (sys-run-cluster universe init token (concat before [a])))
+     (l/result (l/after w (sys-run-cluster universe init token before))
+               (sys-step token (l/result w (sys-run-cluster universe init token before)) a)))
+  {:proof [(l/unfold sys-run-cluster sys-run-from)
+           (l/simp :only [List/foldl-append List/foldl])]})
+
+(l/deflemma the-history-after-a-step
+  "The nodes kept to `history`. After one more action they keep to a longer one."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [did :nat]
+   [commands [:vec :any]] [nodes [:vec Node]] [history [:vec Entry]] [a SysAction]]
+  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
+            small (< (+ did (n/size-of (:action a))) 2147483647)
+            inv (ns/run-inv? universe init did nodes history)
+            kept (l/forall [n :in nodes] (ns/keeps? (:mem n) history))
+            clean (known/nothing-invented? commands (l/len history) nodes)
+            all (l/forall [e :in history] (known/known? commands e))]
+    (l/exists [more [:vec Entry]]
+      (and (ns/run-inv? universe init (+ did (n/size-of (:action a))) (l/result w (sys-step token nodes a)) (concat history more))
+           (l/forall [n :in (l/result w (sys-step token nodes a))] (ns/keeps? (:mem n) (concat history more)))
+           (known/nothing-invented? (concat commands (commands-in [a])) (l/len (concat history more))
+                                    (l/result w (sys-step token nodes a)))
+           (l/forall [e :in (concat history more)] (known/known? (concat commands (commands-in [a])) e))))
+    {:proof
+     [(l/have inv-too := inv)
+      (l/obtain [sent _] := inv-too)
+      (l/have after := (sys-step-inv w token universe init did nodes history a distinct valid small inv))
+      (l/obtain [more grown keep new] := (ns/history-grows universe init _ _ history (And/right after)))
+      (l/have committed (l/forall [n :in nodes] (<= (l/int (:commit-index (:mem n))) (l/len history)))
+        := (fn [n n-in] (by (l/obtain [_ inside _] := (kept n n-in))
+                            (l/exact inside))))
+      (l/have clean-then := (known-after-a-sys-step w token commands _ nodes a clean committed sent))
+      (l/have old-known (l/forall [e :in history] (known/known? (concat commands (commands-in [a])) e))
+        := (fn [e e-in] (known/known-by-more _ _ e (all e e-in))))
+      (l/have all-now := (known/all-of-the-history-is-known _ _ history more old-known clean-then new))
+      (l/have wider := (known/still-known _ [] _ (l/len (concat history more)) _ clean-then (by (l/simp))))
+      (l/simp :only [List/append-nil] :at wider)
+      (l/exact [more [(And/left after) grown] keep wider all-now])]}))
+
+(l/deflemma the-history-goes-on
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [before [:vec SysAction]] [a SysAction]
+   [history [:vec Entry]]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true)
+            small (< (work (concat before [a])) 2147483647)
+            its (the-history-of? w token universe init before history)]
+    (l/exists [longer [:vec Entry]] (the-history-of? w token universe init (concat before [a]) longer))
+    {:proof
+     [(l/obtain [distinct _ _ valid _] := (ms/dyn-ids-ok-spec universe init ok))
+      (l/obtain [inv kept clean all] := its)
+      (l/rw [work-with-one-more] :at small)
+      (l/have whole-before (= (List/take (l/len before) before) before) :by [(l/simp)])
+      (l/have now := (kept (l/len before)))
+      (l/rw [whole-before] :at now)
+      (l/obtain [more inv-then keep clean-then all-now]
+        := (the-history-after-a-step (l/after w (sys-run-cluster universe init token before)) token universe init _
+             _ _ history a distinct valid small inv (fn [n n-in] (And/left (now n n-in))) clean all))
+      (l/rw [(<- (one-more-action w token universe init before a))] :at [inv-then keep clean-then])
+      (l/refine [(concat history more) ?_ (fn [k] ?_) ?_ ?_])
+      [(l/rw [work-with-one-more]) (l/exact inv-then)]
+      [(l/if [every (< (l/len before) k)]
+         [(l/have whole (= (List/take k (concat before [a])) (concat before [a]))
+            :by [(l/apply List/take-of-length-le) (l/simp) l/omega])
+          (l/rw [whole commands-with-one-more])
+          (l/exact (fn [n n-in] [(keep n n-in) (fn [e e-in] (all-now e (List/in-take-is-in e-in)))]))]
+         [(l/have part (= (List/take k (concat before [a])) (List/take k before))
+            := (List/take-in-first-list (by l/omega)))
+          (l/rw [part])
+          (l/intro n n-in)
+          (l/obtain [keeps given-then] := (kept k n n-in))
+          (l/refine [(ns/keeps-longer (:mem n) history more keeps) ?_])
+          (l/obtain [_ inside _] := keeps)
+          (l/unfold given-until-then?)
+          (l/rw [(List/take-in-first-list (by l/omega))])
+          (l/exact given-then)])]
+      [(l/rw [commands-with-one-more]) (l/exact clean-then)]
+      [(l/rw [commands-with-one-more]) (l/exact all-now)]]}))
+
+(l/deflemma one-history-for-a-run
+  "After any actions there is a history that the nodes kept to all along, and what comes
+  goes on from there. All that is in it was given to some node before it was committed."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [size :nat]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true)]
+    (l/forall [actions [:vec SysAction]]
+      (l/implies (= (l/len actions) size) (< (work actions) 2147483647)
+        (l/exists [history [:vec Entry]] (the-history-of? w token universe init actions history))))
+    {:proof
+     [(l/induction size :ih ih
+        0
+        [(l/intro actions none _)
+         (l/rw [(Iff/forward List/length-eq-zero-iff none)])
+         (l/exact (the-history-begins w token universe init ok))]
+        (inc size)
+        [(l/intro actions long small)
+         (l/obtain (or none [before a is]) := (List/empty-or-has-last actions))
+         [(l/rw [none] :at long) (l/simp :at long)]
+         [(l/subst is)
+          (l/rw [List/concat-eq-append] :at [long small :goal])
+          (l/have small-too := small)
+          (l/rw [work-with-one-more] :at small-too)
+          (l/obtain [history its] := (ih before (by (l/simp :at long) l/omega) (by l/omega)))
+          (l/exact (the-history-goes-on w token universe init before a history ok small its))]])]}))
 
 (l/deflemma sys-run-inv
   "It holds after any actions."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec SysAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (l/len actions) 2147483647)]
-    (ns/run-inv? universe init (l/len actions) (l/result w (sys-run-cluster universe init token actions)))
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (work actions) 2147483647)]
+    (l/exists [history [:vec Entry]]
+      (ns/inv? universe init (work actions) (l/result w (sys-run-cluster universe init token actions)) history))
     {:proof
-     [(l/obtain [distinct _ _ valid _] := (ms/dyn-ids-ok-spec universe init ok))
-      (l/unfold sys-run-cluster)
-      (l/have counted
-        (ns/run-inv? universe init (+ 0 (l/len actions))
-                     (l/result w (sys-run-from token (m/boot-dyn universe init) actions)))
-        := (l/reduce-count
-             (fn [k nodes] (ns/run-inv? universe init k nodes))
-             _ (l/len actions)
-             (fn [k acc a inv small]
-               (sys-step-inv _ token universe init k _ a distinct valid (by l/omega) inv))
-             actions 0 _
-             (ns/boot-inv universe init ok)
-             (by l/omega)))
-      (l/simp :at counted)
-      (l/exact counted)]}))
+     [(l/obtain [history [_ inv] _ _] := (one-history-for-a-run w token universe init _ ok actions rfl short))
+      (l/exact [history inv])]}))
 
 (defn safe? [nodes]
   (and (s/leaders-agree? nodes)
@@ -170,33 +345,60 @@
 (l/defschema safe? [[nodes [:vec Node]]] :bool)
 
 (l/deflemma safe-of
-  "So the nodes are safe."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]]]
-  (l/given [inv (ns/plain-inv? universe init cap (ns/plain-nodes nodes))]
+  "The invariant says so."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  (l/given [inv (ns/inv? universe init cap nodes history)]
     (= (safe? nodes) true)
     {:proof
-     [(l/simp [safe? (ns/leaders-agree-of universe init cap nodes inv)
-               (ns/commits-agree-of universe init cap nodes inv)])]}))
+     [(l/simp [safe? (ns/leaders-agree-of universe init cap nodes history inv)
+               (ns/commits-agree-of universe init cap nodes history inv)])]}))
 
 (l/defthm raft-whole-system-safety
   "Whatever arrives with whatever token, in any order and any number of times,
-  whoever times out, crashes, starts again, joins, leaves or hands its leadership over: no two nodes lead in the same term, and none commits an entry
-  that another one has different."
+  whoever times out, crashes, starts again, joins, leaves or hands its leadership over: no
+  two nodes lead in the same term, and none commits an entry that another one has different."
   [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (count actions) 2147483647)]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (work actions) 2147483647)]
     (= (safe? (sys-run-cluster universe init token actions)) true)
     {:proof
-     [(l/obtain [_ inv] := (sys-run-inv _ token universe init actions ok (by (l/simp :using short))))
-      (l/exact (safe-of universe init _ _ inv))]}))
+     [(l/obtain [history inv] := (sys-run-inv _ token universe init actions ok short))
+      (l/exact (safe-of universe init _ _ history inv))]}))
 
 (l/defthm raft-whole-system-same-store
   "Two nodes that committed as much have the same store, whatever `apply-command` does."
   [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (count actions) 2147483647)]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (work actions) 2147483647)]
     (= (s/same-stores? (sys-run-cluster universe init token actions) w/apply-command) true)
     {:proof
-     [(l/obtain [_ inv] := (sys-run-inv _ token universe init actions ok (by (l/simp :using short))))
-      (l/exact (ns/same-stores-of universe init _ _ inv))]}))
+     [(l/obtain [history inv] := (sys-run-inv _ token universe init actions ok short))
+      (l/exact (ns/same-stores-of universe init _ _ history inv))]}))
+
+(l/defthm one-history
+  "There is one list of entries for the whole run. After any number `k` of the actions, what
+  each node has committed is the beginning of that list, and its store is what the commands
+  of that beginning make. So nothing that was committed is ever lost, changed or moved.
+  And no node makes a command up: those that a node has committed were given to some node in
+  the first `k` actions, but for raft's own (nil in the first entry of a log, 0 where the
+  members change). So a command given later than that comes behind them."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (work actions) 2147483647)]
+    (l/exists [history [:vec Entry]]
+      (and (ns/numbered? history)
+           (< (l/len history) 2147483648)
+           (l/forall [k :nat]
+             (= (n/all-keep-to? (l/result w (sys-run-cluster universe init token (List/take k actions))) history)
+                true))
+           (l/forall [k :nat
+                      n :in (l/result w (sys-run-cluster universe init token (List/take k actions)))
+                      e :in (List/take (l/nat (l/int (:commit-index (:mem n)))) history)]
+             (l/in? (:command e) (cons nil (cons 0 (commands-in (List/take k actions))))))))
+    {:proof
+     [(l/obtain [history [_ inv] keep _] := (one-history-for-a-run w token universe init _ ok actions rfl short))
+      (l/exact [history (ns/history-is-numbered universe init _ _ history inv)
+                (ns/history-is-short universe init _ _ history inv)
+                (fn [k] (ns/all-seen-to-keep _ history (fn [n n-in] (And/left (keep k n n-in)))
+                          (ns/history-is-short universe init _ _ history inv)))
+                (fn [k n n-in e e-in] ((And/right (keep k n n-in)) e e-in))])]}))
 
 ;; ---------------------------------------------------------------------------
 ;; The election timer
@@ -269,3 +471,9 @@
   transport/auth-ok?
   {(= (:token net) (:auth msg)) true}
   {:noticed-by [a-wrong-token-changes-nothing]})
+
+(l/defmutant commands-are-changed
+  "A leader keeps something else than the command it was given."
+  core/append-command
+  {(entry (:current-term state) i command) (entry (:current-term state) i "made up")}
+  {:noticed-by [one-history]})

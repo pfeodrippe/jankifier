@@ -1,8 +1,8 @@
 (ns raft.proof.prod-rpc-safety
   "Section 31.2: Universal and whole-stack Lean 4 proofs over REAL raft.rpc
   (client/admin binary TLV RPC server, automatic leader redirect, bounded
-  proposal backpressure and per-peer inflight AppendEntries window). That a client's
-  write is done once is raft.proof.client-safety's.
+  proposal backpressure). That a client's write is done once is
+  raft.proof.client-safety's.
   Zero l/defmodel replacing jank code — ONLY thin POSIX/C++ l/defcpp-model
   stubs, standard Lean axioms only, plus real negative mutants."
   (:require [jank2lean :as l :refer [by]]
@@ -73,9 +73,6 @@
 (l/defschema raft.rpc/can-accept-proposal? [[pending :i32] [max-p :i32]] :bool)
 (l/defschema raft.rpc/accept-proposal [[pending :i32] [max-p :i32]] :i32)
 (l/defschema raft.rpc/complete-proposal [[pending :i32]] :i32)
-(l/defschema raft.rpc/can-send-inflight? [[inflight [:map :i32 :i32]] [peer :i32] [max-i :i32]] :bool)
-(l/defschema raft.rpc/record-inflight [[inflight [:map :i32 :i32]] [peer :i32] [max-i :i32]] [:map :i32 :i32])
-(l/defschema raft.rpc/ack-inflight [[inflight [:map :i32 :i32]] [peer :i32]] [:map :i32 :i32])
 (l/defschema raft.rpc/write-or-admin-op? [[op :keyword]] :bool)
 (l/defschema raft.rpc/rpc-dispatch-decision [[role :keyword] [op :keyword] [pending :i32] [max-p :i32]] :keyword)
 (l/defschema raft.rpc/not-leader-reply [[hint :i32] [term :i32]] RpcReply)
@@ -84,48 +81,22 @@
 (l/defschema raft.rpc/next-redirect-hop [[cur :i32] [hint :i32] [peers [:vec :i32]] [hops :i32] [max-hops :i32]] RpcHopRes)
 
 ;; ===========================================================================
-;; Helper Lemma: Map get-after-assoc on Int32 keys
+;; THEOREM 2: Proposal Backpressure Safety
 ;; ===========================================================================
 
-(l/deflemma rpc-get-assoc-self
-  "Looking up the key just inserted into an Int32 map returns the new value."
-  [[m [:map :i32 :i32]] [k :i32] [v :i32] [d :i32]]
-  (= (get (assoc m k v) k d) v)
-  {:proof
-   [(l/induction m :ih ih
-      [] (l/simp [assoc get])
-      [p & tl]
-      [(l/obtain [pk pv] := p)
-       (l/unfold assoc)
-       (l/if [heq (= pk k)]
-         (l/simp [heq get])
-         (l/simp [heq get ih]))])]})
-
-;; ===========================================================================
-;; THEOREM 2: Proposal Backpressure & Per-Peer Inflight Window Safety
-;; ===========================================================================
-
-(l/defthm raft-rpc-backpressure-and-inflight-window-safety
-  "Backpressure & inflight window invariants on REAL raft.rpc:
+(l/defthm raft-rpc-backpressure-safety
+  "Backpressure invariants on REAL raft.rpc:
    1. When `0 <= pending <= max-pending < 2^31 - 1`, `accept-proposal` ALWAYS
       preserves `0 <= pending' <= max-pending`; when `pending >= max-pending`,
       `can-accept-proposal? = false` and `accept-proposal` leaves `pending` unchanged.
-   2. `complete-proposal` never underflows below 0.
-   3. When `0 <= inflight[peer] <= max-inflight < 2^31 - 1`, `record-inflight`
-      ALWAYS preserves `inflight'[peer] <= max-inflight`, and `ack-inflight`
-      never underflows below 0."
-  [[pending :i32] [max-p :i32] [inflight [:map :i32 :i32]] [peer :i32] [max-i :i32]]
+   2. `complete-proposal` never underflows below 0."
+  [[pending :i32] [max-p :i32]]
   (l/given [hp0 (<= 0 (l/int pending))
             hple (<= (l/int pending) (l/int max-p))
-            hpmax (< (l/int max-p) 2147483647)
-            hi0 (<= 0 (l/int (get inflight peer 0)))
-            hile (<= (l/int (get inflight peer 0)) (l/int max-i))
-            himax (< (l/int max-i) 2147483647)]
+            hpmax (< (l/int max-p) 2147483647)]
     (and (<= 0 (l/int (rpc/accept-proposal pending max-p)))
          (<= (l/int (rpc/accept-proposal pending max-p)) (l/int max-p))
-         (<= 0 (l/int (rpc/complete-proposal pending)))
-         (<= (l/int (get (rpc/record-inflight inflight peer max-i) peer 0)) (l/int max-i))
-         (<= 0 (l/int (get (rpc/ack-inflight inflight peer) peer 0))))
+         (<= 0 (l/int (rpc/complete-proposal pending))))
     {:proof
      [(l/have h0 (= (l/int 0) 0) :by [l/decide])
       (l/have h1 (= (l/int 1) 1) :by [l/decide])
@@ -146,21 +117,6 @@
                [(l/simp [hc]) l/omega]))
          (by (l/unfold rpc/complete-proposal)
              (l/if [hc (< 0 pending)]
-               [(l/simp [hc])
-                (l/rw [Int32/less-by-value] :at hc)
-                (l/rw [h0] :at hc)
-                l/grind]
-               (l/simp [hc h0])))
-         (by (l/unfold rpc/record-inflight rpc/can-send-inflight?)
-             (l/if [hc (and (< 0 max-i) (< (get inflight peer 0) max-i))]
-               [(l/simp [hc rpc-get-assoc-self])
-                (l/obtain [_ hlt] := hc)
-                (l/rw [Int32/less-by-value] :at hlt)
-                l/grind]
-               [(l/simp [hc]) l/omega]))
-         (by (l/unfold rpc/ack-inflight)
-             (l/simp [rpc-get-assoc-self])
-             (l/if [hc (< 0 (get inflight peer 0))]
                [(l/simp [hc])
                 (l/rw [Int32/less-by-value] :at hc)
                 (l/rw [h0] :at hc)
@@ -353,6 +309,7 @@
    [:opts PrNetOpts]
    [:token [:maybe :string]]
    [:partition [:atom [:set [:vec :i32]]]]])
+(l/defstruct-model PrAsked [[:up-to :i32] [:until :i64]])
 (l/defstruct-model PrServer
   [[:id :i32]
    [:peers [:vec :i32]]
@@ -363,6 +320,7 @@
    [:alive [:atom :bool]]
    [:state [:atom PrState]]
    [:learners [:atom [:vec :i32]]]
+   [:asked [:atom [:map :i32 PrAsked]]]
    [:metrics [:atom [:map :keyword :i32]]]])
 
 (l/defschema raft.sm/empty-kv [] [:map :i32 :i32])
@@ -488,7 +446,7 @@
 (l/defschema raft.core/append-remove-peer [[s PrState] [peer :i32]] PrState)
 (l/defschema raft.core/next-index [[s PrState] [p :i32]] :i32)
 (l/defschema raft.core/append-request [[from :i32] [to :i32] [term :i32] [lid :i32] [pli :i32] [plt :i32] [es [:vec PrEntry]] [lc :i32]] PrMsg)
-(l/defschema raft.cluster/replicate-msg [[s PrState] [to :i32]] PrMsg)
+(l/defschema raft.cluster/replicate-msg [[s PrState] [to :i32] [room :i64]] PrMsg)
 (l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
 (l/defschema raft.protocol/read-index-ready? [[s PrState]] :bool)
 (l/defschema raft.protocol/confirm-read-index [[s PrState] [acks [:vec :i32]]] PrReadIdxRes)
@@ -537,10 +495,23 @@
 (l/defschema raft.core/empty-peer-map [] [:map :i32 :i32])
 (l/defschema raft.core/remove-peer-key [[m [:map :i32 :i32]] [p :i32]] [:map :i32 :i32])
 (l/defschema raft.cluster/install-snapshot-msg [[s PrState] [to :i32]] PrMsg)
-(l/defschema raft.cluster/append-msg [[s PrState] [to :i32]] PrMsg)
+(l/defschema raft.cluster/append-msg [[s PrState] [to :i32] [room :i64]] PrMsg)
 (l/defschema raft.ops/learner-caught-up? [[s PrState] [p :i32]] :bool)
 (l/defschema raft.ops/can-promote-learner? [[s PrState] [ls [:vec :i32]] [p :i32]] :bool)
 (l/defschema raft.ops/remove-learner [[ls [:vec :i32]] [p :i32]] [:vec :i32])
+(l/defschema raft.core/last-new-index [[msg PrMsg]] :i32)
+(l/defschema raft.core/append-commands [[s PrState] [cmds [:vec :i32]]] PrState)
+(l/defstruct-model PrTaken [[:entries [:vec PrEntry]] [:room :i64]])
+(l/defschema raft.cluster/max-room [] :i64)
+(l/defschema raft.cluster/entry-size [[e PrEntry]] :i64)
+(l/defschema raft.cluster/take-entry [[next :i32] [taken PrTaken] [e PrEntry]] PrTaken)
+(l/defschema raft.cluster/entries-for [[log [:vec PrEntry]] [next :i32] [room :i64]] [:vec PrEntry])
+(l/defschema raft.server/answer-ms [] :i64)
+(l/defschema raft.server/owes-answer? [[srv PrServer] [peer :i32]] :bool)
+(l/defschema raft.server/room [[srv PrServer] [peer :i32]] :i64)
+(l/defschema raft.server/note-asked! [[srv PrServer] [peer :i32] [msg PrMsg]] :nil)
+(l/defschema raft.server/send-entries! [[srv PrServer] [s PrState] [peer :i32]] :nil)
+(l/defschema raft.server/submit-batch! [[srv PrServer] [cmds [:vec :i32]]] :bool)
 (l/defschema raft.server/alive? [[srv PrServer]] :bool)
 (l/defschema raft.server/persist! [[srv PrServer]] :nil)
 (l/defschema raft.server/send! [[srv PrServer] [to :i32] [msg PrMsg]] :nil)
@@ -603,6 +574,7 @@
                  :snapshot-index 0 :snapshot-term 0
                  :snapshot-store (core/empty-store) :snapshot-config []})
    :learners (atom [])
+   :asked (atom {})
    :metrics (atom {:node-id 1 :rpcs-sent 0 :rpcs-received 0 :wal-fsyncs 0
                    :elections-started 0 :transfers-started 0 :batches-submitted 0})})
 (l/defschema pr-mk-server [[role :keyword]] PrServer)

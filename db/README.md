@@ -1,0 +1,113 @@
+# db
+
+A small replicated database for jank programs: an ordered key-value store with transactions
+over any keys, on [our Raft](../raft/README.md). Its code is jank, and what it promises is
+proved in Lean from that same code.
+
+- **Strictly serializable** transactions: each is as if it had been alone, and comes after all
+  that were done before it began.
+- **Every node has all data**, and most of them have to work: 2 of 3, 3 of 5.
+- **On disk before it is told.** A transaction is synced on a majority of the nodes before
+  anybody hears that it is committed.
+- **Reads don't block writes.** A transaction reads one version of the whole database. The
+  last 10,000 versions are kept.
+
+## Use it
+
+```clojure
+(require '[db.client :as db])
+
+(def conn (db/connect [["10.0.0.1" 9701] ["10.0.0.2" 9701] ["10.0.0.3" 9701]] {}))
+
+(db/transact! conn
+  (fn [tx]
+    (let [a (parse-long (or (db/get tx "account/a") "0"))
+          b (parse-long (or (db/get tx "account/b") "0"))]
+      (db/put! tx "account/a" (str (- a 10)))
+      (db/put! tx "account/b" (str (+ b 10))))))
+
+(db/transact! conn (fn [tx] (db/scan tx "account/" "account0")))
+;; => [["account/a" "-10"] ["account/b" "10"]]
+```
+
+Keys and values are strings, and `""` is no value. The function may be called several times:
+when somebody else wrote what it had read, it reads again. So it must do nothing but use `tx`.
+`transact!` finds the leader itself, and asks until `:timeout` (30 s) has passed. Asking again
+is safe: a request is done once at most. A connection is for one thread.
+
+## Run it
+
+```bash
+# Node 1. The others have DB_NODE=2 and 3, and the same DB_NODES.
+DB_NODE=1 DB_DIR=/var/lib/db/1 DB_TOKEN=a-secret \
+DB_NODES=1:10.0.0.1:9601:9701,2:10.0.0.2:9601:9701,3:10.0.0.3:9601:9701 \
+  lein run
+```
+
+`lein compile` makes a program of its own, `target/db`, which starts at once and is much
+faster. Use that one for anything but trying it out.
+
+A node that is killed goes on from its disk. One that was away for long copies the files of
+another. A node that has lost its `DB_DIR` must not come back with the same number: it has
+forgotten what it promised to the others.
+
+## How it works
+
+| File | What it does |
+| --- | --- |
+| `db.client` | what a program calls |
+| `db.requests` | what a node answers to clients |
+| `db.txn` | what a transaction does, the same on every node |
+| `db.node` | does the committed entries of Raft's log, in their order |
+| `db.engine`, `db.file`, `db.blocks`, `db.rows` | the rows of one node: new ones in memory, the others in sorted files, which are merged |
+| `db.copy` | the files of another node, for one that missed too much |
+
+A transaction reads at the version that the leader had when it began (after a majority said
+that it still leads), keeps its writes to itself, and at the end sends both to the leader: what
+it read, and what it wants to write. That is one command in Raft's log. Every node comes to the
+same verdict on it, from what the log has before it: committed when nothing that it read was
+written since, else refused. Raft's log is the database's only log.
+
+## What is proved
+
+The proofs are in [`proofs/db/proof`](proofs/db/proof), about the functions that a node runs.
+
+| Theorem | It says |
+| --- | --- |
+| `clients/strictly-serializable` | For any run of the cluster (any messages lost, late or twice, any nodes stopped and started): the committed transactions have no cycle in Adya's graph, as [Elle](https://github.com/jepsen-io/elle)'s Lean twin defines it, with each client's order and real time in it. |
+| `clients/what-any-node-answers-is-true` | A node that says that a transaction was committed or refused says what is so in the one history of the cluster. |
+| `serializable/each-request-is-done-once` | However often a client asks again. |
+| `cluster/a-nodes-whole-life` | From an empty directory on, through crashes at any moment, a node has done a beginning of that history, and nothing that wasn't committed. |
+| `cluster/all-nodes-read-the-same`, `all-nodes-scan-the-same` | At a version that both have, any two nodes give the same. |
+| `opening/what-is-told-is-real`, `history/after-a-crash` | What was flushed is there after a power loss, whatever the disk did to the rest. |
+| `reading/…`, `merging/…`, `ranges/…` | A read gives the newest value at its version, in memory or in files, before and after a merge. |
+
+What these rest on, besides Lean itself:
+
+- The disk may lose, for each file, any end of what wasn't synced, and may fail at any call. It
+  doesn't change what it has synced. (That is determinismo's model of a disk.)
+- jank2lean's translation of jank to Lean, and the models of the few C++ calls.
+
+What isn't proved, only tested:
+
+- That a transaction that **only reads** begins at the newest version. It isn't in the log: that
+  its leader still leads is asked of a majority, by Raft's read index.
+- `db.copy`: the theorem on a node's life takes it that a copy is as good as the original.
+- `db.client`, the sockets, and that things go on: no theorem says that a call returns.
+
+## Tests
+
+- One file of proofs: `lein prove proofs/db/proof/cluster.jank '@check db.proof.cluster'`
+- All of them: `../jank2lean/tools/prove-all.sh --jobs 6`
+- Real processes, killed, frozen and cut off from each other while clients use them, with Elle
+  as the judge of what the clients saw: `./tools/run-under-faults.sh 120` (needs `clojure`).
+  To see that it can notice a mistake, let `db.requests/begin!` answer without asking the
+  other nodes: Elle then finds clients that read an old state from a leader that was cut off.
+
+## Limits
+
+- All data is on every node, and all writes go through one leader.
+- A transaction, with what it says that it has read, must stay below 2 MiB.
+- One that takes so long that 10,000 others are committed meanwhile starts again.
+- The nodes are fixed when the cluster starts. Links aren't encrypted: the token keeps out
+  mistakes, not somebody who listens. Run it in a network of your own.
