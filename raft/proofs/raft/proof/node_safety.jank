@@ -13,7 +13,7 @@
             [raft.proof.entries-safety :as es]
             [raft.proof.membership :as m :refer [DynAction]]
             [raft.proof.membership-safety :as ms]
-            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.model :refer [Entry Message PreVoteState RaftState]]
             [raft.proof.node :as n]
             [raft.proof.servers :as s]
             [raft.proof.servers-safety :as ss]
@@ -58,8 +58,13 @@
   "The election timer, in a step that may crash."
   [crash cut rooms]
   {:kind :tick :msg (core/vote-request 0 0 0 0 0 0) :crash crash :cut cut
-   :rooms rooms :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands []})
+   :rooms rooms :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)})
 (l/defschema timer [[crash :bool] [cut :nat] [rooms [:map :i32 :i64]]] Step)
+
+(l/defprop side-msg?
+  "A message about a hand-over or a pre-vote: what raft.proof.crash doesn't have."
+  [[msg Message]]
+  (or (= (:type msg) :timeout-now) (= (:type msg) :pre-vote) (= (:type msg) :pre-vote-response)))
 
 (l/deflemma act-timeout-now
   "TimeoutNow starts an election, as the timer does."
@@ -87,6 +92,174 @@
             ignored (= (ops/timeout-now-accepted? st (:msg step)) false)]
     (= (l/result w (n/act st step)) {:events [] :state st})
     {:proof [(l/simp [n/act n/take-message server/handle-ext! w/model-server deliver now ignored])]}))
+
+(defn promised
+  "The pre-vote of the node after the message of the step."
+  [st step]
+  (protocol/record-pre-vote st (:pre-vote (:waits step)) (:msg step)))
+(l/defschema promised [[st RaftState] [step Step]] PreVoteState)
+
+(defn starts-election?
+  "Whether a node in state `st` starts an election in this step: it's asked to by its
+  leader, the last vote that it needs is promised, or its timer fires and it is alone."
+  [st step]
+  (cond
+    (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))
+    (ops/timeout-now-accepted? st (:msg step))
+
+    (and (= (:kind step) :deliver) (= (:type (:msg step)) :pre-vote-response))
+    (protocol/pre-vote-won? st (promised st step))
+
+    (and (= (:kind step) :tick) (not= (:role st) :leader))
+    (and (<= (:deadline (:waits step)) 0)
+         (protocol/pre-vote-won? st (protocol/start-pre-vote st)))
+
+    :else false))
+(l/defschema starts-election? [[st RaftState] [step Step]] :bool)
+
+(defn aside?
+  "Whether the step is none of raft.proof.crash: a message about a hand-over or a pre-vote,
+  or the timer of a node that doesn't lead."
+  [st step]
+  (or (and (= (:kind step) :deliver)
+           (or (= (:type (:msg step)) :timeout-now)
+               (= (:type (:msg step)) :pre-vote)
+               (= (:type (:msg step)) :pre-vote-response)))
+      (and (= (:kind step) :tick) (not= (:role st) :leader))))
+(l/defschema aside? [[st RaftState] [step Step]] :bool)
+
+(l/deflemma act-promised
+  "The last promise of a vote that a node needs starts an election. Any other does nothing."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [deliver (= (:kind step) :deliver)
+            promise (= (:type (:msg step)) :pre-vote-response)]
+    (and (l/implies (= (protocol/pre-vote-won? st (promised st step)) true)
+           (= (l/result w (n/act st step))
+              (l/result w (c/act st (timer (:crash step) (:cut step) (:rooms step)) false))))
+         (l/implies (= (protocol/pre-vote-won? st (promised st step)) false)
+           (= (l/result w (n/act st step)) {:events [] :state st})))
+    {:proof
+     [(l/refine [?_ ?_])
+      [(l/intro won)
+       (l/have not-leader (not= (:role st) :leader)
+         := (fn [leads] (by (l/simp [protocol/pre-vote-won? leads] :at won))))
+       (l/simp :only [promised] :at won)
+       (l/simp [n/act n/take-message c/act timer server/handle-ext! w/time-zero server/start-election!
+                w/model-server w/persist-model w/event deliver promise won not-leader
+                cs/broadcast-append-world cs/broadcast-vote-world])]
+      [(l/intro none)
+       (l/simp :only [promised] :at none)
+       (l/simp [n/act n/take-message server/handle-ext! w/model-server deliver promise none])]]}))
+
+(l/deflemma act-heartbeat
+  "The timer of a leader is raft.proof.crash's."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [tick (= (:kind step) :tick) leads (= (:role st) :leader)]
+    (= (l/result w (n/act st step)) (l/result w (c/act st step false)))
+    {:proof
+     [(l/simp [n/act n/on-time c/act server/tick! w/time-zero server/tick-at! server/alive?
+               w/model-server w/event tick leads
+               cs/broadcast-append-world cs/broadcast-learners-world])]}))
+
+(l/defspec questions
+  "What a node in state `st` asks the others before an election."
+  [[st RaftState]] [:vec Message]
+  (map (fn [p] (protocol/pre-vote-request st p)) (remove (fn [p] (= p (:id st))) (:peers st))))
+
+(l/deflemma broadcast-pre-vote-world
+  "broadcast-pre-vote! sends them, and changes nothing else."
+  [[a :world] [srv Server]]
+  (l/given [own (= (:id (l/deref-in a (:state srv))) (:id srv))]
+    (= (l/after a (server/broadcast-pre-vote! srv))
+       (l/reset-in a w/events
+                   (concat (l/deref-in a w/events)
+                           (map (fn [m] (cs/send-event srv (l/deref-in a (:state srv)) m))
+                                (questions (l/deref-in a (:state srv)))))))
+    {:proof
+     [(l/rw [(<- cs/send-steps)])
+      (l/unfold server/broadcast-pre-vote! questions)
+      (l/rw [own])
+      l/dsimp
+      (l/apply (l/doseq-fold (fn [v] (= (l/heap v RaftState) (l/heap a RaftState)))))
+      [(l/intro acc m same-heap)
+       (l/simp [cs/send-step w/send-model w/event cs/send-event same-heap])]
+      [(l/intro v m same-heap)
+       (l/simp [cs/send-step same-heap])]
+      [l/rfl]]}))
+
+(l/deflean not-le-of-gt "Int.not_le_of_gt")
+
+(l/deflemma act-timer
+  "The timer of any other node starts an election if the node is alone, else it asks the
+  others, when nothing was heard of a leader until its deadline."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [tick (= (:kind step) :tick) follows (not= (:role st) :leader)]
+    (and (l/implies (= (starts-election? st step) true)
+           (= (l/result w (n/act st step))
+              (l/result w (c/act st (timer (:crash step) (:cut step) (:rooms step)) false))))
+         (l/implies (= (starts-election? st step) false)
+           (= (l/result w (n/act st step))
+              {:events (if (and (<= (:deadline (:waits step)) 0) (= (core/member? (:peers st) (:id st)) true))
+                         (map (fn [m] (cs/send-event (w/model-server st) st m)) (questions st))
+                         [])
+               :state st})))
+    {:proof
+     [(l/if [due (<= (:deadline (:waits step)) 0)]
+        [(l/if [member (= (core/member? (:peers st) (:id st)) true)]
+           [(l/have active (= (:active (protocol/start-pre-vote st)) true) :by [(l/simp [protocol/start-pre-vote member])])
+            (l/if [alone (= (protocol/pre-vote-won? st (protocol/start-pre-vote st)) true)]
+              [(l/simp [n/act n/on-time c/act timer server/tick! w/time-zero server/tick-at! server/alive?
+                        server/start-pre-election! metrics/inc-counter! server/start-election! starts-election?
+                        w/model-server w/persist-model w/event tick follows due member active alone
+                        cs/broadcast-append-world cs/broadcast-vote-world])]
+              [(l/simp :at alone)
+               (l/simp [n/act n/on-time server/tick! w/time-zero server/tick-at! server/alive?
+                        server/start-pre-election! metrics/inc-counter! starts-election?
+                        w/model-server tick follows due member active alone broadcast-pre-vote-world cs/send-event])])]
+           [(l/simp :at member)
+            (l/have passive (= (:active (protocol/start-pre-vote st)) false)
+              :by [(l/simp [protocol/start-pre-vote protocol/empty-pre-vote member])])
+            (l/have none (= (protocol/pre-vote-won? st (protocol/start-pre-vote st)) false)
+              :by [(l/simp [protocol/pre-vote-won? passive])])
+            (l/simp [n/act n/on-time server/tick! w/time-zero server/tick-at! server/alive?
+                     server/start-pre-election! metrics/inc-counter! starts-election?
+                     w/model-server tick follows due member passive none])])]
+        [(l/simp :at due)
+         (l/simp [n/act n/on-time server/tick! w/time-zero server/tick-at! server/alive? starts-election?
+                  w/model-server tick follows (not-le-of-gt due)])])]}))
+
+(l/defspec answer
+  "What a node in state `st` tells one that asks whether it would vote for it."
+  [[st RaftState] [step Step]] Message
+  (if (< 0 (:deadline (:waits step)))
+    (protocol/reply-pre-vote (:id st) (:from (:msg step)) (:current-term st) false)
+    (:reply (protocol/handle-pre-vote st (:msg step)))))
+
+(l/defspec events-beside
+  "What a node sends in a step that raft.proof.crash doesn't have, without an election."
+  [[st RaftState] [step Step]] [:vec WorldEvent]
+  (cond
+    (and (= (:kind step) :deliver) (= (:type (:msg step)) :pre-vote))
+    [(cs/send-event (w/model-server st) st (answer st step))]
+
+    (and (= (:kind step) :tick) (<= (:deadline (:waits step)) 0) (= (core/member? (:peers st) (:id st)) true))
+    (map (fn [m] (cs/send-event (w/model-server st) st m)) (questions st))
+
+    :else []))
+
+(l/deflemma act-question
+  "A node that is asked for a pre-vote only answers."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [deliver (= (:kind step) :deliver)
+            question (= (:type (:msg step)) :pre-vote)]
+    (= (l/result w (n/act st step))
+       {:events [(cs/send-event (w/model-server st) st (answer st step))] :state st})
+    {:proof
+     [(l/if [hears (< 0 (:deadline (:waits step)))]
+        (l/simp [n/act n/take-message server/handle-ext! server/answer-pre-vote! server/hears-leader? answer w/time-zero
+                 w/model-server w/send-model w/event cs/send-event deliver question hears])
+        (l/simp [n/act n/take-message server/handle-ext! server/answer-pre-vote! server/hears-leader? answer w/time-zero
+                 w/model-server w/send-model w/event cs/send-event deliver question hears]))]}))
 
 (l/deflemma learners-only
   "add-learner! changes only the server's learners."
@@ -158,8 +331,8 @@
 
 (l/defspec real-events
   "What a node in state `st` writes and sends in a step, by the steps of
-  raft.proof.crash: a TimeoutNow is the node's timer, and a promoted learner is an
-  added peer."
+  raft.proof.crash: whatever starts an election is the node's timer, and a promoted
+  learner is an added peer. Questions about a vote and answers to them are beside those."
   [[st RaftState] [step Step]] [:vec WorldEvent]
   (cond
     (= (:kind step) :transfer)
@@ -177,10 +350,11 @@
       (batch-events st (:commands step) (:rooms step))
       [])
 
-    (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))
-    (if (= (ops/timeout-now-accepted? st (:msg step)) true)
-      (cm/step-events st (timer (:crash step) (:cut step) (:rooms step)))
-      [])
+    (= (starts-election? st step) true)
+    (cm/step-events st (timer (:crash step) (:cut step) (:rooms step)))
+
+    (= (aside? st step) true)
+    (events-beside st step)
 
     :else (cm/step-events st step)))
 
@@ -201,17 +375,100 @@
       (core/append-commands st (:commands step))
       st)
 
-    (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))
-    (if (= (ops/timeout-now-accepted? st (:msg step)) true)
-      (es/handled-state st (timer (:crash step) (:cut step) (:rooms step)))
-      st)
+    (= (starts-election? st step) true)
+    (es/handled-state st (timer (:crash step) (:cut step) (:rooms step)))
+
+    (= (aside? st step) true)
+    st
 
     :else (es/handled-state st step)))
 
 (l/defprop node-msg?
   "A message that some node sends."
   [[msg Message]]
-  (or (base-msg? msg) (= (:type msg) :timeout-now)))
+  (or (base-msg? msg) (side-msg? msg)))
+
+(l/deflemma an-election-or-not
+  "Of the steps that raft.proof.crash doesn't have, those that start an election are its
+  timer. The others change nothing."
+  [[w :world] [st RaftState] [step Step]]
+  (and (l/implies (= (starts-election? st step) true)
+         (= (l/result w (n/act st step))
+            (l/result w (c/act st (timer (:crash step) (:cut step) (:rooms step)) false))))
+       (l/implies (= (starts-election? st step) false) (= (aside? st step) true)
+         (and (= (:events (l/result w (n/act st step))) (events-beside st step))
+              (= (:state (l/result w (n/act st step))) st))))
+  {:proof
+   [(l/if [deliver (= (:kind step) :deliver)]
+      [(l/if [now (= (:type (:msg step)) :timeout-now)]
+         [(l/have is (= (starts-election? st step) (ops/timeout-now-accepted? st (:msg step))) :by [(l/simp [starts-election? deliver now])])
+          (l/rw [is])
+          (l/refine [(fn [yes] (act-timeout-now w st step deliver now yes)) (fn [no _] ?_)])
+          (l/rw [(act-timeout-now-ignored w st step deliver now no)])
+          (l/simp [events-beside deliver now])]
+         [(l/if [promise (= (:type (:msg step)) :pre-vote-response)]
+            [(l/have is (= (starts-election? st step) (protocol/pre-vote-won? st (promised st step))) :by [(l/simp [starts-election? deliver promise])])
+             (l/rw [is])
+             (l/obtain [yes no] := (act-promised w st step deliver promise))
+             (l/refine [yes (fn [none _] ?_)])
+             (l/rw [(no none)])
+             (l/simp [events-beside deliver promise])]
+            [(l/have is (= (starts-election? st step) false) :by [(l/simp [starts-election? deliver now promise])])
+             (l/rw [is])
+             (l/refine [(fn [no] (by (l/simp :at no))) (fn [_ beside] ?_)])
+             (l/have question (= (:type (:msg step)) :pre-vote) :by [(l/simp [aside? deliver now promise] :at beside) (l/exact beside)])
+             (l/rw [(act-question w st step deliver question)])
+             (l/simp [events-beside deliver question])])])]
+      [(l/if [tick (and (= (:kind step) :tick) (not= (:role st) :leader))]
+         [(l/obtain [is-tick follows] := tick)
+          (l/obtain [yes no] := (act-timer w st step is-tick follows))
+          (l/refine [yes (fn [none _] ?_)])
+          (l/rw [(no none)])
+          (l/simp [events-beside is-tick])]
+         [(l/refine [(fn [no] ?_) (fn [_ no] ?_)])
+          [(l/simp [starts-election? deliver tick] :at no)]
+          [(l/simp [aside? deliver] :at no)
+           (l/exact (absurd no tick))]])])]})
+
+(l/defthm a-node-asks-before-an-election
+  "A node that was stopped or cut off for a while doesn't disturb its cluster: when its
+  timer fires it only asks the others, and as long as no majority has promised a vote it
+  stays as it is, in its old term. One that hears a leader refuses, and stays as it is too."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [follows (not= (:role st) :leader)]
+    (and (l/implies (= (:kind step) :tick) (= (core/majority? (:peers st) [(:id st)]) false)
+           (= (:state (l/result w (n/act st step))) st))
+         (l/implies (= (:kind step) :deliver) (= (:type (:msg step)) :pre-vote-response)
+                    (= (core/majority? (:peers st) (:votes (promised st step))) false)
+           (= (:state (l/result w (n/act st step))) st))
+         (l/implies (= (:kind step) :deliver) (= (:type (:msg step)) :pre-vote) (< 0 (:deadline (:waits step)))
+           (= (l/result w (n/act st step))
+              {:events [(cs/send-event (w/model-server st) st
+                                       (protocol/reply-pre-vote (:id st) (:from (:msg step)) (:current-term st) false))]
+               :state st})))
+    {:proof
+     [(l/refine [(fn [tick few] ?_) (fn [deliver promise few] ?_) (fn [deliver question hears] ?_)])
+      [(l/have none (= (starts-election? st step) false)
+         :by [(l/if [member (= (core/member? (:peers st) (:id st)) true)]
+                (l/simp [starts-election? tick follows protocol/pre-vote-won? protocol/start-pre-vote member few])
+                (l/simp [starts-election? tick follows protocol/pre-vote-won? protocol/start-pre-vote
+                         protocol/empty-pre-vote member]))])
+       (l/exact (And/right ((And/right (an-election-or-not w st step)) none (by (l/simp [aside? tick follows])))))]
+      [(l/have none (= (starts-election? st step) false)
+         :by [(l/simp [starts-election? deliver promise protocol/pre-vote-won? few])])
+       (l/exact (And/right ((And/right (an-election-or-not w st step)) none (by (l/simp [aside? deliver promise])))))]
+      [(l/rw [(act-question w st step deliver question)])
+       (l/simp [answer hears])]]}))
+
+(l/defmutant an-election-without-a-majority
+  "A node starts an election before a majority has promised its vote."
+  protocol/pre-vote-won? {(core/majority? (:peers state) (:votes pv)) true}
+  {:noticed-by [a-node-asks-before-an-election]})
+
+(l/defmutant a-promise-although-a-leader-is-there
+  "A node promises its vote while it hears a leader."
+  server/hears-leader? {(< ((:clock server)) (deref (:election-deadline server))) false}
+  {:noticed-by [a-node-asks-before-an-election]})
 
 (l/deflemma act-real
   "What the program does in a step."
@@ -235,25 +492,35 @@
         [(l/obtain [events state] := (act-submit-batch w st step batch))
          (l/rw [events state])
          (l/simp [batch])])
-      (l/if [deliver (= (:kind step) :deliver)]
-        [(l/obtain (or base now) := (known deliver))
-         [(l/have not-now (not= (:type (:msg step)) :timeout-now)
-            := (fn [now] (by (l/simp [base-msg? now] :at base))))
-          (l/rw [(take-base-message w st step deliver base)])
-          (l/simp [transfer deliver not-now es/act-state cm/act-events])]
-         [(l/if [accepted (= (ops/timeout-now-accepted? st (:msg step)) true)]
-            [(l/rw [(act-timeout-now w st step deliver now accepted)])
-             (l/simp [transfer deliver now accepted es/act-state cm/act-events])]
-            [(l/simp :at accepted)
-             (l/rw [(act-timeout-now-ignored w st step deliver now accepted)])
-             (l/simp [transfer deliver now accepted])])]]
-        (l/simp [n/act transfer promote batch deliver es/act-state cm/act-events]))]}))
+      (l/obtain [elects stays] := (an-election-or-not w st step))
+      (l/when [starts (= (starts-election? st step) true)]
+        [(l/rw [(elects starts)])
+         (l/simp [transfer promote batch starts es/act-state cm/act-events])])
+      (l/simp :at starts)
+      (l/when [beside (= (aside? st step) true)]
+        [(l/obtain [events state] := (stays starts beside))
+         (l/rw [events state])
+         (l/simp [transfer promote batch starts beside])])
+      (l/simp :at beside)
+      (l/have same (= (l/result w (n/act st step)) (l/result w (c/act st step false)))
+        :by [(l/if [deliver (= (:kind step) :deliver)]
+               [(l/obtain (or base side) := (known deliver))
+                [(l/exact (take-base-message w st step deliver base))]
+                [(l/rcases side [is is is])
+                 [(l/simp [aside? deliver is] :at beside)]
+                 [(l/simp [aside? deliver is] :at beside)]
+                 [(l/simp [aside? deliver is] :at beside)]]]
+               [(l/if [tick (= (:kind step) :tick)]
+                  [(l/exact (act-heartbeat w st step tick (by (l/simp [aside? tick] :at beside) (l/exact beside))))]
+                  [(l/simp [n/act transfer promote batch deliver tick])])])])
+      (l/rw [same])
+      (l/simp [transfer promote batch starts beside es/act-state cm/act-events])]}))
 
 ;; ---------------------------------------------------------------------------
 ;; Beside any cluster there is one that raft.proof.membership can reach, whose
 ;; nodes have the same memory and disk and sent at least the same messages, but
-;; for TimeoutNow. Where a node here takes a TimeoutNow, its timer fires there,
-;; and a batch of commands is there one command after the other.
+;; for those about a hand-over or a pre-vote. Where a node here starts an election,
+;; its timer fires there, and a batch of commands is there one command after the other.
 ;; ---------------------------------------------------------------------------
 
 (l/defspec settled
@@ -293,9 +560,9 @@
         (l/simp [crash events state]))]}))
 
 (l/defprop sent-too?
-  "All of `xs` but the TimeoutNow messages are in `ys`."
+  "All of `xs` but the side-msg?s are in `ys`."
   [[xs [:vec Message]] [ys [:vec Message]]]
-  (l/forall [msg :in xs] (l/implies (not= (:type msg) :timeout-now) (l/in? msg ys))))
+  (l/forall [msg :in xs] (l/implies (not (side-msg? msg)) (l/in? msg ys))))
 
 (l/defprop beside?
   "`m` is as the node `n`, and sent at least as much."
@@ -362,10 +629,10 @@
   (= (:mem n) (:disk n)))
 
 (l/defprop quiet?
-  "These events only send TimeoutNow messages."
+  "These events only send side-msg?s."
   [[events [:vec WorldEvent]]]
   (l/forall [e :in events]
-    (and (= (:kind e) :send) (l/forall [msg :in (:msgs e)] (= (:type msg) :timeout-now)))))
+    (and (= (:kind e) :send) (l/forall [msg :in (:msgs e)] (side-msg? msg)))))
 
 (l/deflemma quiet-disk
   "They write nothing."
@@ -756,11 +1023,6 @@
 ;; What a step of the program is there
 ;; ---------------------------------------------------------------------------
 
-(l/defprop timeout-now?
-  "The step delivers a TimeoutNow."
-  [[step Step]]
-  (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now)))
-
 (l/defprop acts-as?
   "What the node `target` does in `step` is `step2` of raft.proof.crash."
   [[nodes [:vec Node]] [target :i32] [step Step] [step2 Step]]
@@ -771,32 +1033,47 @@
            (and (= (real-events (:mem n) step) (cm/step-events (:mem n) step2))
                 (= (real-state (:mem n) step) (es/handled-state (:mem n) step2)))))))
 
+(l/deflemma elections-are-beside
+  [[st RaftState] [step Step]]
+  (l/given [there (= (aside? st step) false)]
+    (= (starts-election? st step) false)
+    {:proof
+     [(l/if [deliver (= (:kind step) :deliver)]
+        [(l/simp [aside? deliver] :at there)
+         (l/obtain [not-now [_ not-promise]] := there)
+         (l/simp [starts-election? deliver not-now not-promise])]
+        [(l/simp [aside? deliver] :at there)
+         (l/simp [starts-election? deliver])
+         (l/intro tick follows)
+         (l/exact (absurd (there tick) follows))])]}))
+
 (l/deflemma acts-as-itself
   "Most steps are the same step there."
   [[nodes [:vec Node]] [target :i32] [step Step]]
   (l/given [stays (not= (:kind step) :transfer) same (not= (:kind step) :promote)
             single (not= (:kind step) :submit-batch)
-            other (not (timeout-now? step))]
+            there (l/forall [n :in nodes]
+                    (l/implies (= (:id (:mem n)) target) (= (aside? (:mem n) step) false)))]
     (acts-as? nodes target step step)
     {:proof
-     [(l/unfold timeout-now? :at other)
-      (l/refine [rfl rfl (fn [n _ _] ?_)])
+     [(l/refine [rfl rfl (fn [n n-in mine] ?_)])
+      (l/have not-beside := (there n n-in mine))
+      (l/have none := (elections-are-beside _ _ not-beside))
       (l/unfold real-events real-state)
-      (l/simp [stays same single other])]}))
+      (l/simp [stays same single none not-beside])]}))
 
 (l/deflemma acts-as-the-timer
-  "A TimeoutNow that is accepted is the timer there."
+  "One that starts an election is the timer there."
   [[nodes [:vec Node]] [target :i32] [step Step]]
-  (l/given [now (timeout-now? step)
-            accepted (l/forall [n :in nodes]
-                       (l/implies (= (:id (:mem n)) target)
-                         (= (ops/timeout-now-accepted? (:mem n) (:msg step)) true)))]
+  (l/given [stays (not= (:kind step) :transfer) same (not= (:kind step) :promote)
+            single (not= (:kind step) :submit-batch)
+            starts (l/forall [n :in nodes]
+                     (l/implies (= (:id (:mem n)) target) (= (starts-election? (:mem n) step) true)))]
     (acts-as? nodes target step (timer (:crash step) (:cut step) (:rooms step)))
     {:proof
-     [(l/obtain [deliver type] := now)
-      (l/refine [rfl rfl (fn [n n-in mine] ?_)])
+     [(l/refine [rfl rfl (fn [n n-in mine] ?_)])
       (l/unfold real-events real-state)
-      (l/simp [deliver type (accepted n n-in mine)])]}))
+      (l/simp [stays same single (starts n n-in mine)])]}))
 
 (l/deflemma acts-beside
   "Two nodes that are beside each other stay so when they do the same."
@@ -842,13 +1119,13 @@
   (l/forall [m Node] (l/implies (beside? m n) (beside? m (real-stepped n target step)))))
 
 (l/defprop only-hands-over?
-  "The step changes nothing for `n`, which sends at most a TimeoutNow."
+  "The step changes nothing for `n`, which sends at most side-msg?s."
   [[n Node] [step Step]]
   (and (quiet? (real-events (:mem n) step))
        (= (real-state (:mem n) step) (:mem n))))
 
 (l/deflemma quiet-is-still
-  "So it is when nothing but a TimeoutNow is sent."
+  "So it is when nothing but side-msg?s are sent."
   [[n Node] [target :i32] [step Step]]
   (l/given [synced (synced? n)
             quiet (l/implies (= (:id (:mem n)) target) (only-hands-over? n step))]
@@ -897,39 +1174,66 @@
       (l/exact (ss/node-of-id nodes n x (by (l/rw [ids]) (l/exact distinct)) n-in x-in
                               (Eq/trans mine (Eq/symm is-target))))]}))
 
-(l/deflemma timeout-now-step-inv
-  "A TimeoutNow keeps the invariant."
+(l/deflemma beside-is-quiet
+  "Questions and answers are side-msg?s."
+  [[st RaftState] [step Step]]
+  (quiet? (events-beside st step))
+  {:proof
+   [(l/intro e e-in)
+    (l/unfold events-beside :at e-in)
+    (l/if [question (and (= (:kind step) :deliver) (= (:type (:msg step)) :pre-vote))]
+      [(l/rw [(if-holds question)] :at e-in)
+       (l/rw [(Iff/forward List/mem-singleton e-in)])
+       (l/refine [rfl (fn [msg msg-in] ?_)])
+       (l/rw [(Iff/forward List/mem-singleton msg-in)])
+       (l/unfold answer)
+       (l/then l/split (l/simp [side-msg? protocol/reply-pre-vote protocol/handle-pre-vote]))]
+      [(l/rw [(if-fails question)] :at e-in)
+       (l/if [asks (and (= (:kind step) :tick) (<= (:deadline (:waits step)) 0) (= (core/member? (:peers st) (:id st)) true))]
+         [(l/rw [(if-holds asks)] :at e-in)
+          (l/obtain [m m-in is] := (Iff/forward List/mem-map e-in))
+          (l/rw [(<- is)])
+          (l/refine [rfl (fn [msg msg-in] ?_)])
+          (l/rw [(Iff/forward List/mem-singleton msg-in)])
+          (l/obtain [p _ asked] := (Iff/forward List/mem-map m-in))
+          (l/rw [(<- asked)])
+          (l/simp [side-msg? protocol/pre-vote-request])]
+         [(l/rw [(if-fails asks)] :at e-in)
+          (l/simp :at e-in)])])]})
+
+(l/deflemma step-beside-inv
+  "A step that raft.proof.crash doesn't have keeps the invariant."
   [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
    [target :i32] [step Step]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 2147483647)
             known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
-            now (timeout-now? step)
+            stays (not= (:kind step) :transfer) same (not= (:kind step) :promote)
+            single (not= (:kind step) :submit-batch)
+            there (l/forall [n :in nodes]
+                    (l/implies (= (:id (:mem n)) target) (= (aside? (:mem n) step) true)))
             inv (inv? universe init cap nodes history)]
     (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history)
     {:proof
      [(l/if [does (l/exists [x :in nodes]
-                    (and (= (:id (:mem x)) target)
-                         (= (ops/timeout-now-accepted? (:mem x) (:msg step)) true)))]
-        [(l/obtain [x x-in is-target accepted] := does)
+                    (and (= (:id (:mem x)) target) (= (starts-election? (:mem x) step) true)))]
+        [(l/obtain [x x-in is-target starts] := does)
          (l/have only := (only-node-of universe init cap nodes history target x distinct inv x-in is-target))
          (l/refine (acting-inv w universe init cap nodes history target step _ distinct valid small known
-                     (acts-as-the-timer nodes target step now (fn [n n-in mine] ?_)) (fn [_ _] ?_) inv))
-         [(l/rw [(only n n-in mine)]) (l/exact accepted)]
+                     (acts-as-the-timer nodes target step stays same single (fn [n n-in mine] ?_)) (fn [_ _] ?_) inv))
+         [(l/rw [(only n n-in mine)]) (l/exact starts)]
          [(l/simp [ms/dyn-addressed? timer])]]
         [(l/have synced := (nodes-synced universe init cap nodes history inv))
          (l/apply (inv-later universe init cap _ history))
          (l/refine (still-step-inv w universe init cap nodes history target step known ?_ inv))
          (l/intro n n-in)
-         (l/obtain [deliver type] := now)
-         (l/have ignored (l/implies (= (:id (:mem n)) target)
-                           (= (ops/timeout-now-accepted? (:mem n) (:msg step)) false))
+         (l/have none (l/implies (= (:id (:mem n)) target) (= (starts-election? (:mem n) step) false))
            := (fn [mine]
-                (by (l/if [accepted (= (ops/timeout-now-accepted? (:mem n) (:msg step)) true)]
-                      (l/exact (absurd [n n-in mine accepted] does))
-                      [(l/simp :at accepted) (l/exact accepted)]))))
+                (by (l/if [starts (= (starts-election? (:mem n) step) true)]
+                      (l/exact (absurd [n n-in mine starts] does))
+                      [(l/simp :at starts) (l/exact starts)]))))
          (l/refine (quiet-is-still n target step (synced n n-in) (fn [mine] [?_ ?_])))
-         [(l/simp [real-events deliver type (ignored mine) quiet?])]
-         [(l/simp [real-state deliver type (ignored mine)])]])]}))
+         [(l/simp [real-events stays same single (none mine) (there n n-in mine) beside-is-quiet])]
+         [(l/simp [real-state stays same single (none mine) (there n n-in mine)])]])]}))
 
 (l/deflemma transfer-is-still
   "A hand-over only sends a TimeoutNow."
@@ -939,7 +1243,7 @@
     {:proof
      [(l/refine (quiet-is-still n target step synced (fn [_] [?_ ?_])))
       [(l/if [can (= (ops/can-transfer-leadership? (:mem n) (:peer step)) true)]
-         (l/simp [real-events transfer can quiet? ops/timeout-now-msg])
+         (l/simp [real-events transfer can quiet? side-msg? ops/timeout-now-msg])
          (l/simp [real-events transfer can quiet?]))]
       [(l/simp [real-state transfer])]]}))
 
@@ -1354,7 +1658,7 @@
          (l/subst e-in)
          (l/simp [] :at msg-in)
          (l/subst msg-in)
-         (l/exact (Or/right (by (l/simp [ops/timeout-now-msg]))))]
+         (l/exact (Or/right (by (l/simp [side-msg? ops/timeout-now-msg]))))]
         (l/simp [transfer can] :at e-in)))
     (l/when [promote (= (:kind step) :promote)]
       (l/if [can (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)]
@@ -1377,14 +1681,16 @@
                                    cluster/append-msg core/append-request]))]]
         [(l/rw [(if-fails transfer) (if-fails promote) (if-holds batch) (if-fails does)] :at e-in)
          (l/simp :at e-in)]))
-    (l/if [now (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))]
-      (l/if [accepted (= (ops/timeout-now-accepted? st (:msg step)) true)]
-        [(l/rw [(if-fails transfer) (if-fails promote) (if-fails batch) (if-holds now) (if-holds accepted)] :at e-in)
-         (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))]
-        [(l/rw [(if-fails transfer) (if-fails promote) (if-fails batch) (if-holds now) (if-fails accepted)] :at e-in)
-         (l/simp :at e-in)])
-      [(l/rw [(if-fails transfer) (if-fails promote) (if-fails batch) (if-fails now)] :at e-in)
-       (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))])]})
+    (l/rw [(if-fails transfer) (if-fails promote) (if-fails batch)] :at e-in)
+    (l/if [starts (= (starts-election? st step) true)]
+      [(l/rw [(if-holds starts)] :at e-in)
+       (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))]
+      [(l/rw [(if-fails starts)] :at e-in)
+       (l/if [beside (= (aside? st step) true)]
+         [(l/rw [(if-holds beside)] :at e-in)
+          (l/exact (Or/right ((And/right (beside-is-quiet st step e e-in)) msg msg-in)))]
+         [(l/rw [(if-fails beside)] :at e-in)
+          (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))])])]})
 
 (l/deflemma real-step-sends
   "So a node that has sent only those has sent only those after its step."
@@ -1457,14 +1763,16 @@
     {:proof
      [(l/have known := (mem-network-nodes nodes sent _ msg-in))
       (l/refine [(step-sends-node-msgs w nodes _ _ (fn [_] known) sent) ?_])
-      (l/if [now (= (:type (:msg step)) :timeout-now)]
-        (l/exact (timeout-now-step-inv w universe init cap nodes history _ _ distinct valid small
-                   (fn [_] known) [deliver now] inv))
+      (l/if [side (side-msg? (:msg step))]
+        (l/exact (step-beside-inv w universe init cap nodes history _ _ distinct valid small
+                   (fn [_] known) (by (l/simp [deliver])) (by (l/simp [deliver])) (by (l/simp [deliver]))
+                   (fn [n _ _] (by (l/simp [aside? deliver]) (l/simp [side-msg?] :at side) (l/exact side)))
+                   inv))
         (l/exact (acting-inv w universe init cap nodes history _ _ _ distinct valid small
                    (fn [_] known)
                    (acts-as-itself nodes _ _ (by (l/simp [deliver])) (by (l/simp [deliver])) (by (l/simp [deliver]))
-                                   (fn [both] (now (And/right both))))
-                   (fn [_ too] (Or/left [deliver (too _ msg-in now) addressed]))
+                                   (fn [n _ _] (by (l/simp [side-msg?] :at side) (l/simp [aside? deliver]) (l/exact side))))
+                   (fn [_ too] (Or/left [deliver (too _ msg-in side) addressed]))
                    inv)))]}))
 
 (l/deflemma action-inv
@@ -1500,11 +1808,22 @@
           (l/exact (promotion-inv w universe init cap nodes history _ _ distinct valid small (promotes promote) inv))
           [(l/have same := (ordinary transfer promote batch))
            (l/rw [same])
-           (l/exact (acting-inv w universe init cap nodes history _ _ _ distinct valid small
-                      (fn [is] (absurd is old-not-deliver))
-                      (acts-as-itself nodes _ _ old-not-transfer old-not-promote old-not-batch
-                                      (fn [now] (old-not-deliver (And/left now))))
-                      (fn [_ _] (ms/dyn-step-of-addressed _ _ a)) inv))]))]}))
+           (l/if [timer-fires (l/exists [x :in nodes]
+                                (and (= (:id (:mem x)) (:node a)) (= (aside? (:mem x) (m/dyn-step-of a)) true)))]
+             [(l/obtain [x x-in is-target beside] := timer-fires)
+              (l/have only := (only-node-of universe init cap nodes history (:node a) x distinct inv x-in is-target))
+              (l/exact (step-beside-inv w universe init cap nodes history _ _ distinct valid small
+                         (fn [is] (absurd is old-not-deliver)) old-not-transfer old-not-promote old-not-batch
+                         (fn [n n-in mine] (by (l/rw [(only n n-in mine)]) (l/exact beside)))
+                         inv))]
+             [(l/exact (acting-inv w universe init cap nodes history _ _ _ distinct valid small
+                         (fn [is] (absurd is old-not-deliver))
+                         (acts-as-itself nodes _ _ old-not-transfer old-not-promote old-not-batch
+                                         (fn [n n-in mine]
+                                           (by (l/if [beside (= (aside? (:mem n) (m/dyn-step-of a)) true)]
+                                                 (l/exact (absurd [n n-in mine beside] timer-fires))
+                                                 [(l/simp :at beside) (l/exact beside)]))))
+                         (fn [_ _] (ms/dyn-step-of-addressed _ _ a)) inv))])]))]}))
 
 (l/defprop run-inv?
   "What holds after actions of the size `cap`."
@@ -1937,7 +2256,8 @@
       (l/refine [lid (fn [msg msg-in leads] ?_)])
       (l/simp [s/leader-msg?] :at leads)
       (l/have there := (sent-beside ms nodes near msg msg-in
-                         (fn [now] (by (l/simp [now] :at leads)))))
+                         (fn [side] (by (l/rcases side [is is is])
+                                        [(l/simp [is] :at leads)] [(l/simp [is] :at leads)] [(l/simp [is] :at leads)]))))
       (l/obtain (or entries snap) := leads)
       [(l/obtain [_ _ from _] := (sent msg there entries)) (l/exact from)]
       [(l/obtain [_ _ from _] := (snap-sent msg there snap)) (l/exact from)]]}))

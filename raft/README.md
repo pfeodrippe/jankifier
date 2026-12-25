@@ -6,7 +6,7 @@ Every function of `src/raft` is reached by at least one proof (the suite fails o
 
 ## Production Capabilities
 
-- **Consensus & Membership:** Leader election, PreVote (§9.6), Log Matching, Leader Completeness, State Machine Safety, ReadIndex linearizable reads (§6.4), Leader Transfer (`TimeoutNow`, §3.10), single-server dynamic membership (§4.1), non-voting Learners, and pipelined/batched `AppendEntries`.
+- **Consensus & Membership:** Leader election, PreVote (§9.6: a node asks the others first, so one that was stopped or cut off for a while doesn't depose a leader that they hear), Log Matching, Leader Completeness, State Machine Safety, ReadIndex linearizable reads (§6.4), Leader Transfer (`TimeoutNow`, §3.10), single-server dynamic membership (§4.1), non-voting Learners, and pipelined/batched `AppendEntries`.
 - **Disk (`raft.storage`, `raft.durable`, `raft.bin`):**
   - One file per node, `raft.log` in `RAFT_DATA_DIR`: a whole state, then what each save changed. When it gets long, the whole state replaces it (a new file, renamed over the old one).
   - `raft.storage/save!` returns when the change is on the disk: `fcntl(fd, F_FULLFSYNC)` on macOS, `fsync` on Linux, and the directory's `fsync` after a rename.

@@ -45,7 +45,7 @@ This is a run of the real server code with three servers. Each log is shown as `
 
 | Event | Server 1 | Server 2 | Server 3 |
 |---|---|---|---|
-| 1's timer fires, and it asks for votes | candidate, term 1 | | |
+| 1's timer fires, 2 says that it would vote for 1, and 1 asks for votes | candidate, term 1 | | |
 | 2 gets the request and votes yes | | follower, term 1 | |
 | 1 gets the vote: 2 of 3 is a majority | **leader**, term 1 | | |
 | A client sends 42 to server 1 | `[1 42]` | | |
@@ -124,7 +124,7 @@ An action is one of these:
 | Action | What happens |
 |---|---|
 | `:deliver` | A message arrives, any of those ever sent |
-| `:tick` | A server's timer fires: a leader sends a heartbeat, anyone else starts an election |
+| `:tick` | A server's timer fires: a leader sends a heartbeat, anyone else asks the others whether they would vote for it (PreVote), and starts an election when a majority says so |
 | `:submit`, `:submit-client` | A client sends a command |
 | `:compact` | A server throws away the start of its log and keeps a snapshot |
 | `:add-peer`, `:remove-peer` | Someone asks to change the members |
@@ -350,6 +350,10 @@ facts are about what is on disk and what was sent, and a restart changes neither
 crashes and comes back as a follower in the same term. It must not vote for someone else in that term, and it doesn't,
 because its vote for itself is on its disk.
 
+PreVote needed no new facts either. What starts an election is any server's timer in the smaller model, which can fire at
+any moment, so it doesn't matter who agreed to it. The questions and answers change nothing. That a server does ask first has
+its own theorem, `a-node-asks-before-an-election`.
+
 Handing over the leadership needed no new facts. The server that gets a TimeoutNow starts an election in the
 term after the sender's. It ends up exactly like a server whose timer fired once for each term it was behind, and
 that crashed each time after saving but before asking anyone for a vote, and whose timer then fires once more. All
@@ -434,8 +438,7 @@ It's a strong theorem, but it isn't about everything:
 - **It trusts the disk.** After a crash, a server reads back exactly what it last saved. That the code does so
   has its own theorems, in `raft.proof.disk`.
 - **It compares servers at one moment.** It doesn't say that what is committed now is still there later.
-- **It leaves out learners**, servers that get the log but don't vote. A server also answers PreVote
-  requests, but no server sends those today, so they never happen in the theorem either.
+- **It leaves out learners**, servers that get the log but don't vote.
 - **It compares only what is still in the logs.** `same-store`, right after it in the file, compares what the
   committed commands made of the store, including the compacted ones. And `cluster-does-every-command-once`
   says that each command was done once, with fixed members.

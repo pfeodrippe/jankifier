@@ -66,7 +66,8 @@ A transaction reads at the version that the leader had when it began (after a ma
 that it still leads), keeps its writes to itself, and at the end sends both to the leader: what
 it read, and what it wants to write. That is one command in Raft's log. Every node comes to the
 same verdict on it, from what the log has before it: committed when nothing that it read was
-written since, else refused. Raft's log is the database's only log.
+written since, else refused. Raft's log is the database's only log. A leader keeps up to 10,000
+entries of it for a node that lags behind; one that missed more copies the files of another.
 
 ## What is proved
 
@@ -79,6 +80,7 @@ The proofs are in [`proofs/db/proof`](proofs/db/proof), about the functions that
 | `serializable/each-request-is-done-once` | However often a client asks again. |
 | `cluster/a-nodes-whole-life` | From an empty directory on, through crashes at any moment, a node has done a beginning of that history, and nothing that wasn't committed. |
 | `cluster/all-nodes-read-the-same`, `all-nodes-scan-the-same` | At a version that both have, any two nodes give the same. |
+| `shortening/what-is-forgotten-is-in-files` | Raft's log is shortened from time to time. What a node forgets of it is in the node's files by then, synced. |
 | `opening/what-is-told-is-real`, `history/after-a-crash` | What was flushed is there after a power loss, whatever the disk did to the rest. |
 | `reading/…`, `merging/…`, `ranges/…` | A read gives the newest value at its version, in memory or in files, before and after a merge. |
 

@@ -41,6 +41,7 @@
      :metrics (metrics/new-metrics id)
      :election-deadline (atom (+' (clock) timeout))
      :election-timeout timeout
+     ;; for a node that doesn't lead: when it may ask the next time to be elected
      :next-heartbeat (atom (clock))}))
 
 (defn persist!
@@ -105,6 +106,12 @@
   (let [s (deref (:state server))
         peers (remove (fn [p] (= p (:id server))) (:peers s))
         msgs (map (fn [p] (cluster/request-vote-msg s p)) peers)]
+    (doseq [msg msgs] (send! server (:to msg) msg))))
+
+(defn broadcast-pre-vote! [server]
+  (let [s (deref (:state server))
+        peers (remove (fn [p] (= p (:id server))) (:peers s))
+        msgs (map (fn [p] (protocol/pre-vote-request s p)) peers)]
     (doseq [msg msgs] (send! server (:to msg) msg))))
 
 (defn should-reset-deadline?
@@ -227,21 +234,47 @@
 (defn alive? [server]
   (deref (:alive server)))
 
+(defn hears-leader?
+  "Whether this node heard a leader lately, or somebody who may become one."
+  [server]
+  (< ((:clock server)) (deref (:election-deadline server))))
+
+(defn start-pre-election!
+  "Ask the others whether they'd elect this node (PreVote, Ongaro PhD 9.6). It changes nothing
+  for them. So one that was cut off, or stopped for a while, doesn't disturb a leader that
+  they hear. A node that is alone elects itself."
+  [server]
+  (when (alive? server)
+    (metrics/inc-counter! (:metrics server) :elections-started)
+    (let [s (deref (:state server))
+          pv (protocol/start-pre-vote s)]
+      (reset! (:pre-vote server) pv)
+      (when (:active pv)
+        (if (protocol/pre-vote-won? s pv)
+          (start-election! server ((:clock server)))
+          (broadcast-pre-vote! server)))))
+  nil)
+
 (defn tick-at!
   "The server's timers at time now: a leader sends AppendEntries to its peers
-  when a heartbeat is due; any other node starts an election when its
-  deadline passed."
+  when a heartbeat is due; any other node asks to be elected when its deadline
+  passed, and again until it is, or until it hears a leader."
   [server now]
   (let [s (deref (:state server))]
     (when (alive? server)
       (cond
+        (< now (deref (:next-heartbeat server)))
+        nil
+
         (= (:role s) :leader)
-        (when (>= now (deref (:next-heartbeat server)))
+        (do
           (reset! (:next-heartbeat server) (+' now 50))
           (broadcast-append! server))
 
         (>= now (deref (:election-deadline server)))
-        (start-election! server now)
+        (do
+          (reset! (:next-heartbeat server) (+' now 50))
+          (start-pre-election! server))
 
         :else nil))
     nil))
@@ -255,25 +288,19 @@
     (when was-due
       (broadcast-learners! server))))
 
-(defn start-pre-election! [server]
-  (when (alive? server)
-    (metrics/inc-counter! (:metrics server) :elections-started)
-    (let [s (deref (:state server))
-          pv (protocol/start-pre-vote s)]
-      (reset! (:pre-vote server) pv)
-      (when (:active pv)
-        (if (protocol/pre-vote-won? s pv)
-          (start-election! server ((:clock server)))
-          (doseq [p (:peers s)]
-            (when (not= p (:id server))
-              (send! server p (protocol/pre-vote-request s p))))))))
-  nil)
+(defn answer-pre-vote!
+  "Tell whether this node would vote for the one that asks. Not while it hears a leader."
+  [server msg]
+  (let [s (deref (:state server))]
+    (send! server (:from msg)
+           (if (hears-leader? server)
+             (protocol/reply-pre-vote (:id s) (:from msg) (:current-term s) false)
+             (:reply (protocol/handle-pre-vote s msg))))))
 
 (defn handle-ext! [server msg]
   (case (:type msg)
     :pre-vote
-    (let [r (protocol/handle-pre-vote (deref (:state server)) msg)]
-      (send! server (:from msg) (:reply r)))
+    (answer-pre-vote! server msg)
 
     :pre-vote-response
     (let [s (deref (:state server))
