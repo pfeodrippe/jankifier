@@ -1,0 +1,791 @@
+;; What transactions do, said without files, memory or a disk.
+(ns db.proof.transactions
+  "Every node that did the commands of a log says the same of each: whether it was new, and
+  whether it was committed. And that is what a plain list says, which `outcomes` makes."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [db.engine :as engine]
+            [db.ranges :as ranges]
+            [db.txn :as txn]
+            [raft.bin :as bin]
+            [raft.proof.bytes :as bytes]
+            [db.proof.disk :as disk :refer [Disk Fate]]
+            [db.proof.flushing :as flushing]
+            [db.proof.history :as history :refer [Transaction]]
+            [db.proof.merging :as merging]
+            [db.proof.ranges :as in-ranges]
+            [db.proof.reading :as pg :refer [Run FileState State Merge KeptBlocks Engine]]
+            [db.proof.rows :as pr :refer [Row]]
+            [db.proof.writing :as writing]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.string :as String]))
+
+;; ---------------------------------------------------------------------------
+;; What becomes of the commands of a log
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Txn
+  [[:client :string] [:request :i64] [:seen :i64] [:keys [:vec :string]]
+   [:ranges [:vec [:pair :string [:maybe :string]]]] [:writes [:map :string :string]]])
+
+(l/defstruct-model Command [[:version :i64] [:txn Txn]])
+
+(l/defstruct-model Outcome [[:version :i64] [:txn Txn] [:new? :bool] [:committed? :bool]])
+
+(l/defschema txn/readable? [[seen :i64] [version :i64]] :bool)
+
+(defn last-request
+  "The number of the last request that `client` made, or `before` when it made none."
+  [before past client]
+  (reduce (fn [number outcome]
+            (if (and (:new? outcome) (= (:client (:txn outcome)) client))
+              (:request (:txn outcome))
+              number))
+          before
+          past))
+(l/defschema last-request [[before :i64] [past [:vec Outcome]] [client :string]] :i64)
+
+(defn written-since?
+  "Whether a committed transaction after the version `seen` wrote `key`."
+  [past key seen]
+  (boolean (some (fn [outcome]
+                   (and (:committed? outcome)
+                        (> (:version outcome) seen)
+                        (contains? (:writes (:txn outcome)) key)))
+                 past)))
+(l/defschema written-since? [[past [:vec Outcome]] [key :string] [seen :i64]] :bool)
+
+(defn range-written-since?
+  "Whether a committed transaction after the version `seen` wrote a key from `from` on and
+  before `end`."
+  [past from end seen]
+  (boolean (some (fn [outcome]
+                   (and (:committed? outcome)
+                        (> (:version outcome) seen)
+                        (some (fn [write] (ranges/in-range? (first write) from end)) (:writes (:txn outcome)))))
+                 past)))
+(l/defschema range-written-since? [[past [:vec Outcome]] [from :string] [end [:maybe :string]] [seen :i64]] :bool)
+
+(defn still-so?
+  "Whether nothing that `txn` has read was written since."
+  [past txn]
+  (and (not-any? (fn [key] (written-since? past key (:seen txn))) (:keys txn))
+       (not-any? (fn [range] (range-written-since? past (first range) (second range) (:seen txn))) (:ranges txn))))
+(l/defschema still-so? [[past [:vec Outcome]] [txn Txn]] :bool)
+
+(defn outcome-of
+  "What becomes of the command `txn` with the number `version`, after `past`."
+  [past version txn]
+  (let [new? (> (:request txn) (last-request -1 past (:client txn)))]
+    {:version version
+     :txn txn
+     :new? new?
+     :committed? (and new? (txn/readable? (:seen txn) version) (still-so? past txn))}))
+(l/defschema outcome-of [[past [:vec Outcome]] [version :i64] [txn Txn]] Outcome)
+
+(defn outcomes-after
+  "`past`, and what becomes of the commands of `log` after it."
+  [past log]
+  (reduce (fn [past command] (conj past (outcome-of past (:version command) (:txn command)))) past log))
+(l/defschema outcomes-after [[past [:vec Outcome]] [log [:vec Command]]] [:vec Outcome])
+
+(defn outcomes
+  "What becomes of all commands of a log."
+  [log]
+  (outcomes-after [] log))
+(l/defschema outcomes [[log [:vec Command]]] [:vec Outcome])
+
+;; ---------------------------------------------------------------------------
+;; The rows for them
+;; ---------------------------------------------------------------------------
+
+(l/defschema txn/user-key [[key :string]] :string)
+(l/defschema txn/client-key [[client :string]] :string)
+(l/defschema txn/end-key [[end [:maybe :string]]] :string)
+(l/defschema txn/answer-bytes [[request :i64] [committed? :bool] [version :i64]] :string)
+(l/defschema txn/user-writes [[writes [:map :string :string]]] [:map :string :string])
+
+(defn writes-of
+  "What the engine is given for a command: a new one writes the client's row, and its own writes
+  when it is committed."
+  [outcome]
+  (let [txn (:txn outcome)]
+    (if (:new? outcome)
+      (assoc (if (:committed? outcome) (txn/user-writes (:writes txn)) {})
+             (txn/client-key (:client txn))
+             (txn/answer-bytes (:request txn) (:committed? outcome) (:version outcome)))
+      {})))
+(l/defschema writes-of [[outcome Outcome]] [:map :string :string])
+
+(defn history-of [past]
+  (mapv (fn [outcome] {:version (:version outcome) :writes (writes-of outcome)}) past))
+(l/defschema history-of [[past [:vec Outcome]]] [:vec Transaction])
+
+;; ---------------------------------------------------------------------------
+;; The keys of the rows
+;; ---------------------------------------------------------------------------
+
+(l/deflemma another-user-key [[a :string] [b :string]]
+  (l/iff (= (txn/user-key a) (txn/user-key b)) (= a b))
+  {:proof [(l/simp [txn/user-key])]})
+
+(l/deflemma another-client-key [[a :string] [b :string]]
+  (l/iff (= (txn/client-key a) (txn/client-key b)) (= a b))
+  {:proof [(l/simp [txn/client-key])]})
+
+(l/deflemma no-client-is-a-key [[client :string] [key :string]]
+  (not= (txn/client-key client) (txn/user-key key))
+  {:proof [(l/intro same)
+           (l/have chars := (Iff/backward String/same-chars-same-string same))
+           (l/simp [txn/user-key txn/client-key String/toList-append] :at chars)]})
+
+(l/deflemma behind-the-same-letter [[letter :string] [a :string] [b :string]]
+  (l/iff (< (compare (str letter a) (str letter b)) 0) (< (compare a b) 0))
+  {:proof [(l/simp [(<- flushing/by-characters) String/toList-append])]})
+
+(l/deflean first-characters-decide "List.cons_lt_cons_iff")
+
+(l/deflemma before-another-letter [[a :string] [b :string]]
+  (and (< (compare (str "k" a) "l") 0) (< (compare (str "c" a) (str "k" b)) 0))
+  {:proof [(l/simp [(<- flushing/by-characters) String/toList-append first-characters-decide])]})
+
+(l/deflemma a-users-range [[key :string] [from :string] [end [:maybe :string]]]
+  (= (ranges/in-range? (txn/user-key key) (txn/user-key from) (l/some-val (txn/end-key end))) (ranges/in-range? key from end))
+  {:proof [(l/have low := (behind-the-same-letter "k" key from))
+           (l/obtain [below _] := (before-another-letter key from))
+           (l/simp :at [low below])
+           (l/rcases (Option/nothing-or-something end) [nothing [e something]])
+           [(l/simp [ranges/in-range? engine/before-key? txn/user-key txn/end-key nothing low below])]
+           [(l/have high := (behind-the-same-letter "k" key e))
+            (l/simp :at high)
+            (l/simp [ranges/in-range? engine/before-key? txn/user-key txn/end-key something low high])]]})
+
+(l/deflemma no-client-in-a-users-range [[client :string] [from :string] [end [:maybe :string]]]
+  (= (ranges/in-range? (txn/client-key client) (txn/user-key from) end) false)
+  {:proof [(l/obtain [_ before] := (before-another-letter client from))
+           (l/simp :at before)
+           (l/simp [ranges/in-range? txn/user-key txn/client-key before])]})
+
+;; ---------------------------------------------------------------------------
+;; What a command writes
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-new-key-comes-last [[m [:map :string :string]] [key :string] [value :string]]
+  (l/given [new (l/forall [entry :in m] (not= (first entry) key))]
+    (= (assoc m key value) (concat m [[key value]])))
+  {:proof [(l/induction m :ih ih
+             [] [(l/simp [assoc])]
+             [entry & more] [(l/have another := (new entry List/first-is-in))
+                             (l/have step := (ih (fn [other in] (new other (List/in-rest _ in)))))
+                             (l/simp [assoc another step])])]})
+
+(l/deflemma user-writes-one-by-one
+  [[done [:map :string :string]] [writes [:map :string :string]]]
+  (l/given [once (writing/each-key-once? writes)
+            new (l/forall [entry :in done write :in writes] (not= (first entry) (txn/user-key (first write))))]
+    (= (reduce (fn [m write] (assoc m (txn/user-key (first write)) (second write))) done writes)
+       (concat done (mapv (fn [write] [(txn/user-key (first write)) (second write)]) writes))))
+  {:proof [(l/induction writes :generalizing [done] :ih ih
+             [] [(l/simp)]
+             [write & more]
+             [(l/obtain [apart rest] := (Iff/mp List/pairwise-cons once))
+              (l/have added := (a-new-key-comes-last done (txn/user-key (first write)) (second write)
+                                                     (fn [entry in] (new entry in write List/first-is-in))))
+              (l/have others (l/forall [entry :in (concat done [[(txn/user-key (first write)) (second write)]]) other :in more]
+                               (not= (first entry) (txn/user-key (first other))))
+                :by [(l/intro entry in other other-in)
+                     (l/rcases (Iff/mp List/mem-append in) [in in])
+                     [(l/exact (new entry in other (List/in-rest _ other-in)))]
+                     [(l/simp :at in)
+                      (l/simp [in another-user-key])
+                      (l/exact (apart other other-in))]])
+              (l/simp :only [List/foldl-cons added (ih _ rest others)])
+              (l/simp)])]})
+
+(l/deflemma the-users-writes
+  "`user-writes` gives each of the writes, with the key of its row."
+  [[writes [:map :string :string]]]
+  (l/given [once (writing/each-key-once? writes)]
+    (= (txn/user-writes writes) (mapv (fn [write] [(txn/user-key (first write)) (second write)]) writes)))
+  {:proof [(l/simp [txn/user-writes (user-writes-one-by-one [] writes once (by l/simp))])]})
+
+(l/defprop right-txn?
+  "Whether a transaction is one that a client can send: its writes are a map, and its numbers
+  are jank's."
+  [[t Txn]]
+  (and (writing/each-key-once? (:writes t))
+       (<= 0 (:request t) 9223372036854775807)
+       (<= -9223372036854775808 (:seen t) 9223372036854775807)))
+
+(l/defprop right-past?
+  "What always holds of `outcomes`."
+  [[past [:vec Outcome]]]
+  (l/forall [o :in past]
+    (and (right-txn? (:txn o))
+         (l/=> (= (:committed? o) true) (= (:new? o) true))
+         (< 0 (:version o))
+         (<= (:version o) 9223372036854775807))))
+
+(l/defspec users-part
+  "The rows of the user's writes, if the transaction was committed."
+  [[o Outcome]] [:map :string :string]
+  (if (:committed? o) (mapv (fn [write] [(txn/user-key (first write)) (second write)]) (:writes (:txn o))) {}))
+
+(l/deflemma what-a-new-one-writes [[o Outcome]]
+  (l/given [once (writing/each-key-once? (:writes (:txn o)))
+            new (= (:new? o) true)]
+    (= (writes-of o)
+       (concat (users-part o)
+               [[(txn/client-key (:client (:txn o))) (txn/answer-bytes (:request (:txn o)) (:committed? o) (:version o))]])))
+  {:proof [(l/simp :only [writes-of users-part new])
+           (l/if [yes (= (:committed? o) true)]
+             [(l/simp :only [yes (the-users-writes _ once)])
+              (l/simp)
+              (l/apply a-new-key-comes-last)
+              (l/intro entry in)
+              (l/simp :at in)
+              (l/obtain [key value _ is] := in)
+              (l/subst is)
+              (l/exact (fn [same] (no-client-is-a-key _ _ (Eq/symm same))))]
+             [(l/simp :at yes)
+              (l/simp [yes assoc])])]})
+
+(l/deflean pairs-of-a-map "List.pairwise_map")
+
+(l/deflemma each-key-is-written-once [[o Outcome]]
+  (l/given [once (writing/each-key-once? (:writes (:txn o)))]
+    (writing/each-key-once? (writes-of o)))
+  {:proof [(l/if [new (= (:new? o) true)]
+             [(l/rw [(what-a-new-one-writes o once new)])
+              (l/simp [writing/each-key-once? users-part List/pairwise-append])
+              (l/if [yes (= (:committed? o) true)]
+                [(l/have never (l/forall [key :string] (not= (txn/user-key key) (txn/client-key (:client (:txn o)))))
+                   := (fn [key same] (no-client-is-a-key _ _ (Eq/symm same))))
+                 (l/simp [yes pairs-of-a-map another-user-key never])
+                 (l/refine [once ?_])
+                 l/grind]
+                [(l/simp :at yes) (l/simp [yes])])]
+             [(l/simp :at new)
+              (l/simp [writes-of new writing/each-key-once?])])]})
+
+;; ---------------------------------------------------------------------------
+;; The last request of a client
+;; ---------------------------------------------------------------------------
+
+(l/deflemma an-answer-says-the-request [[request :i64] [committed? :bool] [version :i64]]
+  (and (= (bin/i64-at (txn/answer-bytes request committed? version) 0) request)
+       (not= (txn/answer-bytes request committed? version) ""))
+  {:proof [(l/simp :only [txn/answer-bytes])
+           (l/have first-8 := (bytes/an-i64-takes-8 request (by l/omega)))
+           (l/have next-8 := (bytes/an-i64-takes-8 (if committed? version 0) (by (l/split) (l/all-goals l/omega))))
+           (l/have long (= (count (str (bin/i64-bytes request) (bin/i64-bytes (if committed? version 0)))) 16)
+             :by [(l/simp :only [String/length-append first-8 next-8])])
+           (l/obtain [here _] := (bytes/at-one-after-the-other _ _ _ _ (bytes/all-is-there (str (bin/i64-bytes request) (bin/i64-bytes (if committed? version 0))))))
+           (l/refine [(bytes/an-i64-is-read-back _ 0 request (by l/omega) (by l/omega) here) ?_])
+           (l/intro none)
+           (l/rw [none] :at long)
+           (l/simp :at long)]})
+
+(defn request-of
+  "The number of the request that a client's row says: -1 when there is no row."
+  [row]
+  (if (nil? row) -1 (bin/i64-at row 0)))
+(l/defschema request-of [[row [:maybe :string]]] :i64)
+
+(l/deflemma no-row-for-others
+  "A command writes the row of no other client."
+  [[o Outcome] [client :string]]
+  (l/given [once (writing/each-key-once? (:writes (:txn o)))
+            another (not (and (= (:new? o) true) (= (:client (:txn o)) client)))]
+    (l/forall [write :in (writes-of o)] (not= (first write) (txn/client-key client))))
+  {:proof [(l/if [new (= (:new? o) true)]
+             [(l/rw [(what-a-new-one-writes o once new)])
+              (l/intro write in same)
+              (l/rcases (Iff/mp List/mem-append in) [in in])
+              [(l/if [yes (= (:committed? o) true)]
+                 [(l/simp [users-part yes] :at in)
+                  (l/obtain [key value _ is] := in)
+                  (l/subst is)
+                  (l/exact (no-client-is-a-key client key (Eq/symm same)))]
+                 [(l/simp :at yes)
+                  (l/simp [users-part yes] :at in)])]
+              [(l/simp :at in)
+               (l/simp [in another-client-key] :at same)
+               (l/exact (another [new same]))]]
+             [(l/simp :at new)
+              (l/simp [writes-of new])])]})
+
+(l/deflemma its-row-after-a-command [[m [:map :string :string]] [o Outcome] [client :string]]
+  (l/given [right (right-txn? (:txn o))
+            version-ok (<= -9223372036854775808 (:version o) 9223372036854775807)]
+    (= (request-of (get (history/after-writes m (writes-of o)) (txn/client-key client)))
+       (if (and (:new? o) (= (:client (:txn o)) client)) (:request (:txn o)) (request-of (get m (txn/client-key client))))))
+  {:proof [(l/obtain [once from-0 at-most] := right)
+           (l/have after := (fn [value] (history/after-the-writes m (writes-of o) (txn/client-key client) value (each-key-is-written-once o once))))
+           (l/if [mine (and (= (:new? o) true) (= (:client (:txn o)) client))]
+             [(l/obtain [new its-own] := mine)
+              (l/obtain [says some-text] := (an-answer-says-the-request (:request (:txn o)) (by l/omega) (:committed? o) (:version o) (by l/omega)))
+              (l/have in-it := (Iff/mpr (after (txn/answer-bytes (:request (:txn o)) (:committed? o) (:version o)))
+                                        (Or/inl [[[(txn/client-key client) (txn/answer-bytes (:request (:txn o)) (:committed? o) (:version o))]
+                                                  (by (l/rw [(what-a-new-one-writes o once new) its-own]) l/simp) l/rfl l/rfl] some-text])))
+              (l/rw [in-it])
+              (l/simp [request-of says new its-own])]
+             [(l/have none := (no-row-for-others o client once mine))
+              (l/have each (l/forall [value :string]
+                             (l/iff (= (get (history/after-writes m (writes-of o)) (txn/client-key client)) (l/some-val value))
+                                    (= (get m (txn/client-key client)) (l/some-val value))))
+                :by [(l/intro value)
+                     (l/rw [(after value)])
+                     (l/constructor)
+                     [(l/intro either)
+                      (l/rcases either [[[write in is _] _] [_ was]])
+                      [(l/exact (lean/absurd is (none write in)))]
+                      [(l/exact was)]]
+                     [(l/intro was) (l/exact (Or/inr [none was]))]])
+              (l/rw [(history/same-if-same-some each) (lean/if-fails mine)])])]})
+
+(l/deflemma the-clients-row
+  "The row of a client says what its last request was."
+  [[past [:vec Outcome]] [m [:map :string :string]] [client :string] [version :i64]]
+  (l/given [right (right-past? past)
+            in-it (l/forall [o :in past] (and (<= -9223372036854775808 (:version o)) (<= (:version o) version)))]
+    (= (request-of (get (history/map-from m (history-of past) version) (txn/client-key client)))
+       (last-request (request-of (get m (txn/client-key client))) past client)))
+  {:proof [(l/induction past :generalizing [m] :ih ih
+             [] [(l/simp [history-of last-request history/map-from])]
+             [o & more]
+             [(l/obtain [from at-most] := (in-it o List/first-is-in))
+              (l/have its-own := (And/left (right o List/first-is-in)))
+              (l/have step := (ih (history/after-writes m (writes-of o)) (fn [other in] (right other (List/in-rest _ in))) (fn [other in] (in-it other (List/in-rest _ in)))))
+              (l/rw [(its-row-after-a-command m o client its-own [from (by l/omega)])] :at step)
+              (l/simp [history-of history/map-from last-request at-most] :at [step ⊢])
+              (l/exact step)])]})
+
+;; ---------------------------------------------------------------------------
+;; What was written since
+;; ---------------------------------------------------------------------------
+
+(l/deflemma which-users-rows
+  "A command writes a user's key when it is committed and has it."
+  [[o Outcome] [key :string]]
+  (l/given [once (writing/each-key-once? (:writes (:txn o)))
+            both (l/=> (= (:committed? o) true) (= (:new? o) true))]
+    (l/iff (l/in? (txn/user-key key) (keys (writes-of o)))
+           (and (= (:committed? o) true) (l/in? key (keys (:writes (:txn o)))))))
+  {:proof [(l/have never (l/forall [client :string] (not= (txn/client-key client) (txn/user-key key))) := (fn [client] (no-client-is-a-key client key)))
+           (l/if [new (= (:new? o) true)]
+             [(l/rw [(what-a-new-one-writes o once new)])
+              (l/if [yes (= (:committed? o) true)]
+                [(l/simp [users-part yes another-user-key never])
+                 l/grind]
+                [(l/simp :at yes)
+                 (l/simp [users-part yes never])
+                 l/grind])]
+             [(l/have no (not= (:committed? o) true) := (fn [yes] (new (both yes))))
+              (l/simp :at new)
+              (l/simp [writes-of new no])])]})
+
+(l/deflemma its-key-was-written
+  [[past [:vec Outcome]] [key :string] [seen :i64]]
+  (l/given [right (right-past? past)]
+    (l/iff (in-ranges/written-after? (history-of past) (txn/user-key key) seen)
+           (= (written-since? past key seen) true)))
+  {:proof [(l/have each (l/forall [o :in past]
+                          (l/iff (l/in? (txn/user-key key) (keys (writes-of o)))
+                                 (and (= (:committed? o) true) (l/in? key (keys (:writes (:txn o)))))))
+             := (fn [o in] (which-users-rows o key (And/left (And/left (right o in))) (And/left (And/right (right o in))))))
+           (l/simp [in-ranges/written-after? history-of written-since?])
+           (l/simp :at each)
+           (l/constructor)
+           [(l/intro [t [[o [in is]] [later there]]])
+            (l/subst is)
+            (l/obtain [yes its-key] := (Iff/mp (each o in) there))
+            (l/exact [o in yes later its-key])]
+           [(l/intro [o [in [yes [later its-key]]]])
+            (l/exact [_ [o in l/rfl] later (Iff/mpr (each o in) [yes its-key])])]]})
+
+(l/deflemma which-rows-of-a-range
+  "A command writes a row of a user's range when it is committed and has a key of it."
+  [[o Outcome] [from :string] [end [:maybe :string]]]
+  (l/given [once (writing/each-key-once? (:writes (:txn o)))
+            both (l/=> (= (:committed? o) true) (= (:new? o) true))]
+    (l/iff (l/exists [key :string]
+             (and (= (ranges/in-range? key (txn/user-key from) (l/some-val (txn/end-key end))) true)
+                  (l/in? key (keys (writes-of o)))))
+           (and (= (:committed? o) true)
+                (l/exists [key :string]
+                  (and (= (ranges/in-range? key from end) true)
+                       (l/in? key (keys (:writes (:txn o)))))))))
+  {:proof [(l/constructor)
+           [(l/intro [row-key [inside there]])
+            (l/obtain [entry in is-key] := (Iff/mp List/mem-map there))
+            (l/if [new (= (:new? o) true)]
+              [(l/rw [(what-a-new-one-writes o once new)] :at in)
+               (l/rcases (Iff/mp List/mem-append in) [in in])
+               [(l/if [yes (= (:committed? o) true)]
+                  [(l/simp [users-part yes] :at in)
+                   (l/obtain [key value there-too is] := in)
+                   (l/subst is)
+                   (l/subst is-key)
+                   (l/rw [a-users-range] :at inside)
+                   (l/exact [yes key inside (by (l/simp) (l/exact [_ there-too]))])]
+                  [(l/simp :at yes)
+                   (l/simp [users-part yes] :at in)])]
+               [(l/simp :at in)
+                (l/subst in)
+                (l/subst is-key)
+                (l/simp [no-client-in-a-users-range] :at inside)]]
+              [(l/simp :at new)
+               (l/simp [writes-of new] :at there)])]
+           [(l/intro [yes [key [inside there]]])
+            (l/exact [(txn/user-key key) (by (l/rw [a-users-range]) (l/exact inside)) (Iff/mpr (which-users-rows o key once both) [yes there])])]]})
+
+(l/deflemma its-range-was-written
+  [[past [:vec Outcome]] [from :string] [end [:maybe :string]] [seen :i64]]
+  (l/given [right (right-past? past)]
+    (l/iff (in-ranges/range-written-after? (history-of past) (txn/user-key from) (l/some-val (txn/end-key end)) seen)
+           (= (range-written-since? past from end seen) true)))
+  {:proof [(l/have each := (fn [o in] (which-rows-of-a-range o from end (And/left (And/left (right o in))) (And/left (And/right (right o in))))))
+           (l/simp :only [List/mem-map] :at each)
+           (l/have says (l/iff (= (range-written-since? past from end seen) true)
+                               (l/exists [o :in past]
+                                 (and (= (:committed? o) true) (< seen (:version o))
+                                      (l/exists [key :string] (and (= (ranges/in-range? key from end) true) (l/in? key (keys (:writes (:txn o)))))))))
+             :by [(l/simp [range-written-since?])
+                  l/grind])
+           (l/rw [says])
+           (l/simp :only [in-ranges/range-written-after? in-ranges/written-after? history-of List/mem-map])
+           (l/constructor)
+           [(l/intro [key [inside [t [[o [in is]] [later there]]]]])
+            (l/subst is)
+            (l/obtain [yes its-key] := (Iff/mp (each o in) [key inside there]))
+            (l/exact [o in yes later its-key])]
+           [(l/intro [o [in [yes [later its-key]]]])
+            (l/obtain [key inside there] := (Iff/mpr (each o in) [yes its-key]))
+            (l/exact [key inside [_ [o in l/rfl] later there]])]]})
+
+;; ---------------------------------------------------------------------------
+;; What the engine says of a transaction
+;; ---------------------------------------------------------------------------
+
+(l/defschema txn/no-key-changed? [[engine Engine] [keys [:vec :string]] [seen :i64]] :bool)
+(l/defschema txn/no-range-changed? [[engine Engine] [ranges [:vec [:pair :string [:maybe :string]]]] [seen :i64]] :bool)
+
+(l/defprop as-it-was?
+  "Whether the engine still has its history, and the same state."
+  [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [past [:vec Outcome]]]
+  (and (history/has-the-history? v engine written saved (history-of past))
+       (= (l/deref-in v (:state engine)) (l/deref-in w (:state engine)))))
+
+(l/deflemma the-state-stays
+  [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [read (pg/only-read? w v engine written)]
+    (= (l/deref-in v (:state engine)) (l/deref-in w (:state engine))))
+  {:proof [(l/obtain [fates kept _ is] := read)
+           (l/rw [is])
+           (l/simp [pg/after-reads])]})
+
+(l/deflemma asking-for-a-key
+  [[w :world] [v :world] [engine Engine] [key :string] [seen :i64] [past [:vec Outcome]]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [before (as-it-was? w v engine written saved past)
+            right (right-past? past)
+            can-be-asked (<= (:oldest (l/deref-in w (:state engine))) seen)]
+    (and (as-it-was? w (l/after v (engine/changed? engine (txn/user-key key) seen)) engine written saved past)
+         (l/=> (l/returns? v (engine/changed? engine (txn/user-key key) seen))
+               (l/iff (= (l/result v (engine/changed? engine (txn/user-key key) seen)) true)
+                      (= (written-since? past key seen) true)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [ok same] := before)
+           (l/obtain [read _] := (in-ranges/changed-says v engine (txn/user-key key) seen (by l/omega) written saved (And/left ok)))
+           (l/refine [[(in-ranges/looking-for-a-change-keeps-it v engine _ seen (by l/omega) written saved _ ok)
+                       (Eq/trans (the-state-stays _ _ _ _ read) same)]
+                      (fn [returned] ?_)])
+           (l/rw [(<- (its-key-was-written past key seen (by l/omega) right))])
+           (l/exact (in-ranges/changed-is-written-after v engine _ seen (by l/omega) written saved _ ok (by (l/rw [same]) (l/exact can-be-asked)) returned))]})
+
+(l/deflemma the-keys-that-it-read
+  "`no-key-changed?` says what the plain list says, or it throws. The engine keeps its history."
+  [[w :world] [engine Engine] [read [:vec :string]] [seen :i64] [past [:vec Outcome]]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (history/has-the-history? w engine written saved (history-of past))
+            right (right-past? past)
+            can-be-asked (<= (:oldest (l/deref-in w (:state engine))) seen)]
+    (and (as-it-was? w (l/after w (txn/no-key-changed? engine read seen)) engine written saved past)
+         (l/=> (l/returns? w (txn/no-key-changed? engine read seen))
+               (l/iff (= (l/result w (txn/no-key-changed? engine read seen)) true)
+                      (l/forall [key :in read] (not (= (written-since? past key seen) true)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/unfold txn/no-key-changed?)
+           (l/refine (l/not-any-keeps (fn [v] (as-it-was? w v engine written saved past)) (fn [key] (= (written-since? past key seen) true)) _ _
+                                      (fn [key v in before] ?_) w [ok l/rfl]))
+           (l/exact (asking-for-a-key w v engine key seen (by l/omega) past written saved before right can-be-asked))]})
+
+(l/deflemma asking-for-a-range
+  [[w :world] [v :world] [engine Engine] [from :string] [end [:maybe :string]] [seen :i64] [past [:vec Outcome]]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [before (as-it-was? w v engine written saved past)
+            right (right-past? past)
+            can-be-asked (<= (:oldest (l/deref-in w (:state engine))) seen)]
+    (and (as-it-was? w (l/after v (ranges/changed-between? engine (txn/user-key from) (l/some-val (txn/end-key end)) seen)) engine written saved past)
+         (l/=> (l/returns? v (ranges/changed-between? engine (txn/user-key from) (l/some-val (txn/end-key end)) seen))
+               (l/iff (= (l/result v (ranges/changed-between? engine (txn/user-key from) (l/some-val (txn/end-key end)) seen)) true)
+                      (= (range-written-since? past from end seen) true)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [ok same] := before)
+           (l/obtain [read _] := (in-ranges/changed-between-says v engine (txn/user-key from) (l/some-val (txn/end-key end)) seen (by l/omega) written saved (And/left ok)))
+           (l/refine [[(in-ranges/looking-for-changes-keeps-it v engine _ _ seen (by l/omega) written saved _ ok)
+                       (Eq/trans (the-state-stays _ _ _ _ read) same)]
+                      (fn [returned] ?_)])
+           (l/rw [(<- (its-range-was-written past from end seen (by l/omega) right))])
+           (l/exact (in-ranges/changed-between-is-written-after v engine _ _ seen (by l/omega) written saved _ ok (by (l/rw [same]) (l/exact can-be-asked)) returned))]})
+
+(l/defprop one-of-it-written?
+  "Whether a key of `range` was written after the version `seen`."
+  [[past [:vec Outcome]] [range [:pair :string [:maybe :string]]] [seen :i64]]
+  (= (range-written-since? past (first range) (second range) seen) true))
+
+(l/deflemma the-ranges-that-it-read
+  "`no-range-changed?` says what the plain list says, or it throws."
+  [[w :world] [engine Engine] [read [:vec [:pair :string [:maybe :string]]]] [seen :i64] [past [:vec Outcome]]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (history/has-the-history? w engine written saved (history-of past))
+            right (right-past? past)
+            can-be-asked (<= (:oldest (l/deref-in w (:state engine))) seen)]
+    (and (as-it-was? w (l/after w (txn/no-range-changed? engine read seen)) engine written saved past)
+         (l/=> (l/returns? w (txn/no-range-changed? engine read seen))
+               (l/iff (= (l/result w (txn/no-range-changed? engine read seen)) true)
+                      (l/forall [range :in read] (not (one-of-it-written? past range seen)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/unfold txn/no-range-changed?)
+           (l/refine (l/not-any-keeps (fn [v] (as-it-was? w v engine written saved past)) (fn [range] (one-of-it-written? past range seen)) _ _
+                                      (fn [range v in before] ?_) w [ok l/rfl]))
+           (l/exact (asking-for-a-range w v engine _ _ seen (by l/omega) past written saved before right can-be-asked))]})
+
+(l/deflean same-if-both-true "Bool.eq_iff_iff")
+
+(l/defschema txn/still-so? [[engine Engine] [t Txn]] :bool)
+
+(l/deflemma what-it-read-is-still-so
+  "`still-so?` says what the plain list says, or it throws. The engine keeps its history."
+  [[w :world] [engine Engine] [t Txn] [past [:vec Outcome]]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (history/has-the-history? w engine written saved (history-of past))
+            right (right-past? past)
+            fits (right-txn? t)
+            can-be-asked (<= (:oldest (l/deref-in w (:state engine))) (:seen t))]
+    (and (as-it-was? w (l/after w (txn/still-so? engine t)) engine written saved past)
+         (l/=> (l/returns? w (txn/still-so? engine t))
+               (= (l/result w (txn/still-so? engine t)) (still-so? past t)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [_ _ [seen-from seen-most]] := fits)
+           (l/obtain [of-keys keys-say] := (the-keys-that-it-read w engine (:keys t) (:seen t) (by l/omega) past written saved ok right can-be-asked))
+           (l/have plain (l/iff (= (still-so? past t) true)
+                                (and (l/forall [key :in (:keys t)] (not (= (written-since? past key (:seen t)) true)))
+                                     (l/forall [range :in (:ranges t)] (not (one-of-it-written? past range (:seen t))))))
+             :by [(l/simp [still-so? one-of-it-written?])])
+           (l/if [back (l/returns? w (txn/no-key-changed? engine (:keys t) (:seen t)))]
+             [(l/have keys-so := (keys-say back))
+              (l/obtain [quiet v is _] := (l/returned back))
+              (l/simp [is] :at [of-keys keys-so])
+              (l/obtain [ok-now same] := of-keys)
+              (l/cases quiet
+                false [(l/simp :at keys-so)
+                       (l/have no (= (still-so? past t) false)
+                         :by [(l/refine (Iff/mpr Bool/eq-false-iff (fn [yes] ?_)))
+                              (l/obtain [none _] := (Iff/mp plain yes))
+                              (l/obtain [key in written-so] := keys-so)
+                              (l/exact (none key in written-so))])
+                       (l/simp [txn/still-so? is no])
+                       (l/exact [ok-now same])]
+                true  [(l/simp :at keys-so)
+                       (l/obtain [of-ranges ranges-say] := (the-ranges-that-it-read v engine (:ranges t) (:seen t) (by l/omega) past written saved ok-now right
+                                                                                    (by (l/rw [same]) (l/exact can-be-asked))))
+                       (l/if [back-2 (l/returns? v (txn/no-range-changed? engine (:ranges t) (:seen t)))]
+                         [(l/have ranges-so := (ranges-say back-2))
+                          (l/obtain [quiet-2 u is-2 _] := (l/returned back-2))
+                          (l/simp [is-2] :at [of-ranges ranges-so])
+                          (l/obtain [ok-then same-2] := of-ranges)
+                          (l/have answer (= quiet-2 (still-so? past t))
+                            :by [(l/rw [same-if-both-true plain ranges-so])
+                                 (l/constructor)
+                                 [(l/intro all)
+                                  (l/exact [(fn [key in] (by (l/simp [(keys-so key in)]))) (fn [range in] (all _ _ in))])]
+                                 [(l/intro both a b in)
+                                  (l/exact ((And/right both) _ in))]])
+                          (l/simp [txn/still-so? is is-2])
+                          (l/exact [[ok-then (Eq/trans same-2 same)] answer])]
+                         [(l/obtain [thrown u is-2] := (l/threw back-2))
+                          (l/simp [is-2] :at of-ranges)
+                          (l/obtain [ok-then same-2] := of-ranges)
+                          (l/simp [txn/still-so? is is-2])
+                          (l/exact [ok-then (Eq/trans same-2 same)])])])]
+             [(l/obtain [thrown v is] := (l/threw back))
+              (l/simp [is] :at of-keys)
+              (l/simp [txn/still-so? is])
+              (l/exact of-keys)])]})
+
+;; ---------------------------------------------------------------------------
+;; One more command
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Answer [[:request :i64] [:version :i64]])
+(l/defschema txn/last-answer [[engine Engine] [client :string]] Answer)
+(l/defschema txn/apply! [[engine Engine] [version :i64] [t Txn]] :nil)
+
+(l/deflemma the-last-request-of-a-client
+  "The client's row says which request was its last, or the read throws."
+  [[w :world] [engine Engine] [client :string] [past [:vec Outcome]]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (history/has-the-history? w engine written saved (history-of past))
+            right (right-past? past)]
+    (and (as-it-was? w (l/after w (txn/last-answer engine client)) engine written saved past)
+         (l/=> (l/returns? w (txn/last-answer engine client))
+               (= (:request (l/result w (txn/last-answer engine client))) (last-request -1 past client)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have all-ok := ok)
+           (l/obtain [right-now _ _ _ applied _ _ _] := ok)
+           (l/have right-too := right-now)
+           (l/obtain [_ _ _ _ _ _ _ [_ from-0 behind at-most _] _] := right-too)
+           (l/have in-it (l/forall [o :in past] (and (<= -9223372036854775808 (:version o)) (<= (:version o) (:applied (l/deref-in w (:state engine))))))
+             :by [(l/intro o in)
+                  (l/have from := (And/right (And/right (right o in))))
+                  (l/have most := (applied {:version (:version o) :writes (writes-of o)} (Iff/mpr List/mem-map [o in l/rfl])))
+                  (l/exact [(by l/omega) most])])
+           (l/have says := (the-clients-row past {} client (:applied (l/deref-in w (:state engine))) (by l/omega) right in-it))
+           (l/obtain [read _] := (pg/a-read-gives-what-the-rows-say w engine (txn/client-key client) (:applied (l/deref-in w (:state engine))) (by l/omega) written (And/left right-now)))
+           (l/have kept := (history/a-read-keeps-it w engine (txn/client-key client) (:applied (l/deref-in w (:state engine))) (by l/omega) written saved _ all-ok))
+           (l/have gave := (history/a-read-is-a-lookup w engine (txn/client-key client) (:applied (l/deref-in w (:state engine))) (by l/omega) written saved _ all-ok))
+           (l/have same := (the-state-stays _ _ _ _ read))
+           (l/if [back (l/returns? w (engine/read! engine (txn/client-key client) (:applied (l/deref-in w (:state engine)))))]
+             [(l/have value-is := (gave back))
+              (l/obtain [value v is _] := (l/returned back))
+              (l/simp :only [is] :at [kept same value-is])
+              (l/simp :only [history/map-at] :at value-is)
+              (l/rw [(<- value-is)] :at says)
+              (l/simp :at is)
+              (l/rcases (Option/nothing-or-something value) [nothing [row something]])
+              [(l/simp [nothing request-of] :at says)
+               (l/simp [txn/last-answer engine/applied is nothing])
+               (l/exact [[kept same] says])]
+              [(l/simp [something request-of] :at says)
+               (l/simp [txn/last-answer engine/applied is something])
+               (l/exact [[kept same] says])]]
+             [(l/obtain [thrown v is] := (l/threw back))
+              (l/simp :only [is] :at [kept same])
+              (l/simp :at is)
+              (l/simp [txn/last-answer engine/applied is])
+              (l/exact [kept same])])]})
+
+(l/deflemma readable-can-be-asked
+  "What a readable transaction asks for is still there, on every node."
+  [[state State] [seen :i64] [version :i64]]
+  (l/given [numbers (flushing/numbers-in-order? state)
+            newer (< (:applied state) version)
+            readable (= (txn/readable? seen version) true)]
+    (<= (:oldest state) seen))
+  {:proof [(l/obtain [_ from-0 behind at-most [_ _ old-enough] _] := numbers)
+           (l/simp [txn/readable?] :at readable)
+           (l/obtain [seen-from below far] := readable)
+           (l/simp :only [engine/kept-versions] :at [old-enough far])
+           (l/rw [(merging/minus-is-exact (dec version) (by l/omega) 10000 (by l/omega) (by l/omega) (by l/omega))] :at far)
+           (l/exact (by l/omega))]})
+
+(l/deflemma the-past-stays-right
+  [[past [:vec Outcome]] [version :i64] [t Txn]]
+  (l/given [right (right-past? past)
+            fits (right-txn? t)
+            real (< 0 version)]
+    (right-past? (conj past (outcome-of past version t))))
+  {:proof [(l/intro o in)
+           (l/rcases (Iff/mp List/mem-append in) [in in])
+           [(l/exact (right o in))]
+           [(l/rw [(Iff/mp List/mem-singleton in)])
+            (l/refine [fits ?_ real (by (l/simp [outcome-of]) l/omega)])
+            (l/simp [outcome-of])
+            l/grind]]})
+
+(l/defthm a-command-is-done
+  "After `apply!` a node has the rows for one more outcome, and it is the one that `outcome-of`
+  says. When the disk fails it throws, and the node still has what it had."
+  [[w :world] [engine Engine] [version :i64] [t Txn] [past [:vec Outcome]]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (history/has-the-history? w engine written saved (history-of past))
+            right (right-past? past)
+            fits (right-txn? t)
+            newer (< (:applied (l/deref-in w (:state engine))) version)]
+    (and (l/=> (l/returns? w (txn/apply! engine version t))
+               (history/has-the-history? (l/after w (txn/apply! engine version t)) engine written saved
+                                         (history-of (conj past (outcome-of past version t)))))
+         (l/=> (not (l/returns? w (txn/apply! engine version t)))
+               (history/has-the-history? (l/after w (txn/apply! engine version t)) engine written saved (history-of past)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have fits-too := fits)
+           (l/obtain [once [request-from request-most] [seen-from seen-most]] := fits-too)
+           (l/have added (l/forall [v :world writes [:map :string :string]]
+                           (l/=> (as-it-was? w v engine written saved past)
+                                 (= writes (writes-of (outcome-of past version t)))
+                                 (history/has-the-history? (l/after v (engine/add! engine version writes)) engine written saved
+                                                           (history-of (conj past (outcome-of past version t))))))
+             :by [(l/intro v writes as-before is)
+                  (l/subst is)
+                  (l/obtain [ok-now same] := as-before)
+                  (l/have with-it := (history/a-transaction-is-added v engine version (by l/omega) (writes-of (outcome-of past version t)) written saved _ ok-now
+                                                                     (each-key-is-written-once (outcome-of past version t) once)
+                                                                     (by (l/rw [same]) (l/exact newer))))
+                  (l/simp [history-of outcome-of] :at with-it)
+                  (l/simp [history-of outcome-of])
+                  (l/exact with-it)])
+           (l/have right-now := (And/left ok))
+           (l/obtain [_ _ _ _ _ _ _ numbers _] := right-now)
+           (l/obtain [first-as-it-was last-says] := (the-last-request-of-a-client w engine (:client t) past written saved ok right))
+           (l/if [back (l/returns? w (txn/last-answer engine (:client t)))]
+             [(l/have last-is := (last-says back))
+              (l/obtain [last v is _] := (l/returned back))
+              (l/simp :only [is] :at [first-as-it-was last-is])
+              (l/simp :at last-is)
+              (l/have first-now (as-it-was? w v engine written saved past) := first-as-it-was)
+              (l/if [again (<= (:request t) (:request last))]
+                [(l/have not-new (not (< (last-request -1 past (:client t)) (:request t))) :by [l/omega])
+                 (l/have none (= {} (writes-of (outcome-of past version t))) :by [(l/simp [writes-of outcome-of not-new])])
+                 (l/have done := (added v _ first-now none))
+                 (l/simp [txn/apply! is again])
+                 (l/exact done)]
+                [(l/have new (< (last-request -1 past (:client t)) (:request t)) :by [l/omega])
+                 (l/if [readable (= (txn/readable? (:seen t) version) true)]
+                   [(l/obtain [ok-now same] := first-now)
+                    (l/obtain [then-as-it-was so-says] := (what-it-read-is-still-so v engine t past written saved ok-now right fits
+                                                             (by (l/rw [same]) (l/exact (readable-can-be-asked _ _ (by l/omega) _ (by l/omega) numbers newer readable)))))
+                    (l/if [back-2 (l/returns? v (txn/still-so? engine t))]
+                      [(l/have so-is := (so-says back-2))
+                       (l/obtain [so u is-2 _] := (l/returned back-2))
+                       (l/simp :only [is-2] :at [then-as-it-was so-is])
+                       (l/simp :at so-is)
+                       (l/obtain [ok-then same-2] := then-as-it-was)
+                       (l/have its-writes (= (assoc (if so (txn/user-writes (:writes t)) {}) (txn/client-key (:client t)) (txn/answer-bytes (:request t) so version))
+                                             (writes-of (outcome-of past version t)))
+                         :by [(l/simp [writes-of outcome-of new readable so-is])])
+                       (l/have done := (added u _ [ok-then (Eq/trans same-2 same)] its-writes))
+                       (l/simp [txn/apply! is again readable is-2])
+                       (l/exact done)]
+                      [(l/obtain [thrown u is-2] := (l/threw back-2))
+                       (l/simp :only [is-2] :at then-as-it-was)
+                       (l/simp [txn/apply! is again readable is-2])
+                       (l/exact (And/left then-as-it-was))])]
+                   [(l/have its-writes (= (assoc (if false (txn/user-writes (:writes t)) {}) (txn/client-key (:client t)) (txn/answer-bytes (:request t) false version))
+                                          (writes-of (outcome-of past version t)))
+                      :by [(l/simp :at readable) (l/simp [writes-of outcome-of new readable])])
+                    (l/have done := (added v _ first-now its-writes))
+                    (l/simp :at readable)
+                    (l/simp [txn/apply! is again readable])
+                    (l/exact done)])])]
+             [(l/obtain [thrown v is] := (l/threw back))
+              (l/simp :only [is] :at first-as-it-was)
+              (l/simp [txn/apply! is])
+              (l/exact (And/left first-as-it-was))])]})

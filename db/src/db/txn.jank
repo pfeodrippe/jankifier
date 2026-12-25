@@ -16,6 +16,7 @@
   A client that gets no answer asks again, with the same number. It is done once: the
   database also has a row for each client, with its last request and what became of it."
   (:require [db.engine :as engine]
+            [db.ranges :as ranges]
             [raft.bin :as bin]))
 
 ;; The rows of clients and those of the user's keys can't be confused.
@@ -51,16 +52,25 @@
   "Whether a transaction with the number `version` may have read the version `seen`. All
   nodes say the same, and each still knows then what was written after `seen`."
   [seen version]
-  (and (< seen version)
+  (and (<= 0 seen)
+       (< seen version)
        (>= seen (- (dec version) (engine/kept-versions)))))
+
+(defn no-key-changed?
+  "Whether none of `keys` was written after the version `seen`."
+  [engine keys seen]
+  (not-any? (fn [key] (engine/changed? engine (user-key key) seen)) keys))
+
+(defn no-range-changed?
+  "Whether no key of any of `ranges` was written after the version `seen`."
+  [engine ranges seen]
+  (not-any? (fn [[from end]] (ranges/changed-between? engine (user-key from) (end-key end) seen)) ranges))
 
 (defn still-so?
   "Whether nothing that `txn` has read was written since."
   [engine txn]
-  (let [seen (:seen txn)]
-    (and (not-any? (fn [key] (engine/changed? engine (user-key key) seen)) (:keys txn))
-         (not-any? (fn [[from end]] (engine/changed-between? engine (user-key from) (end-key end) seen))
-                   (:ranges txn)))))
+  (and (no-key-changed? engine (:keys txn) (:seen txn))
+       (no-range-changed? engine (:ranges txn) (:seen txn))))
 
 (defn user-writes [writes]
   (reduce (fn [m [key value]] (assoc m (user-key key) value)) {} writes))
@@ -80,10 +90,14 @@
   [engine key version]
   (engine/read! engine (user-key key) version))
 
+(defn in-users-words
+  "A part of the rows in the user's words: the keys without the letter that `user-key` adds."
+  [part]
+  {:found (mapv (fn [[key value]] [(subs key 1) value]) (:found part))
+   :next (when-let [next (:next part)] (subs next 1))})
+
 (defn scan!
   "Some keys from `from` on and before `end` (nil: all) with their values at `version`:
   {:found [[key value] ...] :next <the key to go on from, or nil when there are no more>}."
   [engine from end version]
-  (let [part (engine/scan! engine (user-key from) (end-key end) version)]
-    {:found (mapv (fn [[key value]] [(subs key 1) value]) (:found part))
-     :next (when (some? (:next part)) (subs (:next part) 1))}))
+  (in-users-words (ranges/scan! engine (user-key from) (end-key end) version)))

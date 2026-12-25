@@ -1,0 +1,119 @@
+(ns txn-run
+  "Transactions on a real disk, next to the plain functions that the theorems are about. Clients
+  read at old versions, ask twice, and the process dies: whatever was committed has read what
+  the plain map had right before it, and the node has that map."
+  (:require [db.engine :as engine]
+            [db.txn :as txn]
+            [db.proof.serializable :as serial]
+            [db.proof.transactions :as txns]))
+
+(cpp/raw "#include <cstdlib>
+extern \"C\" long db_txn_random(long n) { return (long)(arc4random_uniform((uint32_t)n)); }")
+
+(defn below [n] (cpp/db_txn_random n))
+(defn pick [xs] (nth xs (below (count xs))))
+
+(def keys-used (mapv (fn [i] (str "account/" i)) (range 60)))
+(def some-ranges [["account/2" "account/22"] ["account/5" nil] ["account/30" "account/31"] ["b" nil]])
+
+(defn scan-all [e from end version]
+  (loop [from from found []]
+    (let [part (txn/scan! e from end version)
+          found (into found (:found part))]
+      (if (:next part) (recur (:next part) found) found))))
+
+(defn what-it-reads
+  "What a client reads at the version `seen`: {:keys {key value} :ranges {[from end] entries}}."
+  [e seen]
+  {:keys (into {} (map (fn [key] [key (txn/read! e key seen)]) (repeatedly (below 3) (fn [] (pick keys-used)))))
+   :ranges (into {} (map (fn [[from end]] [[from end] (scan-all e from end seen)])
+                         (if (zero? (below 4)) [(pick some-ranges)] [])))})
+
+(defn plain-range [plain from end]
+  (vec (sort (filter (fn [[key _]] (and (not (neg? (compare key from))) (engine/before-key? key end))) plain))))
+
+(defn reads-the-same?
+  "Whether the plain map has what a client has read."
+  [plain has-read]
+  (and (every? (fn [[key value]] (= value (get plain key))) (:keys has-read))
+       (every? (fn [[[from end] entries]] (= entries (plain-range plain from end))) (:ranges has-read))))
+
+(defn a-transaction
+  "What `client` asks for: a new request most of the time, or the last one again."
+  [client number seen has-read]
+  {:client client :request number :seen seen
+   :keys (vec (keys (:keys has-read))) :ranges (vec (keys (:ranges has-read)))
+   :writes (into {} (map (fn [_] [(pick keys-used) (if (zero? (below 6)) "" (str client "-" number "-" (below 1000)))])
+                         (range (below 4))))})
+
+(defn differences [e past version]
+  (let [plain (serial/database past version)]
+    (concat (for [key keys-used
+                  :let [got (txn/read! e key version)]
+                  :when (not= got (get plain key))]
+              [:read key version got])
+            (for [[from end] some-ranges
+                  :let [got (scan-all e from end version)]
+                  :when (not= got (plain-range plain from end))]
+              [:scan from end version]))))
+
+(defn again-from-the-log
+  "The process dies, and the next one does what is missing."
+  [dir log]
+  (let [e (engine/open! dir)
+        at (engine/applied e)]
+    (doseq [c log :when (> (:version c) at)]
+      (txn/apply! e (:version c) (:txn c)))
+    e))
+
+(defn run-of [dir steps]
+  (loop [version 1 e (engine/open! dir) log [] past [] last-of {} seen-of {} wrong [] tally {:committed 0 :refused 0 :again 0 :opened 0}]
+    (if (or (> version steps) (seq wrong))
+      {:wrong (vec (take 3 wrong)) :tally tally :oldest (engine/oldest e)}
+      (let [client (pick ["ann" "bob" "cid"])
+            seen (max (engine/oldest e) (get seen-of client (dec version)))
+            has-read (what-it-reads e seen)
+            [number again] (get last-of client [0 nil])
+            again? (and again (zero? (below 8)))
+            t (if again? again (a-transaction client (inc number) seen has-read))
+            before (serial/database past version)
+            outcome (txns/outcome-of past version t)
+            command {:version version :txn t}
+            past (conj past outcome)
+            log (conj log command)]
+        (txn/apply! e version t)
+        (let [answer (txn/last-answer e client)
+              wrong (cond
+                      (and (:new? outcome) (not= (:version answer) (if (:committed? outcome) version 0))) [[:answer version answer outcome]]
+                      (and again? (:new? outcome)) [[:done-twice version]]
+                      (and (:committed? outcome) (not (reads-the-same? before has-read))) [[:not-serializable version t has-read]]
+                      :else [])
+              dies? (zero? (below 60))
+              e (cond dies? (again-from-the-log dir log)
+                      (zero? (below 25)) (do (engine/flush! e) e)
+                      :else (do (engine/tidy! e) e))
+              tally (cond-> (update tally (cond again? :again (:committed? outcome) :committed :else :refused) inc)
+                      dies? (update :opened inc))]
+          (recur (inc version) e log past
+                 (assoc last-of client [(:request t) t])
+                 ;; Some clients go on from the newest version, others from an older one.
+                 (if (zero? (below 3)) (dissoc seen-of client) (assoc seen-of client (max 0 (- version (below (pick [6 6 60]))))))
+                 (into wrong (when (or dies? (zero? (mod version 50))) (differences e past (max (engine/oldest e) (- version (below 20))))))
+                 tally))))))
+
+(defn next-to-the-plain-model
+  "`steps` commands of three clients, with small limits: a transaction may read 30 versions
+  back, and memory is full after a few."
+  [steps]
+  (let [kept engine/kept-versions
+        full engine/max-recent]
+    (alter-var-root #'engine/kept-versions (constantly (constantly 30)))
+    (alter-var-root #'engine/max-recent (constantly (constantly 3000)))
+    (try
+      (let [r (run-of (str "/tmp/jank-db-txn-" (below 1000000000)) steps)]
+        {:wrong (:wrong r)
+         :each-kind? (every? (fn [[_ n]] (pos? n)) (:tally r))
+         :left-out? (pos? (:oldest r))})
+      (finally
+        (alter-var-root #'engine/kept-versions (constantly kept))
+        (alter-var-root #'engine/max-recent (constantly full))))))

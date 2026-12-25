@@ -1,0 +1,539 @@
+;; What one node has of the log's commands, for those who use it.
+(ns db.proof.database
+  "A node that did the commands of a log answers as the plain map of
+  `db.proof.serializable/database` does: each read, each scan, and also after a crash. The
+  theorems call `db.txn`, which nodes run, on a disk that can fail at any call."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [db.engine :as engine]
+            [db.ranges :as ranges]
+            [db.txn :as txn]
+            [raft.durable :as durable]
+            [db.proof.disk :as disk :refer [Disk Fate]]
+            [db.proof.flushing :as flushing]
+            [db.proof.history :as history :refer [Transaction]]
+            [db.proof.opening :as opening]
+            [db.proof.ranges :as in-ranges :refer [Scan]]
+            [db.proof.reading :as pg :refer [Run FileState State Merge KeptBlocks Engine]]
+            [db.proof.rows :as pr :refer [Row]]
+            [db.proof.serializable :as serial]
+            [db.proof.transactions :as txns :refer [Txn Command Outcome]]
+            [db.proof.writing :as writing]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.ne :as Ne]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.string :as String]))
+
+;; ---------------------------------------------------------------------------
+;; The rows of a node, and the plain map
+;; ---------------------------------------------------------------------------
+
+(l/defschema txn/read! [[engine Engine] [key :string] [version :i64]] [:maybe :string])
+(l/defschema txn/scan! [[engine Engine] [from :string] [end [:maybe :string]] [version :i64]] Scan)
+
+(l/deflemma a-users-row
+  "A command gives a user's key the value that its transaction writes, when it is committed."
+  [[o Outcome] [key :string] [value :string]]
+  (l/given [once (writing/each-key-once? (:writes (:txn o)))
+            both (l/=> (= (:committed? o) true) (= (:new? o) true))]
+    (l/iff (l/in? [(txn/user-key key) value] (txns/writes-of o))
+           (and (= (:committed? o) true) (l/in? [key value] (:writes (:txn o))))))
+  {:proof [(l/have never (l/forall [client :string] (not= (txn/client-key client) (txn/user-key key))) := (fn [client] (txns/no-client-is-a-key client key)))
+           (l/have never-2 := (fn [client] (Ne/symm (never client))))
+           (l/if [new (= (:new? o) true)]
+             [(l/rw [(txns/what-a-new-one-writes o once new)])
+              (l/if [yes (= (:committed? o) true)]
+                [(l/simp [txns/users-part yes txns/another-user-key never never-2])]
+                [(l/simp :at yes)
+                 (l/simp [txns/users-part yes never never-2])])]
+             [(l/have no (not= (:committed? o) true) := (fn [yes] (new (both yes))))
+              (l/simp :at new)
+              (l/simp [txns/writes-of new no])])]})
+
+(l/deflemma after-its-writes
+  [[m [:map :string :string]] [writes [:map :string :string]] [key :string] [value :string]]
+  (l/given [once (writing/each-key-once? writes)]
+    (l/iff (= (get (history/after-writes m writes) key) (l/some-val value))
+           (or (and (l/in? [key value] writes) (not= value ""))
+               (and (l/forall [other :string] (not (l/in? [key other] writes))) (= (get m key) (l/some-val value))))))
+  {:proof [(l/rw [(history/after-the-writes m writes key value once)])
+           (l/simp)
+           l/grind]})
+
+(l/deflemma the-same-after-one-more
+  [[o Outcome] [rows [:map :string :string]] [plain [:map :string :string]] [key :string]]
+  (l/given [once (writing/each-key-once? (:writes (:txn o)))
+            both (l/=> (= (:committed? o) true) (= (:new? o) true))
+            same (l/forall [value :string] (l/iff (= (get rows (txn/user-key key)) (l/some-val value)) (= (get plain key) (l/some-val value))))]
+    (l/forall [value :string]
+      (l/iff (= (get (history/after-writes rows (txns/writes-of o)) (txn/user-key key)) (l/some-val value))
+             (= (get (if (:committed? o) (history/after-writes plain (:writes (:txn o))) plain) key) (l/some-val value)))))
+  {:proof [(l/intro value)
+           (l/have one-row := (fn [value] (a-users-row o key value once both)))
+           (l/rw [(after-its-writes rows _ (txn/user-key key) value (txns/each-key-is-written-once o once)) (same value)])
+           (l/simp :only [one-row])
+           (l/if [yes (= (:committed? o) true)]
+             [(l/simp :only [yes])
+              (l/simp [(after-its-writes plain _ key value once)])]
+             [(l/simp [yes])])]})
+
+(l/deflemma has-the-same-value
+  "The row of a user's key has what the plain map has at that key."
+  [[past [:vec Outcome]] [rows [:map :string :string]] [plain [:map :string :string]] [key :string] [version :i64]]
+  (l/given [right (txns/right-past? past)
+            same (l/forall [value :string] (l/iff (= (get rows (txn/user-key key)) (l/some-val value)) (= (get plain key) (l/some-val value))))]
+    (l/forall [value :string]
+      (l/iff (= (get (history/map-from rows (txns/history-of past) version) (txn/user-key key)) (l/some-val value))
+             (= (get (serial/database-from plain past version) key) (l/some-val value)))))
+  {:proof [(l/induction past :generalizing [rows plain] :ih ih
+             [] [(l/simp [txns/history-of history/map-from serial/database-from])
+                 (l/exact same)]
+             [o & more]
+             [(l/obtain [[once _] both _] := (right o List/first-is-in))
+              (l/have right-too := (fn [x in] (right x (List/in-rest _ in))))
+              (l/have one-more := (the-same-after-one-more o rows plain key once both same))
+              (l/if [early (<= (:version o) version)]
+                [(l/have all := (ih _ _ right-too one-more))
+                 (l/simp [txns/history-of history/map-from serial/database-from] :at all)
+                 (l/simp [txns/history-of history/map-from serial/database-from early])
+                 (l/exact all)]
+                [(l/have all := (ih _ _ right-too same))
+                 (l/simp [txns/history-of history/map-from serial/database-from] :at all)
+                 (l/simp [txns/history-of history/map-from serial/database-from early])
+                 (l/exact all)])])]})
+
+;; ---------------------------------------------------------------------------
+;; A node that did a log
+;; ---------------------------------------------------------------------------
+
+(l/defprop did-the-log?
+  "Whether the engine has what the commands of `log` did, all of them and nothing else."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (and (serial/right-log? log)
+       (history/has-the-history? w engine written saved (txns/history-of (txns/outcomes log)))))
+
+(l/deflemma the-past-is-still-there
+  [[log [:vec Command]] [past [:vec Outcome]] [o Outcome]]
+  (l/given [in (l/in? o past)]
+    (l/in? o (txns/outcomes-after past log)))
+  {:proof [(l/induction log :generalizing [past] :ih ih
+             [] [(l/simp [txns/outcomes-after])
+                 (l/exact in)]
+             [c & more]
+             [(l/have further := (ih (conj past (txns/outcome-of past (:version c) (:txn c))) (Iff/mpr List/mem-append (Or/inl in))))
+              (l/simp [txns/outcomes-after] :at [further ⊢])
+              (l/exact further)])]})
+
+(l/deflemma each-command-has-an-outcome
+  [[log [:vec Command]] [past [:vec Outcome]] [c Command]]
+  (l/given [in (l/in? c log)]
+    (l/exists [o :in (txns/outcomes-after past log)] (= (:version o) (:version c))))
+  {:proof [(l/induction log :generalizing [past] :ih ih
+             [] [(l/simp :at in)]
+             [d & more]
+             [(l/have unfolded (= (txns/outcomes-after past (cons d more))
+                                  (txns/outcomes-after (conj past (txns/outcome-of past (:version d) (:txn d))) more)) := l/rfl)
+              (l/rw [unfolded])
+              (l/rcases (Iff/mp List/mem-cons in) [is there])
+              [(l/subst is)
+               (l/exact [(txns/outcome-of past (:version c) (:txn c))
+                         (the-past-is-still-there more _ _ (Iff/mpr List/mem-append (Or/inr (Iff/mpr List/mem-singleton l/rfl))))
+                         l/rfl])]
+              [(l/exact (ih _ there))]])]})
+
+(l/deflemma no-command-is-newer
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]] [c Command]]
+  (l/given [did (did-the-log? w engine written saved log)
+            in (l/in? c log)]
+    (<= (:version c) (:applied (l/deref-in w (:state engine)))))
+  {:proof [(l/obtain [_ [_ _ _ _ applied _ _ _]] := did)
+           (l/obtain [o there is] := (each-command-has-an-outcome log [] c in))
+           (l/have most := (applied {:version (:version o) :writes (txns/writes-of o)} (Iff/mpr List/mem-map [o there l/rfl])))
+           (l/rw [(<- is)])
+           (l/exact most)]})
+
+(l/deflemma right-with-one-more
+  [[log [:vec Command]] [version :i64] [t Txn]]
+  (l/given [right (serial/right-log? log)
+            fits (txns/right-txn? t)
+            real (< 0 version)
+            newest (l/forall [c :in log] (< (:version c) version))]
+    (serial/right-log? (conj log {:version version :txn t})))
+  {:proof [(l/obtain [ordered each] := right)
+           (l/constructor)
+           [(l/apply (Iff/mpr List/pairwise-append))
+            (l/exact [ordered (by l/simp) (fn [c in d there] (by (l/rw [(Iff/mp List/mem-singleton there)]) (l/exact (newest c in))))])]
+           [(l/intro c in)
+            (l/rcases (Iff/mp List/mem-append in) [old last])
+            [(l/exact (each c old))]
+            [(l/rw [(Iff/mp List/mem-singleton last)])
+             (l/exact [real (by l/omega) fits])]]]})
+
+(l/defthm it-does-a-command
+  "`apply!` does the next command of the log. When the disk fails it throws, and the node is
+  still one that did the log so far."
+  [[w :world] [engine Engine] [version :i64] [t Txn]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (did-the-log? w engine written saved log)
+            fits (txns/right-txn? t)
+            next (< (:applied (l/deref-in w (:state engine))) version)]
+    (and (l/=> (l/returns? w (txn/apply! engine version t))
+               (did-the-log? (l/after w (txn/apply! engine version t)) engine written saved
+                             (conj log {:version version :txn t})))
+         (l/=> (not (l/returns? w (txn/apply! engine version t)))
+               (did-the-log? (l/after w (txn/apply! engine version t)) engine written saved log))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have older := (fn [c in] (no-command-is-newer w engine written saved log c did in)))
+           (l/obtain [right ok] := did)
+           (l/obtain [right-past _] := (serial/right-outcomes log right))
+           (l/obtain [done not-done] := (txns/a-command-is-done w engine version (by l/omega) t _ written saved ok right-past fits next))
+           (l/have right-now := (And/left ok))
+           (l/obtain [_ _ _ _ _ _ _ [_ from-0 behind _] _] := right-now)
+           (l/refine [(fn [back] [(right-with-one-more log version (by l/omega) t right fits (by l/omega) (fn [c in] (by (l/have o := (older c in)) l/omega))) ?_])
+                      (fn [back] [right (not-done back)])])
+           (l/have now := (done back))
+           (l/simp [txns/outcomes txns/outcomes-after] :at [now ⊢])
+           (l/exact now)]})
+
+(l/defthm a-read-is-of-the-database
+  "`read!` gives the value of `key` in the plain database at `version`, or it throws. The node
+  is one that did the same log afterwards, so all of this holds of the next call, too."
+  [[w :world] [engine Engine] [key :string] [version :i64]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (did-the-log? w engine written saved log)]
+    (and (did-the-log? (l/after w (txn/read! engine key version)) engine written saved log)
+         (l/=> (l/returns? w (txn/read! engine key version))
+               (= (l/result w (txn/read! engine key version)) (get (serial/database (txns/outcomes log) version) key)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [right ok] := did)
+           (l/obtain [right-past _] := (serial/right-outcomes log right))
+           (l/simp :only [txn/read!])
+           (l/refine [[right (history/a-read-keeps-it w engine (txn/user-key key) version (by l/omega) written saved _ ok)] (fn [back] ?_)])
+           (l/rw [(history/a-read-is-a-lookup w engine (txn/user-key key) version (by l/omega) written saved _ ok back)])
+           (l/apply history/same-if-same-some)
+           (l/intro value)
+           (l/exact (has-the-same-value _ {} {} key version (by l/omega) right-past (by l/simp) value))]})
+
+(l/deflemma its-own-key [[key :string]]
+  (= (subs (txn/user-key key) 1) key)
+  {:proof [(l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs txn/user-key String/toList-append])
+           (l/exact (List/take-all (Nat/le-of-eq String/length-toList)))]})
+
+(l/deflemma nothing-or-a-first-one [[chars [:vec :char]]]
+  (or (= chars []) (l/exists [c :char more [:vec :char]] (= chars (cons c more))))
+  {:proof [(l/cases chars
+             []         [(l/simp)]
+             [c & more] [(l/simp)])]})
+
+(l/deflean below-in-numbers "Char.lt_def")
+(l/deflean numbers-below "UInt32.lt_iff_toNat_lt")
+(l/deflean up-to-in-numbers "Char.le_def")
+(l/deflean numbers-up-to "UInt32.le_iff_toNat_le")
+(l/deflean same-number-same-character "Char.toNat_inj")
+
+(l/deflemma only-users-keys-are-there
+  "All rows of a user's range are of users' keys."
+  [[row-key :string] [from :string]]
+  (l/given [behind (not= (engine/before-key? row-key (txn/user-key from)) true)
+            before (= (engine/before-key? row-key "l") true)]
+    (l/exists [key :string] (= row-key (txn/user-key key))))
+  {:proof [(l/simp [engine/before-key? txn/user-key] :at [behind before])
+           (l/rw [(<- in-ranges/characters-decide) String/toList-append] :at behind)
+           (l/rw [(<- in-ranges/characters-decide)] :at before)
+           (l/rcases (nothing-or-a-first-one (vec row-key)) [none [c [more is]]])
+           [(l/simp [none] :at behind)]
+           [(l/simp [is txns/first-characters-decide] :at [behind before])
+            (l/have its-k (= c \k)
+              :by [(l/apply (Iff/forward same-number-same-character))
+                   (l/have low := (Iff/mp numbers-up-to (Iff/mp up-to-in-numbers (And/left behind))))
+                   (l/have high := (Iff/mp numbers-below (Iff/mp below-in-numbers before)))
+                   (l/simp :at [low high ⊢])
+                   l/omega])
+            (l/refine [(disk/text-of more) ?_])
+            (l/apply (Iff/forward String/same-chars-same-string))
+            (l/simp [is its-k txn/user-key String/toList-append])]]})
+
+(l/defschema txn/in-users-words [[part Scan]] Scan)
+
+(l/deflean before-both "Std.lt_trans")
+(l/deflean not-behind-then "Std.not_gt_of_lt")
+
+(l/deflemma before-the-users-end [[key :string] [end [:maybe :string]]]
+  (and (= (engine/before-key? (txn/user-key key) (l/some-val (txn/end-key end))) (engine/before-key? key end))
+       (l/=> (= (engine/before-key? key (l/some-val (txn/end-key end))) true)
+             (= (engine/before-key? key "l") true)))
+  {:proof [(l/obtain [below _] := (txns/before-another-letter key key))
+           (l/simp :at below)
+           (l/rcases (Option/nothing-or-something end) [nothing [e something]])
+           [(l/simp [engine/before-key? txn/end-key txn/user-key nothing below])]
+           [(l/have same := (txns/behind-the-same-letter "k" key e))
+            (l/obtain [e-below _] := (txns/before-another-letter e e))
+            (l/simp :at [same e-below])
+            (l/simp [engine/before-key? txn/end-key txn/user-key something same])
+            (l/intro before)
+            (l/exact (before-both before e-below))]]})
+
+(l/deflemma a-row-of-a-range
+  "The rows of a user's range are of users' keys, also when it ends before a `next`."
+  [[row-key :string] [from :string] [end [:maybe :string]] [next [:maybe :string]]]
+  (l/given [before-next (l/forall [n :string] (l/=> (= next (l/some-val n)) (= (engine/before-key? n (l/some-val (txn/end-key end))) true)))
+            inside (= (ranges/in-range? row-key (txn/user-key from) (if (some? next) next (l/some-val (txn/end-key end)))) true)]
+    (l/exists [key :string] (= row-key (txn/user-key key))))
+  {:proof [(l/simp [ranges/in-range?] :at inside)
+           (l/obtain [behind before] := inside)
+           (l/apply (only-users-keys-are-there row-key from (by (l/simp [engine/before-key?]) (l/exact behind))))
+           (l/rcases (Option/nothing-or-something next) [nothing [n something]])
+           [(l/simp [nothing] :at before)
+            (l/exact ((And/right (before-the-users-end row-key end)) before))]
+           [(l/have n-before := ((And/right (before-the-users-end n end)) (before-next n something)))
+            (l/simp [something engine/before-key?] :at [before n-before])
+            (l/simp [engine/before-key?])
+            (l/exact (before-both before n-before))]]})
+
+(l/deflemma a-scan-of-the-users-keys
+  "A scan of the rows shows the user's range in the user's words."
+  [[scan Scan] [rows [:map :string :string]] [plain [:map :string :string]] [from :string] [end [:maybe :string]]]
+  (l/given [shown (in-ranges/shows-the-range? scan (fn [row-key] (get rows row-key)) (txn/user-key from) (l/some-val (txn/end-key end)))
+            same (l/forall [key :string value :string]
+                   (l/iff (= (get rows (txn/user-key key)) (l/some-val value)) (= (get plain key) (l/some-val value))))]
+    (in-ranges/shows-the-range? (txn/in-users-words scan) (fn [key] (get plain key)) from end))
+  {:proof [(l/obtain [ordered found next-is] := shown)
+           (l/have users-key (l/forall [row-key :string value :string]
+                               (l/=> (l/in? [row-key value] (:found scan)) (l/exists [key :string] (= row-key (txn/user-key key)))))
+             := (fn [row-key value in] (a-row-of-a-range row-key from end (:next scan) (fn [n is] (And/right (next-is n is))) (And/left (Iff/mp (found row-key value) in)))))
+           (l/have shown-keys (l/forall [key :string value :string]
+                                (l/iff (l/in? [key value] (:found (txn/in-users-words scan))) (l/in? [(txn/user-key key) value] (:found scan))))
+             :by [(l/intro key value)
+                  (l/simp [txn/in-users-words])
+                  (l/constructor)
+                  [(l/intro [row-key [in is]])
+                   (l/obtain [own row-is] := (users-key row-key value in))
+                   (l/subst row-is)
+                   (l/rw [its-own-key] :at is)
+                   (l/subst is)
+                   (l/exact in)]
+                  [(l/intro in)
+                   (l/exact [_ in (its-own-key key)])]])
+           (l/refine [?_ (fn [key value] ?_) (fn [n is] ?_)])
+           [(l/simp :only [txn/in-users-words])
+            (l/apply (Iff/mpr txns/pairs-of-a-map))
+            (l/refine (flushing/pairs-of-these-that-are-more ?_ ordered))
+            (l/intro a b a-in b-in less)
+            (l/obtain [a-row a-value] := a)
+            (l/obtain [b-row b-value] := b)
+            (l/obtain [a-key a-is] := (users-key a-row a-value a-in))
+            (l/obtain [b-key b-is] := (users-key b-row b-value b-in))
+            (l/simp :only [a-is b-is] :at less)
+            (l/simp :only [a-is b-is its-own-key])
+            (l/exact (Iff/mp (txns/behind-the-same-letter "k" a-key b-key) less))]
+           [(l/rw [shown-keys (found (txn/user-key key) value)])
+            (l/simp :only [same])
+            (l/rcases (Option/nothing-or-something (:next scan)) [nothing [n something]])
+            [(l/simp [txn/in-users-words nothing txns/a-users-range])]
+            [(l/obtain [behind before] := (next-is n something))
+             (l/obtain [own n-is] := (only-users-keys-are-there n from (by (l/simp :at behind) (l/simp [engine/before-key?]) (l/exact (not-behind-then behind))) ((And/right (before-the-users-end n end)) before)))
+             (l/subst n-is)
+             (l/have in-it := (txns/a-users-range key from (l/some-val own)))
+             (l/simp [txn/end-key] :at in-it)
+             (l/simp [txn/in-users-words something its-own-key in-it])]]
+           [(l/rcases (Option/nothing-or-something (:next scan)) [nothing [n something]])
+            [(l/simp [txn/in-users-words nothing] :at is)]
+            [(l/obtain [behind before] := (next-is n something))
+             (l/obtain [own n-is] := (only-users-keys-are-there n from (by (l/simp :at behind) (l/simp [engine/before-key?]) (l/exact (not-behind-then behind))) ((And/right (before-the-users-end n end)) before)))
+             (l/subst n-is)
+             (l/simp [txn/in-users-words something its-own-key] :at is)
+             (l/subst is)
+             (l/rw [(And/left (before-the-users-end own end))] :at before)
+             (l/exact [(Iff/mp (txns/behind-the-same-letter "k" from own) behind) before])]]]})
+
+(l/defthm a-scan-is-of-the-database
+  "`scan!` gives what the plain database has in the range at `version`, in order, up to the key
+  from which to go on; or it throws."
+  [[w :world] [engine Engine] [from :string] [end [:maybe :string]] [version :i64]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (did-the-log? w engine written saved log)]
+    (and (did-the-log? (l/after w (txn/scan! engine from end version)) engine written saved log)
+         (l/=> (l/returns? w (txn/scan! engine from end version))
+               (in-ranges/shows-the-range? (l/result w (txn/scan! engine from end version))
+                                           (fn [key] (get (serial/database (txns/outcomes log) version) key)) from end))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [right ok] := did)
+           (l/obtain [right-past _] := (serial/right-outcomes log right))
+           (l/have kept := (in-ranges/a-scan-keeps-it w engine (txn/user-key from) (l/some-val (txn/end-key end)) version (by l/omega) written saved _ ok))
+           (l/have shows := (in-ranges/a-scan-is-a-part-of-the-map w engine (txn/user-key from) (l/some-val (txn/end-key end)) version (by l/omega) written saved _ ok))
+           (l/if [back (l/returns? w (ranges/scan! engine (txn/user-key from) (l/some-val (txn/end-key end)) version))]
+             [(l/have shown := (shows back))
+              (l/obtain [part v is _] := (l/returned back))
+              (l/simp :only [is] :at [kept shown])
+              (l/simp :at shown)
+              (l/simp [txn/scan! is])
+              (l/exact [[right kept]
+                        (a-scan-of-the-users-keys part _ _ from end shown
+                          (fn [key value] (has-the-same-value _ {} {} key version (by l/omega) right-past (by l/simp) value)))])]
+             [(l/obtain [thrown v is] := (l/threw back))
+              (l/simp :only [is] :at kept)
+              (l/simp [txn/scan! is])
+              (l/exact [right kept])])]})
+
+(l/defspec commands-up-to
+  "The commands of `log` up to `version`."
+  [[log [:vec Command]] [version :i64]] [:vec Command]
+  (filterv (fn [c] (<= (:version c) version)) log))
+
+(l/deflemma later-ones-are-left-out
+  [[log [:vec Command]] [past [:vec Outcome]] [version :i64]]
+  (l/given [later (l/forall [c :in log] (< version (:version c)))]
+    (= (history/up-to (txns/history-of (txns/outcomes-after past log)) version)
+       (history/up-to (txns/history-of past) version)))
+  {:proof [(l/induction log :generalizing [past] :ih ih
+             [] [(l/simp [txns/outcomes-after])]
+             [c & more]
+             [(l/have unfolded (= (txns/outcomes-after past (cons c more))
+                                  (txns/outcomes-after (conj past (txns/outcome-of past (:version c) (:txn c))) more)) := l/rfl)
+              (l/have this-one := (later c List/first-is-in))
+              (l/rw [unfolded (ih _ (fn [d in] (later d (List/in-rest _ in))))])
+              (l/simp [history/up-to txns/history-of txns/outcome-of])
+              l/omega])]})
+
+(l/deflemma a-part-of-the-log-says-the-same
+  [[log [:vec Command]] [past [:vec Outcome]] [version :i64]]
+  (l/given [ordered (serial/numbers-go-up? log)
+            before (l/forall [o :in past] (<= (:version o) version))]
+    (= (history/up-to (txns/history-of (txns/outcomes-after past log)) version)
+       (txns/history-of (txns/outcomes-after past (commands-up-to log version)))))
+  {:proof [(l/induction log :generalizing [past] :ih ih
+             [] [(l/simp [txns/outcomes-after commands-up-to])
+                 (l/exact (history/all-up-to _ version (by l/omega) (by (l/simp [txns/history-of]) (l/exact before))))]
+             [c & more]
+             [(l/obtain [first-is-older rest-ordered] := (Iff/mp List/pairwise-cons ordered))
+              (l/if [early (<= (:version c) version)]
+                [(l/have kept (= (commands-up-to (cons c more) version) (cons c (commands-up-to more version))) :by [(l/simp [commands-up-to early])])
+                 (l/have still-before (l/forall [o :in (conj past (txns/outcome-of past (:version c) (:txn c)))] (<= (:version o) version))
+                   :by [(l/intro o in)
+                        (l/rcases (Iff/mp List/mem-append in) [old last])
+                        [(l/exact (before o old))]
+                        [(l/rw [(Iff/mp List/mem-singleton last)])
+                         (l/exact early)]])
+                 (l/rw [kept])
+                 (l/exact (ih _ rest-ordered still-before))]
+                [(l/have later (l/forall [d :in (cons c more)] (< version (:version d)))
+                   :by [(l/intro d in)
+                        (l/rcases (Iff/mp List/mem-cons in) [is there])
+                        [(l/subst is) l/omega]
+                        [(l/have newer := (first-is-older d there)) l/omega]])
+                 (l/have none (= (commands-up-to (cons c more) version) [])
+                   :by [(l/simp :only [commands-up-to List/filter-eq-nil-iff])
+                        (l/intro d in)
+                        (l/have newer := (later d in))
+                        (l/simp)
+                        l/omega])
+                 (l/rw [(later-ones-are-left-out _ past version (by l/omega) later) none])
+                 (l/exact (history/all-up-to _ version (by l/omega) (by (l/simp [txns/history-of]) (l/exact before))))])])]})
+
+(l/deflemma a-part-of-a-right-log
+  [[log [:vec Command]] [version :i64]]
+  (l/given [right (serial/right-log? log)]
+    (serial/right-log? (commands-up-to log version)))
+  {:proof [(l/obtain [ordered each] := right)
+           (l/exact [(List/pairwise-sublist List/filter-sublist ordered)
+                     (fn [c in] (each c (And/left (Iff/mp List/mem-filter in))))])]})
+
+(l/defthm after-a-crash
+  "A process that did the log stopped anywhere, by itself or by a power loss. When the next one
+  opens the same directory, its engine did the log up to a command that isn't before
+  `(flushed engine)`. From there on it does the commands that are missing."
+  [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (did-the-log? w engine written saved log)
+            crash (opening/after-a-crash? (l/deref-in w disk/disk) (l/deref-in v disk/disk))
+            opened (l/returns? v (engine/open! (:dir engine)))]
+    (l/exists [another Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+      (and (= (l/result v (engine/open! (:dir engine))) another)
+           (<= (:flushed (l/deref-in w (:state engine))) (:applied (l/deref-in (l/after v (engine/open! (:dir engine))) (:state another))))
+           (did-the-log? (l/after v (engine/open! (:dir engine))) another has now
+                         (commands-up-to log (:applied (l/deref-in (l/after v (engine/open! (:dir engine))) (:state another))))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [right ok] := did)
+           (l/obtain [another has now is not-less has-it] := (history/after-a-crash w v engine written saved _ ok crash opened))
+           (l/have right-then := (And/left has-it))
+           (l/obtain [_ _ _ _ _ _ _ [_ from-0 behind at-most _] _] := right-then)
+           (l/refine [another has now is not-less (a-part-of-a-right-log _ _ (by l/omega) right) ?_])
+           (l/simp :only [txns/outcomes] :at [has-it ⊢])
+           (l/rw [(<- (a-part-of-the-log-says-the-same log [] _ (by l/omega) (And/left right) (by l/simp)))])
+           (l/exact has-it)]})
+
+(l/defthm it-begins-with-nothing
+  "The engine of an empty directory did the empty log."
+  [[w :world] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [no-files (and (= (disk/names (:files (l/deref-in w disk/disk))) []) (= (disk/synced-names (:files (l/deref-in w disk/disk))) []) (= (:seen (l/deref-in w disk/disk)) []))
+            its-dir (= (:dir (l/deref-in w disk/disk)) dir)
+            its-parent (= (durable/parent-dir (engine/files-path dir)) dir)
+            opened (l/returns? w (engine/open! dir))]
+    (l/exists [engine Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+      (and (= (l/result w (engine/open! dir)) engine)
+           (did-the-log? (l/after w (engine/open! dir)) engine has now []))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have on-disk := (history/a-new-directory _ dir written no-files its-dir its-parent))
+           (l/obtain [now _ back] := (history/opening-gives-the-history w dir written _ [] 0 (by l/omega) on-disk))
+           (l/obtain [engine has is _ _ _ has-it] := (back opened))
+           (l/simp [history/up-to] :at has-it)
+           (l/exact [engine has now is (by (l/simp [serial/right-log? serial/numbers-go-up?]))
+                     (by (l/simp [txns/outcomes txns/outcomes-after txns/history-of]) (l/exact has-it))])]})
+
+(l/defthm tidying-changes-nothing
+  "Wherever `tidy!` stops, flushing and merging, the node is one that did the same log."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (did-the-log? w engine written saved log)
+            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)]
+    (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+      (did-the-log? (l/after w (engine/tidy! engine)) engine has now log)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [right ok] := did)
+           (l/obtain [has now still _ _] := (history/tidying-keeps-it w engine written saved _ ok room))
+           (l/exact [has now right still])]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that the theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant reads-are-not-checked
+  "Two clients that have read the same balance both write a new one."
+  txn/apply!
+  {(and (readable? (:seen txn) version) (still-so? engine txn)) (readable? (:seen txn) version)}
+  {:noticed-by [it-does-a-command]})
+
+(l/defmutant ranges-are-not-checked
+  "A new key in a range that the transaction has read goes unnoticed."
+  txn/still-so?
+  {(no-range-changed? engine (:ranges txn) (:seen txn)) true}
+  {:noticed-by [it-does-a-command]})
+
+(l/defmutant a-request-is-done-twice
+  "A client that asks again gets its request done again."
+  txn/apply!
+  {(<= (:request txn) (:request (last-answer engine (:client txn)))) (< (:request txn) (:request (last-answer engine (:client txn))))}
+  {:noticed-by [it-does-a-command]})
+
+(l/defmutant a-refused-one-writes
+  "What a refused transaction wanted to write is there anyway."
+  txn/apply!
+  {(if ok (user-writes (:writes txn)) {}) (user-writes (:writes txn))}
+  {:noticed-by [it-does-a-command]})
+
+(l/defmutant a-client-is-a-key
+  "The answers of the client \"a\" are what the user's key \"a\" has."
+  txn/client-key
+  {(str "c" client) (str "k" client)}
+  {:noticed-by [a-read-is-of-the-database]})
+
+(l/defmutant a-scan-shows-the-rows-keys
+  "The keys have the letter that only the rows have."
+  txn/in-users-words
+  {(subs key 1) key}
+  {:noticed-by [a-scan-is-of-the-database]})

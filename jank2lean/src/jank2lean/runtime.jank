@@ -224,7 +224,9 @@
           (get (deref cpp-fn-models) short)))))
 
 (defonce spec-registry (atom {}))
-(declare lemma-registry binder-type lean-ident lemma-lean-name)
+;; Lean's short name -> the names of the propositions and specs that have it.
+(defonce specs-of-a-name (atom {}))
+(declare lemma-registry binder-type lean-ident lemma-lean-name lean-qualified-name)
 
 (defn proof-var-kind
   "`:lemma` for a var defined by deflemma/defthm, `:spec` for defprop/defspec."
@@ -257,8 +259,13 @@
   (when-let [v (proof-var-of s (:ns env) :spec)]
     (get (deref spec-registry) (subs (str v) 2))))
 
-(defn spec-lean-name [sp]
-  (lean-ident (name (symbol (:name sp)))))
+(defn spec-lean-name
+  "Lean's name of a defprop/defspec: the short one, unless another namespace has it, too."
+  [sp]
+  (let [short (lean-ident (name (symbol (:name sp))))]
+    (if (> (count (get (deref specs-of-a-name) short)) 1)
+      (lean-qualified-name (:name sp))
+      short)))
 
 (defn spec-type [sp env]
   (if (= (:ret sp) "Prop") "Prop" (binder-type (:ret sp) env)))
@@ -11192,6 +11199,21 @@
              ")"))
     :else code))
 
+(defn ir-nil-node? [e]
+  (or (nil? e)
+      (and (map? e) (= (get e "kind") "primitive_literal") (nil? (get e "data")))))
+
+(defn ir-maybe-with-nil?
+  "Whether an `if` with a branch of the type `ty` gives a value that may be nil when its other
+  branch is nil: not when the type has a nil itself, or when `env` says what is wanted."
+  [ty env]
+  (and ty
+       (not (contains? #{"Unit" "Prop" "JankVal"} ty))
+       (not (option-type? ty))
+       (not (option-type? (:expect env)))
+       (not= (:expect env) "JankVal")
+       (not= (:ret env) "JankVal")))
+
 (defn ir-expr->lean [e env]
   (if (nil? e)
     (nil-for env)
@@ -11320,7 +11342,10 @@
                             t (if (and alias-nm (not= alias-nm nm))
                                 (str "(let " (lean-ident alias-nm) " := " (lean-ident nm) "; " t0 ")")
                                 t0)
+                            or-nil? (and (ir-nil-node? el) (ir-maybe-with-nil? t-ty env))
+                            t (if or-nil? (str "(some " t ")") t)
                             e2 (cond
+                                 or-nil? "none"
                                  (nil? el) (nil-for env)
                                  el-is-ce? "false"
                                  :else (ir-expr->lean el env))]
@@ -11334,18 +11359,12 @@
                         e0 (if (nil? el) (nil-for env) (ir-expr->lean el env))]
                     (str "(if !(" c ").isEmpty then " t0 " else " e0 ")"))
                 :else
-                  (let [nil-node? (fn [x] (or (nil? x)
-                                              (and (map? x) (= (get x "kind") "primitive_literal") (nil? (get x "data")))))
-                        t-nil? (nil-node? te)
-                        e-nil? (nil-node? el)
+                  (let [t-nil? (ir-nil-node? te)
+                        e-nil? (ir-nil-node? el)
                         t-ty (when-not t-nil? (ir-type te env))
                         e-ty (when-not e-nil? (ir-type el env))
-                        t-opt? (and t-nil? e-ty (not (option-type? e-ty)) (not (option-type? (:expect env)))
-                                    (not= e-ty "Unit") (not= e-ty "Prop")
-                                    (not= e-ty "JankVal") (not= (:expect env) "JankVal") (not= (:ret env) "JankVal"))
-                        e-opt? (and e-nil? t-ty (not (option-type? t-ty)) (not (option-type? (:expect env)))
-                                    (not= t-ty "Unit") (not= t-ty "Prop")
-                                    (not= t-ty "JankVal") (not= (:expect env) "JankVal") (not= (:ret env) "JankVal"))
+                        t-opt? (and t-nil? (ir-maybe-with-nil? e-ty env))
+                        e-opt? (and e-nil? (ir-maybe-with-nil? t-ty env))
                         t0 (if t-opt? "none" (ir-branch->lean te env))
                         e0 (cond e-opt? "none"
                                  (nil? el) (nil-for env)
@@ -13372,8 +13391,10 @@
                                [(lean-qualified-name k) (str s)]]))
                     deps)
         syms (filter symbol? (tree-seq coll? seq stmt))
-        locals (map (fn [s] [(lean-ident (name s)) (name s)]) syms)]
-    (into {} (remove (fn [[a b]] (= a b)) (concat locals fns)))))
+        locals (map (fn [s] [(lean-ident (name s)) (name s)]) syms)
+        of-one-name (for [[_ names] (deref specs-of-a-name) :when (> (count names) 1), n names]
+                      [(lean-qualified-name n) n])]
+    (into {} (remove (fn [[a b]] (= a b)) (concat locals fns of-one-name)))))
 
 (defn render-jank
   "Replace Lean identifiers in `s` by their jank names; drop Lean's ✝ marks
@@ -13936,6 +13957,7 @@
   (when (not= ret "Prop") (schema/check-type! ret ns qname))
   (let [sp {:name qname :binders binders :ret ret :body body :ns ns :doc doc}]
     (swap! spec-registry assoc qname sp)
+    (swap! specs-of-a-name update (lean-ident (name (symbol qname))) (fn [names] (conj (or names #{}) (str qname))))
     sp))
 
 (defn list-cases-body
