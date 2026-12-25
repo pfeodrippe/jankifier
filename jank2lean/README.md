@@ -34,9 +34,11 @@ in Emacs, "Jack-in" with Leiningen in Calva), or:
 lein repl
 ```
 
-The first start builds a small library between jank and Lean and caches it in
-`~/.cache/jank2lean`. Lean itself starts in the background, so the first proof may wait
-some seconds; after that a small one takes milliseconds.
+The first start takes about a minute longer: it builds a small library between jank and Lean,
+and compiles jank2lean itself, which jank would otherwise do again in every process. Both are
+kept in `~/.cache/jank2lean`, until jank2lean or jank changes. Lean itself starts in the
+background, so the first proof may wait some seconds; after that a small one takes
+milliseconds.
 
 ```clojure
 (ns demo (:require [jank2lean :as l]))
@@ -454,10 +456,12 @@ The first check in a process pays the initial import cost (seconds for `Init.Ome
 After that, small proofs typically take single-digit to low-hundreds of milliseconds;
 cache hits report `:elapsed-ms 0`. Every result carries its own `:elapsed-ms`.
 
-Once jank2lean is loaded, what jank compiles keeps the lines of its source, for stack traces,
-and no other debug information (`keep_only_lines` in `kernel.cpp`). With all of it each form
-takes longer to compile than the one before, and a check of one file took a minute instead
-of ten seconds.
+Two things keep a process fast. jank2lean's own functions are compiled once, ahead of time
+(`compile-modules.sh`); `(require 'jank2lean.runtime :reload)` still loads the source, and with
+`JANK2LEAN_FROM_SOURCE=1` in the environment so does every start, which is what you want while
+you change jank2lean. And once jank2lean is loaded, what jank compiles keeps the lines of its
+source, for stack traces, and no other debug information (`jank2lean_keep_only_lines` in
+`kernel.cpp`): with all of it each form takes longer to compile than the one before.
 
 ## Watch mode
 
@@ -898,11 +902,15 @@ jank proof forms above.
 - `project.clj` — the jank project definition; `lein repl` runs `jank2lean.repl`.
 - `lean-toolchain` — the Lean version.
 - `build-bridge.sh` — builds and caches the library between jank and Lean.
+- `compile-modules.sh` — compiles jank2lean's own namespaces ahead of time and caches them.
+- `compiler.sh` — what these two share: jank's compiler and its flags.
+- `host.hpp` — what `jank2lean.bridge` runs: it loads the library, and has the two scripts run.
 - `jank-build.bb` — the include folder for the jank compiler.
 - `JankHost.lean` — Lean check host: imports, the shared prelude environment, the soundness audit, diagnostics.
 - `src/jank2lean.jank` — public library: logic vars, `prove!`, proof macros, all
   documented.
-- `src/jank2lean/host.jank` — loads Lean into the process and records what files define.
+- `src/jank2lean/bridge.jank` — loads Lean and jank2lean's C++ into the process.
+- `src/jank2lean/host.jank` — records what files define, and builds a project's Lean libraries.
 - `src/jank2lean/nrepl.jank` — records what an editor evaluates.
 - `src/jank2lean/repl.jank` — what `lein repl` runs: jank's REPL and nREPL server, with proofs.
 - `viz/jank2lean/cards.jank` — the proof you are working on, in the window of [cards](../cards); `tools/cards.sh` opens it.

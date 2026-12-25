@@ -62,9 +62,12 @@
 #include <jank/analyze/expr/var_ref.hpp>
 #include <jank/runtime/core/seq.hpp>
 #include <jank/runtime/core/meta.hpp>
+#include <jank/read/lex.hpp>
+#include <jank/read/parse.hpp>
 #include <jank/read/source.hpp>
 #include <jank/runtime/obj/persistent_vector.hpp>
 #include <jank/runtime/obj/persistent_array_map.hpp>
+#include <jank/runtime/obj/persistent_hash_map.hpp>
 
 #include <lean/lean.h>
 
@@ -112,21 +115,6 @@ namespace {
    * redefining a function in the REPL automatically changes the model. */
   std::unordered_map<std::string, std::string> g_defs;
   std::vector<std::string> g_cpp_raw;
-
-  jank::runtime::object_ref eof_sentinel() {
-    static jank::runtime::object_ref sentinel{
-      jank::runtime::__rt_ctx->intern_keyword("jank", "def-eof").expect_ok()
-    };
-    return sentinel;
-  }
-
-  jank::runtime::object_ref reader_opts() {
-    static jank::runtime::object_ref opts{ [] {
-      auto const eof{ jank::runtime::__rt_ctx->intern_keyword("", "eof").expect_ok() };
-      return jank::runtime::obj::persistent_array_map::create_unique(eof, eof_sentinel());
-    }() };
-    return opts;
-  }
 
   std::string ns_name(jank::runtime::ns_ref const ns) {
     auto const &s{ ns->name->name };
@@ -439,22 +427,38 @@ namespace lean_kernel {
     return current_ns();
   }
 
+  /* Calls `f` with each form of `code`, in one pass, until it returns false, and returns
+   * whether all it saw could be read. (jank's read_string has the nth form, from the start.) */
+  static bool each_form(std::string const &code,
+                        std::function<bool(jank::runtime::object_ref)> const &f) {
+    using namespace jank;
+    runtime::context::binding_scope const no_file{ runtime::obj::persistent_hash_map::create_unique(
+      std::make_pair(runtime::__rt_ctx->current_file_var, runtime::jank_nil)) };
+    jtl::immutable_string const text{ code.data(), code.size() };
+    read::lex::processor lexer{ text };
+    read::parse::processor parser{ lexer.begin(), lexer.end() };
+    for(auto const &form : parser) {
+      if(form.is_err()) {
+        return false;
+      }
+      if(form.expect_ok().is_some() && !f(form.expect_ok().unwrap().ptr)) {
+        return true;
+      }
+    }
+    return true;
+  }
+
   void capture_code(std::string const &code, std::string const &initial_ns, uint64_t max_forms,
                     std::vector<std::string> *keys, bool const only_missing) {
     std::string tracked_ns{ initial_ns };
-    for(uint64_t n{ 1 }; max_forms == 0 || n <= max_forms; ++n) {
-      jank::runtime::object_ref form{};
-      try {
-        form = jank::runtime::__rt_ctx->read_string(
-          jtl::immutable_string{ code.data(), code.size() }, reader_opts(), n);
-      } catch(...) {
-        /* Code that can't be read: jank says why when it evaluates it. */
-        break;
-      }
-      if(form == eof_sentinel()) {
-        break;
-      }
-      capture_form(form, code, tracked_ns, keys, only_missing);
+    uint64_t n{};
+    try {
+      each_form(code, [&](auto const form) {
+        capture_form(form, code, tracked_ns, keys, only_missing);
+        return ++n != max_forms;
+      });
+    } catch(...) {
+      /* Code that can't be read: jank says why when it evaluates it. */
     }
   }
 
@@ -1595,31 +1599,6 @@ namespace lean_kernel {
     }
   }
 
-  jank::runtime::object_ref read_forms(jank::runtime::object_ref path) {
-    auto const file{ to_std(path) };
-    std::ifstream in{ file };
-    if(!in) {
-      throw std::runtime_error("cannot open " + file);
-    }
-    std::stringstream buf;
-    buf << in.rdbuf();
-    auto const code{ buf.str() };
-    std::vector<jank::runtime::object_ref> forms;
-    for(uint64_t n{ 1 };; ++n) {
-      auto const form{ jank::runtime::__rt_ctx->read_string(
-        jtl::immutable_string{ code.data(), code.size() }, reader_opts(), n) };
-      if(form == eof_sentinel()) {
-        break;
-      }
-      forms.push_back(form);
-    }
-    jank::runtime::object_ref list{};
-    for(auto it{ forms.rbegin() }; it != forms.rend(); ++it) {
-      list = jank::runtime::make_box<jank::runtime::obj::cons>(*it, list);
-    }
-    return list;
-  }
-
   jank::runtime::object_ref elab(jank::runtime::object_ref code) {
     try {
       auto const request{ to_std(code) };
@@ -1640,20 +1619,6 @@ namespace lean_kernel {
     } catch(std::exception const &) {
       return jstr("[]");
     }
-  }
-
-  /* With all of it, clang describes jank's own classes again for each snippet, and LLVM
-   * compares each description with all earlier ones that look alike. So a process gets slower
-   * with everything it compiles: most of the time of a check was that. */
-  void keep_only_lines() {
-#ifdef JANK2LEAN_CLANG
-    auto const interpreter{ jank::runtime::__rt_ctx->jit_prc.interpreter.lock() };
-    auto &opts{ const_cast<clang::CodeGenOptions &>(
-      (*interpreter)->getCompilerInstance()->getCodeGenOpts()) };
-    if(opts.getDebugInfo() > llvm::codegenoptions::DebugLineTablesOnly) {
-      opts.setDebugInfo(llvm::codegenoptions::DebugLineTablesOnly);
-    }
-#endif
   }
 
   jank::runtime::object_ref cache_stats() {
@@ -1679,4 +1644,20 @@ namespace lean_kernel {
       return jstr(std::string("error: ") + e.what());
     }
   }
+}
+
+/* Have what jank compiles from now on know the lines it came from, for stack traces, and no
+ * more of its debug information. With all of it, clang describes jank's own classes again for
+ * each snippet, and LLVM compares each description with all earlier ones that look alike. So a
+ * process gets slower with everything it compiles: most of the time of a check was that.
+ * host.hpp calls it once the bridge is loaded. */
+extern "C" void jank2lean_keep_only_lines() {
+#ifdef JANK2LEAN_CLANG
+  auto const interpreter{ jank::runtime::__rt_ctx->jit_prc.interpreter.lock() };
+  auto &opts{ const_cast<clang::CodeGenOptions &>(
+    (*interpreter)->getCompilerInstance()->getCodeGenOpts()) };
+  if(opts.getDebugInfo() > llvm::codegenoptions::DebugLineTablesOnly) {
+    opts.setDebugInfo(llvm::codegenoptions::DebugLineTablesOnly);
+  }
+#endif
 }

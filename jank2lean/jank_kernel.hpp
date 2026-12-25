@@ -25,7 +25,6 @@ namespace lean_kernel {
   jank::runtime::object_ref add_theorem(jank::runtime::object_ref name,
                                         jank::runtime::object_ref type,
                                         jank::runtime::object_ref proof);
-  jank::runtime::object_ref read_forms(jank::runtime::object_ref path);
   jank::runtime::object_ref lookup_def(jank::runtime::object_ref name);
   jank::runtime::object_ref cpp_raw_structs();
   /* Records the definitions in `code`, read from namespace `ns`, and returns their
@@ -56,10 +55,6 @@ namespace lean_kernel {
   jank::runtime::object_ref steps(jank::runtime::object_ref code);
   /* This process's on-disk check cache use: "hits=N misses=N". */
   jank::runtime::object_ref cache_stats();
-
-  /* Have what jank compiles from now on know the lines it came from, for stack traces, and no
-   * more of its debug information. */
-  void keep_only_lines();
 
   /* Definition registry: definitions are captured as they are evaluated, so a
    * theorem call sees the live REPL definitions rather than a file snapshot. */
