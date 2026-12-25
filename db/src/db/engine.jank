@@ -91,6 +91,11 @@ extern \"C\" long db_delete_file(const char* path) {
   {:id id :at at :size size :newest newest
    :index (file/read-block! (run-path dir id) at size)})
 
+(defn read-runs!
+  "The files that `entries` tell of, each with its index."
+  [dir entries]
+  (mapv (fn [entry] (read-run! dir entry)) entries))
+
 (defn delete-others!
   "Delete the files of rows in `dir` that aren't of `runs`: a crash left them."
   [dir runs]
@@ -115,15 +120,20 @@ extern \"C\" long db_delete_file(const char* path) {
            :flushed (:flushed told)
            :oldest (:oldest told)
            :next-id (:next-id told)
-           :runs (mapv (fn [run] (read-run! dir run)) (:runs told)))))
+           :runs (read-runs! dir (:runs told)))))
+
+(defn begin!
+  "The file `files` of `dir`, if there is none yet: it has no rows."
+  [dir]
+  (when-not (durable/file-exists? (files-path dir))
+    (save-files! dir (no-rows))))
 
 (defn open!
   "The rows in the directory `dir`, which is made if there is none. It has every row up
   to the version `(flushed engine)`."
   [dir]
   (durable/make-dir! dir)
-  (when-not (durable/file-exists? (files-path dir))
-    (save-files! dir (no-rows)))
+  (begin! dir)
   ;; A process that died can have left names that were never synced, and the node must not
   ;; act on what can still get lost.
   (durable/sync-dir! dir)
@@ -204,13 +214,17 @@ extern \"C\" long db_delete_file(const char* path) {
   [engine runs key version]
   (some (fn [run] (row-in-run! engine run key version)) runs))
 
+(defn newest-row!
+  "The newest row of `key` in memory and in `runs` that `version` can see, or nil. What is in
+  memory is newer than what is in files."
+  [engine runs key version]
+  (or (row-in-memory (get (:recent (deref (:state engine))) key []) version)
+      (row-in-runs! engine runs key version)))
+
 (defn row!
-  "The newest row of `key` that `version` can see, or nil. What is in memory is newer than
-  what is in files."
+  "The newest row of `key` that `version` can see, or nil."
   [engine key version]
-  (let [state (deref (:state engine))]
-    (or (row-in-memory (get (:recent state) key []) version)
-        (row-in-runs! engine (:runs state) key version))))
+  (newest-row! engine (:runs (deref (:state engine))) key version))
 
 (defn read!
   "The value that `key` had at `version`, or nil when it had none."
@@ -222,7 +236,7 @@ extern \"C\" long db_delete_file(const char* path) {
       (:value row))))
 
 ;; ---------------------------------------------------------------------------
-;; Reading many keys in their order
+;; The rows in memory in their order (db.ranges reads those in files, too)
 ;; ---------------------------------------------------------------------------
 
 (defn before-key?
@@ -230,67 +244,12 @@ extern \"C\" long db_delete_file(const char* path) {
   [key end]
   (or (nil? end) (neg? (compare key end))))
 
-(defn least-key
-  "The first of two keys. nil is behind all."
-  [a b]
-  (if (and (some? a) (before-key? a b)) a b))
-
-(defn from-key
-  "A row that is before all those of `key`."
-  [key]
-  {:key key :version (max-version) :value ""})
-
-(defn blocks-from!
-  "`found` and the rows of `run` from its block number `n` on, as {:rows :next}: until there
-  is a key behind `from`. They are all that the file has before the key :next, or all of
-  them when that is nil."
-  [engine run from n found]
-  (if (>= n (count (:index run)))
-    {:rows found :next nil}
-    (let [found (into found (block! engine run n))
-          last-key (:key (nth (:index run) n))]
-      (if (= last-key from)
-        (recur engine run from (inc n) found)
-        {:rows found :next last-key}))))
-
-(defn part-of-run!
-  "The rows of `run` from the key `from` on that a read or two gives, as `blocks-from!`."
-  [engine run from]
-  (let [part (blocks-from! engine run from (rows/first-from (:index run) (from-key from)) [])
-        rows (:rows part)]
-    (assoc part :rows (subvec rows (rows/first-from rows (from-key from))))))
-
 (defn recent-rows
   "The rows in memory from the key `from` on and before `end`, in order."
   [recent from end]
   (let [near (filter (fn [key] (and (not (neg? (compare key from))) (before-key? key end)))
                      (keys recent))]
     (reduce (fn [rows key] (reduce conj rows (get recent key []))) [] (sort near))))
-
-(defn part!
-  "The rows in memory and in `runs` from the key `from` on and before `end`, in order, as
-  many as a few reads give: {:rows :next}. They are all before the key :next, from which to
-  go on, or all of them when that is nil."
-  [engine runs from end]
-  (let [state (deref (:state engine))
-        parts (mapv (fn [run] (part-of-run! engine run from)) runs)
-        next (reduce least-key end (map :next parts))
-        near (fn [rows] (vec (filter (fn [row] (before-key? (:key row) next)) rows)))]
-    {:rows (reduce rows/merged
-                   (recent-rows (:recent state) from next)
-                   (map (fn [part] (near (:rows part))) parts))
-     :next (when-not (= next end) next)}))
-
-(defn scan!
-  "The keys from `from` on and before `end` (nil: all) that have a value at `version`, as
-  {:found [[key value] ...] :next <the key to go on from, or nil>}. Not all at once: a
-  few reads give them."
-  [engine from end version]
-  (when (< version (oldest engine))
-    (throw (ex-info "db: this version can't be read any more" {:version version :oldest (oldest engine)})))
-  (let [part (part! engine (:runs (deref (:state engine))) from end)]
-    {:found (rows/visible [] (:rows part) nil version)
-     :next (:next part)}))
 
 ;; ---------------------------------------------------------------------------
 ;; What changed
@@ -301,32 +260,11 @@ extern \"C\" long db_delete_file(const char* path) {
   [engine version]
   (filterv (fn [run] (> (:newest run) version)) (:runs (deref (:state engine)))))
 
-(defn newer?
-  "Whether `row`, or nil, is newer than `version`."
-  [row version]
-  (and (some? row) (> (:version row) version)))
-
 (defn changed?
-  "Whether `key` was written after `version`."
+  "Whether `key` was written after `version`. Only files with newer rows are read."
   [engine key version]
-  (or (newer? (first (get (:recent (deref (:state engine))) key [])) version)
-      (boolean (some (fn [run] (newer? (row-in-run! engine run key (max-version)) version))
-                     (newer-runs engine version)))))
-
-(defn changed-in-runs?
-  "Whether a row in memory or in `runs` from the key `from` on and before `end` is newer
-  than `version`."
-  [engine runs from end version]
-  (let [part (part! engine runs from end)]
-    (cond
-      (some (fn [row] (newer? row version)) (:rows part)) true
-      (nil? (:next part)) false
-      :else (recur engine runs (:next part) end version))))
-
-(defn changed-between?
-  "Whether any key from `from` on and before `end` (nil: all) was written after `version`."
-  [engine from end version]
-  (changed-in-runs? engine (newer-runs engine version) from end version))
+  (let [row (newest-row! engine (newer-runs engine version) key (max-version))]
+    (and (some? row) (> (:version row) version))))
 
 ;; ---------------------------------------------------------------------------
 ;; Writing
@@ -434,8 +372,10 @@ extern \"C\" long db_delete_file(const char* path) {
                  :older-rows []
                  ;; the last row that was merged, whether it stayed or not
                  :previous nil
-                 :oldest (max (:oldest state) (- (:applied state) (kept-versions)))
-                 :no-older (= (+ i 2) (count runs))
+                 ;; counted from what files have: after a crash the node goes on from there, and
+                 ;; must decide on each transaction like the others
+                 :oldest (max (:oldest state) (- (:flushed state) (kept-versions)))
+                 :no-older (= (+' i 2) (count runs))
                  :file (file/new-file (run-path (:dir engine) id))})))
     nil))
 
@@ -527,6 +467,7 @@ extern \"C\" long db_delete_file(const char* path) {
   takes long."
   [engine]
   (cond
-    (some? (deref (:merge engine))) (merge-part! engine)
+    ;; Memory first: it would grow without end while a long merge goes on.
     (>= (:recent-size (deref (:state engine))) (max-recent)) (flush! engine)
+    (some? (deref (:merge engine))) (merge-part! engine)
     :else (start-merge! engine)))

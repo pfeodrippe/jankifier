@@ -1,0 +1,118 @@
+;; Loops whose steps change the world or throw, and what a proof can say of all their steps.
+(ns loops-with-state
+  "`mapv` and `doseq` over calls that change the world or throw; `set`; tests on strings;
+  calls with many arguments."
+  (:require [clojure.string :as str]
+            [jank2lean :as l :refer [by ?_]]
+            [lean.and :as And]
+            [lean.iff :as Iff]
+            [lean.list :as List]))
+
+(def calls (atom 0))
+(l/defschema calls [] :i64)
+
+(defn small! [x]
+  (swap! calls inc)
+  (if (< 10 x) (throw (ex-info "too big" {})) (inc x)))
+(l/defschema small! [[x :i64]] :i64)
+
+(defn all-small! [xs] (mapv (fn [x] (small! x)) xs))
+(l/defschema all-small! [[xs [:vec :i64]]] [:vec :i64])
+
+(l/defthm what-each-call-keeps-the-loop-keeps
+  "Nobody counts backwards, whether all calls return or one throws; and if all return, each
+  value is one more."
+  [[w :world] [xs [:vec :i64]]]
+  (l/given [fits (l/forall [x :in xs] (< x 1000))
+            start (<= 0 (l/deref-in w calls))]
+    (and (<= 0 (l/deref-in (l/after w (all-small! xs)) calls))
+         (l/=> (l/returns? w (all-small! xs))
+               (= (l/result w (all-small! xs)) (mapv (fn [x] (inc x)) xs)))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/unfold all-small!)
+           (l/refine (l/mapv-keeps (fn [v] (<= 0 (l/deref-in v calls))) (fn [x] x) (fn [x] (inc x)) _ _ xs xs (by (l/simp))
+                                   (fn [x v in before] ?_) w start))
+           (l/have small := (fits x in))
+           (l/if [big (< 10 x)]
+             [(l/simp [small! big]) l/omega]
+             [(l/simp [small! big]) l/omega])]})
+
+;; ---------------------------------------------------------------------------
+;; A doseq that forgets some
+;; ---------------------------------------------------------------------------
+
+(def kept (atom []))
+(l/defschema kept [] [:vec :string])
+
+(defn keep-rows! [names]
+  (let [ours (set names)]
+    (doseq [name names]
+      (when (and (str/ends-with? name ".rows") (not (str/starts-with? name "old")) (contains? ours name))
+        (swap! kept conj name)))))
+(l/defschema keep-rows! [[names [:vec :string]]] :nil)
+
+(l/defprop only-rows? [[w :world]]
+  (l/forall [name :in (l/deref-in w kept)] (str/ends-with? name ".rows")))
+
+(l/defthm only-rows-are-kept [[w :world] [names [:vec :string]]]
+  (l/given [before (only-rows? w)]
+    (only-rows? (l/after w (keep-rows! names))))
+  {:proof [(l/simp [keep-rows!])
+           (l/refine (l/doseq-keeps (fn [v] (only-rows? v)) _ _ (fn [acc name _ so-far] ?_) _ before))
+           (l/simp [only-rows?] :at so-far)
+           (l/simp [only-rows?])
+           l/grind]})
+
+(l/defthm names-that-are-told-apart []
+  (and (str/ends-with? "7.rows" ".rows")
+       (not (str/ends-with? "files" ".rows"))
+       (str/starts-with? "files.new" "files")
+       (not (str/starts-with? "fi" "files")))
+  {:proof [l/decide]})
+
+;; ---------------------------------------------------------------------------
+;; A call with many arguments, one of which may throw; a loop over a value of any kind
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Told [[:a :i64] [:b :i64] [:c :i64] [:d :i64] [:more [:vec :i64]]])
+
+(defn nothing-told [] {:a 0 :b 0 :c 0 :d 0 :more []})
+(l/defschema nothing-told [] Told)
+
+(defn tell! [said]
+  (assoc (nothing-told)
+         :a (small! 1)
+         :b 2
+         :c (small! 3)
+         :d 4
+         :more (mapv (fn [x] (small! x)) (:more said))))
+(l/defschema tell! [[said :any]] Told)
+
+(l/defthm all-of-it-is-told [[w :world]]
+  (l/given [start (= (l/deref-in w calls) 0)]
+    (and (= (l/result w (tell! {:more [5 6]})) {:a 2 :b 2 :c 4 :d 4 :more [6 7]})
+         (= (l/deref-in (l/after w (tell! {:more [5 6]})) calls) 4)
+         (not (l/returns? w (tell! {:more [5 11 6]})))
+         (= (l/deref-in (l/after w (tell! {:more [5 11 6]})) calls) 4)))
+  {:effects #{:throw :uncaught}
+   :proof [(l/simp [tell! nothing-told small! start get])]})
+
+;; A value that may be nil, in a map that a function with state builds.
+(l/defstruct-model Page [[:first :i32] [:next [:maybe :string]]])
+(def pages (atom 0))
+(defn page! [names n]
+  (let [more (< n (count names))]
+    {:first (swap! pages inc)
+     :next (when more (nth names n))}))
+(l/defschema page! [[names [:vec :string]] [n :nat]] Page)
+
+(l/defthm a-page-says-what-is-next [[w :world] [names [:vec :string]] [n :nat]]
+  (l/given [more (< n (count names))
+            few (< (l/deref-in w pages) 100)]
+    (= (:next (l/result w (page! names n))) (l/some-val (nth names n))))
+  {:proof [(l/simp [page! more])]})
+
+(l/defthm the-last-page-has-nothing-next [[w :world] [names [:vec :string]]]
+  (l/given [few (< (l/deref-in w pages) 100)]
+    (= (:next (l/result w (page! names (count names)))) nil))
+  {:proof [(l/simp [page!])]})

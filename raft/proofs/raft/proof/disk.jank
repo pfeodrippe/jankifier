@@ -156,9 +156,10 @@
 (l/defschema make-dir [[path :string] [parent :string]] :i64)
 
 (defn exists [path]
-  (if (= path (deref log-path))
-    (if (:there (:log (deref disk))) 1 0)
-    1))
+  (cond
+    (not (power?)) -5
+    (= path (deref log-path)) (if (:there (:log (deref disk))) 1 0)
+    :else 1))
 (l/defschema exists [[path :string]] :i64)
 
 (defn size-of [path]
@@ -1933,12 +1934,32 @@
 ;; open!
 ;; ---------------------------------------------------------------------------
 
+(l/deflemma looking-for-a-file
+  "To look for a file changes nothing, and fails when the power is gone."
+  [[w :world] [path :string]]
+  (l/exists [left :nat]
+    (and (= (l/after w (durable/file-exists? path)) (l/reset-in w calls-left left))
+         (l/implies (l/returns? w (durable/file-exists? path))
+                    (l/iff (= (l/result w (durable/file-exists? path)) true)
+                           (or (not (= path (l/deref-in w log-path))) (= (:there (:log (l/deref-in w disk))) true)))))) 
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [gone (= (l/deref-in w calls-left) 0)]
+             [(l/refine [(l/deref-in w calls-left) ?_])
+              (l/simp [durable/file-exists? durable/done! exists power? gone])
+              (l/rw [(<- gone)])]
+             [(l/refine [(dec (l/deref-in w calls-left)) ?_])
+              (l/if [its (= path (l/deref-in w log-path))]
+                [(l/if [there (= (:there (:log (l/deref-in w disk))) true)]
+                   [(l/simp [durable/file-exists? durable/done! exists power? gone its there])]
+                   [(l/simp [durable/file-exists? durable/done! exists power? gone its there])])]
+                [(l/simp [durable/file-exists? durable/done! exists power? gone its])])])]})
+
 (l/deflemma a-directory-is-there
   "In this world the store's directory is there, so nothing is done to have it."
   [[w :world] [dir :string]]
   (l/given [the-store (= (storage/path-in dir) (l/deref-in w log-path))]
-    (and (l/returns? w (durable/make-dir! dir))
-         (= (l/after w (durable/make-dir! dir)) w)))
+    (l/exists [left :nat]
+      (= (l/after w (durable/make-dir! dir)) (l/reset-in w calls-left left))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have other (not (= dir (l/deref-in w log-path)))
              :by [(l/rw [(<- the-store)])
@@ -1947,7 +1968,18 @@
                   (l/apply longer)
                   l/symm
                   (l/exact same)])
-           (l/simp [durable/make-dir! durable/file-exists? exists other])]})
+           (l/obtain [left after-is says] := (looking-for-a-file w dir))
+           (l/refine [left ?_])
+           (l/if [back (l/returns? w (durable/file-exists? dir))]
+             [(l/obtain [found v gives _] := (l/returned back))
+              (l/have it-is := (Iff/mpr (says back) (Or/inl other)))
+              (l/simp [gives] :at [after-is it-is])
+              (l/simp [durable/make-dir! gives it-is])
+              (l/exact after-is)]
+             [(l/obtain [thrown v stops] := (l/threw back))
+              (l/simp [stops] :at after-is)
+              (l/simp [durable/make-dir! stops])
+              (l/exact after-is)])]})
 
 (l/deflemma a-new-store
   "The atoms of a new store are its own, and the rest of the world is as it was."
@@ -2062,54 +2094,70 @@
          (l/implies (l/returns? w (storage/open! dir init))
                     (holds? (l/after w (storage/open! dir init)) (l/result w (storage/open! dir init)) s))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [there-is nothing-done] := (a-directory-is-there w dir the-store))
-           (l/obtain [had after-that made _] := (l/returned there-is))
-           (l/rw [made] :at nothing-done)
-           (l/simp :at nothing-done)
-           (l/subst nothing-done)
-           (l/obtain [path same-path same-disk size-atom state-atom] := (a-new-store after-that (storage/path-in dir)))
-           (l/have the-new-store (= (:path (l/result after-that (storage/new-store (storage/path-in dir))))
-                                    (l/deref-in (l/after after-that (storage/new-store (storage/path-in dir))) log-path))
-             :by [(l/rw [path same-path]) (l/exact the-store)])
-           (l/have the-same := is)
-           (l/obtain (or [none same-s] [there _ _]) := the-same)
-           [(l/rw [same-s] :at state)
-            (l/rw [same-s])
-            (l/obtain [log-same gives now-holds] :=
-                      (a-new-file _ _ init the-new-store size-atom state-atom state))
-            (l/rw [same-path] :at log-same)
-            (l/rw [same-disk] :at gives)
-            (l/if [back (l/returns? (l/after after-that (storage/new-store (storage/path-in dir)))
-                                    (storage/start! (l/result after-that (storage/new-store (storage/path-in dir))) init))]
-              [(l/have held := (now-holds back))
-               (l/obtain [gave after-it it _] := (l/returned back))
-               (l/rw [it] :at [log-same gives held])
-               (l/simp [storage/open! made durable/file-exists? exists the-new-store same-disk none it])
-               (l/exact [log-same gives held])]
-              [(l/obtain [thrown after-it it] := (l/threw back))
-               (l/rw [it] :at [log-same gives])
-               (l/simp [storage/open! made durable/file-exists? exists the-new-store same-disk none it])
-               (l/exact [log-same gives])])]
-           [(l/have the-file (gives? (:log (l/deref-in (l/after after-that (storage/new-store (storage/path-in dir))) disk)) init s)
-              :by [(l/rw [same-disk]) (l/exact is)])
-            (l/obtain [log-same gives now-holds] :=
-                      (reading-the-file-back _ _ (:id init) init s the-new-store size-atom state-atom
-                                             (by (l/rw [same-disk]) (l/exact there)) the-file state))
-            (l/rw [same-path] :at log-same)
-            (l/rw [same-disk] :at gives)
-            (l/if [back (l/returns? (l/after after-that (storage/new-store (storage/path-in dir)))
-                                    (storage/read-back! (l/result after-that (storage/new-store (storage/path-in dir))) (:id init)))]
-              [(l/have held := (now-holds back))
-               (l/obtain [gave after-it it _] := (l/returned back))
-               (l/rw [it] :at [log-same gives held])
-               (l/simp :at it)
-               (l/simp [storage/open! made durable/file-exists? exists the-new-store same-disk there it])
-               (l/exact [log-same gives held])]
-              [(l/obtain [thrown after-it it] := (l/threw back))
-               (l/rw [it] :at [log-same gives])
-               (l/simp :at it)
-               (l/simp [storage/open! made durable/file-exists? exists the-new-store same-disk there it])
-               (l/exact [log-same gives])])]]})
+   :proof [(l/obtain [left-1 after-1] := (a-directory-is-there w dir the-store))
+           (l/if [made-dir (l/returns? w (durable/make-dir! dir))]
+             [(l/obtain [had v1 made _] := (l/returned made-dir))
+              (l/simp [made] :at after-1)
+              (l/obtain [path same-path same-disk size-atom state-atom] := (a-new-store v1 (storage/path-in dir)))
+              (l/have path-1 (= (l/deref-in v1 log-path) (l/deref-in w log-path)) :by [(l/rw [after-1])])
+              (l/have disk-1 (= (l/deref-in v1 disk) (l/deref-in w disk)) :by [(l/rw [after-1])])
+              (l/rw [path-1] :at same-path)
+              (l/rw [disk-1] :at same-disk)
+              (l/obtain [left-2 after-2 says] := (looking-for-a-file (l/after v1 (storage/new-store (storage/path-in dir))) (:path (l/result v1 (storage/new-store (storage/path-in dir))))))
+              (l/if [known (l/returns? (l/after v1 (storage/new-store (storage/path-in dir))) (durable/file-exists? (:path (l/result v1 (storage/new-store (storage/path-in dir))))))]
+                [(l/obtain [found v2 gives-2 _] := (l/returned known))
+                 (l/have found-is := (says known))
+                 (l/simp [gives-2] :at [after-2 found-is])
+                 (l/have path-2 (= (l/deref-in v2 log-path) (l/deref-in w log-path)) :by [(l/rw [after-2]) (l/exact same-path)])
+                 (l/have disk-2 (= (l/deref-in v2 disk) (l/deref-in w disk)) :by [(l/rw [after-2]) (l/exact same-disk)])
+                 (l/have the-new-store (= (:path (l/result v1 (storage/new-store (storage/path-in dir)))) (l/deref-in v2 log-path)) :by [(l/rw [path path-2]) (l/exact the-store)])
+                 (l/have size-2 (holds-a-size? v2 (l/result v1 (storage/new-store (storage/path-in dir)))) :by [(l/rw [after-2]) (l/exact size-atom)])
+                 (l/have state-2 (holds-a-state? v2 (l/result v1 (storage/new-store (storage/path-in dir)))) :by [(l/rw [after-2]) (l/exact state-atom)])
+                 (l/rw [same-disk same-path path the-store] :at found-is)
+                 (l/have the-same := is)
+                 (l/obtain (or [none same-s] [there _ _]) := the-same)
+                 [(l/simp [none] :at found-is)
+                  (l/rw [same-s] :at state)
+                  (l/rw [same-s])
+                  (l/obtain [log-same gives now-holds] := (a-new-file v2 (l/result v1 (storage/new-store (storage/path-in dir))) init the-new-store size-2 state-2 state))
+                  (l/rw [path-2] :at log-same)
+                  (l/rw [disk-2] :at gives)
+                  (l/if [back (l/returns? v2 (storage/start! (l/result v1 (storage/new-store (storage/path-in dir))) init))]
+                    [(l/have held := (now-holds back))
+                     (l/obtain [gave after-it it _] := (l/returned back))
+                     (l/rw [it] :at [log-same gives held])
+                     (l/simp [storage/open! made gives-2 found-is it])
+                     (l/exact [log-same gives held])]
+                    [(l/obtain [thrown after-it it] := (l/threw back))
+                     (l/rw [it] :at [log-same gives])
+                     (l/simp [storage/open! made gives-2 found-is it])
+                     (l/exact [log-same gives])])]
+                 [(l/simp [there] :at found-is)
+                  (l/obtain [log-same gives now-holds] :=
+                            (reading-the-file-back v2 (l/result v1 (storage/new-store (storage/path-in dir))) (:id init) init s the-new-store size-2 state-2
+                                                   (by (l/rw [disk-2]) (l/exact there)) (by (l/rw [disk-2]) (l/exact is)) state))
+                  (l/rw [path-2] :at log-same)
+                  (l/rw [disk-2] :at gives)
+                  (l/if [back (l/returns? v2 (storage/read-back! (l/result v1 (storage/new-store (storage/path-in dir))) (:id init)))]
+                    [(l/have held := (now-holds back))
+                     (l/obtain [gave after-it it _] := (l/returned back))
+                     (l/rw [it] :at [log-same gives held])
+                     (l/simp :at it)
+                     (l/simp [storage/open! made gives-2 found-is it])
+                     (l/exact [log-same gives held])]
+                    [(l/obtain [thrown after-it it] := (l/threw back))
+                     (l/rw [it] :at [log-same gives])
+                     (l/simp :at it)
+                     (l/simp [storage/open! made gives-2 found-is it])
+                     (l/exact [log-same gives])])]]
+                [(l/obtain [thrown v2 stops-2] := (l/threw known))
+                 (l/simp [stops-2] :at after-2)
+                 (l/simp [storage/open! made stops-2 after-2 same-path same-disk])
+                 (l/exact (fn [c] (Or/inr l/rfl)))])]
+             [(l/obtain [thrown v1 stops] := (l/threw made-dir))
+              (l/simp [stops] :at after-1)
+              (l/simp [storage/open! stops after-1])
+              (l/exact (fn [c] (Or/inr l/rfl)))])]})
 
 ;; ---------------------------------------------------------------------------
 ;; A node's life: it starts, saves, and the machine stops, in any order

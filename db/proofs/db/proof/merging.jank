@@ -1,0 +1,2162 @@
+;; Merging: two files become one, some blocks at a time.
+(ns db.proof.merging
+  "A merge goes on between reads and writes, and changes no read. What it has done so far,
+  merged with what is left of the two files, is always the merge of the whole files."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [db.engine :as engine]
+            [db.file :as file]
+            [db.proof.blocks :as blocks]
+            [db.proof.disk :as disk :refer [Disk Fate]]
+            [db.proof.file :as pf]
+            [db.proof.flushing :as flushing]
+            [db.proof.memory :as memory]
+            [db.proof.new-file :as new-file]
+            [db.proof.reading :as pg :refer [Run FileState State Merge KeptBlocks Engine]]
+            [db.proof.rows :as pr :refer [Row Shared]]
+            [db.proof.versions :as pv]
+            [db.rows :as rows]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.option :as Option]
+            [lean.or :as Or]))
+
+(l/deflean behind-nothing "List.nil_append")
+(l/deflean first-goes-first "List.cons_append")
+(l/deflean last-in-both "List.getLast?_append")
+(l/deflean last-with-one "List.getLast?_cons")
+(l/deflean both-the-same "Iff.trans")
+(l/deflean there-are-some "List.length_pos_iff")
+(l/deflean something-or-nothing "Option.ne_none_iff_exists'")
+(l/deflean is-a-nat "Int.eq_ofNat_of_zero_le")
+(l/deflean it-was-found "List.mem_of_find?_eq_some")
+(l/deflean none-when-not-some "Option.eq_none_iff_forall_ne_some")
+
+;; ---------------------------------------------------------------------------
+;; Some rows at a time
+;; ---------------------------------------------------------------------------
+
+(l/defspec merged-behind
+  "The rows of `a` and `b` in one order, behind `out`."
+  [[out [:vec Row]] [a [:vec Row]] [b [:vec Row]]] [:vec Row]
+  (into (into (:out (rows/merge-shared out a b)) (:a (rows/merge-shared out a b))) (:b (rows/merge-shared out a b))))
+
+(l/deflemma none-of-a [[out [:vec Row]] [b [:vec Row]]]
+  (= (rows/merge-shared out [] b) {:out out :a [] :b b})
+  {:proof [(l/rw [(l/unfold-eq rows/merge-shared)]) (l/simp)]})
+
+(l/deflemma none-of-b [[out [:vec Row]] [a [:vec Row]]]
+  (= (rows/merge-shared out a []) {:out out :a a :b []})
+  {:proof [(l/rw [(l/unfold-eq rows/merge-shared)]) (l/simp)]})
+
+(l/deflemma some-of-both [[out [:vec Row]] [x Row] [a [:vec Row]] [y Row] [b [:vec Row]]]
+  (= (rows/merge-shared out (cons x a) (cons y b))
+     (if (= (rows/before? y x) true)
+       (rows/merge-shared (conj out y) (cons x a) b)
+       (rows/merge-shared (conj out x) a (cons y b))))
+  {:proof [(l/rw [(l/unfold-eq rows/merge-shared)]) (l/simp)]})
+
+(l/deflemma out-is-only-added-to
+  [[steps :nat] [out [:vec Row]] [a [:vec Row]] [b [:vec Row]]]
+  (l/given [enough (<= (+ (count a) (count b)) steps)]
+    (= (rows/merge-shared out a b)
+       {:out (into out (:out (rows/merge-shared [] a b)))
+        :a (:a (rows/merge-shared [] a b))
+        :b (:b (rows/merge-shared [] a b))}))
+  {:proof [(l/induction steps :generalizing [out a b] :ih ih
+             0 [(l/cases a [] [(l/simp [none-of-a])]
+                           [x & xs] (l/simp :at enough))]
+             (inc n) [(l/cases a
+                        [] [(l/simp [none-of-a])]
+                        [x & xs] [(l/cases b
+                                    [] [(l/simp [none-of-b])]
+                                    [y & ys] [(l/rw [(some-of-both out) (some-of-both [])])
+                                              (l/if [y-first (= (rows/before? y x) true)]
+                                                [(l/simp :only [y-first lean/ite-true behind-nothing])
+                                                 (l/rw [(ih (conj out y) (cons x xs) ys (by (l/simp :at [enough ⊢]) l/omega))
+                                                        (ih (cons y []) (cons x xs) ys (by (l/simp :at [enough ⊢]) l/omega))])
+                                                 (l/simp)]
+                                                [(l/simp :only [y-first Bool/false-eq-true lean/ite-false behind-nothing])
+                                                 (l/rw [(ih (conj out x) xs (cons y ys) (by (l/simp :at [enough ⊢]) l/omega))
+                                                        (ih (cons x []) xs (cons y ys) (by (l/simp :at [enough ⊢]) l/omega))])
+                                                 (l/simp)])])])])]})
+
+(l/deflemma some-at-a-time
+  "To merge the first rows, and then the others with what they leave, is to merge them all."
+  [[steps :nat] [out [:vec Row]] [a [:vec Row]] [b [:vec Row]] [more-a [:vec Row]] [more-b [:vec Row]]]
+  (l/given [enough (<= (+ (count a) (count b)) steps)]
+    (= (merged-behind out (concat a more-a) (concat b more-b))
+       (merged-behind (:out (rows/merge-shared out a b))
+                      (concat (:a (rows/merge-shared out a b)) more-a)
+                      (concat (:b (rows/merge-shared out a b)) more-b))))
+  {:proof [(l/induction steps :generalizing [out a b] :ih ih
+             0 [(l/cases a [] [(l/simp [none-of-a])]
+                           [x & xs] (l/simp :at enough))]
+             (inc n) [(l/cases a
+                        [] [(l/simp [none-of-a])]
+                        [x & xs] [(l/cases b
+                                    [] [(l/simp [none-of-b])]
+                                    [y & ys] [(l/have there := (some-of-both out x xs y ys))
+                                              (l/have here := (some-of-both out x (concat xs more-a) y (concat ys more-b)))
+                                              (l/if [y-first (= (rows/before? y x) true)]
+                                                [(l/simp :only [y-first lean/ite-true] :at [there here])
+                                                 (l/have after := (ih (conj out y) (cons x xs) ys (by (l/simp :at [enough ⊢]) l/omega)))
+                                                 (l/rw [there (<- after)])
+                                                 (l/simp :only [merged-behind first-goes-first here])]
+                                                [(l/simp :only [y-first Bool/false-eq-true lean/ite-false] :at [there here])
+                                                 (l/have after := (ih (conj out x) xs (cons y ys) (by (l/simp :at [enough ⊢]) l/omega)))
+                                                 (l/rw [there (<- after)])
+                                                 (l/simp :only [merged-behind first-goes-first here])])])])])]})
+
+;; ---------------------------------------------------------------------------
+;; Old rows are left out some at a time
+;; ---------------------------------------------------------------------------
+
+(l/defspec last-of
+  "The last of `rows`, or `previous` when there are none."
+  [[previous [:maybe Row]] [rows [:vec Row]]] [:maybe Row]
+  (if (empty? rows) previous (l/some-val (last rows))))
+
+(l/deflemma in-two-parts
+  "What stays of `rows` and of `more` is what stays of them all."
+  [[rows [:vec Row]] [more [:vec Row]] [previous [:maybe Row]] [oldest :i64] [no-older :bool]]
+  (= (rows/without-old [] (concat rows more) previous oldest no-older)
+     (concat (rows/without-old [] rows previous oldest no-older)
+             (rows/without-old [] more (last-of previous rows) oldest no-older)))
+  {:proof [(l/induction rows :generalizing [previous] :ih ih
+             [] [(l/rw [(l/unfold-eq rows/without-old [] [])]) (l/simp [last-of])]
+             [row & rest] [(l/have same-last (= (last-of (l/some-val row) rest) (last-of previous (cons row rest)))
+                             :by [(l/cases rest [] [(l/simp [last-of])] [x & xs] [(l/simp [last-of])])])
+                           (l/simp :only [first-goes-first])
+                           (l/rw [(pr/row-after-row row (concat rest more) previous oldest (by l/omega)) (pr/row-after-row row rest previous oldest (by l/omega))
+                                  (ih (l/some-val row)) same-last])
+                           (l/if [out? (= (rows/left-out? previous row oldest no-older) true)]
+                             [(l/simp [out?])]
+                             [(l/simp [out?])])])]})
+
+;; ---------------------------------------------------------------------------
+;; One step of a merge
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.engine/merged-some [[m Merge] [rows [:vec Row]]] [:pair Merge [:vec Row]])
+
+(l/defspec what-stays
+  "The rows of `gone` that the merge `m` keeps."
+  [[m Merge] [gone [:vec Row]]] [:vec Row]
+  (rows/without-old [] gone nil (:oldest m) (:no-older m)))
+
+(l/deflemma nothing-comes-out-only-of-nothing
+  [[a [:vec Row]] [b [:vec Row]]]
+  (l/given [none (= (:out (rows/merge-shared [] a b)) [])]
+    (or (= a []) (= b [])))
+  {:proof [(l/cases a
+             [] [(l/simp)]
+             [x & xs] [(l/cases b
+                         [] [(l/simp)]
+                         [y & ys] [(l/rw [some-of-both] :at none)
+                                   (l/if [y-first (= (rows/before? y x) true)]
+                                     [(l/simp :only [y-first lean/ite-true behind-nothing] :at none)
+                                      (l/rw [(out-is-only-added-to (+ (count (cons x xs)) (count ys)) (cons y []) (cons x xs) ys (by l/omega))] :at none)
+                                      (l/simp :at none)]
+                                     [(l/simp :only [y-first Bool/false-eq-true lean/ite-false behind-nothing] :at none)
+                                      (l/rw [(out-is-only-added-to (+ (count xs) (count (cons y ys))) (cons x []) xs (cons y ys) (by l/omega))] :at none)
+                                      (l/simp :at none)])])])]})
+
+(l/deflemma with-rows-out
+  "What `out` adds behind `gone`."
+  [[m Merge] [gone [:vec Row]] [out [:vec Row]]]
+  (l/given [some (not= out [])
+            in-range (and (<= -9223372036854775808 (:oldest m)) (<= (:oldest m) 9223372036854775807))]
+    (and (= (last-of nil (concat gone out)) (last-of nil out))
+         (= (what-stays m (concat gone out))
+            (concat (what-stays m gone) (rows/without-old [] out (last-of nil gone) (:oldest m) (:no-older m))))))
+  {:proof [(l/refine [?_ (in-two-parts gone out l/none-val (:oldest m) in-range (:no-older m))])
+           (l/cases out
+             [] [(l/simp :at some)]
+             [x & xs] [(l/cases gone
+                         [] [(l/simp [last-of])]
+                         [g & more] [(l/have last-is (= (last (concat (cons g more) (cons x xs))) (last (cons x xs)))
+                                       :by [(l/rw [last-in-both last-with-one]) (l/simp)])
+                                     (l/simp :at last-is)
+                                     (l/simp [last-of last-is])])])]})
+
+(l/deflemma the-last-is-there
+  [[previous [:maybe Row]] [rows [:vec Row]]]
+  (l/given [some (not= rows [])]
+    (= (last-of previous rows) (last rows)))
+  {:proof [(l/cases rows
+             [] [(l/simp :at some)]
+             [x & xs] [(l/simp [last-of last-with-one])])]})
+
+(l/deflemma it-has-these-rows [[m Merge] [newer [:vec Row]] [older [:vec Row]]]
+  (l/given [its-newer (= (:newer-rows m) newer)
+            its-older (= (:older-rows m) older)]
+    (= m (assoc m :newer-rows newer :older-rows older)))
+  {:proof [(l/rw [(<- its-newer) (<- its-older)])]})
+
+(l/deflemma one-step
+  "One step goes on with the merge: what is done, with what is left, is the same as before, and
+  the rows to write are those of them that stay."
+  [[m Merge] [rows [:vec Row]] [gone [:vec Row]] [before [:vec Row]] [more-newer [:vec Row]] [more-older [:vec Row]]]
+  (l/given [newer-there (l/=> (= (:newer-rows m) []) (= more-newer []))
+            older-there (l/=> (= (:older-rows m) []) (= more-older []))
+            the-last (= (:previous m) (last-of nil gone))
+            so-far (= (concat before rows) (what-stays m gone))
+            in-range (and (<= -9223372036854775808 (:oldest m)) (<= (:oldest m) 9223372036854775807))]
+    (let [after (first (engine/merged-some m rows))
+          out (second (engine/merged-some m rows))]
+      (l/exists [now [:vec Row]]
+        (and (= (merged-behind now (concat (:newer-rows after) more-newer) (concat (:older-rows after) more-older))
+                (merged-behind gone (concat (:newer-rows m) more-newer) (concat (:older-rows m) more-older)))
+             (= (:previous after) (last-of nil now))
+             (= (concat before out) (what-stays m now))
+             (= after (assoc m :newer-rows (:newer-rows after) :older-rows (:older-rows after) :previous (:previous after)))))))
+  {:proof [(l/if [no-newer (= (:newer-rows m) [])]
+             [(l/have none-more := (newer-there no-newer))
+              (l/if [no-older-one (= (:older-rows m) [])]
+                [(l/simp [engine/merged-some no-newer no-older-one none-more (older-there no-older-one)])
+                 (l/refine [gone l/rfl the-last so-far ?_])
+                 (l/exact (it-has-these-rows m _ _ no-newer no-older-one))]
+                [(l/obtain [its-last stays] := (with-rows-out m gone (:older-rows m) no-older-one in-range))
+                 (l/simp [engine/merged-some no-newer no-older-one none-more])
+                 (l/refine [(concat gone (:older-rows m)) ?_ ?_ ?_])
+                 [(l/simp [merged-behind none-of-a])]
+                 [(l/rw [its-last (the-last-is-there l/none-val (:older-rows m) no-older-one)])]
+                 [(l/rw [stays (<- so-far) the-last]) (l/simp)]])]
+             [(l/if [no-older-one (= (:older-rows m) [])]
+                [(l/obtain [its-last stays] := (with-rows-out m gone (:newer-rows m) no-newer in-range))
+                 (l/simp [engine/merged-some no-newer no-older-one (older-there no-older-one)])
+                 (l/refine [(concat gone (:newer-rows m)) ?_ ?_ ?_])
+                 [(l/simp [merged-behind none-of-b])]
+                 [(l/rw [its-last (the-last-is-there l/none-val (:newer-rows m) no-newer)])]
+                 [(l/rw [stays (<- so-far) the-last]) (l/simp)]]
+                [(l/have some-out (not= (:out (rows/merge-shared [] (:newer-rows m) (:older-rows m))) [])
+                   :by [(l/intro none)
+                        (l/rcases (nothing-comes-out-only-of-nothing _ _ none) [no-a no-b])
+                        [(l/exact (no-newer no-a))]
+                        [(l/exact (no-older-one no-b))]])
+                 (l/obtain [its-last stays] := (with-rows-out m gone _ some-out in-range))
+                 (l/have all-at-once := (some-at-a-time (+ (count (:newer-rows m)) (count (:older-rows m))) gone (:newer-rows m) (:older-rows m) more-newer more-older (by l/omega)))
+                 (l/rw [(out-is-only-added-to (+ (count (:newer-rows m)) (count (:older-rows m))) gone (:newer-rows m) (:older-rows m) (by l/omega))] :at all-at-once)
+                 (l/simp [engine/merged-some no-newer no-older-one some-out])
+                 (l/refine [(concat gone (:out (rows/merge-shared [] (:newer-rows m) (:older-rows m)))) (Eq/symm all-at-once) ?_ ?_])
+                 [(l/rw [its-last (the-last-is-there l/none-val _ some-out)])]
+                 [(l/rw [stays (<- so-far) the-last]) (l/simp)]])])]})
+
+;; ---------------------------------------------------------------------------
+;; Reading the blocks of both files
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.engine/with-newer! [[engine Engine] [m Merge]] Merge)
+(l/defschema db.engine/with-older! [[engine Engine] [m Merge]] Merge)
+
+(l/defspec left-in
+  "The rows of a file with `blocks` that aren't merged yet: `rows`, and the blocks from `n` on."
+  [[rows [:vec Row]] [n :i64] [blocks [:vec [:vec Row]]]] [:vec Row]
+  (concat rows (pg/rows-of (drop (l/nat n) blocks))))
+
+(l/deflean from-here-on "List.drop_eq_getElem_cons")
+(l/deflean none-from-there-on "List.drop_eq_nil_of_le")
+
+(l/deflemma first-block-first [[block [:vec Row]] [more [:vec [:vec Row]]]]
+  (= (pg/rows-of (cons block more)) (concat block (pg/rows-of more)))
+  {:proof [(l/simp [pg/rows-of])]})
+
+(l/deflemma one-more-block [[blocks [:vec [:vec Row]]] [n :nat]]
+  (l/given [there (< n (count blocks))]
+    (= (left-in (nth blocks n) (inc (l/int n)) blocks) (left-in [] (l/int n) blocks)))
+  {:proof [(l/have next-one (= (l/nat (inc (l/int n))) (inc n)) :by [l/omega])
+           (l/have this-one (= (l/nat (l/int n)) n) :by [l/omega])
+           (l/simp :only [left-in next-one this-one behind-nothing])
+           (l/rw [(from-here-on there) first-block-first])
+           (l/simp [there])]})
+
+(l/defprop some-in-each? [[blocks [:vec [:vec Row]]]]
+  (l/forall [n :nat] (l/=> (< n (count blocks)) (pos? (count (nth blocks n))))))
+
+(l/deflemma the-files-have-some-in-each
+  [[d Disk] [dir :string] [run Run] [blocks [:vec [:vec Row]]]]
+  (l/given [has (pg/has-blocks? d dir run blocks)]
+    (some-in-each? blocks))
+  {:proof [(l/obtain [_ _ _ _ each] := has)
+           (l/intro n there)
+           (l/obtain [_ _ _ _ _ [z z-in _]] := (each n there))
+           (l/have some := (Iff/mpr List/length-pos-iff-exists-mem [z z-in]))
+           l/omega]})
+
+(l/defprop newer-loaded?
+  "`after` is the merge `m` with rows of the newer file `blocks`, if there are any left."
+  [[m Merge] [after Merge] [blocks [:vec [:vec Row]]]]
+  (and (= after (assoc m :newer-rows (:newer-rows after) :newer-read (:newer-read after)))
+       (= (left-in (:newer-rows after) (:newer-read after) blocks) (left-in (:newer-rows m) (:newer-read m) blocks))
+       (l/=> (= (:newer-rows after) []) (= (pg/rows-of (drop (l/nat (:newer-read after)) blocks)) []))
+       (<= 0 (:newer-read after))))
+
+(l/defprop older-loaded?
+  "`after` is the merge `m` with rows of the older file `blocks`, if there are any left."
+  [[m Merge] [after Merge] [blocks [:vec [:vec Row]]]]
+  (and (= after (assoc m :older-rows (:older-rows after) :older-read (:older-read after)))
+       (= (left-in (:older-rows after) (:older-read after) blocks) (left-in (:older-rows m) (:older-read m) blocks))
+       (l/=> (= (:older-rows after) []) (= (pg/rows-of (drop (l/nat (:older-read after)) blocks)) []))
+       (<= 0 (:older-read after))))
+
+(l/deflemma nothing-further [[blocks [:vec [:vec Row]]] [n :nat]]
+  (l/given [all-read (<= (count blocks) n)]
+    (= (pg/rows-of (drop n blocks)) []))
+  {:proof [(l/rw [(none-from-there-on all-read)])
+           (l/simp [pg/rows-of])]})
+
+(l/deflemma loading-newer
+  [[w :world] [engine Engine] [m Merge] [blocks [:vec [:vec Row]]]]
+  (l/given [has (pg/has-blocks? (l/deref-in w disk/disk) (:dir engine) (:newer m) blocks)
+            from-0 (<= 0 (:newer-read m))]
+    (l/exists [fates [:vec Fate]]
+      (and (= (l/after w (engine/with-newer! engine m)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))
+           (l/=> (l/returns? w (engine/with-newer! engine m))
+                 (newer-loaded? m (l/result w (engine/with-newer! engine m)) blocks)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have in-each := (the-files-have-some-in-each _ _ _ blocks has))
+           (l/have as-many (= (count (:index (:newer m))) (count blocks)) :by [(l/obtain [_ _ same _ _] := has) (l/exact same)])
+           (l/if [go-on (and (= (:newer-rows m) []) (< (:newer-read m) (count (:index (:newer m)))))]
+             [(l/obtain [none more] := go-on)
+              (l/obtain [after-it gave] := (pg/reading-a-block-of-a-run w engine (:newer m) (l/nat (:newer-read m)) blocks has (by l/omega)))
+              (l/have its-number (= (l/int (l/nat (:newer-read m))) (:newer-read m)) :by [l/omega])
+              (l/rw [its-number] :at [after-it gave])
+              (l/if [back (l/returns? w (engine/read-block! engine (:newer m) (:newer-read m)))]
+                [(l/have it-gave := (gave back))
+                 (l/obtain [found v is _] := (l/returned back))
+                 (l/rw [is] :at it-gave)
+                 (l/have found-is (= found (nth blocks (l/nat (:newer-read m)))) := it-gave)
+                 (l/have some := (in-each (l/nat (:newer-read m)) (by l/omega)))
+                 (l/simp [is] :at after-it)
+                 (l/simp [engine/with-newer! none more is])
+                 (l/refine [[(rest (:fates (l/deref-in w disk/disk))) after-it] l/rfl ?_ ?_ (by l/omega)])
+                 [(l/simp :only [none found-is])
+                  (l/have it := (one-more-block blocks (l/nat (:newer-read m)) (by l/omega)))
+                  (l/rw [its-number] :at it)
+                  (l/exact it)]
+                 [(l/intro empty)
+                  (l/simp :at empty)
+                  (l/rw [(<- found-is) empty] :at some)
+                  (l/simp :at some)]]
+                [(l/obtain [thrown v is] := (l/threw back))
+                 (l/simp [is] :at after-it)
+                 (l/simp [engine/with-newer! none more is])
+                 (l/exact [(rest (:fates (l/deref-in w disk/disk))) after-it])])]
+             [(l/simp [engine/with-newer! go-on])
+              (l/refine [[(:fates (l/deref-in w disk/disk)) l/rfl] l/rfl l/rfl ?_ from-0])
+              (l/intro none)
+              (l/refine (nothing-further blocks (l/nat (:newer-read m)) ?_))
+              (l/if [more (< (:newer-read m) (count (:index (:newer m))))]
+                [(l/exact (lean/absurd [none more] go-on))]
+                [l/omega])])]})
+
+(l/deflemma loading-older
+  [[w :world] [engine Engine] [m Merge] [blocks [:vec [:vec Row]]]]
+  (l/given [has (pg/has-blocks? (l/deref-in w disk/disk) (:dir engine) (:older m) blocks)
+            from-0 (<= 0 (:older-read m))]
+    (l/exists [fates [:vec Fate]]
+      (and (= (l/after w (engine/with-older! engine m)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))
+           (l/=> (l/returns? w (engine/with-older! engine m))
+                 (older-loaded? m (l/result w (engine/with-older! engine m)) blocks)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have in-each := (the-files-have-some-in-each _ _ _ blocks has))
+           (l/have as-many (= (count (:index (:older m))) (count blocks)) :by [(l/obtain [_ _ same _ _] := has) (l/exact same)])
+           (l/if [go-on (and (= (:older-rows m) []) (< (:older-read m) (count (:index (:older m)))))]
+             [(l/obtain [none more] := go-on)
+              (l/obtain [after-it gave] := (pg/reading-a-block-of-a-run w engine (:older m) (l/nat (:older-read m)) blocks has (by l/omega)))
+              (l/have its-number (= (l/int (l/nat (:older-read m))) (:older-read m)) :by [l/omega])
+              (l/rw [its-number] :at [after-it gave])
+              (l/if [back (l/returns? w (engine/read-block! engine (:older m) (:older-read m)))]
+                [(l/have it-gave := (gave back))
+                 (l/obtain [found v is _] := (l/returned back))
+                 (l/rw [is] :at it-gave)
+                 (l/have found-is (= found (nth blocks (l/nat (:older-read m)))) := it-gave)
+                 (l/have some := (in-each (l/nat (:older-read m)) (by l/omega)))
+                 (l/simp [is] :at after-it)
+                 (l/simp [engine/with-older! none more is])
+                 (l/refine [[(rest (:fates (l/deref-in w disk/disk))) after-it] l/rfl ?_ ?_ (by l/omega)])
+                 [(l/simp :only [none found-is])
+                  (l/have it := (one-more-block blocks (l/nat (:older-read m)) (by l/omega)))
+                  (l/rw [its-number] :at it)
+                  (l/exact it)]
+                 [(l/intro empty)
+                  (l/simp :at empty)
+                  (l/rw [(<- found-is) empty] :at some)
+                  (l/simp :at some)]]
+                [(l/obtain [thrown v is] := (l/threw back))
+                 (l/simp [is] :at after-it)
+                 (l/simp [engine/with-older! none more is])
+                 (l/exact [(rest (:fates (l/deref-in w disk/disk))) after-it])])]
+             [(l/simp [engine/with-older! go-on])
+              (l/refine [[(:fates (l/deref-in w disk/disk)) l/rfl] l/rfl l/rfl ?_ from-0])
+              (l/intro none)
+              (l/refine (nothing-further blocks (l/nat (:older-read m)) ?_))
+              (l/if [more (< (:older-read m) (count (:index (:older m))))]
+                [(l/exact (lean/absurd [none more] go-on))]
+                [l/omega])])]})
+
+;; ---------------------------------------------------------------------------
+;; The loop
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.engine/merge-some!
+  [[engine Engine] [m Merge] [rows [:vec Row]] [left :i64]] [:pair Merge [:vec Row]])
+(l/defrecursion-fuel db.engine/merge-some! (inc (l/nat left)))
+
+(l/defprop goes-on?
+  "`after` is the merge `m` some steps further: what is done, `now`, with what is left of both files,
+  is what `gone` was with what was left, and `out` are the rows to write."
+  [[m Merge] [gone [:vec Row]] [after Merge] [now [:vec Row]] [out [:vec Row]] [before [:vec Row]]
+   [newer [:vec [:vec Row]]] [older [:vec [:vec Row]]]]
+  (and (= (merged-behind now (left-in (:newer-rows after) (:newer-read after) newer) (left-in (:older-rows after) (:older-read after) older))
+          (merged-behind gone (left-in (:newer-rows m) (:newer-read m) newer) (left-in (:older-rows m) (:older-read m) older)))
+       (= (:previous after) (last-of nil now))
+       (= (concat before out) (what-stays m now))
+       (<= 0 (:newer-read after))
+       (<= 0 (:older-read after))
+       (= after (assoc m :newer-rows (:newer-rows after) :older-rows (:older-rows after) :previous (:previous after)
+                       :newer-read (:newer-read after) :older-read (:older-read after)))))
+
+(l/deflemma loading-changes-nothing-else [[m Merge] [a Merge] [b Merge]]
+  (l/given [a-is (= a (assoc m :newer-rows (:newer-rows a) :newer-read (:newer-read a)))
+            b-is (= b (assoc a :older-rows (:older-rows b) :older-read (:older-read b)))]
+    (and (= (:newer-rows b) (:newer-rows a)) (= (:newer-read b) (:newer-read a))
+         (= (:older-rows a) (:older-rows m)) (= (:older-read a) (:older-read m))
+         (= (:previous b) (:previous m)) (= (:oldest b) (:oldest m)) (= (:no-older b) (:no-older m))))
+  {:proof [(l/rw [b-is a-is]) (l/simp)]})
+
+(l/deflemma merging-changes-nothing-else [[m Merge] [a Merge] [b Merge] [c Merge]]
+  (l/given [a-is (= a (assoc m :newer-rows (:newer-rows a) :newer-read (:newer-read a)))
+            b-is (= b (assoc a :older-rows (:older-rows b) :older-read (:older-read b)))
+            c-is (= c (assoc b :newer-rows (:newer-rows c) :older-rows (:older-rows c) :previous (:previous c)))]
+    (= c (assoc m :newer-rows (:newer-rows c) :older-rows (:older-rows c) :previous (:previous c)
+                :newer-read (:newer-read c) :older-read (:older-read c))))
+  {:proof [(l/rw [c-is b-is a-is])]})
+
+(l/deflemma a-step-goes-on
+  "Load a block of each file where one is needed, and merge."
+  [[m Merge] [a Merge] [b Merge] [rows [:vec Row]] [gone [:vec Row]] [before [:vec Row]]
+   [newer [:vec [:vec Row]]] [older [:vec [:vec Row]]]]
+  (l/given [newer-ok (newer-loaded? m a newer)
+            older-ok (older-loaded? a b older)
+            from-0 (and (<= 0 (:newer-read m)) (<= 0 (:older-read m)))
+            the-last (= (:previous m) (last-of nil gone))
+            so-far (= (concat before rows) (what-stays m gone))
+            in-range (and (<= -9223372036854775808 (:oldest m)) (<= (:oldest m) 9223372036854775807))]
+    (l/exists [now [:vec Row]]
+      (goes-on? m gone (first (engine/merged-some b rows)) now (second (engine/merged-some b rows)) before newer older)))
+  {:proof [(l/obtain [a-is a-left a-none a-from-0] := newer-ok)
+           (l/obtain [b-is b-left b-none b-from-0] := older-ok)
+           (l/obtain [rows-same read-same older-rows-same older-read-same previous-same oldest-same end-same] := (loading-changes-nothing-else m a b a-is b-is))
+           (l/have stays-same := (fn [gone] (by (l/have it (= (what-stays b gone) (what-stays m gone)) :by [(l/simp :only [what-stays oldest-same end-same])]) (l/exact it))))
+           (l/obtain [now same-end last-is stays c-is]
+             := (one-step b rows gone before (pg/rows-of (drop (l/nat (:newer-read b)) newer)) (pg/rows-of (drop (l/nat (:older-read b)) older))
+                          (by (l/rw [rows-same read-same]) (l/exact a-none)) b-none (by (l/rw [previous-same]) (l/exact the-last))
+                          (by (l/rw [stays-same]) (l/exact so-far)) (by (l/rw [oldest-same]) (l/exact in-range))))
+           (l/have in-all := (merging-changes-nothing-else m a b _ a-is b-is c-is))
+           (l/have read-on (= (:newer-read (first (engine/merged-some b rows))) (:newer-read b)) :by [(l/rw [c-is])])
+           (l/have older-read-on (= (:older-read (first (engine/merged-some b rows))) (:older-read b)) :by [(l/rw [c-is])])
+           (l/have newer-left (= (left-in (:newer-rows b) (:newer-read b) newer) (left-in (:newer-rows m) (:newer-read m) newer))
+             :by [(l/rw [rows-same read-same a-left])])
+           (l/have older-left (= (left-in (:older-rows b) (:older-read b) older) (left-in (:older-rows m) (:older-read m) older))
+             :by [(l/rw [b-left older-rows-same older-read-same])])
+           (l/refine [now ?_ last-is ?_ ?_ ?_ in-all])
+           [(l/rw [read-on older-read-on (<- newer-left) (<- older-left)]) (l/exact same-end)]
+           [(l/rw [stays stays-same])]
+           [(l/rw [read-on read-same]) (l/exact a-from-0)]
+           [(l/rw [older-read-on]) (l/exact b-from-0)]]})
+
+(l/deflemma one-and-then-more
+  [[m Merge] [gone [:vec Row]] [a Merge] [then [:vec Row]] [between [:vec Row]] [b Merge] [now [:vec Row]] [out [:vec Row]]
+   [before [:vec Row]] [newer [:vec [:vec Row]]] [older [:vec [:vec Row]]]]
+  (l/given [first-one (goes-on? m gone a then between before newer older)
+            more (goes-on? a then b now out before newer older)]
+    (goes-on? m gone b now out before newer older))
+  {:proof [(l/obtain [a-same _ _ _ _ a-is] := first-one)
+           (l/obtain [b-same b-last b-stays b-newer b-older b-is] := more)
+           (l/have oldest-same (= (:oldest a) (:oldest m)) :by [(l/rw [a-is])])
+           (l/have end-same (= (:no-older a) (:no-older m)) :by [(l/rw [a-is])])
+           (l/refine [(Eq/trans b-same a-same) b-last ?_ b-newer b-older ?_])
+           [(l/rw [b-stays]) (l/simp :only [what-stays oldest-same end-same])]
+           [(l/rw [b-is a-is])]]})
+
+(l/deflemma merging-goes-on
+  "After some steps the merge is further, or the disk failed. No file changes."
+  [[depth :nat] [w :world] [engine Engine] [m Merge] [rows [:vec Row]] [left :i64]
+   [gone [:vec Row]] [before [:vec Row]] [newer [:vec [:vec Row]]] [older [:vec [:vec Row]]]]
+  (l/given [has-newer (pg/has-blocks? (l/deref-in w disk/disk) (:dir engine) (:newer m) newer)
+            has-older (pg/has-blocks? (l/deref-in w disk/disk) (:dir engine) (:older m) older)
+            from-0 (and (<= 0 (:newer-read m)) (<= 0 (:older-read m)))
+            the-last (= (:previous m) (last-of nil gone))
+            so-far (= (concat before rows) (what-stays m gone))
+            in-range (and (<= -9223372036854775808 (:oldest m)) (<= (:oldest m) 9223372036854775807))
+            some-left (<= 0 left)
+            enough (< left (l/int depth))]
+    (l/exists [fates [:vec Fate]]
+      (and (= (l/after w (l/to-depth depth (engine/merge-some! engine m rows left)))
+              (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))
+           (l/=> (l/returns? w (l/to-depth depth (engine/merge-some! engine m rows left)))
+                 (l/exists [now [:vec Row]]
+                   (goes-on? m gone (first (l/result w (l/to-depth depth (engine/merge-some! engine m rows left)))) now
+                             (second (l/result w (l/to-depth depth (engine/merge-some! engine m rows left)))) before newer older))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/induction depth :generalizing [w m rows left gone] :ih ih
+             0        [l/omega]
+             (inc k)  [(l/if [done (= left 0)]
+                         [(l/refine [(:fates (l/deref-in w disk/disk)) ?_ (fn [_] [gone ?_])])
+                          [(l/simp [engine/merge-some! done pg/with-fates])]
+                          [(l/simp [engine/merge-some! done])
+                           (l/exact [l/rfl the-last so-far (And/left from-0) (And/right from-0) l/rfl])]]
+                         [(l/obtain [f1 after-1 ok-1] := (loading-newer w engine m newer has-newer (And/left from-0)))
+                          (l/if [back-1 (l/returns? w (engine/with-newer! engine m))]
+                            [(l/have loaded-1 := (ok-1 back-1))
+                             (l/obtain [a v1 is-1 _] := (l/returned back-1))
+                             (l/simp [is-1] :at [after-1 loaded-1])
+                             (l/have a-has-them (and (= (:older a) (:older m)) (= (:older-read a) (:older-read m)))
+                               :by [(l/rw [(And/left loaded-1)]) (l/simp)])
+                             (l/obtain [f2 after-2 ok-2]
+                               := (loading-older v1 engine a older (by (l/rw [after-1 (And/left a-has-them)]) (l/exact has-older))
+                                                 (by (l/rw [(And/right a-has-them)]) (l/exact (And/right from-0)))))
+                             (l/if [back-2 (l/returns? v1 (engine/with-older! engine a))]
+                               [(l/have loaded-2 := (ok-2 back-2))
+                                (l/obtain [b v2 is-2 _] := (l/returned back-2))
+                                (l/simp [is-2] :at [after-2 loaded-2])
+                                (l/obtain [now on] := (a-step-goes-on m a b rows gone before newer older loaded-1 loaded-2 from-0 the-last so-far in-range))
+                                (l/have further := on)
+                                (l/obtain [_ last-now stays-now newer-now older-now c-is] := on)
+                                (l/have c-has-them (and (= (:newer (first (engine/merged-some b rows))) (:newer m)) (= (:older (first (engine/merged-some b rows))) (:older m))
+                                                        (= (:oldest (first (engine/merged-some b rows))) (:oldest m)) (= (:no-older (first (engine/merged-some b rows))) (:no-older m)))
+                                  :by [(l/rw [c-is]) (l/simp)])
+                                (l/obtain [its-newer its-older its-oldest its-end] := c-has-them)
+                                (l/obtain [f3 after-3 more]
+                                  := (ih v2 (first (engine/merged-some b rows)) (second (engine/merged-some b rows)) (dec left) (by l/omega) now
+                                         (by (l/rw [after-2 after-1 its-newer]) (l/exact has-newer))
+                                         (by (l/rw [after-2 after-1 its-older]) (l/exact has-older))
+                                         [newer-now older-now] last-now
+                                         (by (l/rw [stays-now]) (l/simp :only [what-stays its-oldest its-end]))
+                                         (by (l/rw [its-oldest]) (l/exact in-range))
+                                         (by l/omega) (by l/omega)))
+                                (l/refine [f3 ?_ (fn [back] ?_)])
+                                [(l/simp [engine/merge-some! done is-1 is-2])
+                                 (l/exact (Eq/trans after-3 (by (l/rw [after-2 after-1]) l/rfl)))]
+                                [(l/simp [engine/merge-some! done is-1 is-2] :at back)
+                                 (l/simp [engine/merge-some! done is-1 is-2])
+                                 (l/obtain [then on-then] := (more back))
+                                 (l/exact [then (one-and-then-more m gone _ now _ _ then _ before newer older further on-then)])]]
+                               [(l/obtain [thrown v2 is-2] := (l/threw back-2))
+                                (l/simp [is-2] :at after-2)
+                                (l/refine [f2 ?_ (fn [back] ?_)])
+                                [(l/simp [engine/merge-some! done is-1 is-2])
+                                 (l/rw [after-2 after-1])
+                                 l/rfl]
+                                [(l/simp [engine/merge-some! done is-1 is-2] :at back)]])]
+                            [(l/obtain [thrown v1 is-1] := (l/threw back-1))
+                             (l/simp [is-1] :at after-1)
+                             (l/refine [f1 ?_ (fn [back] ?_)])
+                             [(l/simp [engine/merge-some! done is-1 after-1])]
+                             [(l/simp [engine/merge-some! done is-1] :at back)]])])])]})
+
+;; ---------------------------------------------------------------------------
+;; The file of a merge that isn't finished
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-free-number
+  "The number of a file with nothing written yet is none of those that count."
+  [[d Disk] [dir :string] [runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [next-id :i64] [id :i64]]
+  (l/given [on-disk (flushing/runs-on-disk? d dir runs written next-id)
+            free (= (written id) [])]
+    (l/forall [run :in runs] (not= (:id run) id)))
+  {:proof [(l/intro run in same)
+           (l/have some := ((And/right (And/right on-disk)) run in))
+           (l/rw [same free] :at some)
+           (l/simp :at some)]})
+
+(l/deflemma another-run-is-another-file
+  [[dir :string] [id :i64] [other :i64]]
+  (l/given [another (not= other id)]
+    (and (not (l/in? (engine/run-path dir other) [(engine/run-path dir id)]))
+         (not (l/in? (engine/files-path dir) [(engine/run-path dir id)]))))
+  {:proof [(l/obtain [not-files _] := (flushing/a-run-is-not-files dir id (by l/omega)))
+           (l/refine [(fn [in] ?_) (fn [in] ?_)])
+           [(l/simp :at in)
+            (l/exact (another (flushing/another-number-another-name dir other (by l/omega) id (by l/omega) in)))]
+           [(l/simp :at in)
+            (l/exact (not-files (Eq/symm in)))]]})
+
+(l/deflemma others-are-still-there
+  "The files that count stay while the one with the free number `id` is written."
+  [[d Disk] [e Disk] [dir :string] [runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [next-id :i64] [id :i64]]
+  (l/given [on-disk (flushing/runs-on-disk? d dir runs written next-id)
+            free (= (written id) [])
+            stay (disk/others-stay? d e [(engine/run-path dir id)])]
+    (flushing/runs-on-disk? e dir runs written next-id))
+  {:proof [(l/have another := (a-free-number d dir runs written next-id (by l/omega) id (by l/omega) on-disk free))
+           (l/refine [(fn [run in] ?_) (And/right on-disk)])
+           (l/obtain [whole at-least below] := ((And/left on-disk) run in))
+           (l/exact [(flushing/still-whole d e _ dir run _ stay
+                                           (And/left (another-run-is-another-file dir id (by l/omega) (:id run) (by l/omega) (another run in))) whole)
+                     at-least below])]})
+
+(l/deflemma right-while-a-file-is-written
+  "The engine is right while the file with the free number `id` is written."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [e Disk] [id :i64]]
+  (l/given [ok (flushing/right? w engine written saved)
+            free (= (written id) [])
+            stay (disk/others-stay? (l/deref-in w disk/disk) e [(engine/run-path (:dir engine) id)])]
+    (flushing/right? (l/reset-in w disk/disk e) engine written saved))
+  {:proof [(l/obtain [[ready state-in memory-right files-right older] sound its-dir its-parent versions says on-disk numbers free-ones] := ok)
+           (l/have all-numbers := numbers)
+           (l/obtain [from-0 _] := numbers)
+           (l/have its-own := (on-disk (l/deref-in w (:state engine)) (by (l/simp))))
+           (l/have own-now := (others-are-still-there _ e (:dir engine) _ written _ (by l/omega) id (by l/omega) its-own free stay))
+           (l/refine [[ready state-in memory-right [(fn [run in] ?_) (And/right files-right)] older]
+                      ((And/left (And/right stay)) sound)
+                      (by (l/simp) (l/rw [(And/left stay)]) (l/exact its-dir))
+                      (by (l/simp) (l/rw [(And/left stay)]) (l/exact its-parent))
+                      versions
+                      (flushing/still-says _ e (:dir engine) id (by l/omega) saved stay says)
+                      (fn [state in] (others-are-still-there _ e (:dir engine) _ written _ (by l/omega) id (by l/omega) (on-disk state in) free stay))
+                      all-numbers free-ones])
+           (l/exact (flushing/a-whole-file-has-its-blocks e (:dir engine) run _ (And/left ((And/left own-now) run in))))]})
+
+;; ---------------------------------------------------------------------------
+;; No read changes
+;; ---------------------------------------------------------------------------
+
+(l/defprop reads-the-same?
+  "Whether `a` and `b` give every key the same value, at each version from `from` on, and have
+  the same rows that are newer than `from`."
+  [[a [:vec Row]] [b [:vec Row]] [from :i64]]
+  (and (l/forall [key :string version :i64 value :string]
+         (l/=> (<= from version)
+               (l/iff (pv/has? a key version value) (pv/has? b key version value))))
+       (l/forall [row Row]
+         (l/=> (< from (:version row))
+               (l/iff (l/in? row a) (l/in? row b))))))
+
+(l/deflemma the-same-rows-give-the-same
+  [[a [:vec Row]] [b [:vec Row]] [key :string] [version :i64] [value :string]]
+  (l/given [same (flushing/same-rows? a b)]
+    (l/iff (pv/has? a key version value) (pv/has? b key version value)))
+  {:proof [(l/have each (l/forall [row Row] (l/iff (l/in? row a) (l/in? row b))) := same)
+           (l/simp [pv/has? pr/sees? each])]})
+
+(l/deflemma the-same-rows-read-the-same
+  [[a [:vec Row]] [b [:vec Row]] [state State]]
+  (l/given [same (flushing/same-rows? a b)]
+    (reads-the-same? a b (:oldest state)))
+  {:proof [(l/exact [(fn [key version in-range value _] (the-same-rows-give-the-same a b key version in-range value same))
+                     (fn [row _] (same row))])]})
+
+(l/deflemma reading-on
+  "Where `a` reads like `b` from the oldest version of `later` on, and `b` like `c` from that of
+  `state` on, `a` reads like `c`."
+  [[a [:vec Row]] [b [:vec Row]] [c [:vec Row]] [later State] [state State]]
+  (l/given [ab (reads-the-same? a b (:oldest later))
+            bc (reads-the-same? b c (:oldest state))
+            in-turn (<= (:oldest state) (:oldest later))]
+    (reads-the-same? a c (:oldest later)))
+  {:proof [(l/obtain [read-ab newer-ab] := ab)
+           (l/obtain [read-bc newer-bc] := bc)
+           (l/refine [(fn [key version in-range value since] ?_) (fn [row newer] ?_)])
+           [(l/rw [(read-ab key version in-range value since) (read-bc key version in-range value (by l/omega))])]
+           [(l/rw [(newer-ab row newer) (newer-bc row (by l/omega))])]]})
+
+(l/deflemma merged-is-merged [[a [:vec Row]] [b [:vec Row]]]
+  (= (rows/merged a b) (merged-behind [] a b))
+  {:proof [(l/simp [rows/merged merged-behind])]})
+
+(l/defthm one-file-for-two
+  "The rows of two neighbours can be replaced with what a merge keeps of them, whatever the
+  newer files and the older ones have."
+  [[above [:vec Row]] [a [:vec Row]] [b [:vec Row]] [below [:vec Row]] [oldest :i64] [no-older :bool]]
+  (l/given [ordered-a (pr/in-order? a)
+            ordered-b (pr/in-order? b)
+            b-is-older (pv/older-than? b a)
+            a-above (pv/older-than? a above)
+            b-above (pv/older-than? b above)
+            none-older (l/=> (= no-older true) (= below []))]
+    (reads-the-same? (concat above (rows/without-old [] (rows/merged a b) nil oldest no-older) below)
+                     (concat above a b below)
+                     oldest))
+  {:proof [(l/have different (pr/apart? a b)
+             :by [(l/intro x x-in y y-in)
+                  (l/have is-older := (b-is-older y y-in x x-in))
+                  l/grind])
+           (l/obtain [ordered members] := (pr/ordered-rows-are-merged a b ordered-a ordered-b different))
+           (l/refine [(fn [key version version-range value seen] ?_) (fn [row newer] ?_)])
+           [(l/have all-above (pv/older-than? (rows/merged a b) above)
+              :by [(l/intro x x-in y y-in)
+                   (l/rcases (Iff/mp (members x) x-in) [of-a of-b])
+                   [(l/exact (a-above x of-a y y-in))]
+                   [(l/exact (b-above x of-b y y-in))]])
+            (l/have shorter := (pv/merging-changes-no-read above (rows/merged a b) below oldest (by l/omega) no-older key version version-range value
+                                                           ordered all-above none-older seen))
+            (l/have as-before := (the-same-rows-give-the-same (concat above (rows/merged a b) below) (concat above a b below) key version version-range value
+                                                              (fn [row] (by (l/have it := (members row)) (l/simp [it]) l/grind))))
+            (l/exact (both-the-same shorter as-before))]
+           [(l/obtain [_ from-rows why _] := (pr/only-old-rows-are-left-out (rows/merged a b) nil oldest (by l/omega) no-older ordered (by (l/simp [pr/behind-it?]))))
+            (l/have stays (l/iff (l/in? row (rows/without-old [] (rows/merged a b) nil oldest no-older)) (or (l/in? row a) (l/in? row b)))
+              :by [(l/rw [(<- members)])
+                   (l/constructor)
+                   [(l/exact (from-rows row))]
+                   [(l/intro in)
+                    (l/rcases (why row in) [there [[p _ _ older old] [_ _ old]]])
+                    [(l/exact there)]
+                    [l/omega]
+                    [l/omega]]])
+            (l/simp [stays])
+            l/grind]]})
+
+;; ---------------------------------------------------------------------------
+;; The files after a merge
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.engine/with-merged [[runs [:vec Run]] [m Merge] [run Run]] [:vec Run])
+
+(l/defspec in-their-place
+  "The file `run`, or none when it has no rows."
+  [[run Run]] [:vec Run]
+  (if (empty? (:index run)) [] [run]))
+
+(l/deflemma each-in-turn [[a [:vec Run]] [b [:vec Run]] [m Merge] [run Run]]
+  (= (engine/with-merged (concat a b) m run) (concat (engine/with-merged a m run) (engine/with-merged b m run)))
+  {:proof [(l/simp [engine/with-merged])]})
+
+(l/deflemma other-files-stay [[runs [:vec Run]] [m Merge] [run Run]]
+  (l/given [others (l/forall [r :in runs] (and (not= (:id r) (:id (:newer m))) (not= (:id r) (:id (:older m)))))]
+    (= (engine/with-merged runs m run) runs))
+  {:proof [(l/induction runs :ih ih
+             [] [(l/simp [engine/with-merged])]
+             [r & more] [(l/obtain [not-newer not-older] := (others r List/first-is-in))
+                         (l/have rest-stays := (ih (fn [other in] (others other (List/in-rest _ in)))))
+                         (l/simp [engine/with-merged] :at [rest-stays ⊢])
+                         (l/simp [not-newer not-older rest-stays])])]})
+
+(l/deflemma two-become-one [[front [:vec Run]] [behind [:vec Run]] [m Merge] [run Run]]
+  (l/given [apart (not= (:id (:newer m)) (:id (:older m)))
+            in-front (l/forall [r :in front] (and (not= (:id r) (:id (:newer m))) (not= (:id r) (:id (:older m)))))
+            further (l/forall [r :in behind] (and (not= (:id r) (:id (:newer m))) (not= (:id r) (:id (:older m)))))]
+    (= (engine/with-merged (concat front [(:newer m) (:older m)] behind) m run)
+       (concat front (in-their-place run) behind)))
+  {:proof [(l/have the-two (= (engine/with-merged [(:newer m) (:older m)] m run) (in-their-place run))
+             :by [(l/simp [engine/with-merged in-their-place apart])])
+           (l/rw [each-in-turn each-in-turn (other-files-stay front m run in-front) (other-files-stay behind m run further) the-two])]})
+
+(l/deflemma only-that-one [[run Run] [r Run]]
+  (l/given [in (l/in? r (in-their-place run))]
+    (and (= r run) (pos? (count (:index run)))))
+  {:proof [(l/if [none (= (:index run) [])]
+             [(l/simp [in-their-place none] :at in)]
+             [(l/simp [in-their-place none] :at in)
+              (l/exact [in (Iff/mpr there-are-some none)])])]})
+
+(l/deflemma alone [[run Run] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/pairwise? [newer older] (and (not= (:id newer) (:id older))
+                                  (pv/older-than? (pg/rows-of (written (:id older))) (pg/rows-of (written (:id newer)))))
+               (in-their-place run))
+  {:proof [(l/if [none (= (:index run) [])]
+             [(l/simp [in-their-place none])]
+             [(l/simp [in-their-place none])])]})
+
+(l/deflemma the-merged-files-are-right
+  "With the file `run` in place of the two, all files are still right."
+  [[e Disk] [dir :string] [front [:vec Run]] [behind [:vec Run]] [m Merge] [run Run]
+   [written [:fn :i64 [:vec [:vec Row]]]] [next-id :i64] [blocks [:vec [:vec Row]]]]
+  (l/given [before (flushing/runs-on-disk? e dir (concat front [(:newer m) (:older m)] behind) written next-id)
+            another (l/forall [r :in (concat front [(:newer m) (:older m)] behind)] (not= (:id r) (:id run)))
+            from-0 (<= 0 (:id run))
+            below (< (:id run) next-id)
+            whole (flushing/whole-file? e dir run blocks)
+            rows-are (l/forall [r :in (pg/rows-of blocks)]
+                       (or (l/in? r (pg/rows-of (written (:id (:newer m))))) (l/in? r (pg/rows-of (written (:id (:older m)))))))]
+    (flushing/runs-on-disk? e dir (concat front (in-their-place run) behind) (flushing/with-file written (:id run) blocks) next-id))
+  {:proof [(l/obtain [each order some-in] := before)
+           (l/have same (l/forall [r :in (concat front [(:newer m) (:older m)] behind)]
+                          (= (flushing/with-file written (:id run) blocks (:id r)) (written (:id r))))
+             :by [(l/intro r in) (l/have other := (another r in)) (l/simp [flushing/with-file other])])
+           (l/have its-own (= (flushing/with-file written (:id run) blocks (:id run)) blocks) :by [(l/simp [flushing/with-file])])
+           (l/have as-many (= (count (:index run)) (count blocks))
+             :by [(l/obtain [_ _ same-count _ _] := (flushing/a-whole-file-has-its-blocks e dir run blocks whole)) (l/exact same-count)])
+           (l/simp :only [List/pairwise-append List/pairwise-cons List/mem-append List/mem-cons] :at [order same each some-in])
+           (l/obtain [[of-front [_ of-each]] [of-behind across]] := order)
+           (l/have in-front := (fn [r in] (same r (Or/inl (Or/inl in)))))
+           (l/have further := (fn [r in] (same r (Or/inr in))))
+           (l/refine [(fn [r in] ?_) ?_ (fn [r in] ?_)])
+           [(l/simp :at in)
+            (l/rcases in [in here in])
+            [(l/rw [(in-front r in)]) (l/exact (each r (Or/inl (Or/inl in))))]
+            [(l/rw [(And/left (only-that-one run r here)) its-own]) (l/exact [whole from-0 below])]
+            [(l/rw [(further r in)]) (l/exact (each r (Or/inr in)))]]
+           [(l/simp :only [List/pairwise-append])
+            (l/refine [[?_ (alone run _) (fn [a a-in b b-in] ?_)] ?_ (fn [a a-in b b-in] ?_)])
+            [(l/exact (flushing/pairs-of-these-that-are-more
+                        (fn [a-in b-in it] (by (l/rw [(in-front _ a-in) (in-front _ b-in)]) (l/exact it))) of-front))]
+            [(l/rw [(And/left (only-that-one run b b-in)) its-own (in-front a a-in)])
+             (l/refine [(another a (by (l/simp [a-in]))) (fn [x x-in y y-in] ?_)])
+             (l/rcases (rows-are x x-in) [of-newer of-older])
+             [(l/exact ((And/right (of-each a a-in _ (Or/inl l/rfl))) x of-newer y y-in))]
+             [(l/exact ((And/right (of-each a a-in _ (Or/inr (Or/inl l/rfl)))) x of-older y y-in))]]
+            [(l/exact (flushing/pairs-of-these-that-are-more
+                        (fn [a-in b-in it] (by (l/rw [(further _ a-in) (further _ b-in)]) (l/exact it))) of-behind))]
+            [(l/simp :only [List/mem-append] :at a-in)
+             (l/rw [(further b b-in)])
+             (l/rcases a-in [in here])
+             [(l/rw [(in-front a in)]) (l/exact (across a (Or/inl in) b b-in))]
+             [(l/rw [(And/left (only-that-one run a here)) its-own])
+              (l/refine [(fn [is] (another b (by (l/simp [b-in])) (Eq/symm is))) (fn [x x-in y y-in] ?_)])
+              (l/rcases (rows-are y y-in) [of-newer of-older])
+              [(l/exact ((And/right (across _ (Or/inr (Or/inl l/rfl)) b b-in)) x x-in y of-newer))]
+              [(l/exact ((And/right (across _ (Or/inr (Or/inr (Or/inl l/rfl))) b b-in)) x x-in y of-older))]]]]
+           [(l/simp :at in)
+            (l/rcases in [in here in])
+            [(l/rw [(in-front r in)]) (l/exact (some-in r (Or/inl (Or/inl in))))]
+            [(l/obtain [is there] := (only-that-one run r here))
+             (l/rw [is its-own (<- as-many)])
+             (l/exact there)]
+            [(l/rw [(further r in)]) (l/exact (some-in r (Or/inr in)))]]]})
+
+;; ---------------------------------------------------------------------------
+;; A merge in progress
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.engine/merged? [[m Merge]] :bool)
+
+
+(l/defprop still-kept?
+  "Whether the versions from `oldest` on are all that must still be readable: those that were,
+  but none that is so far back that it may go."
+  [[state State] [oldest :i64]]
+  (and (<= (:oldest state) oldest)
+       (<= oldest (max (:oldest state) (-' (:flushed state) (engine/kept-versions))))))
+
+(l/deflemma minus-is-exact
+  "jank's `-` gives the difference when both numbers aren't negative."
+  [[a :i64] [b :i64]]
+  (l/given [a-from-0 (<= 0 a)
+            b-from-0 (<= 0 b)]
+    (= (- a b) (-' a b)))
+  {:proof [(l/simp :only [l/jank-sub l/jank-wrap32 l/jank-wrap64])
+           (l/split)
+           (l/all-goals l/omega)]})
+
+(l/deflemma the-oldest-is-a-number [[state State] [m Merge]]
+  (l/given [numbers (flushing/numbers-in-order? state)
+            kept (still-kept? state (:oldest m))]
+    (and (<= 0 (:oldest m)) (<= (:oldest m) 9223372036854775807)
+         (<= (:oldest m) (max 0 (-' (:flushed state) (engine/kept-versions))))))
+  {:proof [(l/obtain [_ _ behind room [from-0 at-most far] _] := numbers)
+           (l/simp :only [still-kept? engine/kept-versions] :at [kept far ⊢])
+           (l/obtain [at-least not-more] := kept)
+           (l/exact [(by l/omega) (by l/omega) (by l/omega)])]})
+
+(l/deflemma still-kept-later
+  "What was kept for a merge is kept when there are more transactions in files."
+  [[state State] [later State] [oldest :i64]]
+  (l/given [kept (still-kept? state oldest)
+            same (= (:oldest later) (:oldest state))
+            more (<= (:flushed state) (:flushed later))]
+    (still-kept? later oldest))
+  {:proof [(l/simp :only [still-kept?] :at [kept ⊢])
+           l/omega]})
+
+(l/defprop in-progress?
+  "Whether the engine can go on with the merge `m` of two neighbours among the files of `state`:
+  `gone` are the rows it has gone through, and its file has `blocks` with those that stay."
+  [[d Disk] [dir :string] [state State] [written [:fn :i64 [:vec [:vec Row]]]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]]]
+  (and (l/exists [front [:vec Run] behind [:vec Run]]
+         (and (= (:runs state) (concat front [(:newer m) (:older m)] behind))
+              (l/=> (= (:no-older m) true) (= behind []))))
+       (and (<= 0 (:id m)) (< (:id m) (:next-id state)) (= (written (:id m)) []))
+       (still-kept? state (:oldest m))
+       (= (:path (:file m)) (engine/run-path dir (:id m)))
+       (l/exists [data [:vec :char]] (new-file/written-so-far? d (:file m) data blocks))
+       (= (pg/rows-of blocks) (what-stays m gone))
+       (= (:previous m) (last-of nil gone))
+       (and (<= 0 (:newer-read m)) (<= 0 (:older-read m)))
+       (= (merged-behind gone (left-in (:newer-rows m) (:newer-read m) (written (:id (:newer m))))
+                         (left-in (:older-rows m) (:older-read m) (written (:id (:older m)))))
+          (rows/merged (pg/rows-of (written (:id (:newer m)))) (pg/rows-of (written (:id (:older m))))))))
+
+(l/deflemma the-same-steps
+  "The number of steps that `merge-part!` takes is less than what the model allows."
+  [[w :world] [engine Engine] [m Merge] [rows [:vec Row]] [left :i64]]
+  (and (= (l/after w (engine/merge-some! engine m rows left)) (l/after w (l/to-depth (inc (l/nat left)) (engine/merge-some! engine m rows left))))
+       (l/iff (l/returns? w (engine/merge-some! engine m rows left)) (l/returns? w (l/to-depth (inc (l/nat left)) (engine/merge-some! engine m rows left))))
+       (= (l/result w (engine/merge-some! engine m rows left)) (l/result w (l/to-depth (inc (l/nat left)) (engine/merge-some! engine m rows left)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/exact [l/rfl Iff/rfl l/rfl])]})
+
+(l/deflemma what-is-gone-is-in-order
+  "The rows that a merge has gone through are the first of all the merged rows."
+  [[now [:vec Row]] [a [:vec Row]] [b [:vec Row]] [all [:vec Row]]]
+  (l/given [so-far (= (merged-behind now a b) all)
+            ordered (pr/in-order? all)]
+    (and (pr/in-order? now)
+         (l/forall [row :in now] (l/in? row all))))
+  {:proof [(l/have parts := (out-is-only-added-to _ now a b (Nat/le-refl _)))
+           (l/simp [merged-behind parts] :at so-far)
+           (l/rw [(<- so-far)] :at ordered)
+           (l/rw [(<- so-far)])
+           (l/simp :only [pr/in-order? List/pairwise-append] :at [ordered ⊢])
+           (l/exact [(And/left ordered) (fn [row in] (by (l/simp [in])))])]})
+
+(l/deflemma the-rows-to-write
+  "What a merge gives to write is in order, and has rows of the two files."
+  [[m Merge] [now [:vec Row]] [a [:vec Row]] [b [:vec Row]] [newer [:vec Row]] [older [:vec Row]]
+   [before [:vec Row]] [rows [:vec Row]]]
+  (l/given [so-far (= (merged-behind now a b) (rows/merged newer older))
+            those (= (concat before rows) (what-stays m now))
+            in-range (and (<= -9223372036854775808 (:oldest m)) (<= (:oldest m) 9223372036854775807))
+            ordered-newer (pr/in-order? newer)
+            ordered-older (pr/in-order? older)
+            is-older (pv/older-than? older newer)]
+    (and (pr/in-order? (concat before rows))
+         (pr/in-order? rows)
+         (l/forall [row :in (concat before rows)] (or (l/in? row newer) (l/in? row older)))))
+  {:proof [(l/have different (pr/apart? newer older)
+             :by [(l/intro x x-in y y-in)
+                  (l/have before-it := (is-older y y-in x x-in))
+                  l/grind])
+           (l/obtain [ordered members] := (pr/ordered-rows-are-merged newer older ordered-newer ordered-older different))
+           (l/obtain [now-ordered now-in] := (what-is-gone-is-in-order now a b _ so-far ordered))
+           (l/obtain [stays-ordered stays-in _] := (pr/only-old-rows-are-left-out now nil (:oldest m) in-range (:no-older m) now-ordered (by (l/simp [pr/behind-it?]))))
+           (l/rw [those])
+           (l/refine [stays-ordered ?_ (fn [row in] (Iff/mp (members row) (now-in row (stays-in row in))))])
+           (l/have both (pr/in-order? (what-stays m now)) := stays-ordered)
+           (l/rw [(<- those)] :at both)
+           (l/simp :only [pr/in-order? List/pairwise-append] :at both)
+           (l/exact (And/left (And/right both)))]})
+
+(l/defspec with-its-file
+  "The merge `m` after its file got more rows."
+  [[m Merge] [file FileState]] Merge
+  (assoc m :file file))
+
+(l/deflemma then-they-are-written
+  "The merge went on to `b`, which gives `rows` to write. When they are written, it is in
+  progress with them."
+  [[w :world] [dir :string] [state State] [written [:fn :i64 [:vec [:vec Row]]]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]]
+   [b Merge] [now [:vec Row]] [rows [:vec Row]]]
+  (l/given [sound (disk/sound-disk? (l/deref-in w disk/disk))
+            before (in-progress? (l/deref-in w disk/disk) dir state written m gone blocks)
+            on (goes-on? m gone b now rows (pg/rows-of blocks) (written (:id (:newer m))) (written (:id (:older m))))
+            versions (new-file/i64-versions? rows)
+            ordered (pr/in-order? rows)]
+    (l/exists [e Disk]
+      (and (= (l/after w (file/add! (:file b) rows)) (l/reset-in w disk/disk e))
+           (disk/others-stay? (l/deref-in w disk/disk) e [(engine/run-path dir (:id m))])
+           (l/=> (l/returns? w (file/add! (:file b) rows))
+                 (l/exists [all [:vec [:vec Row]]]
+                   (in-progress? e dir state written (with-its-file b (l/result w (file/add! (:file b) rows))) now all))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [places number oldest path [data so-far] rows-are last from-0 merged] := before)
+           (l/obtain [goes last-now stays-now newer-now older-now b-is] := on)
+           (l/have b-has-them (and (= (:file b) (:file m)) (= (:id b) (:id m)) (= (:newer b) (:newer m)) (= (:older b) (:older m))
+                                   (= (:oldest b) (:oldest m)) (= (:no-older b) (:no-older m)))
+             :by [(l/rw [b-is]) (l/simp)])
+           (l/obtain [its-file its-id its-newer its-older its-oldest its-end] := b-has-them)
+           (l/rw [its-file])
+           (l/obtain [e is stay all] := (new-file/adding-rows w (:file m) rows data blocks sound so-far versions ordered))
+           (l/refine [e is (by (l/rw [(<- path)]) (l/exact stay)) (fn [back] ?_)])
+           (l/obtain [data-now more written-now same-path more-are] := (all back))
+           (l/have rows-now (= (pg/rows-of (into blocks more)) (what-stays m now))
+             :by [(l/rw [(<- stays-now) (<- more-are)]) (l/simp [pg/rows-of])])
+           (l/refine [(into blocks more) ?_])
+           (l/simp [in-progress? with-its-file its-id its-newer its-older its-oldest its-end] :at [places ⊢])
+           (l/refine [places number oldest (Eq/trans same-path path) [data-now written-now]
+                      (by (l/simp [what-stays its-oldest its-end]) (l/exact rows-now))
+                      last-now [newer-now older-now] (Eq/trans goes merged)])]})
+
+(l/deflemma nothing-is-left [[blocks [:vec [:vec Row]]]]
+  (= (left-in [] (l/int (count blocks)) blocks) [])
+  {:proof [(l/simp [left-in pg/rows-of])]})
+
+(l/deflemma when-all-is-merged
+  "After the last part of a merge its file has all rows of the two files, but those that no
+  read can see."
+  [[d Disk] [dir :string] [state State] [written [:fn :i64 [:vec [:vec Row]]]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]]]
+  (l/given [so-far (in-progress? d dir state written m gone blocks)
+            has-newer (pg/has-blocks? d dir (:newer m) (written (:id (:newer m))))
+            has-older (pg/has-blocks? d dir (:older m) (written (:id (:older m))))
+            done (= (engine/merged? m) true)]
+    (= (pg/rows-of blocks)
+       (rows/without-old [] (rows/merged (pg/rows-of (written (:id (:newer m)))) (pg/rows-of (written (:id (:older m))))) nil (:oldest m) (:no-older m))))
+  {:proof [(l/obtain [_ _ _ _ _ rows-are _ _ merged] := so-far)
+           (l/obtain [_ _ newer-count _] := has-newer)
+           (l/obtain [_ _ older-count _] := has-older)
+           (l/simp [engine/merged?] :at done)
+           (l/obtain [newer-none older-none newer-read older-read] := done)
+           (l/rw [newer-none older-none newer-read older-read newer-count older-count nothing-is-left nothing-is-left] :at merged)
+           (l/simp [merged-behind none-of-a] :at merged)
+           (l/rw [rows-are (<- merged)])
+           l/rfl]})
+
+;; ---------------------------------------------------------------------------
+;; The rows after a merge
+;; ---------------------------------------------------------------------------
+
+(l/deflemma rows-of-both [[a [:vec Run]] [b [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (= (pg/rows-of-runs (concat a b) written) (concat (pg/rows-of-runs a written) (pg/rows-of-runs b written)))
+  {:proof [(l/simp [pg/rows-of-runs])]})
+
+(l/deflemma rows-stay-in-other-files
+  [[runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [new :i64] [blocks [:vec [:vec Row]]]]
+  (l/given [others (l/forall [run :in runs] (not= (:id run) new))]
+    (= (pg/rows-of-runs runs (flushing/with-file written new blocks)) (pg/rows-of-runs runs written)))
+  {:proof [(l/induction runs :ih ih
+             [] [(l/simp [pg/rows-of-runs])]
+             [run & more]
+             [(l/have another := (others run List/first-is-in))
+              (l/have rest-stays := (ih (fn [other in] (others other (List/in-rest _ in)))))
+              (l/simp [pg/rows-of-runs flushing/with-file] :at [rest-stays ⊢])
+              (l/simp [another rest-stays])])]})
+
+(l/deflemma rows-in-their-place
+  [[run Run] [written [:fn :i64 [:vec [:vec Row]]]] [blocks [:vec [:vec Row]]]]
+  (l/given [as-many (= (count (:index run)) (count blocks))]
+    (= (pg/rows-of-runs (in-their-place run) (flushing/with-file written (:id run) blocks)) (pg/rows-of blocks)))
+  {:proof [(l/if [none (= (:index run) [])]
+             [(l/simp [none] :at as-many)
+              (l/have no-blocks (= blocks []) :by [(l/cases blocks [] [(l/simp)] [b & more] [(l/simp :at as-many)])])
+              (l/simp [in-their-place none pg/rows-of-runs no-blocks pg/rows-of])]
+             [(l/simp [in-their-place none pg/rows-of-runs flushing/with-file])])]})
+
+(l/deflemma rows-after-a-merge
+  "The rows of all files, with the merged one in place of the two."
+  [[front [:vec Run]] [behind [:vec Run]] [run Run] [written [:fn :i64 [:vec [:vec Row]]]] [blocks [:vec [:vec Row]]]]
+  (l/given [as-many (= (count (:index run)) (count blocks))
+            in-front (l/forall [r :in front] (not= (:id r) (:id run)))
+            further (l/forall [r :in behind] (not= (:id r) (:id run)))
+            in-range (and (<= -9223372036854775808 (:id run)) (<= (:id run) 9223372036854775807))]
+    (= (pg/rows-of-runs (concat front (in-their-place run) behind) (flushing/with-file written (:id run) blocks))
+       (concat (pg/rows-of-runs front written) (pg/rows-of blocks) (pg/rows-of-runs behind written))))
+  {:proof [(l/rw [rows-of-both rows-of-both
+                  (rows-stay-in-other-files front written (:id run) in-range blocks in-front)
+                  (rows-stay-in-other-files behind written (:id run) in-range blocks further)
+                  (rows-in-their-place run written blocks as-many)])]})
+
+(l/deflemma rows-before-a-merge
+  [[front [:vec Run]] [behind [:vec Run]] [newer Run] [older Run] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (= (pg/rows-of-runs (concat front [newer older] behind) written)
+     (concat (pg/rows-of-runs front written) (pg/rows-of (written (:id newer))) (pg/rows-of (written (:id older)))
+             (pg/rows-of-runs behind written)))
+  {:proof [(l/simp [pg/rows-of-runs])]})
+
+(l/deflemma no-read-changes
+  "With one file in place of the two, no read from the version `oldest` of the merge on gives
+  anything else. `above` are rows that are newer than all files."
+  [[d Disk] [dir :string] [above [:vec Row]] [front [:vec Run]] [behind [:vec Run]] [m Merge] [run Run]
+   [written [:fn :i64 [:vec [:vec Row]]]] [next-id :i64] [blocks [:vec [:vec Row]]]]
+  (l/given [before (flushing/runs-on-disk? d dir (concat front [(:newer m) (:older m)] behind) written next-id)
+            another (l/forall [r :in (concat front [(:newer m) (:older m)] behind)] (not= (:id r) (:id run)))
+            newest-first (pv/older-than? (pg/rows-of-runs (concat front [(:newer m) (:older m)] behind) written) above)
+            none-behind (l/=> (= (:no-older m) true) (= behind []))
+            as-many (= (count (:index run)) (count blocks))
+            in-range (and (<= -9223372036854775808 (:id run)) (<= (:id run) 9223372036854775807))
+            oldest (and (<= -9223372036854775808 (:oldest m)) (<= (:oldest m) 9223372036854775807))
+            rows-are (= (pg/rows-of blocks)
+                        (rows/without-old [] (rows/merged (pg/rows-of (written (:id (:newer m)))) (pg/rows-of (written (:id (:older m)))))
+                                          nil (:oldest m) (:no-older m)))]
+    (reads-the-same? (concat above (pg/rows-of-runs (concat front (in-their-place run) behind) (flushing/with-file written (:id run) blocks)))
+                     (concat above (pg/rows-of-runs (concat front [(:newer m) (:older m)] behind) written))
+                     (:oldest m)))
+  {:proof [(l/obtain [each order _] := before)
+           (l/obtain [_ _ _ newer-ordered _] := (flushing/a-whole-file-has-its-blocks d dir (:newer m) _ (And/left (each _ (by (l/simp))))))
+           (l/obtain [_ _ _ older-ordered _] := (flushing/a-whole-file-has-its-blocks d dir (:older m) _ (And/left (each _ (by (l/simp))))))
+           (l/simp :only [List/pairwise-append List/pairwise-cons List/mem-append List/mem-cons] :at order)
+           (l/obtain [[_ [[across _] of-each]] _] := order)
+           (l/have not-in-front (l/forall [r :in front] (not= (:id r) (:id run))) := (fn [r in] (another r (by (l/simp [in])))))
+           (l/have not-behind (l/forall [r :in behind] (not= (:id r) (:id run))) := (fn [r in] (another r (by (l/simp [in])))))
+           (l/rw [(rows-after-a-merge front behind run written blocks as-many not-in-front not-behind in-range)
+                  rows-before-a-merge rows-are])
+           (l/rw [rows-before-a-merge] :at newest-first)
+           (l/have above-newer (pv/older-than? (pg/rows-of (written (:id (:newer m)))) (concat above (pg/rows-of-runs front written)))
+             :by [(l/intro x x-in y y-in)
+                  (l/rcases (Iff/mp List/mem-append y-in) [in in])
+                  [(l/exact (newest-first x (by (l/simp [x-in])) y in))]
+                  [(l/simp [pg/rows-of-runs] :at in)
+                   (l/obtain [r r-in is-in] := in)
+                   (l/exact ((And/right (of-each r r-in _ (Or/inl l/rfl))) x x-in y is-in))]])
+           (l/have above-older (pv/older-than? (pg/rows-of (written (:id (:older m)))) (concat above (pg/rows-of-runs front written)))
+             :by [(l/intro x x-in y y-in)
+                  (l/rcases (Iff/mp List/mem-append y-in) [in in])
+                  [(l/exact (newest-first x (by (l/simp [x-in])) y in))]
+                  [(l/simp [pg/rows-of-runs] :at in)
+                   (l/obtain [r r-in is-in] := in)
+                   (l/exact ((And/right (of-each r r-in _ (Or/inr (Or/inl l/rfl)))) x x-in y is-in))]])
+           (l/have in-one := (one-file-for-two (concat above (pg/rows-of-runs front written)) _ _ (pg/rows-of-runs behind written) (:oldest m) oldest (:no-older m)
+                                               newer-ordered older-ordered (And/right (across _ (Or/inl l/rfl))) above-newer above-older
+                                               (fn [none] (by (l/rw [(none-behind none)]) (l/simp [pg/rows-of-runs])))))
+           (l/simp :only [List/append-assoc] :at [in-one ⊢])
+           (l/exact in-one)]})
+
+(l/defprop still-written?
+  "Whether each file that had rows has the same ones `now`."
+  [[written [:fn :i64 [:vec [:vec Row]]]] [now [:fn :i64 [:vec [:vec Row]]]]]
+  (l/forall [id :i64] (l/=> (not= (written id) []) (= (now id) (written id)))))
+
+(l/deflemma still-written-with-a-new-file
+  [[written [:fn :i64 [:vec [:vec Row]]]] [id :i64] [blocks [:vec [:vec Row]]]]
+  (l/given [free (= (written id) [])]
+    (still-written? written (flushing/with-file written id blocks)))
+  {:proof [(l/intro other range some)
+           (l/if [same (= other id)]
+             [(l/rw [same] :at some) (l/exact (lean/absurd free some))]
+             [(l/simp [flushing/with-file same])])]})
+
+(l/defspec with-files
+  "`state` with other files, which can be read from the version `oldest` on."
+  [[state State] [oldest :i64] [runs [:vec Run]]] State
+  (assoc state :oldest oldest :runs runs))
+
+(l/deflemma right-with-other-files
+  "The engine is right with other files, when these are right. The file with the free number `id`
+  is one that may count now."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]
+   [e Disk] [but [:vec :string]] [oldest :i64] [runs [:vec Run]] [now [:vec State]] [id :i64] [blocks [:vec [:vec Row]]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            stay (disk/others-stay? (l/deref-in w disk/disk) e but)
+            free (= (written id) [])
+            below (< id (:next-id (l/deref-in w (:state engine))))
+            numbers (flushing/numbers-in-order? (with-files (l/deref-in w (:state engine)) oldest runs))
+            says (flushing/says-one-of? e (:dir engine) now)
+            older (pv/older-than? (pg/rows-of-runs runs (flushing/with-file written id blocks)) (pg/memory-rows (:recent (l/deref-in w (:state engine)))))
+            each (l/forall [state :in now]
+                   (flushing/runs-on-disk? e (:dir engine) (:runs state) (flushing/with-file written id blocks) (:next-id (l/deref-in w (:state engine)))))
+            own (flushing/runs-on-disk? e (:dir engine) runs (flushing/with-file written id blocks) (:next-id (l/deref-in w (:state engine))))]
+    (flushing/right? (l/reset-in (l/reset-in w disk/disk e) (:state engine) (with-files (l/deref-in w (:state engine)) oldest runs)) engine
+                     (flushing/with-file written id blocks) now))
+  {:proof [(l/obtain [[[blocks-in kept] state-in memory-right _ _] sound its-dir its-parent versions _ _ _ free-ones] := ok)
+           (l/obtain [dir-stays [sound-stays _]] := stay)
+           (l/have kept-still := (flushing/kept-with-a-new-file _ written id (by l/omega) blocks kept free))
+           (l/have own-too := own)
+           (l/obtain [own-files own-order _] := own-too)
+           (l/have files-right (pg/right-runs? e (:dir engine) runs (flushing/with-file written id blocks))
+             := [(fn [run in] (flushing/a-whole-file-has-its-blocks e (:dir engine) run _ (And/left (own-files run in))))
+                 (flushing/pairs-that-are-more (fn [both] (And/right both)) own-order)])
+           (l/simp [blocks-in state-in] :at [kept-still files-right older each own free-ones versions memory-right numbers below])
+           (l/simp [flushing/right? pg/right-engine? pg/ready? blocks-in state-in with-files])
+           (l/refine [[kept-still memory-right files-right older] (sound-stays sound) (by (l/rw [dir-stays]) (l/exact its-dir))
+                      (by (l/rw [dir-stays]) (l/exact its-parent)) versions says ?_ ?_ ?_])
+           [(l/intro state in)
+            (l/rcases in [in is])
+            [(l/exact (each state in))]
+            [(l/rw [is]) (l/exact own)]]
+           [(l/exact numbers)]
+           [(l/intro other at-least at-most behind)
+            (l/have another := (free-ones other at-least at-most behind))
+            (l/simp [flushing/with-file another])
+            l/omega]]})
+
+(l/deflemma files-with-one-more
+  "The files that count are as right when there is one more with a free number."
+  [[d Disk] [dir :string] [runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [next-id :i64] [id :i64] [blocks [:vec [:vec Row]]]]
+  (l/given [on-disk (flushing/runs-on-disk? d dir runs written next-id)
+            free (= (written id) [])]
+    (flushing/runs-on-disk? d dir runs (flushing/with-file written id blocks) next-id))
+  {:proof [(l/have another := (a-free-number d dir runs written next-id (by l/omega) id (by l/omega) on-disk free))
+           (l/have same (l/forall [run :in runs] (= (flushing/with-file written id blocks (:id run)) (written (:id run))))
+             :by [(l/intro run in) (l/have other := (another run in)) (l/simp [flushing/with-file other])])
+           (l/obtain [each order some-in] := on-disk)
+           (l/refine [(fn [run in] ?_)
+                      (flushing/pairs-of-these-that-are-more
+                        (fn [a-in b-in it] (by (l/rw [(same _ a-in) (same _ b-in)]) (l/exact it))) order)
+                      (fn [run in] ?_)])
+           [(l/rw [(same run in)]) (l/exact (each run in))]
+           [(l/rw [(same run in)]) (l/exact (some-in run in))]]})
+
+(l/deflemma right-with-one-more-file
+  "The engine is right when there is one more file, with a free number, that doesn't count."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [id :i64] [blocks [:vec [:vec Row]]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            free (= (written id) [])
+            below (< id (:next-id (l/deref-in w (:state engine))))]
+    (flushing/right? w engine (flushing/with-file written id blocks) saved))
+  {:proof [(l/obtain [[[blocks-in kept] state-in memory-right files-right older] sound its-dir its-parent versions says on-disk numbers free-ones] := ok)
+           (l/have all-numbers := numbers)
+           (l/obtain [[from-0 at-most] _] := numbers)
+           (l/have its-own := (on-disk (l/deref-in w (:state engine)) (by (l/simp))))
+           (l/have another := (a-free-number _ (:dir engine) _ written _ (by l/omega) id (by l/omega) its-own free))
+           (l/obtain [own-now order-now _] := (files-with-one-more _ (:dir engine) _ written _ (by l/omega) id (by l/omega) blocks its-own free))
+           (l/refine [[[blocks-in (flushing/kept-with-a-new-file _ written id (by l/omega) blocks kept free)] state-in memory-right
+                       [(fn [run in] (flushing/a-whole-file-has-its-blocks _ (:dir engine) run _ (And/left (own-now run in))))
+                        (flushing/pairs-that-are-more (fn [both] (And/right both)) order-now)]
+                       ?_]
+                      sound its-dir its-parent versions says
+                      (fn [state in] (files-with-one-more _ (:dir engine) _ written _ (by l/omega) id (by l/omega) blocks (on-disk state in) free))
+                      all-numbers ?_])
+           [(l/rw [(rows-stay-in-other-files _ written id (by l/omega) blocks another)]) (l/exact older)]
+           [(l/intro other in-range behind)
+            (l/have it-is := (free-ones other in-range behind))
+            (l/have different (not (= other id)) :by [l/omega])
+            (l/simp [flushing/with-file different it-is])]]})
+
+(l/deflemma right-when-others-change
+  "The engine is right with another disk that has its files, and those that `files` may name."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [e Disk] [but [:vec :string]] [now [:vec State]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            stay (disk/others-stay? (l/deref-in w disk/disk) e but)
+            says (flushing/says-one-of? e (:dir engine) now)
+            each (l/forall [state :in (conj now (l/deref-in w (:state engine)))]
+                   (flushing/runs-on-disk? e (:dir engine) (:runs state) written (:next-id (l/deref-in w (:state engine)))))]
+    (flushing/right? (l/reset-in w disk/disk e) engine written now))
+  {:proof [(l/obtain [[ready state-in memory-right files-right older] sound its-dir its-parent versions _ _ numbers free-ones] := ok)
+           (l/have its-own := (each (l/deref-in w (:state engine)) (by (l/simp))))
+           (l/refine [[ready state-in memory-right [(fn [run in] ?_) (And/right files-right)] older]
+                      ((And/left (And/right stay)) sound)
+                      (by (l/simp) (l/rw [(And/left stay)]) (l/exact its-dir))
+                      (by (l/simp) (l/rw [(And/left stay)]) (l/exact its-parent))
+                      versions says each numbers free-ones])
+           (l/exact (flushing/a-whole-file-has-its-blocks e (:dir engine) run _ (And/left ((And/left its-own) run in))))]})
+
+(l/deflemma the-two-files
+  "What is known of the two files of a merge."
+  [[d Disk] [dir :string] [state State] [written [:fn :i64 [:vec [:vec Row]]]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]]]
+  (l/given [on-disk (flushing/runs-on-disk? d dir (:runs state) written (:next-id state))
+            so-far (in-progress? d dir state written m gone blocks)
+            numbers (flushing/numbers-in-order? state)]
+    (and (pg/has-blocks? d dir (:newer m) (written (:id (:newer m))))
+         (pg/has-blocks? d dir (:older m) (written (:id (:older m))))
+         (pr/in-order? (pg/rows-of (written (:id (:newer m)))))
+         (pr/in-order? (pg/rows-of (written (:id (:older m)))))
+         (pv/older-than? (pg/rows-of (written (:id (:older m)))) (pg/rows-of (written (:id (:newer m)))))
+         (and (<= 0 (:newest (:newer m))) (<= (:newest (:newer m)) 9223372036854775807))
+         (l/forall [row Row]
+           (l/=> (or (l/in? row (pg/rows-of (written (:id (:newer m))))) (l/in? row (pg/rows-of (written (:id (:older m))))))
+                 (and (<= -9223372036854775808 (:version row) 9223372036854775807)
+                      (<= (:version row) (:newest (:newer m))))))))
+  {:proof [(l/obtain [[front behind runs-are _] _] := so-far)
+           (l/obtain [_ _ _ room _ newest-ok newest-first _] := numbers)
+           (l/obtain [each order _] := on-disk)
+           (l/rw [runs-are] :at [each order newest-ok newest-first])
+           (l/have newer-there := (And/left (each (:newer m) (by (l/simp)))))
+           (l/have older-there := (And/left (each (:older m) (by (l/simp)))))
+           (l/have newest-is := (newest-ok (:newer m) (by (l/simp))))
+           (l/simp :only [List/pairwise-append List/pairwise-cons List/mem-append List/mem-cons] :at [order newest-first])
+           (l/obtain [[_ [[across _] _]] _] := order)
+           (l/obtain [[_ [[newer-or-same _] _]] _] := newest-first)
+           (l/have not-more := (newer-or-same (:older m) (Or/inl l/rfl)))
+           (l/have has-newer := (flushing/a-whole-file-has-its-blocks d dir (:newer m) _ newer-there))
+           (l/have has-older := (flushing/a-whole-file-has-its-blocks d dir (:older m) _ older-there))
+           (l/obtain [_ _ _ _ newer-ordered _ _ _ _ _ newer-versions newer-newest] := newer-there)
+           (l/obtain [_ _ _ _ older-ordered _ _ _ _ _ older-versions older-newest] := older-there)
+           (l/refine [has-newer has-older newer-ordered older-ordered (And/right (across _ (Or/inl l/rfl)))
+                      [(by l/omega) (by l/omega)] (fn [row in] ?_)])
+           (l/rcases in [in in])
+           [(l/exact [(newer-versions row in) (newer-newest row in)])]
+           [(l/have at-most := (older-newest row in))
+            (l/exact [(older-versions row in) (by l/omega)])]]})
+
+(l/deflemma what-the-file-has
+  "The file of a merge has rows of the two, in order, that its newest version isn't behind of."
+  [[d Disk] [dir :string] [state State] [written [:fn :i64 [:vec [:vec Row]]]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]]]
+  (l/given [on-disk (flushing/runs-on-disk? d dir (:runs state) written (:next-id state))
+            so-far (in-progress? d dir state written m gone blocks)
+            numbers (flushing/numbers-in-order? state)]
+    (and (pr/in-order? (pg/rows-of blocks))
+         (l/forall [row :in (pg/rows-of blocks)]
+           (or (l/in? row (pg/rows-of (written (:id (:newer m))))) (l/in? row (pg/rows-of (written (:id (:older m)))))))
+         (new-file/i64-versions? (pg/rows-of blocks))
+         (l/forall [row :in (pg/rows-of blocks)] (<= (:version row) (:newest (:newer m))))))
+  {:proof [(l/obtain [_ _ newer-ordered older-ordered is-older _ each] := (the-two-files d dir state written m gone blocks on-disk so-far numbers))
+           (l/obtain [_ _ kept _ _ rows-so-far _ _ all-of-it] := so-far)
+           (l/obtain [from-0 at-most] := (the-oldest-is-a-number state m numbers kept))
+           (l/obtain [_ ordered those] := (the-rows-to-write m gone _ _ _ _ [] (pg/rows-of blocks) all-of-it rows-so-far
+                                                            [(by l/omega) (by l/omega)] newer-ordered older-ordered is-older))
+           (l/exact [ordered those (fn [row in] (And/left (each row (those row in)))) (fn [row in] (And/right (each row (those row in))))])]})
+
+(l/deflemma with-the-merged-file
+  "What holds of the files with the merged one, `run`, in place of the two. `above` are rows
+  that are newer than all files."
+  [[d Disk] [e Disk] [dir :string] [state State] [written [:fn :i64 [:vec [:vec Row]]]] [m Merge] [gone [:vec Row]]
+   [blocks [:vec [:vec Row]]] [run Run] [above [:vec Row]]]
+  (l/given [on-disk (flushing/runs-on-disk? d dir (:runs state) written (:next-id state))
+            so-far (in-progress? d dir state written m gone blocks)
+            done (= (engine/merged? m) true)
+            numbers (flushing/numbers-in-order? state)
+            stay (disk/others-stay? d e [(engine/run-path dir (:id m))])
+            its-id (= (:id run) (:id m))
+            whole (flushing/whole-file? e dir run blocks)
+            newest-first (pv/older-than? (pg/rows-of-runs (:runs state) written) above)]
+    (and (flushing/runs-on-disk? e dir (engine/with-merged (:runs state) m run) (flushing/with-file written (:id m) blocks) (:next-id state))
+         (pv/older-than? (pg/rows-of-runs (engine/with-merged (:runs state) m run) (flushing/with-file written (:id m) blocks)) above)
+         (reads-the-same? (concat above (pg/rows-of-runs (engine/with-merged (:runs state) m run) (flushing/with-file written (:id m) blocks)))
+                          (concat above (pg/rows-of-runs (:runs state) written)) (:oldest m))
+         (reads-the-same? (pg/rows-of-runs (engine/with-merged (:runs state) m run) (flushing/with-file written (:id m) blocks))
+                          (pg/rows-of-runs (:runs state) written) (:oldest m))
+         (l/forall [r :in (engine/with-merged (:runs state) m run)]
+           (and (not= (:id r) (:id (:newer m))) (not= (:id r) (:id (:older m)))))))
+  {:proof [(l/have so-far-too := so-far)
+           (l/obtain [has-newer has-older _ _ _ _ _] := (the-two-files d dir state written m gone blocks on-disk so-far numbers))
+           (l/obtain [_ those _ _] := (what-the-file-has d dir state written m gone blocks on-disk so-far numbers))
+           (l/obtain [[front behind runs-are none-behind] [from-0 below free] kept _] := so-far)
+           (l/obtain [oldest-from-0 oldest-at-most] := (the-oldest-is-a-number state m numbers kept))
+           (l/obtain [[_ at-most] _] := numbers)
+           (l/have in-range (and (<= -9223372036854775808 (:id run)) (<= (:id run) 9223372036854775807)) :by [(l/exact [(by l/omega) (by l/omega)])])
+           (l/have before := on-disk)
+           (l/rw [runs-are] :at before)
+           (l/have another := (a-free-number d dir _ written _ (by l/omega) (:id m) (by l/omega) before free))
+           (l/rw [(<- its-id)] :at another)
+           (l/have now-there := (others-are-still-there d e dir _ written _ (by l/omega) (:id m) (by l/omega) before free stay))
+           (l/have before-too := before)
+           (l/obtain [each order _] := before)
+           (l/simp :only [List/pairwise-append List/pairwise-cons List/mem-append List/mem-cons] :at order)
+           (l/obtain [[_ [[across _] of-each]] [_ of-behind]] := order)
+           (l/have in-front (l/forall [r :in front] (and (not= (:id r) (:id (:newer m))) (not= (:id r) (:id (:older m)))))
+             := (fn [r in] [(And/left (of-each r in _ (Or/inl l/rfl))) (And/left (of-each r in _ (Or/inr (Or/inl l/rfl))))]))
+           (l/have further (l/forall [r :in behind] (and (not= (:id r) (:id (:newer m))) (not= (:id r) (:id (:older m)))))
+             := (fn [r in] [(fn [is] ((And/left (of-behind _ (Or/inr (Or/inl l/rfl)) r in)) (Eq/symm is)))
+                            (fn [is] ((And/left (of-behind _ (Or/inr (Or/inr (Or/inl l/rfl))) r in)) (Eq/symm is)))]))
+           (l/have merged-is := (two-become-one front behind m run (And/left (across _ (Or/inl l/rfl))) in-front further))
+           (l/have rows-are := (when-all-is-merged d dir state written m gone blocks so-far-too has-newer has-older done))
+           (l/have it-is-whole := whole)
+           (l/obtain [_ _ _ as-many _] := whole)
+           (l/rw [runs-are] :at newest-first)
+           (l/rw [runs-are merged-is (<- its-id)])
+           (l/refine [(the-merged-files-are-right e dir front behind m run written _ (by l/omega) blocks now-there another
+                                                  (by l/omega) (by l/omega) it-is-whole those)
+                      ?_
+                      (no-read-changes d dir above front behind m run written _ (by l/omega) blocks before-too another newest-first none-behind as-many in-range
+                                       [(by l/omega) (by l/omega)] rows-are)
+                      (no-read-changes d dir [] front behind m run written _ (by l/omega) blocks before-too another (by (l/simp [pv/older-than?])) none-behind as-many in-range
+                                       [(by l/omega) (by l/omega)] rows-are)
+                      ?_])
+           [(l/intro x x-in y y-in)
+            (l/rw [(rows-after-a-merge front behind run written blocks as-many (fn [r in] (another r (by (l/simp [in])))) (fn [r in] (another r (by (l/simp [in])))) in-range)] :at x-in)
+            (l/rw [rows-before-a-merge] :at newest-first)
+            (l/simp :at x-in)
+            (l/rcases x-in [in in in])
+            [(l/exact (newest-first x (by (l/simp [in])) y y-in))]
+            [(l/rcases (those x in) [in in])
+             [(l/exact (newest-first x (by (l/simp [in])) y y-in))]
+             [(l/exact (newest-first x (by (l/simp [in])) y y-in))]]
+            [(l/exact (newest-first x (by (l/simp [in])) y y-in))]]
+           [(l/intro r in)
+            (l/simp :at in)
+            (l/rcases in [in in in])
+            [(l/exact (in-front r in))]
+            [(l/rw [(And/left (only-that-one run r in))])
+             (l/exact [(fn [is] (another _ (by (l/simp)) (Eq/symm is))) (fn [is] (another _ (by (l/simp)) (Eq/symm is)))])]
+            [(l/exact (further r in))]]]})
+
+(l/deflemma numbers-after-a-merge
+  [[d Disk] [dir :string] [state State] [written [:fn :i64 [:vec [:vec Row]]]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]] [run Run]]
+  (l/given [on-disk (flushing/runs-on-disk? d dir (:runs state) written (:next-id state))
+            so-far (in-progress? d dir state written m gone blocks)
+            numbers (flushing/numbers-in-order? state)
+            its-id (= (:id run) (:id m))
+            its-newest (= (:newest run) (:newest (:newer m)))]
+    (flushing/numbers-in-order? (with-files state (:oldest m) (engine/with-merged (:runs state) m run))))
+  {:proof [(l/obtain [[front behind runs-are _] [from-0 below _] kept _] := so-far)
+           (l/obtain [oldest-from-0 oldest-at-most] := (the-oldest-is-a-number state m numbers kept))
+           (l/obtain [next-ok flushed-ok applied-ok room _ each newest-first in-memory] := numbers)
+           (l/obtain [_ order _] := on-disk)
+           (l/rw [runs-are] :at [each newest-first order])
+           (l/have of-newer := (each (:newer m) (by (l/simp))))
+           (l/simp :only [List/pairwise-append List/pairwise-cons List/mem-append List/mem-cons] :at [order newest-first each])
+           (l/obtain [[_ [[across _] of-each]] [_ of-behind]] := order)
+           (l/have in-front (l/forall [r :in front] (and (not= (:id r) (:id (:newer m))) (not= (:id r) (:id (:older m)))))
+             := (fn [r in] [(And/left (of-each r in _ (Or/inl l/rfl))) (And/left (of-each r in _ (Or/inr (Or/inl l/rfl))))]))
+           (l/have further (l/forall [r :in behind] (and (not= (:id r) (:id (:newer m))) (not= (:id r) (:id (:older m)))))
+             := (fn [r in] [(fn [is] ((And/left (of-behind _ (Or/inr (Or/inl l/rfl)) r in)) (Eq/symm is)))
+                            (fn [is] ((And/left (of-behind _ (Or/inr (Or/inr (Or/inl l/rfl))) r in)) (Eq/symm is)))]))
+           (l/have merged-is := (two-become-one front behind m run (And/left (across _ (Or/inl l/rfl))) in-front further))
+           (l/simp :only [with-files flushing/numbers-in-order? runs-are merged-is])
+           (l/obtain [[newest-in-front [_ newest-of-each]] [newest-behind newest-across]] := newest-first)
+           (l/refine [next-ok flushed-ok applied-ok room [oldest-from-0 oldest-at-most] (fn [r in] ?_) ?_ in-memory])
+           [(l/simp :at in)
+            (l/rcases in [in in in])
+            [(l/exact (each r (Or/inl (Or/inl in))))]
+            [(l/rw [(And/left (only-that-one run r in)) its-id its-newest]) (l/exact [from-0 below (And/right (And/right of-newer))])]
+            [(l/exact (each r (Or/inr in)))]]
+           [(l/simp :only [List/pairwise-append])
+            (l/refine [[newest-in-front ?_ (fn [a a-in b b-in] ?_)] newest-behind (fn [a a-in b b-in] ?_)])
+            [(l/if [none (= (:index run) [])]
+               [(l/simp [in-their-place none])]
+               [(l/simp [in-their-place none])])]
+            [(l/rw [(And/left (only-that-one run b b-in)) its-newest]) (l/exact (newest-of-each a a-in _ (Or/inl l/rfl)))]
+            [(l/simp :only [List/mem-append] :at a-in)
+             (l/rcases a-in [a-in a-in])
+             [(l/exact (newest-across a (Or/inl a-in) b b-in))]
+             [(l/rw [(And/left (only-that-one run a a-in)) its-newest]) (l/exact (newest-across _ (Or/inr (Or/inl l/rfl)) b b-in))]]]]})
+
+;; ---------------------------------------------------------------------------
+;; The end of a merge
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.engine/finish-merge! [[engine Engine] [m Merge]] :nil)
+
+(l/defspec merged-run
+  "What `finish-merge!` says of the new file."
+  [[m Merge]] Run
+  {:id (:id m) :at (:size (:file m)) :size (l/int (count (file/block-bytes (:index (:file m)))))
+   :newest (:newest (:newer m)) :index (:index (:file m))})
+
+(l/defspec with-the-merged-run
+  "`state` with the merged file in place of the two."
+  [[state State] [m Merge]] State
+  (with-files state (:oldest m) (engine/with-merged (:runs state) m (merged-run m))))
+
+(l/deflemma an-end-that-saves
+  "When the file is there, the end of a merge saves the state with it, and then deletes the two."
+  [[w :world] [engine Engine] [m Merge]]
+  (l/given [state-in (l/in-world? w (:state engine))
+            wrote (l/returns? w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m))))
+            run-is (= (l/result w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))) (merged-run m))]
+    (and (l/iff (l/returns? w (engine/finish-merge! engine m))
+                (l/returns? (l/after w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m))))
+         (l/=> (not (l/returns? (l/after w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m))))
+               (= (l/after w (engine/finish-merge! engine m))
+                  (l/after (l/after w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))))
+         (l/=> (l/returns? (l/after w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
+               (= (l/after w (engine/finish-merge! engine m))
+                  (l/after (l/after (l/after (l/after w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
+                                    (disk/delete-file (engine/run-path (:dir engine) (:id (:newer m)))))
+                           (disk/delete-file (engine/run-path (:dir engine) (:id (:older m)))))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [run v gives _] := (l/returned wrote))
+           (l/simp [gives] :at run-is)
+           (l/if [kept (l/returns? v (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))]
+             [(l/obtain [_ v2 saves _] := (l/returned kept))
+              (l/simp [with-the-merged-run with-files merged-run] :at [run-is saves ⊢])
+              (l/simp [engine/finish-merge! gives run-is saves])]
+             [(l/obtain [thrown v2 fails] := (l/threw kept))
+              (l/simp [with-the-merged-run with-files merged-run] :at [run-is fails ⊢])
+              (l/simp [engine/finish-merge! gives run-is fails])])]})
+
+(l/deflemma an-end-that-cannot-write
+  [[w :world] [engine Engine] [m Merge]]
+  (l/given [fails (not (l/returns? w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))))]
+    (and (not (l/returns? w (engine/finish-merge! engine m)))
+         (= (l/after w (engine/finish-merge! engine m))
+            (l/after w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [thrown v stops] := (l/threw fails))
+           (l/simp [engine/finish-merge! stops])]})
+
+(l/deflemma right-after-one-is-deleted
+  "A file that no state names can go."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [id :i64]]
+  (l/given [ok (flushing/right? w engine written saved)
+            unused (l/forall [state :in (conj saved (l/deref-in w (:state engine)))]
+                     (l/forall [run :in (:runs state)] (not= (:id run) id)))]
+    (l/exists [e Disk]
+      (and (= (l/after w (disk/delete-file (engine/run-path (:dir engine) id))) (l/reset-in w disk/disk e))
+           (disk/others-stay? (l/deref-in w disk/disk) e [(engine/run-path (:dir engine) id)])
+           (flushing/right? (l/reset-in w disk/disk e) engine written saved))))
+  {:proof [(l/obtain [e is stay] := (disk/deleting w (engine/run-path (:dir engine) id)))
+           (l/have all-ok := ok)
+           (l/obtain [_ _ _ _ _ says on-disk [[_ at-most] _] _] := ok)
+           (l/refine [e is stay (right-when-others-change w engine written saved e _ saved all-ok stay
+                                                          (flushing/still-says _ e (:dir engine) id (by l/omega) saved stay says)
+                                                          (fn [state in] ?_))])
+           (l/obtain [each more] := (on-disk state in))
+           (l/refine [(fn [run run-in] ?_) more])
+           (l/obtain [whole at-least below] := (each run run-in))
+           (l/exact [(flushing/still-whole _ e _ (:dir engine) run _ stay
+                                           (And/left (another-run-is-another-file (:dir engine) id (by l/omega) (:id run) (by l/omega) (unused state in run run-in))) whole)
+                     at-least below])]})
+
+(l/defprop as-if-merged?
+  "Whether the files of `other` give every read what those of `state` give, from the oldest
+  version on that `other` has."
+  [[other State] [has [:fn :i64 [:vec [:vec Row]]]] [state State] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (and (= (:flushed other) (:flushed state))
+       (= (:applied other) (:applied state))
+       (<= (:next-id state) (:next-id other))
+       (still-kept? state (:oldest other))
+       (reads-the-same? (pg/rows-of-runs (:runs other) has) (pg/rows-of-runs (:runs state) written) (:oldest other))))
+
+(l/defprop merged-from?
+  "What a merge may do to the engine: `v` is the world afterwards, `w` that before it. No read
+  from the oldest version on gives anything else, and neither do the files that `files` names
+  after a crash."
+  [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [returned :bool]]
+  (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+    (and (still-written? written has)
+         (flushing/right? v engine has now)
+         (as-if-merged? (l/deref-in v (:state engine)) has (l/deref-in w (:state engine)) written)
+         (reads-the-same? (pg/rows-of-state (l/deref-in v (:state engine)) has) (pg/rows-of-state (l/deref-in w (:state engine)) written)
+                          (:oldest (l/deref-in v (:state engine))))
+         (= (:recent (l/deref-in v (:state engine))) (:recent (l/deref-in w (:state engine))))
+         (= (l/deref-in v (:blocks engine)) (l/deref-in w (:blocks engine)))
+         (and (= (l/deref-in v (:merge engine)) (l/deref-in w (:merge engine)))
+              (l/iff (l/in-world? v (:merge engine)) (l/in-world? w (:merge engine))))
+         (l/forall [other :in now]
+           (or (l/in? other saved) (as-if-merged? other has (l/deref-in w (:state engine)) written)))
+         (l/=> (= returned true) (= now [(l/deref-in v (:state engine))])))))
+
+(l/deflemma the-same-files [[state State] [written [:fn :i64 [:vec [:vec Row]]]] [has [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [same (= (pg/rows-of-runs (:runs state) has) (pg/rows-of-runs (:runs state) written))]
+    (and (as-if-merged? state has state written)
+         (reads-the-same? (pg/rows-of-state state has) (pg/rows-of-state state written) (:oldest state))))
+  {:proof [(l/simp [as-if-merged? pg/rows-of-state same reads-the-same? still-kept?])
+           l/omega]})
+
+(l/deflemma nothing-merged
+  "Where only the merge's own file has changed, no read changes."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [e Disk] [id :i64]]
+  (l/given [ok (flushing/right? w engine written saved)
+            free (= (written id) [])
+            stay (disk/others-stay? (l/deref-in w disk/disk) e [(engine/run-path (:dir engine) id)])]
+    (merged-from? w (l/reset-in w disk/disk e) engine written saved false))
+  {:proof [(l/have all-ok := ok)
+           (l/obtain [files reads] := (the-same-files (l/deref-in w (:state engine)) written written l/rfl))
+           (l/exact [written saved (fn [id range some] l/rfl) (right-while-a-file-is-written w engine written saved e id (by l/omega) all-ok free stay)
+                     files reads l/rfl l/rfl [l/rfl Iff/rfl] (fn [other in] (Or/inl in)) (by (l/simp))])]})
+
+(l/deflemma saving-the-merged-file
+  "The merged file is there. Wherever the save of the new state stops, no read changes."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]]
+   [e Disk]]
+  (l/given [ok (flushing/right? w engine written saved)
+            so-far (in-progress? (l/deref-in w disk/disk) (:dir engine) (l/deref-in w (:state engine)) written m gone blocks)
+            done (= (engine/merged? m) true)
+            stay (disk/others-stay? (l/deref-in w disk/disk) e [(engine/run-path (:dir engine) (:id m))])
+            whole (flushing/whole-file? e (:dir engine) (merged-run m) blocks)]
+    (l/exists [f Disk]
+      (and (disk/others-stay? (l/deref-in w disk/disk) f (flushing/names-of-a-flush (:dir engine) (:id m)))
+           (l/forall [r :in (:runs (with-the-merged-run (l/deref-in w (:state engine)) m))]
+             (and (not= (:id r) (:id (:newer m))) (not= (:id r) (:id (:older m)))))
+           (l/=> (l/returns? (l/reset-in w disk/disk e) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
+                 (and (= (l/after (l/reset-in w disk/disk e) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
+                         (l/reset-in (l/reset-in w disk/disk f) (:state engine) (with-the-merged-run (l/deref-in w (:state engine)) m)))
+                      (merged-from? w (l/reset-in (l/reset-in w disk/disk f) (:state engine) (with-the-merged-run (l/deref-in w (:state engine)) m))
+                                    engine written saved true)))
+           (l/=> (not (l/returns? (l/reset-in w disk/disk e) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m))))
+                 (and (= (l/after (l/reset-in w disk/disk e) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
+                         (l/reset-in w disk/disk f))
+                      (merged-from? w (l/reset-in w disk/disk f) engine written saved false))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have all-ok := ok)
+           (l/have so-far-too := so-far)
+           (l/obtain [[_ state-in memory-right _ older] sound its-dir its-parent _ says-before on-disk numbers _] := ok)
+           (l/have all-numbers := numbers)
+           (l/obtain [[from-0 at-most] _] := numbers)
+           (l/obtain [_ [id-from-0 below free] kept _] := so-far)
+           (l/have its-own := (on-disk (l/deref-in w (:state engine)) (by (l/simp))))
+           (l/obtain [next-files next-older same-reads same-in-files two-are-gone]
+             := (with-the-merged-file _ e (:dir engine) (l/deref-in w (:state engine)) written m gone blocks (merged-run m) (pg/memory-rows (:recent (l/deref-in w (:state engine))))
+                                      its-own so-far-too done all-numbers stay l/rfl whole older))
+           (l/have has-too := (right-with-one-more-file w engine written saved (:id m) (by l/omega) blocks all-ok free below))
+           (l/obtain [oldest-from-0 oldest-at-most] := (the-oldest-is-a-number _ m all-numbers kept))
+           (l/have numbers-now := (numbers-after-a-merge _ (:dir engine) (l/deref-in w (:state engine)) written m gone blocks (merged-run m)
+                                                         its-own so-far-too all-numbers l/rfl l/rfl))
+           (l/obtain [f now stay-too says one-of returned threw]
+             := (flushing/using-files (l/reset-in w disk/disk e) engine (with-the-merged-run (l/deref-in w (:state engine)) m) saved
+                                      state-in ((And/left (And/right stay)) sound) (by (l/simp) (l/rw [(And/left stay)]) (l/exact its-parent))
+                                      (flushing/still-says _ e (:dir engine) (:id m) (by l/omega) saved stay says-before)
+                                      numbers-now))
+           (l/have both := (disk/one-after-the-other _ e f _ _ (flushing/names-of-a-flush (:dir engine) (:id m)) stay stay-too
+                                                     (by (l/simp [flushing/names-of-a-flush])) (by (l/simp [flushing/names-of-a-flush flushing/names-of-files]))))
+           (l/have still-there (l/forall [state :in (conj saved (l/deref-in w (:state engine)))]
+                                 (flushing/runs-on-disk? f (:dir engine) (:runs state) (flushing/with-file written (:id m) blocks) (:next-id (l/deref-in w (:state engine)))))
+             :by [(l/intro state in)
+                  (l/exact (flushing/runs-stay-with-other-files e f (:dir engine) _ _ _ (by l/omega) stay-too
+                             (files-with-one-more e (:dir engine) _ written _ (by l/omega) (:id m) (by l/omega) blocks
+                                                  (others-are-still-there _ e (:dir engine) _ written _ (by l/omega) (:id m) (by l/omega) (on-disk state in) free stay) free)))])
+           (l/have next-now := (flushing/runs-stay-with-other-files e f (:dir engine) _ _ _ (by l/omega) stay-too next-files))
+           (l/have as-merged (as-if-merged? (with-the-merged-run (l/deref-in w (:state engine)) m) (flushing/with-file written (:id m) blocks) (l/deref-in w (:state engine)) written)
+             := [l/rfl l/rfl (Int/le-refl _) kept same-in-files])
+           (l/have now-ok (l/forall [other :in now]
+                            (or (l/in? other saved) (as-if-merged? other (flushing/with-file written (:id m) blocks) (l/deref-in w (:state engine)) written)))
+             :by [(l/intro other in)
+                  (l/rcases (one-of other in) [before is])
+                  [(l/exact (Or/inl before))]
+                  [(l/rw [is]) (l/exact (Or/inr as-merged))]])
+           (l/have each-now (l/forall [other :in now]
+                              (flushing/runs-on-disk? f (:dir engine) (:runs other) (flushing/with-file written (:id m) blocks) (:next-id (l/deref-in w (:state engine)))))
+             :by [(l/intro other in)
+                  (l/rcases (one-of other in) [before is])
+                  [(l/exact (still-there other (by (l/simp [before]))))]
+                  [(l/rw [is]) (l/exact next-now)]])
+           (l/have more := (still-written-with-a-new-file written (:id m) (by l/omega) blocks free))
+           (l/refine [f both two-are-gone (fn [back] ?_) (fn [no] ?_)])
+           [(l/obtain [is-now is] := (returned back))
+            (l/refine [(Eq/trans is (by (l/simp))) ?_])
+            (l/have it-has (= (l/deref-in (l/reset-in (l/reset-in w disk/disk f) (:state engine) (with-the-merged-run (l/deref-in w (:state engine)) m)) (:state engine))
+                              (with-the-merged-run (l/deref-in w (:state engine)) m))
+              :by [(l/simp [state-in])])
+            (l/refine [_ now more
+                       (right-with-other-files w engine written saved f _ (:oldest m) (by l/omega) _ now (:id m) (by l/omega) blocks all-ok both free below
+                                               numbers-now says next-older each-now next-now)
+                       ?_ ?_ ?_ l/rfl [l/rfl Iff/rfl] now-ok ?_])
+            [(l/rw [it-has]) (l/exact as-merged)]
+            [(l/rw [it-has]) (l/exact same-reads)]
+            [(l/rw [it-has]) l/rfl]
+            [(l/rw [it-has]) (l/exact (fn [_] is-now))]]
+           [(l/obtain [files reads] := (the-same-files (l/deref-in w (:state engine)) written (flushing/with-file written (:id m) blocks)
+                                                       (rows-stay-in-other-files _ written (:id m) (by l/omega) blocks
+                                                                                 (a-free-number _ (:dir engine) _ written _ (by l/omega) (:id m) (by l/omega) its-own free))))
+            (l/refine [(Eq/trans (threw no) (by (l/simp))) ?_])
+            (l/refine [_ now more
+                       (right-when-others-change w engine _ saved f _ now has-too both says
+                                                 (fn [state in] ?_))
+                       files reads l/rfl l/rfl [l/rfl Iff/rfl] now-ok (by (l/simp))])
+            (l/rcases (Iff/mp List/mem-append in) [in is])
+            [(l/exact (each-now state in))]
+            [(l/rw [(Iff/mp List/mem-singleton is)]) (l/exact (still-there _ (by (l/simp))))]]]})
+
+(l/deflemma then-one-is-deleted
+  "After the new state was saved, a file that it doesn't name can go."
+  [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [id :i64]]
+  (l/given [merged (merged-from? w v engine written saved true)
+            unused (l/forall [run :in (:runs (l/deref-in v (:state engine)))] (not= (:id run) id))]
+    (l/exists [e Disk]
+      (and (= (l/after v (disk/delete-file (engine/run-path (:dir engine) id))) (l/reset-in v disk/disk e))
+           (disk/others-stay? (l/deref-in v disk/disk) e [(engine/run-path (:dir engine) id)])
+           (merged-from? w (l/reset-in v disk/disk e) engine written saved true))))
+  {:proof [(l/obtain [has now more right files reads memory-is blocks-are merge-is each it-is] := merged)
+           (l/have both (l/forall [state :in (conj now (l/deref-in v (:state engine)))]
+                          (l/forall [run :in (:runs state)] (not= (:id run) id)))
+             :by [(l/intro state in)
+                  (l/rw [(it-is l/rfl)] :at in)
+                  (l/simp :at in)
+                  (l/rw [in])
+                  (l/exact unused)])
+           (l/obtain [e is stay right-now] := (right-after-one-is-deleted v engine has now id (by l/omega) right both))
+           (l/exact [e is stay has now more right-now files reads memory-is blocks-are merge-is each it-is])]})
+
+(l/defthm ending-a-merge
+  "Wherever the end of a merge stops, no read gives anything else than before, and after a crash
+  the files that count give what they gave. When it returns, the merged file counts."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            so-far (in-progress? (l/deref-in w disk/disk) (:dir engine) (l/deref-in w (:state engine)) written m gone blocks)
+            done (= (engine/merged? m) true)]
+    (and (l/=> (l/returns? w (engine/finish-merge! engine m))
+               (merged-from? w (l/after w (engine/finish-merge! engine m)) engine written saved true))
+         (l/=> (not (l/returns? w (engine/finish-merge! engine m)))
+               (merged-from? w (l/after w (engine/finish-merge! engine m)) engine written saved false))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have all-ok := ok)
+           (l/have so-far-too := so-far)
+           (l/obtain [[_ state-in _] sound its-dir _ _ _ on-disk numbers _] := ok)
+           (l/have its-own := (on-disk (l/deref-in w (:state engine)) (by (l/simp))))
+           (l/have all-numbers := numbers)
+           (l/obtain [[from-0 at-most] _ _ _ _ each _] := all-numbers)
+           (l/obtain [_ _ _ _ _ [newest-from-0 newest-at-most] _] := (the-two-files _ (:dir engine) _ written m gone blocks its-own so-far-too numbers))
+           (l/obtain [ordered _ versions not-newer] := (what-the-file-has _ (:dir engine) _ written m gone blocks its-own so-far-too numbers))
+           (l/obtain [places [id-from-0 below free] _ path [data in-file] _] := so-far)
+           (l/obtain [e is stay all] := (new-file/a-new-run w (:dir engine) (:file m) (:id m) (by l/omega) (:newest (:newer m)) (by l/omega) data blocks
+                                                            sound its-dir in-file))
+           (l/rw [path] :at [stay all])
+           (l/if [wrote (l/returns? w (engine/new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m))))]
+             [(l/obtain [small run-is in-place] := (all wrote))
+              (l/have whole := (flushing/with-its-index e (:dir engine) (:id m) (by l/omega) (:newest (:newer m)) (by l/omega) (:file m) data blocks
+                                               (And/left in-file) ordered versions not-newer small in-place))
+              (l/obtain [backs stops goes-on] := (an-end-that-saves w engine m state-in wrote run-is))
+              (l/rw [is] :at [backs stops goes-on])
+              (l/obtain [f both two-are-gone returned threw] := (saving-the-merged-file w engine written saved m gone blocks e all-ok so-far-too done stay whole))
+              (l/rw [backs])
+              (l/refine [(fn [back] ?_) (fn [no] ?_)])
+              [(l/obtain [then-is merged] := (returned back))
+               (l/obtain [front behind runs-are _] := places)
+               (l/obtain [newer-from-0 newer-below _] := (each (:newer m) (by (l/rw [runs-are]) (l/simp))))
+               (l/obtain [older-from-0 older-below _] := (each (:older m) (by (l/rw [runs-are]) (l/simp))))
+               (l/have it-has (= (l/deref-in (l/reset-in (l/reset-in w disk/disk f) (:state engine) (with-the-merged-run (l/deref-in w (:state engine)) m)) (:state engine))
+                                 (with-the-merged-run (l/deref-in w (:state engine)) m))
+                 :by [(l/simp [state-in])])
+               (l/obtain [g one-is _ then-merged]
+                 := (then-one-is-deleted w _ engine written saved (:id (:newer m)) (by l/omega) merged
+                                         (fn [run in] (And/left (two-are-gone run (by (l/rw [it-has] :at in) (l/exact in)))))))
+               (l/obtain [h two-is _ at-last]
+                 := (then-one-is-deleted w _ engine written saved (:id (:older m)) (by l/omega) then-merged
+                                         (fn [run in] (And/right (two-are-gone run (by (l/have in-it (l/in? run (:runs (l/deref-in (l/reset-in (l/reset-in w disk/disk f) (:state engine) (with-the-merged-run (l/deref-in w (:state engine)) m)) (:state engine)))) := in)
+                                                                                      (l/rw [it-has] :at in-it) (l/exact in-it)))))))
+               (l/rw [(goes-on back) then-is one-is two-is])
+               (l/exact at-last)]
+              [(l/obtain [then-is merged] := (threw no))
+               (l/rw [(stops no) then-is])
+               (l/exact merged)]]
+             [(l/obtain [fails afters] := (an-end-that-cannot-write w engine m wrote))
+              (l/refine [(fn [back] (lean/absurd back fails)) (fn [_] ?_)])
+              (l/rw [afters is])
+              (l/exact (nothing-merged w engine written saved e (:id m) (by l/omega) all-ok free stay))])]})
+;; ---------------------------------------------------------------------------
+;; One part of a merge
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.engine/merge-part! [[engine Engine]] :nil)
+(l/defschema db.engine/part-size [] :i64)
+
+(l/defprop merge-right?
+  "Whether the engine can go on with its merge, if it has one."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/forall [m Merge]
+    (l/=> (= (l/deref-in w (:merge engine)) (l/some-val m))
+          (l/exists [gone [:vec Row] blocks [:vec [:vec Row]]]
+            (in-progress? (l/deref-in w disk/disk) (:dir engine) (l/deref-in w (:state engine)) written m gone blocks)))))
+
+(l/defprop tidied?
+  "What a bit of work on a merge may do to the engine: `v` is the world afterwards, `w` that
+  before it. No read from the oldest version on gives anything else, neither do the files that
+  `files` names after a crash, and the merge can go on."
+  [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+    (and (still-written? written has)
+         (flushing/right? v engine has now)
+         (l/in-world? v (:merge engine))
+         (merge-right? v engine has)
+         (as-if-merged? (l/deref-in v (:state engine)) has (l/deref-in w (:state engine)) written)
+         (reads-the-same? (pg/rows-of-state (l/deref-in v (:state engine)) has) (pg/rows-of-state (l/deref-in w (:state engine)) written)
+                          (:oldest (l/deref-in v (:state engine))))
+         (= (:recent (l/deref-in v (:state engine))) (:recent (l/deref-in w (:state engine))))
+         (= (l/deref-in v (:blocks engine)) (l/deref-in w (:blocks engine)))
+         (l/forall [other :in now]
+           (or (l/in? other saved) (as-if-merged? other has (l/deref-in w (:state engine)) written))))))
+
+(l/deflemma with-another-merge
+  "Where only the merge and its own file have changed, no read changes."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [e Disk] [id :i64] [next [:maybe Merge]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            merge-in (l/in-world? w (:merge engine))
+            free (= (written id) [])
+            stay (disk/others-stay? (l/deref-in w disk/disk) e [(engine/run-path (:dir engine) id)])
+            goes-on (l/forall [m Merge]
+                      (l/=> (= next (l/some-val m))
+                            (l/exists [gone [:vec Row] blocks [:vec [:vec Row]]]
+                              (in-progress? e (:dir engine) (l/deref-in w (:state engine)) written m gone blocks))))]
+    (tidied? w (l/reset-in (l/reset-in w disk/disk e) (:merge engine) next) engine written saved))
+  {:proof [(l/obtain [files reads] := (the-same-files (l/deref-in w (:state engine)) written written l/rfl))
+           (l/have right-now := (right-while-a-file-is-written w engine written saved e id (by l/omega) ok free stay))
+           (l/refine [written saved (fn [id range some] l/rfl) right-now ?_ ?_ files reads l/rfl l/rfl (fn [other in] (Or/inl in))])
+           [(l/simp) (l/exact merge-in)]
+           [(l/intro m is)
+            (l/simp [merge-in] :at is)
+            (l/exact (goes-on m is))]]})
+
+(l/deflemma with-its-end
+  "The end of a merge that the engine has forgotten already is one more bit of work."
+  [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [e Disk] [returned :bool]]
+  (l/given [merge-in (l/in-world? w (:merge engine))
+            merged (merged-from? (l/reset-in (l/reset-in w disk/disk e) (:merge engine) l/none-val) v engine written saved returned)]
+    (tidied? w v engine written saved))
+  {:proof [(l/obtain [has now more right files reads memory-is blocks-are [merge-is merge-too] each _] := merged)
+           (l/refine [has now more right (Iff/mpr merge-too (by (l/simp) (l/exact merge-in))) (fn [m is] ?_) files reads memory-is blocks-are each])
+           (l/rw [merge-is] :at is)
+           (l/simp [merge-in] :at is)]})
+
+(l/deflemma some-steps
+  "What the steps of one part of a merge do."
+  [[w :world] [engine Engine] [state State] [written [:fn :i64 [:vec [:vec Row]]]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]]]
+  (l/given [so-far (in-progress? (l/deref-in w disk/disk) (:dir engine) state written m gone blocks)
+            has-newer (pg/has-blocks? (l/deref-in w disk/disk) (:dir engine) (:newer m) (written (:id (:newer m))))
+            has-older (pg/has-blocks? (l/deref-in w disk/disk) (:dir engine) (:older m) (written (:id (:older m))))
+            numbers (flushing/numbers-in-order? state)]
+    (l/exists [fates [:vec Fate]]
+      (and (= (l/after w (engine/merge-some! engine m [] (quot (engine/part-size) (file/max-block))))
+              (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))
+           (l/=> (l/returns? w (engine/merge-some! engine m [] (quot (engine/part-size) (file/max-block))))
+                 (l/exists [now [:vec Row]]
+                   (goes-on? m gone (first (l/result w (engine/merge-some! engine m [] (quot (engine/part-size) (file/max-block))))) now
+                             (second (l/result w (engine/merge-some! engine m [] (quot (engine/part-size) (file/max-block)))))
+                             (pg/rows-of blocks) (written (:id (:newer m))) (written (:id (:older m)))))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [_ _ kept _ _ rows-are last from-0 _] := so-far)
+           (l/obtain [oldest-from-0 oldest-at-most] := (the-oldest-is-a-number state m numbers kept))
+           (l/have steps-are (= (quot (engine/part-size) (file/max-block)) 32) :by [(l/simp [engine/part-size file/max-block l/jank-quot])])
+           (l/rw [steps-are])
+           (l/exact (merging-goes-on 33 w engine m [] 32 (by l/omega) gone (pg/rows-of blocks) _ _ has-newer has-older from-0 last
+                                     (by (l/simp) (l/exact rows-are)) [(by l/omega) (by l/omega)] (by l/omega) (by l/omega)))]})
+
+(l/deflemma new-fates-change-nothing [[d Disk] [fates [:vec Fate]] [but [:vec :string]]]
+  (disk/others-stay? d (pg/with-fates d fates) but)
+  {:proof [(l/exact [l/rfl (fn [x] x) (fn [name options other] [(fn [x] x) (fn [x] x)])])]})
+
+(l/deflemma a-part-of-this-merge
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [m Merge] [gone [:vec Row]] [blocks [:vec [:vec Row]]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            merge-in (l/in-world? w (:merge engine))
+            its-merge (= (l/deref-in w (:merge engine)) (l/some-val m))
+            so-far (in-progress? (l/deref-in w disk/disk) (:dir engine) (l/deref-in w (:state engine)) written m gone blocks)]
+    (tidied? w (l/after w (engine/merge-part! engine)) engine written saved))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have all-ok := ok)
+           (l/have so-far-too := so-far)
+           (l/obtain [_ sound _ _ _ _ on-disk numbers _] := ok)
+           (l/have all-numbers := numbers)
+           (l/obtain [[from-0 at-most] _] := numbers)
+           (l/have its-own := (on-disk (l/deref-in w (:state engine)) (by (l/simp))))
+           (l/obtain [has-newer has-older newer-ordered older-ordered is-older _ each]
+             := (the-two-files _ (:dir engine) _ written m gone blocks its-own so-far-too all-numbers))
+           (l/obtain [_ [id-from-0 below free] kept _ _ rows-are _ _ all-of-it] := so-far)
+           (l/obtain [oldest-from-0 oldest-at-most] := (the-oldest-is-a-number _ m all-numbers kept))
+           (l/obtain [fates is-1 on-1]
+             := (some-steps (l/reset-in w (:merge engine) l/none-val) engine (l/deref-in w (:state engine)) written m gone blocks so-far-too has-newer has-older all-numbers))
+           (l/if [back-1 (l/returns? (l/reset-in w (:merge engine) l/none-val) (engine/merge-some! engine m [] (quot (engine/part-size) (file/max-block))))]
+             [(l/obtain [[b rows] v1 gives-1 _] := (l/returned back-1))
+              (l/obtain [now on] := (on-1 back-1))
+              (l/simp [gives-1] :at [is-1 on])
+              (l/have on-too := on)
+              (l/obtain [goes last-now stays-now _ _ b-is] := on)
+              (l/obtain [_ rows-ordered those] := (the-rows-to-write m now _ _ _ _ (pg/rows-of blocks) rows (Eq/trans goes all-of-it) stays-now
+                                                                     [(by l/omega) (by l/omega)] newer-ordered older-ordered is-older))
+              (l/have in-1 (= (l/deref-in v1 disk/disk) (pg/with-fates (l/deref-in w disk/disk) fates)) :by [(l/rw [is-1])])
+              (l/obtain [e is-2 stay all-2]
+                := (then-they-are-written v1 (:dir engine) (l/deref-in w (:state engine)) written m gone blocks b now rows
+                                          (by (l/rw [in-1]) (l/exact sound)) (by (l/rw [in-1]) (l/exact so-far-too)) on-too
+                                          (fn [row in] (And/left (each row (those row (by (l/simp [in])))))) rows-ordered))
+              (l/rw [in-1] :at stay)
+              (l/have both-stay := (disk/one-after-the-other _ _ e _ _ [(engine/run-path (:dir engine) (:id m))]
+                                                             (new-fates-change-nothing (l/deref-in w disk/disk) fates [(engine/run-path (:dir engine) (:id m))]) stay
+                                                             (fn [_ in] in) (fn [_ in] in)))
+              (l/have right-now := (right-while-a-file-is-written w engine written saved e (:id m) (by l/omega) all-ok free both-stay))
+              (l/if [back-2 (l/returns? v1 (file/add! (:file b) rows))]
+                [(l/obtain [file v2 gives-2 _] := (l/returned back-2))
+                 (l/obtain [all so-now] := (all-2 back-2))
+                 (l/simp [gives-2] :at [is-2 so-now])
+                 (l/rw [is-1] :at is-2)
+                 (l/if [done (= (engine/merged? (with-its-file b file)) true)]
+                   [(l/have after-is (= (l/after w (engine/merge-part! engine)) (l/after v2 (engine/finish-merge! engine (with-its-file b file))))
+                      :by [(l/simp [merge-in] :at [its-merge gives-1])
+                           (l/if [back-3 (l/returns? v2 (engine/finish-merge! engine (with-its-file b file)))]
+                             [(l/obtain [_ v3 gives-3 _] := (l/returned back-3))
+                              (l/simp [with-its-file] :at [done gives-3 ⊢])
+                              (l/simp [engine/merge-part! merge-in its-merge gives-1 gives-2 done gives-3])]
+                             [(l/obtain [thrown v3 stops-3] := (l/threw back-3))
+                              (l/simp [with-its-file] :at [done stops-3 ⊢])
+                              (l/simp [engine/merge-part! merge-in its-merge gives-1 gives-2 done stops-3])])])
+                    (l/rw [after-is])
+                    (l/obtain [ended stopped] := (ending-a-merge v2 engine written saved (with-its-file b file) now all
+                                                                 (by (l/rw [is-2]) (l/exact right-now)) (by (l/rw [is-2]) (l/exact so-now)) done))
+                    (l/rw [is-2] :at [ended stopped])
+                    (l/rw [is-2])
+                    (l/if [back-3 (l/returns? (l/reset-in (l/reset-in w disk/disk e) (:merge engine) l/none-val) (engine/finish-merge! engine (with-its-file b file)))]
+                      [(l/exact (with-its-end w _ engine written saved e true merge-in (ended back-3)))]
+                      [(l/exact (with-its-end w _ engine written saved e false merge-in (stopped back-3)))])]
+                   [(l/have after-is (= (l/after w (engine/merge-part! engine)) (l/reset-in v2 (:merge engine) (l/some-val (with-its-file b file))))
+                      :by [(l/simp [merge-in] :at [its-merge gives-1])
+                           (l/simp [with-its-file] :at [done ⊢])
+                           (l/simp [engine/merge-part! merge-in its-merge gives-1 gives-2 done])])
+                    (l/have goes-on-too := (with-another-merge w engine written saved e (:id m) (by l/omega) (l/some-val (with-its-file b file)) all-ok merge-in free both-stay
+                                                               (fn [next is] (by (l/simp :at is) (l/rw [(<- is)]) (l/exact [now all so-now])))))
+                    (l/rw [after-is is-2])
+                    (l/simp :at [goes-on-too ⊢])
+                    (l/exact goes-on-too)])]
+                [(l/obtain [thrown v2 stops-2] := (l/threw back-2))
+                 (l/simp [stops-2] :at is-2)
+                 (l/rw [is-1] :at is-2)
+                 (l/have after-is (= (l/after w (engine/merge-part! engine)) v2)
+                   :by [(l/simp [merge-in] :at [its-merge gives-1])
+                        (l/simp [engine/merge-part! merge-in its-merge gives-1 stops-2])])
+                 (l/rw [after-is is-2])
+                 (l/exact (with-another-merge w engine written saved e (:id m) (by l/omega) l/none-val all-ok merge-in free both-stay
+                                              (fn [next is] (by (l/simp :at is)))))])]
+             [(l/obtain [thrown v1 stops] := (l/threw back-1))
+              (l/simp [stops] :at is-1)
+              (l/have after-is (= (l/after w (engine/merge-part! engine)) v1)
+                :by [(l/simp [merge-in] :at [its-merge stops])
+                     (l/simp [engine/merge-part! merge-in its-merge stops])])
+              (l/rw [after-is is-1])
+              (l/exact (with-another-merge w engine written saved _ (:id m) (by l/omega) l/none-val all-ok merge-in free
+                                           (new-fates-change-nothing (l/deref-in w disk/disk) fates [(engine/run-path (:dir engine) (:id m))])
+                                           (fn [next is] (by (l/simp :at is)))))])]})
+
+(l/deflemma nothing-to-do
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            merge-in (l/in-world? w (:merge engine))
+            goes-on (merge-right? w engine written)]
+    (tidied? w w engine written saved))
+  {:proof [(l/obtain [files reads] := (the-same-files (l/deref-in w (:state engine)) written written l/rfl))
+           (l/exact [written saved (fn [id range some] l/rfl) ok merge-in goes-on files reads l/rfl l/rfl (fn [other in] (Or/inl in))])]})
+
+(l/defthm a-part-of-a-merge
+  "Wherever a part of a merge stops, no read gives anything else than before, and after a crash
+  the files that count give what they gave. The merge can go on, if it isn't over."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            merge-in (l/in-world? w (:merge engine))
+            goes-on (merge-right? w engine written)]
+    (tidied? w (l/after w (engine/merge-part! engine)) engine written saved))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [there (l/exists [m Merge] (= (l/deref-in w (:merge engine)) (l/some-val m)))]
+             [(l/obtain [m is] := there)
+              (l/obtain [gone blocks so-far] := (goes-on m is))
+              (l/exact (a-part-of-this-merge w engine written saved m gone blocks ok merge-in is so-far))]
+             [(l/have none (= (l/deref-in w (:merge engine)) l/none-val) 
+                :by [(l/exact (Iff/mpr none-when-not-some (fn [m is] (there [m is]))))])
+              (l/have after-is (= (l/after w (engine/merge-part! engine)) w)
+                :by [(l/simp [merge-in] :at none)
+                     (l/simp [engine/merge-part! merge-in none])])
+              (l/rw [after-is])
+              (l/exact (nothing-to-do w engine written saved ok merge-in goes-on))])]})
+
+;; ---------------------------------------------------------------------------
+;; The start of a merge
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.engine/pair-to-merge [[sizes [:vec :i64]]] [:maybe :i64])
+(l/defschema db.engine/start-merge! [[engine Engine]] :nil)
+
+(l/deflemma nobody-or-two-neighbours [[sizes [:vec :i64]]]
+  (or (= (engine/pair-to-merge sizes) l/none-val)
+      (l/exists [i :nat]
+        (and (= (engine/pair-to-merge sizes) (l/some-val (l/int i)))
+             (< (inc i) (count sizes)))))
+  {:proof [(l/if [none (= (engine/pair-to-merge sizes) l/none-val)]
+             [(l/exact (Or/inl none))]
+             [(l/obtain [i is] := (Iff/mp something-or-nothing none))
+              (l/have found := is)
+              (l/simp [engine/pair-to-merge] :at found)
+              (l/have between := (it-was-found found))
+              (l/simp :at between)
+              (l/obtain [k is-k] := (is-a-nat (by (l/exact (And/left between)))))
+              (l/refine (Or/inr [k ?_ ?_]))
+              [(l/rw [is is-k])]
+              [l/omega]])]})
+
+
+(l/deflemma around-two [[runs [:vec Run]] [i :nat]]
+  (l/given [inside (< (inc i) (count runs))]
+    (l/exists [front [:vec Run] behind [:vec Run]]
+      (and (= runs (concat front [(nth runs i) (nth runs (inc i))] behind))
+           (= (+' i 2 (count behind)) (count runs)))))
+  {:proof [(l/induction runs :generalizing [i] :ih ih
+             [] [(l/simp :at inside)]
+             [r & more]
+             [(l/cases i
+                0 [(l/cases more
+                     [] [(l/simp :at inside)]
+                     [s & rest] [(l/refine [[] rest ?_ ?_])
+                                 [(l/simp)]
+                                 [(l/simp) l/omega]])]
+                (inc k) [(l/obtain [front behind is long] := (ih k (by (l/simp :at inside) l/omega)))
+                         (l/refine [(cons r front) behind ?_ ?_])
+                         [(l/simp :at is) (l/simp) (l/exact is)]
+                         [(l/simp) l/omega]])])]})
+
+(l/deflemma right-with-one-number-less
+  "A number that is given away is never used again, and nothing else changes."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)]
+    (flushing/right? (l/reset-in w (:state engine) (flushing/one-number-less (l/deref-in w (:state engine)))) engine written saved))
+  {:proof [(l/obtain [[[blocks-in kept] state-in memory-right files-right older] sound its-dir its-parent versions says on-disk numbers free-ones] := ok)
+           (l/have all-numbers := numbers)
+           (l/obtain [[from-0 at-most] _ flushed-until _] := all-numbers)
+           (l/have numbers-now := (flushing/numbers-with-the-next-id (l/deref-in w (:state engine)) (:flushed (l/deref-in w (:state engine))) (by l/omega)
+                                                                     numbers room (by l/omega) flushed-until))
+           (l/have next-is (= (:next-id (flushing/one-number-less (l/deref-in w (:state engine)))) (inc (:next-id (l/deref-in w (:state engine)))))
+             :by [(l/simp [flushing/one-number-less])])
+           (l/have now-in (= (l/deref-in (l/reset-in w (:state engine) (flushing/one-number-less (l/deref-in w (:state engine)))) (:state engine))
+                             (flushing/one-number-less (l/deref-in w (:state engine))))
+             :by [(l/simp [state-in])])
+           (l/refine [[[blocks-in kept] (by (l/simp) (l/exact state-in)) ?_ ?_ ?_] sound its-dir its-parent ?_ says ?_ ?_ ?_])
+           (l/all-goals (l/rw [now-in]))
+           [(l/exact memory-right)]
+           [(l/exact files-right)]
+           [(l/exact older)]
+           [(l/exact versions)]
+           [(l/intro state in)
+            (l/have was (l/exists [other :in (conj saved (l/deref-in w (:state engine)))] (= (:runs other) (:runs state)))
+              :by [(l/rcases (Iff/mp List/mem-append in) [in-saved is])
+                   [(l/exact [state (Iff/mpr List/mem-append (Or/inl in-saved)) l/rfl])]
+                   [(l/refine [(l/deref-in w (:state engine)) (by (l/simp)) ?_])
+                    (l/rw [(Iff/mp List/mem-singleton is)])
+                    (l/exact l/rfl)]])
+            (l/obtain [other other-in same-runs] := was)
+            (l/obtain [each order some-rows] := (on-disk other other-in))
+            (l/rw [same-runs] :at [each order some-rows])
+            (l/rw [next-is])
+            (l/exact [(fn [run in-it] [(And/left (each run in-it)) (And/left (And/right (each run in-it)))
+                                       (by (l/have it-is := (And/right (And/right (each run in-it)))) l/omega)])
+                      order some-rows])]
+           [(l/exact numbers-now)]
+           [(l/intro id range behind)
+            (l/rw [next-is] :at behind)
+            (l/exact (free-ones id range (by l/omega)))]]})
+
+(l/defspec new-merge
+  "The merge of the files at `i` and behind it, before its first step."
+  [[state State] [dir :string] [i :nat]] Merge
+  {:id (:next-id state)
+   :newer (nth (:runs state) i)
+   :older (nth (:runs state) (inc i))
+   :newer-read 0
+   :older-read 0
+   :newer-rows []
+   :older-rows []
+   :previous nil
+   :oldest (max (:oldest state) (- (:flushed state) (engine/kept-versions)))
+   :no-older (= (+' (l/int i) 2) (l/int (count (:runs state))))
+   :file (file/new-file (engine/run-path dir (:next-id state)))})
+
+(l/deflemma nothing-is-merged-yet
+  [[d Disk] [dir :string] [state State] [written [:fn :i64 [:vec [:vec Row]]]] [i :nat]]
+  (l/given [inside (< (inc i) (count (:runs state)))
+            numbers (flushing/numbers-in-order? state)
+            free (= (written (:next-id state)) [])]
+    (in-progress? d dir (flushing/one-number-less state) written (new-merge state dir i) [] []))
+  {:proof [(l/obtain [front behind runs-are long] := (around-two (:runs state) i inside))
+           (l/obtain [[from-0 _] flushed-0 behind-it room _] := numbers)
+           (l/refine [[front behind runs-are ?_] ?_ ?_ l/rfl [[] ?_] ?_ ?_ ?_ ?_])
+           [(l/intro no-older)
+            (l/simp [new-merge] :at no-older)
+            (l/exact (Iff/mp List/length-eq-zero-iff (by l/omega)))]
+           [(l/simp [flushing/one-number-less new-merge free])
+            l/omega]
+           [(l/simp [still-kept? flushing/one-number-less new-merge engine/kept-versions])
+            (l/rw [(minus-is-exact (:flushed state) (by l/omega) 10000 (by l/omega) (by l/omega) (by l/omega))])
+            l/omega]
+           [(l/simp [new-file/written-so-far? new-file/right-file? new-merge file/new-file])]
+           [(l/simp [what-stays pg/rows-of]) (l/rw [(l/unfold-eq rows/without-old)]) (l/simp)]
+           [(l/simp [new-merge last-of])]
+           [(l/simp [new-merge])]
+           [(l/simp [new-merge merged-behind left-in rows/merged])]]})
+
+(l/deflemma starting-with-a-pair
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [i :nat]]
+  (l/given [ok (flushing/right? w engine written saved)
+            merge-in (l/in-world? w (:merge engine))
+            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            found (= (engine/pair-to-merge (map :at (:runs (l/deref-in w (:state engine))))) (l/some-val (l/int i)))
+            inside (< (inc i) (count (:runs (l/deref-in w (:state engine)))))]
+    (= (l/after w (engine/start-merge! engine))
+       (l/reset-in (l/reset-in w (:state engine) (flushing/one-number-less (l/deref-in w (:state engine)))) (:merge engine)
+                   (l/some-val (new-merge (l/deref-in w (:state engine)) (:dir engine) i)))))
+  {:proof [(l/obtain [[_ state-in _] _] := ok)
+           (l/have next-is (= (l/nat (inc (l/int i))) (inc i)) :by [l/omega])
+           (l/simp [state-in] :at found)
+           (l/simp [engine/start-merge! engine/new-id! found flushing/one-number-less new-merge state-in next-is])]})
+
+(l/deflemma starting-with-none
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            none (= (engine/pair-to-merge (map :at (:runs (l/deref-in w (:state engine))))) l/none-val)]
+    (= (l/after w (engine/start-merge! engine)) w))
+  {:proof [(l/obtain [[_ state-in _] _] := ok)
+           (l/simp [state-in] :at none)
+           (l/simp [engine/start-merge! none state-in])]})
+
+(l/defthm starting-a-merge
+  "The start of a merge changes no read."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [ok (flushing/right? w engine written saved)
+            merge-in (l/in-world? w (:merge engine))
+            goes-on (merge-right? w engine written)
+            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)]
+    (tidied? w (l/after w (engine/start-merge! engine)) engine written saved))
+  {:proof [(l/rcases (nobody-or-two-neighbours (map :at (:runs (l/deref-in w (:state engine))))) [none [i found inside]])
+           [(l/rw [(starting-with-none w engine written saved ok none)])
+            (l/exact (nothing-to-do w engine written saved ok merge-in goes-on))]
+           [(l/simp :only [List/length-map] :at inside)
+            (l/have all-ok := ok)
+            (l/obtain [[_ state-in _] _ _ _ _ _ _ numbers free-ones] := ok)
+            (l/have all-numbers := numbers)
+            (l/obtain [[from-0 at-most] _] := all-numbers)
+            (l/rw [(starting-with-a-pair w engine written saved i all-ok merge-in room found inside)])
+            (l/have now-right := (right-with-one-number-less w engine written saved all-ok room))
+            (l/obtain [files reads] := (the-same-files (l/deref-in w (:state engine)) written written l/rfl))
+            (l/have now-in (= (l/deref-in (l/reset-in (l/reset-in w (:state engine) (flushing/one-number-less (l/deref-in w (:state engine)))) (:merge engine)
+                                                      (l/some-val (new-merge (l/deref-in w (:state engine)) (:dir engine) i))) (:state engine))
+                              (flushing/one-number-less (l/deref-in w (:state engine))))
+              :by [(l/simp [state-in])])
+            (l/refine [written saved (fn [id range some] l/rfl) now-right (by (l/simp) (l/exact merge-in)) ?_ ?_ ?_ ?_ l/rfl (fn [other in] (Or/inl in))])
+            [(l/intro m is)
+             (l/simp [merge-in] :at is)
+             (l/rw [now-in (<- is)])
+             (l/exact [[] [] (nothing-is-merged-yet _ (:dir engine) (l/deref-in w (:state engine)) written i inside numbers
+                                                    (free-ones (:next-id (l/deref-in w (:state engine))) (by l/omega) (Int/le-refl _)))])]
+            [(l/rw [now-in])
+             (l/refine [l/rfl l/rfl ?_ [(Int/le-refl _) (by (l/simp [flushing/one-number-less]) l/omega)] (And/right (And/right (And/right (And/right files))))])
+             (l/simp [flushing/one-number-less])
+             l/omega]
+            [(l/rw [now-in]) (l/exact reads)]
+            [(l/rw [now-in]) (l/exact l/rfl)]]]})
+
+(l/deflemma another-number-keeps-its-rows
+  [[written [:fn :i64 [:vec [:vec Row]]]] [id :i64] [other :i64] [blocks [:vec [:vec Row]]]]
+  (l/given [another (< other id)]
+    (= (flushing/with-file written id blocks other) (written other)))
+  {:proof [(l/have differs (not= other id) :by [l/omega])
+           (l/simp [flushing/with-file differs])]})
+
+(l/defthm a-merge-goes-on-after-a-flush
+  "A flush leaves the merge as it was, and the engine can go on with it."
+  [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [returned :bool]]
+  (l/given [ok (flushing/right? w engine written saved)
+            merge-ok (merge-right? w engine written)
+            flushed (flushing/flushed-from? w v engine written saved returned)]
+    (l/forall [blocks [:vec [:vec Row]]]
+      (merge-right? v engine (flushing/with-file written (:next-id (l/deref-in w (:state engine))) blocks))))
+  {:proof [(l/obtain [_ _ _ _ _ oldest next-id _ [merge _] stay _ all-flushed as-before [front runs]] := flushed)
+           (l/obtain [_ _ _ _ _ _ _ all-numbers _] := ok)
+           (l/have numbers := all-numbers)
+           (l/obtain [[id-from-0 id-room] _ behind-it _ _ run-ids _ _] := numbers)
+           (l/have not-less (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in v (:state engine))))
+             :by [(l/cases returned
+                    false [(l/have is := (And/left (as-before l/rfl))) l/omega]
+                    true  [(l/have is := (And/right (all-flushed l/rfl))) l/omega])])
+           (l/intro blocks m is)
+           (l/rw [merge] :at is)
+           (l/obtain [gone done [before behind around none-behind] [from-0 below free] kept path [data so-far] rows-are previous reads all] := (merge-ok m is))
+           (l/have newer-in (l/in? (:newer m) (:runs (l/deref-in w (:state engine)))) :by [(l/rw [around]) (l/simp)])
+           (l/have older-in (l/in? (:older m) (:runs (l/deref-in w (:state engine)))) :by [(l/rw [around]) (l/simp)])
+           (l/obtain [newer-from-0 newer-below _] := (run-ids _ newer-in))
+           (l/obtain [older-from-0 older-below _] := (run-ids _ older-in))
+           (l/have newer-same := (another-number-keeps-its-rows written _ (by l/omega) (:id (:newer m)) (by l/omega) blocks newer-below))
+           (l/have older-same := (another-number-keeps-its-rows written _ (by l/omega) (:id (:older m)) (by l/omega) blocks older-below))
+           (l/have own-same := (another-number-keeps-its-rows written _ (by l/omega) (:id m) (by l/omega) blocks below))
+           (l/refine [gone done [(into front before) behind ?_ none-behind] [from-0 ?_ ?_] ?_ path [data ?_] rows-are previous reads ?_])
+           [(l/rw [runs around]) (l/simp)]
+           [(l/rw [next-id]) l/omega]
+           [(l/rw [own-same]) (l/exact free)]
+           [(l/exact (still-kept-later _ _ _ (by (l/obtain [least most] := (the-oldest-is-a-number _ m all-numbers kept)) l/omega) kept oldest not-less))]
+           [(l/obtain [right-file nothing there] := so-far)
+            (l/refine [right-file nothing ?_])
+            (l/rcases there [none here])
+            [(l/exact (Or/inl none))]
+            [(l/refine (Or/inr ?_))
+             (l/rw [path] :at [here ⊢])
+             (l/exact (And/right ((And/right (And/right stay)) _ _ (flushing/another-file (:dir engine) _ (by l/omega) _ (by l/omega) below)) here))]]
+           [(l/rw [newer-same older-same]) (l/exact all)]]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that the theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant versions-that-are-gone-can-be-asked-for
+  "The merged file has left out old rows, but the engine still reads these versions."
+  engine/finish-merge!
+  {(:oldest m) (:oldest state)}
+  {:noticed-by [ending-a-merge]})
+
+(l/defmutant the-older-file-comes-first
+  "Of two rows with one key, that of the older file is written first."
+  engine/merged-some
+  {(rows/merge-shared [] a b) (rows/merge-shared [] b a)}
+  {:noticed-by [a-part-of-a-merge]})
+
+(l/defmutant a-block-is-skipped
+  "Every second block of the newer file is lost."
+  engine/with-newer!
+  {(inc n) (+ n 2)}
+  {:noticed-by [a-part-of-a-merge]})
+
+(l/defmutant a-failed-merge-goes-on
+  "The disk failed in the middle of a write, and the next part writes behind what is there."
+  engine/merge-part!
+  {(reset! (:merge engine) nil) nil}
+  {:noticed-by [a-part-of-a-merge]})
+
+(l/defmutant deleted-keys-come-back
+  "A deletion is left out of the merged file, though an older file still has the key."
+  engine/start-merge!
+  {(= (+' i 2) (count runs)) true}
+  {:noticed-by [starting-a-merge]})
+
+(l/defmutant more-is-left-out-than-files-have
+  "What a merge leaves out is counted from the last transaction. After a crash some are done
+  again, and the engine can't say any more what changed before them."
+  engine/start-merge!
+  {(- (:flushed state) (kept-versions)) (- (:applied state) (kept-versions))}
+  {:noticed-by [starting-a-merge]})

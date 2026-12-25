@@ -68,6 +68,7 @@
 (l/defschema db.engine/row-in-memory [[rows [:vec Row]] [version :i64]] [:maybe Row])
 (l/defschema db.engine/row-in-run! [[engine Engine] [run Run] [key :string] [version :i64]] [:maybe Row])
 (l/defschema db.engine/row-in-runs! [[engine Engine] [runs [:vec Run]] [key :string] [version :i64]] [:maybe Row])
+(l/defschema db.engine/newest-row! [[engine Engine] [runs [:vec Run]] [key :string] [version :i64]] [:maybe Row])
 (l/defschema db.engine/row! [[engine Engine] [key :string] [version :i64]] [:maybe Row])
 (l/defschema db.engine/read! [[engine Engine] [key :string] [version :i64]] [:maybe :string])
 
@@ -595,19 +596,22 @@
        (pv/older-than? (rows-of-runs (:runs (l/deref-in w (:state engine))) written)
                        (memory-rows (:recent (l/deref-in w (:state engine)))))))
 
-(l/deflemma the-newest-of-all
-  "`row!` gives the newest row that the version can see, or it throws."
-  [[w :world] [engine Engine] [key :string] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]]]
-  (l/given [right (right-engine? w engine written)]
-    (and (only-read? w (l/after w (engine/row! engine key version)) engine written)
-         (l/=> (l/returns? w (engine/row! engine key version))
-               (is-the-newest? (rows-of-state (l/deref-in w (:state engine)) written) key version
-                               (l/result w (engine/row! engine key version))))))
+(l/deflemma the-newest-of-these
+  "`newest-row!` gives the newest row in memory and in `runs` that the version can see, or it
+  throws."
+  [[w :world] [engine Engine] [runs [:vec Run]] [key :string] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [ready (ready? w engine written)
+            memory-right (right-memory? (:recent (l/deref-in w (:state engine))))
+            files-right (right-runs? (l/deref-in w disk/disk) (:dir engine) runs written)
+            below (pv/older-than? (rows-of-runs runs written) (memory-rows (:recent (l/deref-in w (:state engine)))))]
+    (and (only-read? w (l/after w (engine/newest-row! engine runs key version)) engine written)
+         (l/=> (l/returns? w (engine/newest-row! engine runs key version))
+               (is-the-newest? (into (memory-rows (:recent (l/deref-in w (:state engine)))) (rows-of-runs runs written)) key version
+                               (l/result w (engine/newest-row! engine runs key version))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [ready [_ [memory-right [files-right below]]]] := right)
-           (l/have in-memory := (the-newest-in-memory _ key version (by l/omega) memory-right))
-           (l/obtain [read gave] := (the-newest-in-runs engine key version (by l/omega) written _ w ready files-right))
-           (l/simp :only [engine/row! rows-of-state])
+   :proof [(l/have in-memory := (the-newest-in-memory _ key version (by l/omega) memory-right))
+           (l/obtain [read gave] := (the-newest-in-runs engine key version (by l/omega) written runs w ready files-right))
+           (l/simp :only [engine/newest-row!])
            (l/rcases (Option/nothing-or-something (engine/row-in-memory (get (:recent (l/deref-in w (:state engine))) key []) version))
                      [nothing [row something]])
            [(l/simp :only [nothing] :at in-memory)
@@ -618,6 +622,19 @@
             (l/simp :only [something])
             (l/refine [(reading-nothing w engine written ready) (fn [_] ?_)])
             (l/exact (the-newer-rows-first _ _ key version (by l/omega) (l/some-val row) nil below in-memory (fn [no] (by (l/simp :at no)))))]]})
+
+(l/deflemma the-newest-of-all
+  "`row!` gives the newest row that the version can see, or it throws."
+  [[w :world] [engine Engine] [key :string] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [right (right-engine? w engine written)]
+    (and (only-read? w (l/after w (engine/row! engine key version)) engine written)
+         (l/=> (l/returns? w (engine/row! engine key version))
+               (is-the-newest? (rows-of-state (l/deref-in w (:state engine)) written) key version
+                               (l/result w (engine/row! engine key version))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [ready [_ [memory-right [files-right below]]]] := right)
+           (l/simp :only [engine/row! rows-of-state])
+           (l/exact (the-newest-of-these w engine _ key version (by l/omega) written ready memory-right files-right below))]})
 
 (l/defthm a-read-gives-what-the-rows-say
   "What `read!` gives, whatever the disk does: the value that the rows say `key` had at

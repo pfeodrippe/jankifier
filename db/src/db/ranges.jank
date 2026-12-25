@@ -1,0 +1,127 @@
+(ns db.ranges
+  "Many keys at once, in their order: what they had at a version, and whether any of them was
+  written since. `from` is the first key of a range and `end` the first one behind it, or nil
+  when all keys from `from` on are in it."
+  (:require [db.engine :as engine]
+            [db.rows :as rows]))
+
+(defn in-range? [key from end]
+  (and (not (neg? (compare key from)))
+       (engine/before-key? key end)))
+
+;; ---------------------------------------------------------------------------
+;; The blocks that have a range
+;; ---------------------------------------------------------------------------
+
+(defn before-all
+  "A row that is behind none of `key`."
+  [key]
+  {:key key :version (engine/max-version) :value ""})
+
+(defn behind-all
+  "A row that is behind all of `key`: a longer key is."
+  [key]
+  {:key (str key " ") :version 0 :value ""})
+
+(defn rows-of-blocks!
+  "`found`, and behind it the rows of the blocks of `run` that have these numbers."
+  [engine run found numbers]
+  (reduce (fn [rows n] (into rows (engine/block! engine run n))) found numbers))
+
+;; ---------------------------------------------------------------------------
+;; What the keys had
+;; ---------------------------------------------------------------------------
+
+(defn part-of-run!
+  "The rows of a few blocks of `run`: {:rows :next}. Among them are all that the file has from
+  the key `from` on and before the key :next, or all from `from` on when that is nil."
+  [engine run from]
+  (let [index (:index run)
+        first (rows/first-from index (before-all from))
+        last (rows/first-from index (behind-all from))
+        more (< last (count index))]
+    {:rows (rows-of-blocks! engine run [] (range first (if more (inc last) last)))
+     :next (when more (:key (nth index last)))}))
+
+(defn least-key
+  "The first of two keys. nil is behind all."
+  [a b]
+  (if (and (some? a) (engine/before-key? a b)) a b))
+
+(defn joined
+  "Two parts as one. It ends where the first of them does."
+  [a b]
+  {:rows (rows/merged (:rows a) (:rows b))
+   :next (least-key (:next a) (:next b))})
+
+(defn with-runs!
+  "`part` joined with a part of each of `runs`."
+  [engine from part runs]
+  (reduce (fn [part run] (joined part (part-of-run! engine run from))) part runs))
+
+(defn part!
+  "The rows in memory and in the files from the key `from` on, in order, as many as a few reads
+  give: {:rows :next}. Among them are all before the key :next, or all of them when that is nil."
+  [engine from end]
+  (let [state (deref (:state engine))]
+    (with-runs! engine from {:rows (engine/recent-rows (:recent state) from end) :next end} (:runs state))))
+
+(defn scan!
+  "The keys of a range that have a value at `version`, as
+  {:found [[key value] ...] :next <the key to go on from, or nil>}. Not all at once: a few
+  reads give them."
+  [engine from end version]
+  (cond
+    (< version (engine/oldest engine))
+      (throw (ex-info "db: this version can't be read any more" {:version version :oldest (engine/oldest engine)}))
+    (not (engine/before-key? from end))
+      {:found [] :next nil}
+    :else
+      (let [part (part! engine from end)
+            near (filterv (fn [row] (in-range? (:key row) from (:next part))) (:rows part))]
+        {:found (rows/visible [] near nil version)
+         :next (when-not (= (:next part) end) (:next part))})))
+
+;; ---------------------------------------------------------------------------
+;; What was written since
+;; ---------------------------------------------------------------------------
+
+(defn written-since?
+  "Whether one of `rows` is of the range and newer than `version`."
+  [rows from end version]
+  (boolean (some (fn [row] (and (> (:version row) version) (in-range? (:key row) from end))) rows)))
+
+(defn changed-in-blocks!
+  "Whether it `changed` already, or one of the blocks of `run` that have these numbers says so."
+  [engine run from end version changed numbers]
+  (reduce (fn [changed n] (or changed (written-since? (engine/block! engine run n) from end version)))
+          changed
+          numbers))
+
+(defn blocks-of-range
+  "The numbers of the blocks that may have rows of the range, by the index of their file."
+  [index from end]
+  (let [first (rows/first-from index (before-all from))
+        last (if (nil? end) (count index) (rows/first-from index (before-all end)))]
+    (range first (if (< last (count index)) (inc last) last))))
+
+(defn changed-in-run!
+  "Whether `run` has a row of the range that is newer than `version`."
+  [engine run from end version]
+  (changed-in-blocks! engine run from end version false (blocks-of-range (:index run) from end)))
+
+(defn changed-in-runs!
+  "Whether it `changed` already, or one of `runs` says so. Only those with newer rows are read."
+  [engine from end version changed runs]
+  (reduce (fn [changed run]
+            (or changed (and (> (:newest run) version) (changed-in-run! engine run from end version))))
+          changed
+          runs))
+
+(defn changed-between?
+  "Whether any key of the range was written after `version`."
+  [engine from end version]
+  (let [state (deref (:state engine))]
+    (changed-in-runs! engine from end version
+                      (written-since? (engine/recent-rows (:recent state) from end) from end version)
+                      (:runs state))))

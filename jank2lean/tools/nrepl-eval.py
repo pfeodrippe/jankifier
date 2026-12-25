@@ -103,7 +103,9 @@ def main():
     s.settimeout(args.timeout)
     clone_msgs = send_op(s, {"op": "clone", "id": "0"})
     sess = next(m["new-session"] for m in clone_msgs if "new-session" in m)
-    req = {"op": "eval", "code": code, "id": "1", "session": sess}
+    # Without a file, as editors send one, jank refuses a syntax quote that has ~@.
+    req = {"op": "eval", "code": code, "id": "1", "session": sess,
+           "file": os.path.abspath(args.file) if args.file else "command-line"}
     if args.ns:
         req["ns"] = args.ns
     msgs = send_op(s, req)

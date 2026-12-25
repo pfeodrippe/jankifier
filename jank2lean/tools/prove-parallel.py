@@ -120,10 +120,17 @@ def main():
     if unknown:
         sys.exit("tools/shards.json has what tools/manifest.txt hasn't: " + ", ".join(unknown))
     rest = [f for f in manifest if f not in covered]
-    # Groups of neighbours: a file may use the ones before it.
+    # Groups of neighbours: a file may use the ones before it, and what is run after a file
+    # (`@check`, `@eval`) needs it.
     size = max(1, -(-len(rest) // REST_SHARDS))
-    for k in range(0, len(rest), size):
-        shards.append((f"rest-{k // size + 1}", [], rest[k:k + size]))
+    groups = [[]]
+    for entry in rest:
+        if len(groups[-1]) >= size and not entry.startswith("@"):
+            groups.append([])
+        groups[-1].append(entry)
+    for k, group in enumerate(groups):
+        if group:
+            shards.append((f"rest-{k + 1}", [], group))
     coverage = config.get("coverage")
     program = coverage.get("program") if coverage else None
     if program:
