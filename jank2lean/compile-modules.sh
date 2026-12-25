@@ -55,7 +55,9 @@ if [ ! -d "$out" ]; then
   say "compiling itself (once, about a minute)"
   tmp="$(mktemp -d "$cache/build-XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
-  if ! (compile "$@") > "$tmp/log" 2>&1; then
+  # jank has crashed here once, and not when it was started again.
+  again() { rm -rf "$tmp/all" "$tmp/built"; compile "$@"; }
+  if ! (compile "$@" || again "$@") > "$tmp/log" 2>&1; then
     say "that didn't work (see $cache/modules.log); jank will compile what a proof uses, each time"
     mv -f "$tmp/log" "$cache/modules.log"
     rm -rf "$tmp/done"; mkdir "$tmp/done"

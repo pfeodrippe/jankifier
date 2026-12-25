@@ -73,16 +73,16 @@ When `jank2lean` reports `:status :ok`, soundness rests on these components:
 | Dynamic vars (`defdynamic`, `binding`) | Supported | sequential dynamic environment threaded through calls; `test/dynamic_run.jank` |
 | Values of any type (`:any`): what they are (`int?`, `string?`, `map?`, `vector?`, ...), and taken as a type once that is known | Supported | `int?` is false beyond 64 bits, as in jank; the entries of a map that is read from an `:any` go through `(into {} m)`, so each key is there once; `test/any_values.jank` |
 | Runtime namespace manipulation | Out of scope (by design) | intentionally outside the kernel model |
-| Vectors and seqs (`count`, `nth`, `conj`, `into`, `first`, `rest`, `peek`, `reverse`, `empty?`, `subvec`, `take`, `drop`, `concat`) | Supported | both are a Lean `List`; which one it is comes from the code and the schemas, so `conj` and `into` add at the end of a vector and at the front of a seq. Refused where it can be either, where a seq reaches a parameter that is added to, `contains?` on a vector (jank asks it for an index), and `vector?` of a seq; `test/which_collection.jank` |
-| More of clojure.core (`keep`, `mapcat`, `cons`, `keys`, `vals`, `sort`, `range`, `compare`, `min`, `max`, `boolean`, `vector`, `when-let`, `if-let`, `take-while`, `drop-while`, `starts-with?`, `ends-with?`) | Supported | `range` without a step; `sort` of numbers, texts and characters; `test/function_values.jank`, `test/loops_with_state.jank`, `test/names_and_bytes.jank`, `test/ranges.jank`, `test/soundness.jank` |
+| Vectors and seqs (`count`, `nth`, `conj`, `into`, `first`, `rest`, `peek`, `reverse`, `empty?`, `take`, `drop`, `concat`) | Supported | both are a Lean `List`; which one it is comes from the code and the schemas, so `conj` and `into` add at the end of a vector and at the front of a seq. Refused where it can be either, where a seq reaches a parameter that is added to, `contains?` on a vector (jank asks it for an index), and `vector?` of a seq; `test/which_collection.jank` |
+| More of clojure.core (`keep`, `mapcat`, `cons`, `keys`, `vals`, `sort`, `range`, `compare`, `min`, `max`, `boolean`, `when-let`, `if-let`, `take-while`, `starts-with?`, `ends-with?`) | Supported | `range` without a step; `sort` of numbers, texts and characters; `test/function_values.jank`, `test/loops_with_state.jank`, `test/names_and_bytes.jank`, `test/ranges.jank`, `test/soundness.jank` |
 | `(apply + xs)`, `(apply * xs)`, `(apply concat xss)`, `(apply str xs)` | Supported | as the `reduce`, `mapcat` or `str/join` that does the same; `test/statement_words.jank` |
 | A function that a `let` binds, a field that is asked about (`(if (some? (:note r)) (count (:note r)) 0)`) | Supported | the function has the types of each place where it is used, and the field isn't nil there; `test/local_functions.jank` |
 | Clojure's words in statements (`every?`, `some`, `not-any?`, `boolean`, `nth` with a default, `let` and `fn` that take values apart) | Supported | README, "What a statement can say"; what isn't translated is refused with its name; `test/statement_words.jank` |
 | The value is the one jank gives | Checked | `test/same_as_jank.jank`: jank computes each of its small calls, and Lean proves that the model gives the same, in code and in statements |
-| Not translated yet | Roadmap | `merge`, `frequencies`, `butlast`, `get-in`, `abs`, `trim`, `apply` of other functions, `range` with a step, `sort` with an order, `split` by more than one character or with a limit; the message names the function, or says which arguments the model doesn't know |
-| Maps (`get`, `count`, `assoc`, `dissoc`, `update`, `assoc-in`, `update-in`, `into`) | Supported | association-list model; `test/collection_run.jank`, `../raft/proofs/diff_corpus_run.jank` |
+| Not translated yet | Roadmap | `merge`, `frequencies`, `butlast`, `subvec`, `drop-while`, `vector` as a function (`[a b]` is fine), `get-in`, `abs`, `trim`, `apply` of other functions, `range` with a step, `sort` with an order, `split` by more than one character or with a limit; the message names the function, or says which arguments the model doesn't know |
+| Maps (`get`, `count`, `assoc`, `dissoc`, `update`, `assoc-in`, `update-in`, `into`) | Supported | association-list model; `assoc` and `dissoc` also with several keys; `assoc-in` and `update-in` for a field of a struct that a map holds (`[k :field]`); `test/collection_run.jank`, `../raft/proofs/diff_corpus_run.jank` |
 | Sets (`contains?`, `count`, `empty?`, `conj`) | Supported | a Lean `List` that `conj` adds a new item to once. Everything that shows an order is refused (`first`, `map`, `reduce`, `into`, `=`); `test/which_collection.jank` |
-| Higher-order collection ops (`map`, `filter`, `reduce`, `mapv`, `filterv`, `fold`, `some`, `every?`) | Supported | also with a keyword as the function (`(map :id nodes)`) or one that was passed in; `test/function_values.jank`, `test/collection_run.jank`, `test/lang_coverage_run.jank` |
+| Higher-order collection ops (`map`, `filter`, `reduce`, `mapv`, `filterv`, `l/fold`, `some`, `every?`) | Supported | also with a keyword as the function (`(map :id nodes)`) or one that was passed in; `test/function_values.jank`, `test/collection_run.jank`, `test/lang_coverage_run.jank` |
 | Arbitrary-depth collection schemas (`[:vec T]`, `[:set T]`, `[:map K V]`, `[:maybe T]`) | Supported | `test/collection_run.jank`, `test/maybe_option_run.jank` |
 | Language & runtime soundness theorems (J1–J10) | Supported | 25 kernel-checked theorems + 4 live repros covering `int64` wrap, `quot`/`rem`, `mod`, `nth`/`subvec`, nil/truthiness, C++ FFI boundaries; `test/jank_lang_safety.jank`, `UPSTREAM.md` |
 
@@ -200,12 +200,16 @@ theorems use only Lean's standard three axioms (`propext`, `Classical.choice`,
 
 ## Current evidence
 
-```text
-ParallelJankProve: exit=0, shards=30, jobs=6
-[lean-coverage] raft_prod_fns=556/556 (100.0%) total_proved_raft_vars=563 uncovered=0 min_gate=100.0% status=PASS
-[audit-report] wrote AUDIT_REPORT.md (proved_defthms=283, mutants=72)
-checks=858 ok=734 error=124 values=287 known-failures=0 unexpected=0
-raft-multiprocess-chaos.sh: PASS (3 OS processes converged after SIGKILL + torn binary WAL)
-raft-prod-chaos.sh: PASS (live mTLS hot-reload + 3 OS processes running raft.cli/run-node! directly: OpenSSL mTLS + live SIGHUP cert rotation + segmented WAL F_FULLFSYNC + kqueue + HTTP curl + RPC NotLeader redirect/dedup + SIGKILL + torn tail recovery)
-nrepl.sh live hot-reload check: PASS (Sections 29, 30, 31, & 32 developed and verified live in-process)
-```
+Every theorem of the four projects, on 2026-12-25 (`../jank2lean/tools/prove-all.sh` in the folder of each):
+
+| Project | Theorems | Not as expected |
+|---|---|---|
+| `jank2lean` | 406 | 0 |
+| `raft` | 425, which reach all 458 functions of `raft/src` | 0 |
+| `db` | 121 | 0 |
+| `hitchhikers-guide` | 92 | 0 |
+
+A theorem that is meant to fail (a mutant, a refusal) says so with `:expect`, and counts as
+expected only when it fails for that reason. Raft's theorems are listed in
+`../raft/AUDIT_REPORT.md`; real processes under faults are run by
+`../raft/tools/raft-multiprocess-chaos.sh` and `../raft/tools/raft-prod-chaos.sh`.
