@@ -20,6 +20,7 @@
             [raft.proof.world :as w :refer [Server WorldEvent]]
             [lean.and :as And]
             [raft.proof.client-safety :as cl]
+            [raft.proof.leader-commits :as who]
             [raft.proof.logmatch-safety :as lm]
             [raft.sm :as sm]
             [lean.bool :as Bool]
@@ -985,11 +986,12 @@
 
 (l/defprop ordinary?
   "The invariant of raft.proof.membership-safety, for some logs and leaders of the terms,
-  by which `history` is committed."
+  by which `history` is committed, and the one of raft.proof.leader-commits."
   [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
   (l/exists [G [:fn :nat [:vec Entry]] lid [:fn :nat :i32] L [:fn :i32 [:vec Entry]]]
     (and (ms/dyn-inv? universe init cap nodes G lid L)
-         (committed? init nodes G lid history))))
+         (committed? init nodes G lid history)
+         (l/exists [tops [:fn :nat :nat]] (who/who-committed? init nodes G lid tops)))))
 
 (l/defprop inv?
   "It holds for a cluster beside this one."
@@ -1003,8 +1005,8 @@
   (l/given [inv (ordinary? universe init cap nodes history)]
     (ordinary? universe init (+ cap 1) nodes history)
     {:proof
-     [(l/obtain [G lid L kept fixed] := inv)
-      (l/exact [G lid L (ms/dyn-inv-cap-mono universe init cap _ G lid L kept) fixed])]}))
+     [(l/obtain [G lid L kept fixed whose] := inv)
+      (l/exact [G lid L (ms/dyn-inv-cap-mono universe init cap _ G lid L kept) fixed whose])]}))
 
 (l/deflemma inv-later
   [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
@@ -1021,10 +1023,14 @@
   (l/given [inv (ordinary? universe init cap nodes history)]
     (ordinary? universe init cap (map (fn [n] (restarted-after n target crash)) nodes) history)
     {:proof
-     [(l/obtain [G lid L kept [t xs c ok same]] := inv)
+     [(l/obtain [G lid L kept [t xs c ok same] [tops whose]] := inv)
+      (l/have kept-too := kept)
+      (l/obtain [_ _ _ _ _ snaps _] := kept-too)
       (l/rw [(<- (restart-nodes-after nodes target crash))])
       (l/exact [G lid L (ms/restart-dyn-inv universe init cap _ target crash G lid L kept)
-                [t xs c (ms/restart-dyn-commit-ok init nodes target crash G lid t xs c ok) same]])]}))
+                [t xs c (ms/restart-dyn-commit-ok init nodes target crash G lid t xs c ok) same]
+                [tops (who/who-committed-after-a-restart init nodes target crash G lid tops whose
+                        (fn [y y-in] (by (l/obtain [_ _ _ _ less _] := (snaps y y-in)) (l/exact less))))]])]}))
 
 (l/deflemma ordinary-step
   "A step of raft.proof.membership keeps it."
@@ -1036,12 +1042,18 @@
     (ordinary? universe init (+ cap 1)
                (map (fn [n] (restarted-after (stepped n target step) target (:crash step))) nodes) history)
     {:proof
-     [(l/obtain [G lid L kept [t xs c ok same]] := inv)
-      (l/obtain [G2 lid2 L2 [kept2 stays]]
+     [(l/obtain [G lid L kept [t xs c ok same] [tops whose]] := inv)
+      (l/obtain [G2 lid2 L2 [kept2 stays what]]
         := (ms/dyn-step-nodes-inv w universe init cap _ target step distinct valid small addressed G lid L kept))
-      (l/rw [step-nodes-stepped] :at [kept2 stays])
+      (l/rw [step-nodes-stepped] :at [kept2 stays what])
+      (l/have whose-then (l/exists [tops2 [:fn :nat :nat]]
+                           (who/who-committed? init (map (fn [n] (stepped n target step)) nodes) G2 lid2 tops2))
+        :by [(l/obtain (or [none logs leaders] [x mv]) := what)
+             [(l/rw [none logs leaders]) (l/exact [tops whose])]
+             [(l/exact (who/who-committed-after-a-step universe init cap _ nodes _ x step G G2 lid lid2 L L2 tops
+                         mv kept kept2 stays whose))]])
       (l/have again := (ordinary-restarted universe init _ _ history target (:crash step)
-                         [G2 lid2 L2 kept2 [t xs c (stays t xs c ok) same]]))
+                         [G2 lid2 L2 kept2 [t xs c (stays t xs c ok) same] whose-then]))
       (l/simp :only [List/map-map] :at again)
       (l/exact again)]}))
 
@@ -1988,16 +2000,18 @@
     (run-inv? universe init 0 (m/boot-dyn universe init) [])
     {:proof
      [(l/obtain [_ real _ valid _] := (ms/dyn-ids-ok-spec universe init ok))
+      (l/have nothing (committed? init (m/boot-dyn universe init) ms/boot-G ms/boot-lid [])
+        :by [(l/refine [0 (core/initial-log) 0 ?_ ?_])
+             [(l/refine [(by l/decide) [0 0 [(by l/omega) (by l/decide) (cm/agree-refl _ _ (by l/decide)) (Or/left rfl)]]])]
+             [(l/simp [core/initial-log])]])
       (l/refine [?_ [(m/boot-dyn universe init) (all-beside-themselves _)
-                     [ms/boot-G ms/boot-lid ms/boot-L (ms/boot-dyn-inv universe init real valid)
-                      [0 (core/initial-log) 0 ?_ ?_]]]])
-      [(l/intro n n-in msg msg-in)
-       (l/unfold m/boot-dyn :at n-in)
-       (l/obtain [id _ same] := (Iff/forward List/mem-map n-in))
-       (l/rw [(<- same)] :at msg-in)
-       (l/simp :at msg-in)]
-      [(l/refine [(by l/decide) [0 0 [(by l/omega) (by l/decide) (cm/agree-refl _ _ (by l/decide)) (Or/left rfl)]]])]
-      [(l/simp [core/initial-log])]]}))
+                     [ms/boot-G ms/boot-lid ms/boot-L (ms/boot-dyn-inv universe init real valid) nothing
+                      [_ (who/nobody-committed-at-the-start universe init _ _)]]]])
+      (l/intro n n-in msg msg-in)
+      (l/unfold m/boot-dyn :at n-in)
+      (l/obtain [id _ same] := (Iff/forward List/mem-map n-in))
+      (l/rw [(<- same)] :at msg-in)
+      (l/simp :at msg-in)]}))
 
 ;; ---------------------------------------------------------------------------
 ;; One history
@@ -2220,10 +2234,10 @@
                (or (l/in? e (:log (:mem n)))
                    (< (l/len history) (l/nat (l/int (:snapshot-index (:mem n))))))))))
     {:proof
-     [(l/obtain [ms near [G lid L kept [t xs c ok same]]] := inv)
+     [(l/obtain [ms near [G lid L kept [t xs c ok same] whose]] := inv)
       (l/if [enough (l/forall [m :in ms] (<= (l/int (:commit-index (:disk m))) (l/int c)))]
         [(l/refine [[] ?_ ?_ (fn [e e-in] (by (l/simp :at e-in)))])
-         [(l/simp) (l/exact [ms near [G lid L kept [t xs c ok same]]])]
+         [(l/simp) (l/exact [ms near [G lid L kept [t xs c ok same] whose]])]
          [(l/simp :only [List/append-nil])
           (l/rw [same])
           (l/exact (all-keep-to-commit universe init cap ms nodes G lid L t xs c near kept ok enough))]]
@@ -2249,7 +2263,7 @@
          (l/have is (= (concat history more)
                        (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index (:disk x)))) 1) (L (:id (:disk x))))))
            :by [(l/rw [same (cm/take-eq-of-agree _ _ _ agree) longer])])
-         (l/refine [more [ms near [G lid L kept [_ _ _ x-ok is]]] ?_ (fn [e e-in] ?_)])
+         (l/refine [more [ms near [G lid L kept [_ _ _ x-ok is] whose]] ?_ (fn [e e-in] ?_)])
          [(l/rw [is])
           (l/exact (all-keep-to-commit universe init cap ms nodes G lid L _ _ _ near kept x-ok most))]
          [(l/obtain [n n-in [mem _]] := (the-one-of-it ms nodes x near x-in))
@@ -2281,7 +2295,7 @@
   (l/given [inv (inv? universe init cap nodes history)]
     (numbered? history)
     {:proof
-     [(l/obtain [ms _ [G lid L [_ [_ ghost] _] [t xs c ok same]]] := inv)
+     [(l/obtain [ms _ [G lid L [_ [_ ghost] _] [t xs c ok same] _]] := inv)
       (l/obtain [_ [u j [_ _ agree _]]] := ok)
       (l/obtain [contig _] := (ghost u))
       (l/rw [same (cm/take-eq-of-agree _ _ _ agree)])
@@ -2296,7 +2310,7 @@
   (l/given [inv (inv? universe init cap nodes history)]
     (<= (l/len history) cap)
     {:proof
-     [(l/obtain [ms _ [G lid L [_ [_ ghost] _] [t xs c ok same]]] := inv)
+     [(l/obtain [ms _ [G lid L [_ [_ ghost] _] [t xs c ok same] _]] := inv)
       (l/obtain [_ [u j [_ _ agree _]]] := ok)
       (l/obtain [_ fits _ _ _] := (ghost u))
       (l/obtain [_ inside _] := agree)

@@ -1,0 +1,402 @@
+(ns raft.proof.leader-commits
+  "Which leader committed what a node knows to be committed.
+
+  A leader commits by an entry of its own term, and tells the others of it. So for any commit
+  index that a node has or tells of, some leader of a term up to its own reached at least that
+  index, by an entry of its term. `tops` says how far the leader of each term got. A leader
+  itself knows of all that was committed in its term: nobody else knows of more."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [raft.cluster :as cluster]
+            [raft.core :as core]
+            [raft.proof.commit-safety :as cm]
+            [raft.proof.crash :as c :refer [Node Step]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.entries-safety :as es]
+            [raft.proof.logmatch-safety :as lm]
+            [raft.proof.membership :as m]
+            [raft.proof.membership-safety :as ms]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.servers :as s]
+            [raft.proof.servers-safety :as ss]
+            [raft.proof.world :as w]
+            [raft.sm :as sm]
+            [lean.and :as And]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.core :refer [Int absurd if-fails if-holds rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; What a node may know
+;; ---------------------------------------------------------------------------
+
+(l/defprop vouched?
+  "Nothing is committed up to `c`, or the leader of a term up to `t` committed it."
+  [[tops [:fn :nat :nat]] [c Int] [t :nat]]
+  (or (<= c 0)
+      (l/exists [u :nat] (and (<= u t) (<= c (tops u))))))
+
+(l/defprop tells-of?
+  "So is what `msg` says that is committed."
+  [[tops [:fn :nat :nat]] [msg Message]]
+  (and (l/implies (= (:type msg) :append-entries) (vouched? tops (:leader-commit msg) (:term msg)))
+       (l/implies (= (:type msg) :install-snapshot) (vouched? tops (:last-included-index msg) (:term msg)))))
+
+(l/defprop reached?
+  "The leader of term `u` committed up to `top`, where it has an entry of its term."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [u :nat] [top :nat]]
+  (l/exists [xs [:vec Entry]]
+    (and (ms/dyn-commit-ok? init nodes G lid u xs (l/int top))
+         (< top (l/len xs))
+         (= (:term (nth xs top)) u))))
+
+(l/defprop who-committed?
+  "`tops` says how far the leader of each term got, so that all that the nodes know and tell of
+  is vouched, and no leader is behind."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [tops [:fn :nat :nat]]]
+  (and (l/forall [y :in nodes] (vouched? tops (:commit-index (:disk y)) (:current-term (:disk y))))
+       (l/forall [msg :in (s/network nodes)] (tells-of? tops msg))
+       (l/forall [y :in nodes]
+         (l/implies (= (:role (:disk y)) :leader)
+           (<= (tops (:current-term (:disk y))) (l/int (:commit-index (:disk y))))))
+       (l/forall [u :nat] (l/implies (< 0 (tops u)) (reached? init nodes G lid u (tops u))))))
+
+(l/deflemma vouched-later
+  [[tops [:fn :nat :nat]] [tops2 [:fn :nat :nat]] [c Int] [c2 Int] [t :nat] [t2 :nat]]
+  (l/given [so (vouched? tops c t)
+            grew (l/forall [u :nat] (<= (tops u) (tops2 u)))
+            less (<= c2 c)
+            later (<= t t2)]
+    (vouched? tops2 c2 t2)
+    {:proof
+     [(l/obtain (or none [u early far]) := so)
+      [(l/exact (Or/left (by l/omega)))]
+      [(l/have more := (grew u))
+       (l/exact (Or/right [u (by l/omega) (by l/omega)]))]]}))
+
+(l/deflemma tells-of-later
+  [[tops [:fn :nat :nat]] [tops2 [:fn :nat :nat]] [msg Message]]
+  (l/given [so (tells-of? tops msg) grew (l/forall [u :nat] (<= (tops u) (tops2 u)))]
+    (tells-of? tops2 msg)
+    {:proof
+     [(l/obtain [append snapshot] := so)
+      (l/exact [(fn [is] (vouched-later tops tops2 _ _ _ _ (append is) grew (by l/omega) (by l/omega)))
+                (fn [is] (vouched-later tops tops2 _ _ _ _ (snapshot is) grew (by l/omega) (by l/omega)))])]}))
+
+;; ---------------------------------------------------------------------------
+;; How a step moves a commit index
+;; ---------------------------------------------------------------------------
+
+(l/deflemma an-advance
+  "What a leader commits next has an entry of its term."
+  [[st RaftState] [st2 RaftState] [before RaftState]]
+  (l/given [is (= st2 (core/advance-commit before))
+            term (= (:current-term before) (:current-term st))
+            commit (= (:commit-index before) (:commit-index st))]
+    (or (= (:commit-index st2) (:commit-index st))
+        (and (<= 1 (l/int (:commit-index st2)))
+             (<= (l/int (:commit-index st)) (l/int (:commit-index st2)))
+             (= (:term (core/entry-at (:log st2) (:commit-index st2))) (:current-term st2))))
+    {:proof
+     [(l/subst is)
+      (l/rw [(<- commit)])
+      (l/obtain (or same [real more _ of-the-term _]) := (ms/dyn-advanced-commit before))
+      [(l/exact (Or/left same))]
+      [(l/exact (Or/right [real more of-the-term]))]]}))
+
+(l/deflemma how-a-commit-moves
+  "It stays, or a leader reaches an entry of its term, or the node hears of it."
+  [[st RaftState] [step Step]]
+  (let [st2 (es/handled-state st step)]
+    (or (= (:commit-index st2) (:commit-index st))
+        (and (= (:role st) :leader) (= (:role st2) :leader) (= (:current-term st2) (:current-term st))
+             (<= 1 (l/int (:commit-index st2)))
+             (<= (l/int (:commit-index st)) (l/int (:commit-index st2)))
+             (= (:term (core/entry-at (:log st2) (:commit-index st2))) (:current-term st2)))
+        (and (cs/delivered? step) (= (:type (:msg step)) :append-entries) (= (:role st2) :follower)
+             (= (:current-term st2) (:term (:msg step)))
+             (or (<= (l/int (:commit-index st2)) (l/int (:commit-index st)))
+                 (<= (l/int (:commit-index st2)) (l/int (:leader-commit (:msg step))))))
+        (and (cs/delivered? step) (= (:type (:msg step)) :install-snapshot) (= (:role st2) :follower)
+             (= (:current-term st2) (:term (:msg step)))
+             (= (:commit-index st2) (:last-included-index (:msg step))))))
+  {:proof
+   [l/dsimp
+    (l/obtain (or [_ commit _] [_ _ leads leads2 term _ _ _ _ _ _ _ [before is _ _ term-before commit _]] app [_ is _] [del ae follows merged _] [del type follows installed _])
+      := (ms/dyn-handled-log-commit (fn [_] []) [] st step))
+    [(l/exact (Or/left commit))]
+    [(l/obtain (or same [real more of-the-term]) := (an-advance st _ before is term-before commit))
+     [(l/exact (Or/left same))]
+     [(l/exact (Or/right (Or/left [leads leads2 term real more of-the-term])))]]
+    [(l/obtain [leads leads2 term _ _ _ _ _ _ _ _ _ [before is _ _ term-before commit _] _]
+       := (ms/dyn-handled-append-spec (fn [_] []) [] st step app))
+     (l/obtain (or same [real more of-the-term]) := (an-advance st _ before is term-before commit))
+     [(l/exact (Or/left same))]
+     [(l/exact (Or/right (Or/left [leads leads2 term real more of-the-term])))]]
+    [(l/rw [is])
+     (l/refine (Or/left ?_))
+     (l/unfold sm/compact! core/compact!)
+     (l/then l/split (l/try-step l/split) l/simp)]
+    [(l/obtain [_ _ _ _ term commit _] := merged)
+     (l/refine (Or/right (Or/right (Or/left [del ae follows term ?_]))))
+     (l/rw [commit])
+     l/omega]
+    [(l/obtain [_ _ _ _ term _ _ _ commit _] := installed)
+     (l/exact (Or/right (Or/right (Or/right [del type follows term commit]))))]]})
+
+;; ---------------------------------------------------------------------------
+;; After a move of one node
+;; ---------------------------------------------------------------------------
+
+(l/deflemma what-a-step-tells
+  "A message tells of what its sender knows after the step."
+  [[tops [:fn :nat :nat]] [st RaftState] [step Step] [msg Message]]
+  (l/given [out (cm/out? st step msg)
+            knows (vouched? tops (:commit-index (es/handled-state st step)) (:current-term (es/handled-state st step)))
+            kept (<= (l/int (:snapshot-index (es/handled-state st step))) (l/int (:commit-index (es/handled-state st step))))]
+    (tells-of? tops msg)
+    {:proof
+     [(l/have others (l/implies (not= (:type msg) :append-entries) (not= (:type msg) :install-snapshot) (tells-of? tops msg))
+        := (fn [no-append no-snapshot] [(fn [is] (absurd is no-append)) (fn [is] (absurd is no-snapshot))]))
+      (l/obtain (or [_ [room same]] [_ _ same] [_ _ same] [_ _ same] [_ _ same] [_ _ same])
+        := (cm/out-cases st step msg out))
+      [(l/rw [same])
+       (l/refine [(fn [_] ?_) (fn [other] ?_)])
+       [(l/exact knows)]
+       [(l/simp [cluster/append-msg core/append-request] :at other)]]
+      [(l/rw [same])
+       (l/refine [(fn [other] ?_) (fn [_] ?_)])
+       [(l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at other)]
+       [(l/exact (vouched-later tops tops _ _ _ _ knows (fn [u] (Nat/le-refl _)) kept (Nat/le-refl _)))]]
+      [(l/apply others)
+       [(l/rw [same]) (l/simp [cluster/request-vote-msg core/vote-request])]
+       [(l/rw [same]) (l/simp [cluster/request-vote-msg core/vote-request])]]
+      [(l/apply others)
+       [(l/rw [same]) (l/simp [core/handle-request-vote core/reply-vote])]
+       [(l/rw [same]) (l/simp [core/handle-request-vote core/reply-vote])]]
+      [(l/have answer := (And/left (cs/append-entries-reply-shape st (:msg step))))
+       (l/rw [(<- same)] :at answer)
+       (l/apply others)
+       [(l/simp [answer])]
+       [(l/simp [answer])]]
+      [(l/have answer := (And/left (cs/install-snapshot-reply-shape st (:msg step))))
+       (l/rw [(<- same)] :at answer)
+       (l/apply others)
+       [(l/simp [answer])]
+       [(l/simp [answer])]]]}))
+
+(l/deflemma who-committed-after-a-move
+  "What is left to show when node `x` moves: that its new commit index is vouched, that it isn't
+  behind if it leads, and that the other leaders aren't either."
+  [[universe [:vec :i32]] [init [:vec :i32]] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [tops [:fn :nat :nat]] [tops2 [:fn :nat :nat]]]
+  (l/given [mv (ms/dyn-moving? universe nodes nodes2 x step)
+            before (who-committed? init nodes G lid tops)
+            grew (l/forall [u :nat] (<= (tops u) (tops2 u)))
+            kept (<= (l/int (:snapshot-index (es/handled-state (:disk x) step))) (l/int (:commit-index (es/handled-state (:disk x) step))))
+            its (vouched? tops2 (:commit-index (es/handled-state (:disk x) step)) (:current-term (es/handled-state (:disk x) step)))
+            leads (l/implies (= (:role (es/handled-state (:disk x) step)) :leader)
+                    (<= (tops2 (:current-term (es/handled-state (:disk x) step))) (l/int (:commit-index (es/handled-state (:disk x) step)))))
+            others (l/forall [y :in nodes]
+                     (l/implies (not= (:id (:disk y)) (:id (:disk x))) (= (:role (:disk y)) :leader)
+                       (<= (tops2 (:current-term (:disk y))) (l/int (:commit-index (:disk y))))))
+            real (l/forall [u :nat] (l/implies (< 0 (tops2 u)) (reached? init nodes2 G2 lid2 u (tops2 u))))]
+    (who-committed? init nodes2 G2 lid2 tops2)
+    {:proof
+     [(l/obtain [known told _ _] := before)
+      (l/obtain [_ from] := (ms/dyn-mv-net universe nodes nodes2 x step mv))
+      (l/obtain [_ _ _ _ _ _ [after-of _ _] _] := mv)
+      (l/refine [(fn [y y-in] ?_) (fn [msg msg-in] ?_) (fn [y y-in y-leads] ?_) real])
+      [(l/obtain (or [old _] [new _ _]) := (after-of y y-in))
+       [(l/exact (vouched-later tops tops2 _ _ _ _ (known y old) grew (by l/omega) (Nat/le-refl _)))]
+       [(l/rw [new]) (l/exact its)]]
+      [(l/obtain (or old new) := (from msg msg-in))
+       [(l/exact (tells-of-later tops tops2 msg (told msg old) grew))]
+       [(l/exact (what-a-step-tells tops2 (:disk x) step msg new its kept))]]
+      [(l/obtain (or [old other] [new _ _]) := (after-of y y-in))
+       [(l/exact (others y old other y-leads))]
+       [(l/rw [new] :at [y-leads :goal]) (l/exact (leads y-leads))]]]}))
+
+(l/deflemma nobody-committed-in-a-new-term
+  "Where a term has a new leader nobody committed in it."
+  [[init [:vec :i32]] [nodes [:vec Node]] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]
+   [tops [:fn :nat :nat]] [t :nat]]
+  (l/given [before (who-committed? init nodes G lid tops)
+            chains (ms/dyn-chains? nodes G L)
+            none (= (l/len (G t)) 0)]
+    (= (tops t) 0)
+    {:proof
+     [(l/if [zero (= (tops t) 0)]
+        (l/exact zero)
+        [(l/obtain [_ _ _ real] := before)
+         (l/obtain [xs [ok inside its]] := (real t (by l/omega)))
+         (l/obtain [_ [u far [_ reaches agree _]]] := ok)
+         (l/have number (= (l/nat (l/int (tops t))) (tops t)) :by [l/omega])
+         (l/rw [number] :at agree)
+         (l/obtain [_ in-u same] := agree)
+         (l/have at-top := (same (tops t) (by l/omega)))
+         (l/obtain [_ links] := ((And/right chains) u (by l/omega)))
+         (l/have link := (links (tops t) in-u))
+         (l/rw [(<- at-top) its] :at link)
+         (l/obtain [_ there _] := link)
+         l/omega])]}))
+
+(l/deflemma one-further
+  "`tops` when the leader of term `t` got up to `top`."
+  [[tops [:fn :nat :nat]] [t :nat] [top :nat]]
+  (l/exists [tops2 [:fn :nat :nat]]
+    (and (= (tops2 t) top) (l/forall [u :nat] (l/implies (not= u t) (= (tops2 u) (tops u))))))
+  {:proof [(l/refine [(fn [u] (if (= u t) top (tops u))) (if-holds rfl) (fn [u other] (if-fails other))])]})
+
+(l/deflemma who-committed-after-a-step
+  "Whatever a node does, there is still such a `tops`."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [cap2 :nat] [nodes [:vec Node]] [nodes2 [:vec Node]] [x Node] [step Step]
+   [G [:fn :nat [:vec Entry]]] [G2 [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [lid2 [:fn :nat :i32]]
+   [L [:fn :i32 [:vec Entry]]] [L2 [:fn :i32 [:vec Entry]]] [tops [:fn :nat :nat]]]
+  (l/given [mv (ms/dyn-moving? universe nodes nodes2 x step)
+            inv (ms/dyn-inv? universe init cap nodes G lid L)
+            inv2 (ms/dyn-inv? universe init cap2 nodes2 G2 lid2 L2)
+            stays (l/forall [t :nat xs [:vec Entry] c Int]
+                    (l/implies (ms/dyn-commit-ok? init nodes G lid t xs c) (ms/dyn-commit-ok? init nodes2 G2 lid2 t xs c)))
+            before (who-committed? init nodes G lid tops)]
+    (l/exists [tops2 [:fn :nat :nat]] (who-committed? init nodes2 G2 lid2 tops2))
+    {:proof
+     [(l/have before-too := before)
+      (l/obtain [known told leaders real] := before-too)
+      (l/have mv-too := mv)
+      (l/obtain [_ _ _ x-in addressed _ [_ others-stay [x2 x2-in [x2-is _]]] _] := mv-too)
+      (l/obtain [same-id term-up _ _] := (ms/dyn-mv-self universe nodes nodes2 x step mv))
+      (l/obtain [_ _ _ leaders2 _ snaps2 _ _ _ _ _ _ _ _ _ commits2 _] := inv2)
+      (l/have its-log := (snaps2 x2 x2-in))
+      (l/have its-commit := (commits2 x2 x2-in))
+      (l/rw [x2-is] :at [its-log its-commit])
+      (l/obtain [contig _ _ _ kept log-is _] := its-log)
+      (l/obtain [real-commit inside] := (ms/dyn-commit-ok-len _ _ _ _ _ _ _ its-commit))
+      (l/have still (l/forall [u :nat top :nat] (l/implies (reached? init nodes G lid u top) (reached? init nodes2 G2 lid2 u top)))
+        := (fn [u top [xs [ok in its]]] [xs [(stays _ _ _ ok) in its]]))
+      ;; When the new commit index is vouched already, nobody got further.
+      (l/have as-before
+        (l/implies (vouched? tops (:commit-index (es/handled-state (:disk x) step)) (:current-term (es/handled-state (:disk x) step)))
+                   (l/implies (= (:role (es/handled-state (:disk x) step)) :leader)
+                              (= (:commit-index (es/handled-state (:disk x) step)) (:commit-index (:disk x))))
+          (l/exists [tops2 [:fn :nat :nat]] (who-committed? init nodes2 G2 lid2 tops2)))
+        := (fn [its quiet]
+             [tops (who-committed-after-a-move universe init nodes nodes2 x step G G2 lid lid2 tops tops mv before
+                     (fn [_] (Nat/le-refl _)) kept its
+                     (fn [leads]
+                       (by (l/rw [(quiet leads)])
+                           (l/if [led (and (= (:role (:disk x)) :leader)
+                                           (= (:current-term (es/handled-state (:disk x) step)) (:current-term (:disk x))))]
+                             [(l/rw [(And/right led)])
+                              (l/exact (leaders x x-in (And/left led)))]
+                             [(l/obtain [_ _ none _] := (ms/dyn-mv-new-leader universe init cap nodes nodes2 x step G lid L mv inv leads led))
+                              (l/obtain [_ _ _ _ chains _] := inv)
+                              (l/rw [(nobody-committed-in-a-new-term init nodes G lid L tops _ before chains none) (<- (quiet leads))])
+                              (l/exact real-commit)])))
+                     (fn [y y-in _ y-leads] (leaders y y-in y-leads))
+                     (fn [u some] (still u _ (real u some))))]))
+      (l/obtain (or same [led leads term least more of-the-term] [del type follows term heard] [del type follows term is])
+        := (how-a-commit-moves (:disk x) step))
+      [(l/apply as-before)
+       [(l/rw [same])
+        (l/exact (vouched-later tops tops _ _ _ _ (known x x-in) (fn [_] (Nat/le-refl _)) (by l/omega) term-up))]
+       [(l/exact (fn [_] same))]]
+      ;; A leader got further.
+      [(l/obtain [tops2 its-top elsewhere] := (one-further tops (:current-term (es/handled-state (:disk x) step))
+                                                (l/nat (l/int (:commit-index (es/handled-state (:disk x) step))))))
+       (l/have least-too := (leaders x x-in led))
+       (l/have at-most (l/forall [u :nat] (<= (tops u) (tops2 u)))
+         :by [(l/intro u)
+              (l/if [its (= u (:current-term (es/handled-state (:disk x) step)))]
+                [(l/rw [its its-top term]) l/omega]
+                [(l/rw [(elsewhere u its)]) l/omega])])
+       (l/refine [tops2 (who-committed-after-a-move universe init nodes nodes2 x step G G2 lid lid2 tops tops2 mv before
+                          at-most kept (Or/right [(:current-term (es/handled-state (:disk x) step)) (Nat/le-refl _) (by (l/rw [its-top]) l/omega)])
+                          (fn [_] (by (l/rw [its-top]) l/omega))
+                          (fn [y y-in other y-leads] ?_) (fn [u some] ?_))])
+       [(l/have not-its (not= (:current-term (:disk y)) (:current-term (es/handled-state (:disk x) step)))
+          := (fn [same]
+               (by (l/obtain [_ y-lid _] := (leaders2 y (others-stay y y-in other) y-leads))
+                   (l/obtain [_ x-lid _] := (leaders2 x2 x2-in (by (l/rw [x2-is]) (l/exact leads))))
+                   (l/rw [x2-is same-id] :at x-lid)
+                   (l/exact (other (by (l/rw [y-lid x-lid same])))))))
+        (l/rw [(elsewhere _ not-its)])
+        (l/exact (leaders y y-in y-leads))]
+       [(l/if [its (= u (:current-term (es/handled-state (:disk x) step)))]
+          [(l/have number (= (l/int (l/nat (l/int (:commit-index (es/handled-state (:disk x) step)))))
+                             (:commit-index (es/handled-state (:disk x) step)))
+             :by [l/omega])
+           (l/rw [its its-top])
+           (l/refine [(L2 (:id (es/handled-state (:disk x) step))) ?_ inside ?_])
+           [(l/rw [number]) (l/exact its-commit)]
+           [(l/rw [log-is (cm/drop-entry-at _ _ _ contig (by l/omega))
+                   (lm/entry-at-contig _ contig (l/nat (l/int (:commit-index (es/handled-state (:disk x) step)))) inside _ (by l/omega))]
+                  :at of-the-term)
+            (l/exact of-the-term)]]
+          [(l/rw [(elsewhere u its)] :at [some :goal])
+           (l/exact (still u _ (real u some)))])]]
+      ;; It heard of it.
+      [(l/obtain [on-net _] := (ms/dyn-addressed-delivered _ _ step addressed del))
+       (l/apply as-before)
+       [(l/rcases heard [less less])
+        [(l/exact (vouched-later tops tops _ _ _ _ (known x x-in) (fn [_] (Nat/le-refl _)) less term-up))]
+        [(l/exact (vouched-later tops tops _ _ _ _ ((And/left (told _ on-net)) type) (fn [_] (Nat/le-refl _)) less (by l/omega)))]]
+       [(l/intro leads) (l/rw [follows] :at leads) (l/simp :at leads)]]
+      [(l/obtain [on-net _] := (ms/dyn-addressed-delivered _ _ step addressed del))
+       (l/apply as-before)
+       [(l/exact (vouched-later tops tops _ _ _ _ ((And/right (told _ on-net)) type) (fn [_] (Nat/le-refl _)) (by l/omega) (by l/omega)))]
+       [(l/intro leads) (l/rw [follows] :at leads) (l/simp :at leads)]]]}))
+
+;; ---------------------------------------------------------------------------
+;; The cluster
+;; ---------------------------------------------------------------------------
+
+(l/deflemma nobody-committed-at-the-start
+  "The nodes start with nothing committed."
+  [[universe [:vec :i32]] [init [:vec :i32]] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]]]
+  (who-committed? init (m/boot-dyn universe init) G lid (fn [_] 0))
+  {:proof
+   [(l/have fresh (l/forall [y :in (m/boot-dyn universe init)] (and (= (:commit-index (:disk y)) 0) (= (:sent y) [])))
+      := (fn [y y-in]
+           (by (l/unfold m/boot-dyn :at y-in)
+               (l/obtain [id _ same] := (Iff/forward List/mem-map y-in))
+               (l/rw [(<- same)])
+               (l/simp [core/new-state]))))
+    (l/refine [(fn [y y-in] (Or/left (by (l/rw [(And/left (fresh y y-in))]) l/omega)))
+               (fn [msg msg-in] ?_)
+               (fn [y y-in _] (by (l/rw [(And/left (fresh y y-in))]) l/omega))
+               (fn [u some] (by (l/simp :at some)))])
+    (l/obtain [y y-in sent] := (Iff/forward (ss/mem-network _ _) msg-in))
+    (l/rw [(And/right (fresh y y-in))] :at sent)
+    (l/simp :at sent)]})
+
+(l/deflemma who-committed-after-a-restart
+  "A node that starts again knows less, and leads no more."
+  [[init [:vec :i32]] [nodes [:vec Node]] [target :i32] [crash :bool] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [tops [:fn :nat :nat]]]
+  (l/given [before (who-committed? init nodes G lid tops)
+            kept (l/forall [y :in nodes] (<= (l/int (:snapshot-index (:disk y))) (l/int (:commit-index (:disk y)))))]
+    (who-committed? init (s/restart-nodes nodes target crash) G lid tops)
+    {:proof
+     [(l/obtain [known told leaders real] := before)
+      (l/have from := (ss/restart-nodes-image nodes target crash))
+      (l/have less (l/forall [y Node] (= (:commit-index (:disk (c/restart-node y))) (:snapshot-index (:disk y))))
+        := (fn [y] (by (l/simp [c/restart-node core/restarted]))))
+      (l/have term (l/forall [y Node] (= (:current-term (:disk (c/restart-node y))) (:current-term (:disk y))))
+        := (fn [y] (by (l/simp [c/restart-node core/restarted]))))
+      (l/have follows (l/forall [y Node] (= (:role (:disk (c/restart-node y))) :follower))
+        := (fn [y] (by (l/simp [c/restart-node core/restarted]))))
+      (l/refine [(fn [y y-in] ?_) (fn [msg msg-in] ?_) (fn [y y-in leads] ?_) (fn [u some] ?_)])
+      [(l/obtain [x x-in (or same again)] := (from y y-in))
+       [(l/rw [same]) (l/exact (known x x-in))]
+       [(l/rw [again less term])
+        (l/exact (vouched-later tops tops _ _ _ _ (known x x-in) (fn [_] (Nat/le-refl _)) (kept x x-in) (Nat/le-refl _)))]]
+      [(l/rw [ss/restart-nodes-network] :at msg-in)
+       (l/exact (told msg msg-in))]
+      [(l/obtain [x x-in (or same again)] := (from y y-in))
+       [(l/rw [same] :at [leads :goal]) (l/exact (leaders x x-in leads))]
+       [(l/rw [again follows] :at leads) (l/simp :at leads)]]
+      [(l/obtain [xs [ok inside its]] := (real u some))
+       (l/exact [xs [(ms/restart-dyn-commit-ok init nodes target crash G lid _ _ _ ok) inside its]])]]}))
