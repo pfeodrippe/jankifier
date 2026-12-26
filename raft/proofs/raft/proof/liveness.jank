@@ -15,6 +15,7 @@
   three liveness theorems hold uniformly for every cluster size N >= 1."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
+            [raft.bin :as bin]
             [raft.cluster :as cluster]
             [raft.server :as server]
             [raft.proof.model :refer [Entry Message RaftState]]
@@ -2069,11 +2070,17 @@
      (l/simp [core/entry-at core/initial-log core/entry log1 e1-entry ae1-msg core/append-request
              cluster/entries-for cluster/take-entry cluster/max-room])]]}))
 
+(l/deflemma a-small-command-fits []
+  (= (cluster/batch-fits? [0]) true)
+  {:proof [(l/have size (= (bin/size 0) 9) :by [(l/unfold bin/size bin/max-levels) (l/unfold bin/value-size) l/simp])
+           (l/simp [cluster/batch-fits? cluster/batch-size cluster/max-batch-bytes cluster/new-entry-size bin/size-together size])]})
+
 (l/deflemma step-submit-singleton
   "Submitting cmd to the 1-node leader after election commits index 1."
   [[id0 :i32] [cmd :any]]
-  (= (pure-cluster-step [(mk-node (leader-state0 id0 [id0] [id0]) (empty-msgs))] (submit-act id0 cmd))
-     [(mk-node (leader-state1 id0 [id0] [id0] cmd) (empty-msgs))])
+  (l/given [fits (= (cluster/batch-fits? [cmd]) true)]
+    (= (pure-cluster-step [(mk-node (leader-state0 id0 [id0] [id0]) (empty-msgs))] (submit-act id0 cmd))
+       [(mk-node (leader-state1 id0 [id0] [id0] cmd) (empty-msgs))]))
   {:proof
    [(l/unfold pure-cluster-step)
     (l/have ne-del (not= (:kind (submit-act id0 cmd)) :deliver) :by [(l/simp [submit-act])])
@@ -2086,7 +2093,7 @@
       :by [(l/simp [mk-node s0-id])])
     (l/rw [(if-holds head-id) pure-node-step-synced])
     (l/unfold action-step submit-act)
-    (l/simp [es/handled-state cm/step-events s0-id s0-role leader-state1
+    (l/simp [es/handled-state cm/step-events cluster/takes? fits s0-id s0-role leader-state1
              empty-msgs cs/append-sends cs/sends-to cs/not-members c/sent-step w/model-server
              leader-state0 core/become-leader cand-state core/become-candidate core/new-state
              core/append-command core/advance-commit core/advance-commit-to])]})
@@ -2099,6 +2106,7 @@
     nd (l/nodup? (cons id0 rest))
     id0-notin (not (l/in? id0 rest))
     pos (< 0 (l/len rest))
+    fits (= (cluster/batch-fits? [cmd]) true)
     tail-ne (l/forall [n :in tail] (not= (:id (:mem n)) id0))]
     (= (pure-cluster-step (cons (mk-node (leader-state0 id0 (cons id0 rest) vs) ms) tail)
                         (submit-act id0 cmd))
@@ -2121,7 +2129,7 @@
     (l/have st-eq
       (= (es/handled-state (leader-state0 id0 (cons id0 rest) vs) (action-step (submit-act id0 cmd)))
          (leader-state1 id0 (cons id0 rest) vs cmd))
-      :by [(l/simp [es/handled-state action-step submit-act s0-role leader-state1])])
+      :by [(l/simp [es/handled-state cluster/takes? fits action-step submit-act s0-role leader-state1])])
     (l/have ev-eq
       (= (cm/step-events (leader-state0 id0 (cons id0 rest) vs) (action-step (submit-act id0 cmd)))
          (cons (persist-event id0 (leader-state1 id0 (cons id0 rest) vs cmd))
@@ -2129,7 +2137,7 @@
                                 (leader-state1 id0 (cons id0 rest) vs cmd) [] {})))
       :by [(l/unfold cm/step-events)
            (l/rw [st-eq])
-           (l/simp [action-step submit-act s0-id s0-role persist-event])])
+           (l/simp [cluster/takes? fits action-step submit-act s0-id s0-role persist-event])])
     (l/rw [st-eq ev-eq])
     (l/simp :only [List/foldl persist-event c/sent-step ite-false])
     (l/rw [cs/append-sends-none])
@@ -3128,7 +3136,8 @@
   (l/given [
     nd (l/nodup? (cons id0 rest))
     ne0 (not= id0 0)
-    neneg1 (not= id0 -1)]
+    neneg1 (not= id0 -1)
+    fits (= (cluster/batch-fits? [cmd]) true)]
     (let [ids (cons id0 rest)
         r (- (core/quorum ids) 1)
         vs (cons id0 (List/take r rest))
@@ -3148,7 +3157,7 @@
        (l/rw [pure-run-append pure-run-append pure-run-append])
        (l/rw [(election-state-exact id0 [] nd ne0 neneg1)])
        (l/rw [q1])
-       (l/have h := (step-submit-singleton id0 cmd))
+       (l/have h := (step-submit-singleton id0 cmd fits))
        (l/unfold empty-msgs :at h)
        (l/simp [deliver-picks-zero pure-run leader-after-ars rv-msgs hb0-msgs ae1-msgs
                 empty-msgs h])]
@@ -3208,7 +3217,7 @@
                           (map (fn [p] (init-node p (cons id0 (cons p0 ps))))
                                (List/drop (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps))))))
          :by [(l/unfold pure-run) (l/simp :only [List/foldl])
-              (l/exact (step-submit-multi id0 (cons p0 ps) _ cmd _ _ nd-copy id0-notin pos tail-ne))])
+              (l/exact (step-submit-multi id0 (cons p0 ps) _ cmd _ _ nd-copy id0-notin pos fits tail-ne))])
        (l/rw [step-sub])
        (l/rw [(phase-deliver-ae1s id0 (cons p0 ps) _ cmd
                 (- (core/quorum (cons id0 (cons p0 ps))) 1)
@@ -3236,17 +3245,17 @@
 
 (l/defthm cluster-commit-liveness
   "Bounded Commit Liveness for the real raft.server: in any non-empty cluster
-  of distinct, real ids (neither -1 nor 0), for any client command cmd, there
-  exists a crash-free schedule of at most 2 * |ids| + 2 actions after which
-  the leader has committed cmd at index 1."
+  of distinct, real ids (neither -1 nor 0), for any client command cmd that fits
+  into one write, there exists a crash-free schedule of at most 2 * |ids| + 2
+  actions after which the leader has committed cmd at index 1."
   (l/forall [w :world ids [:vec :i32] cmd :any]
-    (l/implies (= (liveness-ids-ok? ids) true)
+    (l/implies (= (liveness-ids-ok? ids) true) (= (cluster/batch-fits? [cmd]) true)
       (l/exists [actions [:vec Action]]
         (and (<= (l/len actions) (+ (* 2 (l/len ids)) 2))
              (l/forall [a :in actions] (= (:crash a) false))
              (= (leader-committed? (l/result w (s/run-cluster ids actions false)) cmd) true)))))
   {:proof
-   [(l/intro w ids cmd ok)
+   [(l/intro w ids cmd ok fits)
     (l/obtain [id0 rest is-cons nd no-neg1 no-zero] := (liveness-ids-spec ids ok))
     (l/rw [is-cons] :at [nd no-neg1 no-zero :goal])
     (l/have ne0 (not= id0 0) := (fn [eq] (no-zero (by (l/rw [(<- eq)]) (l/exact List/first-is-in)))))
@@ -3255,7 +3264,7 @@
     (l/refine [(commit-actions id0 rest cmd) len-le no-crash ?_])
     (l/unfold s/run-cluster)
     (l/rw [(run-from-pure w (s/boot (cons id0 rest)) (commit-actions id0 rest cmd) no-crash)])
-    (l/rw [(commit-state-exact id0 rest cmd nd ne0 neneg1)])
+    (l/rw [(commit-state-exact id0 rest cmd nd ne0 neneg1 fits)])
     (l/unfold leader-committed?)
     (l/apply (l/reduce-found _ (fn [n] (by (l/simp)))))
     (l/refine (Or/right [_ List/first-is-in ?_]))
@@ -3999,16 +4008,16 @@
 (l/defthm cluster-all-commit-liveness
   "Bounded Full-Cluster Commit Liveness for the real raft.server: in any
   non-empty cluster of distinct, real ids (neither -1 nor 0), for any client
-  command cmd, there exists a crash-free schedule of at most 3 * |ids| + 2
-  actions after which every node in the cluster has committed cmd at index 1."
+  command cmd that fits into one write, there exists a crash-free schedule of at
+  most 3 * |ids| + 2 actions after which every node in the cluster has committed cmd at index 1."
   (l/forall [w :world ids [:vec :i32] cmd :any]
-    (l/implies (= (liveness-ids-ok? ids) true)
+    (l/implies (= (liveness-ids-ok? ids) true) (= (cluster/batch-fits? [cmd]) true)
       (l/exists [actions [:vec Action]]
         (and (<= (l/len actions) (+ (* 3 (l/len ids)) 2))
              (l/forall [a :in actions] (= (:crash a) false))
              (= (all-committed? (l/result w (s/run-cluster ids actions false)) cmd) true)))))
   {:proof
-   [(l/intro w ids cmd ok)
+   [(l/intro w ids cmd ok fits)
     (l/obtain [id0 rest is-cons nd no-neg1 no-zero] := (liveness-ids-spec ids ok))
     (l/rw [is-cons] :at [nd no-neg1 no-zero :goal])
     (l/have ne0 (not= id0 0) := (fn [eq] (no-zero (by (l/rw [(<- eq)]) (l/exact List/first-is-in)))))
@@ -4020,7 +4029,7 @@
     (l/unfold replicate-all-actions)
     l/dsimp
     (l/rw [pure-run-append pure-run-append])
-    (l/rw [(commit-state-exact id0 rest cmd nd ne0 neneg1)])
+    (l/rw [(commit-state-exact id0 rest cmd nd ne0 neneg1 fits)])
     (l/cases rest
       []
       [(l/obtain [_ _ q-nil _] := (quorum-bounds id0 []))

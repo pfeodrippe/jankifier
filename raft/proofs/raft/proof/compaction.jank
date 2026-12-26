@@ -1,0 +1,54 @@
+(ns raft.proof.compaction
+  "What raft.core/compact! does to a node. The proofs of the cluster use it so."
+  (:require [jank2lean :as l :refer [by]]
+            [raft.core :as core]
+            [raft.sm :as sm]
+            [raft.proof.model :refer [AppliedStore Entry RaftState]]
+            [lean.and :as And]
+            [lean.or :as Or]
+            [lean.core :refer [Int rfl]]))
+
+(defn newly-forgotten
+  "The entries of the log that a snapshot up to `idx` has and the last one didn't."
+  [st idx]
+  (filter (fn [z] (and (< (:snapshot-index st) (:index z)) (<= (:index z) idx))) (:log st)))
+(l/defschema newly-forgotten [[st RaftState] [idx :i64]] [:vec Entry])
+
+(l/deflemma what-compacting-does
+  "Nothing, or a snapshot up to the committed entry `idx`, which the log has."
+  [[st RaftState] [idx Int] [f [:fn :any :any :any]]]
+  (or (= (sm/compact! st idx f) st)
+      (and (< (:snapshot-index st) idx)
+           (<= idx (:commit-index st))
+           (not= (:index (core/entry-at (:log st) idx)) -1)
+           (not= (core/active-config (:snapshot-config st) (newly-forgotten st idx)) [])
+           (= (sm/compact! st idx f)
+              (assoc st
+                     :snapshot-index idx
+                     :snapshot-term (:term (core/entry-at (:log st) idx))
+                     :snapshot-store (reduce (fn [store e] (sm/apply-entry f store e))
+                                             (:snapshot-store st)
+                                             (filter (fn [x] (not (core/config-entry? x))) (newly-forgotten st idx)))
+                     :snapshot-config (core/active-config (:snapshot-config st) (newly-forgotten st idx))
+                     :log (vec (filter (fn [x] (>= (:index x) idx)) (:log st)))))))
+  {:proof [(l/unfold sm/compact! core/compact! newly-forgotten)
+           l/dsimp
+           (l/if [c1 (<= idx (:snapshot-index st))]
+             (l/exact (Or/left (by (l/simp [c1]))))
+             (l/if [c2 (< (:commit-index st) idx)]
+               (l/exact (Or/left (by (l/simp [c1 c2]))))
+               (l/if [miss (= (:index (core/entry-at (:log st) idx)) -1)]
+                 (l/exact (Or/left (by (l/simp [c1 c2 miss]))))
+                 (l/if [ok (= (core/snapshot-ok? (core/entry-at (:log st) idx)
+                                                 (reduce (fn [store e] (sm/apply-entry f store e))
+                                                         (:snapshot-store st)
+                                                         (filter (fn [x] (not (core/config-entry? x))) (newly-forgotten st idx)))
+                                                 (core/active-config (:snapshot-config st) (newly-forgotten st idx)))
+                              true)]
+                   [(l/have nodes := ok)
+                    (l/simp [core/snapshot-ok? newly-forgotten] :at nodes)
+                    (l/simp [newly-forgotten] :at ok)
+                    (l/simp [c1 c2 miss ok])
+                    (l/refine (Or/right [(by l/omega) (by l/omega) (And/left nodes)]))]
+                   [(l/simp [newly-forgotten] :at ok)
+                    (l/simp [c1 c2 miss ok])]))))]})

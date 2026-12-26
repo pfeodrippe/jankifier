@@ -8,12 +8,12 @@ Every function of `src/raft` is reached by at least one proof (the suite fails o
 
 - **Consensus & Membership:** Leader election, PreVote (§9.6: a node asks the others first, so one that was stopped or cut off for a while doesn't depose a leader that they hear), a leader that no majority answers steps down within two election timeouts (§6.2), Log Matching, Leader Completeness, State Machine Safety, ReadIndex linearizable reads (§6.4), Leader Transfer (`TimeoutNow`, §3.10), single-server dynamic membership (§4.1), non-voting Learners, and pipelined/batched `AppendEntries`.
 - **Disk (`raft.storage`, `raft.durable`, `raft.bin`):**
-  - One file per node, `raft.log` in `RAFT_DATA_DIR`: a whole state, then what each save changed. When it gets long, the whole state replaces it (a new file, renamed over the old one).
+  - One file per node, `raft.log` in `RAFT_DATA_DIR`: a whole state, then what each save changed. When it gets long, the next file is written beside it, 64 KiB or more with each save, and renamed over it once it has everything. So no save writes the whole state at once.
   - `raft.storage/save!` returns when the change is on the disk: `fcntl(fd, F_FULLFSYNC)` on macOS, `fsync` on Linux, and the directory's `fsync` after a rename.
   - Every record carries its length and a CRC32. A record cut short by a crash is taken off the end; any other damage stops the node.
   - **Proved** from this code (`raft.proof.disk/a-node-that-starts-has-what-it-saved`): after any sequence of starts, saves and crashes, also in the middle of a write, a node that starts has the last state whose `save!` returned, or a later one whose `save!` failed. The model of the disk: what wasn't synced can be lost, all of it or from some byte on; what was synced stays.
 - **Networking, Security (`raft.tcp`, `raft.tls`, `raft.transport`):**
-  - Non-blocking TCP and mutual TLS (OpenSSL) peer transport with cluster auth tokens, 4 MiB frame bounds, and reconnect backoff.
+  - Non-blocking TCP and mutual TLS (OpenSSL) peer transport with cluster auth tokens, 2 MiB frame bounds, and reconnect backoff.
   - Zero-downtime mTLS certificate hot-reload via `SIGHUP` (`raft.transport/reload-tls!`): validates both replacement `SSL_CTX` handles before swapping and preserves live contexts untouched on bad/missing PEM files.
   - Non-blocking sockets: a node waits in one `poll` for its peers and its clients, and wakes up when one says something.
 - **Client/Admin Binary RPC (`raft.rpc`):**
@@ -23,6 +23,20 @@ Every function of `src/raft` is reached by at least one proof (the suite fails o
   - A client's write is done once, however often it is sent: the store has the last request of each client. A client asks one thing at a time, with request ids that go up.
 - **Observability (`raft.http-obs`, `raft.metrics`):**
   - Non-blocking HTTP/1.1 server exposing `GET /metrics` (Prometheus exposition format), `GET /healthz` (200/503), and `GET /readyz` (200/503), plus structured JSON lifecycle logs.
+
+## Limits
+
+| What | How much | Beyond it |
+| --- | --- | --- |
+| One command | 1 MiB | The client gets an error; nothing is written. |
+| The state that Raft keeps itself (`raft.sm`), with the last answer to each client | 2,000,000 bytes, as it goes to another node in one message | No snapshot is taken, so the log grows. The node logs `no-snapshot`. |
+| Entries in one message | 512 KiB and one entry more | The rest goes with the next message. |
+| The log that a node keeps | It looks after each 16 MiB that it wrote | Starting takes longer with a longer file: about 4 s for 16 MiB of small entries, and 11 s for 64 MiB (measured on a Mac). |
+
+A larger state belongs in files of your own, with Raft's log as the order of the changes to it.
+[The database](../db/README.md) next to this project does that.
+
+The format of `raft.log` changed on 2026-12-26. A node stops with an error when its file is an older one. Don't empty the directory of such a node and start it again: it would have forgotten whom it voted for. Remove it from the cluster, and add a node with a new number.
 
 ## Running a Production 3-Node mTLS Cluster (`raft.cli/run-node!`)
 

@@ -38,6 +38,16 @@
   (str (byte-str a) (byte-str b) (byte-str c) (byte-str d)))
 (l/defschema four-bytes [[a :i64] [b :i64] [c :i64] [d :i64]] :string)
 
+(defn nine-bytes
+  "The byte `tag` and the eight of `n`, whose halves are the ones that raft.bin reads."
+  [tag n]
+  (let [hi (bin/u64-hi n)
+        lo (bin/u64-lo n)]
+    (str (byte-str tag)
+         (four-bytes (bin/u32-b0 hi) (bin/u32-b1 hi) (bin/u32-b2 hi) (bin/u32-b3 hi))
+         (four-bytes (bin/u32-b0 lo) (bin/u32-b1 lo) (bin/u32-b2 lo) (bin/u32-b3 lo)))))
+(l/defschema nine-bytes [[tag :i64] [n :i64]] :string)
+
 (defn crc-bit
   "One step of the CRC-32 of zip and Ethernet. raft.proof.cpp-safety proves that
   the C++ takes this step."
@@ -69,6 +79,7 @@
 (l/defcpp-model "raft_bin_slice" slice)
 (l/defcpp-model "raft_bin_byte" byte-str)
 (l/defcpp-model "raft_bin_4_bytes" four-bytes)
+(l/defcpp-model "raft_bin_9_bytes" nine-bytes)
 (l/defcpp-model "raft_bin_crc32_slice" crc32-slice)
 
 (l/defthm the-crc-is-the-one-of-zip
@@ -104,12 +115,21 @@
 (l/defschema raft.bin/i64-bytes [[n :i64]] :string)
 (l/defschema raft.bin/u32-at [[raw :string] [off :i64]] :i64)
 (l/defschema raft.bin/i64-at [[raw :string] [off :i64]] :i64)
-(l/defschema raft.bin/map-items [[m [:map :any :any]]] [:vec :any])
 (l/defschema raft.bin/least-number [] :i64)
 (l/defschema raft.bin/encodable? [[v :any] [levels :nat]] :bool)
 (l/defschema raft.bin/text-bytes [[tag :i64] [s :string]] :string)
-(l/defschema raft.bin/items-bytes [[tag :i64] [items [:vec :any]]] :string)
-(l/defschema raft.bin/add-value [[parts [:vec :string]] [v :any] [levels :nat]] [:vec :string])
+(l/defschema raft.bin/number-bytes [[tag :i64] [n :i64]] :string)
+(l/defschema raft.bin/items-bytes [[tag :i64] [how-many :i64]] :string)
+(l/defschema raft.bin/value-bytes [[v :any] [levels :nat]] :string)
+(l/defschema raft.bin/value-size [[v :any] [levels :nat]] :i64)
+(l/defschema raft.bin/size [[v :any]] :i64)
+(l/defstruct-model Parts
+  [[:full [:vec [:vec :any]]]
+   [:last [:vec :any]]
+   [:room :i64]])
+(l/defschema raft.bin/size-together [[size-of [:fn :any :i64]] [xs [:vec :any]]] :i64)
+(l/defschema raft.bin/add-to-parts [[size-of [:fn :any :i64]] [room :i64] [done Parts] [x :any]] Parts)
+(l/defschema raft.bin/in-parts [[size-of [:fn :any :i64]] [room :i64] [xs [:vec :any]]] [:vec [:vec :any]])
 (l/defschema raft.bin/body-bytes [[v :any]] :string)
 (l/defschema raft.bin/frame [[body :string]] :string)
 (l/defschema raft.bin/encode-frame [[v :any]] :string)
@@ -157,6 +177,12 @@
          (no-key-twice? (rest pairs)))))
 (l/defschema no-key-twice? [[pairs [:vec [:pair :any :any]]]] :bool)
 
+(defn map-items
+  "A map's keys and values in turn."
+  [m]
+  (reduce (fn [acc [k x]] (conj (conj acc k) x)) [] m))
+(l/defschema map-items [[m [:map :any :any]]] [:vec :any])
+
 (defn real?
   "Whether `v` is a value of jank. Lean's maps are lists of pairs, and of those
   jank has none with a key twice."
@@ -164,7 +190,7 @@
   (cond
     (zero? levels) true
     (map? v) (and (no-key-twice? (vec v))
-                  (every? (fn [x] (real? x (dec levels))) (bin/map-items v)))
+                  (every? (fn [x] (real? x (dec levels))) (map-items v)))
     (vector? v) (every? (fn [x] (real? x (dec levels))) v)
     :else true))
 (l/defschema real? [[v :any] [levels :nat]] :bool)
@@ -331,97 +357,100 @@
 
 ;; How each kind of value is written.
 
-(defn bytes-of [v levels]
-  (apply str (bin/add-value [] v levels)))
-(l/defschema bytes-of [[v :any] [levels :nat]] :string)
-
 (defn bytes-of-all [vs levels]
-  (apply str (mapcat (fn [v] (bin/add-value [] v levels)) vs)))
+  (apply str (mapv (fn [v] (bin/value-bytes v levels)) vs)))
 (l/defschema bytes-of-all [[vs [:vec :any]] [levels :nat]] :string)
-
-(l/deflemma parts-go-at-the-end
-  "A step that only adds at the end can add to nothing first."
-  [[add [:fn [:vec :string] :any [:vec :string]]] [vs [:vec :any]] [parts [:vec :string]]]
-  (l/given [one (l/forall [parts [:vec :string] v :any] (= (add parts v) (into parts (add [] v))))]
-    (= (reduce add parts vs)
-       (into parts (mapcat (fn [v] (add [] v)) vs))))
-  {:proof [(l/induction vs :generalizing [parts] :ih ih
-             []         l/simp
-             [v & more] [(l/simp :only [List/foldl-cons List/flatMap-cons])
-                         (l/rw [ih (one parts v) List/append-assoc])])]})
-
-(l/deflemma a-value-goes-at-the-end
-  [[levels :nat] [v :any] [parts [:vec :string]]]
-  (= (bin/add-value parts v levels)
-     (into parts (bin/add-value [] v levels)))
-  {:proof [(l/induction levels :generalizing [v parts] :ih ih
-             0
-             [(l/rw [(l/unfold-eq bin/add-value parts) (l/unfold-eq bin/add-value [])])
-              l/simp]
-             (inc levels)
-             [(l/rw [(l/unfold-eq bin/add-value parts) (l/unfold-eq bin/add-value [])])
-              (l/cases v
-                nil         l/simp
-                (boolean b) l/simp
-                (int n)     l/simp
-                (keyword k) l/simp
-                (string s)  l/simp
-                (vector xs) [l/simp
-                             (l/rw [(parts-go-at-the-end _ xs _ (fn [parts v] (ih v parts)))
-                                    (parts-go-at-the-end _ xs _ (fn [parts v] (ih v parts)))])
-                             l/simp]
-                (map m)     [l/simp
-                             (l/rw [(parts-go-at-the-end _ (bin/map-items (into {} m)) _ (fn [parts v] (ih v parts)))
-                                    (parts-go-at-the-end _ (bin/map-items (into {} m)) _ (fn [parts v] (ih v parts)))])
-                             l/simp])])]})
 
 (l/deflemma nil-is-written
   [[levels :nat]]
-  (= (bytes-of nil (inc levels)) (bin/byte-str 0))
-  {:proof [(l/simp [bytes-of (l/unfold-eq bin/add-value [] nil)])]})
+  (= (bin/value-bytes nil (inc levels)) (bin/byte-str 0))
+  {:proof [(l/simp [(l/unfold-eq bin/value-bytes)])]})
 
 (l/deflemma a-boolean-is-written
   [[b :bool] [levels :nat]]
-  (= (bytes-of b (inc levels)) (bin/byte-str (if b 2 1)))
+  (= (bin/value-bytes b (inc levels)) (bin/byte-str (if b 2 1)))
   {:proof [(l/cases b
-             true  (l/simp [bytes-of (l/unfold-eq bin/add-value [] true)])
-             false (l/simp [bytes-of (l/unfold-eq bin/add-value [] false)]))]})
+             true  (l/simp [(l/unfold-eq bin/value-bytes)])
+             false (l/simp [(l/unfold-eq bin/value-bytes)]))]})
 
 (l/deflemma a-number-is-written
   [[n :i64] [levels :nat]]
-  (= (bytes-of n (inc levels)) (str (bin/byte-str 3) (bin/i64-bytes n)))
-  {:proof [(l/simp [bytes-of (l/unfold-eq bin/add-value [])])]})
+  (= (bin/value-bytes n (inc levels)) (str (bin/byte-str 3) (bin/i64-bytes n)))
+  {:proof [(l/simp [(l/unfold-eq bin/value-bytes) bin/number-bytes nine-bytes bin/byte-str bin/i64-bytes bin/u32-bytes String/append-assoc])]})
 
 (l/deflemma a-string-is-written
   [[s :string] [levels :nat]]
-  (= (bytes-of s (inc levels)) (bin/text-bytes 5 s))
-  {:proof [(l/simp [bytes-of (l/unfold-eq bin/add-value [])])]})
+  (= (bin/value-bytes s (inc levels)) (bin/text-bytes 5 s))
+  {:proof [(l/simp [(l/unfold-eq bin/value-bytes)])]})
 
 (l/deflemma a-vector-is-written
   [[xs [:vec :any]] [levels :nat]]
-  (= (bytes-of xs (inc levels))
-     (str (bin/items-bytes 6 xs) (bytes-of-all xs levels)))
-  {:proof [(l/simp [bytes-of bytes-of-all (l/unfold-eq bin/add-value [] xs)])
-           (l/rw [(parts-go-at-the-end _ xs _ (fn [parts v] (a-value-goes-at-the-end levels v parts)))])
-           l/simp]})
+  (= (bin/value-bytes xs (inc levels))
+     (str (bin/items-bytes 6 (count xs)) (bytes-of-all xs levels)))
+  {:proof [(l/simp [bytes-of-all (l/unfold-eq bin/value-bytes xs)])]})
+
+(l/deflemma the-items-of-a-map
+  [[m [:map :any :any]]]
+  (= (map-items m) (mapcat (fn [pair] [(first pair) (second pair)]) m))
+  {:proof [(l/have from (l/forall [before [:vec :any]]
+                          (= (reduce (fn [acc pair] (conj (conj acc (first pair)) (second pair))) before m)
+                             (into before (mapcat (fn [pair] [(first pair) (second pair)]) m))))
+             :by [(l/induction m :ih ih
+                    []         l/simp
+                    [p & more] [(l/intro before)
+                                (l/simp :only [List/foldl-cons List/flatMap-cons])
+                                (l/rw [ih])
+                                l/simp])])
+           (l/have all := (from []))
+           (l/simp :only [map-items])
+           (l/simp :using all)]})
+
+(l/deflemma what-holds-of-each-pair
+  [[m [:map :any :any]] [ok [:fn :any :bool]]]
+  (l/given [each (l/forall [k :any x :any] (l/=> (l/in? [k x] m) (and (= (ok k) true) (= (ok x) true))))]
+    (l/forall [v :in (map-items m)] (= (ok v) true)))
+  {:proof [(l/rw [the-items-of-a-map])
+           (l/intro v v-in)
+           (l/simp :at v-in)
+           (l/obtain [k x pair-in is] := v-in)
+           (l/have both := (each k x pair-in))
+           (l/rcases is [is is])
+           [(l/rw [is]) (l/exact (And/left both))]
+           [(l/rw [is]) (l/exact (And/right both))]]})
+
+(l/deflemma a-maps-values-in-turn
+  [[m [:map :any :any]] [levels :nat]]
+  (and (= (count (map-items m)) (* 2 (count m)))
+       (= (bytes-of-all (map-items m) levels)
+          (apply str (mapv (fn [pair] (str (bin/value-bytes (first pair) levels) (bin/value-bytes (second pair) levels))) m))))
+  {:proof [(l/rw [the-items-of-a-map])
+           (l/induction m :ih ih
+             []         (l/simp [bytes-of-all])
+             [p & more] [(l/obtain [long same] := ih)
+                         (l/simp :only [bytes-of-all] :at same)
+                         (l/refine [?_ (by (l/simp [bytes-of-all same String/append-assoc]))])
+                         (l/simp :only [List/flatMap-cons List/length-append List/length-cons List/length-nil long])
+                         l/omega])]})
 
 (l/deflemma a-map-is-written
   [[m [:map :any :any]] [levels :nat]]
-  (= (bytes-of m (inc levels))
-     (str (bin/items-bytes 7 (bin/map-items (into {} m))) (bytes-of-all (bin/map-items (into {} m)) levels)))
-  {:proof [(l/simp [bytes-of bytes-of-all (l/unfold-eq bin/add-value [] m)])
-           (l/rw [(parts-go-at-the-end _ (bin/map-items (into {} m)) _ (fn [parts v] (a-value-goes-at-the-end levels v parts)))])
-           l/simp]})
+  (l/given [itself (= (into {} m) m)]
+    (= (bin/value-bytes m (inc levels))
+       (str (bin/items-bytes 7 (count (map-items m))) (bytes-of-all (map-items m) levels))))
+  {:proof [(l/obtain [long same] := (a-maps-values-in-turn m levels))
+           (l/rw [long same])
+           (l/simp [(l/unfold-eq bin/value-bytes m) itself])
+           l/rfl]})
 
 (l/deflemma a-keyword-is-written
   [[k :keyword] [levels :nat]]
-  (= (bytes-of k (inc levels)) (bin/text-bytes 4 (subs (str k) 1)))
-  {:proof [(l/simp [bytes-of (l/unfold-eq bin/add-value [] k)])]})
+  (= (bin/value-bytes k (inc levels)) (bin/text-bytes 4 (subs (str k) 1)))
+  {:proof [(l/simp [(l/unfold-eq bin/value-bytes)])]})
 
 (l/deflemma values-are-written-in-turn
   [[v :any] [vs [:vec :any]] [levels :nat]]
-  (= (bytes-of-all (cons v vs) levels) (str (bytes-of v levels) (bytes-of-all vs levels)))
-  {:proof [(l/simp [bytes-of bytes-of-all])]})
+  (= (bytes-of-all (cons v vs) levels) (str (bin/value-bytes v levels) (bytes-of-all vs levels)))
+  {:proof [(l/simp [bytes-of-all])]})
 
 ;; Reading them.
 
@@ -524,15 +553,16 @@
 
 (l/deflemma a-value-takes-a-byte
   [[v :any] [levels :nat]]
-  (<= 1 (count (bytes-of v (inc levels))))
+  (<= 1 (count (bin/value-bytes v (inc levels))))
   {:proof [(l/cases v
              nil         (l/simp [nil-is-written bin/byte-str byte-str])
              (boolean b) (l/simp [a-boolean-is-written bin/byte-str byte-str])
-             (int n)     (l/simp [bytes-of (l/unfold-eq bin/add-value []) bin/byte-str byte-str])
+             (int n)     [(l/simp [(l/unfold-eq bin/value-bytes) bin/number-bytes nine-bytes byte-str]) l/omega]
              (keyword k) [(l/simp [a-keyword-is-written bin/text-bytes bin/byte-str byte-str]) l/omega]
              (string s)  [(l/simp [a-string-is-written bin/text-bytes bin/byte-str byte-str]) l/omega]
              (vector xs) [(l/simp [a-vector-is-written bin/items-bytes bin/byte-str byte-str]) l/omega]
-             (map m)     [(l/simp [a-map-is-written bin/items-bytes bin/byte-str byte-str]) l/omega])]})
+             (map m)     [(l/rw [(l/unfold-eq bin/value-bytes)])
+                          (l/simp [bin/items-bytes bin/byte-str byte-str]) l/omega])]})
 
 (l/deflemma as-many-bytes-as-values
   [[vs [:vec :any]] [levels :nat]]
@@ -551,8 +581,8 @@
   [[raw :string] [levels :nat] [read-one [:fn :i64 Read]] [vs [:vec :any]] [before [:vec :any]] [p :nat]]
   (l/given [one (l/forall [v :in vs]
                   (l/forall [p :nat]
-                    (l/implies (at? raw p (bytes-of v levels))
-                               (= (read-one p) {:val v :end (+ p (count (bytes-of v levels)))}))))
+                    (l/implies (at? raw p (bin/value-bytes v levels))
+                               (= (read-one p) {:val v :end (+ p (count (bin/value-bytes v levels)))}))))
             here (at? raw p (bytes-of-all vs levels))]
     (= (bin/read-many read-one (count vs) before p)
        {:vals (into before vs) :end (+ p (count (bytes-of-all vs levels)))}))
@@ -562,7 +592,7 @@
              [v & more] [(l/rw [values-are-written-in-turn] :at here)
                          (l/obtain [first-one others] := (at-one-after-the-other raw p _ _ here))
                          (l/rw [(l/unfold-eq bin/read-many) (one v (by l/simp) p first-one)])
-                         (l/have next := (ih (into before [v]) (+ p (count (bytes-of v levels)))
+                         (l/have next := (ih (into before [v]) (+ p (count (bin/value-bytes v levels)))
                                              (fn [x in] (one x (by (l/simp [in])))) others))
                          (l/simp :only [Int/nat-sum-as-int] :at next)
                          (l/simp [values-are-written-in-turn])
@@ -571,22 +601,6 @@
                          l/omega])]})
 
 ;; Maps.
-
-(l/deflemma the-items-of-a-map
-  [[m [:map :any :any]]]
-  (= (bin/map-items m) (mapcat (fn [pair] [(first pair) (second pair)]) m))
-  {:proof [(l/have from (l/forall [before [:vec :any]]
-                          (= (reduce (fn [acc pair] (conj (conj acc (first pair)) (second pair))) before m)
-                             (into before (mapcat (fn [pair] [(first pair) (second pair)]) m))))
-             :by [(l/induction m :ih ih
-                    []         l/simp
-                    [p & more] [(l/intro before)
-                                (l/simp :only [List/foldl-cons List/flatMap-cons])
-                                (l/rw [ih])
-                                l/simp])])
-           (l/have all := (from []))
-           (l/simp :only [bin/map-items])
-           (l/simp :using all)]})
 
 (l/deflemma a-new-key-goes-at-the-end
   [[before [:map :any :any]] [k :any] [x :any]]
@@ -633,7 +647,7 @@
   [[m [:map :any :any]] [before [:map :any :any]]]
   (l/given [once (no-key-twice? m)
             new (l/forall [pair :in m] (lacks? before (first pair)))]
-    (= (bin/items-map before (bin/map-items m)) (concat before m)))
+    (= (bin/items-map before (map-items m)) (concat before m)))
   {:proof [(l/rw [the-items-of-a-map])
            (l/induction m :generalizing [before] :ih ih
              []         [(l/rw [(l/unfold-eq bin/items-map)]) l/simp]
@@ -660,16 +674,16 @@
             each (l/forall [v :in vs] (bin/encodable? v levels))
             one (l/forall [v :in vs]
                   (l/forall [q :nat]
-                    (l/implies (at? raw q (bytes-of v levels))
+                    (l/implies (at? raw q (bin/value-bytes v levels))
                                (= (bin/read-value raw q levels)
-                                  {:val v :end (+ q (count (bytes-of v levels)))}))))
-            here (at? raw p (str (bin/items-bytes t vs) (bytes-of-all vs levels)))]
+                                  {:val v :end (+ q (count (bin/value-bytes v levels)))}))))
+            here (at? raw p (str (bin/items-bytes t (count vs)) (bytes-of-all vs levels)))]
     (and (l/implies (= t 6)
                     (= (bin/read-value raw p (inc levels))
-                       {:val vs :end (+ p (count (str (bin/items-bytes t vs) (bytes-of-all vs levels))))}))
+                       {:val vs :end (+ p (count (str (bin/items-bytes t (count vs)) (bytes-of-all vs levels))))}))
          (l/implies (= t 7)
                     (= (bin/read-value raw p (inc levels))
-                       {:val (bin/items-map {} vs) :end (+ p (count (str (bin/items-bytes t vs) (bytes-of-all vs levels))))}))))
+                       {:val (bin/items-map {} vs) :end (+ p (count (str (bin/items-bytes t (count vs)) (bytes-of-all vs levels))))}))))
   {:proof [(l/have t-small (< t 256) :by [l/omega])
            (l/simp :only [bin/items-bytes String/append-assoc Int/nat-as-int] :at here)
            (l/obtain [is-t at-1] := (the-kind-and-the-rest raw p t _ t-small here))
@@ -713,9 +727,9 @@
   (l/given [small (< (count raw) 2147483648)
             encodable (bin/encodable? v levels)
             real (real? v levels)
-            here (at? raw p (bytes-of v levels))]
+            here (at? raw p (bin/value-bytes v levels))]
     (= (bin/read-value raw p levels)
-       {:val v :end (+ p (count (bytes-of v levels)))}))
+       {:val v :end (+ p (count (bin/value-bytes v levels)))}))
   {:proof [(l/induction levels :generalizing [v p] :ih ih
              0
              [(l/rw [(l/unfold-eq bin/encodable? v 0)] :at encodable)
@@ -804,10 +818,11 @@
                 [(l/simp :at [encodable real])
                  (l/have itself := (a-map-is-itself m (And/left real)))
                  (l/simp :only [itself] :at [encodable real])
-                 (l/rw [a-map-is-written itself] :at here)
-                 (l/have items := (items-are-read-back raw p k 7 (bin/map-items m) small (by l/simp) encodable
-                                    (fn [x in q at-q] (ih x q (encodable x in) ((And/right real) x in) at-q)) here))
-                 (l/rw [((And/right items) lean/rfl) a-map-is-written itself
+                 (l/rw [(a-map-is-written m k itself)] :at here)
+                 (l/have each := (what-holds-of-each-pair m (fn [v] (bin/encodable? v k)) encodable))
+                 (l/have items := (items-are-read-back raw p k 7 (map-items m) small (by l/simp) each
+                                    (fn [x in q at-q] (ih x q (each x in) ((And/right real) x in) at-q)) here))
+                 (l/rw [((And/right items) lean/rfl) (a-map-is-written m k itself)
                         (a-map-comes-back m _ (And/left real) (by (l/simp [lacks?])))])
                  l/rfl])])]})
 
@@ -1070,7 +1085,7 @@
            (l/refine [ends ?_])
            (l/simp :only [bin/decode-from to-13 it long Int/nat-sum-as-int Int/nat-literal-as-int before-crc])
            (l/rw [(lean/if-holds ?_)])
-           (l/simp :only [bytes-of bin/body-bytes])
+           (l/simp :only [bin/body-bytes])
            l/omega]})
 
 (l/defthm what-is-encoded-is-decoded

@@ -21,6 +21,7 @@
             [raft.cluster :as cluster]
             [raft.metrics :as metrics]
             [raft.server :as server]
+            [raft.proof.compaction :refer [newly-forgotten what-compacting-does]]
             [raft.proof.model :refer [Entry Message RaftState Room]]
             [raft.proof.world :as w :refer [Server WorldEvent]]
             [raft.proof.crash :as c :refer [Node Step]]
@@ -74,12 +75,12 @@
                      (cs/vote-msgs (w/model-server st) (es/handled-state st step)))))
         []))
     (if (= (:kind step) :submit)
-      (if (= (:role st) :leader)
+      (if (cluster/takes? st [(:command step)])
         (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
               (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step)))
         [])
       (if (= (:kind step) :submit-client)
-        (if (and (= (:role st) :leader)
+        (if (and (cluster/takes? st [(:command step)])
                  (core/new-client-request? st (:client-id step) (:request-id step)))
           (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
                 (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step)))
@@ -161,17 +162,17 @@
       (l/if [submit (= (:kind step) :submit)]
         [(l/simp [c/act w/model-server server/submit! server/submit-batch! metrics/inc-counter! core/append-commands w/persist-model w/event elect submit
                   cs/broadcast-append-world cs/append-sends cs/sends-to cs/not-members cs/send-event cs/room-of])
-         (l/if [leader (= (:role st) :leader)]
-           (l/simp [leader])
-           (l/simp [leader]))]
+         (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+           (l/simp [takes (cs/who-takes-leads st _ takes)])
+           (l/simp [takes]))]
         (l/if [submit-c (= (:kind step) :submit-client)]
           [(l/simp [c/act w/model-server server/submit-client! w/persist-model w/event elect submit submit-c
                     cs/broadcast-append-world cs/append-sends cs/sends-to cs/not-members cs/send-event cs/room-of])
-           (l/if [leader (= (:role st) :leader)]
+           (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
              (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-               (l/simp [leader fresh])
-               (l/simp [leader fresh]))
-             (l/simp [leader]))]
+               (l/simp [takes fresh (cs/who-takes-leads st _ takes)])
+               (l/simp [takes fresh (cs/who-takes-leads st _ takes)]))
+             (l/simp [takes]))]
           (l/if [cmp (= (:kind step) :compact)]
             (l/simp [c/act w/model-server server/compact! w/persist-model w/event elect submit submit-c cmp])
             (l/if [ap (= (:kind step) :add-peer)]
@@ -249,16 +250,17 @@
           (l/refine (Or/left [(by (l/simp [es/handled-state elect was-leader core/start-election mem]))
                               (by (l/simp [elect was-leader mem]))]))))
       (l/if [submit (= (:kind step) :submit)]
-        (l/if [leader (= (:role st) :leader)]
-          [(l/refine (Or/right [_ (by (l/rw [(if-fails elect) (if-holds submit) (if-holds leader)])) ?_]))
+        (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+          [(l/have leader := (cs/who-takes-leads st _ takes))
+           (l/refine (Or/right [_ (by (l/rw [(if-fails elect) (if-holds submit) (if-holds takes)])) ?_]))
            (l/intro e e-in)
            (l/obtain [p _ _ is-e] := (cs/append-sends-from _ _ _ _ _ e-in))
            (l/subst is-e)
            (l/simp [cs/send-event])]
-          (l/refine (Or/left [(by (l/simp [es/handled-state elect submit leader]))
-                              (by (l/simp [elect submit leader]))])))
+          (l/refine (Or/left [(by (l/simp [es/handled-state elect submit takes]))
+                              (by (l/simp [elect submit takes]))])))
         (l/if [submit-c (= (:kind step) :submit-client)]
-          (l/if [active (and (= (:role st) :leader)
+          (l/if [active (and (= (cluster/takes? st [(:command step)]) true)
                              (= (core/new-client-request? st (:client-id step) (:request-id step)) true))]
             [(l/refine (Or/right [(cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step))
                                   (by (l/simp [elect submit submit-c (And/left active) (And/right active)])) ?_]))
@@ -267,17 +269,19 @@
              (l/subst is-e)
              (l/simp [cs/send-event])]
             (l/refine (Or/left [(by (l/simp [es/handled-state elect submit submit-c])
-                                    (l/if [leader (= (:role st) :leader)]
-                                      (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-                                        (l/exact (absurd [leader fresh] active))
-                                        (l/simp [leader fresh]))
-                                      (l/simp [leader])))
+                                    (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+                                      [(l/have leader := (cs/who-takes-leads st _ takes))
+                                       (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+                                        (l/exact (absurd [takes fresh] active))
+                                        (l/simp [leader takes fresh]))]
+                                      (l/simp [takes])))
                                 (by (l/simp [elect submit submit-c])
-                                    (l/if [leader (= (:role st) :leader)]
-                                      (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-                                        (l/exact (absurd [leader fresh] active))
-                                        (l/simp [leader fresh]))
-                                      (l/simp [leader])))])))
+                                    (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+                                      [(l/have leader := (cs/who-takes-leads st _ takes))
+                                       (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+                                        (l/exact (absurd [takes fresh] active))
+                                        (l/simp [leader takes fresh]))]
+                                      (l/simp [takes])))])))
           (l/if [cmp (= (:kind step) :compact)]
             (l/refine (Or/right [[] (by (l/rw [(if-fails elect) (if-fails submit) (if-fails submit-c) (if-holds cmp)]))
                                  (by l/simp)]))
@@ -1942,9 +1946,9 @@
   (if (= (:kind step) :tick)
     full
     (if (= (:kind step) :submit)
-      (if (= (:role d) :leader) (conj full (es/fresh-entry d step)) full)
+      (if (cluster/takes? d [(:command step)]) (conj full (es/fresh-entry d step)) full)
       (if (= (:kind step) :submit-client)
-        (if (and (= (:role d) :leader)
+        (if (and (cluster/takes? d [(:command step)])
                  (= (core/new-client-request? d (:client-id step) (:request-id step)) true))
           (conj full (es/fresh-entry d step))
           full)
@@ -2313,31 +2317,33 @@
     (l/rw [(if-fails elect)] :at e-in)
     (l/when [submit (= (:kind step) :submit)]
       [(l/rw [(if-holds submit)] :at e-in)
-       (l/if [leader (= (:role st) :leader)]
-         [(l/rw [(if-holds leader)] :at e-in)
+       (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+         [(l/have leader := (cs/who-takes-leads st _ takes))
+          (l/rw [(if-holds takes)] :at e-in)
           (l/obtain (or first-one rest-in) := (Iff/forward List/mem-cons e-in))
           [(l/rw [first-one] :at is-send) (l/simp :at is-send)]
           (l/have still (= (:role (es/handled-state st step)) :leader)
-            :by [(l/simp [es/handled-state elect submit leader core/append-command cs/advance-commit-fields])])
+            :by [(l/simp [es/handled-state elect submit leader takes core/append-command cs/advance-commit-fields])])
           (l/obtain (or h1 h2) := (of-append-sends _ still rest-in))
           [(l/exact (Or/left h1))]
           [(l/exact (Or/right (Or/left h2)))]]
-         [(l/rw [(if-fails leader)] :at e-in) (l/simp :at e-in)])])
+         [(l/rw [(if-fails takes)] :at e-in) (l/simp :at e-in)])])
     (l/rw [(if-fails submit)] :at e-in)
     (l/when [submit-c (= (:kind step) :submit-client)]
       [(l/rw [(if-holds submit-c)] :at e-in)
-       (l/if [leader (= (:role st) :leader)]
-         (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-           [(l/simp [leader fresh] :at e-in)
+       (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+         [(l/have leader := (cs/who-takes-leads st _ takes))
+          (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+           [(l/simp [leader takes fresh] :at e-in)
             (l/obtain (or first-one rest-in) := e-in)
             [(l/rw [first-one] :at is-send) (l/simp :at is-send)]
             (l/have still (= (:role (es/handled-state st step)) :leader)
-              :by [(l/simp [es/handled-state elect submit submit-c leader fresh core/append-client-entry cs/advance-commit-fields])])
+              :by [(l/simp [es/handled-state elect submit submit-c leader takes fresh core/append-client-entry cs/advance-commit-fields])])
             (l/obtain (or h1 h2) := (of-append-sends _ still rest-in))
             [(l/exact (Or/left h1))]
             [(l/exact (Or/right (Or/left h2)))]]
-           (l/simp [leader fresh] :at e-in))
-         (l/simp [leader] :at e-in))])
+           (l/simp [leader takes fresh] :at e-in))]
+         (l/simp [takes] :at e-in))])
     (l/rw [(if-fails submit-c)] :at e-in)
     (l/when [cmp (= (:kind step) :compact)]
       [(l/rw [(if-holds cmp)] :at e-in)
@@ -2517,21 +2523,23 @@
     (l/rw [(if-fails elect)] :at [cand :goal])
     (l/when [submit (= (:kind step) :submit)]
       [(l/rw [(if-holds submit)] :at [cand :goal])
-       (l/if [leader (= (:role st) :leader)]
-         [(l/rw [(if-holds leader)] :at cand)
-          (l/simp [core/append-command cs/advance-commit-fields leader] :at cand)]
-         [(l/rw [(if-fails leader)] :at [cand :goal])
-          (l/exact [cand rfl (Or/left rfl) (fn [G full] (by (l/simp [full-step elect submit leader])))])])])
+       (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+         [(l/have leader := (cs/who-takes-leads st _ takes))
+          (l/rw [(if-holds takes)] :at cand)
+          (l/simp [core/append-command cs/advance-commit-fields leader takes] :at cand)]
+         [(l/rw [(if-fails takes)] :at [cand :goal])
+          (l/exact [cand rfl (Or/left rfl) (fn [G full] (by (l/simp [full-step elect submit takes])))])])])
     (l/rw [(if-fails submit)] :at [cand :goal])
     (l/when [submit-c (= (:kind step) :submit-client)]
       [(l/rw [(if-holds submit-c)] :at [cand :goal])
-       (l/if [leader (= (:role st) :leader)]
-         (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-           (l/simp [leader fresh core/append-client-entry cs/advance-commit-fields] :at cand)
-           [(l/rw [(if-fails (by (l/simp [leader fresh])))] :at [cand :goal])
-            (l/exact [cand rfl (Or/left rfl) (fn [G full] (by (l/simp [full-step elect submit submit-c leader fresh])))])])
-         [(l/rw [(if-fails (by (l/simp [leader])))] :at [cand :goal])
-          (l/exact [cand rfl (Or/left rfl) (fn [G full] (by (l/simp [full-step elect submit submit-c leader])))])])])
+       (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+         [(l/have leader := (cs/who-takes-leads st _ takes))
+          (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+           (l/simp [leader takes fresh core/append-client-entry cs/advance-commit-fields] :at cand)
+           [(l/rw [(if-fails (by (l/simp [leader takes fresh])))] :at [cand :goal])
+            (l/exact [cand rfl (Or/left rfl) (fn [G full] (by (l/simp [full-step elect submit submit-c leader takes fresh])))])])]
+         [(l/rw [(if-fails (by (l/simp [takes])))] :at [cand :goal])
+          (l/exact [cand rfl (Or/left rfl) (fn [G full] (by (l/simp [full-step elect submit submit-c takes])))])])])
     (l/rw [(if-fails submit-c)] :at [cand :goal])
     (l/when [cmp (= (:kind step) :compact)]
       [(l/rw [(if-holds cmp)] :at [cand :goal])
@@ -2628,38 +2636,28 @@
     log-is (= (:log d) (List/drop (l/nat (l/int (:snapshot-index d))) full))]
     (= (core/last-entry (:log (sm/compact! d idx w/apply-command))) (core/last-entry (:log d)))
     {:proof
-   [(l/unfold sm/compact! core/compact!)
-    (l/if [c1 (<= idx (:snapshot-index d))]
-      (l/simp [c1])
-      (l/if [c2 (< (:commit-index d) idx)]
-        (l/simp [c1 c2])
-        [(l/simp [c1 c2])
-         (l/if [miss (= (:index (core/entry-at (:log d) idx)) -1)]
-           (l/simp [miss])
-           (l/if [emp (= (core/active-config (:snapshot-config d)
-                           (filter (fn [x] (and (< (:snapshot-index d) (:index x)) (<= (:index x) idx))) (:log d)))
-                         [])]
-             [(l/simp :at emp) (l/simp [miss emp])]
-             [(l/simp :at emp)
-              (l/simp [miss emp])
-              (l/have dc := (lm/drop-contig-from 0 full (l/nat (l/int (:snapshot-index d))) contig))
-              (l/simp :only [Nat/zero-add] :at dc)
-              (l/rw [log-is] :at [miss :goal])
-              (l/rw [(drop-entry-at full (l/nat (l/int (:snapshot-index d))) idx contig (by l/omega))] :at miss)
-              (l/have idx-small (< (l/nat (l/int idx)) (l/len full))
-                :by [(l/if [inside (< (l/int idx) (l/len full))]
-                       l/omega
-                       [l/exfalso
-                        (l/rw [(lm/entry-at-contig-out full contig idx (Or/right (by l/omega)))] :at miss)
-                        (l/simp [core/missing-entry core/entry] :at miss)])])
-              (l/rw [(lm/filter-ge-drop (List/drop (l/nat (l/int (:snapshot-index d))) full)
-                                        (l/nat (l/int (:snapshot-index d))) idx dc)
-                     List/drop-drop])
-              (l/have sum-eq (= (+ (l/nat (l/int (:snapshot-index d)))
-                                   (- (l/nat (l/int idx)) (l/nat (l/int (:snapshot-index d)))))
-                                (l/nat (l/int idx))) :by [l/omega])
-              (l/rw [sum-eq (drop-last-entry full (l/nat (l/int idx)) idx-small)
-                     (drop-last-entry full (l/nat (l/int (:snapshot-index d))) snap-small)])]))]))]}))
+   [(l/rcases (what-compacting-does d idx w/apply-command) [is [c1 _ miss _ is]])
+    [(l/rw [is])]
+    [(l/rw [is])
+     l/dsimp
+     (l/have dc := (lm/drop-contig-from 0 full (l/nat (l/int (:snapshot-index d))) contig))
+     (l/simp :only [Nat/zero-add] :at dc)
+     (l/rw [log-is] :at [miss :goal])
+     (l/rw [(drop-entry-at full (l/nat (l/int (:snapshot-index d))) idx contig (by l/omega))] :at miss)
+     (l/have idx-small (< (l/nat (l/int idx)) (l/len full))
+       :by [(l/if [inside (< (l/int idx) (l/len full))]
+              l/omega
+              [l/exfalso
+               (l/rw [(lm/entry-at-contig-out full contig idx (Or/right (by l/omega)))] :at miss)
+               (l/simp [core/missing-entry core/entry] :at miss)])])
+     (l/rw [(lm/filter-ge-drop (List/drop (l/nat (l/int (:snapshot-index d))) full)
+                               (l/nat (l/int (:snapshot-index d))) idx dc)
+            List/drop-drop])
+     (l/have sum-eq (= (+ (l/nat (l/int (:snapshot-index d)))
+                          (- (l/nat (l/int idx)) (l/nat (l/int (:snapshot-index d)))))
+                       (l/nat (l/int idx))) :by [l/omega])
+     (l/rw [sum-eq (drop-last-entry full (l/nat (l/int idx)) idx-small)
+            (drop-last-entry full (l/nat (l/int (:snapshot-index d))) snap-small)])]]}))
 
 (l/deflemma mv-asked
   "A move keeps asked-ok?: a new RequestVote carries the new candidate's
@@ -2868,18 +2866,20 @@
     (l/rw [(if-fails elect)] :at [leader fresh same-leads :goal])
     (l/when [submit (= (:kind step) :submit)]
       [(l/rw [(if-holds submit)] :at [leader fresh same-leads :goal])
-       (l/if [was (= (:role st) :leader)]
-         [(l/rw [(if-holds was)] :at [leader fresh])
+       (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+         [(l/have was := (cs/who-takes-leads st _ takes))
+          (l/rw [(if-holds takes)] :at [leader fresh])
           l/exfalso (l/apply fresh) (l/refine [was ?_]) (l/simp [core/append-command cs/advance-commit-keeps])]
-         [(l/rw [(if-fails was)] :at [leader same-leads]) (l/exact (absurd rfl same-leads))])])
+         [(l/rw [(if-fails takes)] :at [leader same-leads]) (l/exact (absurd rfl same-leads))])])
     (l/rw [(if-fails submit)] :at [leader fresh same-leads :goal])
     (l/when [submit-c (= (:kind step) :submit-client)]
       [(l/rw [(if-holds submit-c)] :at [leader fresh same-leads :goal])
-       (l/if [was (= (:role st) :leader)]
-         (l/if [req (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-           (l/simp [was req core/append-client-entry cs/advance-commit-keeps] :at fresh)
-           (l/simp [was req] :at same-leads))
-         (l/simp [was] :at same-leads))])
+       (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+         [(l/have was := (cs/who-takes-leads st _ takes))
+          (l/if [req (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+           (l/simp [was takes req core/append-client-entry cs/advance-commit-keeps] :at fresh)
+           (l/simp [was takes req] :at same-leads))]
+         (l/simp [takes] :at same-leads))])
     (l/rw [(if-fails submit-c)] :at [leader fresh same-leads :goal])
     (l/when [cmp (= (:kind step) :compact)]
       [(l/rw [(if-holds cmp)] :at [leader fresh])
@@ -3017,17 +3017,22 @@
        (l/exact (Or/left [(Or/left rfl) rfl rfl (fn [G full] (by (l/simp [full-step elect])))]))])
     (l/rw [(if-fails elect)] :at [same-term :goal])
     (l/when [submit (= (:kind step) :submit)]
-      [(l/rw [(if-holds submit) (if-holds leader)] :at [same-term :goal])
-       (l/exact (Or/right (Or/left [(Or/left submit) (by (l/simp [es/step-append submit]))])))])
+      [(l/rw [(if-holds submit)] :at [same-term :goal])
+       (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+         [(l/rw [(if-holds takes)] :at [same-term :goal])
+          (l/exact (Or/right (Or/left [(Or/left [submit takes]) (by (l/simp [es/step-append submit]))])))]
+         [(l/rw [(if-fails takes)] :at [same-term :goal])
+          (l/exact (Or/left [(Or/left rfl) rfl rfl (fn [G full] (by (l/simp [full-step elect submit takes])))]))])])
     (l/rw [(if-fails submit)] :at [same-term :goal])
     (l/when [submit-c (= (:kind step) :submit-client)]
       [(l/rw [(if-holds submit-c)] :at [same-term :goal])
-       (l/if [req (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-         [(l/rw [(if-holds (by (l/simp [leader req])))] :at [same-term :goal])
-          (l/exact (Or/right (Or/left [(Or/right [submit-c req]) (by (l/simp [es/step-append submit]))])))]
-         [(l/rw [(if-fails (by (l/simp [leader req])))] :at [same-term :goal])
+       (l/if [req (and (= (cluster/takes? st [(:command step)]) true)
+                       (= (core/new-client-request? st (:client-id step) (:request-id step)) true))]
+         [(l/rw [(if-holds (by (l/simp [(And/left req) (And/right req)])))] :at [same-term :goal])
+          (l/exact (Or/right (Or/left [(Or/right [submit-c (And/left req) (And/right req)]) (by (l/simp [es/step-append submit]))])))]
+         [(l/rw [(if-fails (by (l/simp :at req) (l/simp) (l/exact req)))] :at [same-term :goal])
           (l/exact (Or/left [(Or/left rfl) rfl rfl
-                             (fn [G full] (by (l/simp [full-step elect submit submit-c leader req])))]))])])
+                             (fn [G full] (by (l/simp :at req) (l/simp [full-step elect submit submit-c]) (l/exact req)))]))])])
     (l/rw [(if-fails submit-c)] :at [same-term :goal])
     (l/when [cmp (= (:kind step) :compact)]
       [(l/rw [(if-holds cmp)] :at [same-term :goal])
@@ -3343,9 +3348,9 @@
     (= (full-step G full d step) (conj full (es/fresh-entry d step)))
     {:proof
    [(l/unfold full-step)
-    (l/obtain (or is-s [is-sc req]) := sub)
-    [(l/simp [is-s leader])]
-    [(l/simp [is-sc leader req])]]}))
+    (l/obtain (or [is-s takes] [is-sc takes req]) := sub)
+    [(l/simp [is-s takes])]
+    [(l/simp [is-sc takes req])]]}))
 
 (l/deflemma mv-ghost-ext
   "A move's ghost extends the old one: a leader that stays keeps its full log
@@ -3652,22 +3657,24 @@
     (l/rw [(if-fails elect)])
     (l/when [submit (= (:kind step) :submit)]
       [(l/rw [(if-holds submit)])
-       (l/if [leader (= (:role st) :leader)]
-         [(l/rw [(if-holds leader)])
-          (l/exact (Or/right (Or/right (Or/left [(Or/left submit) leader (by (l/simp [es/step-append submit]))]))))]
-         [(l/rw [(if-fails leader)])
-          (l/exact (Or/left [rfl rfl rfl rfl rfl (fn [G full] (by (l/simp [full-step elect submit leader])))]))])])
+       (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+         [(l/have leader := (cs/who-takes-leads st _ takes))
+          (l/rw [(if-holds takes)])
+          (l/exact (Or/right (Or/right (Or/left [(Or/left [submit takes]) leader (by (l/simp [es/step-append submit]))]))))]
+         [(l/rw [(if-fails takes)])
+          (l/exact (Or/left [rfl rfl rfl rfl rfl (fn [G full] (by (l/simp [full-step elect submit takes])))]))])])
     (l/rw [(if-fails submit)])
     (l/when [submit-c (= (:kind step) :submit-client)]
       [(l/rw [(if-holds submit-c)])
-       (l/if [leader (= (:role st) :leader)]
-         (l/if [req (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-           [(l/rw [(if-holds (by (l/simp [leader req])))])
-            (l/exact (Or/right (Or/right (Or/left [(Or/right [submit-c req]) leader (by (l/simp [es/step-append submit]))]))))]
-           [(l/rw [(if-fails (by (l/simp [leader req])))])
-            (l/exact (Or/left [rfl rfl rfl rfl rfl (fn [G full] (by (l/simp [full-step elect submit submit-c leader req])))]))])
-         [(l/rw [(if-fails (by (l/simp [leader])))])
-          (l/exact (Or/left [rfl rfl rfl rfl rfl (fn [G full] (by (l/simp [full-step elect submit submit-c leader])))]))])])
+       (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+         [(l/have leader := (cs/who-takes-leads st _ takes))
+          (l/if [req (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+           [(l/rw [(if-holds (by (l/simp [leader takes req])))])
+            (l/exact (Or/right (Or/right (Or/left [(Or/right [submit-c takes req]) leader (by (l/simp [es/step-append submit]))]))))]
+           [(l/rw [(if-fails (by (l/simp [leader takes req])))])
+            (l/exact (Or/left [rfl rfl rfl rfl rfl (fn [G full] (by (l/simp [full-step elect submit submit-c leader takes req])))]))])]
+         [(l/rw [(if-fails (by (l/simp [takes])))])
+          (l/exact (Or/left [rfl rfl rfl rfl rfl (fn [G full] (by (l/simp [full-step elect submit submit-c takes])))]))])])
     (l/rw [(if-fails submit-c)])
     (l/when [cmp (= (:kind step) :compact)]
       [(l/rw [(if-holds cmp)])
@@ -4422,34 +4429,12 @@
      [(l/rw [x-sterm (old-part _ x-snap-small)])]]
     ;; 4. compaction
     [(l/rw [(f-eq G (L (:id (:disk x)))) is-compact])
-     (l/when [c1 (<= (:compact-index step) (:snapshot-index (:disk x)))]
-       [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x))
-          :by [(l/simp [sm/compact! core/compact! c1])])
-        (l/rw [no-op])
-        (l/exact [x-contig x-snap-real x-snap-le x-snap-small x-log x-cmds x-sterm])])
-     (l/when [c2 (< (:commit-index (:disk x)) (:compact-index step))]
-       [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x))
-          :by [(l/simp [sm/compact! core/compact! c1 c2])])
-        (l/rw [no-op])
-        (l/exact [x-contig x-snap-real x-snap-le x-snap-small x-log x-cmds x-sterm])])
-     (l/when [miss (= (:index (core/entry-at (:log (:disk x)) (:compact-index step))) -1)]
-       [(l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x))
-          :by [(l/simp [sm/compact! core/compact! c1 c2 miss])])
-        (l/rw [no-op])
-        (l/exact [x-contig x-snap-real x-snap-le x-snap-small x-log x-cmds x-sterm])])
-     (l/if [emp (= (core/active-config (:snapshot-config (:disk x))
-                     (filter (fn [z] (and (< (:snapshot-index (:disk x)) (:index z)) (<= (:index z) (:compact-index step)))) (:log (:disk x))))
-                   [])]
-       [(l/simp :at emp)
-        (l/have no-op (= (sm/compact! (:disk x) (:compact-index step) w/apply-command) (:disk x))
-          :by [(l/simp [sm/compact! core/compact! c1 c2 miss emp])])
-        (l/rw [no-op])
-        (l/exact [x-contig x-snap-real x-snap-le x-snap-small x-log x-cmds x-sterm])]
-       [(l/simp :at emp)
-        (l/unfold sm/compact! core/compact!)
-        (l/simp :only [c1 c2 miss ite-false])
-        (l/rw [(if-fails (by (l/simp [emp])))])
+     (l/rcases (what-compacting-does (:disk x) (:compact-index step) w/apply-command) [is [c1 c2 miss _ is]])
+     [(l/rw [is])
+      (l/exact [x-contig x-snap-real x-snap-le x-snap-small x-log x-cmds x-sterm])]
+     [(l/rw [is])
         l/dsimp
+        (l/unfold newly-forgotten)
         (l/rw [x-log] :at miss)
         (l/obtain [_ ea-eq] := (prev-check-lift (L (:id (:disk x))) (:snapshot-index (:disk x))
                                 (:compact-index step) x-contig x-snap-real miss))
@@ -4472,7 +4457,7 @@
                                      x-contig x-snap-real (by l/omega) (by l/omega))))
          l/simp]
         ;; snapshot term
-        [(l/rw [x-log ea-eq idx-at])]])]
+        [(l/rw [x-log ea-eq idx-at])]]]
     ;; 5. AppendEntries merged
     [(l/rw [(full-step-merged G (L (:id (:disk x))) (:disk x) step delivered is-ae merged)])
      (l/obtain [on-net _] := (ss/addressed-delivered _ _ _ addressed delivered))
@@ -5802,19 +5787,19 @@
        := (out-cases _ step r new-r))
      [(l/rw [is-append] :at r-type) (l/simp [cluster/append-msg core/append-request] :at r-type)]
      [(l/rw [is-is] :at r-type) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at r-type)]
-     [(l/obtain (or is-s [is-sc _]) := submit)
+     [(l/obtain (or [is-s _] [is-sc _]) := submit)
       [(l/rw [is-s] :at elect) (l/simp :at elect)]
       [(l/rw [is-sc] :at elect) (l/simp :at elect)]]
      [(l/obtain [_ not-submit not-submit-c _ _ _] := delivered)
-      (l/obtain (or is-s [is-sc _]) := submit)
+      (l/obtain (or [is-s _] [is-sc _]) := submit)
       [(l/exact (not-submit is-s))]
       [(l/exact (not-submit-c is-sc))]]
      [(l/obtain [_ not-submit not-submit-c _ _ _] := delivered)
-      (l/obtain (or is-s [is-sc _]) := submit)
+      (l/obtain (or [is-s _] [is-sc _]) := submit)
       [(l/exact (not-submit is-s))]
       [(l/exact (not-submit-c is-sc))]]
      [(l/obtain [_ not-submit not-submit-c _ _ _] := delivered)
-      (l/obtain (or is-s [is-sc _]) := submit)
+      (l/obtain (or [is-s _] [is-sc _]) := submit)
       [(l/exact (not-submit is-s))]
       [(l/exact (not-submit-c is-sc))]]]]}))
 

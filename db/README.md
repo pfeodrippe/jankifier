@@ -85,7 +85,8 @@ that it still leads), keeps its writes to itself, and at the end sends both to t
 it read, and what it wants to write. That is one command in Raft's log. Every node comes to the
 same verdict on it, from what the log has before it: committed when nothing that it read was
 written since, else refused. Raft's log is the database's only log. A leader keeps up to 10,000
-entries of it for a node that lags behind; one that missed more copies the files of another.
+entries of it, and about 16 MiB, for a node that lags behind; one that missed more copies the
+files of another.
 
 ## What is proved
 
@@ -131,7 +132,8 @@ What isn't proved, only tested:
 ## Limits
 
 - All data is on every node, and all writes go through one leader.
-- A transaction, with what it says that it has read, must stay below 2 MiB.
+- A transaction, with what it says that it has read, may have up to 1,000,000 bytes. The
+  client gets `:too-large` for a larger one.
 - One that takes so long that 10,000 others are committed meanwhile starts again.
 - Links aren't encrypted: the token keeps out mistakes, not somebody who listens. Run it in a
   network of your own.

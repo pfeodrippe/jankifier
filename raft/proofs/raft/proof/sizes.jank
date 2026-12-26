@@ -1,0 +1,492 @@
+(ns raft.proof.sizes
+  "How many bytes values, entries and new commands have. raft.bin/size says it without making
+  the bytes, and it is right for every value."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.bin :as bin]
+            [raft.cluster :as cluster]
+            [raft.core :as core]
+            [raft.wire :as wire]
+            [raft.proof.model :refer [AppliedStore Entry RaftState]]
+            [raft.proof.bytes :as bytes :refer [Parts]]
+            [lean.and :as And]
+            [lean.core :as lean :refer [Int if-fails if-holds of-decide-eq-true rfl]]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.string :as String]))
+
+;; ---------------------------------------------------------------------------
+;; The size of a value
+;; ---------------------------------------------------------------------------
+
+(l/deflemma sizes-added-up
+  "A size for each of `vs`, added to `n`, is how many bytes all of them have, and `n`."
+  [[vs [:vec :any]] [size-of [:fn :any :i64]] [bytes-of [:fn :any :string]] [n Int]]
+  (l/given [each (l/forall [v :in vs] (= (size-of v) (count (bytes-of v))))]
+    (= (reduce (fn [n v] (+' n (size-of v))) n vs)
+       (+' n (count (apply str (mapv bytes-of vs))))))
+  {:proof [(l/induction vs :generalizing [n] :ih ih
+             []         l/simp
+             [v & more] [(l/have this := (each v (by l/simp)))
+                         (l/have others := (ih (+' n (size-of v)) (fn [x in] (each x (by (l/simp [in]))))))
+                         (l/simp [this] :at others)
+                         (l/simp [others this])
+                         l/omega])]})
+
+(l/deflemma pair-sizes-added-up
+  "The same for the pairs of a map."
+  [[m [:map :any :any]] [size-of [:fn :any :i64]] [bytes-of [:fn :any :string]] [n Int]]
+  (l/given [each (l/forall [k :any x :any]
+                   (l/=> (l/in? [k x] m)
+                         (and (= (size-of k) (count (bytes-of k))) (= (size-of x) (count (bytes-of x))))))]
+    (= (reduce (fn [n pair] (+' n (size-of (first pair)) (size-of (second pair)))) n m)
+       (+' n (count (apply str (mapv (fn [pair] (str (bytes-of (first pair)) (bytes-of (second pair)))) m))))))
+  {:proof [(l/induction m :generalizing [n] :ih ih
+             []         l/simp
+             [p & more] [(l/obtain [k x] := p)
+                         (l/obtain [of-key of-value] := (each k x (by l/simp)))
+                         (l/have others := (ih (+' n (size-of k) (size-of x)) (fn [k x in] (each k x (by (l/simp [in]))))))
+                         (l/simp [of-key of-value] :at others)
+                         (l/simp [others of-key of-value])
+                         l/omega])]})
+
+(l/deflemma a-colon-is-first [[k :keyword]]
+  (= (count (str k)) (+ 1 (count (subs (str k) 1))))
+  {:proof [(l/have colon (= (str k) (str ":" (subs (str k) 1))) :by [(l/simp) l/rfl])
+           (l/have long (= (count (str k)) (count (str ":" (subs (str k) 1)))) :by [(l/rw [(<- colon)])])
+           (l/simp :at long)
+           (l/simp)
+           (l/exact long)]})
+
+(l/deflemma the-size-of-a-value
+  [[levels :nat] [v :any]]
+  (= (bin/value-size v levels) (count (bin/value-bytes v levels)))
+  {:proof [(l/induction levels :generalizing [v] :ih ih
+             0
+             [(l/rw [(l/unfold-eq bin/value-size) (l/unfold-eq bin/value-bytes)])
+              l/simp]
+             (inc levels)
+             [(l/rw [(l/unfold-eq bin/value-size) (l/unfold-eq bin/value-bytes)])
+              (l/cases v
+                nil         (l/simp [bin/byte-str bytes/byte-str])
+                (boolean b) (l/simp [bin/byte-str bytes/byte-str])
+                (int n)     (l/simp [bin/number-bytes bytes/nine-bytes bytes/four-bytes bytes/byte-str])
+                (keyword k) [(l/have long := (a-colon-is-first k))
+                             (l/simp :at long)
+                             (l/simp [bin/text-bytes bin/byte-str bytes/byte-str bin/u32-bytes bytes/four-bytes])
+                             l/omega]
+                (string s)  (l/simp [bin/text-bytes bin/byte-str bytes/byte-str bin/u32-bytes bytes/four-bytes])
+                (vector xs) [(l/have all := (sizes-added-up xs (fn [x] (bin/value-size x levels)) (fn [x] (bin/value-bytes x levels)) 5
+                                              (fn [x _] (ih x))))
+                             (l/simp [all bin/items-bytes bin/byte-str bytes/byte-str bin/u32-bytes bytes/four-bytes])]
+                (map m)     [(l/have all := (pair-sizes-added-up m (fn [x] (bin/value-size x levels)) (fn [x] (bin/value-bytes x levels)) 5
+                                              (fn [k x _] (And/intro (ih k) (ih x)))))
+                             (l/simp :at all)
+                             (l/simp [List/foldl-map bin/items-bytes bin/byte-str bytes/byte-str bin/u32-bytes bytes/four-bytes])
+                             (l/exact all)])])]})
+
+;; ---------------------------------------------------------------------------
+;; Entries and messages
+;; ---------------------------------------------------------------------------
+
+(l/deflemma larger-sizes-add-up-to-more
+  [[vs [:vec :any]] [f [:fn :any :i64]] [g [:fn :any :i64]] [n Int] [m Int]]
+  (l/given [each (l/forall [v :in vs] (<= (f v) (g v)))
+            until-now (<= n m)]
+    (<= (reduce (fn [n v] (+' n (f v))) n vs)
+        (reduce (fn [n v] (+' n (g v))) m vs)))
+  {:proof [(l/induction vs :generalizing [n m] :ih ih
+             []         (l/exact until-now)
+             [v & more] [(l/have this := (each v (by l/simp)))
+                         (l/simp :only [List/foldl-cons])
+                         (l/exact (ih _ _ (fn [x in] (each x (by (l/simp [in])))) (by l/omega)))])]})
+
+(l/deflemma larger-pairs-add-up-to-more
+  [[ps [:map :any :any]] [f [:fn :any :i64]] [g [:fn :any :i64]] [n Int] [m Int]]
+  (l/given [each (l/forall [v :any] (<= (f v) (g v)))
+            until-now (<= n m)]
+    (<= (reduce (fn [n p] (+' n (f (first p)) (f (second p)))) n ps)
+        (reduce (fn [n p] (+' n (g (first p)) (g (second p)))) m ps)))
+  {:proof [(l/induction ps :generalizing [n m] :ih ih
+             []         (l/exact until-now)
+             [p & more] [(l/have key := (each (first p)))
+                         (l/have value := (each (second p)))
+                         (l/simp :only [List/foldl-cons])
+                         (l/exact (ih _ _ (by l/omega)))])]})
+
+(l/deflemma one-level-more-is-no-smaller
+  [[levels :nat] [v :any]]
+  (<= (bin/value-size v levels) (bin/value-size v (inc levels)))
+  {:proof [(l/induction levels :generalizing [v] :ih ih
+             0
+             [(l/rw [(l/unfold-eq bin/value-size v 0) (the-size-of-a-value _ v)])
+              l/simp]
+             (inc levels)
+             [(l/rw [(l/unfold-eq bin/value-size v (inc levels)) (l/unfold-eq bin/value-size v (inc (inc levels)))])
+              (l/cases v
+                nil         l/simp
+                (boolean b) l/simp
+                (int n)     l/simp
+                (keyword k) l/simp
+                (string s)  l/simp
+                (vector xs) [(l/have all := (larger-sizes-add-up-to-more xs (fn [x] (bin/value-size x levels)) (fn [x] (bin/value-size x (inc levels))) 5 5
+                                              (fn [x _] (ih x)) (by l/omega)))
+                             (l/simp)
+                             (l/exact all)]
+                (map m)     [(l/have all := (larger-pairs-add-up-to-more m (fn [x] (bin/value-size x levels)) (fn [x] (bin/value-size x (inc levels))) 5 5
+                                              ih (by l/omega)))
+                             (l/simp [List/foldl-map])
+                             (l/exact all)])])]})
+
+(l/deflemma more-levels-are-no-smaller
+  [[more :nat] [levels :nat] [v :any]]
+  (<= (bin/value-size v levels) (bin/value-size v (+ levels more)))
+  {:proof [(l/induction more :ih ih
+             0          l/simp
+             (inc more) [(l/have one := (one-level-more-is-no-smaller (+ levels more) v))
+                         (l/rw [(<- Nat/add-assoc)])
+                         l/omega])]})
+
+(l/deflemma the-size-of-numbers
+  [[ids [:vec :i32]] [levels :nat] [n Int]]
+  (= (reduce (fn [n id] (+' n (bin/value-size id (inc levels)))) n ids)
+     (+' n (*' 9 (count ids))))
+  {:proof [(l/induction ids :generalizing [n] :ih ih
+             []          l/simp
+             [id & more] [(l/simp :only [List/foldl-cons])
+                          (l/rw [ih (l/unfold-eq bin/value-size)])
+                          (l/simp)
+                          l/omega])]})
+
+(l/deflemma the-size-of-a-list-of-numbers
+  [[ids [:vec :i32]] [levels :nat]]
+  (= (bin/value-size ids (inc (inc levels))) (+' 5 (*' 9 (count ids))))
+  {:proof [(l/have all := (the-size-of-numbers ids levels 5))
+           (l/rw [(l/unfold-eq bin/value-size)])
+           (l/simp [List/foldl-map])
+           (l/exact all)]})
+
+(l/deflemma the-size-of-a-number
+  [[n Int] [levels :nat]]
+  (= (bin/value-size n (inc levels)) 9)
+  {:proof [(l/simp [(l/unfold-eq bin/value-size)])]})
+
+(l/deflemma the-size-of-a-keyword
+  [[k :keyword] [levels :nat]]
+  (= (bin/value-size k (inc levels)) (+' 5 (count (subs (str k) 1))))
+  {:proof [(l/have long := (a-colon-is-first k))
+           (l/simp [(l/unfold-eq bin/value-size)])
+           (l/simp :at long)
+           l/omega]})
+
+(l/deflemma an-entry-in-a-message
+  "cluster/entry-size is what an entry has in a message, or more: a value deep inside another may
+  have fewer levels of its own."
+  [[e Entry] [levels :nat]]
+  (l/given [not-deeper (<= levels 30)]
+    (<= (bin/value-size e (inc (inc (inc levels)))) (cluster/entry-size e)))
+  {:proof [(l/have command := (more-levels-are-no-smaller (- 31 levels) (+ levels 2) (:command e)))
+           (l/have all-levels (= (+ (+ levels 2) (- 31 levels)) 33) :by [l/omega])
+           (l/rw [all-levels] :at command)
+           (l/rw [(l/unfold-eq bin/value-size e)])
+           (l/simp [the-size-of-a-number the-size-of-a-keyword the-size-of-a-list-of-numbers cluster/entry-size bin/size bin/max-levels])
+           l/omega]})
+
+(l/deflemma no-size-is-negative [[v :any] [levels :nat]]
+  (<= 0 (bin/value-size v levels))
+  {:proof [(l/rw [the-size-of-a-value]) l/omega]})
+
+(l/deflemma an-entry-has-no-more [[e Entry]]
+  (<= (bin/value-size e 31) (cluster/entry-size e))
+  {:proof [(l/exact (an-entry-in-a-message e 28 (by l/omega)))]})
+
+;; ---------------------------------------------------------------------------
+;; In parts
+;; ---------------------------------------------------------------------------
+
+(l/deflemma what-the-parts-have
+  "The items of all parts together."
+  [[size-of [:fn :any Int]] [room Int] [xs [:vec :any]] [done Parts]]
+  (l/let [all (reduce (fn [done x] (bin/add-to-parts size-of room done x)) done xs)]
+    (= (concat (apply concat (:full all)) (:last all))
+       (concat (apply concat (:full done)) (:last done) xs)))
+  {:proof [(l/induction xs :generalizing [done] :ih ih
+             []         l/simp
+             [x & more] [(l/simp :only [List/foldl-cons])
+                         (l/simp :only [] :at ih)
+                         (l/rw [ih])
+                         (l/simp :only [bin/add-to-parts])
+                         (l/split)
+                         (l/all-goals l/simp)])]})
+
+(l/defthm the-parts-are-the-whole
+  "bin/in-parts leaves out nothing, and keeps the order."
+  [[size-of [:fn :any Int]] [room Int] [xs [:vec :any]]]
+  (= (apply concat (bin/in-parts size-of room xs)) xs)
+  {:proof [(l/have all := (what-the-parts-have size-of room xs {:full [] :last [] :room room}))
+           (l/simp :at all)
+           (l/simp [bin/in-parts])
+           (l/exact all)]})
+
+(l/deflemma the-size-of-the-first-and-the-others
+  [[size-of [:fn :any Int]] [x :any] [xs [:vec :any]]]
+  (= (bin/size-together size-of (cons x xs)) (+' (size-of x) (bin/size-together size-of xs)))
+  {:proof [(l/have all (l/forall [xs [:vec :any] n Int m Int]
+                         (= (reduce (fn [n x] (+' n (size-of x))) (+' n m) xs)
+                            (+' n (reduce (fn [n x] (+' n (size-of x))) m xs))))
+             :by [(l/intro xs)
+                  (l/induction xs :ih ih
+                    []       [(l/intro n m) l/rfl]
+                    [x & xs] [(l/intro n m)
+                              (l/simp :only [List/foldl-cons])
+                              (l/rw [(<- ih)])
+                              (l/simp :only [Int/add-assoc])])])
+           (l/have it := (all xs (size-of x) 0))
+           (l/simp [bin/size-together] :at it)
+           (l/simp [bin/size-together it])]})
+
+(l/deflemma the-size-with-one-more
+  [[size-of [:fn :any Int]] [xs [:vec :any]] [x :any]]
+  (= (bin/size-together size-of (conj xs x)) (+' (bin/size-together size-of xs) (size-of x)))
+  {:proof [(l/simp [bin/size-together])]})
+
+(l/defprop small-or-one?
+  "Whether these have at most `room` bytes, or are one item."
+  [[size-of [:fn :any Int]] [room Int] [xs [:vec :any]]]
+  (or (<= (bin/size-together size-of xs) room) (= (count xs) 1)))
+
+(l/deflemma the-last-part-and-the-others
+  [[size-of [:fn :any Int]] [room Int] [xs [:vec :any]] [done Parts]]
+  (l/given [before (l/forall [part :in (:full done)] (small-or-one? size-of room part))
+            now (or (and (= (+' (bin/size-together size-of (:last done)) (:room done)) room) (<= 0 (:room done)))
+                    (and (= (count (:last done)) 1) (< (:room done) 0)))
+            sizes (l/forall [x :any] (<= 0 (size-of x)))]
+    (l/let [all (reduce (fn [done x] (bin/add-to-parts size-of room done x)) done xs)]
+      (l/forall [part :in (conj (:full all) (:last all))] (small-or-one? size-of room part))))
+  {:proof [(l/induction xs :generalizing [done] :ih ih
+             []         [l/dsimp
+                         (l/intro part in)
+                         (l/simp :at in)
+                         (l/rcases in [in is])
+                         [(l/exact (before part in))]
+                         [(l/rw [is])
+                          (l/unfold small-or-one?)
+                          (l/rcases now [[both room-left] [one none]])
+                          [(l/exact (Or/left (by l/omega)))]
+                          [(l/exact (Or/right one))]]]
+             [x & more] [(l/simp :only [List/foldl-cons])
+                         (l/have last-one (small-or-one? size-of room (:last done))
+                           :by [(l/unfold small-or-one?)
+                                (l/rcases now [[both room-left] [one none]])
+                                [(l/exact (Or/left (by l/omega)))]
+                                [(l/exact (Or/right one))]])
+                         (l/have this := (sizes x))
+                         (l/if [fits (>= (-' (:room done) (size-of x)) 0)]
+                           [(l/have next (= (bin/add-to-parts size-of room done x)
+                                            {:full (:full done) :last (conj (:last done) x) :room (-' (:room done) (size-of x))})
+                              :by [(l/simp :only [bin/add-to-parts]) (l/rw [(if-holds fits)])])
+                            (l/rw [next])
+                            (l/refine (ih _ before (Or/left ?_)))
+                            (l/simp :only [the-size-with-one-more])
+                            (l/rcases now [[both room-left] [one none]])
+                            [l/omega]
+                            [l/omega]]
+                           [(l/have next (= (bin/add-to-parts size-of room done x)
+                                            {:full (conj (:full done) (:last done)) :last [x] :room (-' room (size-of x))})
+                              :by [(l/simp :only [bin/add-to-parts]) (l/rw [(if-fails fits)])])
+                            (l/rw [next])
+                            (l/refine (ih _ ?_ ?_))
+                            [(l/intro part in)
+                             (l/simp :at in)
+                             (l/rcases in [in is])
+                             [(l/exact (before part in))]
+                             [(l/rw [is]) (l/exact last-one)]]
+                            [(l/have alone (= (bin/size-together size-of [x]) (size-of x)) :by [(l/simp [bin/size-together])])
+                             (l/if [large (< room (size-of x))]
+                               (l/exact (Or/right [rfl (by (l/simp :only []) l/omega)]))
+                               (l/exact (Or/left [(by (l/simp :only [alone]) l/omega) (by (l/simp :only []) l/omega)])))]])])]})
+
+(l/defthm each-part-is-small
+  "No part has more than the room, unless it is one item."
+  [[size-of [:fn :any Int]] [room Int] [xs [:vec :any]]]
+  (l/given [sizes (l/forall [x :any] (<= 0 (size-of x)))
+            some-room (<= 0 room)]
+    (l/forall [part :in (bin/in-parts size-of room xs)]
+      (small-or-one? size-of room part)))
+  {:proof [(l/simp :only [bin/in-parts])
+           (l/refine (the-last-part-and-the-others size-of room xs {:full [] :last [] :room room} (by l/simp) (Or/left [?_ some-room]) sizes))
+           (l/simp [bin/size-together])]})
+
+;; ---------------------------------------------------------------------------
+;; Several writes
+;; ---------------------------------------------------------------------------
+
+(l/defthm the-batches-are-the-commands
+  "cluster/batches leaves out nothing, and keeps the order."
+  [[commands [:vec :any]]]
+  (= (apply concat (cluster/batches commands)) commands)
+  {:proof [(l/unfold cluster/batches)
+           (l/exact (the-parts-are-the-whole _ _ commands))]})
+
+(l/deflemma an-entry-has-a-size
+  [[command :any]]
+  (<= 0 (cluster/new-entry-size command))
+  {:proof [(l/have this := (no-size-is-negative command 33))
+           (l/simp :only [cluster/new-entry-size bin/size bin/max-levels])
+           l/omega]})
+
+(l/deflemma a-batch-has-a-size
+  [[commands [:vec :any]]]
+  (<= 0 (cluster/batch-size commands))
+  {:proof [(l/unfold cluster/batch-size)
+           (l/induction commands :ih ih
+             []         [(l/simp [bin/size-together])]
+             [c & more] [(l/rw [the-size-of-the-first-and-the-others])
+                         (l/have this := (an-entry-has-a-size c))
+                         l/omega])]})
+
+(l/deflemma what-a-batch-has-fits
+  "Of commands that fit into one write, the first does by itself, and so do the others."
+  [[c :any] [more [:vec :any]]]
+  (l/given [fits (cluster/batch-fits? (cons c more))]
+    (and (cluster/batch-fits? [c]) (cluster/batch-fits? more)))
+  {:proof [(l/have others := (a-batch-has-a-size more))
+           (l/have first-one := (an-entry-has-a-size c))
+           (l/simp [cluster/batch-fits?] :at fits)
+           (l/simp [cluster/batch-fits?])
+           (l/unfold cluster/batch-size :at [fits others :goal])
+           (l/simp :only [the-size-of-the-first-and-the-others] :at [fits :goal])
+           (l/have none (= (bin/size-together cluster/new-entry-size []) 0) :by [(l/simp [bin/size-together])])
+           (l/exact [(by l/omega) (by l/omega)])]})
+
+(l/defthm every-batch-fits
+  "A leader takes each of the batches, when it takes each command by itself."
+  [[commands [:vec :any]]]
+  (l/given [each (l/forall [c :in commands] (cluster/batch-fits? [c]))]
+    (l/forall [batch :in (cluster/batches commands)]
+      (cluster/batch-fits? batch)))
+  {:proof [(l/intro batch in)
+           (l/have small := (each-part-is-small cluster/new-entry-size (cluster/max-batch-bytes) commands
+                              an-entry-has-a-size (by (l/simp [cluster/max-batch-bytes])) batch in))
+           (l/unfold small-or-one? :at small)
+           (l/rcases small [fits one])
+           [(l/unfold cluster/batch-fits? cluster/batch-size) (l/simp :only [lean/decide-eq-true-eq]) (l/exact fits)]
+           [(l/have all := (the-batches-are-the-commands commands))
+            (l/cases batch)
+            [(l/simp :at one)]
+            [(l/rename c more)
+             (l/simp :at one)
+             (l/subst one)
+             (l/refine (each c ?_))
+             (l/rw [(<- all)])
+             (l/simp)
+             (l/exact [_ in (by l/simp)])]]]})
+
+;; ---------------------------------------------------------------------------
+;; A snapshot
+;; ---------------------------------------------------------------------------
+
+(l/deflemma fewer-levels-are-no-larger
+  [[v :any] [levels :nat]]
+  (l/given [few (<= levels 33)]
+    (<= (bin/value-size v levels) (bin/size v)))
+  {:proof [(l/have more := (more-levels-are-no-smaller (- 33 levels) levels v))
+           (l/have all-levels (= (+ levels (- 33 levels)) 33) :by [l/omega])
+           (l/rw [all-levels] :at more)
+           (l/simp :only [bin/size bin/max-levels])
+           (l/exact more)]})
+
+(l/deflemma an-entry-in-a-snapshot
+  [[e Entry]]
+  (<= (bin/value-size e 32) (+' 300 (bin/size (:command e)) (*' 9 (count (:config e)))))
+  {:proof [(l/have command := (fewer-levels-are-no-larger (:command e) 31 (by l/omega)))
+           (l/rw [(l/unfold-eq bin/value-size e)])
+           (l/simp [the-size-of-a-number the-size-of-a-keyword the-size-of-a-list-of-numbers])
+           l/omega]})
+
+(l/deflemma a-store-in-a-snapshot
+  [[store AppliedStore]]
+  (<= (bin/value-size store 32) (+' 300 (bin/size (:contents store)) (bin/size (:done store))))
+  {:proof [(l/have contents := (fewer-levels-are-no-larger (:contents store) 31 (by l/omega)))
+           (l/have done (<= (bin/value-size (:done store) 31) (bin/size (:done store))) :by [(l/exact (fewer-levels-are-no-larger _ 31 (by l/omega)))])
+           (l/rw [(l/unfold-eq bin/value-size store)])
+           (l/simp [the-size-of-a-number the-size-of-a-keyword])
+           l/omega]})
+
+(l/deflemma what-is-taken-is-ok
+  [[st RaftState] [index Int] [f [:fn AppliedStore Entry AppliedStore]]]
+  (l/given [taken (not= (:snapshot-index (core/compact! st index f)) (:snapshot-index st))]
+    (and (= (:snapshot-index (core/compact! st index f)) index)
+         (= (core/snapshot-ok? (core/entry-at (:log st) index)
+                               (:snapshot-store (core/compact! st index f))
+                               (:snapshot-config (core/compact! st index f)))
+            true)))
+  {:proof [(l/simp [core/compact!] :at taken)
+           (l/obtain [newer committed found fits _] := taken)
+           (l/have not-old (not (<= index (:snapshot-index st))) :by [l/omega])
+           (l/have not-new (not (< (:commit-index st) index)) :by [l/omega])
+           (l/simp [core/compact! not-old not-new found fits])]})
+
+(l/defthm a-snapshot-fits-a-frame
+  "What a leader sends of a snapshot to one of its followers."
+  [[e Entry] [store AppliedStore] [config [:vec :i32]]]
+  (l/given [ok (= (core/snapshot-ok? e store config) true)]
+    (<= (+' 90000 (bin/value-size e 32) (bin/value-size store 32) (bin/value-size config 32))
+        (l/int (wire/max-frame-bytes))))
+  {:proof [(l/have of-e := (an-entry-in-a-snapshot e))
+           (l/have of-store := (a-store-in-a-snapshot store))
+           (l/simp [core/snapshot-ok? core/max-snapshot-bytes] :at ok)
+           (l/obtain [_ small] := ok)
+           (l/have small := (of-decide-eq-true small))
+           (l/rw [(the-size-of-a-list-of-numbers config 30)])
+           (l/have most (= (l/int (wire/max-frame-bytes)) 2097152) := rfl)
+                      l/omega]})
+
+(l/deflemma the-entry-is-still-there
+  "entry-at finds the same in a log and in what is left of it from that entry on."
+  [[log [:vec Entry]] [index Int]]
+  (= (core/entry-at (vec (filter (fn [x] (>= (:index x) index)) log)) index)
+     (core/entry-at log index))
+  {:proof [(l/have both (l/forall [found Entry]
+                          (= (reduce (fn [found e] (if (= (:index e) index) e found)) found (filter (fn [x] (>= (:index x) index)) log))
+                             (reduce (fn [found e] (if (= (:index e) index) e found)) found log)))
+             :by [(l/induction log :ih ih
+                    []         [(l/intro found) l/rfl]
+                    [e & more] [(l/intro found)
+                                (l/if [here (= (:index e) index)]
+                                  [(l/simp [here]) (l/exact (ih _))]
+                                  (l/if [later (>= (:index e) index)]
+                                    [(l/simp [here later]) (l/exact (ih _))]
+                                    [(l/simp [here later]) (l/exact (ih _))]))])])
+           (l/exact (both _))]})
+
+(l/defthm a-snapshot-that-is-taken-fits-a-frame
+  "After core/compact! took a snapshot, what a leader sends of it to a follower
+  (cluster/install-snapshot-msg) leaves 90000 bytes of a frame for the rest of the message: some
+  numbers and the cluster's token."
+  [[st RaftState] [index :i64] [f [:fn AppliedStore Entry AppliedStore]] [peer :i32]]
+  (l/given [taken (not= (:snapshot-index (core/compact! st index f)) (:snapshot-index st))]
+    (l/let [msg (cluster/install-snapshot-msg (core/compact! st index f) peer)]
+      (<= (+' 90000 (bin/value-size (:snapshot-entry msg) 32) (bin/value-size (:snapshot-store msg) 32)
+              (bin/value-size (:snapshot-config msg) 32))
+          (l/int (wire/max-frame-bytes)))))
+  {:proof [(l/obtain [there ok] := (what-is-taken-is-ok st index f taken))
+           (l/have entry (= (core/entry-at (:log (core/compact! st index f)) index) (core/entry-at (:log st) index))
+             :by [(l/have it := (the-entry-is-still-there (:log st) index))
+                  (l/simp :at it)
+                  (l/simp [core/compact!] :at taken)
+                  (l/obtain [newer committed found fits _] := taken)
+                  (l/have not-old (not (<= index (:snapshot-index st))) :by [l/omega])
+                  (l/have not-new (not (< (:commit-index st) index)) :by [l/omega])
+                  (l/simp [core/compact! not-old not-new found fits it])])
+           (l/simp :only [cluster/install-snapshot-msg core/install-snapshot-request there entry])
+           (l/exact (a-snapshot-fits-a-frame _ _ _ ok))]})
+
+(l/defmutant any-snapshot-is-taken
+  "compact! takes a snapshot of any size. Then no node that needs it can get it."
+  core/compact!
+  {(snapshot-ok? e store new-snap-cfg) (not (empty? new-snap-cfg))}
+  {:noticed-by [a-snapshot-that-is-taken-fits-a-frame]})

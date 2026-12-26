@@ -10,6 +10,7 @@
             [raft.proof.commit-safety :as cm]
             [raft.proof.crash :as c :refer [Handled Node Step]]
             [raft.proof.crash-safety :as cs]
+            [raft.proof.sizes :as sizes]
             [raft.proof.entries-safety :as es]
             [raft.proof.membership :as m :refer [DynAction]]
             [raft.proof.membership-safety :as ms]
@@ -355,15 +356,15 @@
   [[w :world] [st RaftState] [step Step]]
   (l/given [batch (= (:kind step) :submit-batch)]
     (and (= (:events (l/result w (n/act st step)))
-            (if (and (= (:role st) :leader) (not (empty? (:commands step))))
+            (if (and (cluster/takes? st (:commands step)) (not (empty? (:commands step))))
               (batch-events st (:commands step) (:rooms step))
               []))
          (= (:state (l/result w (n/act st step)))
-            (if (and (= (:role st) :leader) (not (empty? (:commands step))))
+            (if (and (cluster/takes? st (:commands step)) (not (empty? (:commands step))))
               (core/append-commands st (:commands step))
               st)))
     {:proof
-     [(l/if [leads (= (:role st) :leader)]
+     [(l/if [leads (= (cluster/takes? st (:commands step)) true)]
         (l/if [none (= (empty? (:commands step)) true)]
           (l/simp [n/act n/submit-batch server/submit-batch! w/model-server batch leads none])
           [(l/simp :at none)
@@ -390,7 +391,7 @@
       [])
 
     (= (:kind step) :submit-batch)
-    (if (and (= (:role st) :leader) (not (empty? (:commands step))))
+    (if (and (cluster/takes? st (:commands step)) (not (empty? (:commands step))))
       (batch-events st (:commands step) (:rooms step))
       [])
 
@@ -418,7 +419,7 @@
       st)
 
     (= (:kind step) :submit-batch)
-    (if (and (= (:role st) :leader) (not (empty? (:commands step))))
+    (if (and (cluster/takes? st (:commands step)) (not (empty? (:commands step))))
       (core/append-commands st (:commands step))
       st)
 
@@ -1447,7 +1448,7 @@
 (l/deflemma single-stepped
   "The step that takes one command."
   [[m Node] [target :i32] [step Step] [command :any] [crash :bool]]
-  (l/given [synced (synced? m)]
+  (l/given [synced (synced? m) fits (cluster/batch-fits? [command])]
     (= (stepped m target (single step command crash))
        (if (and (= (:id (:mem m)) target) (= (:role (:mem m)) :leader))
          (settled m (single step command crash) (batch-events (:mem m) [command] (:rooms step))
@@ -1459,15 +1460,15 @@
         (l/if [leads (= (:role (:mem m)) :leader)]
           [(l/have events (= (cm/step-events (:mem m) (single step command crash))
                              (batch-events (:mem m) [command] (:rooms step)))
-             :by [(l/simp [cm/step-events es/handled-state batch-events single leads core/append-commands])])
+             :by [(l/simp [cm/step-events es/handled-state cluster/takes? fits batch-events single leads core/append-commands])])
            (l/have state (= (es/handled-state (:mem m) (single step command crash))
                             (core/append-commands (:mem m) [command]))
-             :by [(l/simp [es/handled-state single leads core/append-commands])])
+             :by [(l/simp [es/handled-state cluster/takes? fits single leads core/append-commands])])
            (l/rw [(if-holds mine) (if-holds [mine leads]) events state])]
           [(l/have events (= (cm/step-events (:mem m) (single step command crash)) [])
-             :by [(l/simp [cm/step-events single leads])])
+             :by [(l/simp [cm/step-events cluster/takes? single leads])])
            (l/have state (= (es/handled-state (:mem m) (single step command crash)) (:mem m))
-             :by [(l/simp [es/handled-state single leads])])
+             :by [(l/simp [es/handled-state cluster/takes? single leads])])
            (l/rw [(if-holds mine) (if-fails (fn [both] (leads (And/right both)))) state
                   (settled-nothing m _ _ synced (by (l/rw [events]) (l/simp)))])])
         (l/rw [(if-fails mine) (if-fails (fn [both] (mine (And/left both))))]))]}))
@@ -1475,11 +1476,11 @@
 (l/deflemma one-alone
   "A batch of one command."
   [[m Node] [target :i32] [step Step] [command :any]]
-  (l/given [synced (synced? m)]
+  (l/given [synced (synced? m) fits (cluster/batch-fits? [command])]
     (= (restarted-after (stepped m target (single step command (:crash step))) target (:crash step))
        (batch-stepped m target step [command]))
     {:proof
-     [(l/rw [(single-stepped m target step command (:crash step) synced)])
+     [(l/rw [(single-stepped m target step command (:crash step) synced fits)])
       (l/unfold batch-stepped)
       (l/if [crashed (= (:crash step) true)]
         (l/simp [settled single crashed])
@@ -1520,12 +1521,12 @@
   "Taking one command, and then the others at once, sends at least what taking all at once
   does, and leaves the same. That is when a crash comes after the first write."
   [[m Node] [target :i32] [step Step] [command :any] [next :any] [more [:vec :any]]]
-  (l/given [synced (synced? m) wrote (l/implies (= (:crash step) true) (< 0 (:cut step)))]
+  (l/given [synced (synced? m) fits (cluster/batch-fits? [command]) wrote (l/implies (= (:crash step) true) (< 0 (:cut step)))]
     (beside? (batch-stepped (restarted-after (stepped m target (single step command false)) target false)
                             target step (cons next more))
              (batch-stepped m target step (cons command (cons next more))))
     {:proof
-     [(l/rw [(single-stepped m target step command false synced)])
+     [(l/rw [(single-stepped m target step command false synced fits)])
       (l/if [does (and (= (:id (:mem m)) target) (= (:role (:mem m)) :leader))]
         [(l/obtain [mine leads] := does)
          (l/have state (= (core/append-commands (core/append-command (:mem m) command) (cons next more))
@@ -1606,6 +1607,7 @@
             wrote (l/implies (= (:crash step) true) (< 0 (:cut step)))]
     (l/forall [first :any cap :nat nodes [:vec Node]]
       (l/implies (< (+ cap (+ (l/len rest) 1)) 9223372036854775807)
+                 (cluster/batch-fits? (cons first rest))
                  (ordinary? universe init cap nodes history least)
         (l/exists [ms [:vec Node]]
           (and (all-beside? ms (map (fn [n] (batch-stepped n target step (cons first rest))) nodes))
@@ -1613,7 +1615,7 @@
     {:proof
      [(l/induction rest :ih ih
         []
-        [(l/intro first cap nodes small inv)
+        [(l/intro first cap nodes small fits inv)
          (l/have synced := (ordinary-synced universe init cap nodes history least inv))
          (l/have after := (ordinary-step w universe init cap nodes history least target (single step first (:crash step))
                             distinct valid (by (l/simp :at small) l/omega) (by (l/simp [ms/dyn-addressed? single])) inv))
@@ -1622,22 +1624,23 @@
                          (map (fn [n] (batch-stepped n target step [first])) nodes))
            :by [(l/apply List/map-congr-left)
                 (l/intro n n-in)
-                (l/exact (one-alone n target step first (synced n n-in)))])
+                (l/exact (one-alone n target step first (synced n n-in) fits))])
          (l/rw [same] :at after)
          (l/refine [_ (all-beside-themselves _) ?_])
          (l/simp)
          (l/exact after)]
         [next & more]
-        [(l/intro first cap nodes small inv)
+        [(l/intro first cap nodes small fits inv)
          (l/simp :at small)
+         (l/obtain [first-fits rest-fits] := (sizes/what-a-batch-has-fits first (cons next more) fits))
          (l/have synced := (ordinary-synced universe init cap nodes history least inv))
          (l/have after := (ordinary-step w universe init cap nodes history least target (single step first false)
                             distinct valid (by l/omega) (by (l/simp [ms/dyn-addressed? single])) inv))
-         (l/obtain [ms near kept] := (ih next (+ cap 1) _ (by l/omega) after))
+         (l/obtain [ms near kept] := (ih next (+ cap 1) _ (by l/omega) rest-fits after))
          (l/refine [ms (all-beside-trans _ _ _ near ?_) ?_])
          [(l/simp :only [List/map-map])
           (l/exact (all-beside-each nodes _ _
-                     (fn [n n-in] (one-then-the-rest n target step first next more (synced n n-in) wrote))))]
+                     (fn [n n-in] (one-then-the-rest n target step first next more (synced n n-in) first-fits wrote))))]
          [(l/have size (= (+ cap (+ (l/len (cons next more)) 1)) (+ (+ cap 1) (+ (l/len more) 1)))
             :by [(l/simp) l/omega])
           (l/rw [size])
@@ -1681,6 +1684,14 @@
        (l/refine (quiet-is-still n target step (synced n n-in) (fn [_] [?_ ?_])))
        [(l/simp [real-events batch none quiet?])]
        [(l/simp [real-state batch none])]]
+      ;; Nor with commands that don't fit into one write.
+      (l/when [large (= (cluster/batch-fits? (:commands step)) false)]
+        [(l/refine (inv-much-later universe init cap _ _ history least
+                     (still-step-inv w universe init cap nodes history least target step known (fn [n n-in] ?_) inv)))
+         (l/refine (quiet-is-still n target step (synced n n-in) (fn [_] [?_ ?_])))
+         [(l/simp [real-events batch cluster/takes? large quiet?])]
+         [(l/simp [real-state batch cluster/takes? large])]])
+      (l/have fits (= (cluster/batch-fits? (:commands step)) true) :by [(l/simp :at large) (l/exact large)])
       (l/if [early (and (= (:crash step) true) (= (:cut step) 0))]
         ;; Nor when it crashes before the first write.
         [(l/obtain [crash cut] := early)
@@ -1705,8 +1716,9 @@
                                 l/omega))))
          (l/have size (= (l/len (:commands step)) (+ (l/len more) 1)) :by [(l/rw [is]) (l/simp)])
          (l/rw [size] :at small)
+         (l/have fits-too (= (cluster/batch-fits? (cons first more)) true) :by [(l/rw [(<- is)]) (l/exact fits)])
          (l/obtain [ms2 near2 kept2]
-           := (one-by-one w universe init history least target step more distinct valid wrote first cap ms small kept))
+           := (one-by-one w universe init history least target step more distinct valid wrote first cap ms small fits-too kept))
          (l/rw [(real-step-and-restart w nodes target step known) size])
          (l/refine [ms2 (all-beside-trans _ _ _ near2 (all-beside-mapped ms nodes _ _ near ?_)) kept2])
          (l/intro m _ n n-in one)
@@ -1721,9 +1733,9 @@
                 (l/if [mine (= (:id (:mem n)) target)]
                   (l/if [leads (= (:role (:mem n)) :leader)]
                     [(l/rw [(if-holds [mine leads]) (if-holds mine)])
-                     (l/simp [real-events real-state batch leads is])]
-                    [(l/have events (= (real-events (:mem n) step) []) :by [(l/simp [real-events batch leads])])
-                     (l/have state (= (real-state (:mem n) step) (:mem n)) :by [(l/simp [real-state batch leads])])
+                     (l/simp [real-events real-state batch cluster/takes? fits-too leads is])]
+                    [(l/have events (= (real-events (:mem n) step) []) :by [(l/simp [real-events batch cluster/takes? leads])])
+                     (l/have state (= (real-state (:mem n) step) (:mem n)) :by [(l/simp [real-state batch cluster/takes? leads])])
                      (l/rw [(if-fails (fn [both] (leads (And/right both)))) (if-holds mine) state
                             (settled-nothing n step _ (synced n n-in) (by (l/rw [events]) (l/simp)))])])
                   (l/rw [(if-fails (fn [both] (mine (And/left both)))) (if-fails mine)]))])
@@ -1800,7 +1812,7 @@
         [(l/rw [(if-fails transfer) (if-holds promote) (if-fails can)] :at e-in)
          (l/simp :at e-in)]))
     (l/when [batch (= (:kind step) :submit-batch)]
-      (l/if [does (and (= (:role st) :leader) (not (empty? (:commands step))))]
+      (l/if [does (and (cluster/takes? st (:commands step)) (not (empty? (:commands step))))]
         [(l/rw [(if-fails transfer) (if-fails promote) (if-holds batch) (if-holds does)] :at e-in)
          (l/simp :only [batch-events List/mem-cons] :at e-in)
          (l/obtain (or write sends) := e-in)

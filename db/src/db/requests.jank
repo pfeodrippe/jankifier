@@ -21,6 +21,7 @@
   (:require [db.engine :as engine]
             [db.txn :as txn]
             [raft.bin :as bin]
+            [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.guests :as guests]
             [raft.metrics :as metrics]
@@ -170,7 +171,7 @@
   "The client at `fd` waits until its transaction is done, unless it is already."
   [node fd txn]
   (cond
-    (not (txn/valid? txn)) (failed :bad-request)
+    (not (txn/valid? txn)) (failed (if (> (bin/size txn) (txn/max-size)) :too-large :bad-request))
     (not (leader? node)) (not-leader node)
     (crowded? node) (failed :overloaded)
     :else (or (answer-of (deref (:engine node)) (:client txn) (:request txn))
@@ -179,7 +180,8 @@
                 nil))))
 
 (defn log-new!
-  "Write all new transactions into the log at once. Each waits for its place in it."
+  "Write all new transactions into the log, as many at once as one write takes. Each waits for
+  its place in it."
   [node]
   (let [{:keys [server requests]} node
         new (deref (:new requests))
@@ -187,7 +189,8 @@
         deadline (+' ((:clock server)) (patience))]
     (when (seq new)
       (reset! (:new requests) [])
-      (server/submit-batch! server (mapv :txn new))
+      (doseq [batch (cluster/batches (mapv :txn new))]
+        (server/submit-batch! server batch))
       (swap! (:commits requests) into
              (map-indexed (fn [i {:keys [fd txn]}]
                             {:fd fd :client (:client txn) :request (:request txn)

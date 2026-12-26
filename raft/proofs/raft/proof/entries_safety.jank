@@ -40,6 +40,7 @@
             [raft.cluster :as cluster]
             [raft.metrics :as metrics]
             [raft.server :as server]
+            [raft.proof.compaction :refer [what-compacting-does]]
             [raft.proof.model :refer [Entry Message RaftState Room]]
             [raft.proof.world :as w]
             [raft.proof.crash :as c :refer [Node Step]]
@@ -195,19 +196,9 @@
       (= (:log (sm/compact! st idx w/apply-command))
          (vec (filter (fn [x] (<= idx (:index x))) (:log st)))))
   {:proof
-   [(l/unfold sm/compact! core/compact!)
-    l/dsimp
-    (l/if [c1 (<= idx (:snapshot-index st))]
-      (l/simp [c1])
-      (l/if [c2 (< (:commit-index st) idx)]
-        (l/simp [c1 c2])
-        (l/if [miss (= (:index (core/entry-at (:log st) idx)) -1)]
-          (l/simp [c1 c2 miss])
-          (l/if [emp (= (core/active-config (:snapshot-config st)
-                          (filter (fn [x] (and (< (:snapshot-index st) (:index x)) (<= (:index x) idx))) (:log st)))
-                        [])]
-            [(l/simp :at emp) (l/simp [c1 c2 miss emp])]
-            [(l/simp :at emp) (l/simp [c1 c2 miss emp])]))))]})
+   [(l/rcases (what-compacting-does st idx w/apply-command) [is [_ _ _ _ is]])
+    [(l/exact (Or/left (by (l/rw [is]))))]
+    [(l/exact (Or/right (by (l/simp [is]))))]]})
 
 (l/defprop log-sorted?
   "Indices strictly increase along a log."
@@ -406,8 +397,9 @@
   "The step is a client submission (raw or deduplicated) that appends an entry
   to st."
   [[st RaftState] [step Step]]
-  (or (= (:kind step) :submit)
+  (or (and (= (:kind step) :submit) (= (cluster/takes? st [(:command step)]) true))
       (and (= (:kind step) :submit-client)
+           (= (cluster/takes? st [(:command step)]) true)
            (= (core/new-client-request? st (:client-id step) (:request-id step)) true))))
 
 (defn fresh-entry
@@ -501,9 +493,9 @@
   (if (= (:kind step) :tick)
     (if (= (:role st) :leader) st (core/start-election st))
     (if (= (:kind step) :submit)
-      (if (= (:role st) :leader) (core/append-command st (:command step)) st)
+      (if (cluster/takes? st [(:command step)]) (core/append-command st (:command step)) st)
       (if (= (:kind step) :submit-client)
-        (if (and (= (:role st) :leader)
+        (if (and (cluster/takes? st [(:command step)])
                  (core/new-client-request? st (:client-id step) (:request-id step)))
           (core/append-client-entry st (:client-id step) (:request-id step) (:command step))
           st)
@@ -548,15 +540,17 @@
       (l/if [submit (= (:kind step) :submit)]
         [(l/simp [c/act w/model-server server/submit! server/submit-batch! metrics/inc-counter! core/append-commands w/persist-model w/event elect submit
                   cs/broadcast-append-world])
-         (l/then l/split (l/rw [List/lookup-of-last-added Option/value-of-some]))]
+         (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+           (l/simp [takes])
+           (l/simp [takes]))]
         (l/if [submit-c (= (:kind step) :submit-client)]
           [(l/simp [c/act w/model-server server/submit-client! w/persist-model w/event elect submit submit-c
                     cs/broadcast-append-world])
-           (l/if [leader (= (:role st) :leader)]
+           (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
              (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-               (l/simp [leader fresh])
-               (l/simp [leader fresh]))
-             (l/simp [leader]))]
+               (l/simp [takes fresh])
+               (l/simp [takes fresh]))
+             (l/simp [takes]))]
           (l/if [compact (= (:kind step) :compact)]
             (l/simp [c/act w/model-server server/compact! w/persist-model w/event
                      elect submit submit-c compact])
@@ -617,19 +611,21 @@
       [(l/rw [(if-fails elect)])
        (l/if [submit (= (:kind step) :submit)]
          [(l/rw [(if-holds submit)])
-          (l/if [leader (= (:role st) :leader)]
-            [(l/rw [(if-holds leader)])
-             (l/exact (Or/right (Or/right (Or/right (Or/right [(Or/left submit) leader (by (l/simp [step-append submit]))])))))]
-            [(l/rw [(if-fails leader)]) (l/exact (Or/left rfl))])]
+          (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+            [(l/have leader := (cs/who-takes-leads st _ takes))
+             (l/rw [(if-holds takes)])
+             (l/exact (Or/right (Or/right (Or/right (Or/right [(Or/left [submit takes]) leader (by (l/simp [step-append submit]))])))))]
+            [(l/rw [(if-fails takes)]) (l/exact (Or/left rfl))])]
          [(l/rw [(if-fails submit)])
           (l/if [submit-c (= (:kind step) :submit-client)]
             [(l/rw [(if-holds submit-c)])
-             (l/if [leader (= (:role st) :leader)]
-               (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-                 [(l/rw [(if-holds (by (l/simp [leader fresh])))])
-                  (l/exact (Or/right (Or/right (Or/right (Or/right [(Or/right [submit-c fresh]) leader (by (l/simp [step-append submit]))])))))]
-                 [(l/rw [(if-fails (by (l/simp [leader fresh])))]) (l/exact (Or/left rfl))])
-               [(l/rw [(if-fails (by (l/simp [leader])))]) (l/exact (Or/left rfl))])]
+             (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+               [(l/have leader := (cs/who-takes-leads st _ takes))
+                (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+                 [(l/rw [(if-holds (by (l/simp [leader takes fresh])))])
+                  (l/exact (Or/right (Or/right (Or/right (Or/right [(Or/right [submit-c takes fresh]) leader (by (l/simp [step-append submit]))])))))]
+                 [(l/rw [(if-fails (by (l/simp [leader takes fresh])))]) (l/exact (Or/left rfl))])]
+               [(l/rw [(if-fails (by (l/simp [takes])))]) (l/exact (Or/left rfl))])]
             [(l/rw [(if-fails submit-c)])
              (l/if [compact (= (:kind step) :compact)]
                [(l/rw [(if-holds compact)])
@@ -871,22 +867,14 @@
          (l/implies (<= (l/int (:snapshot-index (sm/compact! st idx w/apply-command))) (l/int (:index e)))
            (l/in? e (:log (sm/compact! st idx w/apply-command))))))
     {:proof
-   [(l/unfold sm/compact! core/compact!)
-    (l/if [c1 (<= idx (:snapshot-index st))]
-      [(l/simp [c1]) (l/exact (fn [e e-in _] e-in))]
-      (l/if [c2 (< (:commit-index st) idx)]
-        [(l/simp [c1 c2]) (l/exact (fn [e e-in _] e-in))]
-        (l/if [miss (= (:index (core/entry-at (:log st) idx)) -1)]
-          [(l/simp [c1 c2 miss]) (l/exact (fn [e e-in _] e-in))]
-          [(l/have gt (< (l/int (:snapshot-index st)) (l/int idx))
-             :by [l/omega])
-           (l/obtain [hit-in hit-idx] := (entry-at-found (:log st) idx miss))
-           (l/have kept-last := (filter-ge-last-index (:log st) idx sorted [(core/entry-at (:log st) idx) hit-in hit-idx]))
-           (l/simp [c1 c2 miss])
-           (l/split)
-           [(l/simp) (l/exact (fn [e e-in _] e-in))]
-           [(l/refine [kept-last (by l/omega) (fn [e e-in ge] ?_)])
-            (l/simp [e-in ge])]])))]}))
+   [(l/rcases (what-compacting-does st idx w/apply-command) [is [gt _ miss _ is]])
+    [(l/rw [is]) (l/exact [rfl rfl (by l/omega) (fn [e e-in _] e-in)])]
+    [(l/obtain [hit-in hit-idx] := (entry-at-found (:log st) idx miss))
+     (l/have kept-last := (filter-ge-last-index (:log st) idx sorted [(core/entry-at (:log st) idx) hit-in hit-idx]))
+     (l/rw [is])
+     (l/refine [rfl kept-last (by l/omega) (fn [e e-in ge] ?_)])
+     (l/simp :at ge)
+     (l/simp [e-in ge])]]}))
 
 (l/deflemma act-led-keeps
   "A static action of a node that doesn't campaign, and stays in its term, keeps
@@ -933,8 +921,9 @@
       [(l/rw [(if-fails elect)] :at [same-term :goal])
        (l/if [submit (= (:kind step) :submit)]
          ;; a client command appends to a leader's log; another node refuses it
-         (l/if [leader (= (:role st) :leader)]
-           [(l/rw [(if-holds submit) (if-holds leader)] :at [same-term :goal])
+         (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+           [(l/have leader := (cs/who-takes-leads st _ takes))
+            (l/rw [(if-holds submit) (if-holds takes)] :at [same-term :goal])
             (l/have snap-same (= (:snapshot-index (core/append-command st (:command step)))
                                  (:snapshot-index st))
               :by [(l/unfold core/append-command core/advance-commit core/advance-commit-to)
@@ -946,15 +935,15 @@
              l/omega]
             [(l/rw [append-command-log])
              (l/exact (List/in-first-list _ e-in))]]
-           [(l/rw [(if-holds submit) (if-fails leader)])
+           [(l/rw [(if-holds submit) (if-fails takes)])
             (l/exact [(Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])])
          [(l/rw [(if-fails submit)] :at [same-term :goal])
           (l/if [submit-c (= (:kind step) :submit-client)]
             [(l/rw [(if-holds submit-c)] :at [same-term :goal])
-             (l/if [fresh (and (= (:role st) :leader)
+             (l/if [fresh (and (= (cluster/takes? st [(:command step)]) true)
                                (= (core/new-client-request? st (:client-id step) (:request-id step)) true))]
-               [(l/obtain [leader is-new] := fresh)
-                (l/rw [(if-holds (by (l/simp [leader is-new])))] :at [same-term :goal])
+               [(l/obtain [takes is-new] := fresh)
+                (l/rw [(if-holds (by (l/simp [takes is-new])))] :at [same-term :goal])
                 (l/have snap-same (= (:snapshot-index (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
                                      (:snapshot-index st))
                   :by [(l/unfold core/append-client-entry core/advance-commit core/advance-commit-to)
@@ -970,7 +959,7 @@
                  l/omega]
                 [(l/simp [core/append-client-entry advance-commit-log])
                  (l/exact (Or/left e-in))]]
-               [(l/rw [(if-fails (by (l/simp) (l/intro leader) (l/simp [leader] :at fresh) (l/simp [fresh])))])
+               [(l/rw [(if-fails (by (l/simp) (l/intro takes) (l/simp [takes] :at fresh) (l/simp [fresh])))])
                 (l/exact [(Int/le-refl _) (Int/le-refl _) (fn [e e-in _] e-in)])])]
             [(l/rw [(if-fails submit-c)] :at [same-term :goal])
              (l/if [compact (= (:kind step) :compact)]
@@ -1651,8 +1640,9 @@
       [(l/rw [(if-fails elect)])
        (l/if [submit (= (:kind step) :submit)]
          [(l/rw [(if-holds submit)])
-          (l/if [leader (= (:role st) :leader)]
-            [(l/rw [(if-holds leader)])
+          (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+            [(l/have leader := (cs/who-takes-leads st _ takes))
+             (l/rw [(if-holds takes)])
              (l/have snap-same (= (:snapshot-index (core/append-command st (:command step)))
                                   (:snapshot-index st))
                :by [(l/unfold core/append-command core/advance-commit core/advance-commit-to)
@@ -1666,13 +1656,14 @@
               [(l/rw [fresh]) (l/simp :only [core/entry]) l/omega]]
              [(l/obtain [s s-in s-idx] := has-snap)
               (l/exact [s (List/in-first-list _ s-in) s-idx])]]
-            [(l/rw [(if-fails leader)]) (l/exact [snap-ge0 floor has-snap])])]
+            [(l/rw [(if-fails takes)]) (l/exact [snap-ge0 floor has-snap])])]
          [(l/rw [(if-fails submit)])
           (l/if [submit-c (= (:kind step) :submit-client)]
             [(l/rw [(if-holds submit-c)])
-             (l/if [leader (= (:role st) :leader)]
-               (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-                 [(l/rw [(if-holds (by (l/simp [leader fresh])))])
+             (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+               [(l/have leader := (cs/who-takes-leads st _ takes))
+                (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+                 [(l/rw [(if-holds (by (l/simp [leader takes fresh])))])
                   (l/have snap-same (= (:snapshot-index (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
                                        (:snapshot-index st))
                     :by [(l/unfold core/append-client-entry core/advance-commit core/advance-commit-to)
@@ -1691,30 +1682,19 @@
                    [(l/rw [is-new fresh-entry-index]) l/omega]]
                   [(l/obtain [s s-in s-idx] := has-snap)
                    (l/exact [s (List/in-first-list _ s-in) s-idx])]]
-                 [(l/rw [(if-fails (by (l/simp [leader fresh])))]) (l/exact [snap-ge0 floor has-snap])])
-               [(l/rw [(if-fails (by (l/simp [leader])))]) (l/exact [snap-ge0 floor has-snap])])]
+                 [(l/rw [(if-fails (by (l/simp [leader takes fresh])))]) (l/exact [snap-ge0 floor has-snap])])]
+               [(l/rw [(if-fails (by (l/simp [takes])))]) (l/exact [snap-ge0 floor has-snap])])]
             [(l/rw [(if-fails submit-c)])
              (l/if [compact (= (:kind step) :compact)]
                [(l/rw [(if-holds compact)])
-                (l/unfold sm/compact! core/compact!)
-                (l/if [c1 (<= (:compact-index step) (:snapshot-index st))]
-                  [(l/simp [c1]) (l/exact [snap-ge0 floor has-snap])]
-                  (l/if [c2 (< (:commit-index st) (:compact-index step))]
-                    [(l/simp [c1 c2]) (l/exact [snap-ge0 floor has-snap])]
-                    (l/if [miss (= (:index (core/entry-at (:log st) (:compact-index step))) -1)]
-                      [(l/simp [c1 c2 miss]) (l/exact [snap-ge0 floor has-snap])]
-                      (l/if [emp (= (core/active-config (:snapshot-config st)
-                                      (filter (fn [x] (and (< (:snapshot-index st) (:index x)) (<= (:index x) (:compact-index step)))) (:log st)))
-                                    [])]
-                        [(l/simp :at emp) (l/simp [c1 c2 miss emp]) (l/exact [snap-ge0 floor has-snap])]
-                        [(l/simp :at emp)
-                         (l/have gt (< (l/int (:snapshot-index st)) (l/int (:compact-index step)))
-                           :by [l/omega])
-                         (l/obtain [hit-in hit-idx] := (entry-at-found (:log st) (:compact-index step) miss))
-                         (l/simp [c1 c2 miss emp node-snap?])
-                         (l/refine [(by l/omega) ?_])
-                         (l/refine [(core/entry-at (:log st) (:compact-index step)) ?_ hit-idx])
-                         (l/simp [hit-in hit-idx])]))))]
+                (l/rcases (what-compacting-does st (:compact-index step) w/apply-command) [is [gt _ miss _ is]])
+                [(l/rw [is]) (l/exact [snap-ge0 floor has-snap])]
+                [(l/obtain [hit-in hit-idx] := (entry-at-found (:log st) (:compact-index step) miss))
+                 (l/rw [is])
+                 (l/simp [node-snap?])
+                 (l/refine [(by l/omega) ?_])
+                 (l/refine [(core/entry-at (:log st) (:compact-index step)) ?_ hit-idx])
+                 (l/simp [hit-in hit-idx])]]
                [(l/rw [(if-fails compact) (if-fails nap) (if-fails nrp)])
                 (l/have delivered (cs/delivered? step) := [elect submit submit-c compact nap nrp])
                 (l/if [rv (= (:type (:msg step)) :request-vote)]

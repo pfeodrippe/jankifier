@@ -1,0 +1,28 @@
+# start-clients.sh: for the scripts here that run a database with clients. They build and start
+# their programs in one folder, so only one script does that at a time.
+# They set DIR, CLIENTS, SECONDS_LONG and ADDRESSES.
+BUILDING=target/building; MINE=""; CLIENT_PIDS=()
+
+build() {
+  for _ in $(seq 1500); do mkdir "$BUILDING" 2>/dev/null && MINE=yes && break; sleep 0.2; done
+  if [ -z "$MINE" ]; then echo "db/$BUILDING is in the way: delete it if nothing is being built"; exit 1; fi
+  if [ ! -x target/db ] || [ -n "$(find src ../raft/src -newer target/db -name '*.jank' | head -1)" ]; then lein compile; fi
+  # Leiningen's build step, once: clients that start together would each do it.
+  lein prove > /dev/null
+}
+built() { if [ -n "$MINE" ]; then rmdir "$BUILDING"; MINE=""; fi; }
+
+busy_clients() { { grep -l ':ok' "$DIR"/client-*.edn || true; } | wc -l; }
+# Start the clients, and wait until each has done something.
+start_clients() {
+  for c in $(seq "$CLIENTS"); do
+    # shellcheck disable=SC2086
+    lein run -m db-history "$c" "$((SECONDS_LONG * 1000))" $ADDRESSES > "$DIR/client-$c.edn" 2> "$DIR/client-$c.log" & CLIENT_PIDS+=($!)
+  done
+  for _ in $(seq 200); do [ "$(busy_clients)" -eq "$CLIENTS" ] && break; sleep 0.5; done
+  built
+  if [ "$(busy_clients)" -ne "$CLIENTS" ]; then echo "a client doesn't get on: see $DIR"; exit 1; fi
+}
+wait_for_clients() {
+  for p in "${CLIENT_PIDS[@]}"; do wait "$p" || { echo "a client failed: see $DIR"; exit 1; }; done
+}

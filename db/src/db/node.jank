@@ -14,6 +14,7 @@
             [db.engine :as engine]
             [db.requests :as requests]
             [db.txn :as txn]
+            [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.durable :as durable]
             [raft.metrics :as metrics]
@@ -62,21 +63,47 @@
     most))
 
 (defn log-end
-  "Up to which entry the log can be forgotten when `done` entries are done."
-  [state learners done]
+  "Up to which entry the log can be forgotten when `done` entries are done, and up to `far` of
+  them have to be forgotten for the bytes they have."
+  [state learners done far]
   (max (all-have state learners (- done (kept-entries)))
-       (- done (most-kept))))
+       (- done (most-kept))
+       (min done far)))
+
+(defn long-log?
+  "Whether the log got many bytes since the last time that it had."
+  [node]
+  (let [written (storage/written (:store node))
+        long? (> (-' written (deref (:log-seen node))) (cluster/max-log-bytes))]
+    (when long?
+      (reset! (:log-seen node) written))
+    long?))
+
+(defn forget!
+  "Forget the log before its entry `end`, which is done. Its rows go to files first."
+  [node end]
+  (let [engine (deref (:engine node))]
+    (when (< (engine/flushed engine) end)
+      (engine/flush! engine))
+    (server/compact! (:server node) end)
+    nil))
+
+(defn worth-it?
+  "Whether to forget a log that starts at the entry `start` up to `end`: some hundred entries, or
+  any if it is a `long?` one."
+  [start end long?]
+  (or (>= (-' end start) (kept-entries))
+      (and long? (> end start))))
 
 (defn shorten-log!
-  "Forget the beginning of the log, some hundred entries at a time. Its rows go to files first."
+  "Forget the beginning of the log, some hundred entries at a time, or when it got many bytes."
   [node]
-  (let [engine (deref (:engine node))
-        state (deref (:state (:server node)))
-        end (log-end state (deref (:learners (:server node))) (engine/applied engine))]
-    (when (>= (- end (:snapshot-index state)) (kept-entries))
-      (when (< (engine/flushed engine) end)
-        (engine/flush! engine))
-      (server/compact! (:server node) end))
+  (let [state (deref (:state (:server node)))
+        long? (long-log? node)
+        far (if long? (cluster/end-of-the-rest (:log state) (cluster/max-log-bytes)) 0)
+        end (log-end state (deref (:learners (:server node))) (engine/applied (deref (:engine node))) far)]
+    (when (worth-it? (:snapshot-index state) end long?)
+      (forget! node end))
     nil))
 
 (defn begin-term!
@@ -170,6 +197,7 @@
                                  :apply (fn [contents command] nil)
                                  :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))})
      :net net
+     :store store
      :nodes nodes
      :dir dir
      :token (:token opts)
@@ -177,6 +205,7 @@
      :copy (atom nil)
      :rpc (rpc/new-rpc-state {})
      :begun-term (atom 0)
+     :log-seen (atom 0)
      :requests (requests/listen! client-port)}))
 
 (defn stop!

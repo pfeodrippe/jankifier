@@ -6,6 +6,7 @@
       peer lacks, however large that is. So a peer never stays behind for the size of what
       it lacks.
     - a-message-stays-small: beyond the room there is at most one entry.
+    - the-entries-of-a-message-fit-a-frame: so all of them fit into a frame.
     - who-owes-an-answer-waits, an-answer-makes-room, others-get-what-they-got: what
       raft.server/room gives.
 
@@ -15,7 +16,9 @@
             [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.server :as server]
+            [raft.wire :as wire]
             [raft.proof.model :refer [Entry Heard Message Room Taken]]
+            [raft.proof.sizes :as sizes]
             [lean.iff :as Iff]
             [lean.int :as Int]
             [lean.int :as Int]
@@ -74,26 +77,26 @@
             (l/rw [one all])
             (l/simp [lacks-it])])])]}))
 
-(l/defspec size
+(l/defspec size-of-all
   "How many bytes the entries have."
   [[entries [:vec Entry]]] :i64
   (reduce (fn [[total :i64] [e Entry]] (+' total (cluster/entry-size e))) 0 entries))
 
 (l/deflemma one-more-is-larger
   [[entries [:vec Entry]] [e Entry]]
-  (= (size (conj entries e)) (+' (size entries) (cluster/entry-size e)))
-  {:proof [(l/simp [size])]})
+  (= (size-of-all (conj entries e)) (+' (size-of-all entries) (cluster/entry-size e)))
+  {:proof [(l/simp [size-of-all])]})
 
 (l/deflemma taken-stay-small
   "What is taken has at most one entry more than there was room for."
   [[log [:vec Entry]] [next Int] [most :i64] [start :i64] [taken Taken]]
   (l/given [each (l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) most)))
-            until-now (or (= (+' (size (:entries taken)) (:room taken)) start) (<= (:room taken) 0))
-            small (<= (size (:entries taken)) (+' start most))
+            until-now (or (= (+' (size-of-all (:entries taken)) (:room taken)) start) (<= (:room taken) 0))
+            small (<= (size-of-all (:entries taken)) (+' start most))
             start-fits (<= start 2147483647) most-fits (<= most 2147483647)
             room-fits (<= (:room taken) start)
             real (<= 0 most)]
-    (<= (size (:entries (reduce (fn [t e] (cluster/take-entry next t e)) taken log))) (+' start most))
+    (<= (size-of-all (:entries (reduce (fn [t e] (cluster/take-entry next t e)) taken log))) (+' start most))
     {:proof
      [(l/induction log :generalizing [taken] :ih ih
         [] (l/exact small)
@@ -122,17 +125,50 @@
               [(l/simp :only []) l/omega]]))])]}))
 
 (l/defthm a-message-stays-small
-  "The entries of a message have at most 2 MiB and one entry more."
+  "The entries of a message have at most 512 KiB and one entry more."
   [[log [:vec Entry]] [next Int] [most :i64]]
   (l/given [each (l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) most)))
             real (<= 0 most) fits (<= most 2147483647)]
-    (<= (size (cluster/entries-for log next (cluster/max-room))) (+' (cluster/max-room) most))
+    (<= (size-of-all (cluster/entries-for log next (cluster/max-room))) (+' (cluster/max-room) most))
     {:proof
-     [(l/have room (= (cluster/max-room) 2097152) := rfl)
+     [(l/have room (= (cluster/max-room) 524288) := rfl)
       (l/unfold cluster/entries-for)
       (l/rw [room])
-      (l/exact (taken-stay-small log next most (by l/omega) 2097152 (by l/omega) {:entries [] :room 2097152} each
-                 (Or/left (by (l/simp [size]))) (by (l/simp [size]) l/omega) (by l/omega) fits (by l/omega) real))]}))
+      (l/exact (taken-stay-small log next most (by l/omega) 524288 (by l/omega) {:entries [] :room 524288} each
+                 (Or/left (by (l/simp [size-of-all]))) (by (l/simp [size-of-all]) l/omega) (by l/omega) fits (by l/omega) real))]}))
+
+(l/deflemma entries-in-a-message
+  [[entries [:vec Entry]] [before Int] [n Int] [m Int]]
+  (l/given [until-now (<= n (+' before m))]
+    (<= (reduce (fn [n e] (+' n (bin/value-size e 31))) n entries)
+        (+' before (reduce (fn [[total :i64] [e Entry]] (+' total (cluster/entry-size e))) m entries))))
+  {:proof [(l/induction entries :generalizing [n m] :ih ih
+             []         (l/exact until-now)
+             [e & more] [(l/have this := (sizes/an-entry-has-no-more e))
+                         (l/simp :only [List/foldl-cons])
+                         (l/exact (ih _ _ (by l/omega)))])]})
+
+(l/defthm the-entries-of-a-message-fit-a-frame
+  "What a leader puts of its log into a message has at most 1.5 MiB, when no entry has more than
+  a leader takes in one write. A frame has 2 MiB (raft.wire/max-frame-bytes), so half a MiB is
+  left for the rest: some numbers and the cluster's token."
+  [[log [:vec Entry]] [next Int]]
+  (l/given [each (l/forall [e :in log] (<= (cluster/entry-size e) (cluster/max-batch-bytes)))]
+    (<= (+' 524000 (bin/value-size (cluster/entries-for log next (cluster/max-room)) 32))
+        (l/int (wire/max-frame-bytes))))
+  {:proof [(l/have some (l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) 1048576)))
+             :by [(l/intro e in)
+                  (l/refine [?_ (each e in)])
+                  (l/have none-less := (sizes/no-size-is-negative (:command e) 33))
+                  (l/simp :only [cluster/entry-size bin/size bin/max-levels])
+                  l/omega])
+           (l/have few := (a-message-stays-small log next 1048576 (by l/omega) some (by l/omega) (by l/omega)))
+           (l/have all := (entries-in-a-message (cluster/entries-for log next (cluster/max-room)) 5 5 0 (by l/omega)))
+           (l/simp :only [size-of-all cluster/max-room] :at [few all])
+           (l/simp :only [wire/max-frame-bytes cluster/max-room])
+           (l/rw [(l/unfold-eq bin/value-size)])
+           (l/simp [List/foldl-map])
+           l/omega]})
 
 ;; ---------------------------------------------------------------------------
 ;; How much a peer may get

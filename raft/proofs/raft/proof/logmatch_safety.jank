@@ -34,6 +34,7 @@
             [raft.core :as core]
             [raft.sm :as sm]
             [raft.cluster :as cluster]
+            [raft.proof.compaction :refer [what-compacting-does]]
             [raft.proof.model :refer [Entry Message RaftState Room]]
             [raft.proof.crash :as c :refer [Node Step]]
             [raft.proof.world :as w]
@@ -839,23 +840,9 @@
            (= (:log (sm/compact! st idx w/apply-command))
               (vec (filter (fn [x] (>= (:index x) idx)) (:log st))))))
   {:proof
-   [(l/unfold sm/compact! core/compact!)
-    l/dsimp
-    (l/if [c1 (<= idx (:snapshot-index st))]
-      (l/exact (Or/left (by (l/simp [c1]))))
-      (l/if [c2 (< (:commit-index st) idx)]
-        (l/exact (Or/left (by (l/simp [c1 c2]))))
-        (l/if [miss (= (:index (core/entry-at (:log st) idx)) -1)]
-          (l/exact (Or/left (by (l/simp [c1 c2 miss]))))
-          [(l/have gt (< (l/int (:snapshot-index st)) (l/int idx))
-             :by [l/omega])
-           (l/if [emp (= (core/active-config (:snapshot-config st)
-                           (filter (fn [x] (and (< (:snapshot-index st) (:index x)) (<= (:index x) idx))) (:log st)))
-                         [])]
-             [(l/simp :at emp) (l/exact (Or/left (by (l/simp [c1 c2 miss emp]))))]
-             [(l/simp :at emp)
-              (l/refine (Or/right [gt (by (l/simp [c1 c2 miss emp])) ?_]))
-              (l/simp [c1 c2 miss emp])])])))]})
+   [(l/rcases (what-compacting-does st idx w/apply-command) [is [gt _ _ _ is]])
+    [(l/exact (Or/left [(by (l/rw [is])) (by (l/rw [is]))]))]
+    [(l/exact (Or/right [gt (by (l/rw [is])) (by (l/rw [is]))]))]]})
 
 (l/deflemma install-snapshot-spec
   "handle-install-snapshot either keeps both log and snapshot-index, or sets
@@ -940,25 +927,27 @@
       [(l/rw [(if-fails elect)])
        (l/if [submit (= (:kind step) :submit)]
          [(l/rw [(if-holds submit)])
-          (l/if [leader (= (:role st) :leader)]
-            [(l/rw [(if-holds leader)])
-             (l/refine (Or/right (Or/right (Or/right (Or/right [(Or/left submit) leader ?_ (by (l/simp [es/step-append submit]))])))))
+          (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+            [(l/have leader := (cs/who-takes-leads st _ takes))
+             (l/rw [(if-holds takes)])
+             (l/refine (Or/right (Or/right (Or/right (Or/right [(Or/left [submit takes]) leader ?_ (by (l/simp [es/step-append submit]))])))))
              (l/unfold core/append-command core/advance-commit core/advance-commit-to)
              l/dsimp
              (l/then l/split l/simp)]
-            [(l/rw [(if-fails leader)]) (l/exact (Or/left [rfl rfl]))])]
+            [(l/rw [(if-fails takes)]) (l/exact (Or/left [rfl rfl]))])]
          [(l/rw [(if-fails submit)])
           (l/if [submit-c (= (:kind step) :submit-client)]
             [(l/rw [(if-holds submit-c)])
-             (l/if [leader (= (:role st) :leader)]
-               (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-                 [(l/rw [(if-holds (by (l/simp [leader fresh])))])
-                  (l/refine (Or/right (Or/right (Or/right (Or/right [(Or/right [submit-c fresh]) leader ?_ (by (l/simp [es/step-append submit]))])))))
+             (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
+               [(l/have leader := (cs/who-takes-leads st _ takes))
+                (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
+                 [(l/rw [(if-holds (by (l/simp [leader takes fresh])))])
+                  (l/refine (Or/right (Or/right (Or/right (Or/right [(Or/right [submit-c takes fresh]) leader ?_ (by (l/simp [es/step-append submit]))])))))
                   (l/unfold core/append-client-entry core/advance-commit core/advance-commit-to)
                   l/dsimp
                   (l/then l/split l/simp)]
-                 [(l/rw [(if-fails (by (l/simp [leader fresh])))]) (l/exact (Or/left [rfl rfl]))])
-               [(l/rw [(if-fails (by (l/simp [leader])))]) (l/exact (Or/left [rfl rfl]))])]
+                 [(l/rw [(if-fails (by (l/simp [leader takes fresh])))]) (l/exact (Or/left [rfl rfl]))])]
+               [(l/rw [(if-fails (by (l/simp [takes])))]) (l/exact (Or/left [rfl rfl]))])]
             [(l/rw [(if-fails submit-c)])
              (l/if [compact (= (:kind step) :compact)]
                [(l/rw [(if-holds compact)])

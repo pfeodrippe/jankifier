@@ -1,5 +1,6 @@
 (ns raft.core
-  "Pure Raft state machine: terms, votes, log matching, commit advancement.")
+  "Pure Raft state machine: terms, votes, log matching, commit advancement."
+  (:require [raft.bin :as bin]))
 
 (defn entry [term index command]
   ;; Every entry carries its client fields and configuration payload;
@@ -491,8 +492,25 @@
   [state apply-entry]
   (reduce apply-entry (:snapshot-store state) (commands-after-snapshot state)))
 
+(defn max-snapshot-bytes
+  "How many bytes a snapshot and the entry it ends with have at most: they go to other nodes in
+  one message (raft.wire/max-frame-bytes)."
+  []
+  2000000)
+
+(defn snapshot-ok?
+  "Whether `store` and the nodes `config` can be a snapshot, which ends with the entry `e`: it
+  has nodes, and all of it fits into a message."
+  [e store config]
+  (and (not (empty? config))
+       (<= (+' (bin/size (:contents store)) (bin/size (:done store)) (*' 9 (count config))
+               (bin/size (:command e)) (*' 9 (count (:config e))))
+           (max-snapshot-bytes))))
+
 (defn compact!
-  "Forgets the log before `index`, a committed entry: the snapshot has the store after it."
+  "Forgets the log before `index`, a committed entry: the snapshot has the store after it. A
+  snapshot that doesn't fit into a message isn't taken, and the log stays. A store that gets
+  larger than that belongs in files of its own, as in db.engine."
   [state index apply-entry]
   (if (or (<= index (:snapshot-index state))
           (> index (:commit-index state)))
@@ -505,15 +523,16 @@
                               (and (> (:index x) old-snap)
                                    (<= (:index x) index)))
                             (:log state))
-              new-snap-cfg (active-config (:snapshot-config state) newly)]
-          (if (empty? new-snap-cfg)
+              new-snap-cfg (active-config (:snapshot-config state) newly)
+              commands (filter (fn [x] (not (config-entry? x))) newly)
+              store (reduce apply-entry (:snapshot-store state) commands)]
+          (if (not (snapshot-ok? e store new-snap-cfg))
             state
-            (let [commands (filter (fn [x] (not (config-entry? x))) newly)
-                  kept (vec (filter (fn [x] (>= (:index x) index)) (:log state)))]
+            (let [kept (vec (filter (fn [x] (>= (:index x) index)) (:log state)))]
               (assoc state
                      :snapshot-index index
                      :snapshot-term (:term e)
-                     :snapshot-store (reduce apply-entry (:snapshot-store state) commands)
+                     :snapshot-store store
                      :snapshot-config new-snap-cfg
                      :log kept))))))))
 

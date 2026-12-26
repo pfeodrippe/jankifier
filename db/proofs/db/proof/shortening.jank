@@ -5,10 +5,12 @@
   (:require [jank2lean :as l :refer [<- by ?_]]
             [db.engine :as engine]
             [db.node :as node]
+            [raft.cluster :as raft]
             [raft.core :as core]
             [raft.server :as server]
             [raft.sm :as sm]
-            [db.proof.cluster :as cluster :refer [DbNode]]
+            [raft.storage :as storage]
+            [db.proof.cluster :as cluster :refer [DbNode LogStore]]
             [db.proof.database :as database]
             [db.proof.disk :as disk]
             [db.proof.flushing :as flushing]
@@ -25,7 +27,11 @@
 
 
 (l/defschema node/all-have [[state RaftState] [learners [:vec :i32]] [most :i64]] :i64)
-(l/defschema node/log-end [[state RaftState] [learners [:vec :i32]] [done :i64]] :i64)
+(l/defschema node/log-end [[state RaftState] [learners [:vec :i32]] [done :i64] [far :i64]] :i64)
+(l/defschema raft.storage/written [[store LogStore]] :i64)
+(l/defschema node/long-log? [[node DbNode]] :bool)
+(l/defschema node/forget! [[node DbNode] [end :i64]] :nil)
+(l/defschema node/worth-it? [[start :i64] [end :i64] [long? :bool]] :bool)
 (l/defschema node/shorten-log! [[node DbNode]] :nil)
 
 (l/deflemma where-a-shorter-log-starts
@@ -58,10 +64,10 @@
 
 (l/deflemma nothing-that-is-not-done
   "Only entries that are done are forgotten."
-  [[state RaftState] [learners [:vec :i32]] [done :i64]]
+  [[state RaftState] [learners [:vec :i32]] [done :i64] [far Int]]
   (l/given [there (<= 0 done)
             short (< done 9223372036854775808)]
-    (and (<= -10000 (node/log-end state learners done)) (<= (node/log-end state learners done) done)))
+    (and (<= -10000 (node/log-end state learners done far)) (<= (node/log-end state learners done far) done)))
   {:proof [(l/have kept (= (- done 500) (-' done 500)) :by [(l/unfold l/jank-sub l/jank-wrap32 l/jank-wrap64) (l/then l/split l/omega)])
            (l/have most (= (- done 10000) (-' done 10000)) :by [(l/unfold l/jank-sub l/jank-wrap32 l/jank-wrap64) (l/then l/split l/omega)])
            (l/have least := (the-least-is-no-more state learners (- done 500) (by l/omega)))
@@ -117,38 +123,114 @@
 
 (l/deflemma how-it-stops
   [[w :world] [node DbNode] [engine Engine] [end Int]]
-  (l/given [its-engine (= (l/deref-in w (:engine node)) engine)
-            its-end (= (node/log-end (l/deref-in w (:state (:server node))) (l/deref-in w (:learners (:server node))) (:applied (l/deref-in w (:state engine)))) end)]
-    (or (= (l/after w (node/shorten-log! node)) w)
-        (= (l/after w (node/shorten-log! node)) (l/after w (engine/flush! engine)))
+  (l/given [its-engine (= (l/deref-in w (:engine node)) engine)]
+    (or (= (l/after w (node/forget! node end)) (l/after w (engine/flush! engine)))
         (and (l/returns? w (engine/flush! engine))
-             (= (l/after w (node/shorten-log! node)) (l/after (l/after w (engine/flush! engine)) (server/compact! (:server node) end))))
-        (and (<= (node/log-end (l/deref-in w (:state (:server node))) (l/deref-in w (:learners (:server node))) (:applied (l/deref-in w (:state engine)))) (:flushed (l/deref-in w (:state engine))))
-             (= (l/after w (node/shorten-log! node)) (l/after w (server/compact! (:server node) end))))))
+             (= (l/after w (node/forget! node end)) (l/after (l/after w (engine/flush! engine)) (server/compact! (:server node) end))))
+        (and (<= end (:flushed (l/deref-in w (:state engine))))
+             (= (l/after w (node/forget! node end)) (l/after w (server/compact! (:server node) end))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/subst its-engine)
-           (l/subst its-end)
-           (l/if [long (<= 500 (- (node/log-end (l/deref-in w (:state (:server node))) (l/deref-in w (:learners (:server node))) (:applied (l/deref-in w (:state (l/deref-in w (:engine node))))))
-                                  (l/int (:snapshot-index (l/deref-in w (:state (:server node)))))))]
-             [(l/if [first-files (< (:flushed (l/deref-in w (:state (l/deref-in w (:engine node)))))
-                                    (node/log-end (l/deref-in w (:state (:server node))) (l/deref-in w (:learners (:server node))) (:applied (l/deref-in w (:state (l/deref-in w (:engine node)))))))]
-                [(l/if [back (l/returns? w (engine/flush! (l/deref-in w (:engine node))))]
-                   [(l/apply Or/inr) (l/apply Or/inr) (l/apply Or/inl)
-                    (l/refine [back ?_])
-                    (l/obtain [_ v is _] := (l/returned back))
-                    (l/simp :at [is long first-files])
-                    (l/simp [node/shorten-log! engine/applied engine/flushed node/kept-entries long first-files is])]
-                   [(l/apply Or/inr) (l/apply Or/inl)
-                    (l/obtain [_ v is] := (l/threw back))
-                    (l/simp :at [is long first-files])
-                    (l/simp [node/shorten-log! engine/applied engine/flushed node/kept-entries long first-files is])])]
-                [(l/apply Or/inr) (l/apply Or/inr) (l/apply Or/inr)
-                 (l/refine [(by l/omega) ?_])
-                 (l/simp :at [long first-files])
-                 (l/simp [node/shorten-log! engine/applied engine/flushed node/kept-entries long (Int/not-lt-of-ge first-files)])])]
-             [(l/apply Or/inl)
-              (l/simp :at long)
-              (l/simp [node/shorten-log! engine/applied engine/flushed node/kept-entries (Int/not-le-of-gt long)])])]})
+           (l/if [first-files (< (:flushed (l/deref-in w (:state (l/deref-in w (:engine node))))) end)]
+             [(l/if [back (l/returns? w (engine/flush! (l/deref-in w (:engine node))))]
+                [(l/apply Or/inr) (l/apply Or/inl)
+                 (l/refine [back ?_])
+                 (l/obtain [_ v is _] := (l/returned back))
+                 (l/simp :at [is first-files])
+                 (l/simp [node/forget! engine/flushed first-files is])]
+                [(l/apply Or/inl)
+                 (l/obtain [_ v is] := (l/threw back))
+                 (l/simp :at [is first-files])
+                 (l/simp [node/forget! engine/flushed first-files is])])]
+             [(l/apply Or/inr) (l/apply Or/inr)
+              (l/refine [(by l/omega) ?_])
+              (l/simp :at first-files)
+              (l/simp [node/forget! engine/flushed (Int/not-lt-of-ge first-files)])])]})
+
+(l/deflemma forgetting
+  "Wherever `forget!` stops, the node did what it had done, and what its log doesn't have any
+  more is in files."
+  [[w :world] [node DbNode] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat] [end Int]]
+  (l/given [its-engine (= (l/deref-in w (:engine node)) engine)
+            did (cluster/did-the-first? w engine written saved history n)
+            short (< (l/len history) 9223372036854775808)
+            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            files (in-files-if-forgotten? w node engine)
+            done (<= end (:applied (l/deref-in w (:state engine))))]
+    (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+      (and (cluster/did-the-first? (l/after w (node/forget! node end)) engine has now history n)
+           (in-files-if-forgotten? (l/after w (node/forget! node end)) node engine))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have all := did)
+           (l/obtain [inside applied [right-log log]] := all)
+           (l/obtain [has now has-it same _] := (history/flushing-keeps-it w engine written saved _ log room))
+           (l/have still (cluster/did-the-first? (l/after w (engine/flush! engine)) engine has now history n)
+             := [inside (by (l/rw [same]) (l/exact applied)) right-log has-it])
+           (l/have right := (And/left log))
+           (l/obtain [raft-same _ all-flushed] := (after-a-flush-that-raft-does-not-see w node engine written saved right room))
+           (l/have files-then (in-files-if-forgotten? (l/after w (engine/flush! engine)) node engine)
+             :by [(l/simp :only [in-files-if-forgotten?] :at files)
+                  (l/simp :only [in-files-if-forgotten? raft-same])
+                  l/omega])
+           (l/rcases (how-it-stops w node engine end its-engine) [is [back is] [there-already is]])
+           [(l/rw [is]) (l/exact [has now still files-then])]
+           [(l/have flushed-now := (all-flushed back))
+            (l/obtain [alone files-now] := (after-forgetting (l/after w (engine/flush! engine)) node engine end
+                                                    files-then (by (l/rw [flushed-now]) l/omega)))
+            (l/rw [is])
+            (l/exact [has now (cluster/others-change-nothing _ _ engine has now history n still alone) files-now])]
+           [(l/obtain [alone files-now] := (after-forgetting w node engine end files there-already))
+            (l/rw [is])
+            (l/exact [written saved (cluster/others-change-nothing _ _ engine written saved history n did alone) files-now])]]})
+
+(l/deflemma looking-at-the-log
+  "It changes nothing but what the node remembers of it."
+  [[w :world] [node DbNode] [engine Engine]]
+  (and (cluster/leaves-it-alone? w (l/after w (node/long-log? node)) engine)
+       (= (l/deref-in (l/after w (node/long-log? node)) (:engine node)) (l/deref-in w (:engine node)))
+       (= (l/deref-in (l/after w (node/long-log? node)) (:state (:server node))) (l/deref-in w (:state (:server node))))
+       (= (l/deref-in (l/after w (node/long-log? node)) (:learners (:server node))) (l/deref-in w (:learners (:server node))))
+       (= (l/deref-in (l/after w (node/long-log? node)) (:state engine)) (l/deref-in w (:state engine))))
+  {:proof [(l/unfold node/long-log? storage/written)
+           (l/simp :only [])
+           (l/if [long (< (l/int (raft/max-log-bytes)) (-' (:written (l/deref-in w (:files (:store node)))) (l/deref-in w (:log-seen node))))]
+             [(l/simp :at long) (l/simp [cluster/leaves-it-alone? long])]
+             [(l/simp :at long) (l/simp [cluster/leaves-it-alone? (Int/not-lt-of-ge long)])])]})
+
+(defn its-end
+  "Up to which entry `shorten-log!` can forget the log, once it looked how long that is."
+  [node long?]
+  (node/log-end (deref (:state (:server node)))
+                (deref (:learners (:server node)))
+                (engine/applied (deref (:engine node)))
+                (if long? (raft/end-of-the-rest (:log (deref (:state (:server node)))) (raft/max-log-bytes)) 0)))
+(l/defschema its-end [[node DbNode] [long? :bool]] :i64)
+
+(l/deflemma what-it-forgets
+  "`shorten-log!` looks at its log, and then forgets some of it or nothing."
+  [[w :world] [node DbNode]]
+  (or (= (l/after w (node/shorten-log! node)) (l/after w (node/long-log? node)))
+      (= (l/after w (node/shorten-log! node))
+         (l/after (l/after w (node/long-log? node))
+                  (node/forget! node (l/result (l/after w (node/long-log? node)) (its-end node (l/result w (node/long-log? node))))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [_ engine-same raft-same learners-same state-same] :=
+                     (looking-at-the-log w node (l/deref-in w (:engine node))))
+           (l/if [worth (= (node/worth-it? (:snapshot-index (l/deref-in w (:state (:server node))))
+                                           (l/result (l/after w (node/long-log? node)) (its-end node (l/result w (node/long-log? node))))
+                                           (l/result w (node/long-log? node)))
+                           true)]
+             [(l/apply Or/right)
+              (l/simp [its-end engine/applied] :at worth)
+              (l/simp :at [engine-same raft-same learners-same state-same])
+              (l/simp [engine-same raft-same learners-same state-same] :at worth)
+              (l/simp [node/shorten-log! its-end engine/applied engine-same raft-same learners-same state-same worth])
+              l/grind]
+             [(l/apply Or/left)
+              (l/simp [its-end engine/applied] :at worth)
+              (l/simp :at [engine-same raft-same learners-same state-same])
+              (l/simp [engine-same raft-same learners-same state-same] :at worth)
+              (l/simp [node/shorten-log! its-end engine/applied engine-same raft-same learners-same state-same worth])])]})
 
 (l/defthm what-is-forgotten-is-in-files
   "Wherever `shorten-log!` stops, the node did what it had done, and what its log doesn't have
@@ -163,30 +245,23 @@
       (and (cluster/did-the-first? (l/after w (node/shorten-log! node)) engine has now history n)
            (in-files-if-forgotten? (l/after w (node/shorten-log! node)) node engine))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/have all := did)
-           (l/obtain [inside applied [right-log log]] := all)
-           (l/have limits := (nothing-that-is-not-done (l/deref-in w (:state (:server node))) (l/deref-in w (:learners (:server node))) (:applied (l/deref-in w (:state engine))) (by l/omega) (by l/omega) (by l/omega)))
-           (l/obtain [has now has-it same _] := (history/flushing-keeps-it w engine written saved _ log room))
-           (l/have still (cluster/did-the-first? (l/after w (engine/flush! engine)) engine has now history n)
-             := [inside (by (l/rw [same]) (l/exact applied)) right-log has-it])
-           (l/have right := (And/left log))
-           (l/obtain [raft-same _ all-flushed] := (after-a-flush-that-raft-does-not-see w node engine written saved right room))
-           (l/have files-then (in-files-if-forgotten? (l/after w (engine/flush! engine)) node engine)
+   :proof [(l/obtain [alone engine-same raft-same learners-same state-same] := (looking-at-the-log w node engine))
+           (l/have forgets := (what-it-forgets w node))
+           (l/have did-too := (cluster/others-change-nothing w _ engine written saved history n did alone))
+           (l/have files-too (in-files-if-forgotten? (l/after w (node/long-log? node)) node engine)
              :by [(l/simp :only [in-files-if-forgotten?] :at files)
-                  (l/simp :only [in-files-if-forgotten? raft-same])
-                  l/omega])
-           (l/rcases (how-it-stops w node engine _ its-engine l/rfl) [is is [back is] [there-already is]])
-           [(l/rw [is]) (l/exact [written saved did files])]
-           [(l/rw [is]) (l/exact [has now still files-then])]
-           [(l/have flushed-now := (all-flushed back))
-            (l/obtain [alone files-now] := (after-forgetting (l/after w (engine/flush! engine)) node engine
-                                                    (node/log-end (l/deref-in w (:state (:server node))) (l/deref-in w (:learners (:server node))) (:applied (l/deref-in w (:state engine))))
-                                                    files-then (by (l/rw [flushed-now]) l/omega)))
-            (l/rw [is])
-            (l/exact [has now (cluster/others-change-nothing _ _ engine has now history n still alone) files-now])]
-           [(l/obtain [alone files-now] := (after-forgetting w node engine _ files there-already))
-            (l/rw [is])
-            (l/exact [written saved (cluster/others-change-nothing _ _ engine written saved history n did alone) files-now])]]})
+                  (l/simp :only [in-files-if-forgotten? raft-same state-same])
+                  (l/exact files)])
+           (l/obtain (or is is) := forgets)
+           [(l/rw [is])
+            (l/exact [written saved did-too files-too])]
+           (l/rw [is])
+           (l/apply (forgetting _ node engine written saved history n _ (by (l/rw [engine-same]) (l/exact its-engine)) did-too short
+                                (by (l/rw [state-same]) (l/exact room)) files-too))
+           (l/obtain [_ applied _] := did)
+           (l/simp :only [its-end engine/applied])
+           (l/rw [raft-same learners-same engine-same its-engine state-same])
+           (l/exact (And/right (nothing-that-is-not-done _ _ _ (by l/omega) _ (by l/omega) (by l/omega))))]})
 
 ;; ---------------------------------------------------------------------------
 ;; A mistake that the theorem notices
@@ -194,6 +269,6 @@
 
 (l/defmutant the-log-is-forgotten-first
   "The rows of what is forgotten are only in memory: a crash loses them."
-  node/shorten-log!
+  node/forget!
   {(engine/flush! engine) nil}
   {:noticed-by [what-is-forgotten-is-in-files]})

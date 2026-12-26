@@ -18,6 +18,7 @@
     RAFT_TLS_CA             (optional mTLS CA bundle PEM path; reloadable via SIGHUP)
     RAFT_SNAPSHOT_THRESHOLD (optional auto-compaction log length threshold, default 512)"
   (:require [clojure.string :as str]
+            [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.sm :as sm]
             [raft.durable :as durable]
@@ -205,6 +206,7 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
                                               :commit (:commit-index found)})
     {:settings settings
      :net net
+     :store store
      :server (server/new-server id peers net {:store store
                                               :election-timeout (:election-timeout settings)})
      :rpc (rpc/new-rpc-state {:max-pending 1024})
@@ -212,6 +214,8 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
      :http-server (maybe-start-http! (:http-port settings))
      :noop-term (atom 0)
      :submitted (atom false)
+     :log-tried (atom 0)
+     :log-seen (atom 0)
      :next-status (atom 0)}))
 
 (defn reload-certificates!
@@ -260,18 +264,28 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
                (durable/file-exists? command-file))
       (let [lines (remove str/blank? (str/split-lines (slurp command-file)))]
         (doseq [line lines]
-          (server/submit! server (read-string line)))
+          (when-not (server/submit! server (read-string line))
+            (metrics/log-event! :error id :refused {:bytes (count line)})))
         (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state server))))})
         (reset! submitted true)))
     nil))
 
 (defn shorten-log!
-  "Take a snapshot when the log has grown by RAFT_SNAPSHOT_THRESHOLD entries since the last one."
+  "Take a snapshot when the log has grown by RAFT_SNAPSHOT_THRESHOLD entries since the last one,
+  or by many bytes."
   [node]
-  (let [server (:server node)
-        s (deref (:state server))]
-    (when (should-auto-compact? (:commit-index s) (:snapshot-index s) (:snapshot-threshold (:settings node)))
-      (server/compact! server (:commit-index s)))
+  (let [{:keys [server settings store log-tried log-seen]} node
+        s (deref (:state server))
+        commit (:commit-index s)
+        snapshot (:snapshot-index s)
+        written (storage/written store)]
+    (when (or (should-auto-compact? commit (max snapshot (deref log-tried)) (:snapshot-threshold settings))
+              (and (> commit snapshot) (> (-' written (deref log-seen)) (cluster/max-log-bytes))))
+      (reset! log-tried commit)
+      (reset! log-seen written)
+      (server/compact! server commit)
+      (when (= (:snapshot-index (deref (:state server))) snapshot)
+        (metrics/log-event! :error (:id s) :no-snapshot {:commit commit :log (count (:log s))})))
     nil))
 
 (defn show-status! [node]
