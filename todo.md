@@ -4,6 +4,8 @@
 - [x] test myself
 - [ ] continue to more complex real jank programs
   - [x] raft
+  - [x] small DB
+  - [x] use determinismo lean sdk
   - [ ] check things myself
     - [x] create separate jank project with tutorial equivalent of all the examples at https://github.com/lean-forward/logical_verification_2025/blob/main/hitchhikers_guide_2025_desktop.pdf (referring the pages and such)
     - [x] run with determinismo
@@ -38,8 +40,7 @@
     - [ ] check the raft ones
     - [ ] software engineering lib (maybe there is something like that already ?)
     - [ ] should we have determinismo, but being able to run here locally in mac ?
-  - [ ] small DB
-  - [ ] use determinismo lean sdk
+  - [ ] we already have theorems and mutations, so can we create a proof system that would be much faster for what we have here or better to use lean?
 - [ ] improve errors
 - [ ] ability to see generated theorem/model
 - [ ] watch mode
