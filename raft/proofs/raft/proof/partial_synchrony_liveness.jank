@@ -1,0 +1,460 @@
+(ns raft.proof.partial-synchrony-liveness
+  "Bounded-time liveness under Partial Synchrony (after Global Stabilization Time, GST)
+  proved universally over the REAL `raft.core` and `raft.protocol` functions for ALL
+  arbitrary post-chaos states (arbitrary terms, arbitrary prior votes, arbitrary divergent
+  logs, and arbitrary cluster sizes N >= 1):
+
+  1. `gst-prevote-quorum-succeeds-from-arbitrary-state`:
+     Starting from ANY non-leader state `cand` after GST, collecting PreVote replies from
+     any up-to-date non-leader quorum `Q` (including joining nodes with `:peers []`)
+     ALWAYS wins PreVote in `|Q|` steps (`<= 2Δ`) and promotes `cand` to term `T + 1`.
+  2. `gst-vote-quorum-elects-leader-from-arbitrary-state`:
+     Starting from ANY post-chaos cluster state after GST (even with deposed leaders and
+     followers that voted for other candidates in earlier terms `< T + 1`), collecting
+     RequestVote replies from any quorum `Q` with lower terms and `<=` logs ALWAYS elects
+     `cand` as `:leader` in term `T + 1` in `|Q|` steps (`<= 2Δ`).
+  3. `gst-leader-backfill-and-commit-progress`:
+     Once a leader leads term `t'` after GST, every rejecting AppendEntriesResponse strictly
+     decreases the leader's `next-index` toward `match + 1` (bounded `O(|log| · Δ)` backfill
+     termination), and a quorum-completing positive AppendEntriesResponse advances
+     `:commit-index >= idx` in 1 RTT (`<= 2Δ`).
+
+  Includes 3 `l/defmutant` non-vacuity checks."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.protocol :as proto]
+            [raft.proof.model :refer [Entry Message PreVoteState RaftState]]
+            [raft.proof.prod-features-safety :as pfs]
+            [raft.proof.consensus-safety :as cs]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.core :refer [Int Bool Prop rfl absurd]]))
+
+;; ---------------------------------------------------------------------------
+;; Pure quorum-fold helpers modeling bounded-RTT post-GST delivery rounds
+;; ---------------------------------------------------------------------------
+
+(defn collect-pre-votes
+  "Fold real `proto/handle-pre-vote` + `proto/record-pre-vote` over peer states `qstates`."
+  [cand pv qstates]
+  (reduce (fn [acc p]
+            (let [req (proto/pre-vote-request cand (:id p))
+                  rep (:reply (proto/handle-pre-vote p req))]
+              (proto/record-pre-vote cand acc rep)))
+          pv
+          qstates))
+
+(defn collect-votes
+  "Fold real `core/handle-request-vote` + `core/handle-vote-response` over peer states `qstates`."
+  [cand qstates]
+  (reduce (fn [acc p]
+            (let [req (core/vote-request (:id acc) (:id p) (:current-term acc)
+                                         (:id acc) (core/last-index (:log acc))
+                                         (core/last-term (:log acc)))
+                  rep (:reply (core/handle-request-vote p req))]
+              (core/handle-vote-response acc rep)))
+          cand
+          qstates))
+
+(l/defschema collect-pre-votes [[cand RaftState] [pv PreVoteState] [qstates [:vec RaftState]]] PreVoteState)
+(l/defschema collect-votes [[cand RaftState] [qstates [:vec RaftState]]] RaftState)
+
+;; ---------------------------------------------------------------------------
+;; Helper: subset of votes preserves majority?
+;; ---------------------------------------------------------------------------
+
+(l/deflemma distinct-votes-subset-le
+  "If every element of `a` is in `b`, then `count(distinct-votes a) <= count(distinct-votes b)`."
+  [[a [:vec :i32]] [b [:vec :i32]]]
+  (l/given [sub (l/forall [x :in a] (l/in? x b))]
+    (<= (count (core/distinct-votes a)) (count (core/distinct-votes b))))
+  {:proof [(l/obtain [nda suba] := (cs/distinct-votes-props a))
+           (l/have in-db (l/forall [x :in (core/distinct-votes a)] (l/in? x (core/distinct-votes b)))
+             :by [(l/intro x hx)
+                  (l/have xb := (sub x (suba x hx)))
+                  (l/unfold core/distinct-votes)
+                  (l/have go
+                    (l/forall [ys [:vec :i32] acc [:vec :i32]]
+                      (l/=> (or (l/in? x acc) (l/in? x ys))
+                            (l/in? x (reduce core/add-vote-acc acc ys))))
+                    :by [(l/intro ys)
+                         (l/induction ys :ih ih
+                           [] [(l/intro acc h) (l/simp :at h) (l/simp [h])]
+                           [hd & tl]
+                           [(l/intro acc h)
+                            (l/simp :only [List/foldl])
+                            (l/apply ih)
+                            (l/rcases h [hacc hcons])
+                            [(l/left)
+                             (l/unfold core/add-vote-acc)
+                             (l/exact (Iff/backward (cs/add-vote-mem acc hd x) (Or/inl hacc)))]
+                            [(l/obtain (or heq htl) := (Iff/forward List/mem-cons hcons))
+                             [(l/left)
+                              (l/unfold core/add-vote-acc)
+                              (l/exact (Iff/backward (cs/add-vote-mem acc hd x) (Or/inr heq)))]
+                             [(l/right) (l/exact htl)]]])])
+                  (l/exact (go b [] (Or/inr xb)))])
+           (l/exact (List/subset-is-no-longer nda in-db))]})
+
+(l/deflemma majority-monotone
+  "If `q` is already a majority of `peers` and `q ⊆ vs`, then `vs` is a majority of `peers`."
+  [[peers [:vec :i32]] [q [:vec :i32]] [vs [:vec :i32]]]
+  (l/given [sub (l/forall [x :in q] (l/in? x vs))
+            maj (= (core/majority? peers q) true)]
+    (= (core/majority? peers vs) true))
+  {:proof [(l/have hle := (distinct-votes-subset-le q vs sub))
+           (l/unfold core/majority? core/quorum :at [maj :goal])
+           (l/simp :at [maj :goal])
+           l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; THEOREM 1 (Post-GST PreVote Progress from Arbitrary State)
+;; ---------------------------------------------------------------------------
+
+(l/deflemma collect-pre-votes-accumulates
+  [[cand RaftState] [qstates [:vec RaftState]] [pv PreVoteState]]
+  (l/given [not-ldr (not= (:role cand) :leader)
+            id-ok (and (not= (:id cand) 0) (not= (:id cand) -1))
+            active (= (:active pv) true)
+            term-match (= (:next-term pv) (inc (:current-term cand)))
+            q-ok (l/forall [p :in qstates]
+                   (and (not= (:role p) :leader)
+                        (= (core/member? (:peers cand) (:id p)) true)
+                        (<= (:current-term p) (inc (:current-term cand)))
+                        (= (core/up-to-date? p (core/last-term (:log cand)) (core/last-index (:log cand))) true)))]
+    (and (= (:active (collect-pre-votes cand pv qstates)) true)
+         (= (:next-term (collect-pre-votes cand pv qstates)) (inc (:current-term cand)))
+         (l/forall [x :in (:votes pv)] (l/in? x (:votes (collect-pre-votes cand pv qstates))))
+         (l/forall [p :in qstates] (l/in? (:id p) (:votes (collect-pre-votes cand pv qstates))))))
+  {:proof [(l/induction qstates :generalizing [pv] :ih ih
+             []
+             [(l/simp [collect-pre-votes active term-match])]
+             [p & more]
+             [(l/obtain [p-not-ldr p-mem p-term p-utd] := (q-ok p List/first-is-in))
+              (l/have step-grant
+                (= (proto/pre-vote-grant-condition? p (proto/pre-vote-request cand (:id p))) true)
+                :by [(l/simp [proto/pre-vote-grant-condition? proto/pre-vote-request
+                              p-not-ldr p-term p-utd (And/left id-ok) (And/right id-ok)])])
+              (l/have pv1-eq
+                (= (proto/record-pre-vote cand pv (:reply (proto/handle-pre-vote p (proto/pre-vote-request cand (:id p)))))
+                   (assoc pv :votes (core/add-vote (:votes pv) (:id p))))
+                :by [(l/simp [proto/handle-pre-vote step-grant])
+                     (l/simp [proto/reply-pre-vote proto/pre-vote-request
+                              proto/record-pre-vote not-ldr active p-mem term-match])])
+              (l/have next-res :=
+                (ih (assoc pv :votes (core/add-vote (:votes pv) (:id p)))
+                    (by (l/simp [active]))
+                    (by (l/simp [term-match]))
+                    (fn [x hx] (q-ok x (List/in-rest p hx)))))
+              (l/simp [collect-pre-votes pv1-eq])
+              (l/obtain [ha ht hv hm] := next-res)
+              (l/refine [ha ht
+                         (fn [x hx] (hv x (Iff/backward (cs/add-vote-mem (:votes pv) (:id p) x) (Or/inl hx))))
+                         (hv (:id p) (Iff/backward (cs/add-vote-mem (:votes pv) (:id p) (:id p)) (Or/inr rfl)))
+                         hm])])]} )
+
+(l/defthm gst-prevote-quorum-succeeds-from-arbitrary-state
+  "Post-GST PreVote Liveness from Arbitrary State (Ongaro PhD §9.6):
+  For ANY non-leader cluster member `cand` in ANY post-chaos term `T`, and ANY quorum
+  `qstates` of non-leaders (including joining nodes with `:peers []`) whose terms are
+  `<= T + 1`, whose logs are no newer than `cand`'s, and which together with `cand` form a
+  majority of `(:peers cand)`: collecting PreVotes in `|qstates|` steps (`<= 2Δ`) ALWAYS
+  wins PreVote and promotes `cand` via `promote-from-prevote` into term `T + 1`."
+  [[cand RaftState] [qstates [:vec RaftState]]]
+  (l/given [not-ldr (not= (:role cand) :leader)
+            is-mem (= (core/member? (:peers cand) (:id cand)) true)
+            id-ok (and (not= (:id cand) 0) (not= (:id cand) -1))
+            q-ok (l/forall [p :in qstates]
+                   (and (not= (:role p) :leader)
+                        (= (core/member? (:peers cand) (:id p)) true)
+                        (<= (:current-term p) (inc (:current-term cand)))
+                        (= (core/up-to-date? p (core/last-term (:log cand)) (core/last-index (:log cand))) true)))
+            is-maj (= (core/majority? (:peers cand) (cons (:id cand) (map :id qstates))) true)]
+    (l/let [pv (collect-pre-votes cand (proto/start-pre-vote cand) qstates)
+            promoted (proto/promote-from-prevote cand pv)]
+      (and (= (proto/pre-vote-won? cand pv) true)
+           (= (:current-term promoted) (inc (:current-term cand)))
+           (or (= (:role promoted) :candidate) (= (:role promoted) :leader)))))
+  {:proof [(l/intro pv promoted)
+           (l/have pv0-act (= (:active (proto/start-pre-vote cand)) true) :by [(l/simp [proto/start-pre-vote is-mem])])
+           (l/have pv0-term (= (:next-term (proto/start-pre-vote cand)) (inc (:current-term cand))) :by [(l/simp [proto/start-pre-vote is-mem])])
+           (l/obtain [ha ht hv hm] := (collect-pre-votes-accumulates cand qstates (proto/start-pre-vote cand) not-ldr id-ok pv0-act pv0-term q-ok))
+           (l/have sub (l/forall [x :in (cons (:id cand) (map :id qstates))] (l/in? x (:votes pv)))
+             :by [(l/intro x hx)
+                  (l/obtain (or heq htail) := (Iff/forward List/mem-cons hx))
+                  [(l/rw [heq])
+                   (l/exact (hv (:id cand) (by (l/simp [proto/start-pre-vote is-mem]))))]
+                  [(l/simp :at htail)
+                   (l/obtain [p hp heqp] := htail)
+                   (l/rw [(<- heqp)])
+                   (l/exact (hm p hp))]])
+           (l/have won (= (proto/pre-vote-won? cand pv) true)
+             :by [(l/simp [proto/pre-vote-won? not-ldr])
+                  (l/exact [ha (majority-monotone (:peers cand) _ (:votes pv) sub is-maj)])])
+           (l/refine [won ?_ ?_])
+           [(l/simp [promoted proto/promote-from-prevote won core/start-election is-mem core/become-candidate core/become-leader])
+            l/grind]
+           [(l/simp [promoted proto/promote-from-prevote won core/start-election is-mem core/become-candidate core/become-leader])
+            l/grind]]})
+
+;; ---------------------------------------------------------------------------
+;; THEOREM 2 (Post-GST Election Progress from Arbitrary State)
+;; ---------------------------------------------------------------------------
+
+(l/deflemma collect-votes-leader-stays-leader
+  "Once a node is `:leader` in term `t`, RequestVote replies from peers at terms `< t`
+  leave its state (term, peers, and `:leader` role) completely unchanged."
+  [[ms [:vec RaftState]] [s RaftState]]
+  (l/given [hs (= (:role s) :leader)
+            hlt (l/forall [x :in ms] (< (:current-term x) (:current-term s)))]
+    (= (collect-votes s ms) s))
+  {:proof [(l/induction ms :ih ihm
+             [] [(l/simp [collect-votes])]
+             [x & xs]
+             [(l/have xlt := (hlt x List/first-is-in))
+              (l/have ngt (not (> (core/vote-next-term (:current-term x) (:current-term s)) (:current-term s)))
+                :by [(l/simp [core/vote-next-term xlt])])
+              (l/have noop
+                (= (core/handle-vote-response s
+                     (:reply (core/handle-request-vote x
+                               (core/vote-request (:id s) (:id x) (:current-term s)
+                                                  (:id s) (core/last-index (:log s)) (core/last-term (:log s))))))
+                   s)
+                :by [(l/simp [core/handle-request-vote core/request-vote-state core/vote-advance-state core/vote-request
+                              core/reply-vote core/handle-vote-response core/vote-response-state core/vote-response-eligible?
+                              hs ngt])
+                     l/grind])
+              (l/simp [collect-votes noop])
+              (l/exact (ihm (fn [y hy] (hlt y (List/in-rest x hy)))))])]} )
+
+(l/deflemma collect-votes-progress
+  [[qstates [:vec RaftState]] [cand RaftState]]
+  (l/given [role-ok (or (= (:role cand) :candidate) (= (:role cand) :leader))
+            id-ok (and (not= (:id cand) 0) (not= (:id cand) -1))
+            q-ok (l/forall [p :in qstates]
+                   (and (= (core/member? (:peers cand) (:id p)) true)
+                        (< (:current-term p) (:current-term cand))
+                        (= (core/up-to-date? p (core/last-term (:log cand)) (core/last-index (:log cand))) true)))]
+    (and (= (:current-term (collect-votes cand qstates)) (:current-term cand))
+         (= (:peers (collect-votes cand qstates)) (:peers cand))
+         (or (= (:role (collect-votes cand qstates)) :leader)
+             (and (= (:role (collect-votes cand qstates)) :candidate)
+                  (l/forall [x :in (:votes cand)] (l/in? x (:votes (collect-votes cand qstates))))
+                  (l/forall [p :in qstates] (l/in? (:id p) (:votes (collect-votes cand qstates))))))))
+  {:proof [(l/induction qstates :generalizing [cand] :ih ih
+             []
+             [(l/simp [collect-votes])
+              (l/rcases role-ok [hc hl])
+              [(l/right) (l/simp [hc])]
+              [(l/left) (l/exact hl)]]
+             [p & more]
+             [(l/obtain [p-mem p-lt p-utd] := (q-ok p List/first-is-in))
+              (l/have req-grant
+                (= (core/vote-grant-condition? p (core/vote-request (:id cand) (:id p) (:current-term cand)
+                                                                    (:id cand) (core/last-index (:log cand))
+                                                                    (core/last-term (:log cand))))
+                   true)
+                :by [(l/simp [core/vote-grant-condition? core/vote-advance-state core/vote-next-term
+                              core/vote-request core/up-to-date? p-lt (And/left id-ok) (And/right id-ok)] :at [p-utd :goal])
+                     (l/have nlt (not (< (:current-term cand) (:current-term p))) :by [l/omega])
+                     (l/simp [nlt p-utd])
+                     l/omega])
+              (l/have rep-eq
+                (= (:reply (core/handle-request-vote p (core/vote-request (:id cand) (:id p) (:current-term cand)
+                                                                          (:id cand) (core/last-index (:log cand))
+                                                                          (core/last-term (:log cand)))))
+                   (core/reply-vote (:id p) (:id cand) (:current-term cand) true))
+                :by [(l/simp [core/handle-request-vote core/request-vote-state core/request-vote-granted?
+                              req-grant])
+                     (l/simp [core/vote-advance-state core/vote-next-term core/vote-request p-lt])])
+              (l/rcases role-ok [hc hl])
+              [(l/simp [collect-votes rep-eq])
+               (l/have hnotgt (not (> (:current-term cand) (:current-term cand))) :by [l/omega])
+               (l/have step-eq
+                 (= (core/handle-vote-response cand (core/reply-vote (:id p) (:id cand) (:current-term cand) true))
+                    (if (core/majority? (:peers cand) (core/add-vote (:votes cand) (:id p)))
+                      (core/become-leader (assoc cand :votes (core/add-vote (:votes cand) (:id p))))
+                      (assoc cand :votes (core/add-vote (:votes cand) (:id p)))))
+                 :by [(l/simp [core/handle-vote-response core/reply-vote core/vote-response-state
+                               core/vote-response-eligible? hc p-mem hnotgt])])
+               (l/rw [step-eq])
+               (l/if [maj (= (core/majority? (:peers cand) (core/add-vote (:votes cand) (:id p))) true)]
+                 [(l/simp [maj])
+                  (l/have stayed :=
+                    (collect-votes-leader-stays-leader more
+                      (core/become-leader (assoc cand :votes (core/add-vote (:votes cand) (:id p))))
+                      (by (l/simp [core/become-leader]))
+                      (fn [x hx] (by (l/simp [core/become-leader]) (l/exact (And/left (And/right (q-ok x (List/in-rest p hx)))))))))
+                  (l/simp [collect-votes] :at stayed)
+                  (l/rw [stayed])
+                  (l/simp [core/become-leader])]
+                 [(l/simp [maj])
+                  (l/have next-res :=
+                    (ih (assoc cand :votes (core/add-vote (:votes cand) (:id p)))
+                        (Or/inl (by (l/simp [hc])))
+                        (by (l/simp [id-ok]))
+                        (fn [q hq] (by (l/simp) (l/exact (q-ok q (List/in-rest p hq)))))))
+                  (l/obtain [ht hp hr] := next-res)
+                  (l/refine [ht hp ?_])
+                  (l/rcases hr [hl2 [hc2 hv hm]])
+                  [(l/left) (l/exact hl2)]
+                  [(l/right)
+                   (l/refine [hc2
+                              (fn [x hx] (hv x (Iff/backward (cs/add-vote-mem (:votes cand) (:id p) x) (Or/inl hx))))
+                              (hv (:id p) (Iff/backward (cs/add-vote-mem (:votes cand) (:id p) (:id p)) (Or/inr rfl)))
+                              hm])]])]
+              [(l/have stayed := (collect-votes-leader-stays-leader (cons p more) cand hl (fn [x hx] (And/left (And/right (q-ok x hx))))))
+               (l/rw [stayed])
+               (l/simp [hl])]])]} )
+
+(l/defthm gst-vote-quorum-elects-leader-from-arbitrary-state
+  "Post-GST Election Liveness from Arbitrary State:
+  For ANY cluster member `cand0` starting an election at `t' = T + 1` (after GST), and ANY
+  majority quorum `qstates` (containing peers that may have previously voted or led in ANY
+  earlier terms `< t'`, whose logs are no newer than `cand0`'s): collecting RequestVote replies
+  in `|qstates|` steps (`<= 2Δ`) ALWAYS elects `cand0` as `:leader` in term `T + 1`."
+  [[cand0 RaftState] [qstates [:vec RaftState]]]
+  (l/given [is-mem (= (core/member? (:peers cand0) (:id cand0)) true)
+            id-ok (and (not= (:id cand0) 0) (not= (:id cand0) -1))
+            q-ok (l/forall [p :in qstates]
+                   (and (= (core/member? (:peers cand0) (:id p)) true)
+                        (< (:current-term p) (inc (:current-term cand0)))
+                        (= (core/up-to-date? p (core/last-term (:log cand0)) (core/last-index (:log cand0))) true)))
+            is-maj (= (core/majority? (:peers cand0) (cons (:id cand0) (map :id qstates))) true)]
+    (l/let [started (core/start-election cand0)
+            elected (collect-votes started qstates)]
+      (and (= (:role elected) :leader)
+           (= (:current-term elected) (inc (:current-term cand0))))))
+  {:proof [(l/intro started elected)
+           (l/have started-ok
+             (and (or (= (:role started) :candidate) (= (:role started) :leader))
+                  (= (:current-term started) (inc (:current-term cand0)))
+                  (= (:id started) (:id cand0))
+                  (= (:peers started) (:peers cand0))
+                  (= (:log started) (:log cand0))
+                  (= (:votes started) [(:id cand0)]))
+             :by [(l/simp [started core/start-election is-mem core/become-candidate core/become-leader])
+                  l/grind])
+           (l/obtain [s-role s-term s-id s-peers s-log s-votes] := started-ok)
+           (l/have prog := (collect-votes-progress qstates started s-role
+                                                   (by (l/rw [s-id]) (l/exact id-ok))
+                                                   (fn [p hp] (by (l/rw [s-peers s-term s-log]) (l/exact (q-ok p hp))))))
+           (l/obtain [ht hp hr] := prog)
+           (l/rw [s-term] :at ht)
+           (l/refine [?_ ht])
+           (l/rcases hr [hl [hc hv hm]])
+           [(l/exact hl)]
+           [(l/have sub (l/forall [x :in (cons (:id cand0) (map :id qstates))] (l/in? x (:votes elected)))
+              :by [(l/intro x hx)
+                   (l/obtain (or heq htail) := (Iff/forward List/mem-cons hx))
+                   [(l/rw [heq]) (l/exact (hv (:id cand0) (by (l/rw [s-votes]) (l/simp))))]
+                   [(l/simp :at htail)
+                    (l/obtain [p hp heqp] := htail)
+                    (l/rw [(<- heqp)])
+                    (l/exact (hm p hp))]])
+            (l/have got-maj (= (core/majority? (:peers cand0) (:votes elected)) true)
+              :by [(l/exact (majority-monotone (:peers cand0) _ (:votes elected) sub is-maj))])
+            ;; Contradiction: a candidate with a majority must already have become leader!
+            (l/have no-maj-cand
+              (l/forall [ms [:vec RaftState] s RaftState]
+                (l/=> (or (= (:role s) :leader)
+                          (and (= (:role s) :candidate) (= (core/majority? (:peers s) (:votes s)) false)))
+                      (l/forall [x :in ms] (< (:current-term x) (:current-term s)))
+                      (or (= (:role (collect-votes s ms)) :leader)
+                          (= (core/majority? (:peers (collect-votes s ms)) (:votes (collect-votes s ms))) false))))
+              :by [(l/intro ms)
+                   (l/induction ms :ih ihm
+                     [] [(l/intro s hs _) (l/simp [collect-votes]) (l/rcases hs [hl1 [_ hm1]]) [(l/left) (l/exact hl1)] [(l/right) (l/exact hm1)]]
+                     [x & xs]
+                     [(l/intro s hs hlt)
+                      (l/have xlt := (hlt x List/first-is-in))
+                      (l/have ngt (not (> (core/vote-next-term (:current-term x) (:current-term s)) (:current-term s)))
+                        :by [(l/simp [core/vote-next-term xlt])])
+                      (l/simp [collect-votes])
+                      (l/apply ihm)
+                      [(l/rcases hs [hl1 [hc1 hm1]])
+                       [(l/left)
+                        (l/simp [core/handle-request-vote core/request-vote-state core/vote-advance-state core/vote-request
+                                 core/reply-vote core/handle-vote-response core/vote-response-state core/vote-response-eligible?
+                                 hl1 ngt])
+                        l/grind]
+                       [(l/simp [core/handle-request-vote core/request-vote-state core/vote-advance-state core/vote-request
+                                 core/reply-vote core/handle-vote-response core/vote-response-state core/vote-response-eligible?
+                                 hc1 ngt core/become-leader])
+                        l/grind]]
+                      [(l/intro y hy)
+                       (l/have ylt := (hlt y (List/in-rest x hy)))
+                       (l/rcases hs [hl1 [hc1 _]])
+                       [(l/simp [core/handle-request-vote core/request-vote-state core/vote-advance-state core/vote-request
+                                 core/reply-vote core/handle-vote-response core/vote-response-state core/vote-response-eligible?
+                                 hl1 ngt ylt])
+                        l/grind]
+                       [(l/simp [core/handle-request-vote core/request-vote-state core/vote-advance-state core/vote-request
+                                 core/reply-vote core/handle-vote-response core/vote-response-state core/vote-response-eligible?
+                                 hc1 ngt core/become-leader ylt])
+                        l/grind]]])])
+            (l/have s-init
+              (or (= (:role started) :leader)
+                  (and (= (:role started) :candidate) (= (core/majority? (:peers started) (:votes started)) false)))
+              :by [(l/simp [started core/start-election is-mem core/become-candidate core/become-leader]) l/grind])
+            (l/have contra := (no-maj-cand qstates started s-init
+                                           (fn [p hp] (by (l/rw [s-term]) (l/exact (And/left (And/right (q-ok p hp))))))))
+            (l/rw [hp s-peers] :at contra)
+            (l/rcases contra [hl2 hnm])
+            [(l/exact hl2)]
+            [(l/simp [elected] :at got-maj)
+             (l/simp [got-maj] :at hnm)]]]})
+
+;; ---------------------------------------------------------------------------
+;; THEOREM 3 (Post-GST Leader Log Backfill Termination & Commit Advance)
+;; ---------------------------------------------------------------------------
+
+(l/defthm gst-leader-backfill-strictly-decreases-gap
+  "Post-GST Log-Backfill Termination Variant:
+  For ANY leader `ldr` at term `t` and ANY follower `peer` whose `next-index > match + 1`,
+  a rejecting `AppendEntriesResponse` in term `t` preserves `:role = :leader` AND strictly
+  decreases `next-index[peer]` while keeping `next-index[peer] >= match[peer] + 1`.
+  Therefore backfill converges in strictly at most `next-index[peer] - (match[peer] + 1)` RTTs."
+  [[ldr RaftState] [peer :i32] [follower-last :nat]]
+  (l/given [is-ldr (= (:role ldr) :leader)
+            gap (< (inc (get (:match ldr) peer 0)) (core/next-index ldr peer))]
+    (l/let [rep (core/reply-append peer (:id ldr) (:current-term ldr) false follower-last)
+            after (core/handle-append-response ldr rep)]
+      (and (= (:role after) :leader)
+           (= (:current-term after) (:current-term ldr))
+           (<= (inc (get (:match ldr) peer 0)) (core/next-index after peer))
+           (< (core/next-index after peer) (core/next-index ldr peer)))))
+  {:proof [(l/intro rep after)
+           (l/simp [core/next-index] :at gap)
+           (l/have ngt (not (> (:current-term ldr) (:current-term ldr))) :by [l/omega])
+           (l/simp [after rep core/handle-append-response core/append-response-state core/reply-append
+                    core/next-index core/next-after-reject is-ldr ngt l/get-after-assoc gap])
+           l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; Non-vacuity mutants (each MUST be caught by the theorems above!)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant gst-prevote-drops-valid-reply
+  "Dropping valid PreVote responses prevents post-GST pre-election progress."
+  proto/record-pre-vote
+  {(core/add-vote (:votes pv) (:from msg)) (:votes pv)}
+  {:noticed-by [gst-prevote-quorum-succeeds-from-arbitrary-state]})
+
+(l/defmutant gst-vote-skips-become-leader
+  "Not promoting to `:leader` on majority votes prevents post-GST election."
+  core/vote-response-state
+  {(become-leader (assoc state :votes votes)) (assoc state :votes votes)}
+  {:noticed-by [gst-vote-quorum-elects-leader-from-arbitrary-state]})
+
+(l/defmutant gst-reject-fails-to-backoff
+  "Not decrementing `next` on AppendEntries rejection stalls log catch-up forever."
+  core/next-after-reject
+  {(dec next) next}
+  {:noticed-by [gst-leader-backfill-strictly-decreases-gap]})

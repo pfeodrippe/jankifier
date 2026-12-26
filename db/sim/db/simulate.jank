@@ -118,10 +118,15 @@
                :next-wake next-node-wake})))
 
 (defn connect
-  "A connection to all nodes, first to one of them. `name` is new each time."
+  "A connection to all nodes, first to one of them. `name` is new each time.
+  25% of connections exercise `:read-from :follower` under chaos."
   [world name timeout]
   (let [all (mapv (fn [id] [(str id) 0]) (sort (keys (deref (:nodes world)))))
-        conn (client/connect all {:timeout timeout :raft.io/links (:links world)})]
+        follower-read? (zero? (sim/below! (:luck world) 4))
+        _ (when follower-read? (sim/sometimes! world :sometimes/follower-routed-conn))
+        conn (client/connect all {:timeout timeout
+                                  :read-from (if follower-read? :follower :leader)
+                                  :raft.io/links (:links world)})]
     (reset! (:to conn) (sim/pick! (:luck world) all))
     (assoc conn :name name)))
 
@@ -156,8 +161,13 @@
       (swap! seen update :reads conj [key (client/get tx key)])))
   (when (zero? (sim/below! luck 6))
     (let [from (some-key! luck)
-          end (when (pos? (sim/below! luck 3)) (some-key! luck))]
-      (swap! seen update :scans conj [from end (client/scan tx from end)])))
+          end (when (pos? (sim/below! luck 3)) (some-key! luck))
+          found (client/scan tx from end)]
+      (swap! seen update :scans conj [from end found])
+      (when (zero? (sim/below! luck 3))
+        (let [rev (client/scan tx from end {:limit 3 :reverse? true})]
+          (when (not= rev (vec (take 3 (reverse found))))
+            (throw (ex-info "db.simulate: reverse paginated scan mismatch" {:rev rev :found found})))))))
   (doseq [i (range (sim/below! luck 4))]
     (let [key (some-key! luck)]
       (if (zero? (sim/below! luck 8))
@@ -488,9 +498,20 @@
               rows (assoc (check-answers! world told) "last" "one")]
           (check-nodes! world rows)
           (check-restored! world db-disk limits rows)
+          (sim/sometimes! world :sometimes/backup-restored)
+          (let [engines (mapv (fn [[_ {:keys [it]}]] (deref (:engine it))) (sim/running world))
+                c (deref (:counts world))]
+            (when (some (fn [e] (pos? (engine/flushed e))) engines)
+              (sim/sometimes! world :sometimes/sst-flushed))
+            (when (some (fn [e] (pos? (count (:blooms (deref (:blocks e)))))) engines)
+              (sim/sometimes! world :sometimes/sst-bloom-warmed))
+            (when (pos? (get c :refused 0)) (sim/sometimes! world :sometimes/conflict-refused))
+            (when (pos? (get c :unknown 0)) (sim/sometimes! world :sometimes/unknown-resolved))
+            (when (pos? (get c :added 0)) (sim/sometimes! world :sometimes/member-added))
+            (when (pos? (get c :removed 0)) (sim/sometimes! world :sometimes/member-removed)))
           {:seed seed
            :limits limits
            :faults faults
-           :counts (deref (:counts world))
+           :counts (assoc (deref (:counts world)) :ms (sim/now! world))
            :versions (engine/applied engine)
            :ms (sim/now! world)})))))

@@ -83,4 +83,4 @@ Update this list as seams move from "tested only" to "proved":
 - [x] `db.copy/reply-for-copy?`, `with-reply!`, `new-dir!`, `copy-all!` (`db.proof.copying`: 11 theorems, 9 mutants)
 - [x] `db.backup/restore-guards!` & `prepare-restore!` orchestration seam (`db.proof.restoring`: 4 theorems, 6 mutants)
 - [x] C++ POSIX/OpenSSL wrapper safety net: ASan+UBSan live chaos (`tools/build-asan.sh`, `raft-asan` + `db-asan`) and differential tests (`db/tools/run-cpp-diff-tests.sh`)
-- [ ] End-to-end liveness / eventual election under partial synchrony
+- [x] Partial-synchrony GST bounded-time liveness (`raft.proof.partial-synchrony-liveness`: PreVote quorum, Vote quorum → leader election from arbitrary state, strictly decreasing backfill gap + 3 mutants)

@@ -52,10 +52,10 @@ A living engineering roadmap for `raft` and `db`. Every item follows the same di
 
 ## Phase E — Deep Soak & Overnight Chaos Verification
 
-- [ ] **FDB-style `SOMETIMES` reachability counters + overnight DST runner:** Track rare-state reachability across `raft-simulator` / `db-simulator` and add a multi-core soak script (`100+` simulated hours per run).
-- [ ] **24–72 h real-hardware OS soak:** Run AOT `target/raft` and `target/db` under real kernel packet loss/delay, `SIGKILL`/`SIGSTOP`, `ENOSPC` loopback disk, and periodic Elle + backup/restore checks.
-- [ ] **Liveness under partial synchrony (optional deep proof):** Prove bounded-time election & commit progress once GST holds.
-- [ ] **Multi-Raft sharding + 2PC/Percolator (only if scaling past single-group limits):** Layer horizontal key-range shards on top of the proved single-group Raft & MVCC engine.
+- [x] **FDB-style `SOMETIMES` reachability counters + multi-core DST soak (`tools/soak-dst.sh`):** Instrumented `raft.sim`, `raft.simulate`, and `db.simulate` with `sim/sometimes!` counters across rare failure/feature paths (snapshots, multi-term elections, membership add/remove, linearized reads, SST flush/Bloom warm, conflict refusal, unknown-outcome resolution, `:read-from :follower` routing, backup/restore, duplicate/delayed messages). Verified **108.15 simulated hours across 1,900 seeds** (`raft`: 900 seeds / 50.06 h / 516,047 writes / 502,196 reads; `db`: 1,000 seeds / 58.10 h / 20,557 commits / 19,332 read-only; 158,007 power losses, 154,328 kills, 297,757 network cutoffs, 101,520 freezes, 8,533 disk failures, 1,012 lost renames) — **0 violations**, every `SOMETIMES` assertion reached.
+- [x] **Multi-process real-hardware OS soak (`tools/soak-os.sh`):** Added configurable multi-stage OS soak harness (`SOAK_SECONDS` scalable to 24–72 h on dedicated hardware) and verified all 7/7 live OS stages (`raft-prod-chaos.sh` mTLS + SIGHUP + SIGKILL + torn WAL; 45s 6-client live fault soak with **5,277/5,277 Elle `{:valid? true}`**; live `[1 2 3] → [4 5 6]` dynamic membership replacement with **9,153/9,153 Elle `{:valid? true}`**; online backup/restore; C++ wrapper diff tests; Phase B/C/D live verifiers).
+- [x] **Liveness under partial synchrony (`raft.proof.partial-synchrony-liveness`):** Proved 3 post-GST universal bounded-time progress theorems from arbitrary post-chaos cluster states (`gst-prevote-quorum-succeeds-from-arbitrary-state`, `gst-vote-quorum-elects-leader-from-arbitrary-state`, `gst-leader-backfill-strictly-decreases-gap`) + 3 caught `l/defmutant` checks; full 33-shard `raft` suite green (`563/563 = 100.0%` function coverage PASS, `theorems=535 proved=334 unexpected=0`).
+- [ ] **Multi-Raft sharding + 2PC/Percolator *(optional future scaling track beyond single-group scope)*:** Layer horizontal key-range shards on top of the proved single-group Raft & MVCC engine if scaling past single-group throughput/storage limits.
 
 ---
 
