@@ -84,3 +84,10 @@ Update this list as seams move from "tested only" to "proved":
 - [x] `db.backup/restore-guards!` & `prepare-restore!` orchestration seam (`db.proof.restoring`: 4 theorems, 6 mutants)
 - [x] C++ POSIX/OpenSSL wrapper safety net: ASan+UBSan live chaos (`tools/build-asan.sh`, `raft-asan` + `db-asan`) and differential tests (`db/tools/run-cpp-diff-tests.sh`)
 - [x] Partial-synchrony GST bounded-time liveness (`raft.proof.partial-synchrony-liveness`: PreVote quorum, Vote quorum → leader election from arbitrary state, strictly decreasing backfill gap + 3 mutants)
+
+---
+
+## 7. Related Technical Analyses
+
+- [RAFT_COMPARISON.md](RAFT_COMPARISON.md) — Cross-implementation audit comparing `jankifier` (`raft/` + `db/`) against `etcd-io/raft`, `hashicorp/raft`, `tikv/raft-rs`, `databendlabs/openraft`, and `baidu/braft` (unintentional seam bugs vs. deliberate production tradeoffs).
+- [PROVED_PERFORMANCE.md](PROVED_PERFORMANCE.md) — Catalog of proved worst-case space, WAL, RTT, and Bloom-filter bounds over real `.jank` code plus an evaluation of where lower-level modelling (`d2_raft_certs`, `llvm_validation_run`, `mem_safety_run`, `isa_full_run`) is and isn't needed.

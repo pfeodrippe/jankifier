@@ -1,13 +1,21 @@
 (ns raft.proof.perf-bounds
-  "What PreVote and ReadIndex may not write, and jank2lean translator checks:
+  "Proved resource & performance bounds over real production Raft code:
   - Zero-WAL ReadIndex & PreVote bounds: ReadIndex and PreVote produce zero log
-    appends and zero WAL records (read-index-and-prevote-zero-writes).
+    appends and zero WAL records (`read-index-and-prevote-zero-writes`).
+  - LZ4 envelope worst-case wire-size bound: framed payload size never exceeds
+    `raw-len + 9` bytes, and is strictly smaller whenever compression fires
+    (`lz4-envelope-space-bound` + mutant).
+  - Bounded client redirect RTTs: `raft.rpc/next-redirect-hop` enforces a hard
+    `max-hops` ceiling and strictly increments hop count on every follow
+    (`rpc-redirect-hops-strictly-bounded` + mutant).
   - Translator & stdlib checks: exercises `->` identifiers, `matches` binder,
     raw `4294967296` Nat literal in `omega`, `l/grind`, and `jank2lean.stdlib`."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [jank2lean.stdlib :as std]
             [raft.core :as core]
+            [raft.lz4 :as lz4]
             [raft.protocol :as proto]
+            [raft.rpc :as rpc]
             [raft.proof.model :refer [Entry Message RaftState VoteResult]]
             [lean.and :as And]
             [lean.bool :as Bool]
@@ -24,12 +32,22 @@
    [:read-index :i64]
    [:term :nat]])
 
+(l/defstruct-model RedirectHop
+  [[:follow :bool]
+   [:target :i32]
+   [:hops :nat]])
+
 (l/defschema raft.protocol/reply-pre-vote [[from :i32] [to :i32] [term :nat] [granted :bool]] Message)
 (l/defschema raft.protocol/pre-vote-grant-condition? [[state RaftState] [msg Message]] :bool)
 (l/defschema raft.protocol/handle-pre-vote [[state RaftState] [msg Message]] VoteResult)
 (l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
 (l/defschema raft.protocol/read-index-ready? [[state RaftState]] :bool)
 (l/defschema raft.protocol/confirm-read-index [[state RaftState] [acks [:vec :i32]]] ReadIndexResult)
+(l/defschema raft.lz4/header-size [] :i64)
+(l/defschema raft.lz4/min-compress-bytes [] :i64)
+(l/defschema raft.lz4/max-uncompressed-bytes [] :i64)
+(l/defschema raft.lz4/should-compress? [[enabled? :bool] [raw-len :i64] [comp-len :i64]] :bool)
+(l/defschema raft.rpc/next-redirect-hop [[cur-target :i32] [leader-hint :i32] [peers [:vec :i32]] [hops :nat] [max-hops :nat]] RedirectHop)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Translator ergonomics & reusable stdlib self-test (no workarounds!).
@@ -67,3 +85,61 @@
        (l/same-fields (:state (proto/handle-pre-vote s msg)) s
          [:log :current-term :voted-for])
        (= (:term (proto/confirm-read-index s acks)) (:current-term s))))
+
+;; ---------------------------------------------------------------------------
+;; LZ4 worst-case wire-size bound (O(1) <= 9 bytes overhead; strict shrink on hit)
+;; ---------------------------------------------------------------------------
+
+(l/defthm lz4-envelope-space-bound
+  "Wire-size complexity bound over real `raft.lz4`: for ANY payload size `raw-len >= 0`
+  and compressor output `comp-len`, the emitted envelope size never exceeds `raw-len + 9`
+  bytes (`header-size = 9`), and is strictly `< raw-len + 9` whenever compression fires."
+  [[enabled? :bool] [raw-len :i64] [comp-len :i64]]
+  (l/given [nonneg (<= 0 raw-len)]
+    (let [wire-len (if (lz4/should-compress? enabled? raw-len comp-len)
+                     (+' (lz4/header-size) comp-len)
+                     (+' (lz4/header-size) raw-len))]
+      (and (<= wire-len (+' 9 raw-len))
+           (l/=> (= (lz4/should-compress? enabled? raw-len comp-len) true)
+                 (< wire-len (+' 9 raw-len))))))
+  {:proof [(l/unfold lz4/should-compress? lz4/header-size
+                     lz4/min-compress-bytes lz4/max-uncompressed-bytes)
+           l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Client redirect RTT bound (O(max-hops) worst-case redirect chain)
+;; ---------------------------------------------------------------------------
+
+(l/defthm rpc-redirect-hops-strictly-bounded
+  "Network-RTT complexity bound over real `raft.rpc/next-redirect-hop`:
+  1. Once `hops >= max-hops`, redirection terminates (`:follow = false`).
+  2. Whenever `:follow = true`, `:hops` strictly advances to `hops + 1 <= max-hops`
+     and `:target` changes (`not= target cur-target`), guaranteeing termination in
+     at most `max-hops` RTTs."
+  [[cur-target :i32] [leader-hint :i32] [peers [:vec :i32]] [hops :nat] [max-hops :nat]]
+  (let [res (rpc/next-redirect-hop cur-target leader-hint peers hops max-hops)]
+    (and (l/=> (<= max-hops hops)
+               (and (= (:follow res) false)
+                    (= (:hops res) hops)))
+         (l/=> (= (:follow res) true)
+               (and (= (:hops res) (+ hops 1))
+                    (<= (:hops res) max-hops)
+                    (not= (:target res) cur-target)))))
+  {:proof [(l/unfold rpc/next-redirect-hop)
+           l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Non-vacuity mutants (each MUST be caught!)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant lz4-allows-expansion-mutant
+  "Removing the `< comp-len raw-len` check breaks the `<= raw-len + 9` wire-size bound."
+  lz4/should-compress?
+  {(< comp-len raw-len) (<= comp-len (+' raw-len 100))}
+  {:noticed-by [lz4-envelope-space-bound]})
+
+(l/defmutant rpc-redirect-forgets-hop-increment
+  "Failing to increment `hops` allows infinite redirect RTTs."
+  rpc/next-redirect-hop
+  {(+ hops 1) hops}
+  {:noticed-by [rpc-redirect-hops-strictly-bounded]})
