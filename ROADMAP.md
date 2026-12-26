@@ -57,3 +57,18 @@ A living engineering roadmap for `raft` and `db`. Every item follows the same di
 - [ ] **24–72 h real-hardware OS soak:** Run AOT `target/raft` and `target/db` under real kernel packet loss/delay, `SIGKILL`/`SIGSTOP`, `ENOSPC` loopback disk, and periodic Elle + backup/restore checks.
 - [ ] **Liveness under partial synchrony (optional deep proof):** Prove bounded-time election & commit progress once GST holds.
 - [ ] **Multi-Raft sharding + 2PC/Percolator (only if scaling past single-group limits):** Layer horizontal key-range shards on top of the proved single-group Raft & MVCC engine.
+
+---
+
+## Phase F — Specular & Determinismo Runs (`raft` & `db`)
+
+- [ ] **Specular run (both `raft` and `db`):** Run Specular verification via subagents (same workflow used for the `specular-*` projects).
+- [ ] **Determinismo run (both `raft` and `db`):** Run full `determinismo` deterministic fault-injection verification against both `raft` and `db`.
+
+---
+
+## Phase G — Research & Future Directions (To Consider)
+
+- [ ] **Cross-implementation Raft audit:** Have we learnt something about Raft that other implementations should also take into account and usually don't? Check widely used real-world Raft implementations (e.g., `etcd/raft`, `hashicorp/raft`, `tikv/raft-rs`, `openraft`, `braft`) to see whether they had the same issues we found or don't respect theorems we proved for our own — and if so, whether there is a good reason/tradeoff for it.
+- [ ] **Proved performance:** Explore formally proving worst-case / amortized performance bounds (time, memory, frame/log bounds, write amplification) over the same jank code.
+  - [ ] Evaluate whether lower-level modelling (e.g., LLVM IR / assembly / memory & cache model) is needed for proved performance or closing compiler/runtime TCB gaps.

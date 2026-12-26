@@ -17,8 +17,8 @@
       - [x] https://github.com/weavejester/hiccup
       - [x] https://github.com/clj-commons/aleph
     - [ ] finish current optimizations
-      - [ ] current refactor
-      - [ ] simulation
+      - [x] current refactor
+      - [x] simulation
       - [ ] specular run
       - [ ] determinismo run
       - [ ] have we learnt something about raft that other implementations should also take into account and they usually don't ? let's check real used projects with raft implementations to compare to see if they had the same issue (or if they don't respect some theorem we implemented for our own and if there is a good reason for that)
