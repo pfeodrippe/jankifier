@@ -1,0 +1,97 @@
+(ns functions-that-read-atoms
+  "Functions that read atoms, given to map, mapv and the like. jank calls them when somebody
+  reads the result, if that is a lazy sequence, and the atoms may have changed by then. A model
+  that called them at once, or in the first world, would prove what isn't so. So each case here
+  is as in jank, or it is refused."
+  (:require [jank2lean :as l]
+            [jank2lean.runtime :as rt]))
+
+(def table (atom {}))
+(l/defschema table [] [:map :i32 :i32])
+
+(defn fill! [] (reset! table {1 5, 2 7}) nil)
+(l/defschema fill! [] :nil)
+
+(defn looked-up [k] (get (deref table) k -1))
+(l/defschema looked-up [[k :i32]] :i32)
+
+(defn known? [k] (contains? (deref table) k))
+(l/defschema known? [[k :i32]] :bool)
+
+(defn add-looked-up [sum k] (+ sum (looked-up k)))
+(l/defschema add-looked-up [[sum :i32] [k :i32]] :i32)
+
+(defn call-it [f x] (f x))
+(l/defschema call-it [[f [:fn :i32 :i32]] [x :i32]] :i32)
+
+(defmacro defcase
+  "The function `nm` fills the table, then does `forms`, which give a `type`."
+  [nm type forms]
+  `(do (defn ~nm [] (fill!) ~@forms)
+       ;; Proofs know a function by its source, and this one is in no file.
+       (rt/register-macro-def! ~(str *ns* "/" nm) ~(pr-str `(~'defn ~nm [] (fill!) ~@forms)))
+       (l/defschema ~nm [] ~type)))
+
+(defmacro defsame
+  "The theorem `nm-is-as-in-jank`: `forms` give in the model what they give in jank."
+  [nm type & forms]
+  (let [v (eval `(do (fill!) ~@forms))]
+    `(do (defcase ~nm ~type ~forms)
+         (l/defthm ~(symbol (str (name nm) "-is-as-in-jank")) []
+           (~'= (~nm) ~(if (sequential? v) (vec v) v))
+           {:proof [(l/first-of [l/decide-kernel] [(l/simp [~nm])])]}))))
+
+(defmacro defrefused
+  "The theorem `nm-is-refused`: `forms` have no model."
+  [nm type & forms]
+  `(do (defcase ~nm ~type ~forms)
+       (l/defthm ~(symbol (str (name nm) "-is-refused")) []
+         (~'= (~nm) (~nm))
+         {:expect :soundness :proof [(l/simp)]})))
+
+;; ---- called at once --------------------------------------------------------------------
+
+(defsame mapv-by-name [:vec :i32] (mapv looked-up [1 2 9]))
+(defsame mapv-and-a-write-later [:vec :i32]
+  (let [found (mapv looked-up [1 2 9])] (reset! table {}) found))
+(defsame reduce-by-name :i32 (reduce add-looked-up 0 [1 2]))
+(defsame every-by-name :bool (every? known? [1 2]))
+(defsame some-by-name :bool (boolean (some known? [9 2])))
+
+;; ---- given on by name -------------------------------------------------------------------
+
+(defrefused map-by-name [:vec :i32] (vec (map looked-up [1 2 9])))
+(defrefused filter-by-name [:vec :i32] (vec (filter known? [1 2 9])))
+(defrefused to-a-function-that-calls-it :i32 (call-it looked-up 1))
+(defrefused by-another-name :i32 (let [f looked-up] (f 1)))
+
+;; ---- lazy sequences ---------------------------------------------------------------------
+
+(defsame map-read-at-once [:vec :i32] (vec (map (fn [k] (get (deref table) k -1)) [1 2 9])))
+(defsame map-counted-at-once :nat
+  (count (distinct (concat [1] (map (fn [k] (get (deref table) k -1)) [1 2])))))
+(defsame a-table-that-was-read-before [:vec :i32]
+  (let [t (deref table)
+        found (map (fn [k] (get t k -1)) [1 2])]
+    (reset! table {})
+    (vec found)))
+(defrefused map-read-after-a-write [:vec :i32]
+  (let [found (map (fn [k] (get (deref table) k -1)) [1 2])]
+    (reset! table {})
+    (vec found)))
+(defrefused filter-read-after-a-write [:vec :i32]
+  (let [found (filter (fn [k] (contains? (deref table) k)) [1 2 9])]
+    (reset! table {})
+    (vec found)))
+(defrefused keep-read-after-a-write [:vec :i32]
+  (let [found (keep (fn [k] (get (deref table) k)) [1 2])]
+    (reset! table {})
+    (vec found)))
+(defrefused map-with-a-named-function [:vec :i32]
+  (let [f (fn [k] (get (deref table) k -1))
+        found (map f [1 2])]
+    (reset! table {})
+    (vec found)))
+(defrefused map-while-somebody-writes [:vec :i32]
+  (mapv (fn [x] (reset! table {}) x) (map (fn [k] (get (deref table) k -1)) [1 2])))
+(defrefused map-that-is-given-back [:vec :i32] (map (fn [k] (get (deref table) k -1)) [1 2]))

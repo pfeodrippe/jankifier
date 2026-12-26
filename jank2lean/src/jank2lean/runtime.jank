@@ -2470,6 +2470,15 @@
     (do (unsupported! (str "soundness: " f " as a function, where the types of its arguments aren't known"))
         nil)))
 
+(defn no-state-as-value!
+  "The model function `key` is given as a value. One that reads or changes atoms can't be: its
+  Lean name without the state is what it gives in the first world, whatever was written since."
+  [key env]
+  (when (contains? (or (:stateful-keys env) #{}) key)
+    (unsupported! (str "soundness: " key " reads or changes atoms, and is given as a value to what"
+                       " doesn't call it at once. mapv, reduce, some and every? do; map and filter"
+                       " call it later, when the atoms may have changed"))))
+
 (defn model-fn-value->lean
   "A model function or defspec named as a value, e.g. chain-step in
   (reduce chain-step init xs): its Lean name at the arity it is used with."
@@ -2481,6 +2490,7 @@
             arities (get (:fn-arities env) key)]
         (when (and arities arity
                    (not (contains? (or (:dynamic-keys env) #{}) key)))
+          (no-state-as-value! key env)
           (get arities arity))))))
 
 (declare form-mentions?)
@@ -5795,7 +5805,7 @@
         args (:args h)]
     (if (= op "atom")
       (let [v (first args)
-            wanted (:expect env)
+            wanted (or (:expect env) (:ret env))
             maybe? (option-type? wanted)
             vt (or (ref-value-type (if maybe? (option-inner wanted) wanted))
                    (ir-type v env)
@@ -8800,6 +8810,7 @@
            (or (when (and key (contains? (:names env) key))
                  (when (contains? (or (:except-result-keys env) #{}) key)
                    (unsupported! (str unbound-throw-msg key)))
+                 (no-state-as-value! key env)
                  (get (:names env) key))
                (when q (known-fn->lean (ir-last-name q)))
                (when-let [literal (and (seq param-types) (every? some? param-types)
@@ -12036,7 +12047,9 @@
             (cond
               dyn? (str "(" dyn ")." dyn-field)
               field (ir-state-field-ref field env)
-              :else (maybe-wrap-some (ir-global-name (get e "qualified_name") env) e env)))
+              :else (do
+                      (no-state-as-value! k env)
+                      (maybe-wrap-some (ir-global-name (get e "qualified_name") env) e env))))
 
         (or (= kind "primitive_literal") (= kind "cpp_literal"))
           ;; Constant collections ([] {} [1 2]) take the expected type.
@@ -12672,6 +12685,108 @@
           (join-str " → " (concat (map schema/paren-type takes) [ret])))
      ret]))
 
+;; ---------------------------------------------------------------------------
+;; What a lazy sequence reads. (map f xs) calls f when somebody reads the result. The model calls
+;; it at once, which is the same if f reads no atom, or the result is read at once.
+;; ---------------------------------------------------------------------------
+
+(def calls-f-late
+  "They give a lazy sequence, and call their function when it is read."
+  #{"map" "filter" "remove" "keep" "keep-indexed" "map-indexed" "mapcat" "take-while" "drop-while"
+    "partition-by" "iterate" "repeatedly" "reductions" "tree-seq"})
+
+(def as-late-as-its-arguments
+  "What they give is read later if it is, and so are their arguments."
+  #{"concat" "distinct" "dedupe" "take" "drop" "rest" "next" "seq" "cons" "interleave" "interpose"
+    "take-nth" "butlast" "drop-last" "cycle" "partition" "partition-all"})
+
+(def reads-at-once
+  "They read their arguments to the end, or as far as they ever will."
+  #{"vec" "set" "count" "sequence_length" "into" "reduce" "mapv" "filterv" "sort" "sort-by" "reverse" "last" "first"
+    "second" "nth" "every?" "not-every?" "some" "not-any?" "empty?" "not-empty" "apply" "join" "max"
+    "min" "=" "not=" "frequencies" "zipmap"})
+
+(defn ir-reads-atoms?
+  "Whether running `e` reads or changes atoms. `readers` are the locals that hold functions
+  which do."
+  [e env readers]
+  (cond
+    (sequential? e) (boolean (some (fn [x] (ir-reads-atoms? x env readers)) e))
+    (not (map? e)) false
+    (= (get e "kind") "local_reference") (contains? readers (name (get e "name")))
+    (or (ir-heap-op e env) (ir-global-target e env) (ir-stateful-call-key e env) (ir-state-fn-call-info e env)
+        (ir-stateful-var-value? e env) (ir-global-atom-arg? e env))
+      true
+    :else (boolean (some (fn [k] (when-not (ir-skip-key? k) (ir-reads-atoms? (get e k) env readers)))
+                         (keys e)))))
+
+(declare ir-refuse-late-reads!)
+
+(defn ir-readers-of-let
+  "The locals that hold functions which read atoms, after the bindings `pairs`, where `readers`
+  did before. No binding may keep a lazy sequence that reads them."
+  [pairs env readers]
+  (loop [left (seq pairs) known readers]
+    (if (nil? left)
+      known
+      (let [[n v] (first left)
+            holds-one? (and (map? v)
+                            (contains? #{"function" "local_reference" "var_deref"} (get v "kind"))
+                            (ir-reads-atoms? v env known)
+                            (not (ir-global-atom-arg? v env)))]
+        (ir-refuse-late-reads! v env false known)
+        (recur (next left) (if holds-one? (conj known (name n)) (disj known (name n))))))))
+
+(defn ir-read-at-once?
+  "Whether a call of `op`, whose result is read at once if `now?`, reads its argument number `i`
+  before anything is written: no other argument is a function that might write."
+  [op args i env now? readers]
+  (cond
+    (contains? reads-at-once op)
+      (every? (fn [j] (or (= i j) (not (ir-reads-atoms? (nth args j) env readers)))) (range (count args)))
+    (or (contains? calls-f-late op) (contains? as-late-as-its-arguments op)) now?
+    :else false))
+
+(defn ir-parts-with-time
+  "The parts of `e`, each with whether it is read at once, if `e` is read at once or not (`now?`)."
+  [e env now? readers]
+  (let [kind (get e "kind")
+        all-late (fn [xs] (mapv (fn [x] [x false]) xs))]
+    (cond
+      (contains? #{"call" "cpp_call"} kind)
+        (let [source (get e "source")
+              q (or (get source "qualified_name") (get source "value_form"))
+              op (when q (ir-last-name q))
+              args (ir-expand-args (get e "args"))]
+          (into (all-late (if (= (get source "kind") "var_deref") [] [source]))
+                (map-indexed (fn [i x] [x (ir-read-at-once? op args i env now? readers)]) args)))
+      (= kind "if_") [[(get e "condition") true] [(get e "then") now?] [(get e "else") now?]]
+      (= kind "do_")
+        (let [body (vec (get e "body"))]
+          (if (empty? body) [] (conj (all-late (pop body)) [(peek body) now?])))
+      :else (all-late (map (fn [k] (get e k)) (remove ir-skip-key? (keys e)))))))
+
+(defn ir-refuse-late-reads!
+  "Refuse a lazy sequence in `e` whose function reads atoms, unless it is read where it is made.
+  `now?` says whether what `e` gives is read at once, before anything is written."
+  [e env now? readers]
+  (cond
+    (sequential? e) (run! (fn [x] (ir-refuse-late-reads! x env false readers)) e)
+    (not (map? e)) nil
+    (= (get e "kind") "let")
+      (let [found (ir-readers-of-let (get e "pairs") env readers)
+            body-now? (if (= (get e "loop_kind") "loop_with_recur") false now?)]
+        (ir-refuse-late-reads! (get e "body") env body-now? found))
+    :else
+      (let [op (when (contains? #{"call" "cpp_call"} (get e "kind")) (ir-call-op e))]
+        (when (and (contains? calls-f-late op) (not now?)
+                   (ir-reads-atoms? (first (ir-expand-args (get e "args"))) env readers))
+          (unsupported! (str "soundness: the function given to " op " reads or changes atoms, and " op
+                             " calls it when its result is read, which may be after they changed."
+                             " Use mapv or reduce, or read the result at once: (vec (" op " …))")))
+        (run! (fn [part] (ir-refuse-late-reads! (first part) env (second part) readers))
+              (ir-parts-with-time e env now? readers)))))
+
 (defn ir-def->lean [key src ir env]
   (let [form (expand-in-ns (read-string src) (:ns env))
         source-value (last form)
@@ -12684,6 +12799,8 @@
         base-name (get (:names env) key (lean-name key))
         state-param (str "(" (:state-var env) " : JankState) ")
         state-ret (fn [ret] (if stateful? (str ret " × JankState") ret))]
+    (when (and stateful? (not (contains? (deref unknown-fns) key)))
+      (ir-refuse-late-reads! ir-value env false #{}))
     (cond
       ;; Lean has it already.
       (get (deref lean-fns) key)
@@ -16443,6 +16560,13 @@
        "  rcases key xs ([], w) hy with h | h\n"
        "  · simp at h\n"
        "  · exact h\n\n"
+       "/-- The model's mapv of a function that only reads the world is a map over xs. -/\n"
+       "theorem jank_mapv_reads {σ α β : Type} (f : σ → α → β × σ) (xs : List α) (acc : List β × σ) :\n"
+       "    List.foldl (fun a x => (a.1 ++ [(f a.2 x).1], a.2)) acc xs\n"
+       "      = (acc.1 ++ xs.map (fun x => (f acc.2 x).1), acc.2) := by\n"
+       "  induction xs generalizing acc with\n"
+       "  | nil => simp\n"
+       "  | cons x xs ih => simp [List.foldl, ih]\n\n"
        "/-- The model's mapv of a function that threads the world: each element\n"
        "x of xs has R of it, from some world, in the result. -/\n"
        "theorem jank_mapv_preimage {σ α β : Type} (R : σ → α → β) (A : σ → α → σ)\n"
