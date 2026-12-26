@@ -242,6 +242,11 @@ One thing differs from jank: a count or a `:nat` can't go below 0 in a statement
 `(- (count xs) 1)` is 0 for an empty `xs`, where jank gives -1. Write `(- (l/int (count xs)) 1)`
 for jank's number. In your code, `-` is always jank's.
 
+Where a number can get past 2^31, mind `+` and `*`: jank wraps when both numbers fit in 32 bits
+and the result doesn't, so `(+ 2147483647 1)` is -2147483648. With `:i64` the model does the same.
+With `:nat` it goes on counting, and the result of a check says so under `:assumptions`. `inc`,
+`+'` and `*'` don't wrap there: use them for what counts up for ever.
+
 `test/same_as_jank.jank` does some 280 small calls, in code and in statements, and has Lean prove
 that the model gives the value that jank gives.
 
@@ -399,9 +404,12 @@ Each has a docstring: `(doc l/induction)`, or `C-c C-d C-d` in CIDER. An example
 | Fact | What it says |
 | --- | --- |
 | `l/get-after-assoc`, `l/get-after-dissoc` | what `(get (assoc m k v) j)` finds, and `(get (dissoc m k) j)` |
+| `l/assoc-again` | `(assoc (assoc m k a) k b)` is `(assoc m k b)` |
+| `l/count-after-assoc`, `l/count-after-dissoc` | how many values of a map pass a test after `(assoc m k v)` and `(dissoc m k)` |
 | `l/range-goes-up` | each number of `(range a b)` is less than those behind it |
 | `l/doseq-keeps`, `l/doseq-each`, `l/doseq-fold` | what holds before a `doseq` and is kept by each step holds after it; the same when a step may throw; the `doseq` as a `reduce` |
 | `l/mapv-keeps` | the same for `(mapv f xs)` where `f` changes something or throws |
+| `l/loop-keeps` | the same for a `loop`: what each step keeps, what holds at its end, and a number that goes down |
 | `(l/returned h)`, `(l/threw h)` | of a call with effects: what it gave, or threw, and the world after it |
 | `(l/gave h)`, `(l/failed h)` | of a call without effects that may throw: what it gave, or threw |
 

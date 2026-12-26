@@ -1,0 +1,211 @@
+(ns db.proof.requests
+  "Proofs about how a node of the database serves clients and manages cluster membership
+  (`db.requests`, `db.node`, `raft.rpc`):
+  1. `a-node-hears-each-client`: poll/wakeup completeness over plain and encrypted links.
+  2. `a-new-version-waits-for-the-next-question` + `earlier-read-ack-never-counts`:
+     `requests/begin!` registers a `:read-index` wait with `:seq = (inc (deref (:read-seq rpc)))`
+     (strictly newer than any earlier read-check), and `raft.rpc/add-read-ack` ignores every
+     ack from an earlier `:seq` or different `:term`.
+  3. `behind-node-cannot-be-promoted-or-remove-peers`: learners behind `:snapshot-index` are
+     never promoted (`peer-has-rows?` = false), behind leaders never remove peers
+     (`has-all-rows?` = false), and `node/has-rows-up-to` reports only `flushed` while behind."
+  (:require [db.engine :as engine]
+            [db.node :as node]
+            [db.proof.reading :as pg :refer [Engine State]]
+            [db.requests :as requests]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.core :as lean]
+            [lean.int32 :as Int32]
+            [raft.core :as core]
+            [raft.guests :as guests]
+            [raft.links :as links]
+            [raft.proof.link-schemas :as link-schemas :refer [LinksHandle TlsCtxPair]]
+            [raft.proof.links :as link-proofs]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.tls :as tls]))
+
+(l/defstruct-model Requests
+  [[:listener :i32]
+   [:req/links LinksHandle]
+   [:clients [:atom [:vec :i32]]]])
+(l/defstruct-model AskedNode [[:requests Requests]])
+
+(l/defschema requests/open-links [[node AskedNode]] [:vec :i32])
+
+(l/defthm a-node-hears-each-client
+  "The system wakes a node up for somebody new, if one more may come in, and for each client's
+  link, plain or encrypted, and for nothing else."
+  [[w :world] [node AskedNode] [fd :i32]]
+  (l/iff (l/in? fd (l/result w (requests/open-links node)))
+         (or (and (= fd (:listener (:requests node)))
+                  (= (l/result w (guests/room? (l/int fd))) true))
+             (l/exists [link :in (l/deref-in w (:clients (:requests node)))]
+               (= (l/result w (links/socket (:req/links (:requests node)) link)) fd))))
+  {:proof [(l/simp [requests/open-links guests/open-doors guests/room? link-schemas/the-sockets-of-link-list])]})
+
+(l/defmutant clients-are-not-waited-for
+  "A node hears what its clients say only when it looks anyway."
+  requests/open-links
+  {(links/sockets links (deref clients)) []}
+  {:noticed-by [a-node-hears-each-client]})
+
+;; ---------------------------------------------------------------------------
+;; Read-confirmation sequence pairing: begin! and add-read-ack
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model ReadWait
+  [[:fd :i32]
+   [:op :keyword]
+   [:term :i32]
+   [:index :i32]
+   [:client-id :i32]
+   [:request-id :i32]
+   [:seq :i64]
+   [:acks [:vec :i32]]
+   [:deadline :i64]])
+
+(l/defstruct-model ReadAckMsg
+  [[:from :i32]
+   [:term :i32]
+   [:seq :i64]])
+
+(l/defstruct-model BeginRaftState
+  [[:id :i32]
+   [:role :keyword]
+   [:current-term :i32]
+   [:snapshot-index :i64]])
+
+(l/defstruct-model BeginServer
+  [[:state [:atom BeginRaftState]]
+   [:clock [:fn :nil :i64]]])
+
+(l/defstruct-model BeginRpc
+  [[:waits [:atom [:vec ReadWait]]]
+   [:read-seq [:atom :i64]]
+   [:leader-hint [:atom :i32]]])
+
+(l/defstruct-model BeginReply
+  [[:ok :bool]
+   [:error :keyword]
+   [:leader [:maybe [:vec :i32]]]])
+
+(l/defstruct-model BeginNode
+  [[:server BeginServer]
+   [:rpc BeginRpc]
+   [:nodes [:map :i32 [:vec :i32]]]])
+
+(l/defschema core/member? [[xs [:vec :i32]] [x :i32]] :bool)
+(l/defschema core/add-vote [[votes [:vec :i32]] [voter :i32]] [:vec :i32])
+(l/defschema rpc/make-wait
+  [[fd :i32] [op :keyword] [term :i32] [index :i32] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
+  ReadWait)
+(l/defschema rpc/add-read-ack [[w ReadWait] [msg ReadAckMsg]] ReadWait)
+(l/defschema requests/patience [] :i64)
+(l/defschema requests/failed [[error :keyword]] BeginReply)
+(l/defschema server/leader? [[srv BeginServer]] :bool)
+(l/defschema requests/leader? [[node BeginNode]] :bool)
+(l/defschema requests/not-leader [[node BeginNode]] [:maybe BeginReply])
+(l/defschema requests/begin! [[node BeginNode] [fd :i32]] [:maybe BeginReply])
+
+(l/defthm earlier-read-ack-never-counts
+  "An answer to an earlier read-check (`(:seq msg) < (:seq w)` or any different `:seq` /
+  `:term`) never adds a vote to `w`."
+  [[w ReadWait] [msg ReadAckMsg]]
+  (l/given [stale (or (not= (:op w) :read-index)
+                      (not= (:term w) (:term msg))
+                      (not= (:seq w) (:seq msg)))]
+    (= (rpc/add-read-ack w msg) w))
+  {:proof [(l/unfold rpc/add-read-ack) l/grind]})
+
+(l/defthm a-new-version-waits-for-the-next-question
+  "When a leader handles `:begin`, it returns nil (waiting), leaves `:read-seq` unchanged,
+  and appends a `:read-index` wait whose `:seq` is `(inc (deref (:read-seq rpc)))` — strictly
+  newer than every read-check already sent. A non-leader leaves `:waits` untouched."
+  [[w :world] [node BeginNode] [fd :i32]]
+  (l/given [waits-live (l/in-world? w (:waits (:rpc node)))]
+    (and (l/=> (= (:role (l/deref-in w (:state (:server node)))) :leader)
+               (and (= (l/result w (requests/begin! node fd)) nil)
+                    (= (l/deref-in (l/after w (requests/begin! node fd)) (:read-seq (:rpc node)))
+                       (l/deref-in w (:read-seq (:rpc node))))
+                    (= (l/deref-in (l/after w (requests/begin! node fd)) (:waits (:rpc node)))
+                       (conj (l/deref-in w (:waits (:rpc node)))
+                             (rpc/make-wait fd :read-index
+                                            (:current-term (l/deref-in w (:state (:server node))))
+                                            0 0 0
+                                            (inc (l/deref-in w (:read-seq (:rpc node))))
+                                            (+' ((:clock (:server node)) nil) (requests/patience)))))))
+         (l/=> (not= (:role (l/deref-in w (:state (:server node)))) :leader)
+               (= (l/deref-in (l/after w (requests/begin! node fd)) (:waits (:rpc node)))
+                  (l/deref-in w (:waits (:rpc node)))))))
+  {:proof [(l/refine
+             [(by (l/intro is-leader)
+                  (l/simp [requests/begin! requests/leader? server/leader? is-leader])
+                  l/grind)
+              (by (l/intro not-leader)
+                  (l/simp [requests/begin! requests/leader? server/leader? requests/not-leader not-leader])
+                  l/grind)])]})
+
+;; ---------------------------------------------------------------------------
+;; Cluster data-preservation gates: peer-has-rows?, has-all-rows?, has-rows-up-to
+;; ---------------------------------------------------------------------------
+
+(l/defschema requests/has-all-rows? [[state BeginRaftState] [engine Engine]] :bool)
+(l/defschema requests/peer-has-rows? [[state BeginRaftState] [peer-applied [:map :i32 :i64]] [id :i32]] :bool)
+(l/defschema node/has-rows-up-to [[state BeginRaftState] [engine Engine]] :i64)
+
+(l/defthm behind-node-cannot-be-promoted-or-remove-peers
+  "No learner behind `:snapshot-index` passes `peer-has-rows?` (so `add-node!` never promotes
+  it and `hand-over!` never transfers leadership to it); no leader behind `:snapshot-index`
+  passes `has-all-rows?` (so `remove-node!` never removes any peer while behind); and
+  `node/has-rows-up-to` reports only `flushed` while behind."
+  [[w :world] [state BeginRaftState] [engine Engine] [peer-applied [:map :i32 :i64]] [id :i32]]
+  (and (l/=> (< (get peer-applied id 0) (:snapshot-index state))
+             (= (requests/peer-has-rows? state peer-applied id) false))
+       (l/=> (<= (:snapshot-index state) (get peer-applied id 0))
+             (= (requests/peer-has-rows? state peer-applied id) true))
+       (l/=> (< (l/result w (engine/applied engine)) (:snapshot-index state))
+             (and (= (l/result w (requests/has-all-rows? state engine)) false)
+                  (= (l/result w (node/has-rows-up-to state engine))
+                     (l/result w (engine/flushed engine)))))
+       (l/=> (<= (:snapshot-index state) (l/result w (engine/applied engine)))
+             (and (= (l/result w (requests/has-all-rows? state engine)) true)
+                  (= (l/result w (node/has-rows-up-to state engine))
+                     (l/result w (engine/applied engine))))))
+  {:proof [(l/refine
+             [(by (l/intro hlt) (l/simp [requests/peer-has-rows?]) l/omega)
+              (by (l/intro hge) (l/simp [requests/peer-has-rows?]) l/omega)
+              (by (l/intro hlt)
+                  (l/simp [requests/has-all-rows? node/has-rows-up-to engine/applied engine/flushed] :at *)
+                  l/grind)
+              (by (l/intro hge)
+                  (l/simp [requests/has-all-rows? node/has-rows-up-to engine/applied engine/flushed] :at *)
+                  l/grind)])]})
+
+;; ---------------------------------------------------------------------------
+;; Non-vacuity mutants (each must be caught by our theorems above)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant earlier-ack-counts-for-read
+  "An answer to an earlier read-check counts for a newer read."
+  rpc/add-read-ack
+  {(= (:seq w) (:seq msg)) true}
+  {:noticed-by [earlier-read-ack-never-counts]})
+
+(l/defmutant begin-uses-old-read-seq
+  "Registering a read wait with the previous read-check sequence lets stale acks confirm it."
+  requests/begin!
+  {(inc check) check}
+  {:noticed-by [a-new-version-waits-for-the-next-question]})
+
+(l/defmutant learner-promoted-before-rows-copied
+  "Promoting a learner before it has copied rows up to snapshot-index can lose all cluster data."
+  requests/peer-has-rows?
+  {(>= (get peer-applied id 0) (:snapshot-index state)) true}
+  {:noticed-by [behind-node-cannot-be-promoted-or-remove-peers]})
+
+(l/defmutant behind-leader-removes-peers
+  "Allowing a behind leader to remove peers can drop the last node holding pre-snapshot rows."
+  requests/has-all-rows?
+  {(>= (engine/applied engine) (:snapshot-index state)) true}
+  {:noticed-by [behind-node-cannot-be-promoted-or-remove-peers]})

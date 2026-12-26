@@ -49,16 +49,344 @@
   (:require [clojure.string :as string]
             [jankifier.cpp :as jc]))
 
+;; Native C++ vtable runtime for `defcprotocol` and protocol-implementing `defcstruct`s.
+;; Compiled once inside jankifier.core so JIT, cached .o modules, and AOT binaries
+;; share a single zero-static-ctor dispatch engine with zero cross-TU C++ headers.
+
+(cpp/raw "#ifndef JANKIFIER_VTABLE_IMPL
+#define JANKIFIER_VTABLE_IMPL
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+#include <gc/gc.h>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/core/math.hpp>
+#include <jank/runtime/obj/native_function_wrapper.hpp>
+#include <jank/runtime/obj/opaque_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+#include <jank/runtime/obj/persistent_vector.hpp>
+
+namespace jankifier {
+  enum TypeTag : int64_t {
+    T_VOID   = 0,
+    T_BOOL   = 1,
+    T_INT    = 2,
+    T_FLOAT  = 3,
+    T_STRING = 4,
+    T_PTR    = 5
+  };
+
+  inline void check_type(int64_t const tag, jank::runtime::object_ref const o, char const *where) {
+    switch(tag) {
+      case T_VOID: return;
+      case T_BOOL:
+        if(jank::runtime::is_boolean(o)) return;
+        throw jank::runtime::object_ref{ jank::runtime::make_box(std::string(\"jankifier: expected :bool in \") + where) };
+      case T_INT:
+        if(jank::runtime::is_integer(o)) return;
+        throw jank::runtime::object_ref{ jank::runtime::make_box(std::string(\"jankifier: expected integer in \") + where) };
+      case T_FLOAT:
+        if(jank::runtime::is_number(o)) return;
+        throw jank::runtime::object_ref{ jank::runtime::make_box(std::string(\"jankifier: expected float in \") + where) };
+      case T_STRING:
+        if(!jank::runtime::dyn_cast<jank::runtime::obj::persistent_string>(o).is_nil()) return;
+        throw jank::runtime::object_ref{ jank::runtime::make_box(std::string(\"jankifier: expected :string in \") + where) };
+      case T_PTR:
+        if(!jank::runtime::dyn_cast<jank::runtime::obj::opaque_box>(o).is_nil()) return;
+        throw jank::runtime::object_ref{ jank::runtime::make_box(std::string(\"jankifier: expected pointer in \") + where) };
+      default: return;
+    }
+  }
+
+  inline jank::runtime::object_ref check_ret(int64_t const tag, jank::runtime::object_ref const o, char const *where) {
+    if(tag == T_VOID) return jank::runtime::jank_nil;
+    check_type(tag, o, where);
+    return o;
+  }
+
+  struct VTable {
+    uint64_t proto_id;
+    uint32_t method_count;
+    jank::runtime::object_ref *methods;
+  };
+
+  struct StructDesc {
+    uint32_t field_count;
+    uint32_t vtable_count;
+    int64_t *field_tags;
+    VTable *vtables;
+    char const *name;
+  };
+
+  struct Instance {
+    StructDesc const *desc;
+    jank::runtime::object_ref *fields;
+  };
+
+  inline uint64_t hash_id(jtl::immutable_string const &s) {
+    uint64_t h = 14695981039346656037ULL;
+    for(size_t i = 0; i < s.size(); ++i) {
+      h ^= static_cast<uint8_t>(s[i]);
+      h *= 1099511628211ULL;
+    }
+    return h;
+  }
+
+  inline Instance const *as_instance(jank::runtime::object_ref const obj) {
+    auto const box(jank::runtime::dyn_cast<jank::runtime::obj::opaque_box>(obj));
+    if(box.is_nil()) return nullptr;
+    if(box->canonical_type != \"jankifier::Instance*\") return nullptr;
+    return static_cast<Instance const *>(box->data.data);
+  }
+
+  inline VTable const *find_vtable(Instance const *inst, uint64_t const proto_id) {
+    if(!inst) return nullptr;
+    auto const *d(inst->desc);
+    for(uint32_t i = 0; i < d->vtable_count; ++i) {
+      if(d->vtables[i].proto_id == proto_id) return &d->vtables[i];
+    }
+    return nullptr;
+  }
+
+  inline jank::runtime::object_ref invoke_with_fields(
+      jank::runtime::object_ref const fn,
+      jank::runtime::object_ref const *f, uint32_t const nf,
+      jank::runtime::object_ref const self,
+      jank::runtime::object_ref const *a, uint32_t const na) {
+    jank::runtime::object_ref buf[10];
+    uint32_t const total = nf + 1 + na;
+    if(total > 10) {
+      throw jank::runtime::object_ref{ jank::runtime::make_box(\"jankifier: protocol method exceeds 10 total args (fields + this + params)\") };
+    }
+    for(uint32_t i = 0; i < nf; ++i) buf[i] = f[i];
+    buf[nf] = self;
+    for(uint32_t i = 0; i < na; ++i) buf[nf + 1 + i] = a[i];
+    switch(total) {
+      case 1:  return fn.call(buf[0]);
+      case 2:  return fn.call(buf[0], buf[1]);
+      case 3:  return fn.call(buf[0], buf[1], buf[2]);
+      case 4:  return fn.call(buf[0], buf[1], buf[2], buf[3]);
+      case 5:  return fn.call(buf[0], buf[1], buf[2], buf[3], buf[4]);
+      case 6:  return fn.call(buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]);
+      case 7:  return fn.call(buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]);
+      case 8:  return fn.call(buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
+      case 9:  return fn.call(buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8]);
+      case 10: return fn.call(buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]);
+      default: return jank::runtime::jank_nil;
+    }
+  }
+
+  inline jank::runtime::object_ref make_satisfies_fn(jtl::immutable_string const &proto_name) {
+    uint64_t const pid = hash_id(proto_name);
+    std::function<jank::runtime::object_ref(jank::runtime::object_ref const)> f =
+      [pid](jank::runtime::object_ref const obj) -> jank::runtime::object_ref {
+        return jank::runtime::convert<bool>::into_object(find_vtable(as_instance(obj), pid) != nullptr);
+      };
+    return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+  }
+
+  inline jank::runtime::object_ref make_dispatch_fn(
+      jtl::immutable_string const &proto_name,
+      jtl::immutable_string const &method_name,
+      int64_t const method_idx,
+      jank::runtime::object_ref const arg_tags_vec,
+      int64_t const ret_tag) {
+    uint64_t const pid = hash_id(proto_name);
+    auto const v(jank::runtime::expect_object<jank::runtime::obj::persistent_vector>(arg_tags_vec));
+    uint32_t const arity = static_cast<uint32_t>(v->data.size());
+    std::vector<int64_t> tags(arity);
+    for(uint32_t i = 0; i < arity; ++i) {
+      tags[i] = jank::runtime::convert<int64_t>::from_object(v->data[i]);
+    }
+    std::string const label(std::string(proto_name.data(), proto_name.size()) + \"/\" +
+                            std::string(method_name.data(), method_name.size()));
+    std::string const not_sat(std::string(\"jankifier: value does not satisfy \") +
+                              std::string(proto_name.data(), proto_name.size()));
+    auto run = [pid, method_idx, tags, ret_tag, label, not_sat](
+                   jank::runtime::object_ref const self,
+                   jank::runtime::object_ref const *args,
+                   uint32_t const n) -> jank::runtime::object_ref {
+      auto const *inst(as_instance(self));
+      auto const *vt(find_vtable(inst, pid));
+      if(!vt) throw jank::runtime::object_ref{ jank::runtime::make_box(not_sat) };
+      for(uint32_t i = 0; i < n; ++i) check_type(tags[i], args[i], label.c_str());
+      auto const res(invoke_with_fields(vt->methods[method_idx], inst->fields, inst->desc->field_count, self, args, n));
+      return check_ret(ret_tag, res, label.c_str());
+    };
+    using O = jank::runtime::object_ref;
+    switch(arity) {
+      case 0: {
+        std::function<O(O const)> f = [run](O const s) -> O { return run(s, nullptr, 0); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 1: {
+        std::function<O(O const, O const)> f = [run](O const s, O const a0) -> O { O a[1]{a0}; return run(s, a, 1); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 2: {
+        std::function<O(O const, O const, O const)> f = [run](O const s, O const a0, O const a1) -> O { O a[2]{a0,a1}; return run(s, a, 2); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 3: {
+        std::function<O(O const, O const, O const, O const)> f = [run](O const s, O const a0, O const a1, O const a2) -> O { O a[3]{a0,a1,a2}; return run(s, a, 3); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 4: {
+        std::function<O(O const, O const, O const, O const, O const)> f = [run](O const s, O const a0, O const a1, O const a2, O const a3) -> O { O a[4]{a0,a1,a2,a3}; return run(s, a, 4); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 5: {
+        std::function<O(O const, O const, O const, O const, O const, O const)> f = [run](O const s, O const a0, O const a1, O const a2, O const a3, O const a4) -> O { O a[5]{a0,a1,a2,a3,a4}; return run(s, a, 5); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 6: {
+        std::function<O(O const, O const, O const, O const, O const, O const, O const)> f = [run](O const s, O const a0, O const a1, O const a2, O const a3, O const a4, O const a5) -> O { O a[6]{a0,a1,a2,a3,a4,a5}; return run(s, a, 6); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      default:
+        throw jank::runtime::object_ref{ jank::runtime::make_box(\"jankifier: protocol method supports at most 6 params (+ this)\") };
+    }
+  }
+
+  inline jank::runtime::object_ref make_ctor_fn(
+      jtl::immutable_string const &struct_name,
+      jank::runtime::object_ref const field_tags_vec,
+      jank::runtime::object_ref const proto_names_vec,
+      jank::runtime::object_ref const method_tables_vec) {
+    auto const ftv(jank::runtime::expect_object<jank::runtime::obj::persistent_vector>(field_tags_vec));
+    auto const pnv(jank::runtime::expect_object<jank::runtime::obj::persistent_vector>(proto_names_vec));
+    auto const mtv(jank::runtime::expect_object<jank::runtime::obj::persistent_vector>(method_tables_vec));
+    uint32_t const nf = static_cast<uint32_t>(ftv->data.size());
+    uint32_t const nv = static_cast<uint32_t>(pnv->data.size());
+    auto *desc(static_cast<StructDesc *>(GC_MALLOC_UNCOLLECTABLE(sizeof(StructDesc))));
+    desc->field_count = nf;
+    desc->vtable_count = nv;
+    auto *sname(static_cast<char *>(GC_MALLOC_UNCOLLECTABLE(struct_name.size() + 1)));
+    std::memcpy(sname, struct_name.data(), struct_name.size());
+    sname[struct_name.size()] = '\\0';
+    desc->name = sname;
+    desc->field_tags = nf ? static_cast<int64_t *>(GC_MALLOC_UNCOLLECTABLE(sizeof(int64_t) * nf)) : nullptr;
+    for(uint32_t i = 0; i < nf; ++i) {
+      desc->field_tags[i] = jank::runtime::convert<int64_t>::from_object(ftv->data[i]);
+    }
+    desc->vtables = static_cast<VTable *>(GC_MALLOC_UNCOLLECTABLE(sizeof(VTable) * nv));
+    for(uint32_t i = 0; i < nv; ++i) {
+      auto const ps(jank::runtime::expect_object<jank::runtime::obj::persistent_string>(pnv->data[i]));
+      auto const mv(jank::runtime::expect_object<jank::runtime::obj::persistent_vector>(mtv->data[i]));
+      uint32_t const nm = static_cast<uint32_t>(mv->data.size());
+      desc->vtables[i].proto_id = hash_id(ps->data);
+      desc->vtables[i].method_count = nm;
+      desc->vtables[i].methods = static_cast<jank::runtime::object_ref *>(GC_MALLOC_UNCOLLECTABLE(sizeof(jank::runtime::object_ref) * nm));
+      for(uint32_t j = 0; j < nm; ++j) {
+        new (&desc->vtables[i].methods[j]) jank::runtime::object_ref(mv->data[j]);
+      }
+    }
+    auto build = [desc](jank::runtime::object_ref const *vals, uint32_t const n) -> jank::runtime::object_ref {
+      for(uint32_t i = 0; i < n; ++i) check_type(desc->field_tags[i], vals[i], desc->name);
+      auto *inst(static_cast<Instance *>(GC_MALLOC(sizeof(Instance))));
+      inst->desc = desc;
+      inst->fields = n ? static_cast<jank::runtime::object_ref *>(GC_MALLOC(sizeof(jank::runtime::object_ref) * n)) : nullptr;
+      for(uint32_t i = 0; i < n; ++i) new (&inst->fields[i]) jank::runtime::object_ref(vals[i]);
+      return jank::runtime::make_box<jank::runtime::obj::opaque_box>(static_cast<void *>(inst), \"jankifier::Instance*\");
+    };
+    using O = jank::runtime::object_ref;
+    switch(nf) {
+      case 0: {
+        std::function<O()> f = [build]() -> O { return build(nullptr, 0); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 1: {
+        std::function<O(O const)> f = [build](O const a0) -> O { O a[1]{a0}; return build(a, 1); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 2: {
+        std::function<O(O const, O const)> f = [build](O const a0, O const a1) -> O { O a[2]{a0,a1}; return build(a, 2); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 3: {
+        std::function<O(O const, O const, O const)> f = [build](O const a0, O const a1, O const a2) -> O { O a[3]{a0,a1,a2}; return build(a, 3); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 4: {
+        std::function<O(O const, O const, O const, O const)> f = [build](O const a0, O const a1, O const a2, O const a3) -> O { O a[4]{a0,a1,a2,a3}; return build(a, 4); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 5: {
+        std::function<O(O const, O const, O const, O const, O const)> f = [build](O const a0, O const a1, O const a2, O const a3, O const a4) -> O { O a[5]{a0,a1,a2,a3,a4}; return build(a, 5); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      case 6: {
+        std::function<O(O const, O const, O const, O const, O const, O const)> f = [build](O const a0, O const a1, O const a2, O const a3, O const a4, O const a5) -> O { O a[6]{a0,a1,a2,a3,a4,a5}; return build(a, 6); };
+        return jank::runtime::make_box<jank::runtime::obj::native_function_wrapper>(std::move(f));
+      }
+      default:
+        throw jank::runtime::object_ref{ jank::runtime::make_box(\"jankifier: polymorphic defcstruct supports at most 6 fields\") };
+    }
+  }
+}
+#endif")
+
+(defn type-tag
+  "Compact integer tag for runtime type enforcement on protocol boundaries."
+  [{:keys [type indirection]}]
+  (cond
+    indirection 5
+    (= :void type) 0
+    (= :bool type) 1
+    (= :string type) 4
+    (#{:f32 :f64} type) 3
+    :else 2))
+
+(defn protocol-satisfies-fn
+  "Build the native C++ predicate for a `defcprotocol`."
+  [proto-name]
+  (cpp/jankifier.make_satisfies_fn proto-name))
+
+(defn protocol-dispatch-fn
+  "Build the native C++ vtable dispatcher for one method of a `defcprotocol`."
+  [proto-name method-name method-idx arg-tags ret-tag]
+  (cpp/jankifier.make_dispatch_fn proto-name method-name method-idx arg-tags ret-tag))
+
+(defn struct-ctor-fn
+  "Build the native C++ GC-allocated constructor for a protocol-implementing `defcstruct`."
+  [struct-name field-tags proto-names method-tables]
+  (cpp/jankifier.make_ctor_fn struct-name field-tags proto-names method-tables))
+
 ;; Types and arguments, and calls from C++ into jank.
 
 (defonce ^:private definitions (atom {}))
 
+;; Registry mapping protocol symbol `ns/Proto` -> `{ns/Struct struct-description}`
+;; so macro consumers like `jank2lean` can discover all implementations.
+(defonce protocol-impls (atom {}))
+
+(defn register-protocol-impl!
+  [description]
+  (let [ssym (symbol (str (:ns description)) (str (:name description)))]
+    (doseq [{:keys [protocol]} (:protocol-blocks description)]
+      (let [psym (symbol (str (:ns protocol)) (str (:name protocol)))]
+        (swap! protocol-impls assoc-in [psym ssym] description))))
+  nil)
+
 (defn next-definition!
   "How many times `n` (a struct or a function) in the jank namespace
-  `ns-name` has been defined in this process, this one included."
-  [ns-name n]
-  (get (swap! definitions update [(str ns-name) (str n)] (fnil inc 0))
-       [(str ns-name) (str n)]))
+  `ns-name` has been defined in this process, this one included. When `sig` is
+  given and matches the previous definition's signature (as happens when AOT
+  compiles a namespace that was already JIT-loaded), the definition number is
+  reused so JIT and AOT emit identical C++ names."
+  ([ns-name n]
+   (next-definition! ns-name n (gensym)))
+  ([ns-name n sig]
+   (let [k [(str ns-name) (str n)]
+         updated (swap! definitions
+                        (fn [m]
+                          (let [prev (get m k)]
+                            (if (and prev (= (:sig prev) sig))
+                              m
+                              (assoc m k {:count (inc (or (:count prev) 0)) :sig sig})))))]
+     (:count (get updated k)))))
 
 (defn definition-namespace
   "The C++ namespace segments of the definition number `definition` of `n`
@@ -87,20 +415,28 @@
                      :cpp-name (string/join "::" (conj segments (jc/identifier n)))
                      :cpp-symbol (symbol "cpp" (string/join "." (conj segments (jc/identifier n)))))
         (:methods description) (update :methods (fn [ms] (mapv #(update % :fn renamed) ms)))
+        (:protocol-blocks description)
+        (update :protocol-blocks
+                (fn [bs] (mapv (fn [b] (update b :methods (fn [ms] (mapv #(update % :fn renamed) ms)))) bs)))
         (:fn description) (update :fn renamed)))))
 
 (def default-env
   "How types are resolved without looking at any vars: as written. See
   `var-env` for how the macros resolve them."
-  {:resolve-type (constantly nil)})
+  {:resolve-type (constantly nil)
+   :resolve-protocol (constantly nil)})
 
 (defn var-env
   "How types are resolved while a macro expands: a symbol naming a var
-  defined by `defcstruct` is that struct's C++ name."
+  defined by `defcstruct` is that struct's C++ name, and a symbol naming a
+  `defcprotocol` resolves to its description."
   []
   {:resolve-type (fn [sym]
                    (when-let [v (resolve sym)]
-                     (:cpp-name (:jankifier/struct (meta v)))))})
+                     (:cpp-name (:jankifier/struct (meta v)))))
+   :resolve-protocol (fn [sym]
+                       (when-let [v (resolve sym)]
+                         (:jankifier/protocol (meta v))))})
 
 (defn- invalid [message data]
   (throw (ex-info message data)))
@@ -112,6 +448,8 @@
   (cond
     (symbol? t) (or (resolve-type t) t)
     (and (vector? t) (= 2 (count t))) [(first t) (resolve-names env (second t))]
+    (and (vector? t) (= 3 (count t)) (= :fn (first t)) (vector? (nth t 2)))
+    [:fn (resolve-names env (second t)) (mapv #(resolve-names env %) (nth t 2))]
     :else t))
 
 (defn parse-type
@@ -162,25 +500,29 @@
 
 (defn parse-arg
   "The description of the argument `[name type]`."
-  [env arg]
-  (when-not (and (vector? arg) (= 2 (count arg)) (symbol? (first arg)))
-    (invalid (str "Arguments are [name type], got " (pr-str arg)) {:arg arg}))
-  (let [[arg-name arg-type] arg
-        parsed (merge {:name arg-name} (parse-type env arg-type))]
-    (jc/identifier arg-name)
-    (when-not (or (:indirection parsed)
-                  (and (keyword? arg-type) (not= :void arg-type)))
-      (invalid (str "Pass " (pr-str arg-type) " by pointer [:* T] or reference [:& T], "
-                    "only keyword types can be passed by value, in " (pr-str arg))
-               {:arg arg}))
-    parsed))
+  ([env arg] (parse-arg env arg false))
+  ([env arg allow-mangled?]
+   (when-not (and (vector? arg) (= 2 (count arg)) (symbol? (first arg)))
+     (invalid (str "Arguments are [name type], got " (pr-str arg)) {:arg arg}))
+   (let [[arg-name arg-type] arg
+         parsed (merge {:name arg-name} (parse-type env arg-type))]
+     (if allow-mangled?
+       (jc/method-identifier arg-name)
+       (jc/identifier arg-name))
+     (when-not (or (:indirection parsed)
+                   (and (keyword? arg-type) (not= :void arg-type)))
+       (invalid (str "Pass " (pr-str arg-type) " by pointer [:* T] or reference [:& T], "
+                     "only keyword types can be passed by value, in " (pr-str arg))
+                {:arg arg}))
+     parsed)))
 
 (defn parse-args
   "The descriptions of `[[name type] ...]`."
-  [env args]
-  (when-not (vector? args)
-    (invalid (str "Arguments are [[name type] ...], got " (pr-str args)) {:args args}))
-  (mapv #(parse-arg env %) args))
+  ([env args] (parse-args env args false))
+  ([env args allow-mangled?]
+   (when-not (vector? args)
+     (invalid (str "Arguments are [[name type] ...], got " (pr-str args)) {:args args}))
+   (mapv #(parse-arg env % allow-mangled?) args)))
 
 (defn parse-ret
   "The description of the result type `t`, a keyword type or `:void`."
@@ -189,28 +531,48 @@
     (invalid (str "Results are keyword types or :void, got " (pr-str t)) {:type t}))
   (parse-type env t))
 
+(defn param-cpp-type
+  "The C++ parameter type for `arg`: `:string` passes by const ref for zero copy."
+  [{:keys [type cpp-type]}]
+  (if (= :string type)
+    "jtl::immutable_string const &"
+    cpp-type))
+
 (defn into-jank-source
   "The C++ expression which turns the argument `arg` into a jank value."
-  [{arg-name :name :keys [cpp-type indirection pointee]}]
+  [{arg-name :name :keys [type cpp-type indirection pointee]}]
   (let [id (jc/identifier arg-name)]
-    (if indirection
+    (cond
+      indirection
       (str "jank::runtime::make_box<jank::runtime::obj::opaque_box>("
            "const_cast<void *>(static_cast<void const *>(" (when (= :& indirection) "&") id ")), "
            (jc/string-literal (jc/box-name pointee)) ")")
+      (= :string type)
+      (str "jank::runtime::make_box<jank::runtime::obj::persistent_string>(" id ")")
+      :else
       (str "jank::runtime::convert<" cpp-type ">::into_object(" id ")"))))
 
 (defn call-source
   "The C++ statements which call the jank function `fn-sym` (a qualified
   symbol) with `args` and return its result as `ret`."
   [fn-sym args ret]
-  (let [call (str "jank_var->call(" (string/join ", " (map into-jank-source args)) ")")]
-    (str "      auto const jank_var(jank::runtime::__rt_ctx->find_var("
-         (jc/string-literal (namespace fn-sym)) ", " (jc/string-literal (name fn-sym)) "));\n"
+  (let [call (str "jank_var->call(" (string/join ", " (map into-jank-source args)) ")")
+        lookup (str "jank::runtime::__rt_ctx->find_var("
+                    (jc/string-literal (namespace fn-sym)) ", "
+                    (jc/string-literal (name fn-sym)) ")")]
+    (str "      static auto jank_var(" lookup ");\n"
          "      if(!jank_var.is_some())\n"
-         "      { throw jank::runtime::object_ref{ jank::runtime::make_box("
-         (jc/string-literal (str "jankifier: " fn-sym " is not defined")) ") }; }\n"
-         (if (= "void" (:cpp-type ret))
+         "      { jank_var = " lookup ";\n"
+         "        if(!jank_var.is_some())\n"
+         "        { throw jank::runtime::object_ref{ jank::runtime::make_box("
+         (jc/string-literal (str "jankifier: " fn-sym " is not defined")) ") }; } }\n"
+         (cond
+           (= "void" (:cpp-type ret))
            (str "      " call ";\n")
+           (= :string (:type ret))
+           (str "      return jank::runtime::expect_object<jank::runtime::obj::persistent_string>("
+                call ")->data;\n")
+           :else
            (str "      return jank::runtime::convert<" (:cpp-type ret)
                 ">::from_object(" call ");\n")))))
 
@@ -223,16 +585,97 @@
                (filter :indirection args))))
 
 (defn fn-form
-  "The `defn-` form of the jank function `fn-sym` which C++ calls, taking
-  the locals `params` (symbols) and then `args`."
-  [fn-sym doc params args body]
-  (let [bindings (unbox-bindings args)]
-    `(defn- ~(symbol (name fn-sym))
-       ~@(when doc [doc])
-       [~@params ~@(map :name args)]
-       ~@(if (seq bindings)
-           [`(let ~bindings ~@body)]
-           body))))
+  "The `defn-` (or `defn` when `public?` is true) form of the jank function
+  `fn-sym`, taking the locals `params` (symbols) and then `args`."
+  ([fn-sym doc params args body] (fn-form fn-sym doc params args body false))
+  ([fn-sym doc params args body public?]
+   (let [bindings (unbox-bindings args)
+         def-op (if public? 'clojure.core/defn 'clojure.core/defn-)
+         fname (if public?
+                 (with-meta (symbol (name fn-sym)) {:no-doc true})
+                 (symbol (name fn-sym)))]
+     `(~def-op ~fname
+        ~@(when doc [doc])
+        [~@params ~@(map :name args)]
+        ~@(if (seq bindings)
+            [`(let ~bindings ~@body)]
+            body)))))
+
+;; Protocols (strictly typed C++ vtable dispatch).
+
+(defn parse-protocol-method
+  "The description of a method `(name ret doc? [[this Proto] [arg type] ...])` in `defcprotocol`."
+  [env proto-name form]
+  (when-not (and (seq? form) (>= (count form) 3))
+    (invalid (str "Expected (method-name ret doc? [[this " proto-name "] [arg type] ...]), got " (pr-str form))
+             {:form form}))
+  (let [[method-name ret & more] form
+        [doc more] (if (string? (first more)) [(first more) (rest more)] [nil more])
+        raw-args (first more)]
+    (when-not (and (symbol? method-name) (some? ret) (= 1 (count more))
+                   (vector? raw-args) (seq raw-args)
+                   (vector? (first raw-args)) (= 2 (count (first raw-args)))
+                   (symbol? (first (first raw-args)))
+                   (= proto-name (second (first raw-args))))
+      (invalid (str "Expected (method-name ret doc? [[this " proto-name "] [arg type] ...]), got " (pr-str form))
+               {:form form}))
+    (let [this-sym (first (first raw-args))
+          args (vec (rest raw-args))
+          cpp-id (jc/method-identifier method-name)]
+      (merge {:name method-name
+              :cpp-id cpp-id
+              :this this-sym
+              :ret (parse-ret env ret)
+              :args (parse-args env args true)}
+             (when doc {:doc doc})))))
+
+(defn parse-protocol
+  "The description of `(defcprotocol proto-name doc? method ...)` in `ns-name`."
+  [env ns-name proto-name declaration]
+  (when-not (symbol? proto-name)
+    (invalid (str "A protocol's name must be a symbol, got " (pr-str proto-name))
+             {:name proto-name}))
+  (let [[doc method-forms] (if (string? (first declaration))
+                             [(first declaration) (rest declaration)]
+                             [nil declaration])]
+    (when (empty? method-forms)
+      (invalid (str "Expected at least one method in (defcprotocol " proto-name " ...)")
+               {:name proto-name}))
+    (let [methods (mapv #(parse-protocol-method env proto-name %) method-forms)
+          names (map :name methods)]
+      (when (not= (count names) (count (set names)))
+        (invalid (str "Duplicate method names in protocol " proto-name) {:methods names}))
+      (merge {:name proto-name
+              :ns (symbol (str ns-name))
+              :satisfies-name (symbol (str proto-name "?"))
+              :satisfies-var (symbol (str ns-name) (str proto-name "?"))
+              :methods methods}
+             (when doc {:doc doc})))))
+
+(defn protocol-expansion
+  "The form `defcprotocol` expands to: protocol var with `:jankifier/protocol`
+  metadata, `Proto?` native predicate, and first-class native C++ vtable
+  dispatchers for every method."
+  [{proto-name :name :keys [ns doc satisfies-name methods] :as description}]
+  (let [proto-sym (symbol (str ns) (str proto-name))
+        proto-id (str proto-sym)]
+    `(do (def ~(with-meta proto-name {:jankifier/protocol (list 'quote description)})
+           ~@(when doc [doc])
+           '~proto-sym)
+         (def ~satisfies-name
+           ~(str "Whether `x` satisfies the protocol " proto-name ".")
+           (jankifier.core/protocol-satisfies-fn ~proto-id))
+         ~@(map-indexed
+             (fn [idx {mname :name mdoc :doc :keys [this args ret]}]
+               (let [params (into [(or this 'this)] (map :name args))
+                     arg-tags (mapv type-tag args)
+                     ret-tag (type-tag ret)]
+                 `(def ~(with-meta mname {:jankifier/protocol-method
+                                          (list 'quote {:protocol proto-sym :method mname :index idx})
+                                          :arglists (list 'quote [params])})
+                    ~@(when mdoc [mdoc])
+                    (jankifier.core/protocol-dispatch-fn ~proto-id ~(str mname) ~idx ~arg-tags ~ret-tag))))
+             methods))))
 
 ;; Structs.
 
@@ -303,6 +746,80 @@
             :body body}
            (when doc {:doc doc}))))
 
+(defn- parse-protocol-impl-method
+  "Parse `(method-name ret doc? [[this Struct] [arg type] ...] body...)` under a protocol block."
+  [env ns-name struct-name proto form]
+  (when-not (and (seq? form) (>= (count form) 3))
+    (invalid (str "Expected (method-name ret doc? [[this " struct-name "] [arg type] ...] body...), got "
+                  (pr-str form))
+             {:form form}))
+  (let [[method-name ret & more] form
+        [doc more] (if (string? (first more)) [(first more) (rest more)] [nil more])
+        [raw-args & body] more]
+    (when-not (and (symbol? method-name) (some? ret)
+                   (vector? raw-args) (seq raw-args)
+                   (vector? (first raw-args)) (= 2 (count (first raw-args)))
+                   (symbol? (first (first raw-args)))
+                   (= struct-name (second (first raw-args))))
+      (invalid (str "Protocol method " method-name " on " struct-name
+                    " must use canonical [[this " struct-name "] [arg type] ...] params, got "
+                    (pr-str raw-args))
+               {:form form}))
+    (jc/method-identifier method-name)
+    (merge {:name method-name
+            :protocol (symbol (str (:ns proto)) (str (:name proto)))
+            :this (first (first raw-args))
+            :ret (parse-ret env ret)
+            :args (parse-args env (vec (rest raw-args)) true)
+            :fn (symbol (str ns-name) (str struct-name "-" (:name proto) "-" method-name))
+            :body body}
+           (when doc {:doc doc}))))
+
+(defn- parse-protocol-blocks
+  "Parse trailing Clojure defrecord-style `Proto (m ...) ...` blocks on `defcstruct`."
+  [env ns-name struct-name forms]
+  (when (seq forms)
+    (when-not (symbol? (first forms))
+      (invalid (str "Expected (defcstruct " struct-name " doc? {attrs}? [members] Proto (method ...) ...), "
+                    "got unexpected form " (pr-str (first forms)))
+               {:forms forms}))
+    (loop [rest-forms forms
+           blocks []]
+      (if (empty? rest-forms)
+        blocks
+        (let [psym (first rest-forms)
+              proto (or ((:resolve-protocol env) psym)
+                        (invalid (str "`" psym "` isn't a protocol defined with defcprotocol")
+                                 {:protocol psym}))
+              [mforms tail] (split-with seq? (rest rest-forms))
+              methods (mapv #(parse-protocol-impl-method env ns-name struct-name proto %) mforms)
+              by-name (into {} (map (fn [m] [(:name m) m]) methods))
+              proto-names (set (map :name (:methods proto)))]
+          (doseq [m methods]
+            (when-not (contains? proto-names (:name m))
+              (invalid (str struct-name " defines unknown method " (:name m) " for protocol "
+                            (:ns proto) "/" (:name proto))
+                       {:struct struct-name :protocol psym :method (:name m)})))
+          (doseq [pm (:methods proto)]
+            (let [im (get by-name (:name pm))]
+              (when-not im
+                (invalid (str struct-name " implements " (:ns proto) "/" (:name proto)
+                              " but is missing method " (:name pm))
+                         {:struct struct-name :protocol psym :method (:name pm)}))
+              (when (not= (get-in pm [:ret :type]) (get-in im [:ret :type]))
+                (invalid (str struct-name "." (:name pm) " return type " (get-in im [:ret :type])
+                              " does not match protocol " (:name proto) " return type " (get-in pm [:ret :type]))
+                         {:struct struct-name :method (:name pm)}))
+              (when (not= (mapv :type (:args pm)) (mapv :type (:args im)))
+                (invalid (str struct-name "." (:name pm) " argument types " (mapv :type (:args im))
+                              " do not match protocol " (:name proto) " argument types " (mapv :type (:args pm)))
+                         {:struct struct-name :method (:name pm)}))))
+          (when (and (seq tail) (not (symbol? (first tail))))
+            (invalid (str "Expected protocol symbol or method list in defcstruct " struct-name
+                          ", got " (pr-str (first tail)))
+                     {:form (first tail)}))
+          (recur tail (conj blocks {:protocol proto :methods methods})))))))
+
 (defn parse-struct
   "The description of `(defcstruct struct-name & declaration)` in the jank
   namespace `ns-name`. `env` resolves symbols, see `default-env`."
@@ -313,11 +830,12 @@
         [attrs declaration] (if (map? (first declaration))
                               [(first declaration) (rest declaration)]
                               [{} declaration])
-        members (first declaration)]
+        members (first declaration)
+        proto-forms (rest declaration)]
     (when-not (symbol? struct-name)
       (invalid (str "A struct's name must be a symbol, got " (pr-str struct-name))
                {:name struct-name}))
-    (when-not (and (vector? members) (= 1 (count declaration)))
+    (when-not (vector? members)
       (invalid (str "Expected (defcstruct " struct-name " doc? {attrs}? [members]), "
                     "with all members in one vector")
                {:declaration declaration}))
@@ -326,12 +844,16 @@
     (let [layout (:layout attrs :normal)
           entries (filter vector? members)
           methods (filter method-form? members)
-          parsed (mapv #(parse-field env %) entries)]
+          parsed (mapv #(parse-field env %) entries)
+          proto-blocks (parse-protocol-blocks env ns-name struct-name proto-forms)]
       (when-not (contains? layouts layout)
         (invalid (str "Unknown layout " layout ", use one of " (pr-str (sort layouts)))
                  {:layout layout}))
       (when-let [other (seq (remove #(or (vector? %) (method-form? %)) members))]
         (invalid (str "Unknown struct members " (pr-str other)) {:members other}))
+      (when (and proto-blocks (seq methods))
+        (invalid (str "defcstruct " struct-name " cannot mix inline (fn ...) methods with protocol blocks")
+                 {:struct struct-name}))
       (merge {:name struct-name
               :ns (symbol (str ns-name))
               :definition 1
@@ -341,7 +863,13 @@
               :layout layout
               :fields (filterv #(= :field (:kind %)) parsed)
               :members (filterv #(not= :field (:kind %)) parsed)
-              :methods (mapv #(parse-method env ns-name struct-name %) methods)}
+              :methods (if proto-blocks
+                         (vec (mapcat :methods proto-blocks))
+                         (mapv #(parse-method env ns-name struct-name %) methods))}
+             (when proto-blocks
+               {:implements (mapv :protocol proto-blocks)
+                :protocol-blocks proto-blocks
+                :ctor-var (symbol (str ns-name) (str "->" struct-name))})
              (when doc {:doc doc})))))
 
 ;; Generating C++.
@@ -379,8 +907,8 @@
   [fields {method-name :name :keys [ret args doc] :as method}]
   (str (jc/comment-lines "    " doc)
        "    " (:cpp-type ret) " " (jc/identifier method-name)
-       "(" (string/join ", " (for [{arg-name :name :keys [cpp-type]} args]
-                               (str cpp-type " " (jc/identifier arg-name)))) ") {\n"
+       "(" (string/join ", " (for [{arg-name :name :as arg} args]
+                               (str (param-cpp-type arg) " " (jc/identifier arg-name)))) ") {\n"
        (call-source (:fn method) (concat (field-args fields) args) ret)
        "    }\n"))
 
@@ -503,8 +1031,9 @@
   "The jank form which builds the struct `description` from `values`: a
   literal map of its fields, or a vector of their values in order. Fields
   left out take their default value."
-  [{:keys [cpp-symbol cpp-name fields]} values]
-  (let [values (cond
+  [{:keys [cpp-symbol ctor-var cpp-name fields]} values]
+  (let [ctor (or ctor-var cpp-symbol)
+        values (cond
                  (nil? values) {}
                  (map? values) values
                  (vector? values)
@@ -521,7 +1050,7 @@
       (invalid (str "Unknown fields " (pr-str unknown) " for " cpp-name
                     ", its fields are " (pr-str (mapv :name fields)))
                {:values values}))
-    (apply list cpp-symbol
+    (apply list ctor
            (mapv (fn [{field-name :name :as field}]
                    (cond
                      (contains? values field-name) (get values field-name)
@@ -534,27 +1063,47 @@
 ;; Jank functions for methods.
 
 (defn method-fn-form
-  "The `defn-` form of a method's jank function, for a struct with the
-  instance `fields`."
-  [fields {f :fn :keys [args body doc]}]
-  (fn-form f doc (map :name (field-args fields)) args body))
+  "The `defn-` (or `^:no-doc defn` for protocol implementations) form of a
+  method's jank function, for a struct with the instance `fields`."
+  [fields {f :fn :keys [this protocol args body doc]}]
+  (let [params (cond-> (mapv :name (field-args fields))
+                 this (conj this))]
+    (fn-form f doc params args body (boolean protocol))))
 
 (defn struct-expansion
   "The form `defcstruct` expands to for the struct
-  `description`: its methods' jank functions, the C++ struct, and the
-  struct's macro, which builds it from a literal map of its fields, or a
-  vector of their values in order."
-  [description]
-  (let [;; Keep method bodies in the metadata so model consumers can read them.
-        summary description]
-    `(do ~@(map #(method-fn-form (:fields description) %) (:methods description))
-         (cpp/raw ~(struct-source description))
-         (defmacro ~(with-meta (:name description) {:jankifier/struct (list 'quote summary)})
-           ~(str (when-let [doc (:doc description)] (str doc "\n\n"))
-                 "Builds the C++ struct " (:cpp-name description)
-                 " from a literal map of its fields, or a vector of their values in order.")
-           ([] (constructor-form '~summary nil))
-           ([values#] (constructor-form '~summary values#))))))
+  `description`: its methods' jank functions, the C++ struct (or C++ vtable
+  constructor when protocol blocks are given), and the struct's macro, which
+  builds it from a literal map of its fields, or a vector of their values in order."
+  [{:keys [name ns fields methods protocol-blocks] :as description}]
+  (let [summary description]
+    (if (seq protocol-blocks)
+      (let [field-tags (mapv type-tag fields)
+            proto-names (mapv (fn [{:keys [protocol]}] (str (:ns protocol) "/" (:name protocol)))
+                              protocol-blocks)
+            method-tables (mapv (fn [{:keys [protocol methods]}]
+                                  (let [by-name (into {} (map (fn [m] [(:name m) (symbol (clojure.core/name (:fn m)))])
+                                                              methods))]
+                                    (mapv (fn [pm] (get by-name (:name pm))) (:methods protocol))))
+                                protocol-blocks)]
+        `(do ~@(map #(method-fn-form fields %) methods)
+             (def ~(symbol (str "->" name))
+               (jankifier.core/struct-ctor-fn ~(str ns "/" name) ~field-tags ~proto-names ~method-tables))
+             (jankifier.core/register-protocol-impl! '~summary)
+             (defmacro ~(with-meta name {:jankifier/struct (list 'quote summary)})
+               ~(str (when-let [doc (:doc description)] (str doc "\n\n"))
+                     "Builds the polymorphic struct " (:cpp-name description)
+                     " from a literal map of its fields, or a vector of their values in order.")
+               ([] (constructor-form '~summary nil))
+               ([values#] (constructor-form '~summary values#)))))
+      `(do ~@(map #(method-fn-form fields %) methods)
+           (cpp/raw ~(struct-source description))
+           (defmacro ~(with-meta name {:jankifier/struct (list 'quote summary)})
+             ~(str (when-let [doc (:doc description)] (str doc "\n\n"))
+                   "Builds the C++ struct " (:cpp-name description)
+                   " from a literal map of its fields, or a vector of their values in order.")
+             ([] (constructor-form '~summary nil))
+             ([values#] (constructor-form '~summary values#)))))))
 
 ;; Functions.
 
@@ -587,11 +1136,12 @@
   [{fn-name :name f :fn :keys [ns cpp-namespace doc ret args]}]
   (str "#include <cstddef>\n"
        "#include <cstdint>\n"
+       "#include <type_traits>\n"
        "namespace " (string/join "::" (or cpp-namespace (jc/namespace-segments ns))) " {\n"
        (jc/comment-lines "  " doc)
        "  " (:cpp-type ret) " " (jc/identifier fn-name) "("
-       (string/join ", " (for [{arg-name :name :keys [cpp-type]} args]
-                           (str cpp-type " " (jc/identifier arg-name))))
+       (string/join ", " (for [{arg-name :name :as arg} args]
+                           (str (param-cpp-type arg) " " (jc/identifier arg-name))))
        ")\n  {\n"
        (call-source f args ret)
        "  }\n"
@@ -611,6 +1161,29 @@
            (list* '~cpp-symbol args#)))))
 
 ;; Macros.
+
+(defmacro defcprotocol
+  "Defines a strictly-typed C++ vtable protocol and first-class Clojure
+  dispatch functions, using canonical `[[this Proto] [arg type] ...]` params:
+
+    (defcprotocol Disk
+      \"Durable file operations.\"
+      (file-exists? :bool   [[this Disk] [path :string]])
+      (write-to!    :void   [[this Disk] [path :string] [add? :bool] [data :string]])
+      (read-file    :string [[this Disk] [path :string]]))
+
+  Implement with Clojure defrecord-style protocol blocks on `defcstruct` and
+  check satisfaction with `(satisfies? Disk x)` or `(Disk? x)`."
+  [proto-name & declaration]
+  (protocol-expansion (parse-protocol (var-env) (str *ns*) proto-name declaration)))
+
+(defmacro satisfies?
+  "Whether `x` is an instance of a `defcstruct` implementing the `defcprotocol` `proto`."
+  [proto x]
+  (if-let [description (some-> (resolve proto) meta :jankifier/protocol)]
+    (list (:satisfies-var description) x)
+    (invalid (str "`" proto "` isn't a protocol defined with defcprotocol")
+             {:protocol proto})))
 
 (defmacro defcstruct
   "Defines a C++ struct, and a `struct-name` macro which builds it from a
@@ -653,8 +1226,9 @@
   `struct-name` keeps the struct's description in its metadata, under
   `:jankifier/struct`."
   [struct-name & declaration]
-  (struct-expansion (redefined (parse-struct (var-env) (str *ns*) struct-name declaration)
-                               (next-definition! *ns* struct-name))))
+  (let [parsed (parse-struct (var-env) (str *ns*) struct-name declaration)
+        sig (select-keys parsed [:layout :fields :members :methods :implements])]
+    (struct-expansion (redefined parsed (next-definition! *ns* struct-name sig)))))
 
 (defmacro defcstructs
   "Defines a struct for each `[struct-name & declaration]` in `specs`, as
@@ -686,8 +1260,9 @@
   `cpp/my.app.move`. From jank, `(move p v)` calls it. The var `fn-name` keeps
   the function's description in its metadata, under `:jankifier/fn`."
   [fn-name & declaration]
-  (fn-expansion (redefined (parse-fn (var-env) (str *ns*) fn-name declaration)
-                           (next-definition! *ns* fn-name))))
+  (let [parsed (parse-fn (var-env) (str *ns*) fn-name declaration)
+        sig (select-keys parsed [:ret :args :body])]
+    (fn-expansion (redefined parsed (next-definition! *ns* fn-name sig)))))
 
 (defmacro cpp-type
   "The C++ type `t` as a `#cpp` value, with `t` written like the other

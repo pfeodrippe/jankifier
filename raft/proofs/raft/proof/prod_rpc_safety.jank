@@ -11,7 +11,8 @@
             [raft.wire :as wire]
             [raft.proof.bytes]
             [raft.proof.disk :refer [Store]]
-            [raft.proof.link-schemas :as links]
+            [raft.proof.link-schemas :as links :refer [LinksHandle ObserverHandle PeerWireHandle TlsCtxPair]]
+            [raft.links :as rlinks]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.durable :as durable]
@@ -215,13 +216,25 @@
 (l/defschema pr-tls-raw-connect [[ctx :i32] [host :string] [port :i32]] :i32)
 (defn pr-tls-raw-nosigpipe [ssl] 1)
 (l/defschema pr-tls-raw-nosigpipe [[ssl :i32]] :i32)
-(defn pr-tls-raw-handshake [ssl] 0)
-(l/defschema pr-tls-raw-handshake [[ssl :i32]] :i32)
-(defn pr-tls-raw-write [ssl data len] 0)
-(l/defschema pr-tls-raw-write [[ssl :i32] [data :string] [len :i32]] :i32)
+(defn pr-tls-raw-handshake [ssl server] 0)
+(l/defschema pr-tls-raw-handshake [[ssl :i32] [server :i32]] :i32)
+(defn pr-tls-raw-write [ssl data off len] 0)
+(l/defschema pr-tls-raw-write [[ssl :i32] [data :string] [off :i32] [len :i32]] :i32)
 (defn pr-tls-raw-close [ssl] 0)
 (l/defschema pr-tls-raw-close [[ssl :i32]] :i32)
+(defn pr-tls-raw-accept [lfd ctx] 0)
+(l/defschema pr-tls-raw-accept [[lfd :i32] [ctx :i32]] :i32)
+(defn pr-tls-raw-read [ssl] "")
+(l/defschema pr-tls-raw-read [[ssl :i32]] :string)
+(defn pr-tls-raw-read-status [] 0)
+(l/defschema pr-tls-raw-read-status [] :i32)
+(defn pr-tls-raw-free-ctx [ctx] 0)
+(l/defschema pr-tls-raw-free-ctx [[ctx :i32]] :i32)
 
+(l/defcpp-model "raft_tls_raw_accept" pr-tls-raw-accept)
+(l/defcpp-model "raft_tls_raw_read" pr-tls-raw-read)
+(l/defcpp-model "raft_tls_raw_read_status" pr-tls-raw-read-status)
+(l/defcpp-model "raft_tls_raw_free_ctx" pr-tls-raw-free-ctx)
 (l/defcpp-model "raft_tls_raw_connect" pr-tls-raw-connect)
 (l/defcpp-model "raft_tls_raw_nosigpipe" pr-tls-raw-nosigpipe)
 (l/defcpp-model "raft_tls_raw_handshake" pr-tls-raw-handshake)
@@ -254,6 +267,7 @@
 (l/defstruct-model PrRpcSrv
   [[:port :i32]
    [:listener :i32]
+   [:rpc/links LinksHandle]
    [:clients [:atom [:vec :i32]]]])
 
 (l/defstruct-model PrEntry
@@ -294,10 +308,9 @@
    [:drop-every [:maybe :i32]]
    [:duplicate-every [:maybe :i32]]
    [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
-(l/defstruct-model PrTlsCtxPair
-  [[:server-ctx :i32] [:client-ctx :i32]])
 (l/defstruct-model PrNet
   [[:kind :keyword]
+   [:wire PeerWireHandle]
    [:addresses [:map :i32 [:pair :string :i32]]]
    [:server-ctx :i32]
    [:client-ctx :i32]
@@ -321,7 +334,9 @@
    [:state [:atom PrState]]
    [:learners [:atom [:vec :i32]]]
    [:asked [:atom [:map :i32 PrAsked]]]
-   [:metrics [:atom [:map :keyword :i32]]]])
+   [:metrics [:atom [:map :keyword :i32]]]
+   [:raft.limits/max-room :i64]
+   [:raft.io/observer ObserverHandle]])
 
 (l/defschema raft.sm/empty-kv [] [:map :i32 :i32])
 (l/defschema raft.sm/apply-kv-cmd [[kv [:maybe [:map :i32 :i32]]] [cmd :i32]] [:map :i32 :i32])
@@ -366,10 +381,13 @@
 (l/defschema raft.tcp/sleep! [[ms :i32]] :i32)
 
 (l/defschema raft.rpc/new-rpc-state [[opts PrRpcOpts]] PrRpcState)
-(l/defschema raft.rpc/start-rpc-server! [[port :i32]] PrRpcSrv)
-(l/defschema raft.rpc/close-rpc-server! [[rpc-srv PrRpcSrv]] :i32)
-(l/defschema raft.rpc/rpc-call! [[host :string] [port :i32] [req RpcReq] [timeout-ms :i32]] RpcReply)
-(l/defschema raft.rpc/rpc-call-with-redirect! [[addrs [:map :i32 [:pair :string :i32]]] [start-id :i32] [req RpcReq] [max-hops :i32] [timeout-ms :i32]] RpcReply)
+(l/defschema raft.rpc/start-rpc-server!
+  ([[port :i32]] PrRpcSrv)
+  ([[port :i32] [l LinksHandle]] PrRpcSrv))
+(l/defschema raft.rpc/close-rpc-server! [[rpc-srv PrRpcSrv]] :nil)
+(l/defschema raft.rpc/reply-on [[l LinksHandle] [link :i32] [deadline :i64] [polls :i32]] RpcReply)
+(l/defschema raft.rpc/rpc-call! [[l LinksHandle] [host :string] [port :i32] [req RpcReq] [timeout-ms :i64]] RpcReply)
+(l/defschema raft.rpc/rpc-call-with-redirect! [[l LinksHandle] [addrs [:map :i32 [:pair :string :i32]]] [start-id :i32] [req RpcReq] [max-hops :i32] [timeout-ms :i64]] RpcReply)
 
 ;; ===========================================================================
 ;; THEOREM 4: Whole-Stack Imperative RPC Server/Client Lifecycle Proof
@@ -389,12 +407,12 @@
   (reset! pr-fds 0)
   (case op
     0 (let [rs (rpc/new-rpc-state {:max-pending nil :wait-ms nil})
-            srv (rpc/start-rpc-server! 9701)
+            srv (rpc/start-rpc-server! 9701 rlinks/plain-links)
             _ (rpc/close-rpc-server! srv)]
         (and (= (:max-pending rs) 1024)
              (= (deref pr-fds) 0)))
     (let [addrs (pr-addrs)
-          r2 (rpc/rpc-call-with-redirect! addrs 1 (pr-mk-req :status) 2 10)]
+          r2 (rpc/rpc-call-with-redirect! rlinks/plain-links addrs 1 (pr-mk-req :status) 2 10)]
       (and (= (:error r2) :connect-failed)
            (= (deref pr-fds) 0)))))
 (l/defschema run-real-rpc-transport! [[op :i32]] :bool)
@@ -455,22 +473,8 @@
 (l/defschema raft.ops/add-learner [[s PrState] [ls [:vec :i32]] [p :i32]] [:vec :i32])
 (l/defschema raft.ops/promote-learner [[s PrState] [ls [:vec :i32]] [p :i32]] PrPromoteRes)
 (l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
-(l/defstruct-model PrTlsConn
-  [[:server :bool] [:handshaken :bool] [:peer-verified :bool]
-   [:nosigpipe :bool] [:failed :bool] [:in :string] [:out :string]])
 (l/defschema raft.wire/frame-size-ok? [[n :i32]] :bool)
-(l/defschema raft.tls/tls-conns [] [:map :i32 [:maybe PrTlsConn]])
-(l/defschema raft.tls/tls-max-frame-bytes [] :i32)
-(l/defschema raft.tls/can-app-io? [[hs :bool] [pv :bool] [nsp :bool] [failed :bool] [closed :bool]] :bool)
-(l/defschema raft.tls/can-queue-out? [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-f :i32]] :bool)
-(l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
-(l/defschema raft.tls/connect! [[ctx :i32] [host :string] [port :i32]] :i32)
-(l/defschema raft.tls/flush! [[ssl :i32]] :nil)
-(l/defschema raft.tls/send! [[ssl :i32] [msg :string]] :i32)
-(l/defschema raft.tls/failed? [[ssl :i32]] :bool)
-(l/defschema raft.tls/up? [[ssl :i32]] :bool)
-(l/defschema raft.tls/close! [[ssl :i32]] :i32)
-(l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe PrTlsCtxPair]])
+(l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
 (l/defschema raft.transport/active-server-ctx [[net PrNet]] :i32)
 (l/defschema raft.transport/active-client-ctx [[net PrNet]] :i32)
 (l/defschema raft.transport/backoff-delay-ms [[fails :i32]] :i32)
@@ -504,6 +508,12 @@
 (l/defstruct-model PrTaken [[:entries [:vec PrEntry]] [:room :i64]])
 (l/defschema raft.cluster/max-room [] :i64)
 (l/defschema raft.cluster/entry-size [[e PrEntry]] :i64)
+(l/defschema raft.cluster/max-batch-bytes [] :i64)
+(l/defschema raft.bin/size-together [[size-of [:fn :i32 :i64]] [xs [:vec :i32]]] :i64)
+(l/defschema raft.cluster/new-entry-size [[command :i32]] :i64)
+(l/defschema raft.cluster/batch-size [[commands [:vec :i32]]] :i64)
+(l/defschema raft.cluster/batch-fits? [[commands [:vec :i32]]] :bool)
+(l/defschema raft.cluster/takes? [[state PrState] [commands [:vec :i32]]] :bool)
 (l/defschema raft.cluster/take-entry [[next :i32] [taken PrTaken] [e PrEntry]] PrTaken)
 (l/defschema raft.cluster/entries-for [[log [:vec PrEntry]] [next :i32] [room :i64]] [:vec PrEntry])
 (l/defschema raft.server/answer-ms [] :i64)
@@ -534,6 +544,7 @@
 (l/defschema raft.rpc/add-read-ack [[w RpcWait] [msg PrMsg]] RpcWait)
 (l/defschema raft.rpc/log-request-index [[log [:vec PrEntry]] [cid :i32] [rid :i32]] :i32)
 (l/defschema raft.rpc/error-reply [[error :keyword] [hint :i32] [term :i32]] RpcReply)
+(l/defschema raft.rpc/answer! [[l LinksHandle] [link :i32] [reply RpcReply]] :nil)
 (l/defschema raft.rpc/waiting-reply [[term :i32]] RpcReply)
 (l/defschema raft.rpc/own-leader-hint [[srv PrServer] [rpc-state PrRpcState]] :i32)
 (l/defschema raft.rpc/send-read-check! [[srv PrServer] [seq :i32]] :nil)
@@ -541,16 +552,20 @@
 (l/defschema raft.rpc/add-wait! [[rpc-state PrRpcState] [w RpcWait]] RpcReply)
 (l/defschema raft.rpc/start-put! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq] [now :i64]] RpcReply)
 (l/defschema raft.rpc/start-read-index! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [now :i64]] RpcReply)
-(l/defschema raft.rpc/finish-waits! [[srv PrServer] [rpc-state PrRpcState]] :nat)
+(l/defschema raft.rpc/finish-waits! [[l LinksHandle] [srv PrServer] [rpc-state PrRpcState]] :nat)
 (l/defschema raft.rpc/handle-rpc-request! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq]] RpcReply)
 (l/defschema raft.rpc/poll-rpc-server! [[rpc-srv PrRpcSrv] [srv PrServer] [rpc-state PrRpcState]] :nat)
 
-(defn pr-clock [] (deref pr-now-ms))
+(defn pr-clock
+  "The server's time stands still here. The one that clients look at goes on (pr-now-ms)."
+  []
+  1000)
 (l/defschema pr-clock [] :i64)
 
 (defn pr-mk-server [role]
   {:id 1 :peers [1]
    :net {:kind :memory
+         :wire transport/noop-wire
          :addresses {}
          :server-ctx -1
          :client-ctx -1
@@ -576,7 +591,9 @@
    :learners (atom [])
    :asked (atom {})
    :metrics (atom {:node-id 1 :rpcs-sent 0 :rpcs-received 0 :wal-fsyncs 0
-                   :elections-started 0 :transfers-started 0 :batches-submitted 0})})
+                   :elections-started 0 :transfers-started 0 :batches-submitted 0})
+   :raft.limits/max-room 1048576
+   :raft.io/observer metrics/stdout-observer})
 (l/defschema pr-mk-server [[role :keyword]] PrServer)
 
 (defn pr-new-rpc-state []
@@ -627,13 +644,13 @@
         sa (:state srv)
         _ (reset! pr-fds 3)
         r1 (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :kv-put))
-        waiting1 (rpc/finish-waits! srv rs)
+        waiting1 (rpc/finish-waits! rlinks/plain-links srv rs)
         r2 (rpc/handle-rpc-request! srv rs 6 (pr-mk-req :kv-put))
-        waiting2 (rpc/finish-waits! srv rs)
+        waiting2 (rpc/finish-waits! rlinks/plain-links srv rs)
         _ (swap! sa (fn [s] (core/advance-commit (assoc s :match {1 2, 2 2}))))
-        waiting3 (rpc/finish-waits! srv rs)
+        waiting3 (rpc/finish-waits! rlinks/plain-links srv rs)
         r3 (rpc/handle-rpc-request! srv rs 7 (pr-mk-req :kv-put))
-        waiting4 (rpc/finish-waits! srv rs)]
+        waiting4 (rpc/finish-waits! rlinks/plain-links srv rs)]
     (and (= r1 (rpc/waiting-reply 2)) (= waiting1 1)
          (= r2 (rpc/waiting-reply 2)) (= waiting2 2)
          (= waiting3 0) (= (deref pr-fds) 0) (= (deref (:pending rs)) 0)
@@ -671,11 +688,11 @@
         rs (pr-new-rpc-state)
         _ (reset! pr-fds 1)
         r (rpc/handle-rpc-request! srv rs 5 (pr-mk-req :read-index))
-        waiting1 (rpc/finish-waits! srv rs)
+        waiting1 (rpc/finish-waits! rlinks/plain-links srv rs)
         _ (rpc/handle-read-msg! srv rs (pr-read-ack 2 9))
-        waiting2 (rpc/finish-waits! srv rs)
+        waiting2 (rpc/finish-waits! rlinks/plain-links srv rs)
         _ (rpc/handle-read-msg! srv rs (pr-read-ack 2 1))
-        waiting3 (rpc/finish-waits! srv rs)]
+        waiting3 (rpc/finish-waits! rlinks/plain-links srv rs)]
     (and (= r (rpc/waiting-reply 2))
          (= waiting1 1)
          (= waiting2 1)
@@ -686,7 +703,7 @@
 (defn poll-leaves-nothing-open! []
   (let [srv (pr-mk-server :leader)
         rs (pr-new-rpc-state)
-        rpc-srv (rpc/start-rpc-server! 9702)
+        rpc-srv (rpc/start-rpc-server! 9702 rlinks/plain-links)
         n (rpc/poll-rpc-server! rpc-srv srv rs)
         _ (rpc/close-rpc-server! rpc-srv)]
     (and (= n 0)

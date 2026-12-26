@@ -1,0 +1,97 @@
+;; One node among clients who say nothing, clients who don't read their answer, and one that is
+;; as it should be: the last one is served, and nothing makes the node wait.
+(ns crowd-run
+  (:require [raft.bin :as bin]
+            [raft.http-obs :as http-obs]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.tcp :as tcp]
+            [raft.transport :as transport]))
+
+(defn show [label value]
+  (println label value))
+
+(def net (transport/memory-network))
+(def node (server/new-server 1 [1] net {:election-timeout 1}))
+(def rpc-state (rpc/new-rpc-state {:max-pending 64}))
+(def rpc-server (rpc/start-rpc-server! 9431))
+(def http-server (http-obs/start-http-server! 9432))
+
+(def longest-turn (atom 0))
+
+(defn turn!
+  "One turn of the node, as run-node! has them. The longest one is remembered."
+  []
+  (let [start (tcp/now-ms)]
+    (server/tick! node)
+    (rpc/poll-rpc-server! rpc-server node rpc-state)
+    (http-obs/poll-http-server! http-server node)
+    (swap! longest-turn max (- (tcp/now-ms) start))
+    nil))
+
+(defn turns-for!
+  "Turns for `ms`, or until `(done?)`; whether it was done."
+  [ms done?]
+  (let [end (+ (tcp/now-ms) ms)]
+    (loop []
+      (turn!)
+      (cond
+        (done?) true
+        (> (tcp/now-ms) end) false
+        :else (do (tcp/sleep! 2) (recur))))))
+
+(defn ask!
+  "A client that asks for the node's status, and waits for the answer in the node's turns."
+  []
+  (let [fd (tcp/connect! "127.0.0.1" 9431)
+        answer (atom "")]
+    (tcp/send! fd (bin/encode-frame {:op :status}))
+    (turns-for! 3000 (fn [] (reset! answer (tcp/recv! fd)) (not (empty? (deref answer)))))
+    (tcp/close! fd)
+    (let [reply (bin/decode-frame (deref answer))]
+      (when (map? reply) (:id reply)))))
+
+(defn knock!
+  "`n` connections to `port`, without a word. The node lets them in meanwhile: the system's queue
+  has 64 places."
+  [n port]
+  (mapv (fn [i]
+          (when (zero? (mod i 20)) (turn!))
+          (tcp/connect! "127.0.0.1" port))
+        (range n)))
+
+(defn hung-up?
+  "Whether the node closed the connection."
+  [fd]
+  (cpp/raft_tcp_raw_recv fd)
+  (neg? (cpp/raft_tcp_raw_recv_status)))
+
+(turns-for! 1000 (fn [] (server/leader? node)))
+(show "crowd-alone:" (ask!))
+
+;; jank compiled the functions of a turn at their first call here: that time doesn't count.
+(doseq [fd (into (knock! 1 9431) (knock! 1 9432))]
+  (tcp/send-all-bounded! fd "GET /metrics HTTP/1.1\r\n\r\n")
+  (turns-for! 50 (fn [] false))
+  (tcp/close! fd))
+(reset! longest-turn 0)
+
+;; 100 at each door who say nothing.
+(def silent (into (knock! 100 9431) (knock! 100 9432)))
+(show "crowd-with-silent-ones:" (ask!))
+
+;; 40 who ask for the metrics and never read them.
+(doseq [fd (knock! 40 9432)]
+  (tcp/send-all-bounded! fd "GET /metrics HTTP/1.1\r\n\r\n"))
+(show "crowd-with-those-who-dont-read:" (ask!))
+
+(turns-for! 2000 (fn [] false))
+(show "crowd-still-there-after-2s:" (count (remove hung-up? silent)))
+(turns-for! 9000 (fn [] (every? hung-up? silent)))
+(show "crowd-still-there-after-10s:" (count (remove hung-up? silent)))
+(show "crowd-served-after-it:" (ask!))
+(show "crowd-longest-turn-under-100ms:" (< (deref longest-turn) 100))
+
+(doseq [fd silent] (tcp/close! fd))
+(rpc/close-rpc-server! rpc-server)
+(http-obs/close-http-server! http-server)

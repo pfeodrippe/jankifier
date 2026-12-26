@@ -101,6 +101,12 @@ extern \"C\" jank::runtime::object_ref raft_bin_byte(long b) {
 extern \"C\" jank::runtime::object_ref raft_bin_4_bytes(long a, long b, long c, long d) {
   const char bytes[4] = { (char)(a & 0xFF), (char)(b & 0xFF), (char)(c & 0xFF), (char)(d & 0xFF) };
   return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::string(bytes, 4));
+}
+
+extern \"C\" jank::runtime::object_ref raft_bin_9_bytes(long tag, long long n) {
+  char bytes[9] = { (char)(tag & 0xFF) };
+  for(int i = 0; i < 8; ++i) bytes[1 + i] = (char)(((unsigned long long)n >> (56 - 8 * i)) & 0xFF);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::string(bytes, 9));
 }")
 
 (defn magic [] 1380009556)
@@ -169,11 +175,6 @@ extern \"C\" jank::runtime::object_ref raft_bin_4_bytes(long a, long b, long c, 
 ;; A value to bytes
 ;; ---------------------------------------------------------------------------
 
-(defn map-items
-  "A map's keys and values in turn."
-  [m]
-  (reduce (fn [acc [k x]] (conj (conj acc k) x)) [] m))
-
 (defn least-number
   "The least of 64 bits. Written out, a program that jank compiled ahead of time reads
   another value: C++ has no such literal."
@@ -191,36 +192,76 @@ extern \"C\" jank::runtime::object_ref raft_bin_4_bytes(long a, long b, long c, 
     (integer? v) (<= (least-number) v 9223372036854775807)
     (keyword? v) true
     (string? v) true
-    (map? v) (every? (fn [x] (encodable? x (dec levels))) (map-items v))
+    (map? v) (every? (fn [[k x]] (and (encodable? k (dec levels)) (encodable? x (dec levels)))) v)
     (or (vector? v) (seq? v)) (every? (fn [x] (encodable? x (dec levels))) v)
     :else false))
+
+(defn number-bytes
+  "The byte `tag`, and then (i64-bytes n)."
+  [tag n]
+  (cpp/raft_bin_9_bytes tag n))
 
 (defn text-bytes [tag s]
   (str (byte-str tag) (u32-bytes (count s)) s))
 
-(defn items-bytes [tag items]
-  (str (byte-str tag) (u32-bytes (count items))))
+(defn items-bytes [tag how-many]
+  (str (byte-str tag) (u32-bytes how-many)))
 
-(defn add-value
-  "`parts` and then the bytes of `v`, which is `encodable?`."
-  [parts v levels]
+(defn value-bytes
+  "The bytes of `v`, which is `encodable?`. A map is its keys and values in turn."
+  [v levels]
   (cond
-    (zero? levels) parts
-    (nil? v) (conj parts (byte-str 0))
-    (boolean? v) (conj parts (byte-str (if v 2 1)))
-    (integer? v) (conj parts (str (byte-str 3) (i64-bytes v)))
-    (keyword? v) (conj parts (text-bytes 4 (subs (str v) 1)))
-    (string? v) (conj parts (text-bytes 5 v))
-    (map? v) (let [items (map-items v)]
-               (reduce (fn [acc x] (add-value acc x (dec levels)))
-                       (conj parts (items-bytes 7 items))
-                       items))
-    :else (reduce (fn [acc x] (add-value acc x (dec levels)))
-                  (conj parts (items-bytes 6 v))
-                  v)))
+    (zero? levels) ""
+    (nil? v) (byte-str 0)
+    (boolean? v) (byte-str (if v 2 1))
+    (integer? v) (number-bytes 3 v)
+    (keyword? v) (text-bytes 4 (subs (str v) 1))
+    (string? v) (text-bytes 5 v)
+    (map? v) (str (items-bytes 7 (*' 2 (count v)))
+                  (apply str (mapv (fn [[k x]] (str (value-bytes k (dec levels)) (value-bytes x (dec levels)))) v)))
+    :else (str (items-bytes 6 (count v))
+               (apply str (mapv (fn [x] (value-bytes x (dec levels))) v)))))
+
+(defn value-size
+  "How many bytes (value-bytes v levels) has, without making them."
+  [v levels]
+  (cond
+    (zero? levels) 0
+    (nil? v) 1
+    (boolean? v) 1
+    (integer? v) 9
+    (keyword? v) (+' 4 (count (str v)))
+    (string? v) (+' 5 (count v))
+    (map? v) (reduce (fn [n [k x]] (+' n (value-size k (dec levels)) (value-size x (dec levels)))) 5 v)
+    :else (reduce (fn [n x] (+' n (value-size x (dec levels)))) 5 v)))
+
+(defn size
+  "How many bytes `v` has in a frame, which has 17 more of its own."
+  [v]
+  (value-size v (max-levels)))
+
+(defn size-together
+  "How many bytes `xs` have, when `size-of` says how many one has."
+  [size-of xs]
+  (reduce (fn [n x] (+' n (size-of x))) 0 xs))
+
+(defn add-to-parts
+  "`done` with `x` too, in its last part if there is room."
+  [size-of room done x]
+  (let [left (-' (:room done) (size-of x))]
+    (if (>= left 0)
+      {:full (:full done) :last (conj (:last done) x) :room left}
+      {:full (conj (:full done) (:last done)) :last [x] :room (-' room (size-of x))})))
+
+(defn in-parts
+  "`xs` in their order, in parts that have at most `room` bytes. An item that has more is a
+  part by itself."
+  [size-of room xs]
+  (let [done (reduce (fn [done x] (add-to-parts size-of room done x)) {:full [] :last [] :room room} xs)]
+    (conj (:full done) (:last done))))
 
 (defn body-bytes [v]
-  (apply str (add-value [] v (max-levels))))
+  (value-bytes v (max-levels)))
 
 (defn frame
   "The frame that holds the value whose bytes are `body`."

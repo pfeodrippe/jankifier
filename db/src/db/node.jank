@@ -11,11 +11,15 @@
   files of one of them (db.copy)."
   (:refer-clojure :exclude [run!])
   (:require [db.copy :as copy]
+            [db.disk :as disk]
             [db.engine :as engine]
+            [db.file :as file]
             [db.requests :as requests]
             [db.txn :as txn]
+            [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.durable :as durable]
+            [raft.links :as links]
             [raft.metrics :as metrics]
             [raft.rpc :as rpc]
             [raft.server :as server]
@@ -62,38 +66,106 @@
     most))
 
 (defn log-end
-  "Up to which entry the log can be forgotten when `done` entries are done."
-  [state learners done]
-  (max (all-have state learners (- done (kept-entries)))
-       (- done (most-kept))))
+  "Up to which entry the log can be forgotten when `done` entries are done, and up to `far` of
+  them have to be forgotten for the bytes they have."
+  ([state learners done far]
+   (log-end state learners done far (kept-entries) (most-kept)))
+  ([state learners done far kept most]
+   (let [kept (max 0 kept)
+         most (max 0 most)]
+     (min done
+          (max (all-have state learners (- done kept))
+               (- done most)
+               (min done far))))))
+
+(defn long-log?
+  "Whether the log got many bytes since the last time that it had."
+  [{:keys [store log-seen] :raft.limits/keys [max-log-bytes]}]
+  (let [written (storage/written store)
+        long? (> (-' written (deref log-seen)) max-log-bytes)]
+    (when long?
+      (reset! log-seen written))
+    long?))
+
+(defn forget!
+  "Forget the log before its entry `end`, which is done. Its rows go to files first."
+  [node end]
+  (let [engine (deref (:engine node))]
+    (when (< (engine/flushed engine) end)
+      (engine/flush! engine))
+    (server/compact! (:server node) end)
+    nil))
+
+(defn worth-it?
+  "Whether to forget a log that starts at the entry `start` up to `end`: some hundred entries, or
+  any if it is a `long?` one."
+  ([start end long?]
+   (worth-it? start end long? (kept-entries)))
+  ([start end long? kept]
+   (or (>= (-' end start) kept)
+       (and long? (> end start)))))
 
 (defn shorten-log!
-  "Forget the beginning of the log, some hundred entries at a time. Its rows go to files first."
-  [node]
-  (let [engine (deref (:engine node))
-        state (deref (:state (:server node)))
-        end (log-end state (deref (:learners (:server node))) (engine/applied engine))]
-    (when (>= (- end (:snapshot-index state)) (kept-entries))
-      (when (< (engine/flushed engine) end)
-        (engine/flush! engine))
-      (server/compact! (:server node) end))
+  "Forget the beginning of the log, some hundred entries at a time, or when it got many bytes."
+  [{:keys [server engine] :db.limits/keys [kept-entries most-kept] :raft.limits/keys [max-log-bytes] :as node}]
+  (let [state (deref (:state server))
+        long? (long-log? node)
+        far (if long? (cluster/end-of-the-rest (:log state) max-log-bytes) 0)
+        end (log-end state (deref (:learners server)) (engine/applied (deref engine)) far kept-entries most-kept)]
+    (when (worth-it? (:snapshot-index state) end long? kept-entries)
+      (forget! node end))
     nil))
 
 (defn begin-term!
   "A new leader writes an entry that does nothing: with it, what earlier leaders left in the
   log is committed too (Raft, section 8)."
-  [node]
-  (let [s (deref (:state (:server node)))]
+  [{:keys [server begun-term] :raft.io/keys [observer]}]
+  (let [s (deref (:state server))]
     (when (and (= (:role s) :leader)
-               (> (:current-term s) (deref (:begun-term node))))
-      (reset! (:begun-term node) (:current-term s))
-      (metrics/log-event! :info (:id s) :leads {:term (:current-term s)})
-      (server/submit! (:server node) 0))
+               (> (:current-term s) (deref begun-term)))
+      (reset! begun-term (:current-term s))
+      (metrics/emit-event! observer :info (:id s) :leads {:term (:current-term s)})
+      (server/submit! server 0))
     nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Running
 ;; ---------------------------------------------------------------------------
+
+(defn has-rows-up-to
+  "The version up to which this node has all rows without needing to copy from another node:
+  its applied version when it is not behind its Raft snapshot, otherwise its flushed version."
+  [state engine]
+  (let [done (engine/applied engine)]
+    (if (< done (:snapshot-index state))
+      (engine/flushed engine)
+      done)))
+
+(defn report-applied!
+  "Tell `leader` up to which version this node has its database rows, so the leader knows
+  when a learner or recovering peer has finished copying and is safe to promote or hand over to."
+  [{:keys [server engine reported-applied]} leader term]
+  (let [s (deref (:state server))
+        v (has-rows-up-to s (deref engine))
+        now ((:clock server))
+        prev (deref reported-applied)]
+    (when (and (pos? leader)
+               (not= leader (:id server))
+               (or (nil? prev)
+                   (not= term (nth prev 0))
+                   (not= leader (nth prev 1))
+                   (not= v (nth prev 2))
+                   (>= (-' now (nth prev 3)) 200)))
+      (reset! reported-applied [term leader v now])
+      (server/send! server leader {:type :app :say :applied :version v})))
+  nil)
+
+(defn record-applied!
+  "Remember the highest row version that another node has reported."
+  [peer-applied msg]
+  (when (and (= (:type msg) :app) (= (:say msg) :applied) (int? (:version msg)))
+    (swap! peer-applied (fn [m] (assoc m (:from msg) (max (get m (:from msg) 0) (:version msg))))))
+  nil)
 
 (defn handle!
   "What another node says: to Raft, or to db.copy."
@@ -102,8 +174,11 @@
     (metrics/inc-counter! (:metrics server) :rpcs-received)
     (rpc/record-leader-hint! (:rpc node) (:current-term (deref (:state server))) msg)
     (rpc/handle-read-msg! server (:rpc node) msg)
+    (record-applied! (:peer-applied node) msg)
     (copy/handle! node msg)
     (server/handle-ext! server msg)
+    (when (or (= (:type msg) :append-entries) (= (:type msg) :install-snapshot))
+      (report-applied! node (:from msg) (:term msg)))
     nil))
 
 (defn step!
@@ -111,9 +186,9 @@
   [node]
   (let [{:keys [server net]} node]
     (transport/poll! net)
-    (server/tick! server)
     (doseq [msg (transport/take! net (:id server))]
       (handle! node msg))
+    (server/tick! server)
     (requests/take! node)
     (begin-term! node)
     (apply-committed! node)
@@ -126,62 +201,124 @@
 (defn wait!
   "Wait until another node or a client says something, or `ms` have passed."
   [node ms]
-  (tcp/poll-clear!)
-  (doseq [fd (concat (transport/open-links (:net node)) (requests/open-links node))]
-    (tcp/poll-add! fd))
-  (tcp/poll-wait! ms)
-  nil)
+  (tcp/wait-for! (concat (transport/open-links (:net node)) (requests/open-links node)) ms))
 
 (defn log-dir [dir]
   (str dir "/log"))
 
 (defn made?
   "Whether `dir` has the data of a node."
-  [dir]
-  (durable/file-exists? (storage/path-in (log-dir dir))))
+  ([dir] (made? disk/os-disk dir))
+  ([d dir] (durable/file-exists? d (storage/path-in (log-dir dir)))))
 
 (defn make!
   "Make the data directory `dir` of the node `id`, which has none yet. `members` are the nodes
   that begin a new database together, or [] for a node that is added to one
-  (db.client/add-node!).
+  (db.client/add-node!). Rows without a log, as db.backup/restore! leaves them when it fails, are
+  refused: Raft would begin before them.
 
   A node that lost its directory must not make another: it has forgotten what it promised to
   the others. Remove it, and add a node with a new number."
-  [id members dir]
-  (when (made? dir)
-    (throw (ex-info (str "db: " dir " has a node's data already") {:dir dir})))
-  (durable/make-dir! dir)
-  (storage/open! (log-dir dir) (core/new-state id members))
-  nil)
+  ([id members dir]
+   (make! id members dir {}))
+  ([id members dir opts]
+   (let [d (or (:db.io/disk opts) disk/os-disk)]
+     (when (made? d dir)
+       (throw (ex-info (str "db: " dir " has a node's data already") {:dir dir})))
+     (when (copy/rows? d dir)
+       (throw (ex-info (str "db: " dir " has rows, but no log that goes on behind them") {:dir dir})))
+     (durable/make-dir! d dir)
+     (storage/open! (log-dir dir) (core/new-state id members) (assoc opts :raft.io/disk d))
+     nil)))
+
+(defn network!
+  "The links to the other nodes, encrypted if there are certificates `files`."
+  [mine token files]
+  (if (some? files)
+    (transport/tls-network mine (assoc files :token token))
+    (transport/tcp-network mine {:token token})))
+
+(defn client-files
+  "The certificates for the links to clients: those that they show are signed by :client-ca, or
+  by the same authority as those of the nodes when there is none."
+  [files]
+  (when (some? files)
+    (assoc files :ca (or (:client-ca files) (:ca files)))))
 
 (defn start!
   "The node `id` with its data in `dir` (make!), which goes on where it stopped. `nodes` has
   for each node its host, the port for other nodes and the port for clients:
     {1 [\"10.0.0.1\" 9601 9701] ...}
-  `opts` has the :token that all have to know, if any, and Raft's :election-timeout in ms."
+  `opts` has the :token that all have to know, if any, and Raft's :election-timeout in ms.
+  With :tls all links are encrypted, and everybody has to show a certificate:
+    {:cert \"node.crt\" :key \"node.key\" :ca \"nodes-ca.crt\" :client-ca \"clients-ca.crt\"}
+  Nodes show one that :ca signed, and clients one of :client-ca. If that is left out, :ca signs
+  those of clients too. Then a client could pass for a node, so give them an authority of their
+  own."
   [id nodes dir opts]
-  (when-not (get nodes id)
-    (throw (ex-info (str "db: node " id " isn't one of the nodes") {:id id :nodes nodes})))
-  (when-not (made? dir)
-    (throw (ex-info (str "db: " dir " has no data of a node") {:dir dir})))
-  (let [addresses (reduce (fn [m [id [host port _]]] (assoc m id [host port])) {} nodes)
-        [_ _ client-port] (get nodes id)
-        store (storage/open! (log-dir dir) (core/new-state id []))
-        net (assoc (transport/tcp-network {id (get addresses id)} {:token (:token opts)})
-                   :addresses addresses)]
-    {:server (server/new-server id (sort (keys nodes)) net
-                                {:store store
-                                 :apply (fn [contents command] nil)
-                                 :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))})
-     :net net
-     :nodes nodes
-     :dir dir
-     :token (:token opts)
-     :engine (atom (copy/open! dir))
-     :copy (atom nil)
-     :rpc (rpc/new-rpc-state {})
-     :begun-term (atom 0)
-     :requests (requests/listen! client-port)}))
+  (let [d (or (:db.io/disk opts) disk/os-disk)]
+    (when-not (get nodes id)
+      (throw (ex-info (str "db: node " id " isn't one of the nodes") {:id id :nodes nodes})))
+    (when-not (made? d dir)
+      (throw (ex-info (str "db: " dir " has no data of a node") {:dir dir})))
+    (let [addresses (reduce (fn [m [id [host port _]]] (assoc m id [host port])) {} nodes)
+          [_ _ client-port] (get nodes id)
+          observer (or (:raft.io/observer opts) metrics/stdout-observer)
+          client-links (or (:raft.io/links opts) (links/certificates! (client-files (:tls opts))))
+          kept (or (:db.limits/kept-entries opts) (kept-entries))
+          most (max kept (or (:db.limits/most-kept opts) (most-kept)))
+          max-log-bytes (or (:raft.limits/max-log-bytes opts) (cluster/max-log-bytes))
+          engine-opts {:db.io/disk d
+                       :db.limits/max-recent (or (:db.limits/max-recent opts) (engine/max-recent))
+                       :db.limits/part-size (or (:db.limits/part-size opts) (engine/part-size))
+                       :db.limits/max-block (or (:db.limits/max-block opts) (file/max-block))
+                       :db.limits/copy-part-size (or (:db.limits/copy-part-size opts) (copy/part-size))}
+          store-opts {:raft.io/disk d
+                      :raft.limits/long-file-bytes (or (:raft.limits/long-file-bytes opts) 16777216)
+                      :raft.limits/part-bytes (or (:raft.limits/part-bytes opts) (storage/part-bytes))}
+          store (storage/open! (log-dir dir) (core/new-state id []) store-opts)
+          net (if-let [injected (:net opts)]
+                (assoc injected :addresses addresses :token (:token opts))
+                (assoc (network! {id (get addresses id)} (:token opts) (:tls opts))
+                       :addresses addresses))]
+      {:server (server/new-server id (sort (keys nodes)) net
+                                  {:store store
+                                   :apply (fn [contents command] nil)
+                                   :clock (:clock opts)
+                                   :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))
+                                   :raft.io/observer observer
+                                   :raft.limits/max-room (or (:raft.limits/max-room opts) (cluster/max-room))})
+       :net net
+       :store store
+       :nodes nodes
+       :dir dir
+       :token (:token opts)
+       :files (:tls opts)
+       :db.io/disk d
+       :db.io/opts engine-opts
+       :raft.io/observer observer
+       :db.limits/kept-entries kept
+       :db.limits/most-kept most
+       :raft.limits/max-log-bytes max-log-bytes
+       :engine (atom (copy/open! dir engine-opts))
+       :copy (atom nil)
+       :peer-applied (atom {})
+       :reported-applied (atom nil)
+       :rpc (rpc/new-rpc-state {})
+       :begun-term (atom 0)
+       :log-seen (atom 0)
+       :requests (requests/listen! client-port client-links)})))
+
+(defn reload-certificates!
+  "Read the files of the certificates again. Links that are open stay, and new ones use the new
+  certificates. If these can't be used, the old ones stay."
+  [{:keys [files net requests server] :raft.io/keys [observer]}]
+  (when-let [fs files]
+    (let [{:keys [cert key ca]} fs
+          nodes? (transport/reload-tls! net cert key ca)
+          clients? (links/reload-certificates! (:req/links requests) (client-files fs))]
+      (metrics/emit-event! observer :info (:id server) :certificates {:nodes nodes? :clients clients?})))
+  nil)
 
 (defn stop!
   "Close all links. What the node has is on its disk already."

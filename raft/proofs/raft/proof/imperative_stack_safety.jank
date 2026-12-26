@@ -18,7 +18,8 @@
             [raft.durable :as durable]
             [raft.storage :as storage]
             [raft.proof.bytes]
-            [raft.proof.link-schemas :as links]
+            [raft.proof.link-schemas :as links :refer [TlsLink]]
+            [raft.guests :as guests]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.transport :as transport]
@@ -132,7 +133,7 @@
 
 ;; Schemas on the REAL production raft.durable & raft.storage imperative functions (ZERO defmodel on jank code!)
 (l/defschema raft.durable/parent-dir [[path :string]] :string)
-(l/defschema raft.durable/file-exists? [[path :string]] :bool)
+(l/defschema raft.durable/os-file-exists? [[path :string]] :bool)
 
 ;; ===========================================================================
 ;; STACK C: Real OpenSSL / mTLS & TCP Syscall Worlds & Whole-Stack Proofs
@@ -354,7 +355,7 @@
       (l/simp [run-real-tcp-poll-and-close! tcp-poll-close-ok? tcp/tcp-buffers tcp/tcp-dead
                tcp/listen! tcp/accept! tcp/connect! tcp/poll-clear! tcp/poll-add!
                tcp/poll-wait! tcp/poll-ready-at? tcp/peek-header-len tcp/poll-ready?
-               tcp/has-complete-frame? tcp/max-frame-bytes tcp/failed? tcp/close!
+               tcp/has-complete-frame? tcp/max-frame-bytes tcp/failed? tcp/close! guests/known!
                posix-tcp-listen posix-tcp-accept posix-tcp-connect posix-tcp-poll-clear
                posix-tcp-poll-add posix-tcp-poll-wait posix-tcp-poll-revents posix-tcp-raw-close
                get dissoc assoc List/nth-by-lookup hr])
@@ -362,7 +363,7 @@
        (l/simp [run-real-tcp-poll-and-close! tcp-poll-close-ok? tcp/tcp-buffers tcp/tcp-dead
                 tcp/listen! tcp/accept! tcp/connect! tcp/poll-clear! tcp/poll-add!
                 tcp/poll-wait! tcp/poll-ready-at? tcp/peek-header-len tcp/poll-ready?
-                tcp/has-complete-frame? tcp/max-frame-bytes tcp/failed? tcp/close!
+                tcp/has-complete-frame? tcp/max-frame-bytes tcp/failed? tcp/close! guests/known!
                 posix-tcp-listen posix-tcp-accept posix-tcp-connect posix-tcp-poll-clear
                 posix-tcp-poll-add posix-tcp-poll-wait posix-tcp-poll-revents posix-tcp-raw-close
                 get dissoc assoc List/nth-by-lookup hr hr2])])]})
@@ -416,10 +417,10 @@
   (deref tls-hs-rc))
 (l/defschema openssl-raw-handshake [[ssl :i64] [is-server :i64]] :i64)
 
-(defn openssl-raw-write [ssl data len]
+(defn openssl-raw-write [ssl data off len]
   (swap! tls-app-io-calls inc)
   len)
-(l/defschema openssl-raw-write [[ssl :i64] [data :string] [len :i32]] :i32)
+(l/defschema openssl-raw-write [[ssl :i64] [data :string] [off :i32] [len :i32]] :i32)
 
 (defn openssl-raw-read [ssl]
   (swap! tls-app-io-calls inc)
@@ -455,32 +456,18 @@
 (l/defcpp-model "raft_tls_raw_close" openssl-raw-close)
 (l/defcpp-model "raft_tls_raw_free_ctx" openssl-raw-free-ctx)
 
-(l/defstruct-model TlsConn
-  [[:server :bool]
-   [:handshaken :bool]
-   [:peer-verified :bool]
-   [:nosigpipe :bool]
-   [:failed :bool]
-   [:in :string]
-   [:out :string]])
 
-(l/defschema raft.tls/tls-conns [] [:map :i64 [:maybe TlsConn]])
-(l/defschema raft.tls/tls-max-frame-bytes [] :i32)
-(l/defschema raft.tls/can-app-io?
-  [[handshaken :bool] [peer-verified :bool] [nosigpipe :bool] [failed :bool] [closed :bool]] :bool)
-(l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
+(l/defschema raft.tls/tls-conns [] [:map :i64 [:maybe TlsLink]])
 (l/defschema raft.tls/should-free-ctx? [[ctx :i64]] :bool)
-(l/defschema raft.tls/can-drain-buffered?
-  [[handshaken :bool] [peer-verified :bool] [closed :bool] [buf-len :i32] [header-len :i32] [max-frame :i32]] :bool)
-(l/defschema raft.tls/can-queue-out?
-  [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-frame :i32]] :bool)
-(l/defschema raft.tls/peek-header-len [[buf :string]] :i64)
 (l/defschema raft.tls/server-ctx [[cert :string] [key :string] [ca :string]] :i64)
 (l/defschema raft.tls/client-ctx [[cert :string] [key :string] [ca :string]] :i64)
 (l/defschema raft.tls/client-ctx-nocert [[ca :string]] :i64)
 (l/defschema raft.tls/listen! [[port :i64]] :i64)
 (l/defschema raft.tls/accept! [[lfd :i64] [ctx :i64]] :i64)
 (l/defschema raft.tls/connect! [[ctx :i64] [host :string] [port :i64]] :i64)
+(l/defschema raft.tls/keep-new! [[ssl :i64] [server? :bool]] :nil)
+(l/defschema raft.tls/flush-out! [[ssl :i64] [c TlsLink] [now :i64]] :nil)
+(l/defschema raft.tls/queue-frame! [[ssl :i64] [c TlsLink] [data :string]] :nil)
 (l/defschema raft.tls/flush! [[ssl :i64]] :nil)
 (l/defschema raft.tls/send! [[ssl :i64] [data :string]] :i32)
 (l/defschema raft.tls/poll! [[ssl :i64]] :string)
@@ -583,7 +570,7 @@
    [(l/if [hctx (<= ctx 0)]
       (l/simp [run-real-tls-accept-close! tls-accept-close-ok? tls/tls-conns
                tls/server-ctx tls/client-ctx tls/client-ctx-nocert tls/listen!
-               tls/accept! tls/failed? tls/send! tls/close!
+               tls/accept! tls/keep-new! tcp/now-ms posix-tcp-now-ms tls/failed? tls/send! tls/close! guests/known!
                tls/should-free-ssl? tls/tls-max-frame-bytes
                openssl-server-ctx openssl-client-ctx openssl-client-ctx-nocert openssl-listen
                openssl-raw-accept openssl-raw-close get assoc dissoc
@@ -592,7 +579,7 @@
         [(l/have haccn (not (< 0 accept-rc)) :by [l/omega])
          (l/simp [run-real-tls-accept-close! tls-accept-close-ok? tls/tls-conns
                   tls/server-ctx tls/client-ctx tls/client-ctx-nocert tls/listen!
-                  tls/accept! tls/failed? tls/send! tls/close!
+                  tls/accept! tls/keep-new! tcp/now-ms posix-tcp-now-ms tls/failed? tls/send! tls/close! guests/known!
                   tls/should-free-ssl? tls/tls-max-frame-bytes
                   openssl-server-ctx openssl-client-ctx openssl-client-ctx-nocert openssl-listen
                   openssl-raw-accept openssl-raw-close get assoc dissoc
@@ -602,7 +589,7 @@
          (l/if [hnsp (= nsp-rc 1)]
            (l/simp [run-real-tls-accept-close! tls-accept-close-ok? tls/tls-conns
                     tls/server-ctx tls/client-ctx tls/client-ctx-nocert tls/listen!
-                    tls/accept! tls/failed? tls/send! tls/close!
+                    tls/accept! tls/keep-new! tcp/now-ms posix-tcp-now-ms tls/failed? tls/send! tls/close! guests/known!
                     tls/should-free-ssl? tls/tls-max-frame-bytes
                     openssl-server-ctx openssl-client-ctx openssl-client-ctx-nocert openssl-listen
                     openssl-raw-accept openssl-raw-nosigpipe openssl-raw-close get assoc dissoc
@@ -610,7 +597,7 @@
            [(l/have hnsp2 (not (= 1 nsp-rc)) :by [l/omega])
             (l/simp [run-real-tls-accept-close! tls-accept-close-ok? tls/tls-conns
                      tls/server-ctx tls/client-ctx tls/client-ctx-nocert tls/listen!
-                     tls/accept! tls/failed? tls/send! tls/close!
+                     tls/accept! tls/keep-new! tcp/now-ms posix-tcp-now-ms tls/failed? tls/send! tls/close! guests/known!
                      tls/should-free-ssl? tls/tls-max-frame-bytes
                      openssl-server-ctx openssl-client-ctx openssl-client-ctx-nocert openssl-listen
                      openssl-raw-accept openssl-raw-nosigpipe openssl-raw-close get assoc dissoc
@@ -649,19 +636,16 @@
     (= (tls-hs-ok? hs-rc (run-real-tls-handshake-gate! hs-rc)) true)
     {:proof
    [(l/if [h0 (= hs-rc 0)]
-      [(l/simp [run-real-tls-handshake-gate! tls/tls-conns tls/connect!
+      [(l/simp [run-real-tls-handshake-gate! tls/tls-conns tls/connect! tls/keep-new! tcp/now-ms posix-tcp-now-ms
                 openssl-raw-connect openssl-raw-nosigpipe get assoc])
-       (l/simp [tls/poll! openssl-raw-handshake get assoc hne1 h0])
-       (l/simp [tls/failed? tls/close! tls/should-free-ssl? tls-hs-ok?
+       (l/simp [tls/poll! tcp/now-ms posix-tcp-now-ms tcp/link-stalled? tcp/send-timeout-ms l/jank-sub l/jank-wrap32 l/jank-wrap64 openssl-raw-handshake get assoc hne1 h0])
+       (l/simp [tls/failed? tls/close! guests/known! tls/should-free-ssl? tls-hs-ok?
                 openssl-raw-close get assoc dissoc h0])]
-      [(l/simp [run-real-tls-handshake-gate! tls/tls-conns tls/connect!
+      [(l/simp [run-real-tls-handshake-gate! tls/tls-conns tls/connect! tls/keep-new! tcp/now-ms posix-tcp-now-ms
                 openssl-raw-connect openssl-raw-nosigpipe get assoc])
-       (l/simp [tls/poll! openssl-raw-handshake get assoc hne1 h0])
-       (l/simp [tls/flush! tls/can-app-io? get assoc])
-       (l/rw [l/state-loop-succ])
-       (l/simp [tls/can-app-io? tls/can-drain-buffered? tls/peek-header-len tls/tls-max-frame-bytes
-                tls/failed? tls/close! tls/should-free-ssl? tls-hs-ok?
-                openssl-raw-close get assoc dissoc Int32/<=-by-value Int32/less-by-value h0])])]}))
+       (l/simp [tls/poll! tcp/now-ms posix-tcp-now-ms tcp/link-stalled? tcp/send-timeout-ms l/jank-sub l/jank-wrap32 l/jank-wrap64 openssl-raw-handshake get assoc hne1 h0])
+       (l/simp [tls/failed? tls/close! guests/known! tls/should-free-ssl? tls-hs-ok?
+                openssl-raw-close get assoc dissoc h0])])]}))
 
 ;; Negative non-vacuity mutant on REAL mTLS close!:
 ;; Forgetting `(swap! tbl dissoc ssl)` causes double SSL_free!
@@ -795,7 +779,7 @@
 
 (l/defstruct-model ReadIndexRes
   [[:ok :bool]
-   [:read-index :i32]
+   [:read-index :i64]
    [:term :nat]])
 
 (l/defschema raft.core/membership [[state RaftState]] [:vec :i32])

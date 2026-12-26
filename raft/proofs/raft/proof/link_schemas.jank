@@ -1,9 +1,15 @@
 (ns raft.proof.link-schemas
   "The types of raft.tcp's links to other nodes, for the proofs that go through
-  them, and a peer that answers a dial at once, for those about something else."
+  them, the sockets of encrypted links, and a peer that answers a dial at once, for those about
+  something else."
   (:require [jank2lean :as l]
             [raft.proof.bytes]
-            [raft.tcp]))
+            [raft.guests]
+            [raft.links :as links]
+            [raft.metrics :as metrics]
+            [raft.tcp]
+            [raft.tls :as tls]
+            [raft.transport :as transport]))
 
 (l/defstruct-model Link
   [[:up? :bool]
@@ -31,9 +37,137 @@
 (l/defschema raft.tcp/keep-accepted! [[fd :i32]] :nil)
 (l/defschema raft.tcp/now-ms [] :i64)
 (l/defschema raft.tcp/wait! [[fd :i32] [ms :i64]] :nil)
-(l/defschema raft.tcp/queue-frame! [[fd :i32] [link Link] [data :string]] :nil)
+(l/defschema raft.tcp/queue-bytes! [[fd :i32] [link Link] [data :string]] :nil)
+(l/defschema raft.tcp/post-bytes! [[fd :i32] [data :string]] :i32)
 (l/defschema raft.tcp/post! [[fd :i32] [data :string]] :i32)
 (l/defschema raft.tcp/close! [[fd :i32]] :i32)
 
+;; Those who connect, and are there without a word (raft.guests).
+(l/defstruct-model Guest [[:door :i64] [:since :i64]])
+(l/defschema raft.guests/silent-guests [] [:map :i64 Guest])
+(l/defschema raft.guests/max-silent [] :nat)
+(l/defschema raft.guests/silence-ms [] :i64)
+(l/defschema raft.guests/silent-at [[guests [:map :i64 Guest]] [door :i64]] :nat)
+(l/defschema raft.guests/room-at? [[guests [:map :i64 Guest]] [door :i64]] :bool)
+(l/defschema raft.guests/room? [[door :i64]] :bool)
+(l/defschema raft.guests/open-doors [[doors [:vec :i32]]] [:vec :i32])
+(l/defschema raft.guests/came! [[door :i64] [conn :i64] [now :i64]] :nil)
+(l/defschema raft.guests/known! [[conn :i64]] :nil)
+(l/defschema raft.guests/silent-too-long? [[conn :i64] [now :i64]] :bool)
+(l/defschema raft.tcp/accept! [[lfd :i32]] :i32)
+(l/defschema raft.tcp/let-in! [[listener :i32]] [:vec :i32])
+(l/defschema raft.tcp/gone? [[fd :i32]] :bool)
+
+;; Those who are leaving, once they have their answer.
+(l/defschema raft.tcp/tcp-leaving [] [:vec :i32])
+(l/defschema raft.tcp/done-with? [[fd :i32]] :bool)
+(l/defschema raft.tcp/close-when-sent! [[fd :i32]] :nil)
+(l/defschema raft.tcp/close-sent! [] :nil)
+(l/defschema raft.tcp/unsent? [[fd :i32]] :bool)
+
+;; Encrypted links (raft.tls).
+(l/defstruct-model TlsLink
+  [[:server :bool] [:handshaken :bool] [:peer-verified :bool]
+   [:nosigpipe :bool] [:failed :bool] [:in :string] [:out :string] [:since :i64]])
+(l/defschema raft.tls/tls-conns [] [:map :i32 [:maybe TlsLink]])
+(l/defschema raft.tls/tls-max-frame-bytes [] :i32)
+(l/defschema raft.tls/can-app-io?
+  [[handshaken :bool] [peer-verified :bool] [nosigpipe :bool] [failed :bool] [closed :bool]] :bool)
+(l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
+(l/defschema raft.tls/can-drain-buffered?
+  [[handshaken :bool] [peer-verified :bool] [closed :bool] [buf-len :i32] [header-len :i32] [max-frame :i32]] :bool)
+(l/defschema raft.tls/can-queue-out?
+  [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-frame :i32]] :bool)
+(l/defschema raft.tls/peek-header-len [[buf :string]] :i64)
+(l/defschema raft.tls/keep-new! [[ssl :i32] [server? :bool]] :nil)
+(l/defschema raft.tls/connect! [[ctx :i32] [host :string] [port :i32]] :i32)
+(l/defschema raft.tls/accept! [[lfd :i32] [ctx :i32]] :i32)
+(l/defschema raft.tls/let-in! [[listener :i32] [ctx :i32]] [:vec :i32])
+(l/defschema raft.tls/flush-out! [[ssl :i32] [c TlsLink] [now :i64]] :nil)
+(l/defschema raft.tls/queue-frame! [[ssl :i32] [c TlsLink] [data :string]] :nil)
+(l/defschema raft.tls/flush! [[ssl :i32]] :nil)
+(l/defschema raft.tls/send! [[ssl :i32] [data :string]] :i32)
+(l/defschema raft.tls/poll! [[ssl :i32]] :string)
+(l/defschema raft.tls/failed? [[ssl :i32]] :bool)
+(l/defschema raft.tls/up? [[ssl :i32]] :bool)
+(l/defschema raft.tls/close! [[ssl :i32]] :i32)
+(l/defschema raft.tls/server-ctx [[cert :string] [key :string] [ca :string]] :i32)
+(l/defschema raft.tls/client-ctx [[cert :string] [key :string] [ca :string]] :i32)
+(l/defschema raft.tls/should-free-ctx? [[ctx :i32]] :bool)
+(l/defschema raft.tls/free-ctx! [[ctx :i32]] :i32)
+(l/defschema raft.tls/unsent? [[ssl :i32]] :bool)
+(l/defschema raft.tls/tls-leaving [] [:vec :i32])
+(l/defschema raft.tls/close-when-sent! [[ssl :i32]] :nil)
+(l/defschema raft.tls/close-sent! [] :nil)
+
+;; Links to those who ask something, plain ones and encrypted ones (raft.links).
+(l/defstruct-model TlsCtxPair [[:server-ctx :i32] [:client-ctx :i32]])
+(l/defstruct-model CertificateFiles [[:cert :string] [:key :string] [:ca :string]])
+(l/defstruct-model TlsReloadPlan
+  [[:ok :bool] [:server-ctx :i32] [:client-ctx :i32]
+   [:free-old-sctx :bool] [:free-old-cctx :bool]
+   [:free-new-sctx :bool] [:free-new-cctx :bool]])
+(l/defschema raft.tls/reload-plan [[old-s :i32] [old-c :i32] [new-s :i32] [new-c :i32]] TlsReloadPlan)
+(l/defschema raft.tls/reload-contexts! [[ctx-atom [:atom TlsCtxPair]] [cert :string] [key :string] [ca :string]] :bool)
+
+(l/model-cprotocols! ObserverHandle [metrics/Observer] [metrics/StdoutObserver])
+(l/defschema raft.metrics/stdout-observer [] ObserverHandle)
+(l/defschema raft.metrics/emit-event!
+  [[observer ObserverHandle] [level :keyword] [node-id :i32] [event :keyword] [fields :any]] :nil)
+
+(l/model-cprotocols! PeerWireHandle [transport/PeerWire] [transport/NoopWire])
+(l/defschema raft.transport/noop-wire [] PeerWireHandle)
+
+(l/defschema raft.links/tls-contexts [] [:map :i64 [:maybe TlsCtxPair]])
+(l/defschema raft.links/next-tls-id [] :i64)
+(l/model-cprotocols! LinksHandle [links/Links] [links/PlainLinks links/TlsLinks])
+(l/defschema raft.links/plain-links [] LinksHandle)
+(l/defschema links/certificates! [[files [:maybe CertificateFiles]]] LinksHandle)
+(l/defschema links/reload-certificates! [[l LinksHandle] [files [:maybe CertificateFiles]]] :bool)
+(l/defschema links/forget-certificates! [[l LinksHandle]] :nil)
+(l/defschema links/let-in! [[l LinksHandle] [listener :i32]] [:vec :i32])
+(l/defschema links/sockets [[l LinksHandle] [xs [:vec :i32]]] [:vec :i32])
+
 (defn answers-at-once [fd] 1)
 (l/defschema answers-at-once [[fd :i32]] :i32)
+
+;; An encrypted link isn't a descriptor of the system: OpenSSL has a number for it, and its
+;; socket has another one.
+(def sockets-of-links (atom {}))
+(l/defschema sockets-of-links [] [:map :i32 :i32])
+
+(defn socket-model [link]
+  (get (deref sockets-of-links) link -1))
+(l/defschema socket-model [[link :i32]] :i32)
+(l/defcpp-model "raft_tls_raw_socket" socket-model)
+(l/defschema raft.tls/socket [[ssl :i32]] :i32)
+(l/defschema raft.tls/sockets [[links [:vec :i32]]] [:vec :i32])
+
+(l/deflemma looking-up-a-socket-changes-nothing [[w :world] [link :i32]]
+  (= (l/after w (tls/socket link)) w)
+  {:proof [(l/simp [tls/socket socket-model])]})
+
+(l/deflemma looking-up-a-link-socket-changes-nothing [[w :world] [l LinksHandle] [link :i32]]
+  (= (l/after w (links/socket l link)) w)
+  {:proof [(l/cases l
+             (:PlainLinks) [(l/simp [links/socket links/PlainLinks-Links-socket])]
+             (:TlsLinks ctx-id) [(l/simp [links/socket links/TlsLinks-Links-socket looking-up-a-socket-changes-nothing])])]})
+
+(l/deflemma the-sockets-of-link-list [[w :world] [l LinksHandle] [xs [:vec :i32]] [fd :i32]]
+  (and (= (l/after w (links/sockets l xs)) w)
+       (l/iff (l/in? fd (l/result w (links/sockets l xs)))
+              (l/exists [link :in xs] (= (l/result w (links/socket l link)) fd))))
+  {:proof [(l/cases l
+             (:PlainLinks)
+               [(l/have plain-reads := (l/mapv-reads (fn [s x] [x s]) xs [[] w]))
+                (l/simp :at plain-reads)
+                (l/simp [links/sockets links/socket links/PlainLinks-Links-socket plain-reads])]
+             (:TlsLinks ctx-id)
+               [(l/simp [links/sockets links/socket links/TlsLinks-Links-socket
+                         looking-up-a-socket-changes-nothing l/mapv-reads])])]})
+
+(l/deflemma the-sockets-of-links [[w :world] [links [:vec :i32]] [fd :i32]]
+  (and (= (l/after w (tls/sockets links)) w)
+       (l/iff (l/in? fd (l/result w (tls/sockets links)))
+              (l/exists [link :in links] (= (l/result w (tls/socket link)) fd))))
+  {:proof [(l/simp [tls/sockets l/mapv-reads looking-up-a-socket-changes-nothing])]})

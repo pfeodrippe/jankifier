@@ -1,19 +1,46 @@
 (ns raft.transport
   "Hardened pluggable message transport. Memory transport is deterministic; TCP
   and mTLS transports use the zero-EDN binary TLV + CRC32 codec (raft.bin) with
-  bounded frame sizes (4 MiB), recipient binding on accepted sockets,
+  bounded frame sizes (2 MiB), recipient binding on accepted sockets,
   authentication tokens, and automatic dead-socket eviction with backoff."
-  (:require [raft.tcp :as tcp]
+  (:require [jankifier.core :refer [defcprotocol defcstruct]]
+            [raft.guests :as guests]
+            [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.bin :as bin]
             [raft.wire :as wire]))
 
 (cpp/raw "#include <jank/runtime/core/make_box.hpp>")
 
+(defcprotocol PeerWire
+  "Strictly-typed raw frame dispatch for injected/simulated peer networks."
+  (post-peer! :bool [[this PeerWire] [from :i32] [to :i32] [frame :string]]))
+
+(defcstruct NoopWire
+  "Default unused `PeerWire` for non-wire transports."
+  []
+  PeerWire
+  (post-peer! :bool [[this NoopWire] [from :i32] [to :i32] [frame :string]]
+    false))
+
+(def noop-wire (NoopWire))
+
+(defn wire-network
+  "A peer network that delivers frames through `wire` (a `PeerWire`) and receives into `:queues`."
+  [wire opts]
+  {:kind :wire
+   :wire wire
+   :queues (atom {})
+   :sent (atom 0)
+   :opts opts
+   :token (:token opts)
+   :partition (or (:partition opts) (atom #{}))})
+
 (defn memory-network
   ([] (memory-network {}))
   ([opts]
    {:kind :memory
+    :wire noop-wire
     :queues (atom {})
     :sent (atom 0)
     :opts opts
@@ -44,6 +71,7 @@
            (tcp/close! lfd)))
        (throw (ex-info "raft tcp-network failed to bind listener" {:listeners listeners})))
      {:kind :tcp
+      :wire noop-wire
       :addresses addresses
       :listeners (atom listeners)
       :connections (atom {})
@@ -113,6 +141,7 @@
                       {:server-ctx sctx :client-ctx cctx :listeners listeners})))
     (swap! tls-live-ctxs assoc sctx {:server-ctx sctx :client-ctx cctx})
     {:kind :tls
+     :wire noop-wire
      :addresses addresses
      :cert cert :key key :ca ca
      :server-ctx sctx
@@ -154,7 +183,7 @@
 (defn backoff-delay-ms
   "Bounded linear reconnect backoff in milliseconds (10ms per failure, capped at 500ms)."
   [fails]
-  (min 500 (* 10 fails)))
+  (* 10 (min 50 fails)))
 
 (defn record-backoff! [net pair]
   (when (:backoff net)
@@ -180,7 +209,11 @@
     true))
 
 (defn send! [net from to msg]
-  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+  (cond
+    (= (:kind net) :wire)
+    (post-peer! (:wire net) from to (bin/encode-frame (assoc msg :from from :to to :auth (:token net))))
+
+    (or (= (:kind net) :tcp) (= (:kind net) :tls))
     (let [pair [from to]
           clients (:clients net)
           tls? (= (:kind net) :tls)
@@ -223,6 +256,8 @@
                   (evict-client! net pair fd tls?)
                   false)))))
         false))
+
+    :else
     (memory-send! net from to msg)))
 
 (defn auth-ok? [net msg]
@@ -256,13 +291,10 @@
   (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
     (let [tls? (= (:kind net) :tls)]
       (doseq [[id lfd] (deref (:listeners net))]
-        (loop []
-          (let [fd (if tls?
-                     (tls/accept! lfd (active-server-ctx net))
-                     (tcp/accept! lfd))]
-            (when (pos? fd)
-              (swap! (:connections net) assoc fd id)
-              (recur)))))
+        (doseq [conn (if tls?
+                       (tls/let-in! lfd (active-server-ctx net))
+                       (tcp/let-in! lfd))]
+          (swap! (:connections net) assoc conn id)))
       (let [conns (deref (:connections net))
             fds (vec (distinct (concat (keys conns)
                                        (vals (deref (:clients net))))))
@@ -296,7 +328,10 @@
                           (if (and msg
                                    (auth-ok? net msg)
                                    (or (nil? expected-to) (= expected-to (:to msg))))
-                            (do (enqueue! net (:to msg) msg) (recur (inc cnt)))
+                            (do
+                              (guests/known! fd)
+                              (enqueue! net (:to msg) msg)
+                              (recur (inc cnt)))
                             (recur cnt)))))))
                 0
                 ready-fds)]
@@ -304,7 +339,8 @@
           ;; reached EOF/error during poll() so FDs are never leaked or double-closed.
           ;; Every one, ready or not: a link to a silent peer is never ready to read.
           (doseq [fd fds]
-            (let [dead? (if tls? (tls/failed? fd) (tcp/failed? fd))]
+            (let [dead? (or (if tls? (tls/failed? fd) (tcp/failed? fd))
+                            (guests/silent-too-long? fd (tcp/now-ms)))]
               (when dead?
                 (let [in-conns? (contains? (deref (:connections net)) fd)
                       client-pairs (keep (fn [[pair cfd]] (when (= cfd fd) pair))
@@ -325,9 +361,9 @@
   "The descriptors on which other nodes can say something, to wait for."
   [net]
   (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
-    (vec (distinct (concat (vals (deref (:listeners net)))
-                           (keys (deref (:connections net)))
-                           (vals (deref (:clients net))))))
+    (let [links (concat (keys (deref (:connections net))) (vals (deref (:clients net))))]
+      (vec (distinct (concat (guests/open-doors (vals (deref (:listeners net))))
+                             (if (= (:kind net) :tls) (tls/sockets links) links)))))
     []))
 
 (defn close-network! [net]

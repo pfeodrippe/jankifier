@@ -1,0 +1,115 @@
+(ns raft.proof.log-size
+  "How much of a long log stays: a node of the database that wrote many bytes forgets the log up
+  to raft.cluster/end-of-the-rest (db.node/shorten-log!).
+
+    - what-stays-of-a-log-is-small: what stays has at most the bytes that it may have.
+
+  That what is forgotten isn't needed any more is proved in db.proof.shortening."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [raft.bin :as bin]
+            [raft.cluster :as cluster]
+            [raft.proof.model :refer [Entry]]
+            [raft.proof.limited-sends :as sends :refer [size-of-all]]
+            [raft.proof.logmatch-safety :as lm :refer [contig-from?]]
+            [raft.proof.sizes :as sizes]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.core :refer [Int if-fails if-holds ite-true rfl]]))
+
+(l/deflemma one-before
+  [[log [:vec Entry]] [n :nat] [room Int]]
+  (= (cluster/how-many-before log (+ n 1) room)
+     (if (<= (cluster/entry-size (nth log n)) room)
+       (cluster/how-many-before log n (-' room (cluster/entry-size (nth log n))))
+       (+ n 1)))
+  {:proof [(l/rw [(l/unfold-eq cluster/how-many-before)])
+           (l/simp)]})
+
+(l/deflemma the-last-ones-fit
+  "The entries after the first (cluster/how-many-before log n room), up to `n`."
+  [[log [:vec Entry]] [n :nat] [room Int]]
+  (l/given [there (<= n (l/len log))
+            some-room (<= 0 room)]
+    (and (<= (cluster/how-many-before log n room) n)
+         (<= (size-of-all (List/drop (cluster/how-many-before log n room) (List/take n log))) room)))
+  {:proof [(l/induction n :generalizing [room] :ih ih
+             0
+             [(l/rw [(l/unfold-eq cluster/how-many-before)])
+              (l/simp [size-of-all])
+              (l/exact some-room)]
+             (inc n)
+             [(l/have one-more (= (List/take (+ n 1) log) (concat (List/take n log) [(nth log n)]))
+                :by [(l/have inside (< n (l/len log)) := there)
+                     (l/rw [List/take-one-more]) (l/simp [inside])])
+              (l/have long (= (l/len (List/take n log)) n) :by [(l/rw [List/length-take]) l/omega])
+              (l/rw [(one-before log n room)])
+              (l/if [fits (<= (cluster/entry-size (nth log n)) room)]
+                [(l/rw [(if-holds fits)])
+                 (l/obtain [fewer small] := (ih (-' room (cluster/entry-size (nth log n))) (by l/omega) (by l/omega)))
+                 (l/refine [(by l/omega) ?_])
+                 (l/rw [one-more (List/drop-in-first-list (by (l/rw [long]) (l/exact fewer)))])
+                 (l/simp :only [size-of-all List/foldl-append List/foldl-cons List/foldl-nil])
+                 (l/simp :only [size-of-all] :at small)
+                 l/omega]
+                [(l/rw [(if-fails fits)])
+                 (l/refine [(by l/omega) ?_])
+                 (l/rw [(List/drop-all-is-empty (by (l/rw [List/length-take]) l/omega))])
+                 (l/simp :only [size-of-all])
+                 (l/exact some-room)])])]})
+
+(l/deflemma fewer-entries-are-smaller
+  [[log [:vec Entry]] [p [:fn Entry :bool]] [n Int] [m Int]]
+  (l/given [until-now (<= n m)]
+    (<= (reduce (fn [total e] (+' total (cluster/entry-size e))) n (filter p log))
+        (reduce (fn [total e] (+' total (cluster/entry-size e))) m log)))
+  {:proof [(l/induction log :generalizing [n m] :ih ih
+             []         [(l/simp) (l/exact until-now)]
+             [e & more] [(l/have none-less := (sizes/no-size-is-negative (:command e) 33))
+                         (l/have more-or-none (<= 0 (cluster/entry-size e))
+                           :by [(l/simp :only [cluster/entry-size bin/size bin/max-levels]) l/omega])
+                         (l/if [in (= (p e) true)]
+                           [(l/simp :only [List/filter-cons in List/foldl-cons ite-true]) (l/exact (ih _ _ (by l/omega)))]
+                           [(l/simp [List/filter-cons in]) (l/exact (ih _ _ (by l/omega)))])])]})
+
+(l/defthm what-stays-of-a-log-is-small
+  "A node of the database forgets a log that got long up to cluster/end-of-the-rest. The entries
+  after it have at most `room` bytes together."
+  [[log [:vec Entry]] [start :nat] [room Int]]
+  (l/given [in-order (contig-from? start log)
+            some-room (<= 0 room)]
+    (<= (size-of-all (vec (filter (fn [e] (> (:index e) (cluster/end-of-the-rest log room))) log))) room))
+  {:proof [(l/obtain [fewer small] := (the-last-ones-fit log (l/len log) room (by l/omega) some-room))
+           (l/rw [List/take-length] :at small)
+           (l/if [some-go (< 0 (cluster/how-many-before log (l/len log) room))]
+             [(l/have it := (in-order (- (cluster/how-many-before log (l/len log) room) 1) (by l/omega)))
+              (l/have end (= (cluster/end-of-the-rest log room) (+ start (- (cluster/how-many-before log (l/len log) room) 1)))
+                :by [(l/simp :at it)
+                     (l/simp [cluster/end-of-the-rest some-go])
+                     l/omega])
+              (l/have same (= (vec (filter (fn [e] (> (:index e) (cluster/end-of-the-rest log room))) log))
+                              (List/drop (cluster/how-many-before log (l/len log) room) log))
+                :by [(l/have from-there := (lm/filter-ge-drop log start (+' (l/int start) (l/int (cluster/how-many-before log (l/len log) room))) in-order))
+                     (l/have far (= (- (l/nat (+' (l/int start) (l/int (cluster/how-many-before log (l/len log) room)))) start)
+                                    (cluster/how-many-before log (l/len log) room)) :by [l/omega])
+                     (l/rw [far] :at from-there)
+                     (l/rw [(<- from-there) end])
+                     (l/apply List/filter-with-the-same-answers)
+                     (l/intro e in)
+                     (l/simp)
+                     l/omega])
+              (l/rw [same])
+              (l/exact small)]
+             [(l/have none (= (cluster/how-many-before log (l/len log) room) 0) :by [l/omega])
+              (l/rw [none] :at small)
+              (l/simp :only [List/drop-none] :at small)
+              (l/have less (<= (size-of-all (vec (filter (fn [e] (> (:index e) (cluster/end-of-the-rest log room))) log)))
+                               (size-of-all log))
+                :by [(l/unfold size-of-all) (l/exact (fewer-entries-are-smaller log _ 0 0 (by l/omega)))])
+              l/omega])]})
+
+(l/defmutant each-entry-has-all-the-room
+  "The entries that stay are not added up: a log of small ones is never forgotten."
+  cluster/how-many-before
+  {(-' room size) room}
+  {:noticed-by [what-stays-of-a-log-is-small]})

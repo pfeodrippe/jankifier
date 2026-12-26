@@ -7,27 +7,16 @@
   what it had.
 
   The other node goes on meanwhile and can delete a file, when it has merged it. Then it is
-  asked again which files it has, and those that are here already aren't copied again."
-  (:require [db.engine :as engine]
+  asked again which files it has, and those that are here already aren't copied again.
+
+  A backup is a copy, too, and so is what a new database has of it (db.backup)."
+  (:require [db.disk :as disk]
+            [db.engine :as engine]
             [db.file :as file]
             [raft.bin :as bin]
             [raft.durable :as durable]
             [raft.metrics :as metrics]
             [raft.server :as server]))
-
-(cpp/raw "#include <string>
-#include <dirent.h>
-#include <unistd.h>
-#include <cstring>
-
-// Delete the directory `path` and the files in it.
-extern \"C\" long db_delete_dir(const char* path) {
-  if(DIR* d = opendir(path)) {
-    while(struct dirent* e = readdir(d)) unlink((std::string(path) + \"/\" + e->d_name).c_str());
-    closedir(d);
-  }
-  return rmdir(path);
-}")
 
 ;; ---------------------------------------------------------------------------
 ;; The directory that counts
@@ -39,27 +28,147 @@ extern \"C\" long db_delete_dir(const char* path) {
 (defn number-path [dir]
   (str dir "/rows"))
 
-(defn save-number! [dir number]
-  (durable/replace! (number-path dir) (bin/encode-frame number)))
+(defn rows?
+  "Whether there are rows in the data directory `dir`, of a node or of one that was to be."
+  ([dir] (rows? disk/os-disk dir))
+  ([d dir] (durable/file-exists? d (number-path dir))))
+
+(defn save-number! [d dir number]
+  (durable/replace! d (number-path dir) (bin/encode-frame number)))
 
 (defn number!
   "The number of the directory that has the rows of the node in `dir`."
-  [dir]
-  (when-not (durable/file-exists? (number-path dir))
-    (save-number! dir 1))
-  (let [found (bin/decode-frame-checked (bin/read-file (number-path dir)))]
-    (when-not (:ok found)
+  [d dir]
+  (when-not (rows? d dir)
+    (save-number! d dir 1))
+  (let [found (bin/decode-frame-checked (durable/read-file d (number-path dir)))]
+    (when-not (and (:ok found) (int? (:val found)))
       (throw (ex-info (str "db: " (number-path dir) " is damaged") {:path (number-path dir)})))
     (:val found)))
 
 (defn open!
   "The rows of the node in `dir`. What was copied in part is deleted."
-  [dir]
-  (durable/make-dir! dir)
-  (let [number (number! dir)]
-    (cpp/db_delete_dir (rows-dir dir (inc number)))
-    (cpp/db_delete_dir (rows-dir dir (dec number)))
-    (engine/open! (rows-dir dir number))))
+  ([dir] (open! dir {}))
+  ([dir opts]
+   (let [d (or (:db.io/disk opts) disk/os-disk)]
+     (durable/make-dir! d dir)
+     (let [number (number! d dir)]
+       (disk/delete-dir! d (rows-dir dir (inc number)))
+       (disk/delete-dir! d (rows-dir dir (dec number)))
+       (engine/open! (rows-dir dir number) opts)))))
+
+(defn next-dir-number
+  "The directory number for a fresh copy, strictly above the current directory number `n`."
+  [n]
+  (inc n))
+
+(defn new-dir!
+  "An empty directory for the rows that are to replace those of the node in `dir`."
+  ([dir] (new-dir! disk/os-disk dir))
+  ([d dir]
+   (let [to (rows-dir dir (next-dir-number (number! d dir)))]
+     (disk/delete-dir! d to)
+     (durable/make-dir! d to)
+     to)))
+
+(defn use-new-dir!
+  "From now on the rows in the directory that `new-dir!` made are those of the node in `dir`."
+  ([dir] (use-new-dir! dir {}))
+  ([dir opts]
+   (let [d (or (:db.io/disk opts) disk/os-disk)]
+     (save-number! d dir (inc (number! d dir)))
+     (open! dir opts))))
+
+;; ---------------------------------------------------------------------------
+;; What a copy has, and what it lacks
+;;
+;; `copy` is about the files of the directory `:of` of another node. `:told` is what that
+;; node said that its file `files` says, `:to` the directory here, and `:have` how many bytes
+;; of each file are here. It has to have all rows up to the version `:least`.
+;; ---------------------------------------------------------------------------
+
+(defn new-copy
+  ([to least] (new-copy disk/os-disk to least))
+  ([d to least]
+   {:copy/disk d :to to :least least :of "" :told nil :have {} :asked-at 0}))
+
+(defn lacking
+  "The next part of the file `id`, which has an index of `size` bytes from `at` on, as
+  {:id :at}, or nil when all of it is here."
+  [have id at size]
+  (let [n (get have id 0)]
+    (when (< n (+' at size))
+      {:id id :at n})))
+
+(defn first-lacking [have entries]
+  (first (keep (fn [[id at size _]] (lacking have id at size)) entries)))
+
+(defn next-part
+  "The next part to ask for, or nil when all files are here."
+  [copy]
+  (first-lacking (:have copy) (:runs (:told copy))))
+
+(defn question
+  "What to ask the other node next, or nil when all is here."
+  [copy]
+  (if (nil? (:told copy))
+    {:say :files? :least (:least copy)}
+    (when-let [part (next-part copy)]
+      {:say :part? :of (:of copy) :id (:id part) :at (:at part)})))
+
+;; ---------------------------------------------------------------------------
+;; What the other node says
+;; ---------------------------------------------------------------------------
+
+(defn with-files
+  "`copy` when the other node says that it has the files that `told` tells, in its directory
+  `of`. The files that are here are only of use if they are from there."
+  [copy of told]
+  (when (>= (:flushed told) (:least copy))
+    (assoc copy
+           :told told
+           :of of
+           :have (if (= of (:of copy)) (:have copy) {}))))
+
+(defn write-part!
+  "`copy` when `bytes` more of the file `id` are on the disk, behind those that are here."
+  [{:copy/keys [disk] :keys [to have] :as copy} id bytes]
+  (let [n (get have id 0)]
+    (durable/write-to! disk (engine/run-path to id) (pos? n) bytes)
+    (assoc copy :have (assoc have id (+' n (count bytes))))))
+
+(defn with-part!
+  "`copy` after the other node sent `bytes` of the file `id` in its directory `of`, from `at`
+  on. Without any bytes, `copy` has to be told again which files there are."
+  [copy of id at bytes]
+  (cond
+    (not= (:of copy) of) nil
+    (not= (next-part copy) {:id id :at at}) nil
+    (empty? bytes) (assoc copy :told nil)
+    :else (write-part! copy id bytes)))
+
+(defn with-reply!
+  "`copy` after what the other node said, or nil when that is of no use: it can come late, or
+  twice."
+  [copy {:keys [say of told id at bytes]}]
+  (case say
+    :files (with-files copy of told)
+    :part (with-part! copy of id at bytes)
+    nil))
+
+(defn keep-files!
+  "All files of `copy` are here: from now on they count in their directory."
+  [{:copy/keys [disk] :keys [to told]}]
+  (durable/replace! disk (engine/files-path to) (bin/encode-frame told)))
+
+(defn copy-all!
+  "Go on with `copy` until all is here. `(ask! question)` gives what the other node says."
+  [copy ask!]
+  (if-let [question (question copy)]
+    (if-let [next-copy (with-reply! copy (ask! question))]
+      (recur next-copy ask!)
+      (recur copy ask!))
+    (keep-files! copy)))
 
 ;; ---------------------------------------------------------------------------
 ;; The node that has the files
@@ -70,109 +179,88 @@ extern \"C\" long db_delete_dir(const char* path) {
   []
   262144)
 
+(defn part-of!
+  "The bytes from `at` on of the file `id`, as many as one message has, for one who copies
+  the directory `of`. None when this isn't a file that counts here."
+  [{:engine/keys [dir disk] :db.limits/keys [copy-part-size] :keys [state]} of id at]
+  (if (and (= of dir)
+           (some (fn [run] (= id (:id run))) (:runs (deref state))))
+    (file/read-part! disk (engine/run-path of id) at (min (part-size) (max 1 copy-part-size)))
+    ""))
+
+(defn get-ready!
+  "Have in files what a `question` needs there."
+  [engine {:keys [say least]}]
+  (when (and (= say :files?)
+             (< (engine/flushed engine) least)
+             (<= least (engine/applied engine)))
+    (engine/flush! engine))
+  nil)
+
+(defn answer!
+  "The reply to a `question`, or nil when this node doesn't have the version yet."
+  [{:engine/keys [dir] :keys [state] :as engine} {:keys [say least of id at]}]
+  (case say
+    :files? (when (>= (engine/flushed engine) least)
+              {:say :files :of dir :told (engine/told (deref state))})
+    :part? {:say :part :of of :id id :at at :bytes (part-of! engine of id at)}
+    nil))
+
+(defn question?
+  "Whether `x`, which somebody sent, is a question."
+  [x]
+  (and (map? x)
+       (case (:say x)
+         :files? (int? (:least x))
+         :part? (and (string? (:of x)) (int? (:id x)) (int? (:at x)) (<= 0 (:at x)))
+         false)))
+
+;; ---------------------------------------------------------------------------
+;; A node that copies from another
+;; ---------------------------------------------------------------------------
+
 (defn send! [node to msg]
   (server/send! (:server node) to (assoc msg :type :app))
   nil)
 
-(defn tell-files!
-  "Say which files this node has, once they have everything up to the version `least`."
-  [node to least]
-  (let [engine (deref (:engine node))]
-    (when (>= (engine/applied engine) least)
-      (when (< (engine/flushed engine) least)
-        (engine/flush! engine))
-      (send! node to {:say :files
-                      :of (:dir engine)
-                      :told (engine/told (deref (:state engine)))}))
-    nil))
-
-(defn tell-part!
-  "Send a part of a file: no bytes when the file isn't there any more."
-  [node to {:keys [of id at]}]
-  (let [engine (deref (:engine node))]
-    (send! node to {:say :part :of of :id id :at at
-                    :bytes (if (= of (:dir engine))
-                             (file/read-part! (engine/run-path of id) at (part-size))
-                             "")})))
-
-;; ---------------------------------------------------------------------------
-;; The node that copies
-;; ---------------------------------------------------------------------------
-
-(defn next-part
-  "The next part to ask for, as {:id :at}, or nil when all files are here."
-  [copy]
-  (first (keep (fn [[id at size _]]
-                 (let [have (get (:have copy) id 0)]
-                   (when (< have (+' at size))
-                     {:id id :at have})))
-               (:runs (:told copy)))))
-
-(defn ask!
-  "Ask for what `copy` needs next."
-  [node copy]
-  (reset! (:copy node) (assoc copy :asked-at ((:clock (:server node)))))
-  (let [part (when (:told copy) (next-part copy))]
-    (send! node (:from copy)
-           (if (some? part)
-             (assoc part :say :part? :of (:of copy))
-             {:say :files? :least (:least copy)}))))
-
 (defn finish!
   "All files are here: use them from now on."
-  [node copy]
-  (let [dir (:dir node)
-        number (inc (number! dir))]
-    (durable/replace! (engine/files-path (:to copy)) (bin/encode-frame (:told copy)))
-    (save-number! dir number)
-    (reset! (:copy node) nil)
-    (reset! (:engine node) (open! dir))
-    (metrics/log-event! :info (:id (:server node)) :copied {:version (engine/applied (deref (:engine node)))})
-    nil))
+  [{:keys [dir server] :db.io/keys [opts] :raft.io/keys [observer] :as node} copy]
+  (keep-files! copy)
+  (reset! (:copy node) nil)
+  (reset! (:engine node) (use-new-dir! dir opts))
+  (metrics/emit-event! observer :info (:id server) :copied {:version (engine/applied (deref (:engine node)))})
+  nil)
 
-(defn go-on-with! [node copy]
-  (if (some? (next-part copy))
-    (ask! node copy)
+(defn go-on-with!
+  "Ask for what `copy` needs next, if anything."
+  [node copy]
+  (if-let [question (question copy)]
+    (do
+      (reset! (:copy node) (assoc copy :asked-at ((:clock (:server node)))))
+      (send! node (:from copy) question))
     (finish! node copy)))
 
-(defn with-files
-  "`copy` when the other node says that it has the files that `told` tells, in its directory
-  `of`. The files that are here are only of use if they are from there."
-  [copy of told]
-  (assoc copy
-         :told told
-         :of of
-         :have (if (= of (:of copy)) (:have copy) {})))
-
-(defn add-part!
-  "Write the part `bytes` of the file `id` behind what is here of it."
-  [node copy id at bytes]
-  (durable/write-to! (engine/run-path (:to copy) id) (pos? at) bytes)
-  (go-on-with! node (assoc copy :have (assoc (:have copy) id (+' at (count bytes))))))
-
-(defn told-files! [node copy {:keys [of told]}]
-  (when (>= (:flushed told) (:least copy))
-    (go-on-with! node (with-files copy of told))))
-
-(defn told-part! [node copy {:keys [of id at bytes]}]
-  (when (= {:id id :at at :of of} (assoc (next-part copy) :of (:of copy)))
-    (if (empty? bytes)
-      (ask! node (assoc copy :told nil))
-      (add-part! node copy id at bytes))))
+(defn reply-for-copy?
+  "Whether `msg` is a reply from the peer that `copy` is currently copying from."
+  [copy msg]
+  (and (some? copy) (= (:from msg) (:from copy))))
 
 (defn handle!
   "What another node says about copying."
   [node msg]
-  (let [from (:from msg)
-        copy (deref (:copy node))]
-    (when (= (:type msg) :app)
-      (case (:say msg)
-        :files? (tell-files! node from (:least msg))
-        :part? (tell-part! node from msg)
-        :files (when (= from (:from copy)) (told-files! node copy msg))
-        :part (when (and (= from (:from copy)) (:told copy)) (told-part! node copy msg))
-        nil))
-    nil))
+  (when (= (:type msg) :app)
+    (let [engine (deref (:engine node))
+          copy (deref (:copy node))]
+      (if (question? msg)
+        (do
+          (get-ready! engine msg)
+          (when-let [reply (answer! engine msg)]
+            (send! node (:from msg) reply)))
+        (when (reply-for-copy? copy msg)
+          (when-let [copy (with-reply! copy msg)]
+            (go-on-with! node copy))))))
+  nil)
 
 (defn next-peer
   "The node to ask after `peer`: each of the others in turn."
@@ -184,15 +272,12 @@ extern \"C\" long db_delete_dir(const char* path) {
 (defn begin!
   "Copy from the node after `peer`. The rows have to be those of the version `least` or a
   later one."
-  [node peer least]
-  (let [{:keys [server dir]} node
-        to (rows-dir dir (inc (number! dir)))
-        from (next-peer (:peers (deref (:state server))) (:id server) peer)]
-    (cpp/db_delete_dir to)
-    (durable/make-dir! to)
+  [{:keys [server dir] :db.io/keys [disk] :raft.io/keys [observer] :as node} peer least]
+  (let [from (next-peer (:peers (deref (:state server))) (:id server) peer)
+        to (new-dir! disk dir)]
     (when (some? from)
-      (metrics/log-event! :info (:id server) :copies {:from from :least least})
-      (ask! node {:from from :to to :least least :of "" :told nil :have {} :asked-at 0}))
+      (metrics/emit-event! observer :info (:id server) :copies {:from from :least least})
+      (go-on-with! node (assoc (new-copy disk to least) :from from)))
     nil))
 
 (defn patience

@@ -14,14 +14,31 @@
     lein run remove 3
     lein run status
 
+  A backup, wherever DB_NODES is set, and a new database that begins with it:
+
+    lein run backup 2 DIR   copy all data of the node 2 into DIR, which is made
+    lein run restore DIR    make DB_DIR, on the first node of the new database. Then `lein run`
+                            there, and let others join it. Give it another DB_TOKEN: a node of
+                            the old one that is still somewhere must not talk to it.
+
   DB_NODES has for each node its number, its host, the port for other nodes and the one for
   clients. DB_DIR is where this node keeps its data: a node that lost it can't come back. It
   has to be removed, and another one added.
 
   DB_TOKEN is a secret that nodes and clients have to know, and DB_ELECTION_TIMEOUT_MS how
-  long a node waits for its leader. Both may be left out."
+  long a node waits for its leader. Both may be left out.
+
+  With these all links are encrypted, and nodes and clients have to show a certificate:
+
+    DB_TLS_CERT, DB_TLS_KEY   the certificate of this node, or client, and its key
+    DB_TLS_CA                 the authority that signed those of the nodes
+    DB_TLS_CLIENT_CA          for a node: the one that signed those of clients. If it is left
+                              out, DB_TLS_CA did, and then a client can pass for a node.
+
+  A node reads them again on SIGHUP: open links stay, new ones use the new certificates."
   (:refer-clojure :exclude [run!])
   (:require [clojure.string :as str]
+            [db.backup :as backup]
             [db.client :as client]
             [db.node :as node]
             [raft.metrics :as metrics]))
@@ -37,16 +54,22 @@
 static std::atomic<long> db_cli_stop{ 0 };
 static void db_cli_on_signal(int) { db_cli_stop.store(1); }
 
+static std::atomic<long> db_cli_reload{ 0 };
+static void db_cli_on_hangup(int) { db_cli_reload.store(1); }
+
 extern \"C\" long db_cli_set_up() {
   // What is logged is there also when the process is killed.
   std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
   std::signal(SIGINT, db_cli_on_signal);
   std::signal(SIGTERM, db_cli_on_signal);
+  std::signal(SIGHUP, db_cli_on_hangup);
   std::signal(SIGPIPE, SIG_IGN);
   return 0;
 }
 
 extern \"C\" long db_cli_stopped() { return db_cli_stop.load(); }
+
+extern \"C\" long db_cli_reload_asked() { return db_cli_reload.exchange(0); }
 
 extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
   const char* value = std::getenv(name);
@@ -60,6 +83,15 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
 (defn needed [name]
   (or (env name)
       (throw (ex-info (str "db: " name " has to be set") {:name name}))))
+
+(defn certificates
+  "The files that the environment names, or nil when links aren't encrypted."
+  []
+  (when (env "DB_TLS_CERT")
+    {:cert (needed "DB_TLS_CERT")
+     :key (needed "DB_TLS_KEY")
+     :ca (needed "DB_TLS_CA")
+     :client-ca (env "DB_TLS_CLIENT_CA")}))
 
 (defn parse-nodes
   "The nodes that `text` names, as db.node/start! wants them."
@@ -89,16 +121,20 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
                           (nodes)
                           (needed "DB_DIR")
                           {:token (env "DB_TOKEN")
+                           :tls (certificates)
                            :election-timeout (when-let [ms (env "DB_ELECTION_TIMEOUT_MS")] (parse-long ms))})]
     (metrics/log-event! :info id :node-start {})
-    (node/run! node (fn [] (pos? (cpp/db_cli_stopped))))
+    (node/run! node (fn []
+                      (when (pos? (cpp/db_cli_reload_asked))
+                        (node/reload-certificates! node))
+                      (pos? (cpp/db_cli_stopped))))
     (metrics/log-event! :info id :node-stop {})))
 
 (defn ask!
   "What `(f conn)` gives, with a connection to the nodes `nodes`."
   [nodes timeout f]
   (let [addresses (mapv (fn [[_ [host _ port]]] [host port]) nodes)
-        conn (client/connect addresses {:token (env "DB_TOKEN") :timeout timeout})]
+        conn (client/connect addresses {:token (env "DB_TOKEN") :tls (certificates) :timeout timeout})]
     (try
       (f conn)
       (finally (client/close! conn)))))
@@ -111,6 +147,12 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
                   (ask! [[id address]] 1000 client/status!)
                   (catch cpp/jank.runtime.object_ref e :no-answer)))))
 
+(defn backup!
+  "Copy all data of the node `id` into `dir`. Returns the version that it has."
+  [id dir]
+  (let [least (ask! (nodes) 30000 (fn [conn] (:version (client/begin! conn))))]
+    (ask! (select-keys (nodes) [id]) 30000 (fn [conn] (backup/backup! conn least dir)))))
+
 (defn patience
   "How long to wait until a node has all data, in ms: a day."
   []
@@ -118,12 +160,14 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
 
 (defn main!
   "Do what `args` say (see above)."
-  [[what id]]
+  [[what a b]]
   (case what
     nil (run!)
     "new" (make-dir! (vec (sort (keys (nodes)))))
     "join" (make-dir! [])
-    "add" (println (ask! (nodes) (patience) (fn [conn] (client/add-node! conn (parse-long id)))))
-    "remove" (println (ask! (nodes) (patience) (fn [conn] (client/remove-node! conn (parse-long id)))))
+    "add" (println (ask! (nodes) (patience) (fn [conn] (client/add-node! conn (parse-long a)))))
+    "remove" (println (ask! (nodes) (patience) (fn [conn] (client/remove-node! conn (parse-long a)))))
     "status" (status!)
+    "backup" (println "has all up to the version" (backup! (parse-long a) b))
+    "restore" (println "begins with the version" (backup/restore! (parse-long (needed "DB_NODE")) a (needed "DB_DIR")))
     (throw (ex-info (str "db: there is no command " what) {:command what}))))

@@ -14,7 +14,7 @@
             [raft.wire :as wire]
             [raft.proof.bytes]
             [raft.proof.disk :refer [Store]]
-            [raft.proof.link-schemas :as links]
+            [raft.proof.link-schemas :as links :refer [ObserverHandle PeerWireHandle TlsCtxPair]]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.transport :as transport]
@@ -33,9 +33,8 @@
 ;; Thin OS / C++ Syscall Models (ONLY C++/POSIX/OpenSSL boundary)
 ;; ===========================================================================
 
-(def fcn-now-ns (atom 1000000000))
-(l/defschema fcn-now-ns [] :i64)
-(defn fcn-current-time [] (deref fcn-now-ns))
+;; Time stands still while a node runs here.
+(defn fcn-current-time [] 1000000000)
 (l/defschema fcn-current-time [] :i64)
 (l/defcpp-model "jank.runtime.current_time" fcn-current-time)
 
@@ -92,8 +91,8 @@
 (l/defschema fcn-tls-raw-nosigpipe [[ssl :i32]] :i32)
 (defn fcn-tls-raw-handshake [ssl server] 1)
 (l/defschema fcn-tls-raw-handshake [[ssl :i32] [server :i32]] :i32)
-(defn fcn-tls-raw-write [ssl out olen] (swap! fcn-sent-bytes (fn [x] (+ x olen))) olen)
-(l/defschema fcn-tls-raw-write [[ssl :i32] [out :string] [olen :i32]] :i32)
+(defn fcn-tls-raw-write [ssl out off olen] (swap! fcn-sent-bytes (fn [x] (+ x olen))) olen)
+(l/defschema fcn-tls-raw-write [[ssl :i32] [out :string] [off :i32] [olen :i32]] :i32)
 (defn fcn-tls-raw-read [ssl] "")
 (l/defschema fcn-tls-raw-read [[ssl :i32]] :string)
 (defn fcn-tls-raw-read-status [] 0)
@@ -216,6 +215,7 @@
 
 (l/defstruct-model FcnNet
   [[:kind :keyword]
+   [:wire PeerWireHandle]
    [:addresses [:map :i32 [:pair :string :i32]]]
    [:cert :string]
    [:key :string]
@@ -233,9 +233,6 @@
    [:token [:maybe :string]]
    [:partition [:atom [:set [:vec :i32]]]]])
 
-(l/defstruct-model FcnTlsConn
-  [[:server :bool] [:handshaken :bool] [:peer-verified :bool]
-   [:nosigpipe :bool] [:failed :bool] [:in :string] [:out :string]])
 
 (l/defstruct-model FcnServerOpts
   [[:clock [:maybe [:fn :nil :i64]]]
@@ -243,7 +240,14 @@
    [:apply [:maybe [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]]
    [:store [:maybe Store]]
    [:state [:maybe FcnState]]
-   [:learners [:maybe [:vec :i32]]]])
+   [:learners [:maybe [:vec :i32]]]
+   [:raft.limits/max-room [:maybe :i64]]
+   [:raft.io/observer [:maybe ObserverHandle]]])
+
+(l/defstruct-model FcnHeard
+  [[:term :i32]
+   [:until :i64]
+   [:from [:vec :i32]]])
 
 (l/defstruct-model FcnAsked [[:up-to :i32] [:until :i64]])
 (l/defstruct-model FcnServer
@@ -258,10 +262,13 @@
    [:pre-vote [:atom FcnPreVote]]
    [:learners [:atom [:vec :i32]]]
    [:asked [:atom [:map :i32 FcnAsked]]]
+   [:heard [:atom FcnHeard]]
    [:metrics [:atom [:map :keyword :i32]]]
    [:election-deadline [:atom :i64]]
    [:election-timeout :i64]
-   [:next-heartbeat [:atom :i64]]])
+   [:next-heartbeat [:atom :i64]]
+   [:raft.limits/max-room :i64]
+   [:raft.io/observer ObserverHandle]])
 
 (l/defschema raft.sm/empty-kv [] [:map :i32 :i32])
 (l/defschema raft.sm/kv-radix [] :i32)
@@ -396,17 +403,6 @@
 (l/defschema raft.tcp/failed? [[fd :i32]] :bool)
 (l/defschema raft.tcp/close! [[fd :i32]] :i32)
 
-(l/defschema raft.tls/tls-conns [] [:map :i32 [:maybe FcnTlsConn]])
-(l/defschema raft.tls/tls-max-frame-bytes [] :i32)
-(l/defschema raft.tls/can-app-io? [[hs :bool] [pv :bool] [nsp :bool] [failed :bool] [closed :bool]] :bool)
-(l/defschema raft.tls/can-queue-out? [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-f :i32]] :bool)
-(l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
-(l/defschema raft.tls/connect! [[ctx :i32] [host :string] [port :i32]] :i32)
-(l/defschema raft.tls/flush! [[ssl :i32]] :nil)
-(l/defschema raft.tls/send! [[ssl :i32] [msg :string]] :i32)
-(l/defschema raft.tls/failed? [[ssl :i32]] :bool)
-(l/defschema raft.tls/up? [[ssl :i32]] :bool)
-(l/defschema raft.tls/close! [[ssl :i32]] :i32)
 
 (l/defschema raft.transport/memory-network [[opts FcnNetOpts]] FcnNet)
 (l/defschema raft.transport/enqueue! [[net FcnNet] [to :i32] [msg FcnMsg]] [:map :i32 [:vec FcnMsg]])
@@ -416,9 +412,7 @@
 (l/defschema raft.transport/evict-client! [[net FcnNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
 (l/defschema raft.transport/backoff-ready? [[net FcnNet] [pair [:vec :i32]]] :bool)
 (l/defschema raft.transport/auth-ok? [[net FcnNet] [msg FcnMsg]] :bool)
-(l/defstruct-model FcnTlsCtxPair
-  [[:server-ctx :i32] [:client-ctx :i32]])
-(l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe FcnTlsCtxPair]])
+(l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
 (l/defschema raft.transport/active-server-ctx [[net FcnNet]] :i32)
 (l/defschema raft.transport/active-client-ctx [[net FcnNet]] :i32)
 (l/defschema raft.transport/send! [[net FcnNet] [from :i32] [to :i32] [msg FcnMsg]] :bool)
@@ -429,6 +423,12 @@
 (l/defstruct-model FcnTaken [[:entries [:vec FcnEntry]] [:room :i64]])
 (l/defschema raft.cluster/max-room [] :i64)
 (l/defschema raft.cluster/entry-size [[e FcnEntry]] :i64)
+(l/defschema raft.cluster/max-batch-bytes [] :i64)
+(l/defschema raft.bin/size-together [[size-of [:fn :i32 :i64]] [xs [:vec :i32]]] :i64)
+(l/defschema raft.cluster/new-entry-size [[command :i32]] :i64)
+(l/defschema raft.cluster/batch-size [[commands [:vec :i32]]] :i64)
+(l/defschema raft.cluster/batch-fits? [[commands [:vec :i32]]] :bool)
+(l/defschema raft.cluster/takes? [[state FcnState] [commands [:vec :i32]]] :bool)
 (l/defschema raft.cluster/take-entry [[next :i32] [taken FcnTaken] [e FcnEntry]] FcnTaken)
 (l/defschema raft.cluster/entries-for [[log [:vec FcnEntry]] [next :i32] [room :i64]] [:vec FcnEntry])
 (l/defschema raft.server/answer-ms [] :i64)
@@ -457,6 +457,13 @@
 (l/defschema raft.server/broadcast-pre-vote! [[srv FcnServer]] :nil)
 (l/defschema raft.server/answer-pre-vote! [[srv FcnServer] [msg FcnMsg]] :nil)
 (l/defschema raft.server/tick-at! [[srv FcnServer] [now :i64]] :nil)
+(l/defschema raft.protocol/nobody-heard [] FcnHeard)
+(l/defschema raft.protocol/heard-from [[heard FcnHeard] [peer :i32] [term :i32]] FcnHeard)
+(l/defschema raft.protocol/majority-answers? [[state FcnState] [heard FcnHeard]] :bool)
+(l/defschema raft.protocol/cut-off? [[state FcnState] [heard FcnHeard] [now :i64]] :bool)
+(l/defschema raft.protocol/listen [[state FcnState] [heard FcnHeard] [now :i64] [timeout :i64]] FcnHeard)
+(l/defschema raft.server/step-aside! [[srv FcnServer]] :nil)
+(l/defschema raft.server/heartbeat-or-election! [[srv FcnServer]] :nil)
 (l/defschema raft.server/tick! [[srv FcnServer]] :nil)
 (l/defschema raft.server/start-pre-election! [[srv FcnServer]] :nil)
 (l/defschema raft.server/handle-ext! [[srv FcnServer] [msg FcnMsg]] :nil)
@@ -485,7 +492,6 @@
 (l/defschema fcn-srv-opts [[st [:maybe FcnState]] [learners [:maybe [:vec :i32]]]] FcnServerOpts)
 
 (defn run-fcn-server-op! [op]
-  (reset! fcn-now-ns 1000000000)
   (let [net (transport/memory-network (fcn-net-opts))]
     (case op
       ;; 0: Single-node election via start-pre-election! -> run! -> client/submit-client! (dedup) -> submit-batch!

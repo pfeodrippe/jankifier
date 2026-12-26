@@ -1,0 +1,229 @@
+(ns raft.links
+  "Links to those who ask something, and from them: plain ones (`PlainLinks`, over raft.tcp),
+  encrypted ones (`TlsLinks`, over raft.tls where both sides show a certificate), or simulated
+  ones (`SimLinks`). All implement the strictly-typed `Links` protocol so call sites dispatch
+  directly through a native C++ vtable with zero TLS branching."
+  (:require [jankifier.core :refer [defcprotocol defcstruct]]
+            [raft.guests :as guests]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]))
+
+(def tls-contexts
+  "Registry of active TLS context pairs (`ctx-id -> {:server-ctx s :client-ctx c}`),
+  updated atomically on certificate hot-reload."
+  (atom {}))
+
+(def next-tls-id (atom 0))
+
+(defcprotocol Links
+  "Strictly-typed client/RPC link transport, certificates, and timing."
+  (listen!          :i32    [[this Links] [port :i32]])
+  (close-listener!  :void   [[this Links] [listener :i32]])
+  (accept-one!      :i32    [[this Links] [listener :i32]])
+  (dial!            :i32    [[this Links] [host :string] [port :i32]])
+  (next-frame!      :string [[this Links] [link :i32]])
+  (post!            :i32    [[this Links] [link :i32] [frame :string]])
+  (failed?          :bool   [[this Links] [link :i32]])
+  (gone?            :bool   [[this Links] [link :i32]])
+  (close!           :void   [[this Links] [link :i32]])
+  (close-when-sent! :void   [[this Links] [link :i32]])
+  (close-sent!      :void   [[this Links]])
+  (socket           :i32    [[this Links] [link :i32]])
+  (unsent?          :bool   [[this Links] [link :i32]])
+  (wait!            :void   [[this Links] [link :i32] [ms :i64]])
+  (known!           :void   [[this Links] [link :i32]])
+  (now-ms           :i64    [[this Links]])
+  (sleep!           :void   [[this Links] [ms :i64]])
+  (reload-certs!    :bool   [[this Links] [cert :string] [key :string] [ca :string]])
+  (forget-certs!    :void   [[this Links]]))
+
+(defcstruct PlainLinks
+  "Plain TCP implementation of `Links`."
+  []
+  Links
+  (listen! :i32 [[this PlainLinks] [port :i32]]
+    (tcp/listen! port))
+  (close-listener! :void [[this PlainLinks] [listener :i32]]
+    (tcp/close! listener)
+    nil)
+  (accept-one! :i32 [[this PlainLinks] [listener :i32]]
+    (if (guests/room? listener)
+      (let [fd (tcp/accept! listener)]
+        (if (pos? fd)
+          (do
+            (tcp/keep-accepted! fd)
+            (guests/came! listener fd (tcp/now-ms))
+            fd)
+          0))
+      0))
+  (dial! :i32 [[this PlainLinks] [host :string] [port :i32]]
+    (tcp/dial! host port))
+  (next-frame! :string [[this PlainLinks] [link :i32]]
+    (tcp/flush! link)
+    (tcp/recv! link))
+  (post! :i32 [[this PlainLinks] [link :i32] [frame :string]]
+    (tcp/post! link frame))
+  (failed? :bool [[this PlainLinks] [link :i32]]
+    (tcp/failed? link))
+  (gone? :bool [[this PlainLinks] [link :i32]]
+    (or (tcp/failed? link) (guests/silent-too-long? link (tcp/now-ms))))
+  (close! :void [[this PlainLinks] [link :i32]]
+    (tcp/close! link)
+    nil)
+  (close-when-sent! :void [[this PlainLinks] [link :i32]]
+    (tcp/close-when-sent! link)
+    nil)
+  (close-sent! :void [[this PlainLinks]]
+    (tcp/close-sent!)
+    nil)
+  (socket :i32 [[this PlainLinks] [link :i32]]
+    link)
+  (unsent? :bool [[this PlainLinks] [link :i32]]
+    (tcp/unsent? link))
+  (wait! :void [[this PlainLinks] [link :i32] [ms :i64]]
+    (tcp/wait! link (if (tcp/unsent? link) (min ms 1) ms))
+    nil)
+  (known! :void [[this PlainLinks] [link :i32]]
+    (guests/known! link)
+    nil)
+  (now-ms :i64 [[this PlainLinks]]
+    (tcp/now-ms))
+  (sleep! :void [[this PlainLinks] [ms :i64]]
+    (tcp/sleep! ms)
+    nil)
+  (reload-certs! :bool [[this PlainLinks] [cert :string] [key :string] [ca :string]]
+    true)
+  (forget-certs! :void [[this PlainLinks]]
+    nil))
+
+(def plain-links
+  "Default plain TCP `Links` handle."
+  (PlainLinks))
+
+(defcstruct TlsLinks
+  "Mutual-TLS implementation of `Links`, referencing a reloadable SSL_CTX pair in `tls-contexts`."
+  [[:ctx-id :i64]]
+  Links
+  (listen! :i32 [[this TlsLinks] [port :i32]]
+    (tcp/listen! port))
+  (close-listener! :void [[this TlsLinks] [listener :i32]]
+    (tcp/close! listener)
+    nil)
+  (accept-one! :i32 [[this TlsLinks] [listener :i32]]
+    (if (guests/room? listener)
+      (let [cur (get (deref tls-contexts) ctx-id)
+            sctx (if (some? cur) (:server-ctx cur) 0)
+            ssl (tls/accept! listener sctx)]
+        (if (pos? ssl)
+          (do
+            (guests/came! listener ssl (tcp/now-ms))
+            ssl)
+          0))
+      0))
+  (dial! :i32 [[this TlsLinks] [host :string] [port :i32]]
+    (let [cur (get (deref tls-contexts) ctx-id)
+          cctx (if (some? cur) (:client-ctx cur) 0)]
+      (tls/connect! cctx host port)))
+  (next-frame! :string [[this TlsLinks] [link :i32]]
+    (tls/poll! link))
+  (post! :i32 [[this TlsLinks] [link :i32] [frame :string]]
+    (tls/send! link frame))
+  (failed? :bool [[this TlsLinks] [link :i32]]
+    (tls/failed? link))
+  (gone? :bool [[this TlsLinks] [link :i32]]
+    (or (tls/failed? link) (guests/silent-too-long? link (tcp/now-ms))))
+  (close! :void [[this TlsLinks] [link :i32]]
+    (tls/close! link)
+    nil)
+  (close-when-sent! :void [[this TlsLinks] [link :i32]]
+    (tls/close-when-sent! link)
+    nil)
+  (close-sent! :void [[this TlsLinks]]
+    (tls/close-sent!)
+    nil)
+  (socket :i32 [[this TlsLinks] [link :i32]]
+    (tls/socket link))
+  (unsent? :bool [[this TlsLinks] [link :i32]]
+    (tls/unsent? link))
+  (wait! :void [[this TlsLinks] [link :i32] [ms :i64]]
+    (tcp/wait! (tls/socket link) (if (tls/unsent? link) (min ms 1) ms))
+    nil)
+  (known! :void [[this TlsLinks] [link :i32]]
+    (guests/known! link)
+    nil)
+  (now-ms :i64 [[this TlsLinks]]
+    (tcp/now-ms))
+  (sleep! :void [[this TlsLinks] [ms :i64]]
+    (tcp/sleep! ms)
+    nil)
+  (reload-certs! :bool [[this TlsLinks] [cert :string] [key :string] [ca :string]]
+    (let [cur (get (deref tls-contexts) ctx-id)]
+      (if (some? cur)
+        (let [old-s (:server-ctx cur)
+              old-c (:client-ctx cur)
+              new-s (tls/server-ctx cert key ca)
+              new-c (if (tls/should-free-ctx? new-s) (tls/client-ctx cert key ca) -1)
+              plan (tls/reload-plan old-s old-c new-s new-c)]
+          (when (:ok plan)
+            (swap! tls-contexts assoc ctx-id {:server-ctx (:server-ctx plan)
+                                              :client-ctx (:client-ctx plan)}))
+          (when (:free-old-sctx plan) (tls/free-ctx! old-s))
+          (when (:free-old-cctx plan) (tls/free-ctx! old-c))
+          (when (:free-new-sctx plan) (tls/free-ctx! new-s))
+          (when (:free-new-cctx plan) (tls/free-ctx! new-c))
+          (:ok plan))
+        false)))
+  (forget-certs! :void [[this TlsLinks]]
+    (let [cur (get (deref tls-contexts) ctx-id)]
+      (when (and (some? cur) (or (pos? (:server-ctx cur)) (pos? (:client-ctx cur))))
+        (tls/free-ctx! (:server-ctx cur))
+        (tls/free-ctx! (:client-ctx cur))
+        (swap! tls-contexts assoc ctx-id {:server-ctx 0 :client-ctx 0})))
+    nil))
+
+(defn certificates!
+  "A `Links` handle using the certificate in :cert and its key in :key, requiring peers to show
+  one signed by :ca. Without files, returns `plain-links`."
+  [files]
+  (if (some? files)
+    (let [{:keys [cert key ca]} files
+          sctx (tls/server-ctx cert key ca)
+          cctx (tls/client-ctx cert key ca)]
+      (when-not (and (pos? sctx) (pos? cctx))
+        (tls/free-ctx! sctx)
+        (tls/free-ctx! cctx)
+        (throw (ex-info "raft: these certificates can't be used" {:files files})))
+      (let [id (swap! next-tls-id inc)]
+        (swap! tls-contexts assoc id {:server-ctx sctx :client-ctx cctx})
+        (TlsLinks [id])))
+    plain-links))
+
+(defn reload-certificates!
+  "Read the files again. Links that are open stay, and new ones use the new certificates. If
+  those can't be used, the old ones stay, and this is false."
+  [l files]
+  (if (some? files)
+    (let [{:keys [cert key ca]} files]
+      (reload-certs! l cert key ca))
+    true))
+
+(defn forget-certificates!
+  "Free any certificate contexts held by `l`. Links that are open stay."
+  [l]
+  (forget-certs! l))
+
+(defn let-in!
+  "Those who connected to `listener` since the last time (bounded to 64 per poll)."
+  [l listener]
+  (loop [left 64 new []]
+    (if (pos? left)
+      (let [conn (accept-one! l listener)]
+        (if (not= conn 0)
+          (recur (dec left) (conj new conn))
+          new))
+      new)))
+
+(defn sockets
+  "What to wait for (raft.tcp/wait-for!) for `xs`."
+  [l xs]
+  (mapv (fn [x] (socket l x)) xs))

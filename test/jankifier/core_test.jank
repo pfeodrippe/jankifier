@@ -2,7 +2,7 @@
   (:require [clojure.string :as string]
             [clojure.test :refer [deftest is testing]]
             [jankifier.core :as core :refer [cpp-cast cpp-fn cpp-type cpp-unbox defcfn
-                                             defcstruct defcstructs]]
+                                             defcprotocol defcstruct defcstructs satisfies?]]
             [jankifier.cpp :as jc]))
 
 ;; Types, arguments and calls.
@@ -510,4 +510,166 @@
   (let [v (Vec2 {:x 1.0 :y 2.0})
         b (cpp/box (cpp/& v))]
     (is (= 1.0 (.-x (cpp-unbox [:* Vec2] b))))))
+
+;; Zig-style {ctx, vtable} fat-pointer interface using plain defcstruct + [:fn ...] + :string
+
+(defcstruct KvVTable
+  "Typed C++ function-pointer table (Zig VTable pattern)."
+  [[:exists [:fn :bool   [:i64 :string]]]
+   [:read   [:fn :string [:i64 :string]]]
+   [:write  [:fn :void   [:i64 :string :bool :string]]]])
+
+(defcstruct KvStore
+  "Zig-style fat pointer: opaque context + pointer to static vtable."
+  [[:ctx :i64]
+   [:vtable [:* [:const KvVTable]]]])
+
+(def vtable-data (atom {}))
+
+(defcfn mem-exists :bool [[ctx :i64] [k :string]]
+  (contains? (get (deref vtable-data) ctx) k))
+
+(defcfn mem-read :string [[ctx :i64] [k :string]]
+  (get-in (deref vtable-data) [ctx k] ""))
+
+(defcfn mem-write :void [[ctx :i64] [k :string] [add :bool] [v :string]]
+  (swap! vtable-data update-in [ctx k] (fn [old] (if add (str (or old "") v) v))))
+
+(cpp/raw "namespace jankifier::core_test {
+  inline bool kv_exists(KvStore const *s, jtl::immutable_string const &k) {
+    return s->vtable->exists(s->ctx, k);
+  }
+  inline jank::runtime::obj::persistent_string_ref kv_read(KvStore const *s, jtl::immutable_string const &k) {
+    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(s->vtable->read(s->ctx, k));
+  }
+  inline void kv_write(KvStore const *s, jtl::immutable_string const &k, bool add, jtl::immutable_string const &v) {
+    s->vtable->write(s->ctx, k, add, v);
+  }
+}")
+
+(deftest zig-vtable-struct-test
+  (reset! vtable-data {})
+  (let [vt (KvVTable {:exists (cpp-fn mem-exists)
+                      :read   (cpp-fn mem-read)
+                      :write  (cpp-fn mem-write)})
+        s1 (KvStore {:ctx 1 :vtable (cpp/& vt)})
+        s2 (KvStore {:ctx 2 :vtable (cpp/& vt)})
+        b1 (cpp/box (cpp/& s1))
+        b2 (cpp/box (cpp/& s2))
+        holder {:store/kv b1}
+        bin (str "a" (char 0) "b")
+        p1 (cpp-unbox [:* KvStore] (:store/kv holder))
+        p2 (cpp-unbox [:* KvStore] b2)]
+    (is (not (cpp/jankifier.core_test.kv_exists p1 "k")))
+    (cpp/jankifier.core_test.kv_write p1 "k" false bin)
+    (is (cpp/jankifier.core_test.kv_exists p1 "k"))
+    (is (= bin (cpp/jankifier.core_test.kv_read p1 "k")))
+    (cpp/jankifier.core_test.kv_write p1 "k" true (str (char 0) "c"))
+    (is (= (str bin (char 0) "c") (cpp/jankifier.core_test.kv_read p1 "k")))
+    (is (= 5 (count (cpp/jankifier.core_test.kv_read p1 "k"))))
+    (is (not (cpp/jankifier.core_test.kv_exists p2 "k")))))
+
+;; defcprotocol + defrecord-style defcstruct with canonical [[this Type] [arg type] ...]
+
+(defcprotocol Readable
+  "Read-only string store."
+  (exists?  :bool   "Whether k exists." [[this Readable] [k :string]])
+  (read-str :string [[this Readable] [k :string]]))
+
+(defcprotocol Writable
+  "Write-capable store."
+  (write-str! :void [[this Writable] [k :string] [add? :bool] [v :string]]))
+
+(def proto-stores (atom {}))
+
+(defcstruct ConstReader
+  [[:prefix :string]]
+  Readable
+  (exists? :bool [[this ConstReader] [k :string]] (pos? (count k)))
+  (read-str :string [[this ConstReader] [k :string]]
+    (if (exists? this k) (str prefix k) "")))
+
+(defcstruct MemStore
+  [[:store-id :i64]]
+  Readable
+  (exists? :bool [[this MemStore] [k :string]]
+    (contains? (get (deref proto-stores) store-id) k))
+  (read-str :string [[this MemStore] [k :string]]
+    (if (exists? this k)
+      (get-in (deref proto-stores) [store-id k] "")
+      ""))
+  Writable
+  (write-str! :void [[this MemStore] [k :string] [add? :bool] [v :string]]
+    (swap! proto-stores update-in [store-id k]
+           (fn [old] (if add? (str (or old "") v) v)))))
+
+(deftest defcprotocol-test
+  (testing "single protocol implementation with :string field, this self-dispatch, and HOF use"
+    (let [r (ConstReader {:prefix "pre:"})
+          holder {:reader r}]
+      (is (satisfies? Readable (:reader holder)))
+      (is (not (satisfies? Writable (:reader holder))))
+      (is (not (satisfies? Readable nil)))
+      (is (not (satisfies? Readable 42)))
+      (is (exists? (:reader holder) "abc"))
+      (is (not (exists? (:reader holder) "")))
+      (is (= "pre:abc" (read-str (:reader holder) "abc")))
+      (is (= "" (read-str (:reader holder) "")))
+      (is (= ["pre:x" "pre:y"] (mapv (fn [k] (read-str r k)) ["x" "y"])))
+      (is (= [true false] (mapv #(Readable? %) [r 42])))
+      (is (thrown? (write-str! (:reader holder) "k" false "v")))))
+  (testing "multi-protocol implementation + binary strings with embedded NUL"
+    (reset! proto-stores {})
+    (let [s1 (MemStore {:store-id 1})
+          s2 (MemStore {:store-id 2})
+          m {:disk s1}
+          bin (str "a" (char 0) "b")]
+      (is (satisfies? Readable (:disk m)))
+      (is (satisfies? Writable (:disk m)))
+      (is (not (exists? (:disk m) "k")))
+      (is (nil? (write-str! (:disk m) "k" false bin)))
+      (is (exists? (:disk m) "k"))
+      (is (= bin (read-str (:disk m) "k")))
+      (write-str! (:disk m) "k" true (str (char 0) "c"))
+      (is (= (str bin (char 0) "c") (read-str (:disk m) "k")))
+      (is (= 5 (count (read-str (:disk m) "k"))))
+      (is (not (exists? s2 "k")))))
+  (testing "runtime strict type enforcement + GC safety under allocation pressure"
+    (let [r (ConstReader {:prefix "p:"})]
+      (is (thrown? (ConstReader {:prefix 123})))
+      (is (thrown? (read-str r 42)))
+      (dotimes [i 5000]
+        (let [tmp (ConstReader {:prefix (str i ":")})]
+          (when (= i 4999)
+            (is (= "4999:ok" (read-str tmp "ok"))))))
+      (is (= "p:still-alive" (read-str r "still-alive")))))
+  (testing "validation errors on protocol blocks"
+    (let [env (core/var-env)]
+      ;; Missing method
+      (is (thrown? (core/parse-struct env 'jankifier.core-test 'Bad1
+                                      '[[] Readable
+                                        (exists? :bool [[this Bad1] [k :string]] true)])))
+      ;; Non-canonical `this` parameter
+      (is (thrown? (core/parse-struct env 'jankifier.core-test 'BadThis
+                                      '[[] Readable
+                                        (exists? :bool [this [k :string]] true)
+                                        (read-str :string [[this BadThis] [k :string]] k)])))
+      ;; Wrong `this` type
+      (is (thrown? (core/parse-struct env 'jankifier.core-test 'BadThisType
+                                      '[[] Readable
+                                        (exists? :bool [[this OtherType] [k :string]] true)
+                                        (read-str :string [[this BadThisType] [k :string]] k)])))
+      ;; Wrong return type
+      (is (thrown? (core/parse-struct env 'jankifier.core-test 'Bad2
+                                      '[[] Readable
+                                        (exists? :i64 [[this Bad2] [k :string]] 1)
+                                        (read-str :string [[this Bad2] [k :string]] k)])))
+      ;; Wrong arg type
+      (is (thrown? (core/parse-struct env 'jankifier.core-test 'Bad3
+                                      '[[] Readable
+                                        (exists? :bool [[this Bad3] [k :i64]] true)
+                                        (read-str :string [[this Bad3] [k :string]] k)])))
+      ;; Unknown protocol
+      (is (thrown? (core/parse-struct env 'jankifier.core-test 'Bad4
+                                      '[[] NoSuchProto]))))))
 

@@ -2,6 +2,7 @@
   "Production Raft protocol extensions over raft.core:
   - PreVote (Ongaro PhD §9.6): prevents partitioned/disruptive nodes from
     bumping cluster terms before confirming a quorum would grant a vote.
+  - Check quorum (Ongaro PhD §6.2): a leader that no majority answers leads no longer.
   - ReadIndex (Ongaro PhD §6.4): linearizable reads served directly from the
     leader's commit-index after confirming leadership with a quorum and a
     current-term commit, without appending log entries."
@@ -15,7 +16,7 @@
   {:type :pre-vote
    :from (:id state)
    :to peer
-   :term (+ (:current-term state) 1)
+   :term (inc (:current-term state))
    :candidate-id (:id state)
    :last-log-index (core/last-index (:log state))
    :last-log-term (core/last-term (:log state))})
@@ -28,12 +29,15 @@
    :granted granted})
 
 (defn pre-vote-grant-condition? [state msg]
-  ;; Ongaro PhD §9.6 (Bug #38 fix): an active leader NEVER grants a PreVote
-  ;; to disrupt itself.
+  ;; Ongaro PhD §9.6 (Bug #38) & §4.2.3: an active leader NEVER grants a PreVote
+  ;; to disrupt itself, and newly joining or lagging servers whose `:peers`
+  ;; does not yet list the candidate MUST still grant PreVotes to up-to-date
+  ;; candidates so dynamic membership changes cannot deadlock elections.
   (and (not= (:role state) :leader)
        (>= (:term msg) (:current-term state))
-       (core/up-to-date? state (:last-log-term msg) (:last-log-index msg))
-       (core/member? (:peers state) (:candidate-id msg))))
+       (not= (:candidate-id msg) 0)
+       (not= (:candidate-id msg) -1)
+       (core/up-to-date? state (:last-log-term msg) (:last-log-index msg))))
 
 ;; PreVote NEVER advances :current-term, NEVER mutates :voted-for, and NEVER
 ;; forces a receiver to step down. When granted, echo the candidate's requested
@@ -52,7 +56,7 @@
 (defn start-pre-vote [state]
   (if (core/member? (:peers state) (:id state))
     {:active true
-     :next-term (+ (:current-term state) 1)
+     :next-term (inc (:current-term state))
      :votes [(:id state)]}
     (empty-pre-vote)))
 
@@ -79,6 +83,44 @@
   (if (pre-vote-won? state pv)
     (core/start-election state)
     state))
+
+;; ---------------------------------------------------------------------------
+;; A leader that is cut off (Ongaro PhD §6.2). The others may have a newer one, which it
+;; can't hear, so it leads only as long as a majority answers it. `heard` is who answered the
+;; leader of a :term, and :until when a majority of the members has to have done so.
+;; ---------------------------------------------------------------------------
+
+(defn nobody-heard []
+  {:term 0 :until 0 :from []})
+
+(defn heard-from
+  "`heard`, and that `peer` answered in `term`."
+  [heard peer term]
+  (if (= term (:term heard))
+    (assoc heard :from (core/add-vote (:from heard) peer))
+    heard))
+
+(defn majority-answers? [state heard]
+  (let [peers (:peers state)
+        there (cons (:id state) (:from heard))]
+    (core/majority? peers (filterv (fn [id] (core/member? peers id)) there))))
+
+(defn cut-off?
+  "Whether the node leads although no majority answered it in the time that they had."
+  [state heard now]
+  (and (= (:role state) :leader)
+       (= (:term heard) (:current-term state))
+       (>= now (:until heard))
+       (not (majority-answers? state heard))))
+
+(defn listen
+  "What a leader counts on from now on: when the time is over, or in a new term, everybody
+  has to answer again within `timeout`."
+  [state heard now timeout]
+  (if (and (= (:role state) :leader)
+           (or (not= (:term heard) (:current-term state)) (>= now (:until heard))))
+    {:term (:current-term state) :until (+' now timeout) :from []}
+    heard))
 
 ;; ---------------------------------------------------------------------------
 ;; ReadIndex (Ongaro PhD §6.4)

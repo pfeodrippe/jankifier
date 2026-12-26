@@ -108,6 +108,10 @@
   (get m j) finds elsewhere. In simp it is also the one of (get (assoc m k v) j default)."
   nil)
 
+(def ^{:jank2lean/lean "jank_assoc_again"} assoc-again
+  "Proof fact: (assoc (assoc m k a) k b) is (assoc m k b)."
+  nil)
+
 (def ^{:jank2lean/lean "jank_range_goes_up"} range-goes-up
   "Proof fact: of the numbers of (range a b) each is less than all those behind it."
   nil)
@@ -115,6 +119,16 @@
 (def ^{:jank2lean/lean "jank_lookup_dissoc"} get-after-dissoc
   "Proof fact: what (get (dissoc m k) j) finds: nothing where j is k, and what (get m j) finds
   elsewhere."
+  nil)
+
+(def ^{:jank2lean/lean "jank_count_after_assoc"} count-after-assoc
+  "Proof fact: how many values of a map pass a test after (assoc m k v): at most one more than
+  before, and none more if v doesn't pass: (count-after-assoc test m k v)."
+  nil)
+
+(def ^{:jank2lean/lean "jank_count_after_dissoc"} count-after-dissoc
+  "Proof fact: no more values of a map pass a test after (dissoc m k) than before:
+  (count-after-dissoc test m k)."
   nil)
 
 (def ^{:jank2lean/lean "jank_doseq_fold"} doseq-fold
@@ -137,6 +151,15 @@
   (doseq-each p q _ items (fn [i item _ w there before] ..) _ w before), with p of a number and
   a world, there of (= (List/lookup items i) (some item)), and for each step
   [(fn [returned] ..) (fn [threw] ..)]. Use it with refine after unfolding the function."
+  nil)
+
+(def ^{:jank2lean/lean "jank_loop_keeps"} loop-keeps
+  "Proof fact: what a loop leaves, however many steps it takes. p of the world and of the loop's
+  locals holds before it and is kept by each step that recurs, with less to do; q of the world
+  and of its value holds at the end, and t of the world when it threw:
+  (loop-keeps p q t m is start fits (fn [w locals now] ..)), with m the number that goes down, a
+  :nat of the locals, `is` what (l/split) says the loop gave, start of p, fits of m for the
+  locals that it starts with. Use it with have after splitting on the loop."
   nil)
 
 (def ^{:jank2lean/lean "jank_mapv_keeps"} mapv-keeps
@@ -189,6 +212,12 @@
   result and a the world after it, as (fn [v x] (result v (f x))) and
   (fn [v x] (after v (f x))): (mapv-image r a y-in (fn [_ _] rfl)) says
   each y of the result is (r s x) for some x and world s."
+  nil)
+
+(def ^{:jank2lean/lean "jank_mapv_reads"} mapv-reads
+  "Proof fact, for l/simp: a mapv of a model function that only reads the world gives what the
+  function gives for each item in that world. Give l/simp a theorem beside it which says that
+  the function changes nothing: (= (l/after w (f x)) w)."
   nil)
 
 (def ^{:jank2lean/lean "jank_mapv_preimage"} mapv-preimage
@@ -2583,6 +2612,167 @@
     (l/reify square 1)"
   [ctor & args]
   `(~ctor ~@args))
+
+(defn- cproto-lean-type [t]
+  (let [ty (if (map? t) (:type t) t)]
+    (if (= ty :void) :nil ty)))
+
+(defmacro model-cprotocols!
+  "Model one or more `jankifier.core/defcprotocol` protocols and their
+  `defcstruct` implementations as a closed Lean 4 `inductive` ADT `adt-name`,
+  registering every implementing struct's `->Struct` constructor, every real
+  method `defn` schema/source, and `l/defmodel` dispatchers for every protocol
+  method and predicate (`Proto?`).
+
+    (l/model-cprotocols! Disk [raft.durable/Disk])
+    (l/model-cprotocols! StoreObj [Readable Writable])
+    (l/model-cprotocols! Disk [raft.durable/Disk] [raft.durable/OsDisk])"
+  ([adt-name proto-syms]
+   `(model-cprotocols! ~adt-name ~proto-syms nil))
+  ([adt-name proto-syms impl-syms]
+   (let [ns-str (str *ns*)
+         protos (mapv (fn [ps]
+                        (let [v (resolve ps)
+                              d (clojure.core/when v (:jankifier/protocol (meta v)))]
+                          (clojure.core/when-not d
+                            (throw (ex-info (str "model-cprotocols!: " ps " is not a defcprotocol")
+                                            {:protocol ps})))
+                          d))
+                      proto-syms)
+         impl-reg (deref (deref (resolve 'jankifier.core/protocol-impls)))
+         impls (if impl-syms
+                 (mapv (fn [ss]
+                         (let [v (resolve ss)
+                               d (clojure.core/when v (:jankifier/struct (meta v)))]
+                           (clojure.core/when-not d
+                             (throw (ex-info (str "model-cprotocols!: " ss " is not a defcstruct")
+                                             {:struct ss})))
+                           d))
+                       impl-syms)
+                 (let [seen (atom #{})
+                       out (atom [])]
+                   (doseq [p protos
+                           :let [psym (symbol (str (:ns p)) (str (:name p)))
+                                 entries (get impl-reg psym)]
+                           [ssym sdesc] (sort-by (comp str key) entries)]
+                     (clojure.core/when-not (contains? (deref seen) ssym)
+                       (swap! seen conj ssym)
+                       (swap! out conj sdesc)))
+                   (deref out)))
+         _ (clojure.core/when (empty? impls)
+             (throw (ex-info (str "model-cprotocols!: no defcstruct implementations registered for "
+                                  (pr-str proto-syms))
+                             {:protocols proto-syms})))
+         adt-ctors (mapv (fn [sdesc]
+                           (let [sname (str (:name sdesc))
+                                 flds (mapv (fn [f] [(symbol (name (:name f)))
+                                                     (cproto-lean-type (:type f))])
+                                            (:fields sdesc))]
+                             {:name sname :kw (keyword sname) :fields flds
+                              :ctor-key (str (:ns sdesc) "/->" sname)}))
+                         impls)
+         ;; Register method schemas + macro-def sources for each impl method.
+         method-forms
+         (mapcat
+           (fn [sdesc]
+             (let [flds (mapv (fn [f] [(symbol (name (:name f)))
+                                       (cproto-lean-type (:type f))])
+                              (:fields sdesc))]
+               (mapcat
+                 (fn [m]
+                   (let [fn-sym (:fn m)
+                         fn-ns (namespace fn-sym)
+                         fn-nm (symbol (name fn-sym))
+                         this-sym (or (:this m) 'this)
+                         margs (mapv (fn [a] [(:name a) (cproto-lean-type (:type a))]) (:args m))
+                         schema-params (vec (concat flds [[this-sym adt-name]] margs))
+                         ret-ty (cproto-lean-type (:ret m))
+                         defn-params (mapv first schema-params)
+                         defn-form `(~'defn ~fn-nm ~defn-params ~@(:body m))]
+                     [`(jank2lean.runtime/register-macro-def! ~(str fn-sym) ~(pr-str defn-form))
+                      `(jank2lean.schema/register! '~fn-sym ~ns-str '~schema-params '~ret-ty)]))
+                 (:methods sdesc))))
+           impls)
+         ;; Synthesize protocol method dispatchers + defmodels + schemas.
+         dispatch-forms
+         (mapcat
+           (fn [p]
+             (let [p-ns (str (:ns p))
+                   p-name (str (:name p))
+                   p-sym (symbol p-ns p-name)
+                   ;; Predicate dispatcher `Proto?`
+                   pred-sym (symbol (str "cproto-" adt-name "-" p-name "-pred"))
+                   pred-clauses
+                   (mapv (fn [sdesc]
+                           (let [ckw (keyword (str (:name sdesc)))
+                                 fnames (mapv (fn [f] (symbol (name (:name f)))) (:fields sdesc))
+                                 has? (boolean (some (fn [b]
+                                                       (= p-sym (symbol (str (get-in b [:protocol :ns]))
+                                                                        (str (get-in b [:protocol :name])))))
+                                                     (:protocol-blocks sdesc)))]
+                             [ckw fnames has?]))
+                         impls)
+                   single-unit-impl? (and (= 1 (count impls)) (empty? (:fields (first impls))))
+                   pred-defn (if single-unit-impl?
+                               `(~'defn ~pred-sym [~'this] ~(nth (first pred-clauses) 2))
+                               `(~'defn ~pred-sym [~'this]
+                                  (jank2lean/match ~'this ~@pred-clauses)))
+                   pred-target (symbol p-ns (str p-name "?"))
+                   ;; Method dispatchers
+                   m-forms
+                   (mapcat
+                     (fn [pm]
+                       (let [mname (:name pm)
+                             target-sym (symbol p-ns (str mname))
+                             disp-sym (symbol (str "cproto-" adt-name "-" p-name "-" mname))
+                             this-sym (or (:this pm) 'this)
+                             extra-params (mapv (fn [a] [(:name a) (cproto-lean-type (:type a))]) (:args pm))
+                             schema-params (into [[this-sym adt-name]] extra-params)
+                             all-arg-syms (mapv first schema-params)
+                             extra-syms (mapv first extra-params)
+                             ret-ty (cproto-lean-type (:ret pm))
+                             clauses
+                             (mapv (fn [sdesc]
+                                     (let [ckw (keyword (str (:name sdesc)))
+                                           fnames (mapv (fn [f] (symbol (name (:name f)))) (:fields sdesc))
+                                           im (some (fn [m]
+                                                      (clojure.core/when (and (= (:name m) mname)
+                                                                              (= (:protocol m) p-sym))
+                                                        m))
+                                                    (:methods sdesc))
+                                           body (if im
+                                                  `(~(:fn im) ~@fnames ~this-sym ~@extra-syms)
+                                                  `(throw (ex-info ~(str "does not satisfy " p-sym) {})))]
+                                       [ckw fnames body]))
+                                   impls)
+                             disp-defn (if single-unit-impl?
+                                         `(~'defn ~disp-sym ~all-arg-syms
+                                            ~(nth (first clauses) 2))
+                                         `(~'defn ~disp-sym ~all-arg-syms
+                                            (jank2lean/match ~this-sym ~@clauses)))]
+                         [disp-defn
+                          `(jank2lean.runtime/register-macro-def! ~(str ns-str "/" disp-sym) ~(pr-str disp-defn))
+                          `(jank2lean.schema/register! '~disp-sym ~ns-str '~schema-params '~ret-ty)
+                          `(jank2lean.schema/register! '~target-sym ~ns-str '~schema-params '~ret-ty)
+                          `(swap! jank2lean.runtime/var-models assoc ~(str target-sym) ~(str ns-str "/" disp-sym))]))
+                     (:methods p))]
+               (concat
+                 [pred-defn
+                  `(jank2lean.runtime/register-macro-def! ~(str ns-str "/" pred-sym) ~(pr-str pred-defn))
+                  `(jank2lean.schema/register! '~pred-sym ~ns-str '~[['this adt-name]] :bool)
+                  `(jank2lean.schema/register! '~pred-target ~ns-str '~[['this adt-name]] :bool)
+                  `(swap! jank2lean.runtime/var-models assoc ~(str pred-target) ~(str ns-str "/" pred-sym))]
+                 m-forms)))
+           protos)]
+     `(do
+        (def ~(with-meta adt-name (assoc (meta adt-name) :jank2lean/type true))
+          (jank2lean.schema/register-adt! '~adt-name '~(mapv (fn [c] (into [(:kw c)] (:fields c))) adt-ctors) ~ns-str))
+        ~@(for [c adt-ctors]
+            `(swap! jank2lean.schema/adt-ctors assoc ~(:ctor-key c)
+                    {:adt ~(str adt-name) :ctor ~(:name c) :kw ~(:kw c) :fields '~(:fields c)}))
+        ~@method-forms
+        ~@dispatch-forms
+        ~adt-name))))
 
 ;; IEEE 754 binary64 (:f64) live + Lean primitives
 (defn f64-nan?

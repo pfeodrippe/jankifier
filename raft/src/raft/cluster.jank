@@ -50,15 +50,45 @@
                      (core/last-term (:log state))))
 
 (defn max-room
-  "How many bytes of entries one message may have before the last of them. A frame has at
-  most 4 MiB (raft.wire), so a command has to stay below 2 MiB."
+  "How many bytes of entries one message may have before the last of them."
   []
-  2097152)
+  524288)
+
+(defn max-batch-bytes
+  "How many bytes of entries a leader writes at once, and so the most that one entry has. With
+  `max-room` before it, it fits into a message (raft.wire/max-frame-bytes)."
+  []
+  1048576)
 
 (defn entry-size
   "How many bytes the entry `e` has in a message."
   [e]
-  (+ 117 (* 9 (count (:config e))) (count (bin/body-bytes (:command e)))))
+  (+' 117 (*' 9 (count (:config e))) (bin/size (:command e))))
+
+(defn new-entry-size
+  "How many bytes the entry of a new command has at most."
+  [command]
+  (+' 117 (bin/size command)))
+
+(defn batch-size
+  "How many bytes the entries of `commands` have."
+  [commands]
+  (bin/size-together new-entry-size commands))
+
+(defn batch-fits?
+  "Whether a leader takes `commands` in one write."
+  [commands]
+  (<= (batch-size commands) (max-batch-bytes)))
+
+(defn takes?
+  "Whether a node in this state takes `commands` in one write: it leads, and they fit."
+  [state commands]
+  (and (= (:role state) :leader) (batch-fits? commands)))
+
+(defn batches
+  "`commands` in their order, in as many writes as they need."
+  [commands]
+  (bin/in-parts new-entry-size (max-batch-bytes) commands))
 
 (defn take-entry
   "`taken` with the entry `e` too, unless `e` is before the index `next` or no room is left."
@@ -74,6 +104,27 @@
   (:entries (reduce (fn [taken e] (take-entry next taken e))
                     {:entries [] :room room}
                     log)))
+
+(defn how-many-before
+  "How many of the first `n` entries of `log` there are before the last ones of them that have at
+  most `room` bytes together."
+  [log n room]
+  (let [size (if (pos? n) (entry-size (nth log (dec n))) 0)]
+    (if (and (pos? n) (<= size room))
+      (recur log (dec n) (-' room size))
+      n)))
+
+(defn end-of-the-rest
+  "The index of the last entry of `log` that is before its last `room` bytes, or 0."
+  [log room]
+  (let [n (how-many-before log (count log) room)]
+    (if (pos? n) (:index (nth log (dec n))) 0)))
+
+(defn max-log-bytes
+  "After how many bytes a node looks at how long its log is, and how many of its last bytes then
+  stay for nodes that miss them."
+  []
+  16777216)
 
 (defn append-msg
   "What `peer` lacks of the leader's log, as much as `room` bytes hold. Without room it only

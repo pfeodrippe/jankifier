@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # run-under-faults.sh SECONDS CLIENTS: three nodes as real processes, which are killed, frozen
 # and cut off from the others at random while clients use them. Then Elle judges what the
-# clients saw (it needs `clojure`).
+# clients saw (it needs `clojure`). With ENCRYPTED=yes all links are encrypted.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SECONDS_LONG=${1:-60}; CLIENTS=${2:-6}
 DIR=$(mktemp -d /tmp/db-faults-XXXXXX); echo "in $DIR"
-if [ ! -x target/db ] || [ -n "$(find src ../raft/src -newer target/db -name '*.jank' | head -1)" ]; then lein compile; fi
-# Leiningen's build step, once: clients that start together would each do it, in one folder.
-lein prove > /dev/null
+source tools/start-clients.sh; trap built EXIT; build
 
 # What the node 1 says to 2 goes through the port 18812, and so on: `nodes_for 1` are the
 # addresses that it knows.
@@ -22,7 +20,7 @@ nodes_for() {
 }
 ADDRESSES="127.0.0.1:18701 127.0.0.1:18702 127.0.0.1:18703"
 node_pid() { lsof -tiTCP:"$((18700 + $1))" -sTCP:LISTEN 2>/dev/null || true; }
-start_node() { DB_NODES=$(nodes_for "$1") DB_NODE=$1 DB_DIR=$DIR/node-$1 target/db >> "$DIR/node-$1.log" 2>&1 & disown; }
+start_node() { DB_NODES=$(nodes_for "$1") DB_NODE=$1 DB_DIR=$DIR/node-$1 env $NODE_TLS target/db >> "$DIR/node-$1.log" 2>&1 & disown; }
 hit() { local p; p=$(node_pid "$2"); if [ -n "$p" ]; then kill "-$1" "$p"; fi; }
 leader() { sed -n 's/.*"ts":\([0-9]*\).*"node":\([0-9]*\).*"event":"leads".*/\1 \2/p' "$DIR"/node-*.log | sort | tail -1 | cut -d' ' -f2; }
 # The links between the nodes $1 and $2 are one process. `links SIGNAL 1` is for both of 1.
@@ -30,6 +28,7 @@ start_links() { lein run -m db-links "$((SECONDS_LONG * 1000 + 300000))" "188$1$
 links_pid() { lsof -tiTCP:"188$1" -sTCP:LISTEN 2>/dev/null || true; }
 links() { for pair in 12 13 23; do case $pair in *$2*) kill "-$1" $(links_pid $pair);; esac; done; }
 cleanup() {
+  built
   for n in 1 2 3; do hit KILL $n; done
   for pair in 12 13 23; do p=$(links_pid $pair); if [ -n "$p" ]; then kill -KILL "$p"; fi; done
   jobs -p | xargs kill 2>/dev/null || true
@@ -45,11 +44,7 @@ for pair in 12 13 23; do
 done
 for n in 1 2 3; do DB_NODES=$(nodes_for $n) DB_NODE=$n DB_DIR=$DIR/node-$n target/db new; start_node $n; done
 for n in 1 2 3; do for _ in $(seq 100); do [ -n "$(node_pid $n)" ] && break; sleep 0.2; done; done
-CLIENT_PIDS=()
-for c in $(seq "$CLIENTS"); do
-  lein run -m db-history "$c" "$((SECONDS_LONG * 1000))" $ADDRESSES > "$DIR/client-$c.edn" 2> "$DIR/client-$c.log" & CLIENT_PIDS+=($!)
-done
-for _ in $(seq 200); do grep -q ':ok' "$DIR"/client-*.edn && break; sleep 0.5; done
+start_clients
 
 END=$((SECONDS + SECONDS_LONG - 5)); KILLED=0; FROZEN=0; CUT=0
 while [ $SECONDS -lt $END ]; do
@@ -64,7 +59,7 @@ while [ $SECONDS -lt $END ]; do
   fi
   sleep $((RANDOM % 3 + 1))
 done
-for p in "${CLIENT_PIDS[@]}"; do wait "$p" || echo "a client failed: see $DIR"; done
+wait_for_clients
 echo "nodes killed $KILLED times, frozen $FROZEN times, cut off $CUT times"
 cd "$DIR" # Elle leaves files where it runs
 clojure -Sdeps '{:deps {elle/elle {:mvn/version "0.2.8"} spootnik/unilog {:mvn/version "0.7.31"}}}' -M "$OLDPWD/tools/check_history.clj" "$DIR/elle" "$DIR"/client-*.edn

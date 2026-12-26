@@ -8,6 +8,7 @@
             [db.txn :as txn]
             [raft.durable :as durable]
             [raft.server :as server]
+            [db.proof.copying :as copying]
             [db.proof.database :as database]
             [db.proof.disk :as disk :refer [Disk Fate]]
             [db.proof.flushing :as flushing]
@@ -28,7 +29,6 @@
             [lean.core :as lean]
             [lean.eq :as Eq]
             [lean.iff :as Iff]
-            [lean.int32 :as Int32]
             [lean.list :as List]
             [lean.nat :as Nat]
             [lean.option :as Option]
@@ -38,8 +38,6 @@
 ;; The transactions of a history
 ;; ---------------------------------------------------------------------------
 
-(l/defschema txn/with-text [[sum :nat] [text :any]] :nat)
-(l/defschema txn/size [[txn :any]] :nat)
 (l/defschema txn/range? [[x :any]] :bool)
 (l/defschema txn/valid? [[x :any]] :bool)
 (l/defschema txn/nothing [] Txn)
@@ -132,7 +130,7 @@
 
 (l/deflemma a-history-is-a-right-log
   [[entries [:vec Entry]]]
-  (l/given [numbered (ns/numbered? entries) short (< (l/len entries) 2147483648)]
+  (l/given [numbered (ns/numbered? entries) short (< (l/len entries) 9223372036854775808)]
     (serial/right-log? (commands-of entries)))
   {:proof [(l/refine [?_ (fn [c in] ?_)])
            [(l/unfold serial/numbers-go-up? commands-of)
@@ -160,7 +158,17 @@
 ;; A node does what is committed
 ;; ---------------------------------------------------------------------------
 
-(l/defstruct-model DbNode [[:server Server] [:engine [:atom Engine]]])
+;; Of its store a node asks only how much was written.
+(l/defstruct-model LogFiles [[:written :i64]])
+(l/defstruct-model LogStore [[:store/files [:atom LogFiles]]])
+(l/defstruct-model DbNode
+  [[:server Server]
+   [:engine [:atom Engine]]
+   [:store LogStore]
+   [:log-seen [:atom :i64]]
+   [:db.limits/kept-entries :i64]
+   [:db.limits/most-kept :i64]
+   [:raft.limits/max-log-bytes :i64]])
 (l/defschema node/apply-entries! [[engine Engine] [entries [:vec Entry]]] :nil)
 (l/defschema node/apply-committed! [[node DbNode]] :nil)
 
@@ -175,7 +183,7 @@
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat]]
   (l/given [did (did-the-first? w engine written saved history n)
             numbered (ns/numbered? history)
-            short (< (l/len history) 2147483648)
+            short (< (l/len history) 9223372036854775808)
             more (< n (l/len history))]
     (l/let [e (nth history n)]
       (and (l/=> (l/returns? w (txn/apply! engine (l/int (:index e)) (txn/in-command (:command e))))
@@ -201,7 +209,7 @@
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat] [top :nat]]
   (l/given [did (did-the-first? w engine written saved history n)
             numbered (ns/numbered? history)
-            short (< (l/len history) 2147483648)
+            short (< (l/len history) 9223372036854775808)
             inside (<= top (l/len history))]
     (l/let [entries (List/drop n (List/take top history))]
       (and (l/=> (l/returns? w (node/apply-entries! engine entries))
@@ -245,7 +253,7 @@
   (l/given [did (did-the-first? w (l/deref-in w (:engine node)) written saved history n)
             keeps (ns/keeps? (l/deref-in w (:state (:server node))) history)
             numbered (ns/numbered? history)
-            short (< (l/len history) 2147483648)]
+            short (< (l/len history) 9223372036854775808)]
     (and (l/=> (l/returns? w (node/apply-committed! node))
                (l/exists [m :nat]
                  (and (did-the-first? (l/after w (node/apply-committed! node)) (l/deref-in w (:engine node)) written saved history m)
@@ -261,15 +269,14 @@
   {:effects #{:throw :uncaught :try}
    :proof [(l/have did-too := did)
            (l/obtain [inside applied log] := did-too)
-           (l/have number (= (l/int (Int32/of-int n)) n) := (Int32/of-int-is-it (by l/omega) (by l/omega)))
            (l/have keeps-too := keeps)
            (l/obtain [top-real top-inside _] := keeps-too)
            (l/simp :at applied)
-           (l/if [near (= (l/result w (server/behind? (:server node) (Int32/of-int n))) false)]
-             [(l/have next := (application/what-comes-next w (:server node) (Int32/of-int n) history keeps (by (l/rw [number]) l/omega) near))
+           (l/if [near (= (l/result w (server/behind? (:server node) n)) false)]
+             [(l/have next := (application/what-comes-next w (:server node) n history keeps (by l/omega) near))
               (l/obtain [done not-done] := (the-entries-between w _ written saved history n (l/nat (l/int (:commit-index (l/deref-in w (:state (:server node)))))) did numbered short (by l/omega)))
               (l/simp [server/behind?] :at near)
-              (l/simp [server/committed-after number] :at next)
+              (l/simp [server/committed-after] :at next)
               (l/simp [node/apply-committed! engine/applied server/behind? server/committed-after applied near next])
               (l/if [back (l/returns? w (node/apply-entries! (l/deref-in w (:engine node)) (List/drop n (List/take (l/nat (l/int (:commit-index (l/deref-in w (:state (:server node)))))) history))))]
                 [(l/have now := (done back))
@@ -285,7 +292,7 @@
                  (l/simp :only [List/nth-by-lookup] :at not-further)
                  (l/simp :at [is now as-far])
                  (l/simp [is])
-                 (l/exact [_ now (by l/omega) (by (l/simp :at not-further) (l/rcases not-further [a b]) [(l/exact (Or/inl (by l/omega)))] [(l/exact (Or/inr (by l/omega)))]) (fn [_] as-far)])]
+                 (l/exact [_ now (by l/omega) (by (l/simp :at not-further) (l/rcases not-further [a b]) [(l/exact (Or/inl (by l/omega)))] [(l/exact (Or/inr (by l/omega)))]) (by l/omega)])]
                 [(l/have now := (not-done back))
                  (l/obtain [thrown u is] := (l/threw back))
                  (l/simp :only [is] :at now)
@@ -296,11 +303,7 @@
                  (l/simp [is])
                  (l/exact [_ now-m later not-further])])]
              [(l/have far (< n (l/int (:snapshot-index (l/deref-in w (:state (:server node)))))) :by
-                [(l/simp [server/behind?] :at near)
-                 (l/have less := (Iff/forward Int32/less-by-value near))
-                 (l/rw [number] :at less)
-                 (l/simp)
-                 (l/exact less)])
+                [(l/simp [server/behind?] :at near) (l/exact near)])
               (l/simp [server/behind?] :at near)
               (l/simp [node/apply-committed! engine/applied server/behind? applied near])
               (l/simp :at [did far])
@@ -462,12 +465,12 @@
   (l/given [did (did-the-first? w engine written saved history n)
             numbered (ns/numbered? history)
             crash (opening/after-a-crash? (l/deref-in w disk/disk) (l/deref-in v disk/disk))
-            opened (l/returns? v (engine/open! (:dir engine)))]
+            opened (l/returns? v (engine/open! (:engine/dir engine)))]
     (l/exists [another Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State] m :nat]
-      (and (= (l/result v (engine/open! (:dir engine))) another)
+      (and (= (l/result v (engine/open! (:engine/dir engine))) another)
            (<= (:flushed (l/deref-in w (:state engine))) m)
            (<= m n)
-           (did-the-first? (l/after v (engine/open! (:dir engine))) another has now history m))))
+           (did-the-first? (l/after v (engine/open! (:engine/dir engine))) another has now history m))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [inside applied log] := did)
            (l/have right := (And/left (And/right log)))
@@ -525,80 +528,87 @@
            (or (= v (l/after w (engine/tidy! engine)))
                (= v (l/after w (engine/flush! engine)))))))
 
+(l/defprop has-the-first-with?
+  "Whether a node has the first `n` entries of the history done, or will when it starts. Each
+  file has the rows that `written` says, and `files` says one of `saved` after a crash."
+  [[w :world] [engine [:maybe Engine]] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat]]
+  (and (<= n (l/len history))
+       (or (l/exists [e Engine]
+             (and (= engine (l/some-val e)) (= (:engine/dir e) dir) (did-the-first? w e written saved history n)))
+           (and (= engine nil)
+                (history/has-it-on-disk? (l/deref-in w disk/disk) dir written saved
+                                         (txns/history-of (txns/outcomes (commands-of (List/take n history)))) 0 n)))))
+
 (l/defprop has-the-first?
   "Whether a node has the first `n` entries of the history done, or will when it starts."
   [[w :world] [engine [:maybe Engine]] [dir :string] [history [:vec Entry]] [n :nat]]
-  (and (<= n (l/len history))
-       (or (l/exists [e Engine written [:fn :i64 [:vec [:vec Row]]] saved [:vec State]]
-             (and (= engine (l/some-val e)) (= (:dir e) dir) (did-the-first? w e written saved history n)))
-           (l/exists [written [:fn :i64 [:vec [:vec Row]]] saved [:vec State]]
-             (and (= engine nil)
-                  (history/has-it-on-disk? (l/deref-in w disk/disk) dir written saved
-                                           (txns/history-of (txns/outcomes (commands-of (List/take n history)))) 0 n))))))
+  (l/exists [written [:fn :i64 [:vec [:vec Row]]] saved [:vec State]]
+    (has-the-first-with? w engine dir written saved history n)))
 
-(l/defprop goes-on?
-  "What may happen to a node between two moments. `before` and `after` are its engine at them,
-  or nil when it isn't running, and `dir` and `to` the directory of its rows."
-  [[w :world] [v :world] [before [:maybe Engine]] [after [:maybe Engine]] [dir :string] [to :string] [history [:vec Entry]] [committed :nat]]
+(l/defprop goes-on-by-itself?
+  "What may happen to a node between two moments, but for copying. `before` and `after` are its
+  engine at them, or nil when it isn't running, and `dir` is the directory of its rows."
+  [[w :world] [v :world] [before [:maybe Engine]] [after [:maybe Engine]] [dir :string] [history [:vec Entry]] [committed :nat]]
   (or (l/exists [engine Engine]
-        (and (= dir to) (= before (l/some-val engine)) (= after (l/some-val engine)) (works? w v engine history committed)))
+        (and (= before (l/some-val engine)) (= after (l/some-val engine)) (works? w v engine history committed)))
       ;; It stops, or the machine does. That can happen to a stopped one, too.
-      (and (= dir to) (= after nil) (opening/after-a-crash? (l/deref-in w disk/disk) (l/deref-in v disk/disk)))
+      (and (= after nil) (opening/after-a-crash? (l/deref-in w disk/disk) (l/deref-in v disk/disk)))
       ;; It starts, or fails to.
-      (and (= dir to) (= before nil) (= after nil) (= v (l/after w (engine/open! dir))))
-      (and (= dir to)
-           (= before nil)
+      (and (= before nil) (= after nil) (= v (l/after w (engine/open! dir))))
+      (and (= before nil)
            (l/returns? w (engine/open! dir))
            (= after (l/some-val (l/result w (engine/open! dir))))
-           (= v (l/after w (engine/open! dir))))
-      ;; It has copied the files of another node (db.copy), and uses those from now on. That
-      ;; they are as good as the other node's is assumed here.
-      (l/exists [m :nat]
-        (and (<= m committed) (has-the-first? v after to history m)))))
+           (= v (l/after w (engine/open! dir))))))
+
+(l/deflemma nothing-is-given-away
+  [[written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (history/files-last? written saved written saved)
+  {:proof [(l/exact (fn [id range some all] [l/rfl all]))]})
 
 (l/deflemma working-keeps-it
   [[w :world] [v :world] [engine Engine] [history [:vec Entry]] [committed :nat]
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [n :nat]]
   (l/given [did (did-the-first? w engine written saved history n)
             numbered (ns/numbered? history)
-            short (< (l/len history) 2147483648)
+            short (< (l/len history) 9223372036854775808)
             work (works? w v engine history committed)]
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State] m :nat]
       (and (did-the-first? v engine has now history m)
-           (or (= m n) (<= m committed)))))
+           (or (= m n) (<= m committed))
+           (history/files-last? written saved has now))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/rcases work [alone [node [its-engine keeps is-committed is]] [key [version [range is]]] [from [end [version [range is]]]] [client is] [room (or is is)]])
-           [(l/exact [_ _ n (others-change-nothing w v engine written saved history n did alone) (Or/inl l/rfl)])]
+           [(l/exact [_ _ n (others-change-nothing w v engine written saved history n did alone) (Or/inl l/rfl) (nothing-is-given-away written saved)])]
            [(l/rw [(<- its-engine)] :at did)
             (l/obtain [returned stopped] := (a-node-does-what-is-committed w node written saved history n did keeps numbered short))
             (l/rw [its-engine] :at [returned stopped])
             (l/rw [is])
             (l/if [back (l/returns? w (node/apply-committed! node))]
               [(l/obtain [m now _ most _] := (returned back))
-               (l/exact [_ _ m now (by l/omega)])]
+               (l/exact [_ _ m now (by l/omega) (nothing-is-given-away written saved)])]
               [(l/obtain [m now _ most] := (stopped back))
-               (l/exact [_ _ m now (by l/omega)])])]
+               (l/exact [_ _ m now (by l/omega) (nothing-is-given-away written saved)])])]
            [(l/obtain [inside applied log] := did)
             (l/obtain [still same _] := (database/a-read-is-of-the-database w engine key version range written saved _ log))
             (l/rw [is])
-            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) still] (Or/inl l/rfl)])]
+            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) still] (Or/inl l/rfl) (nothing-is-given-away written saved)])]
            [(l/obtain [inside applied log] := did)
             (l/obtain [still same _] := (database/a-scan-is-of-the-database w engine from end version range written saved _ log))
             (l/rw [is])
-            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) still] (Or/inl l/rfl)])]
+            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) still] (Or/inl l/rfl) (nothing-is-given-away written saved)])]
            [(l/obtain [inside applied [right log]] := did)
             (l/obtain [right-past _] := (serial/right-outcomes _ right))
             (l/obtain [[still same] _] := (txns/the-last-request-of-a-client w engine client _ written saved log right-past))
             (l/rw [is])
-            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) right still] (Or/inl l/rfl)])]
+            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) right still] (Or/inl l/rfl) (nothing-is-given-away written saved)])]
            [(l/obtain [inside applied [right log]] := did)
-            (l/obtain [has now still same _] := (history/tidying-keeps-it w engine written saved _ log room))
+            (l/obtain [has now still same _ last] := (history/tidying-keeps-it w engine written saved _ log room))
             (l/rw [is])
-            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) right still] (Or/inl l/rfl)])]
+            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) right still] (Or/inl l/rfl) last])]
            [(l/obtain [inside applied [right log]] := did)
-            (l/obtain [has now still same _] := (history/flushing-keeps-it w engine written saved _ log room))
+            (l/obtain [has now still same _ last] := (history/flushing-keeps-it w engine written saved _ log room))
             (l/rw [is])
-            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) right still] (Or/inl l/rfl)])]]})
+            (l/exact [_ _ n [inside (by (l/rw [same]) (l/exact applied)) right still] (Or/inl l/rfl) last])]]})
 
 (l/deflemma a-beginning-is-numbered
   [[history [:vec Entry]] [n :nat]]
@@ -613,7 +623,7 @@
 (l/deflemma its-part-of-the-first
   [[history [:vec Entry]] [n :nat] [version :i64]]
   (l/given [numbered (ns/numbered? history)
-            short (< (l/len history) 2147483648)
+            short (< (l/len history) 9223372036854775808)
             inside (<= n (l/len history))
             real (<= 0 version)
             before (<= version n)]
@@ -634,29 +644,31 @@
   and there aren't more of them."
   [[w :world] [dir :string] [history [:vec Entry]] [n :nat] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [numbered (ns/numbered? history)
-            short (< (l/len history) 2147483648)
+            short (< (l/len history) 9223372036854775808)
             inside (<= n (l/len history))
             there (history/has-it-on-disk? (l/deref-in w disk/disk) dir written saved
                                            (txns/history-of (txns/outcomes (commands-of (List/take n history)))) 0 n)]
     (and (l/exists [now [:vec State]]
-           (history/has-it-on-disk? (l/deref-in (l/after w (engine/open! dir)) disk/disk) dir written now
-                                    (txns/history-of (txns/outcomes (commands-of (List/take n history)))) 0 n))
+           (and (history/has-it-on-disk? (l/deref-in (l/after w (engine/open! dir)) disk/disk) dir written now
+                                         (txns/history-of (txns/outcomes (commands-of (List/take n history)))) 0 n)
+                (history/files-last? written saved written now)))
          (l/=> (l/returns? w (engine/open! dir))
                (l/exists [engine Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State] m :nat]
                  (and (= (l/result w (engine/open! dir)) engine)
-                      (= (:dir engine) dir)
+                      (= (:engine/dir engine) dir)
                       (<= m n)
+                      (history/files-last? written saved has now)
                       (did-the-first? (l/after w (engine/open! dir)) engine has now history m))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [now still back] := (history/opening-gives-the-history w dir written saved _ 0 (by l/omega) n (by l/omega) there))
-           (l/refine [[now still] (fn [returned] ?_)])
-           (l/obtain [engine has result-is dir-is from-0 at-most all-flushed has-it] := (back returned))
+   :proof [(l/obtain [now still of-those back] := (history/opening-gives-the-history w dir written saved _ 0 (by l/omega) n (by l/omega) there))
+           (l/refine [[now still (fn [id range some all] [l/rfl (fn [state in] (all state (of-those state in)))])] (fn [returned] ?_)])
+           (l/obtain [engine has result-is dir-is last from-0 at-most all-flushed has-it] := (back returned))
            (l/have its-part := (its-part-of-the-first history n _ (by l/omega) numbered short inside from-0 at-most))
            (l/rw [(<- all-flushed)] :at its-part)
            (l/obtain [right-part same] := its-part)
            (l/simp :only [txns/outcomes] :at [has-it same])
            (l/rw [same] :at has-it)
-           (l/exact [engine has now _ result-is dir-is (by l/omega) (by l/omega) (by l/omega) right-part has-it])]})
+           (l/exact [engine has now _ result-is dir-is (by l/omega) last (by l/omega) (by l/omega) right-part has-it])]})
 
 (l/deflemma what-it-leaves
   "Whenever an engine stops, its disk has all that was in files, and nothing that it hasn't done."
@@ -664,11 +676,11 @@
   (l/given [ok (history/has-the-history? w engine written saved done)
             applied (= (:applied (l/deref-in w (:state engine))) n)
             crash (opening/after-a-crash? (l/deref-in w disk/disk) (l/deref-in v disk/disk))]
-    (history/has-it-on-disk? (l/deref-in v disk/disk) (:dir engine) written saved done 0 n))
+    (history/has-it-on-disk? (l/deref-in v disk/disk) (:engine/dir engine) written saved done 0 n))
   {:proof [(l/have there := (history/all-that-was-flushed-is-on-disk w engine written saved done ok))
            (l/have right := (And/left ok))
            (l/obtain [_ _ _ _ _ _ _ [_ flushed-0 behind at-most _] _] := right)
-           (l/obtain [left ordered each] := (history/a-crash-loses-nothing-more _ _ (:dir engine) written saved done
+           (l/obtain [left ordered each] := (history/a-crash-loses-nothing-more _ _ (:engine/dir engine) written saved done
                                               (:flushed (l/deref-in w (:state engine))) (by l/omega) (:applied (l/deref-in w (:state engine))) (by l/omega) there crash))
            (l/refine [left ordered (fn [state in] ?_)])
            (l/obtain [least most say] := (each state in))
@@ -677,96 +689,334 @@
 (l/defthm a-node-keeps-a-beginning
   "Whatever happens to a node, it has done the first entries of the one history, or has them on
   its disk: when others work, when it applies, reads, flushes, merges, is killed at any moment,
-  loses power, starts, or fails to. And it never has more than it had, or than what is
-  committed."
-  [[w :world] [v :world] [before [:maybe Engine]] [after [:maybe Engine]] [dir :string] [to :string] [history [:vec Entry]] [committed :nat] [n :nat]]
-  (l/given [has-them (has-the-first? w before dir history n)
+  loses power, starts, or fails to. It never has more than it had, or than what is committed,
+  and a file whose number it told keeps its rows."
+  [[w :world] [v :world] [before [:maybe Engine]] [after [:maybe Engine]] [dir :string]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [committed :nat] [n :nat]]
+  (l/given [has-them (has-the-first-with? w before dir written saved history n)
             numbered (ns/numbered? history)
-            short (< (l/len history) 2147483648)
-            step (goes-on? w v before after dir to history committed)]
-    (l/exists [m :nat]
-      (and (has-the-first? v after to history m)
-           (or (<= m n) (<= m committed)))))
+            short (< (l/len history) 9223372036854775808)
+            step (goes-on-by-itself? w v before after dir history committed)]
+    (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State] m :nat]
+      (and (has-the-first-with? v after dir has now history m)
+           (or (<= m n) (<= m committed))
+           (history/files-last? written saved has now))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [inside has-them] := has-them)
-           (l/rcases step [[engine [stays is-before is-after work]] [stays stops crash] [stays stopped still is] [stays stopped opened now-is is] [m [known has-now]]])
-           [(l/subst stays)
-            (l/rcases has-them [[e [written [saved [is dir-is did]]]] [written [saved [none _]]]])
+           (l/rcases step [[engine [is-before is-after work]] [stops crash] [stopped still is] [stopped opened now-is is]])
+           [(l/rcases has-them [[e [is dir-is did]] [none _]])
             [(l/rw [is-before] :at is)
              (l/simp :at is)
              (l/subst is)
-             (l/obtain [has now m did-now most] := (working-keeps-it w v engine history committed written saved n did numbered short work))
-             (l/exact [m [(And/left did-now) (Or/inl [engine has now is-after dir-is did-now])] (by l/omega)])]
+             (l/obtain [has now m did-now most last] := (working-keeps-it w v engine history committed written saved n did numbered short work))
+             (l/exact [has now m [(And/left did-now) (Or/inl [engine is-after dir-is did-now])] (by l/omega) last])]
             [(l/rw [is-before] :at none)
              (l/simp :at none)]]
-           [(l/subst stays)
-            (l/rcases has-them [[e [written [saved [is dir-is did]]]] [written [saved [none there]]]])
+           [(l/rcases has-them [[e [is dir-is did]] [none there]])
             [(l/obtain [_ applied [right log]] := did)
              (l/have on-disk := (what-it-leaves w v e written saved _ n log applied crash))
              (l/rw [dir-is] :at on-disk)
-             (l/exact [n [inside (Or/inr [written saved stops on-disk])] (Or/inl (Nat/le-refl n))])]
-            [(l/exact [n [inside (Or/inr [written saved stops (history/a-crash-loses-nothing-more _ _ dir written saved _ 0 (by l/omega) n (by l/omega) there crash)])] (Or/inl (Nat/le-refl n))])]]
-           [(l/subst stays)
-            (l/rcases has-them [[e [written [saved [is dir-is did]]]] [written [saved [none there]]]])
-            [(l/rw [stopped] :at is)
-             (l/simp :at is)]
-            [(l/obtain [[now on-disk] _] := (what-an-opened-one-has w dir history n written saved numbered short inside there))
+             (l/exact [written saved n [inside (Or/inr [stops on-disk])] (Or/inl (Nat/le-refl n)) (nothing-is-given-away written saved)])]
+            [(l/exact [written saved n
+                       [inside (Or/inr [stops (history/a-crash-loses-nothing-more _ _ dir written saved _ 0 (by l/omega) n (by l/omega) there crash)])]
+                       (Or/inl (Nat/le-refl n)) (nothing-is-given-away written saved)])]]
+           [(l/rcases has-them [[e [is-running dir-is did]] [none there]])
+            [(l/rw [stopped] :at is-running)
+             (l/simp :at is-running)]
+            [(l/obtain [[now on-disk last] _] := (what-an-opened-one-has w dir history n written saved numbered short inside there))
              (l/rw [(<- is)] :at on-disk)
-             (l/exact [n [inside (Or/inr [written now still on-disk])] (Or/inl (Nat/le-refl n))])]]
-           [(l/subst stays)
-            (l/rcases has-them [[e [written [saved [is dir-is did]]]] [written [saved [none there]]]])
-            [(l/rw [stopped] :at is)
-             (l/simp :at is)]
+             (l/exact [written now n [inside (Or/inr [still on-disk])] (Or/inl (Nat/le-refl n)) last])]]
+           [(l/rcases has-them [[e [is-running dir-is did]] [none there]])
+            [(l/rw [stopped] :at is-running)
+             (l/simp :at is-running)]
             [(l/obtain [_ back] := (what-an-opened-one-has w dir history n written saved numbered short inside there))
-             (l/obtain [engine has now m result-is dir-is fewer did] := (back opened))
+             (l/obtain [engine has now m result-is dir-is fewer last did] := (back opened))
              (l/rw [(<- is)] :at did)
              (l/rw [result-is] :at now-is)
-             (l/exact [m [(And/left did) (Or/inl [engine has now now-is dir-is did])] (Or/inl fewer)])]]
-           [(l/exact [m has-now (Or/inr known)])]]})
+             (l/exact [has now m [(And/left did) (Or/inl [engine now-is dir-is did])] (Or/inl fewer) last])]]]})
+
+;; ---------------------------------------------------------------------------
+;; A file that was told never changes
+;; ---------------------------------------------------------------------------
+
+(l/defprop still-has-the-file?
+  "Whether the file `id` has `blocks` at a node, or had them, and its number isn't free."
+  [[w :world] [engine [:maybe Engine]] [dir :string] [history [:vec Entry]] [id :i64] [blocks [:vec [:vec Row]]]]
+  (l/exists [written [:fn :i64 [:vec [:vec Row]]] saved [:vec State] n :nat]
+    (and (has-the-first-with? w engine dir written saved history n)
+         (= (written id) blocks)
+         (l/forall [state :in saved] (< id (:next-id state))))))
+
+(l/defprop goes-on-or-moves?
+  "Whether a node goes on in its directory between `i` and the next moment, or is in one then
+  that it never had before."
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [dirs [:fn :nat :string]] [history [:vec Entry]] [committed [:fn :nat :nat]] [i :nat]]
+  (or (and (= (dirs (+ i 1)) (dirs i))
+           (goes-on-by-itself? (worlds i) (worlds (+ i 1)) (engines i) (engines (+ i 1)) (dirs i) history (committed i)))
+      (l/forall [j :nat] (l/=> (<= j i) (not= (dirs j) (dirs (+ i 1)))))))
+
+(l/deflemma a-file-stays
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [dirs [:fn :nat :string]] [history [:vec Entry]] [committed [:fn :nat :nat]]
+   [s :nat] [id :i64] [blocks [:vec [:vec Row]]] [k :nat]]
+  (l/given [there (still-has-the-file? (worlds s) (engines s) (dirs s) history id blocks)
+            some (not= blocks [])
+            numbered (ns/numbered? history)
+            short (< (l/len history) 9223372036854775808)
+            life (l/forall [i :nat] (l/=> (< i (+ s k)) (goes-on-or-moves? worlds engines dirs history committed i)))]
+    (or (not= (dirs (+ s k)) (dirs s))
+        (still-has-the-file? (worlds (+ s k)) (engines (+ s k)) (dirs s) history id blocks)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/induction k :ih ih
+             0 [(l/exact (Or/inr there))]
+             (inc k) [(l/have before := (ih (fn [i small] (life i (by l/omega)))))
+                      (l/rcases (life (+ s k) (by l/omega)) [[stays step] new])
+                      [(l/rcases before [elsewhere [written [saved [n [has-them its all]]]]])
+                       [(l/exact (Or/inl (fn [same] (elsewhere (Eq/trans (Eq/symm stays) same)))))]
+                       [(l/if [here (= (dirs (+ s k)) (dirs s))]
+                          [(l/rw [here] :at step)
+                           (l/obtain [has now m has-now _ last] := (a-node-keeps-a-beginning _ _ _ _ _ written saved history _ n has-them numbered short step))
+                           (l/obtain [same known] := (last id (by l/omega) (by (l/rw [its]) (l/exact some)) all))
+                           (l/exact (Or/inr [has now m has-now (Eq/trans same its) known]))]
+                          [(l/exact (Or/inl (fn [same] (here (Eq/trans (Eq/symm stays) same)))))])]]
+                      [(l/exact (Or/inl (fn [same] (new s (by l/omega) (Eq/symm same)))))]])]})
+
+(l/deflemma what-a-file-has
+  "The rows of a file decide on all of its bytes."
+  [[w :world] [e Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat]
+   [of :string] [id :i64] [data [:vec :char]]]
+  (l/given [did (did-the-first? w e written saved history n)
+            has (copying/has-a-file-with? w e of id data)]
+    (and (= data (flushing/text-with (written id)))
+         (not= (written id) [])
+         (l/forall [state :in saved] (< id (:next-id state)))))
+  {:proof [(l/obtain [_ _ [_ log]] := did)
+           (l/obtain [right _ _ _ _ _ _ _ known] := log)
+           (l/obtain [_ _ _ _ _ _ on-disk _ _] := right)
+           (l/obtain [files _ some-rows] := (on-disk (l/deref-in w (:state e)) (by (l/simp))))
+           (l/obtain [of-is kept [run in id-is]] := has)
+           (l/obtain [[text there whole] _] := (files run in))
+           (l/obtain [_ _ _ _ _ _ _ _ _ _ _ text-is] := whole)
+           (l/have rows-there := (some-rows run in))
+           (l/rw [of-is id-is] :at kept)
+           (l/have one := (disk/reads-what-it-has _ _ _ (disk/what-is-on-the-disk-is-here _ _ _ there)))
+           (l/have other := (disk/reads-what-it-has _ _ _ (disk/what-is-on-the-disk-is-here _ _ _ kept)))
+           (l/rw [one] :at other)
+           (l/simp :at other)
+           (l/rw [id-is (<- other)])
+           (l/refine [text-is (fn [none] ?_) (fn [state state-in] (known run in state state-in))])
+           (l/rw [none] :at rows-there)
+           (l/simp :at rows-there)]})
+
+(l/deflemma the-same-bytes-later
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [dirs [:fn :nat :string]] [history [:vec Entry]] [committed [:fn :nat :nat]]
+   [now :nat] [s :nat] [k :nat] [e Engine] [other Engine] [of :string] [id :i64] [data [:vec :char]] [text [:vec :char]]]
+  (l/given [has-them (l/forall [i :nat] (l/=> (<= i now) (l/exists [n :nat] (has-the-first? (worlds i) (engines i) (dirs i) history n))))
+            numbered (ns/numbered? history)
+            short (< (l/len history) 9223372036854775808)
+            life (l/forall [i :nat] (l/=> (< i now) (goes-on-or-moves? worlds engines dirs history committed i)))
+            before (<= (+ s k) now)
+            runs (= (engines s) (l/some-val e))
+            has (copying/has-a-file-with? (worlds s) e of id data)
+            runs-then (= (engines (+ s k)) (l/some-val other))
+            has-then (copying/has-a-file-with? (worlds (+ s k)) other of id text)]
+    (= data text))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [n [written [saved [inside did]]]] := (has-them s (by l/omega)))
+           (l/obtain [m then-too] := (has-them (+ s k) before))
+           (l/obtain [written-then [saved-then [_ did-then]]] := then-too)
+           (l/rcases did [[d [is dir-is did]] [none _]])
+           [(l/rcases did-then [[d-then [is-then dir-is-then _]] [none _]])
+            [(l/rw [runs] :at is)
+             (l/simp :at is)
+             (l/subst is)
+             (l/rw [runs-then] :at is-then)
+             (l/simp :at is-then)
+             (l/subst is-then)
+             (l/obtain [data-is some-rows known] := (what-a-file-has _ e written saved history n of id (by l/omega) data did has))
+             (l/have there (still-has-the-file? (worlds s) (engines s) (dirs s) history id (written id))
+               := [written saved n [inside (Or/inl [e runs dir-is did])] l/rfl known])
+             (l/rcases (a-file-stays worlds engines dirs history committed s id (by l/omega) (written id) k there some-rows numbered short
+                                     (fn [i small] (life i (by l/omega))))
+                       [elsewhere [has-now [now-saved [p [[_ did-now] its _]]]]])
+             [(l/obtain [of-is _] := has)
+              (l/obtain [of-is-then _] := has-then)
+              (l/exact (lean/absurd (Eq/trans (Eq/symm dir-is-then) (Eq/trans (Eq/symm of-is-then) (Eq/trans of-is dir-is))) elsewhere))]
+             [(l/rcases did-now [[d-now [is-now _ did-now]] [none _]])
+              [(l/rw [runs-then] :at is-now)
+               (l/simp :at is-now)
+               (l/subst is-now)
+               (l/obtain [text-is _] := (what-a-file-has _ other has-now now-saved history p of id (by l/omega) text did-now has-then))
+               (l/rw [data-is text-is its])]
+              [(l/rw [runs-then] :at none)
+               (l/simp :at none)]]]
+            [(l/rw [runs-then] :at none)
+             (l/simp :at none)]]
+           [(l/rw [runs] :at none)
+            (l/simp :at none)]]})
+
+(l/deflemma the-same-bytes-whenever-it-is-asked
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [dirs [:fn :nat :string]] [history [:vec Entry]] [committed [:fn :nat :nat]] [now :nat]]
+  (l/given [has-them (l/forall [i :nat] (l/=> (<= i now) (l/exists [n :nat] (has-the-first? (worlds i) (engines i) (dirs i) history n))))
+            numbered (ns/numbered? history)
+            short (< (l/len history) 9223372036854775808)
+            life (l/forall [i :nat] (l/=> (< i now) (goes-on-or-moves? worlds engines dirs history committed i)))]
+    (copying/files-never-change-until? worlds engines now))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/intro s e t other of id range data text s-in runs has t-in runs-too has-too)
+           (l/if [first (<= s t)]
+             [(l/have is (= (+ s (- t s)) t) :by [l/omega])
+              (l/exact (the-same-bytes-later worlds engines dirs history committed now s (- t s) e other of id (by l/omega) data text
+                                             has-them numbered short life (by l/omega) runs has (by (l/rw [is]) (l/exact runs-too)) (by (l/rw [is]) (l/exact has-too))))]
+             [(l/have is (= (+ t (- s t)) s) :by [l/omega])
+              (l/exact (Eq/symm (the-same-bytes-later worlds engines dirs history committed now t (- s t) other e of id (by l/omega) text data
+                                                      has-them numbered short life (by l/omega) runs-too has-too (by (l/rw [is]) (l/exact runs)) (by (l/rw [is]) (l/exact has)))))])]})
+
+;; ---------------------------------------------------------------------------
+;; All nodes, all their lives
+;; ---------------------------------------------------------------------------
+
+(l/defprop goes-on?
+  "What may happen to the node `p` between the moment `i` and the next: what happens to one by
+  itself, or it has copied the files of a node `q` (db.copy), which was asked at any moments up
+  to then, and uses those from now on. They are in a directory it never had before, as each has
+  a number of its own."
+  [[worlds [:fn :nat [:fn :nat :world]]] [engines [:fn :nat [:fn :nat [:maybe Engine]]]] [dirs [:fn :nat [:fn :nat :string]]]
+   [history [:vec Entry]] [committed [:fn :nat :nat]] [nodes :nat] [p :nat] [i :nat]]
+  (or (and (= ((dirs p) (+ i 1)) ((dirs p) i))
+           (goes-on-by-itself? ((worlds p) i) ((worlds p) (+ i 1)) ((engines p) i) ((engines p) (+ i 1)) ((dirs p) i) history (committed i)))
+      (and (= ((engines p) (+ i 1)) nil)
+           (l/forall [j :nat] (l/=> (<= j i) (not= ((dirs p) j) ((dirs p) (+ i 1)))))
+           (l/exists [q :nat least :i64]
+             (and (< q nodes)
+                  (copying/copied? (worlds q) (engines q) i ((worlds p) (+ i 1)) ((dirs p) (+ i 1)) least))))))
 
 (l/defprop lives?
-  "Whether a node goes on, from each of its moments to the next, as nodes do. At the moment `i`
-  its engine is `(engines i)`, or nil when it isn't running, its rows are in the directory
-  `(dirs i)`, and `(committed i)` entries of the history are committed."
-  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [committed [:fn :nat :nat]] [dirs [:fn :nat :string]] [history [:vec Entry]] [moments :nat]]
-  (l/forall [i :nat]
-    (l/=> (< i moments)
-          (goes-on? (worlds i) (worlds (+ i 1)) (engines i) (engines (+ i 1)) (dirs i) (dirs (+ i 1)) history (committed i)))))
+  "Whether each of the `nodes` goes on, from each moment to the next, as nodes do. At the moment
+  `i` the engine of `p` is `((engines p) i)`, or nil when it isn't running, its rows are in the
+  directory `((dirs p) i)`, and `(committed i)` entries of the history are committed."
+  [[worlds [:fn :nat [:fn :nat :world]]] [engines [:fn :nat [:fn :nat [:maybe Engine]]]] [committed [:fn :nat :nat]] [dirs [:fn :nat [:fn :nat :string]]]
+   [history [:vec Entry]] [nodes :nat] [moments :nat]]
+  (l/forall [p :nat i :nat]
+    (l/=> (< p nodes) (< i moments) (goes-on? worlds engines dirs history committed nodes p i))))
 
-(l/defprop empty-directory?
-  "Whether nothing is in `dir`, which exists, and nothing is on its way there."
-  [[d Disk] [dir :string]]
-  (and (= (disk/names (:files d)) [])
-       (= (disk/synced-names (:files d)) [])
-       (= (:seen d) [])
-       (= (:dir d) dir)
-       (= (durable/parent-dir (engine/files-path dir)) dir)))
+(l/defprop begins?
+  "Whether each of the `nodes` begins stopped, with an empty directory, or with one that has the
+  first `base` entries of the history: the first node of a database that begins with a backup
+  has them (db.proof.restoring). In any other database `base` is 0."
+  [[worlds [:fn :nat [:fn :nat :world]]] [engines [:fn :nat [:fn :nat [:maybe Engine]]]] [dirs [:fn :nat [:fn :nat :string]]]
+   [history [:vec Entry]] [base :nat] [nodes :nat]]
+  (l/forall [p :nat]
+    (l/=> (< p nodes)
+          (and (= ((engines p) 0) nil)
+               (or (copying/empty-directory? (l/deref-in ((worlds p) 0) disk/disk) ((dirs p) 0))
+                   (has-the-first? ((worlds p) 0) nil ((dirs p) 0) history base))))))
+
+(l/deflemma a-copied-directory-has-a-beginning
+  "The node that copied has done what the other one had in files."
+  [[w :world] [v :world] [e Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [to :string] [history [:vec Entry]] [n :nat]]
+  (l/given [did (did-the-first? w e written saved history n)
+            left (opening/left-behind? (l/deref-in v disk/disk) to written [(l/deref-in w (:state e))])]
+    (has-the-first-with? v nil to written [(l/deref-in w (:state e))] history n))
+  {:proof [(l/obtain [inside applied [_ log]] := did)
+           (l/obtain [right _ _ ordered _ _ files _ _] := log)
+           (l/obtain [_ _ _ _ _ _ _ [_ from-0 behind _] _] := right)
+           (l/refine [inside (Or/inr [l/rfl left ordered (fn [state in] ?_)])])
+           (l/rw [(Iff/mp List/mem-singleton in)])
+           (l/exact [from-0 (by l/omega) files])]})
+
+(l/deflemma until-any-moment
+  [[worlds [:fn :nat [:fn :nat :world]]] [engines [:fn :nat [:fn :nat [:maybe Engine]]]] [committed [:fn :nat :nat]] [dirs [:fn :nat [:fn :nat :string]]]
+   [history [:vec Entry]] [base :nat] [nodes :nat] [now :nat]]
+  (l/given [new (begins? worlds engines dirs history base nodes)
+            numbered (ns/numbered? history)
+            short (< (l/len history) 9223372036854775808)
+            life (lives? worlds engines committed dirs history nodes now)]
+    (l/forall [p :nat i :nat]
+      (l/=> (< p nodes) (<= i now)
+            (l/exists [n :nat]
+              (and (has-the-first? ((worlds p) i) ((engines p) i) ((dirs p) i) history n)
+                   (or (<= n base) (l/exists [j :nat] (and (< j i) (<= n (committed j))))))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/induction now :ih ih
+             0 [(l/intro p i real none)
+                (l/have is (= i 0) :by [l/omega])
+                (l/subst is)
+                (l/obtain [stopped begins] := (new p real))
+                (l/rcases begins [[no-names none-synced none-seen its-dir its-parent] has-them])
+                [(l/have on-disk := (history/a-new-directory _ ((dirs p) 0) (fn [_] []) [no-names none-synced none-seen] its-dir its-parent))
+                 (l/exact [0 [_ _ (by l/omega) (Or/inr [stopped on-disk])] (Or/inl (by l/omega))])]
+                [(l/rw [stopped])
+                 (l/exact [base has-them (Or/inl (by l/omega))])]]
+             (inc k) [(l/have so-far := (ih (fn [p i real before] (life p i real (by l/omega)))))
+                      (l/intro p i real inside)
+                      (l/if [old (<= i k)]
+                        [(l/exact (so-far p i real old))]
+                        [(l/have is (= i (+ k 1)) :by [l/omega])
+                         (l/subst is)
+                         (l/rcases (life p k real (by l/omega)) [[stays step] [stopped fresh [q [least [in-range [exists copied]]]]]])
+                         [(l/obtain [n [written [saved has-them]] told] := (so-far p k real (by l/omega)))
+                          (l/obtain [has now m has-now at-most _] := (a-node-keeps-a-beginning _ _ _ _ _ written saved history (committed k) n has-them numbered short step))
+                          (l/refine [m [has now (by (l/rw [stays]) (l/exact has-now))] ?_])
+                          (l/rcases at-most [fewer known])
+                          [(l/rcases told [none [j before known]])
+                           [(l/exact (Or/inl (by l/omega)))]
+                           [(l/exact (Or/inr [j (by l/omega) (by l/omega)]))]]
+                          [(l/exact (Or/inr [k (by l/omega) known]))]]
+                         [(l/have is-right (copying/is-right-until? (worlds q) (engines q) k)
+                            :by [(l/intro t e before runs)
+                                 (l/obtain [n [written [saved [_ has-them]]] _] := (so-far q t exists before))
+                                 (l/rcases has-them [[d [is _ [_ _ [_ log]]]] [none _]])
+                                 [(l/rw [runs] :at is)
+                                  (l/simp :at is)
+                                  (l/subst is)
+                                  (l/exact [written saved (And/left log)])]
+                                 [(l/rw [runs] :at none)
+                                  (l/simp :at none)]])
+                          (l/have same (copying/files-never-change-until? (worlds q) (engines q) k)
+                            :by [(l/have it-has (l/forall [t :nat]
+                                                  (l/=> (<= t k) (l/exists [n :nat] (has-the-first? ((worlds q) t) ((engines q) t) ((dirs q) t) history n))))
+                                   :by [(l/intro t before)
+                                        (l/obtain [n has-them _] := (so-far q t exists before))
+                                        (l/exact [n has-them])])
+                                 (l/have its-life (l/forall [t :nat]
+                                                    (l/=> (< t k) (goes-on-or-moves? (worlds q) (engines q) (dirs q) history committed t)))
+                                   :by [(l/intro t before)
+                                        (l/rcases (life q t exists (by l/omega)) [own [_ new-one _]])
+                                        [(l/exact (Or/inl own))]
+                                        [(l/exact (Or/inr new-one))]])
+                                 (l/exact (the-same-bytes-whenever-it-is-asked (worlds q) (engines q) (dirs q) history committed k it-has numbered short its-life))])
+                          (l/obtain [t e before runs _ copy] := (copying/a-copy-has-what-the-other-node-had (worlds q) (engines q) k _ _ least (by l/omega) is-right same copied))
+                          (l/obtain [n [written [saved [_ has-them]]] told] := (so-far q t exists before))
+                          (l/rcases has-them [[d [is _ did]] [none _]])
+                          [(l/rw [runs] :at is)
+                           (l/simp :at is)
+                           (l/subst is)
+                           (l/have its-log := (And/right (And/right (And/right did))))
+                           (l/have there := (a-copied-directory-has-a-beginning _ _ e written saved _ history n did (copy written saved (And/left its-log))))
+                           (l/rw [stopped])
+                           (l/refine [n [written _ there] ?_])
+                           (l/rcases told [none [j earlier known]])
+                           [(l/exact (Or/inl none))]
+                           [(l/exact (Or/inr [j (by l/omega) known]))]]
+                          [(l/rw [runs] :at none)
+                           (l/simp :at none)]]])])]})
 
 (l/defthm a-nodes-whole-life
-  "A node that began with an empty directory has at every moment of its life done a beginning
-  of the one history, and nothing that wasn't committed by then."
-  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [committed [:fn :nat :nat]] [dirs [:fn :nat :string]] [history [:vec Entry]] [moments :nat]]
-  (l/given [new (= (engines 0) nil)
-            empty (empty-directory? (l/deref-in (worlds 0) disk/disk) (dirs 0))
+  "Each node, at every moment of its life, has done a beginning of the one history, and nothing
+  that wasn't committed by then: also when it copied the files of another node, which went on
+  meanwhile."
+  [[worlds [:fn :nat [:fn :nat :world]]] [engines [:fn :nat [:fn :nat [:maybe Engine]]]] [committed [:fn :nat :nat]] [dirs [:fn :nat [:fn :nat :string]]]
+   [history [:vec Entry]] [base :nat] [nodes :nat] [p :nat] [now :nat]]
+  (l/given [new (begins? worlds engines dirs history base nodes)
             numbered (ns/numbered? history)
-            short (< (l/len history) 2147483648)
-            life (lives? worlds engines committed dirs history moments)]
+            short (< (l/len history) 9223372036854775808)
+            life (lives? worlds engines committed dirs history nodes now)
+            real (< p nodes)]
     (l/exists [n :nat]
-      (and (has-the-first? (worlds moments) (engines moments) (dirs moments) history n)
-           (or (= n 0) (l/exists [i :nat] (and (< i moments) (<= n (committed i))))))))
+      (and (has-the-first? ((worlds p) now) ((engines p) now) ((dirs p) now) history n)
+           (or (<= n base) (l/exists [i :nat] (and (< i now) (<= n (committed i))))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/induction moments :ih ih
-             0 [(l/obtain [no-names none-synced none-seen its-dir its-parent] := empty)
-                (l/have on-disk := (history/a-new-directory _ (dirs 0) (fn [_] []) [no-names none-synced none-seen] its-dir its-parent))
-                (l/exact [0 [(by l/omega) (Or/inr [_ _ new on-disk])] (Or/inl l/rfl)])]
-             (inc k) [(l/obtain [n has-them told] := (ih (fn [i before] (life i (by l/omega)))))
-                      (l/obtain [m has-now at-most] := (a-node-keeps-a-beginning _ _ _ _ _ _ history (committed k) n has-them numbered short (life k (by l/omega))))
-                      (l/refine [m has-now ?_])
-                      (l/rcases at-most [fewer known])
-                      [(l/rcases told [none [i before known]])
-                       [(l/exact (Or/inl (by l/omega)))]
-                       [(l/exact (Or/inr [i (by l/omega) (by l/omega)]))]]
-                      [(l/exact (Or/inr [k (by l/omega) known]))]])]})
+   :proof [(l/exact (until-any-moment worlds engines committed dirs history base nodes now new numbered short life p now real (Nat/le-refl now)))]})
 
 ;; ---------------------------------------------------------------------------
 ;; Mistakes that the theorems notice
