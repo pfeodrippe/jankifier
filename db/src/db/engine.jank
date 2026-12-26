@@ -12,31 +12,11 @@
   Every version from `oldest` on can be read. Merging leaves out what only older ones
   could see."
   (:require [clojure.string :as str]
+            [db.disk :as disk]
             [db.file :as file]
             [db.rows :as rows]
             [raft.bin :as bin]
             [raft.durable :as durable]))
-
-(cpp/raw "#include <string>
-#include <dirent.h>
-#include <unistd.h>
-#include <cerrno>
-#include <jank/runtime/core/make_box.hpp>
-#include <jank/runtime/obj/persistent_string.hpp>
-
-// The names in the directory, each with a line break behind it.
-extern \"C\" jank::runtime::object_ref db_names_in(const char* path) {
-  std::string names;
-  if(DIR* d = opendir(path)) {
-    while(struct dirent* e = readdir(d)) names.append(e->d_name).append(1, '\\n');
-    closedir(d);
-  }
-  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(names);
-}
-
-extern \"C\" long db_delete_file(const char* path) {
-  return (unlink(path) == 0 || errno == ENOENT) ? 0 : -errno;
-}")
 
 ;; ---------------------------------------------------------------------------
 ;; Limits
@@ -82,35 +62,35 @@ extern \"C\" long db_delete_file(const char* path) {
 
 (defn save-files!
   "From now on the files of `state` are those that count."
-  [dir state]
-  (durable/replace! (files-path dir) (bin/encode-frame (told state))))
+  [d dir state]
+  (durable/replace! d (files-path dir) (bin/encode-frame (told state))))
 
 (defn read-run!
   "The file number `id` in `dir`, whose index has `size` bytes from `at` on."
-  [dir [id at size newest]]
+  [d dir [id at size newest]]
   {:id id :at at :size size :newest newest
-   :index (file/read-block! (run-path dir id) at size)})
+   :index (file/read-block! d (run-path dir id) at size)})
 
 (defn read-runs!
   "The files that `entries` tell of, each with its index."
-  [dir entries]
-  (mapv (fn [entry] (read-run! dir entry)) entries))
+  [d dir entries]
+  (mapv (fn [entry] (read-run! d dir entry)) entries))
 
 (defn delete-others!
   "Delete the files of rows in `dir` that aren't of `runs`: a crash left them."
-  [dir runs]
+  [d dir runs]
   (let [ours (set (map (fn [run] (str (:id run) ".rows")) runs))]
-    (doseq [name (str/split-lines (cpp/db_names_in dir))]
+    (doseq [name (str/split-lines (disk/names-in d dir))]
       (when (and (str/ends-with? name ".rows") (not (contains? ours name)))
-        (cpp/db_delete_file (str dir "/" name))))))
+        (disk/delete-file! d (str dir "/" name))))))
 
 (defn no-rows []
   {:applied 0 :flushed 0 :oldest 0 :next-id 1 :recent {} :recent-size 0 :runs []})
 
 (defn read-files!
   "The state that the file `files` of `dir` tells."
-  [dir]
-  (let [raw (bin/read-file (files-path dir))
+  [d dir]
+  (let [raw (durable/read-file d (files-path dir))
         found (bin/decode-frame-checked raw)
         told (:val found)]
     (when-not (:ok found)
@@ -120,29 +100,41 @@ extern \"C\" long db_delete_file(const char* path) {
            :flushed (:flushed told)
            :oldest (:oldest told)
            :next-id (:next-id told)
-           :runs (read-runs! dir (:runs told)))))
+           :runs (read-runs! d dir (:runs told)))))
 
 (defn begin!
   "The file `files` of `dir`, if there is none yet: it has no rows."
-  [dir]
-  (when-not (durable/file-exists? (files-path dir))
-    (save-files! dir (no-rows))))
+  [d dir]
+  (when-not (durable/file-exists? d (files-path dir))
+    (save-files! d dir (no-rows))))
 
 (defn open!
   "The rows in the directory `dir`, which is made if there is none. It has every row up
   to the version `(flushed engine)`."
-  [dir]
-  (durable/make-dir! dir)
-  (begin! dir)
-  ;; A process that died can have left names that were never synced, and the node must not
-  ;; act on what can still get lost.
-  (durable/sync-dir! dir)
-  (let [state (read-files! dir)]
-    (delete-others! dir (:runs state))
-    {:dir dir
-     :state (atom state)
-     :merge (atom nil)
-     :blocks (atom {:new {} :old {}})}))
+  ([dir]
+   (open! dir {}))
+  ([dir opts]
+   (let [d (or (:db.io/disk opts) disk/os-disk)
+         mr (or (:db.limits/max-recent opts) (max-recent))
+         ps (or (:db.limits/part-size opts) (part-size))
+         mb (min ps (or (:db.limits/max-block opts) (file/max-block)))
+         cps (or (:db.limits/copy-part-size opts) 262144)]
+     (durable/make-dir! d dir)
+     (begin! d dir)
+     ;; A process that died can have left names that were never synced, and the node must not
+     ;; act on what can still get lost.
+     (durable/sync-dir! d dir)
+     (let [state (read-files! d dir)]
+       (delete-others! d dir (:runs state))
+       {:engine/dir dir
+        :engine/disk d
+        :state (atom state)
+        :merge (atom nil)
+        :blocks (atom {:new {} :old {}})
+        :db.limits/max-recent mr
+        :db.limits/part-size ps
+        :db.limits/max-block mb
+        :db.limits/copy-part-size cps}))))
 
 (defn applied
   "The version up to which the engine has the rows."
@@ -182,9 +174,9 @@ extern \"C\" long db_delete_file(const char* path) {
 
 (defn read-block!
   "The block number `n` of `run`, from its file."
-  [engine run n]
+  [{:engine/keys [dir disk]} run n]
   (let [row (nth (:index run) n)]
-    (file/read-block! (run-path (:dir engine) (:id run)) (file/block-at row) (file/block-size row))))
+    (file/read-block! disk (run-path dir (:id run)) (file/block-at row) (file/block-size row))))
 
 (defn block!
   "The block number `n` of `run`, from memory if it was read lately."
@@ -290,9 +282,9 @@ extern \"C\" long db_delete_file(const char* path) {
 
 (defn use-files!
   "Have the files of `state` count, and then `state` itself."
-  [engine state]
-  (save-files! (:dir engine) state)
-  (reset! (:state engine) state)
+  [{:engine/keys [dir disk] :keys [state]} next-state]
+  (save-files! disk dir next-state)
+  (reset! state next-state)
   nil)
 
 (defn new-id!
@@ -306,16 +298,16 @@ extern \"C\" long db_delete_file(const char* path) {
 (defn new-run!
   "The file `file` of `dir`, with its index, as the run number `id`. It is on the disk, and
   so is its name."
-  [dir file id newest]
+  [d dir file id newest]
   (let [{:keys [at size]} (file/finish! file)]
-    (durable/sync-dir! dir)
-    {:id id :at at :size size :newest newest :index (:index file)}))
+    (durable/sync-dir! d dir)
+    {:id id :at at :size size :newest newest :index (:file/index file)}))
 
 (defn write-run!
   "`rows`, which are in order, in a new file of `dir` as the run number `id`. It is on the
   disk, and so is its name."
-  [dir id rows newest]
-  (new-run! dir (file/add! (file/new-file (run-path dir id)) rows) id newest))
+  [d dir max-blk id rows newest]
+  (new-run! d dir (file/add! (file/new-file (run-path dir id) d max-blk) rows) id newest))
 
 (defn all-flushed
   "`state` when all that was applied is in files."
@@ -332,14 +324,14 @@ extern \"C\" long db_delete_file(const char* path) {
 
 (defn flush!
   "Have all rows in files."
-  [engine]
+  [{:engine/keys [dir disk] :db.limits/keys [max-block] :keys [state] :as engine}]
   (let [id (new-id! engine)
-        state (deref (:state engine))
-        rows (recent-rows (:recent state) "" nil)]
+        cur (deref state)
+        rows (recent-rows (:recent cur) "" nil)]
     (if (empty? rows)
-      (use-files! engine (all-flushed state))
-      (let [run (write-run! (:dir engine) id rows (:applied state))]
-        (use-files! engine (with-memory-in-a-run state run))))))
+      (use-files! engine (all-flushed cur))
+      (let [run (write-run! disk dir max-block id rows (:applied cur))]
+        (use-files! engine (with-memory-in-a-run cur run))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Merging
@@ -355,13 +347,13 @@ extern \"C\" long db_delete_file(const char* path) {
 
 (defn start-merge!
   "Start to merge two files, if there are two to merge."
-  [engine]
-  (let [state (deref (:state engine))
-        runs (:runs state)
+  [{:engine/keys [dir disk] :db.limits/keys [max-block] :keys [state merge] :as engine}]
+  (let [cur (deref state)
+        runs (:runs cur)
         i (pair-to-merge (mapv :at runs))]
     (when (some? i)
       (let [id (new-id! engine)]
-        (reset! (:merge engine)
+        (reset! merge
                 {:id id
                  :newer (nth runs i)
                  :older (nth runs (inc i))
@@ -374,9 +366,9 @@ extern \"C\" long db_delete_file(const char* path) {
                  :previous nil
                  ;; counted from what files have: after a crash the node goes on from there, and
                  ;; must decide on each transaction like the others
-                 :oldest (max (:oldest state) (- (:flushed state) (kept-versions)))
+                 :oldest (max (:oldest cur) (- (:flushed cur) (kept-versions)))
                  :no-older (= (+' i 2) (count runs))
-                 :file (file/new-file (run-path (:dir engine) id))})))
+                 :file (file/new-file (run-path dir id) disk max-block)})))
     nil))
 
 (defn with-newer!
@@ -439,35 +431,35 @@ extern \"C\" long db_delete_file(const char* path) {
 
 (defn finish-merge!
   "Have the merged file count, in place of the two."
-  [engine m]
-  (let [state (deref (:state engine))
-        run (new-run! (:dir engine) (:file m) (:id m) (:newest (:newer m)))]
-    (use-files! engine (assoc state
+  [{:engine/keys [dir disk] :keys [state] :as engine} m]
+  (let [cur (deref state)
+        run (new-run! disk dir (:file m) (:id m) (:newest (:newer m)))]
+    (use-files! engine (assoc cur
                               :oldest (:oldest m)
-                              :runs (with-merged (:runs state) m run)))
-    (cpp/db_delete_file (run-path (:dir engine) (:id (:newer m))))
-    (cpp/db_delete_file (run-path (:dir engine) (:id (:older m))))
+                              :runs (with-merged (:runs cur) m run)))
+    (disk/delete-file! disk (run-path dir (:id (:newer m))))
+    (disk/delete-file! disk (run-path dir (:id (:older m))))
     nil))
 
 (defn merge-part!
   "Go on with the merge, if there is one. It is forgotten when the disk fails: a file that
   was written in part can't be added to."
-  [engine]
-  (when-let [m (deref (:merge engine))]
-    (reset! (:merge engine) nil)
-    (let [[m rows] (merge-some! engine m [] (quot (part-size) (file/max-block)))
+  [{:keys [merge] :db.limits/keys [part-size max-block] :as engine}]
+  (when-let [m (deref merge)]
+    (reset! merge nil)
+    (let [[m rows] (merge-some! engine m [] (quot (max 0 part-size) (max 1 max-block)))
           m (assoc m :file (file/add! (:file m) rows))]
       (if (merged? m)
         (finish-merge! engine m)
-        (reset! (:merge engine) m))))
+        (reset! merge m))))
   nil)
 
 (defn tidy!
   "The next bit of work on the files, if there is any. To be called often: it never
   takes long."
-  [engine]
+  [{:keys [state merge] :db.limits/keys [max-recent] :as engine}]
   (cond
     ;; Memory first: it would grow without end while a long merge goes on.
-    (>= (:recent-size (deref (:state engine))) (max-recent)) (flush! engine)
-    (some? (deref (:merge engine))) (merge-part! engine)
+    (>= (:recent-size (deref state)) max-recent) (flush! engine)
+    (some? (deref merge)) (merge-part! engine)
     :else (start-merge! engine)))

@@ -5,9 +5,10 @@
   (:require [lean.function :as Function]
             [clojure.string :as str]
             [jank2lean :as l :refer [<- by ?_]]
+            [db.disk :as db-disk]
             [db.engine :as engine]
             [db.file :as file]
-            [db.proof.disk :as disk :refer [Disk Fate Files]]
+            [db.proof.disk :as disk :refer [DbDiskHandle Disk Fate Files]]
             [db.proof.flushing :as flushing]
             [db.proof.new-file :as new-file]
             [db.proof.reading :as pg :refer [Run FileState State Merge KeptBlocks Engine]]
@@ -70,52 +71,65 @@
 (l/defcpp-model "db_names_in" names-of)
 
 (l/defschema raft.bin/read-file [[path :string]] :string)
-(l/defschema raft.durable/file-exists? [[path :string]] :bool)
-(l/defschema raft.durable/make-dir! [[path :string]] :string)
-(l/defrecursion-fuel raft.durable/make-dir! (inc (count path)))
+(l/defschema raft.durable/os-file-exists? [[path :string]] :bool)
+(l/defschema raft.durable/make-os-dir! [[path :string]] :string)
+(l/defrecursion-fuel raft.durable/make-os-dir! (inc (count path)))
+(l/defstruct-model EngineOpts
+  [[:db.io/disk [:maybe DbDiskHandle]]
+   [:db.limits/max-recent [:maybe :i64]]
+   [:db.limits/part-size [:maybe :i64]]
+   [:db.limits/max-block [:maybe :i64]]
+   [:db.limits/copy-part-size [:maybe :i64]]])
+(defn opts-disk [opts]
+  (or (:db.io/disk opts) db-disk/os-disk))
+(l/defschema opts-disk [[opts EngineOpts]] DbDiskHandle)
 (l/defschema db.engine/no-rows [] State)
-(l/defschema db.engine/read-run! [[dir :string] [entry :any]] Run)
-(l/defschema db.engine/read-runs! [[dir :string] [entries [:vec :any]]] [:vec Run])
-(l/defschema db.engine/read-files! [[dir :string]] State)
-(l/defschema db.engine/delete-others! [[dir :string] [runs [:vec Run]]] :nil)
-(l/defschema db.engine/open! [[dir :string]] Engine)
+(l/defschema db.engine/read-run! [[d DbDiskHandle] [dir :string] [entry :any]] Run)
+(l/defschema db.engine/read-runs! [[d DbDiskHandle] [dir :string] [entries [:vec :any]]] [:vec Run])
+(l/defschema db.engine/read-files! [[d DbDiskHandle] [dir :string]] State)
+(l/defschema db.engine/delete-others! [[d DbDiskHandle] [dir :string] [runs [:vec Run]]] :nil)
+(l/defschema db.engine/open!
+  ([[dir :string]] Engine)
+  ([[dir :string] [opts EngineOpts]] Engine))
 
 (l/deflemma looking-for-a-file
   "To look for a file changes nothing on the disk, and can fail."
-  [[w :world] [path :string]]
+  [[w :world] [dh DbDiskHandle] [path :string]]
   (l/exists [fates [:vec Fate]]
-    (and (= (l/after w (durable/file-exists? path)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))
-         (l/=> (l/returns? w (durable/file-exists? path))
-               (l/iff (= (l/result w (durable/file-exists? path)) true)
+    (and (= (l/after w (durable/file-exists? dh path)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))
+         (l/=> (l/returns? w (durable/file-exists? dh path))
+               (l/iff (= (l/result w (durable/file-exists? dh path)) true)
                       (or (= path (:dir (l/deref-in w disk/disk)))
                           (not= (disk/contents (:files (l/deref-in w disk/disk)) path) l/none-val))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/refine [(rest (:fates (l/deref-in w disk/disk))) ?_])
            (l/if [works (= (:works (disk/next-fate (l/deref-in w disk/disk))) true)]
              [(l/if [its-dir (= path (:dir (l/deref-in w disk/disk)))]
-                [(l/simp [durable/file-exists? durable/done! exists works its-dir disk/later pg/with-fates])]
+                [(l/simp [durable/file-exists? db-disk/OsDbDisk-Disk-file-exists? durable/os-file-exists? durable/done! exists works its-dir disk/later pg/with-fates])]
                 [(l/if [none (= (disk/contents (:files (l/deref-in w disk/disk)) path) l/none-val)]
-                   [(l/simp [durable/file-exists? durable/done! exists works its-dir none disk/later pg/with-fates])]
-                   [(l/simp [durable/file-exists? durable/done! exists works its-dir none disk/later pg/with-fates])])])]
-             [(l/simp [durable/file-exists? durable/done! exists works disk/later pg/with-fates])])]})
+                   [(l/simp [durable/file-exists? db-disk/OsDbDisk-Disk-file-exists? durable/os-file-exists? durable/done! exists works its-dir none disk/later pg/with-fates])]
+                   [(l/simp [durable/file-exists? db-disk/OsDbDisk-Disk-file-exists? durable/os-file-exists? durable/done! exists works its-dir none disk/later pg/with-fates])])])]
+             [(l/simp [durable/file-exists? db-disk/OsDbDisk-Disk-file-exists? durable/os-file-exists? durable/done! exists works disk/later pg/with-fates])])]})
 
 (l/deflemma the-directory-is-there
-  [[w :world] [dir :string]]
+  [[w :world] [dh DbDiskHandle] [dir :string]]
   (l/given [its-dir (= dir (:dir (l/deref-in w disk/disk)))]
     (l/exists [fates [:vec Fate]]
-      (= (l/after w (durable/make-dir! dir)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))))
+      (= (l/after w (durable/make-dir! dh dir)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [fates after-is says] := (looking-for-a-file w dir))
+   :proof [(l/obtain [fates after-is says] := (looking-for-a-file w dh dir))
            (l/refine [fates ?_])
-           (l/if [back (l/returns? w (durable/file-exists? dir))]
+           (l/if [back (l/returns? w (durable/file-exists? dh dir))]
              [(l/obtain [found v gives _] := (l/returned back))
               (l/have it-is := (Iff/mpr (says back) (Or/inl its-dir)))
+              (l/simp [durable/file-exists? db-disk/OsDbDisk-Disk-file-exists?] :at [gives after-is it-is])
               (l/simp [gives] :at [after-is it-is])
-              (l/simp [durable/make-dir! gives it-is])
+              (l/simp [durable/make-dir! db-disk/OsDbDisk-Disk-make-dir! durable/make-os-dir! gives it-is])
               (l/exact after-is)]
              [(l/obtain [thrown v stops] := (l/threw back))
+              (l/simp [durable/file-exists? db-disk/OsDbDisk-Disk-file-exists?] :at [stops after-is])
               (l/simp [stops] :at after-is)
-              (l/simp [durable/make-dir! stops])
+              (l/simp [durable/make-dir! db-disk/OsDbDisk-Disk-make-dir! durable/make-os-dir! stops])
               (l/exact after-is)])]})
 
 ;; ---------------------------------------------------------------------------
@@ -173,16 +187,16 @@
 
 (l/deflemma reading-a-run
   "A run whose file is whole is read as it was, or `read-run!` throws."
-  [[w :world] [dir :string] [run Run] [blocks [:vec [:vec Row]]]]
+  [[w :world] [dh DbDiskHandle] [dir :string] [run Run] [blocks [:vec [:vec Row]]]]
   (l/given [whole (flushing/whole-file? (l/deref-in w disk/disk) dir run blocks)]
-    (and (= (l/after w (engine/read-run! dir (entry-of run))) (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))))
-         (l/=> (l/returns? w (engine/read-run! dir (entry-of run)))
-               (= (l/result w (engine/read-run! dir (entry-of run))) run))))
+    (and (= (l/after w (engine/read-run! dh dir (entry-of run))) (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))))
+         (l/=> (l/returns? w (engine/read-run! dh dir (entry-of run)))
+               (= (l/result w (engine/read-run! dh dir (entry-of run))) run))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [data kept at _ _ _ at-is size-is there fits _] := whole)
-           (l/obtain [after-is gives] := (pg/reading-a-block w (engine/run-path dir (:id run)) data at (:index run)
+           (l/obtain [after-is gives] := (pg/reading-a-block w dh (engine/run-path dir (:id run)) data at (:index run)
                                                               (disk/what-is-on-the-disk-is-here _ _ _ kept) there fits))
-           (l/if [back (l/returns? w (file/read-block! (engine/run-path dir (:id run)) (l/int at) (l/int (count (file/block-bytes (:index run))))))]
+           (l/if [back (l/returns? w (file/read-block! dh (engine/run-path dir (:id run)) (l/int at) (l/int (count (file/block-bytes (:index run))))))]
              [(l/obtain [index v read _] := (l/returned back))
               (l/simp [read] :at [after-is gives])
               (l/simp [engine/read-run! entry-of at-is size-is read gives])
@@ -214,7 +228,7 @@
   "Wherever a process stops that has the engine open, this is what it leaves."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [ok (flushing/right? w engine written saved)]
-    (left-behind? (l/deref-in w disk/disk) (:dir engine) written saved))
+    (left-behind? (l/deref-in w disk/disk) (:engine/dir engine) written saved))
   {:proof [(l/obtain [_ sound its-dir its-parent _ says each _] := ok)
            (l/refine [sound its-dir its-parent (Or/inl says) (fn [state in] ?_)])
            (l/obtain [files order some-rows] := (each state (Iff/mpr List/mem-append (Or/inl in))))
@@ -322,10 +336,10 @@
 
 (l/deflemma deleting-the-others
   "Whatever names the directory gives, no file that counts is deleted."
-  [[w :world] [dir :string] [runs [:vec Run]]]
-  (only-others-are-deleted? w (l/after w (engine/delete-others! dir runs)) dir runs)
+  [[w :world] [dh DbDiskHandle] [dir :string] [runs [:vec Run]]]
+  (only-others-are-deleted? w (l/after w (engine/delete-others! dh dir runs)) dir runs)
   {:effects #{:throw :uncaught :try}
-   :proof [(l/simp [engine/delete-others!])
+   :proof [(l/simp [engine/delete-others! db-disk/delete-file! db-disk/OsDbDisk-DbDisk-delete-file! db-disk/names-in db-disk/OsDbDisk-DbDisk-names-in])
            (l/refine (l/doseq-keeps (fn [v] (only-others-are-deleted? w v dir runs)) _ _ (fn [acc name _ so-far] ?_) _ ?_))
            [(l/if [ours (and (str/ends-with? name ".rows") (l/forall [run :in runs] (not= (str (:id run) ".rows") name)))]
               [(l/have step := (deleting-one-more w _ dir runs name so-far (And/left ours) (And/right ours)))
@@ -351,14 +365,14 @@
 
 (l/deflemma reading-the-runs
   "The runs that `files` tells of are read as they were, or reading them throws."
-  [[w :world] [dir :string] [runs [:vec Run]]]
+  [[w :world] [dh DbDiskHandle] [dir :string] [runs [:vec Run]]]
   (l/given [whole (l/forall [run :in runs]
                     (l/exists [blocks [:vec [:vec Row]]] (flushing/whole-file? (l/deref-in w disk/disk) dir run blocks)))]
     (and (l/exists [fates [:vec Fate]]
-           (= (l/after w (engine/read-runs! dir (mapv (fn [run] (entry-of run)) runs)))
+           (= (l/after w (engine/read-runs! dh dir (mapv (fn [run] (entry-of run)) runs)))
               (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates))))
-         (l/=> (l/returns? w (engine/read-runs! dir (mapv (fn [run] (entry-of run)) runs)))
-               (= (l/result w (engine/read-runs! dir (mapv (fn [run] (entry-of run)) runs)))
+         (l/=> (l/returns? w (engine/read-runs! dh dir (mapv (fn [run] (entry-of run)) runs)))
+               (= (l/result w (engine/read-runs! dh dir (mapv (fn [run] (entry-of run)) runs)))
                   (mapv (fn [run] run) runs)))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/unfold engine/read-runs!)
@@ -367,7 +381,7 @@
                                    entry-of (fn [run] run) _ _ _ runs l/rfl (fn [run v in so-far] ?_) _ ?_))
            [(l/obtain [fates is] := so-far)
             (l/obtain [blocks its] := (whole run in))
-            (l/obtain [after-is gives] := (reading-a-run v dir run blocks (by (l/rw [is]) (l/exact its))))
+            (l/obtain [after-is gives] := (reading-a-run v dh dir run blocks (by (l/rw [is]) (l/exact its))))
             (l/exact [[(rest fates) (by (l/rw [after-is is]) l/rfl)] (fn [back] [_ (gives back)])])]
            [(l/exact [(:fates (l/deref-in w disk/disk)) l/rfl])]]})
 
@@ -420,43 +434,43 @@
 
 (l/deflemma reading-the-files
   "Reading what `files` says gives the state that was saved, or throws. Nothing changes."
-  [[w :world] [dir :string] [state State]]
+  [[w :world] [dh DbDiskHandle] [dir :string] [state State]]
   (l/given [kept (disk/here? (l/deref-in w disk/disk) (engine/files-path dir) [(l/some-val (vec (flushing/files-text state)))])
             saved (bytes/saved? (engine/told state))
             whole (l/forall [run :in (:runs state)]
                     (l/exists [blocks [:vec [:vec Row]]] (flushing/whole-file? (l/deref-in w disk/disk) dir run blocks)))]
     (and (l/exists [fates [:vec Fate]]
-           (= (l/after w (engine/read-files! dir)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates))))
-         (l/=> (l/returns? w (engine/read-files! dir))
-               (= (l/result w (engine/read-files! dir)) (reopened state)))))
+           (= (l/after w (engine/read-files! dh dir)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates))))
+         (l/=> (l/returns? w (engine/read-files! dh dir))
+               (= (l/result w (engine/read-files! dh dir)) (reopened state)))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [after-is said] := (what-files-says w dir state kept saved))
-           (l/obtain [[fates then-is] gives] := (reading-the-runs (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))) dir (:runs state) whole))
+           (l/obtain [[fates then-is] gives] := (reading-the-runs (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))) dh dir (:runs state) whole))
            (l/rcases said [all part])
-           [(l/if [back (l/returns? (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))) (engine/read-runs! dir (mapv (fn [run] (entry-of run)) (:runs state))))]
+           [(l/if [back (l/returns? (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))) (engine/read-runs! dh dir (mapv (fn [run] (entry-of run)) (:runs state))))]
               [(l/obtain [runs v read _] := (l/returned back))
                (l/have runs-are := (gives back))
                (l/simp :at read)
                (l/simp [read] :at [then-is runs-are])
                (l/refine [[fates ?_] ?_])
-               [(l/simp [engine/read-files! after-is all engine/told Function/comp-def get])
+               [(l/simp [engine/read-files! durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
                 (l/simp [an-entry read then-is])
                 l/rfl]
-               [(l/simp [engine/read-files! after-is all engine/told Function/comp-def get])
+               [(l/simp [engine/read-files! durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
                 (l/simp [an-entry read then-is runs-are reopened engine/no-rows])]]
               [(l/obtain [thrown v read] := (l/threw back))
                (l/simp :at read)
                (l/simp [read] :at then-is)
                (l/refine [[fates ?_] ?_])
-               [(l/simp [engine/read-files! after-is all engine/told Function/comp-def get])
+               [(l/simp [engine/read-files! durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
                 (l/simp [an-entry read then-is])
                 l/rfl]
-               [(l/simp [engine/read-files! after-is all engine/told Function/comp-def get])
+               [(l/simp [engine/read-files! durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
                 (l/simp [an-entry read then-is])]])]
            [(l/refine [[(rest (:fates (l/deref-in w disk/disk))) ?_] ?_])
-            [(l/simp [engine/read-files! after-is part])
+            [(l/simp [engine/read-files! durable/read-file db-disk/OsDbDisk-Disk-read-file after-is part])
              l/rfl]
-            [(l/simp [engine/read-files! after-is part])]]]})
+            [(l/simp [engine/read-files! durable/read-file db-disk/OsDbDisk-Disk-read-file after-is part])]]]})
 
 ;; ---------------------------------------------------------------------------
 ;; The first time there is no file `files`
@@ -505,18 +519,18 @@
             [(l/exact (lean/absurd (by (l/rw [has none])) there))]
             [(l/exact [(engine/no-rows) (by (l/rw [first-time]) (l/simp)) (by (l/rw [(<- this)]) (l/exact here)) no-rows-can-be-saved])]]]})
 
-(l/defschema db.engine/begin! [[dir :string]] :nil)
+(l/defschema db.engine/begin! [[d DbDiskHandle] [dir :string]] :nil)
 
 (l/deflemma the-first-save
   "`save-files!` where there may be no file `files` yet."
-  [[w :world] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]]]
+  [[w :world] [dh DbDiskHandle] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]]]
   (l/given [left (left-behind? (l/deref-in w disk/disk) dir written [(engine/no-rows)])
             kept (disk/on-disk? (l/deref-in w disk/disk) (engine/files-path dir)
                                 [l/none-val (l/some-val (vec (flushing/files-text (engine/no-rows))))])]
     (l/exists [e Disk]
-      (and (= (l/after w (engine/save-files! dir (engine/no-rows))) (l/reset-in w disk/disk e))
+      (and (= (l/after w (engine/save-files! dh dir (engine/no-rows))) (l/reset-in w disk/disk e))
            (left-behind? e dir written [(engine/no-rows)])
-           (l/=> (l/returns? w (engine/save-files! dir (engine/no-rows)))
+           (l/=> (l/returns? w (engine/save-files! dh dir (engine/no-rows)))
                  (not= (disk/contents (:files e) (engine/files-path dir)) l/none-val)))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have before := left)
@@ -527,7 +541,7 @@
               (l/obtain [text is] := (l/gave taken))
               (l/simp [is] :at text-is)
               (l/have as-long := (bytes/count-of-a-frame (bin/body-bytes (engine/told (engine/no-rows))) (And/right (And/right saved))))
-              (l/obtain [e is-then stay either all] := (disk/replacing w (engine/files-path dir) (flushing/files-text (engine/no-rows)) _
+              (l/obtain [e is-then stay either all] := (disk/replacing w dh (engine/files-path dir) (flushing/files-text (engine/no-rows)) _
                                                                        sound kept its-parent
                                                                        (by (l/simp :only [flushing/files-text]) (l/have fits := (And/right (And/right saved))) l/omega)))
               (l/refine [e ?_ [((And/left (And/right stay)) sound) (by (l/rw [(And/left stay)]) (l/exact its-dir)) (by (l/rw [(And/left stay)]) (l/exact its-parent))
@@ -545,16 +559,16 @@
 
 (l/deflemma beginning
   "After `begin!`, the file `files` is there. Wherever it stops, what was left is there, too."
-  [[w :world] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  [[w :world] [dh DbDiskHandle] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [left (left-behind? (l/deref-in w disk/disk) dir written saved)]
     (l/exists [e Disk]
-      (and (= (l/after w (engine/begin! dir)) (l/reset-in w disk/disk e))
+      (and (= (l/after w (engine/begin! dh dir)) (l/reset-in w disk/disk e))
            (left-behind? e dir written saved)
-           (l/=> (l/returns? w (engine/begin! dir))
+           (l/=> (l/returns? w (engine/begin! dh dir))
                  (not= (disk/contents (:files e) (engine/files-path dir)) l/none-val)))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [fates after-is found] := (looking-for-a-file w (engine/files-path dir)))
-           (l/if [back (l/returns? w (durable/file-exists? (engine/files-path dir)))]
+   :proof [(l/obtain [fates after-is found] := (looking-for-a-file w dh (engine/files-path dir)))
+           (l/if [back (l/returns? w (durable/file-exists? dh (engine/files-path dir)))]
              [(l/obtain [there v gives _] := (l/returned back))
               (l/have it-is := (found back))
               (l/simp [gives] :at [after-is it-is])
@@ -576,7 +590,7 @@
                   (l/rw [(<- has)] :at in)
                   (l/simp :at in)]
                  [(l/subst first-time)
-                  (l/obtain [e is-then left-then there-then] := (the-first-save (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)) dir written before kept))
+                  (l/obtain [e is-then left-then there-then] := (the-first-save (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)) dh dir written before kept))
                   (l/refine [e ?_ left-then (fn [returned] (there-then ?_))])
                   [(l/simp [engine/begin! gives after-is no]) (l/exact is-then)]
                   [(l/simp [engine/begin! gives after-is no] :at returned) (l/exact returned)]]])]
@@ -607,18 +621,18 @@
 
 (l/deflemma only-one-is-left
   "After `sync-dir!`, the file says one state whatever happens."
-  [[w :world] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  [[w :world] [dh DbDiskHandle] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [left (left-behind? (l/deref-in w disk/disk) dir written saved)
             there (not= (disk/contents (:files (l/deref-in w disk/disk)) (engine/files-path dir)) l/none-val)]
     (l/exists [e Disk]
-      (and (= (l/after w (durable/sync-dir! dir)) (l/reset-in w disk/disk e))
+      (and (= (l/after w (durable/sync-dir! dh dir)) (l/reset-in w disk/disk e))
            (left-behind? e dir written saved)
-           (l/=> (l/returns? w (durable/sync-dir! dir))
+           (l/=> (l/returns? w (durable/sync-dir! dh dir))
                  (l/exists [state :in saved]
                    (and (left-behind? e dir written [state])
                         (flushing/says-one-of? e dir [state])))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [e is-then stay named] := (disk/naming w dir))
+   :proof [(l/obtain [e is-then stay named] := (disk/naming w dh dir))
            (l/have still := (still-left-behind _ e [] dir written saved left stay (by l/simp) (by l/simp)))
            (l/refine [e is-then still (fn [back] ?_)])
            (l/obtain [state in here can-be-read numbers] := (what-it-says _ dir written saved left there))
@@ -668,8 +682,8 @@
 (l/deflemma an-engine-on-one-state
   "A new engine is right, with what the state had in files."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [state State]]
-  (l/given [left (left-behind? (l/deref-in w disk/disk) (:dir engine) written [state])
-            says (flushing/says-one-of? (l/deref-in w disk/disk) (:dir engine) [state])
+  (l/given [left (left-behind? (l/deref-in w disk/disk) (:engine/dir engine) written [state])
+            says (flushing/says-one-of? (l/deref-in w disk/disk) (:engine/dir engine) [state])
             is (has-what-was-in-files? (l/deref-in w (:state engine)) state)
             state-in (l/in-world? w (:state engine))
             blocks-in (l/in-world? w (:blocks engine))
@@ -677,12 +691,12 @@
     (flushing/right? w engine (files-below written (:next-id state)) [state]))
   {:proof [(l/obtain [sound its-dir its-parent _ each] := left)
            (l/obtain [_ [from-0 at-most] flushed-0 behind applied-most oldest-ok numbers order _] := ((And/right says) state List/first-is-in))
-           (l/have on-disk := (its-files-are-below _ (:dir engine) _ written _ (by l/omega) (each state List/first-is-in)))
+           (l/have on-disk := (its-files-are-below _ (:engine/dir engine) _ written _ (by l/omega) (each state List/first-is-in)))
            (l/obtain [applied-is flushed-is oldest-is next-is runs-are none] := is)
            (l/obtain [none-new none-old] := empty)
            (l/simp :at [none none-new none-old])
            (l/refine [[[blocks-in ?_] state-in ?_
-                       [(fn [run in] (flushing/a-whole-file-has-its-blocks _ (:dir engine) run _ (And/left ((And/left on-disk) run ?_))))
+                       [(fn [run in] (flushing/a-whole-file-has-its-blocks _ (:engine/dir engine) run _ (And/left ((And/left on-disk) run ?_))))
                         ?_]
                        ?_]
                       sound its-dir its-parent ?_ says ?_ ?_ ?_])
@@ -705,6 +719,88 @@
             (l/have not-below (not (< id (:next-id state))) :by [l/omega])
             (l/simp [files-below not-below])]]})
 
+(l/deflemma opening-with-opts
+  "`open!` with explicit `opts` after any crash."
+  [[w :world] [dir :string] [opts EngineOpts] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [left (left-behind? (l/deref-in w disk/disk) dir written saved)]
+    (l/exists [now [:vec State]]
+      (and (left-behind? (l/deref-in (l/after w (engine/open! dir opts)) disk/disk) dir written now)
+           (l/forall [state :in now] (l/in? state saved))
+           (l/=> (l/returns? w (engine/open! dir opts))
+                 (l/exists [state State engine Engine]
+                   (and (= now [state])
+                        (= (l/result w (engine/open! dir opts)) engine)
+                        (= (:engine/dir engine) dir)
+                        (l/in-world? (l/after w (engine/open! dir opts)) (:merge engine))
+                        (= (l/deref-in (l/after w (engine/open! dir opts)) (:merge engine)) l/none-val)
+                        (= (l/deref-in (l/after w (engine/open! dir opts)) (:state engine)) (reopened state))
+                        (flushing/right? (l/after w (engine/open! dir opts)) engine (files-below written (:next-id state)) [state])))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [f1 is1] := (the-directory-is-there w (opts-disk opts) dir (And/left (And/right left))))
+           (l/if [back1 (l/returns? w (durable/make-dir! (opts-disk opts) dir))]
+             [(l/obtain [d1 v1 did1 _] := (l/returned back1))
+              (l/simp [did1] :at is1)
+              (l/have left1 (left-behind? (l/deref-in v1 disk/disk) dir written saved) :by [(l/rw [is1]) (l/exact left)])
+              (l/obtain [e2 is2 left2 there2] := (beginning v1 (opts-disk opts) dir written saved left1))
+              (l/if [back2 (l/returns? v1 (engine/begin! (opts-disk opts) dir))]
+                [(l/obtain [d2 v2 did2 _] := (l/returned back2))
+                 (l/have there := (there2 back2))
+                 (l/simp [did2] :at is2)
+                 (l/have left-2 (left-behind? (l/deref-in v2 disk/disk) dir written saved) :by [(l/rw [is2]) (l/exact left2)])
+                 (l/obtain [e3 is3 left3 one] := (only-one-is-left v2 (opts-disk opts) dir written saved left-2 (by (l/rw [is2]) (l/exact there))))
+                 (l/if [back3 (l/returns? v2 (durable/sync-dir! (opts-disk opts) dir))]
+                   [(l/obtain [d3 v3 did3 _] := (l/returned back3))
+                    (l/obtain [state in left-one says-one] := (one back3))
+                    (l/simp [did3] :at is3)
+                    (l/have here (disk/here? (l/deref-in v3 disk/disk) (engine/files-path dir) [(l/some-val (vec (flushing/files-text state)))])
+                      :by [(l/rw [is3]) (l/exact (disk/what-is-on-the-disk-is-here e3 _ _ (And/left says-one)))])
+                    (l/obtain [[f4 is4] gives4] := (reading-the-files v3 (opts-disk opts) dir state here (And/left ((And/right says-one) state List/first-is-in))
+                                                                      (by (l/rw [is3]) (l/exact (fn [run in] [_ (And/left ((And/left ((And/right (And/right (And/right (And/right left-one)))) state List/first-is-in)) run in))])))))
+                    (l/if [back4 (l/returns? v3 (engine/read-files! (opts-disk opts) dir))]
+                      [(l/obtain [found v4 did4 _] := (l/returned back4))
+                       (l/have found-is := (gives4 back4))
+                       (l/simp [did4] :at [is4 found-is])
+                       (l/subst found-is)
+                       (l/obtain [e5 but is5 stay5 none-counts] := (deleting-the-others v4 (opts-disk opts) dir (:runs (reopened state))))
+                       (l/have left4 (left-behind? (l/deref-in v4 disk/disk) dir written [state]) :by [(l/rw [is4 is3]) (l/exact left-one)])
+                       (l/have left5 := (still-left-behind _ e5 but dir written [state] left4 stay5 (fn [its] ((And/left (none-counts _ its)) l/rfl))
+                                                           (fn [other this run run-in its] ((And/right (none-counts _ its)) run (by (l/rw [(Iff/mp List/mem-singleton this)] :at run-in) (l/exact run-in)) l/rfl))))
+                       (l/have says4 (disk/on-disk? (l/deref-in v4 disk/disk) (engine/files-path dir) [(l/some-val (vec (flushing/files-text state)))])
+                         :by [(l/rw [is4 is3]) (l/exact (And/left says-one))])
+                       (l/have says5 := ((And/left ((And/right (And/right stay5)) _ _ (fn [its] ((And/left (none-counts _ its)) l/rfl)))) says4))
+                       (l/simp [opts-disk] :at [did1 did2 did3 did4 is5])
+                       (l/simp [engine/open! did1 did2 did3 did4 is5])
+                       (l/refine [_ left5 (fn [other this] ?_) state l/rfl l/rfl ?_])
+                       [(l/rw [(Iff/mp List/mem-singleton this)]) (l/exact in)]
+                       [(l/apply an-engine-on-one-state)
+                        (l/all-goals (l/simp [has-what-was-in-files? reopened]))
+                        [(l/exact left5)]
+                        [(l/exact [says5 (And/right says-one)])]]]
+                      [(l/obtain [thrown v4 did4] := (l/threw back4))
+                       (l/simp [did4] :at is4)
+                       (l/simp [opts-disk] :at [did1 did2 did3 did4])
+                       (l/refine [saved ?_ (fn [state in] in) (fn [returned] ?_)])
+                       [(l/simp [engine/open! did1 did2 did3 did4]) (l/rw [is4 is3]) (l/exact left3)]
+                       [(l/simp [engine/open! did1 did2 did3 did4] :at returned)]])]
+                   [(l/obtain [thrown v3 did3] := (l/threw back3))
+                    (l/simp [did3] :at is3)
+                    (l/simp [opts-disk] :at [did1 did2 did3])
+                    (l/refine [saved ?_ (fn [state in] in) (fn [returned] ?_)])
+                    [(l/simp [engine/open! did1 did2 did3 is3]) (l/exact left3)]
+                    [(l/simp [engine/open! did1 did2 did3] :at returned)]])]
+                [(l/obtain [thrown v2 did2] := (l/threw back2))
+                 (l/simp [did2] :at is2)
+                 (l/simp [opts-disk] :at [did1 did2])
+                 (l/refine [saved ?_ (fn [state in] in) (fn [returned] ?_)])
+                 [(l/simp [engine/open! did1 did2 is2]) (l/exact left2)]
+                 [(l/simp [engine/open! did1 did2] :at returned)]])]
+             [(l/obtain [thrown v1 did1] := (l/threw back1))
+              (l/simp [did1] :at is1)
+              (l/simp [opts-disk] :at did1)
+              (l/refine [saved ?_ (fn [state in] in) (fn [returned] ?_)])
+              [(l/simp [engine/open! did1 is1]) (l/exact left)]
+              [(l/simp [engine/open! did1] :at returned)]])]})
+
 (l/defthm opening
   "Whatever a process or a crash left, and wherever `open!` stops: `files` says a state that it
   could say before, and the files of this state are whole. When `open!` returns, the engine has
@@ -718,71 +814,13 @@
                  (l/exists [state State engine Engine]
                    (and (= now [state])
                         (= (l/result w (engine/open! dir)) engine)
-                        (= (:dir engine) dir)
+                        (= (:engine/dir engine) dir)
                         (l/in-world? (l/after w (engine/open! dir)) (:merge engine))
                         (= (l/deref-in (l/after w (engine/open! dir)) (:merge engine)) l/none-val)
                         (= (l/deref-in (l/after w (engine/open! dir)) (:state engine)) (reopened state))
                         (flushing/right? (l/after w (engine/open! dir)) engine (files-below written (:next-id state)) [state])))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [f1 is1] := (the-directory-is-there w dir (And/left (And/right left))))
-           (l/if [back1 (l/returns? w (durable/make-dir! dir))]
-             [(l/obtain [d1 v1 did1 _] := (l/returned back1))
-              (l/simp [did1] :at is1)
-              (l/have left1 (left-behind? (l/deref-in v1 disk/disk) dir written saved) :by [(l/rw [is1]) (l/exact left)])
-              (l/obtain [e2 is2 left2 there2] := (beginning v1 dir written saved left1))
-              (l/if [back2 (l/returns? v1 (engine/begin! dir))]
-                [(l/obtain [d2 v2 did2 _] := (l/returned back2))
-                 (l/have there := (there2 back2))
-                 (l/simp [did2] :at is2)
-                 (l/have left-2 (left-behind? (l/deref-in v2 disk/disk) dir written saved) :by [(l/rw [is2]) (l/exact left2)])
-                 (l/obtain [e3 is3 left3 one] := (only-one-is-left v2 dir written saved left-2 (by (l/rw [is2]) (l/exact there))))
-                 (l/if [back3 (l/returns? v2 (durable/sync-dir! dir))]
-                   [(l/obtain [d3 v3 did3 _] := (l/returned back3))
-                    (l/obtain [state in left-one says-one] := (one back3))
-                    (l/simp [did3] :at is3)
-                    (l/have here (disk/here? (l/deref-in v3 disk/disk) (engine/files-path dir) [(l/some-val (vec (flushing/files-text state)))])
-                      :by [(l/rw [is3]) (l/exact (disk/what-is-on-the-disk-is-here e3 _ _ (And/left says-one)))])
-                    (l/obtain [[f4 is4] gives4] := (reading-the-files v3 dir state here (And/left ((And/right says-one) state List/first-is-in))
-                                                                      (by (l/rw [is3]) (l/exact (fn [run in] [_ (And/left ((And/left ((And/right (And/right (And/right (And/right left-one)))) state List/first-is-in)) run in))])))))
-                    (l/if [back4 (l/returns? v3 (engine/read-files! dir))]
-                      [(l/obtain [found v4 did4 _] := (l/returned back4))
-                       (l/have found-is := (gives4 back4))
-                       (l/simp [did4] :at [is4 found-is])
-                       (l/subst found-is)
-                       (l/obtain [e5 but is5 stay5 none-counts] := (deleting-the-others v4 dir (:runs (reopened state))))
-                       (l/have left4 (left-behind? (l/deref-in v4 disk/disk) dir written [state]) :by [(l/rw [is4 is3]) (l/exact left-one)])
-                       (l/have left5 := (still-left-behind _ e5 but dir written [state] left4 stay5 (fn [its] ((And/left (none-counts _ its)) l/rfl))
-                                                           (fn [other this run run-in its] ((And/right (none-counts _ its)) run (by (l/rw [(Iff/mp List/mem-singleton this)] :at run-in) (l/exact run-in)) l/rfl))))
-                       (l/have says4 (disk/on-disk? (l/deref-in v4 disk/disk) (engine/files-path dir) [(l/some-val (vec (flushing/files-text state)))])
-                         :by [(l/rw [is4 is3]) (l/exact (And/left says-one))])
-                       (l/have says5 := ((And/left ((And/right (And/right stay5)) _ _ (fn [its] ((And/left (none-counts _ its)) l/rfl)))) says4))
-                       (l/simp [engine/open! did1 did2 did3 did4 is5])
-                       (l/refine [_ left5 (fn [other this] ?_) state l/rfl l/rfl ?_])
-                       [(l/rw [(Iff/mp List/mem-singleton this)]) (l/exact in)]
-                       [(l/apply an-engine-on-one-state)
-                        (l/all-goals (l/simp [has-what-was-in-files? reopened]))
-                        [(l/exact left5)]
-                        [(l/exact [says5 (And/right says-one)])]]]
-                      [(l/obtain [thrown v4 did4] := (l/threw back4))
-                       (l/simp [did4] :at is4)
-                       (l/refine [saved ?_ (fn [state in] in) (fn [returned] ?_)])
-                       [(l/simp [engine/open! did1 did2 did3 did4]) (l/rw [is4 is3]) (l/exact left3)]
-                       [(l/simp [engine/open! did1 did2 did3 did4] :at returned)]])]
-                   [(l/obtain [thrown v3 did3] := (l/threw back3))
-                    (l/simp [did3] :at is3)
-                    (l/refine [saved ?_ (fn [state in] in) (fn [returned] ?_)])
-                    [(l/simp [engine/open! did1 did2 did3 is3]) (l/exact left3)]
-                    [(l/simp [engine/open! did1 did2 did3] :at returned)]])]
-                [(l/obtain [thrown v2 did2] := (l/threw back2))
-                 (l/simp [did2] :at is2)
-                 (l/refine [saved ?_ (fn [state in] in) (fn [returned] ?_)])
-                 [(l/simp [engine/open! did1 did2 is2]) (l/exact left2)]
-                 [(l/simp [engine/open! did1 did2] :at returned)]])]
-             [(l/obtain [thrown v1 did1] := (l/threw back1))
-              (l/simp [did1] :at is1)
-              (l/refine [saved ?_ (fn [state in] in) (fn [returned] ?_)])
-              [(l/simp [engine/open! did1 is1]) (l/exact left)]
-              [(l/simp [engine/open! did1] :at returned)]])]})
+   :proof [(l/exact (opening-with-opts w dir {} written saved left))]})
 
 ;; ---------------------------------------------------------------------------
 ;; Mistakes that the proofs notice
@@ -791,13 +829,13 @@
 (l/defmutant names-are-not-synced
   "The state that is read can still get lost: `files` may say another one after a power loss."
   engine/open!
-  {(durable/sync-dir! dir) nil}
+  {(durable/sync-dir! d dir) nil}
   {:noticed-by [opening]})
 
 (l/defmutant it-starts-again
   "Every start begins with no rows."
   engine/begin!
-  {(durable/file-exists? (files-path dir)) false}
+  {(durable/file-exists? d (files-path dir)) false}
   {:noticed-by [beginning]})
 
 (l/defmutant damage-is-not-looked-for

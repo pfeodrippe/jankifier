@@ -8,36 +8,10 @@
   The last block says where the others are. It has a row for each: the key and the
   version of the block's last row, and as its value where the block starts and how long it
   is. So one row is found by reading one block."
-  (:require [db.rows :as rows]
+  (:require [db.disk :as disk]
+            [db.rows :as rows]
             [raft.bin :as bin]
             [raft.durable :as durable]))
-
-(cpp/raw "#include <cstdint>
-#include <string>
-#include <fcntl.h>
-#include <unistd.h>
-#include <cerrno>
-#include <jank/runtime/core/make_box.hpp>
-#include <jank/runtime/obj/persistent_string.hpp>
-
-// The `n` bytes from `at` on, or fewer when there are no more or they can't be read.
-extern \"C\" jank::runtime::object_ref db_read_part(const char* path, long at, long n) {
-  std::string raw;
-  int fd = open(path, O_RDONLY);
-  if(fd >= 0 && at >= 0 && n > 0) {
-    raw.resize((size_t)n);
-    size_t have = 0;
-    while(have < (size_t)n) {
-      ssize_t got = pread(fd, raw.data() + have, (size_t)n - have, (off_t)(at + (long)have));
-      if(got < 0 && errno == EINTR) continue;
-      if(got <= 0) break;
-      have += (size_t)got;
-    }
-    raw.resize(have);
-  }
-  if(fd >= 0) close(fd);
-  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(raw);
-}")
 
 ;; ---------------------------------------------------------------------------
 ;; A block
@@ -85,13 +59,13 @@ extern \"C\" jank::runtime::object_ref db_read_part(const char* path, long at, l
 
 (defn read-part!
   "The `n` bytes of the file `path` from `at` on, or fewer when there are no more."
-  [path at n]
-  (cpp/db_read_part path at n))
+  [d path at n]
+  (disk/read-part! d path at n))
 
 (defn read-block!
   "The rows of the block of `size` bytes at `at` in the file `path`."
-  [path at size]
-  (let [raw (cpp/db_read_part path at size)
+  [d path at size]
+  (let [raw (read-part! d path at size)
         found (block-rows raw)]
     (when-not (and (= (count raw) size) (pos? (:end found)))
       (throw (ex-info (str "db: " path " is damaged at byte " at) {:path path :at at :size size})))
@@ -116,19 +90,25 @@ extern \"C\" jank::runtime::object_ref db_read_part(const char* path, long at, l
 ;; Writing a file
 ;; ---------------------------------------------------------------------------
 
+(defn max-block
+  "A block ends once it has this many bytes."
+  []
+  8192)
+
 (defn new-file
   "A file at `path` that has no block yet."
-  [path]
-  {:path path :size 0 :index []})
+  ([path]
+   (new-file path disk/os-disk (max-block)))
+  ([path d max-blk]
+   {:file/path path :file/disk d :file/size 0 :file/index [] :db.limits/max-block max-blk}))
 
 (defn with-block
   "`file` with a block of `rows`, which is `block` in bytes, behind the others."
-  [file rows block]
-  (let [at (:size file)]
-    (assoc file
-           ;; (+ wraps where two small numbers have a sum of more than 32 bits, and +' doesn't.)
-           :size (+' at (count block))
-           :index (conj (:index file) (index-row rows at (count block))))))
+  [{:file/keys [size index] :as file} rows block]
+  (assoc file
+         ;; (+ wraps where two small numbers have a sum of more than 32 bits, and +' doesn't.)
+         :file/size (+' size (count block))
+         :file/index (conj index (index-row rows size (count block)))))
 
 (defn max-write
   "The most that is written at once: a block's length has 4 bytes."
@@ -142,29 +122,24 @@ extern \"C\" jank::runtime::object_ref db_read_part(const char* path, long at, l
 
 (defn write!
   "Add `data` to `file`. The first bytes make it anew."
-  [file data]
-  (when (or (> (count data) (max-write)) (> (:size file) (max-size)))
-    (throw (ex-info (str "db: " (:path file) " gets too large") {:path (:path file) :size (:size file)})))
-  (durable/write-to! (:path file) (pos? (:size file)) data))
-
-(defn max-block
-  "A block ends once it has this many bytes."
-  []
-  8192)
+  [{:file/keys [path disk size]} data]
+  (when (or (> (count data) (max-write)) (> size (max-size)))
+    (throw (ex-info (str "db: " path " gets too large") {:path path :size size})))
+  (durable/write-to! disk path (pos? size) data))
 
 (defn add!
   "`file` with `rows` behind those that it has. They are on the disk."
-  [file rows]
+  [{:db.limits/keys [max-block] :as file} rows]
   (if (empty? rows)
     file
-    (let [parts (rows/in-blocks rows (max-block))
+    (let [parts (rows/in-blocks rows (min (max-write) (max 1 max-block)))
           blocks (mapv block-bytes parts)]
       (write! file (apply str blocks))
       (reduce (fn [f [rows block]] (with-block f rows block)) file (map vector parts blocks)))))
 
 (defn finish!
   "Write the index of `file`. Returns where it is, as {:at :size}."
-  [file]
-  (let [block (block-bytes (:index file))]
+  [{:file/keys [size index] :as file}]
+  (let [block (block-bytes index)]
     (write! file block)
-    {:at (:size file) :size (count block)}))
+    {:at size :size (count block)}))

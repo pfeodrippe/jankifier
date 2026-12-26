@@ -106,8 +106,10 @@
 (defn long-file-bytes
   "How long the file gets before it is replaced, when it had `whole` bytes at first. One that is
   longer takes longer to read when the node starts."
-  [whole]
-  (min 1073741824 (+' 16777216 (*' 2 whole))))
+  ([whole]
+   (long-file-bytes 16777216 whole))
+  ([base whole]
+   (min 1073741824 (+' base (*' 2 whole)))))
 
 (defn part-bytes
   "How many bytes of entries a save writes in the next file, at least."
@@ -119,14 +121,14 @@
 
 (defn state
   "The state that `store` holds."
-  [store]
-  (deref (:saved store)))
+  [{:store/keys [saved]}]
+  (deref saved))
 
 (defn written
   "How many bytes were added to the file since `store` was opened. This is how much the log can
   have grown."
-  [store]
-  (:written (deref (:files store))))
+  [{:store/keys [files]}]
+  (:written (deref files)))
 
 (defn check-room!
   "Throw when a file of `bytes` bytes at `path` has no room for `frame`."
@@ -136,23 +138,23 @@
 
 (defn append!
   "Add `frame` to the store's file."
-  [store frame]
-  (let [files (deref (:files store))]
-    (check-room! (:path store) (:bytes files) frame)
-    (durable/append! (:path store) frame)
-    (reset! (:files store) (assoc files
-                                 :bytes (+' (:bytes files) (count frame))
-                                 :written (+' (:written files) (count frame))))))
+  [{:store/keys [files path disk]} frame]
+  (let [cur (deref files)]
+    (check-room! path (:bytes cur) frame)
+    (durable/append! disk path frame)
+    (reset! files (assoc cur
+                         :bytes (+' (:bytes cur) (count frame))
+                         :written (+' (:written cur) (count frame))))))
 
 (defn write-step!
   "Write the record `r` in the file that is to replace the one at `path`; a whole state begins
   it anew. Returns what `files` are then."
-  [path files r]
+  [disk path files r]
   (let [more? (= (:kind r) :change)
         bytes (if more? (:next-bytes files) 0)
         frame (bin/encode-frame r)]
     (check-room! path bytes frame)
-    (durable/write-next! path more? frame)
+    (durable/write-next! disk path more? frame)
     (assoc files
            :next (read-record (:next files) r)
            :next-bytes (+' bytes (count frame)))))
@@ -161,33 +163,33 @@
   "Write in the next file what brings it nearer to `state`, with entries of at most `most`
   bytes. Once it gives `state` it becomes the store's file, and what a node reads back from it
   is returned; until then nil."
-  [store state most]
-  (let [before (deref (:files store))
-        files (write-step! (:path store) before (step-towards (:next before) state most))
-        then (:next files)
-        bytes (:next-bytes files)]
+  [{:store/keys [files path disk]} state most]
+  (let [before (deref files)
+        after (write-step! disk path before (step-towards (:next before) state most))
+        then (:next after)
+        bytes (:next-bytes after)]
     (if (= then state)
       (do
-        (durable/put-in-place! (:path store))
-        (reset! (:files store) (assoc files :bytes bytes :whole bytes :next nil :next-bytes 0))
+        (durable/put-in-place! disk path)
+        (reset! files (assoc after :bytes bytes :whole bytes :next nil :next-bytes 0))
         then)
       (do
-        (reset! (:files store) files)
+        (reset! files after)
         nil))))
 
 (defn replacing?
   "Whether another file is on its way to be the store's, or has to be."
-  [files]
-  (or (some? (:next files)) (> (:bytes files) (long-file-bytes (:whole files)))))
+  [files long-base]
+  (or (some? (:next files)) (> (:bytes files) (long-file-bytes long-base (:whole files)))))
 
 (defn write!
   "Write the record `r`, which makes `now` of what `store` holds; `now` is `state`. Returns
   what a node reads back."
-  [store r now state]
+  [{:store/keys [files] :raft.limits/keys [long-file-bytes part-bytes] :as store} r now state]
   (let [frame (bin/encode-frame r)]
     (append! store frame)
-    (if (replacing? (deref (:files store)))
-      (or (go-on! store state (max (part-bytes) (*' 2 (count frame)))) now)
+    (if (replacing? (deref files) long-file-bytes)
+      (or (go-on! store state (max part-bytes (*' 2 (count frame)))) now)
       now)))
 
 (defn save!
@@ -196,51 +198,60 @@
 
   Where it throws, nobody knows what the file holds, and `store` takes no more: open
   it again."
-  [store state]
-  (let [old (deref (:saved store))]
+  [{:store/keys [saved path] :as store} state]
+  (let [old (deref saved)]
     (when (nil? old)
-      (throw (ex-info "raft: an earlier save failed, open the store again" {:path (:path store)})))
+      (throw (ex-info "raft: an earlier save failed, open the store again" {:path path})))
     (if (= old state)
       false
       (let [r (record old state)]
-        (reset! (:saved store) nil)
-        (reset! (:saved store) (write! store r (read-record old r) state))
+        (reset! saved nil)
+        (reset! saved (write! store r (read-record old r) state))
         true))))
 
 (defn new-store
-  "A store of the file `path` that holds nothing yet."
-  [path]
-  {:path path :files (atom {:bytes 0 :whole 0 :written 0 :next nil :next-bytes 0}) :saved (atom nil)})
+  "A store of the file `path` that holds nothing yet, resolving disk and replacement limits once."
+  ([path]
+   (new-store path {}))
+  ([path opts]
+   {:store/path path
+    :store/disk (or (:raft.io/disk opts) durable/os-disk)
+    :store/files (atom {:bytes 0 :whole 0 :written 0 :next nil :next-bytes 0})
+    :store/saved (atom nil)
+    :raft.limits/long-file-bytes (or (:raft.limits/long-file-bytes opts) 16777216)
+    :raft.limits/part-bytes (or (:raft.limits/part-bytes opts) (part-bytes))}))
 
 (defn start!
   "Write the first state of a node that has no file."
-  [store init]
+  [{:store/keys [path disk files saved]} init]
   (let [frame (bin/encode-frame (whole init))]
-    (durable/replace! (:path store) frame)
-    (reset! (:files store) {:bytes (count frame) :whole (count frame) :written 0 :next nil :next-bytes 0})
-    (reset! (:saved store) init)))
+    (durable/replace! disk path frame)
+    (reset! files {:bytes (count frame) :whole (count frame) :written 0 :next nil :next-bytes 0})
+    (reset! saved init)))
 
 (defn read-back!
   "Have in `store` what its file holds, which has to be of the node `id`."
-  [store id]
-  (let [path (:path store)
-        found (durable/load! path)
+  [{:store/keys [path disk files saved]} id]
+  (let [found (durable/load! disk path)
         state (state-of (:records found))]
     (when-not (= (:id state) id)
       (throw (ex-info (str "raft: " path " belongs to node " (:id state) ", not to " id)
                       {:path path :id id :found (:id state)})))
-    (reset! (:files store) {:bytes (:bytes found) :whole 0 :written 0 :next nil :next-bytes 0})
-    (reset! (:saved store) state)))
+    (reset! files {:bytes (:bytes found) :whole 0 :written 0 :next nil :next-bytes 0})
+    (reset! saved state)))
 
 (defn open!
   "The store in the directory `dir`, which is made if there is none. It holds what the
   node saved last, or `init` for a node that starts for the first time. A file that
   is damaged, or another node's, is refused: a node that starts without what it
   promised can elect a second leader."
-  [dir init]
-  (durable/make-dir! dir)
-  (let [store (new-store (path-in dir))]
-    (if (durable/file-exists? (:path store))
-      (read-back! store (:id init))
-      (start! store init))
-    store))
+  ([dir init]
+   (open! dir init {}))
+  ([dir init opts]
+   (let [disk (or (:raft.io/disk opts) durable/os-disk)]
+     (durable/make-dir! disk dir)
+     (let [store (new-store (path-in dir) opts)]
+       (if (durable/file-exists? disk (:store/path store))
+         (read-back! store (:id init))
+         (start! store init))
+       store))))

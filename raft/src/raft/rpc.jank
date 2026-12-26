@@ -368,25 +368,24 @@
          :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)}))))
 
 (defn start-rpc-server!
-  "Listen to clients on `port`. With `tls`, certificates of raft.links, their links are
-  encrypted, and each has to show a certificate."
-  ([port] (start-rpc-server! port nil))
-  ([port tls]
-   (let [lfd (tcp/listen! port)]
+  "Listen to clients on `port`. `l` is a `raft.links/Links` handle (plain, TLS, or simulated)."
+  ([port] (start-rpc-server! port links/plain-links))
+  ([port l]
+   (let [lfd (links/listen! l port)]
      (when (neg? lfd)
        (throw (ex-info (str "raft rpc listen failed on port " port) {:port port :rc lfd})))
-     {:port port :listener lfd :tls tls :clients (atom [])})))
+     {:port port :listener lfd :rpc/links l :clients (atom [])})))
 
 (defn- answer!
   "Say `reply` and hang up. The node goes on meanwhile, however slow the client is to read it."
-  [tls link reply]
-  (links/post! tls link (bin/encode-frame reply))
-  (links/close-when-sent! tls link))
+  [l link reply]
+  (links/post! l link (bin/encode-frame reply))
+  (links/close-when-sent! l link))
 
 (defn finish-waits!
   "Answer every waiting request whose outcome is known, and return how many
   still wait."
-  [tls srv rpc-state]
+  [l srv rpc-state]
   (let [now ((:clock srv))
         s (deref (:state srv))
         waits (deref (:waits rpc-state))]
@@ -395,96 +394,94 @@
     (doseq [w waits]
       (let [outcome (wait-outcome s w now)]
         (when (not= outcome :wait)
-          (answer! tls (:fd w) (finish-wait! srv rpc-state w outcome)))))
+          (answer! l (:fd w) (finish-wait! srv rpc-state w outcome)))))
     (count (deref (:waits rpc-state)))))
 
-(defn poll-rpc-server! [rpc-srv srv rpc-state]
-  (let [{:keys [tls listener clients]} rpc-srv
-        new-clients (links/let-in! tls listener)]
-    (links/close-sent! tls)
+(defn poll-rpc-server! [{:rpc/keys [links] :keys [listener clients]} srv rpc-state]
+  (let [new-clients (links/let-in! links listener)]
+    (links/close-sent! links)
     (let [cur-clients (into (deref clients) new-clients)
           kept (reduce (fn [acc link]
-                         (let [frame (links/next-frame! tls link)]
+                         (let [frame (links/next-frame! links link)]
                            (cond
                              (> (count frame) 0)
                              (let [req (bin/decode-frame frame)
                                    resp (if (map? req)
                                           (handle-rpc-request! srv rpc-state link req)
                                           (error-reply :bad-frame 0 0))]
-                               (guests/known! link)
+                               (links/known! links link)
                                (when (not= (:error resp) :waiting)
-                                 (answer! tls link resp))
+                                 (answer! links link resp))
                                acc)
 
-                             (links/gone? tls link)
-                             (do (links/close! tls link) acc)
+                             (links/gone? links link)
+                             (do (links/close! links link) acc)
 
                              :else
                              (conj acc link))))
                        []
                        cur-clients)]
       (reset! clients kept)
-      (finish-waits! tls srv rpc-state)
+      (finish-waits! links srv rpc-state)
       (count cur-clients))))
 
 (defn open-links
   "The descriptors on which a client can say something, to wait for."
-  [rpc-srv]
-  (concat (guests/open-doors [(:listener rpc-srv)])
-          (links/sockets (:tls rpc-srv) (deref (:clients rpc-srv)))))
+  [{:rpc/keys [links] :keys [listener clients]}]
+  (concat (guests/open-doors [listener])
+          (links/sockets links (deref clients))))
 
-(defn close-rpc-server! [rpc-srv]
-  (let [{:keys [tls listener clients]} rpc-srv]
-    (doseq [link (deref clients)]
-      (links/close! tls link))
-    (reset! clients [])
-    (links/forget-certificates! tls)
-    (tcp/close! listener)))
+(defn close-rpc-server! [{:rpc/keys [links] :keys [listener clients]}]
+  (doseq [link (deref clients)]
+    (links/close! links link))
+  (reset! clients [])
+  (links/forget-certificates! links)
+  (links/close-listener! links listener))
 
 (defn- reply-on
   "What comes back on `link` before `deadline`. A request that didn't go out whole was not done
   for sure: then this is `:connect-failed`."
-  [tls link deadline polls]
+  [l link deadline polls]
   (loop [left polls]
     (if (<= left 0)
       (error-reply :timeout 0 0)
-      (let [frame (links/next-frame! tls link)]
+      (let [frame (links/next-frame! l link)]
         (cond
           (> (count frame) 0)
           (let [reply (bin/decode-frame frame)]
             (if (map? reply) reply (error-reply :bad-reply 0 0)))
 
-          (links/failed? tls link)
-          (error-reply (if (links/unsent? tls link) :connect-failed :eof) 0 0)
+          (links/failed? l link)
+          (error-reply (if (links/unsent? l link) :connect-failed :eof) 0 0)
 
-          (>= (tcp/now-ms) deadline)
+          (>= (links/now-ms l) deadline)
           (error-reply :timeout 0 0)
 
           :else
-          (do (tcp/sleep! 2) (recur (dec left))))))))
+          (do (links/sleep! l 2) (recur (dec left))))))))
 
 (defn rpc-call!
   "Send one binary TLV RPC request to `[host port]` and read one response frame
-  with a bounded timeout. `tls` are the client's certificates (raft.links), if the node has some."
-  ([host port req timeout-ms] (rpc-call! nil host port req timeout-ms))
-  ([tls host port req timeout-ms]
-   (let [link (links/dial! tls host port)]
+  with a bounded timeout. `l` is a `raft.links/Links` handle (default plain TCP)."
+  ([host port req timeout-ms] (rpc-call! links/plain-links host port req timeout-ms))
+  ([l host port req timeout-ms]
+   (let [link (links/dial! l host port)]
      (if (<= link 0)
        (error-reply :connect-failed 0 0)
        (try
-         (if (neg? (links/post! tls link (bin/encode-frame req)))
+         (if (neg? (links/post! l link (bin/encode-frame req)))
            (error-reply :send-failed 0 0)
            (let [ms (if (> timeout-ms 0) timeout-ms 2000)]
-             (reply-on tls link (+' (tcp/now-ms) ms) (+ (quot ms 2) 1))))
+             (reply-on l link (+' (links/now-ms l) ms) (+ (quot ms 2) 1))))
          (finally
-           (links/close! tls link)))))))
+           (links/close! l link)))))))
 
 (defn rpc-call-with-redirect!
   "Send an RPC request starting at `start-id`, automatically following
   `:not-leader` `:leader-hint` responses up to `max-hops`."
   ([addrs start-id req max-hops timeout-ms]
-   (rpc-call-with-redirect! nil addrs start-id req max-hops timeout-ms))
-  ([tls addrs start-id req max-hops timeout-ms]
+   (rpc-call-with-redirect! links/plain-links addrs start-id req max-hops timeout-ms))
+  ([l addrs start-id req max-hops timeout-ms]
    (let [peers (vec (keys addrs))]
      (loop [rem (+ max-hops 1)
             target start-id
@@ -496,7 +493,7 @@
            {:ok false :error :unknown-target :leader-hint 0 :term 0 :value 0
             :role :follower :id 0 :commit 0 :peers []}
            (let [hp (get addrs target)
-                 resp (rpc-call! tls (nth hp 0) (nth hp 1) req timeout-ms)]
+                 resp (rpc-call! l (nth hp 0) (nth hp 1) req timeout-ms)]
              (if (or (:ok resp) (not= (:error resp) :not-leader))
                resp
                (let [step (next-redirect-hop target (:leader-hint resp) peers hops max-hops)]

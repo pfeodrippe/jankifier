@@ -3,7 +3,8 @@
   and mTLS transports use the zero-EDN binary TLV + CRC32 codec (raft.bin) with
   bounded frame sizes (2 MiB), recipient binding on accepted sockets,
   authentication tokens, and automatic dead-socket eviction with backoff."
-  (:require [raft.guests :as guests]
+  (:require [jankifier.core :refer [defcprotocol defcstruct]]
+            [raft.guests :as guests]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.bin :as bin]
@@ -11,10 +12,35 @@
 
 (cpp/raw "#include <jank/runtime/core/make_box.hpp>")
 
+(defcprotocol PeerWire
+  "Strictly-typed raw frame dispatch for injected/simulated peer networks."
+  (post-peer! :bool [[this PeerWire] [from :i32] [to :i32] [frame :string]]))
+
+(defcstruct NoopWire
+  "Default unused `PeerWire` for non-wire transports."
+  []
+  PeerWire
+  (post-peer! :bool [[this NoopWire] [from :i32] [to :i32] [frame :string]]
+    false))
+
+(def noop-wire (NoopWire))
+
+(defn wire-network
+  "A peer network that delivers frames through `wire` (a `PeerWire`) and receives into `:queues`."
+  [wire opts]
+  {:kind :wire
+   :wire wire
+   :queues (atom {})
+   :sent (atom 0)
+   :opts opts
+   :token (:token opts)
+   :partition (or (:partition opts) (atom #{}))})
+
 (defn memory-network
   ([] (memory-network {}))
   ([opts]
    {:kind :memory
+    :wire noop-wire
     :queues (atom {})
     :sent (atom 0)
     :opts opts
@@ -45,6 +71,7 @@
            (tcp/close! lfd)))
        (throw (ex-info "raft tcp-network failed to bind listener" {:listeners listeners})))
      {:kind :tcp
+      :wire noop-wire
       :addresses addresses
       :listeners (atom listeners)
       :connections (atom {})
@@ -114,6 +141,7 @@
                       {:server-ctx sctx :client-ctx cctx :listeners listeners})))
     (swap! tls-live-ctxs assoc sctx {:server-ctx sctx :client-ctx cctx})
     {:kind :tls
+     :wire noop-wire
      :addresses addresses
      :cert cert :key key :ca ca
      :server-ctx sctx
@@ -181,7 +209,11 @@
     true))
 
 (defn send! [net from to msg]
-  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+  (cond
+    (= (:kind net) :wire)
+    (post-peer! (:wire net) from to (bin/encode-frame (assoc msg :from from :to to :auth (:token net))))
+
+    (or (= (:kind net) :tcp) (= (:kind net) :tls))
     (let [pair [from to]
           clients (:clients net)
           tls? (= (:kind net) :tls)
@@ -224,6 +256,8 @@
                   (evict-client! net pair fd tls?)
                   false)))))
         false))
+
+    :else
     (memory-send! net from to msg)))
 
 (defn auth-ok? [net msg]

@@ -6,8 +6,10 @@
             [raft.proof.bytes]
             [raft.guests]
             [raft.links :as links]
+            [raft.metrics :as metrics]
             [raft.tcp]
-            [raft.tls :as tls]))
+            [raft.tls :as tls]
+            [raft.transport :as transport]))
 
 (l/defstruct-model Link
   [[:up? :bool]
@@ -101,27 +103,30 @@
 ;; Links to those who ask something, plain ones and encrypted ones (raft.links).
 (l/defstruct-model TlsCtxPair [[:server-ctx :i32] [:client-ctx :i32]])
 (l/defstruct-model CertificateFiles [[:cert :string] [:key :string] [:ca :string]])
-(l/defschema links/certificates! [[files [:maybe CertificateFiles]]] [:maybe [:atom TlsCtxPair]])
 (l/defstruct-model TlsReloadPlan
   [[:ok :bool] [:server-ctx :i32] [:client-ctx :i32]
    [:free-old-sctx :bool] [:free-old-cctx :bool]
    [:free-new-sctx :bool] [:free-new-cctx :bool]])
 (l/defschema raft.tls/reload-plan [[old-s :i32] [old-c :i32] [new-s :i32] [new-c :i32]] TlsReloadPlan)
 (l/defschema raft.tls/reload-contexts! [[ctx-atom [:atom TlsCtxPair]] [cert :string] [key :string] [ca :string]] :bool)
-(l/defschema links/reload-certificates! [[tls [:maybe [:atom TlsCtxPair]]] [files [:maybe CertificateFiles]]] :bool)
-(l/defschema links/forget-certificates! [[tls [:maybe [:atom TlsCtxPair]]]] :nil)
-(l/defschema links/let-in! [[tls [:maybe [:atom TlsCtxPair]]] [listener :i32]] [:vec :i32])
-(l/defschema links/dial! [[tls [:maybe [:atom TlsCtxPair]]] [host :string] [port :i32]] :i32)
-(l/defschema links/next-frame! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :string)
-(l/defschema links/post! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32] [frame :string]] :i32)
-(l/defschema links/failed? [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :bool)
-(l/defschema links/gone? [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :bool)
-(l/defschema links/close! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :nil)
-(l/defschema links/sockets [[tls [:maybe [:atom TlsCtxPair]]] [links [:vec :i32]]] [:vec :i32])
-(l/defschema links/wait! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32] [ms :i64]] :nil)
-(l/defschema links/unsent? [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :bool)
-(l/defschema links/close-when-sent! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :nil)
-(l/defschema links/close-sent! [[tls [:maybe [:atom TlsCtxPair]]]] :nil)
+
+(l/model-cprotocols! ObserverHandle [metrics/Observer] [metrics/StdoutObserver])
+(l/defschema raft.metrics/stdout-observer [] ObserverHandle)
+(l/defschema raft.metrics/emit-event!
+  [[observer ObserverHandle] [level :keyword] [node-id :i32] [event :keyword] [fields :any]] :nil)
+
+(l/model-cprotocols! PeerWireHandle [transport/PeerWire] [transport/NoopWire])
+(l/defschema raft.transport/noop-wire [] PeerWireHandle)
+
+(l/defschema raft.links/tls-contexts [] [:map :i64 [:maybe TlsCtxPair]])
+(l/defschema raft.links/next-tls-id [] :i64)
+(l/model-cprotocols! LinksHandle [links/Links] [links/PlainLinks links/TlsLinks])
+(l/defschema raft.links/plain-links [] LinksHandle)
+(l/defschema links/certificates! [[files [:maybe CertificateFiles]]] LinksHandle)
+(l/defschema links/reload-certificates! [[l LinksHandle] [files [:maybe CertificateFiles]]] :bool)
+(l/defschema links/forget-certificates! [[l LinksHandle]] :nil)
+(l/defschema links/let-in! [[l LinksHandle] [listener :i32]] [:vec :i32])
+(l/defschema links/sockets [[l LinksHandle] [xs [:vec :i32]]] [:vec :i32])
 
 (defn answers-at-once [fd] 1)
 (l/defschema answers-at-once [[fd :i32]] :i32)
@@ -141,6 +146,25 @@
 (l/deflemma looking-up-a-socket-changes-nothing [[w :world] [link :i32]]
   (= (l/after w (tls/socket link)) w)
   {:proof [(l/simp [tls/socket socket-model])]})
+
+(l/deflemma looking-up-a-link-socket-changes-nothing [[w :world] [l LinksHandle] [link :i32]]
+  (= (l/after w (links/socket l link)) w)
+  {:proof [(l/cases l
+             (:PlainLinks) [(l/simp [links/socket links/PlainLinks-Links-socket])]
+             (:TlsLinks ctx-id) [(l/simp [links/socket links/TlsLinks-Links-socket looking-up-a-socket-changes-nothing])])]})
+
+(l/deflemma the-sockets-of-link-list [[w :world] [l LinksHandle] [xs [:vec :i32]] [fd :i32]]
+  (and (= (l/after w (links/sockets l xs)) w)
+       (l/iff (l/in? fd (l/result w (links/sockets l xs)))
+              (l/exists [link :in xs] (= (l/result w (links/socket l link)) fd))))
+  {:proof [(l/cases l
+             (:PlainLinks)
+               [(l/have plain-reads := (l/mapv-reads (fn [s x] [x s]) xs [[] w]))
+                (l/simp :at plain-reads)
+                (l/simp [links/sockets links/socket links/PlainLinks-Links-socket plain-reads])]
+             (:TlsLinks ctx-id)
+               [(l/simp [links/sockets links/socket links/TlsLinks-Links-socket
+                         looking-up-a-socket-changes-nothing l/mapv-reads])])]})
 
 (l/deflemma the-sockets-of-links [[w :world] [links [:vec :i32]] [fd :i32]]
   (and (= (l/after w (tls/sockets links)) w)

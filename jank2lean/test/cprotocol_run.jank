@@ -1,0 +1,131 @@
+(ns cprotocol-run
+  "Verification of qualified-keyword struct fields (`{:store/keys [...]}`) and
+  `jankifier.core/defcprotocol` + `defrecord`-style `defcstruct` implementations
+  with canonical `[[this Type] [arg type] ...]` syntax, both live in jank and
+  kernel-checked in Lean 4."
+  (:require [jank2lean :as l]
+            [jankifier.core :refer [defcprotocol defcstruct satisfies?]]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Qualified-keyword struct models & {:store/keys [...]} destructuring
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model QStore
+  [[:store/path :string]
+   [:store/bytes :i64]
+   [:other/bytes :i64]])
+
+(defn qstore-bump [{:store/keys [path bytes] :as s} delta]
+  (assoc s :store/bytes (+' bytes delta)))
+(l/defschema qstore-bump [[s QStore] [delta :i64]] QStore)
+
+(defn qstore-same-path? [{:store/keys [path]} expected]
+  (= path expected))
+(l/defschema qstore-same-path? [[s QStore] [expected :string]] :bool)
+
+(l/defthm qualified-keys-distinct-and-preserved
+  "Qualified struct fields `:store/bytes` and `:other/bytes` do not collide in Lean,
+  and destructuring `{:store/keys [path bytes]}` reads/updates `:store/bytes` while
+  leaving `:store/path` and `:other/bytes` intact."
+  [[s QStore] [d :i64]]
+  (l/given [fit (and (<= 0 (:store/bytes s)) (<= (:store/bytes s) 1000000)
+                     (<= 0 d) (<= d 1000000))]
+    (and (= (:store/path (qstore-bump s d)) (:store/path s))
+         (= (:other/bytes (qstore-bump s d)) (:other/bytes s))
+         (= (:store/bytes (qstore-bump s d)) (+ (:store/bytes s) d))
+         (= (qstore-same-path? (qstore-bump s d) (:store/path s)) true)))
+  {:proof [(l/simp [qstore-bump qstore-same-path?])
+           (l/have hadd := (l/add-of-fits (:store/bytes s) d (l/by [l/omega])))
+           (l/rw [hadd])]})
+
+;; ---------------------------------------------------------------------------
+;; 2. jankifier.core/defcprotocol + defrecord-style defcstruct
+;; ---------------------------------------------------------------------------
+
+(defcprotocol Meter
+  "Simple strictly-typed measurement protocol."
+  (nonempty? :bool   [[this Meter] [s :string]])
+  (measure   :i64    [[this Meter] [s :string]])
+  (tag       :string [[this Meter] [s :string]]))
+
+(defcstruct PlainMeter
+  [[:bonus :i64]]
+  Meter
+  (nonempty? :bool [[this PlainMeter] [s :string]]
+    (pos? (count s)))
+  (measure :i64 [[this PlainMeter] [s :string]]
+    (if (nonempty? this s) (+' (count s) bonus) 0))
+  (tag :string [[this PlainMeter] [s :string]]
+    (if (nonempty? this s) s "empty")))
+
+(defcstruct DoubleMeter
+  []
+  Meter
+  (nonempty? :bool [[this DoubleMeter] [s :string]]
+    (pos? (count s)))
+  (measure :i64 [[this DoubleMeter] [s :string]]
+    (if (nonempty? this s) (*' 2 (count s)) 0))
+  (tag :string [[this DoubleMeter] [s :string]]
+    (str s s)))
+
+(l/model-cprotocols! MeterObj [Meter])
+
+(def default-meter (DoubleMeter))
+(l/defschema default-meter [] MeterObj)
+
+(defn score-with [m s]
+  (measure m s))
+(l/defschema score-with [[m MeterObj] [s :string]] :i64)
+
+(l/defthm cprotocol-empty-is-zero-and-default-doubles
+  "For every `Meter` implementation (`PlainMeter`, `DoubleMeter`), measuring the
+  empty string returns 0, `satisfies?` holds, and `default-meter` doubles small lengths."
+  [[m MeterObj] [s :string]]
+  (l/given [short (<= (count s) 1000)]
+    (and (= (Meter? m) true)
+         (= (score-with m "") 0)
+         (= (score-with default-meter s) (* 2 (count s)))))
+  {:proof [(l/cases m
+             (:PlainMeter bonus)
+               [(l/simp [Meter? score-with measure nonempty? default-meter
+                         PlainMeter-Meter-measure PlainMeter-Meter-nonempty?
+                         DoubleMeter-Meter-measure DoubleMeter-Meter-nonempty?])
+                (l/intro hs)
+                (l/subst hs)
+                (l/simp)]
+             (:DoubleMeter)
+               [(l/simp [Meter? score-with measure nonempty? default-meter
+                         DoubleMeter-Meter-measure DoubleMeter-Meter-nonempty?])
+                (l/intro hs)
+                (l/subst hs)
+                (l/simp)])]})
+
+(l/defmutant cprotocol-bad-double-measure
+  "MUTANT: forgetting to multiply by 2 breaks the default-meter doubling theorem."
+  DoubleMeter-Meter-measure
+  {(*' 2 (count s)) (count s)}
+  {:noticed-by [cprotocol-empty-is-zero-and-default-doubles]})
+
+;; Live jank runtime conformance (qualified keys + defcprotocol + defrecord-style defcstruct)
+(println "cprotocol-live-exec:"
+         (let [q {:store/path "/a" :store/bytes 10 :other/bytes 99}
+               q2 (qstore-bump q 5)
+               p (PlainMeter [7])
+               d (DoubleMeter)]
+           (and (= (:store/path q2) "/a")
+                (= (:store/bytes q2) 15)
+                (= (:other/bytes q2) 99)
+                (qstore-same-path? q2 "/a")
+                (satisfies? Meter p)
+                (satisfies? Meter d)
+                (Meter? p)
+                (= (score-with p "") 0)
+                (= (score-with p "abc") 10)
+                (= (tag p "") "empty")
+                (= (tag p "hi") "hi")
+                (= (score-with d "abcd") 8)
+                (= (tag d "ab") "abab"))))
+
+(println "cprotocol-qualified-keys:" (:status (l/check! qualified-keys-distinct-and-preserved)))
+(println "cprotocol-meter-laws:" (:status (l/check! cprotocol-empty-is-zero-and-default-doubles)))
+(println "cprotocol-bad-double-mutant:" (:status (l/check! cprotocol-bad-double-measure)))

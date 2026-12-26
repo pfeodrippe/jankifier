@@ -133,19 +133,19 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
 
 (defn write-status!
   "What the node says of itself, for scripts to read. Without room for it the node goes on."
-  [id path status]
+  [disk observer id path status]
   (try
-    (durable/replace! path (pr-str status))
+    (durable/replace! disk path (pr-str status))
     (catch cpp/jank.runtime.object_ref e
-      (metrics/log-event! :warn id :status-not-written {:path path :error (ex-message e)})))
+      (metrics/emit-event! observer :warn id :status-not-written {:path path :error (ex-message e)})))
   nil)
 
 (defn maybe-start-rpc!
-  "Start the binary client RPC server iff `port > 0`, else return `nil`. With `files`, the
-  certificates of raft.links, its links are encrypted."
-  [port files]
+  "Start the binary client RPC server iff `port > 0`, else return `nil`. Uses `l` when
+  provided, otherwise creates a `raft.links/Links` handle from `files`."
+  [port l files]
   (if (> port 0)
-    (rpc/start-rpc-server! port (links/certificates! files))
+    (rpc/start-rpc-server! port (or l (links/certificates! files)))
     nil))
 
 (defn maybe-start-http!
@@ -195,7 +195,13 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
      :client-ca client-ca
      :snapshot-threshold (read-string (env-str "RAFT_SNAPSHOT_THRESHOLD" "512"))
      :status-file (env-str "RAFT_STATUS_FILE" (str "/tmp/raft-cli-" id ".status"))
-     :command-file (env-str "RAFT_CMD_FILE" "")}))
+     :command-file (env-str "RAFT_CMD_FILE" "")
+     :raft.io/disk durable/os-disk
+     :raft.io/observer metrics/stdout-observer
+     :raft.limits/max-room (cluster/max-room)
+     :raft.limits/max-log-bytes (cluster/max-log-bytes)
+     :raft.limits/long-file-bytes 16777216
+     :raft.limits/part-bytes (storage/part-bytes)}))
 
 (defn client-files
   "The certificates for links to clients: those that they show are signed by RAFT_TLS_CLIENT_CA,
@@ -208,22 +214,37 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
   "The node of `settings`, which goes on where it stopped."
   [settings]
   (let [{:keys [id addresses peers dir token cert key ca]} settings
-        store (storage/open! dir (core/restarted (core/new-state id peers)))
+        disk (or (:raft.io/disk settings) durable/os-disk)
+        observer (or (:raft.io/observer settings) metrics/stdout-observer)
+        max-log-bytes (or (:raft.limits/max-log-bytes settings) (cluster/max-log-bytes))
+        store (storage/open! dir (core/restarted (core/new-state id peers))
+                             {:raft.io/disk disk
+                              :raft.limits/long-file-bytes (:raft.limits/long-file-bytes settings)
+                              :raft.limits/part-bytes (:raft.limits/part-bytes settings)})
         mine {id (get addresses id)}
-        net (assoc (if (:tls? settings)
-                     (transport/tls-network mine {:cert cert :key key :ca ca :token token})
-                     (transport/tcp-network mine {:token token}))
-                   :addresses addresses)
+        net (if-let [injected (:net settings)]
+              (assoc injected :token token :addresses addresses)
+              (assoc (if (:tls? settings)
+                       (transport/tls-network mine {:cert cert :key key :ca ca :token token})
+                       (transport/tcp-network mine {:token token}))
+                     :addresses addresses))
         found (storage/state store)]
-    (metrics/log-event! :info id :node-start {:peers peers :term (:current-term found)
-                                              :commit (:commit-index found)})
+    (metrics/emit-event! observer :info id :node-start {:peers peers :term (:current-term found)
+                                                        :commit (:commit-index found)})
     {:settings settings
+     :raft.io/disk disk
+     :raft.io/observer observer
+     :raft.limits/max-log-bytes max-log-bytes
      :net net
      :store store
-     :server (server/new-server id peers net {:store store
-                                              :election-timeout (:election-timeout settings)})
+     :server (server/new-server id peers net
+                                {:store store
+                                 :election-timeout (:election-timeout settings)
+                                 :clock (:clock settings)
+                                 :raft.io/observer observer
+                                 :raft.limits/max-room (:raft.limits/max-room settings)})
      :rpc (rpc/new-rpc-state {:max-pending 1024})
-     :rpc-server (maybe-start-rpc! (:client-port settings) (client-files settings))
+     :rpc-server (maybe-start-rpc! (:client-port settings) (:raft.io/links settings) (client-files settings))
      :http-server (maybe-start-http! (:http-port settings))
      :noop-term (atom 0)
      :submitted (atom false)
@@ -233,16 +254,15 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
 
 (defn reload-certificates!
   "Take the certificates anew after a SIGHUP."
-  [node]
-  (let [{:keys [settings net rpc-server]} node
-        {:keys [id tls? cert key ca]} settings]
+  [{:keys [settings net rpc-server] :raft.io/keys [observer]}]
+  (let [{:keys [id tls? cert key ca]} settings]
     (when (and tls? (pos? (cpp/raft_reload_requested)))
       (cpp/raft_clear_reload_flag)
-      (metrics/log-event! :info id :tls-reload
-                          {:ok (transport/reload-tls! net cert key ca)
-                           :clients (if (some? rpc-server)
-                                      (links/reload-certificates! (:tls rpc-server) (client-files settings))
-                                      true)}))
+      (metrics/emit-event! observer :info id :tls-reload
+                           {:ok (transport/reload-tls! net cert key ca)
+                            :clients (if (some? rpc-server)
+                                       (links/reload-certificates! (:rpc/links rpc-server) (client-files settings))
+                                       true)}))
     nil))
 
 (defn handle-messages!
@@ -272,48 +292,46 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
 
 (defn submit-file!
   "Submit the commands of RAFT_CMD_FILE, once, if this node leads."
-  [node]
-  (let [{:keys [server submitted]} node
-        {:keys [id command-file]} (:settings node)]
+  [{:keys [server submitted settings] :raft.io/keys [disk observer]}]
+  (let [{:keys [id command-file]} settings]
     (when (and (not (deref submitted))
                (not (empty? command-file))
                (server/leader? server)
                (>= (:commit-index (deref (:state server))) 1)
-               (durable/file-exists? command-file))
-      (let [lines (remove str/blank? (str/split-lines (slurp command-file)))]
+               (durable/file-exists? disk command-file))
+      (let [lines (remove str/blank? (str/split-lines (durable/read-file disk command-file)))]
         (doseq [line lines]
           (when-not (server/submit! server (read-string line))
-            (metrics/log-event! :error id :refused {:bytes (count line)})))
-        (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state server))))})
+            (metrics/emit-event! observer :error id :refused {:bytes (count line)})))
+        (metrics/emit-event! observer :info id :submitted {:count (count lines) :log (count (:log (deref (:state server))))})
         (reset! submitted true)))
     nil))
 
 (defn shorten-log!
   "Take a snapshot when the log has grown by RAFT_SNAPSHOT_THRESHOLD entries since the last one,
   or by many bytes."
-  [node]
-  (let [{:keys [server settings store log-tried log-seen]} node
-        s (deref (:state server))
+  [{:keys [server settings store log-tried log-seen] :raft.io/keys [observer] :raft.limits/keys [max-log-bytes]}]
+  (let [s (deref (:state server))
         commit (:commit-index s)
         snapshot (:snapshot-index s)
         written (storage/written store)]
     (when (or (should-auto-compact? commit (max snapshot (deref log-tried)) (:snapshot-threshold settings))
-              (and (> commit snapshot) (> (-' written (deref log-seen)) (cluster/max-log-bytes))))
+              (and (> commit snapshot) (> (-' written (deref log-seen)) max-log-bytes)))
       (reset! log-tried commit)
       (reset! log-seen written)
       (server/compact! server commit)
       (when (= (:snapshot-index (deref (:state server))) snapshot)
-        (metrics/log-event! :error (:id s) :no-snapshot {:commit commit :log (count (:log s))})))
+        (metrics/emit-event! observer :error (:id s) :no-snapshot {:commit commit :log (count (:log s))})))
     nil))
 
-(defn show-status! [node]
-  (let [{:keys [server rpc]} node
-        {:keys [id status-file]} (:settings node)
+(defn show-status! [{:keys [server rpc settings] :raft.io/keys [disk observer]}]
+  (let [{:keys [id status-file]} settings
         s (deref (:state server))]
-    (write-status! id status-file {:id id :role (:role s) :term (:current-term s)
-                                   :commit (:commit-index s) :log-len (count (:log s))
-                                   :leader-hint (deref (:leader-hint rpc))
-                                   :kv (server/contents server) :committed (committed-pairs s)})))
+    (write-status! disk observer id status-file
+                   {:id id :role (:role s) :term (:current-term s)
+                    :commit (:commit-index s) :log-len (count (:log s))
+                    :leader-hint (deref (:leader-hint rpc))
+                    :kv (server/contents server) :committed (committed-pairs s)})))
 
 (defn step!
   "Do what there is to do now. It never waits."
@@ -348,14 +366,14 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
 
 (defn stop!
   "Close all links. What the node has is on its disk already."
-  [node]
-  (when (some? (:http-server node))
-    (http-obs/close-http-server! (:http-server node)))
-  (when (some? (:rpc-server node))
-    (rpc/close-rpc-server! (:rpc-server node)))
-  (transport/close-network! (:net node))
-  (metrics/log-event! :info (:id (:settings node)) :node-stop
-                      {:commit (:commit-index (deref (:state (:server node))))})
+  [{:keys [http-server rpc-server net settings server] :raft.io/keys [observer]}]
+  (when (some? http-server)
+    (http-obs/close-http-server! http-server))
+  (when (some? rpc-server)
+    (rpc/close-rpc-server! rpc-server))
+  (transport/close-network! net)
+  (metrics/emit-event! observer :info (:id settings) :node-stop
+                       {:commit (:commit-index (deref (:state server)))})
   nil)
 
 (defn stop?

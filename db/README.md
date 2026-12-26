@@ -158,6 +158,10 @@ The proofs are in [`proofs/db/proof`](proofs/db/proof), about the functions that
 | `shortening/what-is-forgotten-is-in-files` | Raft's log is shortened from time to time. What a node forgets of it is in the node's files by then, synced. |
 | `raft.proof.links/nobody-is-heard-before-their-certificate-is-checked` | On an encrypted link nothing is read, or sent, before OpenSSL says that the other side's certificate is right. |
 | `requests/a-node-hears-each-client` | A node that waits wakes up for each of its clients, on plain links and on encrypted ones. |
+| `requests/a-new-version-waits-for-the-next-question`, `earlier-read-ack-never-counts` | `requests/begin!` registers a `:read-index` wait with `:seq = (inc (deref (:read-seq rpc)))`, strictly newer than every read-check already sent, and `raft.rpc/add-read-ack` ignores every ack from an earlier `:seq` or different `:term`. |
+| `requests/behind-node-cannot-be-promoted-or-remove-peers` | Learners behind `:snapshot-index` never pass `peer-has-rows?` (never promoted or handed leadership before `db.copy` completes), leaders behind `:snapshot-index` never pass `has-all-rows?` (never remove peers while behind), and `node/has-rows-up-to` reports only `flushed` while behind. |
+| `copying/only-the-asked-peer-can-update-copy`, `stale-or-foreign-part-is-ignored`, `a-new-dir-is-never-the-current-one`, `copy-all-keeps-files-when-complete` | Copy replies are accepted only from the asked peer (`reply-for-copy?`), duplicate/reordered/foreign `:part` replies return `nil` without touching disk, `new-dir!` always allocates `(inc n)` instead of overwriting active rows, and `copy-all!` finishes by calling `keep-files!`. |
+| `client/a-timed-out-request-closes-the-link`, `hanging-up-clears-the-link`, `next-address-breaks-stale-and-self-hints`, `turn-to-hangs-up-and-advances-cursor`, `retry-classification-is-sound` | `db.client/ask-once!` always hangs up and clears `:link` when a request returns `nil` (preventing stale replies from corrupting subsequent requests), `turn-to!` advances its round-robin cursor past dead off-list or self-referential leader hints, and `moved?`/`same-node?` force a node switch on `nil`, `:not-leader`, `:unknown`, `:behind`, and `:too-new`. |
 | `opening/what-is-told-is-real`, `history/after-a-crash` | What was flushed is there after a power loss, whatever the disk did to the rest. |
 | `reading/…`, `merging/…`, `ranges/…` | A read gives the newest value at its version, in memory or in files, before and after a merge. |
 
@@ -169,24 +173,19 @@ What these rest on, besides Lean itself:
 
 What isn't proved, only tested:
 
-- That a leader counts for a read only the answers to a question that it asked after the read
-  came. Questions are numbered, and a read waits for the next one (`requests/begin!`). The
-  theorem on reads takes it as given.
-- That a copy begins in an empty directory with a number that the node never had before
-  (`db.copy/begin!`), and that `db.copy/handle!` gives each message to the functions that the
-  theorems on copies are about. The theorem on a node's life takes both as given.
-- That `db.backup/restore!` and `db.copy/copy-all!` call those functions one after the other: the
-  loop that asks for part after part, and the files that a restored node begins with.
-- `db.client`, the sockets, and that things go on: no theorem says that a call returns.
+- End-to-end `:read-check` transmission from `requests/check-leader!` through peer transport, and the full multi-step `db.backup/restore!` orchestration loop.
+- The outer `db.client/ask!` / `transact!` retry loops, the C++ POSIX/OpenSSL wrappers, and end-to-end liveness: no theorem says that a call returns.
+
+See [../PROOFS.md](../PROOFS.md) for the full proof methodology and living seam checklist.
 
 ## Tests
 
 - One file of proofs: `lein prove proofs/db/proof/cluster.jank '@check db.proof.cluster'`
 - All of them: `../jank2lean/tools/prove-all.sh --jobs 6`
-- Deterministic fault simulator (real nodes and `db.client` in one process, seeded virtual clock/network/disk): `lein compile-simulator`, then:
+- Deterministic fault simulator (real nodes and `db.client` in one process, zero `with-redefs`, strictly-typed `defcprotocol` `SimDbDisk`/`SimLinks`/`SimObserver`/`SimWire`, ~40× real time single-core / ~190× across 6 cores): `lein compile-simulator`, then:
   - `./target/db-simulator 1 200 5000` (200 seeded runs of 5 s simulated time each, checking strict serializability, convergence, and backup/restore at the end of every run)
   - `./target/db-simulator 42` (replay seed 42 aloud)
-  - `./target/db-simulator mistakes` and `./target/db-simulator mistake 1 1 300 5000` (verify planted database, consensus, and client bugs are caught)
+  - `./target/db-simulator mistakes` and `./target/db-simulator mistake 1 1 300 5000` (verify all 14 planted database, consensus, membership, and client bugs are caught)
 - Every node replaced by a new one while clients use them: `./tools/run-with-new-nodes.sh 60`
 - A backup is taken while clients write, and a new database begins with it, gets its other nodes,
   and has the same rows: `./tools/run-with-a-backup.sh 40 4`

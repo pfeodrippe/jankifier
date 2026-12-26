@@ -1,10 +1,11 @@
 (ns db.proof.copying
   "A node that copied the files of another one (db.copy) has what that one had in files."
   (:require [db.copy :as copy]
+            [db.disk :as db-disk]
             [db.engine :as engine]
             [db.file :as file]
             [db.proof.blocks]
-            [db.proof.disk :as disk :refer [Disk]]
+            [db.proof.disk :as disk :refer [DbDiskHandle Disk]]
             [db.proof.file :as pf]
             [db.proof.flushing :as flushing]
             [db.proof.history :as history]
@@ -27,7 +28,8 @@
 
 (l/defstruct-model NextPart [[:id :i64] [:at :i64]])
 (l/defstruct-model Copy
-  [[:from :i32] [:to :string] [:least :i64] [:of :string]
+  [[:copy/disk DbDiskHandle]
+   [:from :i32] [:to :string] [:least :i64] [:of :string]
    [:told :any]
    [:have [:map :i64 :i64]]
    [:asked-at :i64]])
@@ -109,14 +111,14 @@
                      [(l/exact (Or/inr [(by (l/simp [here none])) (by (l/simp [none]))]))]
                      [(l/rw [(its-text none)] :at there)
                       (l/exact (Or/inl [(by (l/simp [here]) l/omega) there]))])]])
-           (l/obtain [e is-then stay all] := (disk/writing-to w (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) bytes
+           (l/obtain [e is-then stay all] := (disk/writing-to w (:copy/disk copy) (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) bytes
                                                               (List/take have data) sound ready small))
            (l/have as-many (= (l/len (vec bytes)) (count bytes)) :by [(l/exact String/length-toList)])
            (l/have in-the-file (<= (+ have (l/len (vec bytes))) (l/len data))
              :by [(l/have parts (= (l/len (vec bytes)) (l/len (List/take (l/len (vec bytes)) (List/drop have data)))) :by [(l/rw [(<- part)])])
                   (l/simp :at parts)
                   l/omega])
-           (l/if [written (l/returns? w (durable/write-to! (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) bytes))]
+           (l/if [written (l/returns? w (durable/write-to! (:copy/disk copy) (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) bytes))]
              [(l/have now-there := (all written))
               (l/rw [part (<- List/take-add) as-many] :at now-there)
               (l/obtain [v after-it is _] := (l/returned written))
@@ -152,7 +154,7 @@
     (= (l/result w (copy/write-part! copy id bytes))
        (assoc copy :have (assoc (:have copy) id (+' (get (:have copy) id 0) (count bytes))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/if [written (l/returns? w (durable/write-to! (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) bytes))]
+   :proof [(l/if [written (l/returns? w (durable/write-to! (:copy/disk copy) (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) bytes))]
              [(l/obtain [v after-it is _] := (l/returned written))
               (l/simp [copy/write-part! is])]
              [(l/obtain [thrown after-it is] := (l/threw written))
@@ -228,7 +230,7 @@
               (l/obtain [bytes is] := (l/gave taken))
               (l/simp [is] :at text-is)
               (l/have as-long := (bytes/count-of-a-frame (bin/body-bytes (engine/told state)) (And/right (And/right saved))))
-              (l/obtain [e is-then stay either all] := (disk/replacing w (engine/files-path (:to copy)) (flushing/files-text state) _
+              (l/obtain [e is-then stay either all] := (disk/replacing w (:copy/disk copy) (engine/files-path (:to copy)) (flushing/files-text state) _
                                                                        sound files its-parent
                                                                        (by (l/simp :only [flushing/files-text]) (l/have fits := (And/right (And/right saved))) l/omega)))
               (l/simp [copy/keep-files! says is text-is] :at back)
@@ -254,13 +256,12 @@
 ;; ---------------------------------------------------------------------------
 
 (l/defschema copy/part-size [] :i64)
-(l/defschema file/read-part! [[path :string] [at :i64] [n :i64]] :string)
 (l/defschema copy/part-of! [[engine Engine] [of :string] [id :i64] [at :i64]] :string)
 
 (l/defprop has-a-file-with?
   "Whether the file `id` counts for the engine in the directory `of`, and has `data`."
   [[w :world] [engine Engine] [of :string] [id :i64] [data [:vec :char]]]
-  (and (= of (:dir engine))
+  (and (= of (:engine/dir engine))
        (disk/on-disk? (l/deref-in w disk/disk) (engine/run-path of id) [(l/some-val data)])
        (l/exists [run :in (:runs (l/deref-in w (:state engine)))] (= id (:id run)))))
 
@@ -303,16 +304,22 @@
            (<= (count (l/result w (copy/part-of! engine of id at))) 262144))))
   {:proof [(l/obtain [_ _ _ _ _ _ each _] := right)
            (l/obtain [files _] := (each (l/deref-in w (:state engine)) (by (l/simp))))
-           (l/if [counts (and (= of (:dir engine)) (l/exists [run :in (:runs (l/deref-in w (:state engine)))] (= id (:id run))))]
-             [(l/have sent (= (l/result w (copy/part-of! engine of id at))
-                              (l/result w (disk/read-part (engine/run-path of id) at (l/int 262144))))
-                :by [(l/simp [copy/part-of! file/read-part! copy/part-size]) (l/simp :at counts) l/grind])
+           (l/if [counts (and (= of (:engine/dir engine)) (l/exists [run :in (:runs (l/deref-in w (:state engine)))] (= id (:id run))))]
+             [(l/have lim-eq (= (l/int (l/nat (min (copy/part-size) (max 1 (:db.limits/copy-part-size engine)))))
+                                (min (copy/part-size) (max 1 (:db.limits/copy-part-size engine))))
+                :by [(l/simp [copy/part-size]) l/omega])
+              (l/have lim-le (<= (l/nat (min (copy/part-size) (max 1 (:db.limits/copy-part-size engine)))) 262144)
+                :by [(l/simp [copy/part-size]) l/omega])
+              (l/have sent (= (l/result w (copy/part-of! engine of id at))
+                              (l/result w (disk/read-part (engine/run-path of id) at (l/int (l/nat (min (copy/part-size) (max 1 (:db.limits/copy-part-size engine))))))))
+                :by [(l/rw [lim-eq]) (l/simp [copy/part-of! file/read-part! db-disk/read-part! db-disk/OsDbDisk-DbDisk-read-part!]) (l/simp :at counts) l/grind])
               (l/obtain [its-dir [run in its-id]] := counts)
               (l/obtain [[data kept _] _] := (files run in))
               (l/rw [(<- its-id) (<- its-dir)] :at kept)
               (l/have has := (disk/reads-what-it-has _ _ data (disk/what-is-on-the-disk-is-here _ _ _ kept)))
               (l/rw [sent])
-              (l/exact [data [its-dir kept [run in its-id]] (a-read-gives-a-piece w _ data at 262144 has)])]
+              (l/obtain [p-eq p-le] := (a-read-gives-a-piece w _ data at (l/nat (min (copy/part-size) (max 1 (:db.limits/copy-part-size engine)))) has))
+              (l/exact [data [its-dir kept [run in its-id]] p-eq (by l/omega)])]
              [(l/have nothing (= (l/result w (copy/part-of! engine of id at)) "") :by [(l/simp [copy/part-of!]) (l/simp :at counts) l/grind])
               (l/exact (lean/absurd nothing some))])]})
 
@@ -360,8 +367,8 @@
   [[copy Copy] [e Engine] [state State]] Copy
   (assoc copy
          :told (engine/told state)
-         :of (:dir e)
-         :have (if (= (:dir e) (:of copy)) (:have copy) {})))
+         :of (:engine/dir e)
+         :have (if (= (:engine/dir e) (:of copy)) (:have copy) {})))
 
 (l/deflemma when-it-tells-its-files
   [[v :world] [w :world] [e Engine] [least :i64] [reply Reply] [copy Copy] [next Copy]]
@@ -411,7 +418,7 @@
                  (and (<= t now) (= (engines t) (l/some-val e)) (has-a-file-with? (worlds t) e (:of copy) id (text id))))))
        (or (= (:told copy) nil)
            (l/exists [t :nat e Engine]
-             (and (<= t now) (= (engines t) (l/some-val e)) (= (:of copy) (:dir e))
+             (and (<= t now) (= (engines t) (l/some-val e)) (= (:of copy) (:engine/dir e))
                   (<= (l/int (:least copy)) (l/int (:flushed (l/deref-in (worlds t) (:state e)))))
                   (= (:told copy) (engine/told (l/deref-in (worlds t) (:state e)))))))))
 
@@ -513,7 +520,7 @@
              [(l/obtain [sound its-dir its-parent files parts] := right)
               (l/rw [after-it is])
               (l/refine [sound its-dir its-parent files ?_])
-              (l/if [same-dir (= (:dir e) (:of copy))]
+              (l/if [same-dir (= (:engine/dir e) (:of copy))]
                 [(l/simp :only [with-those-files same-dir])
                  (l/exact parts)]
                 [(l/simp [with-those-files same-dir])
@@ -521,7 +528,7 @@
                  (l/exact [0 (by (l/simp)) (Or/inl l/rfl)])])]
              [(l/rw [is])
               (l/refine [?_ (Or/inr [t e before runs l/rfl enough l/rfl])])
-              (l/if [same-dir (= (:dir e) (:of copy))]
+              (l/if [same-dir (= (:engine/dir e) (:of copy))]
                 [(l/simp :only [with-those-files same-dir])
                  (l/exact each)]
                 [(l/simp [with-those-files same-dir])])]]
@@ -616,7 +623,7 @@
             before (<= t now)
             runs (= (engines t) (l/some-val e))
             engine-ok (flushing/right? (worlds t) e written saved)
-            its-dir (= (:of copy) (:dir e))
+            its-dir (= (:of copy) (:engine/dir e))
             says (tells-of? copy (l/deref-in (worlds t) (:state e)))
             none (= (copy/next-part copy) nil)
             each (l/forall [id :i64]
@@ -672,7 +679,7 @@
 (l/defmutant a-part-takes-the-place-of-the-one-before
   "Of each file only the last part is there."
   copy/write-part!
-  {(pos? have) false}
+  {(pos? n) false}
   {:noticed-by [a-part-more]})
 
 (l/defmutant the-index-is-not-asked-for
@@ -696,7 +703,7 @@
 (l/defmutant any-file-is-sent
   "Also one that was written in part, or that isn't one of those that count."
   copy/part-of!
-  {(some (fn [run] (= id (:id run))) (:runs (deref (:state engine)))) true}
+  {(some (fn [run] (= id (:id run))) (:runs (deref state))) true}
   {:noticed-by [only-true-parts-are-sent]})
 
 (l/defmutant older-files-are-taken
@@ -704,3 +711,119 @@
   copy/with-files
   {(>= (:flushed told) (:least copy)) true}
   {:noticed-by [one-message-more]})
+
+;; ---------------------------------------------------------------------------
+;; Directory isolation, reply/question guards, and the copy-all! loop
+;; ---------------------------------------------------------------------------
+
+(defn delete-dir-model
+  "Model of `db_delete_dir`: deletes a scratch directory and returns 0."
+  [path]
+  (let [d (deref disk/disk)]
+    (reset! disk/disk (disk/later d))
+    0))
+(l/defschema delete-dir-model [[path :string]] :i64)
+(l/defcpp-model "db_delete_dir" delete-dir-model)
+
+(l/defstruct-model PeerReplyMsg
+  [[:from :i32]])
+
+(l/defschema copy/rows-dir [[dir :string] [number :i64]] :string)
+(l/defschema copy/number-path [[dir :string]] :string)
+(l/defschema copy/rows? [[d DbDiskHandle] [dir :string]] :bool)
+(l/defschema copy/save-number! [[d DbDiskHandle] [dir :string] [number :i64]] :nil)
+(l/defschema copy/number! [[d DbDiskHandle] [dir :string]] :any)
+(l/defschema copy/next-dir-number [[n :i64]] :i64)
+(l/defschema copy/new-dir! [[d DbDiskHandle] [dir :string]] :string)
+(l/defschema copy/reply-for-copy? [[copy [:maybe Copy]] [msg PeerReplyMsg]] :bool)
+(l/defschema copy/copy-all! [[copy Copy] [ask! [:fn Question Reply]]] :nil)
+(l/defrecursion-fuel db.copy/copy-all! 64)
+
+(l/defthm only-the-asked-peer-can-update-copy
+  "`handle!` dispatches replies only when a copy is active (`copy` is non-nil) and the
+  sender matches `(:from copy)`; replies from any other peer or with no active copy are
+  rejected."
+  [[copy Copy] [msg PeerReplyMsg]]
+  (and (= (copy/reply-for-copy? nil msg) false)
+       (l/=> (not= (:from msg) (:from copy))
+             (= (copy/reply-for-copy? (l/some-val copy) msg) false))
+       (l/=> (= (:from msg) (:from copy))
+             (= (copy/reply-for-copy? (l/some-val copy) msg) true)))
+  {:proof [(l/refine
+             [(by (l/simp [copy/reply-for-copy?]))
+              (by (l/intro diff) (l/simp [copy/reply-for-copy? diff]))
+              (by (l/intro same) (l/simp [copy/reply-for-copy? same]))])]})
+
+(l/defthm stale-or-foreign-part-is-ignored
+  "A `:part` reply from another directory or for anything other than `(next-part copy)`
+  (duplicate, reordered, or stale) is rejected with nil and leaves the disk untouched."
+  [[w :world] [copy Copy] [of :string] [id :i64] [at :i64] [bytes :string]]
+  (l/given [wrong (or (not= (:of copy) of)
+                      (not= (copy/next-part copy) (l/some-val {:id id :at at})))]
+    (and (= (l/result w (copy/with-reply! copy {:say :part :of of :id id :at at :bytes bytes})) nil)
+         (= (l/after w (copy/with-reply! copy {:say :part :of of :id id :at at :bytes bytes})) w)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/rcases wrong [diff-dir diff-part])
+           [(l/simp [copy/with-reply! copy/with-part! diff-dir])]
+           [(l/if [same-dir (= (:of copy) of)]
+              [(l/simp [copy/with-reply! copy/with-part! same-dir diff-part])]
+              [(l/simp [copy/with-reply! copy/with-part! same-dir])])]]})
+
+(l/defthm a-new-dir-is-never-the-current-one
+  "When `new-dir!` returns, the destination directory it creates uses `(next-dir-number n) = (inc n)`
+  — strictly above the node's active directory number, never overwriting live rows."
+  [[w :world] [d DbDiskHandle] [dir :string] [n :i64]]
+  (l/given [cur (= (l/result w (copy/number! d dir)) n)
+            back (l/returns? w (copy/new-dir! d dir))]
+    (and (= (copy/next-dir-number n) (inc n))
+         (= (l/result w (copy/new-dir! d dir))
+            (copy/rows-dir dir (inc n)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/refine [(by (l/simp [copy/next-dir-number])) ?_])
+           (l/if [got-num (l/returns? w (copy/number! d dir))]
+             [(l/obtain [v w1 is1 _] := (l/returned got-num))
+              (l/simp [is1] :at cur)
+              (l/subst cur)
+              (l/if [got-mk (l/returns? (l/after w1 (db-disk/delete-dir! d (copy/rows-dir dir (inc n))))
+                                        (durable/make-dir! d (copy/rows-dir dir (inc n))))]
+                [(l/obtain [_ w3 is3 _] := (l/returned got-mk))
+                 (l/simp [copy/new-dir! copy/next-dir-number is1 is3])]
+                [(l/obtain [_ _ is3] := (l/threw got-mk))
+                 (l/simp [copy/new-dir! copy/next-dir-number is1 is3] :at back)])]
+             [(l/obtain [_ _ is1] := (l/threw got-num))
+              (l/simp [copy/new-dir! is1] :at back)])]})
+
+(l/defthm copy-all-keeps-files-when-complete
+  "When nothing remains to ask (`(copy/question copy) = nil`), `copy-all!` calls `keep-files!`
+  and leaves a valid, openable database directory with the exact copied rows."
+  [[w :world] [copy Copy] [ask! [:fn Question Reply]] [text [:fn :i64 [:vec :char]]]
+   [state State] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [right (right-so-far? (l/deref-in w disk/disk) copy text)
+            says (tells-of? copy state)
+            good (good-files? state written text)
+            done (= (copy/question copy) nil)
+            back (l/returns? w (copy/copy-all! copy ask!))]
+    (opening/left-behind? (l/deref-in (l/after w (copy/copy-all! copy ask!)) disk/disk) (:to copy) written [state]))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [_ no-part] := (nothing-to-ask copy done))
+           (l/simp [copy/copy-all! done] :at back)
+           (l/simp [copy/copy-all! done])
+           (l/exact (files-that-count w copy text state written right says good no-part back))]})
+
+(l/defmutant foreign-peer-reply-accepted
+  "Accepting copy replies from a peer other than `(:from copy)` lets another node corrupt the copy."
+  copy/reply-for-copy?
+  {(= (:from msg) (:from copy)) true}
+  {:noticed-by [only-the-asked-peer-can-update-copy]})
+
+(l/defmutant new-dir-overwrites-current
+  "Using the current directory number instead of `(inc n)` would destroy the node's active rows."
+  copy/next-dir-number
+  {(inc n) n}
+  {:noticed-by [a-new-dir-is-never-the-current-one]})
+
+(l/defmutant copy-all-skips-keep-files
+  "Finishing `copy-all!` without writing `files` leaves a directory no node can open."
+  copy/copy-all!
+  {(keep-files! copy) nil}
+  {:noticed-by [copy-all-keeps-files-when-complete]})

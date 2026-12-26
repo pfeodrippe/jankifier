@@ -6,9 +6,11 @@ the project and how to use it. [README.md](README.md) is the author's own.
 Jankifier is a small library for [jank](https://jank-lang.org) which lets you
 write more jank and less C++:
 
-- `jankifier.core`: macros which define C++ structs and functions from jank
-  (`defcstruct`, `defcstructs`, `defcfn`), and which let C++ interop use their
-  jank names (`cpp-type`, `cpp-cast`, `cpp-fn`).
+- `jankifier.core`: macros which define C++ protocols, structs, and functions
+  from jank (`defcprotocol`, `defcstruct`, `defcstructs`, `defcfn`), and which
+  let C++ interop use their jank names (`cpp-type`, `cpp-cast`, `cpp-fn`).
+- [PROOFS.md](PROOFS.md): engineering handbook for writing Lean 4 proofs over
+  real jank programs with `jank2lean` and deterministic simulation.
 - `jankifier.nrepl`: a development-only plugin for jank's nREPL server, which
   adds the ops CIDER (and other cider-nrepl clients) use for completion, docs
   and running tests.
@@ -23,6 +25,7 @@ hooks for its macros.
 - [Installing](#installing)
 - [A first example](#a-first-example)
 - [Types](#types)
+- [defcprotocol](#defcprotocol)
 - [defcstruct](#defcstruct)
 - [defcstructs](#defcstructs)
 - [defcfn](#defcfn)
@@ -96,6 +99,8 @@ The macros take types as data:
 | `:u8` `:u16` `:u32` `:u64` | `uint8_t` … `uint64_t` |
 | `:f32` `:f64` | `float` `double` |
 | `:isize` `:usize` | `ptrdiff_t` `size_t` |
+| `:string` | `std::string_view` / binary-safe zero-copy jank string |
+| `[:fn ret [arg ...]]` | C++ function pointer `ret (*)(arg...)` |
 | `Vec2`, a symbol naming a `defcstruct` | its C++ name, e.g. `my::app::Vec2` |
 | a string or another symbol, e.g. `"ecs_iter_t"` | that C++ type, as written |
 | `[:* t]` | a pointer to `t` |
@@ -112,6 +117,39 @@ and `(cpp/= (.-x p) 1.0)` writes it.
 Names are turned into C++ ones by replacing `-` with `_`, so `max-mp` is
 `max_mp`. Names which aren't valid C++ identifiers (`alive?`) or are C++
 keywords (`new`) are errors.
+
+## defcprotocol
+
+```clojure
+(defcprotocol Disk
+  "Strictly-typed durable file operations."
+  (file-exists? :bool   [[this Disk] [path :string]])
+  (write-to!    :void   [[this Disk] [path :string] [add? :bool] [data :string]])
+  (read-file    :string [[this Disk] [path :string]]))
+```
+
+Defines a strictly-typed C++ protocol with runtime-checked vtable dispatch
+(`Disk?` predicate + one dispatch function per method) and zero `object_ref`
+untyped defaults. Any `defcstruct` can implement one or more protocols inline
+using Clojure `defrecord`-style blocks (no `fn` keyword inside protocol blocks):
+
+```clojure
+(defcstruct OsDisk
+  "POSIX implementation of Disk."
+  []
+  Disk
+  (file-exists? :bool [[this OsDisk] [path :string]]
+    (os-file-exists? path))
+  (write-to! :void [[this OsDisk] [path :string] [add? :bool] [data :string]]
+    (write-os-file! path add? data))
+  (read-file :string [[this OsDisk] [path :string]]
+    (bin/read-file path)))
+```
+
+`defcstruct` instances implementing protocols store an uncollectable static
+vtable descriptor alongside GC-managed fields, enabling zero-`with-redefs`
+explicit I/O injection across production code, deterministic simulators, and
+`jank2lean` proofs (`l/model-cprotocols!`).
 
 ## defcstruct
 
@@ -207,6 +245,39 @@ Default, `:const` and `:var` values are numbers, booleans, strings or nil.
 
 The var `Name` keeps the struct's description in its metadata, under
 `:jankifier/struct`, which is how other macros resolve `Name` to its C++ name.
+
+## defcprotocol
+
+```clojure
+(defcprotocol Disk
+  "Strictly-typed durable file operations."
+  (file-exists? :bool   [[this Disk] [path :string]])
+  (write-to!    :void   [[this Disk] [path :string] [add? :bool] [data :string]])
+  (read-file    :string [[this Disk] [path :string]]))
+```
+
+Defines a strictly-typed C++ protocol with runtime-checked vtable dispatch
+(`Disk?` predicate + one dispatch function per method) and zero `object_ref`
+untyped defaults. Any `defcstruct` can implement one or more protocols inline
+using Clojure `defrecord`-style blocks (no `fn` keyword inside protocol blocks):
+
+```clojure
+(defcstruct OsDisk
+  "POSIX implementation of Disk."
+  []
+  Disk
+  (file-exists? :bool [[this OsDisk] [path :string]]
+    (os-file-exists? path))
+  (write-to! :void [[this OsDisk] [path :string] [add? :bool] [data :string]]
+    (write-os-file! path add? data))
+  (read-file :string [[this OsDisk] [path :string]]
+    (bin/read-file path)))
+```
+
+`defcstruct` instances implementing protocols store an uncollectable static
+vtable descriptor alongside GC-managed fields, enabling zero-`with-redefs`
+explicit I/O injection across production code, deterministic simulators, and
+`jank2lean` proofs (`l/model-cprotocols!`).
 
 ## defcstructs
 

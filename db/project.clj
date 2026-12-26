@@ -7,7 +7,7 @@
   :middleware [leiningen.jank/middleware]
   :build-dependencies [[org.jank-lang.commons/jank-build "2026.10-1"]]
   ;; raft, the project next to this one, keeps the nodes the same.
-  :source-paths ["src" "../raft/src"]
+  :source-paths ["src" "../raft/src" "../src"]
   :main db-main
   :jank {:optimization-level 0
          :static? false}

@@ -1,0 +1,184 @@
+(ns db.proof.client
+  "Proofs about the database client (`db.client`):
+  1. When a request gets no reply (`wait-for-reply!` returns nil), `ask-once!` ALWAYS hangs up
+     and clears `:link` so a late reply on the timed-out socket can never be mistaken for the
+     reply to the next request.
+  2. `hang-up!` always closes any open link via `raft.links/close!` and resets `:link` to nil.
+  3. `next-address` and `turn-to!` always break self-redirects and off-list dead leader hints
+     via the round-robin cursor, preventing client livelock.
+  4. `moved?` and `same-node?` force a node switch (and hang-up) on nil replies and on
+     `:not-leader`, `:unknown`, `:behind`, and `:too-new`."
+  (:require [db.client :as client]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.core :as lean]
+            [lean.option :as Option]
+            [raft.bin :as bin]
+            [raft.guests :as guests]
+            [raft.links :as links]
+            [raft.proof.link-schemas :as link-schemas :refer [LinksHandle]]
+            [raft.proof.links :as link-proofs]
+            [raft.proof.peer-links :as plain]
+            [raft.proof.tls-links :as encrypted]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]))
+
+(l/defstruct-model ClientConn
+  [[:addresses [:vec [:pair :string :i32]]]
+   [:token [:maybe :string]]
+   [:timeout :i64]
+   [:client/links LinksHandle]
+   [:name :string]
+   [:request [:atom :i64]]
+   [:to [:atom [:pair :string :i32]]]
+   [:round [:atom :i64]]
+   [:link [:atom [:maybe :i32]]]
+   [:last-reply [:atom :any]]])
+
+(l/defstruct-model ClientReply
+  [[:ok :bool]
+   [:error :keyword]])
+
+(l/defschema client/hang-up! [[conn ClientConn]] :nil)
+(l/defschema client/next-address
+  [[all [:vec [:pair :string :i32]]]
+   [now [:pair :string :i32]]
+   [round :i64]
+   [address [:maybe [:pair :string :i32]]]]
+  [:pair :string :i32])
+(l/defschema client/turn-to! [[conn ClientConn] [address [:maybe [:pair :string :i32]]]] :nil)
+(l/defschema client/link! [[conn ClientConn]] [:maybe :i32])
+(l/defschema client/reply! [[l LinksHandle] [link :i32] [deadline :i64]] :any)
+(l/defrecursion-fuel db.client/reply! 64)
+(l/defschema client/wait-for-reply! [[conn ClientConn] [request :any]] :any)
+(l/defschema client/ask-once! [[conn ClientConn] [request :any]] :any)
+(l/defschema client/moved? [[reply [:maybe ClientReply]]] :bool)
+(l/defschema client/same-node? [[reply [:maybe ClientReply]]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; Stale-link safety: hang-up! and ask-once!
+;; ---------------------------------------------------------------------------
+
+(l/defthm hanging-up-clears-the-link
+  "After `hang-up!`, `:link` is always nil (plain or encrypted links), whether or not a
+  socket was previously open."
+  [[w :world] [conn ClientConn]]
+  (= (l/deref-in (l/after w (client/hang-up! conn)) (:link conn)) nil)
+  {:proof [(l/rcases (Option/nothing-or-something (l/deref-in w (:link conn))) [closed [fd open]])
+           [(l/simp [client/hang-up! closed]) l/grind]
+           [(l/simp [client/hang-up! open]) l/grind]]})
+
+(l/defthm a-timed-out-request-closes-the-link
+  "Whenever `ask-once!` returns nil (timeout or failed link), it hangs up and clears `:link`
+  to nil so no late reply on the old socket can ever be read for a later request."
+  [[w :world] [conn ClientConn] [request :any]]
+  (l/given [back (l/returns? w (client/ask-once! conn request))
+            no-reply (= (l/result w (client/ask-once! conn request)) nil)]
+    (= (l/deref-in (l/after w (client/ask-once! conn request)) (:link conn)) nil))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [got (l/returns? w (client/wait-for-reply! conn request))]
+             [(l/obtain [v after-it is _] := (l/returned got))
+              (l/if [was-nil (= (l/result w (client/wait-for-reply! conn request)) nil)]
+                [(l/simp [is] :at was-nil)
+                 (l/subst was-nil)
+                 (l/rcases (Option/nothing-or-something (l/deref-in after-it (:link conn))) [closed [fd open]])
+                 [(l/simp [client/ask-once! is client/hang-up! closed]) l/grind]
+                 [(l/simp [client/ask-once! is client/hang-up! open]) l/grind]]
+                [(l/simp [is] :at was-nil)
+                 (l/simp [client/ask-once! is was-nil] :at no-reply)])]
+             [(l/obtain [thrown after-it is] := (l/threw got))
+              (l/simp [client/ask-once! is] :at back)])]})
+
+;; ---------------------------------------------------------------------------
+;; Redirect & round-robin progress: next-address and turn-to!
+;; ---------------------------------------------------------------------------
+
+(l/deflemma closing-a-link-keeps-round
+  [[w :world] [l LinksHandle] [fd :i32] [r [:atom :i64]]]
+  (and (l/iff (l/in-world? (l/after w (links/close! l fd)) r) (l/in-world? w r))
+       (= (l/deref-in (l/after w (links/close! l fd)) r) (l/deref-in w r)))
+  {:proof [(l/cases l
+             (:PlainLinks)
+               [(l/simp [links/close! links/PlainLinks-Links-close! tcp/close! tcp/drop-link!
+                         guests/known! plain/close-model])]
+             (:TlsLinks ctx-id)
+               [(l/simp [links/close! links/TlsLinks-Links-close! tls/close!
+                         tls/should-free-ssl? guests/known! encrypted/close-model])
+                l/grind])]})
+
+(l/defthm next-address-breaks-stale-and-self-hints
+  "When the suggested leader is nil or repeats the current node, `next-address` selects from
+  `all` using the round-robin cursor; otherwise it follows the distinct leader hint."
+  [[all [:vec [:pair :string :i32]]] [now [:pair :string :i32]] [round :i64]
+   [hint [:pair :string :i32]]]
+  (and (= (client/next-address all now round nil)
+          (nth all (l/nat (mod round (count all)))))
+       (= (client/next-address all now round (l/some-val now))
+          (nth all (l/nat (mod round (count all)))))
+       (l/=> (not= hint now)
+             (= (client/next-address all now round (l/some-val hint)) hint)))
+  {:proof [(l/refine
+             [(by (l/simp [client/next-address]))
+              (by (l/simp [client/next-address]))
+              (by (l/intro diff) (l/simp [client/next-address diff]))])]})
+
+(l/defthm turn-to-hangs-up-and-advances-cursor
+  "Switching targets always closes the current link (`:link` becomes nil). When `address` is
+  nil (e.g., after an off-list dead leader failed to connect), `:round` strictly advances
+  instead of resetting back to the first address."
+  [[w :world] [conn ClientConn] [address [:maybe [:pair :string :i32]]]]
+  (l/given [round-live (l/in-world? w (:round conn))]
+    (and (= (l/deref-in (l/after w (client/turn-to! conn address)) (:link conn)) nil)
+         (l/=> (= address nil)
+               (= (l/deref-in (l/after w (client/turn-to! conn address)) (:round conn))
+                  (inc (l/deref-in w (:round conn)))))))
+  {:proof [(l/rcases (Option/nothing-or-something (l/deref-in w (:link conn))) [closed [fd open]])
+           [(l/refine
+              [(by (l/simp [client/turn-to! client/hang-up! closed]) l/grind)
+               (by (l/intro is-nil)
+                   (l/simp [client/turn-to! client/hang-up! closed is-nil]) l/grind)])]
+           [(l/have keep := (closing-a-link-keeps-round w (:client/links conn) fd (:round conn)))
+            (l/refine
+              [(by (l/simp [client/turn-to! client/hang-up! open]) l/grind)
+               (by (l/intro is-nil)
+                   (l/simp [client/turn-to! client/hang-up! open is-nil keep]) l/grind)])]]})
+
+;; ---------------------------------------------------------------------------
+;; Retry classification: moved? and same-node?
+;; ---------------------------------------------------------------------------
+
+(l/defthm retry-classification-is-sound
+  "A nil reply or a node-switching error (:not-leader, :unknown, :behind, :too-new) always
+  retries on another node (`moved?` = true, `same-node?` = false); transient backpressure
+  (:overloaded, :not-yet) retries on the same node (`moved?` = true, `same-node?` = true)."
+  []
+  (and (= (client/moved? nil) true)
+       (= (client/same-node? nil) false)
+       (l/forall [err :in [:not-leader :unknown :behind :too-new]]
+         (and (= (client/moved? (l/some-val {:ok false :error err})) true)
+              (= (client/same-node? (l/some-val {:ok false :error err})) false)))
+       (l/forall [err :in [:overloaded :not-yet]]
+         (and (= (client/moved? (l/some-val {:ok false :error err})) true)
+              (= (client/same-node? (l/some-val {:ok false :error err})) true))))
+  {:proof [(l/simp [client/moved? client/same-node?])]})
+
+;; ---------------------------------------------------------------------------
+;; Non-vacuity mutants (each must be caught by our theorems above)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant client-keeps-timed-out-link
+  "Leaving `:link` open after a nil reply lets a late reply corrupt the next request."
+  client/ask-once!
+  {(when (nil? reply) (hang-up! conn)) nil}
+  {:noticed-by [a-timed-out-request-closes-the-link]})
+
+(l/defmutant hang-up-leaves-link
+  "Closing without clearing `:link` leaves a stale socket reference."
+  client/hang-up!
+  {(reset! link nil) nil}
+  {:noticed-by [hanging-up-clears-the-link]})
+
+(l/defmutant next-address-follows-self-hint
+  "Following a self-redirect hint loops forever on the same node."
+  client/next-address
+  {(not= a now) true}
+  {:noticed-by [next-address-breaks-stale-and-self-hints]})

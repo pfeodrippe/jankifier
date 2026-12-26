@@ -26,22 +26,21 @@
             [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.guests :as guests]
+            [raft.links :as links]
             [raft.metrics :as metrics]
             [raft.ops :as ops]
             [raft.rpc :as rpc]
-            [raft.server :as server]
-            [raft.links :as links]
-            [raft.tcp :as tcp]))
+            [raft.server :as server]))
 
 (defn listen!
-  "The links to clients, which come to `port`, and are encrypted if there are certificates `tls`
-  (raft.links/certificates!). `:commits` are the ones that wait."
-  [port tls]
-  (let [listener (tcp/listen! port)]
+  "The links to clients, which come to `port`, over the `raft.links/Links` handle `l`.
+  `:commits` are the ones that wait."
+  [port l]
+  (let [listener (links/listen! l port)]
     (when (neg? listener)
       (throw (ex-info (str "db: can't listen on the port " port) {:port port :error listener})))
     {:listener listener
-     :tls tls
+     :req/links l
      :clients (atom [])
      :new (atom [])
      :commits (atom [])}))
@@ -67,8 +66,10 @@
 (defn not-leader
   "Says who the leader is, as far as this node knows: the host and the port for clients."
   [node]
-  (let [[host _ port] (get (:nodes node) (deref (:leader-hint (:rpc node))))]
-    (assoc (failed :not-leader) :leader (when (some? host) [host port]))))
+  (let [entry (get (:nodes node) (deref (:leader-hint (:rpc node))))]
+    (if (some? entry)
+      (assoc (failed :not-leader) :leader [(first entry) (nth entry 2)])
+      (assoc (failed :not-leader) :leader nil))))
 
 (defn leader? [node]
   (server/leader? (:server node)))
@@ -234,44 +235,59 @@
     {:ok true :nodes (:peers state)}
     (failed :not-yet)))
 
+(defn has-all-rows?
+  "Whether this node has all database rows up to its Raft snapshot (not behind)."
+  [state engine]
+  (>= (engine/applied engine) (:snapshot-index state)))
+
+(defn peer-has-rows?
+  "Whether peer `id` has reported having all database rows up to `state`'s snapshot."
+  [state peer-applied id]
+  (>= (get peer-applied id 0) (:snapshot-index state)))
+
 (defn add-node!
   "Have the node `id` belong to the database. It gets all data before it gets a vote: until
   then the reply is :not-yet."
-  [node id]
-  (let [server (:server node)
-        state (deref (:state server))]
+  [{:keys [server nodes peer-applied] :raft.io/keys [observer] :as node} id]
+  (let [state (deref (:state server))]
     (cond
       (not (leader? node)) (not-leader node)
-      (nil? (get (:nodes node) id)) (failed :unknown-node)
+      (nil? (get nodes id)) (failed :unknown-node)
       (core/member? (:peers state) id) (nodes-reply state)
       :else (do
               (server/add-learner! server id)
-              (when (server/promote-learner! server id)
-                (metrics/log-event! :info (:id server) :adds {:id id}))
+              (when (and (peer-has-rows? state (deref peer-applied) id)
+                         (server/promote-learner! server id))
+                (metrics/emit-event! observer :info (:id server) :adds {:id id}))
               (failed :not-yet)))))
 
 (defn hand-over!
-  "Have another node lead, one that has the whole log."
-  [server]
-  (let [state (deref (:state server))]
-    (when-let [next (first (filter (fn [p] (ops/can-transfer-leadership? state p)) (:peers state)))]
+  "Have another node lead, one that has the whole log and all database rows."
+  [server peer-applied]
+  (let [state (deref (:state server))
+        pa (deref peer-applied)]
+    (when-let [next (first (filter (fn [p]
+                                     (and (ops/can-transfer-leadership? state p)
+                                          (peer-has-rows? state pa p)))
+                                   (:peers state)))]
       (server/transfer-leadership! server next))
     nil))
 
 (defn remove-node!
-  "Have the node `id` no longer belong to the database. A leader first has another one lead."
-  [node id]
-  (let [server (:server node)
-        state (deref (:state server))]
+  "Have the node `id` no longer belong to the database. A leader first has another one lead,
+  and refuses to remove a node while the leader itself is still copying rows."
+  [{:keys [server engine peer-applied] :raft.io/keys [observer] :as node} id]
+  (let [state (deref (:state server))]
     (cond
       (not (leader? node)) (not-leader node)
       (not (core/member? (:peers state) id)) (nodes-reply state)
       (= [id] (:peers state)) (failed :last-node)
+      (not (has-all-rows? state (deref engine))) (failed :not-yet)
       :else (do
               (if (= id (:id state))
-                (hand-over! server)
+                (hand-over! server peer-applied)
                 (when (server/remove-peer! server id)
-                  (metrics/log-event! :info (:id server) :removes {:id id})))
+                  (metrics/emit-event! observer :info (:id server) :removes {:id id})))
               (failed :not-yet)))))
 
 ;; ---------------------------------------------------------------------------
@@ -279,7 +295,7 @@
 ;; ---------------------------------------------------------------------------
 
 (defn reply! [node fd reply]
-  (links/post! (:tls (:requests node)) fd (bin/encode-frame reply))
+  (links/post! (:req/links (:requests node)) fd (bin/encode-frame reply))
   nil)
 
 (defn token-ok? [node request]
@@ -291,7 +307,7 @@
   (if-not (and (map? request) (token-ok? node request))
     (failed :bad-request)
     (do
-      (guests/known! fd)
+      (links/known! (:req/links (:requests node)) fd)
       (case (:ask request)
         :begin (begin! node fd)
         :read (read! node request)
@@ -305,32 +321,33 @@
 
 (defn accept!
   "The clients that came since the last time."
-  [requests]
-  (swap! (:clients requests) into (links/let-in! (:tls requests) (:listener requests)))
+  [{:req/keys [links] :keys [clients listener]}]
+  (swap! clients into (links/let-in! links listener))
   nil)
 
 (defn hang-up!
   "Forget a client that is gone, and what it waits for."
   [node fd]
-  (let [waits-not (fn [ws] (filterv (fn [w] (not= (:fd w) fd)) ws))]
-    (swap! (:clients (:requests node)) (fn [fds] (filterv (fn [x] (not= x fd)) fds)))
-    (swap! (:new (:requests node)) waits-not)
-    (swap! (:commits (:requests node)) waits-not)
+  (let [{:req/keys [links] :keys [clients new commits]} (:requests node)
+        waits-not (fn [ws] (filterv (fn [w] (not= (:fd w) fd)) ws))]
+    (swap! clients (fn [fds] (filterv (fn [x] (not= x fd)) fds)))
+    (swap! new waits-not)
+    (swap! commits waits-not)
     (swap! (:waits (:rpc node)) waits-not)
-    (links/close! (:tls (:requests node)) fd)
+    (links/close! links fd)
     nil))
 
 (defn take!
   "Read what clients ask, and answer what can be answered now."
   [node]
-  (let [requests (:requests node)]
+  (let [{:req/keys [links] :keys [clients] :as requests} (:requests node)]
     (accept! requests)
-    (doseq [fd (deref (:clients requests))]
-      (let [frame (links/next-frame! (:tls requests) fd)]
+    (doseq [fd (deref clients)]
+      (let [frame (links/next-frame! links fd)]
         (when (seq frame)
           (when-let [reply (handle! node fd (bin/decode-frame frame))]
             (reply! node fd reply))))
-      (when (links/gone? (:tls requests) fd)
+      (when (links/gone? links fd)
         (hang-up! node fd)))
     (check-leader! node)
     (log-new! node)
@@ -357,13 +374,14 @@
 (defn open-links
   "The descriptors to wait for."
   [node]
-  (let [{:keys [listener tls clients]} (:requests node)]
+  (let [{:req/keys [links] :keys [listener clients]} (:requests node)]
     (concat (guests/open-doors [listener])
-            (links/sockets tls (deref clients)))))
+            (links/sockets links (deref clients)))))
 
 (defn close! [node]
-  (let [{:keys [listener tls clients]} (:requests node)]
+  (let [{:req/keys [links] :keys [listener clients]} (:requests node)]
     (doseq [fd (deref clients)]
-      (links/close! tls fd))
-    (tcp/close! listener)
+      (links/close! links fd))
+    (links/forget-certificates! links)
+    (links/close-listener! links listener)
     nil))

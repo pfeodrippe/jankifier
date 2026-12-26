@@ -14,8 +14,8 @@
             [raft.bin :as bin]
             [raft.wire :as wire]
             [raft.proof.bytes]
-            [raft.proof.disk :refer [Store]]
-            [raft.proof.link-schemas :as links :refer [CertificateFiles TlsCtxPair]]
+            [raft.proof.disk :refer [DiskHandle Store StoreOpts]]
+            [raft.proof.link-schemas :as links :refer [CertificateFiles LinksHandle ObserverHandle PeerWireHandle TlsCtxPair]]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.transport :as transport]
@@ -388,6 +388,7 @@
 
 (l/defstruct-model FccNet
   [[:kind :keyword]
+   [:wire PeerWireHandle]
    [:addresses [:map :i32 [:pair :string :i32]]]
    [:cert :string]
    [:key :string]
@@ -415,7 +416,9 @@
    [:apply [:maybe [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]]
    [:store [:maybe Store]]
    [:state [:maybe FccState]]
-   [:learners [:maybe [:vec :i32]]]])
+   [:learners [:maybe [:vec :i32]]]
+   [:raft.limits/max-room [:maybe :i64]]
+   [:raft.io/observer [:maybe ObserverHandle]]])
 
 (l/defstruct-model FccHeard
   [[:term :i32]
@@ -439,7 +442,9 @@
    [:metrics [:atom [:map :keyword :i32]]]
    [:election-deadline [:atom :i64]]
    [:election-timeout :i64]
-   [:next-heartbeat [:atom :i64]]])
+   [:next-heartbeat [:atom :i64]]
+   [:raft.limits/max-room :i64]
+   [:raft.io/observer ObserverHandle]])
 
 ;; ===========================================================================
 ;; Schemas for Whole-Process Raft Stack
@@ -556,7 +561,7 @@
    [:leader-hint [:atom :i32]]
    [:max-pending :i32]])
 (l/defstruct-model FccRpcSrv
-  [[:port :i32] [:listener :i32] [:tls [:maybe [:atom TlsCtxPair]]] [:clients [:atom [:vec :i32]]]])
+  [[:port :i32] [:listener :i32] [:rpc/links LinksHandle] [:clients [:atom [:vec :i32]]]])
 (l/defstruct-model FccRpcReq
   [[:op :keyword] [:cmd :i32] [:key :i32] [:client-id :i32] [:request-id :i32]
    [:peer :i32] [:target :i32]])
@@ -736,7 +741,7 @@
 (l/defschema raft.rpc/add-read-ack [[w FccRpcWait] [msg FccMsg]] FccRpcWait)
 (l/defschema raft.rpc/log-request-index [[log [:vec FccEntry]] [cid :i32] [rid :i32]] :i32)
 (l/defschema raft.rpc/error-reply [[error :keyword] [hint :i32] [term :i32]] FccRpcReply)
-(l/defschema raft.rpc/answer! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32] [reply FccRpcReply]] :nil)
+(l/defschema raft.rpc/answer! [[l LinksHandle] [link :i32] [reply FccRpcReply]] :nil)
 (l/defschema raft.rpc/waiting-reply [[term :i32]] FccRpcReply)
 (l/defschema raft.rpc/own-leader-hint [[srv FccServer] [rs FccRpcState]] :i32)
 (l/defschema raft.rpc/send-read-check! [[srv FccServer] [seq :i32]] :nil)
@@ -744,12 +749,14 @@
 (l/defschema raft.rpc/add-wait! [[rs FccRpcState] [w FccRpcWait]] FccRpcReply)
 (l/defschema raft.rpc/start-put! [[srv FccServer] [rs FccRpcState] [fd :i32] [req FccRpcReq] [now :i64]] FccRpcReply)
 (l/defschema raft.rpc/start-read-index! [[srv FccServer] [rs FccRpcState] [fd :i32] [now :i64]] FccRpcReply)
-(l/defschema raft.rpc/finish-waits! [[tls [:maybe [:atom TlsCtxPair]]] [srv FccServer] [rs FccRpcState]] :nat)
+(l/defschema raft.rpc/finish-waits! [[l LinksHandle] [srv FccServer] [rs FccRpcState]] :nat)
 (l/defschema raft.rpc/handle-rpc-request! [[srv FccServer] [rs FccRpcState] [fd :i32] [req FccRpcReq]] FccRpcReply)
-(l/defschema raft.rpc/start-rpc-server! [[port :i32] [tls [:maybe [:atom TlsCtxPair]]]] FccRpcSrv)
+(l/defschema raft.rpc/start-rpc-server!
+  ([[port :i32]] FccRpcSrv)
+  ([[port :i32] [l LinksHandle]] FccRpcSrv))
 (l/defschema raft.rpc/poll-rpc-server! [[rpc-srv FccRpcSrv] [srv FccServer] [rs FccRpcState]] :nat)
 (l/defschema raft.rpc/open-links [[rs FccRpcSrv]] [:vec :i32])
-(l/defschema raft.rpc/close-rpc-server! [[rpc-srv FccRpcSrv]] :i32)
+(l/defschema raft.rpc/close-rpc-server! [[rpc-srv FccRpcSrv]] :nil)
 
 
 (l/defschema raft.http-obs/http-route-decision [[m :string] [p :string] [alive :bool] [mem :bool]] FccHttpRoute)
@@ -769,9 +776,9 @@
 (l/defschema raft.cli/valid-optional-port? [[port :i32]] :bool)
 (l/defschema raft.cli/env-str [[k :string] [default :string]] :string)
 (l/defschema raft.cli/parse-peers [[spec :string]] [:map :i32 [:pair :string :i32]])
-(l/defschema raft.cli/maybe-start-rpc! [[port :i32] [files [:maybe CertificateFiles]]] [:maybe FccRpcSrv])
+(l/defschema raft.cli/maybe-start-rpc! [[port :i32] [l [:maybe LinksHandle]] [files [:maybe CertificateFiles]]] [:maybe FccRpcSrv])
 (l/defschema raft.cli/maybe-start-http! [[port :i32]] [:maybe FccHttpSrv])
-(l/defschema raft.cli/write-status! [[id :i32] [path :string] [status :any]] :nil)
+(l/defschema raft.cli/write-status! [[disk DiskHandle] [observer ObserverHandle] [id :i32] [path :string] [status :any]] :nil)
 (l/defstruct-model CliSettings
   [[:id :i32]
    [:addresses [:map :i32 [:pair :string :i32]]]
@@ -788,9 +795,21 @@
    [:client-ca :string]
    [:snapshot-threshold :i32]
    [:status-file :string]
-   [:command-file :string]])
+   [:command-file :string]
+   [:raft.io/disk [:maybe DiskHandle]]
+   [:raft.io/observer [:maybe ObserverHandle]]
+   [:raft.io/links [:maybe LinksHandle]]
+   [:raft.limits/max-room [:maybe :i64]]
+   [:raft.limits/max-log-bytes [:maybe :i64]]
+   [:raft.limits/long-file-bytes [:maybe :i64]]
+   [:raft.limits/part-bytes [:maybe :i64]]
+   [:net [:maybe FccNet]]
+   [:clock [:maybe [:fn :nil :i64]]]])
 (l/defstruct-model CliNode
   [[:settings CliSettings]
+   [:raft.io/disk DiskHandle]
+   [:raft.io/observer ObserverHandle]
+   [:raft.limits/max-log-bytes :i64]
    [:net FccNet]
    [:store Store]
    [:server FccServer]

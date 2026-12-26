@@ -26,12 +26,18 @@
             [lean.or :as Or]))
 
 
+(l/defschema node/kept-entries [] :i64)
+(l/defschema node/most-kept [] :i64)
 (l/defschema node/all-have [[state RaftState] [learners [:vec :i32]] [most :i64]] :i64)
-(l/defschema node/log-end [[state RaftState] [learners [:vec :i32]] [done :i64] [far :i64]] :i64)
+(l/defschema node/log-end
+  ([[state RaftState] [learners [:vec :i32]] [done :i64] [far :i64]] :i64)
+  ([[state RaftState] [learners [:vec :i32]] [done :i64] [far :i64] [kept :i64] [most :i64]] :i64))
 (l/defschema raft.storage/written [[store LogStore]] :i64)
 (l/defschema node/long-log? [[node DbNode]] :bool)
 (l/defschema node/forget! [[node DbNode] [end :i64]] :nil)
-(l/defschema node/worth-it? [[start :i64] [end :i64] [long? :bool]] :bool)
+(l/defschema node/worth-it?
+  ([[start :i64] [end :i64] [long? :bool]] :bool)
+  ([[start :i64] [end :i64] [long? :bool] [kept :i64]] :bool))
 (l/defschema node/shorten-log! [[node DbNode]] :nil)
 
 (l/deflemma where-a-shorter-log-starts
@@ -64,15 +70,9 @@
 
 (l/deflemma nothing-that-is-not-done
   "Only entries that are done are forgotten."
-  [[state RaftState] [learners [:vec :i32]] [done :i64] [far Int]]
-  (l/given [there (<= 0 done)
-            short (< done 9223372036854775808)]
-    (and (<= -10000 (node/log-end state learners done far)) (<= (node/log-end state learners done far) done)))
-  {:proof [(l/have kept (= (- done 500) (-' done 500)) :by [(l/unfold l/jank-sub l/jank-wrap32 l/jank-wrap64) (l/then l/split l/omega)])
-           (l/have most (= (- done 10000) (-' done 10000)) :by [(l/unfold l/jank-sub l/jank-wrap32 l/jank-wrap64) (l/then l/split l/omega)])
-           (l/have least := (the-least-is-no-more state learners (- done 500) (by l/omega)))
-           (l/have as-numbers (and (= (l/int (node/kept-entries)) 500) (= (l/int (node/most-kept)) 10000)) :by [l/decide])
-           (l/simp :only [node/log-end (And/left as-numbers) (And/right as-numbers)])
+  [[state RaftState] [learners [:vec :i32]] [done :i64] [far Int] [kept Int] [most Int]]
+  (<= (node/log-end state learners done far kept most) done)
+  {:proof [(l/simp :only [node/log-end])
            l/omega]})
 
 (l/defprop in-files-if-forgotten?
@@ -193,7 +193,7 @@
        (= (l/deref-in (l/after w (node/long-log? node)) (:state engine)) (l/deref-in w (:state engine))))
   {:proof [(l/unfold node/long-log? storage/written)
            (l/simp :only [])
-           (l/if [long (< (l/int (raft/max-log-bytes)) (-' (:written (l/deref-in w (:files (:store node)))) (l/deref-in w (:log-seen node))))]
+           (l/if [long (< (:raft.limits/max-log-bytes node) (-' (:written (l/deref-in w (:store/files (:store node)))) (l/deref-in w (:log-seen node))))]
              [(l/simp :at long) (l/simp [cluster/leaves-it-alone? long])]
              [(l/simp :at long) (l/simp [cluster/leaves-it-alone? (Int/not-lt-of-ge long)])])]})
 
@@ -203,7 +203,9 @@
   (node/log-end (deref (:state (:server node)))
                 (deref (:learners (:server node)))
                 (engine/applied (deref (:engine node)))
-                (if long? (raft/end-of-the-rest (:log (deref (:state (:server node)))) (raft/max-log-bytes)) 0)))
+                (if long? (raft/end-of-the-rest (:log (deref (:state (:server node)))) (:raft.limits/max-log-bytes node)) 0)
+                (:db.limits/kept-entries node)
+                (:db.limits/most-kept node)))
 (l/defschema its-end [[node DbNode] [long? :bool]] :i64)
 
 (l/deflemma what-it-forgets
@@ -218,7 +220,8 @@
                      (looking-at-the-log w node (l/deref-in w (:engine node))))
            (l/if [worth (= (node/worth-it? (:snapshot-index (l/deref-in w (:state (:server node))))
                                            (l/result (l/after w (node/long-log? node)) (its-end node (l/result w (node/long-log? node))))
-                                           (l/result w (node/long-log? node)))
+                                           (l/result w (node/long-log? node))
+                                           (:db.limits/kept-entries node))
                            true)]
              [(l/apply Or/right)
               (l/simp [its-end engine/applied] :at worth)
@@ -261,7 +264,7 @@
            (l/obtain [_ applied _] := did)
            (l/simp :only [its-end engine/applied])
            (l/rw [raft-same learners-same engine-same its-engine state-same])
-           (l/exact (And/right (nothing-that-is-not-done _ _ _ (by l/omega) _ (by l/omega) (by l/omega))))]})
+           (l/exact (nothing-that-is-not-done _ _ _ (by l/omega) _ _ _))]})
 
 ;; ---------------------------------------------------------------------------
 ;; A mistake that the theorem notices

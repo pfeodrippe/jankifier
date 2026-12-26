@@ -6,7 +6,8 @@ Every function of `src/raft` is reached by at least one proof (the suite fails o
 
 ## Capabilities
 
-- **Consensus & Membership:** Leader election, PreVote (§9.6: a node asks the others first, so one that was stopped or cut off for a while doesn't depose a leader that they hear), a leader that no majority answers steps down within two election timeouts (§6.2), Log Matching, Leader Completeness, State Machine Safety, ReadIndex linearizable reads (§6.4), Leader Transfer (`TimeoutNow`, §3.10), single-server dynamic membership (§4.1), non-voting Learners, and pipelined/batched `AppendEntries`.
+- **Consensus & Membership:** Leader election, PreVote (§9.6: a node asks the others first, so one that was stopped or cut off for a while doesn't depose a leader that they hear, while joining nodes with empty initial peers still grant valid PreVotes per §4.2.3/§9.6 — proved in `raft.proof.consensus-safety/raft-prevote-joining-node-grants`), a leader that no majority answers steps down within two election timeouts (§6.2), Log Matching, Leader Completeness, State Machine Safety, ReadIndex linearizable reads (§6.4), Leader Transfer (`TimeoutNow`, §3.10), single-server dynamic membership (§4.1), non-voting Learners, and pipelined/batched `AppendEntries`.
+- **Explicit Typed I/O Boundaries (`defcprotocol`):** Storage (`raft.durable/Disk`), client links (`raft.links/Links`), peer wire (`raft.transport/PeerWire`), and observability (`raft.metrics/Observer`) are strictly-typed C++ protocols injected explicitly via opts — zero `with-redefs` in production or simulation.
 - **Disk (`raft.storage`, `raft.durable`, `raft.bin`):**
   - One file per node, `raft.log` in `RAFT_DATA_DIR`: a whole state, then what each save changed. When it gets long, the next file is written beside it, 64 KiB or more with each save, and renamed over it once it has everything. So no save writes the whole state at once.
   - `raft.storage/save!` returns when the change is on the disk: `fcntl(fd, F_FULLFSYNC)` on macOS, `fsync` on Linux, and the directory's `fsync` after a rename.
@@ -127,10 +128,11 @@ uses Raft needs only `src`.
 
 - One suite: `lein prove proofs/raft/proof/crash_safety.jank '@check raft.proof.crash-safety'`
 - Everything: `../jank2lean/tools/prove-all.sh --jobs 6` (writes [AUDIT_REPORT.md](AUDIT_REPORT.md))
-- Deterministic fault simulator (`raft.sim`): `lein compile-simulator`, then:
-  - `./target/raft-simulator 1 200 5000` (200 seeded runs of 5 s simulated time each, under packet loss/duplication/delay, cuts, crashes, power loss with torn writes and unsynced name loss, freezes, disk errors, clock skew, and membership changes)
+- Deterministic fault simulator (`raft.sim`, zero `with-redefs`, in-memory C++ `SimFs` + discrete-event scheduler, ~54× real time single-core / ~77× across 6 cores): `lein compile-simulator`, then:
+  - `./target/raft-simulator 1 200 5000` (200 seeded runs of 5 s simulated time each, under packet loss/duplication/delay, single-node & `:split` partitions, crashes, power loss with torn writes and POSIX `rename(2)` unsynced-name reversion, long freezes, disk errors, clock skew, and membership changes)
   - `./target/raft-simulator 42` (replay seed 42 aloud)
   - `./target/raft-simulator mistakes` and `./target/raft-simulator mistake 1 1 300 5000` (verify planted consensus/read/storage bugs are caught)
 - Real processes crashed and restarted: `./tools/raft-prod-chaos.sh` and `./tools/raft-multiprocess-chaos.sh`
 - One proof explained from scratch: [STATE_MACHINE_SAFETY.md](STATE_MACHINE_SAFETY.md)
+- Proof engineering handbook: [../PROOFS.md](../PROOFS.md)
 - What the proofs found: [BUGS_FOUND_BY_LEAN.md](BUGS_FOUND_BY_LEAN.md)

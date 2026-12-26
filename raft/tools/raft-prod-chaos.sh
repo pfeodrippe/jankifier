@@ -178,7 +178,7 @@ start_prod_node() {
   RAFT_ELECTION_TIMEOUT_MS="2500" \
   RAFT_TOKEN="prod-chaos-tok" \
   RAFT_STATUS_FILE="$DIR/node-$id.status" \
-  lein run > "$DIR/node-$id.log" 2>&1 &
+  $(if [ -x ./target/raft ]; then echo "./target/raft"; else echo "lein run"; fi) > "$DIR/node-$id.log" 2>&1 &
 }
 
 echo "[prod-chaos] Part B: starting 3 separate OS processes running REAL raft.cli/run-node! (mTLS + raft.storage + RPC + HTTP)..."

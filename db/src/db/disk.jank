@@ -1,0 +1,98 @@
+(ns db.disk
+  "Strictly-typed database filesystem protocol (`DbDisk`) and its POSIX implementation
+  (`OsDbDisk`), which implements both `raft.durable/Disk` and `DbDisk`."
+  (:require [jankifier.core :refer [defcprotocol defcstruct]]
+            [raft.bin :as bin]
+            [raft.durable :as durable]))
+
+(cpp/raw "#include <cstdint>
+#include <string>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+
+// The `n` bytes from `at` on, or fewer when there are no more or they can't be read.
+extern \"C\" jank::runtime::object_ref db_read_part(const char* path, long at, long n) {
+  std::string raw;
+  int fd = open(path, O_RDONLY);
+  if(fd >= 0 && at >= 0 && n > 0) {
+    raw.resize((size_t)n);
+    size_t have = 0;
+    while(have < (size_t)n) {
+      ssize_t got = pread(fd, raw.data() + have, (size_t)n - have, (off_t)(at + (long)have));
+      if(got < 0 && errno == EINTR) continue;
+      if(got <= 0) break;
+      have += (size_t)got;
+    }
+    raw.resize(have);
+  }
+  if(fd >= 0) close(fd);
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(raw);
+}
+
+// The names in the directory, each with a line break behind it.
+extern \"C\" jank::runtime::object_ref db_names_in(const char* path) {
+  std::string names;
+  if(DIR* d = opendir(path)) {
+    while(struct dirent* e = readdir(d)) names.append(e->d_name).append(1, '\\n');
+    closedir(d);
+  }
+  return jank::runtime::make_box<jank::runtime::obj::persistent_string>(names);
+}
+
+extern \"C\" long db_delete_file(const char* path) {
+  return (unlink(path) == 0 || errno == ENOENT) ? 0 : -errno;
+}
+
+// Delete the directory `path` and the files in it.
+extern \"C\" long db_delete_dir(const char* path) {
+  if(DIR* d = opendir(path)) {
+    while(struct dirent* e = readdir(d)) unlink((std::string(path) + \"/\" + e->d_name).c_str());
+    closedir(d);
+  }
+  return rmdir(path);
+}")
+
+(defcprotocol DbDisk
+  "Strictly-typed database file operations extending `raft.durable/Disk`."
+  (read-part!   :string [[this DbDisk] [path :string] [at :i64] [n :i64]])
+  (names-in     :string [[this DbDisk] [dir :string]])
+  (delete-file! :i64    [[this DbDisk] [path :string]])
+  (delete-dir!  :i64    [[this DbDisk] [path :string]]))
+
+(defcstruct OsDbDisk
+  "Real POSIX filesystem implementation of both `raft.durable/Disk` and `DbDisk`."
+  []
+  durable/Disk
+  (file-exists? :bool [[this OsDbDisk] [path :string]]
+    (durable/os-file-exists? path))
+  (make-dir! :string [[this OsDbDisk] [path :string]]
+    (durable/make-os-dir! path))
+  (sync-dir! :void [[this OsDbDisk] [path :string]]
+    (durable/os-sync-dir! path))
+  (write-to! :void [[this OsDbDisk] [path :string] [add? :bool] [data :string]]
+    (durable/write-os-file! path add? data))
+  (rename-file! :void [[this OsDbDisk] [src :string] [dst :string]]
+    (durable/os-rename-file! src dst))
+  (read-file :string [[this OsDbDisk] [path :string]]
+    (bin/read-file path))
+  (file-size :i64 [[this OsDbDisk] [path :string]]
+    (durable/os-file-size path))
+  (cut-file! :void [[this OsDbDisk] [path :string] [len :i64]]
+    (durable/os-cut-file! path len))
+  DbDisk
+  (read-part! :string [[this OsDbDisk] [path :string] [at :i64] [n :i64]]
+    (cpp/db_read_part path at n))
+  (names-in :string [[this OsDbDisk] [dir :string]]
+    (cpp/db_names_in dir))
+  (delete-file! :i64 [[this OsDbDisk] [path :string]]
+    (cpp/db_delete_file path))
+  (delete-dir! :i64 [[this OsDbDisk] [path :string]]
+    (cpp/db_delete_dir path)))
+
+(def os-disk
+  "Default POSIX `DbDisk` (and `raft.durable/Disk`) handle."
+  (OsDbDisk))

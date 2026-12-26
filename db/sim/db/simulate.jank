@@ -1,19 +1,56 @@
 (ns db.simulate
   "The database in a simulated world (raft.sim): real nodes and real clients, in one process,
   with a clock that runs as fast as the machine can, and with everything going wrong that a seed
-  says. At the end each answer that a client got is compared with a plain map, to which the
+  says. Zero `with-redefs`: virtual disk (`SimDbDisk`), links (`SimLinks`), observer
+  (`SimObserver`), peer wire (`SimWire`), clocks, and shrunk limits are injected explicitly.
+
+  At the end each answer that a client got is compared with a plain map, to which the
   committed transactions are applied one after the other."
   (:require [clojure.string :as str]
             [db.backup :as backup]
             [db.client :as client]
             [db.copy :as copy]
+            [db.disk :as disk]
             [db.engine :as engine]
-            [db.file :as file]
             [db.node :as node]
             [db.txn :as txn]
-            [raft.cluster :as cluster]
-            [raft.sim :as sim]
-            [raft.storage :as storage]))
+            [jankifier.core :refer [defcstruct]]
+            [raft.durable :as durable]
+            [raft.sim :as sim]))
+
+;; ---------------------------------------------------------------------------
+;; Strictly-typed simulated disk implementing BOTH raft.durable/Disk & db.disk/DbDisk
+;; ---------------------------------------------------------------------------
+
+(defcstruct SimDbDisk
+  "In-memory crash-injecting disk implementing both `raft.durable/Disk` and `db.disk/DbDisk`."
+  [[:world-id :i64]]
+  durable/Disk
+  (file-exists? :bool [[this SimDbDisk] [path :string]]
+    (sim/fs-exists? (sim/world-of world-id) path))
+  (make-dir! :string [[this SimDbDisk] [path :string]]
+    (sim/fs-make-dir! (sim/world-of world-id) path))
+  (sync-dir! :void [[this SimDbDisk] [path :string]]
+    (sim/sync-dir! (sim/world-of world-id) path))
+  (write-to! :void [[this SimDbDisk] [path :string] [add? :bool] [data :string]]
+    (sim/write! (sim/world-of world-id) path add? data))
+  (rename-file! :void [[this SimDbDisk] [src :string] [dst :string]]
+    (sim/rename-file! (sim/world-of world-id) src dst))
+  (read-file :string [[this SimDbDisk] [path :string]]
+    (sim/fs-read (sim/world-of world-id) path))
+  (file-size :i64 [[this SimDbDisk] [path :string]]
+    (sim/fs-file-size (sim/world-of world-id) path))
+  (cut-file! :void [[this SimDbDisk] [path :string] [len :i64]]
+    (sim/fs-cut-file! (sim/world-of world-id) path len))
+  disk/DbDisk
+  (read-part! :string [[this SimDbDisk] [path :string] [at :i64] [n :i64]]
+    (sim/fs-read-part (sim/world-of world-id) path at n))
+  (names-in :string [[this SimDbDisk] [dir :string]]
+    (sim/fs-names-in (sim/world-of world-id) dir))
+  (delete-file! :i64 [[this SimDbDisk] [path :string]]
+    (sim/fs-delete-file! (sim/world-of world-id) path))
+  (delete-dir! :i64 [[this SimDbDisk] [path :string]]
+    (sim/fs-delete-dir! (sim/world-of world-id) path)))
 
 ;; ---------------------------------------------------------------------------
 ;; The nodes
@@ -21,29 +58,70 @@
 
 (defn addresses
   "Where all nodes are that there will ever be. In the simulated world a node's host is its
-  number."
+  stringified number."
   []
-  (into {} (map (fn [id] [id [id 0 0]]) (range 1 30))))
+  (into {} (map (fn [id] [id [(str id) 0 0]]) (range 1 30))))
+
+(defn next-node-wake
+  "Conservative virtual-ms wake time for a db node when no packet/client arrives."
+  [it now]
+  (let [srv (:server it)
+        reqs (:requests it)]
+    (if (or (some? (deref (:copy it)))
+            (some? (deref (:merge (deref (:engine it)))))
+            (seq (deref (:clients reqs)))
+            (seq (deref (:commits reqs)))
+            (seq (deref (:waits (:rpc it)))))
+      (+' now 5)
+      (let [clock ((:clock srv))
+            s (deref (:state srv))
+            hb (deref (:next-heartbeat srv))
+            ed (deref (:election-deadline srv))
+            base (if (= :leader (:role s))
+                   (min hb (:until (deref (:heard srv))))
+                   (max hb ed))
+            delta (- base clock)]
+        (if (> delta 7)
+          (+' now (min 50 (quot (* delta 10) 14)))
+          (+' now 5))))))
+
+(defn node-opts [world db-disk limits net clock]
+  {:net net
+   :clock clock
+   :election-timeout (sim/between! (:luck world) 150 280)
+   :db.io/disk db-disk
+   :raft.io/links (:links world)
+   :raft.io/observer (:observer world)
+   :db.limits/max-recent (:recent limits)
+   :db.limits/part-size (:part limits)
+   :db.limits/max-block (min (:block limits) (:part limits))
+   :db.limits/copy-part-size (:copied limits)
+   :db.limits/kept-entries (:kept limits)
+   :db.limits/most-kept (max (:kept limits) (:most limits))
+   :raft.limits/max-room (:room limits)
+   :raft.limits/long-file-bytes (:log limits)
+   :raft.limits/part-bytes (:log-part limits)
+   :raft.limits/max-log-bytes (:log-bytes limits)})
 
 (defn add-node!
   "Start the node `id`, with the data that it has, or with none, for a database of `members`."
-  [world id members]
+  [world db-disk limits id members]
   (let [dir (sim/node-dir world id)]
     (sim/add! world id
-              {:start! (fn [net]
-                         (when-not (node/made? dir)
-                           (node/make! id members dir))
-                         (with-redefs [node/network! (fn [mine token tls] net)]
-                           (node/start! id (addresses) dir
-                                        {:election-timeout (sim/between! (:luck world) 150 280)})))
+              {:start! (fn [net clock]
+                         (when-not (node/made? db-disk dir)
+                           (node/make! id members dir {:db.io/disk db-disk}))
+                         (node/start! id (addresses) dir
+                                      (node-opts world db-disk limits net clock)))
                :step! node/step!
-               :server :server})))
+               :server :server
+               :next-wake next-node-wake})))
 
 (defn connect
   "A connection to all nodes, first to one of them. `name` is new each time."
   [world name timeout]
-  (let [all (mapv (fn [id] [id 0]) (sort (keys (deref (:nodes world)))))
-        conn (client/connect all {:timeout timeout})]
+  (let [all (mapv (fn [id] [(str id) 0]) (sort (keys (deref (:nodes world)))))
+        conn (client/connect all {:timeout timeout :raft.io/links (:links world)})]
     (reset! (:to conn) (sim/pick! (:luck world) all))
     (assoc conn :name name)))
 
@@ -54,8 +132,11 @@
 (defn some-key! [luck]
   (str "k" (sim/below! luck 12)))
 
-(defn new-session [world]
+(defn new-session [world db-disk limits end]
   {:world world
+   :db-disk db-disk
+   :limits limits
+   :end end
    ;; one for each transaction: what the client did, and what it was told
    :told (atom [])
    :names (atom 0)
@@ -65,9 +146,7 @@
    :changing (atom false)
    :last-node (atom 3)
    ;; [change! id] of a change to the nodes whose end isn't known
-   :unfinished (atom [])
-   ;; what the last reply to anybody was
-   :reply (atom nil)})
+   :unfinished (atom [])})
 
 (defn do-something!
   "Read some keys, a range maybe, and then write some. What was read is in `seen`."
@@ -96,7 +175,7 @@
 (defn transaction!
   "One transaction of `conn`. Returns whether the connection can be used on: after a commit whose
   end isn't known, only its last request says what became of it."
-  [{:keys [world told reply]} conn number]
+  [{:keys [world told]} conn number]
   (let [luck (:luck world)
         began (sim/now! world)
         seen (atom {:reads [] :scans []})
@@ -127,7 +206,7 @@
                           (error-of e)
                           :unknown))]
             (tell! {:is ended :version (:version tx) :writes writes :request request :sent sent
-                    :at (when (= ended :committed) (:version (deref reply)))})
+                    :at (when (= ended :committed) (:version (deref (:last-reply conn))))})
             (not= ended :unknown)))))))
 
 (defn done?
@@ -163,7 +242,7 @@
 
 (defn change-nodes!
   "Have one more node, or one less, or go on with what wasn't finished."
-  [{:keys [world last-node unfinished] :as session} conn]
+  [{:keys [world db-disk limits last-node unfinished] :as session} conn]
   (let [luck (:luck world)
         ids (vec (sort (keys (deref (:nodes world)))))]
     (if-let [[change! id] (first (deref unfinished))]
@@ -172,26 +251,28 @@
         (change! session conn id))
       (if (and (< (count ids) 5) (or (<= (count ids) 3) (zero? (sim/below! luck 2))))
         (let [id (swap! last-node inc)]
-          (add-node! world id [])
+          (add-node! world db-disk limits id [])
           (have-node! session conn id))
         (have-no-node! session conn (sim/pick! luck ids))))
     nil))
 
 (defn client!
   "A client comes, does something, and goes."
-  [{:keys [world names busy changing] :as session}]
+  [{:keys [world names busy changing end] :as session}]
   (let [luck (:luck world)
-        number (swap! names inc)]
+        number (swap! names inc)
+        rem (max 1 (- end (sim/now! world)))]
     (swap! busy inc)
     (if (and (not (deref changing)) (zero? (sim/below! luck 60)))
-      (let [conn (connect world (str "nodes-" number) 20000)]
+      (let [conn (connect world (str "nodes-" number) (min 20000 rem))]
         (reset! changing true)
         (change-nodes! session conn)
         (reset! changing false)
         (client/close! conn))
-      (let [conn (connect world (str "c" number) (sim/pick! luck [80 300 2000 10000]))]
+      (let [conn (connect world (str "c" number) (min rem (sim/pick! luck [80 300 2000 10000])))]
         (loop [left (inc (sim/below! luck 5))]
           (when (and (pos? left)
+                     (< (sim/now! world) end)
                      (transaction! session conn (+ (* 10 number) left)))
             (recur (dec left))))
         (client/close! conn)))
@@ -314,14 +395,19 @@
 
 (defn check-restored!
   "Back up one node, begin a new database with that, and see whether it has the same `rows`."
-  [world session rows]
+  [world db-disk limits rows]
   (let [conn (connect world "backup" 20000)
         to (str (:dir world) "/backup")
         dir (str (:dir world) "/restored")
+        disk-opts {:db.io/disk db-disk
+                   :db.limits/max-recent (:recent limits)
+                   :db.limits/part-size (:part limits)
+                   :db.limits/max-block (min (:block limits) (:part limits))
+                   :db.limits/copy-part-size (:copied limits)}
         newest (:version (client/begin! conn))
-        version (backup/backup! conn newest to)
-        begun (backup/restore! 1 to dir)
-        has (rows-of (copy/open! dir))]
+        version (backup/backup! conn newest to disk-opts)
+        begun (backup/restore! 1 to dir disk-opts)
+        has (rows-of (copy/open! dir disk-opts))]
     (client/close! conn)
     (when (or (not= has rows) (not= begun (inc version)))
       (sim/wrong! world "a restored database has other rows"
@@ -346,20 +432,6 @@
    :log-part (sim/pick! luck [100 2000 65536])
    :log-bytes (sim/pick! luck [3000 100000 16777216])})
 
-(defn with-limits [limits f]
-  (with-redefs [engine/max-recent (fn [] (:recent limits))
-                engine/part-size (fn [] (:part limits))
-                ;; a step of a merge has one block at least, as with the real limits
-                file/max-block (fn [] (min (:block limits) (:part limits)))
-                copy/part-size (fn [] (:copied limits))
-                node/kept-entries (fn [] (:kept limits))
-                node/most-kept (fn [] (max (:kept limits) (:most limits)))
-                cluster/max-room (fn [] (:room limits))
-                storage/long-file-bytes (fn [whole] (+' (:log limits) (*' 2 whole)))
-                storage/part-bytes (fn [] (:log-part limits))
-                cluster/max-log-bytes (fn [] (:log-bytes limits))]
-    (f)))
-
 (defn all-is-done?
   "Whether each node has a leader's word on all, and has done it."
   [world]
@@ -374,54 +446,51 @@
   when something was wrong."
   [seed dir ms]
   (let [world (sim/new-world seed dir)
+        db-disk (SimDbDisk [(:id world)])
         luck (:luck world)
         limits (some-limits luck)
         first-nodes (sim/pick! luck [[1 2 3] [1 2 3] [1 2 3 4 5]])
         faults (sim/some-faults luck)
         clients (inc (sim/below! luck 5))
-        session (new-session world)
-        told! (sim/compiled client/told!)
+        session (new-session world db-disk limits ms)
         idle! (fn []
                 (when (and (< (sim/now! world) ms)
                            (< (deref (:busy session)) clients)
-                           (zero? (sim/below! luck 40)))
+                           (zero? (sim/below! luck 30)))
                   (client! session)))]
     (reset! (:last-node session) (count first-nodes))
-    (with-limits limits
+    (sim/in-world world idle!
       (fn []
-        (with-redefs [client/told! (fn [reply] (reset! (:reply session) reply) (told! reply))]
-          (sim/in-world world idle!
-            (fn []
-              (doseq [id first-nodes]
-                (add-node! world id first-nodes))
-              (reset! (:faults world) faults)
-              (loop []
-                (when (< (sim/now! world) ms)
-                  (client! session)
-                  (sim/pass! world (sim/below! luck 100) (fn [] false))
-                  (recur)))
-              ;; From here on all is well, and the database has to go on, and soon.
-              (sim/heal! world)
-              (let [conn (connect world "last" 30000)]
-                (when (seq (deref (:unfinished session)))
-                  (change-nodes! session conn))
-                (client/transact! conn (fn [tx] (client/put! tx "last" "one")))
-                (client/close! conn))
-              (sim/pass! world 30000 (fn [] (all-is-done? world)))
-              (when-not (all-is-done? world)
-                (sim/wrong! world "not all nodes go on"
-                            {:unfinished (mapv second (deref (:unfinished session)))
-                             :nodes (mapv (fn [[id {:keys [is it]}]]
-                                            [id is (when it (engine/applied (deref (:engine it))))])
-                                          (deref (:nodes world)))}))
-              (let [engine (deref (:engine (node-with-all world)))
-                    told (mapv (fn [t] (became engine t)) (deref (:told session)))
-                    rows (assoc (check-answers! world told) "last" "one")]
-                (check-nodes! world rows)
-                (check-restored! world session rows)
-                {:seed seed
-                 :limits limits
-                 :faults faults
-                 :counts (deref (:counts world))
-                 :versions (engine/applied engine)
-                 :ms (sim/now! world)}))))))))
+        (doseq [id first-nodes]
+          (add-node! world db-disk limits id first-nodes))
+        (sim/set-faults! world faults)
+        (loop []
+          (when (< (sim/now! world) ms)
+            (client! session)
+            (sim/pass! world (sim/below! luck 100) (fn [] false))
+            (recur)))
+        ;; From here on all is well, and the database has to go on, and soon.
+        (sim/heal! world)
+        (let [conn (connect world "last" 30000)]
+          (when (seq (deref (:unfinished session)))
+            (change-nodes! session conn))
+          (client/transact! conn (fn [tx] (client/put! tx "last" "one")))
+          (client/close! conn))
+        (sim/pass! world 30000 (fn [] (all-is-done? world)))
+        (when-not (all-is-done? world)
+          (sim/wrong! world "not all nodes go on"
+                      {:unfinished (mapv second (deref (:unfinished session)))
+                       :nodes (mapv (fn [[id {:keys [is it]}]]
+                                      [id is (when it (engine/applied (deref (:engine it))))])
+                                    (deref (:nodes world)))}))
+        (let [engine (deref (:engine (node-with-all world)))
+              told (mapv (fn [t] (became engine t)) (deref (:told session)))
+              rows (assoc (check-answers! world told) "last" "one")]
+          (check-nodes! world rows)
+          (check-restored! world db-disk limits rows)
+          {:seed seed
+           :limits limits
+           :faults faults
+           :counts (deref (:counts world))
+           :versions (engine/applied engine)
+           :ms (sim/now! world)})))))

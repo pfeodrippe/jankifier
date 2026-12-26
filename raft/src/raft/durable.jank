@@ -1,8 +1,11 @@
 (ns raft.durable
   "Files that are on the disk when a call returns, and what a crash leaves of them.
 
-  C++ does single POSIX calls. What is done with them, in which order, is here."
+  C++ does single POSIX calls. `Disk` is the strictly-typed protocol for durable
+  storage (`OsDisk` for real POSIX filesystems; simulators provide `SimDisk`), and
+  what is done with those calls, in which order, is shared pure jank here."
   (:require [clojure.string :as str]
+            [jankifier.core :refer [defcprotocol defcstruct]]
             [raft.bin :as bin]))
 
 (cpp/raw "#include <fcntl.h>
@@ -96,27 +99,6 @@ extern \"C\" long raft_file_size(const char* path) {
       (zero? idx) "/"
       :else (subs path 0 idx))))
 
-(defn file-exists?
-  "Whether there is a file or a directory `path`. Throws when that can't be told: a node that
-  took it for no would start without what it has."
-  [path]
-  (= 1 (done! (cpp/raft_file_exists path) "look for" path)))
-
-(defn make-dir!
-  "The directory `path`, and those that it is in."
-  [path]
-  (when-not (file-exists? path)
-    (let [parent (parent-dir path)]
-      (make-dir! parent)
-      (done! (cpp/raft_make_dir path parent) "make the directory" path)))
-  path)
-
-(defn sync-dir!
-  "Return when the names of the files in the directory `path` are on the disk."
-  [path]
-  (done! (cpp/raft_sync_dir path) "sync the directory" path)
-  nil)
-
 (defn write-from!
   "Write `data` from its byte `from` on. A write can take less than it is given."
   [fd data from path]
@@ -124,8 +106,32 @@ extern \"C\" long raft_file_size(const char* path) {
     (let [n (done! (cpp/raft_write_once fd data from (- (count data) from)) "write" path)]
       (recur fd data (+ from n) path))))
 
-(defn write-to!
-  "Open `path`, to add to it or to write it anew, and return when `data` is on the disk."
+;; ---------------------------------------------------------------------------
+;; POSIX primitives (used by OsDisk and db.disk/OsDbDisk)
+;; ---------------------------------------------------------------------------
+
+(defn os-file-exists?
+  "Whether there is a file or a directory `path` on the POSIX filesystem."
+  [path]
+  (= 1 (done! (cpp/raft_file_exists path) "look for" path)))
+
+(defn make-os-dir!
+  "Create the directory `path` and any missing parent directories on the POSIX filesystem."
+  [path]
+  (when-not (os-file-exists? path)
+    (let [parent (parent-dir path)]
+      (make-os-dir! parent)
+      (done! (cpp/raft_make_dir path parent) "make the directory" path)))
+  path)
+
+(defn os-sync-dir!
+  "Return when the names of the files in `path` are durable on the POSIX filesystem."
+  [path]
+  (done! (cpp/raft_sync_dir path) "sync the directory" path)
+  nil)
+
+(defn write-os-file!
+  "Open `path` on the POSIX filesystem, to add to it or to write it anew, and return when `data` is synced."
   [path add? data]
   (let [fd (done! (cpp/raft_open_write path (if add? 1 0)) "open" path)]
     (try
@@ -135,10 +141,71 @@ extern \"C\" long raft_file_size(const char* path) {
         (cpp/raft_close_fd fd))))
   nil)
 
+(defn os-rename-file!
+  "Atomically rename `src` to `dst` on the POSIX filesystem."
+  [src dst]
+  (done! (cpp/raft_rename_file src dst) "rename" src)
+  nil)
+
+(defn os-file-size
+  "Size in bytes of `path` on the POSIX filesystem."
+  [path]
+  (done! (cpp/raft_file_size path) "read" path))
+
+(defn os-cut-file!
+  "Truncate `path` to `len` bytes and sync on the POSIX filesystem."
+  [path len]
+  (done! (cpp/raft_cut_file path len) "sync" path)
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Strictly-typed Disk protocol + POSIX implementation
+;; ---------------------------------------------------------------------------
+
+(defcprotocol Disk
+  "Strictly-typed durable file operations."
+  (file-exists? :bool   [[this Disk] [path :string]])
+  (make-dir!    :string [[this Disk] [path :string]])
+  (sync-dir!    :void   [[this Disk] [path :string]])
+  (write-to!    :void   [[this Disk] [path :string] [add? :bool] [data :string]])
+  (rename-file! :void   [[this Disk] [src :string] [dst :string]])
+  (read-file    :string [[this Disk] [path :string]])
+  (file-size    :i64    [[this Disk] [path :string]])
+  (cut-file!    :void   [[this Disk] [path :string] [len :i64]]))
+
+(defcstruct OsDisk
+  "Real POSIX filesystem implementation of `Disk`."
+  []
+  Disk
+  (file-exists? :bool [[this OsDisk] [path :string]]
+    (os-file-exists? path))
+  (make-dir! :string [[this OsDisk] [path :string]]
+    (make-os-dir! path))
+  (sync-dir! :void [[this OsDisk] [path :string]]
+    (os-sync-dir! path))
+  (write-to! :void [[this OsDisk] [path :string] [add? :bool] [data :string]]
+    (write-os-file! path add? data))
+  (rename-file! :void [[this OsDisk] [src :string] [dst :string]]
+    (os-rename-file! src dst))
+  (read-file :string [[this OsDisk] [path :string]]
+    (bin/read-file path))
+  (file-size :i64 [[this OsDisk] [path :string]]
+    (os-file-size path))
+  (cut-file! :void [[this OsDisk] [path :string] [len :i64]]
+    (os-cut-file! path len)))
+
+(def os-disk
+  "Default POSIX `Disk` handle."
+  (OsDisk))
+
+;; ---------------------------------------------------------------------------
+;; Shared durable file protocols over any `Disk`
+;; ---------------------------------------------------------------------------
+
 (defn append!
   "Add `data` to the end of the file at `path`. A crash can leave any part of it."
-  [path data]
-  (write-to! path true data))
+  [disk path data]
+  (write-to! disk path true data))
 
 (defn next-path
   "Where the file is written that is to replace the one at `path`."
@@ -147,22 +214,22 @@ extern \"C\" long raft_file_size(const char* path) {
 
 (defn write-next!
   "Add `data` to the file that is to replace the one at `path`, or begin it anew."
-  [path add? data]
-  (write-to! (next-path path) add? data))
+  [disk path add? data]
+  (write-to! disk (next-path path) add? data))
 
 (defn put-in-place!
   "Have the next file as the one at `path`. A crash leaves the one or the other."
-  [path]
-  (done! (cpp/raft_rename_file (next-path path) path) "rename" (next-path path))
-  (sync-dir! (parent-dir path))
+  [disk path]
+  (rename-file! disk (next-path path) path)
+  (sync-dir! disk (parent-dir path))
   nil)
 
 (defn replace!
   "Have `data` as the file at `path`, in place of what there is. A crash leaves the
   one or the other."
-  [path data]
-  (write-next! path false data)
-  (put-in-place! path))
+  [disk path data]
+  (write-next! disk path false data)
+  (put-in-place! disk path))
 
 (defn undamaged?
   "Whether what `bin/scan` found is all that a file of `size` bytes has, but for a last
@@ -179,13 +246,13 @@ extern \"C\" long raft_file_size(const char* path) {
   hadn't returned, and behind it every later one would be lost. Other damage is
   refused. What is returned is on the disk: a process that crashed can have left
   bytes that were never synced, and a node must not act on what can still get lost."
-  [path]
-  (let [raw (bin/read-file path)
-        size (done! (cpp/raft_file_size path) "read" path)
+  [disk path]
+  (let [raw (read-file disk path)
+        size (file-size disk path)
         found (bin/scan raw)]
     (when-not (and (= size (count raw)) (undamaged? found size))
       (throw (ex-info (str "raft: " path " is damaged at byte " (:end found) " of " size)
                       {:path path :at (:end found) :size size})))
-    (done! (cpp/raft_cut_file path (:end found)) "sync" path)
-    (sync-dir! (parent-dir path))
+    (cut-file! disk path (:end found))
+    (sync-dir! disk (parent-dir path))
     {:records (:records found) :bytes (:end found)}))

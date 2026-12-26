@@ -9,6 +9,7 @@
   (db.client/add-node!), and copy its files."
   (:require [db.client :as client]
             [db.copy :as copy]
+            [db.disk :as disk]
             [db.engine :as engine]
             [db.node :as node]
             [raft.core :as core]
@@ -26,15 +27,18 @@
 (defn backup!
   "Copy the data of the node that `conn` is connected to into the directory `dir`, which is
   made. It has everything up to the version `least`, and maybe more. Returns the version."
-  [conn least dir]
-  (when (durable/file-exists? dir)
-    (throw (ex-info (str "db: " dir " is there already") {:dir dir})))
-  (durable/make-dir! dir)
-  (copy/copy-all! (copy/new-copy dir least)
-                  (fn [question] (:reply (client/told! (client/ask! conn {:ask :copy :question question})))))
-  (let [engine (engine/open! dir)]
-    (check! engine)
-    (engine/applied engine)))
+  ([conn least dir]
+   (backup! conn least dir {}))
+  ([conn least dir opts]
+   (let [d (or (:db.io/disk opts) disk/os-disk)]
+     (when (durable/file-exists? d dir)
+       (throw (ex-info (str "db: " dir " is there already") {:dir dir})))
+     (durable/make-dir! d dir)
+     (copy/copy-all! (copy/new-copy d dir least)
+                     (fn [question] (:reply (client/told! (client/ask! conn {:ask :copy :question question})))))
+     (let [engine (engine/open! dir opts)]
+       (check! engine)
+       (engine/applied engine)))))
 
 (defn first-entry!
   "Do the first entry of a new database, which has the rows of `engine`: it does nothing. All is
@@ -48,18 +52,21 @@
 (defn restore!
   "Make the data directory `dir` of the node `id`, which begins a new database alone, with what
   the backup in `from` has. Returns the version that it begins with."
-  [id from dir]
-  (when (node/made? dir)
-    (throw (ex-info (str "db: " dir " has a node's data already") {:dir dir})))
-  (when-not (durable/file-exists? (engine/files-path from))
-    (throw (ex-info (str "db: " from " has no backup, or one that wasn't finished") {:dir from})))
-  (durable/make-dir! dir)
-  (let [backup (engine/open! from)]
-    (copy/copy-all! (copy/new-copy (copy/new-dir! dir) (engine/flushed backup))
-                    (fn [question] (copy/answer! backup question))))
-  (let [engine (copy/use-new-dir! dir)
-        _ (check! engine)
-        entry (first-entry! engine)]
-    ;; last, as the node is made once it has this
-    (storage/open! (node/log-dir dir) (core/first-state id entry nil))
-    (:index entry)))
+  ([id from dir]
+   (restore! id from dir {}))
+  ([id from dir opts]
+   (let [d (or (:db.io/disk opts) disk/os-disk)]
+     (when (node/made? d dir)
+       (throw (ex-info (str "db: " dir " has a node's data already") {:dir dir})))
+     (when-not (durable/file-exists? d (engine/files-path from))
+       (throw (ex-info (str "db: " from " has no backup, or one that wasn't finished") {:dir from})))
+     (durable/make-dir! d dir)
+     (let [backup (engine/open! from opts)]
+       (copy/copy-all! (copy/new-copy d (copy/new-dir! d dir) (engine/flushed backup))
+                       (fn [question] (copy/answer! backup question))))
+     (let [engine (copy/use-new-dir! dir opts)
+           _ (check! engine)
+           entry (first-entry! engine)]
+       ;; last, as the node is made once it has this
+       (storage/open! (node/log-dir dir) (core/first-state id entry nil) {:raft.io/disk d})
+       (:index entry)))))

@@ -3,10 +3,11 @@
   "What a read gives is what the rows in memory and in the files say, and it changes nothing
   but which blocks are kept in memory. It throws when the disk fails."
   (:require [jank2lean :as l :refer [<- by ?_]]
+            [db.disk :as db-disk]
             [db.engine :as engine]
             [db.file :as file]
             [db.proof.blocks :as blocks]
-            [db.proof.disk :as disk :refer [Disk Fate Files]]
+            [db.proof.disk :as disk :refer [DbDiskHandle Disk Fate Files]]
             [db.proof.file :as pf]
             [db.proof.memory :as memory]
             [db.proof.rows :as pr :refer [Row]]
@@ -27,7 +28,11 @@
   [[:id :i64] [:at :i64] [:size :i64] [:newest :i64] [:index [:vec Row]]])
 
 (l/defstruct-model FileState
-  [[:path :string] [:size :i64] [:index [:vec Row]]])
+  [[:file/path :string]
+   [:file/disk DbDiskHandle]
+   [:file/size :i64]
+   [:file/index [:vec Row]]
+   [:db.limits/max-block :i64]])
 
 (l/defstruct-model State
   [[:applied :i64] [:flushed :i64] [:oldest :i64] [:next-id :i64]
@@ -46,10 +51,15 @@
    [:old [:map [:pair :i64 :i64] [:vec Row]]]])
 
 (l/defstruct-model Engine
-  [[:dir :string]
+  [[:engine/dir :string]
+   [:engine/disk DbDiskHandle]
    [:state [:atom State]]
    [:merge [:atom [:maybe Merge]]]
-   [:blocks [:atom KeptBlocks]]])
+   [:blocks [:atom KeptBlocks]]
+   [:db.limits/max-recent :i64]
+   [:db.limits/part-size :i64]
+   [:db.limits/max-block :i64]
+   [:db.limits/copy-part-size :i64]])
 
 (l/defschema db.engine/run-path [[dir :string] [id :i64]] :string)
 (l/defschema db.engine/files-path [[dir :string]] :string)
@@ -57,7 +67,8 @@
 (l/defschema db.engine/oldest [[engine Engine]] :i64)
 (l/defschema db.engine/applied [[engine Engine]] :i64)
 (l/defschema db.engine/flushed [[engine Engine]] :i64)
-(l/defschema db.file/read-block! [[path :string] [at :i64] [size :i64]] [:vec Row])
+(l/defschema db.file/read-part! [[d DbDiskHandle] [path :string] [at :i64] [n :i64]] :string)
+(l/defschema db.file/read-block! [[d DbDiskHandle] [path :string] [at :i64] [size :i64]] [:vec Row])
 (l/defschema db.file/block-at [[index-row Row]] :i64)
 (l/defschema db.file/block-size [[index-row Row]] :i64)
 (l/defschema db.engine/block-id [[run Run] [n :i64]] [:pair :i64 :i64])
@@ -131,14 +142,14 @@
 
 (l/deflemma reading-a-block
   "Where the block of `rows` is, `read-block!` gives them, or it throws."
-  [[w :world] [path :string] [data [:vec :char]] [at :nat] [rows [:vec Row]]]
+  [[w :world] [dh DbDiskHandle] [path :string] [data [:vec :char]] [at :nat] [rows [:vec Row]]]
   (l/given [kept (disk/here? (l/deref-in w disk/disk) path [(l/some-val data)])
             there (bytes/at? (disk/text-of data) at (file/block-bytes rows))
             fit (fits-in-a-block? rows)]
-    (and (= (l/after w (file/read-block! path at (count (file/block-bytes rows))))
+    (and (= (l/after w (file/read-block! dh path at (count (file/block-bytes rows))))
             (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))))
-         (l/=> (l/returns? w (file/read-block! path at (count (file/block-bytes rows))))
-               (= (l/result w (file/read-block! path at (count (file/block-bytes rows)))) rows))))
+         (l/=> (l/returns? w (file/read-block! dh path at (count (file/block-bytes rows))))
+               (= (l/result w (file/read-block! dh path at (count (file/block-bytes rows)))) rows))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [after-it gave] := (reading-a-part w path data at (file/block-bytes rows) kept there))
            (l/have long := (a-block-takes-some-bytes rows fit))
@@ -147,11 +158,11 @@
              [(l/have is := (gave whole))
               (l/have back := (pf/a-block-is-read-back rows (And/left fit) (And/right fit)))
               (l/have some (not (<= (l/int (count (file/block-bytes rows))) 4)) :by [l/omega])
-              (l/simp [file/read-block! after-it is back some])]
+              (l/simp [file/read-block! file/read-part! db-disk/read-part! db-disk/OsDbDisk-DbDisk-read-part! after-it is back some])]
              [(l/have less (not= (l/int (count (l/result w (disk/read-part path at (count (file/block-bytes rows))))))
                                  (l/int (count (file/block-bytes rows))))
                 :by [l/omega])
-              (l/simp [file/read-block! after-it less])])]})
+              (l/simp [file/read-block! file/read-part! db-disk/read-part! db-disk/OsDbDisk-DbDisk-read-part! after-it less])])]})
 
 ;; ---------------------------------------------------------------------------
 ;; A file and what the engine knows of it
@@ -187,7 +198,7 @@
 (l/deflemma reading-a-block-of-a-run
   "`read-block!` of the engine gives the rows of the block, or it throws."
   [[w :world] [engine Engine] [run Run] [n :nat] [blocks [:vec [:vec Row]]]]
-  (l/given [has (has-blocks? (l/deref-in w disk/disk) (:dir engine) run blocks)
+  (l/given [has (has-blocks? (l/deref-in w disk/disk) (:engine/dir engine) run blocks)
             there (< n (count blocks))]
     (and (= (l/after w (engine/read-block! engine run n))
             (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))))
@@ -197,7 +208,7 @@
    :proof [(l/obtain [data [kept same-count ordered each]] := has)
            (l/obtain [at [at-is size-is there-it-is fit _]] := (each n there))
            (l/have here := (disk/what-is-on-the-disk-is-here _ _ _ kept))
-           (l/obtain [after-it gave] := (reading-a-block w (engine/run-path (:dir engine) (:id run)) data at (nth blocks n)
+           (l/obtain [after-it gave] := (reading-a-block w (:engine/disk engine) (engine/run-path (:engine/dir engine) (:id run)) data at (nth blocks n)
                                                          here there-it-is fit))
            (l/have same (= (l/nat (l/int n)) n) :by [l/omega])
            (l/simp :only [engine/read-block! same at-is size-is])
@@ -308,7 +319,7 @@
   "`block!` gives what the block has, from memory or from its file, or it throws."
   [[w :world] [engine Engine] [run Run] [n :nat] [written [:fn :i64 [:vec [:vec Row]]]]]
   (l/given [ready (ready? w engine written)
-            has (has-blocks? (l/deref-in w disk/disk) (:dir engine) run (written (:id run)))
+            has (has-blocks? (l/deref-in w disk/disk) (:engine/dir engine) run (written (:id run)))
             there (< n (count (written (:id run))))]
     (and (only-read? w (l/after w (engine/block! engine run n)) engine written)
          (l/=> (l/returns? w (engine/block! engine run n))
@@ -508,7 +519,7 @@
 (l/deflemma the-newest-in-a-run
   [[w :world] [engine Engine] [run Run] [key :string] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]]]
   (l/given [ready (ready? w engine written)
-            has (has-blocks? (l/deref-in w disk/disk) (:dir engine) run (written (:id run)))]
+            has (has-blocks? (l/deref-in w disk/disk) (:engine/dir engine) run (written (:id run)))]
     (and (only-read? w (l/after w (engine/row-in-run! engine run key version)) engine written)
          (l/=> (l/returns? w (engine/row-in-run! engine run key version))
                (is-the-newest? (rows-of (written (:id run))) key version
@@ -536,7 +547,7 @@
 (l/deflemma the-newest-in-runs
   [[engine Engine] [key :string] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]] [runs [:vec Run]] [w :world]]
   (l/given [ready (ready? w engine written)
-            right (right-runs? (l/deref-in w disk/disk) (:dir engine) runs written)]
+            right (right-runs? (l/deref-in w disk/disk) (:engine/dir engine) runs written)]
     (and (only-read? w (l/after w (engine/row-in-runs! engine runs key version)) engine written)
          (l/=> (l/returns? w (engine/row-in-runs! engine runs key version))
                (is-the-newest? (rows-of-runs runs written) key version
@@ -591,7 +602,7 @@
   (and (ready? w engine written)
        (l/in-world? w (:state engine))
        (right-memory? (:recent (l/deref-in w (:state engine))))
-       (right-runs? (l/deref-in w disk/disk) (:dir engine) (:runs (l/deref-in w (:state engine))) written)
+       (right-runs? (l/deref-in w disk/disk) (:engine/dir engine) (:runs (l/deref-in w (:state engine))) written)
        (pv/older-than? (rows-of-runs (:runs (l/deref-in w (:state engine))) written)
                        (memory-rows (:recent (l/deref-in w (:state engine)))))))
 
@@ -601,7 +612,7 @@
   [[w :world] [engine Engine] [runs [:vec Run]] [key :string] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]]]
   (l/given [ready (ready? w engine written)
             memory-right (right-memory? (:recent (l/deref-in w (:state engine))))
-            files-right (right-runs? (l/deref-in w disk/disk) (:dir engine) runs written)
+            files-right (right-runs? (l/deref-in w disk/disk) (:engine/dir engine) runs written)
             below (pv/older-than? (rows-of-runs runs written) (memory-rows (:recent (l/deref-in w (:state engine)))))]
     (and (only-read? w (l/after w (engine/newest-row! engine runs key version)) engine written)
          (l/=> (l/returns? w (engine/newest-row! engine runs key version))
