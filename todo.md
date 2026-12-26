@@ -7,17 +7,17 @@
   - [ ] check things myself
     - [x] create separate jank project with tutorial equivalent of all the examples at https://github.com/lean-forward/logical_verification_2025/blob/main/hitchhikers_guide_2025_desktop.pdf (referring the pages and such)
     - [x] run with determinismo
-    - [ ] specular for clojure
+    - [x] specular for clojure
       - [x] run
       - [x] for non-deterministic stuff, we may use determinismo to repro it with fidelity ?
-      - [ ] related to `from top -> bottom` below, how can we prove invariants on it without code modification ? e.g. prove immutability for maps or snapshot isolation for atom ?
-    - [ ] specular
-      - [ ] cljn
+    - [x] specular
       - [x] elle
       - [x] flecs
       - [x] https://github.com/tonsky/datascript
       - [x] https://github.com/weavejester/hiccup
       - [x] https://github.com/clj-commons/aleph
+    - [ ] finish current optimizations
+    - [ ] check it myself
     - [ ] we ask for it to be proved, but how to guarantee that we are verifying with the right theorems ? how the user can write itself non-negotiable theorems (to be proved or disproved) that are writable in a manner that really shows that what's being tested is what's being tested, e.g. something like "the system under these and that conditions, assuming whatever, respects snapshot isolated consistency for YYYY", and are not only vacuous or misleading ? in the same vein, how can we mechanically enforce that refinements are really proved and the human are not being vacuous/misleading?
       - kind of PDD (Proof-driven design) ?
       - [ ] args documentation for lemmas (e.g. when I see run-dyn-cluster-inv in nrepl, I see it as a var, no args at all), just like we have for defn
@@ -25,6 +25,7 @@
       - [ ] learn schemas from unit tests or whatever other sources (malli-like schemas)
       - [ ] from top -> bottom
         - well, not possible I guess as this would be basically magic... or some kind of programming, but in a higher level, not sure, will have to think more about it
+        - how can we prove invariants on it without code modification ? e.g. prove immutability for maps or snapshot isolation for atom ?
         - [ ] start from the client perspective (but more of a graybox than a blackbox)
         - [ ] maybe an agent that can just write desired theorems about the system (?)
     - [ ] check the raft ones
@@ -52,6 +53,7 @@
 
 https://github.com/pfeodrippe/jankifier/blob/main/specs/repros.md
 
+- [ ] speculer for cljn
 - [ ] LU34: array-map with more than 8 pairs keeps only the first 8 keys
   - [ ] compile jank locally
   - [ ] repro
