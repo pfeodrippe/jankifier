@@ -1,0 +1,417 @@
+;; Transactions that only read.
+(ns db.proof.reads
+  "Transactions that only read aren't in the log. They read at the version that a leader gave
+  them, which first made sure that it was still the leader (db.requests/newest-version,
+  raft.proof.reads-safety). They have their place among the others all the same: right behind the
+  one that made their version. With them, too, the transactions are strictly serializable."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [db.engine :as engine]
+            [db.requests :as requests]
+            [db.proof.clients :as clients]
+            [db.proof.cluster :as cluster :refer [DbNode]]
+            [db.proof.reading :as pg :refer [Engine State]]
+            [db.proof.rows :as pr :refer [Row]]
+            [db.proof.serializable :as serial :refer [Arrows Graph]]
+            [db.proof.transactions :as txns :refer [Command Outcome Txn]]
+            [raft.protocol :as protocol]
+            [raft.proof.crash :refer [Node]]
+            [raft.proof.membership :as m]
+            [raft.proof.model :refer [Entry]]
+            [raft.proof.node :as n]
+            [raft.proof.node-safety :as ns]
+            [raft.proof.reads-safety :as confirmed]
+            [raft.proof.system-safety :as raft :refer [SysAction]]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]))
+
+;; ---------------------------------------------------------------------------
+;; The version that a node gives
+;; ---------------------------------------------------------------------------
+
+(l/defschema requests/newest-version [[node DbNode]] [:maybe :i64])
+
+(l/defthm the-newest-version-is-the-commit-index
+  "A node that did the first entries of the history, none that it doesn't know to be committed
+  (db.proof.cluster/a-node-does-what-is-committed), gives its commit index as the version, or none."
+  [[w :world] [node DbNode] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat]]
+  (l/given [did (cluster/did-the-first? w (l/deref-in w (:engine node)) written saved history n)
+            known (<= n (:commit-index (l/deref-in w (:state (:server node)))))]
+    (or (= (l/result w (requests/newest-version node)) nil)
+        (= (l/result w (requests/newest-version node))
+           (l/some-val (:commit-index (l/deref-in w (:state (:server node))))))))
+  {:proof [(l/obtain [_ applied _] := did)
+           (l/simp :at applied)
+           (l/simp [requests/newest-version engine/applied applied])
+           l/grind]})
+
+(l/defmutant a-version-from-a-node-that-is-behind
+  "A node that is still copying gives the version that it has: the client would read an old one."
+  requests/newest-version
+  {(when (>= done (:commit-index (deref (:state (:server node))))) done)
+   done}
+  {:noticed-by [the-newest-version-is-the-commit-index]})
+
+;; ---------------------------------------------------------------------------
+;; The graph with the reads
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model ReadTxn
+  [[:txn Txn]         ; what it read, and at which version: its :seen
+   [:asked :nat]      ; how many actions the cluster had done when it asked for a version
+   [:answered :nat]]) ; and when it had one
+
+(l/defprop right-read?
+  "Whether the version of `r` is the commit index of a leader that confirmed it (raft.rpc): a
+  majority told it that they were in its term, each at some moment after `r` was asked."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]] [r ReadTxn]]
+  (and (<= (:asked r) (:answered r))
+       (l/exists [acks [:vec :i32]
+                  leader :in (l/result w (raft/sys-run-cluster universe init token (List/take (:answered r) actions)))]
+         (and (= (:ok (protocol/confirm-read-index (:mem leader) acks)) true)
+              (= (:seen (:txn r)) (:commit-index (:mem leader)))
+              (l/forall [id :in acks]
+                (l/exists [k :nat node :in (l/result w (raft/sys-run-cluster universe init token (List/take k actions)))]
+                  (and (<= (:asked r) k) (<= k (:answered r))
+                       (= (:id (:mem node)) id)
+                       (= (:current-term (:mem node)) (:current-term (:mem leader))))))))))
+
+;; In the graph the number of a committed transaction is twice its version, and those between are
+;; the reads.
+(l/defprop is-write?
+  "Whether `x` stands for the committed transaction with the version `a`."
+  [[x :nat] [a :nat]]
+  (= x (* 2 a)))
+
+(l/defprop is-read?
+  "Whether `x` stands for `r`."
+  [[reads [:vec ReadTxn]] [x :nat] [r ReadTxn]]
+  (l/exists [i :nat] (and (= x (+ (* 2 i) 1)) (< i (l/len reads)) (= (nth reads i) r))))
+
+(l/defprop between-writes?
+  "Whether `arrow` goes from the committed transaction `x` to `y`."
+  [[arrow Arrows] [x :nat] [y :nat]]
+  (l/exists [a :nat b :nat] (and (is-write? x a) (is-write? y b) (arrow a b))))
+
+(l/defprop reads-it?
+  "Whether the read `y` reads a key that `x` wrote, at a version that has it (wr)."
+  [[past [:vec Outcome]] [reads [:vec ReadTxn]] [x :nat] [y :nat]]
+  (l/exists [a :nat r ReadTxn o Outcome key :string]
+    (and (is-write? x a) (is-read? reads y r) (serial/committed-at? past a o)
+         (serial/writes? (:txn o) key) (serial/reads? (:txn r) key)
+         (<= (:version o) (:seen (:txn r))))))
+
+(l/defprop writes-what-it-read?
+  "Whether `y` writes a key that `x` has read at an older version (rw)."
+  [[past [:vec Outcome]] [reads [:vec ReadTxn]] [x :nat] [y :nat]]
+  (l/exists [r ReadTxn b :nat o Outcome key :string]
+    (and (is-read? reads x r) (is-write? y b) (serial/committed-at? past b o)
+         (serial/reads? (:txn r) key) (serial/writes? (:txn o) key)
+         (< (:seen (:txn r)) (:version o)))))
+
+(l/defprop known-before?
+  "Whether some node knew that the transaction with the number `a` is committed before `r` was
+  asked, as is so when a client had the answer for `a` then."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]] [a :nat] [r ReadTxn]]
+  (l/exists [k :nat node :in (l/result w (raft/sys-run-cluster universe init token (List/take k actions)))]
+    (and (<= k (:asked r)) (<= a (:commit-index (:mem node))))))
+
+(l/defprop sent-after?
+  "Whether nobody had sent the transaction with the number `b` when `r` had its version."
+  [[actions [:vec SysAction]] [history [:vec Entry]] [r ReadTxn] [b :nat]]
+  (l/exists [i :nat e Entry]
+    (and (= b (+ i 1)) (< i (l/len history)) (= (nth history i) e)
+         (not (l/in? (:command e) (cons nil (cons 0 (raft/commands-in (List/take (:answered r) actions)))))))))
+
+(l/defprop earlier?
+  "Whether `x` had its answer before `y` was sent (rt). `reads` are in the order in which they were
+  asked, so the first of two is the one that comes first."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]
+   [history [:vec Entry]] [reads [:vec ReadTxn]] [x :nat] [y :nat]]
+  (or (between-writes? (fn [[a :nat] [b :nat]] (clients/done-before? w universe init token actions history a b)) x y)
+      (l/exists [a :nat r ReadTxn] (and (is-write? x a) (is-read? reads y r) (known-before? w universe init token actions a r)))
+      (l/exists [r ReadTxn b :nat] (and (is-read? reads x r) (is-write? y b) (sent-after? actions history r b)))
+      (l/exists [r ReadTxn s ReadTxn]
+        (and (is-read? reads x r) (is-read? reads y s) (< x y) (<= (:answered r) (:asked s))))))
+
+(l/defspec graph-with
+  "Elle's graph of the committed transactions `past` and of `reads`."
+  [[past [:vec Outcome]] [reads [:vec ReadTxn]] [earlier? Arrows]] Graph
+  (serial/graph
+    (fn [[x :nat] [y :nat]] (between-writes? (fn [[a :nat] [b :nat]] (serial/writes-again? past a b)) x y))
+    (fn [[x :nat] [y :nat]] (or (between-writes? (fn [[a :nat] [b :nat]] (serial/reads-it? past a b)) x y) (reads-it? past reads x y)))
+    (fn [[x :nat] [y :nat]] (or (between-writes? (fn [[a :nat] [b :nat]] (serial/writes-what-it-read? past a b)) x y) (writes-what-it-read? past reads x y)))
+    (fn [[x :nat] [y :nat]] (between-writes? (fn [[a :nat] [b :nat]] (serial/same-client? past a b)) x y))
+    earlier?))
+
+;; ---------------------------------------------------------------------------
+;; The order
+;; ---------------------------------------------------------------------------
+
+(l/defspec version-of
+  "The version that `x` makes, or that it reads."
+  [[reads [:vec ReadTxn]] [x :nat]] :nat
+  (if (= (mod x 2) 0)
+    (quot x 2)
+    (l/nat (:seen (:txn (nth reads (quot x 2)))))))
+
+(l/defspec turn-of
+  "At one version: the transaction that makes it is first, then the reads in their order."
+  [[x :nat]] :nat
+  (if (= (mod x 2) 0) 0 x))
+
+(l/defprop goes-before?
+  [[reads [:vec ReadTxn]] [x :nat] [y :nat]]
+  (or (< (version-of reads x) (version-of reads y))
+      (and (= (version-of reads x) (version-of reads y)) (< (turn-of x) (turn-of y)))))
+
+(l/deflemma the-place-of-a-write
+  [[reads [:vec ReadTxn]] [x :nat] [a :nat]]
+  (l/given [is (is-write? x a)]
+    (and (= (version-of reads x) a) (= (turn-of x) 0)))
+  {:proof [(l/unfold is-write? :at is)
+           (l/have even (= (mod x 2) 0) := (by l/omega))
+           (l/have half (= (quot x 2) a) := (by l/omega))
+           (l/simp [version-of turn-of even half])]})
+
+(l/deflemma the-place-of-a-read
+  [[reads [:vec ReadTxn]] [x :nat] [r ReadTxn]]
+  (l/given [is (is-read? reads x r)]
+    (and (= (version-of reads x) (l/nat (:seen (:txn r)))) (= (turn-of x) x) (< 0 x)))
+  {:proof [(l/obtain [i at inside its] := is)
+           (l/have odd (= (mod x 2) 1) := (by l/omega))
+           (l/have half (= (quot x 2) i) := (by l/omega))
+           (l/unfold version-of turn-of)
+           (l/rw [half its])
+           (l/simp [odd])
+           l/omega]})
+
+(l/deflemma a-read-is-one-of-them
+  [[reads [:vec ReadTxn]] [x :nat] [r ReadTxn]]
+  (l/given [is (is-read? reads x r)]
+    (l/in? r reads))
+  {:proof [(l/obtain [i at inside its] := is)
+           (l/rw [(<- its) List/nth-by-lookup (List/lookup-inside inside)])
+           l/simp]})
+
+(l/deflemma between-writes-in-order
+  [[reads [:vec ReadTxn]] [arrow Arrows] [x :nat] [y :nat]]
+  (l/given [up (l/forall [a :nat b :nat] (l/=> (arrow a b) (< a b)))
+            its (between-writes? arrow x y)]
+    (goes-before? reads x y))
+  {:proof [(l/obtain [a b is-a is-b goes] := its)
+           (l/have less := (up a b goes))
+           (l/obtain [from _] := (the-place-of-a-write reads x a is-a))
+           (l/obtain [to _] := (the-place-of-a-write reads y b is-b))
+           (l/exact (Or/inl (by (l/rw [from to]) (l/exact less))))]})
+
+;; ---------------------------------------------------------------------------
+;; What a read knows
+;; ---------------------------------------------------------------------------
+
+(l/deflemma the-first-of-the-first
+  [[actions [:vec SysAction]] [j :nat] [k :nat]]
+  (l/given [le (<= j k)]
+    (= (concat (List/take j actions) (List/drop j (List/take k actions))) (List/take k actions)))
+  {:proof [(l/have first-ones (= (List/take j actions) (List/take j (List/take k actions)))
+             :by [(l/rw [List/take-take])
+                  (l/have least (= (min j k) j) := (by l/omega))
+                  (l/rw [least])])
+           (l/rw [first-ones List/take-append-drop])]})
+
+(l/deflemma a-read-knows-what-was-known
+  "What a node knew to be committed before a read was asked isn't newer than what it reads."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]] [r ReadTxn] [k :nat] [node Node]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true)
+            short (< (raft/work actions) 9223372036854775807)
+            right (right-read? w universe init token actions r)
+            before (<= k (:asked r))
+            node-in (l/in? node (l/result w (raft/sys-run-cluster universe init token (List/take k actions))))]
+    (<= (:commit-index (:mem node)) (:seen (:txn r))))
+  {:proof [(l/obtain [later [acks [leader [leader-in [confirmed [reads told]]]]]] := right)
+           (l/have so-far := (the-first-of-the-first actions k (:asked r) before))
+           (l/have then := (the-first-of-the-first actions (:asked r) (:answered r) later))
+           (l/have all (= (concat (List/take k actions) (concat (List/drop k (List/take (:asked r) actions)) (List/drop (:asked r) (List/take (:answered r) actions))))
+                          (List/take (:answered r) actions))
+             :by [(l/rw [(<- List/append-assoc) so-far then])])
+           (l/have less := (confirmed/less-work-before (List/take (:answered r) actions) _ (List/drop (:answered r) actions) l/rfl))
+           (l/rw [List/take-append-drop] :at less)
+           (l/have in-its-term (l/forall [id :in acks]
+                                 (confirmed/was-in-term? w token universe init
+                                   (concat (List/take k actions) (List/drop k (List/take (:asked r) actions)))
+                                   (List/drop (:asked r) (List/take (:answered r) actions)) id (:current-term (:mem leader))))
+             :by [(l/intro id id-in)
+                  (l/rw [so-far])
+                  (l/obtain [j [v [v-in [least [most [v-id v-term]]]]]] := (told id id-in))
+                  (l/have one := (the-first-of-the-first actions (:asked r) j least))
+                  (l/have two := (the-first-of-the-first actions j (:answered r) most))
+                  (l/refine [(List/drop (:asked r) (List/take j actions)) (List/drop j (List/take (:answered r) actions)) ?_ [v ?_ v-id v-term]])
+                  [(l/have same (= (concat (List/take (:asked r) actions) (List/drop (:asked r) (List/take (:answered r) actions)))
+                                   (concat (List/take (:asked r) actions)
+                                           (concat (List/drop (:asked r) (List/take j actions)) (List/drop j (List/take (:answered r) actions)))))
+                     :by [(l/rw [then (<- List/append-assoc) one two])])
+                   (l/exact (List/same-beginning-same-rest same))]
+                  [(l/rw [one])
+                   (l/exact v-in)]])
+           (l/have knows := (confirmed/a-confirmed-read-misses-nothing w token universe init (List/take k actions) (List/drop k (List/take (:asked r) actions))
+                              (List/drop (:asked r) (List/take (:answered r) actions)) acks ok (by (l/rw [all]) l/omega) leader (by (l/rw [all]) (l/exact leader-in)) confirmed
+                              in-its-term node node-in))
+           (l/obtain [_ _ _ is _ _] := (confirmed/what-is-confirmed _ acks confirmed))
+           (l/rw [is (<- reads)] :at knows)
+           (l/exact knows)]})
+
+;; ---------------------------------------------------------------------------
+;; No cycle
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-commit-index-is-a-number
+  [[nodes [:vec Node]] [history [:vec Entry]] [node Node]]
+  (l/given [keep (= (n/all-keep-to? nodes history) true)
+            node-in (l/in? node nodes)]
+    (<= 0 (:commit-index (:mem node))))
+  {:proof [(l/simp :only [n/all-keep-to? List/every-iff-each] :at keep)
+           (l/have keeps := (keep node node-in))
+           (l/simp [n/keeps-to?] :at keeps)
+           l/omega]})
+
+(l/deflemma a-version-is-a-number
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]
+   [history [:vec Entry]] [r ReadTxn]]
+  (l/given [keep (l/forall [k :nat]
+                   (= (n/all-keep-to? (l/result w (raft/sys-run-cluster universe init token (List/take k actions))) history)
+                      true))
+            right (right-read? w universe init token actions r)]
+    (<= 0 (:seen (:txn r))))
+  {:proof [(l/obtain [_ [acks [leader [leader-in [_ [reads _]]]]]] := right)
+           (l/rw [reads])
+           (l/exact (a-commit-index-is-a-number _ history leader (keep _) leader-in))]})
+
+(l/deflemma real-time-goes-on
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]
+   [history [:vec Entry]] [reads [:vec ReadTxn]] [x :nat] [y :nat]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true)
+            short (< (raft/work actions) 9223372036854775807)
+            keep (l/forall [k :nat]
+                   (= (n/all-keep-to? (l/result w (raft/sys-run-cluster universe init token (List/take k actions))) history)
+                      true))
+            known (l/forall [k :nat
+                             node :in (l/result w (raft/sys-run-cluster universe init token (List/take k actions)))
+                             e :in (List/take (l/nat (l/int (:commit-index (:mem node)))) history)]
+                    (l/in? (:command e) (cons nil (cons 0 (raft/commands-in (List/take k actions))))))
+            right (l/forall [r :in reads] (right-read? w universe init token actions r))
+            before (earlier? w universe init token actions history reads x y)]
+    (goes-before? reads x y))
+  {:proof [(l/unfold earlier? :at before)
+           (l/rcases before [writes a-read a-write two-reads])
+           [(l/exact (between-writes-in-order reads _ x y
+                       (fn [a b goes] (clients/what-is-sent-later-comes-later w universe init token actions history a b known goes)) writes))]
+           ;; From a transaction to a read.
+           [(l/obtain [a r is-a is-r [k node node-in soon least]] := a-read)
+            (l/have r-in (l/in? r reads) := (a-read-is-one-of-them reads y r is-r))
+            (l/have knows := (a-read-knows-what-was-known w universe init token actions r k node ok short (right r r-in) soon node-in))
+            (l/obtain [from from-turn] := (the-place-of-a-write reads x a is-a))
+            (l/obtain [to to-turn after] := (the-place-of-a-read reads y r is-r))
+            (l/unfold goes-before?)
+            l/omega]
+           ;; From a read to a transaction.
+           [(l/obtain [r b is-r is-b [i e is inside its unsent]] := a-write)
+            (l/have r-in (l/in? r reads) := (a-read-is-one-of-them reads x r is-r))
+            (l/have its-right := (right r r-in))
+            (l/have number := (a-version-is-a-number w universe init token actions history r keep its-right))
+            (l/obtain [_ [acks [leader [leader-in [_ [seen _]]]]]] := its-right)
+            (l/have less := (clients/what-is-sent-later-comes-later w universe init token actions history (l/nat (:seen (:txn r))) b known
+                              [(:answered r) leader i e leader-in (by l/omega) is inside its unsent]))
+            (l/obtain [from _] := (the-place-of-a-read reads x r is-r))
+            (l/obtain [to _] := (the-place-of-a-write reads y b is-b))
+            (l/unfold goes-before?)
+            l/omega]
+           ;; From a read to a read.
+           [(l/obtain [r s is-r is-s first-one soon] := two-reads)
+            (l/obtain [_ [acks [leader [leader-in [_ [seen _]]]]]] := (right r (a-read-is-one-of-them reads x r is-r)))
+            (l/have knows := (a-read-knows-what-was-known w universe init token actions s (:answered r) leader ok short
+                               (right s (a-read-is-one-of-them reads y s is-s)) soon leader-in))
+            (l/obtain [from from-turn _] := (the-place-of-a-read reads x r is-r))
+            (l/obtain [to to-turn _] := (the-place-of-a-read reads y s is-s))
+            (l/unfold goes-before?)
+            l/omega]]})
+
+(l/deflemma each-dependency-goes-on
+  "What a transaction depends on goes before it, and it goes before what overwrites its reads."
+  [[log [:vec Command]] [reads [:vec ReadTxn]] [before? Arrows] [x :nat] [y :nat]]
+  (l/given [right (serial/right-log? log)
+            numbers (l/forall [r :in reads] (<= 0 (:seen (:txn r))))
+            in-time (l/forall [x :nat y :nat] (l/=> (before? x y) (goes-before? reads x y)))]
+    (and (l/=> (serial/depends? (graph-with (txns/outcomes log) reads before?) serial/in-real-time x y) (goes-before? reads x y))
+         (l/=> (serial/overwrites? (graph-with (txns/outcomes log) reads before?) x y) (goes-before? reads x y))))
+  {:proof [(l/have up := (fn [a b] (serial/each-arrow-goes-up log a b right)))
+           (l/have again (l/=> (between-writes? (fn [[a :nat] [b :nat]] (serial/writes-again? (txns/outcomes log) a b)) x y) (goes-before? reads x y))
+             := (between-writes-in-order reads _ x y (fn [a b goes] (up a b (Or/inl goes)))))
+           (l/have has-it (l/=> (between-writes? (fn [[a :nat] [b :nat]] (serial/reads-it? (txns/outcomes log) a b)) x y) (goes-before? reads x y))
+             := (between-writes-in-order reads _ x y (fn [a b goes] (up a b (Or/inr (Or/inl goes))))))
+           (l/have over (l/=> (between-writes? (fn [[a :nat] [b :nat]] (serial/writes-what-it-read? (txns/outcomes log) a b)) x y) (goes-before? reads x y))
+             := (between-writes-in-order reads _ x y (fn [a b goes] (up a b (Or/inr (Or/inr (Or/inl goes)))))))
+           (l/have client (l/=> (between-writes? (fn [[a :nat] [b :nat]] (serial/same-client? (txns/outcomes log) a b)) x y) (goes-before? reads x y))
+             := (between-writes-in-order reads _ x y (fn [a b goes] (up a b (Or/inr (Or/inr (Or/inr goes)))))))
+           (l/have a-read (l/=> (reads-it? (txns/outcomes log) reads x y) (goes-before? reads x y))
+             :by [(l/intro [a [r [o [key [is-a [is-r [[_ [_ its]] [_ [_ has]]]]]]]]])
+                  (l/obtain [from from-turn] := (the-place-of-a-write reads x a is-a))
+                  (l/obtain [to to-turn after] := (the-place-of-a-read reads y r is-r))
+                  (l/unfold goes-before?)
+                  l/omega])
+           (l/have an-older-one (l/=> (writes-what-it-read? (txns/outcomes log) reads x y) (goes-before? reads x y))
+             :by [(l/intro [r [b [o [key [is-r [is-b [[_ [_ its]] [_ [_ older]]]]]]]]])
+                  (l/have number := (numbers r (a-read-is-one-of-them reads x r is-r)))
+                  (l/obtain [from _] := (the-place-of-a-read reads x r is-r))
+                  (l/obtain [to _] := (the-place-of-a-write reads y b is-b))
+                  (l/unfold goes-before?)
+                  l/omega])
+           (l/have time := (in-time x y))
+           (l/simp [serial/depends? serial/of-writes? serial/overwrites? graph-with])
+           (l/grind)]})
+
+(l/defprop in-one-order?
+  "Whether `g` has none of the cycles that Adya's levels forbid."
+  [[g Graph]]
+  (and (not (serial/cycle-of-writes-and-reads? g serial/in-real-time))
+       (not (serial/cycle-under-snapshots? g serial/in-real-time))
+       (not (serial/cycle-with-an-overwritten-read? g serial/in-real-time))))
+
+(l/defthm strictly-serializable-with-reads
+  "Whatever happens to the cluster, its transactions are strictly serializable, those that only
+  read included: Elle's graph of all of them has no cycle. In it a read comes after each
+  transaction whose answer was there before it was asked, before each that was sent after it had
+  its version, and after each read that was over before."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]] [reads [:vec ReadTxn]]]
+  (l/given [ok (= (m/dyn-ids-ok? universe init) true)
+            short (< (raft/work actions) 9223372036854775807)
+            right (l/forall [r :in reads] (right-read? w universe init token actions r))]
+    (l/exists [history [:vec Entry]]
+      (and (ns/numbered? history)
+           (l/forall [k :nat]
+             (= (n/all-keep-to? (l/result w (raft/sys-run-cluster universe init token (List/take k actions))) history)
+                true))
+           (serial/right-log? (cluster/commands-of history))
+           (in-one-order?
+             (graph-with (txns/outcomes (cluster/commands-of history)) reads
+                         (fn [[x :nat] [y :nat]] (earlier? w universe init token actions history reads x y)))))))
+  {:proof [(l/obtain [history numbered few keep known] := (raft/one-history w universe init token actions ok short))
+           (l/have right-log := (cluster/a-history-is-a-right-log history numbered (by l/omega)))
+           (l/have each := (fn [x y] (each-dependency-goes-on (cluster/commands-of history) reads
+                                       (fn [x y] (earlier? w universe init token actions history reads x y)) x y right-log
+                                       (fn [r r-in] (a-version-is-a-number w universe init token actions history r keep (right r r-in)))
+                                       (fn [x y before] (real-time-goes-on w universe init token actions history reads x y ok short keep known right before)))))
+           (l/refine [history numbered keep right-log
+                      (serial/a-graph-in-order-has-no-cycle _ (goes-before? reads) ?_ ?_
+                        (fn [x y arrow] ((And/left (each x y)) arrow))
+                        (fn [x y arrow] ((And/right (each x y)) arrow)))])
+           [(l/intro x y z one two)
+            (l/unfold goes-before? :at [one two])
+            (l/unfold goes-before?)
+            l/omega]
+           [(l/intro x back)
+            (l/unfold goes-before? :at back)
+            l/omega]]})

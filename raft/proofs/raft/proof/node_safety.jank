@@ -984,83 +984,94 @@
     (and (ms/dyn-commit-ok? init nodes G lid t xs c)
          (= history (List/drop 1 (List/take (+ (l/nat (l/int c)) 1) xs))))))
 
+(l/defspec from-nothing
+  "Nothing is known of how far the leaders of the terms got."
+  [[_u :nat]] :nat
+  0)
+
 (l/defprop ordinary?
   "The invariant of raft.proof.membership-safety, for some logs and leaders of the terms,
-  by which `history` is committed, and the one of raft.proof.leader-commits."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  by which `history` is committed, and the one of raft.proof.leader-commits, where the leader
+  of each term got at least as far as `least` says."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
   (l/exists [G [:fn :nat [:vec Entry]] lid [:fn :nat :i32] L [:fn :i32 [:vec Entry]]]
     (and (ms/dyn-inv? universe init cap nodes G lid L)
          (committed? init nodes G lid history)
-         (l/exists [tops [:fn :nat :nat]] (who/who-committed? init nodes G lid tops)))))
+         (l/exists [tops [:fn :nat :nat]]
+           (and (l/forall [u :nat] (<= (least u) (tops u)))
+                (who/who-committed? init nodes G lid tops))))))
 
 (l/defprop inv?
   "It holds for a cluster beside this one."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
   (l/exists [ms [:vec Node]]
-    (and (all-beside? ms nodes) (ordinary? universe init cap ms history))))
+    (and (all-beside? ms nodes) (ordinary? universe init cap ms history least))))
 
 (l/deflemma ordinary-later
   "It allows for longer logs."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (ordinary? universe init cap nodes history)]
-    (ordinary? universe init (+ cap 1) nodes history)
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (ordinary? universe init cap nodes history least)]
+    (ordinary? universe init (+ cap 1) nodes history least)
     {:proof
      [(l/obtain [G lid L kept fixed whose] := inv)
       (l/exact [G lid L (ms/dyn-inv-cap-mono universe init cap _ G lid L kept) fixed whose])]}))
 
 (l/deflemma inv-later
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
-    (inv? universe init (+ cap 1) nodes history)
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
+    (inv? universe init (+ cap 1) nodes history least)
     {:proof
      [(l/obtain [ms near kept] := inv)
-      (l/exact [ms near (ordinary-later universe init cap ms history kept)])]}))
+      (l/exact [ms near (ordinary-later universe init cap ms history least kept)])]}))
 
 (l/deflemma ordinary-restarted
   "A restart keeps it."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [crash :bool]]
-  (l/given [inv (ordinary? universe init cap nodes history)]
-    (ordinary? universe init cap (map (fn [n] (restarted-after n target crash)) nodes) history)
+  (l/given [inv (ordinary? universe init cap nodes history least)]
+    (ordinary? universe init cap (map (fn [n] (restarted-after n target crash)) nodes) history least)
     {:proof
-     [(l/obtain [G lid L kept [t xs c ok same] [tops whose]] := inv)
+     [(l/obtain [G lid L kept [t xs c ok same] [tops far whose]] := inv)
       (l/have kept-too := kept)
       (l/obtain [_ _ _ _ _ snaps _] := kept-too)
       (l/rw [(<- (restart-nodes-after nodes target crash))])
       (l/exact [G lid L (ms/restart-dyn-inv universe init cap _ target crash G lid L kept)
                 [t xs c (ms/restart-dyn-commit-ok init nodes target crash G lid t xs c ok) same]
-                [tops (who/who-committed-after-a-restart init nodes target crash G lid tops whose
+                [tops far (who/who-committed-after-a-restart init nodes target crash G lid tops whose
                         (fn [y y-in] (by (l/obtain [_ _ _ _ less _] := (snaps y y-in)) (l/exact less))))]])]}))
 
 (l/deflemma ordinary-step
   "A step of raft.proof.membership keeps it."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [step Step]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 9223372036854775807)
             addressed (ms/dyn-addressed? (s/network nodes) target step)
-            inv (ordinary? universe init cap nodes history)]
+            inv (ordinary? universe init cap nodes history least)]
     (ordinary? universe init (+ cap 1)
-               (map (fn [n] (restarted-after (stepped n target step) target (:crash step))) nodes) history)
+               (map (fn [n] (restarted-after (stepped n target step) target (:crash step))) nodes) history least)
     {:proof
-     [(l/obtain [G lid L kept [t xs c ok same] [tops whose]] := inv)
+     [(l/obtain [G lid L kept [t xs c ok same] [tops far whose]] := inv)
       (l/obtain [G2 lid2 L2 [kept2 stays what]]
         := (ms/dyn-step-nodes-inv w universe init cap _ target step distinct valid small addressed G lid L kept))
       (l/rw [step-nodes-stepped] :at [kept2 stays what])
       (l/have whose-then (l/exists [tops2 [:fn :nat :nat]]
-                           (who/who-committed? init (map (fn [n] (stepped n target step)) nodes) G2 lid2 tops2))
+                           (and (l/forall [u :nat] (<= (least u) (tops2 u)))
+                                (who/who-committed? init (map (fn [n] (stepped n target step)) nodes) G2 lid2 tops2)))
         :by [(l/obtain (or [none logs leaders] [x mv]) := what)
-             [(l/rw [none logs leaders]) (l/exact [tops whose])]
-             [(l/exact (who/who-committed-after-a-step universe init cap _ nodes _ x step G G2 lid lid2 L L2 tops
-                         mv kept kept2 stays whose))]])
-      (l/have again := (ordinary-restarted universe init _ _ history target (:crash step)
+             [(l/rw [none logs leaders]) (l/exact [tops far whose])]
+             [(l/obtain [tops2 further whose2]
+                := (who/who-committed-after-a-step universe init cap _ nodes _ x step G G2 lid lid2 L L2 tops
+                     mv kept kept2 stays whose))
+              (l/exact [tops2 (fn [u] (Nat/le-trans (far u) (further u))) whose2])]])
+      (l/have again := (ordinary-restarted universe init _ _ history least target (:crash step)
                          [G2 lid2 L2 kept2 [t xs c (stays t xs c ok) same] whose-then]))
       (l/simp :only [List/map-map] :at again)
       (l/exact again)]}))
 
 (l/deflemma nodes-synced
   "The nodes are synced."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (l/forall [n :in nodes] (synced? n))
     {:proof
      [(l/intro n n-in)
@@ -1072,8 +1083,8 @@
 
 (l/deflemma nodes-ids
   "The nodes are those of `universe`."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (= (map (fn [n] (:id (:mem n))) nodes) universe)
     {:proof
      [(l/obtain [ms near [G lid L [[same _] _] _]] := inv)
@@ -1163,21 +1174,21 @@
 
 (l/deflemma acting-inv
   "A step that is one of raft.proof.crash there keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [step Step] [step2 Step]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 9223372036854775807)
             known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
             as (acts-as? nodes target step step2)
             addressed (l/forall [net [:vec Message]]
                         (l/implies (sent-too? (s/network nodes) net) (ms/dyn-addressed? net target step2)))
-            inv (inv? universe init cap nodes history)]
-    (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history)
+            inv (inv? universe init cap nodes history least)]
+    (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history least)
     {:proof
      [(l/obtain [ms near kept] := inv)
       (l/rw [(real-step-and-restart w nodes target step known)])
       (l/exact [_ (all-beside-mapped ms nodes _ _ near
                     (fn [m _ n n-in one] (acts-beside nodes m n target step step2 as n-in one)))
-                (ordinary-step w universe init cap ms history target step2 distinct valid small
+                (ordinary-step w universe init cap ms history least target step2 distinct valid small
                   (addressed _ (sent-beside ms nodes near)) kept)])]}))
 
 (l/defprop still?
@@ -1209,18 +1220,18 @@
 
 (l/deflemma still-step-inv
   "Such a step keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [step Step]]
   (l/given [known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
             still (l/forall [n :in nodes] (still? n target step))
-            inv (inv? universe init cap nodes history)]
-    (inv? universe init cap (l/result w (n/step-and-restart nodes target step)) history)
+            inv (inv? universe init cap nodes history least)]
+    (inv? universe init cap (l/result w (n/step-and-restart nodes target step)) history least)
     {:proof
      [(l/obtain [ms near kept] := inv)
       (l/rw [(real-step-and-restart w nodes target step known)])
       (l/exact [_ (all-beside-mapped ms nodes _ _ near
                     (fn [m _ n n-in one] (beside-restarted _ _ target (:crash step) (still n n-in m one))))
-                (ordinary-restarted universe init cap ms history target (:crash step) kept)])]}))
+                (ordinary-restarted universe init cap ms history least target (:crash step) kept)])]}))
 
 (l/defprop only-node?
   "`x` is the only node with id `target`."
@@ -1229,14 +1240,14 @@
 
 (l/deflemma only-node-of
   "The nodes have different ids."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [x Node]]
   (l/given [distinct (l/nodup? universe)
-            inv (inv? universe init cap nodes history)
+            inv (inv? universe init cap nodes history least)
             x-in (l/in? x nodes) is-target (= (:id (:mem x)) target)]
     (only-node? nodes target x)
     {:proof
-     [(l/have ids := (nodes-ids universe init cap nodes history inv))
+     [(l/have ids := (nodes-ids universe init cap nodes history least inv))
       (l/intro n n-in mine)
       (l/exact (ss/node-of-id nodes n x (by (l/rw [ids]) (l/exact distinct)) n-in x-in
                               (Eq/trans mine (Eq/symm is-target))))]}))
@@ -1270,7 +1281,7 @@
 
 (l/deflemma step-beside-inv
   "A step that raft.proof.crash doesn't have keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [step Step]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 9223372036854775807)
             known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
@@ -1278,20 +1289,20 @@
             single (not= (:kind step) :submit-batch)
             there (l/forall [n :in nodes]
                     (l/implies (= (:id (:mem n)) target) (= (aside? (:mem n) step) true)))
-            inv (inv? universe init cap nodes history)]
-    (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history)
+            inv (inv? universe init cap nodes history least)]
+    (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history least)
     {:proof
      [(l/if [does (l/exists [x :in nodes]
                     (and (= (:id (:mem x)) target) (= (starts-election? (:mem x) step) true)))]
         [(l/obtain [x x-in is-target starts] := does)
-         (l/have only := (only-node-of universe init cap nodes history target x distinct inv x-in is-target))
-         (l/refine (acting-inv w universe init cap nodes history target step _ distinct valid small known
+         (l/have only := (only-node-of universe init cap nodes history least target x distinct inv x-in is-target))
+         (l/refine (acting-inv w universe init cap nodes history least target step _ distinct valid small known
                      (acts-as-the-timer nodes target step stays same single (fn [n n-in mine] ?_)) (fn [_ _] ?_) inv))
          [(l/rw [(only n n-in mine)]) (l/exact starts)]
          [(l/simp [ms/dyn-addressed? timer])]]
-        [(l/have synced := (nodes-synced universe init cap nodes history inv))
-         (l/apply (inv-later universe init cap _ history))
-         (l/refine (still-step-inv w universe init cap nodes history target step known ?_ inv))
+        [(l/have synced := (nodes-synced universe init cap nodes history least inv))
+         (l/apply (inv-later universe init cap _ history least))
+         (l/refine (still-step-inv w universe init cap nodes history least target step known ?_ inv))
          (l/intro n n-in)
          (l/have none (l/implies (= (:id (:mem n)) target) (= (starts-election? (:mem n) step) false))
            := (fn [mine]
@@ -1343,19 +1354,19 @@
 
 (l/deflemma giving-up-inv
   "So it keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [step Step]]
   (l/given [known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
             ends (l/forall [n :in nodes] (l/implies (= (:id (:mem n)) target) (= (gives-up? (:mem n) step) true)))
-            inv (inv? universe init cap nodes history)]
-    (inv? universe init cap (l/result w (n/step-and-restart nodes target step)) history)
+            inv (inv? universe init cap nodes history least)]
+    (inv? universe init cap (l/result w (n/step-and-restart nodes target step)) history least)
     {:proof
-     [(l/have synced := (nodes-synced universe init cap nodes history inv))
+     [(l/have synced := (nodes-synced universe init cap nodes history least inv))
       (l/obtain [ms near kept] := inv)
       (l/rw [(real-step-and-restart w nodes target step known)])
       (l/exact [_ (all-beside-mapped ms nodes _ _ near
                     (fn [m _ n n-in one] (giving-up-is-a-restart m n target step one (synced n n-in) (ends n n-in))))
-                (ordinary-restarted universe init cap ms history target true kept)])]}))
+                (ordinary-restarted universe init cap ms history least target true kept)])]}))
 
 (l/deflemma transfer-is-still
   "A hand-over only sends a TimeoutNow."
@@ -1371,12 +1382,12 @@
 
 (l/deflemma promotion-inv
   "Asking a node to make a learner a member keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [step Step]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 9223372036854775807)
             promote (= (:kind step) :promote)
-            inv (inv? universe init cap nodes history)]
-    (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history)
+            inv (inv? universe init cap nodes history least)]
+    (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history least)
     {:proof
      [(l/have known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
         := (fn [is] (by (l/simp [promote] :at is))))
@@ -1384,15 +1395,15 @@
                     (and (= (:id (:mem x)) target)
                          (= (ops/can-promote-learner? (:mem x) (:learners step) (:peer step)) true)))]
         [(l/obtain [x x-in is-target can] := does)
-         (l/have only := (only-node-of universe init cap nodes history target x distinct inv x-in is-target))
-         (l/refine (acting-inv w universe init cap nodes history target step (promotion step) distinct valid small
+         (l/have only := (only-node-of universe init cap nodes history least target x distinct inv x-in is-target))
+         (l/refine (acting-inv w universe init cap nodes history least target step (promotion step) distinct valid small
                      known [rfl rfl (fn [n n-in mine] ?_)] (fn [_ _] ?_) inv))
          [(l/rw [(only n n-in mine)])
           (l/simp [real-events real-state promote can])]
          [(l/simp [ms/dyn-addressed? promotion])]]
-        [(l/have synced := (nodes-synced universe init cap nodes history inv))
-         (l/apply (inv-later universe init cap _ history))
-         (l/refine (still-step-inv w universe init cap nodes history target step known ?_ inv))
+        [(l/have synced := (nodes-synced universe init cap nodes history least inv))
+         (l/apply (inv-later universe init cap _ history least))
+         (l/refine (still-step-inv w universe init cap nodes history least target step known ?_ inv))
          (l/intro n n-in)
          (l/have cannot (l/implies (= (:id (:mem n)) target)
                           (not= (ops/can-promote-learner? (:mem n) (:learners step) (:peer step)) true))
@@ -1580,31 +1591,31 @@
       (l/exact (each _ (by l/simp)))]}))
 
 (l/deflemma ordinary-synced
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (ordinary? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (ordinary? universe init cap nodes history least)]
     (l/forall [n :in nodes] (synced? n))
     {:proof
-     [(l/exact (nodes-synced universe init cap nodes history [nodes (all-beside-themselves nodes) inv]))]}))
+     [(l/exact (nodes-synced universe init cap nodes history least [nodes (all-beside-themselves nodes) inv]))]}))
 
 (l/deflemma one-by-one
   "There is an ordinary cluster beside one that took a batch: there the commands came one
   after the other."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [history [:vec Entry]] [target :i32] [step Step]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [history [:vec Entry]] [least [:fn :nat :nat]] [target :i32] [step Step]
    [rest [:vec :any]]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
             wrote (l/implies (= (:crash step) true) (< 0 (:cut step)))]
     (l/forall [first :any cap :nat nodes [:vec Node]]
       (l/implies (< (+ cap (+ (l/len rest) 1)) 9223372036854775807)
-                 (ordinary? universe init cap nodes history)
+                 (ordinary? universe init cap nodes history least)
         (l/exists [ms [:vec Node]]
           (and (all-beside? ms (map (fn [n] (batch-stepped n target step (cons first rest))) nodes))
-               (ordinary? universe init (+ cap (+ (l/len rest) 1)) ms history)))))
+               (ordinary? universe init (+ cap (+ (l/len rest) 1)) ms history least)))))
     {:proof
      [(l/induction rest :ih ih
         []
         [(l/intro first cap nodes small inv)
-         (l/have synced := (ordinary-synced universe init cap nodes history inv))
-         (l/have after := (ordinary-step w universe init cap nodes history target (single step first (:crash step))
+         (l/have synced := (ordinary-synced universe init cap nodes history least inv))
+         (l/have after := (ordinary-step w universe init cap nodes history least target (single step first (:crash step))
                             distinct valid (by (l/simp :at small) l/omega) (by (l/simp [ms/dyn-addressed? single])) inv))
          (l/have same (= (map (fn [n] (restarted-after (stepped n target (single step first (:crash step))) target
                                                        (:crash (single step first (:crash step))))) nodes)
@@ -1619,8 +1630,8 @@
         [next & more]
         [(l/intro first cap nodes small inv)
          (l/simp :at small)
-         (l/have synced := (ordinary-synced universe init cap nodes history inv))
-         (l/have after := (ordinary-step w universe init cap nodes history target (single step first false)
+         (l/have synced := (ordinary-synced universe init cap nodes history least inv))
+         (l/have after := (ordinary-step w universe init cap nodes history least target (single step first false)
                             distinct valid (by l/omega) (by (l/simp [ms/dyn-addressed? single])) inv))
          (l/obtain [ms near kept] := (ih next (+ cap 1) _ (by l/omega) after))
          (l/refine [ms (all-beside-trans _ _ _ near ?_) ?_])
@@ -1634,13 +1645,13 @@
 
 (l/deflemma inv-much-later
   "The invariant allows for much longer logs."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [more :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
-    (inv? universe init (+ cap more) nodes history)
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [more :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
+    (inv? universe init (+ cap more) nodes history least)
     {:proof
      [(l/induction more :ih ih
         0 [(l/simp) (l/exact inv)]
-        (inc k) (l/exact (inv-later universe init (+ cap k) nodes history ih)))]}))
+        (inc k) (l/exact (inv-later universe init (+ cap k) nodes history least ih)))]}))
 
 (l/deflemma empty-or-first
   [[xs [:vec :any]]]
@@ -1652,28 +1663,28 @@
 
 (l/deflemma batch-inv
   "A batch keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [step Step]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
             small (< (+ cap (l/len (:commands step))) 9223372036854775807)
             batch (= (:kind step) :submit-batch)
-            inv (inv? universe init cap nodes history)]
-    (inv? universe init (+ cap (l/len (:commands step))) (l/result w (n/step-and-restart nodes target step)) history)
+            inv (inv? universe init cap nodes history least)]
+    (inv? universe init (+ cap (l/len (:commands step))) (l/result w (n/step-and-restart nodes target step)) history least)
     {:proof
      [(l/have known (l/implies (= (:kind step) :deliver) (node-msg? (:msg step)))
         := (fn [is] (by (l/simp [batch] :at is))))
-      (l/have synced := (nodes-synced universe init cap nodes history inv))
+      (l/have synced := (nodes-synced universe init cap nodes history least inv))
       (l/obtain (or none [first more is]) := (empty-or-first (:commands step)))
       ;; Without commands it does nothing.
       [(l/rw [none])
-       (l/refine (still-step-inv w universe init cap nodes history target step known (fn [n n-in] ?_) inv))
+       (l/refine (still-step-inv w universe init cap nodes history least target step known (fn [n n-in] ?_) inv))
        (l/refine (quiet-is-still n target step (synced n n-in) (fn [_] [?_ ?_])))
        [(l/simp [real-events batch none quiet?])]
        [(l/simp [real-state batch none])]]
       (l/if [early (and (= (:crash step) true) (= (:cut step) 0))]
         ;; Nor when it crashes before the first write.
         [(l/obtain [crash cut] := early)
-         (l/have kept := (still-step-inv w universe init cap nodes history target step known
+         (l/have kept := (still-step-inv w universe init cap nodes history least target step known
                            (fn [n n-in m near] (by (l/unfold real-stepped)
                                                    (l/if [mine (= (:id (:mem n)) target)]
                                                      [(l/obtain [mem disk sent] := near)
@@ -1686,7 +1697,7 @@
                                                       (l/exact [(Eq/trans mem saved) disk sent])]
                                                      [(l/rw [(if-fails mine)]) (l/exact near)])))
                            inv))
-         (l/exact (inv-much-later universe init cap _ _ history kept))]
+         (l/exact (inv-much-later universe init cap _ _ history least kept))]
         [(l/obtain [ms near kept] := inv)
          (l/have wrote (l/implies (= (:crash step) true) (< 0 (:cut step)))
            := (fn [crash] (by (l/if [zero (= (:cut step) 0)]
@@ -1695,7 +1706,7 @@
          (l/have size (= (l/len (:commands step)) (+ (l/len more) 1)) :by [(l/rw [is]) (l/simp)])
          (l/rw [size] :at small)
          (l/obtain [ms2 near2 kept2]
-           := (one-by-one w universe init history target step more distinct valid wrote first cap ms small kept))
+           := (one-by-one w universe init history least target step more distinct valid wrote first cap ms small kept))
          (l/rw [(real-step-and-restart w nodes target step known) size])
          (l/refine [ms2 (all-beside-trans _ _ _ near2 (all-beside-mapped ms nodes _ _ near ?_)) kept2])
          (l/intro m _ n n-in one)
@@ -1877,25 +1888,25 @@
 
 (l/deflemma delivery-inv
   "Taking a message that was sent keeps the invariant."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [target :i32] [step Step]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap 1) 9223372036854775807)
             sent (only-node-msgs? nodes)
             deliver (= (:kind step) :deliver)
             addressed (= (:to (:msg step)) target)
             msg-in (l/in? (:msg step) (s/network nodes))
-            inv (inv? universe init cap nodes history)]
+            inv (inv? universe init cap nodes history least)]
     (and (only-node-msgs? (l/result w (n/step-and-restart nodes target step)))
-         (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history))
+         (inv? universe init (+ cap 1) (l/result w (n/step-and-restart nodes target step)) history least))
     {:proof
      [(l/have known := (mem-network-nodes nodes sent _ msg-in))
       (l/refine [(step-sends-node-msgs w nodes _ _ (fn [_] known) sent) ?_])
       (l/if [side (side-msg? (:msg step))]
-        (l/exact (step-beside-inv w universe init cap nodes history _ _ distinct valid small
+        (l/exact (step-beside-inv w universe init cap nodes history least _ _ distinct valid small
                    (fn [_] known) (by (l/simp [deliver])) (by (l/simp [deliver])) (by (l/simp [deliver]))
                    (fn [n _ _] (by (l/simp [aside? deliver]) (l/simp [side-msg?] :at side) (l/exact side)))
                    inv))
-        (l/exact (acting-inv w universe init cap nodes history _ _ _ distinct valid small
+        (l/exact (acting-inv w universe init cap nodes history least _ _ _ distinct valid small
                    (fn [_] known)
                    (acts-as-itself nodes _ _ (by (l/simp [deliver])) (by (l/simp [deliver])) (by (l/simp [deliver]))
                                    (fn [n _ _] (by (l/simp [side-msg?] :at side) (l/simp [aside? deliver]) (l/exact side)))
@@ -1905,15 +1916,15 @@
 
 (l/deflemma action-inv
   "Any other action keeps it too."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [a DynAction]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap (n/size-of a)) 9223372036854775807)
             other (not= (:kind a) :deliver)
             sent (only-node-msgs? nodes)
-            inv (inv? universe init cap nodes history)]
+            inv (inv? universe init cap nodes history least)]
     (and (only-node-msgs? (l/result w (n/step-and-restart nodes (:node a) (n/step-of a))))
          (inv? universe init (+ cap (n/size-of a))
-               (l/result w (n/step-and-restart nodes (:node a) (n/step-of a))) history))
+               (l/result w (n/step-and-restart nodes (:node a) (n/step-of a))) history least))
     {:proof
      [(l/obtain [hand-over promotes batches ordinary same-commands not-deliver
                  old-not-deliver old-not-transfer old-not-promote old-not-batch] := (step-of-cases a))
@@ -1924,36 +1935,36 @@
         [(l/have size (= (n/size-of a) (l/len (:commands (n/step-of a))))
            :by [(l/rw [same-commands]) (l/simp [n/size-of batch])])
          (l/rw [size] :at [small :goal])
-         (l/exact (batch-inv w universe init cap nodes history _ _ distinct valid small (batches batch) inv))])
+         (l/exact (batch-inv w universe init cap nodes history least _ _ distinct valid small (batches batch) inv))])
       (l/have size (= (n/size-of a) 1) :by [(l/simp [n/size-of batch])])
       (l/rw [size] :at [small :goal])
       (l/if [transfer (= (:kind a) :transfer)]
-        [(l/have synced := (nodes-synced universe init cap nodes history inv))
-         (l/exact (inv-later universe init cap _ history
-                    (still-step-inv w universe init cap nodes history _ _ known
+        [(l/have synced := (nodes-synced universe init cap nodes history least inv))
+         (l/exact (inv-later universe init cap _ history least
+                    (still-step-inv w universe init cap nodes history least _ _ known
                       (fn [n n-in] (transfer-is-still n _ _ (synced n n-in) (hand-over transfer))) inv)))]
         (l/if [promote (= (:kind a) :promote)]
-          (l/exact (promotion-inv w universe init cap nodes history _ _ distinct valid small (promotes promote) inv))
+          (l/exact (promotion-inv w universe init cap nodes history least _ _ distinct valid small (promotes promote) inv))
           [(l/have same := (ordinary transfer promote batch))
            (l/rw [same])
            (l/if [timer-fires (l/exists [x :in nodes]
                                 (and (= (:id (:mem x)) (:node a)) (= (aside? (:mem x) (m/dyn-step-of a)) true)))]
              [(l/obtain [x x-in is-target beside] := timer-fires)
-              (l/have only := (only-node-of universe init cap nodes history (:node a) x distinct inv x-in is-target))
-              (l/exact (step-beside-inv w universe init cap nodes history _ _ distinct valid small
+              (l/have only := (only-node-of universe init cap nodes history least (:node a) x distinct inv x-in is-target))
+              (l/exact (step-beside-inv w universe init cap nodes history least _ _ distinct valid small
                          (fn [is] (absurd is old-not-deliver)) old-not-transfer old-not-promote old-not-batch
                          (fn [n n-in mine] (by (l/rw [(only n n-in mine)]) (l/exact beside)))
                          inv))]
              (l/if [gives-up (l/exists [x :in nodes]
                                (and (= (:id (:mem x)) (:node a)) (= (gives-up? (:mem x) (m/dyn-step-of a)) true)))]
                [(l/obtain [x x-in is-target ends] := gives-up)
-                (l/have only := (only-node-of universe init cap nodes history (:node a) x distinct inv x-in is-target))
-                (l/exact (inv-later universe init cap _ history
-                           (giving-up-inv w universe init cap nodes history _ _
+                (l/have only := (only-node-of universe init cap nodes history least (:node a) x distinct inv x-in is-target))
+                (l/exact (inv-later universe init cap _ history least
+                           (giving-up-inv w universe init cap nodes history least _ _
                              (fn [is] (absurd is old-not-deliver))
                              (fn [n n-in mine] (by (l/rw [(only n n-in mine)]) (l/exact ends)))
                              inv)))]
-               [(l/exact (acting-inv w universe init cap nodes history _ _ _ distinct valid small
+               [(l/exact (acting-inv w universe init cap nodes history least _ _ _ distinct valid small
                            (fn [is] (absurd is old-not-deliver))
                            (acts-as-itself nodes _ _ old-not-transfer old-not-promote old-not-batch
                                            (fn [n n-in mine]
@@ -1968,16 +1979,16 @@
 
 (l/defprop run-inv?
   "What holds after actions of the size `cap`."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (and (only-node-msgs? nodes) (inv? universe init cap nodes history)))
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (and (only-node-msgs? nodes) (inv? universe init cap nodes history least)))
 
 (l/deflemma cluster-step-inv
   "Every step of the cluster keeps the invariant, and what was committed."
-  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]
    [a DynAction]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init) small (< (+ cap (n/size-of a)) 9223372036854775807)
-            inv (run-inv? universe init cap nodes history)]
-    (run-inv? universe init (+ cap (n/size-of a)) (l/result w (n/cluster-step nodes a)) history)
+            inv (run-inv? universe init cap nodes history least)]
+    (run-inv? universe init (+ cap (n/size-of a)) (l/result w (n/cluster-step nodes a)) history least)
     {:proof
      [(l/obtain [sent kept] := inv)
       (l/unfold n/cluster-step)
@@ -1986,18 +1997,18 @@
          (l/rw [size] :at [small :goal])
          (l/if [there (< (:pick a) (l/len (s/network nodes)))]
            [(l/simp [deliver there])
-            (l/refine (delivery-inv w universe init cap nodes history _ _ distinct valid small sent rfl rfl ?_ kept))
+            (l/refine (delivery-inv w universe init cap nodes history least _ _ distinct valid small sent rfl rfl ?_ kept))
             (l/exact (List/nth-is-in there))]
            [(l/simp [deliver there])
-            (l/exact [sent (inv-later universe init cap _ history kept)])])]
+            (l/exact [sent (inv-later universe init cap _ history least kept)])])]
         [(l/simp [deliver])
-         (l/exact (action-inv w universe init cap nodes history a distinct valid small deliver sent kept))])]}))
+         (l/exact (action-inv w universe init cap nodes history least a distinct valid small deliver sent kept))])]}))
 
 (l/deflemma boot-inv
   "It holds when the nodes start: none has sent anything, and nothing is committed."
   [[universe [:vec :i32]] [init [:vec :i32]]]
   (l/given [ok (= (m/dyn-ids-ok? universe init) true)]
-    (run-inv? universe init 0 (m/boot-dyn universe init) [])
+    (run-inv? universe init 0 (m/boot-dyn universe init) [] from-nothing)
     {:proof
      [(l/obtain [_ real _ valid _] := (ms/dyn-ids-ok-spec universe init ok))
       (l/have nothing (committed? init (m/boot-dyn universe init) ms/boot-G ms/boot-lid [])
@@ -2006,7 +2017,7 @@
              [(l/simp [core/initial-log])]])
       (l/refine [?_ [(m/boot-dyn universe init) (all-beside-themselves _)
                      [ms/boot-G ms/boot-lid ms/boot-L (ms/boot-dyn-inv universe init real valid) nothing
-                      [_ (who/nobody-committed-at-the-start universe init _ _)]]]])
+                      [_ (fn [_] (Nat/le-refl _)) (who/nobody-committed-at-the-start universe init _ _)]]]])
       (l/intro n n-in msg msg-in)
       (l/unfold m/boot-dyn :at n-in)
       (l/obtain [id _ same] := (Iff/forward List/mem-map n-in))
@@ -2224,10 +2235,10 @@
 (l/deflemma history-grows
   "With what the nodes have committed until now, the history begins as before. What is new in
   it is in a node's log, or a node has forgotten more than the history had."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (l/exists [more [:vec Entry]]
-      (and (inv? universe init cap nodes (concat history more))
+      (and (inv? universe init cap nodes (concat history more) least)
            (l/forall [n :in nodes] (keeps? (:mem n) (concat history more)))
            (l/forall [e :in more]
              (l/exists [n :in nodes]
@@ -2291,8 +2302,8 @@
   (l/forall [i :nat] (l/implies (< i (l/len history)) (= (l/int (:index (nth history i))) (+ i 1)))))
 
 (l/deflemma history-is-numbered
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (numbered? history)
     {:proof
      [(l/obtain [ms _ [G lid L [_ [_ ghost] _] [t xs c ok same] _]] := inv)
@@ -2306,8 +2317,8 @@
 
 (l/deflemma history-is-short
   "It has no more entries than the actions could make."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (<= (l/len history) cap)
     {:proof
      [(l/obtain [ms _ [G lid L [_ [_ ghost] _] [t xs c ok same] _]] := inv)
@@ -2326,13 +2337,13 @@
   "The invariant holds after any actions."
   [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
   (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (n/work actions) 9223372036854775807)]
-    (run-inv? universe init (n/work actions) (l/result w (n/run-cluster universe init actions)) [])
+    (run-inv? universe init (n/work actions) (l/result w (n/run-cluster universe init actions)) [] from-nothing)
     {:proof
      [(l/obtain [distinct _ _ valid _] := (ms/dyn-ids-ok-spec universe init ok))
       (l/have each
         (l/forall [size :nat acts [:vec DynAction]]
           (l/implies (= (l/len acts) size) (< (n/work acts) 9223372036854775807)
-            (run-inv? universe init (n/work acts) (l/result w (n/run-cluster universe init acts)) [])))
+            (run-inv? universe init (n/work acts) (l/result w (n/run-cluster universe init acts)) [] from-nothing)))
         :by [(l/intro size)
              (l/induction size :ih ih
                0
@@ -2350,7 +2361,7 @@
                  (l/have kept := (ih before (by (l/simp :at size) l/omega) (by l/omega)))
                  (l/unfold n/run-cluster n/run-from)
                  (l/simp :only [List/foldl-append List/foldl])
-                 (l/exact (cluster-step-inv _ universe init _ _ [] a distinct valid small kept))]])])
+                 (l/exact (cluster-step-inv _ universe init _ _ [] from-nothing a distinct valid small kept))]])])
       (l/exact (each _ actions rfl short))]}))
 
 ;; ---------------------------------------------------------------------------
@@ -2359,8 +2370,8 @@
 
 (l/deflemma leaders-agree-of
   "No two nodes lead in the same term."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (= (s/leaders-agree? nodes) true)
     {:proof
      [(l/obtain [ms near [G lid L kept _]] := inv)
@@ -2379,7 +2390,7 @@
   {:proof
    [(l/intro universe init actions ok short)
     (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
-    (l/exact (leaders-agree-of universe init _ _ _ inv))]})
+    (l/exact (leaders-agree-of universe init _ _ _ from-nothing inv))]})
 
 (l/defthm no-index-gets-past-the-run
   "The number of an entry in a log, on any node, is between 0 and how much the run did. So
@@ -2400,8 +2411,8 @@
 
 (l/deflemma leaders-send
   "What a leader sends is from the one leader of its term."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (l/exists [lid [:fn :nat :i32]]
       (l/forall [msg :in (s/network nodes)]
         (l/implies (= (s/leader-msg? msg) true) (= (:from msg) (lid (:term msg))))))
@@ -2418,11 +2429,11 @@
 
 (l/deflemma one-sender-of
   "So what is sent in one term comes from one node."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (= (s/ae-senders-agree? (s/network nodes)) true)
     {:proof
-     [(l/obtain [lid from-lid] := (leaders-send universe init cap nodes history inv))
+     [(l/obtain [lid from-lid] := (leaders-send universe init cap nodes history least inv))
       (l/unfold s/ae-senders-agree?)
       (l/apply l/reduce-true)
       (l/intro a a-in)
@@ -2444,12 +2455,12 @@
   {:proof
    [(l/intro universe init actions ok short)
     (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
-    (l/exact (one-sender-of universe init _ _ _ inv))]})
+    (l/exact (one-sender-of universe init _ _ _ from-nothing inv))]})
 
 (l/deflemma logs-match-of
   "When two logs have the same entry at an index, they are the same up to it."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (= (s/logs-match? nodes) true)
     {:proof
      [(l/obtain [ms near [G lid L kept _]] := inv)
@@ -2465,12 +2476,12 @@
   {:proof
    [(l/intro universe init actions ok short)
     (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
-    (l/exact (logs-match-of universe init _ _ _ inv))]})
+    (l/exact (logs-match-of universe init _ _ _ from-nothing inv))]})
 
 (l/deflemma leaders-complete-of
   "A leader has every entry that was committed in its term or an earlier one."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (= (s/leaders-complete? nodes) true)
     {:proof
      [(l/obtain [ms near [G lid L kept _]] := inv)
@@ -2486,12 +2497,12 @@
   {:proof
    [(l/intro universe init actions ok short)
     (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
-    (l/exact (leaders-complete-of universe init _ _ _ inv))]})
+    (l/exact (leaders-complete-of universe init _ _ _ from-nothing inv))]})
 
 (l/deflemma commits-agree-of
   "No two nodes commit different entries at the same index."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (= (s/commits-agree? nodes) true)
     {:proof
      [(l/obtain [ms near [G lid L kept _]] := inv)
@@ -2508,12 +2519,12 @@
   {:proof
    [(l/intro universe init actions ok short)
     (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
-    (l/exact (commits-agree-of universe init _ _ _ inv))]})
+    (l/exact (commits-agree-of universe init _ _ _ from-nothing inv))]})
 
 (l/deflemma same-stores-of
   "So two nodes that committed as much have the same store."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (inv? universe init cap nodes history least)]
     (= (s/same-stores? nodes w/apply-command) true)
     {:proof
      [(l/obtain [ms near [G lid L kept _]] := inv)
@@ -2531,4 +2542,4 @@
   {:proof
    [(l/intro universe init actions ok short)
     (l/obtain [_ inv] := (run-cluster-inv _ universe init actions ok short))
-    (l/exact (same-stores-of universe init _ _ _ inv))]})
+    (l/exact (same-stores-of universe init _ _ _ from-nothing inv))]})

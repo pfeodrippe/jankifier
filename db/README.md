@@ -94,6 +94,8 @@ The proofs are in [`proofs/db/proof`](proofs/db/proof), about the functions that
 | Theorem | It says |
 | --- | --- |
 | `clients/strictly-serializable` | For any run of the cluster (any messages lost, late or twice, any nodes stopped, started, added or removed): the committed transactions have no cycle in Adya's graph, as [Elle](https://github.com/jepsen-io/elle)'s Lean twin defines it, with each client's order and real time in it. |
+| `reads/strictly-serializable-with-reads` | The same with the transactions that only read. They aren't in the log: they read at the version that a leader gives them, after a majority told it that it still leads. |
+| `reads/the-newest-version-is-the-commit-index` | A node gives that version only when it has done all that it knows to be committed. |
 | `clients/what-any-node-answers-is-true` | A node that says that a transaction was committed or refused says what is so in the one history of the cluster. |
 | `serializable/each-request-is-done-once` | However often a client asks again. |
 | `cluster/a-nodes-whole-life` | From an empty directory on, through crashes at any moment, a node has done a beginning of that history, and nothing that wasn't committed. |
@@ -110,8 +112,9 @@ What these rest on, besides Lean itself:
 
 What isn't proved, only tested:
 
-- That a transaction that **only reads** begins at the newest version. It isn't in the log: that
-  its leader still leads is asked of a majority, by Raft's read index.
+- That a leader counts for a read only the answers to a question that it asked after the read
+  came. Questions are numbered, and a read waits for the next one (`requests/begin!`). The
+  theorem on reads takes it as given.
 - `db.copy`: the theorem on a node's life takes it that a copy is as good as the original.
 - `db.client`, the sockets, and that things go on: no theorem says that a call returns.
 

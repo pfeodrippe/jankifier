@@ -103,15 +103,15 @@
 
 (l/deflemma restart-run-inv
   "A restart keeps what raft.proof.node-safety proves about a run."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [target :i32]]
-  (l/given [inv (ns/run-inv? universe init cap nodes history)]
-    (ns/run-inv? universe init cap (s/restart-nodes nodes target true) history)
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]] [target :i32]]
+  (l/given [inv (ns/run-inv? universe init cap nodes history least)]
+    (ns/run-inv? universe init cap (s/restart-nodes nodes target true) history least)
     {:proof
      [(l/obtain [sent [ms near kept]] := inv)
       (l/rw [ns/restart-nodes-after])
       (l/refine [?_ [_ (ns/all-beside-mapped ms nodes _ _ near
                          (fn [_ _ _ _ one] (ns/beside-restarted _ _ target true one)))
-                     (ns/ordinary-restarted universe init cap ms history target true kept)]])
+                     (ns/ordinary-restarted universe init cap ms history least target true kept)]])
       (l/intro y y-in msg msg-in)
       (l/obtain [n n-in is-y] := (Iff/forward List/mem-map y-in))
       (l/rw [(<- is-y)] :at msg-in)
@@ -128,17 +128,17 @@
 (l/deflemma sys-step-inv
   "Every step keeps it, and what was committed."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat]
-   [nodes [:vec Node]] [history [:vec Entry]] [a SysAction]]
+   [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]] [a SysAction]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
             small (< (+ cap (n/size-of (:action a))) 9223372036854775807)
-            inv (ns/run-inv? universe init cap nodes history)]
-    (ns/run-inv? universe init (+ cap (n/size-of (:action a))) (l/result w (sys-step token nodes a)) history)
+            inv (ns/run-inv? universe init cap nodes history least)]
+    (ns/run-inv? universe init (+ cap (n/size-of (:action a))) (l/result w (sys-step token nodes a)) history least)
     {:proof
-     [(l/have acts := (ns/cluster-step-inv w universe init cap nodes history (:action a) distinct valid small inv))
+     [(l/have acts := (ns/cluster-step-inv w universe init cap nodes history least (:action a) distinct valid small inv))
       (l/have later (l/forall [after [:vec Node]]
-                      (l/implies (ns/run-inv? universe init cap after history)
-                                 (ns/run-inv? universe init (+ cap (n/size-of (:action a))) after history)))
-        := (fn [after [sent kept]] [sent (ns/inv-much-later universe init cap _ _ history kept)]))
+                      (l/implies (ns/run-inv? universe init cap after history least)
+                                 (ns/run-inv? universe init (+ cap (n/size-of (:action a))) after history least)))
+        := (fn [after [sent kept]] [sent (ns/inv-much-later universe init cap _ _ history least kept)]))
       (l/unfold sys-step)
       (l/when [deliver (= (:kind (:action a)) :deliver)]
         (l/if [takes (= (taken-from? token (:auth a) nodes (:pick (:action a))) true)]
@@ -146,7 +146,7 @@
           [(l/simp [deliver takes]) (l/exact (later _ inv))]))
       (l/if [again (= (:kind (:action a)) :start-again)]
         [(l/simp [deliver again])
-         (l/exact (later _ (restart-run-inv universe init cap nodes history _ inv)))]
+         (l/exact (later _ (restart-run-inv universe init cap nodes history least _ inv)))]
         [(l/simp [deliver again]) (l/exact acts)])]}))
 
 (l/deflemma known-after-a-sys-step
@@ -194,7 +194,7 @@
   that they have was given to some node before."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec SysAction]]
    [history [:vec Entry]]]
-  (and (ns/run-inv? universe init (work actions) (l/result w (sys-run-cluster universe init token actions)) history)
+  (and (ns/run-inv? universe init (work actions) (l/result w (sys-run-cluster universe init token actions)) history ns/from-nothing)
        (l/forall [k :nat n :in (l/result w (sys-run-cluster universe init token (List/take k actions)))]
          (and (ns/keeps? (:mem n) history)
               (given-until-then? (commands-in (List/take k actions)) (:mem n) history)))
@@ -209,7 +209,7 @@
     {:proof
      [(l/have start := (ns/boot-inv universe init ok))
       (l/have clean := (known/known-from-the-start universe init))
-      (l/obtain [more grown keep new] := (ns/history-grows universe init 0 _ [] (And/right start)))
+      (l/obtain [more grown keep new] := (ns/history-grows universe init 0 _ [] ns/from-nothing (And/right start)))
       (l/have all := (known/all-of-the-history-is-known [] _ [] more (fn [e e-in] (by (l/simp :at e-in))) clean new))
       (l/have clean-now := (known/still-known [] [] 0 (l/len more) _ clean (by l/omega)))
       (l/rw [List/nil-append] :at [grown keep all clean-now])
@@ -240,12 +240,12 @@
    [commands [:vec :any]] [nodes [:vec Node]] [history [:vec Entry]] [a SysAction]]
   (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
             small (< (+ did (n/size-of (:action a))) 9223372036854775807)
-            inv (ns/run-inv? universe init did nodes history)
+            inv (ns/run-inv? universe init did nodes history ns/from-nothing)
             kept (l/forall [n :in nodes] (ns/keeps? (:mem n) history))
             clean (known/nothing-invented? commands (l/len history) nodes)
             all (l/forall [e :in history] (known/known? commands e))]
     (l/exists [more [:vec Entry]]
-      (and (ns/run-inv? universe init (+ did (n/size-of (:action a))) (l/result w (sys-step token nodes a)) (concat history more))
+      (and (ns/run-inv? universe init (+ did (n/size-of (:action a))) (l/result w (sys-step token nodes a)) (concat history more) ns/from-nothing)
            (l/forall [n :in (l/result w (sys-step token nodes a))] (ns/keeps? (:mem n) (concat history more)))
            (known/nothing-invented? (concat commands (commands-in [a])) (l/len (concat history more))
                                     (l/result w (sys-step token nodes a)))
@@ -253,8 +253,8 @@
     {:proof
      [(l/have inv-too := inv)
       (l/obtain [sent _] := inv-too)
-      (l/have after := (sys-step-inv w token universe init did nodes history a distinct valid small inv))
-      (l/obtain [more grown keep new] := (ns/history-grows universe init _ _ history (And/right after)))
+      (l/have after := (sys-step-inv w token universe init did nodes history ns/from-nothing a distinct valid small inv))
+      (l/obtain [more grown keep new] := (ns/history-grows universe init _ _ history ns/from-nothing (And/right after)))
       (l/have committed (l/forall [n :in nodes] (<= (l/int (:commit-index (:mem n))) (l/len history)))
         := (fn [n n-in] (by (l/obtain [_ inside _] := (kept n n-in))
                             (l/exact inside))))
@@ -334,7 +334,7 @@
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec SysAction]]]
   (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (work actions) 9223372036854775807)]
     (l/exists [history [:vec Entry]]
-      (ns/inv? universe init (work actions) (l/result w (sys-run-cluster universe init token actions)) history))
+      (ns/inv? universe init (work actions) (l/result w (sys-run-cluster universe init token actions)) history ns/from-nothing))
     {:proof
      [(l/obtain [history [_ inv] _ _] := (one-history-for-a-run w token universe init _ ok actions rfl short))
       (l/exact [history inv])]}))
@@ -346,12 +346,12 @@
 
 (l/deflemma safe-of
   "The invariant says so."
-  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]]]
-  (l/given [inv (ns/inv? universe init cap nodes history)]
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]]]
+  (l/given [inv (ns/inv? universe init cap nodes history least)]
     (= (safe? nodes) true)
     {:proof
-     [(l/simp [safe? (ns/leaders-agree-of universe init cap nodes history inv)
-               (ns/commits-agree-of universe init cap nodes history inv)])]}))
+     [(l/simp [safe? (ns/leaders-agree-of universe init cap nodes history least inv)
+               (ns/commits-agree-of universe init cap nodes history least inv)])]}))
 
 (l/defthm raft-whole-system-safety
   "Whatever arrives with whatever token, in any order and any number of times,
@@ -362,7 +362,7 @@
     (= (safe? (sys-run-cluster universe init token actions)) true)
     {:proof
      [(l/obtain [history inv] := (sys-run-inv _ token universe init actions ok short))
-      (l/exact (safe-of universe init _ _ history inv))]}))
+      (l/exact (safe-of universe init _ _ history ns/from-nothing inv))]}))
 
 (l/defthm raft-whole-system-same-store
   "Two nodes that committed as much have the same store, whatever `apply-command` does."
@@ -371,7 +371,7 @@
     (= (s/same-stores? (sys-run-cluster universe init token actions) w/apply-command) true)
     {:proof
      [(l/obtain [history inv] := (sys-run-inv _ token universe init actions ok short))
-      (l/exact (ns/same-stores-of universe init _ _ history inv))]}))
+      (l/exact (ns/same-stores-of universe init _ _ history ns/from-nothing inv))]}))
 
 (l/defthm one-history
   "There is one list of entries for the whole run, no longer than what the run did. After any
@@ -395,8 +395,8 @@
              (l/in? (:command e) (cons nil (cons 0 (commands-in (List/take k actions))))))))
     {:proof
      [(l/obtain [history [_ inv] keep _] := (one-history-for-a-run w token universe init _ ok actions rfl short))
-      (l/exact [history (ns/history-is-numbered universe init _ _ history inv)
-                (ns/history-is-short universe init _ _ history inv)
+      (l/exact [history (ns/history-is-numbered universe init _ _ history ns/from-nothing inv)
+                (ns/history-is-short universe init _ _ history ns/from-nothing inv)
                 (fn [k] (ns/all-seen-to-keep _ history (fn [n n-in] (And/left (keep k n n-in)))))
                 (fn [k n n-in e e-in] ((And/right (keep k n n-in)) e e-in))])]}))
 
