@@ -1,0 +1,81 @@
+(ns db.bloom
+  "Pure-jank per-SST Bloom filters for fast point lookups with zero false negatives.
+
+  Each filter maps keys via 3 double-hashed bit positions in `[0, m)` (`default-bits = 4096`)
+  into a sparse bit-map `{:m m :bits {pos true ...}}`. Every bit position is strictly
+  monotone under insertion (`add`), so `may-contain?` can never return false for any key
+  inserted into the SST."
+  (:require [raft.bin :as bin]))
+
+(defn default-bits
+  "Default Bloom filter bit-space per SST run."
+  []
+  4096)
+
+(defn hash-step
+  "One polynomial rolling hash step modulo `2^31 - 1` (always in `[0, 2147483646]`)."
+  [h c mul]
+  (mod (+' (*' h mul) (int c)) 2147483647))
+
+(defn hash1
+  "First non-negative hash of string `key`."
+  [key]
+  (reduce (fn [h c] (hash-step h c 31)) 5381 (vec key)))
+
+(defn hash2
+  "Second strictly positive hash step of string `key` (for double hashing)."
+  [key]
+  (inc (reduce (fn [h c] (hash-step h c 131)) 17 (vec key))))
+
+(defn bit-pos
+  "The `i`-th double-hashed bit position for `key` in `[0, (max 1 m))`."
+  [m key i]
+  (let [sz (max 1 m)
+        h1 (hash1 key)
+        h2 (hash2 key)]
+    (mod (+' h1 (*' i h2)) sz)))
+
+(defn empty-filter
+  "An empty Bloom filter with `m` bits (at least 1)."
+  ([] (empty-filter (default-bits)))
+  ([m] {:m (max 1 m) :bits {}}))
+
+(defn put
+  "Return Bloom filter `bf` with `key` inserted (setting all 3 hash positions)."
+  [bf key]
+  (let [m (:m bf)
+        b (:bits bf)
+        p0 (bit-pos m key 0)
+        p1 (bit-pos m key 1)
+        p2 (bit-pos m key 2)]
+    (assoc bf :bits (assoc (assoc (assoc b p0 true) p1 true) p2 true))))
+
+(defn put-rows
+  "Insert every row's `:key` in `rows` into Bloom filter `bf`."
+  [bf rows]
+  (reduce (fn [acc row] (put acc (:key row))) bf rows))
+
+(defn from-rows
+  "Build a Bloom filter of `m` bits containing every `:key` in `rows`."
+  ([rows] (from-rows (default-bits) rows))
+  ([m rows] (put-rows (empty-filter m) rows)))
+
+(defn may-contain?
+  "Whether `bf` may contain `key`. Zero false negatives: always `true` for inserted keys."
+  [bf key]
+  (let [m (:m bf)
+        b (:bits bf)
+        p0 (bit-pos m key 0)
+        p1 (bit-pos m key 1)
+        p2 (bit-pos m key 2)]
+    (and (get b p0 false)
+         (get b p1 false)
+         (get b p2 false))))
+
+(defn may-contain-in?
+  "Check whether run `id` in per-run filter map `blooms` may contain `key`.
+  Returns `true` when no Bloom filter has been built yet for `id` (safe fallback)."
+  [blooms id key]
+  (if (contains? blooms id)
+    (may-contain? (get blooms id (empty-filter 1)) key)
+    true))

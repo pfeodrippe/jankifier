@@ -26,13 +26,18 @@
 
 (defn connect
   "A connection to the database at `addresses`, the [host port] of each node for clients.
-  `opts`: the :token of the nodes, if they have one, and for how long to try, :timeout in ms.
-  When the nodes have certificates, :tls has the files of the client's: its certificate :cert,
-  the key :key, and :ca, the authority that signed those of the nodes."
+  `opts`:
+  - `:token` shared auth token, if any
+  - `:timeout` request timeout in ms (default 30000)
+  - `:tls` client certificates `{:cert :key :ca :verify-hostname}`
+  - `:read-from` read routing policy: `:leader` (default), `:follower` (prefer non-leader), or `:any`
+  - `:stale-ok` when true, read-only transactions may use a follower's `:applied` version without a leader `:begin`"
   [addresses opts]
   {:addresses (vec addresses)
    :token (:token opts)
    :timeout (or (:timeout opts) 30000)
+   :read-from (or (:read-from opts) :leader)
+   :stale-ok (boolean (:stale-ok opts))
    :client/links (or (:raft.io/links opts) (links/certificates! (:tls opts)))
    :name (str (random-uuid))
    :request (atom 0)
@@ -40,7 +45,17 @@
    :to (atom (first addresses))
    :round (atom 0)
    :link (atom nil)
+   :read-round (atom 0)
+   :read-to (atom nil)
+   :read-link (atom nil)
    :last-reply (atom nil)})
+
+(defn hang-up-read! [{:client/keys [links] :keys [read-link]}]
+  (when (some? read-link)
+    (when-let [fd (deref read-link)]
+      (links/close! links fd))
+    (reset! read-link nil))
+  nil)
 
 (defn hang-up! [{:client/keys [links] :keys [link]}]
   (when-let [fd (deref link)]
@@ -52,7 +67,23 @@
   "The connection can't be used any more."
   [{:client/keys [links] :as conn}]
   (hang-up! conn)
+  (hang-up-read! conn)
   (links/forget-certificates! links))
+
+(defn pick-read-address
+  "Select the target node address for a read/scan given `all` addresses, the current `leader`
+  address, routing `mode` (`:leader`, `:follower`, or `:any`), and round-robin counter `round`."
+  [all leader mode round]
+  (cond
+    (empty? all) leader
+    (= mode :leader) leader
+    (= mode :any) (nth all (mod (max 0 round) (count all)))
+    (= mode :follower)
+    (let [followers (filterv (fn [a] (not= a leader)) all)]
+      (if (empty? followers)
+        leader
+        (nth followers (mod (max 0 round) (count followers)))))
+    :else leader))
 
 (defn next-address
   "The address to ask next when `address` is suggested (or nil), given `all` addresses,
@@ -166,6 +197,49 @@
           done
           (recur))))))
 
+(defn ask-read-peer!
+  "Try one read/scan request on `target-addr` using the dedicated `:read-link`, returning the
+  usable `:ok` reply or `nil` (so the caller falls back cleanly to the leader)."
+  [{:client/keys [links] :keys [token read-to read-link]} target-addr request ms]
+  (when (and (some? target-addr) (some? read-to) (some? read-link))
+    (when (not= (deref read-to) target-addr)
+      (when-let [old-fd (deref read-link)]
+        (links/close! links old-fd)
+        (reset! read-link nil))
+      (reset! read-to target-addr))
+    (let [fd (or (deref read-link)
+                 (let [[host port] target-addr
+                       c (links/dial! links host port)]
+                   (when (pos? c)
+                     (reset! read-link c)
+                     c)))]
+      (when (some? fd)
+        (let [sent (links/post! links fd (bin/encode-frame (assoc request :token token)))
+              reply (when (pos? sent)
+                      (reply! links fd (+' (links/now-ms links) (request-timeout-ms ms))))]
+          (if (and (some? reply) (:ok reply))
+            reply
+            (do
+              (when (nil? reply)
+                (links/close! links fd)
+                (reset! read-link nil))
+              nil)))))))
+
+(defn ask-read!
+  "Route `:read` / `:scan` according to `:read-from` (`:leader`, `:follower`, or `:any`).
+  When follower routing fails or the follower is behind `:version` (`:too-new`), falls back
+  cleanly to `ask!` on the leader so strict serializability is always preserved."
+  [{:keys [read-from addresses to read-round timeout] :as conn} request]
+  (let [mode (or read-from :leader)]
+    (if (= mode :leader)
+      (ask! conn request)
+      (let [r (if (some? read-round) (swap! read-round inc) 0)
+            target (pick-read-address addresses (deref to) mode r)]
+        (if (= target (deref to))
+          (ask! conn request)
+          (or (ask-read-peer! conn target request (min 2000 (or timeout 30000)))
+              (ask! conn request)))))))
+
 (defn told!
   "`reply`, unless it is an error."
   [reply]
@@ -185,7 +259,7 @@
       (when (not= mine "") mine)
       (do
         (swap! (:keys tx) conj key)
-        (:value (told! (ask! (:conn tx) {:ask :read :version (:version tx) :key key})))))))
+        (:value (told! (ask-read! (:conn tx) {:ask :read :version (:version tx) :key key})))))))
 
 (defn put!
   "Give `key` the value `value`, when the transaction is done."
@@ -199,7 +273,7 @@
 (defn scan-parts!
   "`found` and all that the database has from `from` on and before `end`."
   [tx found from end]
-  (let [part (told! (ask! (:conn tx) {:ask :scan :version (:version tx) :from from :end end}))
+  (let [part (told! (ask-read! (:conn tx) {:ask :scan :version (:version tx) :from from :end end}))
         found (reduce (fn [m [key value]] (assoc m key value)) found (:found part))]
     (if (nil? (:next part))
       found
@@ -227,13 +301,24 @@
 ;; ---------------------------------------------------------------------------
 
 (defn begin!
-  "A new transaction, which reads the newest version."
+  "A new transaction, which reads the newest version (or a follower's `:applied` version
+  when `:stale-ok true` is configured for bounded-staleness read-only queries)."
   [conn]
-  {:conn conn
-   :version (:version (told! (ask! conn {:ask :begin})))
-   :keys (atom #{})
-   :ranges (atom [])
-   :writes (atom {})})
+  (let [version (if (:stale-ok conn)
+                  (let [r (or (ask-read-peer! conn
+                                              (pick-read-address (:addresses conn) (deref (:to conn))
+                                                                 (or (:read-from conn) :any)
+                                                                 (if (some? (:read-round conn))
+                                                                   (swap! (:read-round conn) inc) 0))
+                                              {:ask :status} 2000)
+                              (told! (ask! conn {:ask :status})))]
+                    (:applied r))
+                  (:version (told! (ask! conn {:ask :begin}))))]
+    {:conn conn
+     :version version
+     :keys (atom #{})
+     :ranges (atom [])
+     :writes (atom {})}))
 
 (defn commit!
   "Have `tx` done. Returns whether it was: not when somebody else wrote what it has read."

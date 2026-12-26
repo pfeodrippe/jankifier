@@ -11,7 +11,8 @@
   (:require [db.disk :as disk]
             [db.rows :as rows]
             [raft.bin :as bin]
-            [raft.durable :as durable]))
+            [raft.durable :as durable]
+            [raft.lz4 :as lz4]))
 
 ;; ---------------------------------------------------------------------------
 ;; A block
@@ -25,6 +26,12 @@
 
 (defn block-bytes [rows]
   (bin/frame (str (bin/u32-bytes (count rows)) (apply str (map row-bytes rows)))))
+
+(defn block-bytes-compressed
+  "Encode `rows` into a CRC32-protected `raft.bin` block frame with optional LZ4 compression."
+  [rows]
+  (let [plain (str (bin/u32-bytes (count rows)) (apply str (map row-bytes rows)))]
+    (bin/frame (lz4/wrap-bytes plain true))))
 
 (defn read-row
   "The row that starts at `pos`."
@@ -57,6 +64,24 @@
       found
       {:rows [] :end -1})))
 
+(defn block-rows-compressed
+  "Decode either a raw or LZ4-compressed `raft.bin` block frame into `{:rows [...] :end pos}`."
+  [raw]
+  (let [size (count raw)]
+    (if (and (>= size 21) (= (bin/frame-end raw 0) size))
+      (let [body (bin/slice raw 13 (- size 17))
+            unwrapped (lz4/unwrap-bytes body)]
+        (if-not (:ok unwrapped)
+          {:rows [] :end -1}
+          (let [plain (:bytes unwrapped)]
+            (if (< (count plain) 4)
+              {:rows [] :end -1}
+              (let [found (read-rows plain (bin/u32-at plain 0) [] 4)]
+                (if (= (:end found) (count plain))
+                  found
+                  {:rows [] :end -1}))))))
+      {:rows [] :end -1})))
+
 (defn read-part!
   "The `n` bytes of the file `path` from `at` on, or fewer when there are no more."
   [d path at n]
@@ -67,6 +92,15 @@
   [d path at size]
   (let [raw (read-part! d path at size)
         found (block-rows raw)]
+    (when-not (and (= (count raw) size) (pos? (:end found)))
+      (throw (ex-info (str "db: " path " is damaged at byte " at) {:path path :at at :size size})))
+    (:rows found)))
+
+(defn read-block-compressed!
+  "Read and decode an SST block that may be either raw or LZ4-compressed."
+  [d path at size]
+  (let [raw (read-part! d path at size)
+        found (block-rows-compressed raw)]
     (when-not (and (= (count raw) size) (pos? (:end found)))
       (throw (ex-info (str "db: " path " is damaged at byte " at) {:path path :at at :size size})))
     (:rows found)))

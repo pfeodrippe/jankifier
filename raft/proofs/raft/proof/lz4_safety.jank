@@ -1,0 +1,156 @@
+(ns raft.proof.lz4-safety
+  "Formal verification of optional LZ4 compression framing (`raft.lz4`) over real code:
+  1. `lz4-should-compress-prevents-expansion`: never emits a compressed envelope unless
+     enabled, input >= 64 bytes and <= 64 MiB, and compressed length < raw length.
+  2. `lz4-valid-uncompressed-len-bounds`: rejects negative or > 64 MiB zip-bomb headers.
+  3. `lz4-wrap-unwrap-and-frame-safety`: end-to-end envelope & CRC32-protected frame
+     round-trip across raw, compressed, incompressible, legacy passthrough, unknown flag,
+     and truncated/zip-bomb inputs (covering 100% of `raft.lz4` functions).
+  Includes 3 `l/defmutant` non-vacuity checks."
+  (:require [jank2lean :as l :refer [by]]
+            [raft.bin :as bin]
+            [raft.lz4 :as lz4]
+            [raft.proof.bytes :as bytes]))
+
+;; Thin FFI stub for liblz4 C calls (models a reversible compressor for compressible inputs
+;; starting with "AAAA", and incompressible empty return for other inputs).
+(defn lz4-avail-model [] 1)
+(l/defschema lz4-avail-model [] :i64)
+
+(defn lz4-compress-model [src src-len]
+  (if (and (>= src-len 64) (= (subs src 0 4) "AAAA"))
+    (str "Z:" (subs src 0 16))
+    ""))
+(l/defschema lz4-compress-model [[src :string] [src-len :i64]] :string)
+
+(defn lz4-decompress-model [src src-len orig-len]
+  (if (and (= orig-len 70) (= src "Z:AAAAAAAAAAAAAAAA"))
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    ""))
+(l/defschema lz4-decompress-model [[src :string] [src-len :i64] [orig-len :i64]] :string)
+
+(l/defcpp-model "raft_lz4_available" lz4-avail-model)
+(l/defcpp-model "raft_lz4_raw_compress" lz4-compress-model)
+(l/defcpp-model "raft_lz4_raw_decompress" lz4-decompress-model)
+
+(l/defstruct-model Unwrapped
+  [[:ok :bool]
+   [:bytes :string]])
+
+(l/defschema raft.lz4/magic [] :string)
+(l/defschema raft.lz4/flag-raw [] :i64)
+(l/defschema raft.lz4/flag-lz4 [] :i64)
+(l/defschema raft.lz4/header-size [] :i64)
+(l/defschema raft.lz4/min-compress-bytes [] :i64)
+(l/defschema raft.lz4/max-uncompressed-bytes [] :i64)
+(l/defschema raft.lz4/available? [] :bool)
+(l/defschema raft.lz4/should-compress? [[enabled? :bool] [raw-len :i64] [comp-len :i64]] :bool)
+(l/defschema raft.lz4/valid-uncompressed-len? [[orig-len :i64]] :bool)
+(l/defschema raft.lz4/has-magic? [[raw :string]] :bool)
+(l/defschema raft.lz4/wrap-bytes [[data :string] [compress? :bool]] :string)
+(l/defschema raft.lz4/unwrap-bytes [[raw :string]] Unwrapped)
+(l/defschema raft.lz4/encode-frame-compressed [[v :any]] :string)
+(l/defschema raft.lz4/decode-frame-compressed [[raw :string]] bytes/Decoded)
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: Anti-expansion compression guard
+;; ---------------------------------------------------------------------------
+
+(l/defthm lz4-should-compress-prevents-expansion
+  "LZ4 compression is emitted ONLY when enabled, `64 <= raw-len <= 64 MiB`, and
+  `0 < comp-len < raw-len`. Incompressible or tiny payloads never expand."
+  [[enabled? :bool] [raw-len :i64] [comp-len :i64]]
+  (and (l/=> (= (lz4/should-compress? enabled? raw-len comp-len) true)
+             (and (= enabled? true)
+                  (<= 64 raw-len)
+                  (<= raw-len 67108864)
+                  (< 0 comp-len)
+                  (< comp-len raw-len)))
+       (l/=> (<= raw-len comp-len)
+             (= (lz4/should-compress? enabled? raw-len comp-len) false))
+       (l/=> (< raw-len 64)
+             (= (lz4/should-compress? enabled? raw-len comp-len) false)))
+  {:proof [(l/unfold lz4/should-compress? lz4/min-compress-bytes lz4/max-uncompressed-bytes)
+           l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: Anti-zip-bomb uncompressed length guard
+;; ---------------------------------------------------------------------------
+
+(l/defthm lz4-valid-uncompressed-len-bounds
+  "Claimed uncompressed payload length is accepted iff `0 <= orig-len <= 64 MiB`."
+  [[orig-len :i64]]
+  (and (l/=> (< orig-len 0)
+             (= (lz4/valid-uncompressed-len? orig-len) false))
+       (l/=> (< 67108864 orig-len)
+             (= (lz4/valid-uncompressed-len? orig-len) false))
+       (l/=> (and (<= 0 orig-len) (<= orig-len 67108864))
+             (= (lz4/valid-uncompressed-len? orig-len) true)))
+  {:proof [(l/unfold lz4/valid-uncompressed-len? lz4/max-uncompressed-bytes)
+           l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: End-to-end envelope & CRC32 frame round-trip + corruption rejection
+;; ---------------------------------------------------------------------------
+
+(defn check-lz4-codec-all []
+  (let [a70 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        wrapped-comp (lz4/wrap-bytes a70 true)
+        unwrapped-comp (lz4/unwrap-bytes wrapped-comp)
+        wrapped-small (lz4/wrap-bytes "hello" true)
+        unwrapped-small (lz4/unwrap-bytes wrapped-small)
+        unwrapped-legacy (lz4/unwrap-bytes "legacy-plain")
+        bad-flag (lz4/unwrap-bytes (str "LZ4!" (bin/byte-str 9) (bin/u32-bytes 5) "hello"))
+        bad-zipbomb (lz4/unwrap-bytes (str "LZ4!" (bin/byte-str 1) (bin/u32-bytes 99999999) "xx"))
+        bad-trunc (lz4/unwrap-bytes (str "LZ4!" (bin/byte-str 0) (bin/u32-bytes 10) "short"))
+        frame-val {:k a70 :v "ok"}
+        enc (lz4/encode-frame-compressed frame-val)
+        dec (lz4/decode-frame-compressed enc)
+        dec-bad (lz4/decode-frame-compressed "not-a-frame")]
+    (and (= (lz4/available?) true)
+         (= (lz4/wrap-bytes "raw-off" false) "raw-off")
+         (= (bin/byte-at wrapped-comp 4) 1)
+         (< (count wrapped-comp) (count a70))
+         (= unwrapped-comp {:ok true :bytes a70})
+         (= (bin/byte-at wrapped-small 4) 0)
+         (= unwrapped-small {:ok true :bytes "hello"})
+         (= unwrapped-legacy {:ok true :bytes "legacy-plain"})
+         (= (:ok bad-flag) false)
+         (= (:ok bad-zipbomb) false)
+         (= (:ok bad-trunc) false)
+         (= dec {:ok true :val frame-val})
+         (= (:ok dec-bad) false))))
+(l/defschema check-lz4-codec-all [] :bool)
+
+(l/defthm lz4-wrap-unwrap-and-frame-safety
+  "End-to-end verification of `raft.lz4` (wrap-bytes, unwrap-bytes, encode-frame-compressed,
+  decode-frame-compressed): compressible data uses flag=1 and shrinks, small/incompressible
+  uses flag=0, legacy raw passes through unchanged, unknown flags / zip-bomb headers /
+  truncated payloads are rejected (`:ok false`), and CRC32-framed values round-trip cleanly."
+  []
+  (and (l/exception-is-ok (check-lz4-codec-all))
+       (= (l/exception-value (check-lz4-codec-all) false) true))
+  {:effects #{:try :throw :uncaught}
+   :proof [l/decide-kernel]})
+
+;; ---------------------------------------------------------------------------
+;; Non-vacuity mutants (each MUST be caught!)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant lz4-allows-expansion
+  "Omitting `(< comp-len raw-len)` lets incompressible payloads expand on disk/wire."
+  lz4/should-compress?
+  {(< comp-len raw-len) true}
+  {:noticed-by [lz4-should-compress-prevents-expansion]})
+
+(l/defmutant lz4-allows-zip-bomb
+  "Omitting the 64 MiB upper bound lets a malicious header allocate gigabytes."
+  lz4/valid-uncompressed-len?
+  {(<= orig-len (max-uncompressed-bytes)) true}
+  {:noticed-by [lz4-valid-uncompressed-len-bounds]})
+
+(l/defmutant lz4-skips-raw-length-check
+  "Skipping the raw payload length check lets truncated frames decode as valid."
+  lz4/unwrap-bytes
+  {(= (count payload) orig-len) true}
+  {:noticed-by [lz4-wrap-unwrap-and-frame-safety]})

@@ -1,0 +1,125 @@
+(ns phase-c-bench
+  "Live Phase C verification & benchmarks:
+  1. Per-SST Bloom filter + block cache before/after point-read benchmark (with zero-false-negative check).
+  2. Real native liblz4 compression ratio, incompressible fallback, and CRC+decompress round-trip on
+     raft.lz4 and db.file/block-bytes-compressed."
+  (:require [db.bloom :as bloom]
+            [db.disk :as disk]
+            [db.engine :as engine]
+            [db.file :as file]
+            [raft.durable :as durable]
+            [raft.lz4 :as lz4]))
+
+(defn assert-eq [label expected actual]
+  (when (not= expected actual)
+    (throw (ex-info (str "FAIL [" label "]: expected " (pr-str expected) " got " (pr-str actual))
+                    {:label label :expected expected :actual actual}))))
+
+(defn assert-true [label v]
+  (when-not v
+    (throw (ex-info (str "FAIL [" label "]: expected truthy, got " (pr-str v))
+                    {:label label :actual v}))))
+
+(defn now-ms []
+  (quot (cpp/jank.runtime.current_time) 1000000))
+
+;; ---------------------------------------------------------------------------
+;; 1. Per-SST Bloom filter + block cache point-read benchmark
+;; ---------------------------------------------------------------------------
+
+(defn bench-bloom-and-cache! [root]
+  (let [dir (str root "/bloom-bench")
+        eng (engine/open! dir {:db.limits/max-block 2048})]
+    ;; Write 6 separate SST runs x 400 keys = 2,400 keys across 6 SSTs
+    (doseq [r (range 6)]
+      (let [base (* r 400)
+            writes (reduce (fn [m i]
+                             (assoc m (str "key-" (+ base i)) (str "val-" (+ base i) "-payload-0123456789")))
+                           {}
+                           (range 400))]
+        (engine/add! eng (inc r) writes)
+        (engine/flush! eng)))
+    (let [n-runs (count (:runs (deref (:state eng))))]
+      (assert-eq "sst-run-count" 6 n-runs)
+      ;; Re-open fresh engine (cold cache, empty blooms) to measure uncached/no-bloom absent-key reads
+      (let [cold (engine/open! dir {:db.limits/max-block 2048})
+            t0 (now-ms)]
+        (doseq [i (range 1000)]
+          (assert-eq "cold-miss" nil (engine/read! cold (str "absent-key-" i) 6)))
+        (let [t1 (now-ms)
+              cold-ms (max 1 (- t1 t0))]
+          ;; Now build per-SST Bloom filters and re-run the exact same 1,000 absent-key point reads
+          (engine/warm-blooms! cold)
+          (assert-eq "blooms-built" 6 (count (:blooms (deref (:blocks cold)))))
+          ;; Clear block cache (:new/:old) while keeping ONLY :blooms so speedup comes purely from Bloom filters!
+          (swap! (:blocks cold) assoc :new {} :old {})
+          (let [t2 (now-ms)]
+            (doseq [i (range 1000)]
+              (assert-eq "bloom-miss" nil (engine/read! cold (str "absent-key-" i) 6)))
+            (let [t3 (now-ms)
+                  bloom-ms (max 1 (- t3 t2))
+                  cached-after-bloom (+ (count (:new (deref (:blocks cold))))
+                                        (count (:old (deref (:blocks cold)))))]
+              ;; Verify zero false negatives across EVERY SINGLE ONE of all 2,400 inserted keys!
+              (doseq [i (range 2400)]
+                (assert-eq "present-key"
+                           (str "val-" i "-payload-0123456789")
+                           (engine/read! cold (str "key-" i) 6)))
+              ;; Measure hot block-cache point-read latency across 2,400 present keys
+              (let [t4 (now-ms)]
+                (doseq [i (range 2400)]
+                  (assert-eq "cached-present"
+                             (str "val-" i "-payload-0123456789")
+                             (engine/read! cold (str "key-" i) 6)))
+                (let [t5 (now-ms)
+                      hot-ms (max 1 (- t5 t4))]
+                  (println (str "[phase-c-bench] Bloom filter (1000 absent lookups across 6 SSTs): "
+                                "without-bloom=" cold-ms "ms -> with-bloom=" bloom-ms "ms "
+                                "(blocks loaded during 1000 misses: " cached-after-bloom
+                                ", hot-cache 2400 present reads=" hot-ms "ms)")))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Real liblz4 compression ratio, fallback, and SST block round-trip
+;; ---------------------------------------------------------------------------
+
+(defn bench-lz4! [root]
+  (assert-true "lz4-available" (lz4/available?))
+  (let [rows (mapv (fn [i]
+                     {:key (str "accounts/tenant-001/user-" i)
+                      :version (+ 100 i)
+                      :value (str "{\"balance\":1000,\"currency\":\"USD\",\"status\":\"active\",\"seq\":" i "}")})
+                   (range 120))
+        raw-blk (file/block-bytes rows)
+        cmp-blk (file/block-bytes-compressed rows)
+        decoded-cmp (file/block-rows-compressed cmp-blk)
+        decoded-raw (file/block-rows-compressed raw-blk)
+        ;; Also test raft.lz4 frame compression on a Raft-style map
+        snap-val {:snapshot-index 5000 :snapshot-term 12
+                  :data (reduce (fn [m i] (assoc m (str "k" i) "repeated-value-content-for-lz4-compression")) {} (range 100))}
+        enc-frame (lz4/encode-frame-compressed snap-val)
+        dec-frame (lz4/decode-frame-compressed enc-frame)
+        ;; Test SST file write + read-block-compressed!
+        p (str root "/comp.rows")]
+    (assert-true "lz4-block-shrank" (< (count cmp-blk) (quot (count raw-blk) 2)))
+    (assert-eq "lz4-block-roundtrip" rows (:rows decoded-cmp))
+    (assert-eq "lz4-raw-compat" rows (:rows decoded-raw))
+    (assert-eq "lz4-frame-roundtrip" {:ok true :val snap-val} dec-frame)
+    ;; Corruption detection: flipping a payload byte MUST fail CRC32 / decode
+    (let [corrupt (str (subs cmp-blk 0 20) (if (= (subs cmp-blk 20 21) "A") "B" "A") (subs cmp-blk 21))]
+      (assert-eq "lz4-corrupt-rejected" -1 (:end (file/block-rows-compressed corrupt))))
+    ;; File read-block-compressed!
+    (durable/write-to! disk/os-disk p false cmp-blk)
+    (assert-eq "lz4-file-read-block" rows (file/read-block-compressed! disk/os-disk p 0 (count cmp-blk)))
+    ;; Small / incompressible fallback uses raw flag = 0
+    (let [small (lz4/wrap-bytes "tiny" true)]
+      (assert-eq "lz4-small-flag-raw" 0 (int (nth (vec small) 4)))
+      (assert-eq "lz4-small-roundtrip" {:ok true :bytes "tiny"} (lz4/unwrap-bytes small)))
+    (println (str "[phase-c-bench] Native liblz4 SST block compression: "
+                  (count raw-blk) "B raw -> " (count cmp-blk) "B LZ4 ("
+                  (quot (* 100 (count cmp-blk)) (count raw-blk)) "% of original size)"))))
+
+(let [root (or (cpp/getenv "PHASE_C_DIR") "/tmp/jank-phase-c-bench")]
+  (durable/make-dir! disk/os-disk root)
+  (bench-bloom-and-cache! root)
+  (bench-lz4! root)
+  (println "[phase-c-bench] ALL BLOOM + CACHE + LZ4 BENCHMARKS PASSED!"))

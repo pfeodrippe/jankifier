@@ -12,6 +12,7 @@
   Every version from `oldest` on can be read. Merging leaves out what only older ones
   could see."
   (:require [clojure.string :as str]
+            [db.bloom :as bloom]
             [db.disk :as disk]
             [db.file :as file]
             [db.rows :as rows]
@@ -143,7 +144,7 @@
         :engine/disk d
         :state (atom state)
         :merge (atom nil)
-        :blocks (atom {:new {} :old {}})
+        :blocks (atom {:new {} :old {} :blooms {}})
         :db.limits/max-recent mr
         :db.limits/part-size ps
         :db.limits/max-block mb
@@ -182,14 +183,47 @@
   "`blocks` with one more. When there are many new ones, the old ones go."
   [blocks id found]
   (if (>= (count (:new blocks)) (max-blocks))
-    {:new {id found} :old (:new blocks)}
+    (assoc blocks :new {id found} :old (:new blocks))
     (assoc blocks :new (assoc (:new blocks) id found))))
+
+(defn keep-bloom
+  "Attach immutable per-SST Bloom filter `bf` for run `id` in `blocks`."
+  [blocks id bf]
+  (assoc blocks :blooms (assoc (:blooms blocks) id bf)))
+
+(defn drop-bloom
+  "Remove Bloom filter for deleted run `id` from `blocks`."
+  [blocks id]
+  (assoc blocks :blooms (dissoc (:blooms blocks) id)))
 
 (defn read-block!
   "The block number `n` of `run`, from its file."
   [{:engine/keys [dir disk]} run n]
   (let [row (nth (:index run) n)]
     (file/read-block! disk (run-path dir (:id run)) (file/block-at row) (file/block-size row))))
+
+(defn warm-run-bloom!
+  "Build and cache the per-SST Bloom filter for `run` if not already cached."
+  [engine run]
+  (let [id (:id run)]
+    (when-not (contains? (:blooms (deref (:blocks engine))) id)
+      (let [bf (reduce (fn [acc n] (bloom/put-rows acc (read-block! engine run n)))
+                       (bloom/empty-filter)
+                       (range (count (:index run))))]
+        (swap! (:blocks engine) keep-bloom id bf))))
+  nil)
+
+(defn warm-blooms!
+  "Ensure every live SST run in `engine` has a cached Bloom filter and prune deleted runs."
+  [engine]
+  (let [runs (:runs (deref (:state engine)))
+        live-ids (set (map :id runs))]
+    (doseq [run runs]
+      (warm-run-bloom! engine run))
+    (doseq [id (keys (:blooms (deref (:blocks engine))))]
+      (when-not (contains? live-ids id)
+        (swap! (:blocks engine) drop-bloom id))))
+  nil)
 
 (defn block!
   "The block number `n` of `run`, from memory if it was read lately."
@@ -207,11 +241,13 @@
   (first (filter (fn [row] (<= (:version row) version)) rows)))
 
 (defn row-in-run!
-  "The newest row of `key` in `run` that `version` can see, or nil."
+  "The newest row of `key` in `run` that `version` can see, or nil.
+  Skips disk/cache lookup in O(1) when the run's Bloom filter rules out `key`."
   [engine run key version]
-  (let [n (rows/first-from (:index run) {:key key :version version :value ""})]
-    (when (< n (count (:index run)))
-      (rows/newest (block! engine run n) key version))))
+  (when (bloom/may-contain-in? (:blooms (deref (:blocks engine))) (:id run) key)
+    (let [n (rows/first-from (:index run) {:key key :version version :value ""})]
+      (when (< n (count (:index run)))
+        (rows/newest (block! engine run n) key version)))))
 
 (defn row-in-runs!
   "The newest row of `key` in `runs` that `version` can see, or nil. They are the newest

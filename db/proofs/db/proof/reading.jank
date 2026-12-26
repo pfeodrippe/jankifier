@@ -3,10 +3,12 @@
   "What a read gives is what the rows in memory and in the files say, and it changes nothing
   but which blocks are kept in memory. It throws when the disk fails."
   (:require [jank2lean :as l :refer [<- by ?_]]
+            [db.bloom :as bloom]
             [db.disk :as db-disk]
             [db.engine :as engine]
             [db.file :as file]
             [db.proof.blocks :as blocks]
+            [db.proof.bloom :as pbloom :refer [Bloom]]
             [db.proof.disk :as disk :refer [DbDiskHandle Disk Fate Files]]
             [db.proof.file :as pf]
             [db.proof.memory :as memory]
@@ -48,7 +50,8 @@
 
 (l/defstruct-model KeptBlocks
   [[:new [:map [:pair :i64 :i64] [:vec Row]]]
-   [:old [:map [:pair :i64 :i64] [:vec Row]]]])
+   [:old [:map [:pair :i64 :i64] [:vec Row]]]
+   [:blooms [:map :i64 Bloom]]])
 
 (l/defstruct-model Engine
   [[:engine/dir :string]
@@ -220,14 +223,19 @@
 
 
 (l/defprop kept-right?
-  "Whether each block in memory is one of a file, as the file has it. `written` says what each
-  file has: no blocks if there was never a file of this number."
+  "Whether each block and per-SST Bloom filter in memory matches the immutable files.
+  `written` says what each file has: no blocks if there was never a file of this number."
   [[kept KeptBlocks] [written [:fn :i64 [:vec [:vec Row]]]]]
-  (l/forall [run Run n :nat found [:vec Row]]
-    (l/=> (or (= (get (:new kept) (engine/block-id run n)) (l/some-val found))
-              (= (get (:old kept) (engine/block-id run n)) (l/some-val found)))
-          (and (< n (count (written (:id run))))
-               (= found (nth (written (:id run)) n))))))
+  (and (l/forall [run Run n :nat found [:vec Row]]
+         (l/=> (or (= (get (:new kept) (engine/block-id run n)) (l/some-val found))
+                   (= (get (:old kept) (engine/block-id run n)) (l/some-val found)))
+               (and (< n (count (written (:id run))))
+                    (= found (nth (written (:id run)) n)))))
+       (l/forall [run Run bf Bloom]
+         (l/=> (= (get (:blooms kept) (:id run)) (l/some-val bf))
+               (and (not= (written (:id run)) [])
+                    (l/forall [row :in (rows-of (written (:id run)))]
+                      (= (bloom/may-contain? bf (:key row)) true)))))))
 
 (l/deflemma keeping-one-more
   [[kept KeptBlocks] [written [:fn :i64 [:vec [:vec Row]]]] [run Run] [n :nat] [found [:vec Row]]]
@@ -235,12 +243,18 @@
             there (< n (count (written (:id run))))
             is (= found (nth (written (:id run)) n))]
     (kept-right? (engine/keep-block kept (engine/block-id run n) found) written))
-  {:proof [(l/intro other m more in-it)
-           (l/have before := (right other m more))
-           (l/simp [engine/block-id] :at [in-it before])
-           (l/if [full (<= (engine/max-blocks) (l/int (count (:new kept))))]
-             [(l/simp [engine/keep-block full List/lookup] :at in-it) l/grind]
-             [(l/simp [engine/keep-block full l/get-after-assoc] :at in-it) l/grind])]})
+  {:proof [(l/obtain [blocks-ok blooms-ok] := right)
+           (l/refine [?_ ?_])
+           [(l/intro other m more in-it)
+            (l/have before := (blocks-ok other m more))
+            (l/simp [engine/block-id] :at [in-it before])
+            (l/if [full (<= (engine/max-blocks) (l/int (count (:new kept))))]
+              [(l/simp [engine/keep-block full List/lookup] :at in-it) l/grind]
+              [(l/simp [engine/keep-block full l/get-after-assoc] :at in-it) l/grind])]
+           [(l/intro other bf has-bf)
+            (l/if [full (<= (engine/max-blocks) (l/int (count (:new kept))))]
+              [(l/simp [engine/keep-block full] :at has-bf) (l/exact (blooms-ok other bf has-bf))]
+              [(l/simp [engine/keep-block full] :at has-bf) (l/exact (blooms-ok other bf has-bf))])]]})
 
 (l/defprop ready?
   "Whether the engine can read from its files: the blocks in memory are right."
@@ -277,6 +291,10 @@
 
 (l/deflemma kept-or-not [[kept [:map [:pair :i64 :i64] [:vec Row]]] [id [:pair :i64 :i64]]]
   (or (= (get kept id) nil) (l/exists [rows [:vec Row]] (= (get kept id) (l/some-val rows))))
+  {:proof [(l/exact (Option/nothing-or-something _))]})
+
+(l/deflemma bloom-or-not [[blooms [:map :i64 Bloom]] [run Run]]
+  (or (= (get blooms (:id run)) nil) (l/exists [bf Bloom] (= (get blooms (:id run)) (l/some-val bf))))
   {:proof [(l/exact (Option/nothing-or-something _))]})
 
 (l/deflemma nothing-read
@@ -345,12 +363,12 @@
                 (l/refine [[(rest (:fates (l/deref-in w disk/disk))) _ right ?_] (fn [returned] ?_)])
                 [(l/simp [after-reads with-fates disk/later in-it])]
                 [(l/simp :at returned)]])]
-            [(l/obtain [_ is] := (right run n found (Or/inr old)))
+            [(l/obtain [_ is] := ((And/left right) run n found (Or/inr old)))
              (l/simp :only [engine/block! no-new old])
              (l/refine [[(:fates (l/deref-in w disk/disk)) _ (keeping-one-more _ written run n found right there is) ?_] (fn [_] ?_)])
              [(l/simp [after-reads with-fates])]
              [(l/simp [is])]]]
-           [(l/obtain [_ is] := (right run n found (Or/inl new)))
+           [(l/obtain [_ is] := ((And/left right) run n found (Or/inl new)))
             (l/simp :only [engine/block! new])
             (l/refine [(reading-nothing w engine written [in-it right]) (fn [_] ?_)])
             (l/simp [is])]]})
@@ -525,24 +543,44 @@
                (is-the-newest? (rows-of (written (:id run))) key version
                                (l/result w (engine/row-in-run! engine run key version))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/have newest := (the-newest-of-a-run _ _ run _ key version (by l/omega) has))
-           (l/obtain [_ [same-count _]] := (an-index-says-where _ _ run _ has))
-           (l/if [there (< (rows/first-from (:index run) {:key key :version version :value ""}) (count (:index run)))]
-             [(l/obtain [read gave] := (the-next-block w engine run (rows/first-from (:index run) {:key key :version version :value ""})
-                                                       written ready has (by l/omega)))
-              (l/simp [there] :at newest)
-              (l/if [ended (l/returns? w (engine/block! engine run (rows/first-from (:index run) {:key key :version version :value ""})))]
-                [(l/obtain [found after-it is _] := (l/returned ended))
-                 (l/simp [is] :at [read gave])
-                 (l/simp [engine/row-in-run! there is gave])
-                 (l/exact [read newest])]
-                [(l/obtain [thrown after-it is] := (l/threw ended))
-                 (l/simp [is] :at read)
-                 (l/simp [engine/row-in-run! there is])
-                 (l/exact read)])]
-             [(l/simp [there] :at newest)
-              (l/simp [engine/row-in-run! there])
-              (l/exact [(reading-nothing w engine written ready) newest])])]})
+   :proof [(l/if [may (= (bloom/may-contain-in? (:blooms (l/deref-in w (:blocks engine))) (:id run) key) true)]
+             [(l/have may-simp := may)
+              (l/simp :at may-simp)
+              (l/have newest := (the-newest-of-a-run _ _ run _ key version (by l/omega) has))
+              (l/obtain [_ [same-count _]] := (an-index-says-where _ _ run _ has))
+              (l/if [there (< (rows/first-from (:index run) {:key key :version version :value ""}) (count (:index run)))]
+                [(l/obtain [read gave] := (the-next-block w engine run (rows/first-from (:index run) {:key key :version version :value ""})
+                                                          written ready has (by l/omega)))
+                 (l/simp [there] :at newest)
+                 (l/if [ended (l/returns? w (engine/block! engine run (rows/first-from (:index run) {:key key :version version :value ""})))]
+                   [(l/obtain [found after-it is _] := (l/returned ended))
+                    (l/simp [is] :at [read gave])
+                    (l/simp [engine/row-in-run! may-simp there is gave])
+                    (l/exact [read newest])]
+                   [(l/obtain [thrown after-it is] := (l/threw ended))
+                    (l/simp [is] :at read)
+                    (l/simp [engine/row-in-run! may-simp there is])
+                    (l/exact read)])]
+                [(l/simp [there] :at newest)
+                 (l/simp [engine/row-in-run! may-simp there])
+                 (l/exact [(reading-nothing w engine written ready) newest])])]
+             [(l/have may-simp := may)
+              (l/simp :at may-simp)
+              (l/simp [engine/row-in-run! may-simp])
+              (l/refine [(reading-nothing w engine written ready) (fn [row] ?_)])
+              (l/refine [?_ ?_])
+              [(l/intro imposs) (l/simp :at imposs)]
+              [(l/intro [sees is-key])
+               (l/have row-in := (And/left sees))
+               (l/rcases (bloom-or-not (:blooms (l/deref-in w (:blocks engine))) run)
+                         [no-bf [bf has-bf]])
+               [(l/have tr := ((And/left (pbloom/bloom-may-contain-in-sound-raw _ [(:id run) true] (bloom/empty-filter 1) key)) no-bf))
+                (l/exact (lean/absurd tr may))]
+               [(l/have eq-bf := ((And/right (pbloom/bloom-may-contain-in-sound-raw _ [(:id run) true] bf key)) has-bf))
+                (l/have covered := ((And/right ((And/right (And/right ready)) run bf has-bf)) row row-in))
+                (l/rw [is-key] :at covered)
+                (l/rw [(<- eq-bf)] :at covered)
+                (l/exact (lean/absurd covered may))]]])]})
 
 (l/deflemma the-newest-in-runs
   [[engine Engine] [key :string] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]] [runs [:vec Run]] [w :world]]

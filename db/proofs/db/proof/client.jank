@@ -11,6 +11,7 @@
   (:require [db.client :as client]
             [jank2lean :as l :refer [<- by ?_]]
             [lean.core :as lean]
+            [lean.int :as Int]
             [lean.option :as Option]
             [raft.bin :as bin]
             [raft.guests :as guests]
@@ -329,6 +330,48 @@
   client/request-timeout-ms
   {(min 6000 (max 1 left)) 6000}
   {:noticed-by [request-timeout-respects-deadline]})
+
+;; ---------------------------------------------------------------------------
+;; Phase C: Follower read routing
+;; ---------------------------------------------------------------------------
+
+(l/defschema client/pick-read-address
+  [[all [:vec [:pair :string :i32]]] [leader [:pair :string :i32]] [mode :keyword] [round :i64]]
+  [:pair :string :i32])
+
+(l/defthm pick-read-address-routes-followers-and-falls-back
+  "Follower read routing honors `:leader` (always returns `leader`), routes `:follower`
+  to a non-leader whenever at least one follower exists in `all` (and falls back cleanly
+  to `leader` on a single-node cluster), and stays within `all` for `:any`."
+  [[leader [:pair :string :i32]] [f1 [:pair :string :i32]] [f2 [:pair :string :i32]] [round :i64]]
+  (l/given [d1 (not= f1 leader)
+            d2 (not= f2 leader)]
+    (and (= (client/pick-read-address [leader f1 f2] leader :leader round) leader)
+         (= (client/pick-read-address [leader] leader :follower round) leader)
+         (not= (client/pick-read-address [leader f1 f2] leader :follower round) leader)
+         (or (= (client/pick-read-address [leader f1 f2] leader :follower round) f1)
+             (= (client/pick-read-address [leader f1 f2] leader :follower round) f2))))
+  {:proof [(l/have h0 (<= 0 (mod (max 0 round) 2)) :by [(l/simp [mod Int/floor-mod-is-mod]) l/omega])
+           (l/have h1 (< (mod (max 0 round) 2) 2) :by [(l/simp [mod Int/floor-mod-is-mod]) l/omega])
+           (l/refine
+             [(by (l/simp [client/pick-read-address]))
+              (by (l/simp [client/pick-read-address]))
+              (by (l/simp [client/pick-read-address d1 d2])
+                  (l/if [z (= (l/nat (mod (max 0 round) 2)) 0)]
+                    [(l/simp [z d1])]
+                    [(l/have o (= (l/nat (mod (max 0 round) 2)) 1) :by [l/omega])
+                     (l/simp [o d2])]))
+              (by (l/simp [client/pick-read-address d1 d2])
+                  (l/if [z (= (l/nat (mod (max 0 round) 2)) 0)]
+                    [(l/simp [z])]
+                    [(l/have o (= (l/nat (mod (max 0 round) 2)) 1) :by [l/omega])
+                     (l/simp [o])]))])]} )
+
+(l/defmutant follower-read-routing-ignores-followers
+  "Always returning `leader` in `:follower` mode prevents read offloading to followers."
+  client/pick-read-address
+  {(nth followers (mod (max 0 round) (count followers))) leader}
+  {:noticed-by [pick-read-address-routes-followers-and-falls-back]})
 
 (l/defmutant attempt-swallows-all-errors
   "Treating all errors as retryable masks genuine database errors."

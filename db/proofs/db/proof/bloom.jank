@@ -1,0 +1,146 @@
+(ns db.proof.bloom
+  "Universal Lean 4 proofs of zero false negatives for per-SST Bloom filters (`db.bloom`):
+  1. `bloom-put-zero-false-negatives`: inserting any `key` guarantees `(may-contain? (put bf key) key) = true`.
+  2. `bloom-put-monotone`: inserting any `other` preserves `(may-contain? bf key) = true`.
+  3. `bloom-put-rows-zero-false-negatives` & `bloom-from-rows-zero-false-negatives`:
+     for ANY list of rows and ANY `row ∈ rows`, `(may-contain? (from-rows m rows) (:key row)) = true`.
+  4. `bloom-may-contain-in-sound`: missing run id safely returns `true`; present run id delegates to `may-contain?`.
+  Includes 3 `l/defmutant` non-vacuity checks."
+  (:require [db.bloom :as bloom]
+            [db.proof.rows :as pr :refer [Row]]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.or :as Or]))
+
+(l/defstruct-model Bloom
+  [[:m :i64]
+   [:bits [:map :i64 :bool]]])
+
+(l/defschema db.bloom/default-bits [] :i64)
+(l/defschema db.bloom/hash-step [[h :i64] [c :char] [mul :i64]] :i64)
+(l/defschema db.bloom/hash1 [[key :string]] :i64)
+(l/defschema db.bloom/hash2 [[key :string]] :i64)
+(l/defschema db.bloom/bit-pos [[m :i64] [key :string] [i :i64]] :i64)
+(l/defschema db.bloom/empty-filter
+  ([] Bloom)
+  ([[m :i64]] Bloom))
+(l/defschema db.bloom/put [[bf Bloom] [key :string]] Bloom)
+(l/defschema db.bloom/put-rows [[bf Bloom] [rows [:vec Row]]] Bloom)
+(l/defschema db.bloom/from-rows
+  ([[rows [:vec Row]]] Bloom)
+  ([[m :i64] [rows [:vec Row]]] Bloom))
+(l/defschema db.bloom/may-contain? [[bf Bloom] [key :string]] :bool)
+(l/defschema db.bloom/may-contain-in? [[blooms [:map :i64 Bloom]] [id :i64] [key :string]] :bool)
+
+(l/deflemma bit-set-is-true
+  [[bits [:map :i64 :bool]] [p :i64]]
+  (= (get (assoc bits p true) p false) true)
+  {:proof [(l/simp [l/get-after-assoc])]})
+
+(l/deflemma bit-set-preserves-true
+  [[bits [:map :i64 :bool]] [p :i64] [q :i64]]
+  (l/given [was (= (get bits q false) true)]
+    (= (get (assoc bits p true) q false) true))
+  {:proof [(l/if [same (= q p)]
+             [(l/subst same) (l/simp [l/get-after-assoc])]
+             [(l/simp [l/get-after-assoc same was])])]})
+
+(l/defthm bloom-put-zero-false-negatives
+  "Inserting any `key` into any Bloom filter `bf` guarantees `(bloom/may-contain? (bloom/put bf key) key) = true`."
+  [[bf Bloom] [key :string]]
+  (= (bloom/may-contain? (bloom/put bf key) key) true)
+  {:proof [(l/simp [bloom/may-contain? bloom/put l/get-after-assoc])]})
+
+(l/defthm bloom-put-monotone
+  "Inserting any `other` key never clears any previously set key `key`."
+  [[bf Bloom] [other :string] [key :string]]
+  (l/given [had (= (bloom/may-contain? bf key) true)]
+    (= (bloom/may-contain? (bloom/put bf other) key) true))
+  {:proof [(l/simp [bloom/may-contain?] :at had)
+           (l/simp [bloom/may-contain? bloom/put l/get-after-assoc])
+           l/grind]})
+
+(l/defthm bloom-put-rows-zero-false-negatives
+  "Adding any list of `rows` preserves all keys already covered by `bf` and guarantees
+  zero false negatives for every `row ∈ rows`."
+  [[rows [:vec Row]] [bf Bloom] [key :string]]
+  (and (l/=> (= (bloom/may-contain? bf key) true)
+             (= (bloom/may-contain? (bloom/put-rows bf rows) key) true))
+       (l/=> (l/exists [row :in rows] (= (:key row) key))
+             (= (bloom/may-contain? (bloom/put-rows bf rows) key) true)))
+  {:proof [(l/induction rows :generalizing [bf] :ih ih
+             [] [(l/simp [bloom/put-rows])]
+             [r & more]
+             [(l/obtain [keep-more has-more] := (ih (bloom/put bf (:key r))))
+              (l/simp [bloom/put-rows] :at [keep-more has-more :goal])
+              (l/refine [(fn [had] (keep-more (bloom-put-monotone bf (:key r) key had)))
+                         (fn [ex] ?_)])
+              (l/rcases ex [eq-head in-tail])
+              [(l/rw [(<- eq-head)] :at keep-more)
+               (l/rw [(<- eq-head)])
+               (l/exact (keep-more (bloom-put-zero-false-negatives bf (:key r))))]
+              [(l/obtain [a a-in a-key] := in-tail)
+               (l/exact (has-more a a-in a-key))]])]} )
+
+(l/defthm bloom-from-rows-zero-false-negatives
+  "For ANY bit size `m`, ANY list of rows `rows`, and ANY `row ∈ rows`,
+  `(bloom/may-contain? (bloom/from-rows m rows) (:key row)) = true` (zero false negatives)."
+  [[m :i64] [rows [:vec Row]] [row Row]]
+  (l/given [in (l/in? row rows)]
+    (= (bloom/may-contain? (bloom/from-rows m rows) (:key row)) true))
+  {:proof [(l/simp [bloom/from-rows])
+           (l/exact ((And/right (bloom-put-rows-zero-false-negatives rows (bloom/empty-filter m) (:key row))) [row in l/rfl]))]} )
+
+(l/deflemma bloom-may-contain-in-sound-raw
+  "Unbounded-`Int` version of `bloom-may-contain-in-sound` (no `:i64` range guard needed
+  when instantiating with a struct field like `(:id run)`)."
+  [[blooms [:map :i64 Bloom]] [id-box [:pair :i64 :bool]] [bf Bloom] [key :string]]
+  (and (l/=> (= (get blooms (first id-box)) nil)
+             (= (bloom/may-contain-in? blooms (first id-box) key) true))
+       (l/=> (= (get blooms (first id-box)) (l/some-val bf))
+             (= (bloom/may-contain-in? blooms (first id-box) key) (bloom/may-contain? bf key))))
+  {:proof [(l/induction blooms :ih ih
+             [] [(l/simp [bloom/may-contain-in? get])]
+             [entry & more]
+             [(l/obtain [k v] := entry)
+              (l/if [same (= k (first id-box))]
+                [(l/simp [bloom/may-contain-in? get same]) l/grind]
+                [(l/have neq (not= (first id-box) k) :by [l/omega])
+                 (l/simp [bloom/may-contain-in? get same neq] :at [ih :goal])
+                 (l/exact ih)])])]} )
+
+(l/defthm bloom-may-contain-in-sound
+  "When `blooms` has no filter for `id`, `may-contain-in?` safely returns `true`;
+  when `blooms` maps `id -> bf`, `may-contain-in?` returns `(bloom/may-contain? bf key)`."
+  [[blooms [:map :i64 Bloom]] [id :i64] [bf Bloom] [key :string]]
+  (and (l/=> (= (get blooms id) nil)
+             (= (bloom/may-contain-in? blooms id key) true))
+       (l/=> (= (get blooms id) (l/some-val bf))
+             (= (bloom/may-contain-in? blooms id key) (bloom/may-contain? bf key))))
+  {:proof [(l/exact (bloom-may-contain-in-sound-raw blooms [id true] bf key))]})
+
+;; ---------------------------------------------------------------------------
+;; Non-vacuity mutants (each MUST be caught!)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant bloom-put-drops-third-bit
+  "Forgetting to set the 3rd hash bit causes false negatives on lookup."
+  bloom/put
+  {(assoc (assoc (assoc b p0 true) p1 true) p2 true) (assoc (assoc b p0 true) p1 true)}
+  {:noticed-by [bloom-put-zero-false-negatives]})
+
+(l/defmutant bloom-may-contain-in-defaults-false
+  "Returning `false` when a run has no cached Bloom filter drops valid rows on cold reads."
+  bloom/may-contain-in?
+  {true false}
+  {:noticed-by [bloom-may-contain-in-sound]})
+
+(l/defmutant bloom-from-rows-drops-rows
+  "Building an empty Bloom filter instead of inserting `rows` causes false negatives."
+  bloom/put-rows
+  {(reduce (fn [acc row] (put acc (:key row))) bf rows) bf}
+  {:noticed-by [bloom-from-rows-zero-false-negatives]})

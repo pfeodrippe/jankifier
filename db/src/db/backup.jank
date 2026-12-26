@@ -40,6 +40,66 @@
        (check! engine)
        (engine/applied engine)))))
 
+(defn existing-run-bytes
+  "Inspect immutable `.rows` files already present in `dir` matching `runs` (`[[id at size newest] ...]`).
+  Returns `{id (+ at size)}` ONLY for files that exist on disk with exact expected byte length."
+  [d dir runs]
+  (reduce (fn [have [id at size _]]
+            (let [path (engine/run-path dir id)
+                  expected (+' at size)]
+              (if (and (durable/file-exists? d path)
+                       (= (durable/file-size d path) expected))
+                (assoc have id expected)
+                have)))
+          {}
+          runs))
+
+(defn verify-backup!
+  "Verify every manifest and every SST block CRC in backup directory `dir`.
+  Returns `{:ok true :version v :runs n :blocks m}` or throws on any corruption."
+  ([dir] (verify-backup! dir {}))
+  ([dir opts]
+   (let [d (or (:db.io/disk opts) disk/os-disk)]
+     (when-not (durable/file-exists? d (engine/files-path dir))
+       (throw (ex-info (str "db: " dir " has no backup manifest") {:dir dir})))
+     (let [engine (engine/open! dir opts)
+           runs (:runs (deref (:state engine)))
+           blocks (reduce +' 0 (map (fn [r] (count (:index r))) runs))]
+       (check! engine)
+       {:ok true
+        :version (engine/applied engine)
+        :runs (count runs)
+        :blocks blocks}))))
+
+(defn incremental-backup!
+  "Incrementally copy data up to at least version `least` into `dir` (creating it if needed).
+  Immutable `.rows` files already present in `dir` with matching exact byte length and intact
+  index blocks are reused with zero network transfer; only new SSTs are copied, then every
+  block is verified via `check!`."
+  ([conn least dir] (incremental-backup! conn least dir {}))
+  ([conn least dir opts]
+   (let [d (or (:db.io/disk opts) disk/os-disk)
+         ask! (fn [question] (:reply (client/told! (client/ask! conn {:ask :copy :question question}))))]
+     (durable/make-dir! d dir)
+     (let [first-reply (loop []
+                         (let [r (ask! {:say :files? :least least})]
+                           (if (and (some? r) (= (:say r) :files) (>= (:flushed (:told r)) least))
+                             r
+                             (recur))))
+           told (:told first-reply)
+           of (:of first-reply)
+           reused (existing-run-bytes d dir (:runs told))
+           seeded (assoc (copy/new-copy d dir least)
+                         :of of
+                         :told told
+                         :have reused)]
+       (copy/copy-all! seeded ask!)
+       (let [engine (engine/open! dir opts)]
+         (check! engine)
+         {:version (engine/applied engine)
+          :reused-files (count reused)
+          :total-files (count (:runs (deref (:state engine))))})))))
+
 (defn first-entry!
   "Do the first entry of a new database, which has the rows of `engine`: it does nothing. All is
   in files then. Returns the entry."
