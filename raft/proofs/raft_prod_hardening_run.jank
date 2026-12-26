@@ -1,6 +1,5 @@
 (ns raft-prod-hardening-run
-  "The parts of a production node together: real TCP sockets, the kqueue/epoll
-  reactor, HTTP/1.1 probes, and client RPC with a redirect to the leader. The disk is in storage_run.jank."
+  "The parts of a production node together: real TCP sockets, HTTP/1.1 probes, and client RPC with a redirect to the leader. The disk is in storage_run.jank."
   (:require [clojure.string :as str]
             [raft.core :as core]
             [raft.sm :as sm]
@@ -9,7 +8,6 @@
             [raft.transport :as transport]
             [raft.server :as server]
             [raft.rpc :as rpc]
-            [raft.reactor :as reactor]
             [raft.http-obs :as http-obs]))
 
 (defn- send-raw-http! [host port req-str]
@@ -31,7 +29,7 @@
           (cpp/raft_tcp_raw_close fd))))))
 
 (defn run-hardening-checks! []
-  ;; Live 3-node cluster + client binary RPC + NotLeader auto-redirect + HTTP obs + kqueue reactor
+  ;; Live 3-node cluster + client binary RPC + NotLeader auto-redirect + HTTP obs
   (let [net (transport/memory-network {})
         s1 (server/new-server 1 [1 2 3] net {:election-timeout 50})
         s2 (server/new-server 2 [1 2 3] net {:election-timeout 150})
@@ -51,10 +49,6 @@
         rpc1 (rpc/start-rpc-server! p1)
         rpc2 (rpc/start-rpc-server! p2)
         http1 (http-obs/start-http-server! hp)
-        rx (reactor/create!)
-        rx-add1 (reactor/add-fd! rx (:listener rpc1))
-        rx-add2 (reactor/add-fd! rx (:listener http1))
-        rx-dup (reactor/add-fd! rx (:listener rpc1))
         ;; Direct handler test: follower returns NotLeader with hint=1; the leader writes once what it is asked twice
         nl-resp (rpc/handle-rpc-request! s2 rs2 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
         w1 (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
@@ -87,14 +81,10 @@
         r-chunk (cpp/raft_tcp_raw_recv hfd3)
         _ (cpp/raft_tcp_raw_close hfd3)
         ;; Clean teardown
-        _ (reactor/del-fd! rx (:listener rpc1))
-        _ (reactor/del-fd! rx (:listener http1))
-        rx-closed1 (reactor/close! rx)
-        rx-closed2 (reactor/close! rx)
         _ (rpc/close-rpc-server! rpc1)
         _ (rpc/close-rpc-server! rpc2)
         _ (http-obs/close-http-server! http1)
-        rpc-http-rx-ok (and leader-ok
+        rpc-http-ok (and leader-ok
                             (= (:error nl-resp) :not-leader)
                             (= (:leader-hint nl-resp) 1)
                             ;; four writes, one of them twice: no ok before the commit
@@ -107,14 +97,12 @@
                             ;; and after a newer one, not at all
                             (= (:error w3-old) :old-request)
                             (= (get (server/contents s2) 7 0) 77)
-                            rx-add1 rx-add2 (not rx-dup)
-                            rx-closed1 (not rx-closed2)
                             (str/includes? m-chunk "200 OK")
                             (str/includes? m-chunk "raft_term")
                             (str/includes? h-chunk "200 OK")
                             (str/includes? h-chunk "\"ok\"")
                             (str/includes? r-chunk "200 OK")
                             (str/includes? r-chunk "\"ready\":true"))]
-    (println "raft-prod-hardening-rpc-http-reactor:" rpc-http-rx-ok)))
+    (println "raft-prod-hardening-rpc-http:" rpc-http-ok)))
 
 (run-hardening-checks!)

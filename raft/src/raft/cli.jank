@@ -9,7 +9,8 @@
     RAFT_HTTP_PORT          (optional HTTP/1.1 /metrics /healthz /readyz port, 0 = disabled)
     RAFT_STATUS_FILE        (e.g. /tmp/raft-mp-1.status)
     RAFT_CMD_FILE           (optional: file with integer commands to submit when leader)
-    RAFT_RUN_TICKS          (e.g. 120)
+    RAFT_RUN_TICKS          (optional, for tests: stop after so many rounds. Without it the node runs
+                             until SIGINT or SIGTERM)
     RAFT_ELECTION_TIMEOUT_MS (optional base election timeout in ms, 0 = default 400 + 120*id)
     RAFT_TOKEN              (optional cluster auth token)
     RAFT_TLS_CERT           (optional mTLS certificate PEM path; reloadable via SIGHUP)
@@ -24,13 +25,9 @@
             [raft.transport :as transport]
             [raft.server :as server]
             [raft.rpc :as rpc]
-            [raft.reactor :as reactor]
             [raft.http-obs :as http-obs]
             [raft.metrics :as metrics]
-            [raft.tcp]))
-
-;; Defined in raft.tcp: declared here too, since each module compiles on its own ahead of time.
-(cpp/raw "extern \"C\" long raft_tcp_sleep(long ms);")
+            [raft.tcp :as tcp]))
 
 (cpp/raw "#include <cstdlib>
 #include <cstdio>
@@ -153,153 +150,198 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
     (http-obs/start-http-server! port)
     nil))
 
-(defn maybe-create-reactor!
-  "Create an OS kqueue/epoll reactor and register active RPC/HTTP listeners
-  whenever either optional service is enabled."
-  [rpc-srv http-srv]
-  (if (or (some? rpc-srv) (some? http-srv))
-    (let [r (reactor/create!)]
-      (when (some? rpc-srv)
-        (reactor/add-fd! r (:listener rpc-srv))
-        nil)
-      (when (some? http-srv)
-        (reactor/add-fd! r (:listener http-srv))
-        nil)
-      r)
-    nil))
-
-(defn run-node! []
+(defn settings
+  "What the environment says about this node. It throws when a node can't run with that."
+  []
   (let [id (read-string (env-str "RAFT_NODE_ID" "1"))
-        peers-spec (env-str "RAFT_PEERS" "1:127.0.0.1:9601,2:127.0.0.1:9602,3:127.0.0.1:9603")
-        data-dir (env-str "RAFT_DATA_DIR" "")
+        addresses (parse-peers (env-str "RAFT_PEERS" "1:127.0.0.1:9601,2:127.0.0.1:9602,3:127.0.0.1:9603"))
+        peers (vec (sort (keys addresses)))
+        dir (env-str "RAFT_DATA_DIR" "")
         client-port (read-string (env-str "RAFT_CLIENT_PORT" "0"))
         http-port (read-string (env-str "RAFT_HTTP_PORT" "0"))
-        status-file (env-str "RAFT_STATUS_FILE" (str "/tmp/raft-cli-" id ".status"))
-        cmd-file (env-str "RAFT_CMD_FILE" "")
-        max-ticks (read-string (env-str "RAFT_RUN_TICKS" "120"))
-        base-timeout (read-string (env-str "RAFT_ELECTION_TIMEOUT_MS" "0"))
-        token-s (env-str "RAFT_TOKEN" "")
-        token (if (empty? token-s) nil token-s)
-        tls-cert (env-str "RAFT_TLS_CERT" "")
-        tls-key (env-str "RAFT_TLS_KEY" "")
-        tls-ca (env-str "RAFT_TLS_CA" "")
-        tls-enabled? (and (not (empty? tls-cert))
-                          (not (empty? tls-key))
-                          (not (empty? tls-ca)))
-        snap-threshold (read-string (env-str "RAFT_SNAPSHOT_THRESHOLD" "512"))
-        addrs (parse-peers peers-spec)
-        peer-ids (vec (sort (keys addrs)))
-        _ (when-not (valid-node-config? id peer-ids)
-            (throw (ex-info "RAFT_NODE_ID must be positive and present in RAFT_PEERS"
-                            {:id id :peers peer-ids})))
-        _ (when-not (every? (fn [[_ [_ port]]] (valid-port? port)) addrs)
-            (throw (ex-info "RAFT_PEERS ports must lie in 1..65535" {:addrs addrs})))
-        _ (when-not (valid-optional-port? client-port)
-            (throw (ex-info "RAFT_CLIENT_PORT must be 0 or in 1..65535" {:client-port client-port})))
-        _ (when-not (valid-optional-port? http-port)
-            (throw (ex-info "RAFT_HTTP_PORT must be 0 or in 1..65535" {:http-port http-port})))
-        _ (when (empty? data-dir)
-            (throw (ex-info "RAFT_DATA_DIR must name the directory where this node keeps its data" {:id id})))
-        store (storage/open! data-dir (core/restarted (core/new-state id peer-ids)))
-        found (storage/state store)
-        my-addr {id (get addrs id)}
-        net (let [n (if tls-enabled?
-                      (transport/tls-network my-addr {:cert tls-cert :key tls-key :ca tls-ca :token token})
-                      (transport/tcp-network my-addr {:token token}))]
-              (assoc n :addresses addrs))
-        election-timeout (if (> base-timeout 0)
-                           (+ base-timeout (* 300 id))
-                           (+ 400 (* 120 id)))
-        srv (server/new-server id peer-ids net {:store store
-                                                :election-timeout election-timeout})
-        rpc-state (rpc/new-rpc-state {:max-pending 1024})
-        rpc-srv (maybe-start-rpc! client-port)
-        http-srv (maybe-start-http! http-port)
-        rx (maybe-create-reactor! rpc-srv http-srv)
-        submitted (atom false)
-        noop-term (atom 0)]
-    (cpp/raft_install_signal_handlers)
-    (metrics/log-event! :info id :node-start {:peers peer-ids :term (:current-term found)
+        timeout (read-string (env-str "RAFT_ELECTION_TIMEOUT_MS" "0"))
+        token (env-str "RAFT_TOKEN" "")
+        cert (env-str "RAFT_TLS_CERT" "")
+        key (env-str "RAFT_TLS_KEY" "")
+        ca (env-str "RAFT_TLS_CA" "")]
+    (when-not (valid-node-config? id peers)
+      (throw (ex-info "RAFT_NODE_ID must be positive and present in RAFT_PEERS" {:id id :peers peers})))
+    (when-not (every? (fn [[_ [_ port]]] (valid-port? port)) addresses)
+      (throw (ex-info "RAFT_PEERS ports must lie in 1..65535" {:addrs addresses})))
+    (when-not (valid-optional-port? client-port)
+      (throw (ex-info "RAFT_CLIENT_PORT must be 0 or in 1..65535" {:client-port client-port})))
+    (when-not (valid-optional-port? http-port)
+      (throw (ex-info "RAFT_HTTP_PORT must be 0 or in 1..65535" {:http-port http-port})))
+    (when (empty? dir)
+      (throw (ex-info "RAFT_DATA_DIR must name the directory where this node keeps its data" {:id id})))
+    {:id id
+     :addresses addresses
+     :peers peers
+     :dir dir
+     :client-port client-port
+     :http-port http-port
+     :election-timeout (if (> timeout 0) (+ timeout (* 300 id)) (+ 400 (* 120 id)))
+     :token (if (empty? token) nil token)
+     :tls? (and (not (empty? cert)) (not (empty? key)) (not (empty? ca)))
+     :cert cert
+     :key key
+     :ca ca
+     :snapshot-threshold (read-string (env-str "RAFT_SNAPSHOT_THRESHOLD" "512"))
+     :status-file (env-str "RAFT_STATUS_FILE" (str "/tmp/raft-cli-" id ".status"))
+     :command-file (env-str "RAFT_CMD_FILE" "")}))
+
+(defn start!
+  "The node of `settings`, which goes on where it stopped."
+  [settings]
+  (let [{:keys [id addresses peers dir token cert key ca]} settings
+        store (storage/open! dir (core/restarted (core/new-state id peers)))
+        mine {id (get addresses id)}
+        net (assoc (if (:tls? settings)
+                     (transport/tls-network mine {:cert cert :key key :ca ca :token token})
+                     (transport/tcp-network mine {:token token}))
+                   :addresses addresses)
+        found (storage/state store)]
+    (metrics/log-event! :info id :node-start {:peers peers :term (:current-term found)
                                               :commit (:commit-index found)})
+    {:settings settings
+     :net net
+     :server (server/new-server id peers net {:store store
+                                              :election-timeout (:election-timeout settings)})
+     :rpc (rpc/new-rpc-state {:max-pending 1024})
+     :rpc-server (maybe-start-rpc! (:client-port settings))
+     :http-server (maybe-start-http! (:http-port settings))
+     :noop-term (atom 0)
+     :submitted (atom false)
+     :next-status (atom 0)}))
+
+(defn reload-certificates!
+  "Take the certificates anew after a SIGHUP."
+  [node]
+  (let [{:keys [id tls? cert key ca]} (:settings node)]
+    (when (and tls? (pos? (cpp/raft_reload_requested)))
+      (cpp/raft_clear_reload_flag)
+      (metrics/log-event! :info id :tls-reload {:ok (transport/reload-tls! (:net node) cert key ca)}))
+    nil))
+
+(defn handle-messages!
+  "What the other nodes say."
+  [node]
+  (let [{:keys [server rpc net]} node]
+    (transport/poll! net)
+    (let [msgs (transport/take! net (:id server))]
+      (when (server/alive? server)
+        (doseq [msg msgs]
+          (metrics/inc-counter! (:metrics server) :rpcs-received)
+          (rpc/record-leader-hint! rpc (:current-term (deref (:state server))) msg)
+          (rpc/handle-read-msg! server rpc msg)
+          (server/handle-ext! server msg))))
+    nil))
+
+(defn begin-term!
+  "Raft §8: a new leader appends a command of its own, 0, so that what is left of earlier terms is
+  committed at once."
+  [node]
+  (let [server (:server node)
+        s (deref (:state server))]
+    (when (noop-needed? (:role s) (:current-term s) (deref (:noop-term node)))
+      (reset! (:noop-term node) (:current-term s))
+      (server/submit! server 0))
+    nil))
+
+(defn submit-file!
+  "Submit the commands of RAFT_CMD_FILE, once, if this node leads."
+  [node]
+  (let [{:keys [server submitted]} node
+        {:keys [id command-file]} (:settings node)]
+    (when (and (not (deref submitted))
+               (not (empty? command-file))
+               (server/leader? server)
+               (>= (:commit-index (deref (:state server))) 1)
+               (durable/file-exists? command-file))
+      (let [lines (remove str/blank? (str/split-lines (slurp command-file)))]
+        (doseq [line lines]
+          (server/submit! server (read-string line)))
+        (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state server))))})
+        (reset! submitted true)))
+    nil))
+
+(defn shorten-log!
+  "Take a snapshot when the log has grown by RAFT_SNAPSHOT_THRESHOLD entries since the last one."
+  [node]
+  (let [server (:server node)
+        s (deref (:state server))]
+    (when (should-auto-compact? (:commit-index s) (:snapshot-index s) (:snapshot-threshold (:settings node)))
+      (server/compact! server (:commit-index s)))
+    nil))
+
+(defn show-status! [node]
+  (let [{:keys [server rpc]} node
+        {:keys [id status-file]} (:settings node)
+        s (deref (:state server))]
+    (write-status! id status-file {:id id :role (:role s) :term (:current-term s)
+                                   :commit (:commit-index s) :log-len (count (:log s))
+                                   :leader-hint (deref (:leader-hint rpc))
+                                   :kv (server/contents server) :committed (committed-pairs s)})))
+
+(defn step!
+  "Do what there is to do now. It never waits."
+  [node]
+  (let [{:keys [server rpc rpc-server http-server next-status]} node]
+    (reload-certificates! node)
+    (handle-messages! node)
+    ;; After the messages: they may say that a leader is there, or that a majority still is.
+    (server/tick! server)
+    (when (some? rpc-server)
+      (rpc/poll-rpc-server! rpc-server server rpc))
+    (when (some? http-server)
+      (http-obs/poll-http-server! http-server server))
+    (begin-term! node)
+    (submit-file! node)
+    (shorten-log! node)
+    (server/persist! server)
+    (let [now ((:clock server))]
+      (when (>= now (deref next-status))
+        (reset! next-status (+' now 500))
+        (show-status! node)))
+    nil))
+
+(defn wait!
+  "Wait until another node or a client says something, or `ms` have passed."
+  [node ms]
+  (let [{:keys [net rpc-server http-server]} node]
+    (tcp/wait-for! (concat (transport/open-links net)
+                           (if (some? rpc-server) (rpc/open-links rpc-server) [])
+                           (if (some? http-server) (http-obs/open-links http-server) []))
+                   ms)))
+
+(defn stop!
+  "Close all links. What the node has is on its disk already."
+  [node]
+  (when (some? (:http-server node))
+    (http-obs/close-http-server! (:http-server node)))
+  (when (some? (:rpc-server node))
+    (rpc/close-rpc-server! (:rpc-server node)))
+  (transport/close-network! (:net node))
+  (metrics/log-event! :info (:id (:settings node)) :node-stop
+                      {:commit (:commit-index (deref (:state (:server node))))})
+  nil)
+
+(defn stop?
+  "Whether to stop after `done` rounds, of `rounds` at most, or of any number when that is 0."
+  [done rounds]
+  (or (pos? (cpp/raft_stop_requested))
+      (and (> rounds 0) (>= done rounds))))
+
+(defn run-node! []
+  (let [rounds (read-string (env-str "RAFT_RUN_TICKS" "0"))
+        node (start! (settings))]
+    (cpp/raft_install_signal_handlers)
     (try
-      (loop [i 0]
-        (when (and (< i max-ticks) (zero? (cpp/raft_stop_requested)))
-          ;; Live SIGHUP zero-downtime mTLS certificate hot-reload
-          (when (and tls-enabled? (pos? (cpp/raft_reload_requested)))
-            (cpp/raft_clear_reload_flag)
-            (let [ok (transport/reload-tls! net tls-cert tls-key tls-ca)]
-              (metrics/log-event! :info id :tls-reload {:ok ok})))
-          (transport/poll! net)
-          ;; Drain incoming peer RPCs, track live leader-hint, and dispatch into server
-          (let [msgs (transport/take! net id)
-                m-atom (:metrics srv)
-                s-atom (:state srv)]
-            (when (server/alive? srv)
-              (doseq [msg msgs]
-                (metrics/inc-counter! m-atom :rpcs-received)
-                (rpc/record-leader-hint! rpc-state (:current-term (deref s-atom)) msg)
-                (rpc/handle-read-msg! srv rpc-state msg)
-                (server/handle-ext! srv msg))))
-          ;; After the messages: they may say that a leader is there, or that a majority still is.
-          (server/tick! srv)
-          (when (some? rpc-srv)
-            (rpc/poll-rpc-server! rpc-srv srv rpc-state)
-            nil)
-          (when (some? http-srv)
-            (http-obs/poll-http-server! http-srv srv)
-            nil)
-          ;; Raft §8: on winning a new term, append a blank no-op (command 0) so
-          ;; any committed entries from prior terms commit immediately in this term.
-          (let [s (deref (:state srv))]
-            (when (noop-needed? (:role s) (:current-term s) (deref noop-term))
-              (reset! noop-term (:current-term s))
-              (server/submit! srv 0)
-              nil))
-          (when (and (not (deref submitted))
-                     (not (empty? cmd-file))
-                     (server/leader? srv)
-                     (>= (:commit-index (deref (:state srv))) 1)
-                     (durable/file-exists? cmd-file))
-            (let [raw (slurp cmd-file)
-                  lines (remove str/blank? (str/split-lines raw))]
-              (doseq [ln lines]
-                (server/submit! srv (read-string ln)))
-              (metrics/log-event! :info id :submitted {:count (count lines) :log (count (:log (deref (:state srv))))})
-              (reset! submitted true)
-              nil))
-          ;; Bug #25 fix: periodic automatic snapshot compaction.
-          (let [s (deref (:state srv))]
-            (when (should-auto-compact? (:commit-index s) (:snapshot-index s) snap-threshold)
-              (server/compact! srv (:commit-index s))))
-          (server/persist! srv)
-          (when (zero? (mod i 40))
-            (let [s (deref (:state srv))
-                  kv (server/contents srv)
-                  lh-atom (:leader-hint rpc-state)
-                  lh (deref lh-atom)]
-              (write-status! id status-file {:id id :role (:role s) :term (:current-term s)
-                                             :commit (:commit-index s) :log-len (count (:log s))
-                                             :leader-hint lh
-                                             :kv kv :committed (committed-pairs s)})))
-          (when (some? rx)
-            (reactor/wait! rx 5)
-            nil)
-          (when-not (some? rx)
-            (cpp/raft_tcp_sleep 15)
-            nil)
-          (recur (inc i))))
-      (let [s (deref (:state srv))
-            kv (server/contents srv)
-            lh-atom (:leader-hint rpc-state)
-            lh (deref lh-atom)]
-        (write-status! id status-file {:id id :role (:role s) :term (:current-term s)
-                                       :commit (:commit-index s)
-                                       :leader-hint lh
-                                       :kv kv
-                                       :committed (committed-pairs s)}))
+      (loop [done 0]
+        (when-not (stop? done rounds)
+          (step! node)
+          (wait! node 5)
+          (recur (inc done))))
+      (show-status! node)
       (finally
-        (when (some? rx) (reactor/close! rx) nil)
-        (when (some? http-srv) (http-obs/close-http-server! http-srv) nil)
-        (when (some? rpc-srv) (rpc/close-rpc-server! rpc-srv) nil)
-        (transport/close-network! net)
-        (metrics/log-event! :info id :node-stop {:commit (:commit-index (deref (:state srv)))})))))
+        (stop! node)))))

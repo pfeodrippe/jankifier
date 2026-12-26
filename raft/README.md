@@ -12,10 +12,10 @@ Every function of `src/raft` is reached by at least one proof (the suite fails o
   - `raft.storage/save!` returns when the change is on the disk: `fcntl(fd, F_FULLFSYNC)` on macOS, `fsync` on Linux, and the directory's `fsync` after a rename.
   - Every record carries its length and a CRC32. A record cut short by a crash is taken off the end; any other damage stops the node.
   - **Proved** from this code (`raft.proof.disk/a-node-that-starts-has-what-it-saved`): after any sequence of starts, saves and crashes, also in the middle of a write, a node that starts has the last state whose `save!` returned, or a later one whose `save!` failed. The model of the disk: what wasn't synced can be lost, all of it or from some byte on; what was synced stays.
-- **Networking, Security & Reactor (`raft.tcp`, `raft.tls`, `raft.transport`, `raft.reactor`):**
+- **Networking, Security (`raft.tcp`, `raft.tls`, `raft.transport`):**
   - Non-blocking TCP and mutual TLS (OpenSSL) peer transport with cluster auth tokens, 4 MiB frame bounds, and reconnect backoff.
   - Zero-downtime mTLS certificate hot-reload via `SIGHUP` (`raft.transport/reload-tls!`): validates both replacement `SSL_CTX` handles before swapping and preserves live contexts untouched on bad/missing PEM files.
-  - OS `kqueue` (macOS/BSD) / `epoll` (Linux) reactor for non-blocking socket multiplexing.
+  - Non-blocking sockets: a node waits in one `poll` for its peers and its clients, and wakes up when one says something.
 - **Client/Admin Binary RPC (`raft.rpc`):**
   - Binary TLV RPC server (`:kv-put`, `:kv-get`, `:read-index`, `:add-peer`, `:remove-peer`, `:add-learner`, `:promote-learner`, `:transfer-leadership`, `:status`).
   - Structured `{:ok false :error :not-leader :leader-hint <id> :term <t>}` replies with bounded auto-redirecting client (`raft.rpc/rpc-call-with-redirect!`).
@@ -39,7 +39,6 @@ RAFT_TLS_KEY="/etc/raft/tls/node.key" \
 RAFT_TLS_CA="/etc/raft/tls/ca.crt" \
 RAFT_SNAPSHOT_THRESHOLD=512 \
 RAFT_ELECTION_TIMEOUT_MS=1000 \
-RAFT_RUN_TICKS=10000000 \
   lein run
 ```
 
@@ -51,7 +50,7 @@ RAFT_RUN_TICKS=10000000 \
 - **Liveness:** `curl -sf http://127.0.0.1:9721/healthz`
 - **Readiness:** `curl -sf http://127.0.0.1:9721/readyz`
 - **Zero-downtime mTLS cert rotation:** Atomically replace cert/key PEM files on disk, then send `kill -HUP <pid>`.
-- **Graceful shutdown:** Send `SIGINT` or `SIGTERM`; `finally` cleanly closes reactor, RPC/HTTP listeners, peer sockets, and OpenSSL `SSL_CTX` handles.
+- **Graceful shutdown:** Send `SIGINT` or `SIGTERM`; `finally` cleanly closes RPC/HTTP listeners, peer sockets, and OpenSSL `SSL_CTX` handles.
 
 ### Client Binary RPC Example
 

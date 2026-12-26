@@ -5470,6 +5470,22 @@
                     (ir-has-state-op? (get e k) env)))
                 (keys e))))
 
+(defn ir-arg-env
+  "What the argument `x` is translated in where a value of the Lean type `ty` is wanted, if that is
+  known. Where any value will do, only a literal has to know it: other values keep their own type
+  until they are passed on."
+  [x env ty]
+  (if (and ty (or (not= ty "JankVal") (contains? #{"map" "vector" "list"} (get x "kind"))))
+    (assoc (dissoc env :ret) :expect ty)
+    (dissoc env :expect :ret)))
+
+(defn ir-arg-type
+  "The Lean type of the argument `x`, which `env` (ir-arg-env) says what is wanted of."
+  [x env]
+  (if (and (= (:expect env) "JankVal") (map? x) (= (get x "kind") "map"))
+    "JankVal"
+    (ir-state-value-type x env)))
+
 (defn ir-state-args
   "Run the stateful xs in order into fresh locals, then call k with the xs
   (lifted ones replaced by their locals). `tys` are the expected Lean types
@@ -5480,13 +5496,10 @@
     (k [])
     (let [x (first xs)
           s (:state-var env)
-          xenv (let [t (first tys)] (if t (assoc (dissoc env :ret) :expect t) (dissoc env :expect :ret)))]
+          xenv (ir-arg-env x env (first tys))]
       (if (ir-has-state-op? x env)
         (let [v (ir-fresh "jank_arg")
-              ty (if (and (= (first tys) "JankVal")
-                          (map? x) (= (get x "kind") "map"))
-                   "JankVal"
-                   (ir-state-value-type x xenv))]
+              ty (ir-arg-type x xenv)]
           (when ty (swap! fresh-result-types assoc v ty))
           (str (ir-bind v s) (ir-state-pair x xenv)
                "; " (ir-state-args
@@ -6617,43 +6630,48 @@
 
 (defn ir-state-except-args
   "Run the arguments `xs` in order, then `(k values)`. The world keeps its
-  name throughout, so what `k` renders in `env` runs in the world they left."
-  [xs env k]
+  name throughout, so what `k` renders in `env` runs in the world they left.
+  `tys` are the Lean types that are wanted, when known."
+  ([xs env k] (ir-state-except-args xs env k nil))
+  ([xs env k tys]
   (if (empty? xs)
     (k [])
     (let [x (first xs)
           s (:state-var env)
-          xenv (dissoc env :tail-loop? :ret :expect :discard?)
+          xenv (ir-arg-env x (dissoc env :tail-loop? :discard?) (first tys))
           throws? (or (ir-find-throw x) (ir-has-except-call? x xenv))]
       (cond
         throws?
           (let [v (ir-fresh "jank_sv")
                 sv s
                 ev (ir-fresh "jank_se")
-                ty (ir-state-value-type x xenv)]
+                ty (ir-arg-type x xenv)]
             (when ty (swap! fresh-result-types assoc v ty))
             (str "(match " (ir-state-except x xenv)
                  " with | .ok (" v ", " sv ") => "
                  (ir-state-except-args
                    (rest xs) (assoc env :state-var sv)
                    (fn [rest-xs]
-                     (k (into [{"kind" "local_reference" "name" v}] rest-xs))))
+                     (k (into [{"kind" "local_reference" "name" v}] rest-xs)))
+                   (rest tys))
                  " | .error (" ev ", " sv ") => Except.error (" ev ", " sv "))"))
         (ir-has-state-op? x xenv)
           (let [v (ir-fresh "jank_sv")
                 sv s
-                ty (ir-state-value-type x xenv)]
+                ty (ir-arg-type x xenv)]
             (when ty (swap! fresh-result-types assoc v ty))
             (str (ir-bind v sv) (ir-state-pair x xenv) "; "
                  (ir-state-except-args
                    (rest xs) (assoc env :state-var sv)
                    (fn [rest-xs]
-                     (k (into [{"kind" "local_reference" "name" v}] rest-xs))))
+                     (k (into [{"kind" "local_reference" "name" v}] rest-xs)))
+                   (rest tys))
                  ")"))
         :else
           (ir-state-except-args
             (rest xs) env
-            (fn [rest-xs] (k (into [x] rest-xs))))))))
+            (fn [rest-xs] (k (into [x] rest-xs)))
+            (rest tys)))))))
 
 (defn ir-state-except-let [pairs body env]
   (if (empty? pairs)
@@ -6939,7 +6957,7 @@
           (ir-state-except-map e env)
 
         (= kind "throw_")
-          (str "(Except.error (" (ir-throw-value e env) ", " s "))")
+          (str "(Except.error (" (ir-throw-value e (dissoc env :expect :ret)) ", " s "))")
 
         (= kind "do_") (ir-state-except-seq (get e "body") env)
 
@@ -7067,7 +7085,10 @@
                                         env)
                       env)
                   :else
-                    (ir-wrap-tail-ok (ir-state-pair (assoc e "args" new-args) (dissoc env :tail-loop?)) env)))))
+                    (ir-wrap-tail-ok (ir-state-pair (assoc e "args" new-args) (dissoc env :tail-loop?)) env)))
+              (if sf
+                (:param-types (:info sf))
+                (ir-call-param-types (assoc e "args" (ir-expand-args (get e "args"))) env))))
 
         (= kind "cpp_conversion")
           (ir-state-except (get e "value") env)
@@ -10018,7 +10039,7 @@
     (let [kind (get e "kind")]
       (cond
         (= kind "throw_")
-          (str "(Except.error " (ir-throw-value e env) ")")
+          (str "(Except.error " (ir-throw-value e (dissoc env :expect :ret)) ")")
 
         (= kind "do_")
           (ir-except-seq (get e "body") env t)
@@ -10035,7 +10056,7 @@
                      " then " (ir-except (get e "then") env t)
                      " else " (ir-except (get e "else") env t) ")"
                      " | .error " err " => Except.error " err ")"))
-              (str "(if " (ir-expr->lean c env)
+              (str "(if " (ir-expr->lean c (dissoc env :expect :ret))
                    " then " (ir-except (get e "then") env t)
                    " else " (ir-except (get e "else") env t) ")")))
 

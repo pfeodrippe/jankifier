@@ -1,10 +1,9 @@
 (ns raft.proof.prod-ops-net-safety
   "Section 31.3: Universal and whole-stack Lean 4 proofs over REAL:
-   - raft.reactor (kqueue/epoll reactor lifecycle, FD deduplication, zero double-close)
    - raft.tls/reload-plan & reload-contexts! (atomic zero-downtime mTLS cert hot-reload)
    - raft.http-obs (HTTP/1.1 /metrics, /healthz, /readyz routing, framing, and server I/O).
   Zero l/defmodel replacing jank code — ONLY thin POSIX/OpenSSL l/defcpp-model
-  stubs, standard Lean axioms only, plus 3 real non-vacuity negative mutants."
+  stubs, standard Lean axioms only, plus 2 real non-vacuity negative mutants."
   (:require [jank2lean :as l :refer [by]]
             [raft.core :as core]
             [raft.proof.link-schemas :as links]
@@ -12,7 +11,6 @@
             [raft.tls :as tls]
             [raft.metrics :as metrics]
             [raft.server :as server]
-            [raft.reactor :as reactor]
             [raft.http-obs :as http-obs]
             [lean.int32 :as Int32]))
 
@@ -42,21 +40,12 @@
   [[:method :string]
    [:path :string]])
 
-(l/defstruct-model ReactorHandle
-  [[:rfd :i32]
-   [:closed [:atom :bool]]
-   [:fds [:atom [:map :i32 :bool]]]])
 
 (l/defstruct-model HttpSrvHandle
   [[:port :i32]
    [:listener :i32]
    [:clients [:atom [:vec :i32]]]])
 
-(l/defschema raft.reactor/valid-reactor-fd? [[rfd :i32]] :bool)
-(l/defschema raft.reactor/valid-watch-fd? [[fd :i32]] :bool)
-(l/defschema raft.reactor/can-add-fd? [[closed :bool] [rfd :i32] [fd :i32] [reg [:map :i32 :bool]]] :bool)
-(l/defschema raft.reactor/can-del-fd? [[closed :bool] [rfd :i32] [fd :i32] [reg [:map :i32 :bool]]] :bool)
-(l/defschema raft.reactor/should-close-reactor? [[closed :bool] [rfd :i32]] :bool)
 
 (l/defschema raft.tls/should-free-ctx? [[ctx :i32]] :bool)
 (l/defschema raft.tls/reload-plan [[old-s :i32] [old-c :i32] [new-s :i32] [new-c :i32]] TlsReloadPlan)
@@ -65,56 +54,6 @@
 (l/defschema raft.http-obs/content-type-for-kind [[kind :keyword]] :string)
 (l/defschema raft.http-obs/parse-http-request-line [[raw :string]] HttpReqLine)
 (l/defschema raft.http-obs/format-http-response [[status :i32] [reason :string] [ctype :string] [body :string]] :string)
-
-;; ===========================================================================
-;; THEOREM 1: Reactor FD Lifecycle & Zero Double-Close Safety
-;; ===========================================================================
-
-(l/defthm raft-reactor-lifecycle-guards-safety
-  "OS kqueue/epoll reactor lifecycle guards on REAL raft.reactor:
-   1. A closed reactor (`closed = true`) or negative reactor FD (`rfd < 0`)
-      NEVER allows `can-add-fd?`, `can-del-fd?`, or `should-close-reactor?`
-      (preventing double-close and use-after-close).
-   2. Duplicate registration is rejected (`get reg fd false = true => can-add-fd? = false`).
-   3. Unregistered FD deletion is rejected (`get reg fd false = false => can-del-fd? = false`).
-   4. Negative watch FDs (`fd < 0`) are always rejected."
-  [[closed :bool] [rfd :i32] [fd :i32] [reg [:map :i32 :bool]]]
-  (and (l/=> (or (= closed true) (< (l/int rfd) 0))
-             (and (= (reactor/can-add-fd? closed rfd fd reg) false)
-                  (= (reactor/can-del-fd? closed rfd fd reg) false)
-                  (= (reactor/should-close-reactor? closed rfd) false)))
-       (l/=> (< (l/int fd) 0)
-             (and (= (reactor/can-add-fd? closed rfd fd reg) false)
-                  (= (reactor/can-del-fd? closed rfd fd reg) false)))
-       (l/=> (= (get reg fd false) true)
-             (= (reactor/can-add-fd? closed rfd fd reg) false))
-       (l/=> (= (get reg fd false) false)
-             (= (reactor/can-del-fd? closed rfd fd reg) false)))
-  {:proof
-   [(l/have h0 (= (l/int 0) 0) :by [l/decide])
-    (l/refine
-      [(by (l/intro h)
-           (l/unfold reactor/can-add-fd? reactor/can-del-fd?
-                     reactor/should-close-reactor? reactor/valid-reactor-fd?)
-           (l/simp [Int32/<=-by-value h0])
-           (l/rcases h [h h])
-           [(l/simp [h])]
-           [(l/refine [(by (l/intro _) l/omega)
-                       (by (l/intro _) l/omega)
-                       (by (l/intro _) l/omega)])])
-       (by (l/intro h)
-           (l/unfold reactor/can-add-fd? reactor/can-del-fd? reactor/valid-watch-fd?)
-           (l/simp [Int32/<=-by-value h0])
-           (l/refine [(by (l/intro _ _) l/omega)
-                      (by (l/intro _ _) l/omega)]))
-       (by (l/intro h)
-           (l/unfold reactor/can-add-fd?)
-           (l/simp [h]))
-       (by (l/intro h)
-           (l/unfold reactor/can-del-fd?)
-           (l/simp)
-           (l/intro _ _ _)
-           l/grind)])]})
 
 ;; ===========================================================================
 ;; THEOREM 2: Atomic Zero-Downtime mTLS Certificate Hot-Reload Safety
@@ -209,13 +148,9 @@
        (by l/decide)])]})
 
 ;; ===========================================================================
-;; Thin OS Syscall Stubs for Whole-Stack Reactor, TLS Reload & HTTP Server
+;; Thin OS Syscall Stubs for Whole-Stack TLS Reload & HTTP Server
 ;; ===========================================================================
 
-(def pon-rfd-open (atom 0))
-(l/defschema pon-rfd-open [] :i32)
-(def pon-rfd-reg (atom 0))
-(l/defschema pon-rfd-reg [] :i32)
 (def pon-tls-ctx-live (atom 0))
 (l/defschema pon-tls-ctx-live [] :i32)
 (def pon-tls-next-id (atom 100))
@@ -225,18 +160,6 @@
 (def pon-now-ms (atom 1000))
 (l/defschema pon-now-ms [] :i64)
 
-(defn pon-reactor-create [] (swap! pon-rfd-open inc) 5)
-(l/defschema pon-reactor-create [] :i32)
-(defn pon-reactor-add [rfd fd] (swap! pon-rfd-reg inc) 0)
-(l/defschema pon-reactor-add [[rfd :i32] [fd :i32]] :i32)
-(defn pon-reactor-del [rfd fd] (swap! pon-rfd-reg dec) 0)
-(l/defschema pon-reactor-del [[rfd :i32] [fd :i32]] :i32)
-(defn pon-reactor-wait [rfd ms] 1)
-(l/defschema pon-reactor-wait [[rfd :i32] [ms :i32]] :i32)
-(defn pon-reactor-ready [idx] 7)
-(l/defschema pon-reactor-ready [[idx :i32]] :i32)
-(defn pon-reactor-close [rfd] (swap! pon-rfd-open dec) 0)
-(l/defschema pon-reactor-close [[rfd :i32]] :i32)
 
 (defn pon-tls-server-ctx [cert key ca]
   (if (= cert "bad.pem")
@@ -274,12 +197,6 @@
 (defn pon-tcp-raw-close [fd] (swap! pon-tcp-fds dec) 0)
 (l/defschema pon-tcp-raw-close [[fd :i32]] :i32)
 
-(l/defcpp-model "raft_reactor_raw_create" pon-reactor-create)
-(l/defcpp-model "raft_reactor_raw_add" pon-reactor-add)
-(l/defcpp-model "raft_reactor_raw_del" pon-reactor-del)
-(l/defcpp-model "raft_reactor_raw_wait" pon-reactor-wait)
-(l/defcpp-model "raft_reactor_ready_fd" pon-reactor-ready)
-(l/defcpp-model "raft_reactor_raw_close" pon-reactor-close)
 (l/defcpp-model "raft_tls_server_ctx" pon-tls-server-ctx)
 (l/defcpp-model "raft_tls_client_ctx" pon-tls-client-ctx)
 (l/defcpp-model "raft_tls_raw_free_ctx" pon-tls-free-ctx)
@@ -293,12 +210,7 @@
 (l/defcpp-model "raft_tcp_raw_recv_status" pon-tcp-raw-recv-status)
 (l/defcpp-model "raft_tcp_raw_close" pon-tcp-raw-close)
 
-;; Schemas for imperative reactor, tls reload, and http-obs server
-(l/defschema raft.reactor/create! [] ReactorHandle)
-(l/defschema raft.reactor/add-fd! [[rx ReactorHandle] [fd :i32]] :bool)
-(l/defschema raft.reactor/del-fd! [[rx ReactorHandle] [fd :i32]] :bool)
-(l/defschema raft.reactor/wait! [[rx ReactorHandle] [ms :i32]] [:vec :i32])
-(l/defschema raft.reactor/close! [[rx ReactorHandle]] :bool)
+;; Schemas for imperative tls reload, and http-obs server
 
 (l/defschema raft.tls/server-ctx [[cert :string] [key :string] [ca :string]] :i32)
 (l/defschema raft.tls/client-ctx [[cert :string] [key :string] [ca :string]] :i32)
@@ -335,7 +247,7 @@
 (l/defschema raft.http-obs/close-http-server! [[hs HttpSrvHandle]] :i32)
 
 ;; ===========================================================================
-;; THEOREM 4: Whole-Stack Imperative Reactor + TLS Hot-Reload + HTTP Server
+;; THEOREM 4: Whole-Stack Imperative TLS Hot-Reload + HTTP Server
 ;; ===========================================================================
 
 (defn pon-mk-server [alive?]
@@ -348,26 +260,11 @@
 (l/defschema pon-mk-server [[alive? :bool]] PonServer)
 
 (defn run-real-ops-net-stack! [op]
-  (reset! pon-rfd-open 0)
-  (reset! pon-rfd-reg 0)
   (reset! pon-tls-ctx-live 0)
   (reset! pon-tls-next-id 100)
   (reset! pon-tcp-fds 0)
   (case op
-    0 (let [rx (reactor/create!)
-            a1 (reactor/add-fd! rx 7)
-            a2 (reactor/add-fd! rx 7)
-            ready (reactor/wait! rx 10)
-            d1 (reactor/del-fd! rx 7)
-            d2 (reactor/del-fd! rx 7)
-            c1 (reactor/close! rx)
-            c2 (reactor/close! rx)]
-        (and (= a1 true) (= a2 false) (= ready [7])
-             (= d1 true) (= d2 false)
-             (= c1 true) (= c2 false)
-             (= (deref pon-rfd-open) 0)
-             (= (deref pon-rfd-reg) 0)))
-    1 (let [s0 (tls/server-ctx "good.pem" "good.key" "ca.pem")
+    0 (let [s0 (tls/server-ctx "good.pem" "good.key" "ca.pem")
             c0 (tls/client-ctx "good.pem" "good.key" "ca.pem")
             ca (atom {:server-ctx s0 :client-ctx c0})
             bad1 (tls/reload-contexts! ca "bad.pem" "good.key" "ca.pem")
@@ -395,45 +292,29 @@
 (l/defschema run-real-ops-net-stack! [[op :i32]] :bool)
 
 (l/defthm raft-real-ops-net-imperative-stack-safety
-  "WHOLE-STACK PROOF on REAL raft.reactor (create!/add-fd!/del-fd!/wait!/close!),
-  raft.tls/reload-contexts!, and raft.http-obs (render-http-response/start/poll/close):
-   1. Reactor rejects duplicate add, duplicate del, and double-close, leaving
-      zero leaked kqueue/epoll FDs and zero leaked registrations.
-   2. TLS hot-reload rejects bad server PEM and partial bad client PEM with
+  "WHOLE-STACK PROOF on REAL raft.tls/reload-contexts! and raft.http-obs
+  (render-http-response/start/poll/close):
+   1. TLS hot-reload rejects bad server PEM and partial bad client PEM with
       ZERO handle leaks and live contexts untouched; valid reload swaps and
       frees old contexts cleanly (live ctx count = 2).
-   3. HTTP server renders /healthz & /metrics and polls/closes with zero leaked FDs."
+   2. HTTP server renders /healthz & /metrics and polls/closes with zero leaked FDs."
   [[op :i32]]
-  (l/given [h0 (or (= op 0) (= op 1) (= op 2))]
+  (l/given [h0 (or (= op 0) (= op 1))]
     (= (run-real-ops-net-stack! op) true)
     {:effects #{:try :throw :uncaught}
      :proof
      [(l/rcases h0 [h0 h0])
+      [(l/rw [h0]) l/decide-kernel]
       [(l/rw [h0])
-       (l/unfold run-real-ops-net-stack! reactor/wait!)
+       (l/unfold run-real-ops-net-stack! http-obs/poll-http-server!)
        (l/simp :only [l/state-loop-eval])
-       l/decide-kernel]
-      [(l/rcases h0 [h0 h0])
-       [(l/rw [h0]) l/decide-kernel]
-       [(l/rw [h0])
-        (l/unfold run-real-ops-net-stack! http-obs/poll-http-server!)
-        (l/simp :only [l/state-loop-eval])
-        l/decide-kernel]]]}))
+       l/decide-kernel]]}))
 
 ;; ===========================================================================
-;; NON-VACUITY NEGATIVE MUTANTS (All 3 MUST fail with :status :error!)
+;; NON-VACUITY NEGATIVE MUTANTS (All 2 MUST fail with :status :error!)
 ;; ===========================================================================
 
-(defn mutant-reactor-double-close? [_closed rfd]
-  (reactor/valid-reactor-fd? rfd))
-(l/defschema mutant-reactor-double-close? [[_closed :bool] [rfd :i32]] :bool)
 
-(l/defthm raft-ops-mutant-reactor-double-close-fails
-  "NEGATIVE MUTANT: omitting `not closed` permits closing a reactor FD twice."
-  [[rfd :i32]]
-  (= (mutant-reactor-double-close? true rfd) false)
-  {:expect :error
-   :proof [(l/simp [mutant-reactor-double-close? reactor/valid-reactor-fd?]) l/omega]})
 
 (defn mutant-tls-reload-frees-live-on-err [old-s _old-c _new-s _new-c]
   {:ok false :server-ctx old-s :client-ctx _old-c

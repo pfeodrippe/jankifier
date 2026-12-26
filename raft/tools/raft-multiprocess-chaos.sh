@@ -35,19 +35,17 @@ trap cleanup EXIT
 
 start_node() {
   local id="$1"
-  local ticks="$2"
   RAFT_NODE_ID="$id" \
   RAFT_PEERS="$PEERS" \
   RAFT_DATA_DIR="$DIR/node-$id" \
   RAFT_STATUS_FILE="$DIR/node-$id.status" \
   RAFT_CMD_FILE="$CMDS" \
-  RAFT_RUN_TICKS="$ticks" \
   RAFT_TOKEN="mp-chaos-token" \
   lein run > "$DIR/node-$id.log" 2>&1 &
 }
 
 echo "[mp-chaos] starting 3 separate OS Raft processes..."
-for id in 1 2 3; do start_node "$id" 2500; done
+for id in 1 2 3; do start_node "$id"; done
 
 # Wait up to 90s for election + 3 KV writes committed across the cluster.
 LEADER_ID=""
@@ -79,7 +77,7 @@ rm -f "$DIR/node-$LEADER_ID.status"
 rm -f "$CMDS"
 
 # Restart the killed node from disk and wait for failover + recovery.
-start_node "$LEADER_ID" 2500
+start_node "$LEADER_ID"
 
 OK=0
 for _ in $(seq 1 60); do

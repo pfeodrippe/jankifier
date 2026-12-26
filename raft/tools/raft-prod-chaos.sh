@@ -6,7 +6,6 @@
 #           `lein run` (`raft.cli/run-node!`) directly with:
 #           - OpenSSL mTLS peer transport + live `kill -HUP` mTLS cert hot-reload
 #           - raft.storage (F_FULLFSYNC) + crash recovery
-#           - OS kqueue/epoll reactor (`raft.reactor`)
 #           - Live HTTP/1.1 /metrics, /healthz, /readyz verified via curl
 #           - Separate 4th OS client process using binary TLV RPC with NotLeader
 #             auto-redirect starting at a FOLLOWER port + each write done once
@@ -165,7 +164,6 @@ EOF
 
 start_prod_node() {
   local id="$1"
-  local ticks="$2"
   RAFT_NODE_ID="$id" \
   RAFT_PEERS="1:127.0.0.1:9701,2:127.0.0.1:9702,3:127.0.0.1:9703" \
   RAFT_DATA_DIR="$DIR/node-$id" \
@@ -177,12 +175,11 @@ start_prod_node() {
   RAFT_ELECTION_TIMEOUT_MS="2500" \
   RAFT_TOKEN="prod-chaos-tok" \
   RAFT_STATUS_FILE="$DIR/node-$id.status" \
-  RAFT_RUN_TICKS="$ticks" \
   lein run > "$DIR/node-$id.log" 2>&1 &
 }
 
-echo "[prod-chaos] Part B: starting 3 separate OS processes running REAL raft.cli/run-node! (mTLS + raft.storage + kqueue + RPC + HTTP)..."
-for id in 1 2 3; do start_prod_node "$id" 40000; done
+echo "[prod-chaos] Part B: starting 3 separate OS processes running REAL raft.cli/run-node! (mTLS + raft.storage + RPC + HTTP)..."
+for id in 1 2 3; do start_prod_node "$id"; done
 
 wait_for_leader() {
   local exclude="$1"
@@ -297,7 +294,7 @@ grep -q "client-rpc-ok: true" "$DIR/client3.log" || { echo "[prod-chaos] ERROR: 
 # Restart the killed leader from its torn file.
 echo "[prod-chaos] restarting killed node-$LEADER1 from its torn file..."
 rm -f "$DIR/node-$LEADER1.status"
-start_prod_node "$LEADER1" 20000
+start_prod_node "$LEADER1"
 
 CONV=0
 for _ in $(seq 1 120); do
@@ -327,4 +324,4 @@ hp=$((9720 + LEADER1))
 curl -sf --max-time 5 "http://127.0.0.1:$hp/readyz" | grep -q '"ready":true' || { echo "[prod-chaos] ERROR: restarted node /readyz failed"; exit 1; }
 curl -sf --max-time 5 "http://127.0.0.1:$hp/metrics" | grep -q 'raft_term' || { echo "[prod-chaos] ERROR: restarted node /metrics failed"; exit 1; }
 
-echo "[prod-chaos] PASS: mTLS hot-reload + 3-process OS cluster (raft.storage F_FULLFSYNC + kqueue + HTTP curl + RPC NotLeader redirect/dedup + SIGKILL + torn tail recovery) ALL PASSED!"
+echo "[prod-chaos] PASS: mTLS hot-reload + 3-process OS cluster (raft.storage F_FULLFSYNC + HTTP curl + RPC NotLeader redirect/dedup + SIGKILL + torn tail recovery) ALL PASSED!"
