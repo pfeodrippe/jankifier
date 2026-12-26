@@ -399,9 +399,11 @@ Each has a docstring: `(doc l/induction)`, or `C-c C-d C-d` in CIDER. An example
 | Fact | What it says |
 | --- | --- |
 | `l/get-after-assoc`, `l/get-after-dissoc` | what `(get (assoc m k v) j)` finds, and `(get (dissoc m k) j)` |
+| `l/count-after-assoc`, `l/count-after-dissoc` | how many values of a map pass a test after `(assoc m k v)` and `(dissoc m k)` |
 | `l/range-goes-up` | each number of `(range a b)` is less than those behind it |
 | `l/doseq-keeps`, `l/doseq-each`, `l/doseq-fold` | what holds before a `doseq` and is kept by each step holds after it; the same when a step may throw; the `doseq` as a `reduce` |
 | `l/mapv-keeps` | the same for `(mapv f xs)` where `f` changes something or throws |
+| `l/loop-keeps` | the same for a `loop`: what each step keeps, what holds at its end, and a number that goes down |
 | `(l/returned h)`, `(l/threw h)` | of a call with effects: what it gave, or threw, and the world after it |
 | `(l/gave h)`, `(l/failed h)` | of a call without effects that may throw: what it gave, or threw |
 

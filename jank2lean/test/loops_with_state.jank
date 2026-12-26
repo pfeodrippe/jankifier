@@ -5,7 +5,9 @@
   (:require [clojure.string :as str]
             [jank2lean :as l :refer [by ?_]]
             [lean.and :as And]
+            [lean.false :as False]
             [lean.iff :as Iff]
+            [lean.int :as Int]
             [lean.list :as List]))
 
 (def calls (atom 0))
@@ -156,3 +158,86 @@
   (l/given [few (< (l/deref-in w pages) 100)]
     (= (:next (l/result w (page! names (count names)))) nil))
   {:proof [(l/simp [page!])]})
+
+;; A loop that changes the world, and stops early: what each step keeps, the loop keeps.
+(def waiting (atom []))
+(l/defschema waiting [] [:vec :i64])
+(def inside (atom []))
+(l/defschema inside [] [:vec :i64])
+(defn next! [] (let [x (first (deref waiting))] (swap! waiting rest) (or x 0)))
+(l/defschema next! [] :i64)
+(defn enter! []
+  (loop [left 64 new []]
+    (let [x (if (and (pos? left) (< (count (deref inside)) 10)) (next!) 0)]
+      (if (pos? x)
+        (do (swap! inside conj x) (recur (dec left) (conj new x)))
+        new))))
+(l/defschema enter! [] [:vec :i64])
+(l/defthm next-lets-nobody-in [[w :world]]
+  (= (l/deref-in (l/after w (next!)) inside) (l/deref-in w inside))
+  {:proof [(l/unfold next!) l/simp l/split l/simp l/simp]})
+
+(l/defthm never-more-than-ten [[w :world]]
+  (l/given [before (<= (count (l/deref-in w inside)) 10)]
+    (<= (count (l/deref-in (l/after w (enter!)) inside)) 10))
+  {:proof [(l/unfold enter!)
+           (l/then l/split (l/rename is))
+           (l/all-goals
+             (l/have kept := (l/loop-keeps
+                               (fn [v [left new]] (<= (count (l/deref-in v inside)) 10))
+                               (fn [v got] (<= (count (l/deref-in v inside)) 10))
+                               (fn [v] false)
+                               (fn [[left new]] (Int/toNat (l/int left)))
+                               is before (by (l/simp))
+                               (fn [v [left new] now]
+                                 (by (l/if [more (< 0 left)]
+                                       (l/if [room (< (count (l/deref-in v inside)) 10)]
+                                         [(l/have same := (next-lets-nobody-in v))
+                                          (l/simp [more room])
+                                          (l/if [came (< 0 (l/result v (next!)))]
+                                            [(l/simp [came same more]) l/omega]
+                                            [(l/simp [came same]) l/omega])]
+                                         [(l/simp [more room]) l/omega])
+                                       [(l/simp [more]) l/omega])))))
+             (l/simp :at [kept])
+             (l/try-step (l/exact kept)))]})
+
+;; What a loop's variables hold: a number, a vector, a string, a test, each its own.
+(defn numbers-to [n]
+  (loop [i 0 acc []]
+    (if (< i n) (recur (inc i) (conj acc i)) acc)))
+(l/defschema numbers-to [[n :i32]] [:vec :i32])
+
+(defn how-many-to [n]
+  (loop [i 0 acc []]
+    (if (< i n) (recur (inc i) (conj acc i)) (count acc))))
+(l/defschema how-many-to [[n :i32]] :i32)
+
+(defn a-seven? [xs n]
+  (loop [i 0 hit false]
+    (if (< i n) (recur (inc i) (or hit (= (nth xs i) 7))) hit)))
+(l/defschema a-seven? [[xs [:vec :i32]] [n :i32]] :bool)
+
+(defn all-said [xs n]
+  (loop [i 0 out ""]
+    (if (< i n) (recur (inc i) (str out (nth xs i))) out)))
+(l/defschema all-said [[xs [:vec :string]] [n :i32]] :string)
+
+(defn call-and-list! [n]
+  (loop [i 0 acc []]
+    (if (< i n)
+      (do (swap! calls inc) (recur (inc i) (conj acc i)))
+      acc)))
+(l/defschema call-and-list! [[n :i32]] [:vec :i32])
+
+(defn count-or [xs n] (if (< 3 n) (count xs) n))
+(l/defschema count-or [[xs [:vec :i32]] [n :i32]] :i32)
+
+(l/defthm each-variable-of-a-loop-has-its-own-type []
+  (and (= (numbers-to 3) [0 1 2])
+       (= (how-many-to 3) 3)
+       (= [(a-seven? [1 7 3] 3) (a-seven? [1 7 3] 1)] [true false])
+       (= (all-said ["a" "b"] 2) "ab")
+       (= (call-and-list! 3) [0 1 2])
+       (= [(count-or [1 2] 4) (count-or [1 2] 3)] [2 3]))
+  {:proof [l/decide-kernel]})
