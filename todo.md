@@ -38,6 +38,8 @@
   - [ ] show goals in the REPL (structured data etc)
 - [ ] prover
   - [ ] theorems writer
+    - [ ] writer
+    - [ ] reviewer
   - [ ] proofs writer
   - [ ] code writer
 
