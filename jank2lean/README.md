@@ -242,6 +242,11 @@ One thing differs from jank: a count or a `:nat` can't go below 0 in a statement
 `(- (count xs) 1)` is 0 for an empty `xs`, where jank gives -1. Write `(- (l/int (count xs)) 1)`
 for jank's number. In your code, `-` is always jank's.
 
+Where a number can get past 2^31, mind `+` and `*`: jank wraps when both numbers fit in 32 bits
+and the result doesn't, so `(+ 2147483647 1)` is -2147483648. With `:i64` the model does the same.
+With `:nat` it goes on counting, and the result of a check says so under `:assumptions`. `inc`,
+`+'` and `*'` don't wrap there: use them for what counts up for ever.
+
 `test/same_as_jank.jank` does some 280 small calls, in code and in statements, and has Lean prove
 that the model gives the value that jank gives.
 
