@@ -3,7 +3,8 @@
   and mTLS transports use the zero-EDN binary TLV + CRC32 codec (raft.bin) with
   bounded frame sizes (4 MiB), recipient binding on accepted sockets,
   authentication tokens, and automatic dead-socket eviction with backoff."
-  (:require [raft.tcp :as tcp]
+  (:require [raft.guests :as guests]
+            [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.bin :as bin]
             [raft.wire :as wire]))
@@ -256,13 +257,10 @@
   (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
     (let [tls? (= (:kind net) :tls)]
       (doseq [[id lfd] (deref (:listeners net))]
-        (loop []
-          (let [fd (if tls?
-                     (tls/accept! lfd (active-server-ctx net))
-                     (tcp/accept! lfd))]
-            (when (pos? fd)
-              (swap! (:connections net) assoc fd id)
-              (recur)))))
+        (doseq [conn (if tls?
+                       (tls/let-in! lfd (active-server-ctx net))
+                       (tcp/let-in! lfd))]
+          (swap! (:connections net) assoc conn id)))
       (let [conns (deref (:connections net))
             fds (vec (distinct (concat (keys conns)
                                        (vals (deref (:clients net))))))
@@ -296,7 +294,10 @@
                           (if (and msg
                                    (auth-ok? net msg)
                                    (or (nil? expected-to) (= expected-to (:to msg))))
-                            (do (enqueue! net (:to msg) msg) (recur (inc cnt)))
+                            (do
+                              (guests/known! fd)
+                              (enqueue! net (:to msg) msg)
+                              (recur (inc cnt)))
                             (recur cnt)))))))
                 0
                 ready-fds)]
@@ -304,7 +305,8 @@
           ;; reached EOF/error during poll() so FDs are never leaked or double-closed.
           ;; Every one, ready or not: a link to a silent peer is never ready to read.
           (doseq [fd fds]
-            (let [dead? (if tls? (tls/failed? fd) (tcp/failed? fd))]
+            (let [dead? (or (if tls? (tls/failed? fd) (tcp/failed? fd))
+                            (guests/silent-too-long? fd (tcp/now-ms)))]
               (when dead?
                 (let [in-conns? (contains? (deref (:connections net)) fd)
                       client-pairs (keep (fn [[pair cfd]] (when (= cfd fd) pair))
@@ -325,7 +327,7 @@
   "The descriptors on which other nodes can say something, to wait for."
   [net]
   (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
-    (vec (distinct (concat (vals (deref (:listeners net)))
+    (vec (distinct (concat (guests/open-doors (vals (deref (:listeners net))))
                            (keys (deref (:connections net)))
                            (vals (deref (:clients net))))))
     []))

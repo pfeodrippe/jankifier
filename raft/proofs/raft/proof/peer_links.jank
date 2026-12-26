@@ -3,6 +3,8 @@
   model of the socket calls: a peer that doesn't answer never makes a node wait,
   is given up in time, and one that answers gets every byte once, in order."
   (:require [jank2lean :as l]
+            [raft.bin :as bin]
+            [raft.guests :as guests]
             [raft.proof.bytes :as bytes]
             [raft.proof.link-schemas :refer [Link]]
             [raft.tcp :as tcp]))
@@ -56,7 +58,12 @@
 (defn clock-model [] (deref clock))
 (l/defschema clock-model [] :i64)
 
-(defn close-model [fd] 0)
+(def closed (atom []))
+(l/defschema closed [] [:vec :i32])
+
+(defn close-model [fd]
+  (swap! closed conj fd)
+  0)
 (l/defschema close-model [[fd :i32]] :i32)
 
 (l/defcpp-model "raft_tcp_raw_close" close-model)
@@ -77,6 +84,7 @@
   (reset! clock 0)
   (reset! wire "")
   (reset! waits 0)
+  (reset! closed [])
   (tcp/dial! "peer" 9001))
 (l/defschema dialed! [] :i32)
 
@@ -189,14 +197,18 @@
 (defn moments [] [2 2001 2002 5000])
 (l/defschema moments [] [:vec :i64])
 
+(l/defthm a-header-is-four-bytes [[n :i64]]
+  (= (count (bin/u32-bytes n)) 4)
+  {:proof [(l/simp [bin/u32-bytes bytes/four-bytes bytes/byte-str])]})
+
 (defmacro run-links
   "The simp set that runs raft.tcp's links over the model."
   [& more]
   `(l/simp dialed! flush-at! tcp/close! tcp/dial! tcp/post! tcp/flush! tcp/flush-link!
-           tcp/queue-frame! tcp/drop-link! tcp/keep-link! tcp/failed? tcp/link-stalled?
+           tcp/queue-bytes! tcp/post-bytes! tcp/drop-link! tcp/keep-link! tcp/failed? tcp/link-stalled?
            tcp/send-timeout-ms tcp/room-in-queue? tcp/valid-frame-len? tcp/max-frame-bytes
-           dial-model dial-state-model clock-model close-model
-           link-just-stored just-marked just-cleared ~@more))
+           dial-model dial-state-model clock-model close-model guests/known!
+           a-header-is-four-bytes link-just-stored just-marked just-cleared ~@more))
 
 (defn waits-with
   "How often dialing, posting twice and flushing wait for a socket that says
@@ -290,3 +302,67 @@
   (l/forall [now :in (moments)]
     (= (stuck? now) (> now 2001)))
   {:proof [l/decide-kernel]})
+
+;; ---------------------------------------------------------------------------
+;; Somebody who asked something: the answer is posted, and the link closed once it is sent
+;; ---------------------------------------------------------------------------
+
+(defn answered!
+  "The answer to a client that reads `a` bytes of it at once."
+  [a]
+  (dialed!)
+  (tcp/keep-accepted! 7)
+  (reset! takes [a 0 0])
+  (tcp/post! 7 "answer")
+  (tcp/close-when-sent! 7))
+(l/defschema answered! [[a :i32]] :nil)
+
+(defn later!
+  "The next look at those who are leaving, at `now`, when the client reads `sends`."
+  [now sends]
+  (reset! clock now)
+  (reset! takes sends)
+  (tcp/close-sent!))
+(l/defschema later! [[now :i64] [sends [:vec :i32]]] :nil)
+
+(defn read-slowly
+  "What a client gets that reads `a`, `b` and then all bytes, how often its link was closed
+  before its last read and after it, and how often anything waited for it."
+  [a b]
+  (answered! a)
+  (later! 1500 [b 0])
+  (let [before (count (deref closed))]
+    (later! 3000 [99 0])
+    (later! 3001 [99 0])
+    [(deref wire) (str before (count (deref closed)) (deref waits))]))
+(l/defschema read-slowly [[a :i32] [b :i32]] [:vec :string])
+
+(l/defthm an-answer-arrives-in-full-and-then-the-link-is-closed
+  "Once, and nobody waited for the client."
+  []
+  (l/forall [a :in [0 1 4 9] b :in [1 3 5]]
+    (= (read-slowly a b)
+       [(str (bytes/four-bytes 0 0 0 6) "answer") (if (< (+ a b) 10) "010" "110")]))
+  {:proof [l/decide-kernel]})
+
+(defn never-reads
+  "How often the link of a client that reads nothing was closed at `now`, and how often anything
+  waited for it."
+  [now]
+  (answered! 0)
+  (later! now [0])
+  [(count (deref closed)) (deref waits)])
+(l/defschema never-reads [[now :i64]] [:vec :nat])
+
+(l/defthm a-client-that-reads-nothing-is-closed-after-two-seconds
+  "The node goes on with its own work meanwhile."
+  []
+  (l/forall [now :in (moments)]
+    (= (never-reads now) [(if (< 2000 now) 1 0) 0]))
+  {:proof [l/decide-kernel]})
+
+(l/defmutant an-answer-that-is-cut
+  "The link was closed at once, with what the client hadn't read yet."
+  tcp/close-when-sent!
+  {(done-with? fd) true}
+  {:noticed-by [an-answer-arrives-in-full-and-then-the-link-is-closed]})

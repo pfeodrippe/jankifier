@@ -10,6 +10,7 @@
     request waits in the `:waits` of the rpc-state.
   100% pure hot-reloadable jank (zero C++)."
   (:require [raft.core :as core]
+            [raft.guests :as guests]
             [raft.tcp :as tcp]
             [raft.bin :as bin]
             [raft.protocol :as protocol]
@@ -366,6 +367,12 @@
       (throw (ex-info (str "raft rpc listen failed on port " port) {:port port :rc lfd})))
     {:port port :listener lfd :clients (atom [])}))
 
+(defn- answer!
+  "Say `reply` and hang up. The node goes on meanwhile, however slow the client is to read it."
+  [fd reply]
+  (tcp/post! fd (bin/encode-frame reply))
+  (tcp/close-when-sent! fd))
+
 (defn finish-waits!
   "Answer every waiting request whose outcome is known, and return how many
   still wait."
@@ -379,21 +386,15 @@
       (let [outcome (wait-outcome s w now)]
         (when (not= outcome :wait)
           (let [reply (finish-wait! srv rpc-state w outcome)
-                out (bin/encode-frame reply)]
-            (tcp/send! (:fd w) out)
-            (tcp/close! (:fd w))))))
+                fd (:fd w)]
+            (answer! fd reply)))))
     (count (deref (:waits rpc-state)))))
 
 (defn poll-rpc-server! [rpc-srv srv rpc-state]
-  (let [lfd (:listener rpc-srv)
-        c-atom (:clients rpc-srv)]
-    (loop [rem 64]
-      (when (> rem 0)
-        (let [cfd (tcp/accept! lfd)]
-          (when (> cfd 0)
-            (swap! c-atom (fn [cs] (conj cs cfd)))
-            (recur (dec rem))))))
-    (let [cur-clients (deref c-atom)
+  (let [c-atom (:clients rpc-srv)
+        new-clients (tcp/let-in! (:listener rpc-srv))]
+    (tcp/close-sent!)
+    (let [cur-clients (into (deref c-atom) new-clients)
           kept (reduce (fn [acc cfd]
                          (let [frame (tcp/recv! cfd)]
                            (cond
@@ -402,12 +403,12 @@
                                    resp (if (map? req)
                                           (handle-rpc-request! srv rpc-state cfd req)
                                           (error-reply :bad-frame 0 0))]
+                               (guests/known! cfd)
                                (when (not= (:error resp) :waiting)
-                                 (tcp/send! cfd (bin/encode-frame resp))
-                                 (tcp/close! cfd))
+                                 (answer! cfd resp))
                                acc)
 
-                             (tcp/failed? cfd)
+                             (tcp/gone? cfd)
                              (do (tcp/close! cfd) acc)
 
                              :else

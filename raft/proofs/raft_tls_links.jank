@@ -1,0 +1,102 @@
+;; TLS links between real sockets, when the other side is slow, silent or broken.
+(ns raft-tls-links
+  (:require [raft.tcp :as tcp]
+            [raft.tls :as tls]))
+
+(defn show [label value]
+  (println label value))
+
+(def dir "src/raft/testdata")
+(def ca (str dir "/ca.crt"))
+(def server-side (tls/server-ctx (str dir "/server.crt") (str dir "/server.key") ca))
+(def client-side (tls/client-ctx (str dir "/server.crt") (str dir "/server.key") ca))
+
+(defn accept-soon!
+  "The TLS handle of the next connection to `listener`, or nil when none comes."
+  [listener]
+  (loop [i 0]
+    (let [ssl (tls/accept! listener server-side)]
+      (cond
+        (pos? ssl) ssl
+        (> i 200) nil
+        :else (do (tcp/sleep! 5) (recur (inc i)))))))
+
+(defn both-up!
+  "Poll both ends until both are up."
+  [a b]
+  (loop [i 0]
+    (tls/poll! a)
+    (tls/poll! b)
+    (when (and (< i 400) (not (and (tls/up? a) (tls/up? b))))
+      (tcp/sleep! 2)
+      (recur (inc i))))
+  (and (tls/up? a) (tls/up? b)))
+
+(defn linked!
+  "Two ends of a link that is up: the one that connected, and the one that accepted."
+  [port]
+  (let [listener (tls/listen! port)
+        a (tls/connect! client-side "127.0.0.1" port)
+        b (accept-soon! listener)]
+    (both-up! a b)
+    {:a a :b b :listener listener}))
+
+(defn text-of [n c]
+  (loop [s c]
+    (if (< (count s) n) (recur (str s s)) (subs s 0 n))))
+
+(defn frames-of
+  "What arrives at `b` while `a` is polled too: `n` frames, or what came until 5 s passed."
+  [a b n]
+  (loop [i 0 got []]
+    (if (or (= n (count got)) (> i 1000))
+      got
+      (do
+        (tls/poll! a)
+        (let [frame (tls/poll! b)]
+          (when (empty? frame) (tcp/sleep! 5))
+          (recur (inc i) (if (empty? frame) got (conj got frame))))))))
+
+;; The other side doesn't read for a while, and more is sent meanwhile.
+(let [{:keys [a b]} (linked! 9421)
+      big (text-of 3000000 "x")
+      sent [(tls/send! a big) (tls/send! a "second") (tls/send! a "third")]
+      got (frames-of a b 3)]
+  (show "tls-slow-reader-sent:" sent)
+  (show "tls-slow-reader-got:" [(= big (first got)) (rest got)])
+  (show "tls-slow-reader-failed:" [(tls/failed? a) (tls/failed? b)]))
+
+;; One link breaks while others are fine.
+(let [{:keys [a b]} (linked! 9422)
+      listener (tls/listen! 9423)
+      stranger (tls/connect! (tls/client-ctx-nocert ca) "127.0.0.1" 9423)
+      refusing (accept-soon! listener)]
+  (loop [i 0]
+    (when (and (< i 200) (not (tls/failed? refusing)))
+      (tls/poll! stranger)
+      (tls/poll! refusing)
+      (tls/poll! a)
+      (tls/poll! b)
+      (tcp/sleep! 2)
+      (recur (inc i))))
+  (show "tls-stranger-refused:" (tls/failed? refusing))
+  (tls/poll! a)
+  (tls/poll! b)
+  (show "tls-others-fine:" (and (not (tls/failed? a)) (not (tls/failed? b)))))
+
+;; Somebody connects and says nothing; and a machine takes the connection and says nothing.
+(let [listener (tls/listen! 9424)
+      silent (tcp/connect! "127.0.0.1" 9424)
+      waiting (accept-soon! listener)
+      mute (tcp/listen! 9425)
+      asking (tls/connect! client-side "127.0.0.1" 9425)
+      failed-after (fn [ms]
+                     (loop [i 0]
+                       (when (< i ms)
+                         (tls/poll! waiting)
+                         (tls/poll! asking)
+                         (tcp/sleep! 20)
+                         (recur (+ i 20))))
+                     [(tls/failed? waiting) (tls/failed? asking)])]
+  (show "tls-silent-after-1s:" (failed-after 1000))
+  (show "tls-silent-after-3s:" (failed-after 2000)))

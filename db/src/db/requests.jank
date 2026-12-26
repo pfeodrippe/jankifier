@@ -22,6 +22,7 @@
             [db.txn :as txn]
             [raft.bin :as bin]
             [raft.core :as core]
+            [raft.guests :as guests]
             [raft.metrics :as metrics]
             [raft.ops :as ops]
             [raft.rpc :as rpc]
@@ -262,26 +263,23 @@
   [node fd request]
   (if-not (and (map? request) (token-ok? node request))
     (failed :bad-request)
-    (case (:ask request)
-      :begin (begin! node fd)
-      :read (read! node request)
-      :scan (scan! node request)
-      :commit (commit! node fd (:txn request))
-      :status (status node)
-      :add-node (add-node! node (:id request))
-      :remove-node (remove-node! node (:id request))
-      (failed :bad-request))))
+    (do
+      (guests/known! fd)
+      (case (:ask request)
+        :begin (begin! node fd)
+        :read (read! node request)
+        :scan (scan! node request)
+        :commit (commit! node fd (:txn request))
+        :status (status node)
+        :add-node (add-node! node (:id request))
+        :remove-node (remove-node! node (:id request))
+        (failed :bad-request)))))
 
 (defn accept!
   "The clients that came since the last time."
   [requests]
-  (loop [left 64]
-    (when (pos? left)
-      (let [fd (tcp/accept! (:listener requests))]
-        (when (pos? fd)
-          (tcp/keep-accepted! fd)
-          (swap! (:clients requests) conj fd)
-          (recur (dec left)))))))
+  (swap! (:clients requests) into (tcp/let-in! (:listener requests)))
+  nil)
 
 (defn hang-up!
   "Forget a client that is gone, and what it waits for."
@@ -305,7 +303,7 @@
         (when (seq frame)
           (when-let [reply (handle! node fd (bin/decode-frame frame))]
             (reply! fd reply))))
-      (when (tcp/failed? fd)
+      (when (tcp/gone? fd)
         (hang-up! node fd)))
     (check-leader! node)
     (log-new! node)
@@ -332,9 +330,11 @@
 (defn open-links
   "The descriptors to wait for."
   [node]
-  (cons (:listener (:requests node)) (deref (:clients (:requests node)))))
+  (concat (guests/open-doors [(:listener (:requests node))])
+          (deref (:clients (:requests node)))))
 
 (defn close! [node]
-  (doseq [fd (open-links node)]
-    (tcp/close! fd))
-  nil)
+  (let [requests (:requests node)]
+    (doseq [fd (cons (:listener requests) (deref (:clients requests)))]
+      (tcp/close! fd))
+    nil))

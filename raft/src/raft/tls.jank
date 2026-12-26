@@ -5,12 +5,16 @@
   framing, drain-on-ZERO_RETURN, outbound queue cap, and ctx-free safety live
   in pure hot-reloadable jank proved directly by jank2lean; C++ is restricted
   to minimal OpenSSL and socket syscalls."
-  (:require [raft.bin :as bin]))
+  (:require [raft.bin :as bin]
+            [raft.guests :as guests]
+            [raft.tcp :as tcp]))
 
 ;; Defined in raft.bin: declared here too, since each module compiles on its own ahead of time.
 (cpp/raw "#include <jank/runtime/object.hpp>
 extern \"C\" long raft_bin_byte_at(const char* raw, long total, long idx);
-extern \"C\" jank::runtime::object_ref raft_bin_slice(const char* raw, long total, long off, long len);")
+extern \"C\" jank::runtime::object_ref raft_bin_slice(const char* raw, long total, long off, long len);
+extern \"C\" long raft_tcp_keep_alive(long fd);
+extern \"C\" long raft_tcp_address(const char* host, long port, void* out);")
 
 (cpp/raw "#include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -57,6 +61,7 @@ static F* raft_openssl_function(char const* name) {
 }
 
 #define RAFT_OPENSSL(f) raft_openssl_function<decltype(f)>(#f)
+#define ERR_clear_error(...) RAFT_OPENSSL(ERR_clear_error)(__VA_ARGS__)
 #define OPENSSL_init_ssl(...) RAFT_OPENSSL(OPENSSL_init_ssl)(__VA_ARGS__)
 #define SSL_CTX_check_private_key(...) RAFT_OPENSSL(SSL_CTX_check_private_key)(__VA_ARGS__)
 #define SSL_CTX_ctrl(...) RAFT_OPENSSL(SSL_CTX_ctrl)(__VA_ARGS__)
@@ -102,12 +107,19 @@ static bool raft_tls_enable_nosigpipe(int fd) {
 #endif
 }
 
+/* A write that has to wait goes on from what is unsent then: a part of it, somewhere else in
+ * memory. Without this OpenSSL takes that for a mistake, and the link is lost. */
+static void raft_tls_let_writes_go_on(SSL_CTX* ctx) {
+  SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+}
+
 extern \"C\" long raft_tls_server_ctx(const char* cert, const char* key, const char* ca) {
   SSL_library_init();
   SSL_load_error_strings();
   SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
   if(!ctx) return -1;
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  raft_tls_let_writes_go_on(ctx);
   if(SSL_CTX_use_certificate_file(ctx, cert, SSL_FILETYPE_PEM) <= 0) { SSL_CTX_free(ctx); return -2; }
   if(SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) <= 0) { SSL_CTX_free(ctx); return -3; }
   if(SSL_CTX_check_private_key(ctx) != 1) { SSL_CTX_free(ctx); return -4; }
@@ -122,6 +134,7 @@ extern \"C\" long raft_tls_client_ctx(const char* cert, const char* key, const c
   SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
   if(!ctx) return -1;
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  raft_tls_let_writes_go_on(ctx);
   if(SSL_CTX_use_certificate_file(ctx, cert, SSL_FILETYPE_PEM) <= 0) { SSL_CTX_free(ctx); return -2; }
   if(SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) <= 0) { SSL_CTX_free(ctx); return -3; }
   if(SSL_CTX_check_private_key(ctx) != 1) { SSL_CTX_free(ctx); return -4; }
@@ -136,6 +149,7 @@ extern \"C\" long raft_tls_client_ctx_nocert(const char* ca) {
   SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
   if(!ctx) return -1;
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  raft_tls_let_writes_go_on(ctx);
   if(SSL_CTX_load_verify_locations(ctx, ca, nullptr) != 1) { SSL_CTX_free(ctx); return -5; }
   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
   return (long)ctx;
@@ -162,6 +176,7 @@ extern \"C\" long raft_tls_raw_accept(long lfd, long ctx_) {
   int fd = accept((int)lfd, nullptr, nullptr);
   if(fd < 0) return 0;
   bool nsp = raft_tls_enable_nosigpipe(fd);
+  raft_tcp_keep_alive(fd);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
   SSL* ssl = SSL_new((SSL_CTX*)ctx_);
   if(!ssl) { close(fd); return -1; }
@@ -173,18 +188,14 @@ extern \"C\" long raft_tls_raw_accept(long lfd, long ctx_) {
 
 extern \"C\" long raft_tls_raw_connect(long ctx_, const char* host, long port) {
   if(ctx_ <= 0) return -1;
-  addrinfo hints{};
-  hints.ai_family = AF_INET;
-  hints.ai_socktype = SOCK_STREAM;
-  addrinfo* res = nullptr;
-  std::string p = std::to_string(port);
-  if(getaddrinfo(host, p.c_str(), &hints, &res) != 0) return -1;
-  int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-  if(fd < 0) { freeaddrinfo(res); return -1; }
+  sockaddr_in addr{};
+  if(!raft_tcp_address(host, port, &addr)) return -EAGAIN;
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if(fd < 0) return -errno;
   bool nsp = raft_tls_enable_nosigpipe(fd);
+  raft_tcp_keep_alive(fd);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-  int r = connect(fd, res->ai_addr, res->ai_addrlen);
-  freeaddrinfo(res);
+  int r = connect(fd, (sockaddr*)&addr, sizeof(addr));
   if(r != 0 && errno != EINPROGRESS) { int e = -errno; close(fd); return e; }
   SSL* ssl = SSL_new((SSL_CTX*)ctx_);
   if(!ssl) { close(fd); return -1; }
@@ -202,6 +213,8 @@ extern \"C\" long raft_tls_raw_nosigpipe(long ssl_) {
 
 extern \"C\" long raft_tls_raw_handshake(long ssl_, long is_server) {
   SSL* ssl = (SSL*)ssl_;
+  /* SSL_get_error looks at the thread's errors: those of another link must not count. */
+  ERR_clear_error();
   int r = is_server ? SSL_accept(ssl) : SSL_connect(ssl);
   if(r == 1) {
     X509* peer_cert = SSL_get_peer_certificate(ssl);
@@ -214,9 +227,10 @@ extern \"C\" long raft_tls_raw_handshake(long ssl_, long is_server) {
   return -1;
 }
 
-extern \"C\" long raft_tls_raw_write(long ssl_, const char* data, long len) {
+extern \"C\" long raft_tls_raw_write(long ssl_, const char* data, long off, long len) {
   SSL* ssl = (SSL*)ssl_;
-  int w = SSL_write(ssl, data, (int)len);
+  ERR_clear_error();
+  int w = SSL_write(ssl, data + off, (int)len);
   if(w > 0) return (long)w;
   int e = SSL_get_error(ssl, w);
   if(e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return 0;
@@ -225,7 +239,8 @@ extern \"C\" long raft_tls_raw_write(long ssl_, const char* data, long len) {
 
 extern \"C\" jank::runtime::object_ref raft_tls_raw_read(long ssl_) {
   SSL* ssl = (SSL*)ssl_;
-  char tmp[4096];
+  char tmp[16384];
+  ERR_clear_error();
   int n = SSL_read(ssl, tmp, sizeof(tmp));
   if(n > 0) {
     raft_tls_last_read_status = 1;
@@ -324,44 +339,68 @@ extern \"C\" long raft_tls_raw_free_ctx(long ctx_) {
 (defn listen! [port]
   (cpp/raft_tls_listen port))
 
+(defn- keep-new!
+  "A link that begins now, and has to be up before `tcp/link-stalled?`."
+  [ssl server?]
+  (let [nsp (= 1 (cpp/raft_tls_raw_nosigpipe ssl))]
+    (swap! tls-conns assoc ssl
+           {:server server? :handshaken false :peer-verified false
+            :nosigpipe nsp :failed (not nsp) :in "" :out "" :since (tcp/now-ms)})
+    nil))
+
 (defn accept! [lfd ctx]
   (let [ssl (cpp/raft_tls_raw_accept lfd ctx)]
     (when (pos? ssl)
-      (let [nsp (= 1 (cpp/raft_tls_raw_nosigpipe ssl))]
-        (swap! tls-conns assoc ssl
-               {:server true :handshaken false :peer-verified false
-                :nosigpipe nsp :failed (not nsp) :in "" :out ""})))
+      (keep-new! ssl true))
     ssl))
 
 (defn connect! [ctx host port]
   (let [ssl (cpp/raft_tls_raw_connect ctx host port)]
     (when (pos? ssl)
-      (let [nsp (= 1 (cpp/raft_tls_raw_nosigpipe ssl))]
-        (swap! tls-conns assoc ssl
-               {:server false :handshaken false :peer-verified false
-                :nosigpipe nsp :failed (not nsp) :in "" :out ""})))
+      (keep-new! ssl false))
     ssl))
 
-(defn flush! [ssl]
+(defn- flush-out!
+  "Send what the link `c` takes now of what is unsent."
+  [ssl c now]
+  (let [out (:out c)
+        len (count out)]
+    (loop [sent 0]
+      (if (>= sent len)
+        (swap! tls-conns assoc ssl (assoc c :out "" :since now))
+        (let [n (cpp/raft_tls_raw_write ssl out sent (- len sent))]
+          (cond
+            (> n 0) (recur (tcp/next-send-total sent len n))
+            (< n 0) (swap! tls-conns assoc ssl (assoc c :failed true))
+            (> sent 0) (swap! tls-conns assoc ssl
+                              (assoc c :out (cpp/raft_bin_slice out len sent (- len sent)) :since now))
+            (tcp/link-stalled? (:since c) now) (swap! tls-conns assoc ssl (assoc c :failed true))
+            :else nil))))
+    nil))
+
+(defn flush!
+  "Go on with what is unsent, without waiting. A link that takes nothing for as long as a
+  send may take is `failed?` from then on."
+  [ssl]
   (when-let [c (get (deref tls-conns) ssl)]
-    (when (can-app-io? (:handshaken c) (:peer-verified c) (:nosigpipe c) (:failed c) false)
-      (loop [out (:out c)]
-        (when-not (empty? out)
-          (let [olen (count out)
-                w (cpp/raft_tls_raw_write ssl out olen)]
-            (cond
-              (> w 0)
-              (let [rem (if (< w olen) (cpp/raft_bin_slice out olen w (- olen w)) "")]
-                (swap! tls-conns assoc-in [ssl :out] rem)
-                (recur rem))
+    (when (and (can-app-io? (:handshaken c) (:peer-verified c) (:nosigpipe c) (:failed c) false)
+               (not (empty? (:out c))))
+      (flush-out! ssl c (tcp/now-ms))))
+  nil)
 
-              (= w 0)
-              nil
+(defn- queue-frame!
+  "A frame more to send on the link `c`. What was sent in full doesn't count as waiting."
+  [ssl c data]
+  (let [out (:out c)
+        since (if (and (:handshaken c) (empty? out)) (tcp/now-ms) (:since c))]
+    (swap! tls-conns assoc ssl
+           (assoc c :out (str out (bin/u32-bytes (count data)) data) :since since))
+    nil))
 
-              :else
-              (swap! tls-conns assoc-in [ssl :failed] true))))))))
-
-(defn send! [ssl data]
+(defn send!
+  "Queue a frame on a link and send what can be sent now: the frame's length, or an error
+  (< 0) when it was not queued or the link failed."
+  [ssl data]
   (let [dlen (count data)
         maxf (tls-max-frame-bytes)
         c (get (deref tls-conns) ssl)]
@@ -370,23 +409,28 @@ extern \"C\" long raft_tls_raw_free_ctx(long ctx_) {
       (or (nil? c) (:failed c)) -1
       (not (can-queue-out? (:failed c) false (count (:out c)) dlen maxf)) -55
       :else
-      (let [hdr (bin/u32-bytes dlen)]
-        (swap! tls-conns update-in [ssl :out] (fn [o] (str o hdr data)))
+      (do
+        (queue-frame! ssl c data)
         (flush! ssl)
         (if (:failed (get (deref tls-conns) ssl)) -1 dlen)))))
 
 (defn poll! [ssl]
   (if-let [c0 (get (deref tls-conns) ssl)]
     (let [c1 (if (and (not (:failed c0)) (not (:handshaken c0)))
-               (let [r (cpp/raft_tls_raw_handshake ssl (if (:server c0) 1 0))]
+               (let [r (cpp/raft_tls_raw_handshake ssl (if (:server c0) 1 0))
+                     now (tcp/now-ms)]
                  (cond
                    (= r 1)
-                   (let [updated (assoc c0 :handshaken true :peer-verified true)]
+                   (let [updated (assoc c0 :handshaken true :peer-verified true :since now)]
                      (swap! tls-conns assoc ssl updated)
                      updated)
 
                    (= r 0)
-                   c0
+                   (if (tcp/link-stalled? (:since c0) now)
+                     (let [updated (assoc c0 :failed true)]
+                       (swap! tls-conns assoc ssl updated)
+                       updated)
+                     c0)
 
                    :else
                    (let [updated (assoc c0 :handshaken true :peer-verified false :failed true)]
@@ -456,6 +500,7 @@ extern \"C\" long raft_tls_raw_free_ctx(long ctx_) {
 (defn close! [ssl]
   (let [in-table? (contains? (deref tls-conns) ssl)]
     (when (should-free-ssl? in-table? (not in-table?))
+      (guests/known! ssl)
       (swap! tls-conns dissoc ssl)
       (cpp/raft_tls_raw_close ssl)))
   0)
@@ -509,3 +554,15 @@ extern \"C\" long raft_tls_raw_free_ctx(long ctx_) {
     (when (:free-new-sctx plan) (free-ctx! new-s))
     (when (:free-new-cctx plan) (free-ctx! new-c))
     (:ok plan)))
+
+(defn let-in!
+  "Those who connected to `listener` since the last time: as many as may be there without having
+  said anything (raft.guests)."
+  [listener ctx]
+  (loop [left 64 new []]
+    (let [ssl (if (and (pos? left) (guests/room? listener)) (accept! listener ctx) 0)]
+      (if (pos? ssl)
+        (do
+          (guests/came! listener ssl (tcp/now-ms))
+          (recur (dec left) (conj new ssl)))
+        new))))

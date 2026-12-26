@@ -6,7 +6,8 @@
   All framing, buffering, send-budget, dead-FD lifecycle, and poll-readiness
   logic lives in pure hot-reloadable jank proved directly by jank2lean; C++ is
   restricted to minimal POSIX socket syscalls."
-  (:require [raft.bin :as bin]))
+  (:require [raft.bin :as bin]
+            [raft.guests :as guests]))
 
 ;; Defined in raft.bin: declared here too, since each module compiles on its own ahead of time.
 (cpp/raw "#include <jank/runtime/object.hpp>
@@ -25,7 +26,10 @@ extern \"C\" jank::runtime::object_ref raft_bin_slice(const char* raw, long tota
 #include <cerrno>
 #include <cstring>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
@@ -57,6 +61,22 @@ static void raft_tcp_no_delay(int fd) {
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
+// Ask a silent peer whether it is still there: one that lost its power never says that the
+// connection is over. It is given up after about 11 s.
+extern \"C\" long raft_tcp_keep_alive(long fd) {
+  int one = 1, idle_s = 5, between_s = 2, times = 3;
+#ifdef TCP_KEEPIDLE
+  int idle = TCP_KEEPIDLE;
+#else
+  int idle = TCP_KEEPALIVE;
+#endif
+  bool ok = setsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) == 0
+    && setsockopt((int)fd, IPPROTO_TCP, idle, &idle_s, sizeof(idle_s)) == 0
+    && setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPINTVL, &between_s, sizeof(between_s)) == 0
+    && setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPCNT, &times, sizeof(times)) == 0;
+  return ok ? 0 : -errno;
+}
+
 extern \"C\" long raft_tcp_listen(long port) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if(fd < 0) return -errno;
@@ -83,29 +103,78 @@ extern \"C\" long raft_tcp_accept(long lfd) {
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
   raft_tcp_no_delay(fd);
+  raft_tcp_keep_alive(fd);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
   return fd;
 }
 
-// A connection under way: its descriptor at once, whether or not anyone answers.
-extern \"C\" long raft_tcp_dial(const char* host, long port) {
+// What is known of the machines' names. Asking the system for one can take many seconds, so a
+// thread asks, and a dial fails until there is an answer. It is asked again now and then: a
+// machine may have moved.
+struct raft_tcp_name {
+  sockaddr_in addr{};
+  bool known = false, asking = false;
+  long asked_at = 0;
+};
+static constexpr long RAFT_NAME_FOR_MS = 30000;
+static auto& raft_tcp_names_lock = *new std::mutex();
+static auto& raft_tcp_names = *new std::map<std::string, raft_tcp_name>();
+
+static bool raft_tcp_ask_name(const std::string& host, int flags, sockaddr_in* out) {
   addrinfo hints{};
   hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = flags;
   addrinfo* res = nullptr;
-  std::string p = std::to_string(port);
-  if(getaddrinfo(host, p.c_str(), &hints, &res) != 0) return -1;
-  int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-  if(fd < 0) { freeaddrinfo(res); return -1; }
+  if(getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0) return false;
+  memcpy(out, res->ai_addr, sizeof(sockaddr_in));
+  freeaddrinfo(res);
+  return true;
+}
+
+// 1 with the address of `host`, a sockaddr_in, in `out`; 0 when it isn't known yet.
+extern \"C\" long raft_tcp_address(const char* host_, long port, void* out_) {
+  auto* out = (sockaddr_in*)out_;
+  std::string host = host_;
+  bool known = raft_tcp_ask_name(host, AI_NUMERICHOST, out);
+  if(!known) {
+    std::lock_guard<std::mutex> held(raft_tcp_names_lock);
+    auto& name = raft_tcp_names[host];
+    long now = raft_tcp_now_ms();
+    if(!name.asking && (!name.known || now - name.asked_at > RAFT_NAME_FOR_MS)) {
+      name.asking = true;
+      name.asked_at = now;
+      std::thread([host]() {
+        sockaddr_in addr{};
+        bool found = raft_tcp_ask_name(host, 0, &addr);
+        std::lock_guard<std::mutex> held(raft_tcp_names_lock);
+        auto& name = raft_tcp_names[host];
+        name.asking = false;
+        if(found) { name.addr = addr; name.known = true; }
+      }).detach();
+    }
+    known = name.known;
+    if(known) *out = name.addr;
+  }
+  out->sin_port = htons((uint16_t)port);
+  return known ? 1 : 0;
+}
+
+// A connection under way: its descriptor at once, whether or not anyone answers.
+extern \"C\" long raft_tcp_dial(const char* host, long port) {
+  sockaddr_in addr{};
+  if(!raft_tcp_address(host, port, &addr)) return -EAGAIN;
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if(fd < 0) return -errno;
 #ifdef SO_NOSIGPIPE
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
   raft_tcp_no_delay(fd);
+  raft_tcp_keep_alive(fd);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-  int r = connect(fd, res->ai_addr, res->ai_addrlen);
+  int r = connect(fd, (sockaddr*)&addr, sizeof(addr));
   int e = errno;
-  freeaddrinfo(res);
   if(r != 0 && e != EINPROGRESS) { close(fd); return -e; }
   return fd;
 }
@@ -121,7 +190,12 @@ extern \"C\" long raft_tcp_dial_state(long fd) {
 
 // For a client with one server to talk to: waits until connected. A node never calls it.
 extern \"C\" long raft_tcp_connect(const char* host, long port) {
+  long until = raft_tcp_now_ms() + RAFT_CONNECT_TIMEOUT_MS;
   long fd = raft_tcp_dial(host, port);
+  while(fd == -EAGAIN && raft_tcp_now_ms() < until) {
+    usleep(2000);
+    fd = raft_tcp_dial(host, port);
+  }
   if(fd <= 0) return fd;
   long state = raft_tcp_wait_fd(fd, 1, RAFT_CONNECT_TIMEOUT_MS) > 0 ? raft_tcp_dial_state(fd) : -ETIMEDOUT;
   if(state != 1) { close((int)fd); return state ? state : -ETIMEDOUT; }
@@ -272,6 +346,8 @@ extern \"C\" long raft_tcp_sleep(long ms) {
 ;; when it waits. Nobody waits for them: a peer that doesn't answer must not keep
 ;; this node from the others.
 (def ^:private tcp-links (atom {}))
+;; Those who have their answer, but didn't take all of it yet: closed when they did.
+(def ^:private tcp-leaving (atom []))
 
 (defn- peek-header-len [buf]
   (let [n (count buf)]
@@ -387,31 +463,38 @@ extern \"C\" long raft_tcp_sleep(long ms) {
         :else nil)))
   nil)
 
-(defn- queue-frame!
-  "A frame more to send on a link. What was sent in full doesn't count as waiting."
+(defn- queue-bytes!
+  "Bytes more to send on a link. What was sent in full doesn't count as waiting."
   [fd link data]
   (let [unsent (:out link)
         now (cpp/raft_tcp_now_ms)
-        since (if (and (:up? link) (empty? unsent)) now (:since link))
-        prefix (bin/u32-bytes (count data))]
-    (swap! tcp-links assoc fd {:up? (:up? link) :since since :out (str unsent prefix data)})
+        since (if (and (:up? link) (empty? unsent)) now (:since link))]
+    (swap! tcp-links assoc fd {:up? (:up? link) :since since :out (str unsent data)})
     nil))
+
+(defn post-bytes!
+  "Queue `data` on a link as it is, not as a frame, and send what can be sent now. Answers as
+  post! does."
+  [fd data]
+  (let [link (get (deref tcp-links) fd)]
+    (cond
+      (or (nil? link) (failed? fd)) -1
+      (not (room-in-queue? (count (:out link)) (count data))) -55
+      :else
+      (do
+        (queue-bytes! fd link data)
+        (flush! fd)
+        (if (failed? fd) -1 (count data))))))
 
 (defn post!
   "Queue a frame on a link and send what can be sent now: the frame's length, or
   an error (< 0) when it was not queued or the link failed."
   [fd data]
-  (let [len (count data)
-        link (get (deref tcp-links) fd)]
-    (cond
-      (not (valid-frame-len? (max-frame-bytes) len)) -40
-      (or (nil? link) (failed? fd)) -1
-      (not (room-in-queue? (count (:out link)) len)) -55
-      :else
-      (do
-        (queue-frame! fd link data)
-        (flush! fd)
-        (if (failed? fd) -1 len)))))
+  (let [len (count data)]
+    (if-not (valid-frame-len? (max-frame-bytes) len)
+      -40
+      (let [sent (post-bytes! fd (str (bin/u32-bytes len) data))]
+        (if (neg? sent) sent len)))))
 
 (defn recv! [fd]
   (let [maxf (max-frame-bytes)
@@ -490,6 +573,7 @@ extern \"C\" long raft_tcp_sleep(long ms) {
         (poll-ready? (max-frame-bytes) blen hlen kready)))))
 
 (defn close! [fd]
+  (guests/known! fd)
   (swap! tcp-buffers dissoc fd)
   (swap! tcp-dead dissoc fd)
   (swap! tcp-links dissoc fd)
@@ -508,3 +592,50 @@ extern \"C\" long raft_tcp_sleep(long ms) {
 
 (defn sleep! [ms]
   (cpp/raft_tcp_sleep ms))
+
+;; ---------------------------------------------------------------------------
+;; Those who connect to ask something
+;; ---------------------------------------------------------------------------
+
+(defn let-in!
+  "Those who connected to `listener` since the last time, each on a link: as many as may be
+  there without having said anything (raft.guests)."
+  [listener]
+  (loop [left 64 new []]
+    (let [fd (if (and (pos? left) (guests/room? listener)) (accept! listener) 0)]
+      (if (pos? fd)
+        (do
+          (keep-accepted! fd)
+          (guests/came! listener fd (now-ms))
+          (recur (dec left) (conj new fd)))
+        new))))
+
+(defn gone?
+  "Whether to hang up on `fd`: its link broke, or it says nothing."
+  [fd]
+  (or (failed? fd) (guests/silent-too-long? fd (now-ms))))
+
+(defn- done-with?
+  "Whether `fd` has all that was posted, or can't have it."
+  [fd]
+  (let [link (get (deref tcp-links) fd)]
+    (or (nil? link) (failed? fd) (empty? (:out link)))))
+
+(defn close-when-sent!
+  "Hang up once `fd` has all that was posted. Nobody waits for one that is slow to read it: see
+  close-sent!."
+  [fd]
+  (if (done-with? fd)
+    (close! fd)
+    (swap! tcp-leaving conj fd))
+  nil)
+
+(defn close-sent!
+  "Go on with those who are leaving, and close those that have all, or take it too slowly."
+  []
+  (let [leaving (deref tcp-leaving)]
+    (reset! tcp-leaving [])
+    (doseq [fd leaving]
+      (flush! fd)
+      (close-when-sent! fd)))
+  nil)

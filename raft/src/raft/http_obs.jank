@@ -6,6 +6,7 @@
   100% pure hot-reloadable jank on top of raft.tcp (zero C++)."
   (:require [clojure.string :as str]
             [raft.core :as core]
+            [raft.guests :as guests]
             [raft.tcp :as tcp]
             [raft.server :as server]
             [raft.metrics :as metrics]))
@@ -105,27 +106,23 @@ extern \"C\" long raft_tcp_raw_recv_status();")
     {:port port :listener lfd :clients (atom [])}))
 
 (defn poll-http-server! [http-srv srv]
-  (let [lfd (:listener http-srv)
-        c-atom (:clients http-srv)]
-    (loop [rem 64]
-      (when (> rem 0)
-        (let [cfd (tcp/accept! lfd)]
-          (when (> cfd 0)
-            (swap! c-atom (fn [cs] (conj cs cfd)))
-            (recur (dec rem))))))
-    (let [cur (deref c-atom)
+  (let [c-atom (:clients http-srv)
+        new-clients (tcp/let-in! (:listener http-srv))]
+    (tcp/close-sent!)
+    (let [cur (into (deref c-atom) new-clients)
           kept (reduce (fn [acc cfd]
                          (let [chunk (cpp/raft_tcp_raw_recv cfd)
                                st (cpp/raft_tcp_raw_recv_status)]
                            (cond
                              (> (count chunk) 0)
                              (let [resp (render-http-response chunk srv)]
-                               (tcp/send-all-bounded! cfd resp)
-                               (cpp/raft_tcp_raw_close cfd)
+                               (guests/known! cfd)
+                               (tcp/post-bytes! cfd resp)
+                               (tcp/close-when-sent! cfd)
                                acc)
 
-                             (< st 0)
-                             (do (cpp/raft_tcp_raw_close cfd) acc)
+                             (or (< st 0) (tcp/gone? cfd))
+                             (do (tcp/close! cfd) acc)
 
                              :else
                              (conj acc cfd))))
@@ -136,6 +133,6 @@ extern \"C\" long raft_tcp_raw_recv_status();")
 
 (defn close-http-server! [http-srv]
   (let [c-atom (:clients http-srv)
-        _ (reduce (fn [_ cfd] (cpp/raft_tcp_raw_close cfd)) 0 (deref c-atom))]
+        _ (reduce (fn [_ cfd] (tcp/close! cfd)) 0 (deref c-atom))]
     (reset! c-atom [])
     (tcp/close! (:listener http-srv))))
