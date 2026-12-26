@@ -195,7 +195,15 @@
 (l/defcpp-model "raft_file_exists" exists)
 (l/defcpp-model "raft_file_size" size-of)
 (l/defcpp-model "raft_bin_read_file" read-whole)
+(def free-disk-bytes (atom 1073741824))
+(l/defschema free-disk-bytes [] :i64)
+
+(defn free-disk [path]
+  (deref free-disk-bytes))
+(l/defschema free-disk [[path :string]] :i64)
+
 (l/defcpp-model "raft_cut_file" cut-file)
+(l/defcpp-model "raft_free_disk_bytes" free-disk)
 
 (l/defstruct-model Crash
   [;; whether the machine stopped too, and not only the process
@@ -258,6 +266,8 @@
 (l/defschema raft.durable/write-os-file! [[path :string] [add? :bool] [data :string]] :nil)
 (l/defschema raft.durable/os-rename-file! [[src :string] [dst :string]] :nil)
 (l/defschema raft.durable/os-file-size [[path :string]] :i64)
+(l/defschema raft.durable/os-free-bytes [[path :string]] :i64)
+(l/defschema raft.durable/has-disk-room? [[free-bytes :i64] [min-free-bytes :i64]] :bool)
 (l/defschema raft.durable/os-cut-file! [[path :string] [len :i64]] :nil)
 (l/defschema raft.durable/os-disk [] DiskHandle)
 (l/defschema raft.durable/append! [[disk DiskHandle] [path :string] [data :string]] :nil)
@@ -273,6 +283,8 @@
   ([[whole :i64]] :i64)
   ([[base :i64] [whole :i64]] :i64))
 (l/defschema raft.storage/part-bytes [] :i64)
+(l/defschema raft.storage/format-version [] :i64)
+(l/defschema raft.storage/supported-format? [[r :any]] :bool)
 (l/defschema raft.storage/whole [[state :any]] :any)
 (l/defschema raft.storage/state [[store Store]] :any)
 (l/defschema raft.storage/written [[store Store]] :i64)
@@ -717,14 +729,16 @@
   [[x :any]]
   (l/given [state (node-state? x)]
     (jank-value? (storage/whole x)))
-  {:proof [(l/unfold storage/whole)
+  {:proof [(l/unfold storage/whole storage/format-version)
            (l/obtain [m is-m _ all] := (And/left state))
            (l/rw [(<- is-m)] :at all)
            (l/apply (Iff/backward (a-map-of-values _)))
-           (l/refine [(one-key-more _ _ _ ?_ (one-key-more _ _ _ ?_ no-key)) ?_])
+           (l/refine [(one-key-more _ _ _ ?_ (one-key-more _ _ _ ?_ (one-key-more _ _ _ ?_ no-key))) ?_])
            [(l/simp [bytes/lacks?])]
            [(l/simp [bytes/lacks?])]
-           [(l/simp [nothing-in-a-keyword all])]]})
+           [(l/simp [bytes/lacks?])]
+           [(l/simp [nothing-in-a-keyword all])
+            (l/exact (nothing-in-a-number 1))]]})
 
 (l/deflemma a-record-is-a-value
   [[old :any] [new :any]]
@@ -2389,15 +2403,18 @@
               (l/obtain [put-atom put] := (a-state-put _ store s (the-atom-stays _ _ store rest state-atom)))
               (l/have now-has := (it-has w store {:bytes (l/int (count (:bytes (:log d)))) :whole 0 :written 0 :next nil :next-bytes 0} d left s
                                          the-store files-atom settled l/rfl (no-next _ _ l/rfl)))
-              (l/if [ours (= (same? (:id s) id) true)]
-                [(l/rw [same-as-code-says] :at ours)
-                 (l/simp :at ours)
-                 (l/simp [storage/read-back! it gave-s ours long])
-                 (l/exact [l/rfl given [now-has put-atom state put]])]
-                [(l/rw [same-as-code-says] :at ours)
-                 (l/simp :at ours)
-                 (l/simp [storage/read-back! it gave-s ours])
-                 (l/exact [l/rfl given])])]
+              (l/if [bad-fmt (l/exists [x :in (:records found)] (= (storage/supported-format? x) false))]
+                [(l/simp [storage/read-back! it bad-fmt])
+                 (l/exact [l/rfl given])]
+                [(l/if [ours (= (same? (:id s) id) true)]
+                   [(l/rw [same-as-code-says] :at ours)
+                    (l/simp :at ours)
+                    (l/simp [storage/read-back! it gave-s ours long bad-fmt])
+                    (l/exact [l/rfl given [now-has put-atom state put]])]
+                   [(l/rw [same-as-code-says] :at ours)
+                    (l/simp :at ours)
+                    (l/simp [storage/read-back! it gave-s ours bad-fmt])
+                    (l/exact [l/rfl given])])])]
              [(l/obtain [thrown after-it it] := (l/threw back))
               (l/simp [it] :at after-is)
               (l/subst after-is)
@@ -2986,3 +3003,56 @@
   storage/go-on!
   {(assoc after :bytes bytes :whole bytes :next nil :next-bytes 0) (assoc after :bytes bytes :whole bytes)}
   {:noticed-by [a-node-that-starts-has-what-it-saved]})
+
+;; ---------------------------------------------------------------------------
+;; WAL format version guard & disk-space guardrail
+;; ---------------------------------------------------------------------------
+
+(l/defthm wal-format-version-guard-sound
+  "WAL format version guard accepts legacy records (`:format nil`) and current v1 records
+  (including every `storage/whole`), and strictly rejects any unsupported version `v != 1`."
+  [[s :any] [v :i64]]
+  (and (= (storage/supported-format? (storage/whole s)) true)
+       (= (storage/supported-format? {:kind :change}) true)
+       (= (storage/supported-format? {:kind :state :format 1}) true)
+       (l/=> (not= v 1)
+             (= (storage/supported-format? {:kind :state :format v}) false)))
+  {:proof [(l/refine
+             [(by (l/simp [storage/supported-format? storage/whole storage/format-version get]))
+              (by (l/simp [storage/supported-format? storage/format-version get]))
+              (by (l/simp [storage/supported-format? storage/format-version get]))
+              (by (l/intro hne)
+                  (l/simp [storage/supported-format? storage/format-version get])
+                  (l/exact hne))])]} )
+
+(l/defthm disk-room-guardrail-sound
+  "Disk-space guardrail allows writes iff `min-free-bytes <= 0` (disabled) or
+  `0 <= min-free-bytes <= free-bytes`; negative `free-bytes` (statvfs error) is rejected
+  whenever a positive floor is active. `os-free-bytes` returns the filesystem free bytes without mutating disk."
+  [[w :world] [path :string] [free-bytes :i64] [min-free :i64]]
+  (and (= (l/result w (durable/os-free-bytes path)) (l/deref-in w free-disk-bytes))
+       (= (l/after w (durable/os-free-bytes path)) w)
+       (l/=> (<= min-free 0)
+             (= (durable/has-disk-room? free-bytes min-free) true))
+       (l/=> (and (< 0 min-free) (< free-bytes min-free))
+             (= (durable/has-disk-room? free-bytes min-free) false))
+       (l/=> (and (< 0 min-free) (<= min-free free-bytes))
+             (= (durable/has-disk-room? free-bytes min-free) true)))
+  {:proof [(l/refine
+             [(by (l/simp [durable/os-free-bytes free-disk]))
+              (by (l/simp [durable/os-free-bytes free-disk]))
+              (by (l/intro h) (l/simp [durable/has-disk-room?]) l/omega)
+              (by (l/intro h) (l/simp [durable/has-disk-room?]) l/omega)
+              (by (l/intro h) (l/simp [durable/has-disk-room?]) l/omega)])]} )
+
+(l/defmutant wal-format-guard-accepts-future-version
+  "Skipping the WAL format version check lets unknown future WAL formats corrupt replay."
+  storage/supported-format?
+  {(or (nil? v) (= v (format-version))) true}
+  {:noticed-by [wal-format-version-guard-sound]})
+
+(l/defmutant disk-room-guardrail-ignores-low-space
+  "Allowing writes when `free-bytes < min-free-bytes` defeats the ENOSPC guardrail."
+  durable/has-disk-room?
+  {(>= free-bytes min-free-bytes) true}
+  {:noticed-by [disk-room-guardrail-sound]})

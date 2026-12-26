@@ -22,6 +22,7 @@
   (:require [clojure.string :as str]
             [raft.cluster :as cluster]
             [raft.core :as core]
+            [raft.ops :as ops]
             [raft.sm :as sm]
             [raft.durable :as durable]
             [raft.storage :as storage]
@@ -169,7 +170,8 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
         cert (env-str "RAFT_TLS_CERT" "")
         key (env-str "RAFT_TLS_KEY" "")
         ca (env-str "RAFT_TLS_CA" "")
-        client-ca (env-str "RAFT_TLS_CLIENT_CA" ca)]
+        client-ca (env-str "RAFT_TLS_CLIENT_CA" ca)
+        verify-host? (= "1" (env-str "RAFT_TLS_VERIFY_HOST" ""))]
     (when-not (valid-node-config? id peers)
       (throw (ex-info "RAFT_NODE_ID must be positive and present in RAFT_PEERS" {:id id :peers peers})))
     (when-not (every? (fn [[_ [_ port]]] (valid-port? port)) addresses)
@@ -193,6 +195,7 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
      :key key
      :ca ca
      :client-ca client-ca
+     :verify-hostname verify-host?
      :snapshot-threshold (read-string (env-str "RAFT_SNAPSHOT_THRESHOLD" "512"))
      :status-file (env-str "RAFT_STATUS_FILE" (str "/tmp/raft-cli-" id ".status"))
      :command-file (env-str "RAFT_CMD_FILE" "")
@@ -208,7 +211,8 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
   or by the same authority as those of the nodes without it. Nil when links aren't encrypted."
   [settings]
   (when (:tls? settings)
-    {:cert (:cert settings) :key (:key settings) :ca (:client-ca settings)}))
+    {:cert (:cert settings) :key (:key settings) :ca (:client-ca settings)
+     :verify-hostname (:verify-hostname settings)}))
 
 (defn start!
   "The node of `settings`, which goes on where it stopped."
@@ -225,7 +229,8 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
         net (if-let [injected (:net settings)]
               (assoc injected :token token :addresses addresses)
               (assoc (if (:tls? settings)
-                       (transport/tls-network mine {:cert cert :key key :ca ca :token token})
+                       (transport/tls-network mine {:cert cert :key key :ca ca :token token
+                                                    :verify-hostname (:verify-hostname settings)})
                        (transport/tcp-network mine {:token token}))
                      :addresses addresses))
         found (storage/state store)]
@@ -382,6 +387,24 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
   (or (pos? (cpp/raft_stop_requested))
       (and (> rounds 0) (>= done rounds))))
 
+(defn hand-off-before-stop!
+  "When a leader receives SIGTERM/SIGINT, transfer leadership to a caught-up peer and step
+  for up to `max-grace-ms` until no longer leader for sub-50ms rolling-restart failover."
+  [{:keys [server settings] :raft.io/keys [observer] :as node} max-grace-ms]
+  (let [s (deref (:state server))]
+    (when-let [target (ops/pick-transfer-target s)]
+      (when (server/transfer-leadership! server target)
+        (metrics/emit-event! observer :info (:id settings) :graceful-handoff {:to target})
+        (let [start-ms ((:clock server))]
+          (loop []
+            (when (ops/graceful-handoff-step? (:role (deref (:state server)))
+                                              (-' ((:clock server)) start-ms)
+                                              max-grace-ms)
+              (step! node)
+              (wait! node 5)
+              (recur)))))))
+  nil)
+
 (defn run-node! []
   (let [rounds (read-string (env-str "RAFT_RUN_TICKS" "0"))
         node (start! (settings))]
@@ -392,6 +415,8 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
           (step! node)
           (wait! node 5)
           (recur (inc done))))
+      (when (pos? (cpp/raft_stop_requested))
+        (hand-off-before-stop! node 500))
       (show-status! node)
       (finally
         (stop! node)))))

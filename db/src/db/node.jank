@@ -19,8 +19,10 @@
             [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.durable :as durable]
+            [raft.http-obs :as http-obs]
             [raft.links :as links]
             [raft.metrics :as metrics]
+            [raft.ops :as ops]
             [raft.rpc :as rpc]
             [raft.server :as server]
             [raft.storage :as storage]
@@ -36,6 +38,15 @@
   [engine entries]
   (doseq [entry entries]
     (txn/apply! engine (:index entry) (txn/in-command (:command entry)))))
+
+(defn apply-sys-entries!
+  "Apply replicated database system entries (e.g., dynamic `:node-addr` updates)."
+  [node entries]
+  (doseq [entry entries]
+    (let [cmd (:command entry)]
+      (when (and (map? cmd) (= (:sys cmd) :node-addr))
+        (requests/register-node-addr! node (:id cmd) (:addr cmd)))))
+  nil)
 
 (defn apply-committed!
   "Do the committed transactions that this node hasn't done yet."
@@ -175,22 +186,59 @@
     (rpc/record-leader-hint! (:rpc node) (:current-term (deref (:state server))) msg)
     (rpc/handle-read-msg! server (:rpc node) msg)
     (record-applied! (:peer-applied node) msg)
+    (when (and (= (:type msg) :app) (= (:say msg) :node-addr))
+      (requests/register-node-addr! node (:id msg) (:addr msg)))
     (copy/handle! node msg)
     (server/handle-ext! server msg)
     (when (or (= (:type msg) :append-entries) (= (:type msg) :install-snapshot))
       (report-applied! node (:from msg) (:term msg)))
     nil))
 
+(defn render-db-metrics
+  "Prometheus-format database metrics appended to Raft's `/metrics` endpoint."
+  [id applied flushed oldest files copying? waiting-commits disk-free-bytes disk-low?]
+  (let [lbl (str "{node=\"" id "\"}")]
+    (str "db_applied_version" lbl " " applied "\n"
+         "db_flushed_version" lbl " " flushed "\n"
+         "db_oldest_version" lbl " " oldest "\n"
+         "db_sst_files" lbl " " files "\n"
+         "db_copying" lbl " " (if copying? 1 0) "\n"
+         "db_waiting_commits" lbl " " waiting-commits "\n"
+         "db_disk_free_bytes" lbl " " disk-free-bytes "\n"
+         "db_disk_low" lbl " " (if disk-low? 1 0) "\n")))
+
+(defn db-metrics-text
+  "Snapshot current database-level Prometheus metrics for `node`."
+  [node]
+  (let [engine (deref (:engine node))
+        free-fn (:disk-free-fn node)
+        free (if (some? free-fn) (free-fn) -1)
+        min-free (or (:db.limits/min-free-bytes node) 0)]
+    (render-db-metrics (:id (:server node))
+                       (engine/applied engine)
+                       (engine/flushed engine)
+                       (engine/oldest engine)
+                       (count (:runs (deref (:state engine))))
+                       (some? (deref (:copy node)))
+                       (count (deref (:commits (:requests node))))
+                       free
+                       (not (durable/has-disk-room? free min-free)))))
+
 (defn step!
   "Do what there is to do now. It never waits."
   [node]
-  (let [{:keys [server net]} node]
+  (let [{:keys [server net http-server]} node]
     (transport/poll! net)
     (doseq [msg (transport/take! net (:id server))]
       (handle! node msg))
     (server/tick! server)
     (requests/take! node)
+    (when (some? http-server)
+      (http-obs/poll-http-server-with! http-server server (db-metrics-text node)))
     (begin-term! node)
+    (let [done (engine/applied (deref (:engine node)))]
+      (when-not (server/behind? server done)
+        (apply-sys-entries! node (server/committed-after server done))))
     (apply-committed! node)
     (requests/answer! node)
     (engine/tidy! (deref (:engine node)))
@@ -201,7 +249,11 @@
 (defn wait!
   "Wait until another node or a client says something, or `ms` have passed."
   [node ms]
-  (tcp/wait-for! (concat (transport/open-links (:net node)) (requests/open-links node)) ms))
+  (let [http-server (:http-server node)]
+    (tcp/wait-for! (concat (transport/open-links (:net node))
+                           (requests/open-links node)
+                           (if (some? http-server) (http-obs/open-links http-server) []))
+                   ms)))
 
 (defn log-dir [dir]
   (str dir "/log"))
@@ -276,38 +328,47 @@
           store-opts {:raft.io/disk d
                       :raft.limits/long-file-bytes (or (:raft.limits/long-file-bytes opts) 16777216)
                       :raft.limits/part-bytes (or (:raft.limits/part-bytes opts) (storage/part-bytes))}
+          http-port (or (:http-port opts) 0)
+          min-free-bytes (or (:db.limits/min-free-bytes opts) 0)
+          disk-free-fn (or (:disk-free-fn opts) (fn [] (durable/os-free-bytes dir)))
           store (storage/open! (log-dir dir) (core/new-state id []) store-opts)
           net (if-let [injected (:net opts)]
                 (assoc injected :addresses addresses :token (:token opts))
                 (assoc (network! {id (get addresses id)} (:token opts) (:tls opts))
-                       :addresses addresses))]
-      {:server (server/new-server id (sort (keys nodes)) net
-                                  {:store store
-                                   :apply (fn [contents command] nil)
-                                   :clock (:clock opts)
-                                   :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))
-                                   :raft.io/observer observer
-                                   :raft.limits/max-room (or (:raft.limits/max-room opts) (cluster/max-room))})
-       :net net
-       :store store
-       :nodes nodes
-       :dir dir
-       :token (:token opts)
-       :files (:tls opts)
-       :db.io/disk d
-       :db.io/opts engine-opts
-       :raft.io/observer observer
-       :db.limits/kept-entries kept
-       :db.limits/most-kept most
-       :raft.limits/max-log-bytes max-log-bytes
-       :engine (atom (copy/open! dir engine-opts))
-       :copy (atom nil)
-       :peer-applied (atom {})
-       :reported-applied (atom nil)
-       :rpc (rpc/new-rpc-state {})
-       :begun-term (atom 0)
-       :log-seen (atom 0)
-       :requests (requests/listen! client-port client-links)})))
+                       :addresses addresses))
+          node {:server (server/new-server id (sort (keys nodes)) net
+                                           {:store store
+                                            :apply (fn [contents command] nil)
+                                            :clock (:clock opts)
+                                            :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))
+                                            :raft.io/observer observer
+                                            :raft.limits/max-room (or (:raft.limits/max-room opts) (cluster/max-room))})
+                :net net
+                :store store
+                :nodes nodes
+                :live-nodes (atom nodes)
+                :dir dir
+                :token (:token opts)
+                :files (:tls opts)
+                :db.io/disk d
+                :db.io/opts engine-opts
+                :raft.io/observer observer
+                :db.limits/kept-entries kept
+                :db.limits/most-kept most
+                :db.limits/min-free-bytes min-free-bytes
+                :disk-free-fn disk-free-fn
+                :raft.limits/max-log-bytes max-log-bytes
+                :engine (atom (copy/open! dir engine-opts))
+                :copy (atom nil)
+                :peer-applied (atom {})
+                :reported-applied (atom nil)
+                :rpc (rpc/new-rpc-state {})
+                :begun-term (atom 0)
+                :log-seen (atom 0)
+                :http-server (when (pos? http-port) (http-obs/start-http-server! http-port))
+                :requests (requests/listen! client-port client-links)}]
+      (apply-sys-entries! node (:log (deref (:state (:server node)))))
+      node)))
 
 (defn reload-certificates!
   "Read the files of the certificates again. Links that are open stay, and new ones use the new
@@ -323,16 +384,36 @@
 (defn stop!
   "Close all links. What the node has is on its disk already."
   [node]
+  (when-let [hs (:http-server node)]
+    (http-obs/close-http-server! hs))
   (requests/close! node)
   (transport/close-network! (:net node))
   nil)
 
+(defn hand-off-before-stop!
+  "When a leader stops gracefully (SIGTERM/SIGINT), hand leadership to a caught-up peer that
+  also holds all database rows and step for up to `max-grace-ms` for fast failover."
+  [{:keys [server peer-applied] :raft.io/keys [observer] :as node} max-grace-ms]
+  (when (requests/leader? node)
+    (requests/hand-over! server peer-applied)
+    (metrics/emit-event! observer :info (:id server) :graceful-handoff {})
+    (let [start-ms ((:clock server))]
+      (loop []
+        (when (ops/graceful-handoff-step? (:role (deref (:state server)))
+                                          (-' ((:clock server)) start-ms)
+                                          max-grace-ms)
+          (step! node)
+          (wait! node 5)
+          (recur)))))
+  nil)
+
 (defn run!
-  "Run the node until `(stop?)`."
+  "Run the node until `(stop?)`, handing off leadership cleanly if still leader."
   [node stop?]
   (loop []
     (when-not (stop?)
       (step! node)
       (wait! node 5)
       (recur)))
+  (hand-off-before-stop! node 500)
   (stop! node))

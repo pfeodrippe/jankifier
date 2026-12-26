@@ -18,6 +18,7 @@ extern \"C\" long raft_tcp_address(const char* host, long port, void* out);")
 
 (cpp/raw "#include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -60,7 +61,28 @@ static F* raft_openssl_function(char const* name) {
   return f;
 }
 
+static void* raft_crypto_library() {
+  static void* const library = [] {
+    std::string const name = \"/libcrypto.\" + std::to_string(OPENSSL_SHLIB_VERSION) + \".\";
+    for(uint32_t i = 0; i < _dyld_image_count(); ++i) {
+      char const* const path = _dyld_get_image_name(i);
+      if(path && std::strstr(path, name.c_str())) return dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
+    }
+    return (void*)nullptr;
+  }();
+  if(!library) throw std::runtime_error(\"raft.tls: compiled with \" OPENSSL_VERSION_TEXT \", which isn't the OpenSSL libcrypto linked (-lcrypto)\");
+  return library;
+}
+
+template <typename F>
+static F* raft_crypto_function(char const* name) {
+  auto* const f = (F*)dlsym(raft_crypto_library(), name);
+  if(!f) throw std::runtime_error(std::string(\"raft.tls: OpenSSL libcrypto has no \") + name);
+  return f;
+}
+
 #define RAFT_OPENSSL(f) raft_openssl_function<decltype(f)>(#f)
+#define RAFT_CRYPTO(f) raft_crypto_function<decltype(f)>(#f)
 #define ERR_clear_error(...) RAFT_OPENSSL(ERR_clear_error)(__VA_ARGS__)
 #define OPENSSL_init_ssl(...) RAFT_OPENSSL(OPENSSL_init_ssl)(__VA_ARGS__)
 #define SSL_CTX_check_private_key(...) RAFT_OPENSSL(SSL_CTX_check_private_key)(__VA_ARGS__)
@@ -75,6 +97,7 @@ static F* raft_openssl_function(char const* name) {
 #define SSL_connect(...) RAFT_OPENSSL(SSL_connect)(__VA_ARGS__)
 #define SSL_ctrl(...) RAFT_OPENSSL(SSL_ctrl)(__VA_ARGS__)
 #define SSL_free(...) RAFT_OPENSSL(SSL_free)(__VA_ARGS__)
+#define SSL_get0_param(...) RAFT_OPENSSL(SSL_get0_param)(__VA_ARGS__)
 #define SSL_get1_peer_certificate(...) RAFT_OPENSSL(SSL_get1_peer_certificate)(__VA_ARGS__)
 #define SSL_get_error(...) RAFT_OPENSSL(SSL_get_error)(__VA_ARGS__)
 #define SSL_get_verify_result(...) RAFT_OPENSSL(SSL_get_verify_result)(__VA_ARGS__)
@@ -88,6 +111,8 @@ static F* raft_openssl_function(char const* name) {
 #define TLS_client_method(...) RAFT_OPENSSL(TLS_client_method)(__VA_ARGS__)
 #define TLS_server_method(...) RAFT_OPENSSL(TLS_server_method)(__VA_ARGS__)
 #define X509_free(...) RAFT_OPENSSL(X509_free)(__VA_ARGS__)
+#define X509_VERIFY_PARAM_set1_host(...) RAFT_CRYPTO(X509_VERIFY_PARAM_set1_host)(__VA_ARGS__)
+#define X509_VERIFY_PARAM_set1_ip_asc(...) RAFT_CRYPTO(X509_VERIFY_PARAM_set1_ip_asc)(__VA_ARGS__)
 #endif
 
 struct raft_tls_fd_info {
@@ -186,7 +211,19 @@ extern \"C\" long raft_tls_raw_accept(long lfd, long ctx_) {
   return (long)ssl;
 }
 
-extern \"C\" long raft_tls_raw_connect(long ctx_, const char* host, long port) {
+static bool raft_tls_set_verify_host(SSL* ssl, const char* host) {
+  if(!host || !host[0]) return false;
+  X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
+  if(!param) return false;
+  struct in_addr ipv4{};
+  struct in6_addr ipv6{};
+  if(inet_pton(AF_INET, host, &ipv4) == 1 || inet_pton(AF_INET6, host, &ipv6) == 1) {
+    return X509_VERIFY_PARAM_set1_ip_asc(param, host) == 1;
+  }
+  return X509_VERIFY_PARAM_set1_host(param, host, 0) == 1;
+}
+
+extern \"C\" long raft_tls_raw_connect_verified(long ctx_, const char* host, long port, long verify_host) {
   if(ctx_ <= 0) return -1;
   sockaddr_in addr{};
   if(!raft_tcp_address(host, port, &addr)) return -EAGAIN;
@@ -199,11 +236,20 @@ extern \"C\" long raft_tls_raw_connect(long ctx_, const char* host, long port) {
   if(r != 0 && errno != EINPROGRESS) { int e = -errno; close(fd); return e; }
   SSL* ssl = SSL_new((SSL_CTX*)ctx_);
   if(!ssl) { close(fd); return -1; }
+  if(verify_host && !raft_tls_set_verify_host(ssl, host)) {
+    SSL_free(ssl);
+    close(fd);
+    return -1;
+  }
   SSL_set_fd(ssl, fd);
   SSL_set_connect_state(ssl);
   SSL_set_tlsext_host_name(ssl, host);
   raft_tls_fds[(long)ssl] = { fd, nsp };
   return (long)ssl;
+}
+
+extern \"C\" long raft_tls_raw_connect(long ctx_, const char* host, long port) {
+  return raft_tls_raw_connect_verified(ctx_, host, port, 0);
 }
 
 extern \"C\" long raft_tls_raw_nosigpipe(long ssl_) {
@@ -357,6 +403,19 @@ extern \"C\" long raft_tls_raw_free_ctx(long ctx_) {
   (let [ssl (cpp/raft_tls_raw_accept lfd ctx)]
     (when (pos? ssl)
       (keep-new! ssl true))
+    ssl))
+
+(defn verify-host-flag
+  "1 when strict SAN/hostname verification is requested for a non-empty `host`, else 0."
+  [verify-host? host]
+  (if (and verify-host? (not (empty? host))) 1 0))
+
+(defn connect-verified!
+  "Connect over mTLS, enforcing OpenSSL X509 SAN/hostname verification against `host` iff `verify-host?`."
+  [ctx host port verify-host?]
+  (let [ssl (cpp/raft_tls_raw_connect_verified ctx host port (verify-host-flag verify-host? host))]
+    (when (pos? ssl)
+      (keep-new! ssl false))
     ssl))
 
 (defn connect! [ctx host port]

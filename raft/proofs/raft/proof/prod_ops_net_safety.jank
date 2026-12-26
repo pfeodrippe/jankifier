@@ -223,8 +223,10 @@
 (l/defschema raft.tcp/listen! [[port :i32]] :i32)
 (l/defschema raft.tcp/accept! [[lfd :i32]] :i32)
 (l/defschema raft.tcp/close! [[fd :i32]] :i32)
+(l/defschema raft.http-obs/render-http-response-with [[raw :string] [srv PonServer] [extra :string]] :string)
 (l/defschema raft.http-obs/render-http-response [[raw :string] [srv PonServer]] :string)
 (l/defschema raft.http-obs/start-http-server! [[port :i32]] HttpSrvHandle)
+(l/defschema raft.http-obs/poll-http-server-with! [[hs HttpSrvHandle] [srv PonServer] [extra :string]] :nat)
 (l/defschema raft.http-obs/poll-http-server! [[hs HttpSrvHandle] [srv PonServer]] :nat)
 (l/defschema raft.http-obs/close-http-server! [[hs HttpSrvHandle]] :i32)
 
@@ -288,9 +290,42 @@
      [(l/rcases h0 [h0 h0])
       [(l/rw [h0]) l/decide-kernel]
       [(l/rw [h0])
-       (l/unfold run-real-ops-net-stack! http-obs/poll-http-server!)
+       (l/unfold run-real-ops-net-stack! http-obs/poll-http-server! http-obs/poll-http-server-with!)
        (l/simp :only [l/state-loop-eval])
        l/decide-kernel]]}))
+
+(defn run-http-extra-metrics-check! []
+  (reset! pon-tcp-fds 0)
+  (let [srv (pon-mk-server true)
+        base (http-obs/render-http-response "GET /metrics HTTP/1.1\r\n" srv)
+        extra "db_applied_version{node=\"1\"} 42\n"
+        with-extra (http-obs/render-http-response-with "GET /metrics HTTP/1.1\r\n" srv extra)
+        health-base (http-obs/render-http-response "GET /healthz HTTP/1.1\r\n" srv)
+        health-extra (http-obs/render-http-response-with "GET /healthz HTTP/1.1\r\n" srv extra)
+        hs (http-obs/start-http-server! 9802)
+        n (http-obs/poll-http-server-with! hs srv extra)
+        _ (http-obs/close-http-server! hs)]
+    (and (> (count with-extra) (count base))
+         (= health-base health-extra)
+         (= n 0)
+         (= (deref pon-tcp-fds) 0))))
+(l/defschema run-http-extra-metrics-check! [] :bool)
+
+(l/defthm raft-http-extra-metrics-appended-safety
+  "Appending database-level Prometheus metrics via `render-http-response-with` and
+  `poll-http-server-with!` enriches `/metrics` without altering `/healthz` and leaks zero FDs."
+  []
+  (= (run-http-extra-metrics-check!) true)
+  {:effects #{:try :throw :uncaught}
+   :proof [(l/unfold run-http-extra-metrics-check! http-obs/poll-http-server-with!)
+           (l/simp :only [l/state-loop-eval])
+           l/decide-kernel]})
+
+(l/defmutant http-extra-metrics-dropped
+  "Dropping `extra-metrics` in `render-http-response-with` hides all database Prometheus gauges."
+  http-obs/render-http-response-with
+  {(str (metrics/render-prometheus srv) extra-metrics) (metrics/render-prometheus srv)}
+  {:noticed-by [raft-http-extra-metrics-appended-safety]})
 
 ;; ===========================================================================
 ;; NON-VACUITY NEGATIVE MUTANTS (All 2 MUST fail with :status :error!)

@@ -17,17 +17,26 @@ openssl req -x509 -newkey rsa:2048 -nodes \
   -days 1 -subj "/CN=RogueCA" >/dev/null 2>&1
 
 gen_cert() {
-  local name="$1" ca_name="$2"
+  local name="$1" ca_name="$2" san="${3:-}"
   openssl req -newkey rsa:2048 -nodes \
     -keyout "$DIR/certs/$name.key" -out "$DIR/certs/$name.csr" \
     -subj "/CN=localhost" >/dev/null 2>&1
-  openssl x509 -req -in "$DIR/certs/$name.csr" \
-    -CA "$DIR/certs/$ca_name.crt" -CAkey "$DIR/certs/$ca_name.key" -CAcreateserial \
-    -out "$DIR/certs/$name.crt" -days 1 >/dev/null 2>&1
+  if [ -n "$san" ]; then
+    printf "subjectAltName=%s\n" "$san" > "$DIR/certs/$name.ext"
+    openssl x509 -req -in "$DIR/certs/$name.csr" \
+      -CA "$DIR/certs/$ca_name.crt" -CAkey "$DIR/certs/$ca_name.key" -CAcreateserial \
+      -extfile "$DIR/certs/$name.ext" \
+      -out "$DIR/certs/$name.crt" -days 1 >/dev/null 2>&1
+  else
+    openssl x509 -req -in "$DIR/certs/$name.csr" \
+      -CA "$DIR/certs/$ca_name.crt" -CAkey "$DIR/certs/$ca_name.key" -CAcreateserial \
+      -out "$DIR/certs/$name.crt" -days 1 >/dev/null 2>&1
+  fi
 }
 
-gen_cert v1 ca
-gen_cert v2 ca
+gen_cert v1 ca "IP:127.0.0.1,DNS:localhost"
+gen_cert v2 ca "IP:127.0.0.1,DNS:localhost"
+gen_cert san-wrong ca "DNS:wrong.local"
 gen_cert rogue rogue-ca
 printf "NOT-A-VALID-PEM-CERT\n" > "$DIR/certs/bad.crt"
 

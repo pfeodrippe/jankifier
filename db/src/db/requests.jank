@@ -25,12 +25,14 @@
             [raft.bin :as bin]
             [raft.cluster :as cluster]
             [raft.core :as core]
+            [raft.durable :as durable]
             [raft.guests :as guests]
             [raft.links :as links]
             [raft.metrics :as metrics]
             [raft.ops :as ops]
             [raft.rpc :as rpc]
-            [raft.server :as server]))
+            [raft.server :as server]
+            [raft.transport :as transport]))
 
 (defn listen!
   "The links to clients, which come to `port`, over the `raft.links/Links` handle `l`.
@@ -63,10 +65,42 @@
 (defn failed [error]
   {:ok false :error error})
 
+(defn valid-node-addr?
+  "Whether `addr` is a valid `[host peer-port client-port]` triple for dynamic membership."
+  [addr]
+  (and (vector? addr)
+       (= (count addr) 3)
+       (string? (nth addr 0))
+       (not (empty? (nth addr 0)))
+       (int? (nth addr 1))
+       (int? (nth addr 2))
+       (>= (nth addr 1) 1) (<= (nth addr 1) 65535)
+       (>= (nth addr 2) 1) (<= (nth addr 2) 65535)))
+
+(defn lookup-node
+  "Look up `[host peer-port client-port]` for node `id`, preferring dynamic `:live-nodes`."
+  [node id]
+  (let [live (:live-nodes node)]
+    (or (when (some? live) (get (deref live) id))
+        (get (:nodes node) id))))
+
+(defn register-node-addr!
+  "Register `id -> [host peer-port client-port]` in this node's `:live-nodes` and `:net`."
+  [node id addr]
+  (when (and (int? id) (pos? id) (valid-node-addr? addr))
+    (when-let [live (:live-nodes node)]
+      (swap! live assoc id addr))
+    (when-let [net (:net node)]
+      (transport/set-peer-address! net id [(nth addr 0) (nth addr 1)])))
+  nil)
+
 (defn not-leader
   "Says who the leader is, as far as this node knows: the host and the port for clients."
   [node]
-  (let [entry (get (:nodes node) (deref (:leader-hint (:rpc node))))]
+  (let [entry (get (:nodes node) (deref (:leader-hint (:rpc node))))
+        live (:live-nodes node)
+        entry (or (when (some? live) (get (deref live) (deref (:leader-hint (:rpc node)))))
+                  entry)]
     (if (some? entry)
       (assoc (failed :not-leader) :leader [(first entry) (nth entry 2)])
       (assoc (failed :not-leader) :leader nil))))
@@ -184,12 +218,23 @@
   (or (>= (count (deref (:commits (:requests node)))) (max-waiting))
       (> (count (:runs (deref (:state (deref (:engine node)))))) (max-files))))
 
+(defn disk-full?
+  "Whether available disk space has dropped below `:db.limits/min-free-bytes`."
+  [node]
+  (let [min-free (or (:db.limits/min-free-bytes node) 0)]
+    (if (<= min-free 0)
+      false
+      (let [free-fn (:disk-free-fn node)
+            free (if (some? free-fn) (free-fn) min-free)]
+        (not (durable/has-disk-room? free min-free))))))
+
 (defn commit!
   "The client at `fd` waits until its transaction is done, unless it is already."
   [node fd txn]
   (cond
     (not (txn/valid? txn)) (failed (if (> (bin/size txn) (txn/max-size)) :too-large :bad-request))
     (not (leader? node)) (not-leader node)
+    (disk-full? node) (failed :disk-full)
     (crowded? node) (failed :overloaded)
     :else (or (answer-of (deref (:engine node)) (:client txn) (:request txn))
               (do
@@ -247,19 +292,29 @@
 
 (defn add-node!
   "Have the node `id` belong to the database. It gets all data before it gets a vote: until
-  then the reply is :not-yet."
-  [{:keys [server nodes peer-applied] :raft.io/keys [observer] :as node} id]
-  (let [state (deref (:state server))]
-    (cond
-      (not (leader? node)) (not-leader node)
-      (nil? (get nodes id)) (failed :unknown-node)
-      (core/member? (:peers state) id) (nodes-reply state)
-      :else (do
-              (server/add-learner! server id)
-              (when (and (peer-has-rows? state (deref peer-applied) id)
-                         (server/promote-learner! server id))
-                (metrics/emit-event! observer :info (:id server) :adds {:id id}))
-              (failed :not-yet)))))
+  then the reply is :not-yet. Optional `addr` (`[host peer-port client-port]`) registers the
+  new node dynamically across all peers without restarting existing nodes."
+  ([node id] (add-node! node id nil))
+  ([{:keys [server peer-applied] :raft.io/keys [observer] :as node} id addr]
+   (let [state (deref (:state server))
+         had-addr (some? (lookup-node node id))]
+     (when (and (some? addr) (valid-node-addr? addr) (leader? node))
+       (register-node-addr! node id addr)
+       (doseq [p (concat (:peers state) (deref (:learners server)))]
+         (when (not= p (:id server))
+           (server/send! server p {:type :app :say :node-addr :id id :addr addr})))
+       (when-not had-addr
+         (server/submit! server {:sys :node-addr :id id :addr addr})))
+     (cond
+       (not (leader? node)) (not-leader node)
+       (nil? (lookup-node node id)) (failed :unknown-node)
+       (core/member? (:peers state) id) (nodes-reply state)
+       :else (do
+               (server/add-learner! server id)
+               (when (and (peer-has-rows? state (deref peer-applied) id)
+                          (server/promote-learner! server id))
+                 (metrics/emit-event! observer :info (:id server) :adds {:id id}))
+               (failed :not-yet))))))
 
 (defn hand-over!
   "Have another node lead, one that has the whole log and all database rows."
@@ -315,7 +370,7 @@
         :commit (commit! node fd (:txn request))
         :status (status node)
         :copy (copy! node (:question request))
-        :add-node (add-node! node (:id request))
+        :add-node (add-node! node (:id request) (:addr request))
         :remove-node (remove-node! node (:id request))
         (failed :bad-request)))))
 

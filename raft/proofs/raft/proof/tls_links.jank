@@ -20,6 +20,16 @@
 (defn connect-model [ctx host port] 7)
 (l/defschema connect-model [[ctx :i32] [host :string] [port :i32]] :i32)
 
+(def last-verify-flag (atom -1))
+(l/defschema last-verify-flag [] :i32)
+
+(defn connect-verified-model [ctx host port verify-host]
+  (reset! last-verify-flag verify-host)
+  (if (and (= verify-host 1) (= host "wrong.local"))
+    -1
+    7))
+(l/defschema connect-verified-model [[ctx :i32] [host :string] [port :i32] [verify-host :i32]] :i32)
+
 ;; Who connects next: 7 when nobody else is there.
 (def callers (atom []))
 (l/defschema callers [] [:vec :i32])
@@ -50,6 +60,7 @@
 (l/defschema close-model [[ssl :i32]] :i32)
 
 (l/defcpp-model "raft_tls_raw_connect" connect-model)
+(l/defcpp-model "raft_tls_raw_connect_verified" connect-verified-model)
 (l/defcpp-model "raft_tls_raw_accept" accept-model)
 (l/defcpp-model "raft_tls_raw_nosigpipe" nosigpipe-model)
 (l/defcpp-model "raft_tls_raw_handshake" handshake-model)
@@ -285,3 +296,36 @@
                                          [(l/simp [more room now guests/room? guests/room-at? guests/max-silent])])
                                        [(l/simp [more now])])))))
              (l/simp :at [kept]) (l/try-step (l/exact kept)))]})
+
+;; ---------------------------------------------------------------------------
+;; Optional strict SAN / hostname verification (X509_VERIFY_PARAM_set1_host)
+;; ---------------------------------------------------------------------------
+
+(l/defthm verify-host-flag-enforces-strict-mode
+  "Strict SAN/hostname verification flag is 1 iff `verify-host?` is true and `host` is non-empty."
+  [[verify-host? :bool] [host :string]]
+  (and (= (tls/verify-host-flag false host) 0)
+       (= (tls/verify-host-flag verify-host? "") 0)
+       (l/=> (and (= verify-host? true) (not (empty? host)))
+             (= (tls/verify-host-flag verify-host? host) 1)))
+  {:proof [(l/simp [tls/verify-host-flag])]})
+
+(l/defthm connect-verified-passes-flag-and-rejects-mismatched-host
+  "Calling `tls/connect-verified!` forwards `(verify-host-flag verify-host? host)` to OpenSSL
+  and fails (returning <= 0, leaving the link unrecorded) when strict hostname verification rejects
+  a mismatched peer host."
+  [[w :world] [ctx :i32] [port :i32]]
+  (and (= (l/result w (tls/connect-verified! ctx "wrong.local" port true)) -1)
+       (= (l/deref-in (l/after w (tls/connect-verified! ctx "wrong.local" port true)) last-verify-flag) 1)
+       (= (l/result w (tls/connect-verified! ctx "wrong.local" port false)) 7)
+       (= (l/deref-in (l/after w (tls/connect-verified! ctx "wrong.local" port false)) last-verify-flag) 0)
+       (= (l/result w (tls/connect-verified! ctx "127.0.0.1" port true)) 7)
+       (= (l/deref-in (l/after w (tls/connect-verified! ctx "127.0.0.1" port true)) last-verify-flag) 1))
+  {:proof [(l/simp [tls/connect-verified! tls/verify-host-flag connect-verified-model tls/keep-new!
+                    nosigpipe-model guest-proofs/the-time-changes-nothing])]})
+
+(l/defmutant verify-host-flag-always-disabled
+  "Ignoring `verify-host?` silently disables OpenSSL SAN/hostname verification."
+  tls/verify-host-flag
+  {(if (and verify-host? (not (empty? host))) 1 0) 0}
+  {:noticed-by [verify-host-flag-enforces-strict-mode connect-verified-passes-flag-and-rejects-mismatched-host]})

@@ -115,6 +115,15 @@
     (assert-true "cut-missing-throws"
                  (throws? (fn [] (durable/cut-file! d (str root "/missing.bin") 0))))
 
+    ;; statvfs disk-space guardrail (os-free-bytes & has-disk-room?)
+    (let [free (durable/os-free-bytes nested)]
+      (assert-true "os-free-bytes-pos" (pos? free))
+      (assert-true "os-free-bytes-missing-neg" (neg? (durable/os-free-bytes (str root "/no-such-fs-path"))))
+      (assert-eq "has-disk-room-ok" true (durable/has-disk-room? free 1))
+      (assert-eq "has-disk-room-disabled" true (durable/has-disk-room? -2 0))
+      (assert-eq "has-disk-room-err-rejected" false (durable/has-disk-room? -2 1024))
+      (assert-eq "has-disk-room-huge-rejected" false (durable/has-disk-room? free 9223372036854775807)))
+
     ;; delete-dir! removes dir and all remaining files
     (disk/delete-dir! d nested)
     (assert-eq "deleted-dir" false (durable/file-exists? d nested))
@@ -212,31 +221,35 @@
 ;; 3. raft.tls differential checks vs raft.proof.tls-links & raft.proof.links
 ;; ---------------------------------------------------------------------------
 
-(defn tls-roundtrip! [lfd sctx cctx port payload]
-  (let [c (tls/connect! cctx "127.0.0.1" port)
-        s-atom (atom nil)
-        sent? (atom false)
-        got (atom nil)]
-    (try
-      (pump-tcp-until
-        (fn []
-          (when (nil? (deref s-atom))
-            (let [a (tls/accept! lfd sctx)]
-              (when (pos? a) (reset! s-atom a))))
-          (when (pos? c) (tls/poll! c))
-          (when-let [s (deref s-atom)]
-            (let [f (tls/poll! s)]
-              (when (> (count f) 0) (reset! got f))))
-          (when (and (pos? c) (deref s-atom) (not (deref sent?))
-                     (tls/up? c) (tls/up? (deref s-atom)))
-            (tls/send! c payload)
-            (reset! sent? true))
-          (some? (deref got)))
-        1000)
-      (deref got)
-      (finally
-        (when (pos? c) (tls/close! c))
-        (when-let [s (deref s-atom)] (tls/close! s))))))
+(defn tls-roundtrip!
+  ([lfd sctx cctx port payload] (tls-roundtrip! lfd sctx cctx port payload false))
+  ([lfd sctx cctx port payload verify-host?]
+   (let [c (if verify-host?
+             (tls/connect-verified! cctx "127.0.0.1" port true)
+             (tls/connect! cctx "127.0.0.1" port))
+         s-atom (atom nil)
+         sent? (atom false)
+         got (atom nil)]
+     (try
+       (pump-tcp-until
+         (fn []
+           (when (nil? (deref s-atom))
+             (let [a (tls/accept! lfd sctx)]
+               (when (pos? a) (reset! s-atom a))))
+           (when (pos? c) (tls/poll! c))
+           (when-let [s (deref s-atom)]
+             (let [f (tls/poll! s)]
+               (when (> (count f) 0) (reset! got f))))
+           (when (and (pos? c) (deref s-atom) (not (deref sent?))
+                      (tls/up? c) (tls/up? (deref s-atom)))
+             (tls/send! c payload)
+             (reset! sent? true))
+           (some? (deref got)))
+         1000)
+       (deref got)
+       (finally
+         (when (pos? c) (tls/close! c))
+         (when-let [s (deref s-atom)] (tls/close! s)))))))
 
 (defn test-tls! [cert-dir port]
   (let [ca (str cert-dir "/ca.crt")
@@ -244,6 +257,8 @@
         v1k (str cert-dir "/v1.key")
         v2c (str cert-dir "/v2.crt")
         v2k (str cert-dir "/v2.key")
+        wrong-c (str cert-dir "/san-wrong.crt")
+        wrong-k (str cert-dir "/san-wrong.key")
         rogue-c (str cert-dir "/rogue.crt")
         rogue-k (str cert-dir "/rogue.key")
         bad-c (str cert-dir "/bad.crt")
@@ -256,12 +271,48 @@
 
       (let [ctxs (atom {:server-ctx (tls/server-ctx v1c v1k ca)
                         :client-ctx (tls/client-ctx v1c v1k ca)})
+            wrong-sctx (tls/server-ctx wrong-c wrong-k ca)
             rogue-cctx (tls/client-ctx rogue-c rogue-k ca)
             big (make-bytes (* 256 1024))]
         (try
           (assert-true "tls-sctx-pos" (pos? (:server-ctx (deref ctxs))))
           (assert-true "tls-cctx-pos" (pos? (:client-ctx (deref ctxs))))
+          (assert-true "tls-wrong-sctx-pos" (pos? wrong-sctx))
           (assert-true "tls-rogue-cctx-pos" (pos? rogue-cctx))
+
+          ;; Strict SAN/IP hostname verification succeeds on matching IP:127.0.0.1 SAN
+          (assert-eq "tls-san-verified-ok" "san-ok-payload"
+                     (tls-roundtrip! lfd (:server-ctx (deref ctxs)) (:client-ctx (deref ctxs)) port "san-ok-payload" true))
+
+          ;; CA-only mode (verify-host? = false) still accepts trusted CA with non-matching SAN
+          (assert-eq "tls-ca-only-accepts-wrong-san" "ca-only-ok"
+                     (tls-roundtrip! lfd wrong-sctx (:client-ctx (deref ctxs)) port "ca-only-ok" false))
+
+          ;; Strict SAN/hostname verification MUST fail handshake on wrong SAN (even with valid CA!) and leak ZERO app bytes
+          (let [vc (tls/connect-verified! (:client-ctx (deref ctxs)) "127.0.0.1" port true)
+                vs-atom (atom nil)
+                leaked (atom nil)]
+            (try
+              (let [rejected
+                    (pump-tcp-until
+                      (fn []
+                        (when (nil? (deref vs-atom))
+                          (let [a (tls/accept! lfd wrong-sctx)]
+                            (when (pos? a) (reset! vs-atom a))))
+                        (when (pos? vc)
+                          (tls/poll! vc)
+                          (tls/send! vc "secret-to-wrong-san"))
+                        (when-let [s (deref vs-atom)]
+                          (let [f (tls/poll! s)]
+                            (when (> (count f) 0) (reset! leaked f))))
+                        (and (some? (deref vs-atom))
+                             (or (tls/failed? vc) (tls/failed? (deref vs-atom)))))
+                      300)]
+                (assert-true "tls-wrong-san-rejected" rejected)
+                (assert-eq "tls-wrong-san-zero-bytes" nil (deref leaked)))
+              (finally
+                (when (pos? vc) (tls/close! vc))
+                (when-let [s (deref vs-atom)] (tls/close! s)))))
 
           ;; Large 256 KiB binary payload over mTLS (partial write + moving buffer + WANT_READ/WRITE)
           (let [res (tls-roundtrip! lfd (:server-ctx (deref ctxs)) (:client-ctx (deref ctxs)) port big)]
@@ -336,6 +387,7 @@
           (finally
             (tls/free-ctx! (:server-ctx (deref ctxs)))
             (tls/free-ctx! (:client-ctx (deref ctxs)))
+            (tls/free-ctx! wrong-sctx)
             (tls/free-ctx! rogue-cctx))))
       (println "[diff-test] PASS 3/3: raft.tls matches raft.proof.tls-links & raft.proof.links models!")
       (finally

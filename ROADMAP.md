@@ -16,16 +16,16 @@ A living engineering roadmap for `raft` and `db`. Every item follows the same di
 
 ## Phase B — Production Reliability & Zero-Downtime Operations
 
-- [ ] **Graceful `SIGTERM` leadership handoff:** Call `transfer-leadership!` before exit on `SIGTERM` in `raft.cli` and `db.cli` + live rolling-restart test (< 50 ms failover).
-- [ ] **`db` HTTP observability:** Reuse proved `raft.http-obs` in `db.node` / `db.cli` to expose `/metrics` (Prometheus: commits, aborts, applied/flushed/oldest versions, SST count, merge/copy active, leader state), `/healthz`, and `/readyz`.
+- [x] **Graceful `SIGTERM` leadership handoff:** Added `ops/pick-transfer-target`, `ops/graceful-handoff-step?`, `raft.cli/hand-off-before-stop!`, and `db.node/hand-off-before-stop!`; proved universally in `raft.proof.ops-safety` (+ 2 mutants) and `raft.proof.full-coverage-cli-safety`; verified live via `db/tools/run-phase-b-verify.sh` (**82 ms** leader failover vs 2000 ms election timeout).
+- [x] **`db` HTTP observability:** Extended `raft.http-obs` (`render-http-response-with`, `poll-http-server-with!`, proved in `raft.proof.prod-ops-net-safety` + mutant) and wired `DB_HTTP_PORT` into `db.node` / `db.cli` exposing `/healthz`, `/readyz`, and `/metrics` (`db_applied_version`, `db_flushed_version`, `db_oldest_version`, `db_sst_files`, `db_copying`, `db_waiting_commits`, `db_disk_free_bytes`, `db_disk_low` + all `raft_*` gauges), verified live via `curl`.
 - [x] **Client deadline & conflict-retry hardening (`db.client`):**
   - Capped `wait-for-reply!` timeout by remaining `:timeout` deadline (`request-timeout-ms`, `[1, 6000]` ms) instead of hardcoded `6000 ms`.
   - Added jittered exponential backoff (`retry-backoff-ms`, `[1, 250]` ms) and optional `:max-retries` cap in `transact!`.
   - Proved deadline-cap & backoff bounds universally in `db.proof.client` (`request-timeout-respects-deadline`, `retry-backoff-is-bounded` + mutants).
-- [ ] **Zero-restart dynamic membership:** Store `[id host peer-port client-port]` inside Raft membership config entries so `add-node!` / `remove-node!` require zero restarts of existing nodes + Lean proof & `run-with-new-nodes.sh` check.
-- [ ] **mTLS SAN / hostname verification:** Optional `X509_VERIFY_PARAM_set1_host` in `raft.tls` (preserving optional CA-only mode) + proof that mismatched hostnames fail handshake.
-- [ ] **Versioned wire, WAL & SST headers:** Add format/protocol version headers to `raft.bin`, `raft.storage`, and `db.engine` to support future rolling upgrades.
-- [ ] **Disk-space guardrail:** Check available disk space before writes/compaction and transition cleanly to read-only / reject writes before `ENOSPC`.
+- [x] **Zero-restart dynamic membership:** Added dynamic peer-address registry (`raft.transport/peer-address`, `set-peer-address!`, proved in `raft.proof.full-coverage-stack-safety` + mutant), replicated `{:sys :node-addr}` log entries + `:app :node-addr` gossip in `db.requests` / `db.node` (`valid-node-addr?` proved in `db.proof.requests` + mutant), and `db add <id> <host:peer-port:client-port>` in `db.client` / `db.cli`; verified live adding node 4 to `[1 2 3 4]` with zero restarts of nodes 1–3.
+- [x] **mTLS SAN / hostname verification:** Added OpenSSL `X509_VERIFY_PARAM_set1_host` / `X509_VERIFY_PARAM_set1_ip_asc` via `raft.tls/connect-verified!` & `verify-host-flag` (`RAFT_TLS_VERIFY_HOST=1` / `DB_TLS_VERIFY_HOST=1`, preserving optional CA-only mode); proved in `raft.proof.tls-links` (+ mutant) and verified live in `db/tools/run-cpp-diff-tests.sh` (matching SAN succeeds, wrong SAN on valid CA fails handshake with zero app bytes).
+- [x] **Versioned wire, WAL & SST headers:** Added `:format 1` + `supported-format?` guards to `raft.storage` (`whole` / `read-back!`) and `db.engine` (`told` / `read-files!`) alongside `raft.bin` frame version `3`; proved universally in `raft.proof.bytes`, `raft.proof.disk`, and `db.proof.opening` (+ mutants).
+- [x] **Disk-space guardrail:** Added `statvfs`-backed `raft.durable/os-free-bytes` & `has-disk-room?` and `db.requests/disk-full?` (`DB_MIN_FREE_BYTES`, default 64 MiB in `db.cli`), rejecting writes cleanly with `:disk-full` before `ENOSPC`; proved universally in `raft.proof.disk` & `db.proof.requests` (+ mutants) and verified live in `run-cpp-diff-tests.sh` & `run-phase-b-verify.sh`.
 
 ---
 

@@ -58,6 +58,27 @@
   [server-ctx client-ctx listeners-ok]
   (and (> server-ctx 0) (> client-ctx 0) listeners-ok))
 
+(defn peer-address
+  "Resolve `[host port]` for peer `to`, checking dynamic `:dyn-addrs` overrides before static `:addresses`."
+  [net to]
+  (let [dyn (:dyn-addrs net)]
+    (if (some? dyn)
+      (let [dm (deref dyn)]
+        (cond
+          (contains? dm to) (get dm to)
+          (contains? (:addresses net) to) (get (:addresses net) to)
+          :else nil))
+      (if (contains? (:addresses net) to)
+        (get (:addresses net) to)
+        nil))))
+
+(defn set-peer-address!
+  "Register or update peer `id`'s `[host port]` dynamically without restarting `net`."
+  [net id addr]
+  (when-let [dyn (:dyn-addrs net)]
+    (swap! dyn assoc id addr))
+  nil)
+
 (defn tcp-network
   ([addresses] (tcp-network addresses {}))
   ([addresses opts]
@@ -73,6 +94,7 @@
      {:kind :tcp
       :wire noop-wire
       :addresses addresses
+      :dyn-addrs (atom {})
       :listeners (atom listeners)
       :connections (atom {})
       :clients (atom {})
@@ -143,6 +165,8 @@
     {:kind :tls
      :wire noop-wire
      :addresses addresses
+     :dyn-addrs (atom {})
+     :verify-hostname (boolean (:verify-hostname opts))
      :cert cert :key key :ca ca
      :server-ctx sctx
      :client-ctx cctx
@@ -226,9 +250,11 @@
                      existing)
           fd (or existing
                  (when (backoff-ready? net pair)
-                   (when-let [[host port] (get (:addresses net) to)]
+                   (when-let [[host port] (peer-address net to)]
                      (let [c (if tls?
-                               (tls/connect! (active-client-ctx net) host port)
+                               (if (:verify-hostname net)
+                                 (tls/connect-verified! (active-client-ctx net) host port true)
+                                 (tls/connect! (active-client-ctx net) host port))
                                (tcp/dial! host port))]
                        (if (pos? c)
                          (do

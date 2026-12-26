@@ -21,6 +21,7 @@
             [lean.list :as List]
             [lean.or :as Or]
             [raft.core :as core]
+            [raft.durable :as durable]
             [raft.guests :as guests]
             [raft.links :as links]
             [raft.metrics :as metrics]
@@ -102,7 +103,8 @@
 (l/defstruct-model BeginNode
   [[:server BeginServer]
    [:rpc BeginRpc]
-   [:nodes [:map :i32 [:vec :i32]]]])
+   [:nodes [:map :i32 [:vec :i32]]]
+   [:live-nodes [:maybe [:atom [:map :i32 [:vec :i32]]]]]])
 
 (l/defschema core/member? [[xs [:vec :i32]] [x :i32]] :bool)
 (l/defschema core/add-vote [[votes [:vec :i32]] [voter :i32]] [:vec :i32])
@@ -249,6 +251,8 @@
   [[:kind :keyword]
    [:wire PeerWireHandle]
    [:addresses [:map :i32 [:pair :string :i32]]]
+   [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
+   [:verify-hostname :bool]
    [:server-ctx :i32]
    [:client-ctx :i32]
    [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
@@ -279,6 +283,7 @@
 (l/defschema metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
 (l/defschema wire/frame-size-ok? [[n :i32]] :bool)
 (l/defschema transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
+(l/defschema transport/peer-address [[net CheckNet] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema transport/active-client-ctx [[net CheckNet]] :i32)
 (l/defschema transport/backoff-delay-ms [[fails :i32]] :i32)
 (l/defschema transport/backoff-ready? [[net CheckNet] [pair [:vec :i32]]] :bool)
@@ -483,3 +488,65 @@
   rpc/send-read-check!
   {(not= p (:id srv)) true}
   {:noticed-by [check-leader-advances-seq-and-broadcasts]})
+
+;; ---------------------------------------------------------------------------
+;; Phase B: Disk-space guardrail & dynamic node address validation
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model DiskNode
+  [[:db.limits/min-free-bytes [:maybe :i64]]
+   [:disk-free-fn [:maybe [:fn :nil :i64]]]])
+
+(l/defschema durable/has-disk-room? [[free-bytes :i64] [min-free-bytes :i64]] :bool)
+(l/defschema requests/disk-full? [[node DiskNode]] :bool)
+(l/defschema requests/valid-node-addr? [[addr :any]] :bool)
+
+(l/defthm disk-full-guardrail-sound
+  "When `:db.limits/min-free-bytes` is positive and `(:disk-free-fn node)` reports fewer free
+  bytes than the configured floor (or a negative statvfs error), `requests/disk-full?` returns
+  `true`; when disabled (`<= 0` or `nil`) or above the floor, it returns `false`."
+  [[min-free :i64] [free :i64]]
+  (let [n {:db.limits/min-free-bytes (l/some-val min-free)
+           :disk-free-fn (l/some-val (fn [[_ :nil]] free))}]
+    (and (l/=> (<= min-free 0)
+               (= (requests/disk-full? n) false))
+         (l/=> (and (< 0 min-free) (< free min-free))
+               (= (requests/disk-full? n) true))
+         (l/=> (and (< 0 min-free) (<= min-free free))
+               (= (requests/disk-full? n) false))))
+  {:proof [(l/refine
+             [(by (l/intro h) (l/simp [requests/disk-full? durable/has-disk-room?]) l/omega)
+              (by (l/intro h) (l/simp [requests/disk-full? durable/has-disk-room?]) l/omega)
+              (by (l/intro h) (l/simp [requests/disk-full? durable/has-disk-room?]) l/omega)])]} )
+
+(l/defthm valid-node-addr-checks-host-and-ports
+  "Dynamic node address validation requires a non-empty host string and both peer/client ports
+  in `[1, 65535]`, rejecting empty hosts and out-of-range ports."
+  [[host :string] [pport :i64] [cport :i64]]
+  (and (l/=> (and (not (empty? host)) (<= 1 pport) (<= pport 65535) (<= 1 cport) (<= cport 65535))
+             (= (requests/valid-node-addr? [host pport cport]) true))
+       (= (requests/valid-node-addr? ["" 9604 9704]) false)
+       (= (requests/valid-node-addr? ["127.0.0.1" 0 9704]) false)
+       (= (requests/valid-node-addr? ["127.0.0.1" 9604 70000]) false))
+  {:proof [(l/refine
+             [(by (l/intro h)
+                  (l/obtain [hne hp1 hp2 hc1 hc2] := h)
+                  (l/simp [requests/valid-node-addr? hp1 hp2 hc1 hc2])
+                  (l/refine [(by (l/intro heq) (l/subst heq) (l/exact (hne l/rfl)))
+                             (by l/omega)
+                             (by l/omega)]))
+              (by (l/simp [requests/valid-node-addr?]))
+              (by (l/simp [requests/valid-node-addr?]))
+              (by (l/simp [requests/valid-node-addr?]))])]} )
+
+(l/defmutant disk-full-guardrail-always-false
+  "Ignoring free disk space lets commits proceed until ENOSPC."
+  requests/disk-full?
+  {(not (durable/has-disk-room? free min-free)) false}
+  {:noticed-by [disk-full-guardrail-sound]})
+
+(l/defmutant valid-node-addr-allows-zero-port
+  "Skipping the lower port bound allows invalid port 0 into live cluster membership."
+  requests/valid-node-addr?
+  {(>= (nth addr 1) 1) true}
+  {:noticed-by [valid-node-addr-checks-host-and-ports]})

@@ -107,6 +107,10 @@
   (swap! fcs-open-fds inc)
   (swap! fcs-next-fd inc))
 (l/defschema fcs-tls-raw-connect [[ctx :i32] [host :string] [port :i32]] :i32)
+(defn fcs-tls-raw-connect-verified [ctx host port verify-host]
+  (swap! fcs-open-fds inc)
+  (swap! fcs-next-fd inc))
+(l/defschema fcs-tls-raw-connect-verified [[ctx :i32] [host :string] [port :i32] [verify-host :i32]] :i32)
 (defn fcs-tls-raw-nosigpipe [ssl] 1)
 (l/defschema fcs-tls-raw-nosigpipe [[ssl :i32]] :i32)
 (defn fcs-tls-raw-handshake [ssl server] 1)
@@ -149,6 +153,7 @@
 (l/defcpp-model "raft_tls_listen" fcs-tls-listen)
 (l/defcpp-model "raft_tls_raw_accept" fcs-tls-raw-accept)
 (l/defcpp-model "raft_tls_raw_connect" fcs-tls-raw-connect)
+(l/defcpp-model "raft_tls_raw_connect_verified" fcs-tls-raw-connect-verified)
 (l/defcpp-model "raft_tls_raw_nosigpipe" fcs-tls-raw-nosigpipe)
 (l/defcpp-model "raft_tls_raw_handshake" fcs-tls-raw-handshake)
 (l/defcpp-model "raft_tls_raw_write" fcs-tls-raw-write)
@@ -180,6 +185,7 @@
    [:cert :string]
    [:key :string]
    [:ca :string]
+   [:verify-hostname [:maybe :bool]]
    [:drop-every [:maybe :i32]]
    [:duplicate-every [:maybe :i32]]
    [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
@@ -188,6 +194,8 @@
   [[:kind :keyword]
    [:wire PeerWireHandle]
    [:addresses [:map :i32 [:pair :string :i32]]]
+   [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
+   [:verify-hostname :bool]
    [:cert :string]
    [:key :string]
    [:ca :string]
@@ -241,6 +249,8 @@
 ;; Transport schemas (ALL remaining uncovered functions!)
 (l/defschema raft.transport/valid-listener-fd? [[fd :i32]] :bool)
 (l/defschema raft.transport/valid-tls-handles? [[sctx :i32] [cctx :i32] [ok :bool]] :bool)
+(l/defschema raft.transport/peer-address [[net FcsNet] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/set-peer-address! [[net FcsNet] [id :i32] [addr [:pair :string :i32]]] :nil)
 (l/defschema raft.transport/wire-network [[wire PeerWireHandle] [opts FcsNetOpts]] FcsNet)
 (l/defschema raft.transport/memory-network [[opts FcsNetOpts]] FcsNet)
 (l/defschema raft.transport/tcp-network [[addresses [:map :i32 [:pair :string :i32]]] [opts FcsNetOpts]] FcsNet)
@@ -262,7 +272,7 @@
 (l/defschema raft.transport/close-network! [[net FcsNet]] :nil)
 
 (defn fcs-empty-opts []
-  {:token "tok" :cert "c.pem" :key "k.pem" :ca "ca.pem"
+  {:token "tok" :cert "c.pem" :key "k.pem" :ca "ca.pem" :verify-hostname false
    :drop-every nil :duplicate-every nil :partition nil})
 (l/defschema fcs-empty-opts [] FcsNetOpts)
 
@@ -358,3 +368,37 @@
   {:expect :error
    :effects #{:try :throw :uncaught}
    :proof [l/decide-kernel]})
+
+(defn run-fcs-dynamic-peer-address! []
+  (reset! fcs-open-fds 0)
+  (reset! fcs-next-fd 10)
+  (reset! fcs-listen-fail-port 0)
+  (let [net (transport/tcp-network (fcs-addrs) (fcs-empty-opts))
+        before-2 (transport/peer-address net 2)
+        before-4 (transport/peer-address net 4)
+        _ (transport/set-peer-address! net 4 ["10.0.0.4" 9604])
+        after-4 (transport/peer-address net 4)
+        _ (transport/set-peer-address! net 2 ["10.0.0.2" 9992])
+        after-2 (transport/peer-address net 2)]
+    (transport/close-network! net)
+    (and (= before-2 ["127.0.0.1" 9602])
+         (= before-4 nil)
+         (= after-4 ["10.0.0.4" 9604])
+         (= after-2 ["10.0.0.2" 9992])
+         (= (deref fcs-open-fds) 0))))
+(l/defschema run-fcs-dynamic-peer-address! [] :bool)
+
+(l/defthm fcs-dynamic-peer-address-override-safety
+  "Zero-restart dynamic membership transport check: `transport/set-peer-address!` adds
+  brand-new peers and overrides static addresses in `transport/peer-address` immediately
+  without restarting the network."
+  []
+  (= (run-fcs-dynamic-peer-address!) true)
+  {:effects #{:try :throw :uncaught}
+   :proof [l/decide-kernel]})
+
+(l/defmutant peer-address-ignores-dynamic-table
+  "Ignoring `:dyn-addrs` prevents newly added peers from being dialed without a restart."
+  transport/peer-address
+  {(contains? dm to) false}
+  {:noticed-by [fcs-dynamic-peer-address-override-safety]})

@@ -251,6 +251,12 @@
     (swap! fcc-open-fd-set assoc fd true)
     fd))
 (l/defschema fcc-tls-raw-connect [[ctx :i32] [host :string] [port :i32]] :i32)
+(defn fcc-tls-raw-connect-verified [ctx host port verify-host]
+  (let [fd (swap! fcc-next-fd inc)]
+    (swap! fcc-open-fds inc)
+    (swap! fcc-open-fd-set assoc fd true)
+    fd))
+(l/defschema fcc-tls-raw-connect-verified [[ctx :i32] [host :string] [port :i32] [verify-host :i32]] :i32)
 (defn fcc-tls-raw-nosigpipe [ssl] 1)
 (l/defschema fcc-tls-raw-nosigpipe [[ssl :i32]] :i32)
 (defn fcc-tls-raw-handshake [ssl server] 1)
@@ -299,6 +305,7 @@
 (l/defcpp-model "raft_tls_listen" fcc-tls-listen)
 (l/defcpp-model "raft_tls_raw_accept" fcc-tls-raw-accept)
 (l/defcpp-model "raft_tls_raw_connect" fcc-tls-raw-connect)
+(l/defcpp-model "raft_tls_raw_connect_verified" fcc-tls-raw-connect-verified)
 (l/defcpp-model "raft_tls_raw_nosigpipe" fcc-tls-raw-nosigpipe)
 (l/defcpp-model "raft_tls_raw_handshake" fcc-tls-raw-handshake)
 (l/defcpp-model "raft_tls_raw_write" fcc-tls-raw-write)
@@ -382,6 +389,7 @@
    [:cert :string]
    [:key :string]
    [:ca :string]
+   [:verify-hostname [:maybe :bool]]
    [:drop-every [:maybe :i32]]
    [:duplicate-every [:maybe :i32]]
    [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
@@ -390,6 +398,8 @@
   [[:kind :keyword]
    [:wire PeerWireHandle]
    [:addresses [:map :i32 [:pair :string :i32]]]
+   [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
+   [:verify-hostname :bool]
    [:cert :string]
    [:key :string]
    [:ca :string]
@@ -627,6 +637,8 @@
 (l/defschema raft.tls/listen! [[port :i32]] :i32)
 
 (l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
+(l/defschema raft.transport/peer-address [[net FccNet] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/set-peer-address! [[net FccNet] [id :i32] [addr [:pair :string :i32]]] :nil)
 (l/defschema raft.transport/active-server-ctx [[net FccNet]] :i32)
 (l/defschema raft.transport/active-client-ctx [[net FccNet]] :i32)
 (l/defschema raft.transport/reload-tls! [[net FccNet] [cert :string] [key :string] [ca :string]] :bool)
@@ -713,6 +725,8 @@
 (l/defschema raft.protocol/read-index-ready? [[s FccState]] :bool)
 (l/defschema raft.protocol/confirm-read-index [[s FccState] [acks [:vec :i32]]] FccReadIdxRes)
 (l/defschema raft.ops/can-transfer-leadership? [[s FccState] [target :i32]] :bool)
+(l/defschema raft.ops/pick-transfer-target [[s FccState]] [:maybe :i32])
+(l/defschema raft.ops/graceful-handoff-step? [[role :keyword] [elapsed-ms :i64] [max-grace-ms :i64]] :bool)
 (l/defschema raft.ops/timeout-now-msg [[s FccState] [target :i32]] FccMsg)
 (l/defschema raft.ops/add-learner [[s FccState] [ls [:vec :i32]] [p :i32]] [:vec :i32])
 (l/defschema raft.ops/promote-learner [[s FccState] [ls [:vec :i32]] [p :i32]] FccPromoteRes)
@@ -763,8 +777,10 @@
 (l/defschema raft.http-obs/content-type-for-kind [[k :keyword]] :string)
 (l/defschema raft.http-obs/parse-http-request-line [[raw :string]] FccHttpLine)
 (l/defschema raft.http-obs/format-http-response [[st :i32] [reason :string] [ct :string] [body :string]] :string)
+(l/defschema raft.http-obs/render-http-response-with [[raw :string] [srv FccServer] [extra :string]] :string)
 (l/defschema raft.http-obs/render-http-response [[raw :string] [srv FccServer]] :string)
 (l/defschema raft.http-obs/start-http-server! [[port :i32]] FccHttpSrv)
+(l/defschema raft.http-obs/poll-http-server-with! [[hs FccHttpSrv] [srv FccServer] [extra :string]] :nat)
 (l/defschema raft.http-obs/poll-http-server! [[hs FccHttpSrv] [srv FccServer]] :nat)
 (l/defschema raft.http-obs/open-links [[hs FccHttpSrv]] [:vec :i32])
 (l/defschema raft.http-obs/close-http-server! [[hs FccHttpSrv]] :i32)
@@ -793,6 +809,7 @@
    [:key :string]
    [:ca :string]
    [:client-ca :string]
+   [:verify-hostname :bool]
    [:snapshot-threshold :i32]
    [:status-file :string]
    [:command-file :string]
@@ -834,6 +851,7 @@
 (l/defschema raft.cli/wait! [[node CliNode] [ms :i32]] :nil)
 (l/defschema raft.cli/stop! [[node CliNode]] :nil)
 (l/defschema raft.cli/stop? [[done :i32] [rounds :i32]] :bool)
+(l/defschema raft.cli/hand-off-before-stop! [[node CliNode] [max-grace-ms :i64]] :nil)
 (l/defschema raft.cli/run-node! [] :nil)
 
 ;; ===========================================================================
@@ -869,7 +887,7 @@
            (= (count (deref fcc-posix-fd-set)) 0)
            (> (deref fcc-posix-fsyncs) 0)
            (> (deref fcc-posix-dir-syncs) 0)
-           (= (deref fcc-looks) (if (= mode 6) 3 2))
+           (= (deref fcc-looks) (if (= mode 6) 4 3))
            (if (= mode 4) (= (deref fcc-reloads-cleared) 1) true)))))
 (l/defschema run-fcc-cli-mode! [[mode :i32]] :bool)
 
@@ -912,7 +930,7 @@
   (= (run-fcc-cli-mode! 4) true)
   {:effects #{:println :slurp :try :throw :uncaught}
    :proof
-   [(l/unfold run-fcc-cli-mode! cli/run-node! cli/step! rpc/poll-rpc-server! rpc/finish-waits! http-obs/poll-http-server!)
+   [(l/unfold run-fcc-cli-mode! cli/run-node! cli/step! rpc/poll-rpc-server! rpc/finish-waits! http-obs/poll-http-server! http-obs/poll-http-server-with!)
     (l/simp :only [l/state-loop-eval])
     l/decide-kernel]})
 

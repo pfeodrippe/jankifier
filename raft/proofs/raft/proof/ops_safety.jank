@@ -35,6 +35,8 @@
 
 (l/defschema raft.ops/next-index-64 [[idx :nat]] :nat)
 (l/defschema raft.ops/can-transfer-leadership? [[state RaftState] [target :i32]] :bool)
+(l/defschema raft.ops/pick-transfer-target [[state RaftState]] [:maybe :i32])
+(l/defschema raft.ops/graceful-handoff-step? [[role :keyword] [elapsed-ms :i64] [max-grace-ms :i64]] :bool)
 (l/defschema raft.ops/timeout-now-msg [[leader RaftState] [target :i32]] Message)
 (l/defschema raft.ops/timeout-now-accepted? [[state RaftState] [msg Message]] :bool)
 (l/defschema raft.ops/handle-timeout-now [[state RaftState] [msg Message]] RaftState)
@@ -216,3 +218,62 @@
 (l/defsearch search-timeout-nonmember-fixed
   (timeout-nonmember-claim ops/handle-timeout-now)
   {:in {t [0 1 2]}})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 6: Graceful SIGTERM leadership handoff target selection & termination
+;; ---------------------------------------------------------------------------
+
+(l/deflemma find-in-peers-satisfies
+  [[state RaftState] [peers [:vec :i32]] [target :i32]]
+  (l/given [hfind (= (first (filter (fn [p] (ops/can-transfer-leadership? state p)) peers)) (l/some-val target))]
+    (= (ops/can-transfer-leadership? state target) true))
+  {:proof [(l/induction peers :ih ih
+             [] [(l/simp :at hfind)]
+             [x & xs]
+             [(l/if [ok (= (ops/can-transfer-leadership? state x) true)]
+                [(l/simp [ok] :at hfind) (l/rw [(<- hfind)]) (l/exact ok)]
+                [(l/simp [ok] :at [hfind ih]) (l/exact (ih hfind))])])]})
+
+(l/defthm pick-transfer-target-is-always-eligible
+  "Whenever `pick-transfer-target` returns a peer `target`, that peer satisfies
+  `can-transfer-leadership?` (leader role, `target != self`, member, caught up to last-index).
+  A non-leader never picks a transfer target."
+  [[state RaftState] [target :i32]]
+  (and (l/=> (= (ops/pick-transfer-target state) (l/some-val target))
+             (= (ops/can-transfer-leadership? state target) true))
+       (l/=> (not= (:role state) :leader)
+             (= (ops/pick-transfer-target state) l/none-val)))
+  {:proof [(l/refine
+             [(by (l/intro hpick)
+                  (l/unfold ops/pick-transfer-target :at hpick)
+                  (l/exact (find-in-peers-satisfies state (:peers state) target hpick)))
+              (by (l/intro hnl)
+                  (l/unfold ops/pick-transfer-target)
+                  (l/simp [ops/can-transfer-leadership? hnl]))])]} )
+
+(l/defthm graceful-handoff-terminates
+  "A stopping node only continues its graceful handoff loop while still `:leader` AND strictly
+  within `max-grace-ms` (stops immediately on stepping down OR once `elapsed-ms >= max-grace-ms`)."
+  [[role :keyword] [elapsed-ms :i64] [max-grace-ms :i64]]
+  (and (l/=> (not= role :leader)
+             (= (ops/graceful-handoff-step? role elapsed-ms max-grace-ms) false))
+       (l/=> (<= max-grace-ms elapsed-ms)
+             (= (ops/graceful-handoff-step? role elapsed-ms max-grace-ms) false))
+       (l/=> (and (= role :leader) (< elapsed-ms max-grace-ms))
+             (= (ops/graceful-handoff-step? role elapsed-ms max-grace-ms) true)))
+  {:proof [(l/refine
+             [(by (l/intro h) (l/simp [ops/graceful-handoff-step? h]))
+              (by (l/intro h) (l/simp [ops/graceful-handoff-step?]) l/omega)
+              (by (l/intro h) (l/simp [ops/graceful-handoff-step? (And/left h) (And/right h)]))])]} )
+
+(l/defmutant pick-transfer-target-ignores-eligibility
+  "Returning the first peer unconditionally lets a non-leader or lagging peer be selected."
+  ops/pick-transfer-target
+  {(filter (fn [p] (can-transfer-leadership? state p)) (:peers state)) (:peers state)}
+  {:noticed-by [pick-transfer-target-is-always-eligible]})
+
+(l/defmutant graceful-handoff-ignores-timeout
+  "Ignoring `max-grace-ms` would hang shutdown forever if peers are unreachable."
+  ops/graceful-handoff-step?
+  {(< elapsed-ms max-grace-ms) true}
+  {:noticed-by [graceful-handoff-terminates]})
