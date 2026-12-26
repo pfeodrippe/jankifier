@@ -9,14 +9,18 @@
   and all nodes' applications the same one.
 
   a-node-waits-for-each-link: an application that waits on raft.transport/open-links misses
-  no other node that says something, on plain links and on encrypted ones."
+  no other node that says something, on plain links and on encrypted ones.
+
+  a-node-waits-for-each-client: the same for raft.rpc/open-links and those who ask it."
   (:require [jank2lean :as l :refer [<- by ?_]]
             [raft.core :as core]
             [raft.guests :as guests]
+            [raft.links :as links]
+            [raft.rpc :as rpc]
             [raft.server :as server]
             [raft.tls :as tls]
             [raft.transport :as transport]
-            [raft.proof.link-schemas :as link-schemas]
+            [raft.proof.link-schemas :as link-schemas :refer [TlsCtxPair]]
             [raft.proof.logmatch-safety :as lm]
             [raft.proof.model :refer [Entry RaftState]]
             [raft.proof.node-safety :as ns]
@@ -24,6 +28,7 @@
             [lean.iff :as Iff]
             [lean.int32 :as Int32]
             [lean.list :as List]
+            [lean.option :as Option]
             [lean.core :refer [Int if-fails if-holds rfl]]))
 
 (l/defschema raft.server/behind? [[server Server] [index :i64]] :bool)
@@ -139,6 +144,24 @@
   {:proof [(l/then (l/rcases over-tcp [is is])
                    (l/simp [transport/open-links guests/open-doors guests/room? link-schemas/the-sockets-of-links is]))]})
 
+;; What rpc/open-links reads of the port for clients.
+(l/defstruct-model ClientPort
+  [[:listener :i32]
+   [:tls [:maybe [:atom TlsCtxPair]]]
+   [:clients [:atom [:vec :i32]]]])
+(l/defschema rpc/open-links [[port ClientPort]] [:vec :i32])
+
+(l/defthm a-node-waits-for-each-client
+  "The descriptor on which clients come in, if one more may, and the socket of each client's
+  link, plain or encrypted."
+  [[w :world] [port ClientPort] [fd :i32]]
+  (l/iff (l/in? fd (l/result w (rpc/open-links port)))
+         (or (and (= fd (:listener port)) (= (l/result w (guests/room? (l/int fd))) true))
+             (l/exists [link :in (l/deref-in w (:clients port))]
+               (= (if (= (:tls port) nil) link (l/result w (tls/socket link))) fd))))
+  {:proof [(l/then (l/rcases (Option/nothing-or-something (:tls port)) [is [them is]])
+                   (l/simp [rpc/open-links links/sockets guests/open-doors guests/room? link-schemas/the-sockets-of-links is]))]})
+
 (l/defmutant never-behind
   "A node that forgot entries which the application lacks gives it the later ones."
   server/behind?
@@ -163,3 +186,9 @@
   transport/open-links
   {(if (= (:kind net) :tls) (tls/sockets links) links) links}
   {:noticed-by [a-node-waits-for-each-link]})
+
+(l/defmutant clients-are-heard-only-now-and-then
+  "The node doesn't wait for its clients, and hears them only when it looks anyway."
+  rpc/open-links
+  {(links/sockets (:tls rpc-srv) (deref (:clients rpc-srv))) []}
+  {:noticed-by [a-node-waits-for-each-client]})

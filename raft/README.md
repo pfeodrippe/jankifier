@@ -16,7 +16,8 @@ Every function of `src/raft` is reached by at least one proof (the suite fails o
   - Non-blocking TCP and mutual TLS (OpenSSL) peer transport with cluster auth tokens, 2 MiB frame bounds, and reconnect backoff.
   - Zero-downtime mTLS certificate hot-reload via `SIGHUP` (`raft.transport/reload-tls!`): validates both replacement `SSL_CTX` handles before swapping and preserves live contexts untouched on bad/missing PEM files.
   - Non-blocking sockets: a node waits in one `poll` for its peers and its clients, and wakes up when one says something.
-- **Client/Admin Binary RPC (`raft.rpc`):**
+- **Client/Admin Binary RPC (`raft.rpc`, over `raft.links`):**
+  - Plain links, or encrypted ones on which both sides show a certificate.
   - Binary TLV RPC server (`:kv-put`, `:kv-get`, `:read-index`, `:add-peer`, `:remove-peer`, `:add-learner`, `:promote-learner`, `:transfer-leadership`, `:status`).
   - Structured `{:ok false :error :not-leader :leader-hint <id> :term <t>}` replies with bounded auto-redirecting client (`raft.rpc/rpc-call-with-redirect!`).
   - Proposal backpressure (`:overloaded`).
@@ -51,12 +52,15 @@ RAFT_TOKEN="cluster-shared-secret" \
 RAFT_TLS_CERT="/etc/raft/tls/node.crt" \
 RAFT_TLS_KEY="/etc/raft/tls/node.key" \
 RAFT_TLS_CA="/etc/raft/tls/ca.crt" \
+RAFT_TLS_CLIENT_CA="/etc/raft/tls/clients-ca.crt" \
 RAFT_SNAPSHOT_THRESHOLD=512 \
 RAFT_ELECTION_TIMEOUT_MS=1000 \
   lein run
 ```
 
 `lein compile` makes a program of its own, `target/raft`, that takes the same variables.
+
+With the certificates, the links between nodes and those to clients (`RAFT_CLIENT_PORT`) are encrypted, and everybody has to show a certificate. Give nodes and clients an authority each: without `RAFT_TLS_CLIENT_CA`, clients show one that `RAFT_TLS_CA` signed, and then a client can pass for a node. A name in a certificate isn't compared with the host. The HTTP port (`/metrics` and the like) is never encrypted.
 
 ### Operational Endpoints & Signals
 
@@ -81,6 +85,12 @@ RAFT_ELECTION_TIMEOUT_MS=1000 \
   rpc-addrs 1
   {:op :kv-put :cmd (sm/encode-put 1 42) :client-id 1001 :request-id 1}
   6 4000)
+
+;; When the nodes have certificates, the client needs its own, and who signed those of the nodes:
+(require '[raft.links :as links])
+(def certificates
+  (links/certificates! {:cert "client.crt" :key "client.key" :ca "nodes-ca.crt"}))
+(rpc/rpc-call-with-redirect! certificates rpc-addrs 1 {:op :status} 6 4000)
 ```
 
 What a reply means:
@@ -90,6 +100,7 @@ What a reply means:
 | `:ok true` | A write is committed by a majority. A `:read-index` was confirmed by a majority: any node that has applied up to that index gives a linearizable read. |
 | `:error :not-leader` | Nothing was done; `:leader-hint` says who to ask. |
 | `:error :overloaded` | Nothing was done: too many writes wait for their majority. |
+| `:error :connect-failed` | Nothing was done: the request didn't go out whole. |
 | `:error :unknown-outcome` | The leader was deposed first. The write may still be applied. |
 | `:error :timeout` | No majority answered within 5 s. The write may still be applied. |
 

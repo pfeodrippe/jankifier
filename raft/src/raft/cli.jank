@@ -16,6 +16,8 @@
     RAFT_TLS_CERT           (optional mTLS certificate PEM path; reloadable via SIGHUP)
     RAFT_TLS_KEY            (optional mTLS private key PEM path; reloadable via SIGHUP)
     RAFT_TLS_CA             (optional mTLS CA bundle PEM path; reloadable via SIGHUP)
+    RAFT_TLS_CLIENT_CA      (optional CA of the certificates of clients; RAFT_TLS_CA if left out,
+                             and then a client can pass for a node)
     RAFT_SNAPSHOT_THRESHOLD (optional auto-compaction log length threshold, default 512)"
   (:require [clojure.string :as str]
             [raft.cluster :as cluster]
@@ -28,6 +30,7 @@
             [raft.rpc :as rpc]
             [raft.http-obs :as http-obs]
             [raft.metrics :as metrics]
+            [raft.links :as links]
             [raft.tcp :as tcp]))
 
 (cpp/raw "#include <cstdlib>
@@ -138,10 +141,11 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
   nil)
 
 (defn maybe-start-rpc!
-  "Start the binary client RPC server iff `port > 0`, else return `nil`."
-  [port]
+  "Start the binary client RPC server iff `port > 0`, else return `nil`. With `files`, the
+  certificates of raft.links, its links are encrypted."
+  [port files]
   (if (> port 0)
-    (rpc/start-rpc-server! port)
+    (rpc/start-rpc-server! port (links/certificates! files))
     nil))
 
 (defn maybe-start-http!
@@ -164,7 +168,8 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
         token (env-str "RAFT_TOKEN" "")
         cert (env-str "RAFT_TLS_CERT" "")
         key (env-str "RAFT_TLS_KEY" "")
-        ca (env-str "RAFT_TLS_CA" "")]
+        ca (env-str "RAFT_TLS_CA" "")
+        client-ca (env-str "RAFT_TLS_CLIENT_CA" ca)]
     (when-not (valid-node-config? id peers)
       (throw (ex-info "RAFT_NODE_ID must be positive and present in RAFT_PEERS" {:id id :peers peers})))
     (when-not (every? (fn [[_ [_ port]]] (valid-port? port)) addresses)
@@ -187,9 +192,17 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
      :cert cert
      :key key
      :ca ca
+     :client-ca client-ca
      :snapshot-threshold (read-string (env-str "RAFT_SNAPSHOT_THRESHOLD" "512"))
      :status-file (env-str "RAFT_STATUS_FILE" (str "/tmp/raft-cli-" id ".status"))
      :command-file (env-str "RAFT_CMD_FILE" "")}))
+
+(defn client-files
+  "The certificates for links to clients: those that they show are signed by RAFT_TLS_CLIENT_CA,
+  or by the same authority as those of the nodes without it. Nil when links aren't encrypted."
+  [settings]
+  (when (:tls? settings)
+    {:cert (:cert settings) :key (:key settings) :ca (:client-ca settings)}))
 
 (defn start!
   "The node of `settings`, which goes on where it stopped."
@@ -210,7 +223,7 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
      :server (server/new-server id peers net {:store store
                                               :election-timeout (:election-timeout settings)})
      :rpc (rpc/new-rpc-state {:max-pending 1024})
-     :rpc-server (maybe-start-rpc! (:client-port settings))
+     :rpc-server (maybe-start-rpc! (:client-port settings) (client-files settings))
      :http-server (maybe-start-http! (:http-port settings))
      :noop-term (atom 0)
      :submitted (atom false)
@@ -221,10 +234,15 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
 (defn reload-certificates!
   "Take the certificates anew after a SIGHUP."
   [node]
-  (let [{:keys [id tls? cert key ca]} (:settings node)]
+  (let [{:keys [settings net rpc-server]} node
+        {:keys [id tls? cert key ca]} settings]
     (when (and tls? (pos? (cpp/raft_reload_requested)))
       (cpp/raft_clear_reload_flag)
-      (metrics/log-event! :info id :tls-reload {:ok (transport/reload-tls! (:net node) cert key ca)}))
+      (metrics/log-event! :info id :tls-reload
+                          {:ok (transport/reload-tls! net cert key ca)
+                           :clients (if (some? rpc-server)
+                                      (links/reload-certificates! (:tls rpc-server) (client-files settings))
+                                      true)}))
     nil))
 
 (defn handle-messages!

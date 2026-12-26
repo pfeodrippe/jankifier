@@ -8,14 +8,10 @@
             [raft.guests :as guests]
             [raft.proof.bytes :as bytes]
             [raft.proof.guests :as guest-proofs]
-            [raft.proof.link-schemas]
-            [raft.proof.peer-links :as peer-links :refer [clock moments takes wire]]
+            [raft.proof.link-schemas :refer [TlsLink]]
+            [raft.proof.peer-links :as peer-links :refer [clock closed moments takes wire]]
             [raft.tcp :as tcp]
             [raft.tls :as tls]))
-
-(l/defstruct-model TlsLink
-  [[:server :bool] [:handshaken :bool] [:peer-verified :bool]
-   [:nosigpipe :bool] [:failed :bool] [:in :string] [:out :string] [:since :i64]])
 
 ;; What OpenSSL says about a handshake: 1 when it is done, 0 when it goes on, or an error.
 (def handshake-says (atom 0))
@@ -48,7 +44,9 @@
     n))
 (l/defschema write-model [[ssl :i32] [data :string] [off :i32] [len :i32]] :i32)
 
-(defn close-model [ssl] 0)
+(defn close-model [ssl]
+  (swap! closed conj ssl)
+  0)
 (l/defschema close-model [[ssl :i32]] :i32)
 
 (l/defcpp-model "raft_tls_raw_connect" connect-model)
@@ -60,29 +58,6 @@
 (l/defcpp-model "raft_tls_raw_read_status" peer-links/recv-status-model)
 (l/defcpp-model "raft_tls_raw_close" close-model)
 
-(l/defschema raft.tls/tls-conns [] [:map :i32 [:maybe TlsLink]])
-(l/defschema raft.tls/tls-max-frame-bytes [] :i32)
-(l/defschema raft.tls/can-app-io?
-  [[handshaken :bool] [peer-verified :bool] [nosigpipe :bool] [failed :bool] [closed :bool]] :bool)
-(l/defschema raft.tls/should-free-ssl? [[in-table :bool] [closed :bool]] :bool)
-(l/defschema raft.tls/can-drain-buffered?
-  [[handshaken :bool] [peer-verified :bool] [closed :bool] [buf-len :i32] [header-len :i32] [max-frame :i32]] :bool)
-(l/defschema raft.tls/can-queue-out?
-  [[failed :bool] [closed :bool] [out-len :i32] [frame-len :i32] [max-frame :i32]] :bool)
-(l/defschema raft.tls/peek-header-len [[buf :string]] :i64)
-(l/defschema raft.tls/keep-new! [[ssl :i32] [server? :bool]] :nil)
-(l/defschema raft.tls/connect! [[ctx :i32] [host :string] [port :i32]] :i32)
-(l/defschema raft.tls/accept! [[lfd :i32] [ctx :i32]] :i32)
-(l/defschema raft.tls/let-in! [[listener :i32] [ctx :i32]] [:vec :i32])
-(l/defschema raft.tls/flush-out! [[ssl :i32] [c TlsLink] [now :i64]] :nil)
-(l/defschema raft.tls/queue-frame! [[ssl :i32] [c TlsLink] [data :string]] :nil)
-(l/defschema raft.tls/flush! [[ssl :i32]] :nil)
-(l/defschema raft.tls/send! [[ssl :i32] [data :string]] :i32)
-(l/defschema raft.tls/poll! [[ssl :i32]] :string)
-(l/defschema raft.tls/failed? [[ssl :i32]] :bool)
-(l/defschema raft.tls/up? [[ssl :i32]] :bool)
-(l/defschema raft.tls/close! [[ssl :i32]] :i32)
-
 (defn linked!
   "A new link at time 0, that this node opened, or that somebody else did."
   [opened?]
@@ -91,6 +66,7 @@
   (reset! takes [])
   (reset! clock 0)
   (reset! wire "")
+  (reset! closed [])
   (if opened? (tls/connect! 1 "peer" 9001) (tls/accept! 5 1)))
 (l/defschema linked! [[opened? :bool]] :i32)
 
@@ -192,6 +168,67 @@
   (l/forall [now :in (moments)]
     (= (idle-then-slow? now) false))
   {:proof [l/decide-kernel]})
+
+;; ---------------------------------------------------------------------------
+;; Somebody who asked something: the answer is posted, and the link closed once it is sent
+;; ---------------------------------------------------------------------------
+
+(defn answered!
+  "The answer to a client that reads `a` bytes of it at once."
+  [a]
+  (linked! false)
+  (poll-at! 0 1 [])
+  (reset! takes [a 0 0])
+  (tls/send! 7 "answer")
+  (tls/close-when-sent! 7))
+(l/defschema answered! [[a :i32]] :nil)
+
+(defn later!
+  "The next look at those who are leaving, at `now`, when the client reads `sends`."
+  [now sends]
+  (reset! clock now)
+  (reset! takes sends)
+  (tls/close-sent!))
+(l/defschema later! [[now :i64] [sends [:vec :i32]]] :nil)
+
+(defn read-slowly
+  "What a client gets that reads `a`, `b` and then all bytes, and how often its link was closed
+  before its last read and after it."
+  [a b]
+  (answered! a)
+  (later! 1500 [b 0])
+  (let [before (count (deref closed))]
+    (later! 3000 [99 0])
+    (later! 3001 [99 0])
+    [(deref wire) (str before (count (deref closed)))]))
+(l/defschema read-slowly [[a :i32] [b :i32]] [:vec :string])
+
+(l/defthm an-encrypted-answer-arrives-in-full-and-then-the-link-is-closed
+  "Once, as on a plain link."
+  []
+  (l/forall [a :in [0 1 4 9] b :in [1 3 5]]
+    (= (read-slowly a b)
+       [(str (bytes/four-bytes 0 0 0 6) "answer") (if (< (+ a b) 10) "01" "11")]))
+  {:proof [l/decide-kernel]})
+
+(defn never-reads
+  "How often the link of a client that reads nothing was closed at `now`."
+  [now]
+  (answered! 0)
+  (later! now [0])
+  (count (deref closed)))
+(l/defschema never-reads [[now :i64]] :nat)
+
+(l/defthm a-client-that-reads-nothing-of-it-is-closed-after-two-seconds []
+  (l/forall [now :in (moments)]
+    (= (never-reads now) (if (< 2000 now) 1 0)))
+  {:proof [l/decide-kernel]})
+
+(l/defmutant an-encrypted-answer-that-is-cut
+  "The link was closed at once, with what the client hadn't read yet."
+  tls/close-when-sent!
+  {(or (failed? ssl) (not (unsent? ssl))) true}
+  {:noticed-by [an-encrypted-answer-arrives-in-full-and-then-the-link-is-closed]})
 
 (l/defmutant a-handshake-without-an-end
   "How it was: a handshake that goes on is waited for, however long."

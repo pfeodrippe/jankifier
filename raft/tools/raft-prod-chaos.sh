@@ -142,19 +142,22 @@ done
 
 cat > "$DIR/rpc_client.jank" <<'EOF'
 (ns prod-chaos-client
-  (:require [raft.rpc :as rpc]
+  (:require [raft.links :as links]
+            [raft.rpc :as rpc]
             [raft.sm :as sm]
             [raft.cli :as cli]))
 
 (let [start-id (read-string (cli/env-str "CLIENT_START_ID" "1"))
       ops (read-string (cli/env-str "CLIENT_OPS" "[[1 111 101 1]]"))
+      dir (cli/env-str "CHAOS_CERT_DIR" "")
+      tls (links/certificates! {:cert (str dir "/v1.crt") :key (str dir "/v1.key") :ca (str dir "/ca.crt")})
       rpc-addrs {1 ["127.0.0.1" 9711]
                  2 ["127.0.0.1" 9712]
                  3 ["127.0.0.1" 9713]}
       results (mapv (fn [[k v cid rid]]
                       (let [req {:op :kv-put :cmd (sm/encode-put k v) :client-id cid :request-id rid}
-                            r1 (rpc/rpc-call-with-redirect! rpc-addrs start-id req 6 8000)
-                            r2 (rpc/rpc-call-with-redirect! rpc-addrs start-id req 6 8000)]
+                            r1 (rpc/rpc-call-with-redirect! tls rpc-addrs start-id req 6 8000)
+                            r2 (rpc/rpc-call-with-redirect! tls rpc-addrs start-id req 6 8000)]
                         {:ok (and (:ok r1) (:ok r2) (= (:value r1) (:value r2)))
                          :r1 r1 :r2 r2}))
                     ops)
@@ -225,7 +228,7 @@ mv "$DIR/node-certs/node-$LEADER1.key.tmp" "$DIR/node-certs/node-$LEADER1.key"
 kill -HUP "$(node_pid "$LEADER1")"
 RELOAD_OK=0
 for _ in $(seq 1 20); do
-  if grep -q '"event":"tls-reload","fields":"{:ok true}"' "$DIR/node-$LEADER1.log" 2>/dev/null; then
+  if grep -q '"event":"tls-reload","fields":"{:ok true, :clients true}"' "$DIR/node-$LEADER1.log" 2>/dev/null; then
     RELOAD_OK=1
     break
   fi
@@ -241,7 +244,7 @@ echo "[prod-chaos] live SIGHUP mTLS cert hot-reload verified on running raft.cli
 # Pick a FOLLOWER id as starting point for client RPC NotLeader redirect test!
 FOLLOWER1=$(( (LEADER1 % 3) + 1 ))
 echo "[prod-chaos] sending client RPC writes starting at FOLLOWER node-$FOLLOWER1 (testing NotLeader redirect + dedup)..."
-CLIENT_START_ID="$FOLLOWER1" CLIENT_OPS="[[1 111 101 1] [2 222 101 2]]" \
+CHAOS_CERT_DIR="$DIR/certs" CLIENT_START_ID="$FOLLOWER1" CLIENT_OPS="[[1 111 101 1] [2 222 101 2]]" \
   lein prove "$DIR/rpc_client.jank" > "$DIR/client1.log" 2>&1 || true
 grep -q "client-rpc-ok: true" "$DIR/client1.log" || { echo "[prod-chaos] ERROR: client1 failed"; cat "$DIR/client1.log"; exit 1; }
 
@@ -287,7 +290,7 @@ for id in 1 2 3; do
   if [ "$id" != "$LEADER1" ] && [ "$id" != "$LEADER2" ]; then SURV_FOLLOWER="$id"; fi
 done
 echo "[prod-chaos] sending post-failover client write put(1,333) via surviving follower node-$SURV_FOLLOWER..."
-CLIENT_START_ID="$SURV_FOLLOWER" CLIENT_OPS="[[1 333 101 3]]" \
+CHAOS_CERT_DIR="$DIR/certs" CLIENT_START_ID="$SURV_FOLLOWER" CLIENT_OPS="[[1 333 101 3]]" \
   lein prove "$DIR/rpc_client.jank" > "$DIR/client3.log" 2>&1 || true
 grep -q "client-rpc-ok: true" "$DIR/client3.log" || { echo "[prod-chaos] ERROR: client3 failed"; cat "$DIR/client3.log"; exit 1; }
 
