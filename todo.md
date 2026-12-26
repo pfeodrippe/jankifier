@@ -19,8 +19,10 @@
     - [ ] finish current optimizations
       - [ ] current refactor
       - [ ] simulation
-      - [ ] specular
-      - [ ] determinismo
+      - [ ] specular run
+      - [ ] determinismo run
+    - [ ] what about proved performance ?
+      - [ ] do we need lower level modelling (e.g. assembly) ?
     - [ ] check it myself
     - [ ] we ask for it to be proved, but how to guarantee that we are verifying with the right theorems ? how the user can write itself non-negotiable theorems (to be proved or disproved) that are writable in a manner that really shows that what's being tested is what's being tested, e.g. something like "the system under these and that conditions, assuming whatever, respects snapshot isolated consistency for YYYY", and are not only vacuous or misleading ? in the same vein, how can we mechanically enforce that refinements are really proved and the human are not being vacuous/misleading?
       - kind of PDD (Proof-driven design) ?
