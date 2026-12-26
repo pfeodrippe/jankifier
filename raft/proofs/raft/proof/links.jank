@@ -1,0 +1,323 @@
+(ns raft.proof.links
+  "Proofs about raft.links, the links to those who ask something. They are plain or encrypted,
+  and both kinds do the same: each frame goes out and comes in whole, once and in order. On an
+  encrypted one nobody is heard, or told anything, before their certificate was checked."
+  (:require [jank2lean :as l :refer [by ?_]]
+            [lean.option :as Option]
+            [raft.guests :as guests]
+            [raft.links :as links]
+            [raft.proof.bytes :as bytes]
+            [raft.proof.guests :as guest-proofs]
+            [raft.proof.link-schemas :as link-schemas]
+            [raft.proof.peer-links :as plain :refer [arrives clock takes waited wire]]
+            [raft.proof.tls-links :as encrypted :refer [TlsLink]]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]))
+
+(l/defstruct-model TlsCtxPair [[:server-ctx :i32] [:client-ctx :i32]])
+(l/defstruct-model CertificateFiles [[:cert :string] [:key :string] [:ca :string]])
+
+;; OpenSSL's contexts, which hold certificates: what it says about the files, for a server and
+;; for a client, and how many contexts there are.
+(def server-files-are (atom 1))
+(l/defschema server-files-are [] :i32)
+(def client-files-are (atom 1))
+(l/defschema client-files-are [] :i32)
+(def contexts (atom 0))
+(l/defschema contexts [] :i64)
+
+(defn server-ctx-model [cert key ca]
+  (let [answer (deref server-files-are)]
+    (when (> answer 0) (swap! contexts inc))
+    answer))
+(l/defschema server-ctx-model [[cert :string] [key :string] [ca :string]] :i32)
+
+(defn client-ctx-model [cert key ca]
+  (let [answer (deref client-files-are)]
+    (when (> answer 0) (swap! contexts inc))
+    answer))
+(l/defschema client-ctx-model [[cert :string] [key :string] [ca :string]] :i32)
+
+(defn free-ctx-model [ctx]
+  (swap! contexts dec)
+  0)
+(l/defschema free-ctx-model [[ctx :i32]] :i32)
+
+(l/defcpp-model "raft_tls_server_ctx" server-ctx-model)
+(l/defcpp-model "raft_tls_client_ctx" client-ctx-model)
+(l/defcpp-model "raft_tls_raw_free_ctx" free-ctx-model)
+
+(l/defschema raft.tls/server-ctx [[cert :string] [key :string] [ca :string]] :i32)
+(l/defschema raft.tls/client-ctx [[cert :string] [key :string] [ca :string]] :i32)
+(l/defschema raft.tls/should-free-ctx? [[ctx :i32]] :bool)
+(l/defschema raft.tls/free-ctx! [[ctx :i32]] :i32)
+(l/defschema raft.tls/unsent? [[ssl :i32]] :bool)
+(l/defschema raft.tcp/unsent? [[fd :i32]] :bool)
+(l/defstruct-model Received [[:buf :string] [:eof :bool] [:overflow :bool]])
+(l/defschema raft.tcp/peek-header-len [[buf :string]] :i64)
+(l/defschema raft.tcp/has-complete-frame? [[maxf :i32] [blen :i32] [hlen :i32]] :bool)
+(l/defschema raft.tcp/extract-action [[maxf :i32] [blen :i32] [hlen :i32] [eof :bool]] :i32)
+(l/defschema raft.tcp/recv! [[fd :i32]] :string)
+
+(l/defschema links/certificates! [[files [:maybe CertificateFiles]]] [:maybe [:atom TlsCtxPair]])
+(l/defschema links/forget-certificates! [[tls [:maybe [:atom TlsCtxPair]]]] :nil)
+(l/defschema links/let-in! [[tls [:maybe [:atom TlsCtxPair]]] [listener :i32]] [:vec :i32])
+(l/defschema links/dial! [[tls [:maybe [:atom TlsCtxPair]]] [host :string] [port :i32]] :i32)
+(l/defschema links/next-frame! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :string)
+(l/defschema links/post! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32] [frame :string]] :i32)
+(l/defschema links/failed? [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :bool)
+(l/defschema links/gone? [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :bool)
+(l/defschema links/close! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32]] :nil)
+(l/defschema links/sockets [[tls [:maybe [:atom TlsCtxPair]]] [links [:vec :i32]]] [:vec :i32])
+(l/defschema links/wait! [[tls [:maybe [:atom TlsCtxPair]]] [link :i32] [ms :i64]] :nil)
+
+;; ---------------------------------------------------------------------------
+;; Certificates
+;; ---------------------------------------------------------------------------
+
+(l/deflemma just-stored
+  [[links [:map :i32 [:maybe TlsLink]]] [link :i32] [c [:maybe TlsLink]] [other [:maybe TlsLink]]]
+  (= (get (assoc links link c) link other) c)
+  {:proof [(l/induction links :ih ih
+             [] (l/simp [get assoc])
+             [entry & more]
+             [(l/obtain [k v] := entry)
+              (l/unfold assoc)
+              (l/if [here (= k link)]
+                [(l/simp [here get])]
+                [(l/simp [here get]) (l/exact ih)])])]})
+
+(l/defthm nobody-is-heard-before-their-certificate-is-checked
+  "While OpenSSL doesn't say that a handshake is done, and the other side's certificate right,
+  nothing comes from the link, and nothing goes out on it."
+  [[w :world] [tls [:atom TlsCtxPair]] [link :i32] [c TlsLink]]
+  (l/given [there (= (get (l/deref-in w tls/tls-conns) link) (l/some-val c))
+            before (= (:handshaken c) false)
+            not-done (not= (l/deref-in w encrypted/handshake-says) 1)]
+    (and (= (l/result w (links/next-frame! (l/some-val tls) link)) "")
+         (= (l/deref-in (l/after w (links/next-frame! (l/some-val tls) link)) wire) (l/deref-in w wire))))
+  {:proof [(l/if [failed (= (:failed c) true)]
+             [(l/simp [links/next-frame! tls/poll! there before failed])]
+             [(l/if [goes-on (= (l/deref-in w encrypted/handshake-says) 0)]
+                [(l/simp [links/next-frame! tls/poll! there before failed goes-on encrypted/handshake-model
+                          guest-proofs/the-time-changes-nothing])]
+                [(l/simp [links/next-frame! tls/poll! there before failed not-done goes-on encrypted/handshake-model
+                          guest-proofs/the-time-changes-nothing])])])]})
+
+(l/defthm who-has-no-right-certificate-is-hung-up-on
+  "OpenSSL refused the certificate, or there was none."
+  [[w :world] [tls [:atom TlsCtxPair]] [link :i32] [c TlsLink]]
+  (l/given [there (= (get (l/deref-in w tls/tls-conns) link) (l/some-val c))
+            before (= (:handshaken c) false)
+            refused (< (l/deref-in w encrypted/handshake-says) 0)]
+    (= (l/result (l/after w (links/next-frame! (l/some-val tls) link)) (links/gone? (l/some-val tls) link)) true))
+  {:proof [(l/have not-done (not= (l/deref-in w encrypted/handshake-says) 1) := (fn [is] (by (l/simp [is] :at refused))))
+           (l/have over (not= (l/deref-in w encrypted/handshake-says) 0) := (fn [is] (by (l/simp [is] :at refused))))
+           (l/if [failed (= (:failed c) true)]
+             [(l/simp [links/next-frame! links/gone? links/failed? tls/failed? tls/poll! there before failed])]
+             [(l/simp [links/next-frame! links/gone? links/failed? tls/failed? tls/poll! there before failed not-done over just-stored
+                       encrypted/handshake-model guest-proofs/the-time-changes-nothing])])]})
+
+(defmacro try-files
+  "Run links/certificates!, where `facts` say which of the files can be used."
+  [& facts]
+  `(l/simp [links/certificates! tls/server-ctx tls/client-ctx server-ctx-model client-ctx-model
+            tls/free-ctx! tls/should-free-ctx? free-ctx-model ~@facts]))
+
+(l/defthm certificates-that-cant-be-used-leave-nothing
+  "Either there are two contexts more, or it throws, and there are as many as before."
+  [[w :world] [files CertificateFiles]]
+  (= (l/deref-in (l/after w (links/certificates! (l/some-val files))) contexts)
+     (if (l/returns? w (links/certificates! (l/some-val files)))
+       (inc (inc (l/deref-in w contexts)))
+       (l/deref-in w contexts)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [server (< 0 (l/deref-in w server-files-are))]
+             [(l/if [client (< 0 (l/deref-in w client-files-are))]
+                [(try-files server client)]
+                [(try-files server client)])]
+             [(l/if [client (< 0 (l/deref-in w client-files-are))]
+                [(try-files server client)]
+                [(try-files server client)])])]})
+
+(l/defthm forgotten-certificates-are-freed-once
+  "Forgetting them frees both contexts, and doing it once more changes nothing."
+  [[w :world] [tls [:atom TlsCtxPair]]]
+  (l/given [there (l/in-world? w tls)
+            server (< 0 (:server-ctx (l/deref-in w tls)))
+            client (< 0 (:client-ctx (l/deref-in w tls)))]
+    (and (= (l/deref-in (l/after w (links/forget-certificates! (l/some-val tls))) contexts) (dec (dec (l/deref-in w contexts))))
+         (= (l/after (l/after w (links/forget-certificates! (l/some-val tls))) (links/forget-certificates! (l/some-val tls)))
+            (l/after w (links/forget-certificates! (l/some-val tls))))))
+  {:proof [(l/simp [there] :at [server client])
+           (l/simp [links/forget-certificates! tls/free-ctx! tls/should-free-ctx? free-ctx-model there server client])]})
+
+;; ---------------------------------------------------------------------------
+;; What both kinds do
+;; ---------------------------------------------------------------------------
+
+(defn certificates
+  "None for plain links, or some that can be used."
+  [encrypted?]
+  (when encrypted? (atom {:server-ctx 1 :client-ctx 2})))
+(l/defschema certificates [[encrypted? :bool]] [:maybe [:atom TlsCtxPair]])
+
+(defn dialed!
+  "A new link at time 0, to a machine that hasn't answered."
+  [tls]
+  (links/close! tls 7)
+  (reset! plain/dial-says 0)
+  (reset! encrypted/handshake-says 0)
+  (reset! plain/broken? false)
+  (reset! takes [])
+  (reset! arrives [])
+  (reset! clock 0)
+  (reset! wire "")
+  (links/dial! tls "peer" 9001))
+(l/defschema dialed! [[tls [:maybe [:atom TlsCtxPair]]]] :i32)
+
+(defn go-on-at!
+  "Go on with the link at `now`, when it is up and the socket takes `sends`, a call each."
+  [tls now sends]
+  (reset! clock now)
+  (reset! plain/dial-says 1)
+  (reset! encrypted/handshake-says 1)
+  (reset! takes sends)
+  (links/next-frame! tls 7))
+(l/defschema go-on-at! [[tls [:maybe [:atom TlsCtxPair]]] [now :i64] [sends [:vec :i32]]] :string)
+
+(defn wire-after-cuts
+  "Two frames posted before the link is up, then taken as the system likes."
+  [encrypted? a b c]
+  (let [tls (certificates encrypted?)]
+    (dialed! tls)
+    (links/post! tls 7 "ab")
+    (links/post! tls 7 "cd")
+    (go-on-at! tls 1 [a b 0])
+    (go-on-at! tls 2 [c 0])
+    (go-on-at! tls 3 [99])
+    (deref wire)))
+(l/defschema wire-after-cuts [[encrypted? :bool] [a :i32] [b :i32] [c :i32]] :string)
+
+(l/defthm every-frame-goes-out-once-and-in-order
+  "However little is taken at a time, on plain links and on encrypted ones."
+  []
+  (l/forall [encrypted? :in [true false] a :in [1 2 5] b :in [0 1 6] c :in [0 1 3]]
+    (= (wire-after-cuts encrypted? a b c)
+       (str (bytes/four-bytes 0 0 0 2) "ab" (bytes/four-bytes 0 0 0 2) "cd")))
+  {:proof [l/decide-kernel]})
+
+(defn heard
+  "What comes of two frames that arrive in two pieces, the first with `n` bytes."
+  [encrypted? n]
+  (let [tls (certificates encrypted?)
+        both (str (bytes/four-bytes 0 0 0 2) "ab" (bytes/four-bytes 0 0 0 1) "c")]
+    (dialed! tls)
+    (go-on-at! tls 1 [])
+    (reset! arrives [(subs both 0 n)])
+    (let [early (links/next-frame! tls 7)]
+      (reset! arrives [(subs both n 11)])
+      (let [late (links/next-frame! tls 7)
+            later (links/next-frame! tls 7)]
+        (filterv (fn [frame] (not (empty? frame))) [early late later])))))
+(l/defschema heard [[encrypted? :bool] [n :i32]] [:vec :string])
+
+(l/defthm every-frame-comes-whole-once-and-in-order
+  "Wherever the system cuts what the other side said, on plain links and on encrypted ones."
+  []
+  (l/forall [encrypted? :in [true false] n :in [1 2 3 4 5 6 7 8 9 10]]
+    (= (heard encrypted? n) ["ab" "c"]))
+  {:proof [l/decide-kernel]})
+
+(l/defthm letting-in-keeps-the-limit
+  "However many knock, and at whichever door, there are never more than 256 who said nothing."
+  [[w :world] [door :i64] [tls [:maybe [:atom TlsCtxPair]]] [listener :i32]]
+  (l/given [before (<= (guests/silent-at (l/deref-in w guests/silent-guests) door) 256)]
+    (<= (guests/silent-at (l/deref-in (l/after w (links/let-in! tls listener)) guests/silent-guests) door) 256))
+  {:proof [(l/rcases (Option/nothing-or-something tls) [is [them is]])
+           [(l/have kept := (guest-proofs/letting-in-keeps-the-limit w door (by l/assumption) listener before))
+            (l/simp [links/let-in! is])
+            (l/exact kept)]
+           [(l/have kept := (fn [ctx] (encrypted/letting-in-over-tls-keeps-the-limit w door (by l/assumption) listener ctx before)))
+            (l/simp [links/let-in! is])
+            (l/exact (kept _))]]})
+
+(l/deflemma asking-whether-it-failed-changes-nothing
+  [[w :world] [tls [:maybe [:atom TlsCtxPair]]] [link :i32]]
+  (= (l/after w (links/failed? tls link)) w)
+  {:proof [(l/rcases (Option/nothing-or-something tls) [is [them is]])
+           [(l/simp [links/failed? tcp/failed? is])]
+           [(l/then (l/rcases (Option/nothing-or-something (get (l/deref-in w tls/tls-conns) link)) [found [c found]])
+                    (l/simp [links/failed? tls/failed? is found]))]]})
+
+(l/defthm whoever-says-nothing-is-hung-up-on
+  "Or whose link broke."
+  [[w :world] [tls [:maybe [:atom TlsCtxPair]]] [link :i32]]
+  (l/given [bad (or (= (l/result w (links/failed? tls link)) true)
+                    (= (l/result w (guests/silent-too-long? (l/int link) (l/deref-in w clock))) true))]
+    (= (l/result w (links/gone? tls link)) true))
+  {:proof [(l/simp [links/gone? tcp/now-ms plain/clock-model asking-whether-it-failed-changes-nothing])
+           (l/intro fine)
+           (l/rcases bad [failed silent])
+           [(l/simp [fine] :at failed)]
+           [(l/exact silent)]]})
+
+;; ---------------------------------------------------------------------------
+;; What to wait for
+;; ---------------------------------------------------------------------------
+
+(l/defthm whoever-waits-hears-each-link
+  "The system is asked about the socket of each link, and about nothing else."
+  [[w :world] [tls [:maybe [:atom TlsCtxPair]]] [links [:vec :i32]] [fd :i32]]
+  (l/iff (l/in? fd (l/result w (links/sockets tls links)))
+         (l/exists [link :in links]
+           (= (if (= tls nil) link (l/result w (tls/socket link))) fd)))
+  {:proof [(l/then (l/rcases (Option/nothing-or-something tls) [is [them is]])
+                   (l/simp [links/sockets link-schemas/the-sockets-of-links is]))]})
+
+(l/deflemma asking-what-is-unsent-changes-nothing
+  [[w :world] [link :i32]]
+  (and (= (l/after w (tcp/unsent? link)) w)
+       (= (l/after w (tls/unsent? link)) w))
+  {:proof [(l/simp [tcp/unsent? tls/unsent?])]})
+
+(l/defthm no-wait-while-something-is-unsent
+  "The system says when something comes, and not when more can go out."
+  [[w :world] [tls [:atom TlsCtxPair]] [link :i32] [ms :i64]]
+  (and (l/=> (= (l/result w (tcp/unsent? link)) true)
+             (<= (l/deref-in (l/after w (links/wait! nil link ms)) waited) 1))
+       (l/=> (= (l/result w (tls/unsent? link)) true)
+             (<= (l/deref-in (l/after w (links/wait! (l/some-val tls) link ms)) waited) 1)))
+  {:proof [(l/simp [links/wait! tcp/wait! plain/wait-model asking-what-is-unsent-changes-nothing
+                    link-schemas/looking-up-a-socket-changes-nothing])
+           (l/refine [(fn [unsent] ?_) (fn [unsent] ?_)])
+           [(l/simp [unsent]) l/omega]
+           [(l/simp [unsent]) l/omega]]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that would be noticed
+;; ---------------------------------------------------------------------------
+
+(l/defmutant a-certificate-that-nobody-looks-at
+  "A link is used when its handshake failed."
+  tls/poll!
+  {(assoc c0 :handshaken true :peer-verified false :failed true) (assoc c0 :handshaken true :peer-verified true)}
+  {:noticed-by [who-has-no-right-certificate-is-hung-up-on]})
+
+(l/defmutant half-of-the-certificates-stay
+  "When those for a client can't be used, the server's stay in memory."
+  links/certificates!
+  {(tls/free-ctx! (:server-ctx contexts)) nil}
+  {:noticed-by [certificates-that-cant-be-used-leave-nothing]})
+
+(l/defmutant openssl-s-numbers-are-waited-for
+  "The system's poll gets OpenSSL's numbers of the links, which it doesn't know."
+  links/sockets
+  {(tls/sockets links) (vec links)}
+  {:noticed-by [whoever-waits-hears-each-link]})
+
+(l/defmutant a-wait-that-forgets-what-is-unsent
+  "Whoever waits with something unsent waits to the end, and the other side for the rest of it."
+  links/wait!
+  {(if unsent? (min ms 1) ms) ms}
+  {:noticed-by [no-wait-while-something-is-unsent]})

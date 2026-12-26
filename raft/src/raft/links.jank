@@ -1,0 +1,87 @@
+(ns raft.links
+  "Links to those who ask something, and from them: plain ones (raft.tcp) or encrypted ones
+  (raft.tls), on which both sides show a certificate.
+
+  `tls` says which: nil for plain links, else an atom with contexts of raft.tls, where new
+  certificates take the place of old ones (raft.tls/reload-contexts!). Links that are open stay."
+  (:require [raft.guests :as guests]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]))
+
+(defn certificates!
+  "The `tls` for the certificate in the file :cert and its key in :key. The others have to show
+  one that the authority in :ca signed. Without files, nil."
+  [files]
+  (when (some? files)
+    (let [{:keys [cert key ca]} files
+          contexts {:server-ctx (tls/server-ctx cert key ca)
+                    :client-ctx (tls/client-ctx cert key ca)}]
+      (when-not (and (pos? (:server-ctx contexts)) (pos? (:client-ctx contexts)))
+        (tls/free-ctx! (:server-ctx contexts))
+        (tls/free-ctx! (:client-ctx contexts))
+        (throw (ex-info "raft: these certificates can't be used" {:files files})))
+      (atom contexts))))
+
+(defn forget-certificates!
+  "Links that are open stay."
+  [tls]
+  (when (some? tls)
+    (tls/free-ctx! (:server-ctx (deref tls)))
+    (tls/free-ctx! (:client-ctx (deref tls)))
+    (reset! tls {:server-ctx 0 :client-ctx 0}))
+  nil)
+
+(defn let-in!
+  "Those who connected to `listener` since the last time."
+  [tls listener]
+  (if (some? tls)
+    (tls/let-in! listener (:server-ctx (deref tls)))
+    (tcp/let-in! listener)))
+
+(defn dial!
+  "A link to `host`, usable at once: what is posted before it is up waits."
+  [tls host port]
+  (if (some? tls)
+    (tls/connect! (:client-ctx (deref tls)) host port)
+    (tcp/dial! host port)))
+
+(defn next-frame!
+  "Go on with `link`, and take the next frame that came whole on it, or \"\"."
+  [tls link]
+  (if (some? tls)
+    (tls/poll! link)
+    (do
+      (tcp/flush! link)
+      (tcp/recv! link))))
+
+(defn post!
+  "Queue a frame and send what can be sent now: its length, or an error (< 0)."
+  [tls link frame]
+  (if (some? tls)
+    (tls/send! link frame)
+    (tcp/post! link frame)))
+
+(defn failed? [tls link]
+  (if (some? tls) (tls/failed? link) (tcp/failed? link)))
+
+(defn gone?
+  "Whether to hang up on `link`: it broke, or it says nothing."
+  [tls link]
+  (or (failed? tls link) (guests/silent-too-long? link (tcp/now-ms))))
+
+(defn close! [tls link]
+  (if (some? tls) (tls/close! link) (tcp/close! link))
+  nil)
+
+(defn sockets
+  "What to wait for (raft.tcp/wait-for!) for `links`."
+  [tls links]
+  (if (some? tls) (tls/sockets links) (vec links)))
+
+(defn wait!
+  "Wait until something comes on `link`, or `ms` have passed. While something is unsent, this is
+  over at once, so that whoever waits goes on with it (next-frame!)."
+  [tls link ms]
+  (let [unsent? (if (some? tls) (tls/unsent? link) (tcp/unsent? link))]
+    (tcp/wait! (if (some? tls) (tls/socket link) link)
+               (if unsent? (min ms 1) ms))))

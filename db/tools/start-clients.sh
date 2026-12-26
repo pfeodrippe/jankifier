@@ -3,6 +3,15 @@
 # They set DIR, CLIENTS, SECONDS_LONG and ADDRESSES.
 BUILDING=target/building; MINE=""; CLIENT_PIDS=()
 
+# With ENCRYPTED=yes all links are encrypted: a node runs with `env $NODE_TLS`, and what is
+# exported here is for clients.
+NODE_TLS=""
+if [ "${ENCRYPTED:-}" = yes ]; then
+  tools/make-certificates.sh "$DIR/certificates"
+  export DB_TLS_CERT=$DIR/certificates/client.crt DB_TLS_KEY=$DIR/certificates/client.key DB_TLS_CA=$DIR/certificates/nodes-ca.crt
+  NODE_TLS="DB_TLS_CERT=$DIR/certificates/node.crt DB_TLS_KEY=$DIR/certificates/node.key DB_TLS_CLIENT_CA=$DIR/certificates/clients-ca.crt"
+fi
+
 build() {
   for _ in $(seq 1500); do mkdir "$BUILDING" 2>/dev/null && MINE=yes && break; sleep 0.2; done
   if [ -z "$MINE" ]; then echo "db/$BUILDING is in the way: delete it if nothing is being built"; exit 1; fi

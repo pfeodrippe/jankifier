@@ -18,6 +18,7 @@
   A connection is used by one thread."
   (:refer-clojure :exclude [get])
   (:require [raft.bin :as bin]
+            [raft.links :as links]
             [raft.tcp :as tcp]))
 
 ;; ---------------------------------------------------------------------------
@@ -26,27 +27,36 @@
 
 (defn connect
   "A connection to the database at `addresses`, the [host port] of each node for clients.
-  `opts`: the :token of the nodes, if they have one, and for how long to try, :timeout in ms."
+  `opts`: the :token of the nodes, if they have one, and for how long to try, :timeout in ms.
+  When the nodes have certificates, :tls has the files of the client's: its certificate :cert,
+  the key :key, and :ca, the authority that signed those of the nodes."
   [addresses opts]
   {:addresses (vec addresses)
    :token (:token opts)
    :timeout (or (:timeout opts) 30000)
+   :tls (links/certificates! (:tls opts))
    :name (str (random-uuid))
    :request (atom 0)
    ;; the node that was asked last, and the link to it
    :to (atom (first addresses))
    :link (atom nil)})
 
-(defn close! [conn]
-  (when-let [fd (deref (:link conn))]
-    (tcp/close! fd))
+(defn hang-up! [conn]
+  (when-let [link (deref (:link conn))]
+    (links/close! (:tls conn) link))
   (reset! (:link conn) nil)
   nil)
+
+(defn close!
+  "The connection can't be used any more."
+  [conn]
+  (hang-up! conn)
+  (links/forget-certificates! (:tls conn)))
 
 (defn turn-to!
   "Ask the node at `address` from now on: the next one of the addresses if it is nil."
   [conn address]
-  (close! conn)
+  (hang-up! conn)
   (let [all (:addresses conn)
         now (deref (:to conn))
         behind (rest (drop-while (fn [a] (not= a now)) all))]
@@ -58,29 +68,31 @@
   [conn]
   (or (deref (:link conn))
       (let [[host port] (deref (:to conn))
-            fd (tcp/connect! host port)]
-        (when (pos? fd)
-          (reset! (:link conn) fd)
-          fd))))
+            link (links/dial! (:tls conn) host port)]
+        (when (pos? link)
+          (reset! (:link conn) link)
+          link))))
 
 (defn reply!
-  "What comes back on `fd` before `deadline`, or nil."
-  [fd deadline]
-  (let [frame (tcp/recv! fd)]
+  "What comes back on `link` before `deadline`, or nil."
+  [tls link deadline]
+  (let [frame (links/next-frame! tls link)
+        left (- deadline (tcp/now-ms))]
     (cond
       (seq frame) (bin/decode-frame frame)
-      (tcp/failed? fd) nil
-      (>= (tcp/now-ms) deadline) nil
-      :else (do (tcp/wait! fd (- deadline (tcp/now-ms)))
-                (recur fd deadline)))))
+      (links/failed? tls link) nil
+      (<= left 0) nil
+      :else (do (links/wait! tls link left)
+                (recur tls link deadline)))))
 
 (defn ask-once!
   "The reply to `request`, or nil when none came."
   [conn request]
-  (when-let [fd (link! conn)]
-    (let [sent (tcp/send! fd (bin/encode-frame (assoc request :token (:token conn))))]
+  (when-let [link (link! conn)]
+    (let [tls (:tls conn)
+          sent (links/post! tls link (bin/encode-frame (assoc request :token (:token conn))))]
       (when (pos? sent)
-        (reply! fd (+' (tcp/now-ms) 6000))))))
+        (reply! tls link (+' (tcp/now-ms) 6000))))))
 
 (defn moved?
   "Whether to ask again somewhere, after `reply`."

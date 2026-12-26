@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # run-with-new-nodes.sh SECONDS CLIENTS: every node of a database is replaced while clients use
 # it. The first is removed as it runs, though it leads; the others lose their disks first. Then
-# Elle judges what the clients saw (it needs `clojure`).
+# Elle judges what the clients saw (it needs `clojure`). With ENCRYPTED=yes all links are
+# encrypted.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SECONDS_LONG=${1:-60}; CLIENTS=${2:-6}
@@ -15,7 +16,7 @@ export DB_NODES="$DB_NODES,$(node_at 4),$(node_at 5),$(node_at 6)"
 ADDRESSES=""; for n in 1 2 3 4 5 6; do ADDRESSES+=" 127.0.0.1:$((18740 + n))"; done
 
 node_pid() { lsof -tiTCP:"$((18740 + $1))" -sTCP:LISTEN 2>/dev/null || true; }
-start_node() { DB_NODE=$1 DB_DIR=$DIR/node-$1 target/db >> "$DIR/node-$1.log" 2>&1 & disown; }
+start_node() { DB_NODE=$1 DB_DIR=$DIR/node-$1 env $NODE_TLS target/db >> "$DIR/node-$1.log" 2>&1 & disown; }
 stop_node() { local p; p=$(node_pid "$2"); if [ -n "$p" ]; then kill "-$1" "$p"; fi; }
 leader() { sed -n 's/.*"ts":\([0-9]*\).*"node":\([0-9]*\).*"event":"leads".*/\1 \2/p' "$DIR"/node-*.log | sort | tail -1 | cut -d' ' -f2; }
 cleanup() { built; for n in 1 2 3 4 5 6; do stop_node KILL $n; done; jobs -p | xargs kill 2>/dev/null || true; }

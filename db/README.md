@@ -69,6 +69,29 @@ target/db remove 3
 
 A program can do it with `db.client/add-node!` and `remove-node!`. Clients go on meanwhile.
 
+### Encrypted links
+
+With these four files all links are encrypted (TLS), between nodes and to clients, and
+everybody has to show a certificate:
+
+```bash
+# A node: its certificate, its key, who signed those of the nodes, and who those of the clients.
+export DB_TLS_CERT=node.crt DB_TLS_KEY=node.key DB_TLS_CA=nodes-ca.crt DB_TLS_CLIENT_CA=clients-ca.crt
+# A client on the command line has its own certificate and key, and DB_TLS_CA=nodes-ca.crt.
+```
+
+```clojure
+(db/connect nodes {:tls {:cert "client.crt" :key "client.key" :ca "nodes-ca.crt"}})
+```
+
+- Give nodes and clients an authority each. If the same one signs both, a client can pass for a
+  node.
+- A name in a certificate isn't compared with the host. Whoever has a certificate of the nodes'
+  authority is a node, so sign nothing else with it.
+- For new certificates, replace the files and send the node SIGHUP. Open links stay. If the new
+  files can't be used, the old certificates stay, and the log says so.
+- `tools/make-certificates.sh DIR` makes some to try it out.
+
 ## How it works
 
 | File | What it does |
@@ -102,6 +125,8 @@ The proofs are in [`proofs/db/proof`](proofs/db/proof), about the functions that
 | `cluster/a-nodes-whole-life` | From an empty directory on, through crashes at any moment, a node has done a beginning of that history, and nothing that wasn't committed. |
 | `cluster/all-nodes-read-the-same`, `all-nodes-scan-the-same` | At a version that both have, any two nodes give the same. |
 | `shortening/what-is-forgotten-is-in-files` | Raft's log is shortened from time to time. What a node forgets of it is in the node's files by then, synced. |
+| `raft.proof.links/nobody-is-heard-before-their-certificate-is-checked` | On an encrypted link nothing is read, or sent, before OpenSSL says that the other side's certificate is right. |
+| `requests/a-node-hears-each-client` | A node that waits wakes up for each of its clients, on plain links and on encrypted ones. |
 | `opening/what-is-told-is-real`, `history/after-a-crash` | What was flushed is there after a power loss, whatever the disk did to the rest. |
 | `reading/…`, `merging/…`, `ranges/…` | A read gives the newest value at its version, in memory or in files, before and after a merge. |
 
@@ -126,6 +151,7 @@ What isn't proved, only tested:
 - Every node replaced by a new one while clients use them: `./tools/run-with-new-nodes.sh 60`
 - Real processes, killed, frozen and cut off from each other while clients use them, with Elle
   as the judge of what the clients saw: `./tools/run-under-faults.sh 120` (needs `clojure`).
+  Both scripts encrypt all links with `ENCRYPTED=yes` before them.
   To see that it can notice a mistake, let `db.requests/begin!` answer without asking the
   other nodes: Elle then finds clients that read an old state from a leader that was cut off.
 
@@ -135,5 +161,5 @@ What isn't proved, only tested:
 - A transaction, with what it says that it has read, may have up to 1,000,000 bytes. The
   client gets `:too-large` for a larger one.
 - One that takes so long that 10,000 others are committed meanwhile starts again.
-- Links aren't encrypted: the token keeps out mistakes, not somebody who listens. Run it in a
-  network of your own.
+- Without certificates nothing is encrypted: the token keeps out mistakes, not somebody who
+  listens.

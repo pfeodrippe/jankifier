@@ -12,23 +12,40 @@
   (loop [links links]
     (let [from (tcp/accept! listener)]
       (if (pos? from)
-        (recur (conj links [from (tcp/dial! "127.0.0.1" port)]))
+        (do
+          (tcp/keep-accepted! from)
+          (recur (conj links [from (tcp/dial! "127.0.0.1" port)])))
         links))))
+
+(defn pass-bytes!
+  "What came on `from` goes on to `to`, whatever it is: on encrypted links nobody else can read
+  it. Whether `from` still stands."
+  [from to]
+  (loop []
+    (let [bytes (cpp/raft_tcp_raw_recv from)
+          said (cpp/raft_tcp_raw_recv_status)]
+      (if (= said 1)
+        (do
+          (tcp/post-bytes! to bytes)
+          (recur))
+        (= said 0)))))
 
 (defn pass-on!
   "Whether the link still stands."
   [[from to]]
-  (loop []
-    (let [frame (tcp/recv! from)]
-      (when (seq frame)
-        (tcp/post! to frame)
-        (recur))))
-  (tcp/flush! to)
-  (let [broken? (or (not (pos? to)) (tcp/failed? from) (tcp/failed? to))]
-    (when broken?
-      (tcp/close! from)
-      (when (pos? to) (tcp/close! to)))
-    (not broken?)))
+  (let [stands? (and (pos? to)
+                     (pass-bytes! from to)
+                     ;; The system has nothing to read, and an error, on a link that isn't up yet.
+                     (or (not (tcp/up? to)) (pass-bytes! to from)))]
+    (when stands?
+      (tcp/flush! to)
+      (tcp/flush! from))
+    (if (and stands? (not (tcp/failed? from)) (not (tcp/failed? to)))
+      true
+      (do
+        (tcp/close! from)
+        (when (pos? to) (tcp/close! to))
+        false))))
 
 (defn -main
   "db-links MS PORT:TO ... : for MS ms, what comes to PORT goes to the port TO."

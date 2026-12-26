@@ -17,11 +17,13 @@
             [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.durable :as durable]
+            [raft.links :as links]
             [raft.metrics :as metrics]
             [raft.rpc :as rpc]
             [raft.server :as server]
             [raft.storage :as storage]
             [raft.tcp :as tcp]
+            [raft.tls :as tls]
             [raft.transport :as transport]))
 
 ;; ---------------------------------------------------------------------------
@@ -177,11 +179,30 @@
   (storage/open! (log-dir dir) (core/new-state id members))
   nil)
 
+(defn network!
+  "The links to the other nodes, encrypted if there are certificates `files`."
+  [mine token files]
+  (if (some? files)
+    (transport/tls-network mine (assoc files :token token))
+    (transport/tcp-network mine {:token token})))
+
+(defn client-files
+  "The certificates for the links to clients: those that they show are signed by :client-ca, or
+  by the same authority as those of the nodes when there is none."
+  [files]
+  (when (some? files)
+    (assoc files :ca (or (:client-ca files) (:ca files)))))
+
 (defn start!
   "The node `id` with its data in `dir` (make!), which goes on where it stopped. `nodes` has
   for each node its host, the port for other nodes and the port for clients:
     {1 [\"10.0.0.1\" 9601 9701] ...}
-  `opts` has the :token that all have to know, if any, and Raft's :election-timeout in ms."
+  `opts` has the :token that all have to know, if any, and Raft's :election-timeout in ms.
+  With :tls all links are encrypted, and everybody has to show a certificate:
+    {:cert \"node.crt\" :key \"node.key\" :ca \"nodes-ca.crt\" :client-ca \"clients-ca.crt\"}
+  Nodes show one that :ca signed, and clients one of :client-ca. If that is left out, :ca signs
+  those of clients too. Then a client could pass for a node, so give them an authority of their
+  own."
   [id nodes dir opts]
   (when-not (get nodes id)
     (throw (ex-info (str "db: node " id " isn't one of the nodes") {:id id :nodes nodes})))
@@ -190,7 +211,7 @@
   (let [addresses (reduce (fn [m [id [host port _]]] (assoc m id [host port])) {} nodes)
         [_ _ client-port] (get nodes id)
         store (storage/open! (log-dir dir) (core/new-state id []))
-        net (assoc (transport/tcp-network {id (get addresses id)} {:token (:token opts)})
+        net (assoc (network! {id (get addresses id)} (:token opts) (:tls opts))
                    :addresses addresses)]
     {:server (server/new-server id (sort (keys nodes)) net
                                 {:store store
@@ -201,12 +222,24 @@
      :nodes nodes
      :dir dir
      :token (:token opts)
+     :files (:tls opts)
      :engine (atom (copy/open! dir))
      :copy (atom nil)
      :rpc (rpc/new-rpc-state {})
      :begun-term (atom 0)
      :log-seen (atom 0)
-     :requests (requests/listen! client-port)}))
+     :requests (requests/listen! client-port (links/certificates! (client-files (:tls opts))))}))
+
+(defn reload-certificates!
+  "Read the files of the certificates again. Links that are open stay, and new ones use the new
+  certificates. If these can't be used, the old ones stay."
+  [node]
+  (when-let [files (:files node)]
+    (let [{:keys [cert key ca]} files
+          nodes? (transport/reload-tls! (:net node) cert key ca)
+          clients? (tls/reload-contexts! (:tls (:requests node)) cert key (:ca (client-files files)))]
+      (metrics/log-event! :info (:id (:server node)) :certificates {:nodes nodes? :clients clients?})))
+  nil)
 
 (defn stop!
   "Close all links. What the node has is on its disk already."

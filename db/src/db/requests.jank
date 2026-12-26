@@ -28,15 +28,18 @@
             [raft.ops :as ops]
             [raft.rpc :as rpc]
             [raft.server :as server]
+            [raft.links :as links]
             [raft.tcp :as tcp]))
 
 (defn listen!
-  "The links to clients, which come to `port`. `:commits` are the ones that wait."
-  [port]
+  "The links to clients, which come to `port`, and are encrypted if there are certificates `tls`
+  (raft.links/certificates!). `:commits` are the ones that wait."
+  [port tls]
   (let [listener (tcp/listen! port)]
     (when (neg? listener)
       (throw (ex-info (str "db: can't listen on the port " port) {:port port :error listener})))
     {:listener listener
+     :tls tls
      :clients (atom [])
      :new (atom [])
      :commits (atom [])}))
@@ -262,8 +265,8 @@
 ;; The links
 ;; ---------------------------------------------------------------------------
 
-(defn reply! [fd reply]
-  (tcp/post! fd (bin/encode-frame reply))
+(defn reply! [node fd reply]
+  (links/post! (:tls (:requests node)) fd (bin/encode-frame reply))
   nil)
 
 (defn token-ok? [node request]
@@ -289,7 +292,7 @@
 (defn accept!
   "The clients that came since the last time."
   [requests]
-  (swap! (:clients requests) into (tcp/let-in! (:listener requests)))
+  (swap! (:clients requests) into (links/let-in! (:tls requests) (:listener requests)))
   nil)
 
 (defn hang-up!
@@ -300,7 +303,7 @@
     (swap! (:new (:requests node)) waits-not)
     (swap! (:commits (:requests node)) waits-not)
     (swap! (:waits (:rpc node)) waits-not)
-    (tcp/close! fd)
+    (links/close! (:tls (:requests node)) fd)
     nil))
 
 (defn take!
@@ -309,12 +312,11 @@
   (let [requests (:requests node)]
     (accept! requests)
     (doseq [fd (deref (:clients requests))]
-      (tcp/flush! fd)
-      (let [frame (tcp/recv! fd)]
+      (let [frame (links/next-frame! (:tls requests) fd)]
         (when (seq frame)
           (when-let [reply (handle! node fd (bin/decode-frame frame))]
-            (reply! fd reply))))
-      (when (tcp/gone? fd)
+            (reply! node fd reply))))
+      (when (links/gone? (:tls requests) fd)
         (hang-up! node fd)))
     (check-leader! node)
     (log-new! node)
@@ -331,21 +333,23 @@
       (let [outcome (rpc/wait-outcome s w now)]
         (when (not= outcome :wait)
           (swap! (:waits rpc) (fn [ws] (filterv (fn [x] (not= x w)) ws)))
-          (reply! (:fd w) (begin-reply node outcome)))))
+          (reply! node (:fd w) (begin-reply node outcome)))))
     (doseq [w (deref (:commits requests))]
       (when-let [reply (commit-reply engine now w)]
         (swap! (:commits requests) (fn [ws] (filterv (fn [x] (not= x w)) ws)))
-        (reply! (:fd w) reply)))
+        (reply! node (:fd w) reply)))
     nil))
 
 (defn open-links
   "The descriptors to wait for."
   [node]
-  (concat (guests/open-doors [(:listener (:requests node))])
-          (deref (:clients (:requests node)))))
+  (let [{:keys [listener tls clients]} (:requests node)]
+    (concat (guests/open-doors [listener])
+            (links/sockets tls (deref clients)))))
 
 (defn close! [node]
-  (let [requests (:requests node)]
-    (doseq [fd (cons (:listener requests) (deref (:clients requests)))]
-      (tcp/close! fd))
+  (let [{:keys [listener tls clients]} (:requests node)]
+    (doseq [fd (deref clients)]
+      (links/close! tls fd))
+    (tcp/close! listener)
     nil))

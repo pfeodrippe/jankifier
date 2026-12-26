@@ -19,7 +19,16 @@
   has to be removed, and another one added.
 
   DB_TOKEN is a secret that nodes and clients have to know, and DB_ELECTION_TIMEOUT_MS how
-  long a node waits for its leader. Both may be left out."
+  long a node waits for its leader. Both may be left out.
+
+  With these all links are encrypted, and nodes and clients have to show a certificate:
+
+    DB_TLS_CERT, DB_TLS_KEY   the certificate of this node, or client, and its key
+    DB_TLS_CA                 the authority that signed those of the nodes
+    DB_TLS_CLIENT_CA          for a node: the one that signed those of clients. If it is left
+                              out, DB_TLS_CA did, and then a client can pass for a node.
+
+  A node reads them again on SIGHUP: open links stay, new ones use the new certificates."
   (:refer-clojure :exclude [run!])
   (:require [clojure.string :as str]
             [db.client :as client]
@@ -37,16 +46,22 @@
 static std::atomic<long> db_cli_stop{ 0 };
 static void db_cli_on_signal(int) { db_cli_stop.store(1); }
 
+static std::atomic<long> db_cli_reload{ 0 };
+static void db_cli_on_hangup(int) { db_cli_reload.store(1); }
+
 extern \"C\" long db_cli_set_up() {
   // What is logged is there also when the process is killed.
   std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
   std::signal(SIGINT, db_cli_on_signal);
   std::signal(SIGTERM, db_cli_on_signal);
+  std::signal(SIGHUP, db_cli_on_hangup);
   std::signal(SIGPIPE, SIG_IGN);
   return 0;
 }
 
 extern \"C\" long db_cli_stopped() { return db_cli_stop.load(); }
+
+extern \"C\" long db_cli_reload_asked() { return db_cli_reload.exchange(0); }
 
 extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
   const char* value = std::getenv(name);
@@ -60,6 +75,15 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
 (defn needed [name]
   (or (env name)
       (throw (ex-info (str "db: " name " has to be set") {:name name}))))
+
+(defn certificates
+  "The files that the environment names, or nil when links aren't encrypted."
+  []
+  (when (env "DB_TLS_CERT")
+    {:cert (needed "DB_TLS_CERT")
+     :key (needed "DB_TLS_KEY")
+     :ca (needed "DB_TLS_CA")
+     :client-ca (env "DB_TLS_CLIENT_CA")}))
 
 (defn parse-nodes
   "The nodes that `text` names, as db.node/start! wants them."
@@ -89,16 +113,20 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
                           (nodes)
                           (needed "DB_DIR")
                           {:token (env "DB_TOKEN")
+                           :tls (certificates)
                            :election-timeout (when-let [ms (env "DB_ELECTION_TIMEOUT_MS")] (parse-long ms))})]
     (metrics/log-event! :info id :node-start {})
-    (node/run! node (fn [] (pos? (cpp/db_cli_stopped))))
+    (node/run! node (fn []
+                      (when (pos? (cpp/db_cli_reload_asked))
+                        (node/reload-certificates! node))
+                      (pos? (cpp/db_cli_stopped))))
     (metrics/log-event! :info id :node-stop {})))
 
 (defn ask!
   "What `(f conn)` gives, with a connection to the nodes `nodes`."
   [nodes timeout f]
   (let [addresses (mapv (fn [[_ [host _ port]]] [host port]) nodes)
-        conn (client/connect addresses {:token (env "DB_TOKEN") :timeout timeout})]
+        conn (client/connect addresses {:token (env "DB_TOKEN") :tls (certificates) :timeout timeout})]
     (try
       (f conn)
       (finally (client/close! conn)))))

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run-under-faults.sh SECONDS CLIENTS: three nodes as real processes, which are killed, frozen
 # and cut off from the others at random while clients use them. Then Elle judges what the
-# clients saw (it needs `clojure`).
+# clients saw (it needs `clojure`). With ENCRYPTED=yes all links are encrypted.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SECONDS_LONG=${1:-60}; CLIENTS=${2:-6}
@@ -20,7 +20,7 @@ nodes_for() {
 }
 ADDRESSES="127.0.0.1:18701 127.0.0.1:18702 127.0.0.1:18703"
 node_pid() { lsof -tiTCP:"$((18700 + $1))" -sTCP:LISTEN 2>/dev/null || true; }
-start_node() { DB_NODES=$(nodes_for "$1") DB_NODE=$1 DB_DIR=$DIR/node-$1 target/db >> "$DIR/node-$1.log" 2>&1 & disown; }
+start_node() { DB_NODES=$(nodes_for "$1") DB_NODE=$1 DB_DIR=$DIR/node-$1 env $NODE_TLS target/db >> "$DIR/node-$1.log" 2>&1 & disown; }
 hit() { local p; p=$(node_pid "$2"); if [ -n "$p" ]; then kill "-$1" "$p"; fi; }
 leader() { sed -n 's/.*"ts":\([0-9]*\).*"node":\([0-9]*\).*"event":"leads".*/\1 \2/p' "$DIR"/node-*.log | sort | tail -1 | cut -d' ' -f2; }
 # The links between the nodes $1 and $2 are one process. `links SIGNAL 1` is for both of 1.
