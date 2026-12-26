@@ -1,0 +1,544 @@
+(ns raft.proof.first-state
+  "A new cluster that begins with what another one made (raft.core/first-state). Its first node
+  is as after a run in which it was alone and did the commands of the old one, so all that is
+  proved of clusters holds for it: such a run goes on from there (raft.proof.system-safety)."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [raft.cluster :as cluster]
+            [raft.core :as core]
+            [raft.protocol :as protocol]
+            [raft.sm :as sm]
+            [raft.proof.commit-safety :as cm]
+            [raft.proof.crash :as c :refer [Node Step]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.entries-safety :as es]
+            [raft.proof.membership :as m :refer [DynAction]]
+            [raft.proof.model :refer [AppliedStore Entry RaftState]]
+            [raft.proof.node :as n]
+            [raft.proof.node-safety :as ns]
+            [raft.proof.servers :as s]
+            [raft.proof.system-safety :as sys :refer [SysAction]]
+            [raft.proof.world :as w :refer [Server WorldEvent]]
+            [lean.and :as And]
+            [lean.core :as lean :refer [Int]]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]))
+
+(l/defschema core/first-state [[id :i32] [last Entry] [contents :any]] RaftState)
+
+(l/defspec log-of
+  "The log of a node that did `commands` in the term 1."
+  [[commands [:vec :any]]] [:vec Entry]
+  (reduce (fn [log command] (conj log (core/entry 1 (l/len log) command))) (core/initial-log) commands))
+
+(l/defspec alone
+  "The node `id` when it leads, with nobody else, and did `commands`."
+  [[id :i32] [commands [:vec :any]]] RaftState
+  (assoc (core/new-state id [id])
+         :current-term 1
+         :voted-for id
+         :log (log-of commands)
+         :commit-index (l/len commands)
+         :role :leader
+         :leader id
+         :votes [id]
+         :match (assoc (core/empty-peer-map) id (l/len commands))
+         :next (assoc (core/empty-peer-map) id 1)))
+
+(l/deflemma how-long-it-is
+  [[commands [:vec :any]]]
+  (= (l/len (log-of commands)) (+ (l/len commands) 1))
+  {:proof [(l/have any-log (l/forall [log [:vec Entry]]
+                             (= (l/len (reduce (fn [log command] (conj log (core/entry 1 (l/len log) command))) log commands))
+                                (+ (l/len log) (l/len commands))))
+             :by [(l/induction commands :ih ih
+                    [] [(l/intro log) (l/simp)]
+                    [command & more] [(l/intro log)
+                                      (l/simp :only [List/foldl-cons])
+                                      (l/rw [(ih (conj log (core/entry 1 (l/len log) command)))])
+                                      (l/simp)
+                                      l/omega])])
+           (l/unfold log-of)
+           (l/rw [(any-log (core/initial-log))])
+           (l/simp [core/initial-log])
+           l/omega]})
+
+(l/deflemma one-more-entry
+  [[commands [:vec :any]] [command :any]]
+  (= (log-of (concat commands [command])) (concat (log-of commands) [(core/entry 1 (+ (l/len commands) 1) command)]))
+  {:proof [(l/have long := (how-long-it-is commands))
+           (l/simp :only [log-of] :at [long :goal])
+           (l/simp [long])]})
+
+(l/deflemma it-elects-itself
+  [[id :i32]]
+  (= (core/start-election (core/new-state id [id])) (alone id []))
+  {:proof [(l/simp [core/start-election core/become-candidate core/become-leader core/new-state core/majority? core/distinct-votes
+                    core/add-vote-acc core/add-vote core/member? core/quorum core/last-index core/last-entry core/initial-log
+                    alone log-of core/entry])]})
+
+(l/deflemma the-last-index
+  [[commands [:vec :any]]]
+  (= (core/last-index (log-of commands)) (l/len commands))
+  {:proof [(l/rcases (List/empty-or-has-last commands) [none [before [last is]]])
+           [(l/subst none)
+            (l/simp [core/last-index core/last-entry log-of core/initial-log core/entry])]
+           [(l/subst is)
+            (l/rw [List/concat-eq-append one-more-entry])
+            (l/simp [core/last-index core/last-entry core/entry])]]})
+
+(l/defprop plain?
+  "Whether `e` is a command that no client numbered, and has no list of nodes."
+  [[e Entry]]
+  (and (= (:config e) []) (= (:client-id e) -1) (= (:request-id e) -1)))
+
+(l/deflemma what-comes-behind
+  [[commands [:vec :any]]]
+  (l/forall [log [:vec Entry]]
+    (l/exists [others [:vec Entry]]
+      (and (= (reduce (fn [log command] (conj log (core/entry 1 (l/len log) command))) log commands) (concat log others))
+           (= (map (fn [e] (:command e)) others) commands)
+           (l/forall [e :in others]
+             (and (plain? e) (<= (l/len log) (:index e)) (< (:index e) (+ (l/len log) (l/len commands)))))))) 
+  {:proof [(l/induction commands :ih ih
+             [] [(l/intro log) (l/exact [[] (by (l/simp)) l/rfl (by (l/simp))])]
+             [command & more] [(l/intro log)
+                               (l/obtain [others is their all] := (ih (conj log (core/entry 1 (l/len log) command))))
+                               (l/refine [(cons (core/entry 1 (l/len log) command) others) ?_ ?_ ?_])
+                               [(l/simp :only [List/foldl-cons]) (l/rw [is]) (l/simp)]
+                               [(l/simp [their core/entry])]
+                               [(l/intro e e-in)
+                                (l/rcases (Iff/mp List/mem-cons e-in) [this-one other])
+                                [(l/subst this-one)
+                                 (l/simp [plain? core/entry])
+                                 l/omega]
+                                [(l/obtain [plain least most] := (all e other))
+                                 (l/simp :at [least most])
+                                 (l/refine [plain (by l/omega) (by (l/simp) l/omega)])]]])]})
+
+(l/deflemma how-it-looks
+  [[commands [:vec :any]]]
+  (l/exists [others [:vec Entry]]
+    (and (= (log-of commands) (cons (core/entry 0 0 nil) others))
+         (= (map (fn [e] (:command e)) others) commands)
+         (l/forall [e :in others] (and (plain? e) (<= 1 (:index e)) (<= (:index e) (l/len commands))))))
+  {:proof [(l/obtain [others is their all] := (what-comes-behind commands (core/initial-log)))
+           (l/refine [others (by (l/unfold log-of) (l/rw [is]) (l/simp [core/initial-log])) their (fn [e e-in] ?_)])
+           (l/obtain [plain least most] := (all e e-in))
+           (l/simp [core/initial-log] :at [least most])
+           (l/refine [plain (by l/omega) (by l/omega)])]})
+
+(l/deflemma all-are-plain
+  [[commands [:vec :any]]]
+  (l/forall [e :in (log-of commands)] (plain? e))
+  {:proof [(l/obtain [others is _ all] := (how-it-looks commands))
+           (l/rw [is])
+           (l/intro e e-in)
+           (l/rcases (Iff/mp List/mem-cons e-in) [first-one other])
+           [(l/subst first-one) (l/simp [plain? core/entry])]
+           [(l/exact (And/left (all e other)))]]})
+
+(l/deflemma no-nodes-in-it
+  [[log [:vec Entry]] [start Int]]
+  (l/given [plain (l/forall [e :in log] (plain? e))]
+    (= (reduce (fn [index e] (if (core/config-entry? e) (:index e) index)) start log) start))
+  {:proof [(l/induction log :ih ih
+             [] [(l/simp)]
+             [e & more] [(l/obtain [none _] := (plain e List/first-is-in))
+                         (l/simp [core/config-entry? none])
+                         (l/simp [core/config-entry?] :at ih)
+                         (l/exact (ih (fn [x x-in] (plain x (List/in-rest _ x-in)))))])]})
+
+(l/deflemma no-other-nodes
+  [[st RaftState]]
+  (l/given [plain (l/forall [e :in (:log st)] (plain? e))]
+    (= (core/latest-config-index st) 0))
+  {:proof [(l/exact (no-nodes-in-it (:log st) 0 plain))]})
+
+(l/deflemma it-commits-at-once
+  [[st RaftState] [n :nat]]
+  (l/given [none (= (core/latest-config-index st) 0)
+            alone (= (:peers st) [(:id st)])
+            has (= (get (:match st) (:id st) 0) (+ n 1))
+            before (= (:commit-index st) n)
+            its-term (= (:term (core/entry-at (:log st) (+ n 1))) (:current-term st))]
+    (= (core/advance-commit st) (assoc st :commit-index (+ n 1))))
+  {:proof [(l/have most (= (core/commit-candidate (:peers st) (:match st)) (+ n 1))
+             :by [(l/simp [core/commit-candidate core/match-values core/quorum core/count-at-least alone has])])
+           (l/simp [core/advance-commit core/advance-commit-to core/commit-index-next most none before its-term])
+           l/grind]})
+
+(l/deflemma one-more-command
+  [[id :i32] [commands [:vec :any]] [command :any]]
+  (l/given [few (< (+ (l/len commands) 1) 9223372036854775807)]
+    (= (core/append-command (alone id commands) command) (alone id (concat commands [command]))))
+  {:proof [(l/have last := (the-last-index commands))
+           (l/have more := (one-more-entry commands command))
+           (l/have plain := (all-are-plain (concat commands [command])))
+           (l/unfold alone)
+           (l/rw [more] :at [plain :goal])
+           (l/simp :only [core/append-command core/new-state last])
+           (l/rw [(it-commits-at-once _ (l/len commands) (no-other-nodes _ plain) l/rfl ?_ l/rfl ?_)])
+           [(l/simp [core/member? l/get-after-assoc l/assoc-again])]
+           [(l/simp [core/member? l/get-after-assoc l/assoc-again])]
+           [(l/simp [core/entry-at core/entry])]]})
+
+(l/defspec made-of
+  "What `commands` make of nothing, whatever a command does."
+  [[commands [:vec :any]]] :any
+  (reduce (fn [contents command] (w/apply-command contents command)) nil commands))
+
+(l/deflemma what-the-store-has
+  [[entries [:vec Entry]] [store AppliedStore]]
+  (l/given [plain (l/forall [e :in entries] (plain? e))]
+    (= (reduce (fn [store e] (sm/apply-entry w/apply-command store e)) store entries)
+       (assoc store :contents (reduce (fn [contents command] (w/apply-command contents command)) (:contents store) (map (fn [e] (:command e)) entries)))))
+  {:proof [(l/induction entries :generalizing [store] :ih ih
+             [] [(l/simp)]
+             [e & more] [(l/obtain [_ nobody _] := (plain e List/first-is-in))
+                         (l/simp :only [List/foldl-cons List/map-cons])
+                         (l/rw [(ih _ (fn [x x-in] (plain x (List/in-rest _ x-in))))])
+                         (l/simp [sm/apply-entry core/client-entry? nobody])])]})
+
+(l/deflemma the-same-nodes
+  [[log [:vec Entry]] [nodes [:vec :i32]]]
+  (l/given [plain (l/forall [e :in log] (plain? e))]
+    (and (= (core/active-config nodes log) nodes)
+         (= (remove (fn [x] (core/config-entry? x)) log) log)))
+  {:proof [(l/induction log :ih ih
+             [] [(l/simp [core/active-config])]
+             [e & more] [(l/obtain [none _] := (plain e List/first-is-in))
+                         (l/obtain [same all] := (ih (fn [x x-in] (plain x (List/in-rest _ x-in)))))
+                         (l/simp [core/active-config core/config-entry? none] :at [same all :goal])
+                         (l/exact [same all])])]})
+
+(l/deflemma after-forgetting-the-others
+  "What the node is when it has only its last entry left, and starts again."
+  [[id :i32] [commands [:vec :any]] [last :any]]
+  (l/given [few (< (+ (l/len commands) 1) 9223372036854775807)
+            small (= (core/snapshot-ok? (core/entry 1 (+ (l/len commands) 1) last)
+                                        (assoc (core/empty-store) :contents (made-of (concat commands [last])))
+                                        [id])
+                     true)]
+    (= (core/restarted (sm/compact! (alone id (concat commands [last])) (+ (l/len commands) 1) w/apply-command))
+       (core/first-state id (core/entry 1 (+ (l/len commands) 1) last) (made-of (concat commands [last])))))
+  {:proof [(l/obtain [others looks their all] := (how-it-looks commands))
+           (l/have is (= (log-of (concat commands [last])) (concat (cons (core/entry 0 0 nil) others) [(core/entry 1 (+ (l/len commands) 1) last)]))
+             :by [(l/rw [one-more-entry looks])])
+           (l/have found (= (core/entry-at (log-of (concat commands [last])) (+ (l/len commands) 1)) (core/entry 1 (+ (l/len commands) 1) last))
+             :by [(l/rw [is]) (l/simp [core/entry-at core/entry])])
+           (l/have new (= (filter (fn [x] (and (> (:index x) 0) (<= (:index x) (l/int (+ (l/len commands) 1))))) (log-of (concat commands [last])))
+                          (concat others [(core/entry 1 (+ (l/len commands) 1) last)]))
+             :by [(l/rw [is])
+                  (l/simp [core/entry])
+                  (l/intro e e-in)
+                  (l/obtain [_ least most] := (all e e-in))
+                  l/omega])
+           (l/have old (= (filter (fn [x] (>= (:index x) (l/int (+ (l/len commands) 1)))) (log-of (concat commands [last])))
+                          [(core/entry 1 (+ (l/len commands) 1) last)])
+             :by [(l/rw [is])
+                  (l/simp [core/entry])
+                  (l/intro e e-in)
+                  (l/obtain [_ least most] := (all e e-in))
+                  l/omega])
+           (l/have plain (l/forall [e :in (concat others [(core/entry 1 (+ (l/len commands) 1) last)])] (plain? e))
+             :by [(l/intro e e-in)
+                  (l/rcases (Iff/mp List/mem-append e-in) [other this-one])
+                  [(l/exact (And/left (all e other)))]
+                  [(l/simp :at this-one) (l/subst this-one) (l/simp [plain? core/entry])]])
+           (l/obtain [nodes no-less] := (the-same-nodes _ [id] plain))
+           (l/obtain [_ those] := (the-same-nodes others [id] (fn [e e-in] (And/left (all e e-in)))))
+           (l/have store := (what-the-store-has others (core/empty-store) (fn [e e-in] (And/left (all e e-in)))))
+           (l/rw [their] :at store)
+           (l/have no-nodes (= (core/config-entry? (core/entry 1 (+ (l/len commands) 1) last)) false) :by [(l/simp [core/config-entry? core/entry])])
+           (l/have ends (l/forall [store AppliedStore]
+                          (= (sm/apply-entry w/apply-command store (core/entry 1 (+ (l/len commands) 1) last))
+                             (assoc store :contents (w/apply-command (:contents store) last))))
+             :by [(l/intro store) (l/simp [sm/apply-entry core/client-entry? core/entry])])
+           (l/have there (not (= (:index (core/entry 1 (+ (l/len commands) 1) last)) -1)) :by [(l/simp [core/entry]) l/omega])
+           (l/have both (= (remove (fn [x] (core/config-entry? x))
+                                   (filter (fn [x] (and (> (:index x) 0) (<= (:index x) (l/int (+ (l/len commands) 1))))) (log-of (concat commands [last]))))
+                           (concat others [(core/entry 1 (+ (l/len commands) 1) last)]))
+             :by [(l/rw [new]) (l/exact no-less)])
+           (l/simp :at [both new old])
+           (l/have nothing (= (:contents (core/empty-store)) nil) :by [l/rfl])
+           (l/rw [nothing] :at store)
+           (l/simp [made-of] :at small)
+           (l/simp [sm/compact! core/compact! alone core/new-state core/restarted core/first-state found new old both nodes there
+                    those no-nodes store ends made-of small])
+           (l/simp [core/entry] :at small)
+           (l/simp [core/entry small])]})
+
+;; ---------------------------------------------------------------------------
+;; The run that comes to it
+;; ---------------------------------------------------------------------------
+
+(l/defspec asked
+  "The node `id` is asked to do this, and does it."
+  [[id :i32] [kind :keyword] [command :any] [index :i64]] SysAction
+  {:action {:kind kind :pick 0 :node id :crash false :cut 0 :command command :rooms {} :client-id 0 :request-id 0
+            :compact-index index :peer 0 :learners [] :commands [] :waits (w/idle)}
+   :auth nil})
+
+(l/defspec cluster-of
+  "The nodes of `universe` when `id` is in the state `st`, and nobody ever sent a message."
+  [[universe [:vec :i32]] [id :i32] [st RaftState]] [:vec Node]
+  (map (fn [each] (if (= each id) {:mem st :disk st :sent []} {:mem (core/new-state each []) :disk (core/new-state each []) :sent []}))
+       universe))
+
+(l/deflemma how-it-boots
+  [[universe [:vec :i32]] [id :i32]]
+  (= (m/boot-dyn universe [id]) (cluster-of universe id (core/new-state id [id])))
+  {:proof [(l/unfold m/boot-dyn cluster-of)
+           (l/induction universe :ih ih
+             [] [(l/simp)]
+             [each & more] [(l/simp :at [ih :goal])
+                            (l/refine [?_ ih])
+                            (l/if [same (= each id)]
+                              [(l/subst same) (l/simp [core/member?])]
+                              [(l/have other (not= id each) := (fn [is] (same (Eq/symm is))))
+                               (l/simp [core/member? same other])])])]})
+
+(l/defprop only-becomes?
+  "Whether a node in the state `st` saves `after` in this step, sends nothing, and is in that
+  state then."
+  [[st RaftState] [step Step] [after RaftState]]
+  (and (= (ns/real-events st step) [{:kind :persist :node (:id st) :msgs [] :state after}])
+       (= (ns/real-state st step) after)))
+
+(l/deflemma what-it-does
+  "When the node `id` saves what it becomes, and sends nothing, the others stay as they are."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [id :i32] [st RaftState] [after RaftState] [a SysAction]]
+  (l/given [its (= (:id st) id)
+            still-its (= (:id after) id)
+            who (= (:node (:action a)) id)
+            works (= (:crash (:action a)) false)
+            no-message (not= (:kind (:action a)) :deliver)
+            no-restart (not= (:kind (:action a)) :start-again)
+            becomes (only-becomes? st (n/step-of (:action a)) after)]
+    (= (l/result w (sys/sys-step token (cluster-of universe id st) a)) (cluster-of universe id after)))
+  {:proof [(l/obtain [saves is-then] := becomes)
+           (l/have crash (= (:crash (n/step-of (:action a))) false) :by [(l/simp [n/step-of m/dyn-step-of works])])
+           (l/have kind (not= (:kind (n/step-of (:action a))) :deliver) :by [(l/simp [n/step-of m/dyn-step-of no-message]) l/grind])
+           (l/have did := (ns/real-step-and-restart w (cluster-of universe id st) id (n/step-of (:action a)) (fn [is] (lean/absurd is kind))))
+           (l/simp [sys/sys-step n/cluster-step no-message no-restart who])
+           (l/rw [did])
+           (l/simp [cluster-of ns/restarted-after ns/real-stepped ns/settled c/restart-crashed crash])
+           (l/intro each _)
+           (l/if [same (= each id)]
+             [(l/simp [same its saves is-then c/disk-step c/sent-step])]
+             [(l/simp [same core/new-state])])]})
+
+(l/deflemma it-is-the-leader
+  [[id :i32] [commands [:vec :any]] [st RaftState] [rooms [:map :i32 :i64]]]
+  (l/given [its (= (:id st) id)]
+    (and (= (:role (alone id commands)) :leader)
+         (= (:id (alone id commands)) id)
+         (= (cs/append-sends (w/model-server st) (alone id commands) [] rooms) [])))
+  {:proof [(l/simp [alone core/new-state cs/append-sends cs/sends-to cs/not-members w/model-server its])]})
+
+(l/deflemma its-timer
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [id :i32]]
+  (= (l/result w (sys/sys-step token (cluster-of universe id (core/new-state id [id])) (asked id :tick nil 0)))
+     (cluster-of universe id (alone id [])))
+  {:proof [(l/have follows (and (= (:role (core/new-state id [id])) :follower) (= (:id (core/new-state id [id])) id)
+                                (= (core/member? (:peers (core/new-state id [id])) id) true))
+             :by [(l/simp [core/new-state core/member?])])
+           (l/obtain [role its member] := follows)
+           (l/have starts (= (ns/starts-election? (core/new-state id [id]) (n/step-of (:action (asked id :tick nil 0)))) true)
+             :by [(l/simp [ns/starts-election? asked n/step-of m/dyn-step-of w/idle role its member protocol/start-pre-vote
+                           protocol/pre-vote-won? core/majority? core/distinct-votes core/add-vote-acc core/add-vote core/quorum])
+                  (l/simp [core/new-state core/member?])])
+           (l/simp [asked n/step-of m/dyn-step-of] :at starts)
+           (l/have wins := (it-elects-itself id))
+           (l/obtain [leads its-too nobody] := (it-is-the-leader id [] (core/new-state id [id]) {} its))
+           (l/apply (what-it-does w token universe id (core/new-state id [id]) (alone id []) (asked id :tick nil 0) its its-too))
+           [(l/simp [asked])]
+           [(l/simp [asked])]
+           [(l/simp [asked])]
+           [(l/simp [asked])]
+           [(l/refine [?_ ?_])
+            [(l/simp [ns/real-events starts asked n/step-of m/dyn-step-of cm/step-events ns/timer es/handled-state wins role its member leads nobody])]
+            [(l/simp [ns/real-state starts asked n/step-of m/dyn-step-of ns/timer es/handled-state wins role])]]]})
+
+(l/deflemma it-takes-a-command
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [id :i32] [commands [:vec :any]] [command :any]]
+  (l/given [few (< (+ (l/len commands) 1) 9223372036854775807)
+            fits (= (cluster/batch-fits? [command]) true)]
+    (= (l/result w (sys/sys-step token (cluster-of universe id (alone id commands)) (asked id :submit command 0)))
+       (cluster-of universe id (alone id (concat commands [command])))))
+  {:proof [(l/have more := (one-more-command id commands command few))
+           (l/obtain [leads its _] := (it-is-the-leader id commands (alone id commands) {} (by (l/simp [alone core/new-state]))))
+           (l/obtain [leads-too its-too nobody] := (it-is-the-leader id (concat commands [command]) (alone id commands) {} its))
+           (l/have takes (= (cluster/takes? (alone id commands) [command]) true) :by [(l/simp [cluster/takes? leads fits])])
+           (l/apply (what-it-does w token universe id (alone id commands) (alone id (concat commands [command])) (asked id :submit command 0) its its-too))
+           [(l/simp [asked])]
+           [(l/simp [asked])]
+           [(l/simp [asked])]
+           [(l/simp [asked])]
+           [(l/refine [?_ ?_])
+            [(l/simp [ns/real-events ns/starts-election? ns/aside? ns/gives-up? asked n/step-of m/dyn-step-of cm/step-events es/handled-state more takes nobody])]
+            [(l/simp [ns/real-state ns/starts-election? ns/aside? ns/gives-up? asked n/step-of m/dyn-step-of es/handled-state more takes])]]]})
+
+(l/deflemma it-forgets
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [id :i32] [st RaftState] [index :i64]]
+  (l/given [its (= (:id st) id)
+            still-its (= (:id (sm/compact! st index w/apply-command)) id)]
+    (= (l/result w (sys/sys-step token (cluster-of universe id st) (asked id :compact nil index)))
+       (cluster-of universe id (sm/compact! st index w/apply-command))))
+  {:proof [(l/apply (what-it-does w token universe id st (sm/compact! st index w/apply-command) (asked id :compact nil index) its still-its))
+           [(l/simp [asked])]
+           [(l/simp [asked])]
+           [(l/simp [asked])]
+           [(l/simp [asked])]
+           [(l/refine [?_ ?_])
+            [(l/simp [ns/real-events ns/starts-election? ns/aside? ns/gives-up? asked n/step-of m/dyn-step-of cm/step-events es/handled-state])]
+            [(l/simp [ns/real-state ns/starts-election? ns/aside? ns/gives-up? asked n/step-of m/dyn-step-of es/handled-state])]]]})
+
+(l/deflemma it-starts-again
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [id :i32] [st RaftState]]
+  (l/given [its (= (:id st) id)]
+    (= (l/result w (sys/sys-step token (cluster-of universe id st) (asked id :start-again nil 0)))
+       (cluster-of universe id (core/restarted st))))
+  {:proof [(l/simp [sys/sys-step asked ns/restart-nodes-after cluster-of ns/restarted-after c/restart-crashed c/restart-node])
+           (l/intro each _)
+           (l/if [same (= each id)]
+             [(l/simp [same its])]
+             [(l/simp [same core/new-state])])]})
+
+(l/deflemma an-action-and-the-rest
+  [[w :world] [token [:maybe :string]] [nodes [:vec Node]] [a SysAction] [more [:vec SysAction]]]
+  (= (l/result w (sys/sys-run-from token nodes (cons a more)))
+     (l/result (l/after w (sys/sys-step token nodes a)) (sys/sys-run-from token (l/result w (sys/sys-step token nodes a)) more)))
+  {:proof [(l/unfold sys/sys-run-from)
+           (l/simp :only [List/foldl-cons])]})
+
+(l/defspec asked-for
+  "The node `id` is asked for all of `commands`."
+  [[id :i32] [commands [:vec :any]]] [:vec SysAction]
+  (map (fn [command] (asked id :submit command 0)) commands))
+
+(l/deflemma it-takes-them-all
+  [[token [:maybe :string]] [universe [:vec :i32]] [id :i32] [commands [:vec :any]] [after [:vec SysAction]]]
+  (l/forall [w :world before [:vec :any]]
+    (l/=> (< (+ (l/len before) (l/len commands)) 9223372036854775807)
+          (l/forall [command :in commands] (= (cluster/batch-fits? [command]) true))
+          (l/exists [v :world]
+            (= (l/result w (sys/sys-run-from token (cluster-of universe id (alone id before)) (concat (asked-for id commands) after)))
+               (l/result v (sys/sys-run-from token (cluster-of universe id (alone id (concat before commands))) after))))))
+  {:proof [(l/induction commands :ih ih
+             [] [(l/intro w before few fit)
+                 (l/exact [w (by (l/simp [asked-for]))])]
+             [command & more] [(l/intro w before few fit)
+                               (l/simp :at few)
+                               (l/have did := (it-takes-a-command w token universe id before command (by l/omega) (fit command List/first-is-in)))
+                               (l/obtain [v rest-is] := (ih (l/after w (sys/sys-step token (cluster-of universe id (alone id before)) (asked id :submit command 0)))
+                                                            (concat before [command]) (by (l/simp) l/omega) (fn [x x-in] (fit x (List/in-rest _ x-in)))))
+                               (l/refine [v ?_])
+                               (l/have first-one (= (concat (asked-for id (cons command more)) after) (cons (asked id :submit command 0) (concat (asked-for id more) after)))
+                                 :by [(l/simp [asked-for])])
+                               (l/rw [first-one an-action-and-the-rest did rest-is])
+                               (l/simp)])]})
+
+(l/defspec the-beginning
+  "What a new cluster's first node is as after: it elects itself, takes `commands` and `last`,
+  forgets all entries before the last one, and starts again."
+  [[id :i32] [commands [:vec :any]] [last :any]] [:vec SysAction]
+  (cons (asked id :tick nil 0)
+        (concat (asked-for id (concat commands [last]))
+                [(asked id :compact nil (+ (l/len commands) 1)) (asked id :start-again nil 0)])))
+
+(l/defthm a-cluster-can-begin-with-what-another-one-made
+  "A node that begins with raft.core/first-state, while the others are new, is where a run comes
+  to in which it did all commands alone. So what holds of runs holds of what comes next."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [id :i32] [commands [:vec :any]] [last :any]]
+  (l/given [few (< (+ (l/len commands) 1) 9223372036854775807)
+            fit (l/forall [command :in (concat commands [last])] (= (cluster/batch-fits? [command]) true))
+            small (= (core/snapshot-ok? (core/entry 1 (+ (l/len commands) 1) last)
+                                        (assoc (core/empty-store) :contents (made-of (concat commands [last])))
+                                        [id])
+                     true)]
+    (= (l/result w (sys/sys-run-cluster universe [id] token (the-beginning id commands last)))
+       (cluster-of universe id (core/first-state id (core/entry 1 (+ (l/len commands) 1) last) (made-of (concat commands [last]))))))
+  {:proof [(l/simp :only [sys/sys-run-cluster the-beginning how-it-boots])
+           (l/rw [an-action-and-the-rest its-timer])
+           (l/obtain [v is] := (it-takes-them-all token universe id (concat commands [last]) _ _ [] (by (l/simp) l/omega) fit))
+           (l/simp :only [List/nil-append] :at is)
+           (l/rw [is])
+           (l/obtain [_ its _] := (it-is-the-leader id (concat commands [last]) (core/new-state id [id]) {} (by (l/simp [core/new-state]))))
+           (l/have last-state := (after-forgetting-the-others id commands last few small))
+           (l/have still-its (= (:id (sm/compact! (alone id (concat commands [last])) (+ (l/len commands) 1) w/apply-command)) id)
+             :by [(l/have whose (= (:id (core/restarted (sm/compact! (alone id (concat commands [last])) (+ (l/len commands) 1) w/apply-command))) id)
+                    :by [(l/rw [last-state]) (l/simp [core/first-state core/new-state])])
+                  (l/simp [core/restarted] :at whose)
+                  (l/exact whose)])
+           (l/rw [an-action-and-the-rest (it-forgets _ token universe id _ _ (by l/omega) its still-its)
+                  an-action-and-the-rest (it-starts-again _ token universe id _ still-its)])
+           (l/simp :only [last-state])
+           (l/simp [sys/sys-run-from])]})
+
+(l/deflemma what-a-lone-leader-keeps-to
+  [[id :i32] [commands [:vec :any]] [history [:vec Entry]]]
+  (l/given [keeps (ns/keeps? (alone id commands) history)]
+    (= (map (fn [e] (:command e)) (List/take (l/len commands) history)) commands))
+  {:proof [(l/obtain [_ _ _ _ [own [_ its-log same]] _] := keeps)
+           (l/obtain [others looks their _] := (how-it-looks commands))
+           (l/have long (= (l/len others) (l/len commands)) :by [(l/rw [(<- their)]) (l/simp)])
+           (l/simp [alone core/new-state] :at [its-log same])
+           (l/rw [(<- its-log) looks] :at same)
+           (l/simp [(<- long)] :at same)
+           (l/rw [(<- long) (<- same)])
+           (l/exact their)]})
+
+(l/defthm its-history-begins-with-them
+  "Whatever happens to the new cluster, its one history begins with the commands of the other
+  one, which are those that the first node has done, and `last`."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [id :i32] [commands [:vec :any]] [last :any] [actions [:vec SysAction]]]
+  (l/given [ok (= (m/dyn-ids-ok? universe [id]) true)
+            there (l/in? id universe)
+            short (< (+ (l/len commands) 1) 9223372036854775807)
+            few (< (sys/work (concat (the-beginning id commands last) actions)) 9223372036854775807)
+            fit (l/forall [command :in (concat commands [last])] (= (cluster/batch-fits? [command]) true))]
+    (l/exists [history [:vec Entry]]
+      (and (ns/numbered? history)
+           (l/forall [k :nat]
+             (= (n/all-keep-to? (l/result w (sys/sys-run-cluster universe [id] token (List/take k (concat (the-beginning id commands last) actions)))) history)
+                true))
+           (= (map (fn [e] (:command e)) (List/take (+ (l/len commands) 1) history)) (concat commands [last])))))
+  {:proof [(l/obtain [history [_ inv] keep _] := (sys/one-history-for-a-run w token universe [id] _ ok (concat (the-beginning id commands last) actions) l/rfl few))
+           (l/refine [history (ns/history-is-numbered universe [id] _ _ history ns/from-nothing inv)
+                      (fn [k] (ns/all-seen-to-keep _ history (fn [n n-in] (And/left (keep k n n-in))))) ?_])
+           (l/have before (= (List/take (+ (l/len commands) 2) (concat (the-beginning id commands last) actions))
+                             (cons (asked id :tick nil 0) (asked-for id (concat commands [last]))))
+             :by [(l/have long (= (l/len (asked-for id (concat commands [last]))) (+ (l/len commands) 1)) :by [(l/simp [asked-for])])
+                  (l/simp :only [the-beginning List/cons-append List/append-assoc List/take-succ-cons])
+                  (l/rw [(List/take-first-of-two long)])])
+           (l/obtain [v is] := (it-takes-them-all token universe id (concat commands [last]) [] _ [] (by (l/simp) l/omega) fit))
+           (l/simp :only [List/nil-append List/append-nil] :at is)
+           (l/have then (= (l/result w (sys/sys-run-cluster universe [id] token (List/take (+ (l/len commands) 2) (concat (the-beginning id commands last) actions))))
+                           (cluster-of universe id (alone id (concat commands [last]))))
+             :by [(l/rw [before])
+                  (l/simp :only [sys/sys-run-cluster how-it-boots])
+                  (l/rw [an-action-and-the-rest its-timer is])
+                  (l/simp [sys/sys-run-from])])
+           (l/have its-node (l/in? {:mem (alone id (concat commands [last])) :disk (alone id (concat commands [last])) :sent []}
+                                   (cluster-of universe id (alone id (concat commands [last]))))
+             :by [(l/unfold cluster-of)
+                  (l/exact (Iff/mpr List/mem-map [id there (by (l/simp))]))])
+           (l/rw [(<- then)] :at its-node)
+           (l/have all := (what-a-lone-leader-keeps-to id (concat commands [last]) history (And/left (keep _ _ its-node))))
+           (l/simp :at all)
+           (l/simp)
+           (l/exact all)]})
+
+(l/defmutant the-first-node-is-not-a-member
+  "Nobody belongs to the new cluster, so nobody ever leads it."
+  core/first-state
+  {(new-state id [id]) (new-state id [])}
+  {:noticed-by [a-cluster-can-begin-with-what-another-one-made]})
+
+(l/defmutant its-log-is-empty
+  "The leader doesn't have the entry that its snapshot ends with, and can't send it to others."
+  core/first-state
+  {[last] []}
+  {:noticed-by [a-cluster-can-begin-with-what-another-one-made]})

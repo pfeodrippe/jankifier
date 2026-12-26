@@ -1,0 +1,279 @@
+(ns db.proof.restoring
+  "A new database that begins with a backup (db.backup) has all that the old one had at the
+  version of the backup. The backup itself is a copy (db.proof.copying), so it is one more node
+  of db.proof.cluster/a-nodes-whole-life. Here is what comes after it."
+  (:require [db.backup :as backup]
+            [db.engine :as engine]
+            [db.node :as node]
+            [db.txn :as txn]
+            [db.proof.cluster :as cluster]
+            [db.proof.database :as database]
+            [db.proof.disk :as disk :refer [Disk]]
+            [db.proof.flushing :as flushing]
+            [db.proof.history :as history]
+            [db.proof.opening :as opening]
+            [db.proof.reading :as pg :refer [Engine State]]
+            [db.proof.rows :as pr :refer [Row]]
+            [db.proof.serializable :as serial]
+            [db.proof.transactions :as txns :refer [Command Outcome Txn]]
+            [db.proof.writing :as writing]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.or :as Or]
+            [raft.core :as core]
+            [raft.cluster :as raft-cluster]
+            [raft.proof.first-state :as first-state]
+            [raft.proof.membership :as m]
+            [raft.proof.model :refer [Entry]]
+            [raft.proof.node :as n]
+            [raft.proof.node-safety :as ns]
+            [raft.proof.system-safety :as sys :refer [SysAction]]))
+
+(l/defschema backup/first-entry! [[engine Engine]] Entry)
+
+;; ---------------------------------------------------------------------------
+;; The history of the new database
+;; ---------------------------------------------------------------------------
+
+(l/defprop goes-on-from?
+  "Whether the history `new` begins with the commands of the first `n` entries of `old`, and
+  then has one that does nothing. That is what the history of a cluster is whose first node
+  begins with raft.core/first-state: see
+  raft.proof.first-state/its-history-begins-with-them."
+  [[old [:vec Entry]] [n :nat] [new [:vec Entry]]]
+  (= (map (fn [e] (:command e)) (List/take (+ n 1) new))
+     (concat (map (fn [e] (:command e)) (List/take n old)) [0])))
+
+(l/deflemma the-same-commands
+  [[old [:vec Entry]] [n :nat] [new [:vec Entry]]]
+  (l/given [goes-on (goes-on-from? old n new)
+            numbered-old (ns/numbered? old)
+            numbered-new (ns/numbered? new)
+            inside (<= n (l/len old))]
+    (and (<= (+ n 1) (l/len new))
+         (= (cluster/commands-of (List/take n new)) (cluster/commands-of (List/take n old)))
+         (= (:command (nth new n)) 0)))
+  {:proof [(l/simp :only [goes-on-from?] :at goes-on)
+           (l/have long (= (l/len (map (fn [e] (:command e)) (List/take (+ n 1) new))) (+ n 1))
+             :by [(l/rw [goes-on]) (l/simp [inside])])
+           (l/have there (<= (+ n 1) (l/len new)) :by [(l/simp :at long) l/omega])
+           (l/refine [there ?_ ?_])
+           [(l/apply List/same-lookups-same-list)
+            (l/intro i)
+            (l/if [small (< i n)]
+              [(l/have in-old (< i (l/len old)) :by [l/omega])
+               (l/have in-new (< i (l/len new)) :by [l/omega])
+               (l/have in-both (< i (l/len (map (fn [e] (:command e)) (List/take n old)))) :by [(l/simp) l/omega])
+               (l/have both (= (nth (map (fn [e] (:command e)) (List/take (+ n 1) new)) i)
+                               (nth (concat (map (fn [e] (:command e)) (List/take n old)) [0]) i))
+                 :by [(l/rw [goes-on])])
+               (l/rw [List/nth-by-lookup List/nth-by-lookup (List/lookup-in-first-list in-both)] :at both)
+               (l/have a := (numbered-old i in-old))
+               (l/have b := (numbered-new i in-new))
+               (l/have small-too (< i (+ n 1)) :by [l/omega])
+               (l/simp [in-old in-new small small-too] :at [a b both])
+               (l/simp [cluster/commands-of cluster/command-of in-old in-new small both a b])]
+              [(l/rw [(List/lookup-outside (by (l/simp [cluster/commands-of]) l/omega))
+                      (List/lookup-outside (by (l/simp [cluster/commands-of]) l/omega))])])]
+           [(l/have both (= (nth (map (fn [e] (:command e)) (List/take (+ n 1) new)) n)
+                            (nth (concat (map (fn [e] (:command e)) (List/take n old)) [0]) n))
+              :by [(l/rw [goes-on])])
+            (l/have in-new (< n (l/len new)) :by [l/omega])
+            (l/simp [in-new inside] :at both)
+            (l/simp [in-new both])]]})
+
+;; ---------------------------------------------------------------------------
+;; The first entry of the new database
+;; ---------------------------------------------------------------------------
+
+(l/deflemma it-has-them-in-the-new-history
+  "The rows of the first entries are those of the same entries of the new history."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [old [:vec Entry]] [n :nat] [new [:vec Entry]]]
+  (l/given [did (cluster/did-the-first? w engine written saved old n)
+            goes-on (goes-on-from? old n new)
+            numbered-old (ns/numbered? old)
+            numbered-new (ns/numbered? new)]
+    (cluster/did-the-first? w engine written saved new n))
+  {:proof [(l/obtain [inside applied log] := did)
+           (l/obtain [more same _] := (the-same-commands old n new goes-on numbered-old numbered-new inside))
+           (l/refine [(by l/omega) applied ?_])
+           (l/rw [same])
+           (l/exact log)]})
+
+(l/deflemma the-number-of-the-next-file-stays
+  [[w :world] [engine Engine] [version :i64] [writes [:map :string :string]]]
+  (l/given [there (l/in-world? w (:state engine))]
+    (= (:next-id (l/deref-in (l/after w (engine/add! engine version writes)) (:state engine)))
+       (:next-id (l/deref-in w (:state engine)))))
+  {:proof [(l/rw [(writing/adding w engine version (by l/omega) writes)])
+           (l/simp [there engine/with-writes])]})
+
+(l/deflemma one-that-does-nothing-is-done
+  "`apply!` of an entry that is no transaction changes nothing but the version."
+  [[w :world] [engine Engine] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (database/did-the-log? w engine written saved log)
+            back (l/returns? w (txn/apply! engine version (txn/nothing)))]
+    (= (:next-id (l/deref-in (l/after w (txn/apply! engine version (txn/nothing))) (:state engine)))
+       (:next-id (l/deref-in w (:state engine)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [right ok] := did)
+           (l/obtain [right-past _] := (serial/right-outcomes log right))
+           (l/obtain [first-as-it-was last-says] := (txns/the-last-request-of-a-client w engine "" (txns/outcomes log) written saved ok right-past))
+           (l/if [asked (l/returns? w (txn/last-answer engine ""))]
+             [(l/have last-is := (last-says asked))
+              (l/obtain [last v is _] := (l/returned asked))
+              (l/simp :only [is] :at [first-as-it-was last-is])
+              (l/simp :at last-is)
+              (l/obtain [[right-now _ _ _ _ _ _ _ _] same] := first-as-it-was)
+              (l/have there := (And/left (And/right (And/left right-now))))
+              (l/have same-state (= (l/deref-in v (:state engine)) (l/deref-in w (:state engine))) := same)
+              (l/have stays (l/forall [writes [:map :string :string]]
+                              (= (:next-id (l/deref-in (l/after v (engine/add! engine version writes)) (:state engine)))
+                                 (:next-id (l/deref-in w (:state engine)))))
+                :by [(l/intro writes)
+                     (l/rw [(the-number-of-the-next-file-stays v engine version (by l/omega) writes there) same-state])])
+              (l/if [again (<= -1 (:request last))]
+                [(l/simp [txn/apply! txn/nothing is again])
+                 (l/exact (stays _))]
+                [(l/if [seen (= (txn/readable? 0 version) true)]
+                   [(l/simp [txn/apply! txn/nothing is again seen txn/still-so? txn/no-key-changed? txn/no-range-changed?])
+                    (l/exact (stays _))]
+                   [(l/simp [txn/apply! txn/nothing is again seen])
+                    (l/exact (stays _))])])]
+             [(l/obtain [thrown v is] := (l/threw asked))
+              (l/simp [txn/apply! txn/nothing is] :at back)])]})
+
+(l/deflemma flushed-to-the-last-one
+  "When `flush!` returns, the engine did the same entries, and all of them are in files."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat]]
+  (l/given [did (cluster/did-the-first? w engine written saved history n)
+            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            back (l/returns? w (engine/flush! engine))]
+    (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+      (and (cluster/did-the-first? (l/after w (engine/flush! engine)) engine has now history n)
+           (= (:flushed (l/deref-in (l/after w (engine/flush! engine)) (:state engine))) n))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [inside applied [right log]] := did)
+           (l/have right-now := (And/left log))
+           (l/obtain [has now log-now applied-now _ _] := (history/flushing-keeps-it w engine written saved _ log room))
+           (l/obtain [_ _ [_ _ _ _ _ _ _ _ _ all _ _ _]] := ((And/left (flushing/flushing w engine written saved right-now room)) back))
+           (l/refine [has now [inside (by (l/rw [applied-now]) (l/exact applied)) right log-now] ?_])
+           (l/rw [(And/right (all l/rfl)) applied])]})
+
+(l/deflemma the-first-entry-is-done
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [old [:vec Entry]] [n :nat] [new [:vec Entry]]]
+  (l/given [did (cluster/did-the-first? w engine written saved old n)
+            goes-on (goes-on-from? old n new)
+            numbered-old (ns/numbered? old)
+            numbered-new (ns/numbered? new)
+            short (< (l/len new) 9223372036854775808)
+            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            back (l/returns? w (backup/first-entry! engine))]
+    (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+      (and (cluster/did-the-first? (l/after w (backup/first-entry! engine)) engine has now new (+ n 1))
+           (= (:flushed (l/deref-in (l/after w (backup/first-entry! engine)) (:state engine))) (+ n 1))
+           (= (:index (l/result w (backup/first-entry! engine))) (+ n 1)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [more _ command] := (the-same-commands old n new goes-on numbered-old numbered-new (And/left did)))
+           (l/have applied := (And/left (And/right did)))
+           (l/have version := applied)
+           (l/simp :at version)
+           (l/have did-new := (it-has-them-in-the-new-history w engine written saved old n new did goes-on numbered-old numbered-new))
+           (l/have number := (numbered-new n (by l/omega)))
+           (l/have is-nothing (= (txn/in-command 0) (txn/nothing)) :by [(l/simp [txn/in-command txn/valid?])])
+           (l/have its-log := (And/right (And/right did-new)))
+           (l/have then := (And/left (cluster/the-next-entry w engine written saved new n did-new numbered-new short (by l/omega))))
+           (l/simp :only [number command is-nothing] :at then)
+           (l/if [done (l/returns? w (txn/apply! engine (+ (l/int n) 1) (txn/nothing)))]
+             [(l/have now-did := (then done))
+              (l/have same-id := (one-that-does-nothing-is-done w engine (+ (l/int n) 1) (by l/omega) written saved _ its-log done))
+              (l/obtain [_ u is _] := (l/returned done))
+              (l/simp :only [is] :at [now-did same-id])
+              (l/have then-id (= (:next-id (l/deref-in u (:state engine))) (:next-id (l/deref-in w (:state engine)))) := same-id)
+              (l/if [flushed (l/returns? u (engine/flush! engine))]
+                [(l/obtain [has now did-all all-flushed] := (flushed-to-the-last-one u engine written saved new (+ n 1) now-did (by (l/rw [then-id]) (l/exact room)) flushed))
+                 (l/obtain [_ v is-too _] := (l/returned flushed))
+                 (l/simp :only [is-too] :at [did-all all-flushed])
+                 (l/refine [has now ?_])
+                 (l/simp [backup/first-entry! node/apply-entries! engine/applied version core/entry is-nothing is is-too])
+                 (l/exact [did-all all-flushed])]
+                [(l/obtain [thrown v is-too] := (l/threw flushed))
+                 (l/simp [backup/first-entry! node/apply-entries! engine/applied version core/entry is-nothing is is-too] :at back)])]
+             [(l/obtain [thrown v is] := (l/threw done))
+              (l/simp [backup/first-entry! node/apply-entries! engine/applied version core/entry is-nothing is] :at back)])]})
+
+(l/defthm a-new-database-has-what-the-backup-had
+  "An engine has the files of a backup, which has the first `n` entries of the old history, and
+  `first-entry!` returned. Then the directory has those and the first entry of the new history,
+  whatever happens to the process and to the machine. The next process that opens it has them
+  all, so its raft can go on behind them, and there is nothing else."
+  [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [old [:vec Entry]] [n :nat] [new [:vec Entry]]]
+  (l/given [did (cluster/did-the-first? w engine written saved old n)
+            goes-on (goes-on-from? old n new)
+            numbered-old (ns/numbered? old)
+            numbered-new (ns/numbered? new)
+            short (< (l/len new) 9223372036854775808)
+            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            back (l/returns? w (backup/first-entry! engine))
+            crash (opening/after-a-crash? (l/deref-in (l/after w (backup/first-entry! engine)) disk/disk) (l/deref-in v disk/disk))]
+    (and (= (:index (l/result w (backup/first-entry! engine))) (+ n 1))
+         (cluster/has-the-first? v nil (:dir engine) new (+ n 1))
+         (l/=> (l/returns? v (engine/open! (:dir engine)))
+               (l/exists [another Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+                 (and (= (l/result v (engine/open! (:dir engine))) another)
+                      (cluster/did-the-first? (l/after v (engine/open! (:dir engine))) another has now new (+ n 1)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [has now did-all all-flushed index] := (the-first-entry-is-done w engine written saved old n new did goes-on numbered-old numbered-new short room back))
+           (l/refine [index ?_ (fn [opened] ?_)])
+           [(l/obtain [inside applied [_ log]] := did-all)
+            (l/exact [has now inside (Or/inr [l/rfl (cluster/what-it-leaves _ v engine has now _ _ log applied crash)])])]
+           [(l/obtain [another has-then now-then m is at-least at-most did-them] := (cluster/after-a-crash _ v engine has now new (+ n 1) did-all numbered-new crash opened))
+            (l/have all (= m (+ n 1)) :by [l/omega])
+            (l/subst all)
+            (l/exact [another has-then now-then is did-them])]]})
+
+(l/defthm the-new-cluster-goes-on-from-the-backup
+  "The new cluster begins with a node that has only the last entry in its log, but it is where a
+  run comes to in which that node did all the entries itself
+  (raft.proof.first-state/a-cluster-can-begin-with-what-another-one-made). So whatever it does
+  from there on, all its nodes keep to one history, and that begins with what the backup has."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [id :i32] [old [:vec Entry]] [n :nat] [actions [:vec SysAction]]]
+  (l/let [commands (map (fn [e] (:command e)) (List/take n old))
+          all (concat (first-state/the-beginning id commands 0) actions)]
+    (l/given [ok (= (m/dyn-ids-ok? universe [id]) true)
+              there (l/in? id universe)
+              inside (<= n (l/len old))
+              few (< (sys/work all) 9223372036854775807)
+              short (< (+ n 1) 9223372036854775807)
+              fit (l/forall [command :in (concat commands [0])] (= (raft-cluster/batch-fits? [command]) true))]
+      (l/exists [new [:vec Entry]]
+        (and (ns/numbered? new)
+             (l/forall [k :nat]
+               (= (n/all-keep-to? (l/result w (sys/sys-run-cluster universe [id] token (List/take k all))) new)
+                  true))
+             (goes-on-from? old n new)))))
+  {:proof [(l/intro commands all ok there inside few short fit)
+           (l/have long (= (l/len (map (fn [e] (:command e)) (List/take n old))) n) :by [(l/simp [inside])])
+           (l/obtain [new numbered keep begins] := (first-state/its-history-begins-with-them w token universe id _ 0 actions ok there (by (l/rw [long]) (l/exact short)) few fit))
+           (l/rw [long] :at begins)
+           (l/exact [new numbered keep begins])]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that the theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant the-first-entry-stays-in-memory
+  "After a crash the new node is behind its own log, and there is no other to copy from."
+  backup/first-entry!
+  {(engine/flush! engine) nil}
+  {:noticed-by [a-new-database-has-what-the-backup-had]})
+
+(l/defmutant the-first-entry-has-the-number-of-the-last
+  "The engine did that number already, so the entry isn't behind what the backup has."
+  backup/first-entry!
+  {(inc (engine/applied engine)) (engine/applied engine)}
+  {:noticed-by [a-new-database-has-what-the-backup-had]})

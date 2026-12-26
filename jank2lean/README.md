@@ -404,6 +404,7 @@ Each has a docstring: `(doc l/induction)`, or `C-c C-d C-d` in CIDER. An example
 | Fact | What it says |
 | --- | --- |
 | `l/get-after-assoc`, `l/get-after-dissoc` | what `(get (assoc m k v) j)` finds, and `(get (dissoc m k) j)` |
+| `l/assoc-again` | `(assoc (assoc m k a) k b)` is `(assoc m k b)` |
 | `l/count-after-assoc`, `l/count-after-dissoc` | how many values of a map pass a test after `(assoc m k v)` and `(dissoc m k)` |
 | `l/range-goes-up` | each number of `(range a b)` is less than those behind it |
 | `l/doseq-keeps`, `l/doseq-each`, `l/doseq-fold` | what holds before a `doseq` and is kept by each step holds after it; the same when a step may throw; the `doseq` as a `reduce` |

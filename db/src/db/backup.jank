@@ -1,0 +1,65 @@
+(ns db.backup
+  "All data of a database in a directory, and a new database that begins with it.
+
+  A backup is a copy (db.copy) of the files of one node, which goes on meanwhile. It has the
+  database as it was at one version: each transaction up to it, and none after.
+
+  A new database begins with one node, which has the rows of the backup, and in its log one
+  entry that does nothing, in the place behind them. The other nodes are added to it
+  (db.client/add-node!), and copy its files."
+  (:require [db.client :as client]
+            [db.copy :as copy]
+            [db.engine :as engine]
+            [db.node :as node]
+            [raft.core :as core]
+            [raft.durable :as durable]
+            [raft.storage :as storage]))
+
+(defn check!
+  "Read all blocks of all files of `engine`. Throws when one of them is damaged."
+  [engine]
+  (doseq [run (:runs (deref (:state engine)))
+          n (range (count (:index run)))]
+    (engine/read-block! engine run n))
+  nil)
+
+(defn backup!
+  "Copy the data of the node that `conn` is connected to into the directory `dir`, which is
+  made. It has everything up to the version `least`, and maybe more. Returns the version."
+  [conn least dir]
+  (when (durable/file-exists? dir)
+    (throw (ex-info (str "db: " dir " is there already") {:dir dir})))
+  (durable/make-dir! dir)
+  (copy/copy-all! (copy/new-copy dir least)
+                  (fn [question] (:reply (client/told! (client/ask! conn {:ask :copy :question question})))))
+  (let [engine (engine/open! dir)]
+    (check! engine)
+    (engine/applied engine)))
+
+(defn first-entry!
+  "Do the first entry of a new database, which has the rows of `engine`: it does nothing. All is
+  in files then. Returns the entry."
+  [engine]
+  (let [entry (core/entry 1 (inc (engine/applied engine)) 0)]
+    (node/apply-entries! engine [entry])
+    (engine/flush! engine)
+    entry))
+
+(defn restore!
+  "Make the data directory `dir` of the node `id`, which begins a new database alone, with what
+  the backup in `from` has. Returns the version that it begins with."
+  [id from dir]
+  (when (node/made? dir)
+    (throw (ex-info (str "db: " dir " has a node's data already") {:dir dir})))
+  (when-not (durable/file-exists? (engine/files-path from))
+    (throw (ex-info (str "db: " from " has no backup, or one that wasn't finished") {:dir from})))
+  (durable/make-dir! dir)
+  (let [backup (engine/open! from)]
+    (copy/copy-all! (copy/new-copy (copy/new-dir! dir) (engine/flushed backup))
+                    (fn [question] (copy/answer! backup question))))
+  (let [engine (copy/use-new-dir! dir)
+        _ (check! engine)
+        entry (first-entry! engine)]
+    ;; last, as the node is made once it has this
+    (storage/open! (node/log-dir dir) (core/first-state id entry nil))
+    (:index entry)))

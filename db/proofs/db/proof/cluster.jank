@@ -879,9 +879,9 @@
            (goes-on-by-itself? ((worlds p) i) ((worlds p) (+ i 1)) ((engines p) i) ((engines p) (+ i 1)) ((dirs p) i) history (committed i)))
       (and (= ((engines p) (+ i 1)) nil)
            (l/forall [j :nat] (l/=> (<= j i) (not= ((dirs p) j) ((dirs p) (+ i 1)))))
-           (l/exists [q :nat]
+           (l/exists [q :nat least :i64]
              (and (< q nodes)
-                  (copying/copied? (worlds q) (engines q) i ((worlds p) (+ i 1)) ((dirs p) (+ i 1))))))))
+                  (copying/copied? (worlds q) (engines q) i ((worlds p) (+ i 1)) ((dirs p) (+ i 1)) least))))))
 
 (l/defprop lives?
   "Whether each of the `nodes` goes on, from each moment to the next, as nodes do. At the moment
@@ -892,13 +892,17 @@
   (l/forall [p :nat i :nat]
     (l/=> (< p nodes) (< i moments) (goes-on? worlds engines dirs history committed nodes p i))))
 
-(l/defprop begins-empty?
-  "Whether each of the `nodes` begins stopped, with an empty directory."
-  [[worlds [:fn :nat [:fn :nat :world]]] [engines [:fn :nat [:fn :nat [:maybe Engine]]]] [dirs [:fn :nat [:fn :nat :string]]] [nodes :nat]]
+(l/defprop begins?
+  "Whether each of the `nodes` begins stopped, with an empty directory, or with one that has the
+  first `base` entries of the history: the first node of a database that begins with a backup
+  has them (db.proof.restoring). In any other database `base` is 0."
+  [[worlds [:fn :nat [:fn :nat :world]]] [engines [:fn :nat [:fn :nat [:maybe Engine]]]] [dirs [:fn :nat [:fn :nat :string]]]
+   [history [:vec Entry]] [base :nat] [nodes :nat]]
   (l/forall [p :nat]
     (l/=> (< p nodes)
           (and (= ((engines p) 0) nil)
-               (copying/empty-directory? (l/deref-in ((worlds p) 0) disk/disk) ((dirs p) 0))))))
+               (or (copying/empty-directory? (l/deref-in ((worlds p) 0) disk/disk) ((dirs p) 0))
+                   (has-the-first? ((worlds p) 0) nil ((dirs p) 0) history base))))))
 
 (l/deflemma a-copied-directory-has-a-beginning
   "The node that copied has done what the other one had in files."
@@ -915,8 +919,8 @@
 
 (l/deflemma until-any-moment
   [[worlds [:fn :nat [:fn :nat :world]]] [engines [:fn :nat [:fn :nat [:maybe Engine]]]] [committed [:fn :nat :nat]] [dirs [:fn :nat [:fn :nat :string]]]
-   [history [:vec Entry]] [nodes :nat] [now :nat]]
-  (l/given [new (begins-empty? worlds engines dirs nodes)
+   [history [:vec Entry]] [base :nat] [nodes :nat] [now :nat]]
+  (l/given [new (begins? worlds engines dirs history base nodes)
             numbered (ns/numbered? history)
             short (< (l/len history) 9223372036854775808)
             life (lives? worlds engines committed dirs history nodes now)]
@@ -924,22 +928,25 @@
       (l/=> (< p nodes) (<= i now)
             (l/exists [n :nat]
               (and (has-the-first? ((worlds p) i) ((engines p) i) ((dirs p) i) history n)
-                   (or (= n 0) (l/exists [j :nat] (and (< j i) (<= n (committed j))))))))))
+                   (or (<= n base) (l/exists [j :nat] (and (< j i) (<= n (committed j))))))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/induction now :ih ih
              0 [(l/intro p i real none)
                 (l/have is (= i 0) :by [l/omega])
                 (l/subst is)
-                (l/obtain [stopped [no-names none-synced none-seen its-dir its-parent]] := (new p real))
-                (l/have on-disk := (history/a-new-directory _ ((dirs p) 0) (fn [_] []) [no-names none-synced none-seen] its-dir its-parent))
-                (l/exact [0 [_ _ (by l/omega) (Or/inr [stopped on-disk])] (Or/inl l/rfl)])]
+                (l/obtain [stopped begins] := (new p real))
+                (l/rcases begins [[no-names none-synced none-seen its-dir its-parent] has-them])
+                [(l/have on-disk := (history/a-new-directory _ ((dirs p) 0) (fn [_] []) [no-names none-synced none-seen] its-dir its-parent))
+                 (l/exact [0 [_ _ (by l/omega) (Or/inr [stopped on-disk])] (Or/inl (by l/omega))])]
+                [(l/rw [stopped])
+                 (l/exact [base has-them (Or/inl (by l/omega))])]]
              (inc k) [(l/have so-far := (ih (fn [p i real before] (life p i real (by l/omega)))))
                       (l/intro p i real inside)
                       (l/if [old (<= i k)]
                         [(l/exact (so-far p i real old))]
                         [(l/have is (= i (+ k 1)) :by [l/omega])
                          (l/subst is)
-                         (l/rcases (life p k real (by l/omega)) [[stays step] [stopped fresh [q [exists copied]]]])
+                         (l/rcases (life p k real (by l/omega)) [[stays step] [stopped fresh [q [least [in-range [exists copied]]]]]])
                          [(l/obtain [n [written [saved has-them]] told] := (so-far p k real (by l/omega)))
                           (l/obtain [has now m has-now at-most _] := (a-node-keeps-a-beginning _ _ _ _ _ written saved history (committed k) n has-them numbered short step))
                           (l/refine [m [has now (by (l/rw [stays]) (l/exact has-now))] ?_])
@@ -971,7 +978,7 @@
                                         [(l/exact (Or/inl own))]
                                         [(l/exact (Or/inr new-one))]])
                                  (l/exact (the-same-bytes-whenever-it-is-asked (worlds q) (engines q) (dirs q) history committed k it-has numbered short its-life))])
-                          (l/obtain [t e before runs copy] := (copying/a-copy-has-what-the-other-node-had (worlds q) (engines q) k _ _ is-right same copied))
+                          (l/obtain [t e before runs _ copy] := (copying/a-copy-has-what-the-other-node-had (worlds q) (engines q) k _ _ least (by l/omega) is-right same copied))
                           (l/obtain [n [written [saved [_ has-them]]] told] := (so-far q t exists before))
                           (l/rcases has-them [[d [is _ did]] [none _]])
                           [(l/rw [runs] :at is)
@@ -992,17 +999,17 @@
   that wasn't committed by then: also when it copied the files of another node, which went on
   meanwhile."
   [[worlds [:fn :nat [:fn :nat :world]]] [engines [:fn :nat [:fn :nat [:maybe Engine]]]] [committed [:fn :nat :nat]] [dirs [:fn :nat [:fn :nat :string]]]
-   [history [:vec Entry]] [nodes :nat] [p :nat] [now :nat]]
-  (l/given [new (begins-empty? worlds engines dirs nodes)
+   [history [:vec Entry]] [base :nat] [nodes :nat] [p :nat] [now :nat]]
+  (l/given [new (begins? worlds engines dirs history base nodes)
             numbered (ns/numbered? history)
             short (< (l/len history) 9223372036854775808)
             life (lives? worlds engines committed dirs history nodes now)
             real (< p nodes)]
     (l/exists [n :nat]
       (and (has-the-first? ((worlds p) now) ((engines p) now) ((dirs p) now) history n)
-           (or (= n 0) (l/exists [i :nat] (and (< i now) (<= n (committed i))))))))
+           (or (<= n base) (l/exists [i :nat] (and (< i now) (<= n (committed i))))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/exact (until-any-moment worlds engines committed dirs history nodes now new numbered short life p now real (Nat/le-refl now)))]})
+   :proof [(l/exact (until-any-moment worlds engines committed dirs history base nodes now new numbered short life p now real (Nat/le-refl now)))]})
 
 ;; ---------------------------------------------------------------------------
 ;; Mistakes that the theorems notice

@@ -69,6 +69,33 @@ target/db remove 3
 
 A program can do it with `db.client/add-node!` and `remove-node!`. Clients go on meanwhile.
 
+### Back up and restore
+
+```bash
+target/db backup 2 /backups/today      # the data of node 2, which goes on meanwhile
+```
+
+The directory has the database as it was at one version: each transaction up to it, and none
+after. It has at least all that was committed when the command began. It is read once more at the
+end, and a damaged one gives an error.
+
+A new database begins with one node, and the others join it. Give it another `DB_TOKEN`, and
+don't start the nodes of the old one with it: they would take each other for one database.
+
+```bash
+export DB_NODE=1 DB_DIR=/var/lib/new-db/1
+target/db restore /backups/today       # nothing may be in DB_DIR yet
+target/db
+# On the others, with their own DB_NODE and DB_DIR:
+target/db join
+target/db
+# Anywhere:
+target/db add 2
+target/db add 3
+```
+
+A program can do it with `db.backup/backup!` and `restore!`.
+
 ### Encrypted links
 
 With these four files all links are encrypted (TLS), between nodes and to clients, and
@@ -102,6 +129,7 @@ export DB_TLS_CERT=node.crt DB_TLS_KEY=node.key DB_TLS_CA=nodes-ca.crt DB_TLS_CL
 | `db.node` | does the committed entries of Raft's log, in their order |
 | `db.engine`, `db.file`, `db.blocks`, `db.rows` | the rows of one node: new ones in memory, the others in sorted files, which are merged |
 | `db.copy` | the files of another node, for one that missed too much |
+| `db.backup` | a copy of one node's files, and a new database that begins with it |
 
 A transaction reads at the version that the leader had when it began (after a majority said
 that it still leads), keeps its writes to itself, and at the end sends both to the leader: what
@@ -122,8 +150,10 @@ The proofs are in [`proofs/db/proof`](proofs/db/proof), about the functions that
 | `reads/the-newest-version-is-the-commit-index` | A node gives that version only when it has done all that it knows to be committed. |
 | `clients/what-any-node-answers-is-true` | A node that says that a transaction was committed or refused says what is so in the one history of the cluster. |
 | `serializable/each-request-is-done-once` | However often a client asks again. |
-| `cluster/a-nodes-whole-life` | From an empty directory on, through crashes at any moment, each node has done a beginning of that history, and nothing that wasn't committed: also one that copied the files of another. |
-| `copying/a-copy-has-what-the-other-node-had` | A copy has the same rows in files as the other node had at some moment, though that one goes on while its files are read, flushes, merges, or starts anew. |
+| `cluster/a-nodes-whole-life` | From an empty directory on, or one with a restored backup, through crashes at any moment, each node has done a beginning of that history, and nothing that wasn't committed: also one that copied the files of another. |
+| `copying/a-copy-has-what-the-other-node-had` | A copy has the same rows in files as the other node had at some moment, though that one goes on while its files are read, flushes, merges, or starts anew. All up to the version that was asked for is in it. A backup is such a copy. |
+| `restoring/a-new-database-has-what-the-backup-had` | When the first entry of a new database is done, its first node has all that the backup has, and nothing else, also after a power loss. |
+| `restoring/the-new-cluster-goes-on-from-the-backup` | Whatever the new cluster does, all its nodes keep to one history, which begins with the transactions of the backup. |
 | `cluster/all-nodes-read-the-same`, `all-nodes-scan-the-same` | At a version that both have, any two nodes give the same. |
 | `shortening/what-is-forgotten-is-in-files` | Raft's log is shortened from time to time. What a node forgets of it is in the node's files by then, synced. |
 | `raft.proof.links/nobody-is-heard-before-their-certificate-is-checked` | On an encrypted link nothing is read, or sent, before OpenSSL says that the other side's certificate is right. |
@@ -145,6 +175,8 @@ What isn't proved, only tested:
 - That a copy begins in an empty directory with a number that the node never had before
   (`db.copy/begin!`), and that `db.copy/handle!` gives each message to the functions that the
   theorems on copies are about. The theorem on a node's life takes both as given.
+- That `db.backup/restore!` and `db.copy/copy-all!` call those functions one after the other: the
+  loop that asks for part after part, and the files that a restored node begins with.
 - `db.client`, the sockets, and that things go on: no theorem says that a call returns.
 
 ## Tests
@@ -152,9 +184,11 @@ What isn't proved, only tested:
 - One file of proofs: `lein prove proofs/db/proof/cluster.jank '@check db.proof.cluster'`
 - All of them: `../jank2lean/tools/prove-all.sh --jobs 6`
 - Every node replaced by a new one while clients use them: `./tools/run-with-new-nodes.sh 60`
+- A backup is taken while clients write, and a new database begins with it, gets its other nodes,
+  and has the same rows: `./tools/run-with-a-backup.sh 40 4`
 - Real processes, killed, frozen and cut off from each other while clients use them, with Elle
   as the judge of what the clients saw: `./tools/run-under-faults.sh 120` (needs `clojure`).
-  Both scripts encrypt all links with `ENCRYPTED=yes` before them.
+  All three scripts encrypt all links with `ENCRYPTED=yes` before them.
   To see that it can notice a mistake, let `db.requests/begin!` answer without asking the
   other nodes: Elle then finds clients that read an old state from a leader that was cut off.
 
