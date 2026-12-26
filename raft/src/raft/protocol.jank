@@ -2,6 +2,7 @@
   "Production Raft protocol extensions over raft.core:
   - PreVote (Ongaro PhD §9.6): prevents partitioned/disruptive nodes from
     bumping cluster terms before confirming a quorum would grant a vote.
+  - Check quorum (Ongaro PhD §6.2): a leader that no majority answers leads no longer.
   - ReadIndex (Ongaro PhD §6.4): linearizable reads served directly from the
     leader's commit-index after confirming leadership with a quorum and a
     current-term commit, without appending log entries."
@@ -79,6 +80,44 @@
   (if (pre-vote-won? state pv)
     (core/start-election state)
     state))
+
+;; ---------------------------------------------------------------------------
+;; A leader that is cut off (Ongaro PhD §6.2). The others may have a newer one, which it
+;; can't hear, so it leads only as long as a majority answers it. `heard` is who answered the
+;; leader of a :term, and :until when a majority of the members has to have done so.
+;; ---------------------------------------------------------------------------
+
+(defn nobody-heard []
+  {:term 0 :until 0 :from []})
+
+(defn heard-from
+  "`heard`, and that `peer` answered in `term`."
+  [heard peer term]
+  (if (= term (:term heard))
+    (assoc heard :from (core/add-vote (:from heard) peer))
+    heard))
+
+(defn majority-answers? [state heard]
+  (let [peers (:peers state)
+        there (cons (:id state) (:from heard))]
+    (core/majority? peers (filterv (fn [id] (core/member? peers id)) there))))
+
+(defn cut-off?
+  "Whether the node leads although no majority answered it in the time that they had."
+  [state heard now]
+  (and (= (:role state) :leader)
+       (= (:term heard) (:current-term state))
+       (>= now (:until heard))
+       (not (majority-answers? state heard))))
+
+(defn listen
+  "What a leader counts on from now on: when the time is over, or in a new term, everybody
+  has to answer again within `timeout`."
+  [state heard now timeout]
+  (if (and (= (:role state) :leader)
+           (or (not= (:term heard) (:current-term state)) (>= now (:until heard))))
+    {:term (:current-term state) :until (+' now timeout) :from []}
+    heard))
 
 ;; ---------------------------------------------------------------------------
 ;; ReadIndex (Ongaro PhD §6.4)

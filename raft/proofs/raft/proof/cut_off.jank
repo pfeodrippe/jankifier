@@ -1,0 +1,227 @@
+(ns raft.proof.cut-off
+  "A leader leads only as long as a majority answers it (raft.server/tick!). One that is cut
+  off from the others can't hear that they have a newer one, and its clients would wait for
+  it in vain.
+
+    - after-two-timeouts-of-silence-nobody-leads: how long it takes.
+    - who-has-a-majority-goes-on: it isn't too strict.
+    - only-members-count, an-old-answer-doesn-t-count: whose answers are meant.
+
+  That giving up breaks no promise of Raft is in raft.proof.node-safety and
+  raft.proof.system-safety: a leader may do it at any time."
+  (:require [jank2lean :as l :refer [by ?_]]
+            [raft.core :as core]
+            [raft.protocol :as protocol]
+            [raft.server :as server]
+            [raft.proof.crash :refer [Step]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.model :refer [Heard RaftState]]
+            [raft.proof.node :as n]
+            [raft.proof.node-safety :as ns]
+            [raft.proof.world :as w :refer [Server]]
+            [lean.core :refer [if-fails if-holds]]
+            [lean.eq :as Eq]
+            [lean.list :as List]))
+
+;; ---------------------------------------------------------------------------
+;; Who counts
+;; ---------------------------------------------------------------------------
+
+(l/defthm only-members-count
+  "The answer of a node that has no vote, a learner for example, changes nothing."
+  [[st RaftState] [heard Heard] [peer :i32] [term :nat]]
+  (l/given [no-vote (= (core/member? (:peers st) peer) false)]
+    (= (protocol/majority-answers? st (protocol/heard-from heard peer term))
+       (protocol/majority-answers? st heard))
+    {:proof
+     [(l/if [now (= term (:term heard))]
+        (l/if [again (= (core/member? (:from heard) peer) true)]
+          (l/simp [protocol/heard-from core/add-vote now again])
+          (l/simp [protocol/majority-answers? protocol/heard-from core/add-vote now again no-vote
+                   List/filter-cons List/filter-append]))
+        (l/simp [protocol/heard-from now]))]}))
+
+(l/defthm an-old-answer-doesn-t-count
+  "An answer in another term changes nothing."
+  [[heard Heard] [peer :i32] [term :nat]]
+  (l/given [other (not= term (:term heard))]
+    (= (protocol/heard-from heard peer term) heard)
+    {:proof [(l/simp [protocol/heard-from other])]}))
+
+;; ---------------------------------------------------------------------------
+;; When a leader gives up
+;; ---------------------------------------------------------------------------
+
+(l/defthm who-has-a-majority-goes-on
+  "A leader that a majority answered leads on, in the same state."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [tick (= (:kind step) :tick)
+            leads (= (:role st) :leader)
+            heard (= (protocol/majority-answers? st (:heard (:waits step))) true)]
+    (= (:state (l/result w (n/act st step))) st)
+    {:proof
+     [(l/have goes-on (= (ns/gives-up? st step) false)
+        :by [(l/simp [ns/gives-up? protocol/cut-off? heard])])
+      (l/rw [(ns/act-heartbeat w st step tick leads goes-on)])
+      (l/simp [raft.proof.crash/act server/heartbeat-or-election! w/time-zero server/tick-at! server/alive?
+               w/model-server w/event tick leads cs/broadcast-append-world cs/broadcast-learners-world])]}))
+
+(defn time-of [server]
+  ((:clock server)))
+(l/defschema time-of [[server Server]] :i64)
+
+(l/defspec at
+  "The server when its clock says `now`."
+  [[srv Server] [now :i64]] Server
+  (assoc srv :clock (fn [_] now)))
+
+(l/deflemma after-a-heartbeat
+  "A heartbeat changes neither the state nor whom the leader heard."
+  [[w :world] [srv Server]]
+  (l/given [leads (= (:role (l/deref-in w (:state srv))) :leader)]
+    (and (= (l/heap (l/after w (server/heartbeat-or-election! srv)) RaftState) (l/heap w RaftState))
+         (= (l/heap (l/after w (server/heartbeat-or-election! srv)) Heard) (l/heap w Heard))
+         (= (l/heap (l/after w (server/heartbeat-or-election! srv)) :bool) (l/heap w :bool)))
+    {:proof
+     [(l/simp [server/heartbeat-or-election! server/tick-at! server/alive? leads
+               cs/broadcast-append-world cs/broadcast-learners-world])
+      l/grind]}))
+
+(l/deflemma after-a-tick
+  "What a leader's timer does to its state, and to whom it heard."
+  [[w :world] [srv Server]]
+  (l/given [leads (= (:role (l/deref-in w (:state srv))) :leader)
+            alive (= (l/deref-in w (:alive srv)) true)
+            state-there (l/in-world? w (:state srv))
+            heard-there (l/in-world? w (:heard srv))
+            alive-there (l/in-world? w (:alive srv))]
+    (and (= (l/deref-in (l/after w (server/tick! srv)) (:state srv))
+            (if (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) true)
+              (core/restarted (l/deref-in w (:state srv)))
+              (l/deref-in w (:state srv))))
+         (= (l/deref-in (l/after w (server/tick! srv)) (:alive srv)) true)
+         (l/in-world? (l/after w (server/tick! srv)) (:state srv))
+         (l/in-world? (l/after w (server/tick! srv)) (:heard srv))
+         (l/in-world? (l/after w (server/tick! srv)) (:alive srv))
+         (l/implies (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) false)
+           (= (l/deref-in (l/after w (server/tick! srv)) (:heard srv))
+              (protocol/listen (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)
+                               (:election-timeout srv)))))
+    {:proof
+     [(l/if [cut (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) true)]
+        [(l/simp [time-of state-there heard-there alive-there] :at [cut alive leads])
+         (l/simp [time-of server/tick! server/alive? server/step-aside! w/reset-deadline-model w/persist-model w/event
+                  alive cut state-there heard-there alive-there])]
+        [(l/simp [time-of state-there heard-there alive-there] :at [cut alive leads])
+         (l/simp [time-of server/tick! server/alive? alive cut after-a-heartbeat leads state-there heard-there alive-there])])]}))
+
+(l/deflemma after-a-tick-at
+  "The same, for its timer at `now`."
+  [[w :world] [srv Server] [now :i64]]
+  (l/given [leads (= (:role (l/deref-in w (:state srv))) :leader)
+            alive (= (l/deref-in w (:alive srv)) true)
+            state-there (l/in-world? w (:state srv))
+            heard-there (l/in-world? w (:heard srv))
+            alive-there (l/in-world? w (:alive srv))]
+    (and (= (l/deref-in (l/after w (server/tick! (at srv now))) (:state srv))
+            (if (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) true)
+              (core/restarted (l/deref-in w (:state srv)))
+              (l/deref-in w (:state srv))))
+         (= (l/deref-in (l/after w (server/tick! (at srv now))) (:alive srv)) true)
+         (l/in-world? (l/after w (server/tick! (at srv now))) (:state srv))
+         (l/in-world? (l/after w (server/tick! (at srv now))) (:heard srv))
+         (l/in-world? (l/after w (server/tick! (at srv now))) (:alive srv))
+         (l/implies (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) false)
+           (= (l/deref-in (l/after w (server/tick! (at srv now))) (:heard srv))
+              (protocol/listen (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now (:election-timeout srv)))))
+    {:proof [(l/exact (after-a-tick w (at srv now) leads alive state-there heard-there alive-there))]}))
+
+(l/deflemma everybody-is-asked-again
+  "When the time is over nobody has answered yet, and all have one more timeout to do so."
+  [[st RaftState] [heard Heard] [now :i64] [srv Server] [later :i64]]
+  (l/given [leads (= (:role st) :leader)
+            needs-others (= (core/majority? (:peers st) (filterv (fn [id] (core/member? (:peers st) id)) [(:id st)])) false)
+            over (or (not= (:term heard) (:current-term st)) (<= (:until heard) now))
+            passed (<= (+' now (:election-timeout srv)) later)]
+    (= (protocol/cut-off? st (protocol/listen st heard now (:election-timeout srv)) later) true)
+    {:proof
+     [(l/have again (= (protocol/listen st heard now (:election-timeout srv))
+                       {:term (:current-term st) :until (+' now (:election-timeout srv)) :from []})
+        :by [(l/rcases over [other late])
+             (l/simp [protocol/listen leads other])
+             (l/simp [protocol/listen leads late])])
+      (l/rw [again])
+      (l/simp [protocol/cut-off? protocol/majority-answers? leads needs-others passed])]}))
+
+(l/defthm after-two-timeouts-of-silence-nobody-leads
+  "A leader whose time to be answered is over at `now` gives up then, or at the first tick
+  after one more timeout in which nobody answered."
+  [[w :world] [srv Server] [now :i64] [later :i64]]
+  (l/given [leads (= (:role (l/deref-in w (:state srv))) :leader)
+            alive (= (l/deref-in w (:alive srv)) true)
+            state-there (l/in-world? w (:state srv))
+            heard-there (l/in-world? w (:heard srv))
+            alive-there (l/in-world? w (:alive srv))
+            needs-others (= (core/majority? (:peers (l/deref-in w (:state srv)))
+                                            (filterv (fn [id] (core/member? (:peers (l/deref-in w (:state srv))) id))
+                                                     [(:id (l/deref-in w (:state srv)))]))
+                            false)
+            over (or (not= (:term (l/deref-in w (:heard srv))) (:current-term (l/deref-in w (:state srv))))
+                     (<= (:until (l/deref-in w (:heard srv))) now))
+            passed (<= (+' now (:election-timeout srv)) later)]
+    (or (= (:role (l/deref-in (l/after w (server/tick! (at srv now))) (:state srv))) :follower)
+        (= (:role (l/deref-in (l/after (l/after w (server/tick! (at srv now))) (server/tick! (at srv later)))
+                              (:state srv)))
+           :follower))
+    {:proof
+     [(l/obtain [state alive2 state-there2 heard-there2 alive-there2 heard]
+        := (after-a-tick-at w srv now (by l/assumption) leads alive state-there heard-there alive-there))
+      (l/if [cut (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) true)]
+        [(l/left)
+         (l/have gone (= (l/deref-in (l/after w (server/tick! (at srv now))) (:state srv))
+                         (core/restarted (l/deref-in w (:state srv))))
+           := (Eq/trans state (if-holds cut)))
+         (l/rw [gone])
+         (l/simp [core/restarted])]
+        [(l/right)
+         (l/have same (= (l/deref-in (l/after w (server/tick! (at srv now))) (:state srv)) (l/deref-in w (:state srv)))
+           := (Eq/trans state (if-fails cut)))
+         (l/have goes-on (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) false)
+           :by [(l/simp :at cut) (l/simp [cut])])
+         (l/have again := (heard goes-on))
+         (l/obtain [state2 _ _ _ _ _]
+           := (after-a-tick-at (l/after w (server/tick! (at srv now))) srv later (by l/assumption)
+                (by (l/rw [same]) (l/exact leads)) alive2 state-there2 heard-there2 alive-there2))
+         (l/rw [same again] :at state2)
+         (l/rw [(if-holds (everybody-is-asked-again _ _ now (by l/assumption) srv later (by l/assumption) leads needs-others over passed))]
+               :at state2)
+         (l/rw [state2])
+         (l/simp [core/restarted])])]}))
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that this notices
+;; ---------------------------------------------------------------------------
+
+(l/defmutant a-leader-for-ever
+  "A leader that is cut off goes on, as it did before."
+  server/tick!
+  {(step-aside! server) nil}
+  {:noticed-by [after-two-timeouts-of-silence-nobody-leads]})
+
+(l/defmutant old-answers-count-again
+  "Who answered once is taken for somebody who still answers."
+  protocol/listen
+  {[] (:from heard)}
+  {:noticed-by [after-two-timeouts-of-silence-nobody-leads]})
+
+(l/defmutant a-learner-counts
+  "The answer of a node without a vote counts."
+  protocol/majority-answers?
+  {(core/member? peers id) true}
+  {:noticed-by [only-members-count]})
+
+(l/defmutant gives-up-although-it-is-heard
+  "A leader gives up whenever the time is over."
+  protocol/cut-off?
+  {(not (majority-answers? state heard)) true}
+  {:noticed-by [who-has-a-majority-goes-on]})

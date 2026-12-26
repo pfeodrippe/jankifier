@@ -38,6 +38,7 @@
      :pre-vote (atom (protocol/empty-pre-vote))
      :learners (atom (vec (or (:learners opts) [])))
      :asked (atom {})
+     :heard (atom (protocol/nobody-heard))
      :metrics (metrics/new-metrics id)
      :election-deadline (atom (+' (clock) timeout))
      :election-timeout timeout
@@ -90,6 +91,7 @@
   [server msg]
   (let [peer (:from msg)
         asked (get (deref (:asked server)) peer)]
+    (swap! (:heard server) protocol/heard-from peer (:term msg))
     (when (and (some? asked)
                (or (not (:success msg)) (>= (:match-index msg) (:up-to asked))))
       (swap! (:asked server) dissoc peer))
@@ -279,7 +281,18 @@
         :else nil))
     nil))
 
-(defn tick! [server]
+(defn step-aside!
+  "Lead no longer: go on like a node that starts again, with the same term and log, and wait
+  for another leader."
+  [server]
+  (swap! (:state server) core/restarted)
+  (reset-deadline! server)
+  (persist! server))
+
+(defn heartbeat-or-election!
+  "A leader sends its heartbeat, to the learners too, and any other node asks to be elected,
+  each when it's time for it."
+  [server]
   (let [now ((:clock server))
         was-due (and (alive? server)
                      (= (:role (deref (:state server))) :leader)
@@ -287,6 +300,17 @@
     (tick-at! server now)
     (when was-due
       (broadcast-learners! server))))
+
+(defn tick!
+  "Do what it is time for."
+  [server]
+  (let [state (deref (:state server))
+        now ((:clock server))]
+    (if (and (alive? server) (protocol/cut-off? state (deref (:heard server)) now))
+      (step-aside! server)
+      (do
+        (swap! (:heard server) (fn [heard] (protocol/listen state heard now (:election-timeout server))))
+        (heartbeat-or-election! server)))))
 
 (defn answer-pre-vote!
   "Tell whether this node would vote for the one that asks. Not while it hears a leader."

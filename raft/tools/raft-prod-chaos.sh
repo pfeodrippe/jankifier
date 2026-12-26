@@ -245,7 +245,7 @@ echo "[prod-chaos] live SIGHUP mTLS cert hot-reload verified on running raft.cli
 FOLLOWER1=$(( (LEADER1 % 3) + 1 ))
 echo "[prod-chaos] sending client RPC writes starting at FOLLOWER node-$FOLLOWER1 (testing NotLeader redirect + dedup)..."
 CLIENT_START_ID="$FOLLOWER1" CLIENT_OPS="[[1 111 101 1] [2 222 101 2]]" \
-  lein prove "$DIR/rpc_client.jank" > "$DIR/client1.log" 2>&1
+  lein prove "$DIR/rpc_client.jank" > "$DIR/client1.log" 2>&1 || true
 grep -q "client-rpc-ok: true" "$DIR/client1.log" || { echo "[prod-chaos] ERROR: client1 failed"; cat "$DIR/client1.log"; exit 1; }
 
 # Wait for replication of {1 111, 2 222} across all 3 nodes
@@ -291,7 +291,7 @@ for id in 1 2 3; do
 done
 echo "[prod-chaos] sending post-failover client write put(1,333) via surviving follower node-$SURV_FOLLOWER..."
 CLIENT_START_ID="$SURV_FOLLOWER" CLIENT_OPS="[[1 333 101 3]]" \
-  lein prove "$DIR/rpc_client.jank" > "$DIR/client3.log" 2>&1
+  lein prove "$DIR/rpc_client.jank" > "$DIR/client3.log" 2>&1 || true
 grep -q "client-rpc-ok: true" "$DIR/client3.log" || { echo "[prod-chaos] ERROR: client3 failed"; cat "$DIR/client3.log"; exit 1; }
 
 # Restart the killed leader from its torn file.
