@@ -1,0 +1,362 @@
+(ns raft.simulate
+  "A cluster of Raft nodes in a simulated world (raft.sim): the node of raft.cli with its small
+  key-value store, and clients of raft.rpc that write and read, and add and remove nodes.
+
+  At the end all that a client was told is compared with the one history that was committed:
+  a write that was confirmed is in it, once, behind all that was confirmed before it was asked
+  for; and a read gave what the history has at a point no older than all that was confirmed
+  before it was asked for. That is what linearizable means, with the history as the witness."
+  (:require [raft.cli :as cli]
+            [raft.cluster :as cluster]
+            [raft.core :as core]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.sim :as sim]
+            [raft.sm :as sm]
+            [raft.storage :as storage]
+            [raft.transport :as transport]))
+
+;; ---------------------------------------------------------------------------
+;; Nodes
+;; ---------------------------------------------------------------------------
+
+(defn settings-of
+  "What raft.cli/settings makes of the environment, for the node `id`. `peers` are the first
+  nodes, and itself."
+  [world limits id peers]
+  {:id id
+   :addresses (into {} (map (fn [peer] [peer [peer peer]]) (range 1 10)))
+   :peers peers
+   :dir (sim/node-dir world id)
+   :client-port id
+   :http-port 0
+   :election-timeout (if (zero? (sim/below! (:luck world) 2))
+                       (sim/between! (:luck world) 150 280)
+                       (sim/between! (:luck world) 150 700))
+   :token "secret"
+   :tls? false
+   :snapshot-threshold (:threshold limits)
+   :status-file (str (:dir world) "/status-" id)
+   :command-file ""})
+
+(defn add-node! [world limits id peers]
+  (sim/add! world id
+            {:start! (fn [net]
+                       (with-redefs [transport/tcp-network (fn [mine opts] (assoc net :token (:token opts)))]
+                         (cli/start! (settings-of world limits id peers))))
+             :step! cli/step!
+             :server :server}))
+
+;; ---------------------------------------------------------------------------
+;; Clients
+;; ---------------------------------------------------------------------------
+
+(defn new-session [world limits]
+  {:world world
+   :limits limits
+   ;; what each client was told
+   :told (atom [])
+   :names (atom 0)
+   ;; how many values were written: each is another one
+   :values (atom 0)
+   ;; how many clients are in the middle of something
+   :busy (atom 0)
+   ;; the number of the last node that was started
+   :last-node (atom 0)})
+
+(defn ids-of [world]
+  (vec (sort (keys (deref (:nodes world))))))
+
+(defn ask!
+  "The reply to `request` of the leader, or nil when there was none for `ms`."
+  [{:keys [world]} request ms]
+  (let [until (+' (sim/now! world) ms)]
+    (loop [to (sim/pick! (:luck world) (ids-of world))
+           tried #{}]
+      (let [reply (rpc/rpc-call! to to request 1000)
+            hint (:leader-hint reply)
+            tried (conj tried to)]
+        (cond
+          (:ok reply) reply
+          (>= (sim/now! world) until) nil
+          :else (do
+                  (raft.tcp/sleep! 20)
+                  (if (and (= :not-leader (:error reply))
+                           (not (contains? tried hint))
+                           (some #{hint} (ids-of world)))
+                    (recur hint tried)
+                    (recur (sim/pick! (:luck world) (ids-of world)) #{}))))))))
+
+(defn tell!
+  "Remember what a client was told: `what` it asked, when, and when it knew."
+  [{:keys [world told]} began what]
+  (sim/count! world (:is what))
+  (swap! told conj (assoc what :began began :ended (sim/now! world)))
+  nil)
+
+(defn write! [{:keys [world values] :as session} client request ms]
+  (let [began (sim/now! world)
+        value (swap! values inc)
+        command (sm/encode-put (sim/below! (:luck world) 4) value)
+        reply (ask! session {:op :kv-put :client-id client :request-id request :cmd command} ms)]
+    (tell! session began {:is (if reply :written :maybe-written) :command command :index (:value reply)})
+    (some? reply)))
+
+(defn read-from
+  "What some node has for `key`, once it has done all up to `index`, or nil."
+  [{:keys [world]} key index ms]
+  (let [until (+' (sim/now! world) ms)]
+    (loop []
+      (let [to (sim/pick! (:luck world) (ids-of world))
+            reply (rpc/rpc-call! to to {:op :kv-get :key key} 1000)]
+        (cond
+          (and (:ok reply) (>= (:commit reply) index)) reply
+          (>= (sim/now! world) until) nil
+          :else (do (raft.tcp/sleep! 20) (recur)))))))
+
+(defn read! [{:keys [world] :as session} ms]
+  (let [began (sim/now! world)
+        key (sim/below! (:luck world) 4)
+        newest (ask! session {:op :read-index} ms)
+        reply (when newest (read-from session key (:value newest) ms))]
+    (if reply
+      (tell! session began {:is :read :key key :value (:value reply)
+                            :read-index (:value newest) :index (:commit reply)})
+      (sim/count! world :not-read))
+    nil))
+
+(defn committed-peers
+  "The peers in the newest committed configuration of any running node, or nil."
+  [world]
+  (let [states (mapv (fn [[_ {:keys [it]}]] (deref (:state (:server it)))) (sim/running world))
+        best (when (seq states)
+               (reduce (fn [a b] (if (> (:commit-index b) (:commit-index a)) b a)) states))]
+    (when best
+      (core/active-config (:snapshot-config best)
+                          (filterv (fn [e] (<= (:index e) (:commit-index best))) (:log best))))))
+
+(defn add-one!
+  "Start a new node and ask the cluster to include it, directly or as a learner first."
+  [{:keys [world limits last-node] :as session} ms]
+  (let [luck (:luck world)
+        id (swap! last-node inc)]
+    (add-node! world limits id [])
+    (if (zero? (sim/below! luck 2))
+      (when (ask! session {:op :add-peer :peer id} ms)
+        (sim/note! world [:added id])
+        true)
+      (when (and (ask! session {:op :add-learner :peer id} ms)
+                 (ask! session {:op :promote-learner :peer id} ms))
+        (sim/note! world [:added id])
+        true))))
+
+(defn remove-one!
+  "Ask the cluster to remove `id`. If `id` leads now, hand over first."
+  [{:keys [world] :as session} id peers ms]
+  (let [other (first (remove #{id} peers))]
+    (when other
+      (let [reply (rpc/rpc-call! id id {:op :status} 1000)]
+        (when (and (:ok reply) (= :leader (:role reply)))
+          (rpc/rpc-call! id id {:op :transfer-leadership :target other} 1000))))
+    (when (ask! session {:op :remove-peer :peer id} ms)
+      (sim/note! world [:removed id])
+      true)))
+
+(defn change-nodes!
+  "Add one or two nodes, or remove one. Multiple clients may try at once: Raft must keep
+  overlapping configuration changes apart."
+  [{:keys [world last-node] :as session} ms]
+  (let [luck (:luck world)
+        peers (or (committed-peers world) (ids-of world))
+        ids (ids-of world)]
+    (if (and (< (count ids) 7) (< (deref last-node) 9)
+             (or (<= (count peers) 3) (zero? (sim/below! luck 2))))
+      (do
+        (add-one! session ms)
+        (when (and (< (count (ids-of world)) 7) (< (deref last-node) 9)
+                   (zero? (sim/below! luck 2)))
+          (add-one! session ms)))
+      (when (> (count peers) 3)
+        (remove-one! session (sim/pick! luck peers) peers ms)))
+    nil))
+
+(defn client!
+  "A client comes, does something, and goes."
+  [{:keys [world names busy last-node] :as session}]
+  (let [luck (:luck world)
+        client (swap! names inc)
+        ms (sim/pick! luck [300 2000 10000])]
+    (swap! busy inc)
+    (if (and (zero? (sim/below! luck 10)) (< (deref last-node) 9))
+      (change-nodes! session ms)
+      (loop [request 1]
+        (when (<= request (sim/below! luck 7))
+          (if (zero? (sim/below! luck 2))
+            (do (read! session ms) (recur (inc request)))
+            ;; after a write whose end it doesn't know, a client's next one could be before it
+            (when (write! session client request ms) (recur (inc request)))))))
+    (swap! busy dec)
+    nil))
+
+;; ---------------------------------------------------------------------------
+;; Whether it was all right
+;; ---------------------------------------------------------------------------
+
+(defn history
+  "The commands that were committed, as [index command] in their order. One that is there more
+  than once was done the first time."
+  [world]
+  (let [committed (:committed (deref (:watch world)))
+        indexes (sort (keys committed))]
+    (when (not= indexes (range (count indexes)))
+      (sim/wrong! world "entries are missing" {:indexes indexes}))
+    (:out (reduce (fn [{:keys [out done] :as m} index]
+                    (let [command (second (get committed index))]
+                      (if (or (nil? command) (not (sm/kv-put? command)) (contains? done command))
+                        m
+                        {:out (conj out [index command]) :done (conj done command)})))
+                  {:out [] :done #{}}
+                  indexes))))
+
+(defn check-order!
+  "Whether each answer is as new as all that somebody was told of before it was asked for."
+  [world at told]
+  (let [moments (sort-by first
+                         (mapcat (fn [t]
+                                   (let [began-it (if (= :read (:is t)) (:read-index t) (get at (:command t)))
+                                         ended-it (if (= :read (:is t)) (:index t) (get at (:command t)))]
+                                     ;; those that end in a millisecond count after it
+                                     [[[(:began t) 0] :began began-it t]
+                                      [[(:ended t) 1] :ended ended-it t]]))
+                                 (filter (fn [t] (not= :maybe-written (:is t))) told)))]
+    (reduce (fn [newest [_ what it t]]
+              (if (= what :ended)
+                (max newest it)
+                (do
+                  (when (or (< it newest) (and (= it newest) (= :written (:is t))))
+                    (sim/wrong! world "a client got an old answer" {:newest newest :told t :at it}))
+                  newest)))
+            0
+            moments)
+    nil))
+
+(defn check-reads!
+  "Whether each read gave what the history has there."
+  [world commands told]
+  (doseq [{:keys [key value index] :as t} (filter (fn [t] (= :read (:is t))) told)]
+    (let [has (reduce (fn [kv [_ command]] (sm/apply-kv-cmd kv command))
+                      (sm/empty-kv)
+                      (take-while (fn [[i _]] (<= i index)) commands))]
+      (when (not= value (sm/kv-get has key))
+        (sim/wrong! world "a read gave another value" {:told t :has has}))))
+  nil)
+
+(defn check!
+  "Whether all that was told is so, and all nodes have it."
+  [world told]
+  (let [commands (history world)
+        at (into {} (map (fn [[index command]] [command index]) commands))
+        contents (reduce (fn [kv [_ command]] (sm/apply-kv-cmd kv command)) (sm/empty-kv) commands)]
+    (doseq [t told]
+      (when (= :written (:is t))
+        (let [index (get at (:command t))]
+          (when (or (nil? index) (> index (:index t)))
+            (sim/wrong! world "a confirmed write isn't there" {:told t :at index})))))
+    (check-order! world at told)
+    (check-reads! world commands told)
+    (doseq [[id {:keys [it]}] (sim/running world)]
+      (when (not= contents (server/contents (:server it)))
+        (sim/wrong! world "a node has something else"
+                    {:node id :has (server/contents (:server it)) :should-have contents})))
+    nil))
+
+;; ---------------------------------------------------------------------------
+;; A run
+;; ---------------------------------------------------------------------------
+
+(defn some-limits
+  "With small numbers a short run has snapshots, nodes that miss more than the log has, logs
+  that are replaced, and entries split across messages."
+  [luck]
+  {:threshold (sim/pick! luck [0 2 10 512])
+   :room (sim/pick! luck [1 500 524288])
+   :log (sim/pick! luck [500 5000 16777216])
+   :log-part (sim/pick! luck [100 2000 65536])
+   :log-bytes (sim/pick! luck [2000 100000 16777216])})
+
+(defn with-limits [limits f]
+  (with-redefs [cluster/max-room (fn [] (:room limits))
+                storage/long-file-bytes (fn [whole] (+' (:log limits) (*' 2 whole)))
+                storage/part-bytes (fn [] (:log-part limits))
+                cluster/max-log-bytes (fn [] (:log-bytes limits))]
+    (f)))
+
+(defn all-is-done?
+  "Whether all nodes run and know all that was committed."
+  [world]
+  (let [commits (mapv (fn [[_ {:keys [it]}]] (:commit-index (deref (:state (:server it))))) (sim/running world))
+        highest (apply max 0 (keys (:committed (deref (:watch world)))))]
+    (and (= (count commits) (count (deref (:nodes world))))
+         (= 1 (count (distinct commits)))
+         (>= (first commits) highest))))
+
+(defn simulate!
+  "One run with clients for `ms` milliseconds, in the directory `dir`. Returns what happened in
+  it, and throws when something was wrong."
+  [seed dir ms]
+  (let [world (sim/new-world seed dir)
+        luck (:luck world)
+        limits (some-limits luck)
+        first-nodes (sim/pick! luck [[1 2 3] [1 2 3 4 5]])
+        faults (sim/some-faults luck)
+        clients (inc (sim/below! luck 6))
+        session (new-session world limits)
+        idle! (fn []
+                (when (and (< (sim/now! world) ms)
+                           (< (deref (:busy session)) clients)
+                           (zero? (sim/below! luck 40)))
+                  (client! session)))]
+    (reset! (:last-node session) (count first-nodes))
+    (with-limits limits
+      (fn []
+        (sim/in-world world idle!
+          (fn []
+            (doseq [id first-nodes]
+              (add-node! world limits id first-nodes))
+            (reset! (:faults world) faults)
+            (loop []
+              (when (< (sim/now! world) ms)
+                (client! session)
+                (sim/pass! world (sim/below! luck 100) (fn [] false))
+                (recur)))
+            ;; From here on all is well, and the cluster has to go on, and soon.
+            (sim/heal! world)
+            ;; Let all nodes start back up, commit one write so any uncommitted config settles,
+            ;; and stop nodes that aren't members of the settled configuration.
+            (sim/pass! world 50 (fn [] (= (count (sim/running world)) (count (deref (:nodes world))))))
+            (when-not (write! session 1000 1 30000)
+              (sim/wrong! world "no node answers"
+                          {:nodes (mapv (fn [[id {:keys [is it]}]]
+                                          (let [s (when it (deref (:state (:server it))))]
+                                            [id is (:role s) (:current-term s) (:commit-index s)
+                                             (:snapshot-index s) (:peers s) (count (:log s))]))
+                                        (sort-by first (deref (:nodes world))))}))
+            (let [members (set (committed-peers world))
+                  removed (filterv (fn [id] (not (contains? members id))) (ids-of world))]
+              (doseq [id removed]
+                (sim/remove-node! world id))
+              (when (seq removed)
+                (when-not (write! session 1001 1 30000)
+                  (sim/wrong! world "no node answers" {}))))
+            (sim/pass! world 30000 (fn [] (all-is-done? world)))
+            (when-not (all-is-done? world)
+              (sim/wrong! world "not all nodes go on"
+                          {:members (committed-peers world)
+                           :nodes (mapv (fn [[id {:keys [is it]}]]
+                                          [id is (when it (:commit-index (deref (:state (:server it)))))])
+                                        (deref (:nodes world)))}))
+            (check! world (deref (:told session)))
+            {:seed seed
+             :limits limits
+             :faults faults
+             :counts (assoc (deref (:counts world)) :ms (sim/now! world))}))))))

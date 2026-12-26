@@ -1,0 +1,66 @@
+(ns raft.runs
+  "Many runs of a program on Raft in a simulated world (raft.sim), and whether they notice
+  mistakes that were made on purpose. `simulate!` below is the program's own: `(simulate! seed
+  dir ms)` returns what happened in one run, :counts among it, and throws when something was
+  wrong (raft.sim/wrong!)."
+  (:require [raft.sim :as sim]))
+
+(cpp/raw "#include <cstdlib>\n#include <unistd.h>")
+
+(defn run-of
+  "What happened in the run of `seed`, or what was :wrong."
+  [simulate! seed ms]
+  (let [dir (str "/tmp/simulated-" (cpp/getpid) "-" seed)]
+    (try
+      (simulate! seed dir ms)
+      (catch cpp/jank.runtime.object_ref e
+        {:wrong (or (ex-message e) (str e)) :data (dissoc (or (ex-data e) {}) :wrong)})
+      (finally (sim/delete-dir! dir)))))
+
+(defn run-all!
+  "Returns the seeds whose runs were wrong."
+  [simulate! seeds ms]
+  (filterv (fn [seed]
+             (let [{:keys [wrong data counts]} (run-of simulate! seed ms)]
+               (if wrong
+                 (println seed "WRONG:" wrong data)
+                 (println seed "ok" (into (sorted-map) counts)))
+               (some? wrong)))
+           seeds))
+
+(defn look-for!
+  "Make a mistake, and see whether one of the runs with `seeds` notices it. `during` calls a
+  function while the mistake is there."
+  [simulate! [what during] seeds ms]
+  (let [found (some (fn [seed]
+                      (let [run (during (fn [] (run-of simulate! seed ms)))]
+                        (when (:wrong run) (assoc run :seed seed))))
+                    seeds)]
+    (if found
+      (println "noticed with seed" (str (:seed found) ":") what "--" (:wrong found))
+      (println "NOT NOTICED:" what))
+    (nil? found)))
+
+(defn main!
+  "What a simulator does, by its arguments:
+
+    FROM COUNT MS             a run for each of the seeds FROM, FROM + 1, ..., with clients for MS
+                              milliseconds of simulated time
+    SEED                      this one, and all that happens in it
+    mistakes                  the mistakes that it knows, by number
+    mistake NUMBER FROM COUNT MS   whether these runs notice this one
+
+  It ends with an error when a run was wrong, or a mistake wasn't noticed."
+  [simulate! mistakes [what & more]]
+  (let [mistakes (vec (sort-by first mistakes))
+        numbers (mapv parse-long more)
+        seeds (fn [from many] (range from (+ from many)))
+        bad (case what
+              "mistakes" (doseq [i (range (count mistakes))] (println (inc i) (first (nth mistakes i))))
+              "mistake" (let [[number from many ms] numbers]
+                          (look-for! simulate! (nth mistakes (dec number)) (seeds from many) ms))
+              (let [[many ms] numbers]
+                (when (nil? many) (reset! sim/aloud? true))
+                (seq (run-all! simulate! (seeds (parse-long what) (or many 1)) (or ms 5000)))))]
+    (when bad
+      (cpp/exit (cpp/int 1)))))

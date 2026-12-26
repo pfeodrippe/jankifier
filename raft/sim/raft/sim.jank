@@ -1,0 +1,589 @@
+(ns raft.sim
+  "A small world in one process, for the nodes of a program that is built on Raft: a clock, a
+  network and disks, all driven by one seed. The same seed gives the same run again, step by
+  step, so whatever goes wrong can be looked at as often as one likes. An hour in there takes a
+  few minutes out here, and has more bad luck than years of a real cluster.
+
+  The nodes run the code that they always run. Only the few functions that touch the world are
+  others in there (`in-world`): the clock, the links, and three functions of raft.durable. The
+  files are real ones in a directory of the run.
+
+  What can happen: messages are lost, come late, twice or in another order; links between nodes
+  are cut, in one direction or both; processes are killed at any step, also in the middle of a
+  write, and with a power loss also the names of files get lost that weren't synced; disks fail;
+  processes freeze; clocks run at different speeds."
+  (:require [clojure.string :as str]
+            [raft.bin :as bin]
+            [raft.durable :as durable]
+            [raft.guests :as guests]
+            [raft.links :as links]
+            [raft.metrics :as metrics]
+            [raft.server :as server]
+            [raft.tcp :as tcp]
+            [raft.transport :as transport]))
+
+(cpp/raw "#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <filesystem>
+#include <jank/runtime/obj/deferred_cpp_function.hpp>
+#include <jank/runtime/rtti.hpp>
+#include <system_error>
+#include <unistd.h>
+// As in raft.durable, but without a sync: a power loss is played in this world.
+extern \"C\" long raft_sim_write(const char* path, const char* data, long n, long add) {
+  int const fd = open(path, O_WRONLY | O_CREAT | (add ? O_APPEND : O_TRUNC), 0644);
+  if(fd < 0) return -errno;
+  for(long done = 0; done < n;) {
+    long const some = write(fd, data + done, n - done);
+    if(some < 0) { long const error = -errno; close(fd); return error; }
+    done += some;
+  }
+  close(fd);
+  return n;
+}
+extern \"C\" long raft_sim_rename(const char* from, const char* to) {
+  return rename(from, to) == 0 ? 0 : -errno;
+}
+extern \"C\" void raft_sim_delete_file(const char* path) {
+  std::error_code ec; std::filesystem::remove(path, ec);
+}
+extern \"C\" void raft_sim_delete_dir(const char* path) {
+  std::error_code ec; std::filesystem::remove_all(path, ec);
+}
+static jank::runtime::object_ref raft_sim_compiled(jank::runtime::object_ref const f) {
+  if(f.get_type() != jank::runtime::object_type::deferred_cpp_function) return f;
+  auto const later(jank::runtime::expect_object<jank::runtime::obj::deferred_cpp_function>(f));
+  later->realize();
+  return later->compiled_fn;
+}")
+
+(defn compiled
+  "The function `f`, compiled. jank does that at the first call, and binds the var anew then:
+  a stand-in for `f` that calls `f` itself would be gone after its first call."
+  [f]
+  (cpp/raft_sim_compiled f))
+
+(defn delete-dir!
+  "Delete the directory `dir` of a run, with all that is in it."
+  [dir]
+  (cpp/raft_sim_delete_dir dir)
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Luck
+;; ---------------------------------------------------------------------------
+
+(defn luck
+  "A source of numbers that look random. They are the same for the same `seed`."
+  [seed]
+  (let [modulus 2147483647]
+    (atom (inc (mod (+' (*' 16807 (mod seed 2147483000)) 12345) (- modulus 1))))))
+
+(defn below!
+  "One of the numbers from 0 on and before `n`."
+  [luck n]
+  (let [x (swap! luck (fn [x] (mod (*' 48271 x) 2147483647)))]
+    (mod (quot x 8) n)))
+
+(defn chance!
+  "True `n` times in a million."
+  [luck n]
+  (and (pos? n) (< (below! luck 1000000) n)))
+
+(defn pick! [luck xs]
+  (nth (vec xs) (below! luck (count xs))))
+
+(defn between!
+  "One of the numbers from `low` to `high`."
+  [luck low high]
+  (+ low (below! luck (inc (- high low)))))
+
+;; ---------------------------------------------------------------------------
+;; The world
+;; ---------------------------------------------------------------------------
+
+(def no-faults
+  "How often what goes wrong, in a million times: per message, per write, or per millisecond."
+  {;; per message
+   :lost 0 :twice 0 :late 0
+   ;; per write to a disk
+   :disk-fails 0 :dies-writing 0
+   ;; per millisecond, one of the nodes or of the links
+   :killed 0 :power-loss 0 :frozen 0 :cut 0
+   ;; how long at most, in ms
+   :delay 4 :down 3000 :frozen-for 3000 :cut-for 4000 :late-by 2000
+   ;; how much the clocks may differ, in a thousandth
+   :clocks 0})
+
+(defn some-faults
+  "Another mix of them for each run: some runs have only one kind, some have many at once,
+  and some are stormy (heavy loss, cuts and crashes)."
+  [luck]
+  (let [storm? (zero? (below! luck 3))
+        often (fn [most] (if (and (not storm?) (zero? (below! luck 2))) 0 (below! luck most)))]
+    (assoc no-faults
+           :lost (often (if storm? 400000 200000))
+           :twice (often (if storm? 200000 100000))
+           :late (often (if storm? 250000 150000))
+           :disk-fails (often 3000)
+           :dies-writing (often (if storm? 80000 6000))
+           :killed (often (if storm? 2500 400))
+           :power-loss (often (if storm? 2500 400))
+           :frozen (often 400)
+           :cut (often (if storm? 4000 1000))
+           :delay (pick! luck [4 15 40])
+           :down (pick! luck [300 1000 3000])
+           :frozen-for (pick! luck [1500 3000 7000])
+           :cut-for (pick! luck [400 1500 4000])
+           :late-by (pick! luck [150 400 2000])
+           :clocks (often 300))))
+
+(defn new-world
+  "`dir` is where its files are, and nothing may be there yet."
+  [seed dir]
+  {:seed seed
+   :dir dir
+   :luck (luck seed)
+   ;; Clients have their own, so that what they do doesn't depend on what goes wrong.
+   :faults (atom no-faults)
+   :now (atom 0)
+   ;; messages between nodes that are under way: {:at :number :to :msg}
+   :under-way (atom [])
+   :sent (atom 0)
+   ;; [from to] -> until when nothing comes through
+   :cuts (atom {})
+   ;; number -> {:in :out :node :open?}, where the client writes to :in
+   :pipes (atom {})
+   :nodes (atom {})
+   ;; which node does something now, or nil
+   :acting (atom nil)
+   ;; files whose names aren't on the disk yet
+   :unsynced (atom #{})
+   ;; what happened how often
+   :counts (atom {})
+   ;; the last things that happened, for whoever looks for a mistake
+   :log (atom [])
+   :watch (atom {:leaders {} :committed {} :seen {}})})
+
+(defn now! [world]
+  (deref (:now world)))
+
+(defn count! [world what]
+  (swap! (:counts world) (fn [m] (assoc m what (inc (get m what 0)))))
+  nil)
+
+(def ^{:doc "Whether to print what happens."} aloud?
+  (atom false))
+
+(defn remember! [world what]
+  (when (deref aloud?)
+    (println (now! world) what))
+  (swap! (:log world)
+         (fn [log]
+           (let [log (conj log (into [(now! world)] what))]
+             (if (> (count log) 400) (vec (drop 200 log)) log))))
+  nil)
+
+(defn note!
+  "Count that `what` happened, and remember it."
+  [world what]
+  (count! world (first what))
+  (remember! world what))
+
+(defn fault? [world what]
+  (chance! (:luck world) (get (deref (:faults world)) what)))
+
+(defn until!
+  "Some moment up to `what` ms from now."
+  [world what]
+  (+' (now! world) (between! (:luck world) 1 (max 1 (get (deref (:faults world)) what)))))
+
+;; ---------------------------------------------------------------------------
+;; Messages between nodes
+;; ---------------------------------------------------------------------------
+
+(defn cut? [world from to]
+  (< (now! world) (get (deref (:cuts world)) [from to] 0)))
+
+(defn post! [world net from to msg]
+  (let [luck (:luck world)
+        ;; as it comes out of a real link
+        msg (transport/safe-read-msg (bin/encode-frame (assoc msg :from from :to to :auth (:token net))))
+        ways (cond
+               (or (cut? world from to) (fault? world :lost)) 0
+               (fault? world :twice) 2
+               :else 1)]
+    (count! world (if (zero? ways) :messages-lost :messages))
+    (dotimes [_ ways]
+      (let [at (if (fault? world :late)
+                 (until! world :late-by)
+                 (+' (now! world) (between! luck 1 (max 1 (get (deref (:faults world)) :delay 4)))))]
+        (swap! (:under-way world) conj {:at at :number (swap! (:sent world) inc) :to to :msg msg})))
+    (pos? ways)))
+
+(defn deliver!
+  "Give each node the messages that are there now, and wake it up."
+  [world]
+  (let [now (now! world)
+        all (deref (:under-way world))
+        here (filterv (fn [m] (<= (:at m) now)) all)]
+    (when (seq here)
+      (reset! (:under-way world) (filterv (fn [m] (> (:at m) now)) all))
+      (doseq [m (sort-by (fn [m] [(:at m) (:number m)]) here)]
+        (let [node (get (deref (:nodes world)) (:to m))]
+          (when (= :up (:is node))
+            (transport/enqueue! (:net node) (:to m) (:msg m))
+            (swap! (:nodes world) assoc-in [(:to m) :wakes] now)))))
+    nil))
+
+;; ---------------------------------------------------------------------------
+;; Links to clients. The number of a link is that of its pipe, and negative at the node's end.
+;; ---------------------------------------------------------------------------
+
+(defn pipe-of [world link]
+  (get (deref (:pipes world)) (abs link)))
+
+(defn change-pipe! [world link f]
+  (swap! (:pipes world) (fn [pipes] (if (contains? pipes (abs link)) (update pipes (abs link) f) pipes)))
+  nil)
+
+(defn dial! [world [id _]]
+  (if (= :up (:is (get (deref (:nodes world)) id)))
+    (let [number (inc (count (deref (:pipes world))))]
+      (swap! (:pipes world) assoc number {:node id :new? true :open? true :in [] :out []})
+      number)
+    -1))
+
+(defn let-in! [world id]
+  (let [new (filterv (fn [[_ pipe]] (and (:new? pipe) (= id (:node pipe)))) (deref (:pipes world)))
+        numbers (vec (sort (map first new)))]
+    (doseq [number numbers]
+      (change-pipe! world number (fn [pipe] (assoc pipe :new? false))))
+    (mapv - numbers)))
+
+(defn next-frame! [world link]
+  (let [side (if (neg? link) :in :out)
+        frame (first (get (pipe-of world link) side))]
+    (if (nil? frame)
+      ""
+      (do
+        (change-pipe! world link (fn [pipe] (update pipe side (fn [frames] (vec (rest frames))))))
+        frame))))
+
+(defn post-frame! [world link frame]
+  (let [pipe (pipe-of world link)]
+    (if (:open? pipe)
+      (do
+        (change-pipe! world link (fn [pipe] (update pipe (if (neg? link) :out :in) conj frame)))
+        (when (pos? link)
+          (swap! (:nodes world) assoc-in [(:node pipe) :wakes] (now! world)))
+        (count frame))
+      -1)))
+
+(defn closed? [world link]
+  (let [pipe (pipe-of world link)]
+    (and (not (:open? pipe))
+         ;; what was sent before still comes
+         (empty? (get pipe (if (neg? link) :in :out))))))
+
+(defn close! [world link]
+  (change-pipe! world link (fn [pipe] (assoc pipe :open? false)))
+  nil)
+
+(defn close-all-of!
+  "The process of the node `id` is gone, and its links with it."
+  [world id]
+  (doseq [[number pipe] (deref (:pipes world))]
+    (when (and (:open? pipe) (= id (:node pipe)))
+      (change-pipe! world number (fn [pipe] (assoc pipe :open? false :in [] :out [])))))
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Disks
+;; ---------------------------------------------------------------------------
+
+(defn dies!
+  "The process that acts now stops here."
+  [world how]
+  (throw (ex-info "the process is gone" {:gone how})))
+
+(defn write-some!
+  "Write the first `n` bytes of `data`, all or only some."
+  [path add? data n]
+  (durable/done! (cpp/raft_sim_write path data n (if add? 1 0)) "write" path)
+  nil)
+
+(defn write! [world path add? data]
+  (when-not (durable/file-exists? path)
+    (swap! (:unsynced world) conj path))
+  (cond
+    (fault? world :disk-fails)
+    (do
+      (write-some! path add? data (below! (:luck world) (inc (count data))))
+      (note! world [:disk-failed path])
+      (throw (ex-info (str "raft can't write " path ": error 28") {:path path :error 28})))
+
+    (fault? world :dies-writing)
+    (do
+      (let [n (if (zero? (below! (:luck world) 2))
+                (count data)
+                (below! (:luck world) (inc (count data))))]
+        (write-some! path add? data n))
+      (dies! world (if (zero? (below! (:luck world) 2)) :killed :power-loss)))
+
+    :else
+    (do
+      (write-some! path add? data (count data))
+      nil)))
+
+(defn sync-dir! [world dir]
+  (when (fault? world :disk-fails)
+    (note! world [:disk-failed dir])
+    (throw (ex-info (str "raft can't sync the directory " dir ": error 5") {:path dir :error 5})))
+  (swap! (:unsynced world)
+         (fn [paths] (into #{} (remove (fn [path] (= dir (durable/parent-dir path))) paths))))
+  nil)
+
+(defn put-in-place!
+  "Until the directory is synced, a crash leaves the one file or the other."
+  [world path]
+  (when (fault? world :dies-writing)
+    (dies! world :power-loss))
+  (durable/done! (cpp/raft_sim_rename (durable/next-path path) path) "rename" path)
+  (when (fault? world :dies-writing)
+    (dies! world :power-loss))
+  (sync-dir! world (durable/parent-dir path)))
+
+(defn lose-names!
+  "After a power loss, files may be gone whose names weren't synced."
+  [world dir]
+  (doseq [path (sort (deref (:unsynced world)))]
+    (when (str/starts-with? path (str dir "/"))
+      (swap! (:unsynced world) disj path)
+      (when (and (zero? (below! (:luck world) 2)) (durable/file-exists? path))
+        (note! world [:name-lost path])
+        (cpp/raft_sim_delete_file path))))
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Nodes
+;; ---------------------------------------------------------------------------
+
+(defn node-dir [world id]
+  (str (:dir world) "/" id))
+
+(defn running
+  "The nodes that run, as [id node], in the order of their numbers."
+  [world]
+  (filterv (fn [[_ node]] (= :up (:is node))) (sort-by first (deref (:nodes world)))))
+
+(defn goes-down!
+  "The process of the node `id` is gone. It starts again after a while, unless it `stays` down."
+  [world id how]
+  (note! world [how id])
+  (close-all-of! world id)
+  (when (= how :power-loss)
+    (lose-names! world (node-dir world id)))
+  (swap! (:nodes world) update id
+         (fn [node] (assoc node :is :down :it nil :net nil :again (until! world :down))))
+  nil)
+
+(defn act!
+  "Have the node `id` do `(f)`. Its process may be gone afterwards."
+  [world id f]
+  (reset! (:acting world) id)
+  (try
+    (f)
+    (catch cpp/jank.runtime.object_ref e
+      (let [{:keys [gone error]} (ex-data e)]
+        (cond
+          (some? gone) (goes-down! world id gone)
+          ;; A node whose disk failed throws, and its process ends.
+          (some? error) (goes-down! world id :stopped-by-itself)
+          :else (throw e)))))
+  (reset! (:acting world) nil)
+  nil)
+
+(defn clock-of
+  "The clock of a node. It started somewhere, and runs a bit too fast or too slowly."
+  [world]
+  (let [most (get (deref (:faults world)) :clocks)
+        speed (if (zero? most) 1000 (between! (:luck world) (- 1000 most) (+ 1000 most)))
+        began (below! (:luck world) 1000000)]
+    (fn [] (+' began (quot (*' speed (now! world)) 1000)))))
+
+(defn starts! [world id]
+  (let [{:keys [start!]} (get (deref (:nodes world)) id)]
+    (act! world id
+          (fn []
+            (let [net (transport/memory-network {})
+                  it (with-redefs [server/default-clock (clock-of world)]
+                       (start! net))]
+              (note! world [:started id])
+              (swap! (:nodes world) update id
+                     (fn [node] (assoc node :is :up :it it :net net :wakes (now! world)))))))))
+
+(defn add!
+  "Have a node `id` in this world. `(start! net)` starts its process and returns whatever stands
+  for it, `(step! it)` has it do what there is to do, and `(server it)` is its raft.server."
+  [world id {:keys [start! step! server]}]
+  (swap! (:nodes world) assoc id
+         {:is :down :again 0 :start! start! :step! step! :server server :frozen-until 0 :wakes 0})
+  (starts! world id))
+
+(defn remove-node!
+  "Its process ends, and won't come back."
+  [world id]
+  (close-all-of! world id)
+  (swap! (:nodes world) dissoc id)
+  nil)
+
+(defn something-goes-wrong! [world]
+  (let [luck (:luck world)
+        ids (vec (sort (keys (deref (:nodes world)))))]
+    (doseq [how [:killed :power-loss]]
+      (when (fault? world how)
+        (let [id (pick! luck ids)]
+          (when (= :up (:is (get (deref (:nodes world)) id)))
+            (goes-down! world id how)))))
+    (when (fault? world :frozen)
+      (let [id (pick! luck ids)]
+        (note! world [:frozen id])
+        (swap! (:nodes world) assoc-in [id :frozen-until] (until! world :frozen-for))))
+    (when (fault? world :cut)
+      (let [id (pick! luck ids)
+            until (until! world :cut-for)
+            ways (pick! luck [:in :out :both :pair])]
+        (if (= ways :pair)
+          (let [other (pick! luck ids)]
+            (when (not= id other)
+              (note! world [:cut-off [id other] ways])
+              (swap! (:cuts world) assoc [id other] until)
+              (swap! (:cuts world) assoc [other id] until)))
+          (do
+            (note! world [:cut-off id ways])
+            (doseq [other ids]
+              (when (not= ways :in) (swap! (:cuts world) assoc [id other] until))
+              (when (not= ways :out) (swap! (:cuts world) assoc [other id] until)))))))
+    nil))
+
+;; ---------------------------------------------------------------------------
+;; What must hold at every moment, of any program on Raft
+;; ---------------------------------------------------------------------------
+
+(defn wrong!
+  "Something is not as it has to be."
+  [world what data]
+  (throw (ex-info (str "seed " (:seed world) ", at " (now! world) " ms: " what)
+                  (assoc data :wrong what))))
+
+(defn watch-node!
+  "There is one leader in a term at most, and what one node committed, no other has otherwise."
+  [world id state]
+  (let [{:keys [current-term role commit-index snapshot-index log]} state
+        {:keys [leaders committed seen]} (deref (:watch world))
+        leader (get leaders current-term)]
+    (when (= role :leader)
+      (cond
+        (nil? leader) (do
+                        (note! world [:leads id current-term])
+                        (swap! (:watch world) assoc-in [:leaders current-term] id))
+        (not= leader id) (wrong! world "two leaders in a term" {:term current-term :nodes [leader id]})))
+    (when (not= commit-index (get seen id))
+      (doseq [e log]
+        (let [index (:index e)
+              known (get committed index)
+              it [(:term e) (:command e)]]
+          (when (and (<= index commit-index) (> index (get seen id -1)))
+            (cond
+              (nil? known) (swap! (:watch world) assoc-in [:committed index] it)
+              (not= known it) (wrong! world "two nodes committed different commands"
+                                      {:index index :one known :other it :node id})))))
+      (swap! (:watch world) assoc-in [:seen id] commit-index))
+    nil))
+
+(defn watch! [world]
+  (doseq [[id node] (running world)]
+    (watch-node! world id (deref (:state ((:server node) (:it node))))))
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Time
+;; ---------------------------------------------------------------------------
+
+(defn tick!
+  "Let a millisecond pass. Each node acts that hears something, and the others now and then, as
+  their processes do."
+  [world]
+  (let [now (swap! (:now world) inc)]
+    (something-goes-wrong! world)
+    (deliver! world)
+    (doseq [id (vec (sort (keys (deref (:nodes world)))))]
+      (let [node (get (deref (:nodes world)) id)]
+        (cond
+          (and (= :down (:is node)) (>= now (:again node)))
+          (starts! world id)
+
+          (and (= :up (:is node)) (>= now (:wakes node)) (>= now (:frozen-until node)))
+          (do
+            (swap! (:nodes world) assoc-in [id :wakes] (+ now 5))
+            (act! world id (fn [] ((:step! node) (:it node))))))))
+    (watch! world)
+    nil))
+
+(defn pass!
+  "Let `ms` pass, or less when `(enough?)`."
+  [world ms enough?]
+  (let [until (+' (now! world) ms)]
+    (loop []
+      (when (and (< (now! world) until) (not (enough?)))
+        (tick! world)
+        (recur)))))
+
+(defn heal!
+  "From now on nothing goes wrong any more, and all nodes run."
+  [world]
+  (reset! (:faults world) no-faults)
+  (reset! (:cuts world) {})
+  (swap! (:nodes world)
+         (fn [nodes] (into {} (map (fn [[id node]] [id (assoc node :again 0 :frozen-until 0)]) nodes))))
+  nil)
+
+(defn in-world
+  "Call `(f)`, for which `world` is the world. `idle!` is called after each millisecond in which
+  somebody waits, and may have others do something meanwhile."
+  [world idle! f]
+  (let [compact! (compiled server/compact!)
+        wait! (fn [ms enough?]
+                (pass! world ms (fn [] (or (enough?) (do (idle!) (enough?))))))]
+    (with-redefs [durable/write-to! (fn [path add? data] (write! world path add? data))
+                  durable/put-in-place! (fn [path] (put-in-place! world path))
+                  durable/sync-dir! (fn [dir] (sync-dir! world dir))
+                  transport/memory-send! (fn [net from to msg] (post! world net from to msg))
+                  guests/known! (fn [link] nil)
+                  ;; what a node forgets has been watched before
+                  server/compact! (fn [server index]
+                                    (watch-node! world (:id server) (deref (:state server)))
+                                    (compact! server index))
+                  metrics/log-event! (fn [level id event fields] (remember! world [event id fields]))
+                  tcp/now-ms (fn [] (now! world))
+                  tcp/sleep! (fn [ms] (wait! ms (fn [] false)))
+                  tcp/listen! (fn [port] (deref (:acting world)))
+                  tcp/close! (fn [listener] nil)
+                  links/certificates! (fn [files] nil)
+                  links/forget-certificates! (fn [tls] nil)
+                  links/dial! (fn [tls host port] (dial! world [host port]))
+                  links/let-in! (fn [tls listener] (let-in! world listener))
+                  links/next-frame! (fn [tls link] (next-frame! world link))
+                  links/post! (fn [tls link frame] (post-frame! world link frame))
+                  links/failed? (fn [tls link] (closed? world link))
+                  links/gone? (fn [tls link] (closed? world link))
+                  links/close! (fn [tls link] (close! world link))
+                  links/close-when-sent! (fn [tls link] (close! world link))
+                  links/close-sent! (fn [tls] nil)
+                  links/unsent? (fn [tls link] false)
+                  links/wait! (fn [tls link ms]
+                                (wait! ms (fn [] (or (closed? world link)
+                                                     (seq (:out (pipe-of world link)))))))]
+      (f))))

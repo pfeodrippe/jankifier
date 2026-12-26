@@ -1,0 +1,81 @@
+(ns db.mistakes
+  "Mistakes that a database can have, each planted in the one that is simulated (db.simulate).
+  A simulator that doesn't notice them wouldn't notice others either."
+  (:require [db.client :as client]
+            [db.copy :as copy]
+            [db.engine :as engine]
+            [db.node :as node]
+            [db.requests :as requests]
+            [db.txn :as txn]
+            [raft.core :as core]
+            [raft.server :as server]
+            [raft.sim :as sim]))
+
+(defn mistakes
+  "What is wrong -> a function that calls another one, during which it is."
+  []
+  (let [grants? (sim/compiled core/vote-grant-condition?)
+        next-commit (sim/compiled core/commit-index-next)]
+    {"a node votes twice in a term"
+     (fn [f] (with-redefs [core/vote-grant-condition? (fn [state msg] (grants? (assoc state :voted-for -1) msg))]
+               (f)))
+
+     "half of the nodes are enough"
+     (fn [f] (with-redefs [core/quorum (fn [peers] (max 1 (quot (count peers) 2)))]
+               (f)))
+
+     "a leader commits entries of earlier terms by counting them"
+     (fn [f] (with-redefs [core/commit-index-next (fn [commit term candidate candidate-term]
+                                                    (next-commit commit candidate-term candidate candidate-term))]
+               (f)))
+
+     "a node saves nothing before it answers"
+     (fn [f] (with-redefs [server/persist! (fn [server] nil)]
+               (f)))
+
+     "a leader gives versions without asking whether it still leads"
+     (fn [f] (with-redefs [requests/begin! (fn [node fd]
+                                             (if (requests/leader? node)
+                                               {:ok true :version (engine/applied (deref (:engine node)))}
+                                               (requests/not-leader node)))]
+               (f)))
+
+     "a new leader gives a version before it has done all that is committed"
+     (fn [f] (with-redefs [requests/newest-version (fn [node] (engine/applied (deref (:engine node))))]
+               (f)))
+
+     "nobody looks whether a read is still so"
+     (fn [f] (with-redefs [txn/still-so? (fn [engine txn] true)]
+               (f)))
+
+     "ranges are forgotten when it is looked whether a read is still so"
+     (fn [f] (with-redefs [txn/no-range-changed? (fn [engine ranges seen] true)]
+               (f)))
+
+     "a request that comes twice is done twice"
+     (fn [f] (with-redefs [txn/apply! (fn [engine version txn]
+                                        (if (= "" (:client txn))
+                                          (engine/add! engine version {})
+                                          (let [ok (and (txn/readable? (:seen txn) version) (txn/still-so? engine txn))]
+                                            (engine/add! engine version
+                                                         (assoc (if ok (txn/user-writes (:writes txn)) {})
+                                                                (txn/client-key (:client txn))
+                                                                (txn/answer-bytes (:request txn) ok version))))))]
+               (f)))
+
+     "the log is forgotten before its rows are in files"
+     (fn [f] (with-redefs [node/forget! (fn [node end] (server/compact! (:server node) end) nil)]
+               (f)))
+
+     "the list of the files isn't saved"
+     (fn [f] (with-redefs [engine/save-files! (fn [dir state] nil)]
+               (f)))
+
+     "a client keeps a link on which a reply may still come"
+     (fn [f] (with-redefs [client/ask-once! client/wait-for-reply!]
+               (f)))
+
+     "each part of a copied file is written that comes, also twice"
+     (fn [f] (with-redefs [copy/with-part! (fn [copy of id at bytes]
+                                             (if (empty? bytes) (assoc copy :told nil) (copy/write-part! copy id bytes)))]
+               (f)))}))

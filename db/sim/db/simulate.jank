@@ -1,0 +1,427 @@
+(ns db.simulate
+  "The database in a simulated world (raft.sim): real nodes and real clients, in one process,
+  with a clock that runs as fast as the machine can, and with everything going wrong that a seed
+  says. At the end each answer that a client got is compared with a plain map, to which the
+  committed transactions are applied one after the other."
+  (:require [clojure.string :as str]
+            [db.backup :as backup]
+            [db.client :as client]
+            [db.copy :as copy]
+            [db.engine :as engine]
+            [db.file :as file]
+            [db.node :as node]
+            [db.txn :as txn]
+            [raft.cluster :as cluster]
+            [raft.sim :as sim]
+            [raft.storage :as storage]))
+
+;; ---------------------------------------------------------------------------
+;; The nodes
+;; ---------------------------------------------------------------------------
+
+(defn addresses
+  "Where all nodes are that there will ever be. In the simulated world a node's host is its
+  number."
+  []
+  (into {} (map (fn [id] [id [id 0 0]]) (range 1 30))))
+
+(defn add-node!
+  "Start the node `id`, with the data that it has, or with none, for a database of `members`."
+  [world id members]
+  (let [dir (sim/node-dir world id)]
+    (sim/add! world id
+              {:start! (fn [net]
+                         (when-not (node/made? dir)
+                           (node/make! id members dir))
+                         (with-redefs [node/network! (fn [mine token tls] net)]
+                           (node/start! id (addresses) dir
+                                        {:election-timeout (sim/between! (:luck world) 150 280)})))
+               :step! node/step!
+               :server :server})))
+
+(defn connect
+  "A connection to all nodes, first to one of them. `name` is new each time."
+  [world name timeout]
+  (let [all (mapv (fn [id] [id 0]) (sort (keys (deref (:nodes world)))))
+        conn (client/connect all {:timeout timeout})]
+    (reset! (:to conn) (sim/pick! (:luck world) all))
+    (assoc conn :name name)))
+
+;; ---------------------------------------------------------------------------
+;; What clients do
+;; ---------------------------------------------------------------------------
+
+(defn some-key! [luck]
+  (str "k" (sim/below! luck 12)))
+
+(defn new-session [world]
+  {:world world
+   ;; one for each transaction: what the client did, and what it was told
+   :told (atom [])
+   :names (atom 0)
+   ;; how many clients are in the middle of something
+   :busy (atom 0)
+   ;; whether somebody changes the nodes now, and the number of the last one
+   :changing (atom false)
+   :last-node (atom 3)
+   ;; [change! id] of a change to the nodes whose end isn't known
+   :unfinished (atom [])
+   ;; what the last reply to anybody was
+   :reply (atom nil)})
+
+(defn do-something!
+  "Read some keys, a range maybe, and then write some. What was read is in `seen`."
+  [luck tx seen number]
+  (dotimes [_ (sim/below! luck 4)]
+    (let [key (some-key! luck)]
+      (swap! seen update :reads conj [key (client/get tx key)])))
+  (when (zero? (sim/below! luck 6))
+    (let [from (some-key! luck)
+          end (when (pos? (sim/below! luck 3)) (some-key! luck))]
+      (swap! seen update :scans conj [from end (client/scan tx from end)])))
+  (doseq [i (range (sim/below! luck 4))]
+    (let [key (some-key! luck)]
+      (if (zero? (sim/below! luck 8))
+        (client/delete! tx key)
+        (client/put! tx key (str "v" number "-" i (when (zero? (sim/below! luck 5)) (str/join (repeat 200 "x")))))))))
+
+(defn error-of
+  "What `e` says, when it is one of the client's own errors. All others are mistakes."
+  [e]
+  (let [data (ex-data e)]
+    (if (or (:error data) (contains? data :request))
+      (or (:error data) :no-answer)
+      (throw e))))
+
+(defn transaction!
+  "One transaction of `conn`. Returns whether the connection can be used on: after a commit whose
+  end isn't known, only its last request says what became of it."
+  [{:keys [world told reply]} conn number]
+  (let [luck (:luck world)
+        began (sim/now! world)
+        seen (atom {:reads [] :scans []})
+        tell! (fn [more]
+                (swap! told conj (merge {:client (:name conn) :began began :ended (sim/now! world) :number number}
+                                        (deref seen)
+                                        more))
+                (sim/count! world (:is more)))
+        tx (try
+             (client/begin! conn)
+             (catch cpp/jank.runtime.object_ref e (error-of e) nil))]
+    (if (nil? tx)
+      (do (tell! {:is :no-version}) true)
+      (let [ok? (try
+                  (do-something! luck tx seen number)
+                  true
+                  (catch cpp/jank.runtime.object_ref e (error-of e) false))
+            writes (deref (:writes tx))
+            request (inc (deref (:request conn)))
+            sent (sim/now! world)]
+        (cond
+          (not ok?) (do (tell! {:is :given-up}) true)
+          (empty? writes) (do (tell! {:is :read-only :version (:version tx)}) true)
+          :else
+          (let [ended (try
+                        (if (client/commit! tx) :committed :refused)
+                        (catch cpp/jank.runtime.object_ref e
+                          (error-of e)
+                          :unknown))]
+            (tell! {:is ended :version (:version tx) :writes writes :request request :sent sent
+                    :at (when (= ended :committed) (:version (deref reply)))})
+            (not= ended :unknown)))))))
+
+(defn done?
+  "Whether the client got through with `(f)`."
+  [f]
+  (try
+    (f)
+    true
+    (catch cpp/jank.runtime.object_ref e (error-of e) false)))
+
+(defn have-node!
+  "Have the node `id` belong to the database. When the client doesn't hear that it does, it has to
+  be said once more, later."
+  [{:keys [world unfinished]} conn id]
+  (if (done? (fn [] (client/add-node! conn id)))
+    (sim/note! world [:added id])
+    (do
+      (sim/note! world [:maybe-added id])
+      (swap! unfinished conj [have-node! id])))
+  nil)
+
+(defn have-no-node!
+  "Have the node `id` no longer belong to the database, and stop it then."
+  [{:keys [world unfinished]} conn id]
+  (if (done? (fn [] (client/remove-node! conn id)))
+    (do
+      (sim/note! world [:removed id])
+      (sim/remove-node! world id))
+    (do
+      (sim/note! world [:maybe-removed id])
+      (swap! unfinished conj [have-no-node! id])))
+  nil)
+
+(defn change-nodes!
+  "Have one more node, or one less, or go on with what wasn't finished."
+  [{:keys [world last-node unfinished] :as session} conn]
+  (let [luck (:luck world)
+        ids (vec (sort (keys (deref (:nodes world)))))]
+    (if-let [[change! id] (first (deref unfinished))]
+      (do
+        (reset! unfinished [])
+        (change! session conn id))
+      (if (and (< (count ids) 5) (or (<= (count ids) 3) (zero? (sim/below! luck 2))))
+        (let [id (swap! last-node inc)]
+          (add-node! world id [])
+          (have-node! session conn id))
+        (have-no-node! session conn (sim/pick! luck ids))))
+    nil))
+
+(defn client!
+  "A client comes, does something, and goes."
+  [{:keys [world names busy changing] :as session}]
+  (let [luck (:luck world)
+        number (swap! names inc)]
+    (swap! busy inc)
+    (if (and (not (deref changing)) (zero? (sim/below! luck 60)))
+      (let [conn (connect world (str "nodes-" number) 20000)]
+        (reset! changing true)
+        (change-nodes! session conn)
+        (reset! changing false)
+        (client/close! conn))
+      (let [conn (connect world (str "c" number) (sim/pick! luck [80 300 2000 10000]))]
+        (loop [left (inc (sim/below! luck 5))]
+          (when (and (pos? left)
+                     (transaction! session conn (+ (* 10 number) left)))
+            (recur (dec left))))
+        (client/close! conn)))
+    (swap! busy dec)
+    nil))
+
+;; ---------------------------------------------------------------------------
+;; Whether it was all right
+;; ---------------------------------------------------------------------------
+
+(defn node-with-all
+  "A node that has done all that is committed, as far as any node knows."
+  [world]
+  (let [nodes (mapv (fn [[_ node]] (:it node)) (sim/running world))
+        top (apply max 0 (map (fn [it] (:commit-index (deref (:state (:server it))))) nodes))]
+    (first (filter (fn [it] (>= (engine/applied (deref (:engine it))) top)) nodes))))
+
+(defn became
+  "`t` with the version that a transaction got whose end the client doesn't know: 0 when it was
+  refused, and nil when it never arrived."
+  [engine t]
+  (if (= (:is t) :unknown)
+    (let [last (txn/last-answer engine (:client t))]
+      (assoc t :at (when (= (:request last) (:request t)) (:version last))))
+    t))
+
+(defn in-range? [key [from end]]
+  (and (<= 0 (compare key from))
+       (or (nil? end) (neg? (compare key end)))))
+
+(defn check-reads!
+  "Whether `t` read what `rows` has, the plain map at its version."
+  [world rows t]
+  (doseq [[key value] (:reads t)]
+    (when (not= value (get rows key))
+      (sim/wrong! world "a read gave another value" {:key key :gave value :has (get rows key) :transaction t})))
+  (doseq [[from end found] (:scans t)]
+    (let [has (mapv (fn [key] [key (get rows key)])
+                    (sort (filter (fn [key] (in-range? key [from end])) (keys rows))))]
+      (when (not= found has)
+        (sim/wrong! world "a scan gave other rows" {:from from :end end :gave found :has has :transaction t})))))
+
+(defn check-commit!
+  "Whether nothing was written that `t` had read, since the version that it read. `written` says
+  which version wrote each key last."
+  [world written t]
+  (doseq [[key at] written]
+    (when (and (> at (:version t))
+               (or (some (fn [[k _]] (= k key)) (:reads t))
+                   (some (fn [[from end _]] (in-range? key [from end])) (:scans t))))
+      (sim/wrong! world "a transaction was committed though what it had read was written since"
+                  {:key key :written at :transaction t}))))
+
+(defn with-writes [rows writes]
+  (reduce (fn [m [key value]] (if (= value "") (dissoc m key) (assoc m key value))) rows writes))
+
+(defn check-order!
+  "Whether each version is as new as all that somebody was told of before the client asked."
+  [world told]
+  (let [moments (sort-by first
+                         (mapcat (fn [t]
+                                   (let [known (max (or (:at t) 0) (if (= (:is t) :read-only) (:version t) 0))]
+                                     ;; those that end in a millisecond count after it
+                                     [[[(:began t) 0 (:number t)] :began t]
+                                      [[(:ended t) 1 (:number t)] :ended (if (= (:is t) :unknown) 0 known)]]))
+                                 (filter :version told)))]
+    (reduce (fn [newest [_ what it]]
+              (if (= what :ended)
+                (max newest it)
+                (do
+                  (when (< (:version it) newest)
+                    (sim/wrong! world "a transaction read an old version" {:newest newest :transaction it}))
+                  newest)))
+            0
+            moments)
+    nil))
+
+(defn check-answers!
+  "Whether all that clients were told is so in one history. Returns the rows at its end."
+  [world told]
+  (let [committed (filterv (fn [t] (and (:at t) (pos? (:at t)))) told)
+        versions (mapv :at committed)]
+    (when (not= (count versions) (count (distinct versions)))
+      (sim/wrong! world "two transactions have the same version" {:versions (sort versions)}))
+    (doseq [t committed]
+      (when (<= (:at t) (:version t))
+        (sim/wrong! world "a transaction was committed before what it read" {:transaction t})))
+    (check-order! world told)
+    ;; a commit counts before those who read at its version
+    (let [all (sort-by first
+                       (concat (map (fn [t] [[(:at t) 0 (:number t)] :commit t]) committed)
+                               (map (fn [t] [[(:version t) 1 (:number t)] :read t]) (filter :version told))))]
+      (:rows (reduce (fn [{:keys [rows written] :as m} [_ what t]]
+                       (if (= what :read)
+                         (do (check-reads! world rows t) m)
+                         (do
+                           (check-commit! world written t)
+                           {:rows (with-writes rows (:writes t))
+                            :written (reduce (fn [w key] (assoc w key (:at t))) written (keys (:writes t)))})))
+                     {:rows {} :written {}}
+                     all)))))
+
+(defn rows-of
+  "All rows that users have in `engine`."
+  [engine]
+  (loop [rows {} from ""]
+    (let [part (txn/scan! engine from nil (engine/applied engine))
+          rows (into rows (:found part))]
+      (if (nil? (:next part))
+        rows
+        (recur rows (:next part))))))
+
+(defn check-nodes!
+  "Whether each node has these `rows`."
+  [world rows]
+  (doseq [[id {:keys [it]}] (sim/running world)]
+    (let [has (rows-of (deref (:engine it)))]
+      (when (not= has rows)
+        (sim/wrong! world "a node has other rows" {:node id :has has :should-have rows})))))
+
+(defn check-restored!
+  "Back up one node, begin a new database with that, and see whether it has the same `rows`."
+  [world session rows]
+  (let [conn (connect world "backup" 20000)
+        to (str (:dir world) "/backup")
+        dir (str (:dir world) "/restored")
+        newest (:version (client/begin! conn))
+        version (backup/backup! conn newest to)
+        begun (backup/restore! 1 to dir)
+        has (rows-of (copy/open! dir))]
+    (client/close! conn)
+    (when (or (not= has rows) (not= begun (inc version)))
+      (sim/wrong! world "a restored database has other rows"
+                  {:version version :begun begun :has has :should-have rows}))))
+
+;; ---------------------------------------------------------------------------
+;; A run
+;; ---------------------------------------------------------------------------
+
+(defn some-limits
+  "How much a node keeps and writes at once. With small numbers a short run has files that are
+  merged, nodes that fall behind, and logs that are replaced."
+  [luck]
+  {:recent (sim/pick! luck [200 1500 524288])
+   :part (sim/pick! luck [100 1000 262144])
+   :block (sim/pick! luck [64 700 8192])
+   :copied (sim/pick! luck [50 1000 262144])
+   :kept (sim/pick! luck [1 20 500])
+   :most (sim/pick! luck [5 60 10000])
+   :room (sim/pick! luck [1 500 524288])
+   :log (sim/pick! luck [500 5000 16777216])
+   :log-part (sim/pick! luck [100 2000 65536])
+   :log-bytes (sim/pick! luck [3000 100000 16777216])})
+
+(defn with-limits [limits f]
+  (with-redefs [engine/max-recent (fn [] (:recent limits))
+                engine/part-size (fn [] (:part limits))
+                ;; a step of a merge has one block at least, as with the real limits
+                file/max-block (fn [] (min (:block limits) (:part limits)))
+                copy/part-size (fn [] (:copied limits))
+                node/kept-entries (fn [] (:kept limits))
+                node/most-kept (fn [] (max (:kept limits) (:most limits)))
+                cluster/max-room (fn [] (:room limits))
+                storage/long-file-bytes (fn [whole] (+' (:log limits) (*' 2 whole)))
+                storage/part-bytes (fn [] (:log-part limits))
+                cluster/max-log-bytes (fn [] (:log-bytes limits))]
+    (f)))
+
+(defn all-is-done?
+  "Whether each node has a leader's word on all, and has done it."
+  [world]
+  (let [states (mapv (fn [[_ {:keys [it]}]]
+                       [(:commit-index (deref (:state (:server it)))) (engine/applied (deref (:engine it)))])
+                     (sim/running world))]
+    (and (= (count states) (count (deref (:nodes world))))
+         (= 1 (count (distinct (apply concat states)))))))
+
+(defn simulate!
+  "One run of `ms` milliseconds in the directory `dir`. Returns what happened in it, and throws
+  when something was wrong."
+  [seed dir ms]
+  (let [world (sim/new-world seed dir)
+        luck (:luck world)
+        limits (some-limits luck)
+        first-nodes (sim/pick! luck [[1 2 3] [1 2 3] [1 2 3 4 5]])
+        faults (sim/some-faults luck)
+        clients (inc (sim/below! luck 5))
+        session (new-session world)
+        told! (sim/compiled client/told!)
+        idle! (fn []
+                (when (and (< (sim/now! world) ms)
+                           (< (deref (:busy session)) clients)
+                           (zero? (sim/below! luck 40)))
+                  (client! session)))]
+    (reset! (:last-node session) (count first-nodes))
+    (with-limits limits
+      (fn []
+        (with-redefs [client/told! (fn [reply] (reset! (:reply session) reply) (told! reply))]
+          (sim/in-world world idle!
+            (fn []
+              (doseq [id first-nodes]
+                (add-node! world id first-nodes))
+              (reset! (:faults world) faults)
+              (loop []
+                (when (< (sim/now! world) ms)
+                  (client! session)
+                  (sim/pass! world (sim/below! luck 100) (fn [] false))
+                  (recur)))
+              ;; From here on all is well, and the database has to go on, and soon.
+              (sim/heal! world)
+              (let [conn (connect world "last" 30000)]
+                (when (seq (deref (:unfinished session)))
+                  (change-nodes! session conn))
+                (client/transact! conn (fn [tx] (client/put! tx "last" "one")))
+                (client/close! conn))
+              (sim/pass! world 30000 (fn [] (all-is-done? world)))
+              (when-not (all-is-done? world)
+                (sim/wrong! world "not all nodes go on"
+                            {:unfinished (mapv second (deref (:unfinished session)))
+                             :nodes (mapv (fn [[id {:keys [is it]}]]
+                                            [id is (when it (engine/applied (deref (:engine it))))])
+                                          (deref (:nodes world)))}))
+              (let [engine (deref (:engine (node-with-all world)))
+                    told (mapv (fn [t] (became engine t)) (deref (:told session)))
+                    rows (assoc (check-answers! world told) "last" "one")]
+                (check-nodes! world rows)
+                (check-restored! world session rows)
+                {:seed seed
+                 :limits limits
+                 :faults faults
+                 :counts (deref (:counts world))
+                 :versions (engine/applied engine)
+                 :ms (sim/now! world)}))))))))

@@ -1,0 +1,77 @@
+(ns raft.mistakes
+  "Mistakes that a Raft can have, each made on purpose in the one that is simulated
+  (raft.simulate). A simulator that doesn't notice them wouldn't notice others either."
+  (:require [raft.core :as core]
+            [raft.protocol :as protocol]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.sim :as sim]
+            [raft.sm :as sm]))
+
+(defn mistakes
+  "What is wrong -> a function that calls another one, during which it is."
+  []
+  (let [grants? (sim/compiled core/vote-grant-condition?)
+        next-commit (sim/compiled core/commit-index-next)
+        append (sim/compiled core/append-entries-state)
+        ack (sim/compiled rpc/add-read-ack)]
+    {"a node votes twice in a term"
+     (fn [f] (with-redefs [core/vote-grant-condition? (fn [state msg] (grants? (assoc state :voted-for -1) msg))]
+               (f)))
+
+     "a node votes for one whose log is behind"
+     (fn [f] (with-redefs [core/up-to-date? (fn [state term index] true)]
+               (f)))
+
+     "half of the nodes are enough"
+     (fn [f] (with-redefs [core/quorum (fn [peers] (max 1 (quot (count peers) 2)))]
+               (f)))
+
+     "a leader commits entries of earlier terms by counting them"
+     (fn [f] (with-redefs [core/commit-index-next (fn [commit term candidate candidate-term]
+                                                    (next-commit commit candidate-term candidate candidate-term))]
+               (f)))
+
+     "a node saves nothing before it answers"
+     (fn [f] (with-redefs [server/persist! (fn [server] nil)]
+               (f)))
+
+     "a node cuts its log behind what a late message has"
+     (fn [f] (with-redefs [core/merge-log (fn [base entries]
+                                            (if (empty? entries)
+                                              base
+                                              (into (filterv (fn [e] (< (:index e) (:index (first entries)))) base)
+                                                    entries)))]
+               (f)))
+
+     "a node commits what the leader has committed, though its own log may differ there"
+     (fn [f] (with-redefs [core/append-entries-state (fn [state msg]
+                                                       (let [s (append state msg)]
+                                                         (if (= :append-entries (:type msg))
+                                                           (assoc s :commit-index
+                                                                  (max (:commit-index s)
+                                                                       (min (:leader-commit msg) (core/last-index (:log s)))))
+                                                           s)))]
+               (f)))
+
+     "a leader answers reads without asking whether it still leads"
+     (fn [f] (with-redefs [protocol/confirm-read-index (fn [state acks] {:ok true})]
+               (f)))
+
+     "a new leader answers reads before it has committed something itself"
+     (fn [f] (with-redefs [protocol/read-index-ready? (fn [state] true)]
+               (f)))
+
+     "an answer to an earlier question counts for a read"
+     (fn [f] (with-redefs [rpc/add-read-ack (fn [w msg] (ack w (assoc msg :seq (:seq w))))]
+               (f)))
+
+     "a request that comes twice is done twice"
+     (fn [f] (with-redefs [sm/done? (fn [store client request] false)
+                           rpc/log-request-index (fn [log client request] 0)
+                           core/last-request (fn [state client] -1)]
+               (f)))
+
+     "nodes are added before the last change is committed"
+     (fn [f] (with-redefs [core/can-change-config? (fn [state] (= (:role state) :leader))]
+               (f)))}))
