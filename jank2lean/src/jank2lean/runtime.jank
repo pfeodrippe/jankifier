@@ -13289,15 +13289,36 @@
 (defn simp-arg [a env]
   (with-lookups (definitions-of a env)))
 
-(defn unfold-names
-  "What (unfold f) unfolds: f's Lean definitions, the world-threading ones
-  (name__state) for a function that touches atoms."
+(defn definitions-to-unfold
+  "The Lean definitions of the function `a`, one for each arity, the one with the fewest
+  parameters first. Those that thread the world (name__state) if it touches atoms."
   [a env]
   (let [key (when (symbol? a) (resolved-key a (:ns env)))
-        arities (when key (get (:fn-arities env) key))]
-    (if (and arities (contains? (or (:stateful-keys env) #{}) key))
-      (join-str " " (distinct (map (fn [n] (str n "__state")) (vals arities))))
-      (proof-name a env))))
+        arities (when key (get (:fn-arities env) key))
+        world? (contains? (or (:stateful-keys env) #{}) key)]
+    (if (and arities (or world? (> (count arities) 1)))
+      (vec (distinct (map (fn [n] (str (get arities n) (if world? "__state" "")))
+                          (sort (keys arities)))))
+      [(proof-name a env)])))
+
+(defn unfold-step
+  "The step for one function: of several arities, those that occur, and at least one."
+  [definitions where]
+  (let [opened (fn [names] (str "(unfold " (first names) where
+                                (apply str (map (fn [n] (str "; try unfold " n where)) (rest names))) ")"))]
+    (str "(first" (apply str (map (fn [i] (str " | " (opened (drop i definitions)))) (range (count definitions)))) ")")))
+
+(defn unfold->lean
+  "(unfold f g ..): each function in turn, in the goal or `where`. `each` has the definitions
+  of each."
+  [each where]
+  (if (every? (fn [definitions] (= 1 (count definitions))) each)
+    (str "unfold " (join-str " " (map first each)) where)
+    (str "(" (join-str "; " (map (fn [definitions]
+                                   (if (= 1 (count definitions))
+                                     (str "unfold " (first definitions) where)
+                                     (unfold-step definitions where)))
+                                 each)) ")")))
 
 (defn pattern->lean
   "A destructuring pattern: a name, [a b] for an anonymous constructor,
@@ -13748,25 +13769,6 @@
                 (location->lean (:at o) env)
                 (if (:using o) (str " using " (term->lean (:using o) env)) ""))
            env])
-      (= opn "unfold2")
-        [(str "unfold " (join-str " " (map (fn [a]
-                                              (if (and (symbol? a)
-                                                       (not (contains-sym? a (:bound env)))
-                                                       (nil? (lemma-of-sym a env))
-                                                       (nil? (spec-of-sym a env))
-                                                       (jank-var? a env))
-                                                (unfold-names a env)
-                                                (rule->lean a env)))
-                                            (first args)))
-              (location->lean (second args) env)) env]
-      (contains? #{"cases-of" "induction-of" "induction"} opn)
-        [(branches->lean opn args env) env]
-      ;; Its steps after it (when), and all the ones after both, know the test by name.
-      (or (= opn "if") (= opn "when"))
-        (let [env2 (assoc env :bound (conj (:bound env) (first args)))]
-          [(join-str "\n" (cons (test-head args env)
-                                (map (fn [steps] (goal->lean steps env2)) (drop 2 args))))
-           env2])
       (= opn "split-at-plain") [(str "split" (location->lean (first args) env)) env]
       (= opn "left") ["left" env]
       (= opn "right") ["right" env]
@@ -13943,8 +13945,27 @@
         [(str "rw [" (join-str ", " (map (fn [a] (rule->lean a env)) args)) "]")
          env]
       (= opn "unfold")
-        [(str "unfold " (join-str " " (map (fn [a] (unfold-names a env)) args)))
+        [(unfold->lean (map (fn [a] (definitions-to-unfold a env)) args) "") env]
+      (= opn "unfold2")
+        [(unfold->lean (map (fn [a]
+                              (if (and (symbol? a)
+                                       (not (contains-sym? a (:bound env)))
+                                       (nil? (lemma-of-sym a env))
+                                       (nil? (spec-of-sym a env))
+                                       (jank-var? a env))
+                                (definitions-to-unfold a env)
+                                [(rule->lean a env)]))
+                            (first args))
+                       (location->lean (second args) env))
          env]
+      (contains? #{"cases-of" "induction-of" "induction"} opn)
+        [(branches->lean opn args env) env]
+      ;; Its steps after it (when), and all the ones after both, know the test by name.
+      (or (= opn "if") (= opn "when"))
+        (let [env2 (assoc env :bound (conj (:bound env) (first args)))]
+          [(join-str "\n" (cons (test-head args env)
+                                (map (fn [steps] (goal->lean steps env2)) (drop 2 args))))
+           env2])
 
       (= opn "set-local")
         (let [n (first args)
@@ -13961,8 +13982,9 @@
       (= opn "unfold-at")
         (let [hyp (first args)
               names (rest args)]
-          [(str "unfold " (join-str " " (map (fn [a] (unfold-names a env)) names))
-                " at " (proof-name hyp env)) env])
+          [(unfold->lean (map (fn [a] (definitions-to-unfold a env)) names)
+                         (str " at " (proof-name hyp env)))
+           env])
       (= opn "exact")
         [(str "exact " (expr->lean (first args) env)) env]
       (= opn "apply")
