@@ -36,7 +36,16 @@
 
 (l/defstruct-model ClientReply
   [[:ok :bool]
-   [:error :keyword]])
+   [:error :keyword]
+   [:leader [:maybe [:pair :string :i32]]]])
+
+(l/defstruct-model ClientRequest
+  [[:ask :keyword]])
+
+(defn sleep-model [ms] 0)
+(l/defschema sleep-model [[ms :i64]] :i64)
+(l/defcpp-model "raft_tcp_sleep" sleep-model)
+(l/defschema tcp/sleep! [[ms :i64]] :i64)
 
 (l/defschema client/hang-up! [[conn ClientConn]] :nil)
 (l/defschema client/next-address
@@ -49,10 +58,19 @@
 (l/defschema client/link! [[conn ClientConn]] [:maybe :i32])
 (l/defschema client/reply! [[l LinksHandle] [link :i32] [deadline :i64]] :any)
 (l/defrecursion-fuel db.client/reply! 64)
+(l/defschema client/request-timeout-ms [[left :i64]] :i64)
 (l/defschema client/wait-for-reply! [[conn ClientConn] [request :any]] :any)
+(l/defschema client/wait-for-reply! [[conn ClientConn] [request :any] [ms :i64]] :any)
 (l/defschema client/ask-once! [[conn ClientConn] [request :any]] :any)
+(l/defschema client/ask-once! [[conn ClientConn] [request :any] [ms :i64]] :any)
 (l/defschema client/moved? [[reply [:maybe ClientReply]]] :bool)
 (l/defschema client/same-node? [[reply [:maybe ClientReply]]] :bool)
+(l/defschema client/ask-after!
+  [[conn ClientConn] [request ClientRequest] [deadline :i64] [reply [:maybe ClientReply]]]
+  [:maybe ClientReply])
+(l/defschema client/retryable-error? [[err :keyword]] :bool)
+(l/defschema client/retry-backoff-ms [[attempt :i64] [jitter :i64]] :i64)
+(l/defschema client/told! [[reply ClientReply]] ClientReply)
 
 ;; ---------------------------------------------------------------------------
 ;; Stale-link safety: hang-up! and ask-once!
@@ -70,14 +88,14 @@
 (l/defthm a-timed-out-request-closes-the-link
   "Whenever `ask-once!` returns nil (timeout or failed link), it hangs up and clears `:link`
   to nil so no late reply on the old socket can ever be read for a later request."
-  [[w :world] [conn ClientConn] [request :any]]
-  (l/given [back (l/returns? w (client/ask-once! conn request))
-            no-reply (= (l/result w (client/ask-once! conn request)) nil)]
-    (= (l/deref-in (l/after w (client/ask-once! conn request)) (:link conn)) nil))
+  [[w :world] [conn ClientConn] [request :any] [ms :i64]]
+  (l/given [back (l/returns? w (client/ask-once! conn request ms))
+            no-reply (= (l/result w (client/ask-once! conn request ms)) nil)]
+    (= (l/deref-in (l/after w (client/ask-once! conn request ms)) (:link conn)) nil))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/if [got (l/returns? w (client/wait-for-reply! conn request))]
+   :proof [(l/if [got (l/returns? w (client/wait-for-reply! conn request ms))]
              [(l/obtain [v after-it is _] := (l/returned got))
-              (l/if [was-nil (= (l/result w (client/wait-for-reply! conn request)) nil)]
+              (l/if [was-nil (= (l/result w (client/wait-for-reply! conn request ms)) nil)]
                 [(l/simp [is] :at was-nil)
                  (l/subst was-nil)
                  (l/rcases (Option/nothing-or-something (l/deref-in after-it (:link conn))) [closed [fd open]])
@@ -87,6 +105,129 @@
                  (l/simp [client/ask-once! is was-nil] :at no-reply)])]
              [(l/obtain [thrown after-it is] := (l/threw got))
               (l/simp [client/ask-once! is] :at back)])]})
+
+(l/defthm request-timeout-respects-deadline
+  "Per-attempt reply timeout is always in `[1, 6000]` and never exceeds `(max 1 left)`."
+  [[left :i64]]
+  (and (<= 1 (client/request-timeout-ms left))
+       (<= (client/request-timeout-ms left) 6000)
+       (<= (client/request-timeout-ms left) (max 1 left)))
+  {:proof [(l/simp [client/request-timeout-ms]) l/omega]})
+
+(l/deflean fmod-nonneg "Int.fmod_nonneg")
+(l/deflean fmod-lt "Int.fmod_lt_of_pos")
+
+(l/deflemma mod-bounds
+  [[a :i64] [b :i64]]
+  (l/given [ha (<= 0 a)
+            hb (< 0 b)]
+    (and (<= 0 (mod a b))
+         (< (mod a b) b)))
+  {:proof [(l/simp [mod])
+           (l/exact [(fmod-nonneg (by l/omega) (by l/omega))
+                     (fmod-lt a (by l/omega))])]})
+
+(l/defthm retry-backoff-is-bounded
+  "Conflict retry backoff is always in `[1, 250]` ms for every attempt count and jitter value."
+  [[attempt :i64] [jitter :i64]]
+  (and (<= 1 (client/retry-backoff-ms attempt jitter))
+       (<= (client/retry-backoff-ms attempt jitter) 250))
+  {:proof [(l/have hcases
+             (or (= (min 7 (max 0 attempt)) 0)
+                 (= (min 7 (max 0 attempt)) 1)
+                 (= (min 7 (max 0 attempt)) 2)
+                 (= (min 7 (max 0 attempt)) 3)
+                 (= (min 7 (max 0 attempt)) 4)
+                 (= (min 7 (max 0 attempt)) 5)
+                 (= (min 7 (max 0 attempt)) 6)
+                 (= (min 7 (max 0 attempt)) 7))
+             :by [l/omega])
+           (l/rcases hcases [h0 h1 h2 h3 h4 h5 h6 h7])
+           [(l/simp [client/retry-backoff-ms h0])
+            (l/have hb := (mod-bounds (max 0 jitter) (by l/omega) 2 (by l/omega) (by l/omega) (by l/omega)))
+            l/omega]
+           [(l/simp [client/retry-backoff-ms h1])
+            (l/have hb := (mod-bounds (max 0 jitter) (by l/omega) 4 (by l/omega) (by l/omega) (by l/omega)))
+            l/omega]
+           [(l/simp [client/retry-backoff-ms h2])
+            (l/have hb := (mod-bounds (max 0 jitter) (by l/omega) 8 (by l/omega) (by l/omega) (by l/omega)))
+            l/omega]
+           [(l/simp [client/retry-backoff-ms h3])
+            (l/have hb := (mod-bounds (max 0 jitter) (by l/omega) 16 (by l/omega) (by l/omega) (by l/omega)))
+            l/omega]
+           [(l/simp [client/retry-backoff-ms h4])
+            (l/have hb := (mod-bounds (max 0 jitter) (by l/omega) 32 (by l/omega) (by l/omega) (by l/omega)))
+            l/omega]
+           [(l/simp [client/retry-backoff-ms h5])
+            (l/have hb := (mod-bounds (max 0 jitter) (by l/omega) 64 (by l/omega) (by l/omega) (by l/omega)))
+            l/omega]
+           [(l/simp [client/retry-backoff-ms h6])
+            (l/have hb := (mod-bounds (max 0 jitter) (by l/omega) 128 (by l/omega) (by l/omega) (by l/omega)))
+            l/omega]
+           [(l/simp [client/retry-backoff-ms h7])
+            (l/have hb := (mod-bounds (max 0 jitter) (by l/omega) 250 (by l/omega) (by l/omega) (by l/omega)))
+            l/omega]]})
+
+(l/deflemma now-ms-is-clock
+  [[w :world] [l LinksHandle]]
+  (and (= (l/result w (links/now-ms l)) (l/deref-in w plain/clock))
+       (= (l/after w (links/now-ms l)) w))
+  {:proof [(l/cases l
+             (:PlainLinks) [(l/simp [links/now-ms links/PlainLinks-Links-now-ms tcp/now-ms plain/clock-model])]
+             (:TlsLinks ctx-id) [(l/simp [links/now-ms links/TlsLinks-Links-now-ms tcp/now-ms plain/clock-model])])]})
+
+(l/deflemma turn-to-clears-link
+  [[w :world] [conn ClientConn] [address [:maybe [:pair :string :i32]]]]
+  (= (l/deref-in (l/after w (client/turn-to! conn address)) (:link conn)) nil)
+  {:proof [(l/rcases (Option/nothing-or-something (l/deref-in w (:link conn))) [closed [fd open]])
+           [(l/simp [client/turn-to! client/hang-up! closed]) l/grind]
+           [(l/simp [client/turn-to! client/hang-up! open]) l/grind]]})
+
+(l/defthm ask-after-hangs-up-and-respects-deadline
+  "Every retry iteration of `ask!` (`ask-after!`):
+  1. When `reply` is usable (`not (moved? reply)`), returns it and records it in `:last-reply`.
+  2. When `reply` must be retried (`moved?`) and `deadline` has passed, throws (respects `:timeout`).
+  3. When `reply` must be retried before `deadline` and must switch nodes (`not (same-node? reply)`),
+     returns nil and hangs up `:link` (clearing it to nil) before switching targets."
+  [[w :world] [conn ClientConn] [request ClientRequest] [deadline :i64] [reply [:maybe ClientReply]]]
+  (and (l/=> (= (client/moved? reply) false)
+             (and (l/returns? w (client/ask-after! conn request deadline reply))
+                  (= (l/result w (client/ask-after! conn request deadline reply)) reply)))
+       (l/=> (and (= (client/moved? reply) true)
+                  (<= deadline (l/deref-in w plain/clock)))
+             (not (l/returns? w (client/ask-after! conn request deadline reply))))
+       (l/=> (and (= (client/moved? reply) true)
+                  (< (l/deref-in w plain/clock) deadline)
+                  (= (client/same-node? reply) false))
+             (and (l/returns? w (client/ask-after! conn request deadline reply))
+                  (= (l/result w (client/ask-after! conn request deadline reply)) nil)
+                  (= (l/deref-in (l/after w (client/ask-after! conn request deadline reply)) (:link conn)) nil))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/refine
+             [(by (l/intro ok)
+                  (l/simp [client/ask-after! ok]))
+              (by (l/intro [m late])
+                  (l/simp [client/ask-after! m now-ms-is-clock late]))
+              (by (l/intro [m early diff])
+                  (l/have not-late (not (<= deadline (l/deref-in w plain/clock))) :by [l/omega])
+                  (l/simp [client/ask-after! m diff now-ms-is-clock not-late])
+                  (l/exact (turn-to-clears-link w conn _)))])]})
+
+(l/defthm only-too-old-restarts-attempt
+  "`attempt!` only treats `:too-old` as retryable; every other error propagates.
+  `told!` returns the reply iff `:ok` is true and throws whenever `:ok` is false."
+  [[err :keyword] [reply ClientReply]]
+  (and (l/iff (= (client/retryable-error? err) true) (= err :too-old))
+       (l/=> (= (:ok reply) true)
+             (and (l/exception-is-ok (client/told! reply))
+                  (= (l/exception-value (client/told! reply)) reply)))
+       (l/=> (= (:ok reply) false)
+             (l/exception-is-error (client/told! reply))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/refine
+             [(by (l/simp [client/retryable-error?]))
+              (by (l/intro hok) (l/simp [client/told! hok]))
+              (by (l/intro hbad) (l/simp [client/told! hbad]))])]})
 
 ;; ---------------------------------------------------------------------------
 ;; Redirect & round-robin progress: next-address and turn-to!
@@ -154,11 +295,11 @@
   (and (= (client/moved? nil) true)
        (= (client/same-node? nil) false)
        (l/forall [err :in [:not-leader :unknown :behind :too-new]]
-         (and (= (client/moved? (l/some-val {:ok false :error err})) true)
-              (= (client/same-node? (l/some-val {:ok false :error err})) false)))
+         (and (= (client/moved? (l/some-val {:ok false :error err :leader nil})) true)
+              (= (client/same-node? (l/some-val {:ok false :error err :leader nil})) false)))
        (l/forall [err :in [:overloaded :not-yet]]
-         (and (= (client/moved? (l/some-val {:ok false :error err})) true)
-              (= (client/same-node? (l/some-val {:ok false :error err})) true))))
+         (and (= (client/moved? (l/some-val {:ok false :error err :leader nil})) true)
+              (= (client/same-node? (l/some-val {:ok false :error err :leader nil})) true))))
   {:proof [(l/simp [client/moved? client/same-node?])]})
 
 ;; ---------------------------------------------------------------------------
@@ -182,3 +323,33 @@
   client/next-address
   {(not= a now) true}
   {:noticed-by [next-address-breaks-stale-and-self-hints]})
+
+(l/defmutant request-timeout-ignores-deadline
+  "Ignoring the caller's remaining timeout blocks for 6 s even on short timeouts."
+  client/request-timeout-ms
+  {(min 6000 (max 1 left)) 6000}
+  {:noticed-by [request-timeout-respects-deadline]})
+
+(l/defmutant attempt-swallows-all-errors
+  "Treating all errors as retryable masks genuine database errors."
+  client/retryable-error?
+  {(= err :too-old) true}
+  {:noticed-by [only-too-old-restarts-attempt]})
+
+(l/defmutant backoff-can-be-zero
+  "Omitting `inc` allows 0 ms tight-spin conflict retries."
+  client/retry-backoff-ms
+  {(inc j) j}
+  {:noticed-by [retry-backoff-is-bounded]})
+
+(l/defmutant ask-after-skips-turn-to
+  "Retrying after a redirect without calling `turn-to!` leaves the old link open and never switches nodes."
+  client/ask-after!
+  {(when-not (same-node? reply) (turn-to! conn (:leader reply))) nil}
+  {:noticed-by [ask-after-hangs-up-and-respects-deadline]})
+
+(l/defmutant ask-after-ignores-deadline
+  "Ignoring the deadline check lets `ask!` loop forever past `:timeout`."
+  client/ask-after!
+  {(>= (links/now-ms links) deadline) false}
+  {:noticed-by [ask-after-hangs-up-and-respects-deadline]})

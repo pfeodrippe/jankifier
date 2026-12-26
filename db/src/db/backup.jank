@@ -49,6 +49,25 @@
     (engine/flush! engine)
     entry))
 
+(defn restore-guards!
+  "Refuse to overwrite an existing node directory or restore from a missing/unfinished backup."
+  [d from dir]
+  (when (node/made? d dir)
+    (throw (ex-info (str "db: " dir " has a node's data already") {:dir dir})))
+  (when-not (durable/file-exists? d (engine/files-path from))
+    (throw (ex-info (str "db: " from " has no backup, or one that wasn't finished") {:dir from})))
+  nil)
+
+(defn prepare-restore!
+  "Verify every block of the restored `engine`, append and flush the first no-op entry strictly
+  after its version, and return `{:version (:index entry) :state (core/first-state id entry nil)}`
+  so Raft storage is initialized strictly behind all restored rows."
+  [engine id]
+  (check! engine)
+  (let [entry (first-entry! engine)]
+    {:version (:index entry)
+     :state (core/first-state id entry nil)}))
+
 (defn restore!
   "Make the data directory `dir` of the node `id`, which begins a new database alone, with what
   the backup in `from` has. Returns the version that it begins with."
@@ -56,17 +75,12 @@
    (restore! id from dir {}))
   ([id from dir opts]
    (let [d (or (:db.io/disk opts) disk/os-disk)]
-     (when (node/made? d dir)
-       (throw (ex-info (str "db: " dir " has a node's data already") {:dir dir})))
-     (when-not (durable/file-exists? d (engine/files-path from))
-       (throw (ex-info (str "db: " from " has no backup, or one that wasn't finished") {:dir from})))
+     (restore-guards! d from dir)
      (durable/make-dir! d dir)
      (let [backup (engine/open! from opts)]
        (copy/copy-all! (copy/new-copy d (copy/new-dir! d dir) (engine/flushed backup))
                        (fn [question] (copy/answer! backup question))))
-     (let [engine (copy/use-new-dir! dir opts)
-           _ (check! engine)
-           entry (first-entry! engine)]
+     (let [{:keys [version state]} (prepare-restore! (copy/use-new-dir! dir opts) id)]
        ;; last, as the node is made once it has this
-       (storage/open! (node/log-dir dir) (core/first-state id entry nil) {:raft.io/disk d})
-       (:index entry)))))
+       (storage/open! (node/log-dir dir) state {:raft.io/disk d})
+       version))))

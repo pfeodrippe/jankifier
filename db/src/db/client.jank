@@ -98,22 +98,29 @@
       :else (do (links/wait! l link left)
                 (recur l link deadline)))))
 
+(defn request-timeout-ms
+  "Per-attempt reply wait: at most 6000 ms, capped by remaining deadline `left` (at least 1 ms)."
+  [left]
+  (min 6000 (max 1 left)))
+
 (defn wait-for-reply!
-  "Send `request`, and return what comes back within some seconds, or nil."
-  [{:client/keys [links] :keys [token] :as conn} request]
-  (when-let [fd (link! conn)]
-    (let [sent (links/post! links fd (bin/encode-frame (assoc request :token token)))]
-      (when (pos? sent)
-        (reply! links fd (+' (links/now-ms links) 6000))))))
+  "Send `request`, and return what comes back within `ms` (default 6000 ms), or nil."
+  ([conn request] (wait-for-reply! conn request 6000))
+  ([{:client/keys [links] :keys [token] :as conn} request ms]
+   (when-let [fd (link! conn)]
+     (let [sent (links/post! links fd (bin/encode-frame (assoc request :token token)))]
+       (when (pos? sent)
+         (reply! links fd (+' (links/now-ms links) (request-timeout-ms ms))))))))
 
 (defn ask-once!
   "The reply to `request`, or nil when none came. Then the link isn't used again: a reply that
   still comes on it would be taken for the one to the next request."
-  [conn request]
-  (let [reply (wait-for-reply! conn request)]
-    (when (nil? reply)
-      (hang-up! conn))
-    reply))
+  ([conn request] (ask-once! conn request 6000))
+  ([conn request ms]
+   (let [reply (wait-for-reply! conn request ms)]
+     (when (nil? reply)
+       (hang-up! conn))
+     reply)))
 
 (defn moved?
   "Whether to ask again somewhere, after `reply`."
@@ -127,28 +134,37 @@
   (and (some? reply)
        (contains? #{:overloaded :not-yet} (:error reply))))
 
+(defn ask-after!
+  "Process one reply from `ask-once!`: store and return it when usable, throw once `deadline`
+  has passed, or hang up + switch targets (unless `same-node?`) and sleep before retrying."
+  [{:client/keys [links] :keys [last-reply] :as conn} request deadline reply]
+  (cond
+    (not (moved? reply))
+    (do
+      (reset! last-reply reply)
+      reply)
+
+    (>= (links/now-ms links) deadline)
+    (throw (ex-info "db: no node answers" {:request (:ask request) :reply reply}))
+
+    :else
+    (do
+      (when-not (same-node? reply)
+        (turn-to! conn (:leader reply)))
+      (links/sleep! links (if (:leader reply) 1 20))
+      nil)))
+
 (defn ask!
   "The reply to `request`, of whichever node can give it. It asks until :timeout has passed,
   and then throws."
-  [{:client/keys [links] :keys [timeout last-reply] :as conn} request]
+  [{:client/keys [links] :keys [timeout] :as conn} request]
   (let [deadline (+' (links/now-ms links) timeout)]
     (loop []
-      (let [reply (ask-once! conn request)]
-        (cond
-          (not (moved? reply))
-          (do
-            (reset! last-reply reply)
-            reply)
-
-          (>= (links/now-ms links) deadline)
-          (throw (ex-info "db: no node answers" {:request (:ask request) :reply reply}))
-
-          :else
-          (do
-            (when-not (same-node? reply)
-              (turn-to! conn (:leader reply)))
-            (links/sleep! links (if (:leader reply) 1 20))
-            (recur)))))))
+      (let [left (-' deadline (links/now-ms links))
+            reply (ask-once! conn request (request-timeout-ms left))]
+        (if-let [done (ask-after! conn request deadline reply)]
+          done
+          (recur))))))
 
 (defn told!
   "`reply`, unless it is an error."
@@ -231,6 +247,28 @@
              :writes (deref (:writes tx))}]
     (:committed (told! (ask! conn {:ask :commit :txn txn})))))
 
+(defn retryable-error?
+  "Only `:too-old` restarts a transaction automatically inside `attempt!`; every other error
+  propagates to the caller."
+  [err]
+  (= err :too-old))
+
+(defn retry-backoff-ms
+  "Bounded exponential backoff with jitter in `[1, 250]` ms for conflict retry `attempt`
+  (0-indexed), preventing hot-key livelock without stalling."
+  [attempt jitter]
+  (let [cap (case (min 7 (max 0 attempt))
+              0 2
+              1 4
+              2 8
+              3 16
+              4 32
+              5 64
+              6 128
+              250)
+        j (mod (max 0 jitter) cap)]
+    (inc j)))
+
 (defn attempt!
   "Call `f` with `tx` and have done what it wrote: whether it was `:done`, and what `f` gave.
   It isn't when the version that `tx` reads is so old that the nodes have dropped it."
@@ -240,17 +278,26 @@
       {:done (or (empty? (deref (:writes tx))) (commit! tx))
        :result result})
     (catch cpp/jank.runtime.object_ref e
-      (if (= (:error (ex-data e)) :too-old)
+      (if (retryable-error? (:error (ex-data e)))
         {:done false}
         (throw e)))))
 
 (defn transact!
-  "Call `f` with a transaction, and have done what it wrote. Returns what `f` gave."
-  [conn f]
-  (let [tried (attempt! (begin! conn) f)]
-    (if (:done tried)
-      (:result tried)
-      (recur conn f))))
+  "Call `f` with a transaction, and have done what it wrote. Returns what `f` gave.
+  Optional `opts`: `:max-retries` (nil = unlimited)."
+  ([conn f] (transact! conn f {}))
+  ([{:client/keys [links] :as conn} f opts]
+   (let [max-retries (:max-retries opts)]
+     (loop [attempt 0]
+       (let [tried (attempt! (begin! conn) f)]
+         (if (:done tried)
+           (:result tried)
+           (do
+             (when (and (some? max-retries) (>= attempt max-retries))
+               (throw (ex-info "db: transaction conflict retry limit reached"
+                               {:error :conflict :attempts (inc attempt)})))
+             (links/sleep! links (retry-backoff-ms attempt (mod (links/now-ms links) 1000)))
+             (recur (inc attempt)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The nodes

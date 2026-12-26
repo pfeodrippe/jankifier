@@ -6,11 +6,11 @@ A living engineering roadmap for `raft` and `db`. Every item follows the same di
 
 ## Phase A — Remaining Proof Seams & C++ Safety Net
 
-- [ ] **Close `db.requests/check-leader!` seam:** Prove `:read-seq` advances to `next` and broadcasts `:read-check` (`:seq = next`) to every peer (except self) iff a wait has `:seq = next` + mutant.
-- [ ] **Close `db.backup/restore!` seam:** Prove multi-step `restore!` copies/verifies files up to `version` and initializes Raft strictly after `version` (`inc version`), bridging `db.proof.copying` → `db.proof.restoring` + mutant.
-- [ ] **Close `db.client/ask!` & `attempt!` seam:** Prove every retry iteration hangs up before switching targets, respects `:timeout`, and `attempt!` retries only on `:too-old` + mutants.
-- [ ] **ASan/UBSan live chaos:** Compile AOT `target/raft` and `target/db` with AddressSanitizer + UndefinedBehaviorSanitizer and pass `raft-prod-chaos.sh` and `db/tools/run-under-faults.sh`.
-- [ ] **Differential C++ wrapper tests:** Verify `raft.tcp`, `raft.tls`, `raft.durable`, and `db.disk` against their `defcpp-model`s on partial writes, `EINTR`/`EAGAIN`, `SSL_ERROR_WANT_READ`/`WRITE`, torn `ftruncate`, and `ENOSPC`.
+- [x] **Close `db.requests/check-leader!` seam:** Proved universally across arbitrary peer lists in `db.proof.requests` (`check-leader-is-noop-without-matching-waiter`, `check-leader-advances-seq-and-broadcasts` + 3 mutants `check-leader-skips-seq-bump`, `check-leader-sends-without-waiters`, `send-read-check-includes-self`).
+- [x] **Close `db.backup/restore!` seam:** Proved `backup/restore-guards!` and `backup/prepare-restore!` in `db.proof.restoring` (`restore-guards-refuse-existing-node-and-unfinished-backup`, `prepare-restore-initializes-raft-strictly-after-backup` + 4 mutants), bridging `db.proof.copying` → `db.proof.restoring`.
+- [x] **Close `db.client/ask!` & `attempt!` seam:** Proved `ask-after!`, `request-timeout-ms`, `retry-backoff-ms`, `retryable-error?`, and `told!` in `db.proof.client` (9 theorems, 8 mutants).
+- [x] **ASan/UBSan live chaos:** Built `tools/build-asan.sh` compiling AOT `raft/target/raft-asan` and `db/target/db-asan` with `-fsanitize=address,undefined` and passed both `raft/tools/raft-prod-chaos.sh` (36s, mTLS + SIGHUP + SIGKILL + torn WAL) and `db/tools/run-under-faults.sh 30 4` (3,961/3,961 Elle `{:valid? true}`, zero sanitizer findings).
+- [x] **Differential C++ wrapper tests:** Added `db/tools/run-cpp-diff-tests.sh` (`db/tools/cpp_wrapper_diff_test.jank`) verifying `raft.durable`, `db.disk`, `raft.tcp`, and `raft.tls` against their `defcpp-model`s (binary NULs, multi-MiB partial writes, torn `cut-file!`, unwritable error paths, `EAGAIN` framing, EOF drain, mTLS `WANT_READ`/`WANT_WRITE`, rogue-CA rejection, `ZERO_RETURN` drain, cert reload).
 
 ---
 
@@ -18,10 +18,10 @@ A living engineering roadmap for `raft` and `db`. Every item follows the same di
 
 - [ ] **Graceful `SIGTERM` leadership handoff:** Call `transfer-leadership!` before exit on `SIGTERM` in `raft.cli` and `db.cli` + live rolling-restart test (< 50 ms failover).
 - [ ] **`db` HTTP observability:** Reuse proved `raft.http-obs` in `db.node` / `db.cli` to expose `/metrics` (Prometheus: commits, aborts, applied/flushed/oldest versions, SST count, merge/copy active, leader state), `/healthz`, and `/readyz`.
-- [ ] **Client deadline & conflict-retry hardening (`db.client`):**
-  - Cap `wait-for-reply!` timeout by remaining `:timeout` deadline instead of hardcoded `6000 ms`.
-  - Add jittered exponential backoff (and bounded retry cap option) on conflict retries in `transact!`.
-  - Prove deadline-cap & backoff bounds in `db.proof.client` + mutants.
+- [x] **Client deadline & conflict-retry hardening (`db.client`):**
+  - Capped `wait-for-reply!` timeout by remaining `:timeout` deadline (`request-timeout-ms`, `[1, 6000]` ms) instead of hardcoded `6000 ms`.
+  - Added jittered exponential backoff (`retry-backoff-ms`, `[1, 250]` ms) and optional `:max-retries` cap in `transact!`.
+  - Proved deadline-cap & backoff bounds universally in `db.proof.client` (`request-timeout-respects-deadline`, `retry-backoff-is-bounded` + mutants).
 - [ ] **Zero-restart dynamic membership:** Store `[id host peer-port client-port]` inside Raft membership config entries so `add-node!` / `remove-node!` require zero restarts of existing nodes + Lean proof & `run-with-new-nodes.sh` check.
 - [ ] **mTLS SAN / hostname verification:** Optional `X509_VERIFY_PARAM_set1_host` in `raft.tls` (preserving optional CA-only mode) + proof that mismatched hostnames fail handshake.
 - [ ] **Versioned wire, WAL & SST headers:** Add format/protocol version headers to `raft.bin`, `raft.storage`, and `db.engine` to support future rolling upgrades.

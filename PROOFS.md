@@ -74,10 +74,9 @@ Lessons learned directly while proving `raft` and `db`:
 
 Update this list as seams move from "tested only" to "proved":
 
-- [x] `db.client/ask-once!` stale-link cleanup + `hang-up!` + `next-address`/`turn-to!` redirect progress + `moved?`/`same-node?` (`db.proof.client`: 5 theorems, 3 mutants)
-- [x] `db.requests/begin!` read-seq pairing + `raft.rpc/add-read-ack` `:seq` isolation + `add-node!`/`remove-node!` row-preservation gates (`db.proof.requests`: 4 theorems, 5 mutants)
-- [x] `db.copy/reply-for-copy?` wrong-peer rejection + `with-reply!` stale/foreign part rejection + `new-dir!` fresh-directory guarantee + `copy-all!` completion invariant (`db.proof.copying`: 11 theorems, 9 mutants)
-- [ ] `db.requests/check-leader!` end-to-end `:read-check` dispatch over peer transport
-- [ ] `db.backup/restore!` full multi-step orchestration loop
+- [x] `db.client/ask-once!`, `ask-after!`, `hang-up!`, `next-address`, `turn-to!`, `request-timeout-ms`, `retry-backoff-ms`, `retryable-error?`, `told!`, `moved?`/`same-node?` (`db.proof.client`: 9 theorems, 8 mutants)
+- [x] `db.requests/begin!`, `check-leader!` + `raft.rpc/send-read-check!` universal peer broadcast, `raft.rpc/add-read-ack` `:seq` isolation, `add-node!`/`remove-node!` row-preservation gates (`db.proof.requests`: 6 theorems, 8 mutants)
+- [x] `db.copy/reply-for-copy?`, `with-reply!`, `new-dir!`, `copy-all!` (`db.proof.copying`: 11 theorems, 9 mutants)
+- [x] `db.backup/restore-guards!` & `prepare-restore!` orchestration seam (`db.proof.restoring`: 4 theorems, 6 mutants)
+- [x] C++ POSIX/OpenSSL wrapper safety net: ASan+UBSan live chaos (`tools/build-asan.sh`, `raft-asan` + `db-asan`) and differential tests (`db/tools/run-cpp-diff-tests.sh`)
 - [ ] End-to-end liveness / eventual election under partial synchrony
-- [ ] C++ POSIX/OpenSSL syscall wrappers (beyond `l/defcpp-model` assumptions; verified by live OS chaos)

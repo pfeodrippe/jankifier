@@ -3,12 +3,13 @@
   version of the backup. The backup itself is a copy (db.proof.copying), so it is one more node
   of db.proof.cluster/a-nodes-whole-life. Here is what comes after it."
   (:require [db.backup :as backup]
+            [db.disk :as db-disk]
             [db.engine :as engine]
             [db.node :as node]
             [db.txn :as txn]
             [db.proof.cluster :as cluster]
             [db.proof.database :as database]
-            [db.proof.disk :as disk :refer [Disk]]
+            [db.proof.disk :as disk :refer [DbDiskHandle Disk]]
             [db.proof.flushing :as flushing]
             [db.proof.history :as history]
             [db.proof.opening :as opening]
@@ -26,9 +27,11 @@
             [lean.or :as Or]
             [raft.core :as core]
             [raft.cluster :as raft-cluster]
+            [raft.durable :as durable]
+            [raft.storage :as storage]
             [raft.proof.first-state :as first-state]
             [raft.proof.membership :as m]
-            [raft.proof.model :refer [Entry]]
+            [raft.proof.model :refer [Entry RaftState]]
             [raft.proof.node :as n]
             [raft.proof.node-safety :as ns]
             [raft.proof.system-safety :as sys :refer [SysAction]]))
@@ -176,6 +179,7 @@
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (cluster/did-the-first? (l/after w (backup/first-entry! engine)) engine has now new (+ n 1))
            (= (:flushed (l/deref-in (l/after w (backup/first-entry! engine)) (:state engine))) (+ n 1))
+           (= (l/result w (backup/first-entry! engine)) (core/entry 1 (+ n 1) 0))
            (= (:index (l/result w (backup/first-entry! engine))) (+ n 1)))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [more _ command] := (the-same-commands old n new goes-on numbered-old numbered-new (And/left did)))
@@ -227,7 +231,7 @@
                  (and (= (l/result v (engine/open! (:engine/dir engine))) another)
                       (cluster/did-the-first? (l/after v (engine/open! (:engine/dir engine))) another has now new (+ n 1)))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [has now did-all all-flushed index] := (the-first-entry-is-done w engine written saved old n new did goes-on numbered-old numbered-new short room back))
+   :proof [(l/obtain [has now did-all all-flushed _ index] := (the-first-entry-is-done w engine written saved old n new did goes-on numbered-old numbered-new short room back))
            (l/refine [index ?_ (fn [opened] ?_)])
            [(l/obtain [inside applied [_ log]] := did-all)
             (l/exact [has now inside (Or/inr [l/rfl (cluster/what-it-leaves _ v engine has now _ _ log applied crash)])])]
@@ -277,3 +281,143 @@
   backup/first-entry!
   {(inc (engine/applied engine)) (engine/applied engine)}
   {:noticed-by [a-new-database-has-what-the-backup-had]})
+
+;; ---------------------------------------------------------------------------
+;; Full restore! orchestration seam: guards, block check, first-entry!, and
+;; Raft storage initialization strictly after the restored backup version
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model RestorePlan
+  [[:version :i64]
+   [:state RaftState]])
+
+(l/defschema storage/path-in [[dir :string]] :string)
+(l/defschema node/log-dir [[dir :string]] :string)
+(l/defschema node/made? [[d DbDiskHandle] [dir :string]] :bool)
+(l/defschema backup/restore-guards! [[d DbDiskHandle] [from :string] [dir :string]] :nil)
+(l/defschema backup/check! [[engine Engine]] :nil)
+(l/defschema backup/prepare-restore! [[engine Engine] [id :i32]] RestorePlan)
+
+(l/defthm restore-guards-refuse-existing-node-and-unfinished-backup
+  "`restore-guards!` ALWAYS throws if `(node/made? d dir)` returns true (existing node data in
+  `dir`), OR if `(durable/file-exists? d (engine/files-path from))` returns false (missing or
+  unfinished backup in `from`). Whenever it returns, neither failure condition held."
+  [[w :world] [d DbDiskHandle] [from :string] [dir :string]]
+  (and (l/=> (and (l/returns? w (node/made? d dir))
+                  (= (l/result w (node/made? d dir)) true))
+             (not (l/returns? w (backup/restore-guards! d from dir))))
+       (l/=> (and (l/returns? w (node/made? d dir))
+                  (= (l/result w (node/made? d dir)) false)
+                  (l/returns? (l/after w (node/made? d dir)) (durable/file-exists? d (engine/files-path from)))
+                  (= (l/result (l/after w (node/made? d dir)) (durable/file-exists? d (engine/files-path from))) false))
+             (not (l/returns? w (backup/restore-guards! d from dir))))
+       (l/=> (l/returns? w (backup/restore-guards! d from dir))
+             (and (l/returns? w (node/made? d dir))
+                  (= (l/result w (node/made? d dir)) false)
+                  (l/returns? (l/after w (node/made? d dir)) (durable/file-exists? d (engine/files-path from)))
+                  (= (l/result (l/after w (node/made? d dir)) (durable/file-exists? d (engine/files-path from))) true))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/refine
+             [(by (l/intro [made-ok is-made])
+                  (l/obtain [b w1 is1 _] := (l/returned made-ok))
+                  (l/simp [is1] :at is-made)
+                  (l/subst is-made)
+                  (l/simp [backup/restore-guards! is1]))
+              (by (l/intro [made-ok not-made bak-ok no-bak])
+                  (l/obtain [b1 w1 is1 _] := (l/returned made-ok))
+                  (l/simp [is1] :at [not-made bak-ok no-bak])
+                  (l/subst not-made)
+                  (l/obtain [b2 w2 is2 _] := (l/returned bak-ok))
+                  (l/simp [is2] :at no-bak)
+                  (l/subst no-bak)
+                  (l/simp [backup/restore-guards! is1 is2]))
+              (by (l/intro ok)
+                  (l/if [made-ok (l/returns? w (node/made? d dir))]
+                    [(l/obtain [b1 w1 is1 _] := (l/returned made-ok))
+                     (l/cases b1
+                       true [(l/simp [backup/restore-guards! is1] :at ok)]
+                       false [(l/simp [backup/restore-guards! is1] :at ok)
+                              (l/if [bak-ok (l/returns? w1 (durable/file-exists? d (engine/files-path from)))]
+                                [(l/obtain [b2 w2 is2 _] := (l/returned bak-ok))
+                                 (l/cases b2
+                                   false [(l/simp [is2] :at ok)]
+                                   true [(l/simp [is1 is2])])]
+                                [(l/obtain [e _ is2] := (l/threw bak-ok))
+                                 (l/simp [is2] :at ok)])])]
+                    [(l/obtain [e _ is1] := (l/threw made-ok))
+                     (l/simp [backup/restore-guards! is1] :at ok)]))])]})
+
+(l/defthm prepare-restore-initializes-raft-strictly-after-backup
+  "When `prepare-restore!` runs on a restored `engine` (at version `n`) and returns:
+  1. `check!` verified the engine's blocks,
+  2. `first-entry!` appended and flushed the initial no-op entry at `n + 1`,
+  3. `:state` is `(core/first-state id (core/entry 1 (+ n 1) 0) nil)` whose `:snapshot-index`,
+     `:commit-index`, and sole log entry index are all strictly `n + 1` (`inc version`), and
+     `:peers` is `[id]`,
+  4. `:version` is `n + 1`, and the engine holds all `n + 1` entries of `new` flushed on disk."
+  [[w :world] [engine Engine] [id :i32] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]
+   [old [:vec Entry]] [n :nat] [new [:vec Entry]]]
+  (l/given [did-after-check
+            (l/=> (l/returns? w (backup/check! engine))
+                  (and (cluster/did-the-first? (l/after w (backup/check! engine)) engine written saved old n)
+                       (< (:next-id (l/deref-in (l/after w (backup/check! engine)) (:state engine))) 9223372036854775807)))
+            goes-on (goes-on-from? old n new)
+            numbered-old (ns/numbered? old)
+            numbered-new (ns/numbered? new)
+            short (< (l/len new) 9223372036854775808)
+            back (l/returns? w (backup/prepare-restore! engine id))]
+    (l/let [expected-entry (core/entry 1 (+ n 1) 0)
+            expected-raft (core/first-state id expected-entry nil)
+            plan (l/result w (backup/prepare-restore! engine id))
+            after (l/after w (backup/prepare-restore! engine id))]
+      (and (= (:version plan) (+ n 1))
+           (= (:state plan) expected-raft)
+           (= (:snapshot-index (:state plan)) (+ n 1))
+           (= (:commit-index (:state plan)) (+ n 1))
+           (= (:peers (:state plan)) [id])
+           (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
+             (and (cluster/did-the-first? after engine has now new (+ n 1))
+                  (= (:flushed (l/deref-in after (:state engine))) (+ n 1)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/intro expected-entry expected-raft plan after)
+           (l/if [checked (l/returns? w (backup/check! engine))]
+             [(l/obtain [did room] := (did-after-check checked))
+              (l/obtain [_ w1 is1 _] := (l/returned checked))
+              (l/simp :only [is1] :at [did room])
+              (l/if [made (l/returns? w1 (backup/first-entry! engine))]
+                [(l/obtain [has now did-all all-flushed entry-eq idx] :=
+                   (the-first-entry-is-done w1 engine written saved old n new did goes-on numbered-old numbered-new short room made))
+                 (l/obtain [ent w2 is2 _] := (l/returned made))
+                 (l/simp :only [is2] :at [did-all all-flushed entry-eq idx])
+                 (l/simp :at [did-all all-flushed entry-eq])
+                 (l/simp [plan after expected-raft expected-entry backup/prepare-restore! is1 is2 entry-eq
+                          core/first-state core/entry core/new-state all-flushed])
+                 (l/exact [has now did-all])]
+                [(l/obtain [thrown _ is2] := (l/threw made))
+                 (l/simp [backup/prepare-restore! is1 is2] :at back)])]
+             [(l/obtain [thrown _ is1] := (l/threw checked))
+              (l/simp [backup/prepare-restore! is1] :at back)])]})
+
+(l/defmutant restore-overwrites-existing-node
+  "Skipping `node/made?` lets `restore!` overwrite an existing node's Raft log and rows."
+  backup/restore-guards!
+  {(node/made? d dir) false}
+  {:noticed-by [restore-guards-refuse-existing-node-and-unfinished-backup]})
+
+(l/defmutant restore-accepts-unfinished-backup
+  "Skipping the `files` check lets `restore!` open an incomplete or missing backup directory."
+  backup/restore-guards!
+  {(durable/file-exists? d (engine/files-path from)) true}
+  {:noticed-by [restore-guards-refuse-existing-node-and-unfinished-backup]})
+
+(l/defmutant prepare-restore-uses-empty-raft-state
+  "Initializing Raft with `new-state` instead of `first-state` starts the log at 0 behind the restored rows."
+  backup/prepare-restore!
+  {(core/first-state id entry nil) (core/new-state id [id])}
+  {:noticed-by [prepare-restore-initializes-raft-strictly-after-backup]})
+
+(l/defmutant prepare-restore-returns-wrong-version
+  "Returning `0` instead of `(:index entry)` breaks callers waiting on the restored version."
+  backup/prepare-restore!
+  {(:index entry) 0}
+  {:noticed-by [prepare-restore-initializes-raft-strictly-after-backup]})

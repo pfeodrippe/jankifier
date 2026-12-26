@@ -1,0 +1,349 @@
+(ns cpp-wrapper-diff-test
+  "Differential verification tests comparing real C++ POSIX/OpenSSL wrappers
+  (`raft.durable`, `db.disk`, `raft.tcp`, `raft.tls`) directly against their
+  `jank2lean` `defcpp-model` specifications under edge cases:
+  - binary NUL bytes, partial writes / multi-MiB frames, torn WAL tails (`cut-file!`),
+    unwritable-path error propagation (`-errno` -> `ex-info`), idempotent `delete-file!`
+    on `ENOENT`, `read-part!` out-of-bounds/negative offsets, `names-in`, `delete-dir!`
+  - non-blocking TCP `EAGAIN` large-frame streaming, `unsent?` lifecycle, buffered-frame
+    drain after peer EOF, refused port `failed?`, `poll()` wakeup
+  - OpenSSL mTLS `SSL_ERROR_WANT_READ`/`WANT_WRITE` non-blocking handshake & large partial
+    writes, untrusted-CA rejection (zero app bytes), drain-on-ZERO_RETURN, `reload-contexts!`
+    bad-PEM preservation and v2 rotation."
+  (:require [clojure.string :as str]
+            [db.disk :as disk]
+            [raft.bin :as bin]
+            [raft.durable :as durable]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]))
+
+(defn assert-eq [label expected actual]
+  (when (not= expected actual)
+    (throw (ex-info (str "FAIL [" label "]: expected " (pr-str expected) " got " (pr-str actual))
+                    {:label label :expected expected :actual actual}))))
+
+(defn assert-true [label v]
+  (when-not v
+    (throw (ex-info (str "FAIL [" label "]: expected truthy, got " (pr-str v))
+                    {:label label :actual v}))))
+
+(defn throws? [f]
+  (try
+    (f)
+    false
+    (catch cpp/jank.runtime.object_ref _
+      true)))
+
+(defn make-bytes [n]
+  ;; Binary payload including NUL (0), high bytes (0xFF), and varied byte pattern (O(log n) doubling).
+  (let [chunk (str "A" (char 0) "B" (char 255) "0123456789abcdef")]
+    (loop [acc chunk]
+      (if (>= (count acc) n)
+        (subs acc 0 n)
+        (recur (str acc acc))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. raft.durable + db.disk differential checks vs defcpp-model
+;; ---------------------------------------------------------------------------
+
+(defn test-durable-and-disk! [root]
+  (let [d disk/os-disk
+        nested (str root "/a/b/c")
+        f1 (str nested "/data.bin")
+        f2 (str nested "/renamed.bin")
+        wal (str nested "/raft.log")
+        payload-bin (make-bytes 4096)
+        payload-big (make-bytes (* 512 1024))]
+    ;; file-exists? & recursive make-dir! (idempotent on EEXIST)
+    (assert-eq "missing-dir" false (durable/file-exists? d nested))
+    (durable/make-dir! d nested)
+    (assert-eq "created-dir" true (durable/file-exists? d nested))
+    (durable/make-dir! d nested) ;; idempotent EEXIST -> 0
+    (assert-eq "idempotent-dir" true (durable/file-exists? d nested))
+
+    ;; write-to! overwrite + binary NUL safety + append
+    (durable/write-to! d f1 false payload-bin)
+    (assert-eq "file-size-bin" (count payload-bin) (durable/file-size d f1))
+    (assert-eq "read-file-bin" payload-bin (durable/read-file d f1))
+    (durable/write-to! d f1 true "TAIL")
+    (assert-eq "append-size" (+ (count payload-bin) 4) (durable/file-size d f1))
+    (assert-eq "append-content" (str payload-bin "TAIL") (durable/read-file d f1))
+
+    ;; Large write (512 KiB) exercising write-from! loop
+    (durable/write-to! d f1 false payload-big)
+    (assert-eq "big-size" (count payload-big) (durable/file-size d f1))
+    (assert-eq "big-prefix" (subs payload-big 0 128) (disk/read-part! d f1 0 128))
+    (assert-eq "big-mid" (subs payload-big 12345 12601) (disk/read-part! d f1 12345 256))
+    (assert-eq "big-past-eof" "" (disk/read-part! d f1 (+ (count payload-big) 10) 64))
+    (assert-eq "read-part-zero" "" (disk/read-part! d f1 0 0))
+    (assert-eq "read-part-neg" "" (disk/read-part! d f1 -5 10))
+    (assert-eq "read-part-missing" "" (disk/read-part! d (str nested "/nope") 0 10))
+
+    ;; replace! atomic rename + sync-dir! (no leftover .new)
+    (durable/replace! d f2 "v1-data")
+    (assert-eq "replace-v1" "v1-data" (durable/read-file d f2))
+    (assert-eq "no-dot-new-1" false (durable/file-exists? d (str f2 ".new")))
+    (durable/replace! d f2 "v2-longer-data")
+    (assert-eq "replace-v2" "v2-longer-data" (durable/read-file d f2))
+    (assert-eq "no-dot-new-2" false (durable/file-exists? d (str f2 ".new")))
+
+    ;; cut-file! + durable/load! torn-tail stripping vs mid-file corruption rejection
+    (let [rec1 (bin/encode-frame {:k 1 :v "one"})
+          rec2 (bin/encode-frame {:k 2 :v "two"})]
+      (durable/write-to! d wal false (str rec1 rec2 "RAFT-TORN"))
+      (let [loaded (durable/load! d wal)]
+        (assert-eq "load-records" [{:k 1 :v "one"} {:k 2 :v "two"}] (:records loaded))
+        (assert-eq "load-bytes" (+ (count rec1) (count rec2)) (:bytes loaded))
+        (assert-eq "cut-file-size" (+ (count rec1) (count rec2)) (durable/file-size d wal)))
+      ;; Corrupt middle byte of rec1 -> durable/load! MUST throw!
+      (let [bad (str (subs rec1 0 6) (if (= (subs rec1 6 7) "X") "Y" "X") (subs rec1 7) rec2)]
+        (durable/write-to! d wal false bad)
+        (assert-true "load-rejects-mid-corrupt" (throws? (fn [] (durable/load! d wal))))))
+
+    ;; names-in & delete-file! (idempotent ENOENT) & delete-dir!
+    (let [names (set (str/split-lines (disk/names-in d nested)))]
+      (assert-true "names-has-data" (contains? names "data.bin"))
+      (assert-true "names-has-renamed" (contains? names "renamed.bin")))
+    (assert-eq "names-missing-dir" "" (disk/names-in d (str root "/does-not-exist")))
+    (assert-eq "delete-existing" 0 (disk/delete-file! d f1))
+    (assert-eq "delete-gone" false (durable/file-exists? d f1))
+    (assert-eq "delete-enoent-ok" 0 (disk/delete-file! d f1))
+
+    ;; Error propagation: writing into missing parent dir MUST throw structured error
+    (assert-true "write-bad-parent-throws"
+                 (throws? (fn [] (durable/write-to! d (str root "/no/such/parent/x") false "hi"))))
+    (assert-true "cut-missing-throws"
+                 (throws? (fn [] (durable/cut-file! d (str root "/missing.bin") 0))))
+
+    ;; delete-dir! removes dir and all remaining files
+    (disk/delete-dir! d nested)
+    (assert-eq "deleted-dir" false (durable/file-exists? d nested))
+    (println "[diff-test] PASS 1/3: raft.durable + db.disk match defcpp-models!")))
+
+;; ---------------------------------------------------------------------------
+;; 2. raft.tcp differential checks vs raft.proof.peer-links
+;; ---------------------------------------------------------------------------
+
+(defn pump-tcp-until [pred max-iters]
+  (loop [i 0]
+    (let [res (pred)]
+      (if (or res (>= i max-iters))
+        res
+        (do (tcp/sleep! 2) (recur (inc i)))))))
+
+(defn test-tcp! [port]
+  (let [lfd (tcp/listen! port)]
+    (assert-true "tcp-listen-pos" (pos? lfd))
+    (try
+      ;; Refused port dial fails non-blocking
+      (let [bad (tcp/dial! "127.0.0.1" (+ port 19))]
+        (when (pos? bad)
+          (let [failed (pump-tcp-until (fn [] (tcp/flush! bad) (tcp/failed? bad)) 250)]
+            (assert-true "tcp-refused-fails" failed)
+            (tcp/close! bad))))
+
+      ;; Multi-frame + large 512 KiB non-blocking stream (forces EAGAIN partial send/recv)
+      (let [c (tcp/dial! "127.0.0.1" port)
+            s-atom (atom nil)
+            big (make-bytes (* 512 1024))
+            got (atom [])]
+        (assert-true "tcp-dial-pos" (pos? c))
+        (try
+          (assert-true "tcp-accept"
+                       (pump-tcp-until (fn []
+                                         (tcp/flush! c)
+                                         (let [a (tcp/accept! lfd)]
+                                           (when (pos? a)
+                                             (tcp/keep-accepted! a)
+                                             (reset! s-atom a)
+                                             true)))
+                                       200))
+          (let [s (deref s-atom)]
+            ;; Oversized frame (> max-frame-bytes) rejected cleanly with negative errno (-EMSGSIZE)
+            (assert-true "tcp-oversize-rejected" (neg? (tcp/post! c (make-bytes (+ (tcp/max-frame-bytes) 16)))))
+
+            ;; Send 2 small frames + 1 big 512 KiB frame + 1 final frame, then close sender
+            (assert-true "tcp-post-1" (pos? (tcp/post! c "small-1")))
+            (assert-true "tcp-post-2" (pos? (tcp/post! c "small-2")))
+            (assert-true "tcp-post-big" (pos? (tcp/post! c big)))
+            (assert-true "tcp-post-3" (pos? (tcp/post! c "after-big")))
+
+            ;; Drain all 4 frames while pumping flush! on sender and recv! on receiver
+            (assert-true "tcp-recv-all-4"
+                         (pump-tcp-until (fn []
+                                           (tcp/flush! c)
+                                           (loop []
+                                             (let [f (tcp/recv! s)]
+                                               (when (> (count f) 0)
+                                                 (swap! got conj f)
+                                                 (recur))))
+                                           (>= (count (deref got)) 4))
+                                         1000))
+            (assert-eq "tcp-frame-0" "small-1" (nth (deref got) 0))
+            (assert-eq "tcp-frame-1" "small-2" (nth (deref got) 1))
+            (assert-eq "tcp-frame-2-len" (count big) (count (nth (deref got) 2)))
+            (assert-eq "tcp-frame-2-eq" big (nth (deref got) 2))
+            (assert-eq "tcp-frame-3" "after-big" (nth (deref got) 3))
+            (assert-eq "tcp-unsent-false" false (tcp/unsent? c))
+
+            ;; Buffered frame drain after peer closes (EOF)
+            (assert-true "tcp-post-last" (pos? (tcp/post! c "goodbye")))
+            (assert-true "tcp-flush-last"
+                         (pump-tcp-until (fn [] (tcp/flush! c) (not (tcp/unsent? c))) 200))
+            (tcp/close! c)
+            (let [last-frame (atom nil)]
+              (assert-true "tcp-drain-before-eof"
+                           (pump-tcp-until (fn []
+                                             (let [f (tcp/recv! s)]
+                                               (when (> (count f) 0) (reset! last-frame f)))
+                                             (some? (deref last-frame)))
+                                           200))
+              (assert-eq "tcp-goodbye-eq" "goodbye" (deref last-frame))
+              (assert-true "tcp-eof-detected"
+                           (pump-tcp-until (fn [] (tcp/recv! s) (tcp/failed? s)) 200))))
+          (finally
+            (tcp/close! c)
+            (when-let [s (deref s-atom)] (tcp/close! s)))))
+      (println "[diff-test] PASS 2/3: raft.tcp matches raft.proof.peer-links model!")
+      (finally
+        (tcp/close! lfd)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. raft.tls differential checks vs raft.proof.tls-links & raft.proof.links
+;; ---------------------------------------------------------------------------
+
+(defn tls-roundtrip! [lfd sctx cctx port payload]
+  (let [c (tls/connect! cctx "127.0.0.1" port)
+        s-atom (atom nil)
+        sent? (atom false)
+        got (atom nil)]
+    (try
+      (pump-tcp-until
+        (fn []
+          (when (nil? (deref s-atom))
+            (let [a (tls/accept! lfd sctx)]
+              (when (pos? a) (reset! s-atom a))))
+          (when (pos? c) (tls/poll! c))
+          (when-let [s (deref s-atom)]
+            (let [f (tls/poll! s)]
+              (when (> (count f) 0) (reset! got f))))
+          (when (and (pos? c) (deref s-atom) (not (deref sent?))
+                     (tls/up? c) (tls/up? (deref s-atom)))
+            (tls/send! c payload)
+            (reset! sent? true))
+          (some? (deref got)))
+        1000)
+      (deref got)
+      (finally
+        (when (pos? c) (tls/close! c))
+        (when-let [s (deref s-atom)] (tls/close! s))))))
+
+(defn test-tls! [cert-dir port]
+  (let [ca (str cert-dir "/ca.crt")
+        v1c (str cert-dir "/v1.crt")
+        v1k (str cert-dir "/v1.key")
+        v2c (str cert-dir "/v2.crt")
+        v2k (str cert-dir "/v2.key")
+        rogue-c (str cert-dir "/rogue.crt")
+        rogue-k (str cert-dir "/rogue.key")
+        bad-c (str cert-dir "/bad.crt")
+        lfd (tls/listen! port)]
+    (assert-true "tls-listen-pos" (pos? lfd))
+    (try
+      ;; Bad PEM rejected with negative handle (zero leaks)
+      (assert-true "tls-bad-sctx" (neg? (tls/server-ctx bad-c v1k ca)))
+      (assert-true "tls-bad-cctx" (neg? (tls/client-ctx bad-c v1k ca)))
+
+      (let [ctxs (atom {:server-ctx (tls/server-ctx v1c v1k ca)
+                        :client-ctx (tls/client-ctx v1c v1k ca)})
+            rogue-cctx (tls/client-ctx rogue-c rogue-k ca)
+            big (make-bytes (* 256 1024))]
+        (try
+          (assert-true "tls-sctx-pos" (pos? (:server-ctx (deref ctxs))))
+          (assert-true "tls-cctx-pos" (pos? (:client-ctx (deref ctxs))))
+          (assert-true "tls-rogue-cctx-pos" (pos? rogue-cctx))
+
+          ;; Large 256 KiB binary payload over mTLS (partial write + moving buffer + WANT_READ/WRITE)
+          (let [res (tls-roundtrip! lfd (:server-ctx (deref ctxs)) (:client-ctx (deref ctxs)) port big)]
+            (assert-eq "tls-big-len" (count big) (count res))
+            (assert-eq "tls-big-eq" big res))
+
+          ;; Untrusted/rogue client cert MUST fail handshake and deliver ZERO app bytes
+          (let [rc (tls/connect! rogue-cctx "127.0.0.1" port)
+                rs-atom (atom nil)
+                leaked (atom nil)]
+            (try
+              (let [rejected
+                    (pump-tcp-until
+                      (fn []
+                        (when (nil? (deref rs-atom))
+                          (let [a (tls/accept! lfd (:server-ctx (deref ctxs)))]
+                            (when (pos? a) (reset! rs-atom a))))
+                        (when (pos? rc)
+                          (tls/poll! rc)
+                          (tls/send! rc "secret-from-rogue"))
+                        (when-let [s (deref rs-atom)]
+                          (let [f (tls/poll! s)]
+                            (when (> (count f) 0) (reset! leaked f))))
+                        (and (some? (deref rs-atom))
+                             (or (tls/failed? rc) (tls/failed? (deref rs-atom)))))
+                      300)]
+                (assert-true "tls-rogue-rejected" rejected)
+                (assert-eq "tls-rogue-zero-bytes" nil (deref leaked)))
+              (finally
+                (when (pos? rc) (tls/close! rc))
+                (when-let [s (deref rs-atom)] (tls/close! s)))))
+
+          ;; Drain-on-ZERO_RETURN: send frame and immediately close client -> server still gets frame
+          (let [c (tls/connect! (:client-ctx (deref ctxs)) "127.0.0.1" port)
+                s-atom (atom nil)
+                got (atom nil)]
+            (try
+              (assert-true "tls-drain-handshake"
+                           (pump-tcp-until
+                             (fn []
+                               (when (nil? (deref s-atom))
+                                 (let [a (tls/accept! lfd (:server-ctx (deref ctxs)))]
+                                   (when (pos? a) (reset! s-atom a))))
+                               (tls/poll! c)
+                               (when-let [s (deref s-atom)] (tls/poll! s))
+                               (and (tls/up? c) (some? (deref s-atom)) (tls/up? (deref s-atom))))
+                             300))
+              (tls/send! c "final-tls-frame")
+              (assert-true "tls-drain-flushed"
+                           (pump-tcp-until (fn [] (tls/poll! c) (not (tls/unsent? c))) 200))
+              (tls/close! c)
+              (assert-true "tls-drain-got-frame"
+                           (pump-tcp-until (fn []
+                                             (let [f (tls/poll! (deref s-atom))]
+                                               (when (> (count f) 0) (reset! got f)))
+                                             (some? (deref got)))
+                                           300))
+              (assert-eq "tls-drain-eq" "final-tls-frame" (deref got))
+              (finally
+                (tls/close! c)
+                (when-let [s (deref s-atom)] (tls/close! s)))))
+
+          ;; Bad cert reload preserves live contexts; v2 reload swaps cleanly
+          (let [old-s (:server-ctx (deref ctxs))
+                old-c (:client-ctx (deref ctxs))]
+            (assert-eq "tls-reload-bad-false" false (tls/reload-contexts! ctxs bad-c v1k ca))
+            (assert-eq "tls-reload-bad-keeps-s" old-s (:server-ctx (deref ctxs)))
+            (assert-eq "tls-reload-bad-keeps-c" old-c (:client-ctx (deref ctxs)))
+            (assert-eq "tls-reload-v2-true" true (tls/reload-contexts! ctxs v2c v2k ca))
+            (assert-eq "tls-v2-roundtrip" "hello-v2"
+                       (tls-roundtrip! lfd (:server-ctx (deref ctxs)) (:client-ctx (deref ctxs)) port "hello-v2")))
+          (finally
+            (tls/free-ctx! (:server-ctx (deref ctxs)))
+            (tls/free-ctx! (:client-ctx (deref ctxs)))
+            (tls/free-ctx! rogue-cctx))))
+      (println "[diff-test] PASS 3/3: raft.tls matches raft.proof.tls-links & raft.proof.links models!")
+      (finally
+        (tcp/close! lfd)))))
+
+(let [root (or (cpp/getenv "DIFF_TEST_DIR") "/tmp/jankifier-diff-test")
+      cert-dir (str root "/certs")]
+  (test-durable-and-disk! root)
+  (test-tcp! 19831)
+  (test-tls! cert-dir 19832)
+  (println "[diff-test] ALL DIFFERENTIAL C++ WRAPPER TESTS PASSED!"))

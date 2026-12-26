@@ -15,7 +15,9 @@ fi
 build() {
   for _ in $(seq 1500); do mkdir "$BUILDING" 2>/dev/null && MINE=yes && break; sleep 0.2; done
   if [ -z "$MINE" ]; then echo "db/$BUILDING is in the way: delete it if nothing is being built"; exit 1; fi
-  if [ ! -x target/db ] || [ -n "$(find src ../raft/src -newer target/db -name '*.jank' | head -1)" ]; then lein compile; fi
+  if [ "${DB_BIN:-target/db}" = "target/db" ]; then
+    if [ ! -x target/db ] || [ -n "$(find src ../raft/src -newer target/db -name '*.jank' | head -1)" ]; then lein compile; fi
+  fi
   # Leiningen's build step, once: clients that start together would each do it.
   lein prove > /dev/null
 }

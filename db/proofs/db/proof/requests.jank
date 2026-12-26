@@ -14,16 +14,25 @@
             [db.proof.reading :as pg :refer [Engine State]]
             [db.requests :as requests]
             [jank2lean :as l :refer [<- by ?_]]
-            [lean.core :as lean]
+            [lean.and :as And]
+            [lean.core :as lean :refer [Int]]
+            [lean.eq :as Eq]
             [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.or :as Or]
             [raft.core :as core]
             [raft.guests :as guests]
             [raft.links :as links]
-            [raft.proof.link-schemas :as link-schemas :refer [LinksHandle TlsCtxPair]]
+            [raft.metrics :as metrics]
+            [raft.proof.link-schemas :as link-schemas :refer [LinksHandle PeerWireHandle TlsCtxPair]]
             [raft.proof.links :as link-proofs]
+            [raft.proof.peer-links :as plain]
+            [raft.proof.tls-links :as encrypted]
             [raft.rpc :as rpc]
             [raft.server :as server]
-            [raft.tls :as tls]))
+            [raft.tls :as tls]
+            [raft.transport :as transport]
+            [raft.wire :as wire]))
 
 (l/defstruct-model Requests
   [[:listener :i32]
@@ -209,3 +218,268 @@
   requests/has-all-rows?
   {(>= (engine/applied engine) (:snapshot-index state)) true}
   {:noticed-by [behind-node-cannot-be-promoted-or-remove-peers]})
+
+;; ---------------------------------------------------------------------------
+;; check-leader! end-to-end :read-check dispatch over peer transport
+;; ---------------------------------------------------------------------------
+
+(defn req-current-time [] 1000000000)
+(l/defschema req-current-time [] :i64)
+(l/defcpp-model "jank.runtime.current_time" req-current-time)
+
+(l/defstruct-model CheckMsg
+  [[:type :keyword]
+   [:from :i32]
+   [:to :i32]
+   [:auth [:maybe :string]]
+   [:term :i32]
+   [:seq :i64]])
+
+(l/defstruct-model CheckBackoff
+  [[:fails :i32]
+   [:next-try :i64]])
+
+(l/defstruct-model CheckNetOpts
+  [[:token [:maybe :string]]
+   [:drop-every [:maybe :i32]]
+   [:duplicate-every [:maybe :i32]]
+   [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
+
+(l/defstruct-model CheckNet
+  [[:kind :keyword]
+   [:wire PeerWireHandle]
+   [:addresses [:map :i32 [:pair :string :i32]]]
+   [:server-ctx :i32]
+   [:client-ctx :i32]
+   [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
+   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe CheckBackoff]]]]]
+   [:inbox [:atom [:map :i32 [:vec CheckMsg]]]]
+   [:queues [:atom [:map :i32 [:vec CheckMsg]]]]
+   [:sent [:atom :i32]]
+   [:opts CheckNetOpts]
+   [:token [:maybe :string]]
+   [:partition [:atom [:set [:vec :i32]]]]])
+
+(l/defstruct-model CheckRaftState
+  [[:id :i32]
+   [:role :keyword]
+   [:current-term :i32]
+   [:peers [:vec :i32]]])
+
+(l/defstruct-model CheckServer
+  [[:id :i32]
+   [:net CheckNet]
+   [:state [:atom CheckRaftState]]
+   [:metrics [:atom [:map :keyword :i32]]]])
+
+(l/defstruct-model CheckNode
+  [[:server CheckServer]
+   [:rpc BeginRpc]])
+
+(l/defschema metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
+(l/defschema wire/frame-size-ok? [[n :i32]] :bool)
+(l/defschema transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
+(l/defschema transport/active-client-ctx [[net CheckNet]] :i32)
+(l/defschema transport/backoff-delay-ms [[fails :i32]] :i32)
+(l/defschema transport/backoff-ready? [[net CheckNet] [pair [:vec :i32]]] :bool)
+(l/defschema transport/record-backoff! [[net CheckNet] [pair [:vec :i32]]] :nil)
+(l/defschema transport/evict-client! [[net CheckNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
+(l/defschema transport/enqueue! [[net CheckNet] [to :i32] [msg CheckMsg]] [:map :i32 [:vec CheckMsg]])
+(l/defschema transport/memory-send! [[net CheckNet] [from :i32] [to :i32] [msg CheckMsg]] :bool)
+(l/defschema transport/send! [[net CheckNet] [from :i32] [to :i32] [msg CheckMsg]] :bool)
+(l/defschema server/send! [[srv CheckServer] [to :i32] [msg CheckMsg]] :nil)
+(l/defschema rpc/send-read-check! [[srv CheckServer] [seq :i64]] :nil)
+(l/defschema requests/check-leader! [[node CheckNode]] :nil)
+
+(l/deflean int-default-eq-zero "Int.default_eq_zero")
+(l/deflean lean-if-neg "ite_eq_right")
+(l/deflean lean-if-pos "ite_eq_left")
+
+(l/defprop clean-memory-net?
+  "A memory transport with no drops, duplicates, or partitions."
+  [[w :world] [net CheckNet]]
+  (and (= (:kind net) :memory)
+       (= (:drop-every (:opts net)) nil)
+       (= (:duplicate-every (:opts net)) nil)
+       (= (empty? (l/deref-in w (:partition net))) true)))
+
+(l/defspec mk-read-check
+  [[from :i32] [to :i32] [auth [:maybe :string]] [term :i32] [seq :i64]] CheckMsg
+  {:type :read-check :from from :to to :auth auth :term term :seq seq})
+
+(l/defthm check-leader-is-noop-without-matching-waiter
+  "When no waiting `:begin` request has `:seq = (inc (deref (:read-seq rpc)))`,
+  `check-leader!` leaves `:read-seq` and the entire world unchanged (sends zero messages)."
+  [[w :world] [node CheckNode]]
+  (l/given [no-waiter (l/forall [wait :in (l/deref-in w (:waits (:rpc node)))]
+                        (not= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node))))))]
+    (and (l/returns? w (requests/check-leader! node))
+         (= (l/after w (requests/check-leader! node)) w)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have no-match
+             (not (l/exists [x :in (l/deref-in w (:waits (:rpc node)))]
+                    (= (:seq x) (inc (l/deref-in w (:read-seq (:rpc node)))))))
+             :by [(l/intro [x hx hseq]) (l/exact (no-waiter x hx hseq))])
+           (l/simp :only [List/getD-eq-getElem?-getD int-default-eq-zero] :at no-match)
+           (l/simp [requests/check-leader! no-match])]})
+
+(l/deflemma send-to-peer-enqueues-read-check
+  "Sending one `:read-check` on a clean memory network succeeds, appends the exact message to
+  `(:queues net)` for `to`, leaves every other peer's queue untouched, and preserves `:read-seq`
+  and `:partition`."
+  [[w :world] [srv CheckServer] [to :i32] [term :i32] [seq Int] [rseq [:atom :i64]]]
+  (l/given [clean (clean-memory-net? w (:net srv))
+            q-live (l/in-world? w (:queues (:net srv)))]
+    (l/let [msg (mk-read-check (:id srv) to nil term seq)
+            sent (mk-read-check (:id srv) to (:token (:net srv)) term seq)]
+      (and (l/returns? w (server/send! srv to msg))
+           (clean-memory-net? (l/after w (server/send! srv to msg)) (:net srv))
+           (l/in-world? (l/after w (server/send! srv to msg)) (:queues (:net srv)))
+           (= (l/deref-in (l/after w (server/send! srv to msg)) rseq) (l/deref-in w rseq))
+           (= (get (l/deref-in (l/after w (server/send! srv to msg)) (:queues (:net srv))) to [])
+              (conj (get (l/deref-in w (:queues (:net srv))) to []) sent))
+           (l/forall [other :i32]
+             (l/=> (not= other to)
+                   (= (get (l/deref-in (l/after w (server/send! srv to msg)) (:queues (:net srv))) other [])
+                      (get (l/deref-in w (:queues (:net srv))) other [])))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/intro msg sent)
+           (l/obtain [is-mem no-drop no-dup no-part] := clean)
+           (l/simp [List/getD-eq-getElem?-getD] :at no-part)
+           (l/simp [msg sent mk-read-check server/send! transport/send! transport/memory-send!
+                    transport/enqueue! metrics/inc-counter! clean-memory-net?
+                    List/getD-eq-getElem?-getD
+                    is-mem no-drop no-dup no-part q-live l/get-after-assoc])
+           (l/intro other hne)
+           (l/simp [l/get-after-assoc hne])]})
+
+(defn broadcast-loop! [srv term seq peers]
+  (doseq [p peers]
+    (when (not= p (:id srv))
+      (server/send! srv p {:type :read-check :from (:id srv) :to p
+                           :term term :seq seq}))))
+(l/defschema broadcast-loop! [[srv CheckServer] [term :i32] [seq :i64] [peers [:vec :i32]]] :nil)
+
+(l/deflemma broadcast-loop-delivers-to-every-other-peer
+  "Iterating over any peer list `peers` enqueues `:read-check` for every `q ∈ peers` with
+  `q ≠ (:id srv)`, never touches `(:id srv)`'s own queue or non-members, and preserves `rseq`."
+  [[w :world] [srv CheckServer] [term :i32] [seq Int] [peers [:vec :i32]] [rseq [:atom :i64]]]
+  (l/given [clean (clean-memory-net? w (:net srv))
+            q-live (l/in-world? w (:queues (:net srv)))]
+    (l/let [net (:net srv)
+            after (l/after w (broadcast-loop! srv term seq peers))]
+      (and (l/returns? w (broadcast-loop! srv term seq peers))
+           (= (l/deref-in after rseq) (l/deref-in w rseq))
+           (l/forall [q :i32]
+             (l/=> (or (= q (:id srv)) (not (l/in? q peers)))
+                   (= (get (l/deref-in after (:queues net)) q [])
+                      (get (l/deref-in w (:queues net)) q []))))
+           (l/forall [q :i32]
+             (l/=> (and (l/in? q peers) (not= q (:id srv)))
+                   (l/in? (mk-read-check (:id srv) q (:token net) term seq)
+                          (get (l/deref-in after (:queues net)) q []))))
+           (l/forall [q :i32 m CheckMsg]
+             (l/=> (l/in? m (get (l/deref-in w (:queues net)) q []))
+                   (l/in? m (get (l/deref-in after (:queues net)) q [])))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/induction peers :generalizing [w] :ih ih
+             [] [(l/simp [broadcast-loop!])]
+             [p & ps]
+             [(l/intro net after)
+              (l/if [is-self (= p (:id srv))]
+                [(l/obtain [ok2 keep-rseq2 untouch2 sent2 mono2] := (ih w clean q-live))
+                 (l/simp [after net broadcast-loop! is-self] :at [ok2 keep-rseq2 untouch2 sent2 mono2 :goal])
+                 (l/refine [ok2 keep-rseq2 [(And/left untouch2) (fn [a _ anotin] ((And/right untouch2) a anotin))] sent2 mono2])]
+                [(l/have step := (send-to-peer-enqueues-read-check w srv p term seq rseq clean q-live))
+                 (l/obtain [ok1 clean1 qlive1 keep-rseq added-p same-other] := step)
+                 (l/obtain [_ w1 is1 _] := (l/returned ok1))
+                 (l/simp :only [is1] :at [clean1 qlive1 keep-rseq added-p same-other])
+                 (l/simp :only [mk-read-check] :at is1)
+                 (l/have rec := (ih w1 clean1 qlive1))
+                 (l/obtain [ok2 keep-rseq2 untouch2 sent2 mono2] := rec)
+                 (l/simp [after net broadcast-loop! is-self is1] :at [ok2 keep-rseq2 untouch2 sent2 mono2 keep-rseq added-p same-other :goal])
+                 (l/refine [ok2 (by (l/rw [keep-rseq2 keep-rseq])) ?_ ?_ ?_])
+                 [(l/refine [?_ ?_])
+                  [(l/rw [(And/left untouch2) (same-other (:id srv) (fn [eq] (is-self (Eq/symm eq))))])]
+                  [(l/intro a ane anotin)
+                   (l/rw [((And/right untouch2) a anotin) (same-other a ane)])]]
+                 [(l/refine [?_ (fn [a ain ane] (sent2 a ain ane))])
+                  (l/apply (mono2 p))
+                  (l/rw [added-p])
+                  (l/simp)]
+                 [(l/intro q m minq)
+                  (l/apply (mono2 q))
+                  (l/if [qp (= q p)]
+                    [(l/subst qp) (l/rw [added-p]) (l/simp [minq])]
+                    [(l/rw [(same-other q qp)]) (l/exact minq)])]])])]})
+
+(l/defthm check-leader-advances-seq-and-broadcasts
+  "Universally for ANY peer list `(:peers state)` and ANY node id, term, and wait queue:
+  when at least one waiting `:begin` has `:seq = (inc (deref (:read-seq rpc)))`, `check-leader!`
+  advances `:read-seq` to `next`, broadcasts `{:type :read-check :from (:id srv) :to p :term term :seq next}`
+  to every peer `p ∈ (:peers state)` with `p ≠ (:id srv)`, and never sends to itself."
+  [[w :world] [node CheckNode] [wait ReadWait]]
+  (l/given [has-wait (l/in? wait (l/deref-in w (:waits (:rpc node))))
+            matches (= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node)))))
+            rseq-live (l/in-world? w (:read-seq (:rpc node)))
+            q-live (l/in-world? w (:queues (:net (:server node))))
+            clean (clean-memory-net? w (:net (:server node)))]
+    (l/let [srv (:server node)
+            net (:net srv)
+            s (l/deref-in w (:state srv))
+            next (inc (l/deref-in w (:read-seq (:rpc node))))
+            after (l/after w (requests/check-leader! node))]
+      (and (l/returns? w (requests/check-leader! node))
+           (= (l/deref-in after (:read-seq (:rpc node))) next)
+           (= (get (l/deref-in after (:queues net)) (:id srv) [])
+              (get (l/deref-in w (:queues net)) (:id srv) []))
+           (l/forall [p :i32]
+             (l/=> (and (l/in? p (:peers s)) (not= p (:id srv)))
+                   (l/in? (mk-read-check (:id srv) p (:token net) (:current-term s) next)
+                          (get (l/deref-in after (:queues net)) p [])))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/intro srv net s next after)
+           (l/have w1-clean (clean-memory-net? (l/reset-in w (:read-seq (:rpc node)) (inc (l/deref-in w (:read-seq (:rpc node))))) (:net (:server node)))
+             :by [(l/obtain [a b c d] := clean) (l/exact [a b c d])])
+           (l/have w1-qlive (l/in-world? (l/reset-in w (:read-seq (:rpc node)) (inc (l/deref-in w (:read-seq (:rpc node))))) (:queues (:net (:server node))))
+             :by [(l/exact q-live)])
+           (l/have loop := (broadcast-loop-delivers-to-every-other-peer
+                             (l/reset-in w (:read-seq (:rpc node)) (inc (l/deref-in w (:read-seq (:rpc node)))))
+                             (:server node)
+                             (:current-term (l/deref-in w (:state (:server node))))
+                             (inc (l/deref-in w (:read-seq (:rpc node))))
+                             (:peers (l/deref-in w (:state (:server node))))
+                             (:read-seq (:rpc node))
+                             w1-clean w1-qlive))
+           (l/obtain [ok keep-rseq untouch sent _] := loop)
+           (l/obtain [_ w2 is2 _] := (l/returned ok))
+           (l/simp :only [is2] :at [keep-rseq untouch sent])
+           (l/simp [broadcast-loop! List/getD-eq-getElem?-getD int-default-eq-zero] :at [is2 keep-rseq untouch sent])
+           (l/have some-match
+             (l/exists [x :in (l/deref-in w (:waits (:rpc node)))]
+               (= (:seq x) (inc (l/deref-in w (:read-seq (:rpc node))))))
+             :by [(l/exact [wait has-wait matches])])
+           (l/simp :only [List/getD-eq-getElem?-getD int-default-eq-zero] :at some-match)
+           (l/simp [after next s net srv requests/check-leader! rpc/send-read-check!
+                    List/getD-eq-getElem?-getD int-default-eq-zero some-match is2])
+           (l/refine [(by (l/rw [keep-rseq]) (l/simp [rseq-live]))
+                      (And/left untouch)
+                      sent])]})
+
+(l/defmutant check-leader-skips-seq-bump
+  "Broadcasting `:read-check` without advancing `:read-seq` reuses stale sequence numbers."
+  requests/check-leader!
+  {(reset! (:read-seq rpc) next) nil}
+  {:noticed-by [check-leader-advances-seq-and-broadcasts]})
+
+(l/defmutant check-leader-sends-without-waiters
+  "Sending read-checks when no client is waiting wastes peer round-trips and advances `:read-seq`."
+  requests/check-leader!
+  {(some (fn [w] (= (:seq w) next)) (deref (:waits rpc))) true}
+  {:noticed-by [check-leader-is-noop-without-matching-waiter]})
+
+(l/defmutant send-read-check-includes-self
+  "Sending `:read-check` to self violates peer-only dispatch."
+  rpc/send-read-check!
+  {(not= p (:id srv)) true}
+  {:noticed-by [check-leader-advances-seq-and-broadcasts]})

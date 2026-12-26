@@ -18,9 +18,10 @@ nodes_for() {
   done
   echo "${all:1}"
 }
+DB_BIN=${DB_BIN:-target/db}
 ADDRESSES="127.0.0.1:18701 127.0.0.1:18702 127.0.0.1:18703"
 node_pid() { lsof -tiTCP:"$((18700 + $1))" -sTCP:LISTEN 2>/dev/null || true; }
-start_node() { DB_NODES=$(nodes_for "$1") DB_NODE=$1 DB_DIR=$DIR/node-$1 env $NODE_TLS target/db >> "$DIR/node-$1.log" 2>&1 & disown; }
+start_node() { DB_NODES=$(nodes_for "$1") DB_NODE=$1 DB_DIR=$DIR/node-$1 env $NODE_TLS "$DB_BIN" >> "$DIR/node-$1.log" 2>&1 & disown; }
 hit() { local p; p=$(node_pid "$2"); if [ -n "$p" ]; then kill "-$1" "$p"; fi; }
 leader() { sed -n 's/.*"ts":\([0-9]*\).*"node":\([0-9]*\).*"event":"leads".*/\1 \2/p' "$DIR"/node-*.log | sort | tail -1 | cut -d' ' -f2; }
 # The links between the nodes $1 and $2 are one process. `links SIGNAL 1` is for both of 1.
@@ -42,7 +43,7 @@ for pair in 12 13 23; do
   for _ in $(seq 200); do [ -n "$(links_pid $pair)" ] && continue 2; sleep 0.2; done
   tail "$DIR/links-$pair.log"; exit 1
 done
-for n in 1 2 3; do DB_NODES=$(nodes_for $n) DB_NODE=$n DB_DIR=$DIR/node-$n target/db new; start_node $n; done
+for n in 1 2 3; do DB_NODES=$(nodes_for $n) DB_NODE=$n DB_DIR=$DIR/node-$n "$DB_BIN" new; start_node $n; done
 for n in 1 2 3; do for _ in $(seq 100); do [ -n "$(node_pid $n)" ] && break; sleep 0.2; done; done
 start_clients
 
