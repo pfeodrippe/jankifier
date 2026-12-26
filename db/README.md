@@ -183,6 +183,10 @@ What isn't proved, only tested:
 
 - One file of proofs: `lein prove proofs/db/proof/cluster.jank '@check db.proof.cluster'`
 - All of them: `../jank2lean/tools/prove-all.sh --jobs 6`
+- Deterministic fault simulator (real nodes and `db.client` in one process, seeded virtual clock/network/disk): `lein compile-simulator`, then:
+  - `./target/db-simulator 1 200 5000` (200 seeded runs of 5 s simulated time each, checking strict serializability, convergence, and backup/restore at the end of every run)
+  - `./target/db-simulator 42` (replay seed 42 aloud)
+  - `./target/db-simulator mistakes` and `./target/db-simulator mistake 1 1 300 5000` (verify planted database, consensus, and client bugs are caught)
 - Every node replaced by a new one while clients use them: `./tools/run-with-new-nodes.sh 60`
 - A backup is taken while clients write, and a new database begins with it, gets its other nodes,
   and has the same rows: `./tools/run-with-a-backup.sh 40 4`

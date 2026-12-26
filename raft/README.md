@@ -1,10 +1,10 @@
 # Raft
 
-Formally verified, production-grade Raft consensus library written in **jank** with **zero runtime Lean dependency**. The proofs are about the jank code itself, translated from live jank Analyzer IR and checked by Lean 4 using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
+Raft consensus library written in **jank** with **zero runtime Lean dependency**. The proofs are about the jank code itself, translated from live jank Analyzer IR and checked by Lean 4 using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
 
-Every function of `src/raft` is reached by at least one proof (the suite fails otherwise). That doesn't mean that everything about it is proved. [The report](AUDIT_REPORT.md) has the theorems, the known mistakes that no theorem notices yet, and which functions the running node can call. [STATE_MACHINE_SAFETY.md](STATE_MACHINE_SAFETY.md) explains the main theorem from scratch.
+Every function of `src/raft` is reached by at least one proof (the suite fails otherwise). That doesn't mean that everything about it is proved: the C++ socket/OpenSSL/POSIX wrappers and end-to-end liveness are tested rather than proved. [The report](AUDIT_REPORT.md) has the theorems, the known mistakes that no theorem notices yet, and which functions the running node can call. [STATE_MACHINE_SAFETY.md](STATE_MACHINE_SAFETY.md) explains the main theorem from scratch.
 
-## Production Capabilities
+## Capabilities
 
 - **Consensus & Membership:** Leader election, PreVote (§9.6: a node asks the others first, so one that was stopped or cut off for a while doesn't depose a leader that they hear), a leader that no majority answers steps down within two election timeouts (§6.2), Log Matching, Leader Completeness, State Machine Safety, ReadIndex linearizable reads (§6.4), Leader Transfer (`TimeoutNow`, §3.10), single-server dynamic membership (§4.1), non-voting Learners, and pipelined/batched `AppendEntries`.
 - **Disk (`raft.storage`, `raft.durable`, `raft.bin`):**
@@ -39,7 +39,9 @@ A larger state belongs in files of your own, with Raft's log as the order of the
 
 The format of `raft.log` changed on 2026-12-26. A node stops with an error when its file is an older one. Don't empty the directory of such a node and start it again: it would have forgotten whom it voted for. Remove it from the cluster, and add a node with a new number.
 
-## Running a Production 3-Node mTLS Cluster (`raft.cli/run-node!`)
+Other limits: single Raft group (every node holds the full state and all writes go through one leader), CA-only certificate verification (no hostname/SAN matching), and no rolling wire/log format migration.
+
+## Running a 3-Node mTLS Cluster (`raft.cli/run-node!`)
 
 ```bash
 # Node 1 (repeat with RAFT_NODE_ID=2,3 and ports 9712/9722, 9713/9723)
@@ -125,6 +127,10 @@ uses Raft needs only `src`.
 
 - One suite: `lein prove proofs/raft/proof/crash_safety.jank '@check raft.proof.crash-safety'`
 - Everything: `../jank2lean/tools/prove-all.sh --jobs 6` (writes [AUDIT_REPORT.md](AUDIT_REPORT.md))
+- Deterministic fault simulator (`raft.sim`): `lein compile-simulator`, then:
+  - `./target/raft-simulator 1 200 5000` (200 seeded runs of 5 s simulated time each, under packet loss/duplication/delay, cuts, crashes, power loss with torn writes and unsynced name loss, freezes, disk errors, clock skew, and membership changes)
+  - `./target/raft-simulator 42` (replay seed 42 aloud)
+  - `./target/raft-simulator mistakes` and `./target/raft-simulator mistake 1 1 300 5000` (verify planted consensus/read/storage bugs are caught)
 - Real processes crashed and restarted: `./tools/raft-prod-chaos.sh` and `./tools/raft-multiprocess-chaos.sh`
 - One proof explained from scratch: [STATE_MACHINE_SAFETY.md](STATE_MACHINE_SAFETY.md)
 - What the proofs found: [BUGS_FOUND_BY_LEAN.md](BUGS_FOUND_BY_LEAN.md)
