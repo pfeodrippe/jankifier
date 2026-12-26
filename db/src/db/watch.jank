@@ -1,0 +1,127 @@
+(ns db.watch
+  "Resumable prefix changefeeds (watches) over committed MVCC history.
+
+  Given a committed `:from-version`, optional key `:prefix`, and `:limit`, extracts all
+  committed user-key mutations with `(:version row) > from-version` whose key begins with
+  `:prefix`, sorted in ascending `:version` order (tie-breaking by `:key`), with a resumable
+  `:next-version` cursor."
+  (:require [db.engine :as engine]
+            [db.ranges :as ranges]
+            [db.rows :as rows]
+            [db.txn :as txn]))
+
+(defn default-limit [] 256)
+
+(defn starts-with-prefix?
+  "Pure prefix check without regexes (directly provable in Lean 4)."
+  [s prefix]
+  (let [plen (count prefix)]
+    (and (<= plen (count s))
+         (= (subs s 0 plen) prefix))))
+
+(defn user-row?
+  "Whether internal engine `row` belongs to the user keyspace (`\"k\"` prefix)."
+  [row]
+  (let [k (:key row)]
+    (and (>= (count k) 1)
+         (= (subs k 0 1) "k"))))
+
+(defn strip-user-key
+  "Strip the internal `\"k\"` prefix from a user-keyspace row key."
+  [k]
+  (subs k 1))
+
+(defn matching-row?
+  "Whether MVCC `row` is a user-key mutation strictly after `from-version` matching `prefix`."
+  [row from-version prefix]
+  (and (user-row? row)
+       (> (:version row) from-version)
+       (starts-with-prefix? (strip-user-key (:key row)) prefix)))
+
+(defn row->event
+  "Convert an internal MVCC `row` into a public changefeed event map."
+  [row]
+  {:key (strip-user-key (:key row))
+   :value (:value row)
+   :version (:version row)
+   :deleted? (= (:value row) "")})
+
+(defn event-before?
+  "Canonical ascending order for changefeed events: oldest `:version` first, then `:key`."
+  [a b]
+  (or (< (:version a) (:version b))
+      (and (= (:version a) (:version b))
+           (neg? (compare (:key a) (:key b))))))
+
+(defn insert-event-sorted
+  "Insert `ev` into already-sorted vector `sorted` preserving `event-before?`."
+  [sorted ev]
+  (let [before (filterv (fn [x] (event-before? x ev)) sorted)
+        after (filterv (fn [x] (not (event-before? x ev))) sorted)]
+    (into (conj before ev) after)))
+
+(defn sort-events
+  "Sort changefeed events deterministically by `(:version, :key)` ascending."
+  [events]
+  (reduce insert-event-sorted [] events))
+
+(defn max-version-of
+  "Highest `:version` among `events`, or `fallback` when empty."
+  [events fallback]
+  (reduce (fn [acc ev] (max acc (:version ev))) fallback events))
+
+(defn changes-since
+  "Pure changefeed extraction over raw MVCC `rows`:
+  filters to user keys strictly after `from-version` matching `prefix`, sorts by ascending
+  `(:version, :key)`, caps to `(max 1 limit)`, and computes the resumable `:next-version`."
+  [rows from-version prefix limit]
+  (let [cap (max 1 limit)
+        matched (mapv row->event
+                      (filterv (fn [r] (matching-row? r from-version prefix)) rows))
+        ordered (sort-events matched)
+        has-more? (> (count ordered) cap)
+        page (vec (take cap ordered))
+        next-v (max-version-of page from-version)]
+    {:events page
+     :next-version next-v
+     :has-more? has-more?}))
+
+(defn prefix-end-key
+  "Upper bound user key for prefix scanning, or nil for empty prefix."
+  [prefix]
+  (if (empty? prefix)
+    nil
+    (let [n (count prefix)
+          last-code (int (nth prefix (dec n)))]
+      (if (< last-code 126)
+        (str (subs prefix 0 (dec n)) (char (inc last-code)))
+        nil))))
+
+(defn rows-for-watch!
+  "Collect all raw MVCC rows in `engine` that could match `prefix` with version `> from-version`."
+  [engine from-version prefix]
+  (let [state (deref (:state engine))
+        u-from (txn/user-key prefix)
+        u-end (txn/end-key (prefix-end-key prefix))
+        mem-rows (engine/recent-rows (:recent state) u-from u-end)
+        run-rows (reduce (fn [acc run]
+                           (if (> (:newest run) from-version)
+                             (let [nums (ranges/blocks-of-range (:index run) u-from u-end)]
+                               (ranges/rows-of-blocks! engine run acc nums))
+                             acc))
+                         []
+                         (:runs state))]
+    (into mem-rows run-rows)))
+
+(defn watch!
+  "Extract resumable prefix changefeed events from `engine` starting strictly after `from-version`."
+  [engine from-version prefix limit]
+  (let [oldest (engine/oldest engine)
+        eff-limit (if (and (some? limit) (pos? limit)) limit (default-limit))
+        eff-prefix (or prefix "")]
+    (when (and (pos? oldest) (< from-version (dec oldest)))
+      (throw (ex-info "db: watch version too old" {:from-version from-version :oldest oldest})))
+    (changes-since (rows-for-watch! engine from-version eff-prefix)
+                   from-version
+                   eff-prefix
+                   eff-limit)))

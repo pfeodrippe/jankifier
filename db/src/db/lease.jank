@@ -1,0 +1,100 @@
+(ns db.lease
+  "Deterministic, version-driven Leases / TTL and client idempotency GC for `db`.
+
+  Expiration is driven purely by committed Raft log `:version` (never wall clocks), so every
+  replica deterministically agrees on whether a lease or client idempotency row is alive or
+  expired at any version.
+
+  Leased values are stored in normal user keys via a self-describing 11-byte envelope:
+    [magic \"L1:\" (3 bytes)][expires-at (8-byte big-endian i64)][value bytes]"
+  (:require [raft.bin :as bin]))
+
+(defn magic
+  "3-byte prefix distinguishing lease-enveloped values from plain values."
+  []
+  "L1:")
+
+(defn header-len
+  "Byte length of the lease envelope header (`3 + 8 = 11`)."
+  []
+  11)
+
+(defn grant-expiry
+  "Compute deterministic expiration version from `current-version` and `ttl-versions`
+  (clamped to at least 1 version so a newly granted lease is alive at `current-version`)."
+  [current-version ttl-versions]
+  (+' current-version (max 1 ttl-versions)))
+
+(defn renew-expiry
+  "Extend an existing lease without ever shortening it: returns
+  `(max old-expiry (+ current-version (max 1 ttl-versions)))`."
+  [old-expiry current-version ttl-versions]
+  (max old-expiry (+' current-version (max 1 ttl-versions))))
+
+(defn expired?
+  "Whether a lease expiring at `expires-at` is expired at committed log version `version`."
+  [expires-at version]
+  (>= version expires-at))
+
+(defn alive?
+  "Whether a lease expiring at `expires-at` is still active at committed log version `version`."
+  [expires-at version]
+  (< version expires-at))
+
+(defn encode-leased
+  "Wrap `value` with deterministic expiration version `expires-at`."
+  [expires-at value]
+  (str (magic) (bin/i64-bytes expires-at) value))
+
+(defn leased-bytes?
+  "Whether `raw` carries a valid lease header (`>= 11` bytes starting with `\"L1:\"`)."
+  [raw]
+  (and (>= (count raw) (header-len))
+       (= (subs raw 0 3) (magic))))
+
+(defn decode-expires-at
+  "Extract the expiration version from a valid leased value envelope."
+  [raw]
+  (bin/i64-at raw 3))
+
+(defn decode-value
+  "Extract the underlying user payload from a valid leased value envelope."
+  [raw]
+  (subs raw (header-len)))
+
+(defn visible-value
+  "Resolve `raw` (plain or leased value, or nil) at committed version `version`.
+  Returns `nil` when absent or when a lease has expired (`version >= expires-at`);
+  otherwise returns the unwrapped string value."
+  [raw version]
+  (cond
+    (nil? raw) nil
+    (leased-bytes? raw)
+    (if (alive? (decode-expires-at raw) version)
+      (decode-value raw)
+      nil)
+    :else raw))
+
+(defn client-row-expired?
+  "Whether a client idempotency row (`\"c<uuid>\"`) committed at `row-version` is safe to
+  garbage-collect at `current-version` given `retention-versions` (at least `kept-versions`).
+  Returns false for un-committed/zero rows or any row within the retention window."
+  [row-version current-version retention-versions]
+  (and (pos? row-version)
+       (pos? retention-versions)
+       (<= (+' row-version retention-versions) current-version)))
+
+(defn safe-retention
+  "Clamp requested client idempotency retention to at least `min-kept` versions so in-flight
+  retries within the readable version window are never garbage-collected."
+  [requested-retention min-kept]
+  (max (max 1 min-kept) requested-retention))
+
+(defn expired-client-ids
+  "Return the vector of client IDs from `entries` (`[[client-id committed-version] ...]`)
+  whose idempotency row is deterministically expired at `current-version`."
+  [entries current-version retention-versions min-kept]
+  (let [eff (safe-retention retention-versions min-kept)]
+    (mapv first
+          (filterv (fn [entry] (client-row-expired? (second entry) current-version eff))
+                   entries))))

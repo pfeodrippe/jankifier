@@ -21,7 +21,9 @@
   transaction is in the log: the client asks again, with the same request number."
   (:require [db.copy :as copy]
             [db.engine :as engine]
+            [db.ranges :as ranges]
             [db.txn :as txn]
+            [db.watch :as watch]
             [raft.bin :as bin]
             [raft.cluster :as cluster]
             [raft.core :as core]
@@ -127,10 +129,31 @@
     (read-with node version (fn [engine] {:value (txn/read! engine key version)}))
     (failed :bad-request)))
 
-(defn scan! [node {:keys [version from end]}]
-  (if (and (string? from) (or (nil? end) (string? end)))
-    (read-with node version (fn [engine] (txn/scan! engine from end version)))
+(defn scan! [node {:keys [version from end limit reverse? keys-only?]}]
+  (if (and (string? from)
+           (or (nil? end) (string? end))
+           (or (nil? limit) (and (int? limit) (pos? limit))))
+    (read-with node version
+               (fn [engine]
+                 (if (or (some? limit) reverse? keys-only?)
+                   (let [all-raw (ranges/scan-all! engine (txn/user-key from) (txn/end-key end) version)
+                         all-user (mapv (fn [[k v]] [(subs k 1) v]) all-raw)]
+                     (ranges/shape-scan-page all-user limit (boolean reverse?) (boolean keys-only?)))
+                   (txn/scan! engine from end version))))
     (failed :bad-request)))
+
+(defn watch!
+  "Handle a resumable prefix changefeed request `{:ask :watch :from-version v :prefix p :limit n}`."
+  [node {:keys [from-version prefix limit]}]
+  (let [engine (deref (:engine node))
+        oldest (engine/oldest engine)]
+    (cond
+      (not (int? from-version)) (failed :bad-request)
+      (and (some? prefix) (not (string? prefix))) (failed :bad-request)
+      (and (some? limit) (or (not (int? limit)) (<= limit 0))) (failed :bad-request)
+      (and (pos? oldest) (< from-version (dec oldest))) (failed :too-old)
+      (> from-version (engine/applied engine)) (failed :too-new)
+      :else (assoc (watch/watch! engine from-version (or prefix "") limit) :ok true))))
 
 (defn status [node]
   (let [s (deref (:state (:server node)))
@@ -367,6 +390,7 @@
         :begin (begin! node fd)
         :read (read! node request)
         :scan (scan! node request)
+        :watch (watch! node request)
         :commit (commit! node fd (:txn request))
         :status (status node)
         :copy (copy! node (:question request))
@@ -423,7 +447,8 @@
     (doseq [w (deref (:commits requests))]
       (when-let [reply (commit-reply engine now w)]
         (swap! (:commits requests) (fn [ws] (filterv (fn [x] (not= x w)) ws)))
-        (reply! node (:fd w) reply)))
+        (when (pos? (:fd w))
+          (reply! node (:fd w) reply))))
     nil))
 
 (defn open-links

@@ -1,0 +1,298 @@
+(ns db.http-kv
+  "Non-blocking HTTP/1.1 + JSON KV gateway layered onto `db`'s observability port.
+
+  Endpoints:
+  - `GET /metrics`, `GET /healthz`, `GET /readyz` -> delegates to `raft.http-obs`
+  - `GET /kv?key=<k>` -> reads key at node's applied version (200 JSON or 404 JSON)
+  - `POST /kv?key=<k>` (body = value) -> commits strictly-serializable put through Raft
+  - `DELETE /kv?key=<k>` -> commits strictly-serializable delete through Raft
+  - `GET /scan?from=<f>&end=<e>&limit=<n>&reverse=true&keys_only=true` -> JSON range scan
+  - `GET /watch?from_version=<v>&prefix=<p>&limit=<n>` -> JSON prefix changefeed
+
+  100% non-blocking on the node's single-threaded event loop: writes queue onto
+  `(:new (:requests node))` and respond as soon as Raft commits & applies them."
+  (:require [clojure.string :as str]
+            [db.engine :as engine]
+            [db.ranges :as ranges]
+            [db.requests :as requests]
+            [db.txn :as txn]
+            [db.watch :as watch]
+            [raft.guests :as guests]
+            [raft.http-obs :as http-obs]
+            [raft.tcp :as tcp]))
+
+(cpp/raw "#include <jank/runtime/object.hpp>
+extern \"C\" jank::runtime::object_ref raft_tcp_raw_recv(long fd);
+extern \"C\" long raft_tcp_raw_recv_status();")
+
+;; ---------------------------------------------------------------------------
+;; Pure HTTP query & JSON helpers (Lean-provable)
+;; ---------------------------------------------------------------------------
+
+(defn json-escape-char [c]
+  (cond
+    (= c \") "\\\""
+    (= c \\) "\\\\"
+    (= c \newline) "\\n"
+    (= c \return) "\\r"
+    (= c \tab) "\\t"
+    :else (str c)))
+
+(defn json-str
+  "Encode string `s` as a safely escaped JSON string literal."
+  [s]
+  (str "\"" (reduce (fn [acc c] (str acc (json-escape-char c))) "" (vec s)) "\""))
+
+(defn split-path-query
+  "Split `target` (e.g. `\"/kv?key=a&limit=5\"`) into `{:path \"/kv\" :query \"key=a&limit=5\"}`."
+  [target]
+  (let [idx (str/index-of target "?")]
+    (if (nil? idx)
+      {:path target :query ""}
+      {:path (subs target 0 idx) :query (subs target (inc idx))})))
+
+(defn parse-query
+  "Parse `\"k1=v1&k2=v2\"` into a string map."
+  [q]
+  (if (empty? q)
+    {}
+    (reduce (fn [m pair]
+              (let [eq (str/index-of pair "=")]
+                (if (nil? eq)
+                  (assoc m pair "")
+                  (assoc m (subs pair 0 eq) (subs pair (inc eq))))))
+            {}
+            (str/split q #"&"))))
+
+(defn http-body-of
+  "Extract the body portion after `\\r\\n\\r\\n` from raw HTTP/1.1 request `raw`."
+  [raw]
+  (let [idx (str/index-of raw "\r\n\r\n")]
+    (if (nil? idx) "" (subs raw (+' idx 4)))))
+
+(defn kv-route-kind
+  "Pure classifier for HTTP/1.1 method + path: `:obs` for observability routes,
+  `:kv-get`, `:kv-put`, `:kv-delete`, `:scan`, `:watch`, or `:not-found`."
+  [method path]
+  (cond
+    (or (= path "/metrics") (= path "/healthz") (= path "/readyz")) :obs
+    (and (= method "GET") (= path "/kv")) :kv-get
+    (and (= method "POST") (= path "/kv")) :kv-put
+    (and (= method "PUT") (= path "/kv")) :kv-put
+    (and (= method "DELETE") (= path "/kv")) :kv-delete
+    (and (= method "GET") (= path "/scan")) :scan
+    (and (= method "GET") (= path "/watch")) :watch
+    :else :not-found))
+
+(defn json-response [status reason body]
+  (http-obs/format-http-response status reason "application/json" (str body "\n")))
+
+;; ---------------------------------------------------------------------------
+;; Synchronous read handlers & async Raft-replicated write queuing
+;; ---------------------------------------------------------------------------
+
+(defn handle-kv-get [node params]
+  (let [k (get params "key")]
+    (if (or (nil? k) (empty? k))
+      (json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"missing-key\"}")
+      (let [eng (deref (:engine node))
+            ver (engine/applied eng)
+            val (txn/read! eng k ver)]
+        (if (nil? val)
+          (json-response 404 "Not Found"
+                         (str "{\"ok\":false,\"error\":\"not-found\",\"key\":" (json-str k)
+                              ",\"version\":" ver "}"))
+          (json-response 200 "OK"
+                         (str "{\"ok\":true,\"key\":" (json-str k)
+                              ",\"value\":" (json-str val)
+                              ",\"version\":" ver "}")))))))
+
+(defn render-kv-pairs-json [pairs]
+  (str "["
+       (str/join ","
+                 (mapv (fn [[k v]] (str "[" (json-str k) "," (json-str v) "]")) pairs))
+       "]"))
+
+(defn handle-scan [node params]
+  (let [from (or (get params "from") "")
+        end-raw (get params "end")
+        end (when (and (some? end-raw) (not (empty? end-raw))) end-raw)
+        limit (when-let [l (get params "limit")] (when (seq l) (parse-long l)))
+        reverse? (= (get params "reverse") "true")
+        keys-only? (= (get params "keys_only") "true")
+        eng (deref (:engine node))
+        ver (engine/applied eng)
+        res (requests/scan! node {:version ver :from from :end end
+                                  :limit limit :reverse? reverse? :keys-only? keys-only?})]
+    (if (:ok res)
+      (json-response 200 "OK"
+                     (str "{\"ok\":true,\"version\":" ver
+                          ",\"found\":" (render-kv-pairs-json (:found res))
+                          ",\"next\":" (if (nil? (:next res)) "null" (json-str (:next res))) "}"))
+      (json-response 400 "Bad Request"
+                     (str "{\"ok\":false,\"error\":" (json-str (name (:error res))) "}")))))
+
+(defn render-events-json [events]
+  (str "["
+       (str/join ","
+                 (mapv (fn [e]
+                         (str "{\"key\":" (json-str (:key e))
+                              ",\"value\":" (json-str (:value e))
+                              ",\"version\":" (:version e)
+                              ",\"deleted\":" (if (:deleted? e) "true" "false") "}"))
+                       events))
+       "]"))
+
+(defn handle-watch [node params]
+  (let [from-v (if-let [fv (get params "from_version")] (if (seq fv) (parse-long fv) 0) 0)
+        prefix (or (get params "prefix") "")
+        limit (when-let [l (get params "limit")] (when (seq l) (parse-long l)))
+        res (requests/watch! node {:from-version from-v :prefix prefix :limit limit})]
+    (if (:ok res)
+      (json-response 200 "OK"
+                     (str "{\"ok\":true,\"next_version\":" (:next-version res)
+                          ",\"has_more\":" (if (:has-more? res) "true" "false")
+                          ",\"events\":" (render-events-json (:events res)) "}"))
+      (json-response 400 "Bad Request"
+                     (str "{\"ok\":false,\"error\":" (json-str (name (:error res))) "}")))))
+
+(defn start-http-write!
+  "Queue a Raft-replicated single-key write/delete from HTTP client `cfd`.
+  Returns an immediate error HTTP response if rejected, or `nil` when queued async."
+  [node http-srv cfd key value]
+  (cond
+    (or (nil? key) (empty? key))
+    (json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"missing-key\"}")
+
+    (not (requests/leader? node))
+    (let [nl (requests/not-leader node)
+          ldr (:leader nl)]
+      (json-response 503 "Service Unavailable"
+                     (str "{\"ok\":false,\"error\":\"not-leader\""
+                          (when (some? ldr)
+                            (str ",\"leader\":" (json-str (str (nth ldr 0) ":" (nth ldr 1)))))
+                          "}")))
+
+    (requests/disk-full? node)
+    (json-response 507 "Insufficient Storage" "{\"ok\":false,\"error\":\"disk-full\"}")
+
+    (requests/crowded? node)
+    (json-response 503 "Service Unavailable" "{\"ok\":false,\"error\":\"overloaded\"}")
+
+    :else
+    (let [eng (deref (:engine node))
+          seq-num (swap! (:http-seq http-srv) inc)
+          cname (str "http-" (:id (:server node)) "-" seq-num)
+          txn-map {:client cname
+                   :request 1
+                   :seen (engine/applied eng)
+                   :keys []
+                   :ranges []
+                   :writes {key value}}
+          ;; Queue into db.requests' batching pipeline with fd=-1 (HTTP tracks reply in :http-waits)
+          _ (swap! (:new (:requests node)) conj {:fd -1 :txn txn-map})
+          deadline (+' ((:clock (:server node))) (requests/patience))]
+      (swap! (:http-waits http-srv) conj
+             {:cfd cfd :client cname :request 1 :deadline deadline})
+      nil)))
+
+(defn start-http-kv-server!
+  "Start the combined HTTP observability + JSON KV server on `port`."
+  [port]
+  (assoc (http-obs/start-http-server! port)
+         :http-seq (atom 0)
+         :http-waits (atom [])))
+
+(defn send-http-close! [cfd resp]
+  (guests/known! cfd)
+  (tcp/post-bytes! cfd resp)
+  (tcp/close-when-sent! cfd)
+  nil)
+
+(defn answer-http-writes!
+  "Complete any pending HTTP `POST /kv` or `DELETE /kv` writes whose Raft entries have applied."
+  [node http-srv]
+  (let [waits-atom (:http-waits http-srv)
+        waits (deref waits-atom)]
+    (when (seq waits)
+      (let [eng (deref (:engine node))
+            now ((:clock (:server node)))
+            remaining (reduce (fn [acc w]
+                                (let [ans (requests/answer-of eng (:client w) (:request w))]
+                                  (cond
+                                    (some? ans)
+                                    (do
+                                      (send-http-close!
+                                        (:cfd w)
+                                        (json-response 200 "OK"
+                                                       (str "{\"ok\":true,\"committed\":"
+                                                            (if (:committed ans) "true" "false")
+                                                            ",\"version\":" (:version ans) "}")))
+                                      acc)
+
+                                    (>= now (:deadline w))
+                                    (do
+                                      (send-http-close!
+                                        (:cfd w)
+                                        (json-response 504 "Gateway Timeout"
+                                                       "{\"ok\":false,\"error\":\"timeout\"}"))
+                                      acc)
+
+                                    :else
+                                    (conj acc w))))
+                              []
+                              waits)]
+        (reset! waits-atom remaining))))
+  nil)
+
+(defn poll-http-kv-server!
+  "Poll HTTP/1.1 observability + JSON KV server non-blockingly on `node`."
+  [http-srv node extra-metrics]
+  (let [srv (:server node)
+        c-atom (:clients http-srv)
+        new-clients (tcp/let-in! (:listener http-srv))]
+    (tcp/close-sent!)
+    (let [cur (into (deref c-atom) new-clients)
+          kept (reduce (fn [acc cfd]
+                         (let [chunk (cpp/raft_tcp_raw_recv cfd)
+                               st (cpp/raft_tcp_raw_recv_status)]
+                           (cond
+                             (> (count chunk) 0)
+                             (let [req (http-obs/parse-http-request-line chunk)
+                                   pq (split-path-query (:path req))
+                                   params (parse-query (:query pq))
+                                   kind (kv-route-kind (:method req) (:path pq))]
+                               (case kind
+                                 :obs
+                                 (do (send-http-close! cfd (http-obs/render-http-response-with chunk srv extra-metrics))
+                                     acc)
+                                 :kv-get
+                                 (do (send-http-close! cfd (handle-kv-get node params))
+                                     acc)
+                                 :scan
+                                 (do (send-http-close! cfd (handle-scan node params))
+                                     acc)
+                                 :watch
+                                 (do (send-http-close! cfd (handle-watch node params))
+                                     acc)
+                                 :kv-put
+                                 (if-let [err-resp (start-http-write! node http-srv cfd (get params "key") (http-body-of chunk))]
+                                   (do (send-http-close! cfd err-resp) acc)
+                                   acc)
+                                 :kv-delete
+                                 (if-let [err-resp (start-http-write! node http-srv cfd (get params "key") "")]
+                                   (do (send-http-close! cfd err-resp) acc)
+                                   acc)
+                                 (do (send-http-close! cfd (json-response 404 "Not Found" "{\"ok\":false,\"error\":\"not-found\"}"))
+                                     acc)))
+
+                             (or (< st 0) (tcp/gone? cfd))
+                             (do (tcp/close! cfd) acc)
+
+                             :else
+                             (conj acc cfd))))
+                       []
+                       cur)]
+      (reset! c-atom kept))
+    (answer-http-writes! node http-srv)
+    nil))

@@ -1,0 +1,199 @@
+(ns db.tuple
+  "FoundationDB-style ordered tuple & subspace encoding on top of ordered string KV.
+
+  Every encoded byte stays strictly in 7-bit ASCII (`0x00..0x7E`), avoiding UTF-8/signed-char
+  hazards while strictly preserving lexicographic order across:
+  - `nil`    (tag `\\u0001`)
+  - `false`  (tag `\\u0002`)
+  - `true`   (tag `\\u0003`)
+  - `:i64`   (tag `\\u0010` + 10 big-endian base-125 ASCII digits of `x + 2^63` in `[1..125]`)
+  - `:string` (tag `\\u0020` + escaped bytes (`\\u0000` -> `\\u0000\\u0001`) + `\\u0000\\u0000`)
+
+  Because `125^10 = 93,132,257,461,547,851,562,500 > 2^64 = 18,446,744,073,709,551,616`,
+  every signed 64-bit integer encodes in fixed 10 bytes with exact signed order preservation:
+    `a < b`  <=>  `(compare (encode-i64 a) (encode-i64 b)) < 0`."
+  (:require [clojure.string :as str]
+            [raft.bin :as bin]))
+
+(defn tag-nil [] "\u0001")
+(defn tag-false [] "\u0002")
+(defn tag-true [] "\u0003")
+(defn tag-int [] "\u0010")
+(defn tag-str [] "\u0020")
+
+;; ---------------------------------------------------------------------------
+;; Order-preserving signed 64-bit integer codec (fixed-width 10 base-125 digits)
+;; ---------------------------------------------------------------------------
+
+;; Split x into non-negative `(hi, lo)` with `x + 2^63 = hi * 2^32 + lo`,
+;; where `hi ∈ [0, 2^32 - 1]` and `lo ∈ [0, 2^32 - 1]` (both fit cleanly in signed i64!).
+;; Each 32-bit half encodes in 5 base-125 digits (`125^5 = 30,517,578,125 > 2^32 = 4,294,967,296`).
+;; Shifting by `2^63` flips the sign bit so negative i64s sort strictly before non-negative ones!
+
+(defn half-radix [] 4294967296)
+(defn sign-half [] 2147483648)
+
+(defn flip-sign-u32
+  "Flip the sign bit of an unsigned 32-bit half `u ∈ [0, 2^32 - 1]`, mapping signed i64's
+  upper 32 bits (`[2^31..2^32-1]` for negatives, `[0..2^31-1]` for non-negatives) into
+  strictly increasing order `[0..2^32-1]`."
+  [u]
+  (if (< u 2147483648)
+    (+' u 2147483648)
+    (-' u 2147483648)))
+
+(defn i64->hi-lo
+  "Map signed `x ∈ [-2^63, 2^63 - 1]` bijectively & monotonically to `[hi lo]`
+  with `hi, lo ∈ [0, 2^32 - 1]` such that `(hi, lo)` ordered lexicographically equals `x`."
+  [x]
+  [(flip-sign-u32 (bin/u64-hi x))
+   (bin/u64-lo x)])
+
+(defn hi-lo->i64
+  "Inverse of `i64->hi-lo`."
+  [hi lo]
+  (bin/pack-u64-halves (flip-sign-u32 hi) lo))
+
+(defn encode-u32-5
+  "Encode `u ∈ [0, 2^32 - 1]` as 5 big-endian base-125 ASCII bytes in `[1..125]`."
+  [u]
+  (let [d4 (mod u 125)
+        q4 (quot u 125)
+        d3 (mod q4 125)
+        q3 (quot q4 125)
+        d2 (mod q3 125)
+        q2 (quot q3 125)
+        d1 (mod q2 125)
+        d0 (quot q2 125)]
+    (str (bin/byte-str (inc d0))
+         (bin/byte-str (inc d1))
+         (bin/byte-str (inc d2))
+         (bin/byte-str (inc d3))
+         (bin/byte-str (inc d4)))))
+
+(defn decode-u32-5
+  "Decode 5 big-endian base-125 ASCII bytes starting at `off` in `s`."
+  [s off]
+  (let [d0 (dec (bin/byte-at s off))
+        d1 (dec (bin/byte-at s (+' off 1)))
+        d2 (dec (bin/byte-at s (+' off 2)))
+        d3 (dec (bin/byte-at s (+' off 3)))
+        d4 (dec (bin/byte-at s (+' off 4)))]
+    (+' (*' (+' (*' (+' (*' (+' (*' d0 125) d1) 125) d2) 125) d3) 125) d4)))
+
+(defn encode-i64
+  "Encode signed 64-bit integer `x` as 11 bytes (`tag-int` + 10 ordered ASCII digits)."
+  [x]
+  (let [[hi lo] (i64->hi-lo x)]
+    (str (tag-int) (encode-u32-5 hi) (encode-u32-5 lo))))
+
+(defn decode-i64-at
+  "Decode a tagged `encode-i64` value starting at byte `off` (pointing at `tag-int`)."
+  [s off]
+  (let [hi (decode-u32-5 s (+' off 1))
+        lo (decode-u32-5 s (+' off 6))]
+    (hi-lo->i64 hi lo)))
+
+;; ---------------------------------------------------------------------------
+;; Order-preserving string codec (`\u0000` -> `\u0000\u0001`, end `\u0000\u0000`)
+;; ---------------------------------------------------------------------------
+
+(defn escape-chars
+  "Escape `\\u0000` as `\\u0000\\u0001` in char sequence `cs`."
+  [cs]
+  (reduce (fn [acc c]
+            (if (= (int c) 0)
+              (str acc "\u0000\u0001")
+              (str acc c)))
+          ""
+          cs))
+
+(defn encode-string
+  "Encode string `s` preserving exact lexicographic order across concatenation."
+  [s]
+  (str (tag-str) (escape-chars (vec s)) "\u0000\u0000"))
+
+(defn decode-string-at
+  "Decode an `encode-string` starting at `off` (at `tag-str`), returning `{:value s :next pos}`."
+  [raw off]
+  (let [n (count raw)]
+    (loop [i (+' off 1)
+           acc ""]
+      (cond
+        (>= i n) {:value acc :next i}
+        (= (int (nth raw i)) 0)
+        (if (and (< (+' i 1) n) (= (int (nth raw (+' i 1))) 1))
+          (recur (+' i 2) (str acc "\u0000"))
+          {:value acc :next (+' i 2)})
+        :else
+        (recur (+' i 1) (str acc (nth raw i)))))))
+
+;; ---------------------------------------------------------------------------
+;; Tuple pack / unpack
+;; ---------------------------------------------------------------------------
+
+(defn encode-elem
+  "Encode one tuple element (`nil`, `bool`, `int`, or `string`)."
+  [x]
+  (cond
+    (nil? x) (tag-nil)
+    (= x false) (tag-false)
+    (= x true) (tag-true)
+    (int? x) (encode-i64 x)
+    (string? x) (encode-string x)
+    :else (throw (ex-info "db.tuple: unknown element type" {:value x}))))
+
+(defn pack
+  "Encode a vector `elems` into a single order-preserving KV key string."
+  [elems]
+  (reduce (fn [acc elem] (str acc (encode-elem elem))) "" elems))
+
+(defn unpack
+  "Decode a packed tuple key string back into a vector of elements."
+  [raw]
+  (let [n (count raw)]
+    (loop [i 0
+           acc []]
+      (if (>= i n)
+        acc
+        (let [tag (subs raw i (+' i 1))]
+          (cond
+            (= tag (tag-nil)) (recur (+' i 1) (conj acc nil))
+            (= tag (tag-false)) (recur (+' i 1) (conj acc false))
+            (= tag (tag-true)) (recur (+' i 1) (conj acc true))
+            (= tag (tag-int))
+            (recur (+' i 11) (conj acc (decode-i64-at raw i)))
+            (= tag (tag-str))
+            (let [res (decode-string-at raw i)]
+              (recur (:next res) (conj acc (:value res))))
+            :else
+            (throw (ex-info "db.tuple: unknown tag byte" {:offset i}))))))))
+
+;; ---------------------------------------------------------------------------
+;; Subspaces & range bounds
+;; ---------------------------------------------------------------------------
+
+(defn subspace
+  "Create a subspace rooted at prefix tuple `prefix-elems`."
+  [prefix-elems]
+  {:prefix (pack prefix-elems)})
+
+(defn subspace-pack
+  "Pack `elems` inside `sub`."
+  [sub elems]
+  (str (:prefix sub) (pack elems)))
+
+(defn subspace-unpack
+  "Unpack a key belonging to `sub` into its relative tuple elements."
+  [sub key]
+  (let [p (:prefix sub)
+        plen (count p)]
+    (when-not (and (<= plen (count key)) (= (subs key 0 plen) p))
+      (throw (ex-info "db.tuple: key is outside subspace" {:key key :prefix p})))
+    (unpack (subs key plen))))
+
+(defn subspace-range
+  "Return `[start end]` key range covering every key packed inside `sub` (and nothing outside)."
+  [sub]
+  (let [p (:prefix sub)]
+    [p (str p "\u007f")]))

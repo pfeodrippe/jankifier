@@ -40,14 +40,13 @@ A living engineering roadmap for `raft` and `db`. Every item follows the same di
 
 ## Phase D — Developer Ergonomics & App-Ready Primitives
 
-- [ ] **Bounded, paginated, key-only & reverse scans:** Add `:limit`, continuation cursor, key-only, and reverse scan options to `db.requests` & `db.client`, proved equivalent to slicing the full sorted range.
-- [ ] **Deterministic Leases / TTL + client idempotency GC:**
-  - Lease expiration driven purely by committed Raft log version / leader-proposed monotonic logical time (zero wall-clock replica divergence).
-  - Enables distributed locks, service discovery, sessions, **and** bounded garbage collection of `"c<uuid>"` client idempotency rows in `db.txn`.
-  - Proved deterministic & strictly serializable in Lean 4 + verified under DST & Elle.
-- [ ] **Watches / prefix changefeeds:** Resumable event stream from any committed `:version` for key/prefix changes.
-- [ ] **Tuple & Subspace layer:** Thin pure-jank FoundationDB-style ordered tuple encoding + subspace/secondary-index helpers on top of ordered string KV.
-- [ ] **CLI & external client access:** Add `get`, `put`, `delete`, `scan`, and `verify-backup` subcommands to `db.cli`, plus an optional thin HTTP/JSON or RESP gateway for non-jank clients.
+- [x] **Bounded, paginated, key-only & reverse scans (`db.ranges` / `db.requests` / `db.client`):** Added `ranges/shape-scan-page` + `ranges/scan-all!`, server-side `{:limit :reverse? :keys-only?}` options in `db.requests/scan!`, and `db.client/scan-page` + 4-arity `db.client/scan` preserving strict serializability read-range recording. Proved order, bounds, cursor non-overlap, and keys-only projection universally in `db.proof.ergonomics` (+ 2 mutants).
+- [x] **Deterministic Leases / TTL + client idempotency GC (`db.lease` / `db.client`):**
+  - Added version-driven `db.lease` (self-describing `L1:` + 8-byte `i64` expiration envelope, zero wall clocks so every replica agrees deterministically) plus transactional `put-leased!`, `get-leased`, `renew-leased!`, `revoke-leased!`, and bounded `expired-client-ids` / `safe-retention` client idempotency GC.
+  - Proved codec round-trip, strict expiry boundary (`version < expires-at` vs `>=`), monotonic renewal, and retention-window GC safety universally in `db.proof.ergonomics` (+ 3 mutants); verified live on a 3-node cluster.
+- [x] **Watches / prefix changefeeds (`db.watch` / `db.requests` / `db.client`):** Added `db.watch/changes-since` & `watch!` over committed MVCC rows (`{:ask :watch :from-version v :prefix p :limit n}` + `db.client/watch!`) returning sorted events with resumable `:next-version` cursor. Proved strict `version > from-version`, prefix filtering, limit bound, and cursor monotonicity in `db.proof.ergonomics` (+ 2 mutants).
+- [x] **Tuple & Subspace layer (`db.tuple`):** Added pure-jank 7-bit-ASCII order-preserving FoundationDB-style tuple & subspace codec (`nil`, `bool`, signed `i64` across `INT64_MIN..INT64_MAX` via sign-flipped 10-byte base-125 encoding, NUL-escaped strings, `pack`/`unpack`, `subspace-pack`/`subspace-unpack`/`subspace-range`). Proved signed `i64` bijectivity + strict lexicographic order preservation and 5-byte base-125 round-trip in `db.proof.ergonomics` (+ mutant).
+- [x] **CLI & external client access (`db.cli` / `db.http-kv` / `db.node`):** Added `get`, `put`, `delete`, `scan`, `watch`, `backup-inc`, and `verify-backup` subcommands to `db.cli` plus a non-blocking HTTP/1.1 + JSON KV gateway (`db.http-kv`: `GET/POST/PUT/DELETE /kv`, `GET /scan`, `GET /watch` alongside `/metrics`, `/healthz`, `/readyz`). Proved HTTP route classification in `db.proof.ergonomics` (+ mutant); verified live via `db/tools/run-phase-d-verify.sh` (`curl` + CLI + client; all 28/28 `db` shards green, `theorems=219 proved=115 unexpected=0`).
 
 ---
 

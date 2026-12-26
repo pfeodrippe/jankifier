@@ -17,7 +17,9 @@
 
   A connection is used by one thread."
   (:refer-clojure :exclude [get])
-  (:require [raft.bin :as bin]
+  (:require [db.lease :as lease]
+            [db.ranges :as ranges]
+            [raft.bin :as bin]
             [raft.links :as links]))
 
 ;; ---------------------------------------------------------------------------
@@ -279,22 +281,64 @@
       found
       (recur tx found (:next part) end))))
 
+(defn scan-page
+  "Bounded, paginated, optional reverse & keys-only range scan over `[from, end)`.
+  Returns `{:found [[key value] ...] :next <continuation-cursor or nil>}` and records
+  `[from end]` in the transaction's read-set so strict serializability holds.
+  `opts`: `{:limit N :reverse? bool :keys-only? bool}`."
+  ([tx from end] (scan-page tx from end {}))
+  ([tx from end opts]
+   (swap! (:ranges tx) conj [from end])
+   (let [in-range? (fn [key] (and (<= 0 (compare key from))
+                                  (or (nil? end) (neg? (compare key end)))))
+         found (scan-parts! tx {} from end)
+         all (reduce (fn [m [key value]]
+                       (cond
+                         (not (in-range? key)) m
+                         (= value "") (dissoc m key)
+                         :else (assoc m key value)))
+                     found
+                     (deref (:writes tx)))
+         sorted (mapv (fn [key] [key (clojure.core/get all key)]) (sort (keys all)))]
+     (ranges/shape-scan-page sorted (:limit opts) (boolean (:reverse? opts)) (boolean (:keys-only? opts))))))
+
 (defn scan
   "All keys from `from` on and before `end` (nil: all) with their values, as
-  [[key value] ...] in order."
-  [tx from end]
-  (swap! (:ranges tx) conj [from end])
-  (let [in-range? (fn [key] (and (<= 0 (compare key from))
-                                 (or (nil? end) (neg? (compare key end)))))
-        found (scan-parts! tx {} from end)
-        all (reduce (fn [m [key value]]
-                      (cond
-                        (not (in-range? key)) m
-                        (= value "") (dissoc m key)
-                        :else (assoc m key value)))
-                    found
-                    (deref (:writes tx)))]
-    (mapv (fn [key] [key (clojure.core/get all key)]) (sort (keys all)))))
+  [[key value] ...] in order. Optional `opts` supports `{:limit :reverse? :keys-only?}`."
+  ([tx from end]
+   (:found (scan-page tx from end {})))
+  ([tx from end opts]
+   (:found (scan-page tx from end opts))))
+
+(defn put-leased!
+  "Write `key` with deterministic version-based TTL (`ttl-versions` committed Raft versions)."
+  [tx key value ttl-versions]
+  (let [exp (lease/grant-expiry (:version tx) ttl-versions)]
+    (put! tx key (lease/encode-leased exp value))
+    exp))
+
+(defn get-leased
+  "Read a lease-enveloped (or plain) key at `tx`'s committed version, returning `nil` if
+  absent or deterministically expired (`(:version tx) >= expires-at`)."
+  [tx key]
+  (lease/visible-value (get tx key) (:version tx)))
+
+(defn renew-leased!
+  "Extend an active lease on `key` by `ttl-versions` without shortening it. Returns the new
+  expiration version, or `nil` if the key is absent or already expired."
+  [tx key ttl-versions]
+  (let [raw (get tx key)]
+    (when (and (some? raw) (lease/leased-bytes? raw))
+      (let [old-exp (lease/decode-expires-at raw)]
+        (when (lease/alive? old-exp (:version tx))
+          (let [new-exp (lease/renew-expiry old-exp (:version tx) ttl-versions)]
+            (put! tx key (lease/encode-leased new-exp (lease/decode-value raw)))
+            new-exp))))))
+
+(defn revoke-leased!
+  "Immediately revoke/delete a leased key inside `tx`."
+  [tx key]
+  (delete! tx key))
 
 ;; ---------------------------------------------------------------------------
 ;; Transactions
@@ -409,3 +453,14 @@
   "What the node says of itself that is asked now."
   [conn]
   (told! (ask! conn {:ask :status})))
+
+(defn watch!
+  "Fetch committed key change events strictly after `from-version`.
+  Optional `opts`: `{:prefix \"...\" :limit N}`. Returns
+  `{:ok true :events [...] :next-version V :has-more? bool}`."
+  ([conn from-version] (watch! conn from-version {}))
+  ([conn from-version opts]
+   (told! (ask-read! conn {:ask :watch
+                           :from-version from-version
+                           :prefix (or (:prefix opts) "")
+                           :limit (:limit opts)}))))
