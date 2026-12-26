@@ -21,16 +21,16 @@ build() {
 }
 built() { if [ -n "$MINE" ]; then rmdir "$BUILDING"; MINE=""; fi; }
 
-busy_clients() { { grep -l ':ok' "$DIR"/client-*.edn || true; } | wc -l; }
-# Start the clients, and wait until each has done something.
+# Start the clients. Each waits until the one before has done something: Leiningen's build step
+# deletes a folder, always the same, and fails when two do it at once.
 start_clients() {
   for c in $(seq "$CLIENTS"); do
     # shellcheck disable=SC2086
     lein run -m db-history "$c" "$((SECONDS_LONG * 1000))" $ADDRESSES > "$DIR/client-$c.edn" 2> "$DIR/client-$c.log" & CLIENT_PIDS+=($!)
+    for _ in $(seq 300); do grep -q ':ok' "$DIR/client-$c.edn" && continue 2; sleep 0.2; done
+    built; echo "client $c doesn't get on: see $DIR"; exit 1
   done
-  for _ in $(seq 200); do [ "$(busy_clients)" -eq "$CLIENTS" ] && break; sleep 0.5; done
   built
-  if [ "$(busy_clients)" -ne "$CLIENTS" ]; then echo "a client doesn't get on: see $DIR"; exit 1; fi
 }
 wait_for_clients() {
   for p in "${CLIENT_PIDS[@]}"; do wait "$p" || { echo "a client failed: see $DIR"; exit 1; }; done

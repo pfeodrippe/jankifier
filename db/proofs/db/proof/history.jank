@@ -199,6 +199,12 @@
   [[state State] [written [:fn :i64 [:vec [:vec Row]]]] [history [:vec Transaction]]]
   (merging/reads-the-same? (pg/rows-of-runs (:runs state) written) (rows-of-history (up-to history (:flushed state))) (:oldest state)))
 
+(l/defprop knows-its-files?
+  "Whether each state of `saved` was saved after the files of `state` had their numbers: no
+  process gives one of these numbers again."
+  [[state State] [saved [:vec State]]]
+  (l/forall [run :in (:runs state) other :in saved] (< (:id run) (:next-id other))))
+
 (l/defprop has-the-history?
   "Whether the engine has all that the transactions of `history` wrote. After a crash the disk
   says one of `saved`: each has all transactions up to its own `:flushed`, which isn't before
@@ -214,7 +220,8 @@
        (l/forall [other :in saved]
          (and (<= (:flushed (l/deref-in w (:state engine))) (:flushed other))
               (<= (:flushed other) (:applied (l/deref-in w (:state engine))))
-              (files-say? other written history)))))
+              (files-say? other written history)))
+       (knows-its-files? (l/deref-in w (:state engine)) saved)))
 
 
 (l/defthm a-read-is-a-lookup
@@ -319,6 +326,26 @@
            (l/rw [flushed (all-up-to history (:applied state) (by l/omega) applied)])
            (l/exact (merging/reading-on _ _ _ other state (merging/the-same-rows-read-the-same _ _ other same) reads (by l/omega)))]})
 
+(l/defprop files-last?
+  "Whether each file with rows whose number all states of `saved` know has the same rows later:
+  first files are as `written` says, and then as `has` says. The states of `now` know it, too."
+  [[written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [has [:fn :i64 [:vec [:vec Row]]]] [now [:vec State]]]
+  (l/forall [id :i64]
+    (l/=> (not= (written id) [])
+          (l/forall [state :in saved] (< id (:next-id state)))
+          (and (= (has id) (written id))
+               (l/forall [state :in now] (< id (:next-id state)))))))
+
+(l/deflemma one-with-rows-has-a-number
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [id :i64]]
+  (l/given [right (flushing/right? w engine written saved)
+            some (not= (written id) [])]
+    (< id (:next-id (l/deref-in w (:state engine)))))
+  {:proof [(l/obtain [_ _ _ _ _ _ _ _ free] := right)
+           (l/if [small (< id (:next-id (l/deref-in w (:state engine))))]
+             [(l/exact small)]
+             [(l/exact (lean/absurd (free id (by l/omega) (by l/omega)) some))])]})
+
 (l/deflemma it-has-it-after-a-merge
   [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (has-the-history? w engine written saved history)
@@ -326,13 +353,37 @@
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (has-the-history? v engine has now history)
            (= (:applied (l/deref-in v (:state engine))) (:applied (l/deref-in w (:state engine))))
-           (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in v (:state engine)))))))
-  {:proof [(l/obtain [right _ _ ordered applied reads files each] := ok)
-           (l/obtain [has now still right-now merge-in goes-on as-merged reads-now _ _ one-of] := tidied)
+           (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in v (:state engine))))
+           (files-last? written saved has now))))
+  {:proof [(l/obtain [right _ _ ordered applied reads files each known] := ok)
+           (l/obtain [has now still right-now merge-in goes-on as-merged reads-now _ _ one-of same-runs] := tidied)
            (l/have as-merged-too := as-merged)
+           (l/have right-too := right)
            (l/obtain [flushed-is applied-is _ [oldest _] _] := as-merged-too)
-           (l/obtain [_ _ _ _ _ _ on-disk [[from-0 at-most-id] _ behind _] _] := right)
-           (l/refine [has now [right-now merge-in goes-on ordered ?_ ?_ (merged-files-say-the-same _ _ written has history as-merged files) ?_] applied-is (by l/omega)])
+           (l/obtain [_ _ _ _ _ _ on-disk [[from-0 at-most-id] _ behind _ _ numbers _] _] := right-too)
+           (l/have right-now-too := right-now)
+           (l/obtain [_ _ _ _ _ _ _ [_ _ _ _ _ numbers-now _] _] := right-now-too)
+           (l/have known-now (knows-its-files? (l/deref-in v (:state engine)) now)
+             :by [(l/intro run in other other-in)
+                  (l/rcases same-runs [now-is same])
+                  [(l/rw [now-is] :at other-in)
+                   (l/rw [(Iff/mp List/mem-singleton other-in)])
+                   (l/exact (And/left (And/right (numbers-now run in))))]
+                  [(l/rw [same] :at in)
+                   (l/rcases (one-of other other-in) [before merged])
+                   [(l/exact (known run in other before))]
+                   [(l/obtain [_ below _] := (numbers run in))
+                    (l/obtain [_ _ not-below _] := merged)
+                    l/omega]]])
+           (l/have last (files-last? written saved has now)
+             :by [(l/intro id range some all)
+                  (l/refine [(still id range some) (fn [other other-in] ?_)])
+                  (l/rcases (one-of other other-in) [before merged])
+                  [(l/exact (all other before))]
+                  [(l/have below := (one-with-rows-has-a-number w engine written saved id range right some))
+                   (l/obtain [_ _ not-below _] := merged)
+                   l/omega]])
+           (l/refine [has now [right-now merge-in goes-on ordered ?_ ?_ (merged-files-say-the-same _ _ written has history as-merged files) ?_ known-now] applied-is (by l/omega) last])
            [(l/rw [applied-is]) (l/exact applied)]
            [(l/exact (merging/reading-on _ _ _ (l/deref-in v (:state engine)) (l/deref-in w (:state engine)) reads-now reads oldest))]
            [(l/intro other in)
@@ -351,14 +402,15 @@
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (has-the-history? v engine has now history)
            (= (:applied (l/deref-in v (:state engine))) (:applied (l/deref-in w (:state engine))))
-           (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in v (:state engine)))))))
-  {:proof [(l/obtain [right merge-in goes-on ordered applied reads files each] := ok)
+           (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in v (:state engine))))
+           (files-last? written saved has now))))
+  {:proof [(l/obtain [right merge-in goes-on ordered applied reads files each known] := ok)
            (l/have goes-on-now := (merging/a-merge-goes-on-after-a-flush w v engine written saved returned right goes-on flushed))
            (l/obtain [blocks now right-now same applied-is oldest-is _ _ [_ merge-there] _ one-of all none _] := flushed)
            (l/have right-too := right)
            (l/obtain [_ _ _ _ _ _ on-disk numbers free] := right-too)
            (l/have all-numbers := numbers)
-           (l/obtain [[from-0 at-most] _ behind _ _ _ _ _] := all-numbers)
+           (l/obtain [[from-0 at-most] _ behind _ _ each-number _ _] := all-numbers)
            (l/have still := (merging/still-written-with-a-new-file written (:next-id (l/deref-in w (:state engine))) (by l/omega) blocks (free _ (by l/omega) (by l/omega))))
            (l/have each-now (l/forall [other :in now]
                               (and (<= (:flushed (l/deref-in w (:state engine))) (:flushed other))
@@ -385,7 +437,31 @@
                                   (rows-stay-where-they-are _ (:dir engine) _ written _ _ (by l/omega) still (on-disk (l/deref-in w (:state engine)) (by (l/simp))))])
                            (l/exact files)])])
            (l/obtain [first-of-all not-less say] := its-own)
-           (l/refine [_ now [right-now (Iff/mpr merge-there merge-in) (goes-on-now blocks) ordered ?_ ?_ say ?_] applied-is not-less])
+           (l/have right-now-too := right-now)
+           (l/obtain [_ _ _ _ _ _ _ [_ _ _ _ _ numbers-now _] _] := right-now-too)
+           (l/have known-now (knows-its-files? (l/deref-in v (:state engine)) now)
+             :by [(l/intro run in other other-in)
+                  (l/cases returned
+                    true  [(l/obtain [now-is _] := (all l/rfl))
+                           (l/rw [now-is] :at other-in)
+                           (l/rw [(Iff/mp List/mem-singleton other-in)])
+                           (l/exact (And/left (And/right (numbers-now run in))))]
+                    false [(l/obtain [_ same-runs] := (none l/rfl))
+                           (l/rw [same-runs] :at in)
+                           (l/rcases (one-of other other-in) [before as-flushed])
+                           [(l/exact (known run in other before))]
+                           [(l/obtain [_ below _] := (each-number run in))
+                            (l/obtain [_ _ next-is _] := as-flushed)
+                            l/omega]])])
+           (l/have last (files-last? written saved (flushing/with-file written (:next-id (l/deref-in w (:state engine))) blocks) now)
+             :by [(l/intro id range some known-to-all)
+                  (l/refine [(still id range some) (fn [other other-in] ?_)])
+                  (l/rcases (one-of other other-in) [before as-flushed])
+                  [(l/exact (known-to-all other before))]
+                  [(l/have below := (one-with-rows-has-a-number w engine written saved id range right some))
+                   (l/obtain [_ _ next-is _] := as-flushed)
+                   l/omega]])
+           (l/refine [_ now [right-now (Iff/mpr merge-there merge-in) (goes-on-now blocks) ordered ?_ ?_ say ?_ known-now] applied-is not-less last])
            [(l/rw [applied-is]) (l/exact applied)]
            [(l/exact (merging/reading-on _ _ _ (l/deref-in v (:state engine)) (l/deref-in w (:state engine))
                                          (merging/the-same-rows-read-the-same _ _ (l/deref-in v (:state engine)) same) reads (by l/omega)))]
@@ -405,7 +481,8 @@
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (has-the-history? (l/after w (engine/flush! engine)) engine has now history)
            (= (:applied (l/deref-in (l/after w (engine/flush! engine)) (:state engine))) (:applied (l/deref-in w (:state engine))))
-           (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in (l/after w (engine/flush! engine)) (:state engine)))))))
+           (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in (l/after w (engine/flush! engine)) (:state engine))))
+           (files-last? written saved has now))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [returned threw] := (flushing/flushing w engine written saved (And/left ok) room))
            (l/if [back (l/returns? w (engine/flush! engine))]
@@ -420,7 +497,8 @@
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (has-the-history? (l/after w (engine/tidy! engine)) engine has now history)
            (= (:applied (l/deref-in (l/after w (engine/tidy! engine)) (:state engine))) (:applied (l/deref-in w (:state engine))))
-           (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in (l/after w (engine/tidy! engine)) (:state engine)))))))
+           (<= (:flushed (l/deref-in w (:state engine))) (:flushed (l/deref-in (l/after w (engine/tidy! engine)) (:state engine))))
+           (files-last? written saved has now))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have all-ok := ok)
            (l/obtain [right merge-in goes-on _] := all-ok)
@@ -463,7 +541,7 @@
            [(l/simp :only [pg/rows-of-runs List/in-mapcat-iff] :at in-files)
             (l/obtain [run run-in row-in] := in-files)
             (l/obtain [files _] := (on-disk (l/deref-in w (:state engine)) (by (l/simp))))
-            (l/obtain [[_ _ _ _ _ _ _ _ _ _ _ newest] _] := (files run run-in))
+            (l/obtain [[_ _ _ _ _ _ _ _ _ _ _ newest _] _] := (files run run-in))
             (l/obtain [_ _ _ at-most] := (runs run run-in))
             (l/have no-newer := (newest row row-in))
             l/omega]]})
@@ -590,7 +668,7 @@
             once (writing/each-key-once? writes)
             newer (< (:applied (l/deref-in w (:state engine))) version)]
     (has-the-history? (l/after w (engine/add! engine version writes)) engine written saved (conj history {:version version :writes writes})))
-  {:proof [(l/obtain [right merge-in goes-on ordered applied reads files each] := ok)
+  {:proof [(l/obtain [right merge-in goes-on ordered applied reads files each known] := ok)
            (l/obtain [right-now rows-are] := (right-with-one-more w engine version (by l/omega) writes written saved right once newer))
            (l/obtain [next-applied _ next-runs next-oldest next-flushed next-id] := (writing/with-writes-says (l/deref-in w (:state engine)) version (by l/omega) writes))
            (l/have state-in (l/in-world? w (:state engine)) := (And/left (And/right (And/left right))))
@@ -607,7 +685,7 @@
            (l/have older-history (pv/older-than? (rows-of-history history) (writing/rows-written version writes))
              := (older-than-what-is-written _ (:applied (l/deref-in w (:state engine))) (by l/omega) version (by l/omega) writes
                                             (rows-of-a-history-are-as-old history _ (by l/omega) applied) newer))
-           (l/refine [right-now ?_ ?_ (ordered-with-one-more history _ ordered (fn [other in] (by (l/have old := (applied other in)) l/omega)) once) ?_ ?_ ?_ ?_])
+           (l/refine [right-now ?_ ?_ (ordered-with-one-more history _ ordered (fn [other in] (by (l/have old := (applied other in)) l/omega)) once) ?_ ?_ ?_ ?_ ?_])
            [(l/rw [after-is]) (l/exact merge-in)]
            [(l/intro m is)
             (l/have was (= (l/deref-in w (:merge engine)) (l/some-val m)) :by [(l/rw [after-is] :at is) (l/exact is)])
@@ -637,7 +715,9 @@
             (l/refine [not-less (by l/omega) ?_])
             (l/simp :only [files-say?] :at [say ⊢])
             (l/rw [(up-to-an-older-one history _ _ (by l/omega) (by l/omega))])
-            (l/exact say)]]})
+            (l/exact say)]
+           [(l/simp :only [knows-its-files? state-is next-runs])
+            (l/exact known)]]})
 
 ;; ---------------------------------------------------------------------------
 ;; After a crash
@@ -657,7 +737,7 @@
   (l/given [ok (has-the-history? w engine written saved history)]
     (has-it-on-disk? (l/deref-in w disk/disk) (:dir engine) written saved history
                      (:flushed (l/deref-in w (:state engine))) (:applied (l/deref-in w (:state engine)))))
-  {:proof [(l/obtain [right _ _ ordered _ _ _ each] := ok)
+  {:proof [(l/obtain [right _ _ ordered _ _ _ each _] := ok)
            (l/refine [(opening/what-a-process-leaves w engine written saved right) ordered (fn [state in] ?_)])
            (l/exact (each state in))]})
 
@@ -686,10 +766,12 @@
   (l/given [ok (has-it-on-disk? (l/deref-in w disk/disk) dir written saved history from top)]
     (l/exists [now [:vec State]]
       (and (has-it-on-disk? (l/deref-in (l/after w (engine/open! dir)) disk/disk) dir written now history from top)
+           (l/forall [state :in now] (l/in? state saved))
            (l/=> (l/returns? w (engine/open! dir))
                  (l/exists [engine Engine has [:fn :i64 [:vec [:vec Row]]]]
                    (and (= (l/result w (engine/open! dir)) engine)
                         (= (:dir engine) dir)
+                        (files-last? written saved has now)
                         (<= from (:flushed (l/deref-in (l/after w (engine/open! dir)) (:state engine))))
                         (<= (:flushed (l/deref-in (l/after w (engine/open! dir)) (:state engine))) top)
                         (= (:applied (l/deref-in (l/after w (engine/open! dir)) (:state engine))) (:flushed (l/deref-in (l/after w (engine/open! dir)) (:state engine))))
@@ -698,7 +780,7 @@
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [left ordered each] := ok)
            (l/obtain [now left-now none-new back] := (opening/opening w dir written saved left))
-           (l/refine [now [left-now ordered (fn [state in] (each state (none-new state in)))] (fn [returned] ?_)])
+           (l/refine [now [left-now ordered (fn [state in] (each state (none-new state in)))] none-new (fn [returned] ?_)])
            (l/obtain [state engine now-is result-is dir-is merge-in no-merge state-is right] := (back returned))
            (l/subst now-is)
            (l/obtain [not-less not-more say] := (each state (none-new state List/first-is-in)))
@@ -722,7 +804,18 @@
              :by [(l/simp :only [files-say?] :at [say ⊢])
                   (l/rw [same-files (all-up-to (up-to history (:flushed state)) (:flushed state) (by l/omega) all-there)])
                   (l/exact say)])
-           (l/refine [engine (opening/files-below written (:next-id state)) result-is dir-is ?_ ?_ ?_ [right merge-in (fn [m is] ?_) ?_ ?_ ?_ ?_ ?_]])
+           (l/have last (files-last? written saved (opening/files-below written (:next-id state)) [state])
+             :by [(l/intro id range some all)
+                  (l/have below := (all state (none-new state List/first-is-in)))
+                  (l/refine [(by (l/simp [opening/files-below below])) (fn [other in] ?_)])
+                  (l/rw [(Iff/mp List/mem-singleton in)])
+                  (l/exact below)])
+           (l/have known (knows-its-files? (opening/reopened state) [state])
+             :by [(l/intro run in other other-in)
+                  (l/rw [(Iff/mp List/mem-singleton other-in)])
+                  (l/rw [runs-are] :at in)
+                  (l/exact (And/right (And/right (files run in))))])
+           (l/refine [engine (opening/files-below written (:next-id state)) result-is dir-is last ?_ ?_ ?_ [right merge-in (fn [m is] ?_) ?_ ?_ ?_ ?_ ?_ ?_]])
            (l/all-goals (l/simp :only [state-is applied-is flushed-is]))
            [(l/exact not-less)]
            [(l/exact not-more)]
@@ -733,7 +826,8 @@
            [(l/exact still-say)]
            [(l/intro other in)
             (l/rw [(Iff/mp List/mem-singleton in)])
-            (l/exact [(by l/omega) (by l/omega) still-say])]]})
+            (l/exact [(by l/omega) (by l/omega) still-say])]
+           [(l/exact known)]]})
 
 (l/defthm after-a-crash
   "A process had the engine open and stopped anywhere, by itself or by a power loss. When the
@@ -754,8 +848,8 @@
            (l/obtain [_ _ _ _ _ _ _ [_ flushed-0 behind at-most _] _] := right)
            (l/have there := (a-crash-loses-nothing-more _ _ (:dir engine) written saved history (:flushed (l/deref-in w (:state engine))) (by l/omega) (:applied (l/deref-in w (:state engine))) (by l/omega)
                                                         (all-that-was-flushed-is-on-disk w engine written saved history ok) crash))
-           (l/obtain [now _ back] := (opening-gives-the-history v (:dir engine) written saved history (:flushed (l/deref-in w (:state engine))) (by l/omega) (:applied (l/deref-in w (:state engine))) (by l/omega) there))
-           (l/obtain [another has result-is dir-is not-less not-more all-flushed has-it] := (back opened))
+           (l/obtain [now _ _ back] := (opening-gives-the-history v (:dir engine) written saved history (:flushed (l/deref-in w (:state engine))) (by l/omega) (:applied (l/deref-in w (:state engine))) (by l/omega) there))
+           (l/obtain [another has result-is dir-is _ not-less not-more all-flushed has-it] := (back opened))
            (l/exact [another has now result-is (by l/omega) (by l/omega) has-it])]})
 
 (l/defthm a-new-directory

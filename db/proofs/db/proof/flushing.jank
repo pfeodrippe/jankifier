@@ -276,7 +276,7 @@
                                                                        sound kept its-dir
                                                                        (by (l/simp :only [files-text]) (l/have fits := (And/right (And/right saved))) l/omega)))
               (l/if [back (l/returns? w (durable/replace! (engine/files-path dir) (files-text state)))]
-                [(l/refine [e _ ?_ stay [(by (l/simp) (l/exact (all back))) (by (l/simp) (l/exact [saved numbers]))]
+                [(l/refine [e _ ?_ stay [(by (l/simp) (l/exact (And/left (all back)))) (by (l/simp) (l/exact [saved numbers]))]
                             (fn [other in] (Or/inr (by (l/simp :at in) (l/exact in)))) (fn [_] l/rfl)])
                  (l/simp [engine/save-files! is text-is])
                  (l/exact is-then)]
@@ -297,13 +297,17 @@
 
 (l/defschema db.engine/write-run! [[dir :string] [id :i64] [rows [:vec Row]] [newest :i64]] Run)
 
-(l/defprop whole-file?
-  "Whether the file of `run` is on the disk with `blocks`, whatever happens to the disk: its
-  index says where each block is, and `run` says where the index is."
-  [[d Disk] [dir :string] [run Run] [blocks [:vec [:vec Row]]]]
-  (l/exists [data [:vec :char] at :nat]
-    (and (disk/on-disk? d (engine/run-path dir (:id run)) [(l/some-val data)])
-         (= (count (:index run)) (count blocks))
+(l/defspec text-with
+  "The bytes of a file that has `blocks`."
+  [[blocks [:vec [:vec Row]]]] [:vec :char]
+  (into (vec (new-file/bytes-of-parts blocks)) (vec (file/block-bytes (:index (new-file/file-with blocks))))))
+
+(l/defprop whole-text?
+  "Whether `data` is what the file of `run` has when it has `blocks`: its index says where each
+  block is, and `run` says where the index is, at the end."
+  [[data [:vec :char]] [run Run] [blocks [:vec [:vec Row]]]]
+  (l/exists [at :nat]
+    (and (= (count (:index run)) (count blocks))
          (pr/in-order? (pg/rows-of blocks))
          (l/forall [n :nat]
            (l/=> (< n (count blocks)) (pg/where-it-is? data (nth (:index run) n) (nth blocks n))))
@@ -312,13 +316,22 @@
          (bytes/at? (disk/text-of data) at (file/block-bytes (:index run)))
          (pg/fits-in-a-block? (:index run))
          (new-file/i64-versions? (pg/rows-of blocks))
-         (l/forall [row :in (pg/rows-of blocks)] (<= (:version row) (:newest run))))))
+         (l/forall [row :in (pg/rows-of blocks)] (<= (:version row) (:newest run)))
+         (= (l/len data) (+ at (l/len (vec (file/block-bytes (:index run))))))
+         (= data (text-with blocks)))))
+
+(l/defprop whole-file?
+  "Whether the file of `run` is on the disk with `blocks`, whatever happens to the disk."
+  [[d Disk] [dir :string] [run Run] [blocks [:vec [:vec Row]]]]
+  (l/exists [data [:vec :char]]
+    (and (disk/on-disk? d (engine/run-path dir (:id run)) [(l/some-val data)])
+         (whole-text? data run blocks))))
 
 (l/deflemma a-whole-file-has-its-blocks
   [[d Disk] [dir :string] [run Run] [blocks [:vec [:vec Row]]]]
   (l/given [whole (whole-file? d dir run blocks)]
     (pg/has-blocks? d dir run blocks))
-  {:proof [(l/obtain [data at kept same-count ordered each _] := whole)
+  {:proof [(l/obtain [data kept at same-count ordered each _] := whole)
            (l/exact [data kept same-count ordered each])]})
 
 (l/deflemma with-its-index
@@ -335,10 +348,10 @@
                         :newest newest :index (:index file)}
                  blocks))
   {:proof [(l/have of-index := (new-file/versions-of-the-index file data blocks right versions))
-           (l/obtain [size-is as-many each] := right)
+           (l/obtain [size-is as-many each data-is file-is] := right)
            (l/simp [file/max-write] :at small)
-           (l/refine [_ (count data) kept as-many ordered ?_ size-is (by (l/simp)) ?_
-                      (new-file/what-is-short-fits (:index file) of-index (by l/omega)) versions not-newer])
+           (l/refine [_ kept (count data) as-many ordered ?_ size-is (by (l/simp)) ?_
+                      (new-file/what-is-short-fits (:index file) of-index (by l/omega)) versions not-newer (by (l/simp)) (by (l/rw [data-is file-is]) (l/simp [text-with]))])
            [(l/intro n there)
             (l/obtain [at [at-is size-is-too it-is fits ends]] := (each n there))
             (l/exact [at [at-is size-is-too (new-file/what-comes-behind-changes-nothing data _ at _ it-is) fits ends]])]
@@ -363,7 +376,7 @@
                         (whole-file? e dir (l/result w (engine/write-run! dir id rows newest)) blocks)))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have none-yet (new-file/written-so-far? (l/deref-in w disk/disk) (file/new-file (engine/run-path dir id)) [] [])
-             :by [(l/simp [new-file/written-so-far? new-file/right-file? file/new-file])])
+             :by [(l/simp [new-file/written-so-far? new-file/right-file? new-file/bytes-of-parts new-file/file-with new-file/with-parts file/new-file])])
            (l/have its-path (= (:path (file/new-file (engine/run-path dir id))) (engine/run-path dir id)) :by [(l/simp [file/new-file])])
            (l/obtain [e is-then stay all] := (new-file/adding-rows w _ rows _ _ sound none-yet versions ordered))
            (l/rw [its-path] :at [stay all])
@@ -473,8 +486,8 @@
             other (not (l/in? (engine/run-path dir (:id run)) but))
             whole (whole-file? d dir run blocks)]
     (whole-file? e dir run blocks))
-  {:proof [(l/obtain [data at kept more] := whole)
-           (l/exact [data at (And/left ((And/right (And/right stay)) _ _ other) kept) more])]})
+  {:proof [(l/obtain [data kept more] := whole)
+           (l/exact [data (And/left ((And/right (And/right stay)) _ _ other) kept) more])]})
 
 (l/defspec with-file
   "What the file of each number has, once there is one with `blocks` of the number `new`."

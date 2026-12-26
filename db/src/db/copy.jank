@@ -62,6 +62,62 @@ extern \"C\" long db_delete_dir(const char* path) {
     (engine/open! (rows-dir dir number))))
 
 ;; ---------------------------------------------------------------------------
+;; What a copy has, and what it lacks. Nothing here talks to other nodes.
+;;
+;; `copy` is about the files of the directory `:of` of another node. `:told` is what that
+;; node said that its file `files` says, `:to` the directory here, and `:have` how many bytes
+;; of each file are here.
+;; ---------------------------------------------------------------------------
+
+(defn with-files
+  "`copy` when the other node says that it has the files that `told` tells, in its directory
+  `of`. The files that are here are only of use if they are from there."
+  [copy of told]
+  (assoc copy
+         :told told
+         :of of
+         :have (if (= of (:of copy)) (:have copy) {})))
+
+(defn lacking
+  "The next part of the file `id`, which has an index of `size` bytes from `at` on, as
+  {:id :at}, or nil when all of it is here."
+  [have id at size]
+  (let [n (get have id 0)]
+    (when (< n (+' at size))
+      {:id id :at n})))
+
+(defn first-lacking [have entries]
+  (first (keep (fn [[id at size _]] (lacking have id at size)) entries)))
+
+(defn next-part
+  "The next part to ask for, or nil when all files are here."
+  [copy]
+  (first-lacking (:have copy) (:runs (:told copy))))
+
+(defn write-part!
+  "`copy` when `bytes` more of the file `id` are on the disk, behind those that are here."
+  [copy id bytes]
+  (let [have (get (:have copy) id 0)]
+    (durable/write-to! (engine/run-path (:to copy) id) (pos? have) bytes)
+    (assoc copy :have (assoc (:have copy) id (+' have (count bytes))))))
+
+(defn with-answer!
+  "`copy` after the other node sent `bytes` of the file `id` in its directory `of`, from `at`
+  on. Without any bytes, `copy` has to be told again which files there are. nil when this isn't
+  what `copy` lacks next: answers can come late, or twice."
+  [copy of id at bytes]
+  (cond
+    (not= (:of copy) of) nil
+    (not= (next-part copy) {:id id :at at}) nil
+    (empty? bytes) (assoc copy :told nil)
+    :else (write-part! copy id bytes)))
+
+(defn keep-files!
+  "All files of `copy` are here: from now on they count in their directory."
+  [copy]
+  (durable/replace! (engine/files-path (:to copy)) (bin/encode-frame (:told copy))))
+
+;; ---------------------------------------------------------------------------
 ;; The node that has the files
 ;; ---------------------------------------------------------------------------
 
@@ -86,27 +142,24 @@ extern \"C\" long db_delete_dir(const char* path) {
                       :told (engine/told (deref (:state engine)))}))
     nil))
 
+(defn part-of!
+  "The bytes from `at` on of the file `id`, as many as one message has, for a node that copies
+  the directory `of`. None when this isn't a file that counts here."
+  [engine of id at]
+  (if (and (= of (:dir engine))
+           (some (fn [run] (= id (:id run))) (:runs (deref (:state engine)))))
+    (file/read-part! (engine/run-path of id) at (part-size))
+    ""))
+
 (defn tell-part!
   "Send a part of a file: no bytes when the file isn't there any more."
   [node to {:keys [of id at]}]
-  (let [engine (deref (:engine node))]
-    (send! node to {:say :part :of of :id id :at at
-                    :bytes (if (= of (:dir engine))
-                             (file/read-part! (engine/run-path of id) at (part-size))
-                             "")})))
+  (send! node to {:say :part :of of :id id :at at
+                  :bytes (part-of! (deref (:engine node)) of id at)}))
 
 ;; ---------------------------------------------------------------------------
 ;; The node that copies
 ;; ---------------------------------------------------------------------------
-
-(defn next-part
-  "The next part to ask for, as {:id :at}, or nil when all files are here."
-  [copy]
-  (first (keep (fn [[id at size _]]
-                 (let [have (get (:have copy) id 0)]
-                   (when (< have (+' at size))
-                     {:id id :at have})))
-               (:runs (:told copy)))))
 
 (defn ask!
   "Ask for what `copy` needs next."
@@ -123,7 +176,7 @@ extern \"C\" long db_delete_dir(const char* path) {
   [node copy]
   (let [dir (:dir node)
         number (inc (number! dir))]
-    (durable/replace! (engine/files-path (:to copy)) (bin/encode-frame (:told copy)))
+    (keep-files! copy)
     (save-number! dir number)
     (reset! (:copy node) nil)
     (reset! (:engine node) (open! dir))
@@ -131,34 +184,17 @@ extern \"C\" long db_delete_dir(const char* path) {
     nil))
 
 (defn go-on-with! [node copy]
-  (if (some? (next-part copy))
-    (ask! node copy)
-    (finish! node copy)))
-
-(defn with-files
-  "`copy` when the other node says that it has the files that `told` tells, in its directory
-  `of`. The files that are here are only of use if they are from there."
-  [copy of told]
-  (assoc copy
-         :told told
-         :of of
-         :have (if (= of (:of copy)) (:have copy) {})))
-
-(defn add-part!
-  "Write the part `bytes` of the file `id` behind what is here of it."
-  [node copy id at bytes]
-  (durable/write-to! (engine/run-path (:to copy) id) (pos? at) bytes)
-  (go-on-with! node (assoc copy :have (assoc (:have copy) id (+' at (count bytes))))))
+  (if (and (some? (:told copy)) (nil? (next-part copy)))
+    (finish! node copy)
+    (ask! node copy)))
 
 (defn told-files! [node copy {:keys [of told]}]
   (when (>= (:flushed told) (:least copy))
     (go-on-with! node (with-files copy of told))))
 
 (defn told-part! [node copy {:keys [of id at bytes]}]
-  (when (= {:id id :at at :of of} (assoc (next-part copy) :of (:of copy)))
-    (if (empty? bytes)
-      (ask! node (assoc copy :told nil))
-      (add-part! node copy id at bytes))))
+  (when-let [copy (with-answer! copy of id at bytes)]
+    (go-on-with! node copy)))
 
 (defn handle!
   "What another node says about copying."
@@ -170,7 +206,7 @@ extern \"C\" long db_delete_dir(const char* path) {
         :files? (tell-files! node from (:least msg))
         :part? (tell-part! node from msg)
         :files (when (= from (:from copy)) (told-files! node copy msg))
-        :part (when (and (= from (:from copy)) (:told copy)) (told-part! node copy msg))
+        :part (when (= from (:from copy)) (told-part! node copy msg))
         nil))
     nil))
 

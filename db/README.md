@@ -122,7 +122,8 @@ The proofs are in [`proofs/db/proof`](proofs/db/proof), about the functions that
 | `reads/the-newest-version-is-the-commit-index` | A node gives that version only when it has done all that it knows to be committed. |
 | `clients/what-any-node-answers-is-true` | A node that says that a transaction was committed or refused says what is so in the one history of the cluster. |
 | `serializable/each-request-is-done-once` | However often a client asks again. |
-| `cluster/a-nodes-whole-life` | From an empty directory on, through crashes at any moment, a node has done a beginning of that history, and nothing that wasn't committed. |
+| `cluster/a-nodes-whole-life` | From an empty directory on, through crashes at any moment, each node has done a beginning of that history, and nothing that wasn't committed: also one that copied the files of another. |
+| `copying/a-copy-has-what-the-other-node-had` | A copy has the same rows in files as the other node had at some moment, though that one goes on while its files are read, flushes, merges, or starts anew. |
 | `cluster/all-nodes-read-the-same`, `all-nodes-scan-the-same` | At a version that both have, any two nodes give the same. |
 | `shortening/what-is-forgotten-is-in-files` | Raft's log is shortened from time to time. What a node forgets of it is in the node's files by then, synced. |
 | `raft.proof.links/nobody-is-heard-before-their-certificate-is-checked` | On an encrypted link nothing is read, or sent, before OpenSSL says that the other side's certificate is right. |
@@ -141,7 +142,9 @@ What isn't proved, only tested:
 - That a leader counts for a read only the answers to a question that it asked after the read
   came. Questions are numbered, and a read waits for the next one (`requests/begin!`). The
   theorem on reads takes it as given.
-- `db.copy`: the theorem on a node's life takes it that a copy is as good as the original.
+- That a copy begins in an empty directory with a number that the node never had before
+  (`db.copy/begin!`), and that `db.copy/handle!` gives each message to the functions that the
+  theorems on copies are about. The theorem on a node's life takes both as given.
 - `db.client`, the sockets, and that things go on: no theorem says that a call returns.
 
 ## Tests

@@ -1,0 +1,636 @@
+(ns db.proof.copying
+  "A node that copied the files of another one (db.copy) has what that one had in files."
+  (:require [db.copy :as copy]
+            [db.engine :as engine]
+            [db.file :as file]
+            [db.proof.blocks]
+            [db.proof.disk :as disk :refer [Disk]]
+            [db.proof.file :as pf]
+            [db.proof.flushing :as flushing]
+            [db.proof.history :as history]
+            [db.proof.new-file :as new-file]
+            [db.proof.opening :as opening]
+            [db.proof.reading :as pg :refer [Engine Run State]]
+            [db.proof.rows :as pr :refer [Row]]
+            [db.proof.versions :as pv]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean :refer [Int]]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.or :as Or]
+            [lean.string :as String]
+            [raft.bin :as bin]
+            [raft.durable :as durable]
+            [raft.proof.bytes :as bytes]))
+
+(l/defstruct-model NextPart [[:id :i64] [:at :i64]])
+(l/defstruct-model Copy
+  [[:from :i32] [:to :string] [:least :i64] [:of :string]
+   [:told :any]
+   [:have [:map :i64 :i64]]
+   [:asked-at :i64]])
+
+(l/defschema copy/with-files [[copy Copy] [of :string] [told :any]] Copy)
+(l/defschema copy/lacking [[have [:map :i64 :i64]] [id :i64] [at :i64] [size :i64]] [:maybe NextPart])
+(l/defschema copy/first-lacking [[have [:map :i64 :i64]] [entries [:vec :any]]] [:maybe NextPart])
+(l/defschema copy/next-part [[copy Copy]] [:maybe NextPart])
+(l/defschema copy/write-part! [[copy Copy] [id :i64] [bytes :string]] Copy)
+(l/defschema copy/with-answer! [[copy Copy] [of :string] [id :i64] [at :i64] [bytes :string]] [:maybe Copy])
+(l/defschema copy/keep-files! [[copy Copy]] :nil)
+
+(l/defprop tells-of?
+  "Whether the other node told `copy` which files it has in `state`."
+  [[copy Copy] [state State]]
+  (= (:told copy) (engine/told state)))
+
+(l/defthm all-parts-are-here
+  "When there is no next part, all bytes of each file are here."
+  [[copy Copy] [state State]]
+  (l/given [says (tells-of? copy state)
+            none (= (copy/next-part copy) nil)]
+    (l/forall [run :in (:runs state)]
+      (<= (+ (l/int (:at run)) (l/int (:size run))) (l/int (get (:have copy) (:id run) 0)))))
+  {:proof [(l/simp :only [tells-of?] :at says)
+           (l/simp [copy/next-part copy/first-lacking copy/lacking says engine/told assoc get] :at none)
+           (l/exact none)]})
+
+;; ---------------------------------------------------------------------------
+;; The files that are copied
+;; ---------------------------------------------------------------------------
+
+(l/defprop right-so-far?
+  "Whether the disk has a beginning of each file that `copy` has something of: as many bytes of
+  its `text` as it says. The names may not be synced yet."
+  [[d Disk] [copy Copy] [text [:fn :i64 [:vec :char]]]]
+  (and (disk/sound-disk? d)
+       (= (:to copy) (:dir d))
+       (= (durable/parent-dir (engine/files-path (:to copy))) (:dir d))
+       (l/exists [before [:vec [:maybe [:vec :char]]]] (disk/on-disk? d (engine/files-path (:to copy)) before))
+       (l/forall [id :i64]
+         (l/exists [have :nat]
+           (and (= (get (:have copy) id 0) have)
+                (or (= have 0)
+                    (and (<= have (l/len (text id)))
+                         (disk/here? d (engine/run-path (:to copy) id) [(l/some-val (List/take have (text id)))]))))))))
+
+(l/defspec with-text
+  "What each file has, once it is known that the file `id` has `data`."
+  [[text [:fn :i64 [:vec :char]]] [id :i64] [data [:vec :char]] [other :i64]] [:vec :char]
+  (if (= other id) data (text other)))
+
+(l/defthm a-part-more
+  "When a part of a file is written, the disk has this much more of the file, and what it had of
+  the others."
+  [[w :world] [copy Copy] [text [:fn :i64 [:vec :char]]] [id :i64] [bytes :string] [have :nat] [data [:vec :char]]]
+  (l/given [right (right-so-far? (l/deref-in w disk/disk) copy text)
+            here (= (get (:have copy) id 0) have)
+            its-text (l/=> (not= have 0) (= (text id) data))
+            part (= (vec bytes) (List/take (l/len (vec bytes)) (List/drop have data)))
+            some (< 0 (count bytes))
+            small (< (count bytes) 2147483648)
+            back (l/returns? w (copy/write-part! copy id bytes))]
+    (right-so-far? (l/deref-in (l/after w (copy/write-part! copy id bytes)) disk/disk) (l/result w (copy/write-part! copy id bytes)) (with-text text id data)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [sound its-dir its-parent [before files] each] := right)
+           (l/have ready (disk/ready-for? (l/deref-in w disk/disk) (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) (List/take have data))
+             :by [(l/obtain [n n-is so-far] := (each id (by l/omega)))
+                  (l/have one (= have n) :by [l/omega])
+                  (l/subst one)
+                  (l/rcases so-far [none [enough there]])
+                  [(l/exact (Or/inr [(by (l/simp [here none])) (by (l/simp [none]))]))]
+                  [(l/if [none (= have 0)]
+                     [(l/exact (Or/inr [(by (l/simp [here none])) (by (l/simp [none]))]))]
+                     [(l/rw [(its-text none)] :at there)
+                      (l/exact (Or/inl [(by (l/simp [here]) l/omega) there]))])]])
+           (l/obtain [e is-then stay all] := (disk/writing-to w (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) bytes
+                                                              (List/take have data) sound ready small))
+           (l/have as-many (= (l/len (vec bytes)) (count bytes)) :by [(l/exact String/length-toList)])
+           (l/have in-the-file (<= (+ have (l/len (vec bytes))) (l/len data))
+             :by [(l/have parts (= (l/len (vec bytes)) (l/len (List/take (l/len (vec bytes)) (List/drop have data)))) :by [(l/rw [(<- part)])])
+                  (l/simp :at parts)
+                  l/omega])
+           (l/if [written (l/returns? w (durable/write-to! (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) bytes))]
+             [(l/have now-there := (all written))
+              (l/rw [part (<- List/take-add) as-many] :at now-there)
+              (l/obtain [v after-it is _] := (l/returned written))
+              (l/simp [is] :at is-then)
+              (l/simp [copy/write-part! is is-then])
+              (l/refine [((And/left (And/right stay)) sound) (by (l/rw [(And/left stay)]) (l/exact its-dir)) (by (l/rw [(And/left stay)]) (l/exact its-parent))
+                         [before ?_] ?_])
+              [(l/exact ((And/left ((And/right (And/right stay)) _ _
+                                    (fn [in] ((And/left (flushing/a-run-is-not-files _ id (by l/omega))) (Eq/symm (Iff/mp List/mem-singleton in))))))
+                         files))]
+              [(l/intro other in-range)
+               (l/if [same (= other id)]
+                 [(l/subst same)
+                  (l/refine [(+ have (count bytes)) ?_ (Or/inr [?_ ?_])])
+                  [(l/simp [l/get-after-assoc here])]
+                  [(l/simp [with-text]) l/omega]
+                  [(l/simp [with-text]) (l/exact now-there)]]
+                 [(l/obtain [n n-is so-far] := (each other in-range))
+                  (l/refine [n (by (l/simp [l/get-after-assoc same]) (l/exact n-is)) ?_])
+                  (l/simp [with-text same])
+                  (l/rcases so-far [none [enough there]])
+                  [(l/exact (Or/inl none))]
+                  [(l/exact (Or/inr [enough
+                                     ((And/right ((And/right (And/right stay)) _ _
+                                                  (fn [in] (same (flushing/another-number-another-name _ _ in-range _ (by l/omega) (Iff/mp List/mem-singleton in))))))
+                                      there)]))]])]]
+             [(l/obtain [thrown after-it is] := (l/threw written))
+              (l/simp [copy/write-part! is] :at back)])]})
+
+(l/deflemma what-a-copy-has-then
+  [[w :world] [copy Copy] [id :i64] [bytes :string]]
+  (l/given [back (l/returns? w (copy/write-part! copy id bytes))]
+    (= (l/result w (copy/write-part! copy id bytes))
+       (assoc copy :have (assoc (:have copy) id (+' (get (:have copy) id 0) (count bytes))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [written (l/returns? w (durable/write-to! (engine/run-path (:to copy) id) (pos? (get (:have copy) id 0)) bytes))]
+             [(l/obtain [v after-it is _] := (l/returned written))
+              (l/simp [copy/write-part! is])]
+             [(l/obtain [thrown after-it is] := (l/threw written))
+              (l/simp [copy/write-part! is] :at back)])]})
+
+(l/deflemma the-whole-file-is-here
+  "Of a file that has no next part all bytes are on the disk."
+  [[d Disk] [copy Copy] [text [:fn :i64 [:vec :char]]] [run Run] [blocks [:vec [:vec Row]]]]
+  (l/given [right (right-so-far? d copy text)
+            whole (flushing/whole-text? (text (:id run)) run blocks)
+            in-range (and (<= 0 (:id run)) (<= (:id run) 9223372036854775807))
+            here (<= (+ (l/int (:at run)) (l/int (:size run))) (l/int (get (:have copy) (:id run) 0)))]
+    (disk/here? d (engine/run-path (:to copy) (:id run)) [(l/some-val (text (:id run)))]))
+  {:proof [(l/obtain [_ _ _ _ each] := right)
+           (l/obtain [not-empty length] := (a-file-has-bytes _ run blocks whole))
+           (l/obtain [have is so-far] := (each (:id run) (by l/omega)))
+           (l/rcases so-far [none [enough there]])
+           [(l/exact (lean/absurd none (by l/omega)))]
+           [(l/rw [(List/take-all (by l/omega))] :at there)
+            (l/exact there)]]})
+
+(l/deflemma a-block-has-bytes [[rows [:vec Row]]]
+  (< 0 (count (file/block-bytes rows)))
+  {:proof [(l/have magic (= (count (bin/u32-bytes (bin/magic))) 4) :by [(l/exact (bytes/a-u32-takes-4 1380009556 (by l/omega)))])
+           (l/rw [pf/a-block-is])
+           (l/simp [bin/frame])
+           l/omega]})
+
+(l/deflemma a-file-has-bytes
+  [[text [:vec :char]] [run Run] [blocks [:vec [:vec Row]]]]
+  (l/given [whole (flushing/whole-text? text run blocks)]
+    (and (< 0 (l/len text))
+         (= (l/int (l/len text)) (+ (l/int (:at run)) (l/int (:size run))))))
+  {:proof [(l/obtain [at _ _ _ at-is size-is _ _ _ _ length _] := whole)
+           (l/have bytes := (a-block-has-bytes (:index run)))
+           (l/have as-long (= (l/len (vec (file/block-bytes (:index run)))) (count (file/block-bytes (:index run)))) :by [(l/exact String/length-toList)])
+           (l/rw [at-is size-is])
+           (l/exact [(by l/omega) (by l/omega)])]})
+
+(l/defprop good-files?
+  "Whether the files of `state` are right: that of each run has the text that `text` says, with
+  the rows that `written` says. This is about what is in them, wherever they are."
+  [[state State] [written [:fn :i64 [:vec [:vec Row]]]] [text [:fn :i64 [:vec :char]]]]
+  (and (flushing/numbers-in-order? state)
+       (l/forall [run :in (:runs state)]
+         (and (flushing/whole-text? (text (:id run)) run (written (:id run)))
+              (<= 0 (:id run))
+              (< (:id run) (:next-id state))))
+       (l/pairwise? [newer older] (and (not= (:id newer) (:id older))
+                                       (pv/older-than? (pg/rows-of (written (:id older))) (pg/rows-of (written (:id newer)))))
+                    (:runs state))
+       (l/forall [run :in (:runs state)] (pos? (count (written (:id run)))))))
+
+(l/defthm files-that-count
+  "When all files are here and `keep-files!` returns, a node can open the directory: it has the
+  files that the other node told, with the same rows."
+  [[w :world] [copy Copy] [text [:fn :i64 [:vec :char]]] [state State] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [right (right-so-far? (l/deref-in w disk/disk) copy text)
+            says (tells-of? copy state)
+            good (good-files? state written text)
+            none (= (copy/next-part copy) nil)
+            back (l/returns? w (copy/keep-files! copy))]
+    (opening/left-behind? (l/deref-in (l/after w (copy/keep-files! copy)) disk/disk) (:to copy) written [state]))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have right-too := right)
+           (l/obtain [sound its-dir its-parent [before files] _] := right-too)
+           (l/have all-here := (all-parts-are-here copy state says none))
+           (l/obtain [numbers each order some-rows] := good)
+           (l/have at-most := (And/right (And/left numbers)))
+           (l/simp :only [tells-of?] :at says)
+           (l/if [taken (l/exception-is-ok (bin/encode-frame (engine/told state)))]
+             [(l/obtain [saved text-is] := (flushing/what-can-be-told state taken))
+              (l/obtain [bytes is] := (l/gave taken))
+              (l/simp [is] :at text-is)
+              (l/have as-long := (bytes/count-of-a-frame (bin/body-bytes (engine/told state)) (And/right (And/right saved))))
+              (l/obtain [e is-then stay either all] := (disk/replacing w (engine/files-path (:to copy)) (flushing/files-text state) _
+                                                                       sound files its-parent
+                                                                       (by (l/simp :only [flushing/files-text]) (l/have fits := (And/right (And/right saved))) l/omega)))
+              (l/simp [copy/keep-files! says is text-is] :at back)
+              (l/obtain [there names] := (all back))
+              (l/have after-it (= (l/after w (copy/keep-files! copy)) (l/reset-in w disk/disk e))
+                :by [(l/simp [copy/keep-files! says is text-is]) (l/exact is-then)])
+              (l/rw [after-it])
+              (l/refine [((And/left (And/right stay)) sound) (by (l/rw [(And/left stay)]) (l/exact its-dir)) (by (l/rw [(And/left stay)]) (l/exact its-parent))
+                         (Or/inl [(by (l/simp) (l/exact there)) (by (l/simp) (l/exact [saved numbers]))])
+                         (fn [other in] ?_)])
+              (l/rw [(Iff/mp List/mem-singleton in)])
+              (l/refine [(fn [run run-in] ?_) order some-rows])
+              (l/obtain [whole from-0 below] := (each run run-in))
+              (l/have here := (the-whole-file-is-here _ copy text run (written (:id run)) right whole [from-0 (by l/omega)] (all-here run run-in)))
+              (l/refine [[(text (:id run)) (names _ _ ?_ here) whole] from-0 below])
+              (l/obtain [not-files not-new] := (flushing/a-run-is-not-files (:to copy) (:id run) (by l/omega)))
+              (l/simp [not-files not-new])]
+             [(l/obtain [thrown is] := (l/failed taken))
+              (l/simp [copy/keep-files! says is] :at back)])]})
+
+;; ---------------------------------------------------------------------------
+;; The node that has the files
+;; ---------------------------------------------------------------------------
+
+(l/defschema copy/part-size [] :i64)
+(l/defschema file/read-part! [[path :string] [at :i64] [n :i64]] :string)
+(l/defschema copy/part-of! [[engine Engine] [of :string] [id :i64] [at :i64]] :string)
+
+(l/defprop has-a-file-with?
+  "Whether the file `id` counts for the engine in the directory `of`, and has `data`."
+  [[w :world] [engine Engine] [of :string] [id :i64] [data [:vec :char]]]
+  (and (= of (:dir engine))
+       (disk/on-disk? (l/deref-in w disk/disk) (engine/run-path of id) [(l/some-val data)])
+       (l/exists [run :in (:runs (l/deref-in w (:state engine)))] (= id (:id run)))))
+
+(l/deflemma a-read-gives-a-piece
+  [[w :world] [path :string] [data [:vec :char]] [at :nat] [n :nat]]
+  (l/given [has (= (disk/contents (:files (l/deref-in w disk/disk)) path) (l/some-val data))]
+    (and (= (vec (l/result w (disk/read-part path at n)))
+            (List/take (l/len (vec (l/result w (disk/read-part path at n)))) (List/drop at data)))
+         (<= (count (l/result w (disk/read-part path at n))) n)))
+  {:proof [(l/have chars (= (vec (disk/text-of data)) data) :by [(l/exact String/the-characters-it-is-made-of)])
+           (l/have piece (l/forall [m :nat]
+                           (= (vec (subs (disk/text-of data) at (+ at m)))
+                              (List/take (l/len (vec (subs (disk/text-of data) at (+ at m)))) (List/drop at data))))
+             :by [(l/intro m) (l/simp [subs chars String/the-characters-it-is-made-of])])
+           (l/have not-more (l/forall [m :nat] (<= (count (subs (disk/text-of data) at (+ at m))) m))
+             :by [(l/intro m) (l/simp [subs]) l/omega])
+           (l/simp :only [disk/read-part disk/part-of has])
+           (l/if [works (= (:works (disk/next-fate (l/deref-in w disk/disk))) true)]
+             [(l/have ends (= (l/nat (+' (l/int at) (l/int n))) (+ at n)) :by [l/omega])
+              (l/simp [works])
+              (l/rw [ends])
+              (l/exact [(piece n) (not-more n)])]
+             [(l/have ends (= (l/nat (+' (l/int at) (min (l/int n) (l/int (:amount (disk/next-fate (l/deref-in w disk/disk)))))))
+                              (+ at (min n (:amount (disk/next-fate (l/deref-in w disk/disk))))))
+                :by [l/omega])
+              (l/simp [works])
+              (l/rw [ends])
+              (l/exact [(piece _) (by (l/have at-most := (not-more (min n (:amount (disk/next-fate (l/deref-in w disk/disk)))))) l/omega)])])]})
+
+(l/defthm only-true-parts-are-sent
+  "What a node sends of a file is a piece of it, and only of one that counts at that moment.
+  Otherwise it is empty."
+  [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [of :string] [id :i64] [at :nat]]
+  (l/given [right (flushing/right? w engine written saved)
+            some (not= (l/result w (copy/part-of! engine of id at)) "")]
+    (l/exists [data [:vec :char]]
+      (and (has-a-file-with? w engine of id data)
+           (= (vec (l/result w (copy/part-of! engine of id at)))
+              (List/take (l/len (vec (l/result w (copy/part-of! engine of id at)))) (List/drop at data)))
+           (<= (count (l/result w (copy/part-of! engine of id at))) 262144))))
+  {:proof [(l/obtain [_ _ _ _ _ _ each _] := right)
+           (l/obtain [files _] := (each (l/deref-in w (:state engine)) (by (l/simp))))
+           (l/if [counts (and (= of (:dir engine)) (l/exists [run :in (:runs (l/deref-in w (:state engine)))] (= id (:id run))))]
+             [(l/have sent (= (l/result w (copy/part-of! engine of id at))
+                              (l/result w (disk/read-part (engine/run-path of id) at (l/int 262144))))
+                :by [(l/simp [copy/part-of! file/read-part! copy/part-size]) (l/simp :at counts) l/grind])
+              (l/obtain [its-dir [run in its-id]] := counts)
+              (l/obtain [[data kept _] _] := (files run in))
+              (l/rw [(<- its-id) (<- its-dir)] :at kept)
+              (l/have has := (disk/reads-what-it-has _ _ data (disk/what-is-on-the-disk-is-here _ _ _ kept)))
+              (l/rw [sent])
+              (l/exact [data [its-dir kept [run in its-id]] (a-read-gives-a-piece w _ data at 262144 has)])]
+             [(l/have nothing (= (l/result w (copy/part-of! engine of id at)) "") :by [(l/simp [copy/part-of!]) (l/simp :at counts) l/grind])
+              (l/exact (lean/absurd nothing some))])]})
+
+;; ---------------------------------------------------------------------------
+;; A whole copy
+;; ---------------------------------------------------------------------------
+
+(l/defprop empty-directory?
+  "Whether nothing is in `dir`, which exists, and nothing is on its way there."
+  [[d Disk] [dir :string]]
+  (and (= (disk/names (:files d)) [])
+       (= (disk/synced-names (:files d)) [])
+       (= (:seen d) [])
+       (= (:dir d) dir)
+       (= (durable/parent-dir (engine/files-path dir)) dir)))
+
+(l/defprop copies-on?
+  "What may happen to a copy between two messages: `p` is the world with the new directory
+  before, and `q` that after. The other node was asked at some moment up to `now`: its worlds
+  are `worlds`, and its engines `engines`, or nil when it doesn't run. Answers can come late, in
+  any order, or never."
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat] [p :world] [q :world] [copy Copy] [next Copy]]
+  (or ;; it says which files it has
+      (l/exists [t :nat e Engine]
+        (and (<= t now)
+             (= (engines t) (l/some-val e))
+             (= (l/deref-in q disk/disk) (l/deref-in p disk/disk))
+             (= next (copy/with-files copy (:dir e) (engine/told (l/deref-in (worlds t) (:state e)))))))
+      ;; it sends a part, which is written when it is what is lacking next
+      (l/exists [t :nat e Engine of :string id :i64 at :i64 bytes :string]
+        (and (<= t now)
+             (= (engines t) (l/some-val e))
+             (= bytes (l/result (worlds t) (copy/part-of! e of id at)))
+             (l/returns? p (copy/with-answer! copy of id at bytes))
+             (= (l/some-val next) (l/result p (copy/with-answer! copy of id at bytes)))
+             (= (l/deref-in q disk/disk) (l/deref-in (l/after p (copy/with-answer! copy of id at bytes)) disk/disk))))
+      ;; it is asked
+      (l/exists [at :i64]
+        (and (= (l/deref-in q disk/disk) (l/deref-in p disk/disk))
+             (= next (assoc copy :asked-at at))))))
+
+(l/defprop comes-from?
+  "Whether all that `copy` has is from the other node: each file was one that counted there in
+  the directory `:of` when it was asked, and so were the files that it told."
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat] [copy Copy] [text [:fn :i64 [:vec :char]]]]
+  (and (l/forall [id :i64]
+         (l/=> (not= (get (:have copy) id 0) 0)
+               (l/exists [t :nat e Engine]
+                 (and (<= t now) (= (engines t) (l/some-val e)) (has-a-file-with? (worlds t) e (:of copy) id (text id))))))
+       (or (= (:told copy) nil)
+           (l/exists [t :nat e Engine]
+             (and (<= t now) (= (engines t) (l/some-val e)) (= (:of copy) (:dir e))
+                  (= (:told copy) (engine/told (l/deref-in (worlds t) (:state e)))))))))
+
+(l/defprop is-right-until?
+  "Whether the engine of a node is right at each moment up to `now` at which it runs."
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat]]
+  (l/forall [t :nat e Engine]
+    (l/=> (<= t now)
+          (= (engines t) (l/some-val e))
+          (l/exists [written [:fn :i64 [:vec [:vec Row]]] saved [:vec State]] (flushing/right? (worlds t) e written saved)))))
+
+(l/defprop files-never-change-until?
+  "Whether a file that counts at two moments up to `now`, in the same directory, has the same
+  bytes at both."
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat]]
+  (l/forall [s :nat e Engine t :nat other Engine of :string id :i64 data [:vec :char] text [:vec :char]]
+    (l/=> (<= s now) (= (engines s) (l/some-val e)) (has-a-file-with? (worlds s) e of id data)
+          (<= t now) (= (engines t) (l/some-val other)) (has-a-file-with? (worlds t) other of id text)
+          (= data text))))
+
+(l/deflemma a-text-that-is-not-empty [[text :string]]
+  (l/given [some (not= text "")]
+    (< 0 (count text)))
+  {:proof [(l/if [none (= (count text) 0)]
+             [(l/simp :at none) (l/exact (lean/absurd none some))]
+             [l/omega])]})
+
+(l/deflemma a-lacking-part-is-behind-what-is-here
+  [[have [:map :i64 :i64]] [id Int] [at Int] [size Int] [part NextPart]]
+  (l/given [is (= (copy/lacking have id at size) (l/some-val part))]
+    (= (get have (:id part) 0) (:at part)))
+  {:proof [(l/if [more (< (get have id 0) (+' at size))]
+             [(l/simp [copy/lacking more] :at is)
+              (l/simp [(<- is)])]
+             [(l/simp [copy/lacking more] :at is)])]})
+
+(l/deflemma the-next-part-is-behind-what-is-here
+  [[have [:map :i64 :i64]] [entries [:vec :any]] [part NextPart]]
+  (l/given [is (= (copy/first-lacking have entries) (l/some-val part))]
+    (= (get have (:id part) 0) (:at part)))
+  {:proof [(l/simp [copy/first-lacking] :at is)
+           (l/obtain [entry _ its] := (List/the-first-comes-from-one-of-them is))
+           (l/exact (a-lacking-part-is-behind-what-is-here have _ _ _ part its))]})
+
+(l/defthm what-an-answer-does
+  "Only the part that is lacking next is written, whatever answers come, and however late."
+  [[w :world] [copy Copy] [of :string] [id :i64] [at :i64] [bytes :string] [next Copy]]
+  (l/given [is (= (l/some-val next) (l/result w (copy/with-answer! copy of id at bytes)))
+            back (l/returns? w (copy/with-answer! copy of id at bytes))]
+    (or (and (= next (assoc copy :told nil))
+             (= (l/after w (copy/with-answer! copy of id at bytes)) w))
+        (and (= (:of copy) of)
+             (= (get (:have copy) id 0) at)
+             (not= bytes "")
+             (l/returns? w (copy/write-part! copy id bytes))
+             (= next (l/result w (copy/write-part! copy id bytes)))
+             (= (l/after w (copy/with-answer! copy of id at bytes)) (l/after w (copy/write-part! copy id bytes))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [its-dir (= (:of copy) of)]
+             [(l/subst its-dir)
+              (l/if [its-part (= (copy/next-part copy) (l/some-val {:id id :at at}))]
+                [(l/have here := (the-next-part-is-behind-what-is-here (:have copy) _ {:id id :at at} its-part))
+                 (l/if [none (= bytes "")]
+                   [(l/simp [copy/with-answer! its-part none] :at is)
+                    (l/refine (Or/inl [is ?_]))
+                    (l/simp [copy/with-answer! its-part none])]
+                   [(l/if [written (l/returns? w (copy/write-part! copy id bytes))]
+                      [(l/obtain [v after-it gives _] := (l/returned written))
+                       (l/simp [copy/with-answer! its-part none gives] :at is)
+                       (l/refine (Or/inr [l/rfl here none written ?_ ?_]))
+                       [(l/simp [gives is])]
+                       [(l/simp [copy/with-answer! its-part none gives])]]
+                      [(l/obtain [thrown after-it stops] := (l/threw written))
+                       (l/simp [copy/with-answer! its-part none stops] :at back)])])]
+                [(l/simp [copy/with-answer! its-part] :at is)])]
+             [(l/simp [copy/with-answer! its-dir] :at is)])]})
+
+(l/defthm one-message-more
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat] [p :world] [q :world] [copy Copy] [next Copy]
+   [text [:fn :i64 [:vec :char]]]]
+  (l/given [is-right (is-right-until? worlds engines now)
+            same (files-never-change-until? worlds engines now)
+            right (right-so-far? (l/deref-in p disk/disk) copy text)
+            comes-from (comes-from? worlds engines now copy text)
+            on (copies-on? worlds engines now p q copy next)]
+    (l/exists [texts [:fn :i64 [:vec :char]]]
+      (and (right-so-far? (l/deref-in q disk/disk) next texts)
+           (comes-from? worlds engines now next texts)
+           (= (:to next) (:to copy)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have right-too := right)
+           (l/obtain [each told] := comes-from)
+           (l/rcases on [[t [e [before runs stays next-is]]] [t [e [of [id [range [at [at-range [bytes [before runs bytes-is back next-is after-it]]]]]]]]] [at [range [stays next-is]]]])
+           [(l/refine [text ?_ ?_ (by (l/rw [next-is]) l/rfl)])
+            [(l/obtain [sound its-dir its-parent files parts] := right)
+             (l/rw [stays next-is])
+             (l/refine [sound its-dir its-parent files ?_])
+             (l/if [same-dir (= (:dir e) (:of copy))]
+               [(l/simp :only [copy/with-files same-dir])
+                (l/exact parts)]
+               [(l/simp [copy/with-files same-dir])
+                (l/intro id least most)
+                (l/exact [0 (by (l/simp)) (Or/inl l/rfl)])])]
+            [(l/rw [next-is])
+             (l/refine [?_ (Or/inr [t e before runs l/rfl l/rfl])])
+             (l/if [same-dir (= (:dir e) (:of copy))]
+               [(l/simp :only [copy/with-files same-dir])
+                (l/exact each)]
+               [(l/simp [copy/with-files same-dir])])]]
+           [(l/rcases (what-an-answer-does p copy of id (by l/omega) at (by l/omega) bytes next next-is back) [[is stays] [of-is here some back-too is is-written]])
+            [(l/exact [text (by (l/rw [after-it stays is]) (l/exact right)) (by (l/rw [is]) (l/exact [each (Or/inl l/rfl)])) (by (l/rw [is]))])]
+            [(l/obtain [_ _ _ _ parts] := right-too)
+             (l/obtain [have have-is _] := (parts id (by l/omega)))
+             (l/have at-is (= at have) :by [l/omega])
+             (l/rw [at-is] :at bytes-is)
+             (l/rw [bytes-is] :at some)
+             (l/obtain [written [saved engine-ok]] := (is-right t e before runs))
+             (l/obtain [data has-it piece not-more] := (only-true-parts-are-sent (worlds t) e written saved of id (by l/omega) have engine-ok some))
+             (l/rw [(<- of-is)] :at has-it)
+             (l/rw [(<- bytes-is)] :at [some piece not-more])
+             (l/have its-text (l/=> (not= have 0) (= (text id) data))
+               :by [(l/intro something)
+                    (l/obtain [s other before-too runs-too had-it] := (each id (by l/omega) (by (l/rw [have-is]) l/omega)))
+                    (l/exact (same s other t e (:of copy) id (by l/omega) (text id) data before-too runs-too had-it before runs has-it))])
+             (l/have right-now := (a-part-more p copy text id (by l/omega) _ have data right have-is its-text piece (a-text-that-is-not-empty _ some) (by l/omega) back-too))
+             (l/have has-then := (what-a-copy-has-then p copy id (by l/omega) _ back-too))
+             (l/refine [(with-text text id data) (by (l/rw [after-it is-written is]) (l/exact right-now)) ?_ (by (l/rw [is has-then]))])
+             (l/rw [is has-then])
+             (l/refine [(fn [other in-range has-some] ?_) told])
+             (l/if [this-one (= other id)]
+               [(l/subst this-one)
+                (l/refine [t e before runs ?_])
+                (l/simp [with-text])
+                (l/exact has-it)]
+               [(l/simp [l/get-after-assoc this-one] :at has-some)
+                (l/obtain [s earlier before-too runs-too had-it] := (each other in-range has-some))
+                (l/simp [with-text this-one])
+                (l/exact [s before-too earlier runs-too had-it])])]]
+           [(l/exact [text (by (l/rw [stays next-is]) (l/exact right)) (by (l/rw [next-is]) (l/exact [each told])) (by (l/rw [next-is]))])]]})
+
+(l/deflemma after-each-message
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat]
+   [places [:fn :nat :world]] [copies [:fn :nat Copy]] [to :string] [n :nat]]
+  (l/given [is-right (is-right-until? worlds engines now)
+            same (files-never-change-until? worlds engines now)
+            empty (empty-directory? (l/deref-in (places 0) disk/disk) to)
+            its-dir (= (:to (copies 0)) to)
+            nothing (empty? (:have (copies 0)))
+            untold (= (:told (copies 0)) nil)
+            on (l/forall [j :nat] (l/=> (< j n) (copies-on? worlds engines now (places j) (places (+ j 1)) (copies j) (copies (+ j 1)))))]
+    (l/exists [text [:fn :i64 [:vec :char]]]
+      (and (right-so-far? (l/deref-in (places n) disk/disk) (copies n) text)
+           (comes-from? worlds engines now (copies n) text)
+           (= (:to (copies n)) to))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/induction n :ih ih
+             0 [(l/simp :at nothing)
+                (l/obtain [no-names none-synced none-seen dir-is parent-is] := empty)
+                (l/obtain [[sound _ _ files _] _] := (history/a-new-directory _ to (fn [_] []) [no-names none-synced none-seen] dir-is parent-is))
+                (l/refine [(fn [_] []) [sound (by (l/rw [its-dir dir-is])) (by (l/rw [its-dir dir-is]) (l/exact parent-is)) ?_ ?_] [?_ (Or/inl untold)] its-dir])
+                [(l/rw [its-dir])
+                 (l/rcases files [[kept _] [_ kept]])
+                 [(l/exact [_ kept])]
+                 [(l/exact [_ kept])]]
+                [(l/intro id range)
+                 (l/exact [0 (by (l/simp [nothing])) (Or/inl l/rfl)])]
+                [(l/intro id range some)
+                 (l/simp [nothing] :at some)]]
+             (inc k) [(l/obtain [text right comes-from dir-is] := (ih (fn [j before] (on j (by l/omega)))))
+                      (l/obtain [texts right-now come-from dir-stays] := (one-message-more worlds engines now _ _ _ _ text is-right same right comes-from (on k (by l/omega))))
+                      (l/exact [texts right-now come-from (by (l/rw [dir-stays]) (l/exact dir-is))])])]})
+
+(l/defprop copied?
+  "Whether `v` has, in the directory `to`, a finished copy of the files of the other node. It
+  began with an empty directory, went on for some messages, and wrote what counts at the end."
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat] [v :world] [to :string]]
+  (l/exists [places [:fn :nat :world] copies [:fn :nat Copy] n :nat]
+    (and (empty-directory? (l/deref-in (places 0) disk/disk) to)
+         (= (:to (copies 0)) to)
+         (empty? (:have (copies 0)))
+         (= (:told (copies 0)) nil)
+         (l/forall [j :nat] (l/=> (< j n) (copies-on? worlds engines now (places j) (places (+ j 1)) (copies j) (copies (+ j 1)))))
+         (not= (:told (copies n)) nil)
+         (= (copy/next-part (copies n)) nil)
+         (l/returns? (places n) (copy/keep-files! (copies n)))
+         (= (l/deref-in v disk/disk) (l/deref-in (l/after (places n) (copy/keep-files! (copies n))) disk/disk)))))
+
+(l/deflemma what-was-told-is-here
+  "When nothing is lacking, what is here are the files that the other node told, whenever each
+  part was read."
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat] [copy Copy] [text [:fn :i64 [:vec :char]]]
+   [t :nat] [e Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
+  (l/given [same (files-never-change-until? worlds engines now)
+            before (<= t now)
+            runs (= (engines t) (l/some-val e))
+            engine-ok (flushing/right? (worlds t) e written saved)
+            its-dir (= (:of copy) (:dir e))
+            says (tells-of? copy (l/deref-in (worlds t) (:state e)))
+            none (= (copy/next-part copy) nil)
+            each (l/forall [id :i64]
+                   (l/=> (not= (get (:have copy) id 0) 0)
+                         (l/exists [s :nat other Engine]
+                           (and (<= s now) (= (engines s) (l/some-val other)) (has-a-file-with? (worlds s) other (:of copy) id (text id))))))]
+    (good-files? (l/deref-in (worlds t) (:state e)) written text))
+  {:proof [(l/obtain [_ _ _ _ _ _ on-disk numbers _] := engine-ok)
+           (l/obtain [files order some-rows] := (on-disk (l/deref-in (worlds t) (:state e)) (by (l/simp))))
+           (l/have all-here := (all-parts-are-here copy _ says none))
+           (l/have at-most := (And/right (And/left numbers)))
+           (l/refine [numbers (fn [run in] ?_) order some-rows])
+           (l/obtain [[data kept whole] from-0 below] := (files run in))
+           (l/obtain [not-empty length] := (a-file-has-bytes _ run _ whole))
+           (l/have here := (all-here run in))
+           (l/obtain [s other before-too runs-too had-it] := (each (:id run) (by l/omega) (by l/omega)))
+           (l/have is-that := (same t e s other (:of copy) (:id run) (by l/omega) data (text (:id run)) before runs
+                                    [its-dir (by (l/rw [its-dir]) (l/exact kept)) [run in l/rfl]] before-too runs-too had-it))
+           (l/rw [(<- is-that)])
+           (l/exact [whole from-0 below])]})
+
+(l/defthm a-copy-has-what-the-other-node-had
+  "A finished copy is what the other node would have left behind at some moment: a node can open
+  the directory, and has the same rows in files as the other one had."
+  [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat] [v :world] [to :string]]
+  (l/given [is-right (is-right-until? worlds engines now)
+            same (files-never-change-until? worlds engines now)
+            done (copied? worlds engines now v to)]
+    (l/exists [t :nat e Engine]
+      (and (<= t now)
+           (= (engines t) (l/some-val e))
+           (l/forall [written [:fn :i64 [:vec [:vec Row]]] saved [:vec State]]
+             (l/=> (flushing/right? (worlds t) e written saved)
+                   (opening/left-behind? (l/deref-in v disk/disk) to written [(l/deref-in (worlds t) (:state e))]))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [places copies n empty its-dir nothing untold on tells none back after-it] := done)
+           (l/obtain [text right [each told] dir-is] := (after-each-message worlds engines now places copies to n is-right same empty its-dir nothing untold on))
+           (l/rcases told [nil-told [t [e [before runs of-is told-is]]]])
+           [(l/exact (lean/absurd nil-told tells))]
+           [(l/refine [t e before runs (fn [written saved engine-ok] ?_)])
+            (l/have good := (what-was-told-is-here worlds engines now (copies n) text t e written saved same before runs engine-ok of-is told-is none each))
+            (l/have there := (files-that-count (places n) (copies n) text _ written right told-is good none back))
+            (l/rw [after-it (<- dir-is)])
+            (l/exact there)]]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that the theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant a-part-takes-the-place-of-the-one-before
+  "Of each file only the last part is there."
+  copy/write-part!
+  {(pos? have) false}
+  {:noticed-by [a-part-more]})
+
+(l/defmutant the-index-is-not-asked-for
+  "The file ends where its index should be, and no process can open it."
+  copy/lacking
+  {(+' at size) at}
+  {:noticed-by [all-parts-are-here]})
+
+(l/defmutant parts-of-another-directory-are-kept
+  "The other node copied, too, and has other files with the same numbers now."
+  copy/with-files
+  {(if (= of (:of copy)) (:have copy) {}) (:have copy)}
+  {:noticed-by [one-message-more]})
+
+(l/defmutant late-answers-are-written
+  "One that came twice is in the file twice."
+  copy/with-answer!
+  {(not= (next-part copy) {:id id :at at}) (nil? (next-part copy))}
+  {:noticed-by [what-an-answer-does]})
+
+(l/defmutant any-file-is-sent
+  "Also one that was written in part, or that isn't one of those that count."
+  copy/part-of!
+  {(some (fn [run] (= id (:id run))) (:runs (deref (:state engine)))) true}
+  {:noticed-by [only-true-parts-are-sent]})
