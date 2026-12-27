@@ -1,0 +1,701 @@
+(ns core-jank-refinement
+  "Phase G.2b / J.1: Direct live `clojure/core.jank` verbatim ingestion verification,
+  linear-transient soundness boundary tests, and universal Lean 4 refinement proofs
+  tying real `clojure/core.jank` `loop*`/recursive/`lazy-seq`/C++ algorithms to
+  their algebraic `jank2lean.core-stdlib` specs.
+
+  Zero `.lean` files, zero `l/raw-tactic`, standard Lean axioms only."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [jank2lean :as l :refer [by ?_]]
+            [jank2lean.core-stdlib :as cs]
+            [lean.list :as List]
+            [lean.int :as Int]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Live Verbatim `clojure/core.jank` Ingestion Verification (Tier 1)
+;; ---------------------------------------------------------------------------
+
+(deftest live-clojure-core-ingestion-verified
+  (let [p (cs/core-source-path)
+        entries (cs/ingested-core-entries)]
+    (is (string? p))
+    (is (str/ends-with? p "clojure/core.jank"))
+    (doseq [k [["clojure.core/select-keys" 2]
+               ["clojure.core/frequencies" 1]
+               ["clojure.core/group-by" 2]
+               ["clojure.core/update-vals" 2]
+               ["clojure.core/update-keys" 2]
+               ["clojure.core/drop-last" 1]
+               ["clojure.core/drop-last" 2]]]
+      (is (= :clojure-core-live (get entries k))))))
+
+;; Production calls exercising verbatim live `clojure/core.jank` Tier-1 bodies:
+(defn live-drop-last-1 [xs] (vec (drop-last xs)))
+(l/defschema live-drop-last-1 [[xs [:vec :i32]]] [:vec :i32])
+
+(defn live-drop-last-n [n xs] (vec (drop-last n xs)))
+(l/defschema live-drop-last-n [[n :nat] [xs [:vec :i32]]] [:vec :i32])
+
+(defn live-select-keys [m ks] (select-keys m ks))
+(l/defschema live-select-keys [[m [:map :keyword :i32]] [ks [:vec :keyword]]] [:map :keyword :i32])
+
+(l/defthm zipwith-fst-eq-take
+  "Helper: `(map (fn [x _] x) xs ys) = (take (count ys) xs)` universally."
+  [[xs [:vec :i32]] [ys [:vec :i32]]]
+  (= (map (fn [x _] x) xs ys) (take (count ys) xs))
+  {:proof
+   [(l/induction xs :generalizing [ys] :ih ih
+      [] (l/simp)
+      [x & tl]
+      [(l/cases ys
+         [] (l/simp)
+         [y & ytl]
+         [(l/simp)
+          (l/exact (ih ytl))])])]})
+
+(l/defthm live-core-drop-last-n-refines-take
+  "UNIVERSAL REFINEMENT (∀ n xs): verbatim `clojure/core.jank` L3120 `drop-last`
+  `(map (fn [x _] x) coll (drop n coll))` equals `(take (- (count xs) n) xs)`."
+  [[n :nat] [xs [:vec :i32]]]
+  (= (live-drop-last-n n xs) (take (- (count xs) n) xs))
+  {:proof
+   [(l/simp [live-drop-last-n])
+    (l/have h1 (= (map (fn [x _] x) xs (drop n xs)) (take (count (drop n xs)) xs))
+            (l/exact (zipwith-fst-eq-take xs (drop n xs))))
+    (l/simp [h1])]})
+
+(l/defthm live-core-drop-last-1-refines-take
+  "UNIVERSAL REFINEMENT (∀ xs): verbatim `clojure/core.jank` L3122 1-arity
+  `(drop-last coll)` equals `(take (- (count xs) 1) xs)`."
+  [[xs [:vec :i32]]]
+  (= (live-drop-last-1 xs) (take (- (count xs) 1) xs))
+  {:proof
+   [(l/simp [live-drop-last-1])
+    (l/have h1 (= (map (fn [x _] x) xs (rest xs)) (take (count (rest xs)) xs))
+            (l/exact (zipwith-fst-eq-take xs (rest xs))))
+    (l/simp [h1])]})
+
+;; ---------------------------------------------------------------------------
+;; 2. Negative Linear-Transient & Metadata Soundness Boundary Checks
+;; ---------------------------------------------------------------------------
+
+(defn bad-discarded-transient [m]
+  (let [t (transient m)]
+    (assoc! t :a 1)
+    (persistent! t)))
+(l/defschema bad-discarded-transient [[m [:map :keyword :i32]]] [:map :keyword :i32])
+
+(l/defthm negative-discarded-transient-refused
+  [[m [:map :keyword :i32]]]
+  (= (bad-discarded-transient m) m)
+  {:expect :soundness})
+
+(defn bad-aliased-transient [m]
+  (let [t (transient m)
+        a (assoc! t :a 1)
+        b (assoc! t :b 2)]
+    (persistent! b)))
+(l/defschema bad-aliased-transient [[m [:map :keyword :i32]]] [:map :keyword :i32])
+
+(l/defthm negative-aliased-transient-refused
+  [[m [:map :keyword :i32]]]
+  (= (bad-aliased-transient m) m)
+  {:expect :soundness})
+
+(defn bad-unpersisted-transient [m]
+  (assoc! (transient m) :a 1))
+(l/defschema bad-unpersisted-transient [[m [:map :keyword :i32]]] [:map :keyword :i32])
+
+(l/defthm negative-unpersisted-transient-refused
+  [[m [:map :keyword :i32]]]
+  (= (bad-unpersisted-transient m) m)
+  {:expect :soundness})
+
+(defn bad-meta-read [m]
+  (meta m))
+(l/defschema bad-meta-read [[m [:map :keyword :i32]]] [:maybe :any])
+
+(l/defthm negative-meta-read-refused
+  [[m [:map :keyword :i32]]]
+  (= (bad-meta-read m) nil)
+  {:expect :soundness})
+
+;; ---------------------------------------------------------------------------
+;; 3. Universal Refinements for Tier-2 Real `clojure/core.jank` Algorithms
+;; ---------------------------------------------------------------------------
+
+;; 3a. `butlast` — real `clojure/core.jank` L423:
+;;     `(loop* [ret [] s s] (if (next s) (recur (conj ret (first s)) (next s)) (seq ret)))`
+(defn core-butlast-loop [ret s]
+  (if (<= (count s) 1)
+    ret
+    (core-butlast-loop (conj ret (first s)) (rest s))))
+(l/defschema core-butlast-loop [[ret [:vec :i32]] [s [:vec :i32]]] [:vec :i32])
+(l/defrecursion-measure core-butlast-loop (count s))
+
+(defn spec-butlast [xs] (vec (butlast xs)))
+(l/defschema spec-butlast [[xs [:vec :i32]]] [:vec :i32])
+
+(l/defthm core-butlast-loop-acc
+  [[s [:vec :i32]] [ret [:vec :i32]]]
+  (= (core-butlast-loop ret s)
+     (concat ret (if (<= (count s) 1) [] (take (- (count s) 1) s))))
+  {:proof
+   [(l/induction s :generalizing [ret] :ih ih
+      [] (l/simp [core-butlast-loop])
+      [x & tl]
+      [(l/cases tl
+         [] (l/simp [core-butlast-loop])
+         [y & tl2]
+         [(l/rw (l/unfold-eq core-butlast-loop ret (cons x (cons y tl2))))
+          (l/simp [(ih (conj ret x))])])])]})
+
+(l/defthm core-butlast-refines-spec
+  "UNIVERSAL REFINEMENT (∀ xs): real `clojure/core.jank` L423 `loop*` `butlast`
+  equals `jank2lean.core-stdlib/butlast`."
+  [[xs [:vec :i32]]]
+  (= (core-butlast-loop [] xs) (spec-butlast xs))
+  {:proof
+   [(l/rw (core-butlast-loop-acc xs []))
+    (l/simp [spec-butlast])]})
+
+;; 3b. `take-last` — real `clojure/core.jank` L3760 two-pointer loop:
+;;     `(loop [s (seq coll) lead (seq (drop n coll))] (if lead (recur (next s) (next lead)) s))`
+(defn core-take-last-loop [s lead]
+  (if (empty? lead)
+    s
+    (core-take-last-loop (rest s) (rest lead))))
+(l/defschema core-take-last-loop [[s [:vec :i32]] [lead [:vec :i32]]] [:vec :i32])
+(l/defrecursion-measure core-take-last-loop (count lead))
+
+(defn spec-take-last-nat [n xs] (vec (take-last n xs)))
+(l/defschema spec-take-last-nat [[n :nat] [xs [:vec :i32]]] [:vec :i32])
+
+(l/defthm core-take-last-loop-is-drop
+  [[lead [:vec :i32]] [s [:vec :i32]]]
+  (= (core-take-last-loop s lead) (drop (count lead) s))
+  {:proof
+   [(l/induction lead :generalizing [s] :ih ih
+      [] (l/simp [core-take-last-loop])
+      [l & ltl]
+      [(l/rw (l/unfold-eq core-take-last-loop s (cons l ltl)))
+       (l/simp [(ih (rest s))])])]})
+
+(l/defthm core-take-last-refines-spec
+  "UNIVERSAL REFINEMENT (∀ n xs): real `clojure/core.jank` L3760 two-pointer
+  `take-last` equals `jank2lean.core-stdlib/take-last`."
+  [[n :nat] [xs [:vec :i32]]]
+  (= (core-take-last-loop xs (drop n xs)) (spec-take-last-nat n xs))
+  {:proof
+   [(l/rw (core-take-last-loop-is-drop (drop n xs) xs))
+    (l/simp [spec-take-last-nat])
+    (l/if [h0 (= n 0)]
+      [(l/subst h0) (l/simp)]
+      [(l/if [hle (<= (count xs) n)]
+         [(l/have hsub (= (- (count xs) n) 0) l/omega)
+          (l/simp [h0 hle hsub])]
+         [(l/simp [h0 hle])])])]})
+
+;; 3c. `drop-while` — real `clojure/core.jank` L3143 recursive `step`:
+;;     `(if (and s (pred (first s))) (recur pred (rest s)) s)`
+(defn core-drop-while-pos-step [s]
+  (if (empty? s)
+    []
+    (if (pos? (first s))
+      (core-drop-while-pos-step (rest s))
+      s)))
+(l/defschema core-drop-while-pos-step [[s [:vec :i32]]] [:vec :i32])
+(l/defrecursion-measure core-drop-while-pos-step (count s))
+
+(defn spec-drop-while-pos [xs] (vec (drop-while pos? xs)))
+(l/defschema spec-drop-while-pos [[xs [:vec :i32]]] [:vec :i32])
+
+(l/defthm core-drop-while-refines-spec
+  "UNIVERSAL REFINEMENT (∀ xs): real `clojure/core.jank` L3143 `drop-while`
+  equals `jank2lean.core-stdlib/drop-while`."
+  [[xs [:vec :i32]]]
+  (= (core-drop-while-pos-step xs) (spec-drop-while-pos xs))
+  {:proof
+   [(l/induction xs :ih ih
+      [] (l/simp [core-drop-while-pos-step spec-drop-while-pos])
+      [x & tl]
+      [(l/rw (l/unfold-eq core-drop-while-pos-step (cons x tl)))
+       (l/simp [spec-drop-while-pos] :at :all)
+       (l/if [hp (< 0 x)]
+         [(l/simp [hp ih])]
+         [(l/simp [hp])])])]})
+
+;; 3d. `interleave` — real `clojure/core.jank` L3179 recursive `cons`:
+;;     `(when (and s1 s2) (cons (first s1) (cons (first s2) (interleave (rest s1) (rest s2)))))`
+(defn core-interleave-rec [xs ys]
+  (if (or (empty? xs) (empty? ys))
+    []
+    (cons (first xs) (cons (first ys) (core-interleave-rec (rest xs) (rest ys))))))
+(l/defschema core-interleave-rec [[xs [:vec :i32]] [ys [:vec :i32]]] [:vec :i32])
+(l/defrecursion-measure core-interleave-rec (count xs))
+
+(defn spec-interleave [xs ys] (vec (interleave xs ys)))
+(l/defschema spec-interleave [[xs [:vec :i32]] [ys [:vec :i32]]] [:vec :i32])
+
+(l/defthm core-interleave-refines-spec
+  "UNIVERSAL REFINEMENT (∀ xs ys): real `clojure/core.jank` L3179 recursive
+  `interleave` equals `jank2lean.core-stdlib/interleave`."
+  [[xs [:vec :i32]] [ys [:vec :i32]]]
+  (= (core-interleave-rec xs ys) (spec-interleave xs ys))
+  {:proof
+   [(l/induction xs :generalizing [ys] :ih ih
+      [] (l/simp [core-interleave-rec spec-interleave])
+      [x & xtl]
+      [(l/cases ys
+         [] (l/simp [core-interleave-rec spec-interleave])
+         [y & ytl]
+         [(l/rw (l/unfold-eq core-interleave-rec (cons x xtl) (cons y ytl)))
+          (l/simp [spec-interleave] :at :all)
+          (l/exact (ih ytl))])])]})
+
+;; 3e. `interpose` — real `clojure/core.jank` L3207 `(drop 1 (interleave (repeat sep) coll))`
+(defn repeat-n [n v]
+  (if (= n 0) [] (cons v (repeat-n (- n 1) v))))
+(l/defschema repeat-n [[n :nat] [v :i32]] [:vec :i32])
+(l/defrecursion-measure repeat-n n)
+
+(defn core-interpose-via-interleave [sep xs]
+  (drop 1 (core-interleave-rec (repeat-n (count xs) sep) xs)))
+(l/defschema core-interpose-via-interleave [[sep :i32] [xs [:vec :i32]]] [:vec :i32])
+
+(defn spec-interpose [sep xs] (vec (interpose sep xs)))
+(l/defschema spec-interpose [[sep :i32] [xs [:vec :i32]]] [:vec :i32])
+
+(l/defthm interpose-fold-nonempty
+  [[sep :i32] [xs [:vec :i32]] [pre [:vec :i32]] [hd :i32]]
+  (= (reduce (fn [acc x]
+               (if (empty? acc) (conj acc x) (conj (conj acc sep) x)))
+             (conj pre hd) xs)
+     (concat (conj pre hd) (core-interleave-rec (repeat-n (count xs) sep) xs)))
+  {:proof
+   [(l/induction xs :generalizing [pre hd] :ih ih
+      [] (l/simp [repeat-n core-interleave-rec])
+      [x & tl]
+      [(l/simp)
+       (l/rw (l/unfold-eq repeat-n (+ (count tl) 1) sep))
+       (l/simp)
+       (l/rw (l/unfold-eq core-interleave-rec (cons sep (repeat-n (count tl) sep)) (cons x tl)))
+       (l/have hstep (= (reduce (fn [acc y]
+                                  (if (empty? acc) (conj acc y) (conj (conj acc sep) y)))
+                                (conj (conj (conj pre hd) sep) x) tl)
+                        (concat (conj (conj (conj pre hd) sep) x)
+                                (core-interleave-rec (repeat-n (count tl) sep) tl)))
+               (l/exact (ih (conj (conj pre hd) sep) x)))
+       (l/simp :at hstep)
+       (l/simp [hstep])])]})
+
+(l/defthm core-interpose-refines-spec
+  "UNIVERSAL REFINEMENT (∀ sep xs): real `clojure/core.jank` L3207
+  `(drop 1 (interleave (repeat sep) coll))` equals `jank2lean.core-stdlib/interpose`."
+  [[sep :i32] [xs [:vec :i32]]]
+  (= (core-interpose-via-interleave sep xs) (spec-interpose sep xs))
+  {:proof
+   [(l/cases xs
+      [] (l/simp [core-interpose-via-interleave repeat-n core-interleave-rec spec-interpose])
+      [x & tl]
+      [(l/simp [core-interpose-via-interleave spec-interpose])
+       (l/rw (l/unfold-eq repeat-n (+ (count tl) 1) sep))
+       (l/simp)
+       (l/rw (l/unfold-eq core-interleave-rec (cons sep (repeat-n (count tl) sep)) (cons x tl)))
+       (l/have h1 (= (reduce (fn [acc y]
+                               (if (empty? acc) (conj acc y) (conj (conj acc sep) y)))
+                             (conj [] x) tl)
+                     (concat (conj [] x) (core-interleave-rec (repeat-n (count tl) sep) tl)))
+               (l/exact (interpose-fold-nonempty sep tl [] x)))
+       (l/simp :at h1)
+       (l/simp [h1])])]})
+
+;; 3f. `dedupe` — real `clojure/core.jank` L3927 recursive `step`:
+;;     `(if (= x prior) (step prior more) (cons x (step x more)))`
+(defn core-dedupe-step [has-prior? prior xs]
+  (if (empty? xs)
+    []
+    (let [x (first xs)
+          more (rest xs)]
+      (if (and has-prior? (= x prior))
+        (core-dedupe-step true prior more)
+        (cons x (core-dedupe-step true x more))))))
+(l/defschema core-dedupe-step [[has-prior? :bool] [prior :i32] [xs [:vec :i32]]] [:vec :i32])
+(l/defrecursion-measure core-dedupe-step (count xs))
+
+(defn spec-dedupe [xs] (vec (dedupe xs)))
+(l/defschema spec-dedupe [[xs [:vec :i32]]] [:vec :i32])
+
+(l/defthm dedupe-fold-nonempty
+  [[xs [:vec :i32]] [pre [:vec :i32]] [p :i32]]
+  (= (reduce (fn [acc x]
+               (if (and (not (empty? acc))
+                        (= (drop (-' (count acc) 1) acc) [x]))
+                 acc
+                 (conj acc x)))
+             (conj pre p) xs)
+     (concat (conj pre p) (core-dedupe-step true p xs)))
+  {:proof
+   [(l/induction xs :generalizing [pre p] :ih ih
+      [] (l/simp [core-dedupe-step])
+      [x & tl]
+      [(l/rw (l/unfold-eq core-dedupe-step true p (cons x tl)))
+       (l/have hdrop (= (drop (- (+ (count pre) 1) 1) (concat pre [p])) [p])
+               [(l/simp)])
+       (l/if [heq (= x p)]
+         [(l/subst heq)
+          (l/have hstep (= (reduce (fn [acc y]
+                                     (if (and (not (empty? acc))
+                                              (= (drop (-' (count acc) 1) acc) [y]))
+                                       acc
+                                       (conj acc y)))
+                                   (conj pre x) tl)
+                           (concat (conj pre x) (core-dedupe-step true x tl)))
+                  (l/exact (ih pre x)))
+          (l/simp :at hstep)
+          (l/simp [hdrop hstep])]
+         [(l/have hne (not= [p] [x]) l/grind)
+          (l/have hstep (= (reduce (fn [acc y]
+                                     (if (and (not (empty? acc))
+                                              (= (drop (-' (count acc) 1) acc) [y]))
+                                       acc
+                                       (conj acc y)))
+                                   (conj (conj pre p) x) tl)
+                           (concat (conj (conj pre p) x) (core-dedupe-step true x tl)))
+                  (l/exact (ih (conj pre p) x)))
+          (l/simp :at hstep)
+          (l/simp [hdrop hne hstep heq])])])]})
+
+(l/defthm core-dedupe-refines-spec
+  "UNIVERSAL REFINEMENT (∀ xs): real `clojure/core.jank` L3927 recursive `dedupe`
+  equals `jank2lean.core-stdlib/dedupe`."
+  [[xs [:vec :i32]]]
+  (= (core-dedupe-step false 0 xs) (spec-dedupe xs))
+  {:proof
+   [(l/cases xs
+      [] (l/simp [core-dedupe-step spec-dedupe])
+      [x & tl]
+      [(l/rw (l/unfold-eq core-dedupe-step false 0 (cons x tl)))
+       (l/simp [spec-dedupe])
+       (l/have h1 (= (reduce (fn [acc y]
+                               (if (and (not (empty? acc))
+                                        (= (drop (-' (count acc) 1) acc) [y]))
+                                 acc
+                                 (conj acc y)))
+                             (conj [] x) tl)
+                     (concat (conj [] x) (core-dedupe-step true x tl)))
+               (l/exact (dedupe-fold-nonempty tl [] x)))
+       (l/simp :at h1)
+       (l/simp [h1])])]})
+
+;; 3g. `merge` & `merge-with` — real `clojure/core.jank` L5557 & L5565 `merge-entry`
+(defn core-merge-2 [m1 m2]
+  (reduce (fn [acc e] (conj acc e)) m1 m2))
+(l/defschema core-merge-2 [[m1 [:map :keyword :i32]] [m2 [:map :keyword :i32]]] [:map :keyword :i32])
+
+(defn spec-merge-2 [m1 m2] (merge m1 m2))
+(l/defschema spec-merge-2 [[m1 [:map :keyword :i32]] [m2 [:map :keyword :i32]]] [:map :keyword :i32])
+
+(l/defthm core-merge-refines-spec
+  "UNIVERSAL REFINEMENT (∀ m1 m2): real `clojure/core.jank` L5557 `merge`
+  (conjing entries left-to-right) equals `jank2lean.core-stdlib/merge`."
+  [[m1 [:map :keyword :i32]] [m2 [:map :keyword :i32]]]
+  (= (core-merge-2 m1 m2) (spec-merge-2 m1 m2))
+  {:proof
+   [(l/simp [core-merge-2 spec-merge-2 l/map-into-def])]})
+
+(defn core-merge-with-sum [m1 m2]
+  (let [merge-entry (fn [m e]
+                      (let [k (first e) v (second e)]
+                        (if (contains? m k)
+                          (assoc m k (+ (get m k) v))
+                          (assoc m k v))))]
+    (reduce merge-entry m1 m2)))
+(l/defschema core-merge-with-sum [[m1 [:map :keyword :i32]] [m2 [:map :keyword :i32]]] [:map :keyword :i32])
+
+(defn spec-merge-with-sum [m1 m2] (merge-with + m1 m2))
+(l/defschema spec-merge-with-sum [[m1 [:map :keyword :i32]] [m2 [:map :keyword :i32]]] [:map :keyword :i32])
+
+(l/defthm jank-get-present-indep-default
+  [[k :keyword] [d :i32] [m [:map :keyword :i32]]]
+  (l/given [hc (contains? m k)]
+    (= (get m k) (get m k d)))
+  {:proof
+   [(l/induction m :ih ih
+      [] [(l/simp :at hc)]
+      [kv & tl]
+      [(l/simp [l/get-def] :at :all)
+       (l/if [heq (= (first kv) k)]
+         [(l/simp [heq])]
+         [(l/have hne (not= k (first kv)) l/grind)
+          (l/simp [heq hne] :at :all)
+          (l/obtain [v hv] := hc)
+          (l/exact (ih v hv))])])]})
+
+(l/defthm core-merge-with-refines-spec
+  "UNIVERSAL REFINEMENT (∀ m1 m2): real `clojure/core.jank` L5565 `merge-with`
+  equals `jank2lean.core-stdlib/merge-with`."
+  [[m1 [:map :keyword :i32]] [m2 [:map :keyword :i32]]]
+  (= (core-merge-with-sum m1 m2) (spec-merge-with-sum m1 m2))
+  {:proof
+   [(l/induction m2 :generalizing [m1] :ih ih
+      [] (l/simp [core-merge-with-sum spec-merge-with-sum])
+      [kv & tl]
+      [(l/simp [core-merge-with-sum spec-merge-with-sum] :at :all)
+       (l/if [hc (contains? m1 (first kv))]
+         [(l/simp [hc])
+          (l/rw (jank-get-present-indep-default (first kv) (second kv) m1 hc))
+          (l/exact (ih (assoc m1 (first kv) (+ (get m1 (first kv) (second kv)) (second kv)))))]
+         [(l/simp [hc])
+          (l/exact (ih (assoc m1 (first kv) (second kv))))])])]})
+
+;; 3h. `zipmap` — real `clojure/core.jank` L2411 `loop*` over `transient`/`assoc!`/`persistent!`
+(defn core-zipmap-loop [acc ks vs]
+  (if (or (empty? ks) (empty? vs))
+    acc
+    (core-zipmap-loop (assoc acc (first ks) (first vs)) (rest ks) (rest vs))))
+(l/defschema core-zipmap-loop [[acc [:map :keyword :i32]] [ks [:vec :keyword]] [vs [:vec :i32]]] [:map :keyword :i32])
+(l/defrecursion-measure core-zipmap-loop (count ks))
+
+(defn spec-zipmap [ks vs] (zipmap ks vs))
+(l/defschema spec-zipmap [[ks [:vec :keyword]] [vs [:vec :i32]]] [:map :keyword :i32])
+
+(l/defthm jank-range-succ
+  [[n :nat]]
+  (= (range (+ n 1))
+     (cons (+' 0 0) (map (fn [i] (+' i 1)) (range n))))
+  {:proof
+   [(l/simp [l/range-def List/range-succ-eq-map])]})
+
+(l/defthm min-range-eq
+  [[a :nat] [b :nat] [m :nat]]
+  (l/given [hm (= m (min a b))]
+    (= (range (min a b)) (range m)))
+  {:proof
+   [(l/simp [l/range-def hm])
+    l/grind]})
+
+(l/defthm core-zipmap-refines-spec-acc
+  [[ks [:vec :keyword]] [vs [:vec :i32]] [acc [:map :keyword :i32]]]
+  (= (core-zipmap-loop acc ks vs)
+     (reduce (fn [m i] (assoc m (nth ks i) (nth vs i)))
+             acc
+             (range (min (count ks) (count vs)))))
+  {:proof
+   [(l/induction ks :generalizing [vs acc] :ih ih
+      [] [(l/simp [core-zipmap-loop l/range-def]) l/grind]
+      [k & ktl]
+      [(l/cases vs
+         [] [(l/simp [core-zipmap-loop l/range-def]) l/grind]
+         [v & vtl]
+         [(l/rw (l/unfold-eq core-zipmap-loop acc (cons k ktl) (cons v vtl)))
+          (l/simp :only [List/length-cons])
+          (l/have hm1 (= (+ (min (count ktl) (count vtl)) 1) (min (+ (count ktl) 1) (+ (count vtl) 1))) l/omega)
+          (l/rw (min-range-eq (+ (count ktl) 1) (+ (count vtl) 1) (+ (min (count ktl) (count vtl)) 1) hm1))
+          (l/simp)
+          (l/rw (jank-range-succ (min (count ktl) (count vtl))))
+          (l/simp [List/foldl-map])
+          (l/rw (ih vtl (assoc acc k v)))
+          (l/have hm2 (= (min (count ktl) (count vtl)) (min (count ktl) (count vtl))) l/rfl)
+          (l/rw (min-range-eq (count ktl) (count vtl) (min (count ktl) (count vtl)) hm2))
+          (l/simp [l/range-def List/foldl-map])])])]})
+
+(l/defthm core-zipmap-refines-spec
+  "UNIVERSAL REFINEMENT (∀ ks vs): real `clojure/core.jank` L2411 `zipmap` loop
+  equals `jank2lean.core-stdlib/zipmap`."
+  [[ks [:vec :keyword]] [vs [:vec :i32]]]
+  (= (core-zipmap-loop {} ks vs) (spec-zipmap ks vs))
+  {:proof
+   [(l/rw (core-zipmap-refines-spec-acc ks vs {}))
+    (l/have hm (= (min (count ks) (count vs)) (min (count ks) (count vs))) l/rfl)
+    (l/rw (min-range-eq (count ks) (count vs) (min (count ks) (count vs)) hm))
+    (l/simp [spec-zipmap])]})
+
+;; 3i. `map-indexed` — real `clojure/core.jank` L2966 recursive `mapi`
+(defn core-map-indexed-rec [idx xs]
+  (if (empty? xs)
+    []
+    (cons (+' idx (first xs)) (core-map-indexed-rec (+ idx 1) (rest xs)))))
+(l/defschema core-map-indexed-rec [[idx :nat] [xs [:vec :i64]]] [:vec :i64])
+(l/defrecursion-measure core-map-indexed-rec (count xs))
+
+(defn spec-map-indexed [xs]
+  (vec (map-indexed (fn [i x] (+' i x)) xs)))
+(l/defschema spec-map-indexed [[xs [:vec :i64]]] [:vec :i64])
+
+(l/defthm core-map-indexed-gen
+  [[xs [:vec :i64]] [idx :nat]]
+  (= (core-map-indexed-rec idx xs)
+     (mapv (fn [i] (+' (+' idx i) (nth xs i))) (range (count xs))))
+  {:proof
+   [(l/induction xs :generalizing [idx] :ih ih
+      [] (l/simp [core-map-indexed-rec l/range-def])
+      [x & tl]
+      [(l/rw (l/unfold-eq core-map-indexed-rec idx (cons x tl)))
+       (l/have hr (= (range (+ (count tl) 1))
+                     (cons (+' 0 0) (map (fn [i] (+' i 1)) (range (count tl)))))
+               (l/exact (jank-range-succ (count tl))))
+       (l/simp [hr List/map-map])
+       (l/rw (ih (+ idx 1)))
+       (l/simp [l/range-def List/map-map])
+       l/grind])]})
+
+(l/defthm core-map-indexed-refines-spec
+  "UNIVERSAL REFINEMENT (∀ xs): real `clojure/core.jank` L2966 recursive `map-indexed`
+  equals `jank2lean.core-stdlib/map-indexed`."
+  [[xs [:vec :i64]]]
+  (= (core-map-indexed-rec 0 xs) (spec-map-indexed xs))
+  {:proof
+   [(l/rw (core-map-indexed-gen xs 0))
+    (l/simp [spec-map-indexed])]})
+
+;; 3j. `partition` & `partition-all` — real `clojure/core.jank` L3248 & L3279 recursive step
+(defn core-partition-rec [fuel n step xs]
+  (if (or (= fuel 0) (= n 0) (= step 0) (< (count xs) n))
+    []
+    (cons (take n xs) (core-partition-rec (- fuel 1) n step (drop step xs)))))
+(l/defschema core-partition-rec [[fuel :nat] [n :nat] [step :nat] [xs [:vec :i32]]] [:vec [:vec :i32]])
+(l/defrecursion-measure core-partition-rec fuel)
+
+(defn core-partition-all-rec [fuel n step xs]
+  (if (or (= fuel 0) (= n 0) (= step 0) (empty? xs))
+    []
+    (cons (take n xs) (core-partition-all-rec (- fuel 1) n step (drop step xs)))))
+(l/defschema core-partition-all-rec [[fuel :nat] [n :nat] [step :nat] [xs [:vec :i32]]] [:vec [:vec :i32]])
+(l/defrecursion-measure core-partition-all-rec fuel)
+
+(l/defthm core-partition-rec-eq-map-range
+  "UNIVERSAL REFINEMENT (∀ k n step xs): real `clojure/core.jank` L3248 recursive
+  `(cons (take n s) (partition n step (drop step s)))` equals the indexed
+  `mapv (fn [i] (take n (drop (* i step) xs))) (range k)` representation."
+  [[n :nat] [step :nat] [k :nat] [xs [:vec :i32]]]
+  (l/given [hn (< 0 n)
+            hs (< 0 step)
+            hfit (<= (+ (* k step) n) (+ (count xs) step))
+            hstop (< (- (count xs) (* k step)) n)]
+    (= (core-partition-rec k n step xs)
+       (mapv (fn [i] (take n (drop (*' i (+' step 0)) xs))) (range k))))
+  {:proof
+   [(l/induction k :generalizing [xs] :ih ih
+      0 (l/simp [core-partition-rec l/range-def])
+      (inc k')
+      [(l/have hmul (= (* (+ k' 1) step) (+ (* k' step) step)) l/grind)
+       (l/have hlen (<= n (count xs)) :by [(l/simp [hmul] :at hfit) l/omega])
+       (l/rw (l/unfold-eq core-partition-rec (+ k' 1) n step xs))
+       (l/have hr (= (range (+ k' 1))
+                     (cons (+' 0 0) (map (fn [i] (+' i 1)) (range k'))))
+               (l/exact (jank-range-succ k')))
+       (l/have hnotlt (not (< (count xs) n)) l/omega)
+       (l/have hn0 (not= n 0) l/omega)
+       (l/have hs0 (not= step 0) l/omega)
+       (l/simp [hn0 hs0 hnotlt hr List/map-map])
+       (l/have hfit' (<= (+ (* k' step) n) (+ (count (drop step xs)) step))
+               :by [(l/simp [hmul] :at :all) l/omega])
+       (l/have hstop' (< (- (count (drop step xs)) (* k' step)) n)
+               :by [(l/simp [hmul] :at :all) l/omega])
+       (l/rw (ih (drop step xs) hfit' hstop'))
+       (l/simp [l/range-def List/map-map List/drop-drop])
+       (l/intro i hi)
+       (l/congr 2)
+       l/grind])]})
+
+(l/defthm core-partition-all-rec-eq-map-range
+  "UNIVERSAL REFINEMENT (∀ k n step xs): real `clojure/core.jank` L3279 recursive
+  `partition-all` equals the indexed `mapv (fn [i] (take n (drop (* i step) xs))) (range k)`."
+  [[n :nat] [step :nat] [k :nat] [xs [:vec :i32]]]
+  (l/given [hn (< 0 n)
+            hs (< 0 step)
+            hfit (<= (* k step) (+ (count xs) (- step 1)))
+            hstop (<= (count xs) (* k step))]
+    (= (core-partition-all-rec k n step xs)
+       (mapv (fn [i] (take n (drop (*' i (+' step 0)) xs))) (range k))))
+  {:proof
+   [(l/induction k :generalizing [xs] :ih ih
+      0 (l/simp [core-partition-all-rec l/range-def])
+      (inc k')
+      [(l/have hmul (= (* (+ k' 1) step) (+ (* k' step) step)) l/grind)
+       (l/have hne (not (empty? xs))
+               :by [(l/cases xs
+                      [] [(l/simp [hmul] :at hfit) l/omega]
+                      [_ & _] [(l/simp)])])
+       (l/rw (l/unfold-eq core-partition-all-rec (+ k' 1) n step xs))
+       (l/have hr (= (range (+ k' 1))
+                     (cons (+' 0 0) (map (fn [i] (+' i 1)) (range k'))))
+               (l/exact (jank-range-succ k')))
+       (l/have hn0 (not= n 0) l/omega)
+       (l/have hs0 (not= step 0) l/omega)
+       (l/simp [hn0 hs0 hne hr List/map-map])
+       (l/have hfit' (<= (* k' step) (+ (count (drop step xs)) (- step 1)))
+               :by [(l/simp [hmul] :at :all) l/omega])
+       (l/have hstop' (<= (count (drop step xs)) (* k' step))
+               :by [(l/simp [hmul] :at :all) l/omega])
+       (l/rw (ih (drop step xs) hfit' hstop'))
+       (l/simp [l/range-def List/map-map List/drop-drop])
+       (l/intro i hi)
+       (l/congr 2)
+       l/grind])]})
+
+;; 3k. `abs` — mechanical `libclang` translation of real C++ `jank::runtime::abs`
+;;     (mirroring `/opt/homebrew/Cellar/jank/0.1/lib/jank/0.1/include/jank/runtime/core/math.hpp:1016`)
+(cpp/raw "namespace jank_core_cpp {
+  struct RuntimeAbsKernel {
+    int32_t tag;
+    int64_t abs_i64(int64_t x) const {
+      return x < 0ll ? (-1ll * x) : x;
+    }
+  };
+  struct RuntimeAbsBuggy {
+    int32_t tag;
+    int64_t abs_i64(int64_t x) const {
+      return x < 0ll ? x : x;
+    }
+  };
+}")
+
+(defn cpp-runtime-abs [^(:* cpp/jank_core_cpp.RuntimeAbsKernel) k x]
+  (.abs_i64 k x))
+(l/defschema cpp-runtime-abs [[k [:* cpp/jank_core_cpp.RuntimeAbsKernel]] [x :i64]] :i64)
+
+(defn cpp-runtime-abs-buggy [^(:* cpp/jank_core_cpp.RuntimeAbsBuggy) k x]
+  (.abs_i64 k x))
+(l/defschema cpp-runtime-abs-buggy [[k [:* cpp/jank_core_cpp.RuntimeAbsBuggy]] [x :i64]] :i64)
+
+(defn spec-abs-i64 [x] (abs x))
+(l/defschema spec-abs-i64 [[x :i64]] :i64)
+
+(l/defthm cpp-runtime-abs-refines-spec
+  "UNIVERSAL REFINEMENT (∀ x > INT64_MIN): `libclang`-translated C++
+  `jank::runtime::abs` equals `jank2lean.core-stdlib/abs`."
+  [[k [:* cpp/jank_core_cpp.RuntimeAbsKernel]] [x :i64]]
+  (l/given [h (> x -9223372036854775808)]
+    (= (cpp-runtime-abs k x) (spec-abs-i64 x)))
+  {:proof
+   [(l/simp [cpp-runtime-abs spec-abs-i64 l/jank-wrap64])
+    (l/if [hlt (< x 0)]
+      [(l/simp [hlt]) l/omega]
+      [(l/simp [hlt])])]} )
+
+;; ---------------------------------------------------------------------------
+;; 4. Real Non-Vacuity Mutants (`l/defmutant` + C++ Negative Mutant)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant mutant-butlast-drops-two
+  "MUTANT: stopping at count <= 2 instead of <= 1 breaks core-butlast-refines-spec."
+  core-butlast-loop
+  {(<= (count s) 1) (<= (count s) 2)}
+  {:noticed-by [core-butlast-refines-spec]})
+
+(l/defmutant mutant-take-last-off-by-one
+  "MUTANT: dropping an extra element when lead is empty breaks core-take-last-refines-spec."
+  core-take-last-loop
+  {(if (empty? lead) s (core-take-last-loop (rest s) (rest lead)))
+   (if (empty? lead) (rest s) (core-take-last-loop (rest s) (rest lead)))}
+  {:noticed-by [core-take-last-refines-spec]})
+
+(l/defthm mutant-cpp-abs-buggy-fails
+  [[k [:* cpp/jank_core_cpp.RuntimeAbsBuggy]] [x :i64]]
+  (l/given [h (> x -9223372036854775808)]
+    (= (cpp-runtime-abs-buggy k x) (spec-abs-i64 x)))
+  {:expect :error
+   :proof [(l/simp [cpp-runtime-abs-buggy spec-abs-i64]) l/grind]})

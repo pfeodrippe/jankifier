@@ -3,7 +3,7 @@
 ;; Edit this file at any time during the 6h DB run; reloaded automatically on every generation.
 (ns strategy-live)
 
-(def version "db-clj-strategy-v3")
+(def version "db-clj-strategy-v4")
 
 (def keep-w [[0 1 1.0]])
 (def drop-w [[7 8 1.0]])
@@ -103,6 +103,22 @@
            "composer.swarm watch" keep-w
            "composer.swarm backup" keep-w
            "db.read-mode" [[3 4 0.50] [0 1 0.50]]}}
+
+   {:name "follower-reads-signals-and-split-http"
+    :weight 4
+    :plan {"fault.swarm signals" keep-w
+           "fault.swarm process_pause" keep-w
+           "fault.swarm degrade" keep-w
+           "fault.swarm isolate" keep-w
+           "fault.swarm partition" keep-w
+           "fault.swarm clog" keep-w
+           "fault.swarm clock_skew" keep-w
+           "composer.swarm clients" keep-w
+           "composer.swarm http-kv" keep-w
+           "composer.swarm watch" keep-w
+           "composer.swarm backup" keep-w
+           "db.client-kind" [[0 1 0.35] [1 2 0.35] [2 3 0.30]]
+           "db.read-mode" [[1 2 0.35] [2 3 0.35] [3 4 0.30]]}}
 
    {:name "anything"
     :weight 2

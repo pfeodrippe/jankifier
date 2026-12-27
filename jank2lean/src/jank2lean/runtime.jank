@@ -237,16 +237,22 @@
 (defonce specs-of-a-name (atom {}))
 
 ;; Layer 2 pure-jank derived clojure.core registry:
-;; `[core-qname arity]` -> `{:qname :arity :params :form :src :ns :ir}`
+;; `[core-qname arity]` -> `{:qname :arity :params :form :src :ns :ir :source}`
 (defonce core-stdlib-registry (atom {}))
+(defonce core-source-path-fn (atom nil))
+(defonce core-source-text-fn (atom nil))
 
 (defn register-core-stdlib!
   "Register a pure-jank Layer-2 definition of a derived `clojure.core` function
-  for polymorphic call-site Analyzer-IR & statement expansion."
-  [core-qname arity params fn-form src ns-name]
-  (swap! core-stdlib-registry assoc [core-qname arity]
-         {:qname core-qname :arity arity :params params :form fn-form
-          :src src :ns ns-name :ir (atom nil)}))
+  for polymorphic call-site Analyzer-IR & statement expansion.
+  `source-kind` is `:clojure-core-live` (ingested verbatim from installed
+  `clojure/core.jank`) or `:refined-spec` (proved to refine `clojure/core.jank`)."
+  ([core-qname arity params fn-form src ns-name]
+   (register-core-stdlib! core-qname arity params fn-form src ns-name :refined-spec))
+  ([core-qname arity params fn-form src ns-name source-kind]
+   (swap! core-stdlib-registry assoc [core-qname arity]
+          {:qname core-qname :arity arity :params params :form fn-form
+           :src src :ns ns-name :source source-kind :ir (atom nil)})))
 
 (declare lemma-registry binder-type lean-ident lemma-lean-name lean-qualified-name)
 
@@ -520,7 +526,8 @@
 
 (def same-collection
   #{"assoc" "dissoc" "disj" "assoc-in" "update" "update-in" "pop" "identity" "not-empty"
-    "with-meta" "empty" "deref" "atom"})
+    "with-meta" "empty" "deref" "atom"
+    "transient" "persistent!" "assoc!" "conj!" "dissoc!"})
 
 (def calls-with-items
   #{"map" "mapv" "keep" "mapcat" "filter" "filterv" "remove" "some" "every?" "run!" "take-while"
@@ -2770,10 +2777,11 @@
 (def collection-ops
   "The functions on collections that a statement may use."
   #{"count" "nth" "conj" "first" "second" "last" "vec" "rest" "next" "seq" "empty?" "get" "contains?"
-    "contains" "map" "filter" "reduce" "fold" "mapv" "filterv" "foldl" "assoc" "dissoc" "update"
-    "into" "take" "drop" "take-while" "subvec" "concat" "mapcat" "remove" "reverse" "sort" "keys" "vals" "range"})
+    "contains" "map" "filter" "reduce" "reduce-kv" "fold" "mapv" "filterv" "foldl" "assoc" "dissoc" "update"
+    "into" "take" "drop" "take-while" "subvec" "concat" "mapcat" "remove" "reverse" "sort" "keys" "vals" "range"
+    "find" "transient" "persistent!" "assoc!" "conj!" "dissoc!" "transientable?" "with-meta" "meta"})
 
-(declare source-struct-field-type)
+(declare source-struct-field-type lean-map-parts lean-map-key-type lean-map-value-type ir-last-name)
 
 (def item-questions
   "What asks something of each item of a collection."
@@ -2796,47 +2804,58 @@
 
 (defn infer-form-empty-acc
   "Infer the concrete Lean accumulator type for `(reduce (fn [acc elem] body) init coll)`
-  in a statement when `init` is `{}` or `[]`."
+  in a statement when `init` is `{}` or `[]` (or `(transient {})` / `(transient [])`)."
   [f-form init elem env]
-  (when (and elem
-             (or (= init {}) (= init []))
-             (seq? f-form) (symbol? (first f-form))
-             (contains? #{"fn" "fn*"} (name (first f-form)))
-             (vector? (second f-form)) (= 2 (count (second f-form))))
-    (let [[acc-p elem-p] (second f-form)
-          body (nth f-form 2)
-          benv (assoc env
-                      :bound (conj (conj (:bound env) acc-p) elem-p)
-                      :local-types (assoc (:local-types env) (name elem-p) elem))
-          is-map? (= init {})
-          find-ty (fn walk [form cur-env]
-                    (cond
-                      (not (seq? form)) nil
-                      (contains? #{"let" "let*"} (head-name (first form)))
-                        (let [ps (partition 2 (second form))
-                              cur2 (reduce (fn [e [n v]]
-                                             (let [t (infer-type v e)]
-                                               (assoc e
-                                                      :bound (conj (:bound e) n)
-                                                      :local-types (if t (assoc (:local-types e) (name n) t) (:local-types e)))))
-                                           cur-env ps)]
-                          (walk (last form) cur2))
-                      (= "if" (head-name (first form)))
-                        (or (walk (nth form 2 nil) cur-env) (walk (nth form 3 nil) cur-env))
-                      (= "do" (head-name (first form)))
-                        (walk (last form) cur-env)
-                      (and is-map? (= "assoc" (head-name (first form))) (>= (count form) 4) (= acc-p (second form)))
-                        (let [k-form (nth form 2)
-                              v-form (nth form 3)
-                              kt (infer-type k-form cur-env)
-                              vt (if (and (seq? v-form) (= "conj" (head-name (first v-form))) (= 3 (count v-form)))
-                                   (when-let [xt (infer-type (nth v-form 2) cur-env)] (list-of xt))
-                                   (infer-type v-form cur-env))]
-                          (when (and kt vt) (str "List (" kt " × " vt ")")))
-                      (and (not is-map?) (= "conj" (head-name (first form))) (= 3 (count form)))
-                        (when-let [xt (infer-type (nth form 2) cur-env)] (list-of xt))
-                      :else nil))]
-      (find-ty body benv))))
+  (let [init (if (and (seq? init) (= "transient" (head-name (first init))) (= 2 (count init)))
+               (second init)
+               init)]
+    (when (and elem
+               (or (= init {}) (= init []))
+               (seq? f-form) (symbol? (first f-form))
+               (contains? #{"fn" "fn*"} (name (first f-form)))
+               (vector? (second f-form)) (= 2 (count (second f-form))))
+      (let [[acc-p elem-p] (second f-form)
+            body (nth f-form 2)
+            benv (assoc env
+                        :bound (conj (conj (:bound env) acc-p) elem-p)
+                        :local-types (assoc (:local-types env) (name elem-p) elem))
+            is-map? (= init {})
+            find-ty (fn walk [form cur-env]
+                      (cond
+                        (not (seq? form)) nil
+                        (contains? #{"let" "let*"} (head-name (first form)))
+                          (let [ps (partition 2 (second form))
+                                cur2 (reduce (fn [e [n v]]
+                                               (let [t (infer-type v e)]
+                                                 (assoc e
+                                                        :bound (conj (:bound e) n)
+                                                        :local-types (if t (assoc (:local-types e) (name n) t) (:local-types e)))))
+                                             cur-env ps)]
+                            (walk (last form) cur2))
+                        (= "if" (head-name (first form)))
+                          (or (walk (nth form 2 nil) cur-env) (walk (nth form 3 nil) cur-env))
+                        (= "do" (head-name (first form)))
+                          (walk (last form) cur-env)
+                        (and is-map? (contains? #{"assoc" "assoc!"} (head-name (first form))) (>= (count form) 4) (= acc-p (second form)))
+                          (let [k-form (nth form 2)
+                                v-form (nth form 3)
+                                kt (infer-type k-form cur-env)
+                                vt (cond
+                                     (and (seq? v-form) (= "conj" (head-name (first v-form))) (= 3 (count v-form)))
+                                       (when-let [xt (infer-type (nth v-form 2) cur-env)] (list-of xt))
+                                     (and (seq? v-form) (= "inc" (head-name (first v-form)))
+                                          (seq? (second v-form)) (= "get" (head-name (first (second v-form)))))
+                                       "Int"
+                                     :else (infer-type v-form cur-env))]
+                            (when (and kt vt) (str "List (" kt " × " vt ")")))
+                        (and is-map? (contains? #{"conj" "conj!"} (head-name (first form))) (= 3 (count form)) (= acc-p (second form)))
+                          (let [et (infer-type (nth form 2) cur-env)
+                                pt (if (option-type? et) (option-inner et) et)]
+                            (when (pair-type? pt) (str "List " (schema/paren-type pt))))
+                        (and (not is-map?) (contains? #{"conj" "conj!"} (head-name (first form))) (= 3 (count form)))
+                          (when-let [xt (infer-type (nth form 2) cur-env)] (list-of xt))
+                        :else nil))]
+        (find-ty body benv)))))
 
 (defn expand-get-in-form
   "Expand `(get-in m [k1 ...])` or `(get-in m [k1 ...] d)` with a literal key vector."
@@ -2912,6 +2931,9 @@
                   [substs let-bs]
                   (reduce (fn [[sb lb] [p a]]
                             (if (or (keyword? a)
+                                    (number? a)
+                                    (boolean? a)
+                                    (string? a)
                                     (and (symbol? a) (not (contains-sym? a (:bound env)))
                                          (some? (var-in a (:ns env))))
                                     (and (seq? a) (symbol? (first a))
@@ -2976,11 +2998,11 @@
             (pair-type? ty)
               (do (unsupported! (str "item " (pr-str b) " of a pair")) "0")
             (= 2 (count args))
-              (str "(" (expr->lean a env) ".getD " (expr->lean b env) " jank_absent)")
+              (str "(" (expr->lean a env) ".getD " (position->lean b env) " jank_absent)")
             (nil? (nth args 2))
-              (str "(" (expr->lean a env) ")[" (expr->lean b env) "]?")
+              (str "(" (expr->lean a env) ")[" (position->lean b env) "]?")
             :else
-              (str "(" (expr->lean a env) ".getD " (expr->lean b env) " "
+              (str "(" (expr->lean a env) ".getD " (position->lean b env) " "
                    (expr->lean (nth args 2) env (list-element-type ty)) ")")))
       (= op "cons") (let [ty (infer-type b env)
                           ty (when (and ty (str/starts-with? ty "List ")) ty)]
@@ -2998,12 +3020,48 @@
                                                  (infer-type x env)))
                                        args)))]
             (str "(" (join-str " ++ " (map (fn [x] (expr->lean x env ty)) args)) ")")))
-      (= op "conj") (str "(" (expr->lean a env) " ++ ["
-                         (let [item (list-element-type (infer-type a env))]
-                           (if (or (= "JankVal" item) (and item (pair-type? item) (vector? b)))
-                             (expr->lean b env item)
-                             (expr->lean b env)))
-                         "])")
+      (or (= op "conj") (= op "conj!"))
+        (if (lean-map-type? (infer-type a env))
+          (str "(jank_assoc " (expr->lean a env) " (" (expr->lean b env) ").1 (" (expr->lean b env) ").2)")
+          (str "(" (expr->lean a env) " ++ ["
+               (let [item (list-element-type (infer-type a env))]
+                 (if (or (= "JankVal" item) (and item (pair-type? item) (vector? b)))
+                   (expr->lean b env item)
+                   (expr->lean b env)))
+               "])"))
+      (or (= op "transient") (= op "persistent!") (= op "with-meta"))
+        (expr->lean a env)
+      (= op "meta")
+        (do (unsupported! "soundness: metadata is not modeled outside (with-meta x (meta y))") "none")
+      (= op "transientable?") "true"
+      (= op "find")
+        (let [ty (infer-type a env)
+              ks (arg->lean b env (lean-map-key-type ty))]
+          (str "(Option.map (fun jank_v => (" ks ", jank_v)) (List.lookup " ks " " (expr->lean a env) "))"))
+      (= op "reduce-kv")
+        (let [coll (nth args 2)
+              mty (infer-type coll env)
+              [kty vty] (lean-map-parts mty)
+              acc (if (or (= b {}) (= b '(transient {})))
+                    (let [f-form a
+                          params (when (and (seq? f-form) (vector? (second f-form))) (second f-form))]
+                      (if (= 3 (count params))
+                        (let [[acc-p kp vp] params
+                              benv (assoc env
+                                          :bound (into (:bound env) params)
+                                          :local-types (assoc (:local-types env) (name kp) kty (name vp) vty))
+                              body (nth f-form 2)]
+                          (or (when (and (seq? body) (contains? #{"assoc" "assoc!"} (head-name (first body))) (>= (count body) 4))
+                                (let [kt2 (infer-type (nth body 2) benv)
+                                      vt2 (infer-type (nth body 3) benv)]
+                                  (when (and kt2 vt2) (str "List (" kt2 " × " vt2 ")"))))
+                              mty))
+                        mty))
+                    (infer-type b env))]
+          (if-let [f (form-fn-value->lean a env [acc kty vty])]
+            (str "(List.foldl (fun (jank_rkv_a : " acc ") (jank_rkv_p : (" kty " × " vty ")) => (" f " jank_rkv_a jank_rkv_p.1 jank_rkv_p.2)) "
+                 (expr->lean b env acc) " " (expr->lean coll env) ")")
+            (do (unsupported! "reduce-kv requires a supported function") "[]")))
       (= op "into") (if (lean-map-type? (infer-type a env))
                       (str "(jank_map_into " (if (= {} a) "[]" (expr->lean a env)) " "
                            (expr->lean b env) ")")
@@ -3074,8 +3132,9 @@
               ;; (reduce conj [] xs): the list that is made holds the same items.
               collects? (and (= b []) (symbol? a) (= "clojure.core/conj" (resolved-key a (:ns env))) elem)
               acc (if collects? (list-of elem) acc)
-              inferred-empty (when (and (>= (count args) 3) (nil? hint) (not collects?) (or (= b {}) (= b [])))
-                               (infer-form-empty-acc a b elem env))
+              inferred-empty (when (and (>= (count args) 3) (nil? hint) (not collects?)
+                                        (or (= b {}) (= b []) (= b '(transient {})) (= b '(transient []))))
+                               (infer-form-empty-acc a (if (seq? b) (second b) b) elem env))
               acc (or inferred-empty acc)
               sum? (and (symbol? a) (not (contains-sym? a (:bound env))) (contains? arithmetic-fns (name a)))
               acc (if sum? (sum-type acc (number? b) elem) acc)
@@ -3108,7 +3167,7 @@
                        (if (>= (count args) 3)
                          (arg->lean (nth args 2) env value-type)
                          (absent->lean value-type)) ")")))))
-      (= op "assoc")
+      (or (= op "assoc") (= op "assoc!"))
         (if (and (keyword? b) (env-struct-type a env))
           (let [pairs (partition 2 (rest args))]
             (str "({ " (expr->lean a env) " with "
@@ -3127,7 +3186,7 @@
                            (arg->lean k env key-type) " " (arg->lean v env value-type) ")"))
                     (expr->lean a env)
                     (partition 2 (rest args)))))
-      (= op "dissoc")
+      (or (= op "dissoc") (= op "dissoc!"))
         (reduce (fn [m k] (str "(jank_dissoc " m " " (expr->lean k env) ")"))
                 (expr->lean a env)
                 (rest args))
@@ -3202,6 +3261,12 @@
     (not (map? e)) nil
     (= (get e "kind") "map") :map
     (= (get e "kind") "cpp_conversion") (ir-collection-kind (get e "value"))
+    (and (contains? #{"call" "cpp_call"} (get e "kind"))
+         (let [src (get e "source")
+               q (or (get src "qualified_name") (get src "value_form"))]
+           (and q (= "transient" (ir-last-name q))))
+         (= 1 (count (get e "args"))))
+      (ir-collection-kind (first (get e "args")))
     (or (= (get e "kind") "primitive_literal") (= (get e "kind") "cpp_literal"))
       (let [d (get e "data")]
         (cond (map? d) :map (set? d) :set (vector? d) :vector :else nil))
@@ -3568,18 +3633,25 @@
           model (model-helper->lean model args env)
 
           (= opn "if")
-            (let [c (expr->lean (first args) (assoc env :neg-pos? true))
-                  el (nth args 2 nil)
-                  bt (if-branch-type (second args) el env expected)
-                  ty (if (option-type? expected) expected (if-nil-type (second args) el env))
-                  ;; With nil as the other branch, a value of `ty` is there, or isn't.
-                  branch (fn [x]
-                           (cond
-                             (and ty (nil? x)) (nil-for (assoc env :expect ty :ret ty))
-                             ty (optional->lean x env ty)
-                             (nil? x) (nil-for env)
-                             :else (expr->lean x env bt)))]
-              (str "(if " c " then " (branch (second args)) " else " (branch el) ")"))
+            (let [cond-form (first args)
+                  el (nth args 2 nil)]
+              (if (and (symbol? cond-form) (option-type? (infer-type cond-form env)))
+                (let [nm (name cond-form)
+                      nenv (assoc-in env [:local-types nm] (option-inner (infer-type cond-form env)))]
+                  (str "(match " (lean-ident nm) " with | some " (lean-ident nm) " => "
+                       (expr->lean (second args) nenv expected)
+                       " | none => " (if (nil? el) (nil-for env) (expr->lean el env expected)) ")"))
+                (let [c (expr->lean cond-form (assoc env :neg-pos? true))
+                      bt (if-branch-type (second args) el env expected)
+                      ty (if (option-type? expected) expected (if-nil-type (second args) el env))
+                      ;; With nil as the other branch, a value of `ty` is there, or isn't.
+                      branch (fn [x]
+                               (cond
+                                 (and ty (nil? x)) (nil-for (assoc env :expect ty :ret ty))
+                                 ty (optional->lean x env ty)
+                                 (nil? x) (nil-for env)
+                                 :else (expr->lean x env bt)))]
+                  (str "(if " c " then " (branch (second args)) " else " (branch el) ")"))))
 
           (= opn "when")
             (expr->lean `(if ~(first args) (do ~@(rest args)) nil) env expected)
@@ -3787,6 +3859,9 @@
           (expand-core-stdlib-form op args env)
             (expr->lean (expand-core-stdlib-form op args env) env expected)
 
+          (and (contains? #{"transient" "persistent!" "with-meta"} opn) (seq args))
+            (expr->lean (first args) env expected)
+
           (or (contains? collection-ops opn)
               (and (= opn "cons") (= 2 (count args))))
             (collection-op->lean opn args env)
@@ -3960,9 +4035,23 @@
           (= opn "count") "Nat"
           (and (= opn "into") (= {} (first args)) (lean-map-type? (infer-type (second args) env)))
             (infer-type (second args) env)
-          (or (= opn "conj") (= opn "assoc")
-              (= opn "dissoc") (= opn "update") (= opn "into"))
+          (or (= opn "conj") (= opn "assoc") (= opn "conj!") (= opn "assoc!")
+              (= opn "dissoc") (= opn "dissoc!") (= opn "update") (= opn "into")
+              (= opn "transient") (= opn "persistent!") (= opn "with-meta"))
             (infer-type (first args) env)
+          (= opn "transientable?") "Bool"
+          (= opn "meta") "Option JankVal"
+          (= opn "find")
+            (let [mt (infer-type (first args) env)
+                  kt (lean-map-key-type mt)
+                  vt (lean-map-value-type mt)]
+              (when (and kt vt) (str "Option (" kt " × " vt ")")))
+          (= opn "reduce-kv")
+            (let [mty (infer-type (nth args 2) env)
+                  b (second args)]
+              (if (or (= b {}) (= b '(transient {})))
+                mty
+                (infer-type b env)))
           (= opn "cons")
             (let [t (infer-type (second args) env)]
               (if (and t (str/starts-with? t "List "))
@@ -4802,7 +4891,7 @@
         :else
           (when-let [entry (when q (get (deref core-stdlib-registry) [q (count args)]))]
             (when-let [fn-ir (core-stdlib-ir-of entry)]
-              (let [pfx (str "__cs_" (str/replace (name (symbol q)) "-" "_") "_")
+              (let [pfx (str (ir-fresh (str "__cs_" (str/replace (name (symbol q)) "-" "_"))) "_")
                     renamed (ir-alpha-rename-node fn-ir pfx {})
                     arity (first (get renamed "arities"))
                     params (get arity "params")
@@ -4810,9 +4899,11 @@
                     [substs pairs]
                     (reduce (fn [[sb ps] [p a]]
                               (let [a0 (ir-unwrap-box a)
-                                    ak (when (map? a0) (get a0 "kind"))]
+                                    ak (when (map? a0) (get a0 "kind"))
+                                    d (when (= ak "primitive_literal") (get a0 "data"))]
                                 (if (or (= ak "var_deref")
-                                        (and (= ak "primitive_literal") (keyword? (get a0 "data"))))
+                                        (and (= ak "primitive_literal")
+                                             (or (keyword? d) (number? d) (boolean? d) (string? d))))
                                   [(assoc sb (name p) a) ps]
                                   [sb (conj ps [p a])])))
                             [{} []]
@@ -5111,7 +5202,8 @@
     "string?" "is_string" "vector?" "is_vector" "seq?" "is_seq" "set?" "is_set" "is_list" "type"
     "count" "nth" "conj" "first" "second" "last" "rest" "seq" "next" "vec" "empty?"
     "sequence_length" "is_empty" "get" "contains" "contains?"
-    "assoc" "dissoc" "update" "assoc-in" "update-in" "into" "map" "mapcat" "filter" "reduce" "fold"
+    "assoc" "assoc_in_place" "assoc!" "dissoc" "dissoc_in_place" "dissoc!" "update" "assoc-in" "update-in" "into" "map" "mapcat" "filter" "reduce" "reduce-kv" "fold"
+    "transient" "persistent" "persistent!" "conj_in_place" "conj!" "is_transientable" "transientable?" "find" "with-meta" "meta"
     "mapv" "filterv" "foldl" "remove" "keep" "take" "drop" "take-while" "subvec" "some" "every?" "vals" "keys" "concat" "cons" "range"
     "distinct" "set" "sort" "reverse" "name" "namespace" "keyword" "pr-str" "join" "split" "split-lines" "blank?"
     "starts-with?" "ends-with?" "read-string" "compare"})
@@ -5129,7 +5221,8 @@
     "boolean?" "integer?" "int?" "keyword?" "string?" "vector?" "seq?" "set?" "type"
     "count" "nth" "conj" "first" "second" "last" "rest" "seq" "next" "vec" "empty?"
     "sequence_length" "is_empty" "get" "contains" "contains?"
-    "assoc" "dissoc" "update" "assoc-in" "update-in" "into" "map" "mapcat" "filter" "reduce" "fold"
+    "assoc" "assoc!" "dissoc" "dissoc!" "update" "assoc-in" "update-in" "into" "map" "mapcat" "filter" "reduce" "reduce-kv" "fold"
+    "transient" "persistent!" "conj!" "transientable?" "find" "with-meta" "meta"
     "mapv" "filterv" "foldl" "remove" "keep" "take" "drop" "take-while" "subvec" "some" "every?" "vals" "keys" "concat" "cons" "range"
     "distinct" "set" "sort" "reverse" "name" "namespace" "keyword" "pr-str" "join" "split" "split-lines" "blank?"
     "starts-with?" "ends-with?" "read-string"
@@ -8458,40 +8551,56 @@
             (let [env2 (ir-let-types (get node "pairs") (get node "body") cur-env)]
               (ir-find-reduce-acc-type (get node "body") acc-nm is-map? env2))
           (= kind "if_")
-            (or (ir-find-reduce-acc-type (get node "then") acc-nm is-map? cur-env)
-                (ir-find-reduce-acc-type (get node "else") acc-nm is-map? cur-env))
+            (let [ce (ir-unwrap-box (get node "condition"))
+                  ct (when (and (map? ce) (= "local_reference" (get ce "kind")))
+                       (ir-type ce cur-env))
+                  tenv (if (option-type? ct)
+                         (assoc-in cur-env [:local-types (name (get ce "name"))] (option-inner ct))
+                         cur-env)]
+              (or (ir-find-reduce-acc-type (get node "then") acc-nm is-map? tenv)
+                  (ir-find-reduce-acc-type (get node "else") acc-nm is-map? cur-env)))
           (contains? #{"call" "cpp_call"} kind)
             (let [src (get node "source")
                   q (or (get src "qualified_name") (get src "value_form"))
                   opn (when q (ir-last-name q))
-                  args (get node "args")]
+                  args (get node "args")
+                  acc-target? (fn [a]
+                                (let [t0 (ir-unwrap-box a)]
+                                  (and (= "local_reference" (get t0 "kind"))
+                                       (= acc-nm (name (get t0 "name"))))))]
               (cond
-                (and is-map? (= opn "assoc") (>= (count args) 3)
-                     (let [t0 (ir-unwrap-box (first args))]
-                       (and (= "local_reference" (get t0 "kind"))
-                            (= acc-nm (name (get t0 "name"))))))
+                (and is-map? (contains? #{"assoc" "assoc_in_place" "assoc!"} opn)
+                     (>= (count args) 3) (acc-target? (first args)))
                   (let [k-node (second args)
                         v-node (nth args 2)
                         kt (ir-type k-node cur-env)
                         v0 (ir-unwrap-box v-node)
-                        vt (or (if (and (map? v0) (contains? #{"call" "cpp_call"} (get v0 "kind"))
-                                        (= "conj" (let [vq (or (get (get v0 "source") "qualified_name")
-                                                               (get (get v0 "source") "value_form"))]
-                                                    (when vq (ir-last-name vq))))
-                                        (= 2 (count (get v0 "args"))))
-                                 (when-let [xt (ir-type (second (get v0 "args")) cur-env)]
-                                   (str "List " (schema/paren-type xt)))
-                                 (ir-type v-node cur-env))
-                               (when (and (map? v0) (contains? #{"call" "cpp_call"} (get v0 "kind")))
-                                 (let [vq (or (get (get v0 "source") "qualified_name")
-                                              (get (get v0 "source") "value_form"))
-                                       vop (when vq (ir-last-name vq))]
-                                   (cond
-                                     (contains? #{"+'" "-'" "*'"} vop) "Int"
-                                     (contains? #{"+" "-" "*" "inc" "dec"} vop) "Int32"
-                                     :else nil))))]
+                        v0-op (when (and (map? v0) (contains? #{"call" "cpp_call"} (get v0 "kind")))
+                                (let [vq (or (get (get v0 "source") "qualified_name")
+                                             (get (get v0 "source") "value_form"))]
+                                  (when vq (ir-last-name vq))))
+                        vt (or (cond
+                                 (and (= "conj" v0-op) (= 2 (count (get v0 "args"))))
+                                   (when-let [xt (ir-type (second (get v0 "args")) cur-env)]
+                                     (str "List " (schema/paren-type xt)))
+                                 ;; Real `clojure/core.jank` `frequencies`: `(inc (get counts x 0))` -> i64 `Int` counts.
+                                 (and (= "inc" v0-op) (= 1 (count (get v0 "args")))
+                                      (let [a0 (ir-unwrap-box (first (get v0 "args")))]
+                                        (and (map? a0) (contains? #{"call" "cpp_call"} (get a0 "kind"))
+                                             (= "get" (ir-op-name a0)))))
+                                   "Int"
+                                 :else (ir-type v-node cur-env))
+                               (cond
+                                 (contains? #{"+'" "-'" "*'"} v0-op) "Int"
+                                 (contains? #{"+" "-" "*" "inc" "dec"} v0-op) "Int32"
+                                 :else nil))]
                     (when (and kt vt) (str "List (" kt " × " vt ")")))
-                (and (not is-map?) (= opn "conj") (= 2 (count args)))
+                (and is-map? (contains? #{"conj" "conj_in_place" "conj!"} opn)
+                     (= 2 (count args)) (acc-target? (first args)))
+                  (let [et (ir-type (second args) cur-env)
+                        pt (if (option-type? et) (option-inner et) et)]
+                    (when (pair-type? pt) (str "List " (schema/paren-type pt))))
+                (and (not is-map?) (contains? #{"conj" "conj_in_place" "conj!"} opn) (= 2 (count args)))
                   (when-let [xt (ir-type (second args) cur-env)]
                     (str "List " (schema/paren-type xt)))
                 :else nil))
@@ -8501,13 +8610,23 @@
   (when (and elem (= "function" (get f "kind")) (ir-empty-collection? init))
     (let [arity (first (get f "arities"))
           params (get arity "params")]
-      (when (= 2 (count params))
-        (let [[acc-p elem-p] params
-              benv (assoc (dissoc env :expect :ret)
-                          :bound (into (:bound env) params)
-                          :local-types (assoc (:local-types env) (name elem-p) elem))]
-          (ir-find-reduce-acc-type (get arity "body") (name acc-p)
-                                   (= :map (ir-collection-kind init)) benv))))))
+      (cond
+        (and (= 2 (count params)) (string? elem))
+          (let [[acc-p elem-p] params
+                benv (assoc (dissoc env :expect :ret)
+                            :bound (into (:bound env) params)
+                            :local-types (assoc (:local-types env) (name elem-p) elem))]
+            (ir-find-reduce-acc-type (get arity "body") (name acc-p)
+                                     (= :map (ir-collection-kind init)) benv))
+        (and (= 3 (count params)) (vector? elem) (= 2 (count elem)) (every? some? elem))
+          (let [[acc-p k-p v-p] params
+                [kty vty] elem
+                benv (assoc (dissoc env :expect :ret)
+                            :bound (into (:bound env) params)
+                            :local-types (assoc (:local-types env) (name k-p) kty (name v-p) vty))]
+            (ir-find-reduce-acc-type (get arity "body") (name acc-p)
+                                     (= :map (ir-collection-kind init)) benv))
+        :else nil))))
 
 (defn reduced-from
   "The type of what a reduce from `init` builds. An empty literal says nothing: it is
@@ -8599,6 +8718,22 @@
       ;; A number to start with is of the type that the place wants.
       (and literal? (contains? #{"Int" "Nat"} (:expect env))) (:expect env)
       :else acc)))
+
+(defn reduce-kv-type
+  "The type of (reduce-kv f init m)."
+  [args env]
+  (let [f (first args)
+        init (second args)
+        mt (ir-type (nth args 2) (dissoc env :expect))
+        kt (lean-map-key-type mt)
+        vt (lean-map-value-type mt)]
+    (or (when (ir-empty-collection? init)
+          (or (when (empty-kind-matches-type? init (:expect env)) (:expect env))
+              (when-not (contains? #{"JankVal" "List JankVal"} (:ret env))
+                (infer-empty-acc-from-fn f init [kt vt] env))
+              (when (empty-kind-matches-type? init (:ret env)) (:ret env))))
+        (ir-type init env)
+        (:expect env))))
 
 (defn ir-type [e env]
   (cond
@@ -8746,10 +8881,22 @@
               (= opn "char") "Char"
               (and (or (= opn "int") (= opn "to_int")) (= "Char" (ir-type (first args) env))) "Int"
               (and (= opn "vec") (= "String" (ir-type (first args) env))) "List Char"
-              (or (= opn "assoc") (= opn "dissoc") (= opn "update")
-                  (= opn "assoc-in") (= opn "update-in")
-                  (= opn "conj"))
+              (or (= opn "assoc") (= opn "assoc_in_place") (= opn "assoc!")
+                  (= opn "dissoc") (= opn "dissoc_in_place") (= opn "dissoc!")
+                  (= opn "update") (= opn "assoc-in") (= opn "update-in")
+                  (= opn "conj") (= opn "conj_in_place") (= opn "conj!")
+                  (= opn "transient") (= opn "persistent") (= opn "persistent!")
+                  (= opn "with-meta"))
                 (ir-type (first args) env)
+              (or (= opn "is_transientable") (= opn "transientable?")) "Bool"
+              (= opn "meta") "Option JankVal"
+              (= opn "find")
+                (let [mt (ir-type (first args) (dissoc env :expect))
+                      mt (if (option-type? mt) (option-inner mt) mt)
+                      kt (lean-map-key-type mt)
+                      vt (lean-map-value-type mt)]
+                  (when (and kt vt) (str "Option (" kt " × " vt ")")))
+              (= opn "reduce-kv") (reduce-kv-type args env)
               (or (= opn "vec") (= opn "concat"))
                 (seq-type (ir-type (first args) env))
               (= opn "cons") (ir-cons-type args env)
@@ -8917,7 +9064,11 @@
                     (= (get e "kind") "list"))
                 (empty? (get e "form")))
            (and (= (get e "kind") "primitive_literal")
-                (let [d (get e "data")] (and (coll? d) (empty? d)))))))
+                (let [d (get e "data")] (and (coll? d) (empty? d))))
+           (and (contains? #{"call" "cpp_call"} (get e "kind"))
+                (= "transient" (ir-op-name e))
+                (= 1 (count (get e "args")))
+                (ir-empty-collection? (first (get e "args")))))))
 
 (declare ir-value->lean)
 
@@ -9698,13 +9849,47 @@
              (ir-expr->lean (second args) env) ")")
         (str "((" (ir-expr->lean (first args) env) ") ++ ("
              (ir-expr->lean (second args) env) "))"))
-    (and (= op "assoc") (ir-any? (first args) env))
+    (or (= op "transient") (= op "persistent") (= op "persistent!"))
+      (if (and (:expect env) (ir-empty-collection? (first args)))
+        (ir-value->lean (first args) (dissoc env :expect) (:expect env))
+        (ir-expr->lean (first args) env))
+    (= op "with-meta")
+      (ir-expr->lean (first args) env)
+    (= op "meta")
+      (do (unsupported! "soundness: metadata is not modeled outside (with-meta x (meta y))") "none")
+    (or (= op "is_transientable") (= op "transientable?"))
+      (let [t (ir-type (first args) (dissoc env :expect))]
+        (if (and t (or (lean-map-type? t) (str/starts-with? t "List ")))
+          "true"
+          "false"))
+    (= op "find")
+      (let [target (first args)
+            k-s (ir-key->lean (second args) target env)
+            target-t (ir-type target (dissoc env :expect))
+            m-s (let [raw (ir-expr->lean target (dissoc env :expect))]
+                  (if (option-type? target-t) (str "(Option.getD " raw " [])") raw))]
+        (str "(Option.map (fun __jank_fv => (" k-s ", __jank_fv)) (List.lookup " k-s " " m-s "))"))
+    (= op "reduce-kv")
+      (let [m-node (nth args 2)
+            mt (ir-type m-node (dissoc env :expect))
+            kt (lean-map-key-type mt)
+            vt (lean-map-value-type mt)
+            acc (reduce-kv-type args env)
+            init-node (second args)
+            f (ir-fn-value->lean (first args) env [acc kt vt] acc)]
+        (if f
+          (str "(List.foldl (fun __jank_rkv_acc __jank_rkv_kv => " f
+               " __jank_rkv_acc __jank_rkv_kv.1 __jank_rkv_kv.2) "
+               (ir-value->lean init-node (dissoc env :expect) acc) " "
+               (ir-expr->lean m-node (dissoc env :expect)) ")")
+          (do (unsupported! "reduce-kv requires a supported 3-arg function") "[]")))
+    (and (or (= op "assoc") (= op "assoc_in_place") (= op "assoc!")) (ir-any? (first args) env))
       (reduce (fn [acc [k v]]
                 (str "(jank_val_assoc " acc " " (ir-value->lean k (dissoc env :expect) "JankVal") " "
                      (ir-value->lean v (dissoc env :expect) "JankVal") ")"))
               (ir-expr->lean (first args) (dissoc env :expect))
               (partition 2 (rest args)))
-    (= op "assoc")
+    (or (= op "assoc") (= op "assoc_in_place") (= op "assoc!"))
       (let [target (first args)
             struct? (ir-struct-type target env)
             target-t (ir-type target (dissoc env :expect))
@@ -9747,7 +9932,7 @@
                      v-s ")"))))
           (ir-expr->lean target env)
           (partition 2 (rest args)))))
-    (= op "dissoc")
+    (or (= op "dissoc") (= op "dissoc_in_place") (= op "dissoc!"))
       (reduce (fn [m k] (str "(jank_dissoc " m " " (ir-key->lean k (first args) env) ")"))
               (ir-expr->lean (first args) env)
               (rest args))
@@ -9905,17 +10090,20 @@
                    (let [item (list-element-type ty)]
                      (if item (ir-value->lean other (dissoc env :expect) item) (ir-expr->lean other env))))
                  ")")))
-    (= op "conj")
-      (let [ty (ir-type (first args) (dissoc env :expect))
-            item (when (and ty (not (lean-map-type? ty))) (list-element-type ty))]
-        (str "(" (ir-expr->lean (first args) env) " ++ ["
-             ;; An item of a collection of any-values is an any-value, and [k v] is a pair
-             ;; in a collection of pairs.
-             (if (or (= "JankVal" item)
-                     (and item (pair-type? item) (= "vector" (get (second args) "kind"))))
-               (ir-value->lean (second args) (dissoc env :expect) item)
-               (ir-expr->lean (second args) env))
-             "])"))
+    (or (= op "conj") (= op "conj_in_place") (= op "conj!"))
+      (let [ty (ir-type (first args) (dissoc env :expect))]
+        (if (lean-map-type? ty)
+          (let [kv-s (ir-expr->lean (second args) (dissoc env :expect))]
+            (str "(jank_assoc " (ir-expr->lean (first args) env) " (" kv-s ").1 (" kv-s ").2)"))
+          (let [item (when ty (list-element-type ty))]
+            (str "(" (ir-expr->lean (first args) env) " ++ ["
+                 ;; An item of a collection of any-values is an any-value, and [k v] is a pair
+                 ;; in a collection of pairs.
+                 (if (or (= "JankVal" item)
+                         (and item (pair-type? item) (= "vector" (get (second args) "kind"))))
+                   (ir-value->lean (second args) (dissoc env :expect) item)
+                   (ir-expr->lean (second args) env))
+                 "])"))))
     ;; An item before the others: of a collection, whichever, or of nil.
     (= op "cons")
       (let [ty (ir-cons-type args env)
@@ -13357,6 +13545,142 @@
         (run! (fn [part] (ir-refuse-late-reads! (first part) env (second part) readers))
               (ir-parts-with-time e env now? readers)))))
 
+(def transient-mut-ops
+  #{"assoc!" "assoc_in_place" "conj!" "conj_in_place" "dissoc!" "dissoc_in_place"})
+
+(defn- ir-transient-producer? [e]
+  (let [e (ir-unwrap-box e)]
+    (when (map? e)
+      (let [k (get e "kind")]
+        (cond
+          (contains? #{"call" "cpp_call"} k)
+            (let [op (ir-op-name e)]
+              (or (= op "transient") (contains? transient-mut-ops op)))
+          (= k "if_")
+            (or (ir-transient-producer? (get e "then"))
+                (ir-transient-producer? (get e "else")))
+          (= k "let") (ir-transient-producer? (get e "body"))
+          (= k "do_") (ir-transient-producer? (last (get e "body")))
+          :else false)))))
+
+(defn- ir-mutated-transients-in [e]
+  (cond
+    (sequential? e) (reduce into #{} (map ir-mutated-transients-in e))
+    (not (map? e)) #{}
+    (= "function" (get e "kind"))
+      (reduce (fn [acc arity]
+                (let [pnames (into #{} (map name (get arity "params")))
+                      sub (ir-mutated-transients-in (get arity "body"))]
+                  (into acc (remove pnames sub))))
+              #{}
+              (get e "arities"))
+    (= "let" (get e "kind"))
+      (loop [ps (seq (get e "pairs")) bound #{} acc #{}]
+        (if (nil? ps)
+          (into acc (remove bound (ir-mutated-transients-in (get e "body"))))
+          (let [[nm v] (first ps)
+                sub (remove bound (ir-mutated-transients-in v))]
+            (recur (next ps) (conj bound (name nm)) (into acc sub)))))
+    (contains? #{"call" "cpp_call"} (get e "kind"))
+      (let [op (ir-op-name e)
+            args (get e "args")
+            sub (reduce into #{} (map ir-mutated-transients-in args))
+            t0 (when (and (contains? transient-mut-ops op) (seq args))
+                 (ir-unwrap-box (first args)))]
+        (if (and (map? t0) (= "local_reference" (get t0 "kind")))
+          (conj sub (name (get t0 "name")))
+          sub))
+    :else (reduce into #{}
+                  (map (fn [k] (when-not (ir-skip-key? k) (ir-mutated-transients-in (get e k))))
+                       (keys e)))))
+
+(defn- ir-uses-any-local? [e names]
+  (cond
+    (empty? names) false
+    (sequential? e) (boolean (some (fn [x] (ir-uses-any-local? x names)) e))
+    (not (map? e)) false
+    (= "local_reference" (get e "kind")) (contains? names (name (get e "name")))
+    (= "let" (get e "kind"))
+      (loop [ps (seq (get e "pairs")) ns names]
+        (if (nil? ps)
+          (ir-uses-any-local? (get e "body") ns)
+          (let [[nm v] (first ps)]
+            (or (ir-uses-any-local? v ns)
+                (recur (next ps) (disj ns (name nm)))))))
+    :else (boolean (some (fn [k] (when-not (ir-skip-key? k) (ir-uses-any-local? (get e k) names)))
+                         (keys e)))))
+
+(defn ir-check-linear-transients!
+  "Verify linear (single-owner, non-aliased, persisted) use of Clojure/jank transients.
+  Soundly refuses: (1) discarded in-place mutations in non-tail `do_`, (2) reusing or
+  aliasing a transient local after mutating it in a `let` or sibling call arguments, and
+  (3) returning an un-persisted transient from a function."
+  [e]
+  (letfn [(check-expr [x tlocals]
+            (cond
+              (sequential? x) (run! (fn [item] (check-expr item tlocals)) x)
+              (not (map? x)) nil
+              (= "do_" (get x "kind"))
+                (let [forms (vec (or (get x "body") []))]
+                  (doseq [f (butlast forms)]
+                    (when (or (ir-transient-producer? f) (seq (ir-mutated-transients-in f)))
+                      (unsupported! "soundness: discarded transient mutation in non-tail do position (aliases in-place mutable state)"))
+                    (check-expr f tlocals))
+                  (when (seq forms) (check-expr (peek forms) tlocals)))
+              (= "let" (get x "kind"))
+                (loop [ps (seq (get x "pairs")) tl tlocals dead #{}]
+                  (if (nil? ps)
+                    (do
+                      (when (ir-uses-any-local? (get x "body") dead)
+                        (unsupported! "soundness: transient local reused after in-place mutation (non-linear aliasing)"))
+                      (check-expr (get x "body") tl))
+                    (let [[nm v] (first ps)
+                          nm-s (name nm)]
+                      (when (ir-uses-any-local? v dead)
+                        (unsupported! "soundness: transient local reused after in-place mutation (non-linear aliasing)"))
+                      (check-expr v tl)
+                      (let [muts (ir-mutated-transients-in v)
+                            v0 (ir-unwrap-box v)
+                            alias-t? (and (map? v0) (= "local_reference" (get v0 "kind"))
+                                          (contains? tl (name (get v0 "name"))))
+                            tl2 (if (or (ir-transient-producer? v) alias-t?)
+                                  (conj tl nm-s)
+                                  (disj tl nm-s))
+                            dead2 (into (disj dead nm-s) muts)
+                            dead2 (if alias-t? (conj dead2 (name (get v0 "name"))) dead2)]
+                        (recur (next ps) tl2 dead2)))))
+              (= "if_" (get x "kind"))
+                (do
+                  (check-expr (get x "condition") tlocals)
+                  (let [muts (ir-mutated-transients-in (get x "condition"))]
+                    (when (or (ir-uses-any-local? (get x "then") muts)
+                              (ir-uses-any-local? (get x "else") muts))
+                      (unsupported! "soundness: transient local reused after mutation in if condition")))
+                  (check-expr (get x "then") tlocals)
+                  (check-expr (get x "else") tlocals))
+              (contains? #{"call" "cpp_call"} (get x "kind"))
+                (let [args (vec (or (get x "args") []))]
+                  (loop [i 0 dead #{}]
+                    (when (< i (count args))
+                      (let [a (nth args i)]
+                        (when (ir-uses-any-local? a dead)
+                          (unsupported! "soundness: transient local mutated in one argument and reused in another"))
+                        (check-expr a tlocals)
+                        (recur (inc i) (into dead (ir-mutated-transients-in a)))))))
+              (= "function" (get x "kind"))
+                (doseq [arity (get x "arities")]
+                  (check-expr (get arity "body") tlocals))
+              :else
+                (doseq [k (keys x)]
+                  (when-not (ir-skip-key? k)
+                    (check-expr (get x k) tlocals)))))]
+    (when (and (map? e) (= "function" (get e "kind")))
+      (doseq [arity (get e "arities")]
+        (let [body (get arity "body")]
+          (check-expr body #{})
+          (when (ir-transient-producer? body)
+            (unsupported! "soundness: function returns an un-persisted transient (must call persistent!)")))))))
+
 (defn ir-def->lean [key src ir env]
   (let [form (expand-in-ns (read-string src) (:ns env))
         source-value (last form)
@@ -13369,6 +13693,9 @@
         base-name (get (:names env) key (lean-name key))
         state-param (str "(" (:state-var env) " : JankState) ")
         state-ret (fn [ret] (if stateful? (str ret " × JankState") ret))]
+    (when (and (not (get (deref lean-fns) key))
+               (not (contains? (deref unknown-fns) key)))
+      (ir-check-linear-transients! ir-value))
     (when (and stateful? (not (contains? (deref unknown-fns) key)))
       (ir-refuse-late-reads! ir-value env false #{}))
     (cond

@@ -35,6 +35,8 @@ namespace lean_kernel {
   /* The source file of namespace `ns` on the module path ("a.jar:b/c.jank" within a
    * JAR), or "" when it has none or comes with jank. */
   jank::runtime::object_ref module_source_path(jank::runtime::object_ref ns);
+  /* Like module_source_path, including jank's own core modules (e.g. "clojure.core"). */
+  jank::runtime::object_ref core_module_source_path(jank::runtime::object_ref ns);
   jank::runtime::object_ref read_source(jank::runtime::object_ref path);
   /* Whether the file was modified after this process started, so what was loaded from
    * it may not be what it says now. */

@@ -475,11 +475,8 @@ namespace lean_kernel {
     capture_code(buf.str(), initial_ns, 0);
   }
 
-  jank::runtime::object_ref module_source_path(jank::runtime::object_ref ns) {
+  jank::runtime::object_ref core_module_source_path(jank::runtime::object_ref ns) {
     auto const module{ to_std(ns) };
-    if(jank::runtime::module::is_core_module(module)) {
-      return jstr("");
-    }
     auto const found{ jank::runtime::__rt_ctx->module_loader.find(
       module, jank::runtime::module::origin::source) };
     if(found.is_err()) {
@@ -497,6 +494,14 @@ namespace lean_kernel {
       return jstr(std::string{ jar.data(), jar.size() } + ":" + path);
     }
     return jstr(path);
+  }
+
+  jank::runtime::object_ref module_source_path(jank::runtime::object_ref ns) {
+    auto const module{ to_std(ns) };
+    if(jank::runtime::module::is_core_module(module)) {
+      return jstr("");
+    }
+    return core_module_source_path(ns);
   }
 
   jank::runtime::object_ref read_source(jank::runtime::object_ref path) {

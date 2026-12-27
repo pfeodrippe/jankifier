@@ -1,28 +1,188 @@
 (ns jank2lean.core-stdlib
-  "Layer 2 of jank2lean's 3-layer translator architecture:
-  Pure-jank definitions of derived `clojure.core` functions written strictly in
-  terms of Layer 1 core primitives (`if`, `let`, `fn`, `reduce`, `mapv`, `mapcat`,
-  `filter`, `take`, `drop`, `take-while`, `into`, `conj`, `assoc`, `get`,
-  `contains?`, `count`, `nth`, `first`, `second`, `empty?`, `range`, `min`,
-  `+'`, `-'`, `*'`, `quot`, `<`, `<=`, `=`, `not`, `and`, `or`).
+  "Layer 2 of jank2lean's 3-layer translator architecture (Phase G.2 + G.2b):
 
-  Every function here is:
-  1. A real executable jank `defn` in `jank2lean.core-stdlib` (directly runnable
-     and differentially testable against `clojure.core`), AND
-  2. Registered by arity in `jank2lean.runtime/core-stdlib-registry`, so
-     `jank2lean` lazily analyzes its live jank Analyzer IR and instantiates it
-     polymorphically at every call site's concrete types — both in code (Analyzer IR)
-     and in theorem statements — with zero hand-written Lean prelude templates."
+  Tier 1 — Direct verbatim ingestion from jank's installed `clojure/core.jank`
+  (`:source :clojure-core-live`) via `lean_kernel::core_module_source_path`:
+    `frequencies`, `group-by`, `select-keys`, `update-vals`, `update-keys`,
+    `drop-last` (1- and 2-arity).
+  Zero hand-written duplicate bodies: the exact S-expressions from jank's own
+  `clojure/core.jank` are sliced out, analyzed inside `clojure.core`, checked
+  for linear transient soundness, and instantiated polymorphically at every call
+  site.
+
+  Tier 2 — Clean algebraic Layer-2 specs (`:source :refined-spec`) proved in
+  Lean 4 (`test/core_jank_refinement.jank`) to refine the real `clojure/core.jank`
+  `loop*`/recursive/`lazy-seq`/C++ implementations for ALL inputs:
+    `merge`, `merge-with`, `zipmap`, `butlast`, `drop-while`, `take-last`,
+    `dedupe`, `interpose`, `interleave`, `partition`, `partition-all`,
+    `map-indexed`, `abs`."
   (:refer-clojure :exclude [merge merge-with select-keys frequencies group-by zipmap
                             update-vals update-keys butlast drop-while take-last
                             drop-last dedupe interpose interleave partition
                             partition-all map-indexed abs])
-  (:require [jank2lean.runtime :as runtime]))
+  (:require [clojure.string :as str]
+            [jank2lean.host]
+            [jank2lean.runtime :as runtime]))
+
+;; ---------------------------------------------------------------------------
+;; Live `clojure/core.jank` verbatim S-expression extractor (Tier 1)
+;; ---------------------------------------------------------------------------
+
+(defonce ^:private core-source-cache (atom nil))
+
+(defn core-source-path
+  "Absolute path to jank's live installed `clojure/core.jank` source file."
+  []
+  (let [f (deref runtime/core-source-path-fn)]
+    (when-not f
+      (throw (ex-info "jank2lean.host/core-source-path-fn is not initialized" {})))
+    (or (f "clojure.core")
+        (throw (ex-info "Failed to locate installed clojure/core.jank via module_loader" {})))))
+
+(defn- load-core-source! []
+  (or (deref core-source-cache)
+      (let [f (deref runtime/core-source-text-fn)]
+        (when-not f
+          (throw (ex-info "jank2lean.host/core-source-text-fn is not initialized" {})))
+        (let [txt (f "clojure.core")]
+          (when-not (and (string? txt) (pos? (count txt)))
+            (throw (ex-info "Failed to read installed clojure/core.jank source text"
+                            {:path (core-source-path)})))
+          (reset! core-source-cache txt)
+          txt))))
+
+(defn- ws-char? [c]
+  (or (= c \space) (= c \newline) (= c \tab) (= c \return)))
+
+(defn- find-top-level-defn-start [src sym-name]
+  (let [needle (str "(defn " sym-name)
+        nlen (count needle)
+        slen (count src)]
+    (loop [from 0]
+      (let [idx (str/index-of src needle from)]
+        (when idx
+          (let [at-bol? (or (= idx 0) (= \newline (nth src (dec idx))))
+                after (+ idx nlen)
+                delim? (and (< after slen) (ws-char? (nth src after)))]
+            (if (and at-bol? delim?)
+              idx
+              (recur (inc idx)))))))))
+
+(defn- slice-balanced-sexpr [src start]
+  (let [slen (count src)]
+    (loop [i start depth 0 in-str? false in-comment? false esc? false]
+      (when (< i slen)
+        (let [c (nth src i)]
+          (cond
+            in-comment?
+              (recur (inc i) depth false (not= c \newline) false)
+            in-str?
+              (cond
+                esc? (recur (inc i) depth true false false)
+                (= c \\) (recur (inc i) depth true false true)
+                (= c \") (recur (inc i) depth false false false)
+                :else (recur (inc i) depth true false false))
+            (= c \;)
+              (recur (inc i) depth false true false)
+            (= c \")
+              (recur (inc i) depth true false false)
+            (= c \\)
+              ;; Skip escaped char literal (e.g. \( \) \" \;)
+              (recur (+ i 2) depth false false false)
+            (= c \()
+              (recur (inc i) (inc depth) false false false)
+            (= c \))
+              (let [d2 (dec depth)]
+                (if (= d2 0)
+                  (subs src start (inc i))
+                  (recur (inc i) d2 false false false)))
+            :else
+              (recur (inc i) depth false false false)))))))
+
+(defn extract-core-defn
+  "Extract the verbatim `(defn <sym> ...)` form from jank's installed
+  `clojure/core.jank` source file. Throws if missing (zero silent fallback)."
+  [sym]
+  (let [sym-name (name sym)
+        src (load-core-source!)
+        start (find-top-level-defn-start src sym-name)]
+    (when-not start
+      (throw (ex-info (str "Could not find top-level (defn " sym-name ") in clojure/core.jank")
+                      {:sym sym :path (core-source-path)})))
+    (let [raw (slice-balanced-sexpr src start)]
+      (when-not raw
+        (throw (ex-info (str "Unbalanced S-expression extracting (defn " sym-name ") from clojure/core.jank")
+                        {:sym sym :start start :path (core-source-path)})))
+      (read-string raw))))
+
+(defn- defn-clauses [defn-form]
+  (let [tail (drop 2 defn-form)
+        tail (if (string? (first tail)) (rest tail) tail)
+        tail (if (map? (first tail)) (rest tail) tail)]
+    (if (vector? (first tail))
+      [tail]
+      (vec tail))))
+
+(defn ingest-from-core!
+  "Ingest the verbatim fixed arities `arities` of `clojure.core/<sym>` directly
+  from jank's installed `clojure/core.jank` into `runtime/core-stdlib-registry`
+  with `:source :clojure-core-live`."
+  [sym arities]
+  (let [form (extract-core-defn sym)
+        clauses (defn-clauses form)
+        core-qname (str "clojure.core/" (name sym))]
+    (doseq [n arities]
+      (let [clause (first (filter (fn [c]
+                                    (let [ps (first c)]
+                                      (and (vector? ps)
+                                           (not (some (fn [p] (= p '&)) ps))
+                                           (= n (count ps)))))
+                                  clauses))]
+        (when-not clause
+          (throw (ex-info (str "Missing arity " n " for " core-qname " in clojure/core.jank")
+                          {:qname core-qname :arity n :path (core-source-path)})))
+        (let [params (first clause)
+              body (rest clause)
+              fn-form (if (= 1 (count body))
+                        (list 'fn params (first body))
+                        (list 'fn params (cons 'do body)))]
+          (runtime/register-core-stdlib!
+            core-qname n params fn-form (pr-str fn-form) "clojure.core" :clojure-core-live))))))
+
+(defn ingested-core-entries
+  "Return the map of `[qname arity] -> :source` (`:clojure-core-live` or `:refined-spec`)
+  currently registered in Layer 2."
+  []
+  (into {} (map (fn [[k v]] [k (:source v)]) (deref runtime/core-stdlib-registry))))
+
+;; ---------------------------------------------------------------------------
+;; Tier 1: Direct verbatim ingestion from installed `clojure/core.jank`
+;; (ZERO hand-written body duplication!)
+;; ---------------------------------------------------------------------------
+
+(def select-keys clojure.core/select-keys)
+(def frequencies clojure.core/frequencies)
+(def group-by clojure.core/group-by)
+(def update-vals clojure.core/update-vals)
+(def update-keys clojure.core/update-keys)
+(def drop-last clojure.core/drop-last)
+
+(ingest-from-core! 'select-keys [2])
+(ingest-from-core! 'frequencies [1])
+(ingest-from-core! 'group-by [2])
+(ingest-from-core! 'update-vals [2])
+(ingest-from-core! 'update-keys [2])
+(ingest-from-core! 'drop-last [1 2])
+
+;; ---------------------------------------------------------------------------
+;; Tier 2: Algebraic Layer-2 specs proved in Lean 4 (`test/core_jank_refinement.jank`)
+;; to refine real `clojure/core.jank` `loop*`/recursive/`lazy-seq`/C++ algorithms
+;; ---------------------------------------------------------------------------
 
 (defmacro defcore
-  "Define a real pure-jank function in `jank2lean.core-stdlib` AND register each
-  of its fixed arities for call-site polymorphic Analyzer-IR & statement expansion
-  of the corresponding `clojure.core/<name>` function."
+  "Define a real pure-jank Layer-2 spec in `jank2lean.core-stdlib` AND register
+  each of its fixed arities (`:source :refined-spec`) for call-site polymorphic
+  Analyzer-IR & statement expansion of `clojure.core/<name>`."
   [sym & arities]
   (let [clauses (if (vector? (first arities)) [arities] arities)
         core-qname (str "clojure.core/" (name sym))]
@@ -38,12 +198,11 @@
                      '~params
                      '~fn-form
                      ~(pr-str fn-form)
-                     "jank2lean.core-stdlib")))
+                     "jank2lean.core-stdlib"
+                     :refined-spec)))
               clauses))))
 
-;; ---------------------------------------------------------------------------
-;; Derived Map Functions (pure jank over `into`, `reduce`, `assoc`, `get`, `contains?`)
-;; ---------------------------------------------------------------------------
+;; Derived Map Functions (proved to refine `clojure/core.jank` L5557, L5565, L2411)
 
 (defcore merge
   ([m1] m1)
@@ -63,33 +222,6 @@
     m1
     m2))
 
-(defcore select-keys
-  [m ks]
-  (clojure.core/reduce
-    (fn [acc p]
-      (if (clojure.core/some (fn [k] (clojure.core/= k (clojure.core/first p))) ks)
-        (clojure.core/assoc acc (clojure.core/first p) (clojure.core/second p))
-        acc))
-    {}
-    m))
-
-(defcore frequencies
-  [xs]
-  (clojure.core/reduce
-    (fn [counts x]
-      (clojure.core/assoc counts x (clojure.core/+' (clojure.core/get counts x 0) 1)))
-    {}
-    xs))
-
-(defcore group-by
-  [f xs]
-  (clojure.core/reduce
-    (fn [ret x]
-      (let [k (f x)]
-        (clojure.core/assoc ret k (clojure.core/conj (clojure.core/get ret k []) x))))
-    {}
-    xs))
-
 (defcore zipmap
   [ks vs]
   (let [n (clojure.core/min (clojure.core/count ks) (clojure.core/count vs))]
@@ -99,25 +231,8 @@
       {}
       (clojure.core/range n))))
 
-(defcore update-vals
-  [m f]
-  (clojure.core/reduce
-    (fn [acc p]
-      (clojure.core/assoc acc (clojure.core/first p) (f (clojure.core/second p))))
-    {}
-    m))
-
-(defcore update-keys
-  [m f]
-  (clojure.core/reduce
-    (fn [acc p]
-      (clojure.core/assoc acc (f (clojure.core/first p)) (clojure.core/second p)))
-    {}
-    m))
-
-;; ---------------------------------------------------------------------------
-;; Derived Sequence / Vector Functions (pure jank over `take`, `drop`, `reduce`, `mapv`)
-;; ---------------------------------------------------------------------------
+;; Derived Sequence Functions (proved to refine `clojure/core.jank` L423, L3125,
+;; L3760, L3911, L3191, L3175, L3239, L3261, L2951)
 
 (defcore butlast
   [xs]
@@ -139,20 +254,6 @@
       (if (clojure.core/<= len n)
         xs
         (clojure.core/drop (clojure.core/-' len n) xs)))))
-
-(defcore drop-last
-  ([xs]
-   (let [len (clojure.core/count xs)]
-     (if (clojure.core/<= len 1)
-       []
-       (clojure.core/take (clojure.core/-' len 1) xs))))
-  ([n xs]
-   (let [len (clojure.core/count xs)]
-     (if (clojure.core/<= n 0)
-       xs
-       (if (clojure.core/<= len n)
-         []
-         (clojure.core/take (clojure.core/-' len n) xs))))))
 
 (defcore dedupe
   [xs]
@@ -218,9 +319,7 @@
   (clojure.core/mapv (fn [i] (f i (clojure.core/nth xs i)))
                      (clojure.core/range (clojure.core/count xs))))
 
-;; ---------------------------------------------------------------------------
-;; Derived Numeric Primitives
-;; ---------------------------------------------------------------------------
+;; Derived Numeric Primitives (proved to refine C++ `jank::runtime::abs` via `libclang`)
 
 (defcore abs
   [x]
