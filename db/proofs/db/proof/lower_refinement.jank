@@ -24,10 +24,15 @@
   (:require [jank2lean :as l :refer [by ?_]]
             [jank2lean.d2-cert :as d2]
             [db.disk :as disk]
+            [db.rows :as rows]
+            [db.engine :as engine]
+            [db.ranges :as ranges]
+            [db.watch :as watch]
             [db.bloom :as bloom]
             [db.http-kv :as http-kv]
             [db.lease :as lease]
             [db.txn :as txn]
+            [lean.string :as String]
             [lean.int32 :as Int32]))
 
 ;; ---------------------------------------------------------------------------
@@ -292,6 +297,121 @@
 (d2/def-auto-d2-cert d2-cert-auto-db-bloom-bits auto-ir-db-bloom-bits
   db.bloom/default-bits :i32 [] :i32)
 
+;; Phase J.2: Full-Core DB D2 Certificates (`db.rows`, `db.txn`, `db.ranges`, `db.watch`, `db.bloom`)
+(l/defstruct-model D2Row
+  [[:key :string]
+   [:version :i64]
+   [:value :string]])
+
+(l/defstruct-model D2Event
+  [[:key :string]
+   [:value :string]
+   [:version :i64]
+   [:deleted? :bool]])
+
+(defn encode-d2-row [r]
+  (d2/dv-map
+    (assoc (assoc (assoc (d2/d2-empty-map)
+                         :key (d2/da-str (:key r)))
+                  :version (d2/da-i64 (:version r)))
+           :value (d2/da-str (:value r)))))
+(l/defschema encode-d2-row [[r D2Row]] d2/D2Val)
+
+(defn encode-maybe-d2-row [r]
+  (if (nil? r) (d2/dv-nil) (encode-d2-row r)))
+(l/defschema encode-maybe-d2-row [[r [:maybe D2Row]]] d2/D2Val)
+
+(defn encode-d2-event [ev]
+  (d2/dv-map
+    (assoc (assoc (assoc (assoc (d2/d2-empty-map)
+                                :key (d2/da-str (:key ev)))
+                         :value (d2/da-str (:value ev)))
+                  :version (d2/da-i64 (:version ev)))
+           :deleted? (d2/da-bool (:deleted? ev)))))
+(l/defschema encode-d2-event [[ev D2Event]] d2/D2Val)
+
+(d2/register-type-encoder! 'D2Row 'db.proof.lower-refinement/encode-d2-row)
+(d2/register-type-encoder! [:maybe 'D2Row] 'db.proof.lower-refinement/encode-maybe-d2-row)
+(d2/register-type-encoder! 'D2Event 'db.proof.lower-refinement/encode-d2-event)
+
+(l/defschema db.rows/before? [[a D2Row] [b D2Row]] :bool)
+(l/defschema db.rows/deleted-by? [[row D2Row] [oldest :i64]] :bool)
+(l/defschema db.rows/row-size [[row D2Row]] :nat)
+(l/defschema db.rows/hidden? [[previous [:maybe D2Row]] [row D2Row] [oldest :i64]] :bool)
+(l/defschema db.rows/left-out? [[previous [:maybe D2Row]] [row D2Row] [oldest :i64] [no-older :bool]] :bool)
+(l/defschema db.txn/user-key [[key :string]] :string)
+(l/defschema db.txn/client-key [[client :string]] :string)
+(l/defschema db.txn/end-key [[end [:maybe :string]]] :string)
+(l/defschema db.engine/before-key? [[key :string] [end [:maybe :string]]] :bool)
+(l/defschema db.ranges/in-range? [[key :string] [from :string] [end [:maybe :string]]] :bool)
+(l/defschema db.ranges/least-key [[a [:maybe :string]] [b [:maybe :string]]] [:maybe :string])
+(l/defschema db.watch/default-limit [] :i32)
+(l/defschema db.watch/starts-with-prefix? [[s :string] [prefix :string]] :bool)
+(l/defschema db.watch/user-row? [[row D2Row]] :bool)
+(l/defschema db.watch/strip-user-key [[k :string]] :string)
+(l/defschema db.watch/matching-row? [[row D2Row] [from-version :i64] [prefix :string]] :bool)
+(l/defschema db.watch/row->event [[row D2Row]] D2Event)
+(l/defschema db.watch/event-before? [[a D2Event] [b D2Event]] :bool)
+(l/defschema db.watch/version-too-old? [[from-version :i64] [oldest :i64]] :bool)
+(l/defschema db.bloom/hash-step [[h :i64] [c :char] [mul :i64]] :i64)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-rows-before auto-ir-db-rows-before
+  db.rows/before? :i64 [[a D2Row] [b D2Row]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-rows-deleted-by auto-ir-db-rows-deleted-by
+  db.rows/deleted-by? :i64 [[row D2Row] [oldest :i64]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-rows-size auto-ir-db-rows-size
+  db.rows/row-size :nat [[row D2Row]] :nat)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-rows-hidden auto-ir-db-rows-hidden
+  db.rows/hidden? :i64 [[previous [:maybe D2Row]] [row D2Row] [oldest :i64]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-rows-left-out auto-ir-db-rows-left-out
+  db.rows/left-out? :i64 [[previous [:maybe D2Row]] [row D2Row] [oldest :i64] [no-older :bool]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-txn-user-key auto-ir-db-txn-user-key
+  db.txn/user-key :nat [[key :string]] :string)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-txn-client-key auto-ir-db-txn-client-key
+  db.txn/client-key :nat [[client :string]] :string)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-txn-end-key auto-ir-db-txn-end-key
+  db.txn/end-key :nat [[end [:maybe :string]]] :string)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-ranges-in-range auto-ir-db-ranges-in-range
+  db.ranges/in-range? :nat [[key :string] [from :string] [end [:maybe :string]]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-ranges-least-key auto-ir-db-ranges-least-key
+  db.ranges/least-key :nat [[a [:maybe :string]] [b [:maybe :string]]] [:maybe :string])
+
+(d2/def-auto-d2-cert d2-cert-auto-db-watch-default-limit auto-ir-db-watch-default-limit
+  db.watch/default-limit :i32 [] :i32)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-watch-starts-with auto-ir-db-watch-starts-with
+  db.watch/starts-with-prefix? :nat [[s :string] [prefix :string]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-watch-user-row auto-ir-db-watch-user-row
+  db.watch/user-row? :nat [[row D2Row]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-watch-strip-user-key auto-ir-db-watch-strip-user-key
+  db.watch/strip-user-key :nat [[k :string]] :string)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-watch-matching-row auto-ir-db-watch-matching-row
+  db.watch/matching-row? :nat [[row D2Row] [from-version :i64] [prefix :string]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-watch-row-to-event auto-ir-db-watch-row-to-event
+  db.watch/row->event :nat [[row D2Row]] D2Event)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-watch-event-before auto-ir-db-watch-event-before
+  db.watch/event-before? :i64 [[a D2Event] [b D2Event]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-watch-version-too-old auto-ir-db-watch-version-too-old
+  db.watch/version-too-old? :i64 [[from-version :i64] [oldest :i64]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-bloom-hash-step auto-ir-db-bloom-hash-step
+  db.bloom/hash-step :i64 [[h :i64] [c :char] [mul :i64]] :i64)
+
 (l/defthm d2-composed-db-lease-and-limits-safety
   "DEEP-IR COMPOSED THEOREM FOR `db` (TCB-SHRUNK, ∀ expires-at version :i32):
   Proves DIRECTLY over `d2-eval` on the LIVE jank Analyzer IR of real `db.lease`,
@@ -358,6 +478,75 @@
   (<= version expires-at))
 (l/defschema buggy-lease-alive? [[expires-at :i32] [version :i32]] :bool)
 
+(l/defthm d2-composed-db-rows-watch-txn-safety
+  "DEEP-IR COMPOSED THEOREM FOR `db` (Phase J.2):
+  Proves DIRECTLY over `d2-eval` on the LIVE Analyzer IR of REAL `db.rows`,
+  `db.txn`, `db.watch`, and `db.ranges`:
+  1. `txn/user-key` and `txn/client-key` NEVER collide (`\"k\" ++ k != \"c\" ++ c`).
+  2. `txn/end-key` maps `nil` to `\"l\"` and `some s` to `(txn/user-key s)`.
+  3. `watch/version-too-old?` is `true` iff `oldest > 0 ∧ from-version < oldest`.
+  4. `rows/deleted-by?` is `false` whenever `(:value row) != \"\"` or `(:version row) > oldest`.
+  5. `watch/default-limit` is `256` (> 0)."
+  [[k :string] [c :string] [row D2Row] [from-v :i64] [oldest :i64]]
+  (and (not= (d2/d2-eval (auto-ir-db-txn-user-key) [(d2/dv-str k)])
+             (d2/d2-eval (auto-ir-db-txn-client-key) [(d2/dv-str c)]))
+       (= (d2/d2-eval (auto-ir-db-txn-end-key) [(d2/dv-nil)])
+          (d2/dv-str "l"))
+       (= (d2/d2-eval (auto-ir-db-txn-end-key) [(d2/dv-str k)])
+          (d2/d2-eval (auto-ir-db-txn-user-key) [(d2/dv-str k)]))
+       (l/iff (= (d2/d2-eval (auto-ir-db-watch-version-too-old)
+                             [(d2/dv-i64 from-v) (d2/dv-i64 oldest)])
+                 (d2/dv-bool true))
+              (and (< 0 oldest) (< from-v oldest)))
+       (l/=> (or (not= (:value row) "") (< oldest (:version row)))
+             (= (d2/d2-eval (auto-ir-db-rows-deleted-by)
+                            [(encode-d2-row row) (d2/dv-i64 oldest)])
+                (d2/dv-bool false)))
+       (= (l/int (d2/d2-as-i32 (d2/d2-eval (auto-ir-db-watch-default-limit) []))) 256))
+  {:uses [d2-cert-auto-db-txn-user-key d2-cert-auto-db-txn-client-key
+          d2-cert-auto-db-txn-end-key d2-cert-auto-db-watch-version-too-old
+          d2-cert-auto-db-rows-deleted-by d2-cert-auto-db-watch-default-limit]
+   :proof
+   [(l/have hend-nil := (d2-cert-auto-db-txn-end-key nil))
+    (l/have hend-k := (d2-cert-auto-db-txn-end-key (l/some-val k)))
+    (l/simp [d2/d2-encode-maybe-str] :at hend-nil)
+    (l/simp [d2/d2-encode-maybe-str] :at hend-k)
+    (l/rw [(d2-cert-auto-db-txn-user-key k)
+           (d2-cert-auto-db-txn-client-key c)
+           hend-nil
+           hend-k
+           (d2-cert-auto-db-watch-version-too-old from-v (by l/omega) oldest (by l/omega))
+           (d2-cert-auto-db-rows-deleted-by row oldest (by l/omega))
+           (d2-cert-auto-db-watch-default-limit)])
+    (l/simp [d2/d2-as-i32 txn/user-key txn/client-key txn/end-key
+             watch/version-too-old? rows/deleted-by? watch/default-limit])
+    (l/refine [?_ ?_])
+    [(l/intro h)
+     (l/rw [(l/<- String/toList-inj)] :at h)
+     (l/simp [String/toList-append] :at h)]
+    [(l/intro h)
+     (l/rcases h [h1 h2])
+     [(l/simp [h1])]
+     [(l/intro _) l/omega]]]})
+
+(defn buggy-version-too-old? [from-version oldest]
+  (and (pos? oldest) (<= from-version oldest)))
+(l/defschema buggy-version-too-old? [[from-version :i64] [oldest :i64]] :bool)
+
+(l/defthm d2-db-mutant-buggy-version-too-old-fails
+  "NEGATIVE D2 MUTANT: using `<=` instead of `<` in `version-too-old?` fails to certify against live IR."
+  [[from-version :i64] [oldest :i64]]
+  (= (d2/d2-eval (auto-ir-db-watch-version-too-old)
+                 [(d2/dv-i64 from-version) (d2/dv-i64 oldest)])
+     (d2/dv-bool (buggy-version-too-old? from-version oldest)))
+  {:expect :error
+   :proof
+   [(l/simp [auto-ir-db-watch-version-too-old buggy-version-too-old?
+             d2/d2-eval d2/d2-step d2/d2-eval-pure-ins d2/d2-eval-mid
+             d2/d2-eval-leaf d2/d2-eval-un d2/d2-eval-bin d2/d2-pos-poly
+             d2/d2-lt-poly d2/d2-reg-get d2/d2-as-i64 d2/d2-truthy?])
+    l/omega]})
+
 (l/defthm d2-db-mutant-buggy-lease-alive-fails
   "NEGATIVE D2 MUTANT: using `<=` instead of `<` in `alive?` FAILS to certify
   against the REAL live Analyzer IR of `db.lease/alive?`."
@@ -392,4 +581,27 @@
        (= (d2/d2-eval (auto-ir-db-lease-safe-retention) [(d2/dv-i64 10) (d2/dv-i64 25)])
           (d2/dv-i64 (lease/safe-retention 10 25)))
        (= (d2/d2-eval (auto-ir-db-lease-client-expired) [(d2/dv-i64 5) (d2/dv-i64 20) (d2/dv-i64 10)])
-          (d2/dv-bool (lease/client-row-expired? 5 20 10)))))
+          (d2/dv-bool (lease/client-row-expired? 5 20 10)))
+       (= (d2/d2-eval (auto-ir-db-txn-user-key) [(d2/dv-str "foo")])
+          (d2/dv-str (txn/user-key "foo")))
+       (= (d2/d2-eval (auto-ir-db-txn-end-key) [(d2/dv-nil)])
+          (d2/dv-str (txn/end-key nil)))
+       (= (d2/d2-eval (auto-ir-db-watch-starts-with) [(d2/dv-str "abc") (d2/dv-str "ab")])
+          (d2/dv-bool (watch/starts-with-prefix? "abc" "ab")))
+       (= (d2/d2-eval (auto-ir-db-watch-strip-user-key) [(d2/dv-str "kabc")])
+          (d2/dv-str (watch/strip-user-key "kabc")))
+       (= (d2/d2-eval (auto-ir-db-watch-user-row) [(encode-d2-row {:key "kabc" :version 5 :value "v"})])
+          (d2/dv-bool (watch/user-row? {:key "kabc" :version 5 :value "v"})))
+       (= (d2/d2-eval (auto-ir-db-watch-matching-row)
+                      [(encode-d2-row {:key "kabc" :version 5 :value "v"}) (d2/dv-i64 3) (d2/dv-str "ab")])
+          (d2/dv-bool (watch/matching-row? {:key "kabc" :version 5 :value "v"} 3 "ab")))
+       (= (d2/d2-eval (auto-ir-db-watch-row-to-event) [(encode-d2-row {:key "kabc" :version 5 :value ""})])
+          (encode-d2-event (watch/row->event {:key "kabc" :version 5 :value ""})))
+       (= (d2/d2-eval (auto-ir-db-rows-before)
+                      [(encode-d2-row {:key "a" :version 5 :value "x"})
+                       (encode-d2-row {:key "a" :version 3 :value "y"})])
+          (d2/dv-bool (rows/before? {:key "a" :version 5 :value "x"} {:key "a" :version 3 :value "y"})))
+       (= (d2/d2-eval (auto-ir-db-ranges-least-key) [(d2/dv-nil) (d2/dv-str "a")])
+          (d2/d2-encode-maybe-str (ranges/least-key nil "a")))
+       (= (d2/d2-eval (auto-ir-db-bloom-hash-step) [(d2/dv-i64 5381) (d2/dv-char \A) (d2/dv-i64 31)])
+          (d2/dv-i64 (bloom/hash-step 5381 \A 31)))))

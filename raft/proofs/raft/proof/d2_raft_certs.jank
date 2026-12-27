@@ -9,10 +9,12 @@
 
   Downstream composed theorems then prove full-stack safety invariants DIRECTLY
   over `d2-eval` on the live Analyzer IR."
-  (:require [jank2lean :as l :refer [by]]
+  (:require [jank2lean :as l :refer [by ?_]]
             [jank2lean.d2-cert :as d2]
             [raft.core :as core]
             [raft.protocol :as protocol]
+            [raft.ops :as ops]
+            [raft.sm :as sm]
             [raft.server :as server]
             [raft.metrics :as metrics]
             [raft.tcp :as tcp]
@@ -23,7 +25,7 @@
             [lean.int :as Int]
             [lean.int32 :as Int32]))
 
-;; Minimal struct models for non-scalar D2 certificates (Phase I.2)
+;; Minimal struct models for non-scalar D2 certificates (Phase I.2 & J.2)
 (l/defstruct-model D2RaftState
   [[:id :i32]
    [:peers [:vec :i32]]
@@ -34,6 +36,16 @@
   [[:active :bool]
    [:next-term :nat]
    [:votes [:vec :i32]]])
+
+(l/defstruct-model D2TimeoutMsg
+  [[:type :keyword]
+   [:to :i32]
+   [:term :nat]])
+
+(l/defstruct-model D2LogEntry
+  [[:term :nat]
+   [:client-id :i32]
+   [:request-id :i32]])
 
 (defn encode-d2-raft-state [st]
   (d2/dv-map
@@ -52,6 +64,27 @@
            :votes (d2/da-vec-i32 (:votes pv)))))
 (l/defschema encode-d2-pre-vote [[pv D2PreVote]] d2/D2Val)
 
+(defn encode-d2-timeout-msg [msg]
+  (d2/dv-map
+    (assoc (assoc (assoc (d2/d2-empty-map)
+                         :type (d2/da-kw (:type msg)))
+                  :to (d2/da-i32 (:to msg)))
+           :term (d2/da-nat (:term msg)))))
+(l/defschema encode-d2-timeout-msg [[msg D2TimeoutMsg]] d2/D2Val)
+
+(defn encode-d2-log-entry [e]
+  (d2/dv-map
+    (assoc (assoc (assoc (d2/d2-empty-map)
+                         :term (d2/da-nat (:term e)))
+                  :client-id (d2/da-i32 (:client-id e)))
+           :request-id (d2/da-i32 (:request-id e)))))
+(l/defschema encode-d2-log-entry [[e D2LogEntry]] d2/D2Val)
+
+(d2/register-type-encoder! 'D2RaftState 'raft.proof.d2-raft-certs/encode-d2-raft-state)
+(d2/register-type-encoder! 'D2PreVote 'raft.proof.d2-raft-certs/encode-d2-pre-vote)
+(d2/register-type-encoder! 'D2TimeoutMsg 'raft.proof.d2-raft-certs/encode-d2-timeout-msg)
+(d2/register-type-encoder! 'D2LogEntry 'raft.proof.d2-raft-certs/encode-d2-log-entry)
+
 ;; The types of the production Raft guards & non-scalar fns being D2-certified
 (l/defschema raft.core/quorum [[peers [:vec :i32]]] :nat)
 (l/defschema raft.core/member? [[xs [:vec :i32]] [x :i32]] :bool)
@@ -59,10 +92,21 @@
 (l/defschema raft.core/add-vote-acc [[acc [:vec :i32]] [v :i32]] [:vec :i32])
 (l/defschema raft.core/distinct-votes [[votes [:vec :i32]]] [:vec :i32])
 (l/defschema raft.core/majority? [[peers [:vec :i32]] [votes [:vec :i32]]] :bool)
+(l/defschema raft.core/client-entry? [[e D2LogEntry]] :bool)
 (l/defschema raft.protocol/member-acks [[peers [:vec :i32]] [acks [:vec :i32]]] [:vec :i32])
 (l/defschema raft.protocol/empty-pre-vote [] D2PreVote)
 (l/defschema raft.protocol/start-pre-vote [[state D2RaftState]] D2PreVote)
 (l/defschema raft.protocol/pre-vote-won? [[state D2RaftState] [pv D2PreVote]] :bool)
+(l/defschema raft.ops/next-index-64 [[idx :i64]] :i64)
+(l/defschema raft.ops/graceful-handoff-step? [[role :keyword] [elapsed-ms :i64] [max-grace-ms :i64]] :bool)
+(l/defschema raft.ops/timeout-now-accepted? [[state D2RaftState] [msg D2TimeoutMsg]] :bool)
+(l/defschema raft.ops/add-learner [[state D2RaftState] [learners [:vec :i32]] [peer :i32]] [:vec :i32])
+(l/defschema raft.sm/kv-radix [] :nat)
+(l/defschema raft.sm/encode-put [[k :nat] [v :nat]] :nat)
+(l/defschema raft.sm/kv-put? [[cmd :nat]] :bool)
+(l/defschema raft.sm/decode-key [[cmd :nat]] :nat)
+(l/defschema raft.sm/decode-val [[cmd :nat]] :nat)
+(l/defschema raft.server/answer-ms [] :i64)
 (l/defschema raft.rpc/can-accept-proposal? [[pending :i32] [max-pending :i32]] :bool)
 (l/defschema raft.rpc/complete-proposal [[pending :i32]] :i32)
 (l/defschema raft.tls/should-free-ctx? [[ctx :i32]] :bool)
@@ -140,6 +184,46 @@
   raft.protocol/pre-vote-won? :nat
   [[state D2RaftState encode-d2-raft-state] [pv D2PreVote encode-d2-pre-vote]]
   :bool)
+
+;; Phase J.2: Expanded Full-Core Raft D2 Certificates (`raft.core`, `raft.ops`, `raft.sm`, `raft.server`)
+(d2/def-auto-d2-cert d2-cert-auto-core-client-entry auto-ir-core-client-entry
+  raft.core/client-entry? :i32 [[e D2LogEntry]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-ops-next-index-64 auto-ir-ops-next-index-64
+  raft.ops/next-index-64 :i64 [[idx :i64]] :i64)
+
+(d2/def-auto-d2-cert d2-cert-auto-ops-graceful-handoff auto-ir-ops-graceful-handoff
+  raft.ops/graceful-handoff-step? :i64
+  [[role :keyword] [elapsed-ms :i64] [max-grace-ms :i64]]
+  :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-ops-timeout-now-accepted auto-ir-ops-timeout-now-accepted
+  raft.ops/timeout-now-accepted? :nat
+  [[state D2RaftState] [msg D2TimeoutMsg]]
+  :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-ops-add-learner auto-ir-ops-add-learner
+  raft.ops/add-learner :i32
+  [[state D2RaftState] [learners [:vec :i32]] [peer :i32]]
+  [:vec :i32])
+
+(d2/def-auto-d2-cert d2-cert-auto-sm-kv-radix auto-ir-sm-kv-radix
+  raft.sm/kv-radix :nat [] :nat)
+
+(d2/def-auto-d2-cert d2-cert-auto-sm-encode-put auto-ir-sm-encode-put
+  raft.sm/encode-put :nat [[k :nat] [v :nat]] :nat)
+
+(d2/def-auto-d2-cert d2-cert-auto-sm-kv-put auto-ir-sm-kv-put
+  raft.sm/kv-put? :nat [[cmd :nat]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-sm-decode-key auto-ir-sm-decode-key
+  raft.sm/decode-key :nat [[cmd :nat]] :nat)
+
+(d2/def-auto-d2-cert d2-cert-auto-sm-decode-val auto-ir-sm-decode-val
+  raft.sm/decode-val :nat [[cmd :nat]] :nat)
+
+(d2/def-auto-d2-cert d2-cert-auto-server-answer-ms auto-ir-server-answer-ms
+  raft.server/answer-ms :i64 [] :i64)
 
 ;; State-monad live Analyzer IR compilation for real stateful atom-mutating functions
 (d2/def-auto-d2-ir auto-ir-server-reset-deadline raft.server/reset-deadline! :i64)
@@ -348,12 +432,13 @@
   {:proof
    [(l/simp [auto-ir-server-reset-deadline l/get-after-assoc
              d2/d2-eval-state d2/d2-step-state d2/d2-eval-pure-ins
+             d2/d2-eval-mid d2/d2-eval-leaf
              d2/d2-eval-un d2/d2-eval-bin d2/d2-add-poly d2/d2-reg-get
              d2/d2-empty-vec d2/d2-empty-map d2/d2-empty-maps
              d2/d2-val->atom d2/d2-atom->val d2/d2-as-i64 d2/d2-as-map])]})
 
 (l/defthm d2-state-cert-metrics-inc-counter
-  "STATE-MONAD DEEP-IR CERTIFICATE (Phase I.2):
+  "STATE-MONAD DEEP-IR CERTIFICATE (Phase I.2 & J.2 — general `di-state-swap-map-when`):
   Proves universally over `d2-eval-state` on the REAL live Analyzer IR of
   `raft.metrics/inc-counter!` that:
   1. For ANY non-nil metrics atom holding counter `k -> n` (and any `k2 != k`),
@@ -379,8 +464,106 @@
   {:proof
    [(l/simp [auto-ir-metrics-inc-counter l/get-after-assoc
              d2/d2-eval-state d2/d2-step-state d2/d2-eval-pure-ins
-             d2/d2-inc-counter-atom d2/d2-reg-get d2/d2-empty-map d2/d2-empty-maps
-             d2/d2-as-kw d2/d2-truthy? hhas hdiff])]})
+             d2/d2-eval-mid-prog d2/d2-step-mid d2/d2-eval-mid
+             d2/d2-eval-leaf d2/d2-eval-un d2/d2-eval-bin d2/d2-inc-poly
+             d2/d2-capture-regs d2/d2-reg-get d2/d2-empty-map d2/d2-empty-maps
+             d2/d2-val->atom d2/d2-atom->val d2/d2-as-i32 d2/d2-as-kw d2/d2-as-map
+             d2/d2-truthy? hhas hdiff])]})
+
+(l/defthm d2-composed-ops-and-sm-safety
+  "DEEP-IR COMPOSED THEOREM (Phase J.2):
+  Proves DIRECTLY over `d2-eval` on the LIVE Analyzer IR of REAL `raft.ops`,
+  `raft.sm`, and `raft.server`:
+  1. `ops/graceful-handoff-step?` NEVER steps if not `:leader` or `elapsed >= max-grace`.
+  2. `ops/timeout-now-accepted?` NEVER accepts wrong type, wrong target, non-follower, or wrong term.
+  3. `ops/add-learner` leaves `learners` unchanged if `peer = -1`, `peer = 0`, already in peers, or already a learner.
+  4. `sm/encode-put` / `sm/kv-put?` / `sm/decode-key` / `sm/decode-val` form an exact bijection for all `k :nat, v < 1000`.
+  5. `server/answer-ms` evaluates to `300`."
+  [[role :keyword] [elapsed :i64] [max-g :i64]
+   [st D2RaftState] [msg D2TimeoutMsg] [learners [:vec :i32]] [peer :i32]
+   [k :nat] [v :nat]]
+  (and
+    (l/=> (or (not= role :leader) (<= max-g elapsed))
+          (= (d2/d2-eval (auto-ir-ops-graceful-handoff)
+                         [(d2/dv-kw role) (d2/dv-i64 elapsed) (d2/dv-i64 max-g)])
+             (d2/dv-bool false)))
+    (l/=> (or (not= (:type msg) :timeout-now)
+              (not= (:to msg) (:id st))
+              (not= (:role st) :follower)
+              (not= (:term msg) (:current-term st)))
+          (= (d2/d2-eval (auto-ir-ops-timeout-now-accepted)
+                         [(encode-d2-raft-state st) (encode-d2-timeout-msg msg)])
+             (d2/dv-bool false)))
+    (l/=> (or (= peer -1) (= peer 0)
+              (= (core/member? (:peers st) peer) true)
+              (= (core/member? learners peer) true))
+          (= (d2/d2-eval (auto-ir-ops-add-learner)
+                         [(encode-d2-raft-state st) (d2/dv-vec-i32 learners) (d2/dv-i32 peer)])
+             (d2/dv-vec-i32 learners)))
+    (l/=> (< v 1000)
+          (and (= (d2/d2-eval (auto-ir-sm-kv-put) [(d2/d2-eval (auto-ir-sm-encode-put) [(d2/dv-nat k) (d2/dv-nat v)])])
+                  (d2/dv-bool true))
+               (= (d2/d2-eval (auto-ir-sm-decode-key) [(d2/d2-eval (auto-ir-sm-encode-put) [(d2/dv-nat k) (d2/dv-nat v)])])
+                  (d2/dv-nat k))
+               (= (d2/d2-eval (auto-ir-sm-decode-val) [(d2/d2-eval (auto-ir-sm-encode-put) [(d2/dv-nat k) (d2/dv-nat v)])])
+                  (d2/dv-nat v))))
+    (= (d2/d2-eval (auto-ir-server-answer-ms) []) (d2/dv-i64 300)))
+  {:uses [d2-cert-auto-ops-graceful-handoff
+          d2-cert-auto-ops-timeout-now-accepted
+          d2-cert-auto-ops-add-learner
+          d2-cert-auto-sm-encode-put d2-cert-auto-sm-kv-put
+          d2-cert-auto-sm-decode-key d2-cert-auto-sm-decode-val
+          d2-cert-auto-server-answer-ms]
+   :proof
+   [(l/rw [(d2-cert-auto-ops-graceful-handoff role elapsed (by l/omega) max-g (by l/omega))
+           (d2-cert-auto-ops-timeout-now-accepted st msg)
+           (d2-cert-auto-ops-add-learner st learners peer)
+           (d2-cert-auto-sm-encode-put k v)
+           (d2-cert-auto-sm-kv-put (sm/encode-put k v))
+           (d2-cert-auto-sm-decode-key (sm/encode-put k v))
+           (d2-cert-auto-sm-decode-val (sm/encode-put k v))
+           (d2-cert-auto-server-answer-ms)])
+    (l/refine [?_ ?_ ?_ ?_ ?_])
+    [(l/intro h)
+     (l/simp [ops/graceful-handoff-step?])
+     (l/rcases h [h1 h2])
+     [(l/simp [h1])]
+     [(l/intro _) l/omega]]
+    [(l/intro h)
+     (l/simp [ops/timeout-now-accepted?])
+     (l/rcases h [h1 h2 h3 h4])
+     [(l/simp [h1])]
+     [(l/simp [h2])]
+     [(l/simp [h3])]
+     [(l/simp [h4])]]
+    [(l/intro h)
+     (l/simp [ops/add-learner])
+     (l/rcases h [h1 h2 h3 h4])
+     [(l/simp [h1])]
+     [(l/simp [h2])]
+     [(l/simp [h3])]
+     [(l/simp [h4])]]
+    [(l/intro hv)
+     (l/simp [sm/encode-put sm/kv-put? sm/decode-key sm/decode-val sm/kv-radix])
+     l/grind]
+    [(l/simp [server/answer-ms])]]})
+
+;; Negative D2 mutant: buggy decode-val with wrong radix 999 fails to certify!
+(defn buggy-decode-val [cmd]
+  (mod cmd 999))
+(l/defschema buggy-decode-val [[cmd :nat]] :nat)
+
+(l/defthm d2-raft-mutant-buggy-decode-val-fails
+  "NEGATIVE D2 MUTANT: wrong radix `999` fails to certify against real `raft.sm/decode-val`."
+  [[cmd :nat]]
+  (= (d2/d2-eval (auto-ir-sm-decode-val) [(d2/dv-nat cmd)])
+     (d2/dv-nat (buggy-decode-val cmd)))
+  {:expect :error
+   :proof
+   [(l/simp [auto-ir-sm-decode-val buggy-decode-val
+             d2/d2-eval d2/d2-step d2/d2-eval-pure-ins d2/d2-eval-mid
+             d2/d2-eval-leaf d2/d2-eval-bin d2/d2-reg-get d2/d2-as-nat])
+    l/omega]})
 
 ;; Negative non-scalar D2 mutant: buggy add-vote without dedup guard!
 (defn buggy-add-vote [votes id]
@@ -460,4 +643,16 @@
                       [(encode-d2-raft-state {:id 1 :peers [1 2 3] :current-term 4 :role :follower})
                        (encode-d2-pre-vote {:active true :next-term 5 :votes [1 2]})])
           (d2/dv-bool (protocol/pre-vote-won? {:id 1 :peers [1 2 3] :current-term 4 :role :follower}
-                                              {:active true :next-term 5 :votes [1 2]})))))
+                                              {:active true :next-term 5 :votes [1 2]})))
+       (= (d2/d2-eval (auto-ir-ops-graceful-handoff) [(d2/dv-kw :leader) (d2/dv-i64 50) (d2/dv-i64 500)])
+          (d2/dv-bool (ops/graceful-handoff-step? :leader 50 500)))
+       (= (d2/d2-eval (auto-ir-ops-add-learner)
+                      [(encode-d2-raft-state {:id 1 :peers [1 2 3] :current-term 1 :role :leader})
+                       (d2/dv-vec-i32 [4]) (d2/dv-i32 5)])
+          (d2/dv-vec-i32 (ops/add-learner {:id 1 :peers [1 2 3] :current-term 1 :role :leader} [4] 5)))
+       (= (d2/d2-eval (auto-ir-sm-decode-key) [(d2/d2-eval (auto-ir-sm-encode-put) [(d2/dv-nat 7) (d2/dv-nat 42)])])
+          (d2/dv-nat 7))
+       (= (d2/d2-eval (auto-ir-sm-decode-val) [(d2/d2-eval (auto-ir-sm-encode-put) [(d2/dv-nat 7) (d2/dv-nat 42)])])
+          (d2/dv-nat 42))
+       (= (d2/d2-eval (auto-ir-server-answer-ms) [])
+          (d2/dv-i64 (server/answer-ms)))))
