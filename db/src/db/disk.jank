@@ -19,6 +19,27 @@
       return at + have;
     }
   };
+  struct PreadStep {
+    int32_t tag;
+    bool should_retry_intr(int64_t got, int32_t err, int32_t eintr) const {
+      return got < 0 && err == eintr;
+    }
+    bool should_stop(int64_t got) const {
+      return got <= 0;
+    }
+    int64_t advance_have(int64_t have, int64_t got, int64_t n) const {
+      if (have < 0) return 0;
+      if (have >= n) return n;
+      if (got <= 0) return have;
+      if (got >= n - have) return n;
+      return have + got;
+    }
+    int64_t classify_unlink(int32_t rc, int32_t err, int32_t enoent) const {
+      if (rc == 0 || err == enoent) return 0;
+      if (err > 0) return -(int64_t)err;
+      return -1;
+    }
+  };
 }")
 
 (cpp/raw "#include <cstdint>
@@ -35,6 +56,7 @@ extern \"C\" jank::runtime::object_ref db_read_part(const char* path, long at, l
   std::string raw;
   int fd = open(path, O_RDONLY);
   db_cpp::ReadPartBounds bounds{0};
+  db_cpp::PreadStep step{0};
   if(bounds.can_read(fd, (int64_t)at, (int64_t)n)) {
     raw.resize((size_t)n);
     int64_t have = 0;
@@ -42,9 +64,10 @@ extern \"C\" jank::runtime::object_ref db_read_part(const char* path, long at, l
       int64_t rem = bounds.remaining((int64_t)n, have);
       int64_t off = bounds.next_offset((int64_t)at, have);
       ssize_t got = pread(fd, raw.data() + (size_t)have, (size_t)rem, (off_t)off);
-      if(got < 0 && errno == EINTR) continue;
-      if(got <= 0) break;
-      have += (int64_t)got;
+      int err = errno;
+      if(step.should_retry_intr((int64_t)got, err, EINTR)) continue;
+      if(step.should_stop((int64_t)got)) break;
+      have = step.advance_have(have, (int64_t)got, (int64_t)n);
     }
     raw.resize((size_t)have);
   }
@@ -63,7 +86,8 @@ extern \"C\" jank::runtime::object_ref db_names_in(const char* path) {
 }
 
 extern \"C\" long db_delete_file(const char* path) {
-  return (unlink(path) == 0 || errno == ENOENT) ? 0 : -errno;
+  int rc = unlink(path);
+  return (long)db_cpp::PreadStep{0}.classify_unlink(rc, errno, ENOENT);
 }
 
 // Delete the directory `path` and the files in it.

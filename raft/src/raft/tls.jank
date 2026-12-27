@@ -196,8 +196,42 @@ extern \"C\" long raft_tls_listen(long port) {
   return fd;
 }
 
+namespace raft_cpp {
+  struct TlsResultClassifier {
+    int32_t tag;
+    bool valid_ctx(int64_t ctx) const {
+      return ctx > 0;
+    }
+    int64_t classify_handshake(int32_t ssl_ret, bool verify_ok, bool has_peer,
+                               int32_t ssl_err, int32_t want_read, int32_t want_write) const {
+      if (ssl_ret == 1) {
+        return (verify_ok && has_peer) ? 1 : -1;
+      }
+      if (ssl_err == want_read || ssl_err == want_write) return 0;
+      return -1;
+    }
+    int32_t write_chunk_len(int64_t len) const {
+      if (len <= 0) return 0;
+      if (len > 2147483647LL) return 2147483647;
+      return (int32_t)len;
+    }
+    int64_t classify_write(int32_t w, int32_t ssl_err,
+                           int32_t want_read, int32_t want_write) const {
+      if (w > 0) return (int64_t)w;
+      if (ssl_err == want_read || ssl_err == want_write) return 0;
+      return -1;
+    }
+    int64_t classify_read(int32_t n, int32_t ssl_err,
+                          int32_t want_read, int32_t want_write) const {
+      if (n > 0) return 1;
+      if (ssl_err == want_read || ssl_err == want_write) return 0;
+      return -1;
+    }
+  };
+}
+
 extern \"C\" long raft_tls_raw_accept(long lfd, long ctx_) {
-  if(ctx_ <= 0) return -1;
+  if(!raft_cpp::TlsResultClassifier{0}.valid_ctx((int64_t)ctx_)) return -1;
   int fd = accept((int)lfd, nullptr, nullptr);
   if(fd < 0) return 0;
   bool nsp = raft_tls_enable_nosigpipe(fd);
@@ -224,7 +258,7 @@ static bool raft_tls_set_verify_host(SSL* ssl, const char* host) {
 }
 
 extern \"C\" long raft_tls_raw_connect_verified(long ctx_, const char* host, long port, long verify_host) {
-  if(ctx_ <= 0) return -1;
+  if(!raft_cpp::TlsResultClassifier{0}.valid_ctx((int64_t)ctx_)) return -1;
   sockaddr_in addr{};
   if(!raft_tcp_address(host, port, &addr)) return -EAGAIN;
   int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -264,6 +298,7 @@ extern \"C\" long raft_tls_raw_socket(long ssl_) {
 
 extern \"C\" long raft_tls_raw_handshake(long ssl_, long is_server) {
   SSL* ssl = (SSL*)ssl_;
+  raft_cpp::TlsResultClassifier cls{0};
   /* SSL_get_error looks at the thread's errors: those of another link must not count. */
   ERR_clear_error();
   int r = is_server ? SSL_accept(ssl) : SSL_connect(ssl);
@@ -271,38 +306,36 @@ extern \"C\" long raft_tls_raw_handshake(long ssl_, long is_server) {
     X509* peer_cert = SSL_get_peer_certificate(ssl);
     bool has_peer = (peer_cert != nullptr);
     if(peer_cert) X509_free(peer_cert);
-    return (SSL_get_verify_result(ssl) == X509_V_OK && has_peer) ? 1 : -1;
+    bool verify_ok = (SSL_get_verify_result(ssl) == X509_V_OK);
+    return (long)cls.classify_handshake(r, verify_ok, has_peer, 0, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE);
   }
   int e = SSL_get_error(ssl, r);
-  if(e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return 0;
-  return -1;
+  return (long)cls.classify_handshake(r, false, false, e, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE);
 }
 
 extern \"C\" long raft_tls_raw_write(long ssl_, const char* data, long off, long len) {
   SSL* ssl = (SSL*)ssl_;
+  raft_cpp::TlsResultClassifier cls{0};
+  int chunk = (int)cls.write_chunk_len((int64_t)len);
+  if(chunk <= 0) return 0;
   ERR_clear_error();
-  int w = SSL_write(ssl, data + off, (int)len);
-  if(w > 0) return (long)w;
-  int e = SSL_get_error(ssl, w);
-  if(e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return 0;
-  return -1;
+  int w = SSL_write(ssl, data + off, chunk);
+  int e = (w > 0) ? 0 : SSL_get_error(ssl, w);
+  return (long)cls.classify_write(w, e, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE);
 }
 
 extern \"C\" jank::runtime::object_ref raft_tls_raw_read(long ssl_) {
   SSL* ssl = (SSL*)ssl_;
+  raft_cpp::TlsResultClassifier cls{0};
   char tmp[16384];
   ERR_clear_error();
   int n = SSL_read(ssl, tmp, sizeof(tmp));
-  if(n > 0) {
-    raft_tls_last_read_status = 1;
+  int e = (n > 0) ? 0 : SSL_get_error(ssl, n);
+  long st = (long)cls.classify_read(n, e, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE);
+  raft_tls_last_read_status = st;
+  if(st == 1) {
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::string(tmp, (size_t)n));
   }
-  int e = SSL_get_error(ssl, n);
-  if(e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
-    raft_tls_last_read_status = 0;
-    return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-  }
-  raft_tls_last_read_status = -1;
   return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
 }
 

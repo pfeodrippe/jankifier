@@ -44,23 +44,6 @@ extern \"C\" long raft_tcp_now_ms() {
   return (long)((int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000));
 }
 
-extern \"C\" long raft_tcp_wait_fd(long fd, long is_write, long timeout_ms) {
-  struct pollfd pfd{};
-  pfd.fd = (int)fd;
-  pfd.events = is_write ? POLLOUT : POLLIN;
-  while(true) {
-    int r = poll(&pfd, 1, (int)timeout_ms);
-    if(r < 0 && errno == EINTR) continue;
-    return (long)r;
-  }
-}
-
-// Small frames go out at once, not when there is more to send.
-static void raft_tcp_no_delay(int fd) {
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-}
-
 namespace raft_cpp {
   struct TcpTimeout {
     int32_t tag;
@@ -75,6 +58,55 @@ namespace raft_cpp {
       return (timeout_ms + 999) / 1000;
     }
   };
+  struct TcpIoClassifier {
+    int32_t tag;
+    bool should_retry_intr(int64_t r, int32_t err, int32_t eintr) const {
+      return r < 0 && err == eintr;
+    }
+    int64_t classify_send_done(int64_t w, int32_t err,
+                               int32_t eagain, int32_t ewouldblock, int32_t epipe) const {
+      if (w > 0) return w;
+      if (w < 0 && (err == eagain || err == ewouldblock)) return 0;
+      if (w == 0) return -(int64_t)epipe;
+      if (err > 0) return -(int64_t)err;
+      return -(int64_t)epipe;
+    }
+    int64_t classify_recv_done(int64_t n, int32_t err,
+                               int32_t eagain, int32_t ewouldblock) const {
+      if (n > 0) return 1;
+      if (n < 0 && (err == eagain || err == ewouldblock)) return 0;
+      return -1;
+    }
+    int64_t classify_dial_error(int32_t so_err) const {
+      if (so_err > 0) return -(int64_t)so_err;
+      if (so_err < 0) return (int64_t)so_err;
+      return 1;
+    }
+    bool poll_idx_valid(int64_t idx, int64_t count) const {
+      return idx >= 0 && idx < count;
+    }
+    int64_t poll_revents_ready(int32_t revents, int32_t mask) const {
+      return (revents & mask) != 0 ? 1 : 0;
+    }
+  };
+}
+
+extern \"C\" long raft_tcp_wait_fd(long fd, long is_write, long timeout_ms) {
+  raft_cpp::TcpIoClassifier cls{0};
+  struct pollfd pfd{};
+  pfd.fd = (int)fd;
+  pfd.events = is_write ? POLLOUT : POLLIN;
+  while(true) {
+    int r = poll(&pfd, 1, (int)timeout_ms);
+    if(cls.should_retry_intr((int64_t)r, errno, EINTR)) continue;
+    return (long)r;
+  }
+}
+
+// Small frames go out at once, not when there is more to send.
+static void raft_tcp_no_delay(int fd) {
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
 // Abort stalled unacknowledged kernel TCP transmits (RFC 5482 TCP_USER_TIMEOUT on Linux,
@@ -221,7 +253,7 @@ extern \"C\" long raft_tcp_dial_state(long fd) {
   int so_err = 0;
   socklen_t slen = sizeof(so_err);
   if(getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) return -errno;
-  return so_err ? -so_err : 1;
+  return (long)raft_cpp::TcpIoClassifier{0}.classify_dial_error((int32_t)so_err);
 }
 
 // For a client with one server to talk to: waits until connected. A node never calls it.
@@ -239,6 +271,7 @@ extern \"C\" long raft_tcp_connect(const char* host, long port) {
 }
 
 extern \"C\" long raft_tcp_raw_send(long fd, const char* buf, long off, long len) {
+  raft_cpp::TcpIoClassifier cls{0};
 #ifdef MSG_NOSIGNAL
   int flags = MSG_NOSIGNAL;
 #else
@@ -246,27 +279,24 @@ extern \"C\" long raft_tcp_raw_send(long fd, const char* buf, long off, long len
 #endif
   while(true) {
     ssize_t w = send((int)fd, buf + off, (size_t)len, flags);
-    if(w > 0) return (long)w;
-    if(w < 0 && errno == EINTR) continue;
-    if(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
-    return (w == 0) ? -EPIPE : -errno;
+    int err = errno;
+    if(cls.should_retry_intr((int64_t)w, err, EINTR)) continue;
+    return (long)cls.classify_send_done((int64_t)w, err, EAGAIN, EWOULDBLOCK, EPIPE);
   }
 }
 
 extern \"C\" jank::runtime::object_ref raft_tcp_raw_recv(long fd) {
+  raft_cpp::TcpIoClassifier cls{0};
   char tmp[4096];
   while(true) {
     ssize_t n = recv((int)fd, tmp, sizeof(tmp), 0);
-    if(n > 0) {
-      raft_tcp_last_recv_status = 1;
+    int err = errno;
+    if(cls.should_retry_intr((int64_t)n, err, EINTR)) continue;
+    long st = (long)cls.classify_recv_done((int64_t)n, err, EAGAIN, EWOULDBLOCK);
+    raft_tcp_last_recv_status = st;
+    if(st == 1) {
       return jank::runtime::make_box<jank::runtime::obj::persistent_string>(std::string(tmp, (size_t)n));
     }
-    if(n < 0 && errno == EINTR) continue;
-    if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      raft_tcp_last_recv_status = 0;
-      return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
-    }
-    raft_tcp_last_recv_status = -1;
     return jank::runtime::make_box<jank::runtime::obj::persistent_string>(\"\");
   }
 }
@@ -291,16 +321,19 @@ extern \"C\" long raft_tcp_poll_add(long fd) {
 
 extern \"C\" long raft_tcp_poll_wait(long timeout_ms) {
   if(raft_poll_batch.empty()) return 0;
+  raft_cpp::TcpIoClassifier cls{0};
   while(true) {
     int r = poll(raft_poll_batch.data(), (nfds_t)raft_poll_batch.size(), (int)timeout_ms);
-    if(r < 0 && errno == EINTR) continue;
+    if(cls.should_retry_intr((int64_t)r, errno, EINTR)) continue;
     return (long)r;
   }
 }
 
 extern \"C\" long raft_tcp_poll_revents(long idx) {
-  if(idx < 0 || (size_t)idx >= raft_poll_batch.size()) return 0;
-  return (raft_poll_batch[(size_t)idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0 ? 1 : 0;
+  raft_cpp::TcpIoClassifier cls{0};
+  if(!cls.poll_idx_valid((int64_t)idx, (int64_t)raft_poll_batch.size())) return 0;
+  return (long)cls.poll_revents_ready((int32_t)raft_poll_batch[(size_t)idx].revents,
+                                      (int32_t)(POLLIN | POLLHUP | POLLERR));
 }
 
 extern \"C\" long raft_tcp_raw_close(long fd) {

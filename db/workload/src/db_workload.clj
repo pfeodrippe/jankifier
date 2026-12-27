@@ -476,7 +476,7 @@
       (when (= 200 (:status m))
         (let [body (str (:body m))
               parse-metric (fn [k]
-                             (when-let [found (re-find (re-pattern (str "(?m)^" k "\\s+(-?\\d+)")) body)]
+                             (when-let [found (re-find (re-pattern (str "(?m)^" k "(?:\\{[^}]*\\})?\\s+(-?\\d+)")) body)]
                                (parse-long (second found))))
               applied (parse-metric "db_applied_version")
               flushed (parse-metric "db_flushed_version")

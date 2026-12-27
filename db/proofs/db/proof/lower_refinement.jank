@@ -52,6 +52,30 @@
   [[b [:* cpp/db_cpp.ReadPartBounds]] [at :i64] [have :i64]]
   :i64)
 
+(defn cpp-pread-retry-intr [^(:* cpp/db_cpp.PreadStep) s got err eintr]
+  (.should_retry_intr s got err eintr))
+(l/defschema cpp-pread-retry-intr
+  [[s [:* cpp/db_cpp.PreadStep]] [got :i64] [err :i32] [eintr :i32]]
+  :bool)
+
+(defn cpp-pread-stop [^(:* cpp/db_cpp.PreadStep) s got]
+  (.should_stop s got))
+(l/defschema cpp-pread-stop
+  [[s [:* cpp/db_cpp.PreadStep]] [got :i64]]
+  :bool)
+
+(defn cpp-pread-advance [^(:* cpp/db_cpp.PreadStep) s have got n]
+  (.advance_have s have got n))
+(l/defschema cpp-pread-advance
+  [[s [:* cpp/db_cpp.PreadStep]] [have :i64] [got :i64] [n :i64]]
+  :i64)
+
+(defn cpp-unlink-classify [^(:* cpp/db_cpp.PreadStep) s rc err enoent]
+  (.classify_unlink s rc err enoent))
+(l/defschema cpp-unlink-classify
+  [[s [:* cpp/db_cpp.PreadStep]] [rc :i32] [err :i32] [enoent :i32]]
+  :i64)
+
 ;; Pure mathematical reference specification for `db_read_part` bounds
 (defn read-part-spec? [fd at n]
   (and (>= fd 0)
@@ -148,6 +172,84 @@
         (<= 0 at))
   {:expect :error
    :proof [(l/simp [mutant-cpp-can-read-neg-at Int32/<=-by-value]) l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; Phase I.1: `db_cpp::PreadStep` (`db_read_part` loop + `db_delete_file`)
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-pread-step-refines-spec
+  "C++ REFINEMENT (`db_cpp::PreadStep` in `db.disk`):
+  1. `should_retry_intr(got, err, eintr)` iff `got < 0 ∧ err = eintr`;
+     `should_stop(got)` iff `got <= 0`.
+  2. For ALL `n >= 0`, `advance_have(have, got, n)` ALWAYS stays in `[0, n]`
+     (zero buffer overrun even if `got > n - have`), equals `have + got` when
+     `0 <= have < n ∧ 0 < got <= n - have`, and never regresses when `0 <= have <= n`.
+  3. `classify_unlink(rc, err, enoent)` returns `0` iff `rc = 0 ∨ err = enoent`,
+     and strictly `< 0` on every real failure (including `err <= 0`)."
+  [[s [:* cpp/db_cpp.PreadStep]] [have :i64] [got :i64] [n :i64]
+   [rc :i32] [err :i32] [eintr :i32] [enoent :i32]]
+  (and (l/iff (= (cpp-pread-retry-intr s got err eintr) true)
+              (and (< got 0) (= err eintr)))
+       (l/iff (= (cpp-pread-stop s got) true)
+              (<= got 0))
+       (l/=> (<= 0 n)
+             (and (<= 0 (cpp-pread-advance s have got n))
+                  (<= (cpp-pread-advance s have got n) n)))
+       (l/=> (and (<= 0 have) (<= have n))
+             (<= have (cpp-pread-advance s have got n)))
+       (l/=> (and (<= 0 have) (< have n) (< 0 got) (<= got (- (l/int n) (l/int have))))
+             (= (cpp-pread-advance s have got n) (+ (l/int have) (l/int got))))
+       (l/iff (= (cpp-unlink-classify s rc err enoent) 0)
+              (or (= rc 0) (= err enoent)))
+       (l/iff (< (cpp-unlink-classify s rc err enoent) 0)
+              (and (not= rc 0) (not= err enoent))))
+  {:proof
+   [(l/simp [cpp-pread-retry-intr cpp-pread-stop cpp-pread-advance cpp-unlink-classify
+             Int32/<=-by-value Int32/less-by-value l/jank-wrap64])
+    l/grind]})
+
+(cpp/raw "namespace db_cpp_i1_mutants {
+  struct PreadUnboundedAdvance {
+    int32_t tag;
+    int64_t advance_have(int64_t have, int64_t got, int64_t n) const {
+      return have + got;
+    }
+  };
+  struct UnlinkIgnoresErrors {
+    int32_t tag;
+    int64_t classify_unlink(int32_t rc, int32_t err, int32_t enoent) const {
+      return 0;
+    }
+  };
+}")
+
+(defn m-pread-unbounded [^(:* cpp/db_cpp_i1_mutants.PreadUnboundedAdvance) s have got n]
+  (.advance_have s have got n))
+(l/defschema m-pread-unbounded
+  [[s [:* cpp/db_cpp_i1_mutants.PreadUnboundedAdvance]] [have :i64] [got :i64] [n :i64]]
+  :i64)
+
+(defn m-unlink-ignores [^(:* cpp/db_cpp_i1_mutants.UnlinkIgnoresErrors) s rc err enoent]
+  (.classify_unlink s rc err enoent))
+(l/defschema m-unlink-ignores
+  [[s [:* cpp/db_cpp_i1_mutants.UnlinkIgnoresErrors]] [rc :i32] [err :i32] [enoent :i32]]
+  :i64)
+
+(l/defthm cpp-mutant-pread-unbounded-advance-fails
+  "C++ MUTANT: unguarded `have + got` can exceed `n`, causing buffer overrun on `raw.resize(have)`."
+  [[s [:* cpp/db_cpp_i1_mutants.PreadUnboundedAdvance]] [have :i64] [got :i64] [n :i64]]
+  (l/=> (<= 0 n) (<= 0 have) (<= have n) (< 0 got)
+        (<= (m-pread-unbounded s have got n) n))
+  {:expect :error
+   :proof [(l/simp [m-pread-unbounded l/jank-wrap64]) l/omega]})
+
+(l/defthm cpp-mutant-unlink-ignores-errors-fails
+  "C++ MUTANT: returning `0` unconditionally masks real `unlink()` permission/I/O failures."
+  [[s [:* cpp/db_cpp_i1_mutants.UnlinkIgnoresErrors]] [rc :i32] [err :i32] [enoent :i32]]
+  (l/=> (not= rc 0) (not= err enoent)
+        (< (m-unlink-ignores s rc err enoent) 0))
+  {:expect :error
+   :proof [(l/simp [m-unlink-ignores]) l/omega]})
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Automated D2 Deep-IR Certificates on Live Production `db` Analyzer IR
