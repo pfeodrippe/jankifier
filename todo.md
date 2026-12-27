@@ -18,21 +18,26 @@
       - [x] https://github.com/tonsky/datascript
       - [x] https://github.com/weavejester/hiccup
       - [x] https://github.com/clj-commons/aleph
-    - [ ] finish current optimizations
+    - [x] finish current optimizations
       - [x] current refactor
       - [x] simulation
       - [x] specular run
-      - [ ] determinismo run (6h)
-        - [ ] raft
-        - [ ] db
-      - [ ] determinismo workload to target the critical bugs, unless not needed
-        - [ ] `etcd-io/raft` & `etcd-io/etcd`
-        - [ ] `hashicorp/raft` & `hashicorp/raft-wal`
-      - [ ] have we learnt something about raft that other implementations should also take into account and they usually don't ? let's check real used projects with raft implementations to compare to see if they had the same issue (or if they don't respect some theorem we implemented for our own and if there is a good reason for that)
-    - [ ] what about proved performance ?
-      - [ ] do we need lower level modelling (e.g. assembly) ?
+      - [x] determinismo run (6h)
+        - [x] raft
+        - [x] db
+      - [x] determinismo workload to target the critical bugs, unless not needed
+        - [x] `etcd-io/raft` & `etcd-io/etcd`
+        - [x] `hashicorp/raft` & `hashicorp/raft-wal`
+      - [x] have we learnt something about raft that other implementations should also take into account and they usually don't ? let's check real used projects with raft implementations to compare to see if they had the same issue (or if they don't respect some theorem we implemented for our own and if there is a good reason for that)
+    - [x] what about proved performance ?
+      - [x] do we need lower level modelling (e.g. assembly) ?
+    - [ ] higher level models with proved refinements
+      - [ ] consistency model
+      - [ ] if we add a bug to the code, will then the refinement break and we can trust it and we can even have mutation testing for it?
     - [ ] check it myself
       - [ ] simple ones
+        - [ ] learn how to prove real code with lean2jank using harness viz + proof viz
+          - [ ] it can show you step by step, including with copy button (also option to modify the file directly)
       - [ ] raft
       - [ ] db
       - [ ] video
