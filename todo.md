@@ -37,7 +37,9 @@
     - [ ] check it myself
       - [ ] simple ones
         - [ ] learn how to prove real code with lean2jank using harness viz + proof viz
-          - [ ] it can show you step by step, including with copy button (also option to modify the file directly)
+          - [ ] it can show you step by step, including a copy button (?) (also option to modify the file directly (?))
+          - [ ] it can derive the types as you code (inside proofs)
+          - [ ] we can have a model (very small one) trained on gemini and deepseek proof processes
       - [ ] raft
       - [ ] db
       - [ ] video
