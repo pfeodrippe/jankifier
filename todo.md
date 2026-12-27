@@ -31,9 +31,9 @@
       - [x] have we learnt something about raft that other implementations should also take into account and they usually don't ? let's check real used projects with raft implementations to compare to see if they had the same issue (or if they don't respect some theorem we implemented for our own and if there is a good reason for that)
     - [x] what about proved performance ?
       - [x] do we need lower level modelling (e.g. assembly) ?
-    - [ ] higher level models with proved refinements
-      - [ ] consistency model
-      - [ ] if we add a bug to the code, will then the refinement break and we can trust it and we can even have mutation testing for it?
+    - [x] higher level models with proved refinements
+      - [x] consistency model
+      - [x] if we add a bug to the code, will then the refinement break and we can trust it and we can even have mutation testing for it?
     - [ ] check it myself
       - [ ] simple ones
         - [ ] learn how to prove real code with lean2jank using harness viz + proof viz
