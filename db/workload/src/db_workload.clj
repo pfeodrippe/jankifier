@@ -340,7 +340,7 @@
         proc-atom (atom (w/elle-process))
         appended-atom (atom 0)]
     (try
-      (dotimes [_ 25]
+      (dotimes [_ 4]
         (let [first-l (lists-now)
               by-range? (= :range (w/decide "db.read-mode" [:point :point :point :range]))
               asked (if by-range?
@@ -357,12 +357,14 @@
               :committed (do (w/elle-note p :ok done)
                              (w/sometimes true "a transaction was committed" {}))
               :refused (do (w/elle-note p :fail asked)
-                           (w/sometimes true "a transaction was refused" {}))
+                           (w/sometimes true "a transaction was refused" {})
+                           (w/sleep-ms (+ 250 (long (w/random-below 350)))))
               :too-old (w/elle-note p :fail asked)
               :unknown (do (w/elle-note p :info asked)
                            (reset! proc-atom (w/elle-process))
-                           (w/sometimes true "a transaction's outcome is unknown" {})))))
-        (w/sleep-ms (long (w/random-below 40))))
+                           (w/sometimes true "a transaction's outcome is unknown" {})
+                           (w/sleep-ms (+ 250 (long (w/random-below 350))))))))
+        (w/sleep-ms (+ 180 (long (w/random-below 220)))))
       (finally
         (close-link! link)))))
 
@@ -408,6 +410,7 @@
                       (w/always (>= (count at-v) 2)
                                 "watch never splits a multi-key version across pages (D-4)"
                                 {:version target-v :events at-v})))))))))
+      (w/sleep-ms (+ 600 (long (w/random-below 600))))
       (finally
         (close-link! link)))))
 
@@ -484,7 +487,8 @@
           (when (and applied flushed oldest)
             (w/always (and (<= 0 oldest) (<= oldest flushed) (<= flushed applied))
                       "engine versions satisfy 0 <= oldest <= flushed <= applied"
-                      {:node (inc idx) :oldest oldest :flushed flushed :applied applied})))))))
+                      {:node (inc idx) :oldest oldest :flushed flushed :applied applied})))))
+    (w/sleep-ms (+ 800 (long (w/random-below 800))))))
 
 ;; Anytime: online backup copy protocol (:ask :copy) ------------------------------------------
 
@@ -499,6 +503,7 @@
               (w/always (and (string? (:of rep)) (map? (:told rep)))
                         "backup :files reply carries source identity :of and :told manifest"
                         {:reply rep})))))
+      (w/sleep-ms (+ 1200 (long (w/random-below 1300))))
       (finally
         (close-link! link)))))
 

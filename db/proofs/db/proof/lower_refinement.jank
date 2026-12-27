@@ -257,6 +257,10 @@
 
 (l/defschema db.lease/expired? [[expires-at :i32] [version :i32]] :bool)
 (l/defschema db.lease/alive? [[expires-at :i32] [version :i32]] :bool)
+(l/defschema db.lease/grant-expiry [[current-version :i64] [ttl-versions :i64]] :i64)
+(l/defschema db.lease/renew-expiry [[old-expiry :i64] [current-version :i64] [ttl-versions :i64]] :i64)
+(l/defschema db.lease/safe-retention [[requested-retention :i64] [min-kept :i64]] :i64)
+(l/defschema db.lease/client-row-expired? [[row-version :i64] [current-version :i64] [retention-versions :i64]] :bool)
 (l/defschema db.http-kv/max-http-body-bytes [] :i32)
 (l/defschema db.txn/max-size [] :i32)
 (l/defschema db.bloom/default-bits [] :i32)
@@ -266,6 +270,18 @@
 
 (d2/def-auto-d2-cert d2-cert-auto-db-lease-alive auto-ir-db-lease-alive
   db.lease/alive? :i32 [[expires-at :i32] [version :i32]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-lease-grant-expiry auto-ir-db-lease-grant-expiry
+  db.lease/grant-expiry :i64 [[current-version :i64] [ttl-versions :i64]] :i64)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-lease-renew-expiry auto-ir-db-lease-renew-expiry
+  db.lease/renew-expiry :i64 [[old-expiry :i64] [current-version :i64] [ttl-versions :i64]] :i64)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-lease-safe-retention auto-ir-db-lease-safe-retention
+  db.lease/safe-retention :i64 [[requested-retention :i64] [min-kept :i64]] :i64)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-lease-client-expired auto-ir-db-lease-client-expired
+  db.lease/client-row-expired? :i64 [[row-version :i64] [current-version :i64] [retention-versions :i64]] :bool)
 
 (d2/def-auto-d2-cert d2-cert-auto-db-http-max-body auto-ir-db-http-max-body
   db.http-kv/max-http-body-bytes :i32 [] :i32)
@@ -308,6 +324,35 @@
              http-kv/max-http-body-bytes txn/max-size bloom/default-bits
              Int32/<=-by-value Int32/less-by-value])]} )
 
+(l/defthm d2-composed-db-lease-i64-monotonicity
+  "DEEP-IR COMPOSED THEOREM FOR `db` (Phase I.2, ∀ old cur ttl req min-k row :i64):
+  Proves DIRECTLY over `d2-eval` on the LIVE Analyzer IR of `db.lease`:
+  1. `renew-expiry` NEVER shortens `old-expiry`.
+  2. `safe-retention` is ALWAYS `>= 1`, `>= min-kept`, and `>= requested-retention`.
+  3. `client-row-expired?` NEVER expires an uncommitted/zero row (`row-version <= 0`)."
+  [[old-exp :i64] [cur :i64] [ttl :i64] [req :i64] [min-k :i64] [row-v :i64]]
+  (and (<= old-exp (d2/d2-as-i64 (d2/d2-eval (auto-ir-db-lease-renew-expiry)
+                                             [(d2/dv-i64 old-exp) (d2/dv-i64 cur) (d2/dv-i64 ttl)])))
+       (<= 1 (d2/d2-as-i64 (d2/d2-eval (auto-ir-db-lease-safe-retention)
+                                       [(d2/dv-i64 req) (d2/dv-i64 min-k)])))
+       (<= min-k (d2/d2-as-i64 (d2/d2-eval (auto-ir-db-lease-safe-retention)
+                                           [(d2/dv-i64 req) (d2/dv-i64 min-k)])))
+       (<= req (d2/d2-as-i64 (d2/d2-eval (auto-ir-db-lease-safe-retention)
+                                         [(d2/dv-i64 req) (d2/dv-i64 min-k)])))
+       (l/=> (<= row-v 0)
+             (= (d2/d2-eval (auto-ir-db-lease-client-expired)
+                            [(d2/dv-i64 row-v) (d2/dv-i64 cur) (d2/dv-i64 req)])
+                (d2/dv-bool false))))
+  {:uses [d2-cert-auto-db-lease-renew-expiry
+          d2-cert-auto-db-lease-safe-retention
+          d2-cert-auto-db-lease-client-expired]
+   :proof
+   [(l/rw [(d2-cert-auto-db-lease-renew-expiry old-exp (by l/omega) cur (by l/omega) ttl (by l/omega))
+           (d2-cert-auto-db-lease-safe-retention req (by l/omega) min-k (by l/omega))
+           (d2-cert-auto-db-lease-client-expired row-v (by l/omega) cur (by l/omega) req (by l/omega))])
+    (l/simp [d2/d2-as-i64 lease/renew-expiry lease/safe-retention lease/client-row-expired?])
+    l/grind]})
+
 ;; Negative D2 mutant: buggy `<=` instead of `<` for `alive?` breaks strict complementarity!
 (defn buggy-lease-alive? [expires-at version]
   (<= version expires-at))
@@ -339,4 +384,12 @@
        (= (d2/d2-eval (auto-ir-db-txn-max-size) [])
           (d2/dv-i32 (txn/max-size)))
        (= (d2/d2-eval (auto-ir-db-bloom-bits) [])
-          (d2/dv-i32 (bloom/default-bits)))))
+          (d2/dv-i32 (bloom/default-bits)))
+       (= (d2/d2-eval (auto-ir-db-lease-grant-expiry) [(d2/dv-i64 100) (d2/dv-i64 50)])
+          (d2/dv-i64 (lease/grant-expiry 100 50)))
+       (= (d2/d2-eval (auto-ir-db-lease-renew-expiry) [(d2/dv-i64 200) (d2/dv-i64 100) (d2/dv-i64 50)])
+          (d2/dv-i64 (lease/renew-expiry 200 100 50)))
+       (= (d2/d2-eval (auto-ir-db-lease-safe-retention) [(d2/dv-i64 10) (d2/dv-i64 25)])
+          (d2/dv-i64 (lease/safe-retention 10 25)))
+       (= (d2/d2-eval (auto-ir-db-lease-client-expired) [(d2/dv-i64 5) (d2/dv-i64 20) (d2/dv-i64 10)])
+          (d2/dv-bool (lease/client-row-expired? 5 20 10)))))

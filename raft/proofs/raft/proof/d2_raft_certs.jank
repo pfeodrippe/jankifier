@@ -11,6 +11,10 @@
   over `d2-eval` on the live Analyzer IR."
   (:require [jank2lean :as l :refer [by]]
             [jank2lean.d2-cert :as d2]
+            [raft.core :as core]
+            [raft.protocol :as protocol]
+            [raft.server :as server]
+            [raft.metrics :as metrics]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.lz4 :as lz4]
@@ -19,7 +23,46 @@
             [lean.int :as Int]
             [lean.int32 :as Int32]))
 
-;; The types of the production Raft guards being D2-certified
+;; Minimal struct models for non-scalar D2 certificates (Phase I.2)
+(l/defstruct-model D2RaftState
+  [[:id :i32]
+   [:peers [:vec :i32]]
+   [:current-term :nat]
+   [:role :keyword]])
+
+(l/defstruct-model D2PreVote
+  [[:active :bool]
+   [:next-term :nat]
+   [:votes [:vec :i32]]])
+
+(defn encode-d2-raft-state [st]
+  (d2/dv-map
+    (assoc (assoc (assoc (assoc (d2/d2-empty-map)
+                                :id (d2/da-i32 (:id st)))
+                         :peers (d2/da-vec-i32 (:peers st)))
+                  :current-term (d2/da-nat (:current-term st)))
+           :role (d2/da-kw (:role st)))))
+(l/defschema encode-d2-raft-state [[st D2RaftState]] d2/D2Val)
+
+(defn encode-d2-pre-vote [pv]
+  (d2/dv-map
+    (assoc (assoc (assoc (d2/d2-empty-map)
+                         :active (d2/da-bool (:active pv)))
+                  :next-term (d2/da-nat (:next-term pv)))
+           :votes (d2/da-vec-i32 (:votes pv)))))
+(l/defschema encode-d2-pre-vote [[pv D2PreVote]] d2/D2Val)
+
+;; The types of the production Raft guards & non-scalar fns being D2-certified
+(l/defschema raft.core/quorum [[peers [:vec :i32]]] :nat)
+(l/defschema raft.core/member? [[xs [:vec :i32]] [x :i32]] :bool)
+(l/defschema raft.core/add-vote [[votes [:vec :i32]] [id :i32]] [:vec :i32])
+(l/defschema raft.core/add-vote-acc [[acc [:vec :i32]] [v :i32]] [:vec :i32])
+(l/defschema raft.core/distinct-votes [[votes [:vec :i32]]] [:vec :i32])
+(l/defschema raft.core/majority? [[peers [:vec :i32]] [votes [:vec :i32]]] :bool)
+(l/defschema raft.protocol/member-acks [[peers [:vec :i32]] [acks [:vec :i32]]] [:vec :i32])
+(l/defschema raft.protocol/empty-pre-vote [] D2PreVote)
+(l/defschema raft.protocol/start-pre-vote [[state D2RaftState]] D2PreVote)
+(l/defschema raft.protocol/pre-vote-won? [[state D2RaftState] [pv D2PreVote]] :bool)
 (l/defschema raft.rpc/can-accept-proposal? [[pending :i32] [max-pending :i32]] :bool)
 (l/defschema raft.rpc/complete-proposal [[pending :i32]] :i32)
 (l/defschema raft.tls/should-free-ctx? [[ctx :i32]] :bool)
@@ -69,6 +112,38 @@
 
 (d2/def-auto-d2-cert d2-cert-auto-tcp-user-timeout-ms auto-ir-tcp-user-timeout-ms
   raft.tcp/user-timeout-ms :i32 [] :i32)
+
+;; Phase I.2: Non-Scalar Auto-Generated D2 Certificates (Vectors, Maps/Structs,
+;; Higher-Order Folds/Filters, and State-Monad Atom Transitions)
+(d2/def-auto-d2-cert d2-cert-auto-core-member auto-ir-core-member
+  raft.core/member? :nat [[xs [:vec :i32]] [x :i32]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-core-add-vote auto-ir-core-add-vote
+  raft.core/add-vote :nat [[votes [:vec :i32]] [id :i32]] [:vec :i32])
+
+(d2/def-auto-d2-cert d2-cert-auto-core-distinct-votes auto-ir-core-distinct-votes
+  raft.core/distinct-votes :nat [[votes [:vec :i32]]] [:vec :i32])
+
+(d2/def-auto-d2-cert d2-cert-auto-core-majority auto-ir-core-majority
+  raft.core/majority? :nat [[peers [:vec :i32]] [votes [:vec :i32]]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-protocol-member-acks auto-ir-protocol-member-acks
+  raft.protocol/member-acks :nat [[peers [:vec :i32]] [acks [:vec :i32]]] [:vec :i32])
+
+(d2/def-auto-d2-cert d2-cert-auto-protocol-empty-pre-vote auto-ir-protocol-empty-pre-vote
+  raft.protocol/empty-pre-vote :nat [] [D2PreVote encode-d2-pre-vote])
+
+(d2/def-auto-d2-cert d2-cert-auto-protocol-start-pre-vote auto-ir-protocol-start-pre-vote
+  raft.protocol/start-pre-vote :nat [[state D2RaftState encode-d2-raft-state]] [D2PreVote encode-d2-pre-vote])
+
+(d2/def-auto-d2-cert d2-cert-auto-protocol-pre-vote-won auto-ir-protocol-pre-vote-won
+  raft.protocol/pre-vote-won? :nat
+  [[state D2RaftState encode-d2-raft-state] [pv D2PreVote encode-d2-pre-vote]]
+  :bool)
+
+;; State-monad live Analyzer IR compilation for real stateful atom-mutating functions
+(d2/def-auto-d2-ir auto-ir-server-reset-deadline raft.server/reset-deadline! :i64)
+(d2/def-auto-d2-ir auto-ir-metrics-inc-counter raft.metrics/inc-counter! :i32)
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Composed Deep-IR Safety Theorems Directly Over `d2-eval`!
@@ -217,6 +292,114 @@
            [(l/intro _) l/omega])
        (by (l/simp [d2/d2-as-i32 tcp/user-timeout-ms]))])]})
 
+(l/defthm d2-composed-nonscalar-protocol-safety
+  "DEEP-IR COMPOSED NON-SCALAR THEOREM (Phase I.2):
+  Proves DIRECTLY over `d2-eval` on the LIVE Analyzer IR of REAL `raft.core`
+  and `raft.protocol` (persistent vectors, maps/structs, `filter`/`filterv`/`reduce`):
+  1. An active `:leader` NEVER wins a PreVote (`pre-vote-won? = false`).
+  2. A non-member NEVER initiates an active PreVote (`start-pre-vote` returns `empty-pre-vote`).
+  3. `add-vote` is idempotent whenever `id` is already a member of `votes`."
+  [[st D2RaftState] [pv D2PreVote] [votes [:vec :i32]] [id :i32]]
+  (and
+    (l/=> (= (:role st) :leader)
+          (= (d2/d2-eval (auto-ir-protocol-pre-vote-won)
+                         [(encode-d2-raft-state st) (encode-d2-pre-vote pv)])
+             (d2/dv-bool false)))
+    (l/=> (= (core/member? (:peers st) (:id st)) false)
+          (= (d2/d2-eval (auto-ir-protocol-start-pre-vote) [(encode-d2-raft-state st)])
+             (encode-d2-pre-vote (protocol/empty-pre-vote))))
+    (l/=> (= (core/member? votes id) true)
+          (= (d2/d2-eval (auto-ir-core-add-vote) [(d2/dv-vec-i32 votes) (d2/dv-i32 id)])
+             (d2/dv-vec-i32 votes))))
+  {:uses [d2-cert-auto-protocol-pre-vote-won
+          d2-cert-auto-protocol-start-pre-vote
+          d2-cert-auto-core-add-vote]
+   :proof
+   [(l/rw [(d2-cert-auto-protocol-pre-vote-won st pv)
+           (d2-cert-auto-protocol-start-pre-vote st)
+           (d2-cert-auto-core-add-vote votes id)])
+    (l/refine
+      [(by (l/intro h)
+           (l/simp [protocol/pre-vote-won? h]))
+       (by (l/intro h)
+           (l/simp [protocol/start-pre-vote h]))
+       (by (l/intro h)
+           (l/simp [core/add-vote h]))])]})
+
+(l/defthm d2-state-cert-server-reset-deadline
+  "STATE-MONAD DEEP-IR CERTIFICATE (Phase I.2):
+  Proves universally over `d2-eval-state` on the REAL live Analyzer IR of
+  `raft.server/reset-deadline!` that for ANY clock value `now :i64`, election
+  timeout `timeout :i64`, and prior `:pre-vote`/`:election-deadline` atoms:
+  1. `:election-deadline` is ALWAYS reset to `now +' timeout`.
+  2. `:pre-vote` is ALWAYS reset to `{:active false :next-term 0 :votes []}`."
+  [[now :i64] [timeout :i64] [old-dl :i64] [old-pv [:map :keyword d2/D2Atom]]]
+  (let [srv-val (d2/dv-map (assoc (d2/d2-empty-map) :election-timeout (d2/da-i64 timeout)))
+        slots0  (assoc (assoc (d2/d2-empty-map) :clock (d2/da-i64 now))
+                       :election-deadline (d2/da-i64 old-dl))
+        maps0   (assoc (d2/d2-empty-maps) :pre-vote old-pv)
+        res     (d2/d2-eval-state (auto-ir-server-reset-deadline) [srv-val] slots0 maps0)
+        pv1     (get (:maps res) :pre-vote (d2/d2-empty-map))]
+    (and (= (get (:slots res) :election-deadline (d2/da-err))
+            (d2/da-i64 (+' now timeout)))
+         (= (get pv1 :active (d2/da-err)) (d2/da-bool false))
+         (= (get pv1 :next-term (d2/da-err)) (d2/da-i64 0))
+         (= (get pv1 :votes (d2/da-err)) (d2/da-vec-i32 (d2/d2-empty-vec)))))
+  {:proof
+   [(l/simp [auto-ir-server-reset-deadline l/get-after-assoc
+             d2/d2-eval-state d2/d2-step-state d2/d2-eval-pure-ins
+             d2/d2-eval-un d2/d2-eval-bin d2/d2-add-poly d2/d2-reg-get
+             d2/d2-empty-vec d2/d2-empty-map d2/d2-empty-maps
+             d2/d2-val->atom d2/d2-atom->val d2/d2-as-i64 d2/d2-as-map])]})
+
+(l/defthm d2-state-cert-metrics-inc-counter
+  "STATE-MONAD DEEP-IR CERTIFICATE (Phase I.2):
+  Proves universally over `d2-eval-state` on the REAL live Analyzer IR of
+  `raft.metrics/inc-counter!` that:
+  1. For ANY non-nil metrics atom holding counter `k -> n` (and any `k2 != k`),
+     stepping the live Analyzer IR increments `k` to `n + 1` while leaving `k2` untouched.
+  2. For a `nil` metrics atom (`dv-nil`), the `:metrics` map is untouched."
+  [[k :keyword] [k2 :keyword] [n :i32] [m0 [:map :keyword d2/D2Atom]]]
+  (l/given [hdiff (not= k2 k)
+            hhas  (= (get m0 k (d2/da-nil)) (d2/da-i32 n))]
+    (let [maps0 (assoc (d2/d2-empty-maps) :metrics m0)
+          res1  (d2/d2-eval-state (auto-ir-metrics-inc-counter)
+                                  [(d2/dv-bool true) (d2/dv-kw k)]
+                                  (d2/d2-empty-map)
+                                  maps0)
+          res0  (d2/d2-eval-state (auto-ir-metrics-inc-counter)
+                                  [(d2/dv-nil) (d2/dv-kw k)]
+                                  (d2/d2-empty-map)
+                                  maps0)
+          m1    (get (:maps res1) :metrics (d2/d2-empty-map))
+          m-nil (get (:maps res0) :metrics (d2/d2-empty-map))]
+      (and (= (get m1 k (d2/da-nil)) (d2/da-i32 (+ n 1)))
+           (= (get m1 k2 (d2/da-nil)) (get m0 k2 (d2/da-nil)))
+           (= m-nil m0))))
+  {:proof
+   [(l/simp [auto-ir-metrics-inc-counter l/get-after-assoc
+             d2/d2-eval-state d2/d2-step-state d2/d2-eval-pure-ins
+             d2/d2-inc-counter-atom d2/d2-reg-get d2/d2-empty-map d2/d2-empty-maps
+             d2/d2-as-kw d2/d2-truthy? hhas hdiff])]})
+
+;; Negative non-scalar D2 mutant: buggy add-vote without dedup guard!
+(defn buggy-add-vote [votes id]
+  (conj votes id))
+(l/defschema buggy-add-vote [[votes [:vec :i32]] [id :i32]] [:vec :i32])
+
+(l/defthm d2-raft-mutant-buggy-add-vote-fails
+  "NEGATIVE NON-SCALAR D2 MUTANT: omitting `core/member?` dedup in `add-vote`
+  FAILS to certify against the REAL live Analyzer IR of `raft.core/add-vote`."
+  [[votes [:vec :i32]] [id :i32]]
+  (= (d2/d2-eval (auto-ir-core-add-vote) [(d2/dv-vec-i32 votes) (d2/dv-i32 id)])
+     (d2/dv-vec-i32 (buggy-add-vote votes id)))
+  {:expect :error
+   :proof
+   [(l/simp [auto-ir-core-add-vote buggy-add-vote
+             d2/d2-eval d2/d2-step d2/d2-eval-pure-ins d2/d2-eval-un
+             d2/d2-reg-get d2/d2-as-vec d2/d2-as-i32 d2/d2-truthy?])
+    l/omega]})
+
 ;; ---------------------------------------------------------------------------
 ;; 3. Negative Non-Vacuity Mutant (MUST FAIL -> :error!)
 ;; ---------------------------------------------------------------------------
@@ -259,4 +442,22 @@
        (= (d2/d2-eval (auto-ir-lz4-valid-uncompressed) [(d2/dv-i32 67108865)])
           (d2/dv-bool (lz4/valid-uncompressed-len? 67108865)))
        (= (d2/d2-eval (auto-ir-tcp-user-timeout-ms) [])
-          (d2/dv-i32 (tcp/user-timeout-ms)))))
+          (d2/dv-i32 (tcp/user-timeout-ms)))
+       (= (d2/d2-eval (auto-ir-core-member) [(d2/dv-vec-i32 [1 2 3]) (d2/dv-i32 2)])
+          (d2/dv-bool (core/member? [1 2 3] 2)))
+       (= (d2/d2-eval (auto-ir-core-add-vote) [(d2/dv-vec-i32 [1 2]) (d2/dv-i32 2)])
+          (d2/dv-vec-i32 (core/add-vote [1 2] 2)))
+       (= (d2/d2-eval (auto-ir-core-distinct-votes) [(d2/dv-vec-i32 [1 2 1 3 2])])
+          (d2/dv-vec-i32 (core/distinct-votes [1 2 1 3 2])))
+       (= (d2/d2-eval (auto-ir-core-majority) [(d2/dv-vec-i32 [1 2 3]) (d2/dv-vec-i32 [1 2 1])])
+          (d2/dv-bool (core/majority? [1 2 3] [1 2 1])))
+       (= (d2/d2-eval (auto-ir-protocol-member-acks) [(d2/dv-vec-i32 [1 2 3]) (d2/dv-vec-i32 [1 9 2])])
+          (d2/dv-vec-i32 (protocol/member-acks [1 2 3] [1 9 2])))
+       (= (d2/d2-eval (auto-ir-protocol-start-pre-vote)
+                      [(encode-d2-raft-state {:id 1 :peers [1 2 3] :current-term 4 :role :follower})])
+          (encode-d2-pre-vote (protocol/start-pre-vote {:id 1 :peers [1 2 3] :current-term 4 :role :follower})))
+       (= (d2/d2-eval (auto-ir-protocol-pre-vote-won)
+                      [(encode-d2-raft-state {:id 1 :peers [1 2 3] :current-term 4 :role :follower})
+                       (encode-d2-pre-vote {:active true :next-term 5 :votes [1 2]})])
+          (d2/dv-bool (protocol/pre-vote-won? {:id 1 :peers [1 2 3] :current-term 4 :role :follower}
+                                              {:active true :next-term 5 :votes [1 2]})))))
