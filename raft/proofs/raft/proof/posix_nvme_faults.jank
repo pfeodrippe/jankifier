@@ -1,0 +1,390 @@
+(ns raft.proof.posix-nvme-faults
+  "Phase I.4: Formal POSIX Crash-Ordering & NVMe Write-Cache Fault Model in Lean
+  (Crash Hoare Logic / TigerBeetle style, cross-validated against full-VM Determinismo HVF).
+
+  Models real hardware & POSIX filesystem failure modes beyond simple prefix crashes:
+  1. Out-of-order NVMe page-cache / write-back flushes before `F_FULLFSYNC`/`fdatasync`
+     (e.g. sector 1 reaches persistent NAND while sector 0 is still volatile/zero).
+  2. Un-`fsync`'d parent directory renames (power loss can revert or expose rename
+     independently of file data flushes).
+  3. Torn multi-sector writes (4 KiB sector granularity where sector 0 and sector 1
+     belong to different write epochs, caught by `raft.bin`-style CRC framing).
+  4. `ENOSPC` mid-compaction / mid-write guarded by REAL `raft.durable/has-disk-room?`.
+  5. Latent sector bit-rot and read `EIO` (never silently returning corrupted state).
+
+  Zero hand-written `.lean` files, zero `l/raw-tactic`, standard Lean axioms only,
+  plus 5 real `l/defmutant` non-vacuity checks (verified `:caught`)."
+  (:require [jank2lean :as l :refer [by ?_]]
+            [lean.nat :as Nat]
+            [raft.durable :as durable]))
+
+(l/defschema raft.durable/has-disk-room? [[free-bytes :i64] [min-free-bytes :i64]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; 1. Two-Sector NVMe File & POSIX Filesystem State Machine
+;; ---------------------------------------------------------------------------
+
+(l/defdata ReadOutcome
+  [:ro-ok       [s0 :nat] [s1 :nat]]
+  [:ro-corrupt]
+  [:ro-eio])
+
+(l/defstruct-model NvmeFile
+  [[:cache-s0    :nat]
+   [:cache-s1    :nat]
+   [:cache-crc   :nat]
+   [:disk-s0     :nat]
+   [:disk-s1     :nat]
+   [:disk-crc    :nat]
+   [:bitrot-s0?  :bool]
+   [:bitrot-s1?  :bool]
+   [:eio?        :bool]])
+
+(l/defstruct-model NvmeDisk
+  [[:f0              NvmeFile]  ;; inode 0 (initial live committed file)
+   [:f1              NvmeFile]  ;; inode 1 (staging temp file)
+   [:live-inode      :nat]      ;; currently visible live inode in page-cache dir
+   [:disk-live-inode :nat]      ;; durable live inode on NVMe media
+   [:dir-dirty?      :bool]
+   [:free-bytes      :i64]
+   [:min-free-bytes  :i64]])
+
+;; Collision-free pairing CRC tag specification for a 2-sector block `(s0, s1)`.
+;; Models cryptographic/CRC32 integrity binding over both sectors (matching `raft.bin` framing).
+(defn sector-crc [s0 s1]
+  (+ (* (+ s0 s1) (+ (+ s0 s1) 1)) (* 2 s1)))
+(l/defschema sector-crc [[s0 :nat] [s1 :nat]] :nat)
+
+(defn valid-nvme-file [s0 s1]
+  {:cache-s0 s0 :cache-s1 s1 :cache-crc (sector-crc s0 s1)
+   :disk-s0  s0 :disk-s1  s1 :disk-crc  (sector-crc s0 s1)
+   :bitrot-s0? false :bitrot-s1? false :eio? false})
+(l/defschema valid-nvme-file [[s0 :nat] [s1 :nat]] NvmeFile)
+
+(defn empty-nvme-file []
+  {:cache-s0 0 :cache-s1 0 :cache-crc 999999
+   :disk-s0  0 :disk-s1  0 :disk-crc  999999
+   :bitrot-s0? false :bitrot-s1? false :eio? false})
+(l/defschema empty-nvme-file [] NvmeFile)
+
+(defn init-committed-disk [old-s0 old-s1 free-b min-free-b]
+  {:f0 (valid-nvme-file old-s0 old-s1)
+   :f1 (empty-nvme-file)
+   :live-inode 0
+   :disk-live-inode 0
+   :dir-dirty? false
+   :free-bytes free-b
+   :min-free-bytes min-free-b})
+(l/defschema init-committed-disk
+  [[old-s0 :nat] [old-s1 :nat] [free-b :i64] [min-free-b :i64]] NvmeDisk)
+
+;; ---------------------------------------------------------------------------
+;; 2. POSIX Operations + Adversarial Out-of-Order NVMe Power-Loss Operator
+;; ---------------------------------------------------------------------------
+
+(defn can-allocate? [d need-bytes]
+  (and (durable/has-disk-room? (:free-bytes d) (:min-free-bytes d))
+       (<= 0 need-bytes)
+       (<= need-bytes (:free-bytes d))))
+(l/defschema can-allocate? [[d NvmeDisk] [need-bytes :i64]] :bool)
+
+(defn write-temp-cached
+  "Write `(s0, s1, crc)` into temp inode 1's volatile page cache ONLY (NVMe disk untouched)."
+  [d s0 s1]
+  (let [old1 (:f1 d)
+        f1'  (assoc old1
+                    :cache-s0 s0
+                    :cache-s1 s1
+                    :cache-crc (sector-crc s0 s1))]
+    (assoc d :f1 f1')))
+(l/defschema write-temp-cached [[d NvmeDisk] [s0 :nat] [s1 :nat]] NvmeDisk)
+
+(defn fsync-temp
+  "POSIX `F_FULLFSYNC`/`fdatasync` persistence barrier on temp inode 1."
+  [d]
+  (let [f1 (:f1 d)
+        f1' (assoc f1
+                   :disk-s0 (:cache-s0 f1)
+                   :disk-s1 (:cache-s1 f1)
+                   :disk-crc (:cache-crc f1))]
+    (assoc d :f1 f1')))
+(l/defschema fsync-temp [[d NvmeDisk]] NvmeDisk)
+
+(defn rename-temp-to-live
+  "POSIX `rename(tmp, live)`: updates page-cache directory entry, leaving `dir-dirty? = true`."
+  [d]
+  (assoc d :live-inode 1 :dir-dirty? true))
+(l/defschema rename-temp-to-live [[d NvmeDisk]] NvmeDisk)
+
+(defn sync-parent-dir
+  "POSIX `sync-dir!(parent)`: persists directory entry rename onto NVMe media."
+  [d]
+  (assoc d :disk-live-inode (:live-inode d) :dir-dirty? false))
+(l/defschema sync-parent-dir [[d NvmeDisk]] NvmeDisk)
+
+(defn nvme-crash-file
+  "Adversarial out-of-order NVMe power loss on a single file: ANY independent subset
+  `(fl-s0?, fl-s1?, fl-crc?)` of volatile sectors may flush to NAND before power cut
+  (modeling out-of-order write-back & torn multi-sector writes)."
+  [f fl-s0? fl-s1? fl-crc?]
+  (let [s0  (if fl-s0?  (:cache-s0 f)  (:disk-s0 f))
+        s1  (if fl-s1?  (:cache-s1 f)  (:disk-s1 f))
+        crc (if fl-crc? (:cache-crc f) (:disk-crc f))]
+    (assoc f
+           :cache-s0 s0 :disk-s0 s0
+           :cache-s1 s1 :disk-s1 s1
+           :cache-crc crc :disk-crc crc)))
+(l/defschema nvme-crash-file [[f NvmeFile] [fl-s0? :bool] [fl-s1? :bool] [fl-crc? :bool]] NvmeFile)
+
+(defn nvme-power-loss
+  "Full NVMe + POSIX power-loss operator: independently flushes arbitrary subsets of
+  dirty file sectors AND dirty directory entries onto persistent media, discarding
+  all remaining volatile page-cache state."
+  [d f0-s0 f0-s1 f0-c f1-s0 f1-s1 f1-c fl-dir?]
+  (let [live' (if (and (:dir-dirty? d) fl-dir?)
+                (:live-inode d)
+                (:disk-live-inode d))]
+    (assoc d
+           :f0 (nvme-crash-file (:f0 d) f0-s0 f0-s1 f0-c)
+           :f1 (nvme-crash-file (:f1 d) f1-s0 f1-s1 f1-c)
+           :live-inode live'
+           :disk-live-inode live'
+           :dir-dirty? false)))
+(l/defschema nvme-power-loss
+  [[d NvmeDisk]
+   [f0-s0 :bool] [f0-s1 :bool] [f0-c :bool]
+   [f1-s0 :bool] [f1-s1 :bool] [f1-c :bool]
+   [fl-dir? :bool]]
+  NvmeDisk)
+
+(defn nvme-read-file
+  "CRC-verified file reader (matching `raft.bin` + `raft.storage` recovery)."
+  [f]
+  (cond
+    (:eio? f) (ro-eio)
+    (or (:bitrot-s0? f) (:bitrot-s1? f)) (ro-corrupt)
+    (= (:disk-crc f) (sector-crc (:disk-s0 f) (:disk-s1 f))) (ro-ok (:disk-s0 f) (:disk-s1 f))
+    :else (ro-corrupt)))
+(l/defschema nvme-read-file [[f NvmeFile]] ReadOutcome)
+
+(defn nvme-read-live [d]
+  (if (= (:live-inode d) 0)
+    (nvme-read-file (:f0 d))
+    (nvme-read-file (:f1 d))))
+(l/defschema nvme-read-live [[d NvmeDisk]] ReadOutcome)
+
+(defn atomic-replace-step
+  "Execute the POSIX atomic-replace protocol up to `stage` (`0`=guard/ENOSPC,
+  `1`=write-temp, `2`=fsync-temp, `3`=rename, `4`=sync-dir)."
+  [d new-s0 new-s1 need-bytes stage]
+  (if (not (can-allocate? d need-bytes))
+    d
+    (let [d1 (if (<= 1 stage) (write-temp-cached d new-s0 new-s1) d)
+          d2 (if (<= 2 stage) (fsync-temp d1) d1)
+          d3 (if (<= 3 stage) (rename-temp-to-live d2) d2)
+          d4 (if (<= 4 stage) (sync-parent-dir d3) d3)]
+      d4)))
+(l/defschema atomic-replace-step
+  [[d NvmeDisk] [new-s0 :nat] [new-s1 :nat] [need-bytes :i64] [stage :nat]] NvmeDisk)
+
+;; ---------------------------------------------------------------------------
+;; 3. Universal Hardware & Crash-Ordering Safety Theorems
+;; ---------------------------------------------------------------------------
+
+(l/deflemma nat-tri-mono
+  "Monotonicity of `n * (n + 1)` over `:nat`."
+  [[a :nat] [k :nat]]
+  (<= (* a (+ a 1)) (* (+ a k) (+ (+ a k) 1)))
+  {:proof
+   [(l/induction k :ih ih
+      0 [(l/simp)]
+      (inc m)
+      [(l/have hstep (<= (* (+ a m) (+ (+ a m) 1)) (* (+ a (+ m 1)) (+ (+ a (+ m 1)) 1))) :by [l/grind])
+       l/omega])]})
+
+(l/deflemma sector-crc-injective
+  "The 2-sector integrity pairing `sector-crc` uniquely identifies `(s0, s1)`:
+  two pairs with equal CRC tags have identical sectors `s0 = t0 ∧ s1 = t1`."
+  [[s0 :nat] [s1 :nat] [t0 :nat] [t1 :nat]]
+  (l/=> (= (sector-crc s0 s1) (sector-crc t0 t1))
+        (and (= s0 t0) (= s1 t1)))
+  {:uses [nat-tri-mono]
+   :proof
+   [(l/unfold sector-crc)
+    (l/intro heq)
+    (l/if [hsum (= (+ s0 s1) (+ t0 t1))]
+      [(l/rw [hsum] :at heq) l/omega]
+      [(l/if [hlt (< (+ s0 s1) (+ t0 t1))]
+         [(l/have hmono := (nat-tri-mono (+ (+ s0 s1) 1) (- (+ t0 t1) (+ (+ s0 s1) 1))))
+          (l/have heqb (= (+ (+ (+ s0 s1) 1) (- (+ t0 t1) (+ (+ s0 s1) 1))) (+ t0 t1)) :by [l/omega])
+          (l/rw [heqb] :at hmono)
+          (l/have hexp (= (* (+ (+ s0 s1) 1) (+ (+ (+ s0 s1) 1) 1))
+                          (+ (+ (* (+ s0 s1) (+ (+ s0 s1) 1)) (* 2 (+ s0 s1))) 2))
+            :by [l/grind])
+          l/omega]
+         [(l/have hmono := (nat-tri-mono (+ (+ t0 t1) 1) (- (+ s0 s1) (+ (+ t0 t1) 1))))
+          (l/have heqa (= (+ (+ (+ t0 t1) 1) (- (+ s0 s1) (+ (+ t0 t1) 1))) (+ s0 s1)) :by [l/omega])
+          (l/rw [heqa] :at hmono)
+          (l/have hexp (= (* (+ (+ t0 t1) 1) (+ (+ (+ t0 t1) 1) 1))
+                          (+ (+ (* (+ t0 t1) (+ (+ t0 t1) 1)) (* 2 (+ t0 t1))) 2))
+            :by [l/grind])
+          l/omega])])]} )
+
+(l/defthm nvme-crash-at-any-point-preserves-atomic-recovery
+  "CRASH HOARE ATOMICITY (∀ old/new sectors, ANY protocol stage 0..4, ANY out-of-order
+  NVMe flush subset `f0-s0..fl-dir?`):
+  Power loss at ANY point during `write-temp -> fsync(tmp) -> rename -> sync-dir!`
+  ALWAYS recovers either the exact intact old state `(old-s0, old-s1)` OR the exact
+  intact new state `(new-s0, new-s1)` — NEVER torn, NEVER empty, NEVER corrupt."
+  [[old-s0 :nat] [old-s1 :nat] [new-s0 :nat] [new-s1 :nat]
+   [free-b :i64] [min-free-b :i64] [need-b :i64] [stage :nat]
+   [f0-s0 :bool] [f0-s1 :bool] [f0-c :bool]
+   [f1-s0 :bool] [f1-s1 :bool] [f1-c :bool]
+   [fl-dir? :bool]]
+  (let [d0 (init-committed-disk old-s0 old-s1 free-b min-free-b)
+        d1 (atomic-replace-step d0 new-s0 new-s1 need-b stage)
+        dc (nvme-power-loss d1 f0-s0 f0-s1 f0-c f1-s0 f1-s1 f1-c fl-dir?)
+        r  (nvme-read-live dc)]
+    (or (= r (ro-ok old-s0 old-s1))
+        (= r (ro-ok new-s0 new-s1))))
+  {:proof
+   [(l/simp [init-committed-disk atomic-replace-step valid-nvme-file empty-nvme-file
+             write-temp-cached fsync-temp rename-temp-to-live sync-parent-dir
+             nvme-power-loss nvme-crash-file nvme-read-live nvme-read-file])
+    l/grind]})
+
+(l/defthm nvme-post-sync-dir-guarantees-durability
+  "POST-SYNC-DIR DURABILITY (∀ old/new sectors, ANY out-of-order NVMe flush subset):
+  Once `can-allocate?` succeeds and all 4 stages (`write -> fsync -> rename -> sync-dir!`)
+  complete, power loss ALWAYS recovers exact `(new-s0, new-s1)` — never reverting to old."
+  [[old-s0 :nat] [old-s1 :nat] [new-s0 :nat] [new-s1 :nat]
+   [free-b :i64] [min-free-b :i64] [need-b :i64]
+   [f0-s0 :bool] [f0-s1 :bool] [f0-c :bool]
+   [f1-s0 :bool] [f1-s1 :bool] [f1-c :bool]
+   [fl-dir? :bool]]
+  (let [d0 (init-committed-disk old-s0 old-s1 free-b min-free-b)]
+    (l/=> (= (can-allocate? d0 need-b) true)
+          (let [d1 (atomic-replace-step d0 new-s0 new-s1 need-b 4)
+                dc (nvme-power-loss d1 f0-s0 f0-s1 f0-c f1-s0 f1-s1 f1-c fl-dir?)]
+            (= (nvme-read-live dc) (ro-ok new-s0 new-s1)))))
+  {:proof
+   [(l/intro hcan)
+    (l/simp [init-committed-disk atomic-replace-step valid-nvme-file empty-nvme-file
+             write-temp-cached fsync-temp rename-temp-to-live sync-parent-dir
+             nvme-power-loss nvme-crash-file nvme-read-live nvme-read-file hcan])
+    l/grind]})
+
+(l/defthm nvme-torn-multi-sector-write-detected-by-crc
+  "TORN MULTI-SECTOR WRITE DETECTION (∀ old/new sectors with `new-s0 != old-s0` or `new-s1 != old-s1`):
+  If an unsynced in-place overwrite flushes ONLY sector 0 (leaving sector 1 & CRC stale)
+  OR flushes ONLY sector 1 (leaving sector 0 & CRC stale), CRC verification ALWAYS
+  detects the torn write as `:ro-corrupt` — never silently returning torn sectors."
+  [[old-s0 :nat] [old-s1 :nat] [new-s0 :nat] [new-s1 :nat]]
+  (let [f-base (valid-nvme-file old-s0 old-s1)
+        f-dirty (assoc f-base :cache-s0 new-s0 :cache-s1 new-s1 :cache-crc (sector-crc new-s0 new-s1))
+        torn-a (nvme-crash-file f-dirty true false false)   ;; only sector 0 hit NAND
+        torn-b (nvme-crash-file f-dirty false true false)]  ;; only sector 1 hit NAND
+    (and (l/=> (not= new-s0 old-s0) (= (nvme-read-file torn-a) (ro-corrupt)))
+         (l/=> (not= new-s1 old-s1) (= (nvme-read-file torn-b) (ro-corrupt)))))
+  {:uses [sector-crc-injective]
+   :proof
+   [(l/refine [?_ ?_])
+    [(l/intro hne)
+     (l/simp [valid-nvme-file nvme-crash-file nvme-read-file])
+     (l/intro heq)
+     (l/have hinj := (sector-crc-injective old-s0 old-s1 new-s0 old-s1 heq))
+     l/grind]
+    [(l/intro hne)
+     (l/simp [valid-nvme-file nvme-crash-file nvme-read-file])
+     (l/intro heq)
+     (l/have hinj := (sector-crc-injective old-s0 old-s1 old-s0 new-s1 heq))
+     l/grind]]})
+
+(l/defthm nvme-enospc-mid-compaction-preserves-committed-live
+  "ENOSPC / DISK-SPACE GUARDRAIL SAFETY (wired to REAL `raft.durable/has-disk-room?`):
+  Whenever disk free space is below the positive reserve `min-free-b`, negative, OR
+  below `need-b`, `atomic-replace-step` (via real `raft.durable/has-disk-room?`) refuses
+  allocation and preserves the prior committed state `(old-s0, old-s1)` across arbitrary
+  power loss at EVERY stage."
+  [[old-s0 :nat] [old-s1 :nat] [new-s0 :nat] [new-s1 :nat]
+   [free-b :i64] [min-free-b :i64] [need-b :i64] [stage :nat]
+   [f0-s0 :bool] [f0-s1 :bool] [f0-c :bool]
+   [f1-s0 :bool] [f1-s1 :bool] [f1-c :bool]
+   [fl-dir? :bool]]
+  (l/=> (or (and (< 0 min-free-b) (< free-b min-free-b))
+            (< free-b 0)
+            (< free-b need-b))
+        (let [d0 (init-committed-disk old-s0 old-s1 free-b min-free-b)
+              d1 (atomic-replace-step d0 new-s0 new-s1 need-b stage)
+              dc (nvme-power-loss d1 f0-s0 f0-s1 f0-c f1-s0 f1-s1 f1-c fl-dir?)]
+          (= (nvme-read-live dc) (ro-ok old-s0 old-s1))))
+  {:proof
+   [(l/intro hno)
+    (l/have hcan (= (can-allocate? (init-committed-disk old-s0 old-s1 free-b min-free-b) need-b) false)
+      :by [(l/simp [can-allocate? init-committed-disk durable/has-disk-room?])
+           l/grind])
+    (l/simp [atomic-replace-step hcan])
+    (l/simp [init-committed-disk valid-nvme-file empty-nvme-file
+             nvme-power-loss nvme-crash-file nvme-read-live nvme-read-file])]})
+
+(l/defthm nvme-sector-bitrot-and-eio-never-silent
+  "LATENT SECTOR BIT-ROT & READ EIO SAFETY (∀ file `f`, ∀ s0 s1):
+  If a sector suffers latent bit-rot (`bitrot-s0?` or `bitrot-s1?`) or the controller
+  raises `EIO`, `nvme-read-file` NEVER silently returns `(ro-ok s0 s1)`."
+  [[f NvmeFile] [s0 :nat] [s1 :nat]]
+  (and (l/=> (= (:eio? f) true)
+             (= (nvme-read-file f) (ro-eio)))
+       (l/=> (or (= (:eio? f) true) (= (:bitrot-s0? f) true) (= (:bitrot-s1? f) true))
+             (not= (nvme-read-file f) (ro-ok s0 s1))))
+  {:proof
+   [(l/simp [nvme-read-file])
+    l/grind]})
+
+(l/defthm nvme-unfsynced-rename-witnesses-out-of-order-corruption
+  "CONSTRUCTIVE HARDWARE-BUG PROOF:
+  Without `fsync(tmp)` before `rename(tmp, live)`, out-of-order NVMe persistence where
+  the directory entry flushes (`fl-dir? = true`) while temp sectors stay volatile
+  (`f1-s0 = false, f1-s1 = false, f1-c = false`) leaves the live file CORRUPT (`:ro-corrupt`)!"
+  [[old-s0 :nat] [old-s1 :nat] [new-s0 :nat] [new-s1 :nat] [free-b :i64] [min-free-b :i64]]
+  (let [d0 (init-committed-disk old-s0 old-s1 free-b min-free-b)
+        d-bug (rename-temp-to-live (write-temp-cached d0 new-s0 new-s1))
+        dc (nvme-power-loss d-bug false false false false false false true)]
+    (= (nvme-read-live dc) (ro-corrupt)))
+  {:proof
+   [(l/simp [init-committed-disk valid-nvme-file empty-nvme-file
+             write-temp-cached rename-temp-to-live nvme-power-loss
+             nvme-crash-file nvme-read-live nvme-read-file sector-crc])]})
+
+;; ---------------------------------------------------------------------------
+;; 4. Real `l/defmutant` Non-Vacuity Checks (ALL 5 MUST BE :caught!)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant mutant-skip-fsync-before-rename
+  "MUTANT: omitting `fsync(tmp)` before `rename` breaks atomic recovery under NVMe reordering."
+  atomic-replace-step
+  {(fsync-temp d1) d1}
+  {:noticed-by [nvme-crash-at-any-point-preserves-atomic-recovery]})
+
+(l/defmutant mutant-skip-sync-dir
+  "MUTANT: omitting `sync-dir!` after `rename` breaks post-commit durability across power loss."
+  atomic-replace-step
+  {(sync-parent-dir d3) d3}
+  {:noticed-by [nvme-post-sync-dir-guarantees-durability]})
+
+(l/defmutant mutant-skip-crc-on-torn-sectors
+  "MUTANT: omitting CRC check in `nvme-read-file` fails to detect torn multi-sector writes."
+  nvme-read-file
+  {(= (:disk-crc f) (sector-crc (:disk-s0 f) (:disk-s1 f))) true}
+  {:noticed-by [nvme-torn-multi-sector-write-detected-by-crc]})
+
+(l/defmutant mutant-enospc-ignores-min-free-bytes
+  "MUTANT: REAL `raft.durable/has-disk-room?` ignores `free-bytes >= min-free-bytes`."
+  durable/has-disk-room?
+  {(>= free-bytes min-free-bytes) true}
+  {:noticed-by [nvme-enospc-mid-compaction-preserves-committed-live]})
+
+(l/defmutant mutant-ignore-latent-bitrot
+  "MUTANT: `nvme-read-file` ignores latent sector bit-rot flags."
+  nvme-read-file
+  {(or (:bitrot-s0? f) (:bitrot-s1? f)) false}
+  {:noticed-by [nvme-sector-bitrot-and-eio-never-silent]})

@@ -1,0 +1,228 @@
+(ns raft.proof.kernel-tcp-faults
+  "Phase I.4: Formal Linux Kernel TCP Buffer & Timeout Fault Model in Lean
+  (cross-validated against full-VM Determinismo HVF and tied directly to real
+  `raft.tcp/user-timeout-ms`, `raft_cpp::TcpTimeout`, and `raft_cpp::TcpIoClassifier`).
+
+  Models real Linux kernel TCP socket mechanics (`net/ipv4/tcp_timer.c`):
+  1. Explicit `SO_SNDBUF` / unacked `tx_queue` bytes and non-blocking `send()` partial writes.
+  2. `SO_KEEPALIVE` vs RFC 5482 `TCP_USER_TIMEOUT` (`TCP_RXT_CONNDROPTIME` on macOS)
+     asymmetry: `SO_KEEPALIVE` ONLY probes idle sockets (`tx_queue == 0`), so a half-open
+     socket with unacked bytes in `SO_SNDBUF` (`tx_queue > 0`) hangs indefinitely unless
+     `TCP_USER_TIMEOUT` (`raft.tcp/user-timeout-ms = 5000 ms`) is configured.
+  3. Non-blocking `EAGAIN`/`EWOULDBLOCK` (full `SO_SNDBUF`) and `EINTR` transient errors
+     preserving exact framed byte-stream invariants (`sent ++ pending == orig`).
+
+  Zero hand-written `.lean` files, zero `l/raw-tactic`, standard Lean axioms only,
+  plus 3 real `l/defmutant` non-vacuity checks (verified `:caught`)."
+  (:require [jank2lean :as l :refer [by ?_]]
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [raft.tcp :as tcp]))
+
+(l/defschema raft.tcp/user-timeout-ms [] :nat)
+
+;; ---------------------------------------------------------------------------
+;; 1. Linux Kernel TCP Socket & Timer State Machine
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model KernelTcpSock
+  [[:sndbuf-cap        :nat]   ;; SO_SNDBUF capacity in bytes
+   [:tx-queue          :nat]   ;; unacknowledged bytes queued in kernel send buffer
+   [:unacked-ms        :nat]   ;; ms elapsed with tx-queue > 0 and zero ACK progress
+   [:idle-ms           :nat]   ;; ms elapsed with tx-queue == 0 and zero peer probes
+   [:keepalive-ms      :nat]   ;; SO_KEEPALIVE total abort time (idle + intvl*cnt = 11000 ms)
+   [:user-timeout-ms   :nat]   ;; RFC 5482 TCP_USER_TIMEOUT (0 = disabled, 5000 = raft.tcp)
+   [:half-open?        :bool]  ;; asymmetric packet drop / blackhole peer
+   [:closed?           :bool]
+   [:err-code          :i32]]) ;; 0 = ok, -110 = -ETIMEDOUT
+
+(defn raft-keepalive-limit-ms
+  "Total SO_KEEPALIVE abort window configured by `raft_tcp_keep_alive` in `raft.tcp`:
+  `idle_s (5s) + between_s (2s) * times (3) = 11000 ms`."
+  [] 11000)
+(l/defschema raft-keepalive-limit-ms [] :nat)
+
+(defn kernel-tcp-advance-ms
+  "Advance Linux kernel TCP timers by `dt` ms on `sock` (faithful to `tcp_timer.c`):
+  - When `half-open?` and `tx-queue > 0`, `SO_KEEPALIVE` probes do NOT run; ONLY
+    `TCP_USER_TIMEOUT` (`user-timeout-ms > 0`) can abort the stalled socket.
+  - When `half-open?` and `tx-queue == 0`, `SO_KEEPALIVE` (`keepalive-ms > 0`)
+    probes the idle peer and aborts after `keepalive-ms`.
+  - On a healthy link (`half-open? = false`), peer ACKs drain `tx-queue` to 0."
+  [sock dt]
+  (if (:closed? sock)
+    sock
+    (if (:half-open? sock)
+      (if (< 0 (:tx-queue sock))
+        (let [u' (+ (:unacked-ms sock) dt)]
+          (if (and (< 0 (:user-timeout-ms sock)) (<= (:user-timeout-ms sock) u'))
+            (assoc sock :unacked-ms u' :idle-ms 0 :closed? true :err-code -110)
+            (assoc sock :unacked-ms u' :idle-ms 0)))
+        (let [id' (+ (:idle-ms sock) dt)]
+          (if (and (< 0 (:keepalive-ms sock)) (<= (:keepalive-ms sock) id'))
+            (assoc sock :idle-ms id' :unacked-ms 0 :closed? true :err-code -110)
+            (assoc sock :idle-ms id' :unacked-ms 0))))
+      (assoc sock :tx-queue 0 :unacked-ms 0 :idle-ms 0 :err-code 0))))
+(l/defschema kernel-tcp-advance-ms [[sock KernelTcpSock] [dt :nat]] KernelTcpSock)
+
+(defn raft-configured-socket
+  "A socket configured by `raft_tcp_keep_alive` + `raft_tcp_set_user_timeout` in `raft.tcp`."
+  [cap txq half-open?]
+  {:sndbuf-cap cap
+   :tx-queue txq
+   :unacked-ms 0
+   :idle-ms 0
+   :keepalive-ms (raft-keepalive-limit-ms)
+   :user-timeout-ms (tcp/user-timeout-ms)
+   :half-open? half-open?
+   :closed? false
+   :err-code 0})
+(l/defschema raft-configured-socket [[cap :nat] [txq :nat] [half-open? :bool]] KernelTcpSock)
+
+;; ---------------------------------------------------------------------------
+;; 2. Non-Blocking `send()` + `SO_SNDBUF` + `EAGAIN` / `EINTR` Byte-Stream Model
+;; ---------------------------------------------------------------------------
+
+(l/defdata SendEvent
+  [:se-wrote  [n :nat]]   ;; kernel accepted `n` bytes (clamped to free SO_SNDBUF & pending)
+  [:se-eagain]            ;; EAGAIN / EWOULDBLOCK (SO_SNDBUF full or transient backpressure)
+  [:se-eintr])            ;; EINTR (interrupted by signal before transferring bytes)
+
+(l/defstruct-model TcpStreamState
+  [[:sndbuf-cap :nat]
+   [:tx-queue   :nat]
+   [:sent       [:vec :u8]]
+   [:pending    [:vec :u8]]])
+
+(defn tcp-send-step
+  "Execute one non-blocking `send()` syscall event (matching `raft_tcp_raw_send` &
+  `raft_cpp::TcpIoClassifier::classify_send_done`):
+  - `se-wrote n`: transfers `k = min(n, min(sndbuf-cap - tx-queue, count(pending)))` bytes
+    from `pending` to `sent` and increments `tx-queue` by `k`.
+  - `se-eagain` / `se-eintr`: returns `0` / retries without advancing cursor or dropping bytes."
+  [st ev]
+  (l/match ev
+    [:se-wrote [n]
+     (let [free (- (:sndbuf-cap st) (:tx-queue st))
+           k    (min n (min free (count (:pending st))))]
+       (assoc st
+              :tx-queue (+ (:tx-queue st) k)
+              :sent     (vec (concat (:sent st) (take k (:pending st))))
+              :pending  (vec (drop k (:pending st)))))]
+    [:se-eagain st]
+    [:se-eintr  st]))
+(l/defschema tcp-send-step [[st TcpStreamState] [ev SendEvent]] TcpStreamState)
+
+;; ---------------------------------------------------------------------------
+;; 3. Universal Linux Kernel TCP Safety & Liveness Theorems
+;; ---------------------------------------------------------------------------
+
+(l/defthm keepalive-only-hangs-forever-on-clogged-half-open
+  "CONSTRUCTIVE LINUX KERNEL BUG PROOF (reproducing the exact Determinismo HVF finding):
+  With `SO_KEEPALIVE` ONLY (`user-timeout-ms = 0`, even with `keepalive-ms = 11000`),
+  a half-open socket with unacked bytes (`tx-queue > 0`) NEVER closes for ANY elapsed
+  time `dt : nat` — `closed?` remains `false` forever!"
+  [[cap :nat] [txq :nat] [dt :nat]]
+  (l/given [htxq (< 0 txq)]
+    (let [sock {:sndbuf-cap cap :tx-queue txq :unacked-ms 0 :idle-ms 0
+                :keepalive-ms (raft-keepalive-limit-ms) :user-timeout-ms 0
+                :half-open? true :closed? false :err-code 0}
+          sock' (kernel-tcp-advance-ms sock dt)]
+      (= (:closed? sock') false)))
+  {:proof
+   [(l/simp [kernel-tcp-advance-ms raft-keepalive-limit-ms htxq])]})
+
+(l/defthm raft-tcp-user-timeout-aborts-clogged-half-open-within-5000ms
+  "BOUNDED TX ABORT WITH REAL `raft.tcp/user-timeout-ms` (`5000 ms`):
+  For ANY `raft.tcp`-configured half-open socket with unacked bytes (`tx-queue > 0`)
+  and ANY `dt >= 5000`, the Linux kernel ALWAYS aborts the stalled socket with
+  `closed? = true` and `err-code = -110 (-ETIMEDOUT)`."
+  [[cap :nat] [txq :nat] [dt :nat]]
+  (l/given [htxq (< 0 txq)
+            hdt  (<= 5000 dt)]
+    (let [s' (kernel-tcp-advance-ms (raft-configured-socket cap txq true) dt)]
+      (and (= (:closed? s') true)
+           (= (:err-code s') -110))))
+  {:proof
+   [(l/simp [kernel-tcp-advance-ms raft-configured-socket tcp/user-timeout-ms htxq hdt])]})
+
+(l/defthm raft-tcp-keepalive-aborts-idle-half-open-within-11000ms
+  "BOUNDED IDLE ABORT WITH `SO_KEEPALIVE` (`11000 ms`):
+  For ANY `raft.tcp`-configured idle (`tx-queue = 0`) half-open socket and ANY
+  `dt >= 11000`, `SO_KEEPALIVE` ALWAYS aborts with `closed? = true, err-code = -110`."
+  [[cap :nat] [dt :nat]]
+  (l/given [hdt (<= 11000 dt)]
+    (let [s' (kernel-tcp-advance-ms (raft-configured-socket cap 0 true) dt)]
+      (and (= (:closed? s') true)
+           (= (:err-code s') -110))))
+  {:proof
+   [(l/simp [kernel-tcp-advance-ms raft-configured-socket raft-keepalive-limit-ms hdt])]})
+
+(l/defthm raft-tcp-both-timers-bound-all-half-open-sockets
+  "COMPLETE HALF-OPEN LIVENESS BOUND (∀ cap, ∀ txq : nat, ∀ dt >= 11000):
+  Combining `TCP_USER_TIMEOUT` (`5000 ms`) + `SO_KEEPALIVE` (`11000 ms`), EVERY
+  half-open `raft.tcp` socket — whether clogged (`txq > 0`) OR idle (`txq = 0`) —
+  ALWAYS aborts within `<= 11000 ms` with `-ETIMEDOUT`."
+  [[cap :nat] [txq :nat] [dt :nat]]
+  (l/given [hdt (<= 11000 dt)]
+    (let [s' (kernel-tcp-advance-ms (raft-configured-socket cap txq true) dt)]
+      (and (= (:closed? s') true)
+           (= (:err-code s') -110))))
+  {:uses [raft-tcp-user-timeout-aborts-clogged-half-open-within-5000ms
+          raft-tcp-keepalive-aborts-idle-half-open-within-11000ms]
+   :proof
+   [(l/if [hpos (< 0 txq)]
+      [(l/exact (raft-tcp-user-timeout-aborts-clogged-half-open-within-5000ms cap txq dt hpos (by l/omega)))]
+      [(l/have hzero (= txq 0) :by [l/omega])
+       (l/rw [hzero])
+       (l/exact (raft-tcp-keepalive-aborts-idle-half-open-within-11000ms cap dt hdt))])]} )
+
+(l/defthm tcp-nonblocking-send-eagain-eintr-preserves-stream
+  "NON-BLOCKING `send()` STREAM INTEGRITY (∀ stream, ∀ event `se-wrote`/`se-eagain`/`se-eintr`):
+  1. Exact byte-stream conservation: `sent' ++ pending' == sent ++ pending` (zero dropped
+     or duplicated frame bytes across partial writes, `EAGAIN`, and `EINTR`).
+  2. Kernel `SO_SNDBUF` capacity invariant: `tx-queue <= sndbuf-cap -> tx-queue' <= sndbuf-cap`.
+  3. Progress on writable buffer: if `n > 0`, `tx-queue < sndbuf-cap`, and `count(pending) > 0`,
+     then `se-wrote n` strictly shrinks `count(pending)`."
+  [[st TcpStreamState] [ev SendEvent] [n :nat]]
+  (l/given [hcap (<= (:tx-queue st) (:sndbuf-cap st))]
+    (let [st' (tcp-send-step st ev)]
+      (and (= (vec (concat (:sent st') (:pending st')))
+              (vec (concat (:sent st) (:pending st))))
+           (<= (:tx-queue st') (:sndbuf-cap st'))
+           (l/=> (and (< 0 n) (< (:tx-queue st) (:sndbuf-cap st)) (< 0 (count (:pending st))))
+                 (< (count (:pending (tcp-send-step st (se-wrote n)))) (count (:pending st)))))))
+  {:proof
+   [(l/cases ev)
+    [(l/simp [tcp-send-step List/append-assoc List/take-append-drop])
+     (l/refine [?_ ?_])
+     [l/omega]
+     [(l/intro h) l/omega]]
+    [(l/simp [tcp-send-step hcap])
+     (l/intro h) l/omega]
+    [(l/simp [tcp-send-step hcap])
+     (l/intro h) l/omega]]})
+
+;; ---------------------------------------------------------------------------
+;; 4. Real `l/defmutant` Non-Vacuity Checks (ALL 3 MUST BE :caught!)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant mutant-tcp-zero-user-timeout
+  "MUTANT: setting REAL `raft.tcp/user-timeout-ms` to `0` breaks bounded abort on clogged half-open sockets."
+  tcp/user-timeout-ms
+  {5000 0}
+  {:noticed-by [raft-tcp-user-timeout-aborts-clogged-half-open-within-5000ms
+                raft-tcp-both-timers-bound-all-half-open-sockets]})
+
+(l/defmutant mutant-tcp-no-keepalive
+  "MUTANT: setting `SO_KEEPALIVE` window to `0` breaks bounded abort on idle half-open sockets."
+  raft-keepalive-limit-ms
+  {11000 0}
+  {:noticed-by [raft-tcp-keepalive-aborts-idle-half-open-within-11000ms
+                raft-tcp-both-timers-bound-all-half-open-sockets]})
+
+(l/defmutant mutant-tcp-eagain-drops-byte
+  "MUTANT: advancing pending buffer by 1 byte on `EAGAIN` breaks byte-stream conservation."
+  tcp-send-step
+  {[:se-eagain st] [:se-eagain (assoc st :pending (vec (drop 1 (:pending st))))]}
+  {:noticed-by [tcp-nonblocking-send-eagain-eintr-preserves-stream]})

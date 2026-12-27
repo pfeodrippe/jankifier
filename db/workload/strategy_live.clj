@@ -3,7 +3,7 @@
 ;; Edit this file at any time during the 6h DB run; reloaded automatically on every generation.
 (ns strategy-live)
 
-(def version "db-clj-strategy-v2")
+(def version "db-clj-strategy-v3")
 
 (def keep-w [[0 1 1.0]])
 (def drop-w [[7 8 1.0]])
@@ -90,6 +90,19 @@
            "composer.swarm watch" keep-w
            "composer.swarm http-kv" keep-w
            "composer.swarm backup" keep-w}}
+
+   {:name "sync-stall-asymmetric-and-skew"
+    :weight 3
+    :plan {"fault.swarm sync_stall" keep-w
+           "fault.swarm partial_persistence" keep-w
+           "fault.swarm isolate" keep-w
+           "fault.swarm clog" keep-w
+           "fault.swarm clock_skew" keep-w
+           "fault.swarm disk" keep-w
+           "composer.swarm clients" keep-w
+           "composer.swarm watch" keep-w
+           "composer.swarm backup" keep-w
+           "db.read-mode" [[3 4 0.50] [0 1 0.50]]}}
 
    {:name "anything"
     :weight 2
