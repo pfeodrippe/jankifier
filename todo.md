@@ -21,12 +21,31 @@
     - [ ] finish current optimizations
       - [x] current refactor
       - [x] simulation
-      - [ ] specular run
-      - [ ] determinismo run
+      - [x] specular run
+      - [ ] determinismo run (6h)
+        - [ ] raft
+        - [ ] db
+      - [ ] determinismo workload to target the critical bugs, unless not needed
+        - [ ] `etcd-io/raft` & `etcd-io/etcd`
+        - [ ] `hashicorp/raft` & `hashicorp/raft-wal`
       - [ ] have we learnt something about raft that other implementations should also take into account and they usually don't ? let's check real used projects with raft implementations to compare to see if they had the same issue (or if they don't respect some theorem we implemented for our own and if there is a good reason for that)
     - [ ] what about proved performance ?
       - [ ] do we need lower level modelling (e.g. assembly) ?
     - [ ] check it myself
+      - [ ] simple ones
+      - [ ] raft
+      - [ ] db
+      - [ ] video
+        - use viz
+        - [ ] show simple ones
+          - [ ] add3, whatever with nested for numbers
+          - [ ] functional programming example
+          - [ ] map, reduce, whatever example
+        - [ ] db
+      - [ ] article
+        - [ ] open issue(s)
+        - [ ] theorem-guided bugs hunting
+        - [ ] we implemented a raft one in cljn with an in-process lean (as a dyn lib), building jank2lean
     - [ ] we ask for it to be proved, but how to guarantee that we are verifying with the right theorems ? how the user can write itself non-negotiable theorems (to be proved or disproved) that are writable in a manner that really shows that what's being tested is what's being tested, e.g. something like "the system under these and that conditions, assuming whatever, respects snapshot isolated consistency for YYYY", and are not only vacuous or misleading ? in the same vein, how can we mechanically enforce that refinements are really proved and the human are not being vacuous/misleading?
       - kind of PDD (Proof-driven design) ?
       - [ ] args documentation for lemmas (e.g. when I see run-dyn-cluster-inv in nrepl, I see it as a var, no args at all), just like we have for defn
