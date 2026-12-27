@@ -1,0 +1,202 @@
+(ns named-prop-run
+  "Phase G.1: Ergonomic named `l/defprop` structures (both pure-Prop `structure ... : Prop`
+  and `:exists` witness-bearing `Nonempty` structures), `{:keys [...]}` / `{x :field}` / `:as`
+  destructuring in `l/obtain`, direct `(:field h)` projection, and `{:field v}` construction."
+  (:require [jank2lean :as l :refer [by ?_]]
+            [lean.core :refer [rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Sample data model + pure-Prop named defprop (`structure ... : Prop`)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model MiniNode
+  [[:id           :nat]
+   [:term         :nat]
+   [:commit-index :nat]
+   [:log          [:vec :nat]]
+   [:peers        [:vec :nat]]])
+
+(defn valid-step [n]
+  (assoc n :term (+ (:term n) 1)))
+(l/defschema valid-step [[n MiniNode]] MiniNode)
+
+(l/defprop node-inv
+  "Pure-Prop named structure invariant."
+  [[n MiniNode]]
+  {:term-pos     (< 0 (:term n))
+   :commit-bound (<= (:commit-index n) (count (:log n)))
+   :has-peers    (< 0 (count (:peers n)))})
+
+(l/deflemma node-inv-step-lemma
+  "Constructing a pure-Prop structure using named `{:field val}` map syntax and `(by ...)`."
+  [[n MiniNode]]
+  (l/given [h (node-inv n)]
+    (node-inv (valid-step n)))
+  {:proof
+   [(l/exact {:term-pos     (by (l/have hp := (:term-pos h)) (l/simp [valid-step]))
+              :commit-bound (by (l/have hc := (:commit-bound h)) (l/simp [valid-step hc]))
+              :has-peers    (by (l/have hr := (:has-peers h)) (l/simp [valid-step hr]))})]})
+
+(l/defthm pure-prop-direct-projection
+  "Direct `(:field h)` and `(:field (lemma-call ...))` projection without `obtain`."
+  [[n MiniNode]]
+  (l/given [h (node-inv n)]
+    (and (< 0 (:term (valid-step n)))
+         (<= (:commit-index n) (count (:log n)))))
+  {:uses [node-inv-step-lemma]
+   :proof
+   [(l/exact [(:term-pos (node-inv-step-lemma n h))
+              (:commit-bound h)])]})
+
+(l/defthm pure-prop-obtain-keys-and-rename
+  "Subset `{:keys [...]}` and renamed `{local :field}` destructuring in `l/obtain`."
+  [[n MiniNode]]
+  (l/given [h (node-inv n)]
+    (and (< 0 (:term n))
+         (< 0 (count (:peers n)))))
+  {:proof
+   [(l/obtain {:keys [term-pos]} := h)
+    (l/obtain {hp :has-peers} := h)
+    (l/exact [term-pos hp])]})
+
+(l/defthm pure-prop-refine-holes
+  "Named map construction with `?_` holes inside `l/refine`."
+  [[n MiniNode]]
+  (l/given [ht (< 0 (:term n))
+            hc (<= (:commit-index n) (count (:log n)))
+            hp (< 0 (count (:peers n)))]
+    (node-inv n))
+  {:proof
+   [(l/refine {:has-peers ?_ :commit-bound hc :term-pos ?_})
+    [(l/exact hp)]
+    [(l/exact ht)]]})
+
+;; ---------------------------------------------------------------------------
+;; 2. Witness-bearing named defprop (`:exists [[w T] ...]`) — the exact
+;;    `stepped-down-fields` pattern eliminating `(l/obtain [_ _ _ _ _ fsc ...] := ...)`!
+;; ---------------------------------------------------------------------------
+
+(l/defprop stepped-down-fields
+  "Witness-bearing named proposition with 10 fields (exceeding array-map threshold of 8)."
+  [[n MiniNode] [t :nat]]
+  {:exists [[fid :nat]
+            [frole :keyword]
+            [flog [:vec :nat]]
+            [fsc :nat]
+            [fpeers [:vec :nat]]]
+   :id-eq     (= fid (:id n))
+   :role-eq   (= frole :follower)
+   :log-eq    (= flog (:log n))
+   :sc-bound  (<= fsc (count flog))
+   :peers-eq  (= fpeers (:peers n))
+   :term-le   (<= (:term n) t)})
+
+(l/deflemma mk-stepped-down
+  "Build a 10-field witness-bearing named prop with `{:field val}` (order-independent!)."
+  [[n MiniNode] [t :nat]]
+  (l/given [ht (<= (:term n) t)
+            hc (<= (:commit-index n) (count (:log n)))]
+    (stepped-down-fields n t))
+  {:proof
+   [(l/refine {:fid (:id n)
+               :frole :follower
+               :flog (:log n)
+               :fsc (:commit-index n)
+               :fpeers (:peers n)
+               :id-eq rfl
+               :role-eq rfl
+               :log-eq rfl
+               :sc-bound ?_
+               :peers-eq rfl
+               :term-le ht})
+    (l/exact hc)]})
+
+(l/defthm witness-prop-subset-obtain-rw-omega
+  "Unpack ONLY the needed fields `{:keys [flog fsc sc-bound log-eq]}` — zero positional `_`s,
+  with `rw` and `omega` working directly on the unpacked witnesses and equalities."
+  [[n MiniNode] [t :nat]]
+  (l/given [ht (<= (:term n) t)
+            hc (<= (:commit-index n) (count (:log n)))]
+    (<= (:commit-index n) (count (:log n))))
+  {:uses [mk-stepped-down]
+   :proof
+   [(l/obtain {:keys [flog fsc sc-bound log-eq]} := (mk-stepped-down n t ht hc))
+    (l/rw [log-eq] :at sc-bound)
+    l/omega]})
+
+(l/defthm witness-prop-rename-and-sequential-obtain
+  "Renamed destructuring `{my-id :fid, hid :id-eq}` + TWO sequential map `obtain`s + `:as`."
+  [[n1 MiniNode] [n2 MiniNode] [t :nat]]
+  (l/given [h1 (stepped-down-fields n1 t)
+            h2 (stepped-down-fields n2 t)]
+    (and (= (:id n1) (:id n1))
+         (<= (:term n1) t)
+         (<= (:term n2) t)))
+  {:proof
+   [(l/obtain {my-id :fid, hid :id-eq, ht1 :term-le} := h1)
+    (l/obtain {:as sd2} := h2)
+    (l/exact [rfl ht1 (:term-le sd2)])]})
+
+(l/defthm witness-prop-obtain-with-type-and-by
+  "`(l/obtain {:keys [...]} Type :by [...])` works cleanly with inline proof steps."
+  [[n MiniNode] [t :nat]]
+  (l/given [ht (<= (:term n) t)
+            hc (<= (:commit-index n) (count (:log n)))]
+    (<= (:term n) t))
+  {:uses [mk-stepped-down]
+   :proof
+   [(l/obtain {:keys [term-le]} (stepped-down-fields n t)
+      :by [(l/exact (mk-stepped-down n t ht hc))])
+    (l/exact term-le)]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Regular `l/defstruct-model` destructuring via `(l/obtain {:keys [...]} := s)`
+;; ---------------------------------------------------------------------------
+
+(l/defthm defstruct-model-map-obtain
+  "Map destructuring in `l/obtain` also works on regular `l/defstruct-model` values."
+  [[n MiniNode]]
+  (l/given [ht (< 0 (:term n))]
+    (< 0 (:term n)))
+  {:proof
+   [(l/obtain {:keys [term]} := n)
+    l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; 4. Statement sugar inside map-body `defprop` + negative non-vacuity checks
+;; ---------------------------------------------------------------------------
+
+(l/defprop sugar-in-map-prop
+  "Map-body `defprop` supports `same-fields` / `given` inside field formulas."
+  [[a MiniNode] [b MiniNode]]
+  {:same-id-log (l/same-fields a b [:id :log])
+   :term-mono   (l/given [_ (<= (:term a) (:term b))] (<= (:term a) (+ (:term b) 1)))})
+
+(l/defthm sugar-in-map-prop-works
+  [[a MiniNode] [b MiniNode]]
+  (l/given [h (sugar-in-map-prop a b)]
+    (= (:id a) (:id b)))
+  {:proof
+   [(l/obtain {:keys [same-id-log]} := h)
+    (l/obtain [hid _] := same-id-log)
+    (l/exact hid)]})
+
+(l/defthm negative-false-claim-from-named-prop-fails
+  "NON-VACUITY: a false claim cannot be proved from `node-inv`."
+  [[n MiniNode]]
+  (l/given [h (node-inv n)]
+    (= (:term n) 0))
+  {:expect :error
+   :proof
+   [(l/obtain {:keys [term-pos]} := h)
+    l/omega]})
+
+(l/defthm negative-missing-field-in-obtain-fails
+  "NON-VACUITY: requesting a nonexistent field in `{:keys [...]}` fails cleanly."
+  [[n MiniNode]]
+  (l/given [h (node-inv n)]
+    (< 0 (:term n)))
+  {:expect :error
+   :proof
+   [(l/obtain {:keys [does-not-exist]} := h)
+    (l/exact does-not-exist)]})

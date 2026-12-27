@@ -3128,6 +3128,19 @@
             (some (fn [f] (= (kw-field-name (first f)) field)) (:fields (second entry))))
           (deref schema/structs))))
 
+(defn known-prop-struct-field? [field]
+  (boolean
+    (some (fn [sp]
+            (and (:struct-prop? sp)
+                 (contains? (:prop-field-names sp) field)))
+          (vals (deref spec-registry)))))
+
+(defn matching-prop-specs [field-set]
+  (vec (filter (fn [sp]
+                 (and (:struct-prop? sp)
+                      (= (:prop-field-names sp) field-set)))
+               (vals (deref spec-registry)))))
+
 (defn field-access->lean [target k env]
   (let [ty (infer-type target env)
         field (kw-field-name k)]
@@ -3135,7 +3148,10 @@
       (= ty "JankVal")
         (str "(jank_val_get " (expr->lean target env) " " (jank-val-literal k) ")")
       (or (and ty (contains? (deref schema/structs) ty))
-          (known-struct-field? field))
+          (known-struct-field? field)
+          (and (:in-proof? env)
+               (not (and ty (str/starts-with? ty "List (")))
+               (known-prop-struct-field? field)))
         (str "(" (expr->lean target env) ")." (lean-ident field))
       :else
       (str "(((" (expr->lean target env) ").lookup " (keyword->lean k) ").getD jank_absent)"))))
@@ -13527,10 +13543,62 @@
       (str "(" (join-str " | " (map pattern->lean (rest p))) ")")
     :else (unsupported! "rcases pattern")))
 
+(defn prop-field-order-vec
+  "Exact Lean declaration order of fields of a `:struct-prop?` spec:
+  `:exists` witnesses first, then `:prop-order` Prop fields."
+  [sp]
+  (into (mapv (fn [[w _]] (name w)) (partition 2 (or (:exists-binders sp) [])))
+        (mapv kw-field-name (:prop-order sp))))
+
+(defn order-obtain-bindings
+  "Order `[[sym field-str] ...]` bindings in the Lean structure's field declaration
+  order so dependent fields (e.g. `id-eq` referencing `fid`) always appear AFTER
+  the witness fields they depend on."
+  [bindings]
+  (let [req (set (map second bindings))
+        sp (first (filter (fn [s]
+                            (and (:struct-prop? s)
+                                 (every? (fn [f] (contains? (:prop-field-names s) f)) req)))
+                          (vals (deref spec-registry))))]
+    (if sp
+      (let [order (prop-field-order-vec sp)
+            idx-map (into {} (map-indexed (fn [i f] [f i]) order))]
+        (vec (sort-by (fn [[_ fld]] (get idx-map fld 999999)) bindings)))
+      bindings)))
+
+(defn parse-map-pattern
+  "Parse a Clojure-style map destructuring pattern for `l/obtain`:
+  `{:keys [a b]}`, `{local-a :a, local-b :b}`, `:as w`, or combinations.
+  Returns `{:bindings [[local-sym field-str] ...], :as as-sym}`."
+  [m]
+  (let [as-sym (:as m)
+        _ (when (and (contains? m :as) (not (symbol? as-sym)))
+            (unsupported! (str "obtain map pattern :as requires a symbol, got " (pr-str as-sym))))
+        keys-vec (:keys m)
+        _ (when (and (contains? m :keys)
+                     (not (and (vector? keys-vec) (every? symbol? keys-vec))))
+            (unsupported! (str "obtain map pattern :keys requires a vector of symbols, got " (pr-str keys-vec))))
+        from-keys (mapv (fn [s] [s (name s)]) (or keys-vec []))
+        rest-entries (sort-by (fn [[k _]] (pr-str k)) (dissoc m :keys :as))
+        from-pairs (mapv (fn [[k v]]
+                           (when-not (and (symbol? k) (keyword? v))
+                             (unsupported! (str "obtain map pattern expects `local :field`, `:keys [...]`, or `:as sym`, got "
+                                                (pr-str k) " " (pr-str v))))
+                           [k (kw-field-name v)])
+                         rest-entries)
+        bindings (order-obtain-bindings (into from-keys from-pairs))]
+    (when (and (empty? bindings) (nil? as-sym))
+      (unsupported! "obtain map pattern must bind at least one field or :as alias"))
+    {:bindings bindings :as as-sym}))
+
 (defn pattern-names [p]
   (cond
     (symbol? p) (if (and (not= (name p) "rfl") (not= (name p) "_")) [p] [])
     (vector? p) (vec (mapcat pattern-names p))
+    (map? p)
+      (let [{:keys [bindings as]} (parse-map-pattern p)
+            syms (concat (map first bindings) (when as [as]))]
+        (vec (filter (fn [s] (and (not= (name s) "rfl") (not= (name s) "_"))) syms)))
     (seq? p) (vec (mapcat pattern-names (rest p)))
     :else []))
 
@@ -13580,6 +13648,10 @@
           data))
     (seq? data) (with-meta (apply list (map (fn [x] (qualify-in x ns)) data)) (meta data))
     (vector? data) (with-meta (mapv (fn [x] (qualify-in x ns)) data) (meta data))
+    (map? data) (into {} (map (fn [[k v]]
+                                [(if (keyword? k) k (qualify-in k ns))
+                                 (if (= k :keys) v (qualify-in v ns))])
+                              data))
     :else data))
 
 (defn generated? [s]
@@ -13681,6 +13753,19 @@
               (str acc " " (if value? (arg->lean a env ty) (term->lean a env)))))
           "" (map-indexed vector args)))
 
+(defn prop-struct-literal->lean
+  "Format a map literal `{:f1 v1 ...}` as a Lean structure term `{ f1 := v1, ... }`,
+  wrapped in `Nonempty.intro` when `witness?` is true."
+  [m witness? env]
+  (let [entries (sort-by (fn [[k _]] (kw-field-name k)) m)
+        fields-s (join-str ", " (map (fn [[k v]]
+                                       (str (lean-ident (kw-field-name k)) " := " (term->lean v env)))
+                                     entries))
+        body (str "{ " fields-s " }")]
+    (if witness?
+      (str "(Nonempty.intro " body ")")
+      body)))
+
 (defn term->lean [t env]
   (cond
     ;; Whichever nil the goal has a place for: never a number.
@@ -13700,6 +13785,14 @@
       (if (empty? t)
         "[]"
         (str "⟨" (join-str ", " (map (fn [x] (term->lean x env)) t)) "⟩"))
+    (and (map? t) (seq t) (every? keyword? (keys t)))
+      (let [matches (matching-prop-specs (set (map kw-field-name (keys t))))]
+        (cond
+          (and (seq matches) (every? (fn [sp] (not (:has-witnesses? sp))) matches))
+            (prop-struct-literal->lean t false env)
+          (and (seq matches) (every? :has-witnesses? matches))
+            (prop-struct-literal->lean t true env)
+          :else (expr->lean t env)))
     (and (seq? t) (seq t))
       (let [op (first t)
             args (rest t)
@@ -13727,6 +13820,19 @@
           (and opn (nil? (namespace op)) (str/starts-with? opn ".") (> (count opn) 1))
             (unsupported! (str "(" opn " …) in a proof: name the Lean fact instead,"
                                " (And/left h), (Iff/mp h x), with its lean.* namespace required"))
+          ;; Direct field projection `(:field h)` or `(:field (some-lemma x))` on a struct or named defprop.
+          (and (keyword? op) (= 1 (count args))
+               (let [fld (kw-field-name op)
+                     ty (when (symbol? (first args)) (get (:local-types env) (name (first args))))]
+                 (and (not= ty "JankVal")
+                      (not (and ty (str/starts-with? ty "List (")))
+                      (or (known-struct-field? fld) (known-prop-struct-field? fld)))))
+            (str "(" (term->lean (first args) env) ")." (lean-ident (kw-field-name op)))
+          ;; Explicit named-defprop constructor `(PropName {:f1 v1 ...})` for disambiguation.
+          (and (symbol? op) (= 1 (count args)) (map? (first args))
+               (let [sp (spec-of-sym op env)] (and sp (:struct-prop? sp))))
+            (let [sp (spec-of-sym op env)]
+              (prop-struct-literal->lean (first args) (:has-witnesses? sp) env))
           (and (symbol? op) (contains-sym? op (:bound env))) (app (lean-ident opn))
           (lemma-of-sym op env)
             (let [l (lemma-of-sym op env)]
@@ -13929,10 +14035,30 @@
         (let [pat (nth args 0)
               ty (nth args 1)
               how (nth args 2)]
-          [(str "obtain " (pattern->lean pat)
-                (if (nil? ty) "" (str " : " (expr->lean ty env)))
-                " := " (proof-rhs how env))
-           (assoc env :bound (into (:bound env) (pattern-names pat)))])
+          (if (map? pat)
+            (let [{:keys [bindings as]} (parse-map-pattern pat)
+                  ty-ann (if (nil? ty) "" (str " : " (expr->lean ty env)))
+                  w-name (if as (lean-ident (name as)) "__obt_w")
+                  fields-pat (join-str ", " (map (fn [[sym fld]]
+                                                   (str (lean-ident fld) " := " (lean-ident (name sym))))
+                                                 bindings))
+                  ne-branch (if (seq bindings)
+                              (str "(have __obt_ne : Nonempty _ := __obt_src; obtain ⟨" w-name "⟩ := __obt_ne; let { " fields-pat ", .. } := " w-name ")")
+                              (str "(have __obt_ne : Nonempty _ := __obt_src; obtain ⟨" w-name "⟩ := __obt_ne)"))
+                  pure-branch (cond
+                                (and as (seq bindings))
+                                  (str "(have " w-name " := __obt_src; let { " fields-pat ", .. } := " w-name ")")
+                                as
+                                  (str "(have " w-name " := __obt_src)")
+                                :else
+                                  (str "(let { " fields-pat ", .. } := __obt_src)"))]
+              [(str "have __obt_src" ty-ann " := " (proof-rhs how env)
+                    "\nfirst | " ne-branch " | " pure-branch)
+               (assoc env :bound (into (:bound env) (pattern-names pat)))])
+            [(str "obtain " (pattern->lean pat)
+                  (if (nil? ty) "" (str " : " (expr->lean ty env)))
+                  " := " (proof-rhs how env))
+             (assoc env :bound (into (:bound env) (pattern-names pat)))]))
       (= opn "have2")
         (let [h (nth args 0)
               ty (nth args 1)
@@ -15095,6 +15221,7 @@
                 (swap! done conj q)
                 (when-let [sp (get (deref spec-registry) q)]
                   (doseq [d (spec-refs (:binders sp) (:ns sp))] (visit d))
+                  (doseq [d (spec-refs (:exists-binders sp) (:ns sp))] (visit d))
                   (doseq [d (spec-refs (:body sp) (:ns sp))] (visit d))
                   (swap! order conj sp))))]
       (doseq [pr pairs
@@ -15102,13 +15229,63 @@
         (visit q)))
     (deref order)))
 
+(defn order-prop-fields
+  "Order named `defprop` field keywords deterministically: if field B's formula
+  mentions field A's symbol name, A comes before B; ties break alphabetically."
+  [prop-map]
+  (let [ks (vec (sort-by kw-field-name (keys prop-map)))
+        kset (set (map kw-field-name ks))]
+    (loop [rem ks placed #{} acc []]
+      (if (empty? rem)
+        acc
+        (let [ready (first (filter (fn [k]
+                                     (let [nm (kw-field-name k)
+                                           expr (get prop-map k)]
+                                       (every? (fn [other]
+                                                 (or (= other nm)
+                                                     (contains? placed other)
+                                                     (not (form-mentions? expr (symbol other)))))
+                                               kset)))
+                                   rem))
+              pick (or ready (first rem))]
+          (recur (vec (remove (fn [k] (= k pick)) rem))
+                 (conj placed (kw-field-name pick))
+                 (conj acc pick)))))))
+
 (defn register-spec!
   "Register a defprop/defspec: a Lean-side definition stated in jank. `ret`
-  is \"Prop\" or a type in the binder vocabulary."
+  is \"Prop\" or a type in the binder vocabulary. A map-body `defprop`
+  registers a named-field Lean proposition structure (optionally with
+  `:exists [[w T] ...]` data witnesses)."
   [qname binders ret body ns doc]
   (doseq [[_ t] (partition 2 binders)] (schema/check-type! t ns qname))
   (when (not= ret "Prop") (schema/check-type! ret ns qname))
-  (let [sp {:name qname :binders binders :ret ret :body body :ns ns :doc doc}]
+  (let [sp (if (and (= ret "Prop") (map? body))
+             (do
+               (when-not (every? keyword? (keys body))
+                 (throw (ex-info (str qname ": map-body defprop requires keyword field names")
+                                 {:body body})))
+               (let [exists-sig (:exists body)
+                     exists-binders (if exists-sig (vec (mapcat identity exists-sig)) [])
+                     _ (doseq [[_ t] (partition 2 exists-binders)] (schema/check-type! t ns qname))
+                     prop-map (dissoc body :exists)
+                     _ (when (empty? prop-map)
+                         (throw (ex-info (str qname ": map-body defprop needs at least one Prop field")
+                                         {:body body})))
+                     witness-names (mapv (fn [[w _]] (name w)) (partition 2 exists-binders))
+                     prop-order (order-prop-fields prop-map)
+                     prop-names (set (map kw-field-name prop-order))
+                     _ (when-let [dup (first (filter (fn [w] (contains? prop-names w)) witness-names))]
+                         (throw (ex-info (str qname ": field :" dup " collides with :exists witness " dup)
+                                         {:field dup})))
+                     field-names (into prop-names witness-names)]
+                 {:name qname :binders binders :ret ret :body prop-map :ns ns :doc doc
+                  :struct-prop? true
+                  :exists-binders exists-binders
+                  :prop-order prop-order
+                  :prop-field-names field-names
+                  :has-witnesses? (boolean (seq exists-binders))}))
+             {:name qname :binders binders :ret ret :body body :ns ns :doc doc})]
     (swap! spec-registry assoc qname sp)
     (swap! specs-of-a-name update (lean-ident (name (symbol qname))) (fn [names] (conj (or names #{}) (str qname))))
     sp))
@@ -15151,7 +15328,9 @@
 (defn spec->lean [sp env]
   (let [sp (assoc sp
                   :body (lower-lean-names (:body sp) (:ns sp))
-                  :binders (lower-lean-names (:binders sp) (:ns sp)))
+                  :binders (lower-lean-names (:binders sp) (:ns sp))
+                  :exists-binders (when (:exists-binders sp)
+                                    (lower-lean-names (:exists-binders sp) (:ns sp))))
         senv (assoc env :ns (:ns sp) :in-proof? true)
         pairs (partition 2 (:binders sp))
         benv (reduce (fn [e [b ty]]
@@ -15161,10 +15340,41 @@
                      senv pairs)
         ret (spec-type sp senv)
         params (join-str " " (map (fn [[b ty]] (str "(" (lean-ident (name b)) " : " (binder-type ty senv) ")"))
-                                  pairs))]
-    (str (if (:doc sp) (str "/-- " (:doc sp) " -/\n") "")
-         "def " (spec-lean-name sp) (if (seq pairs) (str " " params) "") " : " ret " :=\n  "
-         (spec-body->lean (:body sp) pairs benv ret))))
+                                  pairs))
+        lname (spec-lean-name sp)]
+    (if (:struct-prop? sp)
+      (let [exists-pairs (partition 2 (or (:exists-binders sp) []))
+            wenv (reduce (fn [e [w ty]]
+                           (assoc e
+                                  :bound (conj (:bound e) w)
+                                  :local-types (assoc (:local-types e) (name w) (binder-type ty senv))))
+                         benv exists-pairs)
+            witness-lines (mapv (fn [[w ty]]
+                                  (str "  " (lean-ident (name w)) " : " (binder-type ty senv)))
+                                exists-pairs)
+            [prop-lines _] (reduce (fn [[lines cur-env] k]
+                                     (let [fnm (kw-field-name k)
+                                           p-s (expr->lean (get (:body sp) k) (assoc cur-env :ret "Prop") "Prop")]
+                                       [(conj lines (str "  " (lean-ident fnm) " : " p-s))
+                                        (assoc cur-env :bound (conj (:bound cur-env) (symbol fnm)))]))
+                                   [[] wenv]
+                                   (:prop-order sp))
+            all-lines (concat witness-lines prop-lines)
+            doc-s (if (:doc sp) (str "/-- " (:doc sp) " -/\n") "")]
+        (if (:has-witnesses? sp)
+          (let [arg-names (join-str " " (map (fn [[b _]] (lean-ident (name b))) pairs))
+                data-name (str lname "_data")
+                data-app (if (seq pairs) (str "(" data-name " " arg-names ")") data-name)]
+            (str doc-s
+                 "structure " data-name (if (seq pairs) (str " " params) "") " where\n"
+                 (join-str "\n" all-lines)
+                 "\nabbrev " lname (if (seq pairs) (str " " params) "") " : Prop := Nonempty " data-app))
+          (str doc-s
+               "structure " lname (if (seq pairs) (str " " params) "") " : Prop where\n"
+               (join-str "\n" all-lines))))
+      (str (if (:doc sp) (str "/-- " (:doc sp) " -/\n") "")
+           "def " lname (if (seq pairs) (str " " params) "") " : " ret " :=\n  "
+           (spec-body->lean (:body sp) pairs benv ret)))))
 
 (defn lemma-closure
   "`[lemmas error]`: the lemmas a proof uses, transitively, dependencies
@@ -17103,7 +17313,8 @@
                          (= (first (nth args 2)) :steps))
                       (let [how (nth args 2)
                             steps-s (steps->lean (rest how) e)
-                            steps-start (- end-line (count-newlines steps-s))]
+                            extra-tail (if (and (= opn "obtain") (map? (nth args 0))) 1 0)
+                            steps-start (- end-line extra-tail (count-newlines steps-s))]
                         (nth (collect-step-spans (rest how) e steps-start (inc depth)) 2))
                     ;; (have h T := (by steps ...)) / (obtain pat T := (by steps ...))
                     (and (or (= opn "have2") (= opn "obtain"))
@@ -17113,7 +17324,8 @@
                          (> end-line cur))
                       (let [by-steps (rest (second (nth args 2)))
                             steps-s (steps->lean by-steps e)
-                            steps-start (- end-line (count-newlines steps-s))]
+                            extra-tail (if (and (= opn "obtain") (map? (nth args 0))) 1 0)
+                            steps-start (- end-line extra-tail (count-newlines steps-s))]
                         (nth (collect-step-spans by-steps e steps-start (inc depth)) 2))
                     ;; (exact (by ...)) / (refine (by ...))
                     (and (or (= opn "exact") (= opn "refine"))
@@ -17512,7 +17724,11 @@
                      (concat (if (string? proof) [[theorem ctx]] [[theorem ctx] [proof ctx]])
                              (when (seq uses) [[uses ctx]])
                              (mapcat (fn [l] [[(:stmt l) (:ns l)] [(:proof l) (:ns l)]]) lemmas)
-                             (mapcat (fn [sp] [[(:body sp) (:ns sp)] [(:binders sp) (:ns sp)]]) specs)))
+                             (mapcat (fn [sp]
+                                       (concat [[(:body sp) (:ns sp)] [(:binders sp) (:ns sp)]]
+                                               (when (:exists-binders sp)
+                                                 [[(:exists-binders sp) (:ns sp)]])))
+                                     specs)))
           id (theorem-id ctx theorem)
           [ir-order summaries] (with-ends ir-order
                                           (fn [src ns] (let [ir (analyzed-source src ns)] (when (ir-map? ir) ir))))
@@ -17520,7 +17736,11 @@
           theorem (stated theorem ctx)
           proof (stated proof ctx)
           lemmas (mapv (fn [l] (assoc l :stmt (stated (:stmt l) (:ns l)) :proof (stated (:proof l) (:ns l)))) lemmas)
-          specs (mapv (fn [sp] (assoc sp :body (form-ends (:body sp) (:ns sp) summaries (:binders sp)))) specs)
+          specs (mapv (fn [sp]
+                        (assoc sp :body
+                               (form-ends (:body sp) (:ns sp) summaries
+                                          (concat (:binders sp) (or (:exists-binders sp) [])))))
+                      specs)
           no-end (deref unsupported-reason)
           all-ir? (every? (fn [entry] (or (map? (nth entry 2)) (= (nth entry 2) :multimethod))) ir-order)
           ir-effects (if all-ir? (order-effects ir-order) [])
@@ -17552,7 +17772,10 @@
                                      (if (string? proof) [] [proof])
                                      (when (seq uses) [uses])
                                      (mapcat (fn [l] [(:stmt l) (:proof l)]) lemmas)
-                                     (mapcat (fn [sp] [(:body sp) (:binders sp)]) specs)))}
+                                     (mapcat (fn [sp]
+                                               (concat [(:body sp) (:binders sp)]
+                                                       (when (:exists-binders sp) [(:exists-binders sp)])))
+                                             specs)))}
                       [defs types] (translate-defs-ir ir-order env)
                       ir-reason (deref unsupported-reason)]
                   (reset! last-ir-reason nil)
