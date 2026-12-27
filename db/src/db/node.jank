@@ -15,6 +15,7 @@
             [db.engine :as engine]
             [db.file :as file]
             [db.http-kv :as http-kv]
+            [db.ranges :as ranges]
             [db.requests :as requests]
             [db.txn :as txn]
             [raft.cluster :as cluster]
@@ -40,13 +41,14 @@
   (doseq [entry entries]
     (txn/apply! engine (:index entry) (txn/in-command (:command entry)))))
 
-(defn apply-sys-entries!
-  "Apply replicated database system entries (e.g., dynamic `:node-addr` updates)."
-  [node entries]
-  (doseq [entry entries]
-    (let [cmd (:command entry)]
-      (when (and (map? cmd) (= (:sys cmd) :node-addr))
-        (requests/register-node-addr! node (:id cmd) (:addr cmd)))))
+(defn sync-committed-node-addrs!
+  "Specular D-2a fix: sync all durably committed dynamic peer addresses from Raft's
+  `:snapshot-store` + committed log (`server/contents`) into `live-nodes` and `transport`,
+  surviving log compaction, process restarts, and `InstallSnapshot`."
+  [node]
+  (when-let [addrs (server/contents (:server node))]
+    (doseq [[nid addr] addrs]
+      (requests/register-node-addr! node nid addr)))
   nil)
 
 (defn apply-committed!
@@ -145,17 +147,16 @@
 ;; ---------------------------------------------------------------------------
 
 (defn has-rows-up-to
-  "The version up to which this node has all rows without needing to copy from another node:
-  its applied version when it is not behind its Raft snapshot, otherwise its flushed version."
-  [state engine]
-  (let [done (engine/applied engine)]
-    (if (< done (:snapshot-index state))
-      (engine/flushed engine)
-      done)))
+  "The version up to which this node durably holds all database rows on disk without
+  needing to copy from another node (Specular D-1 fix: always reports durable `flushed`,
+  never volatile in-memory `applied`, so a crash + `InstallSnapshot` cannot promote or
+  hand over to a `server/behind?` peer)."
+  [_state engine]
+  (engine/flushed engine))
 
 (defn report-applied!
-  "Tell `leader` up to which version this node has its database rows, so the leader knows
-  when a learner or recovering peer has finished copying and is safe to promote or hand over to."
+  "Tell `leader` up to which version this node durably has its database rows, so the leader
+  knows when a learner or recovering peer is safe to promote or hand over to."
   [{:keys [server engine reported-applied]} leader term]
   (let [s (deref (:state server))
         v (has-rows-up-to s (deref engine))
@@ -173,10 +174,12 @@
   nil)
 
 (defn record-applied!
-  "Remember the highest row version that another node has reported."
+  "Remember the latest durable row version reported by another node (Specular D-1 fix:
+  overwrites instead of latching `max`, so a restarted node reporting a lower version
+  immediately clears stale pre-crash `peer-applied`)."
   [peer-applied msg]
-  (when (and (= (:type msg) :app) (= (:say msg) :applied) (int? (:version msg)))
-    (swap! peer-applied (fn [m] (assoc m (:from msg) (max (get m (:from msg) 0) (:version msg))))))
+  (when (and (= (:type msg) :app) (= (:say msg) :applied) (int? (:version msg)) (>= (:version msg) 0))
+    (swap! peer-applied assoc (:from msg) (:version msg)))
   nil)
 
 (defn handle!
@@ -187,7 +190,9 @@
     (rpc/record-leader-hint! (:rpc node) (:current-term (deref (:state server))) msg)
     (rpc/handle-read-msg! server (:rpc node) msg)
     (record-applied! (:peer-applied node) msg)
-    (when (and (= (:type msg) :app) (= (:say msg) :node-addr))
+    (when (and (= (:type msg) :app)
+               (= (:say msg) :node-addr)
+               (>= (get msg :term 0) (:current-term (deref (:state server)))))
       (requests/register-node-addr! node (:id msg) (:addr msg)))
     (copy/handle! node msg)
     (server/handle-ext! server msg)
@@ -235,19 +240,30 @@
     (doseq [msg (transport/take! net (:id server))]
       (handle! node msg))
     (server/tick! server)
-    (requests/take! node)
+    ;; Specular D-8a fix: poll HTTP KV BEFORE `requests/take!` so queued HTTP writes
+    ;; are submitted to Raft in the same tick by `requests/log-new!`.
     (when (some? http-server)
       (http-kv/poll-http-kv-server! http-server node (db-metrics-text node)))
+    (requests/take! node)
     (begin-term! node)
-    (let [done (engine/applied (deref (:engine node)))]
-      (when-not (server/behind? server done)
-        (apply-sys-entries! node (server/committed-after server done))))
     (apply-committed! node)
+    (sync-committed-node-addrs! node)
+    ;; Specular D-1 liveness companion: flush non-voter learners' applied rows promptly so
+    ;; their durable `flushed` version advances and allows safe promotion.
+    (let [s (deref (:state server))
+          eng (deref (:engine node))]
+      (when (and (not (core/member? (:peers s) (:id server)))
+                 (not (server/behind? server (engine/applied eng)))
+                 (> (engine/applied eng) (engine/flushed eng)))
+        (engine/flush! eng)))
     (requests/answer! node)
     (engine/tidy! (deref (:engine node)))
     (engine/warm-blooms! (deref (:engine node)))
     (shorten-log! node)
-    (copy/go-on! node)
+    (let [had-copy? (some? (deref (:copy node)))]
+      (copy/go-on! node)
+      (when (and had-copy? (nil? (deref (:copy node))))
+        (sync-committed-node-addrs! node)))
     nil))
 
 (defn wait!
@@ -342,7 +358,7 @@
                        :addresses addresses))
           node {:server (server/new-server id (sort (keys nodes)) net
                                            {:store store
-                                            :apply (fn [contents command] nil)
+                                            :apply requests/apply-node-addr-cmd
                                             :clock (:clock opts)
                                             :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))
                                             :raft.io/observer observer
@@ -371,7 +387,7 @@
                 :log-seen (atom 0)
                 :http-server (when (pos? http-port) (http-kv/start-http-kv-server! http-port))
                 :requests (requests/listen! client-port client-links)}]
-      (apply-sys-entries! node (:log (deref (:state (:server node)))))
+      (sync-committed-node-addrs! node)
       (engine/warm-blooms! (deref (:engine node)))
       node)))
 

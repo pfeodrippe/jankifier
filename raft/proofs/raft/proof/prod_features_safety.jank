@@ -48,9 +48,13 @@
 (l/defschema raft.protocol/start-pre-vote [[state RaftState]] PreVoteState)
 (l/defschema raft.protocol/record-pre-vote [[state RaftState] [pv PreVoteState] [msg Message]] PreVoteState)
 (l/defschema raft.protocol/pre-vote-won? [[state RaftState] [pv PreVoteState]] :bool)
+(l/defschema raft.protocol/step-up-from-pre-vote-reject [[state RaftState] [msg Message]] RaftState)
+(l/defschema raft.protocol/should-step-down-removed? [[state RaftState]] :bool)
+(l/defschema raft.protocol/step-down-live [[state RaftState]] RaftState)
 (l/defschema raft.protocol/promote-from-prevote [[state RaftState] [pv PreVoteState]] RaftState)
 
 (l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
+(l/defschema raft.protocol/member-acks [[peers [:vec :i32]] [acks [:vec :i32]]] [:vec :i32])
 (l/defschema raft.protocol/read-index-ready? [[state RaftState]] :bool)
 (l/defschema raft.protocol/confirm-read-index [[state RaftState] [acks [:vec :i32]]] ReadIndexResult)
 
@@ -151,29 +155,111 @@
                (<= 1 (:commit-index state))
                (= (:term (core/entry-at (:log state) (:commit-index state)))
                   (:current-term state))
-               (proto/all-members? (:peers state) acks)
-               (core/majority? (:peers state) (core/add-vote acks (:id state)))))))
+               (core/member? (:peers state) (:id state))
+               (core/majority? (:peers state)
+                               (core/add-vote (proto/member-acks (:peers state) acks) (:id state)))))))
 
 (l/defthm read-index-requires-current-term-commit
   "Ongaro PhD §6.4 ReadIndex safety: any confirmed ReadIndex guarantees the node
   is leader, returns its exact :commit-index >= 1, has committed an entry from
   its current term at that index, and received confirmation from a majority of
-  current configuration peers."
+  current configuration peers (ignoring any concurrently removed non-member acks)."
   (read-index-requires-current-term-commit-claim)
   {:proof
    [(l/intro state acks h-ok)
     (l/unfold proto/confirm-read-index :at [h-ok :goal])
     (l/if [cond (and (= (proto/read-index-ready? state) true)
                      (= (core/member? (:peers state) (:id state)) true)
-                     (= (proto/all-members? (:peers state) acks) true)
-                     (= (core/majority? (:peers state) (core/add-vote acks (:id state))) true))]
-      [(l/obtain [h-rdy h-self h-mem h-maj] := cond)
-       (l/simp [h-rdy h-self h-mem h-maj])
+                     (= (core/majority? (:peers state)
+                                        (core/add-vote (proto/member-acks (:peers state) acks) (:id state))) true))]
+      [(l/obtain [h-rdy h-self h-maj] := cond)
+       (l/simp [h-rdy h-self h-maj])
        (l/unfold proto/read-index-ready? :at h-rdy)
        (l/simp :at h-rdy)
        (l/obtain [h-lead h-ge h-term] := h-rdy)
        (l/exact [h-lead h-ge h-term])]
       (l/simp [cond] :at h-ok))]})
+
+;; ---------------------------------------------------------------------------
+;; Specular D-1, D-2, D-5 universal theorems + caught mutants
+;; ---------------------------------------------------------------------------
+
+(l/defthm prevote-reject-higher-term-steps-up
+  "Specular D-1 fix (Ongaro §9.6 / etcd-raft): a rejected `:pre-vote-response` with
+  a strictly higher term advances a non-leader's `:current-term` to `(:term msg)`
+  preserving `:log`, `:commit-index`, and `:peers` (preventing term-gap deadlock),
+  while leaders, granted replies, and non-higher terms never mutate state."
+  [[state RaftState] [msg Message]]
+  (let [s2 (proto/step-up-from-pre-vote-reject state msg)]
+    (and (l/=> (and (not= (:role state) :leader)
+                    (= (:type msg) :pre-vote-response)
+                    (= (:granted msg) false)
+                    (< (:current-term state) (:term msg)))
+               (and (= (:current-term s2) (:term msg))
+                    (= (:role s2) :follower)
+                    (= (:voted-for s2) -1)
+                    (= (:log s2) (:log state))
+                    (= (:commit-index s2) (:commit-index state))
+                    (= (:peers s2) (:peers state))))
+         (l/=> (or (= (:role state) :leader)
+                   (= (:granted msg) true)
+                   (<= (:term msg) (:current-term state)))
+               (= s2 state))))
+  {:proof [(l/unfold proto/step-up-from-pre-vote-reject core/step-down)
+           l/grind]})
+
+(l/defthm prevote-rejects-stale-next-term
+  "Specular D-2 fix: if `(:next-term pv) != (inc (:current-term state))`, a stale
+  `:pre-vote` state can neither record responses nor win an election."
+  [[state RaftState] [pv PreVoteState] [msg Message]]
+  (l/given [stale (not= (:next-term pv) (inc (:current-term state)))]
+    (and (= (proto/record-pre-vote state pv msg) pv)
+         (= (proto/pre-vote-won? state pv) false)))
+  {:proof [(l/unfold proto/record-pre-vote proto/pre-vote-won?)
+           (l/simp [stale])]})
+
+(l/defthm all-members-of-member-acks
+  "Every peer id returned by `member-acks` satisfies `all-members?` for `peers`."
+  [[peers [:vec :i32]] [acks [:vec :i32]]]
+  (= (proto/all-members? peers (proto/member-acks peers acks)) true)
+  {:proof
+   [(l/unfold proto/all-members? proto/member-acks)
+    (l/induction acks :ih ih
+      [] (l/simp)
+      [a & tl]
+      [(l/simp :only [List/filter])
+       (l/if [hm (= (core/member? peers a) true)]
+         [(l/simp [hm List/foldl])
+          (l/exact ih)]
+         [(l/simp [hm])
+          (l/exact ih)])])]})
+
+(l/defthm confirm-read-index-ignores-removed-peer-ack
+  "Specular D-5 / DB D-9 fix: an ack from a removed non-member peer neither poisons
+  an in-flight ReadIndex wait nor contributes to quorum."
+  [[state RaftState] [acks [:vec :i32]] [removed :i32]]
+  (l/given [not-mem (= (core/member? (:peers state) removed) false)]
+    (= (proto/confirm-read-index state (cons removed acks))
+       (proto/confirm-read-index state acks)))
+  {:proof [(l/simp [proto/confirm-read-index proto/member-acks not-mem])]})
+
+(l/defmutant prevote-reject-ignores-higher-term-mutant
+  "Ignoring higher term in rejected PreVoteResponse causes the D-1 permanent deadlock."
+  proto/step-up-from-pre-vote-reject
+  {(core/step-down state (:term msg)) state}
+  {:noticed-by [prevote-reject-higher-term-steps-up]})
+
+(l/defmutant prevote-won-ignores-current-term-mutant
+  "Omitting `(= (:next-term pv) (inc (:current-term state)))` lets stale PreVotes depose healthy leaders (D-2)."
+  proto/pre-vote-won?
+  {(= (:next-term pv) (inc (:current-term state))) true}
+  {:noticed-by [prevote-rejects-stale-next-term]})
+
+(l/defmutant member-acks-keeps-non-members-mutant
+  "Skipping non-member filtering in `member-acks` lets removed peer acks alter ReadIndex quorum decisions (D-5)."
+  proto/member-acks
+  {(core/member? peers id) true}
+  {:noticed-by [all-members-of-member-acks confirm-read-index-ignores-removed-peer-ack]})
 
 ;; ---------------------------------------------------------------------------
 ;; Theorem 5: KV state machine put/get round-trip and key isolation.

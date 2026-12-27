@@ -642,6 +642,9 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         for dep in r.get("prod_deps", []):
             fn_to_thms[dep].append(r["name"])
 
+    mistakes = [d for _, d in sorted(defs_by_fqn.items()) if d["kind"] == "defmutant"]
+    missed = [d for d in mistakes if re.search(r":expect\s+:missed", d["text"])]
+
     # Determine which theorems are featured in Section 1 (Flagship)
     flagship_seen = set()
     flagship_sections = []
@@ -668,21 +671,22 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         "",
         "| Verification Dimension | Result |",
         "|---|---|",
-        f"| Functions of `src/raft` transitively reached by Lean 4 proofs | **{len(proved_defs)}/{len(prod_defs)} ({cov_pct:.1f}%)** (static transitive closure; gate: `{min_gate:.1f}%`) |",
+        f"| Functions of `src/raft` transitively reached by Lean 4 proofs | **{len(proved_defs)}/{len(prod_defs)} ({cov_pct:.1f}%)** (static transitive closure; gate: `{min_gate:.1f}%`; **not** all behavioral claims — {len(missed)} known `:expect :missed` mutant(s) in §4.2) |",
         *([f"| Of those, functions that the running node can call (`raft.cli/run-node!`) | **{len(program_defs)}/{len(prod_defs)}**: the others are library API or used by nothing (§5) |"] if program_defs else []),
         f"| Proved Raft `defthm` theorems (`:ok`) | **{len(raft_ok)}** ({raft_strength['universal']} **Universal `∀`**, {raft_strength['finite']} **Finite-case**, {raft_strength['concrete']} **Concrete Scenario**) |",
         f"| Raft Lean axioms | `{', '.join(raft_axioms) if raft_axioms else 'none'}` (**standard axioms only — zero `sorry`, zero `native_decide`**) |",
-        f"| Non-vacuity mutants confirmed failing (`:error`) | **{len(raft_err)}** Raft mutants + **{len(fw_err)}** framework/language mutants |",
+        f"| Real production-code mutants (`l/defmutant`) | **{len(mistakes) - len(missed)} caught**, **{len(missed)} known missed** (§4.2) |",
+        f"| Negative assertions (`:expect :error` theorems) | **{len(raft_err)}** Raft + **{len(fw_err)}** framework/language (§4.1 & §4.3) |",
         f"| Unique C++/OS boundary syscalls stubbed (`defcpp-model`) | **{len(syscall_to_stubs)}** leaf syscalls/C++ primitives (details in §3) |",
-        f"| Abstract-layer `defmodel`s in `raft.*` | **{len(raft_var_models)}** (abstract multi-node cluster proofs ONLY; real imperative code verified un-mocked in §1.4 & §2.5) |",
+        f"| Abstract-layer `defmodel`s in `raft.*` | **{len(raft_var_models)}** (cluster/protocol boundary models ONLY; real implementations verified un-mocked in §1.4 & §2.5; see §3.1 & `PROOFS.md` §3.1) |",
         "",
         "### Navigation",
         "",
         "1. **[Flagship Whole-System & Core Raft Theorems (Start Here)](#1-flagship-whole-system--core-raft-theorems)**",
         "2. **[Subsystem Raft Theorems (Drill-Down)](#2-subsystem-raft-theorems)**",
         "3. **[Trust Boundary: What Is Assumed & What Is NOT Proved](#3-trust-boundary-what-is-assumed--what-is-not-proved)**",
-        "4. **[Negative Non-Vacuity Mutants](#4-negative-non-vacuity-mutants)**",
-        "5. **[Production Raft Function Coverage Matrix (`460/460`)](#5-production-raft-function-coverage-matrix)**",
+        "4. **[Non-Vacuity: Real Mutants & Negative Assertions](#4-non-vacuity-real-mutants--negative-assertions)**",
+        f"5. **[Production Raft Function Coverage Matrix (`{len(proved_defs)}/{len(prod_defs)}`)](#5-function-coverage-matrix)**",
         "6. **[Jank Language, Compiler & Prover Self-Tests](#6-jank-language-compiler--prover-self-tests)**",
         "",
         "---",
@@ -760,7 +764,7 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         "",
         "1. **Lean 4 Kernel & Standard Axioms** (`propext`, `Classical.choice`, `Quot.sound`) — every Raft theorem is checked by the Lean 4 kernel with zero `sorry` and zero `native_decide`.",
         "2. **jank Analyzer IR → Lean 4 Translator** (`src/jank2lean/runtime.jank`) — cross-checked by deep Analyzer IR certificates (`deep-semantics-run` in §6) and live differential execution.",
-        "3. **3 Abstract-Layer `l/defmodel`s** — used ONLY in the abstract multi-node distributed cluster proofs (`raft.proof.world`) to connect `raft.server` to an abstract message network. The real imperative implementations of all three functions are verified directly without `defmodel` in §1.4 and §2.5:",
+        f"3. **{len(raft_var_models)} Abstract-Layer `l/defmodel`s** — used ONLY at abstract I/O / protocol-dispatch boundaries (`raft.proof.world` 6 `raft.server` I/O models + `l/model-cprotocols!` handle dispatch models for `Disk`/`Links`/`PeerWire`/`Observer`). Cluster theorems are conditional on those boundary models; every real implementation behind `raft.proof.world` is verified directly without `defmodel` in `raft.proof.{{cut-off,limited-sends,disk,peer-links,full-coverage-cli-safety}}` (see `PROOFS.md` §3.1):",
     ])
     for v in raft_var_models:
         parts = v.split(" -> ", 1)
@@ -802,17 +806,17 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         "",
         "- **Below the OS/C++ boundary:** macOS/Linux kernel syscalls, filesystem durability below `fsync`/`F_FULLFSYNC`, OpenSSL C internals, Clang/LLVM codegen, and CPU hardware.",
         "- **Live wall-clock timing & OS preemption:** validated separately via real multi-process `SIGKILL` + torn-WAL chaos testing (`./tools/raft-multiprocess-chaos.sh`).",
-        "- **Static reachability vs. universal behavioral coverage:** The 460/460 coverage metric tracks static transitive reachability through Lean-checked proofs. Theorems tagged **Concrete Scenario (0 inputs)** (such as 1-node, 1-tick `raft.cli/run-node!` lifecycles) do NOT execute every branch of every transitively referenced function; rely on each theorem's quantifier badge (`Universal (∀)` vs `Finite-case` vs `Concrete Scenario`) and expandable helper definitions.",
+        f"- **Static reachability vs. universal behavioral coverage:** The {len(proved_defs)}/{len(prod_defs)} coverage metric tracks static transitive reachability through Lean-checked proofs — it does **not** mean every behavioral claim is proved (note the {len(missed)} explicit `:expect :missed` mutant(s) tracked in §4.2). Theorems tagged **Concrete Scenario (0 inputs)** (such as 1-node, 1-tick `raft.cli/run-node!` lifecycles) do NOT execute every branch of every transitively referenced function; rely on each theorem's quantifier badge (`Universal (∀)` vs `Finite-case` vs `Concrete Scenario`) and expandable helper definitions.",
         "",
         "---",
         "",
-        "## 4. Negative Non-Vacuity Mutants",
+        "## 4. Non-Vacuity: Real Mutants & Negative Assertions",
         "",
-        "Every mutant intentionally injects a real bug (or asserts a false invariant) and is **confirmed to FAIL Lean 4 kernel verification (`:error`)**, proving our specifications catch bugs rather than passing vacuously.",
+        "Real production-code mutations (`l/defmutant`, §4.2) rewrite a form inside the **real production function** and verify that the named theorem fails to prove against the buggy code. Standalone `:expect :error` negative assertions (§4.1 & §4.3) assert false claims or buggy helper models and confirm Lean rejects them.",
         "",
-        f"### 4.1 Raft Mutants ({len(raft_err)} confirmed failing)",
+        f"### 4.1 Raft Negative Assertions (`:expect :error`, {len(raft_err)} confirmed failing)",
         "",
-        "| Mutant Theorem | Source | Bug / False Claim Confirmed Rejected |",
+        "| Negative Assertion | Source | False Claim / Bug Model Confirmed Rejected |",
         "|---|---|---|",
     ])
     for r in raft_err:
@@ -824,8 +828,6 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         lines.append(f"| `{short}` | {loc} | {doc} |")
     lines.append("")
 
-    mistakes = [d for _, d in sorted(defs_by_fqn.items()) if d["kind"] == "defmutant"]
-    missed = [d for d in mistakes if re.search(r":expect\s+:missed", d["text"])]
     if mistakes:
         lines.extend([
             f"### 4.2 Known mistakes put into the real code ({len(mistakes) - len(missed)} caught, {len(missed)} missed)",

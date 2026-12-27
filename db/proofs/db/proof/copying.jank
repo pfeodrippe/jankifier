@@ -1,6 +1,7 @@
 (ns db.proof.copying
   "A node that copied the files of another one (db.copy) has what that one had in files."
-  (:require [db.copy :as copy]
+  (:require [db.backup :as backup]
+            [db.copy :as copy]
             [db.disk :as db-disk]
             [db.engine :as engine]
             [db.file :as file]
@@ -853,3 +854,138 @@
   copy/lacking
   {(< n (+' at size)) (<= n (+' at size))}
   {:noticed-by [incremental-backup-skips-complete-runs]})
+
+;; ---------------------------------------------------------------------------
+;; Specular D-6: Incremental backup refuses cross-source SST reuse
+;; ---------------------------------------------------------------------------
+
+(defn cp-file-size [path] 0)
+(l/defschema cp-file-size [[path :string]] :i64)
+(l/defcpp-model "raft_file_size" cp-file-size)
+(l/defschema raft.durable/os-file-size [[path :string]] :i64)
+
+(l/defschema backup/existing-run-bytes
+  [[d DbDiskHandle] [dir :string] [runs [:vec [:vec :i64]]] [saved-of [:maybe :string]] [of [:maybe :string]]]
+  [:map :i64 :i64])
+
+(l/defthm incremental-backup-refuses-cross-source-reuse
+  "Specular D-6: `backup/existing-run-bytes` returns `{}` (reusing ZERO existing `.rows`
+  files) whenever `saved-of` is nil, `of` is nil, or `saved-of != of`, preventing an
+  incremental backup from silently mixing SSTs from different nodes or copied directories."
+  [[w :world] [d DbDiskHandle] [dir :string] [runs [:vec [:vec :i64]]]
+   [saved-of [:maybe :string]] [of [:maybe :string]]]
+  (l/given [mismatch (or (= saved-of nil) (= of nil) (not= saved-of of))]
+    (= (l/result w (backup/existing-run-bytes d dir runs saved-of of)) {}))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/rcases mismatch [h1 h23])
+           [(l/simp [backup/existing-run-bytes h1])]
+           [(l/rcases h23 [h2 h3])
+            [(l/cases saved-of)
+             [(l/simp [backup/existing-run-bytes h2])]
+             [(l/simp [backup/existing-run-bytes h2])]]
+            [(l/cases saved-of)
+             [(l/simp [backup/existing-run-bytes])]
+             [(l/cases of)
+              [(l/simp [backup/existing-run-bytes])]
+              [(l/simp [backup/existing-run-bytes] :at *)
+               (l/simp [backup/existing-run-bytes h3])]]]]]})
+
+(l/defmutant backup-reuses-runs-across-different-sources
+  "Ignoring source directory identity `(= saved-of of)` allows silently corrupting backups
+  when two nodes/directories happen to share a run id and byte length (Specular D-6)."
+  backup/existing-run-bytes
+  {(and (some? saved-of) (some? of) (= saved-of of)) true}
+  {:noticed-by [incremental-backup-refuses-cross-source-reuse]})
+
+;; ---------------------------------------------------------------------------
+;; Positive encode -> replace! -> read-file -> decode round-trip for backup.source
+;; ---------------------------------------------------------------------------
+
+(l/defschema backup/source-path [[dir :string]] :string)
+(l/defschema backup/write-saved-source! [[d DbDiskHandle] [dir :string] [of [:maybe :string]]] :nil)
+(l/defschema backup/read-saved-source [[d DbDiskHandle] [dir :string]] :any)
+
+(defn saved-source-val [of] {:of of})
+(l/defschema saved-source-val [[of :string]] :any)
+
+(defn of-any [of] of)
+(l/defschema of-any [[of :string]] :any)
+
+(l/defthm saved-source-roundtrip
+  "Positive round-trip across `backup/write-saved-source!` and `backup/read-saved-source`:
+  when `write-saved-source!` persists a source directory `of` to `dir/backup.source` and returns,
+  a subsequent `read-saved-source` (with working disk reads) decodes the frame and recovers the
+  exact `:of` value (not `nil` and not a wrong map field)."
+  [[w :world] [dh DbDiskHandle] [dir :string] [of :string] [before [:vec [:maybe [:vec :char]]]]]
+  (l/given [sound (disk/sound-disk? (l/deref-in w disk/disk))
+            kept (disk/on-disk? (l/deref-in w disk/disk) (backup/source-path dir) before)
+            its-dir (= (durable/parent-dir (backup/source-path dir)) (:dir (l/deref-in w disk/disk)))
+            saved (bytes/saved? (saved-source-val of))
+            written (l/returns? w (backup/write-saved-source! dh dir (l/some-val of)))
+            read-ok1 (= (:works (disk/next-fate (l/deref-in (l/after w (backup/write-saved-source! dh dir (l/some-val of))) disk/disk))) true)
+            read-ok2 (= (:works (disk/next-fate (disk/later (l/deref-in (l/after w (backup/write-saved-source! dh dir (l/some-val of))) disk/disk)))) true)]
+    (l/let [w1 (l/after w (backup/write-saved-source! dh dir (l/some-val of)))]
+      (and (l/returns? w1 (backup/read-saved-source dh dir))
+           (= (l/result w1 (backup/read-saved-source dh dir)) (of-any of)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/intro w1)
+           (l/obtain [enc real fits] := saved)
+           (l/have frame-len := (bytes/count-of-a-frame (bin/body-bytes (saved-source-val of)) fits))
+           (l/have hle (not (< 2147483630 (l/int (count (bin/body-bytes (saved-source-val of)))))) :by [l/omega])
+           (l/if [taken (l/exception-is-ok (bin/encode-frame (saved-source-val of)))]
+             [(l/obtain [bytes is] := (l/gave taken))
+              (l/have bytes-is (= (bin/frame (bin/body-bytes (saved-source-val of))) bytes)
+                :by [(l/simp [bin/encode-frame enc bin/max-bytes hle] :at is)
+                     (l/exact is)])
+              (l/rw [(<- bytes-is)] :at is)
+              (l/have is-raw := is)
+              (l/simp [saved-source-val] :at is-raw)
+              (l/obtain [e is-then _ _ all] :=
+                (disk/replacing w dh (backup/source-path dir) (bin/frame (bin/body-bytes (saved-source-val of))) before
+                                sound kept its-dir (by l/omega)))
+              (l/have is-then-raw := is-then)
+              (l/simp [saved-source-val] :at is-then-raw)
+              (l/have rep-back (l/returns? w (durable/replace! dh (backup/source-path dir) (bin/frame (bin/body-bytes (saved-source-val of)))))
+                :by [(l/if [rback (l/returns? w (durable/replace! dh (backup/source-path dir) (bin/frame (bin/body-bytes (saved-source-val of)))))]
+                       [(l/exact rback)]
+                       [(l/obtain [_ _ ris] := (l/threw rback))
+                        (l/simp [saved-source-val] :at ris)
+                        (l/simp [backup/write-saved-source! is-raw ris] :at written)])])
+              (l/have w1-eq (= w1 (l/reset-in w disk/disk e))
+                :by [(l/obtain [_ _ ris _] := (l/returned rep-back))
+                     (l/simp [saved-source-val] :at ris)
+                     (l/simp [ris] :at is-then-raw)
+                     (l/simp [w1 backup/write-saved-source! is-raw ris is-then-raw])])
+              (l/obtain [on-d _] := (all rep-back))
+              (l/have has-bytes := (disk/reads-what-it-has _ _ _
+                                     (disk/what-is-on-the-disk-is-here _ _ _ on-d)))
+              (l/have dec-ok := (opening/a-saved-value-is-read (saved-source-val of) [enc real fits]))
+              (l/have pos-len (< 0 (l/int (count (bin/frame (bin/body-bytes (saved-source-val of)))))) :by [l/omega])
+              (l/have w1-raw := w1-eq)
+              (l/simp :only [w1] :at w1-raw)
+              (l/rw [w1-raw] :at [read-ok1 read-ok2])
+              (l/simp [disk/later] :at [read-ok1 read-ok2])
+              (l/simp [saved-source-val] :at [dec-ok pos-len frame-len])
+              (l/rw [w1-eq])
+              (l/simp [backup/read-saved-source durable/file-exists? db-disk/OsDbDisk-Disk-file-exists?
+                       durable/os-file-exists? durable/done! opening/exists read-ok1 has-bytes
+                       durable/read-file db-disk/OsDbDisk-Disk-read-file bin/read-file
+                       opening/read-whole read-ok2 disk/later disk/part-of disk/text-of subs
+                       String/the-characters-it-is-made-of dec-ok pos-len frame-len
+                       saved-source-val of-any get])]
+             [(l/obtain [_ is] := (l/failed taken))
+              (l/simp [saved-source-val] :at is)
+              (l/simp [backup/write-saved-source! is] :at written)])]})
+
+(l/defmutant read-saved-source-wrong-field
+  "Reading the wrong key (`:source` instead of `:of`) from the decoded backup.source frame
+  silently returns nil and disables incremental SST reuse."
+  backup/read-saved-source
+  {(:of (:val dec)) (:source (:val dec))}
+  {:noticed-by [saved-source-roundtrip]})
+
+(l/defmutant write-saved-source-wrong-key
+  "Persisting `{:source of}` instead of `{:of of}` breaks agreement with `read-saved-source`."
+  backup/write-saved-source!
+  {{:of of} {:source of}}
+  {:noticed-by [saved-source-roundtrip]})

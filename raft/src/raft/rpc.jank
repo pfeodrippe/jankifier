@@ -242,24 +242,37 @@
              (make-wait fd :kv-put term index (:client-id req) (:request-id req) 0
                         (+' now (:wait-ms rpc-state)))))
 
+(defn wait-for-config!
+  "Specular D-4 fix: admin membership RPCs (`:add-peer`, `:remove-peer`,
+  `:promote-learner`) wait until their appended configuration entry at `index`
+  is committed before acknowledging `{:ok true}`."
+  [rpc-state fd op term index peer now]
+  (add-wait! rpc-state
+             (make-wait fd op term index peer 0 0 (+' now (:wait-ms rpc-state)))))
+
 (defn start-put!
   "Append the client's write, unless this node has it already, and wait for its commit.
-  Without a client id it is appended whenever it is asked."
+  Without a client id (`< 0`) it is appended whenever it is asked.
+  Specular D-6 fix: `:client-id 0` is deduplicated consistently with `raft.core`,
+  and `:client-id >= 0` with negative `:request-id` is rejected with `:bad-request`."
   [srv rpc-state fd req now]
   (let [s (deref (:state srv))
         term (:current-term s)
         cid (:client-id req)
         rid (:request-id req)
-        newest (if (> cid 0) (core/last-request s cid) -1)
-        index (if (> cid 0) (log-request-index (:log s) cid rid) 0)]
+        newest (if (>= cid 0) (core/last-request s cid) -1)
+        index (if (>= cid 0) (log-request-index (:log s) cid rid) 0)]
     (cond
       (not (cluster/batch-fits? [(:cmd req)]))
       (error-reply :too-large (own-leader-hint srv rpc-state) term)
 
-      (<= cid 0)
+      (< cid 0)
       (do
         (server/submit! srv (:cmd req))
         (wait-for-put! rpc-state fd req term (core/last-index (:log (deref (:state srv)))) now))
+
+      (< rid 0)
+      (error-reply :bad-request (own-leader-hint srv rpc-state) term)
 
       (> rid newest)
       (do
@@ -290,12 +303,15 @@
   [srv rpc-state w outcome]
   (let [s (deref (:state srv))
         term (:current-term s)
-        put? (= (:op w) :kv-put)]
+        op (:op w)
+        put? (= op :kv-put)
+        config? (or (= op :add-peer) (= op :remove-peer) (= op :promote-learner))]
     (when put?
       (swap! (:pending rpc-state) complete-proposal))
     (cond
       (not= outcome :ok) (error-reply outcome (own-leader-hint srv rpc-state) term)
       put? (ok-reply term (:index w))
+      config? (ok-reply term (:client-id w))
       :else (ok-reply term (:commit-index s)))))
 
 (defn handle-rpc-request!
@@ -336,13 +352,17 @@
 
         (= op :add-peer)
         (if (server/add-peer! srv (:peer req))
-          (ok-reply term (:peer req))
+          (wait-for-config! rpc-state fd :add-peer term
+                            (core/last-index (:log (deref (:state srv))))
+                            (:peer req) ((:clock srv)))
           {:ok false :error :rejected :leader-hint hint :term term :value 0
            :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
 
         (= op :remove-peer)
         (if (server/remove-peer! srv (:peer req))
-          (ok-reply term (:peer req))
+          (wait-for-config! rpc-state fd :remove-peer term
+                            (core/last-index (:log (deref (:state srv))))
+                            (:peer req) ((:clock srv)))
           {:ok false :error :rejected :leader-hint hint :term term :value 0
            :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
 
@@ -353,7 +373,9 @@
 
         (= op :promote-learner)
         (if (server/promote-learner! srv (:peer req))
-          (ok-reply term (:peer req))
+          (wait-for-config! rpc-state fd :promote-learner term
+                            (core/last-index (:log (deref (:state srv))))
+                            (:peer req) ((:clock srv)))
           {:ok false :error :rejected :leader-hint hint :term term :value 0
            :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
 

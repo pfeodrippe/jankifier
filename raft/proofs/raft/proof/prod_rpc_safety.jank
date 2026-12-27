@@ -298,7 +298,7 @@
    [:last-included-index :i32] [:last-included-term :i32]
    [:snapshot-entry PrEntry] [:snapshot-store AppliedStore]
    [:snapshot-config [:vec :i32]]
-   [:seq :i32]])
+   [:seq :i32] [:round :i32]])
 (l/defstruct-model PrMetrics
   [[:node-id :i32] [:rpcs-sent :i32] [:rpcs-received :i32]
    [:wal-fsyncs :i32] [:elections-started :i32]
@@ -327,6 +327,8 @@
    [:opts PrNetOpts]
    [:token [:maybe :string]]
    [:partition [:atom [:set [:vec :i32]]]]])
+(l/defstruct-model PrHeard
+  [[:term :i32] [:until :i64] [:round :i32] [:from [:vec :i32]]])
 (l/defstruct-model PrAsked [[:up-to :i32] [:until :i64]])
 (l/defstruct-model PrServer
   [[:id :i32]
@@ -339,6 +341,7 @@
    [:state [:atom PrState]]
    [:learners [:atom [:vec :i32]]]
    [:asked [:atom [:map :i32 PrAsked]]]
+   [:heard [:atom PrHeard]]
    [:metrics [:atom [:map :keyword :i32]]]
    [:raft.limits/max-room :i64]
    [:raft.io/observer ObserverHandle]])
@@ -357,6 +360,7 @@
 (l/defschema raft.sm/compact! [[s PrState] [idx :i32] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] PrState)
 (l/defschema raft.server/contents [[srv PrServer]] [:maybe [:map :i32 :i32]])
 (l/defschema raft.rpc/wait-for-put! [[rs PrRpcState] [fd :i32] [req RpcReq] [term :i32] [index :i32] [now :i64]] RpcReply)
+(l/defschema raft.rpc/wait-for-config! [[rs PrRpcState] [fd :i32] [op :keyword] [term :i32] [index :i32] [peer :i32] [now :i64]] RpcReply)
 (l/defschema raft.rpc/finish-wait! [[srv PrServer] [rs PrRpcState] [w RpcWait] [outcome :keyword]] RpcReply)
 
 
@@ -471,9 +475,15 @@
 (l/defschema raft.core/append-request [[from :i32] [to :i32] [term :i32] [lid :i32] [pli :i32] [plt :i32] [es [:vec PrEntry]] [lc :i32]] PrMsg)
 (l/defschema raft.cluster/replicate-msg [[s PrState] [to :i32] [room :i64]] PrMsg)
 (l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
+(l/defschema raft.protocol/member-acks [[peers [:vec :i32]] [ids [:vec :i32]]] [:vec :i32])
+(l/defschema raft.protocol/nobody-heard [] PrHeard)
+(l/defschema raft.protocol/heard-from
+  ([[heard PrHeard] [peer :i32] [term :i32]] PrHeard)
+  ([[heard PrHeard] [peer :i32] [term :i32] [round :i32]] PrHeard))
 (l/defschema raft.protocol/read-index-ready? [[s PrState]] :bool)
 (l/defschema raft.protocol/confirm-read-index [[s PrState] [acks [:vec :i32]]] PrReadIdxRes)
 (l/defschema raft.ops/can-transfer-leadership? [[s PrState] [target :i32]] :bool)
+(l/defschema raft.ops/can-transfer-to? [[s PrState] [heard PrHeard] [target :i32]] :bool)
 (l/defschema raft.ops/timeout-now-msg [[s PrState] [target :i32]] PrMsg)
 (l/defschema raft.ops/add-learner [[s PrState] [ls [:vec :i32]] [p :i32]] [:vec :i32])
 (l/defschema raft.ops/promote-learner [[s PrState] [ls [:vec :i32]] [p :i32]] PrPromoteRes)
@@ -599,6 +609,7 @@
                  :snapshot-store (core/empty-store) :snapshot-config []})
    :learners (atom [])
    :asked (atom {})
+   :heard (atom (protocol/nobody-heard))
    :metrics (atom {:node-id 1 :rpcs-sent 0 :rpcs-received 0 :wal-fsyncs 0
                    :elections-started 0 :transfers-started 0 :batches-submitted 0})
    :raft.limits/max-room 1048576
@@ -809,47 +820,17 @@
   {(= (:seq w) (:seq msg)) true}
   {:noticed-by [raft-rpc-read-ack-counts-for-its-own-check]})
 
-(defn mutant-write-ok-on-append
-  "What the handler used to do: ok as soon as the leader has the write."
-  [state w now-ms]
-  (if (= (:role state) :leader) :ok :unknown-outcome))
-(l/defschema mutant-write-ok-on-append [[s PrState] [w RpcWait] [now :i64]] :keyword)
+(l/defmutant rpc-dispatch-allows-nonleader-writes
+  "Skipping `(not= role :leader)` in `rpc/rpc-dispatch-decision` lets followers accept writes."
+  rpc/rpc-dispatch-decision
+  {(not= role :leader) false}
+  {:noticed-by [raft-rpc-dispatch-and-redirect-safety]})
 
-(l/defthm raft-rpc-mutant-write-ok-on-append-fails
-  "NEGATIVE MUTANT: answering ok on append confirms writes that aren't committed."
-  [[s PrState] [w RpcWait] [now :i64]]
-  (l/given [hok (= (mutant-write-ok-on-append s w now) :ok)]
-    (>= (:commit-index s) (:index w))
-    {:expect :error
-     :proof [(l/unfold mutant-write-ok-on-append :at hok) (l/simp :at *) l/grind]}))
-
-;; ===========================================================================
-;; NON-VACUITY NEGATIVE MUTANTS (both MUST fail with :status :error!)
-;; ===========================================================================
-
-(defn mutant-nonleader-allows-write [role op]
-  (if (= op :kv-put) :allow (if (= role :leader) :allow :not-leader)))
-(l/defschema mutant-nonleader-allows-write [[role :keyword] [op :keyword]] :keyword)
-
-(l/defthm raft-rpc-mutant-nonleader-allows-write-fails
-  "NEGATIVE MUTANT: allowing `:kv-put` on a follower violates non-leader exclusion."
-  [[role :keyword]]
-  (l/given [_ (not= role :leader)]
-    (= (mutant-nonleader-allows-write role :kv-put) :not-leader)
-    {:expect :error
-     :proof [(l/simp [mutant-nonleader-allows-write])]}))
-
-(defn mutant-backpressure-bypass [pending _max-p]
-  (+ pending 1))
-(l/defschema mutant-backpressure-bypass [[pending :i32] [_max-p :i32]] :i32)
-
-(l/defthm raft-rpc-mutant-backpressure-bypass-fails
-  "NEGATIVE MUTANT: bypassing `can-accept-proposal?` allows exceeding `max-pending`."
-  [[pending :i32] [max-p :i32]]
-  (l/given [_ (<= 0 (l/int pending)) _ (<= (l/int pending) (l/int max-p)) _ (< (l/int max-p) 2147483647)]
-    (<= (l/int (mutant-backpressure-bypass pending max-p)) (l/int max-p))
-    {:expect :error
-     :proof [(l/simp [mutant-backpressure-bypass]) l/omega]}))
+(l/defmutant accept-proposal-bypasses-backpressure
+  "Bypassing `can-accept-proposal?` in `rpc/accept-proposal` allows exceeding `max-pending`."
+  rpc/accept-proposal
+  {(can-accept-proposal? pending max-pending) true}
+  {:noticed-by [raft-rpc-backpressure-safety]})
 
 (l/defthm raft-rpc-leader-hint-freshness-safety
   "UNIVERSAL PROOF on REAL raft.rpc/leader-hint-for-msg:
@@ -889,3 +870,91 @@
             (l/simp [hge])
             (l/intro hle)
             l/omega])])]})
+
+;; ===========================================================================
+;; Specular D-4 & D-6: Admin membership commit-wait & client-id 0 / rid < 0 safety
+;; ===========================================================================
+
+(l/defthm admin-config-rpc-waits-for-commit
+  "Specular D-4 fix: `rpc/wait-for-config!` registers a commit-wait for admin membership
+  ops (`:add-peer`, `:remove-peer`, `:promote-learner`) and returns `:waiting` (with
+  `:ok false`) so callers NEVER observe `:ok true` before the configuration entry commits
+  in the same term (by `raft-rpc-write-ok-only-when-committed`)."
+  [[w :world] [rs PrRpcState] [fd :i32] [op :keyword] [term :i32] [index :i32] [peer :i32] [now :i64]]
+  (l/given [waits-live (l/in-world? w (:waits rs))
+            admin-op (or (= op :add-peer) (= op :remove-peer) (= op :promote-learner))]
+    (and (= (l/result w (rpc/wait-for-config! rs fd op term index peer now))
+            (rpc/waiting-reply term))
+         (= (:ok (l/result w (rpc/wait-for-config! rs fd op term index peer now))) false)
+         (= (l/deref-in (l/after w (rpc/wait-for-config! rs fd op term index peer now)) (:waits rs))
+            (conj (l/deref-in w (:waits rs))
+                  (rpc/make-wait fd op term index peer 0 0 (+' now (:wait-ms rs)))))))
+  {:proof [(l/simp [rpc/wait-for-config! rpc/add-wait! rpc/waiting-reply rpc/make-wait rpc/error-reply waits-live])]})
+
+(defn d4-admin-add-peer-waits-for-commit! []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        r (rpc/handle-rpc-request! srv rs 5 (assoc (pr-mk-req :add-peer) :peer 4))]
+    (and (= r (rpc/waiting-reply 2))
+         (= (:ok r) false)
+         (= (count (deref (:waits rs))) 1)
+         (= (:op (nth (deref (:waits rs)) 0)) :add-peer))))
+(l/defschema d4-admin-add-peer-waits-for-commit! [] :bool)
+
+(l/defthm admin-add-peer-never-acks-before-commit
+  "Specular D-4 end-to-end proof: handling `:add-peer` on a multi-node leader returns
+  `:waiting` (`:ok false`) and enqueues a commit-wait instead of returning immediate `:ok true`."
+  []
+  (= (d4-admin-add-peer-waits-for-commit!) true)
+  {:effects #{:try :throw :uncaught}
+   :proof [l/decide-kernel]})
+
+(l/defmutant admin-add-peer-acks-before-commit-mutant
+  "Returning `(ok-reply term (:peer req))` immediately on `:add-peer` lies to clients before commit (D-4)."
+  rpc/handle-rpc-request!
+  {(wait-for-config! rpc-state fd :add-peer term
+                     (core/last-index (:log (deref (:state srv))))
+                     (:peer req) ((:clock srv)))
+   (ok-reply term (:peer req))}
+  {:noticed-by [admin-add-peer-never-acks-before-commit]})
+
+(defn d6-client-id-zero-and-neg-rid! []
+  (let [srv (pr-leader-of-three)
+        rs (pr-new-rpc-state)
+        sa (:state srv)
+        ;; Negative request-id with cid >= 0 MUST be rejected with :bad-request (never :ok)
+        r-neg (rpc/handle-rpc-request! srv rs 5 (assoc (pr-mk-req :kv-put) :client-id 0 :request-id -1))
+        ;; First cid=0, rid=1 appends once
+        r1 (rpc/handle-rpc-request! srv rs 6 (assoc (pr-mk-req :kv-put) :client-id 0 :request-id 1))
+        len1 (count (:log (deref sa)))
+        ;; Duplicate cid=0, rid=1 MUST NOT append a second time
+        r2 (rpc/handle-rpc-request! srv rs 7 (assoc (pr-mk-req :kv-put) :client-id 0 :request-id 1))
+        len2 (count (:log (deref sa)))]
+    (and (= (:ok r-neg) false)
+         (= (:error r-neg) :bad-request)
+         (= r1 (rpc/waiting-reply 2))
+         (= r2 (rpc/waiting-reply 2))
+         (= len1 3)
+         (= len2 3))))
+(l/defschema d6-client-id-zero-and-neg-rid! [] :bool)
+
+(l/defthm start-put-dedups-client-zero-and-rejects-neg-rid
+  "Specular D-6 proof: `rpc/start-put!` rejects `(:client-id >= 0, :request-id < 0)` with
+  `:bad-request` (never returning false `:ok true`) and deduplicates `:client-id 0`
+  identically to positive client IDs (appending at most once)."
+  []
+  (= (d6-client-id-zero-and-neg-rid!) true)
+  {:effects #{:try :throw :uncaught}
+   :proof [l/decide-kernel]})
+
+(l/defmutant start-put-skips-client-zero-dedup-mutant
+  "Using `(pos? cid)` instead of `(>= cid 0)` bypasses dedup for `:client-id 0` (D-6)."
+  rpc/start-put!
+  {(< cid 0) (<= cid 0)}
+  {:noticed-by [start-put-dedups-client-zero-and-rejects-neg-rid]})
+
+(l/defmutant start-put-accepts-neg-rid-mutant
+  "Omitting `(< rid 0)` check turns negative request-ids into false `:ok true` replies (D-6)."
+  rpc/start-put!
+  {(< rid 0) false}
+  {:noticed-by [start-put-dedups-client-zero-and-rejects-neg-rid]})

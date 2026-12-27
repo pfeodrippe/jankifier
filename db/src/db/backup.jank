@@ -12,6 +12,7 @@
             [db.disk :as disk]
             [db.engine :as engine]
             [db.node :as node]
+            [raft.bin :as bin]
             [raft.core :as core]
             [raft.durable :as durable]
             [raft.storage :as storage]))
@@ -24,35 +25,74 @@
     (engine/read-block! engine run n))
   nil)
 
+(defn source-path
+  "Metadata file recording the source SST directory `:of` that produced a backup."
+  [dir]
+  (str dir "/backup.source"))
+
+(defn read-saved-source
+  "Read the saved `:of` source directory from `dir/backup.source`, or nil if absent/corrupt."
+  [d dir]
+  (let [p (source-path dir)]
+    (when (durable/file-exists? d p)
+      (let [raw (durable/read-file d p)]
+        (when (pos? (count raw))
+          (let [dec (bin/decode-frame-checked raw)]
+            (when (:ok dec)
+              (:of (:val dec)))))))))
+
+(defn write-saved-source!
+  "Atomically persist `{:of of}` in `dir/backup.source`."
+  [d dir of]
+  (when (some? of)
+    (durable/replace! d (source-path dir) (bin/encode-frame {:of of})))
+  nil)
+
 (defn backup!
   "Copy the data of the node that `conn` is connected to into the directory `dir`, which is
   made. It has everything up to the version `least`, and maybe more. Returns the version."
   ([conn least dir]
    (backup! conn least dir {}))
   ([conn least dir opts]
-   (let [d (or (:db.io/disk opts) disk/os-disk)]
+   (let [d (or (:db.io/disk opts) disk/os-disk)
+         ask! (fn [question] (:reply (client/told! (client/ask! conn {:ask :copy :question question}))))]
      (when (durable/file-exists? d dir)
        (throw (ex-info (str "db: " dir " is there already") {:dir dir})))
      (durable/make-dir! d dir)
-     (copy/copy-all! (copy/new-copy d dir least)
-                     (fn [question] (:reply (client/told! (client/ask! conn {:ask :copy :question question})))))
+     (let [first-reply (loop []
+                         (let [r (ask! {:say :files? :least least})]
+                           (if (and (some? r) (= (:say r) :files) (>= (:flushed (:told r)) least))
+                             r
+                             (recur))))
+           of (:of first-reply)
+           seeded (assoc (copy/new-copy d dir least)
+                         :of of
+                         :told (:told first-reply))]
+       (copy/copy-all! seeded ask!)
+       (write-saved-source! d dir of))
      (let [engine (engine/open! dir opts)]
        (check! engine)
        (engine/applied engine)))))
 
 (defn existing-run-bytes
   "Inspect immutable `.rows` files already present in `dir` matching `runs` (`[[id at size newest] ...]`).
-  Returns `{id (+ at size)}` ONLY for files that exist on disk with exact expected byte length."
-  [d dir runs]
-  (reduce (fn [have [id at size _]]
-            (let [path (engine/run-path dir id)
-                  expected (+' at size)]
-              (if (and (durable/file-exists? d path)
-                       (= (durable/file-size d path) expected))
-                (assoc have id expected)
-                have)))
-          {}
-          runs))
+  Specular D-6 fix: ONLY reuse existing `.rows` files when `saved-of` matches the source
+  directory `of` (guaranteeing immutable SST run identity); otherwise return `{}` so all
+  runs are copied cleanly from the new source."
+  ([d dir runs]
+   (existing-run-bytes d dir runs nil nil))
+  ([d dir runs saved-of of]
+   (if (and (some? saved-of) (some? of) (= saved-of of))
+     (reduce (fn [have [id at size _]]
+               (let [path (engine/run-path dir id)
+                     expected (+' at size)]
+                 (if (and (durable/file-exists? d path)
+                          (= (durable/file-size d path) expected))
+                   (assoc have id expected)
+                   have)))
+             {}
+             runs)
+     {})))
 
 (defn verify-backup!
   "Verify every manifest and every SST block CRC in backup directory `dir`.
@@ -88,12 +128,14 @@
                              (recur))))
            told (:told first-reply)
            of (:of first-reply)
-           reused (existing-run-bytes d dir (:runs told))
+           saved-of (read-saved-source d dir)
+           reused (existing-run-bytes d dir (:runs told) saved-of of)
            seeded (assoc (copy/new-copy d dir least)
                          :of of
                          :told told
                          :have reused)]
        (copy/copy-all! seeded ask!)
+       (write-saved-source! d dir of)
        (let [engine (engine/open! dir opts)]
          (check! engine)
          {:version (engine/applied engine)

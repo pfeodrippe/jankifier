@@ -25,6 +25,7 @@
   ordered by a committed current-term entry."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
+            [raft.protocol :as protocol]
             [raft.sm :as sm]
             [raft.cluster :as cluster]
             [raft.server :as server]
@@ -8409,3 +8410,353 @@
      [(l/subst again)
       (l/exact [(And/left (bounded x x-in)) (fn [cand] (absurd cand (not-candidate x)))])]]
     [(l/rw [ss/restart-nodes-network]) (l/exact answered)]]}))
+
+;; ---------------------------------------------------------------------------
+;; A live step-down (CheckQuorum D-7, removed-leader D-3, or higher-term
+;; PreVote reject D-1) keeps the 17 facts of dyn-inv? for the same ghosts.
+;; ---------------------------------------------------------------------------
+
+(l/defspec stepped-down-state
+  "State `st` after stepping down to follower at term `t` without lowering `:current-term`:
+  `core/step-down` when `t > current-term`, `protocol/step-down-live` otherwise."
+  [[st RaftState] [t :nat]] RaftState
+  (if (< (:current-term st) t)
+    (core/step-down st t)
+    (protocol/step-down-live st)))
+
+(l/defspec step-down-node
+  "Node `n` after stepping down to follower at term `t` on disk and in memory."
+  [[n Node] [t :nat]] Node
+  {:mem (stepped-down-state (:disk n) t)
+   :disk (stepped-down-state (:disk n) t)
+   :sent (:sent n)})
+
+(l/defspec step-down-nodes
+  "The cluster after node `target` steps down to follower at term `t`."
+  [[nodes [:vec Node]] [target :i32] [t :nat]] [:vec Node]
+  (map (fn [n] (if (= (:id (:mem n)) target) (step-down-node n t) n)) nodes))
+
+(l/deflemma stepped-down-fields
+  "Fields preserved or monotonically updated by `stepped-down-state`."
+  [[st RaftState] [t :nat]]
+  (and (= (:id (stepped-down-state st t)) (:id st))
+       (= (:role (stepped-down-state st t)) :follower)
+       (= (:log (stepped-down-state st t)) (:log st))
+       (= (:commit-index (stepped-down-state st t)) (:commit-index st))
+       (= (:snapshot-index (stepped-down-state st t)) (:snapshot-index st))
+       (= (:snapshot-term (stepped-down-state st t)) (:snapshot-term st))
+       (= (:snapshot-store (stepped-down-state st t)) (:snapshot-store st))
+       (= (:snapshot-config (stepped-down-state st t)) (:snapshot-config st))
+       (= (:peers (stepped-down-state st t)) (:peers st))
+       (<= (:current-term st) (:current-term (stepped-down-state st t)))
+       (l/implies (= (:current-term (stepped-down-state st t)) (:current-term st))
+                  (= (:voted-for (stepped-down-state st t)) (:voted-for st))))
+  {:proof
+   [(l/unfold stepped-down-state)
+    (l/if [hi (< (:current-term st) t)]
+      [(l/simp [hi core/step-down])
+       (l/refine [(by l/omega) (fn [eq] (by l/omega))])]
+      [(l/simp [hi protocol/step-down-live])])]})
+
+(l/deflemma step-down-nodes-network
+  "Stepping down sends nothing, and what was sent stays on the network."
+  [[nodes [:vec Node]] [target :i32] [t :nat]]
+  (= (s/network (step-down-nodes nodes target t)) (s/network nodes))
+  {:proof
+   [(l/have same (l/forall [n Node]
+                   (= (:sent (if (= (:id (:mem n)) target) (step-down-node n t) n)) (:sent n)))
+      :by [(l/intro n) (l/unfold step-down-node) l/split [l/rfl] [l/rfl]])
+    (l/unfold s/network step-down-nodes)
+    (l/rw [List/foldl-map])
+    (l/simp :only [same])]})
+
+(l/deflemma step-down-nodes-image
+  "Each node after `step-down-nodes` is a node before it, or stepped down."
+  [[nodes [:vec Node]] [target :i32] [t :nat] [y Node]]
+  (l/given [y-in (l/in? y (step-down-nodes nodes target t))]
+    (l/exists [x :in nodes] (or (= y x) (= y (step-down-node x t))))
+    {:proof
+     [(l/unfold step-down-nodes :at y-in)
+      (l/obtain [x x-in same] := (Iff/forward List/mem-map y-in))
+      (l/subst same)
+      (l/if [mine (= (:id (:mem x)) target)]
+        [(l/rw [(if-holds mine)]) (l/exact [x x-in (Or/right rfl)])]
+        [(l/rw [(if-fails mine)]) (l/exact [x x-in (Or/left rfl)])])]}))
+
+(l/deflemma step-down-nodes-ids
+  "Stepping down keeps the nodes' ids in order."
+  [[nodes [:vec Node]] [target :i32] [t :nat]]
+  (l/given [synced (l/forall [n :in nodes] (cs/node-inv? n))]
+    (= (map (fn [n] (:id (:mem n))) (step-down-nodes nodes target t))
+       (map (fn [n] (:id (:mem n))) nodes))
+    {:proof
+     [(l/unfold step-down-nodes)
+      (l/rw [List/map-map])
+      (l/apply List/map-congr-left)
+      (l/intro n n-in)
+      (l/if [mine (= (:id (:mem n)) target)]
+        [(l/simp [mine step-down-node (And/left (stepped-down-fields (:disk n) t)) (And/left (synced n n-in))])]
+        [(l/simp [mine])])]}))
+
+(l/deflemma step-down-node-inv
+  "A node that steps down keeps `node-inv?`."
+  [[n Node] [t :nat]]
+  (l/given [inv (cs/node-inv? n)]
+    (cs/node-inv? (step-down-node n t))
+    {:proof
+     [(l/obtain [_ real [agree backed] _] := inv)
+      (l/obtain [fid frole _ _ _ _ _ _ _ term-le same-vote] := (stepped-down-fields (:disk n) t))
+      (l/unfold cs/node-inv? step-down-node)
+      (l/refine [rfl (by (l/rw [fid]) (l/exact real)) [agree (fn [m m-in some-v] ?_)] ?_])
+      [(l/obtain [tle vsame vreal] := (backed m m-in some-v))
+       (l/refine [(by l/omega) (fn [eq] ?_) vreal])
+       (l/have eq0 (= (:current-term (stepped-down-state (:disk n) t)) (:current-term (:disk n))) :by [l/omega])
+       (l/rw [(same-vote eq0)])
+       (l/exact (vsame (by l/omega)))]
+      [(l/unfold cs/voted-for-self? cs/campaigning?)
+       (l/rw [frole])
+       (l/intro h)
+       (l/simp :at h)]]}))
+
+(l/deflemma step-down-dyn-base
+  "Stepping down keeps the base invariant."
+  [[universe [:vec :i32]] [nodes [:vec Node]] [target :i32] [t :nat]]
+  (l/given [base (dyn-base-inv? universe nodes)]
+    (dyn-base-inv? universe (step-down-nodes nodes target t))
+    {:proof
+     [(l/obtain [same-ids all-ok] := base)
+      (l/refine [?_ (fn [y y-in] ?_)])
+      [(l/rw [(step-down-nodes-ids nodes target t (fn [n n-in] (And/left (all-ok n n-in))))])
+       (l/exact same-ids)]
+      (l/rw [step-down-nodes-network])
+      (l/obtain [x x-in (or stayed down)] := (step-down-nodes-image nodes target t y y-in))
+      [(l/subst stayed) (l/exact (all-ok _ x-in))]
+      [(l/subst down)
+       (l/obtain [inv sent _] := (all-ok x x-in))
+       (l/obtain [fid frole _ _ _ _ _ _ _ _ _] := (stepped-down-fields (:disk x) t))
+       (l/exact [(step-down-node-inv x t inv)
+                 (fn [m hm] (by (l/unfold step-down-node :at [hm :goal]) (l/rw [fid]) (l/exact (sent m hm))))
+                 (dyn-good-follower _ _ frole)])]]}))
+
+(l/deflemma step-down-dyn-commit-ok
+  "Stepping down leaves a committed position committed."
+  [[init [:vec :i32]] [nodes [:vec Node]] [target :i32] [t :nat] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [u :nat] [xs [:vec Entry]] [c Int]]
+  (l/given [ok (dyn-commit-ok? init nodes G lid u xs c)]
+    (dyn-commit-ok? init (step-down-nodes nodes target t) G lid u xs c)
+    {:proof
+     [(l/unfold dyn-commit-ok? dyn-committed?)
+      (l/rw [step-down-nodes-network])
+      (l/exact ok)]}))
+
+(l/deflemma step-down-past
+  "Stepping down takes no node back to an older term."
+  [[nodes [:vec Node]] [target :i32] [t :nat] [w :i32] [u :nat]]
+  (l/given [past (cm/past? nodes w u)]
+    (cm/past? (step-down-nodes nodes target t) w u)
+    {:proof
+     [(l/intro y y-in y-is-w)
+      (l/obtain [x x-in (or stayed down)] := (step-down-nodes-image nodes target t y y-in))
+      [(l/subst stayed) (l/exact (past _ x-in y-is-w))]
+      [(l/subst down)
+       (l/obtain [fid _ _ _ _ _ _ _ _ term-le _] := (stepped-down-fields (:disk x) t))
+       (l/unfold step-down-node :at [y-is-w :goal])
+       (l/rw [fid] :at y-is-w)
+       (l/have old := (past x x-in y-is-w))
+       l/omega]]}))
+
+(l/deflemma step-down-dyn-blocked
+  "Stepping down leaves a blocked position blocked."
+  [[init [:vec :i32]] [nodes [:vec Node]] [target :i32] [t :nat] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [u :nat] [k :nat]]
+  (l/given [blocked (dyn-blocked? init nodes G lid u k)]
+    (dyn-blocked? init (step-down-nodes nodes target t) G lid u k)
+    {:proof
+     [(l/obtain [b blocking each] := blocked)
+      (l/unfold dyn-blocked?)
+      (l/rw [step-down-nodes-network])
+      (l/exact [b blocking (fn [w w-in] [(step-down-past nodes target t w u (And/left (each w w-in)))
+                                         (And/right (each w w-in))])])]}))
+
+(l/deflemma step-down-dyn-settled
+  "Stepping down leaves a settled position settled."
+  [[init [:vec :i32]] [nodes [:vec Node]] [target :i32] [t :nat] [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [xs [:vec Entry]] [u :nat] [k :nat]]
+  (l/given [settled (dyn-settled? init nodes G lid xs u k)]
+    (dyn-settled? init (step-down-nodes nodes target t) G lid xs u k)
+    {:proof
+     [(l/obtain (or holds blocked) := settled)
+      [(l/exact (Or/left holds))]
+      [(l/exact (Or/right (step-down-dyn-blocked init nodes target t G lid u k blocked)))]]}))
+
+(l/deflemma step-down-asked
+  "Stepping down keeps `asked-ok?`: who stepped down no longer campaigns."
+  [[nodes [:vec Node]] [target :i32] [t :nat]]
+  (l/given [asked (cm/asked-ok? nodes)]
+    (cm/asked-ok? (step-down-nodes nodes target t))
+    {:proof
+     [(l/intro r r-in is-rv y y-in y-is-from cand same-term)
+      (l/rw [step-down-nodes-network] :at r-in)
+      (l/obtain [x x-in (or stayed down)] := (step-down-nodes-image nodes target t y y-in))
+      [(l/subst stayed) (l/exact (asked r r-in is-rv _ x-in y-is-from cand same-term))]
+      [(l/subst down)
+       (l/have frole := (And/left (And/right (stepped-down-fields (:disk x) t))))
+       (l/unfold step-down-node :at cand)
+       (l/rw [frole] :at cand)
+       (l/simp :at cand)]]}))
+
+(l/deflemma step-down-terms
+  "Stepping down keeps `terms-ok?`: the term never decreases."
+  [[nodes [:vec Node]] [target :i32] [t :nat]]
+  (l/given [terms (cm/terms-ok? nodes)]
+    (cm/terms-ok? (step-down-nodes nodes target t))
+    {:proof
+     [(l/intro m m-in y y-in y-is-from)
+      (l/rw [step-down-nodes-network] :at m-in)
+      (l/obtain [x x-in (or stayed down)] := (step-down-nodes-image nodes target t y y-in))
+      [(l/subst stayed) (l/exact (terms m m-in _ x-in y-is-from))]
+      [(l/subst down)
+       (l/obtain [fid _ _ _ _ _ _ _ _ term-le _] := (stepped-down-fields (:disk x) t))
+       (l/unfold step-down-node :at [y-is-from :goal])
+       (l/rw [fid] :at y-is-from)
+       (l/have old := (terms m m-in x x-in y-is-from))
+       l/omega]]}))
+
+(l/deflemma step-down-dyn-inv
+  "Stepping down a node to follower at term `t` (preserving `:commit-index`, `:log`, and
+  monotonically raising `:current-term`) keeps all 17 facts of `dyn-inv?` for the same ghosts."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [target :i32] [t :nat]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
+  (l/given [inv (dyn-inv? universe init cap nodes G lid L)]
+    (dyn-inv? universe init cap (step-down-nodes nodes target t) G lid L)
+    {:proof
+     [(l/obtain [base ghost [lid-zero led] leaders [node-chains ghost-chains] snaps peers sent snap-sent acks
+                 kept complete granted asked matched-all commits [terms no-self bounded answered]]
+        := inv)
+      (l/have from := (step-down-nodes-image nodes target t))
+      (l/have commit-ok := (step-down-dyn-commit-ok init nodes target t G lid))
+      (l/have settled := (step-down-dyn-settled init nodes target t G lid))
+      (l/have not-leader (l/forall [n Node] (not= (:role (:disk (step-down-node n t))) :leader))
+        :by [(l/intro n) (l/unfold step-down-node) (l/rw [(And/left (And/right (stepped-down-fields (:disk n) t)))]) l/decide])
+      (l/have not-candidate (l/forall [n Node] (not= (:role (:disk (step-down-node n t))) :candidate))
+        :by [(l/intro n) (l/unfold step-down-node) (l/rw [(And/left (And/right (stepped-down-fields (:disk n) t)))]) l/decide])
+      (l/have ghost2 (dyn-ghost-ok? init cap (step-down-nodes nodes target t) G lid)
+        :by [(l/unfold dyn-ghost-ok? cfg-entry-ok? dyn-committed?)
+             (l/rw [step-down-nodes-network])
+             (l/exact ghost)])
+      (l/refine [(step-down-dyn-base universe nodes target t base)
+                 ghost2
+                 [lid-zero (fn [u pos] [(And/left (led u pos)) (fn [long] ?_)])]
+                 ?_ [?_ ghost-chains] ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ (step-down-asked nodes target t asked)
+                 ?_ ?_ [(step-down-terms nodes target t terms) ?_ ?_ ?_]])
+      ;; dyn-ghost-led?
+      [(l/obtain [in-universe elected no-other held] := ((And/right (led u pos)) long))
+       (l/rw [step-down-nodes-network])
+       (l/refine [in-universe elected no-other (fn [y y-in y-is-lid] ?_)])
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (held _ x-in y-is-lid))]
+       [(l/subst down)
+        (l/obtain [fid _ _ _ _ _ _ _ _ term-le same-vote] := (stepped-down-fields (:disk x) t))
+        (l/unfold step-down-node :at [y-is-lid :goal])
+        (l/rw [fid] :at y-is-lid)
+        (l/obtain [up in-term] := (held x x-in y-is-lid))
+        (l/refine [(by l/omega) (fn [same] ?_)])
+        (l/have eq0 (= (:current-term (stepped-down-state (:disk x) t)) (:current-term (:disk x))) :by [l/omega])
+        (l/have v2 := (And/right (in-term (by l/omega))))
+        (l/refine [(not-candidate x) (by (l/rw [(same-vote eq0)]) (l/exact v2))])]]
+      ;; dyn-leaders-ghost?
+      [(l/intro y y-in leader)
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (leaders _ x-in leader))]
+       [(l/subst down) (l/exact (absurd leader (not-leader x)))]]
+      ;; dyn-chains?
+      [(l/intro y y-in)
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (node-chains _ x-in))]
+       [(l/subst down)
+        (l/obtain [fid _ _ _ _ _ _ _ _ _ _] := (stepped-down-fields (:disk x) t))
+        (l/unfold step-down-node)
+        (l/have nc := (node-chains x x-in))
+        (l/rw [fid])
+        (l/exact nc)]]
+      ;; dyn-snaps-ok?
+      [(l/intro y y-in)
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (snaps _ x-in))]
+       [(l/subst down)
+        (l/obtain [fid _ flog fci fsi fst fss _ _ _ _] := (stepped-down-fields (:disk x) t))
+        (l/obtain [contig fits real inside le-ci log-is term-is store-is] := (snaps x x-in))
+        (l/unfold step-down-node)
+        (l/rw [fid flog fci fsi fst fss])
+        (l/exact [contig fits real inside le-ci log-is term-is store-is])]]
+      ;; dyn-peers-ok?
+      [(l/intro y y-in)
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (peers _ x-in))]
+       [(l/subst down)
+        (l/obtain [fid frole flog _ fsi _ _ fsc fpeers _ _] := (stepped-down-fields (:disk x) t))
+        (l/obtain [active snap-config _ valid] := (peers x x-in))
+        (l/unfold step-down-node)
+        (l/rw [fid frole flog fsi fsc fpeers])
+        (l/exact [active snap-config (fn [_] rfl) valid])]]
+      ;; dyn-sent-ok?
+      [(l/intro m m-in is-ae)
+       (l/rw [step-down-nodes-network] :at m-in)
+       (l/obtain [pos long from-lid entries prev frag ok] := (sent m m-in is-ae))
+       (l/exact [pos long from-lid entries prev frag (commit-ok _ _ _ ok)])]
+      ;; dyn-snap-sent-ok?
+      [(l/intro m m-in is-snap)
+       (l/rw [step-down-nodes-network] :at m-in)
+       (l/obtain [pos long from-lid low inside entry term commands config valid ok] := (snap-sent m m-in is-snap))
+       (l/exact [pos long from-lid low inside entry term commands config valid (commit-ok _ _ _ ok)])]
+      ;; dyn-acks-ok?
+      [(l/unfold dyn-acks-ok?) (l/rw [step-down-nodes-network]) (l/exact acks)]
+      ;; dyn-kept?
+      [(l/intro y y-in u k one own acked)
+       (l/rw [step-down-nodes-network] :at acked)
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (settled _ _ _ (kept _ x-in u k one own acked)))]
+       [(l/subst down)
+        (l/obtain [fid _ _ _ _ _ _ _ _ _ _] := (stepped-down-fields (:disk x) t))
+        (l/unfold step-down-node :at [acked :goal])
+        (l/rw [fid] :at [acked :goal])
+        (l/exact (settled _ _ _ (kept x x-in u k one own acked)))]]
+      ;; dyn-complete?
+      [(l/exact (fn [u v k one before long own] (settled _ _ _ (complete u v k one before long own))))]
+      ;; dyn-granted-ok?
+      [(l/intro g g-in is-vote yes u k one before own acked)
+       (l/rw [step-down-nodes-network] :at [g-in acked])
+       (l/obtain (or blocked passed) := (granted g g-in is-vote yes u k one before own acked))
+       [(l/exact (Or/left (step-down-dyn-blocked init nodes target t G lid u k blocked)))]
+       (l/refine (Or/right (fn [y y-in y-is-to cand same-term] ?_)))
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (passed _ x-in y-is-to cand same-term))]
+       [(l/subst down) (l/exact (absurd cand (not-candidate x)))]]
+      ;; dyn-matches-ok?
+      [(l/intro y y-in leader)
+       (l/rw [step-down-nodes-network])
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (matched-all _ x-in leader))]
+       [(l/subst down) (l/exact (absurd leader (not-leader x)))]]
+      ;; dyn-commits-ok?
+      [(l/intro y y-in)
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (commit-ok _ _ _ (commits _ x-in)))]
+       [(l/subst down)
+        (l/obtain [fid _ _ fci _ _ _ _ _ term-le _] := (stepped-down-fields (:disk x) t))
+        (l/unfold step-down-node)
+        (l/rw [fid fci])
+        (l/obtain [c0 [u j [ut jc agr rest]]] := (commit-ok _ _ _ (commits x x-in)))
+        (l/exact [c0 [u j [(by l/omega) jc agr rest]]])]]
+      ;; dyn-terms-ok?
+      [(l/rw [step-down-nodes-network]) (l/exact no-self)]
+      [(l/intro y y-in)
+       (l/obtain [x x-in (or stayed down)] := (from y y-in))
+       [(l/subst stayed) (l/exact (bounded _ x-in))]
+       [(l/subst down)
+        (l/obtain [fid _ _ _ _ _ _ _ _ term-le _] := (stepped-down-fields (:disk x) t))
+        (l/unfold step-down-node)
+        (l/refine [(fn [e e-in]
+                     (by (l/dsimp :at [e-in :goal])
+                         (l/rw [fid] :at e-in)
+                         (l/have old := ((And/left (bounded x x-in)) e e-in))
+                         l/omega))
+                   (fn [cand] (absurd cand (not-candidate x)))])]]
+      [(l/rw [step-down-nodes-network]) (l/exact answered)]]}))

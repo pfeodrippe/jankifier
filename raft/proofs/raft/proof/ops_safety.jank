@@ -35,7 +35,10 @@
 
 (l/defschema raft.ops/next-index-64 [[idx :nat]] :nat)
 (l/defschema raft.ops/can-transfer-leadership? [[state RaftState] [target :i32]] :bool)
-(l/defschema raft.ops/pick-transfer-target [[state RaftState]] [:maybe :i32])
+(l/defschema raft.ops/can-transfer-to? [[state RaftState] [heard raft.proof.model/Heard] [target :i32]] :bool)
+(l/defschema raft.ops/pick-transfer-target
+  ([[state RaftState]] [:maybe :i32])
+  ([[state RaftState] [heard raft.proof.model/Heard]] [:maybe :i32]))
 (l/defschema raft.ops/graceful-handoff-step? [[role :keyword] [elapsed-ms :i64] [max-grace-ms :i64]] :bool)
 (l/defschema raft.ops/timeout-now-msg [[leader RaftState] [target :i32]] Message)
 (l/defschema raft.ops/timeout-now-accepted? [[state RaftState] [msg Message]] :bool)
@@ -235,21 +238,44 @@
                 [(l/simp [ok] :at [hfind ih]) (l/exact (ih hfind))])])]})
 
 (l/defthm pick-transfer-target-is-always-eligible
-  "Whenever `pick-transfer-target` returns a peer `target`, that peer satisfies
-  `can-transfer-leadership?` (leader role, `target != self`, member, caught up to last-index).
-  A non-leader never picks a transfer target."
+  "Whenever `pick-transfer-target` (1-arity) returns a peer `target`, that peer satisfies
+  `can-transfer-leadership?` AND `last-index > 0` (Specular D-9A fix). A non-leader or
+  empty-log leader never picks an uncontacted target."
   [[state RaftState] [target :i32]]
   (and (l/=> (= (ops/pick-transfer-target state) (l/some-val target))
-             (= (ops/can-transfer-leadership? state target) true))
+             (and (= (ops/can-transfer-leadership? state target) true)
+                  (< 0 (core/last-index (:log state)))))
        (l/=> (not= (:role state) :leader)
+             (= (ops/pick-transfer-target state) l/none-val))
+       (l/=> (<= (core/last-index (:log state)) 0)
              (= (ops/pick-transfer-target state) l/none-val)))
   {:proof [(l/refine
              [(by (l/intro hpick)
                   (l/unfold ops/pick-transfer-target :at hpick)
-                  (l/exact (find-in-peers-satisfies state (:peers state) target hpick)))
+                  (l/if [hpos (< 0 (core/last-index (:log state)))]
+                    [(l/rw [(if-holds hpos)] :at hpick)
+                     (l/exact [(find-in-peers-satisfies state (:peers state) target hpick) hpos])]
+                    [(l/rw [(if-fails hpos)] :at hpick) (l/simp :at hpick)]))
               (by (l/intro hnl)
                   (l/unfold ops/pick-transfer-target)
-                  (l/simp [ops/can-transfer-leadership? hnl]))])]} )
+                  (l/if [hpos (< 0 (core/last-index (:log state)))]
+                    [(l/simp [hpos ops/can-transfer-leadership? hnl])]
+                    [(l/simp [hpos])]))
+              (by (l/intro hle)
+                  (l/unfold ops/pick-transfer-target)
+                  (l/have hnot (not (< 0 (core/last-index (:log state)))) :by [l/omega])
+                  (l/simp [hnot]))])]} )
+
+(l/defthm can-transfer-to-rejects-uncontacted-at-zero
+  "Specular D-9A fix: at `last-index <= 0`, `can-transfer-to?` rejects any peer that
+  has not answered in the leader's current-term `heard` set."
+  [[state RaftState] [heard raft.proof.model/Heard] [target :i32]]
+  (l/given [hzero (<= (core/last-index (:log state)) 0)
+            unheard (= (core/member? (:from heard) target) false)]
+    (= (ops/can-transfer-to? state heard target) false))
+  {:proof [(l/unfold ops/can-transfer-to?)
+           (l/have hnot (not (< 0 (core/last-index (:log state)))) :by [l/omega])
+           (l/simp [hnot unheard])]})
 
 (l/defthm graceful-handoff-terminates
   "A stopping node only continues its graceful handoff loop while still `:leader` AND strictly
@@ -271,6 +297,15 @@
   ops/pick-transfer-target
   {(filter (fn [p] (can-transfer-leadership? state p)) (:peers state)) (:peers state)}
   {:noticed-by [pick-transfer-target-is-always-eligible]})
+
+(l/defmutant can-transfer-to-picks-uncontacted-at-zero
+  "Ignoring `heard` at `last-index = 0` sends TimeoutNow to uncontacted term-0 peers (D-9A)."
+  ops/can-transfer-to?
+  {(or (> (core/last-index (:log state)) 0)
+       (and (= (:term heard) (:current-term state))
+            (core/member? (:from heard) target)))
+   true}
+  {:noticed-by [can-transfer-to-rejects-uncontacted-at-zero]})
 
 (l/defmutant graceful-handoff-ignores-timeout
   "Ignoring `max-grace-ms` would hang shutdown forever if peers are unreachable."

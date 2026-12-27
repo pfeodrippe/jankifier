@@ -230,7 +230,7 @@
     (l/unfold ns/real-events ns/real-state)
     (l/when [transfer (= (:kind step) :transfer)]
       [(l/rw [(if-holds transfer) (if-holds transfer)])
-       (l/if [can (= (ops/can-transfer-leadership? st (:peer step)) true)]
+       (l/if [can (= (ops/can-transfer-to? st (protocol/nobody-heard) (:peer step)) true)]
          [(l/rw [(if-holds can)])
           (l/refine [(sends-write-nothing st _ (fn [e e-in] ?_)) (goes-on-refl st)])
           (l/rw [(Iff/forward List/mem-singleton e-in)])]
@@ -252,14 +252,32 @@
     (l/when [starts (= (ns/starts-election? st step) true)]
       [(l/rw [(if-holds starts) (if-holds starts)]) (l/exact (step-goes-on st _))])
     (l/rw [(if-fails starts) (if-fails starts)])
+    (l/when [up (= (ns/steps-up? st step) true)]
+      [(l/rw [(if-holds up) (if-holds up)])
+       (l/have hi (< (:current-term st) (:term (:msg step)))
+         :by [(l/simp [ns/steps-up?] :at up) (l/exact (And/left (And/right (And/right (And/right (And/right up))))))])
+       (l/have goes (goes-on? st (core/step-down st (:term (:msg step))))
+         :by [(l/simp [goes-on? core/step-down]) l/omega])
+       (l/exact [(one-write-then-sends st _ _ _ goes (fn [e e-in] (by (l/simp :at e-in)))) goes])])
+    (l/rw [(if-fails up) (if-fails up)])
     (l/when [beside (= (ns/aside? st step) true)]
       [(l/rw [(if-holds beside) (if-holds beside)])
        (l/exact [(sends-write-nothing st _ (fn [e e-in] (And/left (ns/beside-is-quiet _ _ e e-in)))) (goes-on-refl st)])])
     (l/rw [(if-fails beside) (if-fails beside)])
     (l/when [ends (= (ns/gives-up? st step) true)]
       [(l/rw [(if-holds ends) (if-holds ends)])
-       (l/exact [(one-write-then-sends st _ _ _ (started-again-goes-on st) (fn [e e-in] (by (l/simp :at e-in))))
-                 (started-again-goes-on st)])])
+       (l/have goes (goes-on? st (protocol/step-down-live st))
+         :by [(l/simp [goes-on? protocol/step-down-live])])
+       (l/refine [(fn [e e-in persist] ?_) goes])
+       (l/unfold ns/give-up-events :at e-in)
+       (l/if [rem (= (protocol/should-step-down-removed? st) true)]
+         [(l/rw [(if-holds rem)] :at e-in)
+          (l/obtain (or in-s in-p) := (Iff/forward List/mem-append e-in))
+          [(l/have sd := (ns/append-sends-only-send (w/model-server st) st (:rooms step) e in-s))
+           (l/rw [persist] :at sd) (l/simp :at sd)]
+          [(l/rw [(Iff/forward List/mem-singleton in-p)]) (l/exact goes)]]
+         [(l/rw [(if-fails rem)] :at e-in)
+          (l/rw [(Iff/forward List/mem-singleton e-in)]) (l/exact goes)])])
     (l/rw [(if-fails ends) (if-fails ends)])
     (l/exact (step-goes-on st step))]})
 
@@ -752,6 +770,15 @@
       (l/exact [ms G lid L t ys near kept (by (l/rw [number]) (l/exact ok)) agree
                 (fn [y y-in leads] (by (l/have more := (leaders y y-in leads)) (l/have less := (at-least (:current-term (:disk y)))) l/omega))])]}))
 
+(l/deflemma member-acks-mem
+  "Every peer kept by `protocol/member-acks` is both in `acks` and in `peers`."
+  [[peers [:vec :i32]] [acks [:vec :i32]] [id :i32]]
+  (l/given [h (l/in? id (protocol/member-acks peers acks))]
+    (and (l/in? id acks) (l/in? id peers)))
+  {:proof [(l/simp [protocol/member-acks] :at h)
+           (l/obtain [h1 h2] := h)
+           (l/exact [h1 (Iff/forward (con/mem-iff peers id) h2)])]})
+
 (l/deflemma what-is-confirmed
   "A leader that confirms a read committed an entry of its term, reads at its commit index, and
   a majority of its members answered or is itself."
@@ -761,25 +788,32 @@
          (<= 1 (:commit-index st))
          (= (:term (core/entry-at (:log st) (:commit-index st))) (:current-term st))
          (= (:read-index (protocol/confirm-read-index st acks)) (:commit-index st))
-         (ms/majority-of? (:peers st) (core/distinct-votes (core/add-vote acks (:id st))))
-         (l/forall [id :in (core/distinct-votes (core/add-vote acks (:id st)))] (or (l/in? id acks) (= id (:id st)))))
+         (ms/majority-of? (:peers st) (core/distinct-votes (core/add-vote (protocol/member-acks (:peers st) acks) (:id st))))
+         (l/forall [id :in (core/distinct-votes (core/add-vote (protocol/member-acks (:peers st) acks) (:id st)))]
+           (or (l/in? id acks) (= id (:id st)))))
     {:proof
      [(l/unfold protocol/confirm-read-index :at [ok :goal])
       (l/if [all (and (= (protocol/read-index-ready? st) true)
                       (= (core/member? (:peers st) (:id st)) true)
-                      (= (protocol/all-members? (:peers st) acks) true)
-                      (= (core/majority? (:peers st) (core/add-vote acks (:id st))) true))]
+                      (= (core/majority? (:peers st) (core/add-vote (protocol/member-acks (:peers st) acks) (:id st))) true))]
         [(l/simp [all])
-         (l/obtain [ready itself theirs enough] := all)
+         (l/obtain [ready itself enough] := all)
          (l/simp [protocol/read-index-ready?] :at ready)
          (l/simp [core/majority?] :at enough)
-         (l/obtain [distinct among] := (con/distinct-votes-props (core/add-vote acks (:id st))))
-         (l/have who (l/forall [id :in (core/distinct-votes (core/add-vote acks (:id st)))] (or (l/in? id acks) (= id (:id st))))
-           := (fn [id id-in] (Iff/forward (con/add-vote-mem acks (:id st) id) (among id id-in))))
+         (l/obtain [distinct among] := (con/distinct-votes-props (core/add-vote (protocol/member-acks (:peers st) acks) (:id st))))
+         (l/have who-valid (l/forall [id :in (core/distinct-votes (core/add-vote (protocol/member-acks (:peers st) acks) (:id st)))]
+                             (or (l/in? id (protocol/member-acks (:peers st) acks)) (= id (:id st))))
+           := (fn [id id-in] (Iff/forward (con/add-vote-mem (protocol/member-acks (:peers st) acks) (:id st) id) (among id id-in))))
+         (l/have who (l/forall [id :in (core/distinct-votes (core/add-vote (protocol/member-acks (:peers st) acks) (:id st)))]
+                       (or (l/in? id acks) (= id (:id st))))
+           := (fn [id id-in]
+                (by (l/rcases (who-valid id id-in) [answered same])
+                    [(l/left) (l/exact (And/left (member-acks-mem (:peers st) acks id answered)))]
+                    [(l/right) (l/exact same)])))
          (l/obtain [leads some its] := ready)
          (l/refine [leads some its [distinct (fn [id id-in] ?_) enough] who])
-         (l/rcases (who id id-in) [answered same])
-         [(l/exact (con/all-members-mem (:peers st) acks theirs id answered))]
+         (l/rcases (who-valid id id-in) [answered same])
+         [(l/exact (And/right (member-acks-mem (:peers st) acks id answered)))]
          [(l/rw [same]) (l/exact (Iff/forward (con/mem-iff (:peers st) (:id st)) itself))]]
         [(l/simp [all] :at ok)])]}))
 

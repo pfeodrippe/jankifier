@@ -9,6 +9,7 @@
             [db.lease :as lease]
             [db.proof.rows :as pr :refer [Row]]
             [db.ranges :as ranges]
+            [db.rows :as rows]
             [db.tuple :as tuple]
             [db.watch :as watch]
             [jank2lean :as l :refer [<- by ?_]]
@@ -17,6 +18,7 @@
             [lean.core :as lean]
             [lean.int :as Int]
             [lean.list :as List]
+            [lean.or :as Or]
             [lean.string :as String]
             [raft.bin :as bin]
             [raft.proof.bytes :as bytes]))
@@ -93,7 +95,9 @@
 (l/defschema db.lease/magic [] :string)
 (l/defschema db.lease/header-len [] :i64)
 (l/defschema db.lease/grant-expiry [[current-version :i64] [ttl-versions :i64]] :i64)
+(l/defschema db.lease/grant-expiry-for-tx [[read-version :i64] [ttl-versions :i64]] :i64)
 (l/defschema db.lease/renew-expiry [[old-expiry :i64] [current-version :i64] [ttl-versions :i64]] :i64)
+(l/defschema db.lease/renew-expiry-for-tx [[old-expiry :i64] [read-version :i64] [ttl-versions :i64]] :i64)
 (l/defschema db.lease/expired? [[expires-at :i64] [version :i64]] :bool)
 (l/defschema db.lease/alive? [[expires-at :i64] [version :i64]] :bool)
 (l/defschema db.lease/encode-leased [[expires-at :i64] [value :string]] :string)
@@ -201,6 +205,31 @@
   {(max (max 1 min-kept) requested-retention) requested-retention}
   {:noticed-by [client-gc-respects-retention-window]})
 
+(l/defthm lease-tx-grant-and-renew-alive-at-commit
+  "Specular D-7: a lease granted or renewed inside a transaction reading at `read-v`
+  (which commits at `>= read-v + 1`) is ALWAYS strictly alive at its minimum commit
+  version `(inc read-v)` even when `ttl = 1`, and renewals never shorten `old-exp`."
+  [[read-v :i64] [ttl :i64] [old-exp :i64]]
+  (l/given [fits (<= (+' read-v (+' 1 (max 1 ttl))) 9223372036854775807)
+            fits-inc (< read-v 9223372036854775807)]
+    (and (= (lease/alive? (lease/grant-expiry-for-tx read-v ttl) (inc read-v)) true)
+         (= (lease/alive? (lease/renew-expiry-for-tx old-exp read-v ttl) (inc read-v)) true)
+         (<= old-exp (lease/renew-expiry-for-tx old-exp read-v ttl))))
+  {:proof [(l/refine
+             [(by (l/simp [lease/alive? lease/grant-expiry-for-tx lease/grant-expiry l/add-of-fits])
+                  l/grind)
+              (by (l/simp [lease/alive? lease/renew-expiry-for-tx lease/renew-expiry l/add-of-fits])
+                  l/grind)
+              (by (l/simp [lease/renew-expiry-for-tx lease/renew-expiry])
+                  l/omega)])]})
+
+(l/defmutant lease-tx-anchored-to-read-version
+  "Anchoring lease expiry to `read-version` instead of `(inc read-version)` makes `ttl = 1`
+  dead on arrival at the commit version (Specular D-7)."
+  lease/grant-expiry-for-tx
+  {(inc read-version) read-version}
+  {:noticed-by [lease-tx-grant-and-renew-alive-at-commit]})
+
 ;; ---------------------------------------------------------------------------
 ;; D.3 Resumable prefix changefeeds / watches (`db.watch`)
 ;; ---------------------------------------------------------------------------
@@ -225,6 +254,8 @@
 (l/defschema db.watch/insert-event-sorted [[sorted [:vec WatchEvent]] [ev WatchEvent]] [:vec WatchEvent])
 (l/defschema db.watch/sort-events [[events [:vec WatchEvent]]] [:vec WatchEvent])
 (l/defschema db.watch/max-version-of [[events [:vec WatchEvent]] [fallback :i64]] :i64)
+(l/defschema db.watch/take-whole-versions [[ordered [:vec WatchEvent]] [cap :i64]] [:vec WatchEvent])
+(l/defschema db.watch/version-too-old? [[from-version :i64] [oldest :i64]] :bool)
 (l/defschema db.watch/changes-since
   [[rows [:vec Row]] [from-version :i64] [prefix :string] [limit :i64]]
   WatchResult)
@@ -277,13 +308,120 @@
                            (insert-event-preserves-pred acc e from-v (by l/omega) prefix all-a (all-e e List/first-is-in))
                            (fn [y hy] (all-e y (List/in-rest _ hy)))))])]} )
 
+(l/deflean list-length-pos-of-mem "List.length_pos_of_mem")
+(l/deflean string-length-to-list "String.length_toList")
+(l/defschema db.rows/deleted-by? [[row Row] [oldest :i64]] :bool)
+
+(l/deflemma take-whole-versions-subset
+  "Every event returned by `take-whole-versions` comes from `ordered`."
+  [[ordered [:vec WatchEvent]] [cap :i64] [ev WatchEvent]]
+  (l/given [in-page (l/in? ev (watch/take-whole-versions ordered cap))]
+    (l/in? ev ordered))
+  {:proof [(l/unfold watch/take-whole-versions :at in-page)
+           (l/split :at in-page)
+           [(l/exact in-page)]
+           [(l/dsimp :at in-page)
+            (l/split :at in-page)
+            [(l/simp :at in-page) (l/exact (And/left in-page))]
+            [(l/simp :at in-page) (l/exact (And/left in-page))]]]})
+
+(l/deflemma max-version-ge-member
+  "Every event in `events` has `:version <= (max-version-of events fallback)`."
+  [[events [:vec WatchEvent]] [fb-box [:pair :i64 :bool]] [ev WatchEvent]]
+  (l/given [in-evs (l/in? ev events)]
+    (<= (:version ev) (watch/max-version-of events (first fb-box))))
+  {:proof [(l/induction events :generalizing [fb-box] :ih ih
+             [] [(l/simp :at in-evs)]
+             [e & more]
+             [(l/simp [watch/max-version-of])
+              (l/simp :at in-evs)
+              (l/rcases in-evs [heq hin])
+              [(l/rw [heq])
+               (l/have h1 := (max-version-ge-fallback more [(max (first fb-box) (:version e)) true]))
+               (l/simp [watch/max-version-of] :at h1)
+               l/omega]
+              [(l/have h2 := (ih [(max (first fb-box) (:version e)) true] hin))
+               (l/simp [watch/max-version-of] :at h2)
+               (l/exact h2)]])]})
+
+(l/defthm watch-take-whole-versions-never-splits-a-version
+  "Specular D-4 (relational cursor-continuation completeness): for EVERY event list `ordered`
+  and positive `cap`, let `page = (take-whole-versions ordered cap)`.
+  1. NO SPLIT VERSIONS: if `a ∈ page` and `b ∈ ordered` with `(:version b) <= (:version a)`,
+     then `b ∈ page` (so resuming from `:next-version = (max-version-of page from-v)` NEVER
+     drops any sibling key written in the same or earlier version!).
+  2. PROGRESS: if `ordered` is non-empty, `page` is non-empty."
+  [[ordered [:vec WatchEvent]] [cap :i64]]
+  (l/given [pos-cap (<= 1 cap)]
+    (l/let [page (watch/take-whole-versions ordered cap)]
+      (and (l/forall [a :in page b :in ordered]
+             (l/=> (<= (:version b) (:version a))
+                   (l/in? b page)))
+           (l/=> (< 0 (count ordered))
+                 (< 0 (count page))))))
+  {:proof [(l/intro page)
+           (l/unfold page watch/take-whole-versions)
+           (l/split)
+           [(l/refine [(by (l/intro _ _ b hb _) (l/exact hb))
+                       (by (l/intro h) (l/exact h))])]
+           [(l/rename hnotfits)
+            (l/have cut-in (l/in? (nth ordered (l/nat (-' cap 1))) ordered)
+              :by [(l/rw [List/nth-by-lookup (List/lookup-inside (by l/omega))]) (l/simp)])
+            l/dsimp
+            (l/split)
+            [(l/rename has-before)
+             (l/refine [(by (l/intro a ha b hb hle)
+                            (l/simp :at ha)
+                            (l/simp)
+                            (l/exact [hb (by l/omega)]))
+                        (by (l/intro _) l/omega)])]
+            [(l/rename no-before)
+             (l/have no-lt (l/forall [x :in ordered] (<= (:version (nth ordered (l/nat (-' cap 1)))) (:version x)))
+               :by [(l/intro x hx)
+                    (l/if [hlt (< (:version x) (:version (nth ordered (l/nat (-' cap 1)))))]
+                      [(l/have in-f (l/in? x (filterv (fn [ev] (< (:version ev) (:version (nth ordered (l/nat (-' cap 1)))))) ordered))
+                         :by [(l/simp) (l/simp :at hlt) (l/exact [hx hlt])])
+                       (l/have hpos (< 0 (count (filterv (fn [ev] (< (:version ev) (:version (nth ordered (l/nat (-' cap 1)))))) ordered)))
+                         :by [(l/exact (list-length-pos-of-mem in-f))])
+                       (l/exact (lean/absurd hpos no-before))]
+                      [l/omega])])
+             (l/refine [(by (l/intro a ha b hb hle)
+                            (l/simp :at ha)
+                            (l/have hge := (no-lt b hb))
+                            (l/simp :at hge)
+                            (l/simp)
+                            (l/exact [hb (by l/omega)]))
+                        (by (l/intro _)
+                            (l/have in-eq (l/in? (nth ordered (l/nat (-' cap 1)))
+                                                 (filterv (fn [ev] (= (:version ev) (:version (nth ordered (l/nat (-' cap 1)))))) ordered))
+                              :by [(l/simp) (l/simp :at cut-in) (l/exact cut-in)])
+                            (l/exact (list-length-pos-of-mem in-eq)))])]]]})
+
+(l/defthm watch-version-too-old-matches-tombstone-gc
+  "Specular D-5: `watch/version-too-old?` rejects EVERY `from-version < oldest` (when `oldest > 0`),
+  specifically including `from-version = oldest - 1` where `rows/deleted-by?` already garbage-collects
+  tombstones at `version = oldest`, and accepts every `from-version >= oldest`."
+  [[from-v :i64] [oldest :i64] [key :string]]
+  (and (l/=> (and (< 0 oldest) (< from-v oldest))
+             (= (watch/version-too-old? from-v oldest) true))
+       (l/=> (or (<= oldest 0) (<= oldest from-v))
+             (= (watch/version-too-old? from-v oldest) false))
+       (l/=> (< 0 oldest)
+             (and (= (rows/deleted-by? {:key key :version oldest :value ""} oldest) true)
+                  (= (watch/version-too-old? (-' oldest 1) oldest) true))))
+  {:proof [(l/refine
+             [(by (l/intro [h1 h2]) (l/simp [watch/version-too-old? h1 h2]))
+              (by (l/intro h) (l/simp [watch/version-too-old?]) l/omega)
+              (by (l/intro hpos)
+                  (l/simp [rows/deleted-by? watch/version-too-old?])
+                  l/omega)])]})
+
 (l/defthm watch-changes-since-sound
   "Every event returned by `watch/changes-since` has `:version > from-version`, matches `prefix`,
-  respects `count <= max(1, limit)`, and advances `:next-version >= from-version`."
+  advances `:next-version >= from-version`, and NEVER splits an atomic multi-key version."
   [[rows [:vec Row]] [from-v :i64] [prefix :string] [limit :i64]]
   (l/let [res (watch/changes-since rows from-v prefix limit)]
-    (and (<= (l/int (count (:events res))) (max 1 limit))
-         (<= from-v (:next-version res))
+    (and (<= from-v (:next-version res))
          (l/forall [ev :in (:events res)]
            (and (< from-v (:version ev))
                 (= (watch/starts-with-prefix? (:key ev) prefix) true)))))
@@ -300,12 +438,28 @@
                   (l/simp [watch/row->event hmatch])])
            (l/have sorted-ok := (sort-events-preserves-pred _ [] from-v (by l/omega) prefix (fn [_ h] (by (l/simp :at h))) matched-ok))
            (l/refine
-             [(by (l/simp [res watch/changes-since]) l/omega)
-              (by (l/simp [res watch/changes-since])
+             [(by (l/simp [res watch/changes-since])
                   (l/exact (max-version-ge-fallback _ [from-v true])))
               (by (l/intro ev hev)
                   (l/simp [res watch/changes-since watch/sort-events] :at hev)
-                  (l/exact (sorted-ok ev (List/mem-of-mem-take hev))))])]} )
+                  (l/exact (sorted-ok ev (take-whole-versions-subset _ (max 1 limit) (by l/omega) ev hev))))])]} )
+
+(l/defmutant watch-splits-version-at-limit
+  "Slicing blindly with `(vec (take cap ordered))` splits multi-key transactions and drops keys on resume (Specular D-4)."
+  watch/take-whole-versions
+  {(let [cut-v (:version (nth ordered (-' cap 1)))
+         before-cut (filterv (fn [ev] (< (:version ev) cut-v)) ordered)]
+     (if (pos? (count before-cut))
+       before-cut
+       (filterv (fn [ev] (= (:version ev) cut-v)) ordered)))
+   (vec (take cap ordered))}
+  {:noticed-by [watch-take-whole-versions-never-splits-a-version]})
+
+(l/defmutant watch-too-old-off-by-one
+  "Using `(< from-version (dec oldest))` silently drops tombstones GC'd at `version == oldest` (Specular D-5)."
+  watch/version-too-old?
+  {(< from-version oldest) (< from-version (dec oldest))}
+  {:noticed-by [watch-version-too-old-matches-tombstone-gc]})
 
 (l/defmutant watch-includes-from-version
   "Using `>=` instead of `>` in `matching-row?` re-emits the cursor version endlessly."
@@ -465,3 +619,78 @@
   http-kv/kv-route-kind
   {(and (= method "DELETE") (= path "/kv")) false}
   {:noticed-by [http-kv-router-is-sound]})
+
+;; ---------------------------------------------------------------------------
+;; Specular D-3 & D-8b: HTTP boot-scoped client IDs & complete Content-Length framing
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model HttpFrame
+  [[:status :keyword]
+   [:head :string]
+   [:body :string]])
+
+(l/defschema db.http-kv/max-http-body-bytes [] :i64)
+(l/defschema db.http-kv/http-boot-prefix [[boot-id :string]] :string)
+(l/defschema db.http-kv/frame-http-body [[buf :string] [head :string] [body-start :i64] [cl :i64]] HttpFrame)
+
+(l/defthm http-boot-prefix-separates-restarts
+  "Specular D-3: distinct startup `:http-boot` tokens always yield distinct HTTP client-id
+  prefixes, preventing post-restart sequence reset from colliding with persisted `c<client>` rows."
+  [[b1 :string] [b2 :string]]
+  (l/=> (not= b1 b2)
+        (not= (http-kv/http-boot-prefix b1) (http-kv/http-boot-prefix b2)))
+  {:proof [(l/intro hne heq)
+           (l/simp [http-kv/http-boot-prefix] :at heq)
+           (l/exact (hne heq))]})
+
+(l/defthm http-kv-frame-body-never-dispatches-partial
+  "Specular D-8b: `http-kv/frame-http-body` NEVER dispatches an incomplete TCP body as
+  `:complete` (preventing split-packet POSTs from becoming empty-body DELETEs or truncated writes):
+  - negative `cl` -> `:bad-request`
+  - `cl > max-http-body-bytes` -> `:too-large`
+  - fewer than `cl` buffered body bytes -> `:incomplete`
+  - at least `cl` buffered body bytes (within bounds) -> `:complete` with exact length `cl`."
+  [[buf :string] [head :string] [body-start :i64] [cl :i64]]
+  (l/given [nonneg-start (<= 0 body-start)
+            start-in (<= body-start (l/int (count buf)))]
+    (and (l/=> (< cl 0)
+               (= (:status (http-kv/frame-http-body buf head body-start cl)) :bad-request))
+         (l/=> (< (http-kv/max-http-body-bytes) cl)
+               (= (:status (http-kv/frame-http-body buf head body-start cl)) :too-large))
+         (l/=> (and (<= 0 cl) (<= cl (http-kv/max-http-body-bytes))
+                    (< (-' (l/int (count buf)) body-start) cl))
+               (= (:status (http-kv/frame-http-body buf head body-start cl)) :incomplete))
+         (l/=> (and (<= 0 cl) (<= cl (http-kv/max-http-body-bytes))
+                    (<= cl (-' (l/int (count buf)) body-start)))
+               (and (= (:status (http-kv/frame-http-body buf head body-start cl)) :complete)
+                    (= (l/int (count (:body (http-kv/frame-http-body buf head body-start cl)))) cl)))))
+  {:proof [(l/refine
+             [(by (l/intro hneg) (l/simp [http-kv/frame-http-body hneg]))
+              (by (l/intro hbig)
+                  (l/simp [http-kv/max-http-body-bytes] :at hbig)
+                  (l/have hnotneg (not (< cl 0)) :by [l/omega])
+                  (l/simp [http-kv/frame-http-body http-kv/max-http-body-bytes hnotneg hbig]))
+              (by (l/intro [h1 h2 h3])
+                  (l/simp [http-kv/max-http-body-bytes] :at h2)
+                  (l/have hnotneg (not (< cl 0)) :by [l/omega])
+                  (l/have hnotbig (not (< 921600 cl)) :by [l/omega])
+                  (l/simp [http-kv/frame-http-body http-kv/max-http-body-bytes hnotneg hnotbig h3]))
+              (by (l/intro [h1 h2 h3])
+                  (l/simp [http-kv/max-http-body-bytes] :at h2)
+                  (l/have hnotneg (not (< cl 0)) :by [l/omega])
+                  (l/have hnotbig (not (< 921600 cl)) :by [l/omega])
+                  (l/have hnotinc (not (< (-' (l/int (count buf)) body-start) cl)) :by [l/omega])
+                  (l/simp [http-kv/frame-http-body http-kv/max-http-body-bytes hnotneg hnotbig hnotinc subs string-length-to-list])
+                  l/omega)])]})
+
+(l/defmutant http-boot-prefix-ignores-boot-id
+  "Omitting `boot-id` causes post-restart HTTP writes to collide with prior `c<client>` rows (D-3)."
+  http-kv/http-boot-prefix
+  {(str "http-" boot-id "-") "http-"}
+  {:noticed-by [http-boot-prefix-separates-restarts]})
+
+(l/defmutant http-kv-dispatches-partial-body
+  "Skipping the buffered body-length check dispatches truncated/empty split TCP packets (D-8b)."
+  http-kv/frame-http-body
+  {(< (-' (count buf) body-start) cl) false}
+  {:noticed-by [http-kv-frame-body-never-dispatches-partial]})

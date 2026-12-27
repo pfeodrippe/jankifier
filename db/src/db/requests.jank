@@ -19,7 +19,8 @@
 
   A reply has :ok true, or false with an :error. After :unknown nobody knows whether the
   transaction is in the log: the client asks again, with the same request number."
-  (:require [db.copy :as copy]
+  (:require [clojure.string :as str]
+            [db.copy :as copy]
             [db.engine :as engine]
             [db.ranges :as ranges]
             [db.txn :as txn]
@@ -151,7 +152,7 @@
       (not (int? from-version)) (failed :bad-request)
       (and (some? prefix) (not (string? prefix))) (failed :bad-request)
       (and (some? limit) (or (not (int? limit)) (<= limit 0))) (failed :bad-request)
-      (and (pos? oldest) (< from-version (dec oldest))) (failed :too-old)
+      (watch/version-too-old? from-version oldest) (failed :too-old)
       (> from-version (engine/applied engine)) (failed :too-new)
       :else (assoc (watch/watch! engine from-version (or prefix "") limit) :ok true))))
 
@@ -264,23 +265,54 @@
                 (swap! (:new (:requests node)) conj {:fd fd :txn txn})
                 nil))))
 
+(defn apply-node-addr-cmd
+  "Specular D-2a fix: Raft state-machine reducer persisting `{:sys :node-addr}` entries inside
+  Raft's `:snapshot-store`, so dynamic peer addresses survive log compaction, process restarts,
+  and `InstallSnapshot` replication while keeping `db.engine` purely user/client rows."
+  [contents command]
+  (let [m (or contents {})]
+    (if (and (map? command)
+             (= (:sys command) :node-addr)
+             (int? (:id command))
+             (>= (:id command) 1)
+             (valid-node-addr? (:addr command)))
+      (assoc m (:id command) (:addr command))
+      m)))
+
+(defn node-addr-committed?
+  "Whether `id`'s `addr` is already durably committed in Raft's committed address store
+  (Specular D-2b fix: never satisfied by volatile `:live-nodes` alone)."
+  [committed-addrs id addr]
+  (and (map? committed-addrs)
+       (= (get committed-addrs id) addr)))
+
 (defn log-new!
   "Write all new transactions into the log, as many at once as one write takes. Each waits for
-  its place in it."
+  its place in it. Specular D-8a fix: checks `server/submit-batch!` return value so stepping
+  down mid-tick never inserts phantom `:commits` waits."
   [node]
   (let [{:keys [server requests]} node
         new (deref (:new requests))
-        next (inc (core/last-index (:log (deref (:state server)))))
         deadline (+' ((:clock server)) (patience))]
     (when (seq new)
       (reset! (:new requests) [])
-      (doseq [batch (cluster/batches (mapv :txn new))]
-        (server/submit-batch! server batch))
-      (swap! (:commits requests) into
-             (map-indexed (fn [i {:keys [fd txn]}]
-                            {:fd fd :client (:client txn) :request (:request txn)
-                             :index (+' next i) :deadline deadline})
-                          new)))
+      (let [items (vec new)]
+        (loop [rest-items items]
+          (when (seq rest-items)
+            (let [batch-txns (first (cluster/batches (mapv :txn rest-items)))
+                  n (count batch-txns)
+                  batch-items (subvec rest-items 0 n)
+                  next-idx (inc (core/last-index (:log (deref (:state server)))))]
+              (if (server/submit-batch! server batch-txns)
+                (swap! (:commits requests) into
+                       (map-indexed (fn [i {:keys [fd txn]}]
+                                      {:fd fd :client (:client txn) :request (:request txn)
+                                       :index (+' next-idx i) :deadline deadline})
+                                    batch-items))
+                (doseq [{:keys [fd]} batch-items]
+                  (when (>= fd 0)
+                    (links/post! (:req/links requests) fd (bin/encode-frame (not-leader node))))))
+              (recur (subvec rest-items n)))))))
     nil))
 
 (defn commit-reply
@@ -304,9 +336,9 @@
     (failed :not-yet)))
 
 (defn has-all-rows?
-  "Whether this node has all database rows up to its Raft snapshot (not behind)."
+  "Whether this node has durably flushed all database rows up to its Raft snapshot (not behind)."
   [state engine]
-  (>= (engine/applied engine) (:snapshot-index state)))
+  (>= (engine/flushed engine) (:snapshot-index state)))
 
 (defn peer-has-rows?
   "Whether peer `id` has reported having all database rows up to `state`'s snapshot."
@@ -318,15 +350,16 @@
   then the reply is :not-yet. Optional `addr` (`[host peer-port client-port]`) registers the
   new node dynamically across all peers without restarting existing nodes."
   ([node id] (add-node! node id nil))
-  ([{:keys [server peer-applied] :raft.io/keys [observer] :as node} id addr]
-   (let [state (deref (:state server))
-         had-addr (some? (lookup-node node id))]
+  ([{:keys [server peer-applied engine] :raft.io/keys [observer] :as node} id addr]
+   (let [state (deref (:state server))]
      (when (and (some? addr) (valid-node-addr? addr) (leader? node))
        (register-node-addr! node id addr)
        (doseq [p (concat (:peers state) (deref (:learners server)))]
          (when (not= p (:id server))
-           (server/send! server p {:type :app :say :node-addr :id id :addr addr})))
-       (when-not had-addr
+           (server/send! server p {:type :app :say :node-addr :term (:current-term state) :id id :addr addr})))
+       ;; Specular D-2b fix: gate Raft replication on whether the address is COMMITTED in
+       ;; Raft's state machine (not volatile `live-nodes`), so stale-leader gossip cannot suppress it.
+       (when-not (node-addr-committed? (server/contents server) id addr)
          (server/submit! server {:sys :node-addr :id id :addr addr})))
      (cond
        (not (leader? node)) (not-leader node)

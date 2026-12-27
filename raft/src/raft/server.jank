@@ -93,7 +93,7 @@
   [server msg]
   (let [peer (:from msg)
         asked (get (deref (:asked server)) peer)]
-    (swap! (:heard server) protocol/heard-from peer (:term msg))
+    (swap! (:heard server) protocol/heard-from peer (:term msg) (get msg :round 0))
     (when (and (some? asked)
                (or (not (:success msg)) (>= (:match-index msg) (:up-to asked))))
       (swap! (:asked server) dissoc peer))
@@ -102,7 +102,8 @@
 (defn send-entries!
   "Send `peer` what comes next for it of the log of the leader `s`."
   [server s peer]
-  (let [msg (cluster/replicate-msg s peer (room server peer))]
+  (let [msg (assoc (cluster/replicate-msg s peer (room server peer))
+                   :round (:round (deref (:heard server))))]
     (note-asked! server peer msg)
     (send! server peer msg)))
 
@@ -158,14 +159,19 @@
   (let [s (deref (:state server))]
     (when (core/member? (:peers s) (:id s))
       (swap! (:state server) core/start-election)
+      (reset! (:pre-vote server) (protocol/empty-pre-vote))
       (reset! (:election-deadline server) (+' now (:election-timeout server)))
       (persist! server)
-      (if (= (:role (deref (:state server))) :leader)
-        (broadcast-append! server)
-        (broadcast-vote! server))))
+      (let [s2 (deref (:state server))]
+        (if (= (:role s2) :leader)
+          (do
+            (swap! (:heard server) (fn [h] (protocol/listen s2 h now (:election-timeout server))))
+            (broadcast-append! server))
+          (broadcast-vote! server)))))
   nil)
 
 (defn reset-deadline! [server]
+  (reset! (:pre-vote server) (protocol/empty-pre-vote))
   (reset! (:election-deadline server)
           (+' ((:clock server)) (:election-timeout server))))
 
@@ -198,6 +204,8 @@
         (reset! state s)
         (persist! server)
         (when (became-leader? (:role old) (:role s))
+          (reset! (:pre-vote server) (protocol/empty-pre-vote))
+          (swap! (:heard server) (fn [h] (protocol/listen s h ((:clock server)) (:election-timeout server))))
           (broadcast-append! server)))
 
       :append-entries
@@ -207,7 +215,7 @@
         (when (should-reset-deadline? (:current-term old) (:term msg))
           (reset-deadline! server))
         (persist! server)
-        (send! server (:from msg) (:reply r)))
+        (send! server (:from msg) (assoc (:reply r) :round (get msg :round 0))))
 
       :append-entries-response
       (let [old (deref state)
@@ -226,7 +234,7 @@
         (when (should-reset-deadline? (:current-term old) (:term msg))
           (reset-deadline! server))
         (persist! server)
-        (send! server (:from msg) (:reply r)))
+        (send! server (:from msg) (assoc (:reply r) :round (get msg :round 0))))
 
       nil)
     nil))
@@ -284,10 +292,10 @@
     nil))
 
 (defn step-aside!
-  "Lead no longer: go on like a node that starts again, with the same term and log, and wait
-  for another leader."
+  "Lead no longer: step down to follower preserving live `:commit-index`, term,
+  and log (Specular D-3 & D-7 fix)."
   [server]
-  (swap! (:state server) core/restarted)
+  (swap! (:state server) protocol/step-down-live)
   (reset-deadline! server)
   (persist! server))
 
@@ -308,8 +316,13 @@
   [server]
   (let [state (deref (:state server))
         now ((:clock server))]
-    (if (and (alive? server) (protocol/cut-off? state (deref (:heard server)) now))
-      (step-aside! server)
+    (if (and (alive? server)
+             (or (protocol/cut-off? state (deref (:heard server)) now)
+                 (protocol/should-step-down-removed? state)))
+      (do
+        (when (protocol/should-step-down-removed? state)
+          (broadcast-append! server))
+        (step-aside! server))
       (do
         (swap! (:heard server) (fn [heard] (protocol/listen state heard now (:election-timeout server))))
         (heartbeat-or-election! server)))))
@@ -329,12 +342,21 @@
     (answer-pre-vote! server msg)
 
     :pre-vote-response
-    (let [s (deref (:state server))
-          pv (protocol/record-pre-vote s (deref (:pre-vote server)) msg)]
-      (reset! (:pre-vote server) pv)
-      (when (protocol/pre-vote-won? s pv)
-        (reset! (:pre-vote server) (protocol/empty-pre-vote))
-        (start-election! server ((:clock server)))))
+    (let [s (deref (:state server))]
+      (if (and (not= (:role s) :leader)
+               (not (:granted msg))
+               (> (:term msg) (:current-term s))
+               (not (hears-leader? server)))
+        (let [s2 (protocol/step-up-from-pre-vote-reject s msg)]
+          (reset! (:state server) s2)
+          (reset! (:pre-vote server) (protocol/empty-pre-vote))
+          (persist! server))
+        (let [pv (protocol/record-pre-vote s (deref (:pre-vote server)) msg)]
+          (reset! (:pre-vote server) pv)
+          (when (and (not (hears-leader? server))
+                     (protocol/pre-vote-won? s pv))
+            (reset! (:pre-vote server) (protocol/empty-pre-vote))
+            (start-election! server ((:clock server)))))))
 
     :timeout-now
     (let [old (deref (:state server))]
@@ -344,7 +366,9 @@
           (reset-deadline! server)
           (persist! server)
           (if (= (:role s2) :leader)
-            (broadcast-append! server)
+            (do
+              (swap! (:heard server) (fn [h] (protocol/listen s2 h ((:clock server)) (:election-timeout server))))
+              (broadcast-append! server))
             (broadcast-vote! server)))))
 
     (handle! server msg))
@@ -421,6 +445,8 @@
     (if (core/can-add-peer? s peer)
       (do
         (reset! (:state server) (core/append-add-peer s peer))
+        (when (:learners server)
+          (swap! (:learners server) ops/remove-learner peer))
         (persist! server)
         (broadcast-append! server)
         true)
@@ -431,6 +457,8 @@
     (if (core/can-remove-peer? s peer)
       (do
         (reset! (:state server) (core/append-remove-peer s peer))
+        (when (:learners server)
+          (swap! (:learners server) ops/remove-learner peer))
         (persist! server)
         (broadcast-append! server)
         true)
@@ -446,8 +474,9 @@
   (protocol/confirm-read-index (deref (:state server)) acks))
 
 (defn transfer-leadership! [server target]
-  (let [s (deref (:state server))]
-    (if (and (alive? server) (ops/can-transfer-leadership? s target))
+  (let [s (deref (:state server))
+        heard (deref (:heard server))]
+    (if (and (alive? server) (ops/can-transfer-to? s heard target))
       (do
         (metrics/inc-counter! (:metrics server) :transfers-started)
         (send! server target (ops/timeout-now-msg s target))

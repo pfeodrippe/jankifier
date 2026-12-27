@@ -13,6 +13,7 @@
             [db.node :as node]
             [db.proof.reading :as pg :refer [Engine State]]
             [db.requests :as requests]
+            [db.txn :as txn]
             [jank2lean :as l :refer [<- by ?_]]
             [lean.and :as And]
             [lean.core :as lean :refer [Int]]
@@ -167,31 +168,78 @@
 
 (l/defthm behind-node-cannot-be-promoted-or-remove-peers
   "No learner behind `:snapshot-index` passes `peer-has-rows?` (so `add-node!` never promotes
-  it and `hand-over!` never transfers leadership to it); no leader behind `:snapshot-index`
-  passes `has-all-rows?` (so `remove-node!` never removes any peer while behind); and
-  `node/has-rows-up-to` reports only `flushed` while behind."
+  it and `hand-over!` never transfers leadership to it); no leader whose durable `flushed`
+  version is behind `:snapshot-index` passes `has-all-rows?` (so `remove-node!` never removes
+  any peer while behind or before rows are durable); and `node/has-rows-up-to` ALWAYS reports
+  durable `flushed` (never volatile `applied`, Specular D-1)."
   [[w :world] [state BeginRaftState] [engine Engine] [peer-applied [:map :i32 :i64]] [id :i32]]
   (and (l/=> (< (get peer-applied id 0) (:snapshot-index state))
              (= (requests/peer-has-rows? state peer-applied id) false))
        (l/=> (<= (:snapshot-index state) (get peer-applied id 0))
              (= (requests/peer-has-rows? state peer-applied id) true))
-       (l/=> (< (l/result w (engine/applied engine)) (:snapshot-index state))
-             (and (= (l/result w (requests/has-all-rows? state engine)) false)
-                  (= (l/result w (node/has-rows-up-to state engine))
-                     (l/result w (engine/flushed engine)))))
-       (l/=> (<= (:snapshot-index state) (l/result w (engine/applied engine)))
-             (and (= (l/result w (requests/has-all-rows? state engine)) true)
-                  (= (l/result w (node/has-rows-up-to state engine))
-                     (l/result w (engine/applied engine))))))
+       (= (l/result w (node/has-rows-up-to state engine))
+          (l/result w (engine/flushed engine)))
+       (l/=> (< (l/result w (engine/flushed engine)) (:snapshot-index state))
+             (= (l/result w (requests/has-all-rows? state engine)) false))
+       (l/=> (<= (:snapshot-index state) (l/result w (engine/flushed engine)))
+             (= (l/result w (requests/has-all-rows? state engine)) true)))
   {:proof [(l/refine
              [(by (l/intro hlt) (l/simp [requests/peer-has-rows?]) l/omega)
               (by (l/intro hge) (l/simp [requests/peer-has-rows?]) l/omega)
+              (by (l/simp [node/has-rows-up-to]))
               (by (l/intro hlt)
-                  (l/simp [requests/has-all-rows? node/has-rows-up-to engine/applied engine/flushed] :at *)
+                  (l/simp [requests/has-all-rows? engine/flushed] :at *)
                   l/grind)
               (by (l/intro hge)
-                  (l/simp [requests/has-all-rows? node/has-rows-up-to engine/applied engine/flushed] :at *)
+                  (l/simp [requests/has-all-rows? engine/flushed] :at *)
                   l/grind)])]})
+
+(l/defmutant has-rows-up-to-reports-volatile-applied
+  "Reporting volatile in-memory `applied` instead of durable `flushed` lets a crashed learner
+  lose un-flushed rows and still get promoted (Specular D-1)."
+  node/has-rows-up-to
+  {(engine/flushed engine) (engine/applied engine)}
+  {:noticed-by [behind-node-cannot-be-promoted-or-remove-peers]})
+
+(l/defmutant has-all-rows-uses-volatile-applied
+  "Checking volatile in-memory `applied` instead of durable `flushed` in `has-all-rows?` lets
+  a leader remove the last peer holding pre-snapshot rows before its own copy is durable."
+  requests/has-all-rows?
+  {(engine/flushed engine) (engine/applied engine)}
+  {:noticed-by [behind-node-cannot-be-promoted-or-remove-peers]})
+
+(l/defstruct-model RecordAppliedMsg
+  [[:type :keyword]
+   [:say :keyword]
+   [:from :i32]
+   [:version :i64]])
+
+(l/defschema node/record-applied! [[peer-applied [:atom [:map :i32 :i64]]] [msg RecordAppliedMsg]] :nil)
+
+(l/defthm record-applied-overwrites-stale-high-watermark
+  "Specular D-1: `node/record-applied!` overwrites `peer-applied` with the peer's freshly
+  reported durable `version` instead of latching `(max old new)`, so a restarted peer
+  reporting a lower post-crash version immediately clears its stale pre-crash high-water mark."
+  [[w :world] [peer-applied [:atom [:map :i32 :i64]]] [msg RecordAppliedMsg]]
+  (l/given [live (l/in-world? w peer-applied)
+            is-app (= (:type msg) :app)
+            is-applied (= (:say msg) :applied)
+            nonneg (<= 0 (:version msg))
+            in-i64 (<= (:version msg) 9223372036854775807)]
+    (= (get (l/deref-in (l/after w (node/record-applied! peer-applied msg)) peer-applied)
+            (:from msg) -1)
+       (:version msg)))
+  {:proof [(l/simp [node/record-applied! live is-app is-applied nonneg List/getD-eq-getElem?-getD])
+           (l/split)
+           [(l/simp [live l/get-after-assoc])]
+           [l/omega]]})
+
+(l/defmutant record-applied-latches-max
+  "Latching `(max old new)` in `record-applied!` retains a pre-crash volatile version after restart (D-1)."
+  node/record-applied!
+  {(swap! peer-applied assoc (:from msg) (:version msg))
+   (swap! peer-applied assoc (:from msg) (max (get (deref peer-applied) (:from msg) 0) (:version msg)))}
+  {:noticed-by [record-applied-overwrites-stale-high-watermark]})
 
 ;; ---------------------------------------------------------------------------
 ;; Non-vacuity mutants (each must be caught by our theorems above)
@@ -218,7 +266,7 @@
 (l/defmutant behind-leader-removes-peers
   "Allowing a behind leader to remove peers can drop the last node holding pre-snapshot rows."
   requests/has-all-rows?
-  {(>= (engine/applied engine) (:snapshot-index state)) true}
+  {(>= (engine/flushed engine) (:snapshot-index state)) true}
   {:noticed-by [behind-node-cannot-be-promoted-or-remove-peers]})
 
 ;; ---------------------------------------------------------------------------
@@ -550,3 +598,63 @@
   requests/valid-node-addr?
   {(>= (nth addr 1) 1) true}
   {:noticed-by [valid-node-addr-checks-host-and-ports]})
+
+;; ---------------------------------------------------------------------------
+;; Specular D-2: Durable persisted dynamic node addresses in Raft snapshot-store
+;; ---------------------------------------------------------------------------
+
+(l/defschema requests/apply-node-addr-cmd [[contents [:maybe [:map :any :any]]] [command :any]] [:map :any :any])
+(l/defschema requests/node-addr-committed? [[committed-addrs [:maybe [:map :any :any]]] [id :any] [addr :any]] :bool)
+
+(l/defthm apply-node-addr-cmd-persists-valid-and-preserves-others
+  "Specular D-2a: `requests/apply-node-addr-cmd` records a valid `{:sys :node-addr}` command
+  into Raft's replicated `:snapshot-store` (surviving log compaction, restart, and
+  `InstallSnapshot`), preserves every unrelated node's address, and ignores non-sys commands."
+  [[contents [:map :any :any]] [id :i64] [other :i64]
+   [host :string] [pport :i64] [cport :i64]]
+  (l/given [pos-id (<= 1 id)
+            ne-host (not (empty? host))
+            hp1 (<= 1 pport) hp2 (<= pport 65535)
+            hc1 (<= 1 cport) hc2 (<= cport 65535)
+            ne-other (not= other id)]
+    (let [res (requests/apply-node-addr-cmd (l/some-val contents) {:sys :node-addr :id id :addr [host pport cport]})]
+      (and (= (get res id) [host pport cport])
+           (= (get res other) (get contents other))
+           (= (requests/apply-node-addr-cmd (l/some-val res) 0) res)
+           (= (get (requests/apply-node-addr-cmd nil {:sys :node-addr :id id :addr [host pport cport]}) id) [host pport cport]))))
+  {:proof [(l/have hvalid (= (requests/valid-node-addr? [host pport cport]) true)
+             :by [(l/exact (And/left (valid-node-addr-checks-host-and-ports host pport (by l/omega) cport (by l/omega))
+                                     [ne-host hp1 hp2 hc1 hc2]))])
+           (l/have hne (not= id other) :by [(l/intro h) (l/exact (ne-other (Eq/symm h)))])
+           (l/refine
+             [(by (l/simp [requests/apply-node-addr-cmd get pos-id hvalid])
+                  (l/split) [(l/simp [l/get-after-assoc])] [l/omega])
+              (by (l/simp [requests/apply-node-addr-cmd get pos-id hvalid])
+                  (l/split) [(l/simp [l/get-after-assoc ne-other hne])] [l/omega])
+              (by (l/simp [requests/apply-node-addr-cmd]))
+              (by (l/simp [requests/apply-node-addr-cmd get pos-id hvalid])
+                  (l/split) [(l/simp [l/get-after-assoc])] [l/omega])])]} )
+
+(l/defthm node-addr-committed-rejects-nil-or-mismatch
+  "Specular D-2b: `requests/node-addr-committed?` is false when Raft's committed address store
+  is nil or does not match `addr`, so unauthenticated gossip into volatile `:live-nodes` can
+  never suppress Raft replication of `{:sys :node-addr}`."
+  [[committed [:map :any :any]] [id :any] [addr :any]]
+  (and (= (requests/node-addr-committed? nil id addr) false)
+       (l/=> (= (l/any-equal (get committed id) addr) false)
+             (= (requests/node-addr-committed? (l/some-val committed) id addr) false)))
+  {:proof [(l/refine
+             [(by (l/simp [requests/node-addr-committed?]))
+              (by (l/intro hne) (l/simp [requests/node-addr-committed? hne]))])]})
+
+(l/defmutant apply-node-addr-cmd-ignores-sys-entry
+  "Ignoring `{:sys :node-addr}` in the Raft reducer loses dynamic addresses after compaction (D-2a)."
+  requests/apply-node-addr-cmd
+  {(assoc m (:id command) (:addr command)) m}
+  {:noticed-by [apply-node-addr-cmd-persists-valid-and-preserves-others]})
+
+(l/defmutant node-addr-committed-always-true
+  "Returning `true` without checking committed addresses lets stale gossip suppress replication (D-2b)."
+  requests/node-addr-committed?
+  {(= (get committed-addrs id) addr) true}
+  {:noticed-by [node-addr-committed-rejects-nil-or-mismatch]})

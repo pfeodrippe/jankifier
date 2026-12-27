@@ -64,6 +64,65 @@ extern \"C\" long raft_tcp_raw_recv_status();")
             {}
             (str/split q #"&"))))
 
+(defn max-http-body-bytes
+  "Maximum HTTP request body size accepted by the KV gateway (900 KiB, within `txn/max-size`)."
+  []
+  921600)
+
+(defn parse-content-length
+  "Parse `Content-Length` header value (case-insensitive) from HTTP header block `head`.
+  Returns `0` when absent, non-negative integer when valid, or `-1` when malformed."
+  [head]
+  (let [lines (str/split head #"\r\n")]
+    (reduce (fn [found line]
+              (if (not= found 0)
+                found
+                (let [colon (str/index-of line ":")]
+                  (if (nil? colon)
+                    found
+                    (let [hname (str/lower-case (str/trim (subs line 0 colon)))]
+                      (if (= hname "content-length")
+                        (let [raw-val (str/trim (subs line (inc colon)))
+                              n (parse-long raw-val)]
+                          (if (and (int? n) (>= n 0)) n -1))
+                        found))))))
+            0
+            (rest lines))))
+
+(defn frame-http-body
+  "Pure HTTP/1.1 body framing decision given accumulated `buf`, parsed `head`,
+  `body-start` offset, and parsed Content-Length `cl` (Specular D-8b fix).
+  Never dispatches until full `cl` bytes have arrived."
+  [buf head body-start cl]
+  (cond
+    (< cl 0)
+    {:status :bad-request :head head :body ""}
+
+    (> cl (max-http-body-bytes))
+    {:status :too-large :head head :body ""}
+
+    (< (-' (count buf) body-start) cl)
+    {:status :incomplete :head head :body ""}
+
+    :else
+    {:status :complete :head head :body (subs buf body-start (+' body-start cl))}))
+
+(defn frame-http-request
+  "Pure HTTP/1.1 request framing over accumulated buffer `buf` (Specular D-8b fix).
+  Returns `{:status :incomplete | :complete | :too-large | :bad-request :head ... :body ...}`:
+  - Never dispatches until `\\r\\n\\r\\n` AND full `Content-Length` bytes have arrived.
+  - Rejects payloads exceeding `max-http-body-bytes` with `:too-large`."
+  [buf]
+  (let [sep (str/index-of buf "\r\n\r\n")]
+    (if (nil? sep)
+      (if (> (count buf) 16384)
+        {:status :too-large :head "" :body ""}
+        {:status :incomplete :head "" :body ""})
+      (let [head (subs buf 0 sep)
+            body-start (+' sep 4)
+            cl (parse-content-length head)]
+        (frame-http-body buf head body-start cl)))))
+
 (defn http-body-of
   "Extract the body portion after `\\r\\n\\r\\n` from raw HTTP/1.1 request `raw`."
   [raw]
@@ -156,6 +215,12 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       (json-response 400 "Bad Request"
                      (str "{\"ok\":false,\"error\":" (json-str (name (:error res))) "}")))))
 
+(defn http-boot-prefix
+  "Specular D-3 fix: per-startup client-id prefix incorporating `:http-boot` so restarting
+  a node never collides with persisted `c<client>` rows from prior runs."
+  [boot-id]
+  (str "http-" boot-id "-"))
+
 (defn start-http-write!
   "Queue a Raft-replicated single-key write/delete from HTTP client `cfd`.
   Returns an immediate error HTTP response if rejected, or `nil` when queued async."
@@ -182,7 +247,7 @@ extern \"C\" long raft_tcp_raw_recv_status();")
     :else
     (let [eng (deref (:engine node))
           seq-num (swap! (:http-seq http-srv) inc)
-          cname (str "http-" (:id (:server node)) "-" seq-num)
+          cname (str (http-boot-prefix (:http-boot http-srv)) (:id (:server node)) "-" seq-num)
           txn-map {:client cname
                    :request 1
                    :seen (engine/applied eng)
@@ -200,7 +265,9 @@ extern \"C\" long raft_tcp_raw_recv_status();")
   "Start the combined HTTP observability + JSON KV server on `port`."
   [port]
   (assoc (http-obs/start-http-server! port)
+         :http-boot (str (random-uuid))
          :http-seq (atom 0)
+         :http-bufs (atom {})
          :http-waits (atom [])))
 
 (defn send-http-close! [cfd resp]
@@ -245,52 +312,89 @@ extern \"C\" long raft_tcp_raw_recv_status();")
         (reset! waits-atom remaining))))
   nil)
 
-(defn poll-http-kv-server!
-  "Poll HTTP/1.1 observability + JSON KV server non-blockingly on `node`."
-  [http-srv node extra-metrics]
+(defn drain-http-fd!
+  "Non-blockingly read all currently available TCP bytes from `cfd` into `prev`
+  (capped at `max-http-body-bytes + 32768`). Returns `[buf closed?]`."
+  [cfd prev]
+  (let [cap (+' (max-http-body-bytes) 32768)]
+    (loop [buf prev]
+      (if (> (count buf) cap)
+        [buf false]
+        (let [chunk (cpp/raft_tcp_raw_recv cfd)
+              st (cpp/raft_tcp_raw_recv_status)]
+          (cond
+            (> (count chunk) 0) (recur (str buf chunk))
+            (< st 0) [buf true]
+            :else [buf false]))))))
+
+(defn dispatch-http-request!
+  "Handle a complete framed HTTP/1.1 request `{:head :body}` on `cfd`."
+  [http-srv node extra-metrics cfd head body]
   (let [srv (:server node)
-        c-atom (:clients http-srv)
+        req (http-obs/parse-http-request-line head)
+        pq (split-path-query (:path req))
+        params (parse-query (:query pq))
+        kind (kv-route-kind (:method req) (:path pq))]
+    (case kind
+      :obs
+      (send-http-close! cfd (http-obs/render-http-response-with head srv extra-metrics))
+      :kv-get
+      (send-http-close! cfd (handle-kv-get node params))
+      :scan
+      (send-http-close! cfd (handle-scan node params))
+      :watch
+      (send-http-close! cfd (handle-watch node params))
+      :kv-put
+      (when-let [err-resp (start-http-write! node http-srv cfd (get params "key") body)]
+        (send-http-close! cfd err-resp))
+      :kv-delete
+      (when-let [err-resp (start-http-write! node http-srv cfd (get params "key") "")]
+        (send-http-close! cfd err-resp))
+      (send-http-close! cfd (json-response 404 "Not Found" "{\"ok\":false,\"error\":\"not-found\"}"))))
+  nil)
+
+(defn poll-http-kv-server!
+  "Poll HTTP/1.1 observability + JSON KV server non-blockingly on `node`
+  with full `Content-Length` buffering across TCP packets (Specular D-8b fix)."
+  [http-srv node extra-metrics]
+  (let [c-atom (:clients http-srv)
+        b-atom (:http-bufs http-srv)
+        now ((:clock (:server node)))
         new-clients (tcp/let-in! (:listener http-srv))]
     (tcp/close-sent!)
     (let [cur (into (deref c-atom) new-clients)
           kept (reduce (fn [acc cfd]
-                         (let [chunk (cpp/raft_tcp_raw_recv cfd)
-                               st (cpp/raft_tcp_raw_recv_status)]
-                           (cond
-                             (> (count chunk) 0)
-                             (let [req (http-obs/parse-http-request-line chunk)
-                                   pq (split-path-query (:path req))
-                                   params (parse-query (:query pq))
-                                   kind (kv-route-kind (:method req) (:path pq))]
-                               (case kind
-                                 :obs
-                                 (do (send-http-close! cfd (http-obs/render-http-response-with chunk srv extra-metrics))
-                                     acc)
-                                 :kv-get
-                                 (do (send-http-close! cfd (handle-kv-get node params))
-                                     acc)
-                                 :scan
-                                 (do (send-http-close! cfd (handle-scan node params))
-                                     acc)
-                                 :watch
-                                 (do (send-http-close! cfd (handle-watch node params))
-                                     acc)
-                                 :kv-put
-                                 (if-let [err-resp (start-http-write! node http-srv cfd (get params "key") (http-body-of chunk))]
-                                   (do (send-http-close! cfd err-resp) acc)
-                                   acc)
-                                 :kv-delete
-                                 (if-let [err-resp (start-http-write! node http-srv cfd (get params "key") "")]
-                                   (do (send-http-close! cfd err-resp) acc)
-                                   acc)
-                                 (do (send-http-close! cfd (json-response 404 "Not Found" "{\"ok\":false,\"error\":\"not-found\"}"))
-                                     acc)))
+                         (let [entry (get (deref b-atom) cfd {:buf "" :deadline (+' now 5000)})
+                               [buf closed?] (drain-http-fd! cfd (:buf entry))
+                               framed (frame-http-request buf)]
+                           (case (:status framed)
+                             :complete
+                             (do
+                               (swap! b-atom dissoc cfd)
+                               (dispatch-http-request! http-srv node extra-metrics cfd (:head framed) (:body framed))
+                               acc)
 
-                             (or (< st 0) (tcp/gone? cfd))
-                             (do (tcp/close! cfd) acc)
+                             :too-large
+                             (do
+                               (swap! b-atom dissoc cfd)
+                               (send-http-close! cfd (json-response 413 "Payload Too Large" "{\"ok\":false,\"error\":\"too-large\"}"))
+                               acc)
 
-                             :else
-                             (conj acc cfd))))
+                             :bad-request
+                             (do
+                               (swap! b-atom dissoc cfd)
+                               (send-http-close! cfd (json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"bad-request\"}"))
+                               acc)
+
+                             ;; :incomplete
+                             (if (or closed? (tcp/gone? cfd) (>= now (:deadline entry)))
+                               (do
+                                 (swap! b-atom dissoc cfd)
+                                 (tcp/close! cfd)
+                                 acc)
+                               (do
+                                 (swap! b-atom assoc cfd (assoc entry :buf buf))
+                                 (conj acc cfd))))))
                        []
                        cur)]
       (reset! c-atom kept))

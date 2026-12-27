@@ -114,19 +114,25 @@ cat > "$DIR/check_phase_d_client.jank" <<'JANK'
                  (lease/expired-client-ids [["old-c1" 10] ["fresh-c2" 995]] 1000 500 500))))
   (println "[phase-d] PASS D.2: deterministic version-based leases, renewal, expiry & client GC")
 
-  ;; --- D.3 Resumable prefix changefeeds (watches) ---
-  (let [w1 (client/watch! conn v0 {:prefix "item/" :limit 3})
-        w2 (client/watch! conn (:next-version w1) {:prefix "item/" :limit 10})]
-    (assert-eq "watch-p1-count" 3 (count (:events w1)))
-    (assert-eq "watch-p1-more" true (:has-more? w1))
+  ;; --- D.3 Resumable prefix changefeeds (watches, whole-version atomic DB-D4) ---
+  (let [w1 (client/watch! conn v0 {:prefix "item/" :limit 3})]
+    ;; All 5 item/a..e keys were committed in one atomic transaction; DB-D4 never splits a version.
+    (assert-eq "watch-p1-atomic-count" 5 (count (:events w1)))
+    (assert-eq "watch-p1-no-more" false (:has-more? w1))
     (assert-eq "watch-prefix-only" true (every? (fn [e] (clojure.string/starts-with? (:key e) "item/")) (:events w1)))
-    ;; Commit one more item and watch strictly from (:next-version w2)
+    ;; Commit two more separate transactions and verify version-boundary paging + resume
     (let [cur-v (:version (client/begin! conn))]
       (client/transact! conn (fn [tx] (client/put! tx "item/f" "val-f")))
-      (let [w3 (client/watch! conn cur-v {:prefix "item/" :limit 10})]
-        (assert-eq "watch-resumed-key" "item/f" (:key (first (:events w3))))
-        (assert-eq "watch-resumed-val" "val-f" (:value (first (:events w3)))))))
-  (println "[phase-d] PASS D.3: resumable prefix changefeeds / watches")
+      (client/transact! conn (fn [tx] (client/put! tx "item/g" "val-g")))
+      (let [w2 (client/watch! conn cur-v {:prefix "item/" :limit 1})
+            w3 (client/watch! conn (:next-version w2) {:prefix "item/" :limit 10})]
+        (assert-eq "watch-paged-count" 1 (count (:events w2)))
+        (assert-eq "watch-paged-more" true (:has-more? w2))
+        (assert-eq "watch-resumed-key-1" "item/f" (:key (first (:events w2))))
+        (assert-eq "watch-resumed-val-1" "val-f" (:value (first (:events w2))))
+        (assert-eq "watch-resumed-key-2" "item/g" (:key (first (:events w3))))
+        (assert-eq "watch-resumed-val-2" "val-g" (:value (first (:events w3)))))))
+  (println "[phase-d] PASS D.3: resumable atomic prefix changefeeds / watches")
 
   ;; --- D.4 Ordered Tuple & Subspace layer ---
   (let [sub (tuple/subspace ["scores" 2026])

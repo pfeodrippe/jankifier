@@ -21,7 +21,8 @@
             [raft.proof.world :as w :refer [Server]]
             [lean.core :refer [if-fails if-holds]]
             [lean.eq :as Eq]
-            [lean.list :as List]))
+            [lean.list :as List]
+            [lean.or :as Or]))
 
 ;; ---------------------------------------------------------------------------
 ;; Who counts
@@ -29,39 +30,109 @@
 
 (l/defthm only-members-count
   "The answer of a node that has no vote, a learner for example, changes nothing."
-  [[st RaftState] [heard Heard] [peer :i32] [term :nat]]
+  [[st RaftState] [heard Heard] [peer :i32] [term :nat] [round :nat]]
   (l/given [no-vote (= (core/member? (:peers st) peer) false)]
-    (= (protocol/majority-answers? st (protocol/heard-from heard peer term))
+    (= (protocol/majority-answers? st (protocol/heard-from heard peer term round))
        (protocol/majority-answers? st heard))
     {:proof
-     [(l/if [now (= term (:term heard))]
-        (l/if [again (= (core/member? (:from heard) peer) true)]
-          (l/simp [protocol/heard-from core/add-vote now again])
-          (l/simp [protocol/majority-answers? protocol/heard-from core/add-vote now again no-vote
-                   List/filter-cons List/filter-append]))
-        (l/simp [protocol/heard-from now]))]}))
+     [(l/if [now (and (= term (:term heard)) (= round (:round heard)))]
+        [(l/obtain [ht hr] := now)
+         (l/if [again (= (core/member? (:from heard) peer) true)]
+           (l/simp [protocol/heard-from core/add-vote ht hr again])
+           (l/simp [protocol/majority-answers? protocol/heard-from core/add-vote ht hr again no-vote
+                    List/filter-cons List/filter-append]))]
+        [(l/simp [protocol/heard-from])
+         (l/if [ht (= term (:term heard))]
+           [(l/have hnr (not= round (:round heard)) :by [l/grind])
+            (l/simp [ht hnr])]
+           [(l/simp [ht])])])]}))
 
 (l/defthm an-old-answer-doesn-t-count
   "An answer in another term changes nothing."
-  [[heard Heard] [peer :i32] [term :nat]]
+  [[heard Heard] [peer :i32] [term :nat] [round :nat]]
   (l/given [other (not= term (:term heard))]
-    (= (protocol/heard-from heard peer term) heard)
+    (= (protocol/heard-from heard peer term round) heard)
     {:proof [(l/simp [protocol/heard-from other])]}))
+
+(l/defthm heard-from-rejects-wrong-round
+  "Specular D-8 fix: `protocol/heard-from` ignores any reply whose `:round` does not
+  match `(:round heard)`."
+  [[heard Heard] [peer :i32] [term :nat] [round :nat]]
+  (l/given [wrong-round (not= round (:round heard))]
+    (= (protocol/heard-from heard peer term round) heard)
+    {:proof [(l/simp [protocol/heard-from wrong-round])]}))
+
+(l/defthm an-old-round-answer-doesn-t-count
+  "Specular D-8 fix: a delayed/duplicated same-term answer from a prior CheckQuorum
+  round changes nothing in the current window, and `protocol/listen` strictly increments
+  `:round` whenever it opens a new window."
+  [[st RaftState] [heard Heard] [peer :i32] [term :nat] [round :nat] [now :i64] [timeout :i64]]
+  (and (l/=> (not= round (:round heard))
+             (= (protocol/heard-from heard peer term round) heard))
+       (l/=> (and (= (:role st) :leader)
+                  (or (not= (:term heard) (:current-term st)) (<= (:until heard) now)))
+             (and (= (:round (protocol/listen st heard now timeout)) (inc (:round heard)))
+                  (= (protocol/heard-from (protocol/listen st heard now timeout)
+                                          peer (:current-term st) (:round heard))
+                     (protocol/listen st heard now timeout)))))
+  {:proof
+   [(l/refine
+      [(by (l/intro hnr) (l/simp [protocol/heard-from hnr]))
+       (by (l/intro h)
+           (l/obtain [leads over] := h)
+           (l/have opened (= (protocol/listen st heard now timeout)
+                             {:term (:current-term st) :until (+' now timeout)
+                              :round (inc (:round heard)) :from []})
+             :by [(l/rcases over [other late])
+                  (l/simp [protocol/listen leads other])
+                  (l/simp [protocol/listen leads late])])
+           (l/rw [opened])
+           (l/simp [protocol/heard-from]))])]})
+
+(l/defthm step-down-live-preserves-commit-index
+  "Specular D-3 & D-7 fix: stepping a live leader down to `:follower` preserves
+  `:commit-index`, `:current-term`, `:voted-for`, `:log`, and `:peers` (never
+  rolling committed state backwards like cold-restart `core/restarted`)."
+  [[st RaftState]]
+  (let [s2 (protocol/step-down-live st)]
+    (and (= (:role s2) :follower)
+         (= (:leader s2) 0)
+         (= (:commit-index s2) (:commit-index st))
+         (= (:current-term s2) (:current-term st))
+         (= (:voted-for s2) (:voted-for st))
+         (= (:log s2) (:log st))
+         (= (:peers s2) (:peers st))))
+  {:proof [(l/simp [protocol/step-down-live])]})
+
+(l/defthm removed-leader-must-step-down
+  "Specular D-3 fix (Raft §4.2.2): whenever a leader has committed a configuration
+  removing itself from `:peers`, `should-step-down-removed?` is true, and when it
+  is still a member or non-leader, `should-step-down-removed?` is false."
+  [[st RaftState]]
+  (and (l/=> (and (= (:role st) :leader)
+                  (= (core/member? (:peers st) (:id st)) false)
+                  (<= (core/latest-config-index st) (:commit-index st)))
+             (= (protocol/should-step-down-removed? st) true))
+       (l/=> (or (not= (:role st) :leader)
+                 (= (core/member? (:peers st) (:id st)) true))
+             (= (protocol/should-step-down-removed? st) false)))
+  {:proof [(l/unfold protocol/should-step-down-removed?) l/grind]})
 
 ;; ---------------------------------------------------------------------------
 ;; When a leader gives up
 ;; ---------------------------------------------------------------------------
 
 (l/defthm who-has-a-majority-goes-on
-  "A leader that a majority answered leads on, in the same state."
+  "A leader that is still a member and whom a majority answered leads on, in the same state."
   [[w :world] [st RaftState] [step Step]]
   (l/given [tick (= (:kind step) :tick)
             leads (= (:role st) :leader)
+            mem (= (core/member? (:peers st) (:id st)) true)
             heard (= (protocol/majority-answers? st (:heard (:waits step))) true)]
     (= (:state (l/result w (n/act st step))) st)
     {:proof
      [(l/have goes-on (= (ns/gives-up? st step) false)
-        :by [(l/simp [ns/gives-up? protocol/cut-off? heard])])
+        :by [(l/simp [ns/gives-up? protocol/cut-off? protocol/should-step-down-removed? heard mem])])
       (l/rw [(ns/act-heartbeat w st step tick leads goes-on)])
       (l/simp [raft.proof.crash/act server/heartbeat-or-election! w/time-zero server/tick-at! server/alive?
                w/model-server w/event tick leads cs/broadcast-append-world cs/broadcast-learners-world])]}))
@@ -96,24 +167,37 @@
             heard-there (l/in-world? w (:heard srv))
             alive-there (l/in-world? w (:alive srv))]
     (and (= (l/deref-in (l/after w (server/tick! srv)) (:state srv))
-            (if (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) true)
-              (core/restarted (l/deref-in w (:state srv)))
+            (if (or (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) true)
+                    (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) true))
+              (protocol/step-down-live (l/deref-in w (:state srv)))
               (l/deref-in w (:state srv))))
          (= (l/deref-in (l/after w (server/tick! srv)) (:alive srv)) true)
          (l/in-world? (l/after w (server/tick! srv)) (:state srv))
          (l/in-world? (l/after w (server/tick! srv)) (:heard srv))
          (l/in-world? (l/after w (server/tick! srv)) (:alive srv))
-         (l/implies (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) false)
+         (l/implies (and (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) false)
+                         (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) false))
            (= (l/deref-in (l/after w (server/tick! srv)) (:heard srv))
               (protocol/listen (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)
                                (:election-timeout srv)))))
     {:proof
-     [(l/if [cut (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) true)]
-        [(l/simp [time-of state-there heard-there alive-there] :at [cut alive leads])
-         (l/simp [time-of server/tick! server/alive? server/step-aside! w/reset-deadline-model w/persist-model w/event
-                  alive cut state-there heard-there alive-there])]
-        [(l/simp [time-of state-there heard-there alive-there] :at [cut alive leads])
-         (l/simp [time-of server/tick! server/alive? alive cut after-a-heartbeat leads state-there heard-there alive-there])])]}))
+     [(l/if [stop (or (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) true)
+                      (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) true))]
+        [(l/simp [time-of state-there heard-there alive-there] :at [stop alive leads])
+         (l/rcases stop [cut rem])
+         [(l/if [rem2 (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) true)]
+            [(l/simp [state-there] :at rem2)
+             (l/simp [time-of server/tick! server/alive? server/step-aside! w/reset-deadline-model w/persist-model w/event
+                      cs/broadcast-append-world alive cut rem2 state-there heard-there alive-there])]
+            [(l/simp [state-there] :at rem2)
+             (l/simp [time-of server/tick! server/alive? server/step-aside! w/reset-deadline-model w/persist-model w/event
+                      alive cut rem2 state-there heard-there alive-there])])]
+         [(l/simp [time-of server/tick! server/alive? server/step-aside! w/reset-deadline-model w/persist-model w/event
+                   cs/broadcast-append-world alive rem state-there heard-there alive-there])]]
+        [(l/have hnc (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) (time-of srv)) false) :by [l/grind])
+         (l/have hnr (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) false) :by [l/grind])
+         (l/simp [time-of state-there heard-there alive-there] :at [hnc hnr alive leads])
+         (l/simp [time-of server/tick! server/alive? alive hnc hnr after-a-heartbeat leads state-there heard-there alive-there])])]}))
 
 (l/deflemma after-a-tick-at
   "The same, for its timer at `now`."
@@ -124,14 +208,16 @@
             heard-there (l/in-world? w (:heard srv))
             alive-there (l/in-world? w (:alive srv))]
     (and (= (l/deref-in (l/after w (server/tick! (at srv now))) (:state srv))
-            (if (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) true)
-              (core/restarted (l/deref-in w (:state srv)))
+            (if (or (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) true)
+                    (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) true))
+              (protocol/step-down-live (l/deref-in w (:state srv)))
               (l/deref-in w (:state srv))))
          (= (l/deref-in (l/after w (server/tick! (at srv now))) (:alive srv)) true)
          (l/in-world? (l/after w (server/tick! (at srv now))) (:state srv))
          (l/in-world? (l/after w (server/tick! (at srv now))) (:heard srv))
          (l/in-world? (l/after w (server/tick! (at srv now))) (:alive srv))
-         (l/implies (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) false)
+         (l/implies (and (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) false)
+                         (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) false))
            (= (l/deref-in (l/after w (server/tick! (at srv now))) (:heard srv))
               (protocol/listen (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now (:election-timeout srv)))))
     {:proof [(l/exact (after-a-tick w (at srv now) leads alive state-there heard-there alive-there))]}))
@@ -146,7 +232,8 @@
     (= (protocol/cut-off? st (protocol/listen st heard now (:election-timeout srv)) later) true)
     {:proof
      [(l/have again (= (protocol/listen st heard now (:election-timeout srv))
-                       {:term (:current-term st) :until (+' now (:election-timeout srv)) :from []})
+                       {:term (:current-term st) :until (+' now (:election-timeout srv))
+                        :round (inc (:round heard)) :from []})
         :by [(l/rcases over [other late])
              (l/simp [protocol/listen leads other])
              (l/simp [protocol/listen leads late])])
@@ -176,27 +263,36 @@
     {:proof
      [(l/obtain [state alive2 state-there2 heard-there2 alive-there2 heard]
         := (after-a-tick-at w srv now (by l/assumption) leads alive state-there heard-there alive-there))
-      (l/if [cut (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) true)]
+      (l/if [stop (or (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) true)
+                      (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) true))]
         [(l/left)
          (l/have gone (= (l/deref-in (l/after w (server/tick! (at srv now))) (:state srv))
-                         (core/restarted (l/deref-in w (:state srv))))
-           := (Eq/trans state (if-holds cut)))
+                         (protocol/step-down-live (l/deref-in w (:state srv))))
+           := (Eq/trans state (if-holds stop)))
          (l/rw [gone])
-         (l/simp [core/restarted])]
+         (l/simp [protocol/step-down-live])]
         [(l/right)
          (l/have same (= (l/deref-in (l/after w (server/tick! (at srv now))) (:state srv)) (l/deref-in w (:state srv)))
-           := (Eq/trans state (if-fails cut)))
-         (l/have goes-on (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) false)
-           :by [(l/simp :at cut) (l/simp [cut])])
-         (l/have again := (heard goes-on))
+           := (Eq/trans state (if-fails stop)))
+         (l/have hnc (= (protocol/cut-off? (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now) false) :by [l/grind])
+         (l/have hnr (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) false) :by [l/grind])
+         (l/have again := (heard [hnc hnr]))
          (l/obtain [state2 _ _ _ _ _]
            := (after-a-tick-at (l/after w (server/tick! (at srv now))) srv later (by l/assumption)
                 (by (l/rw [same]) (l/exact leads)) alive2 state-there2 heard-there2 alive-there2))
          (l/rw [same again] :at state2)
-         (l/rw [(if-holds (everybody-is-asked-again _ _ now (by l/assumption) srv later (by l/assumption) leads needs-others over passed))]
-               :at state2)
+         (l/have cut2 (= (protocol/cut-off? (l/deref-in w (:state srv))
+                                            (protocol/listen (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now (:election-timeout srv))
+                                            later) true)
+           := (everybody-is-asked-again _ _ now (by l/assumption) srv later (by l/assumption) leads needs-others over passed))
+         (l/have stop2 (or (= (protocol/cut-off? (l/deref-in w (:state srv))
+                                                 (protocol/listen (l/deref-in w (:state srv)) (l/deref-in w (:heard srv)) now (:election-timeout srv))
+                                                 later) true)
+                           (= (protocol/should-step-down-removed? (l/deref-in w (:state srv))) true))
+           := (Or/left cut2))
+         (l/rw [(if-holds stop2)] :at state2)
          (l/rw [state2])
-         (l/simp [core/restarted])])]}))
+         (l/simp [protocol/step-down-live])])]}))
 
 ;; ---------------------------------------------------------------------------
 ;; Mistakes that this notices
@@ -225,3 +321,33 @@
   protocol/cut-off?
   {(not (majority-answers? state heard)) true}
   {:noticed-by [who-has-a-majority-goes-on]})
+
+(l/defmutant heard-from-ignores-round-mutant
+  "Omitting round check in `heard-from` lets stale Window-1 replies defeat CheckQuorum (D-8)."
+  protocol/heard-from
+  {(= round (:round heard)) true}
+  {:noticed-by [heard-from-rejects-wrong-round]})
+
+(l/defmutant step-down-live-resets-commit-mutant
+  "Resetting `:commit-index` to `:snapshot-index` in `step-down-live` rolls live state backwards (D-7)."
+  protocol/step-down-live
+  {(assoc state
+          :role :follower
+          :leader 0
+          :votes []
+          :match (core/empty-peer-map)
+          :next (core/empty-peer-map))
+   (assoc state
+          :role :follower
+          :leader 0
+          :votes []
+          :commit-index (:snapshot-index state)
+          :match (core/empty-peer-map)
+          :next (core/empty-peer-map))}
+  {:noticed-by [step-down-live-preserves-commit-index]})
+
+(l/defmutant removed-leader-never-steps-down-mutant
+  "Returning `false` in `should-step-down-removed?` lets removed leaders stay leader forever (D-3)."
+  protocol/should-step-down-removed?
+  {(not (core/member? (:peers state) (:id state))) false}
+  {:noticed-by [removed-leader-must-step-down]})

@@ -1394,7 +1394,8 @@
   (with-files state (:oldest m) (engine/with-merged (:runs state) m (merged-run m))))
 
 (l/deflemma an-end-that-saves
-  "When the file is there, the end of a merge saves the state with it, and then deletes the two."
+  "When the file is there, the end of a merge saves the state with it, deletes the two old
+  files, and (Specular D-11) deletes the newly created orphan `.rows` file if its index is empty."
   [[w :world] [engine Engine] [m Merge]]
   (l/given [state-in (l/in-world? w (:state engine))
             wrote (l/returns? w (engine/new-run! (:engine/disk engine) (:engine/dir engine) (:file m) (:id m) (:newest (:newer m))))
@@ -1406,9 +1407,13 @@
                   (l/after (l/after w (engine/new-run! (:engine/disk engine) (:engine/dir engine) (:file m) (:id m) (:newest (:newer m)))) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))))
          (l/=> (l/returns? (l/after w (engine/new-run! (:engine/disk engine) (:engine/dir engine) (:file m) (:id m) (:newest (:newer m)))) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
                (= (l/after w (engine/finish-merge! engine m))
-                  (l/after (l/after (l/after (l/after w (engine/new-run! (:engine/disk engine) (:engine/dir engine) (:file m) (:id m) (:newest (:newer m)))) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
-                                    (db-disk/delete-file! (:engine/disk engine) (engine/run-path (:engine/dir engine) (:id (:newer m)))))
-                           (db-disk/delete-file! (:engine/disk engine) (engine/run-path (:engine/dir engine) (:id (:older m)))))))))
+                  (let [after-two
+                        (l/after (l/after (l/after (l/after w (engine/new-run! (:engine/disk engine) (:engine/dir engine) (:file m) (:id m) (:newest (:newer m)))) (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
+                                          (db-disk/delete-file! (:engine/disk engine) (engine/run-path (:engine/dir engine) (:id (:newer m)))))
+                                 (db-disk/delete-file! (:engine/disk engine) (engine/run-path (:engine/dir engine) (:id (:older m)))))]
+                    (if (empty? (:index (merged-run m)))
+                      (l/after after-two (db-disk/delete-file! (:engine/disk engine) (engine/run-path (:engine/dir engine) (:id m))))
+                      after-two))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [run v gives _] := (l/returned wrote))
            (l/simp [gives] :at run-is)
@@ -1665,7 +1670,29 @@
                                          (fn [run in] (And/right (two-are-gone run (by (l/have in-it (l/in? run (:runs (l/deref-in (l/reset-in (l/reset-in w disk/disk f) (:state engine) (with-the-merged-run (l/deref-in w (:state engine)) m)) (:state engine)))) := in)
                                                                                       (l/rw [it-has] :at in-it) (l/exact in-it)))))))
                (l/rw [(goes-on back) then-is one-is two-is])
-               (l/exact at-last)]
+               (l/if [hempty (= (empty? (:index (merged-run m))) true)]
+                 [(l/have orphan-unused
+                    (l/forall [run :in (:runs (l/deref-in (l/reset-in (l/reset-in (l/reset-in (l/reset-in w disk/disk f) (:state engine) (with-the-merged-run (l/deref-in w (:state engine)) m)) disk/disk g) disk/disk h) (:state engine)))]
+                      (not= (:id run) (:id m)))
+                    :by [(l/intro run in)
+                         (l/have in1 (l/in? run (:runs (l/deref-in (l/reset-in (l/reset-in w disk/disk f) (:state engine) (with-the-merged-run (l/deref-in w (:state engine)) m)) (:state engine)))) := in)
+                         (l/rw [it-has] :at in1)
+                         (l/simp [with-the-merged-run with-files engine/with-merged hempty] :at in1)
+                         (l/obtain [r r-in hcond] := in1)
+                         (l/have another := (a-free-number (l/deref-in w disk/disk) (:engine/dir engine) _ written _ (by l/omega) (:id m) (by l/omega) its-own free))
+                         (l/have eq-r (= run r) :by [l/grind])
+                         (l/rw [eq-r])
+                         (l/exact (another r r-in))])
+                  (l/obtain [k three-is _ final-merged]
+                    := (then-one-is-deleted w _ engine written saved (:id m) (by l/omega) at-last orphan-unused))
+                  l/dsimp
+                  (l/simp :only [hempty lean/ite-true])
+                  (l/rw [three-is])
+                  (l/exact final-merged)]
+                 [l/dsimp
+                  (l/split)
+                  [(l/rename h) (l/simp :at [h hempty]) (l/exact (lean/absurd h hempty))]
+                  [(l/exact at-last)]])]
               [(l/obtain [then-is merged] := (threw no))
                (l/rw [(stops no) then-is])
                (l/exact merged)]]
@@ -2161,3 +2188,31 @@
   engine/start-merge!
   {(- (:flushed cur) (kept-versions)) (- (:applied cur) (kept-versions))}
   {:noticed-by [starting-a-merge]})
+
+(l/defthm empty-merge-deletes-orphan-run
+  "Specular D-11: when a merge produces an empty run (`(empty? (:index (merged-run m)))`),
+  `finish-merge!` deletes the orphan `.rows` file `(:id m)` after saving the manifest."
+  [[w :world] [engine Engine] [m Merge]]
+  (l/given [state-in (l/in-world? w (:state engine))
+            wrote (l/returns? w (engine/new-run! (:engine/disk engine) (:engine/dir engine) (:file m) (:id m) (:newest (:newer m))))
+            run-is (= (l/result w (engine/new-run! (:engine/disk engine) (:engine/dir engine) (:file m) (:id m) (:newest (:newer m)))) (merged-run m))
+            saved (l/returns? (l/after w (engine/new-run! (:engine/disk engine) (:engine/dir engine) (:file m) (:id m) (:newest (:newer m))))
+                              (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
+            empty-run (= (empty? (:index (merged-run m))) true)]
+    (let [after-two
+          (l/after (l/after (l/after (l/after w (engine/new-run! (:engine/disk engine) (:engine/dir engine) (:file m) (:id m) (:newest (:newer m))))
+                                     (engine/use-files! engine (with-the-merged-run (l/deref-in w (:state engine)) m)))
+                            (db-disk/delete-file! (:engine/disk engine) (engine/run-path (:engine/dir engine) (:id (:newer m)))))
+                   (db-disk/delete-file! (:engine/disk engine) (engine/run-path (:engine/dir engine) (:id (:older m)))))]
+      (= (l/after w (engine/finish-merge! engine m))
+         (l/after after-two (db-disk/delete-file! (:engine/disk engine) (engine/run-path (:engine/dir engine) (:id m)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [_ _ goes-on] := (an-end-that-saves w engine m state-in wrote run-is))
+           (l/rw [(goes-on saved)])
+           (l/simp [empty-run])]})
+
+(l/defmutant empty-merge-leaks-orphan-run
+  "Omitting deletion of `(:id m)` when `(empty? (:index run))` leaks an orphan `.rows` file on disk (Specular D-11)."
+  engine/finish-merge!
+  {(when (empty? (:index run)) (disk/delete-file! disk (run-path dir (:id m)))) nil}
+  {:noticed-by [empty-merge-deletes-orphan-run]})

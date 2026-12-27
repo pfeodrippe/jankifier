@@ -61,12 +61,13 @@
     (empty-pre-vote)))
 
 (defn record-pre-vote [state pv msg]
-  ;; Bug #38 fix: only a node that doesn't lead and runs an active pre-vote may
-  ;; record granted responses (a candidate that wasn't elected asks again), and the
-  ;; response term MUST match (:next-term pv) exactly so delayed responses from
-  ;; past terms never trigger elections.
+  ;; Bug #38 + Specular D-2 fix: only a non-leader running an active pre-vote
+  ;; whose :next-term STILL equals (inc (:current-term state)) may record
+  ;; granted responses matching (:next-term pv), so stale pre-votes after a
+  ;; term advance never trigger disruptive elections.
   (if (and (not= (:role state) :leader)
            (:active pv)
+           (= (:next-term pv) (inc (:current-term state)))
            (= (:type msg) :pre-vote-response)
            (:granted msg)
            (core/member? (:peers state) (:from msg))
@@ -77,7 +78,21 @@
 (defn pre-vote-won? [state pv]
   (and (not= (:role state) :leader)
        (:active pv)
+       (= (:next-term pv) (inc (:current-term state)))
        (core/majority? (:peers state) (:votes pv))))
+
+(defn step-up-from-pre-vote-reject
+  "Specular D-1 fix (Ongaro §9.6 / etcd-raft): when a rejected `:pre-vote-response`
+  carries a strictly higher term from a peer while we don't hear a leader, adopt
+  that term as a follower so a lower-term node with a newer log cannot permanently
+  deadlock against a higher-term peer with an older log."
+  [state msg]
+  (if (and (not= (:role state) :leader)
+           (= (:type msg) :pre-vote-response)
+           (not (:granted msg))
+           (> (:term msg) (:current-term state)))
+    (core/step-down state (:term msg))
+    state))
 
 (defn promote-from-prevote [state pv]
   (if (pre-vote-won? state pv)
@@ -85,25 +100,48 @@
     state))
 
 ;; ---------------------------------------------------------------------------
-;; A leader that is cut off (Ongaro PhD §6.2). The others may have a newer one, which it
-;; can't hear, so it leads only as long as a majority answers it. `heard` is who answered the
-;; leader of a :term, and :until when a majority of the members has to have done so.
+;; A leader that is cut off (Ongaro PhD §6.2) or committed its own removal
+;; (§4.2.2). `heard` tracks who answered the leader in a given `:term` and
+;; CheckQuorum `:round`, and `:until` when a majority of members must answer.
 ;; ---------------------------------------------------------------------------
 
 (defn nobody-heard []
-  {:term 0 :until 0 :from []})
+  {:term 0 :until 0 :round 0 :from []})
 
 (defn heard-from
-  "`heard`, and that `peer` answered in `term`."
-  [heard peer term]
-  (if (= term (:term heard))
-    (assoc heard :from (core/add-vote (:from heard) peer))
-    heard))
+  "`heard`, recording that `peer` answered in `term` and CheckQuorum `round`
+  (Specular D-8 fix: rejects delayed/duplicated responses from prior windows)."
+  ([heard peer term]
+   (heard-from heard peer term (:round heard)))
+  ([heard peer term round]
+   (if (and (= term (:term heard))
+            (= round (:round heard)))
+     (assoc heard :from (core/add-vote (:from heard) peer))
+     heard)))
 
 (defn majority-answers? [state heard]
   (let [peers (:peers state)
         there (cons (:id state) (:from heard))]
     (core/majority? peers (filterv (fn [id] (core/member? peers id)) there))))
+
+(defn should-step-down-removed?
+  "Raft §4.2.2 (Specular D-3 fix): a leader that committed a configuration
+  removing itself from `:peers` must step down to `:follower`."
+  [state]
+  (and (= (:role state) :leader)
+       (not (core/member? (:peers state) (:id state)))
+       (>= (:commit-index state) (core/latest-config-index state))))
+
+(defn step-down-live
+  "Transition a live leader down to `:follower` while preserving `:commit-index`,
+  `:current-term`, `:voted-for`, and `:log` (Specular D-3 & D-7 fix)."
+  [state]
+  (assoc state
+         :role :follower
+         :leader 0
+         :votes []
+         :match (core/empty-peer-map)
+         :next (core/empty-peer-map)))
 
 (defn cut-off?
   "Whether the node leads although no majority answered it in the time that they had."
@@ -115,11 +153,11 @@
 
 (defn listen
   "What a leader counts on from now on: when the time is over, or in a new term, everybody
-  has to answer again within `timeout`."
+  has to answer again within `timeout` in a strictly newer `:round`."
   [state heard now timeout]
   (if (and (= (:role state) :leader)
            (or (not= (:term heard) (:current-term state)) (>= now (:until heard))))
-    {:term (:current-term state) :until (+' now timeout) :from []}
+    {:term (:current-term state) :until (+' now timeout) :round (inc (:round heard)) :from []}
     heard))
 
 ;; ---------------------------------------------------------------------------
@@ -128,6 +166,13 @@
 
 (defn all-members? [peers ids]
   (reduce (fn [ok id] (and ok (core/member? peers id))) true ids))
+
+(defn member-acks
+  "Filter `acks` to peers currently in `peers` (Specular D-5 / DB D-9 fix: a
+  concurrently removed peer's ack must neither count toward quorum nor poison
+  an in-flight ReadIndex wait)."
+  [peers acks]
+  (filterv (fn [id] (core/member? peers id)) acks))
 
 ;; A leader may serve ReadIndex only after committing at least one entry from
 ;; its own current term (Ongaro PhD §6.4).
@@ -138,13 +183,14 @@
           (:current-term state))))
 
 (defn confirm-read-index [state acks]
-  (if (and (read-index-ready? state)
-           (core/member? (:peers state) (:id state))
-           (all-members? (:peers state) acks)
-           (core/majority? (:peers state) (core/add-vote acks (:id state))))
-    {:ok true
-     :read-index (:commit-index state)
-     :term (:current-term state)}
-    {:ok false
-     :read-index 0
-     :term (:current-term state)}))
+  (let [peers (:peers state)
+        valid-acks (member-acks peers acks)]
+    (if (and (read-index-ready? state)
+             (core/member? peers (:id state))
+             (core/majority? peers (core/add-vote valid-acks (:id state))))
+      {:ok true
+       :read-index (:commit-index state)
+       :term (:current-term state)}
+      {:ok false
+       :read-index 0
+       :term (:current-term state)})))

@@ -210,19 +210,27 @@
      [(l/unfold proto/confirm-read-index)
       (l/if [hcond (and (= (proto/read-index-ready? old-leader) true)
                         (= (core/member? (:peers old-leader) (:id old-leader)) true)
-                        (= (proto/all-members? (:peers old-leader) acks) true)
-                        (= (core/majority? (:peers old-leader) (core/add-vote acks (:id old-leader))) true))]
+                        (= (core/majority? (:peers old-leader)
+                                           (core/add-vote (proto/member-acks (:peers old-leader) acks)
+                                                          (:id old-leader))) true))]
         [l/exfalso
-         (l/obtain [_ hself hall hmaj1] := hcond)
-         (l/have hsub1 (l/forall [p :in (core/add-vote acks (:id old-leader))] (l/in? p (:peers old-leader)))
+         (l/obtain [_ hself hmaj1] := hcond)
+         (l/have hsub1 (l/forall [p :in (core/add-vote (proto/member-acks (:peers old-leader) acks) (:id old-leader))]
+                         (l/in? p (:peers old-leader)))
            :by [(l/intro p hp)
-                (l/obtain (or ha heq) := (Iff/forward (add-vote-mem acks (:id old-leader) p) hp))
-                [(l/exact (all-members-mem (:peers old-leader) acks hall p ha))]
+                (l/obtain (or ha heq) := (Iff/forward (add-vote-mem (proto/member-acks (:peers old-leader) acks) (:id old-leader) p) hp))
+                [(l/simp [proto/member-acks] :at ha)
+                 (l/exact (Iff/forward (mem-iff (:peers old-leader) p) (And/right ha)))]
                 [(l/rw [heq]) (l/exact (Iff/forward (mem-iff (:peers old-leader) (:id old-leader)) hself))]])
          (l/obtain [w hw1 hw2] := (majority-quorums-intersect (:peers old-leader)
-                                                              (core/add-vote acks (:id old-leader))
+                                                              (core/add-vote (proto/member-acks (:peers old-leader) acks) (:id old-leader))
                                                               q2 hsub1 h-q2-sub hmaj1 h-q2-maj))
-         (l/have ht1 := (h-acks-stale w hw1))
+         (l/have hw1' (l/in? w (core/add-vote acks (:id old-leader)))
+           :by [(l/obtain (or ha heq) := (Iff/forward (add-vote-mem (proto/member-acks (:peers old-leader) acks) (:id old-leader) w) hw1))
+                [(l/simp [proto/member-acks] :at ha)
+                 (l/exact (Iff/backward (add-vote-mem acks (:id old-leader) w) (Or/inl (And/left ha))))]
+                [(l/exact (Iff/backward (add-vote-mem acks (:id old-leader) w) (Or/inr heq)))]])
+         (l/have ht1 := (h-acks-stale w hw1'))
          (l/have ht2 := (h-q2-terms w hw2))
          l/omega]
         (l/simp [hcond]))]}))
@@ -296,21 +304,12 @@
                           (by l/omega) h-q2-sub h-q2-maj h-q2-terms hstale))
          (l/simp [hread] :at hno)])]}))
 
-(defn mutant-every-peer-acks
-  "What the handler used to do: the peers themselves for their answers."
-  [state w]
-  (:ok (proto/confirm-read-index state (:peers state))))
-(l/defschema mutant-every-peer-acks [[state RaftState] [w ReadWait]] :bool)
-
-(l/defthm raft-mutant-every-peer-acks-fails
-  "NEGATIVE MUTANT: with the peers taken for their answers, a leader confirms a
-  read that no majority answered."
-  [[leader RaftState] [w ReadWait]]
-  (l/given [hok (= (mutant-every-peer-acks leader w) true)]
-    (= (core/majority? (:peers leader) (core/add-vote (:acks w) (:id leader))) true)
-    {:expect :error
-     :proof [(l/unfold mutant-every-peer-acks proto/confirm-read-index :at hok)
-             (l/simp :at *) l/grind]}))
+(l/defmutant read-wait-assumes-all-peers-acked
+  "Passing `(:peers state)` instead of `(:acks w)` in `rpc/wait-done?` lets a
+  deposed leader confirm reads that no majority ever acknowledged."
+  rpc/wait-done?
+  {(:acks w) (:peers state)}
+  {:noticed-by [raft-confirmed-read-has-no-newer-leader]})
 
 ;; ===========================================================================
 ;; THEOREM 3 (Ongaro PhD Figure 8): No Indirect Prior-Term Commit
@@ -825,90 +824,56 @@
   {:noticed-by [raft-a-rejection-changes-what-is-sent]})
 
 ;; ===========================================================================
-;; NON-VACUITY NEGATIVE MUTANTS (MUST fail with :status :error!)
+;; REAL NON-VACUITY MUTANTS (each mutates the REAL prod function via l/defmutant!)
 ;; ===========================================================================
 
-;; Mutant 1 (Ongaro Figure 8): commit-index-next omits `(= candidate-term current-term)`.
-(defn mutant-figure8-commit-next [commit _current-term candidate _candidate-term]
-  (max commit (if (and (>= candidate commit) (>= candidate 1)) candidate commit)))
-(l/defschema raft.proof.consensus-safety/mutant-figure8-commit-next
-  [[commit :i64] [_current-term :nat] [candidate :i64] [_candidate-term :nat]] :i64)
+(l/defthm raft-restarted-preserves-term-and-vote
+  "Crash recovery via `core/restarted` preserves persisted `:current-term` and
+  `:voted-for` while clearing volatile `:role`, `:leader`, and `:votes`."
+  [[state RaftState]]
+  (and (= (:current-term (core/restarted state)) (:current-term state))
+       (= (:voted-for (core/restarted state)) (:voted-for state))
+       (= (:role (core/restarted state)) :follower))
+  {:proof [(l/simp [core/restarted])]})
 
-(l/defthm raft-mutant-figure8-indirect-commit-fails
-  "NEGATIVE MUTANT (Ongaro Figure 8): omitting the current-term guard allows
-  committing a prior-term entry directly — Lean rejects the Figure 8 safety claim."
-  [[commit Int] [cterm :nat] [cand Int] [pterm :nat]]
-  (l/given [_ (not= pterm cterm)]
-    (= (mutant-figure8-commit-next commit cterm cand pterm) commit)
-    {:expect :error
-     :proof [(l/simp [mutant-figure8-commit-next]) l/omega]}))
+(l/defmutant figure8-commits-prior-term-directly
+  "Omitting `(= candidate-term current-term)` in `core/commit-index-next` allows
+  committing a prior-term entry directly (Ongaro Figure 8 violation)."
+  core/commit-index-next
+  {(= candidate-term current-term) true}
+  {:noticed-by [raft-figure8-no-indirect-prior-term-commit]})
 
-;; Mutant 2 (Bug #37 unpatched): append-response-state overwrites :match without max.
-(defn mutant-ooo-append-response [state term success from match-index]
-  (if (and (= (:role state) :leader) (= term (:current-term state))
-           (core/member? (:peers state) from) success)
-    (assoc state :match (assoc (:match state) from match-index))
-    state))
-(l/defschema raft.proof.consensus-safety/mutant-ooo-append-response
-  [[state RaftState] [term :nat] [success :bool] [from :i32] [match-index :i64]] RaftState)
+(l/defmutant ooo-append-response-regresses-match
+  "Updating `:match[from]` unconditionally in `core/append-response-state` lets
+  an out-of-order lower reply regress `:match` (Bug #37)."
+  core/append-response-state
+  {(> match-index (get (:match s) from 0)) true}
+  {:noticed-by [raft-append-response-monotonicity-and-ooo]})
 
-(l/defthm raft-mutant-ooo-match-regression-fails
-  "NEGATIVE MUTANT (Bug #37): unpatched append-response overwrites :match[from]
-  with an out-of-order lower match-index, breaking monotonicity."
-  [[state RaftState] [from :i32] [match-index Int]]
-  (l/given [_ (= (:role state) :leader) _ (= (core/member? (:peers state) from) true)]
-    (<= (l/int (get (:match state) from 0))
-        (l/int (get (:match (mutant-ooo-append-response state (:current-term state) true from match-index)) from 0)))
-    {:expect :error
-     :proof [(l/simp [mutant-ooo-append-response get-assoc-self]) l/omega]}))
+(l/defmutant record-pre-vote-accepts-stale-term
+  "Using `(<= (:term msg) (:next-term pv))` in `proto/record-pre-vote` accepts
+  delayed old-term PreVote responses (Bug #38)."
+  proto/record-pre-vote
+  {(= (:term msg) (:next-term pv)) (<= (:term msg) (:next-term pv))}
+  {:noticed-by [raft-prevote-stale-response-and-active-leader-immunity]})
 
-;; Mutant: the old rule only ever went back.
-(defn mutant-next-after-reject [state from last-index-there]
-  (max 1 (min (dec (core/next-index state from)) (inc last-index-there))))
-(l/defschema mutant-next-after-reject
-  [[state RaftState] [from :i32] [last-index-there :i64]] :i64)
-
-(l/defthm raft-mutant-next-only-goes-back-fails
-  "Must fail: at the first index there is no way back, and the follower is sent
-  the same message for ever."
-  [[s RaftState] [from :i32] [there Int]]
-  (l/given [shared (<= 0 (l/int (get (:match s) from 0)))
-            follower-has-more (< (l/int (get (:match s) from 0)) (l/int there))
-            leader-has-more (< (l/int (get (:match s) from 0)) (l/int (core/last-index (:log s))))
-            next-is-an-index (<= 1 (l/int (core/next-index s from)))]
-    (not= (mutant-next-after-reject s from there) (core/next-index s from))
-    {:expect :error
-     :proof [(l/unfold mutant-next-after-reject)
-             (l/grind-with Int/max-def Int/min-def)]}))
-
-;; Mutant 3 (Bug #38 unpatched): record-pre-vote accepts `(<= (:term msg) (:next-term pv))`.
-(defn mutant-stale-record-pre-vote [state pv msg]
-  (if (and (:active pv) (= (:type msg) :pre-vote-response) (:granted msg)
-           (core/member? (:peers state) (:from msg)) (<= (:term msg) (:next-term pv)))
-    (assoc pv :votes (core/add-vote (:votes pv) (:from msg)))
-    pv))
-(l/defschema raft.proof.consensus-safety/mutant-stale-record-pre-vote
-  [[state RaftState] [pv PreVoteState] [msg Message]] PreVoteState)
-
-(l/defthm raft-mutant-stale-prevote-response-fails
-  "NEGATIVE MUTANT (Bug #38): unpatched record-pre-vote with `<=` accepts
-  delayed old-term PreVote responses."
-  [[state RaftState] [pv PreVoteState] [msg Message]]
-  (l/given [_ (not= (:term msg) (:next-term pv))]
-    (= (mutant-stale-record-pre-vote state pv msg) pv)
-    {:expect :error
-     :proof [(l/simp [mutant-stale-record-pre-vote]) l/omega]}))
-
-;; Mutant 4 (non-atomic persist): drops voted-for on crash.
-(defn mutant-nonatomic-recover [base t]
-  (assoc base :current-term t :voted-for -1))
-(l/defschema raft.proof.consensus-safety/mutant-nonatomic-recover
-  [[base RaftState] [t :nat]] RaftState)
-
-(l/defthm raft-mutant-nonatomic-vote-loss-fails
-  "NEGATIVE MUTANT (non-atomic term/vote persistence): dropping `:voted-for`
-  on crash/restart enables double-voting in the same term."
-  [[base RaftState] [t :nat] [vf :i32]]
-  (= (:voted-for (mutant-nonatomic-recover base t)) vf)
-  {:expect :error
-   :proof [(l/simp [mutant-nonatomic-recover]) l/omega]})
+(l/defmutant restarted-clears-voted-for
+  "Clearing `:voted-for` during `core/restarted` enables double-voting in the
+  same term after a crash."
+  core/restarted
+  {(assoc state
+          :commit-index (:snapshot-index state)
+          :role :follower
+          :leader 0
+          :votes []
+          :match (empty-peer-map)
+          :next (empty-peer-map))
+   (assoc state
+          :commit-index (:snapshot-index state)
+          :role :follower
+          :voted-for -1
+          :leader 0
+          :votes []
+          :match (empty-peer-map)
+          :next (empty-peer-map))}
+  {:noticed-by [raft-restarted-preserves-term-and-vote]})

@@ -38,6 +38,21 @@ The exact same design makes code both formally provable and fast to deterministi
 - **Keep pure decision functions crisp and separate from I/O wrappers:** Functions like `pre-vote-grant-condition?`, `peer-has-rows?`, `has-all-rows?`, `next-address`, `add-read-ack`, and `with-part!` are trivial to prove universally and reuse directly inside imperative wrappers.
 - **Resolve limits once at construction:** Avoid reading dynamic/env globals inside hot loops; store validated limits as struct/map fields so proofs quantify universally over arbitrary valid limits.
 
+### 3.1 Model Refinement Obligations & Coverage Scope
+
+Multi-node distributed cluster theorems (`raft.proof.{crash,servers,entries,logmatch,commit,client,membership,node,system,reads}-safety`) are proved over the real `raft.core`, `raft.protocol`, `raft.ops`, `raft.cluster`, `raft.sm`, and `raft.server` code, **conditional on 6 abstract I/O boundary `l/defmodel`s in `raft.proof.world`** (plus `l/model-cprotocols!` handle dispatch models for `Disk`, `Links`, `PeerWire`, and `Observer`). Every real implementation behind those 6 models is proved separately without `l/defmodel`:
+
+| Abstract `l/defmodel` (`raft.proof.world`) | What It Abstracts | Un-Mocked Real Code Proved In |
+| --- | --- | --- |
+| `raft.server/send!` → `send-model` | Logs sent messages onto abstract world network (normalizes `:round` to `default-round`) | `raft.proof.cut-off` (CheckQuorum `:round` tagging), `raft.proof.peer-links`, `raft.proof.full-coverage-cli-safety` |
+| `raft.server/room` → `room-model` | Reads peer send-window room from abstract step map | `raft.proof.limited-sends` (real link queue room & backpressure) |
+| `raft.server/note-asked!` → `note-asked-model` | No-op on abstract world (CheckQuorum window tracking) | `raft.proof.cut-off` (real `protocol/listen` + `cut-off?` + `:round` window) |
+| `raft.server/note-answer!` → `note-answer-model` | No-op on abstract world (CheckQuorum ack tracking) | `raft.proof.cut-off` (real `protocol/hear` + `:round` filtering) |
+| `raft.server/persist!` → `persist-model` | Logs persisted `RaftState` snapshot onto abstract world disk | `raft.proof.disk` (`a-node-that-starts-has-what-it-saved` over real `raft.storage` + `raft.durable` + `raft.bin`) |
+| `raft.server/reset-deadline!` → `reset-deadline-model` | Sets abstract election deadline | `raft.proof.system-safety` (`raft-whole-system-handle-stale-term-timer`), `raft.proof.partial-synchrony-liveness` |
+
+**Static reachability vs. behavioral completeness:** `raft/` enforces a `100.0%` Lean function-coverage gate (`569/569` functions reached by proved theorems). That guarantees zero dead/unproved functions, **not** that every timing or operational property is formalized: specifically, [full_coverage_cli_safety.jank](raft/proofs/raft/proof/full_coverage_cli_safety.jank#L1014) explicitly discloses 1 `:expect :missed` timing mutant (`tcp/dial!` vs. blocking `tcp/connect!` 2s timeout, verified live by `silent-peer-run/a-silent-peer-holds-nobody-up?` rather than in Lean).
+
 ---
 
 ## 4. Practical `jank2lean` Patterns & Gotchas
@@ -45,7 +60,7 @@ The exact same design makes code both formally provable and fast to deterministi
 Lessons learned directly while proving `raft` and `db`:
 
 - **Zero `.lean` files:** Write everything in `.jank`. Register new proof suites in `tools/manifest.txt` and `tools/shards.json` (and `tools/expected-status.txt` only for `@eval` outputs).
-- **Zero `l/defmodel` over jank code:** Only stub thin C++/POSIX FFI boundaries with `l/defcpp-model`. Always translate real jank functions via `l/defschema`.
+- **Minimal, explicit `l/defmodel` boundary (and refinement obligations):** Never stub core consensus/storage logic. Only stub thin C++/POSIX FFI boundaries with `l/defcpp-model` and protocol-dispatch / abstract-world I/O boundaries with `l/defmodel` (see **§3.1 Model Refinement Obligations** below). Always translate real jank functions via `l/defschema`.
 - **Protocol handles in Lean:** Use `(l/model-cprotocols! Handle [Proto] [Impl1 Impl2 ...])`. Single-unit-impl handles dispatch directly; multi-impl handles generate a Lean inductive (`l/cases` over constructors).
 - **Avoid `(or opt fallback)` inside specs/theorems:** Inside `l/defspec`/`l/defprop`/proofs, `or` parses as Lean `Prop` `Or`, not `Option.getD`. Put `(defn opts-disk [opts] (or (:raft.io/disk opts) durable/os-disk))` in production jank with `l/defschema` so `jank2lean` emits `Option.getD` cleanly.
 - **Prove general `opts` lemmas, specialize 1-arity in 1 line:** Prove `opening-with-opts` for any `Opts` struct; the default-opts theorem follows by definitional equality (`{}` = `default`).
@@ -85,6 +100,7 @@ Across 100M+ TLC states and adversarial code audits (`raft/.specular-lite/report
 3. **Volatile vs. durable state mismatches hide across crashes and log compaction:** Storing peer addresses only in Raft log entries + RAM (`DB-D2`), reporting in-memory `applied` instead of durable `flushed` (`DB-D1`), or resetting an in-memory HTTP counter to `0` on restart (`DB-D3`) all look valid in single-boot runs and only fail after compaction, restart, or `db.copy`. *Rule:* State durability invariants explicitly as *"every state relied on after reboot or copy is backed by a persisted engine/WAL record, never volatile RAM alone."*
 4. **Pointwise happy-path specs miss relational continuation and boundary invariants:** Proving each page of `watch/changes-since` contains valid events missed that resuming from `:next-version` dropped sibling keys of a split multi-key transaction (`DB-D4`), and missed that `(< from-version (dec oldest))` disagreed by 1 with `rows/deleted-by?` (`DB-D5`); proving `kv-route-kind` on complete HTTP strings missed TCP chunking (`DB-D8b`). *Rule:* Prove **relational** properties across calls (`a ∈ page ∧ b ∈ ordered ∧ ver(b) ≤ ver(a) ⇒ b ∈ page`), tie retention checks directly to the exact GC predicate (`rows/deleted-by?`), and model incomplete/partial wire frames.
 5. **Simulator drivers have coverage blind spots that adversarial TLA+ model checking exposes:** Our 108-hour DST ran high-churn traffic, yet never synthesized a bare empty-log leadership transfer (`R-D9A`), a multi-window delayed CheckQuorum reply (`R-D8`), a split-TCP HTTP POST (`DB-D8b`), or an empty-merge compaction (`DB-D11`). *Rule:* Combine Lean proofs (universal over all inputs), DST (long multi-hour chaos with real C++/POSIX/disk code), and TLA+/TLC + adversarial code audits (exhaustive corner-case interleavings & protocol-edge seams).
+6. **Negative-only safety guards do not catch a silently broken persisted reader:** `db.backup/read-saved-source` accidentally looked up `(:value dec)` instead of `(:val dec)` on `raft.bin/decode-frame`, returning `nil` on every call. Our `DB-D6` safety theorem (`saved-of = nil ∨ saved-of ≠ of ⇒ existing-run-bytes = {}`) passed vacuously because `nil` always takes the safe reject path (silently breaking incremental SST reuse, caught by `run-phase-c-verify.sh`). *Rule:* Never prove only the reject-on-`nil` safety half of a persisted guard — always also prove the **positive encode→decode round-trip** (`read(write(x)) = some x`) with a mutant on the reader key!
 
 ---
 
