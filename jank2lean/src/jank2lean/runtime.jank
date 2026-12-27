@@ -277,7 +277,7 @@
       short)))
 
 (defn spec-type [sp env]
-  (if (= (:ret sp) "Prop") "Prop" (binder-type (:ret sp) env)))
+  (if (= (:ret sp) "Prop") "Prop" (binder-type (:ret sp) (assoc env :ns (:ns sp)))))
 
 (defn source-of [sym ctx]
   (if (and (symbol? sym) (= (namespace sym) "cpp"))
@@ -3290,17 +3290,23 @@
       :else (expr->lean x env))))
 
 (defn value-call->lean
-  "A call of what `f`, an expression, gives, as in ((:apply machine) store command)."
+  "A call of what `f`, an expression, gives, as in ((:apply machine) store command)
+  or a 0-arity thunk ((:clock server))."
   [f args env]
   (let [t (when (seq? f) (infer-type f env))
-        [takes _] (fn-type-parts t (count args))]
+        thunk? (and (empty? args) t
+                    (or (str/starts-with? t "(Unit → ")
+                        (str/starts-with? t "Unit → ")))
+        [takes _] (if thunk? [["Unit"] nil] (fn-type-parts t (count args)))]
     (when-not takes
       (unsupported! (str "a call of " (pr-str f) ", which is no function that Lean knows (it is "
                          (or t "a collection") "): call `get`, or a function")))
-    (str "(" (expr->lean f env)
-         (reduce (fn [acc [i x]] (str acc " " (arg->lean x env (get takes i))))
-                 "" (map-indexed vector args))
-         ")")))
+    (if thunk?
+      (str "(" (expr->lean f env) " ())")
+      (str "(" (expr->lean f env)
+           (reduce (fn [acc [i x]] (str acc " " (arg->lean x env (get takes i))))
+                   "" (map-indexed vector args))
+           ")"))))
 
 (defn expr->lean
   ([e env] (expr->lean e env nil))
@@ -3376,7 +3382,8 @@
 
           (spec-of-sym op env)
             (let [sp (spec-of-sym op env)
-                  takes (mapv (fn [[_ ty]] (binder-type ty env)) (partition 2 (:binders sp)))]
+                  senv (assoc env :ns (:ns sp))
+                  takes (mapv (fn [[_ ty]] (binder-type ty senv)) (partition 2 (:binders sp)))]
               (str "(" (spec-lean-name sp)
                    (reduce (fn [acc [i x]] (str acc " " (arg->lean x env (get takes i))))
                            "" (map-indexed vector args))
@@ -3853,6 +3860,13 @@
               (= opn "bit-and") (= opn "bit-or") (= opn "bit-xor") (= opn "bit-not")
               (= opn "bit-shift-left") (= opn "bit-shift-right") (= opn "unsigned-bit-shift-right"))
             (if (some (fn [a] (= "Int" (infer-type a env))) args) "Int" "Int32")
+          (seq? op)
+            (let [t (infer-type op env)]
+              (if (and (empty? args) t
+                       (or (str/starts-with? t "(Unit → ")
+                           (str/starts-with? t "Unit → ")))
+                (or (second (fn-type-parts t 1)) "Int32")
+                (or (second (fn-type-parts t (count args))) "Int32")))
           :else (let [key (resolved-key op (:ns env))]
                   (or (fn-value-ret-type op env (count args))
                       (get (:types env) key)

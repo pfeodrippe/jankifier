@@ -1,0 +1,240 @@
+(ns db.proof.lower-refinement
+  "Phase H.3 & H.4 for `db`: Mechanical C++ AST Translation & Refinement (`db.disk`
+  `db_cpp::ReadPartBounds` via `libclang`) + Automated D2 Deep-IR Translation
+  Certificates Over Live Jank Analyzer IR of Production `db` Functions.
+
+  Zero hand-written `.lean` files, zero `l/raw-tactic`, standard Lean axioms only.
+
+  What is proved:
+  1. `cpp-read-part-bounds-refines-spec`: mechanically `libclang`-translated C++
+     `db_cpp::ReadPartBounds::{can_read,remaining,next_offset}` (called directly
+     by production `db_read_part` in `db/src/db/disk.jank`) strictly enforces
+     `fd >= 0`, `at >= 0`, `n > 0`, and `at + n <= INT64_MAX` (preventing signed
+     64-bit `off_t` overflow), and guarantees positive progress `0 < remaining <= n`
+     and safe offset bounds `at <= next_offset < at + n <= INT64_MAX` on every
+     `pread` loop iteration.
+  2. Two C++ negative mutants (`ReadPartNoOverflowGuard`, `ReadPartNegAtAllowed`)
+     verified to FAIL (`:expect :error`) against the same refinement theorems.
+  3. Automated D2 Deep-IR certificates (`jank2lean.d2-cert/def-auto-d2-cert`)
+     extracted directly from the LIVE jank compiler Analyzer IR of real
+     production `db.lease/{expired?,alive?}`, `db.http-kv/max-http-body-bytes`,
+     `db.txn/max-size`, and `db.bloom/default-bits`, plus composed universal
+     safety theorem `d2-composed-db-lease-and-limits-safety` directly over
+     `d2-eval` + negative D2 mutant."
+  (:require [jank2lean :as l :refer [by ?_]]
+            [jank2lean.d2-cert :as d2]
+            [db.disk :as disk]
+            [db.bloom :as bloom]
+            [db.http-kv :as http-kv]
+            [db.lease :as lease]
+            [db.txn :as txn]
+            [lean.int32 :as Int32]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Mechanical libclang C++ AST Wrappers on REAL `db_cpp::ReadPartBounds`
+;; ---------------------------------------------------------------------------
+
+(defn cpp-can-read [^(:* cpp/db_cpp.ReadPartBounds) b fd at n]
+  (.can_read b fd at n))
+(l/defschema cpp-can-read
+  [[b [:* cpp/db_cpp.ReadPartBounds]] [fd :i32] [at :i64] [n :i64]]
+  :bool)
+
+(defn cpp-remaining [^(:* cpp/db_cpp.ReadPartBounds) b n have]
+  (.remaining b n have))
+(l/defschema cpp-remaining
+  [[b [:* cpp/db_cpp.ReadPartBounds]] [n :i64] [have :i64]]
+  :i64)
+
+(defn cpp-next-offset [^(:* cpp/db_cpp.ReadPartBounds) b at have]
+  (.next_offset b at have))
+(l/defschema cpp-next-offset
+  [[b [:* cpp/db_cpp.ReadPartBounds]] [at :i64] [have :i64]]
+  :i64)
+
+;; Pure mathematical reference specification for `db_read_part` bounds
+(defn read-part-spec? [fd at n]
+  (and (>= fd 0)
+       (>= at 0)
+       (> n 0)
+       (<= (+ at n) 9223372036854775807)))
+(l/defschema read-part-spec? [[fd :i32] [at :i64] [n :i64]] :bool)
+
+(l/defthm cpp-read-part-bounds-refines-spec
+  "C++ REFINEMENT (∀ fd :i32, at n have :i64):
+  Mechanically `libclang`-translated production `db_cpp::ReadPartBounds` refines
+  the overflow-free POSIX `pread` specification:
+  1. `can_read(fd, at, n)` holds iff `fd >= 0 ∧ at >= 0 ∧ n > 0 ∧ at + n <= INT64_MAX`
+     (zero signed 64-bit `off_t` overflow when computing `at + have`).
+  2. Whenever `can_read(fd, at, n)` and `0 <= have < n`, `remaining(n, have) = n - have > 0`
+     and `at <= next_offset(at, have) = at + have < at + n <= INT64_MAX`.
+  3. Whenever `have >= n` (loop complete) or `have < 0`, `remaining(n, have) = 0`."
+  [[b [:* cpp/db_cpp.ReadPartBounds]] [fd :i32] [at :i64] [n :i64] [have :i64]]
+  (and (l/iff (= (cpp-can-read b fd at n) true)
+              (and (<= 0 (l/int fd))
+                   (<= 0 at)
+                   (< 0 n)
+                   (<= (+ (l/int at) (l/int n)) 9223372036854775807)))
+       (l/=> (and (= (cpp-can-read b fd at n) true)
+                  (<= 0 have)
+                  (< have n))
+             (and (= (cpp-remaining b n have) (- (l/int n) (l/int have)))
+                  (< 0 (cpp-remaining b n have))
+                  (= (cpp-next-offset b at have) (+ (l/int at) (l/int have)))
+                  (<= at (cpp-next-offset b at have))
+                  (< (cpp-next-offset b at have) (+ (l/int at) (l/int n)))
+                  (<= (+ (l/int at) (l/int n)) 9223372036854775807)))
+       (l/=> (or (< have 0) (<= n have))
+             (= (cpp-remaining b n have) 0)))
+  {:proof
+   [(l/refine [?_ ?_ ?_])
+    [(l/simp [cpp-can-read Int32/<=-by-value Int32/less-by-value l/jank-wrap64])
+     l/omega]
+    [(l/intro h)
+     (l/obtain [hcan h1 h2] := h)
+     (l/simp [cpp-can-read Int32/<=-by-value Int32/less-by-value l/jank-wrap64] :at hcan)
+     (l/simp [cpp-remaining cpp-next-offset l/jank-wrap64])
+     (l/have hnot (not (or (< have 0) (<= n have))) :by [l/omega])
+     (l/simp [hnot])
+     l/omega]
+    [(l/intro h)
+     (l/simp [cpp-remaining])
+     (l/intro h1 h2)
+     l/omega]]})
+
+;; ---------------------------------------------------------------------------
+;; 2. C++ Negative Mutants (MUST FAIL -> :error!)
+;; ---------------------------------------------------------------------------
+
+(cpp/raw "namespace db_cpp_mutants {
+  struct ReadPartNoOverflowGuard {
+    int32_t tag;
+    bool can_read(int32_t fd, int64_t at, int64_t n) const {
+      return fd >= 0 && at >= 0 && n > 0;
+    }
+  };
+  struct ReadPartNegAtAllowed {
+    int32_t tag;
+    bool can_read(int32_t fd, int64_t at, int64_t n) const {
+      return fd >= 0 && n > 0 && n <= 9223372036854775807LL;
+    }
+  };
+}")
+
+(defn mutant-cpp-can-read-no-ovf [^(:* cpp/db_cpp_mutants.ReadPartNoOverflowGuard) b fd at n]
+  (.can_read b fd at n))
+(l/defschema mutant-cpp-can-read-no-ovf
+  [[b [:* cpp/db_cpp_mutants.ReadPartNoOverflowGuard]] [fd :i32] [at :i64] [n :i64]]
+  :bool)
+
+(defn mutant-cpp-can-read-neg-at [^(:* cpp/db_cpp_mutants.ReadPartNegAtAllowed) b fd at n]
+  (.can_read b fd at n))
+(l/defschema mutant-cpp-can-read-neg-at
+  [[b [:* cpp/db_cpp_mutants.ReadPartNegAtAllowed]] [fd :i32] [at :i64] [n :i64]]
+  :bool)
+
+(l/defthm cpp-mutant-read-part-no-overflow-guard-fails
+  "C++ MUTANT: omitting `n <= INT64_MAX - at` permits `at + n` signed 64-bit `off_t` overflow."
+  [[b [:* cpp/db_cpp_mutants.ReadPartNoOverflowGuard]] [fd :i32] [at :i64] [n :i64]]
+  (l/=> (= (mutant-cpp-can-read-no-ovf b fd at n) true)
+        (<= (+ at n) 9223372036854775807))
+  {:expect :error
+   :proof [(l/simp [mutant-cpp-can-read-no-ovf Int32/<=-by-value]) l/omega]})
+
+(l/defthm cpp-mutant-read-part-neg-at-fails
+  "C++ MUTANT: omitting `at >= 0` permits negative `pread` offsets."
+  [[b [:* cpp/db_cpp_mutants.ReadPartNegAtAllowed]] [fd :i32] [at :i64] [n :i64]]
+  (l/=> (= (mutant-cpp-can-read-neg-at b fd at n) true)
+        (<= 0 at))
+  {:expect :error
+   :proof [(l/simp [mutant-cpp-can-read-neg-at Int32/<=-by-value]) l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Automated D2 Deep-IR Certificates on Live Production `db` Analyzer IR
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.lease/expired? [[expires-at :i32] [version :i32]] :bool)
+(l/defschema db.lease/alive? [[expires-at :i32] [version :i32]] :bool)
+(l/defschema db.http-kv/max-http-body-bytes [] :i32)
+(l/defschema db.txn/max-size [] :i32)
+(l/defschema db.bloom/default-bits [] :i32)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-lease-expired auto-ir-db-lease-expired
+  db.lease/expired? :i32 [[expires-at :i32] [version :i32]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-lease-alive auto-ir-db-lease-alive
+  db.lease/alive? :i32 [[expires-at :i32] [version :i32]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-http-max-body auto-ir-db-http-max-body
+  db.http-kv/max-http-body-bytes :i32 [] :i32)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-txn-max-size auto-ir-db-txn-max-size
+  db.txn/max-size :i32 [] :i32)
+
+(d2/def-auto-d2-cert d2-cert-auto-db-bloom-bits auto-ir-db-bloom-bits
+  db.bloom/default-bits :i32 [] :i32)
+
+(l/defthm d2-composed-db-lease-and-limits-safety
+  "DEEP-IR COMPOSED THEOREM FOR `db` (TCB-SHRUNK, ∀ expires-at version :i32):
+  Proves DIRECTLY over `d2-eval` on the LIVE jank Analyzer IR of real `db.lease`,
+  `db.http-kv`, `db.txn`, and `db.bloom`:
+  1. `db.lease/alive?` and `db.lease/expired?` are strict logical complements
+     for ALL `(expires-at, version)` (never both true, never both false).
+  2. `db.http-kv/max-http-body-bytes` (921,600) is strictly positive and strictly
+     bounded by `db.txn/max-size` (1,000,000), so HTTP KV writes never exceed
+     Raft/DB transaction byte caps.
+  3. `db.bloom/default-bits` (4,096) is strictly positive."
+  [[expires-at :i32] [version :i32]]
+  (and (= (d2/d2-as-bool (d2/d2-eval (auto-ir-db-lease-alive)
+                                     [(d2/dv-i32 expires-at) (d2/dv-i32 version)]))
+          (not (d2/d2-as-bool (d2/d2-eval (auto-ir-db-lease-expired)
+                                          [(d2/dv-i32 expires-at) (d2/dv-i32 version)]))))
+       (< 0 (l/int (d2/d2-as-i32 (d2/d2-eval (auto-ir-db-http-max-body) []))))
+       (<= (l/int (d2/d2-as-i32 (d2/d2-eval (auto-ir-db-http-max-body) [])))
+           (l/int (d2/d2-as-i32 (d2/d2-eval (auto-ir-db-txn-max-size) []))))
+       (< 0 (l/int (d2/d2-as-i32 (d2/d2-eval (auto-ir-db-bloom-bits) [])))))
+  {:uses [d2-cert-auto-db-lease-alive d2-cert-auto-db-lease-expired
+          d2-cert-auto-db-http-max-body d2-cert-auto-db-txn-max-size
+          d2-cert-auto-db-bloom-bits]
+   :proof
+   [(l/rw [(d2-cert-auto-db-lease-alive expires-at version)
+           (d2-cert-auto-db-lease-expired expires-at version)
+           (d2-cert-auto-db-http-max-body)
+           (d2-cert-auto-db-txn-max-size)
+           (d2-cert-auto-db-bloom-bits)])
+    (l/simp [d2/d2-as-bool d2/d2-as-i32 lease/alive? lease/expired?
+             http-kv/max-http-body-bytes txn/max-size bloom/default-bits
+             Int32/<=-by-value Int32/less-by-value])]} )
+
+;; Negative D2 mutant: buggy `<=` instead of `<` for `alive?` breaks strict complementarity!
+(defn buggy-lease-alive? [expires-at version]
+  (<= version expires-at))
+(l/defschema buggy-lease-alive? [[expires-at :i32] [version :i32]] :bool)
+
+(l/defthm d2-db-mutant-buggy-lease-alive-fails
+  "NEGATIVE D2 MUTANT: using `<=` instead of `<` in `alive?` FAILS to certify
+  against the REAL live Analyzer IR of `db.lease/alive?`."
+  [[expires-at :i32] [version :i32]]
+  (= (d2/d2-eval (auto-ir-db-lease-alive) [(d2/dv-i32 expires-at) (d2/dv-i32 version)])
+     (d2/dv-bool (buggy-lease-alive? expires-at version)))
+  {:expect :error
+   :proof
+   [(l/simp [auto-ir-db-lease-alive buggy-lease-alive?
+             d2/d2-eval d2/d2-step d2/d2-eval-un d2/d2-eval-bin
+             d2/d2-reg-get d2/d2-as-i32 d2/d2-as-bool])
+    l/omega]})
+
+;; Live runtime conformance check (real db fns vs D2 Analyzer IR)
+(defn live-conformance? []
+  (and (= (d2/d2-eval (auto-ir-db-lease-alive) [(d2/dv-i32 10) (d2/dv-i32 9)])
+          (d2/dv-bool (lease/alive? 10 9)))
+       (= (d2/d2-eval (auto-ir-db-lease-alive) [(d2/dv-i32 10) (d2/dv-i32 10)])
+          (d2/dv-bool (lease/alive? 10 10)))
+       (= (d2/d2-eval (auto-ir-db-lease-expired) [(d2/dv-i32 10) (d2/dv-i32 10)])
+          (d2/dv-bool (lease/expired? 10 10)))
+       (= (d2/d2-eval (auto-ir-db-http-max-body) [])
+          (d2/dv-i32 (http-kv/max-http-body-bytes)))
+       (= (d2/d2-eval (auto-ir-db-txn-max-size) [])
+          (d2/dv-i32 (txn/max-size)))
+       (= (d2/d2-eval (auto-ir-db-bloom-bits) [])
+          (d2/dv-i32 (bloom/default-bits)))))

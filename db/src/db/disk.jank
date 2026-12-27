@@ -5,6 +5,22 @@
             [raft.bin :as bin]
             [raft.durable :as durable]))
 
+(cpp/raw "namespace db_cpp {
+  struct ReadPartBounds {
+    int32_t tag;
+    bool can_read(int32_t fd, int64_t at, int64_t n) const {
+      return fd >= 0 && at >= 0 && n > 0 && n <= 9223372036854775807LL - at;
+    }
+    int64_t remaining(int64_t n, int64_t have) const {
+      if (have < 0 || have >= n) return 0;
+      return n - have;
+    }
+    int64_t next_offset(int64_t at, int64_t have) const {
+      return at + have;
+    }
+  };
+}")
+
 (cpp/raw "#include <cstdint>
 #include <string>
 #include <dirent.h>
@@ -18,16 +34,19 @@
 extern \"C\" jank::runtime::object_ref db_read_part(const char* path, long at, long n) {
   std::string raw;
   int fd = open(path, O_RDONLY);
-  if(fd >= 0 && at >= 0 && n > 0) {
+  db_cpp::ReadPartBounds bounds{0};
+  if(bounds.can_read(fd, (int64_t)at, (int64_t)n)) {
     raw.resize((size_t)n);
-    size_t have = 0;
-    while(have < (size_t)n) {
-      ssize_t got = pread(fd, raw.data() + have, (size_t)n - have, (off_t)(at + (long)have));
+    int64_t have = 0;
+    while(bounds.remaining((int64_t)n, have) > 0) {
+      int64_t rem = bounds.remaining((int64_t)n, have);
+      int64_t off = bounds.next_offset((int64_t)at, have);
+      ssize_t got = pread(fd, raw.data() + (size_t)have, (size_t)rem, (off_t)off);
       if(got < 0 && errno == EINTR) continue;
       if(got <= 0) break;
-      have += (size_t)got;
+      have += (int64_t)got;
     }
-    raw.resize(have);
+    raw.resize((size_t)have);
   }
   if(fd >= 0) close(fd);
   return jank::runtime::make_box<jank::runtime::obj::persistent_string>(raw);

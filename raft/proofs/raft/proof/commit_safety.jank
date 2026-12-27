@@ -67,36 +67,36 @@
   [[st RaftState] [step Step]] [:vec WorldEvent]
   (if (= (:kind step) :tick)
     (if (= (:role st) :leader)
-      (cs/append-sends (w/model-server st) (es/handled-state st step) (:learners step) (:rooms step))
+      (cs/append-sends (w/model-server st) (es/handled-state st step) (:learners step) (:asked step))
       (if (core/member? (:peers st) (:id st))
         (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
               (if (= (:role (es/handled-state st step)) :leader)
-                (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step))
+                (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:asked step))
                 (map (fn [m] (cs/send-event (w/model-server st) (es/handled-state st step) m))
                      (cs/vote-msgs (w/model-server st) (es/handled-state st step)))))
         []))
     (if (= (:kind step) :submit)
       (if (cluster/takes? st [(:command step)])
         (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
-              (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step)))
+              (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:asked step)))
         [])
       (if (= (:kind step) :submit-client)
         (if (and (cluster/takes? st [(:command step)])
                  (core/new-client-request? st (:client-id step) (:request-id step)))
           (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
-                (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step)))
+                (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:asked step)))
           [])
         (if (= (:kind step) :compact)
           [{:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}]
           (if (= (:kind step) :add-peer)
             (if (core/can-add-peer? st (:peer step))
               (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
-                    (cs/append-sends (w/model-server st) (es/handled-state st step) (:learners step) (:rooms step)))
+                    (cs/append-sends (w/model-server st) (es/handled-state st step) (:learners step) (:asked step)))
               [])
             (if (= (:kind step) :remove-peer)
               (if (core/can-remove-peer? st (:peer step))
                 (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
-                      (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step)))
+                      (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:asked step)))
                 [])
               (if (= (:type (:msg step)) :request-vote)
                 [{:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
@@ -105,7 +105,7 @@
                 (if (= (:type (:msg step)) :request-vote-response)
                   (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
                         (if (server/became-leader? (:role st) (:role (es/handled-state st step)))
-                          (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step))
+                          (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:asked step))
                           []))
                   (if (= (:type (:msg step)) :append-entries)
                     [{:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
@@ -114,11 +114,11 @@
                     (if (= (:type (:msg step)) :append-entries-response)
                       (cons {:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
                             (if (server/sends-more? st (es/handled-state st step) (:msg step)
-                                                    (cs/room-of (:rooms step) (:from (:msg step))))
+                                                    (cs/room-of (cs/asked-after-answer (:asked step) (:msg step)) (:from (:msg step))))
                               [(cs/send-event (w/model-server st) (es/handled-state st step)
                                               (cluster/replicate-msg (es/handled-state st step)
                                                                      (:from (:msg step))
-                                                                     (cs/room-of (:rooms step) (:from (:msg step)))))]
+                                                                     (cs/room-of (cs/asked-after-answer (:asked step) (:msg step)) (:from (:msg step)))))]
                               []))
                       (if (= (:type (:msg step)) :install-snapshot)
                         [{:kind :persist :node (:id st) :msgs [] :state (es/handled-state st step)}
@@ -175,68 +175,73 @@
    [(l/unfold step-events es/handled-state)
     (l/if [elect (= (:kind step) :tick)]
       (l/if [was-leader (= (:role st) :leader)]
-        (l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? w/event elect was-leader
-                 cs/broadcast-append-world cs/append-sends cs/sends-to cs/not-members cs/send-event cs/room-of cs/broadcast-learners-world])
+        [(l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? w/event elect was-leader
+                  cs/broadcast-append-world cs/broadcast-learners-world])
+         (l/rw [(<- cs/append-sends-both)])
+         (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
         (l/if [mem (= (core/member? (:peers st) (:id st)) true)]
           [(l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? server/start-election!
                     w/persist-model w/event elect was-leader mem
-                    cs/broadcast-append-world cs/broadcast-vote-world cs/append-sends cs/sends-to cs/not-members cs/send-event cs/room-of
-                    cs/vote-msgs cs/broadcast-learners-world])
+                    cs/broadcast-append-world cs/broadcast-vote-world cs/vote-msgs cs/broadcast-learners-world])
            l/split
-           [(l/simp [cs/send-event cs/room-of])]
-           [(l/simp [cs/send-event cs/room-of])]]
+           [(l/simp) (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
+           [(l/simp [cs/send-event])]]
           (l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? server/start-election!
                    elect was-leader mem cs/broadcast-learners-world])))
       (l/if [submit (= (:kind step) :submit)]
-        [(l/simp [c/act w/model-server server/submit! server/submit-batch! metrics/inc-counter! core/append-commands w/persist-model w/event elect submit
-                  cs/broadcast-append-world cs/append-sends cs/sends-to cs/not-members cs/send-event cs/room-of])
+        [(l/simp [c/act w/model-server w/time-zero server/submit! server/submit-batch! metrics/inc-counter! core/append-commands w/persist-model w/event elect submit
+                  cs/broadcast-append-world])
          (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
-           (l/simp [takes (cs/who-takes-leads st _ takes)])
+           [(l/simp [takes (cs/who-takes-leads st _ takes)])
+            (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
            (l/simp [takes]))]
         (l/if [submit-c (= (:kind step) :submit-client)]
-          [(l/simp [c/act w/model-server server/submit-client! w/persist-model w/event elect submit submit-c
-                    cs/broadcast-append-world cs/append-sends cs/sends-to cs/not-members cs/send-event cs/room-of])
+          [(l/simp [c/act w/model-server w/time-zero server/submit-client! w/persist-model w/event elect submit submit-c
+                    cs/broadcast-append-world])
            (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
              (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
-               (l/simp [takes fresh (cs/who-takes-leads st _ takes)])
+               [(l/simp [takes fresh (cs/who-takes-leads st _ takes)])
+                (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
                (l/simp [takes fresh (cs/who-takes-leads st _ takes)]))
              (l/simp [takes]))]
           (l/if [cmp (= (:kind step) :compact)]
             (l/simp [c/act w/model-server server/compact! w/persist-model w/event elect submit submit-c cmp])
             (l/if [ap (= (:kind step) :add-peer)]
-              [(l/simp [c/act w/model-server server/add-peer! w/persist-model w/event elect submit submit-c cmp ap
-                        cs/broadcast-append-world cs/append-sends cs/sends-to cs/not-members cs/send-event cs/room-of cs/broadcast-learners-world])
+              [(l/simp [c/act w/model-server w/time-zero server/add-peer! w/persist-model w/event elect submit submit-c cmp ap
+                        cs/broadcast-append-world cs/broadcast-learners-world])
                (l/if [can (= (core/can-add-peer? st (:peer step)) true)]
                  [(l/obtain [_ leads _] := (can-add-peer-leader st (:peer step) can))
                   (l/have in-p := (append-add-peer-has-peer st (:peer step) can))
                   (l/have hfl := (filter-not-member-remove-learner (core/append-add-peer st (:peer step)) (:learners step) (:peer step) in-p))
-                  (l/simp [cs/not-members] :at hfl)
-                  (l/simp [can leads hfl])]
+                  (l/simp [can leads hfl cs/broadcast-learners-world])
+                  (l/rw [(<- cs/append-sends-both)])
+                  (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
                  (l/simp [can]))]
               (l/if [rp (= (:kind step) :remove-peer)]
-                [(l/simp [c/act w/model-server server/remove-peer! w/persist-model w/event elect submit submit-c cmp ap rp
-                          cs/broadcast-append-world cs/append-sends cs/sends-to cs/not-members cs/send-event cs/room-of])
+                [(l/simp [c/act w/model-server w/time-zero server/remove-peer! w/persist-model w/event elect submit submit-c cmp ap rp
+                          cs/broadcast-append-world])
                  (l/if [can (= (core/can-remove-peer? st (:peer step)) true)]
-                   (l/simp [can])
+                   [(l/simp [can]) (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
                    (l/simp [can]))]
-                [(l/simp [c/act w/model-server server/handle! server/send-entries! w/room-model w/persist-model w/send-model w/event
-                          w/reset-deadline-model elect submit submit-c cmp ap rp cs/broadcast-append-world cs/append-sends
-                          cs/sends-to cs/not-members cs/send-event cs/room-of
+                [(l/simp [c/act w/model-server server/handle! cs/note-answer-world cs/room-val-world cs/room-state-world
+                          cs/send-entries-step-eq cs/send-and-ask-step w/persist-model w/send-model w/event
+                          server/reset-deadline! w/time-zero elect submit submit-c cmp ap rp cs/broadcast-append-world
+                          cs/send-event
                           cs/handle-vote-reply-round cs/handle-append-reply-round cs/handle-snap-reply-round cs/replicate-msg-round-zero])
                  (l/if [rv (= (:type (:msg step)) :request-vote)]
                    (l/simp [rv])
                    (l/if [vr (= (:type (:msg step)) :request-vote-response)]
                      (l/if [won (= (server/became-leader? (:role st) (:role (core/handle-vote-response st (:msg step)))) true)]
-                       (l/simp [rv vr won])
+                       [(l/simp [rv vr won]) (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
                        (l/simp [rv vr won]))
                      (l/if [ae (= (:type (:msg step)) :append-entries)]
                        (l/simp [rv vr ae])
                        (l/if [ar (= (:type (:msg step)) :append-entries-response)]
                          (l/if [resend (= (server/sends-more? st (core/handle-append-response st (:msg step)) (:msg step)
-                                                              (cs/room-of (:rooms step) (:from (:msg step))))
+                                                              (cs/room-of (cs/asked-after-answer (:asked step) (:msg step)) (:from (:msg step))))
                                           true)]
-                           [(l/simp :only [cs/room-of] :at resend) (l/simp [rv vr ae ar resend])]
-                           [(l/simp :only [cs/room-of] :at resend) (l/simp [rv vr ae ar resend])])
+                           [(l/simp [rv vr ae ar resend])]
+                           [(l/simp [rv vr ae ar resend])])
                          (l/if [is (= (:type (:msg step)) :install-snapshot)]
                            (l/simp [rv vr ae ar is])
                            (l/simp [rv vr ae ar is]))))))]))))))]})
@@ -294,7 +299,7 @@
         (l/if [submit-c (= (:kind step) :submit-client)]
           (l/if [active (and (= (cluster/takes? st [(:command step)]) true)
                              (= (core/new-client-request? st (:client-id step) (:request-id step)) true))]
-            [(l/refine (Or/right [(cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step))
+            [(l/refine (Or/right [(cs/append-sends (w/model-server st) (es/handled-state st step) [] (:asked step))
                                   (by (l/simp [elect submit submit-c (And/left active) (And/right active)])) ?_]))
              (l/intro e e-in)
              (l/obtain [p _ _ is-e] := (cs/append-sends-from _ _ _ _ _ e-in))
@@ -319,7 +324,7 @@
                                  (by l/simp)]))
             (l/if [ap (= (:kind step) :add-peer)]
               (l/if [can (= (core/can-add-peer? st (:peer step)) true)]
-                [(l/refine (Or/right [(cs/append-sends (w/model-server st) (es/handled-state st step) (:learners step) (:rooms step))
+                [(l/refine (Or/right [(cs/append-sends (w/model-server st) (es/handled-state st step) (:learners step) (:asked step))
                                       (by (l/simp [elect submit submit-c cmp ap can])) ?_]))
                  (l/intro e e-in)
                  (l/obtain [p _ _ is-e] := (cs/append-sends-from _ _ _ _ _ e-in))
@@ -329,7 +334,7 @@
                                     (by (l/simp [elect submit submit-c cmp ap can]))])))
               (l/if [rp (= (:kind step) :remove-peer)]
                 (l/if [can (= (core/can-remove-peer? st (:peer step)) true)]
-                  [(l/refine (Or/right [(cs/append-sends (w/model-server st) (es/handled-state st step) [] (:rooms step))
+                  [(l/refine (Or/right [(cs/append-sends (w/model-server st) (es/handled-state st step) [] (:asked step))
                                         (by (l/simp [elect submit submit-c cmp ap rp can])) ?_]))
                    (l/intro e e-in)
                    (l/obtain [p _ _ is-e] := (cs/append-sends-from _ _ _ _ _ e-in))
@@ -362,7 +367,7 @@
                         [(l/refine (Or/right [_ (by (l/rw [(if-fails elect) (if-fails submit) (if-fails submit-c) (if-fails cmp) (if-fails ap) (if-fails rp) (if-fails rv) (if-fails vr) (if-fails ae) (if-holds ar)])) ?_]))
                          (l/intro e e-in)
                          (l/if [resend (= (server/sends-more? st (es/handled-state st step) (:msg step)
-                                              (cs/room-of (:rooms step) (:from (:msg step))))
+                                              (cs/room-of (cs/asked-after-answer (:asked step) (:msg step)) (:from (:msg step))))
                                          true)]
                            [(l/rw [(if-holds resend)] :at e-in)
                             (l/simp :at e-in) (l/rw [e-in]) (l/simp [cs/send-event])]
@@ -2239,8 +2244,8 @@
 (l/deflemma append-sends-out
   "A message of broadcast-append!'s events is the AppendEntries or
   InstallSnapshot (when snapshot-index > 0) to its addressee."
-  [[srv Server] [s RaftState] [learners [:vec :i32]] [rooms [:map :i32 :i64]] [e WorldEvent] [m Message]]
-  (l/given [e-in (l/in? e (cs/append-sends srv s learners rooms)) m-in (l/in? m (:msgs e))]
+  [[srv Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 w/Asked]] [e WorldEvent] [m Message]]
+  (l/given [e-in (l/in? e (cs/append-sends srv s learners asked)) m-in (l/in? m (:msgs e))]
     (or (cs/from-the-log? s m)
       (and (< 0 (l/int (:snapshot-index s)))
            (= m (cluster/install-snapshot-msg s (:to m)))))
@@ -2313,7 +2318,7 @@
     (l/have of-append-sends
       (l/forall [learners [:vec :i32]]
         (l/implies (= (:role (es/handled-state st step)) :leader)
-                   (l/in? e (cs/append-sends (w/model-server st) (es/handled-state st step) learners (:rooms step)))
+                   (l/in? e (cs/append-sends (w/model-server st) (es/handled-state st step) learners (:asked step)))
         (or (and (= (:role (es/handled-state st step)) :leader)
                  (cs/from-the-log? (es/handled-state st step) m))
             (and (= (:role (es/handled-state st step)) :leader)
@@ -2444,7 +2449,7 @@
        (l/obtain (or first-one rest-in) := (Iff/forward List/mem-cons e-in))
        [(l/rw [first-one] :at is-send) (l/simp :at is-send)]
        (l/if [resend (= (server/sends-more? st (es/handled-state st step) (:msg step)
-                            (cs/room-of (:rooms step) (:from (:msg step))))
+                            (cs/room-of (cs/asked-after-answer (:asked step) (:msg step)) (:from (:msg step))))
                        true)]
          [(l/rw [(if-holds resend)] :at rest-in)
           (l/simp :at rest-in)

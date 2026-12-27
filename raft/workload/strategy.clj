@@ -185,8 +185,24 @@
 (defn- clamp-moment [{:keys [start_ns end_ns]} at]
   (-> (long at) (max (+ (long start_ns) ms-ns)) (min (- (long end_ns) ms-ns))))
 
+(defn noise-behavior?
+  "Ignore client-JVM library/nREPL/CIDER/JDK line-coverage noise (e.g. `inspect.*$evalNNNN`,
+  `util.nrepl$*`, `orchard.*`) while keeping ALL target-node SanCov edges (`coverage edge ...`),
+  workload lines (`raft_workload`, `db_workload`, `raft_bin`, `determinismo.`), faults, logs,
+  and assertions so Go-Explore return slots focus on real system behavior."
+  [^String label]
+  (boolean
+    (and (string? label)
+         (str/starts-with? label "coverage line ")
+         (not (or (str/starts-with? label "coverage line raft_workload")
+                  (str/starts-with? label "coverage line db_workload")
+                  (str/starts-with? label "coverage line raft_bin")
+                  (str/starts-with? label "coverage line determinismo."))))))
+
 (defn- new-behaviors [c]
-  (filter #(pos? (long (or (:new_in_generation %) 0))) (:behaviors c)))
+  (filter #(and (pos? (long (or (:new_in_generation %) 0)))
+                (not (noise-behavior? (:label %))))
+          (:behaviors c)))
 
 (defn- rarity-frontier [generation candidates cnt]
   (->> candidates
@@ -206,6 +222,7 @@
 
 (defn- archive-returns [archive cnt]
   (->> archive
+       (remove #(noise-behavior? (:label %)))
        (take cnt)
        (mapv (fn [cell]
                {:branch (:branch cell)
@@ -216,7 +233,9 @@
   (->> candidates
        (mapcat (fn [c]
                  (let [re (room-end c)]
-                   (for [b (:behaviors c) :when (<= (long (:vtime_ns b)) re)]
+                   (for [b (:behaviors c)
+                         :when (and (<= (long (:vtime_ns b)) re)
+                                    (not (noise-behavior? (:label b))))]
                      [c b]))))
        (sort-by (fn [[_ b]] [(long (or (:timelines_before b) 999999)) (- (long (:vtime_ns b)))]))
        (map (fn [[c b]]

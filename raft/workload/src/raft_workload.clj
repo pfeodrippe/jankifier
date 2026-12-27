@@ -41,7 +41,7 @@
 (def ^:const status-path "/data/status")
 (def ^:const node-count 3)
 (def ^:const key-count 6)
-(def ^:const value-max 999)
+(def ^:const value-max 998) ;; 999 reserved as poison sentinel for duplicate-retry dedup checks
 (def ^:const keys-last-ns (* 10 1000000000))
 
 (def node-kws [:raft-1 :raft-2 :raft-3])
@@ -49,7 +49,9 @@
 ;; Unique value & client counters (within warm JVM process across parallel drivers)
 (defonce ^AtomicLong client-id-seq (AtomicLong. 0))
 (defonce ^:private key-value-seqs (atom {}))
-(defonce ^:private seen-leaders (atom {})) ;; term -> node-id
+(defonce ^:private seen-leaders (atom {}))        ;; term -> node-id
+(defonce ^:private seen-node-terms (atom {}))     ;; node-id -> max observed durable term
+(defonce ^:private seen-leader-commits (atom {})) ;; [term node-id] -> max observed leader commit
 (defonce ^:private timeline-start-ns (atom nil))
 
 (defn- now-ns ^long []
@@ -149,6 +151,8 @@
 (defn setup-ready [_]
   (reset! key-value-seqs {})
   (reset! seen-leaders {})
+  (reset! seen-node-terms {})
+  (reset! seen-leader-commits {})
   (let [ok? (loop [tries 120]
               (let [statuses (mapv #(ask-node % {:op :status}) (range node-count))
                     all-up? (every? #(and (map? %) (:ok %)) statuses)
@@ -188,7 +192,7 @@
               (let [reply (:value res)]
                 (if (:ok reply)
                   (do
-                    (swap! client-atom assoc :node cur-node)
+                    (swap! client-atom assoc :node cur-node :last-ok-req {:key k :cid id :rid rid})
                     (w/record :registers {:kind "a" :key k :value v :t (now-ns)})
                     (w/sometimes true "a write was acknowledged" {:key k})
                     (when maybe-done?
@@ -219,14 +223,18 @@
             (do (w/sleep-ms (+ 20 (long (w/random-below 100))))
                 (recur (inc attempt) (next-node cur-node idx-reply)))
             (let [ridx (long (or (:value idx-reply) 0))
+                  prev-ridx (long (or (:last-read-index @client-atom) 0))
+                  _ (w/always (>= ridx prev-ridx) "sequential read-index never regresses"
+                              {:prev prev-ridx :ridx ridx :node (inc cur-node)})
                   got (ask-node cur-node {:op :kv-get :key k})]
               (if (and got (:ok got) (>= (long (or (:commit got) -1)) ridx))
                 (let [val (long (or (:value got) 0))]
-                  (swap! client-atom assoc :node cur-node)
+                  (swap! client-atom assoc :node cur-node :last-read-index (max prev-ridx ridx))
                   (w/record :registers {:kind "r" :key k :value val :start t0 :end (now-ns)})
                   (w/sometimes true "a linearizable read was answered" {:key k})
                   val)
-                (do (w/sleep-ms (+ 20 (long (w/random-below 100))))
+                (do (swap! client-atom assoc :last-read-index (max prev-ridx ridx))
+                    (w/sleep-ms (+ 20 (long (w/random-below 100))))
                     (recur (inc attempt) cur-node))))))))))
 
 (defn- check-neg-request-id! [client-atom]
@@ -240,6 +248,22 @@
       (when (= :bad-request (:error reply))
         (w/sometimes true "negative request-id rejected with bad-request" {:client-id cid})))))
 
+(defn- check-dup-retry! [client-atom]
+  ;; Idempotent duplicate-retry dedup probe (commands-safety & Specular R-D4):
+  ;; Re-send an already-acknowledged (cid, rid) with poison value 999 (never registered as a valid
+  ;; write). If Raft ever fails to deduplicate (including after snapshots/failovers or for cid=0),
+  ;; 999 is applied and immediately fails linearizability (`value_never_written`)!
+  (when-let [{:keys [key cid rid]} (:last-ok-req @client-atom)]
+    (let [node (long (:node @client-atom))
+          reply (ask-node node {:op :kv-put :key key :cmd (encode-put key 999)
+                                :client-id cid :request-id rid})]
+      (when reply
+        (when (or (:ok reply) (= :old-request (:error reply)))
+          (w/sometimes true "duplicate request-id deduplicated cleanly"
+                       {:client-id cid :request-id rid :ok (:ok reply) :error (:error reply)}))
+        ;; Immediately read back `key` linearly to catch any accidental poison apply right away
+        (do-read! client-atom key)))))
+
 ;; Parallel driver: clients -------------------------------------------------------------------
 
 (defn drive-clients [_]
@@ -249,12 +273,13 @@
         client (atom {:id cid :request (if use-zero? (* 1000 (.incrementAndGet client-id-seq)) 0)
                       :node (long (w/random-below node-count))})]
     (dotimes [_ 20]
-      (let [op (w/decide "raft.client-op" [:write :read :write :read :neg-rid])
+      (let [op (w/decide "raft.client-op" [:write :read :write :read :neg-rid :dup-retry])
             k (key-in-use)]
         (case op
           :write (do-write! client k)
           :read (do-read! client k)
-          :neg-rid (check-neg-request-id! client)))
+          :neg-rid (check-neg-request-id! client)
+          :dup-retry (check-dup-retry! client)))
       (w/sleep-ms (long (w/random-below 50))))))
 
 ;; Parallel driver: leadership transfer (R-D9A) -----------------------------------------------
@@ -326,26 +351,62 @@
 ;; Anytime: Election Safety + HTTP observability ----------------------------------------------
 
 (defn check-leaders [_]
-  (doseq [i (range node-count)]
-    (when-let [st (ask-node i {:op :status})]
-      (when (and (:ok st) (= :leader (:role st)))
-        (let [term (long (or (:term st) 0))
-              nid (inc i)]
-          (when (> term 1)
-            (w/sometimes true "leadership changed" {:term term :leader nid}))
-          (let [prev (get (swap! seen-leaders (fn [m] (if (contains? m term) m (assoc m term nid)))) term)]
-            (w/always (= prev nid) "a term has one leader"
-                      {:term term :leader nid :other prev})))))))
+  ;; Serialized per timeline so sequential status polls enforce strict durable monotonicity
+  ;; mirroring Lean theorems (`node-safety`, `crash-safety`, `commit-safety`, `membership-safety`).
+  (locking seen-node-terms
+    (doseq [i (range node-count)]
+      (when-let [st (ask-node i {:op :status})]
+        (when (:ok st)
+          (let [term (long (or (:term st) 0))
+                commit (long (or (:commit st) 0))
+                nid (inc i)
+                role (:role st)
+                peers (vec (or (:peers st) []))]
+            (w/always (and (= (long (or (:id st) 0)) nid)
+                           (contains? #{:follower :candidate :leader} role))
+                      "node status reports valid identity and role"
+                      {:node nid :reported-id (:id st) :role role})
+            (w/always (and (pos? (count peers))
+                           (= (count peers) (count (set peers))))
+                      "peer configuration is non-empty and unique"
+                      {:node nid :peers peers})
+            (let [prev-term (long (get @seen-node-terms nid 0))]
+              (w/always (>= term prev-term) "a node's durable term never decreases"
+                        {:node nid :prev-term prev-term :term term})
+              (swap! seen-node-terms assoc nid (max prev-term term)))
+            (when (= :leader role)
+              (when (> term 1)
+                (w/sometimes true "leadership changed" {:term term :leader nid}))
+              (let [prev (get (swap! seen-leaders (fn [m] (if (contains? m term) m (assoc m term nid)))) term)]
+                (w/always (= prev nid) "a term has one leader"
+                          {:term term :leader nid :other prev}))
+              (let [lk [term nid]
+                    prev-c (long (get @seen-leader-commits lk 0))]
+                (w/always (>= commit prev-c) "a leader's commit index never regresses in-term"
+                          {:term term :leader nid :prev-commit prev-c :commit commit})
+                (swap! seen-leader-commits assoc lk (max prev-c commit))))))))))
 
 (defn check-http-obs [_]
   (let [idx (long (w/random-below node-count))]
     (when-let [hz (http-get idx "/healthz")]
       (w/always (= 200 (:status hz)) "healthz returns 200" {:node (inc idx) :status (:status hz)})
       (w/sometimes true "http healthz answered" {:node (inc idx)}))
+    (when-let [rz (http-get idx "/readyz")]
+      (let [st (:status rz)
+            body (str (:body rz))]
+        (w/always (or (and (= 200 st) (str/includes? body "\"ready\":true"))
+                      (and (= 503 st) (str/includes? body "\"ready\":false")))
+                  "readyz status matches readiness payload"
+                  {:node (inc idx) :status st :body body})
+        (when (= 200 st)
+          (w/sometimes true "http readyz answered 200" {:node (inc idx)}))))
     (when-let [m (http-get idx "/metrics")]
       (w/always (and (= 200 (:status m)) (str/includes? (str (:body m)) "raft_"))
                 "metrics endpoint serves raft counters"
-                {:node (inc idx) :status (:status m)}))))
+                {:node (inc idx) :status (:status m)}))
+    (when-let [nf (http-get idx "/no-such-endpoint")]
+      (w/always (= 404 (:status nf)) "unknown http path returns 404"
+                {:node (inc idx) :status (:status nf)}))))
 
 ;; Eventually: recovery, convergence, log & store agreement -----------------------------------
 
@@ -429,6 +490,7 @@
     (w/always wrote? "once faults stop, a write is acknowledged"
               {:waited-ms (quot (- (now-ns) t0) 1000000)})
     (when wrote?
+      (ensure-all-three-peers!)
       (let [{:keys [ok said]} (commits-converge!)]
         (w/always ok "once faults stop, every node reaches the same index" {:nodes said})
         (doseq [k (range (min 60 (keys-until-now)))]

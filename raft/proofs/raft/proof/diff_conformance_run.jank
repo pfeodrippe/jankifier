@@ -16,6 +16,7 @@
             [raft.server :as server]
             [raft.transport :as transport]
             [raft.bin :as bin]
+            [raft.lz4 :as lz4]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.proof.model]
@@ -116,7 +117,64 @@
        ;; Section 20 Audit #3 differential conformance checks
        ["transport-valid-listener-err" (transport/valid-listener-fd? -48) '(transport/valid-listener-fd? -48)]
        ["transport-valid-tls-handles-err" (transport/valid-tls-handles? -2 100 true) '(transport/valid-tls-handles? -2 100 true)]
-       ["cli-valid-port-zero" (cli/valid-port? 0) '(cli/valid-port? 0)]]
+       ["cli-valid-port-zero" (cli/valid-port? 0) '(cli/valid-port? 0)]
+       ;; Phase H.4: Multi-step randomized Raft trace & Specular-fix/LZ4/TCP differential checks
+       ;; (verifies live compiled jank step-by-step against the Lean 4 translated model)
+       ["trace-step-client0-dedup-fresh" (core/new-client-request? s3 0 1)
+        '(core/new-client-request?
+           (core/append-command
+             (core/handle-vote-response (core/start-election (core/new-state 1 [1 2 3]))
+               {:type :request-vote-response :term 1 :from 2 :to 1 :granted true})
+             42)
+           0 1)]
+       ["trace-step-client0-dedup-repeat"
+        (core/new-client-request? (core/append-client-entry s3 0 1 77) 0 1)
+        '(core/new-client-request?
+           (core/append-client-entry
+             (core/append-command
+               (core/handle-vote-response (core/start-election (core/new-state 1 [1 2 3]))
+                 {:type :request-vote-response :term 1 :from 2 :to 1 :granted true})
+               42)
+             0 1 77)
+           0 1)]
+       ["trace-step-add-peer-4"
+        (:peers (core/append-add-peer (assoc s3 :commit-index 1) 4))
+        '(:peers (core/append-add-peer
+                   (assoc (core/append-command
+                            (core/handle-vote-response (core/start-election (core/new-state 1 [1 2 3]))
+                              {:type :request-vote-response :term 1 :from 2 :to 1 :granted true})
+                            42)
+                          :commit-index 1)
+                   4))]
+       ["trace-step-remove-self-step-down"
+        (protocol/should-step-down-removed?
+          (assoc (core/append-remove-peer (assoc s3 :commit-index 1) 1) :commit-index 2))
+        '(protocol/should-step-down-removed?
+           (assoc (core/append-remove-peer
+                    (assoc (core/append-command
+                             (core/handle-vote-response (core/start-election (core/new-state 1 [1 2 3]))
+                               {:type :request-vote-response :term 1 :from 2 :to 1 :granted true})
+                             42)
+                           :commit-index 1)
+                    1)
+                  :commit-index 2))]
+       ["trace-step-live-step-down-keeps-commit"
+        (:commit-index (protocol/step-down-live (assoc s3 :commit-index 1)))
+        '(:commit-index (protocol/step-down-live
+                          (assoc (core/append-command
+                                   (core/handle-vote-response (core/start-election (core/new-state 1 [1 2 3]))
+                                     {:type :request-vote-response :term 1 :from 2 :to 1 :granted true})
+                                   42)
+                                 :commit-index 1)))]
+       ["trace-step-prevote-reject-higher-term"
+        (:current-term (protocol/step-up-from-pre-vote-reject s0 {:type :pre-vote-response :term 5 :from 2 :to 1 :granted false}))
+        '(:current-term (protocol/step-up-from-pre-vote-reject
+                          (core/new-state 1 [1 2 3])
+                          {:type :pre-vote-response :term 5 :from 2 :to 1 :granted false}))]
+       ["trace-step-tcp-user-timeout" (tcp/user-timeout-ms) '(tcp/user-timeout-ms)]
+       ["trace-step-lz4-should-compress-yes" (lz4/should-compress? true 256 120) '(lz4/should-compress? true 256 120)]
+       ["trace-step-lz4-should-compress-small" (lz4/should-compress? true 32 16) '(lz4/should-compress? true 32 16)]
+       ["trace-step-lz4-zip-bomb-reject" (lz4/valid-uncompressed-len? 67108865) '(lz4/valid-uncompressed-len? 67108865)]]
       results (mapv (fn [[lbl rv expr]] (check-diff! lbl rv expr)) cases)
       all-ok (every? true? results)]
   (println "raft-diff-conformance-count:" (count results))

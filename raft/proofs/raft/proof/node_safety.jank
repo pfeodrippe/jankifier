@@ -58,10 +58,10 @@
 
 (defn timer
   "The election timer, in a step that may crash."
-  [crash cut rooms]
+  [crash cut asked]
   {:kind :tick :msg (core/vote-request 0 0 0 0 0 0) :crash crash :cut cut
-   :rooms rooms :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)})
-(l/defschema timer [[crash :bool] [cut :nat] [rooms [:map :i32 :i64]]] Step)
+   :asked asked :command 0 :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)})
+(l/defschema timer [[crash :bool] [cut :nat] [asked [:map :i32 w/Asked]]] Step)
 
 (l/defprop side-msg?
   "A message about a hand-over or a pre-vote: what raft.proof.crash doesn't have."
@@ -75,7 +75,7 @@
             now (= (:type (:msg step)) :timeout-now)
             accepted (= (ops/timeout-now-accepted? st (:msg step)) true)]
     (= (l/result w (n/act st step))
-       (l/result w (c/act st (timer (:crash step) (:cut step) (:rooms step)) false)))
+       (l/result w (c/act st (timer (:crash step) (:cut step) (:asked step)) false)))
     {:proof
      [(l/have checked := accepted)
       (l/unfold ops/timeout-now-accepted? :at checked)
@@ -83,7 +83,7 @@
       (l/obtain [_ _ follower member _] := checked)
       (l/simp [n/act n/take-message c/act timer server/handle-ext! server/heartbeat-or-election! w/time-zero server/tick-at!
                server/alive? server/start-election! ops/handle-timeout-now
-               w/model-server w/persist-model w/event w/reset-deadline-model deliver now accepted follower member
+               w/model-server w/persist-model w/event server/reset-deadline! w/time-zero deliver now accepted follower member
                cs/broadcast-append-world cs/broadcast-vote-world cs/broadcast-learners-world])]}))
 
 (l/deflemma act-timeout-now-ignored
@@ -157,7 +157,7 @@
   broadcasts AppendEntries (D-3), then persists `step-down-live` (D-7)."
   [[st RaftState] [step Step]] [:vec WorldEvent]
   (if (= (protocol/should-step-down-removed? st) true)
-    (concat (cs/append-sends (w/model-server st) st [] (:rooms step))
+    (concat (cs/append-sends (w/model-server st) st [] (:asked step))
             [{:kind :persist :node (:id st) :msgs [] :state (protocol/step-down-live st)}])
     [{:kind :persist :node (:id st) :msgs [] :state (protocol/step-down-live st)}]))
 
@@ -207,7 +207,7 @@
                :state (core/step-down st (:term (:msg step)))}))
          (l/implies (= (starts-election? st step) true)
            (= (l/result w (n/act st step))
-              (l/result w (c/act st (timer (:crash step) (:cut step) (:rooms step)) false))))
+              (l/result w (c/act st (timer (:crash step) (:cut step) (:asked step)) false))))
          (l/implies (= (steps-up? st step) false) (= (starts-election? st step) false)
            (= (l/result w (n/act st step)) {:events [] :state st})))
     {:proof
@@ -295,14 +295,14 @@
         :by [(l/simp [gives-up? tick] :at ends) l/grind])
       (l/if [rem (= (protocol/should-step-down-removed? st) true)]
         [(l/simp [n/act n/on-time server/tick! server/step-aside! w/time-zero server/alive?
-                  w/reset-deadline-model w/persist-model w/model-server w/event give-up-events
-                  tick rem cs/broadcast-append-world cs/append-sends cs/sends-to cs/not-members
-                  cs/send-event cs/room-of])]
+                  server/reset-deadline! w/time-zero w/persist-model w/model-server w/event give-up-events
+                  tick rem cs/broadcast-append-world])
+         (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
         [(l/simp :at rem)
          (l/have cut (= (protocol/cut-off? st (:heard (:waits step)) 0) true)
            :by [(l/rcases cond-true [c r]) [(l/exact c)] [(l/simp [rem] :at r)]])
          (l/simp [n/act n/on-time server/tick! server/step-aside! w/time-zero server/alive?
-                  w/reset-deadline-model w/persist-model w/model-server w/event give-up-events
+                  server/reset-deadline! w/time-zero w/persist-model w/model-server w/event give-up-events
                   tick rem cut])])]}))
 
 (l/defspec questions
@@ -346,7 +346,7 @@
   (l/given [tick (= (:kind step) :tick) follows (not= (:role st) :leader)]
     (and (l/implies (= (starts-election? st step) true)
            (= (l/result w (n/act st step))
-              (l/result w (c/act st (timer (:crash step) (:cut step) (:rooms step)) false))))
+              (l/result w (c/act st (timer (:crash step) (:cut step) (:asked step)) false))))
          (l/implies (= (starts-election? st step) false)
            (= (l/result w (n/act st step))
               {:events (if (and (<= (:deadline (:waits step)) 0) (= (core/member? (:peers st) (:id st)) true))
@@ -451,19 +451,20 @@
         [(l/have can-add (= (core/can-add-peer? st (:peer step)) true)
            :by [(l/unfold ops/can-promote-learner? :at can) (l/simp :at can) (l/simp [can])])
          (l/obtain [_ leads _] := (cm/can-add-peer-leader st (:peer step) can-add))
-         (l/simp [n/act n/promote server/promote-learner! server/alive? ops/promote-learner w/model-server
+         (l/simp [n/act n/promote server/promote-learner! server/alive? ops/promote-learner w/model-server w/time-zero
                   w/persist-model w/event cs/broadcast-append-world cs/broadcast-learners-world promote can
-                  promotion cm/step-events es/handled-state can-add leads
-                  cs/append-sends cs/sends-to cs/not-members cs/send-event])]
+                  promotion cm/step-events es/handled-state can-add leads])
+         (l/rw [(<- cs/append-sends-both)])
+         (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
         (l/simp [n/act n/promote server/promote-learner! server/alive? ops/promote-learner w/model-server
                  promote can]))]}))
 
 (l/defspec batch-events
   "What a leader in state `st` writes and sends when it takes `commands`: one write, then
   their entries to its peers."
-  [[st RaftState] [commands [:vec :any]] [rooms [:map :i32 :i64]]] [:vec WorldEvent]
+  [[st RaftState] [commands [:vec :any]] [asked [:map :i32 w/Asked]]] [:vec WorldEvent]
   (cons {:kind :persist :node (:id st) :msgs [] :state (core/append-commands st commands)}
-        (cs/append-sends (w/model-server st) (core/append-commands st commands) [] rooms)))
+        (cs/append-sends (w/model-server st) (core/append-commands st commands) [] asked)))
 
 (l/deflemma act-submit-batch
   "submit-batch! writes once, and does nothing without commands or if the node doesn't lead."
@@ -471,7 +472,7 @@
   (l/given [batch (= (:kind step) :submit-batch)]
     (and (= (:events (l/result w (n/act st step)))
             (if (and (cluster/takes? st (:commands step)) (not (empty? (:commands step))))
-              (batch-events st (:commands step) (:rooms step))
+              (batch-events st (:commands step) (:asked step))
               []))
          (= (:state (l/result w (n/act st step)))
             (if (and (cluster/takes? st (:commands step)) (not (empty? (:commands step))))
@@ -482,9 +483,9 @@
         (l/if [none (= (empty? (:commands step)) true)]
           (l/simp [n/act n/submit-batch server/submit-batch! w/model-server batch leads none])
           [(l/simp :at none)
-           (l/simp [n/act n/submit-batch server/submit-batch! metrics/inc-counter! w/model-server
-                    w/persist-model w/event cs/broadcast-append-world batch-events batch leads none
-                    cs/append-sends cs/sends-to cs/not-members cs/send-event])])
+           (l/simp [n/act n/submit-batch server/submit-batch! metrics/inc-counter! w/model-server w/time-zero
+                    w/persist-model w/event cs/broadcast-append-world batch-events batch leads none])
+           (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))])
         (l/simp [n/act n/submit-batch server/submit-batch! w/model-server batch leads]))]}))
 
 (l/defspec real-events
@@ -507,11 +508,11 @@
 
     (= (:kind step) :submit-batch)
     (if (and (cluster/takes? st (:commands step)) (not (empty? (:commands step))))
-      (batch-events st (:commands step) (:rooms step))
+      (batch-events st (:commands step) (:asked step))
       [])
 
     (= (starts-election? st step) true)
-    (cm/step-events st (timer (:crash step) (:cut step) (:rooms step)))
+    (cm/step-events st (timer (:crash step) (:cut step) (:asked step)))
 
     (= (steps-up? st step) true)
     [{:kind :persist :node (:id st) :msgs [] :state (core/step-down st (:term (:msg step)))}]
@@ -542,7 +543,7 @@
       st)
 
     (= (starts-election? st step) true)
-    (es/handled-state st (timer (:crash step) (:cut step) (:rooms step)))
+    (es/handled-state st (timer (:crash step) (:cut step) (:asked step)))
 
     (= (steps-up? st step) true)
     (core/step-down st (:term (:msg step)))
@@ -566,7 +567,7 @@
   [[w :world] [st RaftState] [step Step]]
   (and (l/implies (= (starts-election? st step) true)
          (= (l/result w (n/act st step))
-            (l/result w (c/act st (timer (:crash step) (:cut step) (:rooms step)) false))))
+            (l/result w (c/act st (timer (:crash step) (:cut step) (:asked step)) false))))
        (l/implies (= (steps-up? st step) true)
          (= (l/result w (n/act st step))
             {:events [{:kind :persist :node (:id st) :msgs [] :state (core/step-down st (:term (:msg step)))}]
@@ -1298,7 +1299,7 @@
             single (not= (:kind step) :submit-batch)
             starts (l/forall [n :in nodes]
                      (l/implies (= (:id (:mem n)) target) (= (starts-election? (:mem n) step) true)))]
-    (acts-as? nodes target step (timer (:crash step) (:cut step) (:rooms step)))
+    (acts-as? nodes target step (timer (:crash step) (:cut step) (:asked step)))
     {:proof
      [(l/refine [rfl rfl (fn [n n-in mine] ?_)])
       (l/unfold real-events real-state)
@@ -1621,11 +1622,11 @@
          (l/simp [c/sent-step is-persist])])]}))
 
 (l/deflemma append-sends-only-send
-  [[srv Server] [st RaftState] [rooms [:map :i32 :i64]]]
-  (l/forall [e :in (cs/append-sends srv st [] rooms)] (= (:kind e) :send))
+  [[srv Server] [st RaftState] [asked [:map :i32 w/Asked]]]
+  (l/forall [e :in (cs/append-sends srv st [] asked)] (= (:kind e) :send))
   {:proof
    [(l/intro e e-in)
-    (l/obtain [_ _ _ sent] := (cs/append-sends-from srv st [] rooms e e-in))
+    (l/obtain [_ _ _ sent] := (cs/append-sends-from srv st [] asked e e-in))
     (l/rw [sent])
     (l/simp [cs/send-event])]})
 
@@ -1663,19 +1664,19 @@
                (l/have evs (= (real-events (:mem n) step) (give-up-events (:mem n) step))
                  :by [(l/simp [real-events tick none no-up beside (ends n n-in mine)])])
                (l/have hb-evs (= (cm/step-events (:mem n) (assoc step :learners []))
-                                 (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:rooms step)))
+                                 (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:asked step)))
                  :by [(l/simp [cm/step-events es/handled-state tick leads-n])])
                (l/have same-disk (= (:disk m) (:mem n)) := (Eq/trans disk (Eq/symm nsync)))
-               (l/have disk-m (= (reduce c/disk-step (:disk m) (List/take (:cut step) (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:rooms step))))
+               (l/have disk-m (= (reduce c/disk-step (:disk m) (List/take (:cut step) (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:asked step))))
                                  (:mem n))
                  :by [(l/rw [same-disk])
                       (l/exact (only-sends-write-nothing _ (:mem n)
                                  (fn [e e-in] (append-sends-only-send _ _ _ e (List/in-take-is-in e-in)))))])
-               (l/have disk-n-cases := (disk-step-after-sends (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:rooms step))
+               (l/have disk-n-cases := (disk-step-after-sends (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:asked step))
                                          {:kind :persist :node (:id (:mem n)) :msgs [] :state (protocol/step-down-live (:mem n))}
                                          (:mem n) (protocol/step-down-live (:mem n)) (:cut step)
                                          (append-sends-only-send _ _ _) rfl rfl))
-               (l/have sent-eq := (sent-step-ignores-persist (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:rooms step))
+               (l/have sent-eq := (sent-step-ignores-persist (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:asked step))
                                     {:kind :persist :node (:id (:mem n)) :msgs [] :state (protocol/step-down-live (:mem n))}
                                     (:sent n) (:cut step) rfl))
                (l/unfold stepped real-stepped settled restarted-after c/restart-crashed)
@@ -1709,14 +1710,14 @@
                (l/have st2 (= (real-state (:mem n) step) (protocol/step-down-live (:mem n)))
                  :by [(l/simp [real-state tick none no-up beside (ends n n-in mine)])])
                (l/have hb-evs (= (cm/step-events (:mem n) (assoc step :learners []))
-                                 (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:rooms step)))
+                                 (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:asked step)))
                  :by [(l/simp [cm/step-events es/handled-state tick leads-n])])
                (l/have hb-st (= (es/handled-state (:mem n) (assoc step :learners [])) (:mem n))
                  :by [(l/simp [es/handled-state tick leads-n])])
                (l/simp [crash] :at [hb-evs hb-st])
                (l/have same-disk (= (:disk m) (:mem n)) := (Eq/trans disk (Eq/symm nsync)))
                (l/have fid (= (:id (protocol/step-down-live (:mem n))) target) :by [(l/simp [protocol/step-down-live mine])])
-               (l/have swn := (only-sends-write-nothing (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:rooms step))
+               (l/have swn := (only-sends-write-nothing (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:asked step))
                                 (:mem n) (append-sends-only-send _ _ _)))
                (l/simp [stepped real-stepped settled restarted-after c/restart-crashed ms/step-down-node ms/stepped-down-state
                         give-up-events mem mine crash evs st2 hb-evs hb-st rem-n same-disk (<- nsync) fid swn
@@ -1839,7 +1840,7 @@
   [[m Node] [target :i32] [step Step] [commands [:vec :any]]] Node
   (restarted-after
    (if (and (= (:id (:mem m)) target) (= (:role (:mem m)) :leader))
-     (settled m step (batch-events (:mem m) commands (:rooms step)) (core/append-commands (:mem m) commands))
+     (settled m step (batch-events (:mem m) commands (:asked step)) (core/append-commands (:mem m) commands))
      m)
    target (:crash step)))
 
@@ -1863,7 +1864,7 @@
   (l/given [synced (synced? m) fits (cluster/batch-fits? [command])]
     (= (stepped m target (single step command crash))
        (if (and (= (:id (:mem m)) target) (= (:role (:mem m)) :leader))
-         (settled m (single step command crash) (batch-events (:mem m) [command] (:rooms step))
+         (settled m (single step command crash) (batch-events (:mem m) [command] (:asked step))
                   (core/append-commands (:mem m) [command]))
          m))
     {:proof
@@ -1871,7 +1872,7 @@
       (l/if [mine (= (:id (:mem m)) target)]
         (l/if [leads (= (:role (:mem m)) :leader)]
           [(l/have events (= (cm/step-events (:mem m) (single step command crash))
-                             (batch-events (:mem m) [command] (:rooms step)))
+                             (batch-events (:mem m) [command] (:asked step)))
              :by [(l/simp [cm/step-events es/handled-state cluster/takes? fits batch-events single leads core/append-commands])])
            (l/have state (= (es/handled-state (:mem m) (single step command crash))
                             (core/append-commands (:mem m) [command]))
@@ -1920,12 +1921,12 @@
 
 (l/deflemma sends-write-nothing
   "What a leader sends writes nothing."
-  [[srv Server] [s RaftState] [rooms [:map :i32 :i64]] [st RaftState]]
-  (= (reduce c/disk-step st (cs/append-sends srv s [] rooms)) st)
+  [[srv Server] [s RaftState] [asked [:map :i32 w/Asked]] [st RaftState]]
+  (= (reduce c/disk-step st (cs/append-sends srv s [] asked)) st)
   {:proof
    [(l/apply only-sends-write-nothing)
     (l/intro e e-in)
-    (l/obtain [p room other sent] := (cs/append-sends-from srv s [] rooms e e-in))
+    (l/obtain [p room other sent] := (cs/append-sends-from srv s [] asked e e-in))
     (l/rw [sent])
     (l/simp [cs/send-event])]})
 
@@ -1945,17 +1946,19 @@
                           (core/append-commands (:mem m) (cons command (cons next more))))
            :by [(l/simp [core/append-commands])])
          (l/obtain [same-id same-role] := (appended-keeps (:mem m) command))
-         (l/have events (= (batch-events (core/append-command (:mem m) command) (cons next more) (:rooms step))
-                           (batch-events (:mem m) (cons command (cons next more)) (:rooms step)))
+         (l/have events (= (batch-events (core/append-command (:mem m) command) (cons next more) (:asked step))
+                           (batch-events (:mem m) (cons command (cons next more)) (:asked step)))
            :by [(l/unfold batch-events)
                 (l/rw [state same-id])
-                (l/simp [cs/append-sends cs/sends-to cs/not-members cs/send-event w/model-server same-id])])
+                (l/rw [(cs/append-sends-congr-id (w/model-server (core/append-command (:mem m) command))
+                                                 (w/model-server (:mem m)) _ _ _
+                                                 (by (l/simp [w/model-server same-id])))])])
          (l/have first (= (restarted-after (settled m (single step command false)
-                                                    (batch-events (:mem m) [command] (:rooms step))
+                                                    (batch-events (:mem m) [command] (:asked step))
                                                     (core/append-commands (:mem m) [command])) target false)
                           {:mem (core/append-command (:mem m) command)
                            :disk (core/append-command (:mem m) command)
-                           :sent (reduce c/sent-step (:sent m) (batch-events (:mem m) [command] (:rooms step)))})
+                           :sent (reduce c/sent-step (:sent m) (batch-events (:mem m) [command] (:asked step)))})
            :by [(l/unfold restarted-after c/restart-crashed)
                 (l/simp [settled single batch-events core/append-commands c/disk-step sends-write-nothing])])
          (l/rw [(if-holds [mine leads]) first])
@@ -1967,7 +1970,7 @@
          (l/rw [(if-holds both) (if-holds [mine leads])])
          (l/simp :only [])
          (l/rw [events state])
-         (l/have too (sent-too? (:sent m) (reduce c/sent-step (:sent m) (batch-events (:mem m) [command] (:rooms step))))
+         (l/have too (sent-too? (:sent m) (reduce c/sent-step (:sent m) (batch-events (:mem m) [command] (:asked step))))
            := (fn [msg msg-in _] (sent-stays _ _ _ msg-in)))
          (l/unfold settled)
          (l/if [crashed (= (:crash step) true)]
@@ -1975,9 +1978,9 @@
             (l/obtain [k is-cut] := (Nat/nonzero-is-inc positive))
             (l/rw [(if-holds crashed) (if-holds crashed) is-cut])
             (l/have disk (= (reduce c/disk-step (core/append-command (:mem m) command)
-                                    (List/take (+ k 1) (batch-events (:mem m) (cons command (cons next more)) (:rooms step))))
+                                    (List/take (+ k 1) (batch-events (:mem m) (cons command (cons next more)) (:asked step))))
                             (reduce c/disk-step (:disk m)
-                                    (List/take (+ k 1) (batch-events (:mem m) (cons command (cons next more)) (:rooms step)))))
+                                    (List/take (+ k 1) (batch-events (:mem m) (cons command (cons next more)) (:asked step)))))
               :by [(l/simp [batch-events c/disk-step])])
             (l/exact [disk disk (sends-too _ _ _ too)])]
            [(l/rw [(if-fails crashed) (if-fails crashed)])
@@ -2137,7 +2140,7 @@
          (l/unfold batch-stepped)
          (l/apply beside-restarted)
          (l/have alike (= (if (and (= (:id (:mem n)) target) (= (:role (:mem n)) :leader))
-                            (settled n step (batch-events (:mem n) (cons first more) (:rooms step))
+                            (settled n step (batch-events (:mem n) (cons first more) (:asked step))
                                      (core/append-commands (:mem n) (cons first more)))
                             n)
                           (real-stepped n target step))

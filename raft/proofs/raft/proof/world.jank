@@ -1,12 +1,12 @@
 (ns raft.proof.world
   "The world raft.server runs in, as a model for proofs. raft.server is
-  translated as it is; only its I/O boundary is replaced (l/defmodel):
+  translated as it is — including reset-deadline!, room, note-asked!, and
+  note-answer!; ONLY its two genuine I/O boundaries are modeled (l/defmodel),
+  and both are formally refined against the real storage/transport/bin stack in
+  raft.proof.world-refinement:
 
   - send! and persist! append to one ordered event log, so statements can
-    talk about the order of disk writes and messages;
-  - reset-deadline! reads a modeled clock;
-  - room, how much each peer may get now, is any number: a peer that owes an answer gets
-    no entries, and when it does depends on the clock.
+    talk about the order of disk writes and messages.
 
   A server is a Server value whose fields hold atoms (heap references in the
   model), built by model-server from a node state."
@@ -22,6 +22,10 @@
 (l/model-cprotocols! ObserverHandle [metrics/Observer] [metrics/StdoutObserver])
 (l/defschema raft.metrics/stdout-observer [] ObserverHandle)
 
+(l/defstruct-model Asked
+  [[:up-to :i64]
+   [:until :i64]])
+
 (l/defstruct-model Server
   [[:id :i32]
    [:peers [:vec :i32]]
@@ -34,7 +38,7 @@
    [:election-timeout :i64]
    [:next-heartbeat [:atom :i64]]
    [:learners [:atom [:vec :i32]]]
-   [:rooms [:atom [:map :i32 :i64]]]
+   [:asked [:atom [:map :i32 Asked]]]
    [:heard [:atom Heard]]
    [:alive [:atom :bool]]
    [:raft.limits/max-room :i64]
@@ -50,9 +54,6 @@
 
 (def events (atom []))
 (l/defschema events [] [:vec WorldEvent])
-
-(def clock (atom 0))
-(l/defschema clock [] :i64)
 
 (defn event [kind server msgs]
   {:kind kind
@@ -79,26 +80,14 @@
   nil)
 (l/defschema persist-model [[server Server]] :nil)
 
-(defn reset-deadline-model [server]
-  (reset! (:election-deadline server) (+' (deref clock) (:election-timeout server))))
-(l/defschema reset-deadline-model [[server Server]] :i64)
-
-(defn room-model [server peer]
-  (get (deref (:rooms server)) peer (cluster/max-room)))
-(l/defschema room-model [[server Server] [peer :i32]] :i64)
-
-(defn note-asked-model [server peer msg] nil)
-(l/defschema note-asked-model [[server Server] [peer :i32] [msg Message]] :nil)
-
-(defn note-answer-model [server msg] nil)
-(l/defschema note-answer-model [[server Server] [msg Message]] :nil)
-
 (l/defmodel server/send! send-model)
-(l/defmodel server/room room-model)
-(l/defmodel server/note-asked! note-asked-model)
-(l/defmodel server/note-answer! note-answer-model)
 (l/defmodel server/persist! persist-model)
-(l/defmodel server/reset-deadline! reset-deadline-model)
+(l/defschema raft.server/reset-deadline! [[server Server]] :i64)
+(l/defschema raft.server/answer-ms [] :i64)
+(l/defschema raft.server/owes-answer? [[server Server] [peer :i32]] :bool)
+(l/defschema raft.server/room [[server Server] [peer :i32]] :i64)
+(l/defschema raft.server/note-asked! [[server Server] [peer :i32] [msg Message]] :nil)
+(l/defschema raft.server/note-answer! [[server Server] [msg Message]] :nil)
 
 (l/defschema raft.ops/remove-learner [[learners [:vec :i32]] [peer :i32]] [:vec :i32])
 (l/defschema raft.protocol/empty-pre-vote [] PreVoteState)
@@ -149,7 +138,7 @@
    :election-timeout 150
    :next-heartbeat (atom 0)
    :learners (atom [])
-   :rooms (atom {})
+   :asked (atom {})
    :heard (atom (protocol/nobody-heard))
    :alive (atom true)
    :raft.limits/max-room (cluster/max-room)

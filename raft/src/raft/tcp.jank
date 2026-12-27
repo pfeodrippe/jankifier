@@ -61,8 +61,43 @@ static void raft_tcp_no_delay(int fd) {
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
+namespace raft_cpp {
+  struct TcpTimeout {
+    int32_t tag;
+    int64_t user_timeout_ms(int64_t timeout_ms) const {
+      if (timeout_ms <= 0) return 1;
+      if (timeout_ms > 2147483647) return 2147483647;
+      return timeout_ms;
+    }
+    int64_t user_timeout_secs(int64_t timeout_ms) const {
+      if (timeout_ms <= 0) return 1;
+      if (timeout_ms > 2147483647) return 2147483647;
+      return (timeout_ms + 999) / 1000;
+    }
+  };
+}
+
+// Abort stalled unacknowledged kernel TCP transmits (RFC 5482 TCP_USER_TIMEOUT on Linux,
+// TCP_RXT_CONNDROPTIME on macOS): SO_KEEPALIVE alone only probes idle sockets (tx_queue == 0),
+// so a clogged or grey-failed peer link with unacked bytes in SO_SNDBUF otherwise stalls
+// until SO_SNDBUF fills up or tcp_retries2 (~15 min) expires.
+extern \"C\" long raft_tcp_set_user_timeout(long fd, long timeout_ms) {
+  raft_cpp::TcpTimeout guard{0};
+#ifdef TCP_USER_TIMEOUT
+  unsigned int ms = (unsigned int)guard.user_timeout_ms((int64_t)timeout_ms);
+  return setsockopt((int)fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof(ms)) == 0 ? 0 : -errno;
+#elif defined(TCP_RXT_CONNDROPTIME)
+  int secs = (int)guard.user_timeout_secs((int64_t)timeout_ms);
+  return setsockopt((int)fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &secs, sizeof(secs)) == 0 ? 0 : -errno;
+#else
+  (void)fd; (void)timeout_ms; (void)guard;
+  return 0;
+#endif
+}
+
 // Ask a silent peer whether it is still there: one that lost its power never says that the
-// connection is over. It is given up after about 11 s.
+// connection is over. Idle links are given up after ~11 s (SO_KEEPALIVE), and links with
+// unacknowledged send data after 5 s (TCP_USER_TIMEOUT).
 extern \"C\" long raft_tcp_keep_alive(long fd) {
   int one = 1, idle_s = 5, between_s = 2, times = 3;
 #ifdef TCP_KEEPIDLE
@@ -73,7 +108,8 @@ extern \"C\" long raft_tcp_keep_alive(long fd) {
   bool ok = setsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) == 0
     && setsockopt((int)fd, IPPROTO_TCP, idle, &idle_s, sizeof(idle_s)) == 0
     && setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPINTVL, &between_s, sizeof(between_s)) == 0
-    && setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPCNT, &times, sizeof(times)) == 0;
+    && setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPCNT, &times, sizeof(times)) == 0
+    && raft_tcp_set_user_timeout(fd, 5000) == 0;
   return ok ? 0 : -errno;
 }
 
@@ -282,6 +318,19 @@ extern \"C\" long raft_tcp_sleep(long ms) {
 
 (defn max-frame-bytes [] 2097152)
 (defn send-timeout-ms [] 2000)
+(defn user-timeout-ms
+  "Maximum milliseconds unacknowledged bytes may sit in the kernel TCP send queue
+  before the kernel aborts the stalled connection (RFC 5482 TCP_USER_TIMEOUT)."
+  []
+  5000)
+
+(defn bound-tx-timeout!
+  "Configure kernel TCP_USER_TIMEOUT on `fd` so clogged or half-open sockets with
+  unacknowledged send buffers are evicted within `user-timeout-ms`."
+  [fd]
+  (when (pos? fd)
+    (cpp/raft_tcp_set_user_timeout fd (user-timeout-ms)))
+  nil)
 
 (defn has-complete-frame? [max-frame buf-len header-len]
   (cond
@@ -387,10 +436,14 @@ extern \"C\" long raft_tcp_sleep(long ms) {
   (cpp/raft_tcp_listen port))
 
 (defn accept! [lfd]
-  (cpp/raft_tcp_accept lfd))
+  (let [fd (cpp/raft_tcp_accept lfd)]
+    (bound-tx-timeout! fd)
+    fd))
 
 (defn connect! [host port]
-  (cpp/raft_tcp_connect host port))
+  (let [fd (cpp/raft_tcp_connect host port)]
+    (bound-tx-timeout! fd)
+    fd))
 
 (defn send! [fd data]
   (let [len (count data)]
@@ -411,6 +464,7 @@ extern \"C\" long raft_tcp_sleep(long ms) {
   (let [fd (cpp/raft_tcp_dial host port)
         now (cpp/raft_tcp_now_ms)]
     (when (pos? fd)
+      (bound-tx-timeout! fd)
       (swap! tcp-links assoc fd {:up? false :since now :out ""}))
     fd))
 

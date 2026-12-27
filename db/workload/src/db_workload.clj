@@ -248,11 +248,15 @@
         {:keys [reply]} (client-ask! link {:ask :begin})]
     (if-not reply
       {:outcome :refused}
-      (let [version (long (or (:version reply) -1))]
+      (let [version (long (or (:version reply) -1))
+            prev-v (long (or (:last-begin-version @client-atom) 0))]
         (w/always (>= version 0) "a leader says its version" {:reply reply})
         (if (< version 0)
           {:outcome :refused}
           (do
+            (w/always (>= version prev-v) "sequential begin version never regresses"
+                      {:prev prev-v :version version})
+            (swap! client-atom assoc :last-begin-version (max prev-v version))
             ;; Optionally read from a random follower/node that has `version`
             (when (zero? (long (w/random-below 4)))
               (turn-to! link (long (w/random-below node-count))))
@@ -389,6 +393,16 @@
                 (when (and reply (:ok reply))
                   (let [evs (vec (or (:events reply) []))
                         at-v (filter #(= target-v (long (:version %))) evs)]
+                    (w/always (every? #(and (> (long (:version %)) v0)
+                                            (str/starts-with? (str (:key %)) "w/"))
+                                      evs)
+                              "watch returns only prefix-matching events strictly after from-version"
+                              {:from-version v0 :events evs})
+                    (when (seq evs)
+                      (let [vs (mapv #(long (:version %)) evs)]
+                        (w/always (apply <= vs)
+                                  "watch events are ordered by non-decreasing version"
+                                  {:versions vs})))
                     (when (seq at-v)
                       (w/sometimes true "watch returned multi-key version atomically" {:count (count at-v)})
                       (w/always (>= (count at-v) 2)
@@ -458,7 +472,19 @@
                       "split-packet HTTP POST never turns into empty value/delete (D-8b)"
                       {:key k :got (:body g)})))))
     (when-let [m (http-get-kv idx "/metrics")]
-      (w/always (= 200 (:status m)) "db HTTP /metrics returns 200" {:node (inc idx) :status (:status m)}))))
+      (w/always (= 200 (:status m)) "db HTTP /metrics returns 200" {:node (inc idx) :status (:status m)})
+      (when (= 200 (:status m))
+        (let [body (str (:body m))
+              parse-metric (fn [k]
+                             (when-let [found (re-find (re-pattern (str "(?m)^" k "\\s+(-?\\d+)")) body)]
+                               (parse-long (second found))))
+              applied (parse-metric "db_applied_version")
+              flushed (parse-metric "db_flushed_version")
+              oldest (parse-metric "db_oldest_version")]
+          (when (and applied flushed oldest)
+            (w/always (and (<= 0 oldest) (<= oldest flushed) (<= flushed applied))
+                      "engine versions satisfy 0 <= oldest <= flushed <= applied"
+                      {:node (inc idx) :oldest oldest :flushed flushed :applied applied})))))))
 
 ;; Anytime: online backup copy protocol (:ask :copy) ------------------------------------------
 
@@ -532,6 +558,15 @@
           (let [{:keys [ok version said]} (versions-converge!)]
             (w/always ok "once faults stop, every node does the same transactions" {:nodes said})
             (when ok
+              ;; Final Elle durability reads across all active lists after faults stop!
+              (let [all-lists (scan-lists! link version "" nil)]
+                (when (map? all-lists)
+                  (let [max-lid (+ (lists-now) list-count)
+                        p (w/elle-process)
+                        asked (mapv (fn [lid] [:r lid nil]) (range 0 max-lid))
+                        done (mapv (fn [lid] [:r lid (parse-elements (get all-lists lid ""))]) (range 0 max-lid))]
+                    (w/elle-note p :invoke asked)
+                    (w/elle-note p :ok done))))
               (check-nodes-agree! version)))))
       (finally
         (close-link! link)))))

@@ -1,0 +1,326 @@
+(ns raft.proof.cpp-refinement
+  "Phase H.3: Mechanical `libclang` C++ AST Translation & Proved Refinements
+  Over Real Production C++ Helpers in `raft.bin`, `raft.tcp`, `raft.durable`,
+  and `raft.lz4`.
+
+  Zero hand-written `.lean` files, zero `l/raw-tactic`, standard Lean axioms only.
+
+  Every C++ struct below lives INSIDE real production `cpp/raw` blocks and is
+  called directly by the production `extern \"C\"` functions:
+  1. `raft_cpp::SliceBounds` (`raft/src/raft/bin.jank`) — called by
+     `raft_bin_byte_at`, `raft_bin_slice`, and `raft_bin_crc32_slice`. Proved
+     to refine the mathematical non-overflowing slice bounds spec matching
+     `raft.proof.bytes/{byte-at,slice}`.
+  2. `raft_cpp::TcpTimeout` (`raft/src/raft/tcp.jank`) — called by
+     `raft_tcp_set_user_timeout`. Proved to refine POSIX `TCP_USER_TIMEOUT`
+     and macOS `TCP_RXT_CONNDROPTIME` strictly positive, overflow-free clamps
+     in `[1, 2^31 - 1]` and match `raft.tcp/user-timeout-ms` (5000ms -> 5s).
+  3. `raft_cpp::DiskSpaceGuard` (`raft/src/raft/durable.jank`) — called by
+     `raft_free_disk_bytes`. Proved overflow-free over all `(bavail, frsize : u64)`:
+     never wraps `uint64_t * uint64_t`, always returns `min(bavail * frsize, INT64_MAX)`
+     in `[0, INT64_MAX]`.
+  4. `raft_cpp::Lz4Bounds` (`raft/src/raft/lz4.jank`) — called by
+     `raft_lz4_raw_compress` and `raft_lz4_raw_decompress`. Proved to refine
+     pure-jank `raft.lz4/valid-uncompressed-len?` & anti-zip-bomb 64 MiB cap.
+  Includes 4 C++ negative mutants verified to FAIL (`:expect :error`)."
+  (:require [jank2lean :as l :refer [by ?_]]
+            [raft.bin :as bin]
+            [raft.tcp :as tcp]
+            [raft.durable :as durable]
+            [raft.lz4 :as lz4]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Mechanical libclang wrappers on REAL production `namespace raft_cpp`
+;; ---------------------------------------------------------------------------
+
+(defn cpp-valid-index [^(:* cpp/raft_cpp.SliceBounds) s total idx]
+  (.valid_index s total idx))
+(l/defschema cpp-valid-index
+  [[s [:* cpp/raft_cpp.SliceBounds]] [total :i64] [idx :i64]]
+  :bool)
+
+(defn cpp-valid-slice [^(:* cpp/raft_cpp.SliceBounds) s total off len]
+  (.valid_slice s total off len))
+(l/defschema cpp-valid-slice
+  [[s [:* cpp/raft_cpp.SliceBounds]] [total :i64] [off :i64] [len :i64]]
+  :bool)
+
+(defn cpp-user-timeout-ms [^(:* cpp/raft_cpp.TcpTimeout) t timeout-ms]
+  (.user_timeout_ms t timeout-ms))
+(l/defschema cpp-user-timeout-ms
+  [[t [:* cpp/raft_cpp.TcpTimeout]] [timeout-ms :i64]]
+  :i64)
+
+(defn cpp-user-timeout-secs [^(:* cpp/raft_cpp.TcpTimeout) t timeout-ms]
+  (.user_timeout_secs t timeout-ms))
+(l/defschema cpp-user-timeout-secs
+  [[t [:* cpp/raft_cpp.TcpTimeout]] [timeout-ms :i64]]
+  :i64)
+
+(defn cpp-clamp-free-bytes [^(:* cpp/raft_cpp.DiskSpaceGuard) g bavail frsize]
+  (.clamp_free_bytes g bavail frsize))
+(l/defschema cpp-clamp-free-bytes
+  [[g [:* cpp/raft_cpp.DiskSpaceGuard]] [bavail :u64] [frsize :u64]]
+  :i64)
+
+(defn cpp-lz4-compress-len-ok [^(:* cpp/raft_cpp.Lz4Bounds) b src-len]
+  (.compress_len_ok b src-len))
+(l/defschema cpp-lz4-compress-len-ok
+  [[b [:* cpp/raft_cpp.Lz4Bounds]] [src-len :i64]]
+  :bool)
+
+(defn cpp-lz4-decompress-len-ok [^(:* cpp/raft_cpp.Lz4Bounds) b src-len orig-len]
+  (.decompress_len_ok b src-len orig-len))
+(l/defschema cpp-lz4-decompress-len-ok
+  [[b [:* cpp/raft_cpp.Lz4Bounds]] [src-len :i64] [orig-len :i64]]
+  :bool)
+
+(defn cpp-lz4-decompress-result-ok [^(:* cpp/raft_cpp.Lz4Bounds) b got orig-len]
+  (.decompress_result_ok b got orig-len))
+(l/defschema cpp-lz4-decompress-result-ok
+  [[b [:* cpp/raft_cpp.Lz4Bounds]] [got :i32] [orig-len :i64]]
+  :bool)
+
+;; Pure jank schemas for cross-layer refinement
+(l/defschema raft.tcp/user-timeout-ms [] :i64)
+(l/defschema raft.lz4/max-uncompressed-bytes [] :i64)
+(l/defschema raft.lz4/valid-uncompressed-len? [[orig-len :i64]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; Theorem 1: `raft_cpp::SliceBounds` refines overflow-free byte/slice bounds
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-slice-bounds-refines-spec
+  "C++ REFINEMENT (∀ total off len idx :i64, total >= 0):
+  1. `raft_cpp::SliceBounds::valid_index(total, idx)` iff `0 <= idx < total`.
+  2. `raft_cpp::SliceBounds::valid_slice(total, off, len)` iff
+     `0 <= off ∧ 0 <= len ∧ off + len <= total` with ZERO signed 64-bit overflow."
+  [[s [:* cpp/raft_cpp.SliceBounds]] [total :i64] [off :i64] [len :i64] [idx :i64]]
+  (l/given [htot (<= 0 total)]
+    (and (l/iff (= (cpp-valid-index s total idx) true)
+                (and (<= 0 idx) (< idx total)))
+         (l/iff (= (cpp-valid-slice s total off len) true)
+                (and (<= 0 off) (<= 0 len) (<= (+ (l/int off) (l/int len)) total)))))
+  {:proof
+   [(l/simp [cpp-valid-index cpp-valid-slice l/jank-wrap64])
+    l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 2: `raft_cpp::TcpTimeout` refines POSIX/macOS socket timeout spec
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-tcp-timeout-refines-spec
+  "C++ REFINEMENT (∀ ms :i64):
+  1. `user_timeout_ms` is ALWAYS in `[1, 2147483647]` (never 0, never wraps `unsigned int`).
+  2. `user_timeout_secs` is ALWAYS in `[1, 2147483647]`, equals `ceil(ms / 1000)`
+     for `1 <= ms <= 2147483647`, with ZERO signed overflow in `ms + 999`.
+  3. On production `raft.tcp/user-timeout-ms` (`5000`), `user_timeout_ms = 5000`
+     and `user_timeout_secs = 5`."
+  [[t [:* cpp/raft_cpp.TcpTimeout]] [ms :i64]]
+  (and (<= 1 (cpp-user-timeout-ms t ms))
+       (<= (cpp-user-timeout-ms t ms) 2147483647)
+       (<= 1 (cpp-user-timeout-secs t ms))
+       (<= (cpp-user-timeout-secs t ms) 2147483647)
+       (l/=> (and (<= 1 ms) (<= ms 2147483647))
+             (and (= (cpp-user-timeout-ms t ms) ms)
+                  (<= ms (*' 1000 (cpp-user-timeout-secs t ms)))
+                  (< (*' 1000 (-' (cpp-user-timeout-secs t ms) 1)) ms)))
+       (= (cpp-user-timeout-ms t (tcp/user-timeout-ms)) 5000)
+       (= (cpp-user-timeout-secs t (tcp/user-timeout-ms)) 5))
+  {:proof
+   [(l/simp [cpp-user-timeout-ms cpp-user-timeout-secs tcp/user-timeout-ms l/jank-quot])
+    (l/refine [?_ ?_ ?_ ?_ ?_ (by (l/simp [l/jank-wrap64]))])
+    [(l/split) [l/omega] [(l/split) [l/omega] [l/omega]]]
+    [(l/split) [l/omega] [(l/split) [l/omega] [l/omega]]]
+    [(l/split)
+     [l/omega]
+     [(l/split)
+      [l/omega]
+      [(l/have hw (= (l/jank-wrap64 (+' ms 999)) (+' ms 999)) :by [(l/simp [l/jank-wrap64]) l/omega])
+       (l/rw [hw (Int/quot-of-nonnegative (by l/omega))])
+       l/omega]]]
+    [(l/split)
+     [l/omega]
+     [(l/split)
+      [l/omega]
+      [(l/have hw (= (l/jank-wrap64 (+' ms 999)) (+' ms 999)) :by [(l/simp [l/jank-wrap64]) l/omega])
+       (l/rw [hw (Int/quot-of-nonnegative (by l/omega))])
+       l/omega]]]
+    [(l/intro h1 h2)
+     (l/have hn1 (not (<= ms 0)) :by [l/omega])
+     (l/have hn2 (not (< 2147483647 ms)) :by [l/omega])
+     (l/simp [hn1 hn2])
+     (l/have hw (= (l/jank-wrap64 (+' ms 999)) (+' ms 999)) :by [(l/simp [l/jank-wrap64]) l/omega])
+     (l/rw [hw (Int/quot-of-nonnegative (by l/omega))])
+     l/omega]]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 3: `raft_cpp::DiskSpaceGuard` refines saturating non-wrapping u64*u64
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-disk-space-guard-refines-spec
+  "C++ REFINEMENT (∀ bavail frsize :u64):
+  Mechanically `libclang`-translated `raft_cpp::DiskSpaceGuard::clamp_free_bytes`:
+  1. ALWAYS returns a non-negative signed 64-bit value in `[0, INT64_MAX]`.
+  2. Never overflows `uint64_t * uint64_t`: when `bavail * frsize > INT64_MAX`
+     it saturates cleanly to `INT64_MAX` (`9223372036854775807`), and when
+     `bavail * frsize <= INT64_MAX` it returns the EXACT product `bavail * frsize`."
+  [[g [:* cpp/raft_cpp.DiskSpaceGuard]] [bavail :u64] [frsize :u64]]
+  (and (<= 0 (cpp-clamp-free-bytes g bavail frsize))
+       (<= (cpp-clamp-free-bytes g bavail frsize) 9223372036854775807)
+       (l/=> (<= (*' bavail frsize) 9223372036854775807)
+             (= (cpp-clamp-free-bytes g bavail frsize) (*' bavail frsize)))
+       (l/=> (< 9223372036854775807 (*' bavail frsize))
+             (= (cpp-clamp-free-bytes g bavail frsize) 9223372036854775807)))
+  {:proof
+   [(l/simp [cpp-clamp-free-bytes])
+    (l/if [hz (or (= frsize 0) (= bavail 0))]
+      [(l/rcases hz [hf hb])
+       [(l/simp [hf])]
+       [(l/simp [hb])]]
+      [(l/have hf (< 0 frsize) :by [l/omega])
+       (l/have hb (< 0 bavail) :by [l/omega])
+       (l/rw [(Int/mod-of-small (by l/omega) (by l/omega))
+              (Int/mod-of-small (by l/omega) (by l/omega))])
+       (l/have hq (= (quot 9223372036854775807 frsize) (/ 9223372036854775807 frsize))
+         :by [(l/simp [l/jank-quot]) (l/exact (Int/quot-of-nonnegative (by l/omega)))])
+       (l/have hiff (l/iff (<= bavail (/ 9223372036854775807 frsize))
+                           (<= (*' bavail frsize) 9223372036854775807))
+         := (Int/le-div-iff-mul-le hf))
+       (l/simp :at hq)
+       (l/simp [hz hq])
+       (l/if [hov (< (/ 9223372036854775807 frsize) bavail)]
+         [(l/have hnot (not (<= bavail (/ 9223372036854775807 frsize))) :by [l/omega])
+          (l/have hbig (< 9223372036854775807 (*' bavail frsize))
+            :by [(l/have hnm (not (<= (*' bavail frsize) 9223372036854775807))
+                   :by [(l/intro hle) (l/exact (hnot ((Iff/backward hiff) hle)))])
+                 l/omega])
+          (l/simp :at hov)
+          (l/simp [hov])
+          l/omega]
+         [(l/have hle (<= bavail (/ 9223372036854775807 frsize)) :by [l/omega])
+          (l/have hfit (<= (*' bavail frsize) 9223372036854775807)
+            := ((Iff/forward hiff) hle))
+          (l/have hpos (<= 0 (*' bavail frsize))
+            := (Int/mul-nonneg (by l/omega) (by l/omega)))
+          (l/rw [(Int/mod-of-small (by l/omega) (by l/omega))])
+          (l/have hw (= (l/jank-wrap64 (*' bavail frsize)) (*' bavail frsize))
+            :by [(l/simp [l/jank-wrap64]) l/omega])
+          (l/simp :at hov)
+          (l/simp [hov hw])
+          l/omega])]) ]})
+
+;; ---------------------------------------------------------------------------
+;; Theorem 4: `raft_cpp::Lz4Bounds` refines `raft.lz4/valid-uncompressed-len?`
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-lz4-bounds-refines-jank-spec
+  "C++ REFINEMENT (∀ src-len orig-len :i64, got :i32):
+  Mechanically `libclang`-translated `raft_cpp::Lz4Bounds` matches pure-jank
+  `raft.lz4/valid-uncompressed-len?` and enforces the exact 64 MiB anti-zip-bomb
+  bound and exact decompressed byte-count check."
+  [[b [:* cpp/raft_cpp.Lz4Bounds]] [src-len :i64] [orig-len :i64] [got :i32]]
+  (and (l/iff (= (cpp-lz4-compress-len-ok b src-len) true)
+              (and (< 0 src-len) (= (lz4/valid-uncompressed-len? src-len) true)))
+       (l/iff (= (cpp-lz4-decompress-len-ok b src-len orig-len) true)
+              (and (<= 0 src-len) (< 0 orig-len) (= (lz4/valid-uncompressed-len? orig-len) true)))
+       (l/iff (= (cpp-lz4-decompress-result-ok b got orig-len) true)
+              (= (l/int got) orig-len)))
+  {:proof
+   [(l/simp [cpp-lz4-compress-len-ok cpp-lz4-decompress-len-ok cpp-lz4-decompress-result-ok
+             lz4/valid-uncompressed-len? lz4/max-uncompressed-bytes])
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; 4 C++ Negative Mutants (MUST FAIL -> :error!)
+;; ---------------------------------------------------------------------------
+
+(cpp/raw "namespace raft_cpp_ref_mutants {
+  struct SliceBoundsNoOverflowCheck {
+    int32_t tag;
+    bool valid_slice(int64_t total, int64_t off, int64_t len) const {
+      return off >= 0 && len >= 0 && off <= total && len <= total;
+    }
+  };
+  struct TcpTimeoutAllowsZero {
+    int32_t tag;
+    int64_t user_timeout_ms(int64_t timeout_ms) const {
+      if (timeout_ms < 0) return 0;
+      if (timeout_ms > 2147483647) return 2147483647;
+      return timeout_ms;
+    }
+  };
+  struct DiskSpaceUncheckedMul {
+    int32_t tag;
+    int64_t clamp_free_bytes(uint64_t bavail, uint64_t frsize) const {
+      uint64_t avail = bavail * frsize;
+      if (avail > 9223372036854775807ULL) return 9223372036854775807LL;
+      return (int64_t)avail;
+    }
+  };
+  struct Lz4BoundsNoZipBombCap {
+    int32_t tag;
+    bool decompress_len_ok(int64_t src_len, int64_t orig_len) const {
+      return src_len >= 0 && orig_len > 0;
+    }
+  };
+}")
+
+(defn m-slice-no-ovf [^(:* cpp/raft_cpp_ref_mutants.SliceBoundsNoOverflowCheck) s total off len]
+  (.valid_slice s total off len))
+(l/defschema m-slice-no-ovf
+  [[s [:* cpp/raft_cpp_ref_mutants.SliceBoundsNoOverflowCheck]] [total :i64] [off :i64] [len :i64]]
+  :bool)
+
+(defn m-tcp-allows-zero [^(:* cpp/raft_cpp_ref_mutants.TcpTimeoutAllowsZero) t timeout-ms]
+  (.user_timeout_ms t timeout-ms))
+(l/defschema m-tcp-allows-zero
+  [[t [:* cpp/raft_cpp_ref_mutants.TcpTimeoutAllowsZero]] [timeout-ms :i64]]
+  :i64)
+
+(defn m-disk-unchecked-mul [^(:* cpp/raft_cpp_ref_mutants.DiskSpaceUncheckedMul) g bavail frsize]
+  (.clamp_free_bytes g bavail frsize))
+(l/defschema m-disk-unchecked-mul
+  [[g [:* cpp/raft_cpp_ref_mutants.DiskSpaceUncheckedMul]] [bavail :u64] [frsize :u64]]
+  :i64)
+
+(defn m-lz4-no-cap [^(:* cpp/raft_cpp_ref_mutants.Lz4BoundsNoZipBombCap) b src-len orig-len]
+  (.decompress_len_ok b src-len orig-len))
+(l/defschema m-lz4-no-cap
+  [[b [:* cpp/raft_cpp_ref_mutants.Lz4BoundsNoZipBombCap]] [src-len :i64] [orig-len :i64]]
+  :bool)
+
+(l/defthm cpp-mutant-slice-bounds-fails
+  "C++ MUTANT: checking `len <= total` instead of `len <= total - off` allows out-of-bounds slices."
+  [[s [:* cpp/raft_cpp_ref_mutants.SliceBoundsNoOverflowCheck]] [total :i64] [off :i64] [len :i64]]
+  (l/=> (<= 0 total)
+        (= (m-slice-no-ovf s total off len) true)
+        (<= (+ (l/int off) (l/int len)) total))
+  {:expect :error
+   :proof [(l/simp [m-slice-no-ovf]) l/omega]})
+
+(l/defthm cpp-mutant-tcp-timeout-zero-fails
+  "C++ MUTANT: returning 0 disables RFC 5482 `TCP_USER_TIMEOUT`."
+  [[t [:* cpp/raft_cpp_ref_mutants.TcpTimeoutAllowsZero]] [ms :i64]]
+  (<= 1 (m-tcp-allows-zero t ms))
+  {:expect :error
+   :proof [(l/simp [m-tcp-allows-zero]) l/omega]})
+
+(l/defthm cpp-mutant-disk-space-wraparound-fails
+  "C++ MUTANT (pre-fix `raft_free_disk_bytes`!): multiplying `bavail * frsize` before checking overflow wraps modulo 2^64."
+  [[g [:* cpp/raft_cpp_ref_mutants.DiskSpaceUncheckedMul]] [bavail :u64] [frsize :u64]]
+  (l/=> (< 9223372036854775807 (* (l/int bavail) (l/int frsize)))
+        (= (m-disk-unchecked-mul g bavail frsize) 9223372036854775807))
+  {:expect :error
+   :proof [(l/simp [m-disk-unchecked-mul l/jank-wrap64]) l/omega]})
+
+(l/defthm cpp-mutant-lz4-no-zip-bomb-cap-fails
+  "C++ MUTANT: omitting `orig_len <= 67108864` breaks the 64 MiB anti-zip-bomb refinement."
+  [[b [:* cpp/raft_cpp_ref_mutants.Lz4BoundsNoZipBombCap]] [src-len :i64] [orig-len :i64]]
+  (l/=> (= (m-lz4-no-cap b src-len orig-len) true)
+        (= (lz4/valid-uncompressed-len? orig-len) true))
+  {:expect :error
+   :proof [(l/simp [m-lz4-no-cap lz4/valid-uncompressed-len? lz4/max-uncompressed-bytes]) l/omega]})

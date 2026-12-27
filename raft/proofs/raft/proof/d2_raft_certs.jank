@@ -13,6 +13,7 @@
             [jank2lean.d2-cert :as d2]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
+            [raft.lz4 :as lz4]
             [raft.rpc :as rpc]
             [raft.cli :as cli]
             [lean.int :as Int]
@@ -26,6 +27,11 @@
 (l/defschema raft.tcp/valid-frame-len? [[max-f :i32] [len :i32]] :bool)
 (l/defschema raft.cli/valid-port? [[port :i32]] :bool)
 (l/defschema raft.cli/should-auto-compact? [[commit-idx :i32] [snap-idx :i32] [threshold :i32]] :bool)
+(l/defschema raft.lz4/min-compress-bytes [] :i32)
+(l/defschema raft.lz4/max-uncompressed-bytes [] :i32)
+(l/defschema raft.lz4/should-compress? [[enabled? :bool] [raw-len :i32] [comp-len :i32]] :bool)
+(l/defschema raft.lz4/valid-uncompressed-len? [[orig-len :i32]] :bool)
+(l/defschema raft.tcp/user-timeout-ms [] :i32)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Auto-Generated D2 Certificates Straight from Live Analyzer IR!
@@ -54,6 +60,15 @@
 
 (d2/def-auto-d2-cert d2-cert-auto-cli-auto-compact auto-ir-cli-auto-compact
   raft.cli/should-auto-compact? :i32 [[commit-idx :i32] [snap-idx :i32] [threshold :i32]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-lz4-should-compress auto-ir-lz4-should-compress
+  raft.lz4/should-compress? :i32 [[enabled? :bool] [raw-len :i32] [comp-len :i32]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-lz4-valid-uncompressed auto-ir-lz4-valid-uncompressed
+  raft.lz4/valid-uncompressed-len? :i32 [[orig-len :i32]] :bool)
+
+(d2/def-auto-d2-cert d2-cert-auto-tcp-user-timeout-ms auto-ir-tcp-user-timeout-ms
+  raft.tcp/user-timeout-ms :i32 [] :i32)
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Composed Deep-IR Safety Theorems Directly Over `d2-eval`!
@@ -156,6 +171,52 @@
            [(l/intro _) l/omega]
            [(l/intro _) l/omega])])]})
 
+(l/defthm d2-composed-lz4-and-tcp-timeout-safety
+  "DEEP-IR COMPOSED THEOREM (Phase H.4, ∀ enabled? raw-len comp-len orig-len :i32):
+  Proves DIRECTLY over `d2-eval` on the LIVE Analyzer IR of REAL `raft.lz4`
+  and `raft.tcp`:
+   1. `lz4/should-compress?` NEVER emits compressed frames when disabled,
+      below 64 B, above 64 MiB, failed (`<= 0`), or non-shrinking (`>= raw-len`).
+   2. `lz4/valid-uncompressed-len?` ALWAYS rejects negative or `> 64 MiB` lengths.
+   3. `tcp/user-timeout-ms` evaluates to `5000` (strictly positive, bounded TX abort)."
+  [[enabled? :bool] [raw-len :i32] [comp-len :i32] [orig-len :i32]]
+  (and
+    (l/=> (or (= enabled? false)
+              (< (l/int raw-len) 64)
+              (< 67108864 (l/int raw-len))
+              (<= (l/int comp-len) 0)
+              (<= (l/int raw-len) (l/int comp-len)))
+          (= (d2/d2-eval (auto-ir-lz4-should-compress)
+                         [(d2/dv-bool enabled?) (d2/dv-i32 raw-len) (d2/dv-i32 comp-len)])
+             (d2/dv-bool false)))
+    (l/=> (or (< (l/int orig-len) 0) (< 67108864 (l/int orig-len)))
+          (= (d2/d2-eval (auto-ir-lz4-valid-uncompressed) [(d2/dv-i32 orig-len)])
+             (d2/dv-bool false)))
+    (= (l/int (d2/d2-as-i32 (d2/d2-eval (auto-ir-tcp-user-timeout-ms) []))) 5000))
+  {:uses [d2-cert-auto-lz4-should-compress d2-cert-auto-lz4-valid-uncompressed
+          d2-cert-auto-tcp-user-timeout-ms]
+   :proof
+   [(l/rw [(d2-cert-auto-lz4-should-compress enabled? raw-len comp-len)
+           (d2-cert-auto-lz4-valid-uncompressed orig-len)
+           (d2-cert-auto-tcp-user-timeout-ms)])
+    (l/refine
+      [(by (l/intro h)
+           (l/simp [lz4/should-compress? lz4/min-compress-bytes lz4/max-uncompressed-bytes
+                    Int32/<=-by-value Int32/less-by-value] :at *)
+           (l/rcases h [h1 h2 h3 h4 h5])
+           [(l/simp [h1])]
+           [(l/intro _ _) l/omega]
+           [(l/intro _ _ _) l/omega]
+           [(l/intro _ _ _ _) l/omega]
+           [(l/intro _ _ _ _) l/omega])
+       (by (l/intro h)
+           (l/simp [lz4/valid-uncompressed-len? lz4/max-uncompressed-bytes
+                    Int32/<=-by-value] :at *)
+           (l/rcases h [h1 h2])
+           [(l/intro _) l/omega]
+           [(l/intro _) l/omega])
+       (by (l/simp [d2/d2-as-i32 tcp/user-timeout-ms]))])]})
+
 ;; ---------------------------------------------------------------------------
 ;; 3. Negative Non-Vacuity Mutant (MUST FAIL -> :error!)
 ;; ---------------------------------------------------------------------------
@@ -188,4 +249,14 @@
   (and (= (d2/d2-eval (auto-ir-rpc-backpressure) [(d2/dv-i32 10) (d2/dv-i32 10)])
           (d2/dv-bool (rpc/can-accept-proposal? 10 10)))
        (= (d2/d2-eval (auto-ir-cli-valid-port) [(d2/dv-i32 9711)])
-          (d2/dv-bool (cli/valid-port? 9711)))))
+          (d2/dv-bool (cli/valid-port? 9711)))
+       (= (d2/d2-eval (auto-ir-lz4-should-compress) [(d2/dv-bool true) (d2/dv-i32 256) (d2/dv-i32 100)])
+          (d2/dv-bool (lz4/should-compress? true 256 100)))
+       (= (d2/d2-eval (auto-ir-lz4-should-compress) [(d2/dv-bool true) (d2/dv-i32 32) (d2/dv-i32 16)])
+          (d2/dv-bool (lz4/should-compress? true 32 16)))
+       (= (d2/d2-eval (auto-ir-lz4-valid-uncompressed) [(d2/dv-i32 67108864)])
+          (d2/dv-bool (lz4/valid-uncompressed-len? 67108864)))
+       (= (d2/d2-eval (auto-ir-lz4-valid-uncompressed) [(d2/dv-i32 67108865)])
+          (d2/dv-bool (lz4/valid-uncompressed-len? 67108865)))
+       (= (d2/d2-eval (auto-ir-tcp-user-timeout-ms) [])
+          (d2/dv-i32 (tcp/user-timeout-ms)))))

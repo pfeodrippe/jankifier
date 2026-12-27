@@ -303,7 +303,16 @@
   (deref os-now-ns))
 (l/defschema posix-current-time [] :i64)
 
+(def os-mono-ms (atom 1000))
+(l/defschema os-mono-ms [] :i64)
+
+(defn posix-mono-ms []
+  (deref os-mono-ms))
+(l/defschema posix-mono-ms [] :i64)
+
+(l/defcpp-model "jank.runtime.current_time" posix-current-time)
 (l/defcpp-model "current_time" posix-current-time)
+(l/defcpp-model "raft_tcp_now_ms" posix-mono-ms)
 
 (l/defstruct-model RefAuthMsg
   [[:type :keyword]
@@ -340,6 +349,8 @@
 
 (l/defschema raft.transport/record-backoff!
   [[net TcpCloseNet] [pair [:vec :i32]]] [:map [:vec :i32] BackoffEntry])
+(l/defschema raft.transport/backoff-ready?
+  [[net TcpCloseNet] [pair [:vec :i32]]] :bool)
 (l/defschema raft.transport/evict-client!
   [[net TcpCloseNet] [pair [:vec :i32]] [fd :i32] [tls? :bool]] [:map [:vec :i32] BackoffEntry])
 (l/defstruct-model RefTlsCtxPair
@@ -358,7 +369,8 @@
    [:closes :i32]])
 
 (defn run-real-transport-backoff-and-evict! []
-  (reset! os-now-ns 1000000000)
+  (reset! os-now-ns 9999000000000)
+  (reset! os-mono-ms 1000)
   (reset! ref-tcp-close-calls 0)
   (let [clk (server/default-clock)
         tnet {:kind :tcp
@@ -386,13 +398,156 @@
 (l/defthm ref-real-transport-mem-backoff-close-safety
   "WHOLE-STACK PROOF on REAL raft.transport/record-backoff!, evict-client!,
   backoff-delay-ms, and raft.server/default-clock:
-  1. default-clock converts nanoseconds to milliseconds (1000000000 -> 1000).
+  1. default-clock reads monotonic raft_tcp_now_ms (1000ms), unaffected by wall clock.
   2. evict-client! closes client FD (9) once, removes it from :clients, and records
      bounded reconnect backoff (fails = 1, next-try = 1000 + 10 = 1010ms)."
   []
   (= (transport-backoff-close-ok? (run-real-transport-backoff-and-evict!)) true)
   {:proof
    [(l/decide)]})
+
+(defn run-monotonic-clock-under-wall-skew! [mono wall-before wall-after]
+  (reset! os-now-ns wall-before)
+  (reset! os-mono-ms mono)
+  (let [clk (server/default-clock)
+        tnet {:kind :tcp
+              :server-ctx 0
+              :client-ctx 0
+              :listeners (atom {})
+              :connections (atom {})
+              :clients (atom {})
+              :backoff (atom {})}]
+    (transport/record-backoff! tnet [1 2])
+    (reset! os-now-ns wall-after)
+    (reset! os-mono-ms (+' mono 9))
+    (let [too-early (transport/backoff-ready? tnet [1 2])]
+      (reset! os-mono-ms (+' mono 10))
+      (let [on-time (transport/backoff-ready? tnet [1 2])]
+        (and (= clk mono)
+             (= too-early false)
+             (= on-time true))))))
+(l/defschema run-monotonic-clock-under-wall-skew!
+  [[mono :i64] [wall-before :i64] [wall-after :i64]] :bool)
+
+(l/defthm monotonic-clock-immune-to-wall-skew
+  "Universal proof over arbitrary monotonic time `mono` and arbitrary wall-clock
+  values `wall-before` / `wall-after` (including arbitrary backward NTP / clock_skew
+  steps where `wall-after < wall-before` or forward jumps where `wall-after >> wall-before`):
+  `raft.server/default-clock`, `raft.transport/record-backoff!`, and
+  `raft.transport/backoff-ready?` depend exclusively on monotonic `raft.tcp/now-ms`
+  (`CLOCK_MONOTONIC`) and NEVER freeze or misfire under wall-clock jumps."
+  [[mono :i64] [wall-before :i64] [wall-after :i64]]
+  (l/given [_ (<= 0 mono) _ (<= mono 1000000000)]
+    (= (run-monotonic-clock-under-wall-skew! mono wall-before wall-after) true)
+    {:proof
+     [(l/have d (= (transport/backoff-delay-ms 1) 10) :by [l/decide])
+      (l/simp* [run-monotonic-clock-under-wall-skew!
+                server/default-clock transport/record-backoff! transport/backoff-ready?
+                tcp/now-ms posix-mono-ms get assoc d])]}))
+
+(l/defmutant default-clock-uses-wall-clock
+  "Regression mutant: reverting raft.server/default-clock to wall-clock jank.runtime.current_time
+  breaks wall-clock jump immunity."
+  server/default-clock
+  {(tcp/now-ms) (quot (cpp/jank.runtime.current_time) 1000000)}
+  {:noticed-by [monotonic-clock-immune-to-wall-skew]})
+
+(l/defmutant record-backoff-uses-wall-clock
+  "Regression mutant: reverting raft.transport/record-backoff! to wall-clock jank.runtime.current_time
+  breaks backoff recovery under backward wall-clock jumps."
+  transport/record-backoff!
+  {(tcp/now-ms) (quot (cpp/jank.runtime.current_time) 1000000)}
+  {:noticed-by [monotonic-clock-immune-to-wall-skew]})
+
+(l/defmutant backoff-ready-uses-wall-clock
+  "Regression mutant: reverting raft.transport/backoff-ready? to wall-clock jank.runtime.current_time
+  breaks backoff recovery under backward wall-clock jumps."
+  transport/backoff-ready?
+  {(tcp/now-ms) (quot (cpp/jank.runtime.current_time) 1000000)}
+  {:noticed-by [monotonic-clock-immune-to-wall-skew]})
+
+;; ===========================================================================
+;; PART 3B: Kernel TCP_USER_TIMEOUT on Every Peer/Client Socket (RFC 5482)
+;; ===========================================================================
+
+(def ref-user-timeouts (atom {}))
+(l/defschema ref-user-timeouts [] [:map :i32 :i64])
+
+(def ref-next-fd (atom 11))
+(l/defschema ref-next-fd [] :i32)
+
+(defn ref-set-user-timeout [fd ms]
+  (swap! ref-user-timeouts assoc fd ms)
+  0)
+(l/defschema ref-set-user-timeout [[fd :i32] [ms :i64]] :i32)
+
+(defn ref-dial-fd [host port] (deref ref-next-fd))
+(l/defschema ref-dial-fd [[host :string] [port :i32]] :i32)
+
+(defn ref-accept-fd [lfd] (deref ref-next-fd))
+(l/defschema ref-accept-fd [[lfd :i32]] :i32)
+
+(defn ref-connect-fd [host port] (deref ref-next-fd))
+(l/defschema ref-connect-fd [[host :string] [port :i32]] :i32)
+
+(l/defcpp-model "raft_tcp_set_user_timeout" ref-set-user-timeout)
+(l/defcpp-model "raft_tcp_dial" ref-dial-fd)
+(l/defcpp-model "raft_tcp_accept" ref-accept-fd)
+(l/defcpp-model "raft_tcp_connect" ref-connect-fd)
+
+(defn run-socket-user-timeout-check! [fd]
+  (reset! ref-user-timeouts {})
+  (reset! ref-next-fd fd)
+  (let [d (tcp/dial! "peer" 9701)
+        t-dial (get (deref ref-user-timeouts) d 0)]
+    (reset! ref-user-timeouts {})
+    (let [a (tcp/accept! 3)
+          t-accept (get (deref ref-user-timeouts) a 0)]
+      (reset! ref-user-timeouts {})
+      (let [c (tcp/connect! "peer" 9711)
+            t-conn (get (deref ref-user-timeouts) c 0)]
+        (and (= t-dial (tcp/user-timeout-ms))
+             (= t-accept (tcp/user-timeout-ms))
+             (= t-conn (tcp/user-timeout-ms))
+             (> (tcp/user-timeout-ms) 0)
+             (<= (tcp/user-timeout-ms) 10000))))))
+(l/defschema run-socket-user-timeout-check! [[fd :i32]] :bool)
+
+(l/defthm peer-sockets-bound-unacked-tx-timeout
+  "Universal proof over arbitrary positive descriptors `fd`: every socket returned
+  by `raft.tcp/dial!`, `raft.tcp/accept!`, or `raft.tcp/connect!` configures kernel
+  `TCP_USER_TIMEOUT` (`raft_tcp_set_user_timeout`) with a positive bounded timeout
+  (`0 < user-timeout-ms <= 10000` ms) so clogged/grey-failed peer links with
+  unacknowledged kernel send queues abort promptly instead of stalling for 30s..15m."
+  [[fd :i32]]
+  (l/given [_ (> fd 0)]
+    (= (run-socket-user-timeout-check! fd) true)
+    {:proof
+     [(l/simp* [run-socket-user-timeout-check!
+                tcp/dial! tcp/accept! tcp/connect! tcp/bound-tx-timeout! tcp/user-timeout-ms
+                ref-dial-fd ref-accept-fd ref-connect-fd ref-set-user-timeout posix-mono-ms
+                get assoc])]}))
+
+(l/defmutant dial-skips-user-timeout
+  "Regression mutant: omitting bound-tx-timeout! from raft.tcp/dial! leaves peer
+  outbound sockets stalling on clogged unacknowledged tx_queue."
+  tcp/dial!
+  {(bound-tx-timeout! fd) nil}
+  {:noticed-by [peer-sockets-bound-unacked-tx-timeout]})
+
+(l/defmutant accept-skips-user-timeout
+  "Regression mutant: omitting bound-tx-timeout! from raft.tcp/accept! leaves peer
+  inbound sockets stalling on clogged unacknowledged tx_queue."
+  tcp/accept!
+  {(bound-tx-timeout! fd) nil}
+  {:noticed-by [peer-sockets-bound-unacked-tx-timeout]})
+
+(l/defmutant connect-skips-user-timeout
+  "Regression mutant: omitting bound-tx-timeout! from raft.tcp/connect! leaves client
+  sockets without bounded TCP_USER_TIMEOUT."
+  tcp/connect!
+  {(bound-tx-timeout! fd) nil}
+  {:noticed-by [peer-sockets-bound-unacked-tx-timeout]})
 
 ;; ===========================================================================
 ;; PART 4: Real raft.server, raft.metrics, raft.client Whole-Stack Proofs
