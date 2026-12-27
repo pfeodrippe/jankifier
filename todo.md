@@ -125,3 +125,5 @@ https://github.com/pfeodrippe/jankifier/blob/main/specs/repros.md
 - [ ] ex-message on a non-exception throws in jank, Clojure returns nil
 - [ ] jank in jank
 - [ ] lean clang-repl
+- [ ] jank loading the jvm (as it's in cpp)
+  - [ ] analyze which java imports a lib use so that then it can be gathered from graalvm (?)
