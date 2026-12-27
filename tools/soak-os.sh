@@ -39,4 +39,7 @@ echo "[soak-os] 6/7: Phase B/C/D live verification suites (handoff, HTTP metrics
 (cd "$ROOT/db" && ./tools/run-phase-c-verify.sh)
 (cd "$ROOT/db" && ./tools/run-phase-d-verify.sh)
 
-echo "[soak-os] 7/7: ALL REAL-HARDWARE OS SOAK CHECKS PASSED!"
+echo "[soak-os] 7/8: Live CI Mach-O/ELF64/LLVM .ll binary ingestion verification..."
+"$ROOT/tools/verify-live-binary-ingest.sh"
+
+echo "[soak-os] 8/8: ALL REAL-HARDWARE OS SOAK CHECKS PASSED!"

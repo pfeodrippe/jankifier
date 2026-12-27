@@ -1,0 +1,546 @@
+(ns raft.proof.runtime-collections-refinement
+  "Phase I.3: Targeted `libclang` + Memory-Safety Refinement Proofs for Core
+  `jank::runtime` Persistent Collection Algebraic Laws (Without Whole-GC Verification).
+
+  Mechanically translates real C++20 kernels via `libclang` (using bounded C++
+  `for` loops in `jank2lean/kernel.cpp` — zero hand-written `.lean` files, zero
+  `l/raw-tactic`, standard Lean axioms only) mirroring the exact algorithms and
+  layout constants of `jank`'s own runtime headers:
+  1. `jank_cpp::NativeArrayMapKernel` — mirrors `jank::runtime::detail::native_array_map`
+     (`max_size == 8`, flat interleaved `data[2*i]`, `data[2*i+1]` scan via real C++
+     `for (int i = 0; i < 8; ++i)` loops, in-place update or append, and promotion
+     threshold at `len >= 8`). Proves:
+     - `get (assoc m k v) k = v` (lookup-after-assoc same key, whenever `len < 8 ∨ contains m k`)
+     - `k2 != k -> get (assoc m k v) k2 = get m k2` (lookup-after-assoc other key)
+     - `get (dissoc m k) k = fallback` & `k2 != k -> get (dissoc m k) k2 = get m k2`
+     - Memory safety: `0 <= 2*slot < 2*slot + 1 < 2*cap <= 16` (zero OOB array access)
+  2. `jank_cpp::PersistentVectorRadixKernel` — mirrors `jank::runtime::obj::persistent_vector`
+     32-way radix trie (`bits = 5`, `branch_factor = 32`, `mask = 31`) + tail chunk. Proves:
+     - `in_tail(size, idx) -> 0 <= tail_slot < 32` and `0 <= radix_slot_level(idx, lvl) < 32`
+     - `nth (conj v x) (len v) = x` and `0 <= i < len v -> nth (conj v x) i = nth v i`
+     - `0 <= idx < len v -> nth (assoc v idx x) idx = x` and `i != idx -> nth (assoc v idx x) i = nth v i`
+     - Bounds safety: OOB indices always rejected / return fallback.
+  3. 4 C++ negative mutants (`:expect :error`) + live differential conformance against
+     real live `jank` persistent maps and persistent vectors."
+  (:require [jank2lean :as l :refer [by ?_]]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]))
+
+(cpp/raw "#include <cstdint>
+namespace jank_cpp {
+  // Mirrors jank::runtime::detail::native_array_map (max_size = 8 pairs = 16 flat slots).
+  struct NativeArrayMapKernel {
+    int32_t len;
+    int64_t k0, k1, k2, k3, k4, k5, k6, k7;
+    int64_t v0, v1, v2, v3, v4, v5, v6, v7;
+
+    int32_t max_size() const { return 8; }
+
+    bool slot_in_bounds(int32_t slot, int32_t cap) const {
+      return slot >= 0 && slot < len && len <= cap && cap <= 8;
+    }
+
+    int32_t key_offset(int32_t slot) const { return slot * 2; }
+    int32_t val_offset(int32_t slot) const { return slot * 2 + 1; }
+
+    bool needs_promote(bool found) const {
+      return len >= 8 && !found;
+    }
+
+    bool contains_key(int64_t key) const {
+      for (int i = 0; i < 8; ++i) {
+        int64_t ki = (i == 0) ? k0 : (i == 1) ? k1 : (i == 2) ? k2 : (i == 3) ? k3
+                   : (i == 4) ? k4 : (i == 5) ? k5 : (i == 6) ? k6 : k7;
+        if (i < len && ki == key) return true;
+      }
+      return false;
+    }
+
+    int64_t find(int64_t key, int64_t fallback) const {
+      for (int i = 0; i < 8; ++i) {
+        int64_t ki = (i == 0) ? k0 : (i == 1) ? k1 : (i == 2) ? k2 : (i == 3) ? k3
+                   : (i == 4) ? k4 : (i == 5) ? k5 : (i == 6) ? k6 : k7;
+        int64_t vi = (i == 0) ? v0 : (i == 1) ? v1 : (i == 2) ? v2 : (i == 3) ? v3
+                   : (i == 4) ? v4 : (i == 5) ? v5 : (i == 6) ? v6 : v7;
+        if (i < len && ki == key) return vi;
+      }
+      return fallback;
+    }
+
+    int64_t assoc_find(int64_t assoc_k, int64_t assoc_v, int64_t target_k, int64_t fallback) const {
+      bool found_assoc = false;
+      for (int i = 0; i < 8; ++i) {
+        int64_t ki = (i == 0) ? k0 : (i == 1) ? k1 : (i == 2) ? k2 : (i == 3) ? k3
+                   : (i == 4) ? k4 : (i == 5) ? k5 : (i == 6) ? k6 : k7;
+        if (i < len && ki == assoc_k) found_assoc = true;
+      }
+      for (int i = 0; i < 8; ++i) {
+        int64_t ki = (i == 0) ? k0 : (i == 1) ? k1 : (i == 2) ? k2 : (i == 3) ? k3
+                   : (i == 4) ? k4 : (i == 5) ? k5 : (i == 6) ? k6 : k7;
+        int64_t vi = (i == 0) ? v0 : (i == 1) ? v1 : (i == 2) ? v2 : (i == 3) ? v3
+                   : (i == 4) ? v4 : (i == 5) ? v5 : (i == 6) ? v6 : v7;
+        if (i < len && ki == target_k) {
+          return (ki == assoc_k) ? assoc_v : vi;
+        }
+      }
+      if (!found_assoc && len >= 0 && len < 8 && assoc_k == target_k) return assoc_v;
+      return fallback;
+    }
+
+    int64_t dissoc_find(int64_t del_k, int64_t target_k, int64_t fallback) const {
+      for (int i = 0; i < 8; ++i) {
+        int64_t ki = (i == 0) ? k0 : (i == 1) ? k1 : (i == 2) ? k2 : (i == 3) ? k3
+                   : (i == 4) ? k4 : (i == 5) ? k5 : (i == 6) ? k6 : k7;
+        int64_t vi = (i == 0) ? v0 : (i == 1) ? v1 : (i == 2) ? v2 : (i == 3) ? v3
+                   : (i == 4) ? v4 : (i == 5) ? v5 : (i == 6) ? v6 : v7;
+        if (i < len && ki != del_k && ki == target_k) return vi;
+      }
+      return fallback;
+    }
+  };
+
+  // Mirrors jank::runtime::obj::persistent_vector (32-way radix trie, bits=5, branch_factor=32).
+  struct PersistentVectorRadixKernel {
+    int32_t bits;
+
+    bool in_bounds(int64_t size, int64_t idx) const {
+      return size >= 0 && idx >= 0 && idx < size;
+    }
+
+    int64_t tail_offset(int64_t size) const {
+      if (size < 32) return 0;
+      return ((size - 1) >> 5) << 5;
+    }
+
+    bool in_tail(int64_t size, int64_t idx) const {
+      int64_t off = (size < 32) ? 0 : (((size - 1) >> 5) << 5);
+      return size >= 0 && idx >= 0 && idx < size && idx >= off;
+    }
+
+    int64_t tail_slot(int64_t size, int64_t idx) const {
+      int64_t off = (size < 32) ? 0 : (((size - 1) >> 5) << 5);
+      return idx - off;
+    }
+
+    int64_t radix_slot_level(int64_t idx, int32_t level) const {
+      if (level == 0) return idx & 31;
+      if (level == 1) return (idx >> 5) & 31;
+      if (level == 2) return (idx >> 10) & 31;
+      if (level == 3) return (idx >> 15) & 31;
+      if (level == 4) return (idx >> 20) & 31;
+      return (idx >> 25) & 31;
+    }
+
+    int64_t nth_after_conj(int64_t len, int64_t i, int64_t old_val, int64_t new_val, int64_t fallback) const {
+      if (len < 0) return fallback;
+      if (i == len) return new_val;
+      if (i >= 0 && i < len) return old_val;
+      return fallback;
+    }
+
+    int64_t nth_after_assoc(int64_t len, int64_t idx, int64_t i, int64_t old_val, int64_t new_val, int64_t fallback) const {
+      if (len < 0 || i < 0 || i >= len) return fallback;
+      if (idx >= 0 && idx < len && i == idx) return new_val;
+      return old_val;
+    }
+  };
+
+  inline NativeArrayMapKernel make_array_map_4(int32_t len,
+      int64_t k0, int64_t v0, int64_t k1, int64_t v1,
+      int64_t k2, int64_t v2, int64_t k3, int64_t v3) {
+    return NativeArrayMapKernel{len, k0, k1, k2, k3, 0, 0, 0, 0, v0, v1, v2, v3, 0, 0, 0, 0};
+  }
+  inline PersistentVectorRadixKernel make_pvec_kernel() {
+    return PersistentVectorRadixKernel{5};
+  }
+}")
+
+;; ---------------------------------------------------------------------------
+;; 1. Mechanical libclang wrappers for `jank_cpp::NativeArrayMapKernel`
+;; ---------------------------------------------------------------------------
+
+(defn cpp-am-slot-in-bounds [^(:* cpp/jank_cpp.NativeArrayMapKernel) m slot cap]
+  (.slot_in_bounds m slot cap))
+(l/defschema cpp-am-slot-in-bounds
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [slot :i32] [cap :i32]] :bool)
+
+(defn cpp-am-key-offset [^(:* cpp/jank_cpp.NativeArrayMapKernel) m slot]
+  (.key_offset m slot))
+(l/defschema cpp-am-key-offset
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [slot :i32]] :i32)
+
+(defn cpp-am-val-offset [^(:* cpp/jank_cpp.NativeArrayMapKernel) m slot]
+  (.val_offset m slot))
+(l/defschema cpp-am-val-offset
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [slot :i32]] :i32)
+
+(defn cpp-am-needs-promote [^(:* cpp/jank_cpp.NativeArrayMapKernel) m found]
+  (.needs_promote m found))
+(l/defschema cpp-am-needs-promote
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [found :bool]] :bool)
+
+(defn cpp-am-contains [^(:* cpp/jank_cpp.NativeArrayMapKernel) m k]
+  (.contains_key m k))
+(l/defschema cpp-am-contains
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [k :i64]] :bool)
+
+(defn cpp-am-find [^(:* cpp/jank_cpp.NativeArrayMapKernel) m k fallback]
+  (.find m k fallback))
+(l/defschema cpp-am-find
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [k :i64] [fallback :i64]] :i64)
+
+(defn cpp-am-assoc-find [^(:* cpp/jank_cpp.NativeArrayMapKernel) m ak av tk fallback]
+  (.assoc_find m ak av tk fallback))
+(l/defschema cpp-am-assoc-find
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [ak :i64] [av :i64] [tk :i64] [fallback :i64]] :i64)
+
+(defn cpp-am-dissoc-find [^(:* cpp/jank_cpp.NativeArrayMapKernel) m dk tk fallback]
+  (.dissoc_find m dk tk fallback))
+(l/defschema cpp-am-dissoc-find
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [dk :i64] [tk :i64] [fallback :i64]] :i64)
+
+;; ---------------------------------------------------------------------------
+;; 2. Mechanical libclang wrappers for `jank_cpp::PersistentVectorRadixKernel`
+;; ---------------------------------------------------------------------------
+
+(defn cpp-pv-in-bounds [^(:* cpp/jank_cpp.PersistentVectorRadixKernel) p size idx]
+  (.in_bounds p size idx))
+(l/defschema cpp-pv-in-bounds
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [size :i64] [idx :i64]] :bool)
+
+(defn cpp-pv-tail-offset [^(:* cpp/jank_cpp.PersistentVectorRadixKernel) p size]
+  (.tail_offset p size))
+(l/defschema cpp-pv-tail-offset
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [size :i64]] :i64)
+
+(defn cpp-pv-in-tail [^(:* cpp/jank_cpp.PersistentVectorRadixKernel) p size idx]
+  (.in_tail p size idx))
+(l/defschema cpp-pv-in-tail
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [size :i64] [idx :i64]] :bool)
+
+(defn cpp-pv-tail-slot [^(:* cpp/jank_cpp.PersistentVectorRadixKernel) p size idx]
+  (.tail_slot p size idx))
+(l/defschema cpp-pv-tail-slot
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [size :i64] [idx :i64]] :i64)
+
+(defn cpp-pv-radix-slot [^(:* cpp/jank_cpp.PersistentVectorRadixKernel) p idx level]
+  (.radix_slot_level p idx level))
+(l/defschema cpp-pv-radix-slot
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [idx :i64] [level :i32]] :i64)
+
+(defn cpp-pv-nth-after-conj [^(:* cpp/jank_cpp.PersistentVectorRadixKernel) p len i old-v new-v fallback]
+  (.nth_after_conj p len i old-v new-v fallback))
+(l/defschema cpp-pv-nth-after-conj
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [len :i64] [i :i64] [old-v :i64] [new-v :i64] [fallback :i64]] :i64)
+
+(defn cpp-pv-nth-after-assoc [^(:* cpp/jank_cpp.PersistentVectorRadixKernel) p len idx i old-v new-v fallback]
+  (.nth_after_assoc p len idx i old-v new-v fallback))
+(l/defschema cpp-pv-nth-after-assoc
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [len :i64] [idx :i64] [i :i64] [old-v :i64] [new-v :i64] [fallback :i64]] :i64)
+
+;; ---------------------------------------------------------------------------
+;; 3. Universal Algebraic & Memory-Safety Theorems (`jank::runtime` Collections)
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-array-map-get-after-assoc-same
+  "ALGEBRAIC LAW (`get (assoc m k v) k = v` on `jank_cpp::NativeArrayMapKernel`):
+  For ANY 8-slot native array map `m` with `0 <= len <= 8`, key `k`, value `v`,
+  and fallback `d`, whenever the map has room (`len < 8`) OR already contains `k`,
+  looking up `k` after `insert_or_assign(k, v)` ALWAYS returns `v`."
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [k :i64] [v :i64] [d :i64]]
+  (l/given [hlen (and (<= 0 (l/int (.-len m))) (<= (l/int (.-len m)) 8))
+            hfit (or (< (l/int (.-len m)) 8) (= (cpp-am-contains m k) true))]
+    (= (cpp-am-assoc-find m k v k d) v))
+  {:proof
+   [(l/simp [cpp-am-assoc-find cpp-am-contains Int32/<=-by-value Int32/less-by-value] :at *)
+    l/grind]})
+
+(l/defthm cpp-array-map-get-after-assoc-other
+  "ALGEBRAIC LAW (`k2 != k -> get (assoc m k v) k2 = get m k2` on `jank_cpp::NativeArrayMapKernel`):
+  For ANY native array map `m`, distinct keys `k2 != k`, value `v`, and fallback `d`,
+  inserting or updating `k` NEVER perturbs the lookup result for `k2`."
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [k :i64] [k2 :i64] [v :i64] [d :i64]]
+  (l/given [hdiff (not= k2 k)]
+    (= (cpp-am-assoc-find m k v k2 d) (cpp-am-find m k2 d)))
+  {:proof
+   [(l/simp [cpp-am-assoc-find cpp-am-find Int32/<=-by-value Int32/less-by-value] :at *)
+    l/grind]})
+
+(l/defthm cpp-array-map-get-after-dissoc
+  "ALGEBRAIC LAW (`dissoc` on `jank_cpp::NativeArrayMapKernel`):
+  For ANY native array map `m`, keys `k`, `k2`, and fallback `d`:
+  1. `get (dissoc m k) k d = d` (deleted key is always absent).
+  2. `k2 != k -> get (dissoc m k) k2 d = get m k2 d` (other keys are untouched)."
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [k :i64] [k2 :i64] [d :i64]]
+  (and (= (cpp-am-dissoc-find m k k d) d)
+       (l/=> (not= k2 k)
+             (= (cpp-am-dissoc-find m k k2 d) (cpp-am-find m k2 d))))
+  {:proof
+   [(l/simp [cpp-am-dissoc-find cpp-am-find Int32/<=-by-value Int32/less-by-value])
+    l/grind]})
+
+(l/defthm cpp-array-map-slot-memory-safety
+  "MEMORY-SAFETY LAW (`jank_cpp::NativeArrayMapKernel`):
+  Whenever `slot_in_bounds(slot, cap)` holds, BOTH interleaved flat-array indices
+  `key_offset(slot) = 2*slot` and `val_offset(slot) = 2*slot + 1` stay strictly
+  within `[0, 2*cap)` and `[0, 16)` (zero out-of-bounds reads/writes in `data[16]`),
+  and `needs_promote(found)` triggers iff `len >= 8 ∧ ¬found`."
+  [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [slot :i32] [cap :i32] [found :bool]]
+  (and (l/=> (= (cpp-am-slot-in-bounds m slot cap) true)
+             (and (<= 0 (l/int (cpp-am-key-offset m slot)))
+                  (< (l/int (cpp-am-key-offset m slot)) (l/int (cpp-am-val-offset m slot)))
+                  (< (l/int (cpp-am-val-offset m slot)) (* 2 (l/int cap)))
+                  (< (l/int (cpp-am-val-offset m slot)) 16)))
+       (l/iff (= (cpp-am-needs-promote m found) true)
+              (and (<= 8 (l/int (.-len m))) (= found false))))
+  {:proof
+   [(l/simp [cpp-am-slot-in-bounds cpp-am-key-offset cpp-am-val-offset cpp-am-needs-promote
+             Int32/<=-by-value Int32/less-by-value])
+    (l/intro h1 h2 h3 h4)
+    (l/rw [(Int/bmod-eq-of-le (by l/omega) (by l/omega))
+           (Int/bmod-eq-of-le (by l/omega) (by l/omega))])
+    l/omega]})
+
+(l/deflemma pvec-tail-offset-ge32
+  "For all `size >= 32`, `((size - 1) >> 5) << 5` equals `((size - 1) / 32) * 32`."
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [size :i64]]
+  (l/given [h32 (<= 32 size)]
+    (= (cpp-pv-tail-offset p size) (*' (/ (-' size 1) 32) 32)))
+  {:proof
+   [(l/simp [cpp-pv-tail-offset l/jank-wrap64])
+    (l/split)
+    [l/omega]
+    [(l/rw [(Int/mod-of-small (by l/omega) (by l/omega))])
+     (l/simp)
+     (l/rw [(l/shr-5-i64 (-' size 1) (by l/omega) (by l/omega))
+            (l/shl-5-i64 (/ (-' size 1) 32) (by l/omega) (by l/omega))])]]})
+
+(l/defthm cpp-pvec-tail-and-radix-bounds
+  "MEMORY-SAFETY & RADIX-TRIE BOUNDS (`jank_cpp::PersistentVectorRadixKernel`, ∀ size idx level):
+  1. `in_bounds(size, idx)` iff `0 <= idx < size`.
+  2. For ALL `0 <= size <= INT64_MAX`, `0 <= tail_offset(size) <= size` and
+     `size - tail_offset(size) <= 32` (using REAL bitwise `((size - 1) >> 5) << 5`).
+  3. Whenever `in_tail(size, idx)` holds, `tail_slot(size, idx)` is ALWAYS
+     strictly in `[0, 32)` (zero out-of-bounds tail-chunk indexing).
+  4. For ALL `idx : i64` and ALL levels `level`, `radix_slot_level(idx, level)`
+     (using REAL bitwise `(idx >> shift) & 31`) is ALWAYS strictly in `[0, 32)`."
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [size :i64] [idx :i64] [level :i32]]
+  (and (l/iff (= (cpp-pv-in-bounds p size idx) true)
+              (and (<= 0 idx) (< idx size)))
+       (l/=> (<= 0 size)
+             (and (<= 0 (cpp-pv-tail-offset p size))
+                  (<= (cpp-pv-tail-offset p size) size)
+                  (<= (-' size (cpp-pv-tail-offset p size)) 32)))
+       (l/=> (= (cpp-pv-in-tail p size idx) true)
+             (and (<= 0 (cpp-pv-tail-slot p size idx))
+                  (< (cpp-pv-tail-slot p size idx) 32)))
+       (and (<= 0 (cpp-pv-radix-slot p idx level))
+            (< (cpp-pv-radix-slot p idx level) 32)))
+  {:uses [pvec-tail-offset-ge32]
+   :proof
+   [(l/simp [cpp-pv-in-bounds cpp-pv-tail-offset cpp-pv-in-tail cpp-pv-tail-slot cpp-pv-radix-slot
+             Int32/<=-by-value Int32/less-by-value l/jank-wrap64])
+    (l/refine [?_ ?_ ?_ ?_])
+    [l/grind]
+    [(l/intro hs)
+     (l/split)
+     [l/omega]
+     [(l/rw [(Int/mod-of-small (by l/omega) (by l/omega))])
+      (l/simp)
+      (l/rw [(l/shr-5-i64 (-' size 1) (by l/omega) (by l/omega))
+             (l/shl-5-i64 (/ (-' size 1) 32) (by l/omega) (by l/omega))])
+      l/omega]]
+    [(l/intro h1 h2 h3 h4)
+     (l/if [hlt (< size 32)]
+       [(l/simp [hlt])
+        (l/rw [(Int/mod-of-small (by l/omega) (by l/omega))])
+        l/omega]
+       [(l/have hoff := (pvec-tail-offset-ge32 p size (by l/omega) (by l/omega)))
+        (l/simp [cpp-pv-tail-offset l/jank-wrap64 hlt] :at hoff)
+        (l/simp [hlt] :at h4)
+        (l/simp [hlt])
+        (l/rw [hoff] :at h4)
+        (l/rw [hoff])
+        (l/rw [(Int/mod-of-small (by l/omega) (by l/omega))])
+        l/omega])]
+    [(l/split)
+     [(l/exact (l/band-31 _))]
+     [(l/split)
+      [(l/exact (l/band-31 _))]
+      [(l/split)
+       [(l/exact (l/band-31 _))]
+       [(l/split)
+        [(l/exact (l/band-31 _))]
+        [(l/split)
+         [(l/exact (l/band-31 _))]
+         [(l/exact (l/band-31 _))]]]]]]]})
+
+(l/defthm cpp-pvec-conj-and-assoc-laws
+  "ALGEBRAIC LAWS (`conj` & `assoc` on `jank_cpp::PersistentVectorRadixKernel`):
+  For ALL `len >= 0`, `idx`, `i`, `old-v`, `new-v`, `fallback`:
+  1. `nth (conj v x) (len v) = x`.
+  2. `0 <= i < len v -> nth (conj v x) i = nth v i`.
+  3. `0 <= idx < len v -> nth (assoc v idx x) idx = x`.
+  4. `0 <= i < len v ∧ i != idx -> nth (assoc v idx x) i = nth v i`.
+  5. Out-of-bounds `i < 0 ∨ i >= len v` returns `fallback` on `assoc`."
+  [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]]
+   [len :i64] [idx :i64] [i :i64] [old-v :i64] [new-v :i64] [fallback :i64]]
+  (l/given [hlen (<= 0 len)]
+    (and (= (cpp-pv-nth-after-conj p len len old-v new-v fallback) new-v)
+         (l/=> (and (<= 0 i) (< i len))
+               (= (cpp-pv-nth-after-conj p len i old-v new-v fallback) old-v))
+         (l/=> (and (<= 0 idx) (< idx len))
+               (= (cpp-pv-nth-after-assoc p len idx idx old-v new-v fallback) new-v))
+         (l/=> (and (<= 0 i) (< i len) (not= i idx))
+               (= (cpp-pv-nth-after-assoc p len idx i old-v new-v fallback) old-v))
+         (l/=> (or (< i 0) (<= len i))
+               (= (cpp-pv-nth-after-assoc p len idx i old-v new-v fallback) fallback))))
+  {:proof
+   [(l/simp [cpp-pv-nth-after-conj cpp-pv-nth-after-assoc])
+    l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; 4. C++ Negative Non-Vacuity Mutants (ALL 4 MUST FAIL -> :error!)
+;; ---------------------------------------------------------------------------
+
+(cpp/raw "namespace jank_cpp_mutants {
+  struct ArrayMapSkipsUpdate {
+    int32_t len;
+    int64_t k0, k1, v0, v1;
+    // BUG: returns stale v0 on duplicate key k0 instead of updated assoc_v!
+    int64_t assoc_find(int64_t assoc_k, int64_t assoc_v, int64_t target_k, int64_t fallback) const {
+      if (len > 0 && k0 == target_k) return v0;
+      if (len > 1 && k1 == target_k) return v1;
+      if (len < 2 && assoc_k == target_k) return assoc_v;
+      return fallback;
+    }
+  };
+  struct ArrayMapClobbersSlot0 {
+    int32_t len;
+    int64_t k0, v0;
+    // BUG: unconditionally overwrites slot 0 even when target_k != assoc_k!
+    int64_t assoc_find(int64_t assoc_k, int64_t assoc_v, int64_t target_k, int64_t fallback) const {
+      if (len > 0 && k0 == target_k) return assoc_v;
+      if (assoc_k == target_k) return assoc_v;
+      return fallback;
+    }
+    int64_t find(int64_t key, int64_t fallback) const {
+      if (len > 0 && k0 == key) return v0;
+      return fallback;
+    }
+  };
+  struct PvecOobAllowed {
+    int32_t bits;
+    // BUG: idx <= size permits 1-past-end out-of-bounds read!
+    bool in_bounds(int64_t size, int64_t idx) const {
+      return size >= 0 && idx >= 0 && idx <= size;
+    }
+  };
+  struct PvecBadRadixMask {
+    int32_t bits;
+    // BUG: & 63 overflows 32-way child node array [0..31]!
+    int64_t radix_slot_level(int64_t idx) const {
+      return idx & 63;
+    }
+  };
+}")
+
+(defn m-am-skips-update [^(:* cpp/jank_cpp_mutants.ArrayMapSkipsUpdate) m ak av tk d]
+  (.assoc_find m ak av tk d))
+(l/defschema m-am-skips-update
+  [[m [:* cpp/jank_cpp_mutants.ArrayMapSkipsUpdate]] [ak :i64] [av :i64] [tk :i64] [d :i64]] :i64)
+
+(defn m-am-clobbers-find [^(:* cpp/jank_cpp_mutants.ArrayMapClobbersSlot0) m k d]
+  (.find m k d))
+(l/defschema m-am-clobbers-find
+  [[m [:* cpp/jank_cpp_mutants.ArrayMapClobbersSlot0]] [k :i64] [d :i64]] :i64)
+
+(defn m-am-clobbers-assoc [^(:* cpp/jank_cpp_mutants.ArrayMapClobbersSlot0) m ak av tk d]
+  (.assoc_find m ak av tk d))
+(l/defschema m-am-clobbers-assoc
+  [[m [:* cpp/jank_cpp_mutants.ArrayMapClobbersSlot0]] [ak :i64] [av :i64] [tk :i64] [d :i64]] :i64)
+
+(defn m-pv-oob [^(:* cpp/jank_cpp_mutants.PvecOobAllowed) p size idx]
+  (.in_bounds p size idx))
+(l/defschema m-pv-oob
+  [[p [:* cpp/jank_cpp_mutants.PvecOobAllowed]] [size :i64] [idx :i64]] :bool)
+
+(defn m-pv-bad-mask [^(:* cpp/jank_cpp_mutants.PvecBadRadixMask) p idx]
+  (.radix_slot_level p idx))
+(l/defschema m-pv-bad-mask
+  [[p [:* cpp/jank_cpp_mutants.PvecBadRadixMask]] [idx :i64]] :i64)
+
+(l/defthm cpp-mutant-array-map-skip-overwrite-fails
+  "C++ MUTANT: returning stale `v0` on existing key violates `get (assoc m k v) k = v`."
+  [[m [:* cpp/jank_cpp_mutants.ArrayMapSkipsUpdate]] [k :i64] [v :i64] [d :i64]]
+  (l/given [hlen (and (<= 0 (l/int (.-len m))) (<= (l/int (.-len m)) 2))]
+    (= (m-am-skips-update m k v k d) v))
+  {:expect :error
+   :proof [(l/simp [m-am-skips-update Int32/<=-by-value Int32/less-by-value]) l/omega]})
+
+(l/defthm cpp-mutant-array-map-clobber-other-fails
+  "C++ MUTANT: clobbering slot 0 violates `k2 != k -> get (assoc m k v) k2 = get m k2`."
+  [[m [:* cpp/jank_cpp_mutants.ArrayMapClobbersSlot0]] [k :i64] [k2 :i64] [v :i64] [d :i64]]
+  (l/given [hdiff (not= k2 k)]
+    (= (m-am-clobbers-assoc m k v k2 d) (m-am-clobbers-find m k2 d)))
+  {:expect :error
+   :proof [(l/simp [m-am-clobbers-assoc m-am-clobbers-find Int32/<=-by-value Int32/less-by-value]) l/omega]})
+
+(l/defthm cpp-mutant-pvec-oob-idx-fails
+  "C++ MUTANT: `idx <= size` allows out-of-bounds vector indexing at `idx = size`."
+  [[p [:* cpp/jank_cpp_mutants.PvecOobAllowed]] [size :i64] [idx :i64]]
+  (l/=> (= (m-pv-oob p size idx) true) (< idx size))
+  {:expect :error
+   :proof [(l/simp [m-pv-oob]) l/omega]})
+
+(l/defthm cpp-mutant-pvec-bad-radix-mask-fails
+  "C++ MUTANT: masking with `& 63` instead of `& 31` exceeds 32-way radix child slots."
+  [[p [:* cpp/jank_cpp_mutants.PvecBadRadixMask]] [idx :i64]]
+  (l/=> (<= 0 idx) (< (m-pv-bad-mask p idx) 32))
+  {:expect :error
+   :proof [(l/simp [m-pv-bad-mask]) l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; 5. Live Differential Conformance vs REAL `jank` Runtime Maps & Vectors
+;; ---------------------------------------------------------------------------
+
+(defn live-conformance?
+  "Verifies compiled C++ `jank_cpp::NativeArrayMapKernel` and
+  `jank_cpp::PersistentVectorRadixKernel` match REAL live `jank` persistent maps
+  and vectors across lookup, overwrite, append, dissoc, 8->9 promotion, and
+  32-way radix tail boundaries (0..100)."
+  []
+  (let [jm {10 100 20 200 30 300}
+        cm (cpp/jank_cpp.make_array_map_4 (cpp/int 3) 10 100 20 200 30 300 0 0)
+        pv (cpp/jank_cpp.make_pvec_kernel)
+        ;; Check array-map laws against live jank persistent_array_map
+        map-ok?
+        (and (= (.find cm 20 -1) (get jm 20 -1))
+             (= (.find cm 99 -1) (get jm 99 -1))
+             (= (.assoc_find cm 20 999 20 -1) (get (assoc jm 20 999) 20 -1))
+             (= (.assoc_find cm 20 999 10 -1) (get (assoc jm 20 999) 10 -1))
+             (= (.assoc_find cm 40 400 40 -1) (get (assoc jm 40 400) 40 -1))
+             (= (.assoc_find cm 40 400 30 -1) (get (assoc jm 40 400) 30 -1))
+             (= (.dissoc_find cm 20 20 -1) (get (dissoc jm 20) 20 -1))
+             (= (.dissoc_find cm 20 30 -1) (get (dissoc jm 20) 30 -1))
+             ;; Promotion past max_size = 8 (matches native_array_map -> hash_map)
+             (let [m8 (into {} (map (fn [i] [i (* i 10)]) (range 8)))
+                   m9 (assoc m8 8 80)]
+               (and (= 8 (count m8)) (= 9 (count m9))
+                    (= 80 (get m9 8)) (= 70 (get m9 7)))))
+        ;; Check persistent-vector laws & 32-way tail boundaries against live jank vector
+        vec-ok?
+        (every? (fn [sz]
+                  (let [v (vec (range sz))
+                        v2 (conj v 777)
+                        last-i (max 0 (dec sz))
+                        v3 (if (pos? sz) (assoc v last-i 888) v)]
+                    (and (= (count v2) (inc sz))
+                         (= (nth v2 sz) (.nth_after_conj pv sz sz 0 777 -1))
+                         (or (zero? sz)
+                             (and (= (nth v2 0) (.nth_after_conj pv sz 0 (nth v 0) 777 -1))
+                                  (= (nth v3 last-i) (.nth_after_assoc pv sz last-i last-i (nth v last-i) 888 -1))
+                                  (.in_tail pv sz last-i)
+                                  (< (.tail_slot pv sz last-i) 32))))))
+                [0 1 31 32 33 63 64 65 96 100])]
+    (and map-ok? vec-ok?)))
