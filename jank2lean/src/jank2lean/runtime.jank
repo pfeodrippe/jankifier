@@ -74,7 +74,7 @@
 (defonce call-alone-fn (atom (fn [f] (f))))
 (defn call-alone [f] ((deref call-alone-fn) f))
 (defonce lookup-def-fn (atom (fn [_] "")))
-(defonce raw-fns-fn (atom (fn [] "[]")))
+(defonce raw-fns-fn (atom (fn ([] "[]") ([_] "[]"))))
 (defonce analyze-code-fn (atom nil))
 ;; Records a source string's top-level definitions for proofs (set by host).
 (defonce capture-code-fn (atom nil))
@@ -256,6 +256,10 @@
    "posix_socket"       "jank2lean.posix/posix-socket"
    "connect"            "jank2lean.posix/posix-connect"
    "posix_connect"      "jank2lean.posix/posix-connect"
+   "setsockopt"         "jank2lean.posix/posix-setsockopt"
+   "posix_setsockopt"   "jank2lean.posix/posix-setsockopt"
+   "signal"             "jank2lean.posix/posix-signal"
+   "posix_signal"       "jank2lean.posix/posix-signal"
    "send"               "jank2lean.posix/posix-send"
    "posix_send"         "jank2lean.posix/posix-send"
    "posix_send_slice"   "jank2lean.posix/posix-send-slice"
@@ -274,10 +278,17 @@
    ["fcntl" 2] "jank2lean.posix/posix-fcntl2"
    ["read" 3]  "jank2lean.posix/posix-read3"})
 
+(def cpp-profile-defines
+  "Preprocessor flags passed to libclang shadow parsing for cross-OS `#ifdef` verification."
+  {:posix ""
+   :linux "-D__JANK2LEAN_LINUX__=1"
+   :macos "-D__JANK2LEAN_MACOS__=1"})
+
+(defonce current-cpp-profile (atom :posix))
 (defonce posix-ns-loaded? (atom false))
-(defonce cpp-fn-synth-cache (atom {}))   ;; cpp-name -> synthesized var-key
+(defonce cpp-fn-synth-cache (atom {}))   ;; [profile cpp-name] -> synthesized var-key
 (defonce cpp-fn-unread-why (atom {}))    ;; cpp-name -> why string
-(defonce cpp-raw-fns-cache (atom {:raw nil :by-name {}}))
+(defonce cpp-raw-fns-cache (atom {}))    ;; profile -> {:raw str :by-name map}
 
 (defn ensure-posix-loaded!
   "Lazily load `jank2lean.posix` (capturing its definitions for proofs) on first OS syscall."
@@ -478,51 +489,62 @@
 
       (throw (ex-info (str "unsupported C++ free-fn AST op " op) {:node node})))))
 
+(defn active-cpp-profile []
+  (or (deref current-cpp-profile) :posix))
+
 (defn refresh-cpp-raw-fns! []
-  (let [raw ((deref raw-fns-fn))]
-    (if (= raw (:raw (deref cpp-raw-fns-cache)))
-      (:by-name (deref cpp-raw-fns-cache))
+  (let [profile (active-cpp-profile)
+        defines (or (get cpp-profile-defines profile)
+                    (throw (ex-info (str "unknown :cpp-profile " (pr-str profile)
+                                         "; expected one of :posix, :linux, :macos")
+                                    {:cpp-profile profile})))
+        raw ((deref raw-fns-fn) defines)
+        prev (get (deref cpp-raw-fns-cache) profile)]
+    (if (and prev (= raw (:raw prev)))
+      (:by-name prev)
       (let [parsed (if (and (string? raw) (> (count raw) 2)) (read-string raw) [])
             by-name (reduce (fn [m f]
                               (-> m
                                   (assoc (:cpp-name f) f)
                                   (assoc (:name f) f)))
                             {} parsed)]
-        (reset! cpp-raw-fns-cache {:raw raw :by-name by-name})
+        (swap! cpp-raw-fns-cache assoc profile {:raw raw :by-name by-name})
         by-name))))
 
 (defn ensure-cpp-fn-synthesized! [cname by-name]
-  (or (get (deref cpp-fn-synth-cache) cname)
-      (when-let [f (get by-name cname)]
-        (let [canon (:cpp-name f)]
-          (or (get (deref cpp-fn-synth-cache) canon)
-              (if (nil? (:body f))
-                (do
-                  (swap! cpp-fn-unread-why assoc cname (:why f) canon (:why f))
-                  nil)
-                (try
-                  (ensure-posix-loaded!)
-                  (let [synth-name (str "__cpp_fn_" (str/replace canon #"[^A-Za-z0-9_]" "_"))
-                        synth-sym (symbol synth-name)
-                        synth-key (str "jank2lean.posix/" synth-name)
-                        params (mapv (fn [[p _]] (symbol (name p))) (:args f))
-                        param-schema (mapv (fn [[p t]] [(symbol (name p)) (cpp-fn-schema-type t)]) (:args f))
-                        ret-schema (cpp-fn-schema-type (:ret f))]
-                    ;; Reserve key before recursing into body to prevent cycles.
-                    (swap! cpp-fn-synth-cache assoc cname synth-key canon synth-key)
-                    (let [body-form (cpp-fn-ast->jank (second (:body f)) by-name)
-                          defn-form (list 'defn synth-sym params body-form)
-                          defn-src (pr-str defn-form)]
-                      (binding [*ns* (find-ns 'jank2lean.posix)]
-                        (eval defn-form))
-                      (register-macro-def! synth-key defn-src)
-                      (schema/register! synth-sym "jank2lean.posix" param-schema ret-schema)
-                      synth-key))
-                  (catch jank.runtime.object_ref e
-                    (let [msg (or (ex-message e) (str e))]
-                      (swap! cpp-fn-synth-cache dissoc cname canon)
-                      (swap! cpp-fn-unread-why assoc cname msg canon msg)
-                      nil)))))))))
+  (let [profile (active-cpp-profile)]
+    (or (get (deref cpp-fn-synth-cache) [profile cname])
+        (when-let [f (get by-name cname)]
+          (let [canon (:cpp-name f)]
+            (or (get (deref cpp-fn-synth-cache) [profile canon])
+                (if (nil? (:body f))
+                  (do
+                    (swap! cpp-fn-unread-why assoc cname (:why f) canon (:why f))
+                    nil)
+                  (try
+                    (ensure-posix-loaded!)
+                    (let [prefix (if (= profile :posix) "__cpp_fn_" (str "__cpp_fn_" (name profile) "_"))
+                          synth-name (str prefix (str/replace canon #"[^A-Za-z0-9_]" "_"))
+                          synth-sym (symbol synth-name)
+                          synth-key (str "jank2lean.posix/" synth-name)
+                          params (mapv (fn [[p _]] (symbol (name p))) (:args f))
+                          param-schema (mapv (fn [[p t]] [(symbol (name p)) (cpp-fn-schema-type t)]) (:args f))
+                          ret-schema (cpp-fn-schema-type (:ret f))]
+                      ;; Reserve key before recursing into body to prevent cycles.
+                      (swap! cpp-fn-synth-cache assoc [profile cname] synth-key [profile canon] synth-key)
+                      (let [body-form (cpp-fn-ast->jank (second (:body f)) by-name)
+                            defn-form (list 'defn synth-sym params body-form)
+                            defn-src (pr-str defn-form)]
+                        (binding [*ns* (find-ns 'jank2lean.posix)]
+                          (eval defn-form))
+                        (register-macro-def! synth-key defn-src)
+                        (schema/register! synth-sym "jank2lean.posix" param-schema ret-schema)
+                        synth-key))
+                    (catch jank.runtime.object_ref e
+                      (let [msg (or (ex-message e) (str e))]
+                        (swap! cpp-fn-synth-cache dissoc [profile cname] [profile canon])
+                        (swap! cpp-fn-unread-why assoc cname msg canon msg)
+                        nil))))))))))
 
 (defn user-cpp-op? [s]
   (and (string? s)
@@ -556,11 +578,12 @@
              (ensure-posix-loaded!)
              pm)
            (when (user-cpp-op? s)
-             (or (get (deref cpp-fn-synth-cache) cpp-q)
-                 (get (deref cpp-fn-synth-cache) short)
-                 (let [by-name (refresh-cpp-raw-fns!)]
-                   (or (ensure-cpp-fn-synthesized! cpp-q by-name)
-                       (ensure-cpp-fn-synthesized! short by-name))))))))))
+             (let [profile (active-cpp-profile)]
+               (or (get (deref cpp-fn-synth-cache) [profile cpp-q])
+                   (get (deref cpp-fn-synth-cache) [profile short])
+                   (let [by-name (refresh-cpp-raw-fns!)]
+                     (or (ensure-cpp-fn-synthesized! cpp-q by-name)
+                         (ensure-cpp-fn-synthesized! short by-name)))))))))))
 
 (defonce spec-registry (atom {}))
 ;; Lean's short name -> the names of the propositions and specs that have it.
@@ -17087,6 +17110,7 @@
 (defn check-named-alone!
   [t]
   (let [prev (deref current-check-name)
+        prev-profile (deref current-cpp-profile)
         trust (get t :trust)
         effects (get t :effects)
         allowed (into (if (and (set? trust) (contains? trust :native))
@@ -17094,11 +17118,13 @@
                         #{})
                       (or effects []))]
     (reset! current-check-name (:name t))
+    (reset! current-cpp-profile (or (:cpp-profile t) :posix))
     (let [r (try
               (-> (prove-runtime-with-imports! nil "" (:stmt t) (:proof t) (:ns t) allowed)
                   (locate-errors t)
                   (assoc :name (:name t)))
               (finally
+                (reset! current-cpp-profile prev-profile)
                 (reset! current-check-name prev)))]
       (swap! named-results assoc (:name t) r)
       (when (= :ok (:status r))
@@ -19840,7 +19866,8 @@
           {:reason :unsupported
            :hint "Add a defschema/defmodel for the boundary construct or simplify the unmodeled form."}
         (or (str/includes? msgs "maxHeartbeats")
-            (str/includes? msgs "timeout"))
+            (str/includes? msgs "deterministic timeout")
+            (str/includes? msgs "timed out"))
           {:reason :timeout
            :hint "Replace unbounded simp/grind with targeted unfold/simp or split into smaller deflemmas."}
         (or (str/includes? msgs "type mismatch")

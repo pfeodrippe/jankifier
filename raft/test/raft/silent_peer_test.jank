@@ -79,11 +79,34 @@ extern \"C\" long silent_peer_close() {
     {:silent silent :longest-turn-ms longest :leaders leaders}))
 
 (deftest a-silent-peer-holds-nobody-up
-  (is (boolean
-       (some (fn [n]
-               (let [{:keys [silent longest-turn-ms leaders]}
-                     (run-beside-a-silent-peer (+ 9810 (* 10 n)) 3000)]
-                 (and (= silent 0)
-                      (= leaders 1)
-                      (< longest-turn-ms 1500))))
-             (range 6)))))
+  (let [runs (atom [])
+        passed (some (fn [n]
+                       (let [{:keys [silent longest-turn-ms leaders] :as run}
+                             (run-beside-a-silent-peer (+ 9810 (* 10 n)) 3000)]
+                         (swap! runs conj run)
+                         (and (= silent 0)
+                              (= leaders 1)
+                              (< longest-turn-ms 1500))))
+                     (range 6))]
+    (is (boolean passed) (str "all 6 trials failed: " (pr-str (deref runs))))))
+
+(deftest exact-step-elections-do-not-livelock
+  ;; Regression for Raft §5.2/§9.6 split-vote livelock under exact 2ms steps:
+  ;; both staggered 50ms-multiple timeouts (450/600ms, as above) and identical
+  ;; timeouts (450/450ms) must break symmetry and elect a leader within 3000ms.
+  (doseq [[t1 t2] [[450 600] [450 450]]]
+    (let [now (atom 50)
+          clock (fn [] (deref now))
+          net (transport/memory-network)
+          n1 (server/new-server 1 [1 2 3] net {:clock clock :election-timeout t1})
+          n2 (server/new-server 2 [1 2 3] net {:clock clock :election-timeout t2})
+          nodes [n1 n2]]
+      (loop []
+        (when (< (deref now) 3050)
+          (doseq [n nodes] (server/tick! n))
+          (doseq [n nodes] (server/receive! n))
+          (swap! now + 2)
+          (recur)))
+      (is (= 1 (count (filter server/leader? nodes)))
+          (str "expected 1 leader for timeouts " [t1 t2]
+               ", got states " (mapv #(select-keys (deref (:state %)) [:role :current-term :voted-for]) nodes))))))

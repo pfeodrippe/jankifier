@@ -438,6 +438,61 @@
            l/omega]})
 
 ;; ---------------------------------------------------------------------------
+;; THEOREM 4 & 5 (Concurrent Shared-Clock Election Anti-Livelock, Raft §5.2/§9.6)
+;; ---------------------------------------------------------------------------
+
+(l/defschema raft.protocol/pre-election-retry-ms [[election-timeout :i64] [id :i32]] :i64)
+(l/defschema raft.protocol/next-election-deadline [[now :i64] [election-timeout :i64] [id :i32]] :i64)
+
+(defn prevote-retry-collides?
+  "Whether node 1 (timing out at `t1` and retrying PreVote every
+  `pre-election-retry-ms t1 id1` ms) lands on node 2's exact election deadline `t2`."
+  [t1 id1 t2]
+  (= (mod (-' t2 t1) (proto/pre-election-retry-ms t1 id1)) 0))
+(l/defschema prevote-retry-collides? [[t1 :i64] [id1 :i32] [t2 :i64]] :bool)
+
+(l/defthm gst-split-vote-symmetry-breaking
+  "Concurrent Split-Vote Anti-Livelock (Raft §5.2):
+  For ANY clock instant `now :i64`, ANY shared base election timeout `timeout :i64`,
+  and ANY two distinct cluster node IDs `1 <= id1 < id2 <= 70` that split a vote at
+  the exact same millisecond `now`:
+  1. `proto/next-election-deadline` assigns strictly distinct next election deadlines
+     (breaking lockstep split votes on the very next round).
+  2. Each deadline stays within `[now + timeout, now + timeout + 71)` (bounded jitter).
+  3. `proto/pre-election-retry-ms` stays strictly within `[43, 80)` ms."
+  [[now :i64] [timeout :i64] [id1 :i32] [id2 :i32]]
+  (l/given [h1 (<= 1 (l/int id1))
+            h12 (< (l/int id1) (l/int id2))
+            h2 (<= (l/int id2) 70)]
+    (l/let [d1 (proto/next-election-deadline now timeout id1)
+            d2 (proto/next-election-deadline now timeout id2)
+            r1 (proto/pre-election-retry-ms timeout id1)]
+      (and (not= d1 d2)
+           (<= (+' now timeout) d1)
+           (< d1 (+' now (+' timeout 71)))
+           (<= 43 r1)
+           (< r1 80))))
+  {:proof [(l/intro d1 d2 r1)
+           (l/have hb1 (= (l/int (*' 29 id1)) (*' 29 (l/int id1)))
+             :by [(l/simp) (l/exact (Int/bmod-eq-of-le (by l/omega) (by l/omega)))])
+           (l/have hb2 (= (l/int (*' 29 id2)) (*' 29 (l/int id2)))
+             :by [(l/simp) (l/exact (Int/bmod-eq-of-le (by l/omega) (by l/omega)))])
+           (l/have hb3 (= (l/int (*' 17 id1)) (*' 17 (l/int id1)))
+             :by [(l/simp) (l/exact (Int/bmod-eq-of-le (by l/omega) (by l/omega)))])
+           (l/simp [d1 d2 r1 proto/next-election-deadline proto/pre-election-retry-ms mod Int/fmod-eq-emod hb1 hb2 hb3])
+           l/omega]})
+
+(l/defthm gst-staggered-50ms-grid-breaks-prevote-collision
+  "Concurrent PreVote Anti-Phase-Lock (Raft §9.6):
+  Staggered election timeouts separated by multiples of 50 ms — specifically
+  `(450, 600)` (silent_peer_test) and `(800, 1100)` (raft.cli --election-timeout 500) —
+  do NOT collide on node 2's election deadline under `proto/pre-election-retry-ms`."
+  []
+  (and (= (prevote-retry-collides? 450 1 600) false)
+       (= (prevote-retry-collides? 800 1 1100) false))
+  {:proof [(l/simp [prevote-retry-collides? proto/pre-election-retry-ms mod])]})
+
+;; ---------------------------------------------------------------------------
 ;; Non-vacuity mutants (each MUST be caught by the theorems above!)
 ;; ---------------------------------------------------------------------------
 
@@ -458,3 +513,17 @@
   core/next-after-reject
   {(dec next) next}
   {:noticed-by [gst-leader-backfill-strictly-decreases-gap]})
+
+(l/defmutant gst-unjittered-election-deadline
+  "Reverting `next-election-deadline` to unjittered `(+' now election-timeout)`
+  re-introduces split-vote lockstep across terms."
+  proto/next-election-deadline
+  {(+' now (+' election-timeout (mod (+' now (*' 29 id)) 71))) (+' now election-timeout)}
+  {:noticed-by [gst-split-vote-symmetry-breaking]})
+
+(l/defmutant gst-fixed-50ms-prevote-retry
+  "Reverting `pre-election-retry-ms` to a fixed 50 ms grid re-introduces
+  PreVote phase-locking for 50 ms-multiple staggered election timeouts."
+  proto/pre-election-retry-ms
+  {(+' 43 (mod (+' election-timeout (*' 17 id)) 37)) 50}
+  {:noticed-by [gst-staggered-50ms-grid-breaks-prevote-collision]})

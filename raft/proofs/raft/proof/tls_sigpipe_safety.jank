@@ -1,0 +1,98 @@
+(ns raft.proof.tls-sigpipe-safety
+  "Direct cross-OS C++ `SIGPIPE` safety proof over the REAL `raft_tls_enable_nosigpipe`
+  function in `raft/src/raft/tls.jank` — ingested mechanically via `libclang` and checked
+  against `jank2lean.posix` with ZERO `l/defcpp-model` stubs:
+
+  1. `raft-tls-nosigpipe-safe-on-linux` (`{:cpp-profile :linux}`):
+     When `SO_NOSIGPIPE` is undefined (Linux), the real `#else` branch of
+     `raft_tls_enable_nosigpipe` calls `std::signal(SIGPIPE, SIG_IGN) != SIG_ERR`,
+     guaranteeing that any subsequent flag-0 socket write (OpenSSL `BIO_s_socket`)
+     NEVER terminates the Raft node with `SIGPIPE` under any adversarial `EPIPE` fate.
+  2. `raft-tls-nosigpipe-safe-on-macos` (`{:cpp-profile :macos}`):
+     When `SO_NOSIGPIPE` is defined (macOS/BSD), the EXACT SAME real C++ function
+     calls `setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0`,
+     guaranteeing `SIGPIPE` safety for all valid socket descriptors `0 <= fd <= 2^31-1`.
+  3. `raft-tls-nosigpipe-mutant-skip-guard` (`l/defmutant`):
+     Replacing `(cpp/raft_tls_enable_nosigpipe fd)` with `true` — reproducing the exact
+     pre-`92ca08d` Linux `#else return true;` bug — is CAUGHT by Lean on BOTH OS profiles."
+  (:require [jank2lean :as l :refer [by]]
+            [jank2lean.posix :as os]
+            [lean.and :as And]
+            [lean.or :as Or]
+            [raft.tls]))
+
+(cpp/raw "
+#include <cerrno>
+#include <sys/socket.h>
+
+extern \"C\" bool raft_tls_enable_nosigpipe(int fd);
+
+// Models OpenSSL's socket BIO write/send on a peer socket (flags = 0, no MSG_NOSIGNAL).
+extern \"C\" long raft_tls_bio_send(long fd, const char* data, long len) {
+  ssize_t n = send((int)fd, data, (size_t)len, 0);
+  return (n < 0) ? -errno : (long)n;
+}
+")
+
+(defn tls-guarded-bio-write!
+  "Apply `raft.tls`'s real C++ `raft_tls_enable_nosigpipe` guard and perform a
+  flag-0 socket send (as OpenSSL's `BIO_s_socket` does during `SSL_write`/`SSL_shutdown`)."
+  [fd payload]
+  (if (cpp/raft_tls_enable_nosigpipe fd)
+    (cpp/raft_tls_bio_send fd payload (count payload))
+    -1))
+(l/defschema tls-guarded-bio-write! [[fd :i64] [payload :string]] :i64)
+
+(l/defthm raft-tls-nosigpipe-safe-on-linux
+  "Cross-OS Linux C++ proof (`SO_NOSIGPIPE` undefined): `raft/src/raft/tls.jank`'s real
+  `raft_tls_enable_nosigpipe` installs `SIG_IGN` for `SIGPIPE`, so a subsequent OpenSSL
+  flag-0 socket send NEVER kills the Raft node with `SIGPIPE` on `EPIPE`."
+  [[w :world] [fd :i64] [payload :string]]
+  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)]
+    (= (os/killed-by-sigpipe? (l/after w (tls-guarded-bio-write! fd payload))) false))
+  {:cpp-profile :linux
+   :proof [(l/simp [tls-guarded-bio-write! os/posix-errno])
+           (l/if [herr (= (l/result w (os/posix-signal 13 1)) -1)]
+             [(l/simp [herr (os/signal-preserves-alive w 13 1 h-alive)])]
+             [(l/have hsig := (os/signal-sigpipe-ign-makes-safe w (os/cpp-wrap-i32 fd) h-alive herr))
+              (l/simp [herr (os/send-preserves-alive-when-sigpipe-safe
+                              (l/after w (os/posix-signal 13 1))
+                              (os/cpp-wrap-i32 fd)
+                              payload
+                              (os/cpp-wrap-u64 (l/int (count payload)))
+                              0
+                              (And/left hsig)
+                              (Or/inl (And/right hsig)))])])]})
+
+(l/defthm raft-tls-nosigpipe-safe-on-macos
+  "Cross-OS macOS/BSD C++ proof (`SO_NOSIGPIPE` defined): the EXACT SAME real
+  `raft_tls_enable_nosigpipe` configures `SO_NOSIGPIPE` via `setsockopt`, so a
+  subsequent OpenSSL flag-0 socket send on `fd` NEVER kills the node with `SIGPIPE`."
+  [[w :world] [fd :i64] [payload :string]]
+  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)
+            h-lo (<= 0 fd)
+            h-hi (<= fd 2147483647)]
+    (= (os/killed-by-sigpipe? (l/after w (tls-guarded-bio-write! fd payload))) false))
+  {:cpp-profile :macos
+   :proof [(l/have hfd := (os/cpp-wrap-i32-in-range fd (by l/omega) (by l/omega)))
+           (l/simp [tls-guarded-bio-write! os/posix-errno hfd])
+           (l/if [hok (= (l/result w (os/posix-setsockopt fd 1 4130 1)) 0)]
+             [(l/have hopt := (os/setsockopt-nosigpipe-makes-safe w fd h-alive hok))
+              (l/simp [hok (os/send-preserves-alive-when-sigpipe-safe
+                             (l/after w (os/posix-setsockopt fd 1 4130 1))
+                             fd
+                             payload
+                             (os/cpp-wrap-u64 (l/int (count payload)))
+                             0
+                             (And/left hopt)
+                             (Or/inl (And/right hopt)))])]
+             [(l/simp [hok (os/setsockopt-preserves-alive w fd 1 4130 1 h-alive)])])]})
+
+(l/defmutant raft-tls-nosigpipe-mutant-skip-guard
+  "Regression mutant reproducing the pre-`92ca08d` Linux `#else return true;` bug:
+  treating `raft_tls_enable_nosigpipe` as a silent `true` no-op leaves the node
+  vulnerable to `SIGPIPE` termination on peer disconnect."
+  tls-guarded-bio-write!
+  {(cpp/raft_tls_enable_nosigpipe fd) true}
+  {:noticed-by [raft-tls-nosigpipe-safe-on-linux
+                raft-tls-nosigpipe-safe-on-macos]})

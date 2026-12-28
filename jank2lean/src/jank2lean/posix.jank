@@ -54,7 +54,16 @@
 (def ENOTDIR    20)
 (def EINVAL     22)
 (def ENOSPC     28)
+(def EPIPE      32)
 (def ECONNRESET 104)
+
+(def SOL_SOCKET   1)
+(def SO_NOSIGPIPE 4130)
+(def MSG_NOSIGNAL 16384)
+(def SIGPIPE      13)
+(def SIG_DFL      0)
+(def SIG_IGN      1)
+(def SIG_ERR      -1)
 
 (def CLOCK_REALTIME  0)
 (def CLOCK_MONOTONIC 1)
@@ -649,6 +658,9 @@
    [:fates [:vec OsNetFate]]
    [:next-sock :i64]
    [:socks [:map :i64 :string]]
+   [:nosigpipe-socks [:map :i64 :bool]]
+   [:sigpipe-ignored? :bool]
+   [:killed-by-sigpipe? :bool]
    [:last-errno :i64]])
 
 (def os-net
@@ -657,6 +669,9 @@
          :fates []
          :next-sock 100
          :socks []
+         :nosigpipe-socks []
+         :sigpipe-ignored? false
+         :killed-by-sigpipe? false
          :last-errno 0}))
 (l/defschema os-net [] OsNet)
 
@@ -688,9 +703,46 @@
         (reset! os-net (assoc n1 :last-errno (pos-errno (:err fate))))
         -1)
       (let [s (if (< (:next-sock n1) 100) 100 (:next-sock n1))]
-        (reset! os-net (assoc n1 :next-sock (+ s 1) :socks (assoc (:socks n1) s "")))
+        (reset! os-net (assoc n1
+                              :next-sock (+ s 1)
+                              :socks (assoc (:socks n1) s "")
+                              :nosigpipe-socks (assoc (:nosigpipe-socks n1) s false)))
         s))))
 (l/defschema posix-socket [[domain :i64] [ty :i64] [proto :i64]] :i64)
+
+(defn posix-setsockopt [fd level optname optval]
+  (let [net (deref os-net)
+        fate (next-net-fate net)
+        n1 (pop-net-fate net)]
+    (if (not (:ok? fate))
+      (do
+        (reset! os-net (assoc n1 :last-errno (pos-errno (:err fate))))
+        -1)
+      (if (and (= level 1) (= optname 4130))
+        (do
+          (reset! os-net (assoc n1 :nosigpipe-socks (assoc (:nosigpipe-socks n1) fd (not= optval 0))))
+          0)
+        (do
+          (reset! os-net n1)
+          0)))))
+(l/defschema posix-setsockopt [[fd :i64] [level :i64] [optname :i64] [optval :i64]] :i64)
+
+(defn posix-signal [sig handler]
+  (let [net (deref os-net)
+        fate (next-net-fate net)
+        n1 (pop-net-fate net)]
+    (if (not (:ok? fate))
+      (do
+        (reset! os-net (assoc n1 :last-errno (pos-errno (:err fate))))
+        -1)
+      (if (= sig 13)
+        (let [prev (if (:sigpipe-ignored? n1) 1 0)]
+          (reset! os-net (assoc n1 :sigpipe-ignored? (= handler 1)))
+          prev)
+        (do
+          (reset! os-net n1)
+          0)))))
+(l/defschema posix-signal [[sig :i64] [handler :i64]] :i64)
 
 (defn posix-connect [fd addr addrlen]
   (let [net (deref os-net)
@@ -710,8 +762,14 @@
         fate (next-net-fate net)
         n1 (pop-net-fate net)]
     (if (not (:ok? fate))
-      (do
-        (reset! os-net (assoc n1 :last-errno (pos-errno (:err fate))))
+      (let [err (pos-errno (:err fate))
+            epipe? (= err 32)
+            safe? (or (flag-set? flags 16384)
+                      (:sigpipe-ignored? n1)
+                      (get (:nosigpipe-socks n1) fd false))
+            killed? (or (:killed-by-sigpipe? n1)
+                        (and epipe? (not safe?)))]
+        (reset! os-net (assoc n1 :last-errno err :killed-by-sigpipe? killed?))
         -1)
       (if (or (<= n 0) (< off 0))
         (do (reset! os-net n1) 0)
@@ -1058,6 +1116,29 @@
   [[w :world]] [:vec OsPacket]
   (:in-flight (l/deref-in w os-net)))
 
+(l/defspec killed-by-sigpipe?
+  "Whether an unhandled `SIGPIPE` on a broken socket write killed the process in world `w`."
+  [[w :world]] :bool
+  (:killed-by-sigpipe? (l/deref-in w os-net)))
+
+(l/defspec sigpipe-ignored?
+  "Whether `SIGPIPE` is ignored process-wide (`SIG_IGN`) in world `w`."
+  [[w :world]] :bool
+  (:sigpipe-ignored? (l/deref-in w os-net)))
+
+(l/defspec sock-nosigpipe?
+  "Whether `SO_NOSIGPIPE` is enabled on socket `fd` in world `w`."
+  [[w :world] [fd :i64]] :bool
+  (get (:nosigpipe-socks (l/deref-in w os-net)) fd false))
+
+(l/defprop sigpipe-safe-fd?
+  "In world `w`, writing/sending on socket `fd` without `MSG_NOSIGNAL` cannot
+  trigger unhandled `SIGPIPE` termination (either `SIG_IGN` is set process-wide
+  or `SO_NOSIGPIPE` is set on `fd`)."
+  [[w :world] [fd :i64]]
+  (or (= (sigpipe-ignored? w) true)
+      (= (sock-nosigpipe? w fd) true)))
+
 (l/defspec mono-ns-on
   "Current monotonic clock reading (ns) on host `host-id` in world `w`."
   [[w :world] [host-id :i64]] :i64
@@ -1220,6 +1301,93 @@
          (l/if [hp2 (= pk k2)]
            (l/simp [hp hp2 h-neq get])
            (l/simp [hp hp2 get ih])))])]})
+
+(l/deflemma bool-map-get-assoc-same
+  [[m [:map :i64 :bool]] [k Int] [v :bool] [d :bool]]
+  (= (get (assoc m k v) k d) v)
+  {:proof
+   [(l/induction m :ih ih
+      [] (l/simp [get assoc])
+      [p & tl]
+      [(l/obtain [pk pv] := p)
+       (l/unfold assoc)
+       (l/if [hp (= pk k)]
+         (l/simp [hp get])
+         (l/simp [hp get ih]))])]})
+
+(l/deflemma send-preserves-alive-when-sigpipe-safe
+  "When the process is alive (`killed-by-sigpipe? = false`) and either `fd` is
+  `sigpipe-safe-fd?` (`SIG_IGN` or `SO_NOSIGPIPE`) OR `MSG_NOSIGNAL` is set in
+  `flags`, calling `posix-send` NEVER terminates the process with `SIGPIPE`
+  under ANY adversarial network fate (including `EPIPE`)."
+  [[w :world] [fd Int] [data :string] [n Int] [flags Int]]
+  (l/given [h-alive (= (killed-by-sigpipe? w) false)
+            h-safe  (or (sigpipe-safe-fd? w fd)
+                        (= (flag-set? flags 16384) true))]
+    (= (killed-by-sigpipe? (l/after w (posix-send fd data n flags))) false))
+  {:proof
+   [(l/simp [sigpipe-safe-fd? sigpipe-ignored? sock-nosigpipe? killed-by-sigpipe?
+             posix-send posix-sendto-slice pop-net-fate] :at [h-alive h-safe :goal])
+    (l/if [hok (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
+      [(l/simp [hok h-alive])]
+      [(l/simp [hok h-alive])
+       (l/rcases h-safe [hfd hflag])
+       [(l/rcases hfd [hign hsock])
+        [(l/simp [hign])]
+        [(l/simp [hsock])]]
+       [(l/simp [hflag])]])]})
+
+(l/deflemma setsockopt-preserves-alive
+  "Calling `setsockopt` never triggers `SIGPIPE`."
+  [[w :world] [fd Int] [level Int] [optname Int] [optval Int]]
+  (l/given [h-alive (= (killed-by-sigpipe? w) false)]
+    (= (killed-by-sigpipe? (l/after w (posix-setsockopt fd level optname optval))) false))
+  {:proof
+   [(l/simp [killed-by-sigpipe? posix-setsockopt pop-net-fate] :at [h-alive :goal])
+    (l/if [hf (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
+      [(l/simp [hf h-alive])]
+      [(l/simp [hf h-alive])])]})
+
+(l/deflemma signal-preserves-alive
+  "Calling `signal` never triggers `SIGPIPE`."
+  [[w :world] [sig Int] [handler Int]]
+  (l/given [h-alive (= (killed-by-sigpipe? w) false)]
+    (= (killed-by-sigpipe? (l/after w (posix-signal sig handler))) false))
+  {:proof
+   [(l/simp [killed-by-sigpipe? posix-signal pop-net-fate] :at [h-alive :goal])
+    (l/if [hf (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
+      [(l/simp [hf h-alive])]
+      [(l/simp [hf h-alive])])]})
+
+(l/deflemma setsockopt-nosigpipe-makes-safe
+  "If `setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, 1)` returns `0`, then `fd` is
+  `sigpipe-safe-fd?` and `:killed-by-sigpipe?` is preserved."
+  [[w :world] [fd Int]]
+  (l/given [h-alive (= (killed-by-sigpipe? w) false)
+            h-ok (= (l/result w (posix-setsockopt fd 1 4130 1)) 0)]
+    (and (= (killed-by-sigpipe? (l/after w (posix-setsockopt fd 1 4130 1))) false)
+         (sigpipe-safe-fd? (l/after w (posix-setsockopt fd 1 4130 1)) fd)))
+  {:proof
+   [(l/simp [killed-by-sigpipe? sigpipe-safe-fd? sigpipe-ignored? sock-nosigpipe?
+             posix-setsockopt pop-net-fate] :at [h-alive h-ok :goal])
+    (l/if [hf (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
+      [(l/simp [hf h-alive bool-map-get-assoc-same])]
+      [(l/simp [hf] :at h-ok)])]})
+
+(l/deflemma signal-sigpipe-ign-makes-safe
+  "If `signal(SIGPIPE, SIG_IGN)` does not return `SIG_ERR` (`-1`), then EVERY
+  socket `fd` is `sigpipe-safe-fd?` and `:killed-by-sigpipe?` is preserved."
+  [[w :world] [fd Int]]
+  (l/given [h-alive (= (killed-by-sigpipe? w) false)
+            h-ok (not= (l/result w (posix-signal 13 1)) -1)]
+    (and (= (killed-by-sigpipe? (l/after w (posix-signal 13 1))) false)
+         (sigpipe-safe-fd? (l/after w (posix-signal 13 1)) fd)))
+  {:proof
+   [(l/simp [killed-by-sigpipe? sigpipe-safe-fd? sigpipe-ignored? sock-nosigpipe?
+             posix-signal pop-net-fate] :at [h-alive h-ok :goal])
+    (l/if [hf (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
+      [(l/simp [hf h-alive])]
+      [(l/simp [hf] :at h-ok)])]})
 
 (l/deflemma crash-no-file
   [[c Crash]]

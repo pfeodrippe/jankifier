@@ -26,6 +26,7 @@
 (cpp/raw "
 #include <cstdint>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <ctime>
 #include <fcntl.h>
@@ -146,6 +147,37 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
   return (n < 0) ? -errno : (long)n;
 }
 
+extern \"C\" long pf_send_nosignal(long sock, const char* data, long len) {
+#ifdef MSG_NOSIGNAL
+  ssize_t n = send((int)sock, data, (size_t)len, MSG_NOSIGNAL);
+#else
+  ssize_t n = send((int)sock, data, (size_t)len, 0);
+#endif
+  return (n < 0) ? -errno : (long)n;
+}
+
+extern \"C\" bool pf_enable_nosigpipe_portable(int fd) {
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
+#else
+  (void)fd;
+  return std::signal(SIGPIPE, SIG_IGN) != SIG_ERR;
+#endif
+}
+
+// Buggy C++ #5 (reproduces the pre-92ca08d Linux SIGPIPE crash):
+// Uses SO_NOSIGPIPE on macOS/BSD, but silently returns true on Linux!
+extern \"C\" bool pf_enable_nosigpipe_buggy_linux(int fd) {
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
+#else
+  (void)fd;
+  return true;
+#endif
+}
+
 extern \"C\" long pf_wal_append(const char* path, const char* rec, long len) {
   int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
   if (fd < 0) return -errno;
@@ -249,6 +281,22 @@ extern \"C\" long pf_open_append(const char* path) {
 (defn send-msg! [sock payload]
   (cpp/pf_send_msg sock payload (count payload)))
 (l/defschema send-msg! [[sock :i64] [payload :string]] :i64)
+
+(defn send-nosignal! [sock payload]
+  (cpp/pf_send_nosignal sock payload (count payload)))
+(l/defschema send-nosignal! [[sock :i64] [payload :string]] :i64)
+
+(defn guard-and-send-portable! [sock payload]
+  (if (cpp/pf_enable_nosigpipe_portable sock)
+    (cpp/pf_send_msg sock payload (count payload))
+    -1))
+(l/defschema guard-and-send-portable! [[sock :i64] [payload :string]] :i64)
+
+(defn guard-and-send-buggy-linux! [sock payload]
+  (if (cpp/pf_enable_nosigpipe_buggy_linux sock)
+    (cpp/pf_send_msg sock payload (count payload))
+    -1))
+(l/defschema guard-and-send-buggy-linux! [[sock :i64] [payload :string]] :i64)
 
 (defn append-wal-cpp! [path rec]
   (cpp/pf_wal_append path rec (count rec)))
@@ -797,6 +845,109 @@ extern \"C\" long pf_open_append(const char* path) {
    :proof [(l/simp [send-msg! os/in-flight os/posix-send os/posix-sendto-slice
                     os/enqueue-packet os/next-net-fate os/pop-net-fate
                     os/taken-amount os/cpp-wrap-i32 os/cpp-wrap-u64])
+           l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; 8b. POSIX SIGPIPE & Cross-OS `#ifdef` C++ Verification (Linux vs macOS)
+;; ---------------------------------------------------------------------------
+
+(l/defthm posix-sigpipe-unprotected-send-caught
+  "NEGATIVE TEST: `send(fd, buf, len, 0)` without `MSG_NOSIGNAL`, `SO_NOSIGPIPE`,
+  or `SIG_IGN` can terminate the process with `SIGPIPE` on `EPIPE`."
+  [[w :world] [sock :i64] [payload :string]]
+  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)]
+    (= (os/killed-by-sigpipe? (l/after w (send-msg! sock payload))) false))
+  {:expect :error
+   :cpp-profile :linux
+   :proof [(l/simp [send-msg! os/killed-by-sigpipe? os/posix-send os/posix-sendto-slice
+                    os/next-net-fate os/pop-net-fate os/flag-set? os/pos-errno])
+           l/grind]})
+
+(l/defthm posix-sigpipe-buggy-linux-noop-caught
+  "NEGATIVE TEST (exact pre-92ca08d bug): `#ifdef SO_NOSIGPIPE ... #else return true; #endif`
+  silently succeeds without suppressing `SIGPIPE` on Linux, so a subsequent `send(..., 0)`
+  kills the process on `EPIPE`."
+  [[w :world] [sock :i64] [payload :string]]
+  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)
+            _ (<= -2147483648 sock)
+            _ (<= sock 2147483647)]
+    (= (os/killed-by-sigpipe? (l/after w (guard-and-send-buggy-linux! sock payload))) false))
+  {:expect :error
+   :cpp-profile :linux
+   :proof [(l/simp [guard-and-send-buggy-linux! os/killed-by-sigpipe? os/posix-send
+                    os/posix-sendto-slice os/next-net-fate os/pop-net-fate
+                    os/flag-set? os/pos-errno])
+           l/grind]})
+
+(l/defthm posix-sigpipe-portable-safe-linux
+  "On `:linux` (where `SO_NOSIGPIPE` is undefined), `pf_enable_nosigpipe_portable`
+  calls `std::signal(SIGPIPE, SIG_IGN) != SIG_ERR`, guaranteeing no subsequent
+  `send(..., 0)` can kill the process with `SIGPIPE` under ANY network fate."
+  [[w :world] [sock :i64] [payload :string]]
+  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)]
+    (= (os/killed-by-sigpipe? (l/after w (guard-and-send-portable! sock payload))) false))
+  {:cpp-profile :linux
+   :proof [(l/simp [guard-and-send-portable! os/posix-errno])
+           (l/if [herr (= (l/result w (os/posix-signal 13 1)) -1)]
+             [(l/simp [herr (os/signal-preserves-alive w 13 1 h-alive)])]
+             [(l/have hsig := (os/signal-sigpipe-ign-makes-safe w (os/cpp-wrap-i32 sock) h-alive herr))
+              (l/simp [herr (os/send-preserves-alive-when-sigpipe-safe
+                              (l/after w (os/posix-signal 13 1))
+                              (os/cpp-wrap-i32 sock)
+                              payload
+                              (os/cpp-wrap-u64 (l/int (count payload)))
+                              0
+                              (And/left hsig)
+                              (Or/inl (And/right hsig)))])])]})
+
+(l/defthm posix-sigpipe-portable-safe-macos
+  "On `:macos` (where `SO_NOSIGPIPE` is defined), the EXACT SAME C++ function
+  `pf_enable_nosigpipe_portable` calls `setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, ...) == 0`,
+  guaranteeing no subsequent `send(..., 0)` on `sock` can kill the process with `SIGPIPE`."
+  [[w :world] [sock :i64] [payload :string]]
+  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)
+            h-lo (<= 0 sock)
+            h-hi (<= sock 2147483647)]
+    (= (os/killed-by-sigpipe? (l/after w (guard-and-send-portable! sock payload))) false))
+  {:cpp-profile :macos
+   :proof [(l/have hfd := (os/cpp-wrap-i32-in-range sock (by l/omega) (by l/omega)))
+           (l/simp [guard-and-send-portable! os/posix-errno hfd])
+           (l/if [hok (= (l/result w (os/posix-setsockopt sock 1 4130 1)) 0)]
+             [(l/have hopt := (os/setsockopt-nosigpipe-makes-safe w sock h-alive hok))
+              (l/simp [hok (os/send-preserves-alive-when-sigpipe-safe
+                             (l/after w (os/posix-setsockopt sock 1 4130 1))
+                             sock
+                             payload
+                             (os/cpp-wrap-u64 (l/int (count payload)))
+                             0
+                             (And/left hopt)
+                             (Or/inl (And/right hopt)))])]
+             [(l/simp [hok (os/setsockopt-preserves-alive w sock 1 4130 1 h-alive)])])]})
+
+(l/defthm posix-sigpipe-msg-nosignal-safe-linux
+  "On `:linux`, `send(..., MSG_NOSIGNAL)` never kills the process with `SIGPIPE`
+  even without `SIG_IGN` or `SO_NOSIGPIPE`."
+  [[w :world] [sock :i64] [payload :string]]
+  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)]
+    (= (os/killed-by-sigpipe? (l/after w (send-nosignal! sock payload))) false))
+  {:cpp-profile :linux
+   :proof [(l/simp [send-nosignal! os/posix-errno])
+           (l/simp [(os/send-preserves-alive-when-sigpipe-safe
+                      w (os/cpp-wrap-i32 sock) payload (os/cpp-wrap-u64 (l/int (count payload))) 16384
+                      h-alive
+                      (Or/inr (by (l/simp [os/flag-set? mod quot]))))])]})
+
+(l/defthm posix-sigpipe-msg-nosignal-unsafe-macos
+  "NEGATIVE TEST: On `:macos` (where `MSG_NOSIGNAL` is undefined), `pf_send_nosignal`
+  falls back to `flags = 0`, which CAN kill the process with `SIGPIPE` if `SO_NOSIGPIPE`
+  or `SIG_IGN` was not configured."
+  [[w :world] [sock :i64] [payload :string]]
+  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)]
+    (= (os/killed-by-sigpipe? (l/after w (send-nosignal! sock payload))) false))
+  {:expect :error
+   :cpp-profile :macos
+   :proof [(l/simp [send-nosignal! os/killed-by-sigpipe? os/posix-send os/posix-sendto-slice
+                    os/next-net-fate os/pop-net-fate os/flag-set? os/pos-errno])
            l/grind]})
 
 ;; ---------------------------------------------------------------------------

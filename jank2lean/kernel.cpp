@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <sstream>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1550,6 +1551,25 @@ namespace lean_kernel {
         return true;
       }
 
+      std::string as_optval_int_arg(CXCursor c) {
+        auto const inner{ strip_casts(c) };
+        if(clang_getCursorKind(inner) == CXCursor_UnaryOperator &&
+           clang_getCursorUnaryOperatorKind(inner) == CXUnaryOperator_AddrOf) {
+          auto const ups{ parts(inner) };
+          if(ups.size() == 1) {
+            return as_int_arg(ups[0], ":i64");
+          }
+        }
+        if(auto const v{ constant(inner) }) {
+          if(*v == 0) { return "[:const :i64 \"0\"]"; }
+        }
+        if(clang_getCursorKind(inner) == CXCursor_CXXNullPtrLiteralExpr ||
+           clang_getCursorKind(inner) == CXCursor_GNUNullExpr) {
+          return "[:const :i64 \"0\"]";
+        }
+        return "";
+      }
+
       std::string call_expr(CXCursor c) {
         auto const ref{ clang_getCursorReferenced(c) };
         auto const cname{ clang_Cursor_isNull(ref)
@@ -1665,6 +1685,22 @@ namespace lean_kernel {
           auto const len{ as_int_arg(arg(2), ":i64") };
           if(fd.empty() || len.empty()) { return no("arguments to read"); }
           return "[:call :i64 \"posix_read\" " + fd + " " + len + "]";
+        }
+        if(cname == "setsockopt" && nargs == 5) {
+          auto const fd{ as_int_arg(arg(0), ":i64") };
+          auto const lvl{ as_int_arg(arg(1), ":i64") };
+          auto const opt{ as_int_arg(arg(2), ":i64") };
+          auto const val{ as_optval_int_arg(arg(3)) };
+          if(fd.empty() || lvl.empty() || opt.empty() || val.empty()) {
+            return no("arguments to setsockopt");
+          }
+          return "[:call :i32 \"posix_setsockopt\" " + fd + " " + lvl + " " + opt + " " + val + "]";
+        }
+        if((cname == "signal" || cname == "std::signal") && nargs == 2) {
+          auto const sig{ as_int_arg(arg(0), ":i64") };
+          auto const h{ as_int_arg(arg(1), ":i64") };
+          if(sig.empty() || h.empty()) { return no("arguments to signal"); }
+          return "[:call :i64 \"posix_signal\" " + sig + " " + h + "]";
         }
         // User-defined free C/C++ function in the same cpp/raw translation unit
         if(!clang_Cursor_isNull(ref) && clang_getCursorKind(ref) == CXCursor_FunctionDecl) {
@@ -1902,6 +1938,11 @@ namespace lean_kernel {
           if(ch.size() != 1) { return no("a return without a value"); }
           auto const v{ as(ch[0], ret) };
           return v.empty() ? no("a return of another type") : v;
+        }
+        if(allow_calls &&
+           (k == CXCursor_CStyleCastExpr || k == CXCursor_CXXStaticCastExpr) &&
+           clang_getCanonicalType(clang_getCursorType(c)).kind == CXType_Void) {
+          return rest_cont();
         }
         if(allow_calls && k == CXCursor_CallExpr) {
           std::string ts_var, clk_edn;
@@ -2298,9 +2339,10 @@ namespace lean_kernel {
     }
   }
 
-  jank::runtime::object_ref cpp_raw_fns() {
+  jank::runtime::object_ref cpp_raw_fns_with_defines(jank::runtime::object_ref defines_obj) {
     try {
       if(g_cpp_raw.empty()) { return jstr("[]"); }
+      std::string const defines_str{ to_std(defines_obj) };
       std::string code =
         "typedef signed char int8_t;\n"
         "typedef unsigned char uint8_t;\n"
@@ -2315,6 +2357,7 @@ namespace lean_kernel {
         "typedef long off_t;\n"
         "typedef unsigned int mode_t;\n"
         "typedef int clockid_t;\n"
+        "typedef long __jank2lean_sighandler_t;\n"
         "struct timespec { long tv_sec; long tv_nsec; };\n"
         "struct stat { long st_size; };\n"
         "struct statvfs { unsigned long f_bavail; unsigned long f_frsize; };\n"
@@ -2329,7 +2372,9 @@ namespace lean_kernel {
         "#define R_OK 4\n"
         "#define W_OK 2\n"
         "#define X_OK 1\n"
+        "#ifndef __JANK2LEAN_LINUX__\n"
         "#define F_FULLFSYNC 51\n"
+        "#endif\n"
         "#define EINTR 4\n"
         "#define EIO 5\n"
         "#define ENOENT 2\n"
@@ -2339,12 +2384,29 @@ namespace lean_kernel {
         "#define ENOTDIR 20\n"
         "#define EINVAL 22\n"
         "#define ENOSPC 28\n"
+        "#define EPIPE 32\n"
         "#define ECONNRESET 104\n"
         "#define CLOCK_REALTIME 0\n"
         "#define CLOCK_MONOTONIC 1\n"
         "#define AF_INET 2\n"
         "#define SOCK_STREAM 1\n"
         "#define SOCK_DGRAM 2\n"
+        "#define SOL_SOCKET 1\n"
+        "#define IPPROTO_TCP 6\n"
+        "#define SIGHUP 1\n"
+        "#define SIGPIPE 13\n"
+        "#define SIG_DFL ((__jank2lean_sighandler_t)0)\n"
+        "#define SIG_IGN ((__jank2lean_sighandler_t)1)\n"
+        "#define SIG_ERR ((__jank2lean_sighandler_t)-1)\n"
+        "#ifdef __JANK2LEAN_MACOS__\n"
+        "#define SO_NOSIGPIPE 4130\n"
+        "#define TCP_RXT_CONNDROPTIME 128\n"
+        "#define TCP_KEEPALIVE 16\n"
+        "#else\n"
+        "#define MSG_NOSIGNAL 16384\n"
+        "#define TCP_USER_TIMEOUT 18\n"
+        "#define TCP_KEEPIDLE 4\n"
+        "#endif\n"
         "extern int __jank2lean_errno_var;\n"
         "#define errno (__jank2lean_errno_var)\n"
         "extern \"C\" {\n"
@@ -2366,24 +2428,34 @@ namespace lean_kernel {
         "  int statvfs(const char* path, struct statvfs* buf);\n"
         "  int socket(int domain, int type, int protocol);\n"
         "  int connect(int sockfd, const void* addr, unsigned int addrlen);\n"
+        "  int setsockopt(int sockfd, int level, int optname, const void* optval, unsigned int optlen);\n"
+        "  __jank2lean_sighandler_t signal(int signum, __jank2lean_sighandler_t handler);\n"
         "  ssize_t send(int sockfd, const void* buf, size_t len, int flags);\n"
         "  ssize_t recv(int sockfd, void* buf, size_t len, int flags);\n"
         "  ssize_t sendto(int sockfd, const void* buf, size_t len, int flags, const void* dest_addr, unsigned int addrlen);\n"
         "  ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags, void* src_addr, unsigned int* addrlen);\n"
         "  int clock_gettime(clockid_t clk_id, struct timespec* tp);\n"
         "  size_t strlen(const char* s);\n"
-        "}\n";
+        "}\n"
+        "namespace std { using ::signal; }\n";
       unsigned const preamble_lines = static_cast<unsigned>(std::count(code.begin(), code.end(), '\n'));
       for(auto const &r : g_cpp_raw) {
         code += strip_includes_for_shadow_parse(r);
         code += "\n";
       }
       CXIndex idx{ clang_createIndex(0, 0) };
-      char const *args[]{ "-std=c++20", "-x", "c++" };
+      std::vector<std::string> arg_storage{ "-std=c++20", "-x", "c++", "-U__APPLE__" };
+      std::istringstream iss(defines_str);
+      std::string tok;
+      while(iss >> tok) { arg_storage.push_back(tok); }
+      std::vector<char const *> args;
+      args.reserve(arg_storage.size());
+      for(auto const &s : arg_storage) { args.push_back(s.c_str()); }
       CXTranslationUnit tu{};
       CXUnsavedFile unsaved{ "cpp_raw_input.cpp", code.c_str(), code.size() };
       auto const err{ clang_parseTranslationUnit2(idx, "cpp_raw_input.cpp",
-                                                  args, 3, &unsaved, 1,
+                                                  args.data(), static_cast<int>(args.size()),
+                                                  &unsaved, 1,
                                                   CXTranslationUnit_None, &tu) };
       if(err != CXError_Success || !tu) {
         clang_disposeIndex(idx);
@@ -2454,6 +2526,10 @@ namespace lean_kernel {
     } catch(std::exception const &) {
       return jstr("[]");
     }
+  }
+
+  jank::runtime::object_ref cpp_raw_fns() {
+    return cpp_raw_fns_with_defines(jstr(""));
   }
 
   jank::runtime::object_ref cpp_raw_struct_sources() {
