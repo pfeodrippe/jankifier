@@ -583,17 +583,17 @@ namespace lean_kernel {
               make_box("body"), ir_to_data(arity.body)) };
             arities = arities->conj(am);
           }
-          jtl::immutable_string fn_name{};
-          jtl::immutable_string fn_unique_name{};
-          if constexpr (requires { f->name; }) {
-            fn_name = f->name;
-            fn_unique_name = f->unique_name;
-          } else {
-            if(!f->arities.empty()) {
-              fn_name = f->arities[0].fn_ctx->name;
-              fn_unique_name = f->arities[0].fn_ctx->unique_name;
-            }
-          }
+          auto const [fn_name, fn_unique_name]{
+            [&](auto const &fn) -> std::pair<jtl::immutable_string, jtl::immutable_string> {
+              if constexpr(requires { fn->name; }) {
+                return { fn->name, fn->unique_name };
+              } else if(!fn->arities.empty()) {
+                return { fn->arities[0].fn_ctx->name, fn->arities[0].fn_ctx->unique_name };
+              } else {
+                return { {}, {} };
+              }
+            }(f)
+          };
           data = assoc(data, make_box("name"), make_box(fn_name));
           data = assoc(data, make_box("unique_name"), make_box(fn_unique_name));
           data = assoc(data, make_box("arities"), arities);
