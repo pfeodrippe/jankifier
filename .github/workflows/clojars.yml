@@ -8,7 +8,8 @@
 # timestamps -SNAPSHOT coordinates).
 #
 # After deploying, `verify-published` resolves the freshly published release directly from live
-# Clojars in a standalone project outside this repo (prod run + OpenSSL, Lean 4 proofs, CIDER nREPL).
+# Clojars on both Linux x86-64 and macOS ARM64 in a standalone external project (prod run +
+# OpenSSL, Lean 4 proofs + negative mutant, and live CIDER nREPL).
 name: Clojars
 
 on:
@@ -36,7 +37,9 @@ on:
       - "supercollider-sys/**"
       - "bomsom/**"
       - "tools/verify-consumer-smoke.sh"
+      - ".github/actions/setup-jank-lean/**"
       - ".github/workflows/clojars.yml"
+      - "!**/*.md"
 
 # One deploy at a time; a newer one waits for the one running.
 concurrency:
@@ -87,7 +90,8 @@ jobs:
       - name: Install Leiningen
         run: |
           mkdir -p "$HOME/bin"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$HOME/bin/lein"
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL \
+            https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$HOME/bin/lein"
           chmod +x "$HOME/bin/lein"
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
@@ -147,65 +151,28 @@ jobs:
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # End-to-end post-publish verification: clears local io.github.pfeodrippe artifacts so Maven
-  # must resolve the freshly deployed immutable release directly from live Clojars, then builds
-  # and exercises a standalone external consumer project (prod run + OpenSSL, Lean 4 proofs, CIDER nREPL).
+  # End-to-end post-publish verification on both Linux x86-64 and macOS ARM64: resolves the
+  # freshly deployed immutable release directly from live Clojars in a standalone project outside
+  # this repo (prod run + OpenSSL, Lean 4 proofs + negative mutant, live CIDER nREPL).
   verify-published:
     needs: deploy
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-24.04
+          - platform: macos
+            os: macos-15
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install jank, OpenSSL, and libclang (apt)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y curl gnupg lsb-release libssl-dev libclang-dev
-          curl --retry 5 --retry-delay 3 --retry-all-errors -s https://ppa.jank-lang.org/KEY.gpg | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/jank.gpg >/dev/null
-          echo "deb [signed-by=/etc/apt/trusted.gpg.d/jank.gpg] https://ppa.jank-lang.org $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/jank.list
-          sudo apt-get update
-          sudo apt-get install -y jank
-
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/setup-jank-lean
         with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Install Leiningen and Babashka
-        run: |
-          mkdir -p "$HOME/bin"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$HOME/bin/lein"
-          chmod +x "$HOME/bin/lein"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/babashka/babashka/v1.12.213/install -o /tmp/bb-install
-          bash /tmp/bb-install --dir "$HOME/bin" --version 1.12.213
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-
-      - name: Cache Lean toolchain (elan)
-        uses: actions/cache@v4
-        with:
-          path: ~/.elan
-          key: elan-linux-${{ hashFiles('jank2lean/lean-toolchain') }}
-
-      - name: Ensure elan and pinned Lean toolchain
-        run: |
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-              | sh -s -- -y --default-toolchain none
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          toolchain="$(tr -d '[:space:]' < jank2lean/lean-toolchain)"
-          "$HOME/.elan/bin/elan" toolchain install "$toolchain"
-
-      - name: Cache jank2lean native bridge and AOT modules
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/jank2lean
-          key: jank2lean-cache-linux-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/kernel.cpp', 'jank2lean/*.hpp', 'jank2lean/JankHost.lean', 'jank2lean/*.sh', 'jank2lean/src/**/*.jank', 'src/**/*.jank') }}
-          restore-keys: |
-            jank2lean-cache-linux-${{ hashFiles('jank2lean/lean-toolchain') }}-
-            jank2lean-cache-linux-
+          platform: ${{ matrix.platform }}
+          cache-m2: "false"
 
       - name: Run standalone consumer smoke test against live Clojars (${{ needs.deploy.outputs.release_version }})
-        env:
-          JANK_DISABLE_SANDBOX: "1"
         run: ./tools/verify-consumer-smoke.sh --from-clojars --version "${{ needs.deploy.outputs.release_version }}"

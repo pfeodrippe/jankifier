@@ -1,0 +1,94 @@
+name: Setup jank, Leiningen, Babashka, and Lean 4
+description: Cross-platform setup and caching for jank2lean, raft, and db on Linux x86-64 and macOS ARM64.
+
+inputs:
+  platform:
+    description: Cache platform label (e.g. linux-x86-64 or macos-arm64)
+    required: true
+  cache-m2:
+    description: Whether to cache ~/.m2/repository ("true" or "false")
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install jank, OpenSSL, and libclang (Linux apt)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y curl gnupg lsb-release libssl-dev libclang-dev clang
+        curl --retry 5 --retry-delay 3 --retry-all-errors -s https://ppa.jank-lang.org/KEY.gpg \
+          | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/jank.gpg >/dev/null
+        echo "deb [signed-by=/etc/apt/trusted.gpg.d/jank.gpg] https://ppa.jank-lang.org $(lsb_release -cs) main" \
+          | sudo tee /etc/apt/sources.list.d/jank.list
+        sudo apt-get update
+        sudo apt-get install -y jank
+        echo "JANK_DISABLE_SANDBOX=1" >> "$GITHUB_ENV"
+
+    - name: Install jank and OpenSSL (macOS Homebrew + jank tarball)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install boost libzip zlib openssl@3
+        specs/install-jank-main.sh
+        mkdir -p "$HOME/bin"
+        ln -sf "$HOME/.local/bin/jank-main" "$HOME/bin/jank"
+        echo "$HOME/bin" >> "$GITHUB_PATH"
+
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: "21"
+
+    - name: Install Leiningen and Babashka
+      shell: bash
+      run: |
+        mkdir -p "$HOME/bin"
+        curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL \
+          https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$HOME/bin/lein"
+        chmod +x "$HOME/bin/lein"
+        curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL \
+          https://raw.githubusercontent.com/babashka/babashka/v1.12.213/install -o /tmp/bb-install
+        bash /tmp/bb-install --dir "$HOME/bin" --version 1.12.213
+        echo "$HOME/bin" >> "$GITHUB_PATH"
+        # Pin JANK2LEAN_CACHE explicitly so specs/install-jank-main.sh's per-build XDG_CACHE_HOME
+        # shim on macOS still shares the GitHub Actions cached ~/.cache/jank2lean directory.
+        echo "JANK2LEAN_CACHE=$HOME/.cache/jank2lean" >> "$GITHUB_ENV"
+
+    - name: Cache Lean toolchain (elan)
+      uses: actions/cache@v4
+      with:
+        path: ~/.elan
+        key: elan-${{ inputs.platform }}-${{ hashFiles('jank2lean/lean-toolchain') }}
+
+    - name: Ensure elan and pinned Lean toolchain
+      shell: bash
+      run: |
+        if [ ! -x "$HOME/.elan/bin/elan" ]; then
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL \
+            https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+        fi
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+        toolchain="$(tr -d '[:space:]' < jank2lean/lean-toolchain)"
+        "$HOME/.elan/bin/elan" toolchain install "$toolchain"
+
+    - name: Cache Maven dependencies
+      if: inputs.cache-m2 == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ~/.m2/repository
+        key: m2-${{ inputs.platform }}-${{ hashFiles('project.clj', 'jank2lean/project.clj', 'raft/project.clj', 'db/project.clj', 'hitchhikers-guide/project.clj') }}
+        restore-keys: |
+          m2-${{ inputs.platform }}-
+
+    - name: Cache jank2lean native bridge and AOT modules
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/jank2lean
+        key: jank2lean-cache-${{ inputs.platform }}-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/kernel.cpp', 'jank2lean/*.hpp', 'jank2lean/JankHost.lean', 'jank2lean/*.sh', 'jank2lean/src/**/*.jank', 'src/**/*.jank') }}
+        restore-keys: |
+          jank2lean-cache-${{ inputs.platform }}-${{ hashFiles('jank2lean/lean-toolchain') }}-
+          jank2lean-cache-${{ inputs.platform }}-

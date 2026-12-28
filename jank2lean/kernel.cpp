@@ -2223,6 +2223,8 @@ namespace lean_kernel {
  * process gets slower with everything it compiles: most of the time of a check was that.
  * host.hpp calls it once the bridge is loaded. */
 extern "C" void jank2lean_keep_only_lines() {
+  /* Line-buffer stdout even on pipes (CI subprocesses) so log output up to a crash is never lost. */
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
 #ifdef JANK2LEAN_CLANG
   auto const interpreter{ jank::runtime::__rt_ctx->jit_prc.interpreter.lock() };
   auto &opts{ const_cast<clang::CodeGenOptions &>(

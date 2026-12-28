@@ -1,6 +1,6 @@
 # Full Lean 4 proof suites, C++ differential tests, and standalone consumer packaging smoke test
-# for jank2lean, hitchhikers-guide, db, and raft. Kept separate from clojars.yml so publishing
-# stays fast while proofs run in parallel across dedicated jobs with GitHub Actions caching.
+# for jank2lean, hitchhikers-guide, db, and raft across Linux x86-64 and macOS ARM64. Kept
+# separate from clojars.yml so publishing stays fast while proofs run in parallel with caching.
 name: Proofs
 
 on:
@@ -15,7 +15,9 @@ on:
       - "raft/**"
       - "db/**"
       - "tools/verify-consumer-smoke.sh"
+      - ".github/actions/setup-jank-lean/**"
       - ".github/workflows/proofs.yml"
+      - "!**/*.md"
   push:
     branches: [main]
     paths:
@@ -26,7 +28,9 @@ on:
       - "raft/**"
       - "db/**"
       - "tools/verify-consumer-smoke.sh"
+      - ".github/actions/setup-jank-lean/**"
       - ".github/workflows/proofs.yml"
+      - "!**/*.md"
 
 concurrency:
   group: proofs-${{ github.ref }}
@@ -35,79 +39,40 @@ concurrency:
 jobs:
   # Validates local JAR packaging + external consumer workflow (prod run, proofs, CIDER nREPL).
   consumer-smoke:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install jank, OpenSSL, and libclang (apt)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y curl gnupg lsb-release libssl-dev libclang-dev clang
-          curl --retry 5 --retry-delay 3 --retry-all-errors -s https://ppa.jank-lang.org/KEY.gpg | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/jank.gpg >/dev/null
-          echo "deb [signed-by=/etc/apt/trusted.gpg.d/jank.gpg] https://ppa.jank-lang.org $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/jank.list
-          sudo apt-get update
-          sudo apt-get install -y jank
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Install Leiningen and Babashka
-        run: |
-          mkdir -p "$HOME/bin"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$HOME/bin/lein"
-          chmod +x "$HOME/bin/lein"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/babashka/babashka/v1.12.213/install -o /tmp/bb-install
-          bash /tmp/bb-install --dir "$HOME/bin" --version 1.12.213
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-
-      - name: Cache Lean toolchain (elan)
-        uses: actions/cache@v4
-        with:
-          path: ~/.elan
-          key: elan-linux-${{ hashFiles('jank2lean/lean-toolchain') }}
-
-      - name: Ensure elan and pinned Lean toolchain
-        run: |
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-              | sh -s -- -y --default-toolchain none
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          toolchain="$(tr -d '[:space:]' < jank2lean/lean-toolchain)"
-          "$HOME/.elan/bin/elan" toolchain install "$toolchain"
-
-      - name: Cache Maven dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/.m2/repository
-          key: m2-linux-${{ hashFiles('project.clj', 'jank2lean/project.clj', 'raft/project.clj', 'db/project.clj') }}
-          restore-keys: |
-            m2-linux-
-
-      - name: Cache jank2lean native bridge and AOT modules
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/jank2lean
-          key: jank2lean-cache-linux-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/kernel.cpp', 'jank2lean/*.hpp', 'jank2lean/JankHost.lean', 'jank2lean/*.sh', 'jank2lean/src/**/*.jank', 'src/**/*.jank') }}
-          restore-keys: |
-            jank2lean-cache-linux-${{ hashFiles('jank2lean/lean-toolchain') }}-
-            jank2lean-cache-linux-
-
-      - name: Run standalone consumer smoke test from local JARs
-        env:
-          JANK_DISABLE_SANDBOX: "1"
-        run: ./tools/verify-consumer-smoke.sh --from-local
-
-  # Runs all 4 Lean 4 proof suites in parallel jobs with full elan, bridge/AOT, Lake, and
-  # per-check Lean disk caching.
-  suite:
     strategy:
       fail-fast: false
       matrix:
         include:
+          - platform: linux
+            os: ubuntu-24.04
+          - platform: macos
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-jank-lean
+        with:
+          platform: ${{ matrix.platform }}
+
+      - name: Run standalone consumer smoke test from local JARs
+        run: ./tools/verify-consumer-smoke.sh --from-local
+
+  # Runs all 4 Lean 4 proof suites in parallel across Linux x86-64 and macOS ARM64 with full
+  # elan, bridge/AOT, Lake, and per-check Lean disk caching.
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - platform: linux
+            os: ubuntu-24.04
+            jobs: 4
+          - platform: macos
+            os: macos-15
+            jobs: 3
+        suite:
           - project: jank2lean
             prove_script: ./tools/prove-all.sh
           - project: hitchhikers-guide
@@ -116,83 +81,32 @@ jobs:
             prove_script: ../jank2lean/tools/prove-all.sh
           - project: raft
             prove_script: ../jank2lean/tools/prove-all.sh
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.target.os }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install jank, OpenSSL, and libclang (apt)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y curl gnupg lsb-release libssl-dev libclang-dev clang
-          curl --retry 5 --retry-delay 3 --retry-all-errors -s https://ppa.jank-lang.org/KEY.gpg | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/jank.gpg >/dev/null
-          echo "deb [signed-by=/etc/apt/trusted.gpg.d/jank.gpg] https://ppa.jank-lang.org $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/jank.list
-          sudo apt-get update
-          sudo apt-get install -y jank
-
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/setup-jank-lean
         with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Install Leiningen and Babashka
-        run: |
-          mkdir -p "$HOME/bin"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$HOME/bin/lein"
-          chmod +x "$HOME/bin/lein"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/babashka/babashka/v1.12.213/install -o /tmp/bb-install
-          bash /tmp/bb-install --dir "$HOME/bin" --version 1.12.213
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-
-      - name: Cache Lean toolchain (elan)
-        uses: actions/cache@v4
-        with:
-          path: ~/.elan
-          key: elan-linux-${{ hashFiles('jank2lean/lean-toolchain') }}
-
-      - name: Ensure elan and pinned Lean toolchain
-        run: |
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-              | sh -s -- -y --default-toolchain none
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          toolchain="$(tr -d '[:space:]' < jank2lean/lean-toolchain)"
-          "$HOME/.elan/bin/elan" toolchain install "$toolchain"
-
-      - name: Cache Maven dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/.m2/repository
-          key: m2-linux-${{ hashFiles('project.clj', 'jank2lean/project.clj', 'raft/project.clj', 'db/project.clj', 'hitchhikers-guide/project.clj') }}
-          restore-keys: |
-            m2-linux-
-
-      - name: Cache jank2lean native bridge and AOT modules
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/jank2lean
-          key: jank2lean-cache-linux-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/kernel.cpp', 'jank2lean/*.hpp', 'jank2lean/JankHost.lean', 'jank2lean/*.sh', 'jank2lean/src/**/*.jank', 'src/**/*.jank') }}
-          restore-keys: |
-            jank2lean-cache-linux-${{ hashFiles('jank2lean/lean-toolchain') }}-
-            jank2lean-cache-linux-
+          platform: ${{ matrix.target.platform }}
 
       - name: Cache db Lean Lake packages
-        if: matrix.project == 'db'
+        if: matrix.suite.project == 'db'
         uses: actions/cache@v4
         with:
           path: db/lean/.lake
-          key: lake-db-linux-${{ hashFiles('jank2lean/lean-toolchain', 'db/lean/lakefile.toml', 'db/lean/lake-manifest.json') }}
+          key: lake-db-${{ matrix.target.platform }}-${{ hashFiles('jank2lean/lean-toolchain', 'db/lean/lakefile.toml', 'db/lean/lake-manifest.json') }}
           restore-keys: |
-            lake-db-linux-${{ hashFiles('jank2lean/lean-toolchain') }}-
+            lake-db-${{ matrix.target.platform }}-${{ hashFiles('jank2lean/lean-toolchain') }}-
 
-      - name: Cache Lean per-check proof disk cache
-        uses: actions/cache@v4
+      - name: Restore Lean per-check proof disk cache
+        id: lean-cache
+        uses: actions/cache/restore@v4
         with:
-          path: ${{ matrix.project }}/target/lean-cache
-          key: lean-cache-linux-${{ matrix.project }}-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/JankHost.lean') }}-${{ github.sha }}
+          path: ${{ matrix.suite.project }}/target/lean-cache
+          key: lean-cache-${{ matrix.target.platform }}-${{ matrix.suite.project }}-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/JankHost.lean') }}-${{ github.sha }}
           restore-keys: |
-            lean-cache-linux-${{ matrix.project }}-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/JankHost.lean') }}-
+            lean-cache-${{ matrix.target.platform }}-${{ matrix.suite.project }}-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/JankHost.lean') }}-
 
       - name: Install local library dependencies into ~/.m2
         run: |
@@ -200,16 +114,19 @@ jobs:
           (cd raft && lein install)
 
       - name: Run Lean 4 proof suite
-        env:
-          JANK_DISABLE_SANDBOX: "1"
         run: |
-          cd "${{ matrix.project }}"
-          ${{ matrix.prove_script }} --jobs 4
+          cd "${{ matrix.suite.project }}"
+          ${{ matrix.suite.prove_script }} --jobs ${{ matrix.target.jobs }}
 
       - name: Run db C++ wrapper differential tests
-        if: matrix.project == 'db'
-        env:
-          JANK_DISABLE_SANDBOX: "1"
+        if: matrix.suite.project == 'db'
         run: |
           cd db
           ./tools/run-cpp-diff-tests.sh
+
+      - name: Save Lean per-check proof disk cache (even on partial failure)
+        if: always() && steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ matrix.suite.project }}/target/lean-cache
+          key: lean-cache-${{ matrix.target.platform }}-${{ matrix.suite.project }}-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/JankHost.lean') }}-${{ github.sha }}
