@@ -81,6 +81,20 @@ cat > "$APP/src/my_app/core.jank" <<'EOF'
             [db.rows :as rows]
             [db.txn :as txn]))
 
+(cpp/raw "
+#include <ctime>
+extern \"C\" long consumer_mono_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000000000L + ts.tv_nsec;
+}
+")
+
+(defn mono-ns
+  "Reads real POSIX CLOCK_MONOTONIC via C++ — proved via jank2lean.posix with zero defcpp-model."
+  []
+  (cpp/consumer_mono_ns))
+
 (defn make-user-key
   "Builds an ordered tuple key for a user record in the DB."
   [user-id]
@@ -109,16 +123,25 @@ EOF
 cat > "$APP/proofs/my_app/proof/core_proof.jank" <<'EOF'
 (ns my-app.proof.core-proof
   (:require [jank2lean :as l]
+            [jank2lean.posix :as os]
             [my-app.core :as app]
             [db.tuple :as tuple]))
 
 (l/defschema my-app.core/next-counter [[n :i64]] :i64)
+(l/defschema my-app.core/mono-ns [] :i64)
 (l/defschema db.tuple/flip-sign-u32 [[u :i64]] :i64)
 
 (l/defthm next-counter-gt
   [[n :i64]]
   (< n (app/next-counter n))
   {:proof [(l/simp [app/next-counter]) l/omega]})
+
+(l/defthm mono-ns-nondecreasing
+  [[w :world]]
+  (>= (l/result w (app/mono-ns)) (os/mono-ns w))
+  {:proof [(l/simp [app/mono-ns os/mono-ns os/posix-clock-gettime-ns os/host-clock-of os/ts-reconstruct])
+           (l/split)
+           (l/all-goals l/omega)]})
 
 (l/defthm flip-sign-involutive
   [[u :i64]]
@@ -160,6 +183,7 @@ echo "=== [2/3] CLI Lean 4 proofs over src/ AND db JAR (+ negative mutant) ==="
 PROVE_OUT="$(cd "$APP" && lein run ${SANDBOX_FLAGS[@]+"${SANDBOX_FLAGS[@]}"} -m jank2lean.main -- proofs/my_app/proof/core_proof.jank '@check my-app.proof.core-proof')"
 echo "$PROVE_OUT"
 echo "$PROVE_OUT" | grep -Fq '[check] my-app.proof.core-proof/next-counter-gt :ok as expected'
+echo "$PROVE_OUT" | grep -Fq '[check] my-app.proof.core-proof/mono-ns-nondecreasing :ok as expected'
 echo "$PROVE_OUT" | grep -Fq '[check] my-app.proof.core-proof/flip-sign-involutive :ok as expected'
 echo "$PROVE_OUT" | grep -Fq '[check] my-app.proof.core-proof/next-counter-not-less-negative :error as expected'
 

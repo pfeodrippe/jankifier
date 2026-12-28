@@ -74,6 +74,7 @@
 (defonce call-alone-fn (atom (fn [f] (f))))
 (defn call-alone [f] ((deref call-alone-fn) f))
 (defonce lookup-def-fn (atom (fn [_] "")))
+(defonce raw-fns-fn (atom (fn [] "[]")))
 (defonce analyze-code-fn (atom nil))
 ;; Records a source string's top-level definitions for proofs (set by host).
 (defonce capture-code-fn (atom nil))
@@ -220,17 +221,346 @@
   [k]
   (get (deref var-models) k k))
 
+(def builtin-posix-models
+  "Built-in lazy POSIX / OS fault primitive models in `jank2lean.posix`.
+  Loaded on demand only when translated jank or C++ code actually calls them."
+  {"open"               "jank2lean.posix/posix-open"
+   "posix_open"         "jank2lean.posix/posix-open"
+   "write"              "jank2lean.posix/posix-write"
+   "posix_write"        "jank2lean.posix/posix-write"
+   "posix_write_slice"  "jank2lean.posix/posix-write-slice"
+   "pwrite"             "jank2lean.posix/posix-pwrite"
+   "posix_pwrite"       "jank2lean.posix/posix-pwrite"
+   "posix_pwrite_slice" "jank2lean.posix/posix-pwrite-slice"
+   "read"               "jank2lean.posix/posix-read"
+   "posix_read"         "jank2lean.posix/posix-read"
+   "fsync"              "jank2lean.posix/posix-fsync"
+   "posix_fsync"        "jank2lean.posix/posix-fsync"
+   "fdatasync"          "jank2lean.posix/posix-fdatasync"
+   "posix_fdatasync"    "jank2lean.posix/posix-fdatasync"
+   "fcntl"              "jank2lean.posix/posix-fcntl"
+   "posix_fcntl"        "jank2lean.posix/posix-fcntl"
+   "ftruncate"          "jank2lean.posix/posix-ftruncate"
+   "posix_ftruncate"    "jank2lean.posix/posix-ftruncate"
+   "close"              "jank2lean.posix/posix-close"
+   "posix_close"        "jank2lean.posix/posix-close"
+   "rename"             "jank2lean.posix/posix-rename"
+   "posix_rename"       "jank2lean.posix/posix-rename"
+   "unlink"             "jank2lean.posix/posix-unlink"
+   "posix_unlink"       "jank2lean.posix/posix-unlink"
+   "mkdir"              "jank2lean.posix/posix-mkdir"
+   "posix_mkdir"        "jank2lean.posix/posix-mkdir"
+   "access"             "jank2lean.posix/posix-access"
+   "posix_access"       "jank2lean.posix/posix-access"
+   "socket"             "jank2lean.posix/posix-socket"
+   "posix_socket"       "jank2lean.posix/posix-socket"
+   "connect"            "jank2lean.posix/posix-connect"
+   "posix_connect"      "jank2lean.posix/posix-connect"
+   "send"               "jank2lean.posix/posix-send"
+   "posix_send"         "jank2lean.posix/posix-send"
+   "posix_send_slice"   "jank2lean.posix/posix-send-slice"
+   "sendto"             "jank2lean.posix/posix-sendto"
+   "posix_sendto"       "jank2lean.posix/posix-sendto"
+   "posix_sendto_slice" "jank2lean.posix/posix-sendto-slice"
+   "recv"               "jank2lean.posix/posix-recv"
+   "posix_recv"         "jank2lean.posix/posix-recv"
+   "posix_errno"        "jank2lean.posix/posix-errno"
+   "posix_strlen"       "jank2lean.posix/posix-strlen"
+   "posix_clock_gettime_ns" "jank2lean.posix/posix-clock-gettime-ns"})
+
+(def builtin-posix-arity-models
+  "Arity-specific POSIX variants when jank calls varargs POSIX directly."
+  {["open" 2]  "jank2lean.posix/posix-open2"
+   ["fcntl" 2] "jank2lean.posix/posix-fcntl2"
+   ["read" 3]  "jank2lean.posix/posix-read3"})
+
+(defonce posix-ns-loaded? (atom false))
+(defonce cpp-fn-synth-cache (atom {}))   ;; cpp-name -> synthesized var-key
+(defonce cpp-fn-unread-why (atom {}))    ;; cpp-name -> why string
+(defonce cpp-raw-fns-cache (atom {:raw nil :by-name {}}))
+
+(defn ensure-posix-loaded!
+  "Lazily load `jank2lean.posix` (capturing its definitions for proofs) on first OS syscall."
+  []
+  (when-not (deref posix-ns-loaded?)
+    (reset! posix-ns-loaded? true)
+    (when-not (find-ns 'jank2lean.posix)
+      (require 'jank2lean.posix)))
+  nil)
+
+(defn cpp-fn-schema-type [t]
+  (cond
+    (= t :string) :string
+    (= t :bool) :bool
+    (= t :nil) :nil
+    (= t :f32) :f32
+    (= t :f64) :f64
+    :else :i64))
+
+(defn cpp-wrap-sym-for [t]
+  (case t
+    :u8  'jank2lean.posix/cpp-wrap-u8
+    :i8  'jank2lean.posix/cpp-wrap-i8
+    :u16 'jank2lean.posix/cpp-wrap-u16
+    :i16 'jank2lean.posix/cpp-wrap-i16
+    :u32 'jank2lean.posix/cpp-wrap-u32
+    :i32 'jank2lean.posix/cpp-wrap-i32
+    :u64 'jank2lean.posix/cpp-wrap-u64
+    :i64 'jank2lean.posix/cpp-wrap-i64
+    nil))
+
+(defn wrap-cpp-val [t form]
+  (cond
+    (integer? form) form
+    (contains? #{:u8 :i8 :u16 :i16 :u32 :i32 :u64} t)
+      (list (cpp-wrap-sym-for t) form)
+    :else form))
+
+(defn cpp-const-int [form]
+  (when (integer? form) form))
+
+(declare ensure-cpp-fn-synthesized!)
+
+(defn cpp-fn-ast->jank
+  "Compile a libclang free-function AST node (`[:cpp ...]` payload) into a clean
+  jank form whose POSIX calls target `jank2lean.posix/*` and whose helper calls
+  target recursively synthesized C++ functions."
+  [node by-name]
+  (let [op (first node)]
+    (case op
+      :const
+      (let [t (second node)
+            v (nth node 2)]
+        (cond
+          (= t :bool) (= v "true")
+          (= t :f32) (read-string v)
+          (= t :f64) (read-string v)
+          :else (read-string v)))
+
+      :str (nth node 2)
+      :nil nil
+      :name (symbol (nth node 2))
+
+      :let
+      (let [nm (symbol (nth node 2))
+            init (cpp-fn-ast->jank (nth node 3) by-name)
+            body (cpp-fn-ast->jank (nth node 4) by-name)]
+        (list 'let [nm init] body))
+
+      :do
+      (let [a (cpp-fn-ast->jank (second node) by-name)
+            b (cpp-fn-ast->jank (nth node 2) by-name)]
+        (list 'do a b))
+
+      :if
+      (let [p (cpp-fn-ast->jank (second node) by-name)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (list 'if p a b))
+
+      :not (list 'not (cpp-fn-ast->jank (nth node 2) by-name))
+      :and (list 'and (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :or  (list 'or  (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :eq  (list '=    (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :ne  (list 'not= (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :lt  (list '<    (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :le  (list '<=   (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :gt  (list '>    (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :ge  (list '>=   (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+
+      :neg
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)]
+        (if (integer? a) (- 0 a) (wrap-cpp-val t (list '-' 0 a))))
+
+      :bnot
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)]
+        (wrap-cpp-val t (list 'bit-not a)))
+
+      :add
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list '+' a b)))
+
+      :sub
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list '-' a b)))
+
+      :mul
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list '*' a b)))
+
+      :div
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list 'quot a b)))
+
+      :rem
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list 'rem a b)))
+
+      :bor
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (cond
+          (and (integer? a) (integer? b)) (bit-or a b)
+          ;; Distribute constant flag masks over pure if-constants (`O_CREAT | O_WRONLY | (flag ? O_APPEND : O_TRUNC)`)
+          (and (integer? a) (seq? b) (= 'if (first b)) (integer? (nth b 2)) (integer? (nth b 3)))
+            (list 'if (second b) (bit-or a (nth b 2)) (bit-or a (nth b 3)))
+          (and (integer? b) (seq? a) (= 'if (first a)) (integer? (nth a 2)) (integer? (nth a 3)))
+            (list 'if (second a) (bit-or (nth a 2) b) (bit-or (nth a 3) b))
+          :else (wrap-cpp-val t (list 'bit-or a b))))
+
+      :band
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (if (and (integer? a) (integer? b))
+          (bit-and a b)
+          (wrap-cpp-val t (list 'bit-and a b))))
+
+      :bxor
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (if (and (integer? a) (integer? b))
+          (bit-xor a b)
+          (wrap-cpp-val t (list 'bit-xor a b))))
+
+      :shl
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list 'bit-shift-left a b)))
+
+      :shr
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list 'bit-shift-right a b)))
+
+      :int
+      (let [to-t (second node)
+            from-t (nth node 2)
+            a (cpp-fn-ast->jank (nth node 3) by-name)]
+        (cond
+          (= to-t from-t) a
+          (and (= to-t :i64) (contains? #{:i8 :u8 :i16 :u16 :i32 :u32 :i64} from-t)) a
+          (and (= to-t :u64) (= from-t :i64)) (list 'jank2lean.posix/cpp-wrap-u64 a)
+          (and (= to-t :i64) (= from-t :u64)) a
+          :else (wrap-cpp-val to-t a)))
+
+      :call
+      (let [cname (nth node 2)
+            cargs (map (fn [x] (cpp-fn-ast->jank x by-name)) (drop 3 node))]
+        (cond
+          (get (deref cpp-fn-models) cname)
+            (cons (symbol (get (deref cpp-fn-models) cname)) cargs)
+          (get builtin-posix-models cname)
+            (cons (symbol (get builtin-posix-models cname)) cargs)
+          (get by-name cname)
+            (let [ckey (ensure-cpp-fn-synthesized! cname by-name)]
+              (if ckey
+                (cons (symbol ckey) cargs)
+                (throw (ex-info (str "cannot synthesize C++ callee " cname) {:callee cname}))))
+          :else
+            (throw (ex-info (str "unmodeled C++ call " cname) {:callee cname}))))
+
+      (throw (ex-info (str "unsupported C++ free-fn AST op " op) {:node node})))))
+
+(defn refresh-cpp-raw-fns! []
+  (let [raw ((deref raw-fns-fn))]
+    (if (= raw (:raw (deref cpp-raw-fns-cache)))
+      (:by-name (deref cpp-raw-fns-cache))
+      (let [parsed (if (and (string? raw) (> (count raw) 2)) (read-string raw) [])
+            by-name (reduce (fn [m f]
+                              (-> m
+                                  (assoc (:cpp-name f) f)
+                                  (assoc (:name f) f)))
+                            {} parsed)]
+        (reset! cpp-raw-fns-cache {:raw raw :by-name by-name})
+        by-name))))
+
+(defn ensure-cpp-fn-synthesized! [cname by-name]
+  (or (get (deref cpp-fn-synth-cache) cname)
+      (when-let [f (get by-name cname)]
+        (let [canon (:cpp-name f)]
+          (or (get (deref cpp-fn-synth-cache) canon)
+              (if (nil? (:body f))
+                (do
+                  (swap! cpp-fn-unread-why assoc cname (:why f) canon (:why f))
+                  nil)
+                (try
+                  (ensure-posix-loaded!)
+                  (let [synth-name (str "__cpp_fn_" (str/replace canon #"[^A-Za-z0-9_]" "_"))
+                        synth-sym (symbol synth-name)
+                        synth-key (str "jank2lean.posix/" synth-name)
+                        params (mapv (fn [[p _]] (symbol (name p))) (:args f))
+                        param-schema (mapv (fn [[p t]] [(symbol (name p)) (cpp-fn-schema-type t)]) (:args f))
+                        ret-schema (cpp-fn-schema-type (:ret f))]
+                    ;; Reserve key before recursing into body to prevent cycles.
+                    (swap! cpp-fn-synth-cache assoc cname synth-key canon synth-key)
+                    (let [body-form (cpp-fn-ast->jank (second (:body f)) by-name)
+                          defn-form (list 'defn synth-sym params body-form)
+                          defn-src (pr-str defn-form)]
+                      (binding [*ns* (find-ns 'jank2lean.posix)]
+                        (eval defn-form))
+                      (register-macro-def! synth-key defn-src)
+                      (schema/register! synth-sym "jank2lean.posix" param-schema ret-schema)
+                      synth-key))
+                  (catch jank.runtime.object_ref e
+                    (let [msg (or (ex-message e) (str e))]
+                      (swap! cpp-fn-synth-cache dissoc cname canon)
+                      (swap! cpp-fn-unread-why assoc cname msg canon msg)
+                      nil)))))))))
+
+(defn user-cpp-op? [s]
+  (and (string? s)
+       (not (empty? s))
+       (not (str/starts-with? s "jank."))
+       (not (str/starts-with? s "clojure."))
+       (not (str/starts-with? s "std."))
+       (not (str/starts-with? s "lean_kernel."))
+       (not (str/starts-with? s "jank2lean."))
+       (not (str/starts-with? s "__"))))
+
 (defn cpp-model-key
-  "The registered jank model var key for raw C++ call `op` (via l/defcpp-model), if any."
-  [op]
-  (when op
-    (let [s (name op)
-          dot (str/last-index-of s ".")
-          slash (str/last-index-of s "/")
-          idx (if (and dot slash (< dot slash)) slash (or dot slash -1))
-          short (if (>= idx 0) (subs s (inc idx)) s)]
-      (or (get (deref cpp-fn-models) s)
-          (get (deref cpp-fn-models) short)))))
+  "The registered jank model var key for raw C++ call `op`, checking in order:
+  1. Explicit user `l/defcpp-model` overrides (highest priority),
+  2. Built-in lazy POSIX / OS fault primitives (`jank2lean.posix/*`),
+  3. Automatically libclang-translated free C/C++ functions (`cpp/raw`)."
+  ([op] (cpp-model-key op nil))
+  ([op argc]
+   (when op
+     (let [s (name op)
+           dot (str/last-index-of s ".")
+           slash (str/last-index-of s "/")
+           idx (if (and dot slash (< dot slash)) slash (or dot slash -1))
+           short (if (>= idx 0) (subs s (inc idx)) s)
+           cpp-q (str/replace s "." "::")]
+       (or (get (deref cpp-fn-models) s)
+           (get (deref cpp-fn-models) short)
+           (when-let [pm (or (when argc (get builtin-posix-arity-models [short argc]))
+                             (get builtin-posix-models s)
+                             (get builtin-posix-models short))]
+             (ensure-posix-loaded!)
+             pm)
+           (when (user-cpp-op? s)
+             (or (get (deref cpp-fn-synth-cache) cpp-q)
+                 (get (deref cpp-fn-synth-cache) short)
+                 (let [by-name (refresh-cpp-raw-fns!)]
+                   (or (ensure-cpp-fn-synthesized! cpp-q by-name)
+                       (ensure-cpp-fn-synthesized! short by-name))))))))))
 
 (defonce spec-registry (atom {}))
 ;; Lean's short name -> the names of the propositions and specs that have it.
@@ -3591,6 +3921,21 @@
           (keyword? op) (field-access->lean (first args) op env)
           ;; Of plain numbers, the number that jank gives: Lean rounds, wraps and subtracts in other ways.
           (and number (unlike-lean? e number env)) (expr->lean number env expected)
+          ;; Threading macros in theorem statements: (-> x f (g a)) and (->> x f (g a)).
+          (and (= opn "->") (not op-bound) (seq args))
+            (let [threaded (reduce (fn [acc step]
+                                     (if (seq? step)
+                                       (cons (first step) (cons acc (rest step)))
+                                       (list step acc)))
+                                   (first args) (rest args))]
+              (expr->lean threaded env expected))
+          (and (= opn "->>") (not op-bound) (seq args))
+            (let [threaded (reduce (fn [acc step]
+                                     (if (seq? step)
+                                       (concat step [acc])
+                                       (list step acc)))
+                                   (first args) (rest args))]
+              (expr->lean threaded env expected))
           ;; Lean's take two: (max a b c) is (max (max a b) c).
           (and (contains? #{"min" "max" "bit-and" "bit-or" "bit-xor"} opn) (not op-bound) (not= 2 (count args)))
             (if (next args)
@@ -3993,7 +4338,11 @@
           (= top :result)
             (let [[_ call] (split-depth (second args) env)]
               (or (when (and (seq? call) (symbol? (first call)))
-                    (schema/lean-ret-hint (resolved-key (first call) (:ns env)) (count (rest call))))
+                    (let [h (first call)
+                          k (if (= (namespace h) "cpp")
+                              (cpp-model-key (name h) (count (rest call)))
+                              (resolved-key h (:ns env)))]
+                      (when k (schema/lean-ret-hint k (count (rest call))))))
                   "Int32"))
           (= top :deref-in)
             (let [a (second args)
@@ -4010,6 +4359,20 @@
           (library-fn op env) (schema/lean-ret-hint (library-fn op env) (count args))
           (and (keyword? op) (= "JankVal" (infer-type (first args) env))) "JankVal"
           (keyword? op) (source-struct-field-type (first args) (kw-field-name op) env)
+          (= opn "->")
+            (let [threaded (reduce (fn [acc step]
+                                     (if (seq? step)
+                                       (cons (first step) (cons acc (rest step)))
+                                       (list step acc)))
+                                   (first args) (rest args))]
+              (infer-type threaded env))
+          (= opn "->>")
+            (let [threaded (reduce (fn [acc step]
+                                     (if (seq? step)
+                                       (concat step [acc])
+                                       (list step acc)))
+                                   (first args) (rest args))]
+              (infer-type threaded env))
           (= opn "if") (or (if-nil-type (second args) (nth args 2 nil) env)
                            (infer-type (second args) env))
           (= opn "when") (or (if-nil-type (last args) nil env) (infer-type (last args) env))
@@ -5823,7 +6186,7 @@
               (when (contains? (:stateful-keys env) k) k))))
         (= kind "cpp_call")
         (let [vf (get (get e "source") "value_form")
-              k (when vf (cpp-model-key vf))]
+              k (when vf (cpp-model-key vf (count (get e "args"))))]
           (when (and k (contains? (:stateful-keys env) k)) k))
         :else nil))))
 
@@ -6095,7 +6458,7 @@
         args (get e "args")
         key (cond
               q (resolved-key (if (symbol? q) q (symbol (str q))) (:ns env))
-              (and (= kind "cpp_call") vf) (cpp-model-key vf)
+              (and (= kind "cpp_call") vf) (cpp-model-key vf (count args))
               :else nil)]
     (when key
       (let [n (count args)]
@@ -7301,7 +7664,7 @@
   [e]
   (when (= (get e "kind") "cpp_call")
     (when-let [vf (get (get e "source") "value_form")]
-      (when-let [mk (cpp-model-key vf)] (model-key mk)))))
+      (when-let [mk (cpp-model-key vf (count (get e "args")))] (model-key mk)))))
 
 (defn ir-pure-except-call?
   "Whether `e` calls a function that may throw and doesn't touch the world."
@@ -8854,7 +9217,7 @@
             args (ir-expand-args (get e "args"))
             args (if (or (contains? items-ops opn) (contains? #{"nth" "subvec"} opn)) (ir-any-args opn args env) args)]
         (or (when (and (= (get e "kind") "cpp_call") q)
-              (when-let [mk (cpp-model-key q)]
+              (when-let [mk (cpp-model-key q (count args))]
                 (or (get (:types env) mk)
                     (schema/lean-ret-hint mk (count args)))))
             (when q
@@ -13148,7 +13511,7 @@
                 args (get e "args")
                 vf (when (map? source) (get source "value_form"))
                 op (if vf (name vf) nil)
-                mk (when op (cpp-model-key op))
+                mk (when op (cpp-model-key op (count args)))
                 known (if op (ir-operator op args (assoc call-env :absent (get e "absent"))) nil)]
             (cond
               mk
@@ -13156,14 +13519,19 @@
                 (swap! cpp-model-notes conj (str (ir-last-name op) " -> " mk))
                 (let [tys (ir-call-param-types e call-env)
                       res (str "(" (ir-call-name (symbol mk) args call-env)
-                               " " (ir-call-args args call-env tys) ")")]
+                               (if (seq args) (str " " (ir-call-args args call-env tys)) "") ")")]
                   (maybe-wrap-some res e env)))
               known
               (maybe-wrap-some known e env)
               :else
-              (unsupported! (if (or (str/starts-with? op "jank.") (str/starts-with? op "clojure."))
-                              (no-translation (str/replace (ir-last-name op) "_" "-"))
-                              (str "cpp operator " op)))))
+              (let [why (when op (or (get (deref cpp-fn-unread-why) (str/replace op "." "::"))
+                                     (get (deref cpp-fn-unread-why) (ir-last-name op))))]
+                (unsupported! (cond
+                                why (str "soundness: the C++ function " op " isn't read, because of " why
+                                         " (use l/defcpp-model for non-POSIX C libraries)")
+                                (or (str/starts-with? op "jank.") (str/starts-with? op "clojure."))
+                                  (no-translation (str/replace (ir-last-name op) "_" "-"))
+                                :else (str "cpp operator " op))))))
 
         (= kind "cpp_conversion")
           (ir-expr->lean (get e "value") env)
@@ -13262,7 +13630,7 @@
                         (when q (swap! refs conj (model-key (str q))))))
                     (when (= (get x "kind") "cpp_call")
                       (let [vf (get (get x "source") "value_form")
-                            mk (when vf (cpp-model-key vf))]
+                            mk (when vf (cpp-model-key vf (count (get x "args"))))]
                         (when mk (swap! refs conj (model-key mk)))))
                     (doseq [k (keys x)]
                       (when-not (or (= k "form") (= k "value_form"))
@@ -13778,7 +14146,7 @@
                                " :=\n  " fuel-name " (" fuel-s ") "
                                (if stateful? (str sv " ") "")
                                pargs (if (empty? dyn-param) "" " __dyn")))
-                        (str "def " impl-name " "
+                        (str (if (str/starts-with? base-name "__cpp_fn_") "@[simp] def " "def ") impl-name " "
                              (if stateful? state-param "")
                              (params->lean params key) dyn-param ": " result-type
                              " :=\n  " body term-s
@@ -13793,17 +14161,18 @@
                                     " := by\n  intro " (ir-param-args params)
                                     "\n  first | rw [" base-name ".eq_1] | rw [" base-name ".eq_def]"))))
                 wrapper (when stateful?
-                          (if except?
-                            (str "def " base-name " " (ir-wrapper-params params key) dyn-param
-                                 ": " result-type " :=\n  (" impl-name " "
-                                 (ir-initial-state env2) " "
-                                 (ir-wrapper-args params)
-                                 (if dynamic? "__dyn " "") ")")
-                            (str "def " base-name " " (ir-wrapper-params params key) dyn-param
-                                 ": " ret " :=\n  (" impl-name " "
-                                 (ir-initial-state env2) " "
-                                 (ir-wrapper-args params)
-                                 (if dynamic? "__dyn " "") ").1")))]
+                          (let [wkw (if (str/starts-with? base-name "__cpp_fn_") "@[simp] def " "def ")]
+                            (if except?
+                              (str wkw base-name " " (ir-wrapper-params params key) dyn-param
+                                   ": " result-type " :=\n  (" impl-name " "
+                                   (ir-initial-state env2) " "
+                                   (ir-wrapper-args params)
+                                   (if dynamic? "__dyn " "") ")")
+                              (str wkw base-name " " (ir-wrapper-params params key) dyn-param
+                                   ": " ret " :=\n  (" impl-name " "
+                                   (ir-initial-state env2) " "
+                                   (ir-wrapper-args params)
+                                   (if dynamic? "__dyn " "") ").1"))))]
             [(str def-s (if wrapper (str "\n\n" wrapper) "")) ret])
           (let [rets (atom [])
                 {named-fuel-form :fuel named-fuel-ns :ns} (get (deref named-fuels) key)

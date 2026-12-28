@@ -27,6 +27,9 @@ namespace lean_kernel {
                                         jank::runtime::object_ref proof);
   jank::runtime::object_ref lookup_def(jank::runtime::object_ref name);
   jank::runtime::object_ref cpp_raw_structs();
+  /* Free C/C++ function definitions (`extern "C"`, `static`, namespaced) captured
+   * from `cpp/raw` blocks, parsed via libclang with POSIX syscall lowering. */
+  jank::runtime::object_ref cpp_raw_fns();
   /* Exact C++ source text for each struct/class captured from `cpp/raw`, keyed by
    * qualified C++ name (e.g. "ns::MyStruct"), extracted via libclang cursor extents. */
   jank::runtime::object_ref cpp_raw_struct_sources();

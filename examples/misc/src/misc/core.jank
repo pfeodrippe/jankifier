@@ -23,10 +23,19 @@
 (defn add3 [x] (add1 (add2 x)))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Real C++ (`cpp/raw` struct) + unsigned 32-bit overflow catching
+;; 3. Real C++ (`cpp/raw` struct + free POSIX functions) — ZERO `defcpp-model`!
 ;; ---------------------------------------------------------------------------
 
-(cpp/raw "namespace misc_cpp {
+(cpp/raw "
+#include <cstdint>
+#include <cerrno>
+#include <cstdio>
+#include <ctime>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace misc_cpp {
   struct U32Math {
     uint32_t unsafe_add(uint32_t a, uint32_t b) const {
       return a + b;
@@ -35,7 +44,61 @@
       return (b > (4294967295u - a)) ? 4294967295u : (a + b);
     }
   };
-}")
+}
+
+extern \"C\" long misc_sync_dir(const char* dir) {
+  int dfd = open(dir, O_RDONLY, 0);
+  if (dfd < 0) return -errno;
+  int r = fsync(dfd);
+  int e = errno;
+  close(dfd);
+  return (r == 0) ? 0 : -e;
+}
+
+// Buggy POSIX file save: overwrites dst in place with O_TRUNC (power cut wipes file!)
+extern \"C\" long misc_save_in_place(const char* dst, const char* data, long len) {
+  int fd = open(dst, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  if (fd < 0) return -errno;
+  ssize_t n = write(fd, data, (size_t)len);
+  if (n < len) { close(fd); return -EIO; }
+  if (fsync(fd) != 0) { close(fd); return -errno; }
+  close(fd);
+  return 0;
+}
+
+// Crash-safe POSIX atomic save: write temp -> fsync(fd) -> close -> rename -> fsync(dir)
+extern \"C\" long misc_save_atomic(const char* tmp, const char* dst, const char* dir,
+                                   const char* data, long len) {
+  int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  if (fd < 0) return -errno;
+  ssize_t n = write(fd, data, (size_t)len);
+  if (n < len) {
+    int e = errno;
+    close(fd);
+    return (n < 0) ? -e : -EIO;
+  }
+  if (fsync(fd) != 0) {
+    int e = errno;
+    close(fd);
+    return -e;
+  }
+  close(fd);
+  if (rename(tmp, dst) != 0) return -errno;
+  return misc_sync_dir(dir);
+}
+
+extern \"C\" long misc_mono_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000000000L + ts.tv_nsec;
+}
+
+extern \"C\" long misc_wall_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return ts.tv_sec * 1000000000L + ts.tv_nsec;
+}
+")
 
 (defn cpp-unsafe-add
   "Calls real C++ `uint32_t` addition — wraps silently modulo 2^32 on overflow."
@@ -113,29 +176,30 @@
            :last-req-id req-id)))
 
 ;; ---------------------------------------------------------------------------
-;; 6b. File system fault: in-place overwrite vs atomic write-temp + rename
+;; 6b. Real POSIX file system fault: in-place O_TRUNC vs atomic write+fsync+rename+dir-fsync
 ;; ---------------------------------------------------------------------------
 
-(defn save-in-place
-  "Naive in-place file save. `crash-point`: 0=before write, 1=mid-write (torn!),
-  2=completed."
-  [disk new-val crash-point]
-  (cond
-    (= crash-point 0) disk
-    (= crash-point 1) (assoc disk :main-valid false)
-    :else (assoc disk :main-val new-val :main-valid true)))
+(defn save-config-in-place!
+  "BUGGY REAL POSIX SAVE: overwrites `dir/cfg` in place with `O_TRUNC`.
+  A write failure or power cut destroys the existing config completely."
+  [dir data]
+  (cpp/misc_save_in_place (str dir "/cfg") data (count data)))
 
-(defn save-atomic
-  "Atomic write-temp -> fsync -> rename. `crash-point`: 0=before temp write,
-  1=mid temp write, 2=after temp fsync before rename, 3=after atomic rename."
-  [disk new-val crash-point]
-  (cond
-    (= crash-point 0) disk
-    (= crash-point 1) (assoc disk :tmp-valid false)
-    (= crash-point 2) (assoc disk :tmp-val new-val :tmp-valid true)
-    :else (assoc disk
-                 :main-val new-val :main-valid true
-                 :tmp-val new-val :tmp-valid true)))
+(defn save-config!
+  "CRASH-SAFE REAL POSIX SAVE: writes `dir/cfg.tmp`, calls `fsync(fd)`,
+  atomically `rename`s over `dir/cfg`, and calls `fsync(dir)`."
+  [dir data]
+  (cpp/misc_save_atomic (str dir "/cfg.tmp") (str dir "/cfg") dir data (count data)))
+
+(defn mono-clock-ns
+  "Reads real POSIX `clock_gettime(CLOCK_MONOTONIC, &ts)` in nanoseconds."
+  []
+  (cpp/misc_mono_ns))
+
+(defn wall-clock-ns
+  "Reads real POSIX `clock_gettime(CLOCK_REALTIME, &ts)` in nanoseconds (can jump backward on NTP)."
+  []
+  (cpp/misc_wall_ns))
 
 ;; ---------------------------------------------------------------------------
 ;; 6c. Other fault: GC pause / stale lease overwrite without fencing token
@@ -215,7 +279,15 @@
         n-fixed (-> n0
                     (apply-charge-durable 7 30 2)
                     reboot-durable
-                    (apply-charge-durable 7 30 2))]
+                    (apply-charge-durable 7 30 2))
+        tmp-dir "/tmp/jank-misc-example"
+        _ (cpp/mkdir tmp-dir 493)
+        save-rc (save-config! tmp-dir "config-v1")
+        saved-cfg (slurp (str tmp-dir "/cfg"))
+        _ (cpp/unlink (str tmp-dir "/cfg"))
+        _ (cpp/rmdir tmp-dir)
+        t1 (mono-clock-ns)
+        t2 (mono-clock-ns)]
     (println "misc.core demo:"
              {:db-key (tuple/unpack k)
               :db-connect? (fn? db/connect)
@@ -225,5 +297,8 @@
               :sum-doubled (sum-doubled [1 2 3 4])
               :sum-positive (sum-all (positive-only xs))
               :atom-safe (deposit-and-spend-safe! 10 5 20)
+              :posix-save-rc save-rc
+              :posix-saved-cfg saved-cfg
+              :mono-nondec (<= t1 t2)
               :combo-buggy-bal (:disk-bal n-buggy)
               :combo-fixed-bal (:disk-bal n-fixed)})))
