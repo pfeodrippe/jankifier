@@ -1985,6 +1985,111 @@ namespace lean_kernel {
     }
   }
 
+  jank::runtime::object_ref cpp_raw_struct_sources() {
+    try {
+      if(g_cpp_raw.empty()) { return jstr("{}"); }
+      std::string code =
+        "typedef signed char int8_t;\n"
+        "typedef unsigned char uint8_t;\n"
+        "typedef short int16_t;\n"
+        "typedef unsigned short uint16_t;\n"
+        "typedef int int32_t;\n"
+        "typedef unsigned int uint32_t;\n"
+        "typedef long long int64_t;\n"
+        "typedef unsigned long long uint64_t;\n"
+        "typedef unsigned long size_t;\n"
+        "typedef long ssize_t;\n";
+      for(auto const &r : g_cpp_raw) {
+        code += strip_includes_for_shadow_parse(r);
+        code += "\n";
+      }
+      CXIndex idx{ clang_createIndex(0, 0) };
+      char const *args[]{ "-std=c++20", "-x", "c++" };
+      CXTranslationUnit tu{};
+      CXUnsavedFile unsaved{ "cpp_raw_input.cpp", code.c_str(), code.size() };
+      auto const err{ clang_parseTranslationUnit2(idx, "cpp_raw_input.cpp",
+                                                  args, 3, &unsaved, 1,
+                                                  CXTranslationUnit_None, &tu) };
+      if(err != CXError_Success || !tu) {
+        clang_disposeIndex(idx);
+        return jstr("{}");
+      }
+      struct src_ctx {
+        std::string const *code;
+        std::vector<std::pair<std::string, std::string>> entries;
+      };
+      src_ctx sctx{ &code, {} };
+      auto const root{ clang_getTranslationUnitCursor(tu) };
+      clang_visitChildren(root, [](CXCursor c, CXCursor, CXClientData data) {
+        auto *ctx{ static_cast<src_ctx *>(data) };
+        auto const kind{ clang_getCursorKind(c) };
+        if(kind == CXCursor_Namespace) {
+          return CXChildVisit_Recurse;
+        }
+        if((kind != CXCursor_StructDecl && kind != CXCursor_ClassDecl) ||
+           !clang_isCursorDefinition(c)) {
+          return CXChildVisit_Continue;
+        }
+        auto const loc{ clang_getCursorLocation(c) };
+        CXFile file{};
+        unsigned line{}, column{}, offset{};
+        clang_getFileLocation(loc, &file, &line, &column, &offset);
+        auto const file_name{ cxstr(clang_getFileName(file)) };
+        if(file_name.find("cpp_raw_input.cpp") == std::string::npos) {
+          return CXChildVisit_Continue;
+        }
+        auto const parent{ clang_getCursorSemanticParent(c) };
+        auto const pk{ clang_getCursorKind(parent) };
+        if(pk == CXCursor_StructDecl || pk == CXCursor_ClassDecl) {
+          return CXChildVisit_Continue;
+        }
+        auto const qname{ cpp_qualified_name(c) };
+        if(qname.empty()) { return CXChildVisit_Continue; }
+        auto const ext{ clang_getCursorExtent(c) };
+        unsigned start_off{}, end_off{};
+        CXFile sf{}, ef{};
+        unsigned sl{}, sc{}, el{}, ec{};
+        clang_getFileLocation(clang_getRangeStart(ext), &sf, &sl, &sc, &start_off);
+        clang_getFileLocation(clang_getRangeEnd(ext), &ef, &el, &ec, &end_off);
+        if(start_off < end_off && end_off <= ctx->code->size()) {
+          std::string body{ ctx->code->substr(start_off, end_off - start_off) };
+          while(!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\n' || body.back() == '\r')) {
+            body.pop_back();
+          }
+          if(!body.empty() && body.back() != ';') { body += ";"; }
+          // Wrap in enclosing namespace(s) when qualified (e.g. a::b::S)
+          std::vector<std::string> nss;
+          size_t pos = 0;
+          while(true) {
+            auto const sep{ qname.find("::", pos) };
+            if(sep == std::string::npos) { break; }
+            nss.push_back(qname.substr(pos, sep - pos));
+            pos = sep + 2;
+          }
+          std::string wrapped;
+          for(auto const &ns : nss) { wrapped += "namespace " + ns + " {\n"; }
+          wrapped += body + "\n";
+          for(size_t i = 0; i < nss.size(); ++i) { wrapped += "}\n"; }
+          ctx->entries.emplace_back(qname, std::move(wrapped));
+        }
+        return CXChildVisit_Continue;
+      }, &sctx);
+      clang_disposeTranslationUnit(tu);
+      clang_disposeIndex(idx);
+      std::string out{ "{" };
+      bool first{ true };
+      for(auto const &kv : sctx.entries) {
+        if(!first) { out += " "; }
+        first = false;
+        out += edn_string(kv.first) + " " + edn_string(kv.second);
+      }
+      out += "}";
+      return jstr(out);
+    } catch(std::exception const &) {
+      return jstr("{}");
+    }
+  }
+
   jank::runtime::object_ref mk_const(jank::runtime::object_ref name,
                                      jank::runtime::object_ref levels) {
     try {

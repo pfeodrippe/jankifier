@@ -189,12 +189,26 @@
 (l/defschema fcc-tcp-listen [[port :i32]] :i32)
 (defn fcc-tcp-accept [lfd] -1)
 (l/defschema fcc-tcp-accept [[lfd :i32]] :i32)
+(def fcc-blocking-connects (atom 0))
+(l/defschema fcc-blocking-connects [] :i32)
+(def fcc-nonblocking-dials (atom 0))
+(l/defschema fcc-nonblocking-dials [] :i32)
+
 (defn fcc-tcp-connect [host port]
+  (swap! fcc-blocking-connects inc)
   (let [fd (swap! fcc-next-fd inc)]
     (swap! fcc-open-fds inc)
     (swap! fcc-open-fd-set assoc fd true)
     fd))
 (l/defschema fcc-tcp-connect [[host :string] [port :i32]] :i32)
+
+(defn fcc-tcp-dial [host port]
+  (swap! fcc-nonblocking-dials inc)
+  (let [fd (swap! fcc-next-fd inc)]
+    (swap! fcc-open-fds inc)
+    (swap! fcc-open-fd-set assoc fd true)
+    fd))
+(l/defschema fcc-tcp-dial [[host :string] [port :i32]] :i32)
 (defn fcc-tcp-raw-send [fd data off len] (swap! fcc-sent-bytes (fn [x] (+ x len))) len)
 (l/defschema fcc-tcp-raw-send [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
 (defn fcc-tcp-wait-fd [fd mode rem] 1)
@@ -288,7 +302,7 @@
 (l/defcpp-model "raft_tcp_listen" fcc-tcp-listen)
 (l/defcpp-model "raft_tcp_accept" fcc-tcp-accept)
 (l/defcpp-model "raft_tcp_connect" fcc-tcp-connect)
-(l/defcpp-model "raft_tcp_dial" fcc-tcp-connect)
+(l/defcpp-model "raft_tcp_dial" fcc-tcp-dial)
 (l/defcpp-model "raft_tcp_dial_state" links/answers-at-once)
 (l/defcpp-model "raft_tcp_raw_send" fcc-tcp-raw-send)
 (l/defcpp-model "raft_tcp_wait_fd" fcc-tcp-wait-fd)
@@ -1005,10 +1019,56 @@
    :effects #{:try :throw :uncaught}
    :proof [l/decide-kernel]})
 
+(defn fcc-two-peer-addrs []
+  {1 ["127.0.0.1" 9601] 2 ["127.0.0.1" 9602]})
+(l/defschema fcc-two-peer-addrs [] [:map :i32 [:pair :string :i32]])
+
+(defn fcc-sample-vote-msg []
+  {:type :request-vote :from 1 :to 2 :auth nil :term 1 :candidate-id 1
+   :last-log-index 0 :last-log-term 0 :leader-id 0 :prev-log-index 0
+   :prev-log-term 0 :entries [] :leader-commit 0 :granted false :success false
+   :match-index 0 :last-included-index 0 :last-included-term 0
+   :snapshot-entry {:term 0 :index 0 :command nil :client-id 0 :request-id 0 :config []}
+   :snapshot-store {:contents nil :done {}}
+   :snapshot-config [] :seq 0 :round 0})
+(l/defschema fcc-sample-vote-msg [] FccMsg)
+
+(defn run-fcc-peer-dial! []
+  (reset! fcc-blocking-connects 0)
+  (reset! fcc-nonblocking-dials 0)
+  (let [net (assoc (transport/tcp-network {1 ["127.0.0.1" 9601]}
+                                          {:token "tok" :cert "" :key "" :ca ""
+                                           :drop-every nil :duplicate-every nil :partition nil})
+                   :addresses (fcc-two-peer-addrs))
+        sent (transport/send! net 1 2 (fcc-sample-vote-msg))]
+    (transport/close-network! net)
+    (and sent
+         (> (deref fcc-nonblocking-dials) 0)
+         (= (deref fcc-blocking-connects) 0)
+         (= (deref fcc-open-fds) 0)
+         (= (count (deref fcc-open-fd-set)) 0)
+         (= (deref fcc-double-close) 0))))
+(l/defschema run-fcc-peer-dial! [] :bool)
+
+(l/defthm fcc-real-cli-run-node-nonblocking-peer-dial
+  "PRODUCTION TRANSPORT PROOF on REAL `raft.transport/send!`:
+  Sending a peer RPC from node 1 to remote peer 2 (`127.0.0.1:9602`) on a live
+  `transport/tcp-network` dials peer 2 using ONLY non-blocking `tcp/dial!`
+  (`fcc-nonblocking-dials > 0`, `fcc-blocking-connects == 0` — never stalling up to 2 s
+  on blocking `tcp/connect!`), and `transport/close-network!` closes every socket cleanly."
+  []
+  (= (run-fcc-peer-dial!) true)
+  {:effects #{:try :throw :uncaught}
+   :proof
+   [(l/unfold run-fcc-peer-dial! transport/send!
+              tcp/post! tcp/post-bytes! tcp/flush! tcp/flush-link!)
+    (l/simp :only [l/state-loop-eval])
+    l/decide-kernel]})
+
 (l/defmutant a-node-that-connects-as-a-client
-  "The node waited up to 2 s for each peer that was down. Nothing notices yet:
-  a-peer-never-makes-a-node-wait is about raft.tcp, and here nothing counts the waits."
+  "Replacing non-blocking `tcp/dial!` with blocking `tcp/connect!` in `transport/send!`
+  causes a node to block up to 2 s per down peer — now CAUGHT by
+  `fcc-real-cli-run-node-nonblocking-peer-dial` (`fcc-blocking-connects == 0`)."
   transport/send!
   {(tcp/dial! host port) (tcp/connect! host port)}
-  {:noticed-by [fcc-real-cli-run-node-full-prod-safety]
-   :expect :missed})
+  {:noticed-by [fcc-real-cli-run-node-nonblocking-peer-dial]})

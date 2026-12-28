@@ -1,0 +1,503 @@
+(ns jank2lean.bin-verify
+  "Generic built-in live binary, Mach-O64, ELF64, LLVM `.ll`, and `cpp/raw`
+  compilation verifier for ANY jank project using `jank2lean`.
+
+  Zero hardcoded project paths, zero Python, zero regex scraping of `.jank`
+  source files:
+  - Extracts real `cpp/raw` struct definitions directly from `jank2lean`'s own
+    live `libclang` AST capture (`jank2lean.host/raw-struct-sources`).
+  - Parses Mach-O 64-bit (`0xFEEDFACF`, ARM64 `__TEXT,__text`) and ELF 64-bit
+    (`0x7F E L F`, `.shstrtab` + `.text`) container headers and sections in
+    pure jank using ranged reads (fast even on multi-MB AOT binaries).
+  - Parses live `clang++ -std=c++20 -O2 -S -emit-llvm` `.ll` SSA bodies into
+    `jank2lean.bin-ingest` `LlStmt` sequences.
+  - Feeds live compiled `.o` machine-code bytes and `.ll` IR directly through
+    `jank2lean.bin-ingest`'s Lean-proved pure-jank decoders and differential
+    execution against user-supplied reference specs.
+
+  Public API:
+  - `(raw-struct-sources)` / `(lookup-struct-source cpp-name)`
+  - `(parse-macho64 path)` / `(parse-macho64 path opts)`
+  - `(parse-elf64 path)` / `(parse-elf64 path opts)`
+  - `(parse-ll-fn ll-text fn-name)`
+  - `(verify-aot-binary! opts)`
+  - `(verify-cpp-kernel! opts)`
+  - `(verify-cpp-struct-compiled! opts)`"
+  (:require [clojure.string :as str]
+            [jank2lean.host :as host]
+            [jank2lean.bin-ingest :as bi]
+            [jank2lean.llvm-ir :as llvm]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Little-endian unsigned integer & C-string readers over byte vectors
+;; ---------------------------------------------------------------------------
+
+(defn u16-le [bs off]
+  (+' (nth bs off)
+      (*' (nth bs (+' off 1)) 256)))
+
+(defn u32-le [bs off]
+  (+' (nth bs off)
+      (*' (nth bs (+' off 1)) 256)
+      (*' (nth bs (+' off 2)) 65536)
+      (*' (nth bs (+' off 3)) 16777216)))
+
+(defn u64-le [bs off]
+  (+' (u32-le bs off)
+      (*' (u32-le bs (+' off 4)) 4294967296)))
+
+(defn cstr-at [bs off max-len]
+  (let [limit (min (count bs) (+' off max-len))]
+    (loop [i off
+           chars []]
+      (if (>= i limit)
+        (apply str chars)
+        (let [b (nth bs i)]
+          (if (= b 0)
+            (apply str chars)
+            (recur (inc i) (conj chars (char b)))))))))
+
+(defn- shell-quote [s]
+  (str "'" (str/replace s "'" "'\\''") "'"))
+
+(defn- run-checked! [cmd context]
+  (let [{:keys [exit out]} (host/exec-command (str cmd " 2>&1"))]
+    (when-not (= exit 0)
+      (throw (ex-info (str "jank2lean.bin-verify: command failed (exit " exit "): " context)
+                      {:cmd cmd :exit exit :out out :context context})))
+    out))
+
+;; ---------------------------------------------------------------------------
+;; 2. Pure-jank Mach-O 64-bit & ELF 64-bit binary container parsers
+;; ---------------------------------------------------------------------------
+
+(def ^:const MACHO64-MAGIC 4277009103)     ;; 0xFEEDFACF
+(def ^:const CPU-TYPE-ARM64 16777228)      ;; 0x0100000C
+(def ^:const LC-SEGMENT-64 25)             ;; 0x19
+(def ^:const EM-X86-64 62)
+(def ^:const EM-AARCH64 183)
+
+(defn parse-macho64
+  "Parse a 64-bit little-endian Mach-O file header, walk `LC_SEGMENT_64` load
+  commands, and extract `(__TEXT,__text)` metadata (and raw bytes when
+  `:read-text?` is true, or by default when section size <= 65536 B)."
+  ([path] (parse-macho64 path {}))
+  ([path opts]
+   (let [sz (host/file-size path)]
+     (when (< sz 32)
+       (throw (ex-info (str "Mach-O64 file missing or too small: " path)
+                       {:path path :size sz})))
+     (let [hdr (host/read-bytes-range path 0 32)
+           magic (u32-le hdr 0)
+           cputype (u32-le hdr 4)
+           ncmds (u32-le hdr 16)
+           sizeofcmds (u32-le hdr 20)
+           exp-cpu (get opts :expected-cputype CPU-TYPE-ARM64)]
+       (when-not (= magic MACHO64-MAGIC)
+         (throw (ex-info (str "Bad Mach-O64 magic in " path)
+                         {:path path :magic magic :expected MACHO64-MAGIC})))
+       (when (and exp-cpu (not= cputype exp-cpu))
+         (throw (ex-info (str "Unexpected Mach-O64 cputype in " path)
+                         {:path path :cputype cputype :expected exp-cpu})))
+       (let [cmds (host/read-bytes-range path 32 sizeofcmds)
+             found
+             (loop [idx 0
+                    off 0
+                    first-seg nil
+                    text-info nil]
+               (if (or (>= idx ncmds) (>= off (count cmds)))
+                 {:first-seg first-seg :text text-info}
+                 (let [cmd (u32-le cmds off)
+                       cmdsize (u32-le cmds (+' off 4))
+                       first-seg' (if (and (nil? first-seg) (= cmd LC-SEGMENT-64)) cmd first-seg)
+                       text-info'
+                       (if (and (= cmd LC-SEGMENT-64) (nil? text-info))
+                         (let [nsects (u32-le cmds (+' off 64))]
+                           (loop [s 0
+                                  soff (+' off 72)]
+                             (if (>= s nsects)
+                               nil
+                               (let [sectname (cstr-at cmds soff 16)
+                                     segname (cstr-at cmds (+' soff 16) 16)
+                                     sec-size (u64-le cmds (+' soff 40))
+                                     sec-foff (u32-le cmds (+' soff 48))]
+                                 (if (and (= sectname "__text") (= segname "__TEXT"))
+                                   {:text-off sec-foff :text-sz sec-size}
+                                   (recur (inc s) (+' soff 80)))))))
+                         text-info)]
+                   (recur (inc idx) (+' off cmdsize) first-seg' text-info'))))]
+         (when-not (and (:text found) (> (:text-sz (:text found)) 0))
+           (throw (ex-info (str "Missing non-empty __TEXT,__text section in " path)
+                           {:path path :found found})))
+         (let [{:keys [text-off text-sz]} (:text found)
+               read-text? (if (contains? opts :read-text?)
+                            (:read-text? opts)
+                            (<= text-sz 65536))
+               text-bytes (if read-text?
+                            (host/read-bytes-range path text-off text-sz)
+                            [])]
+           {:hdr (subvec hdr 0 8)
+            :seg-cmd (:first-seg found)
+            :text-off text-off
+            :text-sz text-sz
+            :text-bytes text-bytes}))))))
+
+(defn parse-elf64
+  "Parse a 64-bit little-endian ELF header, section header table, and `.shstrtab`,
+  extracting `.text` metadata (and raw bytes when `:read-text?` is true, or by
+  default when `.text` size <= 65536 B)."
+  ([path] (parse-elf64 path {}))
+  ([path opts]
+   (let [sz (host/file-size path)]
+     (when (< sz 64)
+       (throw (ex-info (str "ELF64 file missing or too small: " path)
+                       {:path path :size sz})))
+     (let [hdr (host/read-bytes-range path 0 64)
+           ident4 (subvec hdr 0 4)
+           ei-class (nth hdr 4)
+           ei-data (nth hdr 5)
+           e-machine (u16-le hdr 18)
+           e-shoff (u64-le hdr 40)
+           e-shentsize (u16-le hdr 58)
+           e-shnum (u16-le hdr 60)
+           e-shstrndx (u16-le hdr 62)
+           exp-machine (:expected-machine opts)]
+       (when-not (and (= ident4 [127 69 76 70]) (= ei-class 2) (= ei-data 1))
+         (throw (ex-info (str "Not a 64-bit LSB ELF file: " path)
+                         {:path path :ident (subvec hdr 0 6)})))
+       (when (and exp-machine (not= e-machine exp-machine))
+         (throw (ex-info (str "Unexpected ELF64 e_machine in " path)
+                         {:path path :e-machine e-machine :expected exp-machine})))
+       (let [sht-len (*' e-shnum e-shentsize)
+             sht (host/read-bytes-range path e-shoff sht-len)
+             str-sh-off (*' e-shstrndx e-shentsize)
+             str-off (u64-le sht (+' str-sh-off 24))
+             str-sz (u64-le sht (+' str-sh-off 32))
+             shstrtab (host/read-bytes-range path str-off str-sz)
+             found
+             (loop [i 0]
+               (if (>= i e-shnum)
+                 nil
+                 (let [sh-off (*' i e-shentsize)
+                       sh-name (u32-le sht sh-off)
+                       sh-type (u32-le sht (+' sh-off 4))
+                       sh-flags (u64-le sht (+' sh-off 8))
+                       foff (u64-le sht (+' sh-off 24))
+                       fsize (u64-le sht (+' sh-off 32))
+                       sname (cstr-at shstrtab sh-name (- (count shstrtab) sh-name))]
+                   (if (= sname ".text")
+                     {:sh-type sh-type :sh-flags sh-flags :text-off foff :text-sz fsize}
+                     (recur (inc i))))))]
+         (when-not (and found (> (:text-sz found) 0))
+           (throw (ex-info (str "Missing non-empty .text section in " path)
+                           {:path path :found found})))
+         (let [{:keys [sh-type sh-flags text-off text-sz]} found
+               read-text? (if (contains? opts :read-text?)
+                            (:read-text? opts)
+                            (<= text-sz 65536))
+               text-bytes (if read-text?
+                            (host/read-bytes-range path text-off text-sz)
+                            [])]
+           {:ident (subvec hdr 0 6)
+            :e-machine e-machine
+            :sh-type sh-type
+            :sh-flags sh-flags
+            :text-off text-off
+            :text-sz text-sz
+            :text-bytes text-bytes}))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Pure-jank LLVM `.ll` IR SSA parser -> `jank2lean.bin-ingest/LlStmt`
+;; ---------------------------------------------------------------------------
+
+(defn- parse-u32-tok [tok]
+  (let [v (read-string tok)]
+    (mod (+' (mod v 4294967296) 4294967296) 4294967296)))
+
+(defn- init-ll-regs [sig-line]
+  ;; Count SSA arguments inside `define ... @fn(type %0, type %1, ...)`
+  (let [lpar (str/index-of sig-line "(")
+        rpar (str/index-of sig-line ")")]
+    (if (and lpar rpar (< (inc lpar) rpar))
+      (let [params (str/split (subs sig-line (inc lpar) rpar) #",")
+            n (count (remove str/blank? params))]
+        (into {} (map (fn [i] [(str "%" i) i]) (range n))))
+      {"%0" 0})))
+
+(defn parse-ll-fn
+  "Parse the LLVM IR SSA body of `@<fn-name>` from `clang++ -S -emit-llvm` text
+  into a vector of `jank2lean.bin-ingest` `LlStmt` values."
+  [ll-text fn-name]
+  (let [target (str "@" fn-name "(")
+        lines (str/split-lines ll-text)]
+    (loop [ls lines
+           in-fn false
+           regs {}
+           next-id 0
+           ops []]
+      (if (empty? ls)
+        (if (seq ops)
+          ops
+          (throw (ex-info (str "Function @" fn-name " not found in LLVM .ll output")
+                          {:fn-name fn-name})))
+        (let [s (str/trim (first ls))
+              more (rest ls)]
+          (cond
+            (and (not in-fn) (str/starts-with? s "define ") (str/includes? s target))
+            (let [r0 (init-ll-regs s)]
+              (recur more true r0 (count r0) []))
+
+            (and in-fn (= s "}"))
+            ops
+
+            (or (not in-fn) (empty? s) (str/ends-with? s ":"))
+            (recur more in-fn regs next-id ops)
+
+            :else
+            (let [m-lshr (re-matches #"(%\d+)\s*=\s*lshr\s+i32\s+(%\d+),\s*(-?\d+).*" s)
+                  m-add  (re-matches #"(%\d+)\s*=\s*add(?:\s+nuw|\s+nsw)*\s+i32\s+(%\d+),\s*(-?\d+).*" s)
+                  m-and  (re-matches #"(%\d+)\s*=\s*and\s+i32\s+(%\d+),\s*(-?\d+).*" s)
+                  m-icmp (re-matches #"(%\d+)\s*=\s*icmp\s+eq\s+i32\s+(%\d+),\s*(-?\d+).*" s)
+                  m-sel  (re-matches #"(%\d+)\s*=\s*select\s+i1\s+(%\d+),\s*i32\s*(-?\d+),\s*i32\s*(-?\d+).*" s)
+                  m-xor  (re-matches #"(%\d+)\s*=\s*xor\s+i32\s+(%\d+),\s*(%\d+).*" s)
+                  m-ret  (re-matches #"ret\s+i32\s+(%\d+).*" s)]
+              (cond
+                m-lshr
+                (recur more true (assoc regs (nth m-lshr 1) next-id) (inc next-id)
+                       (conj ops (bi/ll-lshr-imm (get regs (nth m-lshr 2)) (parse-u32-tok (nth m-lshr 3)))))
+
+                m-add
+                (recur more true (assoc regs (nth m-add 1) next-id) (inc next-id)
+                       (conj ops (bi/ll-add-nuw-imm (get regs (nth m-add 2)) (parse-u32-tok (nth m-add 3)))))
+
+                m-and
+                (recur more true (assoc regs (nth m-and 1) next-id) (inc next-id)
+                       (conj ops (bi/ll-and-imm (get regs (nth m-and 2)) (parse-u32-tok (nth m-and 3)))))
+
+                m-icmp
+                (recur more true (assoc regs (nth m-icmp 1) next-id) (inc next-id)
+                       (conj ops (bi/ll-icmp-eq-imm (get regs (nth m-icmp 2)) (parse-u32-tok (nth m-icmp 3)))))
+
+                m-sel
+                (recur more true (assoc regs (nth m-sel 1) next-id) (inc next-id)
+                       (conj ops (bi/ll-select-imm (get regs (nth m-sel 2))
+                                                   (parse-u32-tok (nth m-sel 3))
+                                                   (parse-u32-tok (nth m-sel 4)))))
+
+                m-xor
+                (let [a (get regs (nth m-xor 2))
+                      b (get regs (nth m-xor 3))
+                      lo (min a b)
+                      hi (max a b)]
+                  (recur more true (assoc regs (nth m-xor 1) next-id) (inc next-id)
+                         (conj ops (bi/ll-xor-rr lo hi))))
+
+                m-ret
+                (recur more true regs next-id
+                       (conj ops (bi/ll-ret (get regs (nth m-ret 1)))))
+
+                :else
+                (throw (ex-info (str "Unsupported live .ll instruction in @" fn-name ": " s)
+                                {:fn-name fn-name :line s}))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Live `cpp/raw` struct registry (directly via libclang cursor extents)
+;; ---------------------------------------------------------------------------
+
+(def freestanding-stdint-header
+  "typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+typedef unsigned long size_t;
+typedef long ssize_t;
+")
+
+(defn raw-struct-sources
+  "Return `{qualified-cpp-name freestanding-cpp-source}` for every struct/class
+  captured by `jank2lean` from loaded `cpp/raw` blocks (extracted via libclang)."
+  []
+  (read-string (host/raw-struct-sources)))
+
+(defn lookup-struct-source
+  "Look up the verbatim freestanding C++ source of `cpp-name` (e.g. \"ns::MyStruct\")
+  from `jank2lean`'s live libclang capture. Throws if not loaded."
+  [cpp-name]
+  (let [srcs (raw-struct-sources)
+        s (get srcs cpp-name)]
+    (when-not s
+      (throw (ex-info (str "C++ struct not found in live libclang capture: " cpp-name)
+                      {:struct cpp-name :available (vec (sort (keys srcs)))})))
+    s))
+
+;; ---------------------------------------------------------------------------
+;; 5. Public Generic Verifiers
+;; ---------------------------------------------------------------------------
+
+(defn verify-aot-binary!
+  "Verify a real compiled AOT binary (`:macho64`, `:elf64-a64`, or `:elf64-x64`):
+  validates container magic/architecture, non-empty executable `.text` section,
+  and (when `:symbols` is non-empty) confirms every expected symbol fragment is
+  exported by `nm`."
+  [{:keys [path format symbols]}]
+  (let [info (case format
+               :macho64   (parse-macho64 path {:read-text? false})
+               :elf64-a64 (parse-elf64 path {:expected-machine EM-AARCH64 :read-text? false})
+               :elf64-x64 (parse-elf64 path {:expected-machine EM-X86-64 :read-text? false})
+               (throw (ex-info (str "Unsupported AOT format: " format) {:format format})))]
+    (when (seq symbols)
+      (let [nm-out (run-checked! (str "nm " (shell-quote path)) (str "nm " path))]
+        (doseq [sym symbols]
+          (when-not (str/includes? nm-out sym)
+            (throw (ex-info (str "Missing expected symbol in " path ": " sym)
+                            {:path path :symbol sym}))))))
+    {:ok true
+     :path path
+     :format format
+     :text-len (:text-sz info)
+     :symbols-verified (count symbols)}))
+
+(defn verify-cpp-kernel!
+  "Compile a C++20 kernel live via `clang++ -O2` to the requested `:targets`
+  (subset of `#{:macho-a64 :elf-x64 :llvm-ll}`), parse the live Mach-O64 /
+  ELF64 / LLVM `.ll` artifacts in pure jank, feed them through
+  `jank2lean.bin-ingest`'s Lean-proved decoders, check optional `:expected`
+  byte/op vectors, and run differential execution across `:cases` vs `:spec`.
+
+  Options:
+  - `:name`        Kernel label for reporting/filenames.
+  - `:struct`      Optional qualified C++ struct name pulled live via libclang.
+  - `:wrapper-cpp` Optional C++ wrapper appended after `:struct` source.
+  - `:cpp`         Standalone C++ source (when `:struct` is omitted).
+  - `:fn-name`     `extern \"C\"` function name inside the C++ source.
+  - `:n-args`      Number of u32 arguments (1..4, default 1).
+  - `:targets`     Vector of targets, e.g. `[:macho-a64 :elf-x64 :llvm-ll]`.
+  - `:cases`       Vector of input tuples (or scalars when `:n-args` = 1).
+  - `:spec`        Reference jank fn `(fn [& args] expected-u32)`.
+  - `:expected`    Optional map `{:a64 [...] :x64 [...] :ll [...]}` to assert exact
+                   equality against Lean-proved byte/op constants."
+  [{:keys [name struct wrapper-cpp cpp fn-name n-args targets cases spec expected]
+    :or {n-args 1 targets [:macho-a64 :elf-x64 :llvm-ll]}}]
+  (let [tmp (host/make-temp-dir "jank2lean-bv")
+        tset (set targets)
+        src-code (str freestanding-stdint-header "\n"
+                      (when struct (str (lookup-struct-source struct) "\n"))
+                      (or wrapper-cpp "")
+                      (or cpp ""))
+        src-path (str tmp "/" name ".cpp")]
+    (try
+      (host/write-text-file src-path src-code)
+      (let [norm-cases (mapv (fn [c] (if (vector? c) c [c])) cases)
+            call-a64 (fn [bytes args]
+                       (let [a0 (nth args 0 0) a1 (nth args 1 0)
+                             a2 (nth args 2 0) a3 (nth args 3 0)]
+                         (:w0 (bi/a64-exec-bytes bytes a0 a1 a2 a3))))
+            call-x64 (fn [bytes args]
+                       (let [a0 (nth args 0 0) a1 (nth args 1 0)
+                             a2 (nth args 2 0) a3 (nth args 3 0)]
+                         (:eax (bi/x64-exec-bytes bytes a0 a1 a2 a3))))
+            res (atom {:ok true :name name})]
+        ;; 1. Live Mach-O64 ARM64
+        (when (contains? tset :macho-a64)
+          (let [o-a64 (str tmp "/" name ".a64.o")]
+            (run-checked! (str "clang++ -std=c++20 -O2 -c " (shell-quote src-path) " -o " (shell-quote o-a64))
+                          (str "clang++ Mach-O64 ARM64 " name))
+            (let [img (parse-macho64 o-a64 {:read-text? true})
+                  text (bi/macho64-extract-text img)]
+              (when-not (bi/macho64-header-ok? img)
+                (throw (ex-info (str "Lean-proved macho64-header-ok? rejected " name) {:img img})))
+              (when-let [exp (:a64 expected)]
+                (when-not (= text exp)
+                  (throw (ex-info (str "Live ARM64 bytes differ from Lean-proved expected bytes for " name)
+                                  {:name name :live text :expected exp}))))
+              (doseq [args norm-cases]
+                (let [got (call-a64 text args)
+                      want (apply spec args)]
+                  (when-not (= got want)
+                    (throw (ex-info (str "ARM64 differential mismatch for " name)
+                                    {:name name :args args :got got :want want})))))
+              (swap! res assoc :a64-bytes (count text)))))
+
+        ;; 2. Live ELF64 x86-64
+        (when (contains? tset :elf-x64)
+          (let [o-x64 (str tmp "/" name ".x64.o")]
+            (run-checked! (str "clang++ -std=c++20 -O2 -target x86_64-unknown-linux-elf -c "
+                               (shell-quote src-path) " -o " (shell-quote o-x64))
+                          (str "clang++ ELF64 x86-64 " name))
+            (let [img (parse-elf64 o-x64 {:expected-machine EM-X86-64 :read-text? true})
+                  text (bi/elf64-extract-text img)]
+              (when-not (bi/elf64-header-ok? img)
+                (throw (ex-info (str "Lean-proved elf64-header-ok? rejected " name) {:img img})))
+              (when-let [exp (:x64 expected)]
+                (when-not (= text exp)
+                  (throw (ex-info (str "Live x86-64 bytes differ from Lean-proved expected bytes for " name)
+                                  {:name name :live text :expected exp}))))
+              (doseq [args norm-cases]
+                (let [got (call-x64 text args)
+                      want (apply spec args)]
+                  (when-not (= got want)
+                    (throw (ex-info (str "x86-64 differential mismatch for " name)
+                                    {:name name :args args :got got :want want})))))
+              (swap! res assoc :x64-bytes (count text)))))
+
+        ;; 3. Live LLVM `.ll` IR
+        (when (contains? tset :llvm-ll)
+          (let [ll-path (str tmp "/" name ".ll")]
+            (run-checked! (str "clang++ -std=c++20 -O2 -S -emit-llvm "
+                               (shell-quote src-path) " -o " (shell-quote ll-path))
+                          (str "clang++ LLVM .ll " name))
+            (let [ll-ops (parse-ll-fn (host/read-text-file ll-path) fn-name)
+                  compiled (bi/compile-ll-ops n-args ll-ops)]
+              (when-let [exp (:ll expected)]
+                (when-not (= ll-ops exp)
+                  (throw (ex-info (str "Live LLVM .ll ops differ from Lean-proved expected ops for " name)
+                                  {:name name :live ll-ops :expected exp}))))
+              (doseq [args norm-cases]
+                (let [got (llvm/llvm-run compiled (mapv llvm/lv-i32 args))
+                      want (llvm/lv-i32 (apply spec args))]
+                  (when-not (= got want)
+                    (throw (ex-info (str "LLVM .ll differential mismatch for " name)
+                                    {:name name :args args :got got :want want})))))
+              (swap! res assoc :ll-ops (count ll-ops)))))
+
+        @res)
+      (finally
+        (host/remove-path-all tmp)))))
+
+(defn verify-cpp-struct-compiled!
+  "Verify ANY `cpp/raw` struct pulled live from `jank2lean`'s libclang capture:
+  1. Compiles the live struct + `:driver-cpp` with `clang++ -std=c++20 -O2` to a
+     Mach-O64 ARM64 object file (`.o`) and validates its Mach-O64 header and
+     non-empty `__TEXT,__text` machine-code section.
+  2. Compiles & runs a native `-O2` executable running `:driver-cpp` assertions,
+     verifying exit code `0`."
+  [{:keys [struct driver-cpp extra-cpp]}]
+  (let [tmp (host/make-temp-dir "jank2lean-struct")
+        safe-name (str/replace struct #"::" "_")
+        src-path (str tmp "/" safe-name ".cpp")
+        obj-path (str tmp "/" safe-name ".o")
+        exe-path (str tmp "/" safe-name ".bin")
+        struct-src (lookup-struct-source struct)
+        full-src (str "#include <cstdint>\n#include <cstddef>\n"
+                      struct-src "\n"
+                      (or extra-cpp "") "\n"
+                      driver-cpp "\n")]
+    (try
+      (host/write-text-file src-path full-src)
+      (run-checked! (str "clang++ -std=c++20 -O2 -c " (shell-quote src-path) " -o " (shell-quote obj-path))
+                    (str "clang++ -c " struct))
+      (let [img (parse-macho64 obj-path {:read-text? true})]
+        (when-not (bi/macho64-header-ok? img)
+          (throw (ex-info (str "Mach-O64 header rejected for " struct) {:struct struct :img img})))
+        (run-checked! (str "clang++ -std=c++20 -O2 " (shell-quote src-path) " -o " (shell-quote exe-path))
+                      (str "clang++ link " struct))
+        (run-checked! (shell-quote exe-path) (str "run native test " struct))
+        {:ok true
+         :struct struct
+         :text-bytes (count (:text-bytes img))})
+      (finally
+        (host/remove-path-all tmp)))))

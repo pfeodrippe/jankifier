@@ -4,15 +4,21 @@
 
 #include <jank_kernel.hpp>
 #include <jank/runtime/context.hpp>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_vector.hpp>
 #include <jank/util/environment.hpp>
 
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
 
 namespace jank2lean::host
 {
@@ -95,5 +101,122 @@ namespace jank2lean::host
       jank::runtime::__rt_ctx->module_loader.add_path(
         std::filesystem::path{ modules }.parent_path().string());
     }
+  }
+
+  inline int64_t file_size(std::string const &path)
+  {
+    std::error_code ec;
+    auto const sz{ std::filesystem::file_size(path, ec) };
+    if(ec) { return -1; }
+    return static_cast<int64_t>(sz);
+  }
+
+  inline jank::runtime::object_ref
+  read_bytes_range(std::string const &path, int64_t const offset, int64_t const length)
+  {
+    std::ifstream in(path, std::ios::binary);
+    if(!in)
+    {
+      throw std::runtime_error{ "jank2lean.host: can't open binary file: " + path };
+    }
+    if(offset > 0)
+    {
+      in.seekg(offset, std::ios::beg);
+    }
+    std::vector<unsigned char> buf(length > 0 ? static_cast<size_t>(length) : 0);
+    if(length > 0)
+    {
+      in.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(length));
+      buf.resize(static_cast<size_t>(in.gcount()));
+    }
+    auto vec{ jank::runtime::make_box<jank::runtime::obj::persistent_vector>() };
+    for(unsigned char const b : buf)
+    {
+      vec = vec->conj(jank::runtime::make_box(static_cast<jank::i64>(b)));
+    }
+    return vec;
+  }
+
+  inline std::string read_text_file(std::string const &path)
+  {
+    std::ifstream in(path, std::ios::binary);
+    if(!in)
+    {
+      throw std::runtime_error{ "jank2lean.host: can't open text file: " + path };
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  }
+
+  inline bool write_text_file(std::string const &path, std::string const &text)
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if(!out)
+    {
+      throw std::runtime_error{ "jank2lean.host: can't write text file: " + path };
+    }
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(out);
+  }
+
+  inline std::string make_temp_dir(std::string const &prefix)
+  {
+    std::string tmpl{ "/tmp/" + prefix + "-XXXXXX" };
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if(!mkdtemp(buf.data()))
+    {
+      throw std::runtime_error{ "jank2lean.host: mkdtemp failed for prefix: " + prefix };
+    }
+    return std::string{ buf.data() };
+  }
+
+  inline bool remove_path_all(std::string const &path)
+  {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    return !ec;
+  }
+
+  inline std::string edn_escape(std::string const &s)
+  {
+    std::string out{ "\"" };
+    out.reserve(s.size() + 8);
+    for(unsigned char const c : s)
+    {
+      switch(c)
+      {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+          if(c >= 32 && c < 127) { out += static_cast<char>(c); }
+          else { out += ' '; }
+          break;
+      }
+    }
+    out += "\"";
+    return out;
+  }
+
+  inline std::string exec_command(std::string const &cmd)
+  {
+    auto const pipe{ popen(cmd.c_str(), "r") };
+    if(!pipe)
+    {
+      throw std::runtime_error{ "jank2lean.host: popen failed: " + cmd };
+    }
+    std::string out;
+    char chunk[4096];
+    while(auto const n{ std::fread(chunk, 1, sizeof(chunk), pipe) })
+    {
+      out.append(chunk, n);
+    }
+    int const status{ pclose(pipe) };
+    int const code{ WIFEXITED(status) ? WEXITSTATUS(status) : -1 };
+    return "{:exit " + std::to_string(code) + " :out " + edn_escape(out) + "}";
   }
 }

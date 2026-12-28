@@ -153,6 +153,105 @@ namespace jank_cpp {
   inline PersistentVectorRadixKernel make_pvec_kernel() {
     return PersistentVectorRadixKernel{5};
   }
+
+  // Phase J.3: Mirrors immer/detail/hamts/bits.hpp (32-branch HAMT bitmap/popcount/sparse index).
+  struct HamtBitmapKernel {
+    int32_t bits;
+
+    int32_t branches() const { return 32; }
+    int32_t mask() const { return 31; }
+
+    int64_t hash_chunk(int64_t h, int32_t level) const {
+      if (level == 0) return h & 31;
+      if (level == 1) return (h >> 5) & 31;
+      if (level == 2) return (h >> 10) & 31;
+      if (level == 3) return (h >> 15) & 31;
+      if (level == 4) return (h >> 20) & 31;
+      return (h >> 25) & 31;
+    }
+
+    int64_t bit_at(int64_t byte_val, int32_t pos) const {
+      if (pos == 0) return byte_val & 1;
+      if (pos == 1) return (byte_val >> 1) & 1;
+      if (pos == 2) return (byte_val >> 2) & 1;
+      if (pos == 3) return (byte_val >> 3) & 1;
+      if (pos == 4) return (byte_val >> 4) & 1;
+      if (pos == 5) return (byte_val >> 5) & 1;
+      if (pos == 6) return (byte_val >> 6) & 1;
+      return (byte_val >> 7) & 1;
+    }
+
+    int64_t popcount_8(int64_t byte_val) const {
+      int64_t c = 0;
+      for (int i = 0; i < 8; ++i) {
+        c = c + ((byte_val >> i) & 1);
+      }
+      return c;
+    }
+
+    int64_t sparse_idx_8(int64_t byte_val, int32_t pos) const {
+      int64_t c = 0;
+      for (int i = 0; i < 8; ++i) {
+        if (i < pos) {
+          c = c + ((byte_val >> i) & 1);
+        }
+      }
+      return c;
+    }
+
+    int64_t popcount_32(int64_t b0, int64_t b1, int64_t b2, int64_t b3) const {
+      return popcount_8(b0) + popcount_8(b1) + popcount_8(b2) + popcount_8(b3);
+    }
+
+    int64_t bit_at_32(int64_t b0, int64_t b1, int64_t b2, int64_t b3, int32_t slot) const {
+      if (slot < 8) return bit_at(b0, slot);
+      if (slot < 16) return bit_at(b1, slot - 8);
+      if (slot < 24) return bit_at(b2, slot - 16);
+      return bit_at(b3, slot - 24);
+    }
+
+    int64_t sparse_idx_32(int64_t b0, int64_t b1, int64_t b2, int64_t b3, int32_t slot) const {
+      if (slot < 8) return sparse_idx_8(b0, slot);
+      if (slot < 16) return popcount_8(b0) + sparse_idx_8(b1, slot - 8);
+      if (slot < 24) return popcount_8(b0) + popcount_8(b1) + sparse_idx_8(b2, slot - 16);
+      return popcount_8(b0) + popcount_8(b1) + popcount_8(b2) + sparse_idx_8(b3, slot - 24);
+    }
+  };
+
+  // Phase J.3: Mirrors jank/runtime/obj/persistent_string.hpp substring & nth bounds.
+  struct PersistentStringBoundsKernel {
+    int32_t tag;
+
+    bool can_nth(int64_t len, int64_t idx) const {
+      return len >= 0 && idx >= 0 && idx < len;
+    }
+
+    bool can_substring(int64_t len, int64_t start, int64_t end) const {
+      return len >= 0 && start >= 0 && start <= end && end <= len;
+    }
+
+    int64_t substring_len(int64_t len, int64_t start, int64_t end) const {
+      if (len >= 0 && start >= 0 && start <= end && end <= len) {
+        return end - start;
+      }
+      return 0;
+    }
+  };
+
+  // Phase J.3: Mirrors jank::runtime::get_in nested path lookup & nil short-circuiting.
+  struct RuntimeGetInStep {
+    int32_t tag;
+
+    int64_t get_in_2(bool has_outer, bool outer_is_map, bool has_inner,
+                     int64_t leaf_val, int64_t not_found) const {
+      if (!has_outer || !outer_is_map || !has_inner) return not_found;
+      return leaf_val;
+    }
+  };
+
+  inline HamtBitmapKernel make_hamt_kernel() { return HamtBitmapKernel{5}; }
+  inline PersistentStringBoundsKernel make_pstr_kernel() { return PersistentStringBoundsKernel{0}; }
+  inline RuntimeGetInStep make_get_in_kernel() { return RuntimeGetInStep{0}; }
 }")
 
 ;; ---------------------------------------------------------------------------
@@ -501,6 +600,228 @@ namespace jank_cpp {
    :proof [(l/simp [m-pv-bad-mask]) l/omega]})
 
 ;; ---------------------------------------------------------------------------
+;; 4b. Phase J.3: HAMT Bitmap/Popcount, PersistentString Bounds, & `get_in`
+;; ---------------------------------------------------------------------------
+
+(defn cpp-hamt-chunk [^(:* cpp/jank_cpp.HamtBitmapKernel) h hash level]
+  (.hash_chunk h hash level))
+(l/defschema cpp-hamt-chunk
+  [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [hash :i64] [level :i32]] :i64)
+
+(defn cpp-hamt-pop8 [^(:* cpp/jank_cpp.HamtBitmapKernel) h b]
+  (.popcount_8 h b))
+(l/defschema cpp-hamt-pop8
+  [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [b :i64]] :i64)
+
+(defn cpp-hamt-bit8 [^(:* cpp/jank_cpp.HamtBitmapKernel) h b pos]
+  (.bit_at h b pos))
+(l/defschema cpp-hamt-bit8
+  [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [b :i64] [pos :i32]] :i64)
+
+(defn cpp-hamt-sidx8 [^(:* cpp/jank_cpp.HamtBitmapKernel) h b pos]
+  (.sparse_idx_8 h b pos))
+(l/defschema cpp-hamt-sidx8
+  [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [b :i64] [pos :i32]] :i64)
+
+(defn cpp-hamt-pop32 [^(:* cpp/jank_cpp.HamtBitmapKernel) h b0 b1 b2 b3]
+  (.popcount_32 h b0 b1 b2 b3))
+(l/defschema cpp-hamt-pop32
+  [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [b0 :i64] [b1 :i64] [b2 :i64] [b3 :i64]] :i64)
+
+(defn cpp-hamt-bit32 [^(:* cpp/jank_cpp.HamtBitmapKernel) h b0 b1 b2 b3 slot]
+  (.bit_at_32 h b0 b1 b2 b3 slot))
+(l/defschema cpp-hamt-bit32
+  [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [b0 :i64] [b1 :i64] [b2 :i64] [b3 :i64] [slot :i32]] :i64)
+
+(defn cpp-hamt-sidx32 [^(:* cpp/jank_cpp.HamtBitmapKernel) h b0 b1 b2 b3 slot]
+  (.sparse_idx_32 h b0 b1 b2 b3 slot))
+(l/defschema cpp-hamt-sidx32
+  [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [b0 :i64] [b1 :i64] [b2 :i64] [b3 :i64] [slot :i32]] :i64)
+
+(defn cpp-pstr-can-nth [^(:* cpp/jank_cpp.PersistentStringBoundsKernel) s len idx]
+  (.can_nth s len idx))
+(l/defschema cpp-pstr-can-nth
+  [[s [:* cpp/jank_cpp.PersistentStringBoundsKernel]] [len :i64] [idx :i64]] :bool)
+
+(defn cpp-pstr-can-sub [^(:* cpp/jank_cpp.PersistentStringBoundsKernel) s len start end]
+  (.can_substring s len start end))
+(l/defschema cpp-pstr-can-sub
+  [[s [:* cpp/jank_cpp.PersistentStringBoundsKernel]] [len :i64] [start :i64] [end :i64]] :bool)
+
+(defn cpp-pstr-sub-len [^(:* cpp/jank_cpp.PersistentStringBoundsKernel) s len start end]
+  (.substring_len s len start end))
+(l/defschema cpp-pstr-sub-len
+  [[s [:* cpp/jank_cpp.PersistentStringBoundsKernel]] [len :i64] [start :i64] [end :i64]] :i64)
+
+(defn cpp-get-in-2 [^(:* cpp/jank_cpp.RuntimeGetInStep) g has-o o-map has-i val nf]
+  (.get_in_2 g has-o o-map has-i val nf))
+(l/defschema cpp-get-in-2
+  [[g [:* cpp/jank_cpp.RuntimeGetInStep]]
+   [has-o :bool] [o-map :bool] [has-i :bool] [val :i64] [nf :i64]]
+  :i64)
+
+(l/defthm cpp-hamt-chunk-in-32-bounds
+  "HAMT RADIX BOUNDS (`immer/detail/hamts/bits.hpp`):
+  For ANY hash `hash` and ANY tree level `level`, `hash_chunk(hash, level)`
+  is ALWAYS in `[0, 31]` (strictly within the 32-branch HAMT bitmask)."
+  [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [hash :i64] [level :i32]]
+  (and (<= 0 (cpp-hamt-chunk h hash level))
+       (< (cpp-hamt-chunk h hash level) 32))
+  {:proof
+   [(l/simp [cpp-hamt-chunk])
+    (l/split)
+    [(l/exact (l/band-31 _))]
+    [(l/split)
+     [(l/exact (l/band-31 _))]
+     [(l/split)
+      [(l/exact (l/band-31 _))]
+      [(l/split)
+       [(l/exact (l/band-31 _))]
+       [(l/split)
+        [(l/exact (l/band-31 _))]
+        [(l/exact (l/band-31 _))]]]]]]})
+
+(l/defthm cpp-hamt-pop8-and-sparse-bounds
+  "HAMT POPCOUNT & SPARSE-INDEX MEMORY SAFETY (`immer/detail/hamts/bits.hpp`):
+  For ANY byte `b ∈ [0, 255]` and bit position `pos ∈ [0, 7]`:
+  1. `0 <= popcount_8(b) <= 8` and `0 <= sparse_idx_8(b, pos) <= popcount_8(b)`.
+  2. Whenever bit `pos` is set (`bit_at(b, pos) = 1`), `sparse_idx_8(b, pos) < popcount_8(b) <= 8`
+     (strict `<`, zero OOB child array access!).
+  3. Whenever `pos1 < pos2` and bit `pos1` is set, `sparse_idx_8(b, pos1) < sparse_idx_8(b, pos2)`
+     (strict injectivity: distinct present branches NEVER collide on the same sparse slot!)."
+  [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [b :i64] [pos :i32] [pos2 :i32]]
+  (l/given [hb (and (<= 0 b) (<= b 255))
+            hp (and (<= 0 (l/int pos)) (< (l/int pos) 8))
+            hp2 (and (<= 0 (l/int pos2)) (< (l/int pos2) 8))]
+    (and (<= 0 (cpp-hamt-pop8 h b))
+         (<= (cpp-hamt-pop8 h b) 8)
+         (<= 0 (cpp-hamt-sidx8 h b pos))
+         (<= (cpp-hamt-sidx8 h b pos) (cpp-hamt-pop8 h b))
+         (l/=> (= (cpp-hamt-bit8 h b pos) 1)
+               (< (cpp-hamt-sidx8 h b pos) (cpp-hamt-pop8 h b)))
+         (l/=> (and (< (l/int pos) (l/int pos2)) (= (cpp-hamt-bit8 h b pos) 1))
+               (< (cpp-hamt-sidx8 h b pos) (cpp-hamt-sidx8 h b pos2)))))
+  {:proof
+   [(l/simp [cpp-hamt-pop8 cpp-hamt-sidx8 cpp-hamt-bit8
+             Int32/<=-by-value Int32/less-by-value l/jank-add l/jank-wrap32 l/jank-wrap64] :at *)
+    (l/have hs0 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 0 (by l/omega)))
+    (l/have hs1 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 1 (by l/omega)))
+    (l/have hs2 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 2 (by l/omega)))
+    (l/have hs3 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 3 (by l/omega)))
+    (l/have hs4 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 4 (by l/omega)))
+    (l/have hs5 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 5 (by l/omega)))
+    (l/have hs6 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 6 (by l/omega)))
+    (l/have hs7 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 7 (by l/omega)))
+    (l/simp :at [hs0 hs1 hs2 hs3 hs4 hs5 hs6 hs7])
+    (l/rw [hs0 hs1 hs2 hs3 hs4 hs5 hs6 hs7])
+    (l/rw [(l/band-one b (by l/omega) (by l/omega))
+           (l/band-one (/ b 2) (by l/omega) (by l/omega))
+           (l/band-one (/ b 4) (by l/omega) (by l/omega))
+           (l/band-one (/ b 8) (by l/omega) (by l/omega))
+           (l/band-one (/ b 16) (by l/omega) (by l/omega))
+           (l/band-one (/ b 32) (by l/omega) (by l/omega))
+           (l/band-one (/ b 64) (by l/omega) (by l/omega))
+           (l/band-one (/ b 128) (by l/omega) (by l/omega))])
+    l/grind]})
+
+(l/defthm cpp-pstr-bounds-memory-safety
+  "MEMORY-SAFETY LAW (`jank/runtime/obj/persistent_string.hpp`):
+  1. `can_nth(len, idx)` iff `0 <= idx < len` (zero OOB character read).
+  2. `can_substring(len, start, end)` iff `0 <= start <= end <= len`.
+  3. Whenever `can_substring(len, start, end)` holds, `0 <= substring_len <= len`
+     and `start + substring_len = end` (zero buffer over-read / negative length)."
+  [[s [:* cpp/jank_cpp.PersistentStringBoundsKernel]] [len :i64] [idx :i64] [start :i64] [end :i64]]
+  (and (l/iff (= (cpp-pstr-can-nth s len idx) true)
+              (and (<= 0 len) (<= 0 idx) (< idx len)))
+       (l/iff (= (cpp-pstr-can-sub s len start end) true)
+              (and (<= 0 len) (<= 0 start) (<= start end) (<= end len)))
+       (l/=> (= (cpp-pstr-can-sub s len start end) true)
+             (and (<= 0 (cpp-pstr-sub-len s len start end))
+                  (<= (cpp-pstr-sub-len s len start end) len)
+                  (= (+' start (cpp-pstr-sub-len s len start end)) end))))
+  {:proof
+   [(l/simp [cpp-pstr-can-nth cpp-pstr-can-sub cpp-pstr-sub-len
+             l/jank-sub l/jank-wrap32 l/jank-wrap64])
+    (l/refine
+      [(by l/omega)
+       (by l/omega)
+       (by (l/intro h)
+           (l/simp [h])
+           (l/split) [l/omega] [l/omega])])]})
+
+(l/defthm cpp-runtime-get-in-laws
+  "ALGEBRAIC LAW (`jank::runtime::get_in` 2-level path step):
+  1. Missing outer key, non-map intermediate value, or missing inner key ALWAYS returns `not_found`.
+  2. Present outer map containing inner key ALWAYS returns `leaf_val`."
+  [[g [:* cpp/jank_cpp.RuntimeGetInStep]]
+   [has-o :bool] [o-map :bool] [has-i :bool] [val :i64] [nf :i64]]
+  (and (l/=> (or (= has-o false) (= o-map false) (= has-i false))
+             (= (cpp-get-in-2 g has-o o-map has-i val nf) nf))
+       (l/=> (and (= has-o true) (= o-map true) (= has-i true))
+             (= (cpp-get-in-2 g has-o o-map has-i val nf) val)))
+  {:proof
+   [(l/simp [cpp-get-in-2])
+    l/grind]})
+
+;; Phase J.3 C++ Negative Mutants (ALL MUST FAIL -> :error!)
+(cpp/raw "namespace jank_cpp_j3_mutants {
+  struct HamtBadMask {
+    int32_t bits;
+    int64_t hash_chunk(int64_t h) const { return h & 63; }
+  };
+  struct PstrInvertedSliceAllowed {
+    int32_t tag;
+    bool can_substring(int64_t len, int64_t start, int64_t end) const {
+      return len >= 0 && start >= 0 && end <= len; // BUG: misses start <= end!
+    }
+  };
+  struct GetInIgnoresMissingOuter {
+    int32_t tag;
+    int64_t get_in_2(bool has_outer, bool outer_is_map, bool has_inner,
+                     int64_t leaf_val, int64_t not_found) const {
+      if (!has_inner) return not_found; // BUG: ignores !has_outer / !outer_is_map!
+      return leaf_val;
+    }
+  };
+}")
+
+(defn m-hamt-bad-mask [^(:* cpp/jank_cpp_j3_mutants.HamtBadMask) h hash] (.hash_chunk h hash))
+(l/defschema m-hamt-bad-mask [[h [:* cpp/jank_cpp_j3_mutants.HamtBadMask]] [hash :i64]] :i64)
+
+(defn m-pstr-inv [^(:* cpp/jank_cpp_j3_mutants.PstrInvertedSliceAllowed) s len start end]
+  (.can_substring s len start end))
+(l/defschema m-pstr-inv
+  [[s [:* cpp/jank_cpp_j3_mutants.PstrInvertedSliceAllowed]] [len :i64] [start :i64] [end :i64]] :bool)
+
+(defn m-get-in-bad [^(:* cpp/jank_cpp_j3_mutants.GetInIgnoresMissingOuter) g ho om hi v nf]
+  (.get_in_2 g ho om hi v nf))
+(l/defschema m-get-in-bad
+  [[g [:* cpp/jank_cpp_j3_mutants.GetInIgnoresMissingOuter]]
+   [ho :bool] [om :bool] [hi :bool] [v :i64] [nf :i64]] :i64)
+
+(l/defthm cpp-mutant-hamt-bad-mask-fails
+  "C++ MUTANT: `& 63` exceeds 32-branch HAMT bitmask `[0, 31]`."
+  [[h [:* cpp/jank_cpp_j3_mutants.HamtBadMask]] [hash :i64]]
+  (l/=> (<= 0 hash) (< (m-hamt-bad-mask h hash) 32))
+  {:expect :error
+   :proof [(l/simp [m-hamt-bad-mask]) l/omega]})
+
+(l/defthm cpp-mutant-pstr-inverted-slice-fails
+  "C++ MUTANT: omitting `start <= end` admits negative-length string slices."
+  [[s [:* cpp/jank_cpp_j3_mutants.PstrInvertedSliceAllowed]] [len :i64] [start :i64] [end :i64]]
+  (l/=> (= (m-pstr-inv s len start end) true) (<= start end))
+  {:expect :error
+   :proof [(l/simp [m-pstr-inv]) l/omega]})
+
+(l/defthm cpp-mutant-get-in-ignores-missing-outer-fails
+  "C++ MUTANT: ignoring missing outer map fails `get-in` short-circuit law."
+  [[g [:* cpp/jank_cpp_j3_mutants.GetInIgnoresMissingOuter]]
+   [has-o :bool] [o-map :bool] [has-i :bool] [val :i64] [nf :i64]]
+  (l/=> (= has-o false) (= (m-get-in-bad g has-o o-map has-i val nf) nf))
+  {:expect :error
+   :proof [(l/simp [m-get-in-bad]) l/omega]})
+
+;; ---------------------------------------------------------------------------
 ;; 5. Live Differential Conformance vs REAL `jank` Runtime Maps & Vectors
 ;; ---------------------------------------------------------------------------
 
@@ -542,5 +863,23 @@ namespace jank_cpp {
                                   (= (nth v3 last-i) (.nth_after_assoc pv sz last-i last-i (nth v last-i) 888 -1))
                                   (.in_tail pv sz last-i)
                                   (< (.tail_slot pv sz last-i) 32))))))
-                [0 1 31 32 33 63 64 65 96 100])]
-    (and map-ok? vec-ok?)))
+                [0 1 31 32 33 63 64 65 96 100])
+        ;; Phase J.3: live conformance for HAMT (>8 keys), persistent_string, and get-in
+        hk (cpp/jank_cpp.make_hamt_kernel)
+        sk (cpp/jank_cpp.make_pstr_kernel)
+        gk (cpp/jank_cpp.make_get_in_kernel)
+        j3-ok?
+        (let [big-m (into {} (map (fn [i] [i (* i 100)]) (range 20)))
+              nested {:a {:b 42} :c 7}]
+          (and (= (.popcount_32 hk 255 255 255 255) 32)
+               (= (.sparse_idx_32 hk 5 0 0 0 (cpp/int 2)) 1)
+               (= (.hash_chunk hk 1025 (cpp/int 0)) 1)
+               (= (get big-m 19) 1900)
+               (= (count (dissoc big-m 19)) 19)
+               (.can_substring sk 5 1 4)
+               (= (.substring_len sk 5 1 4) (count (subs "hello" 1 4)))
+               (not (.can_substring sk 5 4 1))
+               (= (.get_in_2 gk true true true 42 -1) (get-in nested [:a :b] -1))
+               (= (.get_in_2 gk true false true 42 -1) (get-in nested [:c :b] -1))
+               (= (.get_in_2 gk false false false 42 -1) (get-in nested [:z :b] -1))))]
+    (and map-ok? vec-ok? j3-ok?)))

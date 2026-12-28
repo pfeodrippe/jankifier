@@ -1,0 +1,184 @@
+(ns verify-workspace-binaries
+  "Workspace live binary, Mach-O64, ELF64, LLVM `.ll`, and `cpp/raw` compilation
+  verification for `raft` and `db`, built entirely on `jank2lean`'s generic
+  `jank2lean.bin-verify` library (zero Python, zero regex scraping of `.jank`
+  files, zero duplicated parser code)."
+  (:require [jank2lean.bin-verify :as bv]
+            [raft.core :as core]
+            [raft.bin :as bin]
+            [raft.tcp]
+            [raft.tls]
+            [raft.durable]
+            [raft.lz4]
+            [db.disk]
+            [binary-ingest-run :as bir]))
+
+(defn run-all! []
+  (println "=== Generic jank2lean.bin-verify: Workspace Live Binary & C++ Verification ===")
+
+  ;; 1. All 4 compiled AOT production binaries
+  (let [aot-targets
+        [{:path "../raft/target/raft"
+          :format :macho64
+          :symbols ["_raft_core$quorum" "_raft_bin$pack_u32"
+                    "_raft_tcp_set_user_timeout" "_raft_free_disk_bytes"]}
+         {:path "../db/target/db"
+          :format :macho64
+          :symbols ["_db_read_part" "_db_backup$backup_BANG_"]}
+         {:path "../raft/workload/raft-node"
+          :format :elf64-a64
+          :symbols []}
+         {:path "../db/workload/db-node"
+          :format :elf64-a64
+          :symbols []}]]
+    (doseq [t aot-targets]
+      (let [r (bv/verify-aot-binary! t)]
+        (println (str "  [ok] AOT " (name (:format r)) " " (:path r)
+                      ": .text=" (:text-len r) " B (" (:symbols-verified r) " symbols)")))))
+
+  ;; 2. Live clang++ -O2 Mach-O64 ARM64 / ELF64 x86-64 / LLVM .ll decode &
+  ;;    exact agreement with Lean-proved binary-ingest-run artifacts + live Raft fns
+  (let [r-quorum
+        (bv/verify-cpp-kernel!
+          {:name "quorum_u32"
+           :cpp "extern \"C\" uint32_t quorum_u32(uint32_t n) { return (n >> 1) + 1; }\n"
+           :fn-name "quorum_u32"
+           :n-args 1
+           :targets [:macho-a64 :elf-x64 :llvm-ll]
+           :cases [0 1 2 3 4 5 7 16 99 255 1024]
+           :spec (fn [n] (core/quorum (vec (range n))))
+           :expected {:a64 (bir/clang-a64-quorum-bytes)
+                      :x64 (bir/clang-x64-quorum-bytes)
+                      :ll  (bir/clang-ll-quorum-ops)}})
+        r-pack
+        (bv/verify-cpp-kernel!
+          {:name "pack_u32"
+           :cpp "extern \"C\" uint32_t pack_u32(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+  return ((uint32_t)b0 << 24) | ((uint32_t)b1 << 16) | ((uint32_t)b2 << 8) | (uint32_t)b3;
+}\n"
+           :fn-name "pack_u32"
+           :n-args 4
+           :targets [:macho-a64]
+           :cases [[0 0 0 0] [255 255 255 255] [18 52 86 120] [222 173 190 239] [1 0 2 3]]
+           :spec (fn [b0 b1 b2 b3] (bin/pack-u32 b0 b1 b2 b3))
+           :expected {:a64 (bir/clang-a64-pack-u32-bytes)}})
+        r-crc32
+        (bv/verify-cpp-kernel!
+          {:name "crc32_bit_step"
+           :struct "raft_cpp::Crc32BitStep"
+           :wrapper-cpp "extern \"C\" uint32_t crc32_bit_step(uint32_t crc) {
+  return raft_cpp::Crc32BitStep{3988292384u}.branchless_step(crc);
+}\n"
+           :fn-name "crc32_bit_step"
+           :n-args 1
+           :targets [:macho-a64 :elf-x64 :llvm-ll]
+           :cases [0 1 2 3 255 256 305419896 3735928559 4294967294 4294967295]
+           :spec (fn [crc]
+                   (if (= (bit-and crc 1) 1)
+                     (bit-xor (unsigned-bit-shift-right crc 1) 3988292384)
+                     (unsigned-bit-shift-right crc 1)))
+           :expected {:a64 (bir/clang-a64-crc32-bytes)
+                      :x64 (bir/clang-x64-crc32-bytes)
+                      :ll  (bir/clang-ll-crc32-ops)}})]
+    (println "  [ok] live clang++ -O2 decoded & exact-matched:" r-quorum r-pack r-crc32))
+
+  ;; 3. Live clang++ -std=c++20 -O2 compilation + Mach-O64 check + native execution
+  ;;    across ALL 11 real raft_cpp::* and db_cpp::* structs extracted via libclang
+  (let [struct-checks
+        [{:struct "raft_cpp::SliceBounds"
+          :driver-cpp "int main() {
+            raft_cpp::SliceBounds s{0};
+            if (!s.valid_index(10, 0) || s.valid_index(10, 10) || s.valid_index(10, -1)) return 1;
+            if (!s.valid_slice(10, 3, 7) || s.valid_slice(10, 8, 5)) return 2;
+            return 0;
+          }"}
+         {:struct "raft_cpp::TcpTimeout"
+          :driver-cpp "int main() {
+            raft_cpp::TcpTimeout t{0};
+            if (t.user_timeout_ms(0) != 1 || t.user_timeout_ms(5000) != 5000) return 1;
+            if (t.user_timeout_secs(1) != 1 || t.user_timeout_secs(1001) != 2) return 2;
+            return 0;
+          }"}
+         {:struct "raft_cpp::DiskSpaceGuard"
+          :driver-cpp "int main() {
+            raft_cpp::DiskSpaceGuard g{0};
+            if (g.clamp_free_bytes(0, 4096) != 0) return 1;
+            if (g.clamp_free_bytes(10, 4096) != 40960) return 2;
+            if (g.clamp_free_bytes(9223372036854775807ULL, 4096) != 9223372036854775807LL) return 3;
+            return 0;
+          }"}
+         {:struct "raft_cpp::Lz4Bounds"
+          :driver-cpp "int main() {
+            raft_cpp::Lz4Bounds b{0};
+            if (!b.compress_len_ok(1024) || b.compress_len_ok(0) || b.compress_len_ok(70000000)) return 1;
+            if (!b.decompress_len_ok(10, 1024) || !b.decompress_result_ok(1024, 1024)) return 2;
+            return 0;
+          }"}
+         {:struct "raft_cpp::TlsResultClassifier"
+          :driver-cpp "int main() {
+            raft_cpp::TlsResultClassifier c{0};
+            if (!c.valid_ctx(1) || c.valid_ctx(0)) return 1;
+            if (c.classify_handshake(1, true, true, 0, 2, 3) != 1) return 2;
+            if (c.classify_handshake(1, false, true, 0, 2, 3) != -1) return 3;
+            if (c.write_chunk_len(3000000000LL) != 2147483647) return 4;
+            return 0;
+          }"}
+         {:struct "raft_cpp::TcpIoClassifier"
+          :driver-cpp "int main() {
+            raft_cpp::TcpIoClassifier c{0};
+            if (!c.should_retry_intr(-1, 4, 4) || c.should_retry_intr(5, 4, 4)) return 1;
+            if (c.classify_send_done(-1, 11, 11, 35, 32) != 0) return 2;
+            if (c.classify_dial_error(0) != 1 || c.classify_dial_error(61) != -61) return 3;
+            if (!c.poll_idx_valid(0, 2) || c.poll_idx_valid(2, 2)) return 4;
+            return 0;
+          }"}
+         {:struct "raft_cpp::PosixWriteClassifier"
+          :driver-cpp "int main() {
+            raft_cpp::PosixWriteClassifier c{0};
+            if (!c.should_retry_intr(-1, 4, 4)) return 1;
+            if (c.classify_write_done(12, 0, 5) != 12 || c.classify_write_done(0, 0, 5) != -5) return 2;
+            if (c.classify_mkdir_err(17, 17) != 0) return 3;
+            if (c.classify_access_err(2, 2, 20) != 0) return 4;
+            return 0;
+          }"}
+         {:struct "raft_cpp::Crc32BitStep"
+          :driver-cpp "int main() {
+            raft_cpp::Crc32BitStep c{3988292384u};
+            uint32_t xs[] = {0u, 1u, 2u, 255u, 305419896u, 4294967295u};
+            for (int i = 0; i < 6; ++i) {
+              if (c.branchless_step(xs[i]) != c.spec_step(xs[i])) return 1;
+            }
+            return 0;
+          }"}
+         {:struct "raft_cpp::Crc32ByteStep"
+          :driver-cpp "int main() {
+            raft_cpp::Crc32ByteStep c{3988292384u};
+            uint32_t x = 0x12345678u;
+            uint32_t b = x;
+            for (int i = 0; i < 8; ++i) b = c.bit_step(b);
+            if (c.byte_table_step(x) != b) return 1;
+            if (c.table_idx(0xFFu, 0x0Fu) != 0xF0u) return 2;
+            return 0;
+          }"}
+         {:struct "db_cpp::ReadPartBounds"
+          :driver-cpp "int main() {
+            db_cpp::ReadPartBounds b{0};
+            if (!b.can_read(3, 100, 50) || b.can_read(-1, 100, 50)) return 1;
+            if (b.remaining(100, 40) != 60 || b.remaining(100, 120) != 0) return 2;
+            if (b.next_offset(100, 40) != 140) return 3;
+            return 0;
+          }"}
+         {:struct "db_cpp::PreadStep"
+          :driver-cpp "int main() {
+            db_cpp::PreadStep p{0};
+            if (!p.should_retry_intr(-1, 4, 4) || !p.should_stop(0)) return 1;
+            if (p.advance_have(10, 5, 20) != 15 || p.advance_have(10, 50, 20) != 20) return 2;
+            if (p.classify_unlink(-1, 2, 2) != 0 || p.classify_unlink(-1, 13, 2) != -13) return 3;
+            return 0;
+          }"}]
+        results (mapv bv/verify-cpp-struct-compiled! struct-checks)]
+    (println (str "  [ok] all " (count results) "/11 live libclang C++ structs compiled to Mach-O64 ARM64 & passed native -O2 execution"))
+    (println "LIVE_BINARY_INGEST_PASS")
+    true))
+
+(run-all!)

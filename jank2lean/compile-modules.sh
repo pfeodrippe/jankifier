@@ -37,7 +37,7 @@ compile() {
   # One process compiles all, by a namespace that needs them.
   mkdir "$tmp/all"
   { echo "(ns all-of-jank2lean (:require"
-    for m in main nrepl repl llvm-ir d2-cert stdlib; do echo "  [jank2lean.$m]"; done
+    for m in main nrepl repl ir isa llvm-ir bin-ingest bin-verify d2-cert stdlib; do echo "  [jank2lean.$m]"; done
     echo "))"; } > "$tmp/all/all_of_jank2lean.jank"
   JANK2LEAN_FROM_SOURCE=1 "$jank" compile-module --output-target object -O0 \
     --module-path "$tmp/all:$here/src:$here/../src" --build-dir "$tmp/built" -I"$here" \

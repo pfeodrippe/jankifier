@@ -1,0 +1,96 @@
+(ns bin-verify-run
+  "Standalone generic verification suite for `jank2lean.bin-verify`:
+  verifies live `libclang` struct-source extraction (`host/raw-struct-sources`),
+  pure-jank Mach-O64 / ELF64 / LLVM `.ll` parsing, Lean-proved decoder
+  execution (`jank2lean.bin-ingest`), live C++20 `-O2` compilation + native
+  execution (`verify-cpp-struct-compiled!`), and negative failure detection —
+  with ZERO project-specific dependencies."
+  (:require [jank2lean :as l :refer [by]]
+            [jank2lean.bin-verify :as bv]))
+
+(cpp/raw "namespace demo_cpp {
+  struct BitMixer {
+    uint32_t mask;
+    uint32_t half_plus_one(uint32_t n) const {
+      return (n >> 1) + 1;
+    }
+    uint32_t low_bit_xor(uint32_t x) const {
+      return (x >> 1) ^ (3988292384u & (uint32_t)(-(int32_t)(x & 1u)));
+    }
+    uint32_t clamp_u32(uint32_t x, uint32_t hi) const {
+      return x > hi ? hi : x;
+    }
+  };
+}")
+
+(defn cpp-clamp [^(:* cpp/demo_cpp.BitMixer) m x hi]
+  (.clamp_u32 m x hi))
+(l/defschema cpp-clamp
+  [[m [:* cpp/demo_cpp.BitMixer]] [x :u32] [hi :u32]] :u32)
+
+(l/defthm demo-bit-mixer-clamp-bound
+  "For all `x, hi :u32`, `demo_cpp::BitMixer::clamp_u32(x, hi)` is bounded by `hi`."
+  [[m [:* cpp/demo_cpp.BitMixer]] [x :u32] [hi :u32]]
+  (and (<= (cpp-clamp m x hi) hi)
+       (<= (cpp-clamp m x hi) x))
+  {:proof
+   [(l/simp [cpp-clamp])
+    (l/split) [l/omega] [l/omega]]})
+
+(defn bin-verify-live-conformance?
+  "Exercises `jank2lean.bin-verify` end-to-end on standalone `demo_cpp::BitMixer`:
+  1. Live libclang source lookup (`lookup-struct-source`).
+  2. Live `clang++ -std=c++20 -O2` Mach-O64 ARM64 + ELF64 x86-64 + LLVM `.ll`
+     kernel verification (`verify-cpp-kernel!`).
+  3. Live Mach-O64 `.o` + native executable verification (`verify-cpp-struct-compiled!`).
+  4. Negative check: wrong reference spec throws cleanly."
+  []
+  (let [src (bv/lookup-struct-source "demo_cpp::BitMixer")
+        r1 (bv/verify-cpp-kernel!
+             {:name "demo-half-plus-one"
+              :struct "demo_cpp::BitMixer"
+              :wrapper-cpp "extern \"C\" uint32_t demo_half_plus_one(uint32_t n) { return demo_cpp::BitMixer{0u}.half_plus_one(n); }\n"
+              :fn-name "demo_half_plus_one"
+              :n-args 1
+              :targets [:macho-a64 :elf-x64 :llvm-ll]
+              :cases [0 1 2 3 7 16 255 1024 65535]
+              :spec (fn [n] (+ (quot n 2) 1))})
+        r2 (bv/verify-cpp-kernel!
+             {:name "demo-low-bit-xor"
+              :struct "demo_cpp::BitMixer"
+              :wrapper-cpp "extern \"C\" uint32_t demo_low_bit_xor(uint32_t x) { return demo_cpp::BitMixer{3988292384u}.low_bit_xor(x); }\n"
+              :fn-name "demo_low_bit_xor"
+              :n-args 1
+              :targets [:macho-a64 :elf-x64 :llvm-ll]
+              :cases [0 1 2 3 255 256 305419896 4294967295]
+              :spec (fn [x]
+                      (if (= (bit-and x 1) 1)
+                        (bit-xor (unsigned-bit-shift-right x 1) 3988292384)
+                        (unsigned-bit-shift-right x 1)))})
+        r3 (bv/verify-cpp-struct-compiled!
+             {:struct "demo_cpp::BitMixer"
+              :driver-cpp "int main() {
+                demo_cpp::BitMixer m{3988292384u};
+                if (m.half_plus_one(5u) != 3u) return 1;
+                if (m.low_bit_xor(1u) != 3988292384u) return 2;
+                if (m.clamp_u32(100u, 42u) != 42u) return 3;
+                if (m.clamp_u32(10u, 42u) != 10u) return 4;
+                return 0;
+              }"})
+        neg-caught?
+        (try
+          (bv/verify-cpp-kernel!
+            {:name "demo-neg"
+             :struct "demo_cpp::BitMixer"
+             :wrapper-cpp "extern \"C\" uint32_t demo_neg(uint32_t n) { return demo_cpp::BitMixer{0u}.half_plus_one(n); }\n"
+             :fn-name "demo_neg"
+             :targets [:macho-a64]
+             :cases [5]
+             :spec (fn [n] (+ n 999))})
+          false
+          (catch cpp/jank.runtime.object_ref _ true))]
+    (and (string? src)
+         (:ok r1) (> (:a64-bytes r1) 0) (> (:x64-bytes r1) 0) (> (:ll-ops r1) 0)
+         (:ok r2) (> (:a64-bytes r2) 0) (> (:x64-bytes r2) 0) (> (:ll-ops r2) 0)
+         (:ok r3) (> (:text-bytes r3) 0)
+         neg-caught?)))
