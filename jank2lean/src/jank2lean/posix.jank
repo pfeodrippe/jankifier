@@ -28,6 +28,7 @@
             [lean.int :as Int]
             [lean.list :as List]
             [lean.nat :as Nat]
+            [lean.or :as Or]
             [lean.string :as String]))
 
 ;; ---------------------------------------------------------------------------
@@ -977,6 +978,66 @@
   (let [e (:last-errno (l/deref-in w os-disk))]
     (and (<= 1 e) (< e 4096))))
 
+(l/defprop same-files-all?
+  "In world `w1`, EVERY path `p` on the active host has identical live and
+  durable `OsFile` to world `w`."
+  [[w1 :world] [w :world]]
+  (l/forall [p :string]
+    (and (= (file-live w1 p) (file-live w p))
+         (= (file-durable w1 p) (file-durable w p)))))
+
+(l/defprop same-files-except?
+  "In world `w1`, EVERY path `p != changed` on the active host has identical
+  live and durable `OsFile` to world `w`."
+  [[w1 :world] [w :world] [changed :string]]
+  (l/forall [p :string]
+    (l/=> (not= p changed)
+          (and (= (file-live w1 p) (file-live w p))
+               (= (file-durable w1 p) (file-durable w p))))))
+
+(l/defprop open-append-fd?
+  "In world `w` on the active host, `fd` is an open append-mode file descriptor
+  for `path` (`3 <= fd < 2147483647`)."
+  [[w :world] [fd :i64] [path :string]]
+  (let [d   (l/deref-in w os-disk)
+        hd  (host-disk-of d (:active-host d))
+        fde (get (:fds hd) fd (closed-fd))]
+    (and (<= 3 fd)
+         (< fd 2147483647)
+         (= (:open? fde) true)
+         (= (:dir? fde) false)
+         (= (:append? fde) true)
+         (= (:path fde) path))))
+
+(l/defprop append-file-state?
+  "In world `w` on the active host, `path` exists in BOTH live and durable
+  directory entries with the same inode (`df = f`), holds exact `bytes`, and
+  has `kept` synced leading bytes (`0 <= kept <= count bytes`)."
+  [[w :world] [path :string] [bytes :string] [kept :i64]]
+  (let [f  (file-live w path)
+        df (file-durable w path)]
+    (and (= (:there f) true)
+         (> (:inode f) 0)
+         (= (:bytes f) bytes)
+         (= (:kept f) kept)
+         (<= 0 kept)
+         (<= kept (l/int (count bytes)))
+         (= df f))))
+
+(l/defprop durable-prefix?
+  "In world `w` on the active host, `path` exists in BOTH live and durable
+  directory entries with the same inode (`df = f`), has at least `(count prefix)`
+  synced bytes (`count prefix <= kept <= count bytes`), and starts with `prefix`."
+  [[w :world] [path :string] [prefix :string]]
+  (let [f  (file-live w path)
+        df (file-durable w path)]
+    (and (= (:there f) true)
+         (> (:inode f) 0)
+         (<= (l/int (count prefix)) (:kept f))
+         (<= (:kept f) (l/int (count (:bytes f))))
+         (= (subs (:bytes f) 0 (count prefix)) prefix)
+         (= df f))))
+
 (l/defprop atomic-candidate?
   "In world `w` on the active host, `path` is crash-safe with respect to `{old, new}`:
   both live `:files` and durable `:durable-files` hold synced copies equal to `old` or `new`."
@@ -1704,3 +1765,904 @@
                 put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same])]
       [(l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
        (l/simp [posix-fsync hok file-live file-durable errno-nonzero? host-disk-of pop-fate herr])]) ]})
+
+;; ---------------------------------------------------------------------------
+;; 7. String Prefix, WAL Durability, Frame & Universal `*-elim` Lemmas
+;;    Power both `os/posix-auto` (1-line proofs) and composable `os/step-*`.
+;; ---------------------------------------------------------------------------
+
+(l/deflemma subs-concat-prefix
+  "Taking the first `(count a)` characters of `(str a b)` returns `a`."
+  [[a :string] [b :string]]
+  (= (subs (str a b) 0 (count a)) a)
+  {:proof
+   [(l/apply (Iff/forward String/same-chars-same-string))
+    (l/simp [subs String/toList-append])
+    (l/exact (List/take-first-of-two (by (l/rw [String/length-toList]))))]})
+
+(l/deflemma subs-prefix-of-prefix
+  "When `0 <= m <= n`, taking the first `m` chars of `(subs s 0 n)` equals `(subs s 0 m)`."
+  [[s :string] [m :nat] [n Int]]
+  (l/given [hmn (<= (l/int m) n)]
+    (= (subs (subs s 0 n) 0 m) (subs s 0 m)))
+  {:proof
+   [(l/apply (Iff/forward String/same-chars-same-string))
+    (l/simp [subs List/take-of-take])
+    l/omega]})
+
+(l/deflemma durable-implies-append-state
+  "A durable file at `path` with `data` is a valid initial `append-file-state?`."
+  [[w :world] [path :string] [data :string]]
+  (l/given [hdur (durable-file? w path data)]
+    (append-file-state? w path data (l/int (count data))))
+  {:proof
+   [(l/simp [durable-file? append-file-state? file-live file-durable] :at [hdur ⊢])
+    (l/simp [hdur])]})
+
+(l/deflemma durable-implies-prefix
+  "A durable file at `path` with `data` satisfies `(durable-prefix? w path data)`."
+  [[w :world] [path :string] [data :string]]
+  (l/given [hdur (durable-file? w path data)]
+    (durable-prefix? w path data))
+  {:proof
+   [(l/simp [durable-file? durable-prefix? file-live file-durable] :at [hdur ⊢])
+    (l/simp [hdur subs-all-chars])]})
+
+(l/deflemma append-state-implies-prefix
+  "Any `append-file-state?` whose `bytes` begin with `prefix` and `kept >= count prefix`
+  satisfies `(durable-prefix? w path prefix)`."
+  [[w :world] [path :string] [bytes :string] [kept Int] [prefix :string]]
+  (l/given [hst  (append-file-state? w path bytes kept)
+            hkp  (<= (l/int (count prefix)) kept)
+            hsub (= (subs bytes 0 (count prefix)) prefix)]
+    (durable-prefix? w path prefix))
+  {:proof
+   [(l/simp [append-file-state? durable-prefix?] :at [hst ⊢])
+    (l/simp [hst hkp hsub])]})
+
+(l/deflemma durable-prefix-survives-crash
+  "A file with `(durable-prefix? w path prefix)` ALWAYS preserves `prefix` at the
+  front of `(file-bytes (crash w) path)` across ANY power loss or crash."
+  [[w :world] [path :string] [prefix :string]]
+  (l/given [hp (durable-prefix? w path prefix)]
+    (= (subs (file-bytes (crash w) path) 0 (count prefix)) prefix))
+  {:proof
+   [(l/simp [durable-prefix? file-live file-durable] :at hp)
+    (l/obtain [hth [hino [hkp-lo [hkp-hi [hsub hdf]]]]] := hp)
+    (l/rw [(file-bytes-after-crash w path)])
+    (l/if [hlost (= (:lost (next-crash (l/deref-in w os-disk))) true)]
+      [(l/simp [hlost])
+       (l/have hsel (= (get (if (:dir-reverted (next-crash (l/deref-in w os-disk)))
+                              (:durable-files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk))))
+                              (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))))
+                            path (no-file))
+                       (get (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk))))
+                            path (no-file)))
+         :by [(l/split) [(l/exact hdf)] [l/rfl]])
+       (l/rw [hsel])
+       (l/unfold crash-file)
+       (l/simp [hlost])
+       (l/have hnonneg (not (< (:kept (get (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path (no-file))) 0))
+         :by [l/omega])
+       (l/simp [hnonneg hkp-hi])
+       (l/split)
+       [(l/rw [(subs-prefix-of-prefix _ (count prefix) _ (by l/omega))])
+        (l/exact hsub)]
+       [(l/rw [(subs-prefix-of-prefix _ (count prefix) _ (by l/omega))])
+        (l/exact hsub)]]
+      [(l/simp [hlost hsub])])]})
+
+(l/deflemma cpp-wrap-i32-neg-errno
+  "For any POSIX errno `e` in `[1, 4096)`, `-e` and `0 - e` fit in `int32_t` without wrapping."
+  [[e Int]]
+  (l/given [hlo (<= 1 e) hhi (< e 4096)]
+    (and (= (cpp-wrap-i32 (-' 0 e)) (-' 0 e))
+         (= (cpp-wrap-i32 (Int/neg e)) (Int/neg e))))
+  {:proof
+   [(l/have h1 := (cpp-wrap-i32-in-range (-' 0 e) (by l/omega) (by l/omega)))
+    (l/have h2 := (cpp-wrap-i32-in-range (Int/neg e) (by l/omega) (by l/omega)))
+    (l/exact (And/intro h1 h2))]})
+
+(l/deflemma same-files-all-preserves-dir
+  [[w1 :world] [w :world] [dir :string]]
+  (l/given [hsame (same-files-all? w1 w) hdir (is-dir? w dir)]
+    (is-dir? w1 dir))
+  {:proof
+   [(l/obtain [hl hd] := (hsame dir))
+    (l/simp [is-dir? hl hd] :at [hdir ⊢])
+    (l/exact hdir)]})
+
+(l/deflemma same-files-all-preserves-durable
+  [[w1 :world] [w :world] [path :string] [data :string]]
+  (l/given [hsame (same-files-all? w1 w) hdur (durable-file? w path data)]
+    (durable-file? w1 path data))
+  {:proof
+   [(l/obtain [hl hd] := (hsame path))
+    (l/simp [durable-file? file-live file-durable] :at [hl hd hdur ⊢])
+    (l/rw [hl hd])
+    (l/exact hdur)]})
+
+(l/deflemma same-files-all-preserves-file-state
+  [[w1 :world] [w :world] [path :string] [bytes :string] [kept Int]]
+  (l/given [hsame (same-files-all? w1 w) hst (file-state? w path bytes kept)]
+    (file-state? w1 path bytes kept))
+  {:proof
+   [(l/obtain [hl _] := (hsame path))
+    (l/simp [file-state? file-live] :at [hl hst ⊢])
+    (l/rw [hl])
+    (l/exact hst)]})
+
+(l/deflemma same-files-all-preserves-append-state
+  [[w1 :world] [w :world] [path :string] [bytes :string] [kept Int]]
+  (l/given [hsame (same-files-all? w1 w) hst (append-file-state? w path bytes kept)]
+    (append-file-state? w1 path bytes kept))
+  {:proof
+   [(l/obtain [hl hd] := (hsame path))
+    (l/simp [append-file-state? hl hd] :at [hst ⊢])
+    (l/exact hst)]})
+
+(l/deflemma same-files-all-preserves-prefix
+  [[w1 :world] [w :world] [path :string] [prefix :string]]
+  (l/given [hsame (same-files-all? w1 w) hp (durable-prefix? w path prefix)]
+    (durable-prefix? w1 path prefix))
+  {:proof
+   [(l/obtain [hl hd] := (hsame path))
+    (l/simp [durable-prefix? hl hd] :at [hp ⊢])
+    (l/exact hp)]})
+
+(l/deflemma same-files-all-preserves-candidate
+  [[w1 :world] [w :world] [path :string] [old :string] [new :string]]
+  (l/given [hsame (same-files-all? w1 w) hcand (atomic-candidate? w path old new)]
+    (atomic-candidate? w1 path old new))
+  {:proof
+   [(l/obtain [hl hd] := (hsame path))
+    (l/simp [atomic-candidate? file-live file-durable] :at [hl hd hcand ⊢])
+    (l/rw [hl hd])
+    (l/exact hcand)]})
+
+(l/deflemma same-files-except-preserves-dir
+  [[w1 :world] [w :world] [changed :string] [dir :string]]
+  (l/given [hsame (same-files-except? w1 w changed)
+            hneq  (not= dir changed)
+            hdir  (is-dir? w dir)]
+    (is-dir? w1 dir))
+  {:proof
+   [(l/obtain [hl hd] := (hsame dir hneq))
+    (l/simp [is-dir? hl hd] :at [hdir ⊢])
+    (l/exact hdir)]})
+
+(l/deflemma same-files-except-preserves-durable
+  [[w1 :world] [w :world] [changed :string] [path :string] [data :string]]
+  (l/given [hsame (same-files-except? w1 w changed)
+            hneq  (not= path changed)
+            hdur  (durable-file? w path data)]
+    (durable-file? w1 path data))
+  {:proof
+   [(l/obtain [hl hd] := (hsame path hneq))
+    (l/simp [durable-file? file-live file-durable] :at [hl hd hdur ⊢])
+    (l/rw [hl hd])
+    (l/exact hdur)]})
+
+(l/deflemma same-files-except-preserves-prefix
+  [[w1 :world] [w :world] [changed :string] [path :string] [prefix :string]]
+  (l/given [hsame (same-files-except? w1 w changed)
+            hneq  (not= path changed)
+            hp    (durable-prefix? w path prefix)]
+    (durable-prefix? w1 path prefix))
+  {:proof
+   [(l/obtain [hl hd] := (hsame path hneq))
+    (l/simp [durable-prefix? hl hd] :at [hp ⊢])
+    (l/exact hp)]})
+
+(l/deflemma same-files-except-preserves-candidate
+  [[w1 :world] [w :world] [changed :string] [path :string] [old :string] [new :string]]
+  (l/given [hsame (same-files-except? w1 w changed)
+            hneq  (not= path changed)
+            hcand (atomic-candidate? w path old new)]
+    (atomic-candidate? w1 path old new))
+  {:proof
+   [(l/obtain [hl hd] := (hsame path hneq))
+    (l/simp [atomic-candidate? file-live file-durable] :at [hl hd hcand ⊢])
+    (l/rw [hl hd])
+    (l/exact hcand)]})
+
+(l/deflemma rename-preserves-dir
+  [[w1 :world] [w :world] [src :string] [dst :string] [dir :string]]
+  (l/given [hdur  (l/forall [p :string] (= (file-durable w1 p) (file-durable w p)))
+            hlive (l/forall [p :string] (l/=> (not= p src) (l/=> (not= p dst) (= (file-live w1 p) (file-live w p)))))
+            hds   (not= dir src)
+            hdd   (not= dir dst)
+            hdir  (is-dir? w dir)]
+    (is-dir? w1 dir))
+  {:proof
+   [(l/simp [is-dir? (hdur dir) (hlive dir hds hdd)] :at [hdir ⊢])
+    (l/exact hdir)]})
+
+(l/deflemma rename-makes-atomic-candidate
+  [[w1 :world] [w :world] [path :string] [old :string] [data :string]]
+  (l/given [hdur-eq (= (file-durable w1 path) (file-durable w path))
+            hprev   (durable-file? w path old)
+            hcur    (file-state? w1 path data (l/int (count data)))]
+    (atomic-candidate? w1 path old data))
+  {:proof
+   [(l/simp [atomic-candidate? durable-file? file-state? file-live file-durable] :at [hdur-eq hprev hcur ⊢])
+    (l/rw [hdur-eq])
+    (l/simp [hcur hprev])]})
+
+(l/deflemma fsync-dir-preserves-dir
+  [[w1 :world] [w :world] [dir :string]]
+  (l/given [hsync (l/forall [p :string]
+                    (and (= (file-live w1 p) (file-live w p))
+                         (= (file-durable w1 p) (file-live w p))))
+            hdir  (is-dir? w dir)]
+    (is-dir? w1 dir))
+  {:proof
+   [(l/obtain [hl hd] := (hsync dir))
+    (l/simp [is-dir? hl hd] :at [hdir ⊢])
+    (l/simp [hdir])]})
+
+(l/deflemma fsync-dir-preserves-file-state
+  [[w1 :world] [w :world] [path :string] [bytes :string] [kept Int]]
+  (l/given [hsync (l/forall [p :string]
+                    (and (= (file-live w1 p) (file-live w p))
+                         (= (file-durable w1 p) (file-live w p))))
+            hst   (file-state? w path bytes kept)]
+    (file-state? w1 path bytes kept))
+  {:proof
+   [(l/obtain [hl _] := (hsync path))
+    (l/simp [file-state? file-live] :at [hl hst ⊢])
+    (l/rw [hl])
+    (l/exact hst)]})
+
+(l/deflemma fsync-dir-preserves-candidate
+  [[w1 :world] [w :world] [path :string] [old :string] [new :string]]
+  (l/given [hsync (l/forall [p :string]
+                    (and (= (file-live w1 p) (file-live w p))
+                         (= (file-durable w1 p) (file-live w p))))
+            hcand (atomic-candidate? w path old new)]
+    (atomic-candidate? w1 path old new))
+  {:proof
+   [(l/obtain [hl hd] := (hsync path))
+    (l/simp [atomic-candidate? file-live file-durable] :at [hl hd hcand ⊢])
+    (l/rw [hl hd])
+    (l/simp [hcand])]})
+
+(l/deflemma fsync-dir-makes-durable
+  [[w1 :world] [w :world] [path :string] [data :string]]
+  (l/given [hsync (l/forall [p :string]
+                    (and (= (file-live w1 p) (file-live w p))
+                         (= (file-durable w1 p) (file-live w p))))
+            hst   (file-state? w path data (l/int (count data)))]
+    (durable-file? w1 path data))
+  {:proof
+   [(l/obtain [hl hd] := (hsync path))
+    (l/simp [durable-file? file-state? file-live file-durable] :at [hl hd hst ⊢])
+    (l/rw [hl hd])
+    (l/simp [hst])]})
+
+(l/deflemma posix-open-trunc-elim
+  "Universal-path elimination rule for `open(path, O_CREAT|O_WRONLY/RDWR|O_TRUNC, mode)`:
+  either fails (`fd = -1`, `same-files-all?`, `errno-nonzero?`) or succeeds
+  (`3 <= fd < 2^31`, `cpp-wrap-i32 fd = fd`, `same-files-except?`, `open-file-fd?`, `file-state?`)."
+  [[w :world] [path :string] [flags Int] [mode Int]]
+  (l/given [hacc (not= (l/jank-mod (if (< flags 0) 0 flags) 4) 0)
+            hcr  (= (flag-set? flags 64) true)
+            htr  (= (flag-set? flags 512) true)
+            happ (= (flag-set? flags 1024) false)]
+    (let [w1 (l/after w (posix-open path flags mode))
+          fd (l/result w (posix-open path flags mode))]
+      (or (and (= fd -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (<= 3 fd) (< fd 2147483647)
+               (= (cpp-wrap-i32 fd) fd)
+               (same-files-except? w1 w path)
+               (open-file-fd? w1 fd path 0)
+               (file-state? w1 path "" 0)))))
+  {:proof
+   [(l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/apply Or/right)
+       (l/have hfd-b := (alloc-fd-bounds (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))))
+       (l/have hfd-w := (cpp-wrap-i32-in-range (alloc-fd (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) (by l/omega) (by l/omega)))
+       (l/simp [host-disk-of] :at [hfd-b hfd-w])
+       (l/simp [posix-open hok hacc hcr htr happ put-host-disk host-disk-of pop-fate])
+       (l/if [hthere (= (:there (get (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path (no-file))) true)]
+         [(l/simp [host-disk-of] :at hthere)
+          (l/simp [hthere update-inode-file same-files-except? file-live file-durable open-file-fd? file-state?
+                   put-host-disk host-disk-of host-disk-map-get-assoc-same
+                   fd-map-get-assoc-same file-map-get-assoc-same alloc-inode hfd-b hfd-w])
+          (l/if [hino (= (:inode (get (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path (no-file))) 0)]
+            [(l/simp [host-disk-of] :at hino)
+             (l/simp [hino])
+             (l/refine [?_ ?_])
+             [(l/intro p hp)
+              (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])
+              (l/split)
+              [(l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]]
+              [(l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]]]
+             [(l/split) [l/omega] [l/omega]]]
+            [(l/simp [host-disk-of] :at hino)
+             (l/simp [hino])
+             (l/refine [?_ ?_])
+             [(l/intro p hp)
+              (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])
+              (l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]]
+             [l/omega]])]
+         [(l/simp [host-disk-of] :at hthere)
+          (l/simp [hthere same-files-except? file-live file-durable open-file-fd? file-state?
+                   put-host-disk host-disk-of host-disk-map-get-assoc-same
+                   fd-map-get-assoc-same file-map-get-assoc-same alloc-inode hfd-b hfd-w])
+          (l/refine [?_ ?_])
+          [(l/intro p hp)
+           (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])]
+          [(l/split) [l/omega] [l/omega]]])]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-open hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-open-dir-elim
+  "Universal-path elimination rule for `open(dir, O_RDONLY|..., mode)`."
+  [[w :world] [dir :string] [flags Int] [mode Int]]
+  (l/given [hdir (is-dir? w dir)
+            hro  (= (l/jank-mod (if (< flags 0) 0 flags) 4) 0)]
+    (let [w1  (l/after w (posix-open dir flags mode))
+          dfd (l/result w (posix-open dir flags mode))]
+      (or (and (= dfd -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (<= 3 dfd) (< dfd 2147483647)
+               (= (cpp-wrap-i32 dfd) dfd)
+               (same-files-all? w1 w)
+               (open-dir-fd? w1 dfd)))))
+  {:proof
+   [(l/simp [is-dir? file-live file-durable host-disk-of] :at hdir)
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/apply Or/right)
+       (l/have hfd-b := (alloc-fd-bounds (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))))
+       (l/have hfd-w := (cpp-wrap-i32-in-range (alloc-fd (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) (by l/omega) (by l/omega)))
+       (l/simp [host-disk-of] :at [hfd-b hfd-w])
+       (l/simp [posix-open hok hro hdir same-files-all? file-live file-durable open-dir-fd?
+                put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same fd-map-get-assoc-same
+                hfd-b hfd-w])]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-open hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-open-append-elim
+  "Universal-path elimination rule for `open(path, O_WRONLY/RDWR|O_APPEND|..., mode)`
+  on an existing file satisfying `append-file-state?`."
+  [[w :world] [path :string] [flags Int] [mode Int] [bytes :string] [kept Int]]
+  (l/given [hst  (append-file-state? w path bytes kept)
+            hacc (not= (l/jank-mod (if (< flags 0) 0 flags) 4) 0)
+            htr  (= (flag-set? flags 512) false)
+            happ (= (flag-set? flags 1024) true)]
+    (let [w1 (l/after w (posix-open path flags mode))
+          fd (l/result w (posix-open path flags mode))]
+      (or (and (= fd -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (<= 3 fd) (< fd 2147483647)
+               (= (cpp-wrap-i32 fd) fd)
+               (same-files-all? w1 w)
+               (open-append-fd? w1 fd path)))))
+  {:proof
+   [(l/simp [append-file-state? file-live file-durable host-disk-of] :at hst)
+    (l/obtain [hth [hino [_ [_ [_ [_ hdf]]]]]] := hst)
+    (l/have hino-nz (not= (:inode (get (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path (no-file))) 0)
+      :by [(l/simp [host-disk-of]) l/omega])
+    (l/simp [host-disk-of] :at hino-nz)
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/apply Or/right)
+       (l/have hfd-b := (alloc-fd-bounds (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))))
+       (l/have hfd-w := (cpp-wrap-i32-in-range (alloc-fd (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) (by l/omega) (by l/omega)))
+       (l/simp [host-disk-of] :at [hfd-b hfd-w])
+       (l/simp [posix-open hok hacc htr happ hth hino-nz update-inode-file
+                same-files-all? file-live file-durable open-append-fd?
+                put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same fd-map-get-assoc-same
+                hfd-b hfd-w])
+       (l/intro p)
+       (l/if [hp (= p path)]
+         [(l/simp [hp file-map-get-assoc-same])
+          (l/split)
+          [(l/simp [file-map-get-assoc-same hdf])]
+          [l/rfl]]
+         [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])
+          (l/split)
+          [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])]
+          [l/rfl]])]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-open hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-write-full-elim
+  "Universal-path 3-way elimination rule for `write(fd, data, count data)` on an open empty file:
+  fail (`rc = -1`), short write (`0 <= rc < count data`), or full write (`rc = count data`)."
+  [[w :world] [fd Int] [path :string] [data :string]]
+  (l/given [hfd  (open-file-fd? w fd path 0)
+            htmp (file-state? w path "" 0)]
+    (let [w1 (l/after w (posix-write fd data (count data)))
+          rc (l/result w (posix-write fd data (count data)))]
+      (or (and (= rc -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (<= 0 rc) (< rc (l/int (count data)))
+               (same-files-except? w1 w path))
+          (and (= rc (l/int (count data)))
+               (same-files-except? w1 w path)
+               (open-file-fd? w1 fd path (l/int (count data)))
+               (file-state? w1 path data 0)))))
+  {:proof
+   [(l/simp [open-file-fd? file-state? host-disk-of] :at [hfd htmp])
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/simp [posix-write posix-write-slice hok put-host-disk host-disk-of pop-fate hfd])
+       (l/if [hdata (= data "")]
+         [(l/apply Or/right) (l/apply Or/right)
+          (l/simp [hdata same-files-except? file-live file-durable open-file-fd? file-state?
+                   host-disk-of hfd htmp])]
+         [(l/have hpos (< 0 (count data))
+            :by [(l/if [hz (= (count data) 0)]
+                   [(l/simp :at hz) (l/exact (lean/absurd hz hdata))]
+                   [l/omega])])
+          (l/have htaken (and (<= 1 (taken-amount (count data) (:amount (next-fate (l/deref-in w os-disk)))))
+                              (<= (taken-amount (count data) (:amount (next-fate (l/deref-in w os-disk)))) (l/int (count data))))
+            :by [(l/simp [taken-amount]) l/grind])
+          (l/if [hfull (= (taken-amount (count data) (:amount (next-fate (l/deref-in w os-disk)))) (l/int (count data)))]
+            [(l/apply Or/right) (l/apply Or/right)
+             (l/simp [hdata hpos hfull update-inode-file same-files-except? file-live file-durable
+                      open-file-fd? file-state? put-host-disk host-disk-of host-disk-map-get-assoc-same
+                      fd-map-get-assoc-same file-map-get-assoc-same write-bytes-at subs-all-chars hfd htmp])
+             (l/intro p hp)
+             (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])
+             (l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]]
+            [(l/apply Or/right) (l/apply Or/left)
+             (l/simp [hdata hpos update-inode-file same-files-except? file-live file-durable
+                      put-host-disk host-disk-of host-disk-map-get-assoc-same])
+             (l/refine [(by l/omega) (by l/omega) ?_])
+             (l/intro p hp)
+             (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])
+             (l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]])])]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-write posix-write-slice hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-write-append-elim
+  "Universal-path 3-way elimination rule for `write(fd, rec, count rec)` on an open
+  append-mode descriptor whose file satisfies `(append-file-state? w path cur kept)`."
+  [[w :world] [fd Int] [path :string] [cur :string] [kept Int] [rec :string]]
+  (l/given [hfd (open-append-fd? w fd path)
+            hst (append-file-state? w path cur kept)]
+    (let [w1 (l/after w (posix-write fd rec (count rec)))
+          rc (l/result w (posix-write fd rec (count rec)))]
+      (or (and (= rc -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (<= 0 rc) (< rc (l/int (count rec)))
+               (same-files-except? w1 w path)
+               (append-file-state? w1 path (str cur (subs rec 0 rc)) kept))
+          (and (= rc (l/int (count rec)))
+               (same-files-except? w1 w path)
+               (open-append-fd? w1 fd path)
+               (append-file-state? w1 path (str cur rec) kept)))))
+  {:proof
+   [(l/simp [open-append-fd? append-file-state? file-live file-durable host-disk-of] :at [hfd hst])
+    (l/obtain [hth [hino [hbytes [hkept [hkp0 [hkp-le hdf]]]]]] := hst)
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/simp [posix-write posix-write-slice hok put-host-disk host-disk-of pop-fate hfd])
+       (l/if [hrec (= rec "")]
+         [(l/apply Or/right) (l/apply Or/right)
+          (l/simp [hrec same-files-except? append-file-state? file-live file-durable open-append-fd?
+                   host-disk-of hfd hth hino hbytes hkept hkp0 hkp-le hdf])]
+         [(l/have hpos (< 0 (count rec))
+            :by [(l/if [hz (= (count rec) 0)]
+                   [(l/simp :at hz) (l/exact (lean/absurd hz hrec))]
+                   [l/omega])])
+          (l/have htaken (and (<= 1 (taken-amount (count rec) (:amount (next-fate (l/deref-in w os-disk)))))
+                              (<= (taken-amount (count rec) (:amount (next-fate (l/deref-in w os-disk)))) (l/int (count rec))))
+            :by [(l/simp [taken-amount]) l/grind])
+          (l/have hnotlt (not (< (l/int (count cur)) kept)) :by [l/omega])
+          (l/if [hfull (= (taken-amount (count rec) (:amount (next-fate (l/deref-in w os-disk)))) (l/int (count rec)))]
+            [(l/apply Or/right) (l/apply Or/right)
+             (l/simp [hrec hpos hfull update-inode-file same-files-except? append-file-state?
+                      file-live file-durable open-append-fd? put-host-disk host-disk-of
+                      host-disk-map-get-assoc-same fd-map-get-assoc-same file-map-get-assoc-same
+                      write-bytes-at subs-all-chars hfd hth hino hbytes hkept hkp0 hnotlt hdf])
+             (l/refine [?_ ?_])
+             [(l/intro p hp)
+              (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])]
+             [l/omega]]
+            [(l/apply Or/right) (l/apply Or/left)
+             (l/simp [hrec hpos update-inode-file same-files-except? append-file-state?
+                      file-live file-durable put-host-disk host-disk-of
+                      host-disk-map-get-assoc-same file-map-get-assoc-same
+                      write-bytes-at hfd hth hino hbytes hkept hkp0 hnotlt hdf])
+             (l/refine [(by l/omega) (by l/omega) ?_ ?_])
+             [(l/intro p hp)
+              (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])]
+             [l/omega]])])]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-write posix-write-slice hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-fsync-file-elim
+  "Universal-path elimination rule for `fsync(fd)` on an open file descriptor."
+  [[w :world] [fd Int] [path :string] [data :string] [pos Int] [kept Int]]
+  (l/given [hfd  (open-file-fd? w fd path pos)
+            htmp (file-state? w path data kept)]
+    (let [w1 (l/after w (posix-fsync fd))
+          rc (l/result w (posix-fsync fd))]
+      (or (and (= rc -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (= rc 0)
+               (same-files-except? w1 w path)
+               (file-state? w1 path data (l/int (count data)))))))
+  {:proof
+   [(l/simp [open-file-fd? file-state? host-disk-of] :at [hfd htmp])
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/apply Or/right)
+       (l/simp [posix-fsync hok hfd update-inode-file same-files-except? file-live file-durable file-state?
+                put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same file-map-get-assoc-same htmp])
+       (l/intro p hp)
+       (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])
+       (l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-fsync hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-fsync-append-elim
+  "Universal-path elimination rule for `fsync(fd)` on an open append-mode descriptor
+  whose file satisfies `(append-file-state? w path data kept)`."
+  [[w :world] [fd Int] [path :string] [data :string] [kept Int]]
+  (l/given [hfd (open-append-fd? w fd path)
+            hst (append-file-state? w path data kept)]
+    (let [w1 (l/after w (posix-fsync fd))
+          rc (l/result w (posix-fsync fd))]
+      (or (and (= rc -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (= rc 0)
+               (same-files-except? w1 w path)
+               (durable-file? w1 path data)))))
+  {:proof
+   [(l/simp [open-append-fd? append-file-state? file-live file-durable host-disk-of] :at [hfd hst])
+    (l/obtain [hth [hino [hbytes [_ [_ [_ hdf]]]]]] := hst)
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/apply Or/right)
+       (l/simp [posix-fsync hok hfd update-inode-file same-files-except? file-live file-durable durable-file?
+                put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same file-map-get-assoc-same
+                hth hino hbytes hdf])
+       (l/intro p hp)
+       (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-fsync hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-fsync-dir-elim
+  "Universal-path elimination rule for `fsync(dfd)` on an open directory descriptor."
+  [[w :world] [dfd Int]]
+  (l/given [hdfd (open-dir-fd? w dfd)]
+    (let [w1 (l/after w (posix-fsync dfd))
+          rc (l/result w (posix-fsync dfd))]
+      (or (and (= rc -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (= rc 0)
+               (l/forall [p :string]
+                 (and (= (file-live w1 p) (file-live w p))
+                      (= (file-durable w1 p) (file-live w p))))))))
+  {:proof
+   [(l/simp [open-dir-fd? host-disk-of] :at hdfd)
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/apply Or/right)
+       (l/simp [posix-fsync hok hdfd file-live file-durable
+                put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same])]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-fsync hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-close-elim
+  "Universal-path elimination rule for `close(fd)`."
+  [[w :world] [fd Int]]
+  (let [w1 (l/after w (posix-close fd))
+        rc (l/result w (posix-close fd))]
+    (and (= rc 0)
+         (same-files-all? w1 w)
+         (l/=> (errno-nonzero? w) (errno-nonzero? w1))))
+  {:proof
+   [(l/simp [posix-close same-files-all? file-live file-durable errno-nonzero?
+             put-host-disk host-disk-of host-disk-map-get-assoc-same])]})
+
+(l/deflemma posix-rename-elim
+  "Universal-path elimination rule for `rename(src, dst)` where `src != dst`."
+  [[w :world] [src :string] [dst :string] [data :string] [kept Int]]
+  (l/given [hsrc (file-state? w src data kept)
+            hsd  (not= src dst)]
+    (let [w1 (l/after w (posix-rename src dst))
+          rc (l/result w (posix-rename src dst))]
+      (or (and (= rc -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (= rc 0)
+               (l/forall [p :string] (= (file-durable w1 p) (file-durable w p)))
+               (l/forall [p :string]
+                 (l/=> (not= p src) (l/=> (not= p dst) (= (file-live w1 p) (file-live w p)))))
+               (= (file-live w1 dst) (file-live w src))
+               (file-state? w1 dst data kept)))))
+  {:proof
+   [(l/have hds (not= dst src) :by [(l/intro h) (l/exact (hsd (Eq/symm h)))])
+    (l/simp [file-state? host-disk-of] :at hsrc)
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/apply Or/right)
+       (l/simp [posix-rename hok hsrc hsd file-live file-durable file-state?
+                put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same
+                file-map-get-assoc-same
+                (file-map-get-assoc-other _ src _ dst _ hds)])
+       (l/intro p hps hpd)
+       (l/simp [(file-map-get-assoc-other _ src _ p _ hps)
+                (file-map-get-assoc-other _ dst _ p _ hpd)])]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-rename hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-errno-elim
+  "Elimination rule for reading `errno`: never changes world state, and when
+  `errno-nonzero?`, gives `1 <= e < 4096` plus exact `cpp-wrap-i32` negation."
+  [[w :world]]
+  (let [w1 (l/after w (posix-errno))
+        e  (l/result w (posix-errno))]
+    (and (= w1 w)
+         (l/=> (errno-nonzero? w)
+               (and (<= 1 e) (< e 4096)
+                    (= (cpp-wrap-i32 (-' 0 e)) (-' 0 e))
+                    (= (cpp-wrap-i32 (Int/neg e)) (Int/neg e))))))
+  {:proof
+   [(l/simp [posix-errno errno-nonzero?])
+    (l/intro hlo hhi)
+    (l/have hw := (cpp-wrap-i32-neg-errno (:last-errno (l/deref-in w os-disk)) hlo hhi))
+    (l/simp [hlo hhi hw])]})
+
+(l/deflemma posix-clock-mono-elim
+  "Elimination rule for `clock_gettime(CLOCK_MONOTONIC, &ts)`: non-decreasing
+  and updates `mono-ns` to the returned timestamp."
+  [[w :world]]
+  (let [w1 (l/after w (posix-clock-gettime-ns 1))
+        t  (l/result w (posix-clock-gettime-ns 1))]
+    (and (>= t (mono-ns w))
+         (= (mono-ns w1) t)))
+  {:proof
+   [(l/simp [posix-clock-gettime-ns mono-ns host-clock-of host-clock-map-get-assoc-same])
+    (l/split)
+    (l/all-goals l/omega)]})
+
+;; ---------------------------------------------------------------------------
+;; 8. User-Facing POSIX Proof Automation Macros
+;;    - Layer 1 (`os/posix-auto`): 1-line automatic symbolic POSIX proof!
+;;    - Layer 2 (`os/step-*`): composable manual steppers for custom protocols!
+;; ---------------------------------------------------------------------------
+
+(defmacro posix-auto
+  "Automatically prove a POSIX crash-safety, WAL, or monotonic-clock theorem by
+  symbolically stepping the target function(s)'s live AST with universally
+  quantified `posix-*-elim` lemmas (zero new axioms; checked by Lean's kernel).
+
+  Usage:
+    {:proof [(os/posix-auto c/save-config!)]}
+    {:proof [(os/posix-auto c/append-wal!)]}
+    {:proof [(os/posix-auto c/mono-clock-ns)]}
+    {:proof [(os/posix-auto)]}  ;; infers target call from theorem statement"
+  [& targets]
+  `(list :posix-auto [~@(map (fn [t] `'~t) targets)]))
+
+(defn- step-eq-sym [s]
+  (symbol (str (name s) "_eq")))
+
+(defn- step-branch [branches kw]
+  (loop [xs (vec branches) i 0]
+    (cond
+      (>= i (count xs)) (throw (ex-info (str "missing " kw " branch in os/step-*") {:branches branches}))
+      (= (nth xs i) kw) [(nth xs (+ i 1)) (nth xs (+ i 2))]
+      :else (recur xs (+ i 1)))))
+
+(defmacro step-open-trunc!
+  "Manually step `open(path, flags, mode)` (`O_CREAT|O_WRONLY/RDWR|O_TRUNC`),
+  splitting cleanly into `:fail` (`fd = -1`) and `:ok` (`3 <= fd < 2^31`) goals.
+
+  Example:
+    (os/step-open-trunc! [w1 fd] [w tmp 577 420]
+      :fail [hfd hsame herr] [...]
+      :ok   [hfd-lo hfd-hi hfd-w hsame hopen htmp] [...])"
+  [[w1 fd] [w path flags mode] & branches]
+  (let [[f-pat f-body] (step-branch branches :fail)
+        [o-pat o-body] (step-branch branches :ok)
+        h (gensym "hopen_")
+        w1-eq (step-eq-sym w1)
+        fd-eq (step-eq-sym fd)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-open '~path '~flags '~mode)))
+           (list :set-local '~fd :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-open '~path '~flags '~mode)))
+           (list :have2 '~h nil
+                 (list :term (list 'jank2lean.posix/posix-open-trunc-elim '~w '~path '~flags '~mode
+                                   (list :jank2lean/by (list :simp 'jank2lean/jank-mod))
+                                   (list :jank2lean/by (list :simp 'jank2lean.posix/flag-set? 'mod 'quot))
+                                   (list :jank2lean/by (list :simp 'jank2lean.posix/flag-set? 'mod 'quot))
+                                   (list :jank2lean/by (list :simp 'jank2lean.posix/flag-set? 'mod 'quot)))))
+           (list :rewrite ['~w1-eq '~fd-eq] '~h)
+           (list :obtain (list 'or '~f-pat '~o-pat) nil (list :term '~h))
+           ~(l/step-code f-body)
+           ~(l/step-code o-body))))
+
+(defmacro step-open-dir!
+  "Manually step `open(dir, flags, mode)` (`O_RDONLY`), splitting into `:fail` and `:ok`."
+  [[w1 dfd] [w dir flags mode hdir] & branches]
+  (let [[f-pat f-body] (step-branch branches :fail)
+        [o-pat o-body] (step-branch branches :ok)
+        h (gensym "hopendir_")
+        w1-eq (step-eq-sym w1)
+        dfd-eq (step-eq-sym dfd)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-open '~dir '~flags '~mode)))
+           (list :set-local '~dfd :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-open '~dir '~flags '~mode)))
+           (list :have2 '~h nil
+                 (list :term (list 'jank2lean.posix/posix-open-dir-elim '~w '~dir '~flags '~mode '~hdir
+                                   (list :jank2lean/by (list :simp 'jank2lean/jank-mod)))))
+           (list :rewrite ['~w1-eq '~dfd-eq] '~h)
+           (list :obtain (list 'or '~f-pat '~o-pat) nil (list :term '~h))
+           ~(l/step-code f-body)
+           ~(l/step-code o-body))))
+
+(defmacro step-open-append!
+  "Manually step `open(path, flags, mode)` (`O_APPEND`), splitting into `:fail` and `:ok`."
+  [[w1 fd] [w path flags mode bytes kept hst] & branches]
+  (let [[f-pat f-body] (step-branch branches :fail)
+        [o-pat o-body] (step-branch branches :ok)
+        h (gensym "hopenapp_")
+        w1-eq (step-eq-sym w1)
+        fd-eq (step-eq-sym fd)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-open '~path '~flags '~mode)))
+           (list :set-local '~fd :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-open '~path '~flags '~mode)))
+           (list :have2 '~h nil
+                 (list :term (list 'jank2lean.posix/posix-open-append-elim '~w '~path '~flags '~mode '~bytes '~kept '~hst
+                                   (list :jank2lean/by (list :simp 'jank2lean/jank-mod))
+                                   (list :jank2lean/by (list :simp 'jank2lean.posix/flag-set? 'mod 'quot))
+                                   (list :jank2lean/by (list :simp 'jank2lean.posix/flag-set? 'mod 'quot)))))
+           (list :rewrite ['~w1-eq '~fd-eq] '~h)
+           (list :obtain (list 'or '~f-pat '~o-pat) nil (list :term '~h))
+           ~(l/step-code f-body)
+           ~(l/step-code o-body))))
+
+(defmacro step-write!
+  "Manually step `write(fd, data, count data)` on an open empty file, splitting into
+  `:fail` (`rc = -1`), `:short` (`0 <= rc < count data`), and `:ok` (`rc = count data`)."
+  [[w1 rc] [w fd path data hfd htmp] & branches]
+  (let [[f-pat f-body] (step-branch branches :fail)
+        [s-pat s-body] (step-branch branches :short)
+        [o-pat o-body] (step-branch branches :ok)
+        h (gensym "hwr_")
+        w1-eq (step-eq-sym w1)
+        rc-eq (step-eq-sym rc)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-write '~fd '~data (list 'count '~data))))
+           (list :set-local '~rc :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-write '~fd '~data (list 'count '~data))))
+           (list :have2 '~h nil (list :term (list 'jank2lean.posix/posix-write-full-elim '~w '~fd '~path '~data '~hfd '~htmp)))
+           (list :rewrite ['~w1-eq '~rc-eq] '~h)
+           (list :obtain (list 'or '~f-pat (list 'or '~s-pat '~o-pat)) nil (list :term '~h))
+           ~(l/step-code f-body)
+           ~(l/step-code s-body)
+           ~(l/step-code o-body))))
+
+(defmacro step-write-append!
+  "Manually step `write(fd, rec, count rec)` on an open append-mode descriptor,
+  splitting into `:fail`, `:short`, and `:ok`."
+  [[w1 rc] [w fd path cur kept rec hfd hst] & branches]
+  (let [[f-pat f-body] (step-branch branches :fail)
+        [s-pat s-body] (step-branch branches :short)
+        [o-pat o-body] (step-branch branches :ok)
+        h (gensym "hwrapp_")
+        w1-eq (step-eq-sym w1)
+        rc-eq (step-eq-sym rc)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-write '~fd '~rec (list 'count '~rec))))
+           (list :set-local '~rc :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-write '~fd '~rec (list 'count '~rec))))
+           (list :have2 '~h nil (list :term (list 'jank2lean.posix/posix-write-append-elim '~w '~fd '~path '~cur '~kept '~rec '~hfd '~hst)))
+           (list :rewrite ['~w1-eq '~rc-eq] '~h)
+           (list :obtain (list 'or '~f-pat (list 'or '~s-pat '~o-pat)) nil (list :term '~h))
+           ~(l/step-code f-body)
+           ~(l/step-code s-body)
+           ~(l/step-code o-body))))
+
+(defmacro step-fsync!
+  "Manually step `fsync(fd)` on an open file descriptor, splitting into `:fail` and `:ok`."
+  [[w1 rc] [w fd path data pos kept hfd htmp] & branches]
+  (let [[f-pat f-body] (step-branch branches :fail)
+        [o-pat o-body] (step-branch branches :ok)
+        h (gensym "hfs_")
+        w1-eq (step-eq-sym w1)
+        rc-eq (step-eq-sym rc)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-fsync '~fd)))
+           (list :set-local '~rc :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-fsync '~fd)))
+           (list :have2 '~h nil (list :term (list 'jank2lean.posix/posix-fsync-file-elim '~w '~fd '~path '~data '~pos '~kept '~hfd '~htmp)))
+           (list :rewrite ['~w1-eq '~rc-eq] '~h)
+           (list :obtain (list 'or '~f-pat '~o-pat) nil (list :term '~h))
+           ~(l/step-code f-body)
+           ~(l/step-code o-body))))
+
+(defmacro step-fsync-append!
+  "Manually step `fsync(fd)` on an open append-mode descriptor, splitting into `:fail` and `:ok`."
+  [[w1 rc] [w fd path data kept hfd hst] & branches]
+  (let [[f-pat f-body] (step-branch branches :fail)
+        [o-pat o-body] (step-branch branches :ok)
+        h (gensym "hfsapp_")
+        w1-eq (step-eq-sym w1)
+        rc-eq (step-eq-sym rc)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-fsync '~fd)))
+           (list :set-local '~rc :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-fsync '~fd)))
+           (list :have2 '~h nil (list :term (list 'jank2lean.posix/posix-fsync-append-elim '~w '~fd '~path '~data '~kept '~hfd '~hst)))
+           (list :rewrite ['~w1-eq '~rc-eq] '~h)
+           (list :obtain (list 'or '~f-pat '~o-pat) nil (list :term '~h))
+           ~(l/step-code f-body)
+           ~(l/step-code o-body))))
+
+(defmacro step-fsync-dir!
+  "Manually step `fsync(dfd)` on an open directory descriptor, splitting into `:fail` and `:ok`."
+  [[w1 rc] [w dfd hdfd] & branches]
+  (let [[f-pat f-body] (step-branch branches :fail)
+        [o-pat o-body] (step-branch branches :ok)
+        h (gensym "hfsdir_")
+        w1-eq (step-eq-sym w1)
+        rc-eq (step-eq-sym rc)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-fsync '~dfd)))
+           (list :set-local '~rc :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-fsync '~dfd)))
+           (list :have2 '~h nil (list :term (list 'jank2lean.posix/posix-fsync-dir-elim '~w '~dfd '~hdfd)))
+           (list :rewrite ['~w1-eq '~rc-eq] '~h)
+           (list :obtain (list 'or '~f-pat '~o-pat) nil (list :term '~h))
+           ~(l/step-code f-body)
+           ~(l/step-code o-body))))
+
+(defmacro step-rename!
+  "Manually step `rename(src, dst)` (`src != dst`), splitting into `:fail` and `:ok`."
+  [[w1 rc] [w src dst data kept hsrc] & branches]
+  (let [[f-pat f-body] (step-branch branches :fail)
+        [o-pat o-body] (step-branch branches :ok)
+        h (gensym "hren_")
+        w1-eq (step-eq-sym w1)
+        rc-eq (step-eq-sym rc)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-rename '~src '~dst)))
+           (list :set-local '~rc :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-rename '~src '~dst)))
+           (list :have2 '~h nil
+                 (list :term (list 'jank2lean.posix/posix-rename-elim '~w '~src '~dst '~data '~kept '~hsrc
+                                   (list :jank2lean/by (list :simp)))))
+           (list :rewrite ['~w1-eq '~rc-eq] '~h)
+           (list :obtain (list 'or '~f-pat '~o-pat) nil (list :term '~h))
+           ~(l/step-code f-body)
+           ~(l/step-code o-body))))
+
+(defmacro step-close!
+  "Manually step `close(fd)`, binding `[hrc hsame herr]`."
+  [[w1 rc] [w fd] pat]
+  (let [h (gensym "hcls_")
+        w1-eq (step-eq-sym w1)
+        rc-eq (step-eq-sym rc)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-close '~fd)))
+           (list :set-local '~rc :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-close '~fd)))
+           (list :have2 '~h nil (list :term (list 'jank2lean.posix/posix-close-elim '~w '~fd)))
+           (list :rewrite ['~w1-eq '~rc-eq] '~h)
+           (list :obtain '~pat nil (list :term '~h)))))
+
+(defmacro step-errno!
+  "Manually step `errno`, binding `[hw-eq hnz-fn]`."
+  [[w1 e] [w] pat]
+  (let [h (gensym "herr_")
+        w1-eq (step-eq-sym w1)
+        e-eq (step-eq-sym e)]
+    `(list :tactics
+           (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-errno)))
+           (list :set-local '~e :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-errno)))
+           (list :have2 '~h nil (list :term (list 'jank2lean.posix/posix-errno-elim '~w)))
+           (list :rewrite ['~w1-eq '~e-eq] '~h)
+           (list :obtain '~pat nil (list :term '~h)))))

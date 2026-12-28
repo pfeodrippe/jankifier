@@ -144,6 +144,42 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
   ssize_t n = send((int)sock, data, (size_t)len, 0);
   return (n < 0) ? -errno : (long)n;
 }
+
+extern \"C\" long pf_wal_append(const char* path, const char* rec, long len) {
+  int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+  if (fd < 0) return -errno;
+  ssize_t n = write(fd, rec, (size_t)len);
+  if (n < len) {
+    int e = errno;
+    close(fd);
+    return (n < 0) ? -e : -EIO;
+  }
+  if (fsync(fd) != 0) {
+    int e = errno;
+    close(fd);
+    return -e;
+  }
+  close(fd);
+  return 0;
+}
+
+// Buggy WAL writer: omits fsync(fd) before returning 0
+extern \"C\" long pf_wal_append_no_fsync(const char* path, const char* rec, long len) {
+  int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+  if (fd < 0) return -errno;
+  ssize_t n = write(fd, rec, (size_t)len);
+  if (n < len) {
+    int e = errno;
+    close(fd);
+    return (n < 0) ? -e : -EIO;
+  }
+  close(fd);
+  return 0;
+}
+
+extern \"C\" long pf_open_append(const char* path) {
+  return (long)open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+}
 ")
 
 ;; ---------------------------------------------------------------------------
@@ -213,6 +249,27 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
   (cpp/pf_send_msg sock payload (count payload)))
 (l/defschema send-msg! [[sock :i64] [payload :string]] :i64)
 
+(defn append-wal-cpp! [path rec]
+  (cpp/pf_wal_append path rec (count rec)))
+(l/defschema append-wal-cpp! [[path :string] [rec :string]] :i64)
+
+(defn append-wal-no-fsync! [path rec]
+  (cpp/pf_wal_append_no_fsync path rec (count rec)))
+(l/defschema append-wal-no-fsync! [[path :string] [rec :string]] :i64)
+
+(defn append-wal-jank! [path rec]
+  (let [len (count rec)
+        fd  (cpp/pf_open_append path)]
+    (if (< fd 0)
+      -1
+      (let [n (cpp/pf_write_buf fd rec len)]
+        (if (< n len)
+          (do (cpp/close fd) -5)
+          (if (not= (cpp/fsync fd) 0)
+            (do (cpp/close fd) -5)
+            (do (cpp/close fd) 0)))))))
+(l/defschema append-wal-jank! [[path :string] [rec :string]] :i64)
+
 ;; ---------------------------------------------------------------------------
 ;; 3. Pure free C++ function proofs (ZERO JankState overhead)
 ;; ---------------------------------------------------------------------------
@@ -257,9 +314,7 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
   "Real C++ `clock_gettime(CLOCK_MONOTONIC, &ts)` never moves backward."
   [[w :world]]
   (>= (l/result w (call-mono-ns)) (os/mono-ns w))
-  {:proof [(l/simp [call-mono-ns os/mono-ns os/posix-clock-gettime-ns os/host-clock-of os/ts-reconstruct])
-           (l/split)
-           (l/all-goals l/omega)]})
+  {:proof [(os/posix-auto call-mono-ns)]})
 
 (l/defthm cpp-realtime-clock-backward-jump-caught
   "NEGATIVE TEST: Real C++ `clock_gettime(CLOCK_REALTIME, &ts)` can jump backward on NTP."
@@ -271,27 +326,9 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
            (l/all-goals l/omega)]})
 
 ;; ---------------------------------------------------------------------------
-;; 5. Reusable POSIX helper lemmas for short, readable user proofs
-;; ---------------------------------------------------------------------------
-
-(l/deflemma cfg-tmp-not-cfg
-  [[dir :string]]
-  (not= (str dir "/cfg.tmp") (str dir "/cfg"))
-  {:proof [l/simp]})
-
-(l/deflemma cfg-tmp-not-dir
-  [[dir :string]]
-  (not= (str dir "/cfg.tmp") dir)
-  {:proof [l/simp]})
-
-(l/deflemma cfg-not-dir
-  [[dir :string]]
-  (not= (str dir "/cfg") dir)
-  {:proof [l/simp]})
-
-;; ---------------------------------------------------------------------------
-;; 6. Real POSIX Atomic File Save (C++ `pf_atomic_save`) — Threading API!
-;;    Notice: ZERO `l/deref-in`, ZERO `l/defcpp-model`, 1-arity `os/crash`!
+;; 5. Real POSIX Atomic File Save (C++ `pf_atomic_save`) — 1-line `os/posix-auto`!
+;;    Notice: ZERO `l/deref-in`, ZERO `l/defcpp-model`, ZERO manual path-inequality
+;;    lemmas, 1-arity `os/crash`, and 1-line `os/posix-auto` proofs!
 ;; ---------------------------------------------------------------------------
 
 (l/defprop synced-file-with?
@@ -321,162 +358,7 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
                (synced-file-with? (os/file-durable w' dst) data))
            (l/=> (= rc 0)
                  (os/durable-file? w' dst data)))))
-  {:proof
-   [(l/set-local w1 :world (l/after w (os/posix-open (str dir "/cfg.tmp") 577 420)))
-    (l/set-local fd :i64   (l/result w (os/posix-open (str dir "/cfg.tmp") 577 420)))
-    (l/have h1 := (os/posix-open-trunc-spec w (str dir "/cfg.tmp") (str dir "/cfg") 420 (cfg-tmp-not-cfg dir)))
-    (l/have h1d := (os/posix-open-trunc-spec w (str dir "/cfg.tmp") dir 420 (cfg-tmp-not-dir dir)))
-    (l/rw [w1_eq fd_eq] :at [h1 h1d])
-    (l/obtain [hlive1 [hdur1 [hfd-lo [hfd-hi [herr1 hopen1]]]]] := h1)
-    (l/have hdir1 (os/is-dir? w1 dir) :by [(l/simp [os/is-dir? (And/left h1d) (And/left (And/right h1d))]) (l/exact is-dir)])
-    (l/if [hfd (< fd 0)]
-      [(l/have he := (os/posix-errno-preserves-world w1))
-       (l/set-local e1 :i64 (l/result w1 (os/posix-errno)))
-       (l/rw [e1_eq] :at he)
-       (l/have he-nz := ((And/right he) (herr1 hfd)))
-       (l/have he-w := (os/cpp-wrap-i32-in-range (-' 0 e1) (by l/omega) (by l/omega)))
-       (l/simp :at he-w)
-       (l/simp [save-config-cpp! w1_eq fd_eq hfd e1_eq (And/left he) he-w hdir1 hlive1 hdur1])
-       (l/intro _)
-       l/omega]
-      [(l/obtain [hfd1 htmp1] := (hopen1 (by l/omega)))
-       (l/have hlen-u64 := (os/cpp-wrap-u64-in-range (l/int (count data)) (by l/omega) (by l/omega)))
-       (l/set-local w2 :world (l/after w1 (os/posix-write fd data (count data))))
-       (l/set-local nw :i64   (l/result w1 (os/posix-write fd data (count data))))
-       (l/have h2 := (os/posix-write-full-spec w1 fd (str dir "/cfg.tmp") (str dir "/cfg") data hfd1 htmp1 (cfg-tmp-not-cfg dir)))
-       (l/have h2d := (os/posix-write-full-spec w1 fd (str dir "/cfg.tmp") dir data hfd1 htmp1 (cfg-tmp-not-dir dir)))
-       (l/rw [w2_eq nw_eq] :at [h2 h2d])
-       (l/obtain [hlive2 [hdur2 [hnw-lo [hnw-hi [herr2 hwr2]]]]] := h2)
-       (l/have hdir2 (os/is-dir? w2 dir) :by [(l/simp [os/is-dir? (And/left h2d) (And/left (And/right h2d))]) (l/exact hdir1)])
-       (l/if [hshort (< nw (l/int (count data)))]
-         [(l/have he := (os/posix-errno-preserves-world w2))
-          (l/set-local e2 :i64 (l/result w2 (os/posix-errno)))
-          (l/rw [e2_eq] :at he)
-          (l/set-local w2c :world (l/after w2 (os/posix-close fd)))
-          (l/have hc := (os/posix-close-spec w2 fd (str dir "/cfg")))
-          (l/have hcd := (os/posix-close-spec w2 fd dir))
-          (l/rw [w2c_eq] :at [hc hcd])
-          (l/have hdir2c (os/is-dir? w2c dir) :by [(l/simp [os/is-dir? (And/left hcd) (And/left (And/right hcd))]) (l/exact hdir2)])
-          (l/simp [save-config-cpp! w1_eq fd_eq hfd hlen-u64 w2_eq nw_eq hshort e2_eq (And/left he) w2c_eq
-                   hdir2c (And/left hc) (And/left (And/right hc)) hlive2 hdur2 hlive1 hdur1])
-          (l/if [hn (< nw 0)]
-            [(l/have he-nz := ((And/right he) (herr2 hn)))
-             (l/have he-w := (os/cpp-wrap-i32-in-range (-' 0 e2) (by l/omega) (by l/omega)))
-             (l/simp :at he-w)
-             (l/simp [hn he-w])
-             (l/intro _)
-             l/omega]
-            [(l/simp [hn])])]
-         [(l/have hfull (= nw (l/int (count data))) :by l/omega)
-          (l/obtain [hfd2 htmp2] := (hwr2 hfull))
-          (l/set-local w3 :world (l/after w2 (os/posix-fsync fd)))
-          (l/set-local rfs :i64  (l/result w2 (os/posix-fsync fd)))
-          (l/have h3 := (os/posix-fsync-file-spec w2 fd (str dir "/cfg.tmp") (str dir "/cfg") data (l/int (count data)) hfd2 htmp2 (cfg-tmp-not-cfg dir)))
-          (l/have h3d := (os/posix-fsync-file-spec w2 fd (str dir "/cfg.tmp") dir data (l/int (count data)) hfd2 htmp2 (cfg-tmp-not-dir dir)))
-          (l/rw [w3_eq rfs_eq] :at [h3 h3d])
-          (l/obtain [hlive3 [hdur3 [_ [_ [herr3 hsync3]]]]] := h3)
-          (l/have hdir3 (os/is-dir? w3 dir) :by [(l/simp [os/is-dir? (And/left h3d) (And/left (And/right h3d))]) (l/exact hdir2)])
-          (l/if [hfs (not= rfs 0)]
-            [(l/have he := (os/posix-errno-preserves-world w3))
-             (l/set-local e3 :i64 (l/result w3 (os/posix-errno)))
-             (l/rw [e3_eq] :at he)
-             (l/have he-nz := ((And/right he) (herr3 hfs)))
-             (l/have he-w := (os/cpp-wrap-i32-in-range (-' 0 e3) (by l/omega) (by l/omega)))
-             (l/simp :at he-w)
-             (l/set-local w3c :world (l/after w3 (os/posix-close fd)))
-             (l/have hc := (os/posix-close-spec w3 fd (str dir "/cfg")))
-             (l/have hcd := (os/posix-close-spec w3 fd dir))
-             (l/rw [w3c_eq] :at [hc hcd])
-             (l/have hdir3c (os/is-dir? w3c dir) :by [(l/simp [os/is-dir? (And/left hcd) (And/left (And/right hcd))]) (l/exact hdir3)])
-             (l/simp [save-config-cpp! w1_eq fd_eq hfd hlen-u64 w2_eq nw_eq hshort w3_eq rfs_eq hfs
-                      e3_eq (And/left he) he-w w3c_eq hdir3c (And/left hc) (And/left (And/right hc))
-                      hlive3 hdur3 hlive2 hdur2 hlive1 hdur1])
-             (l/intro _)
-             l/omega]
-            [(l/have hfs0 (= rfs 0) :by l/omega)
-             (l/have htmp3 := (hsync3 hfs0))
-             (l/set-local w4 :world (l/after w3 (os/posix-close fd)))
-             (l/have hc := (os/posix-close-spec w3 fd (str dir "/cfg")))
-             (l/have hcd := (os/posix-close-spec w3 fd dir))
-             (l/have hct := (os/posix-close-spec w3 fd (str dir "/cfg.tmp")))
-             (l/rw [w4_eq] :at [hc hcd hct])
-             (l/have hdir4 (os/is-dir? w4 dir) :by [(l/simp [os/is-dir? (And/left hcd) (And/left (And/right hcd))]) (l/exact hdir3)])
-             (l/have htmp4 (os/file-state? w4 (str dir "/cfg.tmp") data (l/int (count data)))
-               :by [(l/simp [os/file-state? os/file-live] :at [htmp3 hct ⊢]) (l/rw [(And/left hct)]) (l/exact htmp3)])
-             (l/set-local w5 :world (l/after w4 (os/posix-rename (str dir "/cfg.tmp") (str dir "/cfg"))))
-             (l/set-local rren :i64 (l/result w4 (os/posix-rename (str dir "/cfg.tmp") (str dir "/cfg"))))
-             (l/have h5 := (os/posix-rename-spec w4 (str dir "/cfg.tmp") (str dir "/cfg") dir data htmp4
-                             (cfg-tmp-not-cfg dir) (cfg-tmp-not-dir dir) (cfg-not-dir dir)))
-             (l/rw [w5_eq rren_eq] :at h5)
-             (l/obtain [hdur5 [hdird5 [hdirl5 [hlive5 [_ [_ [herr5 hren5]]]]]]] := h5)
-             (l/have hdir5 (os/is-dir? w5 dir) :by [(l/simp [os/is-dir? hdirl5 hdird5]) (l/exact hdir4)])
-             (l/if [hren (not= rren 0)]
-               [(l/have he := (os/posix-errno-preserves-world w5))
-                (l/set-local e5 :i64 (l/result w5 (os/posix-errno)))
-                (l/rw [e5_eq] :at he)
-                (l/have he-nz := ((And/right he) (herr5 hren)))
-                (l/have he-w := (os/cpp-wrap-i32-in-range (-' 0 e5) (by l/omega) (by l/omega)))
-                (l/simp :at he-w)
-                (l/simp [save-config-cpp! w1_eq fd_eq hfd hlen-u64 w2_eq nw_eq hshort w3_eq rfs_eq hfs0
-                         w4_eq w5_eq rren_eq hren e5_eq (And/left he) he-w hdir5 hlive5 hdur5
-                         (And/left hc) (And/left (And/right hc)) hlive3 hdur3 hlive2 hdur2 hlive1 hdur1])
-                (l/intro _)
-                l/omega]
-               [(l/have hren0 (= rren 0) :by l/omega)
-                (l/have hcur5 := (hren5 hren0))
-                (l/have hsync5 (synced-file-with? (os/file-live w5 (str dir "/cfg")) data)
-                  :by [(l/simp [synced-file-with? os/file-live os/file-state?] :at [hcur5 ⊢]) (l/exact hcur5)])
-                (l/set-local w6 :world (l/after w5 (os/posix-open dir 0 0)))
-                (l/set-local dfd :i64  (l/result w5 (os/posix-open dir 0 0)))
-                (l/have h6 := (os/posix-open-dir-spec w5 dir (str dir "/cfg") hdir5))
-                (l/have h6d := (os/posix-open-dir-spec w5 dir dir hdir5))
-                (l/rw [w6_eq dfd_eq] :at [h6 h6d])
-                (l/obtain [hlive6 [hdur6 [_ [_ [herr6 hdirfd6]]]]] := h6)
-                (l/have hdir6 (os/is-dir? w6 dir) :by [(l/simp [os/is-dir? (And/left h6d) (And/left (And/right h6d))]) (l/exact hdir5)])
-                (l/if [hdfd (< dfd 0)]
-                  [(l/have he := (os/posix-errno-preserves-world w6))
-                   (l/set-local e6 :i64 (l/result w6 (os/posix-errno)))
-                   (l/rw [e6_eq] :at he)
-                   (l/have he-nz := ((And/right he) (herr6 hdfd)))
-                   (l/have he-w := (os/cpp-wrap-i32-in-range (-' 0 e6) (by l/omega) (by l/omega)))
-                   (l/simp :at he-w)
-                   (l/simp [save-config-cpp! w1_eq fd_eq hfd hlen-u64 w2_eq nw_eq hshort w3_eq rfs_eq hfs0
-                            w4_eq w5_eq rren_eq hren0 w6_eq dfd_eq hdfd e6_eq (And/left he) he-w hdir6
-                            hlive6 hdur6 hsync5 hdur5 (And/left (And/right hc)) hdur3 hdur2 hdur1])
-                   (l/intro _)
-                   l/omega]
-                  [(l/have hdfd-ok := (hdirfd6 (by l/omega)))
-                   (l/set-local w7 :world (l/after w6 (os/posix-fsync dfd)))
-                   (l/set-local rds :i64  (l/result w6 (os/posix-fsync dfd)))
-                   (l/have h7 := (os/posix-fsync-dir-spec w6 dfd (str dir "/cfg") hdfd-ok))
-                   (l/have h7d := (os/posix-fsync-dir-spec w6 dfd dir hdfd-ok))
-                   (l/rw [w7_eq rds_eq] :at [h7 h7d])
-                   (l/obtain [hlive7 [hdur7 [_ [_ herr7]]]] := h7)
-                   (l/have hdir7 (os/is-dir? w7 dir)
-                     :by [(l/simp [os/is-dir? (And/left h7d) (And/left (And/right h7d))] :at [hdir6 ⊢])
-                          (l/split) [(l/simp [hdir6])] [(l/simp [hdir6])]])
-                   (l/have he := (os/posix-errno-preserves-world w7))
-                   (l/set-local e7 :i64 (l/result w7 (os/posix-errno)))
-                   (l/rw [e7_eq] :at he)
-                   (l/set-local w8 :world (l/after w7 (os/posix-close dfd)))
-                   (l/have hc2 := (os/posix-close-spec w7 dfd (str dir "/cfg")))
-                   (l/have hc2d := (os/posix-close-spec w7 dfd dir))
-                   (l/rw [w8_eq] :at [hc2 hc2d])
-                   (l/have hdir8 (os/is-dir? w8 dir) :by [(l/simp [os/is-dir? (And/left hc2d) (And/left (And/right hc2d))]) (l/exact hdir7)])
-                   (l/simp [save-config-cpp! w1_eq fd_eq hfd hlen-u64 w2_eq nw_eq hshort w3_eq rfs_eq hfs0
-                            w4_eq w5_eq rren_eq hren0 w6_eq dfd_eq hdfd w7_eq rds_eq e7_eq (And/left he) w8_eq
-                            hdir8 (And/left hc2) (And/left (And/right hc2)) hlive7 hdur7 hlive6 hsync5])
-                   (l/if [hr (= rds 0)]
-                     [(l/simp [hr hsync5])
-                      (l/simp [os/durable-file? os/file-live os/file-durable synced-file-with?] :at [hsync5 hc2 hlive7 hdur7 hlive6 ⊢])
-                      (l/rw [(And/left hc2) (And/left (And/right hc2)) hlive7 hdur7])
-                      (l/simp [hr hlive6 hsync5])]
-                     [(l/have he-nz := ((And/right he) (herr7 hr)))
-                      (l/have he-w := (os/cpp-wrap-i32-in-range (-' 0 e7) (by l/omega) (by l/omega)))
-                      (l/simp :at he-w)
-                      (l/simp [hr he-w hdur6 hdur5 (And/left (And/right hc)) hdur3 hdur2 hdur1])
-                      (l/intro _)
-                      l/omega])])])])])])]})
+  {:proof [(os/posix-auto save-config-cpp!)]})
 
 (l/defthm cpp-atomic-save-survives-power-loss
   "Under ANY syscall failure, partial write, or power cut at any step inside
@@ -492,19 +374,7 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
       (and (or (= bytes old) (= bytes data))
            (l/=> (= (l/result w (save-config-cpp! dir data)) 0)
                  (= bytes data)))))
-  {:proof
-   [(l/obtain [_ [hlive [hdur hok]]] := (save-config-cpp-step w dir data is-dir small))
-    (l/have hcand (os/atomic-candidate? (l/after w (save-config-cpp! dir data)) (str dir "/cfg") old data)
-      :by [(l/simp [os/atomic-candidate? os/durable-file? os/file-live os/file-durable synced-file-with?] :at [had-old hlive hdur ⊢])
-           (l/obtain (or hl1 hl2) := hlive)
-           [(l/obtain (or hd1 hd2) := hdur)
-            [(l/simp [hl1 hd1 had-old])]
-            [(l/simp [hl1 hd2 had-old])]]
-           [(l/obtain (or hd1 hd2) := hdur)
-            [(l/simp [hl2 hd1 had-old])]
-            [(l/simp [hl2 hd2 had-old])]]])
-    (l/refine [(os/atomic-candidate-survives-crash (l/after w (save-config-cpp! dir data)) (str dir "/cfg") old data hcand)
-               (fn [h0] (os/durable-file-survives-crash (l/after w (save-config-cpp! dir data)) (str dir "/cfg") data (hok h0)))])]})
+  {:proof [(os/posix-auto save-config-cpp!)]})
 
 ;; ---------------------------------------------------------------------------
 ;; 6b. Arbitrary Multi-Step / Arbitrary-Order Interleaving of Saves & Crashes
@@ -756,134 +626,7 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
       (and (or (= bytes old) (= bytes data))
            (l/=> (= (l/result w (save-config-jank! dir data)) 0)
                  (= bytes data)))))
-  {:proof
-   [(l/set-local w1 :world (l/after w (os/posix-open (str dir "/cfg.tmp") 577 420)))
-    (l/set-local fd :i64   (l/result w (os/posix-open (str dir "/cfg.tmp") 577 420)))
-    (l/have h1 := (os/posix-open-trunc-spec w (str dir "/cfg.tmp") (str dir "/cfg") 420 (cfg-tmp-not-cfg dir)))
-    (l/have h1d := (os/posix-open-trunc-spec w (str dir "/cfg.tmp") dir 420 (cfg-tmp-not-dir dir)))
-    (l/rw [w1_eq fd_eq] :at [h1 h1d])
-    (l/obtain [hlive1 [hdur1 [hfd-lo [hfd-hi [_ hopen1]]]]] := h1)
-    (l/have hdur1' (os/durable-file? w1 (str dir "/cfg") old)
-      :by [(l/simp [os/durable-file? os/file-live os/file-durable] :at [had-old hlive1 hdur1 ⊢])
-           (l/rw [hlive1 hdur1]) (l/exact had-old)])
-    (l/have hdir1 (os/is-dir? w1 dir) :by [(l/simp [os/is-dir? (And/left h1d) (And/left (And/right h1d))]) (l/exact is-dir)])
-    (l/if [hfd (< fd 0)]
-      [(l/simp [save-config-jank! w1_eq fd_eq hfd])
-       (l/exact (Or/left (os/durable-file-survives-crash w1 (str dir "/cfg") old hdur1')))]
-      [(l/obtain [hfd1 htmp1] := (hopen1 (by l/omega)))
-       (l/have hfd-i32 := (os/cpp-wrap-i32-in-range fd (by l/omega) (by l/omega)))
-       (l/have hlen-u64 := (os/cpp-wrap-u64-in-range (l/int (count data)) (by l/omega) (by l/omega)))
-       (l/set-local w2 :world (l/after w1 (os/posix-write fd data (count data))))
-       (l/set-local nw :i64   (l/result w1 (os/posix-write fd data (count data))))
-       (l/have h2 := (os/posix-write-full-spec w1 fd (str dir "/cfg.tmp") (str dir "/cfg") data hfd1 htmp1 (cfg-tmp-not-cfg dir)))
-       (l/have h2d := (os/posix-write-full-spec w1 fd (str dir "/cfg.tmp") dir data hfd1 htmp1 (cfg-tmp-not-dir dir)))
-       (l/rw [w2_eq nw_eq] :at [h2 h2d])
-       (l/obtain [hlive2 [hdur2 [_ [hnw-hi [_ hwr2]]]]] := h2)
-       (l/have hdur2' (os/durable-file? w2 (str dir "/cfg") old)
-         :by [(l/simp [os/durable-file? os/file-live os/file-durable] :at [hdur1' hlive2 hdur2 ⊢])
-              (l/rw [hlive2 hdur2]) (l/exact hdur1')])
-       (l/have hdir2 (os/is-dir? w2 dir) :by [(l/simp [os/is-dir? (And/left h2d) (And/left (And/right h2d))]) (l/exact hdir1)])
-       (l/if [hshort (< nw (l/int (count data)))]
-         [(l/set-local w2c :world (l/after w2 (os/posix-close fd)))
-          (l/have hc := (os/posix-close-spec w2 fd (str dir "/cfg")))
-          (l/rw [w2c_eq] :at hc)
-          (l/have hdur2c (os/durable-file? w2c (str dir "/cfg") old)
-            :by [(l/simp [os/durable-file? os/file-live os/file-durable] :at [hdur2' hc ⊢])
-                 (l/rw [(And/left hc) (And/left (And/right hc))]) (l/exact hdur2')])
-          (l/simp [save-config-jank! w1_eq fd_eq hfd hfd-i32 hlen-u64 w2_eq nw_eq hshort w2c_eq])
-          (l/exact (Or/left (os/durable-file-survives-crash w2c (str dir "/cfg") old hdur2c)))]
-         [(l/have hfull (= nw (l/int (count data))) :by l/omega)
-          (l/obtain [hfd2 htmp2] := (hwr2 hfull))
-          (l/set-local w3 :world (l/after w2 (os/posix-fsync fd)))
-          (l/set-local rfs :i64  (l/result w2 (os/posix-fsync fd)))
-          (l/have h3 := (os/posix-fsync-file-spec w2 fd (str dir "/cfg.tmp") (str dir "/cfg") data (l/int (count data)) hfd2 htmp2 (cfg-tmp-not-cfg dir)))
-          (l/have h3d := (os/posix-fsync-file-spec w2 fd (str dir "/cfg.tmp") dir data (l/int (count data)) hfd2 htmp2 (cfg-tmp-not-dir dir)))
-          (l/rw [w3_eq rfs_eq] :at [h3 h3d])
-          (l/obtain [hlive3 [hdur3 [_ [_ [_ hsync3]]]]] := h3)
-          (l/have hdur3' (os/durable-file? w3 (str dir "/cfg") old)
-            :by [(l/simp [os/durable-file? os/file-live os/file-durable] :at [hdur2' hlive3 hdur3 ⊢])
-                 (l/rw [hlive3 hdur3]) (l/exact hdur2')])
-          (l/have hdir3 (os/is-dir? w3 dir) :by [(l/simp [os/is-dir? (And/left h3d) (And/left (And/right h3d))]) (l/exact hdir2)])
-          (l/if [hfs (not= rfs 0)]
-            [(l/set-local w3c :world (l/after w3 (os/posix-close fd)))
-             (l/have hc := (os/posix-close-spec w3 fd (str dir "/cfg")))
-             (l/rw [w3c_eq] :at hc)
-             (l/have hdur3c (os/durable-file? w3c (str dir "/cfg") old)
-               :by [(l/simp [os/durable-file? os/file-live os/file-durable] :at [hdur3' hc ⊢])
-                    (l/rw [(And/left hc) (And/left (And/right hc))]) (l/exact hdur3')])
-             (l/simp [save-config-jank! w1_eq fd_eq hfd hfd-i32 hlen-u64 w2_eq nw_eq hshort w3_eq rfs_eq hfs w3c_eq])
-             (l/exact (Or/left (os/durable-file-survives-crash w3c (str dir "/cfg") old hdur3c)))]
-            [(l/have hfs0 (= rfs 0) :by l/omega)
-             (l/have htmp3 := (hsync3 hfs0))
-             (l/set-local w4 :world (l/after w3 (os/posix-close fd)))
-             (l/have hc := (os/posix-close-spec w3 fd (str dir "/cfg")))
-             (l/have hcd := (os/posix-close-spec w3 fd dir))
-             (l/have hct := (os/posix-close-spec w3 fd (str dir "/cfg.tmp")))
-             (l/rw [w4_eq] :at [hc hcd hct])
-             (l/have hdur4 (os/durable-file? w4 (str dir "/cfg") old)
-               :by [(l/simp [os/durable-file? os/file-live os/file-durable] :at [hdur3' hc ⊢])
-                    (l/rw [(And/left hc) (And/left (And/right hc))]) (l/exact hdur3')])
-             (l/have hdir4 (os/is-dir? w4 dir) :by [(l/simp [os/is-dir? (And/left hcd) (And/left (And/right hcd))]) (l/exact hdir3)])
-             (l/have htmp4 (os/file-state? w4 (str dir "/cfg.tmp") data (l/int (count data)))
-               :by [(l/simp [os/file-state? os/file-live] :at [htmp3 hct ⊢]) (l/rw [(And/left hct)]) (l/exact htmp3)])
-             (l/set-local w5 :world (l/after w4 (os/posix-rename (str dir "/cfg.tmp") (str dir "/cfg"))))
-             (l/set-local rren :i64 (l/result w4 (os/posix-rename (str dir "/cfg.tmp") (str dir "/cfg"))))
-             (l/have h5 := (os/posix-rename-spec w4 (str dir "/cfg.tmp") (str dir "/cfg") dir data htmp4
-                             (cfg-tmp-not-cfg dir) (cfg-tmp-not-dir dir) (cfg-not-dir dir)))
-             (l/rw [w5_eq rren_eq] :at h5)
-             (l/obtain [hdur5 [hdird5 [hdirl5 [hlive5 [_ [_ [_ hren5]]]]]]] := h5)
-             (l/have hdir5 (os/is-dir? w5 dir) :by [(l/simp [os/is-dir? hdirl5 hdird5]) (l/exact hdir4)])
-             (l/if [hren (not= rren 0)]
-               [(l/have hdur5' (os/durable-file? w5 (str dir "/cfg") old)
-                  :by [(l/simp [os/durable-file? os/file-live os/file-durable] :at [hdur4 hlive5 hdur5 ⊢])
-                       (l/simp [hren] :at hlive5)
-                       (l/rw [hlive5 hdur5]) (l/exact hdur4)])
-                (l/simp [save-config-jank! w1_eq fd_eq hfd hfd-i32 hlen-u64 w2_eq nw_eq hshort w3_eq rfs_eq hfs0
-                         w4_eq w5_eq rren_eq hren])
-                (l/exact (Or/left (os/durable-file-survives-crash w5 (str dir "/cfg") old hdur5')))]
-               [(l/have hren0 (= rren 0) :by l/omega)
-                (l/have hcur5 := (hren5 hren0))
-                (l/have hcand5 (os/atomic-candidate? w5 (str dir "/cfg") old data)
-                  :by [(l/simp [os/atomic-candidate? os/durable-file? os/file-state? os/file-live os/file-durable] :at [hdur4 hcur5 hdur5 ⊢])
-                       (l/rw [hdur5])
-                       (l/simp [hcur5 hdur4])])
-                (l/set-local w6 :world (l/after w5 (os/posix-open dir 0 0)))
-                (l/set-local dfd :i64  (l/result w5 (os/posix-open dir 0 0)))
-                (l/have h6 := (os/posix-open-dir-spec w5 dir (str dir "/cfg") hdir5))
-                (l/rw [w6_eq dfd_eq] :at h6)
-                (l/obtain [hlive6 [hdur6 [_ [_ [_ hdirfd6]]]]] := h6)
-                (l/have hcand6 (os/atomic-candidate? w6 (str dir "/cfg") old data)
-                  :by [(l/simp [os/atomic-candidate? os/file-live os/file-durable] :at [hcand5 hlive6 hdur6 ⊢])
-                       (l/rw [hlive6 hdur6]) (l/exact hcand5)])
-                (l/if [hdfd (< dfd 0)]
-                  [(l/simp [save-config-jank! w1_eq fd_eq hfd hfd-i32 hlen-u64 w2_eq nw_eq hshort w3_eq rfs_eq hfs0
-                            w4_eq w5_eq rren_eq hren0 w6_eq dfd_eq hdfd])
-                   (l/exact (os/atomic-candidate-survives-crash w6 (str dir "/cfg") old data hcand6))]
-                  [(l/have hdfd-ok := (hdirfd6 (by l/omega)))
-                   (l/set-local w7 :world (l/after w6 (os/posix-fsync dfd)))
-                   (l/set-local rds :i64  (l/result w6 (os/posix-fsync dfd)))
-                   (l/have h7 := (os/posix-fsync-dir-spec w6 dfd (str dir "/cfg") hdfd-ok))
-                   (l/rw [w7_eq rds_eq] :at h7)
-                   (l/obtain [hlive7 [hdur7 _]] := h7)
-                   (l/set-local w8 :world (l/after w7 (os/posix-close dfd)))
-                   (l/have hc2 := (os/posix-close-spec w7 dfd (str dir "/cfg")))
-                   (l/rw [w8_eq] :at hc2)
-                   (l/have hcand8 (os/atomic-candidate? w8 (str dir "/cfg") old data)
-                     :by [(l/simp [os/atomic-candidate? os/file-live os/file-durable] :at [hcand6 hlive7 hdur7 hc2 ⊢])
-                          (l/rw [(And/left hc2) (And/left (And/right hc2)) hlive7 hdur7])
-                          (l/split) [(l/simp [hcand6])] [(l/simp [hcand6])]])
-                   (l/if [hr (= rds 0)]
-                     [(l/simp [save-config-jank! w1_eq fd_eq hfd hfd-i32 hlen-u64 w2_eq nw_eq hshort w3_eq rfs_eq hfs0
-                               w4_eq w5_eq rren_eq hren0 w6_eq dfd_eq hdfd w7_eq rds_eq hr w8_eq])
-                      (l/have hdur8 (os/durable-file? w8 (str dir "/cfg") data)
-                        :by [(l/simp [os/durable-file? os/file-state? os/file-live os/file-durable] :at [hcur5 hlive6 hlive7 hdur7 hc2 ⊢])
-                             (l/rw [(And/left hc2) (And/left (And/right hc2)) hlive7 hdur7])
-                             (l/simp [hr hlive6 hcur5])])
-                      (l/refine [(os/atomic-candidate-survives-crash w8 (str dir "/cfg") old data hcand8)
-                                 (os/durable-file-survives-crash w8 (str dir "/cfg") data hdur8)])]
-                     [(l/simp [save-config-jank! w1_eq fd_eq hfd hfd-i32 hlen-u64 w2_eq nw_eq hshort w3_eq rfs_eq hfs0
-                               w4_eq w5_eq rren_eq hren0 w6_eq dfd_eq hdfd w7_eq rds_eq hr w8_eq])
-                      (l/exact (os/atomic-candidate-survives-crash w8 (str dir "/cfg") old data hcand8))])])])])])])]})
+  {:proof [(os/posix-auto save-config-jank!)]})
 
 (l/defmutant jank-direct-posix-mutant-skip-fsync
   "Dropping `(cpp/fsync fd)` in `save-config-jank!` breaks crash durability."
@@ -896,6 +639,133 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
   save-config-jank!
   {(cpp/fsync dfd) 0}
   {:noticed-by [jank-direct-posix-save-survives-power-loss]})
+
+;; ---------------------------------------------------------------------------
+;; 7b. Completely Different Real POSIX Protocol: Append-Only WAL Record Writer
+;;     Proved in 1 line with `os/posix-auto` + mutant + bug witness + manual `os/step-*`!
+;; ---------------------------------------------------------------------------
+
+(l/defthm cpp-wal-append-survives-power-loss
+  "Real C++ append-only WAL (`O_CREAT|O_WRONLY|O_APPEND` + `write` + `fsync` + `close`):
+  under ANY failure, short write, or crash, the existing WAL prefix `old` ALWAYS
+  survives at the front of the file; and if it returned 0, crash recovery MUST
+  see `(str old rec)`."
+  [[w :world] [path :string] [old :string] [rec :string]]
+  (l/given [had-old (os/durable-file? w path old)
+            small   (< (count rec) 2147483647)]
+    (let [bytes (-> (l/after w (append-wal-cpp! path rec))
+                    os/crash
+                    (os/file-bytes path))]
+      (and (= (subs bytes 0 (count old)) old)
+           (l/=> (= (l/result w (append-wal-cpp! path rec)) 0)
+                 (= bytes (str old rec))))))
+  {:proof [(os/posix-auto append-wal-cpp!)]})
+
+(l/defthm jank-wal-append-survives-power-loss
+  "Direct jank WAL append (`append-wal-jank!`) preserves prefix `old` on any crash
+  and commits `(str old rec)` when returning 0 — proved in 1 line with `os/posix-auto`."
+  [[w :world] [path :string] [old :string] [rec :string]]
+  (l/given [had-old (os/durable-file? w path old)
+            small   (< (count rec) 2147483647)]
+    (let [bytes (-> (l/after w (append-wal-jank! path rec))
+                    os/crash
+                    (os/file-bytes path))]
+      (and (= (subs bytes 0 (count old)) old)
+           (l/=> (= (l/result w (append-wal-jank! path rec)) 0)
+                 (= bytes (str old rec))))))
+  {:proof [(os/posix-auto append-wal-jank!)]})
+
+(l/defmutant jank-wal-append-mutant-skip-fsync
+  "Dropping `(cpp/fsync fd)` in `append-wal-jank!` breaks WAL durability on power loss."
+  append-wal-jank!
+  {(cpp/fsync fd) 0}
+  {:noticed-by [jank-wal-append-survives-power-loss]})
+
+(l/defthm cpp-wal-append-no-fsync-bug-witness
+  "CONSTRUCTIVE BUG WITNESS: Satisfies the EXACT positive precondition
+  `(os/durable-file? w0 \"/d/wal\" \"old\")`, yet `pf_wal_append_no_fsync` returns 0
+  and loses `\"rec\"` on a power cut (recovers `\"old\"` instead of `\"oldrec\"`)."
+  [[w :world]]
+  (let [f0 {:there true :bytes "old" :kept 3 :inode 1}
+        hd {:files [["/d/wal" f0]]
+            :durable-files [["/d/wal" f0]]
+            :fds []
+            :next-fd 3
+            :next-inode 2}
+        ok {:ok? true :err 0 :amount 100}
+        w0 (l/reset-in w os/os-disk
+                       {:active-host 0 :hosts [[0 hd]] :fates [ok ok]
+                        :crashes [{:lost true :left 0 :dir-reverted false}] :last-errno 0})]
+    (and (os/durable-file? w0 "/d/wal" "old")
+         (= (l/result w0 (append-wal-no-fsync! "/d/wal" "rec")) 0)
+         (= (-> (l/after w0 (append-wal-no-fsync! "/d/wal" "rec"))
+                os/crash
+                (os/file-bytes "/d/wal"))
+            "old")))
+  {:proof
+   [(l/simp [os/durable-file? os/file-bytes os/crash os/crash-os-disk-on os/crash-host-disk
+             os/crash-files os/crash-file append-wal-no-fsync!
+             os/posix-open os/posix-write os/posix-write-slice os/posix-close os/posix-errno
+             os/put-host-disk os/host-disk-of os/update-inode-file os/no-file os/closed-fd
+             os/empty-host-disk os/flag-set? os/alloc-fd os/alloc-inode os/taken-amount
+             os/write-bytes-at os/next-fate os/pop-fate os/next-crash os/pop-crash
+             os/cpp-wrap-i32 os/cpp-wrap-u64 l/jank-add l/jank-wrap32 l/jank-wrap64 get assoc subs mod quot])]})
+
+(l/defthm manual-step-wal-append-demo
+  "Layer-2 composable `os/step-*` macros: proving `append-wal-jank!` explicitly
+  at ~1 step per syscall with zero `set-local`/`obtain`/`cpp-wrap-i32` boilerplate."
+  [[w :world] [path :string] [old :string] [rec :string]]
+  (l/given [had-old (os/durable-file? w path old)
+            small   (< (count rec) 2147483647)]
+    (let [bytes (-> (l/after w (append-wal-jank! path rec))
+                    os/crash
+                    (os/file-bytes path))]
+      (and (= (subs bytes 0 (count old)) old)
+           (l/=> (= (l/result w (append-wal-jank! path rec)) 0)
+                 (= bytes (str old rec))))))
+  {:proof
+   [(l/have happ0 := (os/durable-implies-append-state w path old had-old))
+    (l/have hpref0 := (os/durable-implies-prefix w path old had-old))
+    (os/step-open-append! [w1 fd] [w path 1089 420 old (l/int (count old)) happ0]
+      :fail [hfd hsame _]
+      [(l/have hpref1 := (os/same-files-all-preserves-prefix w1 w path old hsame hpref0))
+       (l/simp [append-wal-jank! w1_eq fd_eq hfd (os/durable-prefix-survives-crash w1 path old hpref1)])]
+      :ok [hfd-lo _ hfd-w hsame hofd]
+      [(l/have hnotlt (not (< fd 0)) :by [l/omega])
+       (l/have happ1 := (os/same-files-all-preserves-append-state w1 w path old (l/int (count old)) hsame happ0))
+       (l/have hpref1 := (os/same-files-all-preserves-prefix w1 w path old hsame hpref0))
+       (l/have hlen-u64 := (os/cpp-wrap-u64-in-range (l/int (count rec)) (by l/omega) (by l/omega)))
+       (os/step-write-append! [w2 nw] [w1 fd path old (l/int (count old)) rec hofd happ1]
+         :fail [hnw hsame _]
+         [(l/have hlt (< nw (l/int (count rec))) :by [l/omega])
+          (l/have hpref2 := (os/same-files-all-preserves-prefix w2 w1 path old hsame hpref1))
+          (os/step-close! [w2c rc2] [w2 fd] [_ hsc _])
+          (l/have hpref2c := (os/same-files-all-preserves-prefix w2c w2 path old hsc hpref2))
+          (l/simp [append-wal-jank! w1_eq fd_eq hnotlt hfd-w hlen-u64 w2_eq nw_eq hlt w2c_eq
+                   (os/durable-prefix-survives-crash w2c path old hpref2c)])]
+         :short [_ hlt _ happ2]
+         [(l/have hpref2 := (os/append-state-implies-prefix w2 path (str old (subs rec 0 nw)) (l/int (count old)) old happ2
+                              (by l/omega) (by (l/simp [os/subs-concat-prefix]))))
+          (os/step-close! [w2c rc2] [w2 fd] [_ hsc _])
+          (l/have hpref2c := (os/same-files-all-preserves-prefix w2c w2 path old hsc hpref2))
+          (l/simp [append-wal-jank! w1_eq fd_eq hnotlt hfd-w hlen-u64 w2_eq nw_eq hlt w2c_eq
+                   (os/durable-prefix-survives-crash w2c path old hpref2c)])]
+         :ok [hnw _ hofd2 happ2]
+         [(l/have hpref2 := (os/append-state-implies-prefix w2 path (str old rec) (l/int (count old)) old happ2
+                              (by l/omega) (by (l/simp [os/subs-concat-prefix]))))
+          (os/step-fsync-append! [w3 rfs] [w2 fd path (str old rec) (l/int (count old)) hofd2 happ2]
+            :fail [hrfs hsame _]
+            [(l/have hpref3 := (os/same-files-all-preserves-prefix w3 w2 path old hsame hpref2))
+             (os/step-close! [w3c rc3] [w3 fd] [_ hsc _])
+             (l/have hpref3c := (os/same-files-all-preserves-prefix w3c w3 path old hsc hpref3))
+             (l/simp [append-wal-jank! w1_eq fd_eq hnotlt hfd-w hlen-u64 w2_eq nw_eq hnw w3_eq rfs_eq hrfs w3c_eq
+                      (os/durable-prefix-survives-crash w3c path old hpref3c)])]
+            :ok [hrfs _ hdur3]
+            [(os/step-close! [w4 rc4] [w3 fd] [_ hsc _])
+             (l/have hdur4 := (os/same-files-all-preserves-durable w4 w3 path (str old rec) hsc hdur3))
+             (l/simp [append-wal-jank! w1_eq fd_eq hnotlt hfd-w hlen-u64 w2_eq nw_eq hnw w3_eq rfs_eq hrfs w4_eq
+                      (os/durable-file-survives-crash w4 path (str old rec) hdur4)
+                      os/subs-concat-prefix])])])])]})
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Multi-Host Crash Isolation + Adversarial Network Drop Catching
@@ -938,6 +808,10 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
           got (host/read-text-file (str tmp-dir "/cfg"))
           rc2 (save-config-jank! tmp-dir "hello-posix-v2")
           got2 (host/read-text-file (str tmp-dir "/cfg"))
+          wal-path (str tmp-dir "/wal.log")
+          wrc1 (append-wal-cpp! wal-path "rec1|")
+          wrc2 (append-wal-jank! wal-path "rec2|")
+          wgot (host/read-text-file wal-path)
           t1 (call-mono-ns)
           t2 (call-mono-ns)]
       (println "posix-live-conformance:"
@@ -945,6 +819,9 @@ extern \"C\" long pf_send_msg(long sock, const char* data, long len) {
                     (= got "hello-posix-v1")
                     (= rc2 0)
                     (= got2 "hello-posix-v2")
+                    (= wrc1 0)
+                    (= wrc2 0)
+                    (= wgot "rec1|rec2|")
                     (= (call-u32-add 4294967295 1) 0)
                     (= (call-u32-sat-add 4294967295 5) 4294967295)
                     (<= t1 t2))))

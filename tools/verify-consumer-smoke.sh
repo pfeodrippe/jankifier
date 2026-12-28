@@ -139,9 +139,7 @@ cat > "$APP/proofs/my_app/proof/core_proof.jank" <<'EOF'
 (l/defthm mono-ns-nondecreasing
   [[w :world]]
   (>= (l/result w (app/mono-ns)) (os/mono-ns w))
-  {:proof [(l/simp [app/mono-ns os/mono-ns os/posix-clock-gettime-ns os/host-clock-of os/ts-reconstruct])
-           (l/split)
-           (l/all-goals l/omega)]})
+  {:proof [(os/posix-auto app/mono-ns)]})
 
 (l/defthm flip-sign-involutive
   [[u :i64]]

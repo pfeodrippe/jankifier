@@ -103,16 +103,26 @@ production builds carry zero Lean dependency):
   `l/defspec`, `l/defmutant` (verifies proofs fail when bugs are injected),
   `l/search!` (bounded counterexample search before proving), `l/explain`,
   `l/goals`, `l/check!`, `l/check-ns!`, and `l/audit`.
-- **Built-in lazy POSIX / OS fault models (`jank2lean.posix`):** real jank or
-  `cpp/raw` C/C++ code calling standard POSIX syscalls (`open`, `write`,
-  `pwrite`, `read`, `fsync`, `fdatasync`, `fcntl`, `ftruncate`, `close`,
-  `rename`, `unlink`, `mkdir`, `access`, `socket`, `connect`, `send`, `sendto`,
-  `recv`, `clock_gettime`, `errno`) translates automatically onto multi-host
-  fault-aware OS models (partial writes, `-errno` failures, unsynced file &
-  directory-entry power-loss recovery via 1-arity `os/crash`, adversarial
+- **Built-in lazy POSIX / OS fault models & proof automation (`jank2lean.posix`):**
+  real jank or `cpp/raw` C/C++ code calling standard POSIX syscalls (`open`,
+  `write`, `pwrite`, `read`, `fsync`, `fdatasync`, `fcntl`, `ftruncate`,
+  `close`, `rename`, `unlink`, `mkdir`, `access`, `socket`, `connect`, `send`,
+  `sendto`, `recv`, `clock_gettime`, `errno`) translates automatically onto
+  multi-host fault-aware OS models (partial writes, `-errno` failures, unsynced
+  file & directory-entry power-loss recovery via 1-arity `os/crash`, adversarial
   packet drops/dups/reordering, and `CLOCK_MONOTONIC` vs. `CLOCK_REALTIME` NTP
   jumps) with zero per-project `l/defcpp-model` boilerplate and zero overhead
-  for pure proofs.
+  for pure proofs. Ships two layers of POSIX proof automation backed by
+  universally-quantified `∀ p` `posix-*-elim` lemmas (zero new axioms):
+  - **1-line automatic proofs (`os/posix-auto`):** `[(os/posix-auto my/fn!)]`
+    symbolically steps straight-line POSIX chains (atomic temp+fsync+rename+dir-fsync,
+    append-only WAL writes + fsync, monotonic clocks, direct jank or `cpp/raw`)
+    with full mutant detection.
+  - **Composable manual steppers (`os/step-*`):** `os/step-open-trunc!`,
+    `os/step-open-append!`, `os/step-open-dir!`, `os/step-write!`,
+    `os/step-write-append!`, `os/step-fsync!`, `os/step-fsync-append!`,
+    `os/step-fsync-dir!`, `os/step-rename!`, `os/step-close!`, `os/step-errno!`
+    for custom loops, retries, or multi-file protocols.
 - **Deep-IR certification & binary verification:** `jank2lean.d2-cert`
   auto-certifies translated functions against an independent SSA Analyzer-IR
   interpreter (shrinking the translator TCB); `jank2lean.bin-verify` parses and
