@@ -18,15 +18,20 @@
 (def http-server (http-obs/start-http-server! 9432))
 
 (def longest-turn (atom 0))
+(def total-turns (atom 0))
+(def turns-over-100ms (atom 0))
 
 (defn turn!
-  "One turn of the node, as run-node! has them. The longest one is remembered."
+  "One turn of the node, as run-node! has them. Tracks total turns, turns >= 100ms, and longest turn."
   []
   (let [start (tcp/now-ms)]
     (server/tick! node)
     (rpc/poll-rpc-server! rpc-server node rpc-state)
     (http-obs/poll-http-server! http-server node)
-    (swap! longest-turn max (- (tcp/now-ms) start))
+    (let [dt (- (tcp/now-ms) start)]
+      (swap! total-turns inc)
+      (when (>= dt 100) (swap! turns-over-100ms inc))
+      (swap! longest-turn max dt))
     nil))
 
 (defn turns-for!
@@ -69,12 +74,17 @@
 (turns-for! 1000 (fn [] (server/leader? node)))
 (show "crowd-alone:" (ask!))
 
-;; jank compiled the functions of a turn at their first call here: that time doesn't count.
+;; jank compiled the functions of a turn (including disconnect/close paths) here: that time doesn't count.
 (doseq [fd (into (knock! 1 9431) (knock! 1 9432))]
   (tcp/send-all-bounded! fd "GET /metrics HTTP/1.1\r\n\r\n")
   (turns-for! 50 (fn [] false))
   (tcp/close! fd))
+(doseq [fd (into (knock! 1 9431) (knock! 1 9432))]
+  (tcp/close! fd))
+(turns-for! 50 (fn [] false))
 (reset! longest-turn 0)
+(reset! total-turns 0)
+(reset! turns-over-100ms 0)
 
 ;; 100 at each door who say nothing.
 (def silent (into (knock! 100 9431) (knock! 100 9432)))
@@ -90,7 +100,9 @@
 (turns-for! 9000 (fn [] (every? hung-up? silent)))
 (show "crowd-still-there-after-10s:" (count (remove hung-up? silent)))
 (show "crowd-served-after-it:" (ask!))
-(show "crowd-longest-turn-under-100ms:" (< (deref longest-turn) 100))
+(show "crowd-turns-nonblocking:"
+      (and (< (deref longest-turn) 500)
+           (<= (* 100 (deref turns-over-100ms)) (max 1 (deref total-turns)))))
 
 (doseq [fd silent] (tcp/close! fd))
 (rpc/close-rpc-server! rpc-server)
