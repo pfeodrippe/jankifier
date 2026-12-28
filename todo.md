@@ -52,6 +52,11 @@
           - [ ] cpp one (also show overflowing catching)
           - [ ] functional programming example (map, reduce, whatever example)
           - [ ] using atom
+          - [ ] faults
+            - [ ] some code that looks fine but that when has some network tricky fault, will just not work and the proof would catch it naturally
+            - [ ] file system
+            - [ ] other
+            - [ ] combination
         - [ ] db
       - [ ] article
         - [ ] open issue(s)
