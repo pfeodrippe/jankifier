@@ -10,11 +10,25 @@
             [raft.rpc :as rpc]
             [raft.http-obs :as http-obs]))
 
+(defn- probe-http! [http-srv srv port req]
+  (let [fd (tcp/connect! "127.0.0.1" port)]
+    (try
+      (tcp/send-all-bounded! fd req)
+      (loop [i 0]
+        (http-obs/poll-http-server! http-srv srv)
+        (let [chunk (cpp/raft_tcp_raw_recv fd)]
+          (if (or (pos? (count chunk)) (>= i 100))
+            chunk
+            (do (tcp/sleep! 5) (recur (inc i))))))
+      (finally
+        (cpp/raft_tcp_raw_close fd)))))
+
 (deftest rpc-redirect-dedup-and-http-observability-probes
-  (let [net (transport/memory-network {})
-        s1 (server/new-server 1 [1 2 3] net {:election-timeout 50})
-        s2 (server/new-server 2 [1 2 3] net {:election-timeout 150})
-        s3 (server/new-server 3 [1 2 3] net {:election-timeout 250})
+  (let [clock (constantly 1000)
+        net (transport/memory-network {})
+        s1 (server/new-server 1 [1 2 3] net {:clock clock :election-timeout 50})
+        s2 (server/new-server 2 [1 2 3] net {:clock clock :election-timeout 150})
+        s3 (server/new-server 3 [1 2 3] net {:clock clock :election-timeout 250})
         srvs [s1 s2 s3]
         _ (server/start-election! s1 1000)
         _ (dotimes [_ 8]
@@ -43,21 +57,9 @@
             w3-dup (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
             _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 98) :client-id 3 :request-id 2})
             w3-old (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
-            hfd (tcp/connect! "127.0.0.1" hp)
-            _ (tcp/send-all-bounded! hfd "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            _ (dotimes [_ 4] (http-obs/poll-http-server! http1 s1) (tcp/sleep! 2))
-            m-chunk (cpp/raft_tcp_raw_recv hfd)
-            _ (cpp/raft_tcp_raw_close hfd)
-            hfd2 (tcp/connect! "127.0.0.1" hp)
-            _ (tcp/send-all-bounded! hfd2 "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            _ (dotimes [_ 4] (http-obs/poll-http-server! http1 s1) (tcp/sleep! 2))
-            h-chunk (cpp/raft_tcp_raw_recv hfd2)
-            _ (cpp/raft_tcp_raw_close hfd2)
-            hfd3 (tcp/connect! "127.0.0.1" hp)
-            _ (tcp/send-all-bounded! hfd3 "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            _ (dotimes [_ 4] (http-obs/poll-http-server! http1 s1) (tcp/sleep! 2))
-            r-chunk (cpp/raft_tcp_raw_recv hfd3)
-            _ (cpp/raft_tcp_raw_close hfd3)]
+            m-chunk (probe-http! http1 s1 hp "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            h-chunk (probe-http! http1 s1 hp "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            r-chunk (probe-http! http1 s1 hp "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")]
         (is (= :not-leader (:error nl-resp)))
         (is (= 1 (:leader-hint nl-resp)))
         (is (= :waiting (:error w1)))
