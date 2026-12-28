@@ -1,27 +1,46 @@
 # Jankifier: reference
 
 This file is written and kept up to date by an AI assistant, as a reference for
-the project and how to use it. [README.md](README.md) is the author's own.
+the repository, all libraries published from it to Clojars, and how to use
+them. [README.md](README.md) is the author's own.
 
-Jankifier is a small library for [jank](https://jank-lang.org) which lets you
-write more jank and less C++:
+This repository hosts a family of [jank](https://jank-lang.org) libraries
+published to Clojars under `io.github.pfeodrippe/*`:
 
-- `jankifier.core`: macros which define C++ protocols, structs, and functions
-  from jank (`defcprotocol`, `defcstruct`, `defcstructs`, `defcfn`), and which
-  let C++ interop use their jank names (`cpp-type`, `cpp-cast`, `cpp-fn`).
-- [PROOFS.md](PROOFS.md): engineering handbook for writing Lean 4 proofs over
-  real jank programs with `jank2lean` and deterministic simulation.
-- `jankifier.nrepl`: a development-only plugin for jank's nREPL server, which
-  adds the ops CIDER (and other cider-nrepl clients) use for completion, docs
-  and running tests.
-- `jankifier.cpp`: helpers which turn jank data into C++ source, used by the
-  macros.
-
-It's also shipped with [clj-kondo](https://github.com/clj-kondo/clj-kondo)
-hooks for its macros.
+- **[`jankifier`](https://clojars.org/io.github.pfeodrippe/jankifier)**: C++ interop
+  macros (`defcprotocol`, `defcstruct`, `defcstructs`, `defcfn`, `cpp-type`,
+  `cpp-cast`, `cpp-fn`), `jankifier.nrepl` CIDER/Calva ops, and clj-kondo hooks.
+- **[`jank2lean`](https://clojars.org/io.github.pfeodrippe/jank2lean)**: in-process
+  Lean 4 theorem prover over real jank and C/C++ (`cpp/raw`) code, with built-in
+  lazy POSIX/OS fault primitives (`jank2lean.posix`), Deep-IR certification
+  (`jank2lean.d2-cert`), binary/IR verification (`jank2lean.bin-verify`), and
+  REPL-driven proving. See also [jank2lean/README.md](jank2lean/README.md) and
+  [PROOFS.md](PROOFS.md).
+- **[`raft`](https://clojars.org/io.github.pfeodrippe/raft)**: formally verified
+  Raft consensus library in jank with zero runtime Lean dependency
+  ([raft/README.md](raft/README.md)).
+- **[`db`](https://clojars.org/io.github.pfeodrippe/db)**: strictly serializable,
+  MVCC replicated ordered key-value database built on `raft` with zero runtime
+  Lean dependency ([db/README.md](db/README.md)).
+- **[`cards`](https://clojars.org/io.github.pfeodrippe/cards)**: in-process Dear
+  ImGui card window following a jank REPL ([cards/README.md](cards/README.md)).
+- **[`supercollider-sys`](https://clojars.org/io.github.pfeodrippe/supercollider-sys)**,
+  **[`bomsom`](https://clojars.org/io.github.pfeodrippe/bomsom)**, and
+  **[`bomsom-viz`](https://clojars.org/io.github.pfeodrippe/bomsom-viz)**:
+  embedded SuperCollider (`libscsynth` + `sclang`), REPL-driven sound synthesis,
+  and live audio UI cards ([supercollider-sys/README.md](supercollider-sys/README.md),
+  [bomsom/README.md](bomsom/README.md)).
 
 ## Contents
 
+- [Libraries in this repository](#libraries-in-this-repository)
+  - [jankifier](#lib-jankifier)
+  - [jank2lean](#lib-jank2lean)
+  - [raft](#lib-raft)
+  - [db](#lib-db)
+  - [cards](#lib-cards)
+  - [supercollider-sys, bomsom and bomsom-viz](#lib-audio)
+  - [Examples and companion directories](#examples-and-companion-directories)
 - [Installing](#installing)
 - [A first example](#a-first-example)
 - [Types](#types)
@@ -35,18 +54,204 @@ hooks for its macros.
 - [Developing jankifier](#developing-jankifier)
 - [Limitations](#limitations)
 
+## Libraries in this repository
+
+Every push to `main` touching library code publishes an immutable release
+version `YYYY.MM.DD-<sha7>` (for example `2026.12.28-edaa9c9`) to Clojars and
+verifies installation, production execution, Lean 4 proofs, and CIDER nREPL
+jack-in from live Clojars on both Linux x86-64 and macOS ARM64.
+
+| Artifact | Clojars | Role | Docs |
+|---|---|---|---|
+| `io.github.pfeodrippe/jankifier` | [Clojars](https://clojars.org/io.github.pfeodrippe/jankifier) | C++ interop macros, CIDER nREPL ops, clj-kondo hooks | This file, [README.md](README.md) |
+| `io.github.pfeodrippe/jank2lean` | [Clojars](https://clojars.org/io.github.pfeodrippe/jank2lean) | In-process Lean 4 formal prover for jank & C/C++ (`:dev` dep) | [jank2lean/README.md](jank2lean/README.md), [PROOFS.md](PROOFS.md) |
+| `io.github.pfeodrippe/raft` | [Clojars](https://clojars.org/io.github.pfeodrippe/raft) | Formally verified Raft consensus library (zero Lean runtime dep) | [raft/README.md](raft/README.md) |
+| `io.github.pfeodrippe/db` | [Clojars](https://clojars.org/io.github.pfeodrippe/db) | Strictly serializable MVCC replicated ordered KV database | [db/README.md](db/README.md) |
+| `io.github.pfeodrippe/cards` | [Clojars](https://clojars.org/io.github.pfeodrippe/cards) | In-process Dear ImGui card window following a jank REPL | [cards/README.md](cards/README.md) |
+| `io.github.pfeodrippe/supercollider-sys` | [Clojars](https://clojars.org/io.github.pfeodrippe/supercollider-sys) | Embedded SuperCollider `libscsynth`, UGens, C API, and `sclang` | [supercollider-sys/README.md](supercollider-sys/README.md) |
+| `io.github.pfeodrippe/bomsom` | [Clojars](https://clojars.org/io.github.pfeodrippe/bomsom) | REPL-driven audio synthesis on in-process SuperCollider | [bomsom/README.md](bomsom/README.md) |
+| `io.github.pfeodrippe/bomsom-viz` | [Clojars](https://clojars.org/io.github.pfeodrippe/bomsom-viz) | Real-time `cards` widgets for `bomsom` (levels, scope, spectrum, sliders) | [bomsom/README.md](bomsom/README.md) |
+
+### <a id="lib-jankifier"></a>`io.github.pfeodrippe/jankifier`
+
+Core C++ interop macros and developer tooling for jank (documented in full in
+the sections below):
+
+- `jankifier.core`: `defcprotocol`, `defcstruct`, `defcstructs`, `defcfn`,
+  `cpp-type`, `cpp-cast`, `cpp-fn` — define C++ structs, vtable protocols, and
+  functions in idiomatic jank with zero-copy map conversion and compile-time
+  checks.
+- `jankifier.nrepl`: adds CIDER / Calva nREPL ops (`complete`, `info`, `eldoc`,
+  `lookup`, `test`, `test-var-query`, `test-all`, `retest`, `test-stacktrace`)
+  and fixes `eval-error` completion framing.
+- `jankifier.cpp`: data-to-C++ codegen helpers.
+- Ships exported `clj-kondo` hooks in the JAR.
+
+### <a id="lib-jank2lean"></a>`io.github.pfeodrippe/jank2lean`
+
+In-process Lean 4 formal verification library for real jank and C/C++ code
+(normally added under `:profiles {:dev ...}` with proofs in `proofs/` so
+production builds carry zero Lean dependency):
+
+- **Direct jank → Lean 4 translation (`jank2lean`):** translates live jank
+  Analyzer IR (pure functions, persistent collections, `atom`s, `try`/`catch`,
+  `loop`/`recur`, records/ADTs/protocols/multimethods, fixed-width integers,
+  IEEE 754 `:f64`, and `libclang`-parsed C++ structs & free functions) into
+  Lean 4 and kernel-checks theorems using only standard Lean axioms
+  (`propext`, `Classical.choice`, `Quot.sound`).
+- **Proof & mutation testing DSL:** `l/defthm`, `l/deflemma`, `l/defprop`,
+  `l/defspec`, `l/defmutant` (verifies proofs fail when bugs are injected),
+  `l/search!` (bounded counterexample search before proving), `l/explain`,
+  `l/goals`, `l/check!`, `l/check-ns!`, and `l/audit`.
+- **Built-in lazy POSIX / OS fault models (`jank2lean.posix`):** real jank or
+  `cpp/raw` C/C++ code calling standard POSIX syscalls (`open`, `write`,
+  `pwrite`, `read`, `fsync`, `fdatasync`, `fcntl`, `ftruncate`, `close`,
+  `rename`, `unlink`, `mkdir`, `access`, `socket`, `connect`, `send`, `sendto`,
+  `recv`, `clock_gettime`, `errno`) translates automatically onto multi-host
+  fault-aware OS models (partial writes, `-errno` failures, unsynced file &
+  directory-entry power-loss recovery via 1-arity `os/crash`, adversarial
+  packet drops/dups/reordering, and `CLOCK_MONOTONIC` vs. `CLOCK_REALTIME` NTP
+  jumps) with zero per-project `l/defcpp-model` boilerplate and zero overhead
+  for pure proofs.
+- **Deep-IR certification & binary verification:** `jank2lean.d2-cert`
+  auto-certifies translated functions against an independent SSA Analyzer-IR
+  interpreter (shrinking the translator TCB); `jank2lean.bin-verify` parses and
+  cross-checks compiled Mach-O64 / ELF64 / LLVM `.ll` binaries and `clang++ -O2`
+  C++ structs.
+- **REPL & CLI runners:** `jank2lean.repl` (`lein repl` / CIDER jack-in) and
+  `jank2lean.main` (`lein prove`).
+
+### <a id="lib-raft"></a>`io.github.pfeodrippe/raft`
+
+Production-oriented Raft consensus library written in jank with **zero runtime
+Lean dependency** and 100% function-level proof coverage (659 theorems, 70
+mutants across 36 shards in `raft/proofs/`):
+
+- **Consensus:** leader election, PreVote (§9.6), CheckQuorum leader step-down
+  (§6.2), Log Matching, Leader Completeness, State Machine Safety, ReadIndex
+  linearizable reads (§6.4), leader transfer (`TimeoutNow`), single-server
+  dynamic membership (`add-peer`, `remove-peer`), non-voting learners, and
+  batched/pipelined `AppendEntries`.
+- **Durability (`raft.storage`, `raft.durable`, `raft.bin`):** CRC32-framed
+  WAL (`raft.log`) with `F_FULLFSYNC`/`fsync` + parent-directory `fsync`,
+  incremental non-blocking compaction, and proved crash recovery.
+- **Networking, security & observability:** non-blocking `poll` TCP + mutual
+  TLS (OpenSSL) with zero-downtime `SIGHUP` certificate hot-reload, binary TLV
+  client/admin RPC (`raft.rpc`) with auto-redirecting client and linearizable
+  client dedup, and HTTP/1.1 `/metrics` (Prometheus), `/healthz`, `/readyz`
+  (`raft.http-obs`).
+- **Explicit typed I/O (`defcprotocol`):** `Disk`, `Links`, `PeerWire`, and
+  `Observer` are injected explicitly for deterministic simulation and proving.
+
+### <a id="lib-db"></a>`io.github.pfeodrippe/db`
+
+Strictly serializable, multi-version (MVCC) replicated ordered key-value
+database built on `io.github.pfeodrippe/raft` with **zero runtime Lean
+dependency** (287 theorems across 30 shards in `db/proofs/`):
+
+- **Transactions (`db.client`):** multi-key optimistic serializable
+  transactions via `(db/transact! conn (fn [tx] ...))` with `db/get`,
+  `db/put!`, `db/delete!`, and range `db/scan`, automatic leader discovery,
+  retries, and at-most-once execution.
+- **MVCC & storage engine:** non-blocking snapshot reads over up to 10,000
+  versions, order-preserving binary tuple keys (`db.tuple/pack`,
+  `db.tuple/unpack`), LSM-style SSTables with bloom filters, background
+  flushing/compaction, key watches, and snapshot restore.
+
+### <a id="lib-cards"></a>`io.github.pfeodrippe/cards`
+
+In-process Dear ImGui card window following a jank REPL (inspired by Portal,
+but running inside the same process with zero serialization):
+
+- Displays values sent via `(tap> value)` and optionally every REPL evaluation.
+- Supports custom card renderers and pinned cards bound to atoms that redraw
+  live program memory (audio buses, tensors, state) every frame and mutate it
+  directly from ImGui widgets.
+- Serves jank's nREPL server enhanced with `jankifier.nrepl` ops.
+
+### <a id="lib-audio"></a>`supercollider-sys`, `bomsom` and `bomsom-viz`
+
+- **`io.github.pfeodrippe/supercollider-sys`:** embeds SuperCollider 3.14.1's
+  audio server (`libscsynth`), 26 UGen plugins, C headers, and headless
+  `sclang` directly in jank via `jank-build.bb`.
+- **`io.github.pfeodrippe/bomsom`:** drives the in-process SuperCollider server
+  from the jank REPL with OSC encoding/decoding, `World_SendPacket`, and
+  SynthDefs (`bomsom.core`).
+- **`io.github.pfeodrippe/bomsom-viz`:** real-time `cards` UI widgets for
+  `bomsom` (server stats/CPU, level meters, oscilloscope, spectrum analyzer,
+  and interactive synth control sliders).
+
+### Examples and companion directories
+
+- [examples/misc](examples/misc/project.clj): standalone Leiningen jank project
+  consuming `jankifier`, `db`, and `jank2lean` directly from Clojars, with
+  examples and proofs covering DB tuple keys, nested functions, C++ overflow
+  catching, functional combinators, atoms, real POSIX crash-safe file writes,
+  monotonic vs. realtime clocks, fencing tokens, and combined faults.
+- [hitchhikers-guide](hitchhikers-guide/README.md): Lean 4 / `jank2lean`
+  learning proofs (92 theorems).
+- [specs](specs/README.md): Veil/TLA+ models and conformance harnesses.
+
 ## Installing
 
-Jankifier is a source library: jank compiles its `.jank` files along with your
-project. It has no dependencies other than jank.
+All libraries are published to Clojars under `io.github.pfeodrippe/*` as
+immutable `YYYY.MM.DD-<sha7>` releases (check the Clojars links above for the
+latest version; e.g. `2026.12.28-edaa9c9`).
 
-It will be published to Clojars as `io.github.pfeodrippe/jankifier`. Until
-then, add it as a git submodule (or any checkout) and put its `src` in your
-project's `:source-paths`:
+### From Clojars (recommended)
+
+Put runtime libraries in `:dependencies`, and keep `jank2lean` in `:profiles
+{:dev ...}` with proofs in `proofs/` so production builds have zero Lean
+dependency:
+
+```clojure
+(defproject my-app "0.1.0-SNAPSHOT"
+  :dependencies [[io.github.pfeodrippe/jankifier "2026.12.28-edaa9c9"]
+                 [io.github.pfeodrippe/db "2026.12.28-edaa9c9"]]
+  :plugins [[org.jank-lang/lein-jank "2026.11-1"]]
+  :middleware [leiningen.jank/middleware]
+  :source-paths ["src"]
+  :main my-app.core
+  :jank {:optimization-level 0
+         :static? false}
+  :profiles {:dev {:dependencies [[io.github.pfeodrippe/jank2lean "2026.12.28-edaa9c9"]]
+                   :source-paths ["proofs"]}}
+  :aliases {"repl"  ["run" "-m" "jank2lean.repl" "--"]
+            "prove" ["run" "-m" "jank2lean.main" "--"]})
+```
+
+Then run:
+
+```sh
+# Production run (no jank2lean / Lean on classpath)
+lein with-profile -dev run
+
+# Run Lean 4 proofs from the CLI
+lein prove proofs/my_app/proof/core.jank '@check my-app.proof.core'
+
+# Start REPL / CIDER jack-in with jank2lean + jankifier.nrepl loaded
+lein repl
+```
+
+See [examples/misc](examples/misc/project.clj) for a complete runnable
+consumer project.
+
+**System prerequisites:**
+- `jank`, Leiningen, and Babashka (`bb`)
+- OpenSSL (`libssl-dev` on Linux, `openssl@3` via Homebrew on macOS) if using
+  `raft` or `db`
+- `elan` (Lean 4) and `libclang` (`libclang-dev` on Linux, Xcode CLT / LLVM on
+  macOS) when using `jank2lean` in `:dev` (the first `:dev` run compiles the
+  Lean bridge and AOT module cache once into `~/.cache/jank2lean`)
+
+### From a git submodule / local checkout
+
+You can also add this repository as a git submodule and put `src` (and
+optionally `jank2lean/src`, `raft/src`, `db/src`) on `:source-paths`:
 
 ```clojure
 (defproject my-app "0.1.0"
-  :plugins [[org.jank-lang/lein-jank "2026.10-1"]]
+  :plugins [[org.jank-lang/lein-jank "2026.11-1"]]
   :middleware [leiningen.jank/middleware]
   :source-paths ["src" "lib/jankifier/src"])
 ```
@@ -245,39 +450,6 @@ Default, `:const` and `:var` values are numbers, booleans, strings or nil.
 
 The var `Name` keeps the struct's description in its metadata, under
 `:jankifier/struct`, which is how other macros resolve `Name` to its C++ name.
-
-## defcprotocol
-
-```clojure
-(defcprotocol Disk
-  "Strictly-typed durable file operations."
-  (file-exists? :bool   [[this Disk] [path :string]])
-  (write-to!    :void   [[this Disk] [path :string] [add? :bool] [data :string]])
-  (read-file    :string [[this Disk] [path :string]]))
-```
-
-Defines a strictly-typed C++ protocol with runtime-checked vtable dispatch
-(`Disk?` predicate + one dispatch function per method) and zero `object_ref`
-untyped defaults. Any `defcstruct` can implement one or more protocols inline
-using Clojure `defrecord`-style blocks (no `fn` keyword inside protocol blocks):
-
-```clojure
-(defcstruct OsDisk
-  "POSIX implementation of Disk."
-  []
-  Disk
-  (file-exists? :bool [[this OsDisk] [path :string]]
-    (os-file-exists? path))
-  (write-to! :void [[this OsDisk] [path :string] [add? :bool] [data :string]]
-    (write-os-file! path add? data))
-  (read-file :string [[this OsDisk] [path :string]]
-    (bin/read-file path)))
-```
-
-`defcstruct` instances implementing protocols store an uncollectable static
-vtable descriptor alongside GC-managed fields, enabling zero-`with-redefs`
-explicit I/O injection across production code, deterministic simulators, and
-`jank2lean` proofs (`l/model-cprotocols!`).
 
 ## defcstructs
 

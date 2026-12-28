@@ -17,7 +17,25 @@ concatenate strings for cpp/raw usage.
 
 ## How to use it
 
-Git submodule it into your project (on your own peril) and use it.
+All libraries in this repository are published to Clojars as immutable
+`YYYY.MM.DD-<sha7>` releases (e.g. `2026.12.28-edaa9c9`), or you can git
+submodule it into your project (on your own peril). See
+[README_AI.md](README_AI.md) for detailed library docs and
+[examples/misc](examples/misc/project.clj) for a standalone project using
+`jankifier`, `db`, and `jank2lean` from Clojars.
+
+### Clojars
+
+| Library | Clojars | What it is |
+|---|---|---|
+| `jankifier` | [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/jankifier.svg)](https://clojars.org/io.github.pfeodrippe/jankifier) [`io.github.pfeodrippe/jankifier`](https://clojars.org/io.github.pfeodrippe/jankifier) | C++ interop macros (`defcstruct`, `defcfn`, `defcprotocol`), CIDER nREPL ops, clj-kondo hooks |
+| `jank2lean` | [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/jank2lean.svg)](https://clojars.org/io.github.pfeodrippe/jank2lean) [`io.github.pfeodrippe/jank2lean`](https://clojars.org/io.github.pfeodrippe/jank2lean) | In-process Lean 4 prover for real jank & C/C++ code with built-in POSIX/OS fault models (`:dev` dep) |
+| `raft` | [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/raft.svg)](https://clojars.org/io.github.pfeodrippe/raft) [`io.github.pfeodrippe/raft`](https://clojars.org/io.github.pfeodrippe/raft) | Formally verified Raft consensus library in jank (zero runtime Lean dep) |
+| `db` | [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/db.svg)](https://clojars.org/io.github.pfeodrippe/db) [`io.github.pfeodrippe/db`](https://clojars.org/io.github.pfeodrippe/db) | Strictly serializable, MVCC replicated ordered KV database built on `raft` |
+| `cards` | [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/cards.svg)](https://clojars.org/io.github.pfeodrippe/cards) [`io.github.pfeodrippe/cards`](https://clojars.org/io.github.pfeodrippe/cards) | In-process Dear ImGui card window following a jank REPL (`tap>` / live widgets) |
+| `supercollider-sys` | [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/supercollider-sys.svg)](https://clojars.org/io.github.pfeodrippe/supercollider-sys) [`io.github.pfeodrippe/supercollider-sys`](https://clojars.org/io.github.pfeodrippe/supercollider-sys) | Embedded SuperCollider audio server (`libscsynth`), UGen plugins, C API, and `sclang` |
+| `bomsom` | [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/bomsom.svg)](https://clojars.org/io.github.pfeodrippe/bomsom) [`io.github.pfeodrippe/bomsom`](https://clojars.org/io.github.pfeodrippe/bomsom) | REPL-driven sound synthesis in jank over in-process SuperCollider |
+| `bomsom-viz` | [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/bomsom-viz.svg)](https://clojars.org/io.github.pfeodrippe/bomsom-viz) [`io.github.pfeodrippe/bomsom-viz`](https://clojars.org/io.github.pfeodrippe/bomsom-viz) | Live `cards` UI widgets for `bomsom` (meters, scope, spectrum, synth sliders) |
 
 ## TODOs
 
