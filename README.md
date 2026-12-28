@@ -17,8 +17,6 @@ concatenate strings for cpp/raw usage.
 
 ## How to use it
 
-Git submodule it into your project (on your own peril) and use it.
-
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/jankifier.svg)](https://clojars.org/io.github.pfeodrippe/jankifier)
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/jank2lean.svg)](https://clojars.org/io.github.pfeodrippe/jank2lean)
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/raft.svg)](https://clojars.org/io.github.pfeodrippe/raft)
@@ -27,6 +25,8 @@ Git submodule it into your project (on your own peril) and use it.
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/supercollider-sys.svg)](https://clojars.org/io.github.pfeodrippe/supercollider-sys)
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/bomsom.svg)](https://clojars.org/io.github.pfeodrippe/bomsom)
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/bomsom-viz.svg)](https://clojars.org/io.github.pfeodrippe/bomsom-viz)
+
+Sample project: [examples/misc](examples/misc)
 
 ## TODOs
 
