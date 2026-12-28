@@ -17,16 +17,16 @@ concatenate strings for cpp/raw usage.
 
 ## How to use it
 
-Git submodule it into your project (on your own peril) and use it, or pull from Clojars:
+Git submodule it into your project (on your own peril) and use it.
 
-- https://clojars.org/io.github.pfeodrippe/jankifier
-- https://clojars.org/io.github.pfeodrippe/jank2lean
-- https://clojars.org/io.github.pfeodrippe/raft
-- https://clojars.org/io.github.pfeodrippe/db
-- https://clojars.org/io.github.pfeodrippe/cards
-- https://clojars.org/io.github.pfeodrippe/supercollider-sys
-- https://clojars.org/io.github.pfeodrippe/bomsom
-- https://clojars.org/io.github.pfeodrippe/bomsom-viz
+[![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/jankifier.svg)](https://clojars.org/io.github.pfeodrippe/jankifier)
+[![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/jank2lean.svg)](https://clojars.org/io.github.pfeodrippe/jank2lean)
+[![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/raft.svg)](https://clojars.org/io.github.pfeodrippe/raft)
+[![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/db.svg)](https://clojars.org/io.github.pfeodrippe/db)
+[![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/cards.svg)](https://clojars.org/io.github.pfeodrippe/cards)
+[![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/supercollider-sys.svg)](https://clojars.org/io.github.pfeodrippe/supercollider-sys)
+[![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/bomsom.svg)](https://clojars.org/io.github.pfeodrippe/bomsom)
+[![Clojars Project](https://img.shields.io/clojars/v/io.github.pfeodrippe/bomsom-viz.svg)](https://clojars.org/io.github.pfeodrippe/bomsom-viz)
 
 ## TODOs
 
