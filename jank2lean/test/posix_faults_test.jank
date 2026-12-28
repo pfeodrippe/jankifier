@@ -10,10 +10,12 @@
     and directly in jank (`open`/`write`/`fsync`/`close`/`rename`/`sync-dir`),
     4 buggy C++ mutants + 2 real `l/defmutant`s, arbitrary multi-step interleavings,
     multi-host crash isolation, and adversarial network drops."
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
             [jank2lean :as l :refer [by ?_]]
             [jank2lean.host :as host]
             [jank2lean.posix :as os]
+            [jank2lean.runtime :as rt]
             [lean.and :as And]
             [lean.int :as Int]
             [lean.or :as Or]))
@@ -979,3 +981,48 @@ extern \"C\" long pf_open_append(const char* path) {
         (is (<= t1 t2)))
       (finally
         (host/remove-path-all tmp-dir)))))
+
+(deftest let-int-literal-typed-in-ir
+  ;; Regression for cross-jank-version unfolded `(let [one 1] ... one ...)`:
+  ;; when `jank`'s analyzer keeps `one` as a `local_reference` instead of
+  ;; constant-folding it (as happens on newer jank builds in CI), the emitted
+  ;; Lean `let` MUST annotate `: Int32` so Lean does not default `one` to `Nat`
+  ;; and fail on `((one).toInt)` when passing `one` to an `:i64` parameter.
+  (let [one-ref {"kind" "local_reference" "form" 'one "name" 'one}
+        fd-ref  {"kind" "local_reference" "form" 'fd  "name" 'fd}
+        lit1    {"kind" "cpp_literal" "form" 1 "data" 1}
+        lit0    {"kind" "primitive_literal" "form" 0 "data" 0}
+        lit4130 {"kind" "primitive_literal" "form" 4130 "data" 4130}
+        call-so {"kind" "call"
+                 "form" '(jank2lean.posix/posix-setsockopt fd 1 4130 one)
+                 "source" {"kind" "var_deref"
+                           "form" 'jank2lean.posix/posix-setsockopt
+                           "qualified_name" 'jank2lean.posix/posix-setsockopt}
+                 "args" [fd-ref lit1 lit4130 one-ref]}
+        eq-call {"kind" "call"
+                 "form" '(= (jank2lean.posix/posix-setsockopt fd 1 4130 one) 0)
+                 "source" {"kind" "var_deref"
+                           "form" 'jank2lean.posix/=
+                           "qualified_name" 'jank2lean.posix/=}
+                 "args" [call-so lit0]}
+        let-ir  {"kind" "let" "loop_kind" "normal"
+                 "pairs" [['one lit1]]
+                 "body" eq-call}
+        env     {:ns "jank2lean.posix" :bound ['fd] :local-types {"fd" "Int"}
+                 :state-var "jank_s" :state-fns {"jank2lean.posix/posix-setsockopt" true}
+                 :names {"jank2lean.posix/posix-setsockopt" "posix_setsockopt"}
+                 :types {} :fn-arities {}}
+        pure-env (dissoc env :state-var :state-fns)
+        state-lean (rt/ir-state-pair let-ir env)
+        pure-lean  (rt/ir-expr->lean let-ir pure-env)
+        thr-body   {"kind" "if_"
+                    "condition" {"kind" "primitive_literal" "data" true}
+                    "then" {"kind" "call"
+                            "form" '(+ fd one)
+                            "source" {"kind" "var_deref" "qualified_name" 'clojure.core/+}
+                            "args" [fd-ref one-ref]}
+                    "else" {"kind" "throw_" "value" {"kind" "primitive_literal" "data" "boom"}}}
+        exc-lean   (rt/ir-except-let [['one lit1]] thr-body pure-env "Int")]
+    (is (str/includes? state-lean "(let one : Int32 := 1;"))
+    (is (str/includes? pure-lean  "(let one : Int32 := 1;"))
+    (is (str/includes? exc-lean   "(let one : Int32 := 1;"))))

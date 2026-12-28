@@ -6596,28 +6596,22 @@
             nil-info (assoc-in [:nil-test-locals nm] nil-info)
             opt-alias (assoc-in [:option-aliases nm] opt-alias))}))
 
-(declare ir-num-lit?)
-
-(defn ir-chosen-number?
-  "Whether `e` is one number or another, as (if c 3 4): Lean takes such ones for a Nat."
-  [e]
-  (and (map? e)
-       (= (get e "kind") "if_")
-       (every? (fn [x] (or (ir-num-lit? x) (ir-chosen-number? x)))
-               [(get e "then") (get e "else")])))
+(declare ir-untyped-int-lit?)
 
 (defn ir-let-pure
   "`(let x := v; rest)` for a `v` that neither touches the world nor throws."
   [b {:keys [value value-env decide? env]} rest-s]
-  (str "(let " (lean-ident (name b))
-       (if (ir-chosen-number? value)
-         (str " : " (get-in env [:local-types (name b)] "Int32"))
-         "")
-       " := "
-       (if decide?
-         (str "(decide " (ir-expr->lean value value-env) ")")
-         (ir-expr->lean value value-env))
-       "; " rest-s ")"))
+  (let [ty (get-in env [:local-types (name b)] "Int32")]
+    (str "(let " (lean-ident (name b))
+         (if (and (not decide?) (ir-untyped-int-lit? value)
+                  (contains? #{"Int32" "Int" "Nat"} ty))
+           (str " : " ty)
+           "")
+         " := "
+         (if decide?
+           (str "(decide " (ir-expr->lean value value-env) ")")
+           (ir-expr->lean value value-env))
+         "; " rest-s ")")))
 
 (declare ir-let-adt-case ir-adt-case-with ir-state-case ir-state-except-case)
 
@@ -8677,6 +8671,26 @@
       (and (contains? #{nil :i32} (cpp-cast e)) (ir-num-lit? (first (get e "args"))))
     (= (get e "kind") "if_")
       (and (ir-num-lit? (get e "then")) (ir-num-lit? (get e "else")))
+    :else false))
+
+(defn ir-untyped-int-lit?
+  "Whether `e` is an Int32-range integer literal (or an `if` choosing among
+  them): Lean defaults bare numerals in untyped `let` bindings to Nat (or Int
+  if negative), whereas jank2lean tracks them in `:local-types` as Int32."
+  [e]
+  (cond
+    (not (map? e)) false
+    (and (or (= (get e "kind") "primitive_literal") (= (get e "kind") "cpp_literal"))
+         (integer? (get e "data")))
+      (let [d (get e "data")]
+        (and (<= -2147483648 d) (<= d 2147483647)))
+    (contains? #{"cpp_conversion" "cpp_box" "cpp_unbox"} (get e "kind"))
+      (ir-untyped-int-lit? (get e "value"))
+    (and (= (get e "kind") "cpp_constructor_call") (= 1 (count (get e "args"))))
+      (and (contains? #{nil :i32} (cpp-cast e))
+           (ir-untyped-int-lit? (first (get e "args"))))
+    (= (get e "kind") "if_")
+      (and (ir-untyped-int-lit? (get e "then")) (ir-untyped-int-lit? (get e "else")))
     :else false))
 
 (defn ir-nonlit-type [e env]
@@ -10881,8 +10895,16 @@
                (ir-except-let (rest pairs) body env2 t) ")"
                " | .error " err " => Except.error " err ")"))
         :else
-        (str "(let " (lean-ident (name b)) " := " (ir-expr->lean v env) "; "
-             (ir-except-let (rest pairs) body env2 t) ")")))))
+        (let [ty (get-in env2 [:local-types (name b)] "Int32")
+              venv (if (or (option-type? (:expect env)) (= "JankVal" (:expect env)))
+                     (dissoc env :expect)
+                     env)]
+          (str "(let " (lean-ident (name b))
+               (if (and (ir-untyped-int-lit? v) (contains? #{"Int32" "Int" "Nat"} ty))
+                 (str " : " ty)
+                 "")
+               " := " (ir-expr->lean v venv) "; "
+               (ir-except-let (rest pairs) body env2 t) ")"))))))
 
 (defn ir-except-values [xs env t k]
   (if (empty? xs)
@@ -12981,7 +13003,13 @@
                 :else (ir-expr->lean value (if (or (option-type? (:expect env)) (= "JankVal" (:expect env)))
                                              (dissoc env :expect)
                                              env)))]
-      (str "(let " (lean-ident (name b)) " := " rhs
+      (str "(let " (lean-ident (name b))
+           (if (and (not sty) (not empty-vec-ty) (not bool-wrap?)
+                    (ir-untyped-int-lit? value)
+                    (contains? #{"Int32" "Int" "Nat"} ty))
+             (str " : " ty)
+             "")
+           " := " rhs
            "; " (ir-let-bindings (rest pairs) body env2) ")")))) )
 
 (defn ir-model-type [e env]
