@@ -1,9 +1,15 @@
 # Publishes jankifier's libraries to Clojars as io.github.pfeodrippe/<name>: supercollider-sys,
-# jankifier (this root project), jank2lean, raft, db, cards, bomsom and bomsom-viz, each at
-# the version in its project.clj. Each is installed locally before it's deployed, so the next
-# one resolves it (jank2lean/raft/cards on jankifier, db on raft and jankifier, bomsom on
-# supercollider-sys, bomsom-viz on bomsom and cards). The repository's secrets hold the Clojars
-# account (CLOJARS_USERNAME) and a deploy token of it (CLOJARS_PASSWORD).
+# jankifier (this root project), jank2lean, raft, db, cards, bomsom and bomsom-viz.
+#
+# Each push deploys BOTH:
+#   1. 0.1.0-SNAPSHOT (as in git project.clj, matching local `lein install` dev)
+#   2. An immutable release version YYYY.MM.DD-<7-char-sha> (e.g. 2026.12.28-9654fae), which
+#      gives downstream consumers reproducible pinned builds AND avoids lein-jank's remote
+#      -SNAPSHOT bug (leiningen.jank.resolve skips jank-build.bb when Clojars timestamps
+#      -SNAPSHOT coordinates).
+#
+# After deploying, `verify-published` resolves the freshly published immutable release directly
+# from live Clojars in a standalone project outside this repo (prod run, Lean 4 proofs, CIDER nREPL).
 name: Clojars
 
 on:
@@ -30,6 +36,7 @@ on:
       - "cards/**"
       - "supercollider-sys/**"
       - "bomsom/**"
+      - "tools/verify-consumer-smoke.sh"
       - ".github/workflows/clojars.yml"
 
 # One deploy at a time; a newer one waits for the one running.
@@ -41,6 +48,8 @@ jobs:
   deploy:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      release_version: ${{ steps.version.outputs.release_version }}
     env:
       CLOJARS_USERNAME: ${{ secrets.CLOJARS_USERNAME }}
       CLOJARS_PASSWORD: ${{ secrets.CLOJARS_PASSWORD }}
@@ -53,6 +62,15 @@ jobs:
           fi
 
       - uses: actions/checkout@v4
+
+      - name: Compute immutable release version (YYYY.MM.DD-<sha7>)
+        id: version
+        run: |
+          commit_date="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m.%d HEAD)"
+          sha7="$(git rev-parse --short=7 HEAD)"
+          rel="${commit_date}-${sha7}"
+          echo "release_version=$rel" >> "$GITHUB_OUTPUT"
+          echo "Computed Clojars release version: $rel"
 
       - name: SuperCollider's sources, with the four of its submodules the build needs, and libsndfile's
         run: |
@@ -74,23 +92,18 @@ jobs:
           chmod +x "$HOME/bin/lein"
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
-      # All installed first, each before what depends on it, so that each builds on the copy
-      # installed here (newer than what Clojars has). Then each deployed from the jar and pom
-      # just made, which needs nothing resolved: a snapshot just deployed isn't served by Clojars
-      # for a while, and what depends on it couldn't get it.
-      - name: Build and install, each before what depends on it
+      # Pass 1: install and deploy 0.1.0-SNAPSHOT in dependency order.
+      - name: Build, install, and deploy 0.1.0-SNAPSHOT
         run: |
           lein version
-          for p in supercollider-sys . jank2lean raft db cards bomsom bomsom/viz; do
-            echo "::group::$p"
+          PROJECTS=(supercollider-sys . jank2lean raft db cards bomsom bomsom/viz)
+          for p in "${PROJECTS[@]}"; do
+            echo "::group::install-snapshot $p"
             (cd "$p" && lein install)
             echo "::endgroup::"
           done
-
-      - name: Deploy
-        run: |
-          for p in supercollider-sys . jank2lean raft db cards bomsom bomsom/viz; do
-            echo "::group::$p"
+          for p in "${PROJECTS[@]}"; do
+            echo "::group::deploy-snapshot $p"
             read -r group artifact version < <(python3 - "$p/pom.xml" <<'EOF'
           import sys, xml.etree.ElementTree as ET
           root = ET.parse(sys.argv[1]).getroot()
@@ -101,3 +114,121 @@ jobs:
             (cd "$p" && lein deploy clojars "$group/$artifact" "$version" "target/$artifact-$version.jar" pom.xml)
             echo "::endgroup::"
           done
+
+      # Pass 2: stamp immutable release version YYYY.MM.DD-<sha7> across all 8 projects, install
+      # locally in dependency order, and deploy (skipping any artifact already on Clojars for this
+      # exact commit so workflow_dispatch reruns remain idempotent).
+      - name: Build, install, and deploy immutable release (${{ steps.version.outputs.release_version }})
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
+        run: |
+          PROJECTS=(supercollider-sys . jank2lean raft db cards bomsom bomsom/viz)
+          python3 - "$RELEASE_VERSION" "${PROJECTS[@]}" <<'EOF'
+          import pathlib, re, sys
+          rel = sys.argv[1]
+          pat = re.compile(r'(io\.github\.pfeodrippe/[a-zA-Z0-9._-]+\s+)"0\.1\.0-SNAPSHOT"')
+          for p in sys.argv[2:]:
+              f = pathlib.Path(p) / "project.clj"
+              text = f.read_text()
+              updated = pat.sub(rf'\1"{rel}"', text)
+              assert updated != text, f"Expected to stamp version in {f}"
+              f.write_text(updated)
+          EOF
+
+          for p in "${PROJECTS[@]}"; do
+            echo "::group::install-release $p ($RELEASE_VERSION)"
+            (cd "$p" && lein install)
+            echo "::endgroup::"
+          done
+
+          for p in "${PROJECTS[@]}"; do
+            echo "::group::deploy-release $p ($RELEASE_VERSION)"
+            read -r group artifact version < <(python3 - "$p/pom.xml" <<'EOF'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          ns = root.tag[:root.tag.index("}") + 1] if root.tag.startswith("{") else ""
+          print(*(root.find(ns + k).text for k in ("groupId", "artifactId", "version")))
+          EOF
+            )
+            url="https://repo.clojars.org/${group//./\/}/$artifact/$version/$artifact-$version.jar"
+            if curl -fsI "$url" >/dev/null 2>&1; then
+              echo "Already published on Clojars (idempotent skip): $url"
+            else
+              (cd "$p" && lein deploy clojars "$group/$artifact" "$version" "target/$artifact-$version.jar" pom.xml)
+            fi
+            echo "::endgroup::"
+          done
+
+          {
+            echo "### Published to Clojars: \`$RELEASE_VERSION\`"
+            echo ""
+            echo "\`\`\`clojure"
+            echo ":dependencies [[io.github.pfeodrippe/jankifier \"$RELEASE_VERSION\"]"
+            echo "               [io.github.pfeodrippe/db \"$RELEASE_VERSION\"]]"
+            echo ":profiles {:dev {:dependencies [[io.github.pfeodrippe/jank2lean \"$RELEASE_VERSION\"]]"
+            echo "                 :source-paths [\"proofs\"]}}"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # End-to-end post-publish verification: clears local io.github.pfeodrippe artifacts so Maven
+  # must resolve the freshly deployed immutable release directly from live Clojars, then builds
+  # and exercises a standalone external consumer project (prod run + OpenSSL, Lean 4 proofs, CIDER nREPL).
+  verify-published:
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install jank, OpenSSL, and libclang (apt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl gnupg lsb-release libssl-dev libclang-dev
+          curl -s https://ppa.jank-lang.org/KEY.gpg | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/jank.gpg >/dev/null
+          echo "deb [signed-by=/etc/apt/trusted.gpg.d/jank.gpg] https://ppa.jank-lang.org $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/jank.list
+          sudo apt-get update
+          sudo apt-get install -y jank
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Leiningen and Babashka
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$HOME/bin/lein"
+          chmod +x "$HOME/bin/lein"
+          curl -fsSL https://raw.githubusercontent.com/babashka/babashka/v1.12.213/install -o /tmp/bb-install
+          bash /tmp/bb-install --dir "$HOME/bin" --version 1.12.213
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lean toolchain (elan)
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-linux-${{ hashFiles('jank2lean/lean-toolchain') }}
+
+      - name: Ensure elan and pinned Lean toolchain
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          toolchain="$(tr -d '[:space:]' < jank2lean/lean-toolchain)"
+          "$HOME/.elan/bin/elan" toolchain install "$toolchain"
+
+      - name: Cache jank2lean native bridge and AOT modules
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/jank2lean
+          key: jank2lean-cache-linux-${{ hashFiles('jank2lean/lean-toolchain', 'jank2lean/kernel.cpp', 'jank2lean/*.hpp', 'jank2lean/JankHost.lean', 'jank2lean/*.sh', 'jank2lean/src/**/*.jank', 'src/**/*.jank') }}
+          restore-keys: |
+            jank2lean-cache-linux-${{ hashFiles('jank2lean/lean-toolchain') }}-
+            jank2lean-cache-linux-
+
+      - name: Run standalone consumer smoke test against live Clojars (${{ needs.deploy.outputs.release_version }})
+        env:
+          JANK_DISABLE_SANDBOX: "1"
+        run: ./tools/verify-consumer-smoke.sh --from-clojars --version "${{ needs.deploy.outputs.release_version }}"

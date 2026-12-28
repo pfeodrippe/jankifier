@@ -63,7 +63,11 @@ def jank_command():
     """The jank command `lein run` makes of project.clj, up to the program's
     arguments. Asked for once: this also builds what the project needs, which
     shards starting at the same time would do over each other."""
-    out = subprocess.run(["lein", "run", "-v", "-m", "jank2lean.main", "--"], cwd=ROOT,
+    cmd = ["lein", "run", "-v"]
+    if os.environ.get("JANK_DISABLE_SANDBOX"):
+        cmd.append("--disable-sandbox")
+    cmd += ["-m", "jank2lean.main", "--"]
+    out = subprocess.run(cmd, cwd=ROOT,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for line in out.stdout.splitlines():
         if line.startswith("> jank "):

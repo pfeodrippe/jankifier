@@ -54,15 +54,36 @@ else
     fi
   fi
   compile_mod_path="$(IFS=':'; echo "${dep_entries[*]}")"
-  key="$({ for p in "${dep_entries[@]}"; do
-             if [ -f "$p" ]; then
-               cat "$p"
-             elif [ -d "$p" ]; then
-               find "$p" -name '*.jank' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat
-             fi
-           done
-           cat "$here"/*.hpp "$here/compile-modules.sh" "$here/compiler.sh"
-           echo "$jank"; "$jank" print-binary-version; } | hash_all)"
+  dump_dep_sources() {
+    local p
+    for p in "${dep_entries[@]}"; do
+      if [ -f "$p" ]; then
+        case "$p" in
+          *.jar)
+            # Hash sorted .jank entry contents (ignoring ZIP mtimes) so rebuilt
+            # SNAPSHOT JARs with identical sources keep hitting the shared AOT cache.
+            if command -v python3 >/dev/null 2>&1; then
+              python3 - "$p" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    for name in sorted(n for n in zf.namelist() if n.endswith(".jank")):
+        sys.stdout.buffer.write(name.encode("utf-8") + b"\0" + zf.read(name) + b"\0")
+PY
+            else
+              cat "$p"
+            fi
+            ;;
+          *) cat "$p" ;;
+        esac
+      elif [ -d "$p" ]; then
+        find "$p" -name '*.jank' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat
+      fi
+    done
+    cat "$here"/*.hpp "$here/compile-modules.sh" "$here/compiler.sh"
+    echo "$jank"
+    "$jank" print-binary-version
+  }
+  key="$(dump_dep_sources | hash_all)"
 fi
 out="$cache/modules-$key"
 

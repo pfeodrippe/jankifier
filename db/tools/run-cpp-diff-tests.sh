@@ -40,4 +40,8 @@ gen_cert san-wrong ca "DNS:wrong.local"
 gen_cert rogue rogue-ca
 printf "NOT-A-VALID-PEM-CERT\n" > "$DIR/certs/bad.crt"
 
-DIFF_TEST_DIR="$DIR" lein prove tools/cpp_wrapper_diff_test.jank
+if [ -n "${JANK_DISABLE_SANDBOX:-}" ]; then
+  DIFF_TEST_DIR="$DIR" lein run --disable-sandbox -m jank2lean.main -- tools/cpp_wrapper_diff_test.jank
+else
+  DIFF_TEST_DIR="$DIR" lein prove tools/cpp_wrapper_diff_test.jank
+fi

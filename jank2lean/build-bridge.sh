@@ -58,6 +58,8 @@ elif [ "$ext" = dylib ]; then
 else
   libclang="$(ls -d /usr/lib/llvm-*/lib/libclang.so* /usr/lib/*/libclang-*.so* /usr/lib64/libclang.so* 2> /dev/null | grep -v libclang-cpp | sort -V | tail -1 || true)"
   [ -n "$libclang" ] || die "can't find libclang: install it (apt install libclang1), or set LIBCLANG"
+  libclang_inc="$(dirname "$libclang")/../include"
+  [ -d "$libclang_inc/clang-c" ] && flags+=(-I"$libclang_inc")
 fi
 
 mkdir -p "$cache"
