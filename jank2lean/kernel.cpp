@@ -583,8 +583,19 @@ namespace lean_kernel {
               make_box("body"), ir_to_data(arity.body)) };
             arities = arities->conj(am);
           }
-          data = assoc(data, make_box("name"), make_box(f->name));
-          data = assoc(data, make_box("unique_name"), make_box(f->unique_name));
+          jtl::immutable_string fn_name{};
+          jtl::immutable_string fn_unique_name{};
+          if constexpr (requires { f->name; }) {
+            fn_name = f->name;
+            fn_unique_name = f->unique_name;
+          } else {
+            if(!f->arities.empty()) {
+              fn_name = f->arities[0].fn_ctx->name;
+              fn_unique_name = f->arities[0].fn_ctx->unique_name;
+            }
+          }
+          data = assoc(data, make_box("name"), make_box(fn_name));
+          data = assoc(data, make_box("unique_name"), make_box(fn_unique_name));
           data = assoc(data, make_box("arities"), arities);
           break;
         }
