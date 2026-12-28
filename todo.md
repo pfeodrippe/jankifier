@@ -36,13 +36,15 @@
       - [x] if we add a bug to the code, will then the refinement break and we can trust it and we can even have mutation testing for it?
     - [ ] check it myself
       - [ ] simple ones
-        - [ ] setup a project
+        - [x] setup a project
         - [ ] proving real code with lean2jank using harness viz + proof viz
           - [-] can we have a mechanical translator to zig ?
-          - [ ] we can have a local model (very small one) trained on gemini and deepseek proof processes ?
+          - [ ] check code formatting
           - [ ] when `(l/dev-mode! true)` (with an optional `opts`), it can build the proofs in the proofs folder (or whatever path the user pass in opts) while you work on it from the REPL and a model (integrated using what we have already) will create the proofs for it as needed (trying to guess the types and such from the code being written by the user)
           - [ ] it can show you step by step, including a copy button (?) (also option to modify the file directly (?))
           - [ ] it can derive the types as you code (inside proofs)
+          - [ ] we can have a local model (very small one) trained on gemini and deepseek proof processes ?
+      - [ ] can we have the app fully translated to assembly then so we can have perf guarantees ?
       - [ ] raft
       - [ ] db
       - [ ] video
